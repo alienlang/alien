@@ -1,0 +1,110 @@
+;;; CPU integration test for ALDW's typed FFI. Compile with --link-exe and
+;;; --link-lib alien_ml_rt, then pass a disposable output path on stdin.
+(import ml.data_ffi :as dw)
+(import ml.runtime_ffi :as rtf)
+
+;; A failed assertion must exit nonzero in a linked executable.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "ALDW: " label))))
+
+;; Extracts a result or reports the operation's diagnostic on failure.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "ALDW: " (str r)))))
+
+;; Recognizes a specific validation error without accepting unrelated errors.
+(def- rejects ((r (pair sym any)) (token str)) -> bool
+  (and (eq (car r) 'err) (fx>= (string-find (cdr r) token 0) 0)))
+
+;; Fixed shape B=D=T=S=L=1, two output history IDs, i32 CSR offsets.
+(def- cfg ((backend sym) (repeat bool) (frame-cap i64)) -> dw/AldwConfig
+  (dw/make-aldwconfig 1 1 2 1 backend repeat 'i32 2 3 frame-cap 0
+                      (i64-vec-from-list (list 17)) (f64-vec-from-list (list -1.25 1.0))))
+
+;; Writes raw columns, including a CSR offset sentinel and a history needing
+;; truncation. The second frame has no sparse IDs and smaller wire offsets.
+(def- frame ((nnz i64)) -> str
+  (let ((history (fx+ 132 (fx* nnz 8))))
+    (bytes-concat
+      (list "ALDW" (bytes-u32 1) (bytes-u32 120) (bytes-u32 16777216)
+            (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 2) (bytes-u32 1)
+            (bytes-u64 nnz) (bytes-u64 3) (bytes-u64 (fx+ history 36))
+            (bytes-u64 120) (bytes-u64 124) (bytes-u64 132) (bytes-u64 history)
+            (bytes-u64 (fx+ history 4)) (bytes-u64 (fx+ history 28)) (bytes-u64 (fx+ history 32))
+            (bytes-u32 0) (bytes-u32 0) (bytes-u32 nnz) (if (fx= nnz 1) (bytes-u64 0) "")
+            (bytes-u32 3) (bytes-u64 -7) (bytes-u64 9) (bytes-u64 42)
+            (bytes-u32 1065353216) (bytes-u32 1056964608)))))
+
+(extern-c c-usleep "usleep" ((micros u32)) -> i32)
+
+;; Poll for at most roughly ten seconds, yielding between asynchronous results.
+(def- await ((s dw/AldwStream) (ts dw/AldwTargets)) -> (pair sym any) !ffi
+  (await-loop s ts 10000))
+
+;; Keep the retry stack bounded while allowing the worker to run under load.
+(def- await-loop ((s dw/AldwStream) (ts dw/AldwTargets) (fuel i64)) -> (pair sym any) !ffi
+  (let ((r (dw/aldw-next-batch s ts)))
+    (if (and (eq (car r) 'again) (fx> fuel 0))
+      (progn (c-usleep 1000) (await-loop s ts (fx- fuel 1)))
+      r)))
+
+;; Verifies one complete ordered output, including untouched sparse capacity.
+(def- verify-batches ((sess rtf/RtFfiSession) (s dw/AldwStream) (dense i64) (offsets i64) (ids i64)
+                       (history i64) (labels i64) (weights i64) (small i64)) -> bool !ffi
+  (let ((ts (dw/make-aldwtargets dense offsets ids history labels weights)))
+    (check "invalid target capacity" (rejects (dw/aldw-next-batch s (dw/make-aldwtargets dense offsets small history labels weights)) "ERR_TOO_LARGE"))
+    (check "invalid target dtype" (rejects (dw/aldw-next-batch s (dw/make-aldwtargets labels offsets ids history labels weights)) "ERR_BAD_DTYPE"))
+    (check "duplicate target" (rejects (dw/aldw-next-batch s (dw/make-aldwtargets dense offsets ids history labels labels)) "duplicate"))
+    (let ((pool (must (rtf/rtf-kv-pool-alloc! sess 'f32 1 1 1 1))))
+      (check "KV pool is not a writable target"
+             (rejects (dw/aldw-next-batch s (dw/make-aldwtargets dense offsets ids history pool weights)) "ERR_UNSUPPORTED"))
+      (must (rtf/rtf-free sess pool)))
+    (check "stale target" (rejects (dw/aldw-next-batch s (dw/make-aldwtargets dense 0 ids history labels weights)) "ERR_STALE_HANDLE"))
+    (let ((a (must (await s ts))))
+      (check "first batch metadata" (and (fx= (dw/aldwbatch-sequence a) 0) (fx= (dw/aldwbatch-sparse-ids a) 1))))
+    (check "BF16 normalized dense" (equal (must (rtf/rtf-download-bytes sess dense)) (sub (bytes-u32 16288) 0 2)))
+    (check "i32 CSR offsets" (equal (must (rtf/rtf-download-bytes sess offsets)) (bytes-concat (list (bytes-u32 0) (bytes-u32 1)))))
+    (check "hashed sparse prefix" (equal (must (rtf/rtf-download-bytes sess ids)) (bytes-concat (list (bytes-u64 0) (bytes-u64 73)))))
+    (check "recent history IDs" (equal (must (rtf/rtf-download-bytes sess history)) (bytes-concat (list (bytes-u64 9) (bytes-u64 42)))))
+    (check "label bits" (equal (must (rtf/rtf-download-bytes sess labels)) (bytes-u32 1065353216)))
+    (check "weight bits" (equal (must (rtf/rtf-download-bytes sess weights)) (bytes-u32 1056964608)))
+    (let ((b (must (await s ts))))
+      (check "second batch metadata" (and (fx= (dw/aldwbatch-sequence b) 1) (fx= (dw/aldwbatch-sparse-ids b) 0))))
+    (check "EOF" (eq (car (await s ts)) 'eof))
+    (must (dw/aldw-close s))
+    (check "closed stream is stale" (rejects (dw/aldw-next-batch s ts) "ERR_STALE_HANDLE"))))
+
+;; Tests both file/target validation and teardown without explicit stream close.
+(def- run-cpu ((path str)) -> bool (!ffi !fs)
+  (bytes-write-file (bytes-concat (list (frame 1) (frame 0))) path 384)
+  (let* ((sess (must (rtf/rtf-start "cpu" 1)))
+         (c (cfg 'cpu nil 256))
+         (dense (must (rtf/rtf-upload-bytes sess "bf16" 1 (sub (bytes-u32 0) 0 2))))
+         (offsets (must (rtf/rtf-fill sess 'i32 2 -1)))
+         (ids (must (rtf/rtf-fill sess 'i64 2 73)))
+         (history (must (rtf/rtf-fill sess 'i64 2 -1)))
+         (labels (must (rtf/rtf-fill sess 'f32 1 0)))
+         (weights (must (rtf/rtf-fill sess 'f32 1 0)))
+         (small (must (rtf/rtf-fill sess 'i64 1 0))))
+    (check "backend mismatch" (rejects (dw/aldw-open sess path (cfg 'cuda nil 256)) "ERR_UNSUPPORTED"))
+    (check "invalid frame capacity" (rejects (dw/aldw-open sess path (cfg 'cpu nil 119)) "ERR_INVALID_ARG"))
+    (check "NUL path" (rejects (dw/aldw-open sess (cat path (bytes-byte 0)) c) "invalid path"))
+    (let ((s (must (dw/aldw-open sess path c))))
+      (check "only one stream per session" (rejects (dw/aldw-open sess path c) "ERR_BUSY"))
+      (verify-batches sess s dense offsets ids history labels weights small)
+      (let* ((next (must (dw/aldw-open sess path (cfg 'auto t 256))))
+             (targets (dw/make-aldwtargets dense offsets ids history labels weights)))
+        (check "old token cannot close reopened stream" (rejects (dw/aldw-close s) "ERR_STALE_HANDLE"))
+        (must (await next targets))
+        (must (await next targets))
+        (let ((b (must (await next targets))))
+          (check "repeat keeps increasing sequence" (fx= (dw/aldwbatch-sequence b) 2)))
+        (must (rtf/rtf-stop sess))
+        (check "session teardown retires stream" (rejects (dw/aldw-close next) "ERR_CLOSED"))))))
+
+;; The caller supplies a path in its own temporary directory.
+(def main () -> i64 (!ffi !fs !io)
+  (let ((path (read-line)))
+    (check "missing fixture path" (and (stringp path) (fx> (len path) 0)))
+    (check "CPU validation" (run-cpu path))
+    (print "ALDW CPU FFI PASS")
+    0))

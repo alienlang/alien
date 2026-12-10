@@ -1,0 +1,832 @@
+;;; lib/ml/wan_video_serve.aln -- Wan2.2-TI2V-5B text-to-video engine (Wave 5)
+;;;
+;;; Runs the 30-layer WanTransformer3DModel (d=3072, 24 heads x 128, ffn 14336, QK RMSNorm across heads, 3-axis
+;;; (t, h, w) RoPE, self-attention + text cross-attention, AdaLN modulation) and the 48-channel causal 3D video VAE
+;;; decoder end to end on one GPU from the real safetensors checkpoint, in BF16 (fp32 time embedder, scale-shift
+;;; tables and cross-attention norm, as the reference pipeline keeps them):
+;;;   prep   timestep sinusoids of every UniPC step -> ONE step-batched f32 time-embedder MLP + bf16 time_proj GEMM
+;;;          (all AdaLN projections of all steps) -> text embedder -> cross-attention K/V of all 30 layers for both
+;;;          CFG branches (step-invariant: computed once per video, not once per step).
+;;;   step   patchify (f32 latents -> bf16 patches, cond/uncond rows) -> patch GEMM -> 30 x [modulated LN -> fused
+;;;          QKV GEMM -> QK-RMSNorm (across heads) + 3D RoPE scattered into BHSD -> FlashAttention-2 (B = 2 CFG
+;;;          batch) -> out GEMM -> fused gated residual + FP32 affine LN -> Q GEMM + QK-norm -> cross-attention over
+;;;          the cached text K/V -> out GEMM -> fused residual + modulated LN -> GELU-tanh GEMM epilogue FFN -> fused
+;;;          gated residual + next block's modulation] -> proj_out -> one kernel for unpatchify + CFG + UniPC.
+;;;   vae    denormalize -> post-quant conv -> causal conv_in -> mid (resnet, per-frame attention, resnet) ->
+;;;          4 residual up blocks (causal RMS-norm + SiLU -> implicit-GEMM causal 3x3x3 convs, causal (3,1,1)
+;;;          temporal conv + 2x interleave, nearest 2x + per-frame 3x3 conv, DupUp3D shortcuts) -> RMS-norm + SiLU ->
+;;;          conv_out -> 2x2 unpatchify + clamp + RGB8.
+;;; The whole video (prep + every step + decode) is one CUDA Graph replayed with a single RPC; kernels live in
+;;; ext/ml/rt_cuda_video_dit.h (VD_* verbs). Conditioning (UMT5 prompt / negative embeddings, initial noise z0,
+;;; latent mean / std) is loaded from a safetensors file shared with the PyTorch baseline.
+
+(module ml.wan_video_serve
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.llama3_serve :as l3)
+  (export WvConfig make-wvconfig wvconfig-dim wvconfig-heads wvconfig-layers wvconfig-ffn wvconfig-text wvconfig-ntxt
+          wvconfig-vbase wv-config-5b wv-config-tiny
+          WvGeom make-wvgeom wvgeom-frames wvgeom-height wvgeom-width wvgeom-steps wvgeom-guidance wvgeom-shift
+          wvgeom-nb wv-geom wv-lat-frames wv-tokens wv-lat-numel wv-rgb-numel
+          WvModel wvmodel-cfg wvmodel-w wvmodel-handles wvmodel-load-ms wvmodel-weight-bytes wv-load! wv-model-free!
+          WvEngine wvengine-cfg wvengine-model wvengine-geom wvengine-b wvengine-gid wvengine-buf
+          wv-engine-new! wv-engine-free! wv-set-cond! wv-run-prep! wv-run-step! wv-run-steps! wv-run-vae!
+          wv-run-eager! wv-capture! wv-capture-part! wv-replay! wv-replay-gid! wv-compare! wv-compare-buf!
+          wv-save-gif! wv-save-frame-png! wv-filmstrip! wv-sched wv-vae-bytes)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; DiT + VAE decoder hyper-parameters (head_dim 128, 48 latent channels, patch (1, 2, 2), VAE dims
+  ;; [4b, 4b, 4b, 2b, b] for decoder base b).
+  (struct WvConfig
+    (dim i64)
+    (heads i64)
+    (layers i64)
+    (ffn i64)
+    (text i64)
+    (ntxt i64)
+    (vbase i64))
+
+  ;; Wan2.2-TI2V-5B: 30 layers, d=3072, 24 heads, ffn 14336, UMT5 4096-d text (512 tokens), VAE decoder base 256.
+  (def wv-config-5b () -> WvConfig
+    (make-wvconfig 3072 24 30 14336 4096 512 256))
+
+  ;; Tiny Wan-architecture config for synthetic parity tests (2 layers, d=256, 64 text tokens, VAE base 32).
+  (def wv-config-tiny () -> WvConfig
+    (make-wvconfig 256 2 2 512 128 64 32))
+
+  ;; Video geometry and sampler settings: frames F = 1 + 4k, height / width multiples of 32, nb = 2 (batched CFG)
+  ;; or 1 (no guidance).
+  (struct WvGeom
+    (frames i64)
+    (height i64)
+    (width i64)
+    (steps i64)
+    (guidance f64)
+    (shift f64)
+    (nb i64))
+
+  ;; Geometry with batched CFG when guidance > 1.
+  (def wv-geom ((frames i64) (height i64) (width i64) (steps i64) (guidance f64) (shift f64)) -> WvGeom
+    (make-wvgeom frames height width steps guidance shift (if (f64> guidance 1.0) 2 1)))
+
+  ;; Latent frames 1 + (F - 1) / 4.
+  (def wv-lat-frames ((g WvGeom)) -> i64
+    (fx+ 1 (fx/ (fx- (wvgeom-frames g) 1) 4)))
+
+  ;; Latent height / width (pixels / 16).
+  (def- lat-h ((g WvGeom)) -> i64 (fx/ (wvgeom-height g) 16))
+  (def- lat-w ((g WvGeom)) -> i64 (fx/ (wvgeom-width g) 16))
+
+  ;; DiT tokens per video T * (h/2) * (w/2).
+  (def wv-tokens ((g WvGeom)) -> i64
+    (fx* (wv-lat-frames g) (fx* (fx/ (lat-h g) 2) (fx/ (lat-w g) 2))))
+
+  ;; Latent elements 48 * T * h * w.
+  (def wv-lat-numel ((g WvGeom)) -> i64
+    (fx* 48 (fx* (wv-lat-frames g) (fx* (lat-h g) (lat-w g)))))
+
+  ;; Decoded RGB8 elements F * H * W * 3.
+  (def wv-rgb-numel ((g WvGeom)) -> i64
+    (fx* (wvgeom-frames g) (fx* (wvgeom-height g) (fx* (wvgeom-width g) 3))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins command tokens with spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Converts each element to a string.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Issues one runtime verb and raises on error.
+  (def- call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
+    (l3/l3-call! sess (j xs)))
+
+  ;; Pointer token "h+off" (or "h").
+  (def- po ((h i64) (off i64)) -> str
+    (if (fx= off 0) (str h) (cat (str h) "+" (str off))))
+
+  ;; Unwraps an (ok . v) result or raises with context.
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "wan_video_serve: " what ": " (str (cdr r))))))
+
+  ;; Looks up a weight / buffer handle by key (raises when missing).
+  (def- hget ((m (map str i64)) (k str)) -> i64
+    (let ((v (map-get-or m k -1)))
+      (if (fx< v 0) (error (cat "wan_video_serve: missing handle " k)) v)))
+
+  ;; Allocates a device slot.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (l3/l3-alloc! sess dt n))
+
+  ;; Allocates and zero-fills a device slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (alloc! sess dt n)))
+      (call! sess (list "XFORM_ZERO" h n))
+      h))
+
+  ;; Larger of two i64s.
+  (def- mx ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Maximum of a list of i64s.
+  (def- mxl ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (mxl (cdr xs) (mx acc (car xs)))))
+
+  ;; Product of four i64s.
+  (def- p4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (fx* a (fx* b (fx* c d))))
+
+  ;; Padded element count T * (H+2) * (W+2) * C.
+  (def- padn ((tf i64) (H i64) (wd i64) (C i64)) -> i64 (p4 tf (fx+ H 2) (fx+ wd 2) C))
+
+  ;; Values of a (map str i64).
+  (def- map-vals ((m (map str i64))) -> (list i64)
+    (map-vals-go m (map-keys m) nil))
+
+  ;; Collects m[k] for every key.
+  (def- map-vals-go ((m (map str i64)) (ks (list str)) (acc (list i64))) -> (list i64)
+    (if (null ks) acc (map-vals-go m (cdr ks) (cons (map-get-or m (car ks) 0) acc))))
+
+  ;; "steps=N t=... sigma=..." schedule summary from the runtime (host computation).
+  (def wv-sched ((sess rt/RtSession) (steps i64) (shift f64)) -> str (!io !net !try)
+    (call! sess (list "VD_SCHED" steps shift)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model and weight loading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loaded weights: w maps keys to slot handles.
+  (struct WvModel
+    (cfg WvConfig)
+    (w (map str i64))
+    (handles (list i64))
+    (load-ms f64)
+    (weight-bytes i64))
+
+  ;; Opens a safetensors file, a sharded index (.json) or a diffusers model directory: fid.
+  (def- open-any! ((sess rt/RtSession) (path str)) -> i64 (!io !fs-ro !net !try)
+    (let* ((idx (sh/path-join path "diffusion_pytorch_model.safetensors.index.json"))
+           (one (sh/path-join path "diffusion_pytorch_model.safetensors"))
+           (r (cond ((s/ends-with path ".json") (st/st-open-index! sess path))
+                    ((s/ends-with path ".safetensors") (st/st-open! sess path))
+                    ((sh/file-p idx) (st/st-open-index! sess idx))
+                    (t (st/st-open! sess one)))))
+      (car (ok! (cat "open " path) r))))
+
+  ;; Loader state threaded through the weight loaders: (map key handle) plus byte count.
+  (struct WvLd
+    (sess rt/RtSession)
+    (fid i64)
+    (w (map str i64))
+    (bytes i64))
+
+  ;; Bytes per element of a dtype token.
+  (def- dsz ((dt str)) -> i64 (if (equal dt "f32") 4 2))
+
+  ;; Records handle h under key with n elements of dtype dt.
+  (def- ld-put ((L WvLd) (key str) (h i64) (dt str) (n i64)) -> WvLd
+    (make-wvld (wvld-sess L) (wvld-fid L) (put (wvld-w L) key h) (fx+ (wvld-bytes L) (fx* (dsz dt) n))))
+
+  ;; Loads tensors (name . rows) concatenated along rows into one [sum rows, k] slot of dtype dt under key.
+  (def- ldcat ((L WvLd) (key str) (parts (list any)) (k i64) (dt str)) -> WvLd (!io !net !try)
+    (let* ((rows (sum-rows parts 0))
+           (h (alloc! (wvld-sess L) dt (fx* rows k))))
+      (ldcat-go L h parts k 0)
+      (ld-put L key h dt (fx* rows k))))
+
+  ;; Sums the row counts of (name . rows) parts.
+  (def- sum-rows ((parts (list any)) (acc i64)) -> i64
+    (if (null parts) acc (sum-rows (cdr parts) (fx+ acc (cdr (car parts))))))
+
+  ;; Loads each part at its element offset (f32 checkpoint tensors convert to the slot dtype on the GPU).
+  (def- ldcat-go ((L WvLd) (h i64) (parts (list any)) (k i64) (off i64)) -> bool (!io !net !try)
+    (if (null parts)
+      t
+      (let ((p (car parts)))
+        (ok! (cat "load_into " (car p)) (st/st-load-into! (wvld-sess L) (wvld-fid L) (car p) h off))
+        (ldcat-go L h (cdr parts) k (fx+ off (fx* (cdr p) k))))))
+
+  ;; Loads one tensor of n elements under key.
+  (def- ld1 ((L WvLd) (key str) (name str) (dt str) (n i64)) -> WvLd (!io !net !try)
+    (ldcat L key (list (cons name n)) 1 dt))
+
+  ;; (prefix + suffix . rows) for every prefix.
+  (def- suffix-parts ((pfx (list str)) (suffix str) (rows i64)) -> (list any)
+    (if (null pfx) nil (cons (cons (cat (car pfx) suffix) rows) (suffix-parts (cdr pfx) suffix rows))))
+
+  ;; Loads a linear layer: weight [sum rows, k] from the prefixes' .weight, bias under key.b.
+  (def- ldlin ((L WvLd) (key str) (pfx (list str)) (rows i64) (k i64) (dt str)) -> WvLd (!io !net !try)
+    (let ((L1 (ldcat L key (suffix-parts pfx ".weight" rows) k dt)))
+      (ldcat L1 (cat key ".b") (suffix-parts pfx ".bias" rows) 1 dt)))
+
+  ;; Loads the embedders, output projection and output scale-shift table.
+  (def- ld-glob ((L WvLd) (c WvConfig)) -> WvLd (!io !net !try)
+    (let* ((dm (wvconfig-dim c)) (ce "condition_embedder.")
+           (L1 (ldlin L "pe" (list "patch_embedding") dm 192 "bf16"))
+           (L2 (ldlin L1 "t1" (list (cat ce "time_embedder.linear_1")) dm 256 "f32"))
+           (L3 (ldlin L2 "t2" (list (cat ce "time_embedder.linear_2")) dm dm "f32"))
+           (L4 (ldlin L3 "tp" (list (cat ce "time_proj")) (fx* 6 dm) dm "bf16"))
+           (L5 (ldlin L4 "x1" (list (cat ce "text_embedder.linear_1")) dm (wvconfig-text c) "bf16"))
+           (L6 (ldlin L5 "x2" (list (cat ce "text_embedder.linear_2")) dm dm "bf16"))
+           (L7 (ldlin L6 "po" (list "proj_out") 192 dm "bf16")))
+      (ld1 L7 "sso" "scale_shift_table" "f32" (fx* 2 dm))))
+
+  ;; Loads transformer block l (fused self-attention QKV, fused cross-attention KV).
+  (def- ld-block ((L WvLd) (c WvConfig) (bi i64)) -> WvLd (!io !net !try)
+    (let* ((p (cat "blocks." (str bi) ".")) (k (cat (str bi) ".")) (dm (wvconfig-dim c)) (ff (wvconfig-ffn c))
+           (a1 (cat p "attn1.")) (a2 (cat p "attn2."))
+           (L1 (ldlin L (cat k "qkv") (list (cat a1 "to_q") (cat a1 "to_k") (cat a1 "to_v")) dm dm "bf16"))
+           (L2 (ldlin L1 (cat k "o1") (list (cat a1 "to_out.0")) dm dm "bf16"))
+           (L3 (ld1 (ld1 L2 (cat k "nq1") (cat a1 "norm_q.weight") "bf16" dm) (cat k "nk1") (cat a1 "norm_k.weight") "bf16" dm))
+           (L4 (ldlin L3 (cat k "q2") (list (cat a2 "to_q")) dm dm "bf16"))
+           (L5 (ldlin L4 (cat k "kv2") (list (cat a2 "to_k") (cat a2 "to_v")) dm dm "bf16"))
+           (L6 (ldlin L5 (cat k "o2") (list (cat a2 "to_out.0")) dm dm "bf16"))
+           (L7 (ld1 (ld1 L6 (cat k "nq2") (cat a2 "norm_q.weight") "bf16" dm) (cat k "nk2") (cat a2 "norm_k.weight") "bf16" dm))
+           (L8 (ld1 (ld1 L7 (cat k "n2w") (cat p "norm2.weight") "f32" dm) (cat k "n2b") (cat p "norm2.bias") "f32" dm))
+           (L9 (ldlin L8 (cat k "f1") (list (cat p "ffn.net.0.proj")) ff dm "bf16"))
+           (L10 (ldlin L9 (cat k "f2") (list (cat p "ffn.net.2")) dm ff "bf16")))
+      (ld1 L10 (cat k "sst") (cat p "scale_shift_table") "f32" (fx* 6 dm))))
+
+  ;; Loads blocks i..n-1.
+  (def- ld-blocks ((L WvLd) (c WvConfig) (i i64) (n i64)) -> WvLd (!io !net !try)
+    (if (fx>= i n) L (ld-blocks (ld-block L c i) c (fx+ i 1) n)))
+
+  ;; Decoder channel list [4b, 4b, 4b, 2b, b].
+  (def- vdims ((c WvConfig)) -> (list i64)
+    (let ((b (wvconfig-vbase c))) (list (fx* 4 b) (fx* 4 b) (fx* 4 b) (fx* 2 b) b)))
+
+  ;; Channel count rounded up to the conv K tile (32).
+  (def- cpad ((cin i64)) -> i64 (fx* 32 (fx/ (fx+ cin 31) 32)))
+
+  ;; Loads a conv (taps = kt*kh*kw) reordered to [cout-pad, taps, Cpad] (tap-major K order, zero rows / channels)
+  ;; under key, bias under key.b (zero-padded to cout-pad).
+  (def- ld-conv ((L WvLd) (key str) (p str) (cout i64) (cin i64) (taps i64) (copad i64)) -> WvLd (!io !net !try)
+    (let* ((sess (wvld-sess L)) (cp (cpad cin)) (n (fx* copad (fx* taps cp)))
+           (raw (ok! (cat "load " p) (st/st-load! sess (wvld-fid L) (cat p ".weight") "bf16")))
+           (wr (if (fx> copad cout) (zalloc! sess "bf16" n) (alloc! sess "bf16" n)))
+           (bi (if (fx> copad cout) (zalloc! sess "bf16" copad) (alloc! sess "bf16" copad))))
+      (call! sess (list "VD_WREORDER" raw wr cout cin taps cp 0))
+      (call! sess (list "FREE" raw))
+      (ok! (cat "load bias " p) (st/st-load-into! sess (wvld-fid L) (cat p ".bias") bi 0))
+      (ld-put (ld-put L key wr "bf16" n) (cat key ".b") bi "bf16" copad)))
+
+  ;; Loads the 3x3 conv of an up block's 2x upsampler as its four sub-pixel phase convolutions: [4][cout][4 taps][Cpad]
+  ;; 2x2 weights (sums of the 3x3 taps landing on each low-resolution neighbour) under key, bias under key.b.
+  (def- ld-conv-phase ((L WvLd) (key str) (p str) (cout i64) (cin i64)) -> WvLd (!io !net !try)
+    (let* ((sess (wvld-sess L)) (cp (cpad cin)) (n (fx* 16 (fx* cout cp)))
+           (raw (ok! (cat "load " p) (st/st-load! sess (wvld-fid L) (cat p ".weight") "bf16")))
+           (wr (alloc! sess "bf16" n)) (bi (alloc! sess "bf16" cout)))
+      (call! sess (list "VD_WPHASE" raw wr cout cin cp))
+      (call! sess (list "FREE" raw))
+      (ok! (cat "load bias " p) (st/st-load-into! sess (wvld-fid L) (cat p ".bias") bi 0))
+      (ld-put (ld-put L key wr "bf16" n) (cat key ".b") bi "bf16" cout)))
+
+  ;; Loads a causal residual block (RMS norms, causal 3x3x3 convs, optional 1x1x1 shortcut) under key prefix k.
+  (def- ld-res ((L WvLd) (k str) (p str) (cin i64) (cout i64)) -> WvLd (!io !net !try)
+    (let* ((L1 (ld1 L (cat k "n1") (cat p "norm1.gamma") "bf16" cin))
+           (L2 (ld-conv L1 (cat k "c1") (cat p "conv1") cout cin 27 cout))
+           (L3 (ld1 L2 (cat k "n2") (cat p "norm2.gamma") "bf16" cout))
+           (L4 (ld-conv L3 (cat k "c2") (cat p "conv2") cout cout 27 cout)))
+      (if (fx= cin cout) L4 (ld-conv L4 (cat k "sc") (cat p "conv_shortcut") cout cin 1 cout))))
+
+  ;; Loads up block i (3 residual blocks + causal temporal conv / spatial upsample conv).
+  (def- ld-up ((L WvLd) (c WvConfig) (i i64)) -> WvLd (!io !net !try)
+    (let* ((d (vdims c)) (cin (nth i d)) (cout (nth (fx+ i 1) d))
+           (p (cat "decoder.up_blocks." (str i) ".")) (k (cat "u" (str i) "."))
+           (L1 (ld-res L (cat k "r0.") (cat p "resnets.0.") cin cout))
+           (L2 (ld-res (ld-res L1 (cat k "r1.") (cat p "resnets.1.") cout cout) (cat k "r2.") (cat p "resnets.2.") cout cout))
+           (L3 (if (fx< i 2) (ld-conv L2 (cat k "tc") (cat p "upsampler.time_conv") (fx* 2 cout) cout 3 (fx* 2 cout)) L2)))
+      (if (fx< i 3) (ld-conv-phase L3 (cat k "up") (cat p "upsampler.resample.1") cout cout) L3)))
+
+  ;; Loads the causal video VAE decoder (+ post-quant conv).
+  (def- ld-vae ((L WvLd) (c WvConfig)) -> WvLd (!io !net !try)
+    (let* ((d (vdims c)) (c0 (car d)) (a "decoder.mid_block.attentions.0.")
+           (L1 (ldlin L "post" (list "post_quant_conv") 48 48 "bf16"))
+           (L2 (ld-conv L1 "cin" "decoder.conv_in" c0 48 27 c0))
+           (L3 (ld-res L2 "m0." "decoder.mid_block.resnets.0." c0 c0))
+           (L4 (ld1 L3 "ag" (cat a "norm.gamma") "bf16" c0))
+           (L5 (ldlin (ldlin L4 "aqkv" (list (cat a "to_qkv")) (fx* 3 c0) c0 "bf16") "aproj" (list (cat a "proj")) c0 c0 "bf16"))
+           (L6 (ld-res L5 "m1." "decoder.mid_block.resnets.1." c0 c0))
+           (L7 (ld-up (ld-up (ld-up (ld-up L6 c 0) c 1) c 2) c 3))
+           (L8 (ld1 L7 "nout" "decoder.norm_out.gamma" "bf16" (nth 4 d))))
+      (ld-conv L8 "cout" "decoder.conv_out" 12 (nth 4 d) 27 16)))
+
+  ;; Loads the DiT (tpath: dir, index json or file) and the VAE decoder (vpath): (ok . WvModel).
+  (def wv-load! ((sess rt/RtSession) (c WvConfig) (tpath str) (vpath str)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((t0 (sys-time-ns))
+           (_p (call! sess (list "VD_PREPARE")))
+           (_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda ()
+                        (let* ((tf (open-any! sess tpath))
+                               (L1 (ld-blocks (ld-glob (make-wvld sess tf (map) 0) c) c 0 (wvconfig-layers c)))
+                               (_c1 (st/st-close! sess tf))
+                               (vf (open-any! sess vpath))
+                               (L2 (ld-vae (make-wvld sess vf (wvld-w L1) (wvld-bytes L1)) c))
+                               (_c2 (st/st-close! sess vf)))
+                          L2)))))
+      (if (eq (at r 0) 'ok)
+        (let* ((L (at r 1)) (hs (map-vals (wvld-w L))) (_k (rt/rt-epoch-pop sess hs))
+               (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+          (cons 'ok (make-wvmodel c (wvld-w L) hs ms (wvld-bytes L))))
+        (let ((_k (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Frees every model slot.
+  (def wv-model-free! ((sess rt/RtSession) (md WvModel)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (wvmodel-handles md)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine (per-geometry activations, RoPE tables, timestep sinusoids, CUDA Graph)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One geometry's buffers (b) and its captured graph id (0 = none).
+  (struct WvEngine
+    (cfg WvConfig)
+    (model WvModel)
+    (geom WvGeom)
+    (b (map str i64))
+    (handles (list i64))
+    (gid i64))
+
+  ;; Buffer handle by key.
+  (def wvengine-buf ((e WvEngine) (k str)) -> i64
+    (hget (wvengine-b e) k))
+
+  ;; Allocation specs for the DiT activations: (key dtype numel [zero]).
+  (def- dit-specs ((c WvConfig) (g WvGeom)) -> (list any)
+    (let* ((dm (wvconfig-dim c)) (S (wv-tokens g)) (nb (wvgeom-nb g)) (R (fx* nb S)) (nt (fx* nb (wvconfig-ntxt c)))
+           (n (wvgeom-steps g)) (lat (wv-lat-numel g)))
+      (list (list "X" "bf16" (fx* R dm)) (list "N" "bf16" (fx* R dm)) (list "Y" "bf16" (fx* R dm))
+            (list "QKV" "bf16" (fx* R (fx* 3 dm))) (list "Q" "bf16" (fx* R dm)) (list "K" "bf16" (fx* R dm))
+            (list "V" "bf16" (fx* R dm)) (list "O" "bf16" (fx* R dm)) (list "LSE" "f32" (fx* R (wvconfig-heads c)))
+            (list "F1" "bf16" (fx* R (wvconfig-ffn c))) (list "PATCH" "bf16" (fx* R 192)) (list "PO" "bf16" (fx* R 192))
+            (list "COS" "f32" (fx* S 128)) (list "SIN" "f32" (fx* S 128)) (list "PE" "bf16" (fx* nt (wvconfig-text c)) t)
+            (list "TXH" "bf16" (fx* nt dm)) (list "CTX" "bf16" (fx* nt dm)) (list "KVX" "bf16" (fx* nt (fx* 2 dm)))
+            (list "TS" "f32" (fx* n 256)) (list "T1" "f32" (fx* n dm)) (list "TE" "f32" (fx* n dm))
+            (list "TEB" "bf16" (fx* n dm)) (list "STE" "bf16" (fx* n dm)) (list "TP" "bf16" (fx* n (fx* 6 dm)))
+            (list "Z0" "f32" lat) (list "LAT" "f32" lat) (list "LAST" "f32" lat t) (list "M0" "f32" lat t)
+            (list "M1" "f32" lat t) (list "M2" "f32" lat t) (list "VEL" "bf16" lat) (list "MEAN" "f32" 48)
+            (list "STD" "f32" 48))))
+
+  ;; Cross-attention K/V slots of every layer (exact FlashAttention-2 sizes).
+  (def- kv-specs ((c WvConfig) (g WvGeom) (l i64) (acc (list any))) -> (list any)
+    (if (fx>= l (wvconfig-layers c))
+      acc
+      (let ((n (fx* (fx* (wvgeom-nb g) (wvconfig-ntxt c)) (wvconfig-dim c))))
+        (kv-specs c g (fx+ l 1) (cons (list (cat "KX" (str l)) "bf16" n) (cons (list (cat "VX" (str l)) "bf16" n) acc))))))
+
+  ;; Up-block stage geometry: (T H W cin cout temporal up) for blocks 0..3.
+  (def- vae-stages ((c WvConfig) (g WvGeom)) -> (list any)
+    (let* ((d (vdims c)) (t0 (wv-lat-frames g)) (h0 (lat-h g)) (w0 (lat-w g))
+           (t1 (fx+ 1 (fx* 2 (fx- t0 1)))) (t2 (fx+ 1 (fx* 2 (fx- t1 1)))))
+      (list (list t0 h0 w0 (nth 0 d) (nth 1 d) 1 1) (list t1 (fx* 2 h0) (fx* 2 w0) (nth 1 d) (nth 2 d) 1 1)
+            (list t2 (fx* 4 h0) (fx* 4 w0) (nth 2 d) (nth 3 d) 0 1) (list t2 (fx* 8 h0) (fx* 8 w0) (nth 3 d) (nth 4 d) 0 0))))
+
+  ;; Frames after a block: 1 + 2 (T - 1) when temporal.
+  (def- tout ((tf i64) (temporal i64)) -> i64 (if (fx= temporal 1) (fx+ 1 (fx* 2 (fx- tf 1))) tf))
+
+  ;; Size needs of one stage: (unused tmp unused pad tc); TMP also holds the 1x1x1 shortcut output.
+  (def- stage-need ((s (list any))) -> (list i64)
+    (let* ((tf (nth 0 s)) (H (nth 1 s)) (wd (nth 2 s)) (ci (nth 3 s)) (co (nth 4 s)) (tm (nth 5 s)) (up (nth 6 s))
+           (to (tout tf tm)) (hw (fx* tf (fx* H wd))))
+      (list 0 (fx* hw co) 0
+            (mx (padn tf H wd (mx ci co)) (if (fx= up 1) (padn to H wd co) 0))
+            (if (fx= tm 1) (p4 (fx- tf 1) H wd (fx* 2 co)) 0))))
+
+  ;; Updates element i of a 3-list to max(old, v).
+  (def- bump ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+    (list (if (fx= i 0) (mx (nth 0 xs) v) (nth 0 xs)) (if (fx= i 1) (mx (nth 1 xs) v) (nth 1 xs))
+          (if (fx= i 2) (mx (nth 2 xs) v) (nth 2 xs))))
+
+  ;; Sizes of the three rotating activation buffers A0..A2 following the ups! roles (cur o1 o2) through the stages.
+  (def- act-sizes ((ss (list any)) (cur i64) (o1 i64) (o2 i64) (sz (list i64))) -> (list i64)
+    (if (null ss)
+      sz
+      (let* ((s (car ss)) (tf (nth 0 s)) (H (nth 1 s)) (wd (nth 2 s)) (co (nth 4 s)) (hw (fx* tf (fx* H wd)))
+             (s1 (bump (bump (bump sz cur (fx* hw (nth 3 s))) o1 (fx* hw co)) o2 (fx* hw co))))
+        (if (fx= (nth 6 s) 0)
+          s1
+          (act-sizes (cdr ss) o2 cur o1 (bump s1 o2 (p4 (tout tf (nth 5 s)) (fx* 2 H) (fx* 2 wd) co)))))))
+
+  ;; Element-wise max of need lists over stages.
+  (def- needs-max ((ss (list any)) (acc (list i64))) -> (list i64)
+    (if (null ss)
+      acc
+      (let ((n (stage-need (car ss))))
+        (needs-max (cdr ss) (list (mx (nth 0 acc) (nth 0 n)) (mx (nth 1 acc) (nth 1 n)) (mx (nth 2 acc) (nth 2 n))
+                                  (mx (nth 3 acc) (nth 3 n)) (mx (nth 4 acc) (nth 4 n)))))))
+
+  ;; Allocation specs for the VAE decoder activations.
+  (def- vae-specs ((c WvConfig) (g WvGeom)) -> (list any)
+    (let* ((d (vdims c)) (c0 (car d)) (t0 (wv-lat-frames g)) (h0 (lat-h g)) (w0 (lat-w g)) (p0 (fx* h0 w0))
+           (P (fx* t0 p0)) (F (wvgeom-frames g)) (hf (fx* 8 h0)) (wf (fx* 8 w0))
+           (nd (needs-max (vae-stages c g) (list (fx* P c0) (fx* P c0) 0 (padn t0 h0 w0 64) 1)))
+           (padmax (mx (nth 3 nd) (padn F hf wf (nth 4 d))))
+           (asz (act-sizes (vae-stages c g) 1 0 2 (list (fx* P c0) (fx* P c0) 8))))
+      (list (list "ZR" "bf16" (fx* P 48)) (list "ZP" "bf16" (fx* P 48)) (list "A0" "bf16" (nth 0 asz))
+            (list "A1" "bf16" (nth 1 asz)) (list "A2" "bf16" (nth 2 asz)) (list "TMP" "bf16" (nth 1 nd))
+            (list "PAD" "bf16" padmax) (list "TC" "bf16" (nth 4 nd))
+            (list "N2" "bf16" (fx* P c0)) (list "QKV2" "bf16" (fx* P (fx* 3 c0))) (list "OATT" "bf16" (fx* P c0))
+            (list "SCORE" "f32" (fx* p0 p0)) (list "PR" "bf16" (fx* p0 p0)) (list "OUTC" "bf16" (p4 F hf wf 16))
+            (list "RGB" "u8" (wv-rgb-numel g)) (list "IMG" "f32" (wv-rgb-numel g)))))
+
+  ;; Total bytes of the VAE decoder activations for a geometry.
+  (def wv-vae-bytes ((c WvConfig) (g WvGeom)) -> i64
+    (spec-bytes (vae-specs c g) 0))
+
+  ;; Sums bytes of allocation specs.
+  (def- spec-bytes ((specs (list any)) (acc i64)) -> i64
+    (if (null specs)
+      acc
+      (let ((sp (car specs)))
+        (spec-bytes (cdr specs) (fx+ acc (fx* (nth 2 sp) (cond ((equal (nth 1 sp) "f32") 4) ((equal (nth 1 sp) "u8") 1) (t 2))))))))
+
+  ;; Allocates every spec: (map key handle).
+  (def- alloc-specs ((sess rt/RtSession) (specs (list any)) (m (map str i64))) -> (map str i64) (!io !net !try)
+    (if (null specs)
+      m
+      (let* ((sp (car specs))
+             (h (if (fx> (length sp) 3) (zalloc! sess (nth 1 sp) (nth 2 sp)) (alloc! sess (nth 1 sp) (nth 2 sp)))))
+        (alloc-specs sess (cdr specs) (put m (nth 0 sp) h)))))
+
+  ;; Writes the timestep sinusoid of every schedule step into TS rows.
+  (def- tproj-rows! ((sess rt/RtSession) (g WvGeom) (h i64) (k i64)) -> bool (!io !net !try)
+    (if (fx>= k (wvgeom-steps g))
+      t
+      (progn (call! sess (list "VD_TPROJ" (po h (fx* k 256)) (wvgeom-steps g) k (wvgeom-shift g)))
+             (tproj-rows! sess g h (fx+ k 1)))))
+
+  ;; Checks the geometry constraints of the model.
+  (def- geom-ok ((g WvGeom)) -> bool
+    (and (fx= (fxmod (fx- (wvgeom-frames g) 1) 4) 0) (fx>= (wvgeom-frames g) 1) (fx= (fxmod (wvgeom-height g) 32) 0)
+         (fx= (fxmod (wvgeom-width g) 32) 0) (fx> (wvgeom-height g) 0) (fx> (wvgeom-width g) 0)
+         (fx>= (wvgeom-steps g) 1) (fx<= (wvgeom-steps g) 200)))
+
+  ;; Creates an engine for a geometry: buffers, RoPE tables and timestep sinusoids: (ok . WvEngine).
+  (def wv-engine-new! ((sess rt/RtSession) (md WvModel) (g WvGeom)) -> (pair sym any) (!io !net !try)
+    (if (not (geom-ok g))
+      (cons 'err "wan_video_serve: frames must be 1 + 4k, height / width multiples of 32, steps 1..200")
+      (let* ((c (wvmodel-cfg md))
+             (_e (rt/rt-epoch-push sess))
+             (r (xa-try (lambda ()
+                          (let* ((m0 (alloc-specs sess (dit-specs c g) (map)))
+                                 (m1 (alloc-specs sess (kv-specs c g 0 nil) m0))
+                                 (m2 (alloc-specs sess (vae-specs c g) m1)))
+                            (call! sess (list "VD_ROPE_TABLE" (hget m2 "COS") (hget m2 "SIN") (wv-lat-frames g)
+                                              (fx/ (lat-h g) 2) (fx/ (lat-w g) 2)))
+                            (tproj-rows! sess g (hget m2 "TS") 0)
+                            m2)))))
+        (if (eq (at r 0) 'ok)
+          (let* ((b (at r 1)) (hs (map-vals b)) (_k (rt/rt-epoch-pop sess hs)))
+            (cons 'ok (make-wvengine c md g b hs 0)))
+          (let ((_k (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1))))))))
+
+  ;; Frees the engine's buffers and graph.
+  (def wv-engine-free! ((sess rt/RtSession) (e WvEngine)) -> bool (!io !net !try)
+    (let ((_g (if (fx> (wvengine-gid e) 0) (cg/cg-free! sess (wvengine-gid e)) nil)))
+      (l3/l3-free-all! sess (wvengine-handles e))))
+
+  ;; Loads prompt / negative embeddings, z0 and latent mean / std from a conditioning safetensors file.
+  (def wv-set-cond! ((sess rt/RtSession) (e WvEngine) (path str)) -> bool (!io !fs-ro !net !try)
+    (let* ((fid (car (ok! (cat "open " path) (st/st-open! sess path))))
+           (c (wvengine-cfg e)) (pe (wvengine-buf e "PE")))
+      (ok! "prompt_embeds" (st/st-load-into! sess fid "prompt_embeds" pe 0))
+      (if (fx= (wvgeom-nb (wvengine-geom e)) 2)
+        (ok! "negative_embeds" (st/st-load-into! sess fid "negative_embeds" pe (fx* (wvconfig-ntxt c) (wvconfig-text c))))
+        nil)
+      (ok! "z0" (st/st-load-into! sess fid "z0" (wvengine-buf e "Z0") 0))
+      (ok! "latents_mean" (st/st-load-into! sess fid "latents_mean" (wvengine-buf e "MEAN") 0))
+      (ok! "latents_std" (st/st-load-into! sess fid "latents_std" (wvengine-buf e "STD") 0))
+      (ok! "close" (st/st-close! sess fid))
+      t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DiT building blocks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Model weight map of an engine.
+  (def- wmap ((e WvEngine)) -> (map str i64)
+    (wvmodel-w (wvengine-model e)))
+
+  ;; C[M,N] (ldc) = A[M,K] (lda) x W^T (+bias, gelu-tanh) for weight key wk.
+  (def- lin! ((sess rt/RtSession) (e WvEngine) (wk str) (ep str) (a str) (lda i64) (c str) (ldc i64) (m i64) (n i64)
+              (k i64)) -> bool (!io !net !try)
+    (let* ((w (wmap e)) (bias (if (equal ep "none") "0" (str (hget w (cat wk ".b"))))))
+      (call! sess (list "VD_GEMM" ep a lda (hget w wk) k bias c ldc m n k 1))
+      t))
+
+  ;; f32 table row j of weight key wk (scale-shift tables).
+  (def- tab ((e WvEngine) (wk str) (jj i64)) -> str
+    (po (hget (wmap e) wk) (fx* jj (wvconfig-dim (wvengine-cfg e)))))
+
+  ;; bf16 time-projection chunk j of step k.
+  (def- tpj ((e WvEngine) (k i64) (jj i64)) -> str
+    (po (wvengine-buf e "TP") (fx* (fx+ (fx* k 6) jj) (wvconfig-dim (wvengine-cfg e)))))
+
+  ;; Token rows R = nb * S.
+  (def- rows ((e WvEngine)) -> i64
+    (fx* (wvgeom-nb (wvengine-geom e)) (wv-tokens (wvengine-geom e))))
+
+  ;; VD_LN_MOD over the R token rows of X (residual Y), writing N.
+  (def- lnmod! ((sess rt/RtSession) (e WvEngine) (res i64) (ga str) (gb str) (norm i64) (sha str) (shb str) (sca str)
+                (scb str)) -> bool (!io !net !try)
+    (let ((dm (wvconfig-dim (wvengine-cfg e))))
+      (call! sess (list "VD_LN_MOD" (wvengine-buf e "X") dm (if (fx= res 0) "0" (str (wvengine-buf e "Y"))) dm res ga gb
+                        norm sha shb sca scb (wvengine-buf e "N") dm (rows e) dm "0.000001"))
+      t))
+
+  ;; FlashAttention-2 of Q over (k, v) with skv keys, written token-major into N.
+  (def- attn! ((sess rt/RtSession) (e WvEngine) (k i64) (v i64) (skv i64)) -> bool (!io !net !try)
+    (let* ((c (wvengine-cfg e)) (H (wvconfig-heads c)) (g (wvengine-geom e)) (S (wv-tokens g)) (o (wvengine-buf e "O")))
+      (call! sess (list "FLASH_ATTN_FWD" (wvengine-buf e "Q") k v o (wvengine-buf e "LSE") 0 (wvgeom-nb g) H H S skv 128
+                        "0.08838834764831845" 0))
+      (call! sess (list "VD_BHSD_TO_TOK" o (wvengine-buf e "N") (wvconfig-dim c) H S (wvgeom-nb g)))
+      t))
+
+  ;; Transformer block l at step k (N holds the block's modulated input on entry and the next block's on exit).
+  (def- block! ((sess rt/RtSession) (e WvEngine) (k i64) (l i64)) -> bool (!io !net !try)
+    (let* ((c (wvengine-cfg e)) (dm (wvconfig-dim c)) (ff (wvconfig-ffn c)) (H (wvconfig-heads c)) (R (rows e))
+           (S (wv-tokens (wvengine-geom e))) (p (cat (str l) ".")) (w (wmap e)) (sst (cat p "sst"))
+           (N (str (wvengine-buf e "N"))) (Y (str (wvengine-buf e "Y"))) (last (fx= l (fx- (wvconfig-layers c) 1))))
+      (lin! sess e (cat p "qkv") "bias" N dm (str (wvengine-buf e "QKV")) (fx* 3 dm) R (fx* 3 dm) dm)
+      (call! sess (list "VD_QKNORM_ROPE" (wvengine-buf e "QKV") (fx* 3 dm) 0 dm (fx* 2 dm) (hget w (cat p "nq1"))
+                        (hget w (cat p "nk1")) (wvengine-buf e "COS") (wvengine-buf e "SIN") (wvengine-buf e "Q")
+                        (wvengine-buf e "K") (wvengine-buf e "V") R S H "0.000001"))
+      (attn! sess e (wvengine-buf e "K") (wvengine-buf e "V") S)
+      (lin! sess e (cat p "o1") "bias" N dm Y dm R dm dm)
+      (lnmod! sess e 1 (tab e sst 2) (tpj e k 2) 2 (str (hget w (cat p "n2b"))) "0" (str (hget w (cat p "n2w"))) "0")
+      (lin! sess e (cat p "q2") "bias" N dm Y dm R dm dm)
+      (call! sess (list "VD_QKNORM_ROPE" Y dm 0 -1 -1 (hget w (cat p "nq2")) 0 0 0 (wvengine-buf e "Q") 0 0 R S H
+                        "0.000001"))
+      (attn! sess e (wvengine-buf e (cat "KX" (str l))) (wvengine-buf e (cat "VX" (str l))) (wvconfig-ntxt c))
+      (lin! sess e (cat p "o2") "bias" N dm Y dm R dm dm)
+      (lnmod! sess e 2 "0" "0" 1 (tab e sst 3) (tpj e k 3) (tab e sst 4) (tpj e k 4))
+      (lin! sess e (cat p "f1") "gelu_bias" N dm (str (wvengine-buf e "F1")) ff R ff dm)
+      (lin! sess e (cat p "f2") "bias" (str (wvengine-buf e "F1")) ff Y dm R dm ff)
+      (if last
+        (let ((teb (po (wvengine-buf e "TEB") (fx* k dm))))
+          (lnmod! sess e 1 (tab e sst 5) (tpj e k 5) 1 (tab e "sso" 0) teb (tab e "sso" 1) teb))
+        (let ((nx (cat (str (fx+ l 1)) ".sst")))
+          (lnmod! sess e 1 (tab e sst 5) (tpj e k 5) 1 (tab e nx 0) (tpj e k 0) (tab e nx 1) (tpj e k 1))))))
+
+  ;; Runs blocks l..n-1 of step k.
+  (def- blocks! ((sess rt/RtSession) (e WvEngine) (k i64) (l i64) (n i64)) -> bool (!io !net !try)
+    (if (fx>= l n) t (progn (block! sess e k l) (blocks! sess e k (fx+ l 1) n))))
+
+  ;; Cross-attention K/V of layers l..n-1 from the text context (both CFG branches).
+  (def- cross-kv! ((sess rt/RtSession) (e WvEngine) (l i64) (n i64)) -> bool (!io !net !try)
+    (if (fx>= l n)
+      t
+      (let* ((c (wvengine-cfg e)) (dm (wvconfig-dim c)) (nt (fx* (wvgeom-nb (wvengine-geom e)) (wvconfig-ntxt c)))
+             (kvx (wvengine-buf e "KVX")) (p (cat (str l) ".")))
+        (lin! sess e (cat p "kv2") "bias" (str (wvengine-buf e "CTX")) dm (str kvx) (fx* 2 dm) nt (fx* 2 dm) dm)
+        (call! sess (list "VD_QKNORM_ROPE" kvx (fx* 2 dm) -1 0 dm 0 (hget (wmap e) (cat p "nk2")) 0 0 0
+                          (wvengine-buf e (cat "KX" (str l))) (wvengine-buf e (cat "VX" (str l))) nt (wvconfig-ntxt c)
+                          (wvconfig-heads c) "0.000001"))
+        (cross-kv! sess e (fx+ l 1) n))))
+
+  ;; f32 GEMM C = A x W^T + b (time embedder; full f32 precision).
+  (def- lin32! ((sess rt/RtSession) (e WvEngine) (wk str) (a i64) (lda i64) (c i64) (m i64) (n i64) (k i64)) -> bool
+    (!io !net !try)
+    (let ((w (wmap e)))
+      (call! sess (list "VD_GEMM" "bias" a lda (hget w wk) k (hget w (cat wk ".b")) c n m n k 1))
+      t))
+
+  ;; Step-invariant preparation: time embeddings + AdaLN projections of all steps, text context, cross-attention
+  ;; K/V of all layers, latent initialization.
+  (def wv-run-prep! ((sess rt/RtSession) (e WvEngine)) -> bool (!io !net !try)
+    (let* ((c (wvengine-cfg e)) (g (wvengine-geom e)) (dm (wvconfig-dim c)) (n (wvgeom-steps g)) (nd (fx* n dm))
+           (nt (fx* (wvgeom-nb g) (wvconfig-ntxt c))) (T1 (wvengine-buf e "T1")) (TE (wvengine-buf e "TE"))
+           (TEB (wvengine-buf e "TEB")) (STE (wvengine-buf e "STE")) (TXH (wvengine-buf e "TXH")))
+      (lin32! sess e "t1" (wvengine-buf e "TS") 256 T1 n dm 256)
+      (call! sess (list "VD_EW32" 0 T1 T1 0 nd))
+      (lin32! sess e "t2" T1 dm TE n dm dm)
+      (call! sess (list "VD_EW32" 1 TE 0 TEB nd))
+      (call! sess (list "VD_EW" 0 TEB 0 STE nd 0))
+      (lin! sess e "tp" "bias" (str STE) dm (str (wvengine-buf e "TP")) (fx* 6 dm) n (fx* 6 dm) dm)
+      (lin! sess e "x1" "gelu_bias" (str (wvengine-buf e "PE")) (wvconfig-text c) (str TXH) dm nt dm (wvconfig-text c))
+      (lin! sess e "x2" "bias" (str TXH) dm (str (wvengine-buf e "CTX")) dm nt dm dm)
+      (cross-kv! sess e 0 (wvconfig-layers c))
+      (call! sess (list "VD_EW32" 2 (wvengine-buf e "Z0") (wvengine-buf e "LAT") 0 (wv-lat-numel g)))
+      t))
+
+  ;; Rotating UniPC x0-history buffer of step i (i may be -2..steps).
+  (def- mbuf ((e WvEngine) (i i64)) -> i64
+    (wvengine-buf e (cat "M" (str (fxmod (fx+ i 3) 3)))))
+
+  ;; Velocity of step k (DiT on LAT) followed by the CFG + UniPC update of LAT.
+  (def wv-run-step! ((sess rt/RtSession) (e WvEngine) (k i64)) -> bool (!io !net !try)
+    (let* ((c (wvengine-cfg e)) (g (wvengine-geom e)) (dm (wvconfig-dim c)) (R (rows e)) (sst "0.sst"))
+      (call! sess (list "VD_PATCHIFY" (wvengine-buf e "LAT") (wvengine-buf e "PATCH") 48 (wv-lat-frames g) (lat-h g)
+                        (lat-w g) (wvgeom-nb g)))
+      (lin! sess e "pe" "bias" (str (wvengine-buf e "PATCH")) 192 (str (wvengine-buf e "X")) dm R dm 192)
+      (lnmod! sess e 0 "0" "0" 1 (tab e sst 0) (tpj e k 0) (tab e sst 1) (tpj e k 1))
+      (blocks! sess e k 0 (wvconfig-layers c))
+      (lin! sess e "po" "bias" (str (wvengine-buf e "N")) dm (str (wvengine-buf e "PO")) 192 R 192 dm)
+      (call! sess (list "VD_UNIPC" (wvengine-buf e "PO") 192 (wvengine-buf e "LAT") (wvengine-buf e "LAST") (mbuf e (fx- k 1))
+                        (mbuf e (fx- k 2)) (mbuf e k) (wvengine-buf e "VEL") 48 (wv-lat-frames g) (lat-h g) (lat-w g)
+                        (wvgeom-nb g) (wvgeom-guidance g) (wvgeom-steps g) k (wvgeom-shift g)))
+      t))
+
+  ;; Steps k..steps-1.
+  (def wv-run-steps! ((sess rt/RtSession) (e WvEngine) (k i64)) -> bool (!io !net !try)
+    (if (fx>= k (wvgeom-steps (wvengine-geom e))) t (progn (wv-run-step! sess e k) (wv-run-steps! sess e (fx+ k 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Causal 3D video VAE decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Implicit-GEMM conv with weight key wk (res 0 = none); mode 0 causal 3x3x3, 1 per-frame 3x3, 2 temporal, 3 1x1x1;
+  ;; rft 1 / 2 = res is the low-resolution block input of a fused DupUp3D shortcut with rcin channels.
+  (def- conv! ((sess rt/RtSession) (e WvEngine) (wk str) (in i64) (res i64) (out i64) (mode i64) (tf i64) (H i64)
+               (wd i64) (cin i64) (cout i64) (rft i64) (rcin i64)) -> bool (!io !net !try)
+    (let ((wm (wmap e)))
+      (call! sess (list "VD_CONV" in (hget wm wk) (hget wm (cat wk ".b")) res out mode tf H wd cin cout 0 rft rcin))
+      t))
+
+  ;; Causal RMS norm (+ SiLU) of plain x into out (padded when pad = 1).
+  (def- rmsn! ((sess rt/RtSession) (e WvEngine) (wk str) (x i64) (out i64) (tf i64) (H i64) (wd i64) (C i64) (pad i64)
+               (silu i64)) -> bool (!io !net !try)
+    (call! sess (list "VD_RMSN" x (hget (wmap e) wk) out tf H wd C pad silu))
+    t)
+
+  ;; Causal residual block under key prefix k: x [T, H, W, cin] -> out [T, H, W, cout].
+  (def- res! ((sess rt/RtSession) (e WvEngine) (k str) (x i64) (out i64) (tf i64) (H i64) (wd i64) (cin i64) (cout i64))
+    -> bool (!io !net !try)
+    (let ((pad (wvengine-buf e "PAD")) (tb (wvengine-buf e "TMP")))
+      (rmsn! sess e (cat k "n1") x pad tf H wd cin 1 1)
+      (conv! sess e (cat k "c1") pad 0 tb 0 tf H wd cin cout 0 0)
+      (rmsn! sess e (cat k "n2") tb pad tf H wd cout 1 1)
+      ;; TMP is dead once norm2 has read it, so the 1x1x1 shortcut writes into it.
+      (let ((res (if (fx= cin cout) x (progn (conv! sess e (cat k "sc") x 0 tb 3 tf H wd cin cout 0 0) tb))))
+        (conv! sess e (cat k "c2") pad res out 0 tf H wd cout cout 0 0))))
+
+  ;; Mid-block per-frame single-head attention (head_dim = C): out = x + proj(softmax(QK^T / sqrt(C)) V).
+  (def- vattn! ((sess rt/RtSession) (e WvEngine) (x i64) (out i64) (tf i64) (H i64) (wd i64) (C i64)) -> bool
+    (!io !net !try)
+    (let* ((P (fx* H wd)) (n2 (wvengine-buf e "N2")) (tb (wvengine-buf e "TMP")) (M (fx* tf P)))
+      (rmsn! sess e "ag" x n2 tf H wd C 0 0)
+      (lin! sess e "aqkv" "bias" (str n2) C (str (wvengine-buf e "QKV2")) (fx* 3 C) M (fx* 3 C) C)
+      (vattn-frames! sess e P C 0 tf)
+      (lin! sess e "aproj" "bias" (str (wvengine-buf e "OATT")) C (str tb) C M C C)
+      (call! sess (list "VD_EW" 1 tb x out (fx* M C) 0))
+      t))
+
+  ;; Attention of frames f..T-1 (f32 scores -> bf16 softmax -> P V into OATT).
+  (def- vattn-frames! ((sess rt/RtSession) (e WvEngine) (P i64) (C i64) (f i64) (tf i64)) -> bool (!io !net !try)
+    (if (fx>= f tf)
+      t
+      (let* ((q (wvengine-buf e "QKV2")) (c3 (fx* 3 C)) (base (fx* f (fx* P c3))) (score (wvengine-buf e "SCORE"))
+             (pr (wvengine-buf e "PR")) (scale (f64/ 1.0 (f64sqrt (f64 C)))))
+        (call! sess (list "VD_GEMM" "none" (po q base) c3 (po q (fx+ base C)) c3 0 score P P P C 1))
+        (call! sess (list "VD_SOFTMAX" score pr P P scale))
+        (call! sess (list "VD_GEMM" "none" pr P (po q (fx+ base (fx* 2 C))) c3 0 (po (wvengine-buf e "OATT") (fx* f (fx* P C)))
+                          C P C P 0))
+        (vattn-frames! sess e P C (fx+ f 1) tf))))
+
+  ;; Nearest-2x upsample + 3x3 conv of PAD (padded low-resolution frames) into out as four sub-pixel phase convolutions
+  ;; (2x2 taps each, 2.25x fewer FLOPs than convolving the upsampled frames), DupUp3D shortcut of res fused in.
+  (def- upconv! ((sess rt/RtSession) (e WvEngine) (wk str) (res i64) (out i64) (tf i64) (H i64) (wd i64) (co i64)
+                 (rft i64) (rcin i64) (ph i64)) -> bool (!io !net !try)
+    (if (fx>= ph 4)
+      t
+      (let ((wm (wmap e)))
+        (call! sess (list "VD_CONV" (wvengine-buf e "PAD") (po (hget wm wk) (fx* ph (fx* 4 (fx* co co))))
+                          (hget wm (cat wk ".b")) res out (fx+ 4 ph) tf H wd co co 0 rft rcin))
+        (upconv! sess e wk res out tf H wd co rft rcin (fx+ ph 1)))))
+
+  ;; Up block i of stage s from activation x0 (spare a1, a2): r0 x0 -> a1, r1 a1 -> a2, r2 a2 -> a1, then (when the
+  ;; block upsamples) causal temporal conv + 2x interleave into the low-resolution PAD and the upsampler's 3x3 conv as
+  ;; four sub-pixel phase convs into a2 with the DupUp3D shortcut of x0 fused into their epilogues. Returns the buffer
+  ;; holding the block output.
+  (def- up! ((sess rt/RtSession) (e WvEngine) (i i64) (s (list any)) (x0 i64) (a1 i64) (a2 i64)) -> i64 (!io !net !try)
+    (let* ((tf (nth 0 s)) (H (nth 1 s)) (wd (nth 2 s)) (ci (nth 3 s)) (co (nth 4 s)) (tm (nth 5 s)) (k (cat "u" (str i) "."))
+           (pad (wvengine-buf e "PAD")) (tc (wvengine-buf e "TC")))
+      (res! sess e (cat k "r0.") x0 a1 tf H wd ci co)
+      (res! sess e (cat k "r1.") a1 a2 tf H wd co co)
+      (res! sess e (cat k "r2.") a2 a1 tf H wd co co)
+      (if (fx= (nth 6 s) 0)
+        a1
+        (progn
+          (if (fx= tm 1) (conv! sess e (cat k "tc") a1 0 tc 2 tf H wd co (fx* 2 co) 0 0) nil)
+          (call! sess (list "VD_UPSAMPLE" a1 (if (and (fx= tm 1) (fx> tf 1)) (str tc) "0") pad tf H wd co tm 1))
+          (upconv! sess e (cat k "up") x0 a2 (tout tf tm) H wd co (if (fx= tm 1) 2 1) ci 0)
+          a2))))
+
+  ;; Up blocks i..3 starting from buffer cur (spares o1, o2): returns the final activation buffer.
+  (def- ups! ((sess rt/RtSession) (e WvEngine) (ss (list any)) (i i64) (cur i64) (o1 i64) (o2 i64)) -> i64
+    (!io !net !try)
+    (if (null ss)
+      cur
+      (let ((out (up! sess e i (car ss) cur o1 o2)))
+        (if (fx= out o2) (ups! sess e (cdr ss) (fx+ i 1) out cur o1) (ups! sess e (cdr ss) (fx+ i 1) out cur o2)))))
+
+  ;; Decodes LAT into RGB (u8 [F, H, W, 3]) and IMG (f32 video in [-1, 1]).
+  (def wv-run-vae! ((sess rt/RtSession) (e WvEngine)) -> bool (!io !net !try)
+    (let* ((c (wvengine-cfg e)) (g (wvengine-geom e)) (d (vdims c)) (c0 (car d)) (tf (wv-lat-frames g)) (H (lat-h g))
+           (wd (lat-w g)) (P (fx* tf (fx* H wd))) (a0 (wvengine-buf e "A0")) (a1 (wvengine-buf e "A1"))
+           (a2 (wvengine-buf e "A2")) (pad (wvengine-buf e "PAD")) (zp (wvengine-buf e "ZP")) (wm (wmap e)))
+      (call! sess (list "VD_VAE_PREP" (wvengine-buf e "LAT") (wvengine-buf e "MEAN") (wvengine-buf e "STD")
+                        (wvengine-buf e "ZR") 48 P))
+      (call! sess (list "VD_GEMM" "none" (wvengine-buf e "ZR") 48 (hget wm "post") 48 0 zp 48 P 48 48 1))
+      (call! sess (list "VD_TO_PADDED" zp (hget wm "post.b") pad tf H wd 48 64))
+      (conv! sess e "cin" pad 0 a0 0 tf H wd 64 c0 0 0)
+      (res! sess e "m0." a0 a1 tf H wd c0 c0)
+      (vattn! sess e a1 a0 tf H wd c0)
+      (res! sess e "m1." a0 a1 tf H wd c0 c0)
+      (let* ((out (ups! sess e (vae-stages c g) 0 a1 a0 a2)) (F (wvgeom-frames g)) (hf (fx* 8 H)) (wf (fx* 8 wd))
+             (oc (wvengine-buf e "OUTC")))
+        (rmsn! sess e "nout" out pad F hf wf (nth 4 d) 1 1)
+        (conv! sess e "cout" pad 0 oc 0 F hf wf (nth 4 d) 16 0 0)
+        (call! sess (list "VD_UNPATCH_RGB" oc (wvengine-buf e "RGB") (wvengine-buf e "IMG") F hf wf 16)))
+      t))
+
+  ;; Issues the whole video eagerly: prep, every step, VAE decode.
+  (def wv-run-eager! ((sess rt/RtSession) (e WvEngine)) -> bool (!io !net !try)
+    (wv-run-prep! sess e)
+    (wv-run-steps! sess e 0)
+    (wv-run-vae! sess e))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA Graph, outputs and parity
+  ;; ---------------------------------------------------------------------------
+
+  ;; Captures one part ('prep, 'step k, 'den = prep + all steps, 'vae, or 'all = the whole video) as its own CUDA Graph
+  ;; (plans, scratch and modules must be warm): (ok . gid).
+  (def wv-capture-part! ((sess rt/RtSession) (e WvEngine) (part sym) (k i64)) -> (pair sym any) (!io !net !try)
+    (let ((b (cg/cg-begin! sess)))
+      (if (eq (car b) 'err)
+        b
+        (let* ((r (xa-try (lambda ()
+                            (cond ((eq part 'prep) (wv-run-prep! sess e))
+                                  ((eq part 'step) (wv-run-step! sess e k))
+                                  ((eq part 'vae) (wv-run-vae! sess e))
+                                  ((eq part 'den) (progn (wv-run-prep! sess e) (wv-run-steps! sess e 0)))
+                                  (t (wv-run-eager! sess e))))))
+               (g (cg/cg-end! sess)))
+          (cond ((not (eq (at r 0) 'ok)) (cons 'err (cat "capture: " (str (at r 1)))))
+                (t g))))))
+
+  ;; Warms every plan with one eager video, then captures the whole video as one CUDA Graph: (ok . WvEngine).
+  (def wv-capture! ((sess rt/RtSession) (e WvEngine)) -> (pair sym any) (!io !net !try)
+    (let* ((_w (wv-run-eager! sess e))
+           (_s (call! sess (list "SYNC")))
+           (g (wv-capture-part! sess e 'all 0)))
+      (if (eq (car g) 'err)
+        g
+        (cons 'ok (make-wvengine (wvengine-cfg e) (wvengine-model e) (wvengine-geom e) (wvengine-b e)
+                                 (wvengine-handles e) (cdr g))))))
+
+  ;; Replays graph gid n times back to back and synchronizes: wall-clock ns.
+  (def wv-replay-gid! ((sess rt/RtSession) (gid i64) (n i64)) -> i64 (!io !net !try)
+    (let* ((t0 (sys-time-ns)) (r (cg/cg-run! sess gid t n)) (t1 (sys-time-ns)))
+      (ok! "graph replay" r)
+      (fx- t1 t0)))
+
+  ;; Replays the captured video graph (synchronously): wall-clock ns.
+  (def wv-replay! ((sess rt/RtSession) (e WvEngine)) -> i64 (!io !net !try)
+    (wv-replay-gid! sess (wvengine-gid e) 1))
+
+  ;; Writes the decoded RGB frames as a looping animated GIF.
+  (def wv-save-gif! ((sess rt/RtSession) (e WvEngine) (fps i64) (path str)) -> bool (!io !net !try)
+    (let ((g (wvengine-geom e)))
+      (call! sess (list "VD_SAVE_GIF" (wvengine-buf e "RGB") (wvgeom-frames g) (wvgeom-height g) (wvgeom-width g) fps path))
+      t))
+
+  ;; Writes decoded frame f as PNG.
+  (def wv-save-frame-png! ((sess rt/RtSession) (e WvEngine) (f i64) (path str)) -> bool (!io !net !try)
+    (let* ((g (wvengine-geom e)) (fsz (fx* (wvgeom-height g) (fx* (wvgeom-width g) 3))))
+      (call! sess (list "VD_SAVE_PNG" (po (wvengine-buf e "RGB") (fx* f fsz)) (wvgeom-height g) (wvgeom-width g) path))
+      t))
+
+  ;; Writes a filmstrip PNG of n evenly spaced frames: row 1 = the engine's RGB, row 2 = slot other (0 = none).
+  (def wv-filmstrip! ((sess rt/RtSession) (e WvEngine) (other i64) (n i64) (scale i64) (path str)) -> bool (!io !net !try)
+    (let ((g (wvengine-geom e)))
+      (call! sess (list "VD_FILMSTRIP" (wvengine-buf e "RGB") other (wvgeom-frames g) (wvgeom-height g) (wvgeom-width g) n
+                        scale path))
+      t))
+
+  ;; Parity statistics between two device tensors of n elements: (map key value) (rel_l2, cos, mean_abs, max_abs,
+  ;; psnr255 and their integer-scaled *_e9 / psnr255_e6 copies).
+  (def wv-compare! ((sess rt/RtSession) (a str) (b str) (n i64)) -> (map str str) (!io !net !try)
+    (kv-parse (s/split-ws (call! sess (list "VD_COMPARE" a b n))) (map)))
+
+  ;; Compares engine buffer key (first n elements, optional element offset) with a reference slot.
+  (def wv-compare-buf! ((sess rt/RtSession) (e WvEngine) (key str) (off i64) (ref str) (n i64)) -> (map str str)
+    (!io !net !try)
+    (wv-compare! sess (po (wvengine-buf e key) off) ref n))
+
+  ;; key=value tokens into a map.
+  (def- kv-parse ((toks (list str)) (m (map str str))) -> (map str str)
+    (if (null toks)
+      m
+      (let* ((tok (car toks)) (p (s/index-of tok "=")))
+        (kv-parse (cdr toks) (if (fx> p 0) (put m (sub tok 0 p) (sub tok (fx+ p 1) (len tok))) m)))))
+)

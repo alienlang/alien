@@ -1,0 +1,153 @@
+;;; FIPS 180-4 SHA-1 and RFC 2104 / RFC 2202 HMAC-SHA1 builtin verification
+;;; (`bytes-sha1` and `bytes-hmac-sha1`): official FIPS 180-4 KATs (including 1,000,000x 'a'),
+;;; all 7 RFC 2202 HMAC-SHA1 test cases, 357-case differential sweep pinned against Python
+;;; hashlib.sha1 / hmac, large 64 KiB+ inputs, first-class closures, and runtime type checks.
+(import crypto :as c)
+
+;; Non-periodic binary pattern for differential length and key sweeps.
+(def- pattern ((buf !strbuf) (i i64) (n i64)) -> str
+  (if (fx= i n)
+    (strbuf-to-str buf)
+    (pattern (strbuf-push-byte! buf (fxand (fx+ (fx+ (fx* i 73) (fx* (fxshr i 8) 19)) 37) 255)) (fx+ i 1) n)))
+
+;; Construct a byte string of consecutive bytes [lo, lo + n).
+(def- range-bytes ((buf !strbuf) (lo i64) (i i64) (n i64)) -> str
+  (if (fx= i n) (strbuf-to-str buf) (range-bytes (strbuf-push-byte! buf (fx+ lo i)) lo (fx+ i 1) n)))
+
+;; Construct a string of n copies of byte b.
+(def- rep-byte ((buf !strbuf) (b i64) (n i64)) -> str
+  (if (fx= n 0) (strbuf-to-str buf) (rep-byte (strbuf-push-byte! buf b) b (fx- n 1))))
+
+;; Build a 1,000,000-byte string of 'a' by appending 1000-byte chunks.
+(def- make-1m-a ((buf !strbuf) (chunk str) (rem i64)) -> str
+  (if (fx= rem 0) (strbuf-to-str buf) (make-1m-a (strbuf-push-str! buf chunk) chunk (fx- rem 1))))
+
+;; Assert exact equality of two strings, failing immediately with the check name on mismatch.
+(def- check ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat label ": SHA-1 mismatch want=" want " got=" got))))
+
+;; Verify all 5 official FIPS 180-4 SHA-1 known-answer vectors including 1,000,000x 'a'.
+(def- check-fips-kats () -> bool
+  (let* ((a1000 (rep-byte (strbuf-new 1000) 97 1000))
+         (a1m (make-1m-a (strbuf-new 1000000) a1000 1000)))
+    (check "fips-empty" "da39a3ee5e6b4b0d3255bfef95601890afd80709" (c/hex-encode (bytes-sha1 "")))
+    (check "fips-abc" "a9993e364706816aba3e25717850c26c9cd0d89d" (c/hex-encode (bytes-sha1 "abc")))
+    (check "fips-448bit" "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+      (c/hex-encode (bytes-sha1 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")))
+    (check "fips-896bit" "a49b2446a02c645bf419f995b67091253a04a259"
+      (c/hex-encode
+        (bytes-sha1
+          "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")))
+    (check "fips-1m-a" "34aa973cd4c4daa4f61eeb2bdbad27316534016f" (c/hex-encode (bytes-sha1 a1m)))
+    (check "sha1-len-20" "20" (str (len (bytes-sha1 "abc"))))
+    (check "sha1-closure" (bytes-sha1 "abc") (funcall bytes-sha1 "abc"))))
+
+;; Verify all 7 RFC 2202 HMAC-SHA1 known-answer test cases and first-class closure invocation.
+(def- check-rfc2202-kats () -> bool
+  (let ((k1 (rep-byte (strbuf-new 20) 11 20))
+        (k3 (rep-byte (strbuf-new 20) 170 20))
+        (d3 (rep-byte (strbuf-new 50) 221 50))
+        (k4 (range-bytes (strbuf-new 25) 1 0 25))
+        (d4 (rep-byte (strbuf-new 50) 205 50))
+        (k5 (rep-byte (strbuf-new 20) 12 20))
+        (k6 (rep-byte (strbuf-new 80) 170 80)))
+    (check "rfc2202-tc1" "b617318655057264e28bc0b6fb378c8ef146be00" (c/hex-encode (bytes-hmac-sha1 k1 "Hi There")))
+    (check "rfc2202-tc2" "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+      (c/hex-encode (bytes-hmac-sha1 "Jefe" "what do ya want for nothing?")))
+    (check "rfc2202-tc3" "125d7342b9ac11cd91a39af48aa17b4f63f175d3" (c/hex-encode (bytes-hmac-sha1 k3 d3)))
+    (check "rfc2202-tc4" "4c9007f4026250c6bc8414f9bf50c86c2d7235da" (c/hex-encode (bytes-hmac-sha1 k4 d4)))
+    (check "rfc2202-tc5" "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04"
+      (c/hex-encode (bytes-hmac-sha1 k5 "Test With Truncation")))
+    (check "rfc2202-tc6" "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+      (c/hex-encode (bytes-hmac-sha1 k6 "Test Using Larger Than Block-Size Key - Hash Key First")))
+    (check "rfc2202-tc7" "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"
+      (c/hex-encode
+        (bytes-hmac-sha1 k6 "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data")))
+    (check "hmac-len-20" "20" (str (len (bytes-hmac-sha1 "Jefe" "what do ya want for nothing?"))))
+    (check "hmac-closure" (bytes-hmac-sha1 k1 "Hi There") (funcall bytes-hmac-sha1 k1 "Hi There"))))
+
+;; Verify multi-kilobyte inputs crossing 64 KiB block boundaries against pinned Python digests.
+(def- check-large () -> bool
+  (let* ((p65537 (pattern (strbuf-new 65537) 0 65537))
+         (p65536 (sub p65537 0 65536))
+         (k32 (sub p65537 0 32))
+         (k128 (sub p65537 0 128)))
+    (check "sha1-65536" "a5e21cad194335ff834d673284a7bd90618ebd8c" (c/hex-encode (bytes-sha1 p65536)))
+    (check "sha1-65537" "345ff1c70ef7b3988fcdc5af1b111cd7100e7440" (c/hex-encode (bytes-sha1 p65537)))
+    (check "hmac-k32-65536" "e9f1bd36dc43390556625d75d130f79e0c66ee56"
+      (c/hex-encode (bytes-hmac-sha1 k32 p65536)))
+    (check "hmac-k128-65537" "57cc7ebc567c2388aacae336f6e8e3e10e743b69"
+      (c/hex-encode (bytes-hmac-sha1 k128 p65537)))))
+
+;; Sweep consecutive SHA-1 message lengths [i..hi] into buf.
+(def- sweep-sha1-range ((p1024 str) (i i64) (hi i64) (buf !strbuf)) -> !strbuf
+  (if (fx> i hi)
+    buf
+    (let ((d (bytes-sha1 (sub p1024 0 i))))
+      (if (not (fx= (len d) 20))
+        (error "sweep-sha1-range digest length mismatch")
+        (sweep-sha1-range p1024 (fx+ i 1) hi (strbuf-push-str! buf d))))))
+
+;; Sweep explicit boundary SHA-1 message lengths in lens into buf and return the concatenated transcript.
+(def- sweep-sha1-list ((p1024 str) (lens (list i64)) (buf !strbuf)) -> str
+  (if (null lens)
+    (strbuf-to-str buf)
+    (let ((d (bytes-sha1 (sub p1024 0 (car lens)))))
+      (if (not (fx= (len d) 20))
+        (error "sweep-sha1-list digest length mismatch")
+        (sweep-sha1-list p1024 (cdr lens) (strbuf-push-str! buf d))))))
+
+;; Sweep all message lengths in mlens for one key slice k.
+(def- sweep-hmac-msgs ((p1024 str) (k str) (mlens (list i64)) (buf !strbuf)) -> !strbuf
+  (if (null mlens)
+    buf
+    (let* ((ml (car mlens))
+           (m (if (fx= ml 0) "" (sub p1024 (fx- 1024 ml) 1024)))
+           (d (bytes-hmac-sha1 k m)))
+      (if (not (fx= (len d) 20))
+        (error "sweep-hmac-msgs digest length mismatch")
+        (sweep-hmac-msgs p1024 k (cdr mlens) (strbuf-push-str! buf d))))))
+
+;; Sweep all key lengths in klens across all message lengths in mlens and return the concatenated transcript.
+(def- sweep-hmac-keys ((p1024 str) (klens (list i64)) (mlens (list i64)) (buf !strbuf)) -> str
+  (if (null klens)
+    (strbuf-to-str buf)
+    (sweep-hmac-keys p1024 (cdr klens) mlens
+      (sweep-hmac-msgs p1024 (sub p1024 0 (car klens)) mlens buf))))
+
+;; Assert that a thunk raises a runtime error via xa-try and its message contains needle.
+(def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool !try
+  (let* ((r (xa-try thunk))
+         (txt (format-sexp r)))
+    (if (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find txt needle 0) 0))
+      t
+      (error (cat label ": expected error containing " needle ", got " txt)))))
+
+;; Verify non-string arguments passed dynamically fail closed in both builtins.
+(def- check-type-errors () -> bool !try
+  (assert-fails "sha1-not-str" "Expected string" (lambda () -> str (str (apply bytes-sha1 (list 42)))))
+  (assert-fails "hmac-key-not-str" "Expected string" (lambda () -> str (str (apply bytes-hmac-sha1 (list 42 "msg")))))
+  (assert-fails "hmac-msg-not-str" "Expected string" (lambda () -> str (str (apply bytes-hmac-sha1 (list "key" 42))))))
+
+;; Run all FIPS 180-4 SHA-1 KATs, RFC 2202 HMAC-SHA1 KATs, 357 differential cases and error checks.
+(def main () -> str !try
+  (let* ((p1024 (pattern (strbuf-new 1024) 0 1024))
+         (extra-lens (list 129 130 191 192 193 247 248 255 256 257 319 320 383 384 447 448 511 512 513 575 576 639 640
+                           703 704 767 768 831 832 895 896 959 960 1022 1023 1024))
+         (sha1-tr (sweep-sha1-list p1024 extra-lens (sweep-sha1-range p1024 0 128 (strbuf-new 3300))))
+         (klens (list 0 1 19 20 21 55 56 63 64 65 80 128))
+         (mlens (list 0 1 19 20 55 56 63 64 65 119 120 127 128 129 512 1024))
+         (hmac-tr (sweep-hmac-keys p1024 klens mlens (strbuf-new 3840))))
+    (check-fips-kats)
+    (check-rfc2202-kats)
+    (check-large)
+    (check "sha1-sweep-bytes" "3300" (str (len sha1-tr)))
+    (check "sha1-sweep-sha256" "7cabe6800f4bc476bb57fd2e0e06faf2c3cefc65719e12c48047b5f7824ef5e6"
+      (c/hex-encode (sha256 sha1-tr)))
+    (check "hmac-sweep-bytes" "3840" (str (len hmac-tr)))
+    (check "hmac-sweep-sha256" "27edb45051716cb18e3c4c8d5c4bd21131fe495c1ef66515dbb3b08c3d91903f"
+      (c/hex-encode (sha256 hmac-tr)))
+    (check-type-errors)
+    "PASS SHA-1/HMAC-SHA1: FIPS 180-4 KATs, RFC 2202 7/7, 357-case sweep (7140 B), closures, and 3 error checks"))
+
+(print (main))

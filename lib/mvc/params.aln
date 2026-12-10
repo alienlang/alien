@@ -1,0 +1,278 @@
+;;; Bounded request decoders. Only the form/query namespace has a DOM spelling.
+(module mvc.params
+  (export MAX-FORM-FIELDS MAX-KEY-BYTES params-parse-query params-parse-form
+    params-parse-multipart params-parse-json params-parse-body params-body-kind
+    params-get-scalar params-get-multi ctx-query-param ctx-body-param
+    ctx-query-param-multi ctx-body-param-multi params-effective-method
+    params-check-headers params-check-headers-mask params-error-status)
+  (import result :as res)
+  (import mvc.core :as core)
+  (import mvc.types :as mvc)
+  (import json :as json)
+  (import json_scan :as scan)
+  (import web.types :as wt)
+  (import web.upload :as upload)
+
+  (def MAX-FORM-FIELDS () -> i64 256)
+  (def MAX-KEY-BYTES () -> i64 128)
+
+  (def- (bad a) ((code sym) (msg str)) -> (res/Result a core/ParamErr)
+    (res/Err (core/make-paramerr code "" msg)))
+
+  (def params-error-status ((err core/ParamErr)) -> i64
+    (if (eq (core/paramerr-code err) 'too-large) 413 400))
+
+  (def- control-key-p ((key str)) -> bool
+    (or (equal key "_csrf") (equal key "_method")))
+
+  ;; spellings records ONLY u- prefixed keys (nil when no u- key was seen, avoiding a second map on normal forms).
+  (struct FormAcc (raw core/RawParams) (spellings (? (map str str))))
+
+  (def- empty-form () -> FormAcc
+    (make-formacc (core/rawparams-empty) nil))
+
+  ;; True iff s[i..n) is pure ASCII (< 128), proving UTF-8 validity without invoking the full UTF-8 state machine.
+  (def- ascii-clean-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (and (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0) (ascii-clean-p s (fx+ i 7) n)))
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (ascii-clean-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fast UTF-8 validity check: 7-byte SWAR ASCII fast path with full scan/valid-utf8-p fallback.
+  (def- fast-utf8-p ((s str)) -> bool
+    (or (ascii-clean-p s 0 (len s)) (scan/valid-utf8-p s)))
+
+  ;; clean is t when the caller proved both strings are ASCII (a %-free ASCII form body), so UTF-8 holds by construction.
+  (def- field-add ((acc FormAcc) (spelling str) (value str) (clean bool)) -> (res/Result FormAcc core/ParamErr)
+    (let ((raw (formacc-raw acc)))
+      (cond
+        ((not (or clean (and (fast-utf8-p spelling) (fast-utf8-p value))))
+         (bad 'bad-utf8 "invalid parameter UTF-8"))
+        ((or (fx> (len spelling) (MAX-KEY-BYTES)) (fx>= (core/rawparams-raw-count raw) (MAX-FORM-FIELDS)))
+         (bad 'param-limit "too many fields or key too long"))
+        (t
+         (let* ((is-u (string-eq-at spelling 0 "u-"))
+                (key (if is-u (sub spelling 2 (len spelling)) spelling))
+                (already (has (core/rawparams-values raw) key))
+                (sp (formacc-spellings acc))
+                (old (if already (if (null sp) key (or (get sp key) key)) nil)))
+           (cond
+             ((or (equal key "") (fx>= (bytes-find-byte key 0 0) 0)) (bad 'bad-key "empty key or NUL in key"))
+             ((and (not (null old)) (not (equal old spelling)))
+              (res/Err (core/make-paramerr 'spelling-conflict key "ParamSpellingConflict")))
+             ((and already (control-key-p key))
+              (res/Err (core/make-paramerr 'ambiguous-key key "duplicate control parameter")))
+             (t
+              (let ((sp1 (if is-u (put (if (null sp) (map) sp) key spelling) sp)))
+                (res/Ok (make-formacc (core/rawparams-add raw key value) sp1))))))))))
+
+  ;; Bound tokenization itself, not only the final multimap. Decode after splitting delimiters.
+  (def- plus-copy ((s str) (i i64) (out !strbuf)) -> str
+    (let ((j (bytes-find-byte s i 43)))
+      (if (fx< j 0)
+        (strbuf-to-str (strbuf-push-slice! out s i (len s)))
+        (plus-copy s (fx+ j 1) (strbuf-push-byte! (strbuf-push-slice! out s i j) 32)))))
+
+  (def- hex-value ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  (def- unescape ((s str) (i i64) (out !strbuf)) -> (? str)
+    (let ((j (bytes-find-byte s i 37)))
+      (cond
+        ((fx< j 0) (strbuf-to-str (strbuf-push-slice! out s i (len s))))
+        ((fx>= (fx+ j 2) (len s)) nil)
+        (t (let ((hi (hex-value (byte s (fx+ j 1)))) (lo (hex-value (byte s (fx+ j 2)))))
+             (if (or (fx< hi 0) (fx< lo 0)) nil
+               (unescape s (fx+ j 3) (strbuf-push-byte! (strbuf-push-slice! out s i j) (fx+ (fx* hi 16) lo)))))))))
+
+  ;; Decode one form component: '+' to space, then percent escapes (skipped when the whole input has no '%').
+  (def- decode ((s str) (no-pct bool)) -> (? str)
+    (let ((s1 (if (fx< (bytes-find-byte s 0 43) 0) s (plus-copy s 0 (strbuf-new (len s))))))
+      (if (or no-pct (fx< (bytes-find-byte s1 0 37) 0)) s1 (unescape s1 0 (strbuf-new (len s1))))))
+
+  ;; Split s[i..n) on '&' and '='; clean (an ASCII input without '%') skips the per-field '%' and UTF-8 scans.
+  (def- url-fields ((s str) (i i64) (n i64) (acc FormAcc) (clean bool)) -> (res/Result core/RawParams core/ParamErr)
+    (if (fx>= i n) (res/Ok (formacc-raw acc))
+      (let* ((amp (bytes-find-byte s i 38))
+             (end (if (fx< amp 0) n amp)))
+        (if (fx= i end) (url-fields s (fx+ end 1) n acc clean)
+          (let* ((eq0 (bytes-find-byte-in s i end 61))
+                 (has-eq (fx>= eq0 i))
+                 (key (decode (sub s i (if has-eq eq0 end)) clean))
+                 (value (if has-eq (decode (sub s (fx+ eq0 1) end) clean) "")))
+            (if (or (null key) (null value)) (bad 'bad-escape "invalid percent escape")
+              (match (field-add acc key value clean)
+                ((res/Err e) (res/Err e))
+                ((res/Ok next) (url-fields s (fx+ end 1) n next clean)))))))))
+
+  ;; True iff s is pure ASCII with no percent escape, so every decoded field is ASCII (valid UTF-8) as well.
+  (def- clean-form-p ((s str) (n i64)) -> bool
+    (and (fx< (bytes-find-byte s 0 37) 0) (ascii-clean-p s 0 n)))
+
+  (def params-parse-query ((s str)) -> (res/Result core/RawParams core/ParamErr)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok (core/rawparams-empty)))
+        ((fx> n (wt/WEB-MAX-REQ-LINE)) (bad 'too-large "query too large"))
+        (t (url-fields s 0 n (empty-form) (clean-form-p s n))))))
+
+  (def params-parse-form ((s str)) -> (res/Result core/RawParams core/ParamErr)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok (core/rawparams-empty)))
+        ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (bad 'too-large "form too large"))
+        (t (url-fields s 0 n (empty-form) (clean-form-p s n))))))
+
+  (def- multipart-fields ((xs (list upload/MultipartPart)) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
+    (if (null xs) (res/Ok (formacc-raw acc))
+      (let* ((part (car xs)) (name (upload/multipartpart-name part))
+             (key (if (fx< (bytes-find-byte name 0 37) 0) name (unescape name 0 (strbuf-new (len name))))))
+        ;; File uploads belong to the upload API, not the text parameter namespace.
+        (cond
+          ((not (equal (upload/multipartpart-filename part) "")) (bad 'bad-part "expected a multipart text field"))
+          ((null key) (bad 'bad-escape "invalid multipart field name"))
+          (t (match (field-add acc key (upload/multipartpart-data part) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok next) (multipart-fields (cdr xs) next))))))))
+
+  (def params-parse-multipart ((ct str) (body str)) -> (res/Result core/RawParams core/ParamErr)
+    (let ((cap (wt/WEB-DEFAULT-BODY-BYTES)))
+      (match (upload/multipart-extract-boundary ct)
+        ((res/Err _) (bad 'bad-multipart "invalid multipart boundary"))
+        ((res/Ok boundary)
+         (match (upload/multipart-parse (upload/make-multipartcfg (MAX-FORM-FIELDS) cap cap 8192 nil) boundary body)
+           ((res/Err e) (bad (if (fx= (upload/multiparterr-status e) 413) 'too-large 'bad-multipart)
+                          (upload/multiparterr-msg e)))
+           ((res/Ok xs) (multipart-fields xs (empty-form))))))))
+
+  ;; No parsing or allocation until the container-depth preflight succeeds. Syntax is checked by parse-unique.
+  (def- json-depth-p ((s str) (i i64) (depth i64) (quoted bool)) -> bool
+    (if (fx>= i (len s)) (and (not quoted) (fx= depth 0))
+      (let ((b (byte s i)))
+        (cond
+          ((and quoted (fx= b 92)) (json-depth-p s (fx+ i 2) depth t))
+          ((fx= b 34) (json-depth-p s (fx+ i 1) depth (not quoted)))
+          (quoted (json-depth-p s (fx+ i 1) depth t))
+          ((or (fx= b 123) (fx= b 91)) (and (fx< depth 32) (json-depth-p s (fx+ i 1) (fx+ depth 1) nil)))
+          ((or (fx= b 125) (fx= b 93)) (and (fx> depth 0) (json-depth-p s (fx+ i 1) (fx- depth 1) nil)))
+          (t (json-depth-p s (fx+ i 1) depth nil))))))
+
+  (def (params-parse-json a) ((s str)) -> (res/Result a core/ParamErr)
+    (cond
+      ((fx> (len s) (wt/WEB-DEFAULT-BODY-BYTES)) (bad 'too-large "JSON too large"))
+      ((not (json-depth-p s 0 0 nil)) (bad 'bad-json "invalid JSON structure or depth exceeds 32"))
+      (t (let ((parsed (json/parse-unique s)))
+           (if (car parsed) (res/Ok (cdr parsed)) (bad 'bad-json "invalid JSON or duplicate key"))))))
+
+  ;; Phase 1A's context has a text multimap, not a JSON value slot. Project object members into it without
+  ;; renaming (non-string values retain their JSON representation); callers may also use params-parse-json.
+  (def- (json-fields a) ((obj (map str a)) (ks (list str)) (raw core/RawParams)) -> (res/Result core/RawParams core/ParamErr)
+    (if (null ks) (res/Ok raw)
+      (let ((key (car ks)) (value (get obj (car ks))))
+        (cond
+          ((fx> (len key) (MAX-KEY-BYTES)) (bad 'param-limit "JSON key too long"))
+          ((or (equal key "") (fx>= (bytes-find-byte key 0 0) 0)) (bad 'bad-key "empty key or NUL in key"))
+          (t (json-fields obj (cdr ks) (core/rawparams-add raw key (if (stringp value) value (json/stringify value)))))))))
+
+  (def- json-body ((s str)) -> (res/Result core/RawParams core/ParamErr)
+    (match (params-parse-json s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok obj)
+       (if (not (mapp obj)) (res/Ok (core/rawparams-empty))
+         (let ((ks (map-keys obj)))
+           (if (fx> (len ks) (MAX-FORM-FIELDS)) (bad 'param-limit "too many JSON fields")
+             (json-fields obj ks (core/rawparams-empty))))))))
+
+  (def params-body-kind ((req wt/WebReq)) -> sym
+    (let ((ct (wt/req-header-get req "content-type")))
+      (cond
+        ((null ct) 'other)
+        ((equal ct "application/x-www-form-urlencoded") 'form)
+        ((equal ct "application/json") 'json)
+        (t
+         (let* ((semi (bytes-find-byte ct 0 59))
+                (media (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
+           (cond ((equal media "application/x-www-form-urlencoded") 'form)
+                 ((equal media "multipart/form-data") 'multipart)
+                 ((equal media "application/json") 'json)
+                 (t 'other)))))))
+
+  (def params-parse-body ((req wt/WebReq)) -> (res/Result core/RawParams core/ParamErr)
+    (let ((data (match (wt/webreq-body req) ((wt/ReqBytes s) s) ((wt/ReqEmpty) ""))))
+      (case (params-body-kind req)
+        (form (params-parse-form data))
+        (multipart (params-parse-multipart (or (wt/req-header-get req "content-type") "") data))
+        (json (json-body data))
+        (else (res/Ok (core/rawparams-empty))))))
+
+  (def params-get-scalar ((raw core/RawParams) (key str)) -> (res/Result (? str) core/ParamErr)
+    (match (core/rawparams-get-scalar raw key)
+      ((res/Err _) (res/Err (core/make-paramerr 'ambiguous-key key "ParamAmbiguousKey")))
+      ((res/Ok value) (res/Ok value))))
+  (def params-get-multi ((raw core/RawParams) (key str)) -> (list str)
+    (core/rawparams-get-list raw key))
+  (def ctx-query-param ((ctx mvc/MvcCtx) (key str)) -> (res/Result (? str) core/ParamErr)
+    (params-get-scalar (mvc/mvcctx-query-params ctx) key))
+  (def ctx-body-param ((ctx mvc/MvcCtx) (key str)) -> (res/Result (? str) core/ParamErr)
+    (params-get-scalar (mvc/mvcctx-body-params ctx) key))
+  (def ctx-query-param-multi ((ctx mvc/MvcCtx) (key str)) -> (list str)
+    (params-get-multi (mvc/mvcctx-query-params ctx) key))
+  (def ctx-body-param-multi ((ctx mvc/MvcCtx) (key str)) -> (list str)
+    (params-get-multi (mvc/mvcctx-body-params ctx) key))
+
+  (def params-effective-method ((mode sym) (method str) (kind sym) (raw core/RawParams)) -> (res/Result str core/ParamErr)
+    (if (and (eq mode 'session) (equal method "POST") (or (eq kind 'form) (eq kind 'multipart)))
+      (match (params-get-scalar raw "_method")
+        ((res/Err e) (res/Err e))
+        ((res/Ok m)
+         (cond ((null m) (res/Ok method))
+               ((or (equal m "PATCH") (equal m "PUT") (equal m "DELETE")) (res/Ok m))
+               (t (bad 'bad-method "invalid method override")))))
+      (res/Ok method)))
+
+  ;; Return the bit flag (1..64) for a singleton header name (checks exact lowercase common names before lowering).
+  (def- singleton-bit ((raw str)) -> i64
+    (case (len raw)
+      (4 (if (or (equal raw "host") (equal (wt/ascii-lower raw) "host")) 1 0))
+      (6 (cond
+           ((equal raw "origin") 2)
+           ((or (equal raw "cookie") (equal raw "accept")) 0)
+           ((equal (wt/ascii-lower raw) "origin") 2)
+           (t 0)))
+      (12 (cond
+            ((equal raw "content-type") 8)
+            ((equal raw "x-csrf-token") 64)
+            (t (let ((lo (wt/ascii-lower raw)))
+                 (cond ((equal lo "content-type") 8) ((equal lo "x-csrf-token") 64) (t 0))))))
+      (13 (if (or (equal raw "authorization") (equal (wt/ascii-lower raw) "authorization")) 32 0))
+      (14 (cond
+            ((equal raw "sec-fetch-site") 4)
+            ((equal raw "content-length") 16)
+            (t (let ((lo (wt/ascii-lower raw)))
+                 (cond ((equal lo "sec-fetch-site") 4) ((equal lo "content-length") 16) (t 0))))))
+      (else 0)))
+
+  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (bit 8 = content-type, zero heap allocation).
+  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result i64 core/ParamErr)
+    (if (null hs) (res/Ok seen)
+      (let* ((raw (car (car hs))) (bit (singleton-bit raw)))
+        (cond
+          ((fx= bit 0) (check-headers (cdr hs) seen))
+          ((not (fx= (fxand seen bit) 0))
+           (res/Err (core/make-paramerr 'duplicate-header (wt/ascii-lower raw) "duplicate singleton header")))
+          (t (check-headers (cdr hs) (fxor seen bit)))))))
+
+  ;; Validate singleton headers and return the observed 7-bit header mask (bit 8 indicates Content-Type presence).
+  (def params-check-headers-mask ((req wt/WebReq)) -> (res/Result i64 core/ParamErr)
+    (check-headers (wt/webreq-headers req) 0))
+
+  ;; Validate that no singleton request header appears more than once.
+  (def params-check-headers ((req wt/WebReq)) -> (res/Result bool core/ParamErr)
+    (match (check-headers (wt/webreq-headers req) 0)
+      ((res/Ok _) (res/Ok t))
+      ((res/Err e) (res/Err e)))))

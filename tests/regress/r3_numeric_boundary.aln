@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Use an untyped parameter so each operation checks its runtime representation.
+(def boundary (x)
+  (let ((next (+ x 1))
+        (prev (- x 1)))
+    (list next prev (* x 2) (- x) (/ x -3) (mod x -3)
+          (= x (- next 1)) (equal x (+ prev 1)) (eq 1 (- next x))
+          (< prev x) (<= x x) (> next x) (>= x x))))
+
+;; Cover both ends of the fixnum range and adjacent signed 62/63/64-bit limits.
+(def main ()
+  (list
+    (boundary 1152921504606846975)
+    (boundary 2305843009213693951)
+    (boundary 4611686018427387903)
+    (boundary 9223372036854775807)
+    (boundary -1152921504606846976)
+    (boundary -2305843009213693952)
+    (boundary -4611686018427387904)
+    (boundary -9223372036854775808)))

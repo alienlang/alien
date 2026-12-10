@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The output of a module's own macro resolves a module function whose |...| name holds a newline to that function (2),
+;; not to the program's same-named function (9999).
+(def |a
+b| (x) 9999)
+
+(module r68nl
+  (export run)
+  (def- |a
+b| (x) (+ x 1))
+  (defmacro app () (list (sym (cat "a" (cat (bytes-byte 10) "b"))) 1))
+  (def run () (app)))
+
+(import r68nl)
+(def main () (r68nl/run))

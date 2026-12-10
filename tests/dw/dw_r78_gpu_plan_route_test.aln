@@ -1,0 +1,84 @@
+;;; tests/dw/dw_r78_gpu_plan_route_test.aln -- BugSwarm Sol-1 R78: dw.gpu_plan compiles and routes plans.
+;;; On origin/main 12a31addc, lib/dw/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
+;;; called `s/DwErrBounds`, which dw.schema neither defines nor exports, so every program importing the module
+;;; failed to compile: "Module error: symbol dwerrbounds is not exported by module dw.schema". No gate imported
+;;; it (tests/dw/run_dw_tests.aln calls dw.gpu_kernels directly), so both GPU benches broke unnoticed. This file
+;;; builds only when the module compiles; it then checks the pure route classifier the module re-exports.
+;;; Run: build/alien -O1 --lib-dir lib --file tests/dw/dw_r78_gpu_plan_route_test.aln --run main
+
+(import result :as res)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import dw.schema :as s)
+(import dw.plan :as p)
+(import dw.aql :as aql)
+(import dw.gpu_kernels :as gk)
+(import dw.gpu_plan :as gp)
+
+;; Returns 0 when ok, else prints the failing case and returns 1.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " name)) 1)))
+
+;; Verify one kernel is Ok, marked :checked t, and emits valid PTX on sm_80.
+(def- check-kernel-checked ((name str) (kr (res/Result ir/GirKernel s/DwErr))) -> i64 !io
+  (match kr
+    ((res/Err e) (check (cat name " parse/verify: " (s/dw-err-msg e)) nil))
+    ((res/Ok k)
+     (+ (check (cat name " has :checked t") (ir/girkernel-checked k))
+        (match (gk/dw-gpu-emit-ptx k 'sm_80)
+          ((res/Ok ptx) (check (cat name " emits non-empty sm_80 PTX") (> (len ptx) 0)))
+          ((res/Err e) (check (cat name " emit-ptx: " (s/dw-err-msg e)) nil)))))))
+
+;; Verify all 22 dw.gpu_kernels definitions have :checked t and pass verify + PTX emission.
+(def- check-all-22-kernels () -> i64 !io
+  (+ (check-kernel-checked "k1_q6" (gk/dw-gpu-q6-kernel))
+     (check-kernel-checked "k2_q1" (gk/dw-gpu-q1-kernel))
+     (check-kernel-checked "k3_grp" (gk/dw-gpu-group-sum-f32-kernel))
+     (check-kernel-checked "k4_join" (gk/dw-gpu-join-agg-kernel))
+     (check-kernel-checked "k5_sf10" (gk/dw-gpu-synth-sf10-kernel))
+     (check-kernel-checked "k6_shard" (gk/dw-gpu-synth-shard-kernel))
+     (check-kernel-checked "k7_hjoin" (gk/dw-gpu-hash-join-agg-kernel))
+     (check-kernel-checked "k8_rhist" (gk/dw-gpu-radix-hist-i32-kernel))
+     (check-kernel-checked "k9_topn" (gk/dw-gpu-topn-filter-i32-kernel))
+     (check-kernel-checked "k10_fpack" (gk/dw-gpu-feature-pack-f32-kernel))
+     (check-kernel-checked "k11_sgd" (gk/dw-gpu-linear-sgd-grad-f32-kernel))
+     (check-kernel-checked "k12_hll" (gk/dw-gpu-hll-sketch-i64-kernel))
+     (check-kernel-checked "k13_topk" (gk/dw-gpu-topk-extract-f64-kernel))
+     (check-kernel-checked "k14_win" (gk/dw-gpu-win-tile-prefix-f64-kernel))
+     (check-kernel-checked "k15_dict" (gk/dw-gpu-dict-filter-hist-kernel))
+     (check-kernel-checked "k16_mlp" (gk/dw-gpu-mlp-fwd-bwd-f32-kernel))
+     (check-kernel-checked "k17_bitunpack" (gk/dw-gpu-bitunpack-i32-kernel))
+     (check-kernel-checked "k18_gather" (gk/dw-gpu-gather-f64-kernel))
+     (check-kernel-checked "k19_mjoin" (gk/dw-gpu-multiway-join-agg-kernel))
+     (check-kernel-checked "k20_caseratio" (gk/dw-gpu-case-ratio-agg-kernel))
+     (check-kernel-checked "k21_semianti" (gk/dw-gpu-semi-anti-filter-kernel))
+     (check-kernel-checked "k22_vnorm" (gk/dw-gpu-vram-feature-norm-f32-kernel))))
+
+;; Verify dw-gpu-emit-ptx rejects an unchecked GirKernel (NEON-C2).
+(def- check-unchecked-rejected () -> i64 !io
+  (let ((pr (fe/parse-kernel
+              '(def-kernel dw_unchecked_test
+                 ((xs (slice i32 global)) (out (slice i32 global mut)) (n i64))
+                 (:block (256 1 1) :checked nil)
+                 (let ((i i64 (cast i64 (tid-x))))
+                   (if (< i n) (put! out i (at xs i))))))))
+    (if (eq (car pr) 'err)
+      (check "parse unchecked test kernel" nil)
+      (match (gk/dw-gpu-emit-ptx (cdr pr) 'sm_80)
+        ((res/Err (s/DwErrInvalidArg _)) 0)
+        (_ (check "dw-gpu-emit-ptx rejects unchecked kernel" nil))))))
+
+(def main () -> i64 !io
+  (let* ((scan (p/PlanScan "t" (pvec-empty) nil))
+         (cd (pvec-push (pvec-empty) (aql/aql-count-distinct 0 "cd")))
+         (fails (+ (check "COUNT(DISTINCT) over a scan routes to gpu_hll"
+                     (equal (gp/dw-gpu-plan-route (p/PlanHashAgg scan (pvec-empty) cd)) "gpu_hll"))
+                   (check "a window routes to gpu_win"
+                     (equal (gp/dw-gpu-plan-route (p/PlanWindow scan (pvec-empty))) "gpu_win"))
+                   (check "a bare scan falls back to the CPU"
+                     (equal (gp/dw-gpu-plan-route scan) "cpu_fallback"))
+                   (check-all-22-kernels)
+                   (check-unchecked-rejected))))
+    (if (= fails 0)
+      (progn (print "DW_R78_ROUTE_OK ALL_TESTS_PASSED") 0)
+      (progn (print (cat "DW_R78_ROUTE_FAILED " (str fails))) 1))))

@@ -1,0 +1,115 @@
+;;; examples/ml/guide/guide_05_distributed.aln -- 2-rank DDP, ZeRO-1, 1D Tensor Parallel & deadlock safety
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+
+;; Unwraps an (ok . val) pair or fails with a contextual error.
+(def unwrap (label res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat label ": " (format-sexp res)))))
+
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str) (default-val str)) -> str
+  (cond
+    ((null args) default-val)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag default-val))))
+
+;; Generates n deterministic f32 values starting at base with step stride.
+(def make-seq (i n base stride acc)
+  (if (>= i n)
+    (reverse acc)
+    (make-seq (+ i 1) n base stride (cons (f64+ base (f64* (f64 i) stride)) acc))))
+
+;; Runs rank's 2-process DDP + ZeRO-1 + 1D Tensor Parallel + schedule-mismatch check.
+(def run-worker! (rank port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (unwrap "rt-start" (rt/rt-start rt-bin "cpu")))
+         (pg (unwrap "dist-init!" (dist/dist-init! sess 0 rank 2 "tcp" "127.0.0.1" port "guide05_tok" 15000)))
+         ;; 1. DDP token-weighted gradient sync
+         (w0 (unwrap "up-w" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0)))))
+         (g-vals (if (= rank 0) '(0.2 0.4 0.6 0.8) '(0.6 0.8 1.0 1.2)))
+         (g0 (unwrap "up-g" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) g-vals))))
+         (ddp-res (unwrap "ddp-sync-grads!" (dist/ddp-sync-grads! pg 1 '("w") (put (make-map) "w" g0) 2)))
+         (ddp-g (get (car ddp-res) "w"))
+         (ddp-vals (unwrap "dl-ddp" (xrt/ml-to-host-list! sess ddp-g)))
+         ;; 2. ZeRO-1 sharded AdamW optimizer step
+         (p-map (put (make-map) "w" w0))
+         (zstate (unwrap "zero1-init!" (dist/zero1-init! pg p-map '("w"))))
+         (zres (unwrap "zero1-step!"
+                 (dist/zero1-step! pg (cdr ddp-res) p-map (car ddp-res) zstate '("w") 0.05 0.9 0.999 1e-8 0.01)))
+         (zero-vals (unwrap "dl-zero1" (xrt/ml-to-host-list! sess (get (nth 0 zres) "w"))))
+         ;; 3. 1D Tensor Parallel MLP forward/backward + sharded grad-norm clipping
+         (w1-full (ten/tensor-from-f32-list '(8 4) (make-seq 0 32 -0.3 0.02 nil)))
+         (b1-full (ten/tensor-from-f32-list '(8) (make-seq 0 8 0.1 0.01 nil)))
+         (w2-full (ten/tensor-from-f32-list '(4 8) (make-seq 0 32 -0.2 0.015 nil)))
+         (b2-rep (unwrap "up-b2" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(0.05 0.06 0.07 0.08)))))
+         (col (unwrap "tp-shard-col!" (dist/tp-shard-col! pg w1-full b1-full)))
+         (w2-row (unwrap "tp-shard-row!" (dist/tp-shard-row! pg w2-full)))
+         (x (unwrap "up-x" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2 4) (make-seq 0 8 0.2 0.05 nil)))))
+         (dy (unwrap "up-dy" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2 4) (make-seq 0 8 -0.1 0.02 nil)))))
+         (tp (unwrap "tp-mlp-fwd-bwd!"
+               (dist/tp-mlp-fwd-bwd! pg (nth 2 zres) x (car col) (cdr col) w2-row b2-rep dy)))
+         (clip (unwrap "tp-clip-grad-norm!"
+                 (dist/tp-clip-grad-norm! pg (nth 6 tp) (list (nth 5 tp))
+                                          (list (nth 2 tp) (nth 3 tp) (nth 4 tp)) 0.5)))
+         (tp-y (unwrap "dl-tp-y" (xrt/ml-to-host-list! sess (nth 0 tp))))
+         (tp-norm (nth 2 clip))
+         ;; 4. Preflight deadlock safety: mismatched tensor sizes fail fast with ERR_DIST_SCHEDULE_MISMATCH
+         (bad-n (if (= rank 0) 4 5))
+         (bad-t (unwrap "up-bad" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list bad-n) (make-seq 0 bad-n 1.0 0.0 nil)))))
+         (sched-res (dist/dist-all-reduce! pg (nth 3 clip) bad-t 'sum))
+         (sched-msg (if (eq (car sched-res) 'err) (cdr sched-res) "unexpected-ok"))
+         (_destroy (dist/dist-destroy! pg))
+         (_stop (rt/rt-stop sess)))
+    (write-file out-path (format-sexp (list ddp-vals zero-vals tp-y tp-norm sched-msg)))
+    0))
+
+;; Spawns 2 worker ranks, checks bit-exact parity across DDP/ZeRO-1/TP and deadlock detection.
+(def run-coordinator! () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "guide-05"))
+         (rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
+         (worker-bin (sh/path-join tmpdir "dist_worker"))
+         (comp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib"
+                                  "--file" "examples/ml/guide/guide_05_distributed.aln"
+                                  "--out-elf" worker-bin)
+                            ""))
+         (_ok (if (= (at comp 0) 0) t (error (cat "compile worker failed: " (at comp 2)))))
+         (port (+ 22000 (mod (sys-time-ns) 6000)))
+         (out0 (sh/path-join tmpdir "r0.sexp"))
+         (out1 (sh/path-join tmpdir "r1.sexp"))
+         (p0 (proc-spawn (list worker-bin "--call" "main" "--" "--rank" "0" "--port" (str port) "--rt" rt-bin "--out" out0)))
+         (p1 (proc-spawn (list worker-bin "--call" "main" "--" "--rank" "1" "--port" (str port) "--rt" rt-bin "--out" out1)))
+         (rc0 (proc-wait p0))
+         (rc1 (proc-wait p1))
+         (r0 (if (and (= rc0 0) (= rc1 0)) (car (parse-lisp (read-file out0))) (error "worker failed")))
+         (r1 (car (parse-lisp (read-file out1))))
+         (_rm (sh/rm-rf tmpdir)))
+    (print (cat "DDP synced grad=" (format-sexp (nth 0 r0))))
+    (print (cat "ZeRO-1 weights=" (format-sexp (nth 1 r0)) " TP grad_norm=" (str (nth 3 r0))))
+    (print (cat "Preflight safety=" (nth 4 r0)))
+    (if (and (equal (nth 0 r0) (nth 0 r1))
+             (equal (nth 1 r0) (nth 1 r1))
+             (equal (nth 2 r0) (nth 2 r1))
+             (or (strx/contains (nth 4 r0) "ERR_DIST_SCHEDULE_MISMATCH")
+                 (strx/contains (nth 4 r1) "ERR_DIST_SCHEDULE_MISMATCH")))
+      (progn (print "GUIDE_05_OK") 0)
+      (error "GUIDE_05_FAILED"))))
+
+;; Dispatches coordinator mode (default) or worker mode (--rank N).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank-s (cli-get args "--rank" "")))
+    (if (> (len rank-s) 0)
+      (run-worker! (strx/parse-int-strict rank-s)
+                   (strx/parse-int-strict (cli-get args "--port" "22000"))
+                   (cli-get args "--rt" "")
+                   (cli-get args "--out" ""))
+      (run-coordinator!))))

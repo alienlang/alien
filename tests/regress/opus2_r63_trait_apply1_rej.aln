@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 MED-2): `(requires (apply1 even-p y))` passes the function to a helper; an impl parameter
+;; `even-p` (an `i64` in that slot) made every `--check-contracts` build fail to type the carried clause and
+;; alien-eval trap at run time.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(def apply1 ((f (fn (i64) bool)) (v i64)) -> bool (funcall f v))
+(trait (C a) (mk ((x a) (y i64)) -> i64 (requires (apply1 even-p y))))
+(impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p))
+(def main () -> i64 (mk 1 4))

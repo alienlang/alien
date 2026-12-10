@@ -1,0 +1,54 @@
+# AIR Milestone 5a Offline Parity Fixture Manifest
+#
+# Provenance:
+#   These 34 programs are FRESHLY AUTHORED offline replacement fixtures for the
+#   public github.com/alienlang/alien snapshot. They are NOT the original
+#   `origin/arm64:tests/arm64/*.aln` files: the historical `arm64` branch was
+#   not published to github.com/alienlang/alien (which contains only `main`,
+#   starting from a squashed "Initial public snapshot") and does not exist in
+#   local git refs, history, reflogs, or unreachable objects.
+#
+# Contract:
+#   - Every name below corresponds 1:1 to `<name>.aln` and `<name>.expected` in
+#     this directory, covering the same 34 named semantic categories tested by
+#     `tests/run_air_m5a_selftest.aln`.
+#   - Each case is compiled for both x86-64 (native) and
+#     `--target aarch64-linux` (executed live under `qemu-aarch64`) with
+#     `--gc-size 65536`, and must exit 0 with stdout matching both the x86-64
+#     oracle and `<name>.expected` byte-for-byte.
+#   - Format: one fixture name per non-comment, non-empty line (34 entries).
+
+bounded-increment
+boxed-branches
+boxed-byte
+boxed-predicates
+bitwise-values
+case-values
+cond-values
+dynamic-strings
+error-branches
+fixnum-arithmetic
+fixnum-divmod
+fixnum-predicates
+fixnum-shifts
+lexical-bindings
+list-constructor
+list-source
+numeric-compare
+polymorphic-reads
+quoted-data
+self-tail
+sequences
+short-circuit-values
+static-symbols
+string-equality
+string-scanner
+tag-predicates
+truth-values
+typed-pairs
+typed-string-reader
+typed-strings
+vector-updates
+vectors
+wide-calls
+wide-tail

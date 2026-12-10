@@ -1,0 +1,839 @@
+;;; lib/db/aql.aln -- AlienQL (AQL): typed composable query engine over db.store snapshots
+;;; 100% pure (--caps none --strict-types). AlienDB executes AlienQL only; SQL text exists solely as rendered
+;;; output of db.sql_render. Rows are the zero-copy `(vec DbVal)` value vectors shared with the snapshot.
+;;; Provides PK / secondary / composite index access, typed predicates, project / order / limit / distinct /
+;;; top-k, overflow-checked aggregates and grouped aggregates, window functions over sorted partitions, O(N+M)
+;;; hash joins and sort-merge joins (INNER / LEFT, -0.0 == +0.0, NULL and NaN keys never match), data-defined
+;;; plans with materialized views, and pure Reciprocal Rank Fusion (aql-rrf). Multimodal extensions
+;;; (vector, FTS, JSONB, graph) live in strictly opt-in db.aql_multi.
+
+(module db.aql
+  (export
+    aql-val-cmp aql-key-str aql-row-key aql-rows-cmp
+    aql-pk aql-pk-range aql-idx-eq aql-idx-range aql-idx-range-desc aql-rows-of-pks
+    aql-cidx-seek aql-cidx-prefix aql-cidx-range
+    AqlPred AqlTrue AqlEq AqlNe AqlLt AqlLe AqlGt AqlGe AqlBetween AqlIsNull AqlIn AqlAnd AqlOr AqlNot
+    aql-pred-eval aql-scan aql-filter aql-where aql-project aql-order-by aql-limit aql-distinct aql-top-k
+    AqlAgg make-aqlagg aqlagg-rows aqlagg-count aqlagg-min aqlagg-max
+    aql-agg-empty aql-agg-step aql-agg-merge aql-agg aql-agg-sum aql-agg-avg aql-sum-ge aql-agg-group
+    aql-win-row-number aql-win-rank aql-win-dense-rank aql-win-running-sum aql-win-moving-avg aql-win-lag-lead
+    AqlJoinKind AqlInner AqlLeft aql-hash-join aql-sort-merge-join
+    AqlPlan AqlPScan AqlPPkRange AqlPIdxEq AqlPFilter AqlPProject AqlPOrder AqlPLimit AqlPDistinct
+    AqlPHashJoin AqlPMergeJoin AqlPGroup aql-run
+    AqlMatView make-aqlmatview aqlmatview-name aqlmatview-plan aqlmatview-rows aqlmatview-snap-tx
+    aqlmatview-refreshes aql-matview-create aql-matview-refresh aql-matview-query aql-matview-get
+    aql-matview-drop aql-matview-stale-p
+    aql-rrf)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.cidx :as cx)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Canonical Value Order, Hash Keys & Row Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; IEEE-754 total order with -0.0 == +0.0, -inf < finite < +inf < NaN, NaN equal to NaN.
+  (def- real-cmp ((a f64) (b f64)) -> i64
+    (let ((an (not (f64= a a))) (bn (not (f64= b b))))
+      (cond
+        ((and an bn) 0)
+        (an 1)
+        (bn -1)
+        ((f64< a b) -1)
+        ((f64> a b) 1)
+        (t 0))))
+
+  ;; Deterministic total order used by ORDER BY, merge joins and grouping (NULL < BOOL < INT < REAL < TEXT < BYTES).
+  (def aql-val-cmp ((a dbt/DbVal) (b dbt/DbVal)) -> i64
+    (let ((ta (dbt/dbval-type-tag a)) (tb (dbt/dbval-type-tag b)))
+      (cond
+        ((fx< ta tb) -1)
+        ((fx> ta tb) 1)
+        (t (match a
+             ((dbt/DbReal ra) (match b ((dbt/DbReal rb) (real-cmp ra rb)) (_ 0)))
+             (_ (dbt/dbval-compare a b)))))))
+
+  ;; Self-delimiting canonical hash key of a join value; nil for NULL and NaN (they never compare equal).
+  (def aql-key-str ((v dbt/DbVal)) -> (? str)
+    (match v
+      (dbt/DbNull nil)
+      ((dbt/DbInt n) (cat "I" (str n)))
+      ((dbt/DbReal r) (if (f64= r r) (cat "R" (str (f64->bits (if (f64= r 0.0) 0.0 r)))) nil))
+      ((dbt/DbText s) (cat "T" (str (len s)) ":" s))
+      ((dbt/DbBytes s) (cat "X" (str (len s)) ":" s))
+      ((dbt/DbBool b) (if b "B1" "B0"))))
+
+  ;; Grouping / DISTINCT key of one value: NULLs (and NaNs) form their own single group.
+  (def- group-key-one ((v dbt/DbVal)) -> str
+    (let ((k (aql-key-str v)))
+      (if (null k) (match v (dbt/DbNull "N") (_ "Rnan")) k)))
+
+  ;; Grouping key over columns cs of row (every component is self-delimiting, joined by `|`).
+  (def aql-row-key ((row (vec dbt/DbVal)) (cs (list i64))) -> str
+    (row-key-loop row cs nil))
+
+  ;; Accumulator loop behind aql-row-key.
+  (def- row-key-loop ((row (vec dbt/DbVal)) (cs (list i64)) (acc (list str))) -> str
+    (if (null cs) (string-join (reverse acc) "|") (row-key-loop row (cdr cs) (cons (group-key-one (col-at row (car cs))) acc))))
+
+  ;; Join key over columns cs, or nil when any component is NULL or NaN.
+  (def- join-key ((row (vec dbt/DbVal)) (cs (list i64)) (acc (list str))) -> (? str)
+    (if (null cs)
+      (string-join (reverse acc) "|")
+      (let ((k (aql-key-str (col-at row (car cs)))))
+        (if (null k) nil (join-key row (cdr cs) (cons k acc))))))
+
+  ;; Lexicographic row comparison on (col . desc) sort keys.
+  (def aql-rows-cmp ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (ks (list (pair i64 bool)))) -> i64
+    (if (null ks)
+      0
+      (let* ((k (car ks))
+             (c (aql-val-cmp (col-at a (car k)) (col-at b (car k)))))
+        (cond
+          ((fx= c 0) (aql-rows-cmp a b (cdr ks)))
+          ((cdr k) (fx- 0 c))
+          (t c)))))
+
+  ;; Append x to row as a fresh vector.
+  (def- row-append ((row (vec dbt/DbVal)) (x dbt/DbVal)) -> (vec dbt/DbVal)
+    (apply vec (reverse (cons x (rev-vals row 0 (len row) nil)))))
+
+  ;; Values of v[i..n) reversed onto acc.
+  (def- rev-vals ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx>= i n) acc (rev-vals v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Concatenation of rows l and r.
+  (def- row-concat ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (apply vec (reverse (rev-vals r 0 (len r) (rev-vals l 0 (len l) nil)))))
+
+  ;; Vector of n NULLs (LEFT join padding).
+  (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx<= n 0) (apply vec acc) (nulls (fx- n 1) (cons (dbt/DbNull) acc))))
+
+  ;; Value vectors of DbRows in order.
+  (def- vals-of ((rows (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows) (reverse acc) (vals-of (cdr rows) (cons (dbt/dbrow-vals (car rows)) acc))))
+
+  ;; Sort keys ascending over plain columns cs.
+  (def- asc-keys ((cs (list i64)) (acc (list (pair i64 bool)))) -> (list (pair i64 bool))
+    (if (null cs) (reverse acc) (asc-keys (cdr cs) (cons (cons (car cs) nil) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Stable Merge Sort
+  ;; ---------------------------------------------------------------------------
+
+  ;; First n elements of xs and the rest.
+  (def- split-at ((xs (list (vec dbt/DbVal))) (n i64) (acc (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (split-at (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Stable merge of two sorted runs (left run wins ties).
+  (def- merge-runs ((a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal))) (ks (list (pair i64 bool)))
+                    (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (aql-rows-cmp (car a) (car b) ks) 0) (merge-runs (cdr a) b ks (cons (car a) acc)))
+      (t (merge-runs a (cdr b) ks (cons (car b) acc)))))
+
+  ;; O(N log N) stable merge sort of rows of length n by sort keys ks.
+  (def- msort ((xs (list (vec dbt/DbVal))) (n i64) (ks (list (pair i64 bool)))) -> (list (vec dbt/DbVal))
+    (if (fx<= n 1)
+      xs
+      (let* ((h (fx/ n 2)) (sp (split-at xs h nil)))
+        (merge-runs (msort (car sp) h ks) (msort (cdr sp) (fx- n h) ks) ks nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Point, Secondary & Composite Index Access
+  ;; ---------------------------------------------------------------------------
+
+  ;; Row with primary key pk in table tid, or nil.
+  (def aql-pk ((snap st/DbSnap) (tid i64) (pk i64)) -> (? (vec dbt/DbVal))
+    (match (st/db-snap-get snap tid pk)
+      ((res/Ok r) (dbt/dbrow-vals r))
+      ((res/Err _) nil)))
+
+  ;; Rows with lo <= pk <= hi in ascending pk order (limit < 0 = all).
+  (def aql-pk-range ((snap st/DbSnap) (tid i64) (lo i64) (hi i64) (limit i64)) -> (list (vec dbt/DbVal))
+    (vals-of (st/db-pk-range snap tid lo hi limit) nil))
+
+  ;; Rows whose secondary index idx equals v (hash or ordered index).
+  (def aql-idx-eq ((snap st/DbSnap) (tid i64) (idx str) (v dbt/DbVal)) -> (list (vec dbt/DbVal))
+    (vals-of (st/db-index-eq snap tid idx v) nil))
+
+  ;; Rows with lo <= idx-value <= hi on an ordered secondary index, ascending.
+  (def aql-idx-range ((snap st/DbSnap) (tid i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+      -> (list (vec dbt/DbVal))
+    (vals-of (st/db-index-range snap tid idx lo hi limit) nil))
+
+  ;; Descending variant of aql-idx-range.
+  (def aql-idx-range-desc ((snap st/DbSnap) (tid i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+      -> (list (vec dbt/DbVal))
+    (vals-of (st/db-index-range-desc snap tid idx lo hi limit) nil))
+
+  ;; Rows of table tid for pks in order, skipping pks no longer present.
+  (def aql-rows-of-pks ((snap st/DbSnap) (tid i64) (pks (list i64))) -> (list (vec dbt/DbVal))
+    (rows-of-pks-loop snap tid pks nil))
+
+  ;; Accumulator loop behind aql-rows-of-pks.
+  (def- rows-of-pks-loop ((snap st/DbSnap) (tid i64) (pks (list i64)) (acc (list (vec dbt/DbVal))))
+      -> (list (vec dbt/DbVal))
+    (if (null pks)
+      (reverse acc)
+      (let ((r (aql-pk snap tid (car pks))))
+        (rows-of-pks-loop snap tid (cdr pks) (if (null r) acc (cons r acc))))))
+
+  ;; Rows whose composite-index columns equal vals (a leftmost prefix allowed), in composite-key order.
+  (def aql-cidx-seek ((snap st/DbSnap) (c cx/Cidx) (vals (list dbt/DbVal))) -> (list (vec dbt/DbVal))
+    (aql-rows-of-pks snap (cx/cidx-table-id c) (cx/cidx-seek c vals)))
+
+  ;; Up to limit rows matching the leftmost prefix vals.
+  (def aql-cidx-prefix ((snap st/DbSnap) (c cx/Cidx) (vals (list dbt/DbVal)) (limit i64)) -> (list (vec dbt/DbVal))
+    (aql-rows-of-pks snap (cx/cidx-table-id c) (cx/cidx-prefix-scan c vals limit)))
+
+  ;; Rows matching prefix vals whose next indexed column lies in [lo, hi].
+  (def aql-cidx-range ((snap st/DbSnap) (c cx/Cidx) (vals (list dbt/DbVal)) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+      -> (list (vec dbt/DbVal))
+    (aql-rows-of-pks snap (cx/cidx-table-id c) (cx/cidx-range-scan c vals lo hi limit)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Typed Predicates & Relational Pipeline
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed row predicate with SQL three-valued semantics (comparisons against NULL are unknown).
+  (data AqlPred
+    (AqlTrue)
+    (AqlEq (col i64) (v dbt/DbVal))
+    (AqlNe (col i64) (v dbt/DbVal))
+    (AqlLt (col i64) (v dbt/DbVal))
+    (AqlLe (col i64) (v dbt/DbVal))
+    (AqlGt (col i64) (v dbt/DbVal))
+    (AqlGe (col i64) (v dbt/DbVal))
+    (AqlBetween (col i64) (lo dbt/DbVal) (hi dbt/DbVal))
+    (AqlIsNull (col i64))
+    (AqlIn (col i64) (vs (list dbt/DbVal)))
+    (AqlAnd (a AqlPred) (b AqlPred))
+    (AqlOr (a AqlPred) (b AqlPred))
+    (AqlNot (a AqlPred)))
+
+  ;; True for NULL and NaN operands, which make a comparison unknown.
+  (def- unknown-p ((v dbt/DbVal)) -> bool
+    (match v (dbt/DbNull t) ((dbt/DbReal r) (not (f64= r r))) (_ nil)))
+
+  ;; Three-valued comparison: 1 true, 0 false, -1 unknown; op selects the relation on aql-val-cmp.
+  (def- cmp3 ((x dbt/DbVal) (v dbt/DbVal) (op i64)) -> i64
+    (if (or (unknown-p x) (unknown-p v))
+      -1
+      (let ((c (aql-val-cmp x v)))
+        (if (cond ((fx= op 0) (fx= c 0)) ((fx= op 1) (not (fx= c 0))) ((fx= op 2) (fx< c 0))
+                  ((fx= op 3) (fx<= c 0)) ((fx= op 4) (fx> c 0)) (t (fx>= c 0)))
+          1 0))))
+
+  ;; Three-valued IN: true on any match, unknown when x is NULL or a candidate is NULL and none matched.
+  (def- in3 ((x dbt/DbVal) (vs (list dbt/DbVal)) (unk bool)) -> i64
+    (cond
+      ((null vs) (if unk -1 0))
+      (t (let ((r (cmp3 x (car vs) 0)))
+           (if (fx= r 1) 1 (in3 x (cdr vs) (or unk (fx< r 0))))))))
+
+  ;; Kleene AND over three-valued results.
+  (def- and3 ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1)))
+
+  ;; Kleene OR over three-valued results.
+  (def- or3 ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 1) (fx= b 1)) 1) ((and (fx= a 0) (fx= b 0)) 0) (t -1)))
+
+  ;; Column value at i, NULL when out of range.
+  (def- col-at ((row (vec dbt/DbVal)) (i i64)) -> dbt/DbVal
+    (if (and (fx>= i 0) (fx< i (len row))) (at row i) (dbt/DbNull)))
+
+  ;; Evaluate p over row: 1 true, 0 false, -1 unknown.
+  (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
+    (match p
+      ((AqlTrue) 1)
+      ((AqlEq c v) (cmp3 (col-at row c) v 0))
+      ((AqlNe c v) (cmp3 (col-at row c) v 1))
+      ((AqlLt c v) (cmp3 (col-at row c) v 2))
+      ((AqlLe c v) (cmp3 (col-at row c) v 3))
+      ((AqlGt c v) (cmp3 (col-at row c) v 4))
+      ((AqlGe c v) (cmp3 (col-at row c) v 5))
+      ((AqlBetween c lo hi) (and3 (cmp3 (col-at row c) lo 5) (cmp3 (col-at row c) hi 3)))
+      ((AqlIsNull c) (match (col-at row c) (dbt/DbNull 1) (_ 0)))
+      ((AqlIn c vs) (in3 (col-at row c) vs nil))
+      ((AqlAnd a b) (and3 (aql-pred-eval a row) (aql-pred-eval b row)))
+      ((AqlOr a b) (or3 (aql-pred-eval a row) (aql-pred-eval b row)))
+      ((AqlNot a) (let ((r (aql-pred-eval a row))) (if (fx< r 0) -1 (fx- 1 r))))))
+
+  ;; All rows of table tid in ascending pk order.
+  (def aql-scan ((snap st/DbSnap) (tid i64)) -> (list (vec dbt/DbVal))
+    (vals-of (st/db-snap-all-rows snap tid) nil))
+
+  ;; Rows where p evaluates to true (unknown rows are dropped).
+  (def aql-filter ((rows (list (vec dbt/DbVal))) (p AqlPred)) -> (list (vec dbt/DbVal))
+    (filter-loop rows p nil))
+
+  ;; Accumulator loop behind aql-filter.
+  (def- filter-loop ((rows (list (vec dbt/DbVal))) (p AqlPred) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows)
+      (reverse acc)
+      (filter-loop (cdr rows) p (if (fx= (aql-pred-eval p (car rows)) 1) (cons (car rows) acc) acc))))
+
+  ;; Scan table tid and keep rows satisfying p.
+  (def aql-where ((snap st/DbSnap) (tid i64) (p AqlPred)) -> (list (vec dbt/DbVal))
+    (aql-filter (aql-scan snap tid) p))
+
+  ;; Project every row onto columns cs (out-of-range columns read as NULL).
+  (def aql-project ((rows (list (vec dbt/DbVal))) (cs (list i64))) -> (list (vec dbt/DbVal))
+    (project-loop rows cs nil))
+
+  ;; Accumulator loop behind aql-project.
+  (def- project-loop ((rows (list (vec dbt/DbVal))) (cs (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows) (reverse acc) (project-loop (cdr rows) cs (cons (project-row (car rows) cs nil) acc))))
+
+  ;; One projected row.
+  (def- project-row ((row (vec dbt/DbVal)) (cs (list i64)) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (null cs) (apply vec (reverse acc)) (project-row row (cdr cs) (cons (col-at row (car cs)) acc))))
+
+  ;; Stable ORDER BY over (col . desc) keys; NULLs sort first ascending and last descending.
+  (def aql-order-by ((rows (list (vec dbt/DbVal))) (ks (list (pair i64 bool)))) -> (list (vec dbt/DbVal))
+    (msort rows (len rows) ks))
+
+  ;; OFFSET off LIMIT n (n < 0 keeps every remaining row).
+  (def aql-limit ((rows (list (vec dbt/DbVal))) (off i64) (n i64)) -> (list (vec dbt/DbVal))
+    (take-loop (drop-loop rows off) n nil))
+
+  ;; Drop the first n rows.
+  (def- drop-loop ((rows (list (vec dbt/DbVal))) (n i64)) -> (list (vec dbt/DbVal))
+    (if (or (fx<= n 0) (null rows)) rows (drop-loop (cdr rows) (fx- n 1))))
+
+  ;; Take the first n rows (n < 0 = all).
+  (def- take-loop ((rows (list (vec dbt/DbVal))) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (or (fx= n 0) (null rows)) (reverse acc) (take-loop (cdr rows) (fx- n 1) (cons (car rows) acc))))
+
+  ;; Keep the first occurrence of each distinct full row (NULLs equal for DISTINCT), preserving order.
+  (def aql-distinct ((rows (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (distinct-loop rows (map) nil))
+
+  ;; Accumulator loop behind aql-distinct.
+  (def- distinct-loop ((rows (list (vec dbt/DbVal))) (seen (map str bool)) (acc (list (vec dbt/DbVal))))
+      -> (list (vec dbt/DbVal))
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows)) (k (aql-row-key r (all-cols (len r) nil))))
+        (if (has seen k) (distinct-loop (cdr rows) seen acc) (distinct-loop (cdr rows) (put seen k t) (cons r acc))))))
+
+  ;; Column positions 0..n-1.
+  (def- all-cols ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (all-cols (fx- n 1) (cons (fx- n 1) acc))))
+
+  ;; First k rows under sort keys ks (ORDER BY ... LIMIT k).
+  (def aql-top-k ((rows (list (vec dbt/DbVal))) (ks (list (pair i64 bool))) (k i64)) -> (list (vec dbt/DbVal))
+    (if (fx<= k 0) nil (aql-limit (aql-order-by rows ks) 0 k)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Overflow-Checked Aggregates (COUNT, SUM, MIN, MAX, AVG) & SIMD Column Sums
+  ;; ---------------------------------------------------------------------------
+
+  ;; Running aggregate: rows = COUNT(*), count = COUNT(col); ints summed exactly in 61 bits, reals by Neumaier.
+  (struct AqlAgg
+    (rows i64)
+    (count i64)
+    (isum i64)
+    (fsum f64)
+    (fcomp f64)
+    (nreal i64)
+    (nonnum i64)
+    (min dbt/DbVal)
+    (max dbt/DbVal))
+
+  ;; Aggregate over zero rows.
+  (def aql-agg-empty () -> AqlAgg
+    (make-aqlagg 0 0 0 0.0 0.0 0 0 (dbt/DbNull) (dbt/DbNull)))
+
+  ;; Update MIN / MAX / COUNT for one non-NULL value.
+  (def- agg-minmax ((a AqlAgg) (v dbt/DbVal)) -> AqlAgg
+    (let* ((first (fx= (aqlagg-count a) 0))
+           (mn (if (or first (fx< (aql-val-cmp v (aqlagg-min a)) 0)) v (aqlagg-min a)))
+           (mx (if (or first (fx> (aql-val-cmp v (aqlagg-max a)) 0)) v (aqlagg-max a))))
+      (make-aqlagg (fx+ (aqlagg-rows a) 1) (fx+ (aqlagg-count a) 1) (aqlagg-isum a) (aqlagg-fsum a)
+                   (aqlagg-fcomp a) (aqlagg-nreal a) (aqlagg-nonnum a) mn mx)))
+
+  ;; Neumaier compensated addition of r into (fsum, fcomp).
+  (def- agg-add-real ((a AqlAgg) (r f64)) -> AqlAgg
+    (let* ((s (aqlagg-fsum a)) (t1 (f64+ s r))
+           (c (cond ((not (dbt/db-f64-finite-p t1)) (aqlagg-fcomp a))
+                    ((not (f64< (f64-abs s) (f64-abs r))) (f64+ (aqlagg-fcomp a) (f64+ (f64- s t1) r)))
+                    (t (f64+ (aqlagg-fcomp a) (f64+ (f64- r t1) s))))))
+      (make-aqlagg (aqlagg-rows a) (aqlagg-count a) (aqlagg-isum a) t1 c (fx+ (aqlagg-nreal a) 1)
+                   (aqlagg-nonnum a) (aqlagg-min a) (aqlagg-max a))))
+
+  ;; Absolute value of x.
+  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Fold one value into a; integer overflow beyond 61 bits fails with DbErrRange.
+  (def aql-agg-step ((a AqlAgg) (v dbt/DbVal)) -> (res/Result AqlAgg dbt/DbErr)
+    (match v
+      (dbt/DbNull (res/Ok (aqlagg-with-rows a (fx+ (aqlagg-rows a) 1))))
+      ((dbt/DbInt n)
+       (match (dbt/db-i64-add (aqlagg-isum a) n)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s) (res/Ok (aqlagg-with-isum (agg-minmax a v) s)))))
+      ((dbt/DbReal r) (res/Ok (agg-add-real (agg-minmax a v) r)))
+      (_ (res/Ok (let ((b (agg-minmax a v))) (aqlagg-with-nonnum b (fx+ (aqlagg-nonnum b) 1)))))))
+
+  ;; Combine two partial aggregates (distributed pushdown); the merged integer sum stays overflow-checked.
+  (def aql-agg-merge ((a AqlAgg) (b AqlAgg)) -> (res/Result AqlAgg dbt/DbErr)
+    (match (dbt/db-i64-add (aqlagg-isum a) (aqlagg-isum b))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (let* ((ea (fx= (aqlagg-count a) 0)) (eb (fx= (aqlagg-count b) 0))
+              (mn (cond (ea (aqlagg-min b)) (eb (aqlagg-min a))
+                        ((fx<= (aql-val-cmp (aqlagg-min a) (aqlagg-min b)) 0) (aqlagg-min a)) (t (aqlagg-min b))))
+              (mx (cond (ea (aqlagg-max b)) (eb (aqlagg-max a))
+                        ((fx>= (aql-val-cmp (aqlagg-max a) (aqlagg-max b)) 0) (aqlagg-max a)) (t (aqlagg-max b))))
+              (fa (agg-add-real (make-aqlagg 0 0 0 (aqlagg-fsum a) (aqlagg-fcomp a) 0 0 (dbt/DbNull) (dbt/DbNull))
+                                (aqlagg-fsum b))))
+         (res/Ok (make-aqlagg (fx+ (aqlagg-rows a) (aqlagg-rows b)) (fx+ (aqlagg-count a) (aqlagg-count b)) s
+                              (aqlagg-fsum fa) (f64+ (aqlagg-fcomp fa) (aqlagg-fcomp b))
+                              (fx+ (aqlagg-nreal a) (aqlagg-nreal b)) (fx+ (aqlagg-nonnum a) (aqlagg-nonnum b)) mn mx))))))
+
+  ;; Aggregate column col over rows.
+  (def aql-agg ((rows (list (vec dbt/DbVal))) (col i64)) -> (res/Result AqlAgg dbt/DbErr)
+    (agg-loop rows col (aql-agg-empty)))
+
+  ;; Accumulator loop behind aql-agg.
+  (def- agg-loop ((rows (list (vec dbt/DbVal))) (col i64) (a AqlAgg)) -> (res/Result AqlAgg dbt/DbErr)
+    (if (null rows)
+      (res/Ok a)
+      (match (aql-agg-step a (col-at (car rows) col))
+        ((res/Err e) (res/Err e))
+        ((res/Ok a2) (agg-loop (cdr rows) col a2)))))
+
+  ;; SUM value: NULL over no values, exact DbInt over integers, DbReal once any real was seen.
+  (def aql-agg-sum ((a AqlAgg)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (cond
+      ((fx> (aqlagg-nonnum a) 0) (res/Err (dbt/DbErrUnsupported "SUM over a non-numeric column")))
+      ((fx= (aqlagg-count a) 0) (res/Ok (dbt/DbNull)))
+      ((fx= (aqlagg-nreal a) 0) (res/Ok (dbt/DbInt (aqlagg-isum a))))
+      (t (res/Ok (dbt/DbReal (f64+ (f64 (aqlagg-isum a)) (f64+ (aqlagg-fsum a) (aqlagg-fcomp a))))))))
+
+  ;; AVG value: NULL over no values, else the DbReal mean of the numeric values.
+  (def aql-agg-avg ((a AqlAgg)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (match (aql-agg-sum a)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (res/Ok (match s
+                 ((dbt/DbInt n) (dbt/DbReal (f64/ (f64 n) (f64 (aqlagg-count a)))))
+                 ((dbt/DbReal r) (dbt/DbReal (f64/ r (f64 (aqlagg-count a)))))
+                 (_ (dbt/DbNull)))))))
+
+  ;; Columnar SIMD checked (sum . count) of i64 column col over values >= thresh, via a snapshot ColSegment.
+  (def aql-sum-ge ((snap st/DbSnap) (tid i64) (col i64) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (match (st/db-build-col-segment snap tid col)
+      ((res/Err e) (res/Err e))
+      ((res/Ok seg) (st/db-col-sum-where-ge seg thresh))))
+
+  ;; GROUP BY gcols over rows aggregating acol; output rows are gcols ++ (COUNT(*) COUNT SUM MIN MAX AVG),
+  ;; sorted by group key; NULL group values form one group.
+  (def aql-agg-group ((rows (list (vec dbt/DbVal))) (gcols (list i64)) (acol i64))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (match (group-loop rows gcols acol (map) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok gm)
+       (match (group-rows (car gm) (cdr gm) gcols nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok out) (res/Ok (aql-order-by out (asc-keys (all-cols (len gcols) nil) nil))))))))
+
+  ;; Fold rows into key -> (representative row . aggregate), remembering first-seen key order.
+  (def- group-loop ((rows (list (vec dbt/DbVal))) (gcols (list i64)) (acol i64)
+                    (m (map str (pair (vec dbt/DbVal) AqlAgg))) (order (list str)))
+      -> (res/Result (pair (map str (pair (vec dbt/DbVal) AqlAgg)) (list str)) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons m (reverse order)))
+      (let* ((r (car rows)) (k (aql-row-key r gcols)) (cur (get m k))
+             (a0 (if (null cur) (aql-agg-empty) (cdr cur))))
+        (match (aql-agg-step a0 (col-at r acol))
+          ((res/Err e) (res/Err e))
+          ((res/Ok a1)
+           (group-loop (cdr rows) gcols acol (put m k (cons (if (null cur) r (car cur)) a1))
+                       (if (null cur) (cons k order) order)))))))
+
+  ;; Materialize one output row per group key.
+  (def- group-rows ((m (map str (pair (vec dbt/DbVal) AqlAgg))) (ks (list str)) (gcols (list i64))
+                    (acc (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (let* ((e (get m (car ks))) (a (cdr e)))
+        (match (aql-agg-sum a)
+          ((res/Err er) (res/Err er))
+          ((res/Ok s)
+           (match (aql-agg-avg a)
+             ((res/Err er) (res/Err er))
+             ((res/Ok av)
+              (let ((key (project-row (car e) gcols nil)))
+                (group-rows m (cdr ks) gcols
+                            (cons (row-concat key (vec (dbt/DbInt (aqlagg-rows a)) (dbt/DbInt (aqlagg-count a)) s
+                                                       (aqlagg-min a) (aqlagg-max a) av))
+                                  acc))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Window Functions over Sorted Partitions (result appended as the last column)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sort by partition columns then order keys, and cut into consecutive partitions.
+  (def- partitions ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))))
+      -> (list (list (vec dbt/DbVal)))
+    (cut-parts (aql-order-by rows (append (asc-keys part nil) order)) part "" nil nil))
+
+  ;; Split a sorted row list into runs of equal partition key.
+  (def- cut-parts ((rows (list (vec dbt/DbVal))) (part (list i64)) (cur str) (run (list (vec dbt/DbVal)))
+                   (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+    (if (null rows)
+      (reverse (if (null run) acc (cons (reverse run) acc)))
+      (let ((k (aql-row-key (car rows) part)))
+        (if (or (null run) (equal k cur))
+          (cut-parts (cdr rows) part k (cons (car rows) run) acc)
+          (cut-parts (cdr rows) part k (list (car rows)) (cons (reverse run) acc))))))
+
+  ;; Row-number, rank or dense-rank of one partition (mode 0, 1, 2) appended to each row.
+  (def- rank-part ((rows (list (vec dbt/DbVal))) (order (list (pair i64 bool))) (mode i64) (i i64) (rk i64)
+                   (prev (? (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (tie (and (not (null prev)) (fx= (aql-rows-cmp prev r order) 0)))
+             (rk2 (cond ((fx= mode 0) i) (tie rk) ((fx= mode 1) i) (t (fx+ rk 1)))))
+        (rank-part (cdr rows) order mode (fx+ i 1) rk2 r (cons (row-append r (dbt/DbInt rk2)) acc)))))
+
+  ;; Apply rank-part to every partition and concatenate in partition order.
+  (def- rank-all ((ps (list (list (vec dbt/DbVal)))) (order (list (pair i64 bool))) (mode i64)
+                  (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ps) (reverse acc) (rank-all (cdr ps) order mode (rank-part (car ps) order mode 1 0 nil acc))))
+
+  ;; ROW_NUMBER() OVER (PARTITION BY part ORDER BY order).
+  (def aql-win-row-number ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))))
+      -> (list (vec dbt/DbVal))
+    (rank-all (partitions rows part order) order 0 nil))
+
+  ;; RANK() OVER (...): ties share a rank and leave gaps.
+  (def aql-win-rank ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))))
+      -> (list (vec dbt/DbVal))
+    (rank-all (partitions rows part order) order 1 nil))
+
+  ;; DENSE_RANK() OVER (...): ties share a rank without gaps.
+  (def aql-win-dense-rank ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))))
+      -> (list (vec dbt/DbVal))
+    (rank-all (partitions rows part order) order 2 nil))
+
+  ;; Running SUM over one partition (ROWS UNBOUNDED PRECEDING), exact and overflow-checked.
+  (def- run-sum-part ((rows (list (vec dbt/DbVal))) (col i64) (a AqlAgg) (acc (list (vec dbt/DbVal))))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (if (null rows)
+      (res/Ok acc)
+      (match (aql-agg-step a (col-at (car rows) col))
+        ((res/Err e) (res/Err e))
+        ((res/Ok a2)
+         (match (aql-agg-sum a2)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s) (run-sum-part (cdr rows) col a2 (cons (row-append (car rows) s) acc))))))))
+
+  ;; Fold run-sum-part across partitions.
+  (def- run-sum-all ((ps (list (list (vec dbt/DbVal)))) (col i64) (acc (list (vec dbt/DbVal))))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (if (null ps)
+      (res/Ok (reverse acc))
+      (match (run-sum-part (car ps) col (aql-agg-empty) acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok acc2) (run-sum-all (cdr ps) col acc2)))))
+
+  ;; SUM(col) OVER (PARTITION BY part ORDER BY order ROWS UNBOUNDED PRECEDING).
+  (def aql-win-running-sum ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))) (col i64))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (run-sum-all (partitions rows part order) col nil))
+
+  ;; Numeric value of v as f64 (non-numeric values are skipped by callers).
+  (def- num-of ((v dbt/DbVal)) -> (? f64)
+    (match v ((dbt/DbInt n) (f64 n)) ((dbt/DbReal r) r) (_ nil)))
+
+  ;; Mean of numeric col values of pv[lo..hi], NULL when the frame has none.
+  (def- frame-avg ((pv (vec (vec dbt/DbVal))) (col i64) (i i64) (hi i64) (s f64) (n i64)) -> dbt/DbVal
+    (if (fx> i hi)
+      (if (fx= n 0) (dbt/DbNull) (dbt/DbReal (f64/ s (f64 n))))
+      (let ((x (num-of (col-at (at pv i) col))))
+        (if (null x) (frame-avg pv col (fx+ i 1) hi s n) (frame-avg pv col (fx+ i 1) hi (f64+ s x) (fx+ n 1))))))
+
+  ;; Per-partition frame or offset computation: mode 0 moving average over w rows, mode 1 lag/lead by w.
+  (def- frame-part ((pv (vec (vec dbt/DbVal))) (col i64) (mode i64) (w i64) (dflt dbt/DbVal) (i i64)
+                    (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (fx>= i (len pv))
+      acc
+      (let* ((j (fx+ i w))
+             (x
+               (cond
+                 ((fx= mode 0)
+                  (frame-avg pv col (if (fx> (fx- i (fx- w 1)) 0) (fx- i (fx- w 1)) 0) i 0.0 0))
+                 ((and (fx>= j 0) (fx< j (len pv))) (col-at (at pv j) col))
+                 (t dflt))))
+        (frame-part pv col mode w dflt (fx+ i 1) (cons (row-append (at pv i) x) acc)))))
+
+  ;; Fold frame-part across partitions.
+  (def- frame-all ((ps (list (list (vec dbt/DbVal)))) (col i64) (mode i64) (w i64) (dflt dbt/DbVal)
+                   (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ps) (reverse acc) (frame-all (cdr ps) col mode w dflt (frame-part (apply vec (car ps)) col mode w dflt 0 acc))))
+
+  ;; AVG(col) OVER (... ROWS BETWEEN w-1 PRECEDING AND CURRENT ROW); w < 1 is treated as 1.
+  (def aql-win-moving-avg ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))) (col i64) (w i64))
+      -> (list (vec dbt/DbVal))
+    (frame-all (partitions rows part order) col 0 (if (fx< w 1) 1 w) (dbt/DbNull) nil))
+
+  ;; LAG (off < 0) or LEAD (off > 0) of col by |off| rows within the partition, dflt past either edge.
+  (def aql-win-lag-lead ((rows (list (vec dbt/DbVal))) (part (list i64)) (order (list (pair i64 bool))) (col i64)
+                         (off i64) (dflt dbt/DbVal)) -> (list (vec dbt/DbVal))
+    (frame-all (partitions rows part order) col 1 off dflt nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Hash Join & Sort-Merge Join (INNER / LEFT)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Equi-join flavour: INNER keeps matches only, LEFT also keeps unmatched left rows padded with NULLs.
+  (data AqlJoinKind (AqlInner) (AqlLeft))
+
+  ;; True for a LEFT join.
+  (def- left-p ((k AqlJoinKind)) -> bool (match k ((AqlLeft) t) ((AqlInner) nil)))
+
+  ;; Build key -> right rows (reverse arrival order); NULL / NaN keys are never inserted.
+  (def- hj-build ((rows (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))))
+      -> (map str (list (vec dbt/DbVal)))
+    (if (null rows)
+      ht
+      (let ((k (join-key (car rows) ks nil)))
+        (if (null k)
+          (hj-build (cdr rows) ks ht)
+          (hj-build (cdr rows) ks (put ht k (cons (car rows) (get-or ht k nil))))))))
+
+  ;; Emit l ++ r for every r in rs onto acc.
+  (def- emit-pairs ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rs) acc (emit-pairs l (cdr rs) (cons (row-concat l (car rs)) acc))))
+
+  ;; Probe each left row in order, emitting matches in right arrival order (and LEFT padding).
+  (def- hj-probe ((ls (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))) (outer bool)
+                  (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls)
+      (reverse acc)
+      (let* ((l (car ls)) (k (join-key l ks nil)) (hits (if (null k) nil (get-or ht k nil))))
+        (hj-probe (cdr ls) ks ht outer pad
+                  (cond ((not (null hits)) (emit-pairs l (reverse hits) acc))
+                        (outer (cons (row-concat l pad) acc))
+                        (t acc))))))
+
+  ;; O(N+M) equi hash join on lkeys = rkeys; rwidth is the right row width used for LEFT padding.
+  (def aql-hash-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
+                      (lkeys (list i64)) (rkeys (list i64)) (rwidth i64)) -> (list (vec dbt/DbVal))
+    (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
+      (if (not (fx= (len lkeys) (len rkeys)))
+        (if outer (reverse (pad-all left pad nil)) nil)
+        (hj-probe left lkeys (hj-build right rkeys (map)) outer pad nil))))
+
+  ;; Compare the join keys of l (columns lk) and r (columns rk).
+  (def- jk-cmp ((l (vec dbt/DbVal)) (lk (list i64)) (r (vec dbt/DbVal)) (rk (list i64))) -> i64
+    (if (or (null lk) (null rk))
+      0
+      (let ((c (aql-val-cmp (col-at l (car lk)) (col-at r (car rk)))))
+        (if (fx= c 0) (jk-cmp l (cdr lk) r (cdr rk)) c))))
+
+  ;; Split rows into (joinable . NULL-or-NaN-keyed) preserving order.
+  (def- split-joinable ((rows (list (vec dbt/DbVal))) (ks (list i64)) (ok (list (vec dbt/DbVal)))
+                        (bad (list (vec dbt/DbVal)))) -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (cond
+      ((null rows) (cons (reverse ok) (reverse bad)))
+      ((null (join-key (car rows) ks nil))
+       (split-joinable (cdr rows) ks ok (cons (car rows) bad)))
+      (t (split-joinable (cdr rows) ks (cons (car rows) ok) bad))))
+
+  ;; Leading run of xs whose keys equal head's, returning (run . rest).
+  (def- take-run ((head (vec dbt/DbVal)) (xs (list (vec dbt/DbVal))) (ks (list i64)) (acc (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (and (not (null xs)) (fx= (jk-cmp head ks (car xs) ks) 0))
+      (take-run head (cdr xs) ks (cons (car xs) acc))
+      (cons (reverse acc) xs)))
+
+  ;; Cartesian product of two equal-key runs onto acc.
+  (def- run-product ((lg (list (vec dbt/DbVal))) (rg (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null lg) acc (run-product (cdr lg) rg (emit-pairs (car lg) rg acc))))
+
+  ;; Pad every row of ls with NULLs onto acc.
+  (def- pad-all ((ls (list (vec dbt/DbVal))) (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls) acc (pad-all (cdr ls) pad (cons (row-concat (car ls) pad) acc))))
+
+  ;; Linear merge of two key-sorted streams with duplicate-run products and LEFT padding.
+  (def- smj-loop ((ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal))) (lk (list i64)) (rk (list i64)) (outer bool)
+                  (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (cond
+      ((null ls) (reverse acc))
+      ((null rs) (reverse (if outer (pad-all ls pad acc) acc)))
+      (t
+       (let ((c (jk-cmp (car ls) lk (car rs) rk)))
+         (cond
+           ((fx< c 0) (smj-loop (cdr ls) rs lk rk outer pad (if outer (cons (row-concat (car ls) pad) acc) acc)))
+           ((fx> c 0) (smj-loop ls (cdr rs) lk rk outer pad acc))
+           (t (let ((lg (take-run (car ls) (cdr ls) lk (list (car ls))))
+                    (rg (take-run (car rs) (cdr rs) rk (list (car rs)))))
+                (smj-loop (cdr lg) (cdr rg) lk rk outer pad (run-product (car lg) (car rg) acc)))))))))
+
+  ;; O(N log N + M log M) sort-merge equi join, output in key order then unmatched NULL-key LEFT rows.
+  (def aql-sort-merge-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
+                            (lkeys (list i64)) (rkeys (list i64)) (rwidth i64)) -> (list (vec dbt/DbVal))
+    (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
+      (if (not (fx= (len lkeys) (len rkeys)))
+        (if outer (reverse (pad-all left pad nil)) nil)
+        (let* ((lp (split-joinable left lkeys nil nil))
+               (rp (split-joinable right rkeys nil nil))
+               (merged (smj-loop (aql-order-by (car lp) (asc-keys lkeys nil)) (aql-order-by (car rp) (asc-keys rkeys nil))
+                                 lkeys rkeys outer pad nil)))
+          (if outer (append merged (reverse (pad-all (cdr lp) pad nil))) merged)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Data-Defined Plans & Materialized Views
+  ;; ---------------------------------------------------------------------------
+
+  ;; Composable AQL plan tree evaluated against one snapshot by aql-run.
+  (data AqlPlan
+    (AqlPScan (tid i64))
+    (AqlPPkRange (tid i64) (lo i64) (hi i64))
+    (AqlPIdxEq (tid i64) (idx str) (v dbt/DbVal))
+    (AqlPFilter (src AqlPlan) (pred AqlPred))
+    (AqlPProject (src AqlPlan) (cols (list i64)))
+    (AqlPOrder (src AqlPlan) (keys (list (pair i64 bool))))
+    (AqlPLimit (src AqlPlan) (off i64) (n i64))
+    (AqlPDistinct (src AqlPlan))
+    (AqlPHashJoin (kind AqlJoinKind) (l AqlPlan) (r AqlPlan) (lk (list i64)) (rk (list i64)) (rw i64))
+    (AqlPMergeJoin (kind AqlJoinKind) (l AqlPlan) (r AqlPlan) (lk (list i64)) (rk (list i64)) (rw i64))
+    (AqlPGroup (src AqlPlan) (gcols (list i64)) (acol i64)))
+
+  ;; Apply a total row transform to the result of plan src.
+  (def- run-then ((snap st/DbSnap) (src AqlPlan) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (match (aql-run snap src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rows)
+       (match p
+         ((AqlPFilter _ pr) (res/Ok (aql-filter rows pr)))
+         ((AqlPProject _ cs) (res/Ok (aql-project rows cs)))
+         ((AqlPOrder _ ks) (res/Ok (aql-order-by rows ks)))
+         ((AqlPLimit _ o n) (res/Ok (aql-limit rows o n)))
+         ((AqlPDistinct _) (res/Ok (aql-distinct rows)))
+         ((AqlPGroup _ g a) (aql-agg-group rows g a))
+         (_ (res/Ok rows))))))
+
+  ;; Evaluate both join inputs then join them with the hash (hash true) or merge algorithm.
+  (def- run-join ((snap st/DbSnap) (hash bool) (k AqlJoinKind) (l AqlPlan) (r AqlPlan) (lk (list i64)) (rk (list i64)) (rw i64))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (match (aql-run snap l)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ls)
+       (match (aql-run snap r)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (if hash (aql-hash-join k ls rs lk rk rw) (aql-sort-merge-join k ls rs lk rk rw))))))))
+
+  ;; Execute plan p against snap (errors from aggregates and unknown tables propagate).
+  (def aql-run ((snap st/DbSnap) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (match p
+      ((AqlPScan tid) (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-scan snap tid)))))
+      ((AqlPPkRange tid lo hi)
+       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-pk-range snap tid lo hi -1)))))
+      ((AqlPIdxEq tid ix v)
+       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-idx-eq snap tid ix v)))))
+      ((AqlPFilter src _) (run-then snap src p))
+      ((AqlPProject src _) (run-then snap src p))
+      ((AqlPOrder src _) (run-then snap src p))
+      ((AqlPLimit src _ _) (run-then snap src p))
+      ((AqlPDistinct src) (run-then snap src p))
+      ((AqlPGroup src _ _) (run-then snap src p))
+      ((AqlPHashJoin k l r lk rk rw) (run-join snap t k l r lk rk rw))
+      ((AqlPMergeJoin k l r lk rk rw) (run-join snap nil k l r lk rk rw))))
+
+  ;; Precomputed result of plan as of snapshot transaction snap-tx; refreshes counts recomputations.
+  (struct AqlMatView
+    (name str)
+    (plan AqlPlan)
+    (rows (list (vec dbt/DbVal)))
+    (snap-tx i64)
+    (refreshes i64))
+
+  ;; Create view name in registry reg by running plan on snap; fails when the name exists.
+  (def aql-matview-create ((reg (map str AqlMatView)) (name str) (snap st/DbSnap) (plan AqlPlan))
+      -> (res/Result (map str AqlMatView) dbt/DbErr)
+    (if (has reg name)
+      (res/Err (dbt/DbErrConflict (cat "materialized view exists: " name)))
+      (match (aql-run snap plan)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rows) (res/Ok (put reg name (make-aqlmatview name plan rows (st/dbsnap-tx-id snap) 0)))))))
+
+  ;; True when view mv was computed at a different committed snapshot transaction than snap.
+  (def aql-matview-stale-p ((mv AqlMatView) (snap st/DbSnap)) -> bool
+    (not (fx= (aqlmatview-snap-tx mv) (st/dbsnap-tx-id snap))))
+
+  ;; REFRESH: recompute view name against snap (always; staleness is advisory because direct snapshot puts
+  ;; keep the transaction id), bumping its refresh counter.
+  (def aql-matview-refresh ((reg (map str AqlMatView)) (name str) (snap st/DbSnap))
+      -> (res/Result (map str AqlMatView) dbt/DbErr)
+    (let ((mv (get reg name)))
+      (cond
+        ((null mv) (res/Err (dbt/DbErrNotFound (cat "materialized view: " name))))
+        (t (match (aql-run snap (aqlmatview-plan mv))
+             ((res/Err e) (res/Err e))
+             ((res/Ok rows)
+              (res/Ok (put reg name (make-aqlmatview name (aqlmatview-plan mv) rows (st/dbsnap-tx-id snap)
+                                                     (fx+ (aqlmatview-refreshes mv) 1))))))))))
+
+  ;; View name, or nil.
+  (def aql-matview-get ((reg (map str AqlMatView)) (name str)) -> (? AqlMatView)
+    (get reg name))
+
+  ;; Stored rows of view name satisfying pred (no recomputation).
+  (def aql-matview-query ((reg (map str AqlMatView)) (name str) (pred AqlPred))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (let ((mv (get reg name)))
+      (if (null mv)
+        (res/Err (dbt/DbErrNotFound (cat "materialized view: " name)))
+        (res/Ok (aql-filter (aqlmatview-rows mv) pred)))))
+
+  ;; Remove view name; fails when it does not exist.
+  (def aql-matview-drop ((reg (map str AqlMatView)) (name str)) -> (res/Result (map str AqlMatView) dbt/DbErr)
+    (if (has reg name) (res/Ok (del reg name)) (res/Err (dbt/DbErrNotFound (cat "materialized view: " name)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Pure Reciprocal Rank Fusion (Multimodal Helpers Live in db.aql_multi)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Add 1/(rrf-k + rank) for every entry of one ranked list into m.
+  (def- rrf-add ((xs (list (pair i64 f64))) (rank i64) (rrf-k f64) (m (map i64 f64))) -> (map i64 f64)
+    (if (null xs)
+      m
+      (let ((pk (car (car xs))))
+        (rrf-add (cdr xs) (fx+ rank 1) rrf-k (put m pk (f64+ (get-or m pk 0.0) (f64/ 1.0 (f64+ rrf-k (f64 rank)))))))))
+
+  ;; Fold rrf-add over every ranked list.
+  (def- rrf-all ((ls (list (list (pair i64 f64)))) (rrf-k f64) (m (map i64 f64))) -> (map i64 f64)
+    (if (null ls) m (rrf-all (cdr ls) rrf-k (rrf-add (car ls) 1 rrf-k m))))
+
+  ;; Fused scores as sortable rows (score, pk).
+  (def- score-rows ((m (map i64 f64)) (ks (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ks) acc (score-rows m (cdr ks) (cons (vec (dbt/DbReal (get-or m (car ks) 0.0)) (dbt/DbInt (car ks))) acc))))
+
+  ;; Score rows back to (pk . score) pairs.
+  (def- rows->scores ((rs (list (vec dbt/DbVal))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null rs)
+      (reverse acc)
+      (let ((r (car rs)))
+        (rows->scores (cdr rs)
+                      (cons (cons (match (at r 1) ((dbt/DbInt n) n) (_ 0)) (match (at r 0) ((dbt/DbReal x) x) (_ 0.0))) acc)))))
+
+  ;; Reciprocal Rank Fusion of any ranked (pk . score) lists: top k by fused score desc, pk asc on ties.
+  (def aql-rrf ((lists (list (list (pair i64 f64)))) (k i64) (rrf-k f64)) -> (list (pair i64 f64))
+    (if (or (fx<= k 0) (not (dbt/db-f64-finite-p rrf-k)) (f64< rrf-k 0.0))
+      nil
+      (let ((m (rrf-all lists rrf-k (map))))
+        (rows->scores (aql-top-k (score-rows m (map-keys m) nil) (list (cons 0 t) (cons 1 nil)) k) nil)))))

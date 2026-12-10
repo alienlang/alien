@@ -1,0 +1,748 @@
+;;; tests/db/ssi_test.aln -- Comprehensive SSI test suite & 50-seed serializability checker
+;;; Verifies write-skew prevention (doctor on-call, dual-account transfer, phantom range insert),
+;;; read-only anomaly prevention, zero false aborts on disjoint single-key & one-way rw txns,
+;;; 50-seed brute-force serializability verification, and bounded-memory SIREAD GC.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.ssi :as ssi)
+
+;; Print one line to stdout.
+(def- say ((s str)) -> bool !io
+  (let ((_ (write-stdout (cat s "\n")))) t))
+
+;; Build a simple (id, val) integer key-value table schema.
+(def- kv-schema ((tid i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid name 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "val" 'i64 nil ""))
+    nil 'local))
+
+;; Construct a KV row (pk, val).
+(def- kv-row ((pk i64) (val i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt val))))
+
+;; Extract integer val from an optional DbRow, defaulting to -999999 when absent.
+(def- row-val ((r (? dbt/DbRow))) -> i64
+  (if (null r)
+    -999999
+    (match (at (dbt/dbrow-vals r) 1)
+      ((dbt/DbInt n) n)
+      (_ -999999))))
+
+;; Seed a DbSnap with table 1 ("kv") and a list of (pk . val) pairs.
+(def- seed-kv-loop ((snap st/DbSnap) (pairs (list (pair i64 i64)))) -> st/DbSnap
+  (if (null pairs)
+    snap
+    (let ((p (car pairs)))
+      (match (st/db-snap-put snap 1 (kv-row (car p) (cdr p)))
+        ((res/Ok s2) (seed-kv-loop s2 (cdr pairs)))
+        ((res/Err _) snap)))))
+
+;; Create an initialized SsiMgr with table 1 populated from pairs.
+(def- make-kv-mgr ((pairs (list (pair i64 i64)))) -> ssi/SsiMgr
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (match (st/db-create-table s0 (kv-schema 1 "kv"))
+               ((res/Ok x) x)
+               ((res/Err _) s0)))
+         (s2 (seed-kv-loop s1 pairs)))
+    (ssi/ssi-mgr-from-snap s2)))
+
+;; Read integer value of pk directly from mgr's latest committed snapshot.
+(def- committed-val ((mgr ssi/SsiMgr) (pk i64)) -> i64
+  (match (st/db-snap-get (ssi/ssimgr-snap mgr) 1 pk)
+    ((res/Ok r) (row-val r))
+    ((res/Err _) -999999)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Classic Write-Skew & Read-Only Anomaly Scenarios
+;; ---------------------------------------------------------------------------
+
+;; Test 1: 2-Doctor On-Call write skew (keys 1 and 2 start at 1; invariant: v1 + v2 >= 1).
+(def- test-doctor-oncall () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 1) (cons 2 1))))
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         ;; T1 reads doctor 1 & doctor 2, sees 2 on call, sets doctor 1 off-call (0)
+         (m3 (match (ssi/ssi-get m2 t1 1 1) ((res/Ok p) (car p)) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-get m3 t1 1 2) ((res/Ok p) (car p)) ((res/Err _) m3)))
+         ;; T2 reads doctor 1 & doctor 2, sees 2 on call, sets doctor 2 off-call (0)
+         (m5 (match (ssi/ssi-get m4 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-get m5 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m5)))
+         ;; T1 writes doctor 1 = 0 and commits
+         (m7 (match (ssi/ssi-put m6 t1 1 (kv-row 1 0)) ((res/Ok x) x) ((res/Err _) m6)))
+         (c1 (ssi/ssi-commit m7 t1))
+         (m8 (match c1 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; T2 tries to write doctor 2 = 0 and commit -> MUST fail with 40001!
+         (p2 (ssi/ssi-put m8 t2 1 (kv-row 2 0)))
+         (t2-aborted
+           (match p2
+             ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+             ((res/Ok m9)
+              (match (ssi/ssi-commit m9 t2)
+                ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+                ((res/Ok _) nil)))))
+         (v1 (committed-val m8 1))
+         (v2 (committed-val m8 2))
+         (ok (and (res/ok-p c1) t2-aborted (fx>= (fx+ v1 v2) 1))))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "doctor-oncall write skew prevented (v1="
+              (str v1) " v2=" (str v2) ")"))
+    ok))
+
+;; Test 2: Dual-account overdraft write skew (checking=60, savings=60, invariant: sum >= 0, each withdraws 100).
+(def- test-dual-account () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 60) (cons 2 60))))
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         ;; Both read both accounts
+         (m3 (match (ssi/ssi-get m2 t1 1 1) ((res/Ok p) (car p)) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-get m3 t1 1 2) ((res/Ok p) (car p)) ((res/Err _) m3)))
+         (m5 (match (ssi/ssi-get m4 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-get m5 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m5)))
+         ;; Both write before either commits
+         (m7 (match (ssi/ssi-put m6 t1 1 (kv-row 1 -40)) ((res/Ok x) x) ((res/Err _) m6)))
+         (m8 (match (ssi/ssi-put m7 t2 1 (kv-row 2 -40)) ((res/Ok x) x) ((res/Err _) m7)))
+         ;; T1 attempts commit -> pivot! Wait: if T1 aborts, T2 can commit; at most ONE commits!
+         (c1 (ssi/ssi-commit m8 t1))
+         (m9 (match c1 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m8 t1))))
+         (c2 (ssi/ssi-commit m9 t2))
+         (m10 (match c2 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m9 t2))))
+         (v1 (committed-val m10 1))
+         (v2 (committed-val m10 2))
+         (one-aborted (or (and (res/err-p c1) (res/ok-p c2)) (and (res/ok-p c1) (res/err-p c2))))
+         (ok (and one-aborted (fx>= (fx+ v1 v2) 0))))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "dual-account write skew prevented (sum="
+              (str (fx+ v1 v2)) ")"))
+    ok))
+
+;; Test 3: Phantom range insert skew (both scan [10, 20], see 0 rows, insert distinct PKs 12 and 15).
+(def- test-phantom-range () -> bool !io
+  (let* ((m0 (make-kv-mgr nil))
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         ;; Both scan range [10, 20]
+         (m3 (match (ssi/ssi-range-scan m2 t1 1 10 20) ((res/Ok p) (car p)) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-range-scan m3 t2 1 10 20) ((res/Ok p) (car p)) ((res/Err _) m3)))
+         ;; T1 inserts pk=12 and commits
+         (m5 (match (ssi/ssi-put m4 t1 1 (kv-row 12 100)) ((res/Ok x) x) ((res/Err _) m4)))
+         (c1 (ssi/ssi-commit m5 t1))
+         (m6 (match c1 ((res/Ok x) x) ((res/Err _) m5)))
+         ;; T2 inserts pk=15 (distinct key inside T1's scanned range [10, 20]!) -> MUST abort 40001!
+         (p2 (ssi/ssi-put m6 t2 1 (kv-row 15 200)))
+         (t2-aborted
+           (match p2
+             ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+             ((res/Ok m7)
+              (match (ssi/ssi-commit m7 t2)
+                ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+                ((res/Ok _) nil)))))
+         (ok (and (res/ok-p c1) t2-aborted)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "phantom range insert skew prevented"))
+    ok))
+
+;; Test 4: Read-only transaction anomaly (Fekete et al. 2004: T1, T2, read-only T3).
+(def- test-read-only-anomaly () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 0) (cons 2 0))))
+         ;; T1 (snap 0) & T2 (snap 0) begin
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         ;; T1 reads y (2), writes y = 20, commits (ver 1)
+         (m3 (match (ssi/ssi-get m2 t1 1 2) ((res/Ok p) (car p)) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-put m3 t1 1 (kv-row 2 20)) ((res/Ok x) x) ((res/Err _) m3)))
+         ;; T2 reads x (1) and y (2) (seeing y=0), writes x = -11
+         (m5 (match (ssi/ssi-get m4 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-get m5 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m5)))
+         (m7 (match (ssi/ssi-put m6 t2 1 (kv-row 1 -11)) ((res/Ok x) x) ((res/Err _) m6)))
+         ;; T1 commits (ver 1) -> T2 --rw--> T1
+         (c1 (ssi/ssi-commit m7 t1))
+         (m8 (match c1 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; T3 (read-only! snap 1) begins, sees y=20 and x=0 -> T3 --rw--> T2 --rw--> T1!
+         (b3 (ssi/ssi-begin-ro m8))
+         (m9 (car b3))
+         (t3 (cdr b3))
+         (m10 (match (ssi/ssi-get m9 t3 1 1) ((res/Ok p) (car p)) ((res/Err _) m9)))
+         (m11 (match (ssi/ssi-get m10 t3 1 2) ((res/Ok p) (car p)) ((res/Err _) m10)))
+         ;; T3 commits (ver 2)
+         (c3 (ssi/ssi-commit m11 t3))
+         (m12 (match c3 ((res/Ok x) x) ((res/Err _) m11)))
+         ;; T2 now attempts to commit -> MUST abort with 40001 (pivot of T3 --rw--> T2 --rw--> T1)!
+         (c2 (ssi/ssi-commit m12 t2))
+         (t2-aborted
+           (match c2
+             ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+             ((res/Ok _) nil)))
+         (ok (and (res/ok-p c1) (res/ok-p c3) t2-aborted)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "read-only anomaly prevented (T2 aborted 40001)"))
+    ok))
+
+;; Test 5: Zero false aborts on disjoint single-key transactions and one-way rw-edges.
+(def- test-no-false-aborts () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 10) (cons 2 20))))
+         ;; Disjoint single-key concurrent txns
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         (m3 (match (ssi/ssi-get m2 t1 1 1) ((res/Ok p) (car p)) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-put m3 t1 1 (kv-row 1 11)) ((res/Ok x) x) ((res/Err _) m3)))
+         (m5 (match (ssi/ssi-get m4 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-put m5 t2 1 (kv-row 2 22)) ((res/Ok x) x) ((res/Err _) m5)))
+         (c1 (ssi/ssi-commit m6 t1))
+         (m7 (match c1 ((res/Ok x) x) ((res/Err _) m6)))
+         (c2 (ssi/ssi-commit m7 t2))
+         (m8 (match c2 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; One-way rw-edge: T3 reads key 1, T4 writes key 1 (no reverse rw-edge) -> both commit!
+         (b3 (ssi/ssi-begin m8))
+         (m9 (car b3))
+         (t3 (cdr b3))
+         (b4 (ssi/ssi-begin m9))
+         (m10 (car b4))
+         (t4 (cdr b4))
+         (m11 (match (ssi/ssi-get m10 t3 1 1) ((res/Ok p) (car p)) ((res/Err _) m10)))
+         (m12 (match (ssi/ssi-put m11 t4 1 (kv-row 1 99)) ((res/Ok x) x) ((res/Err _) m11)))
+         (c3 (ssi/ssi-commit m12 t3))
+         (m13 (match c3 ((res/Ok x) x) ((res/Err _) m12)))
+         (c4 (ssi/ssi-commit m13 t4))
+         (ok (and (res/ok-p c1) (res/ok-p c2) (res/ok-p c3) (res/ok-p c4))))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "zero false aborts (disjoint + one-way rw)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 2. Bounded SIREAD Memory GC Leak Test
+;; ---------------------------------------------------------------------------
+
+;; Run n sequential read-write transactions calling ssi-gc after each commit.
+(def- gc-loop-test ((mgr ssi/SsiMgr) (i i64) (n i64)) -> ssi/SsiMgr
+  (if (fx>= i n)
+    mgr
+    (let* ((b (ssi/ssi-begin mgr))
+           (m1 (car b))
+           (tid (cdr b))
+           (m2 (match (ssi/ssi-get m1 tid 1 1) ((res/Ok p) (car p)) ((res/Err _) m1)))
+           (m3 (match (ssi/ssi-put m2 tid 1 (kv-row 1 i)) ((res/Ok x) x) ((res/Err _) m2)))
+           (m4 (match (ssi/ssi-commit m3 tid) ((res/Ok x) x) ((res/Err _) m3)))
+           (m5 (ssi/ssi-gc m4)))
+      (gc-loop-test m5 (fx+ i 1) n))))
+
+;; Verify 500 sequential transactions retain 0 SIREAD entries after ssi-gc.
+(def- test-siread-gc () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 0))))
+         (m1 (gc-loop-test m0 0 500))
+         (ret (ssi/ssi-retained-count m1))
+         (val (committed-val m1 1))
+         (ok (and (fx= ret 0) (fx= val 499))))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "SIREAD GC bounded memory (retained="
+              (str ret) " final_val=" (str val) " after 500 txns)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. 50-Seed Randomized Concurrent SSI Serializability Checker (Brute-Force)
+;; ---------------------------------------------------------------------------
+
+;; Deterministic LCG PRNG step.
+(def- lcg ((s i64)) -> i64
+  (fxmod (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Recorded operation log of one simulated transaction for serializability checking.
+(struct TxnTrace
+  (tid i64)
+  (rkey i64)
+  (rval i64)
+  (wkey i64)
+  (wval i64)
+  (did-write bool)
+  (committed bool))
+
+;; Execute one simulated transaction trace on a 3-key state vector (v1, v2, v3), returning updated state or nil if read mismatches.
+(def- replay-one ((tr TxnTrace) (s (vec i64))) -> (? (vec i64))
+  (let ((rk (txntrace-rkey tr))
+        (rv (txntrace-rval tr)))
+    (cond
+      ((not (fx= (at s rk) rv)) nil)
+      ((txntrace-did-write tr)
+       (let* ((wk (txntrace-wkey tr))
+              (wv (txntrace-wval tr)))
+         (vec (if (fx= wk 0) wv (at s 0))
+              (if (fx= wk 1) wv (at s 1))
+              (if (fx= wk 2) wv (at s 2)))))
+      (t s))))
+
+;; Replay a list of traces in order from state s and check if final state matches target.
+(def- replay-order-p ((trs (list TxnTrace)) (s (vec i64)) (target (vec i64))) -> bool
+  (if (null trs)
+    (and (fx= (at s 0) (at target 0))
+         (fx= (at s 1) (at target 1))
+         (fx= (at s 2) (at target 2)))
+    (let ((s2 (replay-one (car trs) s)))
+      (if (null s2) nil (replay-order-p (cdr trs) s2 target)))))
+
+;; Generate all permutations of a small list (size <= 4) and check if any is a valid serial order.
+(def- remove-idx ((xs (list TxnTrace)) (i i64) (cur i64)) -> (list TxnTrace)
+  (cond
+    ((null xs) nil)
+    ((fx= i cur) (cdr xs))
+    (t (cons (car xs) (remove-idx (cdr xs) i (fx+ cur 1))))))
+
+;; Search all permutations of rem starting from state s to match target.
+(def- search-perms ((rem (list TxnTrace)) (i i64) (n i64) (s (vec i64)) (target (vec i64))) -> bool
+  (cond
+    ((null rem)
+     (and (fx= (at s 0) (at target 0))
+          (fx= (at s 1) (at target 1))
+          (fx= (at s 2) (at target 2))))
+    ((fx>= i n) nil)
+    (t
+     (let* ((chosen (nth i rem))
+            (s2 (replay-one chosen s)))
+       (if (and (not (null s2))
+                (search-perms (remove-idx rem i 0) 0 (fx- n 1) s2 target))
+         t
+         (search-perms rem (fx+ i 1) n s target))))))
+
+;; Run one randomized 3-txn interleaved concurrent schedule and verify committed subset is serializable.
+(def- run-seed ((seed i64)) -> bool
+  (let* ((s1 (lcg seed))
+         (s2 (lcg s1))
+         (s3 (lcg s2))
+         (s4 (lcg s3))
+         (s5 (lcg s4))
+         (s6 (lcg s5))
+         (s7 (lcg s6))
+         (s8 (lcg s7))
+         (s9 (lcg s8))
+         ;; 3 keys: 0, 1, 2 initially 10, 20, 30
+         (m0 (make-kv-mgr (list (cons 0 10) (cons 1 20) (cons 2 30))))
+         ;; 3 txns with random read/write keys and write flags
+         (rk0 (fxmod s1 3))
+         (wk0 (fxmod s2 3))
+         (dw0 (fx> (fxmod s3 4) 0))
+         (rk1 (fxmod s4 3))
+         (wk1 (fxmod s5 3))
+         (dw1 (fx> (fxmod s6 4) 0))
+         (rk2 (fxmod s7 3))
+         (wk2 (fxmod s8 3))
+         (dw2 (fx> (fxmod s9 4) 0))
+         ;; Begin all 3 concurrently (or stagger T2 after T0 commits on odd seeds!)
+         (b0 (ssi/ssi-begin m0))
+         (m1 (car b0))
+         (t0 (cdr b0))
+         (b1 (ssi/ssi-begin m1))
+         (m2 (car b1))
+         (t1 (cdr b1))
+         ;; T0 reads rk0
+         (g0 (ssi/ssi-get m2 t0 1 rk0))
+         (m3 (match g0 ((res/Ok p) (car p)) ((res/Err _) (ssi/ssi-abort m2 t0))))
+         (rv0 (match g0 ((res/Ok p) (row-val (cdr p))) ((res/Err _) -1)))
+         ;; T1 reads rk1
+         (g1 (ssi/ssi-get m3 t1 1 rk1))
+         (m4 (match g1 ((res/Ok p) (car p)) ((res/Err _) (ssi/ssi-abort m3 t1))))
+         (rv1 (match g1 ((res/Ok p) (row-val (cdr p))) ((res/Err _) -1)))
+         ;; T0 writes wk0 = 100 + seed (if dw0)
+         (wv0 (fx+ 100 seed))
+         (p0 (if dw0 (ssi/ssi-put m4 t0 1 (kv-row wk0 wv0)) (res/Ok m4)))
+         (m5 (match p0 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m4 t0))))
+         ;; On odd seeds, commit T0 before T2 begins (creates staggered snapshots like read-only anomaly!)
+         (c0-early (if (fx= (fxmod seed 2) 1) (ssi/ssi-commit m5 t0) (res/Err (ssi/SsiTxnNotActive -1))))
+         (m6 (if (fx= (fxmod seed 2) 1)
+               (match c0-early ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m5 t0)))
+               m5))
+         ;; T2 begins, reads rk2, writes wk2 = 300 + seed (if dw2)
+         (b2 (ssi/ssi-begin m6))
+         (m7 (car b2))
+         (t2 (cdr b2))
+         (g2 (ssi/ssi-get m7 t2 1 rk2))
+         (m8 (match g2 ((res/Ok p) (car p)) ((res/Err _) (ssi/ssi-abort m7 t2))))
+         (rv2 (match g2 ((res/Ok p) (row-val (cdr p))) ((res/Err _) -1)))
+         ;; T1 writes wk1 = 200 + seed (if dw1)
+         (wv1 (fx+ 200 seed))
+         (p1 (if dw1 (ssi/ssi-put m8 t1 1 (kv-row wk1 wv1)) (res/Ok m8)))
+         (m9 (match p1 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m8 t1))))
+         ;; T2 writes wk2
+         (wv2 (fx+ 300 seed))
+         (p2 (if dw2 (ssi/ssi-put m9 t2 1 (kv-row wk2 wv2)) (res/Ok m9)))
+         (m10 (match p2 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m9 t2))))
+         ;; Commit remaining active txns
+         (c0 (if (fx= (fxmod seed 2) 1) c0-early (ssi/ssi-commit m10 t0)))
+         (m11 (if (fx= (fxmod seed 2) 1) m10 (match c0 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m10 t0)))))
+         (c1 (ssi/ssi-commit m11 t1))
+         (m12 (match c1 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m11 t1))))
+         (c2 (ssi/ssi-commit m12 t2))
+         (m13 (match c2 ((res/Ok x) x) ((res/Err _) (ssi/ssi-abort m12 t2))))
+         ;; Collect committed traces
+         (trs nil)
+         (trs (if (res/ok-p c0) (cons (make-txntrace t0 rk0 rv0 wk0 wv0 dw0 t) trs) trs))
+         (trs (if (res/ok-p c1) (cons (make-txntrace t1 rk1 rv1 wk1 wv1 dw1 t) trs) trs))
+         (trs (if (res/ok-p c2) (cons (make-txntrace t2 rk2 rv2 wk2 wv2 dw2 t) trs) trs))
+         (init-s (vec 10 20 30))
+         (final-s (vec (committed-val m13 0) (committed-val m13 1) (committed-val m13 2))))
+    (search-perms trs 0 (len trs) init-s final-s)))
+
+;; Run 50 randomized seeds and verify every committed schedule has an exact serial order.
+(def- test-50-seeds-loop ((i i64) (n i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let ((ok (run-seed (fx+ 1001 (fx* i 17)))))
+      (if ok
+        (test-50-seeds-loop (fx+ i 1) n fails)
+        (progn
+          (say (cat "  [FAIL] seed #" (str i) " non-serializable!"))
+          (test-50-seeds-loop (fx+ i 1) n (fx+ fails 1)))))))
+
+;; Test 6b: CRITICAL-1 regression -- ssi-gc pruning T3 MUST preserve sticky out-conflict on T2
+;; so Fekete read-only anomaly T1 --rw--> T2 --rw--> [pruned T3] still aborts T1 with 40001.
+(def- test-gc-fekete-read-only-anomaly () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 0) (cons 2 0))))
+         ;; Step 1: T2 begins (snap=0), reads X (key 1)
+         (b2 (ssi/ssi-begin m0))
+         (m1 (car b2))
+         (t2 (cdr b2))
+         (m2 (match (ssi/ssi-get m1 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m1)))
+         ;; Step 2: T3 begins (snap=0), writes X (key 1 = 10) & commits v1 -> T2 --rw--> T3
+         (b3 (ssi/ssi-begin m2))
+         (m3 (car b3))
+         (t3 (cdr b3))
+         (m4 (match (ssi/ssi-put m3 t3 1 (kv-row 1 10)) ((res/Ok x) x) ((res/Err _) m3)))
+         (c3 (ssi/ssi-commit m4 t3))
+         (m5 (match c3 ((res/Ok x) x) ((res/Err _) m4)))
+         ;; Step 3: T1 begins read-only (snap=1)
+         (b1 (ssi/ssi-begin-ro m5))
+         (m6 (car b1))
+         (t1 (cdr b1))
+         ;; Step 4: T2 writes Y (key 2 = 20) & commits v2
+         (m7 (match (ssi/ssi-put m6 t2 1 (kv-row 2 20)) ((res/Ok x) x) ((res/Err _) m6)))
+         (c2 (ssi/ssi-commit m7 t2))
+         (m8 (match c2 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; Verify committed T2 cleared snap/staging
+         (t2-rec (get (ssi/ssimgr-txns m8) t2))
+         (snaps-cleared (and (not (null t2-rec))
+                             (null (ssi/ssitxn-snap t2-rec))
+                             (null (ssi/ssitxn-staging t2-rec))))
+         ;; Step 5: ssi-gc prunes T3 (commit_ver=1 <= min_active_snap=1), retaining sticky out-conflict on T2
+         (m9 (ssi/ssi-gc m8))
+         (t3-pruned (null (get (ssi/ssimgr-txns m9) t3)))
+         (t2-after-gc (get (ssi/ssimgr-txns m9) t2))
+         (t2-sticky (and (not (null t2-after-gc))
+                         (ssi/ssitxn-out-conflict t2-after-gc)
+                         (ssi/ssitxn-gc-out-conflict t2-after-gc)))
+         ;; Step 6: T1 reads X (key 1) and Y (key 2) -> MUST abort with 40001!
+         (g1x (ssi/ssi-get m9 t1 1 1))
+         (t1-aborted
+           (match g1x
+             ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+             ((res/Ok p1)
+              (let ((g1y (ssi/ssi-get (car p1) t1 1 2)))
+                (match g1y
+                  ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+                  ((res/Ok p2)
+                   (match (ssi/ssi-commit (car p2) t1)
+                     ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001"))
+                     ((res/Ok _) nil))))))))
+         (ok (and (res/ok-p c3) (res/ok-p c2) snaps-cleared t3-pruned t2-sticky t1-aborted)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "GC + Fekete read-only anomaly prevented (T3 pruned, T2 sticky out-conflict, T1 aborted 40001)"))
+    ok))
+
+;; Test 6c: MEDIUM-1 regression -- 40001 from ssi-put/ssi-get/ssi-commit marks txn Aborted in returned SsiMgr
+;; so caller cannot ignore 40001 and commit partial writes or pin min-active-snap.
+(def- test-40001-marks-txn-aborted () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 1) (cons 2 1))))
+         ;; T1 & T2 concurrent on key 1 (ww-conflict on ssi-put)
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         ;; T2 stages a write on key 2 first, then T1 writes key 1 and commits
+         (m3 (match (ssi/ssi-put m2 t2 1 (kv-row 2 99)) ((res/Ok x) x) ((res/Err _) m2)))
+         (m4 (match (ssi/ssi-put m3 t1 1 (kv-row 1 50)) ((res/Ok x) x) ((res/Err _) m3)))
+         (m5 (match (ssi/ssi-commit m4 t1) ((res/Ok x) x) ((res/Err _) m4)))
+         ;; T2 tries to write key 1 -> ww-conflict 40001!
+         (p2 (ssi/ssi-put m5 t2 1 (kv-row 1 77)))
+         (ok-put
+           (match p2
+             ((res/Err e)
+              (let* ((m-ab (ssi/ssi-err-mgr e m5))
+                     (st-ab (match (ssi/ssi-txn-state m-ab t2) (ssi/SsiAborted t) (_ nil)))
+                     (not-pinned (and (fx= (ssi/ssi-active-count m-ab) 0)
+                                      (fx= (ssi/ssi-min-active-snap m-ab) 1)))
+                     (retry-c (ssi/ssi-commit m-ab t2))
+                     (retry-blocked (match retry-c ((res/Err (ssi/SsiTxnNotActive _)) t) (_ nil)))
+                     (k2-unchanged (fx= (committed-val m-ab 2) 1)))
+                (and (equal (ssi/ssi-err-sqlstate e) "40001")
+                     st-ab not-pinned retry-blocked k2-unchanged)))
+             ((res/Ok _) nil)))
+         ;; Also test 40001 on ssi-commit (write skew where both write before commit)
+         (m10 (make-kv-mgr (list (cons 1 60) (cons 2 60))))
+         (ba (ssi/ssi-begin m10))
+         (m11 (car ba))
+         (ta (cdr ba))
+         (bb (ssi/ssi-begin m11))
+         (m12 (car bb))
+         (tb (cdr bb))
+         (m13 (match (ssi/ssi-get m12 ta 1 1) ((res/Ok p) (car p)) ((res/Err _) m12)))
+         (m14 (match (ssi/ssi-get m13 ta 1 2) ((res/Ok p) (car p)) ((res/Err _) m13)))
+         (m15 (match (ssi/ssi-get m14 tb 1 1) ((res/Ok p) (car p)) ((res/Err _) m14)))
+         (m16 (match (ssi/ssi-get m15 tb 1 2) ((res/Ok p) (car p)) ((res/Err _) m15)))
+         (m17 (match (ssi/ssi-put m16 ta 1 (kv-row 1 -40)) ((res/Ok x) x) ((res/Err _) m16)))
+         (m18 (match (ssi/ssi-put m17 tb 1 (kv-row 2 -40)) ((res/Ok x) x) ((res/Err _) m17)))
+         (ca (ssi/ssi-commit m18 ta))
+         (ok-commit
+           (match ca
+             ((res/Err e)
+              (let* ((m-ab (ssi/ssi-err-mgr e m18))
+                     (st-ab (match (ssi/ssi-txn-state m-ab ta) (ssi/SsiAborted t) (_ nil)))
+                     (retry-c (ssi/ssi-commit m-ab ta))
+                     (retry-blocked (match retry-c ((res/Err (ssi/SsiTxnNotActive _)) t) (_ nil))))
+                (and (equal (ssi/ssi-err-sqlstate e) "40001") st-ab retry-blocked)))
+             ((res/Ok _) nil)))
+         (ok (and ok-put ok-commit)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "40001 auto-aborts txn in SsiMgr (blocks commit & unpins min-active-snap)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. R70 Regressions: ROLLBACK-after-COMMIT and Multi-Op Randomized Serializability
+;; ---------------------------------------------------------------------------
+
+;; Return the val of the committed row pk, or -1 when absent.
+(def- r70-val ((mgr ssi/SsiMgr) (pk i64)) -> i64
+  (match (st/db-snap-get (ssi/ssimgr-snap mgr) 1 pk)
+    ((res/Ok r) (row-val r))
+    ((res/Err _) -1)))
+
+;; Test 6d: ssi-abort on an already-committed txn must be a no-op. Before R70 it relabeled the committed writer
+;; Aborted and stripped its rw-edges, so the concurrent half of a doctor write skew committed (v1 = v2 = 0).
+(def- test-abort-after-commit-noop () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 1) (cons 2 1))))
+         (b1 (ssi/ssi-begin m0)) (t1 (cdr b1))
+         (b2 (ssi/ssi-begin (car b1))) (t2 (cdr b2))
+         (m3 (match (ssi/ssi-get (car b2) t1 1 1) ((res/Ok p) (car p)) ((res/Err _) (car b2))))
+         (m4 (match (ssi/ssi-get m3 t1 1 2) ((res/Ok p) (car p)) ((res/Err _) m3)))
+         (m5 (match (ssi/ssi-get m4 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-get m5 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m5)))
+         (m7 (match (ssi/ssi-put m6 t1 1 (kv-row 1 0)) ((res/Ok x) x) ((res/Err _) m6)))
+         (c1 (ssi/ssi-commit m7 t1))
+         (m8 (match c1 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; A client ROLLBACK arriving after COMMIT (or a retry wrapper) aborts t1 again.
+         (m9 (ssi/ssi-abort m8 t1))
+         (still-committed (match (ssi/ssi-txn-state m9 t1) (ssi/SsiCommitted t) (_ nil)))
+         (no-count (fx= (ssi/ssimgr-aborted-count m9) (ssi/ssimgr-aborted-count m8)))
+         (c2 (match (ssi/ssi-put m9 t2 1 (kv-row 2 0))
+               ((res/Ok m10) (ssi/ssi-commit m10 t2))
+               ((res/Err e) (res/Err e))))
+         (t2-40001 (match c2 ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001")) ((res/Ok _) nil)))
+         (m11 (match c2 ((res/Ok x) x) ((res/Err e) (ssi/ssi-err-mgr e m9))))
+         ;; Double abort of an aborted txn counts once.
+         (b3 (ssi/ssi-begin m11)) (t3 (cdr b3))
+         (m12 (ssi/ssi-abort (car b3) t3))
+         (m13 (ssi/ssi-abort m12 t3))
+         (once (fx= (ssi/ssimgr-aborted-count m13) (ssi/ssimgr-aborted-count m12)))
+         (inv (fx>= (fx+ (r70-val m11 1) (r70-val m11 2)) 1))
+         (ok (and (res/ok-p c1) still-committed no-count t2-40001 once inv)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "ssi-abort after commit is a no-op (write skew still aborts 40001)"))
+    ok))
+
+;; One recorded SSI operation: kind 0 get, 1 range scan [a, b], 2 put a := wv, 3 delete a, 4 table scan.
+(struct R70Op (kind i64) (a i64) (b i64) (wv i64) (obs str))
+
+;; Simulated transaction: executed ops (reversed), remaining plan, and status 0 active, 1 committed, 2 aborted.
+(struct R70Tx (id i64) (done (list R70Op)) (plan (list R70Op)) (status i64))
+
+;; xorshift step over 60 bits for deterministic schedules.
+(def- r70-rng ((s i64)) -> i64
+  (let* ((a (fxxor s (fxshl s 13)))
+         (b (fxxor a (fxshr a 7))))
+    (fxand (fxxor b (fxshl b 17)) 1152921504606846975)))
+
+;; Uniform pick in [0, n) from RNG state s.
+(def- r70-pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 8) n))
+
+;; Canonical "pk=val;" signature of map m restricted to keys lo..hi.
+(def- r70-sig ((m (map i64 i64)) (lo i64) (hi i64) (acc str)) -> str
+  (if (fx> lo hi)
+    acc
+    (r70-sig m (fx+ lo 1) hi (if (has m lo) (cat acc (str lo) "=" (str (get m lo)) ";") acc))))
+
+;; Fold rows into a pk -> val map.
+(def- r70-rows-map ((rows (list dbt/DbRow)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null rows) m (r70-rows-map (cdr rows) (put m (dbt/dbrow-pk (car rows)) (row-val (car rows))))))
+
+;; Generate n random ops for txn tag (read-only txns only read).
+(def- r70-gen ((s i64) (n i64) (ro bool) (tag i64) (acc (list R70Op))) -> (pair i64 (list R70Op))
+  (if (fx<= n 0)
+    (cons s (reverse acc))
+    (let* ((s1 (r70-rng s))
+           (s2 (r70-rng s1))
+           (s3 (r70-rng s2))
+           (k (r70-pick s1 5))
+           (kind
+             (if ro
+               (cond
+                 ((fx= k 3) 1)
+                 ((fx= k 2) 4)
+                 (t 0))
+               k))
+           (a (r70-pick s2 4)))
+      (r70-gen s3 (fx- n 1) ro tag (cons (make-r70op kind a (fx+ a (r70-pick s3 3)) (fx+ (fx* tag 100) n) "") acc)))))
+
+;; Record an aborted outcome for tx (ssi-err-mgr carries the auto-abort; fall back to ssi-abort).
+(def- r70-fail ((mgr ssi/SsiMgr) (tx R70Tx) (e ssi/SsiErr)) -> (pair ssi/SsiMgr R70Tx)
+  (cons (ssi/ssi-err-mgr e (ssi/ssi-abort mgr (r70tx-id tx))) (make-r70tx (r70tx-id tx) (r70tx-done tx) nil 2)))
+
+;; Record a successful op with its observation.
+(def- r70-ok ((mgr ssi/SsiMgr) (tx R70Tx) (op R70Op) (obs str)) -> (pair ssi/SsiMgr R70Tx)
+  (cons mgr (make-r70tx (r70tx-id tx) (cons (make-r70op (r70op-kind op) (r70op-a op) (r70op-b op) (r70op-wv op) obs)
+                                             (r70tx-done tx))
+                        (cdr (r70tx-plan tx)) 0)))
+
+;; Execute the next planned op of tx.
+(def- r70-exec ((mgr ssi/SsiMgr) (tx R70Tx) (op R70Op)) -> (pair ssi/SsiMgr R70Tx)
+  (let ((tid (r70tx-id tx)) (k (r70op-kind op)))
+    (cond
+      ((fx= k 0)
+       (match (ssi/ssi-get mgr tid 1 (r70op-a op))
+         ((res/Ok p) (r70-ok (car p) tx op (if (null (cdr p)) "nil" (str (row-val (cdr p))))))
+         ((res/Err e) (r70-fail mgr tx e))))
+      ((or (fx= k 1) (fx= k 4))
+       (match (if (fx= k 1) (ssi/ssi-range-scan mgr tid 1 (r70op-a op) (r70op-b op)) (ssi/ssi-table-scan mgr tid 1))
+         ((res/Ok p)
+          (let ((m (r70-rows-map (cdr p) (map))))
+            (r70-ok (car p) tx op (if (fx= k 1) (r70-sig m (r70op-a op) (r70op-b op) "") (r70-sig m 0 6 "")))))
+         ((res/Err e) (r70-fail mgr tx e))))
+      ((fx= k 2)
+       (match (ssi/ssi-put mgr tid 1 (kv-row (r70op-a op) (r70op-wv op)))
+         ((res/Ok m2) (r70-ok m2 tx op ""))
+         ((res/Err e) (r70-fail mgr tx e))))
+      (t
+       (match (ssi/ssi-del mgr tid 1 (r70op-a op))
+         ((res/Ok m2) (r70-ok m2 tx op ""))
+         ((res/Err e) (r70-fail mgr tx e)))))))
+
+;; Replay committed ops on m serially; nil when any observation differs.
+(def- r70-replay ((ops (list R70Op)) (m (map i64 i64))) -> (? (map i64 i64))
+  (if (null ops)
+    m
+    (let* ((op (car ops)) (k (r70op-kind op)) (a (r70op-a op)))
+      (cond
+        ((fx= k 0) (if (equal (if (has m a) (str (get m a)) "nil") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 1) (if (equal (r70-sig m a (r70op-b op) "") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 4) (if (equal (r70-sig m 0 6 "") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 2) (r70-replay (cdr ops) (put m a (r70op-wv op))))
+        (t (r70-replay (cdr ops) (del m a)))))))
+
+;; Drop element i of a list of op lists.
+(def- r70-drop ((xs (list (list R70Op))) (i i64)) -> (list (list R70Op))
+  (cond ((null xs) nil) ((fx= i 0) (cdr xs)) (t (cons (car xs) (r70-drop (cdr xs) (fx- i 1))))))
+
+;; True when some serial order of rem reproduces every observation and the final state.
+(def- r70-serial-p ((rem (list (list R70Op))) (i i64) (n i64) (m (map i64 i64)) (target str)) -> bool
+  (cond
+    ((null rem) (equal (r70-sig m 0 6 "") target))
+    ((fx>= i n) nil)
+    (t (let ((m2 (r70-replay (nth i rem) m)))
+         (or (and (not (null m2)) (r70-serial-p (r70-drop rem i) 0 (fx- n 1) m2 target))
+             (r70-serial-p rem (fx+ i 1) n m target))))))
+
+;; Replace element i of txs with tx.
+(def- r70-set ((txs (list R70Tx)) (i i64) (tx R70Tx)) -> (list R70Tx)
+  (cond ((null txs) nil) ((fx= i 0) (cons tx (cdr txs))) (t (cons (car txs) (r70-set (cdr txs) (fx- i 1) tx)))))
+
+;; Index of the first active txn at or after start (cyclically), or -1.
+(def- r70-active ((txs (list R70Tx)) (start i64) (k i64) (n i64)) -> i64
+  (if (fx>= k n)
+    -1
+    (let ((i (fxmod (fx+ start k) n)))
+      (if (fx= (r70tx-status (nth i txs)) 0) i (r70-active txs start (fx+ k 1) n)))))
+
+;; Run up to maxs random scheduling steps (one op, commit, or occasional ssi-gc per step).
+(def- r70-sched ((mgr ssi/SsiMgr) (txs (list R70Tx)) (s i64) (steps i64) (maxs i64)) -> (pair ssi/SsiMgr (list R70Tx))
+  (let* ((s1 (r70-rng s))
+         (i (if (fx> steps maxs) -1 (r70-active txs (r70-pick s1 (len txs)) 0 (len txs)))))
+    (if (fx< i 0)
+      (cons mgr txs)
+      (let* ((tx (nth i txs))
+             (m0 (if (fx= (r70-pick (r70-rng s1) 4) 0) (ssi/ssi-gc mgr) mgr))
+             (r (if (null (r70tx-plan tx))
+                  (match (ssi/ssi-commit m0 (r70tx-id tx))
+                    ((res/Ok m2) (cons m2 (make-r70tx (r70tx-id tx) (r70tx-done tx) nil 1)))
+                    ((res/Err e) (r70-fail m0 tx e)))
+                  (r70-exec m0 tx (car (r70tx-plan tx))))))
+        (r70-sched (car r) (r70-set txs i (cdr r)) s1 (fx+ steps 1) maxs)))))
+
+;; Begin n txns (about 1 in 4 read-only) with 1..5 random ops each.
+(def- r70-begin ((mgr ssi/SsiMgr) (s i64) (n i64) (acc (list R70Tx))) -> (tuple ssi/SsiMgr i64 (list R70Tx))
+  (if (fx<= n 0)
+    (vec mgr s (reverse acc))
+    (let* ((s1 (r70-rng s))
+           (ro (fx= (r70-pick s1 4) 0))
+           (b (if ro (ssi/ssi-begin-ro mgr) (ssi/ssi-begin mgr)))
+           (g (r70-gen (r70-rng (r70-rng s1)) (fx+ 1 (r70-pick (r70-rng s1) 5)) ro (cdr b) nil)))
+      (r70-begin (car b) (car g) (fx- n 1) (cons (make-r70tx (cdr b) nil (cdr g) 0) acc)))))
+
+;; Committed op lists of txs in begin order.
+(def- r70-committed ((txs (list R70Tx)) (acc (list (list R70Op)))) -> (list (list R70Op))
+  (if (null txs)
+    (reverse acc)
+    (r70-committed (cdr txs) (if (fx= (r70tx-status (car txs)) 1) (cons (reverse (r70tx-done (car txs))) acc) acc))))
+
+;; One seed: 4 txns start, run a few steps, 3 more txns start mid-flight, then all finish; check serializability.
+(def- r70-seed ((seed i64)) -> bool
+  (let* ((m0 (make-kv-mgr (list (cons 0 0) (cons 1 10) (cons 2 20))))
+         (w1 (r70-begin m0 seed 4 nil))
+         (r1 (r70-sched (at w1 0) (at w1 2) (at w1 1) 0 (r70-pick (r70-rng (fx+ seed 5)) 9)))
+         (w2 (r70-begin (car r1) (r70-rng (at w1 1)) 3 nil))
+         (r2 (r70-sched (at w2 0) (append (cdr r1) (at w2 2)) (at w2 1) 0 400))
+         (cops (r70-committed (cdr r2) nil))
+         (init (r70-rows-map (st/db-snap-all-rows (ssi/ssimgr-snap m0) 1) (map)))
+         (target (r70-sig (r70-rows-map (st/db-snap-all-rows (ssi/ssimgr-snap (car r2)) 1) (map)) 0 6 "")))
+    (r70-serial-p cops 0 (len cops) init target)))
+
+;; Test 8: 2,000 multi-op schedules (point/range/table reads, inserts, updates, deletes, read-only txns, staggered
+;; snapshots, interleaved ssi-gc) must each have a serial order reproducing every read and the final state.
+(def- test-r70-multiop-stress ((i i64) (n i64) (fails i64)) -> bool !io
+  (if (fx>= i n)
+    (let ((ok (fx= fails 0)))
+      (say (cat (if ok "  [PASS] " "  [FAIL] ") "2000-schedule multi-op SSI serializability stress (fails=" (str fails) ")"))
+      ok)
+    (test-r70-multiop-stress (fx+ i 1) n (if (r70-seed (fx+ 77 (fx* i 7919))) fails (fx+ fails 1)))))
+
+;; Run all SSI verification tests.
+(def main () -> str !io
+  (let* ((_ (say "=== AlienDB True SSI Test Suite ==="))
+         (ok1 (test-doctor-oncall))
+         (ok2 (test-dual-account))
+         (ok3 (test-phantom-range))
+         (ok4 (test-read-only-anomaly))
+         (ok5 (test-no-false-aborts))
+         (ok6 (test-siread-gc))
+         (ok6b (test-gc-fekete-read-only-anomaly))
+         (ok6c (test-40001-marks-txn-aborted))
+         (ok6d (test-abort-after-commit-noop))
+         (f50 (test-50-seeds-loop 0 50 0))
+         (ok7 (fx= f50 0))
+         (_ (say (cat (if ok7 "  [PASS] " "  [FAIL] ") "50-seed randomized brute-force serializability checker (fails="
+                      (str f50) ")")))
+         (ok8 (test-r70-multiop-stress 0 2000 0)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8)
+      "SSI_ALL_PASS"
+      (error "SSI test suite failed"))))

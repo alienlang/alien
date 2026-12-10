@@ -1,0 +1,224 @@
+;;; lib/db/cidx.aln -- Pure multi-column composite B+Tree index for AlienQL (AQL)
+;;; 100% pure (--caps none --strict-types). Encodes (v1, ..., vn, pk) tuples into order-preserving, NUL-free byte
+;;; keys (exact IEEE-754 f64 order with -0.0 == +0.0 and NaN last, sign-correct 61-bit integers, escaped text and
+;;; bytes) stored in a persistent db.btree OrdTree, so equality seeks, leftmost-prefix scans and next-column
+;;; range scans are O(log N + K) ordered walks. AQL engines (db.aql) maintain it from staged TxnOps.
+
+(module db.cidx
+  (export
+    Cidx make-cidx cidx-name cidx-table-id cidx-cols cidx-unique cidx-tree cidx-keys
+    cidx-b01 cidx-bff cidx-enc-one cidx-encode-prefix cidx-encode-key cidx-any-null-p cidx-row-vals
+    cidx-create cidx-count cidx-put cidx-del cidx-build cidx-of-snap cidx-apply-op cidx-maintain
+    cidx-seek cidx-prefix-scan cidx-range-scan cidx-range-scan-desc cidx-key-of)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.btree :as bt)
+  (import db.store :as st)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Index Value & Order-Preserving NUL-Free Key Encoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Persistent composite index over table-id columns cols; keys maps each indexed pk to its encoded key.
+  (struct Cidx
+    (name str)
+    (table-id i64)
+    (cols (list i64))
+    (unique bool)
+    (tree bt/OrdTree)
+    (keys (map i64 str)))
+
+  ;; Field separator byte 0x01; escaping guarantees it never occurs inside an encoded field.
+  (def cidx-b01 () -> str (bytes-byte 1))
+
+  ;; High sentinel byte 0xFF, strictly greater than every type tag that can follow a field separator.
+  (def cidx-bff () -> str (bytes-byte 255))
+
+  ;; Convert a 0..15 nibble to a lowercase ASCII hex character.
+  (def- hex-digit ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Encode a non-negative 60-bit integer into exactly k lowercase big-endian hex digits.
+  (def- enc-hex-fixed ((v i64) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0)
+      (bytes-concat acc)
+      (enc-hex-fixed (fx/ v 16) (fx- k 1) (cons (hex-digit (fxmod v 16)) acc))))
+
+  ;; Encode a non-negative 64-bit integer (BigInt-safe) into exactly k big-endian hex digits.
+  (def- enc-hex-u64 ((u int) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0)
+      (bytes-concat acc)
+      (let ((d (mod u 16)))
+        (enc-hex-u64 (/ u 16) (fx- k 1) (cons (hex-digit (if (fixnump d) d 0)) acc)))))
+
+  ;; Escape 0x00 -> 02 01, 0x01 -> 02 02, 0x02 -> 02 03 so 0x01 terminates a field and keys hold no NUL byte.
+  (def- escape-text ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 0) (escape-text s (fx+ i 1) n (cons (bytes-byte 1) (cons (bytes-byte 2) acc))))
+          ((fx= c 1) (escape-text s (fx+ i 1) n (cons (bytes-byte 2) (cons (bytes-byte 2) acc))))
+          ((fx= c 2) (escape-text s (fx+ i 1) n (cons (bytes-byte 3) (cons (bytes-byte 2) acc))))
+          (t (escape-text s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+  ;; Sortable IEEE-754 encoding: flip all bits of negatives, set the sign of positives, NaN sorts after +inf.
+  (def- enc-real ((r f64)) -> str
+    (if (not (f64= r r))
+      "32"
+      (let* ((rc (if (f64= r 0.0) 0.0 r))
+             (bits (f64->bits rc))
+             (sign 9223372036854775808)
+             (ord (if (>= bits sign) (- 18446744073709551615 bits) (+ bits sign))))
+        (cat "31" (enc-hex-u64 ord 16 nil)))))
+
+  ;; Order-preserving NUL-free encoding of one value (NULL < BOOL < INT < REAL < TEXT < BYTES).
+  (def cidx-enc-one ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "0")
+      ((dbt/DbBool b) (if b "11" "10"))
+      ((dbt/DbInt n)
+       (if (fx< n 0)
+         (cat "20" (enc-hex-fixed (fx+ (fx+ n 1152921504606846975) 1) 15 nil))
+         (cat "21" (enc-hex-fixed n 15 nil))))
+      ((dbt/DbReal r) (enc-real r))
+      ((dbt/DbText s) (cat "4" (escape-text s 0 (len s) nil)))
+      ((dbt/DbBytes s) (cat "5" (escape-text s 0 (len s) nil)))))
+
+  ;; Fold cidx-enc-one over vals, terminating every field with 0x01.
+  (def- enc-prefix-loop ((vals (list dbt/DbVal)) (acc (list str))) -> str
+    (if (null vals)
+      (bytes-concat (reverse acc))
+      (enc-prefix-loop (cdr vals) (cons (cidx-b01) (cons (cidx-enc-one (car vals)) acc)))))
+
+  ;; Encode a leftmost prefix of column values; every full key with these leading values starts with it.
+  (def cidx-encode-prefix ((vals (list dbt/DbVal))) -> str
+    (enc-prefix-loop vals nil))
+
+  ;; Encode the full stored key: all column values followed by the pk tie-breaker.
+  (def cidx-encode-key ((vals (list dbt/DbVal)) (pk i64)) -> str
+    (cat (cidx-encode-prefix vals) (cidx-enc-one (dbt/DbInt pk))))
+
+  ;; True when any value in vs is NULL (UNIQUE never applies to such tuples).
+  (def cidx-any-null-p ((vs (list dbt/DbVal))) -> bool
+    (cond
+      ((null vs) nil)
+      ((match (car vs) (dbt/DbNull t) (_ nil)) t)
+      (t (cidx-any-null-p (cdr vs)))))
+
+  ;; Column values of row at positions cis; out-of-range positions read as NULL.
+  (def cidx-row-vals ((row dbt/DbRow) (cis (list i64))) -> (list dbt/DbVal)
+    (row-vals-loop (dbt/dbrow-vals row) cis nil))
+
+  ;; Accumulator loop behind cidx-row-vals.
+  (def- row-vals-loop ((vs (vec dbt/DbVal)) (cis (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null cis)
+      (reverse acc)
+      (let ((i (car cis)))
+        (row-vals-loop vs (cdr cis) (cons (if (and (fx>= i 0) (fx< i (len vs))) (at vs i) (dbt/DbNull)) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Construction & Maintenance
+  ;; ---------------------------------------------------------------------------
+
+  ;; Empty composite index named name over table tid columns cols (positions into DbRow vals).
+  (def cidx-create ((name str) (tid i64) (cols (list i64)) (unique bool)) -> Cidx
+    (make-cidx name tid cols unique (bt/ord-empty) (map)))
+
+  ;; Number of indexed rows in O(1).
+  (def cidx-count ((cx Cidx)) -> i64
+    (bt/ord-size (cidx-tree cx)))
+
+  ;; Encoded key currently stored for pk, or nil when pk is not indexed.
+  (def cidx-key-of ((cx Cidx) (pk i64)) -> (? str)
+    (get (cidx-keys cx) pk))
+
+  ;; True when any stored key in hits belongs to a pk other than pk.
+  (def- other-pk-p ((hits (list i64)) (pk i64)) -> bool
+    (cond
+      ((null hits) nil)
+      ((not (fx= (car hits) pk)) t)
+      (t (other-pk-p (cdr hits) pk))))
+
+  ;; Remove pk's current entry (if any) from the tree and key map.
+  (def cidx-del ((cx Cidx) (pk i64)) -> Cidx
+    (let ((old (get (cidx-keys cx) pk)))
+      (if (null old)
+        cx
+        (cidx-with-keys (cidx-with-tree cx (bt/ord-delete (cidx-tree cx) (dbt/DbText old) pk))
+                        (del (cidx-keys cx) pk)))))
+
+  ;; Insert or replace row's entry; a UNIQUE index rejects a second pk with the same non-NULL column tuple.
+  (def cidx-put ((cx Cidx) (row dbt/DbRow)) -> (res/Result Cidx dbt/DbErr)
+    (let* ((pk (dbt/dbrow-pk row))
+           (vals (cidx-row-vals row (cidx-cols cx)))
+           (pfx (cidx-encode-prefix vals))
+           (ckey (cat pfx (cidx-enc-one (dbt/DbInt pk))))
+           (old (get (cidx-keys cx) pk)))
+      (cond
+        ((and (not (null old)) (equal old ckey)) (res/Ok cx))
+        ((and (cidx-unique cx) (not (cidx-any-null-p vals))
+              (other-pk-p (bt/ord-range (cidx-tree cx) (dbt/DbText pfx) (dbt/DbText (cat pfx (cidx-bff))) 2) pk))
+         (res/Err (dbt/DbErrConstraint (cat "UNIQUE composite index violation: " (cidx-name cx)))))
+        (t
+         (let ((base (cidx-del cx pk)))
+           (res/Ok (cidx-with-keys (cidx-with-tree base (bt/ord-insert (cidx-tree base) (dbt/DbText ckey) pk))
+                                   (put (cidx-keys base) pk ckey))))))))
+
+  ;; Insert every row of rows, failing on the first UNIQUE violation.
+  (def cidx-build ((cx Cidx) (rows (list dbt/DbRow))) -> (res/Result Cidx dbt/DbErr)
+    (if (null rows)
+      (res/Ok cx)
+      (match (cidx-put cx (car rows))
+        ((res/Err e) (res/Err e))
+        ((res/Ok cx2) (cidx-build cx2 (cdr rows))))))
+
+  ;; Build a fresh index over every committed row of table tid in snap.
+  (def cidx-of-snap ((snap st/DbSnap) (name str) (tid i64) (cols (list i64)) (unique bool))
+      -> (res/Result Cidx dbt/DbErr)
+    (cidx-build (cidx-create name tid cols unique) (st/db-snap-all-rows snap tid)))
+
+  ;; Apply one staged TxnOp (puts and deletes of the indexed table; other tables and schema ops are no-ops).
+  (def cidx-apply-op ((cx Cidx) (op st/TxnOp)) -> (res/Result Cidx dbt/DbErr)
+    (match op
+      ((st/TxnPut tid _ row) (if (fx= tid (cidx-table-id cx)) (cidx-put cx row) (res/Ok cx)))
+      ((st/TxnDel tid pk) (res/Ok (if (fx= tid (cidx-table-id cx)) (cidx-del cx pk) cx)))
+      ((st/TxnSchemaReg _) (res/Ok cx))))
+
+  ;; Apply ops in chronological order (oldest first), stopping at the first constraint failure.
+  (def cidx-maintain ((cx Cidx) (ops (list st/TxnOp))) -> (res/Result Cidx dbt/DbErr)
+    (if (null ops)
+      (res/Ok cx)
+      (match (cidx-apply-op cx (car ops))
+        ((res/Err e) (res/Err e))
+        ((res/Ok cx2) (cidx-maintain cx2 (cdr ops))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Seeks, Prefix Scans & Range Scans (pks in key order; limit < 0 = all)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pks whose leading columns equal vals exactly (all columns for a full-width seek), ascending by key.
+  (def cidx-seek ((cx Cidx) (vals (list dbt/DbVal))) -> (list i64)
+    (cidx-prefix-scan cx vals -1))
+
+  ;; Pks whose leftmost len(vals) columns equal vals, in ascending composite-key order.
+  (def cidx-prefix-scan ((cx Cidx) (vals (list dbt/DbVal)) (limit i64)) -> (list i64)
+    (let ((pfx (cidx-encode-prefix vals)))
+      (bt/ord-range (cidx-tree cx) (dbt/DbText pfx) (dbt/DbText (cat pfx (cidx-bff))) limit)))
+
+  ;; Encoded inclusive [lo-key, hi-key] bounds for prefix vals and next-column range [lo, hi].
+  (def- range-bounds ((vals (list dbt/DbVal)) (lo dbt/DbVal) (hi dbt/DbVal)) -> (pair str str)
+    (let ((pfx (cidx-encode-prefix vals)))
+      (cons (cat pfx (cidx-enc-one lo))
+            (cat pfx (cidx-enc-one hi) (cidx-b01) (cidx-bff)))))
+
+  ;; Pks with leading columns equal to vals and the next column in [lo, hi], ascending.
+  (def cidx-range-scan ((cx Cidx) (vals (list dbt/DbVal)) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
+    (let ((b (range-bounds vals lo hi)))
+      (bt/ord-range (cidx-tree cx) (dbt/DbText (car b)) (dbt/DbText (cdr b)) limit)))
+
+  ;; Descending variant of cidx-range-scan (largest next-column values first).
+  (def cidx-range-scan-desc ((cx Cidx) (vals (list dbt/DbVal)) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
+    (let ((b (range-bounds vals lo hi)))
+      (bt/ord-range-desc (cidx-tree cx) (dbt/DbText (car b)) (dbt/DbText (cdr b)) limit))))

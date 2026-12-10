@@ -1,0 +1,153 @@
+;;; bench/dw/bench_w8c_8gpu_aql_ml.aln -- Wave 8C Live 8x NVIDIA A100 GPU OLAP + Out-of-VRAM 10B-Row Streaming + Zero-Copy ReLU MLP
+;;; Exercises ALL 5 new Wave 8C statically-verified PTX kernels (16/16 total!) on real NVIDIA A100 hardware:
+;;;   1. Single-GPU SF10 (60M rows in HBM2e): GPU HLL Distinct (k12), Top-K f64 Extract (k13),
+;;;      Double-Buffered Hillis-Steele Window Prefix-Sum (k14), Branchless ChunkStrDict LUT Hist (k15)
+;;;   2. Zero-Copy GPU VRAM OLAP -> 2-Layer ReLU MLP (4->4->1, 25 params, k10 + k16):
+;;;      60M OLAP rows -> fused VRAM feature pack (15.3M x 4 f32) -> 15 live MLP training epochs in HBM2e!
+;;;   3. 8x A100 Multi-GPU 1B-Row In-VRAM & 10-Billion-Row (10 waves x 1B) Out-of-VRAM Streaming!
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_multi :as gm)
+(import dw.gpu_ml_bridge :as gml)
+(import dw.gpu_plan :as gp)
+
+(def- after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+(def- med-f64 ((xs (list f64))) -> f64 (let ((s (sort-f64 xs nil))) (nth (fx/ (length s) 2) s)))
+
+(def- fill-i64-keys ((i i64) (n i64) (modv i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i n) dst (fill-i64-keys (fx+ i 1) n modv (i64-vec-set dst i (fxmod i modv)))))
+
+(def- fill-dict-lut ((i i64) (n i64) (dst !i32-vec)) -> i32-vec
+  (if (fx>= i n) dst (fill-dict-lut (fx+ i 1) n (i32-vec-set dst i (if (fx= (fxmod i 4) 0) 1 0)))))
+
+(def- sum-i32v ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32v v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+(def- sum-i64v ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i64v v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))
+
+(def- sum-f64v ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f64v v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+(def- make-dev-ids ((i i64) (ng i64) (acc (pvec i64))) -> (pvec i64)
+  (if (fx>= i ng) acc (make-dev-ids (fx+ i 1) ng (pvec-push acc i))))
+
+(defmacro time-gpu3 (label expr)
+  `(let* ((_w ,expr)
+          (t0 (sys-time-ns)) (_1 ,expr) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+          (t1 (sys-time-ns)) (_2 ,expr) (d2 (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+          (t2 (sys-time-ns)) (chk ,expr) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0)))
+     (print "W8C_GPU|" ,label "|p50_ms=" (med-f64 (list d1 d2 d3)) "|chk=" chk)
+     0))
+
+(def- run-single-gpu-part ((rt-bin str) (dev-id i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (match (ge/dw-gpu-open rt-bin "cuda" dev-id 256)
+    ((res/Err e) (progn (print "ERR gpu-open:" e) 1))
+    ((res/Ok gctx)
+     (let* ((ectx (match (gp/dw-gpu-ext-open gctx) ((res/Ok x) x) ((res/Err e) (error (str e)))))
+            (mctx (match (gml/dw-gpu-ml-open gctx) ((res/Ok x) x) ((res/Err e) (error (str e)))))
+            ;; 1. Upload 5M i64 keys (100K distinct, 40 MB) -> GPU HLL p=10 distinct count!
+            (n-hll 5000000)
+            (hkeys (fill-i64-keys 0 n-hll 100000 (i64-vec-make n-hll 0)))
+            (gkeys (match (ge/dw-gpu-upload-i64 gctx hkeys) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (_thll (time-gpu3 "K12_HLL_5M_100K"
+                     (match (gp/dw-gpu-ext-hll-distinct ectx gkeys n-hll) ((res/Ok est) (str est)) ((res/Err e) (error (str e))))))
+            ;; 2. Synthesize 60M SF10 table in VRAM -> Window Prefix-Sum (k14), Top-K f64 (k13), Dict LUT Hist (k15)!
+            (sf10 60000000)
+            (sd (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (qty (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (rf (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (ls (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (fk (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (gk (match (ge/dw-gpu-alloc-i32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (ep (match (ge/dw-gpu-alloc-f64 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (dc (match (ge/dw-gpu-alloc-f64 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (fv (match (ge/dw-gpu-alloc-f32 gctx sf10) ((res/Ok c) c) ((res/Err e) (error (str e)))))
+            (_sy (match (ge/dw-gpu-synth-sf10-vram gctx sd qty rf ls fk gk ep dc fv sf10)
+                   ((res/Ok _) 0) ((res/Err e) (error (str e)))))
+            (_twin (time-gpu3 "K14_WIN_PREFIX_60M"
+                     (match (gp/dw-gpu-ext-win-prefix-f64 ectx ep sf10)
+                       ((res/Ok pr) (cat "sum=" (str (car pr)) ",tiles=" (str (cdr pr))))
+                       ((res/Err e) (error (str e))))))
+            (_ttop (time-gpu3 "K13_TOPK_F64_5M"
+                     (match (gp/dw-gpu-ext-topk-f64 ectx gkeys ep n-hll 14950.0 65536)
+                       ((res/Ok pr) (cat "kept=" (str (car pr)) ",max=" (str (cdr pr))))
+                       ((res/Err e) (error (str e))))))
+            (dlut (fill-dict-lut 0 2500 (i32-vec-make 2500 0)))
+            (_tdct (time-gpu3 "K15_DICT_LUT_60M"
+                     (match (gp/dw-gpu-ext-dict-filter-hist ectx sd dlut sf10)
+                       ((res/Ok hv) (str (sum-i32v hv 0 2500 0)))
+                       ((res/Err e) (error (str e))))))
+            ;; 3. Zero-Copy GPU VRAM OLAP -> 2-Layer ReLU MLP (4 -> 4 -> 1, 25 params, k10 + k16)!
+            (t-p0 (sys-time-ns))
+            (batch (match (gml/dw-gpu-olap-pack-vram mctx sd qty ep dc sf10 730 1460 25 20000000)
+                     ((res/Ok b) b) ((res/Err e) (error (str e)))))
+            (pack-ms (f64/ (f64 (fx- (sys-time-ns) t-p0)) 1000000.0))
+            (init-p (f32-vec-from-list
+                      (list 0.25 -0.10 0.30 0.20   -0.15 0.35 0.10 0.25
+                            0.20 0.15 -0.20 0.30    0.10 0.20 0.25 -0.10
+                            0.05 0.05 0.05 0.05     0.25 0.25 0.25 0.25  0.0)))
+            (s1 (match (gml/dw-gpu-ml-mlp-step-vram mctx batch init-p 0.002)
+                  ((res/Ok p1) p1) ((res/Err e) (error (str e)))))
+            (t-m0 (sys-time-ns))
+            (s15 (match (gml/dw-gpu-ml-mlp-train-vram mctx batch (car s1) 0.002 14)
+                   ((res/Ok p15) p15) ((res/Err e) (error (str e)))))
+            (mlp-ms (f64/ (f64 (fx- (sys-time-ns) t-m0)) 1000000.0))
+            (_fb (gml/dw-gpu-free-ml-batch mctx batch))
+            (_f1 (ge/dw-gpu-free gctx gkeys))
+            (_f2 (ge/dw-gpu-free gctx sd)) (_f3 (ge/dw-gpu-free gctx qty))
+            (_f4 (ge/dw-gpu-free gctx rf)) (_f5 (ge/dw-gpu-free gctx ls))
+            (_f6 (ge/dw-gpu-free gctx ep)) (_f7 (ge/dw-gpu-free gctx dc))
+            (_f8 (ge/dw-gpu-free gctx fk)) (_f9 (ge/dw-gpu-free gctx gk)) (_f10 (ge/dw-gpu-free gctx fv))
+            (_cl (ge/dw-gpu-close gctx)))
+       (print "W8C_GPU|K16_VRAM_OLAP_MLP_15M|rows=" (gml/dwgpumlbatch-nrows batch)
+              "|pack_ms=" pack-ms "|mlp_14ep_ms=" mlp-ms "|total_ms=" (f64+ pack-ms mlp-ms)
+              "|mse_ep1=" (cdr s1) "|mse_ep15=" (cdr s15))
+       0))))
+
+(def- run-multi-gpu-oov ((rt-bin str) (ngpus i64) (rows-per-wave i64) (nwaves i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((devs (make-dev-ids 0 ngpus (pvec-empty))))
+    (match (gm/dw-mgpu-open rt-bin "cuda" devs 256)
+      ((res/Err e) (progn (print "ERR mgpu-open:" e) 1))
+      ((res/Ok cl)
+       ;; 1. Single-wave 1B rows in-VRAM across 8x A100 (warm timing!)
+       (let* ((sh1 (match (gm/dw-mgpu-synth-shards cl rows-per-wave) ((res/Ok s) s) ((res/Err e) (error (str e)))))
+              (_tq6 (time-gpu3 "8GPU_1B_VRAM_Q6"
+                      (match (gm/dw-mgpu-q6-exec sh1 730 1095 24 0.05 0.07) ((res/Ok r) (str r)) ((res/Err e) (error (str e))))))
+              (_tq1 (time-gpu3 "8GPU_1B_VRAM_Q1"
+                      (match (gm/dw-mgpu-q1-exec sh1 2400)
+                        ((res/Ok pr) (cat "cnt=" (str (sum-i64v (car pr) 0 6 0)) ",rev=" (str (sum-f64v (cdr pr) 0 6 0.0))))
+                        ((res/Err e) (error (str e))))))
+              (_fs1 (gm/dw-mgpu-free-shards sh1))
+              ;; 2. Out-of-VRAM Streaming: nwaves x rows-per-wave = 10,000,000,000 rows (exceeding cluster VRAM!)
+              (t0 (sys-time-ns))
+              (oov6 (match (gp/dw-mgpu-stream-oov-q6 cl nwaves rows-per-wave 730 1095 0.05 0.07 24)
+                      ((res/Ok r) r) ((res/Err e) (error (str e)))))
+              (oov6-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+              (t1 (sys-time-ns))
+              (oov1 (match (gp/dw-mgpu-stream-oov-q1 cl nwaves rows-per-wave 2400)
+                      ((res/Ok pr) pr) ((res/Err e) (error (str e)))))
+              (oov1-ms (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+              (_cl (gm/dw-mgpu-close cl)))
+         (print "W8C_GPU|8GPU_OOV_10B_Q6|total_rows=" (fx* nwaves rows-per-wave) "|waves=" nwaves "|wall_ms=" oov6-ms "|rev=" oov6)
+         (print "W8C_GPU|8GPU_OOV_10B_Q1|total_rows=" (fx* nwaves rows-per-wave) "|waves=" nwaves "|wall_ms=" oov1-ms
+                "|cnt=" (sum-i64v (car oov1) 0 6 0) "|rev=" (sum-f64v (cdr oov1) 0 6 0.0))
+         0)))))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (after-dd (sys-argv)))
+         (rt-bin (if (not (null args)) (car args) "./build/alien-gpu-rt"))
+         (ngpus (if (and (not (null args)) (not (null (cdr args)))) 8 8)))
+    (let ((r1 (run-single-gpu-part rt-bin 0)))
+      (if (not (fx= r1 0)) r1
+        (run-multi-gpu-oov rt-bin ngpus 1000000000 10)))))

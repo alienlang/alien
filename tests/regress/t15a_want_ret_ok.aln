@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: a return-only trait parameter is fixed by the declared return type, through if and let tails.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(def to-s ((x i64)) -> str (if (> x 0) (convert x) (let ((y (- 0 x))) (convert y))))
+(def to-n ((s str)) -> i64 (convert s))
+(def main () -> (list str) (list (to-s 5) (to-s -3) (number-to-string (+ 1 (to-n "41")))))

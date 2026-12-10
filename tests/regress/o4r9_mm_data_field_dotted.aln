@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a defmacro and a module, a dotted variant field spec reports the data field error instead of crashing.
+(defmacro twice (x) `(* 2 ,x))
+(module m (export dd V) (data dd (V (f i64 . 2))))
+(import m)
+(def main () (twice 1))

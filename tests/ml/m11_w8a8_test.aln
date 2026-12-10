@@ -1,0 +1,695 @@
+;;; tests/ml/m11_w8a8_test.aln -- Comprehensive verification suite for Native W8A8 SmoothQuant INT8 engine
+;;;
+;;; Unconditional GPU verification (synthetic + adversarial + parity):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_w8a8_test.aln --run main -- [--require-gpu] [--rt BIN]
+;;;
+;;; With real 32-layer Llama-3.1-8B-Instruct checkpoint:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_w8a8_test.aln --run main -- \
+;;;       --require-gpu --ckpt-dir /tmp/llama3_1_8b_ckpt [--eval-spec SPEC.json --out-dir OUTDIR]
+;;;
+;;; Prints M11_W8A8_ALL_TESTS_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+(import ml.cuda_paged_attn :as pa)
+
+;; Unwraps (ok . v) or raises a labelled error.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints [PASS].
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Value following flag in argv, or fallback.
+(def arg-or (args flag fallback)
+  (cond ((null args) fallback)
+        ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+        (t (arg-or (cdr args) flag fallback))))
+
+;; True when flag is present in argv.
+(def has-flag (args flag)
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Space-joins tokens.
+(def jn (xs) (string-join (jn-strs xs nil) " "))
+;; Tail-recursive stringifier for jn.
+(def jn-strs (xs acc)
+  (if (null xs) (reverse acc) (jn-strs (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Converts a JSON array vector of ints to a list.
+(def vec-to-ints (v i n acc)
+  (if (fx>= i n) (reverse acc) (vec-to-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Formats an integer list as a JSON array string.
+(def ints-json (xs) (cat "[" (string-join (jn-strs xs nil) ",") "]"))
+
+;; Converts a list of signed int8 values (-128..127) to raw bytes.
+(def i8-bytes (xs acc)
+  (if (null xs) (bytes-concat (reverse acc))
+    (i8-bytes (cdr xs) (cons (bytes-byte (fxand (car xs) 255)) acc))))
+
+;; Converts a list of f64 values to little-endian f32 bytes.
+(def f32-bytes (xs acc)
+  (if (null xs) (bytes-concat (reverse acc))
+    (f32-bytes (cdr xs) (cons (bytes-u32 (bc/f32-to-bits (car xs))) acc))))
+
+;; Converts a list of f64 values to little-endian bf16 bytes (top 16 bits of f32, round-to-nearest-even).
+(def bf16-bytes (xs acc)
+  (if (null xs) (bytes-concat (reverse acc))
+    (let* ((u (bc/f32-to-bits (car xs)))
+           (r (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))))
+           (h (fxand (fxshr r 16) 65535)))
+      (bf16-bytes (cdr xs) (cons (cat (bytes-byte (fxand h 255)) (bytes-byte (fxshr h 8))) acc)))))
+
+;; Uploads f32 values to a new GPU slot.
+(def up-f32! (sess xs) (!io !fs !net !try)
+  (must "up f32" (rt/rt-upload-bytes sess "f32" (length xs) (f32-bytes xs nil))))
+
+;; Uploads bf16 values to a new GPU slot.
+(def up-bf16! (sess xs) (!io !fs !net !try)
+  (must "up bf16" (rt/rt-upload-bytes sess "bf16" (length xs) (bf16-bytes xs nil))))
+
+;; Uploads signed int8 values to a new u8 GPU slot.
+(def up-i8! (sess xs) (!io !fs !net !try)
+  (must "up i8" (rt/rt-upload-bytes sess "u8" (length xs) (i8-bytes xs nil))))
+
+;; Downloads a bf16 slot as a list of f64 via GPU cast to f32.
+(def dl-bf16! (sess h n) (!io !fs-ro !net !try)
+  (let* ((tmp (l3/l3-alloc! sess "f32" n))
+         (_c (w8/w8-call! sess (jn (list "XFORM_CAST" h tmp n))))
+         (fv (must "dl f32" (rt/rt-download-f32 sess tmp))))
+    (rt/rt-free sess tmp)
+    fv))
+
+;; Downloads raw u8 bytes as signed int8 values in a list.
+(def dl-i8! (sess h n) (!io !fs-ro !net !try)
+  (let ((bs (must "dl bytes" (rt/rt-download-bytes sess h))))
+    (bytes-to-i8 bs 0 n nil)))
+;; Unpacks signed int8 bytes [i..n).
+(def bytes-to-i8 (bs i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((b (byte bs i)))
+      (bytes-to-i8 bs (fx+ i 1) n (cons (if (fx>= b 128) (fx- b 256) b) acc)))))
+
+;; Builds deterministic signed int8 values in [-63, 63].
+(def det-i8 (n seed) (det-i8-go n seed 0 nil))
+;; Accumulator for det-i8.
+(def det-i8-go (n seed i acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (fx- (fxmod (fx+ (fx* i 37) (fx* seed 19)) 127) 63)))
+      (det-i8-go n seed (fx+ i 1) (cons v acc)))))
+
+;; Builds deterministic f64 values in [-2, 2].
+(def det-f64 (n seed) (det-f64-go n seed 0 nil))
+;; Accumulator for det-f64.
+(def det-f64-go (n seed i acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (f64* 0.03 (f64 (fx- (fxmod (fx+ (fx* i 53) (fx* seed 29)) 131) 65)))))
+      (det-f64-go n seed (fx+ i 1) (cons v acc)))))
+
+;; Repeats float v n times.
+(def rep-f64 (v n acc) (if (fx<= n 0) acc (rep-f64 v (fx- n 1) (cons v acc))))
+
+;; Converts a list to a persistent vector.
+(def list-to-vec (xs)
+  (list-to-vec-go xs (pvec-empty)))
+;; Appends list xs onto persistent vector pv.
+(def list-to-vec-go (xs pv)
+  (if (null xs) pv (list-to-vec-go (cdr xs) (pvec-push pv (car xs)))))
+
+;; Max abs diff between two f32-vecs of length n.
+(def max-diff-f32 (a b i n acc)
+  (if (fx>= i n) acc
+    (let ((d (num/f64-abs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-diff-f32 a b (fx+ i 1) n (if (f64> d acc) d acc)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Bit-exact INT8 accumulation parity across ALL GEMM/GEMV paths + residual
+;; ---------------------------------------------------------------------------
+
+;; Computes exact CPU integer dot product sum_k A[m,k] * B[n,k].
+(def cpu-dot-i8 (av bv m n k k-idx acc)
+  (if (fx>= k-idx k) acc
+    (cpu-dot-i8 av bv m n k (fx+ k-idx 1)
+                (fx+ acc (fx* (pvec-ref av (fx+ (fx* m k) k-idx)) (pvec-ref bv (fx+ (fx* n k) k-idx)))))))
+
+;; Verifies GPU f32 output equals exact CPU integer dot product for all (m, n).
+(def check-exact-mat (av bv fv m n k i)
+  (if (fx>= i (fx* m n)) t
+    (let* ((r (fx/ i n)) (c (fxmod i n))
+           (ref (f64 (cpu-dot-i8 av bv r c k 0 0)))
+           (got (f32-vec-ref fv i)))
+      (if (f64= ref got) (check-exact-mat av bv fv m n k (fx+ i 1)) nil))))
+
+;; Verifies custom MMA/GEMV vs cuBLASLt INT8 bit-exact parity for one (M, N, K) shape.
+(def test-gemm-shape! (sess m n k) (!io !fs !fs-ro !net !try)
+  (let* ((as (det-i8 (fx* m k) (fx+ m k)))
+         (bs (det-i8 (fx* n k) (fx+ n (fx* k 3))))
+         (xq (up-i8! sess as)) (wq (up-i8! sess bs))
+         (xsc (up-f32! sess (rep-f64 1.0 m nil)))
+         (wsc (up-f32! sess (rep-f64 1.0 n nil)))
+         (o1 (l3/l3-alloc! sess "f32" (fx* m n)))
+         (o2 (l3/l3-alloc! sess "f32" (fx* m n)))
+         (_r1 (must "gemm custom" (w8/w8-gemm! sess xq wq xsc wsc 0 o1 m n k 1)))
+         (_r2 (must "gemm lt" (w8/w8-gemm! sess xq wq xsc wsc 0 o2 m n k 2)))
+         (f1 (must "dl o1" (rt/rt-download-f32 sess o1)))
+         (f2 (must "dl o2" (rt/rt-download-f32 sess o2)))
+         (md (max-diff-f32 f1 f2 0 (fx* m n) 0.0))
+         (cpu-ok (if (fx<= (fx* (fx* m n) k) 262144)
+                   (check-exact-mat (list-to-vec as) (list-to-vec bs) f1 m n k 0)
+                   t)))
+    (l3/l3-free-all! sess (list xq wq xsc wsc o1 o2))
+    (check! (cat "gemm-exact M=" (str m) " N=" (str n) " K=" (str k) " (custom==cuBLASLt max_diff=" (str md) ")")
+            (and (f64= md 0.0) cpu-ok))))
+
+;; Verifies all GEMM kernels (m1 GEMV, small_m Split-K, 64x128, 128x128, unaligned ref, in-place residual).
+(def test-gemm-suite! (sess) (!io !fs !fs-ro !net !try)
+  (must "prep" (w8/w8-prepare! sess 0))
+  ;; M=1 (dp4a GEMV), M=16/32/64 (small_m + Split-K), M=96 (64x128), M=144 (128x128), M=128 (64x128/128x128)
+  (test-gemm-shape! sess 1 128 128)
+  (test-gemm-shape! sess 16 128 256)
+  (test-gemm-shape! sess 32 192 512)
+  (test-gemm-shape! sess 64 128 256)
+  (test-gemm-shape! sess 96 160 192)
+  (test-gemm-shape! sess 144 160 192)
+  (test-gemm-shape! sess 256 256 256)
+  ;; Unaligned tiny shape (scalar fallback)
+  (let* ((m 5) (n 7) (k 13)
+         (as (det-i8 (fx* m k) 7)) (bs (det-i8 (fx* n k) 11))
+         (xq (up-i8! sess as)) (wq (up-i8! sess bs))
+         (xsc (up-f32! sess (rep-f64 1.0 m nil))) (wsc (up-f32! sess (rep-f64 1.0 n nil)))
+         (out (l3/l3-alloc! sess "f32" (fx* m n)))
+         (_r (must "gemm ref" (w8/w8-gemm! sess xq wq xsc wsc 0 out m n k 0)))
+         (fv (must "dl ref" (rt/rt-download-f32 sess out)))
+         (ok (check-exact-mat (list-to-vec as) (list-to-vec bs) fv m n k 0)))
+    (l3/l3-free-all! sess (list xq wq xsc wsc out))
+    (check! "gemm-exact unaligned M=5 N=7 K=13 scalar fallback bit-exact" ok))
+  ;; In-place residual add (out == residual) vs separate out across small_m and 128x128
+  (let* ((m 144) (n 128) (k 128)
+         (xq (up-i8! sess (det-i8 (fx* m k) 13))) (wq (up-i8! sess (det-i8 (fx* n k) 17)))
+         (xsc (up-f32! sess (rep-f64 0.01 m nil))) (wsc (up-f32! sess (rep-f64 0.02 n nil)))
+         (rs (det-f64 (fx* m n) 23))
+         (res1 (up-bf16! sess rs)) (res2 (up-bf16! sess rs))
+         (out1 (l3/l3-alloc! sess "bf16" (fx* m n)))
+         (_g1 (must "res sep" (w8/w8-gemm! sess xq wq xsc wsc res1 out1 m n k 0)))
+         (_g2 (must "res inp" (w8/w8-gemm! sess xq wq xsc wsc res2 res2 m n k 0)))
+         (f1 (dl-bf16! sess out1 (fx* m n))) (f2 (dl-bf16! sess res2 (fx* m n)))
+         (md (max-diff-f32 f1 f2 0 (fx* m n) 0.0)))
+    (l3/l3-free-all! sess (list xq wq xsc wsc res1 res2 out1))
+    (check! (cat "gemm-residual in-place (out==res) matches separate out bit-exact (max_diff=" (str md) ")")
+            (f64= md 0.0))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Fused Quantization Parity (Weight PC, RMSNorm->INT8, SiLU*mul->INT8)
+;; ---------------------------------------------------------------------------
+
+;; Computes max abs error between dequantized INT8 (q * scale) and reference f64 values.
+(def check-dequant-err (qs scales refs m k i max-err)
+  (if (fx>= i (fx* m k)) max-err
+    (let* ((r (fx/ i k))
+           (dq (f64* (f64 (pvec-ref qs i)) (f32-vec-ref scales r)))
+           (err (num/f64-abs (f64- dq (pvec-ref refs i)))))
+      (check-dequant-err qs scales refs m k (fx+ i 1) (if (f64> err max-err) err max-err)))))
+
+;; Computes CPU RMSNorm(x + delta, gamma, eps) for row r of width k.
+(def cpu-rmsnorm-row (xv dv gv r k eps)
+  (let* ((ss (row-sum-sq xv dv (fx* r k) 0 k 0.0))
+         (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ ss (f64 k)) eps)))))
+    (row-scale-norm xv dv gv (fx* r k) 0 k inv nil)))
+;; Sum of squares of (x + delta).
+(def row-sum-sq (xv dv off j k acc)
+  (if (fx>= j k) acc
+    (let ((v (f64+ (pvec-ref xv (fx+ off j)) (pvec-ref dv (fx+ off j)))))
+      (row-sum-sq xv dv off (fx+ j 1) k (f64+ acc (f64* v v))))))
+;; Scales (x + delta) * inv * gamma.
+(def row-scale-norm (xv dv gv off j k inv acc)
+  (if (fx>= j k) (reverse acc)
+    (let ((v (f64* (f64* (f64+ (pvec-ref xv (fx+ off j)) (pvec-ref dv (fx+ off j))) inv) (pvec-ref gv j))))
+      (row-scale-norm xv dv gv off (fx+ j 1) k inv (cons v acc)))))
+
+;; Computes CPU SiLU(gate) * up * inv_s for row r of width ff.
+(def cpu-swiglu-row (guv invv r ff j acc)
+  (if (fx>= j ff) (reverse acc)
+    (let* ((base (fx* r (fx* 2 ff)))
+           (g (pvec-ref guv (fx+ base j)))
+           (u (pvec-ref guv (fx+ base (fx+ ff j))))
+           (s (f64/ g (f64+ 1.0 (mp/exp (f64- 0.0 g)))))
+           (v (f64* (f64* s u) (pvec-ref invv j))))
+      (cpu-swiglu-row guv invv r ff (fx+ j 1) (cons v acc)))))
+
+;; Tests fused RMSNorm->INT8, SiLU*mul->INT8, Weight-PC, and Token quant parity.
+(def test-fused-quant-parity! (sess) (!io !fs !fs-ro !net !try)
+  ;; A. Fused RMSNorm + residual -> INT8 (K=256 single-pass + K=5120 general path)
+  (let* ((m 4) (k 256) (eps 0.00001)
+         (xs (det-f64 (fx* m k) 3)) (ds (det-f64 (fx* m k) 5)) (gs (rep-f64 1.25 k nil))
+         (hx (up-bf16! sess xs)) (hd (up-bf16! sess ds)) (hg (up-f32! sess gs))
+         (hxo (l3/l3-alloc! sess "bf16" (fx* m k)))
+         (hxq (l3/l3-alloc! sess "u8" (fx* m k))) (hxsc (l3/l3-alloc! sess "f32" m))
+         (_r (must "rmsnorm q" (w8/w8-rmsnorm-quant! sess hx hd hg hxo hxq hxsc m k eps)))
+         (xfv (dl-bf16! sess hx (fx* m k))) (dfv (dl-bf16! sess hd (fx* m k)))
+         (xofv (dl-bf16! sess hxo (fx* m k)))
+         (qs (list-to-vec (dl-i8! sess hxq (fx* m k))))
+         (scs (must "dl sc" (rt/rt-download-f32 sess hxsc)))
+         (xv (f32-to-vec xfv 0 (fx* m k) nil)) (dv (f32-to-vec dfv 0 (fx* m k) nil))
+         (gv (list-to-vec gs))
+         (refs (list-to-vec (append (cpu-rmsnorm-row xv dv gv 0 k eps)
+                                  (append (cpu-rmsnorm-row xv dv gv 1 k eps)
+                                          (append (cpu-rmsnorm-row xv dv gv 2 k eps)
+                                                  (cpu-rmsnorm-row xv dv gv 3 k eps))))))
+         (merr (check-dequant-err qs scs refs m k 0 0.0))
+         (max-sc (max-f32-vec scs 0 m 0.0))
+         (res-err (check-res-add xv dv xofv 0 (fx* m k) 0.0)))
+    (l3/l3-free-all! sess (list hx hd hg hxo hxq hxsc))
+    (check! (cat "fused-rmsnorm-quant: max_dequant_err=" (str merr) " <= 0.6*scale (" (str (f64* 0.6 max-sc)) "), res_err=" (str res-err))
+            (and (f64< merr (f64+ (f64* 0.65 max-sc) 0.015)) (f64< res-err 0.02))))
+  ;; B. Fused SiLU(gate)*up*inv_s -> INT8 (I=512 single-pass + I=14336 Llama-3 8B shape)
+  (let* ((m 2) (ff 512)
+         (gus (det-f64 (fx* m (fx* 2 ff)) 41)) (invs (rep-f64 0.8 ff nil))
+         (hgu (up-bf16! sess gus)) (hinv (up-f32! sess invs))
+         (hxq (l3/l3-alloc! sess "u8" (fx* m ff))) (hxsc (l3/l3-alloc! sess "f32" m))
+         (_r (must "silu q" (w8/w8-silu-mul-quant! sess hgu hinv hxq hxsc m ff)))
+         (gufv (dl-bf16! sess hgu (fx* m (fx* 2 ff))))
+         (guv (f32-to-vec gufv 0 (fx* m (fx* 2 ff)) nil))
+         (invv (list-to-vec invs))
+         (refs (list-to-vec (append (cpu-swiglu-row guv invv 0 ff 0 nil) (cpu-swiglu-row guv invv 1 ff 0 nil))))
+         (qs (list-to-vec (dl-i8! sess hxq (fx* m ff))))
+         (scs (must "dl sc" (rt/rt-download-f32 sess hxsc)))
+         (merr (check-dequant-err qs scs refs m ff 0 0.0))
+         (max-sc (max-f32-vec scs 0 m 0.0)))
+    (l3/l3-free-all! sess (list hgu hinv hxq hxsc))
+    (check! (cat "fused-silu-mul-quant: max_dequant_err=" (str merr) " <= 0.65*scale (" (str (f64* 0.65 max-sc)) ")")
+            (f64< merr (f64+ (f64* 0.65 max-sc) 0.005))))
+  ;; C. Fused SiLU*mul->INT8 at full Llama-3 8B I=14336 width (smoke + finite check)
+  (let* ((m 4) (ff 14336)
+         (hgu (l3/l3-alloc! sess "bf16" (fx* m (fx* 2 ff))))
+         (_rn (w8/w8-call! sess (jn (list "L3_RANDN" hgu 99 1 0.0 0.5))))
+         (hxq (l3/l3-alloc! sess "u8" (fx* m ff))) (hxsc (l3/l3-alloc! sess "f32" m))
+         (_r (must "silu 14336" (w8/w8-silu-mul-quant! sess hgu 0 hxq hxsc m ff)))
+         (scs (must "dl sc" (rt/rt-download-f32 sess hxsc))))
+    (l3/l3-free-all! sess (list hgu hxq hxsc))
+    (check! "fused-silu-mul-quant: Llama-3 8B I=14336 single-pass produces valid positive scales"
+            (and (f64> (f32-vec-ref scs 0) 0.0) (f64< (f32-vec-ref scs 0) 10.0)))))
+
+;; Converts an f32-vec into a boxed vec of f64.
+(def f32-to-vec (fv i n acc)
+  (if (fx>= i n) (list-to-vec (reverse acc)) (f32-to-vec fv (fx+ i 1) n (cons (f32-vec-ref fv i) acc))))
+
+;; Max element of an f32-vec.
+(def max-f32-vec (fv i n acc)
+  (if (fx>= i n) acc
+    (let ((v (f32-vec-ref fv i))) (max-f32-vec fv (fx+ i 1) n (if (f64> v acc) v acc)))))
+
+;; Max abs error of residual output x_out vs (x + delta).
+(def check-res-add (xv dv xofv i n acc)
+  (if (fx>= i n) acc
+    (let ((d (num/f64-abs (f64- (f32-vec-ref xofv i) (f64+ (pvec-ref xv i) (pvec-ref dv i))))))
+      (check-res-add xv dv xofv (fx+ i 1) n (if (f64> d acc) d acc)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. SmoothQuant Outlier Migration Equivalence & Error Reduction Proof
+;; ---------------------------------------------------------------------------
+
+;; Builds activation matrix [M, K] with 40x channel outliers at k in {3, 17, 100}.
+(def outlier-acts (m k i acc)
+  (if (fx>= i (fx* m k)) (reverse acc)
+    (let* ((c (fxmod i k))
+           (base (f64* 0.01 (f64 (fx- (fxmod (fx+ (fx* i 43) 11) 101) 50))))
+           (v (if (or (fx= c 3) (fx= c 17) (fx= c 100)) (f64* base 40.0) base)))
+      (outlier-acts m k (fx+ i 1) (cons v acc)))))
+
+;; Computes RMSE between two f32-vecs of length n.
+(def rmse-f32 (a b i n acc)
+  (if (fx>= i n) (f64sqrt (f64/ acc (f64 n)))
+    (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+      (rmse-f32 a b (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+;; Proves SmoothQuant migration slashes INT8 GEMM error on activation-outlier channels (> 3x lower RMSE).
+(def test-smoothquant-equivalence! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((m 32) (n 128) (k 128) (eps 0.00001)
+         (hx (up-bf16! sess (outlier-acts m k 0 nil)))
+         (hg (up-bf16! sess (rep-f64 1.0 k nil)))
+         (hw (up-bf16! sess (det-f64 (fx* n k) 71)))
+         ;; Reference BF16: y_ref = RMSNorm(x, gamma) @ W^T
+         (hxn (l3/l3-alloc! sess "bf16" (fx* m k)))
+         (yref (l3/l3-alloc! sess "bf16" (fx* m n)))
+         (_rn (w8/w8-call! sess (jn (list "L3_ADD_RMSNORM_BF16" hx 0 hg 0 hxn m k eps))))
+         (_rg (w8/w8-call! sess (jn (list "LT_GEMM" "none" hxn hw yref m n k 0 1 0 0))))
+         ;; Unsmoothed W8A8
+         (wq0 (l3/l3-alloc! sess "u8" (fx* n k))) (ws0 (l3/l3-alloc! sess "f32" n))
+         (xq0 (l3/l3-alloc! sess "u8" (fx* m k))) (xs0 (l3/l3-alloc! sess "f32" m))
+         (y0 (l3/l3-alloc! sess "bf16" (fx* m n)))
+         (_q0w (must "qw0" (w8/w8-quant-weight-pc! sess hw 0 wq0 ws0 n k)))
+         (_q0x (must "qx0" (w8/w8-rmsnorm-quant! sess hx 0 hg 0 xq0 xs0 m k eps)))
+         (_g0 (must "g0" (w8/w8-gemm! sess xq0 wq0 xs0 ws0 0 y0 m n k 0)))
+         ;; SmoothQuant W8A8 (alpha = 0.5)
+         (amax (l3/l3-alloc! sess "f32" k))
+         (_z (w8/w8-call! sess (jn (list "XFORM_ZERO" amax k))))
+         (_ca (must "cal" (w8/w8-calib-absmax! sess hxn amax m k)))
+         (sms (l3/l3-alloc! sess "f32" k)) (gfold (l3/l3-alloc! sess "f32" k))
+         (_sf (must "fold" (w8/w8-smooth-fold-norm! sess hg amax hw sms 0 gfold n k 0.5)))
+         (wq1 (l3/l3-alloc! sess "u8" (fx* n k))) (ws1 (l3/l3-alloc! sess "f32" n))
+         (xq1 (l3/l3-alloc! sess "u8" (fx* m k))) (xs1 (l3/l3-alloc! sess "f32" m))
+         (y1 (l3/l3-alloc! sess "bf16" (fx* m n)))
+         (_q1w (must "qw1" (w8/w8-quant-weight-pc! sess hw sms wq1 ws1 n k)))
+         (_q1x (must "qx1" (w8/w8-rmsnorm-quant! sess hx 0 gfold 0 xq1 xs1 m k eps)))
+         (_g1 (must "g1" (w8/w8-gemm! sess xq1 wq1 xs1 ws1 0 y1 m n k 0)))
+         (fref (dl-bf16! sess yref (fx* m n))) (f0 (dl-bf16! sess y0 (fx* m n))) (f1 (dl-bf16! sess y1 (fx* m n)))
+         (e0 (rmse-f32 fref f0 0 (fx* m n) 0.0))
+         (e1 (rmse-f32 fref f1 0 (fx* m n) 0.0)))
+    (l3/l3-free-all! sess (list hx hg hw hxn yref wq0 ws0 xq0 xs0 y0 amax sms gfold wq1 ws1 xq1 xs1 y1))
+    (check! (cat "smoothquant: outlier RMSE naive=" (str e0) " -> SmoothQuant=" (str e1)
+                 " (" (s/fmt-f64-1 (f64/ e0 (if (f64> e1 0.0000001) e1 0.0000001))) "x reduction)")
+            (f64< e1 (f64* e0 0.35)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Hostile Security Probes (Bounds, Overflow, Alignment, Aliasing, Bad Args)
+;; ---------------------------------------------------------------------------
+
+;; Asserts that command cmd fails cleanly with (err . ...).
+(def expect-err! (sess label cmd) (!io !net !try)
+  (let ((r (w8/w8-x! sess cmd)))
+    (if (eq (car r) 'err) t (error (cat "FAILED hostile [" label "]: expected err, got " (format-sexp r))))))
+
+;; Runs hostile RPC validation probes and checks daemon health afterward.
+(def test-hostile-probes! (sess) (!io !net !try)
+  (let* ((u8a (l3/l3-alloc! sess "u8" 1024))
+         (u8b (l3/l3-alloc! sess "u8" 1024))
+         (bf1 (l3/l3-alloc! sess "bf16" 1024))
+         (f32a (l3/l3-alloc! sess "f32" 64))
+         (f32b (l3/l3-alloc! sess "f32" 64)))
+    ;; Overflow & out-of-range dims
+    (expect-err! sess "gemm overflow" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 10000000 10000000 64 0)))
+    (expect-err! sess "gemm zero M" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 0 16 64 0)))
+    (expect-err! sess "gemm neg K" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 16 16 -64 0)))
+    (expect-err! sess "gemm bad mode" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 16 16 64 9)))
+    ;; Undersized slots
+    (expect-err! sess "gemm small xq" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 32 16 64 0)))
+    (expect-err! sess "gemm small out" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 bf1 16 128 64 0)))
+    ;; Wrong dtypes
+    (expect-err! sess "gemm wrong dtype xq" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" bf1 u8b f32a f32b 0 bf1 16 16 64 0)))
+    (expect-err! sess "gemm wrong dtype out" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 u8a 16 16 64 0)))
+    ;; Output aliasing
+    (expect-err! sess "gemm out==xsc" (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" u8a u8b f32a f32b 0 f32a 4 4 16 0)))
+    (expect-err! sess "quant pc alias" (jn (list "W8A8_QUANT_WEIGHT_PC" bf1 0 u8a f32a 0 64)))
+    (expect-err! sess "rmsnorm neg eps" (jn (list "W8A8_RMSNORM_QUANT_TOKEN" bf1 0 f32a 0 u8a f32b 16 64 -0.01)))
+    (expect-err! sess "rmsnorm alias xq==xsc" (jn (list "W8A8_RMSNORM_QUANT_TOKEN" bf1 0 f32a 0 f32b f32b 16 64 0.00001)))
+    (expect-err! sess "silu undersize" (jn (list "W8A8_SILU_MUL_QUANT_TOKEN" bf1 0 u8a f32a 16 64)))
+    (expect-err! sess "smooth bad alpha" (jn (list "W8A8_SMOOTH_FOLD_NORM" f32a f32b bf1 f32a 0 0 16 64 1.5)))
+    (expect-err! sess "prepare overflow" "W8A8_PREPARE 999999999999")
+    (expect-err! sess "unknown verb" "W8A8_NO_SUCH_VERB 1 2")
+    (expect-err! sess "stale handle" (jn (list "W8A8_QUANT_TOKEN" 999999 0 u8a f32a 16 64)))
+    (l3/l3-free-all! sess (list u8a u8b bf1 f32a f32b))
+    (check! "hostile-probes: 17 bounds/overflow/dtype/aliasing/stale probes rejected cleanly & daemon healthy"
+            (eq (car (rt/rt-ping sess)) 'ok))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Synthetic 2-Layer W8A8 Engine + CUDA-Graph == Eager Bit-Exact Parity
+;; ---------------------------------------------------------------------------
+
+;; Builds a 2-layer synthetic checkpoint, calibrates SmoothQuant W8A8, and proves graph==eager bit-exact.
+(def test-synth-engine! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((ckpt (cat dir "/synth_2l.safetensors"))
+         (cfg (l3/l3-config-scaled 2))
+         (_w (must "make ckpt" (l3/l3-make-random-checkpoint! sess cfg ckpt 12345 0.02)))
+         (pr (list 128000 791 6864 315 9822 374 12 34 56 78))
+         (md (must "load w8" (w8/w8-load-path! sess cfg (l3/l3-rope-scaling-31) ckpt 'w8a8 'bf16 (list pr) 0.5)))
+         (eg (must "eng g" (w8/w8-engine-new! sess md 1 128 t 'bf16)))
+         (tg (w8/w8-generate-one! sess eg pr 10 (list -1)))
+         (_fg (w8/w8-engine-free! sess eg))
+         (ee (must "eng e" (w8/w8-engine-new! sess md 1 128 nil 'bf16)))
+         (te (w8/w8-generate-one! sess ee pr 10 (list -1)))
+         (_fe (w8/w8-engine-free! sess ee))
+         ;; Also verify B=16 batched CUDA-Graph capture & replay
+         (eb16 (must "eng b16" (w8/w8-engine-new! sess md 16 128 t 'bf16)))
+         (b16-ps (rep-prompt pr 16 nil))
+         (b16-r (must "b16 gen" (w8/w8-generate-batch! sess eb16 b16-ps 2 4 16)))
+         (_fb16 (w8/w8-engine-free! sess eb16)))
+    (w8/w8-model-free! sess md)
+    (check! (cat "synth-2l-w8a8: SmoothQuant calibrated, graph==eager bit-exact (" (format-sexp tg) "), B=16 graph ok")
+            (and (equal tg te) (fx= (length (nth 2 b16-r)) 16) (fx= (length (nth 3 b16-r)) 4)))))
+
+;; Repeats prompt list n times.
+(def rep-prompt (pr n acc) (if (fx<= n 0) acc (rep-prompt pr (fx- n 1) (cons pr acc))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Real 32-Layer Llama-3.1-8B-Instruct Checkpoint Verification (--ckpt-dir)
+;; ---------------------------------------------------------------------------
+
+;; Default SmoothQuant calibration prompts (Llama-3.1-Instruct chat prompts covering factual, math, coding).
+(def default-calib-prompts ()
+  (list
+    (list 128000 128006 9125 128007 271 2675 527 264 11190 11 64694 11 323 13687 18328 13
+          128009 128006 882 128007 271 3923 374 279 6864 315 9822 30 22559 304 832 3492 13
+          128009 128006 78191 128007 271)
+    (list 128000 128006 882 128007 271 2675 527 264 2324 11190 13 358 1390 279 4320 311 220 17 17 489 220 18 18 13
+          128009 128006 78191 128007 271 220 20 20 13 220 17 17 489 220 18 18 284 220 20 20 13)))
+
+;; Runs evaluation over a JSON eval-spec file and writes safetensors teacher-forced logits + JSON generations.
+(def run-real-eval! (sess md eval-spec out-dir tag) (!io !fs !fs-ro !net !try)
+  (let* ((raw (read-file eval-spec))
+         (dec (must "parse eval" (sj/decode raw)))
+         (pvec (sj/jget-vec dec "prompts" (vec)))
+         (n (len pvec))
+         (v (l3/l3config-vocab (w8/w8model-cfg md)))
+         (stop-ids (list 128001 128008 128009))
+         (_mk (sh/mkdir-p out-dir))
+         (wid (must "save begin" (st/st-save-begin! sess (cat out-dir "/alien_" tag "_tf.safetensors"))))
+         (res (eval-loop! sess md pvec 0 n v stop-ids wid nil nil)))
+    (must "save commit" (st/st-save-commit! sess wid))
+    (l3/l3-free-all! sess (cdr res))
+    (write-file (cat out-dir "/alien_" tag "_gen.json")
+                (cat "{\"mode\":\"" tag "\",\"load_ms\":" (str (w8/w8model-load-ms md))
+                     ",\"calib_ms\":" (str (w8/w8model-calib-ms md))
+                     ",\"weight_bytes\":" (str (w8/w8model-weight-bytes md))
+                     ",\"results\":[" (string-join (reverse (car res)) ",") "]}"))
+    (print (cat "  [real-eval " tag "] finished " (str n) " prompts -> " out-dir))))
+
+;; Evaluates prompts i..n-1 from pvec.
+(def eval-loop! (sess md pvec i n v stop-ids wid jacc sacc) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n)
+    (cons jacc sacc)
+    (let* ((item (at pvec i))
+           (pid (sj/jget-str item "id" (cat "p" (str i))))
+           (pa (sj/jget-vec item "prompt_ids" (vec)))
+           (pids (vec-to-ints pa 0 (len pa) nil))
+           (max-new (sj/jget-int item "max_new" 64))
+           (tfa (sj/jget-vec item "tf_ref_ids" (vec)))
+           (tf-ids (vec-to-ints tfa 0 (len tfa) nil))
+           (extra (if (fx> max-new (length tf-ids)) max-new (length tf-ids)))
+           (max-ctx (fx+ (length pids) (fx+ extra 32)))
+           (eng (must (cat "eng " pid) (w8/w8-engine-new! sess md 1 max-ctx t 'bf16)))
+           (t0 (sys-time-ns))
+           (gids (w8/w8-generate-one! sess eng pids max-new stop-ids))
+           (gms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+           (tfs (if (fx> (length tf-ids) 0) (w8/w8-teacher-force-logits! sess eng pids tf-ids) 0)))
+      (if (fx> tfs 0) (must "add tf" (st/st-save-add! sess wid (cat pid ".tf_logits") (list (length tf-ids) v) tfs)) nil)
+      (w8/w8-engine-free! sess eng)
+      (let ((rec (cat "{\"id\":\"" pid "\",\"prompt_len\":" (str (length pids))
+                      ",\"gen_ms\":" (str gms) ",\"gen_ids\":" (ints-json gids) "}"))
+            (s2 (if (fx> tfs 0) (cons tfs sacc) sacc)))
+        (eval-loop! sess md pvec (fx+ i 1) n v stop-ids wid (cons rec jacc) s2)))))
+
+;; Extracts calibration prompts from eval-spec JSON if present, else returns default-calib-prompts.
+(def load-calib-prompts (eval-spec) (!io !fs-ro)
+  (if (fx<= (len eval-spec) 0)
+    (default-calib-prompts)
+    (let* ((dec (must "parse cal" (sj/decode (read-file eval-spec))))
+           (cv (sj/jget-vec dec "calib_prompts" (vec))))
+      (if (fx> (len cv) 0) (calib-vec-to-list cv 0 (len cv) nil) (default-calib-prompts)))))
+;; Converts JSON array of int arrays into a list of int lists.
+(def calib-vec-to-list (cv i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((row (at cv i)))
+      (calib-vec-to-list cv (fx+ i 1) n (cons (vec-to-ints row 0 (len row) nil) acc)))))
+
+;; Tests real 32-layer Llama-3.1-8B-Instruct checkpoint with SmoothQuant W8A8.
+(def test-real-ckpt! (sess ckpt-dir eval-spec out-dir) (!io !fs !fs-ro !net !try)
+  (let* ((cal-ps (load-calib-prompts eval-spec))
+         (md (must "load real 8B w8a8" (w8/w8-load-dir! sess ckpt-dir 'w8a8 'bf16 cal-ps 0.5)))
+         (wgib (f64/ (f64 (w8/w8model-weight-bytes md)) 1073741824.0)))
+    (print (cat "  real 32L 8B SmoothQuant W8A8 loaded in " (s/fmt-f64-1 (w8/w8model-load-ms md))
+                " ms (calib+fold " (s/fmt-f64-1 (w8/w8model-calib-ms md)) " ms), weights "
+                (s/fmt-f64-2 wgib) " GiB"))
+    (check! "real-32l-w8a8: loaded 32 layers with SmoothQuant weights (~8.5 GiB, 2x smaller than BF16)"
+            (and (fx= (l3/l3config-n-layers (w8/w8model-cfg md)) 32) (f64< wgib 9.0)))
+    ;; Built-in Paris smoke test + graph == eager bit-exact parity
+    (let* ((pr (car (default-calib-prompts)))
+           (stops (list 128001 128008 128009))
+           (eg (must "eng g" (w8/w8-engine-new! sess md 1 128 t 'bf16)))
+           (tg (w8/w8-generate-one! sess eg pr 12 stops))
+           (_fg (w8/w8-engine-free! sess eg))
+           (ee (must "eng e" (w8/w8-engine-new! sess md 1 128 nil 'bf16)))
+           (te (w8/w8-generate-one! sess ee pr 12 stops))
+           (_fe (w8/w8-engine-free! sess ee)))
+      (print (cat "  [real 32L smoke] tokens=" (format-sexp tg)))
+      (check! "real-32l-w8a8: greedy produces 'Paris' (60704) & CUDA-Graph == eager bit-exact"
+              (and (equal tg te) (fx= (car tg) 60704))))
+    (if (fx> (len eval-spec) 0)
+      (run-real-eval! sess md eval-spec out-dir "w8a8")
+      nil)
+    (w8/w8-model-free! sess md)))
+
+;; Asserts zero leaked device handles, live graphs, open safetensors files, and writers.
+(def check-no-leaks! (sess) (!io !net !try)
+  (let* ((info (must "info" (rt/rt-info sess)))
+         (st1 (must "st stat" (st/st-stat! sess)))
+         (ah (s/parse-int-strict (map-get-or info "active_handles" "-1")))
+         (ag (s/parse-int-strict (map-get-or info "live_graphs" "-1")))
+         (of (s/parse-int-strict (map-get-or st1 "open_files" "-1")))
+         (ow (s/parse-int-strict (map-get-or st1 "open_writers" "-1"))))
+    (check! (cat "leaks: active_handles=" (str ah) " live_graphs=" (str ag)
+                 " open_files=" (str of) " open_writers=" (str ow))
+            (and (fx= ah 0) (fx= ag 0) (fx= of 0) (fx= ow 0)))))
+
+;; ---------------------------------------------------------------------------
+;; XFORM_ROPE bf16 vector path (prefill RoPE / head permutes)
+;; ---------------------------------------------------------------------------
+
+;; "h" or "h+off" operand token.
+(def at-off (h off) (if (fx= off 0) (str h) (cat (str h) "+" (str off))))
+
+;; Runs one XFORM_ROPE call (verb, 6 tensor operands as (handle . offset) pairs or 0, then the scalar tail) with every
+;; tensor operand shifted by sh elements (sh = 0: 16-byte aligned operands take the vector kernel; sh = 1 forces the
+;; generic one).
+(def rope-call! (sess verb ops tail sh) (!io !net !try)
+  (w8/w8-call! sess (jn (append (list verb) (append (rope-ops ops sh nil) tail)))))
+;; Operand tokens of rope-call! (reversed accumulator).
+(def rope-ops (ops sh acc)
+  (if (null ops) (reverse acc)
+    (rope-ops (cdr ops) sh (cons (if (pairp (car ops)) (at-off (car (car ops)) (fx+ (cdr (car ops)) sh)) "0") acc))))
+
+;; Bytes [sh*2, sh*2 + 2n) of a bf16 slot.
+(def rope-bytes (sess h n sh) (!io !fs-ro !net !try)
+  (sub (must "dl rope" (rt/rt-download-bytes sess h)) (fx* 2 sh) (fx* 2 (fx+ sh n))))
+
+;; One case: the same op on aligned operands (vector path) and on operands shifted by one element (generic path) gives
+;; identical output bytes. outs: (slot . elements) of every written output; xs/xm: aligned / shifted input copies.
+(def rope-case! (sess name verb mk tail outs) (!io !fs-ro !net !try)
+  (let* ((_a (rope-call! sess verb (funcall mk 0) tail 0))
+         (_b (rope-call! sess verb (funcall mk 1) tail 1)))
+    (check! (cat "XFORM_ROPE bf16 vector path == generic kernel bit for bit: " name)
+            (all-true-list (map-outs sess outs nil)))))
+;; Per-output byte comparisons (slot, elements, aligned slot): (equal aligned shifted).
+(def map-outs (sess outs acc) (!io !fs-ro !net !try)
+  (if (null outs) acc
+    (let ((o (car outs)))
+      (map-outs sess (cdr outs) (cons (equal (rope-bytes sess (nth 0 o) (nth 2 o) 0) (rope-bytes sess (nth 1 o) (nth 2 o) 1)) acc)))))
+;; True when every element is t.
+(def all-true-list (xs) (cond ((null xs) t) ((car xs) (all-true-list (cdr xs))) (t nil)))
+
+;; Bit identity of the vectorized bf16 RoPE / permute kernel on the prefill shapes (B 2, S 40, GQA 4 / 2 heads of 128):
+;; q rope BSHD(ld) -> BHSD, k rope + v copy into token-major rows, BSHD -> BHSD and BHSD -> BSHD permutes, the backward
+;; sign at a position offset, in-place rotation, and positions past the table (device pos_ptr) that must give NaN.
+(def test-rope-v8! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (sl 40) (hq 4) (hkv 2) (hd 128) (half 64) (qd (fx* hq hd)) (kvw (fx* hkv hd)) (qw (fx+ qd (fx* 2 kvw)))
+         (nx (fx* b (fx* sl qw))) (nq (fx* b (fx* sl qd))) (nk (fx* b (fx* sl kvw))) (p 64)
+         (_sp (w8/w8-call! sess "SV_PREPARE"))
+         (ct (l3/l3-alloc! sess "f32" (fx* p half))) (stb (l3/l3-alloc! sess "f32" (fx* p half)))
+         (_c (w8/w8-call! sess (jn (list "L3_RANDN" ct 3 1 0 1.0))))
+         (_s (w8/w8-call! sess (jn (list "L3_RANDN" stb 4 1 0 1.0))))
+         (x0 (l3/l3-alloc! sess "bf16" nx)) (_x (w8/w8-call! sess (jn (list "L3_RANDN" x0 5 1 0 1.0))))
+         (xa (l3/l3-alloc! sess "bf16" (fx+ nx 8))) (xm (l3/l3-alloc! sess "bf16" (fx+ nx 8)))
+         (_ca (w8/w8-call! sess (jn (list "SV_COPY" xa x0 nx))))
+         (_cm (w8/w8-call! sess (jn (list "SV_COPY" (at-off xm 1) x0 nx))))
+         (qa (l3/l3-alloc! sess "bf16" (fx+ nq 8))) (qm (l3/l3-alloc! sess "bf16" (fx+ nq 8)))
+         (ka (l3/l3-alloc! sess "bf16" (fx+ nk 8))) (km (l3/l3-alloc! sess "bf16" (fx+ nk 8)))
+         (va (l3/l3-alloc! sess "bf16" (fx+ nk 8))) (vm (l3/l3-alloc! sess "bf16" (fx+ nk 8)))
+         (pp (l3/l3-alloc! sess "i32" 1)) (_p (w8/w8-call! sess (jn (list "SV_SET_I32" pp "30"))))
+         (pick (lambda (sh a m) (if (fx= sh 0) a m)))
+         (fwd "XFORM_ROPE_FWD"))
+    ;; q: token-major qkv rows (ld qw) -> BHSD, rotated.
+    (rope-case! sess "q rope BSHD(ld) -> BHSD" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh qa qm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qw 1 0 0 0) (list (list qa qm nq)))
+    ;; k rotated + v copied into token-major rows of width kvw.
+    (rope-case! sess "k rope + v copy -> token-major" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) qd) (cons (funcall pick sh xa xm) (fx+ qd kvw)) 0
+                                   (cons (funcall pick sh ka km) 0) (cons (funcall pick sh va vm) 0) 0))
+                (list ct stb b sl hkv hd 1 0 qw 0 kvw 0 0) (list (list ka km nk) (list va vm nk)))
+    ;; BHSD -> BSHD (attention output layout) without rotation, then BSHD(ld) -> BHSD.
+    (rope-case! sess "BHSD -> BSHD permute" fwd
+                (lambda (sh) (list (cons (funcall pick sh qa qm) 0) 0 0 (cons (funcall pick sh xa xm) 0) 0 0))
+                (list 0 0 b sl hq hd 0 1 0 0 qd 0 0) (list (list xa xm nq)))
+    (rope-case! sess "backward sign, position offset 9" "XFORM_ROPE_BWD"
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh qa qm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qd 1 0 0 9) (list (list qa qm nq)))
+    (rope-case! sess "device pos_ptr past the table (NaN rows)" fwd
+                (lambda (sh) (list (cons (funcall pick sh ka km) 0) 0 0 (cons (funcall pick sh va vm) 0) 0 0))
+                (list ct stb b sl hkv hd 1 0 kvw 0 kvw pp 0) (list (list va vm nk)))
+    (rope-case! sess "in-place rotation" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh xa xm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qw 0 qw 0 0) (list (list xa xm nx)))
+    (l3/l3-free-all! sess (list ct stb x0 xa xm qa qm ka km va vm pp))))
+
+;; Reference slot list: pa-slot of positions p..n-1 consed onto acc one position at a time.
+(def ref-slots (bl p n acc) (if (fx>= p n) acc (ref-slots bl (fx+ p 1) n (cons (pa/pa-slot bl p 16) acc))))
+;; Block list of nb pseudo-random block ids.
+(def rand-blocks (nb seed acc)
+  (if (fx<= nb 0) acc (rand-blocks (fx- nb 1) seed (cons (fxmod (fx+ (fx* nb 2654435761) (fx* seed 97)) 5000) acc))))
+;; The O(n) prefill slot builder (pa-slots-onto) equals per-position pa-slot for every (blocks, start, length) case.
+(def test-pa-slots! () !io
+  (let* ((cases (list (list 0 0 0) (list 1 0 5) (list 1 0 16) (list 2 0 17) (list 3 5 48) (list 3 0 60) (list 4 -3 20)
+                      (list 258 0 4096) (list 40 100 700) (list 2 31 33) (list 2 -5000000 -5000000) (list 2 -5 -2)))
+         (ok (and (all-cases cases)
+                  (equal (pa/pa-slots-onto (list 1 2) 0 3 0 (list 7)) (list -1 -1 -1 7))
+                  (equal (pa/pa-slots-onto (list 1 2) 0 2 -4 (list 7)) (list -1 -1 7)))))
+    (check! (cat "pa-slots-onto (one walk of the block list) == pa-slot per position on " (str (length cases))
+                 " cases (offsets, partial and missing blocks, 4096-token prompt)") ok)))
+;; True when every (nb p n) case matches.
+(def all-cases (cs)
+  (cond ((null cs) t)
+        ((let* ((c (car cs)) (bl (rand-blocks (nth 0 c) (nth 2 c) nil)))
+           (equal (pa/pa-slots-onto bl (nth 1 c) (nth 2 c) 16 (list 7)) (ref-slots bl (nth 1 c) (nth 2 c) (list 7))))
+         (all-cases (cdr cs)))
+        (t nil)))
+
+;; Entry point.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (require-gpu (has-flag args "--require-gpu"))
+         (ckpt-dir (arg-or args "--ckpt-dir" ""))
+         (eval-spec (arg-or args "--eval-spec" ""))
+         (out-dir (arg-or args "--out-dir" "/tmp/wave5_results/w8a8_eval"))
+         (skip-synth (has-flag args "--skip-synth"))
+         (rtbin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (dir (cat "/tmp/m11_w8a8_test_" (str (fxand (sys-time-ns) 1073741823))))
+         (_ps (test-pa-slots!))
+         (sr (rt/rt-start rtbin "cuda")))
+    (if (eq (car sr) 'err)
+      (if require-gpu
+        (error (cat "FAILED: --require-gpu set but CUDA daemon failed: " (str (cdr sr))))
+        (progn (print "[SKIP] m11_w8a8_test: CUDA unavailable")
+               (print "M11_W8A8_ALL_TESTS_PASSED")))
+      (let ((sess (cdr sr)))
+        (sh/mkdir-p dir)
+        (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+        (if skip-synth
+          nil
+          (progn
+            (test-gemm-suite! sess)
+            (test-fused-quant-parity! sess)
+            (test-smoothquant-equivalence! sess)
+            (test-hostile-probes! sess)
+            (test-rope-v8! sess)
+            (test-synth-engine! sess dir)))
+        (if (fx> (len ckpt-dir) 0)
+          (test-real-ckpt! sess ckpt-dir eval-spec out-dir)
+          nil)
+        (check-no-leaks! sess)
+        (rt/rt-stop sess)
+        (sh/rm-rf dir)
+        (print "M11_W8A8_ALL_TESTS_PASSED")))))

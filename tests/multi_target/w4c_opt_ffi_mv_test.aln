@@ -1,0 +1,79 @@
+#!/usr/bin/env alien-run
+;;; Check optimizer parity for scalar FFI and multi-value calls on native and AArch64 targets.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Exercise both return arms and validate four bitwise foreign writes against exact expected values.
+(def- w4c-source () -> str
+  (cat
+    "(def- pair2 ((c bool) (x i64) (y i64)) -> (values i64 i64)\n"
+    "  (if c (values x y) (values y x)))\n"
+    "(def- triple3 ((c bool) (x i64) (y i64)) -> (values i64 i64 i64)\n"
+    "  (if c (values x y (+ x y)) (values y x (- x y))))\n"
+    "(def probe-mv ((c bool) (x i64) (y i64)) -> i64\n"
+    "  (bind (a b) (pair2 c x y)\n"
+    "    (bind (d e f) (triple3 c x y)\n"
+    "      (+ (* a 10000) (* b 1000) (* d 100) (* e 10) f))))\n"
+    "(def probe-write ((p int) (x fixnum) (y fixnum)) !ffi\n"
+    "  (ffi-write-i64 p 0 (fxor x y))\n"
+    "  (ffi-write-i64 p 8 (fxxor x y))\n"
+    "  (ffi-write-i64 p 16 (fxand x y))\n"
+    "  (ffi-write-i64 p 24 (fxshl x y)))\n"
+    "(def run-check () -> i64 (!io !ffi)\n"
+    "  (let* ((p (ffi-alloc-buf 32)) (q (ffi-alloc-buf 32))\n"
+    "         (_ (probe-write p 10 3)) (n (ffi-memcpy q p 32))\n"
+    "         (ok (and (= n 32) (= (ffi-read-u8 q 0) 11) (= (ffi-read-i64 q 0) 11)\n"
+    "                  (= (ffi-read-i64 q 8) 9) (= (ffi-read-i64 q 16) 2) (= (ffi-read-i64 q 24) 80)\n"
+    "                  (equal (bytes-byte 65) \"A\") (= (bytes-find-json-special \"abc\" 0 3) 3)\n"
+    "                  (= (probe-mv t 17 4) 175761) (= (probe-mv nil 17 4) 57583))))\n"
+    "    (ffi-free-buf p 32) (ffi-free-buf q 32)\n"
+    "    (if ok (print \"W4C_OK\") (error \"unexpected FFI or multi-value result\"))\n"
+    "    0))\n"))
+
+;; Compile and run a parity lane, reporting the actual compiler or runtime diagnostic on failure.
+(def- w4c-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))) -> bool (!exec !io !fs-ro)
+  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
+         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
+                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
+                compile))
+         (ok (and (= (at run 0) 0) (s/contains (at run 1) "W4C_OK"))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
+    (if ok nil (print-err (cat (at run 1) (at run 2))))
+    ok))
+
+;; Ensure the generated writes drop value-tag masks while retaining the initial sandbox gate.
+(def- w4c-air ((src str)) -> bool (!exec !io)
+  (let* ((hr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air") ""))
+         (lr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
+         (ht (at hr 1))
+         (lt (at lr 1))
+         (ok (and (= (at hr 0) 0) (= (at lr 0) 0)
+                  (or (s/contains ht "(call (sym pair2)") (s/contains ht "(call (sym __air_lam_pair2_rmv)"))
+                  (or (s/contains ht "(call (sym triple3)") (s/contains ht "(call (sym __air_lam_triple3_rmv)"))
+                  (not (s/contains lt "(sym pair2)")) (not (s/contains lt "(sym __air_lam_pair2_rmv)"))
+                  (not (s/contains lt "(sym triple3)")) (not (s/contains lt "(sym __air_lam_triple3_rmv)"))
+                  (s/contains ht "(fvt")
+                  (s/contains lt "(l.tc.load (type i64) (sym sandbox))")
+                  (not (s/contains lt "(fvt")))))
+    (print (if ok "[PASS] optimized AIR" "[FAIL] optimized AIR"))
+    (if ok nil (print-err (cat (at hr 2) (at lr 2))))
+    ok))
+
+;; Run native O1/O2/small-heap lanes and cross-check AArch64 when the emulator is installed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] w4c optimizer parity requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w4c_opt_ffi_mv"))
+           (src (cat tmp "/probe.aln"))
+           (bin (cat tmp "/probe"))
+           (_ (write-file src (w4c-source)))
+           (air (w4c-air src))
+           (o1 (w4c-lane src bin "-O1" "x86_64-linux" nil nil))
+           (o2 (w4c-lane src bin "-O2" "x86_64-linux" nil nil))
+           (gc (w4c-lane src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536")))
+           (qemu (sh/which "qemu-aarch64"))
+           (a64 (if qemu (w4c-lane src bin "-O2" "aarch64-linux" (list qemu) nil)
+                  (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") t))))
+      (sh/rm-rf tmp)
+      (if (and air o1 o2 gc a64) 0 1))))

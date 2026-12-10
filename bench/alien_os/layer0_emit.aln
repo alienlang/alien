@@ -1,0 +1,184 @@
+;; Appended to the assembled compiler and tests/alien_s_os_selftest.aln by layer0_build.aln.
+;; Only the benchmark loops and Linux process glue live here; the kernel leaves are shared.
+
+;; Supplies the timed callers and portable helpers to the same Typed Alien-S module as the leaves.
+(def xa-l0-bench-src ()
+  '(
+    ;; Starts both four-entry rings empty, initializes object 1, or reserves frame 0.
+    (def l0_init ((a (slice u8 mut)) (b (slice u8 mut)) (sample i64)) -> i64
+      (let ((mode i64 (bit-and sample 3)))
+        (if (= mode 0)
+          (progn
+            (field-put! IpcRingHdr mask a 0 3)
+            (field-put! IpcRingHdr mask b 0 3))
+          (if (= mode 1)
+            (return (call-leaf obj_init b 1 10 2))
+            (put-u64! a 0 1)))
+        (return 0)))
+
+    ;; Sends a token through two rings, adding one between the two push/pop pairs.
+    (def l0_ring ((a (slice u8 mut)) (b (slice u8 mut)) (n i64)) -> i64
+      (let ((token i64 0))
+        (while (< token n)
+          (if (!= (call-leaf ipc_ring_push a token 1 2 4096) 0) (return -1))
+          (let ((got i64 (call-leaf ipc_ring_pop a)))
+            (if (!= got token) (return -1))
+            (if (!= (call-leaf ipc_ring_push b (+ got 1) 2 1 4096) 0) (return -1))
+            (set! token (call-leaf ipc_ring_pop b))
+            (if (!= token (+ got 1)) (return -1))))
+        (return token)))
+
+    ;; Count down one completed authorization per cycle, avoiding a separate hot-loop bound.
+    (def l0_cap ((caps (slice u8 mut)) (objs (slice u8)) (n i64)) -> i64
+      (if (<= n 0) (return 0))
+      (let ((remaining i64 n))
+        (while (!= remaining 0)
+          (if (!= (call-leaf cap_mint caps objs 4294967296 39) 0) (return -1))
+          (if (!= (call-leaf cap_check caps objs 0 3) 1) (return -1))
+          (if (!= (call-leaf cap_revoke_slot caps 0) 0) (return -1))
+          (set! remaining (- remaining 1)))
+        (return (- n remaining))))
+
+    ;; Recycle frame 1 and count completed pairs without a separate hot-loop comparison.
+    (def l0_frame ((bm (slice u8 mut)) (n i64)) -> i64
+      (if (<= n 0) (return 0))
+      (let ((remaining i64 n))
+        (while (!= remaining 0)
+          (let ((fid i64 (call-leaf phys_alloc_frame bm)))
+            (if (!= fid 1) (return -1))
+            (if (!= (call-leaf phys_free_frame bm fid) 0) (return -1))
+            (set! remaining (- remaining 1))))
+        (return (- n remaining))))
+
+    ;; Dispatches to exactly one checksum loop, with no boxed values or safepoints.
+    (def l0_run ((a (slice u8 mut)) (b (slice u8 mut)) (sample i64)) -> i64
+      (let ((mode i64 (bit-and sample 3)) (n i64 (shr sample 2)))
+        (if (= mode 0) (return (call-leaf l0_ring a b n)))
+        (if (= mode 1) (return (call-leaf l0_cap a b n)))
+        (return (call-leaf l0_frame a n))))
+
+    ;; Encodes the workload name without hashing or allocating a string. Byte loads are little-endian.
+    (def l0_mode ((name (slice u8))) -> i64
+      (if (and (= (len name) 4) (= (load-u32 name 0) 1735289202)) (return 0)) ; ring
+      (if (and (= (len name) 3) (= (load-u16 name 0) 24931) (= (at name 2) 112)) (return 1)) ; cap
+      (if (and (= (len name) 5) (= (load-u32 name 0) 1835102822) (= (at name 4) 101)) (return 2)) ; frame
+      (return -1))
+
+    ;; Packs mode into two low bits; keeps each run within the 32-bit ring cursor range.
+    (def l0_parse ((name (slice u8)) (digits (slice u8))) -> i64
+      (let ((mode i64 (call-leaf l0_mode name)) (i i64 0) (n i64 0))
+        (if (or (< mode 0) (= (len digits) 0) (> (len digits) 10)) (return -1))
+        (while (< i (len digits))
+          (let ((d i64 (- (at digits i) 48)))
+            (if (u> d 9) (return -1))
+            (set! n (+ (* n 10) d))
+            (set! i (+ i 1))))
+        (if (> n 4294967295) (return -1))
+        (return (+ (shl n 2) mode))))
+
+    ;; Writes unsigned decimal backwards into the output suffix and returns its start offset.
+    (def l0_decimal ((out (slice u8 mut)) (end i64) (n i64)) -> i64
+      (let ((i i64 end) (x i64 n))
+        (while (> i 0)
+          ;; floor(x / 10) = mulhi(x, 0xCCCCCCCCCCCCCCCD) >> 3.
+          (let ((q i64 (shr (umulh x -3689348814741910323) 3)))
+            (set! i (- i 1))
+            (put! out i (+ 48 (- x (* q 10))))
+            (if (= q 0) (return i))
+            (set! x q)))
+        (return -1)))
+
+    ;; Rejects bad checksums and clocks; emits the single-line sample outside the timed interval.
+    (def l0_format ((times (slice u8)) (out (slice u8 mut)) (checksum i64) (sample i64)) -> i64
+      (if (!= checksum (shr sample 2)) (return -1))
+      (let* ((sec i64 (- (load-u64 times 16) (load-u64 times 0)))
+             (ns i64 (- (load-u64 times 24) (load-u64 times 8)))
+             (elapsed i64 (+ (* sec 1000000000) ns))
+             (nl i64 (- (len out) 1)))
+        (if (< elapsed 0) (return -1))
+        (put! out nl 10)
+        (let ((space i64 (- (call-leaf l0_decimal out nl checksum) 1)))
+          (put! out space 32)
+          (return (call-leaf l0_decimal out space elapsed)))))))
+
+;; Supplies argv slices and CLOCK_MONOTONIC timestamps without requiring GS or libc.
+(def xa-l0-start-x64 ()
+  (reverse
+    (xa-asm nil
+      (label "_start")
+      (mov-rm 0 4 0) (cmp-ri 0 3) (jcc "ne" "l0_usage")
+      (mov-rm 7 4 16) (call "l0_argv_len") (mov-rr 6 0)
+      (mov-rm 7 4 24) (call "l0_argv_len") (mov-rr 1 0)
+      (mov-rr 2 7) (mov-rm 7 4 16) (call "l0_parse")
+      (cmp-ri 0 0) (jcc "l" "l0_usage") (mov-rr 12 0)
+      (call "l0_buffers") (call "l0_init") (test-rr 0 0) (jcc "ne" "l0_fail")
+      (lea-rip 6 "l0_begin") (call "l0_now")
+      (call "l0_buffers") (call "l0_run") (mov-rr 13 0)
+      (lea-rip 6 "l0_end") (call "l0_now")
+      (lea-rip 7 "l0_begin") (mov-ri 6 32) (lea-rip 2 "l0_output") (mov-ri 1 48)
+      (mov-rr 8 13) (mov-rr 9 12) (call "l0_format")
+      (cmp-ri 0 0) (jcc "l" "l0_fail")
+      (lea-rip 6 "l0_output") (add-rr 6 0) (mov-ri 2 48) (sub-rr 2 0)
+      (mov-ri 7 1) (mov-ri 0 1) (syscall)
+      (cmp-rr 0 2) (jcc "ne" "l0_fail")
+      (mov-ri 7 0) (jmp "l0_exit")
+      (label "l0_fail") (mov-ri 7 1) (jmp "l0_exit")
+      (label "l0_usage") (mov-ri 7 2)
+      (label "l0_exit") (mov-ri 0 60) (syscall)
+      ;; Custom leaf convention: preserve all argument registers except rax and r11.
+      (label "l0_argv_len") (mov-ri 0 0)
+      ;; movzx-rx8 uses register 0 (rax) as the index, not a zero displacement.
+      (label "l0_argv_scan") (movzx-rx8 11 7 0)
+      (test-rr 11 11) (jcc "e" "l0_argv_done")
+      (add-ri 0 1) (cmp-ri 0 11) (jcc "l" "l0_argv_scan")
+      (label "l0_argv_done") (ret)
+      (label "l0_buffers")
+      (lea-rip 7 "l0_buf_a") (mov-ri 6 112) (lea-rip 2 "l0_buf_b") (mov-ri 1 112)
+      (mov-rr 8 12) (ret)
+      (label "l0_now") (mov-ri 7 1) (mov-ri 0 228) (syscall)
+      (test-rr 0 0) (jcc "ne" "l0_fail") (ret))))
+
+;; Mirrors the x86-64 process glue in the Linux AArch64 ABI, leaving x28 unset.
+(def xa-l0-start-a64 ()
+  '((lbl "_start")
+    (movz 28 0 0)
+    (ldr-x 0 31 0) (cmp-i 0 3) (bcond "ne" "l0_usage")
+    (ldr-x 0 31 16) (bl "l0_argv_len") (mov-rr 1 9)
+    (ldr-x 0 31 24) (bl "l0_argv_len") (mov-rr 3 9)
+    (mov-rr 2 0) (ldr-x 0 31 16) (bl "l0_parse")
+    (cmp-i 0 0) (bcond "lt" "l0_usage") (mov-rr 19 0)
+    (bl "l0_buffers") (bl "l0_init") (cbnz 0 "l0_fail")
+    (adr-lbl 1 "l0_begin") (bl "l0_now")
+    (bl "l0_buffers") (bl "l0_run") (mov-rr 20 0)
+    (adr-lbl 1 "l0_end") (bl "l0_now")
+    (adr-lbl 0 "l0_begin") (movz 1 32 0) (adr-lbl 2 "l0_output") (movz 3 48 0)
+    (mov-rr 4 20) (mov-rr 5 19) (bl "l0_format")
+    (cmp-i 0 0) (bcond "lt" "l0_fail")
+    (adr-lbl 1 "l0_output") (add-r 1 1 0) (movz 2 48 0) (sub-r 2 2 0)
+    (movz 0 1 0) (movz 8 64 0) (svc 0)
+    (cmp-r 0 2) (bcond "ne" "l0_fail")
+    (movz 0 0 0) (b "l0_exit")
+    (lbl "l0_fail") (movz 0 1 0) (b "l0_exit")
+    (lbl "l0_usage") (movz 0 2 0)
+    (lbl "l0_exit") (movz 8 93 0) (svc 0)
+    ;; Preserve x0..x8 while scanning at most eleven bytes from a Linux argv string.
+    (lbl "l0_argv_len") (movz 9 0 0)
+    (lbl "l0_argv_scan") (add-r 10 0 9) (ldr-b 10 10 0)
+    (cbz 10 "l0_argv_done") (add-i 9 9 1) (cmp-i 9 11) (bcond "lt" "l0_argv_scan")
+    (lbl "l0_argv_done") (ret)
+    (lbl "l0_buffers")
+    (adr-lbl 0 "l0_buf_a") (movz 1 112 0) (adr-lbl 2 "l0_buf_b") (movz 3 112 0)
+    (mov-rr 4 19) (ret)
+    (lbl "l0_now") (movz 0 1 0) (movz 8 113 0) (svc 0)
+    (cbnz 0 "l0_fail") (ret)))
+
+;; Emits the benchmark using the same expanded kernel forms and verification hooks as the S1 test.
+(def xa-l0-emit (target out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (append (xa-os-s-kernel-mod-src) (xa-l0-bench-src))))
+         (m (xa-os-s-lower-and-verify routines target))
+         (opt (xa-air-opt-l-mod m))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data '((0 "l0_buf_a") (49 112) (0 "l0_buf_b") (49 112)
+                 (0 "l0_begin") (49 16) (0 "l0_end") (49 16) (0 "l0_output") (49 48))))
+    (if (xa-air-err-p opt) (error (cdr opt))
+      (xa-os-s-emit-elf target (cdr opt) labels (xa-l0-start-x64) (xa-l0-start-a64) data out))))

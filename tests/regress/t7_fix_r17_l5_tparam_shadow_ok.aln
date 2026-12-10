@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 L-5 positive: a generic type parameter shadowing a top-level (values ...) alias remains valid in let/param positions.
+(type a (values i64 str))
+
+;; Shadows top-level alias a with a generic type parameter in param, return, and let annotations.
+(def (f a) ((x a)) -> a (let (((y a) x)) y))
+
+;; Entry point verifying shadowed generic parameter usage.
+(def main () (f 42))

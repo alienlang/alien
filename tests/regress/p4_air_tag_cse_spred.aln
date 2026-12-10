@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for AIR-L tag-CSE single-predecessor propagation, GC barriers, and catch handlers.
+(def tag-cse-spred-join (x flag)
+  (let ((k1
+          (cond
+            (flag
+             (cond
+               ((pairp x) (car x))
+               ((stringp x) (len x))
+               (t 0)))
+            ((vecp x) (vec-len x))
+            ((pairp x) (cdr x))
+            (t 1))))
+    (cond
+      ((pairp x) (list k1 (car x) (cdr x)))
+      ((stringp x) (list k1 (len x)))
+      (t (list k1 99)))))
+
+(def tag-cse-gc-barrier (i n acc)
+  (if (fx>= i n)
+    (len acc)
+    (let* ((p (cons i (cons (fx+ i 1) nil)))
+           (tag-a (if (pairp p) (car p) -1))
+           (junk (list i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))
+           (tag-b (if (pairp p) (car (cdr p)) -2)))
+      (tag-cse-gc-barrier (fx+ i 1) n (cons (+ tag-a tag-b (car junk)) acc)))))
+
+(def tag-cse-catch (x) !try
+  (let ((res (xa-try (lambda ()
+                       (let ((a (if (pairp x) (car x) (error "not-pair"))))
+                         (if (pairp x) (cons a (cdr x)) nil))))))
+    (cond
+      ((and (vecp res) (eq (vec-ref res 0) 'ok)) (vec-ref res 1))
+      ((pairp x) 1)
+      (t 2))))
+
+(def main () !try
+  (list
+    (tag-cse-spred-join (cons 10 20) t)
+    (tag-cse-spred-join (cons 10 20) nil)
+    (tag-cse-spred-join "hello" t)
+    (tag-cse-gc-barrier 0 400 nil)
+    (tag-cse-catch (cons 3 4))
+    (tag-cse-catch 42)))

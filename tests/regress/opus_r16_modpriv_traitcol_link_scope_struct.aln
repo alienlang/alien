@@ -1,0 +1,44 @@
+;; regress: modes=o1,noa64
+;; Opus R16 review MEDIUM-1: the linker's module-scope scan must know the helper names a `struct` or `data` inside a
+;; module generates, so a trait method of one unit named like another unit's module-scope `pt-x` accessor (which that
+;; module calls) is rejected, while a module that never calls the colliding helper still links.
+
+;; Runs a command, requiring exit status `want` (-1 for any nonzero) and `token` in its output.
+(def- r16s-expect ((cmd (list str)) (want i64) (token str)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (if (and (if (fx< want 0) (not (fx= (car r) 0)) (fx= (car r) want)) (fx>= (string-find txt token 0) 0))
+      txt
+      (error (cat "r16 link scope struct: expected " (cat token (cat " from " (cat (str cmd) (cat ": " txt)))))))))
+
+;; Links the two units of scenario `tag`, requiring status `want` and `token`.
+(def- r16s-link ((dir str) (tag str) (asrc str) (bsrc str) (want i64) (token str)) -> str (!fs !exec)
+  (let* ((ap (cat dir (cat "/" (cat tag "_a.aln"))))
+         (bp (cat dir (cat "/" (cat tag "_b.aln"))))
+         (mf (cat dir (cat "/" (cat tag ".manifest"))))
+         (_wa (write-file ap asrc))
+         (_wb (write-file bp bsrc))
+         (_wm (write-file mf (cat ap (cat "\n" (cat bp "\n"))))))
+    (r16s-expect (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+                       "./build/alien-link" "--compiler" "./build/alien-compiler" "--manifest" mf
+                       "--out-elf" (cat dir (cat "/" (cat tag ".bin")))
+                       "--cache-dir" (cat dir (cat "/" (cat tag ".cache"))))
+                 want token)))
+
+;; Links the capturing and the clean manifest in a temporary directory.
+(def main () -> str (!fs !exec)
+  (let* ((d0 (r16s-expect (list "/usr/bin/mktemp" "-d" "/tmp/r16_link_struct_XXXXXX") 0 "/tmp/"))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (tr (cat "(trait (Shape a) (pt-x ((v a)) -> i64))\n"
+                  "(impl (Shape bool) (def pt-x ((v bool)) -> i64 (if v 1 0)))\n"))
+         (cap (cat "(module mb\n  (export run)\n  (struct Pt (x i64) (y i64))\n"
+                   "  (def run ((k i64)) -> i64 (pt-x (make-pt k 1))))\n"
+                   "(import mb :as m)\n(def main () -> i64 (+ (m/run 5) (pt-x t)))\n"))
+         (ok (cat "(module mb\n  (export run)\n  (struct Pt (x i64) (y i64))\n"
+                  "  (def run ((k i64)) -> i64 (+ (pt-y (make-pt k 1)) k)))\n"
+                  "(import mb :as m)\n(def main () -> i64 (+ (m/run 5) (pt-x t)))\n")))
+    (r16s-link dir "cap" tr cap -1 "collides with the definition of pt-x in module mb")
+    (r16s-link dir "ok" tr ok 0 "Built")
+    (r16s-expect (list (cat dir "/ok.bin") "--call" "main") 0 "7")
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))

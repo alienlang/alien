@@ -1,0 +1,144 @@
+;;; Request decoding conformance through the pure middleware seam and typed outcome API.
+(import result :as res)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.compress_req :as dec)
+
+;; Preserve case-specific failure labels without granting IO capabilities.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Construct a buffered POST with exactly the supplied framing and coding fields.
+(def- req ((hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoLocal) "POST" "/" "" "localhost" hs (vec) body "" "" 0 "decode-test"))
+
+;; Decode a single Content-Encoding using the public request API.
+(def- decode ((p dec/ReqDecodePlan) (coding str) (bytes str)) -> dec/ReqDecodeOutcome
+  (dec/req-decode p (req (list (cons "Content-Encoding" coding)) (wt/ReqBytes bytes))))
+
+;; Require an actual replacement and check its decoded bytes, including empty output.
+(def- decoded-p ((r dec/ReqDecodeOutcome) (want str)) -> bool
+  (match r ((dec/ReqDecoded q) (match (wt/webreq-body q) ((wt/ReqBytes s) (equal s want)) (_ nil))) (_ nil)))
+
+;; Give each typed refusal a stable assertion label without depending on its message.
+(def- reason ((e dec/ReqDecodeErr)) -> str
+  (match e ((dec/DecodeInputTooLarge) "input") ((dec/DecodeOutputLimit) "output")
+    ((dec/DecodeWorkBudget) "work") ((dec/DecodeCorrupt) "corrupt")
+    ((dec/DecodeTrailing) "trailing") ((dec/DecodeUnsupported _) "unsupported")))
+
+;; Check the HTTP status and the typed refusal together so neither can mask the other.
+(def- reject-p ((r dec/ReqDecodeOutcome) (status i64) (kind str)) -> bool
+  (match r ((dec/ReqDecodeReject got e _) (and (fx= got status) (equal (reason e) kind))) (_ nil)))
+
+;; Validate a small plan for hitting the input, output and data-block bounds independently.
+(def- small-cfg ((cap i64)) -> dec/ReqDecodeCfg
+  (dec/make-reqdecodecfg 128 cap 1 0 (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 8388608))
+
+;; Seal a plan just as a caller does; no unchecked decoder construction in the fixture.
+(def- checked-plan ((cfg dec/ReqDecodeCfg)) -> dec/ReqDecodePlan
+  (match (dec/req-decode-cfg-validate cfg) ((res/Ok p) p) ((res/Err e) (error e))))
+
+;; Make one byte-aligned data block with LEN=1, NLEN=65534 and a known payload.
+(def- stored-a ((final i64)) -> str
+  (cat (bytes-byte final) (bytes-u32 4294836225) "A"))
+
+;; Feed 10,400 cheap empty blocks before a real final data block that must be decoded.
+(def- test-flush-blocks ((p dec/ReqDecodePlan)) -> bool
+  (let* ((header (cat (bytes-byte 120) (bytes-byte 1))) (end (cat (stored-a 1) (bytes-u32 1107313152)))
+         ;; Four 10-bit nonfinal fixed EOB blocks pack into five bytes, LSB first.
+         (fixed (b/repeat-pattern (cat (bytes-u32 2149582850) (bytes-byte 0)) 13000))
+         ;; Five byte-aligned bytes per nonfinal LEN=0, NLEN=65535 stored block.
+         (stored (b/repeat-pattern (cat (bytes-u32 4278190080) (bytes-byte 255)) 52000)))
+    (and (chk "empty sync-flush stored blocks do not consume work slots" (decoded-p (decode p "deflate" (cat header stored end)) "A"))
+         (chk "empty partial-flush fixed blocks do not consume work slots" (decoded-p (decode p "deflate" (cat header fixed end)) "A")))))
+
+;; One one-byte stored block fits the 64-byte cap's single work slot; two do not.
+(def- test-data-block-budget ((p dec/ReqDecodePlan)) -> bool
+  (let* ((header (cat (bytes-byte 120) (bytes-byte 1)))
+         (last (stored-a 1))
+         (first (stored-a 0))
+         (one (cat header last (bytes-u32 1107313152)))
+         (two (cat header first last (bytes-u32 2197865728))))
+    (and (chk "one data block fits" (decoded-p (decode p "deflate" one) "A"))
+         (chk "two data blocks exceed work, not output" (reject-p (decode p "deflate" two) 400 "work")))))
+
+;; Make a raw one-byte zstd frame with an explicit configurable window descriptor.
+(def- zstd-raw ((window i64)) -> str
+  (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte window) (sub (bytes-u32 9) 0 3) "A"))
+
+;; Changing only the dictionary or window must produce a typed 400 before decoding the data,
+;; while single-segment frames exceeding both cap and window-cap classify as 413 output limit.
+(def- test-zstd ((p dec/ReqDecodePlan)) -> bool
+  (let* ((raw (zstd-raw 0)) (dict (cat (sub raw 0 4) (bytes-byte 1) (bytes-byte 0) (bytes-byte 7) (sub raw 6 (len raw))))
+         ;; Single-segment frame (flags=0xA0, 4-byte FCS=10485760 > 8 MiB window & > 64 B cap) must be 413 output, not 400.
+         (ss-big (cat (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 10485760) (sub (bytes-u32 1) 0 3)))
+         ;; Explicit-window frame (flags=0x80, wd=105 > 8 MiB, 4-byte FCS=10485760 > 64 B cap) stays 400 unsupported.
+         (ew-both (cat (bytes-u32 4247762216) (bytes-byte 128) (bytes-byte 105) (bytes-u32 10485760) (sub (bytes-u32 1) 0 3)))
+         ;; Single-segment frame with FCS=2048 > 1024 B window-cap and <= 4096 B cap stays 400 unsupported.
+         (p-win (checked-plan (dec/make-reqdecodecfg 128 4096 1000 0 (list (hc/CodingZstd)) 1024)))
+         (ss-win (cat (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 2048) (sub (bytes-u32 1) 0 3)))
+         ;; Exact-cap single-segment frame (flags=0x20, 1-byte FCS=64) succeeds; FCS=65 yields 413 output.
+         (body64 (b/repeat-byte 65 64))
+         (ss-exact (cat (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 64) (sub (bytes-u32 513) 0 3) body64))
+         (ss-cap1 (cat (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 65) (sub (bytes-u32 1) 0 3)))
+         ;; Flushed empty raw blocks (00 00 00) do not consume work slots; two non-empty blocks exceed 64 B cap's 1 slot.
+         (flushed-empty (cat (sub raw 0 6) (b/repeat-pattern (sub (bytes-u32 0) 0 3) 30) (sub raw 6 (len raw))))
+         (two-data (cat (sub raw 0 6) (sub (bytes-u32 8) 0 3) "A" (sub (bytes-u32 9) 0 3) "B")))
+    (and (chk "zstd positive control" (decoded-p (decode p "zstd" raw) "A"))
+         (chk "zstd dictionary id refused" (reject-p (decode p "zstd" dict) 400 "unsupported"))
+         (chk "zstd window above 8 MiB refused" (reject-p (decode p "zstd" (zstd-raw 105)) 400 "unsupported"))
+         (chk "zstd explicit window above 8 MiB with oversize FCS yields 400 unsupported"
+              (reject-p (decode p "zstd" ew-both) 400 "unsupported"))
+         (chk "zstd single-segment FCS above cap and window yields 413 output" (reject-p (decode p "zstd" ss-big) 413 "output"))
+         (chk "zstd single-segment FCS within cap above window yields 400 unsupported"
+              (reject-p (decode p-win "zstd" ss-win) 400 "unsupported"))
+         (chk "zstd single-segment exact cap accepted" (decoded-p (decode p "zstd" ss-exact) body64))
+         (chk "zstd single-segment cap plus one yields 413 output" (reject-p (decode p "zstd" ss-cap1) 413 "output"))
+         (chk "zstd empty raw flush blocks accepted" (decoded-p (decode p "zstd" flushed-empty) "A"))
+         (chk "zstd two data blocks exceed work budget at 64 B cap" (reject-p (decode p "zstd" two-data) 400 "work"))
+         (chk "two zstd frames refused" (reject-p (decode p "zstd" (cat raw raw)) 400 "trailing"))
+         (chk "skippable zstd frame refused" (reject-p (decode p "zstd" (cat (bytes-u32 407710288) (bytes-u32 0))) 400 "corrupt")))))
+
+;; The decoded body replaces conflicting metadata but not unrelated headers or request identity.
+(def- test-rewrite ((p dec/ReqDecodePlan)) -> bool
+  (let* ((body (b/repeat-byte 65 64))
+         (hs (list (cons "content-Encoding" "Identity, X-Gzip") (cons "Content-Length" "20")
+               (cons "CONTENT-LENGTH" "21") (cons "Transfer-Encoding" "chunked") (cons "tRANSFER-eNCODING" "chunked")
+               (cons "Content-Digest" "stale") (cons "Repr-Digest" "stale") (cons "X-Keep" "original")))
+         (q (req hs (wt/ReqBytes (df/gzip-compress body)))) (out (dec/req-decode p q)))
+    (and (chk "ratio floor and exact decoded cap" (decoded-p out body))
+         (chk "decoded framing and representation fields replaced" (match out
+           ((dec/ReqDecoded clean) (and (equal (wt/webreq-headers clean) (list (cons "content-length" "64") (cons "X-Keep" "original")))
+                                     (equal (wt/webreq-req-id clean) (wt/webreq-req-id q)))) (_ nil)))
+         (chk "body-decode seam supplies replacement bytes" (match (dec/req-decode-body p q)
+           ((hc/BodyReplace bytes) (equal bytes body)) (_ nil)))
+         (chk "cap plus one yields 413" (reject-p (decode p "gzip" (df/gzip-compress (cat body "A"))) 413 "output")))))
+
+;; Keep and identity outcomes preserve the body; unsupported codings are checked even without a body.
+(def- test-codings ((p dec/ReqDecodePlan)) -> bool
+  (let* ((plain (req (list (cons "Content-Length" "3")) (wt/ReqBytes "abc")))
+         (ident (req (cons (cons "Content-Encoding" "IDENTity, ") (wt/webreq-headers plain)) (wt/webreq-body plain)))
+         (unknown (req (list (cons "Content-Encoding" "bogus")) (wt/ReqEmpty)))
+         (gzip (cons "Content-Encoding" "gzip")))
+    (and (chk "missing coding keeps request" (match (dec/req-decode-body p plain) ((hc/BodyKeep) t) (_ nil)))
+         (chk "identity is stripped without replacing body" (and
+           (match (dec/req-decode-body p ident) ((hc/BodyIdentity) t) (_ nil))
+           (match (dec/req-decode p ident) ((dec/ReqDecodePass kept) (equal kept plain)) (_ nil))))
+         (chk "unsupported coding on an empty body" (and
+           (reject-p (dec/req-decode p unknown) 415 "unsupported")
+           (match (dec/req-decode-body p unknown) ((hc/BodyReject status _ ae) (and (fx= status 415) (equal ae "gzip, deflate, zstd"))) (_ nil))))
+         (chk "stacked coding tokens refused on one or two fields" (and
+           (reject-p (decode p "gzip, gzip" "") 415 "unsupported")
+           (reject-p (dec/req-decode p (req (list gzip gzip) (wt/ReqEmpty))) 415 "unsupported")))
+         (chk "empty gzip is corrupt" (reject-p (dec/req-decode p (req (list gzip) (wt/ReqEmpty))) 400 "corrupt"))
+         (chk "oversize input refused before parsing or ratio calculation" (reject-p (decode p "gzip" (b/repeat-byte 65 129)) 413 "input"))
+         (chk "single member only" (let ((empty (df/gzip-compress "")))
+           (reject-p (decode p "gzip" (cat empty empty)) 400 "trailing"))))))
+
+;; Run the typed refusal and success matrix without kernel effects.
+(def main () -> str
+  (let ((small (checked-plan (small-cfg 64))) (default (checked-plan (dec/req-decode-cfg-default))))
+    (if (and (chk "reject unsafe cap below the floor" (match (dec/req-decode-cfg-validate (small-cfg 63)) ((res/Err _) t) (_ nil)))
+             (test-flush-blocks default) (test-data-block-budget small) (test-zstd small) (test-rewrite small) (test-codings small))
+      "PASS w7_compress_req_pure_test" (error "FAIL w7_compress_req_pure_test"))))

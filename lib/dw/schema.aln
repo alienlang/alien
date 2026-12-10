@@ -1,0 +1,1132 @@
+;;; lib/dw/schema.aln -- Core types, errors, fixnum-safe math, canonical floats & SBBF hashing
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements Section 3 of docs/ALIEN-DW-DESIGN.md:
+;;;   - Typed DwErr failure domain and DwType / DwColDef / DwSchema / DwExecConfig contracts
+;;;   - Exact 117-bit split integer SUM accumulator (IntSum117)
+;;;   - Symmetric 3-limb 21-bit DwDec64(scale) checked arithmetic with round-half-even
+;;;   - Canonical DuckDB/PG IEEE-754 total order and SafeNeumaier Inf/NaN-safe summation
+;;;   - 7-byte big-endian u56 string prefixes and unsigned-byte lexicographic comparison
+;;;   - Normative SHA-256 CTR 8x256 u56 tabulation SBBF hash table & per-query keyed hashing
+
+(module dw.schema
+  (export
+    DW-VEC-LEN DW-STRIPE-ROWS DW-U56-MAX DW-I61-MAX DW-I61-MIN DW-U60-MAX
+    DW-MAX-COL-UNCOMP DW-MAX-STRIPE-UNCOMP DW-MAX-STRIPE-ENC DW-MAX-CELL-BYTES
+    DW-MAX-SBBF-BYTES DW-MAX-SBBF-COL-BYTES DW-MAX-PK-BYTES DW-MAX-VERSION
+    DW-MAX-FILE-SEQ
+    DwErr DwErrCorrupt DwErrSchemaMismatch DwErrTypeError DwErrOverflow
+    DwErrMemLimit DwErrStepLimit DwErrTimeout DwErrUnsupported DwErrUnsupportedSql
+    DwErrInvalidArg DwErrValueTooLarge DwErrNotFound DwErrExists DwErrLocked
+    DwErrConflict DwErrModeMismatch DwErrLeaseExpired DwErrClockDomain
+    DwErrCdcGap DwErrPartialOverlap DwErrStaleBaseline DwErrSourceMismatch
+    DwErrIncarnationMismatch DwErrNotBootstrapped DwErrResyncExhausted
+    DwErrInvalidImport DwErrIo
+    dw-err-msg
+    DwType DwI64 DwI32 DwF64 DwF32 DwBool DwDate32 DwTsUs DwDec64
+    DwStrDict DwStrView DwBytes DwFixedF32 DwListI64
+    dw-type-eq dw-type-tag dw-type-sbbf-ok-p dw-type-fixed-bytes dw-type-name
+    DwColDef make-dwcoldef dwcoldef-p dwcoldef-name dwcoldef-type dwcoldef-nullable
+    DwSchema make-dwschema dwschema-p dwschema-name dwschema-cols dwschema-pk-cols
+    dwschema-hash dw-make-schema dw-schema-col-idx dw-schema-col-count dw-schema-eq
+    DwExecConfig make-dwexecconfig dwexecconfig-p dwexecconfig-nursery-budget
+    dwexecconfig-max-mem-bytes dwexecconfig-max-steps dwexecconfig-max-rows
+    dwexecconfig-hash-seed dwexecconfig-strict-float-det dwexecconfig-allow-cross-join
+    dwexecconfig-threads dw-default-config
+    DwVal DwValNull DwValI64 DwValI32 DwValF64 DwValF32 DwValBool DwValDec64
+    DwValStr DwValBytes
+    dw-val-null-p dw-val-cmp dw-val-eq dw-val-to-str
+    IntSum117 make-intsum117 intsum117-hi intsum117-lo intsum117-cnt
+    dw-isum-zero dw-isum-add dw-isum-merge dw-isum-finalize
+    dw-dec-valid-p dw-dec-scale-pow10 dw-dec-add dw-dec-sub dw-dec-mul
+    dw-f64-nan dw-f64-inf dw-f64-ninf dw-f64-neg-zero
+    dw-f64-nan-p dw-f64-finite-p dw-f64-neg-zero-p dw-f64-canon dw-f64-cmp-total
+    dw-f64-canon-bits dw-f32-canon-bits
+    SafeNeumaier make-safeneumaier safeneumaier-sum safeneumaier-comp
+    safeneumaier-pos-inf safeneumaier-neg-inf safeneumaier-has-nan safeneumaier-cnt
+    dw-sn-zero dw-sn-add dw-sn-merge dw-sn-finalize dw-sn-avg
+    dw-str-prefix7 dw-str-cmp dw-str-cmp-slice dw-str-starts-with
+    dw-u56-from-le8 dw-sbbf-make-table dw-sbbf-table-sha256-hex
+    dw-sbbf-hash-i64 dw-sbbf-hash-i32 dw-sbbf-hash-bool dw-sbbf-hash-f64
+    dw-sbbf-hash-f32 dw-sbbf-hash-bytes dw-sbbf-hash-val dw-sbbf-block dw-sbbf-lane
+    dw-query-hash-i64 dw-fast-hash-i64 dw-query-hash-str dw-query-hash-f64
+    dw-make-f64-vec dw-make-f64-vec-mut dw-pvec-from-list dw-pvec-to-list)
+
+  (import result :as res)
+
+  ;; Lowercase ASCII hex digit for nibble 0..15.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  (def- hex-enc-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-enc-lp s (fx+ i 1) n s2))))
+
+  (def- dw-hex-encode ((s str)) -> str (hex-enc-lp s 0 (len s) (strbuf-new (fxshl (len s) 1))))
+  (import ml.num :as mlnum)
+  (import ml.bin_codec :as binc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Normative Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fixed vectorized batch size (2,048 rows per DataChunk).
+  (def DW-VEC-LEN () -> i64 2048)
+
+  ;; Maximum rows per ALNDW1 stripe (65,536 = 32 chunks).
+  (def DW-STRIPE-ROWS () -> i64 65536)
+
+  ;; Maximum unsigned 56-bit integer (2^56 - 1).
+  (def DW-U56-MAX () -> i64 72057594037927935)
+
+  ;; Maximum unsigned 60-bit integer (2^60 - 1).
+  (def DW-U60-MAX () -> i64 1152921504606846975)
+
+  ;; Maximum signed 61-bit fixnum (2^60 - 1).
+  (def DW-I61-MAX () -> i64 1152921504606846975)
+
+  ;; Minimum signed 61-bit fixnum (-2^60).
+  (def DW-I61-MIN () -> i64 (- -1152921504606846975 1))
+
+  ;; Maximum uncompressed bytes per column in a stripe (16 MiB).
+  (def DW-MAX-COL-UNCOMP () -> i64 16777216)
+
+  ;; Maximum aggregate uncompressed bytes across all columns in a stripe (32 MiB).
+  (def DW-MAX-STRIPE-UNCOMP () -> i64 33554432)
+
+  ;; Maximum encoded ALNDW1 stripe file size (64 MiB).
+  (def DW-MAX-STRIPE-ENC () -> i64 67108864)
+
+  ;; Maximum single cell size (4 MiB).
+  (def DW-MAX-CELL-BYTES () -> i64 4194304)
+
+  ;; Maximum total SBBF bytes across a stripe (8 MiB).
+  (def DW-MAX-SBBF-BYTES () -> i64 8388608)
+
+  ;; Maximum SBBF bytes per single column (64 KiB = 2048 blocks * 32B).
+  (def DW-MAX-SBBF-COL-BYTES () -> i64 65536)
+
+  ;; Maximum canonical PK byte length in ALNDVD1 (4,096 B).
+  (def DW-MAX-PK-BYTES () -> i64 4096)
+
+  ;; Maximum snapshot version (2^56 - 1, aligned across 18-digit filename grammar & u56 wire codec).
+  (def DW-MAX-VERSION () -> i64 72057594037927935)
+
+  ;; Maximum 9-digit per-commit file sequence (10^9 - 1).
+  (def DW-MAX-FILE-SEQ () -> i64 999999999)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Typed Error Domain
+  ;; ---------------------------------------------------------------------------
+
+  ;; Complete typed error ADT for AlienDW storage, format, planner, executor, and CDC.
+  (data DwErr
+    (DwErrCorrupt (msg str))
+    (DwErrSchemaMismatch (msg str))
+    (DwErrTypeError (msg str))
+    (DwErrOverflow (msg str))
+    (DwErrMemLimit (msg str))
+    (DwErrStepLimit (msg str))
+    (DwErrTimeout (msg str))
+    (DwErrUnsupported (msg str))
+    (DwErrUnsupportedSql (msg str))
+    (DwErrInvalidArg (msg str))
+    (DwErrValueTooLarge (msg str))
+    (DwErrNotFound (msg str))
+    (DwErrExists (msg str))
+    (DwErrLocked (msg str))
+    (DwErrConflict (msg str))
+    (DwErrModeMismatch (msg str))
+    (DwErrLeaseExpired (msg str))
+    (DwErrClockDomain (msg str))
+    (DwErrCdcGap (msg str))
+    (DwErrPartialOverlap (msg str))
+    (DwErrStaleBaseline (msg str))
+    (DwErrSourceMismatch (msg str))
+    (DwErrIncarnationMismatch (msg str))
+    (DwErrNotBootstrapped (msg str))
+    (DwErrResyncExhausted (msg str))
+    (DwErrInvalidImport (msg str))
+    (DwErrIo (msg str)))
+
+  ;; Format a human-readable diagnostic message for any DwErr variant.
+  (def dw-err-msg ((e DwErr)) -> str
+    (match e
+      ((DwErrCorrupt m) (cat "corrupt: " m))
+      ((DwErrSchemaMismatch m) (cat "schema-mismatch: " m))
+      ((DwErrTypeError m) (cat "type-error: " m))
+      ((DwErrOverflow m) (cat "overflow: " m))
+      ((DwErrMemLimit m) (cat "mem-limit: " m))
+      ((DwErrStepLimit m) (cat "step-limit: " m))
+      ((DwErrTimeout m) (cat "timeout: " m))
+      ((DwErrUnsupported m) (cat "unsupported: " m))
+      ((DwErrUnsupportedSql m) (cat "unsupported-sql: " m))
+      ((DwErrInvalidArg m) (cat "invalid-arg: " m))
+      ((DwErrValueTooLarge m) (cat "value-too-large: " m))
+      ((DwErrNotFound m) (cat "not-found: " m))
+      ((DwErrExists m) (cat "exists: " m))
+      ((DwErrLocked m) (cat "locked: " m))
+      ((DwErrConflict m) (cat "conflict: " m))
+      ((DwErrModeMismatch m) (cat "mode-mismatch: " m))
+      ((DwErrLeaseExpired m) (cat "lease-expired: " m))
+      ((DwErrClockDomain m) (cat "clock-domain: " m))
+      ((DwErrCdcGap m) (cat "cdc-gap: " m))
+      ((DwErrPartialOverlap m) (cat "partial-overlap: " m))
+      ((DwErrStaleBaseline m) (cat "stale-baseline: " m))
+      ((DwErrSourceMismatch m) (cat "source-mismatch: " m))
+      ((DwErrIncarnationMismatch m) (cat "incarnation-mismatch: " m))
+      ((DwErrNotBootstrapped m) (cat "not-bootstrapped: " m))
+      ((DwErrResyncExhausted m) (cat "resync-exhausted: " m))
+      ((DwErrInvalidImport m) (cat "invalid-import: " m))
+      ((DwErrIo m) (cat "io: " m))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Column Types, Schema & Execution Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Columnar logical and physical type ADT.
+  (data DwType
+    (DwI64)
+    (DwI32)
+    (DwF64)
+    (DwF32)
+    (DwBool)
+    (DwDate32)
+    (DwTsUs)
+    (DwDec64 (scale i64))
+    (DwStrDict)
+    (DwStrView)
+    (DwBytes)
+    (DwFixedF32 (dim i64))
+    (DwListI64))
+
+  ;; Return stable numeric wire tag (0..12) for a DwType.
+  (def dw-type-tag ((ty DwType)) -> i64
+    (match ty
+      (DwI64 0)
+      (DwI32 1)
+      (DwF64 2)
+      (DwF32 3)
+      (DwBool 4)
+      (DwDate32 5)
+      (DwTsUs 6)
+      ((DwDec64 _) 7)
+      (DwStrDict 8)
+      (DwStrView 9)
+      (DwBytes 10)
+      ((DwFixedF32 _) 11)
+      (DwListI64 12)))
+
+  ;; Structural equality on DwType values.
+  (def dw-type-eq ((a DwType) (b DwType)) -> bool
+    (match a
+      (DwI64 (match b (DwI64 t) (_ nil)))
+      (DwI32 (match b (DwI32 t) (_ nil)))
+      (DwF64 (match b (DwF64 t) (_ nil)))
+      (DwF32 (match b (DwF32 t) (_ nil)))
+      (DwBool (match b (DwBool t) (_ nil)))
+      (DwDate32 (match b (DwDate32 t) (_ nil)))
+      (DwTsUs (match b (DwTsUs t) (_ nil)))
+      ((DwDec64 s1) (match b ((DwDec64 s2) (fx= s1 s2)) (_ nil)))
+      (DwStrDict (match b (DwStrDict t) (_ nil)))
+      (DwStrView (match b (DwStrView t) (_ nil)))
+      (DwBytes (match b (DwBytes t) (_ nil)))
+      ((DwFixedF32 d1) (match b ((DwFixedF32 d2) (fx= d1 d2)) (_ nil)))
+      (DwListI64 (match b (DwListI64 t) (_ nil)))))
+
+  ;; True iff ty is a scalar type eligible for persisted ALNDW1 SBBF indexing.
+  (def dw-type-sbbf-ok-p ((ty DwType)) -> bool
+    (match ty
+      ((DwFixedF32 _) nil)
+      (DwListI64 nil)
+      (_ t)))
+
+  ;; Fixed uncompressed byte width per element, or 0 for variable-length types.
+  (def dw-type-fixed-bytes ((ty DwType)) -> i64
+    (match ty
+      (DwI64 8)
+      (DwI32 4)
+      (DwF64 8)
+      (DwF32 4)
+      (DwBool 1)
+      (DwDate32 4)
+      (DwTsUs 8)
+      ((DwDec64 _) 8)
+      ((DwFixedF32 d) (fx* d 4))
+      (_ 0)))
+
+  ;; Canonical human-readable name for a DwType.
+  (def dw-type-name ((ty DwType)) -> str
+    (match ty
+      (DwI64 "i64")
+      (DwI32 "i32")
+      (DwF64 "f64")
+      (DwF32 "f32")
+      (DwBool "bool")
+      (DwDate32 "date32")
+      (DwTsUs "ts_us")
+      ((DwDec64 s) (cat "dec64(" (str s) ")"))
+      (DwStrDict "str_dict")
+      (DwStrView "str_view")
+      (DwBytes "bytes")
+      ((DwFixedF32 d) (cat "fixed_f32(" (str d) ")"))
+      (DwListI64 "list_i64")))
+
+  ;; Single column specification inside a DwSchema.
+  (struct DwColDef
+    (name str)
+    (type DwType)
+    (nullable bool))
+
+  ;; Canonical immutable table schema with precomputed u60 schema_hash.
+  (struct DwSchema
+    (name str)
+    (cols (pvec DwColDef))
+    (pk-cols (pvec i64))
+    (hash i64))
+
+  ;; Execution resource, determinism, and nursery-budget configuration.
+  (struct DwExecConfig
+    (nursery-budget i64)
+    (max-mem-bytes i64)
+    (max-steps i64)
+    (max-rows i64)
+    (hash-seed i64)
+    (strict-float-det bool)
+    (allow-cross-join bool)
+    (threads i64))
+
+  ;; Construct default execution configuration (2 MiB nursery budget, 256 MiB query cap, 1 thread).
+  (def dw-default-config () -> DwExecConfig
+    (make-dwexecconfig 2097152 268435456 50000000 10000000 305419896 t nil 1))
+
+  ;; Convert a list into a persistent vector (pure, zero !dyn).
+  (def- pvec-from-list-loop ((xs (list a)) (acc (pvec a))) -> (pvec a)
+    (if (null xs)
+      acc
+      (pvec-from-list-loop (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Build a persistent vector containing all elements of list xs in order.
+  (def dw-pvec-from-list ((xs (list a))) -> (pvec a)
+    (pvec-from-list-loop xs (pvec-empty)))
+
+  ;; Collect elements of persistent vector pv[i..0] into an ordered list.
+  (def- pvec-to-list-loop ((pv (pvec a)) (i i64) (acc (list a))) -> (list a)
+    (if (fx< i 0)
+      acc
+      (pvec-to-list-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Convert a persistent vector into a proper list preserving element order.
+  (def dw-pvec-to-list ((pv (pvec a))) -> (list a)
+    (pvec-to-list-loop pv (fx- (pvec-len pv) 1) nil))
+
+  ;; Build a list of n copies of f64 fill.
+  (def- f64-fill-list ((n i64) (fill f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0)
+      acc
+      (f64-fill-list (fx- n 1) fill (cons fill acc))))
+
+  ;; Allocate an n-element f64-vec initialized to fill (M1a pure helper): one native `f64-vec-make` fill (no
+  ;; n-cell list), with the list path kept only for n beyond the builtin lane cap; n <= 0 yields an empty vector.
+  (def dw-make-f64-vec ((n i64) (fill f64)) -> f64-vec
+    (cond
+      ((fx<= n 0) (f64-vec-make 0 fill))
+      ((fx<= n 33554432) (f64-vec-make n fill))
+      (t (f64-vec-from-list (f64-fill-list n fill nil)))))
+
+  ;; Allocate an affine unique n-element !f64-vec initialized to fill (M1a pure helper, same fill rules).
+  (def dw-make-f64-vec-mut ((n i64) (fill f64)) -> !f64-vec
+    (cond
+      ((fx<= n 0) (f64-vec-make 0 fill))
+      ((fx<= n 33554432) (f64-vec-make n fill))
+      (t (f64-vec-from-list (f64-fill-list n fill nil)))))
+
+  ;; Serialize one column definition for canonical schema hashing.
+  (def- encode-col-for-hash ((c DwColDef)) -> str
+    (let* ((nm (dwcoldef-name c))
+           (ty (dwcoldef-type c))
+           (extra (match ty
+                    ((DwDec64 s) s)
+                    ((DwFixedF32 d) d)
+                    (_ 0)))
+           (nf (if (dwcoldef-nullable c) 1 0)))
+      (bytes-concat
+        (list (bytes-u32 (len nm)) nm (bytes-byte (dw-type-tag ty))
+              (bytes-u32 extra) (bytes-byte nf)))))
+
+  ;; Serialize all columns [i..n) into a canonical byte-chunk list.
+  (def- encode-cols-hash-loop ((cols (pvec DwColDef)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (encode-cols-hash-loop cols (fx+ i 1) n (cons (encode-col-for-hash (pvec-ref cols i)) acc))))
+
+  ;; Serialize pk column indices [i..n) into a canonical byte-chunk list.
+  (def- encode-pks-hash-loop ((pks (pvec i64)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (encode-pks-hash-loop pks (fx+ i 1) n (cons (bytes-u32 (pvec-ref pks i)) acc))))
+
+  ;; Read an unsigned 56-bit integer from 7 LE bytes at offset off in s.
+  (def dw-u56-from-le8 ((s str) (off i64)) -> i64
+    (let* ((lo (bytes-u32-at s off))
+           (hi24 (fxor (byte s (fx+ off 4))
+                       (fxor (fxshl (byte s (fx+ off 5)) 8)
+                             (fxshl (byte s (fx+ off 6)) 16)))))
+      (fxor lo (fxshl hi24 32))))
+
+  ;; Read low 60 bits from 8 LE bytes at offset off in s (u60 fixnum).
+  (def- u60-from-le8 ((s str) (off i64)) -> i64
+    (let* ((lo (bytes-u32-at s off))
+           (hi28 (fxand (bytes-u32-at s (fx+ off 4)) 268435455)))
+      (fxor lo (fxshl hi28 32))))
+
+  ;; Compute canonical u60 SHA-256 schema hash over table name, columns, and PK columns.
+  (def- compute-schema-hash ((name str) (cols (pvec DwColDef)) (pks (pvec i64))) -> i64
+    (let* ((payload (bytes-concat
+                      (cons (cat "ALNDW-SCHEMA-V1" (bytes-byte 0))
+                            (cons (bytes-u32 (len name))
+                                  (cons name
+                                        (cons (bytes-u32 (pvec-len cols))
+                                              (append (encode-cols-hash-loop cols 0 (pvec-len cols) nil)
+                                                      (cons (bytes-u32 (pvec-len pks))
+                                                            (encode-pks-hash-loop pks 0 (pvec-len pks) nil)))))))))
+           (digest (sha256 payload)))
+      (u60-from-le8 digest 0)))
+
+  ;; Validate all column definitions (unique non-empty names, valid Dec64 scale 0..9, FixedF32 dim > 0).
+  (def- validate-cols-loop ((cols (pvec DwColDef)) (i i64) (n i64) (seen (map str bool))) -> (res/Result bool DwErr)
+    (if (fx>= i n)
+      (res/Ok t)
+      (let* ((c (pvec-ref cols i))
+             (nm (dwcoldef-name c))
+             (ty (dwcoldef-type c)))
+        (cond
+          ((or (fx= (len nm) 0) (fx> (len nm) 128))
+           (res/Err (DwErrInvalidArg "column name length must be in 1..128")))
+          ((map-has seen nm) (res/Err (DwErrInvalidArg (cat "duplicate column: " nm))))
+          ((match ty ((DwDec64 sc) (or (fx< sc 0) (fx> sc 9))) (_ nil))
+           (res/Err (DwErrInvalidArg (cat "Dec64 scale outside 0..9: " nm))))
+          ((match ty ((DwFixedF32 d) (or (fx<= d 0) (fx> d 16384))) (_ nil))
+           (res/Err (DwErrInvalidArg (cat "DwFixedF32 dim outside 1..16384: " nm))))
+          (t (validate-cols-loop cols (fx+ i 1) n (map-put seen nm t)))))))
+
+  ;; Validate PK column indices are in [0..ncols), distinct, NotNull, and scalar PK-eligible!
+  (def- validate-pks-loop ((cols (pvec DwColDef)) (pks (pvec i64)) (i i64) (n i64) (ncols i64) (seen (map i64 bool)))
+                          -> (res/Result bool DwErr)
+    (if (fx>= i n)
+      (res/Ok t)
+      (let ((idx (pvec-ref pks i)))
+        (cond
+          ((or (fx< idx 0) (fx>= idx ncols)) (res/Err (DwErrInvalidArg "PK column index out of bounds")))
+          ((map-has seen idx) (res/Err (DwErrInvalidArg "duplicate PK column index")))
+          ((dwcoldef-nullable (pvec-ref cols idx))
+           (res/Err (DwErrInvalidArg "PK column must be NotNull")))
+          ((not (dw-type-sbbf-ok-p (dwcoldef-type (pvec-ref cols idx))))
+           (res/Err (DwErrInvalidArg "composite ML column type forbidden in PK")))
+          (t (validate-pks-loop cols pks (fx+ i 1) n ncols (map-put seen idx t)))))))
+
+  ;; Construct and validate a DwSchema with canonical u60 schema_hash.
+  (def dw-make-schema ((name str) (cols (pvec DwColDef)) (pk-cols (pvec i64))) -> (res/Result DwSchema DwErr)
+    (let ((ncols (pvec-len cols)))
+      (cond
+        ((or (fx<= (len name) 0) (fx> (len name) 128))
+         (res/Err (DwErrInvalidArg "table schema name length must be in 1..128")))
+        ((or (fx<= ncols 0) (fx> ncols 1024))
+         (res/Err (DwErrInvalidArg "column count must be in 1..1024")))
+        (t
+         (match (validate-cols-loop cols 0 ncols (make-map))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (validate-pks-loop cols pk-cols 0 (pvec-len pk-cols) ncols (make-map))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (res/Ok (make-dwschema name cols pk-cols (compute-schema-hash name cols pk-cols)))))))))))
+
+  ;; Find 0-based column index by name in schema, or -1 if absent.
+  (def- find-col-loop ((cols (pvec DwColDef)) (nm str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((equal (dwcoldef-name (pvec-ref cols i)) nm) i)
+      (t (find-col-loop cols nm (fx+ i 1) n))))
+
+  ;; Return 0-based column index matching name in schema, or -1 if not found.
+  (def dw-schema-col-idx ((sc DwSchema) (nm str)) -> i64
+    (let ((cols (dwschema-cols sc)))
+      (find-col-loop cols nm 0 (pvec-len cols))))
+
+  ;; Return number of columns in schema sc.
+  (def dw-schema-col-count ((sc DwSchema)) -> i64
+    (pvec-len (dwschema-cols sc)))
+
+  ;; Compare two column vectors for exact structural equality.
+  (def- cols-eq-loop ((a (pvec DwColDef)) (b (pvec DwColDef)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ca (pvec-ref a i))
+            (cb (pvec-ref b i)))
+        (if (and (equal (dwcoldef-name ca) (dwcoldef-name cb))
+                 (dw-type-eq (dwcoldef-type ca) (dwcoldef-type cb))
+                 (eq (dwcoldef-nullable ca) (dwcoldef-nullable cb)))
+          (cols-eq-loop a b (fx+ i 1) n)
+          nil))))
+
+  ;; Compare two PK index vectors for exact structural equality.
+  (def- pks-eq-loop ((a (pvec i64)) (b (pvec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (pvec-ref a i) (pvec-ref b i))) nil)
+      (t (pks-eq-loop a b (fx+ i 1) n))))
+
+  ;; Exact canonical equality check on two DwSchema descriptors (including ordered PK indices).
+  (def dw-schema-eq ((a DwSchema) (b DwSchema)) -> bool
+    (let ((pa (dwschema-pk-cols a))
+          (pb (dwschema-pk-cols b)))
+      (and (fx= (dwschema-hash a) (dwschema-hash b))
+           (equal (dwschema-name a) (dwschema-name b))
+           (fx= (dw-schema-col-count a) (dw-schema-col-count b))
+           (fx= (pvec-len pa) (pvec-len pb))
+           (cols-eq-loop (dwschema-cols a) (dwschema-cols b) 0 (dw-schema-col-count a))
+           (pks-eq-loop pa pb 0 (pvec-len pa)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Exact 117-Bit Split Integer SUM Accumulator (Fixnum-Safe)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact 117-bit signed sum hi * 2^56 + lo with lo in [0, 2^56 - 1] and non-null count.
+  (struct IntSum117
+    (hi i64)
+    (lo i64)
+    (cnt i64))
+
+  ;; Construct an empty IntSum117 accumulator.
+  (def dw-isum-zero () -> IntSum117
+    (make-intsum117 0 0 0))
+
+  ;; Add one fixnum value x in [-2^60, 2^60 - 1] to IntSum117 without wrapping fx+.
+  (def dw-isum-add ((acc IntSum117) (x i64)) -> IntSum117
+    (let* ((mask56 72057594037927935)
+           (xlo (fxand x mask56))
+           (xhi (fxshr x 56))
+           (raw-lo (fx+ (intsum117-lo acc) xlo))
+           (carry (fxshr raw-lo 56))
+           (new-lo (fxand raw-lo mask56))
+           (new-hi (fx+ (fx+ (intsum117-hi acc) xhi) carry)))
+      (make-intsum117 new-hi new-lo (fx+ (intsum117-cnt acc) 1))))
+
+  ;; Associatively merge two IntSum117 accumulators.
+  (def dw-isum-merge ((a IntSum117) (b IntSum117)) -> IntSum117
+    (let* ((mask56 72057594037927935)
+           (raw-lo (fx+ (intsum117-lo a) (intsum117-lo b)))
+           (carry (fxshr raw-lo 56))
+           (new-lo (fxand raw-lo mask56))
+           (new-hi (fx+ (fx+ (intsum117-hi a) (intsum117-hi b)) carry)))
+      (make-intsum117 new-hi new-lo (fx+ (intsum117-cnt a) (intsum117-cnt b)))))
+
+  ;; Finalize IntSum117 to exact arbitrary-precision int (or nil if cnt == 0).
+  (def dw-isum-finalize ((acc IntSum117)) -> (? int)
+    (if (fx= (intsum117-cnt acc) 0)
+      nil
+      (+ (* (intsum117-hi acc) 72057594037927936) (intsum117-lo acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Symmetric 3-Limb 21-Bit Fixed-Point DwDec64(scale) Arithmetic
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff v lies inside symmetric fixnum Dec64 domain [-(2^60 - 1), 2^60 - 1].
+  (def dw-dec-valid-p ((v i64)) -> bool
+    (and (>= v -1152921504606846975) (<= v 1152921504606846975)))
+
+  ;; Return 10^scale for scale in 0..9, or -1 if invalid.
+  (def dw-dec-scale-pow10 ((scale i64)) -> i64
+    (cond
+      ((fx= scale 0) 1)
+      ((fx= scale 1) 10)
+      ((fx= scale 2) 100)
+      ((fx= scale 3) 1000)
+      ((fx= scale 4) 10000)
+      ((fx= scale 5) 100000)
+      ((fx= scale 6) 1000000)
+      ((fx= scale 7) 10000000)
+      ((fx= scale 8) 100000000)
+      ((fx= scale 9) 1000000000)
+      (t -1)))
+
+  ;; Checked symmetric Dec64 addition via widened exact arithmetic.
+  (def dw-dec-add ((a i64) (b i64)) -> (res/Result i64 DwErr)
+    (if (or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
+      (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain"))
+      (let ((s (+ a b)))
+        (if (or (< s -1152921504606846975) (> s 1152921504606846975))
+          (res/Err (DwErrOverflow "Dec64 addition overflow"))
+          (res/Ok (if (fixnump s) s 0))))))
+
+  ;; Checked symmetric Dec64 subtraction via widened exact arithmetic.
+  (def dw-dec-sub ((a i64) (b i64)) -> (res/Result i64 DwErr)
+    (if (or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
+      (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain"))
+      (let ((d (- a b)))
+        (if (or (< d -1152921504606846975) (> d 1152921504606846975))
+          (res/Err (DwErrOverflow "Dec64 subtraction overflow"))
+          (res/Ok (if (fixnump d) d 0))))))
+
+  ;; Propagate +1 round-half-even carry through 6 base-2^21 quotient limbs.
+  (def- dec-add1-limbs ((q !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i 6)
+      q
+      (let ((v (fx+ (i64-vec-ref q i) 1)))
+        (if (fx>= v 2097152)
+          (dec-add1-limbs (i64-vec-set q i 0) (fx+ i 1))
+          (i64-vec-set q i v)))))
+
+  ;; Schoolbook long division of 6 base-2^21 limbs (high to low) by d (< 2^30).
+  (def- dec-div6-loop ((p i64-vec) (q !i64-vec) (i i64) (rem i64) (d i64)) -> (pair i64-vec i64)
+    (if (fx< i 0)
+      (cons q rem)
+      (let* ((cur (fx+ (fxshl rem 21) (i64-vec-ref p i)))
+             (qi (fx/ cur d))
+             (ri (fxmod cur d)))
+        (dec-div6-loop p (i64-vec-set q i qi) (fx- i 1) ri d))))
+
+  ;; Checked 3-limb 21-bit sign-magnitude DwDec64 multiply with exact round-half-even rescaling.
+  (def dw-dec-mul ((a i64) (b i64) (scale i64)) -> (res/Result i64 DwErr)
+    (let ((d (dw-dec-scale-pow10 scale)))
+      (cond
+        ((fx< d 0) (res/Err (DwErrInvalidArg "Dec64 scale outside 0..9")))
+        ((or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
+         (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain")))
+        ((or (fx= a 0) (fx= b 0)) (res/Ok 0))
+        (t
+         (let* ((neg (not (eq (fx< a 0) (fx< b 0))))
+                (ua (if (fx< a 0) (fx- 0 a) a))
+                (ub (if (fx< b 0) (fx- 0 b) b))
+                (m21 2097151)
+                (a0 (fxand ua m21))
+                (a1 (fxand (fxshr ua 21) m21))
+                (a2 (fxshr ua 42))
+                (b0 (fxand ub m21))
+                (b1 (fxand (fxshr ub 21) m21))
+                (b2 (fxshr ub 42))
+                (c0 (fx* a0 b0))
+                (l0 (fxand c0 m21))
+                (c1 (fx+ (fxshr c0 21) (fx+ (fx* a0 b1) (fx* a1 b0))))
+                (l1 (fxand c1 m21))
+                (c2 (fx+ (fxshr c1 21) (fx+ (fx* a0 b2) (fx+ (fx* a1 b1) (fx* a2 b0)))))
+                (l2 (fxand c2 m21))
+                (c3 (fx+ (fxshr c2 21) (fx+ (fx* a1 b2) (fx* a2 b1))))
+                (l3 (fxand c3 m21))
+                (c4 (fx+ (fxshr c3 21) (fx* a2 b2)))
+                (l4 (fxand c4 m21))
+                (l5 (fxshr c4 21))
+                ((p0 !i64-vec) (i64-vec-make 6 0))
+                ((p1 !i64-vec) (i64-vec-set p0 0 l0))
+                ((p2 !i64-vec) (i64-vec-set p1 1 l1))
+                ((p3 !i64-vec) (i64-vec-set p2 2 l2))
+                ((p4 !i64-vec) (i64-vec-set p3 3 l3))
+                ((p5 !i64-vec) (i64-vec-set p4 4 l4))
+                (pv (i64-vec-set p5 5 l5))
+                (qr (dec-div6-loop pv (i64-vec-make 6 0) 5 0 d))
+                (qv0 (car qr))
+                (rem (cdr qr))
+                (r2 (fxshl rem 1))
+                (round-up (or (fx> r2 d) (and (fx= r2 d) (fx= (fxand (i64-vec-ref qv0 0) 1) 1))))
+                (qv (if round-up
+                      (let* (((qc !i64-vec) (i64-vec-make 6 0))
+                             ((qc1 !i64-vec) (i64-vec-set qc 0 (i64-vec-ref qv0 0)))
+                             ((qc2 !i64-vec) (i64-vec-set qc1 1 (i64-vec-ref qv0 1)))
+                             ((qc3 !i64-vec) (i64-vec-set qc2 2 (i64-vec-ref qv0 2)))
+                             ((qc4 !i64-vec) (i64-vec-set qc3 3 (i64-vec-ref qv0 3)))
+                             ((qc5 !i64-vec) (i64-vec-set qc4 4 (i64-vec-ref qv0 4)))
+                             ((qc6 !i64-vec) (i64-vec-set qc5 5 (i64-vec-ref qv0 5))))
+                        (dec-add1-limbs qc6 0))
+                      qv0))
+                (q2 (i64-vec-ref qv 2)))
+           (if (or (not (fx= (i64-vec-ref qv 5) 0))
+                   (not (fx= (i64-vec-ref qv 4) 0))
+                   (not (fx= (i64-vec-ref qv 3) 0))
+                   (fx>= q2 262144))
+             (res/Err (DwErrOverflow "Dec64 multiply overflow"))
+             (let ((mag (fxor (i64-vec-ref qv 0)
+                              (fxor (fxshl (i64-vec-ref qv 1) 21)
+                                    (fxshl q2 42)))))
+               (res/Ok (if neg (fx- 0 mag) mag)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Canonical Floating-Point Total Order & SafeNeumaier Summation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Quiet canonical NaN constant.
+  (def dw-f64-nan () -> f64 (mlnum/f64-nan))
+
+  ;; Positive infinity constant.
+  (def dw-f64-inf () -> f64 (mlnum/f64-inf))
+
+  ;; Negative infinity constant.
+  (def dw-f64-ninf () -> f64 (mlnum/f64-ninf))
+
+  ;; Negative zero constant.
+  (def dw-f64-neg-zero () -> f64 (mlnum/f64-neg-zero))
+
+  ;; True iff x is NaN.
+  (def dw-f64-nan-p ((x f64)) -> bool (not (f64= x x)))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  (def dw-f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; True iff x is IEEE negative zero (-0.0).
+  (def dw-f64-neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+  ;; Canonicalize -0.0 -> +0.0 and any NaN -> canonical qNaN.
+  (def dw-f64-canon ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) (mlnum/f64-nan))
+      ((f64= x 0.0) 0.0)
+      (t x)))
+
+  ;; DuckDB/PG canonical total order: -Inf < finite (-0.0 == +0.0) < +Inf < NaN (NaN == NaN).
+  (def dw-f64-cmp-total ((a f64) (b f64)) -> i64
+    (let ((na (not (f64= a a)))
+          (nb (not (f64= b b))))
+      (cond
+        ((and na nb) 0)
+        (na 1)
+        (nb -1)
+        ((f64< a b) -1)
+        ((f64> a b) 1)
+        (t 0))))
+
+  ;; Canonical 64-bit IEEE bits of f64 as (lo32 . hi32): -0.0 -> +0.0, NaN -> 0x7FF8000000000000.
+  (def dw-f64-canon-bits ((x f64)) -> (pair i64 i64)
+    (cond
+      ((not (f64= x x)) (cons 0 2146959360))
+      ((f64= x 0.0) (cons 0 0))
+      (t (binc/f64-to-bits x))))
+
+  ;; Canonical 32-bit IEEE bits of f32: -0.0f -> 0x00000000, NaN -> 0x7FC00000.
+  (def dw-f32-canon-bits ((x f64)) -> i64
+    (cond
+      ((not (f64= x x)) 2143289344)
+      ((f64= x 0.0) 0)
+      (t (let ((b (binc/f32-to-bits x)))
+           (if (fx= b 2147483648) 0 b)))))
+
+  ;; Inf/NaN-safe compensated float sum accumulator (Section 3.2).
+  (struct SafeNeumaier
+    (sum f64)
+    (comp f64)
+    (pos-inf i64)
+    (neg-inf i64)
+    (has-nan bool)
+    (cnt i64))
+
+  ;; Construct an empty SafeNeumaier accumulator.
+  (def dw-sn-zero () -> SafeNeumaier
+    (make-safeneumaier 0.0 0.0 0 0 nil 0))
+
+  ;; Perform one finite Neumaier step adding finite x to (sum, comp), absorbing overflow into inf counts.
+  (def- sn-add-finite ((sum f64) (comp f64) (pi i64) (ni i64) (hn bool) (cnt i64) (x f64)) -> SafeNeumaier
+    (let ((t-val (f64+ sum x)))
+      (if (not (dw-f64-finite-p t-val))
+        (if (f64> t-val 0.0)
+          (make-safeneumaier 0.0 0.0 (fx+ pi 1) ni hn cnt)
+          (make-safeneumaier 0.0 0.0 pi (fx+ ni 1) hn cnt))
+        (let* ((as (if (f64< sum 0.0) (f64- 0.0 sum) sum))
+               (ax (if (f64< x 0.0) (f64- 0.0 x) x))
+               (dc (if (not (f64< as ax))
+                     (f64+ (f64- sum t-val) x)
+                     (f64+ (f64- x t-val) sum)))
+               (nc (f64+ comp dc)))
+          (if (not (dw-f64-finite-p nc))
+            (make-safeneumaier t-val 0.0 pi ni hn cnt)
+            (make-safeneumaier t-val nc pi ni hn cnt))))))
+
+  ;; Add one IEEE f64 observation x to SafeNeumaier accumulator acc.
+  (def dw-sn-add ((acc SafeNeumaier) (x f64)) -> SafeNeumaier
+    (let ((nc (fx+ (safeneumaier-cnt acc) 1)))
+      (cond
+        ((not (f64= x x))
+         (make-safeneumaier (safeneumaier-sum acc) (safeneumaier-comp acc)
+                            (safeneumaier-pos-inf acc) (safeneumaier-neg-inf acc) t nc))
+        ((not (dw-f64-finite-p x))
+         (if (f64> x 0.0)
+           (make-safeneumaier (safeneumaier-sum acc) (safeneumaier-comp acc)
+                              (fx+ (safeneumaier-pos-inf acc) 1) (safeneumaier-neg-inf acc)
+                              (safeneumaier-has-nan acc) nc)
+           (make-safeneumaier (safeneumaier-sum acc) (safeneumaier-comp acc)
+                              (safeneumaier-pos-inf acc) (fx+ (safeneumaier-neg-inf acc) 1)
+                              (safeneumaier-has-nan acc) nc)))
+        (t
+         (sn-add-finite (safeneumaier-sum acc) (safeneumaier-comp acc)
+                        (safeneumaier-pos-inf acc) (safeneumaier-neg-inf acc)
+                        (safeneumaier-has-nan acc) nc x)))))
+
+  ;; Deterministic left-to-right SafeNeumaier merge operator (Section 3.2).
+  (def dw-sn-merge ((a SafeNeumaier) (b SafeNeumaier)) -> SafeNeumaier
+    (let* ((pi (fx+ (safeneumaier-pos-inf a) (safeneumaier-pos-inf b)))
+           (ni (fx+ (safeneumaier-neg-inf a) (safeneumaier-neg-inf b)))
+           (hn (or (safeneumaier-has-nan a) (safeneumaier-has-nan b)))
+           (cnt (fx+ (safeneumaier-cnt a) (safeneumaier-cnt b)))
+           (m1 (sn-add-finite (safeneumaier-sum a) (safeneumaier-comp a) pi ni hn cnt (safeneumaier-sum b))))
+      (sn-add-finite (safeneumaier-sum m1) (safeneumaier-comp m1)
+                     (safeneumaier-pos-inf m1) (safeneumaier-neg-inf m1)
+                     (safeneumaier-has-nan m1) cnt (safeneumaier-comp b))))
+
+  ;; Finalize SafeNeumaier SUM into canonical f64 (or nil if count == 0).
+  (def dw-sn-finalize ((acc SafeNeumaier)) -> (? f64)
+    (cond
+      ((fx= (safeneumaier-cnt acc) 0) nil)
+      ((or (safeneumaier-has-nan acc)
+           (and (fx> (safeneumaier-pos-inf acc) 0) (fx> (safeneumaier-neg-inf acc) 0)))
+       (mlnum/f64-nan))
+      ((fx> (safeneumaier-pos-inf acc) 0) (mlnum/f64-inf))
+      ((fx> (safeneumaier-neg-inf acc) 0) (mlnum/f64-ninf))
+      (t (dw-f64-canon (f64+ (safeneumaier-sum acc) (safeneumaier-comp acc))))))
+
+  ;; Finalize SafeNeumaier AVG into canonical f64 (or nil if count == 0).
+  (def dw-sn-avg ((acc SafeNeumaier)) -> (? f64)
+    (let ((s (dw-sn-finalize acc)))
+      (if (null s)
+        nil
+        (dw-f64-canon (f64/ s (f64 (safeneumaier-cnt acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Strings: 7-Byte BE u56 Prefix & Unsigned-Byte Comparison
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute 7-byte big-endian unsigned u56 prefix of s[off..off+slen) (0-padded).
+  (def- prefix7-loop ((s str) (off i64) (slen i64) (k i64) (acc i64)) -> i64
+    (if (fx>= k 7)
+      acc
+      (let ((b (if (fx< k slen) (byte s (fx+ off k)) 0)))
+        (prefix7-loop s off slen (fx+ k 1) (fxor (fxshl acc 8) b)))))
+
+  ;; Compute 7-byte big-endian unsigned prefix in [0, 2^56 - 1] for string s.
+  (def dw-str-prefix7 ((s str)) -> i64
+    (prefix7-loop s 0 (len s) 0 0))
+
+  ;; Unsigned bytewise lexicographic compare of a[ao..ao+al) vs b[bo..bo+bl).
+  (def- str-cmp-loop ((a str) (ao i64) (al i64) (b str) (bo i64) (bl i64) (i i64) (m i64)) -> i64
+    (if (fx>= i m)
+      (cond ((fx< al bl) -1) ((fx> al bl) 1) (t 0))
+      (let ((ba (byte a (fx+ ao i)))
+            (bb (byte b (fx+ bo i))))
+        (cond
+          ((fx< ba bb) -1)
+          ((fx> ba bb) 1)
+          (t (str-cmp-loop a ao al b bo bl (fx+ i 1) m))))))
+
+  ;; Compare string slice a[ao..ao+al) against b[bo..bo+bl) in unsigned byte order.
+  (def dw-str-cmp-slice ((a str) (ao i64) (al i64) (b str) (bo i64) (bl i64)) -> i64
+    (str-cmp-loop a ao al b bo bl 0 (if (fx< al bl) al bl)))
+
+  ;; Exact unsigned-byte lexicographic comparison of strings a and b (-1, 0, +1).
+  (def dw-str-cmp ((a str) (b str)) -> i64
+    (dw-str-cmp-slice a 0 (len a) b 0 (len b)))
+
+  ;; Return t iff string s starts with literal byte prefix pfx.
+  (def dw-str-starts-with ((s str) (pfx str)) -> bool
+    (let ((pl (len pfx)))
+      (and (fx<= pl (len s)) (string-eq-at s 0 pfx))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Scalar DwVal Comparison & Formatting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tagged scalar value used by reference oracle, SQL literals, and differential tests.
+  (data DwVal
+    (DwValNull)
+    (DwValI64 (v i64))
+    (DwValI32 (v i64))
+    (DwValF64 (v f64))
+    (DwValF32 (v f64))
+    (DwValBool (v bool))
+    (DwValDec64 (v i64) (scale i64))
+    (DwValStr (v str))
+    (DwValBytes (v str)))
+
+  ;; True iff v is DwValNull.
+  (def dw-val-null-p ((v DwVal)) -> bool
+    (match v (DwValNull t) (_ nil)))
+
+  ;; Numeric tag for cross-variant ordering of DwVal.
+  (def- dw-val-tag ((v DwVal)) -> i64
+    (match v
+      (DwValNull 0)
+      ((DwValBool _) 1)
+      ((DwValI32 _) 2)
+      ((DwValI64 _) 3)
+      ((DwValDec64 _ _) 4)
+      ((DwValF32 _) 5)
+      ((DwValF64 _) 6)
+      ((DwValStr _) 7)
+      ((DwValBytes _) 8)))
+
+  ;; Numeric family of a DwVal: 0 not numeric, 1 integer, 2 Dec64, 3 float.
+  (def- dw-val-num-kind ((v DwVal)) -> i64
+    (match v ((DwValI32 _) 1) ((DwValI64 _) 1) ((DwValDec64 _ _) 2) ((DwValF32 _) 3) ((DwValF64 _) 3) (_ 0)))
+
+  ;; Scale of an integer (0) or Dec64 DwVal.
+  (def- dw-val-scale ((v DwVal)) -> i64 (match v ((DwValDec64 _ sc) sc) (_ 0)))
+
+  ;; Exact unscaled value of an integer or Dec64 DwVal at scale `to` (at least its own scale; may be a BigInt).
+  (def- dw-val-unscaled ((v DwVal) (to i64)) -> int
+    (match v
+      ((DwValI32 x) (if (fx= to 0) x (* x (dw-dec-scale-pow10 to))))
+      ((DwValI64 x) (if (fx= to 0) x (* x (dw-dec-scale-pow10 to))))
+      ((DwValDec64 x sc) (if (fx= to sc) x (* x (dw-dec-scale-pow10 (fx- to sc)))))
+      (_ 0)))
+
+  ;; DOUBLE cast of a numeric DwVal, the same conversion the vectorized f64 filters apply to integer literals.
+  (def- dw-val-num-f64 ((v DwVal)) -> f64
+    (match v
+      ((DwValF64 x) x)
+      ((DwValF32 x) x)
+      ((DwValI32 x) (f64 x))
+      ((DwValI64 x) (f64 x))
+      ((DwValDec64 x sc) (f64/ (f64 x) (f64 (dw-dec-scale-pow10 sc))))
+      (_ 0.0)))
+
+  ;; Orders two non-NULL numeric DwVals of different variants by value: exactly across integer and Dec64 scales,
+  ;; through a DOUBLE cast when either side is a float (canonical total order), so 1 = 1.0 and 0.5 < 1.
+  (def- dw-num-cmp ((a DwVal) (b DwVal)) -> i64
+    (if (or (fx= (dw-val-num-kind a) 3) (fx= (dw-val-num-kind b) 3))
+      (dw-f64-cmp-total (dw-val-num-f64 a) (dw-val-num-f64 b))
+      (let* ((sa (dw-val-scale a)) (sb (dw-val-scale b)) (to (if (fx< sa sb) sb sa))
+             (x (dw-val-unscaled a to)) (y (dw-val-unscaled b to)))
+        (cond ((< x y) -1) ((> x y) 1) (t 0)))))
+
+  ;; Cross-variant fallback of dw-val-cmp for a numeric a: numeric b compares by value, anything else by tag.
+  (def- dw-cmp-mixed ((a DwVal) (b DwVal)) -> i64
+    (if (fx> (dw-val-num-kind b) 0) (dw-num-cmp a b) (fx- (dw-val-tag a) (dw-val-tag b))))
+
+  ;; Total comparison on DwVal (NULL sorts last, floats use DuckDB/PG total order, mixed numeric variants by value).
+  (def dw-val-cmp ((a DwVal) (b DwVal)) -> i64
+    (match a
+      (DwValNull (match b (DwValNull 0) (_ 1)))
+      ((DwValBool x)
+       (match b
+         (DwValNull -1)
+         ((DwValBool y) (cond ((eq x y) 0) (x 1) (t -1)))
+         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+      ((DwValI32 x)
+       (match b
+         (DwValNull -1)
+         ((DwValI32 y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+         ((DwValI64 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
+         (_ (dw-cmp-mixed a b))))
+      ((DwValI64 x)
+       (match b
+         (DwValNull -1)
+         ((DwValI64 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
+         ((DwValI32 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
+         (_ (dw-cmp-mixed a b))))
+      ((DwValDec64 x s1)
+       (match b
+         (DwValNull -1)
+         ((DwValDec64 y s2)
+          ;; Exact cross-scale comparison via widened arbitrary-precision int!
+          (let* ((lx (if (fx< s1 s2) (* x (dw-dec-scale-pow10 (fx- s2 s1))) x))
+                 (ly (if (fx< s2 s1) (* y (dw-dec-scale-pow10 (fx- s1 s2))) y)))
+            (cond ((< lx ly) -1) ((> lx ly) 1) (t 0))))
+         (_ (dw-cmp-mixed a b))))
+      ((DwValF32 x)
+       (match b
+         (DwValNull -1)
+         ((DwValF32 y) (dw-f64-cmp-total x y))
+         ((DwValF64 y) (dw-f64-cmp-total x y))
+         (_ (dw-cmp-mixed a b))))
+      ((DwValF64 x)
+       (match b
+         (DwValNull -1)
+         ((DwValF64 y) (dw-f64-cmp-total x y))
+         ((DwValF32 y) (dw-f64-cmp-total x y))
+         (_ (dw-cmp-mixed a b))))
+      ((DwValStr x)
+       (match b
+         (DwValNull -1)
+         ((DwValStr y) (dw-str-cmp x y))
+         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+      ((DwValBytes x)
+       (match b
+         (DwValNull -1)
+         ((DwValBytes y) (dw-str-cmp x y))
+         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))))
+
+  ;; Canonical equality on DwVal (NULL == NULL, NaN == NaN, -0.0 == +0.0).
+  (def dw-val-eq ((a DwVal) (b DwVal)) -> bool
+    (fx= (dw-val-cmp a b) 0))
+
+  ;; Human-readable string representation of a DwVal.
+  (def dw-val-to-str ((v DwVal)) -> str
+    (match v
+      (DwValNull "NULL")
+      ((DwValI64 x) (str x))
+      ((DwValI32 x) (str x))
+      ((DwValF64 x) (str (dw-f64-canon x)))
+      ((DwValF32 x) (str (dw-f64-canon x)))
+      ((DwValBool b) (if b "true" "false"))
+      ((DwValDec64 x sc) (cat (str x) "e-" (str sc)))
+      ((DwValStr s) s)
+      ((DwValBytes s) (dw-hex-encode s))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Normative Persisted SBBF SHA-256 CTR Tabulation Table & Keyed Hashing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Populate 512 SHA-256 blocks (2,048 u56 words) into affine !i64-vec tbl.
+  (def- sbbf-fill-table ((tbl !i64-vec) (blk i64)) -> i64-vec
+    (if (fx>= blk 512)
+      tbl
+      (let* ((d (sha256 (cat "ALNDW1-SBBF-V1" (bytes-byte 0) (bytes-u32 blk))))
+             (base (fxshl blk 2))
+             ((t1 !i64-vec) (i64-vec-set tbl base (dw-u56-from-le8 d 0)))
+             ((t2 !i64-vec) (i64-vec-set t1 (fx+ base 1) (dw-u56-from-le8 d 8)))
+             ((t3 !i64-vec) (i64-vec-set t2 (fx+ base 2) (dw-u56-from-le8 d 16)))
+             ((t4 !i64-vec) (i64-vec-set t3 (fx+ base 3) (dw-u56-from-le8 d 24))))
+        (sbbf-fill-table t4 (fx+ blk 1)))))
+
+  ;; Build the normative format-constant 8x256 u56 SBBF tabulation table.
+  (def dw-sbbf-make-table () -> i64-vec
+    (sbbf-fill-table (i64-vec-make 2048 0) 0))
+
+  ;; Serialize table words [i..n) as 8-byte LE strings for SHA-256 verification.
+  (def- sbbf-tbl-bytes-loop ((tbl i64-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (sbbf-tbl-bytes-loop tbl (fx+ i 1) n (cons (bytes-u64 (i64-vec-ref tbl i)) acc))))
+
+  ;; Compute normative SHA-256 hex digest of the 2,048-word SBBF table.
+  (def dw-sbbf-table-sha256-hex ((tbl i64-vec)) -> str
+    (dw-hex-encode (sha256 (sbbf-tbl-bytes-loop tbl 0 2048 nil))))
+
+  ;; Hash an 8-byte little-endian canonical key (DwI64, DwTsUs, DwDec64, DwF64) via 8x256 table.
+  (def- sbbf-hash-8bytes ((tbl i64-vec) (b str)) -> i64
+    (let* ((h0 (i64-vec-ref tbl (byte b 0)))
+           (h1 (fxxor h0 (i64-vec-ref tbl (fx+ 256 (byte b 1)))))
+           (h2 (fxxor h1 (i64-vec-ref tbl (fx+ 512 (byte b 2)))))
+           (h3 (fxxor h2 (i64-vec-ref tbl (fx+ 768 (byte b 3)))))
+           (h4 (fxxor h3 (i64-vec-ref tbl (fx+ 1024 (byte b 4)))))
+           (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 (byte b 5)))))
+           (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 (byte b 6))))))
+      (fxxor h6 (i64-vec-ref tbl (fx+ 1792 (byte b 7))))))
+
+  ;; Fold variable/1B/4B canonical bytes b[pos..end) using slice-relative position rel into u56 state h.
+  (def- sbbf-fold-var-loop ((tbl i64-vec) (b str) (pos i64) (rel i64) (end i64) (h i64)) -> i64
+    (if (fx>= pos end)
+      h
+      (let* ((row (fxshl (fxand rel 7) 8))
+             (idx (fxand (fxxor h (byte b pos)) 255))
+             (h1 (fxand (fxxor (i64-vec-ref tbl (fx+ row idx)) (fxshr h 8)) 72057594037927935)))
+        (sbbf-fold-var-loop tbl b (fx+ pos 1) (fx+ rel 1) end h1))))
+
+  ;; Normative SBBF u56 hash for 8-byte signed integer / timestamp / Dec64.
+  (def dw-sbbf-hash-i64 ((tbl i64-vec) (x i64)) -> i64
+    (sbbf-hash-8bytes tbl (bytes-u64 x)))
+
+  ;; Normative SBBF u56 hash for 4-byte DwI32 / DwDate32.
+  (def dw-sbbf-hash-i32 ((tbl i64-vec) (x i64)) -> i64
+    (sbbf-fold-var-loop tbl (bytes-u32 x) 0 0 4 44534042262981244))
+
+  ;; Normative SBBF u56 hash for 1-byte DwBool.
+  (def dw-sbbf-hash-bool ((tbl i64-vec) (b bool)) -> i64
+    (sbbf-fold-var-loop tbl (bytes-byte (if b 1 0)) 0 0 1 44534042262981244))
+
+  ;; Normative SBBF u56 hash for canonical DwF64.
+  (def dw-sbbf-hash-f64 ((tbl i64-vec) (x f64)) -> i64
+    (let ((pr (dw-f64-canon-bits x)))
+      (sbbf-hash-8bytes tbl (cat (bytes-u32 (car pr)) (bytes-u32 (cdr pr))))))
+
+  ;; Normative SBBF u56 hash for canonical DwF32.
+  (def dw-sbbf-hash-f32 ((tbl i64-vec) (x f64)) -> i64
+    (sbbf-fold-var-loop tbl (bytes-u32 (dw-f32-canon-bits x)) 0 0 4 44534042262981244))
+
+  ;; Normative SBBF u56 hash for DwStr* / DwBytes with explicit u32_le(len) framing.
+  (def dw-sbbf-hash-bytes ((tbl i64-vec) (s str)) -> i64
+    (let ((framed (cat (bytes-u32 (len s)) s)))
+      (sbbf-fold-var-loop tbl framed 0 0 (len framed) 44534042262981244)))
+
+  ;; Compute normative SBBF u56 hash strictly matching target DwType & exact Dec64 scale (else -1 = no-prune!).
+  (def dw-sbbf-hash-val ((tbl i64-vec) (ty DwType) (v DwVal)) -> i64
+    (match v
+      (DwValNull -1)
+      ((DwValI64 x)
+       (match ty
+         (DwI32 (if (and (>= x -2147483648) (<= x 2147483647)) (dw-sbbf-hash-i32 tbl x) -1))
+         (DwDate32 (if (and (>= x -2147483648) (<= x 2147483647)) (dw-sbbf-hash-i32 tbl x) -1))
+         (DwI64 (dw-sbbf-hash-i64 tbl x))
+         (DwTsUs (dw-sbbf-hash-i64 tbl x))
+         (_ -1)))
+      ((DwValI32 x)
+       (match ty
+         (DwI32 (dw-sbbf-hash-i32 tbl x))
+         (DwDate32 (dw-sbbf-hash-i32 tbl x))
+         (DwI64 (dw-sbbf-hash-i64 tbl x))
+         (DwTsUs (dw-sbbf-hash-i64 tbl x))
+         (_ -1)))
+      ((DwValDec64 x vsc)
+       (match ty
+         ((DwDec64 tsc) (if (and (fx= vsc tsc) (dw-dec-valid-p x)) (dw-sbbf-hash-i64 tbl x) -1))
+         (_ -1)))
+      ((DwValBool b)
+       (match ty
+         (DwBool (dw-sbbf-hash-bool tbl b))
+         (_ -1)))
+      ((DwValF64 x)
+       (match ty
+         (DwF64 (dw-sbbf-hash-f64 tbl x))
+         (_ -1)))
+      ((DwValF32 x)
+       (match ty
+         (DwF32 (dw-sbbf-hash-f32 tbl x))
+         (_ -1)))
+      ((DwValStr s)
+       (match ty
+         (DwStrDict (dw-sbbf-hash-bytes tbl s))
+         (DwStrView (dw-sbbf-hash-bytes tbl s))
+         (_ -1)))
+      ((DwValBytes s)
+       (match ty
+         (DwBytes (dw-sbbf-hash-bytes tbl s))
+         (_ -1)))))
+
+  ;; Select SBBF 256-bit block index in [0, n_blocks) from top 16 bits of u56 hash.
+  (def dw-sbbf-block ((h i64) (n-blocks i64)) -> i64
+    (fxmod (fxshr h 40) n-blocks))
+
+  ;; Extract 5-bit lane bit position (0..31) for lane k in 0..7 from u56 hash.
+  (def dw-sbbf-lane ((h i64) (k i64)) -> i64
+    (fxand (fxshr h (fx* k 5)) 31))
+
+  ;; Per-query keyed u56 hash for 64-bit integer keys (zero multiply overflow).
+  (def dw-query-hash-i64 ((tbl i64-vec) (seed i64) (x i64)) -> i64
+    (let* ((k (fxxor x seed))
+           (h0 (i64-vec-ref tbl (fxand k 255)))
+           (h1 (fxxor h0 (i64-vec-ref tbl (fx+ 256 (fxand (fxshr k 8) 255)))))
+           (h2 (fxxor h1 (i64-vec-ref tbl (fx+ 512 (fxand (fxshr k 16) 255)))))
+           (h3 (fxxor h2 (i64-vec-ref tbl (fx+ 768 (fxand (fxshr k 24) 255)))))
+           (h4 (fxxor h3 (i64-vec-ref tbl (fx+ 1024 (fxand (fxshr k 32) 255)))))
+           (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 (fxand (fxshr k 40) 255)))))
+           (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 (fxand (fxshr k 48) 255))))))
+      (fxxor h6 (i64-vec-ref tbl (fx+ 1792 (fxand (fxshr k 56) 255))))))
+
+  ;; Fast overflow-free 3-limb multiplicative hash over all 61 fixnum bits for internal open-addressed HTs.
+  ;; Max sum: (2^28-1)*265443579 + (2^28-1)*224682251 + 31*32664899 < 2^57.1 < 2^60 - 1 (always fixnum).
+  (def dw-fast-hash-i64 ((seed i64) (x i64)) -> i64
+    (let* ((k (fxxor x seed))
+           (lo (fxand k 268435455))
+           (hi (fxand (fxshr k 28) 268435455))
+           (top (fxand (fxshr k 56) 31))
+           (m (fx+ (fx+ (fx* lo 265443579) (fx* hi 224682251)) (fx* top 32664899))))
+      (fxxor m (fxshr m 21))))
+
+  ;; Per-query keyed u56 hash for string/byte slice s[off..off+slen) (slice-relative pos!).
+  (def dw-query-hash-str ((tbl i64-vec) (seed i64) (s str) (off i64) (slen i64)) -> i64
+    (let ((h0 (fxand (fxxor 44534042262981244 (fxxor seed (fxshl slen 17))) 72057594037927935)))
+      (sbbf-fold-var-loop tbl s off 0 (fx+ off slen) h0)))
+
+  ;; Per-query keyed u56 hash for canonical f64 (collapses -0.0 and NaN).
+  (def dw-query-hash-f64 ((tbl i64-vec) (seed i64) (x f64)) -> i64
+    (let* ((pr (dw-f64-canon-bits x))
+           (lo (car pr))
+           (hi (cdr pr)))
+      (fxxor (dw-query-hash-i64 tbl seed lo)
+             (dw-query-hash-i64 tbl (fxxor seed 2654435761) hi)))))

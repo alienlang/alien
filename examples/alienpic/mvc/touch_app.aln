@@ -1,0 +1,77 @@
+;;; examples/alienpic/mvc/touch_app.aln -- Universal AlienPic AlienTouch & Web PWA client
+;;; Shares alienpic_schema.aln and alienpic_store.aln (AlienDB) verbatim with Web, Desktop, and AlienOS.
+;;; Drives AM_PROFILE_UI_V1 VNode/LayoutNode + deep-link UniversalRoute matching + mvc-delta-v1 SyncCursor.
+;;; 100% pure core (--caps none --strict-types for library logic; main uses !io only for status print).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as mlay)
+(import mvc.universal :as u)
+(import mvc.sync :as sy)
+(import mvc.display :as disp)
+(import alienpic_schema :as aps)
+(import alienpic_store :as apdb)
+
+;; Apply an incoming mvc-delta-v1 SSE frame through SyncCursor onto the shared AlienDB store.
+(def- touch-ingest-sse ((eng st/DbEngine) (cur sy/SyncCursor) (sse-raw str))
+    -> (res/Result (pair st/DbEngine sy/SyncCursor) str)
+  (let* ((ev (sy/sync-parse-sse-frame sse-raw))
+         (adv (sy/sync-cursor-advance cur ev))
+         (cur1 (car adv)))
+    (if (not (cdr adv))
+      (res/Ok (cons eng cur1))
+      (match ev
+        ((sy/SyncWireDelta d)
+         (match (st/db-exec-txn eng
+                  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                    (match (apdb/ap-apply-sync-delta tx d)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok t1) (res/Ok (cons t1 t))))))
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok tup) (res/Ok (cons (at tup 0) cur1)))))
+        (_ (res/Ok (cons eng cur1)))))))
+
+(def main () -> i64 !io
+  (match (apdb/ap-init-snap "alienpic-touch-1")
+    ((res/Err e) (progn (print-err (dbt/db-err-msg e)) 1))
+    ((res/Ok snap0)
+     (let* ((eng0 (st/make-dbengine snap0 nil 0 (map) 1 nil 100000))
+            (cur0 (match (sy/sync-cursor-init (aps/AP-SYNC-CHANNEL) 1 0)
+                    ((res/Ok c) c) ((res/Err _) (sy/sync-cursor-unhydrated (aps/AP-SYNC-CHANNEL)))))
+            ;; Verify explicit read-only cap translation (CAP-DB-READ alone NEVER grants AM-CAP-STORAGE!).
+            (ro-mask (u/mvc-caps->touch-mask (u/cap-set-of (u/CAP-DB-READ)) 63))
+            (rw-mask (u/mvc-caps->touch-mask (u/cap-set-of (fxor (u/CAP-DB-WRITE) (u/CAP-HAPTIC))) 63))
+            ;; Verify deep-link UniversalRoute matching on AlienTouch target.
+            (dm (u/universal-route-match (aps/ap-routes) (u/TargetTouch) (aps/AP-APP-NAME) "GET" "/photos/1"))
+            ;; Synthesize mvc-delta-v1 SSE frames matching Web server output and apply via SyncCursor.
+            (d1-res (aps/ap-delta-like 1 1 1 1 t 11 2))
+            (sse1 (match d1-res ((res/Ok d) (match (sy/sync-delta->sse d) ((res/Ok s) s) (_ ""))) (_ ""))))
+       (match (touch-ingest-sse eng0 cur0 sse1)
+         ((res/Err e) (progn (print-err e) 2))
+         ((res/Ok r1)
+          ;; Replay the exact same SSE frame to prove duplicate idempotency!
+          (match (touch-ingest-sse (car r1) (cdr r1) sse1)
+            ((res/Err e) (progn (print-err e) 3))
+            ((res/Ok r2)
+             (let* ((snap1 (st/dbengine-snap (car r2)))
+                    (ph1 (apdb/ap-get-photo snap1 1))
+                    ;; Lay out shared defui-view screen via AM_PROFILE_UI_V1 layout engine.
+                    (root (aps/ap-feed-view (apdb/ap-list-photos snap1 0 3) 3 t "AlienPic Touch"))
+                    (ctx (disp/mvc-display-ui-layout-ctx nil nil (res/None)))
+                    (adm (mlay/view-admit-err (p/AM-PROFILE-UI-V1) (ui/make-view-tree (res/Some root) nil)))
+                    (lay (mlay/layout-admitted-tree root (fx* 390 16) (fx* 844 16) ctx))
+                    (route-ok (match dm
+                                ((res/Ok m) (and (not (null m)) (fx= (u/universal-match-i64 m "id" 0) 1)))
+                                (_ nil))))
+               (if (and (fx= ro-mask 0)
+                        (fx= rw-mask (fxor (p/AM-CAP-STORAGE) (p/AM-CAP-HAPTIC)))
+                        route-ok
+                        (not (null ph1)) (fx= (aps/photo-likes-count ph1) 11)
+                        (fx= (sy/synccursor-last-seq (cdr r2)) 1)
+                        (fx= adm (p/AM-OK))
+                        (match lay ((res/Ok _) t) (_ nil)))
+                 (progn (print "[PASS] alienpic/mvc/touch_app: AM_PROFILE_UI_V1 layout, deep-link, SyncCursor & AlienDB") 0)
+                 (progn (print-err "[FAIL] alienpic/mvc/touch_app assertions failed") 4)))))))))))

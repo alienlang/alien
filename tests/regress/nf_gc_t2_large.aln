@@ -1,0 +1,50 @@
+;; regress: modes=o1,noa64
+;; A Tier-2 isolated worker (RLIMIT_AS 512 MiB) must run a 60 MiB allocation inside its 64 MiB max-bytes budget after
+;; JIT-compiling 25 helpers. The runtime once sent it to old-gen and sized the major-GC to-space for 4 x 60 MiB,
+;; doubling 96 -> 384 MiB while old space was still mapped: mmap failed (rt_gc_oom). The JIT and the isolated worker
+;; exist only in a compiler binary, so this drives build/alien-compiler's JIT and an AOT build of
+;; src/xa_compiler_all.aln plus the driver, each running the same probes.
+;; Driver source: 25 heavy helpers plus a main that touches a fresh mb-MiB u8-vec, run in xa-jit-sandbox-isolated.
+(def t2l-driver-src ()
+  (string-join
+    (list
+      "(def t2l-body (k)"
+      "  (if (<= k 0) 'x"
+      "    (list 'let (list (list (sym (cat \"v\" (str k))) (list '+ 'x k)))"
+      "          (list '+ (sym (cat \"v\" (str k))) (t2l-body (- k 1))))))"
+      "(def t2l-pads (i n body acc)"
+      "  (if (>= i n) acc (t2l-pads (+ i 1) n body (cons (list 'def (sym (cat \"hf\" (str i))) '(x) body) acc))))"
+      "(def t2l-probe (pads arg mb) !jit"
+      "  (let* ((nb (* mb 1048576))"
+      "         (forms (append pads (list (list 'def 'main '(arg)"
+      "                                     (list '+ (list 'u8-vec-len 'arg)"
+      "                                           (list 'u8-vec-ref (list 'u8-vec-make nb 7) (- nb 1))))))))"
+      "    (xa-jit-sandbox-isolated forms \"main\" (list arg) \"none\" 67108864 20000000 30000)))"
+      "(def t2l-run () !jit"
+      "  (let ((arg (u8-vec-make 3500000 1))"
+      "        (p25 (t2l-pads 0 25 (t2l-body 10) nil)))"
+      "    (list (t2l-probe p25 arg 60) (t2l-probe p25 arg 63) (t2l-probe nil arg 60))))")
+    "\n"))
+
+;; Run argv, returning (rc first-output-line).
+(def t2l-exec (argv) !exec
+  (let* ((r (sys-exec argv ""))
+         (out (cadr r))
+         (nl (string-find out "\n" 0)))
+    (list (car r) (if (< nl 0) out (sub out 0 nl)))))
+
+;; JIT and AOT compiler builds of the same driver; both must answer (#(ok 3500007) ...).
+(def main () (!io !fs !exec)
+  (let* ((stamp (str (sys-time-ns)))
+         (drv (cat "/tmp/alien_nf_gc_t2_" stamp ".aln"))
+         (full (cat "/tmp/alien_nf_gc_t2_full_" stamp ".aln"))
+         (bin (cat "/tmp/alien_nf_gc_t2_aot_" stamp))
+         (_w (write-file drv (t2l-driver-src)))
+         (jit (t2l-exec (list "./build/alien-compiler" "--jit-aln" drv "--call" "t2l-run")))
+         (_f (write-file full (cat (read-file "src/xa_compiler_all.aln") "\n" (t2l-driver-src))))
+         (built (t2l-exec (list "./build/alien" "--file" full "--bin" bin)))
+         (aot (t2l-exec (list bin "--call" "t2l-run")))
+         (_u1 (sys-unlink drv))
+         (_u2 (sys-unlink full))
+         (_u3 (sys-unlink bin)))
+    (list jit (car built) aot)))

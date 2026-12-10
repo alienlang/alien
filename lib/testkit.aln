@@ -1,0 +1,634 @@
+;;; lib/testkit.aln -- Opt-in test, assembly verification, backend compile, skip-accounting and fail-closed exit
+;;; library (the sanitizer compiler probe lives in san_probe)
+;;; Usage:
+;;;   (import testkit :as tk)
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module testkit
+  (import str :as s)
+  (export check-assembled backend-entry compile-aln
+          skip-scan skip-tools
+          fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line
+          expect-eq expect-contains expect-rc)
+
+  ;; Ordered list of strings for tool names, commands, and diagnostic messages.
+  (type StrList (list str))
+
+  ;; sys-stat metadata list (size, mtime, mode, is-dir), read positionally by the readability probe.
+  (type StatList (list i64))
+
+  ;; One value under assertion, or one captured process result. Gradual by design: the expect-* helpers and
+  ;; skip-scan accept whatever a caller captured (exec vectors, lists, bare statuses, non-strings) and report
+  ;; a diagnostic instead of letting a parameter guard raise.
+  (type CheckValue any)
+
+  ;; Subprocess compilation result tuple carrying exit code, stdout, and stderr.
+  (type CompileRes (tuple i64 str str))
+
+  ;; Assertion result tuple carrying pass status, label, and diagnostic message.
+  (type CheckRes (tuple bool str str))
+
+  ;; Tagged file-read result pair: `(t . content)` on success, `(nil . err-msg)` on failure.
+  (type ReadResult (pair bool str))
+
+  ;; Module read result: `(nil . pieces)` on success, `(err-msg . pieces-so-far)` on the first unreadable module.
+  (type ModulesResult (pair (? str) StrList))
+
+  ;; Tagged assembly-check result pair: `(t . nil)` on success, `(nil . err-msg)` on failure. The payload stays
+  ;; gradual rather than `(? str)`: callers splice it straight into `(cat "FAIL: " (cdr result) ...)`, which a
+  ;; nullable payload would reject until every one of them narrows first.
+  (type AsmCheckResult (pair bool any))
+
+  ;; -------------------------------------------------------------------------
+  ;; Internal string and filesystem helpers (sorting delegates to the shared str Ord merge sort)
+  ;; -------------------------------------------------------------------------
+
+  ;; Check whether a byte is horizontal/vertical ASCII whitespace (excluding LF).
+  (def- hws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+  ;; Check whether a byte is any ASCII whitespace including LF.
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 10) (hws-byte-p c)))
+
+  ;; Check whether a string contains a NUL byte.
+  (def- has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Check that a value is a non-empty NUL-free string.
+  (def- valid-nonempty-str-p ((s (? str))) -> bool
+    (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
+
+  ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
+  (def- norm-rc ((rc i64)) -> i64
+    (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
+
+  ;; Join two path segments cleanly, treating a nil segment as empty.
+  (def- path-join ((a (? str)) (b (? str))) -> str
+    (let ((pa (if (null a) "" a))
+          (pb (if (null b) "" b)))
+      (cond
+        ((fx= (len pa) 0) pb)
+        ((fx= (len pb) 0) pa)
+        ((fx= (at pb 0) 47) pb)
+        ((fx= (at pa (fx- (len pa) 1)) 47) (cat pa pb))
+        (t (cat pa "/" pb)))))
+
+  ;; Advance index past leading ASCII whitespace.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (at s i)))
+      (skip-ws s (fx+ i 1) n)
+      i))
+
+  ;; Advance index past leading horizontal whitespace (spaces, tabs, CR/VT/FF).
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hws-byte-p (at s i)))
+      (skip-hws s (fx+ i 1) n)
+      i))
+
+  ;; Scan backwards past trailing ASCII whitespace.
+  (def- trim-right-idx ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (ws-byte-p (at s (fx- i 1))))
+      (trim-right-idx s (fx- i 1))
+      i))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-str ((s str)) -> str
+    (let* ((n (len s))
+           (lo (skip-ws s 0 n))
+           (hi (trim-right-idx s n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Strip a trailing CR byte if present on a single split line.
+  (def- strip-cr ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (at s (fx- n 1)) 13))
+        (sub s 0 (fx- n 1))
+        s)))
+
+  ;; Split s on LF bytes into a list of lines (preserving line order, stripping trailing CR).
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((nl (bytes-find-byte s pos 10)))
+        (if (fx< nl 0)
+          (reverse (cons (strip-cr (sub s pos n)) acc))
+          (split-lines-loop s (fx+ nl 1) n (cons (strip-cr (sub s pos nl)) acc))))))
+
+  ;; Advance past non-whitespace bytes to find the end of a whitespace-delimited token.
+  (def- scan-word-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws-byte-p (at s i))))
+      (scan-word-end s (fx+ i 1) n)
+      i))
+
+  ;; Split s on ASCII whitespace into non-empty words.
+  (def- split-words-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((st (skip-ws s i n)))
+      (if (fx>= st n)
+        (reverse acc)
+        (let ((ed (scan-word-end s st n)))
+          (split-words-loop s ed n (cons (sub s st ed) acc))))))
+
+  ;; Sort and deduplicate a list of strings in ascending ASCII byte order. Uses the monomorphic sort-strings:
+  ;; the trait-generic sort-ord leaves no linkable symbol in a separately compiled str unit.
+  (def- sort-uniq-strs ((xs StrList)) -> StrList
+    (s/uniq-sorted (s/sort-strings xs)))
+
+  ;; Truncate s to at most max-n bytes with an ellipsis for concise assertion diagnostics.
+  (def- trunc-str ((s str) (max-n i64)) -> str
+    (if (fx<= (len s) max-n) s (cat (sub s 0 max-n) "...")))
+
+  ;; Check via sys-stat that path is a readable regular file before invoking read-file; the stat runs under xa-try
+  ;; because sys-stat raises on ELOOP/EACCES, which check-assembled must report as unreadable instead.
+  (def- readable-file-p ((path (? str))) -> bool (!fs-ro !try)
+    (if (not (valid-nonempty-str-p path))
+      nil
+      (let* ((r (xa-try (lambda () -> (? StatList) (sys-stat path))))
+             (st (if (eq (at r 0) 'ok) (at r 1) nil)))
+        (and (not (null st))
+             (not (nth 3 st))
+             (fx= (fxand (nth 2 st) 61440) 32768)
+             (not (fx= (fxand (nth 2 st) 292) 0))))))
+
+  ;; Read path under xa-try so permission or transient I/O errors return (nil . err-msg) instead of crashing.
+  (def- try-read-file ((path str)) -> ReadResult (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
+      (if (eq (at tr 0) 'ok)
+        (cons t (at tr 1))
+        (cons nil (str (at tr 1))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Zero-fork Makefile COMPILER_MODULES parser & assembly freshness verifier
+  ;; -------------------------------------------------------------------------
+
+  ;; Find the byte offset of the first unescaped '#' in a Makefile line, or -1 if none.
+  (def- find-mk-comment-idx ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (at s i) 92)
+       (if (fx< (fx+ i 1) n)
+         (find-mk-comment-idx s (fx+ i 2) n)
+         -1))
+      ((fx= (at s i) 35) i)
+      (t (find-mk-comment-idx s (fx+ i 1) n))))
+
+  ;; Strip from the first unescaped '#' to end-of-line on a Makefile line.
+  (def- strip-mk-comment ((s str)) -> str
+    (let ((idx (find-mk-comment-idx s 0 (len s))))
+      (if (fx< idx 0) s (sub s 0 idx))))
+
+  ;; Strip unescaped '#' comments from every Makefile line before continuation joining and variable scanning.
+  (def- strip-mk-comments-loop ((lines StrList) (acc StrList)) -> StrList
+    (if (null lines)
+      (reverse acc)
+      (strip-mk-comments-loop (cdr lines) (cons (strip-mk-comment (car lines)) acc))))
+
+  ;; Check whether a Makefile line ends with a backslash line continuation.
+  (def- ends-with-backslash-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx= (at s (fx- n 1)) 92))))
+
+  ;; Accumulate Makefile continuation lines following a trailing backslash into one logical line.
+  (def- join-mk-continuations ((cur str) (rest StrList)) -> str
+    (if (and (ends-with-backslash-p cur) (not (null rest)))
+      (let ((base (sub cur 0 (fx- (len cur) 1))))
+        (join-mk-continuations (cat base " " (car rest)) (cdr rest)))
+      cur))
+
+  ;; Locate the COMPILER_MODULES assignment line in Makefile lines, skipping continuation lines of earlier statements.
+  (def- find-compiler-modules-rhs-loop ((lines StrList) (in-cont bool)) -> (? str)
+    (if (null lines)
+      nil
+      (let ((ln (car lines)))
+        (if in-cont
+          (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln))
+          (let* ((n (len ln))
+                 (st (skip-hws ln 0 n)))
+            (if (and (fx<= (fx+ st 16) n) (string-eq-at ln st "COMPILER_MODULES"))
+              (let ((after (skip-hws ln (fx+ st 16) n)))
+                (cond
+                  ((and (fx<= (fx+ after 2) n) (string-eq-at ln after ":="))
+                   (trim-str (join-mk-continuations (sub ln (fx+ after 2) n) (cdr lines))))
+                  ((and (fx< after n) (fx= (at ln after) 61))
+                   (trim-str (join-mk-continuations (sub ln (fx+ after 1) n) (cdr lines))))
+                  (t (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln)))))
+              (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln))))))))
+
+  ;; Locate the COMPILER_MODULES assignment line in Makefile lines and return its RHS value or nil.
+  (def- find-compiler-modules-rhs ((lines StrList)) -> (? str)
+    (find-compiler-modules-rhs-loop lines nil))
+
+  ;; Prepend prefix to every word in xs, pushing onto reversed accumulator acc.
+  (def- push-prefixed-loop ((pfx str) (xs StrList) (acc StrList)) -> StrList
+    (if (null xs)
+      acc
+      (push-prefixed-loop pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+
+  ;; Parse a COMPILER_MODULES RHS mixing plain words and `$(addprefix pfx,words)` calls, failing closed on malformed calls.
+  (def- parse-compiler-modules-loop ((rhs str) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((st (skip-ws rhs i n)))
+      (cond
+        ((fx>= st n) (reverse acc))
+        ((and (fx<= (fx+ st 12) n) (string-eq-at rhs st "$(addprefix "))
+         (let* ((pfx-start (fx+ st 12))
+                (comma (bytes-find-byte rhs pfx-start 44))
+                (close (bytes-find-byte rhs pfx-start 41)))
+           (if (and (fx>= comma pfx-start) (fx> close comma))
+             (let* ((pfx (sub rhs pfx-start comma))
+                    (body (sub rhs (fx+ comma 1) close))
+                    (words (split-words-loop body 0 (len body) nil)))
+               (parse-compiler-modules-loop rhs (fx+ close 1) n (push-prefixed-loop pfx words acc)))
+             nil)))
+        (t
+         (let ((ed (scan-word-end rhs st n)))
+           (parse-compiler-modules-loop rhs ed n (cons (sub rhs st ed) acc)))))))
+
+  ;; Expand a COMPILER_MODULES RHS supporting one or more `$(addprefix pfx,words)` calls and plain whitespace lists.
+  (def- parse-compiler-modules ((rhs str)) -> StrList
+    (parse-compiler-modules-loop rhs 0 (len rhs) nil))
+
+  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list,
+  ;; returning `(nil . pieces)` or the first failure as `(err-msg . nil)`.
+  (def- read-modules-loop ((repo-root (? str)) (mods StrList) (first-p bool) (acc StrList)) -> ModulesResult (!fs-ro !try)
+    (if (null mods)
+      (cons nil (reverse acc))
+      (let* ((rel (car mods))
+             (full (path-join repo-root rel)))
+        (if (not (readable-file-p full))
+          (cons (cat "check-assembled: missing or unreadable module: " full) nil)
+          (let ((rd (try-read-file full)))
+            (if (not (car rd))
+              (cons (cat "check-assembled: cannot read module " full ": " (cdr rd)) nil)
+              (let ((acc1 (if first-p acc (cons "\n" acc))))
+                (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
+
+  ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
+  (def check-assembled ((repo-root (? str))) -> AsmCheckResult (!fs-ro !try)
+    (if (not (valid-nonempty-str-p repo-root))
+      (cons nil "check-assembled: invalid repo-root")
+      (let ((mk-path (path-join repo-root "Makefile"))
+            (all-path (path-join repo-root "src/xa_compiler_all.aln")))
+        (cond
+          ((not (readable-file-p mk-path))
+           (cons nil (cat "check-assembled: missing or unreadable Makefile: " mk-path)))
+          ((not (readable-file-p all-path))
+           (cons nil (cat "check-assembled: missing or unreadable assembled compiler: " all-path)))
+          (t
+           (let ((mk-rd (try-read-file mk-path)))
+             (if (not (car mk-rd))
+               (cons nil (cat "check-assembled: cannot read Makefile " mk-path ": " (cdr mk-rd)))
+               (let* ((mk-src (cdr mk-rd))
+                      (lines (strip-mk-comments-loop (split-lines-loop mk-src 0 (len mk-src) nil) nil))
+                      (rhs (find-compiler-modules-rhs lines)))
+                 (if (null rhs)
+                   (cons nil "check-assembled: COMPILER_MODULES not found in Makefile")
+                   (let ((mods (parse-compiler-modules rhs)))
+                     (if (null mods)
+                       (cons nil "check-assembled: empty or malformed COMPILER_MODULES in Makefile")
+                       (let ((rd (read-modules-loop repo-root mods t nil)))
+                         (if (not (null (car rd)))
+                           (cons nil (car rd))
+                           (let* ((raw (bytes-concat (cdr rd)))
+                                  (rn (len raw))
+                                  (expected (if (and (fx> rn 0) (fx= (at raw (fx- rn 1)) 10))
+                                              raw
+                                              (cat raw "\n")))
+                                  (act-rd (try-read-file all-path)))
+                             (if (not (car act-rd))
+                               (cons nil (cat "check-assembled: cannot read assembled compiler " all-path ": " (cdr act-rd)))
+                               (let ((actual (cdr act-rd)))
+                                 (if (equal expected actual)
+                                   (cons t nil)
+                                   (cons nil (cat "check-assembled: src/xa_compiler_all.aln is stale (expected "
+                                                  (str (len expected)) " B, actual " (str (len actual)) " B)")))))))))))))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Backend entrypoint selection & compiler invocation
+  ;; -------------------------------------------------------------------------
+
+  ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil.
+  (def backend-entry ((backend (? str)) (o2-p bool)) -> (? str)
+    (cond
+      ((equal backend "x86-64")
+       (if o2-p "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
+      ((equal backend "aarch64")
+       (if o2-p "xa-compile-air-a64-to-elf-o2" "xa-compile-air-a64-to-elf-packed"))
+      (t nil)))
+
+  ;; Compile src-path to out-elf with the given compiler binary, target, and -O2 flag, returning #(rc stdout stderr).
+  (def compile-aln ((compiler (? str)) (backend (? str)) (o2-p bool) (src-path (? str)) (out-elf (? str))) -> CompileRes !exec
+    (let ((entry (backend-entry backend o2-p)))
+      (cond
+        ((null entry)
+         (vec 2 "" (cat "compile-aln: unknown target: " (if (stringp backend) backend (str backend)))))
+        ((or (not (valid-nonempty-str-p compiler))
+             (not (valid-nonempty-str-p src-path))
+             (not (valid-nonempty-str-p out-elf)))
+         (vec 2 "" "compile-aln: invalid path argument"))
+        (t
+         (let ((ex (sys-exec (list compiler "--call" entry "--aln-file-arg" src-path "--out-elf" out-elf) "")))
+           (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; [SKIP] log scanning & missing-tool extraction (parity with tools/xa_run_tests.aln)
+  ;; -------------------------------------------------------------------------
+
+  ;; Scan past one `/tmp/<seg>/` prefix starting at pos+5, returning index after trailing '/' or -1.
+  (def- match-tmp-dir-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (at s i) 32) -1)
+      ((fx= (at s i) 47) (fx+ i 1))
+      (t (match-tmp-dir-end s (fx+ i 1) n))))
+
+  ;; Strip every `/tmp/[^ /]+/` scratch-directory prefix from a `[SKIP]` line for stable deduplication.
+  ;; Return the original line if no prefix was found or copied.
+  (def- strip-tmp-prefixes-loop ((s str) (pos i64) (n i64) (acc StrList)) -> str
+    (let ((hit (string-find s "/tmp/" pos)))
+      (if (fx< hit 0)
+        (if (fx= pos 0) s (bytes-concat (reverse (cons (sub s pos n) acc))))
+        (let ((seg-start (fx+ hit 5)))
+          (if (or (fx>= seg-start n) (fx= (at s seg-start) 47) (fx= (at s seg-start) 32))
+            (strip-tmp-prefixes-loop s seg-start n (cons (sub s pos seg-start) acc))
+            (let ((after (match-tmp-dir-end s seg-start n)))
+              (if (fx< after 0)
+                (strip-tmp-prefixes-loop s seg-start n (cons (sub s pos seg-start) acc))
+                (strip-tmp-prefixes-loop s after n (cons (sub s pos hit) acc)))))))))
+
+  ;; Scans backwards from hit to the preceding LF or start of text, returning t iff only horizontal whitespace precedes hit.
+  (def- line-leading-hws-p ((text str) (i i64)) -> bool
+    (if (fx<= i 0)
+      t
+      (let ((b (byte text (fx- i 1))))
+        (cond
+          ((fx= b 10) t)
+          ((or (fx= b 32) (fx= b 9) (and (fx>= b 11) (fx<= b 13)))
+           (line-leading-hws-p text (fx- i 1)))
+          (t nil)))))
+
+  ;; Collects unique normalized `[SKIP]` lines by jumping directly to "[SKIP]" markers via SIMD string-find.
+  ;; Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
+  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (prev-len i64) (seen (map str bool)) (acc StrList)) -> StrList
+    (if (fx>= pos n)
+      acc
+      (let ((hit (string-find text "[SKIP]" pos)))
+        (if (fx< hit 0)
+          acc
+          (let ((leading-ok
+                  (cond
+                    ((fx= hit 0) t)
+                    ((fx= (byte text (fx- hit 1)) 10) t)
+                    ((and (fx= (byte text (fx- hit 1)) 32)
+                          (or (fx= hit 1) (fx= (byte text (fx- hit 2)) 10)))
+                     t)
+                    (t (line-leading-hws-p text hit)))))
+            (cond
+              ((not leading-ok)
+               (let ((nl (bytes-find-byte text (fx+ hit 6) 10)))
+                 (if (fx< nl 0) acc (collect-explicit-skips text (fx+ nl 1) n prev prev-len seen acc))))
+              ((and (fx> prev-len 0)
+                    (let ((cand-end (fx+ hit prev-len)))
+                      (and (fx<= cand-end n)
+                           (or (fx= cand-end n) (fx= (byte text cand-end) 10))
+                           (string-eq-at text hit prev))))
+               (collect-explicit-skips text (fx+ (fx+ hit prev-len) 1) n prev prev-len seen acc))
+              (t
+               (let* ((nl (bytes-find-byte text (fx+ hit 6) 10))
+                      (end (if (fx< nl 0) n nl))
+                      (next (fx+ end 1))
+                      (raw (sub text hit end))
+                      (raw-len (fx- end hit))
+                      (trimmed (if (and (fx> raw-len 0) (fx= (byte raw (fx- raw-len 1)) 13))
+                                 (sub raw 0 (fx- raw-len 1))
+                                 raw))
+                      (norm (strip-tmp-prefixes-loop trimmed 0 (len trimmed) nil)))
+                 (if (has seen norm)
+                   (collect-explicit-skips text next n raw raw-len seen acc)
+                   (collect-explicit-skips text next n raw raw-len (put seen norm t) (cons norm acc)))))))))))
+
+  ;; Recognizes the explicit encoder skip that the legacy summary repeats, without dropping unrelated skips.
+  (def- detailed-gas-skip-p ((reason str) (explicit StrList)) -> bool
+    (or (not (null (member (cat "[SKIP] encoder ELF64-vs-GAS cross-check: " reason) explicit)))
+        (not (null (member (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: " reason) explicit)))))
+
+  ;; Finds the closing parenthesis or the end of the physical log line, whichever comes first.
+  (def- legacy-gas-reason-end ((text str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte text i)))
+        (if (or (fx= b 41) (fx= b 10) (fx= b 13)) i (legacy-gas-reason-end text (fx+ i 1) n)))))
+
+  ;; Synthesizes missing GAS skip lines from legacy summaries; detailed messages win and partial lines are ignored.
+  (def- collect-gas-skips-loop ((text str) (pos i64) (explicit StrList) (acc StrList)) -> StrList
+    (let ((hit (string-find text "elf_vs_gas=SKIPPED(" pos)))
+      (if (fx< hit 0)
+        acc
+        (let* ((inner-start (fx+ hit 19))
+               (n (len text))
+               (end (legacy-gas-reason-end text inner-start n)))
+          (cond
+            ((fx>= end n) acc)
+            ((not (fx= (byte text end) 41)) (collect-gas-skips-loop text (fx+ end 1) explicit acc))
+            (t
+             (let* ((reason (sub text inner-start end))
+                    (next (if (detailed-gas-skip-p reason explicit)
+                            acc
+                            (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
+               (collect-gas-skips-loop text (fx+ end 1) explicit next))))))))
+
+  ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting.
+  ;; Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
+  (def skip-scan ((text CheckValue)) -> StrList
+    (if (not (stringp text))
+      (error "testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
+      (let ((explicit (collect-explicit-skips text 0 (len text) "" 0 (map) nil)))
+        (sort-uniq-strs (collect-gas-skips-loop text 0 explicit explicit)))))
+
+  ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.
+  (def- tool-char-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 95) (fx= c 47) (fx= c 46) (fx= c 45)))
+
+  ;; Walk backwards from idx over `[A-Za-z0-9_/.-]` bytes to find the start of a tool token.
+  (def- scan-tool-start ((s str) (idx i64)) -> i64
+    (if (and (fx> idx 0) (tool-char-p (at s (fx- idx 1))))
+      (scan-tool-start s (fx- idx 1))
+      idx))
+
+  ;; Keep the rightmost missing-tool diagnostic, ignoring longer words such as "not foundry".
+  (def- extract-tool-from-line-loop ((s str) (pos i64) (last-hit (? str))) -> (? str)
+    (let ((hit (string-find s " not found" pos)))
+      (if (fx< hit 0)
+        last-hit
+        (let* ((end (fx+ hit 10))
+               (tok-start (scan-tool-start s hit))
+               (delim-ok (and (fx< tok-start hit)
+                              (fx> tok-start 0)
+                              (let ((d (at s (fx- tok-start 1))))
+                                (or (fx= d 58) (fx= d 32)))))
+               (end-ok (or (fx= end (len s))
+                           (let ((d (at s end)))
+                             (or (not (tool-char-p d)) (fx= d 46) (fx= d 45) (fx= d 47)))))
+               (next-hit (if (and delim-ok end-ok) (sub s tok-start hit) last-hit)))
+          (extract-tool-from-line-loop s end next-hit)))))
+
+  ;; Collect missing tool names from every `[SKIP]` line matching `[: ](<tool>) not found`.
+  (def- collect-skip-tools-loop ((lines StrList) (acc StrList)) -> StrList
+    (if (null lines)
+      acc
+      (let* ((ln (car lines))
+             (hit (if (stringp ln) (extract-tool-from-line-loop ln 0 nil) nil)))
+        (collect-skip-tools-loop (cdr lines) (if (null hit) acc (cons hit acc))))))
+
+  ;; Extract sorted unique missing tool names matching `<tool> not found` joined by ", ".
+  (def skip-tools ((skip-lines StrList)) -> str
+    (if (null skip-lines)
+      ""
+      (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))
+        (if (null tools) "" (string-join tools ", ")))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Fail-closed exits, canonical skips, and runner-side failure / whole-suite skip detection
+  ;; -------------------------------------------------------------------------
+
+  ;; Result of a helper that never returns because it always raises; gradual so a call fits any return position.
+  (type NoReturn any)
+
+  ;; Prints `[FAIL] <msg>` on stdout and raises it, so the process exits nonzero under every entrypoint: `--run main`
+  ;; and `--call main` map only an xa-cli-main integer return to the exit status, so a main returning 1 exits 0.
+  ;; Never call it inside xa-try, which would catch the raise.
+  (def fail! ((msg str)) -> NoReturn !io
+    (print (cat "[FAIL] " msg))
+    (error (cat "[FAIL] " msg)))
+
+  ;; Ends a test entrypoint: prints marker and returns 0 when ok, otherwise fails closed with fail-msg via fail!.
+  (def finish! ((ok bool) (marker str) (fail-msg str)) -> i64 !io
+    (if ok
+      (progn
+        (print marker)
+        0)
+      (fail! fail-msg)))
+
+  ;; Prints the canonical `[SKIP] <check>: <reason>` line that runners count, returning t (nothing failed).
+  (def skip! ((check str) (reason str)) -> bool !io
+    (print (cat "[SKIP] " check ": " reason))
+    t)
+
+  ;; Declares a whole-suite skip: prints `[SKIP] <suite>: <reason>` and the `[SKIP-SUITE] <suite>: <reason>` sentinel,
+  ;; returning t. The caller then exits 0 without its pass marker; a runner counts that exit as a skip only when the
+  ;; sentinel is present and no failure line appears (has-skip-suite, fail-lines).
+  (def skip-suite! ((suite str) (reason str)) -> bool !io
+    (print (cat "[SKIP] " suite ": " reason))
+    (print (cat "[SKIP-SUITE] " suite ": " reason))
+    t)
+
+  ;; Tests whether the first word of a trimmed line is a failure banner such as M9_RLVR_E2E_FAILED (or `..._FAILED:`).
+  (def- failed-banner-p ((ln str)) -> bool
+    (let* ((w (sub ln 0 (scan-word-end ln 0 (len ln))))
+           (n (len w))
+           (w2 (if (and (fx> n 0) (fx= (at w (fx- n 1)) 58)) (sub w 0 (fx- n 1)) w)))
+      (s/ends-with w2 "_FAILED")))
+
+  ;; Tests one output line, ignoring surrounding whitespace, for a failure report: `[FAIL]`, `FAIL:`, `FAIL `, `ERROR`
+  ;; or `LispError` at its start, or a leading `*_FAILED` banner word.
+  (def- fail-line-p ((raw str)) -> bool
+    (let ((ln (trim-str raw)))
+      (or (s/starts-with ln "[FAIL]") (s/starts-with ln "FAIL:") (s/starts-with ln "FAIL ") (s/starts-with ln "ERROR")
+          (s/starts-with ln "LispError") (failed-banner-p ln))))
+
+  ;; Keeps the trimmed failure-report lines of lines, in order.
+  (def- fail-lines-loop ((lines StrList) (acc StrList)) -> StrList
+    (cond
+      ((null lines) (reverse acc))
+      ((fail-line-p (car lines)) (fail-lines-loop (cdr lines) (cons (trim-str (car lines)) acc)))
+      (t (fail-lines-loop (cdr lines) acc))))
+
+  ;; Failure-report lines of a captured output, in order (nil when nothing reported a failure), so a runner never
+  ;; counts an exit-0 run that printed `[FAIL]`, `FAIL <name>`, `ERROR` or a `*_FAILED` banner as a pass or a skip.
+  ;; Raises on a non-string (e.g. a whole exec result vector), like skip-scan.
+  (def fail-lines ((text CheckValue)) -> StrList
+    (if (not (stringp text))
+      (error "testkit/fail-lines: text must be a string (pass the captured output, not the result vector)")
+      (fail-lines-loop (split-lines-loop text 0 (len text) nil) nil)))
+
+  ;; Tests whether any line starts, after leading whitespace, with the `[SKIP-SUITE]` sentinel.
+  (def- skip-suite-loop ((lines StrList)) -> bool
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (trim-str (car lines)) "[SKIP-SUITE]") t)
+      (t (skip-suite-loop (cdr lines)))))
+
+  ;; Tests whether a captured output carries the whole-suite skip sentinel that skip-suite! prints; nil for a
+  ;; non-string.
+  (def has-skip-suite ((text CheckValue)) -> bool
+    (and (stringp text) (skip-suite-loop (split-lines-loop text 0 (len text) nil))))
+
+  ;; Tests whether any trimmed line of lines equals m or its quoted form qm.
+  (def- output-line-loop ((lines StrList) (m str) (qm str)) -> bool
+    (cond
+      ((null lines) nil)
+      ((let ((ln (trim-str (car lines)))) (or (equal ln m) (equal ln qm))) t)
+      (t (output-line-loop (cdr lines) m qm))))
+
+  ;; Tests whether marker is a whole trimmed line of text, bare or in the quoted form a returned string prints, so a
+  ;; short marker such as t or 42 never matches inside an unrelated line; nil for a non-string or empty marker.
+  (def has-output-line ((text CheckValue) (marker CheckValue)) -> bool
+    (and (stringp text) (stringp marker) (fx> (len marker) 0)
+         (output-line-loop (split-lines-loop text 0 (len text) nil) marker (cat "\"" marker "\""))))
+
+
+  ;; -------------------------------------------------------------------------
+  ;; Structured Pass / Fail Assertion Helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Assert deep equality (equal actual expected), returning #(t label "") or #(nil label diagnostic).
+  (def expect-eq ((label str) (actual CheckValue) (expected CheckValue)) -> CheckRes
+    (if (equal actual expected)
+      (vec t label "")
+      (vec nil label (cat label ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
+
+  ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic); an empty
+  ;; needle fails, since it would match any output (e.g. an unset expected-banner variable).
+  (def expect-contains ((label str) (haystack CheckValue) (needle CheckValue)) -> CheckRes
+    (if (and (stringp haystack) (stringp needle) (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0))
+      (vec t label "")
+      (vec nil label (cat label ": expected output containing " (format-sexp needle)
+                          ", got " (if (stringp haystack) (format-sexp (trunc-str haystack 160)) (format-sexp haystack))))))
+
+  ;; Extracts a numeric status from a process record with stdout and stderr, or from a bare status.
+  (def- process-status ((res CheckValue)) -> CheckValue
+    (cond
+      ((vecp res)
+       (if (fx>= (vec-len res) 3) (vec-ref res 0) nil))
+      ((pairp res)
+       (if (and (pairp (cdr res)) (pairp (cddr res)) (null (cdr (cddr res)))) (car res) nil))
+      (t res)))
+
+  ;; Asserts an integer exit status from a result vector #(rc out err ...), list (rc out err), or bare integer.
+  (def expect-rc ((label str) (res CheckValue) (expected-rc CheckValue)) -> CheckRes
+    (let* ((rc (process-status res))
+           (out (cond
+                  ((vecp res) (vec-get-or res 1 ""))
+                  ((and (pairp res) (pairp (cdr res))) (cadr res))
+                  (t "")))
+           (err (cond
+                  ((vecp res) (vec-get-or res 2 ""))
+                  ((and (pairp res) (pairp (cdr res)) (pairp (cdr (cdr res)))) (nth 2 res))
+                  (t ""))))
+      (cond
+        ((not (numberp expected-rc))
+         (vec nil label (cat label ": expected an integer exit status, got " (format-sexp expected-rc))))
+        ((not (numberp rc))
+         (vec nil label (cat label ": result is missing an integer exit status")))
+        ((equal rc expected-rc) (vec t label ""))
+        (t
+         (vec nil label (cat label ": expected rc=" (str expected-rc)
+                             ", got rc=" (str rc)
+                             (if (and (stringp err) (fx> (len err) 0))
+                               (cat " stderr=" (trunc-str err 160))
+                               "")
+                             (if (and (stringp out) (fx> (len out) 0))
+                               (cat " stdout=" (trunc-str out 120))
+                               ""))))))))

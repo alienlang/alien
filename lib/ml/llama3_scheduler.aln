@@ -1,0 +1,1562 @@
+;;; lib/ml/llama3_scheduler.aln -- Production Llama-3 serving runtime (Wave 4 stream 2)
+;;;
+;;; A batch-invariant serving engine on top of the W3 W4A16 kernels and the SV_ verbs of
+;;; ext/ml/rt_cuda_serve_ext.h:
+;;;   * one unified ragged forward step for any mix of prefill chunks, decode tokens and speculative
+;;;     verification positions (SV_PREP metadata -> per layer: SV_RMSNORM, SV_W4_GEMM (fixed K split),
+;;;     SV_ROPE_KV fused RoPE + paged KV write (bf16, or int8/fp8 through PAGED_KV_WRITE_INT8/_FP8),
+;;;     SV_ATTN ragged paged attention, SwiGLU) captured as one CUDA Graph per padded token bucket;
+;;;   * a refcounted, content-addressed radix tree over 16-token KV blocks with LRU eviction of
+;;;     unreferenced leaves, so a shared prompt prefix is computed once and every request maps the same
+;;;     physical blocks (zero extra VRAM, zero redundant prefill);
+;;;   * continuous batching with chunked prefill: decode tokens are scheduled first every step and the
+;;;     remaining token budget is filled with prefill chunks; requests arrive, finish, abort and are
+;;;     preempted (recomputed from the cache) at any step;
+;;;   * lossless speculative decoding: a draft engine proposes K tokens, the target verifies K+1 positions
+;;;     in one forward, SV_SPEC_ACCEPT applies greedy matching or exact Leviathan/Chen rejection sampling and
+;;;     rolls the KV state back on device; the whole round is one CUDA Graph.
+;;; Every kernel is batch invariant (see rt_cuda_serve_ext.h), so the logits of a token are bit-identical
+;;; whether it is computed alone, inside a prefill chunk, after a cached prefix, in a continuous batch,
+;;; or as a speculative verification position. Engines built with 'lora (ml.llama3_lora_serve) also serve
+;;; per-request LoRA adapters (request field 8, -1 = base) in the same batch, with adapter-isolated radix roots.
+
+(module ml.llama3_scheduler
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.llama3_serve :as l3)
+  (import ml.llama3_lora_serve :as lr)
+  (export sv-config sv-config-hf sv-config-l3 sv-config-get sv-param-count
+          sv-load! sv-model-free! sv-model-cfg sv-model-weight-bytes sv-model-load-ms
+          sv-engine-new! sv-engine-free! sv-engine-get sv-engine-kv-bytes sv-engine-block-bytes
+          sv-set-row! sv-set-sampling! sv-step! sv-step-eager! sv-logits-bytes! sv-check-err!
+          sv-bt-row sv-get-i32! sv-set-i32! sv-host-forward!
+          rx-new rx-match rx-acquire rx-release rx-alloc rx-free-blocks rx-insert rx-mark-ready rx-drop
+          rx-evict-all rx-stats rx-node-count rx-nfree
+          sched-new sched-submit sched-abort sched-run! sched-step! sched-get sched-idle-p sched-stats
+          sched-release-all! sched-leak-check sched-set-gstate! sched-finish-seq sched-prune-seq
+          spec-new! spec-free! spec-start! spec-round! spec-generate! spec-get spec-stats
+          target-generate!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Transport and small helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raw command that raises on error, returning the payload.
+  (def- call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (l3/l3-call! sess cmd))
+
+  ;; Formats every element with str (strings unchanged).
+  (def- map-str ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-str (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+  ;; Space-joined tokens.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs nil) " "))
+
+  ;; Comma-joined tokens.
+  (def- csv ((xs (list any))) -> str
+    (string-join (map-str xs nil) ","))
+
+  ;; Wire token for element offset off of handle h ("h" or "h+off"; 0 stays "0").
+  (def- hoff ((h i64) (off i64)) -> str
+    (cond ((fx= h 0) "0") ((fx= off 0) (str h)) (t (cat (str h) "+" (str off)))))
+
+  ;; Allocates an uninitialized device slot.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (l3/l3-alloc! sess dt (if (fx< n 1) 1 n)))
+
+  ;; Allocates and zero-fills a slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (alloc! sess dt n)))
+      (call! sess (j (list "SV_ZERO" h (if (fx< n 1) 1 n))))
+      h))
+
+  ;; Uploads integers into an i32/u32 slot at an element offset (synchronous, outside capture).
+  (def sv-set-i32! ((sess rt/RtSession) (h i64) (off i64) (xs (list i64))) -> bool (!io !net !try)
+    (if (null xs) t (progn (call! sess (j (list "SV_SET_I32" (hoff h off) (csv xs)))) t)))
+
+  ;; Uploads floats into an f32 slot at an element offset.
+  (def- set-f32! ((sess rt/RtSession) (h i64) (off i64) (xs (list f64))) -> bool (!io !net !try)
+    (if (null xs) t (progn (call! sess (j (list "SV_SET_F32" (hoff h off) (csv xs)))) t)))
+
+  ;; Signed decimal parse (no validation; daemon replies are well formed).
+  (def- parse-i ((tk str)) -> i64
+    (if (and (fx> (len tk) 0) (fx= (byte tk 0) 45)) (fx- 0 (parse-u tk 1 0)) (parse-u tk 0 0)))
+  ;; Unsigned decimal digits from index i.
+  (def- parse-u ((tk str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len tk)) acc (parse-u tk (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte tk i) 48)))))
+  ;; Parses every token.
+  (def- parse-all ((xs (list str)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (parse-all (cdr xs) (cons (parse-i (car xs)) acc))))
+
+  ;; Raw command over the socket (replies larger than the shared ring), raising on error.
+  (def- call-sock! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (let* ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd)))
+           (okp (cat "OK " rid)))
+      (cond ((eq (car rr) 'err) (error (cat "llama3_scheduler: " cmd ": " (str (cdr rr)))))
+            ((equal (cdr rr) okp) "")
+            ((s/starts-with (cdr rr) (cat okp " ")) (sub (cdr rr) (fx+ (len okp) 1) (len (cdr rr))))
+            (t (error (cat "llama3_scheduler: " cmd " -> " (cdr rr)))))))
+
+  ;; Downloads n i32 values starting at element off of h (4096 per request; small reads use the shared ring).
+  (def sv-get-i32! ((sess rt/RtSession) (h i64) (off i64) (n i64)) -> (list i64) (!io !net !try)
+    (if (fx<= n 0)
+      nil
+      (let* ((m (imin n 4096)) (cmd (j (list "SV_GET_I32" (hoff h off) m)))
+             (vals (parse-all (s/split-char (if (fx<= m 128) (call! sess cmd) (call-sock! sess cmd)) ",") nil)))
+        (if (fx> n m) (append vals (sv-get-i32! sess h (fx+ off m) (fx- n m))) vals))))
+
+  ;; n copies of v.
+  (def- rep ((v any) (n i64)) -> (list any)
+    (rep-go v n nil))
+  ;; Accumulator of rep.
+  (def- rep-go ((v any) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
+
+  ;; Integers [a, b).
+  (def- range ((a i64) (b i64)) -> (list i64)
+    (range-go a (fx- b 1) nil))
+  ;; Accumulator of range.
+  (def- range-go ((a i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i a) acc (range-go a (fx- i 1) (cons i acc))))
+
+  ;; First n elements of xs.
+  (def- take ((xs (list any)) (n i64)) -> (list any)
+    (take-go xs n nil))
+  ;; Accumulator of take.
+  (def- take-go ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; xs without its first n elements.
+  (def- drop ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+
+  ;; Elements [a, b) of a persistent vector as a list.
+  (def- pv-slice ((pv any) (a i64) (b i64)) -> (list any)
+    (pv-slice-go pv a (fx- b 1) nil))
+  ;; Accumulator of pv-slice (walks down from i).
+  (def- pv-slice-go ((pv any) (a i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i a) acc (pv-slice-go pv a (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Persistent vector from a list.
+  (def- pv-of ((xs (list any))) -> any
+    (pv-append (pvec-empty) xs))
+  ;; Appends every element of xs to pv.
+  (def- pv-append ((pv any) (xs (list any))) -> any
+    (if (null xs) pv (pv-append (pvec-push pv (car xs)) (cdr xs))))
+
+  ;; Maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Ceiling division.
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Sum of integers.
+  (def- isum ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (isum (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Index of the first element equal to x, or -1.
+  (def- index-of ((xs (list any)) (x any) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal (car xs) x) i) (t (index-of (cdr xs) x (fx+ i 1)))))
+
+  ;; xs without the elements equal to x.
+  (def- remove ((xs (list any)) (x any)) -> (list any)
+    (remove-go xs x nil))
+  ;; Accumulator of remove.
+  (def- remove-go ((xs (list any)) (x any) (acc (list any))) -> (list any)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (remove-go (cdr xs) x acc)) (t (remove-go (cdr xs) x (cons (car xs) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Llama-family architecture as a map: rope-factor <= 1 disables Llama-3 frequency scaling; tie shares the
+  ;; embedding matrix with the LM head (Llama-3.2-1B).
+  (def sv-config ((n-layers i64) (dim i64) (n-heads i64) (n-kv i64) (head-dim i64) (ffn i64) (vocab i64)
+                  (theta f64) (eps f64) (rope-factor f64) (tie bool)) -> any
+    (map 'n-layers n-layers 'dim dim 'n-heads n-heads 'n-kv n-kv 'head-dim head-dim 'ffn ffn 'vocab vocab
+         'theta theta 'eps eps 'rope-factor rope-factor 'rope-low 1.0 'rope-high 4.0 'rope-orig 8192.0 'tie tie))
+
+  ;; Field of a configuration (or any map).
+  (def sv-config-get ((c any) (k sym)) -> any
+    (get c k))
+
+  ;; Raw JSON scalar following "key": in txt ("" when absent).
+  (def- json-raw ((txt str) (key str)) -> str
+    (let ((i (string-find txt (cat "\"" key "\"") 0)))
+      (if (fx< i 0)
+        ""
+        (let* ((c (string-find txt ":" i)) (b (skip-ws txt (fx+ c 1))) (e (scan-tok txt b)))
+          (sub txt b e)))))
+  ;; Index of the first non-blank byte at or after i.
+  (def- skip-ws ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt)) (let ((ch (byte txt i))) (or (fx= ch 32) (fx= ch 10) (fx= ch 13) (fx= ch 9))))
+      (skip-ws txt (fx+ i 1)) i))
+  ;; End of a scalar token (stops at , } ] or blank).
+  (def- scan-tok ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt))
+             (let ((ch (byte txt i))) (not (or (fx= ch 44) (fx= ch 125) (fx= ch 93) (fx= ch 32) (fx= ch 10) (fx= ch 13)))))
+      (scan-tok txt (fx+ i 1)) i))
+  ;; JSON number field as f64 (fallback when absent).
+  (def- json-f64 ((txt str) (key str) (fb f64)) -> f64
+    (let ((r (json-raw txt key))) (if (fx= (len r) 0) fb (f64 r))))
+  ;; JSON integer field (fallback when absent).
+  (def- json-int ((txt str) (key str) (fb i64)) -> i64
+    (let ((r (json-raw txt key))) (if (fx= (len r) 0) fb (parse-i r))))
+
+  ;; Reads a HuggingFace LlamaForCausalLM config.json (rope_scaling llama3 and tie_word_embeddings included).
+  (def sv-config-hf ((path str)) -> any !fs-ro
+    (let* ((txt (read-file path))
+           (dim (json-int txt "hidden_size" 4096))
+           (nh (json-int txt "num_attention_heads" 32))
+           (hd (json-int txt "head_dim" (fx/ dim nh)))
+           (scaled (s/contains txt "\"llama3\""))
+           (c (sv-config (json-int txt "num_hidden_layers" 32) dim nh (json-int txt "num_key_value_heads" nh) hd
+                         (json-int txt "intermediate_size" 14336) (json-int txt "vocab_size" 128256)
+                         (json-f64 txt "rope_theta" 10000.0) (json-f64 txt "rms_norm_eps" 0.00001)
+                         (if scaled (json-f64 txt "factor" 1.0) 1.0)
+                         (equal (json-raw txt "tie_word_embeddings") "true"))))
+      (put (put (put c 'rope-low (json-f64 txt "low_freq_factor" 1.0)) 'rope-high (json-f64 txt "high_freq_factor" 4.0))
+           'rope-orig (json-f64 txt "original_max_position_embeddings" 8192.0))))
+
+  ;; W3 L3Config of a configuration (synthetic checkpoint writer).
+  (def sv-config-l3 ((c any)) -> l3/L3Config
+    (l3/make-l3config (get c 'n-layers) (get c 'dim) (get c 'n-heads) (get c 'n-kv) (get c 'head-dim) (get c 'ffn)
+                      (get c 'vocab) (get c 'theta) (get c 'eps)))
+
+  ;; Fused QKV projection width.
+  (def- qkv-width ((c any)) -> i64
+    (fx* (fx+ (get c 'n-heads) (fx* 2 (get c 'n-kv))) (get c 'head-dim)))
+  ;; Query width.
+  (def- q-width ((c any)) -> i64 (fx* (get c 'n-heads) (get c 'head-dim)))
+  ;; K (or V) width.
+  (def- kv-width ((c any)) -> i64 (fx* (get c 'n-kv) (get c 'head-dim)))
+
+  ;; Parameter count (embedding counted once when tied).
+  (def sv-param-count ((c any)) -> i64
+    (let* ((d (get c 'dim)) (f (get c 'ffn)) (v (get c 'vocab))
+           (layer (fx+ (fx* 2 d) (fx+ (fx* (qkv-width c) d) (fx+ (fx* d (q-width c)) (fx* 3 (fx* f d)))))))
+      (fx+ (fx* (get c 'n-layers) layer) (fx+ d (fx* v (fx* d (if (get c 'tie) 1 2)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model loading: (multi-shard) HF safetensors -> bf16 embeddings/norms + W4T projections
+  ;; ---------------------------------------------------------------------------
+
+  ;; HF parameter name of layer l.
+  (def- lname ((l i64) (suffix str)) -> str
+    (cat "model.layers." (str l) "." suffix))
+
+  ;; Bytes of a W4T [n, k] matrix with f32 group-128 scales.
+  (def- w4-bytes ((n i64) (k i64)) -> i64
+    (fx+ (fx* 2 (fx* n (fx/ k 4))) (fx* 4 (fx* n (fx/ k 128)))))
+
+  ;; Opens every shard and maps tensor name -> fid: (fids . name-map).
+  (def- open-shards ((sess rt/RtSession) (files (list str)) (fids (list i64)) (names any)) -> (pair (list i64) any)
+    (!io !net !try)
+    (if (null files)
+      (cons fids names)
+      (let* ((o (st/st-open! sess (car files)))
+             (fid (if (eq (car o) 'ok) (car (cdr o)) (error (cat "llama3_scheduler: open " (car files) ": " (str (cdr o))))))
+             (ls (st/st-list! sess fid)))
+        (if (eq (car ls) 'err) (error (cat "llama3_scheduler: list " (car files))) nil)
+        (open-shards sess (cdr files) (cons fid fids) (add-names (cdr ls) fid names)))))
+  ;; Adds (name -> fid) for every listed entry.
+  (def- add-names ((ls (list any)) (fid i64) (m any)) -> any
+    (if (null ls) m (add-names (cdr ls) fid (put m (nth 1 (car ls)) fid))))
+
+  ;; fid holding a tensor (raises when absent).
+  (def- fid-of ((names any) (n str)) -> i64
+    (let ((f (get names n))) (if (null f) (error (cat "llama3_scheduler: tensor not found: " n)) f)))
+
+  ;; Loads a bf16 tensor by name.
+  (def- load-bf16! ((sess rt/RtSession) (names any) (n str)) -> i64 (!io !net !try)
+    (let ((r (st/st-load! sess (fid-of names n) n "bf16")))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_scheduler: load " n ": " (str (cdr r)))))))
+
+  ;; Loads and quantizes one fused projection (rows of parts concatenated; parts may live in different shards).
+  ;; parts: list of (name rows); returns (packed . scales).
+  (def- load-w4! ((sess rt/RtSession) (names any) (parts (list any)) (k i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((n (isum (map-rows parts nil) 0))
+           (pk (alloc! sess "u32" (fx* 256 (fx* (cdiv n 16) (fx/ k 128)))))
+           (sc (alloc! sess "f32" (fx* n (fx/ k 128))))
+           (fids (map-fids names parts nil)))
+      (if (all-same fids)
+        (let ((r (st/st-load-quant-w4! sess (car fids) pk sc 0 128 (map-names parts nil))))
+          (if (eq (car r) 'err) (error (cat "llama3_scheduler: quantize " (car (car parts)) ": " (str (cdr r)))) nil))
+        (quant-parts! sess names parts k pk sc 0))
+      (cons pk sc)))
+  ;; Rows of each part.
+  (def- map-rows ((ps (list any)) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (map-rows (cdr ps) (cons (nth 1 (car ps)) acc))))
+  ;; Names of each part.
+  (def- map-names ((ps (list any)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (map-names (cdr ps) (cons (car (car ps)) acc))))
+  ;; Shard of each part.
+  (def- map-fids ((names any) (ps (list any)) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (map-fids names (cdr ps) (cons (fid-of names (car (car ps))) acc))))
+  ;; True when every element is equal.
+  (def- all-same ((xs (list any))) -> bool
+    (cond ((null xs) t) ((null (cdr xs)) t) ((not (equal (car xs) (car (cdr xs)))) nil) (t (all-same (cdr xs)))))
+  ;; Quantizes parts one by one and copies them into the fused W4T slots (row r0 of a part maps to packed word
+  ;; r0 / 8 * 128 * G and scale r0 * G; per-row group quantization makes this identical to a fused quantization).
+  (def- quant-parts! ((sess rt/RtSession) (names any) (ps (list any)) (k i64) (pk i64) (sc i64) (r0 i64)) -> bool
+    (!io !net !try)
+    (if (null ps)
+      t
+      (let* ((nm (car (car ps))) (rows (nth 1 (car ps))) (g (fx/ k 128))
+             (tp (alloc! sess "u32" (fx* 256 (fx* (cdiv rows 16) g))))
+             (ts (alloc! sess "f32" (fx* rows g)))
+             (r (st/st-load-quant-w4! sess (fid-of names nm) tp ts 0 128 (list nm))))
+        (if (eq (car r) 'err) (error (cat "llama3_scheduler: quantize " nm ": " (str (cdr r)))) nil)
+        (if (not (fx= (fxand rows 15) 0)) (error "llama3_scheduler: split projection parts need rows % 16 == 0") nil)
+        (call! sess (j (list "SV_COPY" (hoff pk (fx* (fx/ r0 8) (fx* 128 g))) tp (fx* (fx/ rows 8) (fx* 128 g)))))
+        (call! sess (j (list "SV_COPY" (hoff sc (fx* r0 g)) ts (fx* rows g))))
+        (call! sess "SYNC")
+        (l3/l3-free-all! sess (list tp ts))
+        (quant-parts! sess names (cdr ps) k pk sc (fx+ r0 rows)))))
+
+  ;; Loads layers l..n-1 (reversed onto acc); each layer is a 10-vector of handles.
+  (def- load-layers ((sess rt/RtSession) (names any) (c any) (l i64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= l (get c 'n-layers))
+      (reverse acc)
+      (let* ((d (get c 'dim)) (f (get c 'ffn)) (kvw (kv-width c)) (qd (q-width c))
+             (an (load-bf16! sess names (lname l "input_layernorm.weight")))
+             (fn (load-bf16! sess names (lname l "post_attention_layernorm.weight")))
+             (qkv (load-w4! sess names (list (list (lname l "self_attn.q_proj.weight") qd)
+                                             (list (lname l "self_attn.k_proj.weight") kvw)
+                                             (list (lname l "self_attn.v_proj.weight") kvw)) d))
+             (o (load-w4! sess names (list (list (lname l "self_attn.o_proj.weight") d)) qd))
+             (gu (load-w4! sess names (list (list (lname l "mlp.gate_proj.weight") f) (list (lname l "mlp.up_proj.weight") f)) d))
+             (dn (load-w4! sess names (list (list (lname l "mlp.down_proj.weight") d)) f)))
+        (load-layers sess names c (fx+ l 1)
+                     (cons (vec an fn (car qkv) (cdr qkv) (car o) (cdr o) (car gu) (cdr gu) (car dn) (cdr dn)) acc)))))
+
+  ;; Every handle of the layers.
+  (def- layer-handles ((ls (list any)) (acc (list i64))) -> (list i64)
+    (if (null ls) acc (layer-handles (cdr ls) (append (vec-handles (car ls) 0 nil) acc))))
+  ;; Handles of one layer vector.
+  (def- vec-handles ((v any) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i 10) acc (vec-handles v (fx+ i 1) (cons (at v i) acc))))
+
+  ;; Closes every shard.
+  (def- close-all! ((sess rt/RtSession) (fids (list i64))) -> bool (!io !net !try)
+    (if (null fids) t (progn (st/st-close! sess (car fids)) (close-all! sess (cdr fids)))))
+
+  ;; Loads a (multi-shard) HF Llama checkpoint for configuration c: (ok . model-map). Projections and the LM head
+  ;; are quantized to W4T on the GPU; a tied LM head is quantized from model.embed_tokens.weight.
+  (def sv-load! ((sess rt/RtSession) (c any) (files (list str))) -> (pair sym any) (!io !net !try)
+    (let* ((_p (call! sess "SV_PREPARE"))
+           (_l (call! sess "L3_PREPARE"))
+           (t0 (sys-time-ns))
+           (_e (rt/rt-epoch-push sess))
+           (sh (xa-try (lambda () (open-shards sess files nil (map)))))
+           (r (if (eq (at sh 0) 'ok)
+                (xa-try (lambda () (load-body sess c (cdr (at sh 1)) t0)))
+                sh))
+           (_c (if (eq (at sh 0) 'ok) (close-all! sess (car (at sh 1))) nil)))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (get (at r 1) 'handles)))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p2 (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Loading body (raises on failure).
+  (def- load-body ((sess rt/RtSession) (c any) (names any) (t0 i64)) -> any (!io !net !try)
+    (let* ((d (get c 'dim)) (v (get c 'vocab)) (f (get c 'ffn))
+           (emb (load-bf16! sess names "model.embed_tokens.weight"))
+           (layers (load-layers sess names c 0 nil))
+           (fnorm (load-bf16! sess names "model.norm.weight"))
+           (lm (load-w4! sess names (list (list (if (get c 'tie) "model.embed_tokens.weight" "lm_head.weight") v)) d))
+           (_s (call! sess "SYNC"))
+           (hs (append (list emb fnorm (car lm) (cdr lm)) (layer-handles layers nil)))
+           (layer-bytes (fx+ (fx* 4 d) (fx+ (w4-bytes (qkv-width c) d)
+                                            (fx+ (w4-bytes d (q-width c)) (fx+ (w4-bytes (fx* 2 f) d) (w4-bytes d f)))))))
+      (map 'cfg c 'embed emb 'fnorm fnorm 'lm-p (car lm) 'lm-s (cdr lm) 'layers layers 'handles hs
+           'load-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)
+           'weight-bytes (fx+ (fx* (get c 'n-layers) layer-bytes) (fx+ (fx* 2 (fx* v d)) (fx+ (fx* 2 d) (w4-bytes v d)))))))
+
+  ;; Releases every model slot.
+  (def sv-model-free! ((sess rt/RtSession) (m any)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (get m 'handles)))
+  ;; Configuration of a model.
+  (def sv-model-cfg ((m any)) -> any (get m 'cfg))
+  ;; Device bytes of the quantized weights.
+  (def sv-model-weight-bytes ((m any)) -> i64 (get m 'weight-bytes))
+  ;; Load + quantization wall time in ms.
+  (def sv-model-load-ms ((m any)) -> f64 (get m 'load-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine: paged KV pool, unified-step buffers, per-bucket CUDA Graphs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Option with a default.
+  (def- opt ((o any) (k sym) (fb any)) -> any
+    (if (map-has o k) (get o k) fb))
+
+  ;; Field of an engine map.
+  (def sv-engine-get ((e any) (k sym)) -> any
+    (get e k))
+
+  ;; Device bytes of the KV pool.
+  (def sv-engine-kv-bytes ((e any)) -> i64 (get e 'kv-bytes))
+
+  ;; KV bytes of one 16-token block across all layers.
+  (def sv-engine-block-bytes ((e any)) -> i64 (fx/ (get e 'kv-bytes) (get e 'nblocks)))
+
+  ;; Padded token buckets: 1 2 4 8 16, multiples of 16 up to 128, multiples of 64 up to tmax, plus tmax. GEMMs run in
+  ;; 64-row slices (remainder slices use the 16/32/64-row kernels), so padding stays below one slice step.
+  (def- buckets ((tmax i64)) -> (list i64)
+    (let ((ps (bucket-go 1 tmax nil)))
+      (if (fx= (car (reverse ps)) tmax) ps (append ps (list tmax)))))
+  ;; Bucket sizes <= tmax starting at p.
+  (def- bucket-go ((p i64) (tmax i64) (acc (list i64))) -> (list i64)
+    (if (fx> p tmax)
+      (reverse acc)
+      (bucket-go (cond ((fx< p 16) (fx* p 2)) ((fx< p 128) (fx+ p 16)) (t (fx+ p 64))) tmax (cons p acc))))
+  ;; Smallest bucket >= n.
+  (def- bucket-of ((bs (list i64)) (n i64)) -> i64
+    (cond ((null bs) -1) ((fx>= (car bs) n) (car bs)) (t (bucket-of (cdr bs) n))))
+
+  ;; Attention tiles needed by a T-token step (at most one partial tile per segment).
+  (def- tiles-for ((e any) (tt i64)) -> i64
+    (fx+ (cdiv tt 16) (fx+ (imin tt (get e 'max-seqs)) 1)))
+
+  ;; Largest SV_W4_PLAN workspace per row over the engine projections.
+  (def- ws-per-row ((sess rt/RtSession) (shapes (list any)) (acc i64)) -> i64 (!io !net !try)
+    (if (null shapes)
+      acc
+      (let* ((p (s/split-ws (call! sess (j (list "SV_W4_PLAN" (car (car shapes)) (nth 1 (car shapes)))))))
+             (w (parse-i (nth 1 p))))
+        (ws-per-row sess (cdr shapes) (imax acc w)))))
+
+  ;; Allocates n per-layer pools (reversed).
+  (def- pools! ((sess rt/RtSession) (dt str) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (pools! sess dt (fx- n 1) numel (cons (zalloc! sess dt numel) acc))))
+
+  ;; Builds an engine: opts 'max-seqs (block-table rows, <= 256), 'max-ctx (positions), 'tmax (tokens per step,
+  ;; <= 1024), 'rmax (logits rows), 'nblocks (KV pool), 'kv-dtype ('bf16 'int8 'fp8), 'cb (attention key chunk in
+  ;; 16-token blocks), 'stochastic (sampling buffers), 'graphs (capture one CUDA Graph per token bucket), 'fast (W3 GEMM plans
+  ;; for <= 64-row steps: fastest kernels, not batch invariant; meant for speculative draft engines), 'lora (adapter pool of
+  ;; lr-pool-new!: per-request adapters through a second set of graphs), 'dense (prefill weight cache: steps of >= 'dense-min
+  ;; tokens, default 96, run cuBLASLt GEMMs on bf16 weights dequantized once from the W4T codes; not batch invariant
+  ;; across that threshold, needs no LoRA).
+  (def sv-engine-new! ((sess rt/RtSession) (md any) (opts any)) -> (pair sym any) (!io !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (engine-body sess md opts)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (get (at r 1) 'handles)))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Engine construction (raises on failure).
+  (def- engine-body ((sess rt/RtSession) (md any) (opts any)) -> any (!io !net !try)
+    (let* ((c (get md 'cfg)) (d (get c 'dim)) (hq (get c 'n-heads)) (hkv (get c 'n-kv)) (hd (get c 'head-dim))
+           (half (fx/ hd 2)) (f (get c 'ffn)) (v (get c 'vocab)) (nl (get c 'n-layers))
+           (qw (qkv-width c)) (qd (q-width c)) (kvw (kv-width c))
+           (ns (opt opts 'max-seqs 8)) (pmax (opt opts 'max-ctx 4096)) (mbps (cdiv pmax 16))
+           (tmax (opt opts 'tmax 256)) (rmax (imax ns (opt opts 'rmax ns)))
+           (nblocks (opt opts 'nblocks (fx* ns mbps))) (kdt (opt opts 'kv-dtype 'bf16))
+           (cb (opt opts 'cb 16)) (nchunk (cdiv mbps cb)) (sto (opt opts 'stochastic nil))
+           (_chk (if (or (fx< ns 1) (fx> ns 256) (fx< tmax 1) (fx> tmax 1024) (fx< pmax 16) (fx> rmax 4096)
+                         (not (or (eq kdt 'bf16) (eq kdt 'int8) (eq kdt 'fp8))))
+                   (error "llama3_scheduler: engine needs 1 <= max-seqs <= 256, 1 <= tmax <= 1024, max-ctx >= 16, kv-dtype bf16|int8|fp8")
+                   nil))
+           (_t (call! sess "L3_TRIM_POOL"))
+           (_p (call! sess "SV_PREPARE"))
+           (quant (not (eq kdt 'bf16)))
+           (pool (fx* nblocks (fx* hkv (fx* 16 hd))))
+           (spool (fx* nblocks (fx* hkv 16)))
+           (kc (pools! sess (if quant "u8" "bf16") nl pool nil))
+           (vc (pools! sess (if quant "u8" "bf16") nl pool nil))
+           (ks (if quant (pools! sess "f16" nl spool nil) nil))
+           (vs (if quant (pools! sess "f16" nl spool nil) nil))
+           (kv-bytes (if quant (fx* 2 (fx* nl (fx+ pool (fx* 2 spool)))) (fx* 4 (fx* nl pool))))
+           (cos-tab (alloc! sess "f32" (fx* pmax half))) (sin-tab (alloc! sess "f32" (fx* pmax half)))
+           (_rt (call! sess (j (list "SV_ROPE_TABLE" cos-tab sin-tab pmax half (get c 'theta) (get c 'rope-factor)
+                                     (get c 'rope-low) (get c 'rope-high) (get c 'rope-orig)))))
+           (maxtiles (fx+ (cdiv tmax 16) (fx+ (imin tmax ns) 1)))
+           (meta (zalloc! sess "i32" (fx+ tmax (fx+ rmax (fx* 4 ns)))))
+           (bt (alloc! sess "i32" (fx* ns mbps)))
+           (_bt (sv-set-i32! sess bt 0 (rep -1 (fx* ns mbps))))
+           (tpos (zalloc! sess "i32" tmax)) (slots (zalloc! sess "i32" tmax))
+           (cos-rows (zalloc! sess "f32" (fx* tmax half))) (sin-rows (zalloc! sess "f32" (fx* tmax half)))
+           (rseq (zalloc! sess "i32" rmax)) (rpos (zalloc! sess "i32" rmax))
+           (tiles (zalloc! sess "i32" (fx+ 1 (fx* 4 maxtiles)))) (err (zalloc! sess "i32" 1))
+           (temp (zalloc! sess "f32" ns)) (topp (zalloc! sess "f32" ns)) (seeds (zalloc! sess "i32" (fx* 2 ns)))
+           (h (zalloc! sess "bf16" (fx* tmax d))) (xn (zalloc! sess "bf16" (fx* tmax d)))
+           (qkv (zalloc! sess "bf16" (fx* tmax qw))) (q (zalloc! sess "bf16" (fx* tmax qd)))
+           (attn (zalloc! sess "bf16" (fx* tmax qd)))
+           (knew (if quant (zalloc! sess "bf16" (fx* tmax kvw)) 0)) (vnew (if quant (zalloc! sess "bf16" (fx* tmax kvw)) 0))
+           (gu (zalloc! sess "bf16" (fx* tmax (fx* 2 f)))) (act (zalloc! sess "bf16" (fx* tmax f)))
+           (xl (zalloc! sess "bf16" (fx* rmax d))) (logits (zalloc! sess "f32" (fx* rmax v)))
+           (probs (if sto (zalloc! sess "f32" (fx* rmax v)) 0)) (tok (zalloc! sess "i32" rmax))
+           (wsr (ws-per-row sess (list (list qw d) (list d qd) (list (fx* 2 f) d) (list d f) (list v d)) 0))
+           (fast (opt opts 'fast nil))
+           (ws (alloc! sess "f32" (imax 1 (if fast (imax (fx* 16 (fx* (imin tmax 64) (imax qw (imax d (fx* 2 f)))))
+                                                          (fx* 2 (fx* (imin tmax 64) v)))
+                                               (fx* wsr (imin tmax 64))))))
+           (am-pv (zalloc! sess "f32" (fx* rmax 32))) (am-pi (zalloc! sess "i32" (fx* rmax 32))) (am-sem (zalloc! sess "i32" rmax))
+           (sem (zalloc! sess "i32" (fx+ 8 (cdiv (imax v (fx* 2 f)) 128))))
+           (aws (alloc! sess "f32" (fx* maxtiles (fx* hq (fx* nchunk (fx* 16 (fx+ hd 2)))))))
+           (asem (zalloc! sess "i32" (fx* maxtiles hkv)))
+           (lora (opt opts 'lora nil)) (lsc (if lora (lr/lr-scratch! sess lora c tmax) (map 'handles nil)))
+           (gr (opt opts 'grammar nil))
+           (_gp (if gr (call! sess "GRAMMAR_PREPARE") ""))
+           (dense (if (and (opt opts 'dense nil) (null lora)) (dense-weights! sess c (get md 'layers) nil) nil))
+           (proj (if (null dense) 0 (zalloc! sess "bf16" (fx* tmax d))))
+           (hs (append (get lsc 'handles) kc (append vc (append ks (append vs (list cos-tab sin-tab meta bt tpos slots cos-rows sin-rows rseq rpos
+                                                                 tiles err temp topp seeds h xn qkv q attn gu act xl logits
+                                                                 tok ws sem aws asem am-pv am-pi am-sem))))))
+           (hs2 (append (dense-handles dense (if (null dense) nil (list proj)))
+                        (append (if quant (list knew vnew) nil) (append (if sto (list probs) nil) hs))))
+           (e0 (map 'model md 'cfg c 'max-seqs ns 'max-ctx pmax 'mbps mbps 'tmax tmax 'rmax rmax 'nblocks nblocks
+                    'kv-dtype kdt 'cb cb 'nchunk nchunk 'maxtiles maxtiles 'kc kc 'vc vc 'ks ks 'vs vs 'kv-bytes kv-bytes
+                    'cos-tab cos-tab 'sin-tab sin-tab 'meta meta 'bt bt 'tpos tpos 'slots slots 'cos-rows cos-rows
+                    'sin-rows sin-rows 'rseq rseq 'rpos rpos 'tiles tiles 'err err 'temp temp 'topp topp 'seeds seeds
+                    'h h 'xn xn 'qkv qkv 'q q 'attn attn 'knew knew 'vnew vnew 'gu gu 'act act 'xl xl 'logits logits
+                    'probs probs 'tok tok 'ws ws 'sem sem 'aws aws 'asem asem 'handles hs2 'graphs (map)
+                    'fast fast 'am-pv am-pv 'am-pi am-pi 'am-sem am-sem 'lora lora 'lsc lsc 'lgraphs (map)
+                    'grammar gr 'buckets (buckets tmax) 'steps 0 'dense dense 'proj proj
+                    'dense-min (imax 1 (opt opts 'dense-min 96)))))
+      ;; Eager warm-up (all padding) loads every kernel module before any capture.
+      (host-forward! sess e0 1)
+      (if lora (host-forward! sess (put e0 'lora-cap t) 1) nil)
+      (dense-prepare! sess e0 (get e0 'buckets))
+      (call! sess "SYNC")
+      (let ((e1 (if (opt opts 'graphs t) (capture-all! sess e0 (get e0 'buckets) 'graphs) e0)))
+        (if (and lora (opt opts 'graphs t)) (put (capture-all! sess (put e1 'lora-cap t) (get e1 'buckets) 'lgraphs) 'lora-cap nil) e1))))
+
+  ;; Dequantizes every layer's four W4T projections to bf16 [N, K] once (the weights of the llama3_serve prefill path):
+  ;; per layer (qkv o gate-up down).
+  (def- dense-weights! ((sess rt/RtSession) (c any) (ls (list any)) (acc (list any))) -> (list any) (!io !net !try)
+    (if (null ls)
+      (reverse acc)
+      (let* ((ly (car ls)) (d (get c 'dim)) (f (get c 'ffn)) (qd (q-width c))
+             (wq (dequant! sess (at ly 2) (at ly 3) (qkv-width c) d)) (wo (dequant! sess (at ly 4) (at ly 5) d qd))
+             (wg (dequant! sess (at ly 6) (at ly 7) (fx* 2 f) d)) (wd (dequant! sess (at ly 8) (at ly 9) d f)))
+        (dense-weights! sess c (cdr ls) (cons (list wq wo wg wd) acc)))))
+  ;; One bf16 [n, k] slot dequantized from W4T packed codes and group scales.
+  (def- dequant! ((sess rt/RtSession) (pk i64) (sc i64) (n i64) (k i64)) -> i64 (!io !net !try)
+    (let ((w (alloc! sess "bf16" (fx* n k))))
+      (call! sess (j (list "L3_W4_DEQUANT" pk sc w n k)))
+      w))
+  ;; Handles of the dense weight cache onto acc.
+  (def- dense-handles ((ws (list any)) (acc (list i64))) -> (list i64)
+    (if (null ws) acc (dense-handles (cdr ws) (append (car ws) acc))))
+  ;; Tunes the cuBLASLt plans of every dense bucket before capture (cold shapes cannot be captured).
+  (def- dense-prepare! ((sess rt/RtSession) (e any) (bs (list i64))) -> bool (!io !net !try)
+    (cond
+      ((or (null bs) (null (get e 'dense))) t)
+      ((fx< (car bs) (get e 'dense-min)) (dense-prepare! sess e (cdr bs)))
+      (t (let* ((c (get e 'cfg)) (d (get c 'dim)) (f (get c 'ffn)) (w (car (get e 'dense))) (tt (car bs)))
+           (call! sess (j (list "LT_GEMM_PREPARE" "none" (get e 'xn) (nth 0 w) (get e 'qkv) tt (qkv-width c) d 0 1 0 0)))
+           (call! sess (j (list "LT_GEMM_PREPARE" "none" (get e 'attn) (nth 1 w) (get e 'proj) tt d (q-width c) 0 1 0 0)))
+           (call! sess (j (list "LT_GEMM_PREPARE" "none" (get e 'xn) (nth 2 w) (get e 'gu) tt (fx* 2 f) d 0 1 0 0)))
+           (call! sess (j (list "LT_GEMM_PREPARE" "none" (get e 'act) (nth 3 w) (get e 'proj) tt d f 0 1 0 0)))
+           (dense-prepare! sess e (cdr bs))))))
+
+  ;; Captures the host-mode forward of every bucket into graph map key ('graphs, or 'lgraphs for LoRA steps).
+  (def- capture-all! ((sess rt/RtSession) (e any) (bs (list i64)) (key sym)) -> any (!io !net !try)
+    (if (null bs)
+      e
+      (let* ((_t (call! sess "L3_TRIM_POOL"))
+             (_b (let ((r (cg/cg-begin! sess))) (if (eq (car r) 'err) (error (cat "graph begin: " (str (cdr r)))) nil)))
+             (cap (xa-try (lambda () (host-forward! sess e (car bs)))))
+             (gid (if (eq (at cap 0) 'ok)
+                    (let ((r (cg/cg-end! sess))) (if (eq (car r) 'err) (error (cat "graph end: " (str (cdr r)))) (cdr r)))
+                    (progn (cg/cg-end! sess) (error (cat "llama3_scheduler: capture failed: " (str (at cap 1))))))))
+        (capture-all! sess (put e key (put (get e key) (car bs) gid)) (cdr bs) key))))
+
+  ;; Host-mode forward for a padded bucket of tt tokens (public hook for custom CUDA-Graph capture).
+  (def sv-host-forward! ((sess rt/RtSession) (e any) (tt i64)) -> bool (!io !net !try)
+    (host-forward! sess e tt))
+
+  ;; Host-mode forward for a padded bucket of tt tokens.
+  (def- host-forward! ((sess rt/RtSession) (e any) (tt i64)) -> bool (!io !net !try)
+    (let* ((rr (imin tt (get e 'rmax))) (pr (get e 'probs)))
+      (forward-ops! sess e tt rr 0 (get e 'max-seqs) 0 0 (list "0" "0" "0" "0")
+                    (list (get e 'tok) 1 0 pr 0 0 0))))
+
+  ;; Emits one forward: SV_PREP (mode 0 host segments / 1-3 speculative) -> embedding -> layers -> final norm of the
+  ;; logits rows -> LM head -> SV_SAMPLE. sp = (sp-pos sp-prev sp-cur sp-draft) tokens; smp = (out ostride ooff
+  ;; probs-handle cfg-or-pstride poff purpose).
+  (def- forward-ops! ((sess rt/RtSession) (e any) (tt i64) (rr i64) (mode i64) (nseg i64) (kk i64) (step i64)
+                      (sp (list any)) (smp (list any))) -> bool (!io !net !try)
+    (let* ((md (get e 'model))
+           (c (get md 'cfg))
+           (d (get c 'dim))
+           (v (get c 'vocab))
+           (half (fx/ (get c 'head-dim) 2))
+           (meta (get e 'meta))
+           (tmax (get e 'tmax))
+           (rmax (get e 'rmax))
+           (ns (get e 'max-seqs))
+           (sb (fx+ tmax rmax))
+           (segs (if (fx= mode 0)
+                   (list (hoff meta sb) (hoff meta (fx+ sb ns)) (hoff meta (fx+ sb (fx* 2 ns))) (hoff meta (fx+ sb (fx* 3 ns))))
+                   (list "0" "0" "0" "0")))
+           (mt (tiles-for e tt))
+           (pr (nth 3 smp))
+           (pstride
+             (cond
+               ((fx= pr 0) 0)
+               ((fx= (nth 4 smp) 0) v)
+               (t (nth 4 smp)))))
+      (call! sess (j (append (list "SV_PREP" mode tt nseg rr kk step) (append segs (append sp
+                       (list (hoff meta 0) (hoff meta tmax) (get e 'bt) (get e 'mbps) (get e 'nblocks) (get e 'cos-tab)
+                             (get e 'sin-tab) half (get e 'max-ctx) (get e 'tpos) (get e 'slots) (get e 'cos-rows)
+                             (get e 'sin-rows) (get e 'rseq) (get e 'rpos) (get e 'tiles) mt (get e 'err)))))))
+      (call! sess (j (list "XFORM_EMBED_FWD" (get md 'embed) (hoff meta 0) 0 (get e 'h) tt d 1 1 0 v 0)))
+      ;; LoRA forwards group the step's rows by adapter once (lr/lr-plan!) for every projection's SV_LORA_SGMV.
+      (layers-ops! sess (if (get e 'lora-cap) (progn (lr/lr-plan! sess e tt) (put e 'lora-planned t)) e) (get md 'layers) (get e 'kc)
+                   (get e 'vc) (get e 'ks) (get e 'vs) tt mt 0 (if (fx>= tt (get e 'dense-min)) (get e 'dense) nil))
+      (call! sess (j (list "SV_RMSNORM" (get e 'h) (hoff meta tmax) (get md 'fnorm) (get e 'xl) rr d (get c 'eps))))
+      (call! sess (j (list (gemm-verb e rr) (get e 'xl) (get md 'lm-p) (get md 'lm-s) 0 (get e 'logits) (get e 'ws) (get e 'sem)
+                           rr v d 0)))
+      ;; Optional GPU-native constrained grammar bitmasking before sampling (zero host sync).
+      (let ((gr (get e 'grammar)))
+        (if (not (null gr))
+          (call! sess (j (list "GRAMMAR_APPLY_MASK_F32" (get e 'logits) (get gr 'states) (get gr 'bitmask)
+                               (get gr 'row-map) rr v (get gr 'num-states) ns (get gr 'err))))
+          nil))
+      ;; Greedy-only launches (no probability buffer) take the exact multi-CTA argmax; otherwise per-row sampling.
+      (if (fx= pr 0)
+        (call! sess (j (list "SV_ARGMAX" (get e 'logits) rr v (get e 'am-pv) (get e 'am-pi) (get e 'am-sem) (nth 0 smp) (nth 1 smp)
+                             (nth 2 smp) 32)))
+        (call! sess (j (list "SV_SAMPLE" (get e 'logits) rr v (get e 'rseq) (get e 'temp) (get e 'topp) (get e 'seeds) (get e 'rpos)
+                             (nth 6 smp) pr pstride (nth 5 smp) (nth 0 smp) (nth 1 smp) (nth 2 smp)))))
+      ;; Optional on-GPU O(1) FSM state advance inside the same CUDA Graph.
+      (let ((gr (get e 'grammar)))
+        (if (and (not (null gr)) (get gr 'advance))
+          (call! sess (j (list "GRAMMAR_ADVANCE_STATE" (get gr 'states) (nth 0 smp) (get gr 'next)
+                               (get gr 'row-map) rr v (get gr 'num-states) ns (get gr 'err))))
+          nil))
+      t))
+
+  ;; GEMM verb of an engine for tt rows: target engines always use the batch-invariant SV_W4_GEMM; 'fast engines (drafts,
+  ;; whose numerics never affect the output distribution) use the W3 L3_W4_GEMM default plans (M=1 GEMV) when tt <= 64.
+  (def- gemm-verb ((e any) (tt i64)) -> str
+    (if (and (get e 'fast) (fx<= tt 64)) "L3_W4_GEMM" "SV_W4_GEMM"))
+
+  ;; Emits every decoder layer.
+  ;; dws: the dense weights of layers l.. when the step runs the cuBLASLt path (nil: W4 GEMMs).
+  (def- layers-ops! ((sess rt/RtSession) (e any) (ls (list any)) (kcs (list i64)) (vcs (list i64)) (kss (list i64))
+                     (vss (list i64)) (tt i64) (mt i64) (l i64) (dws (list any))) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (progn
+        (layer-ops! sess e (car ls) (car kcs) (car vcs) (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)) tt mt l
+                    (if (null dws) nil (car dws)))
+        (layers-ops! sess e (cdr ls) (cdr kcs) (cdr vcs) (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) tt mt
+                     (fx+ l 1) (if (null dws) nil (cdr dws))))))
+
+  ;; One decoder layer (index l) over the tt tokens of the step; projections go through lr/lr-proj! (plain GEMM, or the
+  ;; LoRA path while capturing / running a LoRA step); dw = (qkv o gate-up down) bf16 weights selects cuBLASLt GEMMs, the
+  ;; residual adds then run as L3_ADD_RMSNORM_BF16 (h += proj in place, fused with the next norm).
+  (def- layer-ops! ((sess rt/RtSession) (e any) (ly any) (kc i64) (vc i64) (ks i64) (vs i64) (tt i64) (mt i64) (l i64)
+                    (dw (list i64))) -> bool (!io !net !try)
+    (let* ((c (get e 'cfg)) (d (get c 'dim)) (hq (get c 'n-heads)) (hkv (get c 'n-kv)) (hd (get c 'head-dim))
+           (f (get c 'ffn)) (qw (qkv-width c)) (qd (q-width c)) (eps (get c 'eps)) (kdt (get e 'kv-dtype))
+           (h (get e 'h)) (xn (get e 'xn)) (qkv (get e 'qkv))
+           (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
+      (call! sess (j (list "SV_RMSNORM" h 0 (at ly 0) xn tt d eps)))
+      (if (null dw)
+        (lr/lr-proj! sess e (gemm-verb e tt) 'qkv l xn (at ly 2) (at ly 3) 0 qkv tt qw d)
+        (call! sess (j (list "LT_GEMM" "none" xn (nth 0 dw) qkv tt qw d 0 1 0 0))))
+      (if (eq kdt 'bf16)
+        (call! sess (j (list "SV_ROPE_KV" qkv tt hq hkv hd (get e 'cos-rows) (get e 'sin-rows) (get e 'slots) (get e 'q)
+                             kc vc 0 0)))
+        (progn
+          (call! sess (j (list "SV_ROPE_KV" qkv tt hq hkv hd (get e 'cos-rows) (get e 'sin-rows) (get e 'slots) (get e 'q)
+                               0 0 (get e 'knew) (get e 'vnew))))
+          (call! sess (j (list (if (eq kdt 'int8) "PAGED_KV_WRITE_INT8" "PAGED_KV_WRITE_FP8") (get e 'knew) (get e 'vnew)
+                               kc vc ks vs (get e 'slots) hkv hd 16)))))
+      (call! sess (j (list "SV_ATTN" (str kdt) (get e 'q) kc vc ks vs (get e 'bt) (get e 'mbps) (get e 'tiles) (get e 'tpos)
+                           hq hkv hd sc (get e 'cb) (get e 'nchunk) mt (get e 'aws) (get e 'asem) (get e 'attn))))
+      (if (null dw)
+        (progn
+          (lr/lr-proj! sess e (gemm-verb e tt) 'o l (get e 'attn) (at ly 4) (at ly 5) h h tt d qd)
+          (call! sess (j (list "SV_RMSNORM" h 0 (at ly 1) xn tt d eps)))
+          (lr/lr-proj! sess e (gemm-verb e tt) 'gu l xn (at ly 6) (at ly 7) 0 (get e 'gu) tt (fx* 2 f) d))
+        (let ((pj (get e 'proj)))
+          (call! sess (j (list "LT_GEMM" "none" (get e 'attn) (nth 1 dw) pj tt d qd 0 1 0 0)))
+          (call! sess (j (list "L3_ADD_RMSNORM_BF16" h pj (at ly 1) h xn tt d eps)))
+          (call! sess (j (list "LT_GEMM" "none" xn (nth 2 dw) (get e 'gu) tt (fx* 2 f) d 0 1 0 0)))))
+      (call! sess (j (list "SWIGLU_SPLIT_FWD" (get e 'gu) (get e 'act) tt f 0)))
+      (if (null dw)
+        (lr/lr-proj! sess e (gemm-verb e tt) 'dn l (get e 'act) (at ly 8) (at ly 9) h h tt d f)
+        (progn
+          (call! sess (j (list "LT_GEMM" "none" (get e 'act) (nth 3 dw) (get e 'proj) tt d f 0 1 0 0)))
+          (call! sess (j (list "L3_ADD_RMSNORM_BF16" h (get e 'proj) 0 h xn tt d eps)))))
+      t))
+
+  ;; Frees the engine graphs and slots (the model stays loaded).
+  (def sv-engine-free! ((sess rt/RtSession) (e any)) -> bool (!io !net !try)
+    (free-graphs! sess (get e 'graphs) (map-keys (get e 'graphs)))
+    (free-graphs! sess (get e 'lgraphs) (map-keys (get e 'lgraphs)))
+    (l3/l3-free-all! sess (get e 'handles)))
+  ;; Frees every graph id of the map.
+  (def- free-graphs! ((sess rt/RtSession) (g any) (ks (list any))) -> bool (!io !net !try)
+    (if (null ks) t (progn (cg/cg-free! sess (get g (car ks))) (free-graphs! sess g (cdr ks)))))
+
+  ;; Block-table row of n entries (padded with -1).
+  (def sv-bt-row ((blocks (list i64)) (n i64)) -> (list i64)
+    (append (take blocks n) (rep -1 (fx- n (imin n (length blocks))))))
+
+  ;; Publishes the block list of block-table row r.
+  (def sv-set-row! ((sess rt/RtSession) (e any) (r i64) (blocks (list i64))) -> bool (!io !net !try)
+    (sv-set-i32! sess (get e 'bt) (fx* r (get e 'mbps)) (sv-bt-row blocks (get e 'mbps))))
+
+  ;; Sampling parameters of row r: temperature (<= 0 greedy), top-p and Philox seed.
+  (def sv-set-sampling! ((sess rt/RtSession) (e any) (r i64) (temp f64) (topp f64) (seed i64)) -> bool (!io !net !try)
+    (set-f32! sess (get e 'temp) r (list temp))
+    (set-f32! sess (get e 'topp) r (list topp))
+    (sv-set-i32! sess (get e 'seeds) (fx* 2 r) (list (fxand seed 2147483647) (fxand (fxshr seed 31) 2147483647))))
+
+  ;; Raises (after clearing it) when SV_PREP flagged a malformed step.
+  (def sv-check-err! ((sess rt/RtSession) (e any)) -> bool (!io !net !try)
+    (let ((v (car (sv-get-i32! sess (get e 'err) 0 1))))
+      (if (fx= v 0)
+        t
+        (progn (sv-set-i32! sess (get e 'err) 0 (list 0))
+               (error (cat "llama3_scheduler: step metadata fault (err=" (str v) ")"))))))
+
+  ;; Builds the host metadata image [ids(tmax) | lidx(rmax) | seg_row | seg_pos0 | seg_n | seg_tok0] for segments
+  ;; (row pos0 tokens want-logits): (image n-tokens n-logits-rows).
+  (def- meta-image ((e any) (segs (list any))) -> (list any)
+    (let* ((tmax (get e 'tmax))
+           (rmax (get e 'rmax))
+           (ns (get e 'max-seqs))
+           (r (meta-go segs 0 nil nil nil nil nil nil))
+           (ids (nth 0 r))
+           (lidx (nth 1 r))
+           (tt (length ids))
+           (nl (length lidx)))
+      (if (or (fx> tt tmax) (fx> nl rmax) (fx> (length segs) ns))
+        (error "llama3_scheduler: step exceeds tmax, rmax or max-seqs")
+        nil)
+      (list (append ids (append (rep 0 (fx- tmax tt))
+                                (append lidx (append (rep 0 (fx- rmax nl))
+                                                     (append (pad0 (nth 2 r) ns) (append (pad0 (nth 3 r) ns)
+                                                                                         (append (pad0 (nth 4 r) ns) (pad0 (nth 5 r) ns))))))))
+            tt nl)))
+  ;; List padded with zeros to n.
+  (def- pad0 ((xs (list i64)) (n i64)) -> (list i64)
+    (append xs (rep 0 (fx- n (length xs)))))
+  ;; Accumulates ids, lidx, rows, pos0s, ns, tok0s (ids/lists reversed until the end).
+  (def- meta-go ((segs (list any)) (t0 i64) (ids (list i64)) (lidx (list i64)) (rows (list i64)) (p0 (list i64))
+                 (ns (list i64)) (tk (list i64))) -> (list any)
+    (if (null segs)
+      (list (reverse ids) (reverse lidx) (reverse rows) (reverse p0) (reverse ns) (reverse tk))
+      (let* ((sg (car segs)) (toks (nth 2 sg)) (n (length toks)))
+        (meta-go (cdr segs) (fx+ t0 n) (rev-onto toks ids) (if (nth 3 sg) (cons (fx- (fx+ t0 n) 1) lidx) lidx)
+                 (cons (nth 0 sg) rows) (cons (nth 1 sg) p0) (cons n ns) (cons t0 tk)))))
+  ;; Reverses xs onto acc.
+  (def- rev-onto ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Unified ragged step over segments (row pos0 tokens want-logits [adapter]): uploads the metadata, replays the bucket graph
+  ;; and returns the sampled token of every want-logits segment (in order). Positions pos0.. of row must have blocks.
+  (def sv-step! ((sess rt/RtSession) (e any) (segs (list any))) -> (list i64) (!io !net !try)
+    (step-go sess e segs t))
+
+  ;; sv-step! with eager (uncaptured) kernels (graph parity checks).
+  (def sv-step-eager! ((sess rt/RtSession) (e any) (segs (list any))) -> (list i64) (!io !net !try)
+    (step-go sess e segs nil))
+
+  ;; Want-logits row indices padded with -1 to rmax for indirect grammar masking.
+  (def- gr-row-map ((segs (list any)) (rmax i64) (acc (list i64))) -> (list i64)
+    (if (null segs)
+      (let ((rs (reverse acc))) (append rs (rep -1 (fx- rmax (length rs)))))
+      (let ((sg (car segs)))
+        (gr-row-map (cdr segs) rmax
+                    (if (nth 3 sg)
+                      (cons (if (and (fx> (length sg) 5) (not (nth 5 sg))) -1 (nth 0 sg)) acc)
+                      acc)))))
+
+  ;; Step body.
+  (def- step-go ((sess rt/RtSession) (e any) (segs (list any)) (use-graph bool)) -> (list i64) (!io !net !try)
+    (let* ((mi (meta-image e segs)) (tt (nth 1 mi)) (nl (nth 2 mi))
+           (tb (bucket-of (get e 'buckets) (imax tt 1)))
+           (lo (lr/lr-step-lora-p e segs))
+           (gr (get e 'grammar))
+           (gid (get (get e (if lo 'lgraphs 'graphs)) tb)))
+      (sv-set-i32! sess (get e 'meta) 0 (nth 0 mi))
+      (if (and (not (null gr)) (fx> (get gr 'row-map) 0))
+        (sv-set-i32! sess (get gr 'row-map) 0 (gr-row-map segs (get e 'rmax) nil))
+        nil)
+      (if lo (lr/lr-upload-ids! sess e segs tb) nil)
+      (if (and use-graph (not (null gid)))
+        (let ((r (cg/cg-run! sess gid nil 1))) (if (eq (car r) 'err) (error (cat "graph run: " (str (cdr r)))) nil))
+        (host-forward! sess (if lo (put e 'lora-cap t) e) tb))
+      (if (fx> nl 0) (sv-get-i32! sess (get e 'tok) 0 nl) nil)))
+
+  ;; Raw bytes of the f32 logits buffer [rmax, V] of the last step (row r of a step = its r-th want-logits segment).
+  (def sv-logits-bytes! ((sess rt/RtSession) (e any)) -> str (!io !fs-ro !net !try)
+    (let ((r (rt/rt-download-bytes sess (get e 'logits))))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_scheduler: logits download: " (str (cdr r)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Radix prefix cache: refcounted, content-addressed tree of 16-token KV blocks with LRU eviction
+  ;; ---------------------------------------------------------------------------
+  ;; A node is one full KV block; its identity is (parent node, 16 token ids), so a path from the root names a
+  ;; unique token prefix and two requests with the same prefix walk to the same physical blocks. ref counts the
+  ;; live sequences mapping the block; ready is nil while the owner is still computing it (other requests wait
+  ;; instead of recomputing). Unreferenced ready leaves are evicted in LRU order when the free list runs dry.
+
+  ;; Fresh cache over physical blocks 0..nblocks-1.
+  (def rx-new ((nblocks i64)) -> any
+    (map 'nodes (map) 'child (map) 'free (range 0 nblocks) 'nfree nblocks 'clock 0 'next 1 'nblocks nblocks 'evictions 0))
+
+  ;; Content key of a child block.
+  (def- rx-key ((parent i64) (toks (list any))) -> str
+    (cat (str parent) ":" (csv toks)))
+
+  ;; Node record of id.
+  (def- rx-node ((c any) (id i64)) -> any
+    (get (get c 'nodes) id))
+
+  ;; Physical block of node id.
+  (def- rx-block ((c any) (id i64)) -> i64
+    (get (rx-node c id) 'block))
+
+  ;; Number of free blocks.
+  (def rx-nfree ((c any)) -> i64 (get c 'nfree))
+
+  ;; Number of tree nodes (cached blocks).
+  (def rx-node-count ((c any)) -> i64 (map-len (get c 'nodes)))
+
+  ;; Walks the full 16-token blocks of toks (pvec) from the root, up to max-blocks: (ids status); status 'wait when
+  ;; the next block is still being computed by another owner.
+  (def rx-match ((c any) (toks any) (max-blocks i64) (owner i64)) -> (list any)
+    (rx-match-go c toks 0 max-blocks 0 owner nil))
+  ;; rx-match from the root of an adapter (lr/lr-root: 0 base, -(a + 1) adapter a).
+  (def- rx-match-at ((c any) (toks any) (max-blocks i64) (root i64) (owner i64)) -> (list any)
+    (rx-match-go c toks 0 max-blocks root owner nil))
+  ;; Walk body.
+  (def- rx-match-go ((c any) (toks any) (i i64) (maxb i64) (parent i64) (owner i64) (acc (list i64))) -> (list any)
+    (if (fx>= i maxb)
+      (list (reverse acc) 'ok)
+      (let ((id (get (get c 'child) (rx-key parent (pv-slice toks (fx* i 16) (fx* (fx+ i 1) 16))))))
+        (cond ((null id) (list (reverse acc) 'ok))
+              ((not (get (rx-node c id) 'ready))
+               (list (reverse acc) (if (fx= (get (rx-node c id) 'owner) owner) 'ok 'wait)))
+              (t (rx-match-go c toks (fx+ i 1) maxb id owner (cons id acc)))))))
+
+  ;; Adds delta to the refcount of every node and stamps it with a fresh LRU clock.
+  (def- rx-ref ((c any) (ids (list i64)) (delta i64)) -> any
+    (let ((clk (fx+ (get c 'clock) 1)))
+      (put (put c 'nodes (rx-ref-go (get c 'nodes) ids delta clk)) 'clock clk)))
+  ;; Refcount update body.
+  (def- rx-ref-go ((nodes any) (ids (list i64)) (delta i64) (clk i64)) -> any
+    (if (null ids)
+      nodes
+      (let ((nd (get nodes (car ids))))
+        (if (null nd)
+          (error (cat "llama3_scheduler: refcount on missing node " (str (car ids))))
+          (let ((r (fx+ (get nd 'ref) delta)))
+            (if (fx< r 0) (error (cat "llama3_scheduler: negative refcount on node " (str (car ids)))) nil)
+            (rx-ref-go (put nodes (car ids) (put (put nd 'ref r) 'last clk)) (cdr ids) delta clk))))))
+
+  ;; Takes one reference on every node.
+  (def rx-acquire ((c any) (ids (list i64))) -> any (rx-ref c ids 1))
+  ;; Drops one reference from every node (blocks stay cached until evicted).
+  (def rx-release ((c any) (ids (list i64))) -> any (rx-ref c ids -1))
+
+  ;; Returns blocks to the free list.
+  (def rx-free-blocks ((c any) (bs (list i64))) -> any
+    (put (put c 'free (append bs (get c 'free))) 'nfree (fx+ (get c 'nfree) (length bs))))
+
+  ;; Allocates n blocks, evicting LRU unreferenced leaves when needed: ('ok blocks cache) or ('oom nil cache).
+  (def rx-alloc ((c any) (n i64)) -> (list any)
+    (if (fx<= n 0)
+      (list 'ok nil c)
+      (let ((c2 (if (fx< (get c 'nfree) n) (rx-evict c (fx- n (get c 'nfree))) c)))
+        (if (fx< (get c2 'nfree) n)
+          (list 'oom nil c2)
+          (list 'ok (take (get c2 'free) n) (put (put c2 'free (drop (get c2 'free) n)) 'nfree (fx- (get c2 'nfree) n)))))))
+
+  ;; Evicts up to need blocks (leaves first, LRU order; parents become leaves and are considered next round).
+  (def- rx-evict ((c any) (need i64)) -> any
+    (if (fx<= need 0)
+      c
+      (let ((cands (rx-candidates c)))
+        (if (null cands) c (rx-evict (rx-evict-list c (take cands need)) (fx- need (imin need (length cands))))))))
+
+  ;; Unreferenced ready leaves sorted by last use.
+  (def- rx-candidates ((c any)) -> (list i64)
+    (let* ((nodes (get c 'nodes)) (ks (rx-cand-go nodes (map-keys nodes) nil)))
+      (rx-unpack (s/sort-i64s ks) nil)))
+  ;; Packs (last, id) of every evictable node into one sortable integer.
+  (def- rx-cand-go ((nodes any) (ids (list any)) (acc (list i64))) -> (list i64)
+    (if (null ids)
+      acc
+      (let ((nd (get nodes (car ids))))
+        (rx-cand-go nodes (cdr ids)
+                    (if (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready))
+                      (cons (fx+ (fx* (get nd 'last) 4294967296) (car ids)) acc)
+                      acc)))))
+  ;; Node ids of packed keys.
+  (def- rx-unpack ((ks (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc) (rx-unpack (cdr ks) (cons (fxand (car ks) 4294967295) acc))))
+
+  ;; Removes nodes (no children) and frees their blocks.
+  (def- rx-evict-list ((c any) (ids (list i64))) -> any
+    (if (null ids) c (rx-evict-list (put (rx-remove c (car ids)) 'evictions (fx+ (get c 'evictions) 1)) (cdr ids))))
+
+  ;; Unlinks node id and frees its block.
+  (def- rx-remove ((c any) (id i64)) -> any
+    (let* ((nd (rx-node c id)) (p (get nd 'parent))
+           (nodes (map-del (get c 'nodes) id))
+           (nodes2 (if (fx<= p 0) nodes (let ((pn (get nodes p))) (put nodes p (put pn 'nchild (fx- (get pn 'nchild) 1)))))))
+      (rx-free-blocks (put (put c 'nodes nodes2) 'child (map-del (get c 'child) (get nd 'key))) (list (get nd 'block)))))
+
+  ;; Inserts a block under parent holding one reference for the inserter: (id dup cache); dup t means an equal block
+  ;; already exists (id is that node, nothing changed: the caller keeps or frees its own block).
+  (def rx-insert ((c any) (parent i64) (toks (list any)) (block i64) (owner i64) (ready bool)) -> (list any)
+    (let* ((key (rx-key parent toks)) (ex (get (get c 'child) key)))
+      (if (not (null ex))
+        (list ex t c)
+        (let* ((id (get c 'next)) (clk (fx+ (get c 'clock) 1))
+               (nd (map 'id id 'parent parent 'key key 'block block 'ref 1 'last clk 'nchild 0 'ready ready 'owner owner))
+               (nodes (put (get c 'nodes) id nd))
+               (nodes2 (if (fx<= parent 0) nodes (let ((pn (get nodes parent))) (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1)))))))
+          (list id nil (put (put (put (put c 'nodes nodes2) 'child (put (get c 'child) key id)) 'next (fx+ id 1)) 'clock clk))))))
+
+  ;; Marks a pending node computed.
+  (def rx-mark-ready ((c any) (id i64)) -> any
+    (put c 'nodes (put (get c 'nodes) id (put (rx-node c id) 'ready t))))
+
+  ;; Drops a pending node whose block was never computed (owner abort / preemption) and frees the block.
+  (def rx-drop ((c any) (id i64)) -> any
+    (rx-remove c id))
+
+  ;; Evicts every unreferenced block (leak checks and cache flushes).
+  (def rx-evict-all ((c any)) -> any
+    (let ((cands (rx-candidates c)))
+      (if (null cands) c (rx-evict-all (rx-evict-list c cands)))))
+
+  ;; (free nodes referenced-nodes pending-nodes evictions).
+  (def rx-stats ((c any)) -> (list i64)
+    (let ((nodes (get c 'nodes)))
+      (rx-stats-go nodes (map-keys nodes) 0 0 (list (get c 'nfree) (map-len nodes)) (get c 'evictions))))
+  ;; Counts referenced and pending nodes.
+  (def- rx-stats-go ((nodes any) (ids (list any)) (nref i64) (npend i64) (head (list i64)) (ev i64)) -> (list i64)
+    (if (null ids)
+      (append head (list nref npend ev))
+      (let ((nd (get nodes (car ids))))
+        (rx-stats-go nodes (cdr ids) (if (fx> (get nd 'ref) 0) (fx+ nref 1) nref) (if (get nd 'ready) npend (fx+ npend 1))
+                     head ev))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Continuous batching scheduler with chunked prefill, prefix sharing, abort and preemption
+  ;; ---------------------------------------------------------------------------
+  ;; A request is (id prompt max-new arrival-step temperature top-p seed [adapter]). Every step schedules, in order: one
+  ;; token for each running sequence that is decoding (so decode TPOT never waits for prefill), then prefill
+  ;; chunks of running sequences, then newly admitted requests, within the token budget. A sequence that runs out
+  ;; of KV blocks preempts the newest other sequence, whose computed blocks stay in the radix cache so its
+  ;; re-admission recomputes only what was evicted. Sampling is keyed by (seed, position), so tokens do not
+  ;; depend on scheduling.
+
+  ;; Scheduler over engine e: opts 'budget (tokens per step), 'chunk (prefill tokens per sequence per step),
+  ;; 'prefix-cache (radix sharing on/off), 'stop (stop token ids), 'trace (keep the logits row of every sampled token),
+  ;; 'prefill-first N (up to N consecutive prefill-only steps while requests wait: decoders pause instead of riding along in
+  ;; every long prefill step, so each sequence sees at most one stall per burst; 0, the default, keeps decode-first steps).
+  (def sched-new ((e any) (opts any)) -> any
+    (map 'e e 'cache (rx-new (get e 'nblocks)) 'seqs (map) 'arrivals nil 'waiting nil 'running nil
+         'rows (range 0 (get e 'max-seqs)) 'step 0 'done nil 'aborted nil
+         'budget (imin (opt opts 'budget (get e 'tmax)) (get e 'tmax)) 'chunk (opt opts 'chunk 512)
+         'cache-on (opt opts 'prefix-cache t) 'stop (opt opts 'stop nil) 'trace (opt opts 'trace nil) 'check (opt opts 'check t)
+         'prefill-tokens 0 'decode-tokens 0 'hit-tokens 0 'peak-used 0 'preemptions 0 'steps 0 'step-ns nil
+         'prefill-first (opt opts 'prefill-first 0) 'pf-run 0))
+
+  ;; Field of the scheduler state.
+  (def sched-get ((s any) (k sym)) -> any (get s k))
+
+  ;; Sequence record.
+  (def- seq ((s any) (id any)) -> any (get (get s 'seqs) id))
+  ;; Replaces a sequence record.
+  (def- seq-put ((s any) (sq any)) -> any (put s 'seqs (put (get s 'seqs) (get sq 'id) sq)))
+
+  ;; Queues a request (it becomes schedulable at its arrival step).
+  (def sched-submit ((s any) (rq (list any))) -> any
+    (let* ((id (nth 0 rq)) (prompt (nth 1 rq))
+           (sq (map 'id id 'toks (pv-of prompt) 'len (length prompt) 'plen (length prompt) 'gen 0 'out nil
+                    'max-new (nth 2 rq) 'arrival (nth 3 rq) 'temp (nth 4 rq) 'topp (nth 5 rq) 'seed (nth 6 rq) 'row -1
+                    'blocks (pvec-empty) 'nb 0 'nodes nil 'ncomp 0 'state 'arriving 'hit 0 't-arrive 0 't-first 0
+                    't-done 0 'adapter (if (fx> (length rq) 7) (nth 7 rq) -1)
+                    'constrained (if (fx> (length rq) 8) (nth 8 rq) nil)
+                    'gstate (if (fx> (length rq) 9) (nth 9 rq) -1)
+                    'ignore-eos (if (fx> (length rq) 10) (nth 10 rq) nil))))
+      (if (or (fx< (length prompt) 1) (fx< (nth 2 rq) 1)) (error "llama3_scheduler: request needs a prompt and max-new >= 1") nil)
+      (lr/lr-check-adapter (get s 'e) (get sq 'adapter))
+      (put (seq-put s sq) 'arrivals (append (get s 'arrivals) (list id)))))
+
+  ;; True when nothing is queued, waiting or running.
+  (def sched-idle-p ((s any)) -> bool
+    (and (null (get s 'arrivals)) (null (get s 'waiting)) (null (get s 'running))))
+
+  ;; Moves requests whose arrival step has come into the waiting queue.
+  (def- activate ((s any) (ids (list any)) (keep (list any)) (now i64)) -> any !io
+    (if (null ids)
+      (put s 'arrivals (reverse keep))
+      (let ((sq (seq s (car ids))))
+        (if (fx<= (get sq 'arrival) (get s 'step))
+          (activate (put (seq-put s (put (put sq 'state 'waiting) 't-arrive now)) 'waiting (append (get s 'waiting) (list (car ids))))
+                    (cdr ids) keep now)
+          (activate s (cdr ids) (cons (car ids) keep) now)))))
+
+  ;; Blocks of node ids.
+  (def- node-blocks ((c any) (ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc) (node-blocks c (cdr ids) (cons (rx-block c (car ids)) acc))))
+
+  ;; Inserts the full prompt blocks i = from..to-1 as pending nodes owned by id (stops at the first duplicate):
+  ;; (inserted-ids cache).
+  (def- insert-blocks ((c any) (toks any) (blocks any) (parent i64) (i i64) (to i64) (owner i64) (ready bool)
+                       (acc (list i64))) -> (list any)
+    (if (fx>= i to)
+      (list (reverse acc) c)
+      (let ((r (rx-insert c parent (pv-slice toks (fx* i 16) (fx* (fx+ i 1) 16)) (pvec-ref blocks i) owner ready)))
+        (if (nth 1 r)
+          (list (reverse acc) c)
+          (insert-blocks (nth 2 r) toks blocks (nth 0 r) (fx+ i 1) to owner ready (cons (nth 0 r) acc))))))
+
+  ;; Last element of a list (or fb when empty).
+  (def- last-or ((xs (list any)) (fb any)) -> any
+    (cond
+      ((null xs) fb)
+      ((null (cdr xs)) (car xs))
+      (t (last-or (cdr xs) fb))))
+
+  ;; Tries to admit waiting request id: ('ok s), ('wait s) (its prefix is being computed by another request),
+  ;; ('oom s) or ('norow s).
+  (def- try-admit! ((sess rt/RtSession) (s any) (id any)) -> (list any) (!io !net !try)
+    (let ((rows (get s 'rows)))
+      (if (null rows)
+        (list 'norow s)
+        (let* ((sq (seq s id)) (toks (get sq 'toks)) (ll (get sq 'len)) (c (get s 'cache))
+               (root (lr/lr-root (get sq 'adapter)))
+               (mt (rx-match-at c toks (if (get s 'cache-on) (fx/ (fx- ll 1) 16) 0) root id)) (ids (nth 0 mt)))
+          (if (eq (nth 1 mt) 'wait)
+            (list 'wait s)
+            (let* ((c1 (rx-acquire c ids)) (have (length ids)) (nb (cdiv ll 16)) (al (rx-alloc c1 (fx- nb have))))
+              (if (eq (nth 0 al) 'oom)
+                (list 'oom (put s 'cache (rx-release (nth 2 al) ids)))
+                (let* ((blocks (pv-of (append (node-blocks (nth 2 al) ids nil) (nth 1 al))))
+                       (ins (if (get s 'cache-on)
+                              (insert-blocks (nth 2 al) toks blocks (last-or ids root) have (fx/ ll 16) id nil nil)
+                              (list nil (nth 2 al))))
+                       (row (car rows))
+                       (sq2 (put (put (put (put (put (put (put (put (put sq 'row row) 'blocks blocks) 'nb nb) 'nodes (append ids (nth 0 ins)))
+                                                'ncomp (fx* 16 have)) 'hit (fx* 16 have)) 'state 'running) 'pending-start have)
+                    'nodes-ready nil)))
+                  (sv-set-row! sess (get s 'e) row (pv-slice blocks 0 nb))
+                  (sv-set-sampling! sess (get s 'e) row (get sq 'temp) (get sq 'topp) (get sq 'seed))
+                  (let ((gr (get (get s 'e) 'grammar)))
+                    (if (and (not (null gr)) (get sq 'constrained) (fx>= (get sq 'gstate) 0))
+                      (sv-set-i32! sess (get gr 'states) row (list (get sq 'gstate)))
+                      nil))
+                  (list 'ok (put (put (put (put (put (seq-put s sq2) 'cache (nth 1 ins)) 'rows (cdr rows))
+                                           'running (append (get s 'running) (list id)))
+                                      'waiting (remove (get s 'waiting) id))
+                                 'hit-tokens (fx+ (get s 'hit-tokens) (fx* 16 have))))))))))))
+
+  ;; Splits a sequence's nodes into computed ones (pending computed nodes become ready) and uncomputed pending
+  ;; nodes: (kept cache dropped).
+  (def- split-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64) (kept (list i64)) (dropped (list i64))) -> (list any)
+    (if (null ids)
+      (list (reverse kept) c dropped)
+      (let ((nd (rx-node c (car ids))))
+        (cond ((get nd 'ready) (split-nodes c (cdr ids) (fx+ i 1) ncomp (cons (car ids) kept) dropped))
+              ((fx<= (fx* (fx+ i 1) 16) ncomp)
+               (split-nodes (rx-mark-ready c (car ids)) (cdr ids) (fx+ i 1) ncomp (cons (car ids) kept) dropped))
+              (t (split-nodes c (cdr ids) (fx+ i 1) ncomp kept (cons (car ids) dropped)))))))
+
+  ;; Drops nodes (deepest first: dropped is already reversed).
+  (def- drop-all ((c any) (ids (list i64))) -> any
+    (if (null ids) c (drop-all (rx-drop c (car ids)) (cdr ids))))
+
+  ;; Retires a running sequence ('finish 'abort 'preempt): computed full blocks stay cached (ready), uncomputed
+  ;; pending nodes are dropped, references are released and private blocks freed. Device state is not touched.
+  (def- retire ((s any) (id any) (mode sym) (now i64)) -> any
+    (let* ((sq (seq s id)) (ncomp (get sq 'ncomp)) (nodes (get sq 'nodes)) (blocks (get sq 'blocks))
+           (sp (split-nodes (get s 'cache) nodes 0 ncomp nil nil))
+           (kept (nth 0 sp)) (c1 (drop-all (nth 1 sp) (nth 2 sp)))
+           (nk (length kept)) (nfc (fx/ ncomp 16))
+           (ins (if (and (get s 'cache-on) (fx< nk nfc))
+                  (insert-blocks c1 (get sq 'toks) blocks (last-or kept (lr/lr-root (get sq 'adapter))) nk nfc id t nil)
+                  (list nil c1)))
+           (alln (append kept (nth 0 ins)))
+           (c2 (rx-release (nth 1 ins) alln))
+           (c3 (rx-free-blocks c2 (pv-slice blocks (imax (length alln) (length nodes)) (get sq 'nb))))
+           (s1 (put (put (put s 'cache c3) 'rows (cons (get sq 'row) (get s 'rows))) 'running (remove (get s 'running) id)))
+           (base (put (put (put (put (put sq 'row -1) 'blocks (pvec-empty)) 'nb 0) 'nodes nil) 'ncomp 0)))
+      (cond
+        ((eq mode 'preempt)
+         (put (put (seq-put s1 (put base 'state 'waiting)) 'waiting (cons id (get s1 'waiting)))
+              'preemptions (fx+ (get s 'preemptions) 1)))
+        ((eq mode 'finish)
+         (put (seq-put s1 (put (put base 'state 'done) 't-done now)) 'done (cons (cons id (reverse (get sq 'out))) (get s 'done))))
+        (t (put (seq-put s1 (put base 'state 'aborted)) 'aborted (cons id (get s 'aborted)))))))
+
+  ;; Cancels a request in any state.
+  (def sched-abort ((s any) (id any)) -> any
+    (let ((sq (seq s id)))
+      (cond ((null sq) s)
+            ((eq (get sq 'state) 'running) (retire s id 'abort 0))
+            ((or (eq (get sq 'state) 'waiting) (eq (get sq 'state) 'arriving))
+             (put (put (put (seq-put s (put sq 'state 'aborted)) 'waiting (remove (get s 'waiting) id))
+                       'arrivals (remove (get s 'arrivals) id))
+                  'aborted (cons id (get s 'aborted))))
+            (t s))))
+
+  ;; Ensures sequence id has a block for position pos, preempting the newest other running sequence on OOM (never one
+  ;; of the plan's sequences): ('ok s) or ('preempted s) when id itself had to yield.
+  (def- ensure-block! ((sess rt/RtSession) (s any) (id any) (pos i64) (plan (list any))) -> (list any) (!io !net !try)
+    (let ((sq (seq s id)))
+      (if (fx< pos (fx* 16 (get sq 'nb)))
+        (list 'ok s)
+        (let ((al (rx-alloc (get s 'cache) 1)))
+          (if (eq (nth 0 al) 'ok)
+            (let* ((blocks (pvec-push (get sq 'blocks) (car (nth 1 al))))
+                   (sq2 (put (put sq 'blocks blocks) 'nb (fx+ (get sq 'nb) 1))))
+              (sv-set-row! sess (get s 'e) (get sq 'row) (pv-slice blocks 0 (get sq2 'nb)))
+              (list 'ok (put (seq-put s sq2) 'cache (nth 2 al))))
+            (let ((victim (pick-victim (reverse (get s 'running)) id (plan-ids plan nil))))
+              (if (null victim)
+                (list 'preempted (retire (put s 'cache (nth 2 al)) id 'preempt 0))
+                (ensure-block! sess (retire (put s 'cache (nth 2 al)) victim 'preempt 0) id pos plan))))))))
+  ;; Newest running sequence that is neither id nor already planned this step.
+  (def- pick-victim ((rs (list any)) (id any) (planned (list any))) -> any
+    (cond ((null rs) nil)
+          ((or (equal (car rs) id) (fx>= (index-of planned (car rs) 0) 0)) (pick-victim (cdr rs) id planned))
+          (t (car rs))))
+
+  ;; Plans decode tokens (1 each) for decoding sequences: (s plan budget).
+  (def- plan-decode! ((sess rt/RtSession) (s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any) (!io !net !try)
+    (if (or (null ids) (fx<= budget 0))
+      (list s plan budget)
+      (let ((sq (seq s (car ids))))
+        (if (or (null sq) (not (eq (get sq 'state) 'running)) (not (fx= (fx- (get sq 'len) (get sq 'ncomp)) 1)))
+          (plan-decode! sess s (cdr ids) plan budget)
+          (let ((r (ensure-block! sess s (car ids) (fx- (get sq 'len) 1) plan)))
+            (if (eq (nth 0 r) 'ok)
+              (plan-decode! sess (nth 1 r) (cdr ids) (cons (list (car ids) 1) plan) (fx- budget 1))
+              (plan-decode! sess (nth 1 r) (cdr ids) plan budget)))))))
+  ;; Sequence ids of a plan.
+  (def- plan-ids ((plan (list any)) (acc (list any))) -> (list any)
+    (if (null plan) acc (plan-ids (cdr plan) (cons (car (car plan)) acc))))
+
+  ;; Plans prefill chunks of running sequences: (s plan budget).
+  (def- plan-prefill ((s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any)
+    (if (or (null ids) (fx<= budget 0))
+      (list s plan budget)
+      (let* ((sq (seq s (car ids))) (rem (fx- (get sq 'len) (get sq 'ncomp))))
+        (if (and (eq (get sq 'state) 'running) (fx> rem 1) (fx< (index-of (plan-ids plan nil) (car ids) 0) 0))
+          (let ((ch (imin rem (imin budget (get s 'chunk)))))
+            (plan-prefill s (cdr ids) (cons (list (car ids) ch) plan) (fx- budget ch)))
+          (plan-prefill s (cdr ids) plan budget)))))
+
+  ;; Admits waiting requests in FIFO order while rows, blocks and budget remain (requests waiting on an in-flight
+  ;; prefix are skipped): (s plan budget).
+  (def- plan-admit! ((sess rt/RtSession) (s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any) (!io !net !try)
+    (if (or (null ids) (fx<= budget 0))
+      (list s plan budget)
+      (let ((r (try-admit! sess s (car ids))))
+        (cond
+          ((eq (nth 0 r) 'ok)
+           (let* ((s2 (nth 1 r)) (sq (seq s2 (car ids))) (ch (imin (fx- (get sq 'len) (get sq 'ncomp)) (imin budget (get s2 'chunk)))))
+             (plan-admit! sess s2 (cdr ids) (cons (list (car ids) ch) plan) (fx- budget ch))))
+          ((eq (nth 0 r) 'wait) (plan-admit! sess (nth 1 r) (cdr ids) plan budget))
+          (t (list (nth 1 r) plan budget))))))
+
+  ;; Step segments of a plan (in plan order).
+  (def- plan-segs ((s any) (plan (list any)) (acc (list any))) -> (list any)
+    (if (null plan)
+      (reverse acc)
+      (let* ((sq (seq s (car (car plan)))) (ch (nth 1 (car plan))) (p0 (get sq 'ncomp))
+             (has-gr (not (null (get (get s 'e) 'grammar))))
+             (seg (if has-gr
+                    (list (get sq 'row) p0 (pv-slice (get sq 'toks) p0 (fx+ p0 ch)) (fx= (fx+ p0 ch) (get sq 'len))
+                          (get sq 'adapter) (get sq 'constrained))
+                    (list (get sq 'row) p0 (pv-slice (get sq 'toks) p0 (fx+ p0 ch)) (fx= (fx+ p0 ch) (get sq 'len))
+                          (get sq 'adapter)))))
+        (plan-segs s (cdr plan) (cons seg acc)))))
+
+  ;; Marks pending nodes of a sequence ready once their 16 positions are computed.
+  (def- ready-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64)) -> any
+    (if (or (null ids) (fx> (fx* (fx+ i 1) 16) ncomp))
+      c
+      (ready-nodes (if (get (rx-node c (car ids)) 'ready) c (rx-mark-ready c (car ids))) (cdr ids) (fx+ i 1) ncomp)))
+
+  ;; Applies a finished step: advances computed counts, appends sampled tokens, finishes sequences.
+  (def- absorb ((s any) (plan (list any)) (toks (list i64)) (lgs (list any)) (now i64)) -> any
+    (if (null plan)
+      s
+      (let* ((id (car (car plan))) (ch (nth 1 (car plan))) (sq (seq s id))
+             (rem0 (fx- (get sq 'len) (get sq 'ncomp)))
+             (ncomp (fx+ (get sq 'ncomp) ch))
+             (want (fx= ncomp (get sq 'len)))
+             ;; A one-token segment past the prompt is a decode step; everything else is (re)prefill.
+             ;; Once every prompt node is ready (decode steps) the node walk is skipped.
+             (nready (or (map-get-or sq 'nodes-ready nil) (fx>= ncomp (fx* 16 (length (get sq 'nodes))))))
+             (s1 (put (if (and (fx= ch 1) (fx= rem0 1) (fx>= (get sq 'ncomp) (get sq 'plen)))
+                        (put s 'decode-tokens (fx+ (get s 'decode-tokens) 1))
+                        (put s 'prefill-tokens (fx+ (get s 'prefill-tokens) ch)))
+                      'cache (if (map-get-or sq 'nodes-ready nil) (get s 'cache) (ready-nodes (get s 'cache) (get sq 'nodes) 0 ncomp))))
+             (sq1 (put (put sq 'ncomp ncomp) 'nodes-ready nready)))
+        (if (not want)
+          (absorb (seq-put s1 sq1) (cdr plan) toks lgs now)
+          (let* ((tk (car toks)) (gen (fx+ (get sq 'gen) 1))
+                 (sq2 (put (put (put (put (put sq1 'toks (pvec-push (get sq 'toks) tk)) 'len (fx+ (get sq 'len) 1)) 'gen gen)
+                                'out (cons tk (get sq 'out)))
+                           't-first (if (fx= gen 1) now (get sq 't-first))))
+                 (s2 (seq-put s1 (if (null lgs) sq2 (put sq2 'lgs (cons (car lgs) (get sq 'lgs)))))))
+            (absorb (if (or (fx>= gen (get sq 'max-new))
+                            (and (not (get sq 'ignore-eos)) (fx>= (index-of (get s 'stop) tk 0) 0)))
+                      (retire s2 id 'finish now)
+                      s2)
+                    (cdr plan) (cdr toks) (if (null lgs) nil (cdr lgs)) now))))))
+
+  ;; Logits rows 0..n-1 (w bytes each) of a downloaded logits image.
+  (def- lg-rows ((img str) (n i64) (w i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (lg-rows img n w (fx+ i 1) (cons (sub img (fx* i w) (fx* (fx+ i 1) w)) acc))))
+
+  ;; One scheduler iteration (activates arrivals, plans, runs the unified step, absorbs results). With 'trace the raw
+  ;; f32 logits row of every sampled token is kept in the sequence record ('lgs, newest first).
+  (def sched-step! ((sess rt/RtSession) (s0 any)) -> any (!io !fs-ro !net !try)
+    (let* ((t0 (sys-time-ns))
+           (s (activate s0 (get s0 'arrivals) nil t0))
+           (pf (if (fx< (get s 'pf-run) (get s 'prefill-first)) (plan-prefill-first! sess s) nil))
+           (a (if (null pf) (plan-decode-first! sess (put s 'pf-run 0)) pf))
+           (s3 (nth 0 a)) (plan (reverse (nth 1 a))))
+      (if (null plan)
+        (put s3 'step (fx+ (get s3 'step) 1))
+        (let* ((toks (sv-step! sess (get s3 'e) (plan-segs s3 plan nil)))
+               (_chk (if (get s3 'check) (sv-check-err! sess (get s3 'e)) t))
+               (t1 (sys-time-ns))
+               (c (get s3 'cache))
+               (used (fx- (get c 'nblocks) (get c 'nfree)))
+               (lgs (if (get s3 'trace)
+                      (lg-rows (sv-logits-bytes! sess (get s3 'e)) (length toks) (fx* 4 (get (get (get s3 'e) 'cfg) 'vocab)) 0 nil)
+                      nil))
+               (s4 (absorb s3 plan toks lgs t1)))
+          (put (put (put (put s4 'step (fx+ (get s4 'step) 1)) 'steps (fx+ (get s4 'steps) 1))
+                    'peak-used (imax used (get s4 'peak-used)))
+               'step-ns (cons (list (fx- t1 t0) (length plan) (isum (plan-chunks plan nil) 0)) (get s4 'step-ns)))))))
+  ;; Decode-first plan: one token per decoding sequence, then prefill chunks, then admissions: (s plan budget).
+  (def- plan-decode-first! ((sess rt/RtSession) (s any)) -> (list any) (!io !net !try)
+    (let* ((d (plan-decode! sess s (get s 'running) nil (get s 'budget)))
+           (p (plan-prefill (nth 0 d) (get (nth 0 d) 'running) (nth 1 d) (nth 2 d))))
+      (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
+  ;; Prefill-only plan while requests wait (prefill chunks, then admissions): (s plan budget) with 'pf-run advanced, or
+  ;; nil when there is no prefill work (the step falls back to decode-first).
+  (def- plan-prefill-first! ((sess rt/RtSession) (s any)) -> any (!io !net !try)
+    (if (null (get s 'waiting))
+      nil
+      (let* ((p (plan-prefill s (get s 'running) nil (get s 'budget)))
+             (a (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
+        (if (null (nth 1 a)) nil (list (put (nth 0 a) 'pf-run (fx+ (get (nth 0 a) 'pf-run) 1)) (nth 1 a) (nth 2 a))))))
+  ;; Chunk sizes of a plan.
+  (def- plan-chunks ((plan (list any)) (acc (list i64))) -> (list i64)
+    (if (null plan) acc (plan-chunks (cdr plan) (cons (nth 1 (car plan)) acc))))
+
+  ;; Runs steps until idle (or max-steps): returns the final state; 'done holds ((id . tokens) ...).
+  (def sched-run! ((sess rt/RtSession) (s any) (max-steps i64)) -> any (!io !fs-ro !net !try)
+    (if (or (sched-idle-p s) (fx<= max-steps 0)) s (sched-run! sess (sched-step! sess s) (fx- max-steps 1))))
+
+  ;; Updates a constrained sequence's grammar state on host and (if running) on GPU.
+  (def sched-set-gstate! ((sess rt/RtSession) (s any) (id any) (gstate i64)) -> any (!io !net !try)
+    (let ((sq (seq s id)))
+      (if (null sq)
+        s
+        (let* ((gr (get (get s 'e) 'grammar))
+               (row (get sq 'row)))
+          (if (and (not (null gr)) (eq (get sq 'state) 'running) (fx>= row 0) (fx>= gstate 0))
+            (sv-set-i32! sess (get gr 'states) row (list gstate))
+            nil)
+          (seq-put s (put sq 'gstate gstate))))))
+
+  ;; Finishes a running sequence cleanly (e.g., on grammar terminal state), preserving cached blocks.
+  (def sched-finish-seq ((s any) (id any) (now i64)) -> any
+    (let ((sq (seq s id)))
+      (if (and (not (null sq)) (eq (get sq 'state) 'running))
+        (retire s id 'finish now)
+        s)))
+
+  ;; Removes a retired sequence record and trims transient history lists for long-running servers.
+  (def sched-prune-seq ((s any) (id any)) -> any
+    (let ((sq (seq s id)))
+      (if (or (null sq) (eq (get sq 'state) 'running) (eq (get sq 'state) 'waiting) (eq (get sq 'state) 'arriving))
+        s
+        (put (put (put (put s 'seqs (map-del (get s 'seqs) id)) 'done nil) 'aborted nil) 'step-ns nil))))
+
+  ;; Aborts every running and waiting request.
+  (def sched-release-all! ((s any)) -> any
+    (sched-abort-all (sched-abort-all s (get s 'running)) (append (get s 'waiting) (get s 'arrivals))))
+  ;; Aborts the listed requests.
+  (def- sched-abort-all ((s any) (ids (list any))) -> any
+    (if (null ids) s (sched-abort-all (sched-abort s (car ids)) (cdr ids))))
+
+  ;; Block accounting: (free cached-nodes private-live total consistent).
+  (def sched-stats ((s any)) -> (list any)
+    (let* ((c (get s 'cache)) (priv (private-blocks s (get s 'running) 0)))
+      (list (get c 'nfree) (rx-node-count c) priv (get c 'nblocks)
+            (fx= (fx+ (get c 'nfree) (fx+ (rx-node-count c) priv)) (get c 'nblocks)))))
+  ;; Private (non-tree) blocks of the running sequences.
+  (def- private-blocks ((s any) (ids (list any)) (acc i64)) -> i64
+    (if (null ids) acc (let ((sq (seq s (car ids)))) (private-blocks s (cdr ids) (fx+ acc (fx- (get sq 'nb) (length (get sq 'nodes))))))))
+
+  ;; After all requests are done: evicts the whole cache and returns (ok free nodes nblocks); ok means zero leaked
+  ;; blocks (every block back on the free list, no node, no reference).
+  (def sched-leak-check ((s any)) -> (list any)
+    (let* ((c (rx-evict-all (get s 'cache))) (st (rx-stats c)))
+      (list (and (null (get s 'running)) (fx= (nth 0 st) (get c 'nblocks)) (fx= (nth 1 st) 0)) (nth 0 st) (nth 1 st) (get c 'nblocks))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lossless speculative decoding (draft K tokens, verify K+1 positions in one target forward)
+  ;; ---------------------------------------------------------------------------
+  ;; Device state per sequence b: pos (position of cur, the newest confirmed token not yet in the target KV),
+  ;; prev (token at pos-1), cur. A round: draft step 1 feeds [prev, cur] at [pos-1, pos] (re-feeding prev keeps the
+  ;; draft KV complete after a fully accepted round), draft steps 2..K feed the previous draft; the target verifies
+  ;; [cur, d1..dK] at pos..pos+K; SV_SPEC_ACCEPT accepts n drafts (greedy match or exact rejection sampling), emits
+  ;; d1..dn + one corrected/bonus token and sets pos += n + 1. Rejected KV slots are simply overwritten by the next
+  ;; round (attention never reads positions past a token's own position), so rollback costs nothing and no block
+  ;; is ever allocated or leaked by a round.
+
+  ;; Field of a speculative decoder.
+  (def spec-get ((sp any) (k sym)) -> any (get sp k))
+
+  ;; Builds a speculative decoder for bb sequences with kk drafts per round; mode 'greedy or 'sample (engines need
+  ;; 'stochastic buffers). The draft engine needs tmax >= 2*bb, the target tmax and rmax >= bb*(kk+1).
+  (def spec-new! ((sess rt/RtSession) (te any) (de any) (bb i64) (kk i64) (mode sym) (max-pos i64) (graph bool))
+    -> (pair sym any) (!io !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (spec-body sess te de bb kk mode max-pos graph)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (get (at r 1) 'handles)))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Speculative decoder construction (raises on failure).
+  (def- spec-body ((sess rt/RtSession) (te any) (de any) (bb i64) (kk i64) (mode sym) (max-pos i64) (graph bool)) -> any
+    (!io !net !try)
+    (let* ((v (get (get te 'cfg) 'vocab)) (sto (eq mode 'sample))
+           (nb (cdiv (fx+ max-pos (fx+ kk 2)) 16))
+           (_c (if (or (fx> (fx* 2 bb) (get de 'tmax)) (fx> (fx* bb (fx+ kk 1)) (get te 'tmax))
+                       (fx> (fx* bb (fx+ kk 1)) (get te 'rmax)) (fx> bb (get de 'rmax)) (fx> bb (get te 'max-seqs))
+                       (fx> bb (get de 'max-seqs)) (not (fx= v (get (get de 'cfg) 'vocab)))
+                       (fx> (fx* bb nb) (get te 'nblocks)) (fx> (fx* bb nb) (get de 'nblocks))
+                       (fx> (fx* nb 16) (fx* 16 (get te 'mbps))) (fx> (fx* nb 16) (fx* 16 (get de 'mbps)))
+                       (and sto (fx= (get te 'probs) 0)))
+                 (error "llama3_scheduler: speculative decoder does not fit the engines (tmax/rmax/rows/blocks/vocab/stochastic)")
+                 nil))
+           (pos (zalloc! sess "i32" bb)) (prev (zalloc! sess "i32" bb)) (cur (zalloc! sess "i32" bb))
+           (draft (zalloc! sess "i32" (fx* bb kk))) (ytok (zalloc! sess "i32" (fx* bb (fx+ kk 1))))
+           (out (zalloc! sess "i32" (fx+ (fx* bb (fx+ kk 2)) bb))) (active (zalloc! sess "i32" bb))
+           (stats (zalloc! sess "i32" (fx* 4 bb)))
+           (qbuf (if sto (zalloc! sess "f32" (fx* bb (fx* kk v))) 0))
+           (sp0 (map 'te te 'de de 'B bb 'K kk 'mode mode 'nb nb 'cap (fx* nb 16) 'pos pos 'prev prev 'cur cur 'draft draft
+                     'ytok ytok 'out out 'active active 'stats stats 'qbuf qbuf 'gid 0
+                     'handles (append (list pos prev cur draft ytok out active stats) (if sto (list qbuf) nil)))))
+      (call! sess (j (list "SV_ZERO" stats (fx* 4 bb))))
+      (if (not graph)
+        sp0
+        (let* ((_t (call! sess "L3_TRIM_POOL"))
+               (_b (let ((r (cg/cg-begin! sess))) (if (eq (car r) 'err) (error (cat "graph begin: " (str (cdr r)))) nil)))
+               (cap (xa-try (lambda () (round-ops! sess sp0))))
+               (gid (if (eq (at cap 0) 'ok)
+                      (let ((r (cg/cg-end! sess))) (if (eq (car r) 'err) (error (cat "graph end: " (str (cdr r)))) (cdr r)))
+                      (progn (cg/cg-end! sess) (error (cat "llama3_scheduler: round capture failed: " (str (at cap 1))))))))
+          (put sp0 'gid gid)))))
+
+  ;; Emits one speculative round: K draft forwards + sampling, one target verification forward + sampling, accept.
+  (def- round-ops! ((sess rt/RtSession) (sp any)) -> bool (!io !net !try)
+    (let* ((te (get sp 'te)) (de (get sp 'de)) (bb (get sp 'B)) (kk (get sp 'K)) (v (get (get te 'cfg) 'vocab))
+           (sto (eq (get sp 'mode) 'sample)) (q (get sp 'qbuf))
+           (st (list (get sp 'pos) (get sp 'prev) (get sp 'cur) (get sp 'draft))))
+      (draft-steps! sess sp de 1 kk bb v st (if sto q 0))
+      (forward-ops! sess te (fx* bb (fx+ kk 1)) (fx* bb (fx+ kk 1)) 3 bb kk 0 st
+                    (list (get sp 'ytok) 1 0 (if sto (get te 'probs) 0) 0 0 0))
+      (call! sess (j (list "SV_SPEC_ACCEPT" (if sto 1 0) bb kk v (get sp 'pos) (get sp 'prev) (get sp 'cur) (get sp 'draft)
+                           (get sp 'ytok) (if sto (get te 'probs) 0) (if sto q 0) (if sto (get te 'seeds) 0) (get sp 'active)
+                           (get sp 'cap) (get sp 'out) (hoff (get sp 'out) (fx* bb (fx+ kk 2))) (get sp 'stats))))
+      t))
+  ;; Draft forwards j..kk (each samples d_j into draft[:, j-1] and keeps q_j rows when stochastic).
+  (def- draft-steps! ((sess rt/RtSession) (sp any) (de any) (jj i64) (kk i64) (bb i64) (v i64) (st (list any)) (q i64)) -> bool
+    (!io !net !try)
+    (if (fx> jj kk)
+      t
+      (progn
+        ;; Draft rows sample d_j into draft[b, j-1]; stochastic rows write q_j straight into qbuf[b, j-1, :].
+        (forward-ops! sess de (if (fx= jj 1) (fx* 2 bb) bb) bb (if (fx= jj 1) 1 2) bb kk jj st
+                      (list (get sp 'draft) kk (fx- jj 1) q (fx* kk v) (fx* (fx- jj 1) v) 1))
+        (draft-steps! sess sp de (fx+ jj 1) kk bb v st q))))
+
+  ;; Prefills each prompt into row b of engine e in chunks of at most tmax tokens; returns the sampled next token
+  ;; of every prompt when want is t.
+  (def- prefill-rows! ((sess rt/RtSession) (e any) (prompts (list any)) (b i64) (want bool) (acc (list i64))) -> (list i64)
+    (!io !net !try)
+    (if (null prompts)
+      (reverse acc)
+      (let ((tk (prefill-one! sess e b (car prompts) 0 want)))
+        (prefill-rows! sess e (cdr prompts) (fx+ b 1) want (cons tk acc)))))
+  ;; Chunked prefill of one prompt from position p0.
+  (def- prefill-one! ((sess rt/RtSession) (e any) (row i64) (prompt (list i64)) (p0 i64) (want bool)) -> i64 (!io !net !try)
+    (let* ((n (length prompt)) (ch (imin n (get e 'tmax))) (last (fx= ch n))
+           (r (sv-step! sess e (list (list row p0 (take prompt ch) (and last want))))))
+      (if last (if want (car r) -1) (prefill-one! sess e row (drop prompt ch) (fx+ p0 ch) want))))
+
+  ;; Static per-row block lists: row b owns blocks b*nb .. b*nb+nb-1.
+  (def- set-static-rows! ((sess rt/RtSession) (e any) (bb i64) (nb i64) (b i64)) -> bool (!io !net !try)
+    (if (fx>= b bb) t (progn (sv-set-row! sess e b (range (fx* b nb) (fx* (fx+ b 1) nb))) (set-static-rows! sess e bb nb (fx+ b 1)))))
+  ;; Same sampling parameters for rows 0..bb-1 (seed + b).
+  (def- set-rows-sampling! ((sess rt/RtSession) (e any) (bb i64) (temp f64) (topp f64) (seed i64) (b i64)) -> bool (!io !net !try)
+    (if (fx>= b bb) t (progn (sv-set-sampling! sess e b temp topp (fx+ seed b)) (set-rows-sampling! sess e bb temp topp seed (fx+ b 1)))))
+
+  ;; Last element of a list.
+  (def- last-of ((xs (list any))) -> any (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+  ;; Last element of every list.
+  (def- lasts ((xss (list any)) (acc (list any))) -> (list any)
+    (if (null xss) (reverse acc) (lasts (cdr xss) (cons (last-of (car xss)) acc))))
+  ;; Lengths of every list.
+  (def- lens ((xss (list any)) (acc (list i64))) -> (list i64)
+    (if (null xss) (reverse acc) (lens (cdr xss) (cons (length (car xss)) acc))))
+
+  ;; Prefills bb prompts into both engines and initializes the device state; returns the decoder with 'outs (one
+  ;; token list per sequence, starting with the target's first sampled token).
+  (def spec-start! ((sess rt/RtSession) (sp any) (prompts (list any)) (temp f64) (topp f64) (seed i64)) -> any (!io !net !try)
+    (let* ((te (get sp 'te)) (de (get sp 'de)) (bb (get sp 'B)) (nb (get sp 'nb)))
+      (if (not (fx= (length prompts) bb)) (error "llama3_scheduler: spec-start! needs exactly B prompts") nil)
+      (set-static-rows! sess te bb nb 0)
+      (set-static-rows! sess de bb nb 0)
+      (set-rows-sampling! sess te bb temp topp seed 0)
+      (set-rows-sampling! sess de bb temp topp seed 0)
+      (let* ((firsts (prefill-rows! sess te prompts 0 t nil))
+             (_d (prefill-rows! sess de prompts 0 nil nil)))
+        (sv-set-i32! sess (get sp 'pos) 0 (lens prompts nil))
+        (sv-set-i32! sess (get sp 'prev) 0 (lasts prompts nil))
+        (sv-set-i32! sess (get sp 'cur) 0 firsts)
+        (sv-set-i32! sess (get sp 'active) 0 (rep 1 bb))
+        (sv-check-err! sess te)
+        (sv-check-err! sess de)
+        (put (put (put sp 'outs (lmap-list firsts)) 'rounds 0) 'accepted 0))))
+  ;; Wraps every element in a one-element list.
+  (def- lmap-list ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list (car xs)) (lmap-list (cdr xs)))))
+
+  ;; Runs one round (graph replay or eager) and returns the emitted tokens per sequence.
+  (def spec-round! ((sess rt/RtSession) (sp any)) -> (list any) (!io !net !try)
+    (let* ((bb (get sp 'B)) (kk (get sp 'K)))
+      (if (fx> (get sp 'gid) 0)
+        (let ((r (cg/cg-run! sess (get sp 'gid) nil 1))) (if (eq (car r) 'err) (error (cat "round graph: " (str (cdr r)))) nil))
+        (round-ops! sess sp))
+      (let ((vals (sv-get-i32! sess (get sp 'out) 0 (fx+ (fx* bb (fx+ kk 2)) bb))))
+        (split-out vals (drop vals (fx* bb (fx+ kk 2))) (fx+ kk 2) nil))))
+  ;; Per-sequence emitted tokens from the packed out buffer and counts.
+  (def- split-out ((vals (list i64)) (ns (list i64)) (w i64) (acc (list any))) -> (list any)
+    (if (null ns) (reverse acc) (split-out (drop vals w) (cdr ns) w (cons (take vals (car ns)) acc))))
+
+  ;; Generates max-new tokens for every sequence (after spec-start!): returns (outs rounds accepted proposed ns).
+  ;; Sequences stop at max-new or at a stop token (outputs truncated there).
+  (def spec-generate! ((sess rt/RtSession) (sp any) (max-new i64) (stop (list i64))) -> (list any) (!io !net !try)
+    (let ((t0 (sys-time-ns)))
+      (spec-loop sess sp (get sp 'outs) max-new stop 0 0 0 t0 (rep nil (get sp 'B)))))
+  ;; Round loop.
+  (def- spec-loop ((sess rt/RtSession) (sp any) (outs (list any)) (max-new i64) (stop (list i64)) (rounds i64) (acc i64)
+                   (prop i64) (t0 i64) (done (list any))) -> (list any) (!io !net !try)
+    (if (all-done outs max-new stop)
+      (list (trunc-all outs max-new stop nil) rounds acc prop (fx- (sys-time-ns) t0))
+      (let* ((em (spec-round! sess sp))
+             (live (live-count outs max-new stop 0))
+             (outs2 (append-all outs em nil))
+             (na (accepted-sum outs max-new stop em 0))
+             (newly (newly-done outs outs2 max-new stop 0 nil)))
+        (if (null newly) nil (deactivate! sess sp newly))
+        (spec-loop sess sp outs2 max-new stop (fx+ rounds 1) (fx+ acc na) (fx+ prop (fx* live (get sp 'K))) t0 done))))
+  ;; True when a token list is finished.
+  (def- out-done ((o (list i64)) (max-new i64) (stop (list i64))) -> bool
+    (or (fx>= (length o) max-new) (has-stop o stop)))
+  ;; True when any stop token is present.
+  (def- has-stop ((o (list i64)) (stop (list i64))) -> bool
+    (cond ((null o) nil) ((fx>= (index-of stop (car o) 0) 0) t) (t (has-stop (cdr o) stop))))
+  ;; True when every sequence is finished.
+  (def- all-done ((outs (list any)) (max-new i64) (stop (list i64))) -> bool
+    (cond ((null outs) t) ((out-done (car outs) max-new stop) (all-done (cdr outs) max-new stop)) (t nil)))
+  ;; Number of unfinished sequences.
+  (def- live-count ((outs (list any)) (max-new i64) (stop (list i64)) (n i64)) -> i64
+    (if (null outs) n (live-count (cdr outs) max-new stop (if (out-done (car outs) max-new stop) n (fx+ n 1)))))
+  ;; Appends emitted tokens of unfinished sequences.
+  (def- append-all ((outs (list any)) (em (list any)) (acc (list any))) -> (list any)
+    (if (null outs) (reverse acc) (append-all (cdr outs) (cdr em) (cons (append (car outs) (car em)) acc))))
+  ;; Accepted drafts (emitted - 1) of unfinished sequences.
+  (def- accepted-sum ((outs (list any)) (max-new i64) (stop (list i64)) (em (list any)) (n i64)) -> i64
+    (if (null outs)
+      n
+      (accepted-sum (cdr outs) max-new stop (cdr em)
+                    (if (or (out-done (car outs) max-new stop) (null (car em))) n (fx+ n (fx- (length (car em)) 1))))))
+  ;; Indices of sequences that finished this round.
+  (def- newly-done ((a (list any)) (b (list any)) (max-new i64) (stop (list i64)) (i i64) (acc (list i64))) -> (list i64)
+    (if (null a)
+      (reverse acc)
+      (newly-done (cdr a) (cdr b) max-new stop (fx+ i 1)
+                  (if (and (not (out-done (car a) max-new stop)) (out-done (car b) max-new stop)) (cons i acc) acc))))
+  ;; Stops device-side progress of finished sequences.
+  (def- deactivate! ((sess rt/RtSession) (sp any) (ids (list i64))) -> bool (!io !net !try)
+    (if (null ids) t (progn (sv-set-i32! sess (get sp 'active) (car ids) (list 0)) (deactivate! sess sp (cdr ids)))))
+  ;; Truncates every output at max-new tokens and after the first stop token.
+  (def- trunc-all ((outs (list any)) (max-new i64) (stop (list i64)) (acc (list any))) -> (list any)
+    (if (null outs) (reverse acc) (trunc-all (cdr outs) max-new stop (cons (trunc-stop (take (car outs) max-new) stop nil) acc))))
+  ;; Keeps tokens up to and including the first stop token.
+  (def- trunc-stop ((o (list i64)) (stop (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null o) (reverse acc))
+          ((fx>= (index-of stop (car o) 0) 0) (reverse (cons (car o) acc)))
+          (t (trunc-stop (cdr o) stop (cons (car o) acc)))))
+
+  ;; Acceptance statistics: (rounds accepted proposed alpha mean-emitted-per-round) of a spec-generate! result.
+  (def spec-stats ((res (list any))) -> (list any)
+    (let ((rounds (nth 1 res)) (acc (nth 2 res)) (prop (nth 3 res)))
+      (list rounds acc prop (if (fx> prop 0) (f64/ (f64 acc) (f64 prop)) 0.0)
+            (if (fx> rounds 0) (f64/ (f64 (isum (lens (nth 0 res) nil) 0)) (f64 rounds)) 0.0))))
+
+  ;; Frees the round graph and state buffers.
+  (def spec-free! ((sess rt/RtSession) (sp any)) -> bool (!io !net !try)
+    (if (fx> (get sp 'gid) 0) (cg/cg-free! sess (get sp 'gid)) nil)
+    (l3/l3-free-all! sess (get sp 'handles)))
+
+  ;; Target-only decoding baseline on engine e (same kernels, one token per sequence per step): prefills bb prompts
+  ;; into rows 0..bb-1 (static blocks for max-pos positions) and decodes max-new tokens each; returns
+  ;; (outs decode-ns prefill-ns).
+  (def target-generate! ((sess rt/RtSession) (e any) (prompts (list any)) (max-new i64) (max-pos i64) (temp f64) (topp f64)
+                         (seed i64) (stop (list i64))) -> (list any) (!io !net !try)
+    (let* ((bb (length prompts)) (nb (cdiv (fx+ max-pos 2) 16))
+           (_r (set-static-rows! sess e bb nb 0))
+           (_s (set-rows-sampling! sess e bb temp topp seed 0))
+           (t0 (sys-time-ns))
+           (firsts (prefill-rows! sess e prompts 0 t nil))
+           (t1 (sys-time-ns))
+           (outs (decode-loop sess e (lmap-list firsts) (lens prompts nil) max-new stop))
+           (t2 (sys-time-ns)))
+      (sv-check-err! sess e)
+      (list (trunc-all outs max-new stop nil) (fx- t2 t1) (fx- t1 t0))))
+  ;; Decode steps until every sequence is finished (finished sequences are no longer scheduled).
+  (def- decode-loop ((sess rt/RtSession) (e any) (outs (list any)) (plens (list i64)) (max-new i64) (stop (list i64))) -> (list any)
+    (!io !net !try)
+    (if (all-done outs max-new stop)
+      outs
+      (let* ((segs (decode-segs outs plens max-new stop 0 nil))
+             (toks (sv-step! sess e segs)))
+        (decode-loop sess e (merge-toks outs toks max-new stop nil) plens max-new stop))))
+  ;; One segment (row pos [last-token] t) per unfinished sequence.
+  (def- decode-segs ((outs (list any)) (plens (list i64)) (max-new i64) (stop (list i64)) (b i64) (acc (list any))) -> (list any)
+    (if (null outs)
+      (reverse acc)
+      (decode-segs (cdr outs) (cdr plens) max-new stop (fx+ b 1)
+                   (if (out-done (car outs) max-new stop)
+                     acc
+                     (cons (list b (fx+ (car plens) (fx- (length (car outs)) 1)) (list (last-of (car outs))) t) acc)))))
+  ;; Appends sampled tokens to the unfinished sequences (in order).
+  (def- merge-toks ((outs (list any)) (toks (list i64)) (max-new i64) (stop (list i64)) (acc (list any))) -> (list any)
+    (cond ((null outs) (reverse acc))
+          ((out-done (car outs) max-new stop) (merge-toks (cdr outs) toks max-new stop (cons (car outs) acc)))
+          (t (merge-toks (cdr outs) (cdr toks) max-new stop (cons (append (car outs) (list (car toks))) acc))))))

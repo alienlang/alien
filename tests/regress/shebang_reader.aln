@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify Unix #! shebang skipping at byte offset 0 only (and non-skipping after whitespace, BOM, or on line 2).
+(def main () !try
+  (let ((bom-res (xa-try (lambda ()
+                           (parse-lisp (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "#!/bin/sh\n1"))))))
+    (list
+      (parse-lisp "#!/usr/bin/env alien-run\n(+ 1 2)")
+      (parse-lisp "#!/bin/sh")
+      (parse-lisp "#!")
+      (parse-lisp "#!\n42")
+      (parse-lisp "#!/bin/sh\n; comment\n(list 1 2)")
+      (parse-lisp "#!/bin/sh (unclosed \"quote |bar\n(+ 3 4)")
+      (parse-lisp "#!/bin/sh\r\n(+ 5 6)")
+      (parse-lisp "#!/bin/sh\r(ignored)\n(+ 7 8)")
+      (xa-try (lambda () (parse-lisp " #!/bin/sh\n1")))
+      (xa-try (lambda () (parse-lisp "(a)\n#!/bin/sh")))
+      (list (at bom-res 0) (len (at bom-res 1)))
+      (xa-try (lambda () (parse-lisp " #!/bin/sh (\n1")))
+      (xa-try (lambda () (parse-lisp "(a)\n#!/bin/sh (\n")))
+      (xa-try (lambda () (parse-lisp "#!/bin/sh\n("))))))

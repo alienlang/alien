@@ -1,0 +1,433 @@
+;;; tests/audio_test.aln -- Strict pure (--caps none --strict-types) suite for wav, flac, flac_enc
+;;; and audio: CRC-8/CRC-16/MD5 vectors, every WAV sample format and chunk layout, IEEE single rounding,
+;;; FLAC encode/decode round trips over synthetic waveforms (silence, DC, sine, chirp, white and pink noise,
+;;; clipped impulses) at 4..32 bits, 1..8 channels, block sizes 16..65535, levels 0..8, every stereo mode,
+;;; VERBATIM/FIXED-only streams, Rice2 and escapes, wasted bits and variable block sizes, metadata blocks,
+;;; parallel decode/encode parity, and the facade (detection, conversion, meters, channels, resampling).
+;;; Run: alien -O2 --strict-types --caps none --lib-dir lib --file tests/audio_test.aln --run main
+
+(import result :as res)
+(import flac_crc :as fc)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac_meta :as fm)
+(import flac_frame :as ff)
+(import flac :as flac)
+(import flac_enc :as fe)
+(import flac_lpc :as m)
+(import audio :as audio)
+
+;; ---------------------------------------------------------------------------
+;; Signal generators
+;; ---------------------------------------------------------------------------
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Clamps v to the signed range of bits.
+(def- clampb ((v i64) (bits i64)) -> i64
+  (let ((hi (fx- (fxshl 1 (fx- bits 1)) 1))) (cond ((fx> v hi) hi) ((fx< v (fx- (fx- hi) 1)) (fx- (fx- hi) 1)) (t v))))
+
+;; Sample i of channel c for waveform kind at bits: 0 silence, 1 DC, 2 sine, 3 chirp, 4 white noise, 5 pink-ish
+;; noise (state carried in st), 6 clipped impulses, 7 square at full scale.
+(def- wave-at ((kind i64) (i i64) (c i64) (bits i64) (st i64)) -> i64
+  (let* ((amp (fx- (fxshl 1 (fx- bits 1)) 1)) (fa (f64 amp)))
+    (cond
+      ((fx= kind 0) 0)
+      ((fx= kind 1) (fx/ amp (fx+ 3 c)))
+      ((fx= kind 2) (m/f64-round-int (f64* (f64* 0.8 fa) (m/f64-sin (f64* (f64 i) (f64* 0.0628 (f64 (fx+ c 1))))))))
+      ((fx= kind 3) (m/f64-round-int (f64* (f64* 0.7 fa) (m/f64-sin (f64* (f64 i) (f64* 0.00002 (f64 i)))))))
+      ((fx= kind 4) (fx- (fxand st (fx- (fxshl 1 bits) 1)) (fxshl 1 (fx- bits 1))))
+      ((fx= kind 5) st)
+      ((fx= kind 6) (cond ((fx= (fxmod i 97) 0) amp) ((fx= (fxmod i 89) 0) (fx- (fx- amp) 1)) (t (fxmod (fx* i 7) 5))))
+      (t (if (fx< (fxmod i 50) 25) amp (fx- (fx- amp) 1))))))
+
+;; Fills n frames of ch channels; st is the noise state (pink noise integrates white noise with leakage).
+(def- fill-wave ((v !i64-vec) (kind i64) (i i64) (n i64) (ch i64) (c i64) (bits i64) (st i64) (pk i64)) -> !i64-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx>= c ch) (fill-wave v kind (fx+ i 1) n ch 0 bits st pk))
+    (t (let* ((st2 (lcg st)) (w (fx- (fxand st2 (fx- (fxshl 1 (if (fx> bits 30) 30 bits)) 1)) (fxshl 1 (fx- (if (fx> bits 30) 30 bits) 1))))
+              (pk2 (fx+ (fx- pk (fxshr pk 4)) (fxshr w 3)))
+              (s (clampb (wave-at kind i c bits (if (fx= kind 5) pk2 st2)) bits)))
+         (fill-wave (i64-vec-set v (fx+ (fx* i ch) c) s) kind i n ch (fx+ c 1) bits st2 pk2)))))
+
+;; Integer PCM of a waveform.
+(def- gen ((kind i64) (n i64) (ch i64) (bits i64) (rate i64)) -> pcm/Pcm
+  (match (pcm/pcm-int rate ch bits (fill-wave (i64-vec-make (fx* n ch) 0) kind 0 n ch 0 bits (fx+ 7 kind) 0))
+    ((res/Ok p) p)
+    ((res/Err _) (pcm/make-pcm rate 1 bits (pcm/container-of bits) 0 nil (pcm/empty-i64) (pcm/empty-f64) 0))))
+
+;; The same samples shifted left by k (wasted bits) at bits + k depth.
+(def- widen ((p pcm/Pcm) (k i64)) -> pcm/Pcm
+  (match (audio/convert-bits p (fx+ (pcm/pcm-bits p) k))
+    ((res/Ok q) q)
+    ((res/Err _) p)))
+
+;; ---------------------------------------------------------------------------
+;; Checksums
+;; ---------------------------------------------------------------------------
+
+;; Absorbs s in chunks of k bytes.
+(def- md5-chunks ((md fc/Md5) (s str) (p i64) (k i64)) -> fc/Md5
+  (if (fx>= p (len s)) md (md5-chunks (fc/md5-update md (sub s p (if (fx> (fx+ p k) (len s)) (len s) (fx+ p k)))) s (fx+ p k) k)))
+
+;; CRC-8, CRC-16 and MD5 against published vectors, streaming MD5 against one-shot.
+(def- test-checksums () -> bool
+  (let* ((s "123456789") (tb (fc/crc16-table))
+         (long (pcm/pack-signed-le (pcm/pcm-samples (gen 4 3000 1 32 44100)) 0 3000 4)))
+    (and (fx= (fc/crc8 s 0 9) 244) (fx= (fc/crc16 tb s 0 9) 65256)
+         (fx= (fc/crc16 tb long 0 (len long)) (fc/crc16-update (i64-vec-make 1 0) 0 long 0 (len long)))
+         (equal (fc/md5-hex "") "d41d8cd98f00b204e9800998ecf8427e")
+         (equal (fc/md5-hex "abc") "900150983cd24fb0d6963f7d28e17f72")
+         (equal (fc/md5-hex "12345678901234567890123456789012345678901234567890123456789012345678901234567890")
+                "57edf4a22be3c955ac49da2e2107b67a")
+         (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 7)) (fc/md5 long))
+         (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 64)) (fc/md5 long))
+         (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 1000)) (fc/md5 long))
+         (equal (pcm/md5-samples (pcm/pcm-samples (gen 4 999 2 16 8000)) 1998 16)
+                (fc/md5 (pcm/pack-signed-le (pcm/pcm-samples (gen 4 999 2 16 8000)) 0 1998 2)))
+         (equal (pcm/md5-samples (pcm/pcm-samples (gen 4 999 1 8 8000)) 999 8)
+                (fc/md5 (pcm/pack-signed-le (pcm/pcm-samples (gen 4 999 1 8 8000)) 0 999 1))))))
+
+;; ---------------------------------------------------------------------------
+;; WAV
+;; ---------------------------------------------------------------------------
+
+;; WAV encode then decode equals the input.
+(def- wav-rt ((p pcm/Pcm) (ext i64)) -> bool
+  (match (wav/wav-encode-opts p ext)
+    ((res/Err _) nil)
+    ((res/Ok w) (match (wav/wav-decode w) ((res/Err _) nil) ((res/Ok q) (pcm/pcm-equal p q))))))
+
+;; Float PCM from a list.
+(def- fpcm ((ch i64) (bits i64) (xs (list f64))) -> pcm/Pcm
+  (match (pcm/pcm-float-new 48000 ch bits (f64-vec-from-list xs))
+    ((res/Ok p) p)
+    ((res/Err _) (pcm/make-pcm 48000 1 32 32 0 t (pcm/empty-i64) (pcm/empty-f64) 0))))
+
+;; Every integer and float format, container padding, channel counts and the EXTENSIBLE switch.
+(def- test-wav-formats () -> bool
+  (let* ((neg0 (f64* 0.0 -1.0))
+         (fl (list 0.0 neg0 1.0 -1.0 0.5 (f64 "1.401298464324817e-45") (f64 "3.4028234663852886e38") (f64 "-1.5") 0.375 (f64 "inf") (f64 "-inf") 0.25)))
+    (and (wav-rt (gen 2 1000 1 8 8000) 0) (wav-rt (gen 4 1000 2 8 8000) 0) (wav-rt (gen 2 1000 2 16 44100) 0)
+         (wav-rt (gen 4 777 2 16 44100) 2) (wav-rt (gen 2 1000 2 24 96000) 0) (wav-rt (gen 4 500 2 32 48000) 0)
+         (wav-rt (gen 3 600 6 24 48000) 0) (wav-rt (gen 4 300 8 16 48000) 0) (wav-rt (gen 2 400 3 16 22050) 1)
+         (wav-rt (pcm/pcm-with-container (gen 2 500 1 12 8000) 16) 0) (wav-rt (pcm/pcm-with-container (gen 4 500 2 20 8000) 24) 0)
+         (wav-rt (pcm/pcm-with-container (gen 4 500 2 24 8000) 32) 0) (wav-rt (pcm/pcm-with-mask (gen 2 100 2 16 8000) 3) 0)
+         (wav-rt (fpcm 2 32 fl) 0) (wav-rt (fpcm 3 64 fl) 0) (wav-rt (fpcm 1 64 (list (f64 "1e-310") (f64 "-2.2250738585072014e-308"))) 0)
+         (wav-rt (gen 0 0 2 16 44100) 0)
+         ;; float32 rounding: 0.1 -> 0x3DCCCCCD, 1e-45 -> subnormal 1, 1e39 -> +inf, NaN -> quiet NaN
+         (let ((tb (wav/f64-pow2-table)))
+           (and (fx= (wav/f32-bits-of 1.0 tb) 1065353216) (fx= (wav/f32-bits-of (f64 "-2.5") tb) 3223322624)
+                (fx= (wav/f32-bits-of 0.1 tb) 1036831949) (fx= (wav/f32-bits-of (f64 "1e-45") tb) 1)
+                (fx= (wav/f32-bits-of (f64 "1e39") tb) 2139095040) (fx= (wav/f32-bits-of (f64 "nan") tb) 2143289344)
+                (fx= (wav/f32-bits-of neg0 tb) 2147483648) (fx= (wav/f32-bits-of (f64 "3.4028235677973366e38") tb) 2139095040))))))
+
+;; A byte string from a list of byte values.
+(def- bytes-of ((xs (list i64))) -> str
+  (bytes-loop xs (strbuf-new (len xs))))
+
+;; Appends each byte value of xs.
+(def- bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Little-endian u32 bytes.
+(def- le32 ((v i64)) -> str
+  (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+
+;; A chunk with its id, size and payload, padded to even length.
+(def- chunk ((id str) (body str)) -> str
+  (cat id (le32 (len body)) body (if (fx= (fxand (len body) 1) 1) (bytes-of (list 0)) "")))
+
+;; A 16-byte plain PCM fmt chunk body.
+(def- fmt-body ((ch i64) (rate i64) (bits i64)) -> str
+  (let ((align (fx* ch (fxshr (fx+ bits 7) 3))))
+    (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) 1) ch) rate)
+                                                                           (fx* rate align)) align) bits))))
+
+;; A RIFF/WAVE file from chunks.
+(def- riff ((chunks str)) -> str
+  (cat "RIFF" (le32 (fx+ 4 (len chunks))) "WAVE" chunks))
+
+;; Chunk walking: LIST/JUNK/odd-size chunks before and after, data before fmt, streaming size, RF64 ds64.
+(def- test-wav-chunks () -> bool
+  (let* ((pcm-data (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 6) 1) 65535) 300)))
+         (a (riff (cat (chunk "LIST" (cat "INFOISFT" (bytes-of (list 6 0 0 0)) "alien" (bytes-of (list 0)))) (chunk "JUNK" "") (chunk "fmt " (fmt-body 1 8000 16))
+                       (chunk "odd!" "xyz") (chunk "data" pcm-data) (chunk "bext" "abc"))))
+         (b (riff (cat (chunk "data" pcm-data) (chunk "fmt " (fmt-body 1 8000 16)))))
+         (c (cat "RIFF" (le32 4294967295) "WAVE" (chunk "fmt " (fmt-body 1 8000 16)) "data" (le32 4294967295) pcm-data))
+         (d (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 0) (le32 0) (le32 6) (le32 0) (le32 3) (le32 0) (le32 0)
+                 (chunk "fmt " (fmt-body 1 8000 16)) "data" (le32 4294967295) pcm-data)))
+    (and (wav-three a) (wav-three b) (wav-three c) (wav-three d)
+         (match (wav/wav-inspect a) ((res/Ok w) (and (equal (wav/wavinfo-chunks w) (list "LIST" "JUNK" "fmt " "odd!" "data" "bext"))
+                                                     (fx= (wav/wavinfo-frames w) 3)))
+                                    ((res/Err _) nil)))))
+
+;; The three samples 1, -1, 300 decode from a one-channel 16-bit file.
+(def- wav-three ((s str)) -> bool
+  (match (wav/wav-decode s)
+    ((res/Err _) nil)
+    ((res/Ok p) (and (fx= (pcm/pcm-frames p) 3) (fx= (pcm/pcm-sample p 0 0) 1) (fx= (pcm/pcm-sample p 1 0) -1)
+                     (fx= (pcm/pcm-sample p 2 0) 300)))))
+
+;; Malformed WAV files are clean errors.
+(def- test-wav-errors () -> bool
+  (let ((good (riff (cat (chunk "fmt " (fmt-body 1 8000 16)) (chunk "data" (bytes-of (list 1 0)))))))
+    (and (res/err-p (wav/wav-decode ""))
+         (res/err-p (wav/wav-decode (cat "RIFF" (le32 0) "WAVX")))
+         (res/err-p (wav/wav-decode (riff (chunk "data" (bytes-of (list 1 0))))))
+         (res/err-p (wav/wav-decode (riff (chunk "fmt " (fmt-body 1 8000 16)))))
+         (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 0 8000 16)) (chunk "data" "")))))
+         (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 1 0 16)) (chunk "data" "")))))
+         (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 1 8000 0)) (chunk "data" "")))))
+         (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (bytes-of (list 2 0 1 0 64 31 0 0 128 62 0 0 2 0 16 0)))
+                                               (chunk "data" "")))))
+         (res/err-p (wav/wav-decode (cat (sub good 0 (fx- (len good) 1)) "")))
+         (res/err-p (wav/wav-decode-limits (riff (cat (chunk "fmt " (fmt-body 2 8000 16)) (chunk "data" (bytes-of (list 0 0 0 0)))))
+                                           (pcm/make-audiolimits 1 100 100 65535)))
+         (res/ok-p (wav/wav-decode good)))))
+
+;; ---------------------------------------------------------------------------
+;; FLAC
+;; ---------------------------------------------------------------------------
+
+;; Encodes with o, decodes (sequentially and with 4 runs, the wave pipeline from 32 frames up), and checks samples,
+;; MD5 and STREAMINFO.
+(def- flac-rt ((p pcm/Pcm) (o fe/FlacEncOpts)) -> bool
+  (match (fe/flac-encode-opts p o)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (match (flac/flac-decode-full f (flac/default-flac-opts))
+       ((res/Err _) nil)
+       ((res/Ok d)
+        (let ((si (fm/flacmeta-info (flac/flacdecoded-meta d))))
+          (and (pcm/pcm-equal p (flac/flacdecoded-pcm d))
+               (or (not (fe/flacencopts-md5 o)) (fx= (pcm/pcm-frames p) 0) (flac/flacdecoded-md5-checked d))
+               (equal (fm/streaminfo-md5 si) (if (fe/flacencopts-md5 o) (pcm/pcm-md5 p) (pcm/pack-signed-le (i64-vec-make 4 0) 0 4 4)))
+               (fx= (fm/streaminfo-total si) (pcm/pcm-frames p))
+               (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+                 ((res/Ok q) (pcm/pcm-equal p q))
+                 ((res/Err _) nil)))))))))
+
+;; Waveforms x depths x channel counts at levels 0, 5 and 8.
+(def- test-flac-matrix () -> bool
+  (flac-matrix (list 0 1 2 3 4 5 6 7) (list 8 16 24) (list 1 2) (list 0 5 8)))
+
+;; Every combination of the given lists round-trips.
+(def- flac-matrix ((kinds (list i64)) (bitss (list i64)) (chs (list i64)) (levels (list i64))) -> bool
+  (flac-matrix-k kinds bitss chs levels))
+
+;; Iterates waveforms.
+(def- flac-matrix-k ((ks (list i64)) (bs (list i64)) (cs (list i64)) (ls (list i64))) -> bool
+  (cond ((null ks) t)
+        ((not (flac-matrix-b (car ks) bs cs ls)) nil)
+        (t (flac-matrix-k (cdr ks) bs cs ls))))
+
+;; Iterates depths, channel counts and levels of one waveform.
+(def- flac-matrix-b ((k i64) (bs (list i64)) (cs (list i64)) (ls (list i64))) -> bool
+  (cond ((null bs) t)
+        ((not (all-cl k (car bs) cs ls ls)) nil)
+        (t (flac-matrix-b k (cdr bs) cs ls))))
+
+;; Iterates channel counts and levels.
+(def- all-cl ((k i64) (b i64) (cs (list i64)) (ls (list i64)) (ls0 (list i64))) -> bool
+  (cond ((null cs) t)
+        ((null ls) (all-cl k b (cdr cs) ls0 ls0))
+        ((not (flac-rt (gen k (fx+ 1000 (fx* 37 k)) (car cs) b 44100) (fe/enc-level (car ls)))) nil)
+        (t (all-cl k b cs (cdr ls) ls0))))
+
+;; Edge depths, wide channel counts, block sizes, stereo modes, subframe restrictions, escapes, Rice2, wasted bits,
+;; variable block sizes, LPC order 32, partition order 15 and parallel encoding.
+(def- test-flac-features () -> bool
+  (let ((l5 (fe/enc-level 5)))
+    (and (flac-rt (gen 4 600 1 4 8000) l5) (flac-rt (gen 2 600 2 12 8000) l5) (flac-rt (gen 5 900 2 20 96000) l5)
+         (flac-rt (gen 4 700 2 32 48000) l5) (flac-rt (gen 2 500 2 32 48000) (fe/enc-level 8))
+         (flac-rt (gen 2 800 3 16 48000) l5) (flac-rt (gen 5 800 6 24 48000) l5) (flac-rt (gen 4 400 8 16 48000) l5)
+         (flac-rt (gen 2 5000 2 16 44100) (fe/with-blocksize l5 192)) (flac-rt (gen 3 5000 2 16 44100) (fe/with-blocksize l5 576))
+         (flac-rt (gen 5 9000 2 16 44100) (fe/with-blocksize l5 4608)) (flac-rt (gen 2 70000 1 16 44100) (fe/with-blocksize l5 65535))
+         (flac-rt (gen 3 3000 2 16 44100) (fe/with-blocksize l5 16)) (flac-rt (gen 2 3001 2 16 44100) (fe/with-blocksize l5 1000))
+         (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 0)) (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 1))
+         (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 2)) (flac-rt (gen 5 3000 2 24 44100) (fe/with-stereo l5 3))
+         (flac-rt (gen 4 3000 2 16 44100) (fe/with-subframes l5 1)) (flac-rt (gen 2 3000 2 16 44100) (fe/with-subframes l5 2))
+         (flac-rt (gen 6 4096 1 16 44100) (fe/with-escape l5 t)) (flac-rt (gen 6 4096 1 16 44100) (fe/with-escape l5 nil))
+         (flac-rt (gen 4 4096 2 24 44100) l5) (flac-rt (widen (gen 2 3000 2 12 44100) 4) l5) (flac-rt (widen (gen 4 3000 1 16 8000) 8) l5)
+         (flac-rt (gen 3 9000 2 16 44100) (fe/with-blocksizes l5 (list 1152 4096 576 2000 16 777)))
+         (flac-rt (gen 5 6000 1 16 44100) (fe/with-porder (fe/with-lpc (fe/enc-level 8) 32 15) 15))
+         (flac-rt (gen 2 6000 1 24 44100) (fe/with-lpc l5 32 0)) (flac-rt (gen 0 0 2 16 44100) l5) (flac-rt (gen 2 1 1 16 44100) l5)
+         (flac-rt (gen 2 15 2 16 44100) l5) (flac-rt (gen 4 2000 2 16 44100) (fe/with-metadata-md5 l5 nil))
+         (flac-rt (gen 5 30000 2 16 44100) (fe/with-threads l5 4))
+         (flac-rt (gen 3 12000 2 16 44100) (fe/with-blocksize l5 100)) (flac-rt (gen 5 9000 1 24 44100) (fe/with-blocksize l5 100))
+         (flac-rt (gen 4 9000 1 8 8000) (fe/with-blocksize l5 100)) (flac-rt (gen 4 6000 2 32 44100) (fe/with-blocksize l5 100))
+         (match (fe/flac-encode-opts (gen 5 30000 2 16 44100) l5)
+           ((res/Ok a) (match (fe/flac-encode-opts (gen 5 30000 2 16 44100) (fe/with-threads l5 4))
+                         ((res/Ok b) (equal a b)) ((res/Err _) nil)))
+           ((res/Err _) nil)))))
+
+;; A stream whose metadata carries every block type (and a reserved one) between STREAMINFO and the frames.
+(def- with-all-blocks ((f str)) -> str
+  (match (fm/parse-meta f)
+    ((res/Err _) "")
+    ((res/Ok m)
+     (let ((pic (fm/make-picture 3 "image/png" "cover" 1 1 24 0 (cat (bytes-byte 137) "PNG")))
+           (cue (fm/make-cuesheet "1234567890123" 88200 t
+                                  (list (fm/make-cuetrack 0 1 "USRC17607839" t nil (list (fm/make-cueindex 0 1) (fm/make-cueindex 588 2)))
+                                        (fm/make-cuetrack 1000 170 "" t nil nil)))))
+       (cat "fLaC" (fm/streaminfo-block (fm/flacmeta-info m) nil) (fm/meta-block 10 nil "reserved")
+            (fm/application-block (fm/make-application 1415069010 "data") nil) (fm/picture-block pic nil) (fm/cuesheet-block cue nil)
+            (fm/seektable-block (list (fm/make-seekpoint 0 0 4096) (fm/make-seekpoint -1 0 0)) nil)
+            (fm/vorbis-block "vendor" (list "TITLE=Test" "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x33") nil) (fm/padding-block 10 t)
+            (sub f (fm/flacmeta-frames-offset m) (len f)))))))
+
+;; Metadata parse and serialize round trip, channel mask comment, ID3v2 and ID3v1 tolerance.
+(def- test-flac-metadata () -> bool
+  (match (fe/flac-encode-opts (gen 2 5000 2 16 44100) (fe/with-metadata (fe/enc-level 5) 64 (list "ARTIST=A") 4096))
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((g (with-all-blocks f)) (id3 (cat "ID3" (bytes-of (list 4 0 0 0 0 0 5)) "abcde" f)) (tag1 (cat f "TAG" (sub (fc/md5 "x") 0 1))))
+       (and (match (fm/parse-meta f) ((res/Ok m) (and (fx= (len (fm/flacmeta-seektable m)) 2) (fx= (fm/flacmeta-padding m) 64)
+                                                       (equal (fm/flacmeta-comments m) (list "ARTIST=A"))))
+                                    ((res/Err _) nil))
+            (match (fm/parse-meta g)
+              ((res/Ok m) (and (equal (fm/flacmeta-unknown m) (list 10)) (fx= (len (fm/flacmeta-pictures m)) 1)
+                               (equal (fm/picture-mime (car (fm/flacmeta-pictures m))) "image/png")
+                               (fx= (len (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))) 2)
+                               (equal (fm/cuetrack-isrc (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m))))) "USRC17607839")
+                               (fx= (fm/application-id (car (fm/flacmeta-apps m))) 1415069010)
+                               (fx= (fm/seekpoint-sample (car (cdr (fm/flacmeta-seektable m)))) -1)
+                               (equal (fm/comment-value (fm/flacmeta-comments m) "title") "Test")
+                               (fx= (fm/channel-mask-of (fm/flacmeta-comments m)) 51)))
+              ((res/Err _) nil))
+            (match (flac/flac-decode g) ((res/Ok p) (fx= (pcm/pcm-mask p) 51)) ((res/Err _) nil))
+            (res/ok-p (flac/flac-decode id3))
+            (res/ok-p (flac/flac-decode (cat f "TAG" (sub (cat f f) 0 125))))
+            (res/err-p (flac/flac-decode tag1)))))))
+
+;; Corrupted streams are clean errors: header CRC-8, frame CRC-16, MD5, truncation, totals and limits.
+(def- test-flac-errors () -> bool
+  (match (fe/flac-encode (gen 5 20000 2 16 44100))
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let* ((off (match (fm/parse-meta f) ((res/Ok m) (fm/flacmeta-frames-offset m)) ((res/Err _) 0)))
+            (n (len f)))
+       (and (res/err-p (flac/flac-decode (flip f (fx+ off 3))))
+            (res/err-p (flac/flac-decode (flip f (fx+ off 40))))
+            (res/err-p (flac/flac-decode (flip f (fx- n 1))))
+            (res/err-p (flac/flac-decode (sub f 0 (fx- n 1))))
+            (res/err-p (flac/flac-decode (sub f 0 (fx+ off 100))))
+            (res/err-p (flac/flac-decode (flip f 30)))
+            (res/err-p (flac/flac-decode (cat (sub f 0 26) (bytes-byte 255) (sub f 27 n))))
+            (res/err-p (flac/flac-decode-opts f (flac/flac-opts (pcm/make-audiolimits 8 1000 100000 65535) t 1)))
+            (res/err-p (flac/flac-decode "fLaC"))
+            (res/err-p (flac/flac-decode ""))
+            (res/ok-p (flac/flac-decode-opts (flip f 30) (flac/flac-opts (pcm/default-limits) nil 1))))))))
+
+;; Encoder inputs and options outside the format are rejected (block sizes, LPC order and precision, partition
+;; order, rates, channels, depths, float PCM, out-of-range samples, oversized PADDING), and edge values still encode.
+(def- test-enc-limits () -> bool
+  (let* ((p (gen 2 2000 2 16 44100)) (l5 (fe/enc-level 5))
+         (bad (lambda ((q pcm/Pcm) (o fe/FlacEncOpts)) -> bool (res/err-p (fe/flac-encode-opts q o))))
+         (good (lambda ((q pcm/Pcm) (o fe/FlacEncOpts)) -> bool (flac-rt q o))))
+    (and (funcall bad p (fe/with-blocksize l5 15)) (funcall bad p (fe/with-blocksize l5 65536)) (funcall bad p (fe/with-lpc l5 33 0))
+         (funcall bad p (fe/with-lpc l5 8 1)) (funcall bad p (fe/with-lpc l5 8 16)) (funcall bad p (fe/with-porder l5 16))
+         (funcall bad p (fe/with-blocksizes l5 (list 4096 8))) (funcall bad p (fe/with-metadata l5 16777216 nil 0))
+         (funcall bad (gen 2 100 2 16 1048576) l5) (funcall bad (gen 2 100 1 3 44100) l5)
+         (funcall bad (pcm/make-pcm 44100 9 16 16 10 nil (i64-vec-make 90 0) (pcm/empty-f64) 0) l5)
+         (funcall bad (pcm/make-pcm 44100 1 16 16 2 nil (i64-vec-from-list (list 0 40000)) (pcm/empty-f64) 0) l5)
+         (match (pcm/pcm-float-new 44100 1 32 (f64-vec-make 4 0.25)) ((res/Ok q) (funcall bad q l5)) ((res/Err _) nil))
+         (funcall good (gen 2 100 2 16 1048575) l5) (funcall good (gen 4 300 1 4 8000) l5)
+         (funcall good p (fe/with-blocksize l5 16)) (funcall good p (fe/with-metadata l5 0 nil 1))
+         (funcall good p (fe/enc-level 99)) (funcall good p (fe/with-threads l5 1000)))))
+
+;; s with the byte at i inverted.
+(def- flip ((s str) (i i64)) -> str
+  (if (or (fx< i 0) (fx>= i (len s))) s (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 255)) (sub s (fx+ i 1) (len s)))))
+
+;; A hand-built stream: a CONSTANT mono frame of 16 samples of -5 at 8 bits (block size code 7, 16-bit size 15,
+;; rate code 4) and a VERBATIM frame.
+(def- test-flac-handmade () -> bool
+  (let* ((si (fm/make-streaminfo 16 16 0 0 8000 1 8 32 ""))
+         (h1 (hdr-with-crc (bytes-of (list 255 248 116 2 0 0 15))))
+         (fr1 (with-crc16 (cat h1 (bytes-of (list 0 251)))))
+         (h2 (hdr-with-crc (bytes-of (list 255 248 116 2 1 0 15))))
+         (fr2 (with-crc16 (cat h2 (bytes-of (list 2 0 1 2 3 4 5 6 7 248 249 250 251 252 253 127 128)))))
+         (s (cat "fLaC" (fm/streaminfo-block si t) fr1 fr2)))
+    (match (flac/flac-decode s)
+      ((res/Err _) nil)
+      ((res/Ok p) (and (fx= (pcm/pcm-frames p) 32) (fx= (pcm/pcm-sample p 0 0) -5) (fx= (pcm/pcm-sample p 15 0) -5)
+                       (fx= (pcm/pcm-sample p 17 0) 1) (fx= (pcm/pcm-sample p 24 0) -8) (fx= (pcm/pcm-sample p 30 0) 127)
+                       (fx= (pcm/pcm-sample p 31 0) -128))))))
+
+;; Header bytes followed by their CRC-8.
+(def- hdr-with-crc ((h str)) -> str
+  (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+
+;; Frame bytes followed by their big-endian CRC-16.
+(def- with-crc16 ((s str)) -> str
+  (let ((c (fc/crc16 (fc/crc16-table) s 0 (len s)))) (cat s (bytes-byte (fxshr c 8)) (bytes-byte (fxand c 255)))))
+
+;; ---------------------------------------------------------------------------
+;; Facade
+;; ---------------------------------------------------------------------------
+
+;; f64 within tol of want.
+(def- near ((x f64) (want f64) (tol f64)) -> bool
+  (let ((d (f64- x want))) (and (f64< d tol) (f64> d (f64* tol -1.0)))))
+
+;; Detection, inspection, WAV <-> FLAC conversion and decode through the facade.
+(def- test-facade-convert () -> bool
+  (let ((p (pcm/pcm-with-mask (gen 5 4000 4 24 48000) 1539)))
+    (match (wav/wav-encode p)
+      ((res/Err _) nil)
+      ((res/Ok w)
+       (match (audio/wav-to-flac w 5)
+         ((res/Err _) nil)
+         ((res/Ok f)
+          (and (eq (audio/audio-detect w) 'wav) (eq (audio/audio-detect f) 'flac) (eq (audio/audio-detect "xyz") 'unknown)
+               (match (audio/audio-inspect f) ((res/Ok i) (and (fx= (audio/audioinfo-frames i) 4000) (fx= (audio/audioinfo-channels i) 4)
+                                                               (fx= (audio/audioinfo-bits i) 24) (fx= (audio/audioinfo-duration-ms i) 83)
+                                                               (fx= (len (audio/audioinfo-md5 i)) 32)))
+                                              ((res/Err _) nil))
+               (match (audio/audio-inspect w) ((res/Ok i) (eq (audio/audioinfo-format i) 'wav)) ((res/Err _) nil))
+               (match (audio/flac-to-wav f) ((res/Ok w2) (equal w w2)) ((res/Err _) nil))
+               (match (audio/audio-decode f) ((res/Ok q) (and (pcm/pcm-equal p q) (fx= (pcm/pcm-mask q) 1539))) ((res/Err _) nil))
+               (res/err-p (audio/audio-decode "garbage"))
+               (res/err-p (audio/wav-to-flac "RIFF" 5)))))))))
+
+;; Meters, channel split/merge/mixdown, float and depth conversion, linear and sinc resampling.
+(def- test-facade-dsp () -> bool
+  (let* ((sq (gen 7 1000 2 16 8000)) (half (match (audio/convert-bits sq 15) ((res/Ok q) (pcm/make-pcm 8000 2 16 16 1000 nil (pcm/pcm-samples q) (pcm/empty-f64) 0)) ((res/Err _) sq)))
+         (st (gen 2 2000 2 16 44100)) (parts (audio/split-channels st)))
+    (and (near (audio/peak-dbfs sq) 0.0 0.001) (near (audio/rms-dbfs sq) 0.0 0.001) (near (audio/peak-dbfs half) -6.0206 0.01)
+         (f64< (audio/peak-dbfs (gen 0 100 1 16 8000)) -1.0e300) (near (audio/channel-peak-dbfs st 1) (audio/channel-peak-dbfs st 1) 0.0001)
+         (fx= (len parts) 2) (fx= (pcm/pcm-sample (car (cdr parts)) 7 0) (pcm/pcm-sample st 7 1))
+         (match (audio/merge-channels parts) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))
+         (res/err-p (audio/merge-channels (list (gen 2 10 1 16 8000) (gen 2 11 1 16 8000))))
+         (fx= (pcm/pcm-sample (audio/mixdown st) 5 0)
+              (let ((s (fx+ (pcm/pcm-sample st 5 0) (pcm/pcm-sample st 5 1)))) (if (fx< s 0) (fx- (fx/ (fx+ (fx- s) 1) 2)) (fx/ (fx+ s 1) 2))))
+         (match (audio/to-float st 32) ((res/Ok fq) (match (audio/to-int fq 16) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))) ((res/Err _) nil))
+         (match (audio/convert-bits st 24) ((res/Ok q) (match (audio/convert-bits q 16) ((res/Ok r) (pcm/pcm-equal r st)) ((res/Err _) nil))) ((res/Err _) nil))
+         (match (audio/resample-linear st 48000) ((res/Ok q) (and (fx= (pcm/pcm-rate q) 48000) (fx= (pcm/pcm-frames q) 2177))) ((res/Err _) nil))
+         (match (audio/resample-sinc (gen 1 3000 1 16 48000) 16000)
+           ((res/Ok q) (and (fx= (pcm/pcm-frames q) 1000) (fx< (fx- (pcm/pcm-sample q 500 0) (pcm/pcm-sample (gen 1 3000 1 16 48000) 1500 0)) 300)))
+           ((res/Err _) nil))
+         (match (audio/resample-sinc st 32000) ((res/Ok q) (near (audio/rms-dbfs q) (audio/rms-dbfs st) 0.5)) ((res/Err _) nil))
+         (res/err-p (audio/resample-linear st 0)))))
+
+;; Runs every group and reports the first failure.
+(def main () -> str
+  (cond
+    ((not (test-checksums)) "FAIL: test-checksums")
+    ((not (test-wav-formats)) "FAIL: test-wav-formats")
+    ((not (test-wav-chunks)) "FAIL: test-wav-chunks")
+    ((not (test-wav-errors)) "FAIL: test-wav-errors")
+    ((not (test-flac-handmade)) "FAIL: test-flac-handmade")
+    ((not (test-flac-matrix)) "FAIL: test-flac-matrix")
+    ((not (test-flac-features)) "FAIL: test-flac-features")
+    ((not (test-flac-metadata)) "FAIL: test-flac-metadata")
+    ((not (test-flac-errors)) "FAIL: test-flac-errors")
+    ((not (test-enc-limits)) "FAIL: test-enc-limits")
+    ((not (test-facade-convert)) "FAIL: test-facade-convert")
+    ((not (test-facade-dsp)) "FAIL: test-facade-dsp")
+    (t "ALL_TESTS_PASSED")))

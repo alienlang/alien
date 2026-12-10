@@ -1,0 +1,1321 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/split-file.aln -- Deterministic mechanical Alien file splitter
+;;;
+;;; Splits a monolithic .aln file into ordered shards driven by an s-exp manifest,
+;;; verifies 100% lossless top-level form round-trip, optionally re-keys matching
+;;; entries in tools/size_ratchet.sexp, and emits a --move-map for sync-doc-links.aln.
+;;; Its scanner follows the shared reader (parse-lisp) token for token, and definitions are keyed exactly as the
+;;; Phase 0 size lint (xat-sl-* in tools/xa_self_test.aln) keys them, so every manifest rule and ratchet entry that
+;;; Phase 0 accepts names the same definition here.
+
+(import str :as s)
+(import sh :as sh)
+(import path :as path)
+(import cli :as cli)
+
+;;; --- Character, Scope & Formatting Helpers ---
+
+;; Returns t iff byte b is whitespace to the shared reader: space, tab, LF or CR (VT and FF are atom bytes).
+(def- ws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)))
+
+;; Returns t iff byte b ends a bare atom for the shared reader: whitespace, `"`, `'`, `(`, `)`, `,`, `;` or backtick.
+;; `|` is not one: the reader keeps a mid-atom `|` inside the atom.
+(def- delim-p ((b i64)) -> bool
+  (or (ws-p b) (fx= b 34) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+;; Escapes backslashes and quotes for emitting a valid Alien string literal.
+(def- escape-str-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat "\"" (bytes-concat (reverse acc)) "\"")
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 92) (escape-str-loop s (fx+ i 1) n (cons "\\\\" acc)))
+        ((fx= b 34) (escape-str-loop s (fx+ i 1) n (cons "\\\"" acc)))
+        ((fx= b 10) (escape-str-loop s (fx+ i 1) n (cons "\\n" acc)))
+        (t (escape-str-loop s (fx+ i 1) n (cons (bytes-byte b) acc)))))))
+
+;; Formats a string as an escaped Alien double-quoted literal.
+(def- fmt-sexp-str ((s str)) -> str
+  (escape-str-loop s 0 (len s) nil))
+
+;; Converts a structured scope datum into its canonical S-expression string form.
+(def- fmt-scope (sc) -> str
+  (cond
+    ((eq sc 'top) "top")
+    ((and (pairp sc) (eq (car sc) 'mod) (fx= (length sc) 2) (stringp (nth 1 sc)))
+     (cat "(mod " (fmt-sexp-str (nth 1 sc)) ")"))
+    ((and (pairp sc) (eq (car sc) 'impl) (fx= (length sc) 3)
+          (stringp (nth 1 sc)) (stringp (nth 2 sc)))
+     (cat "(impl " (fmt-sexp-str (nth 1 sc)) " " (fmt-sexp-str (nth 2 sc)) ")"))
+    ((and (pairp sc) (eq (car sc) 'mod-impl) (fx= (length sc) 4)
+          (stringp (nth 1 sc)) (stringp (nth 2 sc)) (stringp (nth 3 sc)))
+     (cat "(mod-impl " (fmt-sexp-str (nth 1 sc)) " "
+          (fmt-sexp-str (nth 2 sc)) " " (fmt-sexp-str (nth 3 sc)) ")"))
+    (t "")))
+
+;; Returns t iff sc is a valid §2.1 structured scope datum.
+(def- valid-scope-p (sc) -> bool
+  (fx> (len (fmt-scope sc)) 0))
+
+;; Builds a collision-free map key for a (scope, name) definition identity; the name's case folds with
+;; string-downcase, as the shared reader's symbols and the Phase 0 lint's names do.
+(def- def-key (sc (name str)) -> str
+  (cat (fmt-scope sc) "\n" (string-downcase name)))
+
+;; Renders a def-key as the manifest key `(scope "name")` it stands for, for diagnostics.
+(def- key-label ((dk str)) -> str
+  (let ((i (string-find dk "\n" 0)))
+    (cat "(" (sub dk 0 i) " " (fmt-sexp-str (sub dk (fx+ i 1) (len dk))) ")")))
+
+;; Converts an arbitrary s-expression datum into a deterministic printed string.
+(def- fmt-sexp (x) -> str
+  (cond
+    ((null x) "()")
+    ((stringp x) (fmt-sexp-str x))
+    ((numberp x) (str x))
+    ((symbolp x) (str x))
+    ((pairp x) (cat "(" (string-join (fmt-sexp-list x nil) " ") ")"))
+    (t (str x))))
+
+;; Maps fmt-sexp over a proper list in order.
+(def- fmt-sexp-list (xs acc) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (fmt-sexp-list (cdr xs) (cons (fmt-sexp (car xs)) acc))))
+
+;;; --- One-Reader Character Scanner (the shared reader's token rules, as in Phase 0's xat-sl-*) ---
+
+;; Skips a line comment starting at ';' up to and including LF or EOF.
+(def- skip-line-comment ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 10) (fx+ i 1))
+    (t (skip-line-comment src (fx+ i 1) n))))
+
+;; Advances past whitespace and ';' comments starting at offset i.
+(def- skip-ws-comments ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((ws-p (byte src i)) (skip-ws-comments src (fx+ i 1) n))
+    ((fx= (byte src i) 59) (skip-ws-comments src (skip-line-comment src (fx+ i 1) n) n))
+    (t i)))
+
+;; Scans a `"..."` string or `|...|` symbol body from i (just past its opener) to just past its closing term byte,
+;; where a backslash escapes the next byte as in the shared reader; -1 when unterminated.
+(def- scan-delim-end ((src str) (i i64) (n i64) (term i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte src i) 92) (if (fx< (fx+ i 1) n) (scan-delim-end src (fx+ i 2) n term) -1))
+    ((fx= (byte src i) term) (fx+ i 1))
+    (t (scan-delim-end src (fx+ i 1) n term))))
+
+;; Scans an unquoted atom token until a delimiter or EOF.
+(def- scan-atom-end ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((delim-p (byte src i)) i)
+    (t (scan-atom-end src (fx+ i 1) n))))
+
+;; Reports whether the `|` at m opens a quoted symbol as in the shared reader: only at a token start (offset 0, after
+;; a delimiter or a `,@` prefix, or at the end le of the previous string or `|sym|` token); a mid-atom `|` is text.
+(def- bar-start-p ((src str) (m i64) (le i64)) -> bool
+  (or (fx= m 0) (fx= m le) (delim-p (byte src (fx- m 1)))
+      (and (fx>= m 2) (fx= (byte src (fx- m 1)) 64) (fx= (byte src (fx- m 2)) 44))))
+
+;; Scans a balanced list or #(...) vector body from i (just past its opening '(') to just past the ')' closing it,
+;; skipping comments, strings and token-start `|sym|` tokens (le is the end of the last such token); -1 on error.
+(def- scan-list-end ((src str) (i i64) (n i64) (depth i64) (le i64)) -> i64
+  (cond
+    ((fx= depth 0) i)
+    ((fx>= i n) -1)
+    (t
+     (let ((b (byte src i)))
+       (cond
+         ((fx= b 59) (scan-list-end src (skip-line-comment src (fx+ i 1) n) n depth le))
+         ((or (fx= b 34) (and (fx= b 124) (bar-start-p src i le)))
+          (let ((e (scan-delim-end src (fx+ i 1) n b)))
+            (if (fx< e 0) -1 (scan-list-end src e n depth e))))
+         ((fx= b 40) (scan-list-end src (fx+ i 1) n (fx+ depth 1) le))
+         ((fx= b 41) (scan-list-end src (fx+ i 1) n (fx- depth 1) le))
+         (t (scan-list-end src (fx+ i 1) n depth le)))))))
+
+;; Scans one complete datum starting at token start i (after any quote prefixes), returning its end or -1 on error.
+(def- scan-datum-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 40) (scan-list-end src (fx+ i 1) n 1 -1))
+        ((or (fx= b 34) (fx= b 124)) (scan-delim-end src (fx+ i 1) n b))
+        ((and (fx= b 35) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 40))
+         (scan-list-end src (fx+ i 2) n 1 -1))
+        ((or (fx= b 39) (fx= b 96))
+         (let ((nxt (skip-ws-comments src (fx+ i 1) n)))
+           (if (fx>= nxt n) -1 (scan-datum-end src nxt n))))
+        ((fx= b 44)
+         (let* ((p1 (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1)))
+                (nxt (skip-ws-comments src p1 n)))
+           (if (fx>= nxt n) -1 (scan-datum-end src nxt n))))
+        ((fx= b 41) -1)
+        (t (scan-atom-end src (fx+ i 1) n))))))
+
+;;; --- Definition Extraction (keyed exactly as Phase 0's xat-sl-form and xat-sl-body) ---
+
+;; Reads the symbol token at i (after whitespace and comments) like Phase 0's xat-sl-token: a bare atom's raw text or
+;; a `|sym|` unescaped by the shared reader, as (text . end); text is nil for any other datum or an unclosed `|sym|`.
+(def- read-token-at ((src str) (i i64) (end i64))
+  (let ((p (skip-ws-comments src i end)))
+    (cond
+      ((fx>= p end) (cons nil p))
+      ((fx= (byte src p) 124)
+       (bind (ni sv) (xa-std-read-delimited src (fx+ p 1) end 124)
+         (if (null ni) (cons nil end) (cons sv ni))))
+      ((delim-p (byte src p)) (cons nil p))
+      (t (let ((e (scan-atom-end src (fx+ p 1) end))) (cons (sub src p e) e))))))
+
+;; Returns t iff the downcased head h starts a definition the Phase 0 fn cap counts (def, def-, defun, defun-local,
+;; defmacro).
+(def- fn-head-p ((h str)) -> bool
+  (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local") (equal h "defmacro")))
+
+;; Returns t iff the downcased head h starts a non-function definition a manifest may also name (struct, data, type,
+;; trait); these never carry ratchet entries.
+(def- type-head-p ((h str)) -> bool
+  (or (equal h "struct") (equal h "data") (equal h "type") (equal h "trait")))
+
+;; Reads a definition's name after its head like Phase 0's xat-sl-def-name: the symbol token, or the first token of a
+;; generic `(name a !e)` header; nil when absent.
+(def- read-def-name-at ((src str) (i i64) (end i64)) -> (? str)
+  (let ((p (skip-ws-comments src i end)))
+    (car (read-token-at src (if (and (fx< p end) (fx= (byte src p) 40)) (fx+ p 1) p) end))))
+
+;; Parses an impl header `(Trait Type)` at i like Phase 0's xat-sl-impl-hdr into #(trait type end): the trait's token
+;; text and the type datum's raw source text, so `(Show (list i64))` keys as (impl "Show" "(list i64)"); nil unless
+;; the header is a symbol followed by exactly one datum.
+(def- read-impl-hdr ((src str) (i i64) (end i64))
+  (let ((j (skip-ws-comments src i end)))
+    (if (or (fx>= j end) (not (fx= (byte src j) 40)))
+      nil
+      (let* ((tr (read-token-at src (fx+ j 1) end))
+             (k (skip-ws-comments src (cdr tr) end))
+             (ke (if (null (car tr)) -1 (scan-datum-end src k end)))
+             (cl (if (fx< ke 0) end (skip-ws-comments src ke end))))
+        (if (or (fx>= cl end) (not (fx= (byte src cl) 41)))
+          nil
+          (vec (car tr) (sub src k ke) (fx+ cl 1)))))))
+
+;; Classifies the list src[p, e) by its head like Phase 0's xat-sl-form, consing #(scope name fn-p) onto acc for a
+;; definition (never descending into it), walking module (mode 0 only) and impl (modes 0 and 1) bodies, and skipping
+;; any other list.
+(def- form-defs ((src str) (p i64) (e i64) (mode i64) sc (mname str) acc)
+  (let* ((inner (fx- e 1))
+         (hr (read-token-at src (fx+ p 1) inner))
+         (h (if (null (car hr)) "" (string-downcase (car hr)))))
+    (cond
+      ((or (fn-head-p h) (type-head-p h))
+       (let ((nm (read-def-name-at src (cdr hr) inner)))
+         (if (null nm) acc (cons (vec sc nm (fn-head-p h)) acc))))
+      ((and (fx= mode 0) (equal h "module"))
+       (let ((mr (read-token-at src (cdr hr) inner)))
+         (if (null (car mr)) acc (scan-body-defs src (cdr mr) inner 1 (list 'mod (car mr)) (car mr) acc))))
+      ((and (fx< mode 2) (equal h "impl"))
+       (let ((ih (read-impl-hdr src (cdr hr) inner)))
+         (cond
+           ((null ih) acc)
+           ((fx= mode 0) (scan-body-defs src (at ih 2) inner 2 (list 'impl (at ih 0) (at ih 1)) mname acc))
+           (t (scan-body-defs src (at ih 2) inner 3 (list 'mod-impl mname (at ih 0) (at ih 1)) mname acc)))))
+      (t acc))))
+
+;; Walks the body data of a module (mode 1), impl (2) or module impl (3) from i up to its closing paren at close,
+;; like Phase 0's xat-sl-body, consing each definition onto acc.
+(def- scan-body-defs ((src str) (i i64) (close i64) (mode i64) sc (mname str) acc)
+  (let ((p (skip-ws-comments src i close)))
+    (if (fx>= p close)
+      acc
+      (let ((e (scan-datum-end src p close)))
+        (if (fx< e 0)
+          acc
+          (scan-body-defs src e close mode sc mname
+            (if (fx= (byte src p) 40) (form-defs src p e mode sc mname acc) acc)))))))
+
+;;; --- Top-Level Chunk Scanning ---
+
+;; Counts LF (0x0A) bytes in s[i..end) using SIMD bytes-find-byte.
+(def- count-newlines ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let ((nl (bytes-find-byte s i 10)))
+      (if (or (fx< nl 0) (fx>= nl end))
+        acc
+        (count-newlines s (fx+ nl 1) end (fx+ acc 1))))))
+
+;; Advances past horizontal spaces/tabs/CR from i to detect a same-line ';' comment or LF.
+(def- skip-horiz-ws ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte src i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 13))
+        (skip-horiz-ws src (fx+ i 1) n)
+        i))))
+
+;; Extends form end fe through any same-line trailing ';' comment and LF, stopping if another form follows.
+(def- consume-trailing-line-comment ((src str) (fe i64) (n i64)) -> i64
+  (let ((j (skip-horiz-ws src fe n)))
+    (cond
+      ((fx>= j n) fe)
+      ((fx= (byte src j) 10) (fx+ j 1))
+      ((fx= (byte src j) 59) (skip-line-comment src (fx+ j 1) n))
+      (t fe))))
+
+;; Scans all top-level chunks in src, returning (ok . #(chunks trailing trailing-line)) or (err . msg).
+;; Each chunk is #(idx chunk-text form-text defs start-line end-line nl-cnt), with defs the #(scope name fn-p)
+;; definitions of its form in source order.
+(def- scan-chunks-loop ((src str) (chunk-start i64) (scan-pos i64) (n i64) (idx i64) (cur-line i64) acc)
+  (let ((fs (skip-ws-comments src scan-pos n)))
+    (if (fx>= fs n)
+      (cons 'ok (vec (reverse acc) (sub src chunk-start n) cur-line))
+      (let ((fe (scan-datum-end src fs n)))
+        (if (fx< fe 0)
+          (cons 'err (cat "unterminated or malformed S-expression at line " (str (fx+ (count-newlines src 0 fs 0) 1))
+                          " (byte " (str fs) ")"))
+          (let* ((chunk-end (consume-trailing-line-comment src fe n))
+                 (ctext (sub src chunk-start chunk-end))
+                 (nl-cnt (count-newlines src chunk-start chunk-end 0))
+                 (ends-nl (and (fx> chunk-end chunk-start) (fx= (byte src (fx- chunk-end 1)) 10)))
+                 (end-line (if ends-nl (fx+ cur-line (fx- nl-cnt 1)) (fx+ cur-line nl-cnt)))
+                 (next-line (fx+ cur-line nl-cnt))
+                 (defs (if (fx= (byte src fs) 40)
+                         (reverse (form-defs src fs fe 0 'top "" nil))
+                         nil))
+                 (chunk (vec idx ctext (sub src fs fe) defs cur-line end-line nl-cnt)))
+            (scan-chunks-loop src chunk-end chunk-end n (fx+ idx 1) next-line (cons chunk acc))))))))
+
+;; Returns the offset of the first byte of the line containing offset p.
+(def- line-start ((src str) (p i64)) -> i64
+  (if (or (fx<= p 0) (fx= (byte src (fx- p 1)) 10)) p (line-start src (fx- p 1))))
+
+;; Walks up from line start ls over the contiguous `;` comment lines directly above it, never above offset lo (the
+;; line after a shebang), returning where that attached comment block starts.
+(def- doc-start ((src str) (lo i64) (ls i64)) -> i64
+  (if (fx<= ls lo)
+    lo
+    (let* ((ps (line-start src (fx- ls 1)))
+           (j (skip-horiz-ws src ps ls)))
+      (if (and (fx< j ls) (fx= (byte src j) 59)) (doc-start src lo ps) ls))))
+
+;; Parses src into ordered top-level chunks preserving exact leading comments, shebang, and line numbers, returning
+;; (ok . #(chunks trailing trailing-line header)) or (err . msg). In a `#!` script, header is the shebang plus the text
+;; above the first form's attached comment block, which stays with the script; elsewhere it is "" (chunk 0 keeps it).
+(def- scan-source-chunks ((src str))
+  (let* ((n (len src))
+         (script (and (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33)))
+         (start-scan (if script (skip-line-comment src 2 n) 0))
+         (fs (skip-ws-comments src start-scan n))
+         (hdr (if (and script (fx< fs n)) (doc-start src start-scan (line-start src fs)) 0))
+         (r (scan-chunks-loop src hdr start-scan n 0 (fx+ (count-newlines src 0 hdr 0) 1) nil)))
+    (if (eq (car r) 'ok)
+      (cons 'ok (vec (at (cdr r) 0) (at (cdr r) 1) (at (cdr r) 2) (sub src 0 hdr)))
+      r)))
+
+;;; --- Manifest Parsing & Deterministic Chunk Assignment ---
+
+;; The workspace that manifest and output paths are relative to: base-dir, or the current directory for ".".
+(def- workspace-of ((base-dir str)) -> str !fs-ro
+  (if (equal base-dir ".") (let ((c (sh/cwd))) (if (null c) "." c)) base-dir))
+
+;; Resolves a manifest or output path p against workspace ws into its normalized workspace-relative form, returning
+;; (ok . rel), or (err . msg) when p leaves the workspace or names it, so ratchet paths always compare equal and no
+;; shard is ever written outside the workspace.
+(def- ws-rel ((ws str) (p str))
+  (let ((r (path/resolve-lexical ws p))
+        (w (path/normalize-lexical ws)))
+    (cond
+      ((not (car r)) (cons 'err (cat (cdr r) " (manifest paths must stay inside " ws ")")))
+      ((equal (cdr r) w) (cons 'err (cat "path names the workspace itself: " p)))
+      ((equal w ".") (cons 'ok (cdr r)))
+      (t (cons 'ok (sub (cdr r) (fx+ (len w) (if (equal w "/") 0 1)) (len (cdr r))))))))
+
+;; Validates a manifest (scope "name") key and returns (ok . (scope . name)) or (err . msg).
+(def- parse-manifest-key (k)
+  (if (or (not (pairp k)) (not (fx= (length k) 2))
+          (not (valid-scope-p (car k))) (not (stringp (nth 1 k))))
+    (cons 'err (cat "invalid manifest key (expected (scope \"name\")): " (fmt-sexp k)))
+    (cons 'ok (cons (car k) (nth 1 k)))))
+
+;; Parses manifest rule entries into #(assigns-map slice-rules), with targets resolved inside workspace ws, returning
+;; (ok . res) or (err . msg).
+(def- parse-rules-loop ((ws str) xs amap slices-rev)
+  (if (null xs)
+    (cons 'ok (vec amap (reverse slices-rev)))
+    (let* ((r (car xs))
+           (shape (and (pairp r) (fx= (length r) 3) (stringp (nth 2 r))
+                       (or (eq (car r) 'assign) (eq (car r) 'slice-until))))
+           (kr (if shape (parse-manifest-key (nth 1 r)) (cons 'err (cat "invalid manifest rule: " (fmt-sexp r)))))
+           (tr (if (eq (car kr) 'ok) (ws-rel ws (nth 2 r)) kr))
+           (dk (if (eq (car tr) 'ok) (def-key (car (cdr kr)) (cdr (cdr kr))) "")))
+      (cond
+        ((not (eq (car tr) 'ok)) tr)
+        ((eq (car r) 'slice-until) (parse-rules-loop ws (cdr xs) amap (cons (vec dk (nth 1 r) (cdr tr)) slices-rev)))
+        ((has amap dk) (cons 'err (cat "duplicate assign rule for " (fmt-sexp (nth 1 r)))))
+        (t (parse-rules-loop ws (cdr xs) (put amap dk (cdr tr)) slices-rev))))))
+
+;; Parses top-level clauses of (split-manifest ...) into #(source default amap slices), with every path resolved
+;; inside workspace ws.
+(def- parse-manifest-clauses ((ws str) xs src-p def-p amap slices)
+  (if (null xs)
+    (if (null src-p)
+      (cons 'err "manifest missing required (source \"...\") clause")
+      (cons 'ok (vec src-p (if (null def-p) src-p def-p) amap slices)))
+    (let* ((c (car xs))
+           (pc (and (pairp c) (fx= (length c) 2) (stringp (nth 1 c)) (or (eq (car c) 'source) (eq (car c) 'default))))
+           (pr (if pc (ws-rel ws (nth 1 c)) nil)))
+      (cond
+        ((and pc (not (eq (car pr) 'ok))) pr)
+        ((and pc (eq (car c) 'source)) (parse-manifest-clauses ws (cdr xs) (cdr pr) def-p amap slices))
+        (pc (parse-manifest-clauses ws (cdr xs) src-p (cdr pr) amap slices))
+        ((and (pairp c) (eq (car c) 'rules))
+         (let ((rr (parse-rules-loop ws (cdr c) amap (reverse slices))))
+           (if (not (eq (car rr) 'ok))
+             rr
+             (parse-manifest-clauses ws (cdr xs) src-p def-p (at (cdr rr) 0) (at (cdr rr) 1)))))
+        (t (cons 'err (cat "unknown manifest clause: " (fmt-sexp c))))))))
+
+;; Loads and validates a split-manifest s-expression file, resolving its paths inside workspace ws.
+(def- load-manifest ((ws str) (mpath str)) (!fs-ro !try)
+  (let ((raw (sh/read-file-or mpath nil)))
+    (if (null raw)
+      (cons 'err (cat "failed to read manifest: " mpath))
+      (let ((pr (xa-try (lambda () (parse-lisp raw)))))
+        (if (not (eq (at pr 0) 'ok))
+          (cons 'err (cat "failed to parse manifest: " (str (at pr 1))))
+          (let ((forms (at pr 1)))
+            (if (or (null forms) (not (null (cdr forms)))
+                    (not (pairp (car forms))) (not (eq (caar forms) 'split-manifest)))
+              (cons 'err "manifest must contain a single (split-manifest ...) form")
+              (parse-manifest-clauses ws (cdar forms) nil nil (map) nil))))))))
+
+;; Checks if any definition in defs matches explicit assign map amap, returning (ok . #(tgt used)) or (err . msg).
+(def- match-explicit-defs (defs amap cur-tgt used)
+  (if (null defs)
+    (cons 'ok (vec cur-tgt used))
+    (let* ((d (car defs))
+           (dk (def-key (at d 0) (at d 1)))
+           (hit (map-get-or amap dk nil)))
+      (cond
+        ((null hit) (match-explicit-defs (cdr defs) amap cur-tgt used))
+        ((and (not (null cur-tgt)) (not (equal cur-tgt hit)))
+         (cons 'err (cat "conflicting assign rules on same top-level form: " cur-tgt " vs " hit)))
+        (t (match-explicit-defs (cdr defs) amap hit (put used dk t)))))))
+
+;; Applies explicit assign rules across all chunks, returning (ok . #(assigned-map used-keys)) or (err . msg).
+(def- apply-explicit-assigns (chunks amap assigned used)
+  (if (null chunks)
+    (cons 'ok (vec assigned used))
+    (let* ((ch (car chunks))
+           (r (match-explicit-defs (at ch 3) amap nil used)))
+      (if (not (eq (car r) 'ok))
+        r
+        (let* ((tgt (at (cdr r) 0))
+               (used2 (at (cdr r) 1))
+               (as2 (if (null tgt) assigned (put assigned (at ch 0) tgt))))
+          (apply-explicit-assigns (cdr chunks) amap as2 used2))))))
+
+;; Verifies every key in amap was matched by at least one definition in source.
+(def- check-all-assigns-used (keys used)
+  (cond
+    ((null keys) (cons 'ok t))
+    ((has used (car keys)) (check-all-assigns-used (cdr keys) used))
+    (t
+     (cons 'err (cat "assign rule did not match any definition in source: " (key-label (car keys)))))))
+
+;; Returns t iff chunk ch defines the key dk.
+(def- chunk-has-def-p (defs (dk str)) -> bool
+  (cond
+    ((null defs) nil)
+    ((equal (def-key (at (car defs) 0) (at (car defs) 1)) dk) t)
+    (t (chunk-has-def-p (cdr defs) dk))))
+
+;; Finds the first chunk index >= pos matching key dk, or -1 if absent.
+(def- find-chunk-with-def (chvec (pos i64) (n i64) (dk str)) -> i64
+  (cond
+    ((fx>= pos n) -1)
+    ((chunk-has-def-p (at (at chvec pos) 3) dk) pos)
+    (t (find-chunk-with-def chvec (fx+ pos 1) n dk))))
+
+;; Assigns unassigned chunk indices in [i..end] inclusive to target shard tgt.
+(def- assign-range (i end (tgt str) assigned)
+  (if (fx> i end)
+    assigned
+    (let ((as2 (if (has assigned i) assigned (put assigned i tgt))))
+      (assign-range (fx+ i 1) end tgt as2))))
+
+;; Applies ordered slice-until rules across chvec, returning (ok . assigned-map) or (err . msg).
+(def- apply-slice-rules (chvec (n i64) (pos i64) slices assigned)
+  (if (null slices)
+    (cons 'ok assigned)
+    (let* ((sl (car slices))
+           (dk (at sl 0))
+           (raw-k (at sl 1))
+           (tgt (at sl 2))
+           (hit (find-chunk-with-def chvec pos n dk)))
+      (if (fx< hit 0)
+        (cons 'err (cat "slice-until key not found at or after chunk " (str pos) ": " (fmt-sexp raw-k)))
+        (apply-slice-rules chvec n (fx+ hit 1) (cdr slices) (assign-range pos hit tgt assigned))))))
+
+;; Refuses to separate top-level forms that share a source line (the earlier chunk ends without LF): such a split
+;; would glue chunks together, detach docblocks and waivers, and overlap move-map ranges. Returns (ok . t) or
+;; (err . msg).
+(def- check-same-line-splits (chunks assigned (def-sh str))
+  (if (or (null chunks) (null (cdr chunks)))
+    (cons 'ok t)
+    (let* ((a (car chunks))
+           (sa (map-get-or assigned (at a 0) def-sh))
+           (sb (map-get-or assigned (at (car (cdr chunks)) 0) def-sh)))
+      (if (and (not (equal sa sb)) (not (s/ends-with (at a 1) "\n")))
+        (cons 'err (cat "top-level forms share line " (str (at a 5)) " but are assigned to different shards ("
+                        sa " and " sb "); put the second form on its own line before splitting"))
+        (check-same-line-splits (cdr chunks) assigned def-sh)))))
+
+;; Assigns every chunk a shard (explicit assign rules first, then the ordered slice-until rules, the rest to the
+;; default), refusing unmatched assign rules and same-line splits; returns (ok . assigned-map) or (err . msg).
+(def- assign-chunks (chunks amap slices (def-sh str))
+  (let ((er (apply-explicit-assigns chunks amap (map) (map))))
+    (if (not (eq (car er) 'ok))
+      er
+      (let ((ur (check-all-assigns-used (map-keys amap) (at (cdr er) 1))))
+        (if (not (eq (car ur) 'ok))
+          ur
+          (let* ((chvec (apply vec chunks))
+                 (slr (apply-slice-rules chvec (len chvec) 0 slices (at (cdr er) 0))))
+            (if (not (eq (car slr) 'ok))
+              slr
+              (let ((lr (check-same-line-splits chunks (cdr slr) def-sh)))
+                (if (eq (car lr) 'ok) slr lr)))))))))
+
+;;; --- Shard Assembly & 100% Lossless Round-Trip Verification ---
+
+;; Appends or coalesces a contiguous #(old-start old-end shard new-start) relocation range onto ranges-rev.
+(def- append-move-range (ranges-rev (os i64) (oe i64) (sh str) (ns i64))
+  (if (null ranges-rev)
+    (list (vec os oe sh ns))
+    (let* ((prev (car ranges-rev))
+           (p-os (at prev 0))
+           (p-oe (at prev 1))
+           (p-sh (at prev 2))
+           (p-ns (at prev 3)))
+      (if (and (equal p-sh sh)
+               (or (fx= os (fx+ p-oe 1)) (fx= os p-oe))
+               (fx= (fx- ns p-ns) (fx- os p-os)))
+        (cons (vec p-os (if (fx> oe p-oe) oe p-oe) p-sh p-ns) (cdr ranges-rev))
+        (cons (vec os oe sh ns) ranges-rev)))))
+
+;; Appends shard order and chunk texts per shard, plus builds fn-shards, symbol moves, and contiguous line ranges.
+(def- collect-shard-buckets (chunks assigned (def-shard str) (trailing str) (trailing-line i64)
+                            (last-sh str) order-rev buckets shard-lines fn-shards moves-rev ranges-rev)
+  (if (null chunks)
+    (if (fx= (len trailing) 0)
+      (vec (reverse order-rev) buckets fn-shards (reverse moves-rev) (reverse ranges-rev))
+      (let* ((seen (has buckets last-sh))
+             (ord2 (if seen order-rev (cons last-sh order-rev)))
+             (buckets2 (put buckets last-sh (cons trailing (map-get-or buckets last-sh nil))))
+             (t-nl (count-newlines trailing 0 (len trailing) 0))
+             (t-ends-nl (fx= (byte trailing (fx- (len trailing) 1)) 10))
+             (t-end (if t-ends-nl (fx+ trailing-line (fx- t-nl 1)) (fx+ trailing-line t-nl)))
+             (t-ns (map-get-or shard-lines last-sh 1))
+             (ranges2 (append-move-range ranges-rev trailing-line t-end last-sh t-ns)))
+        (vec (reverse ord2) buckets2 fn-shards (reverse moves-rev) (reverse ranges2))))
+    (let* ((ch (car chunks))
+           (idx (at ch 0))
+           (sh (map-get-or assigned idx def-shard))
+           (seen (has buckets sh))
+           (ord2 (if seen order-rev (cons sh order-rev)))
+           (b2 (put buckets sh (cons (at ch 1) (map-get-or buckets sh nil))))
+           (os (at ch 4))
+           (oe (at ch 5))
+           (nl-cnt (at ch 6))
+           (ns (map-get-or shard-lines sh 1))
+           (sl2 (put shard-lines sh (fx+ ns nl-cnt)))
+           (r2 (append-move-range ranges-rev os oe sh ns))
+           (dm (record-chunk-defs (at ch 3) sh fn-shards moves-rev)))
+      (collect-shard-buckets (cdr chunks) assigned def-shard trailing trailing-line
+        sh ord2 b2 sl2 (car dm) (cdr dm) r2))))
+
+;; Records every definition of a chunk as a (move ...) candidate, and each fn-cap definition's shard under its key in
+;; fn-shards (a key whose copies land in different shards keeps every shard, so ratchet re-keying can refuse it).
+(def- record-chunk-defs (defs (sh str) fn-shards moves-rev)
+  (if (null defs)
+    (cons fn-shards moves-rev)
+    (let* ((d (car defs))
+           (dk (def-key (at d 0) (at d 1)))
+           (prev (map-get-or fn-shards dk nil))
+           (fs2 (if (or (not (at d 2)) (member sh prev)) fn-shards (put fn-shards dk (cons sh prev)))))
+      (record-chunk-defs (cdr defs) sh fs2 (cons (vec (at d 0) (at d 1) sh) moves-rev)))))
+
+;; Materializes ordered #(shard-path text) list from shard order and reversed chunk buckets.
+(def- build-shard-texts (order buckets acc)
+  (if (null order)
+    (reverse acc)
+    (let* ((sh (car order))
+           (parts (reverse (map-get-or buckets sh nil))))
+      (build-shard-texts (cdr order) buckets (cons (vec sh (bytes-concat parts)) acc)))))
+
+;; Extracts form-text list from a list of scanned chunks.
+(def- chunk-form-texts (chunks acc)
+  (if (null chunks)
+    (reverse acc)
+    (chunk-form-texts (cdr chunks) (cons (at (car chunks) 2) acc))))
+
+;; Re-scans every output shard and verifies exact 100% lossless multiset parity of top-level forms.
+(def- rescan-shards-forms (shards acc)
+  (if (null shards)
+    (cons 'ok acc)
+    (let* ((sh (car shards))
+           (sr (scan-source-chunks (at sh 1))))
+      (if (not (eq (car sr) 'ok))
+        (cons 'err (cat "round-trip scan failed on shard " (at sh 0) ": " (cdr sr)))
+        (rescan-shards-forms (cdr shards)
+          (append acc (chunk-form-texts (at (cdr sr) 0) nil)))))))
+
+;; Verifies that output shards reproduce every top-level form from original chunks with zero loss.
+(def- verify-lossless-roundtrip (orig-chunks shards)
+  (let ((orig-forms (s/sort-strings (chunk-form-texts orig-chunks nil)))
+        (out-r (rescan-shards-forms shards nil)))
+    (if (not (eq (car out-r) 'ok))
+      out-r
+      (let ((out-forms (s/sort-strings (cdr out-r))))
+        (if (and (fx= (length orig-forms) (length out-forms))
+                 (equal orig-forms out-forms))
+          (cons 'ok (length orig-forms))
+          (cons 'err (cat "lossless round-trip failed: source had " (str (length orig-forms))
+                          " top-level forms, shards had " (str (length out-forms)))))))))
+
+;;; --- Ratchet Re-Keying & Move-Map Formatting ---
+
+;; Re-keys one ("path" scope "name" ceiling) funcs entry of old-src to the shard holding its definition, returning
+;; (ok . entry). An old-src entry that is malformed, matches no fn-cap definition (its scope or name differs from the
+;; Phase 0 key) or matches copies placed in different shards is an error, so no moved entry is ever left stale.
+(def- rekey-func-entry (ent (old-src str) fn-shards)
+  (if (not (and (pairp ent) (equal (car ent) old-src)))
+    (cons 'ok ent)
+    (let ((shs (if (and (fx= (length ent) 4) (valid-scope-p (nth 1 ent)) (stringp (nth 2 ent)))
+                 (map-get-or fn-shards (def-key (nth 1 ent) (nth 2 ent)) nil)
+                 nil)))
+      (cond
+        ((null shs)
+         (cons 'err (cat "ratchet entry " (fmt-sexp ent) " matches no definition in " old-src
+                         " (its scope or name differs from the Phase 0 key); fix the entry before splitting")))
+        ((not (null (cdr shs)))
+         (cons 'err (cat "ratchet entry " (fmt-sexp ent) " matches definitions in different shards ("
+                         (string-join (reverse shs) ", ") "); keep them in one shard")))
+        ((equal (car shs) old-src) (cons 'ok ent))
+        (t (cons 'ok (list (car shs) (nth 1 ent) (nth 2 ent) (nth 3 ent))))))))
+
+;; Re-keys all entries in a ratchet (funcs ...) list, returning (ok . sorted formatted lines) or the first error.
+(def- rekey-funcs-loop (xs (old-src str) fn-shards acc)
+  (if (null xs)
+    (cons 'ok (s/sort-strings acc))
+    (let ((r (rekey-func-entry (car xs) old-src fn-shards)))
+      (if (not (eq (car r) 'ok))
+        r
+        (rekey-funcs-loop (cdr xs) old-src fn-shards (cons (cat "    " (fmt-sexp (cdr r))) acc))))))
+
+;; Formats one top-level section of (size-ratchet ...), re-keying (funcs ...); returns (ok . text) or (err . msg).
+(def- fmt-ratchet-section (sec (old-src str) fn-shards)
+  (cond
+    ((and (pairp sec) (eq (car sec) 'funcs))
+     (let ((lr (rekey-funcs-loop (cdr sec) old-src fn-shards nil)))
+       (cond
+         ((not (eq (car lr) 'ok)) lr)
+         ((null (cdr lr)) (cons 'ok "  (funcs)"))
+         (t (cons 'ok (cat "  (funcs\n" (string-join (cdr lr) "\n") ")"))))))
+    ((and (pairp sec) (eq (car sec) 'files))
+     (let ((lines (fmt-ratchet-items (cdr sec) nil)))
+       (cons 'ok (if (null lines) "  (files)" (cat "  (files\n" (string-join lines "\n") ")")))))
+    (t (cons 'ok (cat "  " (fmt-sexp sec))))))
+
+;; Formats indented one-per-line entries for a ratchet section.
+(def- fmt-ratchet-items (xs acc) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (fmt-ratchet-items (cdr xs) (cons (cat "    " (fmt-sexp (car xs))) acc))))
+
+;; Maps fmt-ratchet-section over all sections of (size-ratchet ...), returning (ok . texts) or the first error.
+(def- fmt-ratchet-sections (xs (old-src str) fn-shards acc)
+  (if (null xs)
+    (cons 'ok (reverse acc))
+    (let ((r (fmt-ratchet-section (car xs) old-src fn-shards)))
+      (if (not (eq (car r) 'ok))
+        r
+        (fmt-ratchet-sections (cdr xs) old-src fn-shards (cons (cdr r) acc))))))
+
+;; Parses and re-keys a size_ratchet.sexp string, returning (ok . new-text) or (err . msg).
+(def- rekey-ratchet-text ((raw str) (old-src str) fn-shards) !try
+  (let ((pr (xa-try (lambda () (parse-lisp raw)))))
+    (if (not (eq (at pr 0) 'ok))
+      (cons 'err (cat "failed to parse ratchet file: " (str (at pr 1))))
+      (let ((forms (at pr 1)))
+        (if (or (null forms) (not (null (cdr forms)))
+                (not (pairp (car forms))) (not (eq (caar forms) 'size-ratchet)))
+          (cons 'err "ratchet file must contain a single (size-ratchet ...) form")
+          (let ((secs (fmt-ratchet-sections (cdar forms) old-src fn-shards nil)))
+            (if (not (eq (car secs) 'ok))
+              secs
+              (cons 'ok (cat "(size-ratchet\n" (string-join (cdr secs) "\n") ")\n")))))))))
+
+;; Formats (range "old" old-s old-e "new" new-s) lines for every relocated or shifted chunk range.
+(def- fmt-range-entries ((old-src str) ranges acc) -> (list str)
+  (if (null ranges)
+    (reverse acc)
+    (let* ((r (car ranges))
+           (os (at r 0))
+           (oe (at r 1))
+           (sh (at r 2))
+           (ns (at r 3)))
+      (if (and (equal sh old-src) (fx= os ns))
+        (fmt-range-entries old-src (cdr ranges) acc)
+        (fmt-range-entries old-src (cdr ranges)
+          (cons (cat "  (range " (fmt-sexp-str old-src) " " (str os) " " (str oe) " "
+                     (fmt-sexp-str sh) " " (str ns) ")")
+                acc))))))
+
+;; Formats a deterministic (move-map ...) s-expression with exact (range ...) and sorted (move ...) entries.
+(def- fmt-move-map ((old-src str) ranges moves) -> str
+  (let* ((rlines (fmt-range-entries old-src ranges nil))
+         (mlines (s/uniq-sorted (s/sort-strings (fmt-move-entries old-src moves nil))))
+         (lines (append rlines mlines)))
+    (if (null lines)
+      "(move-map)\n"
+      (cat "(move-map\n" (string-join lines "\n") ")\n"))))
+
+;; Formats individual (move "old" "sym" "new") move-map lines for symbols that changed file.
+(def- fmt-move-entries ((old-src str) moves acc) -> (list str)
+  (if (null moves)
+    acc
+    (let* ((m (car moves))
+           (nm (at m 1))
+           (sh (at m 2)))
+      (if (equal sh old-src)
+        (fmt-move-entries old-src (cdr moves) acc)
+        (fmt-move-entries old-src (cdr moves)
+          (cons (cat "  (move " (fmt-sexp-str old-src) " " (fmt-sexp-str nm) " " (fmt-sexp-str sh) ")") acc))))))
+
+;;; --- Split Planning, File Execution, --check & --dry-run ---
+
+;; Ensures parent directories exist for target path p.
+(def- ensure-parent-dir ((p str)) -> bool !fs
+  (let ((dir (sh/dirname p)))
+    (if (or (equal dir ".") (equal dir "/") (sh/dir-p dir))
+      t
+      (progn
+        (ensure-parent-dir dir)
+        (if (sh/dir-p dir) t (not (null (sys-mkdir dir))))))))
+
+;; Reads the pre-split source text from --source-file, --source-rev (git show), or the manifest's source path.
+(def- read-split-source ((base-dir str) (src-rel str) source-file source-rev) (!fs-ro !exec !try)
+  (cond
+    ((and (not (null source-file)) (not (null source-rev)))
+     (cons 'err "cannot specify both --source-file and --source-rev"))
+    ((not (null source-file))
+     (let* ((p (if (or (equal base-dir ".") (s/starts-with source-file "/"))
+                 source-file
+                 (sh/path-join base-dir source-file)))
+            (raw (sh/read-file-or p nil)))
+       (if (null raw)
+         (cons 'err (cat "failed to read --source-file: " p))
+         (cons 'ok raw))))
+    ((not (null source-rev))
+     (let* ((spec (cat source-rev ":" src-rel))
+            (argv (if (equal base-dir ".")
+                    (list "git" "show" spec)
+                    (list "git" "-C" base-dir "show" spec)))
+            (res (sh/exec-cmd argv nil)))
+       (if (not (fx= (at res 0) 0))
+         (cons 'err (cat "git show " spec " failed: " (s/trim (at res 2))))
+         (cons 'ok (at res 1)))))
+    (t
+     (let* ((src-abs (if (equal base-dir ".") src-rel (sh/path-join base-dir src-rel)))
+            (raw (sh/read-file-or src-abs nil)))
+       (if (null raw)
+         (cons 'err (cat "failed to read source file: " src-abs))
+         (cons 'ok raw))))))
+
+;; Loads the manifest and the pre-split source, returning (ok . #(src-rel default amap slices raw)) or (err . msg).
+(def- load-split-inputs ((base-dir str) (manifest-path str) source-file source-rev) (!fs-ro !exec !try)
+  (let ((mr (load-manifest (workspace-of base-dir) manifest-path)))
+    (if (not (eq (car mr) 'ok))
+      mr
+      (let* ((m (cdr mr))
+             (raw-r (read-split-source base-dir (at m 0) source-file source-rev)))
+        (if (not (eq (car raw-r) 'ok))
+          raw-r
+          (cons 'ok (vec (at m 0) (at m 1) (at m 2) (at m 3) (cdr raw-r))))))))
+
+;; Returns t iff some chunk lands in shard sh, explicitly or as the default def-sh.
+(def- assigned-any-p (chunks assigned (def-sh str) (sh str)) -> bool
+  (cond
+    ((null chunks) nil)
+    ((equal (map-get-or assigned (at (car chunks) 0) def-sh) sh) t)
+    (t (assigned-any-p (cdr chunks) assigned def-sh sh))))
+
+;; Returns the output paths of #(path text) shards, in order.
+(def- shard-paths (shards acc) -> (list str)
+  (if (null shards) (reverse acc) (shard-paths (cdr shards) (cons (at (car shards) 0) acc))))
+
+;; Buckets the chunks into shards, opening the source's shard with a script header when some chunk stays in the
+;; source (otherwise the header stays in the untouched original file); returns collect-shard-buckets' result.
+(def- bucket-chunks (chunks assigned (def-sh str) (src-rel str) scan)
+  (let* ((hdr (at scan 3))
+         (keep (and (fx> (len hdr) 0) (assigned-any-p chunks assigned def-sh src-rel))))
+    (collect-shard-buckets chunks assigned def-sh (at scan 1) (at scan 2) def-sh
+      (if keep (list src-rel) nil)
+      (if keep (put (map) src-rel (list hdr)) (map))
+      (if keep (put (map) src-rel (fx+ 1 (count-newlines hdr 0 (len hdr) 0))) (map))
+      (map) nil nil)))
+
+;; Computes the full split plan for manifest-path under base-dir, returning
+;; (ok . #(src-rel shards fn-shards moves nforms ranges)) or (err . msg). A plan whose default shard is the source but
+;; that leaves the source no chunk is refused: the source would not be rewritten, so every form would exist twice.
+(def- compute-split-plan ((base-dir str) (manifest-path str) source-file source-rev) (!fs-ro !exec !try)
+  (let ((ir (load-split-inputs base-dir manifest-path source-file source-rev)))
+    (if (not (eq (car ir) 'ok))
+      ir
+      (let* ((inp (cdr ir))
+             (src-rel (at inp 0))
+             (def-sh (at inp 1))
+             (sr (scan-source-chunks (at inp 4))))
+        (if (not (eq (car sr) 'ok))
+          sr
+          (let* ((chunks (at (cdr sr) 0))
+                 (ar (assign-chunks chunks (at inp 2) (at inp 3) def-sh)))
+            (if (not (eq (car ar) 'ok))
+              ar
+              (let* ((cb (bucket-chunks chunks (cdr ar) def-sh src-rel (cdr sr)))
+                     (shards (build-shard-texts (at cb 0) (at cb 1) nil))
+                     (rt (verify-lossless-roundtrip chunks shards)))
+                (cond
+                  ((not (eq (car rt) 'ok)) rt)
+                  ((and (equal def-sh src-rel) (not (member src-rel (shard-paths shards nil))))
+                   (cons 'err (cat "every top-level form leaves " src-rel ", the default shard, so it would not be "
+                                   "rewritten and each form would exist twice; leave it some forms or name another (default ...)")))
+                  (t (cons 'ok (vec src-rel shards (at cb 2) (at cb 3) (cdr rt) (at cb 4)))))))))))))
+
+;; Reads the ratchet file under base-dir and re-keys it for a split of src-rel, returning (ok . text) or (err . msg).
+(def- read-and-rekey-ratchet ((base-dir str) (ratchet-path str) (src-rel str) fn-shards) (!fs-ro !try)
+  (let* ((r-abs (if (equal base-dir ".") ratchet-path (sh/path-join base-dir ratchet-path)))
+         (r-raw (sh/read-file-or r-abs nil)))
+    (if (null r-raw)
+      (cons 'err (cat "failed to read ratchet file: " r-abs))
+      (rekey-ratchet-text r-raw src-rel fn-shards))))
+
+;; Refuses outputs that would overwrite one another or the manifest: a shard target equal to the --ratchet,
+;; --move-map-out or manifest file (each compared inside workspace ws), or --ratchet equal to --move-map-out.
+(def- output-collision ((ws str) paths ratchet-path move-map-out (manifest-path str)) -> (? str)
+  (let* ((rr (if (null ratchet-path) nil (ws-rel ws ratchet-path)))
+         (mr (if (null move-map-out) nil (ws-rel ws move-map-out)))
+         (fr (ws-rel ws manifest-path))
+         (rat (if (and rr (eq (car rr) 'ok)) (cdr rr) nil))
+         (mm (if (and mr (eq (car mr) 'ok)) (cdr mr) nil))
+         (man (if (eq (car fr) 'ok) (cdr fr) nil)))
+    (cond
+      ((and rat (member rat paths)) (cat "shard target " rat " is also the --ratchet file"))
+      ((and mm (member mm paths)) (cat "shard target " mm " is also the --move-map-out file"))
+      ((and man (member man paths)) (cat "shard target " man " is also the manifest file"))
+      ((and rat mm (equal rat mm)) (cat "--ratchet and --move-map-out are the same file: " rat))
+      (t nil))))
+
+;; Plans the split and every output #(path text) (the shards, then the re-keyed ratchet and the move-map when asked
+;; for), writing nothing; returns (ok . #(plan outputs)) or (err . msg).
+(def- split-outputs ((base-dir str) (manifest-path str) ratchet-path move-map-out source-file source-rev)
+  (!fs-ro !exec !try)
+  (let ((pr (compute-split-plan base-dir manifest-path source-file source-rev)))
+    (if (not (eq (car pr) 'ok))
+      pr
+      (let* ((plan (cdr pr))
+             (src-rel (at plan 0))
+             (col (output-collision (workspace-of base-dir) (shard-paths (at plan 1) nil) ratchet-path move-map-out
+                                    manifest-path))
+             (rat-r (cond
+                      ((not (null col)) (cons 'err col))
+                      ((null ratchet-path) (cons 'ok nil))
+                      (t (read-and-rekey-ratchet base-dir ratchet-path src-rel (at plan 2))))))
+        (if (not (eq (car rat-r) 'ok))
+          rat-r
+          (let* ((out1 (at plan 1))
+                 (out2 (if (null (cdr rat-r)) out1 (append out1 (list (vec ratchet-path (cdr rat-r))))))
+                 (out3 (if (null move-map-out)
+                         out2
+                         (append out2 (list (vec move-map-out (fmt-move-map src-rel (at plan 5) (at plan 3))))))))
+            (cons 'ok (vec plan out3))))))))
+
+;; Checks whether every planned output file matches its current contents on disk.
+(def- check-outputs-loop ((base-dir str) outputs diffs-rev) (!fs-ro !try)
+  (if (null outputs)
+    (reverse diffs-rev)
+    (let* ((o (car outputs))
+           (rel (at o 0))
+           (want (at o 1))
+           (abs-p (if (equal base-dir ".") rel (sh/path-join base-dir rel)))
+           (got (sh/read-file-or abs-p nil)))
+      (if (and (stringp got) (equal got want))
+        (check-outputs-loop base-dir (cdr outputs) diffs-rev)
+        (check-outputs-loop base-dir (cdr outputs) (cons rel diffs-rev))))))
+
+;; Atomically writes all planned output files, preserving 0755 on existing executable destinations.
+(def- write-outputs-loop ((base-dir str) outputs cnt) (!fs !try)
+  (if (null outputs)
+    (cons 'ok cnt)
+    (let* ((o (car outputs))
+           (rel (at o 0))
+           (txt (at o 1))
+           (abs-p (if (equal base-dir ".") rel (sh/path-join base-dir rel)))
+           (mode (let ((er (xa-try (lambda () (sh/exec-p abs-p)))))
+                   (if (and (eq (at er 0) 'ok) (at er 1)) 493 nil))))
+      (cond
+        ((not (ensure-parent-dir abs-p))
+         (cons 'err (cat "failed to create parent directory for " abs-p)))
+        ((not (sh/write-atomic abs-p txt mode))
+         (cons 'err (cat "failed to write output file: " abs-p)))
+        (t (write-outputs-loop base-dir (cdr outputs) (fx+ cnt 1)))))))
+
+;; Executes the split pipeline for the given CLI options, returning process exit code.
+(def- run-split ((base-dir str) (manifest-path str) ratchet-path move-map-out
+                 source-file source-rev (dry-run bool) (check-mode bool)) -> i64 (!io !fs !exec !try)
+  (let ((sr (split-outputs base-dir manifest-path ratchet-path move-map-out source-file source-rev)))
+    (if (not (eq (car sr) 'ok))
+      (progn (print-err (cat "ERROR: " (cdr sr))) 1)
+      (let* ((plan (at (cdr sr) 0))
+             (outs (at (cdr sr) 1))
+             (src-rel (at plan 0))
+             (nshards (length (at plan 1)))
+             (nforms (at plan 4)))
+        (cond
+          (dry-run
+           (print (cat "[DRY-RUN] " src-rel " -> " (str nshards) " shard(s), "
+                       (str nforms) " top-level form(s) verified lossless."))
+           0)
+          (check-mode
+           (let ((diffs (check-outputs-loop base-dir outs nil)))
+             (if (null diffs)
+               (progn
+                 (print (cat "[OK] Split outputs match manifest (" (str (length outs)) " file(s), "
+                             (str nforms) " forms lossless)."))
+                 0)
+               (progn
+                 (print-err (cat "[FAIL] Split output drift in: " (string-join diffs ", ")))
+                 1))))
+          (t
+           (let ((wr (write-outputs-loop base-dir outs 0)))
+             (if (not (eq (car wr) 'ok))
+               (progn (print-err (cat "ERROR: " (cdr wr))) 1)
+               (progn
+                 (print (cat "[PASS] Split " src-rel " into " (str nshards)
+                             " shard(s) (" (str nforms) " top-level forms verified lossless)."))
+                 0)))))))))
+
+;;; --- Self-Test Suite (--self-test) ---
+
+;; Returns the first non-nil failure message in errs, or nil.
+(def- first-err (errs) -> (? str)
+  (cond
+    ((null errs) nil)
+    ((null (car errs)) (first-err (cdr errs)))
+    (t (car errs))))
+
+;; Verifies synthetic multi-form split, shebang, comments, --source-file post-overwrite --check, ratchet, and move-map.
+(def- self-test-roundtrip () -> (? str) (!io !fs !exec !try)
+  (let ((d (sh/mktemp-dir "alien-split-test")))
+    (if (null d)
+      "roundtrip: failed to create temp dir"
+      (let* ((src-rel "tools/xa_demo.aln")
+             (src-abs (sh/path-join d src-rel))
+             (bak-abs (sh/path-join d "xa_demo.bak.aln"))
+             (man-abs (sh/path-join d "manifest.sexp"))
+             (rat-rel "tools/size_ratchet.sexp")
+             (rat-abs (sh/path-join d rat-rel))
+             (mm-rel "move_map.sexp")
+             (mm-abs (sh/path-join d mm-rel))
+             (main-abs (sh/path-join d "tools/demo/xa_demo_main.aln"))
+             (src-txt (cat "#!/usr/bin/env alien-run\n"
+                           ";;; Demo header\n\n"
+                           ";; Docblock for alpha.\n"
+                           "(def alpha (x)\n  ;; string with (def fake) and \"escaped \\\"\"\n  (let ((q '(def quoted-trap () 1)))\n    (fx+ x 1))) ; keep-on-alpha-line\n\n"
+                           ";; Macro containing a template def.\n"
+                           "(defmacro make-pair (a b)\n  `(def template-trap () (cons ,a ,b)))\n\n"
+                           ";; Impl block for Show.\n"
+                           "(impl (Show Demo)\n"
+                           "  (def show (x) \"demo\"))\n\n"
+                           ";; Docblock for |weird| symbol.\n"
+                           "(def |weird| (x) x)\n\n"
+                           ";; Final driver function.\n"
+                           "(def demo-main () (alpha 41))\n"
+                           ";; Trailing EOF comment\n"))
+             (man-txt (cat "(split-manifest\n"
+                           "  (source \"tools/xa_demo.aln\")\n"
+                           "  (default \"tools/demo/xa_demo_main.aln\")\n"
+                           "  (rules\n"
+                           "    (slice-until (top \"make-pair\") \"tools/demo/xa_demo_core.aln\")\n"
+                           "    (assign ((impl \"Show\" \"Demo\") \"show\") \"tools/demo/xa_demo_impl.aln\")\n"
+                           "    (assign (top \"weird\") \"tools/demo/xa_demo_extra.aln\")))\n"))
+             (rat-txt (cat "(size-ratchet\n"
+                           "  (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))\n"
+                           "  (max-waivers 0)\n"
+                           "  (files\n"
+                           "    (\"tools/xa_demo.aln\" 5000))\n"
+                           "  (funcs\n"
+                           "    (\"tools/xa_demo.aln\" (impl \"Show\" \"Demo\") \"show\" 200)\n"
+                           "    (\"tools/xa_demo.aln\" top \"alpha\" 180)\n"
+                           "    (\"tools/xa_demo.aln\" top \"demo-main\" 160)))\n")))
+        (ensure-parent-dir src-abs)
+        (ensure-parent-dir main-abs)
+        (write-file src-abs src-txt)
+        (write-file bak-abs src-txt)
+        (write-file man-abs man-txt)
+        (write-file rat-abs rat-txt)
+        (sh/write-atomic main-abs "placeholder\n" 493)
+        (let* ((rc-dry (run-split d man-abs rat-rel mm-rel nil nil t nil))
+               (rc1 (run-split d man-abs rat-rel mm-rel nil nil nil nil))
+               (rc2 (if (fx= rc1 0) (run-split d man-abs rat-rel mm-rel nil nil nil t) 1))
+               ;; Overwrite source with a thin driver and verify --check --source-file <backup> still passes.
+               (_ (write-file src-abs ";; Thin driver\n(import demo.main)\n"))
+               (rc3 (if (fx= rc2 0) (run-split d man-abs rat-rel mm-rel bak-abs nil nil t) 1))
+               (c-core (sh/read-file-or (sh/path-join d "tools/demo/xa_demo_core.aln") ""))
+               (c-impl (sh/read-file-or (sh/path-join d "tools/demo/xa_demo_impl.aln") ""))
+               (c-extra (sh/read-file-or (sh/path-join d "tools/demo/xa_demo_extra.aln") ""))
+               (c-main (sh/read-file-or main-abs ""))
+               (main-exec (sh/exec-p main-abs))
+               (rat-out (sh/read-file-or rat-abs ""))
+               (mm-out (sh/read-file-or mm-abs ""))
+               (ok (and (fx= rc-dry 0)
+                        (fx= rc1 0)
+                        (fx= rc2 0)
+                        (fx= rc3 0)
+                        main-exec
+                        (equal (cat "#!/usr/bin/env alien-run\n;;; Demo header\n\n" c-core c-impl c-extra c-main) src-txt)
+                        (s/starts-with c-core ";; Docblock for alpha.\n")
+                        (s/contains c-core "keep-on-alpha-line")
+                        (s/contains c-core "Docblock for alpha.")
+                        (s/contains c-core "(defmacro make-pair")
+                        (s/contains c-impl "(impl (Show Demo)")
+                        (s/contains c-extra "(def |weird|")
+                        (s/contains c-main "(def demo-main")
+                        (s/contains c-main "Trailing EOF comment")
+                        (s/contains rat-out "(\"tools/demo/xa_demo_core.aln\" top \"alpha\" 180)")
+                        (s/contains rat-out "(\"tools/demo/xa_demo_impl.aln\" (impl \"Show\" \"Demo\") \"show\" 200)")
+                        (s/contains rat-out "(\"tools/demo/xa_demo_main.aln\" top \"demo-main\" 160)")
+                        (s/contains mm-out "(range \"tools/xa_demo.aln\" 4 12 \"tools/demo/xa_demo_core.aln\" 1)")
+                        (s/contains mm-out "(move \"tools/xa_demo.aln\" \"alpha\" \"tools/demo/xa_demo_core.aln\")")
+                        (s/contains mm-out "(move \"tools/xa_demo.aln\" \"show\" \"tools/demo/xa_demo_impl.aln\")")
+                        (not (s/contains mm-out "quoted-trap"))
+                        (not (s/contains mm-out "template-trap")))))
+          (sh/rm-rf d)
+          (if ok nil "roundtrip: lossless split, ranges, --source-file, perms or traps failed"))))))
+
+;; Downcased name of a top-level form the shared reader parsed, when it is a definition the Phase 0 fn cap counts.
+(def- reader-def-name (f) -> (? str)
+  (if (and (pairp f) (symbolp (car f)) (fn-head-p (str (car f))) (pairp (cdr f)))
+    (let ((h (nth 1 f)))
+      (cond
+        ((and (symbolp h) (not (null h))) (str h))
+        ((and (pairp h) (symbolp (car h))) (str (car h)))
+        (t nil)))
+    nil))
+
+;; Collects reader-def-name over parsed top-level forms, in order.
+(def- reader-def-names (forms acc) -> (list str)
+  (if (null forms)
+    (reverse acc)
+    (let ((nm (reader-def-name (car forms))))
+      (reader-def-names (cdr forms) (if (null nm) acc (cons nm acc))))))
+
+;; Prepends the downcased names of a chunk's top-level fn-cap definitions onto acc.
+(def- top-fn-names (defs acc) -> (list str)
+  (cond
+    ((null defs) acc)
+    ((and (eq (at (car defs) 0) 'top) (at (car defs) 2))
+     (top-fn-names (cdr defs) (cons (string-downcase (at (car defs) 1)) acc)))
+    (t (top-fn-names (cdr defs) acc))))
+
+;; Collects the downcased names of the top-level fn-cap definitions split-file keyed, in order.
+(def- chunk-def-names (chunks acc) -> (list str)
+  (if (null chunks)
+    (reverse acc)
+    (chunk-def-names (cdr chunks) (top-fn-names (at (car chunks) 3) acc))))
+
+;; Differential check against the shared reader: src must be rejected by both, or chunk into as many top-level forms
+;; as parse-lisp reads with the same ordered top-level definition names.
+(def- reader-agrees-p ((src str)) -> bool
+  (let ((r (xa-std-parse-lisp-try src))
+        (sc (scan-source-chunks src)))
+    (if (not (eq (vec-ref r 0) 'ok))
+      (not (eq (car sc) 'ok))
+      (and (eq (car sc) 'ok)
+           (fx= (length (vec-ref r 1)) (length (at (cdr sc) 0)))
+           (equal (reader-def-names (vec-ref r 1) nil) (chunk-def-names (at (cdr sc) 0) nil))))))
+
+;; Returns a failure message naming the first source in srcs on which split-file and parse-lisp disagree, or nil.
+(def- first-disagreement ((label str) srcs) -> (? str)
+  (cond
+    ((null srcs) nil)
+    ((reader-agrees-p (car srcs)) (first-disagreement label (cdr srcs)))
+    (t (cat label ": split-file and parse-lisp disagree on " (fmt-sexp-str (car srcs))))))
+
+;; Regression (R0 audit HIGH-1): every ASCII byte before a `|` in the audit's mid-atom templates, and at the start of
+;; a file, chunks and keys exactly as parse-lisp reads it.
+(def- self-test-fuzz ((c i64)) -> (? str)
+  (if (fx>= c 128)
+    nil
+    (let* ((b (bytes-byte c))
+           (err (first-disagreement (cat "fuzz byte " (str c))
+                  (list (cat "(def a () (f " b "|foo)|))\n(def b () 2)\n")
+                        (cat "(def a () (f a" b "|foo)|))\n(def b () 2)\n")
+                        (cat "(def a () 'x" b "|y)\n(def b () 'p|q)\n(def c () 3)\n")
+                        (cat b "(def a () 1)\n(def b () 2)\n")))))
+      (if (null err) (self-test-fuzz (fx+ c 1)) err))))
+
+;; Writes each (rel . text) fixture under dir, creating parent directories; `@WS@` in a text names dir.
+(def- write-fixtures ((dir str) files) !fs
+  (if (null files)
+    t
+    (let ((p (sh/path-join dir (car (car files)))))
+      (ensure-parent-dir p)
+      (write-file p (s/replace-all (cdr (car files)) "@WS@" dir))
+      (write-fixtures dir (cdr files)))))
+
+;; Plans a split of fixture files written to a fresh temp dir (manifest m.sexp, ratchet r.sexp when with-ratchet,
+;; move-map mm.sexp) without writing any output, returning split-outputs' result.
+(def- try-split (files (with-ratchet bool)) (!fs !exec !try)
+  (let ((d (sh/mktemp-dir "alien-split-case")))
+    (if (null d)
+      (cons 'err "failed to create temp dir")
+      (progn
+        (write-fixtures d files)
+        (let ((r (split-outputs d (sh/path-join d "m.sexp") (if with-ratchet "r.sexp" nil) "mm.sexp" nil nil)))
+          (sh/rm-rf d)
+          r)))))
+
+;; Fixture files for try-split: source src at rel, a manifest naming msrc as its source with raw rule text (default
+;; shard: the source), and a ratchet with raw (funcs ...) entry text.
+(def- case-files-as ((rel str) (msrc str) (src str) (rules str) (funcs str))
+  (list (cons rel src)
+        (cons "m.sexp" (cat "(split-manifest\n  (source " (fmt-sexp-str msrc) ")\n  (rules\n" rules "))\n"))
+        (cons "r.sexp" (cat "(size-ratchet\n  (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))\n"
+                            "  (max-waivers 0)\n  (files)\n  (funcs\n" funcs "))\n"))))
+
+;; case-files-as with the manifest naming the source by its own path rel.
+(def- case-files ((rel str) (src str) (rules str) (funcs str))
+  (case-files-as rel rel src rules funcs))
+
+;; Returns the text of the planned output at rel, or nil when absent.
+(def- output-text (outs (rel str)) -> (? str)
+  (cond
+    ((null outs) nil)
+    ((equal (at (car outs) 0) rel) (at (car outs) 1))
+    (t (output-text (cdr outs) rel))))
+
+;; Returns the first needle that txt contains (want t) or lacks (want nil), or nil when there is none.
+(def- find-needle ((txt str) needles (want bool)) -> (? str)
+  (cond
+    ((null needles) nil)
+    ((eq (s/contains txt (car needles)) want) (car needles))
+    (t (find-needle txt (cdr needles) want))))
+
+;; Checks that split result r succeeded and its output rel contains every needle and no anti-needle.
+(def- expect-out (label r (rel str) needles anti) -> (? str)
+  (if (not (eq (car r) 'ok))
+    (cat label ": unexpected error: " (cdr r))
+    (let* ((txt (output-text (at (cdr r) 1) rel))
+           (miss (if (null txt) nil (find-needle txt needles nil)))
+           (bad (if (null txt) nil (find-needle txt anti t))))
+      (cond
+        ((null txt) (cat label ": no output " rel))
+        ((not (null miss)) (cat label ": " rel " lacks " (fmt-sexp-str miss) " in:\n" txt))
+        ((not (null bad)) (cat label ": " rel " has " (fmt-sexp-str bad) " in:\n" txt))
+        (t nil)))))
+
+;; Checks that split result r failed with a message containing needle.
+(def- expect-err (label r (needle str)) -> (? str)
+  (cond
+    ((eq (car r) 'ok) (cat label ": split succeeded, expected an error containing '" needle "'"))
+    ((s/contains (cdr r) needle) nil)
+    (t (cat label ": wrong error: " (cdr r)))))
+
+;; Regression (R0 audit HIGH-1, MEDIUM-3): mid-atom `|`, upper-case heads and keywords, module and impl bodies, and an
+;; escaped `|a\|b|` name split and re-key exactly as parse-lisp reads them and Phase 0 keys them.
+(def- self-test-reader () -> (? str) (!fs !exec !try)
+  (let* ((src (cat "(def alpha () 'x|y)\n(def beta () 'p|q (list a|b c|d))\n"
+                   "(DEF UpperFn () \"|\" |q\\|r| z|)\n(def |a\\|b| () 2)\n"
+                   "(Module Mm (export f)\n  (DEF- f () 1))\n(IMPL (Ord str)\n  (defun cmp (x y) 0))\n"
+                   "(def omega () 3)\n"))
+         (rules (cat "    (assign (top \"beta\") \"src/rd_b.aln\")\n    (assign (top \"UPPERFN\") \"src/rd_b.aln\")\n"
+                     "    (assign (top \"a|b\") \"src/rd_c.aln\")\n    (assign ((mod \"Mm\") \"f\") \"src/rd_c.aln\")\n"
+                     "    (assign ((impl \"Ord\" \"str\") \"cmp\") \"src/rd_c.aln\")\n"))
+         (funcs (cat "    (\"src/rd.aln\" (impl \"Ord\" \"str\") \"cmp\" 170)\n"
+                     "    (\"src/rd.aln\" (mod \"Mm\") \"f\" 160)\n"
+                     "    (\"src/rd.aln\" top \"a|b\" 190)\n    (\"src/rd.aln\" top \"omega\" 155)\n"
+                     "    (\"src/rd.aln\" top \"upperfn\" 180)"))
+         (r (try-split (case-files "src/rd.aln" src rules funcs) t)))
+    (first-err
+      (list
+        (expect-out "reader-b" r "src/rd_b.aln"
+          (list "(def beta () 'p|q (list a|b c|d))\n(DEF UpperFn () \"|\" |q\\|r| z|)\n") nil)
+        (expect-out "reader-c" r "src/rd_c.aln"
+          (list "(def |a\\|b| () 2)\n(Module Mm (export f)\n  (DEF- f () 1))\n(IMPL (Ord str)\n  (defun cmp") nil)
+        (expect-out "reader-rest" r "src/rd.aln" (list "(def alpha () 'x|y)\n(def omega () 3)\n") (list "beta"))
+        (expect-out "reader-rekey" r "r.sexp"
+          (list "(\"src/rd_c.aln\" (impl \"Ord\" \"str\") \"cmp\" 170)" "(\"src/rd_c.aln\" (mod \"Mm\") \"f\" 160)"
+                "(\"src/rd_c.aln\" top \"a|b\" 190)" "(\"src/rd.aln\" top \"omega\" 155)"
+                "(\"src/rd_b.aln\" top \"upperfn\" 180)")
+          nil)
+        (expect-out "reader-moves" r "mm.sexp"
+          (list "(range \"src/rd.aln\" 2 3 \"src/rd_b.aln\" 1)" "(range \"src/rd.aln\" 4 8 \"src/rd_c.aln\" 1)"
+                "(range \"src/rd.aln\" 9 9 \"src/rd.aln\" 2)" "(move \"src/rd.aln\" \"a|b\" \"src/rd_c.aln\")")
+          nil)))))
+
+;; Regression (R0 audit HIGH-2): a compound impl type keys as Phase 0 does, (impl "Show" "(list i64)"); a rule or a
+;; ratchet entry keyed any other way, and an entry whose copies land in two shards, fail the split instead of leaving
+;; a stale tools/size_ratchet.sexp entry behind.
+(def- self-test-impl-scope () -> (? str) (!fs !exec !try)
+  (let* ((src "(impl (Show (list i64))\n  (def show (x) \"s\"))\n(def dup () 1)\n(def dup () 2)\n")
+         (rule "    (assign ((impl \"Show\" \"(list i64)\") \"show\") \"src/ic_a.aln\")\n")
+         (bad-rule "    (assign ((impl \"Show\" \"list\") \"show\") \"src/ic_a.aln\")\n")
+         (good "    (\"src/ic.aln\" (impl \"Show\" \"(list i64)\") \"show\" 180)")
+         (stale "\n    (\"src/ic.aln\" (impl \"Show\" \"list\") \"show\" 180)")
+         (dup "\n    (\"src/ic.aln\" top \"dup\" 170)"))
+    (first-err
+      (list
+        (expect-out "impl-compound" (try-split (case-files "src/ic.aln" src rule good) t) "r.sexp"
+          (list "(\"src/ic_a.aln\" (impl \"Show\" \"(list i64)\") \"show\" 180)") (list "\"src/ic.aln\""))
+        (expect-err "impl-wrong-rule" (try-split (case-files "src/ic.aln" src bad-rule good) t)
+          "did not match any definition in source: ((impl \"Show\" \"list\") \"show\")")
+        (expect-err "impl-stale-entry" (try-split (case-files "src/ic.aln" src rule (cat good stale)) t)
+          "matches no definition in src/ic.aln")
+        (expect-err "dup-across-shards"
+          (try-split (case-files "src/ic.aln" src (cat rule "    (slice-until (top \"dup\") \"src/ic_b.aln\")\n")
+                                 (cat good dup))
+                     t)
+          "matches definitions in different shards")))))
+
+;; Fixture files for the same-line regression: two top-level forms on line 1 and one on line 2, with raw rule text.
+(def- same-line-files ((rules str))
+  (case-files "src/sl.aln" "(def a () 1) (def b () 2)\n(def c () 3)\n" rules ""))
+
+;; Regression (R0 audit MEDIUM-4): top-level forms sharing a line are refused when an assign or slice-until rule puts
+;; them in different shards; kept together they stay byte-exact with non-overlapping move-map ranges.
+(def- self-test-same-line () -> (? str) (!fs !exec !try)
+  (let ((kept (try-split (same-line-files "    (assign (top \"c\") \"src/sl_b.aln\")\n") nil)))
+    (first-err
+      (list
+        (expect-err "same-line-assign" (try-split (same-line-files "    (assign (top \"b\") \"src/sl_b.aln\")\n") nil)
+          "top-level forms share line 1 but are assigned to different shards (src/sl.aln and src/sl_b.aln)")
+        (expect-err "same-line-slice"
+          (try-split (same-line-files "    (slice-until (top \"a\") \"src/sl_a.aln\")\n") nil) "share line 1")
+        (expect-out "same-line-kept" kept "src/sl.aln" (list "(def a () 1) (def b () 2)\n") (list "(def c"))
+        (expect-out "same-line-ranges" kept "mm.sexp" (list "(range \"src/sl.aln\" 2 2 \"src/sl_b.aln\" 1)")
+          (list "(range \"src/sl.aln\" 1"))))))
+
+;; Prepends the "scope name" rendering of each of a chunk's definitions onto acc.
+(def- def-strs-onto (defs acc) -> (list str)
+  (if (null defs) acc (def-strs-onto (cdr defs) (cons (cat (fmt-scope (at (car defs) 0)) " " (at (car defs) 1)) acc))))
+
+;; Renders every definition split-file keys in chunks as "scope name" strings, in source order.
+(def- chunk-def-strs (chunks acc) -> (list str)
+  (if (null chunks) (reverse acc) (chunk-def-strs (cdr chunks) (def-strs-onto (at (car chunks) 3) acc))))
+
+;; Regression (merge review L1): as in Phase 0, `module` is walked only at top level and `impl` only at top level or
+;; directly in a module body, so a definition nested in any other module, impl or list is never keyed.
+(def- self-test-nesting () -> (? str)
+  (let* ((src (cat "(module m (export f)\n  (def- f () 1)\n  (module inner (def g () 2))\n"
+                   "  (impl (Ord str)\n    (def cmp (x y) 0)\n    (impl (X Y) (def h () 3))))\n"
+                   "(impl (Show T)\n  (module x (def k () 4))\n  (impl (A B) (def j () 6))\n  (def show (x) 5))\n"
+                   "(foo (module y (def z () 7)))\n"))
+         (sc (scan-source-chunks src))
+         (got (if (eq (car sc) 'ok) (chunk-def-strs (at (cdr sc) 0) nil) nil))
+         (want (list "(mod \"m\") f" "(mod-impl \"m\" \"Ord\" \"str\") cmp" "(impl \"Show\" \"T\") show")))
+    (if (equal got want) nil (cat "nesting: keyed " (fmt-sexp got) ", want " (fmt-sexp want)))))
+
+;; Fixture files for the path and header regressions: a #! script whose source is src/hd.aln, with raw rule text.
+(def- script-files ((rules str) (funcs str))
+  (case-files "src/hd.aln" "#!/usr/bin/env alien-run\n;;; Script header\n\n;; Doc a.\n(def a () 1)\n(def b () 2)\n"
+              rules funcs))
+
+;; Regression (merge review L2-L5): a #! script keeps its shebang and header, a header-less source still moves its
+;; leading comments with the first chunk, slice rules from several (rules ...) clauses keep their order, manifest paths
+;; resolve inside the workspace (an absolute source re-keys its ratchet entries, escaping targets are refused), no shard
+;; may overwrite the ratchet, move-map or manifest, and a default-shard source that would keep every form is refused.
+(def- self-test-paths () -> (? str) (!fs !exec !try)
+  (let ((hd (try-split (script-files "    (assign (top \"a\") \"src/hd_a.aln\")\n" "") nil))
+        (ent "    (\"src/hd.aln\" top \"b\" 170)")
+        (to-b (lambda ((tgt str)) -> str (cat "    (assign (top \"b\") " (fmt-sexp-str tgt) ")\n"))))
+    (first-err
+      (list
+        (expect-out "script-header" hd "src/hd.aln" (list "#!/usr/bin/env alien-run\n;;; Script header\n\n(def b () 2)\n") nil)
+        (expect-out "script-doc-moves" hd "src/hd_a.aln" (list ";; Doc a.\n(def a () 1)\n") (list "#!" "header"))
+        (expect-out "script-ranges" hd "mm.sexp"
+          (list "(range \"src/hd.aln\" 4 5 \"src/hd_a.aln\" 1)" "(range \"src/hd.aln\" 6 6 \"src/hd.aln\" 4)") nil)
+        (expect-out "plain-header"
+          (try-split (case-files "src/p.aln" ";;; Header\n\n(def a () 1)\n(def b () 2)\n" (funcall to-b "src/p_b.aln") "") nil)
+          "src/p.aln" (list ";;; Header\n\n(def a () 1)\n") nil)
+        (expect-out "two-rules-clauses"
+          (try-split (case-files "src/p.aln" "(def a () 1)\n(def b () 2)\n(def c () 3)\n(def d () 4)\n"
+                       (cat "    (slice-until (top \"a\") \"src/p_a.aln\")\n    (slice-until (top \"b\") \"src/p_b.aln\"))\n"
+                            "  (rules\n    (slice-until (top \"c\") \"src/p_c.aln\")\n")
+                       "")
+                     nil)
+          "src/p_b.aln" (list "(def b () 2)\n") (list "(def a"))
+        (expect-out "abs-source"
+          (try-split (case-files-as "src/hd.aln" "@WS@/src/./hd.aln" "(def a () 1)\n(def b () 2)\n" (funcall to-b "@WS@/src/hd_b.aln") ent)
+                     t)
+          "r.sexp" (list "(\"src/hd_b.aln\" top \"b\" 170)") (list "\"src/hd.aln\""))
+        (expect-err "escaping-target" (try-split (script-files (funcall to-b "src/../../hd_b.aln") "") nil) "escapes workspace")
+        (expect-err "outside-target" (try-split (script-files (funcall to-b "/tmp/hd_b.aln") "") nil) "outside workspace")
+        (expect-err "ratchet-target" (try-split (script-files (funcall to-b "./r.sexp") ent) t) "is also the --ratchet file")
+        (expect-err "move-map-target" (try-split (script-files (funcall to-b "mm.sexp") "") nil) "is also the --move-map-out")
+        (expect-err "manifest-target" (try-split (script-files (funcall to-b "m.sexp") "") nil) "is also the manifest file")
+        (expect-err "source-not-rewritten"
+          (try-split (script-files (cat "    (assign (top \"a\") \"src/hd_a.aln\")\n" (funcall to-b "src/hd_b.aln")) "") nil)
+          "would not be rewritten")))))
+
+;; Runs every self-test case and prints one PASS or FAIL line, returning the process exit code.
+(def- run-self-test () -> i64 (!io !fs !exec !try)
+  (let ((err (first-err (list (self-test-roundtrip) (self-test-fuzz 0) (self-test-reader) (self-test-impl-scope)
+                              (self-test-same-line) (self-test-nesting) (self-test-paths)))))
+    (if (null err)
+      (progn
+        (print (cat "[PASS] split-file.aln --self-test passed (lossless round-trip, ranges, --source-file, perms, "
+                    "traps, 128-byte parse-lisp differential, Phase 0 keys and nesting, fail-closed re-keying, "
+                    "same-line refusal, workspace paths, output collisions, script headers)."))
+        0)
+      (progn (print-err (cat "[FAIL] split-file.aln --self-test: " err)) 1))))
+
+;; Standalone CLI entrypoint for tools/scripts/split-file.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((specs (list
+                  (list "manifest" 'str nil nil "Path to (split-manifest ...) s-expression file")
+                  (list "ratchet" 'str nil nil "Optional tools/size_ratchet.sexp to re-key moved func entries")
+                  (list "move-map-out" 'str nil nil "Optional output path for (move-map ...) s-expression")
+                  (list "source-file" 'str nil nil "Read pre-split source from <path> instead of manifest (source ...)")
+                  (list "source-rev" 'str nil nil "Read pre-split source from git revision via `git show <rev>:<source>`")
+                  (list "dry-run" 'flag nil nil "Verify plan and lossless round-trip without writing files")
+                  (list "check" 'flag nil nil "Verify on-disk shards/ratchet/move-map match manifest exactly")
+                  (list "self-test" 'flag nil nil "Run built-in self-test in a temporary directory")))
+         (usage (cli/format-usage "split-file.aln"
+                  "Deterministic mechanical Alien source file splitter with lossless verification." specs))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cat "ERROR: " (cdr parsed)))
+        (print-err usage)
+        2)
+      (let ((opts (cdr parsed)))
+        (cond
+          ((get opts "help") (print usage) 0)
+          ((get opts "self-test") (run-self-test))
+          ((null (get opts "manifest"))
+           (print-err "ERROR: --manifest <file> is required (or pass --self-test)")
+           (print-err usage)
+           2)
+          (t
+           (run-split "." (get opts "manifest") (get opts "ratchet") (get opts "move-map-out")
+             (get opts "source-file") (get opts "source-rev")
+             (not (null (get opts "dry-run"))) (not (null (get opts "check"))))))))))

@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k
+;; R16 FBIP cost: updating a `!T`-returning call result, `(put (f m v) k x)` and chains on it, must write in place.
+;; Copying the 4 MiB vectors below on each of 4096 updates moves 16 GiB (seconds) where the in-place path takes
+;; microseconds, so each update loop must cost about the same on a 4 MiB vector as on a 1024-lane one, and appends
+;; chained on a call result must cost about what the same appends through `!strbuf` bindings cost (copying each
+;; append is quadratic). Clock checks bound a regression.
+
+;; One in-place update per packed kind, returned as the unique result.
+(def- fi32 ((m !i32-vec) (v i64)) -> !i32-vec (put m 0 v))
+(def- fi64 ((m !i64-vec) (v i64)) -> !i64-vec (i64-vec-set m 0 v))
+(def- ff64 ((m !f64-vec) (v f64)) -> !f64-vec (f64-vec-set m 0 v))
+(def- fu8 ((m !u8-vec) (v i64)) -> !u8-vec (u8-vec-set m 0 v))
+(def- fsb ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! sb v))
+
+;; Fail fast once a loop runs past its deadline (checked every 256 iterations).
+(def- late ((i i64) (deadline i64)) -> bool !io
+  (and (= (fxand i 255) 0) (> (sys-time-ns) deadline)))
+
+;; Update loops over a call result: plain, chained twice, and chained three deep.
+(def- u-i32 ((m !i32-vec) (i i64) (n i64) (dl i64)) -> !i32-vec !io
+  (cond ((>= i n) m) ((late i dl) (error "i32 FBIP loop timed out"))
+        (t (u-i32 (put (fi32 m i) (fxand i 1023) i) (+ i 1) n dl))))
+(def- u-i64 ((m !i64-vec) (i i64) (n i64) (dl i64)) -> !i64-vec !io
+  (cond ((>= i n) m) ((late i dl) (error "i64 FBIP loop timed out"))
+        (t (u-i64 (i64-vec-set (put (fi64 m i) 1 i) (fxand i 1023) i) (+ i 1) n dl))))
+(def- u-f64 ((m !f64-vec) (i i64) (n i64) (dl i64)) -> !f64-vec !io
+  (cond ((>= i n) m) ((late i dl) (error "f64 FBIP loop timed out"))
+        (t (u-f64 (put (put (ff64 m 0.5) 2 1.5) (fxand i 1023) 2.5) (+ i 1) n dl))))
+(def- u-u8 ((m !u8-vec) (i i64) (n i64) (dl i64)) -> !u8-vec !io
+  (cond ((>= i n) m) ((late i dl) (error "u8 FBIP loop timed out"))
+        (t (u-u8 (u8-vec-set (fu8 m (fxand i 127)) (fxand i 1023) 7) (+ i 1) n dl))))
+(def- u-sb ((sb !strbuf) (i i64) (n i64) (dl i64)) -> !strbuf !io
+  (cond ((>= i n) sb) ((late i dl) (error "strbuf FBIP loop timed out"))
+        (t (u-sb (strbuf-push-byte! (strbuf-push-byte! (fsb sb 65) 66) 67) (+ i 1) n dl))))
+
+;; The same appends with each intermediate builder bound to a `!strbuf` name (the form that was always in place).
+(def- u-sb-let ((sb !strbuf) (i i64) (n i64) (dl i64)) -> !strbuf !io
+  (cond ((>= i n) sb) ((late i dl) (error "strbuf let loop timed out"))
+        (t (let* (((a !strbuf) (fsb sb 65)) ((b !strbuf) (strbuf-push-byte! a 66)))
+             (u-sb-let (strbuf-push-byte! b 67) (+ i 1) n dl)))))
+
+;; Nanoseconds one update loop takes on a fresh vector of `lanes` lanes (setup excluded); checks the lanes it wrote.
+(def- t-i32 ((lanes i64)) -> i64 !io
+  (let* (((m !i32-vec) (i32-vec-make lanes 0)) (s (sys-time-ns)) (r (u-i32 m 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (= (i32-vec-ref r 0) 4095) (= (i32-vec-ref r 1023) 4095)) (- e s) (error "i32 lanes"))))
+(def- t-i64 ((lanes i64)) -> i64 !io
+  (let* (((m !i64-vec) (i64-vec-make lanes 0)) (s (sys-time-ns)) (r (u-i64 m 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (= (i64-vec-ref r 0) 4095) (= (i64-vec-ref r 1) 4095)) (- e s) (error "i64 lanes"))))
+(def- t-f64 ((lanes i64)) -> i64 !io
+  (let* (((w !f64-vec) (f64-vec-from-list (lanes-f64 lanes nil)))
+         (s (sys-time-ns)) (r (u-f64 w 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (f64= (f64-vec-ref r 0) 0.5) (f64= (f64-vec-ref r 2) 1.5)) (- e s) (error "f64 lanes"))))
+(def- t-u8 ((lanes i64)) -> i64 !io
+  (let* (((m !u8-vec) (u8-vec-make lanes 0)) (s (sys-time-ns)) (r (u-u8 m 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (= (u8-vec-ref r 0) 127) (= (u8-vec-ref r 1023) 7)) (- e s) (error "u8 lanes"))))
+(def- t-sb ((n i64)) -> i64 !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (u-sb sb 0 n (+ s 20000000000))) (e (sys-time-ns)))
+    (if (= (strbuf-len r) (* 3 n)) (- e s) (error "strbuf length"))))
+(def- t-sb-let ((n i64)) -> i64 !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (u-sb-let sb 0 n (+ s 20000000000))) (e (sys-time-ns)))
+    (if (= (strbuf-len r) (* 3 n)) (- e s) (error "strbuf let length"))))
+
+;; A list of `n` zero floats (f64-vec-from-list input).
+(def- lanes-f64 ((n i64) (acc (list f64))) -> (list f64) (if (= n 0) acc (lanes-f64 (- n 1) (cons 0.0 acc))))
+
+;; A vector of `big` lanes (4 MiB) may cost at most 8x a 1024-lane one plus fixed slack (copying costs ~1000x).
+(def- flat ((t (fn (i64) i64 !io)) (big i64)) -> bool !io
+  (let* ((s1 (funcall t 1024)) (s2 (funcall t 1024)) (small (if (< s1 s2) s1 s2)) (b (funcall t big)))
+    (< b (+ (* 8 small) 400000000))))
+
+;; Appends chained on call results may cost at most 4x the `!strbuf`-bound appends plus slack (copying: ~500x).
+(def- as-cheap () -> bool !io
+  (let* ((a (t-sb-let 65536)) (b (t-sb-let 65536)) (lo (if (< a b) a b)) (c (t-sb 65536)))
+    (< c (+ (* 4 lo) 100000000))))
+
+(def main () !io
+  (list (flat t-i32 1048576) (flat t-i64 524288) (flat t-f64 524288) (flat t-u8 4194304) (as-cheap)))

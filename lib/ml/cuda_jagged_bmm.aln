@@ -1,0 +1,574 @@
+;;; lib/ml/cuda_jagged_bmm.aln -- Packed CSR jagged-dense and jagged-jagged BMM PTX kernels.
+;;;
+;;; 100% pure (--caps none, 0 !dyn). Operates directly on packed CSR sequences (offsets [B+1] in i32 or i64)
+;;; without padding to [B, max_L, D]:
+;;;   * jagged-dense-bmm-broadcast-add: Out[total_L, N] = Jagged[total_L, K] @ Dense[B, K, N] + Bias[B, N]
+;;;   * jagged-jagged-bmm-reduce-sum:   Out[B, D1, D2]  = sum_{t in [off[b], off[b+1])} A[t, D1] * B[t, D2]
+;;; Supports f32, bf16, and f16 with deterministic 0-atomic FP32 accumulation, tiled shared-memory matmul
+;;; on aligned/even widths, and race-free even-row-pair + masked-u32 odd-tail stores on arbitrary odd widths
+;;; so adjacent canary sentinels are never overwritten.
+
+(module ml.cuda_jagged_bmm
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (export assert-dt! assert-off-ty! jagged-bmm-dt-p jagged-bmm-odd-half-p
+          jagged-bmm-kernel-verified
+          jagged-dense-bmm-ast jagged-dense-bmm-odd-ast jagged-dense-bmm-ast-for
+          jagged-jagged-bmm-ast jagged-jagged-bmm-odd-ast jagged-jagged-bmm-ast-for
+          jagged-dense-bmm-grid jagged-jagged-bmm-grid
+          jagged-dense-bmm-ref jagged-jagged-bmm-ref)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dtype and offset-type validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff dt is a supported floating-point dtype (f32, bf16, f16).
+  (def jagged-bmm-dt-p ((dt any)) -> bool
+    (and (symbolp dt) (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))))
+
+  ;; Fail-closed dtype guard invoked by every kernel builder.
+  (def assert-dt! ((dt any) (who str)) -> sym
+    (if (jagged-bmm-dt-p dt)
+      dt
+      (error (cat who ": unsupported dtype " (format-sexp dt) " (expected f32, bf16, or f16)"))))
+
+  ;; Fail-closed CSR offset type guard (accepts i32 or i64).
+  (def assert-off-ty! ((off-ty any) (who str)) -> sym
+    (if (and (symbolp off-ty) (or (eq off-ty 'i32) (eq off-ty 'i64)))
+      off-ty
+      (error (cat who ": unsupported offset type " (format-sexp off-ty) " (expected i32 or i64)"))))
+
+  ;; True iff dt is 16-bit and inner output width w is odd (requiring the even-row-pair race-free kernel).
+  (def jagged-bmm-odd-half-p ((dt sym) (w i64)) -> bool
+    (let ((d (assert-dt! dt "jagged-bmm-odd-half-p")))
+      (and (not (eq d 'f32)) (fx= (fxmod w 2) 1))))
+
+  ;; Parses and verifies a generated kernel AST with ml.gpu_fe and ml.gpu_verify.
+  (def jagged-bmm-kernel-verified ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (eq (car pr) 'err) pr (gv/verify-kernel (cdr pr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Element conversion and race-free masked-u32 store helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Underlying GPU-IR slice storage type for dt (f32 or packed u32 for 16-bit floats).
+  (def- slice-ty ((dt sym)) -> sym
+    (if (eq dt 'f32) 'f32 'u32))
+
+  ;; Loads element at flat index idx from buf and widens to f32.
+  (def- load-f32 ((dt sym) (buf sym) (idx any)) -> any
+    (if (eq dt 'f32)
+      `(at ,buf ,idx)
+      (let ((bits `(shr (at ,buf (shr ,idx 1)) (cast u32 (shl (bit-and ,idx 1) 4)))))
+        (if (eq dt 'bf16) `(bf16-u32-to-f32 ,bits) `(f16-u32-to-f32 ,bits)))))
+
+  ;; Rounds an f32 expression to the low 16 bits of a u32 word in dt (bf16 or f16).
+  (def- narrow-half ((dt sym) (e any)) -> any
+    (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e) `(f32-to-f16-u32 ,e)))
+
+  ;; Packs two f32 values into one u32 word of two 16-bit dt values.
+  (def- pack-pair ((dt sym) (lo any) (hi any)) -> any
+    `(bit-or ,(narrow-half dt lo) (shl ,(narrow-half dt hi) (cast u32 16))))
+
+  ;; Emits a race-free masked-u32 RMW storing low 16 bits lo16 at word widx while preserving high 16 bits.
+  (def- store-half-tail ((buf sym) (widx any) (lo16 any)) -> any
+    `(let ((old u32 (at ,buf ,widx)))
+       (put! ,buf ,widx (bit-or (bit-and old (shl (cast u32 65535) (cast u32 16))) ,lo16))))
+
+  ;; Emits the shared-memory sout[16, 32] -> global Out race-free u32 flush for one n0 tile (odd N/D2).
+  ;; Each CTA owns 16 consecutive rows (8 even/odd pairs) so every u32 word is written by one CTA only.
+  ;; Thread (p, j=0) owns both reading and updating carry_odd[p], eliminating intra-CTA races.
+  (def- odd-tile-flush-stmts ((rbase sym) (rmax sym) (ndim sym)) -> (list any)
+    (list
+      `(let* ((p i32 (/ tid32 16))
+              (j i32 (- tid32 (* p 16)))
+              (r0 i32 (* p 2))
+              (r1 i32 (+ r0 1))
+              (tr0 i64 (+ ,rbase (cast i64 r0)))
+              (tr1 i64 (+ ,rbase (cast i64 r1))))
+         (if (< tr0 ,rmax)
+           (progn
+             (let ((ce i64 (* (cast i64 j) 2)))
+               (if (< (+ (+ n0 ce) 1) ,ndim)
+                 (let* ((lo u32 (shared-at sout (+ (* r0 32) (cast i32 ce))))
+                        (hi u32 (shared-at sout (+ (+ (* r0 32) (cast i32 ce)) 1)))
+                        (widx i64 (shr (+ (* tr0 ,ndim) (+ n0 ce)) 1)))
+                   (put! out widx (bit-or lo (shl hi (cast u32 16)))))))
+             (if (and (= j 0) (>= (+ n0 32) ,ndim))
+               (shared-put! end_even p (shared-at sout (+ (* r0 32) (cast i32 (- (- ,ndim 1) n0))))))))
+         (if (< tr1 ,rmax)
+           (progn
+             (if (= j 0)
+               (progn
+                 (let ((h0 u32 (shared-at sout (* r1 32))))
+                   (if (= n0 0)
+                     (shared-put! first_odd p h0)
+                     (let ((prev u32 (shared-at carry_odd p))
+                           (widx i64 (shr (+ (* tr1 ,ndim) (- n0 1)) 1)))
+                       (put! out widx (bit-or prev (shl h0 (cast u32 16)))))))
+                 (if (< (+ n0 32) ,ndim)
+                   (shared-put! carry_odd p (shared-at sout (+ (* r1 32) 31))))))
+             (let ((co i64 (+ (* (cast i64 j) 2) 1)))
+               (if (and (< co 31) (< (+ (+ n0 co) 1) ,ndim))
+                 (let* ((lo u32 (shared-at sout (+ (* r1 32) (cast i32 co))))
+                        (hi u32 (shared-at sout (+ (+ (* r1 32) (cast i32 co)) 1)))
+                        (widx i64 (shr (+ (* tr1 ,ndim) (+ n0 co)) 1)))
+                   (put! out widx (bit-or lo (shl hi (cast u32 16))))))))))))
+
+  ;; Emits the post-loop boundary store joining even row 2*p (col N-1) and odd row 2*p+1 (col 0),
+  ;; falling back to race-free masked-u32 RMW on the sole final row when total rows is odd.
+  (def- odd-boundary-stmt ((rbase sym) (rmax sym) (ndim sym)) -> any
+    `(if (< tid32 8)
+       (let* ((p i32 tid32)
+              (tr0 i64 (+ ,rbase (cast i64 (* p 2))))
+              (tr1 i64 (+ tr0 1)))
+         (if (< tr0 ,rmax)
+           (let ((lo u32 (shared-at end_even p))
+                 (wb i64 (shr (+ (* tr0 ,ndim) (- ,ndim 1)) 1)))
+             (if (< tr1 ,rmax)
+               (put! out wb (bit-or lo (shl (shared-at first_odd p) (cast u32 16))))
+               ,(store-half-tail 'out 'wb 'lo)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. jagged_dense_bmm_broadcast_add: Out[total_L, N] = Jagged @ Dense + Bias
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits the output store for one 2x2 micro-tile in jagged-dense-bmm-ast (f32 or even-N 16-bit).
+  (def- jd-store-stmt ((dt sym)) -> any
+    (if (eq dt 'f32)
+      '(progn
+         (if (< r0 seq_end)
+           (progn
+             (if (< c0 n_dim) (put! out (+ (* r0 n_dim) c0) acc00))
+             (if (< c1 n_dim) (put! out (+ (* r0 n_dim) c1) acc01))))
+         (if (< r1 seq_end)
+           (progn
+             (if (< c0 n_dim) (put! out (+ (* r1 n_dim) c0) acc10))
+             (if (< c1 n_dim) (put! out (+ (* r1 n_dim) c1) acc11)))))
+      `(if (< c0 n_dim)
+         (progn
+           (if (< r0 seq_end)
+             (put! out (shr (+ (* r0 n_dim) c0) 1) ,(pack-pair dt 'acc00 'acc01)))
+           (if (< r1 seq_end)
+             (put! out (shr (+ (* r1 n_dim) c0) 1) ,(pack-pair dt 'acc10 'acc11)))))))
+
+  ;; Tiled shared-memory jagged_dense_bmm_broadcast_add kernel (32x32x16 CTA tile, 256 threads).
+  ;; Handles f32 for any K/N and bf16/f16 for even N and any K. Empty sequences exit immediately.
+  (def jagged-dense-bmm-ast ((dt sym) (off-ty sym)) -> any
+    (let* ((d (assert-dt! dt "jagged-dense-bmm-ast"))
+           (ot (assert-off-ty! off-ty "jagged-dense-bmm-ast"))
+           (sty (slice-ty d))
+           (kname (sym (cat "alien_jagged_dense_bmm_" (str d) "_" (str ot))))
+           (even-ok (if (eq d 'f32) '(= 0 0) '(= (bit-and n_dim 1) 0))))
+      `(def-kernel ,kname
+         ((jagged (slice ,sty global)) (dense (slice ,sty global)) (bias (slice ,sty global))
+          (offsets (slice ,ot global)) (out (slice ,sty global mut))
+          (b_cnt i64) (total_l i64) (k_dim i64) (n_dim i64) (has_bias i32))
+         (:block (256 1 1) :smem ((sa f32 544) (sb f32 528)))
+         (if (and (> b_cnt 0) (<= b_cnt 2147483647)
+                  (>= total_l 0) (<= total_l 2147483647)
+                  (>= k_dim 0) (<= k_dim 2147483647)
+                  (> n_dim 0) (<= n_dim 2147483647) ,even-ok
+                  (<= (* k_dim n_dim) 2147483647)
+                  (>= (len offsets) (+ b_cnt 1))
+                  (>= (len jagged) (* total_l k_dim))
+                  (>= (len dense) (* b_cnt (* k_dim n_dim)))
+                  (>= (len out) (* total_l n_dim))
+                  (or (= has_bias 0) (>= (len bias) (* b_cnt n_dim))))
+           (let* ((tid32 i32 (cast i32 (tid-x)))
+                  (ty i32 (shr tid32 4))
+                  (tx i32 (bit-and tid32 15))
+                  (bstep i64 (cast i64 (gdim-y)))
+                  (n0 i64 (* (cast i64 (bid-x)) 32))
+                  (c0 i64 (+ n0 (cast i64 (* tx 2))))
+                  (c1 i64 (+ c0 1))
+                  (am0 i32 ty)
+                  (am1 i32 (+ ty 16))
+                  (ak i32 tx)
+                  (bk0 i32 (shr tid32 5))
+                  (bk1 i32 (+ bk0 8))
+                  (bn i32 (bit-and tid32 31))
+                  (b i64 (cast i64 (bid-y))))
+             (while (< b b_cnt)
+               (let* ((raw_s i64 (cast i64 (at offsets b)))
+                      (raw_e i64 (cast i64 (at offsets (+ b 1))))
+                      (seq_start i64 (if (< raw_s 0) 0 (if (> raw_s total_l) total_l raw_s)))
+                      (seq_end i64 (if (< raw_e seq_start) seq_start (if (> raw_e total_l) total_l raw_e)))
+                      (dense_b i64 (* (* b k_dim) n_dim))
+                      (bias_b i64 (* b n_dim))
+                      (bval0 f32 (if (and (!= has_bias 0) (< c0 n_dim)) ,(load-f32 d 'bias '(+ bias_b c0)) 0.0))
+                      (bval1 f32 (if (and (!= has_bias 0) (< c1 n_dim)) ,(load-f32 d 'bias '(+ bias_b c1)) 0.0))
+                      (t0 i64 seq_start))
+                 (while (< t0 seq_end)
+                   (let ((acc00 f32 bval0) (acc01 f32 bval1) (acc10 f32 bval0) (acc11 f32 bval1)
+                         (k0 i64 0))
+                     (while (< k0 k_dim)
+                       (let ((gk i64 (+ k0 (cast i64 ak)))
+                             (gr0 i64 (+ t0 (cast i64 am0)))
+                             (gr1 i64 (+ t0 (cast i64 am1))))
+                         (shared-put! sa (+ (* am0 17) ak)
+                                      (if (and (< gr0 seq_end) (< gk k_dim)) ,(load-f32 d 'jagged '(+ (* gr0 k_dim) gk)) 0.0))
+                         (shared-put! sa (+ (* am1 17) ak)
+                                      (if (and (< gr1 seq_end) (< gk k_dim)) ,(load-f32 d 'jagged '(+ (* gr1 k_dim) gk)) 0.0)))
+                       (let ((gn i64 (+ n0 (cast i64 bn)))
+                             (dk0 i64 (+ k0 (cast i64 bk0)))
+                             (dk1 i64 (+ k0 (cast i64 bk1))))
+                         (shared-put! sb (+ (* bk0 33) bn)
+                                      (if (and (< dk0 k_dim) (< gn n_dim)) ,(load-f32 d 'dense '(+ dense_b (+ (* dk0 n_dim) gn))) 0.0))
+                         (shared-put! sb (+ (* bk1 33) bn)
+                                      (if (and (< dk1 k_dim) (< gn n_dim)) ,(load-f32 d 'dense '(+ dense_b (+ (* dk1 n_dim) gn))) 0.0)))
+                       (sync-threads)
+                       (let ((kk i32 0))
+                         (while (< kk 16)
+                           (let ((a0 f32 (shared-at sa (+ (* ty 17) kk)))
+                                 (a1 f32 (shared-at sa (+ (* (+ ty 16) 17) kk)))
+                                 (b0 f32 (shared-at sb (+ (* kk 33) (* tx 2))))
+                                 (b1 f32 (shared-at sb (+ (+ (* kk 33) (* tx 2)) 1))))
+                             (set! acc00 (fma a0 b0 acc00))
+                             (set! acc01 (fma a0 b1 acc01))
+                             (set! acc10 (fma a1 b0 acc10))
+                             (set! acc11 (fma a1 b1 acc11)))
+                           (set! kk (+ kk 1))))
+                       (sync-threads)
+                       (set! k0 (+ k0 16)))
+                     (let ((r0 i64 (+ t0 (cast i64 ty)))
+                           (r1 i64 (+ t0 (cast i64 (+ ty 16)))))
+                       ,(jd-store-stmt d)))
+                   (set! t0 (+ t0 32))))
+               (set! b (+ b bstep))))
+           (progn)))))
+
+  ;; Race-free odd-N 16-bit (bf16/f16) jagged_dense_bmm_broadcast_add kernel (16 rows/CTA, 128 threads).
+  ;; Binary-searches CSR offsets per row (skipping empty sequences) and flushes paired u32 words with
+  ;; masked-u32 RMW on the sole final odd element so canary sentinels are untouched.
+  (def jagged-dense-bmm-odd-ast ((dt sym) (off-ty sym)) -> any
+    (let* ((d (assert-dt! dt "jagged-dense-bmm-odd-ast"))
+           (_h (if (eq d 'f32) (error "jagged-dense-bmm-odd-ast: only for bf16 or f16") d))
+           (ot (assert-off-ty! off-ty "jagged-dense-bmm-odd-ast"))
+           (kname (sym (cat "alien_jagged_dense_bmm_odd_" (str d) "_" (str ot)))))
+      `(def-kernel ,kname
+         ((jagged (slice u32 global)) (dense (slice u32 global)) (bias (slice u32 global))
+          (offsets (slice ,ot global)) (out (slice u32 global mut))
+          (b_cnt i64) (total_l i64) (k_dim i64) (n_dim i64) (has_bias i32))
+         (:block (128 1 1)
+          :smem ((row_b i32 16) (sout u32 512) (end_even u32 8) (first_odd u32 8) (carry_odd u32 8)))
+         (if (and (> b_cnt 0) (<= b_cnt 2147483647)
+                  (>= total_l 0) (<= total_l 2147483647)
+                  (>= k_dim 0) (<= k_dim 2147483647)
+                  (> n_dim 0) (<= n_dim 2147483647)
+                  (<= (* k_dim n_dim) 2147483647)
+                  (>= (len offsets) (+ b_cnt 1))
+                  (>= (len jagged) (* total_l k_dim))
+                  (>= (len dense) (* b_cnt (* k_dim n_dim)))
+                  (>= (len out) (* total_l n_dim))
+                  (or (= has_bias 0) (>= (len bias) (* b_cnt n_dim))))
+           (let* ((tid32 i32 (cast i32 (tid-x)))
+                  (t0 i64 (* (cast i64 (bid-x)) 16))
+                  (r i32 (shr tid32 3))
+                  (q i32 (bit-and tid32 7)))
+             (if (< tid32 16)
+               (let ((tok i64 (+ t0 (cast i64 tid32))))
+                 (if (< tok total_l)
+                   (let ((lo i64 0) (hi i64 (- b_cnt 1)))
+                     (while (< lo hi)
+                       (let* ((mid i64 (shr (+ (+ lo hi) 1) 1))
+                              (raw_m i64 (cast i64 (at offsets mid)))
+                              (clamped_m i64 (if (< raw_m 0) 0 (if (> raw_m total_l) total_l raw_m))))
+                         (if (<= clamped_m tok) (set! lo mid) (set! hi (- mid 1)))))
+                     (shared-put! row_b tid32 (cast i32 lo)))
+                   (shared-put! row_b tid32 0))))
+             (sync-threads)
+             (let ((n0 i64 0))
+               (while (< n0 n_dim)
+                 (let ((tr i64 (+ t0 (cast i64 r))))
+                   (if (< tr total_l)
+                     (let* ((b i64 (cast i64 (shared-at row_b r)))
+                            (jb i64 (* tr k_dim))
+                            (db i64 (* (* b k_dim) n_dim))
+                            (bb i64 (* b n_dim))
+                            (s i32 0))
+                       (while (< s 4)
+                         (let* ((cloc i32 (+ q (* s 8)))
+                                (col i64 (+ n0 (cast i64 cloc))))
+                           (if (< col n_dim)
+                             (let ((acc f32 (if (!= has_bias 0) ,(load-f32 d 'bias '(+ bb col)) 0.0))
+                                   (kk i64 0))
+                               (while (< kk k_dim)
+                                 (set! acc (fma ,(load-f32 d 'jagged '(+ jb kk))
+                                                ,(load-f32 d 'dense '(+ db (+ (* kk n_dim) col)))
+                                                acc))
+                                 (set! kk (+ kk 1)))
+                               (shared-put! sout (+ (* r 32) cloc) ,(narrow-half d 'acc)))))
+                         (set! s (+ s 1))))))
+                 (sync-threads)
+                 ,@(odd-tile-flush-stmts 't0 'total_l 'n_dim)
+                 (sync-threads)
+                 (set! n0 (+ n0 32))))
+             ,(odd-boundary-stmt 't0 'total_l 'n_dim))
+           (progn)))))
+
+  ;; Selects the optimal jagged_dense_bmm_broadcast_add kernel for (dt, off-ty, n-dim).
+  (def jagged-dense-bmm-ast-for ((dt sym) (off-ty sym) (n-dim i64)) -> any
+    (if (jagged-bmm-odd-half-p dt n-dim)
+      (jagged-dense-bmm-odd-ast dt off-ty)
+      (jagged-dense-bmm-ast dt off-ty)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. jagged_jagged_bmm_reduce_sum: Out[B, D1, D2] = sum_t A[t, D1] * B[t, D2]
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits the output store for one 2x2 micro-tile in jagged-jagged-bmm-ast (f32 or even-D2 16-bit).
+  (def- jj-store-stmt ((dt sym)) -> any
+    (if (eq dt 'f32)
+      '(progn
+         (if (< r0 d1_dim)
+           (progn
+             (if (< c0 d2_dim) (put! out (+ out_b (+ (* r0 d2_dim) c0)) acc00))
+             (if (< c1 d2_dim) (put! out (+ out_b (+ (* r0 d2_dim) c1)) acc01))))
+         (if (< r1 d1_dim)
+           (progn
+             (if (< c0 d2_dim) (put! out (+ out_b (+ (* r1 d2_dim) c0)) acc10))
+             (if (< c1 d2_dim) (put! out (+ out_b (+ (* r1 d2_dim) c1)) acc11)))))
+      `(if (< c0 d2_dim)
+         (progn
+           (if (< r0 d1_dim)
+             (put! out (shr (+ out_b (+ (* r0 d2_dim) c0)) 1) ,(pack-pair dt 'acc00 'acc01)))
+           (if (< r1 d1_dim)
+             (put! out (shr (+ out_b (+ (* r1 d2_dim) c0)) 1) ,(pack-pair dt 'acc10 'acc11)))))))
+
+  ;; Tiled shared-memory jagged_jagged_bmm_reduce_sum kernel (32x32 output tile, BT=16, 256 threads).
+  ;; Deterministic 0-atomic FP32 accumulation per (b, d1, d2); empty sequences write exact 0.0.
+  (def jagged-jagged-bmm-ast ((dt sym) (off-ty sym)) -> any
+    (let* ((d (assert-dt! dt "jagged-jagged-bmm-ast"))
+           (ot (assert-off-ty! off-ty "jagged-jagged-bmm-ast"))
+           (sty (slice-ty d))
+           (kname (sym (cat "alien_jagged_jagged_bmm_" (str d) "_" (str ot))))
+           (even-ok (if (eq d 'f32) '(= 0 0) '(= (bit-and d2_dim 1) 0))))
+      `(def-kernel ,kname
+         ((a (slice ,sty global)) (b_in (slice ,sty global))
+          (offsets (slice ,ot global)) (out (slice ,sty global mut))
+          (b_cnt i64) (total_l i64) (d1_dim i64) (d2_dim i64))
+         (:block (256 1 1) :smem ((sa f32 528) (sb f32 528)))
+         (if (and (> b_cnt 0) (<= b_cnt 2147483647)
+                  (>= total_l 0) (<= total_l 2147483647)
+                  (> d1_dim 0) (<= d1_dim 2147483647)
+                  (> d2_dim 0) (<= d2_dim 2147483647) ,even-ok
+                  (<= (* d1_dim d2_dim) 2147483647)
+                  (>= (len offsets) (+ b_cnt 1))
+                  (>= (len a) (* total_l d1_dim))
+                  (>= (len b_in) (* total_l d2_dim))
+                  (>= (len out) (* b_cnt (* d1_dim d2_dim))))
+           (let* ((tid32 i32 (cast i32 (tid-x)))
+                  (ty i32 (shr tid32 4))
+                  (tx i32 (bit-and tid32 15))
+                  (bstep i64 (cast i64 (gdim-z)))
+                  (d1_0 i64 (* (cast i64 (bid-y)) 32))
+                  (d2_0 i64 (* (cast i64 (bid-x)) 32))
+                  (tk0 i32 (shr tid32 5))
+                  (tk1 i32 (+ tk0 8))
+                  (col i32 (bit-and tid32 31))
+                  (r0 i64 (+ d1_0 (cast i64 ty)))
+                  (r1 i64 (+ d1_0 (cast i64 (+ ty 16))))
+                  (c0 i64 (+ d2_0 (cast i64 (* tx 2))))
+                  (c1 i64 (+ c0 1))
+                  (b i64 (cast i64 (bid-z))))
+             (while (< b b_cnt)
+               (let* ((raw_s i64 (cast i64 (at offsets b)))
+                      (raw_e i64 (cast i64 (at offsets (+ b 1))))
+                      (seq_start i64 (if (< raw_s 0) 0 (if (> raw_s total_l) total_l raw_s)))
+                      (seq_end i64 (if (< raw_e seq_start) seq_start (if (> raw_e total_l) total_l raw_e)))
+                      (out_b i64 (* (* b d1_dim) d2_dim))
+                      (acc00 f32 0.0) (acc01 f32 0.0) (acc10 f32 0.0) (acc11 f32 0.0)
+                      (t0 i64 seq_start))
+                 (while (< t0 seq_end)
+                   (let ((gt0 i64 (+ t0 (cast i64 tk0)))
+                         (gt1 i64 (+ t0 (cast i64 tk1)))
+                         (ga i64 (+ d1_0 (cast i64 col)))
+                         (gb i64 (+ d2_0 (cast i64 col))))
+                     (shared-put! sa (+ (* tk0 33) col)
+                                  (if (and (< gt0 seq_end) (< ga d1_dim)) ,(load-f32 d 'a '(+ (* gt0 d1_dim) ga)) 0.0))
+                     (shared-put! sa (+ (* tk1 33) col)
+                                  (if (and (< gt1 seq_end) (< ga d1_dim)) ,(load-f32 d 'a '(+ (* gt1 d1_dim) ga)) 0.0))
+                     (shared-put! sb (+ (* tk0 33) col)
+                                  (if (and (< gt0 seq_end) (< gb d2_dim)) ,(load-f32 d 'b_in '(+ (* gt0 d2_dim) gb)) 0.0))
+                     (shared-put! sb (+ (* tk1 33) col)
+                                  (if (and (< gt1 seq_end) (< gb d2_dim)) ,(load-f32 d 'b_in '(+ (* gt1 d2_dim) gb)) 0.0)))
+                   (sync-threads)
+                   (let ((kk i32 0))
+                     (while (< kk 16)
+                       (let ((a0 f32 (shared-at sa (+ (* kk 33) ty)))
+                             (a1 f32 (shared-at sa (+ (* kk 33) (+ ty 16))))
+                             (b0 f32 (shared-at sb (+ (* kk 33) (* tx 2))))
+                             (b1 f32 (shared-at sb (+ (+ (* kk 33) (* tx 2)) 1))))
+                         (set! acc00 (fma a0 b0 acc00))
+                         (set! acc01 (fma a0 b1 acc01))
+                         (set! acc10 (fma a1 b0 acc10))
+                         (set! acc11 (fma a1 b1 acc11)))
+                       (set! kk (+ kk 1))))
+                   (sync-threads)
+                   (set! t0 (+ t0 16)))
+                 ,(jj-store-stmt d))
+               (set! b (+ b bstep))))
+           (progn)))))
+
+  ;; Race-free odd-D2 16-bit (bf16/f16) jagged_jagged_bmm_reduce_sum kernel (16 flat (b,d1) rows/CTA).
+  ;; Handles arbitrary odd B, D1, D2 with empty sequences -> exact 0.0 and zero canary-sentinel clobber.
+  (def jagged-jagged-bmm-odd-ast ((dt sym) (off-ty sym)) -> any
+    (let* ((d (assert-dt! dt "jagged-jagged-bmm-odd-ast"))
+           (_h (if (eq d 'f32) (error "jagged-jagged-bmm-odd-ast: only for bf16 or f16") d))
+           (ot (assert-off-ty! off-ty "jagged-jagged-bmm-odd-ast"))
+           (kname (sym (cat "alien_jagged_jagged_bmm_odd_" (str d) "_" (str ot)))))
+      `(def-kernel ,kname
+         ((a (slice u32 global)) (b_in (slice u32 global))
+          (offsets (slice ,ot global)) (out (slice u32 global mut))
+          (b_cnt i64) (total_l i64) (d1_dim i64) (d2_dim i64))
+         (:block (128 1 1)
+          :smem ((sout u32 512) (end_even u32 8) (first_odd u32 8) (carry_odd u32 8)))
+         (if (and (> b_cnt 0) (<= b_cnt 2147483647)
+                  (>= total_l 0) (<= total_l 2147483647)
+                  (> d1_dim 0) (<= d1_dim 2147483647)
+                  (> d2_dim 0) (<= d2_dim 2147483647)
+                  (<= (* d1_dim d2_dim) 2147483647)
+                  (>= (len offsets) (+ b_cnt 1))
+                  (>= (len a) (* total_l d1_dim))
+                  (>= (len b_in) (* total_l d2_dim))
+                  (>= (len out) (* b_cnt (* d1_dim d2_dim))))
+           (let* ((tid32 i32 (cast i32 (tid-x)))
+                  (total_rows i64 (* b_cnt d1_dim))
+                  (rbase i64 (* (cast i64 (bid-x)) 16))
+                  (r i32 (shr tid32 3))
+                  (q i32 (bit-and tid32 7))
+                  (n0 i64 0))
+             (while (< n0 d2_dim)
+               (let ((fr i64 (+ rbase (cast i64 r))))
+                 (if (< fr total_rows)
+                   (let* ((b i64 (/ fr d1_dim))
+                          (d1 i64 (- fr (* b d1_dim)))
+                          (raw_s i64 (cast i64 (at offsets b)))
+                          (raw_e i64 (cast i64 (at offsets (+ b 1))))
+                          (seq_start i64 (if (< raw_s 0) 0 (if (> raw_s total_l) total_l raw_s)))
+                          (seq_end i64 (if (< raw_e seq_start) seq_start (if (> raw_e total_l) total_l raw_e)))
+                          (s i32 0))
+                     (while (< s 4)
+                       (let* ((cloc i32 (+ q (* s 8)))
+                              (d2 i64 (+ n0 (cast i64 cloc))))
+                         (if (< d2 d2_dim)
+                           (let ((acc f32 0.0) (tt i64 seq_start))
+                             (while (< tt seq_end)
+                               (set! acc (fma ,(load-f32 d 'a '(+ (* tt d1_dim) d1))
+                                              ,(load-f32 d 'b_in '(+ (* tt d2_dim) d2))
+                                              acc))
+                               (set! tt (+ tt 1)))
+                             (shared-put! sout (+ (* r 32) cloc) ,(narrow-half d 'acc)))))
+                       (set! s (+ s 1))))))
+               (sync-threads)
+               ,@(odd-tile-flush-stmts 'rbase 'total_rows 'd2_dim)
+               (sync-threads)
+               (set! n0 (+ n0 32)))
+             ,(odd-boundary-stmt 'rbase 'total_rows 'd2_dim))
+           (progn)))))
+
+  ;; Selects the optimal jagged_jagged_bmm_reduce_sum kernel for (dt, off-ty, d2-dim).
+  (def jagged-jagged-bmm-ast-for ((dt sym) (off-ty sym) (d2-dim i64)) -> any
+    (if (jagged-bmm-odd-half-p dt d2-dim)
+      (jagged-jagged-bmm-odd-ast dt off-ty)
+      (jagged-jagged-bmm-ast dt off-ty)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch grid helpers and pure FP64 references
+  ;; ---------------------------------------------------------------------------
+
+  ;; Grid dimensions (gx gy gz) for jagged-dense-bmm-ast-for (clamps gy <= 65535 for batch grid-stride).
+  (def jagged-dense-bmm-grid ((dt sym) (b-cnt i64) (total-l i64) (n-dim i64)) -> (list i64)
+    (if (jagged-bmm-odd-half-p dt n-dim)
+      (let ((gx (fx/ (fx+ total-l 15) 16)))
+        (list (if (fx< gx 1) 1 gx) 1 1))
+      (let ((gx (fx/ (fx+ n-dim 31) 32))
+            (gy (if (fx> b-cnt 65535) 65535 b-cnt)))
+        (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1))))
+
+  ;; Grid dimensions (gx gy gz) for jagged-jagged-bmm-ast-for (clamps gz <= 65535 for batch grid-stride).
+  (def jagged-jagged-bmm-grid ((dt sym) (b-cnt i64) (d1-dim i64) (d2-dim i64)) -> (list i64)
+    (if (jagged-bmm-odd-half-p dt d2-dim)
+      (let ((gx (fx/ (fx+ (fx* b-cnt d1-dim) 15) 16)))
+        (list (if (fx< gx 1) 1 gx) 1 1))
+      (let ((gx (fx/ (fx+ d2-dim 31) 32))
+            (gy (fx/ (fx+ d1-dim 31) 32))
+            (gz (if (fx> b-cnt 65535) 65535 b-cnt)))
+        (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) (if (fx< gz 1) 1 gz)))))
+
+  ;; Inner FP64 dot product for jagged-dense-bmm-ref at (t, b, n).
+  (def- jd-dot ((jagged f32-vec) (dense f32-vec) (jb i64) (db i64) (k-dim i64) (n-dim i64) (n i64)
+                (k i64) (acc f64)) -> f64
+    (if (fx>= k k-dim)
+      acc
+      (jd-dot jagged dense jb db k-dim n-dim n (fx+ k 1)
+              (f64+ acc (f64* (f64 (at jagged (fx+ jb k)))
+                              (f64 (at dense (fx+ db (fx+ (fx* k n-dim) n)))))))))
+
+  ;; Fills all columns n = 0..n-dim-1 for token row tt in sequence b.
+  (def- jd-row! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (b i64) (tt i64)
+                 (k-dim i64) (n-dim i64) (n i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= n n-dim)
+      out
+      (let* ((base (if has-bias (f64 (at bias (fx+ (fx* b n-dim) n))) 0.0))
+             (val (jd-dot jagged dense (fx* tt k-dim) (fx* (fx* b k-dim) n-dim) k-dim n-dim n 0 base))
+             ((o1 !f32-vec) (put out (fx+ (fx* tt n-dim) n) val)))
+        (jd-row! jagged dense bias has-bias b tt k-dim n-dim (fx+ n 1) o1))))
+
+  ;; Fills tokens [tt, seq-end) of sequence b.
+  (def- jd-seq! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (b i64)
+                 (tt i64) (seq-end i64) (k-dim i64) (n-dim i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= tt seq-end)
+      out
+      (let (((o1 !f32-vec) (jd-row! jagged dense bias has-bias b tt k-dim n-dim 0 out)))
+        (jd-seq! jagged dense bias has-bias b (fx+ tt 1) seq-end k-dim n-dim o1))))
+
+  ;; Iterates batches b = 0..b-cnt-1 for jagged-dense-bmm-ref.
+  (def- jd-batches! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (offsets i64-vec)
+                     (b i64) (b-cnt i64) (k-dim i64) (n-dim i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= b b-cnt)
+      out
+      (let (((o1 !f32-vec) (jd-seq! jagged dense bias has-bias b (at offsets b) (at offsets (fx+ b 1)) k-dim n-dim out)))
+        (jd-batches! jagged dense bias has-bias offsets (fx+ b 1) b-cnt k-dim n-dim o1))))
+
+  ;; Pure FP64 reference for jagged_dense_bmm_broadcast_add -> f32-vec [total_L * N].
+  (def jagged-dense-bmm-ref ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool)
+                             (offsets i64-vec) (k-dim i64) (n-dim i64)) -> f32-vec
+    (let* ((b-cnt (fx- (len offsets) 1))
+           (total-l (at offsets b-cnt)))
+      (jd-batches! jagged dense bias has-bias offsets 0 b-cnt k-dim n-dim (f32-vec-make (fx* total-l n-dim) 0.0))))
+
+  ;; Inner FP64 reduction over t in [tt, seq-end) for jagged-jagged-bmm-ref at (b, d1, d2).
+  (def- jj-dot ((a f32-vec) (b-in f32-vec) (tt i64) (seq-end i64) (d1-dim i64) (d2-dim i64)
+                (d1 i64) (d2 i64) (acc f64)) -> f64
+    (if (fx>= tt seq-end)
+      acc
+      (jj-dot a b-in (fx+ tt 1) seq-end d1-dim d2-dim d1 d2
+              (f64+ acc (f64* (f64 (at a (fx+ (fx* tt d1-dim) d1)))
+                              (f64 (at b-in (fx+ (fx* tt d2-dim) d2))))))))
+
+  ;; Fills Out[b, d1, d2] for one batch b.
+  (def- jj-batch! ((a f32-vec) (b-in f32-vec) (s0 i64) (s1 i64) (out-b i64)
+                   (d1-dim i64) (d2-dim i64) (d1 i64) (d2 i64) (out !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= d1 d1-dim) out)
+      ((fx>= d2 d2-dim) (jj-batch! a b-in s0 s1 out-b d1-dim d2-dim (fx+ d1 1) 0 out))
+      (t (let* ((val (jj-dot a b-in s0 s1 d1-dim d2-dim d1 d2 0.0))
+                ((o1 !f32-vec) (put out (fx+ out-b (fx+ (fx* d1 d2-dim) d2)) val)))
+           (jj-batch! a b-in s0 s1 out-b d1-dim d2-dim d1 (fx+ d2 1) o1)))))
+
+  ;; Iterates batches b = 0..b-cnt-1 for jagged-jagged-bmm-ref.
+  (def- jj-batches! ((a f32-vec) (b-in f32-vec) (offsets i64-vec) (b i64) (b-cnt i64)
+                     (d1-dim i64) (d2-dim i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= b b-cnt)
+      out
+      (let (((o1 !f32-vec) (jj-batch! a b-in (at offsets b) (at offsets (fx+ b 1))
+                                      (fx* (fx* b d1-dim) d2-dim) d1-dim d2-dim 0 0 out)))
+        (jj-batches! a b-in offsets (fx+ b 1) b-cnt d1-dim d2-dim o1))))
+
+  ;; Pure FP64 reference for jagged_jagged_bmm_reduce_sum -> f32-vec [B * D1 * D2].
+  (def jagged-jagged-bmm-ref ((a f32-vec) (b-in f32-vec) (offsets i64-vec) (d1-dim i64) (d2-dim i64)) -> f32-vec
+    (let ((b-cnt (fx- (len offsets) 1)))
+      (jj-batches! a b-in offsets 0 b-cnt d1-dim d2-dim (f32-vec-make (fx* (fx* b-cnt d1-dim) d2-dim) 0.0)))))

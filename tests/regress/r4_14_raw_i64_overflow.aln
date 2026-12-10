@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+(struct Point (x i64) (y i64))
+;; Keep the raw field conversions on their dynamic paths.
+(def- identity (x) x)
+
+;; Check the caught error against the raw signed-range diagnostic.
+(def- overflow-message-p (thunk) !try
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err)
+         (fx>= (string-find (at r 1) "i64 overflow: value is outside the 64-bit raw i64 range" 0) 0))))
+
+;; Exercise the regression through the normal executable entry point.
+(def main () !try
+  (let ((p (make-Point (identity -9223372036854775808) (identity 9223372036854775807))))
+    (list (Point-x p) (Point-y p)
+          (Point-x (Point-with-x p (identity 9223372036854775807)))
+          (overflow-message-p (lambda () (make-Point (identity 9223372036854775808) 0)))
+          (overflow-message-p (lambda () (make-Point (identity -9223372036854775809) 0)))
+          (overflow-message-p (lambda () (make-Point (identity 1000000000000000000000000) 0)))
+          (overflow-message-p (lambda () (Point-with-y p (identity 9223372036854775808))))
+          (overflow-message-p (lambda () (Point-with-x p (identity -9223372036854775809)))))))

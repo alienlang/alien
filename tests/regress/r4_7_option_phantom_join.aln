@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+(data (Option a) (None) (Some (val a)))
+;; Join values from distinct possible branches.
+(def pick (flag) (if flag (None) (Some 17)))
+;; Use the payload as a string when the dynamic arm produces it.
+(def needs-string ((opt (Option str))) (match opt ((Some s) (string-length s)) (None 0)))
+;; Exercise the regression through the normal executable entry point.
+(def main () (needs-string (pick nil)))

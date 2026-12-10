@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p2_rt_shake_test.aln -- Regression gate for P2 native runtime code/data shaking:
+;;; 1. C1: x86-64 `--acr` (-O1, -O2, -g) with BigInt literal + `xa-cli-main` resolves `rt_cstr_to_num` and executes.
+;;; 2. M1: lone-`f64` binary `(def main () (* 1.5 2.0))` and `r16_crossmod_f64_cc.aln` do NOT drag in HAMT/map
+;;;    (`rt_b_map_from_pairs`) or static quote prefault (`rt_w2s_qs_prefault`/`rt_w2s_qs_pf_kick`) routines and stay
+;;;    well within size budgets at both `-O1` and `-O2`.
+;;; 3. L2: zero-stub aliases (`rt_sb_unlock_locks_nopar`, `rt_cli_no_comp_daemon`, `rt_apply_list_plain`) grounded by
+;;;    `alien-ir-verify --image`, `rt_cli_cstr_in_words` CLI flag parsing (value/bool/error flags), and compile-time
+;;;    plus runtime `--gc-size 65536` on both x86-64 and AArch64.
+;;; Usage: [COMPILER=...] [ALIEN=...] [IRV=...] ./tests/compiler/p2_rt_shake_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return non-empty environment variable value or `fallback`.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print one `[PASS]`/`[FAIL]` diagnostic line and return 0 on pass or 1 on failure.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+  (if ok 0 1))
+
+;; Return byte length of file at `path`, or -1 if unreadable.
+(def- file-size ((path str)) -> i64 !fs-ro
+  (len (read-file path)))
+
+;; Fixture 1 (C1): ACR program with `xa-cli-main` and a BigInt literal (> 61-bit fixnum).
+(def- fixture-c1-acr-bigint () -> str
+  (cat "(def w () (!actors) 1)\n"
+       "(def xa-cli-main () -> i64 (!io !actors)\n"
+       "  (progn (spawn w (list)) (print 1180591620717411303424) 0))\n"))
+
+;; Fixture 2 (M1): lone `f64` arithmetic program that must not pull HAMT/map or quote-prefault routines.
+(def- fixture-m1-f64 () -> str
+  "(def main () (* 1.5 2.0))\n")
+
+;; Fixture 3 (L2): simple exported `main` exercising zero-stub aliases, CLI flag tables, and `--gc-size`.
+(def- fixture-l2-cli () -> str
+  "(def main (x) (+ x 1))\n")
+
+;; Fixture 4 (L2): `xa-cli-main` binary exercising label-driven `.data` shaking + `--gc-size` anchor preservation.
+(def- fixture-l2-climain () -> str
+  "(def xa-cli-main () -> i64 (!io) (progn (print \"ok-climain\") 0))\n")
+
+;; Check 1 (C1): compile and execute the BigInt + `xa-cli-main` ACR fixture under `-O1`, `-O2`, and `-g`.
+(def- check-c1-one ((alien str) (src str) (bin str) (flag str)) -> i64 (!io !exec)
+  (let* ((br (sh/exec-cmd (list alien "--acr" flag "--file" src "--bin" bin) ""))
+         (f0 (ck (fx= (at br 0) 0) (cat "C1 --acr " flag " compile (BigInt + xa-cli-main)") (cat (at br 1) (at br 2)))))
+    (if (fx> f0 0)
+      f0
+      (let ((rr (sh/exec-cmd (list bin) "")))
+        (ck (and (fx= (at rr 0) 0) (s/contains (at rr 1) "1180591620717411303424"))
+            (cat "C1 --acr " flag " run prints exact BigInt")
+            (cat (at rr 1) (at rr 2)))))))
+
+;; Run all C1 regression checks (`-O1`, `-O2`, `-g`).
+(def- check-c1 ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let ((src (cat wd "/c1_acr_big.aln")))
+    (write-file src (fixture-c1-acr-bigint))
+    (+ (check-c1-one alien src (cat wd "/c1_o1") "-O1")
+       (check-c1-one alien src (cat wd "/c1_o2") "-O2")
+       (check-c1-one alien src (cat wd "/c1_g") "-g"))))
+
+;; Check 2 (M1): verify lone-`f64` binary stays compact, runs cleanly, and omits HAMT/quote-prefault routines.
+(def- check-m1-f64 ((alien str) (comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/m1_f64.aln"))
+         (b1 (cat wd "/m1_o1")) (b2 (cat wd "/m1_o2"))
+         (e1 (cat wd "/m1_img_o1.elf")) (d1 (cat wd "/m1_img_o1.dump"))
+         (e2 (cat wd "/m1_img_o2.elf")) (d2 (cat wd "/m1_img_o2.dump"))
+         (_w (write-file src (fixture-m1-f64)))
+         (c1 (sh/exec-cmd (list alien "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--file" src "--bin" b2) ""))
+         (fc (+ (ck (fx= (at c1 0) 0) "M1 lone-f64 -O1 build" (cat (at c1 1) (at c1 2)))
+                (ck (fx= (at c2 0) 0) "M1 lone-f64 -O2 build" (cat (at c2 1) (at c2 2))))))
+    (if (fx> fc 0)
+      fc
+      (let* ((r1 (sh/exec-cmd (list b1 "--call" "main") ""))
+             (r2 (sh/exec-cmd (list b2 "--call" "main") ""))
+             (s1 (file-size b1)) (s2 (file-size b2))
+             (m1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e1 "--arg" d1 "--args" "(nil)") ""))
+             (m2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e2 "--arg" d2 "--args" "(t)") ""))
+             (txt1 (if (fx= (at m1 0) 0) (read-file d1) ""))
+             (txt2 (if (fx= (at m2 0) 0) (read-file d2) ""))
+             (v1 (sh/exec-cmd (list irv "--air-file" d1 "--image" e1) ""))
+             (v2 (sh/exec-cmd (list irv "--air-file" d2 "--image" e2) ""))
+             (r16-1 (cat wd "/r16_o1")) (r16-2 (cat wd "/r16_o2"))
+             (rc1 (sh/exec-cmd (list alien "-O1" "--file" "tests/regress/r16_crossmod_f64_cc.aln" "--bin" r16-1) ""))
+             (rc2 (sh/exec-cmd (list alien "-O2" "--file" "tests/regress/r16_crossmod_f64_cc.aln" "--bin" r16-2) ""))
+             (rs1 (if (fx= (at rc1 0) 0) (file-size r16-1) 999999))
+             (rs2 (if (fx= (at rc2 0) 0) (file-size r16-2) 999999)))
+        (+ (ck (and (fx= (at r1 0) 0) (s/contains (at r1 1) "3.0")) "M1 lone-f64 -O1 runs -> 3.0" (cat (at r1 1) (at r1 2)))
+           (ck (and (fx= (at r2 0) 0) (s/contains (at r2 1) "3.0")) "M1 lone-f64 -O2 runs -> 3.0" (cat (at r2 1) (at r2 2)))
+           (ck (and (fx< s1 185000) (fx< s2 185000)) "M1 lone-f64 -O1/-O2 size < 185 KB" (str (list s1 s2)))
+           (ck (and (fx= (at m1 0) 0) (not (s/contains txt1 "(rt \"rt_b_map_from_pairs\""))
+                    (not (s/contains txt1 "(rt \"rt_w2s_qs_prefault\""))
+                    (not (s/contains txt1 "(rt \"rt_w2s_qs_pf_kick\"")))
+               "M1 lone-f64 -O1 omits HAMT and qs_prefault routines" (cat (at m1 1) (at m1 2)))
+           (ck (and (fx= (at m2 0) 0) (not (s/contains txt2 "(rt \"rt_b_map_from_pairs\""))
+                    (not (s/contains txt2 "(rt \"rt_w2s_qs_prefault\""))
+                    (not (s/contains txt2 "(rt \"rt_w2s_qs_pf_kick\"")))
+               "M1 lone-f64 -O2 omits HAMT and qs_prefault routines" (cat (at m2 1) (at m2 2)))
+           (ck (fx= (at v1 0) 0) "M1 lone-f64 -O1 passes alien-ir-verify --image" (cat (at v1 1) (at v1 2)))
+           (ck (fx= (at v2 0) 0) "M1 lone-f64 -O2 passes alien-ir-verify --image" (cat (at v2 1) (at v2 2)))
+           (ck (and (fx= (at rc1 0) 0) (fx< rs1 242752)) "M1 r16_crossmod_f64_cc -O1 smaller than base (242752 B)" (str rs1))
+           (ck (and (fx= (at rc2 0) 0) (fx< rs2 255392)) "M1 r16_crossmod_f64_cc -O2 smaller than base (255392 B)" (str rs2)))))))
+
+;; Run CLI flag parsing assertions against compiled executable `cmd-pfx` (direct on x86-64 or via qemu-aarch64).
+(def- check-cli-flags ((cmd-pfx list) (tag str)) -> i64 (!io !exec)
+  (let* ((r-ok (sh/exec-cmd (append cmd-pfx (list "--call" "main" "--int-arg" "41")) ""))
+         (r-gc (sh/exec-cmd (append cmd-pfx (list "--gc-stats" "--call" "main" "--int-arg" "41")) ""))
+         (r-raw (sh/exec-cmd (append cmd-pfx (list "--raw" "--call" "main" "--int-arg" "41")) ""))
+         (r-sz (sh/exec-cmd (append cmd-pfx (list "--gc-size" "65536" "--call" "main" "--int-arg" "41")) ""))
+         (r-bad (sh/exec-cmd (append cmd-pfx (list "--unknown-bogus-flag")) ""))
+         (r-miss (sh/exec-cmd (append cmd-pfx (list "--call")) "")))
+    (+ (ck (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "42"))
+           (cat tag " --call + --int-arg (value flags)") (cat (at r-ok 1) (at r-ok 2)))
+       (ck (and (fx= (at r-gc 0) 0) (s/contains (at r-gc 1) "42") (s/contains (cat (at r-gc 1) (at r-gc 2)) "GC_COLLECTIONS="))
+           (cat tag " --gc-stats (bool flag)") (cat (at r-gc 1) (at r-gc 2)))
+       (ck (and (fx= (at r-raw 0) 0) (s/contains (at r-raw 1) "42"))
+           (cat tag " --raw (bool flag)") (cat (at r-raw 1) (at r-raw 2)))
+       (ck (and (fx= (at r-sz 0) 0) (s/contains (at r-sz 1) "42"))
+           (cat tag " runtime --gc-size 65536") (cat (at r-sz 1) (at r-sz 2)))
+       (ck (fx= (at r-bad 0) 2) (cat tag " unknown flag exits 2") (str (at r-bad 0)))
+       (ck (fx= (at r-miss 0) 2) (cat tag " missing value flag exits 2") (str (at r-miss 0))))))
+
+;; Check 3 (L2): zero-stub aliases + --image grounding + CLI flags + compile-time `--gc-size 65536` on x86-64 & AArch64.
+(def- check-l2 ((alien str) (comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((cli-src (cat wd "/l2_cli.aln"))
+         (cm-src (cat wd "/l2_climain.aln"))
+         (_w1 (write-file cli-src (fixture-l2-cli)))
+         (_w2 (write-file cm-src (fixture-l2-climain)))
+         (e1 (cat wd "/l2_o1.elf")) (d1 (cat wd "/l2_o1.dump"))
+         (e2 (cat wd "/l2_o2.elf")) (d2 (cat wd "/l2_o2.dump"))
+         (m1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" cli-src "--arg" e1 "--arg" d1 "--args" "(nil)") ""))
+         (m2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" cli-src "--arg" e2 "--arg" d2 "--args" "(t)") ""))
+         (t1 (if (fx= (at m1 0) 0) (read-file d1) ""))
+         (t2 (if (fx= (at m2 0) 0) (read-file d2) ""))
+         (v1 (sh/exec-cmd (list irv "--air-file" d1 "--image" e1) ""))
+         (v2 (sh/exec-cmd (list irv "--air-file" d2 "--image" e2) ""))
+         (x64-o1 (cat wd "/l2_x64_o1")) (x64-o2 (cat wd "/l2_x64_o2")) (x64-cm (cat wd "/l2_x64_cm"))
+         (a64-cli (cat wd "/l2_a64_cli")) (a64-cm (cat wd "/l2_a64_cm"))
+         (bx1 (sh/exec-cmd (list alien "-O1" "--gc-size" "65536" "--file" cli-src "--bin" x64-o1) ""))
+         (bx2 (sh/exec-cmd (list alien "-O2" "--gc-size" "65536" "--file" cli-src "--bin" x64-o2) ""))
+         (bxm (sh/exec-cmd (list alien "-O1" "--gc-size" "65536" "--file" cm-src "--bin" x64-cm) ""))
+         (ba1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--gc-size" "65536" "--file" cli-src "--bin" a64-cli) ""))
+         (bam (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--gc-size" "65536" "--file" cm-src "--bin" a64-cm) ""))
+         (rxm (if (fx= (at bxm 0) 0) (sh/exec-cmd (list x64-cm) "") (vec 1 "" "build failed")))
+         (qemu (sh/which "qemu-aarch64"))
+         (f-base
+           (+ (ck (and (fx= (at m1 0) 0)
+                       (or (s/contains t1 "(rt \"rt_sb_unlock_locks_nopar\"") (s/contains t1 "(rt \"rt_fatal_str_plain\""))
+                       (s/contains t1 "(rt \"rt_cli_no_comp_daemon\"") (s/contains t1 "(rt \"rt_apply_list_plain\"")
+                       (not (s/contains t1 "(rt \"rt_sb_unlock_locks\" "))
+                       (not (s/contains t1 "(rt \"rt_cli_run_comp_daemon\" "))
+                       (not (s/contains t1 "(rt \"rt_apply_list\" ")))
+                  "L2 x86-64 -O1 retains zero-stub alias targets only" (cat (at m1 1) (at m1 2)))
+              (ck (and (fx= (at m2 0) 0)
+                       (or (s/contains t2 "(rt \"rt_sb_unlock_locks_nopar\"") (s/contains t2 "(rt \"rt_fatal_str_plain\""))
+                       (s/contains t2 "(rt \"rt_cli_no_comp_daemon\"") (s/contains t2 "(rt \"rt_apply_list_plain\""))
+                  "L2 x86-64 -O2 retains zero-stub alias targets" (cat (at m2 1) (at m2 2)))
+              (ck (fx= (at v1 0) 0) "L2 x86-64 -O1 zero-stub + shaken .data passes --image" (cat (at v1 1) (at v1 2)))
+              (ck (fx= (at v2 0) 0) "L2 x86-64 -O2 zero-stub + shaken .data passes --image" (cat (at v2 1) (at v2 2)))
+              (ck (fx= (at bx1 0) 0) "L2 x86-64 -O1 --gc-size 65536 patch succeeds" (cat (at bx1 1) (at bx1 2)))
+              (ck (fx= (at bx2 0) 0) "L2 x86-64 -O2 --gc-size 65536 patch succeeds" (cat (at bx2 1) (at bx2 2)))
+              (ck (and (fx= (at bxm 0) 0) (fx= (at rxm 0) 0) (s/contains (at rxm 1) "ok-climain"))
+                  "L2 x86-64 xa-cli-main --gc-size 65536 patch + run" (cat (at bxm 2) (at rxm 1) (at rxm 2)))
+              (ck (fx= (at ba1 0) 0) "L2 AArch64 main --gc-size 65536 patch succeeds" (cat (at ba1 1) (at ba1 2)))
+              (ck (fx= (at bam 0) 0) "L2 AArch64 xa-cli-main --gc-size 65536 patch succeeds" (cat (at bam 1) (at bam 2)))
+              (if (fx= (at bx1 0) 0) (check-cli-flags (list x64-o1) "L2 x86-64 -O1") 0)
+              (if (fx= (at bx2 0) 0) (check-cli-flags (list x64-o2) "L2 x86-64 -O2") 0))))
+    (cond
+      ((and (stringp qemu) (fx> (len qemu) 0) (fx= (at ba1 0) 0) (fx= (at bam 0) 0))
+       (let ((ram (sh/exec-cmd (list qemu a64-cm) "")))
+         (+ f-base
+            (check-cli-flags (list qemu a64-cli) "L2 AArch64")
+            (ck (and (fx= (at ram 0) 0) (s/contains (at ram 1) "ok-climain"))
+                "L2 AArch64 xa-cli-main --gc-size 65536 runs under qemu" (cat (at ram 1) (at ram 2))))))
+      ((or (not (stringp qemu)) (fx= (len qemu) 0))
+       (print "[SKIP] L2 AArch64 CLI-flag and xa-cli-main runs: qemu-aarch64 not found")
+       f-base)
+      (t f-base))))
+
+
+;; Repeat `" 0"` `n` times onto seed string `acc` (with seed `"0"` and `n = 2048` this produces 2049 elements).
+(def- mk-zeros ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-zeros (fx- n 1) (cat acc " 0"))))
+
+;; Verify AArch64 (-O1, -O2, -g) and x86-64 compile and run dotted 2049-element vector tails and `'#(__xa_vec_lit 1 2)`.
+(def- check-a64-dotted-wide-vec ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (cat wd "/dotted_wide_vec.aln"))
+         (bin-o2 (cat wd "/dotted_wide_vec_a64_o2"))
+         (bin-o1 (cat wd "/dotted_wide_vec_a64_o1"))
+         (bin-x64 (cat wd "/dotted_wide_vec_x64_o2"))
+         (src (cat "(def main () -> i64 (!io) (let ((v (quote #(__xa_vec_lit 1 2)))) "
+                   "(print (str (+ (len (cdr (quote (1 . #("
+                   (mk-zeros 2048 "0")
+                   "))))) (len v)))) 0))\n"))
+         (_w (write-file src-p src))
+         (bo2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src-p "--bin" bin-o2) ""))
+         (bo1 (sh/exec-cmd (list alien "-O1" "-g" "--target" "aarch64-linux" "--file" src-p "--bin" bin-o1) ""))
+         (bx (sh/exec-cmd (list alien "-O2" "--file" src-p "--bin" bin-x64) ""))
+         (rx (if (fx= (at bx 0) 0) (sh/exec-cmd (list bin-x64 "--call" "main") "") (vec 1 "" "")))
+         (f0 (+ (ck (fx= (at bo2 0) 0) "M1-R2 AArch64 -O2 dotted 2049-vec + __xa_vec_lit elem compiles" (cat (at bo2 1) (at bo2 2)))
+                (ck (fx= (at bo1 0) 0) "M1-R2 AArch64 -O1 -g dotted 2049-vec compiles" (cat (at bo1 1) (at bo1 2)))
+                (ck (fx= (at bx 0) 0) "M1-R2 x86-64 -O2 dotted 2049-vec compiles" (cat (at bx 1) (at bx 2)))
+                (ck (and (fx= (at rx 0) 0) (s/contains (at rx 1) "2052"))
+                    "M1-R2 x86-64 -O2 dotted 2049-vec + __xa_vec_lit prints 2052" (cat (at rx 1) (at rx 2)))))
+         (qemu (let ((w (sh/exec-cmd (list "which" "qemu-aarch64") "")))
+                 (if (fx= (at w 0) 0) (s/trim (at w 1)) ""))))
+    (cond
+      ((and (fx= (at bo2 0) 0) (fx= (at bo1 0) 0) (stringp qemu) (fx> (len qemu) 0))
+       (let ((r2 (sh/exec-cmd (list qemu bin-o2 "--call" "main") ""))
+             (r1 (sh/exec-cmd (list qemu bin-o1 "--call" "main") "")))
+         (+ f0
+            (ck (and (fx= (at r2 0) 0) (s/contains (at r2 1) "2052"))
+                "M1-R2 AArch64 -O2 dotted 2049-vec prints 2052 under qemu" (cat (at r2 1) (at r2 2)))
+            (ck (and (fx= (at r1 0) 0) (s/contains (at r1 1) "2052"))
+                "M1-R2 AArch64 -O1 -g dotted 2049-vec prints 2052 under qemu" (cat (at r1 1) (at r1 2))))))
+      ((or (not (stringp qemu)) (fx= (len qemu) 0))
+       (print "[SKIP] M1-R2 AArch64 dotted 2049-vec runs: qemu-aarch64 not found")
+       f0)
+      (t f0))))
+
+;; Entrypoint: run C1, M1, and L2 regression checks in a fresh temporary workspace.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((argv (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (comp (env-or "COMPILER" "./build/alien-compiler"))
+         (irv (env-or "IRV" "./build/alien-ir-verify"))
+         (custom (and (pairp argv) (stringp (car argv)) (fx> (len (car argv)) 0)))
+         (wd (if custom (car argv) (sh/mktemp-dir "p2-rt-shake")))
+         (_mk (sh/mkdir-p wd))
+         (fails (+ (check-c1 alien wd) (check-m1-f64 alien comp irv wd) (check-l2 alien comp irv wd) (check-a64-dotted-wide-vec alien wd))))
+    (if custom nil (sh/rm-rf wd))
+    (print (if (fx= fails 0) "p2_rt_shake_test: PASS" (cat "p2_rt_shake_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))

@@ -1,0 +1,619 @@
+;;; Hostile image input regression and deterministic mutation suite. No catch masks an unexpected raise.
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import gif :as gif)
+(import gif_lzw :as lzw)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
+(import webp_lossless :as webp)
+(import bmp :as bmp)
+(import bmp_rle :as rle)
+(import crypto :as crypto)
+
+;; Small limits make successful mutations cheap as well as checking early limits enforcement.
+(def- limits () -> c/CodecLimits
+  (c/codec-limits 64 64 4096 16384 65536 12 2048))
+
+;; Constructs test fixtures or reports a failure rather than fuzzing an accidental error message.
+(def- (ok a) ((result (res/Result a str))) -> a
+  (match result ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Detects a graceful value-level rejection.
+(def- (err? a) ((result (res/Result a str))) -> bool
+  (match result ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Composes a small RIFF container with a checked VP8L header but intentionally hostile payload.
+(def- vp8l ((header i64) (payload str)) -> str
+  (let* ((n (fx+ (len payload) 5)) (pad (fxand n 1)))
+    (cat "RIFF" (bytes-u32 (fx+ (fx+ n pad) 12)) "WEBPVP8L" (bytes-u32 n)
+         (bytes-byte 47) (bytes-u32 header) payload (if (fx= pad 0) "" (bytes-byte 0)))))
+
+;; Repeats a string without deep recursion, including the 10,000-sub-block GIF extension case.
+(def- repeat ((s str) (n i64)) -> str
+  (cond ((fx= n 0) "")
+        ((fx= n 1) s)
+        (t (let ((half (repeat s (fxshr n 1)))) (cat half half (if (fx= (fxand n 1) 0) "" s))))))
+
+;; Builds two binary bytes for test fixtures.
+(def- u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Builds a BMP info header with optional masks/palette and pixel payload for hostile tests.
+(def- make-bmp ((w i64) (h i64) (bits i64) (kind i64) (colors i64) (extra str) (pixels str)) -> str
+  (let* ((off (fx+ 54 (len extra))) (total (fx+ off (len pixels)))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new total) "BM"))
+         ((s1 !strbuf) (c/push-u32le (c/push-u32le (c/push-u32le s0 total) 0) off))
+         ((s2 !strbuf) (c/push-u32le (c/push-u32le (c/push-u32le s1 40) w) h))
+         ((s3 !strbuf) (c/push-u16le (c/push-u16le s2 1) bits))
+         ((s4 !strbuf) (c/push-u32le (c/push-u32le s3 kind) (len pixels)))
+         ((s5 !strbuf) (c/push-u32le (c/push-u32le (c/push-u32le (c/push-u32le s4 0) 0) colors) 0)))
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! s5 extra) pixels))))
+
+;; Counts folded frames for gif-decode-fold bomb regression checks.
+(def- count-fold ((acc i64) (frame gif/GifFrame)) -> i64
+  (if (fx> (img/image-width (gif/gifframe-image frame)) 0) (fx+ acc 1) acc))
+
+;; Tests GIF and LZW bombs: 65535x65535 dims, 10,000 sub-blocks, tiny-frame fold bombs (d1 & d2), bad LZW.
+(def- crafted-gif ((valid-gif str) (lim c/CodecLimits)) -> bool
+  (let* ((def-lim (c/codec-default-limits))
+         (gif-dims (cat "GIF89a" (bytes-u32 4294967295) (bytes-u32 0) ";"))
+         (many-blocks (cat (sub valid-gif 0 13) (u16 65057) (repeat (u16 16641) 10000)
+                           (bytes-byte 0) (sub valid-gif 13 (len valid-gif))))
+         ;; MEDIUM-2 fold bombs: 2.3 KB 16384x512 canvas + 100 1x1 frames (disposal 1 & disposal 2)
+         (bomb-hdr (cat "GIF89a" (u16 16384) (u16 512) (ok (crypto/hex-decode "f10000ff000000ff000000ffffff00"))))
+         (bomb-f1 (cat (ok (crypto/hex-decode "21f90404000000002c00000000010001000002024c0100"))))
+         (bomb-f2 (cat (ok (crypto/hex-decode "21f90408000000002c00000000010001000002024c0100"))))
+         (fold-bomb-d1 (cat bomb-hdr (repeat bomb-f1 100) ";"))
+         (fold-bomb-d2 (cat bomb-hdr (repeat bomb-f2 100) ";"))
+         ;; Small-limit fold bomb: 64x64 (16 KiB) x 100 frames under max-bytes=16384 must scale with CodecLimits!
+         (small-hdr (cat "GIF89a" (u16 64) (u16 64) (ok (crypto/hex-decode "f10000ff000000ff000000ffffff00"))))
+         (fold-bomb-small (cat small-hdr (repeat bomb-f1 100) ";"))
+         (small-lim (c/codec-limits 64 64 4096 16384 65536 2048 2048))
+         (invalid-lzw (ok (crypto/hex-decode "013c00")))
+         (lzw-too-long (ok (crypto/hex-decode "02840500")))
+         ;; Clear(4) followed immediately by code=6 (KwKwK with prev=-1): bits 100 110 -> 0x34 in 3-bit codes
+         (lzw-kwkwk-bad (ok (crypto/hex-decode "013400")))
+         ;; Repeated clear codes without EOI: 4, 4, 4, 4 -> truncated
+         (lzw-clear-loop (ok (crypto/hex-decode "0324499200")))
+         ;; Fill LZW table with 4500 literals (min-bits=8, raw garbage bytes with no clear) -> invalid code or missing EOI
+         (lzw-overflow (cat (repeat (cat (bytes-byte 255) (repeat (bytes-byte 255) 255)) 20) (bytes-byte 0)))
+         ;; Tile rectangle exceeding logical screen width
+         (bad-rect (cat "GIF89a" (u16 2) (u16 2) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                        (repeat (bytes-byte 0) 6) "," (u16 1) (u16 0) (u16 2) (u16 2) (bytes-byte 0)
+                        (bytes-byte 2) (bytes-byte 1) (bytes-byte 4) (bytes-byte 0) ";")))
+    (and (err? (gif/gif-decode-opts gif-dims def-lim))
+         (err? (gif/gif-decode-opts gif-dims lim))
+         (err? (gif/gif-decode-frames-opts many-blocks lim))
+         (err? (gif/gif-decode-fold fold-bomb-d1 def-lim 0 count-fold))
+         (err? (gif/gif-decode-fold fold-bomb-d2 def-lim 0 count-fold))
+         (err? (gif/gif-decode-fold fold-bomb-small small-lim 0 count-fold))
+         (err? (gif/gif-decode-opts bad-rect lim))
+         (err? (lzw/lzw-decode invalid-lzw 0 3 1 1))
+         (err? (lzw/lzw-decode invalid-lzw 0 3 1 9))
+         (err? (lzw/lzw-decode invalid-lzw 0 3 1 255))
+         (err? (lzw/lzw-decode invalid-lzw 0 3 1 2))
+         (err? (lzw/lzw-decode lzw-too-long 0 4 1 2))
+         (err? (lzw/lzw-decode lzw-kwkwk-bad 0 3 4 2))
+         (err? (lzw/lzw-decode lzw-clear-loop 0 5 4 2))
+         (err? (lzw/lzw-decode lzw-overflow 0 (len lzw-overflow) 4096 8)))))
+
+;; Tests VP8L bombs: huge dims, duplicate/recursive transforms, bad Huffman trees, bad cache, bad LZ77, lossy/anim chunks.
+(def- crafted-vp8l () -> bool
+  (let* ((anim-riff (cat "RIFF" (bytes-u32 16) "WEBPANIM" (bytes-u32 4) (bytes-u32 0)))
+         (lossy-riff (cat "RIFF" (bytes-u32 16) "WEBPVP8 " (bytes-u32 4) (bytes-u32 0)))
+         ;; Cache flag=1 with cache_bits=0 (invalid) and cache_bits=12 (invalid, >11): bit0=0(no tr), bit1=1(cache)
+         (cache-zero (vp8l 0 (bytes-u32 2)))
+         (cache-twelve (vp8l 0 (bytes-u32 (fxor 2 (fxshl 12 2)))))
+         ;; Oversubscribed normal Huffman code-length alphabet: normal(0), k=0(4 entries), cl lengths all 1 (sum=4*0.5=2>1)
+         (bad-huff-over (vp8l 0 (bytes-u32 (fxshl (fxor (fxshl 1 5) (fxor (fxshl 1 8) (fxor (fxshl 1 11) (fxshl 1 14)))) 2))))
+         ;; Incomplete normal Huffman code-length alphabet: k=0, cl lengths [2, 2, 0, 0] (sum=0.5<1)
+         (bad-huff-inc (vp8l 0 (bytes-u32 (fxshl (fxor (fxshl 2 5) (fxshl 2 8)) 2))))
+         ;; Empty code-length alphabet: all zeros
+         (bad-huff-empty (vp8l 0 (bytes-u32 0)))
+         ;; Duplicate Subtract-Green transform: bit0=1, kind=2 (10), bit3=1, kind=2 (10) -> 0b101101 = 45
+         (dup-sg (vp8l 0 (bytes-u32 45)))
+         ;; Huge 16384x16384 dimensions (exceeds 8M pixel default cap)
+         (huge-dims (vp8l 268435455 (bytes-u32 0))))
+    (and (err? (webp/webp-lossless-decode huge-dims))
+         (err? (webp/webp-lossless-decode dup-sg))
+         (err? (webp/webp-lossless-decode bad-huff-empty))
+         (err? (webp/webp-lossless-decode bad-huff-over))
+         (err? (webp/webp-lossless-decode bad-huff-inc))
+         (err? (webp/webp-lossless-decode cache-zero))
+         (err? (webp/webp-lossless-decode cache-twelve))
+         (err? (webp/webp-lossless-decode anim-riff))
+         (err? (webp/webp-lossless-decode lossy-riff)))))
+
+;; Tests BMP and Netpbm bombs: INT32_MIN height/width, bad masks, huge RLE8/RLE4 runs, delta overflow, bad PNM.
+(def- crafted-bmp-pnm ((valid-bmp str)) -> bool
+  (let* ((rle-bomb (ok (crypto/hex-decode "ff010001")))
+         (rle-delta (ok (crypto/hex-decode "0002ffff0001")))
+         (rle-no-eob (ok (crypto/hex-decode "0201")))
+         (bmp-height (cat (sub valid-bmp 0 22) (bytes-u32 2147483648) (sub valid-bmp 26 (len valid-bmp))))
+         (bmp-width (cat (sub valid-bmp 0 18) (bytes-u32 2147483648) (sub valid-bmp 22 (len valid-bmp))))
+         (overlap-masks (make-bmp 1 1 16 3 0 (cat (bytes-u32 65280) (bytes-u32 65280) (bytes-u32 255)) (bytes-u32 0)))
+         (noncontig-masks (make-bmp 1 1 16 3 0 (cat (bytes-u32 85) (bytes-u32 65280) (bytes-u32 170)) (bytes-u32 0)))
+         (bad-pal-idx (make-bmp 1 1 8 0 2 (repeat (bytes-byte 0) 8) (bytes-u32 5))))
+    (and (err? (bmp/bmp-decode bmp-height))
+         (err? (bmp/bmp-decode bmp-width))
+         (err? (bmp/bmp-decode overlap-masks))
+         (err? (bmp/bmp-decode noncontig-masks))
+         (err? (bmp/bmp-decode bad-pal-idx))
+         (err? (rle/decode-rle rle-bomb 0 (len rle-bomb) 3 1 nil 4))
+         (err? (rle/decode-rle rle-bomb 0 (len rle-bomb) 3 1 t 4))
+         (err? (rle/decode-rle rle-delta 0 (len rle-delta) 4 4 nil 8))
+         (err? (rle/decode-rle rle-no-eob 0 (len rle-no-eob) 4 1 nil 8))
+         (err? (bmp/pnm-decode "P4\n65535 65535\n"))
+         (err? (bmp/pnm-decode "P2\n2 1\n65536\n0 0\n"))
+         (err? (bmp/pnm-decode "P1\n2 1\n0 2\n"))
+         (err? (bmp/pnm-decode (cat "P5\n1 1\n10\n" (bytes-byte 11))))
+         (err? (bmp/pnm-decode "P6\n1 1\n255\nABCD")))))
+
+;; Seeds exercise codec internals rather than making most attempts fail immediately at file magic.
+(def- seed-image () -> img/Image
+  (let* ((r (bytes-u32 4278190335)) (g (bytes-u32 4278255360))
+         (blue (bytes-u32 4294901760)) (data (repeat (cat r r g g blue blue (bytes-u32 0)) 13)))
+    (ok (img/image-make 7 13 4 8 (u8-vec-copy-str (u8-vec-make (len data) 0) 0 data)))))
+
+;; Fills a short payload with deterministic LCG state, staying within safe fixnum products.
+(def- noise ((state i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (noise (lcg state) (fx- n 1) (strbuf-push-byte! out (fxshr state 24)))))
+
+;; Fixed odd multiplier and increment make input selection target-independent.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Applies a systematic mutation, mostly after the header but also stresses length fields and magic.
+(def- mutate ((s str) (state i64) (mode i64)) -> str
+  (let* ((n (len s)) (r (lcg state)) (q (fx- r (fx* (fx/ r n) n)))
+         (at0 (if (and (fx>= n 24) (fx< q 12) (fx< mode 6)) (fx+ q 12) q))
+         (tail0 (fx+ at0 1)) (b (byte s at0)) (v (fxshr state 24)))
+    (cond
+      ((fx= mode 0) (cat (sub s 0 at0) (bytes-byte (fxxor b (fxshl 1 (fxand v 7)))) (sub s tail0 n)))
+      ((fx= mode 1) (cat (sub s 0 at0) (bytes-byte v) (sub s tail0 n)))
+      ((fx= mode 2) (cat (sub s 0 at0) (sub s tail0 n)))
+      ((fx= mode 3) (cat (sub s 0 at0) (noise r (fx+ 1 (fxand v 7)) (strbuf-new 8)) (sub s at0 n)))
+      ((fx= mode 4) (sub s 0 at0))
+      ((fx= mode 5) (cat (sub s 0 at0) (bytes-u32 (if (fx= (fxand v 1) 0) 4294967295 2147483648)) (sub s tail0 n)))
+      ((fx= mode 6) (cat (sub s 0 at0) (sub s 0 (fxand at0 63)) (sub s tail0 n)))
+      (t (cat (sub s 0 (if (fx< n 12) n 12)) (noise r (fxand v 127) (strbuf-new 127)))))))
+
+;; Operates on the entire GIF animation, not only its first image.
+(def- accepts ((kind i64) (raw str) (lim c/CodecLimits)) -> bool
+  (cond ((fx= kind 0) (not (err? (gif/gif-decode-frames-opts raw lim))))
+        ((fx= kind 1) (not (err? (webp/webp-lossless-decode-opts raw lim))))
+        ((fx= kind 2) (not (err? (bmp/bmp-decode-opts raw lim))))
+        (t (not (err? (bmp/pnm-decode-opts raw lim))))))
+
+;; Returns the number of successful mutations; any raise or hang fails the parent runner.
+(def- fuzz ((kind i64) (seeds (vec str)) (lim c/CodecLimits) (state i64) (i i64) (n i64) (ok-count i64)) -> i64
+  (if (fx= i n) ok-count
+    (let* ((v (lcg state)) (sz (len seeds)) (k (fx- i (fx* (fx/ i sz) sz)))
+           (raw (mutate (at seeds k) v (fxand (fxshr v 16) 7)))
+           (b (accepts kind raw lim)))
+      (fuzz kind seeds lim v (fx+ i 1) n (fx+ ok-count (if b 1 0))))))
+
+;; Writes n low bits of val into affine !u8-vec dst at bit offset pos.
+(def- w7-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (let* ((o (fxshr pos 3))
+           (sh (fxand pos 7))
+           (cur (u8-vec-ref dst o))
+           (nv (if (fx= (fxand val 1) 1) (fxor cur (fxshl 1 sh)) cur)))
+      (w7-put-bits (u8-vec-set dst o nv) (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+;; Writes a 11-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,10,10] (exact 1024-entry LUT, 116 bits).
+(def- w7-norm-1024 ((dst !u8-vec) (pos i64)) -> !u8-vec
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 149 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+    (w7-put-bits d4 (fx+ pos 96) 350494 20)))
+
+;; Writes a 10-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,9] (exact 512-entry LUT, 112 bits).
+(def- w7-norm-512 ((dst !u8-vec) (pos i64)) -> !u8-vec
+  ;; use_max=1, sel=2, cap=8 (10 tokens) = 1 | (2<<1) | (8<<4) = 133 in 10 bits; rev4 lengths [8,4,12,2,10,6,14,1,9,9]
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 133 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+    (w7-put-bits d4 (fx+ pos 96) (fxor 14 (fxor (fxshl 1 4) (fxor (fxshl 9 8) (fxshl 9 12)))) 16)))
+
+;; Writes a 256-symbol flat 8-bit normal tree (exact 256-entry LUT; 63 + 1024 bits).
+(def- w7-norm-flat8 ((dst !u8-vec) (pos i64) (i i64)) -> !u8-vec
+  (cond
+    ((fx= i 0)
+     (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+            ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+            ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+            ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 0 1)))
+       (w7-norm-flat8 d3 (fx+ pos 63) 1)))
+    ((fx> i 256) dst)
+    (t (w7-norm-flat8 (w7-put-bits dst pos 1 4) (fx+ pos 4) (fx+ i 1)))))
+
+;; Writes a 16-symbol 15-bit normal tree (lengths 1..15,15 -> 1024 + 32 = 1056 entries; sym 14 & 15 are 15-bit secondary codes!).
+;; Returns updated !u8-vec; consumes 136 bits (62 cl + 10 cap + 64 lengths).
+(def- w7-norm-15bit ((dst !u8-vec) (pos i64)) -> !u8-vec
+  ;; use_max=1, sel=2, cap=14 (16 tokens) = 1 | (2<<1) | (14<<4) = 229 in 10 bits.
+  ;; rev4 lengths 1..15,15 = [8,4,12,2,10,6,14,1,9,5,13,3,11,7,15,15]:
+  ;; first 6 (24b) = 6958152; next 6 (24b): 14|(1<<4)|(9<<8)|(5<<12)|(13<<16)|(3<<20) = 14+16+2304+20480+851968+3145728 = 4020510;
+  ;; last 4 (16b): 11|(7<<4)|(15<<8)|(15<<12) = 11+112+3840+61440 = 65403.
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 229 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24))
+         ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 96) 4020510 24)))
+    (w7-put-bits d5 (fx+ pos 120) 65403 16)))
+
+;; Reverses low 8 bits of v.
+(def- w7-rev8 ((v i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (w7-rev8 (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Writes ntiles entropy tiles (gi = min(k, ng-1)) using 8-bit G and 8-bit R codes.
+(def- w7-meta-tiles ((dst !u8-vec) (pos i64) (k i64) (ntiles i64) (ng i64)) -> !u8-vec
+  (if (fx>= k ntiles)
+    dst
+    (let* ((gi (if (fx< k (fx- ng 1)) k (fx- ng 1)))
+           (g (w7-rev8 (fxand gi 255) 8 0))
+           (r (w7-rev8 (fxshr gi 8) 8 0)))
+      (w7-meta-tiles (w7-put-bits dst pos (fxor g (fxshl r 8)) 16) (fx+ pos 16) (fx+ k 1) ntiles ng))))
+
+;; Writes k full 4,096-entry groups (G,R,B,A=1024, D=0 -> 468 bits/group).
+(def- w7-full-groups ((dst !u8-vec) (pos i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (let* (((d1 !u8-vec) (w7-norm-1024 dst pos))
+           ((d2 !u8-vec) (w7-norm-1024 d1 (fx+ pos 116)))
+           ((d3 !u8-vec) (w7-norm-1024 d2 (fx+ pos 232)))
+           ((d4 !u8-vec) (w7-norm-1024 d3 (fx+ pos 348)))
+           ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 464) 1 4)))
+      (w7-full-groups d5 (fx+ pos 468) (fx- k 1)))))
+
+;; Builds a 184x180 valid VP8L image hitting exact aggregate decoding-LUT entries:
+;;   mode=0: 512 (entropy) + 2047*4096 + 3584 (G,R,B=1024, A=512, D=0) = 8,388,608 EXACTLY (must succeed!)
+;;   mode=1: same + 2-sym D on last group = 8,388,610 (+2 over cap -> must reject with exact memory-limit error!)
+;;   mode=2: same as mode=0 + auxiliary 1x1 predictor sub-image with 2-sym G (+2 -> 8,388,610 -> auxiliary tips main!)
+(def- mk-w7-huff-boundary ((mode i64)) -> str
+  (let* ((w 184) (h 180) (ntiles 2070) (ng 2048)
+         (has-aux (fx= mode 2))
+         ;; Auxiliary predictor transform (shift=9 -> 1x1 tile): 1(has-tr)+2(kind=0)+3(sb=7)+1(no-cb)+12(2-sym G)+4+4+4+4(R,B,A,D)+1(1-bit px) = 36 bits
+         (aux-bits (if has-aux 36 0))
+         (last-d-bits (if (fx= mode 1) 12 4))
+         (pix-bits (fx* (fx* w h) 4))
+         (hdr-bits (fx+ 47 aux-bits))
+         (tot-bits (fx+ hdr-bits (fx+ 1183 (fx+ 1087 (fx+ 12 (fx+ (fx* ntiles 16) (fx+ (fx* 2047 468) (fx+ 460 (fx+ last-d-bits pix-bits)))))))))
+         (nbytes (fxshr (fx+ tot-bits 7) 3))
+         ((v0 !u8-vec) (u8-vec-make nbytes 0))
+         ((v1 !u8-vec) (w7-put-bits (w7-put-bits v0 0 47 8) 8 (fxor 183 (fxor (fxshl 179 14) (fxshl 1 28))) 32))
+         ;; Optional 1x1 predictor sub-image with 2-sym G=(0,1) (+2 entries charged before main image!)
+         ((v1a !u8-vec)
+          (if has-aux
+            ;; bit 40: 1(tr) + 00(pred) + 111(size_bits=7 -> shift=9) + 0(no-cb) = 1 | (7<<3) = 57 in 7b at 40..46
+            ;; G 2-sym (0,1): simple(1), flags=1 (2 syms, 1-bit first: 01b), a=0(1b), b=1(8b) = 1 | (1<<1) | (0<<3) | (1<<4) = 19 in 12b at 47..58
+            ;; R,B,A,D singletons(0): 1 | (1<<4) | (1<<8) | (1<<12) = 4369 in 16b at 59..74; 1px bit 0 at 75
+            (let* (((a1 !u8-vec) (w7-put-bits v1 40 57 7))
+                   ((a2 !u8-vec) (w7-put-bits a1 47 19 12)))
+              (w7-put-bits a2 59 4369 17))
+            v1))
+         (p0 (fx+ 40 aux-bits))
+         ;; End transforms(0), no cache(0), has-meta(1), prefix-bits=0(3b), meta-no-cache(0) -> 4 in 7b
+         ((v2 !u8-vec) (w7-put-bits v1a p0 4 7))
+         (pg0 (fx+ p0 7))
+         ((v3 !u8-vec) (w7-norm-flat8 v2 pg0 0))
+         (pr0 (fx+ pg0 1183))
+         ((v4 !u8-vec) (w7-norm-flat8 v3 pr0 0))
+         (pba (fx+ pr0 1087))
+         ((v5 !u8-vec) (w7-put-bits v4 pba (fxor 1 (fxor (fxshl 1 4) (fxshl 1 8))) 12))
+         (pm (fx+ pba 12))
+         ((v6 !u8-vec) (w7-meta-tiles v5 pm 0 ntiles ng))
+         (pgrp (fx+ pm (fx* ntiles 16)))
+         ((v7 !u8-vec) (w7-full-groups v6 pgrp 2047))
+         (plast (fx+ pgrp (fx* 2047 468)))
+         ;; Last group (#2048): G,R,B=1024 (3*116=348b), A=512 (112b), D = singleton(4b) or 2-sym(12b)
+         ((v8 !u8-vec) (w7-norm-1024 v7 plast))
+         ((v9 !u8-vec) (w7-norm-1024 v8 (fx+ plast 116)))
+         ((v10 !u8-vec) (w7-norm-1024 v9 (fx+ plast 232)))
+         ((v11 !u8-vec) (w7-norm-512 v10 (fx+ plast 348)))
+         (v12 (w7-put-bits v11 (fx+ plast 460) (if (fx= mode 1) 19 1) last-d-bits))
+         (pad (fxand nbytes 1))
+         (riff-sz (fx+ 12 (fx+ nbytes pad))))
+    (cat "RIFF" (bytes-u32 riff-sz) "WEBPVP8L" (bytes-u32 nbytes) (bytes-from-tvec v12 0 nbytes) (if (fx= pad 1) (bytes-byte 0) ""))))
+
+;; Sweeps bit truncations cut = 1..128 before true-end on poisoned backing bytes (including non-byte-aligned ends)
+;; verifying every truncated logical end fails cleanly with status < 0 and zero traps.
+(def- sweep-trunc-128 ((pois str) (true-end i64) (w i64) (h i64) (cut i64)) -> bool
+  (if (fx> cut 128)
+    t
+    (let* ((le (fx- true-end cut))
+           (o (wp/decode-pixels-owned (wh/make-bitinput pois le) 0 w h t 512 4096 8388608))
+           (st (i32-vec-ref o (fx- (i32-vec-len o) 3))))
+      (if (fx< st 0) (sweep-trunc-128 pois true-end w h (fx+ cut 1)) nil))))
+
+;; Writes a normal tree with n symbols (n = 40 or 280) where syms 0..14 have lengths 1..15 and sym (n-1) has length 15 (Kraft=1).
+;; Consumes 141 bits for n=40 and 153 bits for n=280; returns affine !u8-vec directly.
+(def- w7-norm-15bit-hi ((dst !u8-vec) (pos i64) (n i64)) -> !u8-vec
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457896 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 93473060 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 0 1))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 63) 6958152 24))
+         ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 87) 4020510 24))
+         ((d6 !u8-vec) (w7-put-bits d5 (fx+ pos 111) (fxor 123 (fxshl 15 8)) 13))
+         (p-gap (fx+ pos 124)))
+    (if (fx= n 40)
+      (let (((x1 !u8-vec) (w7-put-bits d6 p-gap (fxor 31 (fxshl 13 5)) 12)))
+        (w7-put-bits x1 (fx+ p-gap 12) 15 5))
+      (let* (((x1 !u8-vec) (w7-put-bits d6 p-gap (fxor 31 (fxshl 127 5)) 12))
+             ((x2 !u8-vec) (w7-put-bits x1 (fx+ p-gap 12) (fxor 31 (fxshl 115 5)) 12)))
+        (w7-put-bits x2 (fx+ p-gap 24) 15 5)))))
+
+;; Writes k copies of (sym=279 [15b=32767] + extra=1023 [10b=1023] + dsym=1 [2b=1, code 10->rev 01=1] -> dcode=2 -> dist=1)
+;; = 27 bits per 4096-pixel RLE match!
+(def- w7-emit-rle4096 ((dst !u8-vec) (pos i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    ;; 27 bits: 32767 | (1023 << 15) | (1 << 25) = 32767 + 33521664 + 33554432 = 67108863? Wait:
+    ;; 32767 = 0x7FFF (15b), 1023<<15 = 0x1FF8000 (10b -> 25b = 0x1FFFFFF = 33554431), 1<<25 = 33554432 -> sum = 67108863!
+    (w7-emit-rle4096 (w7-put-bits dst pos 67108863 27) (fx+ pos 27) (fx- k 1))))
+
+;; Builds a 1024x835 (855,040 px) stream with:
+;;   - px 0 = 60-bit literal (15, 15, 14, 15); px 1 = 4-bit literal (0, 0, 0, 0)
+;;   - 207 x 4096 + 1 x 3975 dist=1 RLE matches -> fills 851,847 zeros -> i = 851,849 EXACTLY!
+;;   - ONE 58-bit LZ77 match with dist_ex = 65536 (1 << 16, bit 56 of the 58-bit match, STRICTLY OUTSIDE the initial 56-bit load!):
+;;     sym=279 [15b] + 10b len_ex=114 [len=3,187] + dsym=39 [15b] + 18b dist_ex=65536 -> dcode=851,969 -> dist=851,849 = i!
+;;     Copies px 0 = (15, 15, 14, 15) into px 851,849; omitting the reload reads bit 56 as 0 -> dist=786,313 -> px 65,536 = 0 (FAIL)!
+;;   - 4 trailing 60-bit literals (240 bits > 128!) so p58 = end-f - 298 <= safe-end = end-f - 128 -> PROVEN INSIDE fast-match reload!!
+;;   - PLUS a second 1024x835 stream (len_ex=117 -> len=3,190, 1 trailing 60-bit literal -> p58 = end-s - 118) swept at cut = 1..128!
+(def- check-w7-trunc-128-sweep () -> bool
+  (let* ((w 1024) (h 835) (npx (fx* w h))
+         ((v0 !u8-vec) (u8-vec-make 1200 255))
+         ((v1 !u8-vec) (u8-vec-fill v0 0 1100 0))
+         ((v2 !u8-vec) (w7-norm-15bit-hi v1 2 280))
+         (p-r 155)
+         ((v3 !u8-vec) (w7-norm-15bit v2 p-r))
+         ((v4 !u8-vec) (w7-norm-15bit v3 (fx+ p-r 136)))
+         ((v5 !u8-vec) (w7-norm-15bit v4 (fx+ p-r 272)))
+         ((v6 !u8-vec) (w7-norm-15bit-hi v5 (fx+ p-r 408) 40))
+         (p0 (fx+ (fx+ p-r 408) 141))
+         ;; px 0: 60-bit literal (15, 15, 14, 15); px 1: 4-bit literal (0, 0, 0, 0) [4 zero bits]
+         ((v7 !u8-vec) (w7-put-bits (w7-put-bits v6 p0 (fxor 16383 (fxshl 32767 15)) 30) (fx+ p0 30) 1073741823 30))
+         ;; 207 x 4096 RLE (207 * 27 = 5589b) + 1 x 3975 RLE (sym=279 [32767:15b] + extra=902 [10b] + dsym=1 [1:2b] = 63143935 in 27b)
+         ((v8 !u8-vec) (w7-put-bits (w7-emit-rle4096 v7 (fx+ p0 64) 207) (fx+ p0 5653) 63143935 27))
+         (p58 (fx+ p0 5680))
+         (base-s (bytes-from-tvec v8 0 1200))
+         ((vf0 !u8-vec) (u8-vec-copy-str (u8-vec-make 1200 0) 0 base-s))
+         ;; Fast-path 58-bit match: len_ex=114 (len=3187 -> 32767 | (114<<15) = 3768319), dsym=39 (32767), dist_ex=65536 (bit 56, 18b)!
+         ((vf1 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits vf0 p58 3768319 25) (fx+ p58 25) 32767 15) (fx+ p58 40) 65536 18))
+         (pt-f (fx+ p58 58))
+         ;; 4 x 60-bit literals = 240 trailing bits (> 128 -> p58 is 170 bits BEFORE safe-end!)
+         ((vf2 !u8-vec) (w7-put-bits (w7-put-bits vf1 pt-f (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 30) 1073741823 30))
+         ((vf3 !u8-vec) (w7-put-bits (w7-put-bits vf2 (fx+ pt-f 60) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 90) 1073741823 30))
+         ((vf4 !u8-vec) (w7-put-bits (w7-put-bits vf3 (fx+ pt-f 120) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 150) 1073741823 30))
+         ((vf5 !u8-vec) (w7-put-bits (w7-put-bits vf4 (fx+ pt-f 180) (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 210) 1073741823 30))
+         (end-f (fx+ pt-f 240))
+         (nb-f (fxshr (fx+ end-f 7) 3))
+         ((vf6 !u8-vec) (u8-vec-fill vf5 nb-f 32 255))
+         (res-f (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec vf6 0 (fx+ nb-f 32)) end-f) 0 w h t 512 8388608 8388608))
+         (p15 (wp/signed32-pixel (wp/pack-argb 15 15 14 15)))
+         ;; Verify fast-path 58-bit match with bit-56 dist_ex=65536 copied px 0 = p15 into px 851,849 AND px 1 = 0 into px 851,850!
+         (ok-fast58 (and (fx= (i32-vec-len res-f) (fx+ npx 3))
+                         (fx= (i32-vec-ref res-f npx) 0)
+                         (fx= (i32-vec-ref res-f (fx+ npx 1)) end-f)
+                         (fx= (i32-vec-ref res-f 851849) p15)
+                         (fx= (i32-vec-ref res-f 851850) 0)
+                         (fx= (i32-vec-ref res-f (fx- npx 1)) p15)))
+         ;; Tail-sweep stream (len_ex=117 -> len=3190 -> 32767 | (117<<15) = 3866623, dist_ex=65536, 1 trailing 60-bit literal -> p58 = end-s - 118)
+         ((vs0 !u8-vec) (u8-vec-copy-str (u8-vec-make 1200 0) 0 base-s))
+         ((vs1 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits vs0 p58 3866623 25) (fx+ p58 25) 32767 15) (fx+ p58 40) 65536 18))
+         ((vs2 !u8-vec) (w7-put-bits (w7-put-bits vs1 pt-f (fxor 16383 (fxshl 32767 15)) 30) (fx+ pt-f 30) 1073741823 30))
+         (end-s (fx+ pt-f 60))
+         (nb-s (fxshr (fx+ end-s 7) 3))
+         ((vs3 !u8-vec) (u8-vec-fill vs2 nb-s 32 255))
+         (pois-s (bytes-from-tvec vs3 0 (fx+ nb-s 32)))
+         (res-s (wp/decode-pixels-owned (wh/make-bitinput pois-s end-s) 0 w h t 512 8388608 8388608))
+         (ok-s (and (fx= (i32-vec-len res-s) (fx+ npx 3))
+                    (fx= (i32-vec-ref res-s npx) 0)
+                    (fx= (i32-vec-ref res-s 851849) p15)
+                    (fx= (i32-vec-ref res-s (fx- npx 1)) p15))))
+    (and ok-fast58 ok-s (sweep-trunc-128 pois-s end-s w h 1))))
+
+;; Checks exact error message equality on a Result.
+(def- err-msg? ((r (res/Result img/Image str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Wave 7 hostile regressions: decode-pixels-owned Phase 1 bounds, 3-slot deferred error trailer on 4032x3024,
+;; exact 8,388,608-entry aggregate Huffman cap (at / +2 / auxiliary-tips-main), 1..128-bit poisoned truncation sweep
+;; spanning both 60-bit 15-bit literals and a 58-bit LZ77 match, embedded-cache layout (pixel_count + cache_size + 3),
+;; border-only invalid mode 14, oversubscribed 15-bit secondary tree, duplicate simple symbols, and normal singleton len 5.
+(def- crafted-vp8l-w7 () -> bool
+  (let* ((bi (wh/make-bitinput "0123456789ABCDEF" 128))
+         ;; Phase 1 bounds: invalid max-pixels, negative/over-cap rem-huff, negative/past-end cursor
+         (e1 (wp/decode-pixels-owned bi 0 4 4 t 512 0 8388608))
+         (e2 (wp/decode-pixels-owned bi 0 4 4 t 512 16777217 8388608))
+         (e3 (wp/decode-pixels-owned bi 0 4 4 t 512 64 -1))
+         (e4 (wp/decode-pixels-owned bi 0 4 4 t 512 64 8388609))
+         (e5 (wp/decode-pixels-owned bi -1 4 4 t 512 64 8388608))
+         (e6 (wp/decode-pixels-owned bi 129 4 4 t 512 64 8388608))
+         ;; Deferred raster allocation: malformed 4032x3024 metadata returns 3-slot trailer (12B), NOT 46.51 MiB!
+         (e12m (wp/decode-pixels-owned (wh/make-bitinput "\x00" 8) 0 4032 3024 t 512 16777216 8388608))
+         ;; read-tree-budget alphabet domain & exact pre-allocation budget boundary (2-sym tree needs exactly 2 entries!)
+         (t2-bi (wh/make-bitinput (cat (bytes-byte 3) (bytes-byte 7)) 16))
+         (b-rej (err? (wh/read-tree-budget t2-bi 0 256 1)))
+         (b-ok (match (wh/read-tree-budget t2-bi 0 256 2)
+                 ((res/Ok r) (fx= (wh/treebudgetres-rem r) 0))
+                 ((res/Err _) nil)))
+         (a-rej (and (err? (wh/read-tree-budget t2-bi 0 0 8388608))
+                     (err? (wh/read-tree-budget t2-bi 0 2329 8388608))
+                     (err? (wh/read-tree-budget t2-bi 0 256 -1))))
+         ;; Duplicate simple symbols (a == b -> singleton with 0 LUT entries)
+         (dup-bi (wh/make-bitinput (cat (bytes-byte 3) (bytes-byte 0)) 16))
+         (dup-ok (match (wh/read-tree-budget dup-bi 0 256 0)
+                   ((res/Ok r) (and (fx= (wh/huff-single (wh/treebudgetres-huff r)) 0)
+                                    (fx= (wh/treebudgetres-rem r) 0)))
+                   ((res/Err _) nil)))
+         ;; Normal singleton with nonzero length > 1 (sym 0 has length 5, all others 0 -> singleton 0!)
+         ;; normal(0) + k=4(4:4b -> 8 cl entries: [17,18,0,1,2,3,4,5], cl[5]=1 only -> singleton cl=5!) + use_max=1, sel=0(2b), cap=0(2 tokens: sym 0=5, sym 1=0? No, single token via cap not possible; use cl[0]=1, cl[5]=1 -> 2-sym cl!)
+         ((ns0 !u8-vec) (w7-put-bits (w7-put-bits (u8-vec-make 16 0) 0 8 5) 5 (fxor (fxshl 1 6) (fxshl 1 21)) 24))
+         ;; use_max=1(1b), sel=0(0:3b -> 2b cap), cap=0(0:2b -> 2 tokens): sym 0 -> cl=5 (code 1), sym 1 -> cl=0 (code 0) -> bits 01b=1 at 35..36!
+         ((ns1 !u8-vec) (w7-put-bits (w7-put-bits ns0 29 1 6) 35 1 2))
+         (nsing-ok (match (wh/read-tree-budget (wh/make-bitinput (bytes-from-tvec ns1 0 16) 128) 0 256 0)
+                     ((res/Ok r) (and (fx= (wh/huff-single (wh/treebudgetres-huff r)) 0) (fx= (wh/treebudgetres-rem r) 0)))
+                     ((res/Err _) nil)))
+         ;; Oversubscribed 15-bit secondary tree (17 symbols with lengths 1..15,15,15 -> Kraft = 1 + 1/32768 > 1 -> rejected!)
+         ((ov2 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits (u8-vec-make 32 0) 0 30 5) 5 546457856 30) 35 76695844 27))
+         ((ov3 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits (w7-put-bits ov2 62 245 10) 72 6958152 24) 96 4020510 24) 120 (fxor 65403 (fxshl 15 16)) 20))
+         (ov15-rej (match (wh/read-tree-budget (wh/make-bitinput (bytes-from-tvec ov3 0 32) 256) 0 256 8388608)
+                     ((res/Ok _) nil)
+                     ((res/Err e) (equal e "webp: oversubscribed Huffman tree"))))
+         ;; Embedded-cache layout test on decode-pixels-owned: 2x1 with cb=2 (cache_size=4) -> len == 2 + 4 + 3 = 9!
+         ((ec0 !u8-vec) (w7-put-bits (w7-put-bits (u8-vec-make 16 0) 0 (fxor 1 (fxshl 2 1)) 6) 6 69905 20))
+         (ec-out (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec ec0 0 16) 128) 0 2 1 t 512 4096 8388608))
+         (ec-ok (and (fx= (i32-vec-len ec-out) 9) (fx= (i32-vec-ref ec-out 6) 0)))
+         ;; Invalid predictor mode 14 on border-only 1x1 tile rejected!
+         ((bm0 !u8-vec) (w7-put-bits (w7-put-bits (u8-vec-make 32 0) 0 47 8) 8 (fxshl 1 28) 32))
+         ((bm1 !u8-vec) (w7-put-bits (w7-put-bits bm0 40 1 7) 47 (fxor 5 (fxshl 14 3)) 11))
+         ((bm2 !u8-vec) (w7-put-bits bm1 58 4369 16))
+         (bm-raw (cat "RIFF" (bytes-u32 24) "WEBPVP8L" (bytes-u32 12) (bytes-from-tvec bm2 0 12)))
+         (bm-rej (err-msg? (webp/webp-lossless-decode bm-raw) "webp: invalid predictor mode"))
+         ;; Exact 8,388,608-entry aggregate Huffman cap: at=Ok, +2=Err, auxiliary-tips-main=Err!
+         (hb-at (match (webp/webp-lossless-decode (mk-w7-huff-boundary 0)) ((res/Ok im) (fx= (img/image-width im) 184)) ((res/Err _) nil)))
+         (hb-over (err-msg? (webp/webp-lossless-decode (mk-w7-huff-boundary 1)) "webp: Huffman tables exceed memory limit"))
+         (hb-aux (err-msg? (webp/webp-lossless-decode (mk-w7-huff-boundary 2)) "webp: Huffman tables exceed memory limit"))
+         ;; 1..128-bit truncation sweep spanning BOTH 60-bit 15-bit literals AND 58-bit LZ77 match with 32B 0xFF poison!
+         (trunc-ok (check-w7-trunc-128-sweep)))
+    (and (fx= (i32-vec-len e1) 3) (fx< (i32-vec-ref e1 0) 0)
+         (fx= (i32-vec-len e2) 3) (fx< (i32-vec-ref e2 0) 0)
+         (fx= (i32-vec-len e3) 3) (fx= (i32-vec-ref e3 0) -6)
+         (fx= (i32-vec-len e4) 3) (fx< (i32-vec-ref e4 0) 0)
+         (fx= (i32-vec-len e5) 3) (fx< (i32-vec-ref e5 0) 0)
+         (fx= (i32-vec-len e6) 3) (fx< (i32-vec-ref e6 0) 0)
+         (fx= (i32-vec-len e12m) 3) (fx< (i32-vec-ref e12m 0) 0)
+         b-rej b-ok a-rej dup-ok nsing-ok ov15-rej ec-ok bm-rej hb-at hb-over hb-aux trunc-ok)))
+
+;; Checks exact error message equality on a Result str str.
+(def- err-str-msg? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Builds a chunk vector of n chunks each of length row-b.
+(def- mk-chunk-vec ((n i64) (row-b i64) (i i64) (acc (list u8-vec))) -> (vec u8-vec)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (mk-chunk-vec n row-b (fx+ i 1) (cons (u8-vec-make row-b 0) acc))))
+
+;; Generates a w*h incompressible LCG noise image.
+(def- w9-noise-img ((w i64) (h i64) (i i64) (n i64) (st i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let ((st1 (lcg st)))
+      (w9-noise-img w h (fx+ i 1) n st1 (u8-vec-set-u32 out (fxshl i 2) st1)))))
+
+;; Generates a colliding-palette attack raster (ARGB_j = (j << 16) | j repeating).
+(def- w9-collide-pal-img ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let* ((j (fxand i 255))
+           (px (fxor (fxshl j 16) (fxor j (fxshl 255 24)))))
+      (w9-collide-pal-img w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Generates a periodic input designed to saturate LZ77 rejected probes at Preset 0 (no palette).
+(def- w9-periodic-img ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let* ((k (fxand i 15))
+           (r (if (fx= k 15) (fxand (fxshr i 4) 255) (fxand (fx* k 17) 255)))
+           (g (fxand (fx* k 31) 255))
+           (b (fxand (fx+ (fx* k 13) (fxshr i 8)) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+      (w9-periodic-img w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Wave 9 hostile VP8L encoder regressions: caps, canonical Image validation, chunked max-work=1,
+;; colliding palette, periodic probe saturation, extreme aspects, and work exhaustion.
+(def- crafted-vp8l-w9 () -> str
+  (let* ((lim (c/codec-default-limits))
+         (noise32 (w9-noise-img 32 32 0 1024 424242 (u8-vec-make 4096 0)))
+         ;; 1. max-out-bytes caps: 85..512 -> encoded output exceeds limits; 1..84 or <0 -> dimensions or output exceed limits
+         (cap-mid (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 128 0) lim)
+                                "webp: encoded output exceeds limits"))
+         (cap-lo1 (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 1 0) lim)
+                                "webp: dimensions or output exceed limits"))
+         (cap-lo84 (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 84 0) lim)
+                                 "webp: dimensions or output exceed limits"))
+         (cap-neg (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t -5 0) lim)
+                                "webp: dimensions or output exceed limits"))
+         ;; 2. Geometry & raster limits: w > 16384 -> dimensions or output exceed limits; > lim.max-pixels -> raster exceeds limits
+         (im-16385 (ok (img/image-make 16385 1 4 8 (u8-vec-make (fx* 16385 4) 0))))
+         (tight-lim (c/codec-limits 16 16 256 1024 65536 12 2048))
+         (dim-ok (and (err-str-msg? (webp/webp-lossless-encode im-16385) "webp: dimensions or output exceed limits")
+                      (err-str-msg? (webp/webp-lossless-encode-opts noise32 t tight-lim) "image codec: raster exceeds limits")))
+         ;; 3. Memory/limit boundary: at bound (16x16 under 256 px) succeeds, just over (17x16 under 256 px) rejected
+         (im-16x16 (ok (img/image-make 16 16 4 8 (u8-vec-make 1024 33))))
+         (im-17x16 (ok (img/image-make 17 16 4 8 (u8-vec-make 1088 33))))
+         (lim-17 (c/codec-limits 32 32 256 1024 65536 12 2048))
+         (meta-ok (and (not (err? (webp/webp-lossless-encode-opts im-16x16 t lim-17)))
+                       (err-str-msg? (webp/webp-lossless-encode-opts im-17x16 t lim-17) "image codec: raster exceeds limits")))
+         ;; 4. 1x16384 chunked Image (chunk-rows=1, 16384 chunks) with max-work=1 rejected BEFORE chunk traversal!
+         (ch16k (ok (img/image-make-chunked 1 16384 4 8 'rgba (mk-chunk-vec 16384 4 0 nil) 1)))
+         (ch16k-rej (err-str-msg? (webp/webp-lossless-encode-with-opts ch16k (webp/webp-encode-opts 0 t t 0 1) lim)
+                                  "webp: encode work budget exceeded"))
+         ;; 5. Work exhaustion at preflight and mid-encode (transforms / LZ77)
+         (wk-pre (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 0 100) lim)
+                               "webp: encode work budget exceeded"))
+         (wk-mid (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 4 nil t 0 25000) lim)
+                               "webp: encode work budget exceeded"))
+         ;; 6. Colliding-palette attack, periodic Preset-0 saturation, tiny 1x17 p6, narrow 2x16384 p4, extreme aspects
+         (col-im (w9-collide-pal-img 32 32 0 1024 (u8-vec-make 4096 0)))
+         (col-ok (img/image-equal? col-im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode col-im))))))
+         (per-im (w9-periodic-img 64 64 0 4096 (u8-vec-make 16384 0)))
+         (per-ok (img/image-equal? per-im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts per-im nil lim))))))
+         (im-1x17 (w9-noise-img 1 17 0 17 111 (u8-vec-make 68 0)))
+         (t1x17-ok (img/image-equal? im-1x17 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-1x17 (webp/webp-encode-opts 6 nil t 0 0) lim))))))
+         (im-2x16k (ok (img/image-make 2 16384 4 8 (u8-vec-make (fx* 2 (fx* 16384 4)) 42))))
+         (t2x16k-ok (img/image-equal? im-2x16k (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-2x16k (webp/webp-encode-opts 4 nil t 0 0) lim))))))
+         (im-16kx1 (ok (img/image-make 16384 1 4 8 (u8-vec-make (fx* 16384 4) 99))))
+         (t16kx1-ok (img/image-equal? im-16kx1 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-16kx1 (webp/webp-encode-opts 5 nil t 0 0) lim))))))
+         (im-1x16k (ok (img/image-make 1 16384 4 8 (u8-vec-make (fx* 16384 4) 77))))
+         (t1x16k-ok (img/image-equal? im-1x16k (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-1x16k (webp/webp-encode-opts 5 nil t 0 0) lim))))))
+         (im-16kx2 (ok (img/image-make 16384 2 4 8 (u8-vec-make (fx* 16384 8) 55))))
+         (t16kx2-ok (img/image-equal? im-16kx2 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-16kx2 (webp/webp-encode-opts 5 nil t 0 0) lim)))))))
+    (cond
+      ((not (and cap-mid cap-lo1 cap-lo84 cap-neg)) "caps")
+      ((not dim-ok) "dims")
+      ((not meta-ok) "meta")
+      ((not ch16k-rej) "ch16k-maxwork1")
+      ((not (and wk-pre wk-mid)) "work-exhaust")
+      ((not col-ok) "collide-pal")
+      ((not per-ok) "periodic-p0")
+      ((not t1x17-ok) "1x17-p6")
+      ((not t2x16k-ok) "2x16384-p4")
+      ((not (and t16kx1-ok t1x16k-ok t16kx2-ok)) "extreme-aspect")
+      (t ""))))
+
+;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
+(def main () -> str
+  (let* ((im (seed-image)) (lim (limits))
+         (gif-a (ok (gif/gif-encode-anim-opts (list im im im) (list 0 5 99) 0 nil lim)))
+         (gif-d (ok (gif/gif-encode-anim-opts (list im im) (list 2 4) 2 t lim)))
+         (bmp24 (ok (bmp/bmp-encode im)))
+         (bmp32 (ok (bmp/bmp-encode-opts im t lim)))
+         (pal (ok (crypto/hex-decode "000000000000ff0000ff0000")))
+         (bmp-r8 (make-bmp 4 2 8 1 3 pal (ok (crypto/hex-decode "020100020100010200000004020100020001"))))
+         (bmp-r4 (make-bmp 4 2 4 2 3 pal (ok (crypto/hex-decode "04120000000420100001"))))
+         (bmp-16 (make-bmp 2 1 16 3 0 (cat (bytes-u32 63488) (bytes-u32 2016) (bytes-u32 31)) (bytes-u32 2095104)))
+         (wp-pal (ok (webp/webp-lossless-encode im)))
+         (wp-sg (ok (webp/webp-lossless-encode-opts im nil lim))))
+    (cond
+      ((not (crafted-gif gif-a lim)) "FAIL: crafted GIF/LZW hostile cases")
+      ((not (crafted-vp8l)) "FAIL: crafted VP8L hostile cases")
+      ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
+      ((not (equal (crafted-vp8l-w9) "")) (cat "FAIL: crafted Wave 9 VP8L hostile: " (crafted-vp8l-w9)))
+      ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
+      (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
+                (b (fuzz 1 (vec wp-pal wp-sg) lim 947 0 15000 0))
+                (d (fuzz 2 (vec bmp24 bmp32 bmp-r8 bmp-r4 bmp-16) lim 1831 0 15000 0))
+                (e (fuzz 3 (vec "P1\n4 2\n0100\n1011\n" "P2\n4 1\n99\n2 9 50 99\n" "P3\n2 1\n255\n1 2 3 4 5 6\n"
+                                (cat "P4\n4 2\n" (u16 45120)) (cat "P5\n2 1\n99\n" (u16 8192))
+                                (ok (bmp/pnm-encode im))) lim 2017 0 15000 0))
+                (total (fx+ (fx+ a b) (fx+ d e))))
+           (cat "IMAGE_FUZZ_OK 60000 inputs; Ok=" (str total) "; Err=" (str (fx- 60000 total))
+                "; Ok GIF/VP8L/BMP/PNM=" (str a) "/" (str b) "/" (str d) "/" (str e)))))))

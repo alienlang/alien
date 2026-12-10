@@ -1,0 +1,599 @@
+;;; tests/web/webhook_pure_test.aln -- Pure (--caps none --strict-types) webhook sign, verify, SSRF, backoff and dedup suite
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/webhook_pure_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/webhook_pure_test.aln --run main
+
+(import result :as res)
+(import cidr :as cidr)
+(import web.webhook_core :as wh)
+(import web.types :as wt)
+
+;; Fail loudly with a named label when an expectation is false.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Build a string of n copies of one byte without allocating intermediate strings.
+(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Build a repeated byte string starting from a fresh buffer.
+(def- rep-str ((b i64) (n i64)) -> str
+  (rep-byte b n (strbuf-new n)))
+
+;; A 32 byte active key used by most signing fixtures.
+(def- active-key () -> str
+  "0123456789abcdef0123456789abcdef")
+
+;; A distinct 32 byte key used as the previous key in rotation fixtures.
+(def- previous-key () -> str
+  "fedcba9876543210fedcba9876543210")
+
+;; Build a key set with no previous key.
+(def- single-keys () -> wh/WebhookKeySet
+  (wh/make-webhookkeyset (active-key) nil 0))
+
+;; Build a key set whose previous key expires at the given time.
+(def- rotated-keys ((expires i64)) -> wh/WebhookKeySet
+  (wh/make-webhookkeyset (active-key) (previous-key) expires))
+
+;; Build a key set whose active key is the old previous key.
+(def- old-keys () -> wh/WebhookKeySet
+  (wh/make-webhookkeyset (previous-key) nil 0))
+
+;; Sign and unwrap the result, failing the test on any unexpected rejection.
+(def- sign-ok ((keys wh/WebhookKeySet) (id str) (unix i64) (payload str) (metadata (? str))) -> str
+  (match (wh/webhook-sign keys id unix payload metadata)
+    ((res/Ok sig) sig)
+    ((res/Err _) (error "FAIL: sign-ok rejected a valid input"))))
+
+;; Check that signing fails with one named error.
+(def- sign-err-is ((keys wh/WebhookKeySet) (id str) (unix i64) (payload str) (metadata (? str)) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-sign keys id unix payload metadata)
+    ((res/Err e) (equal e want))
+    (_ nil)))
+
+;; Check that signature verification fails with one named error.
+(def- verify-err-is ((keys wh/WebhookKeySet) (cfg wh/WebhookVerifyCfg) (now i64) (id str) (sig str) (payload str) (metadata (? str)) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-verify-signature keys cfg now id sig payload metadata)
+    ((res/Err e) (equal e want))
+    (_ nil)))
+
+;; Check that URL validation fails with one named error.
+(def- url-err-is ((policy wh/SsrfPolicy) (url str) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-validate-url policy url)
+    ((res/Err e) (equal e want))
+    (_ nil)))
+
+;; Validate a URL and unwrap it, failing the test on any unexpected rejection.
+(def- url-ok ((policy wh/SsrfPolicy) (url str)) -> wh/WebhookUrl
+  (match (wh/webhook-validate-url policy url)
+    ((res/Ok v) v)
+    ((res/Err _) (error (cat "FAIL: url-ok rejected " url)))))
+
+;; Check that resolved address validation fails with one named error.
+(def- ips-err-is ((policy wh/SsrfPolicy) (answers (list str)) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-validate-resolved-ips policy answers)
+    ((res/Err e) (equal e want))
+    (_ nil)))
+
+;; Parse an IP literal and unwrap it, failing the test on any parse error.
+(def- must-ip ((s str)) -> cidr/IpAddr
+  (match (cidr/ip-parse s)
+    ((res/Ok ip) ip)
+    ((res/Err _) (error (cat "FAIL: must-ip could not parse " s)))))
+
+;; Parse a CIDR and unwrap it, failing the test on any parse error.
+(def- must-cidr ((s str)) -> cidr/Cidr
+  (match (cidr/cidr-parse s)
+    ((res/Ok net) net)
+    ((res/Err _) (error (cat "FAIL: must-cidr could not parse " s)))))
+
+;; Check whether one literal address passes the SSRF policy.
+(def- ip-allowed-p ((policy wh/SsrfPolicy) (s str)) -> bool
+  (wh/webhook-ssrf-ip-allowed-p policy (must-ip s)))
+
+;; Check every expected IP outcome in a table of address and allowed flag pairs.
+(def- ip-table-ok ((policy wh/SsrfPolicy) (rows (list (pair str bool)))) -> bool
+  (if (null rows) t
+    (and (equal (ip-allowed-p policy (car (car rows))) (cdr (car rows)))
+         (ip-table-ok policy (cdr rows)))))
+
+;; Build a list holding n copies of one DNS answer string.
+(def- rep-answer ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-answer s (fx- n 1) (cons s acc))))
+
+;; Build a synthetic request carrying the given headers and body.
+(def- mk-req ((hdrs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "example.com" hdrs (vec) body "10.0.0.1" "" 0 "req-1"))
+
+;; Check that request verification fails with one named error.
+(def- req-err-is ((keys wh/WebhookKeySet) (cfg wh/WebhookVerifyCfg) (now i64) (req wt/WebReq) (metadata (? str)) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-verify-request keys cfg now req metadata)
+    ((res/Err e) (equal e want))
+    (_ nil)))
+
+;; Check whether a dedup step produced the New decision.
+(def- dedup-new-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+  (match (car step) ((wh/WebhookNew) t) (_ nil)))
+
+;; Check whether a dedup step produced the Duplicate decision.
+(def- dedup-dup-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+  (match (car step) ((wh/WebhookDuplicate) t) (_ nil)))
+
+;; Check whether a dedup step produced the Rejected decision.
+(def- dedup-rej-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+  (match (car step) ((wh/WebhookDedupRejected) t) (_ nil)))
+
+;; Check whether retry-after parsing yields exactly one expected value.
+(def- retry-after-is ((s str) (want i64)) -> bool
+  (let ((v (wh/webhook-retry-after-secs s)))
+    (if (null v) nil (fx= v want))))
+
+;; Report the width of an optional IP literal, or -1 when no literal is present.
+(def- opt-ip-width ((ip (? cidr/IpAddr))) -> i64
+  (if (null ip) -1 (cidr/ipaddr-width ip)))
+
+;; Format an optional IP literal, or an empty string when no literal is present.
+(def- opt-ip-format ((ip (? cidr/IpAddr))) -> str
+  (if (null ip) "" (cidr/ip-format ip)))
+
+;; Check whether a redirect location resolves successfully for one origin.
+(def- redirect-ok-p ((policy wh/SsrfPolicy) (from wh/WebhookUrl) (loc str)) -> bool
+  (match (wh/webhook-redirect-url policy from loc) ((res/Ok _) t) (_ nil)))
+
+;; Check whether a redirect location fails with one named error for one origin.
+(def- redirect-err-is ((policy wh/SsrfPolicy) (from wh/WebhookUrl) (loc str) (want wh/WebhookError)) -> bool
+  (match (wh/webhook-redirect-url policy from loc) ((res/Err e) (equal e want)) (_ nil)))
+
+;; Delivery IDs accept letters, digits, hyphen and underscore within 1 to 128 bytes.
+(def- test-id-validity () -> bool
+  (and (chk "id-single-char" (wh/webhook-id-valid-p "a"))
+       (chk "id-mixed" (wh/webhook-id-valid-p "evt-1_ABCxyz09"))
+       (chk "id-128" (wh/webhook-id-valid-p (rep-str 97 128)))
+       (chk "id-empty" (not (wh/webhook-id-valid-p "")))
+       (chk "id-129" (not (wh/webhook-id-valid-p (rep-str 97 129))))
+       (chk "id-dot" (not (wh/webhook-id-valid-p "evt.1")))
+       (chk "id-space" (not (wh/webhook-id-valid-p "evt 1")))
+       (chk "id-slash" (not (wh/webhook-id-valid-p "evt/1")))
+       (chk "id-colon" (not (wh/webhook-id-valid-p "evt:1")))
+       (chk "id-tab" (not (wh/webhook-id-valid-p (cat "evt" (bytes-byte 9) "1"))))
+       (chk "id-del" (not (wh/webhook-id-valid-p (cat "evt" (bytes-byte 127) "1"))))
+       (chk "id-non-ascii" (not (wh/webhook-id-valid-p (cat "evt" (bytes-byte 195) "1"))))))
+
+;; Signing rejects a missing clock, weak keys, bad IDs and oversized metadata.
+(def- test-sign-rejects () -> bool
+  (let* ((weak-active (wh/make-webhookkeyset "short" nil 0))
+         (weak-prev (wh/make-webhookkeyset (active-key) "short" 2000))
+         (weak-prev-expired (wh/make-webhookkeyset (active-key) "short" 1))
+         (prev-no-expiry (wh/make-webhookkeyset (active-key) (previous-key) 0))
+         (prev-nil-expiry (wh/make-webhookkeyset (active-key) nil 500))
+         (big-metadata (rep-str 109 4097)))
+    (and (chk "sign-no-clock-zero" (sign-err-is (single-keys) "evt-1" 0 "hi" nil (wh/WebhookErrNoClock)))
+         (chk "sign-no-clock-negative" (sign-err-is (single-keys) "evt-1" -5 "hi" nil (wh/WebhookErrNoClock)))
+         (chk "sign-weak-active" (sign-err-is weak-active "evt-1" 1000 "hi" nil (wh/WebhookErrWeakKey)))
+         (chk "sign-weak-previous" (sign-err-is weak-prev "evt-1" 1000 "hi" nil (wh/WebhookErrWeakKey)))
+         (chk "sign-weak-previous-expired" (sign-err-is weak-prev-expired "evt-1" 1000 "hi" nil (wh/WebhookErrWeakKey)))
+         (chk "sign-previous-no-expiry" (sign-err-is prev-no-expiry "evt-1" 1000 "hi" nil (wh/WebhookErrWeakKey)))
+         (chk "sign-previous-nil-expiry" (sign-err-is prev-nil-expiry "evt-1" 1000 "hi" nil (wh/WebhookErrWeakKey)))
+         (chk "sign-bad-id-empty" (sign-err-is (single-keys) "" 1000 "hi" nil (wh/WebhookErrInvalidId)))
+         (chk "sign-bad-id-dot" (sign-err-is (single-keys) "evt.1" 1000 "hi" nil (wh/WebhookErrInvalidId)))
+         (chk "sign-bad-id-long" (sign-err-is (single-keys) (rep-str 97 129) 1000 "hi" nil (wh/WebhookErrInvalidId)))
+         (chk "sign-metadata-too-long" (sign-err-is (single-keys) "evt-1" 1000 "hi" big-metadata (wh/WebhookErrInvalidPolicy)))
+         (chk "sign-metadata-4096-ok" (equal (len (sign-ok (single-keys) "evt-1" 1000 "hi" (rep-str 109 4096))) 74)))))
+
+;; Signing is deterministic, binds payload and metadata, and uses the v1 wire format.
+(def- test-sign-format () -> bool
+  (let* ((a (sign-ok (single-keys) "evt-1" 1000 "hello" nil))
+         (b (sign-ok (single-keys) "evt-1" 1000 "hello" nil))
+         (meta (sign-ok (single-keys) "evt-1" 1000 "hello" "event-type"))
+         (cfg (wh/webhook-default-verify-cfg)))
+    (and (chk "sign-hmac-vector" (equal a "t=1000,v1=407facc137a4af586a63727fbeddd2d7a0a679d15f9a58fdbd990d8182bb0273"))
+         (chk "sign-format-length" (fx= (len a) 74))
+         (chk "sign-deterministic" (equal a b))
+         (chk "sign-payload-bound" (not (equal a (sign-ok (single-keys) "evt-1" 1000 "helloo" nil))))
+         (chk "sign-id-bound" (not (equal a (sign-ok (single-keys) "evt-2" 1000 "hello" nil))))
+         (chk "sign-time-bound" (not (equal a (sign-ok (single-keys) "evt-1" 1001 "hello" nil))))
+         (chk "sign-metadata-bound" (not (equal a meta)))
+         (chk "sign-metadata-empty-differs" (not (equal a (sign-ok (single-keys) "evt-1" 1000 "hello" ""))))
+         (chk "sign-metadata-verify" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" meta "hello" "event-type") ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "sign-metadata-mismatch" (verify-err-is (single-keys) cfg 1000 "evt-1" meta "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "sign-metadata-empty-mismatch" (verify-err-is (single-keys) cfg 1000 "evt-1" meta "hello" "" (wh/WebhookErrInvalidSignature)))
+         (chk "sign-nil-metadata-mismatch" (verify-err-is (single-keys) cfg 1000 "evt-1" a "hello" "event-type" (wh/WebhookErrInvalidSignature))))))
+
+;; Verification enforces freshness boundaries, policy bounds and tamper rejection.
+(def- test-verify-freshness () -> bool
+  (let* ((cfg (wh/webhook-default-verify-cfg))
+         (sig (sign-ok (single-keys) "evt-1" 1000 "hello" nil))
+         (sig-3600 (sign-ok (single-keys) "evt-1" 1000 "hello" nil)))
+    (and (chk "verify-ok-now" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "verify-ok-age-300" (match (wh/webhook-verify-signature (single-keys) cfg 1300 "evt-1" sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "verify-expired-301" (verify-err-is (single-keys) cfg 1301 "evt-1" sig "hello" nil (wh/WebhookErrReplayExpired)))
+         (chk "verify-future-30" (match (wh/webhook-verify-signature (single-keys) cfg 970 "evt-1" sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "verify-future-31" (verify-err-is (single-keys) cfg 969 "evt-1" sig "hello" nil (wh/WebhookErrReplayFuture)))
+         (chk "verify-no-clock" (verify-err-is (single-keys) cfg 0 "evt-1" sig "hello" nil (wh/WebhookErrNoClock)))
+         (chk "verify-window-zero" (verify-err-is (single-keys) (wh/make-webhookverifycfg 0 30) 1000 "evt-1" sig "hello" nil (wh/WebhookErrInvalidPolicy)))
+         (chk "verify-window-3601" (verify-err-is (single-keys) (wh/make-webhookverifycfg 3601 30) 1000 "evt-1" sig "hello" nil (wh/WebhookErrInvalidPolicy)))
+         (chk "verify-skew-negative" (verify-err-is (single-keys) (wh/make-webhookverifycfg 300 -1) 1000 "evt-1" sig "hello" nil (wh/WebhookErrInvalidPolicy)))
+         (chk "verify-skew-301" (verify-err-is (single-keys) (wh/make-webhookverifycfg 300 301) 1000 "evt-1" sig "hello" nil (wh/WebhookErrInvalidPolicy)))
+         (chk "verify-window-3600-age" (match (wh/webhook-verify-signature (single-keys) (wh/make-webhookverifycfg 3600 30) 4600 "evt-1" sig-3600 "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "verify-window-1-age" (match (wh/webhook-verify-signature (single-keys) (wh/make-webhookverifycfg 1 0) 1001 "evt-1" sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "verify-skew-zero-future" (verify-err-is (single-keys) (wh/make-webhookverifycfg 300 0) 999 "evt-1" sig "hello" nil (wh/WebhookErrReplayFuture)))
+         (chk "verify-tampered-payload" (verify-err-is (single-keys) cfg 1000 "evt-1" sig "helloo" nil (wh/WebhookErrInvalidSignature)))
+         (chk "verify-tampered-id" (verify-err-is (single-keys) cfg 1000 "evt-2" sig "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "verify-bad-id" (verify-err-is (single-keys) cfg 1000 "evt.1" sig "hello" nil (wh/WebhookErrInvalidId)))
+         (chk "verify-weak-key" (verify-err-is (wh/make-webhookkeyset "short" nil 0) cfg 1000 "evt-1" sig "hello" nil (wh/WebhookErrWeakKey)))
+         (chk "verify-metadata-too-long" (verify-err-is (single-keys) cfg 1000 "evt-1" sig "hello" (rep-str 109 4097) (wh/WebhookErrInvalidPolicy))))))
+
+;; Dual key rotation accepts the previous key only while it is unexpired.
+(def- test-dual-key () -> bool
+  (let* ((cfg (wh/webhook-default-verify-cfg))
+         (old-sig (sign-ok (old-keys) "evt-1" 1000 "hello" nil))
+         (new-sig (sign-ok (single-keys) "evt-1" 1000 "hello" nil)))
+    (and (chk "dual-previous-unexpired" (match (wh/webhook-verify-signature (rotated-keys 1000) cfg 1000 "evt-1" old-sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "dual-previous-at-expiry" (match (wh/webhook-verify-signature (rotated-keys 1000) cfg 1000 "evt-1" old-sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "dual-previous-expired" (verify-err-is (rotated-keys 999) cfg 1000 "evt-1" old-sig "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "dual-previous-retired" (verify-err-is (rotated-keys 500) cfg 1000 "evt-1" old-sig "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "dual-active-after-retirement" (match (wh/webhook-verify-signature (rotated-keys 500) cfg 1000 "evt-1" new-sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "dual-active-unexpired" (match (wh/webhook-verify-signature (rotated-keys 2000) cfg 1000 "evt-1" new-sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "dual-weak-previous-verify" (verify-err-is (wh/make-webhookkeyset (active-key) "short" 2000) cfg 1000 "evt-1" new-sig "hello" nil (wh/WebhookErrWeakKey)))
+         (chk "dual-default-cfg" (match (wh/webhook-verify-signature (single-keys) (wh/webhook-default-verify-cfg) 1300 "evt-1" new-sig "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil))))))
+
+;; Header parsing ignores unknown versions, rejects duplicate timestamps and caps v1 tags.
+(def- test-signature-parsing () -> bool
+  (let* ((cfg (wh/webhook-default-verify-cfg))
+         (good (sign-ok (single-keys) "evt-1" 1000 "hello" nil))
+         (tag (sub good 10 (len good)))
+         (v1 (cat "v1=" tag))
+         (wrong (cat "v1=" (cat "0" (sub tag 1 (len tag)))))
+         (upper (cat "v1=" (cat "A" (sub tag 1 (len tag)))))
+         (four (cat "t=1000," v1 "," wrong "," wrong "," wrong))
+         (five (cat "t=1000," v1 "," wrong "," wrong "," wrong "," wrong))
+         (long-sig (cat good ",v2=" (rep-str 118 500))))
+    (and (chk "parse-v1-first" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat v1 ",t=1000") "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-spaces" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "t=1000, " v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-v2-ignored" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "t=1000,v2=zzz," v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-v2-first" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "v2=zzz,t=1000," v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-v9-ignored" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "t=1000,v9=not-hex," v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-four-tags-good-last" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "t=1000," wrong "," wrong "," wrong "," v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-four-tags" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" four "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-five-tags" (verify-err-is (single-keys) cfg 1000 "evt-1" five "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-duplicate-good-tag" (match (wh/webhook-verify-signature (single-keys) cfg 1000 "evt-1" (cat "t=1000," v1 "," v1) "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+         (chk "parse-wrong-tag-only" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000," wrong) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-duplicate-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,t=1000," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-duplicate-t-diff" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,t=999," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-leading-zero-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=01000," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-zero-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=00," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-negative-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=-1," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-alpha-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=10a0," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-long-t" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=12345678901234567890," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-uppercase-tag" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000," upper) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-short-tag" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,v1=" (sub tag 0 63)) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-long-tag" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,v1=" tag "0") "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-missing-t" (verify-err-is (single-keys) cfg 1000 "evt-1" v1 "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-missing-v1" (verify-err-is (single-keys) cfg 1000 "evt-1" "t=1000" "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-empty-sig" (verify-err-is (single-keys) cfg 1000 "evt-1" "" "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-empty-v1" (verify-err-is (single-keys) cfg 1000 "evt-1" "t=1000,v1=" "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-empty-unknown" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,v2=," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-no-equals" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t1000," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-space-name" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t =1000," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-bare-token" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat "t=1000,foo," v1) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-control-byte" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat good (bytes-byte 10)) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-del-byte" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat good (bytes-byte 127)) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-non-ascii-byte" (verify-err-is (single-keys) cfg 1000 "evt-1" (cat good (bytes-byte 195)) "hello" nil (wh/WebhookErrInvalidSignature)))
+         (chk "parse-too-long" (verify-err-is (single-keys) cfg 1000 "evt-1" long-sig "hello" nil (wh/WebhookErrInvalidSignature))))))
+
+;; Request verification scans every header pair and returns the authenticated ID.
+(def- test-verify-request () -> bool
+  (let* ((cfg (wh/webhook-default-verify-cfg))
+         (sig (sign-ok (single-keys) "evt-1" 1000 "hello" nil))
+         (empty-sig (sign-ok (single-keys) "evt-1" 1000 "" nil))
+         (ok-req (mk-req (list (cons "x-alien-webhook-id" "evt-1") (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")))
+         (empty-req (mk-req (list (cons "X-Alien-Webhook-Id" "evt-1") (cons "X-Alien-Signature" empty-sig)) (wt/ReqEmpty))))
+    (and (chk "request-ok-bytes" (match (wh/webhook-verify-request (single-keys) cfg 1000 ok-req nil) ((res/Ok id) (equal id "evt-1")) (_ nil)))
+         (chk "request-ok-empty-case" (match (wh/webhook-verify-request (single-keys) cfg 1000 empty-req nil) ((res/Ok id) (equal id "evt-1")) (_ nil)))
+         (chk "request-no-clock" (req-err-is (single-keys) cfg 0 ok-req nil (wh/WebhookErrNoClock)))
+         (chk "request-missing-id" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidId)))
+         (chk "request-missing-sig" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt-1")) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidSignature)))
+         (chk "request-duplicate-id" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt-1") (cons "x-alien-webhook-id" "evt-1") (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidId)))
+         (chk "request-duplicate-id-case" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt-1") (cons "X-Alien-Webhook-Id" "evt-1") (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidId)))
+         (chk "request-duplicate-sig" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt-1") (cons "x-alien-signature" sig) (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidSignature)))
+         (chk "request-bad-id" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt.1") (cons "x-alien-signature" sig)) (wt/ReqBytes "hello")) nil (wh/WebhookErrInvalidId)))
+         (chk "request-tampered-body" (req-err-is (single-keys) cfg 1000 (mk-req (list (cons "x-alien-webhook-id" "evt-1") (cons "x-alien-signature" sig)) (wt/ReqBytes "helloo")) nil (wh/WebhookErrInvalidSignature)))
+         (chk "request-metadata-mismatch" (req-err-is (single-keys) cfg 1000 ok-req "event-type" (wh/WebhookErrInvalidSignature))))))
+
+;; Valid URLs normalize scheme, host, authority, target and IP literal fields.
+(def- test-url-valid () -> bool
+  (let* ((policy (wh/webhook-default-ssrf-policy))
+         (plain (url-ok policy "https://example.com/path?q=1"))
+         (explicit (url-ok policy "https://example.com:443/path"))
+         (root (url-ok policy "https://example.com"))
+         (v4 (url-ok policy "https://93.184.216.34/"))
+         (v6 (url-ok policy "https://[2001:db8::1]/"))
+         (mapped (url-ok policy "https://[::ffff:7f00:1]/"))
+         (http-policy (wh/make-ssrfpolicy t (list 80) nil 0 nil))
+         (http-url (url-ok http-policy "http://example.com/"))
+         (custom (url-ok (wh/make-ssrfpolicy nil (list 443 8443) nil 0 nil) "https://example.com:8443/x")))
+    (and (chk "url-default-policy" (and (fx= (wh/ssrfpolicy-max-redirects policy) 0) (not (wh/ssrfpolicy-allow-http-for-test policy)) (not (wh/ssrfpolicy-allow-loopback-for-test policy))))
+         (chk "url-plain-fields" (and (equal (wh/webhookurl-scheme plain) "https") (equal (wh/webhookurl-host plain) "example.com") (fx= (wh/webhookurl-port plain) 443) (equal (wh/webhookurl-authority plain) "example.com") (equal (wh/webhookurl-target plain) "/path?q=1") (null (wh/webhookurl-ip plain))))
+         (chk "url-origin-plain" (equal (wh/webhook-url-origin plain) "https://example.com"))
+         (chk "url-explicit-default-port" (and (equal (wh/webhookurl-authority explicit) "example.com") (equal (wh/webhook-url-origin explicit) "https://example.com")))
+         (chk "url-root-target" (equal (wh/webhookurl-target root) "/"))
+         (chk "url-uppercase-normalized" (and (equal (wh/webhookurl-scheme (url-ok policy "HTTPS://EXAMPLE.COM/Path")) "https") (equal (wh/webhookurl-host (url-ok policy "HTTPS://EXAMPLE.COM/Path")) "example.com") (equal (wh/webhookurl-target (url-ok policy "HTTPS://EXAMPLE.COM/Path")) "/Path")))
+         (chk "url-ipv4-literal" (and (equal (wh/webhookurl-host v4) "93.184.216.34") (fx= (opt-ip-width (wh/webhookurl-ip v4)) 32) (equal (opt-ip-format (wh/webhookurl-ip v4)) "93.184.216.34")))
+         (chk "url-ipv6-bracket" (and (equal (wh/webhookurl-host v6) "2001:db8::1") (equal (wh/webhookurl-authority v6) "[2001:db8::1]") (fx= (opt-ip-width (wh/webhookurl-ip v6)) 128)))
+         (chk "url-mapped-bracket" (and (equal (wh/webhookurl-host mapped) "::ffff:127.0.0.1") (equal (wh/webhookurl-authority mapped) "[::ffff:127.0.0.1]")))
+         (chk "url-http-test-policy" (and (equal (wh/webhookurl-scheme http-url) "http") (fx= (wh/webhookurl-port http-url) 80) (equal (wh/webhookurl-authority http-url) "example.com")))
+         (chk "url-custom-port" (and (fx= (wh/webhookurl-port custom) 8443) (equal (wh/webhookurl-authority custom) "example.com:8443") (equal (wh/webhook-url-origin custom) "https://example.com:8443")))
+         (chk "url-single-label" (equal (wh/webhookurl-host (url-ok policy "https://localhost/")) "localhost"))
+         (chk "url-query-only-target" (equal (wh/webhookurl-target (url-ok policy "https://example.com/?q=2")) "/?q=2")))))
+
+;; URL validation rejects obfuscated hosts, bad labels, forbidden parts and bad policies.
+(def- test-url-invalid () -> bool
+  (let* ((policy (wh/webhook-default-ssrf-policy))
+         (bad-policy-low (wh/make-ssrfpolicy nil (list 443) nil -1 nil))
+         (bad-policy-high (wh/make-ssrfpolicy nil (list 443) nil 4 nil))
+         (long-target (cat "https://example.com/" (rep-str 97 4097)))
+         (long-url (cat "https://example.com/" (rep-str 97 4350))))
+    (and (chk "url-http-blocked" (url-err-is policy "http://example.com/" (wh/WebhookErrSsrfBlocked)))
+         (chk "url-ftp-blocked" (url-err-is policy "ftp://example.com/" (wh/WebhookErrSsrfBlocked)))
+         (chk "url-port-8443-blocked" (url-err-is policy "https://example.com:8443/" (wh/WebhookErrSsrfBlocked)))
+         (chk "url-port-zero-blocked" (url-err-is policy "https://example.com:0/" (wh/WebhookErrSsrfBlocked)))
+         (chk "url-port-overflow-invalid" (url-err-is policy "https://example.com:99999/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-userinfo" (url-err-is policy "https://user@example.com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-fragment" (url-err-is policy "https://example.com/#frag" (wh/WebhookErrInvalidUrl)))
+         (chk "url-empty" (url-err-is policy "" (wh/WebhookErrInvalidUrl)))
+         (chk "url-relative" (url-err-is policy "example.com" (wh/WebhookErrInvalidUrl)))
+         (chk "url-no-host" (url-err-is policy "https:///path" (wh/WebhookErrInvalidUrl)))
+         (chk "url-percent-host" (url-err-is policy "https://exa%6dple.com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-hex-host" (url-err-is policy "https://0x7f000001/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-decimal-host" (url-err-is policy "https://2130706433/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-octal-host" (url-err-is policy "https://0177.0.0.1/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-shorthand-host" (url-err-is policy "https://127.1/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-padded-host" (url-err-is policy "https://127.000.0.1/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-empty-label" (url-err-is policy "https://example..com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-leading-hyphen" (url-err-is policy "https://-example.com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-trailing-hyphen" (url-err-is policy "https://example-.com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-trailing-dot" (url-err-is policy "https://example.com./" (wh/WebhookErrInvalidUrl)))
+         (chk "url-underscore-host" (url-err-is policy "https://exa_mple.com/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-long-label" (url-err-is policy (cat "https://" (rep-str 97 64) ".com/") (wh/WebhookErrInvalidUrl)))
+         (chk "url-long-host" (url-err-is policy (cat "https://" (rep-str 97 254) "/") (wh/WebhookErrInvalidUrl)))
+         (chk "url-long-target" (url-err-is policy long-target (wh/WebhookErrInvalidUrl)))
+         (chk "url-too-long" (url-err-is policy long-url (wh/WebhookErrInvalidUrl)))
+         (chk "url-bad-bracket" (url-err-is policy "https://[2001:db8::1" (wh/WebhookErrInvalidUrl)))
+         (chk "url-bad-v6" (url-err-is policy "https://[v6]/" (wh/WebhookErrInvalidUrl)))
+         (chk "url-policy-redirect-low" (url-err-is bad-policy-low "https://example.com/" (wh/WebhookErrInvalidPolicy)))
+         (chk "url-policy-redirect-high" (url-err-is bad-policy-high "https://example.com/" (wh/WebhookErrInvalidPolicy))))))
+
+;; Redirects resolve against the current target and must keep the exact canonical origin.
+(def- test-redirect () -> bool
+  (let* ((policy (wh/webhook-default-ssrf-policy))
+         (from (url-ok policy "https://example.com/a/b?x=1")))
+    (and (chk "redirect-absolute-path" (match (wh/webhook-redirect-url policy from "/other") ((res/Ok v) (equal (wh/webhookurl-target v) "/other")) (_ nil)))
+         (chk "redirect-relative" (match (wh/webhook-redirect-url policy from "other") ((res/Ok v) (equal (wh/webhookurl-target v) "/a/other")) (_ nil)))
+         (chk "redirect-dotdot" (match (wh/webhook-redirect-url policy from "../c") ((res/Ok v) (equal (wh/webhookurl-target v) "/c")) (_ nil)))
+         (chk "redirect-query" (match (wh/webhook-redirect-url policy from "?q=2") ((res/Ok v) (equal (wh/webhookurl-target v) "/a/b?q=2")) (_ nil)))
+         (chk "redirect-same-origin-absolute" (redirect-ok-p policy from "https://example.com/other"))
+         (chk "redirect-same-origin-port" (redirect-ok-p policy from "https://example.com:443/other"))
+         (chk "redirect-cross-origin" (redirect-err-is policy from "https://evil.com/other" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-scheme-relative" (redirect-err-is policy from "//evil.com/other" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-http-origin" (redirect-err-is policy from "http://example.com/other" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-other-port" (redirect-err-is policy from "https://example.com:8443/other" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-empty" (redirect-err-is policy from "" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-comma" (redirect-err-is policy from "a,b" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-fragment-same-doc" (match (wh/webhook-redirect-url policy from "#frag") ((res/Ok v) (equal (wh/webhookurl-target v) "/a/b?x=1")) (_ nil)))
+         (chk "redirect-fragment-path" (match (wh/webhook-redirect-url policy from "/other#sec") ((res/Ok v) (equal (wh/webhookurl-target v) "/other")) (_ nil)))
+         (chk "redirect-fragment-query" (match (wh/webhook-redirect-url policy from "/other?q=2#sec") ((res/Ok v) (equal (wh/webhookurl-target v) "/other?q=2")) (_ nil)))
+         (chk "redirect-fragment-empty" (match (wh/webhook-redirect-url policy from "/other#") ((res/Ok v) (equal (wh/webhookurl-target v) "/other")) (_ nil)))
+         (chk "redirect-fragment-cross-origin" (redirect-err-is policy from "https://evil.com/other#frag" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-fragment-downgrade" (redirect-err-is policy from "http://example.com/other#frag" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-fragment-userinfo" (redirect-err-is policy from "https://user@example.com/other#frag" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-fragment-ipv6-loopback" (redirect-err-is policy from "https://[::1]/other#frag" (wh/WebhookErrSsrfBlocked)))
+         (chk "redirect-fragment-space" (redirect-err-is policy from "/other#bad frag" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-fragment-crlf" (redirect-err-is policy from "/other#a\r\nb" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-fragment-bad-pct" (redirect-err-is policy from "/other#%ZZ" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-space" (redirect-err-is policy from "/a b" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-too-long" (redirect-err-is policy from (cat "/" (rep-str 97 4359)) (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-bad-host" (redirect-err-is policy from "https://0x7f000001/other" (wh/WebhookErrInvalidUrl)))
+         (chk "redirect-policy-high" (redirect-err-is (wh/make-ssrfpolicy nil (list 443) nil 4 nil) from "/other" (wh/WebhookErrInvalidPolicy))))))
+
+;; SSRF classification permits only the exact global class, including mapped addresses.
+(def- test-ssrf-ips () -> bool
+  (let ((policy (wh/webhook-default-ssrf-policy)))
+    (and (chk "ssrf-global-corpus"
+           (ip-table-ok policy (list (cons "8.8.8.8" t) (cons "1.1.1.1" t) (cons "93.184.216.34" t) (cons "172.32.0.1" t) (cons "2001:4860:4860::8888" t) (cons "::ffff:8.8.8.8" t))))
+         (chk "ssrf-loopback-corpus"
+           (ip-table-ok policy (list (cons "127.0.0.1" nil) (cons "127.0.0.2" nil) (cons "127.53.0.1" nil) (cons "::1" nil) (cons "::ffff:127.0.0.1" nil))))
+         (chk "ssrf-private-corpus"
+           (ip-table-ok policy (list (cons "10.0.0.1" nil) (cons "172.16.0.1" nil) (cons "172.31.255.255" nil) (cons "192.168.1.1" nil) (cons "fc00::1" nil) (cons "fd12::1" nil))))
+         (chk "ssrf-special-corpus"
+           (ip-table-ok policy (list (cons "0.0.0.0" nil) (cons "0.1.2.3" nil) (cons "::" nil) (cons "255.255.255.255" nil) (cons "240.0.0.1" nil) (cons "169.254.1.1" nil) (cons "fe80::1" nil) (cons "100.64.0.1" nil) (cons "100.127.255.255" nil))))
+         (chk "ssrf-multicast-corpus"
+           (ip-table-ok policy (list (cons "224.0.0.1" nil) (cons "239.1.1.1" nil) (cons "ff02::1" nil))))
+         (chk "ssrf-special-purpose-corpus"
+           (ip-table-ok policy (list (cons "192.0.2.1" nil) (cons "198.51.100.1" nil) (cons "203.0.113.1" nil) (cons "198.18.0.1" nil) (cons "2001:db8::1" nil) (cons "192.0.0.1" nil) (cons "192.0.0.9" nil) (cons "192.31.196.1" nil) (cons "2001:30::1" nil) (cons "100::1" nil) (cons "5f00::1" nil))))
+         (chk "ssrf-transition-corpus"
+           (ip-table-ok policy (list (cons "64:ff9b::8.8.8.8" nil) (cons "64:ff9b::127.0.0.1" nil) (cons "2002::1" nil) (cons "2001::1" nil) (cons "fec0::1" nil)))))))
+
+;; Extra blocked CIDRs are checked against both raw and unwrapped addresses.
+(def- test-extra-blocked () -> bool
+  (let* ((v4-block (wh/make-ssrfpolicy nil (list 443) (list (must-cidr "8.8.8.0/24")) 0 nil))
+         (v6-block (wh/make-ssrfpolicy nil (list 443) (list (must-cidr "::ffff:808:808/128")) 0 nil))
+         (loop-policy (wh/make-ssrfpolicy t (list 80 443) nil 0 t))
+         (http-only (wh/make-ssrfpolicy t (list 80 443) nil 0 nil))
+         (loop-only (wh/make-ssrfpolicy nil (list 443) nil 0 t)))
+    (and (chk "extra-block-v4" (not (ip-allowed-p v4-block "8.8.8.8")))
+         (chk "extra-block-v4-other" (ip-allowed-p v4-block "8.8.4.4"))
+         (chk "extra-block-mapped-by-v4" (not (ip-allowed-p v4-block "::ffff:8.8.8.8")))
+         (chk "extra-block-mapped-by-v6" (not (ip-allowed-p v6-block "::ffff:8.8.8.8")))
+         (chk "extra-block-v6-other" (ip-allowed-p v6-block "8.8.4.4"))
+         (chk "extra-block-v6-mapped-other" (ip-allowed-p v6-block "::ffff:8.8.4.4"))
+         (chk "loopback-gate-allows-v4" (ip-allowed-p loop-policy "127.0.0.1"))
+         (chk "loopback-gate-allows-v6" (ip-allowed-p loop-policy "::1"))
+         (chk "loopback-gate-allows-mapped" (ip-allowed-p loop-policy "::ffff:127.0.0.1"))
+         (chk "loopback-gate-keeps-global" (ip-allowed-p loop-policy "8.8.8.8"))
+         (chk "loopback-gate-keeps-private-blocked" (not (ip-allowed-p loop-policy "10.0.0.1")))
+         (chk "loopback-gate-requires-http" (not (ip-allowed-p loop-only "127.0.0.1")))
+         (chk "loopback-gate-requires-loopback-flag" (not (ip-allowed-p http-only "127.0.0.1")))
+         (chk "loopback-default-blocked" (not (ip-allowed-p (wh/webhook-default-ssrf-policy) "127.0.0.1"))))))
+
+;; DNS answer validation is all or fail, bounded at 16 answers, and never truncates.
+(def- test-resolved-ips () -> bool
+  (let* ((policy (wh/webhook-default-ssrf-policy))
+         (sixteen (rep-answer "8.8.8.8" 16 nil))
+         (seventeen (rep-answer "8.8.8.8" 17 nil)))
+    (and (chk "resolved-empty-dns" (ips-err-is policy nil (wh/WebhookErrDnsFailed)))
+         (chk "resolved-sixteen-ok" (match (wh/webhook-validate-resolved-ips policy sixteen) ((res/Ok ips) (fx= (len ips) 16)) (_ nil)))
+         (chk "resolved-seventeen-dns" (ips-err-is policy seventeen (wh/WebhookErrDnsFailed)))
+         (chk "resolved-seventeen-mixed-dns" (ips-err-is policy (cons "127.0.0.1" sixteen) (wh/WebhookErrDnsFailed)))
+         (chk "resolved-global-ok" (match (wh/webhook-validate-resolved-ips policy (list "8.8.8.8" "1.1.1.1")) ((res/Ok ips) (and (fx= (len ips) 2) (equal (cidr/ip-format (at ips 0)) "8.8.8.8") (equal (cidr/ip-format (at ips 1)) "1.1.1.1"))) (_ nil)))
+         (chk "resolved-private-blocked" (ips-err-is policy (list "8.8.8.8" "10.0.0.1") (wh/WebhookErrSsrfBlocked)))
+         (chk "resolved-mapped-private-blocked" (ips-err-is policy (list "::ffff:10.0.0.1") (wh/WebhookErrSsrfBlocked)))
+         (chk "resolved-mapped-global-ok" (match (wh/webhook-validate-resolved-ips policy (list "::ffff:8.8.8.8")) ((res/Ok ips) (fx= (len ips) 1)) (_ nil)))
+         (chk "resolved-bad-string-blocked" (ips-err-is policy (list "not-an-ip") (wh/WebhookErrSsrfBlocked)))
+         (chk "resolved-bad-among-good-blocked" (ips-err-is policy (list "8.8.8.8" "not-an-ip") (wh/WebhookErrSsrfBlocked)))
+         (chk "resolved-nat64-blocked" (ips-err-is policy (list "64:ff9b::8.8.8.8") (wh/WebhookErrSsrfBlocked))))))
+
+;; Retry-After parsing reads delay seconds only, saturating at the fixnum ceiling.
+(def- test-retry-after () -> bool
+  (and (chk "retry-after-empty" (null (wh/webhook-retry-after-secs "")))
+       (chk "retry-after-zero" (retry-after-is "0" 0))
+       (chk "retry-after-five" (retry-after-is "5" 5))
+       (chk "retry-after-leading-zero" (retry-after-is "05" 5))
+       (chk "retry-after-leading-zeros" (retry-after-is "007" 7))
+       (chk "retry-after-trailing" (null (wh/webhook-retry-after-secs "5 ")))
+       (chk "retry-after-space" (null (wh/webhook-retry-after-secs " 5")))
+       (chk "retry-after-plus" (null (wh/webhook-retry-after-secs "+5")))
+       (chk "retry-after-negative" (null (wh/webhook-retry-after-secs "-1")))
+       (chk "retry-after-alpha" (null (wh/webhook-retry-after-secs "12a")))
+       (chk "retry-after-date" (null (wh/webhook-retry-after-secs "Wed, 21 Oct 2015 07:28:00 GMT")))
+       (chk "retry-after-max" (retry-after-is "1152921504606846975" 1152921504606846975))
+       (chk "retry-after-saturates" (retry-after-is "999999999999999999999999999999" 1152921504606846975))
+       (chk "retry-after-overflow-saturates" (retry-after-is "1152921504606846976" 1152921504606846975))))
+
+;; Exponential backoff uses full jitter, caps each ceiling, and never overflows.
+(def- test-backoff () -> bool
+  (let ((half 576460752303423488) (maxv 1152921504606846975))
+    (and (chk "backoff-attempt0-half" (fx= (wh/webhook-backoff-ms 0 100 1000 half nil) 50))
+         (chk "backoff-attempt1-half" (fx= (wh/webhook-backoff-ms 1 100 1000 half nil) 100))
+         (chk "backoff-attempt2-half" (fx= (wh/webhook-backoff-ms 2 100 1000 half nil) 200))
+         (chk "backoff-attempt3-half" (fx= (wh/webhook-backoff-ms 3 100 1000 half nil) 400))
+         (chk "backoff-cap-half" (fx= (wh/webhook-backoff-ms 10 100 1000 half nil) 500))
+         (chk "backoff-cap-odd" (fx= (wh/webhook-backoff-ms 10 100 251 half nil) 126))
+         (chk "backoff-draw-max" (fx= (wh/webhook-backoff-ms 2 100 1000 maxv nil) 400))
+         (chk "backoff-draw-zero" (fx= (wh/webhook-backoff-ms 2 100 1000 0 nil) 0))
+         (chk "backoff-draw-one" (fx= (wh/webhook-backoff-ms 0 100 1000 1 nil) 0))
+         (chk "backoff-negative-attempt" (fx= (wh/webhook-backoff-ms -1 100 1000 half nil) 50))
+         (chk "backoff-base-zero" (fx= (wh/webhook-backoff-ms 2 0 1000 half nil) 0))
+         (chk "backoff-base-negative" (fx= (wh/webhook-backoff-ms 2 -5 1000 half nil) 0))
+         (chk "backoff-draw-negative" (fx= (wh/webhook-backoff-ms 2 100 1000 -1 nil) 0))
+         (chk "backoff-cap-zero" (fx= (wh/webhook-backoff-ms 2 100 0 half nil) 0))
+         (chk "backoff-cap-negative" (fx= (wh/webhook-backoff-ms 2 100 -1 half nil) 0))
+         (chk "backoff-huge-cap" (fx= (wh/webhook-backoff-ms 100 1000 maxv maxv nil) maxv))
+         (chk "backoff-huge-base" (fx= (wh/webhook-backoff-ms 100 maxv maxv maxv nil) maxv))
+         (chk "backoff-retry-after" (fx= (wh/webhook-backoff-ms 2 100 10000 half 5) 5000))
+         (chk "backoff-retry-after-cap" (fx= (wh/webhook-backoff-ms 2 100 10000 half 20) 10000))
+         (chk "backoff-retry-after-zero" (fx= (wh/webhook-backoff-ms 2 100 10000 half 0) 0))
+         (chk "backoff-retry-after-negative" (fx= (wh/webhook-backoff-ms 2 100 10000 half -3) 0))
+         (chk "backoff-retry-after-overrides-invalid" (fx= (wh/webhook-backoff-ms 2 0 10000 -1 5) 5000))
+         (chk "backoff-retry-after-huge" (fx= (wh/webhook-backoff-ms 2 100 10000 half maxv) 10000)))))
+
+;; Dedup construction rejects bad capacity and retention values.
+(def- test-dedup-new () -> bool
+  (and (chk "dedup-new-cap-zero" (null (wh/webhook-dedup-new 0 300)))
+       (chk "dedup-new-cap-negative" (null (wh/webhook-dedup-new -1 300)))
+       (chk "dedup-new-cap-too-large" (null (wh/webhook-dedup-new 65537 300)))
+       (chk "dedup-new-cap-max" (not (null (wh/webhook-dedup-new 65536 300))))
+       (chk "dedup-new-cap-one" (not (null (wh/webhook-dedup-new 1 300))))
+       (chk "dedup-new-retention-zero" (null (wh/webhook-dedup-new 10 0)))
+       (chk "dedup-new-retention-negative" (null (wh/webhook-dedup-new 10 -1)))
+       (chk "dedup-new-retention-one" (not (null (wh/webhook-dedup-new 10 1))))))
+
+;; Dedup is scoped, expires exactly at the retention boundary, and never mutates its input cache.
+(def- test-dedup-basic () -> bool
+  (let* ((cache (or (wh/webhook-dedup-new 10 300) (error "FAIL: dedup-new rejected valid cache")))
+         (first (wh/webhook-dedup-check cache "scope" "evt-1" 1000))
+         (again (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1000))
+         (before-expiry (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1299))
+         (at-expiry (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1300))
+         (after-expiry (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1301))
+         (other-scope (wh/webhook-dedup-check (cdr first) "other" "evt-1" 1000))
+         (other-id (wh/webhook-dedup-check (cdr first) "scope" "evt-2" 1000))
+         (prefix-a (wh/webhook-dedup-check (cdr first) "ab" "c" 1000))
+         (prefix-b (wh/webhook-dedup-check (cdr prefix-a) "a" "bc" 1000))
+         (reuse-original (wh/webhook-dedup-check cache "scope" "evt-1" 1000)))
+    (and (chk "dedup-first-new" (dedup-new-p first))
+         (chk "dedup-same-duplicate" (dedup-dup-p again))
+         (chk "dedup-before-expiry" (dedup-dup-p before-expiry))
+         (chk "dedup-at-expiry" (dedup-dup-p at-expiry))
+         (chk "dedup-after-expiry-new" (dedup-new-p after-expiry))
+         (chk "dedup-other-scope-new" (dedup-new-p other-scope))
+         (chk "dedup-other-id-new" (dedup-new-p other-id))
+         (chk "dedup-prefix-first-new" (dedup-new-p prefix-a))
+         (chk "dedup-prefix-second-new" (dedup-new-p prefix-b))
+         (chk "dedup-input-immutable" (dedup-new-p reuse-original)))))
+
+;; Dedup rejects bad scopes, bad IDs and rolled back clocks without advancing its clock.
+(def- test-dedup-rejects () -> bool
+  (let* ((cache (or (wh/webhook-dedup-new 10 300) (error "FAIL: dedup-new rejected valid cache")))
+         (first (wh/webhook-dedup-check cache "scope" "evt-1" 1000))
+         (live (cdr first)))
+    (and (chk "dedup-reject-now-zero" (dedup-rej-p (wh/webhook-dedup-check cache "scope" "evt-1" 0)))
+         (chk "dedup-reject-now-negative" (dedup-rej-p (wh/webhook-dedup-check cache "scope" "evt-1" -1)))
+         (chk "dedup-reject-rollback" (dedup-rej-p (wh/webhook-dedup-check live "scope" "evt-2" 999)))
+         (chk "dedup-rollback-keeps-duplicate" (dedup-dup-p (wh/webhook-dedup-check live "scope" "evt-1" 1000)))
+         (chk "dedup-reject-empty-scope" (dedup-rej-p (wh/webhook-dedup-check cache "" "evt-1" 1000)))
+         (chk "dedup-scope-256-ok" (dedup-new-p (wh/webhook-dedup-check cache (rep-str 115 256) "evt-1" 1000)))
+         (chk "dedup-reject-scope-257" (dedup-rej-p (wh/webhook-dedup-check cache (rep-str 115 257) "evt-1" 1000)))
+         (chk "dedup-reject-empty-id" (dedup-rej-p (wh/webhook-dedup-check cache "scope" "" 1000)))
+         (chk "dedup-reject-dot-id" (dedup-rej-p (wh/webhook-dedup-check cache "scope" "evt.1" 1000)))
+         (chk "dedup-reject-long-id" (dedup-rej-p (wh/webhook-dedup-check cache "scope" (rep-str 97 129) 1000)))
+         (chk "dedup-reject-overflow-now" (dedup-rej-p (wh/webhook-dedup-check cache "scope" "evt-1" 1152921504606846676)))
+         (chk "dedup-boundary-now-ok" (dedup-new-p (wh/webhook-dedup-check cache "scope" "evt-1" 1152921504606846675))))))
+
+;; Dedup prunes only expired entries when full and never evicts a live entry to admit a new one.
+(def- test-dedup-capacity () -> bool
+  (let* ((one (or (wh/webhook-dedup-new 1 100) (error "FAIL: dedup-new rejected valid cache")))
+         (a (wh/webhook-dedup-check one "scope" "evt-a" 1000))
+         (b-full (wh/webhook-dedup-check (cdr a) "scope" "evt-b" 1000))
+         (b-after (wh/webhook-dedup-check (cdr a) "scope" "evt-b" 1101))
+         (a-after-b (wh/webhook-dedup-check (cdr b-after) "scope" "evt-a" 1101))
+         (two (or (wh/webhook-dedup-new 2 100) (error "FAIL: dedup-new rejected valid cache")))
+         (t1 (wh/webhook-dedup-check two "scope" "evt-a" 1000))
+         (t2 (wh/webhook-dedup-check (cdr t1) "scope" "evt-b" 1050))
+         (t3 (wh/webhook-dedup-check (cdr t2) "scope" "evt-c" 1050))
+         (t4 (wh/webhook-dedup-check (cdr t2) "scope" "evt-c" 1101))
+         (t5 (wh/webhook-dedup-check (cdr t4) "scope" "evt-b" 1101)))
+    (and (chk "dedup-cap1-first-new" (dedup-new-p a))
+         (chk "dedup-cap1-full-rejected" (dedup-rej-p b-full))
+         (chk "dedup-cap1-dup-while-full" (dedup-dup-p (wh/webhook-dedup-check (cdr a) "scope" "evt-a" 1000)))
+         (chk "dedup-cap1-prunes-expired" (dedup-new-p b-after))
+         (chk "dedup-cap1-live-not-evicted" (dedup-rej-p a-after-b))
+         (chk "dedup-cap2-first-new" (dedup-new-p t1))
+         (chk "dedup-cap2-second-new" (dedup-new-p t2))
+         (chk "dedup-cap2-full-rejected" (dedup-rej-p t3))
+         (chk "dedup-cap2-prunes-one-expired" (dedup-new-p t4))
+         (chk "dedup-cap2-live-kept" (dedup-dup-p t5)))))
+
+;; Run every pure webhook suite and return zero on success.
+(def main () -> i64
+  (if (and (test-id-validity)
+           (test-sign-rejects)
+           (test-sign-format)
+           (test-verify-freshness)
+           (test-dual-key)
+           (test-signature-parsing)
+           (test-verify-request)
+           (test-url-valid)
+           (test-url-invalid)
+           (test-redirect)
+           (test-ssrf-ips)
+           (test-extra-blocked)
+           (test-resolved-ips)
+           (test-retry-after)
+           (test-backoff)
+           (test-dedup-new)
+           (test-dedup-basic)
+           (test-dedup-rejects)
+           (test-dedup-capacity))
+    0
+    1))

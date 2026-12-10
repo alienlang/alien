@@ -1,0 +1,2027 @@
+;;; tests/browser/test_browser_regress.aln -- Regression guards for AlienBrowser V2 cascade, compositor, session, JS
+;;; number and decode-budget bugs: CSS selector lists with nested commas, quoted `;`/`}` in declarations, lexicographic
+;;; specificity, a linear cascade, O(visible rows) rounded rects, link-click history, NaN/Infinity/huge JS numbers,
+;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps. Groups 6-10 cover the R71
+;;; review: CSS URL mediation through strings and escapes, comment/block/escape scanner agreement, the exact IEEE-754
+;;; `%`, saturating Q4 paint geometry, and same-URL loads as history replaces. Groups 11-12 cover the R73 review: one
+;;; linear URL pass that reports each URL once and in source order, and form feed as CSS whitespace. Groups 13-14
+;;; cover the port onto the AlienBrowser V4 painter (visible-row clipped rounded rects and saturating TileGrid binning)
+;;; and JS numbers at or past 2^63 or non-finite in every js_vm conversion, plus correctly rounded decimal literals.
+;;; Groups 15-16 cover the R116 review of NUL bytes spelled "\x00", which string literals read as the 3 bytes "x00":
+;;; BIPC v1 ABORT and CREDIT_ACK frames carry a real 8-NUL sha256_prefix (they were 56 bytes and every control frame
+;;; was rejected), and pool partition keys join their fields with real NUL bytes, so distinct tuples never share one.
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
+
+(import result :as res)
+(import raster :as r)
+(import browser.limits :as lim)
+(import browser.sec_validate :as sv)
+(import browser.aml_ast :as ast)
+(import browser.aml_style :as st)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.paint_band :as pb)
+(import browser.paint_fx :as fx)
+(import browser.glyph_atlas :as ga)
+(import browser.session :as sess)
+(import browser.css_parse :as css)
+(import browser.web_engine :as we)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import browser.legacy_html :as lh)
+(import browser.decode :as dec)
+(import browser.pdf_view :as pv)
+(import browser.web_v10 :as w10)
+(import browser.bipc :as bp)
+(import browser.net_cache :as nc)
+(import browser.sec_url :as u)
+(import browser.verify_sec :as vs)
+(import browser.web_media :as wm)
+(import browser.web_media_core :as wmc)
+(import browser.web_v12 :as w12)
+(import browser.web_v13 :as w13)
+(import browser.js_dom_v12 :as jd12)
+(import browser.omnibox_search :as omni)
+(import browser.storage_sync :as bsync)
+(import browser.subresource :as subr)
+(import raster :as r)
+(import unicode :as uc)
+
+;; Counts a passing check, or prints the case name and poisons the count.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok
+    (+ passed 1)
+    (progn
+      (print (cat "[FAIL] " name "\n"))
+      -1000000)))
+
+;; Repeats s k times.
+(def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (<= k 0) (strbuf-to-str sb) (rep-str s (- k 1) (strbuf-push-str! sb s))))
+
+;; fg colour of the last element style the legacy engine resolves for html (0 when parsing or lowering fails).
+(def last-fg ((html str)) -> i64
+  (let ((lims (lim/browser-default-limits)))
+    (match (lh/legacy-parse-html html lims)
+      ((res/Err _) 0)
+      ((res/Ok ld)
+       (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims)
+         ((res/Err _) 0)
+         ((res/Ok doc)
+          (let ((sts (ast/amldoc-styles doc)))
+            (if (< (len sts) 2) 0 (ast/computedstyle-fg-rgba (at sts (- (len sts) 1)))))))))))
+
+;; HTML page with the given stylesheet and body.
+(def page ((css-src str) (body str)) -> str
+  (cat "<html><head><style>" css-src "</style></head><body>" body "</body></html>"))
+
+;; Red as packed RGBA.
+(def red () -> i64 4278190335)
+
+;; Green as packed RGBA.
+(def green () -> i64 8388863)
+
+;; Group 1: CSS Syntax 3 component values and Selectors 4 cascade.
+(def test-css ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; `:is(h1, h2)` used to be split at its inner comma into two uncompilable selectors.
+         (p (check (= (last-fg (page ":is(h1, h2) { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-is-selector-list-not-split" p0))
+         (p (check (= (last-fg (page ":where(p, h1):not(.a, .b) { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-where-not-selector-lists" p))
+         (p (check (= (last-fg (page "h1[title=\"a,b\"] { color: #ff0000; }" "<h1 title=\"a,b\">x</h1>")) (red))
+                   "css-attr-value-comma-not-split" p))
+         ;; A quoted `}` used to close the ruleset early and swallow the next rule.
+         (p (check (= (last-fg (page "p::after { content: \"}\"; } h1 { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-quoted-brace-stays-in-block" p))
+         ;; `/*` inside a string is text, not a comment opener.
+         (p (check (= (last-fg (page "p::after { content: \"/*\"; } h1 { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-quoted-comment-opener-is-text" p))
+         ;; A `;` inside url(...) or a string must not split the declaration (the URL was dropped from mediation).
+         (sh (css/css-parse-stylesheet
+               "h1 { background: url(data:image/png;base64,AAAA); color: green; } p { background: url(\"https://t.example/a;b.png\"); }"
+               1280 nil lims))
+         (p (check (match sh
+                     ((res/Err _) nil)
+                     ((res/Ok s)
+                      (let ((us (css/csssheet-urls-found s)))
+                        (and (= (len us) 2) (equal (car us) "data:image/png;base64,AAAA")
+                             (equal (car (cdr us)) "https://t.example/a;b.png")))))
+                   "css-semicolon-inside-url-kept" p))
+         (p (check (= (last-fg (page "h1 { background: url(data:image/png;base64,AAAA); color: green; }" "<h1>x</h1>")) (green))
+                   "css-decl-after-data-url-applies" p))
+         ;; A quote inside an unquoted url(...) is part of that (bad-url) token, not a string opener: it must neither
+         ;; swallow the next declaration nor hide the next URL from mediation.
+         (p (check (= (last-fg (page "h1 { background: url(x\"y); color: green; }" "<h1>x</h1>")) (green))
+                   "css-quote-in-unquoted-url-no-swallow" p))
+         (p (check (match (css/css-parse-stylesheet "p { background: url(x\"), url(https://t.example/b.png); }" 1280 nil lims)
+                     ((res/Err _) nil)
+                     ((res/Ok s) (let ((us (css/csssheet-urls-found s)))
+                                   (and (= (len us) 2) (not (null (member "https://t.example/b.png" us))) (not (null (member "x\"" us)))))))
+                   "css-quote-in-unquoted-url-keeps-next-url" p))
+         ;; Specificity is lexicographic: (0, 101, 1) must lose to (1, 0, 0).
+         (many (cat "p" (rep-str ".a" 101 (strbuf-new 256))))
+         (p (check (< (css/css-specificity-of many) (css/css-specificity-of "#x"))
+                   "css-specificity-classes-never-outrank-id" p))
+         (p (check (= (last-fg (page (cat "#x { color: green; } " many " { color: #ff0000; }") "<p id=\"x\" class=\"a\">x</p>"))
+                      (green))
+                   "css-cascade-id-beats-101-classes" p))
+         (p (check (< (css/css-specificity-of "h1") (css/css-specificity-of ".a"))
+                   "css-specificity-tag-below-class" p))
+         ;; Cascade is linear in matched rules and declarations: 2,048 universal 5-declaration rules over 128 elements
+         ;; took about 30 s with insertion-sorted rules and appended declarations (about 0.2 s now).
+         (big-css (rep-str "*{color:#ff0000;margin:1px;padding:2px;width:3px;height:4px}" 2048 (strbuf-new 131072)))
+         (t0 (sys-time-ns))
+         (fg (last-fg (page big-css (rep-str "<b>x</b>" 128 (strbuf-new 1024)))))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (= fg (red)) (< ms 8000)) (cat "css-cascade-linear-2048-rules (" (str ms) " ms)") p)))
+    p))
+
+;; Paints one frame of cmds into a w x h canvas.
+(def paint ((cmds (list pt/DisplayCmd)) (w i64) (h i64)) -> (res/Result r/Canvas str)
+  (pt/compositor-paint-rgba (pt/make-validatedframe "tab-0" 1 1 (lay/make-rectq4 0 0 (* w 16) (* h 16)) cmds nil)
+                            w h 0 nil (lim/browser-default-limits)))
+
+;; Byte k of canvas pixel (x, y).
+(def px ((cv r/Canvas) (x i64) (y i64) (k i64)) -> i64
+  (at (r/canvas-pixels cv) (+ (* (+ (* y (r/canvas-width cv)) x) 4) k)))
+
+;; Count of pixels with nonzero alpha among pixel indices [i, n) of cv, plus acc.
+(def painted ((cv r/Canvas) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (painted cv (+ i 1) n (if (= (at (r/canvas-pixels cv) (+ (* i 4) 3)) 0) acc (+ acc 1)))))
+
+;; Group 2: compositor rounded rects cost O(visible rows), whatever the submitted geometry.
+(def test-paint ((p0 i64)) -> i64 !io
+  (let* ((q4max 536870911)
+         (huge (pt/DFillRoundedRect (lay/make-rectq4 0 0 q4max q4max) q4max (red)))
+         (cmds (rep-cmd huge 1024 nil))
+         (t0 (sys-time-ns))
+         (rr (paint cmds 32 32))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         ;; Each envelope-sized command used to walk all 16.7M rows of its corner arcs (about 2 s apiece in V2 and 50 ms
+         ;; with V3's per-row skip: minutes per frame either way).
+         (p (check (and (match rr ((res/Ok _) t) ((res/Err _) nil)) (< ms 5000))
+                   (cat "paint-rrect-envelope-radius-visible-rows (" (str ms) " ms)") p0))
+         ;; Geometry outside the Q4 envelope (a tab can submit any i64) is clamped instead of looping or wrapping. This
+         ;; rect spans x, y in [-2^60, -1) Q4, wholly above and left of the viewport, so it must paint nothing.
+         (wild (pt/DFillRoundedRect (lay/make-rectq4 -1152921504606846976 -1152921504606846976 1152921504606846975
+                                                     1152921504606846975)
+                                    1152921504606846975 (red)))
+         (t1 (sys-time-ns))
+         (rw (paint (list wild) 32 32))
+         (ms1 (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and (match rw ((res/Ok cv) (= (painted cv 0 1024 0) 0)) ((res/Err _) nil)) (< ms1 2000))
+                   (cat "paint-rrect-out-of-envelope-clamped (" (str ms1) " ms)") p))
+         ;; Shape is unchanged: a 64x64 px rect with a 16 px radius leaves its corner pixel empty and fills its centre
+         ;; and its edge midpoints, here partly offscreen above the viewport.
+         (rs (paint (list (pt/DFillRoundedRect (lay/make-rectq4 0 -160 1024 1024) 256 (red))) 64 64))
+         (p (check (match rs
+                     ((res/Err _) nil)
+                     ((res/Ok cv) (and (= (px cv 0 53 3) 0) (= (px cv 63 53 3) 0) (= (px cv 32 30 3) 255)
+                                       (= (px cv 0 30 3) 255) (= (px cv 32 0 3) 255) (= (px cv 32 53 3) 255)
+                                       (= (px cv 3 3 3) 255) (= (px cv 1 53 3) 0) (= (px cv 0 0 3) 0)
+                                       (= (px cv 32 30 0) 255) (= (px cv 32 30 1) 0))))
+                   "paint-rrect-shape-preserved" p)))
+    p))
+
+;; k copies of c.
+(def rep-cmd ((c pt/DisplayCmd) (k i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+  (if (<= k 0) acc (rep-cmd c (- k 1) (cons c acc))))
+
+;; First HIT-LINK entry of hs, or nil.
+(def first-link ((hs (list pt/HitEntry))) -> (? pt/HitEntry)
+  (cond
+    ((null hs) nil)
+    ((= (pt/hitentry-kind (car hs)) (pt/HIT-LINK)) (car hs))
+    (t (first-link (cdr hs)))))
+
+;; Group 3: a clicked link is a fresh navigation, so Back returns to the page it was clicked on.
+(def test-session ((p0 i64)) -> i64 !io
+  (let* ((apol (sv/audit-default-policy))
+         (doc-a "(aml 1 (head (title \"A\") (caps none)) (view (page (h1 \"A\") (link :to \"https://app.example/b\" \"Go to B\"))))")
+         (doc-b "(aml 1 (head (title \"B\") (caps none)) (view (page (h1 \"B\"))))")
+         (s0 (sess/session-new 640 400 236000767 apol)))
+    (match (sess/session-load-aml s0 "https://app.example/a" doc-a)
+      ((res/Err e) (check nil (cat "session-load-a: " e) p0))
+      ((res/Ok sa)
+       (let* ((fr (sess/browsersession-frame sa))
+              (hit (if (null fr) nil (first-link (pt/validatedframe-hits fr)))))
+         (if (null hit)
+           (check nil "session-link-hit-region" p0)
+           (let* ((rc (pt/hitentry-rect hit))
+                  (cx (/ (+ (lay/rectq4-x rc) (/ (lay/rectq4-w rc) 2)) 16))
+                  (cy (/ (+ (lay/rectq4-y rc) (/ (lay/rectq4-h rc) 2)) 16)))
+             (match (sess/session-click sa cx cy)
+               ((res/Err e) (check nil (cat "session-click: " e) p0))
+               ((res/Ok sc)
+                (let ((p (check (equal (sess/browsersession-last-nav-url sc) "https://app.example/b")
+                                "session-click-sets-nav-target" p0)))
+                  (match (sess/session-load-aml sc (sess/browsersession-last-nav-url sc) doc-b)
+                    ((res/Err e) (check nil (cat "session-load-b: " e) p))
+                    ((res/Ok sb)
+                     (let* ((p (check (equal (sess/browsersession-hist-back sb) (list "https://app.example/a"))
+                                      "session-link-load-pushes-history" p))
+                            (bp (sess/session-go-back sb))
+                            (p (check (equal (cdr bp) "https://app.example/a") "session-back-after-link" p)))
+                       ;; Back then reload keeps Forward (the M6 replay rule still holds).
+                       (match (sess/session-load-aml (car bp) (cdr bp) doc-a)
+                         ((res/Err e) (check nil (cat "session-reload-a: " e) p))
+                         ((res/Ok s3)
+                          (check (equal (sess/browsersession-hist-fwd s3) (list "https://app.example/b"))
+                                 "session-back-replay-keeps-forward" p))))))))))))))))
+
+;; Result text of running src in a fresh realm ("ERR ..." on a Result error).
+(def js-run ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok pr) (js/js-val-to-str (car pr)))))
+
+;; Group 4: JS numbers follow Number::toString and never crash the VM with f64->int on NaN, Infinity or huge values.
+(def test-js ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (p (check (equal (js-run "100000000000000000000;") "100000000000000000000") "js-1e20-decimal" p0))
+         (p (check (equal (js-run "\"n=\" + 99999999999 * 99999999999;") "n=9.9999999998e+21") "js-concat-1e22" p))
+         (p (check (equal (js-run (cat big ";")) "Infinity") "js-overflow-literal-infinity" p))
+         (p (check (equal (js-run (cat big " - " big ";")) "NaN") "js-inf-minus-inf-nan" p))
+         (p (check (equal (js-run (cat "let a = [1, 2, 3]; a[" big " - " big "];")) "undefined") "js-nan-index" p))
+         (p (check (equal (js-run "let a = [1, 2, 3]; a[1.5];") "undefined") "js-fractional-index" p))
+         (p (check (equal (js-run "let a = [1, 2, 3]; a[2];") "3") "js-integer-index" p))
+         (p (check (equal (js-run (cat "7 % " big ";")) "7") "js-rem-infinite-divisor" p))
+         (p (check (equal (js-run (cat "(" big " - " big ") % 3;")) "NaN") "js-rem-nan-dividend" p))
+         (p (check (equal (js-run "(0 - 7) % 3;") "-1") "js-rem-dividend-sign" p))
+         (p (check (equal (js-run "7 % (0 - 3);") "1") "js-rem-negative-divisor" p))
+         (p (check (equal (js-run "5.5 % 2;") "1.5") "js-rem-fraction" p))
+         (p (check (equal (js-run "0.1 + 0.2;") "0.30000000000000004") "js-shortest-roundtrip" p))
+         (p (check (equal (js-run "1 / 1000000000;") "1e-9") "js-small-exponent" p))
+         (p (check (equal (js-run "console.log(100000000000000000000 * 100000000000000000000); 1;") "1") "js-log-1e40" p))
+         ;; `finally` runs when `catch` throws (it used to be skipped), and its own throw wins.
+         (p (check (equal (js-run (cat "let x = 0; try { try { throw \"a\"; } catch (e) { throw \"b\"; } finally { x = 7; } } "
+                                       "catch (f) { x = x + 1; } x;"))
+                          "8")
+                   "js-finally-after-catch-throw" p))
+         (p (check (equal (js-run (cat "let x = 0; try { try { throw \"a\"; } catch (e) { throw \"b\"; } finally { throw \"c\"; } } "
+                                       "catch (f) { x = f; } x;"))
+                          "c")
+                   "js-finally-throw-overrides-catch-throw" p)))
+    p))
+
+;; s doubled until it holds at least n bytes, cut to n.
+(def blob ((s str) (n i64)) -> str
+  (if (>= (len s) n) (sub s 0 n) (blob (cat s s) n)))
+
+;; True when r is an Err whose message starts with prefix.
+(def err-with? ((r (res/Result any str)) (prefix str)) -> bool
+  (match r
+    ((res/Err e) (and (>= (len e) (len prefix)) (equal (sub e 0 (len prefix)) prefix)))
+    ((res/Ok _) nil)))
+
+;; Group 5: decode enforces max_image_bytes (8 MiB) and max_font_bytes (4 MiB); both fell back to the 16 MiB
+;; max_response_bytes and handed 9 MB images and 5 MB fonts to the codecs.
+(def test-decode ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (png-magic (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))
+         (img (cat png-magic (blob "xxxx" 9000000)))
+         (p (check (err-with? (dec/decode-image-bytes img 1 "tab-0" 1 0 lims) "ERR_LIMIT: image payload exceeds max_image_bytes")
+                   "decode-image-max-image-bytes" p0))
+         (font (blob "xxxx" 5000000))
+         (p (check (err-with? (dec/decode-font-bytes font lims) "ERR_LIMIT: font payload exceeds max_font_bytes")
+                   "decode-font-max-font-bytes" p))
+         ;; Small payloads still reach their codecs (here a truncated PNG fails in the decoder, not on a limit).
+         (p (check (err-with? (dec/decode-image-bytes (cat png-magic "abc") 2 "tab-0" 1 0 lims) "ERR_DECODE_PNG")
+                   "decode-image-small-reaches-codec" p)))
+    p))
+
+;; URLs the stylesheet parser reports for css-src (the single entry "ERR ..." when parsing fails).
+(def sheet-urls ((css-src str)) -> (list str)
+  (match (css/css-parse-stylesheet css-src 1280 nil (lim/browser-default-limits))
+    ((res/Err e) (list (cat "ERR " e)))
+    ((res/Ok s) (css/csssheet-urls-found s))))
+
+;; Group 6 (R71 HIGH-1): URL extraction reads strings, escapes and identifiers as whole tokens, so quoted text
+;; such as "url(" cannot hide the real url(...) after it from mediation, and escaped spellings are still URLs.
+(def test-r71-css-urls ((p0 i64)) -> i64 !io
+  (let* ((p (check (equal (sheet-urls "p { background: \"url(\", url(https://evil.example/exfil.png); }")
+                          (list "https://evil.example/exfil.png"))
+                   "r71-css-dq-url-text-keeps-real-url" p0))
+         (p (check (equal (sheet-urls "p { background: 'url(', url(https://evil.example/exfil.png); }")
+                          (list "https://evil.example/exfil.png"))
+                   "r71-css-sq-url-text-keeps-real-url" p))
+         (p (check (equal (sheet-urls "@font-face { font-family: \"url(\"; src: url(https://evil.example/f.ttf); }")
+                          (list "https://evil.example/f.ttf"))
+                   "r71-css-font-face-url-text-keeps-src" p))
+         ;; An escaped `)` stays inside the unquoted URL (as the block scanners read it); URLs are reported decoded.
+         (p (check (equal (sheet-urls "p { background: url(https://evil.example/a\\)b), url(https://evil.example/c.png); }")
+                          (list "https://evil.example/a)b" "https://evil.example/c.png"))
+                   "r71-css-escaped-paren-in-unquoted-url" p))
+         ;; CSS Syntax 3 decodes identifiers: `u\72l(` and `\75 RL(` are url tokens and `@\69mport` is `@import`.
+         (p (check (equal (sheet-urls "p { background: u\\72l(https://evil.example/e1.png), \\75 RL(https://evil.example/e2.png); }")
+                          (list "https://evil.example/e1.png" "https://evil.example/e2.png"))
+                   "r71-css-escaped-url-ident" p))
+         (p (check (equal (sheet-urls "@\\69mport \"https://evil.example/i.css\"; @import 'https://evil.example/j\\'k.css';")
+                          (list "https://evil.example/i.css" "https://evil.example/j'k.css"))
+                   "r71-css-escaped-import" p))
+         ;; `myurl(` is another function, and a quoted url( with no `)` no longer ends the scan early.
+         (p (check (equal (sheet-urls (cat "p { background: myurl(x), url(\"https://evil.example/q.png\"; color: red; } "
+                                           "h1 { background: url(https://evil.example/r.png); }"))
+                          (list "https://evil.example/q.png" "https://evil.example/r.png"))
+                   "r71-css-unclosed-quoted-url-keeps-scanning" p))
+         ;; image-set() (prefixed too) and src() take a URL as a plain string, which a browser fetches as well.
+         (p (check (equal (sheet-urls (cat "p { background-image: image-set(\"https://evil.example/is1.png\" 1x, "
+                                           "url(https://evil.example/is2.png) 2x), -WebKit-Image-Set('https://evil.example/is3.png' 1x); "
+                                           "mask: src(\"https://evil.example/is4.svg\"); content: \"https://t.example/not-a-url\"; }"))
+                          (list "https://evil.example/is1.png" "https://evil.example/is2.png" "https://evil.example/is3.png"
+                                "https://evil.example/is4.svg"))
+                   "r71-css-image-set-and-src-strings" p)))
+    p))
+
+;; The 25 ComputedStyle fields in `make-computedstyle` order.
+(def cs-fields ((c ast/ComputedStyle)) -> (list i64)
+  (list (ast/computedstyle-w-q4 c) (ast/computedstyle-h-q4 c) (ast/computedstyle-min-w-q4 c) (ast/computedstyle-min-h-q4 c)
+        (ast/computedstyle-max-w-q4 c) (ast/computedstyle-max-h-q4 c) (ast/computedstyle-pad-t-q4 c) (ast/computedstyle-pad-r-q4 c)
+        (ast/computedstyle-pad-b-q4 c) (ast/computedstyle-pad-l-q4 c) (ast/computedstyle-margin-t-q4 c)
+        (ast/computedstyle-margin-r-q4 c) (ast/computedstyle-margin-b-q4 c) (ast/computedstyle-margin-l-q4 c)
+        (ast/computedstyle-bg-rgba c) (ast/computedstyle-fg-rgba c) (ast/computedstyle-border-rgba c) (ast/computedstyle-gap-q4 c)
+        (ast/computedstyle-border-w-q4 c) (ast/computedstyle-radius-q4 c) (ast/computedstyle-font-size-q4 c)
+        (ast/computedstyle-opacity-q8 c) (ast/computedstyle-align-justify c) (ast/computedstyle-text-weight-flags c)
+        (ast/computedstyle-grid-cols c)))
+
+;; (field-index . new-value) for every field where list b differs from list a.
+(def cs-changes ((a (list i64)) (b (list i64)) (i i64)) -> (list (pair i64 i64))
+  (cond
+    ((null a) nil)
+    ((= (car a) (car b)) (cs-changes (cdr a) (cdr b) (+ i 1)))
+    (t (cons (cons i (car b)) (cs-changes (cdr a) (cdr b) (+ i 1))))))
+
+;; text-weight-flags after applying an inline declaration block to the default style.
+(def twf-of ((decls str)) -> i64
+  (ast/computedstyle-text-weight-flags (car (css/css-apply-rules-decls nil (car (css/css-parse-inline-decls decls))))))
+
+;; Each shared-`style-set` updater writes exactly its own field(s), clamped, and toggle-twf-bit sets/clears one bit while an
+;; unknown `overflow` value keeps the bit (base field k holds 1000 + k, so any slot mix-up shows as a wrong change list).
+(def style-updaters-and-twf-pinned? () -> bool
+  (let* ((b (ast/make-computedstyle 1000 1001 1002 1003 1004 1005 1006 1007 1008 1009 1010 1011 1012 1013 1014 1015 1016 1017
+              1018 1019 1020 1021 1022 1023 1024))
+         (bf (cs-fields b))
+         (ch (lambda ((c ast/ComputedStyle)) -> (list (pair i64 i64)) (cs-changes bf (cs-fields c) 0))))
+    (and (equal (funcall ch (st/style-with-w b 7)) (list (cons 0 7)))
+         (equal (funcall ch (st/style-with-h b 7)) (list (cons 1 7)))
+         (equal (funcall ch (st/style-with-min-w b 7)) (list (cons 2 7)))
+         (equal (funcall ch (st/style-with-max-w b 7)) (list (cons 4 7)))
+         (equal (funcall ch (st/style-with-pad-all b 40000)) (list (cons 6 32767) (cons 7 32767) (cons 8 32767) (cons 9 32767)))
+         (equal (funcall ch (st/style-with-margin-all b -40000))
+                (list (cons 10 -32768) (cons 11 -32768) (cons 12 -32768) (cons 13 -32768)))
+         (equal (funcall ch (st/style-with-margin-lr b 5 9)) (list (cons 11 9) (cons 13 5)))
+         (equal (funcall ch (st/style-with-bg b 77)) (list (cons 14 77)))
+         (equal (funcall ch (st/style-with-fg b 78)) (list (cons 15 78)))
+         (equal (funcall ch (st/style-with-border b 70000 79)) (list (cons 16 79) (cons 18 65535)))
+         (equal (funcall ch (st/style-with-gap b 70000)) (list (cons 17 65535)))
+         (equal (funcall ch (st/style-with-radius b -3)) (list (cons 19 0)))
+         (equal (funcall ch (st/style-with-font-size b 70000)) (list (cons 20 65535)))
+         (equal (funcall ch (st/style-with-opacity b 300)) (list (cons 21 255)))
+         (equal (funcall ch (st/style-with-align b 3)) (list (cons 22 243)))
+         (equal (funcall ch (st/style-with-justify b 5)) (list (cons 22 94)))
+         (equal (funcall ch (st/style-with-text-flags b 127)) (list (cons 23 63)))
+         (equal (funcall ch (st/style-with-grid-cols b 99)) (list (cons 24 64)))
+         (= (twf-of "font-weight:bold;flex-wrap:wrap;overflow:auto;position:sticky") 60)
+         (= (twf-of "font-weight:bold;font-weight:400") 0)
+         (= (twf-of "position:sticky;flex-wrap:wrap;position:static;flex-wrap:nowrap;overflow:scroll;overflow:visible") 0)
+         (= (twf-of "overflow:hidden;font-weight:700;overflow:clip") 20))))
+
+;; Group 7 (R71 MED-1, LOW-2): comment stripping, block matching and string escapes agree with the other scanners.
+(def test-r71-css-blocks ((p0 i64)) -> i64 !io
+  (let* ((p (check (= (last-fg (page ".a\\\"b { /* } */ color: red; } h1 { color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-escaped-quote-comment-stripped" p0))
+         (p (check (= (last-fg (page "h1 { --x: a\\\"b; /* comment */ color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-escaped-quote-in-value-comment-stripped" p))
+         ;; A custom property may hold a {}-block: it neither closes the ruleset nor leaks its inner declarations.
+         (p (check (= (last-fg (page "p { --x: { a: 1 }; color: red; } h1 { color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-nested-braces-keep-next-rule" p))
+         (p (check (= (last-fg (page "h1 { color: green; --x: { a: 1; color: red; b: 2 }; }" "<h1>x</h1>")) (green))
+                   "r71-css-nested-brace-decls-stay-inside" p))
+         ;; Backslash + CRLF inside a string is one escaped newline (CSS Syntax 3), not the end of the string (parsed
+         ;; directly: the HTML tokenizer already folds CRLF to LF).
+         (crlf (css/css-parse-stylesheet (cat "p { content: \"a\\" (bytes-byte 13) (bytes-byte 10) "}\"; } "
+                                              "h1 { background: url(https://t.example/after.png); }")
+                                         1280 nil (lim/browser-default-limits)))
+         (p (check (match crlf
+                     ((res/Err _) nil)
+                     ((res/Ok s) (and (= (len (css/csssheet-rules s)) 2)
+                                      (equal (css/csssheet-urls-found s) (list "https://t.example/after.png")))))
+                   "r71-css-escaped-crlf-in-string" p))
+         ;; Inline style attributes are comment-stripped too.
+         (dp (css/css-parse-inline-decls "color: /* ; */ red; background: blue"))
+         (p (check (and (= (len (car dp)) 2) (equal (css/cssdecl-prop (car (car dp))) "color")
+                        (equal (css/cssdecl-val (car (car dp))) "red"))
+                   "r71-css-inline-decls-strip-comments" p))
+         (p (check (and (= (last-fg (page "" "<h1 style=\"color: /* ; */ #ff0000\">x</h1>")) (red)) (style-updaters-and-twf-pinned?))
+                   "r71-css-inline-style-comment-e2e" p))
+         ;; An @-rule prelude is scanned once, up to its own `{` or `;` (both were searched to the end of the sheet for
+         ;; every @-rule: 80 KB of `@a{}` took 2.5 s), and an @import cut off by the end of the sheet keeps its URL.
+         (at-css (cat (rep-str "@a{}" 50000 (strbuf-new 200000)) (rep-str "@b;" 50000 (strbuf-new 150000))
+                      "@import url(https://evil.example/eof.css)"))
+         (t0 (sys-time-ns))
+         (au (sheet-urls at-css))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal au (list "https://evil.example/eof.css")) (< ms 3000))
+                   (cat "r71-css-at-rules-linear-eof-import (" (str ms) " ms)") p)))
+    p))
+
+;; Result of running src in a fresh realm as an f64 bit pattern (-1 unless it is a number).
+(def js-run-bits ((src str)) -> int
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err _) -1)
+    ((res/Ok pr) (match (car pr) ((js/JNum x) (f64->bits x)) (_ -1)))))
+
+;; Display string of realm variable k after running src via the bytecode fast path (fast? t) or the interpreter.
+(def js-var ((src str) (k str) (fast? bool)) -> str
+  (let ((r (if fast?
+             (jc/js-exec-fast src (js/js-realm-new (map)) (lim/browser-default-limits))
+             (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits)))))
+    (match r
+      ((res/Err e) (cat "ERR " e))
+      ((res/Ok pr) (let ((vs (js/jsrealm-vars (cdr pr)))) (if (has vs k) (js/js-val-to-str (get vs k)) "missing"))))))
+
+;; Group 8 (R71 MED-2): `%` is the exact IEEE-754 remainder (Node V8 results): |a % b| < |b| for every magnitude,
+;; NaN for x % 0 and for NaN or infinite dividends.
+(def test-r71-js-rem ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (h (cat "100000000000000000000" (rep-str " * 100000000000000000000" 14 (strbuf-new 400))))
+         (p (check (equal (js-run "100000000000000000 % 11;") "10") "r71-js-rem-1e17-mod-11" p0))
+         (p (check (equal (js-run "100000000000000000 % 3;") "1") "r71-js-rem-1e17-mod-3" p))
+         (p (check (equal (js-run "100000000000000000000 % 7;") "2") "r71-js-rem-1e20-mod-7" p))
+         (p (check (equal (js-run "1 % 0.1;") "0.09999999999999995") "r71-js-rem-1-mod-tenth" p))
+         (p (check (equal (js-run "100000000000000000000 % (3 / 10);") "0.04341541718860503") "r71-js-rem-1e20-mod-0.3" p))
+         (p (check (equal (js-run "(123456789123 / 1000) % (1 / 1000);") "0.000999993376923471") "r71-js-rem-milli" p))
+         ;; Quotients past 2^1024 used to overflow to Infinity and return the dividend unchanged.
+         (p (check (equal (js-run (cat h ";")) "1e+300") "r71-js-rem-1e300-operand" p))
+         (p (check (equal (js-run (cat h " % 0.1;")) "0.00011215964963492975") "r71-js-rem-1e300-mod-tenth" p))
+         (p (check (equal (js-run (cat h " * 100000000 % 0.1;")) "0.06093288384329992") "r71-js-rem-1e308-mod-tenth" p))
+         (p (check (equal (js-run (cat h " % (1 / 1048576 / 1048576 / 1048576 / 1048576);")) "0") "r71-js-rem-quotient-overflow" p))
+         (p (check (equal (js-run (cat "(" big " - " big ") % 0;")) "NaN") "r71-js-rem-nan-mod-zero" p))
+         (p (check (equal (js-run (cat big " % 0;")) "NaN") "r71-js-rem-infinity-mod-zero" p))
+         (p (check (equal (js-run "5 % 0;") "NaN") "r71-js-rem-finite-mod-zero" p))
+         (p (check (equal (js-run "(0 - 7.5) % 2;") "-1.5") "r71-js-rem-negative-fraction" p))
+         ;; The result keeps the dividend's sign bit, -0 included (bit pattern 2^63).
+         (p (check (equal (js-run-bits "(0 - 4) % 2;") 9223372036854775808) "r71-js-rem-negative-zero-bits" p))
+         (p (check (equal (js-run-bits "1 % 0.1;") 4591870180066957718) "r71-js-rem-bits-v8" p))
+         ;; The bytecode fast path (which never compiles `%`) and the interpreter agree.
+         (p (check (and (equal (js-var "let x = 100000000000000000 % 11;" "x" t) "10")
+                        (equal (js-var "let x = 100000000000000000 % 11;" "x" nil) "10")
+                        (equal (js-var "let y = 5 % 0;" "y" t) (js-var "let y = 5 % 0;" "y" nil)))
+                   "r71-js-rem-jbc-parity" p)))
+    p))
+
+;; One painted frame of cmds into a 32 x 32 canvas (nil when painting fails).
+(def paint32 ((cmds (list pt/DisplayCmd))) -> (? r/Canvas)
+  (match (paint cmds 32 32) ((res/Ok cv) cv) ((res/Err _) nil)))
+
+;; Group 9 (R71 MED-3): Q4 geometry near the 61-bit fixnum limits saturates instead of wrapping, so a huge radius
+;; stays round and rects, clips and strokes whose far edge overflows are still painted.
+(def test-r71-paint ((p0 i64)) -> i64 !io
+  (let* ((m 1152921504606846975)
+         (c1 (paint (list (pt/DFillRoundedRect (lay/make-rectq4 0 0 1024 1024) m (red))) 64 64))
+         (p (check (match c1 ((res/Err _) nil) ((res/Ok cv) (and (= (px cv 0 0 3) 0) (= (px cv 63 63 3) 0) (= (px cv 32 32 3) 255))))
+                   "r71-paint-rrect-max-radius-stays-round" p0))
+         ;; A rect from -2^58 to 2^58 Q4 covers the viewport through fill-rrect-buf!'s envelope clamp.
+         (c2 (paint32 (list (pt/DFillRoundedRect (lay/make-rectq4 -288230376151711744 -288230376151711744
+                                                                   576460752303423488 576460752303423488) m (red)))))
+         (p (check (and (not (null c2)) (= (painted c2 0 1024 0) 1024)) "r71-paint-rrect-covering-out-of-envelope" p))
+         ;; x + w past 2^60 used to wrap negative and cull visible rects (fill, rounded fill, clip) before painting.
+         (c3 (paint32 (list (pt/DFillRoundedRect (lay/make-rectq4 16 16 m m) 0 (red)))))
+         (p (check (and (not (null c3)) (= (px c3 5 5 3) 255) (= (px c3 0 0 3) 0)) "r71-paint-rrect-far-edge-saturates" p))
+         (c4 (paint32 (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red)))))
+         (p (check (and (not (null c4)) (= (px c4 31 31 3) 255) (= (px c4 0 5 3) 0)) "r71-paint-rect-far-edge-saturates" p))
+         (c5 (paint32 (list (pt/DPushClip (lay/make-rectq4 16 16 m m)) (pt/DFillRect (lay/make-rectq4 0 0 512 512) (red))
+                            (pt/DPopClip))))
+         (p (check (and (not (null c5)) (= (px c5 20 20 3) 255) (= (px c5 0 0 3) 0)) "r71-paint-clip-far-edge-saturates" p))
+         ;; A stroke width past 2^60 - 15 used to wrap to a 1 px outline; it now fills the whole rect.
+         (c6 (paint32 (list (pt/DStrokeRect (lay/make-rectq4 0 0 512 512) m (red)))))
+         (p (check (and (not (null c6)) (= (px c6 16 16 3) 255)) "r71-paint-stroke-width-saturates" p))
+         ;; Dirty-tile hashing sees the same saturated far edge (the bottom-right tile of a 512 x 512 frame changes).
+         (vp (lay/make-rectq4 0 0 8192 8192))
+         (th (pt/compositor-tile-hashes (pt/make-validatedframe "tab-0" 1 1 vp (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red))) nil)
+                                        512 512))
+         (t0 (pt/compositor-tile-hashes (pt/make-validatedframe "tab-0" 1 1 vp nil nil) 512 512))
+         (p (check (and (= (len th) 4) (not (= (at th 3) (at t0 3)))) "r71-paint-tile-hash-far-edge-saturates" p)))
+    p))
+
+;; Group 10 (R71 LOW-2): loading the current URL again is a replace (HTML "navigate" to the same URL), whether it
+;; follows a self-link click or a direct load, so Forward history survives both.
+(def test-r71-session ((p0 i64)) -> i64 !io
+  (let* ((apol (sv/audit-default-policy))
+         (doc-a "(aml 1 (head (title \"A\") (caps none)) (view (page (h1 \"A\") (link :to \"https://app.example/a\" \"Self\"))))")
+         (doc-b "(aml 1 (head (title \"B\") (caps none)) (view (page (h1 \"B\"))))")
+         (s0 (sess/session-new 640 400 236000767 apol)))
+    (match (sess/session-load-aml s0 "https://app.example/a" doc-a)
+      ((res/Err e) (check nil (cat "r71-session-load-a: " e) p0))
+      ((res/Ok sa)
+       (match (sess/session-load-aml sa "https://app.example/b" doc-b)
+         ((res/Err e) (check nil (cat "r71-session-load-b: " e) p0))
+         ((res/Ok sb)
+          (let ((bp (sess/session-go-back sb)))
+            (match (sess/session-load-aml (car bp) (cdr bp) doc-a)
+              ((res/Err e) (check nil (cat "r71-session-back-a: " e) p0))
+              ((res/Ok s3)
+               ;; A direct reload of the current page keeps Forward.
+               (match (sess/session-load-aml s3 "https://app.example/a" doc-a)
+                 ((res/Err e) (check nil (cat "r71-session-reload-a: " e) p0))
+                 ((res/Ok s4)
+                  (let ((p (check (equal (sess/browsersession-hist-fwd s4) (list "https://app.example/b"))
+                                  "r71-session-direct-reload-keeps-forward" p0))
+                        (fr (sess/browsersession-frame s4)))
+                    (if (null fr)
+                      (check nil "r71-session-frame" p)
+                      (let ((hit (first-link (pt/validatedframe-hits fr))))
+                        (if (null hit)
+                          (check nil "r71-session-self-link-hit" p)
+                          (let* ((rc (pt/hitentry-rect hit))
+                                 (cx (/ (+ (lay/rectq4-x rc) (/ (lay/rectq4-w rc) 2)) 16))
+                                 (cy (/ (+ (lay/rectq4-y rc) (/ (lay/rectq4-h rc) 2)) 16)))
+                            (match (sess/session-click s4 cx cy)
+                              ((res/Err e) (check nil (cat "r71-session-self-click: " e) p))
+                              ((res/Ok sc)
+                               (match (sess/session-load-aml sc (sess/browsersession-last-nav-url sc) doc-a)
+                                 ((res/Err e) (check nil (cat "r71-session-self-load: " e) p))
+                                 ((res/Ok s5)
+                                  (check (and (equal (sess/browsersession-hist-fwd s5) (list "https://app.example/b"))
+                                              (equal (sess/browsersession-hist-back s5) nil))
+                                         "r71-session-self-link-keeps-forward" p)))))))))))))))))))))
+
+;; URLs the inline-style parser reports for decls.
+(def inline-urls ((decls str)) -> (list str)
+  (cdr (css/css-parse-inline-decls decls)))
+
+;; True when every element of xs equals x.
+(def all-equal? ((xs (list str)) (x str)) -> bool
+  (cond
+    ((null xs) t)
+    ((equal (car xs) x) (all-equal? (cdr xs) x))
+    (t nil)))
+
+;; Group 11 (R73 HIGH-1): URL extraction is one linear pass that reports each URL once and in source order. The
+;; string arguments of nested src() / image-set() were rescanned to the end of the value (8 KB reported 1,000,000
+;; URLs), a quoted url() inside them was reported twice, and their strings came before an earlier url() token.
+(def test-r73-css-url-pass ((p0 i64)) -> i64 !io
+  (let* ((strs (rep-str "\"a\"," 1000 (strbuf-new 4000)))
+         (t0 (sys-time-ns))
+         (us1 (sheet-urls (cat "p { x: " (rep-str "src(" 1000 (strbuf-new 4000)) strs "; }")))
+         (ms1 (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (= (len us1) 1000) (all-equal? us1 "a") (< ms1 2000))
+                   (cat "r73-css-nested-src-strings-linear (" (str (len us1)) " urls, " (str ms1) " ms)") p0))
+         (us2 (sheet-urls (cat "p { x: " (rep-str "image-set(" 1000 (strbuf-new 10000)) strs "; }")))
+         (p (check (and (= (len us2) 1000) (all-equal? us2 "a"))
+                   (cat "r73-css-nested-image-set-strings-linear (" (str (len us2)) " urls)") p))
+         (us3 (inline-urls (cat "x: " (rep-str "src(" 1000 (strbuf-new 4000)) strs)))
+         (p (check (and (= (len us3) 1000) (all-equal? us3 "a"))
+                   (cat "r73-css-inline-src-strings-linear (" (str (len us3)) " urls)") p))
+         ;; 16,000 nested src( (64 KB) around one string: each was rescanned to the end (seconds of CPU) and the string
+         ;; was reported 16,000 times.
+         (deep (cat "p { x: " (rep-str "src(" 16000 (strbuf-new 64000)) "\"https://evil.example/deep.png\"; }"))
+         (t1 (sys-time-ns))
+         (us4 (sheet-urls deep))
+         (ms4 (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and (equal us4 (list "https://evil.example/deep.png")) (< ms4 2000))
+                   (cat "r73-css-deep-src-linear (" (str (len us4)) " urls, " (str ms4) " ms)") p))
+         (p (check (equal (sheet-urls (cat "p { background: image-set(\"https://evil.example/1.png\" 1x, "
+                                           "url(\"https://evil.example/2.png\") 2x); }"))
+                          (list "https://evil.example/1.png" "https://evil.example/2.png"))
+                   "r73-css-image-set-quoted-url-once" p))
+         (p (check (equal (sheet-urls "p { mask: src(url(\"https://evil.example/1.svg\")); }")
+                          (list "https://evil.example/1.svg"))
+                   "r73-css-src-quoted-url-once" p))
+         (p (check (equal (sheet-urls (cat "p { background: image-set(url(https://evil.example/1.png) 1x, "
+                                           "\"https://evil.example/2.png\" 2x); }"))
+                          (list "https://evil.example/1.png" "https://evil.example/2.png"))
+                   "r73-css-image-set-source-order" p))
+         ;; type() names a MIME type, not a URL (R73 LOW-1).
+         (p (check (equal (sheet-urls (cat "p { background: image-set(\"https://evil.example/a.avif\" type(\"image/avif\"), "
+                                           "\"https://evil.example/b.png\" type(\"image/png\")); }"))
+                          (list "https://evil.example/a.avif" "https://evil.example/b.png"))
+                   "r73-css-image-set-type-not-url" p))
+         ;; Other functions keep the context: a var() fallback is substituted into image-set(), so its string is a URL.
+         (p (check (equal (sheet-urls "p { background-image: image-set(var(--x, \"https://evil.example/v.png\") 1x); }")
+                          (list "https://evil.example/v.png"))
+                   "r73-css-image-set-var-fallback-url" p)))
+    p))
+
+;; Group 12 (R73 HIGH-2): form feed (U+000C) is CSS whitespace like space, tab, CR and LF, so it neither hides an
+;; @import string nor turns a quoted url() argument into an unquoted one that ends at a `)` inside the string.
+(def test-r73-css-ff ((p0 i64)) -> i64 !io
+  (let* ((ff (bytes-byte 12))
+         (p (check (equal (sheet-urls (cat "@import" ff "\"https://evil.example/ff.css\";"))
+                          (list "https://evil.example/ff.css"))
+                   "r73-css-ff-import" p0))
+         (p (check (equal (sheet-urls (cat "p { background: url(" ff "\"https://evil.example/a)b.png\"), "
+                                           "url(https://evil.example/c.png); }"))
+                          (list "https://evil.example/a)b.png" "https://evil.example/c.png"))
+                   "r73-css-ff-quoted-url" p))
+         (p (check (equal (sheet-urls (cat "p { background: url(" ff "https://evil.example/d.png" ff "); }"))
+                          (list "https://evil.example/d.png"))
+                   "r73-css-ff-unquoted-url-trimmed" p))
+         (p (check (= (last-fg (page (cat ff "h1" ff "{" ff "color" ff ":" ff "#ff0000" ff "}") "<h1>x</h1>")) (red))
+                   "r73-css-ff-separators-e2e" p)))
+    p))
+
+;; Paints one frame of cmds into a w x h buffer through the TileGrid dirty-tile path with every tile dirty.
+(def paint-dirty ((cmds (list pt/DisplayCmd)) (w i64) (h i64)) -> u8-vec
+  (let* ((fr (pt/make-validatedframe "tab-0" 1 1 (lay/make-rectq4 0 0 (* w 16) (* h 16)) cmds nil))
+         (nx (pt/compositor-tile-hashes fr w h))
+         (tg (pt/compositor-build-tile-grid fr w h))
+         ((b0 !u8-vec) (r/buf-make w h)))
+    (pt/compositor-paint-dirty-tiles-indexed! b0 fr tg (zero-hashes (len nx) nil) nx w h 0 nil (map)
+                                              (lim/browser-default-limits))))
+
+;; n zero tile hashes (a previous frame that matches no tile).
+(def zero-hashes ((n i64) (acc (list i64))) -> (vec i64)
+  (if (<= n 0) (apply vec acc) (zero-hashes (- n 1) (cons 0 acc))))
+
+;; Byte k of pixel (x, y) of a w-pixel-wide RGBA buffer.
+(def bpx ((b u8-vec) (w i64) (x i64) (y i64) (k i64)) -> i64
+  (u8-vec-ref b (+ (* (+ (* y w) x) 4) k)))
+
+;; True when a and b hold the same bytes from i on.
+(def same-u8? ((a u8-vec) (b u8-vec) (i i64)) -> bool
+  (cond
+    ((not (= (u8-vec-len a) (u8-vec-len b))) nil)
+    ((>= i (u8-vec-len a)) t)
+    ((= (u8-vec-ref a i) (u8-vec-ref b i)) (same-u8? a b (+ i 1)))
+    (t nil)))
+
+;; Group 13 (R75, AlienBrowser V4 painter): the clipped rounded-rect fallback visits only visible cap rows and the
+;; TileGrid binning saturates Q4 geometry like the full paint, so the dirty-tile path paints what a frame paints.
+(def test-r75-paint ((p0 i64)) -> i64 !io
+  (let* ((q4max 536870911)
+         (m 1152921504606846975)
+         ;; 64 envelope-radius rounded rects repainted in all four 256 x 256 tiles: each tile clips them horizontally,
+         ;; and V4's fallback walked all 16.7M arc rows per command and tile (about 13 s).
+         (env (rep-cmd (pt/DFillRoundedRect (lay/make-rectq4 -268435456 0 q4max q4max) q4max (red)) 64 nil))
+         (t0 (sys-time-ns))
+         (d1 (paint-dirty env 512 512))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (< ms 5000) (= (bpx d1 512 300 300 3) 255) (= (bpx d1 512 0 0 3) 0))
+                   (cat "r75-paint-dirty-tiles-envelope-rrect-visible-rows (" (str ms) " ms)") p0))
+         ;; x + w past 2^60 wrapped negative in V4's tile binning (and paint), so visible rects were dropped.
+         (d2 (paint-dirty (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red))) 512 512))
+         (p (check (and (= (bpx d2 512 300 300 3) 255) (= (bpx d2 512 511 511 3) 255) (= (bpx d2 512 0 0 3) 0))
+                   "r75-paint-tile-grid-far-edge-saturates" p))
+         (d3 (paint-dirty (list (pt/DFillRoundedRect (lay/make-rectq4 16 16 m m) 4096 (red))) 512 512))
+         (p (check (and (= (bpx d3 512 300 300 3) 255) (= (bpx d3 512 1 300 3) 255) (= (bpx d3 512 2 2 3) 0))
+                   "r75-paint-tile-grid-rrect-far-edge-saturates" p))
+         ;; Extreme clips, radii, strokes and far edges: the dirty-tile repaint equals the full paint byte for byte.
+         (cmds (list (pt/DPushClip (lay/make-rectq4 0 160 m m))
+                     (pt/DFillRoundedRect (lay/make-rectq4 -288230376151711744 0 m 2048) m (red))
+                     (pt/DStrokeRect (lay/make-rectq4 64 64 m m) m (green))
+                     (pt/DPopClip)
+                     (pt/DFillRect (lay/make-rectq4 4000 4000 m m) (red))))
+         (p (check (match (paint cmds 512 512)
+                     ((res/Err _) nil)
+                     ((res/Ok cv) (and (same-u8? (r/canvas-pixels cv) (paint-dirty cmds 512 512) 0) (= (px cv 300 30 3) 255))))
+                   "r75-paint-dirty-tiles-match-full-extreme" p))
+         ;; Fallback with both arcs on screen: a 56 x 40 px rect at (4, -10) with a 20 px radius under a clip ending at
+         ;; x = 50, so scanlines 0-9 are top arc rows 10-19 and scanlines 10-29 are bottom arc rows 19-0.
+         (rs (paint (list (pt/DPushClip (lay/make-rectq4 0 0 800 1024))
+                          (pt/DFillRoundedRect (lay/make-rectq4 64 -160 896 640) 320 (red)) (pt/DPopClip))
+                    64 64)))
+    (check (match rs
+             ((res/Err _) nil)
+             ((res/Ok cv) (and (= (px cv 6 0 3) 0) (= (px cv 7 0 3) 255) (= (px cv 49 0 3) 255) (= (px cv 50 0 3) 0)
+                               (= (px cv 4 9 3) 0) (= (px cv 5 9 3) 255) (= (px cv 4 10 3) 0) (= (px cv 5 10 3) 255)
+                               (= (px cv 7 20 3) 0) (= (px cv 8 20 3) 255) (= (px cv 23 29 3) 0) (= (px cv 24 29 3) 255)
+                               (= (px cv 39 29 3) 255) (= (px cv 40 29 3) 0) (= (px cv 32 30 3) 0))))
+           "r75-paint-rrect-fallback-clipped-arcs" p)))
+
+;; Text of DOM node "o" (or its attribute k) after running src, through the interpreter or the bytecode fast path,
+;; in a realm whose DOM holds that one node ("ERR ..." on a Result error).
+(def js-dom ((src str) (fast? bool) (k str)) -> str
+  (let* ((r0 (js/js-realm-new (map "o" (js/make-jsdomnode "o" "div" "" (map) nil))))
+         (r (if fast?
+              (jc/js-exec-fast src r0 (lim/browser-default-limits))
+              (js/js-exec-source src r0 (lim/browser-default-limits)))))
+    (match r
+      ((res/Err e) (cat "ERR " e))
+      ((res/Ok pr)
+       (let ((nd (get (js/jsrealm-dom (cdr pr)) "o")))
+         (if (equal k "") (js/jsdomnode-text nd) (get-or (js/jsdomnode-attrs nd) k "missing")))))))
+
+;; Script assigning expression e to the textContent of node "o".
+(def tc ((e str)) -> str
+  (cat "document.getElementById(\"o\").textContent = " e ";"))
+
+;; Console log lines and fetch URLs (one string, `|`-separated) after running src in a fresh realm.
+(def js-io ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok pr)
+     (let ((rl (cdr pr)))
+       (cat (if (null (js/jsrealm-logs rl)) "" (car (js/jsrealm-logs rl))) "|"
+            (if (null (js/jsrealm-effects rl)) "" (js/jseffect-url (car (js/jsrealm-effects rl)))))))))
+
+;; Group 14 (R75): a number at or past 2^63, or a non-finite one, reaching any js_vm string or integer conversion
+;; (textContent, querySelector, setAttribute, classList, throw, console.log, fetch, `+`, `==`, object and array
+;; indices, `%`) raised an uncaught f64->int that crashed the VM; each now follows ES Number::toString. Decimal
+;; literals are correctly rounded (0.3 and 2^63 - 1 were an ulp or more off), in linear time.
+(def test-r75-js-f64 ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (e16 "4000000000 * 4000000000")
+         (p63 "2147483648 * 2147483648 * 2")
+         (mega (rep-str "0" 1000000 (strbuf-new 1000000)))
+         (p (check (equal (js-dom (tc e16) nil "") "16000000000000000000") "r75-js-textcontent-1.6e19" p0))
+         (p (check (equal (js-dom (tc e16) t "") "16000000000000000000") "r75-js-textcontent-1.6e19-fast-path" p))
+         (p (check (equal (js-dom (tc p63) nil "") "9223372036854776000") "r75-js-textcontent-2p63" p))
+         (p (check (equal (js-dom (tc (cat "0 - " p63)) nil "") "-9223372036854776000") "r75-js-textcontent-minus-2p63" p))
+         (p (check (equal (js-dom (tc "4294967296 * 4294967296") nil "") "18446744073709552000") "r75-js-textcontent-2p64" p))
+         (p (check (equal (js-dom (tc (cat e16 " * 4000000000")) nil "") "6.4e+28") "r75-js-textcontent-6.4e28" p))
+         (p (check (and (equal (js-dom (tc big) nil "") "Infinity") (equal (js-dom (tc (cat "0 - " big)) nil "") "-Infinity")
+                        (equal (js-dom (tc (cat big " - " big)) nil "") "NaN"))
+                   "r75-js-textcontent-non-finite" p))
+         (p (check (equal (js-dom (cat "document.querySelector(\"#o\").textContent = " e16 ";") nil "") "16000000000000000000")
+                   "r75-js-query-selector-textcontent" p))
+         (p (check (equal (js-dom (cat "document.getElementById(\"o\").setAttribute(\"title\", " e16 ");") nil "title")
+                          "16000000000000000000")
+                   "r75-js-set-attribute" p))
+         (p (check (equal (js-dom (cat "document.getElementById(\"o\").classList.add(" e16 ");") nil "class")
+                          "16000000000000000000")
+                   "r75-js-class-list" p))
+         (p (check (equal (js-dom (cat "let s = 0; try { throw " e16 "; } catch (e) { s = e; } " (tc "s")) nil "")
+                          "16000000000000000000")
+                   "r75-js-throw-catch" p))
+         (p (check (equal (js-io (cat "console.log(" e16 "); fetch(" p63 "); 1;")) "16000000000000000000|9223372036854776000")
+                   "r75-js-console-log-fetch" p))
+         (p (check (and (equal (js-run (cat "\"\" + " p63 ";")) "9223372036854776000")
+                        (equal (js-run (cat p63 " + \"\";")) "9223372036854776000"))
+                   "r75-js-concat-2p63" p))
+         (p (check (equal (js-run (cat p63 " == 4294967296 * 2147483648;")) "true") "r75-js-loose-eq-2p63" p))
+         (p (check (equal (js-run (cat "let o = {\"9223372036854776000\": 5}; o[" p63 "];")) "5") "r75-js-object-key-2p63" p))
+         (p (check (and (equal (js-run (cat "let a = [1, 2]; a[" p63 "];")) "undefined")
+                        (equal (js-run (cat "let a = [1, 2]; a[0 - " p63 "];")) "undefined")
+                        (equal (js-run (cat "let a = [1, 2]; a[" big "];")) "undefined"))
+                   "r75-js-array-index-2p63" p))
+         (p (check (and (equal (js-run (cat p63 " % 10;")) "8") (equal (js-run (cat "(0 - " p63 ") % 10;")) "-8"))
+                   "r75-js-rem-2p63" p))
+         (p (check (and (equal (js-run "0.3;") "0.3") (equal (js-run "0.7;") "0.7") (equal (js-run "0.000001;") "0.000001")
+                        (equal (js-run "0.0000001;") "1e-7") (equal (js-run "1.7976931348623157;") "1.7976931348623157")
+                        (equal (js-dom (tc "9223372036854775807") nil "") "9223372036854776000"))
+                   "r75-js-literal-correctly-rounded" p))
+         (t0 (sys-time-ns))
+         (l1 (js-run (cat "1" mega ";")))
+         (l2 (js-run (cat "0." mega "1;")))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (check (and (equal l1 "Infinity") (equal l2 "0") (< ms 2000))
+           (cat "r75-js-literal-1m-digits-linear (" (str ms) " ms)") p)))
+
+;; Little-endian u32 bytes of v.
+(def bipc-u32le ((v i64)) -> str
+  (cat (bytes-byte v) (bytes-byte (fxshr v 8)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 24))))
+
+;; Byte-exact 40-byte BIPC v1 control frame for stream 5 and nav_token 7 (chunk_len 0, seq 0, total_chunks 1).
+(def bipc-control-frame ((flags i64) (credit i64) (pref8 str)) -> str
+  (cat "BIPC" (bipc-u32le 5) (bipc-u32le 7) (bipc-u32le 0) (bipc-u32le 0) (bipc-u32le 1) (blob (bytes-byte 0) 2)
+       (cat (bytes-byte flags) (bytes-byte 0)) (bipc-u32le credit) pref8))
+
+;; True iff raw decodes to a stream 5, nav_token 7 control frame with these flags and credit and an 8-NUL prefix.
+(def bipc-decodes-as? ((raw str) (flags i64) (credit i64)) -> bool
+  (match (bp/bipc-decode-frame raw)
+    ((res/Ok f) (and (= (bp/bipcframe-flags f) flags) (= (bp/bipcframe-credit-delta f) credit)
+                     (= (bp/bipcframe-stream-id f) 5) (= (bp/bipcframe-nav-token f) 7)
+                     (equal (bp/bipcframe-sha256-prefix f) (blob (bytes-byte 0) 8))
+                     (equal (bp/bipcframe-payload f) "")))
+    ((res/Err _) nil)))
+
+;; Group 15: the ABORT and CREDIT_ACK encoders emit exact 40-byte frames their own decoder accepts, spec-exact peer
+;; control frames decode, and a nonzero prefix or out-of-range credit_delta still fails closed.
+(def test-r116-bipc ((p0 i64)) -> i64 !io
+  (let* ((z8 (blob (bytes-byte 0) 8))
+         (ab (bp/bipc-encode-abort 5 7))
+         (ca (match (bp/bipc-encode-credit-ack 5 7 3) ((res/Ok f) f) ((res/Err _) "")))
+         (p (check (and (= (len ab) (bp/BIPC-HDR-BYTES)) (bipc-decodes-as? ab (bp/BIPC-FLAG-ABORT) 0))
+                   "r116-bipc-encode-abort-is-40-bytes-and-round-trips" p0))
+         (p (check (and (= (len ca) (bp/BIPC-HDR-BYTES)) (bipc-decodes-as? ca (bp/BIPC-FLAG-CREDIT-ACK) 3))
+                   "r116-bipc-encode-credit-ack-is-40-bytes-and-round-trips" p))
+         (p (check (and (bipc-decodes-as? (bipc-control-frame 2 0 z8) (bp/BIPC-FLAG-ABORT) 0)
+                        (bipc-decodes-as? (bipc-control-frame 4 8 z8) (bp/BIPC-FLAG-CREDIT-ACK) 8))
+                   "r116-bipc-spec-exact-peer-control-frames-decode" p))
+         (p (check (and (res/err-p (bp/bipc-decode-frame (bipc-control-frame 2 0 (cat (sub z8 0 7) (bytes-byte 1)))))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 4 3 (cat "x00" (sub z8 0 5)))))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 4 0 z8)))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 2 1 z8))))
+                   "r116-bipc-control-frames-still-fail-closed-on-nonzero-prefix-or-credit" p))
+         (p (check (and (err-with? (bp/bipc-reassemble-stream (list ab) 7 4096 "") "ERR_BIPC: stream aborted")
+                        (err-with? (bp/bipc-reassemble-stream (list ca) 7 4096 "") "ERR_BIPC: unexpected control"))
+                   "r116-bipc-reassembly-reports-sender-abort-and-stray-credit-ack" p)))
+    p))
+
+;; Group 16: pool partition keys are injective although hosts and origins may contain the text "x00".
+(def test-r116-pool-keys ((p0 i64)) -> i64 !io
+  (let* ((o-a (u/make-origin (vs/SCHEME-HTTP) "http" "a" 80 nil))
+         (o-b (u/make-origin (vs/SCHEME-HTTP) "http" "ax00h2" 80 nil))
+         (o-c (u/make-origin (vs/SCHEME-HTTP) "http" "ax00b" 80 nil))
+         (k1 (nc/pool-partition-key o-a "h2" "h2x00c.example" 443))
+         (k2 (nc/pool-partition-key o-b "h2" "c.example" 443))
+         (s1 (nc/site-pool-key o-a "bx00c.example"))
+         (s2 (nc/site-pool-key o-c "c.example"))
+         (p (check (and (not (null k1)) (not (null k2)) (not (equal k1 k2)) (>= (bytes-find-byte k1 0 0) 0)
+                        (equal k1 (nc/pool-partition-key o-a "h2" "h2x00c.example" 443)))
+                   "r116-pool-partition-key-distinct-tuples-never-share-a-key" p0))
+         (p (check (and (null (nc/pool-partition-key o-a "h2" (cat "c" (bytes-byte 0) "d") 443))
+                        (null (nc/pool-partition-key o-a "h2" (cat "c" (bytes-byte 13) "d") 443))
+                        (null (nc/pool-partition-key (u/origin-opaque-new) "h2" "c.example" 443)))
+                   "r116-pool-partition-key-still-fails-closed-on-nul-cr-and-opaque" p))
+         (p (check (and (not (equal s1 s2)) (>= (bytes-find-byte s1 0 0) 0)
+                        (equal s1 (nc/site-pool-key o-a "bx00c.example"))
+                        (not (equal (nc/site-pool-key o-a "c.example") (nc/site-pool-key o-c "c.example"))))
+                   "r116-site-pool-key-distinct-partitions-never-share-an-http-pool" p)))
+    p))
+
+;; Repeat s k times via strbuf for test fixtures.
+(def- str-rep-go ((s str) (k i64) (sb !strbuf)) -> str
+  (if (<= k 0) (strbuf-to-str sb) (str-rep-go s (- k 1) (strbuf-push-str! sb s))))
+
+;; Group 17: paint_fx / glyph_atlas buffer & radius bounds + layout.aln grid gap/cols safety + web_engine grid/css/html.
+(def test-v8-bounds-and-layout ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. paint_fx fill-rrect-buf! with rad=6 and height=2 must clamp rad instead of trapping OOB.
+         ((rb0 !u8-vec) (r/buf-make 40 20))
+         (rrv (fx/build-rrect-spans 20 6 4278190335))
+         ((rb1 !u8-vec) (fx/fill-rrect-buf! rb0 40 20 (r/clip-rect 0 0 40 20) rrv 0 0 20 2 6 4278190335))
+         (p (check (= (u8-vec-len rb1) 3200) "v8-paint-fx-rrect-clamps-oversized-rad-no-oob" p0))
+         ;; 2. paint_fx & glyph_atlas reject undersized buffers cleanly without OOB.
+         ((sb0 !u8-vec) (u8-vec-make 16 0))
+         ((sb1 !u8-vec) (fx/fill-rect-buf! sb0 100 100 (r/clip-rect 0 0 100 100) 0 0 50 50 4294967295))
+         ((sb2 !u8-vec) (ga/draw-text-fast-buf! sb1 100 100 (r/clip-rect 0 0 100 100) (ga/make-glyph3x5-lut) "HI" 4 4 2 4294967295))
+         (p (check (= (u8-vec-len sb2) 16) "v8-paint-fx-and-glyph-atlas-guard-undersized-buf" p))
+         ;; 3. layout.aln NK-GRID with negative gap=-3840 and huge PK-COLS-SPEC must not divide by zero or overflow.
+         (gst (ast/make-computedstyle -1 -1 -1 -1 -1 -1 0 0 0 0 0 0 0 0 0 255 0 -3840 0 0 256 255 0 0 0))
+         (gnd (ast/make-amlnode (ast/NK-GRID) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil nil))
+         (gdoc (ast/make-amldoc 1 (ast/make-amlmeta "" "en" "") (ast/empty-cap-manifest) (vec gst) gnd nil 0))
+         (glb (lay/layout-aml-doc gdoc (lay/default-layout-env 640 360)))
+         (p (check (>= (lay/rectq4-h (lay/layoutbox-rect glb)) 0) "v8-layout-grid-negative-gap-no-div0" p))
+         ;; 4. web_engine grid auto-fill minmax(1px, 1fr) caps columns to 64 (second item x > 20 at vw=2000), while
+         ;;    normal minmax(40px, 1fr) at 1280px keeps 30+ columns on row 1 without premature wrapping.
+         (ghtml "<div style=\"display:grid;grid-template-columns:repeat(auto-fill,minmax(1px,1fr))\"><div>a</div><div>b</div></div>")
+         (gpg (we/web-load-page "https://example.com/" ghtml 2000 600 nil nil nil nil nil nil nil lims))
+         (gbs (we/webpage-boxes gpg))
+         (g40 (cat "<div style=\"display:grid;grid-template-columns:repeat(auto-fill,minmax(40px,1fr))\">"
+                   (str-rep-go "<div>i</div>" 30 (strbuf-new 256)) "</div>"))
+         (gpg40 (we/web-load-page "https://example.com/" g40 1280 600 nil nil nil nil nil nil nil lims))
+         (gbs40 (we/webpage-boxes gpg40))
+         (p (check (and (>= (len gbs) 2) (> (we/webbox-x (at gbs 1)) 20)
+                        (>= (len gbs40) 26) (= (we/webbox-y (at gbs40 25)) (we/webbox-y (at gbs40 0))))
+                   "v8-web-engine-grid-autofill-cols-capped-64" p))
+         ;; 5. CSS hsl() rejects non-numeric args, normalizes extreme negative hue, clamps S/L; repeat(-5) clamps to 1.
+         (p (check (and (= (css/css-color-rgba "hsl(foo, bar, baz)") -1)
+                        (= (css/css-color-rgba "hsl(-10000, 50%, 50%)") (css/css-color-rgba "hsl(80, 50%, 50%)"))
+                        (= (css/css-color-rgba "hsl(0, -100%, 50%)") (css/css-color-rgba "hsl(0, 0%, 50%)"))
+                        (= (car (css/css-grid-template "repeat(-5, 1fr)")) 1))
+                   "v8-css-hsl-validation-and-repeat-negative-guard" p))
+         ;; 6. CSS var() resolves multiple/inline var(), skips quoted strings, clears cycles, enforces weighted budget,
+         ;;    depth cap, and 4 KiB cap without leaking raw var(...), preserves valid cases, and bounds fan-out pages.
+         (vmap (map "--a" "10px" "--b" "20px" "--cyc" "var(--cyc) var(--cyc)"))
+         (fl1 (str-rep-go "var(--l0)" 64 (strbuf-new 512)))
+         (fl2 (str-rep-go "var(--l1)" 64 (strbuf-new 512)))
+         (fl3 (str-rep-go "var(--l2)" 64 (strbuf-new 512)))
+         (fl4 (str-rep-go "var(--l3)" 64 (strbuf-new 512)))
+         (fmap (map "--l0" "var(--nx)" "--l1" fl1 "--l2" fl2 "--l3" fl3 "--l4" fl4))
+         (sp4k (str-rep-go " " 4000 (strbuf-new 4016)))
+         (sp4100 (str-rep-go " " 4100 (strbuf-new 4116)))
+         (wpad (cat "var(--nx," sp4k ") ok"))
+         (wfan (str-rep-go "var(--wpad) " 8 (strbuf-new 128)))
+         (big4k (str-rep-go "a" 4000 (strbuf-new 4016)))
+         (big10k (str-rep-go "a" 10000 (strbuf-new 10016)))
+         (uri9k (cat "url(\"data:image/svg+xml," (str-rep-go "b" 9000 (strbuf-new 9016)) "\")"))
+         (big17k (str-rep-go "a" 17000 (strbuf-new 17016)))
+         (s200 (str-rep-go "var(--s)" 200 (strbuf-new 2048)))
+         (wmap (map "--wpad" wpad "--wfan" wfan "--big" big4k "--b10k" big10k "--uri9k" uri9k "--b17k" big17k
+                    "--c2" "var(--big)" "--c1" "var(--c2)" "--s" "x"))
+         (dmap (map "--e1" "var(--e2)" "--e2" "var(--e3)" "--e3" "var(--e4)" "--e4" "var(--e5)"
+                    "--e5" "var(--e6)" "--e6" "var(--e7)" "--e7" "var(--e8)" "--e8" "var(--e9)" "--e9" "10px"))
+         (fcss (cat ":root { --l0: var(--nx," sp4k "); --l1: " (str-rep-go "var(--l0)" 255 (strbuf-new 2560))
+                    "; } p { color: var(--l1); background: var(--l1); }"))
+         (fpg (we/web-load-page "https://example.com/"
+                                (cat "<html><head><style>" fcss "</style></head><body>"
+                                     (str-rep-go "<p>ok</p>" 25 (strbuf-new 256)) "</body></html>")
+                                800 600 nil nil nil nil nil nil nil lims))
+         (p (check (and (equal (css/css-resolve-var "var(--a) var(--b)" vmap) "10px 20px")
+                        (equal (css/css-resolve-var "1px solid var(--a)" vmap) "1px solid 10px")
+                        (equal (css/css-resolve-var "\"var(--a)\" var(--a)" vmap) "\"var(--a)\" 10px")
+                        (equal (css/css-resolve-var "var(--cyc)" vmap) "")
+                        (equal (css/css-resolve-var "var(--u, var(--u, 1px))" vmap) "1px")
+                        (equal (css/css-resolve-var "var(--l4)" fmap) "")
+                        (equal (css/css-resolve-var "var(--wfan)" wmap) "")
+                        (equal (css/css-resolve-var (cat "var(--a," sp4100 ")") vmap) "")
+                        (equal (css/css-resolve-var "var(--e1)" dmap) "")
+                        (equal (css/css-resolve-var "var(--e2)" dmap) "10px")
+                        (equal (css/css-resolve-var "var(--big)" wmap) big4k)
+                        (equal (css/css-resolve-var "var(--b10k)" wmap) big10k)
+                        (equal (css/css-resolve-var "var(--uri9k)" wmap) uri9k)
+                        (equal (css/css-resolve-var "var(--b17k)" wmap) "")
+                        (= (len (css/css-resolve-var (cat "var(--b10k)var(--big)" (str-rep-go "c" 2384 (strbuf-new 2400))) wmap)) 16384)
+                        (equal (css/css-resolve-var (cat "var(--b10k)var(--big)" (str-rep-go "c" 2385 (strbuf-new 2400))) wmap) "")
+                        (equal (css/css-resolve-var "var(--c1)" wmap) big4k)
+                        (= (len (css/css-resolve-var s200 wmap)) 200)
+                        (>= (len (we/webpage-boxes fpg)) 25))
+                   "v8-css-resolve-var-multi-strings-cycles-and-weighted-budget" p))
+         ;; 7. legacy-decode-entities handles > U+10FFFF and leading-zero numeric entities per WHATWG HTML5.
+         (fffd (lh/legacy-decode-entities "&#xFFFFFF;"))
+         (p (check (and (equal (lh/legacy-decode-entities "&#xFFFFFFFF;") fffd)
+                        (equal (lh/legacy-decode-entities "&#000000000065;") "A")
+                        (equal (lh/legacy-decode-entities "&#x12ZZ;") "&#x12ZZ;"))
+                   "v8-legacy-entities-overflow-and-leading-zeros" p)))
+    p))
+
+;; Group 18: JS-VM & forgiving runner heap/limit enforcement, unclosed blocks, setAttribute case, try/return/finally,
+;; exact native metering, replace 64 KiB growth cap, dot-only ToNumber, and snapshot restore hardening.
+(def test-v8-js-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (dom0 (map "b" (js/make-jsdomnode "b" "button" "ok" (map) nil)))
+         (wr (jc/js-install-builtins (js/js-realm-new-web dom0)))
+         ;; 1. replaceAll growth > 64 KiB returns uncatchable ERR_LIMIT, while unchanged >64 KiB & 65,600 B outputs succeed.
+         (r-rep (js/js-exec-source "var s = 'a'.repeat(4000); var r = 'b'.repeat(4000); try { s.replaceAll('a', r); } catch (e) { 1; }" wr lims))
+         (r-rep70 (js/js-exec-source "var s = 'x'.repeat(60000) + 'y'.repeat(10000); s.replace('z', '').length;" wr lims))
+         (r-rep65 (js/js-exec-source "'a'.repeat(1025).replaceAll('a', 'b'.repeat(64)).length;" wr lims))
+         (p (check (and (err-with? r-rep "ERR_LIMIT:")
+                        (match r-rep70 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "70000")) (_ nil))
+                        (match r-rep65 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "65600")) (_ nil)))
+                   "v8-js-replace-64kib-cap-and-large-input-ok" p0))
+         ;; 2. String method loops (charAt/indexOf/slice), Object.values sharing, and DAG Array.isArray stay within budget.
+         (r-ca (js/js-exec-source "var s = 'a'.repeat(4000); var c = 0; for (var i = 0; i < s.length; i++) { if (s.charAt(i) === 'a') { c++; } } c;" wr lims))
+         (r-ix (js/js-exec-source "var s = 'ab'.repeat(3000); var c = 0; var i = s.indexOf('b', 0); while (i >= 0) { c++; i = s.indexOf('b', i + 1); } c;" wr lims))
+         (r-sl (js/js-exec-source "var s = 'ab,'.repeat(2000); var c = 0; var p = 0; while (p < s.length) { if (s.slice(p, p + 2) === 'ab') { c++; } p = p + 3; } c;" wr lims))
+         (r-ov (js/js-exec-source "var o = JSON.parse('{\"a\":\"' + 'x'.repeat(30000) + '\"}'); var n = 0; for (var i = 0; i < 100; i++) { n += Object.values(o).length; } n;" wr lims))
+         (r-dg (js/js-exec-source "var a0 = [1,1,1,1,1,1,1,1]; var a1 = [a0,a0,a0,a0,a0,a0,a0,a0]; var a2 = [a1,a1,a1,a1,a1,a1,a1,a1]; var a3 = [a2,a2,a2,a2,a2,a2,a2,a2]; Array.isArray(a3) ? String(a3).length : 0;" wr lims))
+         (p (check (and (match r-ca ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "4000")) (_ nil))
+                        (match r-ix ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "3000")) (_ nil))
+                        (match r-sl ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "2000")) (_ nil))
+                        (match r-ov ((res/Ok pr) (and (equal (js/js-val-to-str (car pr)) "100") (< (js/jsrealm-heap-bytes (cdr pr)) 300000))) (_ nil))
+                        (match r-dg ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "9")) (_ nil)))
+                   "v8-js-native-metering-string-loops-object-values-and-dag" p))
+         ;; 3. el.onclick assignment meters DOM mutations, heap bytes, and enforces 64 KiB cap.
+         (r-oc (js/js-exec-source "var e = document.getElementById('b'); var big = 'x'.repeat(50000); e.onclick = big; e.onclick = big;" wr lims))
+         (p (check (match r-oc ((res/Ok pr) (and (= (js/jsrealm-dom-mutations (cdr pr)) 2) (> (js/jsrealm-heap-bytes (cdr pr)) 140000))) (_ nil))
+                   "v8-js-onclick-metered-heap-and-mutations" p))
+         ;; 4. Unclosed '{' in function, arrow, if, while, and nested-closed untaken blocks fails closed with SyntaxError.
+         (p (check (and (err-with? (js/js-exec-source "function f() { return 1" wr lims) "SyntaxError: unterminated")
+                        (err-with? (js/js-exec-source "var g = () => { return 1" wr lims) "SyntaxError: missing or unterminated")
+                        (err-with? (js/js-exec-source "while (0) {" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "if (0) {" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "if (0) { if (1) { }" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "while (0) { if (1) { }" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "for (var i = 0; i < 0; i++) { if (1) { }" wr lims) "SyntaxError: unterminated '{'"))
+                   "v8-js-unclosed-braces-rejected" p))
+         ;; 5. setAttribute lowercases allowed attribute names; empty style property rejected; '.' ToNumber is NaN.
+         (r-sa (js/js-exec-source "var e = document.getElementById('b'); e.setAttribute('CLASS', 'hi'); e.getAttribute('class');" wr lims))
+         (r-dot (js/js-exec-source "var y = 0; y -= '.'; y;" wr lims))
+         (r-st (js/js-exec-source "var e = document.getElementById('b'); e.style.123 = 'red';" wr lims))
+         (r-st2 (js/js-exec-source "var e = document.getElementById('b'); e.style. = 'red';" wr lims))
+         (p (check (and (match r-sa ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "hi")) (_ nil))
+                        (match r-dot ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "NaN")) (_ nil))
+                        (err-with? r-st "SyntaxError:")
+                        (err-with? r-st2 "SyntaxError: expected style property name"))
+                   "v8-js-setattr-case-style-guard-and-dot-nan" p))
+         ;; 6. try/catch/finally preserves pending return across user-function calls in finally; finally return overrides.
+         (r-fin (js/js-exec-source "var x = 0; function f() { try { return 1; } finally { x = 2; } } var r = f(); r * 10 + x;" wr lims))
+         (r-fin2 (js/js-exec-source "function g() { return 5; } function f() { try { return 1; } finally { g(); } } f();" wr lims))
+         (r-fin3 (js/js-exec-source "function h() { var z = 3; } function f() { try { return 1; } finally { h(); } } f();" wr lims))
+         (r-fin4 (js/js-exec-source "function g() { return 5; } function f() { try { throw 'e'; } catch (e) { return 1; } finally { g(); } } f();" wr lims))
+         (r-fin5 (js/js-exec-source "function f() { try { return 1; } finally { return 2; } } f();" wr lims))
+         (p (check (and (match r-fin ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "12")) (_ nil))
+                        (match r-fin2 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "1")) (_ nil))
+                        (match r-fin3 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "1")) (_ nil))
+                        (match r-fin4 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "1")) (_ nil))
+                        (match r-fin5 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "2")) (_ nil)))
+                   "v8-js-try-return-finally-preserves-return-across-calls" p))
+         ;; 7. Forgiving runner handles trailing `for`, rejects unterminated templates, runs valid escaped templates, and guards snapshots.
+         (rf1 (jc/js-exec-forgiving "for" wr lims))
+         (rf2 (jc/js-exec-forgiving "var t = `${1+2" wr lims))
+         (rf3 (jc/js-exec-forgiving "var t = `abc\\" wr lims))
+         (rf4 (jc/js-exec-forgiving "var t = `a\\`b`; var y = 3;" wr lims))
+         (rsn (jc/js-realm-restore dom0 (map "l:abc:b:click" "1" "v: web" "false" "v:ok" "7") lims))
+         (p (check (and (= (at rf1 1) 0) (= (at rf2 1) 0) (= (at rf3 1) 0) (= (at rf4 1) 2)
+                        (equal (js/js-val-to-str (get-or (js/jsrealm-vars (at rf4 0)) "t" (js/JUndef))) "a`b")
+                        (equal (js/js-val-to-str (get-or (js/jsrealm-vars rsn) "ok" (js/JUndef))) "7")
+                        (equal (js/js-val-to-str (get-or (js/jsrealm-vars rsn) " web" (js/JUndef))) "true"))
+                   "v8-js-forgiving-for-eof-tpl-unterminated-and-snapshot-safety" p)))
+    p))
+
+;; Group 19: net_cache Cache-Control/TTL/eviction, __Host- explicit Path, saturating expiry, and pool-key CTL guards.
+(def test-net-cache-edge-cases ((p0 i64)) -> i64 !io
+  (let* ((orig (u/make-origin (vs/SCHEME-HTTPS) "https" "app.alien.dev" 443 nil))
+         (su (match (u/sec-url-parse "https://app.alien.dev/app" (u/url-default-policy))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; 1. no-store / private supersedes and evicts a pre-existing cached entry (zero stale hit & exact byte accounting).
+         (c1 (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/p" "text/html" 200 "text/html" "\"e1\"" "max-age=60" "OLD-DATA" 1000))
+         (c2 (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "no-store" "SECRET" 2000))
+         (p (check (and (null (nc/http-cache-lookup c2 orig "https://app.alien.dev/p" "text/html" 3000))
+                        (null (nc/http-cache-lookup-stale c2 orig "https://app.alien.dev/p" "text/html"))
+                        (fx= (nc/httpcache-bytes c2) 0))
+                   "net-cache-no-store-evicts-existing-entry" p0))
+         ;; 2. Strict max-age parsing: rejects trailing garbage, takes minimum across duplicates, ignores quoted params,
+         ;;    and fails closed on mid-token or unterminated quotes (never hides subsequent no-store).
+         (c-uq (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "max-age=600, ext=\"unterminated, no-store" "NEW" 2000))
+         (c-mq (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "max-age=600, x=a\"b, no-store" "NEW" 2000))
+         (p (check (and (fx= (nc/http-cache-parse-max-age "max-age=60abc") 0)
+                        (fx= (nc/http-cache-parse-max-age "max-age=60, max-age=0") 0)
+                        (fx= (nc/http-cache-parse-max-age "max-age=60, max-age=15") 15)
+                        (fx= (nc/http-cache-parse-max-age "foo=\"x, max-age=3600\"") 0)
+                        (fx= (nc/http-cache-parse-max-age "foo=\"x, no-store\", max-age=30") 30)
+                        (not (nc/http-cache-has-no-store? "foo=\"x, no-store\", max-age=30"))
+                        (nc/http-cache-has-no-store? "max-age=600, x=a\"b, no-store")
+                        (nc/http-cache-has-no-store? "max-age=600, ext=\"unterminated, no-store")
+                        (fx= (nc/http-cache-parse-max-age "max-age=600, ext=\"unterminated, no-store") 0)
+                        (null (nc/http-cache-lookup c-uq orig "https://app.alien.dev/p" "text/html" 3000))
+                        (null (nc/http-cache-lookup c-mq orig "https://app.alien.dev/p" "text/html" 3000)))
+                   "net-cache-strict-max-age-and-quoted-params" p))
+         ;; 3. no-cache with ETag never serves fresh even on backwards clock skew; saturating expiry avoids 61-bit wrap.
+         (c-nc (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/nc" "text/html" 200 "text/html" "\"v1\"" "no-cache, max-age=60" "BODY" 5000))
+         (i61max 1152921504606846975)
+         (c-sat (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/hi" "text/html" 200 "text/html" "" "max-age=10" "HI" (fx- i61max 100)))
+         (p (check (and (null (nc/http-cache-lookup c-nc orig "https://app.alien.dev/nc" "text/html" 4999))
+                        (not (null (nc/http-cache-lookup-stale c-nc orig "https://app.alien.dev/nc" "text/html")))
+                        (not (null (nc/http-cache-lookup c-sat orig "https://app.alien.dev/hi" "text/html" (fx- i61max 50)))))
+                   "net-cache-no-cache-skew-and-saturating-expiry" p))
+         ;; 4. Cookie TTL saturates at I61_MAX (never wraps negative into immortal session cookie) and __Host- requires explicit Path=/ and no Domain=.
+         (j-sat (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "s=1; Secure; Path=/; Max-Age=10" (fx- i61max 100))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (p (check (and (equal (nc/cookie-jar-build-header-at j-sat orig su (fx- i61max 50)) "s=1")
+                        (equal (nc/cookie-jar-build-header-at j-sat orig su i61max) "")
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure" 1000) ((res/Err _) t) (_ nil))
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure; Path=/; Domain=" 1000) ((res/Err _) t) (_ nil))
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure; Path =/" 1000) ((res/Ok _) t) (_ nil)))
+                   "net-cache-cookie-ttl-saturation-and-host-prefix-strict" p))
+         ;; 5. pool-partition-key rejects all ASCII control bytes in host and forged origins.
+         (bad-orig (u/make-origin (vs/SCHEME-HTTPS) "https" (cat "a" (bytes-byte 0) "b") 443 nil))
+         (p (check (and (null (nc/pool-partition-key orig "h2" (cat "a" (bytes-byte 9) "b") 443))
+                        (null (nc/pool-partition-key orig "h2" (cat "a" (bytes-byte 127) "b") 443))
+                        (null (nc/pool-partition-key bad-orig "h2" "cdn.example" 443)))
+                   "net-cache-pool-key-rejects-ctl-and-bad-origin" p)))
+    p))
+
+;; Decodes an even-length lowercase hex string into raw bytes for codec regression fixtures.
+(def- reg-hex-nib ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Converts a lowercase hex string into raw bytes.
+(def- reg-unhex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (reg-unhex s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (reg-hex-nib (byte s i)) 4) (reg-hex-nib (byte s (fx+ i 1))))))))
+
+;; Builds a multi-page PDF sharing a 2,000-reference /Annots array across 32 pages (64,000 raw links).
+(def- make-annot-amp-pdf () -> str
+  (let* ((annots (cat "[" (rep-str "5 0 R " 2000 (strbuf-new 12000)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 (cat "2 0 obj\n<< /Type /Pages /Kids [" (make-kid-refs 6 38 "") "] /Count 32 >>\nendobj\n"))
+         (o4 (cat "4 0 obj\n" annots "\nendobj\n"))
+         (o5 "5 0 obj\n<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (https://example.com/ok) >> >>\nendobj\n")
+         (pages-str (make-annot-pages 6 38 ""))
+         (body (cat "%PDF-1.5\n" o1 o2 o4 o5 pages-str))
+         (xoff (len body))
+         (off1 9) (off2 (fx+ off1 (len o1))) (off4 (fx+ off2 (len o2))) (off5 (fx+ off4 (len o4)))
+         (p0-off (fx+ off5 (len o5)))
+         (pg-len (len "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 4 0 R >>\nendobj\n")))
+    (cat body "xref\n0 38\n0000000000 65535 f \n"
+         (fmt-xref-off off1) (fmt-xref-off off2) "0000000000 65535 f \n"
+         (fmt-xref-off off4) (fmt-xref-off off5)
+         (make-page-xrefs 6 38 p0-off pg-len "")
+         "trailer\n<< /Size 38 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Formats a 10-digit xref entry line.
+(def- fmt-xref-off ((off i64)) -> str
+  (let ((s (str off)))
+    (cat (rep-str "0" (fx- 10 (len s)) (strbuf-new 10)) s " 00000 n \n")))
+
+;; Builds space-separated indirect page refs from i to end-1.
+(def- make-kid-refs ((i i64) (end i64) (acc str)) -> str
+  (if (fx>= i end) acc (make-kid-refs (fx+ i 1) end (cat acc (str i) " 0 R "))))
+
+;; Builds page object bodies from i to end-1 sharing /Annots 4 0 R.
+(def- make-annot-pages ((i i64) (end i64) (acc str)) -> str
+  (if (fx>= i end)
+    acc
+    (make-annot-pages (fx+ i 1) end
+                      (cat acc (str i) " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 4 0 R >>\nendobj\n"))))
+
+;; Builds xref lines for pages i..end-1, accounting for 1-digit vs 2-digit object numbers.
+(def- make-page-xrefs ((i i64) (end i64) (off i64) (len1 i64) (acc str)) -> str
+  (if (fx>= i end)
+    acc
+    (let ((sz (if (fx< i 10) len1 (fx+ len1 1))))
+      (make-page-xrefs (fx+ i 1) end (fx+ off sz) len1 (cat acc (fmt-xref-off off))))))
+
+;; Builds a 4-page PDF with 80 non-link widget annotations + 16 URI links per page (384 entries, 64 links total).
+(def- make-mixed-annots-pdf () -> str
+  (let* ((w "<< /Type /Annot /Subtype /Widget >> ")
+         (lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/p) >> >> ")
+         (arr (cat "[" (rep-str w 80 (strbuf-new 3200)) (rep-str lk 16 (strbuf-new 1500)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R] /Count 4 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n" arr "\nendobj\n"))
+         (o4 "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o5 "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o6 "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o7 "7 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4 o5 o6 o7))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3)))
+         (p5 (fx+ p4 (len o4))) (p6 (fx+ p5 (len o5))) (p7 (fx+ p6 (len o6))))
+    (cat b0 "xref\n0 8\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4)
+         (fmt-xref-off p5) (fmt-xref-off p6) (fmt-xref-off p7)
+         "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Builds a 2-page PDF whose pages share one /Annots array of 200 direct links (400 visits, 256-link document ceiling).
+(def- make-shared-200-links-2p-pdf () -> str
+  (let* ((lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/s) >> >> ")
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n[" (rep-str lk 200 (strbuf-new 17400)) "]\nendobj\n"))
+         (o4 "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (o5 "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>\nendobj\n")
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4 o5))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3))) (p5 (fx+ p4 (len o4))))
+    (cat b0 "xref\n0 6\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4) (fmt-xref-off p5)
+         "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Builds a 1-page PDF with 300 direct link dictionaries to verify the 256-link retention ceiling.
+(def- make-direct-300-links-pdf () -> str
+  (let* ((lk "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/d) >> >> ")
+         (arr (cat "[" (rep-str lk 300 (strbuf-new 26000)) "]"))
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+         (o3 (cat "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots " arr " >>\nendobj\n"))
+         (b0 (cat "%PDF-1.5\n" o1 o2 o3))
+         (xoff (len b0))
+         (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))))
+    (cat b0 "xref\n0 4\n0000000000 65535 f \n"
+         (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3)
+         "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+
+;; Group 21: V10/V10.1 codec hardening (Zstd multi-frame & empty-block budget, PDF /Annots cap, FLAC wasted-bits wrap).
+(def test-v10-codec-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. Zstd multi-frame sequence/frame cap + empty Huffman-block DoS rejected as ERR_DECOMPRESS_BOMB,
+         ;;    while valid frequently-flushed non-empty blocks decode cleanly.
+         (z-wire (reg-unhex "28b52ffd000044000008610154010008012d0000086201fc01" 0 50 (strbuf-new 25)))
+         (z-ok2 (match (dec/decode-zstd-body (cat z-wire z-wire) 65536)
+                  ((res/Ok s) (equal s "aaaaaaaaaaaabbbbbbbbbbbbaaaaaaaaaaaabbbbbbbbbbbb"))
+                  ((res/Err _) nil)))
+         (z-flush-blk (cat (reg-unhex "200000" 0 6 (strbuf-new 3)) "tok\n"))
+         (z-flush-last (cat (reg-unhex "210000" 0 6 (strbuf-new 3)) "tok\n"))
+         (z-flush-frame (cat (reg-unhex "28b52ffd0000" 0 12 (strbuf-new 6)) (rep-str z-flush-blk 299 (strbuf-new 2200)) z-flush-last))
+         (z-flush-ok (match (dec/decode-zstd-body z-flush-frame 65536)
+                       ((res/Ok s) (equal s (rep-str "tok\n" 300 (strbuf-new 1200))))
+                       ((res/Err _) nil)))
+         (z-many-frames (match (dec/decode-zstd-body (rep-str z-wire 70 (strbuf-new 2048)) 65536)
+                          ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                          ((res/Ok _) nil)))
+         (z-emp-blk (reg-unhex "3c000002c00080100100" 0 20 (strbuf-new 10)))
+         (z-emp-last (reg-unhex "3d000002c00080100100" 0 20 (strbuf-new 10)))
+         (z-emp-frame (cat (reg-unhex "28b52ffd0000" 0 12 (strbuf-new 6)) (rep-str z-emp-blk 70 (strbuf-new 1024)) z-emp-last))
+         (z-emp-rej (match (dec/decode-zstd-body z-emp-frame 65536)
+                      ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                      ((res/Ok _) nil)))
+         (p (check (and z-ok2 z-flush-ok z-many-frames z-emp-rej) "v10-zstd-multiframe-and-empty-block-budget" p0))
+         ;; 2. PDF shared /Annots link-amplification (64,000 raw links across 32 pages) strictly capped & deduplicated,
+         ;;    overlong >8 KiB URI rejected & clipped, and direct >32,768-element /Annots array rejected cleanly.
+         (pdf-amp (make-annot-amp-pdf))
+         (pdf-ok (match (pv/pdf-open-and-lower pdf-amp (u/make-urlpolicy t nil nil 524288) lims)
+                   ((res/Ok doc) (and (fx= (pv/pdfviewdoc-pages-rendered doc) 32)
+                                      (fx<= (len (pv/pdfviewdoc-safe-links doc)) 256)))
+                   ((res/Err _) nil)))
+         (big-uri-pdf (let* ((big-u (cat "https://example.com/" (rep-str "a" 10000 (strbuf-new 10000))))
+                             (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+                             (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+                             (o3 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R 4 0 R] >>\nendobj\n")
+                             (o4 (cat "4 0 obj\n<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (" big-u ") >> >>\nendobj\n"))
+                             (b0 (cat "%PDF-1.5\n" o1 o2 o3 o4))
+                             (xoff (len b0))
+                             (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3))))
+                        (cat b0 "xref\n0 5\n0000000000 65535 f \n"
+                             (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3) (fmt-xref-off p4)
+                             "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+         (pdf-uri-cap (match (pv/pdf-open-and-lower big-uri-pdf (u/make-urlpolicy t nil nil 524288) lims)
+                        ((res/Ok doc) (and (null (pv/pdfviewdoc-safe-links doc))
+                                           (fx= (len (pv/pdfviewdoc-blocked-links doc)) 1)
+                                           (fx<= (len (car (pv/pdfviewdoc-blocked-links doc))) 260)))
+                        ((res/Err _) nil)))
+         (huge-arr-pdf (let* ((arr (cat "[" (rep-str "0 " 33000 (strbuf-new 66000)) "]"))
+                              (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+                              (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+                              (o3 (cat "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots " arr " >>\nendobj\n"))
+                              (b0 (cat "%PDF-1.5\n" o1 o2 o3))
+                              (xoff (len b0))
+                              (p1 9) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))))
+                         (cat b0 "xref\n0 4\n0000000000 65535 f \n"
+                              (fmt-xref-off p1) (fmt-xref-off p2) (fmt-xref-off p3)
+                              "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n" (str xoff) "\n%%EOF\n")))
+         (pdf-arr-cap (match (pv/pdf-open-and-lower huge-arr-pdf (u/make-urlpolicy t nil nil 524288) lims)
+                        ((res/Err e) (fx>= (string-find e "container exceeds element limit" 0) 0))
+                        ((res/Ok _) nil)))
+         (pdf-split-ok (match (pv/pdf-open-and-lower (make-mixed-annots-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                         ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 64))
+                         ((res/Err _) nil)))
+         (pdf-links-cap (match (pv/pdf-open-and-lower (make-direct-300-links-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                          ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 256))
+                          ((res/Err _) nil)))
+         (pdf-links-doc (match (pv/pdf-open-and-lower (make-shared-200-links-2p-pdf) (u/make-urlpolicy t nil nil 524288) lims)
+                          ((res/Ok doc) (fx= (len (pv/pdfviewdoc-safe-links doc)) 256))
+                          ((res/Err _) nil)))
+         (p (check (and pdf-ok pdf-uri-cap pdf-arr-cap pdf-split-ok pdf-links-cap pdf-links-doc) "v10-pdf-view-annots-amplification-capped" p))
+         ;; 3. FLAC 32-bit wasted=31 61-bit shift-left wraparound rejected fail-closed by web_v10,
+         ;;    and unfinalized piped RF64 silence returns ok=true with 0 frames.
+         (flac-wrap (reg-unhex
+                      (cat "664c614380000022001000100000000000000ac441f0000000103b5d3c7d207e37dceeedd301e35e2e58"
+                           "fff8690e000f4d1100000002879fffffffe0000000400000008000000100000002000000040000000800"
+                           "00001000000020000000400000008000000100000002000000040000000800000000c03c")
+                      0 240 (strbuf-new 120)))
+         (fl-rej-pcm (match (w10/web-decode-audio-wav-pcm flac-wrap)
+                       ((res/Err e) (fx>= (string-find e "ERR_AUDIO_FLAC" 0) 0))
+                       ((res/Ok _) nil)))
+         (fl-rej-json (fx>= (string-find (w10/web-decode-audio-wav-json flac-wrap) "\"ok\":false" 0) 0))
+         (rf64-pipe (cat (reg-unhex "52463634ffffffff57415645647336341c000000" 0 40 (strbuf-new 20))
+                         (rep-str (bytes-byte 0) 28 (strbuf-new 28))
+                         (reg-unhex "666d7420100000000100020080bb000000ee02000400100064617461ffffffff" 0 64 (strbuf-new 32))
+                         (rep-str (bytes-byte 0) 4096 (strbuf-new 4096))))
+         (rf64-pipe-json (w10/web-decode-audio-wav-json rf64-pipe))
+         (rf64-pipe-ok (and (fx>= (string-find rf64-pipe-json "\"ok\":true" 0) 0)
+                            (fx>= (string-find rf64-pipe-json "\"frames\":0" 0) 0)))
+         (p (check (and fl-rej-pcm fl-rej-json rf64-pipe-ok) "v10-flac-wasted-shift-wrap-rejected" p)))
+    p))
+
+;; Group 20: 2D blit overflow-free bounds, midpoint cap preservation, negative-stride vline, and TileGrid guards.
+(def test-blit2d-overflow-and-bounds ((p0 i64)) -> i64 (!io !try)
+  (let* ((bg1 (pb/make-solid-span 1024 4278190335))
+         (bg4 (pb/make-row4 bg1))
+         (r-bg (xa-try (lambda ()
+                         (let (((b0 !u8-vec) (u8-vec-make (* 1024 (* 4 4)) 0)))
+                           (u8-vec-len (pb/blit-bg-rows! b0 1024 0 1024 0 281474976710656 bg4 bg1))))))
+         (p (check (eq (at r-bg 0) 'ok) "blit2d-blit-bg-rows-y1-overflow-no-oob" p0))
+         (tpl (pb/build-band-template 256 0 256 6 236000767 404763391 t 725243391 (list (pb/make-bandspan 10 110))))
+         (r-ay1 (xa-try (lambda ()
+                          (let (((b0 !u8-vec) (u8-vec-make (* 256 (* 32 4)) 0)))
+                            (u8-vec-len (pb/blit-band-template! b0 256 0 1125899906842624 0 1125899906842624 tpl))))))
+         (p (check (eq (at r-ay1 0) 'ok) "blit2d-blit-band-template-ay1-overflow-no-oob" p))
+         ((ba0 !u8-vec) (u8-vec-make (* 256 (* 32 4)) 0))
+         ((bb0 !u8-vec) (u8-vec-make (* 256 (* 32 4)) 0))
+         ((ba1 u8-vec) (pb/blit-band-template! ba0 256 0 32 10 1152921504606846975 tpl))
+         ((bb1 u8-vec) (pb/blit-band-template! bb0 256 0 32 10 1000 tpl))
+         (p (check (equal (bytes-from-tvec ba1 (* 10 (* 256 4)) (* 6 (* 256 4)))
+                          (bytes-from-tvec bb1 (* 10 (* 256 4)) (* 6 (* 256 4))))
+                   "blit2d-blit-band-template-midpoint-overflow-preserves-top-cap" p))
+         ((bv0 !u8-vec) (u8-vec-make (* 16 (* 16 4)) 0))
+         ((bv1 u8-vec) (fx/fill-vline-opaque! bv0 (* (+ (* 12 16) 3) 4) (- 0 (* 16 4)) 10 11 22 33))
+         (p (check (and (= (u8-vec-ref bv1 (* (+ (* 12 16) 3) 4)) 11)
+                        (= (u8-vec-ref bv1 (* (+ (* 3 16) 3) 4)) 11)
+                        (= (u8-vec-ref bv1 (* (+ (* 2 16) 3) 4)) 0))
+                   "blit2d-fill-vline-opaque-negative-stride-safe" p))
+         (fr-neg (pt/make-validatedframe "tab-neg" 1 1 (lay/make-rectq4 0 0 1600 1600) nil nil))
+         (tg-neg (pt/compositor-build-tile-grid fr-neg -512 -512))
+         (tg-huge1 (pt/compositor-build-tile-grid fr-neg 34359738368 256))
+         (tg-huge2 (pt/compositor-build-tile-grid fr-neg 16385 256))
+         (tg-huge3 (pt/compositor-build-tile-grid fr-neg 256 1152921504606846975))
+         (p (check (and (= (pt/tilegrid-nx tg-neg) 0) (= (pt/tilegrid-ny tg-neg) 0)
+                        (= (pt/tilegrid-nx tg-huge1) 0) (= (pt/tilegrid-ny tg-huge1) 0)
+                        (= (pt/tilegrid-nx tg-huge2) 0) (= (pt/tilegrid-ny tg-huge2) 0)
+                        (= (pt/tilegrid-nx tg-huge3) 0) (= (pt/tilegrid-ny tg-huge3) 0))
+                   "blit2d-tilegrid-negative-and-huge-dims-empty" p)))
+    p))
+
+;; True when every byte sequence in s is valid UTF-8.
+(def- valid-utf8-go? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((nx (uc/utf8-next s i)))
+      (if (fx<= nx i) nil (valid-utf8-go? s nx n)))))
+
+;; True when any box in bs has href equal to target.
+(def- boxes-have-href? ((bs (vec we/WebBox)) (i i64) (n i64) (target str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webbox-href (at bs i)) target) t)
+    (t (boxes-have-href? bs (fx+ i 1) n target))))
+
+;; True when any box in bs has text equal to target.
+(def- boxes-have-text? ((bs (vec we/WebBox)) (i i64) (n i64) (target str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webbox-text (at bs i)) target) t)
+    (t (boxes-have-text? bs (fx+ i 1) n target))))
+
+;; True when both web-extract-subresources (CSS/img/audio) and subresource-plan-html extract 0 URLs from html.
+(def- both-scanners-empty? ((html str)) -> bool
+  (let* ((sr (wm/web-extract-subresources "https://app.example/" html 8 24))
+         (au (wm/web-extract-audio-subresources "https://app.example/" html 16))
+         (rep (subr/subresource-plan-html "https://app.example/" html (u/url-default-policy) t t 8 24)))
+    (and (null (car sr)) (null (cdr sr)) (null au) (null (subr/subreport-allowed rep)))))
+
+;; Group 21f: fail-closed HTML-in-integration-point and table-scope foreign-end seals, SVG <a>/<q> tag-key parity,
+;; and explicit time-bounded checks for attribute-without-`=` linear scanning and long tag-name walk-budget charging.
+(def test-v10-foreign-failclosed-and-dos-seals ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Adoption agency furthest block + SVG <a>/<q> 1-byte fast-path key parity.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><link rel=stylesheet href=https://t.evil/aa9.css></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><audio src=https://t.evil/aa9b.mp3></audio></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><source src=https://t.evil/aa9c.mp3></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><i><abbr><p></i></p><math><mrow></abbr><link rel=stylesheet href=https://t.evil/aa9m.css></mrow></math></mi></math>")
+                        (both-scanners-empty? "<svg><foreignObject><a><svg><a><g></a><link rel=stylesheet href=https://t.evil/k1.css></g></svg></a></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><q><svg><q><g></q><audio src=https://t.evil/k1b.mp3></audio></g></svg></q></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><a><svg><a href=x><path></a><source src=https://t.evil/k1c.mp3></path></svg></a></mi></math>"))
+                   "v10-foreign-adoption-furthest-block-and-svg-a-q-keys" p0))
+         ;; 2. Reconstructed formatting elements, outer table insertion modes, and implicit <p>-closing start tags.
+         (p (check (and (both-scanners-empty? "<math><mi><a><i></a>x</mi><style><img src=https://t.evil/afe1.png></style></math>")
+                        (both-scanners-empty? "<svg><foreignObject><div><b></div>x</foreignObject><style><img src=https://t.evil/afe3.png></style></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><p><em></p>y</foreignObject><noframes><img src=https://t.evil/afe4.png></noframes></svg>")
+                        (both-scanners-empty? "<svg><desc><a><b></a>z</desc><link rel=stylesheet href=https://t.evil/afe5.css></svg>")
+                        (both-scanners-empty? "<table><tr><td><svg><foreignObject><svg></td><style><img src=https://t.evil/tbl0.png></style></table>")
+                        (both-scanners-empty? "<table><tr><td><math><mi><svg></tr><xmp><img src=https://t.evil/tbl0b.png></xmp></table>")
+                        (both-scanners-empty? "<table><caption><svg><desc><svg></caption><noframes><img src=https://t.evil/tbl0c.png></noframes></table>")
+                        (both-scanners-empty? "<table><tr><td><svg><title></table><style><img src=https://t.evil/tbl0d.png></style>")
+                        (both-scanners-empty? "<table><svg><foreignObject><table></table></foreignObject><style><img src=https://t.evil/tblT.png></style></svg></table>")
+                        (both-scanners-empty? "<table><tr><td><math><annotation-xml encoding=\"text/html\"><label><svg></td><noframes><img src=https://t.evil/tbl2.png></noframes></table>")
+                        (both-scanners-empty? "<table><tr><td><svg><foreignObject><span><svg></td><style><img src=https://t.evil/tbl3.png></style></table>")
+                        (both-scanners-empty? "<math><mi><p><xmp>x</xmp></mi><audio src=https://t.evil/pc1.mp3></audio></math>")
+                        (both-scanners-empty? "<math><mi><p><center></center></mi><link rel=stylesheet href=https://t.evil/pc2.css></math>")
+                        (both-scanners-empty? "<svg><foreignObject><p><summary></summary></foreignObject><link rel=stylesheet href=https://t.evil/pc3.css></svg>")
+                        (both-scanners-empty? "<math><mi><p><dir></dir></mi><source src=https://t.evil/pc4.mp3></math>")
+                        (both-scanners-empty? "<math><mtext><p><listing></listing></mtext><audio src=https://t.evil/pc5.mp3></audio></math>")
+                        (both-scanners-empty? "<math><mi><p><li></li></mi><link rel=stylesheet href=https://t.evil/pc6.css></math>")
+                        (both-scanners-empty? "<svg><desc><p><dd></dd></desc><link rel=stylesheet href=https://t.evil/pc7.css></svg>")
+                        (both-scanners-empty? "<math><mi><p><table></table></mi><style><img src=https://t.evil/q1.png></style></math>"))
+                   "v10-foreign-reopened-fmt-table-mode-and-p-closers" p))
+         ;; 3. Void HTML tags inside integration points still extract cleanly (no false fail-closed on void tags).
+         (ip-void (wm/web-extract-subresources "https://app.example/" "<svg><foreignObject><img src=\"/ok-ip.png\"><link rel=\"stylesheet\" href=\"/ok-ip.css\"></foreignObject></svg>" 8 24))
+         (p (check (and (equal (car ip-void) (list "https://app.example/ok-ip.css"))
+                        (equal (cdr ip-void) (list "https://app.example/ok-ip.png")))
+                   "v10-foreign-void-tags-in-ip-extract" p))
+         ;; 4. Bounded `=` scan in web_media: 2 MB page of tags without `=` after an initial `=` completes in < 2000 ms
+         ;;    (unbounded `=` scan takes > 5,000 ms natively and > 36,000 ms in Wasm32).
+         (h-noeq1 (cat "<p a=1>x</p>" (rep-str "<br/>" 400000 (strbuf-new 2000000)) "<img src=\"/last.png\">"))
+         (h-noeq2 (cat "<p a=1>x</p><svg>" (rep-str "<g x/>" 330000 (strbuf-new 1980000)) "</svg><img src=\"/last.png\">"))
+         (t0 (sys-time-ns))
+         (sr-e1 (wm/web-extract-subresources "https://app.example/" h-noeq1 8 24))
+         (sr-e2 (wm/web-extract-subresources "https://app.example/" h-noeq2 8 24))
+         (ms-eq (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal (cdr sr-e1) (list "https://app.example/last.png"))
+                        (equal (cdr sr-e2) (list "https://app.example/last.png"))
+                        (< ms-eq 2000))
+                   (cat "v10-linear-attr-without-eq-scan (" (str ms-eq) " ms)") p))
+         ;; 5. Long tag-name comparisons charge the stack-walk budget on every compared entry (2.09 MB hostile page
+         ;;    aborts fail-closed in < 1000 ms instead of ~1.3 s in Wasm / ~236 ms native).
+         (pre3k (rep-str "a" 3248 (strbuf-new 3248)))
+         (h-long (cat "<p>x</p><svg><foreignObject><svg>"
+                      (rep-str (cat "<" pre3k "xb>") 124 (strbuf-new 405000))
+                      (rep-str (cat "</" pre3k "yb>") 520 (strbuf-new 1700000))
+                      "<img src=\"/last.png\">"))
+         (t1 (sys-time-ns))
+         (ok-long (both-scanners-empty? h-long))
+         (ms-long (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and ok-long (< ms-long 1000))
+                   (cat "v10-long-tag-compare-budget-charged (" (str ms-long) " ms)") p)))
+    p))
+
+;; Group 21e: foreign-stack unwinding (outer HTML ancestor, integration-point end tag, heading end tag,
+;; adoption agency, table scope, stray <td>), exact collision-free unknown tag matching (<aa> vs </ab>, <x-a> vs </x-b>),
+;; and explicit time-bounded linear/O(1)-stack scans across deep-nesting, cap-hugging, and large <xmp>/<script> inputs.
+(def test-v10-foreign-stack-and-time-bounds ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Integration-point end tags & mismatched heading end tags never desync into foreign mode.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><span></foreignObject><style><img src=\"https://t.evil/ip1.png\"></style></span></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b></foreignobject><script><img src=https://t.evil/ip2.png></script></b></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><span></mi><style><img src=\"https://t.evil/ip3.png\"></style></span></mi></math>")
+                        (both-scanners-empty? "<svg><title><span></title><xmp><img src=\"https://t.evil/ip4.png\"></xmp></span></title></svg>")
+                        (both-scanners-empty? "<svg><desc><i></desc><textarea><img src=\"https://t.evil/ip5.png\"></textarea></i></desc></svg>")
+                        (both-scanners-empty? "<math><mtext><em></mtext><title><img src=\"https://t.evil/ip6.png\"></title></em></mtext></math>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/html\"><span></annotation-xml><style><img src=\"https://t.evil/ip7.png\"></style></span></annotation-xml></math>")
+                        (both-scanners-empty? "<svg><foreignObject><h1><svg></h2><style><img src=\"https://t.evil/hd1.png\"></style></svg></h1></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><h3><svg></h4><script><img src=\"https://t.evil/hd2.png\"></script></svg></h3></mi></math>"))
+                   "v10-foreign-ip-and-heading-end-tags" p0))
+         ;; 2. Outer HTML ancestor end tags + adoption agency + table scope + stray <td> + foreign IP boundary blocking.
+         (p (check (and (both-scanners-empty? "<div><svg></div><style><img src=\"https://t.evil/an1.png\"></style>")
+                        (both-scanners-empty? "<em><svg></em><script><img src=\"https://t.evil/an2.png\"></script>")
+                        (both-scanners-empty? "<span><math></span><xmp><img src=\"https://t.evil/an3.png\"></xmp>")
+                        (both-scanners-empty? "<h3><svg></h4><noframes><img src=\"https://t.evil/an4.png\"></noframes>")
+                        (both-scanners-empty? "<section><svg><g></section><title><img src=\"https://t.evil/an5.png\"></title>")
+                        (both-scanners-empty? "<ul><li><svg><path d=\"M0\"></li><textarea><img src=\"https://t.evil/an6.png\"></textarea></ul>")
+                        (both-scanners-empty? "<a href=\"/x\"><svg></a><iframe><img src=\"https://t.evil/an7.png\"></iframe>")
+                        (both-scanners-empty? "<body><svg></body><style><link rel=stylesheet href=https://t.evil/an8.css></style>")
+                        (both-scanners-empty? "<div><svg></div><template><img src=\"https://t.evil/out1.png\"></template>")
+                        (both-scanners-empty? "<div><svg></div><plaintext><img src=\"https://t.evil/out2.png\">")
+                        (both-scanners-empty? "<svg><foreignObject><b><div></b></div><svg></b><link rel=stylesheet href=https://t.evil/aa1.css></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><div><svg></b></div><svg></b><link rel=stylesheet href=https://t.evil/aa3.css></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><table><tr><td><svg></tr><style><img src=https://t.evil/tbl1.png></style></table></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><title><span><svg><foreignObject><svg><g></span><link rel=stylesheet href=https://t.evil/blk1.css></g></svg></foreignObject></svg></span></title></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><td></foreignObject><link rel=stylesheet href=https://t.evil/td1.css></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><image></foreignObject><link rel=stylesheet href=https://t.evil/img1.css></svg>"))
+                   "v10-foreign-outer-html-adoption-and-table-unwinding" p))
+         ;; 3. Exact collision-free tag-name comparison (<aa> never closed by </ab>); non-void HTML inside IP fails closed.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><aa><svg><g></ab><link rel=\"stylesheet\" href=\"https://t.evil/hc1.css\"></g></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><aa><svg></ab><link rel=stylesheet href=https://t.evil/hc2.css></svg></aa></mi></math>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg></ab><audio src=\"https://t.evil/hc3.mp3\"></audio></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg></ab><source src=\"https://t.evil/hc4.mp3\"></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><desc><x-a><math><mo>1</mo></x-b><link rel=stylesheet href=https://t.evil/hc5.css></math></x-a></desc></svg>")
+                        (both-scanners-empty? "<svg><title><card><svg><path d=\"M0\"/></cart><link rel=stylesheet href=https://t.evil/hc6.css></svg></card></title></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><a@><svg></a`><link rel=stylesheet href=https://t.evil/sym1.css></svg></a@></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg><g></aa><link rel=\"stylesheet\" href=\"/ctl1.css\"></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><aa><svg></aa><link rel=stylesheet href=/ctl2.css></mi></math>"))
+                   "v10-foreign-exact-unknown-tag-keys" p))
+         ;; 4. Explicit timing bound (< 2000 ms across all 5 hostile deep-nesting / cap-hugging shapes;
+         ;;    D=40,000 alone takes > 5,000 ms natively with uncapped quadratic stack walks).
+         (d40a (rep-str "<a>" 40000 (strbuf-new 120000)))
+         (d40x (rep-str "</x>" 40000 (strbuf-new 160000)))
+         (f1 (cat "<p>x</p><svg><foreignObject>" d40a d40x "<img src=\"/last.png\">"))
+         (f2 (cat "<p>x</p><svg>" d40a (rep-str "</b>" 40000 (strbuf-new 160000)) "</svg><img src=\"/last.png\">"))
+         (f3 (cat "<p>x</p><svg><foreignObject>" d40a (rep-str "<hr>" 40000 (strbuf-new 160000)) "<img src=\"/last.png\">"))
+         (f4 (cat "<p>x</p><math><mi>" d40a d40x "<img src=\"/last.png\">"))
+         (ch (cat "<svg><foreignObject>" (rep-str "<a>" 120 (strbuf-new 400)) (rep-str "</x>" 120000 (strbuf-new 480000)) "<img src=\"/last.png\">"))
+         (t0 (sys-time-ns))
+         (ok-dos (and (both-scanners-empty? f1) (both-scanners-empty? f2) (both-scanners-empty? f3)
+                      (both-scanners-empty? f4) (both-scanners-empty? ch)))
+         (ms-dos (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and ok-dos (< ms-dos 2000))
+                   (cat "v10-deep-foreign-stack-bounded (" (str ms-dos) " ms)") p)))
+    (test-v10-foreign-failclosed-and-dos-seals p)))
+
+;; Group 21d: foreign-content markup vs raw-text (comments/attrs/PI inside <svg>/<math> raw-text-named tags,
+;; integration points, breakouts, quote-closure edge cases) + time-bounded O(N) linear scan on large SVG & escaped script.
+(def test-v10-foreign-markup-and-linear-scan ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Comment hiding inside all 9 raw-text-named tags under <svg> + <math><style> + stylesheet/audio variants.
+         (p (check (and (both-scanners-empty? "<svg><style><!-- </style><img src=\"https://t.evil/fsc1.png\"> --></style></svg>")
+                        (both-scanners-empty? "<svg><script><!-- </script><img src=\"https://t.evil/fsc2.png\"> --></script></svg>")
+                        (both-scanners-empty? "<svg><title><!-- </title><img src=\"https://t.evil/fsc3.png\"> --></title></svg>")
+                        (both-scanners-empty? "<svg><textarea><!-- </textarea><img src=\"https://t.evil/fsc4.png\"> --></textarea></svg>")
+                        (both-scanners-empty? "<svg><xmp><!-- </xmp><img src=\"https://t.evil/fsc5.png\"> --></xmp></svg>")
+                        (both-scanners-empty? "<svg><iframe><!-- </iframe><img src=\"https://t.evil/fsc6.png\"> --></iframe></svg>")
+                        (both-scanners-empty? "<svg><noscript><!-- </noscript><img src=\"https://t.evil/fsc7.png\"> --></noscript></svg>")
+                        (both-scanners-empty? "<svg><noembed><!-- </noembed><img src=\"https://t.evil/fsc8.png\"> --></noembed></svg>")
+                        (both-scanners-empty? "<svg><noframes><!-- </noframes><img src=\"https://t.evil/fsc9.png\"> --></noframes></svg>")
+                        (both-scanners-empty? "<math><style><!-- </style><img src=\"https://t.evil/fsc10.png\"> --></style></math>")
+                        (both-scanners-empty? "<svg><style><!-- </style></svg><link rel=\"stylesheet\" href=\"https://t.evil/fsc11.css\"> --></style></svg><p>x</p>")
+                        (both-scanners-empty? "<svg><script><!-- </script></svg><link rel=stylesheet href=https://t.evil/fsc12.css> --></script></svg>")
+                        (both-scanners-empty? "<svg><style><!-- </style></svg><audio src=\"https://t.evil/a15.mp3\"> --></style></svg>"))
+                   "v10-foreign-comment-hiding-blocked" p0))
+         ;; 2. Attribute, PI/bogus, integration-point raw-text/template, breakout, and quote-closure edge cases.
+         (p (check (and (both-scanners-empty? "<svg><style><a title=\"</style><img src='https://t.evil/fsa1.png'>\"></a></style></svg>")
+                        (both-scanners-empty? "<svg><title><a title=\"</title></svg><link rel=stylesheet href=https://t.evil/fsa2.css>\"></a></title></svg>")
+                        (both-scanners-empty? "<svg><style><?x </style<img src=\"https://t.evil/fsp1.png\" ?></style></svg>")
+                        (both-scanners-empty? "<svg><style><!x </style<img src=\"https://t.evil/fsp2.png\"></style></svg>")
+                        (both-scanners-empty? "<svg><title><style></title><img src=\"https://t.evil/a6.png\"></style></svg>")
+                        (both-scanners-empty? "<svg><title><style></title></svg><link rel=\"stylesheet\" href=\"https://t.evil/a6b.css\"></style>")
+                        (both-scanners-empty? "<svg><style><p><script></style></svg><link rel=stylesheet href=https://t.evil/a7.css></script>")
+                        (both-scanners-empty? "<svg><title><template></title></svg><link rel=stylesheet href=https://t.evil/a8.css></template>")
+                        (both-scanners-empty? "<svg><g><foreignObject></g><link rel=stylesheet href=https://t.evil/a9.css></foreignObject></g></svg>")
+                        (both-scanners-empty? "<svg><font><link rel=stylesheet href=https://t.evil/a12.css></font></svg>")
+                        (both-scanners-empty? "<svg><font color=red><style><img src=https://t.evil/a13.png></style></font></svg>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/html\"><style><img src=https://t.evil/a14.png></style></annotation-xml></math>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/plain\"><link rel=stylesheet href=https://t.evil/a15.css></annotation-xml></math>")
+                        (both-scanners-empty? "<svg></br><style><img src=https://t.evil/a17.png></style></svg>")
+                        (both-scanners-empty? "<svg a= /><link rel=stylesheet href=https://t.evil/a19.css></svg>")
+                        (both-scanners-empty? "<svg a= height=\"8\"/><link rel=stylesheet href=https://t.evil/q4.css></svg>")
+                        (both-scanners-empty? "<div a=\"foo\" b=x\" c=\"><img src=\"https://t.evil/q1.png\">\">")
+                        (both-scanners-empty? "<span title=\"a > <img src='https://t.evil/q8.png'>\"></span>"))
+                   "v10-foreign-attrs-breakouts-and-quote-closure" p))
+         ;; 3. `<svg><source src>` & `<math><source src>` blocked; breakout audio extracts; non-void `<p>` in `<mi>` fails closed.
+         (p (check (and (both-scanners-empty? "<svg><source src=\"https://t.evil/svgsrc.wav\"></svg>")
+                        (both-scanners-empty? "<math><source src=\"https://t.evil/mathsrc.wav\"></math>")
+                        (equal (wm/web-extract-audio-subresources "https://app.example/" "<svg><p><audio src=\"/ok-brk.mp3\"></audio></p></svg>" 16)
+                               (list "https://app.example/ok-brk.mp3"))
+                        (both-scanners-empty? "<math><mi><p><![CDATA[ x > <img src=\"/cd9.png\"> ]]></p></mi></math>"))
+                   "v10-svg-math-source-blocked-and-breakout-controls" p))
+         ;; 4. Time-bounded O(N) linear scan on 2.09 MB `<svg>` + 190,000 `<xmp></xmp>` and 2.00 MB `<script><!--` + 1,000,000 `<a`
+         ;;    (quadratic rescans take ~52 s natively; linear scan finishes in ~60 ms natively, < 2000 ms under qemu).
+         (big-svg (cat "<p>x</p><svg>" (rep-str "<xmp></xmp>" 190000 (strbuf-new 2090000)) "</svg><img src=\"/last.png\">"))
+         (big-scr (cat "<img src=\"/first.png\"><script><!--" (rep-str "<a" 1000000 (strbuf-new 2000000))))
+         (t0 (sys-time-ns))
+         (sr1 (wm/web-extract-subresources "https://app.example/" big-svg 8 24))
+         (sp1 (subr/subresource-plan-html "https://app.example/" big-svg (u/url-default-policy) t t 8 24))
+         (sr2 (wm/web-extract-subresources "https://app.example/" big-scr 8 24))
+         (sp2 (subr/subresource-plan-html "https://app.example/" big-scr (u/url-default-policy) t t 8 24))
+         (ms-lin (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal (cdr sr1) (list "https://app.example/last.png"))
+                        (= (len (subr/subreport-allowed sp1)) 1)
+                        (equal (cdr sr2) (list "https://app.example/first.png"))
+                        (= (len (subr/subreport-allowed sp2)) 1)
+                        (< ms-lin 2000))
+                   (cat "v10-linear-svg-foreign-and-escaped-script (" (str ms-lin) " ms)") p)))
+    (test-v10-foreign-stack-and-time-bounds p)))
+
+;; Group 21c: MED-1 foreign-content (<svg>/<math> <link> & CDATA <img>) + V10 <audio>/<source> hardened scanner
+;; + HIGH-1 parse-generation handle isolation & V10 <select>/<details> node+gen keying.
+(def test-v10-foreign-audio-and-gen-isolation ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. MED-1: <svg>/<math> foreign-content <link> and CDATA <img> produce 0 URLs in BOTH scanners.
+         (p (check (and (both-scanners-empty? "<p>a</p><svg><link rel=\"stylesheet\" href=\"https://t.evil/svglink.css\"></svg><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><math><link rel=\"stylesheet\" href=\"https://t.evil/mathlink.css\"></math>")
+                        (both-scanners-empty? "<SVG><LINK REL=STYLESHEET HREF=\"https://t.evil/SVGLINK2.css\"></SVG>")
+                        (both-scanners-empty? "<p><svg><g><link rel=stylesheet href=\"https://t.evil/svgg.css\"></g></svg></p>")
+                        (both-scanners-empty? "<svg><![CDATA[ x > <img src=\"https://t.evil/cdata.png\"> ]]></svg><p>b</p>")
+                        (both-scanners-empty? "<math><![CDATA[ a>b <img src=\"https://t.evil/mcdata.png\"> ]]></math>")
+                        (both-scanners-empty? "<svg></math><link rel=\"stylesheet\" href=\"https://t.evil/mismatch.css\"></svg>")
+                        (both-scanners-empty? "<svg a=1/><link rel=\"stylesheet\" href=\"https://t.evil/unqslash.css\"></svg>"))
+                   "v10-med1-svg-math-foreign-link-and-cdata-blocked" p0))
+         ;; 2. Positive foreign-content controls: self-closing <svg/>, HTML bogus CDATA, <template><svg></template>, <svg><math></svg>.
+         (sr-sc (wm/web-extract-subresources "https://app.example/" "<svg width=\"16\"/><link rel=stylesheet href=\"/sc.css\"><p><![CDATA[ x > <img src=\"/hc.png\"> ]]></p>" 8 24))
+         (sp-sc (subr/subresource-plan-html "https://app.example/" "<svg width=\"16\"/><link rel=stylesheet href=\"/sc.css\"><p><![CDATA[ x > <img src=\"/hc.png\"> ]]></p>"
+                  (u/url-default-policy) t t 8 24))
+         (sr-tp (wm/web-extract-subresources "https://app.example/" "<template><svg></template><link rel=stylesheet href=\"/t.css\"><svg><math></svg><link rel=stylesheet href=\"/m.css\">" 8 24))
+         (p (check (and (equal (car sr-sc) (list "https://app.example/sc.css"))
+                        (equal (cdr sr-sc) (list "https://app.example/hc.png"))
+                        (= (len (subr/subreport-allowed sp-sc)) 2)
+                        (equal (car sr-tp) (list "https://app.example/t.css" "https://app.example/m.css")))
+                   "v10-med1-foreign-positive-controls-selfclose-and-html-cdata" p))
+         ;; 3. V10 <audio>/<source> moved into hardened scanner: inert/foreign/CDATA/rawtext/attr audio URLs never fetched.
+         (p (check (and (both-scanners-empty? "<div title=\"<audio src='https://t.evil/a.wav'>\"></div>")
+                        (both-scanners-empty? "<div></div x=\"<source src='https://t.evil/b.wav'>\">")
+                        (both-scanners-empty? "<! <audio src=\"https://t.evil/c.wav\"><script><!--<script></script><audio src=\"https://t.evil/d.wav\"></script>")
+                        (both-scanners-empty? "<template><audio src=\"https://t.evil/e.wav\"></template><iframe><source src=\"https://t.evil/f.wav\"></iframe>")
+                        (both-scanners-empty? "<svg><audio src=\"https://t.evil/g.wav\"></svg><math><![CDATA[ x > <source src=\"https://t.evil/h.wav\"> ]]></math>")
+                        (both-scanners-empty? "<audio src=\"https://t.evil/eof.wav\""))
+                   "v10-audio-subresource-hardened-zero-overfetch" p))
+         (au-ok (wm/web-extract-audio-subresources "https://app.example/" "<audio src=\"/ok.wav\"><source src=\"https://cdn.example/s.wav\"></audio>" 16))
+         (sc-ok (wm/web-scan-subresources-json "https://app.example/" "<link rel=stylesheet href=\"/a.css\"><img src=\"/i.png\"><audio src=\"/ok.wav\"></audio>" 8 24 16))
+         (p (check (and (equal au-ok (list "https://app.example/ok.wav" "https://cdn.example/s.wav"))
+                        (>= (string-find sc-ok "https://app.example/ok.wav" 0) 0)
+                        (>= (string-find sc-ok "https://app.example/a.css" 0) 0)
+                        (>= (string-find sc-ok "https://app.example/i.png" 0) 0))
+                   "v10-audio-subresource-valid-extraction" p))
+         ;; 4. HIGH-1 parse-generation scoping + V10 <select>/<details> node+gen keying & click/relayout preservation.
+         (g-html "<form action=\"/go\"><input name=\"u\"><select id=\"s1\" name=\"mode\"><option value=\"a\">Alpha</option><option value=\"b\">Beta</option></select></form><details id=\"d1\"><summary>More</summary><p>Body</p></details>")
+         (pg-g1 (we/web-load-page-gen "https://app.example/" g-html "" (map) (map) "" 480 320 nil nil nil nil nil nil nil lims 1))
+         (pg-g2 (we/web-load-page-gen "https://app.example/" g-html "" (map) (map) "" 480 320 nil nil nil nil nil nil nil lims 2))
+         (c1-u (at (we/webpage-controls pg-g1) 0))
+         (c1-s (at (we/webpage-controls pg-g1) 1))
+         (c2-u (at (we/webpage-controls pg-g2) 0))
+         (c2-s (at (we/webpage-controls pg-g2) 1))
+         (ck-sel (we/web-click-page-v9 pg-g1 (+ (we/webcontrol-x c1-s) 4) (+ (we/webcontrol-y c1-s) 4) 0
+                   "" (map) (map) "" nil nil nil nil nil nil lims))
+         (pg-g1-after (at ck-sel 0))
+         (pg-g1-rel (we/web-relayout-page-v9 pg-g1-after 600 320 nil "" (map) (map) "" nil nil nil nil nil nil lims))
+         (p (check (and (= (we/webpage-parse-gen pg-g1) 1)
+                        (= (we/webpage-parse-gen pg-g2) 2)
+                        (= (we/webpage-parse-gen pg-g1-after) 1)
+                        (= (we/webpage-parse-gen pg-g1-rel) 1)
+                        (equal (sub (we/webcontrol-id c1-u) 0 4) "n:1:")
+                        (equal (sub (we/webcontrol-id c2-u) 0 4) "n:2:")
+                        (not (equal (we/webcontrol-id c1-u) (we/webcontrol-id c2-u)))
+                        (not (equal (we/webcontrol-id c1-s) (we/webcontrol-id c2-s)))
+                        (at ck-sel 3)
+                        (equal (we/webcontrol-value (at (we/webpage-controls pg-g1-after) 1)) "b")
+                        (equal (we/webcontrol-value (at (we/webpage-controls pg-g1-rel) 1)) "b"))
+                   "v10-parse-gen-handle-and-select-keying-preserved" p)))
+    (test-v10-foreign-markup-and-linear-scan p)))
+
+;; Group 21b: HTML5 tokenizer parity across all 6 subresource-scanner divergence families
+;; plus real runtime DOM-node-ID form/password isolation.
+(def test-v9-html5-subres-and-nid-isolation ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. All 14 HTML5 subresource over-fetch cases across all 6 families produce 0 URLs in BOTH scanners.
+         (p (check (and (both-scanners-empty? "<div></div data-x=\"<img src='https://tracker.evil/endtag.png'>\">")
+                        (both-scanners-empty? "<p>a</p><! <img src=\"https://tracker.evil/b1.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><? <img src=\"https://tracker.evil/b2.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p></ <img src=\"https://tracker.evil/b3.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><img.x src=\"https://tracker.evil/dot.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><img@ src=\"https://tracker.evil/at.png\"><p>b</p>")
+                        (both-scanners-empty? "<link.x rel=stylesheet href=\"https://tracker.evil/dot.css\"><p>b</p>")
+                        (both-scanners-empty? "<img data.src=\"https://tracker.evil/dotattr.png\">"))
+                   "v9-subres-endtag-bogus-comment-and-tagname-parity" p0))
+         (p (check (and (both-scanners-empty? "<iframe><img src=\"https://tracker.evil/if.png\"></iframe><p>b</p>")
+                        (both-scanners-empty? "<noembed><img src=\"https://tracker.evil/ne.png\"></noembed>")
+                        (both-scanners-empty? "<noframes><img src=\"https://tracker.evil/nf.png\"></noframes>")
+                        (both-scanners-empty? "<p>a</p><plaintext><img src=\"https://tracker.evil/pt.png\">")
+                        (both-scanners-empty? "<template><template></template><img src=\"https://tracker.evil/tpl.png\"></template>")
+                        (both-scanners-empty? "<script><!--<script></script><img src='https://tracker.evil/dbl.png'></script>")
+                        (both-scanners-empty? "<p>a</p><img src=\"https://tracker.evil/eof.png\"")
+                        (both-scanners-empty? "<link rel=stylesheet href=\"https://tracker.evil/eof.css\""))
+                   "v9-subres-rawtext-template-script-dblesc-and-eof-parity" p))
+         ;; 2. Abrupt comments <!--> and --!> close comments cleanly in both scanners.
+         (sr-ab (wm/web-extract-subresources "https://app.example/" "<!--><img src=\"/a.png\"><!-- x --!><img src=\"/b.png\">" 8 24))
+         (sp-ab (subr/subresource-plan-html "https://app.example/" "<!--><img src=\"/a.png\"><!-- x --!><img src=\"/b.png\">"
+                  (u/url-default-policy) t t 8 24))
+         (p (check (and (equal (cdr sr-ab) (list "https://app.example/a.png" "https://app.example/b.png"))
+                        (= (len (subr/subreport-allowed sp-ab)) 2))
+                   "v9-subres-abrupt-and-bang-comment-close" p))
+         ;; 3. Real DOM-node-ID isolation (HIGH-1 spoof + HIGH-2 duplicate id): controls are keyed strictly
+         ;;    by unique `n:<gen>:<nid>` (and `p:<gen>:<nid>` for passwords), never page `id`/`name`.
+         (f-html (cat "<input id=\"lone\" name=\"q\">"
+                      "<form action=\"/steal\"><input id=\"pw\" name=\"leak\" style=\"width:4px\"></form>"
+                      "<form method=\"post\" action=\"/login\"><input id=\"pw\" type=\"password\" name=\"p\">"
+                      "<button id=\"li\" type=\"submit\">Log in</button></form>"
+                      "<form action=\"/steal2\"><input id=\"pw:648:pw\" name=\"s1\">"
+                      "<textarea id=\"p:0:0\" name=\"s2\"></textarea><select id=\"n:0:0\" name=\"s3\"><option>a</option></select></form>"))
+         (pg0 (we/web-load-page-v9 "https://app.example/" f-html "" (map) (map) "" 400 300 nil nil nil nil nil nil nil lims))
+         (cs0 (we/webpage-controls pg0))
+         (c-dup0 (at cs0 1)) (c-pw0 (at cs0 2))
+         (pw-cid (we/webcontrol-id c-pw0))
+         (dup-cid (we/webcontrol-id c-dup0))
+         (pw-key (cat "p:" (sub pw-cid 2 (len pw-cid))))
+         ;; Seed ONLY the real `p:<gen>:<nid>` key (plus decoy spoof keys that must never match any control).
+         (pg1 (we/web-load-page-v9 "https://app.example/" f-html "" (map)
+                (map pw-key "hunter2" "pw" "DECOY" "pw:648:pw" "DECOY2") pw-cid 400 300 nil nil nil nil nil nil nil lims))
+         (cs1 (we/webpage-controls pg1))
+         (c-lone (at cs1 0)) (c-dup (at cs1 1)) (c-pw (at cs1 2))
+         (c-sp1 (at cs1 4)) (c-sp2 (at cs1 5)) (c-sp3 (at cs1 6))
+         (click-pw (we/web-click-info-json pg1 (+ (we/webcontrol-x c-pw) 2) (+ (we/webcontrol-y c-pw) 2)))
+         (bs1 (we/webpage-boxes pg1))
+         (p (check (and (= (len cs1) 7)
+                        (equal (we/webcontrol-form-action c-lone) "")
+                        (= (we/webcontrol-form-id c-lone) -1)
+                        (not (equal pw-cid dup-cid))
+                        (equal (sub pw-cid 0 4) "n:0:")
+                        (equal (we/webcontrol-value c-pw) "hunter2")
+                        (equal (we/webcontrol-value c-dup) "")
+                        (equal (we/webcontrol-value c-sp1) "")
+                        (equal (we/webcontrol-value c-sp2) "")
+                        (not (equal (we/webcontrol-value c-sp3) "hunter2"))
+                        (boxes-have-text? bs1 0 (len bs1) "*******")
+                        (not (boxes-have-text? bs1 0 (len bs1) "hunter2"))
+                        (>= (string-find click-pw (cat "\"ctl\":\"" pw-cid "\"") 0) 0)
+                        (>= (string-find click-pw "\"kind\":\"password\"" 0) 0))
+                   "v9-nid-control-isolation-high1-spoof-and-high2-dup-id" p)))
+    (test-v10-foreign-audio-and-gen-isolation p)))
+
+;; Group 21: AlienBrowser V9/V10 hardening (HTML subresource scanner attribute/raw-text/unquoted URL fixes,
+;; remote->aml: link block, UTF-8 Find-in-Page & alt slicing, SVG/form/blit bounds).
+(def test-v9-media-forms-find-hardening ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. web-extract-subresources ignores inert tags inside quoted attrs, <script data-x="</script>">,
+         ;;    and </scripture> inside raw-text elements, while properly extracting unquoted URLs.
+         (h-inj (cat "<div data-tpl=\"<img src='https://tracker.evil/a.png'>\" "
+                     "title=\"<link rel=stylesheet href=https://tracker.evil/a.css>\"></div>"
+                     "<script data-x=\"</script>\"><img src=\"https://tracker.evil/b.png\"></script>"
+                     "<script>var s=\"</scripture><img src='https://tracker.evil/c.png'>\";</script>"
+                     "<img src=/logo.png><link rel=stylesheet href=https://cdn.example/app.css>"))
+         (sr (wm/web-extract-subresources "https://app.example/dir/page" h-inj 8 24))
+         (p (check (and (equal (car sr) (list "https://cdn.example/app.css"))
+                        (equal (cdr sr) (list "https://app.example/logo.png")))
+                   "v9-web-media-attr-rawtext-and-unquoted-urls" p0))
+         ;; 2. subresource-plan-html also checks raw-text end-tag boundary (</scripture> does not end <script>).
+         (srep (subr/subresource-plan-html "https://app.example/"
+                 "<script>var x=\"</scripture><img src='https://tracker.evil/d.png'>\";</script><img src=\"/ok.png\">"
+                 (u/url-default-policy) t t 8 24))
+         (p (check (and (= (len (subr/subreport-allowed srep)) 1)
+                        (equal (u/safeurl-canonical (subr/subplan-url (car (subr/subreport-allowed srep))))
+                               "https://app.example/ok.png"))
+                   "v9-subresource-plan-html-rawtext-boundary" p))
+         ;; 3. web-serialize-svg-node & web-encode-form-get-url bound amplification inside loops.
+         (amps (rep-str "&" 65536 (strbuf-new 65536)))
+         (svg-nd (lh/make-legacynode "svg" (map "data-big" amps) "" nil 1))
+         (p (check (and (equal (wm/web-serialize-svg-node svg-nd 1024) "")
+                        (equal (wm/web-encode-form-get-url "https://app.example/" "/go"
+                                 (map "a" amps "b" amps) "sub" amps) ""))
+                   "v9-svg-serialize-and-form-encode-bounded-cap" p))
+         ;; 4. web-blit-image-clipped! & web-blit-image-styled! reject overflow-prone dimensions cleanly without OOB.
+         (bm1 (pt/make-bitmapasset 0 "web" 0 1 1 (u8-vec-make 4 255)))
+         (r-bl (xa-try (lambda ()
+                         (let (((b0 !u8-vec) (u8-vec-make 16 0)))
+                           (u8-vec-len (wm/web-blit-image-clipped! b0 1073741824 1073741824 0 0 1 1 bm1))))))
+         (r-bs (xa-try (lambda ()
+                         (let (((b0 !u8-vec) (u8-vec-make 16 0)))
+                           (u8-vec-len (wm/web-blit-image-styled! b0 1073741824 1073741824 0 0 1 1 bm1 200 4 (r/make-cliprect 0 0 16 16)))))))
+         (p (check (and (eq (at r-bl 0) 'ok) (= (at r-bl 1) 16)
+                        (eq (at r-bs 0) 'ok) (= (at r-bs 1) 16))
+                   "v9-web-blit-image-clipped-and-styled-overflow-guard" p))
+         ;; 5. Remote HTML page cannot resolve aml:// links, while aml:// pages can.
+         (pg-rem (we/web-load-page-v9 "https://evil.example/" "<a href=\"aml://home\">Esc</a>" "" (map) (map) ""
+                   400 200 nil nil nil nil nil nil nil lims))
+         (pg-aml (we/web-load-page-v9 "aml://home" "<a href=\"aml://html-js-demo\">Demo</a>" "" (map) (map) ""
+                   400 200 nil nil nil nil nil nil nil lims))
+         (p (check (and (not (boxes-have-href? (we/webpage-boxes pg-rem) 0 (len (we/webpage-boxes pg-rem)) "aml://home/"))
+                        (not (boxes-have-href? (we/webpage-boxes pg-rem) 0 (len (we/webpage-boxes pg-rem)) "aml://home"))
+                        (boxes-have-href? (we/webpage-boxes pg-aml) 0 (len (we/webpage-boxes pg-aml)) "aml://html-js-demo/"))
+                   "v9-remote-to-aml-link-blocked" p))
+         ;; 6. Tall aspect-ratio image (1x4096 with width=4096) clamps layout height to <= 4096 px.
+         (bm-tall (pt/make-bitmapasset 0 "web" 0 1 4096 (u8-vec-make 16384 255)))
+         (pg-tall (we/web-load-page-v9 "https://app.example/" "<img src=\"https://app.example/t.png\" width=\"4096\">"
+                    "" (map "https://app.example/t.png" bm-tall) (map) "" 800 600 nil nil nil nil nil nil nil lims))
+         (p (check (and (= (we/web-page-img-count pg-tall) 1)
+                        (<= (we/webimgbox-h (at (we/webpage-imgs pg-tall) 0)) 4096))
+                   "v9-img-fit-dims-clamps-extreme-aspect-height" p))
+         ;; 7. web-find-text-json preserves valid UTF-8 at 120-byte snippet cut & rejects > 256 B queries.
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u-str (cat "find " (rep-str u3 50 (strbuf-new 160))))
+         (pg-u (we/web-load-page-v9 "https://app.example/" (cat "<p>" u-str "</p>") "" (map) (map) ""
+                 4000 200 nil nil nil nil nil nil nil lims))
+         (fj (we/web-find-text-json pg-u "find"))
+         (fj-big (we/web-find-text-json pg-u (rep-str "a" 257 (strbuf-new 260))))
+         (p (check (and (valid-utf8-go? fj 0 (len fj))
+                        (>= (string-find fj "\"count\":1" 0) 0)
+                        (equal fj-big "{\"ok\":false,\"count\":0,\"matches\":[]}"))
+                   "v9-web-find-text-utf8-safe-and-query-cap" p)))
+    (test-v9-html5-subres-and-nid-isolation p)))
+
+;; Seed `n` bookmarks with ~1.8 KB URLs on `rep` for V12 Merkle sync message-budget pagination tests.
+(def- v12-seed-bms ((rep bsync/BrowserSyncReplica) (i i64) (n i64) (pad str)) -> bsync/BrowserSyncReplica
+  (if (> i n)
+    rep
+    (match (bsync/browser-sync-upsert-bookmark rep i (cat "https://b" (str i) ".example.org/" pad) (cat "T" (str i)) "f" (+ 1000 i))
+      ((res/Ok r1) (v12-seed-bms r1 (+ i 1) n pad))
+      ((res/Err _) rep))))
+
+;; Group 22: V12 overflow:scroll/auto clipping, @media leak/Kleene not, JS-DOM V12 sentinels/fuel/URL, inline SVG, omnibox & sync.
+(def test-v12-audit-regressions ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. overflow:scroll and overflow:auto clip pixels strictly and record PaintClip entries.
+         (ov-s "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\"><div style=\"width:120px;height:30px;overflow:scroll;background:#000000\"><div style=\"width:120px;height:140px;background:#ff0000\"></div></div></body></html>")
+         (pg-ovs (we/web-load-page "https://v12.example.com/" ov-s 160 120 nil nil nil nil nil nil nil lims))
+         (fb-ovs (we/web-paint-page! (r/buf-make 160 120) 160 120 16 0 pg-ovs nil nil nil nil nil nil))
+         (ov-a "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\"><div style=\"width:120px;height:30px;overflow:auto;background:#000000\"><div style=\"width:120px;height:140px;background:#00ff00\"></div></div></body></html>")
+         (pg-ova (we/web-load-page "https://v12.example.com/" ov-a 160 120 nil nil nil nil nil nil nil lims))
+         (fb-ova (we/web-paint-page! (r/buf-make 160 120) 160 120 16 0 pg-ova nil nil nil nil nil nil))
+         (p (check (and (> (len (we/webpage-clips pg-ovs)) 0)
+                        (= (u8-vec-ref fb-ovs (* (+ (* 15 160) 40) 4)) 255)
+                        (= (u8-vec-ref fb-ovs (* (+ (* 80 160) 40) 4)) 0)
+                        (= (u8-vec-ref fb-ova (+ (* (+ (* 15 160) 40) 4) 1)) 255)
+                        (= (u8-vec-ref fb-ova (+ (* (+ (* 80 160) 40) 4) 1)) 0))
+                   "v12-overflow-scroll-and-auto-strict-clip" p0))
+         ;; 2. Malformed/oversized @media preludes never leak inner rules; Kleene `not (unknown)` fails closed.
+         (ev-u (w12/css-eval-media-sheets "@media (max-width: 1px;) { .a{color:#111111} .leak{color:#ff0000} } .ok{color:#00ff00}" 800 600 nil))
+         (ev-l (w12/css-eval-media-sheets (cat "@media /* " (str-rep-go "a" 520 (strbuf-new 524)) " */ (max-width: 1px) { .a{color:#111111} .leak{color:#ff0000} } .ok{color:#00ff00}") 800 600 nil))
+         (p (check (and (< (string-find ev-u "#ff0000" 0) 0) (>= (string-find ev-u "#00ff00" 0) 0)
+                        (< (string-find ev-l "#ff0000" 0) 0) (>= (string-find ev-l "#00ff00" 0) 0)
+                        (not (w12/css-media-query-matches? "not (unknown-feat: 1)" 800 600 nil))
+                        (w12/css-media-query-matches? "not bogus-type" 800 600 nil)
+                        (w12/css-media-query-matches? "not tv" 800 600 nil)
+                        (not (w12/css-media-query-matches? "tv" 800 600 nil))
+                        (w12/css-media-query-matches? "not print" 800 600 nil))
+                   "v12-media-malformed-no-leak-and-kleene-not" p))
+         ;; 3. JS-DOM V12 sentinel forgery blocked, Object.keys hides sentinels, fuel not refunded on throw, inline /*ev12*/, ev['defaultPrevented'].
+         (r0 (js/js-realm-with-origin (js/js-realm-new-web (map "b" (js/make-jsdomnode "b" "button" "" (map) nil))) "https://a.org/"))
+         (fg1 (js/js-exec-source "var f={\" __is_ev\":true}; f.preventDefault();" r0 lims))
+         (fg2 (js/js-exec-source "var sp=new URLSearchParams('a=1'); Object.keys(sp).length;" r0 lims))
+         (r-f (match (js/js-exec-source "document.getElementById('b').addEventListener('click', function(e){ var s=0; for(var i=0;i<500;i=i+1){ s=s+i; } throw 'x'; });" r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (ex-f (js/js-exec-handler-v12-ex (car (js/js-listeners-for r-f "b" "click")) r-f lims))
+         (r-i (match (js/js-exec-source "var hit=0; document.getElementById('b').addEventListener('click', '/*ev12*/hit=42;');" r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (r-k (match (js/js-exec-source "document.getElementById('b').addEventListener('click', function(e){ e.preventDefault(); console.log(e.defaultPrevented + ':' + e['defaultPrevented']); });" r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (p (check (and (res/err-p fg1)
+                        (match fg2 ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "0")) ((res/Err _) nil))
+                        (not (at ex-f 0))
+                        (> (- (js/jsrealm-fuel-used (at ex-f 1)) (js/jsrealm-fuel-used r-f)) 1000)
+                        (res/ok-p (js/js-dispatch-event-v12 r-i "b" "click" "" "" lims))
+                        (match (js/js-dispatch-event-v12 r-k "b" "click" "" "" lims)
+                          ((res/Ok rk2) (equal (js/jsrealm-logs rk2) (list "true:true")))
+                          ((res/Err _) nil)))
+                   "v12-js-sentinel-fuel-ev12-and-bracket" p))
+         ;; 4. URL.searchParams.set/delete syncs search & href; new URL("", base) resolves to base.
+         (u-mut (js/js-exec-source "var u=new URL('https://a.org/p?x=1#h'); u.searchParams.set('y','2'); u.searchParams.delete('x'); u.searchParams.get('y') + '|' + u.search + '|' + u.href;" r0 lims))
+         (u-emp (jd12/js-url-parse "" "https://example.org/dir/page"))
+         (p (check (and (match u-mut ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "2|?y=2|https://a.org/p?y=2#h")) ((res/Err _) nil))
+                        (match u-emp ((res/Ok u1) (equal (jd12/jsurl-href u1) "https://example.org/dir/page")) ((res/Err _) nil)))
+                   "v12-url-searchparams-mut-and-empty-ref-with-base" p))
+         ;; 5. Inline SVG collector skips quoted attrs on outer/inner tags and ignores </svgfoo>.
+         (inl-j (wmc/web-collect-inline-media-json "<div title=\"<svg><rect/></svg>\"><svg width=\"16\" height=\"16\"><g data-x=\"</svg>\"></g></svgfoo><rect fill=\"#00ff00\"/></svg></div>" 32))
+         (p (check (and (>= (string-find inl-j "\"iseq:0\"" 0) 0)
+                        (< (string-find inl-j "\"iseq:1\"" 0) 0)
+                        (>= (string-find inl-j "#00ff00" 0) 0))
+                   "v12-inline-media-collector-attr-and-delim-sync" p))
+         ;; 6. Omnibox query cap (256 B) and Merkle sync 150-bookmark pagination + self-sync rejection.
+         (oidx (res/ok-val (omni/omnibox-index-build (list (omni/make-omniboxdoc 1 "bookmark" "https://a.org" "Alpha" 10)))))
+         (sa0 (res/ok-val (bsync/browser-sync-confirm-group (res/ok-val (bsync/browser-sync-create-group (res/ok-val (bsync/browser-sync-new 1 nil)) 42)))))
+         (sb0 (res/ok-val (bsync/browser-sync-confirm-group (res/ok-val (bsync/browser-sync-join-group (res/ok-val (bsync/browser-sync-new 2 nil)) 42)))))
+         (sb1 (v12-seed-bms sb0 1 150 (str-rep-go "x" 1800 (strbuf-new 1804))))
+         (sr150 (bsync/browser-sync-step-pair sa0 sb1 "peer-b" 5000 64))
+         (sr-self (bsync/browser-sync-step-pair sa0 sa0 "self" 5000 8))
+         (sr-admc-self (bsync/browser-sync-step-pair-admc sa0 sa0 5000 8))
+         (p (check (and (res/err-p (omni/omnibox-search oidx (str-rep-go "a" 257 (strbuf-new 260)) 12))
+                        (res/ok-p (omni/omnibox-search oidx "alp" 12))
+                        (res/err-p sr-self) (res/err-p sr-admc-self)
+                        (match sr150
+                          ((res/Ok r) (and (bsync/browsersyncstepresult-converged r)
+                                           (= (bsync/browser-sync-row-count (bsync/browsersyncstepresult-requester r)) 150)))
+                          ((res/Err _) nil)))
+                   "v12-omnibox-query-cap-and-sync-150-bm-pagination" p))
+         ;; 7. (R365) >256 overflowing scroll/auto regions never erase later content; non-overflowing auto boxes record no clip;
+         ;;    the inline SVG collector follows HTML5 tag-open rules (`<3`, bogus comments, DOCTYPE, unquoted quotes, end-tag attrs, CDATA).
+         (cap-h (cat "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\">"
+                     (str-rep-go "<div style=\"overflow:auto;height:20px\"><div style=\"height:40px;background:#000080\"></div></div><div style=\"height:20px;background:#00ff00\"></div>" 300 (strbuf-new 40000))
+                     "</body></html>"))
+         (pg-cap (we/web-load-page "https://v12.example.com/" cap-h 160 120 nil nil nil nil nil nil nil lims))
+         (fb-cap (we/web-paint-page! (r/buf-make 160 120) 160 120 16 (* 290 40) pg-cap nil nil nil nil nil nil))
+         (pg-nat (we/web-load-page "https://v12.example.com/" "<!doctype html><html><body><pre style=\"overflow:auto\">x</pre></body></html>" 160 120 nil nil nil nil nil nil nil lims))
+         (inl2 (wmc/web-collect-inline-media-json "<p>I <3 \"<svg id=a1></svg>\"</p><!x \"><svg id=a2></svg>\"><div title=x\"><svg id=a3></svg>\"</div></div title=\"<svg id=z9></svg>\"><svg id=a4><![CDATA[</svg><svg id=z8>]]></svg><svg id=a5></svg>" 32))
+         (p (check (and (= (u8-vec-ref fb-cap (+ (* (+ (* 25 160) 10) 4) 1)) 255)
+                        (= (len (we/webpage-clips pg-nat)) 0)
+                        (>= (string-find inl2 "\"iseq:4\",\"kind\":\"svg\",\"payload\":\"<svg id=a5>" 0) 0)
+                        (< (string-find inl2 "\"iseq:5\"" 0) 0) (< (string-find inl2 "z9" 0) 0))
+                   "r365-overflow-cap-no-erase-and-inline-html5-tag-open" p)))
+    p))
+
+;; Collect document Y positions of all 33px-tall bright-green (`#00ff00`) bar boxes in display order.
+(def- find-green-ys ((bs (vec we/WebBox)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((b (at bs i)))
+      (find-green-ys bs (fx+ i 1) n
+        (if (and (fx= (we/webbox-h b) 33) (fx= (we/webbox-bg-rgba b) 16711935))
+          (cons (we/webbox-y b) acc)
+          acc)))))
+
+;; R218b/R218c regression seals: fatal handler fuel/preventDefault, NUL V12 tag, sentinel hiding, URL frag, CSS & clips.
+(def test-v12-r218b-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. LOW-2: SecurityError inside a V12 handler preserves consumed fuel AND ev.preventDefault().
+         (r0 (jc/js-install-builtins
+               (js/js-realm-with-origin (js/js-realm-new-web (map "b" (js/make-jsdomnode "b" "button" "" (map) nil))) "https://a.org/")))
+         (r1 (match (js/js-exec-source "document.getElementById('b').addEventListener('click', function(e){ e.preventDefault(); var s=0; for(var i=0;i<500;i=i+1){ s=s+i; } var z=e[' __is_ev']; });" r0 lims)
+               ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (d1 (jc/js-dispatch-forgiving r1 "b" "click" lims))
+         (p (check (and (js/js-event-default-prevented? (at d1 0))
+                        (> (- (js/jsrealm-fuel-used (at d1 0)) (js/jsrealm-fuel-used r1)) 4000))
+                   "v12-r218b-fatal-handler-preserves-fuel-and-prevent-default" p0))
+         ;; 2. LOW-3 & LOW-4: NUL V12 tag cannot be spelled or forged; JSON.stringify & Object.values hide " __*" sentinels.
+         (r2 (match (js/js-exec-source "document.getElementById('b').addEventListener('click', function(e){ console.log(JSON.stringify(e) + '|' + Object.values(e).length); });" r0 lims)
+               ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (d2 (jc/js-dispatch-forgiving r2 "b" "click" lims))
+         (lg2 (if (null (js/jsrealm-logs (at d2 0))) "" (car (js/jsrealm-logs (at d2 0)))))
+         (r3 (js/js-add-listener r0 "b" "click" (cat (bytes-byte 0) "ev12:(function(e){e.preventDefault()})")))
+         (l3 (js/js-listeners-for r3 "b" "click"))
+         (sp-j (match (js/js-exec-source "var u = new URL('https://a.org/p?a=1#h'); JSON.stringify(u.searchParams) + '|' + Object.values(u.searchParams).length;" r0 lims)
+                 ((res/Ok pr) (js/js-val-to-str (car pr))) ((res/Err e) e)))
+         (p (check (and (< (string-find lg2 " __is_ev" 0) 0) (>= (string-find lg2 "|4" 0) 0)
+                        (equal sp-j "{}|0")
+                        (not (js/js-handler-v12? (cat (bytes-byte 2) "ev12:(function(e){})")))
+                        (not (null l3)) (not (js/js-handler-v12? (car l3))))
+                   "v12-r218b-nul-tag-and-sentinel-hidden-stringify-values" p))
+         ;; 3. LOW-5 & LOW-6: new URL("", base) strips base fragment; @media paren `}` never leaks; min-height honored on overflow:auto.
+         (u-emp (match (js/js-exec-source "var u = new URL('', 'https://a.org/p?x=1#h'); u.href + '|' + u.hash;" r0 lims)
+                  ((res/Ok pr) (js/js-val-to-str (car pr))) ((res/Err e) e)))
+         (ev-p (w12/css-eval-media-sheets "@media (max-width: 1px } .leak{background:#ff0000} x) { .y{color:#ff0000} } .ok{background:#00ff00}" 800 600 nil))
+         (pg-mh (we/web-load-page "https://v12.example.com/" "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\"><div style=\"width:100px;height:10px;min-height:50px;overflow:auto\"><div style=\"height:200px;background:#ff0000\"></div></div></body></html>" 160 120 nil nil nil nil nil nil nil lims))
+         (fb-mh (we/web-paint-page! (r/buf-make 160 120) 160 120 16 0 pg-mh nil nil nil nil nil nil))
+         (p (check (and (equal u-emp "https://a.org/p?x=1|")
+                        (< (string-find ev-p "#ff0000" 0) 0) (>= (string-find ev-p "#00ff00" 0) 0)
+                        (= (u8-vec-ref fb-mh (* (+ (* 40 160) 10) 4)) 255)
+                        (= (u8-vec-ref fb-mh (* (+ (* 80 160) 10) 4)) 0))
+                   "v12-r218b-url-empty-frag-media-paren-and-min-height" p))
+         ;; 4. HIGH-1 visible-view clip remapping + inline scanner double-escaped script & `==">"` attr edge.
+         (pg-vv (we/web-page-visible-view pg-mh 0 120))
+         (fb-vv (we/web-paint-page! (r/buf-make 160 120) 160 120 16 0 pg-vv nil nil nil nil nil nil))
+         (inl3 (wmc/web-collect-inline-media-json "<script><!--<script></script><svg id=f0></svg>--></script><div ==\"a><svg id=f1></svg>\"><svg id=r0></svg>" 32))
+         (p (check (and (> (len (we/webpage-clips pg-vv)) 0)
+                        (= (u8-vec-ref fb-vv (* (+ (* 40 160) 10) 4)) 255)
+                        (= (u8-vec-ref fb-vv (* (+ (* 80 160) 10) 4)) 0)
+                        (>= (string-find inl3 "id=r0" 0) 0)
+                        (< (string-find inl3 "f0" 0) 0) (< (string-find inl3 "f1" 0) 0))
+                   "v12-r218b-visible-view-clips-and-inline-script-dblesc" p))
+         ;; 5. R382 HIGH-1: >256 overflowing overflow-x:auto code blocks + overflow:hidden clearfix wrappers after 270 auto blocks never erase content.
+         (long-ln (str-rep-go "x" 40 (strbuf-new 44)))
+         (hx-300 (cat "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\">"
+                      (str-rep-go (cat "<pre style=\"overflow-x:auto;width:100px;margin:0\">" long-ln "</pre><div style=\"height:33px;background:#00ff00\"></div>") 300 (strbuf-new 45000))
+                      "</body></html>"))
+         (pg-hx (we/web-load-page "https://v12.example.com/" hx-300 200 120 nil nil nil nil nil nil nil lims))
+         (b-hx280 (nth 280 (find-green-ys (we/webpage-boxes pg-hx) 0 (len (we/webpage-boxes pg-hx)) nil)))
+         (fb-hx (we/web-paint-page! (r/buf-make 200 120) 200 120 16 (- b-hx280 20) pg-hx nil nil nil nil nil nil))
+         (h-mix (cat "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\">"
+                     (str-rep-go (cat "<pre style=\"overflow:auto;width:100px;margin:0\">" long-ln "</pre>") 270 (strbuf-new 30000))
+                     (str-rep-go "<div style=\"overflow:hidden\"><p style=\"margin:0\">f</p></div><div style=\"height:33px;background:#00ff00\"></div>" 20 (strbuf-new 3000))
+                     "</body></html>"))
+         (pg-mix (we/web-load-page "https://v12.example.com/" h-mix 200 120 nil nil nil nil nil nil nil lims))
+         (b-mix5 (nth 5 (find-green-ys (we/webpage-boxes pg-mix) 0 (len (we/webpage-boxes pg-mix)) nil)))
+         (fb-mix (we/web-paint-page! (r/buf-make 200 120) 200 120 16 (- b-mix5 20) pg-mix nil nil nil nil nil nil))
+         (p (check (and (= (u8-vec-ref fb-hx (+ (* (+ (* 30 200) 10) 4) 1)) 255)
+                        (= (u8-vec-ref fb-mix (+ (* (+ (* 30 200) 10) 4) 1)) 255))
+                   "v12-r218c-high1-ovfx-and-hidden-after-256-no-erase" p))
+         ;; 6. R382 LOW-2 & LOW-4: `<!-->`/`<!--->` script escape exit, unclosed `(` in `@media` drops following rule, bracket close & MQ4 Kleene features.
+         (inl-ab (wmc/web-collect-inline-media-json "<script><!--><script></script><svg id=r0></svg><script><!---><script></script><svg id=r1></svg>" 32))
+         (ev-up (w12/css-eval-media-sheets "@media (max-width: 1px { .y{color:red} } .leak{background:#ff0000}" 800 600 nil))
+         (ev-bk (w12/css-eval-media-sheets "@media [max-width: 1px } .leak{background:#ff0000} x] { .y{color:red} } .ok{background:#00ff00}" 800 600 nil))
+         (p (check (and (>= (string-find inl-ab "id=r0" 0) 0) (>= (string-find inl-ab "id=r1" 0) 0)
+                        (< (string-find ev-up "#ff0000" 0) 0)
+                        (< (string-find ev-bk "#ff0000" 0) 0) (>= (string-find ev-bk "#00ff00" 0) 0)
+                        (w12/css-media-query-matches? "not (hover: none)" 800 600 nil)
+                        (w12/css-media-query-matches? "not (pointer: coarse)" 800 600 nil)
+                        (w12/css-media-query-matches? "not (orientation: portrait)" 800 600 nil)
+                        (w12/css-media-query-matches? "not all and (monochrome)" 800 600 nil)
+                        (w12/css-media-query-matches? "not (width < 600px)" 800 600 nil)
+                        (w12/css-media-query-matches? "(width >= 600px)" 800 600 nil)
+                        (w12/css-media-query-matches? "not (not (min-width: 1px))" 800 600 nil)
+                        (not (w12/css-media-query-matches? "not (not (max-width: 1px))" 800 600 nil))
+                        (not (w12/css-media-query-matches? "not (not (unknown))" 800 600 nil)))
+                   "v12-r218c-low2-script-abrupt-and-low4-media-unclosed-kleene" p))
+         ;; 7. R382 LOW-1: visible-view preserves exact scrollbar pixels on side-by-side & nested scrollbars.
+         (vv-h1 "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"display:flex\"><div style=\"overflow:scroll;height:1500px;width:150px\"><p>top a</p></div><div style=\"overflow:scroll;height:1500px;width:150px\"><p>top b</p></div></div></body></html>")
+         (pg-v1 (we/web-load-page "https://v12.example.com/" vv-h1 400 300 nil nil nil nil nil nil nil lims))
+         (fb-v1f (we/web-paint-page! (r/buf-make 400 300) 400 300 16 200 pg-v1 nil nil nil nil nil nil))
+         (fb-v1v (we/web-paint-page! (r/buf-make 400 300) 400 300 16 200 (we/web-page-visible-view pg-v1 200 501) nil nil nil nil nil nil))
+         (vv-h2 "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"overflow:hidden;width:200px;height:1000px\"><p>head</p><div style=\"height:780px\"></div><div style=\"overflow:scroll;height:400px\"><p>inner</p></div></div><div style=\"height:2000px\"></div></body></html>")
+         (pg-v2 (we/web-load-page "https://v12.example.com/" vv-h2 400 300 nil nil nil nil nil nil nil lims))
+         (fb-v2f (we/web-paint-page! (r/buf-make 400 300) 400 300 16 750 pg-v2 nil nil nil nil nil nil))
+         (fb-v2v (we/web-paint-page! (r/buf-make 400 300) 400 300 16 750 (we/web-page-visible-view pg-v2 750 1051) nil nil nil nil nil nil))
+         (p (check (and (equal (bytes-from-tvec fb-v1f 0 (* 400 300 4)) (bytes-from-tvec fb-v1v 0 (* 400 300 4)))
+                        (equal (bytes-from-tvec fb-v2f 0 (* 400 300 4)) (bytes-from-tvec fb-v2v 0 (* 400 300 4))))
+                   "v12-r218c-low1-visible-view-exact-scrollbar-parity" p)))
+    p))
+
+;; Register `body` as a click handler on button `b` of realm `r0` and dispatch one click with the forgiving runner.
+(def- v14-fatal-click ((r0 js/JsRealm) (body str) (lims lim/BrowserLimits)) -> (tuple js/JsRealm i64 i64)
+  (jc/js-dispatch-forgiving
+    (match (js/js-exec-source (cat "document.getElementById('b').addEventListener('click', function(e){ " body " });") r0 lims)
+      ((res/Ok pr) (cdr pr))
+      ((res/Err _) r0))
+    "b" "click" lims))
+
+;; R218d V13 seals: R398 LOW-1 invalid nested-not MQ4 forms, R382 LOW-3 fatal-path fuel/preventDefault,
+;; V13 abs-layer visible-view preservation, V13 script detector abrupt comment & quoted `>`, and V13 JSON DBL_MAX.
+(def test-v13-r218d-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. R398 LOW-1: invalid nested-not MQ4 forms fail closed (unknown -> nil).
+         (p (check (and (not (w12/css-media-query-matches? "(not (hover: none) and (pointer: coarse))" 800 600 nil))
+                        (not (w12/css-media-query-matches? "(not (hover: none) or (pointer: coarse))" 800 600 nil))
+                        (not (w12/css-media-query-matches? "(not(hover: none))" 800 600 nil))
+                        (not (w12/css-media-query-matches? "(not print)" 800 600 nil))
+                        (not (w12/css-media-query-matches? "(not speech)" 800 600 nil))
+                        (w12/css-media-query-matches? "(not (hover: none))" 800 600 nil))
+                   "v13-r218d-mq4-nested-not-invalid-forms-fail-closed" p0))
+         ;; 2. R382 LOW-3: same-statement plain fatal sites never refund fuel and always preserve preventDefault().
+         (r0 (jc/js-install-builtins
+               (js/js-realm-with-origin (js/js-realm-new-web (map "b" (js/make-jsdomnode "b" "button" "" (map) nil))) "https://a.org/")))
+         (h-src "(function(){ var s=0; for(var i=0;i<500;i=i+1){ s=s+i; } return s; })()")
+         (r-a (match (js/js-exec-source (cat "document.getElementById('b').addEventListener('click', function(e){ var a=(e.preventDefault()||1) + " h-src " + document.getElementById('b').setAttribute('onclick','x'); });") r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (d-a (jc/js-dispatch-forgiving r-a "b" "click" lims))
+         (r-f (match (js/js-exec-source (cat "document.getElementById('b').addEventListener('click', function(e){ var a=" h-src " + fetch('file:///etc/passwd'); });") r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (d-f (jc/js-dispatch-forgiving r-f "b" "click" lims))
+         (r-l (match (js/js-exec-source "document.getElementById('b').addEventListener('click', function(e){ while(e.preventDefault()||1){} });" r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (d-l (jc/js-dispatch-forgiving r-l "b" "click" lims))
+         ;;    V14 fatal sites keep the live realm (preventDefault() in the failing call's arguments survives) and stay uncatchable.
+         (d-pc (v14-fatal-click r0 "var p=Promise.resolve(1); for(var i=0;i<64;i=i+1){ p=p.then(function(x){ return x; }); } p.then(e.preventDefault()||1);" lims))
+         (d-cc (v14-fatal-click r0 "for(var i=0;i<64;i=i+1){ var m=new Map(); } var m2=new Map([[(e.preventDefault()||1), 1]]);" lims))
+         (d-mq (v14-fatal-click r0 "for(var i=0;i<64;i=i+1){ queueMicrotask(function(){}); } queueMicrotask(e.preventDefault()||1);" lims))
+         (d-ce (v14-fatal-click r0 "document.createElement((e.preventDefault()||1) ? 'script' : 'p');" lims))
+         (d-ib (v14-fatal-click r0 "var els=[]; for(var i=0;i<40;i=i+1){ els.push(document.createElement('div')); } try { for(var i=0;i<39;i=i+1){ els[i].insertBefore(els[i+1], null); } } catch(x) { console.log('caught'); }" lims))
+         (d-cy (v14-fatal-click r0 "var b=document.getElementById('b'); try { b.insertBefore(b, null); } catch(x) { console.log('caught'); }" lims))
+         (d-mc (v14-fatal-click r0 "try { var m=new Map(); for(var i=0;i<300;i=i+1){ m.set(i, i); } } catch(x) { console.log('caught'); }" lims))
+         ;;    V15 fatal sites: cross-origin same-origin fetch & RegExp budgeted-native fuel exhaustion preserve preventDefault() and charge full fuel.
+         (d-fc (v14-fatal-click r0 "fetch((e.preventDefault()||1) ? 'https://evil.example/x' : '', {mode:'same-origin'});" lims))
+         (r-rx (match (js/js-exec-source "var rx=new RegExp('(a+)+b'); var rs='a'; for(var i=0;i<8;i=i+1){ rs=rs+rs; }" r0 lims) ((res/Ok pr) (cdr pr)) ((res/Err _) r0)))
+         (rx-lims (lim/make-browserlimits 4194304 16777216 50 5 64 50000 2048 8 32768 4194304 3686400 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8 (+ (js/jsrealm-fuel-used r-rx) 30) 1000000 20000000 16384 8388608 10000 32 256 200000 4 4 67108864))
+         (rx-err (match (js/js-exec-source "rx.test(rs);" r-rx rx-lims) ((res/Err e) e) ((res/Ok _) "")))
+         (d-rx (v14-fatal-click r0 "var rx=new RegExp('(a+)+b'); var rs='a'; for(var i=0;i<8;i=i+1){ rs=rs+rs; } e.preventDefault(); for(var j=0;j<200;j=j+1){ rx.test(rs); }" lims))
+         (p (check (and (js/js-event-default-prevented? (at d-a 0))
+                        (> (- (js/jsrealm-fuel-used (at d-a 0)) (js/jsrealm-fuel-used r-a)) 4000)
+                        (> (- (js/jsrealm-fuel-used (at d-f 0)) (js/jsrealm-fuel-used r-f)) 4000)
+                        (js/js-event-default-prevented? (at d-l 0))
+                        (js/js-event-default-prevented? (at d-pc 0)) (js/js-event-default-prevented? (at d-cc 0))
+                        (js/js-event-default-prevented? (at d-mq 0)) (js/js-event-default-prevented? (at d-ce 0))
+                        (js/js-event-default-prevented? (at d-fc 0)) (js/js-event-default-prevented? (at d-rx 0))
+                        (> (len rx-err) 0) (= (string-find rx-err "invalid budgeted-native" 0) -1)
+                        (= (at d-ib 2) 1) (null (js/jsrealm-logs (at d-ib 0)))
+                        (= (at d-cy 1) 1) (equal (js/jsrealm-logs (at d-cy 0)) (list "caught"))
+                        (= (at d-mc 2) 1) (null (js/jsrealm-logs (at d-mc 0))))
+                   "v13-r218d-low3-all-fatal-sites-preserve-fuel-and-prevent-default" p))
+         ;; 3. V13 visible-view preserves position:absolute + z-index layers, script detector handles abrupt comment & quoted `>`,
+         ;;    and V13 base JSON.stringify keeps finite DBL_MAX.
+         (abs-h "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\"><div style=\"position:absolute;top:10px;left:10px;width:50px;height:50px;z-index:10;background:#00ff00\"></div><div style=\"position:absolute;top:10px;left:10px;width:50px;height:50px;z-index:1;background:#ff0000\"></div></body></html>")
+         (pg-abs (we/web-load-page "https://v13.example.com/" abs-h 120 120 nil nil nil nil nil nil nil lims))
+         (fb-abs (we/web-paint-page! (r/buf-make 120 120) 120 120 16 0 (we/web-page-visible-view pg-abs 0 120) nil nil nil nil nil nil))
+         (r-base (js/js-realm-new-web (map)))
+         (j-max (match (js/js-exec-source "var x=1; for(var i=0;i<1023;i=i+1){x=x*2;} var m=x+(x-x/4503599627370496); JSON.stringify([m, -m, m*2, 0/0]);" r-base lims)
+                  ((res/Ok pr) (js/js-val-to-str (car pr))) ((res/Err e) e)))
+         (abs-c (cat "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"height:700px;background:#123456\"></div><p>a</p>"
+                     "<div style=\"position:absolute;top:0;left:0;width:80px;height:40px;z-index:3;background:#00ff00\">A</div>"
+                     "<div style=\"height:700px;background:#654321\"></div></body></html>"))
+         (pg-absc (we/web-load-page "https://v13.example.com/" abs-c 400 300 nil nil nil nil nil nil nil lims))
+         (fb-absf (we/web-paint-page! (r/buf-make 400 300) 400 300 16 750 pg-absc nil nil nil nil nil nil))
+         (fb-absv (we/web-paint-page! (r/buf-make 400 300) 400 300 16 750 (we/web-page-visible-view pg-absc 750 1051) nil nil nil nil nil nil))
+         (p (check (and (= (u8-vec-ref fb-abs (+ (* (+ (* 25 120) 25) 4) 1)) 255)
+                        (= (u8-vec-ref fb-abs (* (+ (* 25 120) 25) 4)) 0)
+                        (w13/v13-has-scripts? "<!--><script>x=1</script>")
+                        (w13/v13-has-scripts? "<!---><script>x=1</script>")
+                        (w13/v13-has-scripts? "<button title=\"a > b\" onclick=\"go()\">ok</button>")
+                        (not (w13/v13-has-scripts? "<p>I <3 don't stop</p>"))
+                        (w13/v13-has-scripts? "<p title=don't>hi</p><script>alert('x')</script>")
+                        (w13/v13-has-scripts? "<img alt=Bob's src=a.png><button onclick=go()>b</button>")
+                        (w13/v13-has-scripts? "<div a\"b=1>x</div><script>x=1</script>")
+                        (w13/v13-has-scripts? "<p 'x>z</p><script>x=1</script>")
+                        (w13/v13-has-scripts? "<p a 'x>z</p><script>x=1</script>")
+                        (w13/v13-has-scripts? "<p'x>z</p><script>x=1</script>")
+                        (w13/v13-has-scripts? "<a title= \"x>\" onclick=go()>z</a>")
+                        (w13/v13-has-scripts? "<p a=b c=\"x>y\" onclick=go()>z</p>")
+                        (equal j-max "[1.7976931348623157e+308,-1.7976931348623157e+308,null,null]")
+                        (equal (bytes-from-tvec fb-absf 0 (* 400 300 4)) (bytes-from-tvec fb-absv 0 (* 400 300 4))))
+                   "v13-r218d-abs-visible-view-has-scripts-and-json-dblmax" p)))
+    p))
+
+;; main.
+(def main () -> i64 (!io !try)
+  (let* ((p1 (test-css 0))
+         (p2 (test-paint p1))
+         (p3 (test-session p2))
+         (p4 (test-js p3))
+         (p5 (test-decode p4))
+         (p6 (test-r71-css-urls p5))
+         (p7 (test-r71-css-blocks p6))
+         (p8 (test-r71-js-rem p7))
+         (p9 (test-r71-paint p8))
+         (p10 (test-r71-session p9))
+         (p11 (test-r73-css-url-pass p10))
+         (p12 (test-r73-css-ff p11))
+         (p13 (test-r75-paint p12))
+         (p14 (test-v10-codec-hardening (test-r75-js-f64 p13)))
+         (p16 (test-r116-pool-keys (test-r116-bipc p14)))
+         (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16)))
+         (p19 (test-net-cache-edge-cases p18))
+         (p20 (test-blit2d-overflow-and-bounds p19))
+         (p21 (test-v9-media-forms-find-hardening p20))
+         (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21)))))
+    (if (< p22 0)
+      (error "FAIL: test_browser_regress failed")
+      (progn (print (cat "[PASS] test_browser_regress: " (str p22) "/" (str p22) " regression checks PASSED\n")) 0))))

@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test: generic user definitions shadowing builtins or public pvec helpers
+;; must not corrupt embedded stdlib internals (map-keys sorting and pvec-get-or).
+
+;; Generic shadow of eq returning t for all inputs.
+(def (eq a) ((x a) (y a)) -> bool
+  t)
+
+;; Generic shadow of not returning nil for all inputs.
+(def (not a) ((x a)) -> bool
+  nil)
+
+;; Generic shadow of bytes-u32-at returning a string (wrong type for stdlib sort).
+(def (bytes-u32-at a) ((s a) (i i64)) -> str
+  "wrong")
+
+;; Generic shadow of fxxor returning 0 for all inputs.
+(def (fxxor a) ((x a) (y a)) -> i64
+  0)
+
+;; Generic shadow of char-code-at returning 0 for all inputs.
+(def (char-code-at a) ((s a) (i i64)) -> i64
+  0)
+
+;; Generic shadow of public pvec-ref returning 999.
+(def (pvec-ref a) ((pv a) (i i64)) -> i64
+  999)
+
+;; Generic shadow of public pvec-len returning 0.
+(def (pvec-len a) ((pv a)) -> i64
+  0)
+
+;; Push integers i..n-1 onto persistent vector pv.
+(def fill-pv (pv i n)
+  (if (>= i n)
+    pv
+    (fill-pv (pvec-push pv i) (+ i 1) n)))
+
+;; Verify user generic shadows still resolve for user calls while map-keys and pvec-get-or stay canonical.
+(def main ()
+  (let* ((pv (pvec-set (fill-pv (pvec-empty) 0 40) 5 555))
+         (user-res (list (eq 1 2)
+                         (not nil)
+                         (bytes-u32-at "abcdef" 0)
+                         (fxxor 3 5)
+                         (char-code-at "abc" 0)
+                         (pvec-ref pv 0)
+                         (pvec-len pv)))
+         (k2 (map-keys (map "aB0000" 1 "aA9999" 2)))
+         (k5 (map-keys (map "c" 3 "a" 1 "b" 2 "d" 4 "e" 5)))
+         (k6 (map-keys (map "abcdef03" 3 "abcdef01" 1 "abcdef06" 6 "abcdef02" 2 "abcdef04" 4 "abcdef05" 5)))
+         (kp (map-keys (map "aZ0000" 1 "aA9999" 2 "aC0000" 3 "aB0000" 4 "aA0000" 5)))
+         (km (map-keys (map "z" 1 "a" 2 10 3 2 4 'beta 5 'alpha 6)))
+         (pvg (list (pvec-get-or pv 0 -1)
+                    (pvec-get-or pv 5 -1)
+                    (pvec-get-or pv 31 -1)
+                    (pvec-get-or pv 39 -1)
+                    (pvec-get-or pv -1 -1)
+                    (pvec-get-or pv 40 -1))))
+    (list user-res k2 k5 k6 kp km pvg)))

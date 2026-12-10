@@ -1,0 +1,80 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Track 6 (T18D-2): refinement use-site hygiene through record aliases, a generic type parameter shadowing a
+;; record alias, and `#(...)` vector literals in refinement predicates, checked in compiled builds (plain and
+;; `--check-contracts`) and in `alien-eval` alike. A record alias's field specs, an inline spec it declares (directly
+;; or as a container element) and a parameterized record alias are expanded where the alias types a parameter, `let`
+;; or `lambda` binder or a return, so a local sharing the name of a function those predicates call is refused instead
+;; of answering the contract.
+
+;; Shared prelude: a predicate function and a refined alias over it.
+(def- rl-pre () -> str
+  "(def pos-p ((p i64)) -> bool (> p 0))\n(type Pos (i64 p (pos-p p)))\n")
+
+;; Each case: (name source-tail entry), sources share the prelude.
+(def- rl-cases () -> (list (list str))
+  (list
+    (list "h-alias" "(type E (record (:port Pos)))\n(def f ((r E) (pos-p (fn (i64) bool))) -> i64 (get r ':port))\n(def main () (f (map ':port -5) (lambda (z) t)))")
+    (list "h-inline" "(type E (record (:port (i64 q (pos-p q)))))\n(def f ((r E) (pos-p (fn (i64) bool))) -> i64 (get r ':port))\n(def main () (f (map ':port -5) (lambda (z) t)))")
+    (list "h-ctr" "(type E (record (:ports (vec (i64 q (pos-p q))))))\n(def f ((r E) (pos-p (fn (i64) bool))) -> i64 7)\n(def main () (f (map ':ports (vec -5)) (lambda (z) t)))")
+    (list "h-param" "(type (E a) (record (:port Pos) (:x a)))\n(def f ((r (E i64)) (pos-p (fn (i64) bool))) -> i64 (get r ':port))\n(def main () (f (map ':port -5 ':x 1) (lambda (z) t)))")
+    (list "h-let" "(type E (record (:port Pos)))\n(def f ((pos-p (fn (i64) bool))) -> i64 (let (((r E) (map ':port -5))) (get r ':port)))\n(def main () (f (lambda (z) t)))")
+    (list "h-lambda" "(type E (record (:port Pos)))\n(def f ((pos-p (fn (i64) bool))) -> i64 (funcall (lambda ((r E)) (get r ':port)) (map ':port -5)))\n(def main () (f (lambda (z) t)))")
+    (list "h-ret" "(type E (record (:port Pos)))\n(def f ((pos-p (fn (i64) bool))) -> E (map ':port -5))\n(def main () (f (lambda (z) t)))")
+    (list "ok-binder" "(type E (record (:port (i64 p (pos-p p)))))\n(def f ((p i64) (r E)) -> i64 (+ p (get r ':port)))\n(def main () (f 1 (map ':port 5)))")
+    (list "bad-binder" "(type E (record (:port (i64 p (pos-p p)))))\n(def f ((p i64) (r E)) -> i64 (+ p (get r ':port)))\n(def main () (f 1 (map ':port -5)))")
+    (list "ok-tparam" "(type Cfg (record (:port Pos)))\n(def (id Cfg) ((x Cfg)) -> Cfg x)\n(def main () (id 5))")
+    (list "bad-alias" "(type Cfg (record (:port Pos)))\n(def g ((x Cfg)) -> Cfg x)\n(def main () (g (map ':port -1)))")
+    (list "ok-veclit" "(type V (i64 x (> (len #(1 2 x)) 2)))\n(def f ((v V) (w (i64 y (equal `#(,y) #(3))))) -> i64 (+ v w))\n(def main () (f 4 3))")
+    (list "bad-veclit" "(def f ((w (i64 y (equal `#(,y) #(3))))) -> i64 w)\n(def main () (f 4))")
+    (list "bad-internal" "(def f ((w (i64 y (equal `#(,(__xa_b_car y)) #(3))))) -> i64 w)\n(def main () (f 4))")))
+
+;; Writes case `name` and returns its path.
+(def- rl-write ((dir str) (c (list str))) -> str !fs
+  (let ((p (cat dir "/" (car c) ".aln")))
+    (progn (write-file p (cat (rl-pre) (nth 1 c) "\n")) p)))
+
+;; stdout plus stderr, after a newline so a whole first line can be matched, of one compiled run (`chk` adds
+;; `--check-contracts`) or one `alien-eval` run.
+(def- rl-run ((p str) (tool str) (chk bool)) -> str (!io !exec)
+  (let* ((cc (if chk (list "--check-contracts") nil))
+         (argv (if (equal tool "eval")
+                 (append (list "./build/alien-eval") (append cc (list "--eval-file" p "--call" "main")))
+                 (append (list "./build/alien" "--file" p) (append cc (list "--run" "main")))))
+         (r (sys-exec argv "")))
+    (cat "\n" (cat (cadr r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- rl-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when every run of the case (compiled plain and checked, eval checked) contains `want-plain` / `want-chk`.
+(def- rl-check ((dir str) (c (list str)) (want-plain str) (want-chk str)) -> bool (!io !fs !exec)
+  (let ((p (rl-write dir c)))
+    (and (rl-has (rl-run p "aln" nil) want-plain) (rl-has (rl-run p "aln" t) want-chk)
+         (rl-has (rl-run p "eval" t) want-chk))))
+
+;; Looks a case up by name.
+(def- rl-case ((nm str) cs) -> (list str)
+  (if (equal (car (car cs)) nm) (car cs) (rl-case nm (cdr cs))))
+
+;; Runs every case.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_t21_refine_" (str (sys-time-ns))))
+         (_md (sys-exec (list "/bin/mkdir" "-m" "700" "-p" dir) ""))
+         (cs (rl-cases))
+         (hy "calls pos-p, which a local binding of the same name shadows there; rename that local"))
+    (list (rl-check dir (rl-case "h-alias" cs) (cat "expanded in def f " hy) (cat "expanded in def f " hy))
+      (rl-check dir (rl-case "h-inline" cs) (cat "expanded in def f " hy) (cat "expanded in def f " hy))
+      (rl-check dir (rl-case "h-ctr" cs) (cat "expanded in def f " hy) (cat "expanded in def f " hy))
+      (rl-check dir (rl-case "h-param" cs) (cat "expanded in def f " hy) (cat "expanded in def f " hy))
+      (rl-check dir (rl-case "h-let" cs) (cat "expanded in let binder r " hy) (cat "expanded in let binder r " hy))
+      (rl-check dir (rl-case "h-lambda" cs) (cat "expanded in lambda " hy) (cat "expanded in lambda " hy))
+      (rl-check dir (rl-case "h-ret" cs) (cat "expanded in def f " hy) (cat "expanded in def f " hy))
+      (rl-check dir (rl-case "ok-binder" cs) "\n6\n" "\n6\n")
+      (rl-check dir (rl-case "bad-binder" cs) "\n-4\n" "Contract violation")
+      (rl-check dir (rl-case "ok-tparam" cs) "\n5\n" "\n5\n")
+      (rl-check dir (rl-case "bad-alias" cs) "#<map:1>" "Contract violation")
+      (rl-check dir (rl-case "ok-veclit" cs) "\n7\n" "\n7\n")
+      (rl-check dir (rl-case "bad-veclit" cs) "\n4\n" "Contract violation")
+      (rl-check dir (rl-case "bad-internal" cs) "Forbidden internal compiler op in user code: __xa_b_car"
+        "__xa_b_car"))))

@@ -1,0 +1,64 @@
+;;; tests/acr/t06_first_class_bclos.aln -- First-class actor builtin closures via funcall and apply
+;;; Run: alien --file tests/acr/t06_first_class_bclos.aln --bin /tmp/t06 && /tmp/t06
+
+;; Assert that cond-ok is truthy, raising a descriptive error on failure.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t06 FAIL: " label))))
+
+;; Invoke first-class self, recv, and send closures inside a worker actor via funcall and apply.
+(def- worker-using-bclos (f-self f-recv f-send (parent pid) (base i64)) (!actors !dyn)
+  (let* ((me1 (funcall f-self))
+         (me2 (apply f-self nil))
+         (msg1 (funcall f-recv))
+         (msg2 (apply f-recv nil)))
+    (funcall f-send parent (list 'reply1 base (equal me1 me2) msg1))
+    (apply f-send (list parent (list 'reply2 base (fx+ base msg2))))))
+
+;; Actor entrypoint that binds first-class actor builtins and passes them as values to worker-using-bclos.
+(def- bclo-worker ((parent pid) (base i64)) (!actors !dyn)
+  (worker-using-bclos self recv send parent base))
+
+;; Exercise self, spawn, monitor, send, recv, and recv-timeout solely through passed closure parameters.
+(def- run-all-via-bclos (f-self f-spawn f-send f-recv f-rt f-mon) -> bool (!actors !dyn)
+  (let* ((me1 (funcall f-self))
+         (me2 (apply f-self nil))
+         (_c0 (assert-ok "self-funcall-apply" (and (pidp me1) (equal me1 me2))))
+         (p1 (funcall f-spawn bclo-worker (list me1 10)))
+         (p2 (apply f-spawn (list bclo-worker (list me1 20))))
+         (_c1 (assert-ok "spawn-pids" (and (pidp p1) (pidp p2) (not (equal p1 p2)))))
+         (_m1 (funcall f-mon p1))
+         (_m2 (apply f-mon (list p2)))
+         (_s1a (funcall f-send p1 'alpha))
+         (_s1b (apply f-send (list p1 5)))
+         (_s2a (apply f-send (list p2 'beta)))
+         (_s2b (funcall f-send p2 7))
+         ;; Receive 6 messages (4 worker replies + 2 monitor downs) alternating funcall/apply on recv and recv-timeout.
+         (m1 (funcall f-recv))
+         (m2 (apply f-recv nil))
+         (r3 (funcall f-rt 5000))
+         (r4 (apply f-rt (list 5000)))
+         (r5 (funcall f-rt 5000))
+         (r6 (apply f-rt (list 5000)))
+         (_c2 (assert-ok "rt-non-nil" (and (pairp r3) (pairp r4) (pairp r5) (pairp r6))))
+         (msgs (list m1 m2 (cdr r3) (cdr r4) (cdr r5) (cdr r6)))
+         (empty-rt (funcall f-rt 10))
+         (empty-rt2 (apply f-rt (list 10))))
+    (assert-ok "rt-timeout-funcall" (null empty-rt))
+    (assert-ok "rt-timeout-apply" (null empty-rt2))
+    (assert-ok "got-reply1-10" (not (null (member (list 'reply1 10 t 'alpha) msgs))))
+    (assert-ok "got-reply2-10" (not (null (member (list 'reply2 10 15) msgs))))
+    (assert-ok "got-reply1-20" (not (null (member (list 'reply1 20 t 'beta) msgs))))
+    (assert-ok "got-reply2-20" (not (null (member (list 'reply2 20 27) msgs))))
+    (assert-ok "got-down-p1" (not (null (member (list 'down p1 'normal) msgs))))
+    (assert-ok "got-down-p2" (not (null (member (list 'down p2 'normal) msgs))))
+    t))
+
+;; Entry point passing self, spawn, send, recv, recv-timeout, and monitor as first-class values.
+(def xa-cli-main () (!io !actors !dyn)
+  (let ((table (vec self spawn send recv recv-timeout monitor)))
+    (assert-ok "bclo-table"
+      (run-all-via-bclos (at table 0) (at table 1) (at table 2) (at table 3) (at table 4) (at table 5)))
+    (print "PASS t06_first_class_bclos: self=ok spawn=ok send=ok recv=ok recv_timeout=ok monitor=ok")
+    0))

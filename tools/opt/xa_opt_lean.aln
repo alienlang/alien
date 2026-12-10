@@ -1,0 +1,996 @@
+;;; xa_opt_lean.aln -- alien-opt shard 6: the proof-carrying Lean 4 optimization certificate emitter.
+;;; Concatenated after xa_opt_rewrite.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
+
+;;; ============================================================================
+;;; Section 8b: Proof-Carrying Lean 4 Optimization Certificate Emitter
+;;; ============================================================================
+
+;; Search byte strings with the native scanner rather than walking candidate offsets in Alien.
+(def xao-str-contains-p ((hay str) (needle str)) -> bool
+  (or (fx= (len needle) 0) (fx>= (string-find hay needle 0) 0)))
+
+;; Test a literal prefix without slicing or walking its bytes in Alien.
+(def xao-str-starts-with-p ((s str) (pfx str)) -> bool
+  (string-eq-at s 0 pfx))
+
+;; Concatenate certificate fragments with the native separator-aware builder.
+(def xao-join ((items xao-str-list) (sep str)) -> str
+  (string-join items sep))
+
+;; Identify Lean 4 reserved keywords and forbidden proof tokens (sorry, axiom, native_decide) for identifier escaping.
+(def xao-lean-keyword-p (s)
+  (or (equal s "def") (equal s "end") (equal s "if") (equal s "then")
+      (equal s "else") (equal s "match") (equal s "with") (equal s "let")
+      (equal s "in") (equal s "do") (equal s "fun") (equal s "by")
+      (equal s "where") (equal s "import") (equal s "namespace") (equal s "theorem")
+      (equal s "lemma") (equal s "inductive") (equal s "structure") (equal s "class")
+      (equal s "instance") (equal s "return") (equal s "for") (equal s "partial")
+      (equal s "mutual") (equal s "open") (equal s "variable") (equal s "section")
+      (equal s "private") (equal s "protected") (equal s "abbrev") (equal s "axiom")
+      (equal s "opaque") (equal s "example") (equal s "have") (equal s "show")
+      (equal s "from") (equal s "calc") (equal s "try") (equal s "deriving")
+      (equal s "extends") (equal s "true") (equal s "false") (equal s "type")
+      (equal s "prop") (equal s "at") (equal s "of") (equal s "to")
+      (equal s "is") (equal s "as") (equal s "noncomputable") (equal s "forall")
+      (equal s "exists") (equal s "sorry") (equal s "admit") (equal s "sorryAx")
+      (equal s "unsafe") (equal s "extern") (equal s "implemented_by")
+      (equal s "native_decide")))
+
+;; Check whether a byte is valid in an ASCII Lean 4 identifier (letter, digit, or underscore).
+(def xao-lean-ident-char-p (c)
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)))
+
+;; Map non-identifier Alien symbol punctuation to readable, injective Lean 4 identifier suffixes.
+(def xao-lean-san-char (c)
+  (cond
+    ((fx= c 45) "_")
+    ((fx= c 63) "_p")
+    ((fx= c 33) "_bang")
+    ((fx= c 43) "_plus")
+    ((fx= c 42) "_star")
+    ((fx= c 47) "_slash")
+    ((fx= c 61) "_eq")
+    ((fx= c 60) "_lt")
+    ((fx= c 62) "_gt")
+    (t (cat "_c" (str c) "_"))))
+
+;; Sanitize every character of an Alien symbol into valid Lean 4 identifier syntax.
+(def xao-lean-san-loop (s i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let ((c (at s i)))
+      (if (xao-lean-ident-char-p c)
+        (xao-lean-san-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xao-lean-san-loop s (fx+ i 1) n (fx+ i 1) (cons (xao-lean-san-char c) acc1)))))))
+
+;; Convert an Alien symbol into a hygienic Lean 4 identifier avoiding keywords and internal _lv_/_xa_ prefixes.
+(def xao-lean-ident (sym)
+  (let* ((raw (if (symbolp sym) (str sym) sym))
+         (san (xao-lean-san-loop raw 0 (len raw) 0 nil))
+         (san1 (if (fx= (len san) 0) "v_empty" san))
+         (c0 (at san1 0))
+         (san2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "v_" san1) san1))
+         (san3 (if (or (xao-str-starts-with-p san2 "_lv_")
+                       (xao-str-starts-with-p san2 "_hlv_")
+                       (xao-str-starts-with-p san2 "_xa_"))
+                 (cat "u" san2)
+                 san2)))
+    (if (xao-lean-keyword-p san3)
+      (cat san3 "_v")
+      san3)))
+
+;; Sanitize a built-in law name to match its theorem name (law_<name>_sound) in alien_opt_rules.lean.
+(def xao-lean-law-ident (sym)
+  (let ((s (str sym)))
+    (xao-lean-san-loop s 0 (len s) 0 nil)))
+
+;; Format an integer literal for Lean 4, parenthesizing negative values.
+(def xao-lean-int (n)
+  (if (< n 0)
+    (cat "(" (str n) ")")
+    (str n)))
+
+;; Escape quotes, backslashes, and control characters for Lean 4 string literals.
+(def xao-lean-esc-loop (s i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let* ((c (at s i))
+           (esc (case c
+                  (34 "\\\"")
+                  (92 "\\\\")
+                  (10 "\\n")
+                  (13 "\\r")
+                  (9 "\\t")
+                  (else nil))))
+      (if (null esc)
+        (xao-lean-esc-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xao-lean-esc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
+
+;; Format a string as a double-quoted Lean 4 literal.
+(def xao-lean-str (s)
+  (cat "\"" (xao-lean-esc-loop s 0 (len s) 0 nil) "\""))
+
+;; Prepend a string to a list only if not already present (preserving manifest uniqueness).
+(def xao-add-uniq-str ((s str) (xs xao-str-list)) -> xao-str-list
+  (xao-add-uniq-elem s xs))
+
+;; Collect distinct law names and step rule names referenced in a rewrite step chain.
+(def xao-collect-steps-rules (steps laws-acc steps-acc)
+  (if (null steps)
+    (values laws-acc steps-acc)
+    (let* ((st (car steps))
+           (rname (nth 2 st))
+           (rs (str rname))
+           (sacc1 (xao-add-uniq-str rs steps-acc))
+           (lacc1 (if (eq rname 'const-fold) laws-acc (xao-add-uniq-str rs laws-acc))))
+      (xao-collect-steps-rules (cdr steps) lacc1 sacc1))))
+
+;; Collect used law and step names across a list of structured proof certificates.
+(def xao-pcert-list-collect-rules (pcs laws-acc steps-acc)
+  (if (null pcs)
+    (values laws-acc steps-acc)
+    (bind (l1 s1) (xao-pcert-collect-rules (car pcs) laws-acc steps-acc)
+      (xao-pcert-list-collect-rules (cdr pcs) l1 s1))))
+
+;; Collect used law and step names from per-binding proof certificates.
+(def xao-bcerts-collect-rules (bcerts laws-acc steps-acc)
+  (if (null bcerts)
+    (values laws-acc steps-acc)
+    (let ((bc (car bcerts)))
+      (if (null bc)
+        (xao-bcerts-collect-rules (cdr bcerts) laws-acc steps-acc)
+        (bind (l1 s1) (xao-pcert-collect-rules (at bc 3) laws-acc steps-acc)
+          (xao-bcerts-collect-rules (cdr bcerts) l1 s1))))))
+
+;; Recursively traverse a structured proof certificate (steps, let, let*, app, opaque) to list used rules.
+(def xao-pcert-collect-rules (pc laws-acc steps-acc)
+  (if (null pc)
+    (values laws-acc steps-acc)
+    (let ((tag (at pc 0)))
+      (cond
+        ((eq tag 'steps)
+         (xao-collect-steps-rules (at pc 1) laws-acc steps-acc))
+        ((or (eq tag 'let*) (eq tag 'let))
+         (bind (l1 s1) (xao-bcerts-collect-rules (at pc 1) laws-acc steps-acc)
+           (xao-pcert-collect-rules (at pc 2) l1 s1)))
+        ((eq tag 'app)
+         (bind (l1 s1) (xao-pcert-list-collect-rules (at pc 4) laws-acc steps-acc)
+           (xao-collect-steps-rules (at pc 5) l1 s1)))
+        ((eq tag 'opaque)
+         (xao-pcert-list-collect-rules (at pc 1) laws-acc steps-acc))
+        (t (values laws-acc steps-acc))))))
+
+;; Aggregate all law and step names used across every certified defun record for the Lean 4 manifest.
+(def xao-collect-crecs-rules (crecs laws-acc steps-acc)
+  (if (null crecs)
+    (values (reverse laws-acc) (reverse steps-acc))
+    (let ((rec (car crecs)))
+      (bind (l1 s1) (xao-pcert-list-collect-rules (at rec 5) laws-acc steps-acc)
+        (xao-collect-crecs-rules (cdr crecs) l1 s1)))))
+
+;; Insert the declared built-in law names into a linear lookup map.
+(def xao-builtin-law-names-map-loop ((names xao-sym-list) (m xao-uniq-sym-set)) -> xao-uniq-sym-set
+  (if (null names)
+    m
+    (xao-builtin-law-names-map-loop (cdr names) (put m (car names) t))))
+
+;; Build the membership map of kernel-certified built-in law names without recompiling the law suite.
+(def xao-builtin-law-names-map () -> xao-sym-set
+  (xao-builtin-law-names-map-loop (xao-builtin-law-names) (map)))
+
+;; Map each Alien operator supported by AlienOptRules to its arity and Lean 4 evaluator function name.
+(def xao-cert-op-info (op)
+  (case op
+    (+ (cons 2 "evalAdd"))
+    (- (cons 2 "evalSub"))
+    (* (cons 2 "evalMul"))
+    (fx+ (cons 2 "evalFxAdd"))
+    (fx- (cons 2 "evalFxSub"))
+    (fx* (cons 2 "evalFxMul"))
+    (fxand (cons 2 "evalFxAnd"))
+    (fxor (cons 2 "evalFxOr"))
+    (fxxor (cons 2 "evalFxXor"))
+    (fxshl (cons 2 "evalFxShl"))
+    (fxshr (cons 2 "evalFxShr"))
+    (fx< (cons 2 "evalFxLt"))
+    (fx> (cons 2 "evalFxGt"))
+    (fx<= (cons 2 "evalFxLe"))
+    (fx>= (cons 2 "evalFxGe"))
+    (fx= (cons 2 "evalFxEq"))
+    (< (cons 2 "evalLt"))
+    (> (cons 2 "evalGt"))
+    (<= (cons 2 "evalLe"))
+    (>= (cons 2 "evalGe"))
+    (= (cons 2 "evalNumEq"))
+    (equal (cons 2 "evalEqual"))
+    (not (cons 1 "evalNot"))
+    (null (cons 1 "evalNull"))
+    (pairp (cons 1 "evalPairp"))
+    (numberp (cons 1 "evalNumberp"))
+    (car (cons 1 "evalCar"))
+    (cdr (cons 1 "evalCdr"))
+    (reverse (cons 1 "evalReverse"))
+    (cons (cons 2 "evalCons"))
+    (append (cons 2 "evalAppend"))
+    (and (cons 2 "evalAnd"))
+    (or (cons 2 "evalOr"))
+    (if (cons 3 "evalIf"))
+    (else nil)))
+
+;; Verify that every argument expression lies within the Lean 4 certificateable fragment.
+(def xao-cert-expr-list-ok-p (args vmap shadow)
+  (cond
+    ((null args) t)
+    ((xao-cert-expr-ok-p (car args) vmap shadow)
+     (xao-cert-expr-list-ok-p (cdr args) vmap shadow))
+    (t nil)))
+
+;; Validate let/let* bindings for Lean 4 certificate emission while updating bound-variable and shadow maps.
+(def xao-cert-let-binds-ok-p (binds vmap shadow seq-p vmap-out shadow-out)
+  (if (null binds)
+    (values t vmap-out shadow-out)
+    (let ((b (car binds)))
+      (if (not (and (pairp b) (xao-list-len-eq b 2)))
+        (values nil vmap-out shadow-out)
+        (let ((vs (xao-bind-var-sym b)))
+          (if (or (null vs) (eq vs '__xa_nil_sym) (not (xao-cert-expr-ok-p (cadr b) vmap shadow)))
+            (values nil vmap-out shadow-out)
+            (let ((vm1 (put vmap-out vs t))
+                  (sh1 (put shadow-out vs t)))
+              (if seq-p
+                (xao-cert-let-binds-ok-p (cdr binds) vm1 sh1 t vm1 sh1)
+                (xao-cert-let-binds-ok-p (cdr binds) vmap shadow nil vm1 sh1)))))))))
+
+;; Check whether an expression can be faithfully translated into AlienOptRules Lean 4 terms.
+(def xao-cert-expr-ok-p (expr vmap shadow)
+  (cond
+    ((null expr) (not (has shadow '__xa_nil_sym)))
+    ((eq expr t) (not (has shadow t)))
+    ((xao-int-lit-p expr) t)
+    ((symbolp expr) (has vmap expr))
+    ((not (and (pairp expr) (xao-proper-list-p expr) (symbolp (car expr)))) nil)
+    (t
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (cond
+         ((and (or (eq hd 'let) (eq hd 'let*))
+            (xao-list-len-eq expr 3)
+            (xao-proper-list-p (cadr expr)))
+          (bind (ok vm2 sh2) (xao-cert-let-binds-ok-p (cadr expr) vmap shadow (eq hd 'let*) vmap shadow)
+            (and ok (xao-cert-expr-ok-p (nth 2 expr) vm2 sh2))))
+         ((has shadow hd) nil)
+         ((eq hd 'list)
+          (xao-cert-expr-list-ok-p args vmap shadow))
+         (t
+          (let ((info (xao-cert-op-info hd)))
+            (and (not (null info))
+              (xao-list-len-eq args (car info))
+              (xao-cert-expr-list-ok-p args vmap shadow)))))))))
+
+;; Check that a single Lean certificate rewrite step replays cleanly at root or via valid single-argument congruence under `tctx`.
+(def- xao-cert-one-step-replays-p (sfrom sto srule sdir vmap shadow int-vars law-map tctx) -> bool
+  (let ((vshadow (xao-shadow-add-syms (map-keys vmap) shadow)))
+    (cond
+      ((equal sfrom sto) t)
+      ((and (not (null law-map))
+            (xao-verify-root-step-k-ctx sfrom sto srule sdir law-map nil vshadow int-vars 'untyped tctx))
+       t)
+      ((not (and (pairp sfrom) (pairp sto) (symbolp (car sfrom)) (eq (car sfrom) (car sto))
+                 (xao-proper-list-p (cdr sfrom)) (xao-proper-list-p (cdr sto))
+                 (fx= (xao-proper-list-len (cdr sfrom)) (xao-proper-list-len (cdr sto)))))
+       nil)
+      (t
+       (let* ((a1 (cdr sfrom))
+              (a2 (cdr sto))
+              (sdiff (xao-find-single-diff-loop a1 a2 nil)))
+         (if (null sdiff)
+           nil
+           (let ((didx (xao-find-diff-idx-loop a1 a2 0)))
+             (if (fx< didx 0)
+               nil
+               (xao-cert-one-step-replays-p (nth didx a1) (nth didx a2) srule sdir vmap vshadow int-vars law-map tctx)))))))))
+
+;; Verify that every step in a proof chain uses only built-in/const-fold rules, certificateable terms, and replays under `tctx`.
+(def- xao-cert-steps-ok-p-ctx (steps vmap shadow int-vars law-map bmap tctx)
+  (if (null steps)
+    t
+    (let* ((st (car steps))
+           (sfrom (nth 0 st))
+           (sto (nth 1 st))
+           (srule (nth 2 st))
+           (sdir (nth 3 st)))
+      (if (and (or (eq srule 'const-fold) (has bmap srule))
+               (xao-cert-expr-ok-p sfrom vmap shadow)
+               (xao-cert-expr-ok-p sto vmap shadow)
+               (or (null law-map)
+                   (xao-cert-one-step-replays-p sfrom sto srule sdir vmap shadow int-vars law-map tctx)))
+        (xao-cert-steps-ok-p-ctx (cdr steps) vmap shadow int-vars law-map bmap tctx)
+        nil))))
+
+;; Verify that every step in a proof chain uses only built-in/const-fold rules and certificateable terms.
+(def xao-cert-steps-ok-p (steps vmap shadow bmap)
+  (xao-cert-steps-ok-p-ctx steps vmap shadow nil nil bmap nil))
+
+;; Verify per-argument proof certificates for a bottom-up optimized operator application under `tctx`.
+(def- xao-cert-arg-pcerts-ok-p-ctx (origs opts pcs vmap shadow int-vars law-map bmap tctx)
+  (cond
+    ((and (null origs) (null opts) (null pcs)) t)
+    ((or (null origs) (null opts) (null pcs)) nil)
+    (t
+     (if (xao-cert-pcert-ok-p-ctx (car origs) (car opts) (car pcs) vmap shadow int-vars law-map bmap tctx)
+       (xao-cert-arg-pcerts-ok-p-ctx (cdr origs) (cdr opts) (cdr pcs) vmap shadow int-vars law-map bmap tctx)
+       nil))))
+
+;; Verify per-argument proof certificates for a bottom-up optimized operator application.
+(def xao-cert-arg-pcerts-ok-p (origs opts pcs vmap shadow bmap)
+  (xao-cert-arg-pcerts-ok-p-ctx origs opts pcs vmap shadow nil nil bmap nil))
+
+;; Verify binding RHS proof certificates for a let or let* form under `tctx`, tracking `int-vars` for step replay.
+(def- xao-cert-bcerts-ok-p-ctx (bcerts vmap shadow eval-iv seq-p vmap-out shadow-out iv-out law-map bmap tctx)
+  (if (null bcerts)
+    (values t vmap-out shadow-out iv-out)
+    (let ((bc (car bcerts)))
+      (if (null bc)
+        (values nil vmap-out shadow-out iv-out)
+        (let ((vs (at bc 0))
+              (ro (at bc 1))
+              (rn (at bc 2))
+              (rp (at bc 3)))
+          (if (or (null vs) (eq vs '__xa_nil_sym)
+                  (not (xao-cert-pcert-ok-p-ctx ro rn rp vmap shadow eval-iv law-map bmap tctx)))
+            (values nil vmap-out shadow-out iv-out)
+            (let* ((vm1 (put vmap-out vs t))
+                   (sh1 (put shadow-out vs t))
+                   (blhs (vec-get-or bc 4 vs))
+                   (iv1
+                     (cond
+                       ((null eval-iv) iv-out)
+                       (seq-p
+                        (xao-bind-update-intvars-ctx (list blhs rn) shadow eval-iv tctx))
+                       (t
+                        (xao-bind-update-intvars-into-ctx (list blhs rn) shadow eval-iv iv-out tctx)))))
+              (if seq-p
+                (xao-cert-bcerts-ok-p-ctx (cdr bcerts) vm1 sh1 iv1 t vm1 sh1 iv1 law-map bmap tctx)
+                (xao-cert-bcerts-ok-p-ctx (cdr bcerts) vmap shadow eval-iv nil vm1 sh1 iv1 law-map bmap tctx)))))))))
+
+;; Verify binding RHS proof certificates for a let or let* form before Lean 4 emission.
+(def xao-cert-bcerts-ok-p (bcerts vmap shadow seq-p vmap-out shadow-out bmap)
+  (bind (ok vm2 sh2 _iv2)
+    (xao-cert-bcerts-ok-p-ctx bcerts vmap shadow nil seq-p vmap-out shadow-out nil nil bmap nil)
+    (values ok vm2 sh2)))
+
+;; Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof under `tctx`.
+(def- xao-cert-pcert-ok-p-ctx (orig opt pcert vmap shadow int-vars law-map bmap tctx)
+  (if (null pcert)
+    (and (equal orig opt)
+         (xao-cert-expr-ok-p orig vmap shadow))
+    (let ((tag (at pcert 0)))
+      (cond
+        ((eq tag 'steps)
+         (and (xao-cert-expr-ok-p orig vmap shadow)
+              (xao-cert-expr-ok-p opt vmap shadow)
+              (xao-cert-steps-ok-p-ctx (at pcert 1) vmap shadow int-vars law-map bmap tctx)))
+        ((or (eq tag 'let*) (eq tag 'let))
+         (and (pairp orig)
+           (pairp opt)
+           (xao-list-len-eq orig 3)
+           (xao-list-len-eq opt 3)
+           (bind (ok vm2 sh2 iv2)
+             (xao-cert-bcerts-ok-p-ctx (at pcert 1) vmap shadow int-vars (eq tag 'let*) vmap shadow int-vars law-map bmap tctx)
+             (and ok (xao-cert-pcert-ok-p-ctx (nth 2 orig) (nth 2 opt) (at pcert 2) vm2 sh2 iv2 law-map bmap tctx)))))
+        ((eq tag 'app)
+         (and (xao-cert-expr-ok-p orig vmap shadow)
+              (xao-cert-expr-ok-p opt vmap shadow)
+              (xao-cert-arg-pcerts-ok-p-ctx (at pcert 2) (at pcert 3) (at pcert 4) vmap shadow int-vars law-map bmap tctx)
+              (xao-cert-steps-ok-p-ctx (at pcert 5) vmap shadow int-vars law-map bmap tctx)))
+        (t nil)))))
+
+;; Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof.
+(def xao-cert-pcert-ok-p (orig opt pcert vmap shadow bmap)
+  (xao-cert-pcert-ok-p-ctx orig opt pcert vmap shadow nil nil bmap nil))
+
+;; Return true if an inferred Lean 4 semantic predicate guarantees trap-free totality.
+(def xao-pred-is-total-p (pk)
+  (or (eq pk 'tfix) (eq pk 'tint) (eq pk 'tlist) (eq pk 'total)))
+
+;; Return true if an inferred Lean 4 semantic predicate guarantees an integer result when ok.
+(def xao-pred-is-int-p (pk)
+  (or (eq pk 'tfix) (eq pk 'tint) (eq pk 'fix) (eq pk 'int)))
+
+;; Return true if an inferred Lean 4 semantic predicate guarantees a total integer result.
+(def xao-pred-is-tint-p (pk)
+  (or (eq pk 'tfix) (eq pk 'tint)))
+
+;; Return true if an inferred Lean 4 semantic predicate guarantees a 61-bit fixnum result when ok.
+(def xao-pred-is-fix-p (pk)
+  (or (eq pk 'tfix) (eq pk 'fix)))
+
+;; Return true if an inferred Lean 4 semantic predicate guarantees a list result when ok.
+(def xao-pred-is-list-p (pk)
+  (or (eq pk 'tlist) (eq pk 'list)))
+
+;; Join two branch predicates across an if-expression, preserving totality only when condition and both branches are total.
+(def xao-pred-join (p1 p2 c-total)
+  (cond
+    ((and c-total (eq p1 'tfix) (eq p2 'tfix)) 'tfix)
+    ((and (xao-pred-is-fix-p p1) (xao-pred-is-fix-p p2)) 'fix)
+    ((and c-total (xao-pred-is-tint-p p1) (xao-pred-is-tint-p p2)) 'tint)
+    ((and (xao-pred-is-int-p p1) (xao-pred-is-int-p p2)) 'int)
+    ((and c-total (eq p1 'tlist) (eq p2 'tlist)) 'tlist)
+    ((and (xao-pred-is-list-p p1) (xao-pred-is-list-p p2)) 'list)
+    ((and c-total (xao-pred-is-total-p p1) (xao-pred-is-total-p p2)) 'total)
+    (t nil)))
+
+;; Check that every argument expression infers a total Lean 4 semantic predicate.
+(def xao-cert-all-total-p (args pmap shadow)
+  (cond
+    ((null args) t)
+    ((xao-pred-is-total-p (xao-cert-infer-pred (car args) pmap shadow))
+     (xao-cert-all-total-p (cdr args) pmap shadow))
+    (t nil)))
+
+;; Infer the strongest AlienOptRules result predicate (tfix/fix/tint/int/tlist/list/total) for let-binding proof hygiene.
+(def xao-cert-infer-pred (expr (pmap xao-sym-any-map) (shadow xao-shadow-set))
+  (cond
+    ((null expr) (if (has shadow '__xa_nil_sym) nil 'tlist))
+    ((eq expr t) (if (has shadow t) nil 'total))
+    ((xao-int-lit-p expr) (if (xao-fixnum-fits expr) 'tfix 'tint))
+    ((symbolp expr) (get-or pmap expr nil))
+    ((not (and (pairp expr) (xao-proper-list-p expr) (symbolp (car expr)))) nil)
+    (t
+     (let ((op (car expr))
+           (args (cdr expr)))
+       (cond
+         ((has shadow op) nil)
+         ((xao-fix-op-p op)
+          (if (xao-list-len-eq args 2)
+            (if (and (eq (xao-cert-infer-pred (nth 0 args) pmap shadow) 'tfix)
+                     (eq (xao-cert-infer-pred (nth 1 args) pmap shadow) 'tfix))
+              'tfix
+              'fix)
+            nil))
+         ((or (eq op '+) (eq op '-) (eq op '*))
+          (if (xao-list-len-eq args 2)
+            (let ((p0 (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                  (p1 (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+              (cond
+                ((and (xao-pred-is-tint-p p0) (xao-pred-is-tint-p p1)) 'tint)
+                ((and (xao-pred-is-int-p p0) (xao-pred-is-int-p p1)) 'int)
+                (t nil)))
+            nil))
+         ((eq op 'list)
+          (if (xao-cert-all-total-p args pmap shadow) 'tlist 'list))
+         ((and (eq op 'cons) (xao-list-len-eq args 2))
+          (let ((pa (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                (pd (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+            (cond
+              ((and (xao-pred-is-total-p pa) (eq pd 'tlist)) 'tlist)
+              ((xao-pred-is-list-p pd) 'list)
+              ((and (xao-pred-is-total-p pa) (xao-pred-is-total-p pd)) 'total)
+              (t nil))))
+         ((and (eq op 'reverse) (xao-list-len-eq args 1))
+          (if (xao-pred-is-total-p (xao-cert-infer-pred (nth 0 args) pmap shadow)) 'tlist 'list))
+         ((and (eq op 'append) (xao-list-len-eq args 2))
+          (let ((pa (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                (pb (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+            (cond
+              ((and (xao-pred-is-total-p pa) (eq pb 'tlist)) 'tlist)
+              ((xao-pred-is-list-p pb) 'list)
+              ((and (xao-pred-is-total-p pa) (xao-pred-is-total-p pb)) 'total)
+              (t nil))))
+         ((and (eq op 'if) (xao-list-len-eq args 3))
+          (xao-pred-join
+            (xao-cert-infer-pred (nth 1 args) pmap shadow)
+            (xao-cert-infer-pred (nth 2 args) pmap shadow)
+            (xao-pred-is-total-p (xao-cert-infer-pred (nth 0 args) pmap shadow))))
+         ((and
+            (or (eq op 'not) (eq op 'null) (eq op 'pairp) (eq op 'numberp))
+            (xao-list-len-eq args 1))
+          (if (xao-pred-is-total-p (xao-cert-infer-pred (nth 0 args) pmap shadow)) 'total nil))
+         ((and (or (eq op 'and) (eq op 'or) (eq op 'equal))
+            (xao-list-len-eq args 2))
+          (if (and (xao-pred-is-total-p (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                   (xao-pred-is-total-p (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+            'total
+            nil))
+         ((and (xao-total-cmp-fix-op-p op) (xao-list-len-eq args 2))
+          (if (and (eq (xao-cert-infer-pred (nth 0 args) pmap shadow) 'tfix)
+                   (eq (xao-cert-infer-pred (nth 1 args) pmap shadow) 'tfix))
+            'total
+            nil))
+         ((and (xao-total-cmp-int-op-p op) (xao-list-len-eq args 2))
+          (if (and (xao-pred-is-tint-p (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                   (xao-pred-is-tint-p (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+            'total
+            nil))
+         (t nil))))))
+
+;; Map an internal semantic predicate tag to its Lean 4 predicate name in AlienOptRules.
+(def xao-cert-pred-lean-name (pk)
+  (case pk
+    (tfix "isTotalFixRes")
+    (fix "isFixRes")
+    (tint "isTotalIntRes")
+    (int "isIntRes")
+    (tlist "isTotalListRes")
+    (list "isListRes")
+    (total "isTotalRes")
+    (else nil)))
+
+;; Emit Lean 4 AlienOptRules evaluation terms for a list of call arguments.
+(def xao-emit-cert-args ((args (list any)) (vmap xao-sym-str-map) (ctr i64) (acc xao-str-list)) -> (values xao-str-list i64)
+  (if (null args)
+    (values (reverse acc) ctr)
+    (bind (s c1) (xao-emit-cert-expr (car args) vmap ctr)
+      (xao-emit-cert-args (cdr args) vmap c1 (cons s acc)))))
+
+;; Emit nested evalCons / (.ok .nil) Lean 4 terms for a (list ...) expression.
+(def xao-emit-cert-list-elems ((elems (list any)) (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
+  (if (null elems)
+    (values "(.ok .nil)" ctr)
+    (bind (sh c1) (xao-emit-cert-expr (car elems) vmap ctr)
+      (bind (st c2) (xao-emit-cert-list-elems (cdr elems) vmap c1)
+        (values (cat "(evalCons " sh " " st ")") c2)))))
+
+;; Emit nested evalLet Lean 4 terms for sequential let* bindings with fresh _lv_ binders.
+(def xao-emit-cert-letstar ((binds (list any)) body (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
+  (if (null binds)
+    (xao-emit-cert-expr body vmap ctr)
+    (let* ((b (car binds))
+           (vs (xao-bind-var-sym b))
+           (lid (cat "_lv_" (str ctr))))
+      (bind (rs c1) (xao-emit-cert-expr (cadr b) vmap (fx+ ctr 1))
+        (bind (bs c2) (xao-emit-cert-letstar (cdr binds) body (put vmap vs (cat "(.ok " lid ")")) c1)
+          (values (cat "(evalLet " rs " (fun " lid " => " bs "))") c2))))))
+
+;; Emit nested evalLet Lean 4 terms for parallel let bindings evaluating all RHSes in the outer env.
+(def xao-emit-cert-let ((binds (list any)) body (eval-vmap xao-sym-str-map) (body-vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
+  (if (null binds)
+    (xao-emit-cert-expr body body-vmap ctr)
+    (let* ((b (car binds))
+           (vs (xao-bind-var-sym b))
+           (lid (cat "_lv_" (str ctr))))
+      (bind (rs c1) (xao-emit-cert-expr (cadr b) eval-vmap (fx+ ctr 1))
+        (bind (bs c2) (xao-emit-cert-let (cdr binds) body eval-vmap (put body-vmap vs (cat "(.ok " lid ")")) c1)
+          (values (cat "(evalLet " rs " (fun " lid " => " bs "))") c2))))))
+
+;; Translate a certificateable Alien expression into its AlienOptRules Lean 4 evaluation term.
+(def xao-emit-cert-expr (expr (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
+  (cond
+    ((null expr) (values "(.ok .nil)" ctr))
+    ((eq expr t) (values "(.ok .tVal)" ctr))
+    ((xao-int-lit-p expr)
+     (if (xao-fixnum-fits expr)
+       (values (cat "(.ok (ofFix " (xao-lean-int expr) "))") ctr)
+       (values (cat "(.ok (ofInt " (xao-lean-int expr) "))") ctr)))
+    ((symbolp expr)
+     (values (get vmap expr) ctr))
+    ((pairp expr)
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (cond
+         ((eq hd 'let*)
+          (xao-emit-cert-letstar (car args) (cadr args) vmap ctr))
+         ((eq hd 'let)
+          (xao-emit-cert-let (car args) (cadr args) vmap vmap ctr))
+         ((eq hd 'list)
+          (xao-emit-cert-list-elems args vmap ctr))
+         (t
+          (let ((info (xao-cert-op-info hd)))
+            (bind (astrs c1) (xao-emit-cert-args args vmap ctr nil)
+              (values (cat "(" (cdr info) " " (xao-join astrs " ") ")") c1)))))))
+    (t (values "(.ok .nil)" ctr))))
+
+;; Emit the Lean 4 tactic proving one root rewrite step (decide for const-fold, or apply law_*_sound).
+(def xao-emit-cert-root-step ((srule sym) (sdir sym) (law-map xao-law-map)) -> str
+  (if (eq srule 'const-fold)
+    "decide"
+    (let* ((law (get law-map srule))
+           (thm (cat "law_" (xao-lean-law-ident srule) "_sound"))
+           (reqs (if (eq sdir 'bwd) (xao-law-bwd-reqs law) (xao-law-fwd-reqs law)))
+           (pfx (if (eq sdir 'bwd) "symm; apply " "apply ")))
+      (if (null reqs)
+        (cat pfx thm)
+        (cat pfx thm " <;> opt_guard")))))
+
+;; Return the 0-based index of the first differing element between two lists, or -1 if identical.
+(def (xao-find-diff-idx-loop a) ((xs (list a)) (ys (list a)) (idx i64)) -> i64
+  (cond
+    ((or (null xs) (null ys)) -1)
+    ((equal (car xs) (car ys))
+     (xao-find-diff-idx-loop (cdr xs) (cdr ys) (fx+ idx 1)))
+    (t idx)))
+
+;; Emit Lean 4 call arguments with a single argument slot replaced by a congruence hole variable.
+(def xao-emit-cert-args-with-hole (args idx cur hole-str vmap ctr acc)
+  (cond
+    ((null args) (values (reverse acc) ctr))
+    ((fx= cur idx)
+     (xao-emit-cert-args-with-hole (cdr args) idx (fx+ cur 1) hole-str vmap ctr (cons hole-str acc)))
+    (t
+     (bind (s c1) (xao-emit-cert-expr (car args) vmap ctr)
+       (xao-emit-cert-args-with-hole (cdr args) idx (fx+ cur 1) hole-str vmap c1 (cons s acc))))))
+
+;; Emit nested evalCons Lean 4 terms with one list element replaced by a congruence hole variable.
+(def xao-emit-cert-list-with-hole (args idx cur hole-str vmap ctr)
+  (cond
+    ((null args) (values "(.ok .nil)" ctr))
+    ((fx= cur idx)
+     (bind (st c1) (xao-emit-cert-list-with-hole (cdr args) idx (fx+ cur 1) hole-str vmap ctr)
+       (values (cat "(evalCons " hole-str " " st ")") c1)))
+    (t
+     (bind (sh c1) (xao-emit-cert-expr (car args) vmap ctr)
+       (bind (st c2) (xao-emit-cert-list-with-hole (cdr args) idx (fx+ cur 1) hole-str vmap c1)
+         (values (cat "(evalCons " sh " " st ")") c2))))))
+
+;; Emit the single-hole Lean 4 context lambda body for congrArg congruence lifting.
+(def xao-emit-cert-ctx-hole (op args idx vmap ctr)
+  (if (eq op 'list)
+    (xao-emit-cert-list-with-hole args idx 0 "_xa_hole" vmap ctr)
+    (let ((info (xao-cert-op-info op)))
+      (bind (astrs c1) (xao-emit-cert-args-with-hole args idx 0 "_xa_hole" vmap ctr nil)
+        (values (cat "(" (cdr info) " " (xao-join astrs " ") ")") c1)))))
+
+;; Emit a Lean 4 tactic proof for one equational rewrite step under `tctx`, wrapping single-arg nested edits in congrArg.
+(def- xao-emit-cert-one-step-ctx (sfrom sto srule sdir vmap shadow int-vars law-map tctx ctr)
+  (let ((vshadow (xao-shadow-add-syms (map-keys vmap) shadow)))
+    (cond
+      ((equal sfrom sto) (values "rfl" ctr))
+      ((xao-verify-root-step-k-ctx sfrom sto srule sdir law-map nil vshadow int-vars 'untyped tctx)
+       (values (xao-emit-cert-root-step srule sdir law-map) ctr))
+      ((not (and (pairp sfrom) (pairp sto) (symbolp (car sfrom)) (eq (car sfrom) (car sto))))
+       (values "rfl" ctr))
+      (t
+       (let* ((op (car sfrom))
+              (a1 (cdr sfrom))
+              (a2 (cdr sto))
+              (didx (xao-find-diff-idx-loop a1 a2 0)))
+         (if (fx< didx 0)
+           (values "rfl" ctr)
+           (bind (ctx-s c1) (xao-emit-cert-ctx-hole op a1 didx vmap ctr)
+             (bind (sub-t c2)
+               (xao-emit-cert-one-step-ctx (nth didx a1) (nth didx a2) srule sdir vmap vshadow int-vars law-map tctx c1)
+               (values (cat "exact congrArg (fun _xa_hole => " ctx-s ") (by " sub-t ")") c2)))))))))
+
+;; Emit a Lean 4 tactic proof for one equational rewrite step, wrapping nested edits in congrArg.
+(def xao-emit-cert-one-step (sfrom sto srule sdir vmap shadow int-vars law-map ctr)
+  (xao-emit-cert-one-step-ctx sfrom sto srule sdir vmap shadow int-vars law-map nil ctr))
+
+;; Accumulate Eq.trans prefixes in order under `tctx`, sharing one closing parenthesis per preceding step.
+(def- xao-emit-cert-step-chain-loop-ctx (steps vmap shadow int-vars law-map tctx ctr (prefix xao-str-list) (suffix xao-str-list))
+  (let* ((st (car steps))
+         (from (car st))
+         (to (cadr st))
+         (rule (car (cddr st)))
+         (dir (car (cdr (cddr st)))))
+    (if (null (cdr steps))
+      (bind (last c1) (xao-emit-cert-one-step-ctx from to rule dir vmap shadow int-vars law-map tctx ctr)
+        (values (if (null prefix) last (bytes-concat (xao-rev-append prefix (cons last suffix)))) c1))
+      (bind (mid-s c1) (xao-emit-cert-expr to vmap ctr)
+        (bind (proof c2) (xao-emit-cert-one-step-ctx from to rule dir vmap shadow int-vars law-map tctx c1)
+          (xao-emit-cert-step-chain-loop-ctx (cdr steps) vmap shadow int-vars law-map tctx c2
+            (cons ") (by " (cons proof (cons ") (by " (cons mid-s (cons "exact Eq.trans (b := " prefix)))))
+            (cons ")" suffix)))))))
+
+;; Chain Lean rewrite steps in one pass under `tctx` without repeatedly copying the remaining proof string.
+(def- xao-emit-cert-step-chain-ctx (steps vmap shadow int-vars law-map tctx ctr)
+  (if (null steps)
+    (values "rfl" ctr)
+    (xao-emit-cert-step-chain-loop-ctx steps vmap shadow int-vars law-map tctx ctr nil nil)))
+
+;; Chain Lean rewrite steps in one pass without repeatedly copying the remaining proof string.
+(def xao-emit-cert-step-chain (steps vmap shadow int-vars law-map ctr)
+  (xao-emit-cert-step-chain-ctx steps vmap shadow int-vars law-map nil ctr))
+
+;; Replace the nth element of a list (used to step arguments one by one during app congruence proof emission).
+(def (xao-replace-nth-loop a) ((xs (list a)) (idx i64) (val a) (cur i64) (acc (list a))) -> (list a)
+  (if (null xs)
+    (reverse acc)
+    (xao-replace-nth-loop (cdr xs) idx val (fx+ cur 1)
+      (cons (if (fx= cur idx) val (car xs)) acc))))
+
+;; Emit sequential congrArg + Eq.trans proofs under `tctx` for optimized call arguments followed by outer e-graph steps.
+(def- xao-emit-cert-app-args-ctx (op cur-args arg-opts arg-pcs idx vmap pmap shadow int-vars law-map outer-steps tctx ctr)
+  (if (null arg-pcs)
+    (if (null outer-steps)
+      (values "rfl" ctr)
+      (xao-emit-cert-step-chain-ctx outer-steps vmap shadow int-vars law-map tctx ctr))
+    (let ((a-old (nth idx cur-args))
+          (a-new (car arg-opts))
+          (apc (car arg-pcs)))
+      (if (equal a-old a-new)
+        (xao-emit-cert-app-args-ctx op cur-args (cdr arg-opts) (cdr arg-pcs) (fx+ idx 1)
+                                    vmap pmap shadow int-vars law-map outer-steps tctx ctr)
+        (let ((next-args (xao-replace-nth-loop cur-args idx a-new 0 nil)))
+          (bind (ctx-s c1) (xao-emit-cert-ctx-hole op cur-args idx vmap ctr)
+            (bind (sub-t c2)
+              (xao-emit-cert-proof-ctx a-old a-new apc vmap pmap shadow int-vars law-map tctx c1)
+              (let ((step-t (cat "exact congrArg (fun _xa_hole => " ctx-s ") (by " sub-t ")")))
+                (bind (rest-t c3)
+                  (xao-emit-cert-app-args-ctx op next-args (cdr arg-opts) (cdr arg-pcs) (fx+ idx 1)
+                                              vmap pmap shadow int-vars law-map outer-steps tctx c2)
+                  (if (equal rest-t "rfl")
+                    (values step-t c3)
+                    (bind (mid-s c4) (xao-emit-cert-expr (cons op next-args) vmap c3)
+                      (values (cat "exact Eq.trans (b := " mid-s ") (by " step-t ") (by " rest-t ")") c4))))))))))))
+
+;; Emit sequential congrArg + Eq.trans proofs for optimized call arguments followed by outer e-graph steps.
+(def xao-emit-cert-app-args (op cur-args arg-opts arg-pcs idx vmap pmap shadow int-vars law-map outer-steps ctr)
+  (xao-emit-cert-app-args-ctx op cur-args arg-opts arg-pcs idx vmap pmap shadow int-vars law-map outer-steps nil ctr))
+
+;; Unconditional AlienOptRules closure lemma for a partial fix (fx ops) or int (generic + - *) predicate, or nil.
+(def xao-cert-closure-lemma (pk op)
+  (cond
+    ((eq pk 'fix)
+     (case op
+       (fx+ "isFixRes_evalFxAdd")
+       (fx- "isFixRes_evalFxSub")
+       (fx* "isFixRes_evalFxMul")
+       (fxand "isFixRes_evalFxAnd")
+       (fxor "isFixRes_evalFxOr")
+       (fxxor "isFixRes_evalFxXor")
+       (fxshl "isFixRes_evalFxShl")
+       (fxshr "isFixRes_evalFxShr")
+       (else nil)))
+    ((eq pk 'int)
+     (case op
+       (+ "isIntRes_evalAdd")
+       (- "isIntRes_evalSub")
+       (* "isIntRes_evalMul")
+       (else nil)))
+    (t nil)))
+
+;; Tactic proving a let binding's predicate on its optimized RHS: a partial fix/int predicate of a binary fx or generic
+;; op uses its unconditional closure lemma directly (opt_guard's depth-first search can time out there).
+(def xao-cert-let-guard-tactic (pk rn shadow) -> str
+  (let ((lem (if (and (pairp rn) (symbolp (car rn)) (xao-list-len-eq rn 3) (not (has shadow (car rn))))
+               (xao-cert-closure-lemma pk (car rn))
+               nil)))
+    (if (null lem) "opt_guard" (cat "exact " lem " _ _"))))
+
+;; Promote a binding RHS predicate to its total counterpart inside evalLet_congr_pred once evaluation succeeds.
+(def xao-cert-promote-let-pred (pk)
+  (case pk
+    (tfix 'tfix)
+    (fix 'tfix)
+    (tint 'tint)
+    (int 'tint)
+    (tlist 'tlist)
+    (list 'tlist)
+    (else 'total)))
+
+;; Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a sequential let* expression under `tctx`.
+(def- xao-emit-cert-letstar-proof-ctx (bcerts orig-body opt-body body-pc vmap pmap shadow int-vars law-map tctx ctr)
+  (if (null bcerts)
+    (xao-emit-cert-proof-ctx orig-body opt-body body-pc vmap pmap shadow int-vars law-map tctx ctr)
+    (let* ((bc (car bcerts))
+           (vs (at bc 0))
+           (ro (at bc 1))
+           (rn (at bc 2))
+           (rp (at bc 3))
+           (lid (cat "_lv_" (str ctr)))
+           (hid (cat "_hlv_" (str ctr))))
+      (bind (rhs-t c1) (xao-emit-cert-proof-ctx ro rn rp vmap pmap shadow int-vars law-map tctx (fx+ ctr 1))
+        (let* ((pk (xao-cert-infer-pred rn pmap shadow))
+               (pname (xao-cert-pred-lean-name pk))
+               (vm1 (put vmap vs (cat "(.ok " lid ")")))
+               (pm1 (put pmap vs (xao-cert-promote-let-pred pk)))
+               (sh1 (put shadow vs t))
+               (blhs (vec-get-or bc 4 vs))
+               (iv1 (xao-bind-update-intvars-ctx (list blhs rn) shadow int-vars tctx)))
+          (bind (rest-t c2)
+            (xao-emit-cert-letstar-proof-ctx (cdr bcerts) orig-body opt-body body-pc vm1 pm1 sh1 iv1 law-map tctx c1)
+            (if (not (null pname))
+              (values (cat "exact evalLet_congr_pred (P := " pname ") (by " rhs-t
+                           ") (by " (xao-cert-let-guard-tactic pk rn shadow) ") (fun " lid " " hid " => by " rest-t ")") c2)
+              (values (cat "exact evalLet_congr (by " rhs-t
+                           ") (fun " lid " => by " rest-t ")") c2))))))))
+
+;; Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a sequential let* expression.
+(def xao-emit-cert-letstar-proof (bcerts orig-body opt-body body-pc vmap pmap shadow int-vars law-map ctr)
+  (xao-emit-cert-letstar-proof-ctx bcerts orig-body opt-body body-pc vmap pmap shadow int-vars law-map nil ctr))
+
+;; Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a parallel let expression under `tctx`.
+(def- xao-emit-cert-let-proof-ctx (bcerts orig-body opt-body body-pc eval-vm eval-pm eval-sh eval-iv body-vm body-pm body-sh body-iv law-map tctx ctr)
+  (if (null bcerts)
+    (xao-emit-cert-proof-ctx orig-body opt-body body-pc body-vm body-pm body-sh body-iv law-map tctx ctr)
+    (let* ((bc (car bcerts))
+           (vs (at bc 0))
+           (ro (at bc 1))
+           (rn (at bc 2))
+           (rp (at bc 3))
+           (lid (cat "_lv_" (str ctr)))
+           (hid (cat "_hlv_" (str ctr))))
+      (bind (rhs-t c1) (xao-emit-cert-proof-ctx ro rn rp eval-vm eval-pm eval-sh eval-iv law-map tctx (fx+ ctr 1))
+        (let* ((pk (xao-cert-infer-pred rn eval-pm eval-sh))
+               (pname (xao-cert-pred-lean-name pk))
+               (bvm1 (put body-vm vs (cat "(.ok " lid ")")))
+               (bpm1 (put body-pm vs (xao-cert-promote-let-pred pk)))
+               (bsh1 (put body-sh vs t))
+               (blhs (vec-get-or bc 4 vs))
+               (biv1 (xao-bind-update-intvars-into-ctx (list blhs rn) eval-sh eval-iv body-iv tctx)))
+          (bind (rest-t c2)
+            (xao-emit-cert-let-proof-ctx (cdr bcerts) orig-body opt-body body-pc
+                                         eval-vm eval-pm eval-sh eval-iv bvm1 bpm1 bsh1 biv1 law-map tctx c1)
+            (if (not (null pname))
+              (values (cat "exact evalLet_congr_pred (P := " pname ") (by " rhs-t
+                           ") (by " (xao-cert-let-guard-tactic pk rn eval-sh) ") (fun " lid " " hid " => by " rest-t ")") c2)
+              (values (cat "exact evalLet_congr (by " rhs-t
+                           ") (fun " lid " => by " rest-t ")") c2))))))))
+
+;; Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a parallel let expression.
+(def xao-emit-cert-let-proof (bcerts orig-body opt-body body-pc eval-vm eval-pm eval-sh eval-iv body-vm body-pm body-sh body-iv law-map ctr)
+  (xao-emit-cert-let-proof-ctx bcerts orig-body opt-body body-pc eval-vm eval-pm eval-sh eval-iv body-vm body-pm body-sh body-iv law-map nil ctr))
+
+;; Dispatch Lean 4 tactic proof generation over structured proof certificates under `tctx`.
+(def- xao-emit-cert-proof-ctx (orig opt pcert vmap pmap shadow int-vars law-map tctx ctr)
+  (if (or (equal orig opt) (null pcert))
+    (values "rfl" ctr)
+    (let ((tag (at pcert 0)))
+      (cond
+        ((eq tag 'steps)
+         (xao-emit-cert-step-chain-ctx (at pcert 1) vmap shadow int-vars law-map tctx ctr))
+        ((eq tag 'let*)
+         (xao-emit-cert-letstar-proof-ctx (at pcert 1) (nth 2 orig) (nth 2 opt) (at pcert 2)
+                                          vmap pmap shadow int-vars law-map tctx ctr))
+        ((eq tag 'let)
+         (xao-emit-cert-let-proof-ctx (at pcert 1) (nth 2 orig) (nth 2 opt) (at pcert 2)
+                                      vmap pmap shadow int-vars vmap pmap shadow int-vars law-map tctx ctr))
+        ((eq tag 'app)
+         (xao-emit-cert-app-args-ctx (at pcert 1) (at pcert 2) (at pcert 3) (at pcert 4) 0
+                                     vmap pmap shadow int-vars law-map (at pcert 5) tctx ctr))
+        (t (values "rfl" ctr))))))
+
+;; Dispatch Lean 4 tactic proof generation over structured proof certificates (steps, let*, let, app).
+(def xao-emit-cert-proof (orig opt pcert vmap pmap shadow int-vars law-map ctr)
+  (xao-emit-cert-proof-ctx orig opt pcert vmap pmap shadow int-vars law-map nil ctr))
+
+;; Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun (skipping valid `&rest`).
+;; Only an i64/fixnum parameter outside a BigInt-capable scope gets the `BitVec 61` fix61 binder; an exact `int`
+;; parameter is modelled as a mathematical `Int`, and a `num` parameter stays an opaque total `OptVal`.
+(def xao-build-param-cert-envs ((params (list any)) (allow-big bool) (seen-lids xao-str-set) (binders xao-str-list) (vmap xao-sym-str-map) (pmap xao-sym-any-map)) -> (values bool xao-str-list xao-sym-str-map xao-sym-any-map)
+  (if (null params)
+    (values t (reverse binders) vmap pmap)
+    (let ((p (car params)))
+      (if (xao-rest-kw-p p)
+        (if (and (pairp (cdr params)) (null (cddr params)) (not (xao-rest-kw-p (cadr params))))
+          (xao-build-param-cert-envs (cdr params) allow-big seen-lids binders vmap pmap)
+          (values nil nil vmap pmap))
+        (let* ((ps (xao-param-sym p))
+               (pt (xao-param-type p)))
+          (if (or (null ps) (eq ps '__xa_nil_sym))
+            (values nil nil vmap pmap)
+            (let ((lid (cat "p_" (xao-lean-ident ps))))
+              (if (or (has seen-lids lid) (has vmap ps))
+                (values nil nil vmap pmap)
+                (let* ((is-int (xao-int-type-p pt))
+                       (is-fix (and (xao-i64-type-p pt) (null allow-big)))
+                       (bstr (cond
+                               (is-fix (cat "(" lid " : BitVec 61)"))
+                               (is-int (cat "(" lid " : Int)"))
+                               (t (cat "(" lid " : OptVal)"))))
+                       (vexpr (cond
+                                (is-fix (cat "(.ok (.fix " lid "))"))
+                                (is-int (cat "(.ok (ofInt " lid "))"))
+                                (t (cat "(.ok " lid ")"))))
+                       (pk (cond
+                             (is-fix 'tfix)
+                             (is-int 'tint)
+                             (t 'total))))
+                  (xao-build-param-cert-envs (cdr params) allow-big (put seen-lids lid t)
+                    (cons bstr binders) (put vmap ps vexpr) (put pmap ps pk)))))))))))
+
+;; Disambiguate colliding Lean 4 theorem names by appending a numeric suffix.
+(def xao-pick-unique-thm-name-loop ((base str) (idx i64) (seen xao-str-set)) -> str
+  (let ((cand (if (fx= idx 0) base (cat base "_" (str idx)))))
+    (if (has seen cand)
+      (xao-pick-unique-thm-name-loop base (fx+ idx 1) seen)
+      cand)))
+
+;; Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena under `tctx`.
+(def- xao-emit-defun-cert-body-ctx ((tname str) (bstr str) e-orig e-opt pc (vmap xao-sym-str-map) (pmap xao-sym-any-map) (psh xao-shadow-set) (piv xao-sym-any-map) (law-map xao-law-map) tctx) -> str
+  (with-arena
+    (bind (s-orig _c1) (xao-emit-cert-expr e-orig vmap 0)
+      (bind (s-opt _c2) (xao-emit-cert-expr e-opt vmap 0)
+        (bind (s-proof _c3) (xao-emit-cert-proof-ctx e-orig e-opt pc vmap pmap psh piv law-map tctx 0)
+          (cat "theorem " tname bstr " :\n"
+               "    " s-orig " =\n"
+               "    " s-opt " := by\n"
+               "  " s-proof "\n"
+               "#print axioms " tname "\n\n"))))))
+
+;; Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded.
+(def xao-emit-defun-cert-body ((tname str) (bstr str) e-orig e-opt pc (vmap xao-sym-str-map) (pmap xao-sym-any-map) (psh xao-shadow-set) (piv xao-sym-any-map) (law-map xao-law-map)) -> str
+  (xao-emit-defun-cert-body-ctx tname bstr e-orig e-opt pc vmap pmap psh piv law-map nil))
+
+;; Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun.
+(def xao-emit-defun-cert ((rec vec) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set)) -> (values str xao-str-set)
+  (let ((fname (at rec 0))
+        (params (at rec 1))
+        (allow-big (at rec 2))
+        (orig-body (at rec 3))
+        (opt-body (at rec 4))
+        (body-certs (at rec 5))
+        (chg (at rec 6))
+        (ok (at rec 7))
+        (psh (at rec 8))
+        (piv (at rec 9))
+        (tctx (if (fx> (len rec) 10) (at rec 10) nil)))
+    (if (or (null chg)
+          (null ok)
+          (not (xao-list-len-eq-fast orig-body 1))
+          (not (xao-list-len-eq-fast opt-body 1))
+          (not (xao-list-len-eq-fast body-certs 1)))
+      (values "" seen-thms)
+      (bind (pok binders vmap pmap) (xao-build-param-cert-envs params allow-big (map) nil (map) (map))
+        (if (null pok)
+          (values "" seen-thms)
+          (let ((e-orig (car orig-body))
+                (e-opt (car opt-body))
+                (pc (car body-certs)))
+            (if (or (equal e-orig e-opt)
+                    (not (xao-cert-pcert-ok-p-ctx e-orig e-opt pc vmap psh piv law-map bmap tctx)))
+              (values "" seen-thms)
+              (let* ((base-thm (cat "opt_" (xao-lean-ident fname) "_sound"))
+                     (tname (xao-pick-unique-thm-name-loop base-thm 0 seen-thms))
+                     (bstr (if (null binders) "" (cat " " (xao-join binders " ")))))
+                (values
+                  (xao-emit-defun-cert-body-ctx tname bstr e-orig e-opt pc vmap pmap psh piv law-map tctx)
+                  (put seen-thms tname t))))))))))
+
+;; Emit Lean 4 soundness theorems for all certified defun records in a program.
+(def xao-emit-defun-certs-loop ((crecs (list vec)) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set) (acc xao-str-list)) -> str
+  (if (null crecs)
+    (bytes-concat (reverse acc))
+    (bind (txt seen2) (xao-emit-defun-cert (car crecs) law-map bmap seen-thms)
+      (xao-emit-defun-certs-loop (cdr crecs) law-map bmap seen2
+        (if (fx= (len txt) 0) acc (cons txt acc))))))
+
+;; Format a list of strings as a Lean 4 list literal for the usedLaws / usedSteps manifest.
+(def xao-lean-str-list ((xs xao-str-list) (acc xao-str-list)) -> str
+  (if (null xs)
+    (cat "[" (xao-join (reverse acc) ", ") "]")
+    (xao-lean-str-list (cdr xs) (cons (xao-lean-str (car xs)) acc))))
+
+;; Assemble the full AlienOptCert Lean 4 certificate file with manifest decide-theorems and per-defun proofs.
+(def xao-emit-lean-proof-text-core (crecs laws)
+  (let* ((law-map (xao-build-law-map laws))
+         (bmap (xao-builtin-law-names-map)))
+    (bind (used-laws used-steps) (xao-collect-crecs-rules crecs nil nil)
+      (let* ((init-seen (put (put (map) "opt_cert_laws_certified" t) "opt_cert_steps_certified" t))
+             (thms-txt (xao-emit-defun-certs-loop crecs law-map bmap init-seen nil)))
+        (bytes-concat
+          (list
+            "-- Mechanically generated proof-carrying optimization certificate by alien-opt\n"
+            "-- Kernel-checked in Lean 4 against AlienOptRules (complete proof, Init only).\n"
+            "import alien_opt_rules\n"
+            "open AlienOptRules\n\n"
+            "set_option linter.unusedVariables false\n\n"
+            "namespace AlienOptCert\n\n"
+            "def usedLaws : List String :=\n"
+            "  " (xao-lean-str-list used-laws nil) "\n\n"
+            "def usedSteps : List String :=\n"
+            "  " (xao-lean-str-list used-steps nil) "\n\n"
+            "theorem opt_cert_laws_certified : allLawsCertified usedLaws = true := by\n"
+            "  decide\n"
+            "#print axioms opt_cert_laws_certified\n\n"
+            "theorem opt_cert_steps_certified : allStepsCertified usedSteps = true := by\n"
+            "  decide\n"
+            "#print axioms opt_cert_steps_certified\n\n"
+            thms-txt
+            "end AlienOptCert\n"))))))
+
+;; Generate the complete Lean 4 optimization certificate inside a temporary allocation arena.
+(def xao-emit-lean-proof-text (crecs laws)
+  (xao-emit-lean-proof-text-core crecs laws))

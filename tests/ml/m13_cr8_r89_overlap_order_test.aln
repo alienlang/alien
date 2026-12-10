@@ -1,0 +1,241 @@
+;;; CR8-W2 overlap-lane ordering regressions (Opus R89). A small (<= 256 KiB) in-place bulk upload returns
+;;; with its copies still queued on the compute stream; a later UPLOAD_MULTI_INTO_ARENA_OVERLAP of the same
+;;; tensor must fence on that stream instead of landing first and being overwritten by the older bytes.
+;;; The CUDA half runs on the deferred multi-stream mock driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.c):
+;;; every stream runs as late as CUDA allows, so a missing fence is a deterministic wrong read-back rather
+;;; than a race that needs a busy GPU. The same sequences run on a CPU daemon (backend parity). S5 checks that
+;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten;
+;;; S6 that the first user stream still sees a small upload queued while only the bulk copy streams existed.
+;;; ALIEN_ML_RT_BIN picks a prebuilt daemon. Run from repo root:
+;;; build/alien -O1 --lib-dir lib --file tests/ml/m13_cr8_r89_overlap_order_test.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import ml.cuda_streams :as cs)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Raise inside the suite's cleanup boundary with a precise failing invariant.
+(def- check ((good bool) (msg str)) -> bool
+  (if good t (error msg)))
+
+;; Bridge the legacy runtime Result convention at the test boundary.
+(def- legacy ((value (pair sym any))) -> any
+  (if (eq (car value) 'ok) (cdr value) (error (str (cdr value)))))
+
+;; Obtain a typed success value or fail the current test.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Snapshot an INFO counter used to detect handle leaks.
+(def- counter ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* (((info (map str str)) (legacy (rt/rt-info sess)))
+         (n (s/parse-int-strict (get-or info key ""))))
+    (if (null n) (error (cat "missing counter " key)) n)))
+
+;; First and last byte of a downloaded view, as a two-character string.
+(def- ends ((v bulk/ArenaView)) -> str !fs-ro
+  (let* ((n (bulk/arenaview-size v))
+         (b (bulk/arena-read-bytes v 0 n)))
+    (cat (bytes-byte (u8-vec-ref b 0)) (bytes-byte (u8-vec-ref b (fx- n 1))))))
+
+;; Fail unless view v holds want at both ends.
+(def- expect ((label str) (v bulk/ArenaView) (want str)) -> bool !fs-ro
+  (let ((got (ends v)))
+    (check (equal got want) (cat label ": got " got ", want " want))))
+
+;; Stage the two-tensor frame (X 1 KiB, Y 512 KiB) filled with bytes cx and cy.
+(def- stage-xy ((ul bulk/UlBuf) (sxy (list bulk/UlSpec)) (cx str) (cy str)) -> bool (!fs !fs-ro)
+  (value (bulk/rt-ul-buf-stage-bytes! ul (bulk/ulspec-off (nth 0 sxy)) (s/repeat cx 1024)))
+  (value (bulk/rt-ul-buf-stage-bytes! ul (bulk/ulspec-off (nth 1 sxy)) (s/repeat cy 524288)))
+  t)
+
+;; Stage the one-tensor frame (X 1 KiB) filled with byte cx.
+(def- stage-x ((ul bulk/UlBuf) (sx (list bulk/UlSpec)) (cx str)) -> bool (!fs !fs-ro)
+  (value (bulk/rt-ul-buf-stage-bytes! ul (bulk/ulspec-off (nth 0 sx)) (s/repeat cx 1024)))
+  t)
+
+;; Queue k GEMMs (a @ b) without syncing, returning their output handles (head is newest).
+(def- queue-gemms ((sess rt/RtSession) (a i64) (b i64) (rem i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx= rem 0) acc
+    (queue-gemms sess a b (fx- rem 1) (cons (legacy (rt/rt-gemm sess a b 64 64 64 nil nil)) acc))))
+
+;; Free a list of tensor handles.
+(def- free-all ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (legacy (rt/rt-free sess (car hs))) (free-all sess (cdr hs)))))
+
+;; Read back the newest queued GEMM output: ones @ ones with k = 64 is 64.0 in every element.
+(def- check-gemm ((sess rt/RtSession) (dl bulk/DlBuf) (gs (list i64)) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((v (car (value (bulk/rt-download-multi-into! sess dl (list (car gs))))))
+         (fv (bulk/arena-read-f32-vec v 0 4096)))
+    (check (and (f64= (f64 (f32-vec-ref fv 0)) 64.0) (f64= (f64 (f32-vec-ref fv 4095)) 64.0))
+           (cat label ": queued GEMM output is not 64.0"))))
+
+;; Little-endian u64 as 8 bytes.
+(def- le64 ((n i64)) -> str
+  (cat (bytes-u32 (fxand n 4294967295)) (bytes-u32 (fxshr n 32))))
+
+;; S5: the overlap lane has no staged parts, so "<size> <ticket> <upto>" with upto < size must be refused instead
+;; of publishing the frame bytes the client declared unwritten (here the stale Z tail of the input arena).
+(def- check-overlap-upto ((sess rt/RtSession) (dl bulk/DlBuf) (backend str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (car (value (bulk/rt-upload-multi-bytes sess (list (bulk/make-bulktensor "u8" 64 (s/repeat "A" 64)))))))
+         (_r (legacy (rt/rt-raw-rpc sess "V1 7 UPLOAD_MULTI_RESERVE in")))
+         (fd (fd-open (cat (rt/rtsession-dir sess) "/bulk-arena-in.bin") 2 0))
+         (ticket (sys-time-ns))
+         ;; MLB1: one u8 (dtype 9) tensor of 64 bytes at frame offset 40, updating hx.
+         (hdr (cat "MLB1" (bytes-u32 1) (bytes-u32 9) (bytes-u32 0) (le64 64) (bytes-u32 40) (bytes-u32 64) (le64 hx))))
+    (check (fx>= fd 0) "could not open the input arena")
+    (check (fx= (fd-pwrite fd (s/repeat "Z" 64) 48) 64) "input arena tail write")
+    (check (fx= (fd-pwrite fd (cat (le64 ticket) hdr (s/repeat "B" 32)) 0) 80) "input arena head write")
+    (fd-close fd)
+    (let ((reply (legacy (rt/rt-raw-rpc sess (cat "V1 8 UPLOAD_MULTI_INTO_ARENA_OVERLAP 104 " (str ticket) " 72")))))
+      (check (s/contains reply "ERR_PARSE") (cat backend " S5 partial overlap frame was accepted: " reply)))
+    (expect (cat backend " S5 X after a refused partial overlap frame")
+            (car (value (bulk/rt-download-multi-into! sess dl (list hx)))) "AA")
+    (legacy (rt/rt-free sess hx))
+    t))
+
+;; S6 (CUDA, last: it ends the session's internal-streams-only phase): the bulk copy streams already created the
+;; daemon's stream pool, so creating the first user stream must still join a small upload queued on the default
+;; stream before work on the new stream can read the tensor.
+(def- check-first-user-stream ((sess rt/RtSession) (dl bulk/DlBuf) (ul bulk/UlBuf) (sx (list bulk/UlSpec)) (hx i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (stage-x ul sx "J")
+  (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
+  (let ((sid (legacy (cs/stream-create! sess 0))))
+    (legacy (cs/stream-set! sess sid))
+    (expect "cuda S6 X read on the first user stream" (car (value (bulk/rt-download-multi-into! sess dl (list hx)))) "JJ")
+    (legacy (cs/stream-set! sess 0))
+    (legacy (cs/stream-free! sess sid))
+    t))
+
+;; Run every ordering sequence on one session; raises on the first wrong read-back.
+(def- run-sequences ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ul (value (bulk/rt-ul-buf-alloc sess 4194304)))
+         (dl (value (bulk/rt-dl-buf-alloc sess 4194304)))
+         (sxy (cdr (value (bulk/rt-ul-plan-offsets (list (cons "u8" 1024) (cons "u8" 524288))))))
+         (sx (cdr (value (bulk/rt-ul-plan-offsets (list (cons "u8" 1024))))))
+         (sab (cdr (value (bulk/rt-ul-plan-offsets (list (cons "f32" 4096) (cons "f32" 4096))))))
+         (ones (s/repeat (bytes-u32 1065353216) 4096)))
+    (value (bulk/rt-ul-buf-stage-bytes! ul (bulk/ulspec-off (nth 0 sab)) ones))
+    (value (bulk/rt-ul-buf-stage-bytes! ul (bulk/ulspec-off (nth 1 sab)) ones))
+    (let* ((ab (value (bulk/rt-upload-multi-from! sess ul sab)))
+           (ha (nth 0 ab)) (hb (nth 1 ab))
+           (_s0 (stage-xy ul sxy "A" "a"))
+           (hs (value (bulk/rt-upload-multi-from! sess ul sxy)))
+           (hx (nth 0 hs)))
+      ;; Warm-up: the first overlap creates the copy streams (a one-time drain), then join everything.
+      (value (bulk/rt-upload-multi-into-from-overlap! sess ul hs sxy))
+      (let ((v0 (value (bulk/rt-download-multi-into! sess dl hs))))
+        (expect (cat backend " warm-up X") (nth 0 v0) "AA")
+        (expect (cat backend " warm-up Y") (nth 1 v0) "aa"))
+      (legacy (rt/rt-sync sess))
+      ;; S1: GEMMs keep the compute stream busy; a small in-place update of X queues behind them; a later
+      ;; overlap update of X and Y must win.
+      (let ((gs (queue-gemms sess ha hb 4 nil)))
+        (stage-x ul sx "B")
+        (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
+        (stage-xy ul sxy "C" "c")
+        (value (bulk/rt-upload-multi-into-from-overlap! sess ul hs sxy))
+        (let ((v (value (bulk/rt-download-multi-into! sess dl hs))))
+          (expect (cat backend " S1 small then overlap X") (nth 0 v) "CC")
+          (expect (cat backend " S1 small then overlap Y") (nth 1 v) "cc"))
+        (check-gemm sess dl gs (cat backend " S1"))
+        (free-all sess gs))
+      ;; S2: an async download of X is pending; small update of X; overlap update of X and Y. WAIT returns the
+      ;; pre-update snapshot and the final read-back holds the overlap bytes.
+      (stage-xy ul sxy "D" "d")
+      (value (bulk/rt-upload-multi-into-from-overlap! sess ul hs sxy))
+      (legacy (rt/rt-sync sess))
+      (let ((p (value (bulk/rt-download-multi-into-async! sess dl (list hx)))))
+        (stage-x ul sx "E")
+        (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
+        (stage-xy ul sxy "F" "f")
+        (value (bulk/rt-upload-multi-into-from-overlap! sess ul hs sxy))
+        (expect (cat backend " S2 async snapshot X") (car (value (bulk/rt-download-multi-into-wait! sess dl p))) "DD")
+        (let ((v (value (bulk/rt-download-multi-into! sess dl hs))))
+          (expect (cat backend " S2 final X") (nth 0 v) "FF")
+          (expect (cat backend " S2 final Y") (nth 1 v) "ff")))
+      ;; S3: the same overlap API with a small frame (it takes the small queued path) and then a large one.
+      (legacy (rt/rt-sync sess))
+      (let ((gs (queue-gemms sess ha hb 2 nil)))
+        (stage-x ul sx "G")
+        (value (bulk/rt-upload-multi-into-from-overlap! sess ul (list hx) sx))
+        (stage-xy ul sxy "H" "h")
+        (value (bulk/rt-upload-multi-into-from-overlap! sess ul hs sxy))
+        (let ((v (value (bulk/rt-download-multi-into! sess dl hs))))
+          (expect (cat backend " S3 small overlap then overlap X") (nth 0 v) "HH")
+          (expect (cat backend " S3 small overlap then overlap Y") (nth 1 v) "hh"))
+        (check-gemm sess dl gs (cat backend " S3"))
+        (free-all sess gs))
+      ;; S4: a small update followed by an async download: the snapshot holds the small update.
+      (legacy (rt/rt-sync sess))
+      (stage-x ul sx "I")
+      (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
+      (let ((p (value (bulk/rt-download-multi-into-async! sess dl (list hx)))))
+        (expect (cat backend " S4 small then async X") (car (value (bulk/rt-download-multi-into-wait! sess dl p))) "II"))
+      (check-overlap-upto sess dl backend)
+      (if (equal backend "cuda") (check-first-user-stream sess dl ul sx hx) t)
+      (free-all sess (list ha hb (nth 0 hs) (nth 1 hs)))
+      (value (bulk/rt-ul-buf-free ul))
+      (value (bulk/rt-dl-buf-free dl))
+      (legacy (rt/rt-sync sess))
+      t)))
+
+;; Build one test-only shared object from repo sources with warnings as errors.
+(def- build-so! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
+         (so (sh/path-join dir name))
+         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                 "-o" so src "-lm") "")))
+    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
+    so))
+
+;; Single-quote s for /bin/sh.
+(def- shq ((v str)) -> str
+  (cat "'" (s/replace-all v "'" "'\"'\"'") "'"))
+
+;; Write a launcher that points the daemon at the deferred mock driver, the mock cuBLAS and a call log.
+(def- launcher ((dir str) (bin str) (cuda-so str) (blas-so str) (log str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "daemon-defer-cuda")))
+    (if (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_CUDA_LIB=" (shq cuda-so)
+                                   "\nexport ALIEN_ML_CUBLAS_LIB=" (shq blas-so) "\nexport ALIEN_ML_MOCK_CUDA_LOG="
+                                   (shq log) "\nexec " (shq bin) " \"$@\"\n") 448)
+      path (error "could not write the mock daemon launcher"))))
+
+;; Run the sequences on a fresh session of backend, check it leaks no handles, and stop it.
+(def- run-session ((bin str) (backend str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* (((sess rt/RtSession) (legacy (rt/rt-start bin backend)))
+         (run (xa-try (lambda ()
+                        (check (equal (rt/rtsession-backend sess) backend)
+                               (cat "daemon reports backend " (rt/rtsession-backend sess) ", want " backend))
+                        (let ((before (counter sess "active_handles")))
+                          (run-sequences sess backend)
+                          (check (fx= (counter sess "active_handles") before) (cat backend ": handle leak"))))))
+         (stop (rt/rt-stop sess)))
+    (check (equal stop (cons 'ok 0)) (cat backend " daemon stop failed: " (str stop)))
+    (if (eq (at run 0) 'ok) t (error (str (at run 1))))))
+
+;; Run the ordering sequences on a CPU daemon and on a CUDA daemon over the deferred mock driver.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
+         (tmp (sh/mktemp-dir "alien-cr8-r89"))
+         (res (xa-try (lambda ()
+                        (let* ((cuda-so (build-so! tmp "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" "defer_cuda.so"))
+                               (blas-so (build-so! tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
+                               (log (sh/path-join tmp "cuda-calls.log"))
+                               (wrapped (launcher tmp bin cuda-so blas-so log)))
+                          (run-session bin "cpu")
+                          (print "[PASS] CPU daemon ordering sequences")
+                          (run-session wrapped "cuda")
+                          ;; Non-vacuous: the overlap lane really ran on registered arenas and copy streams.
+                          (let ((calls (read-file log)))
+                            (check (s/contains calls "cuMemHostRegister_v2") "mock CUDA: no arena was registered")
+                            (check (s/contains calls "cuStreamWaitEvent") "mock CUDA: no copy-stream handoff ran"))
+                          (print "[PASS] CUDA daemon (deferred mock driver) ordering sequences"))))))
+    (sh/rm-rf tmp)
+    (if (eq (at res 0) 'ok)
+      (progn (print "M13_CR8_R89_OVERLAP_ORDER_PASSED") 0)
+      (error (str (at res 1))))))

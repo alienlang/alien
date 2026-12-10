@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a refinement predicate that names a refined alias would re-enter the alias it is
+;; expanding, so it fails closed instead of expanding without bound.
+(type LoopPort (i64 p (funcall (lambda ((y LoopPort)) -> bool (> y 0)) p)))
+(def f ((x LoopPort)) -> i64 x)
+(def main () -> i64 (f 5))

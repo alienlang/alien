@@ -1,0 +1,1104 @@
+;;; tests/ml/m10_infer_qgemm_r16_test.aln -- Quantized & FP32 decode GEMV/GEMM + guard-page regression suite
+;;;
+;;; Verifies every r16 inference fast path in ext/ml/rt_ops.h:
+;;;   1. Q8_VNNI bit-exactness across scalar == avx512, 1T == 8T, M = 1/2/3/4/5/7/33,
+;;;      edge N (1..37) and edge K (1..16449, crossing 64B tails and 16384 chunk boundaries),
+;;;      mixed all-zero activation rows, and non-finite weight scale rejection (NON_FINITE).
+;;;   2. Q4_G32 bit-identity across M = 1/2/3/4/5/7, edge N (1..37), edge K (32..4128,
+;;;      crossing the 4096-float thread-local split buffer boundary), and 1T == 8T.
+;;;   3. Q8_0 bit-identity across M = 1/2/3/4/5, edge N (1..37), edge K (1..129), and 1T == 8T.
+;;;   4. FP32 M=1 decode GEMV (1T == 8T bitwise, < 1e-3 vs f64) and M = 2..8 (twin-8x8 transpose,
+;;;      incl. pooled M=4, 512x512) & large M=24 trans_b == true (bitwise identical to trans_b == false).
+;;;   5. Paged attention D=32 single-head & GQA-2 (accurate < 1e-5 vs f64, NaN fallback, 1T == 8T),
+;;;      KV_POOL_APPLY uniqueness (3/12/64 stack & 65 bitset, BAD_ARGS & ALIAS_ERR), AVX-512 f32
+;;;      comparisons (eq/ne/lt/le/gt/ge, vec & broadcast, NaN/-0/Inf), bool/f32 where, and rank-3 COPY_STRIDED.
+;;;   6. Direct leading+trailing PROT_NONE guard-page & FE_INVALID qNaN trapping C11 harness across
+;;;      Q8_VNNI, Q4_G32, Q8_0, FP32 M=1..12, D=32 PAGED_ATTN, and EW_BINARY f32 cmp (GCC & Clang -Werror).
+;;;
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_infer_qgemm_r16_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
+
+;; ---------------------------------------------------------------------------
+;; Pure helpers and assertions
+;; ---------------------------------------------------------------------------
+
+;; Raises an error unless cond-val holds.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Returns payload of an (ok . val) pair or raises.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts res is an (err . msg) containing needle.
+(def- assert-err-sub ((name str) (res any) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err containing '" needle "', got " (format-sexp res)))))
+
+;; Returns |x| for f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Generates n deterministic f32-rounded floats in [-scale, scale] into a list.
+(def- gen-f32-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
+           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+      (gen-f32-loop (fx+ i 1) n s scale (cons v acc)))))
+
+;; Fills an f32-vec directly without an intermediate list for large buffers.
+(def- gen-f32-vec-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
+           (val (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+      (gen-f32-vec-loop (put v i val) (fx+ i 1) n s scale))))
+
+;; Generates a deterministic f32-vec of length n.
+(def- gen-f32-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (gen-f32-vec-loop v 0 n (fx+ (fx* seed 7919) 17) scale)))
+
+;; Generates a deterministic f32 list of length n.
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-f32-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+
+;; Returns the first index where f32-vecs a[ao..ao+n) and b[0..n) differ in bits, or -1.
+(def- bits-diff-at ((a f32-vec) (ao i64) (b f32-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((x (f32-vec-ref a (fx+ ao i)))
+          (y (f32-vec-ref b i)))
+      (if (or (and (num/f64-nan-p x) (num/f64-nan-p y))
+              (fx= (bc/f32-to-bits x) (bc/f32-to-bits y)))
+        (bits-diff-at a ao b (fx+ i 1) n)
+        i))))
+
+;; Asserts two f32-vecs are bit-identical over their full length.
+(def- assert-bits ((name str) (a f32-vec) (b f32-vec)) -> bool
+  (let ((na (f32-vec-len a))
+        (nb (f32-vec-len b)))
+    (progn
+      (assert-true (cat name ": len " (str na) " vs " (str nb)) (fx= na nb))
+      (let ((d (bits-diff-at a 0 b 0 na)))
+        (if (fx< d 0)
+          t
+          (error (cat "ASSERTION FAILED in " name ": bit mismatch at " (str d)
+                      " (" (str (f32-vec-ref a d)) " vs " (str (f32-vec-ref b d)) ")")))))))
+
+;; Asserts b matches the prefix a[0..len(b)) bit for bit.
+(def- assert-bits-prefix ((name str) (a f32-vec) (b f32-vec)) -> bool
+  (let ((nb (f32-vec-len b)))
+    (progn
+      (assert-true (cat name ": prefix len") (fx<= nb (f32-vec-len a)))
+      (let ((d (bits-diff-at a 0 b 0 nb)))
+        (if (fx< d 0)
+          t
+          (error (cat "ASSERTION FAILED in " name ": prefix bit mismatch at " (str d)
+                      " (" (str (f32-vec-ref a d)) " vs " (str (f32-vec-ref b d)) ")")))))))
+
+;; Copies the first n elements of src into a new f32-vec.
+(def- f32-prefix-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    dst
+    (f32-prefix-loop src (put dst i (f32-vec-ref src i)) (fx+ i 1) n)))
+
+;; Returns a fresh f32-vec holding src[0..n).
+(def- f32-prefix ((src f32-vec) (n i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (f32-prefix-loop src v 0 n)))
+
+;; Copies row-major [rows, cols] f32-vec into transposed [cols, rows] f32-vec.
+(def- transpose-vec-loop ((src f32-vec) (dst !f32-vec) (rows i64) (cols i64) (idx i64) (tot i64)) -> !f32-vec
+  (if (fx>= idx tot)
+    dst
+    (let ((r (fx/ idx cols))
+          (c (fxmod idx cols)))
+      (transpose-vec-loop src (put dst (fx+ (fx* c rows) r) (f32-vec-ref src idx))
+                          rows cols (fx+ idx 1) tot))))
+
+;; Returns the transpose of a [rows, cols] f32-vec.
+(def- transpose-f32-vec ((src f32-vec) (rows i64) (cols i64)) -> f32-vec
+  (let* ((tot (fx* rows cols))
+         ((dst !f32-vec) (f32-vec-make tot 0.0)))
+    (transpose-vec-loop src dst rows cols 0 tot)))
+
+;; Computes max |a[i] - b[i]| across two f32-vecs.
+(def- max-abs-diff-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let ((d (fabs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-abs-diff-loop a b (fx+ i 1) n (if (f64> d best) d best)))))
+
+;; Computes the reference f64 matmul C = A[m,k] @ B[n,k]^T.
+(def- ref-gemm-tb-dot ((a f32-vec) (b f32-vec) (ao i64) (bo i64) (j i64) (k i64) (acc f64)) -> f64
+  (if (fx>= j k)
+    acc
+    (ref-gemm-tb-dot a b ao bo (fx+ j 1) k
+                     (f64+ acc (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))))
+
+;; Fills reference output elements for C = A @ B^T.
+(def- ref-gemm-tb-loop ((a f32-vec) (b f32-vec) (dst !f32-vec) (m i64) (n i64) (k i64) (idx i64) (tot i64)) -> !f32-vec
+  (if (fx>= idx tot)
+    dst
+    (let* ((r (fx/ idx n))
+           (c (fxmod idx n))
+           (val (num/f32-round (ref-gemm-tb-dot a b (fx* r k) (fx* c k) 0 k 0.0))))
+      (ref-gemm-tb-loop a b (put dst idx val) m n k (fx+ idx 1) tot))))
+
+;; Returns f32-rounded f64 reference for A[m,k] @ B[n,k]^T.
+(def- ref-gemm-tb ((a f32-vec) (b f32-vec) (m i64) (n i64) (k i64)) -> f32-vec
+  (let* ((tot (fx* m n))
+         ((dst !f32-vec) (f32-vec-make tot 0.0)))
+    (ref-gemm-tb-loop a b dst m n k 0 tot)))
+
+;; ---------------------------------------------------------------------------
+;; Daemon helpers
+;; ---------------------------------------------------------------------------
+
+;; Formats a handle as h:<id> for daemon batch ops.
+(def- href ((h i64)) -> str (cat "h:" (str h)))
+
+;; Writes an executable shell wrapper pinning ALIEN_ML_QGEMM_IMPL and ALIEN_ML_THREADS.
+(def- make-env-wrapper! ((wrapper str) (rt-bin str) (impl str) (threads i64)) -> str (!fs !exec)
+  (let* ((script (cat "#!/bin/sh\n"
+                      "export ALIEN_ML_QGEMM_IMPL=" impl "\n"
+                      "export ALIEN_ML_THREADS=" (str threads) "\n"
+                      "exec \"" rt-bin "\" \"$@\"\n"))
+         (_w (write-file wrapper script))
+         (ch (sh/exec-cmd (list "chmod" "700" wrapper) "")))
+    (if (fx= (at ch 0) 0)
+      wrapper
+      (error (cat "chmod failed for wrapper " wrapper)))))
+
+;; Starts a daemon with explicit ALIEN_ML_QGEMM_IMPL and ALIEN_ML_THREADS overrides via a wrapper in tmp.
+(def- start-daemon-env! ((tmp str) (tag str) (rt-bin str) (impl str) (threads i64)) -> rt/RtSession
+  (!io !fs !net !exec !try)
+  (let ((w (make-env-wrapper! (sh/path-join tmp (cat "w_" tag ".sh")) rt-bin impl threads)))
+    (assert-ok (cat "rt-start " tag) (rt/rt-start w "cpu"))))
+
+;; Runs one QGEMM on sess given uploaded f32 activation a and quantized weights qw, returning downloaded f32-vec.
+(def- run-qgemm! ((sess rt/RtSession) (mode sym) (a-vec f32-vec) (w-vec f32-vec)
+                  (m i64) (n i64) (k i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((ha (assert-ok "upload a" (rt/rt-upload-f32 sess a-vec)))
+         (hw (assert-ok "upload w" (rt/rt-upload-f32 sess w-vec)))
+         (qw (assert-ok "pack w" (qnt/quantize-weight! sess mode hw n k)))
+         (ho (assert-ok "qgemm" (qnt/quant-linear! sess mode ha m qw 0)))
+         (out (assert-ok "download out" (rt/rt-download-f32 sess ho)))
+         (_f1 (rt/rt-free sess ho))
+         (_f2 (qnt/quant-free-weight! sess qw))
+         (_f3 (rt/rt-free sess hw))
+         (_f4 (rt/rt-free sess ha)))
+    out))
+
+;; Runs one QGEMM using pre-packed weight handles (for reusing weights across M values).
+(def- run-qgemm-packed! ((sess rt/RtSession) (mode sym) (a-vec f32-vec)
+                         (qw qnt/QuantWeight) (m i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((ha (assert-ok "upload a" (rt/rt-upload-f32 sess a-vec)))
+         (ho (assert-ok "qgemm" (qnt/quant-linear! sess mode ha m qw 0)))
+         (out (assert-ok "download out" (rt/rt-download-f32 sess ho)))
+         (_f1 (rt/rt-free sess ho))
+         (_f2 (rt/rt-free sess ha)))
+    out))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Q8_VNNI scalar == avx512, 1T == 8T, edge M/N/K, zero rows, non-finite scales
+;; ---------------------------------------------------------------------------
+
+;; Checks one (M, N, K) shape for Q8_VNNI bit-exactness across scalar, avx512 1T, and avx512 8T.
+(def- check-vnni-shape! ((s-sc rt/RtSession) (s-1t rt/RtSession) (s-8t rt/RtSession)
+                         (m i64) (n i64) (k i64) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((a (gen-f32-vec (fx* m k) seed 1.5))
+         (w (gen-f32-vec (fx* n k) (fx+ seed 101) 1.0))
+         (o-sc (run-qgemm! s-sc 'q8_vnni a w m n k))
+         (o-1t (run-qgemm! s-1t 'q8_vnni a w m n k))
+         (o-8t (run-qgemm! s-8t 'q8_vnni a w m n k))
+         (tag (cat "vnni " (str m) "x" (str n) "x" (str k))))
+    (progn
+      (assert-bits (cat tag " sc==1t") o-sc o-1t)
+      (assert-bits (cat tag " 1t==8t") o-1t o-8t)
+      t)))
+
+;; Checks mixed zero and non-zero activation rows for Q8_VNNI scalar == avx512.
+(def- check-vnni-mixed-zero! ((s-sc rt/RtSession) (s-8t rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((m 7) (n 13) (k 129)
+         (base (gen-f32-vec (fx* m k) 404 2.0))
+         ;; Zero out rows 0, 2, 5 to hit mixed zero-row paths across 4-row tiles and tails.
+         (a (zero-rows base k (list 0 2 5)))
+         (w (gen-f32-vec (fx* n k) 505 1.0))
+         (o-sc (run-qgemm! s-sc 'q8_vnni a w m n k))
+         (o-8t (run-qgemm! s-8t 'q8_vnni a w m n k)))
+    (assert-bits "vnni mixed-zero 7x13x129" o-sc o-8t)))
+
+;; Sets all elements of row r in v (row width k) to 0.0.
+(def- zero-row-loop ((v !f32-vec) (off i64) (i i64) (k i64)) -> !f32-vec
+  (if (fx>= i k) v (zero-row-loop (put v (fx+ off i) 0.0) off (fx+ i 1) k)))
+
+;; Copies src into a fresh f32-vec and zeros out each row index in rows.
+(def- zero-rows-apply ((v !f32-vec) (k i64) (rows (list i64))) -> !f32-vec
+  (if (null rows)
+    v
+    (zero-rows-apply (zero-row-loop v (fx* (car rows) k) 0 k) k (cdr rows))))
+
+;; Returns a copy of src with every row in rows zeroed.
+(def- zero-rows ((src f32-vec) (k i64) (rows (list i64))) -> f32-vec
+  (let* ((n (f32-vec-len src))
+         ((v !f32-vec) (f32-vec-make n 0.0))
+         ((v2 !f32-vec) (f32-prefix-loop src v 0 n)))
+    (zero-rows-apply v2 k rows)))
+
+;; Verifies Q8_VNNI rejects NaN and Inf weight scales even when activations are all zeros.
+(def- check-vnni-nonfinite-scales! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((n 19) (k 64)
+         (a-zero (f32-vec-make k 0.0))
+         (ha (assert-ok "upload az" (rt/rt-upload-f32 sess a-zero)))
+         (w (gen-f32-vec (fx* n k) 606 1.0))
+         (hw (assert-ok "upload w" (rt/rt-upload-f32 sess w)))
+         (qw (assert-ok "pack w" (qnt/quantize-weight! sess 'q8_vnni hw n k)))
+         ;; Build a scale vector with NaN in lane 17 (past the first 16-wide AVX-512 chunk) and Inf in lane 3.
+         (s-nan (f32-vec-from-list (replace-at (gen-f32 n 607 0.5) 17 (f64/ 0.0 0.0))))
+         (s-inf (f32-vec-from-list (replace-at (gen-f32 n 608 0.5) 3 (f64/ 1.0 0.0))))
+         (h-nan (assert-ok "upload snan" (rt/rt-upload-f32 sess s-nan)))
+         (h-inf (assert-ok "upload sinf" (rt/rt-upload-f32 sess s-inf)))
+         (r-nan (rt/rt-batch-run sess nil (list 0)
+                  (list (cat "QGEMM q8_vnni " (href ha) " " (href (qnt/quantweight-w-handle qw)) " "
+                             (href h-nan) " 1 " (str n) " " (str k)))))
+         (r-inf (rt/rt-batch-run sess nil (list 0)
+                  (list (cat "QGEMM q8_vnni " (href ha) " " (href (qnt/quantweight-w-handle qw)) " "
+                             (href h-inf) " 1 " (str n) " " (str k)))))
+         (_f1 (rt/rt-free sess h-inf))
+         (_f2 (rt/rt-free sess h-nan))
+         (_f3 (qnt/quant-free-weight! sess qw))
+         (_f4 (rt/rt-free sess hw))
+         (_f5 (rt/rt-free sess ha)))
+    (progn
+      (assert-err-sub "vnni nan scale tail" r-nan "NON_FINITE")
+      (assert-err-sub "vnni inf scale vec" r-inf "NON_FINITE")
+      t)))
+
+;; Replaces element at index idx in xs with val.
+(def- replace-at ((xs (list f64)) (idx i64) (val f64)) -> (list f64)
+  (replace-at-loop xs 0 idx val nil))
+
+;; Walks xs replacing index target with val.
+(def- replace-at-loop ((xs (list f64)) (i i64) (target i64) (val f64) (acc (list f64))) -> (list f64)
+  (if (null xs)
+    (reverse acc)
+    (replace-at-loop (cdr xs) (fx+ i 1) target val
+                     (cons (if (fx= i target) val (car xs)) acc))))
+
+;; Runs Section 1 (Q8_VNNI).
+(def- test-section-vnni! ((tmp str) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s-sc (start-daemon-env! tmp "vnni_sc" rt-bin "scalar" 1))
+         (s-1t (start-daemon-env! tmp "vnni_1t" rt-bin "avx512" 1))
+         (s-8t (start-daemon-env! tmp "vnni_8t" rt-bin "avx512" 8)))
+    (progn
+      ;; M=1 edge shapes: 1, 3, 4, 5, 7, 8, 9, 13, 37 cols; 1, 15, 63, 64, 65, 129, 16384, 16449 K
+      (check-vnni-shape! s-sc s-1t s-8t 1 1 1 1)
+      (check-vnni-shape! s-sc s-1t s-8t 1 3 15 2)
+      (check-vnni-shape! s-sc s-1t s-8t 1 4 63 3)
+      (check-vnni-shape! s-sc s-1t s-8t 1 5 64 4)
+      (check-vnni-shape! s-sc s-1t s-8t 1 7 65 5)
+      (check-vnni-shape! s-sc s-1t s-8t 1 8 127 6)
+      (check-vnni-shape! s-sc s-1t s-8t 1 9 129 7)
+      (check-vnni-shape! s-sc s-1t s-8t 1 37 257 8)
+      (check-vnni-shape! s-sc s-1t s-8t 1 13 16384 9)
+      (check-vnni-shape! s-sc s-1t s-8t 1 13 16449 10)
+      ;; M = 2, 3, 4, 5, 7, 33 (covers tile2/3/4, odd K%64!=0, and M>32 general path)
+      (check-vnni-shape! s-sc s-1t s-8t 2 13 129 11)
+      (check-vnni-shape! s-sc s-1t s-8t 3 13 65 12)
+      (check-vnni-shape! s-sc s-1t s-8t 4 37 128 13)
+      (check-vnni-shape! s-sc s-1t s-8t 4 37 131 14)
+      (check-vnni-shape! s-sc s-1t s-8t 5 11 192 15)
+      (check-vnni-shape! s-sc s-1t s-8t 7 15 63 16)
+      (check-vnni-shape! s-sc s-1t s-8t 33 13 129 17)
+      (check-vnni-shape! s-sc s-1t s-8t 4 9 16449 18)
+      (check-vnni-mixed-zero! s-sc s-8t)
+      (check-vnni-nonfinite-scales! s-8t)
+      (rt/rt-stop s-8t)
+      (rt/rt-stop s-1t)
+      (rt/rt-stop s-sc)
+      (print "  [OK] Section 1: Q8_VNNI bit-exact (scalar==avx512, 1T==8T, M=1..33, K=1..16449, zero rows, NON_FINITE)")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Q4_G32 bit-identity across M=1/2/3/4/5/7, edge N, K=32..4128, 1T==8T
+;; ---------------------------------------------------------------------------
+
+;; Checks Q4_G32 bit-identity across M = 1, 2, 3, 4, 5, 7 and 1T == 8T for one (N, K).
+(def- check-q4-nk! ((s-1t rt/RtSession) (s-8t rt/RtSession) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((a7 (gen-f32-vec (fx* 7 k) seed 1.2))
+         (w (gen-f32-vec (fx* n k) (fx+ seed 202) 0.9))
+         (hw1 (assert-ok "q4 up w1" (rt/rt-upload-f32 s-1t w)))
+         (qw1 (assert-ok "q4 pack w1" (qnt/quantize-weight! s-1t 'q4_g32 hw1 n k)))
+         (hw8 (assert-ok "q4 up w8" (rt/rt-upload-f32 s-8t w)))
+         (qw8 (assert-ok "q4 pack w8" (qnt/quantize-weight! s-8t 'q4_g32 hw8 n k)))
+         (o7-1t (run-qgemm-packed! s-1t 'q4_g32 a7 qw1 7))
+         (o7-8t (run-qgemm-packed! s-8t 'q4_g32 a7 qw8 7))
+         (o1 (run-qgemm-packed! s-8t 'q4_g32 (f32-prefix a7 (fx* 1 k)) qw8 1))
+         (o2 (run-qgemm-packed! s-8t 'q4_g32 (f32-prefix a7 (fx* 2 k)) qw8 2))
+         (o3 (run-qgemm-packed! s-8t 'q4_g32 (f32-prefix a7 (fx* 3 k)) qw8 3))
+         (o4 (run-qgemm-packed! s-8t 'q4_g32 (f32-prefix a7 (fx* 4 k)) qw8 4))
+         (o5 (run-qgemm-packed! s-8t 'q4_g32 (f32-prefix a7 (fx* 5 k)) qw8 5))
+         (tag (cat "q4_g32 N=" (str n) " K=" (str k)))
+         (_f1 (qnt/quant-free-weight! s-1t qw1))
+         (_f2 (rt/rt-free s-1t hw1))
+         (_f3 (qnt/quant-free-weight! s-8t qw8))
+         (_f4 (rt/rt-free s-8t hw8)))
+    (progn
+      (assert-bits (cat tag " 1T==8T") o7-1t o7-8t)
+      (assert-bits-prefix (cat tag " m1==m7") o7-8t o1)
+      (assert-bits-prefix (cat tag " m2==m7") o7-8t o2)
+      (assert-bits-prefix (cat tag " m3==m7") o7-8t o3)
+      (assert-bits-prefix (cat tag " m4==m7") o7-8t o4)
+      (assert-bits-prefix (cat tag " m5==m7") o7-8t o5)
+      t)))
+
+;; Runs Section 2 (Q4_G32).
+(def- test-section-q4! ((tmp str) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s-1t (start-daemon-env! tmp "q4_1t" rt-bin "avx512" 1))
+         (s-8t (start-daemon-env! tmp "q4_8t" rt-bin "avx512" 8)))
+    (progn
+      (check-q4-nk! s-1t s-8t 1 32 21)
+      (check-q4-nk! s-1t s-8t 3 64 22)
+      (check-q4-nk! s-1t s-8t 4 96 23)
+      (check-q4-nk! s-1t s-8t 5 128 24)
+      (check-q4-nk! s-1t s-8t 7 160 25)
+      (check-q4-nk! s-1t s-8t 8 256 26)
+      (check-q4-nk! s-1t s-8t 9 512 27)
+      (check-q4-nk! s-1t s-8t 37 1024 28)
+      ;; Crosses the 4096-float stack_a boundary in both M=1 and M>=2 paths.
+      (check-q4-nk! s-1t s-8t 19 4096 29)
+      (check-q4-nk! s-1t s-8t 19 4128 30)
+      (rt/rt-stop s-8t)
+      (rt/rt-stop s-1t)
+      (print "  [OK] Section 2: Q4_G32 bit-identical across M=1/2/3/4/5/7, N=1..37, K=32..4128, 1T==8T")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Q8_0 bit-identity across M=1/2/3/4/5, edge N/K, 1T==8T
+;; ---------------------------------------------------------------------------
+
+;; Checks Q8_0 bit-identity across M = 1, 2, 3, 4, 5 and 1T == 8T for one (N, K).
+(def- check-q8-nk! ((s-1t rt/RtSession) (s-8t rt/RtSession) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((a5 (gen-f32-vec (fx* 5 k) seed 1.3))
+         (w (gen-f32-vec (fx* n k) (fx+ seed 303) 0.8))
+         (hw1 (assert-ok "q8 up w1" (rt/rt-upload-f32 s-1t w)))
+         (qw1 (assert-ok "q8 pack w1" (qnt/quantize-weight! s-1t 'q8_0 hw1 n k)))
+         (hw8 (assert-ok "q8 up w8" (rt/rt-upload-f32 s-8t w)))
+         (qw8 (assert-ok "q8 pack w8" (qnt/quantize-weight! s-8t 'q8_0 hw8 n k)))
+         (o5-1t (run-qgemm-packed! s-1t 'q8_0 a5 qw1 5))
+         (o5-8t (run-qgemm-packed! s-8t 'q8_0 a5 qw8 5))
+         (o1 (run-qgemm-packed! s-8t 'q8_0 (f32-prefix a5 (fx* 1 k)) qw8 1))
+         (o2 (run-qgemm-packed! s-8t 'q8_0 (f32-prefix a5 (fx* 2 k)) qw8 2))
+         (o3 (run-qgemm-packed! s-8t 'q8_0 (f32-prefix a5 (fx* 3 k)) qw8 3))
+         (o4 (run-qgemm-packed! s-8t 'q8_0 (f32-prefix a5 (fx* 4 k)) qw8 4))
+         (tag (cat "q8_0 N=" (str n) " K=" (str k)))
+         (_f1 (qnt/quant-free-weight! s-1t qw1))
+         (_f2 (rt/rt-free s-1t hw1))
+         (_f3 (qnt/quant-free-weight! s-8t qw8))
+         (_f4 (rt/rt-free s-8t hw8)))
+    (progn
+      (assert-bits (cat tag " 1T==8T") o5-1t o5-8t)
+      (assert-bits-prefix (cat tag " m1==m5") o5-8t o1)
+      (assert-bits-prefix (cat tag " m2==m5") o5-8t o2)
+      (assert-bits-prefix (cat tag " m3==m5") o5-8t o3)
+      (assert-bits-prefix (cat tag " m4==m5") o5-8t o4)
+      t)))
+
+;; Runs Section 3 (Q8_0).
+(def- test-section-q8! ((tmp str) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s-1t (start-daemon-env! tmp "q8_1t" rt-bin "avx512" 1))
+         (s-8t (start-daemon-env! tmp "q8_8t" rt-bin "avx512" 8)))
+    (progn
+      (check-q8-nk! s-1t s-8t 1 1 31)
+      (check-q8-nk! s-1t s-8t 3 15 32)
+      (check-q8-nk! s-1t s-8t 4 16 33)
+      (check-q8-nk! s-1t s-8t 5 17 34)
+      (check-q8-nk! s-1t s-8t 7 31 35)
+      (check-q8-nk! s-1t s-8t 8 32 36)
+      (check-q8-nk! s-1t s-8t 9 33 37)
+      (check-q8-nk! s-1t s-8t 37 129 38)
+      (rt/rt-stop s-8t)
+      (rt/rt-stop s-1t)
+      (print "  [OK] Section 3: Q8_0 bit-identical across M=1/2/3/4/5, N=1..37, K=1..129, 1T==8T")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: FP32 M=1 decode GEMV & M=2..8 trans_b==true twin-8x8 transpose
+;; ---------------------------------------------------------------------------
+
+;; Runs GEMM on sess with explicit trans_b flag and downloads the f32 output.
+(def- run-fp32-gemm! ((sess rt/RtSession) (a f32-vec) (b f32-vec)
+                      (m i64) (n i64) (k i64) (trans-b i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((ha (assert-ok "up a" (rt/rt-upload-f32 sess a)))
+         (hb (assert-ok "up b" (rt/rt-upload-f32 sess b)))
+         (hs (assert-ok "gemm"
+               (rt/rt-batch-run sess nil (list 0)
+                 (list (cat "GEMM " (href ha) " " (href hb) " " (str m) " " (str n) " " (str k) " 0 " (str trans-b))))))
+         (ho (car hs))
+         (out (assert-ok "dl gemm" (rt/rt-download-f32 sess ho)))
+         (_f1 (rt/rt-free sess ho))
+         (_f2 (rt/rt-free sess hb))
+         (_f3 (rt/rt-free sess ha)))
+    out))
+
+;; Checks FP32 M=1 trans_b=1 thread-invariance and numerical accuracy vs f64 reference.
+(def- check-fp32-m1! ((s-1t rt/RtSession) (s-8t rt/RtSession) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((a (gen-f32-vec k seed 1.0))
+         (b (gen-f32-vec (fx* n k) (fx+ seed 404) 0.5))
+         (o1 (run-fp32-gemm! s-1t a b 1 n k 1))
+         (o8 (run-fp32-gemm! s-8t a b 1 n k 1))
+         (ref (ref-gemm-tb a b 1 n k))
+         (err (max-abs-diff-loop o8 ref 0 n 0.0))
+         (tag (cat "fp32 m1 " (str n) "x" (str k))))
+    (progn
+      (assert-bits (cat tag " 1T==8T") o1 o8)
+      (assert-true (cat tag " err=" (str err)) (f64< err 1.0e-3))
+      t)))
+
+;; Checks FP32 M in [2..8]: trans_b=1 (twin-8x8) is bit-identical to trans_b=0 (rt_gemm.h/tile) and 1T==8T.
+(def- check-fp32-small-m! ((s-1t rt/RtSession) (s-8t rt/RtSession) (m i64) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((a (gen-f32-vec (fx* m k) seed 1.0))
+         (bt (gen-f32-vec (fx* n k) (fx+ seed 505) 0.5))
+         (bn (transpose-f32-vec bt n k))
+         (o-nn (run-fp32-gemm! s-1t a bn m n k 0))
+         (o-tb1 (run-fp32-gemm! s-1t a bt m n k 1))
+         (o-tb8 (run-fp32-gemm! s-8t a bt m n k 1))
+         (tag (cat "fp32 " (str m) "x" (str n) "x" (str k))))
+    (progn
+      (assert-bits (cat tag " tb==nn") o-nn o-tb1)
+      (assert-bits (cat tag " 1T==8T") o-tb1 o-tb8)
+      t)))
+
+;; Runs Section 4 (FP32 decode GEMV + M=2..8 twin-8x8 transpose).
+(def- test-section-fp32! ((tmp str) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s-1t (start-daemon-env! tmp "fp32_1t" rt-bin "avx512" 1))
+         (s-8t (start-daemon-env! tmp "fp32_8t" rt-bin "avx512" 8)))
+    (progn
+      (check-fp32-m1! s-1t s-8t 1 1 41)
+      (check-fp32-m1! s-1t s-8t 3 15 42)
+      (check-fp32-m1! s-1t s-8t 4 16 43)
+      (check-fp32-m1! s-1t s-8t 7 31 44)
+      (check-fp32-m1! s-1t s-8t 16 32 45)
+      (check-fp32-m1! s-1t s-8t 37 129 46)
+      (check-fp32-small-m! s-1t s-8t 2 15 7 50)
+      (check-fp32-small-m! s-1t s-8t 2 16 8 51)
+      (check-fp32-small-m! s-1t s-8t 3 17 9 52)
+      (check-fp32-small-m! s-1t s-8t 4 31 15 53)
+      (check-fp32-small-m! s-1t s-8t 4 32 16 54)
+      (check-fp32-small-m! s-1t s-8t 5 37 17 55)
+      (check-fp32-small-m! s-1t s-8t 6 1 65 56)
+      (check-fp32-small-m! s-1t s-8t 7 33 65 57)
+      (check-fp32-small-m! s-1t s-8t 8 64 129 58)
+      ;; Pooled multi-threaded small-M (M=4, N=512, K=512 = 1M MACs) & large-M (M=24 > 8 stays on tiled panel).
+      (check-fp32-small-m! s-1t s-8t 4 512 512 59)
+      (check-fp32-small-m! s-1t s-8t 24 128 128 60)
+      (rt/rt-stop s-8t)
+      (rt/rt-stop s-1t)
+      (print "  [OK] Section 4: FP32 M=1 GEMV (1T==8T) & M=2..8/24 pooled trans_b==trans_b=0 bitwise (17 shapes)")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Support decode ops (EW_BINARY cmp, EW_TERNARY where, KV_POOL_APPLY, COPY_STRIDED r3, D=32 PAGED_ATTN)
+;; ---------------------------------------------------------------------------
+
+;; Computes expected boolean result of IEEE-754 f32 comparison op on (x, y) in pure Alien.
+(def- expected-cmp-f32 ((op str) (x f64) (y f64)) -> bool
+  (cond
+    ((or (num/f64-nan-p x) (num/f64-nan-p y)) (equal op "ne"))
+    ((equal op "eq") (f64= x y))
+    ((equal op "ne") (not (f64= x y)))
+    ((equal op "lt") (f64< x y))
+    ((equal op "le") (or (f64< x y) (f64= x y)))
+    ((equal op "gt") (f64> x y))
+    ((equal op "ge") (or (f64> x y) (f64= x y)))
+    (t nil)))
+
+;; Checks every lane of a where(cmp(lhs, rhs), a, b) output against expected-cmp-f32.
+(def- verify-cmp-lanes ((tag str) (op str) (xs (list f64)) (ys (list f64)) (a-v (list f64)) (b-v (list f64))
+                        (got f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (if (fx= (len xs) 1) (car xs) (nth i xs)))
+           (y (if (fx= (len ys) 1) (car ys) (nth i ys)))
+           (exp-val (if (expected-cmp-f32 op x y) (nth i a-v) (nth i b-v)))
+           (eb (bc/f32-to-bits exp-val))
+           (gb (bc/f32-to-bits (f32-vec-ref got i))))
+      (progn
+        (assert-true (cat tag " op=" op " lane=" (str i)) (fx= eb gb))
+        (verify-cmp-lanes tag op xs ys a-v b-v got (fx+ i 1) n)))))
+
+;; Runs all 6 f32 comparison ops + EW_TERNARY where for one (lhs, rhs) shape pair and verifies all lanes.
+(def- check-cmp-all6! ((sess rt/RtSession) (tag str) (xs (list f64)) (ys (list f64))
+                       (a-v (list f64)) (b-v (list f64))) -> bool (!io !fs !net !try)
+  (let* ((n (len a-v))
+         (hx (assert-ok "up x" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+         (hy (assert-ok "up y" (rt/rt-upload-f32 sess (f32-vec-from-list ys))))
+         (ha (assert-ok "up a" (rt/rt-upload-f32 sess (f32-vec-from-list a-v))))
+         (hb (assert-ok "up b" (rt/rt-upload-f32 sess (f32-vec-from-list b-v))))
+         (hs (assert-ok "cmp6+where"
+               (rt/rt-batch-run sess nil (list 6 7 8 9 10 11)
+                 (list (cat "EW_BINARY eq " (href hx) " " (href hy))
+                       (cat "EW_BINARY ne " (href hx) " " (href hy))
+                       (cat "EW_BINARY lt " (href hx) " " (href hy))
+                       (cat "EW_BINARY le " (href hx) " " (href hy))
+                       (cat "EW_BINARY gt " (href hx) " " (href hy))
+                       (cat "EW_BINARY ge " (href hx) " " (href hy))
+                       (cat "EW_TERNARY where r:0 " (href ha) " " (href hb))
+                       (cat "EW_TERNARY where r:1 " (href ha) " " (href hb))
+                       (cat "EW_TERNARY where r:2 " (href ha) " " (href hb))
+                       (cat "EW_TERNARY where r:3 " (href ha) " " (href hb))
+                       (cat "EW_TERNARY where r:4 " (href ha) " " (href hb))
+                       (cat "EW_TERNARY where r:5 " (href ha) " " (href hb))))))
+         (o0 (assert-ok "dl eq" (rt/rt-download-f32 sess (nth 0 hs))))
+         (o1 (assert-ok "dl ne" (rt/rt-download-f32 sess (nth 1 hs))))
+         (o2 (assert-ok "dl lt" (rt/rt-download-f32 sess (nth 2 hs))))
+         (o3 (assert-ok "dl le" (rt/rt-download-f32 sess (nth 3 hs))))
+         (o4 (assert-ok "dl gt" (rt/rt-download-f32 sess (nth 4 hs))))
+         (o5 (assert-ok "dl ge" (rt/rt-download-f32 sess (nth 5 hs))))
+         (_f0 (rt/rt-free sess (nth 0 hs))) (_f1 (rt/rt-free sess (nth 1 hs)))
+         (_f2 (rt/rt-free sess (nth 2 hs))) (_f3 (rt/rt-free sess (nth 3 hs)))
+         (_f4 (rt/rt-free sess (nth 4 hs))) (_f5 (rt/rt-free sess (nth 5 hs)))
+         (_fa (rt/rt-free sess hb)) (_fb (rt/rt-free sess ha))
+         (_fc (rt/rt-free sess hy)) (_fd (rt/rt-free sess hx)))
+    (progn
+      (verify-cmp-lanes tag "eq" xs ys a-v b-v o0 0 n)
+      (verify-cmp-lanes tag "ne" xs ys a-v b-v o1 0 n)
+      (verify-cmp-lanes tag "lt" xs ys a-v b-v o2 0 n)
+      (verify-cmp-lanes tag "le" xs ys a-v b-v o3 0 n)
+      (verify-cmp-lanes tag "gt" xs ys a-v b-v o4 0 n)
+      (verify-cmp-lanes tag "ge" xs ys a-v b-v o5 0 n)
+      t)))
+
+;; Verifies AVX-512 f32 comparisons across all 6 ops, vec/vec + vec/scalar + scalar/vec, NaN/-0/Inf/tails.
+(def- test-ew-cmp-where! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (xs (list 1.0 -2.0 0.0 nan-v 3.5 pinf ninf 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 -0.0 nan-v 4.0))
+         (ys (list 1.0 2.0 -0.0 1.0 3.5 pinf 8.0 ninf 9.0 10.0 11.0 12.0 13.0 14.0 15.0 17.0 0.0 nan-v 4.0))
+         (a-v (gen-f32 19 71 2.0))
+         (b-v (gen-f32 19 72 2.0)))
+    (progn
+      (check-cmp-all6! sess "vec/vec" xs ys a-v b-v)
+      (check-cmp-all6! sess "vec/sc0" xs (list 0.0) a-v b-v)
+      (check-cmp-all6! sess "vec/scNan" xs (list nan-v) a-v b-v)
+      (check-cmp-all6! sess "sc0/vec" (list -0.0) ys a-v b-v)
+      (check-cmp-all6! sess "scNan/vec" (list nan-v) ys a-v b-v)
+      t)))
+
+;; Builds a flat list of k unique (phys, off) pairs for block_size S = 8.
+(def- make-unique-slots-loop ((i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k)
+    (reverse acc)
+    (make-unique-slots-loop (fx+ i 1) k (cons (fxmod i 8) (cons (fx/ i 8) acc)))))
+
+;; Replaces the last (phys, off) pair in a 2*k slot list with (p, o).
+(def- replace-last-pair ((xs (list i64)) (p i64) (o i64)) -> (list i64)
+  (let ((rev (reverse xs)))
+    (reverse (cons o (cons p (cdr (cdr rev)))))))
+
+;; Verifies KV_POOL_APPLY stack uniqueness across 3, 12, 64 (boundary) and 65 (bitset) tokens.
+(def- test-kv-apply-uniq! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((kp (assert-ok "kv alloc k" (rt/rt-kv-pool-alloc! sess 'f32 10 2 8 32)))
+         (vp (assert-ok "kv alloc v" (rt/rt-kv-pool-alloc! sess 'f32 10 2 8 32))))
+    (progn
+      (check-kv-count! sess kp vp 3 10 81)
+      (check-kv-count! sess kp vp 12 10 82)
+      (check-kv-count! sess kp vp 64 10 83)
+      (check-kv-count! sess kp vp 65 10 84)
+      (rt/rt-free sess vp)
+      (rt/rt-free sess kp)
+      t)))
+
+;; Checks KV_POOL_APPLY valid write, duplicate-slot ALIAS_ERR, and OOB BAD_ARGS for count tokens.
+(def- check-kv-count! ((sess rt/RtSession) (kp i64) (vp i64) (count i64) (nblk i64) (seed i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((kn (assert-ok "up kn" (rt/rt-upload-f32 sess (gen-f32-vec (fx* count (fx* 2 32)) seed 1.0))))
+         (vn (assert-ok "up vn" (rt/rt-upload-f32 sess (gen-f32-vec (fx* count (fx* 2 32)) (fx+ seed 10) 1.0))))
+         (ok-list (make-unique-slots-loop 0 count nil))
+         (dup-list (replace-last-pair ok-list 0 0))
+         (oob-list (replace-last-pair ok-list nblk 0))
+         (sm-ok (assert-ok "up sm ok" (rt/rt-upload-i32 sess (i32-vec-from-list ok-list))))
+         (sm-dup (assert-ok "up sm dup" (rt/rt-upload-i32 sess (i32-vec-from-list dup-list))))
+         (sm-oob (assert-ok "up sm oob" (rt/rt-upload-i32 sess (i32-vec-from-list oob-list))))
+         (r-ok (rt/rt-kv-pool-apply! sess kp vp 0 0 kn vn sm-ok count))
+         (r-dup (rt/rt-kv-pool-apply! sess kp vp 0 0 kn vn sm-dup count))
+         (r-oob (rt/rt-kv-pool-apply! sess kp vp 0 0 kn vn sm-oob count))
+         (_f1 (rt/rt-free sess sm-oob)) (_f2 (rt/rt-free sess sm-dup))
+         (_f3 (rt/rt-free sess sm-ok)) (_f4 (rt/rt-free sess vn)) (_f5 (rt/rt-free sess kn)))
+    (progn
+      (assert-ok (cat "kv ok n=" (str count)) r-ok)
+      (assert-err-sub (cat "kv dup n=" (str count)) r-dup "ALIAS_ERR")
+      (assert-err-sub (cat "kv oob n=" (str count)) r-oob "BAD_ARGS")
+      t)))
+
+;; Verifies rank-3 COPY_STRIDED fast path (negative-stride half-swap and zero-stride broadcast).
+(def- test-copy-strided-rank3! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((rows 6) (half 16) (hd 32)
+         (src (gen-f32-vec (fx* rows hd) 91 1.5))
+         (hsrc (assert-ok "up r3 src" (rt/rt-upload-f32 sess src)))
+         ;; Op 0: RoPE half-swap [rows, 2, half] starting at offset half with strides [hd, -half, 1].
+         ;; Op 1: Broadcast [3, 4, hd] from first 3 rows [3, hd] with strides [hd, 0, 1].
+         (hs (assert-ok "copy_strided r3"
+               (rt/rt-batch-run sess nil (list 0 1)
+                 (list (cat "COPY_STRIDED " (href hsrc) " 3 " (str half) " " (str rows) ",2," (str half) " "
+                            (str hd) "," (str (fx- 0 half)) ",1 " (str (fx* rows hd)) " 0 "
+                            (str hd) "," (str half) ",1")
+                       (cat "COPY_STRIDED " (href hsrc) " 3 0 3,4," (str hd) " "
+                            (str hd) ",0,1 " (str (fx* 12 hd)) " 0 " (str (fx* 4 hd)) "," (str hd) ",1")))))
+         (swapped (assert-ok "dl r3 swap" (rt/rt-download-f32 sess (nth 0 hs))))
+         (bcast (assert-ok "dl r3 bcast" (rt/rt-download-f32 sess (nth 1 hs))))
+         (_f0 (rt/rt-free sess (nth 0 hs)))
+         (_f1 (rt/rt-free sess (nth 1 hs)))
+         (_f2 (rt/rt-free sess hsrc)))
+    (progn
+      (verify-r3-swap src swapped 0 rows half hd)
+      (verify-r3-bcast src bcast 0 3 4 hd)
+      t)))
+
+;; Checks that swapped[r, h, j] == src[r, 1-h, j] bit for bit.
+(def- verify-r3-swap ((src f32-vec) (got f32-vec) (idx i64) (rows i64) (half i64) (hd i64)) -> bool
+  (if (fx>= idx (fx* rows hd))
+    t
+    (let* ((r (fx/ idx hd))
+           (rem (fxmod idx hd))
+           (src-i (fx+ (fx* r hd) (if (fx< rem half) (fx+ rem half) (fx- rem half)))))
+      (progn
+        (assert-true (cat "r3 swap idx=" (str idx))
+                     (fx= (bc/f32-to-bits (f32-vec-ref src src-i)) (bc/f32-to-bits (f32-vec-ref got idx))))
+        (verify-r3-swap src got (fx+ idx 1) rows half hd)))))
+
+;; Checks that bcast[t, head, j] == src[t, j] bit for bit.
+(def- verify-r3-bcast ((src f32-vec) (got f32-vec) (idx i64) (tlen i64) (heads i64) (hd i64)) -> bool
+  (if (fx>= idx (fx* tlen (fx* heads hd)))
+    t
+    (let* ((t-i (fx/ idx (fx* heads hd)))
+           (j (fxmod idx hd))
+           (src-i (fx+ (fx* t-i hd) j)))
+      (progn
+        (assert-true (cat "r3 bcast idx=" (str idx))
+                     (fx= (bc/f32-to-bits (f32-vec-ref src src-i)) (bc/f32-to-bits (f32-vec-ref got idx))))
+        (verify-r3-bcast src got (fx+ idx 1) tlen heads hd)))))
+
+;; Pure f64 dot product of q[qo..qo+d) and k[ko..ko+d).
+(def- f64-dot ((q f32-vec) (qo i64) (k f32-vec) (ko i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d)
+    acc
+    (f64-dot q qo k ko (fx+ j 1) d (f64+ acc (f64* (f32-vec-ref q (fx+ qo j)) (f32-vec-ref k (fx+ ko j)))))))
+
+;; Computes pure f64 attention score list [0..klen) for one head against dense K [klen, nkv, D].
+(def- f64-attn-scores ((q f32-vec) (qo i64) (k f32-vec) (nkv i64) (kvh i64) (d i64)
+                       (scale f64) (ti i64) (klen i64) (acc (list f64))) -> (list f64)
+  (if (fx>= ti klen)
+    (reverse acc)
+    (let* ((ko (fx* (fx+ (fx* ti nkv) kvh) d))
+           (sc (f64* (f64-dot q qo k ko 0 d 0.0) scale)))
+      (f64-attn-scores q qo k nkv kvh d scale (fx+ ti 1) klen (cons sc acc)))))
+
+;; Finds max of a non-empty f64 list.
+(def- f64-list-max ((xs (list f64)) (best f64)) -> f64
+  (if (null xs) best (f64-list-max (cdr xs) (if (f64> (car xs) best) (car xs) best))))
+
+;; Computes exp(s - m) weights and their sum.
+(def- f64-exp-weights ((xs (list f64)) (m f64) (acc (list f64)) (tot f64)) -> (pair (list f64) f64)
+  (if (null xs)
+    (cons (reverse acc) tot)
+    (let ((w (mp/exp (f64- (car xs) m))))
+      (f64-exp-weights (cdr xs) m (cons w acc) (f64+ tot w)))))
+
+;; Accumulates sum_t w_t * V[t, kvh, col] / tot for one output dimension col.
+(def- f64-attn-col ((ws (list f64)) (v f32-vec) (nkv i64) (kvh i64) (d i64) (col i64) (ti i64) (acc f64)) -> f64
+  (if (null ws)
+    acc
+    (let ((vo (fx+ (fx* (fx+ (fx* ti nkv) kvh) d) col)))
+      (f64-attn-col (cdr ws) v nkv kvh d col (fx+ ti 1) (f64+ acc (f64* (car ws) (f32-vec-ref v vo)))))))
+
+;; Verifies one output head against the pure f64 dense reference within tol.
+(def- verify-attn-head-cols ((ws (list f64)) (tot f64) (v f32-vec) (nkv i64) (kvh i64) (d i64)
+                             (got f32-vec) (go i64) (col i64) (tol f64) (tag str)) -> bool
+  (if (fx>= col d)
+    t
+    (let* ((ref (f64/ (f64-attn-col ws v nkv kvh d col 0 0.0) tot))
+           (val (f32-vec-ref got (fx+ go col)))
+           (diff (fabs (f64- ref val))))
+      (progn
+        (assert-true (cat tag " col=" (str col) " diff=" (str diff)) (f64< diff tol))
+        (verify-attn-head-cols ws tot v nkv kvh d got go (fx+ col 1) tol tag)))))
+
+;; Verifies all query heads [0..nh) for a single-token decode paged attention call.
+(def- verify-attn-all-heads ((q f32-vec) (k f32-vec) (v f32-vec) (got f32-vec)
+                             (nh i64) (nkv i64) (d i64) (klen i64) (scale f64) (qh i64) (tag str)) -> bool
+  (if (fx>= qh nh)
+    t
+    (let* ((gqa (fx/ nh nkv))
+           (kvh (fx/ qh gqa))
+           (scores (f64-attn-scores q (fx* qh d) k nkv kvh d scale 0 klen nil))
+           (mx (f64-list-max (cdr scores) (car scores)))
+           (wt (f64-exp-weights scores mx nil 0.0)))
+      (progn
+        (verify-attn-head-cols (car wt) (cdr wt) v nkv kvh d got (fx* qh d) 0 1.0e-5 (cat tag " h=" (str qh)))
+        (verify-attn-all-heads q k v got nh nkv d klen scale (fx+ qh 1) tag)))))
+
+;; Builds a slot map placing klen tokens sequentially across blocks of size blk-sz.
+(def- make-seq-slots ((i i64) (klen i64) (blk-sz i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i klen)
+    (reverse acc)
+    (make-seq-slots (fx+ i 1) klen blk-sz (cons (fxmod i blk-sz) (cons (fx/ i blk-sz) acc)))))
+
+;; Builds block table [0, 1, ..., nblk-1].
+(def- make-iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (make-iota (fx+ i 1) n (cons i acc))))
+
+;; Runs one D=32 paged attention test on sess and returns the output f32-vec.
+(def- run-pa-d32! ((sess rt/RtSession) (q f32-vec) (k f32-vec) (v f32-vec)
+                   (nh i64) (nkv i64) (blk-sz i64) (klen i64) (scale f64)) -> f32-vec (!io !fs !net !try)
+  (let* ((nblk (fx/ (fx+ klen (fx- blk-sz 1)) blk-sz))
+         (kp (assert-ok "pa kp" (rt/rt-kv-pool-alloc! sess 'f32 nblk nkv blk-sz 32)))
+         (vp (assert-ok "pa vp" (rt/rt-kv-pool-alloc! sess 'f32 nblk nkv blk-sz 32)))
+         (hk (assert-ok "pa hk" (rt/rt-upload-f32 sess k)))
+         (hv (assert-ok "pa hv" (rt/rt-upload-f32 sess v)))
+         (hsm (assert-ok "pa sm" (rt/rt-upload-i32 sess (i32-vec-from-list (make-seq-slots 0 klen blk-sz nil)))))
+         (_ap (assert-ok "pa apply" (rt/rt-kv-pool-apply! sess kp vp 0 0 hk hv hsm klen)))
+         (hq (assert-ok "pa hq" (rt/rt-upload-f32 sess q)))
+         (hbt (assert-ok "pa bt" (rt/rt-upload-i32 sess (i32-vec-from-list (make-iota 0 nblk nil)))))
+         (hql (assert-ok "pa ql" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1)))))
+         (hsl (assert-ok "pa sl" (rt/rt-upload-i32 sess (i32-vec-from-list (list klen)))))
+         (ho (assert-ok "pa run" (rt/rt-paged-attn! sess hq kp vp hbt hql hsl 1 nh nkv nblk t scale)))
+         (out (assert-ok "pa dl" (rt/rt-download-f32 sess ho)))
+         (_f0 (rt/rt-free sess ho)) (_f1 (rt/rt-free sess hsl)) (_f2 (rt/rt-free sess hql))
+         (_f3 (rt/rt-free sess hbt)) (_f4 (rt/rt-free sess hq)) (_f5 (rt/rt-free sess hsm))
+         (_f6 (rt/rt-free sess hv)) (_f7 (rt/rt-free sess hk))
+         (_f8 (rt/rt-free sess vp)) (_f9 (rt/rt-free sess kp)))
+    out))
+
+;; Checks D=32 single-head & GQA-2 paged attention: f64 accuracy, 1T==8T bitwise, and NaN/overflow fallback.
+(def- test-paged-attn-d32! ((s-1t rt/RtSession) (s-8t rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((scale (f64/ 1.0 (f64sqrt 32.0))))
+    (progn
+      ;; 1) D=32 single-head (H=2/2) S=8 L=19 and S=16 L=25
+      (check-pa-case! s-1t s-8t 2 2 8 19 scale 101 "d32 mha S=8 L=19")
+      (check-pa-case! s-1t s-8t 2 2 16 25 scale 102 "d32 mha S=16 L=25")
+      ;; 2) D=32 GQA-2 (H=4/2) S=8 L=19 (packed dual-head exp) and S=16 L=25 (rt_paged_block_exp_d32_avx512)
+      (check-pa-case! s-1t s-8t 4 2 8 19 scale 103 "d32 gqa2 S=8 L=19")
+      (check-pa-case! s-1t s-8t 4 2 16 25 scale 104 "d32 gqa2 S=16 L=25")
+      ;; 3) D=32 GQA-2 NaN fallback: head 0 has NaN in Q -> head 0 all NaN, head 1 stays finite and accurate!
+      (let* ((q-base (gen-f32-vec (fx* 4 32) 105 0.8))
+             (q-nan (f32-vec-from-list (replace-at (vec-to-list-f32 q-base 0 (fx* 4 32) nil) 5 (f64/ 0.0 0.0))))
+             (k (gen-f32-vec (fx* 11 (fx* 2 32)) 106 0.8))
+             (v (gen-f32-vec (fx* 11 (fx* 2 32)) 107 0.8))
+             (o1 (run-pa-d32! s-1t q-nan k v 4 2 8 11 scale))
+             (o8 (run-pa-d32! s-8t q-nan k v 4 2 8 11 scale)))
+        (progn
+          (assert-bits "d32 gqa2 NaN 1T==8T" o1 o8)
+          (assert-true "d32 gqa2 head0 is NaN" (num/f64-nan-p (f32-vec-ref o8 0)))
+          (assert-true "d32 gqa2 head1 finite" (not (num/f64-nan-p (f32-vec-ref o8 32))))
+          ;; Verify head 1 against f64 ref even while sibling head 0 fell back to f64 NaN!
+          (let* ((scores (f64-attn-scores q-nan 32 k 2 0 32 scale 0 11 nil))
+                 (mx (f64-list-max (cdr scores) (car scores)))
+                 (wt (f64-exp-weights scores mx nil 0.0)))
+            (verify-attn-head-cols (car wt) (cdr wt) v 2 0 32 o8 32 0 1.0e-5 "d32 gqa2 nan-sibling h=1"))))
+      t)))
+
+;; Converts f32-vec slice [i..n) to a list of f64.
+(def- vec-to-list-f32 ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (vec-to-list-f32 v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+;; Checks one D=32 paged attention configuration for f64 accuracy (< 1e-5) and 1T == 8T bitwise parity.
+(def- check-pa-case! ((s-1t rt/RtSession) (s-8t rt/RtSession) (nh i64) (nkv i64) (blk-sz i64)
+                     (klen i64) (scale f64) (seed i64) (tag str)) -> bool (!io !fs !net !try)
+  (let* ((q (gen-f32-vec (fx* nh 32) seed 0.7))
+         (k (gen-f32-vec (fx* klen (fx* nkv 32)) (fx+ seed 50) 0.7))
+         (v (gen-f32-vec (fx* klen (fx* nkv 32)) (fx+ seed 90) 0.7))
+         (o1 (run-pa-d32! s-1t q k v nh nkv blk-sz klen scale))
+         (o8 (run-pa-d32! s-8t q k v nh nkv blk-sz klen scale)))
+    (progn
+      (assert-bits (cat tag " 1T==8T") o1 o8)
+      (verify-attn-all-heads q k v o8 nh nkv 32 klen scale 0 tag)
+      t)))
+
+;; Runs Section 5 (support decode ops).
+(def- test-section-support! ((tmp str) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s-1t (start-daemon-env! tmp "sup_1t" rt-bin "avx512" 1))
+         (s-8t (start-daemon-env! tmp "sup_8t" rt-bin "avx512" 8)))
+    (progn
+      (test-ew-cmp-where! s-8t)
+      (test-kv-apply-uniq! s-8t)
+      (test-copy-strided-rank3! s-8t)
+      (test-paged-attn-d32! s-1t s-8t)
+      (rt/rt-stop s-8t)
+      (rt/rt-stop s-1t)
+      (print "  [OK] Section 5: f32 cmp6/bcast/where, KV_POOL_APPLY 3..65, COPY_STRIDED r3, D=32 MHA & GQA-2 PAGED_ATTN")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: PROT_NONE guard-page C11 harness across every optimized kernel
+;; ---------------------------------------------------------------------------
+
+;; C11 source that brackets every input/output buffer with leading AND trailing PROT_NONE guard
+;; pages (tested both left-aligned and right-aligned) and enables FE_INVALID trapping on qNaN cmps.
+(def- guard-harness-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <fenv.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdbool.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <unistd.h>\n"
+    "#include \"ext/ml/rt_common.h\"\n"
+    "#include \"ext/ml/rt_cpu_bf16.h\"\n"
+    "static uint8_t *g_guard_out = NULL;\n"
+    "static size_t g_guard_out_sz = 0;\n"
+    "static int g_guard_left = 0;\n"
+    "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero,\n"
+    "                            uint64_t *out_h, char *errbuf, size_t errsz) {\n"
+    "    (void)errbuf; (void)errsz;\n"
+    "    size_t nb = (size_t)numel * rt_dtype_size(dt);\n"
+    "    if (nb > g_guard_out_sz) { fprintf(stderr, \"guard out too small\\n\"); abort(); }\n"
+    "    uint8_t *ptr = g_guard_left ? g_guard_out : (g_guard_out + (g_guard_out_sz - nb));\n"
+    "    if (zero && nb > 0) memset(ptr, 0, nb);\n"
+    "    st->slots[0].in_use = true; st->slots[0].dtype = dt;\n"
+    "    st->slots[0].numel = numel; st->slots[0].nbytes = nb; st->slots[0].host_ptr = ptr;\n"
+    "    if (out_h) *out_h = 1;\n"
+    "    return 0;\n"
+    "}\n"
+    "static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz) {\n"
+    "    return rt_alloc_slot_ex(st, dt, numel, false, out_h, errbuf, errsz);\n"
+    "}\n"
+    "static void rt_free_slot_idx(RtState *st, int slot) { (void)st; (void)slot; }\n"
+    "static bool rt_read_file_all(int d, const char *n, uint8_t **b, size_t *l) { (void)d; (void)n; (void)b; (void)l; return false; }\n"
+    "static bool rt_write_file_all(int f, const void *b, size_t l) { (void)f; (void)b; (void)l; return false; }\n"
+    "static void rt_cuda_streams_sync_comm(RtState *st) { (void)st; }\n"
+    "static void rt_cuda_streams_shutdown(RtState *st) { (void)st; }\n"
+    "#include \"ext/ml/rt_ops.h\"\n"
+    "#include \"ext/ml/rt_gemm.h\"\n"
+    "typedef struct { void *base; size_t map_sz; void *ptr; } GuardBuf;\n"
+    "static GuardBuf guard_alloc(size_t nb, int align_left) {\n"
+    "    long ps = sysconf(_SC_PAGESIZE);\n"
+    "    size_t pg = (size_t)ps;\n"
+    "    size_t data_pages = (nb == 0 ? 1 : (nb + pg - 1) / pg);\n"
+    "    /* Layout: [leading PROT_NONE][data_pages RW][trailing PROT_NONE]. */\n"
+    "    size_t map_sz = (data_pages + 2) * pg;\n"
+    "    uint8_t *base = (uint8_t *)mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "    if (base == MAP_FAILED) abort();\n"
+    "    if (mprotect(base, pg, PROT_NONE) != 0) abort();\n"
+    "    if (mprotect(base + (data_pages + 1) * pg, pg, PROT_NONE) != 0) abort();\n"
+    "    size_t off = align_left ? pg : ((data_pages + 1) * pg - nb);\n"
+    "    if (!align_left && nb >= 4 && (off & 3)) off &= ~(size_t)3;\n"
+    "    GuardBuf g = { base, map_sz, base + off };\n"
+    "    return g;\n"
+    "}\n"
+    "static void guard_free(GuardBuf g) { munmap(g.base, g.map_sz); }\n"
+    "static void fill_f32(float *p, int64_t n, uint32_t s) {\n"
+    "    for (int64_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; p[i] = ((float)(int32_t)(s >> 8) / 8388608.0f); }\n"
+    "}\n"
+    "static void test_qgemm_guard(RtState *st, const char *mode, int64_t m, int64_t n, int64_t k, int al) {\n"
+    "    int is_q4 = (mode[1] == '4');\n"
+    "    size_t anb = (size_t)(m * k) * sizeof(float);\n"
+    "    size_t qnb = is_q4 ? (size_t)(n * (k / 2)) : (size_t)(n * k);\n"
+    "    size_t snb = (is_q4 ? (size_t)(n * (k / 32)) : (size_t)n) * sizeof(float);\n"
+    "    size_t onb = (size_t)(m * n) * sizeof(float);\n"
+    "    GuardBuf ga = guard_alloc(anb, al), gq = guard_alloc(qnb, al), gs = guard_alloc(snb, al), go = guard_alloc(onb, al);\n"
+    "    fill_f32((float *)ga.ptr, m * k, (uint32_t)(m * 31 + n * 7 + k));\n"
+    "    uint8_t *qp = (uint8_t *)gq.ptr;\n"
+    "    for (size_t i = 0; i < qnb; ++i) qp[i] = (uint8_t)((i * 37 + 11) & 0xFF);\n"
+    "    float *sp = (float *)gs.ptr;\n"
+    "    for (size_t i = 0; i < snb / 4; ++i) sp[i] = 0.02f;\n"
+    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = onb; g_guard_left = al;\n"
+    "    RtSlot sa = {0}, sq = {0}, ss = {0};\n"
+    "    sa.dtype = DT_F32; sa.numel = m * k; sa.host_ptr = ga.ptr;\n"
+    "    sq.dtype = DT_U8; sq.numel = (int64_t)qnb; sq.host_ptr = gq.ptr;\n"
+    "    ss.dtype = DT_F32; ss.numel = (int64_t)(snb / 4); ss.host_ptr = gs.ptr;\n"
+    "    uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
+    "    if (!rt_op_qgemm(st, mode, &sa, &sq, &ss, m, n, k, &oh, ec, eb, sizeof(eb))) {\n"
+    "        fprintf(stderr, \"guard qgemm %s %lldx%lldx%lld failed: %s %s\\n\", mode, (long long)m, (long long)n, (long long)k, ec, eb);\n"
+    "        abort();\n"
+    "    }\n"
+    "    guard_free(go); guard_free(gs); guard_free(gq); guard_free(ga);\n"
+    "}\n"
+    "static void test_fp32_guard(RtState *st, int64_t m, int64_t n, int64_t k, int al) {\n"
+    "    GuardBuf ga = guard_alloc((size_t)(m * k) * 4, al);\n"
+    "    GuardBuf gb = guard_alloc((size_t)(n * k) * 4, al);\n"
+    "    GuardBuf gc = guard_alloc((size_t)(m * n) * 4, al);\n"
+    "    fill_f32((float *)ga.ptr, m * k, (uint32_t)(m + n + k));\n"
+    "    fill_f32((float *)gb.ptr, n * k, (uint32_t)(m * 3 + n * 5 + k));\n"
+    "    if (!rt_gemm_dispatch(st, DT_F32, ga.ptr, gb.ptr, gc.ptr, m, n, k, false, true)) abort();\n"
+    "    guard_free(gc); guard_free(gb); guard_free(ga);\n"
+    "}\n"
+    "static void test_pa_guard(RtState *st, int64_t nh, int64_t nkv, int64_t S, int64_t D, int64_t klen, int al) {\n"
+    "    int64_t nblk = (klen + S - 1) / S;\n"
+    "    size_t qnb = (size_t)(nh * D) * 4, kvnb = (size_t)(nblk * nkv * S * D) * 4;\n"
+    "    GuardBuf gq = guard_alloc(qnb, al), gk = guard_alloc(kvnb, al), gv = guard_alloc(kvnb, al), go = guard_alloc(qnb, al);\n"
+    "    GuardBuf gbt = guard_alloc((size_t)nblk * 4, al), gql = guard_alloc(4, al), gsl = guard_alloc(4, al);\n"
+    "    fill_f32((float *)gq.ptr, nh * D, 77); fill_f32((float *)gk.ptr, nblk * nkv * S * D, 88); fill_f32((float *)gv.ptr, nblk * nkv * S * D, 99);\n"
+    "    for (int64_t i = 0; i < nblk; ++i) ((int32_t *)gbt.ptr)[i] = (int32_t)i;\n"
+    "    *(int32_t *)gql.ptr = 1; *(int32_t *)gsl.ptr = (int32_t)klen;\n"
+    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = qnb; g_guard_left = al;\n"
+    "    RtSlot sq = {0}, sk = {0}, sv = {0}, sbt = {0}, sql = {0}, ssl = {0};\n"
+    "    sq.dtype = DT_F32; sq.numel = nh * D; sq.host_ptr = gq.ptr;\n"
+    "    sk.dtype = DT_F32; sk.numel = nblk * nkv * S * D; sk.host_ptr = gk.ptr;\n"
+    "    sk.is_kv_pool = true; sk.kv_meta.num_blocks = nblk; sk.kv_meta.n_kv_heads = nkv; sk.kv_meta.block_size = S; sk.kv_meta.head_dim = D;\n"
+    "    sv = sk; sv.host_ptr = gv.ptr;\n"
+    "    sbt.dtype = DT_I32; sbt.numel = nblk; sbt.host_ptr = gbt.ptr;\n"
+    "    sql.dtype = DT_I32; sql.numel = 1; sql.host_ptr = gql.ptr;\n"
+    "    ssl.dtype = DT_I32; ssl.numel = 1; ssl.host_ptr = gsl.ptr;\n"
+    "    uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
+    "    if (!rt_op_paged_attn(st, &sq, &sk, &sv, &sbt, &sql, &ssl, 1, nh, nkv, nblk, 1, 0.125f, &oh, ec, eb, sizeof(eb))) abort();\n"
+    "    guard_free(gsl); guard_free(gql); guard_free(gbt); guard_free(go); guard_free(gv); guard_free(gk); guard_free(gq);\n"
+    "}\n"
+    "static void test_qnan_cmp_traps(RtState *st, int al) {\n"
+    "    const int64_t N = 21;\n"
+    "    uint32_t qnan_bits = 0x7FC00001u, nqnan_bits = 0xFFC00002u;\n"
+    "    float qnan = 0.0f, nqnan = 0.0f;\n"
+    "    memcpy(&qnan, &qnan_bits, 4); memcpy(&nqnan, &nqnan_bits, 4);\n"
+    "    GuardBuf gx = guard_alloc((size_t)N * 4, al), gy = guard_alloc((size_t)N * 4, al);\n"
+    "    GuardBuf gsc = guard_alloc(4, al), go = guard_alloc((size_t)N, al);\n"
+    "    float *xs = (float *)gx.ptr, *ys = (float *)gy.ptr;\n"
+    "    float vals[6] = { -INFINITY, -3.5f, -0.0f, 0.0f, 3.5f, INFINITY };\n"
+    "    for (int64_t i = 0; i < N; ++i) {\n"
+    "        xs[i] = (i == 3 || i == 17) ? qnan : (i == 11 ? nqnan : vals[i % 6]);\n"
+    "        ys[i] = (i == 5 || i == 18) ? qnan : (i == 12 ? nqnan : vals[(i + 2) % 6]);\n"
+    "    }\n"
+    "    xs[2] = -0.0f; ys[2] = 0.0f; xs[16] = 0.0f; ys[16] = -0.0f;\n"
+    "    *(float *)gsc.ptr = qnan;\n"
+    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = (size_t)N; g_guard_left = al;\n"
+    "    RtSlot sx = {0}, sy = {0}, ssc = {0};\n"
+    "    sx.dtype = DT_F32; sx.numel = N; sx.host_ptr = gx.ptr;\n"
+    "    sy.dtype = DT_F32; sy.numel = N; sy.host_ptr = gy.ptr;\n"
+    "    ssc.dtype = DT_F32; ssc.numel = 1; ssc.host_ptr = gsc.ptr;\n"
+    "    const char *ops[6] = {\"eq\", \"ne\", \"lt\", \"le\", \"gt\", \"ge\"};\n"
+    "    const RtSlot *lhs[3] = { &sx, &sx, &ssc }, *rhs[3] = { &sy, &ssc, &sy };\n"
+    "    feclearexcept(FE_ALL_EXCEPT);\n"
+    "    feenableexcept(FE_INVALID);\n"
+    "    for (int oi = 0; oi < 6; ++oi) for (int ci = 0; ci < 3; ++ci) {\n"
+    "        uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
+    "        if (!rt_op_ew_binary(st, ops[oi], lhs[ci], rhs[ci], &oh, ec, eb, sizeof(eb))) abort();\n"
+    "    }\n"
+    "    fedisableexcept(FE_INVALID);\n"
+    "    guard_free(go); guard_free(gsc); guard_free(gy); guard_free(gx);\n"
+    "}\n"
+    "int main(void) {\n"
+    "    RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
+    "    setenv(\"ALIEN_ML_THREADS\", \"4\", 1);\n"
+    "    rt_pool_init(&st->pool);\n"
+    "    int64_t ms[6] = {1, 2, 3, 4, 5, 7};\n"
+    "    int64_t ns[7] = {1, 3, 4, 7, 8, 9, 19};\n"
+    "    int64_t ks[7] = {1, 15, 16, 63, 64, 65, 129};\n"
+    "    for (int al = 0; al <= 1; ++al) {\n"
+    "        test_qnan_cmp_traps(st, al);\n"
+    "        for (int im = 0; im < 6; ++im) for (int in = 0; in < 7; ++in) for (int ik = 0; ik < 7; ++ik) {\n"
+    "            test_qgemm_guard(st, \"q8_vnni\", ms[im], ns[in], ks[ik], al);\n"
+    "            test_qgemm_guard(st, \"q8_0\",    ms[im], ns[in], ks[ik], al);\n"
+    "            test_fp32_guard(st, ms[im], ns[in], ks[ik], al);\n"
+    "        }\n"
+    "        test_qgemm_guard(st, \"q8_vnni\", 1, 13, 16449, al);\n"
+    "        test_qgemm_guard(st, \"q8_vnni\", 4, 9, 16449, al);\n"
+    "        test_qgemm_guard(st, \"q8_vnni\", 33, 9, 129, al);\n"
+    "        int64_t q4ks[4] = {32, 64, 4096, 4128};\n"
+    "        for (int im = 0; im < 6; ++im) for (int in = 0; in < 7; ++in) for (int ik = 0; ik < 4; ++ik)\n"
+    "            test_qgemm_guard(st, \"q4_g32\", ms[im], ns[in], q4ks[ik], al);\n"
+    "        test_fp32_guard(st, 6, 17, 65, al);\n"
+    "        test_fp32_guard(st, 8, 33, 129, al);\n"
+    "        test_fp32_guard(st, 12, 33, 65, al);\n"
+    "        int64_t klens[5] = {1, 3, 7, 8, 29};\n"
+    "        for (int i = 0; i < 5; ++i) {\n"
+    "            test_pa_guard(st, 4, 2, 8, 32, klens[i], al);\n"
+    "            test_pa_guard(st, 2, 2, 8, 32, klens[i], al);\n"
+    "            test_pa_guard(st, 4, 2, 16, 32, klens[i], al);\n"
+    "        }\n"
+    "    }\n"
+    "    rt_pool_destroy(&st->pool);\n"
+    "    free(st);\n"
+    "    printf(\"GUARD_PAGES_ALL_OK\\n\");\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Compiles and runs the leading+trailing PROT_NONE guard-page & FE_INVALID qNaN harness under cc.
+(def- run-guard-cc! ((tmp str) (label str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmp (cat "guard_test_" label ".c")))
+         (bin-path (sh/path-join tmp (cat "guard_test_" label)))
+         (_wr (write-file c-path (guard-harness-src)))
+         (comp (sh/exec-cmd
+                 (list cc "-O2" "-std=c11" "-march=native" "-ffp-contract=off" "-pthread"
+                       "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." c-path "-o" bin-path "-lm")
+                 ""))
+         (_chk-c (assert-true (cat "guard compile (" label ") failed: " (at comp 2))
+                              (fx= (at comp 0) 0)))
+         (run (sh/exec-cmd (list bin-path) ""))
+         (_chk-r (assert-true (cat "guard run (" label ") failed: " (at run 2))
+                              (and (fx= (at run 0) 0)
+                                   (strx/contains (at run 1) "GUARD_PAGES_ALL_OK")))))
+    t))
+
+;; Compiles and runs the leading+trailing PROT_NONE + FE_INVALID qNaN harness under GCC and Clang (a missing clang is a
+;; [SKIP], and the [OK] line names only the compilers that ran).
+(def- test-section-guard-pages! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((g1 (sh/which "gcc"))
+         (g2 (sh/which "cc"))
+         (gcc-bin (cond ((stringp g1) g1)
+                        ((stringp g2) g2)
+                        (t (error "no C compiler found for guard-page test"))))
+         (c1 (sh/getenv "ALIEN_ML_SAN_CC"))
+         (c2 (sh/which "clang"))
+         (clang-bin (cond ((and (stringp c1) (fx> (len c1) 0) (sh/file-p c1)) c1)
+                          ((and (stringp c2) (fx> (len c2) 0) (sh/file-p c2)) c2)
+                          (t "")))
+         (has-clang (fx> (len clang-bin) 0)))
+    (progn
+      (run-guard-cc! tmp "gcc" gcc-bin)
+      (if has-clang
+        (run-guard-cc! tmp "clang" clang-bin)
+        (print "[SKIP] Section 6 clang guard-page/qNaN checks: clang not found"))
+      (print (cat "  [OK] Section 6: leading+trailing PROT_NONE guard pages & FE_INVALID qNaN traps passed ("
+                  (if has-clang "GCC & Clang" "GCC only") ")"))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs all 6 sections of the r16 quantized & FP32 decode inference verification suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-ovr (sh/getenv "ALIEN_ML_R16_RT"))
+         (rt-bin (if (and (stringp rt-ovr) (fx> (len rt-ovr) 0))
+                   rt-ovr
+                   (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+         (tmp (sh/mktemp-dir "m10-qgemm-r16.")))
+    (progn
+      (print (cat "=== M10 Infer QGEMM/GEMV R16 Suite (daemon=" rt-bin ") ==="))
+      (test-section-vnni! tmp rt-bin)
+      (test-section-q4! tmp rt-bin)
+      (test-section-q8! tmp rt-bin)
+      (test-section-fp32! tmp rt-bin)
+      (test-section-support! tmp rt-bin)
+      (test-section-guard-pages! tmp)
+      (sh/rm-rf tmp)
+      (print "M10_INFER_QGEMM_R16_ALL_PASSED")
+      0)))

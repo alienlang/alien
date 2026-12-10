@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review H2: the same holds for plain len on a length-indexed vec.
+(def bad-oob ((v (vec i64 4))) -> i64 (if (len v) (vec-ref v 999) 0))
+
+(def main () -> i64 0)

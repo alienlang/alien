@@ -1,0 +1,446 @@
+;;; Crystal geometry. Lengths are in angstroms, angles in radians, and reciprocal vectors include 2*pi.
+(module cryst_lattice
+  (import result :as r)
+  (import quant_math :as q)
+  (import geo_geodesic :as trig)
+  (export CrystCell CrystLimits cryst-cell cryst-bravais cryst-volume cryst-basis cryst-metric cryst-reciprocal
+    cryst-frac-to-cart cryst-cart-to-frac cryst-d-spacing cryst-interplanar-cos cryst-min-image cryst-nearest-image
+    cryst-gauss-reduce cryst-reduced? cryst-limits cryst-default-limits cryst-budget cryst-size? cryst-index?)
+
+  ;; Upper triangular Cartesian basis, stored as its nonzero entries by columns.
+  (struct CrystCell (ax f64) (bx f64) (by f64) (cx f64) (cy f64) (cz f64))
+
+  ;; Independent caps for buffer lanes, one axis, and scalar work.
+  (struct CrystLimits (lanes int) (axis int) (work int))
+
+  ;; Squares a scalar with one evaluation.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Ordered comparison rejects NaN instead of treating it as a valid upper endpoint.
+  (defmacro le (x y) `(let ((u# ,x) (v# ,y)) (or (f64< u# v#) (f64= u# v#))))
+
+  ;; Inline |x| without cross-module boxing (NaN stays NaN).
+  (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Inline bounded magnitude check |x| <= b (b > 0), rejecting NaN and infinities with 2 ucomisds.
+  (defmacro abs-le? (x b)
+    `(let* ((v# ,x) (a# (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+       (and (f64> a# -1.0) (not (f64> a# ,b)))))
+
+  ;; Two finite squared distances can be compared without crossing a generic numeric boundary.
+  (defmacro minimum (a b)
+    `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+
+  ;; Packs constant-length column-major data without a temporary list.
+  (defmacro packed (&rest xs)
+    (let ((go (lambda (self i rest acc)
+                (if (null rest) acc (self self (fx+ i 1) (cdr rest) `(f64-vec-set ,acc ,i ,(car rest)))))))
+      (go go 0 xs `(f64-vec-make ,(len xs) 0.0))))
+
+  ;; Tests a size before narrowing to a native loop or vector index.
+  (def cryst-size? ((n int)) -> bool
+    (and (fixnump n) (fx> n 0) (fx<= n 33554432)))
+
+  ;; Bounds Miller coordinates before conversion and preserves exact integer-to-double conversion.
+  (def cryst-index? ((n int)) -> bool
+    (and (fixnump n) (fx>= n -33554432) (fx<= n 33554432)))
+
+  ;; Builds a policy that cannot exceed the runtime vector limit.
+  (def cryst-limits ((lanes int) (axis int) (work int)) -> (r/Result CrystLimits str)
+    (if (and (cryst-size? lanes) (cryst-size? axis) (cryst-size? work))
+      (r/Ok (make-crystlimits lanes axis work)) (r/Err "cryst: invalid limits")))
+
+  ;; Defaults for routine cells, powder windows and band grids.
+  (def cryst-default-limits () -> CrystLimits (make-crystlimits 1048576 65536 8388608))
+
+  ;; Checks untrusted tag, exact arity, and wide fields before extracting native bounds.
+  (def (cryst-budget a) ((limits a)) -> (r/Result (vec i64) str)
+    (if (and (vecp limits) (fx= (len limits) 4) (crystlimits-p limits))
+      (let ((l (at limits 1)) (a0 (at limits 2)) (w (at limits 3)))
+        (if (and (fixnump l) (fixnump a0) (fixnump w) (cryst-size? l) (cryst-size? a0) (cryst-size? w))
+          (r/Ok (vec (fx+ l 0) (fx+ a0 0) (fx+ w 0))) (r/Err "cryst: invalid limits fields")))
+      (r/Err "cryst: malformed limits")))
+
+  ;; Refines a value only after a runtime representation predicate has succeeded.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Keeps subsequent squared norms, triple products and inverses away from IEEE range boundaries.
+  (defmacro component? (x) `(abs-le? ,x 1e25))
+
+  ;; Rejects nonrepresentable or ill-scaled pivots before computing inverses (NaN fails f64> 1e-25).
+  (defmacro pivot? (x) `(let ((p# ,x)) (and (f64> p# 1e-25) (not (f64> p# 1e25)))))
+
+  ;; Rejects positions with no binary64 fractional precision via exact square bound (2^52)^2 = 2^104 (zero sign branch).
+  (defmacro shift? (x)
+    `(let ((sx2# (f64* ,x ,x)))
+       (or (f64< sx2# 2.028240960365167e31) (f64= sx2# 2.028240960365167e31))))
+
+  ;; Validates already-extracted raw CrystCell coordinates inline.
+  (defmacro cell-fields? (ax bx by cx cy cz)
+    `(and (pivot? ,ax) (pivot? ,by) (pivot? ,cz) (component? ,bx) (component? ,cx) (component? ,cy)))
+
+  ;; Checks raw layout before extracting coordinates from a user-supplied record.
+  (def- (cell? a) ((raw a)) -> bool
+    (and (crystcell-p raw)
+      (let (((c CrystCell) (narrow raw)))
+        (cell-fields? (crystcell-ax c) (crystcell-bx c) (crystcell-by c)
+          (crystcell-cx c) (crystcell-cy c) (crystcell-cz c)))))
+
+  ;; Preserves exact orthogonal axes in the standard settings.
+  (def- cell-cos ((x f64)) -> f64
+    (if (f64= x 1.5707963267948966) 0.0 (let ((v (trig/geo-cos x))) v)))
+
+  ;; Rejects angles outside the open range of a positive Gram matrix.
+  (def- angle? ((x f64)) -> bool (and (f64> x 0.0) (f64< x 3.141592653589793)))
+
+  ;; Keeps the triangle slack when the two larger angles cancel before adding the smaller angle.
+  (def- half-gap ((a f64) (b f64) (c f64)) -> f64
+    (f64* 0.5 (if (f64< a b) (f64+ a (f64- b c)) (f64+ b (f64- a c)))))
+
+  ;; Recovers the exact rounding residual of a binary64 addition (Knuth TwoSum).
+  (def- sum-error ((a f64) (b f64) (s f64)) -> f64
+    (let ((v (f64- s a))) (f64+ (f64- a (f64- s v)) (f64- b v))))
+
+  ;; Computes (pi - sum)/2 without losing the low part of pi or the sum near a straight angle.
+  (def- half-complement ((s f64) (err f64)) -> f64
+    (f64+ (f64- 1.5707963267948966 (f64* 0.5 s)) (f64- 6.123233995736766e-17 (f64* 0.5 err))))
+
+  ;; Returns (a + b - c)/2, or its exact complement pi - (a + b - c)/2 when above pi/2 to prevent cancellation in sin.
+  (def- gap-sin-arg ((a f64) (b f64) (c f64)) -> f64
+    (let ((g (half-gap a b c)))
+      (if (le g 1.5707963267948966) g
+        (let* ((s1 (f64+ a b)) (e1 (sum-error a b s1)) (nc (f64- 0.0 c))
+               (s2 (f64+ s1 nc)) (e2 (sum-error s1 nc s2)))
+          (f64* 2.0 (half-complement (f64* 0.5 s2) (f64* 0.5 (f64+ e1 e2))))))))
+
+  ;; Sines of s, s - alpha, s - beta and s - gamma (s = half the angle sum), each taken from its small complement
+  ;; when the argument exceeds pi/2; all zero when a triangle inequality fails.
+  (def- half-sines ((a f64) (b f64) (g f64)) -> (values f64 f64 f64 f64)
+    (let* ((ab (f64+ a b)) (sum (f64+ ab g)) (s (f64* 0.5 sum))
+           (v0 (if (le s 1.5707963267948966) s
+                 (f64* 2.0 (half-complement s (f64* 0.5 (f64+ (sum-error a b ab) (sum-error ab g sum)))))))
+           (u (gap-sin-arg b g a)) (v (gap-sin-arg a g b)) (w (gap-sin-arg a b g)))
+      (if (and (f64> v0 0.0) (f64> u 0.0) (f64> v 0.0) (f64> w 0.0))
+        (values (trig/geo-sin v0) (trig/geo-sin u) (trig/geo-sin v) (trig/geo-sin w))
+        (values 0.0 0.0 0.0 0.0))))
+
+  ;; Factors the Gram determinant as 4 sin(s) sin(s - alpha) sin(s - beta) sin(s - gamma).
+  (def- cell-height ((a f64) (b f64) (g f64)) -> f64
+    (bind ((s0 f64) (su f64) (sv f64) (sw f64)) (half-sines a b g)
+      (f64sqrt (f64* (f64* (f64* 4.0 s0) su) (f64* sv sw)))))
+
+  ;; Evaluates cos((a - b)/2) without losing low bits when |a - b| approaches pi.
+  (def- cos-half-diff ((a f64) (b f64)) -> f64
+    (let* ((nb (f64- 0.0 b)) (d (f64+ a nb)) (ad (q/abs-f d)))
+      (if (le ad 1.5707963267948966) (trig/geo-cos (f64* 0.5 d))
+        (let ((de (sum-error a nb d)))
+          (trig/geo-sin (half-complement ad (if (f64< d 0.0) (f64- 0.0 de) de)))))))
+
+  ;; Products of the half-sum form of g's half-plane, cos(a) - cos(b) cos(g) = 2 (p1 - p2), given cb = cos(b).
+  (def- half-sum-pair ((a f64) (b f64) (g f64) (cb f64)) -> (values f64 f64)
+    (let* ((right 1.5707963267948966) (sum (f64+ a b)) (e (sum-error a b sum)) (h (f64* 0.5 sum)))
+      (if (f64< g right)
+        (values (f64* cb (sq (trig/geo-sin (f64* 0.5 g))))
+                (f64* (trig/geo-sin (if (le h right) h (f64* 2.0 (half-complement h (f64* 0.5 e)))))
+                      (trig/geo-sin (f64* 0.5 (f64- a b)))))
+        (values (f64* (trig/geo-sin (half-complement sum e)) (cos-half-diff a b))
+                (f64* cb (sq (trig/geo-sin (half-complement g 0.0))))))))
+
+  ;; Rewrites cos(alpha) - cos(beta) cos(gamma) with the exact identity whose two products are smallest: the half-angle
+  ;; form, the half-sum form of gamma's or of beta's half-plane, or the product form itself; exact right angles keep
+  ;; their exact settings.
+  (def- transverse-numerator ((a f64) (b f64) (g f64) (cb f64)) -> f64
+    (let ((right 1.5707963267948966) (cg (cell-cos g)))
+      (cond
+        ((f64= g right) (let ((v (cell-cos a))) v))
+        ((and (f64= a right) (f64= b right)) 0.0)
+        ((f64= b right) (let ((v (cell-cos a))) v))
+        ((f64= a right) (f64- 0.0 (f64* cb cg)))
+        (t (bind ((s0 f64) (su f64) (sv f64) (sw f64)) (half-sines a b g)
+             (bind ((p1 f64) (p2 f64)) (half-sum-pair a b g cb)
+               (bind ((q1 f64) (q2 f64)) (half-sum-pair a g b cg)
+                 (let* ((t1 (f64* s0 su)) (t2 (f64* sv sw)) (d1 (cell-cos a)) (d2 (f64* cb cg))
+                        (bt (f64+ (q/abs-f t1) (q/abs-f t2))) (bp (f64* 2.0 (f64+ (q/abs-f p1) (q/abs-f p2))))
+                        (bq (f64* 2.0 (f64+ (q/abs-f q1) (q/abs-f q2)))) (bd (f64+ (q/abs-f d1) (q/abs-f d2))))
+                   (cond
+                     ((and (le bt bp) (le bt bq) (le bt bd)) (f64- t1 t2))
+                     ((and (le bp bq) (le bp bd)) (f64* 2.0 (f64- p1 p2)))
+                     ((le bq bd) (f64* 2.0 (f64- q1 q2)))
+                     (t (f64- d1 d2)))))))))))
+
+  ;; Constructs the positive-handed conventional Cartesian basis from a valid triclinic metric.
+  (def cryst-cell ((a f64) (b f64) (c f64) (alpha f64) (beta f64) (gamma f64)) -> (r/Result CrystCell str)
+    (if (and (pivot? a) (pivot? b) (pivot? c) (angle? alpha) (angle? beta) (angle? gamma))
+      (let* ((sg (trig/geo-sin gamma)) (cg (cell-cos gamma)) (cb (cell-cos beta))
+             (z (if (and (f64= alpha 1.5707963267948966) (f64= beta 1.5707963267948966)) c
+                  (f64* c (f64/ (cell-height alpha beta gamma) sg))))
+             (cell (make-crystcell a (f64* b cg) (f64* b sg) (f64* c cb)
+                     (f64* c (f64/ (transverse-numerator alpha beta gamma cb) sg)) z)))
+        (if (cell? cell) (r/Ok cell) (r/Err "cryst: singular cell or nonpositive Gram determinant")))
+      (r/Err "cryst: invalid lengths or angles")))
+
+  ;; Selects the conventional metric of one of the seven crystal systems, not a centering scheme.
+  (def cryst-bravais ((system sym) (a f64) (b f64) (c f64) (alpha f64) (beta f64) (gamma f64)) -> (r/Result CrystCell str)
+    (let ((right 1.5707963267948966))
+      (case system
+        ((cubic) (cryst-cell a a a right right right))
+        ((tetragonal) (cryst-cell a a c right right right))
+        ((orthorhombic) (cryst-cell a b c right right right))
+        ((hexagonal) (cryst-cell a a c right right 2.0943951023931953))
+        ((rhombohedral) (cryst-cell a a a alpha alpha alpha))
+        ((monoclinic) (cryst-cell a b c right beta right))
+        ((triclinic) (cryst-cell a b c alpha beta gamma))
+        (t (r/Err "cryst: unknown crystal system")))))
+
+  ;; Returns the absolute determinant of a checked basis.
+  (def (cryst-volume a) ((raw a)) -> (r/Result f64 str)
+    (if (cell? raw)
+      (let (((c CrystCell) (narrow raw)))
+        (r/Ok (f64* (f64* (crystcell-ax c) (crystcell-by c)) (crystcell-cz c))))
+      (r/Err "cryst: invalid cell")))
+
+  ;; Returns the packed column-major direct basis.
+  (def (cryst-basis a) ((raw a)) -> (r/Result f64-vec str)
+    (if (cell? raw)
+      (let (((c CrystCell) (narrow raw)))
+        (r/Ok (packed (crystcell-ax c) 0.0 0.0
+                (crystcell-bx c) (crystcell-by c) 0.0 (crystcell-cx c) (crystcell-cy c) (crystcell-cz c))))
+      (r/Err "cryst: invalid cell")))
+
+  ;; Returns the direct metric A^T A with the same column-major convention.
+  (def (cryst-metric a) ((raw a)) -> (r/Result f64-vec str)
+    (if (cell? raw)
+      (let* (((c CrystCell) (narrow raw)) (ax (crystcell-ax c)) (bx (crystcell-bx c)) (by (crystcell-by c))
+             (cx (crystcell-cx c)) (cy (crystcell-cy c)) (cz (crystcell-cz c))
+             (ab (f64* ax bx)) (ac (f64* ax cx)) (bc (f64+ (f64* bx cx) (f64* by cy))))
+        (r/Ok (packed (sq ax) ab ac ab (f64+ (sq bx) (sq by)) bc ac bc (f64+ (f64+ (sq cx) (sq cy)) (sq cz)))))
+      (r/Err "cryst: invalid cell")))
+
+  ;; Inverts the Cartesian triangular map by substitution, delaying divisions until needed.
+  (def- inverse ((c CrystCell) (x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((fc (f64/ z (crystcell-cz c)))
+           (fb (f64/ (f64- y (f64* (crystcell-cy c) fc)) (crystcell-by c)))
+           (fa (f64/ (f64- (f64- x (f64* (crystcell-cx c) fc)) (f64* (crystcell-bx c) fb)) (crystcell-ax c))))
+      (packed fa fb fc)))
+
+  ;; Emits columns of 2*pi A^-T from a validated raw CrystCell, writing only the six nonzero entries.
+  (def- reciprocal ((c CrystCell)) -> f64-vec
+    (let* ((tau 6.283185307179586)
+           (ax0 (crystcell-ax c)) (bx0 (crystcell-bx c)) (by0 (crystcell-by c))
+           (cx0 (crystcell-cx c)) (cy0 (crystcell-cy c)) (cz0 (crystcell-cz c))
+           (ax (f64/ tau ax0)) (by (f64/ tau by0)) (cz (f64/ tau cz0))
+           (ay (f64/ (f64* -1.0 (f64* bx0 ax)) by0))
+           (az (f64/ (f64* -1.0 (f64+ (f64* cx0 ax) (f64* cy0 ay))) cz0))
+           (bz (f64/ (f64* -1.0 (f64* cy0 by)) cz0)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-make 9 0.0) 0 ax) 1 ay) 2 az) 4 by) 5 bz) 8 cz)))
+
+  ;; Validates and computes the angular reciprocal basis in one pass, allocating output before divsd to avoid spills.
+  (def- reciprocal-checked ((c CrystCell)) -> (r/Result f64-vec str)
+    (let* ((ax0 (crystcell-ax c)) (bx0 (crystcell-bx c)) (by0 (crystcell-by c))
+           (cx0 (crystcell-cx c)) (cy0 (crystcell-cy c)) (cz0 (crystcell-cz c)))
+      (if (cell-fields? ax0 bx0 by0 cx0 cy0 cz0)
+        (let* (((out !f64-vec) (f64-vec-make 9 0.0))
+               (tau 6.283185307179586)
+               (ax (f64/ tau ax0)) (by (f64/ tau by0)) (cz (f64/ tau cz0))
+               (ay (f64/ (f64* -1.0 (f64* bx0 ax)) by0))
+               (az (f64/ (f64* -1.0 (f64+ (f64* cx0 ax) (f64* cy0 ay))) cz0))
+               (bz (f64/ (f64* -1.0 (f64* cy0 by)) cz0)))
+          (r/Ok (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+            out 0 ax) 1 ay) 2 az) 4 by) 5 bz) 8 cz)))
+        (r/Err "cryst: invalid cell"))))
+
+  ;; Returns the angular reciprocal basis, or rejects a malformed direct basis.
+  (def (cryst-reciprocal a) ((raw a)) -> (r/Result f64-vec str)
+    (if (crystcell-p raw)
+      (let (((c CrystCell) (narrow raw))) (reciprocal-checked c))
+      (r/Err "cryst: invalid cell")))
+
+  ;; Applies the triangular Cartesian basis to a fractional displacement.
+  (defmacro cart-x (c x y z) `(f64+ (f64+ (f64* (crystcell-ax ,c) ,x) (f64* (crystcell-bx ,c) ,y)) (f64* (crystcell-cx ,c) ,z)))
+
+  ;; Applies the nonzero entries of the second Cartesian row.
+  (defmacro cart-y (c y z) `(f64+ (f64* (crystcell-by ,c) ,y) (f64* (crystcell-cy ,c) ,z)))
+
+  ;; Maps fractional components into Cartesian angstroms.
+  (def (cryst-frac-to-cart a) ((raw a) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (cell? raw) (component? x) (component? y) (component? z))
+      (let (((c CrystCell) (narrow raw))) (r/Ok (packed (cart-x c x y z) (cart-y c y z) (f64* (crystcell-cz c) z))))
+      (r/Err "cryst: invalid cell or point")))
+
+  ;; Maps a Cartesian position in angstroms back into fractional coordinates.
+  (def (cryst-cart-to-frac a) ((raw a) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (cell? raw) (component? x) (component? y) (component? z))
+      (let (((c CrystCell) (narrow raw))) (r/Ok (inverse c x y z))) (r/Err "cryst: invalid cell or point")))
+
+  ;; Excludes the origin and guards all fixnum-only Miller arithmetic.
+  (def- hkl? ((h int) (k int) (l int)) -> bool
+    (and (cryst-index? h) (cryst-index? k) (cryst-index? l) (not (and (= h 0) (= k 0) (= l 0)))))
+
+  ;; Forms reciprocal Cartesian components from integer lattice indices.
+  (def- reciprocal-hkl ((b f64-vec) (h f64) (k f64) (l f64)) -> f64-vec
+    (packed (f64* (f64-vec-ref b 0) h)
+      (f64+ (f64* (f64-vec-ref b 1) h) (f64* (f64-vec-ref b 4) k))
+      (f64+ (f64+ (f64* (f64-vec-ref b 2) h) (f64* (f64-vec-ref b 5) k)) (f64* (f64-vec-ref b 8) l))))
+
+  ;; Inner product of packed three-component vectors.
+  (def- dot3 ((a f64-vec) (b f64-vec)) -> f64
+    (f64+ (f64+ (f64* (f64-vec-ref a 0) (f64-vec-ref b 0)) (f64* (f64-vec-ref a 1) (f64-vec-ref b 1)))
+          (f64* (f64-vec-ref a 2) (f64-vec-ref b 2))))
+
+  ;; Computes d from the magnitude of the angular reciprocal vector.
+  (def (cryst-d-spacing a) ((raw a) (h int) (k int) (l int)) -> (r/Result f64 str)
+    (if (and (cell? raw) (hkl? h k l) (fixnump h) (fixnump k) (fixnump l))
+      (let* (((c CrystCell) (narrow raw)) (g (reciprocal-hkl (reciprocal c) (f64 h) (f64 k) (f64 l))))
+        (r/Ok (f64/ 6.283185307179586 (f64sqrt (dot3 g g))))) (r/Err "cryst: invalid cell or Miller indices")))
+
+  ;; Returns the signed cosine between the normals of two planes.
+  (def (cryst-interplanar-cos a) ((raw a) (h int) (k int) (l int) (u int) (v int) (w int)) -> (r/Result f64 str)
+    (if (and (cell? raw) (hkl? h k l) (hkl? u v w)
+             (fixnump h) (fixnump k) (fixnump l) (fixnump u) (fixnump v) (fixnump w))
+      (let* (((c CrystCell) (narrow raw)) (b (reciprocal c))
+             (a0 (reciprocal-hkl b (f64 h) (f64 k) (f64 l))) (a1 (reciprocal-hkl b (f64 u) (f64 v) (f64 w))))
+        (r/Ok (q/clamp-f (f64/ (dot3 a0 a1) (f64* (f64sqrt (dot3 a0 a0)) (f64sqrt (dot3 a1 a1)))) -1.0 1.0)))
+      (r/Err "cryst: invalid cell or Miller indices")))
+
+  ;; Squared Cartesian distance for one translated fractional displacement.
+  (def- dist2 ((c CrystCell) (x f64) (y f64) (z f64)) -> f64
+    (f64+ (f64+ (sq (cart-x c x y z)) (sq (cart-y c y z))) (sq (f64* (crystcell-cz c) z))))
+
+  ;; Inline nearest-integer shift without boxing the returned double.
+  (defmacro nearest-m (x)
+    `(let* ((nx# ,x) (n# (f64->int nx#)) (v# (f64 n#)) (d# (f64- nx# v#)))
+       (cond ((f64> d# 0.5) (f64+ v# 1.0)) ((f64< d# -0.5) (f64- v# 1.0)) (t (f64+ v# 0.0)))))
+
+  ;; Searches an inclusive translation box in lexicographic order using squared distances.
+  (def- box ((c CrystCell) (x f64) (y f64) (z f64) (nx i64) (ny i64) (nz i64)
+             (i i64) (j i64) (k i64) (best f64)) -> f64
+    (cond
+      ((fx> i nx) (f64+ best 0.0))
+      ((fx> j ny) (box c x y z nx ny nz (fx+ i 1) (fx- 0 ny) (fx- 0 nz) (f64+ best 0.0)))
+      ((fx> k nz) (box c x y z nx ny nz i (fx+ j 1) (fx- 0 nz) (f64+ best 0.0)))
+      (t (let ((d (dist2 c (f64+ x (f64 i)) (f64+ y (f64 j)) (f64+ z (f64 k)))))
+           (box c x y z nx ny nz i j (fx+ k 1) (if (f64< d best) d (f64+ best 0.0)))))))
+
+  ;; Evaluates the minimum squared distance across x in {-1, 0, +1} for one (j, k) pair.
+  ;; Monotonicity of IEEE addition ensures min((u+s)+t0) == (min(u)+s)+t0 bit for bit.
+  (defmacro adj-cell (xmy x0y xpy xz byy cyz cz2)
+    `(let* ((u0# (sq (f64+ ,xmy ,xz))) (u1# (sq (f64+ ,x0y ,xz))) (u2# (sq (f64+ ,xpy ,xz)))
+            (um# (minimum (minimum u0# u1#) u2#))
+            (s# (sq (f64+ ,byy ,cyz))))
+       (f64+ (f64+ um# s#) ,cz2)))
+
+  ;; Evaluates all 9 cells in one y-slice (j fixed, k in {-1, 0, +1}), reusing bx*yy and by*yy across k.
+  (defmacro adj-slice (yy xm x0 xp bx by xzm xz0 xzp cyzm cyz0 cyzp cz2m cz20 cz2p)
+    `(let* ((xy# (f64* ,bx ,yy)) (byy# (f64* ,by ,yy))
+            (xmy# (f64+ ,xm xy#)) (x0y# (f64+ ,x0 xy#)) (xpy# (f64+ ,xp xy#))
+            (dm# (adj-cell xmy# x0y# xpy# ,xzm byy# ,cyzm ,cz2m))
+            (d0# (adj-cell xmy# x0y# xpy# ,xz0 byy# ,cyz0 ,cz20))
+            (dp# (adj-cell xmy# x0y# xpy# ,xzp byy# ,cyzp ,cz2p)))
+       (minimum (minimum dm# d0#) dp#)))
+
+  ;; Centers a fractional coordinate to [-0.5, 0.5], avoiding f64->int conversion for the common |x| < 1 range.
+  (defmacro center-frac (x)
+    `(let ((cx# ,x))
+       (if (and (f64> cx# -1.0) (f64< cx# 1.0))
+         (cond ((f64> cx# 0.5) (f64- cx# 1.0)) ((f64< cx# -0.5) (f64+ cx# 1.0)) (t (f64+ cx# 0.0)))
+         (f64- cx# (nearest-m cx#)))))
+
+  ;; Validates and evaluates the exact 27-cell minimum image distance in registers with zero intermediate boxing.
+  (def- min-image-checked ((c CrystCell) (dx f64) (dy f64) (dz f64)) -> (r/Result f64 str)
+    (let* ((ax (crystcell-ax c)) (bx (crystcell-bx c)) (by (crystcell-by c))
+           (cx (crystcell-cx c)) (cy (crystcell-cy c)) (cz (crystcell-cz c)))
+      (if (and (cell-fields? ax bx by cx cy cz) (shift? dx) (shift? dy) (shift? dz))
+        (let* ((x (center-frac dx)) (y (center-frac dy)) (z (center-frac dz))
+               (xm (f64* ax (f64- x 1.0))) (x0 (f64* ax x)) (xp (f64* ax (f64+ x 1.0)))
+               (zm (f64- z 1.0)) (zp (f64+ z 1.0))
+               (xzm (f64* cx zm)) (xz0 (f64* cx z)) (xzp (f64* cx zp))
+               (cyzm (f64* cy zm)) (cyz0 (f64* cy z)) (cyzp (f64* cy zp))
+               (cz2m (sq (f64* cz zm))) (cz20 (sq (f64* cz z))) (cz2p (sq (f64* cz zp)))
+               (sm (adj-slice (f64- y 1.0) xm x0 xp bx by xzm xz0 xzp cyzm cyz0 cyzp cz2m cz20 cz2p))
+               (s0 (adj-slice y xm x0 xp bx by xzm xz0 xzp cyzm cyz0 cyzp cz2m cz20 cz2p))
+               (sp (adj-slice (f64+ y 1.0) xm x0 xp bx by xzm xz0 xzp cyzm cyz0 cyzp cz2m cz20 cz2p)))
+          (r/Ok (f64sqrt (minimum (minimum sm s0) sp))))
+        (r/Err "cryst: invalid displacement or cell"))))
+
+  ;; Computes the exact minimum over the 27 cells adjacent to the centered fractional displacement.
+  (def (cryst-min-image a) ((raw a) (dx f64) (dy f64) (dz f64)) -> (r/Result f64 str)
+    (if (crystcell-p raw)
+      (let (((c CrystCell) (narrow raw))) (min-image-checked c dx dy dz))
+      (r/Err "cryst: invalid displacement or cell")))
+
+  ;; Conservative integer bound for each fractional coordinate of any point inside a Cartesian sphere.
+  (def- slab ((b f64-vec) (col i64) (radius f64) (offset f64)) -> f64
+    (let* ((n (f64sqrt (f64+ (f64+ (sq (f64-vec-ref b col)) (sq (f64-vec-ref b (fx+ col 1))))
+                              (sq (f64-vec-ref b (fx+ col 2))))))
+           (v (f64+ (absf offset) (f64* radius (f64/ n 6.283185307179586)))))
+      (f64+ v (f64* 1e-12 (f64+ 1.0 v)))))
+
+  ;; Converts a checked slab product to bounded native enumeration extents.
+  (def- extents ((b f64-vec) (r0 f64) (x f64) (y f64) (z f64) (bud (vec i64))) -> (r/Result (vec i64) str)
+    (let ((u (slab b 0 r0 x)) (v (slab b 3 r0 y)) (w (slab b 6 r0 z)) (cap (f64 (at bud 1))) (work (at bud 2)))
+      (if (and (le u cap) (le v cap) (le w cap))
+        (let* ((i (f64->int u)) (j (f64->int v)) (k (f64->int w)))
+          (if (and (fixnump i) (fixnump j) (fixnump k))
+            (let ((a (fx+ 1 (fx* 2 i))) (bc (fx* (fx+ 1 (fx* 2 j)) (fx+ 1 (fx* 2 k)))))
+              (if (fx<= a (fx/ work bc)) (r/Ok (vec (fx+ i 0) (fx+ j 0) (fx+ k 0))) (r/Err "cryst: search work cap")))
+            (r/Err "cryst: unrepresentable search bound"))) (r/Err "cryst: search axis cap"))))
+
+  ;; True Wigner-Seitz distance, including translations outside the 27-cell neighborhood.
+  (def (cryst-nearest-image a b) ((raw a) (dx f64) (dy f64) (dz f64) (limits b)) -> (r/Result f64 str)
+    (if (and (cell? raw) (shift? dx) (shift? dy) (shift? dz))
+      (match (cryst-budget limits)
+        ((r/Err e) (r/Err e))
+        ((r/Ok bud)
+         (let* (((c CrystCell) (narrow raw)) (x (f64- dx (nearest-m dx))) (y (f64- dy (nearest-m dy))) (z (f64- dz (nearest-m dz)))
+                (base (box c x y z 1 1 1 -1 -1 -1 (dist2 c x y z))))
+           (match (extents (reciprocal c) (f64sqrt base) x y z bud)
+             ((r/Err e) (r/Err e))
+             ((r/Ok n)
+              (let ((i (at n 0)) (j (at n 1)) (k (at n 2)))
+                (r/Ok (f64sqrt (box c x y z i j k (fx- 0 i) (fx- 0 j) (fx- 0 k) base)))))))))
+      (r/Err "cryst: invalid displacement or cell")))
+
+  ;; Exchanges and subtracts integer multiples until the first planar vector is shortest.
+  (def- gauss ((ax f64) (ay f64) (bx f64) (by f64) (left i64)) -> (r/Result f64-vec str)
+    (let ((aa (f64+ (sq ax) (sq ay))) (bb (f64+ (sq bx) (sq by))))
+      (cond
+        ((or (fx= left 0) (not (f64> aa 0.0)) (not (f64> bb 0.0))) (r/Err "cryst: unresolved planar reduction"))
+        ((f64> aa bb) (gauss bx by ax ay (fx- left 1)))
+        (t (let ((mu (f64/ (f64+ (f64* ax bx) (f64* ay by)) aa)))
+             (if (not (shift? mu)) (r/Err "cryst: planar reduction is ill conditioned")
+               (let ((m (nearest-m mu)))
+                 (if (f64= m 0.0) (r/Ok (packed ax ay bx by))
+                   (gauss ax ay (f64- bx (f64* m ax)) (f64- by (f64* m ay)) (fx- left 1))))))))))
+
+  ;; Lagrange/Gauss reduction of the first two direct basis vectors, returned as packed XY columns.
+  (def (cryst-gauss-reduce a) ((raw a)) -> (r/Result f64-vec str)
+    (if (cell? raw)
+      (let (((c CrystCell) (narrow raw))) (gauss (crystcell-ax c) 0.0 (crystcell-bx c) (crystcell-by c) 128))
+      (r/Err "cryst: invalid cell")))
+
+  ;; Tests the length increment ||u +/- v||^2 - ||v||^2 without subtracting large norms.
+  (def- reduced-pair? ((uu f64) (uv f64)) -> bool
+    (le (f64* (f64* 2.0 (absf uv)) 0.999999999999998) uu))
+
+  ;; For a sorted 3D basis, the Minkowski conditions test coefficients in {-1,0,1}^3.
+  ;; Sign pairing reduces the nontrivial conditions to three pair forms and two triple forms.
+  (def- reduced-cell? ((c CrystCell)) -> bool
+    (let* ((ax (crystcell-ax c)) (bx (crystcell-bx c)) (by (crystcell-by c))
+           (cx (crystcell-cx c)) (cy (crystcell-cy c)) (cz (crystcell-cz c))
+           (a (sq ax)) (b (f64+ (sq bx) (sq by))) (d (f64+ (f64+ (sq cx) (sq cy)) (sq cz)))
+           (ab (f64* ax bx)) (ac (f64* ax cx)) (bc (f64+ (f64* bx cx) (f64* by cy)))
+           (s (f64+ a b)) (t0 (f64* 2.0 ab)))
+      (and (le a (f64* b 1.000000000000002)) (le b (f64* d 1.000000000000002))
+           (reduced-pair? a ab) (reduced-pair? a ac) (reduced-pair? b bc)
+           (reduced-pair? (f64+ s t0) (f64+ ac bc)) (reduced-pair? (f64- s t0) (f64- ac bc)))))
+
+  ;; Checks 3D Minkowski reduction with fixed work, without choosing a canonical Niggli setting.
+  (def (cryst-reduced? a b) ((raw a) (limits b)) -> (r/Result bool str)
+    (if (cell? raw)
+      (match (cryst-budget limits)
+        ((r/Err e) (r/Err e))
+        ((r/Ok bud)
+         (if (fx< (at bud 2) 10) (r/Err "cryst: reduction work cap")
+           (let (((c CrystCell) (narrow raw))) (r/Ok (reduced-cell? c))))))
+      (r/Err "cryst: invalid cell"))))

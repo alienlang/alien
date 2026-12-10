@@ -1,0 +1,407 @@
+;;; bench/verify/rv_pins.aln -- Whole-prefix model pin, marker & generated-region verifier for Wave 7
+;;; Pure (--caps none) sibling module imported by `bench/verify/run_verify.aln`.
+;;; Verifies:
+;;;   1. Exact Lean toolchain version match against `bench/verify/web/AlienWebWave7Safety.pins`.
+;;;   2. Zero explicit `#print axioms` commands anywhere in the file (synthetic audit only, §7.1).
+;;;   3. Exact marker structure (one BEGIN, one END, in order, nothing after END).
+;;;   4. Exact SHA-256 of the entire normalized non-generated prefix before `-- BEGIN GENERATED W7 VECTORS`.
+;;;   5. Strict generated-region line syntax (`theorem vec_<n> : <term> := by decide` only).
+;;;   6. Complete Wave 7 headline theorem manifest (W7-M1..W7-M4, 133 obligations).
+
+(module rv_pins
+  (import str :as s)
+  (import crypto :as crypto)
+  (import rv_w7_vectors :as w7v)
+  (import rv_w8_vectors :as w8v)
+  (export wave7-required-theorems
+          prefix-sha256
+          verify-wave7-pin
+          verify-wave7-all
+          wave8-witness-map
+          wave8-required-theorems
+          has-wave8-marker-p
+          prefix-sha256-w8
+          verify-wave8-all-map
+          verify-wave8-all)
+
+  ;; Prefix every short theorem name with a namespace path prefix, keeping order.
+  (def- prefix-names (pre names)
+    (if (null names)
+      nil
+      (cons (cat pre (car names)) (prefix-names pre (cdr names)))))
+
+  ;; Complete Wave 7 headline theorem manifest for AlienWebWave7Safety.lean (W7-M1..W7-M4, §7.2).
+  (def wave7-required-theorems ()
+    (append
+      (prefix-names "AlienWebWave7Safety.BreachCompressionSoundness."
+        (list "legacy_sensitive_never_compressed" "floor_never_compressed" "tier2_requires_optin"
+              "never_policy_never_compresses" "unbound_route_never_compressed" "unaudited_route_never_compressed"
+              "extra_blocked_never_compressed" "html_only_under_public" "range_never_compressed"
+              "prefix_match_segment_boundary" "head_with_body_same_as_get" "head_bodyless_never_compressed"
+              "head_bodyless_no_generated_tag" "head_bodyless_tag_kept_iff_certified_never"
+              "head_bodyless_unverified_no_conditional" "cgen_scope" "vary_merge_no_dup" "vary_merge_no_drop"
+              "vary_star_canonical" "compressed_vary_covers_ae" "single_owner_evaluates" "cond_uses_selected_tag"
+              "inm_star_untagged_304" "weaken_tag_independent_of_outcome" "no_304_with_set_cookie"
+              "precondition_failed_keeps_cache_control_and_cookies" "conditional_outcome_never_encoded"
+              "decide_never_encodes" "compressed_coding_accepted" "identity_fallback_policy"
+              "token_count_gt1_rejected" "unknown_rejected_415" "empty_encoded_body_rejected"
+              "input_cap_checked_first" "ratio_cap_le_2_30" "identity_only_passes" "decoded_within_cap"
+              "compress_witness" "decode_witness"))
+      (append
+        (prefix-names "AlienWebWave7Safety.GcraRateLimitSoundness."
+          (list "invalid_inputs_rejected" "invalid_is_noop" "deny_is_noop" "tat_monotone"
+                "admit_iff_within_tau" "retry_after_positive" "reset_defined_on_both_branches"
+                "admitted_cost_bounded" "fresh_burst_exact" "params_in_range" "intermediates_in_range"
+                "hash_prefix_in_range" "idle_evict_lossless" "idle_eff_equiv" "table_inv_preserved"
+                "table_size_bounded" "partition_bounded" "tenant_cap_bounded" "reclaim_other_tenant_no_admit"
+                "live_resident_never_evicted" "spray_preserves_live_keys" "policies_isolated"
+                "decision_tat_dominates" "admitted_cost_bounded_any_residency" "shard_caps_sum_le"
+                "shard_partition_min_one" "tenant_shards_sum_le" "empty_peer_never_network_key"
+                "raw_hashed_disjoint" "rate_key_encode_injective" "rate_key_make_canonical" "gcra_witness"))
+        (append
+          (prefix-names "AlienWebWave7Safety.BoundedCacheEvictionSoundness."
+            (list "applyOp_preserves_inv" "reachable_inv" "resident_slot_sound" "namespace_records_exact"
+                  "retained_bounded" "entries_bounded" "ghosts_bounded" "ghost_skipped_when_unfit"
+                  "oversize_rejected" "bad_ttl_rejected" "invalid_clock_noop" "busy_preserves_invariants"
+                  "no_slot_implies_fits" "step_decreases_potential" "evict_terminates"
+                  "replace_raises_potential_le_5" "fallback_when_preferred_empty" "replace_never_self_evicts"
+                  "put_then_get_hit" "expired_never_hit" "key_encode_injective" "http_key_injective"
+                  "cacheKeyDecode_encode" "cacheKeyDecode_canonical"
+                  "tenant_isolation" "strong_compare_rejects_weak" "weak_compare_symmetric"
+                  "if_match_precedes_inm" "if_match_mismatch_412" "inm_match_get_304" "inm_match_unsafe_412"
+                  "inm_star_without_tag" "malformed_inm_unsafe_400" "write_plan_binds_observed"
+                  "no_header_no_precondition" "caller_pk_pins_tag_not_version" "seq_pk_absent_rejected"
+                  "seq_pk_absent_malformed_inm_400" "error_status_exact"
+                  "head_hit_requires_head_equivalent_to_get" "purged_never_hit" "ns_records_charged"
+                  "not_modified_keeps_validators_strips_body" "cache_witness"))
+          (prefix-names "AlienWebWave7Safety.OpenApiSecretExclusionSoundness."
+            (list "secret_not_in_api_fields" "secret_not_in_response_schema" "secret_not_in_request_schemas"
+                  "private_not_in_response_schema" "secret_not_in_generated"
+                  "audit_ok_no_secret_in_projections_and_extras" "audit_rejects_request_schema_as_response"
+                  "generated_and_case_collisions_rejected" "op_ids_unique" "security_matches_auth_mode"
+                  "bearer_never_public" "unsafe_session_never_public" "public_only_safe_allowlisted"
+                  "unsafe_json_session_ops_require_csrf_header" "resp_shape_preserved"
+                  "shape_media_status_consistent" "build_ok_implies_validate_ok" "openapi_witness"))))))
+
+  ;; Compute the canonical SHA-256 hex digest of the normalized non-generated prefix of a Wave 7 Lean file.
+  (def prefix-sha256 ((raw str))
+    (let ((ex (w7v/extract-w7-region raw)))
+      (if (not (eq (car ex) 'ok))
+        ex
+        (cons 'ok (crypto/sha256-hex (at (cdr ex) 0))))))
+
+  ;; Lookup one `(key val)` pair inside a `(w7-pin ...)` association list.
+  (def- pin-field (pairs key)
+    (cond
+      ((null pairs) nil)
+      ((and (pairp (car pairs)) (fx= (length (car pairs)) 2) (eq (car (car pairs)) key) (stringp (car (cdr (car pairs)))))
+       (car (cdr (car pairs))))
+      (t (pin-field (cdr pairs) key))))
+
+  ;; Parse `AlienWebWave7Safety.pins`, returning ('ok . #(lean-ver prefix-sha)) or ('err . msg).
+  (def- parse-pins-file ((pins-text str))
+    (let ((pr (try-parse-lisp pins-text)))
+      (if (not (eq (at pr 0) 'ok))
+        (cons 'err (cat "failed to parse AlienWebWave7Safety.pins: " (at pr 1)))
+        (let ((forms (at pr 1)))
+          (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'w7-pin)))
+            (cons 'err "AlienWebWave7Safety.pins must contain a single (w7-pin ...) form")
+            (let* ((fields (cdr (car forms)))
+                   (lver (pin-field fields 'lean-version))
+                   (psha (pin-field fields 'prefix-sha256)))
+              (cond
+                ((or (null lver) (fx= (len lver) 0))
+                 (cons 'err "AlienWebWave7Safety.pins missing lean-version"))
+                ((or (null psha) (not (fx= (len psha) 64)))
+                 (cons 'err "AlienWebWave7Safety.pins missing 64-hex prefix-sha256"))
+                (t (cons 'ok (vec lver psha))))))))))
+
+  ;; Return t iff s[i..end) consists solely of ASCII decimal digits '0'..'9'.
+  (def- all-digits-p ((s str) (i i64) (ed i64)) -> bool
+    (cond
+      ((fx>= i ed) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) ed))
+      (t nil)))
+
+  ;; Return t iff any line (after trimming leading horizontal space) begins with `#print axioms`.
+  (def- has-explicit-print-axioms-loop (lines)
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (s/trim (car lines)) "#print axioms") t)
+      (t (has-explicit-print-axioms-loop (cdr lines)))))
+
+  ;; Check whether a generated line contains any forbidden keyword or command token.
+  (def- line-has-forbidden-p ((line str) (bad (list str))) -> (? str)
+    (cond
+      ((null bad) nil)
+      ((fx>= (string-find line (car bad) 0) 0) (car bad))
+      (t (line-has-forbidden-p line (cdr bad)))))
+
+  ;; Validate one non-blank, non-comment line of the generated W7 vector region:
+  ;; must match `theorem vec_<digits> : <term> := by decide` with zero escape hatches.
+  (def- check-vector-line ((line str))
+    (let ((tr (s/trim line)))
+      (cond
+        ((or (fx= (len tr) 0) (s/starts-with tr "--")) (cons 'ok nil))
+        ((not (s/starts-with line "theorem vec_"))
+         (cons 'err (cat "generated region line must start with 'theorem vec_': " line)))
+        ((not (s/ends-with line " := by decide"))
+         (cons 'err (cat "generated region line must end with ' := by decide': " line)))
+        (t
+         (let ((col (string-find line " : " 12)))
+           (cond
+             ((or (fx<= col 12) (not (all-digits-p line 12 col)))
+              (cons 'err (cat "generated region line has invalid theorem vec_<n> header: " line)))
+             (t
+              (let ((hit (line-has-forbidden-p line
+                           (list "#print" "#eval" "sorry" "admit" "axiom" "native_decide"
+                                 "instance" "set_option" "attribute" "open " "namespace "
+                                 "macro" "notation" "end "))))
+                (if (not (null hit))
+                  (cons 'err (cat "forbidden token '" hit "' in generated W7 vector region"))
+                  (cons 'ok nil))))))))))
+
+  ;; Validate every line of the generated W7 vector region.
+  (def- check-vector-lines-loop (lines)
+    (if (null lines)
+      (cons 'ok nil)
+      (let ((r (check-vector-line (car lines))))
+        (if (eq (car r) 'ok) (check-vector-lines-loop (cdr lines)) r))))
+
+  ;; Verify AlienWebWave7Safety.lean against its whole-prefix SHA-256 pin, toolchain version,
+  ;; zero explicit `#print axioms`, marker integrity, and generated-region syntax (§7.1).
+  (def verify-wave7-pin ((raw str) (pins-text str) (lean-ver-line str))
+    (let ((pr (parse-pins-file pins-text)))
+      (if (not (eq (car pr) 'ok))
+        pr
+        (let* ((want-ver (at (cdr pr) 0))
+               (want-sha (at (cdr pr) 1))
+               (norm (w7v/normalize-lf raw))
+               (lines (s/split-lines norm)))
+          (cond
+            ((not (string-eq-at lean-ver-line 0 (cat "Lean (version " want-ver ",")))
+             (cons 'err (cat "Lean toolchain mismatch: expected version " want-ver ", got '" lean-ver-line "'")))
+            ((has-explicit-print-axioms-loop lines)
+             (cons 'err "AlienWebWave7Safety.lean must contain zero explicit '#print axioms' commands (synthetic audit only)"))
+            (t
+             (let ((ex (w7v/extract-w7-region raw)))
+               (if (not (eq (car ex) 'ok))
+                 ex
+                 (let* ((prefix (at (cdr ex) 0))
+                        (body (at (cdr ex) 1))
+                        (got-sha (crypto/sha256-hex prefix)))
+                   (cond
+                     ((not (equal got-sha want-sha))
+                      (cons 'err (cat "AlienWebWave7Safety.lean prefix SHA-256 mismatch: expected " want-sha
+                                      ", got " got-sha " (update bench/verify/web/AlienWebWave7Safety.pins in a reviewed diff)")))
+                     (t (check-vector-lines-loop (s/split-lines body)))))))))))))
+
+  ;; Run both the whole-prefix pin/syntax audit and the exact regenerated vector byte check on one snapshot.
+  (def verify-wave7-all ((raw str) (pins-text str) (vecs-text str) (lean-ver-line str))
+    (let ((pr (verify-wave7-pin raw pins-text lean-ver-line)))
+      (if (eq (car pr) 'ok) (w7v/check-w7-vectors-region raw vecs-text) pr)))
+
+  ;; ---- Wave 8 manifest, witness map & 9-step integrity verifier (§8.1) ----
+
+  ;; Map each short headline name under ns to its qualified witness name, prepending onto acc.
+  (def- w8-grp ((ns str) (wit str) (names (list str)) (acc (list (pair str str))))
+    (if (null names)
+      acc
+      (w8-grp ns wit (cdr names) (cons (cons (cat ns (car names)) (cat ns wit)) acc))))
+
+  ;; Fold a list of `(wit . names)` groups under namespace prefix ns into `(headline . witness)` pairs.
+  (def- w8-ns-map ((ns str) (groups (list any)) (acc (list (pair str str))))
+    (if (null groups)
+      acc
+      (w8-ns-map ns (cdr groups) (w8-grp ns (car (car groups)) (cdr (car groups)) acc))))
+
+  ;; Complete Wave 8 headline-to-witness non-vacuity map (W8-M1..W8-M5, 193 headlines -> 57 witnesses).
+  (def wave8-witness-map ()
+    (let ((m1 "AlienWebWave8Safety.LivePatchSafety.")
+          (m2 "AlienWebWave8Safety.AuthReplaySafety.")
+          (m3 "AlienWebWave8Safety.AdminDisclosureSafety.")
+          (m4 "AlienWebWave8Safety.ClientRedirectSafety.")
+          (m5 "AlienWebWave8Safety.BrotliStreamSafety."))
+      (w8-ns-map m1
+        (list
+          (cons "live_witness_diff" (list "diff_ops_wellformed" "frag_tags_closed" "structural_ids_exact" "children_canonical" "diff_applies" "diff_dom_equiv"))
+          (cons "live_witness_resync" (list "patch_bounded"))
+          (cons "live_witness_move" (list "cross_region_move_full_update"))
+          (cons "live_witness_attrs" (list "attr_no_event_handler" "attr_url_sink_ok" "attr_never_reserved" "framework_attr_in_schema"))
+          (cons "live_witness_delivers" (list "delivery_requires_active_record"))
+          (cons "live_witness_retire" (list "retired_never_delivers"))
+          (cons "live_witness_fence" (list "fence_timeout_not_retired" "writer_scan_bounded" "control_coalesced" "batch_fits_keeping_up" "stream_revoke_quiesces" "core_mailbox_bounded" "lane_mailbox_bounded" "replay_within_credits" "fence_joins_retirement" "no_replacement_while_retiring"))
+          (cons "live_witness_replay" (list "unknown_outcome_never_replayed" "unknown_body_frozen"))
+          (cons "live_witness_attach" (list "respawn_fresh_channel" "attach_ahead_resyncs" "attach_inactive_refused" "generic_mint_refuses_live" "mint_live_anchors"))
+          (cons "live_witness_registry" (list "registry_inv_preserved"))
+          (cons "live_witness_anon" (list "anon_never_blocks_auth"))
+          (cons "live_witness_credits" (list "inflight_covers_queue" "forward_fail_rolls_back" "session_mailbox_bounded"))
+          (cons "live_witness_timing" (list "stale_done_ignored" "expired_call_no_effect" "tick_not_starved" "unbound_child_exits"))
+          (cons "live_witness_event" (list "failed_commit_no_change" "commit_err_keeps_session" "wrong_inst_no_effect" "ev_seq_exact" "aid_idempotent"))
+          (cons "live_witness_lost_publish" (list "lost_publish_repaired"))
+          (cons "live_witness_lane" (list "revoke_window_separate" "lane_ack_recovers")))
+        (w8-ns-map m2
+          (list
+            (cons "auth_witness_consume" (list "store_inv_preserved" "pinned_delete_once"))
+            (cons "auth_witness_aba" (list "no_aba_after_rebegin" "sweep_pinned"))
+            (cons "auth_witness_foreign" (list "begin_never_overwrites_foreign"))
+            (cons "auth_witness_finish" (list "consume_binds_session" "expired_rejected"))
+            (cons "auth_witness_pending" (list "pending_survives_wrong_code"))
+            (cons "auth_witness_oidc" (list "oidc_bad_callback_no_consume" "oidc_expired_no_exchange" "oidc_binds_before_exchange" "oidc_intent_bound" "oidc_link_pinned_at_commit"))
+            (cons "auth_witness_totp" (list "totp_step_strictly_increases" "totp_no_replay" "totp_gen_stable" "recovery_dead_without_factor"))
+            (cons "auth_witness_mfa_trace" (list "charge_before_eval" "evals_bounded_by_gcra"))
+            (cons "auth_witness_locked" (list "locked_not_evaluated"))
+            (cons "auth_witness_retry" (list "totp_retry_fenced" "recovery_retry_fenced" "refund_first_try_only" "retry_keeps_charge"))
+            (cons "auth_witness_recovery" (list "recovery_single_use" "recovery_at_most_ten"))
+            (cons "auth_witness_assert" (list "assertion_binds_rp_origin" "counter_anti_clone" "counter_regression_flagged" "registration_binds_raw_id"))
+            (cons "auth_witness_complete" (list "second_factor_independent" "regressed_needs_other_class" "completion_pins_verified_epoch" "one_rotation_per_request" "anon_oidc_no_early_uid" "same_credential_never_completes" "login_completion_rotates"))
+            (cons "auth_witness_table" (list "a1_excludes_regressed" "table_two_needs_pair" "signup_require_mfa" "paths_use_table" "stepup_never_oidc"))
+            (cons "auth_witness_rotation" (list "rotation_requires_unrevoked" "rotation_after_revoke_401" "rotation_single_winner"))
+            (cons "auth_witness_commit" (list "commit_pins_authority" "writer_rejects_expired" "revoke_atomic" "sid_fence" "chal_count_exact"))
+            (cons "auth_witness_stepup" (list "stepup_marker_bound" "password_stepup_is_level_one" "sensitive_needs_assurance_two"))
+            (cons "auth_witness_priv" (list "priv_change_epoch_and_cookie" "priv_change_dirty_fails_closed" "dirty_clear_generation_specific" "dirty_repaired_by_maintenance" "cursor_fair" "priv_change_keeps_writer_role" "default_role_only_if_absent" "set_role_atomic" "set_role_pinned" "set_role_refused_if_revoked" "set_role_obligation_durable")))
+          (w8-ns-map m3
+            (list
+              (cons "admin_witness_gate" (list "gate_fail_closed" "error_mapping_exact"))
+              (cons "admin_witness_write" (list "write_pins_version_and_tenant" "mutations_seq_pk_only" "seq_pk_never_reused" "stale_version_412" "asserts_first" "expired_marker_403"))
+              (cons "admin_witness_statuses" (list "operator_revoked_403" "out_of_scope_404_first" "missing_if_match_428" "if_star_rejected" "stale_if_match_412"))
+              (cons "admin_witness_audit" (list "audit_append_only" "committed_iff_audited"))
+              (cons "admin_witness_noninterference" (list "project_excludes_secrets" "response_noninterference" "validation_edit_only" "edit_touches_only_edit_cols"))
+              (cons "admin_witness_fields" (list "foreign_fields_rejected" "framework_fields_exempt"))
+              (cons "admin_witness_noop" (list "noop_edit_commits_nothing"))
+              (cons "admin_witness_reads" (list "audit_read_scoped" "tenant_list_reads_scope_only" "keyset_complete")))
+            (w8-ns-map m4
+              (list
+                (cons "client_witness_dial" (list "every_dial_validated" "every_dial_admitted" "attempts_bounded" "redirects_bounded"))
+                (cons "client_witness_redirect" (list "cross_origin_invariant" "dropped_body_drops_body_headers" "no_https_to_http"))
+                (cons "client_witness_retry" (list "retry_only_idempotent" "wire_sends_bounded"))
+                (cons "client_witness_too_large" (list "too_large_not_retried"))
+                (cons "client_witness_breaker" (list "breaker_inv_preserved" "stale_outcome_ignored" "probe_released_on_expiry" "open_rejects_until_cooldown"))
+                (cons "client_witness_gate" (list "stale_lease_ignored" "op_applied_once" "scope_cap_holds" "reservation_held_until_dequeue" "wedged_permits_kept" "reserve_timeout_cancels" "cancel_unknown_tombstoned" "tombstone_refuses_reserve" "reserve_handoff" "caller_hands_off" "cancel_acked" "worker_waits_free_ack" "free_dup_reacked" "wedged_free_retires" "retire_replayed" "wedged_counted_until_exit"))
+                (cons "client_witness_redirect_refused" (list "unsafe_cross_origin_refused" "tls_failure_not_retried")))
+              (w8-ns-map m5
+                (list
+                  (cons "brotli_witness_ok" (list "output_cap" "work_bounded" "fuel_sufficient" "decode_matches_relation" "distance_ring_stream_wide"))
+                  (cons "brotli_witness_faults" (list "limits_first" "window_checked_first" "first_fault_wins" "output_overflow_detected"))
+                  (cons "brotli_witness_valid_through" (list "trailing_rejected"))
+                  (cons "brotli_witness_stream" (list "stream_requires_public_and_floor"))
+                  (cons "brotli_witness_sidecar" (list "sidecar_admission_sound" "sidecar_served_matches_identity" "variant_keeps_policy_headers"))
+                  (cons "brotli_witness_digest" (list "chained_digest_chunking" "generation_complete" "sidecar_size_bound"))
+                  (cons "brotli_witness_chunks" (list "chunk_protocol_valid"))
+                  (cons "brotli_witness_finish" (list "step_progress" "aux_bounded" "aux_checked_before_alloc" "empty_push_noop" "oversize_push_refused" "finish_once")))
+                nil)))))))
+
+  ;; Collect unique keys and values from an association list into one required-theorem list.
+  (def- collect-w8-req (pairs seen acc)
+    (if (null pairs)
+      (reverse acc)
+      (let* ((h (car (car pairs)))
+             (w (cdr (car pairs)))
+             (s1 (if (has seen h) seen (put seen h t)))
+             (a1 (if (has seen h) acc (cons h acc)))
+             (s2 (if (has s1 w) s1 (put s1 w t)))
+             (a2 (if (has s1 w) a1 (cons w a1))))
+        (collect-w8-req (cdr pairs) s2 a2))))
+
+  ;; All 250 required Wave 8 public theorem names (193 headlines + 57 joint witnesses).
+  (def wave8-required-theorems ()
+    (collect-w8-req (wave8-witness-map) (map) nil))
+
+  ;; Return t iff raw bytes contain the Wave 8 canonical marker line anywhere.
+  (def has-wave8-marker-p ((raw str)) -> bool
+    (let ((lines (s/split-lines (w8v/normalize-lf raw))))
+      (not (null (member (w8v/FILE-MARKER) lines)))))
+
+  ;; Compute the SHA-256 hex digest of the normalized non-generated prefix of AlienWebWave8Safety.lean.
+  (def prefix-sha256-w8 ((raw str))
+    (let ((ex (w8v/extract-w8-region raw)))
+      (if (not (eq (car ex) 'ok)) ex (cons 'ok (crypto/sha256-hex (at (cdr ex) 0))))))
+
+  ;; Parse `AlienWebWave8Safety.pins`, returning ('ok . #(lean-ver prefix-sha)) or ('err . msg).
+  (def- parse-w8-pins ((pins-text str))
+    (let ((pr (try-parse-lisp pins-text)))
+      (if (not (eq (at pr 0) 'ok))
+        (cons 'err (cat "failed to parse AlienWebWave8Safety.pins: " (at pr 1)))
+        (let ((forms (at pr 1)))
+          (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'w8-pin)))
+            (cons 'err "AlienWebWave8Safety.pins must contain a single (w8-pin ...) form")
+            (let* ((fields (cdr (car forms)))
+                   (lver (pin-field fields 'lean-version))
+                   (psha (pin-field fields 'prefix-sha256)))
+              (cond
+                ((or (null lver) (fx= (len lver) 0)) (cons 'err "AlienWebWave8Safety.pins missing lean-version"))
+                ((or (null psha) (not (fx= (len psha) 64))) (cons 'err "AlienWebWave8Safety.pins missing 64-hex prefix-sha256"))
+                (t (cons 'ok (vec lver psha))))))))))
+
+  ;; Build a membership set map from a list of strings.
+  (def- str-set (xs acc)
+    (if (null xs) acc (str-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Return the first string in xs absent from set, or nil.
+  (def- first-missing (xs set)
+    (cond
+      ((null xs) nil)
+      ((not (has set (car xs))) (car xs))
+      (t (first-missing (cdr xs) set))))
+
+  ;; Build a lookup map from `(headline . witness)` pairs.
+  (def- pair-map (pairs acc)
+    (if (null pairs) acc (pair-map (cdr pairs) (put acc (car (car pairs)) (cdr (car pairs))))))
+
+  ;; Check every headline in canonical-pairs has an entry in wmap-m and its mapped witness is in pub-set.
+  (def- check-w8-witness-map (canonical-pairs wmap-m pub-set)
+    (if (null canonical-pairs)
+      (cons 'ok nil)
+      (let* ((hl (car (car canonical-pairs))))
+        (if (not (has wmap-m hl))
+          (cons 'err (cat "no witness-map entry for " hl))
+          (let ((wit (get wmap-m hl)))
+            (if (not (has pub-set wit))
+              (cons 'err (cat "witness missing: " wit))
+              (check-w8-witness-map (cdr canonical-pairs) wmap-m pub-set)))))))
+
+  ;; Run the 9-step Wave 8 integrity check (§8.1) in fixed order with explicit witness map wmap:
+  ;; (1) marker line, (2) pins & lean-version, (3) Init-only imports, (4) sorry/admit/axiom/#eval,
+  ;; (5) explicit #print axioms per public theorem (rejecting zero), (6) witness map,
+  ;; (7) prefix SHA-256, (8) generated-region markers, (9) exact vector equality.
+  (def verify-wave8-all-map ((raw str) (pins-text str) (vecs-text str) (lean-ver-line str) (wmap (list (pair str str))))
+    (let* ((norm (w8v/normalize-lf raw))
+           (lines (s/split-lines norm))
+           (first-ln (if (null lines) "" (car lines))))
+      (if (not (equal first-ln (w8v/FILE-MARKER)))
+        (cons 'err (cat "missing Wave 8 marker line '" (w8v/FILE-MARKER) "' on line 1"))
+        (let ((pr (parse-w8-pins pins-text)))
+          (if (not (eq (car pr) 'ok))
+            pr
+            (let* ((want-ver (at (cdr pr) 0))
+                   (want-sha (at (cdr pr) 1)))
+              (if (not (string-eq-at lean-ver-line 0 (cat "Lean (version " want-ver ",")))
+                (cons 'err (cat "Lean toolchain mismatch: expected lean-version " want-ver ", got '" lean-ver-line "'"))
+                (let* ((sc (w8v/scan-w8-structure norm))
+                       (imps (at sc 0))
+                       (bads (at sc 1))
+                       (pubs (at sc 2))
+                       (auds (at sc 3))
+                       (aud-set (str-set auds (map)))
+                       (pub-set (str-set pubs (map)))
+                       (miss-aud (first-missing pubs aud-set)))
+                  (cond
+                    ((not (null imps)) (cons 'err (cat "forbidden import '" (car imps) "' (Wave 8 must be Init-only)")))
+                    ((not (null bads)) (cons 'err (cat "forbidden token '" (car bads) "' in Wave 8 proof file")))
+                    ((null auds) (cons 'err "no explicit axiom audits (Wave 8 forbids synthetic fallback)"))
+                    ((not (null miss-aud)) (cons 'err (cat "missing explicit '#print axioms' for " miss-aud)))
+                    (t
+                     (let ((wm (check-w8-witness-map (wave8-witness-map) (pair-map wmap (map)) pub-set)))
+                       (if (not (eq (car wm) 'ok))
+                         wm
+                         (let ((ex (w8v/extract-w8-region raw)))
+                           (if (not (eq (car ex) 'ok))
+                             ex
+                             (let ((got-sha (crypto/sha256-hex (at (cdr ex) 0))))
+                               (if (not (equal got-sha want-sha))
+                                 (cons 'err (cat "prefix-sha256 mismatch: expected " want-sha ", got " got-sha))
+                                 (w8v/check-w8-vectors-region raw vecs-text)))))))))))))))))
+
+  ;; Run the complete 9-step Wave 8 integrity check using the canonical `wave8-witness-map`.
+  (def verify-wave8-all ((raw str) (pins-text str) (vecs-text str) (lean-ver-line str))
+    (verify-wave8-all-map raw pins-text vecs-text lean-ver-line (wave8-witness-map))))

@@ -1,0 +1,141 @@
+;;; Regressions from the adversarial review of the original statistics and tree suite.
+(import result :as res)
+(import stats :as s)
+(import stats_num :as n)
+(import optim :as o)
+(import trees :as tml)
+
+;; Compares a Result to a finite reference with an absolute tolerance.
+(def- within ((r (res/Result f64 str)) (want f64) (tol f64)) -> bool
+  (match r ((res/Ok x) (f64< (n/abs (f64- x want)) tol)) ((res/Err _) nil)))
+
+;; Compares rare probabilities or enormous quantiles without losing the error in absolute units.
+(def- relative ((r (res/Result f64 str)) (want f64) (tol f64)) -> bool
+  (match r ((res/Ok x) (f64< (n/abs (f64- (f64/ x want) 1.0)) tol)) ((res/Err _) nil)))
+
+;; Builds symmetric samples with known variance and a controllable mean shift.
+(def- alternating ((v !f64-vec) (i i64) (mu f64)) -> f64-vec
+  (if (fx= i 500) v
+    (alternating (f64-vec-set v i (f64+ mu (if (fx= (fxand i 1) 0) 1.0 -1.0))) (fx+ i 1) mu)))
+
+;; Checks a tail probability without treating an Err, zero, or NaN as a successful p-value.
+(def- pvalue ((r (res/Result s/Test str)) (want f64)) -> bool
+  (match r ((res/Ok x) (relative (res/Ok (s/test-pvalue x)) want 2e-10)) ((res/Err _) nil)))
+
+;; Checks positive, monotonic Student tails, rare quantiles, and t-test p-values far from the center.
+(def review-student-tail () -> bool
+  (let* (((a !f64-vec) (n/fresh-f64 500)) ((b !f64-vec) (n/fresh-f64 500))
+         (x (alternating a 0 0.0)) (y (alternating b 0 0.65)))
+    (and (relative (s/student-t-cdf -20.0 500.0) 4.0560015180938833e-66 2e-11)
+         (relative (s/student-t-cdf -30.0 500.0) 3.6071444442140714e-114 2e-11)
+         (relative (s/student-t-cdf -9.0 100.0) 7.680385257375236e-15 2e-11)
+         (within (s/student-t-ppf 1e-15 1000.0) -8.070281832298525 1e-10)
+         (within (s/student-t-ppf 1e-100 1000.0) -23.930617087826437 1e-10)
+         (within (s/student-t-ppf 1e-300 1000.0) -54.291388553051746 1e-10)
+         (pvalue (s/welch-t-test x y) 1.405563508181018e-23)
+         (pvalue (s/student-t-test x y) 1.405563508181018e-23))))
+
+;; Distinguishes very large finite Cauchy quantiles from an actually unrepresentable Student quantile.
+(def review-student-overflow () -> bool
+  (and (relative (s/student-t-ppf 1e-200 1.0) -3.183098861837907e199 2e-12)
+       (relative (s/student-t-ppf 1e-300 1.0) -3.183098861837907e299 2e-12)
+       (relative (s/student-t-cdf -1e154 0.5) 3.207009754142228e-78 2e-12)
+       (res/err-p (s/student-t-ppf 1e-200 0.5))))
+
+;; Pins a case where dot cancellation used to prune the true closest centroid at large offsets.
+(def review-kmeans-distance () -> bool
+  (let ((x (f64-vec-from-list (list 10000001.514999982 9999998.49257498)))
+        (q (f64-vec-from-list (list 9999999.999999981))))
+    (match (tml/kmeans-fit x 2 1 2 1 1 nil)
+      ((res/Err _) nil)
+      ((res/Ok m) (match (tml/kmeans-predict m q 1 nil)
+        ((res/Ok y) (fx= (i32-vec-ref y 0) 1)) ((res/Err _) nil))))))
+
+;; Checks the published primal point and objective in the original coordinate system.
+(def- certified ((fit o/LPSolution) (eps f64) (a f64) (b f64) (rhs f64) (c f64)) -> bool
+  (let* ((v (o/lpsolution-x fit)) (x (f64-vec-ref v 0)) (y (f64-vec-ref v 1)) (z (f64-vec-ref v 2))
+         (sx (f64* a x)) (r2 (f64+ (f64- 0.0 sx) (f64* b y))) (val (f64+ (f64* c y) z)))
+    (and (not (or (f64< x 0.0) (f64< y 0.0) (f64< z 0.0)))
+         (not (f64> (f64- sx 1.0) eps)) (not (f64> (f64- r2 rhs) eps))
+         (not (f64> (f64- (f64+ y z) 1.0) eps))
+         (f64< (n/abs (f64- (o/lpsolution-value fit) val)) 1e-13))))
+
+;; Checks a phase-I residual accepted within eps, and a feasible basis with a nearly zero pivot.
+(def review-lp-phase1 () -> bool
+  (let* ((c (f64-vec-from-list (list 0.0 100.0 1.0)))
+         (a (f64-vec-from-list (list 1.0 0.0 0.0 -1.0 2e-9 0.0 0.0 1.0 1.0)))
+         (b (f64-vec-from-list (list 1.0 -1.0000000005 1.0)))
+         (a2 (f64-vec-from-list (list 49.0 0.0 0.0 -49.0 2e-15 0.0 0.0 1.0 1.0)))
+         (b2 (f64-vec-from-list (list 1.0 -1.0 1.0))))
+    (and (match (o/lp-simplex a b c 1e-9 100)
+           ((res/Ok f) (certified f 1e-9 1.0 2e-9 -1.0000000005 100.0))
+           ((res/Err _) t))
+         (match (o/lp-simplex a2 b2 c 1e-15 100)
+           ((res/Ok f) (and (certified f 1e-15 49.0 2e-15 -1.0 100.0)
+                           (f64< (n/abs (f64- (o/lpsolution-value f) 1.0)) 1e-13)))
+           ((res/Err _) nil)))))
+
+;; Pins beta normalization with imbalanced arguments and the large-df normal limit.
+(def review-beta-large () -> bool
+  (and (within (s/beta-inc 0.5 5e7 1e-8) 0.6826894921370862 1e-12)
+       (within (s/student-t-cdf -1.0 1e8) 0.1586552551413106 1e-12)
+       (within (s/student-t-cdf -1.0 1e12) 0.15865525393157806 1e-12)
+       (within (s/student-t-cdf -1.0 1e16) 0.15865525393145707 1e-12)))
+
+;; Tests the saddle-point region beyond the power-series work budget, in both tails.
+(def review-gamma-large () -> bool
+  (and (within (s/gamma-inc 1e7 1e7) 0.5000420522087237 1e-12)
+       (within (s/poisson-cdf 10000000 1e7) 0.500084104416326 1e-12)
+       (within (s/chi2-cdf 1e8 1e8) 0.5000188063194537 1e-12)
+       (within (s/gamma-ppf 0.5 1e7 1.0) 9999999.666666668 4e-9)
+       ;; A 55-digit Decimal series inversion pins this far-tail quantile. The SciPy
+       ;; inverse in the review is inconsistent with the defining tail here.
+       (within (s/chi2-ppf 1e-6 1e7) 9978756.435091653 1e-7)
+       (relative (s/chi2-cdf 9978756.435091653 1e7) 1e-6 2e-10)))
+
+;; T-tests only need second moments, even when fourth moments of finite data overflow.
+(def review-t-scale () -> bool
+  (let ((x (f64-vec-from-list (list 1e80 2e80 3e80 4e80)))
+        (y (f64-vec-from-list (list 1.5e80 2.5e80 3.5e80 4.5e80)))
+        (z (f64-vec-from-list (list 1e80 1e80 2e80 2e80))))
+    (and (pvalue (s/welch-t-test x y) 0.6036450565101362)
+         (pvalue (s/student-t-test x y) 0.6036450565101362)
+         (pvalue (s/paired-t-test x z) 0.09172111331157186))))
+
+;; A tiny or zero radius must not admit nonzero points just because their distance squares round to zero.
+(def review-radius-underflow () -> bool
+  (let ((x (f64-vec-from-list (list 2e-165 1e-165 0.0 1.2e-165))) (q (f64-vec-from-list (list 0.0))))
+    (match (tml/kdtree-build x 4 1)
+      ((res/Err _) nil)
+      ((res/Ok kd) (and
+        (match (tml/kdtree-radius kd q 1e-165)
+          ((res/Ok v) (fx= (i32-vec-len (tml/neighbors-indices v)) 2)) ((res/Err _) nil))
+        (match (tml/kdtree-radius kd q 0.0)
+          ((res/Ok v) (and (fx= (i32-vec-len (tml/neighbors-indices v)) 1)
+                           (fx= (i32-vec-ref (tml/neighbors-indices v) 0) 2))) ((res/Err _) nil)))))))
+
+;; Rejects excessive requested Lloyd work before using it as a loop budget.
+(def review-kmeans-budget () -> bool
+  (res/err-p (tml/kmeans-fit (f64-vec-from-list (list 0.0)) 1 1 1 10001 1 nil)))
+
+;; Reports one completed update, rather than the full budget, once the labels stabilize.
+(def review-kmeans-early () -> bool
+  (let ((x (f64-vec-from-list (list 3.0 3.0 3.0 3.0))))
+    (match (tml/kmeans-fit x 4 1 1 10000 1 nil)
+      ((res/Ok m) (and (fx= (tml/kmeans-iterations m) 1)
+                      (f64= (f64-vec-ref (tml/kmeans-centers m) 0) 3.0)))
+      ((res/Err _) nil))))
+
+;; Runs each independently reproducible numerical regression within the package matrix.
+(def main () -> str
+  (cond ((not (review-student-tail)) (error "Student-t small tail cancellation"))
+    ((not (review-student-overflow)) (error "Student-t extreme quantile overflow"))
+    ((not (review-kmeans-distance)) (error "k-means cancellation and Elkan pruning"))
+    ((not (review-lp-phase1)) (error "phase-I primal certificate"))
+    ((not (review-beta-large)) (error "large-beta normalization"))
+    ((not (review-gamma-large)) (error "large-gamma transition"))
+    ((not (review-t-scale)) (error "unneeded higher moments in t-test"))
+    ((not (review-radius-underflow)) (error "KD radius underflow"))
+    ((not (review-kmeans-budget)) (error "k-means iteration budget"))
+    ((not (review-kmeans-early)) (error "k-means stable-label early exit"))
+    (t "ALL_TESTS_PASSED")))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module traits: an `:only` import names the module members it binds unqualified, a trait and its
+;; methods included, while every exported member stays reachable by its qualified name.
+(module m
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import m :only (Ord cmp))
+(struct Box (w i64))
+(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))
+(def main () -> (list i64) (list (cmp 9 4) (m/cmp 1 3) (cmp (make-box 7) (make-box 2))))

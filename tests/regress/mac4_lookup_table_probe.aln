@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a module table probed with a quoted key keeps plain keys at macro time
+(module mm (export m f1)
+  (def f1 (x) (+ x 10))
+  (def tbl () (list (cons 'f1 1) (cons 'g 2)))
+  (defmacro m () (let ((v (cdr (assoc 'f1 (tbl))))) `(list ,v (quote ,(car (car (tbl))))))))
+(import mm :as q)
+(def main () (q/m))

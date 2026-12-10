@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A macro-time helper redefining fx+ (to return 0) cannot corrupt the privacy table lookups.
+;; The walker and the generated dispatchers of the macro sandbox share its namespace with the program's macro-time
+;; helpers, so their builtin calls must not reach the helper: the foreign macro's output still fails the privacy check.
+(def fx+ (a b) 0)
+
+(module r68att
+  (export grab)
+  (defmacro grab ()
+    (let ((_ (fx+ 1 2)))
+      (list (sym (cat "r68vic/" "secret"))))))
+
+(module r68vic
+  (export run)
+  (import r68att :as att)
+  (def- secret () 1337)
+  (def run () (att/grab)))
+
+(import r68vic :as v)
+(def main () (v/run))

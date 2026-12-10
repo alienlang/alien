@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; T20 vec-set purity: updates storing values that owe nothing, or obligated values into precise slots, still work.
+;; A function owing an effect obligation (its callers must pass a pure callback).
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; A plain function owing nothing.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; A precisely typed vector of obligated functions.
+(def mkv () -> (vec (fn ((fn (i64) i64 !pure)) i64)) (vec pure-g))
+
+;; A precisely typed map of obligated functions.
+(def mkm () -> (map i64 (fn ((fn (i64) i64 !pure)) i64)) (make-map))
+
+;; A bare map.
+(def bare-m () -> map (make-map))
+
+;; Dynamic-index update of a tuple with a value owing nothing.
+(def tup ((p (tuple i64 str)) (i i64)) -> i64 (len (vec-set p i 7)))
+
+;; Each update kind, read back.
+(def main () -> (list i64)
+  (list (funcall (at (vec-set (vec 1 "a") 0 inc) 0) 41)
+    (funcall (at (put (vec 1 "a") 1 inc) 1) 1)
+    (funcall (at (vec-set (mkv) 0 pure-g) 0) inc)
+    (funcall (get (put (mkm) 1 pure-g) 1) inc)
+    (len (vec-set (vec 1 "a") 0 pure-g))
+    (get (put (bare-m) 1 5) 1)
+    (get (map-put (put (map 2 "a" "b" 3) 1 9) 4 4) 1)
+    (map-len (map-merge (bare-m) (put (make-map) 1 2)))
+    (tup (vec 1 "a") 1)))

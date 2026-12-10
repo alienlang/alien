@@ -1,0 +1,954 @@
+;;; ============================================================================
+;;; Wave-T12 surface grammar: singleton symbol literal types (#4), polymorphic
+;;; length-indexed vectors (#5) and refinement type aliases / field invariants (#6).
+;;; ============================================================================
+;;; All three features are modelled as a FRONTEND DESUGARING into the existing,
+;;; already-verified `requires` / `ensures` contract pipeline (see
+;;; `xa_lean_t12_pass.aln`).  This shard holds only the pure grammar recognizers,
+;;; the `(symset ...)` internal kind and the small substitution helpers they need,
+;;; so the pass and the kind resolver in `xa_lean_values.aln` share one reading of
+;;; the surface syntax.  Every recognizer returns nil for anything it does not
+;;; fully model, so an unmodelled type expression reaches the existing fail-closed
+;;; paths instead of being silently accepted.
+
+;; Byte-wise `<` on two strings, used to canonicalize symbol-union member lists so
+;; two spellings of one closed union produce the identical internal kind.
+(def- xal-t12-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx> nb na))
+    ((fx>= i nb) nil)
+    (t
+     (let ((ca (byte a i))
+           (cb (byte b i)))
+       (cond
+         ((fx< ca cb) t)
+         ((fx> ca cb) nil)
+         (t (xal-t12-str-lt-loop a b (fx+ i 1) na nb)))))))
+
+;; Total order on member names; `xal-t12-sort-strs` relies on it for a canonical kind.
+(def- xal-t12-str-lt-p ((a str) (b str)) -> bool
+  (xal-t12-str-lt-loop a b 0 (len a) (len b)))
+
+;; Inserts one name into an already sorted list, keeping the ascending order.
+(def- xal-t12-insert-str ((x str) (xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (xal-rev-append acc (list x)))
+    ((xal-t12-str-lt-p x (car xs)) (xal-rev-append acc (cons x xs)))
+    (t (xal-t12-insert-str x (cdr xs) (cons (car xs) acc)))))
+
+;; Insertion-sorts member names; unions are tiny, so the quadratic cost is irrelevant.
+(def- xal-t12-sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (xal-t12-sort-strs (cdr xs) (xal-t12-insert-str (car xs) acc nil))))
+
+;; Reports the first name repeated in a sorted list, so a duplicate union arm is rejected
+;; instead of being silently de-duplicated.
+(def- xal-t12-sorted-dup ((xs (list str))) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) nil)
+    ((equal (car xs) (cadr xs)) (car xs))
+    (t (xal-t12-sorted-dup (cdr xs)))))
+
+;; A singleton symbol literal names a REAL symbol: `'nil`, `'t` and an empty name are not types.
+(def- xal-t12-sym-ok-p ((s any)) -> bool
+  (and (symbolp s) (not (null s)) (not (eq s t)) (fx> (len (str s)) 0)))
+
+;; Recognizes the reader form of `'x`, whatever the quoted datum turns out to be.
+(def- xal-t12-quote-form-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty)
+       (fx= (xal-proper-list-len ty) 2)
+       (eq (car ty) 'quote)))
+
+;; Interned name of a valid singleton symbol literal type, or nil when the quoted datum is
+;; not a real symbol (`'nil`, `'t`, `'(a b)`, `'"s"`, `'3` all yield nil).
+(def xal-t12-symlit-name ((ty any)) -> (? str)
+  (if (and (xal-t12-quote-form-p ty) (xal-t12-sym-ok-p (cadr ty)))
+    (str (cadr ty))
+    nil))
+
+;; Collects member names of a union whose arms are ALL singleton symbol literals;
+;; nil as soon as one arm is an ordinary type, which marks the union as mixed, not closed.
+(def- xal-t12-union-names ((xs any) (acc (list str))) -> (? (list str))
+  (cond
+    ((null xs) (reverse acc))
+    ((not (pairp xs)) nil)
+    (t
+     (let ((nm (xal-t12-symlit-name (car xs))))
+       (if (null nm)
+         nil
+         (xal-t12-union-names (cdr xs) (cons nm acc)))))))
+
+;; Is this type expression an `(or ...)` head, under any accepted spelling?
+(def- xal-t12-or-head-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)) (not (null (car ty)))
+       (not (eq (car ty) t))
+       (equal (string-downcase (str (car ty))) "or")))
+
+;; Raw (unsorted, possibly duplicated) member names of a closed singleton symbol union,
+;; covering both the one-member spelling `'ok` and `(or 'get 'post)`.
+(def- xal-t12-raw-symset ((ty any)) -> (? (list str))
+  (let ((one (xal-t12-symlit-name ty)))
+    (cond
+      ((not (null one)) (list one))
+      ((xal-t12-or-head-p ty) (xal-t12-union-names (cdr ty) nil))
+      (t nil))))
+
+;; Drops repeated names from an already sorted list, so the canonical kind really is duplicate
+;; free (the duplicate-preserving sort is what `xal-t12-symtype-error` needs to REPORT them).
+(def- xal-t12-dedup-sorted ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp acc) (equal (car xs) (car acc))) (xal-t12-dedup-sorted (cdr xs) acc))
+    (t (xal-t12-dedup-sorted (cdr xs) (cons (car xs) acc)))))
+
+;; Cross-tool parity caps from the shared SPEC: at most 512 arms in a closed symbol union and at
+;; most 64 predicates in a refinement, so no tool can be driven past another's limit.
+(def xal-t12-max-union-arms () -> i64 512)
+
+;; Predicate-count cap of one refinement, shared with `alien-verify` and `alien-opt`.
+(def xal-t12-max-preds () -> i64 64)
+
+;; Canonical internal kind `(symset "a" "b" ...)` of a closed singleton symbol union, with
+;; members sorted and de-duplicated; nil for every other type expression (a mixed union
+;; included, since only a closed union drives `case` exhaustiveness).
+(def xal-t12-symset-kind ((ty any)) -> any
+  (let ((raw (xal-t12-raw-symset ty)))
+    (if (null raw)
+      nil
+      (cons 'symset (xal-t12-dedup-sorted (xal-t12-sort-strs raw nil) nil)))))
+
+;; Does this internal kind descriptor carry a closed singleton symbol union?
+(def xal-t12-symset-kind-p ((k any)) -> bool
+  (and (pairp k) (xal-proper-list-p k) (eq (car k) 'symset) (pairp (cdr k))))
+
+;; Member name list of a `(symset ...)` kind.
+(def xal-t12-symset-members ((k any)) -> (list str)
+  (if (xal-t12-symset-kind-p k) (cdr k) nil))
+
+;; Is `x` one of the member names? Membership drives both `case` reachability and subkinding.
+(def xal-t12-member-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (xal-t12-member-p x (cdr xs)))))
+
+;; `(symset A)` flows into `(symset B)` exactly when A is a subset of B; plain `sym` never does.
+(def xal-t12-symset-subset-p ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((null a) t)
+    ((xal-t12-member-p (car a) b) (xal-t12-symset-subset-p (cdr a) b))
+    (t nil)))
+
+;; Keeps a typed call site that passes a symbol literal (or a branch over several) to a
+;; closed-symbol-union position on the typed lane instead of dropping the caller to the AVal
+;; model. Every receiving position of a closed union carries its membership as a kernel-checked
+;; obligation (a parameter as `_h_reqN`, a return or a constructor field as a `_spec` conjunct),
+;; so a member argument is discharged and a non-member such as `'delete` is REFUTED by the Lean
+;; kernel rather than silently skipped. Membership is deliberately not pre-filtered here: the
+;; kernel, not this classifier, is what decides it.
+(def xal-t12-symset-flow-ok-p ((actual any) (expected any)) -> bool
+  (and (xal-t12-symset-kind-p actual) (xal-t12-symset-kind-p expected)))
+
+;; Least upper bound of two closed-symbol-union kinds at a control-flow merge, so
+;; `(if c 'get 'post)` is kinded `(symset "get" "post")` rather than failing to join two
+;; one-member kinds; members stay sorted and de-duplicated to keep kinds comparable with `equal`.
+(def xal-t12-symset-join ((a any) (b any)) -> any
+  (if (not (and (xal-t12-symset-kind-p a) (xal-t12-symset-kind-p b)))
+    nil
+    (cons 'symset
+      (xal-t12-dedup-sorted
+        (xal-t12-sort-strs (xal-append-fast (xal-t12-symset-members a) (xal-t12-symset-members b)) nil)
+        nil))))
+
+;; Rejects the malformed singleton-symbol spellings with a precise message; nil when the type
+;; expression is either a well-formed closed union or simply not a symbol-literal type at all.
+(def xal-t12-symtype-error ((ty any)) -> (? str)
+  (cond
+    ((and (xal-t12-quote-form-p ty) (null (xal-t12-symlit-name ty)))
+     (cat "Type error: singleton symbol literal type must quote a real symbol, not "
+          (format-sexp (cadr ty))))
+    ((and (xal-t12-or-head-p ty)
+          (fx> (xal-proper-list-len (cdr ty)) (xal-t12-max-union-arms)))
+     (cat "Type error: singleton symbol union exceeds the " (str (xal-t12-max-union-arms))
+          " arm cap"))
+    ((not (xal-t12-or-head-p ty)) nil)
+    ((and (xal-t12-union-has-nested-or-p (cdr ty)) (xal-t12-mentions-symlit-p ty))
+     (cat "Type error: nested union " (format-sexp ty)
+          " may not carry singleton symbol literals; write one flat (or ...)"))
+    ((not (null (xal-t12-union-dup-error ty))) (xal-t12-union-dup-error ty))
+    (t
+     (let ((raw (xal-t12-raw-symset ty)))
+       (cond
+         ((null raw) nil)
+         ((fx= (xal-proper-list-len raw) 1)
+          (cat "Type error: one-arm singleton symbol union " (format-sexp ty)
+               " is not a union; write " (format-sexp (car (cdr ty)))))
+         (t
+          (let ((dup (xal-t12-sorted-dup (xal-t12-sort-strs raw nil))))
+            (if (null dup)
+              nil
+              (cat "Type error: duplicate member '" dup " in singleton symbol union "
+                   (format-sexp ty))))))))))
+
+;; Message naming a symbol-literal arm repeated in a union, whether or not the union is closed.
+(def- xal-t12-union-dup-error ((ty any)) -> (? str)
+  (let ((dup (xal-t12-sorted-dup (xal-t12-sort-strs (xal-t12-union-symlits (cdr ty) nil) nil))))
+    (if (null dup)
+      nil
+      (cat "Type error: duplicate member '" dup " in singleton symbol union " (format-sexp ty)))))
+
+;; Member names of the singleton symbol arms of a union, ordinary type arms skipped.  A duplicate
+;; among them is rejected whether or not the union is closed.
+(def- xal-t12-union-symlits ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs))
+    (reverse acc)
+    (let ((nm (xal-t12-symlit-name (car xs))))
+      (xal-t12-union-symlits (cdr xs) (if (null nm) acc (cons nm acc))))))
+
+;; Is one of this union's arms itself an `(or ...)`?  A nested union carrying symbol literals is
+;; rejected rather than flattened, so both tools read one flat member list.
+(def- xal-t12-union-has-nested-or-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-or-head-p (car xs)) t)
+    (t (xal-t12-union-has-nested-or-p (cdr xs)))))
+
+;; Does a type expression mention a singleton symbol literal anywhere?
+(def- xal-t12-mentions-symlit-p ((ty any)) -> bool
+  (cond
+    ((not (null (xal-t12-symlit-name ty))) t)
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    (t (xal-t12-mentions-symlit-list (cdr ty)))))
+
+;; Scans a type-argument list for a singleton symbol literal.
+(def- xal-t12-mentions-symlit-list ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-mentions-symlit-p (car xs)) t)
+    (t (xal-t12-mentions-symlit-list (cdr xs)))))
+
+;; Does any nested position of a type expression hold a quoted symbol? A singleton symbol type
+;; is only valid in parameter, return, field and alias-target position, so a nested one is rejected.
+(def xal-t12-nested-symlit-p ((ty any) (top-p bool)) -> bool
+  (cond
+    ((xal-t12-quote-form-p ty) (not top-p))
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    ;; Every arm of a TOP-LEVEL union sits in the same discharge-able position as the union, so a
+    ;; mixed `(or 'ok str)` is as legal written through an alias as it is written inline.
+    ((and top-p (xal-t12-or-head-p ty)) (xal-t12-nested-symlit-top-list (cdr ty)))
+    (t (xal-t12-nested-symlit-list (cdr ty)))))
+
+;; Applies the nested-position test to union arms, which inherit the union's own position.
+(def xal-t12-nested-symlit-top-list ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-nested-symlit-p (car xs) t) t)
+    (t (xal-t12-nested-symlit-top-list (cdr xs)))))
+
+;; Scans a type-argument list for a quoted symbol in a position nothing can discharge.
+(def xal-t12-nested-symlit-list ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-nested-symlit-p (car xs) nil) t)
+    (t (xal-t12-nested-symlit-list (cdr xs)))))
+
+;;; ============================================================================
+;;; Feature #6: refinement type expressions `(<Base> <binder> <pred> ...)`
+;;; ============================================================================
+
+;; A binder must be a real symbol that is not a builtin type name.  It deliberately does NOT have
+;; to differ from a declared type name: Alien folds symbol case, so `(type P (i64 p ...))` reads as
+;; `(type p (i64 p ...))`, and there the binder SHADOWS the alias inside the predicate.  The base is
+;; constrained separately by `xal-t12-atomic-base-p`, so nothing is confused by allowing this.
+(def- xal-t12-binder-ok-p ((b any) (tmap any)) -> bool
+  (and (symbolp b) (not (null b)) (not (eq b t)) (not (eq b '_))
+       (fx> (len (str b)) 0)
+       (not (xal-known-type-sym-p b))
+       (or t (null tmap))))
+
+;; Binder hygiene: a refinement binder may not shadow a declared type, struct, ADT or variant name,
+;; nor a builtin operation.  The alias's OWN name is the one exemption, because Alien folds symbol
+;; case and module flattening qualifies a binder and its alias to the same symbol, so
+;; `(type P (i64 p (>= p 1)))` is a legitimate shadow of the alias inside its own predicate.
+(def xal-t12-binder-hygiene-error ((b any) (blocked (map any bool)) (self any)) -> (? str)
+  (cond
+    ((and (not (null self)) (eq b self)) nil)
+    ((has blocked b)
+     (cat "Type error: refinement binder " (str b)
+          " shadows a declared type, struct, ADT or variant name"))
+    ((or (xal-pure-builtin-p b) (xal-impure-op-p b))
+     (cat "Type error: refinement binder " (str b) " shadows the builtin operation " (str b)))
+    (t nil)))
+
+;; Reports a refinement that declares more predicates than the shared cross-tool cap allows.
+(def xal-t12-pred-cap-error ((ty any)) -> (? str)
+  (if (fx<= (xal-proper-list-len (cddr ty)) (xal-t12-max-preds))
+    nil
+    (cat "Type error: refinement " (format-sexp (car ty)) " exceeds the "
+         (str (xal-t12-max-preds)) " predicate cap")))
+
+;; The builtin scalar bases an INLINE refinement may refine.  An inline refinement may not chain on
+;; another refinement alias: `alien-verify` does not model that shape, so both tools require a named
+;; `(type ...)` chain instead and reject the inline spelling fail closed.
+(def xal-t12-builtin-base-p ((b any)) -> bool
+  (if (not (and (symbolp b) (not (null b)) (not (eq b t))))
+    nil
+    (let ((s (string-downcase (str b))))
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
+          (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+          (equal s "num") (equal s "number")))))
+
+;; A refinement base must name an ATOMIC type: a builtin scalar, or a declared 0-arity user type or
+;; refinement alias.  Container and length-indexed heads are excluded, so `(i64-vec N)` and
+;; `(map a (> a 1))` keep their ordinary readings instead of being parsed as refinements.
+(def- xal-t12-atomic-base-p ((b any) (tmap any)) -> bool
+  (if (not (and (symbolp b) (not (null b)) (not (eq b t))))
+    nil
+    (let ((s (string-downcase (str b))))
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
+          (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+          (equal s "num") (equal s "number")
+          (and (not (xal-known-type-sym-p b))
+               (not (null tmap)) (has tmap b) (xal-tmap-entry-is-zero-p (get tmap b)))))))
+
+;; Recognizes the GRAMMAR-LOCKed refinement shape: a proper list of length >= 3 whose head is a
+;; symbol naming a base type, whose second element is a fresh binder and whose remaining
+;; elements are all pairs (pure boolean contract expressions over the binder).
+(def xal-t12-refine-form-p ((ty any) (tmap any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty)
+       (fx>= (xal-proper-list-len ty) 3)
+       (xal-t12-atomic-base-p (car ty) tmap)
+       (xal-t12-binder-ok-p (cadr ty) tmap)
+       (xal-t12-all-pairs-p (cddr ty))))
+
+;; Every predicate of a refinement must be a compound form; a bare symbol or literal is not one.
+(def xal-t12-all-pairs-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((not (pairp (car xs))) nil)
+    (t (xal-t12-all-pairs-p (cdr xs)))))
+
+;; Flags the length-2 spelling `(i64 p)`, which carries no predicate and is therefore rejected
+;; rather than silently treated as an ordinary alias with a stray binder.
+(def xal-t12-refine-zero-pred-p ((ty any) (tmap any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty)
+       (fx= (xal-proper-list-len ty) 2)
+       (xal-t12-atomic-base-p (car ty) tmap)
+       (xal-t12-binder-ok-p (cadr ty) tmap)))
+
+;; Collects every symbol occurring anywhere in a form, used to build the parameter and
+;; lexically-bound name sets the pass compares against.
+(def xal-t12-syms-loop ((work (list any)) (acc (map any bool))) -> (map any bool)
+  (if (null work)
+    acc
+    (let ((e (car work))
+          (rem (cdr work)))
+      (cond
+        ((and (symbolp e) (not (null e)) (not (eq e t)))
+         (xal-t12-syms-loop rem (put acc e t)))
+        ((pairp e) (xal-t12-syms-loop (cons (car e) (cons (cdr e) rem)) acc))
+        (t (xal-t12-syms-loop rem acc))))))
+
+;; Is every value position of a refinement predicate the binder, a literal or a name a predicate `let` binds
+;; (Wave-T21 Section 5.5; such names are renamed fresh before substitution)? Any other name is REJECTED:
+;; substituting the subject for the binder would capture it and yield a vacuous hypothesis such as `x < x`.
+(def xal-t12-pred-closed-p ((e any) (binder any)) -> bool (xal-t21-pred-closed-p e binder))
+
+;; Applies the closed-predicate test across an argument or predicate list.
+(def xal-t12-pred-closed-list ((xs any) (binder any)) -> bool
+  (cond
+    ((not (pairp xs)) t)
+    ((xal-t12-pred-closed-p (car xs) binder) (xal-t12-pred-closed-list (cdr xs) binder))
+    (t nil)))
+
+;; Reports the refinement whose predicates are not closed over their own binder, naming the
+;; offending type so the author can see which predicate leaks a free name.
+(def xal-t12-refine-open-error ((ty any)) -> (? str)
+  (if (xal-t12-pred-closed-list (cddr ty) (cadr ty))
+    nil
+    (cat "Type error: refinement predicate in " (format-sexp ty) " mentions a name other than its "
+         "binder " (str (cadr ty)) "; a refinement predicate must be closed over its binder")))
+
+;; Rewrites every occurrence of the refinement binder to the concrete subject expression.
+;; Quoted data is rewritten too only when it is not a `quote` form, so `'p` keeps its meaning.
+(def xal-t12-subst ((e any) (from any) (to any)) -> any
+  (cond
+    ((eq e from) to)
+    ((xal-t12-quote-form-p e) e)
+    ((pairp e) (cons (xal-t12-subst (car e) from to) (xal-t12-subst (cdr e) from to)))
+    (t e)))
+
+;; Substitutes the binder across a whole predicate list.
+(def xal-t12-subst-list ((xs any) (from any) (to any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xal-t12-subst-list (cdr xs) from to (cons (xal-t12-subst (car xs) from to) acc))))
+
+;; Folds a predicate list into one contract expression: a single predicate stays as written and
+;; several become the implicit conjunction the grammar lock prescribes.
+(def xal-t12-conj ((preds any)) -> any
+  (cond
+    ((not (pairp preds)) nil)
+    ((null (cdr preds)) (car preds))
+    (t (cons 'and preds))))
+
+;;; ============================================================================
+;;; Feature #5: length-indexed vector families
+;;; ============================================================================
+
+;; The six Wave-T9B length-indexed families and nothing else: `(vec T N)` plus the five packed
+;; lanes.  Returns the canonical family name for a type head, or nil.
+(def xal-t12-vec-family ((hd any)) -> (? str)
+  (if (not (symbolp hd))
+    nil
+    (let ((s (xal-unbang-type-str hd)))
+      (cond
+        ((or (equal s "vec") (equal s "vector")) "vec")
+        ((equal s "i64-vec") "i64-vec")
+        ((equal s "i32-vec") "i32-vec")
+        ((equal s "u8-vec") "u8-vec")
+        ((equal s "f32-vec") "f32-vec")
+        ((equal s "f64-vec") "f64-vec")
+        (t nil)))))
+
+;; Length operator the verifier MODELS for a family; nil for the two float lanes, whose length
+;; is unmodelled and therefore contributes neither an assumption nor an obligation.
+(def xal-t12-family-lenop ((fam str)) -> (? sym)
+  (cond
+    ((equal fam "vec") 'vec-len)
+    ((equal fam "i64-vec") 'i64-vec-len)
+    ((equal fam "i32-vec") 'i32-vec-len)
+    ((equal fam "u8-vec") 'u8-vec-len)
+    (t nil)))
+
+;; Index position of the length slot for a family: `(vec T N)` carries it second, the packed
+;; lanes first.  Returns -1 when the arity does not match a length-indexed spelling.
+(def- xal-t12-len-slot ((fam str) (nargs i64)) -> i64
+  (cond
+    ((and (equal fam "vec") (fx= nargs 2)) 1)
+    ((and (not (equal fam "vec")) (fx= nargs 1)) 0)
+    (t -1)))
+
+;; Splits a top-level length-indexed vector type into `(family . length-expression)`, or nil when
+;; the type is not one of the six families applied with a length slot.
+(def xal-t12-vec-type-parts ((ty any)) -> any
+  (if (not (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))))
+    nil
+    (let* ((fam (xal-t12-vec-family (car ty)))
+           (args (cdr ty))
+           (n (xal-proper-list-len args)))
+      (if (null fam)
+        nil
+        (let ((slot (xal-t12-len-slot fam n)))
+          (if (fx< slot 0)
+            nil
+            (cons fam (nth slot args))))))))
+
+;; The element type of a `(vec T N)`, needed to reject `N` used as length AND element variable.
+(def xal-t12-vec-elem-type ((ty any)) -> any
+  (if (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))
+           (equal (xal-t12-vec-family (car ty)) "vec")
+           (fx= (xal-proper-list-len (cdr ty)) 2))
+    (car (cdr ty))
+    nil))
+
+;; Length variable carried at the top level of a type, when that symbol is bound by the enclosing
+;; generic header.  A literal length, an unbound symbol and a non-vector type all yield nil.
+(def xal-t12-type-lenvar ((ty any) (tparams any)) -> (? sym)
+  (let ((parts (xal-t12-vec-type-parts ty)))
+    (if (null parts)
+      nil
+      (let ((lv (cdr parts)))
+        (if (and (symbolp lv) (not (null lv)) (not (eq lv t))
+                 (not (null (member lv tparams))))
+          lv
+          nil)))))
+
+;; A length slot holding a symbol the enclosing header does NOT bind is a free length variable and
+;; must be rejected fail closed rather than read as an element type or ignored.
+(def xal-t12-free-lenvar ((ty any) (tparams any)) -> (? sym)
+  (let ((parts (xal-t12-vec-type-parts ty)))
+    (if (null parts)
+      nil
+      (let ((lv (cdr parts)))
+        (if (and (symbolp lv) (not (null lv)) (not (eq lv t)) (not (eq lv '_))
+                 (null (member lv tparams))
+                 (null (xal-vec-len-lit-p lv)))
+          lv
+          nil)))))
+
+;; Type arguments of a length-indexed type with its LENGTH slot removed, so a length variable can
+;; be looked for in every other position of the same type.
+(def- xal-t12-vec-nonlen-args ((ty any) (idx i64) (slot i64) (acc (list any))) -> (list any)
+  (if (not (pairp ty))
+    (reverse acc)
+    (xal-t12-vec-nonlen-args (cdr ty) (fx+ idx 1) slot
+      (if (fx= idx slot) acc (cons (car ty) acc)))))
+
+;; Does a type mention `lv` anywhere OTHER than in its own top-level length slot?  A header
+;; parameter is either a length variable or an element type variable, never both, so any such
+;; mention is a clash and is rejected fail closed.
+(def xal-t12-ty-nonlen-mentions-p ((ty any) (lv any)) -> bool
+  (cond
+    ((eq ty lv) t)
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    (t
+     (let ((parts (xal-t12-vec-type-parts ty)))
+       (if (null parts)
+         (xal-t12-ty-nonlen-list (cdr ty) lv)
+         (xal-t12-ty-nonlen-list
+           (xal-t12-vec-nonlen-args (cdr ty) 0 (xal-t12-len-slot-of ty) nil) lv))))))
+
+;; Scans a type-argument list for a non-length mention of a length variable.
+(def xal-t12-ty-nonlen-list ((xs any) (lv any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-ty-nonlen-mentions-p (car xs) lv) t)
+    (t (xal-t12-ty-nonlen-list (cdr xs) lv))))
+
+;; Argument index of the length slot of a length-indexed type (`-1` when it has none).
+(def xal-t12-len-slot-of ((ty any)) -> i64
+  (if (not (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))))
+    -1
+    (let ((fam (xal-t12-vec-family (car ty))))
+      (if (null fam) -1 (xal-t12-len-slot fam (xal-proper-list-len (cdr ty)))))))
+
+;; Builds the modelled length term `(<lenop> subject)` for a length-indexed type, or nil on an
+;; unmodelled float lane.
+(def xal-t12-len-term ((ty any) (subject any)) -> any
+  (let ((parts (xal-t12-vec-type-parts ty)))
+    (if (null parts)
+      nil
+      (let ((op (xal-t12-family-lenop (car parts))))
+        (if (null op) nil (list op subject))))))
+
+;; Could this length slot hold a symbolic length variable? Used where the enclosing header is not
+;; available; the signature audit still rejects a symbol the header does not bind.
+(def xal-t12-len-sym-p ((n any)) -> bool
+  (and (symbolp n) (not (null n)) (not (eq n t)) (not (eq n '_))
+       (not (xal-known-type-sym-p n))))
+
+;; Accepts a length slot that is either a literal within the existing cap or a symbol the type
+;; environment binds as a 0-arity parameter, so a genuinely free symbol stays rejected.
+(def xal-t12-vlen-slot-ok-p ((n any) (tmap any)) -> bool
+  (or (not (null (xal-vec-len-lit-p n)))
+      (and (xal-t12-len-sym-p n)
+           (not (null tmap)) (has tmap n) (xal-tmap-entry-is-zero-p (get tmap n)))
+      (xal-t21c-lin-slot-ok-p n tmap)))
+
+;; Is this internal kind a symbol-valued one? Both plain `sym` and a closed `(symset ...)` are
+;; `AVal` in Lean, so equality between them is ordinary AVal equality.
+(def xal-t12-symish-p ((k any)) -> bool
+  (or (eq k 'sym) (xal-t12-symset-kind-p k)))
+
+;; Are two operand kinds admissible for `eq` / `equal` as symbol values? `AVal` has decidable
+;; equality in the prelude and the runtime compares interned symbols by value, so the model agrees.
+(def xal-t12-sym-cmp-ok-p ((a any) (b any)) -> bool
+  (and (xal-t12-symish-p a) (xal-t12-symish-p b)))
+
+;; Every bare-symbol key of one `case` arm, or nil when the arm carries a key the closed-union
+;; translation cannot turn into an `AVal.sym` test.
+(def- xal-t12-arm-key-names ((ks any) (acc (list str))) -> (? (list str))
+  (cond
+    ((not (pairp ks)) (reverse acc))
+    ((xal-t12-sym-ok-p (car ks)) (xal-t12-arm-key-names (cdr ks) (cons (str (car ks)) acc)))
+    (t nil)))
+
+;; Accumulates the member names an arm list covers; nil as soon as an arm is a catch-all or carries
+;; a key that is not a bare symbol, since neither case needs the last-arm rewrite.
+(def- xal-t12-cover-loop ((cls any) (acc (map str bool))) -> (? (map str bool))
+  (if (not (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (cond
+        ((not (and (pairp cl) (pairp (cdr cl)))) nil)
+        ((or (eq (car cl) t) (eq (car cl) 'else)) nil)
+        (t
+         (let* ((keys (car cl))
+                (nms (xal-t12-arm-key-names (if (and (pairp keys) (xal-proper-list-p keys))
+                                              keys
+                                              (list keys))
+                                            nil)))
+           (if (null nms)
+             nil
+             (xal-t12-cover-loop (cdr cls) (xal-t12-put-names nms acc)))))))))
+
+;; Adds a list of covered member names to the coverage set.
+(def- xal-t12-put-names ((nms (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null nms)
+    acc
+    (xal-t12-put-names (cdr nms) (put acc (car nms) t))))
+
+;; Is every member of the closed union covered by the accumulated arm keys?
+(def- xal-t12-covers-all-p ((members (list str)) (seen (map str bool))) -> bool
+  (cond
+    ((null members) t)
+    ((has seen (car members)) (xal-t12-covers-all-p (cdr members) seen))
+    (t nil)))
+
+;; Replaces the key list of the final clause with `else`.
+(def- xal-t12-last-as-else ((cls any) (acc (list any))) -> any
+  (cond
+    ((not (pairp cls)) (reverse acc))
+    ((null (cdr cls)) (xal-rev-append acc (list (cons 'else (cdr (car cls))))))
+    (t (xal-t12-last-as-else (cdr cls) (cons (car cls) acc)))))
+
+;; Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
+(def xal-t12-drop-member ((nm str) (xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) nm) (xal-t12-drop-member nm (cdr xs) acc))
+    (t (xal-t12-drop-member nm (cdr xs) (cons (car xs) acc)))))
+
+;; Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
+(def xal-t12-vt-narrow-sym-eq ((a any) (b any) (truth bool) (vt (map any any))) -> (map any any)
+  (let* ((an (xal-t12-symlit-name a))
+         (bn (xal-t12-symlit-name b))
+         (v (cond ((and (symbolp a) (not (null bn))) a)
+                  ((and (symbolp b) (not (null an))) b)
+                  (t nil)))
+         (nm (if (null an) bn an)))
+    (if (or (null v) (null nm) (not (has vt v)))
+      vt
+      (let ((k (get vt v)))
+        (cond
+          ((xal-t12-symset-kind-p k)
+           (let ((ms (xal-t12-symset-members k)))
+             (if truth
+               (if (xal-t12-member-p nm ms) (put vt v (list 'symset nm)) vt)
+               (let ((rest (xal-t12-drop-member nm ms nil)))
+                 (if (null rest) vt (put vt v (cons 'symset rest)))))))
+          ((and truth (eq k 'sym)) (put vt v (list 'symset nm)))
+          (t vt))))))
+
+;; Turns the LAST arm of a `case` that is exhaustive over a closed singleton symbol union into the
+;; final `else` branch.  Sound only because the audit pass statically enforces exhaustiveness and
+;; the entry membership disjunction is a hypothesis on every theorem about the definition; the
+;; clause list is returned unchanged whenever either condition is not met, which fails closed.
+(def xal-t12-case-exhaustive-else ((clauses any) (sk any)) -> any
+  (if (not (xal-t12-symset-kind-p sk))
+    clauses
+    (let ((seen (xal-t12-cover-loop clauses (map))))
+      (if (and (not (null seen))
+               (xal-t12-covers-all-p (xal-t12-symset-members sk) seen))
+        (xal-t12-last-as-else clauses nil)
+        clauses))))
+
+;;; Proof-carrying ADT payloads
+
+;; Private type node; the raw-source reserved-name check excludes it before desugaring.
+(def xal-t14-ref-type ((base any) (binder sym) (preds (list any))) -> any
+  (cons '__xat_match_field (cons base (cons binder preds))))
+
+;; Recognizes proof-carrying type nodes produced by field and ADT argument lowering.
+(def xal-t14-ref-type-p ((ty any)) -> bool
+  (and (pairp ty) (eq (car ty) '__xat_match_field)))
+
+;; Turns a closed union in a stored ADT position into a representation with a membership proof.
+(def xal-t14-store-symset ((ty any)) -> any
+  (let ((k (xal-t12-symset-kind ty))
+        (b '__xal_t12_fv))
+    (if (null k)
+      ty
+      (xal-t14-ref-type ty b
+        (list (xal-t14-member-prop (xal-t12-symset-members k) b nil))))))
+
+;; Builds the membership predicate in the existing contract expression language.
+(def- xal-t14-member-prop ((members (list str)) (binder sym) (acc (list any))) -> any
+  (if (null members)
+    (if (null (cdr acc)) (car acc) (cons 'or (reverse acc)))
+    (xal-t14-member-prop (cdr members) binder
+      (cons (list 'eq binder (list 'quote (xal-sym-perm (car members)))) acc))))
+
+;; Identifies a Lean subtype kind, distinct from the kind of its underlying Alien value.
+(def xal-t14-ref-kind-p ((k any)) -> bool
+  (and (pairp k) (eq (car k) 't14-ref)))
+
+;; Builds a subtype using the same kernel-level predicate as the ordinary requires emitter.
+(def xal-t14-ref-kind ((ty any) (tp-env any) (smap any) (dmap any)) -> any
+  (let* ((base (xal-type-kind-in (cadr ty) tp-env smap dmap nil))
+         (binder (car (cddr ty)))
+         (vt (if (or (eq base 'int) (eq base 'str) (xal-t12-symish-p base) (xal-t21a-nt-kind-p base smap))
+               (put (map) binder base)
+               nil))
+         (pred (if (null vt) nil
+                 (xal-contract-prop (xal-t12-conj (cdr (cddr ty))) vt (map) (xal-t21a-ref-tenv base smap dmap)))))
+    (if (null pred)
+      nil
+      (list 't14-ref base (cat "(fun " (xal-lean-var binder) " => " pred ")")))))
+
+;; Packages a constructor argument only after Lean proves the stored predicate at that value.
+(def xal-t14-pack ((rk any) (term str)) -> str
+  (if (xal-t14-ref-kind-p rk)
+    (cat "(⟨" term ", by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega)⟩ : "
+         (xal-kind-lean-type rk) ")")
+    term))
+
+;; Unwraps stored values at source value positions, leaving compound type arguments intact.
+(def xal-t14-value-kind ((k any)) -> any
+  (if (xal-t14-ref-kind-p k) (cadr k) k))
+
+;; Resolves a refined pattern into its value and an actual proof bound by the Lean subtype constructor.
+(def xal-t14-subpat ((p any) (fk any) (vt any) (tenv any)) -> (pair bool any)
+  (cond
+    ((not (xal-t14-ref-kind-p fk)) (xal-typed-match-pat p (xal-utd-kind fk) vt tenv nil nil))
+    ((eq p '_) (cons t (vec "_" vt)))
+    ((and (symbolp p) (not (null p)) (not (eq p t))
+          (not (xal-t14-nullary-ctor-p p tenv)))
+     (let ((pstr (xal-lean-var p)))
+       (cons t (vec (cat "⟨" pstr ", _h_t14" pstr "⟩")
+                    (xal-vt-put-var vt p (xal-t14-value-kind fk))))))
+    (t (cons nil nil))))
+
+;; A nullary constructor name is a literal pattern, not a refined scalar binder.
+(def- xal-t14-nullary-ctor-p ((p sym) (tenv any)) -> bool
+  (let* ((vmap (xal-tenv-vmap tenv))
+         (v (if (null vmap) nil (get vmap p))))
+    (and (not (null v)) (null (at v 2)))))
+
+;; Indexes already flattened ADT names to distinguish stored type args from ordinary containers.
+(def xal-t14-data-names ((forms any) (acc (map any bool))) -> (map any bool)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (h (if (and (pairp f) (eq (car f) 'data) (pairp (cdr f)))
+                 (xal-parse-type-header (cadr f)) nil)))
+      (xal-t14-data-names (cdr forms) (if (null h) acc (put acc (at h 0) t))))))
+
+;; Only a resolved application of a declared ADT may turn a union type argument into stored evidence.
+(def xal-t14-store-adt-args ((head sym) (args (list any)) (amap any)) -> (list any)
+  (let ((names (if (null amap) nil (get amap 0))))
+    (if (and (not (null names)) (has names head))
+      (xal-list-map (lambda (ty) (xal-t14-store-symset ty)) args)
+      args)))
+
+;; Collects variant field types for the typed-only signature check.
+(def- xal-t14-field-types ((vs (list any)) (work (list any))) -> (list any)
+  (if (null vs)
+    work
+    (xal-t14-field-types (cdr vs) (xal-rev-append (at (car vs) 2) work))))
+
+;; Finds a stored proof in a type or any of its declared fields, following recursive types once.
+(def- xal-t14-type-proof-p ((work (list any)) (seen (map any bool)) (tenv any)) -> bool
+  (if (null work)
+    nil
+    (let* ((ty (car work))
+           (rem (cdr work))
+           (name (if (pairp ty) (car ty) ty))
+           (args (if (and (pairp ty) (xal-proper-list-p ty)) (cdr ty) nil)))
+      (cond
+        ((xal-t14-ref-type-p ty) t)
+        ((or (not (symbolp name)) (null name) (eq name t) (has seen name))
+         (xal-t14-type-proof-p (xal-rev-append args rem) seen tenv))
+        (t
+         (let* ((s (get (xal-tenv-smap tenv) name))
+                (d (get (xal-tenv-dmap tenv) name))
+                (fs (cond ((not (null d)) (xal-t14-field-types (at d 1) rem))
+                          ((not (null s)) (xal-rev-append (at s 2) rem))
+                          (t rem)))
+                (visited (if (or (not (null d)) (not (null s))) (put seen name t) seen)))
+           (xal-t14-type-proof-p (xal-rev-append args fs) visited tenv)))))))
+
+;; Proof-backed types cannot be consumed or produced through the untyped AVal companion.
+(def xal-t14-signature-proof-p ((d any) (tenv any)) -> bool
+  (xal-t14-type-proof-p (cons (at d 4) (at d 3)) (map) tenv))
+
+;;; Fail-closed construction paths for proof-carrying payloads
+
+;; True when a declared field type stores a proof anywhere, including inside generic type arguments.
+(def- xal-t14-ftypes-proof-p ((ftypes any)) -> bool
+  (xal-has-sym-loop (list ftypes) '__xat_match_field))
+
+;; Adds each constructor, struct maker or struct updater whose stored fields carry a proof.
+(def- xal-t14-ctor-loop ((ks (list any)) (m any) (acc (map any bool))) -> (map any bool)
+  (if (null ks)
+    acc
+    (let* ((e (get m (car ks)))
+           (hit (cond
+                  ((not (vecp e)) nil)
+                  ((and (fx>= (len e) 4) (symbolp (at e 0)) (not (null (at e 0))))
+                   (cond
+                     ((eq (at e 0) 'make) (xal-t14-ftypes-proof-p (at e 3)))
+                     ((eq (at e 0) 'set) (xal-t14-ftypes-proof-p (at e 3)))
+                     ((eq (at e 0) 'get) nil)
+                     (t (xal-t14-ftypes-proof-p (at e 3)))))
+                  (t nil))))
+      (xal-t14-ctor-loop (cdr ks) m (if hit (put acc (car ks) t) acc)))))
+
+;; Names whose untyped use could build a value with a stored field invariant that no proof checked: constructors,
+;; makers and updaters with proof-carrying fields, and every constructor of a generic ADT that some signature or
+;; field instantiates with a proof-carrying type argument (`(Good (- 0 5))` for a `(Result Port str)` consumer).
+(def xal-t14-proof-ctor-names ((tenv any) (defuns (list any))) -> (map any bool)
+  (let* ((vmap (xal-tenv-vmap tenv))
+         (sop (xal-tenv-sop tenv))
+         (a1 (if (null vmap) (map) (xal-t14-ctor-loop (map-keys vmap) vmap (map))))
+         (a2 (if (null sop) a1 (xal-t14-ctor-loop (map-keys sop) sop a1)))
+         (gen (xal-t14-proof-generic-adts (xal-t14-sig-and-field-types defuns vmap sop) tenv (map))))
+    (if (or (null vmap) (fx= (len gen) 0)) a2 (xal-t14-generic-ctors (map-keys vmap) vmap gen a2))))
+
+;; Every declared parameter and return type, constructor field type and struct-op field type of the program.
+(def- xal-t14-sig-and-field-types ((defuns (list any)) (vmap any) (sop any)) -> (list any)
+  (let ((a0 (xal-t14-defun-types defuns nil)))
+    (xal-t14-entry-types (if (null sop) nil (map-keys sop)) sop
+      (xal-t14-entry-types (if (null vmap) nil (map-keys vmap)) vmap a0))))
+
+;; Signature types of each function record.
+(def- xal-t14-defun-types ((defuns (list any)) (acc (list any))) -> (list any)
+  (if (null defuns)
+    acc
+    (xal-t14-defun-types (cdr defuns) (cons (at (car defuns) 4) (cons (at (car defuns) 3) acc)))))
+
+;; Field types of each constructor or struct-op table entry.
+(def- xal-t14-entry-types ((ks (list any)) (m any) (acc (list any))) -> (list any)
+  (if (null ks)
+    acc
+    (let ((e (get m (car ks))))
+      (xal-t14-entry-types (cdr ks) m (if (and (vecp e) (fx>= (len e) 4)) (cons (at e 3) acc) acc)))))
+
+;; Generic ADT names applied anywhere in the type worklist to an argument that stores a proof.
+(def- xal-t14-proof-generic-adts ((stk (list any)) (tenv any) (acc (map any bool))) -> (map any bool)
+  (if (null stk)
+    acc
+    (let ((ty (car stk)))
+      (cond
+        ((not (pairp ty)) (xal-t14-proof-generic-adts (cdr stk) tenv acc))
+        ((and (symbolp (car ty)) (not (null (car ty))) (not (null (get (xal-tenv-dmap tenv) (car ty))))
+              (xal-proper-list-p ty) (xal-has-sym-loop (list (cdr ty)) '__xat_match_field))
+         (xal-t14-proof-generic-adts (xal-rev-append ty (cdr stk)) tenv (put acc (car ty) t)))
+        (t (xal-t14-proof-generic-adts (cons (car ty) (cons (cdr ty) (cdr stk))) tenv acc))))))
+
+;; Adds every constructor of a flagged generic ADT.
+(def- xal-t14-generic-ctors ((ks (list any)) (vmap any) (gen (map any bool)) (acc (map any bool))) -> (map any bool)
+  (if (null ks)
+    acc
+    (let ((e (get vmap (car ks))))
+      (xal-t14-generic-ctors (cdr ks) vmap gen
+        (if (and (vecp e) (has gen (at e 0))) (put acc (car ks) t) acc)))))
+
+;; Functions whose signature carries a stored proof, so every caller must supply checked values.
+(def- xal-t14-proof-fn-names ((defuns (list any)) (tenv any) (acc (map any bool))) -> (map any bool)
+  (if (null defuns)
+    acc
+    (xal-t14-proof-fn-names (cdr defuns) tenv
+      (if (xal-t14-signature-proof-p (car defuns) tenv) (put acc (at (car defuns) 0) t) acc))))
+
+;; Merges the second name set into the first.
+(def xal-t14-union-names ((a (map any bool)) (b (map any bool))) -> (map any bool)
+  (xal-t14-union-loop (map-keys b) a))
+
+;; Folds a key list into a name set.
+(def- xal-t14-union-loop ((ks (list any)) (acc (map any bool))) -> (map any bool)
+  (if (null ks) acc (xal-t14-union-loop (cdr ks) (put acc (car ks) t))))
+
+;; Bodies the Lean model never extracts: top-level expressions and effectful functions.
+(def- xal-t14-unextracted ((parsed (list any)) (top-other (list any)) (acc (list any))) -> (list any)
+  (if (null parsed)
+    (xal-t14-drop-types top-other acc)
+    (let ((it (car parsed)))
+      (xal-t14-unextracted (cdr parsed) top-other
+        (if (and (eq (at it 0) 'defun) (eq (at (at it 2) 9) 'effect))
+          (cons (at (at it 2) 2) acc)
+          acc)))))
+
+;; Appends the top-level expressions to the worklist, skipping alias declarations, which name no values.
+(def- xal-t14-drop-types ((fs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null fs) acc)
+    ((and (pairp (car fs)) (xaln-tag-p (car fs) 'type)) (xal-t14-drop-types (cdr fs) acc))
+    (t (xal-t14-drop-types (cdr fs) (cons (car fs) acc)))))
+
+;; First name from the set used as a value or call, skipping `match` patterns, which only inspect values.
+(def xal-t14-find-mention ((stk (list any)) (names (map any bool))) -> any
+  (if (null stk)
+    nil
+    (let ((e (car stk)))
+      (cond
+        ((symbolp e) (if (and (not (null e)) (has names e)) e (xal-t14-find-mention (cdr stk) names)))
+        ((and (pairp e) (or (eq (car e) 'match) (eq (car e) 'recv-match)) (pairp (cdr e)))
+         (xal-t14-find-mention (cons (cadr e) (xal-t14-clause-bodies (cddr e) (cdr stk))) names))
+        ((pairp e) (xal-t14-find-mention (cons (car e) (cons (cdr e) (cdr stk))) names))
+        (t (xal-t14-find-mention (cdr stk) names))))))
+
+;; Pushes each match clause's guard and body, dropping its pattern; a malformed clause is scanned whole.
+(def- xal-t14-clause-bodies ((cls any) (stk (list any))) -> (list any)
+  (cond
+    ((not (pairp cls)) (cons cls stk))
+    ((and (pairp (car cls)) (xal-t14-after-pat-p (caar cls)))
+     (xal-t14-clause-bodies (cdr cls) (cons (caar cls) (cons (cdar cls) stk))))
+    ((pairp (car cls)) (xal-t14-clause-bodies (cdr cls) (cons (cdar cls) stk)))
+    (t (xal-t14-clause-bodies (cdr cls) (cons (car cls) stk)))))
+
+;; A `recv-match` timeout head `(:after expr)` is code, not a pattern: its expression runs when the clause fires.
+(def- xal-t14-after-pat-p ((p any)) -> bool
+  (and (pairp p) (symbolp (car p)) (not (null (car p))) (equal (string-downcase (str (car p))) ":after")))
+
+;; Rejects a top-level expression or an effectful function that names a proof-carrying constructor or
+;; function: the Lean model never sees that code, so a value it builds could break a stored invariant.
+(def xal-t14-check-unextracted ((parsed (list any)) (top-other (list any)) (defuns (list any)) (tenv any)
+                                (crefs (map any bool)))
+  -> (pair bool any)
+  (let* ((ctors (xal-t14-union-names (xal-t14-proof-ctor-names tenv defuns) crefs))
+         (fns (xal-collect-req-names defuns tenv (xal-t14-proof-fn-names defuns tenv (map))))
+         (u0 (xal-t14-union-names ctors fns))
+         (names0 (xal-t14-with-writes u0 ctors))
+         (names (if (xal-t18-has-refined-types-p defuns (xal-tenv-rmap tenv))
+                  (put (put (put names0 'vec-set t) 'put t) 'map-put t)
+                  names0)))
+    (if (fx= (len names) 0)
+      (cons t nil)
+      (let ((hit (xal-t14-find-mention (xal-t14-unextracted parsed top-other nil) names)))
+        (if (null hit)
+          (cons t nil)
+          (cons nil (cat "Lean verify error: a top-level expression or effectful function uses '" (str hit)
+                         "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition"
+                         " the Lean model assumes; move the code into a typed pure function so it is proved")))))))
+
+;; Adds the raw positional writes `vec-set` and `put` once any constructor stores a proof: applied to such a value
+;; outside the typed model, either would forge a payload no constructor proof checked.
+(def xal-t14-with-writes ((names (map any bool)) (ctors (map any bool))) -> (map any bool)
+  (if (fx= (len ctors) 0) names (put (put names 'vec-set t) 'put t)))
+
+;; Rejects an untyped function that builds a value with proof-carrying fields: its AVal model checks no
+;; constructor argument, so the value could break the invariant that typed `match` binders assume.
+(def xal-t14-check-untyped-ctors ((defuns (list any)) (tsigs any) (tenv any)) -> (pair bool any)
+  (let* ((ctors (xal-t14-proof-ctor-names tenv defuns))
+         (names0 (xal-t14-with-writes ctors ctors))
+         (names (if (xal-t18-has-refined-types-p defuns (xal-tenv-rmap tenv))
+                  (put (put (put names0 'vec-set t) 'put t) 'map-put t)
+                  names0)))
+    (if (fx= (len names) 0)
+      (xal-t14-check-typed-proof-sigs defuns tsigs tenv)
+      (xal-let-ok ((_u (xal-t14-untyped-ctor-loop defuns tsigs names)))
+        (xal-t14-check-typed-proof-sigs defuns tsigs tenv)))))
+
+;; Rejects a function whose return type carries a stored proof but whose typed model could not be extracted: its AVal
+;; companion would build such a value unchecked while callers' theorems still assume the proof.
+(def- xal-t14-check-typed-proof-sigs ((defuns (list any)) (tsigs any) (tenv any)) -> (pair bool any)
+  (cond
+    ((null defuns) (cons t nil))
+    ((or (has tsigs (at (car defuns) 0)) (not (xal-t14-type-proof-p (list (at (car defuns) 4)) (map) tenv)))
+     (xal-t14-check-typed-proof-sigs (cdr defuns) tsigs tenv))
+    (t (cons nil (cat "Lean verify error: function '" (str (at (car defuns) 0)) "' returns a type carrying a refined"
+                      " ADT payload but no typed Lean model could be extracted for its body; it fails closed"
+                      " instead of building that payload unchecked")))))
+
+;; Scans each untyped function body for a proof-carrying constructor used as a value.
+(def- xal-t14-untyped-ctor-loop ((defuns (list any)) (tsigs any) (names (map any bool))) -> (pair bool any)
+  (cond
+    ((null defuns) (cons t nil))
+    ((has tsigs (at (car defuns) 0)) (xal-t14-untyped-ctor-loop (cdr defuns) tsigs names))
+    (t
+     (let ((hit (xal-t14-find-mention (at (car defuns) 2) names)))
+       (if (null hit)
+         (xal-t14-untyped-ctor-loop (cdr defuns) tsigs names)
+         (cons nil (cat "Lean verify error: untyped function '" (str (at (car defuns) 0)) "' uses '" (str hit)
+                        "', which builds or rewrites a value whose fields carry a refinement the Lean model"
+                        " assumes; add type annotations so its constructor arguments are proved")))))))

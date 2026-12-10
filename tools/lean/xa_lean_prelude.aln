@@ -1,0 +1,2635 @@
+
+;; Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups.
+(def xal-ta-expand-type-budget (ty taenv subst active depth budget)
+  (let ((amap (if (pairp taenv) (car taenv) taenv))
+        (tmap (if (pairp taenv) (cdr taenv) nil)))
+    (cond
+      ((fx<= budget 0)
+       (cons nil "Type error: type alias expansion limit exceeded"))
+      ((fx<= depth 0)
+       (cons nil "Type error: type alias expansion depth exceeded"))
+      ((null ty) (cons t (cons nil (fx- budget 1))))
+      ((symbolp ty)
+       (let ((b1 (fx- budget 1)))
+         (cond
+           ((and (not (null subst)) (has subst ty))
+            (let* ((val (get subst ty))
+                   (b2 (xal-ta-charge-size (list val) b1)))
+              (if (fx< b2 0)
+                (cons nil "Type error: type alias expansion limit exceeded")
+                (cons t (cons val b2)))))
+           ((and (not (null amap)) (has amap ty))
+            (let* ((arec (get amap ty))
+                   (atps (at arec 1))
+                   (atarget (at arec 2)))
+              (cond
+                ((not (null atps))
+                 (cons nil (cat "Type error: type alias " (str ty) " expects "
+                                (str (xal-proper-list-len atps)) " type arguments, got 0")))
+                ((has active ty)
+                 (cons nil (cat "Type error: cyclic type alias involving " (str ty))))
+                (t
+                 (xal-ta-expand-type-budget atarget taenv (map) (put active ty t) (fx- depth 1) b1)))))
+           (t (cons t (cons ty b1))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))
+            (not (null (car ty))) (not (xaln-tag-p ty t)))
+       (let* ((hd (car ty))
+              (args (cdr ty))
+              (n (xal-proper-list-len args))
+              (s (xal-unbang-type-str hd))
+              (b1 (fx- budget 1)))
+         (cond
+           ;; Wave-T12 #4: a singleton symbol literal type is ATOMIC.  Its quoted symbol is a datum,
+           ;; not a type argument, so descending into it would read a type alias that is not there.
+           ((or (eq hd 'quote) (xal-t18-ctr-type-p ty)) (cons t (cons ty b1)))
+           ((xal-t14-ref-type-p ty)
+            (xal-let-ok ((er (xal-ta-expand-type-budget (cadr ty) taenv subst active depth b1)))
+              (cons t (cons (cons hd (cons (car er) (cddr ty))) (cdr er)))))
+           ((equal s "?")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: nullable type ? expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (xal-ta-make-opt (car er)) (cdr er))))))
+           ((equal s "pid")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: pid type expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (list 'pid (car er)) (cdr er))))))
+           ((equal s "or")
+            (if (fx< n 2)
+              (cons nil (cat "Type error: union type or expects at least 2 type arguments, got " (str n)))
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil))
+                           (flat (xal-ta-flatten-or (car eargs) nil nil)))
+                (let ((has-nil (car flat))
+                      (mems (cdr flat)))
+                  (cond
+                    ((null mems)
+                     (cons nil "Type error: union type or cannot contain only nil"))
+                    (has-nil
+                     (if (null (cdr mems))
+                       (cons t (cons (xal-ta-make-opt (car mems)) (cdr eargs)))
+                       (cons t (cons (list '? (cons 'or mems)) (cdr eargs)))))
+                    ((null (cdr mems))
+                     (cons t (cons (car mems) (cdr eargs))))
+                    (t
+                     (cons t (cons (cons 'or mems) (cdr eargs)))))))))
+           ((equal s "tuple")
+            (if (fx< n 1)
+              (cons nil "Type error: tuple type expects at least 1 type argument")
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
+           ((equal s "values")
+            (if (fx< n 1)
+              (cons nil "Type error: values type expects at least 1 type argument")
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
+           ((equal s "future")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: future type expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (list hd (car er)) (cdr er))))))
+           ((or (equal s "fn") (equal s "function"))
+            (if (and (or (fx= n 2) (fx= n 3)) (xal-proper-list-p (car args)))
+              (xal-let-ok ((ep (xal-ta-expand-type-list-budget (car args) taenv subst active depth b1 nil))
+                           (er (xal-ta-expand-type-budget (cadr args) taenv subst active depth (cdr ep))))
+                (if (fx= n 2)
+                  (cons t (cons (list hd (car ep) (car er)) (cdr er)))
+                  (let* ((se (xal-ta-subst-eff (nth 2 args) subst))
+                         (b2 (xal-ta-charge-size (list se) (cdr er))))
+                    (if (fx< b2 0)
+                      (cons nil "Type error: type alias expansion limit exceeded")
+                      (cons t (cons (list hd (car ep) (car er) se) b2))))))
+              (cons nil (cat "Type error: malformed function type " (format-sexp ty)))))
+           ((and (not (null subst)) (has subst hd))
+            (cons nil (cat "Type error: type parameter " (str hd) " cannot take type arguments")))
+           ((and (not (null amap)) (has amap hd))
+            (let* ((arec (get amap hd))
+                   (atps (at arec 1))
+                   (atarget (at arec 2))
+                   (expected (xal-proper-list-len atps)))
+              (cond
+                ((fx= expected 0)
+                 (cons nil (cat "Type error: type alias " (str hd) " takes no type arguments")))
+                ((not (fx= n expected))
+                 (cons nil (cat "Type error: type alias " (str hd) " expects "
+                                (str expected) " type arguments, got " (str n))))
+                ((has active hd)
+                 (cons nil (cat "Type error: cyclic type alias involving " (str hd))))
+                (t
+                 (xal-let-ok ((eargs (xal-ta-expand-app-args-budget args (xal-tmap-entry-from-params atps) taenv subst active (fx- depth 1) b1 nil)))
+                   (let ((subst2 (xal-ta-bind-subst atps (car eargs) (map))))
+                     (xal-ta-expand-type-budget atarget taenv subst2 (put active hd t) (fx- depth 1) (cdr eargs))))))))
+           (t
+            (let ((ent (if (null tmap) nil (get tmap hd))))
+              (if (and (pairp ent) (fx= n (xal-proper-list-len ent)))
+                (xal-let-ok ((eargs (xal-ta-expand-app-args-budget args ent taenv subst active depth b1 nil)))
+                  (cons t (cons (cons hd (xal-t14-store-adt-args hd (car eargs) amap)) (cdr eargs))))
+                (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                  (cons t (cons (cons hd (car eargs)) (cdr eargs))))))))))
+      (t (cons t (cons ty (fx- budget 1)))))))
+
+;; Expands type aliases in one type expression under a fresh 4096-node expansion budget.
+(def xal-ta-expand-type (ty amap subst active depth)
+  (xal-let-ok ((r (xal-ta-expand-type-budget ty amap subst active depth 4096)))
+    (cons t (car r))))
+
+;; Expands type aliases across parameter annotations and refinement predicates of a function or lambda header.
+(def xal-ta-expand-params (ps amap subst depth acc)
+  (cond
+    ((null ps) (cons t (reverse acc)))
+    ((not (pairp ps)) (cons t (xal-append-fast (reverse acc) ps)))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2) (symbolp (car p)))
+          (xal-let-ok ((et (xal-ta-expand-type (cadr p) amap subst (map) depth)))
+            (xal-ta-expand-params (cdr ps) amap subst depth (cons (list (car p) et) acc))))
+         ((and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 3) (symbolp (car p)))
+          (xal-let-ok ((et (xal-ta-expand-type (cadr p) amap subst (map) depth))
+                       (ep (xal-ta-expand-expr (nth 2 p) amap subst depth)))
+            (xal-ta-expand-params (cdr ps) amap subst depth (cons (list (car p) et ep) acc))))
+         (t
+          (xal-ta-expand-params (cdr ps) amap subst depth (cons p acc))))))))
+
+;; Expands type aliases inside typed `let`/`let*`/`par-let` bindings and their initializer expressions.
+(def xal-ta-expand-let-binds (bnds amap subst depth acc)
+  (if (null bnds)
+    (cons t (reverse acc))
+    (let ((b (car bnds)))
+      (if (and (pairp b) (xal-proper-list-p b) (fx= (xal-proper-list-len b) 2))
+        (let ((lhs (car b))
+              (rhs (cadr b)))
+          (xal-let-ok ((elhs (if (and (pairp lhs) (xal-proper-list-p lhs)
+                                      (fx= (xal-proper-list-len lhs) 2) (symbolp (car lhs)))
+                               (xal-let-ok ((et (xal-ta-expand-type (cadr lhs) amap subst (map) depth)))
+                                 (cons t (list (car lhs) et)))
+                               (cons t lhs)))
+                       (erhs (xal-ta-expand-expr rhs amap subst depth)))
+            (xal-ta-expand-let-binds (cdr bnds) amap subst depth (cons (list elhs erhs) acc))))
+        (xal-ta-expand-let-binds (cdr bnds) amap subst depth (cons b acc))))))
+
+;; Expands type aliases inside typed `bind`/`mv-let` binder lists while leaving bare variable symbols intact.
+(def xal-ta-expand-mv-binders (bnds amap subst depth acc)
+  (if (null bnds)
+    (cons t (reverse acc))
+    (let ((b (car bnds)))
+      (if (and (pairp b) (xal-proper-list-p b) (fx= (xal-proper-list-len b) 2) (symbolp (car b)))
+        (xal-let-ok ((et (xal-ta-expand-type (cadr b) amap subst (map) depth)))
+          (xal-ta-expand-mv-binders (cdr bnds) amap subst depth (cons (list (car b) et) acc)))
+        (xal-ta-expand-mv-binders (cdr bnds) amap subst depth (cons b acc))))))
+
+;; Expands type annotations nested inside `cond` clause tests and bodies.
+(def xal-ta-expand-cond-cls (cls amap subst depth acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xal-proper-list-p cl))
+        (xal-let-ok ((ecl (xal-ta-expand-expr-list cl amap subst depth nil)))
+          (xal-ta-expand-cond-cls (cdr cls) amap subst depth (cons ecl acc)))
+        (xal-ta-expand-cond-cls (cdr cls) amap subst depth (cons cl acc))))))
+
+;; Expands type annotations nested inside `case` clause bodies while leaving datum keys intact.
+(def xal-ta-expand-case-cls (cls amap subst depth acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xal-proper-list-p cl) (pairp (cdr cl)))
+        (xal-let-ok ((eb (xal-ta-expand-expr-list (cdr cl) amap subst depth nil)))
+          (xal-ta-expand-case-cls (cdr cls) amap subst depth (cons (cons (car cl) eb) acc)))
+        (xal-ta-expand-case-cls (cdr cls) amap subst depth (cons cl acc))))))
+
+;; Expands type annotations nested inside `match` `:when` guards and arm bodies while preserving patterns.
+(def xal-ta-expand-match-cls (cls amap subst depth acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let* ((cl (car cls))
+           (sr (xal-split-match-clause cl)))
+      (if (null (at sr 0))
+        (xal-ta-expand-match-cls (cdr cls) amap subst depth (cons cl acc))
+        (let ((pat (at sr 1))
+              (hasg (at sr 2))
+              (guard (at sr 3))
+              (body (at sr 4)))
+          (xal-let-ok ((eg (if hasg (xal-ta-expand-expr guard amap subst depth) (cons t nil)))
+                       (eb (xal-ta-expand-expr-list body amap subst depth nil)))
+            (let ((ncl (if hasg (cons pat (cons ':when (cons eg eb))) (cons pat eb))))
+              (xal-ta-expand-match-cls (cdr cls) amap subst depth (cons ncl acc)))))))))
+
+;; Expands type aliases across a list of expressions.
+(def xal-ta-expand-expr-list (xs amap subst depth acc)
+  (if (null xs)
+    (cons t (reverse acc))
+    (xal-let-ok ((ex (xal-ta-expand-expr (car xs) amap subst depth)))
+      (xal-ta-expand-expr-list (cdr xs) amap subst depth (cons ex acc)))))
+
+;; Recursively expands type aliases inside typed `let`/`lambda` annotations within an expression without altering quoted datums.
+(def xal-ta-expand-expr (expr amap subst depth)
+  (cond
+    ((or (not (pairp expr)) (not (xal-proper-list-p expr)))
+     (cons t expr))
+    ((not (symbolp (car expr)))
+     (xal-ta-expand-expr-list expr amap subst depth nil))
+    (t
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (cond
+         ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+          (cons t expr))
+         ((and (or (eq hd 'let) (eq hd 'let*) (eq hd 'par-let))
+               (pairp args) (xal-proper-list-p (car args)))
+          (xal-let-ok ((eb (xal-ta-expand-let-binds (car args) amap subst depth nil))
+                       (ebd (xal-ta-expand-expr-list (cdr args) amap subst depth nil)))
+            (cons t (cons hd (cons eb ebd)))))
+         ((and (or (eq hd 'mv-let) (eq hd 'bind)) (pairp args) (pairp (cdr args)))
+          (xal-let-ok ((eb (if (xal-proper-list-p (car args))
+                             (xal-ta-expand-mv-binders (car args) amap subst depth nil)
+                             (cons t (car args))))
+                       (ep (xal-ta-expand-expr (cadr args) amap subst depth))
+                       (ebd (xal-ta-expand-expr-list (cddr args) amap subst depth nil)))
+            (cons t (cons hd (cons eb (cons ep ebd))))))
+         ((and (eq hd 'lambda) (pairp args) (xal-proper-list-p (car args)))
+          (xal-let-ok ((ep (xal-ta-expand-params (car args) amap subst depth nil)))
+            (let ((rest (cdr args)))
+              (if (and (pairp rest) (xal-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
+                (xal-let-ok ((ert (xal-ta-expand-type (cadr rest) amap subst (map) depth))
+                             (ebd (xal-ta-expand-expr-list (cddr rest) amap subst depth nil)))
+                  (cons t (cons hd (cons ep (cons (car rest) (cons ert ebd))))))
+                (xal-let-ok ((ebd (xal-ta-expand-expr-list rest amap subst depth nil)))
+                  (cons t (cons hd (cons ep ebd))))))))
+         ((eq hd 'cond)
+          (xal-let-ok ((ec (xal-ta-expand-cond-cls args amap subst depth nil)))
+            (cons t (cons hd ec))))
+         ((and (eq hd 'case) (pairp args))
+          (xal-let-ok ((es (xal-ta-expand-expr (car args) amap subst depth))
+                       (ec (xal-ta-expand-case-cls (cdr args) amap subst depth nil)))
+            (cons t (cons hd (cons es ec)))))
+         ((and (eq hd 'match) (pairp args))
+          (xal-let-ok ((es (xal-ta-expand-expr (car args) amap subst depth))
+                       (ec (xal-ta-expand-match-cls (cdr args) amap subst depth nil)))
+            (cons t (cons hd (cons es ec)))))
+         (t
+          (xal-let-ok ((ea (xal-ta-expand-expr-list args amap subst depth nil)))
+            (cons t (cons hd ea)))))))))
+
+;; Expands type aliases across field type annotations of a `struct` or `data` variant.
+(def xal-ta-expand-struct-fields (fields amap subst depth acc)
+  (if (null fields)
+    (cons t (reverse acc))
+    (let ((fld (car fields)))
+      (if (and (pairp fld) (xal-proper-list-p fld) (fx= (xal-proper-list-len fld) 2) (symbolp (car fld)))
+        (xal-let-ok ((et (xal-ta-expand-type (cadr fld) amap subst (map) depth)))
+          (xal-ta-expand-struct-fields (cdr fields) amap subst depth (cons (list (car fld) et) acc)))
+        (xal-ta-expand-struct-fields (cdr fields) amap subst depth (cons fld acc))))))
+
+;; Expands type aliases across all variant field types of a `data` declaration.
+(def xal-ta-expand-data-vars (vs amap subst depth acc)
+  (if (null vs)
+    (cons t (reverse acc))
+    (let ((v (car vs)))
+      (if (and (pairp v) (xal-proper-list-p v) (symbolp (car v)))
+        (xal-let-ok ((ef (xal-ta-expand-struct-fields (cdr v) amap subst depth nil)))
+          (xal-ta-expand-data-vars (cdr vs) amap subst depth (cons (cons (car v) ef) acc)))
+        (xal-ta-expand-data-vars (cdr vs) amap subst depth (cons v acc))))))
+
+;; Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` param kinds, and Wave 1 tparams.
+(def xal-ta-collect-loop (forms amap aorder base-tmap all-tmap sd-tparams)
+  (if (null forms)
+    (cons t (vec amap (reverse aorder) base-tmap all-tmap (xal-tmap-with-tparams all-tmap sd-tparams)))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "type")
+             (if (not (and (xal-proper-list-p f) (fx= (xal-proper-list-len f) 3)))
+               (cons nil "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))")
+               (xal-let-ok ((hr (xal-parse-type-alias-header-checked (cadr f))))
+                 (let* ((aname (at hr 0))
+                        (all-ps (at hr 1))
+                        (vtps (at hr 2))
+                        (eps (at hr 3))
+                        (ar (xal-tmap-entry-from-params all-ps)))
+                   (cond
+                     ((has amap aname)
+                      (cons nil (cat "Type error: duplicate type alias " (str aname))))
+                     ((has base-tmap aname)
+                      (cons nil (cat "Type error: type alias " (str aname) " conflicts with type declaration")))
+                     (t
+                      (xal-ta-collect-loop (cdr forms)
+                        (put amap aname (vec aname all-ps (nth 2 f) vtps eps))
+                        (cons aname aorder)
+                        base-tmap
+                        (put all-tmap aname ar)
+                        sd-tparams)))))))
+            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+             (if (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2))
+               (let ((hdr (xal-parse-type-header (cadr f))))
+                 (if (null hdr)
+                   (cons nil (cat "Type error: invalid " hn " header " (format-sexp (cadr f))))
+                   (let ((tn (at hdr 0))
+                         (tps (at hdr 2))
+                         (ar (xal-tmap-entry-from-params (at hdr 1))))
+                     (if (has amap tn)
+                       (cons nil (cat "Type error: type alias " (str tn) " conflicts with type declaration"))
+                       (xal-ta-collect-loop (cdr forms) amap aorder
+                         (put base-tmap tn ar) (put all-tmap tn ar)
+                         (xal-rev-append tps sd-tparams))))))
+               (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams)))
+            ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+             (if (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2))
+               (xal-let-ok ((_hr (xal-parse-defun-header-checked (cadr f))))
+                 (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams))
+               (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams)))
+            (t
+             (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams))))
+        (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams)))))
+
+;; Validates every declared type alias for direct/mutual cycles, arity errors, undeclared effect vars, and well-formed expanded targets.
+(def xal-ta-validate-all (aorder amap base-tmap all-tmap)
+  (if (null aorder)
+    (cons t nil)
+    (let* ((aname (car aorder))
+           (arec (get amap aname))
+           (all-ps (at arec 1))
+           (atarget (at arec 2))
+           (vtps (at arec 3))
+           (eps (at arec 4))
+           (epset (if (null eps) nil (xal-mod-str-list-to-map eps (map))))
+           (id-subst (xal-ta-id-subst all-ps (map)))
+           (taenv (cons amap all-tmap)))
+      (xal-let-ok ((et (xal-ta-expand-type atarget taenv id-subst (put (map) aname t) 64)))
+        (if (and (not (null et)) (not (eq et t)) (not (eq et '_))
+                 (xal-type-expr-p-with-eff et (xal-tmap-with-tparams base-tmap vtps) epset t nil))
+          (xal-ta-validate-all (cdr aorder) amap base-tmap all-tmap)
+          (cons nil (cat "Type error: invalid target type in type alias " (str aname))))))))
+
+;; Rewrites all top-level declarations and expressions with type aliases expanded, dropping `(type ...)` forms.
+(def xal-ta-rw-forms-loop (forms amap all-tmap wave1-tmap acc)
+  (if (null forms)
+    (cons t (reverse acc))
+    (let ((f (car forms))
+          (taenv (cons amap all-tmap)))
+      (if (and (pairp f) (xal-proper-list-p f) (symbolp (car f)) (not (null (car f))))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "type")
+             (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap acc))
+            ((equal hn "export")
+             (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc)))
+            ((or (equal hn "struct") (equal hn "defstruct"))
+             (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
+               (if (null hdr)
+                 (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))
+                 (let* ((all-ps (at hdr 1))
+                        (tparams (at hdr 2))
+                        (subst (xal-ta-id-subst all-ps (map)))
+                        (fields (xal-defstruct-raw-fields-with (cddr f) all-tmap tparams)))
+                   (xal-let-ok ((ef (xal-ta-expand-struct-fields fields taenv subst 64 nil)))
+                     (let ((nf (if (and (pairp ef) (null (cdr ef)) (pairp (car ef)))
+                                 (list (car f) (cadr f) ef)
+                                 (cons (car f) (cons (cadr f) ef)))))
+                       (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons nf acc))))))))
+            ((equal hn "data")
+             (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
+               (if (null hdr)
+                 (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))
+                 (let ((subst (xal-ta-id-subst (at hdr 1) (map))))
+                   (xal-let-ok ((ev (xal-ta-expand-data-vars (cddr f) taenv subst 64 nil)))
+                     (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap
+                       (cons (cons 'data (cons (cadr f) ev)) acc)))))))
+            ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+             (if (or (fx< (xal-proper-list-len f) 4) (not (xal-proper-list-p (nth 2 f))))
+               (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))
+               (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f))))
+                 (let* ((tparams (at hr 1))
+                        (eparams (at hr 2))
+                        (epset (if (null eparams) nil (xal-mod-str-list-to-map eparams (map))))
+                        (subst (xal-ta-id-subst (xal-append-fast tparams eparams) (map)))
+                        (tmap-fn (if (null tparams) wave1-tmap (xal-tmap-with-tparams all-tmap tparams)))
+                        (res-is-tp (xal-tparams-has-name-p tparams "result")))
+                   (xal-let-ok ((ep (xal-ta-expand-params (nth 2 f) taenv subst 64 nil)))
+                     (let* ((sig (xal-mod-split-defun-sig (cddr (cdr f))))
+                            (hasret (at sig 0))
+                            (hascap (at sig 2))
+                            (rawcap (at sig 3)))
+                       (xal-let-ok ((er (if hasret
+                                          (let* ((rr (xal-split-ret-refinement-in (at sig 1) tmap-fn epset res-is-tp))
+                                                 (rt0 (car rr))
+                                                 (rp0 (cdr rr)))
+                                            (xal-let-ok ((ert (xal-ta-expand-type rt0 taenv subst (map) 64)))
+                                              (if (null rp0)
+                                                (cons t ert)
+                                                (xal-let-ok ((erp (xal-ta-expand-expr rp0 taenv subst 64)))
+                                                  (cons t (list ert erp))))))
+                                          (cons t nil)))
+                                    (eb (xal-ta-expand-expr-list (at sig 4) taenv subst 64 nil)))
+                         (let* ((withcap (if hascap (cons rawcap eb) eb))
+                                (nrest (if hasret (cons '-> (cons er withcap)) withcap))
+                                (nf (cons (car f) (cons (cadr f) (cons ep nrest)))))
+                           (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons nf acc))))))))))
+            ((or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
+             (if (xal-law-form-valid-p f)
+               (xal-let-ok ((el (xal-ta-expand-expr (nth 3 f) taenv (map) 64))
+                            (er (xal-ta-expand-expr (nth 4 f) taenv (map) 64)))
+                 (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap
+                   (cons (list (car f) (cadr f) (nth 2 f) el er) acc)))
+               (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))))
+            (t
+             (xal-let-ok ((ex (xal-ta-expand-expr f taenv (map) 64)))
+               (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons ex acc))))))
+        (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))))))
+
+;; Fast worklist scan checking whether a target symbol appears anywhere in a parsed form list.
+(def xal-has-sym-loop (stk target)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((eq e target) t)
+        ((pairp e)
+         (xal-has-sym-loop (cons (car e) (cons (cdr e) rem)) target))
+        (t (xal-has-sym-loop rem target))))))
+
+;; Fast worklist scan checking whether `?`, `or`, or `pid` (case-insensitively) appears anywhere in a parsed form list.
+(def xal-has-norm-type-sym-loop (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (eq e '?) (eq e 'or) (eq e 'pid)) t)
+        ((and (symbolp e) (not (null e)) (not (eq e t)))
+         (let ((s (str e)))
+           (if (and (fx<= (len s) 3)
+                    (let ((low (string-downcase s)))
+                      (or (equal low "or") (equal low "pid"))))
+             t
+             (xal-has-norm-type-sym-loop rem))))
+        ((pairp e)
+         (xal-has-norm-type-sym-loop (cons (car e) (cons (cdr e) rem))))
+        (t (xal-has-norm-type-sym-loop rem))))))
+
+;; Validates function type-parameter headers, expands `(type ...)` aliases, and normalizes `(? (? T))`, `(or ...)`, and `(pid M)` before purity/type checks.
+(def xal-expand-type-aliases (forms)
+  (xal-let-ok ((col (xal-ta-collect-loop forms (map) nil (map) (map) nil)))
+    (let ((amap (put (at col 0) 0 (xal-t14-data-names forms (map))))
+          (aorder (at col 1))
+          (base-tmap (at col 2))
+          (all-tmap (at col 3))
+          (wave1-tmap (at col 4)))
+      (if (and (null aorder) (not (xal-has-norm-type-sym-loop (list forms))))
+        (cons t forms)
+        (xal-let-ok ((_ok (xal-ta-validate-all aorder amap base-tmap all-tmap)))
+          (xal-ta-rw-forms-loop forms amap all-tmap wave1-tmap nil))))))
+
+;; Checks whether a lowercased parameter name already occurs among a function's fixed parameter symbols.
+(def xal-param-dup-ci-p (ps target-low)
+  (cond
+    ((null ps) nil)
+    ((equal (string-downcase (str (car ps))) target-low) t)
+    (t (xal-param-dup-ci-p (cdr ps) target-low))))
+
+;; Enforce Lean-extraction purity and type-annotation validity across pre-parsed `defun`, `struct`, `data`, laws, and top-level forms.
+(def xal-verify-purity-with-parsed (parsed tmap fn-tmap allowed effects vmap)
+  (if (null parsed)
+    (cons t nil)
+    (let* ((it (car parsed))
+           (tag (at it 0))
+           (f (at it 1)))
+      (cond
+        ((eq tag 'defun)
+         (let* ((drec (at it 2))
+                (ftps (at drec 12))
+                (feps (at drec 13))
+                (has-rest (at drec 14))
+                (rest-name (at drec 15))
+                (rest-ty (at drec 16))
+                (epset (if (null feps) nil (xal-mod-str-list-to-map feps (map))))
+                (local-fn-tmap (if (null ftps) fn-tmap (xal-tmap-with-tparams tmap ftps))))
+           (cond
+             ((not (null (at drec 10))) (cons nil (at drec 10)))
+             ((not (and (xal-check-opt-types-valid-eff-p (at drec 3) local-fn-tmap epset t nil)
+                        (or (null (at drec 4)) (xal-type-expr-p-with-eff (at drec 4) local-fn-tmap epset t nil))))
+              (cons nil (cat "invalid type annotation in defun " (str (at drec 0)))))
+             ((and has-rest (xal-param-dup-ci-p (at drec 1) (string-downcase (str rest-name))))
+              (cons nil (cat "Type error: duplicate &rest parameter " (str rest-name) " in defun " (str (at drec 0)))))
+             ((and has-rest (not (null rest-ty)) (not (xal-rest-list-type-p rest-ty local-fn-tmap epset)))
+              (cons nil (cat "Type error: invalid &rest parameter type in defun " (str (at drec 0)))))
+             ((eq (at drec 9) 'effect)
+              (if (or (not (null (at drec 6))) (not (null (at drec 7))) (not (null (at drec 8))))
+                (cons nil (cat "Lean verify error: effectful function " (str (at drec 0))
+                               " cannot have requires/ensures/decreases contracts"))
+                (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))
+             (has-rest
+              (cons nil (cat "Lean verify error: variadic &rest parameter in defun " (str (at drec 0))
+                             " is unsupported in pure Lean extraction")))
+             ((not (and (xal-opt-types-pure-ok-p (at drec 3))
+                        (or (null (at drec 4)) (xal-type-pure-ok-p (at drec 4)))))
+              (cons nil (cat "purity violation in defun " (str (at drec 0))
+                             ": impure concurrency or effectful function type is unsupported in pure Lean extraction")))
+             (t
+              (let* ((fname (str (at drec 0)))
+                     (bnd0 (xal-t18-pure-add-typed-params (at drec 1) (at drec 3) (map)))
+                     (ens-bnd (put bnd0 'result t))
+                     (stk0 (xal-pure-push (reverse (at drec 2)) bnd0 nil))
+                     (stk1 (xal-pure-push (reverse (at drec 8)) bnd0 stk0))
+                     (stk2 (xal-pure-push (reverse (at drec 7)) ens-bnd stk1))
+                     (stk3 (xal-pure-push (reverse (at drec 6)) bnd0 stk2)))
+                (xal-let-ok ((res (xal-check-expr-pure-loop stk3 (cat "defun " fname) allowed effects vmap local-fn-tmap epset)))
+                  (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))))))
+        ((eq tag 'struct)
+         (let* ((srec (at it 2))
+                (tm2 (xal-tmap-with-tparams tmap (at srec 4)))
+                (seps (if (fx>= (len srec) 6) (at srec 5) nil))
+                (sepset (if (null seps) nil (xal-mod-str-list-to-map seps (map)))))
+           (cond
+             ((not (xal-check-opt-types-valid-eff-p (at srec 2) tm2 sepset nil nil))
+              (cons nil (cat "invalid type annotation in struct " (str (at srec 0)))))
+             ((not (xal-opt-types-pure-ok-p (at srec 2)))
+              (cons nil (cat "purity violation in struct " (str (at srec 0))
+                             ": impure concurrency or effectful function type is unsupported in pure Lean extraction")))
+             (t (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))))
+        ((eq tag 'data)
+         (let* ((darec (at it 2))
+                (tm2 (xal-tmap-with-tparams tmap (at darec 2)))
+                (deps (if (fx>= (len darec) 4) (at darec 3) nil))
+                (depset (if (null deps) nil (xal-mod-str-list-to-map deps (map)))))
+           (cond
+             ((not (xal-check-variants-types-valid-eff-p (at darec 1) tm2 depset))
+              (cons nil (cat "invalid type annotation in data " (str (at darec 0)))))
+             ((not (xal-variants-types-pure-ok-p (at darec 1)))
+              (cons nil (cat "purity violation in data " (str (at darec 0))
+                             ": impure concurrency or effectful function type is unsupported in pure Lean extraction")))
+             (t (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))))
+        ((not (pairp f))
+         (if (or (vecp f) (symbolp f))
+           (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap nil)))
+             (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap))
+           (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))
+        (t
+         (let ((hd (car f)))
+           (cond
+             ((xal-impure-op-p hd)
+              (cons nil (cat "purity violation at top level: forbidden impure form ("
+                             (str hd) " ...)")))
+             ((or (eq hd 'export) (eq hd 'extern-c) (eq hd 'export-c))
+              (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap))
+             ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
+              (if (xal-law-form-valid-p f)
+                (let* ((lname (str (cadr f)))
+                       (lbnd (xal-pure-add-syms (nth 2 f) (map)))
+                       (stk0 (xal-pure-push (list (nth 4 f) (nth 3 f)) lbnd nil)))
+                  (xal-let-ok ((res (xal-check-expr-pure-loop stk0 (cat "law " lname) allowed effects vmap tmap nil)))
+                    (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))
+                (xal-malformed-law f)))
+             (t
+              (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap nil)))
+                (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap))))))))))
+
+;; Detects top-level declarations that shadow a modeled builtin or special form, which would break soundness.
+(def xal-modeled-name-conflict (names)
+  (if (null names)
+    nil
+    (let ((name (car names)))
+      (if (or (xal-pure-builtin-p name) (xal-pure-special-p name) (xal-unmodeled-bytes-p name))
+        name
+        (xal-modeled-name-conflict (cdr names))))))
+
+;; Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records.
+(def xal-verify-purity-and-parse (forms0)
+  (xal-let-ok ((t12forms (xal-t12-desugar-forms forms0))
+               (forms (xal-expand-type-aliases t12forms)))
+    (let* ((tmap (xal-collect-type-names-loop forms (map)))
+           (ae (xal-collect-allowed-ops-loop forms tmap (map) (map) nil))
+           (allowed (at ae 0))
+           (effects (at ae 1))
+           (parsed (at ae 2))
+           (vmap (xal-collect-vmap-from-parsed parsed (map)))
+           (fn-tmap (xal-collect-all-tparams-tmap parsed tmap))
+           (conflict (or (xal-modeled-name-conflict (map-keys allowed))
+                         (xal-modeled-name-conflict (map-keys effects)))))
+      (if (null conflict)
+        (let ((ok-r (with-arena (xal-verify-purity-with-parsed parsed tmap fn-tmap allowed effects vmap))))
+          (if (null (car ok-r))
+            ok-r
+            (cons t (cons tmap parsed))))
+        (cons nil (cat "Lean verify error: declaration shadows modeled operator " (str conflict)))))))
+
+;; Top-level purity-verification pass: collects type/op tables, rejects builtin shadowing, and checks all forms.
+(def xal-verify-purity-loop (forms)
+  (let ((r (xal-verify-purity-and-parse forms)))
+    (if (null (car r)) r (cons t nil))))
+
+;;; ============================================================================
+;;; Section 4: Call Graph, Recursion / Fuel Analysis & Pure-Int Detection
+;;; ============================================================================
+
+;; Inserts each variant of a `data` declaration into the extractor's variant metadata map.
+(def xal-reg-variants-loop ((tname sym) (vs (list any)) (tparams xal-SymList) (vmap xal-SymAnyUMap)) -> xal-SymAnyUMap
+  (if (null vs)
+    vmap
+    (let* ((v (car vs))
+           (vname (at v 0))
+           (fields (at v 1))
+           (ftypes (at v 2)))
+      (xal-reg-variants-loop tname (cdr vs) tparams
+        (put vmap vname (vec tname vname fields ftypes tparams))))))
+
+;; Registers typed struct field getters and functional updaters in the struct-op dispatch table.
+(def xal-reg-struct-ops-fields ((sn sym) (fields xal-SymList) (ftypes (list any)) (tparams xal-SymList) (sop-map xal-SymAnyUMap)) -> xal-SymAnyUMap
+  (if (null fields)
+    sop-map
+    (let* ((fn (car fields))
+           (ft (list-head-or ftypes nil))
+           (gsym (xal-struct-op-sym-get sn fn))
+           (ssym (xal-struct-op-sym-set sn fn))
+           ((m1 xal-SymAnyUMap) (put sop-map gsym (vec 'get sn fn ft tparams)))
+           ((m2 xal-SymAnyUMap) (put m1 ssym (vec 'set sn fn ft tparams))))
+      (xal-reg-struct-ops-fields sn (cdr fields)
+        (if (pairp ftypes) (cdr ftypes) nil) tparams m2))))
+
+;; Registers constructor and field ops for typed structs so the typed Lean emitter can lower them directly.
+(def xal-reg-struct-ops ((srec (vec any)) (sop-map xal-SymAnyUMap)) -> xal-SymAnyUMap
+  (if (null (at srec 3))
+    sop-map
+    (let* ((sn (at srec 0))
+           (fields (at srec 1))
+           (ftypes (at srec 2))
+           (tparams (at srec 4))
+           (mksym (xal-struct-op-sym-make sn))
+           ((m1 xal-SymAnyUMap) (put sop-map mksym (vec 'make sn fields ftypes tparams))))
+      (xal-reg-struct-ops-fields sn fields ftypes tparams m1))))
+
+;; Partition pre-parsed top-level records into pure defuns, type declarations, laws, and other expressions while indexing def/struct/data/variant/struct-op maps.
+(def xal-collect-parsed-loop ((parsed (list any)) (defuns (list any)) (tdecls (list any)) (laws (list any)) (top-other (list any)) (def-map xal-SymAnyUMap) (struct-map xal-SymAnyUMap) (data-map xal-SymAnyUMap) (variant-map xal-SymAnyUMap) (sop-map xal-SymAnyUMap))
+  (if (null parsed)
+    (values (reverse defuns) (reverse tdecls) (reverse laws) def-map
+            (vec struct-map data-map variant-map sop-map) (reverse top-other))
+    (let* ((it (car parsed))
+           (tag (at it 0))
+           (f (at it 1)))
+      (cond
+        ((eq tag 'defun)
+         (let ((drec (at it 2)))
+           (if (eq (at drec 9) 'effect)
+             (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws top-other
+                                      def-map struct-map data-map variant-map sop-map)
+             (let ((nm (at drec 0)))
+               (xal-collect-parsed-loop (cdr parsed) (cons drec defuns) tdecls laws top-other
+                                        (put def-map nm drec) struct-map data-map variant-map sop-map)))))
+        ((eq tag 'struct)
+         (let* ((srec (at it 2))
+                (sn (at srec 0)))
+           (xal-collect-parsed-loop (cdr parsed) defuns
+                                    (cons (cons 'struct srec) tdecls) laws top-other
+                                    def-map (put struct-map sn srec) data-map variant-map
+                                    (xal-reg-struct-ops srec sop-map))))
+        ((eq tag 'data)
+         (let* ((darec (at it 2))
+                (tn (at darec 0))
+                (vs (at darec 1))
+                (tps (at darec 2)))
+           (xal-collect-parsed-loop (cdr parsed) defuns
+                                    (cons (cons 'data darec) tdecls) laws top-other
+                                    def-map struct-map (put data-map tn darec)
+                                    (xal-reg-variants-loop tn vs tps variant-map) sop-map)))
+        ((and (pairp f)
+           (or (xaln-tag-p f 'law)
+             (xaln-tag-p f 'bidi-law)
+             (xaln-tag-p f 'verify-theorem))
+           (fx>= (xal-proper-list-len f) 5)
+           (symbolp (cadr f)))
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls (cons f laws) top-other
+                                  def-map struct-map data-map variant-map sop-map))
+        ((and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'extern-c) (xaln-tag-p f 'export-c)))
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws top-other
+                                  def-map struct-map data-map variant-map sop-map))
+        (t
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws (cons f top-other)
+                                  def-map struct-map data-map variant-map sop-map))))))
+
+;; Prepends an element to a small list only if it is not already present.
+(def (xal-add-uniq a) ((x a) (xs (list a))) -> (list a)
+  (if (member x xs) xs (cons x xs)))
+
+;; Walks an expression worklist to collect all distinct user-defined functions called in a body.
+(def xal-collect-calls-loop (stk def-map acc)
+  (if (null stk)
+    acc
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (if (not (pairp expr))
+        (xal-collect-calls-loop rem def-map acc)
+        (let ((hd (car expr)))
+          (cond
+            ((not (symbolp hd))
+             (xal-collect-calls-loop (xal-rev-append expr rem) def-map acc))
+            ((eq hd 'quote)
+             (xal-collect-calls-loop rem def-map acc))
+            ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (pairp (cdr expr)))
+             (let* ((binds (cadr expr))
+                    (body (cddr expr))
+                    (stk1 (xal-rev-append body rem))
+                    (stk2 (if (xal-proper-list-p binds)
+                            (xal-push-bind-vals binds stk1)
+                            stk1)))
+               (xal-collect-calls-loop stk2 def-map acc)))
+            ((and (or (eq hd 'mv-let) (eq hd 'bind)) (pairp (cdr expr)) (pairp (cddr expr)))
+             (xal-collect-calls-loop (xal-rev-append (cddr expr) rem) def-map acc))
+            ((and (eq hd 'lambda) (pairp (cdr expr)) (pairp (cddr expr)))
+             (let* ((rest (cddr expr))
+                    (body (if (and (pairp rest) (xal-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
+                            (cddr rest)
+                            rest)))
+               (xal-collect-calls-loop (xal-rev-append body rem) def-map acc)))
+            ((eq hd 'cond)
+             (xal-collect-calls-loop (xal-push-cond-clauses (cdr expr) rem) def-map acc))
+            ((and (eq hd 'case) (pairp (cdr expr)))
+             (let* ((scrut (cadr expr))
+                    (stk1 (xal-push-case-clauses (cddr expr) rem)))
+               (xal-collect-calls-loop (cons scrut stk1) def-map acc)))
+            ((and (eq hd 'match) (pairp (cdr expr)))
+             (let* ((scrut (cadr expr))
+                    (mr (xal-push-match-clauses (cddr expr) rem))
+                    (stk1 (if (car mr) (cdr mr) (xal-push-case-clauses (cddr expr) rem))))
+               (xal-collect-calls-loop (cons scrut stk1) def-map acc)))
+            (t
+             (let ((acc1 (if (has def-map hd) (xal-add-uniq hd acc) acc)))
+               (if (xal-proper-list-p (cdr expr))
+                 (xal-collect-calls-loop (xal-rev-append (cdr expr) rem) def-map acc1)
+                 (xal-collect-calls-loop rem def-map acc1))))))))))
+
+;; Omit functions without callees so the SCC pass can skip terminal edges.
+(def xal-build-callgraph-loop ((defuns (list any)) def-map (cg xal-SymListUMap)) -> xal-SymListUMap
+  (if (null defuns)
+    cg
+    (let* ((d (car defuns))
+           (nm (at d 0))
+           (body (at d 2))
+           (callees (xal-collect-calls-loop body def-map nil)))
+      (xal-build-callgraph-loop (cdr defuns) def-map (if (null callees) cg (put cg nm callees))))))
+
+;; Strips direct self-edges from the call graph to isolate cross-function dependencies.
+(def xal-build-noself-cg-loop (defuns cg acc)
+  (if (null defuns)
+    acc
+    (let* ((nm (at (car defuns) 0))
+           (callees (xal-remove-sym nm (get cg nm) nil)))
+      (xal-build-noself-cg-loop (cdr defuns) cg (put acc nm callees)))))
+
+;; Gabow's SCC walk keeps pending edge lists and symbol finish markers on
+;; the DFS stack. Active vertices retain their preorder until their component
+;; closes. Candidates contains the possible roots in descending preorder.
+;; Pops Gabow SCC root candidates with higher preorder numbers when a back-edge merges components.
+(def xal-scc-trim (candidates preorder)
+  (if (fx> (cdar candidates) preorder)
+    (xal-scc-trim (cdr candidates) preorder)
+    candidates))
+
+;; Pops vertices of a multi-node strongly connected component and marks every member as mutually recursive.
+(def xal-scc-close (active root seen cyclic)
+  (let* ((fn (caar active))
+         (rest (cdr active))
+         (seen1 (put seen fn 'done))
+         (cyclic1 (put cyclic fn 'mutual)))
+    (if (eq fn root)
+      (vec rest seen1 cyclic1)
+      (xal-scc-close rest root seen1 cyclic1))))
+
+;; Tail-recursive Gabow DFS pass over the call graph identifying self-recursive and mutually recursive fns.
+(def xal-scc-scan (stack cg seen active candidates preorder cyclic)
+  (let* ((item (car stack))
+         (rest (cdr stack)))
+    (cond
+      ((null stack) (cons seen cyclic))
+      ((null item) (xal-scc-scan rest cg seen active candidates preorder cyclic))
+      ((symbolp item)
+       (cond
+         ((not (eq item (caar candidates)))
+          (xal-scc-scan rest cg seen active candidates preorder cyclic))
+         ((eq item (caar active))
+          (xal-scc-scan rest cg (put seen item 'done) (cdr active) (cdr candidates) preorder
+            (if (member item (get cg item)) (put cyclic item 'self) cyclic)))
+         (t
+          (let ((closed (xal-scc-close active item seen cyclic)))
+            (xal-scc-scan rest cg (at closed 1) (at closed 0) (cdr candidates) preorder
+              (at closed 2))))))
+      (t
+       (let* ((fn (car item))
+              (pending (if (null (cdr item)) rest (cons (cdr item) rest)))
+              (index (get seen fn)))
+         (cond
+           ((numberp index)
+            (xal-scc-scan pending cg seen active (xal-scc-trim candidates index) preorder cyclic))
+           ((null index)
+            (let ((outgoing (get cg fn)))
+              (if (null outgoing)
+                (xal-scc-scan pending cg seen active candidates preorder cyclic)
+                (let ((entry (cons fn preorder)))
+                  (xal-scc-scan (cons outgoing (cons fn pending)) cg (put seen fn preorder)
+                    (cons entry active) (cons entry candidates) (fx+ preorder 1) cyclic)))))
+           (t (xal-scc-scan pending cg seen active candidates preorder cyclic))))))))
+
+;; A root whose callees are all leaves cannot be in a component with a cycle.
+(def xal-scc-nonterminal-edge-p (edges cg)
+  (and (not (null edges))
+       (or (has cg (car edges))
+           (xal-scc-nonterminal-edge-p (cdr edges) cg))))
+
+;; Launches Gabow SCC scans from each unvisited function that has at least one non-leaf callee.
+(def xal-find-cycles-loop (defuns cg seen cyclic)
+  (if (null defuns)
+    cyclic
+    (let* ((fn (at (car defuns) 0))
+           (outgoing (get cg fn)))
+      (if (and (not (has seen fn)) (xal-scc-nonterminal-edge-p outgoing cg))
+        (let* ((entry (cons fn 1))
+               (scan (xal-scc-scan (list outgoing fn) cg (put seen fn 1)
+                       (list entry) (list entry) 2 cyclic)))
+          (xal-find-cycles-loop (cdr defuns) cg (car scan) (cdr scan)))
+        (xal-find-cycles-loop (cdr defuns) cg seen cyclic)))))
+
+;; Computes the map of all self-recursive and mutually recursive functions requiring termination fuel or wf.
+(def xal-find-cycles (defuns cg)
+  (xal-find-cycles-loop defuns cg (map) (map)))
+
+;; Add a caller to each callee's reverse edge list, used only when a recursive component exists.
+(def- xal-add-caller ((deps xal-SymList) (caller sym) (rev xal-SymListUMap)) -> xal-SymListUMap
+  (if (null deps)
+    rev
+    (let* ((callee (car deps))
+           (callers (get rev callee)))
+      (xal-add-caller (cdr deps) caller (put rev callee (cons caller callers))))))
+
+;; Reverse the call graph so needs-fuel reaches callers without rescanning unrelated definitions.
+(def- xal-reverse-callgraph ((fns xal-SymList) cg (rev xal-SymListUMap)) -> xal-SymListUMap
+  (if (null fns)
+    rev
+    (let ((caller (car fns)))
+      (xal-reverse-callgraph (cdr fns) cg (xal-add-caller (get cg caller) caller rev)))))
+
+;; Seed a reachability worklist with the neighbors of already-marked recursive definitions.
+(def- xal-fuel-seed ((roots xal-SymList) edges (work xal-SymList)) -> xal-SymList
+  (if (null roots)
+    work
+    (xal-fuel-seed (cdr roots) edges (xal-rev-append (get edges (car roots)) work))))
+
+;; Visit each reached definition once; a non-nil domain limits the walk to fuel-taking functions.
+(def- xal-fuel-reach ((work xal-SymList) edges domain marked)
+  (if (null work)
+    marked
+    (let ((name (car work))
+          (rest (cdr work)))
+      (if (or (has marked name) (and (not (null domain)) (not (has domain name))))
+        (xal-fuel-reach rest edges domain marked)
+        (xal-fuel-reach (xal-rev-append (get edges name) rest) edges domain (put marked name t))))))
+
+;; Partition defuns:
+;;  1) pure-nonfuel: not in nf (emitted in topological order, NO fuel arg)
+;;  2) mutual-fuel: in cyc-map OR (in nf and called by some mutual-fuel fn)
+;;  3) wrapper-fuel: in nf and not in mutual-fuel (emitted after mutual block)
+;; Compute both fuel closures without changing function emission order or the SCC classification.
+(def- xal-fuel-closures (cg cyc)
+  (if (fx= (len cyc) 0)
+    (values cyc cyc)
+    (let* ((roots (map-keys cyc))
+           (rev (xal-reverse-callgraph (map-keys cg) cg (map)))
+           (nf (xal-fuel-reach (xal-fuel-seed roots rev nil) rev nil cyc))
+           (mut (xal-fuel-reach (xal-fuel-seed roots cg nil) cg nf cyc)))
+      (values nf mut))))
+
+;; Topological sort for acyclic subsets of defuns
+;; Checks whether all tracked dependencies of a function or type have already been emitted.
+(def (xal-deps-ready-p k v) ((deps (list k)) (allowed (map k v)) (emitted (map k v))) -> bool
+  (if (null deps)
+    t
+    (let ((d (car deps)))
+      (if (and (has allowed d) (not (has emitted d)))
+        nil
+        (xal-deps-ready-p (cdr deps) allowed emitted)))))
+
+;; Selects the first remaining function whose in-subset callees are already emitted, preserving source order.
+(def xal-topo-pick (rem allowed emitted cg skipped)
+  (if (null rem)
+    (cons nil (reverse skipped))
+    (let* ((d (car rem))
+           (nm (at d 0)))
+      (if (xal-deps-ready-p (get cg nm) allowed emitted)
+        (cons d (xal-append-fast (reverse skipped) (cdr rem)))
+        (xal-topo-pick (cdr rem) allowed emitted cg (cons d skipped))))))
+
+;; Repeatedly picks ready definitions to topologically sort an acyclic subset of functions.
+(def xal-topo-sort-loop (rem allowed emitted cg acc)
+  (if (null rem)
+    (reverse acc)
+    (let* ((d0 (car rem))
+           (nm0 (at d0 0)))
+      (if (xal-deps-ready-p (get cg nm0) allowed emitted)
+        (xal-topo-sort-loop (cdr rem) allowed (put emitted nm0 t) cg (cons d0 acc))
+        (let ((pick (xal-topo-pick (cdr rem) allowed emitted cg (list d0))))
+          (if (null (car pick))
+            ;; Fallback (should not happen on acyclic subset): emit remaining in source order
+            (xal-append-fast (reverse acc) rem)
+            (let* ((d (car pick))
+                   (nm (at d 0)))
+              (xal-topo-sort-loop (cdr pick) allowed (put emitted nm t) cg (cons d acc)))))))))
+
+;; Indexes the names of a defun subset into a fast membership map for topological sorting.
+(def xal-build-allowed-map ((defuns (list any)) (m xal-SymUSet)) -> xal-SymUSet
+  (if (null defuns)
+    m
+    (xal-build-allowed-map (cdr defuns) (put m (at (car defuns) 0) t))))
+
+;; Emits an acyclic list of functions in callee-before-caller order required by Lean 4.
+(def xal-topo-sort (defuns cg)
+  (xal-topo-sort-loop defuns (xal-build-allowed-map defuns (map)) (map) cg nil))
+
+;; Type Declaration Validation (duplicate variant / type names) & Dependency Topo-Sort
+;; Rejects duplicate constructor names across `data` declarations to prevent ambiguous tag/pattern lowering.
+(def xal-check-dup-variants-in-vs (tname vs seen)
+  (if (null vs)
+    (cons t seen)
+    (let ((vn (at (car vs) 0)))
+      (if (has seen vn)
+        (cons nil (cat "duplicate data variant '" (str vn) "' in data "
+                       (str tname) " (already declared in " (str (get seen vn)) ")"))
+        (xal-check-dup-variants-in-vs tname (cdr vs) (put seen vn tname))))))
+
+;; Validates that all struct/data type names and ADT constructor names are globally unique.
+(def xal-check-dup-tdecls-loop (tdecls seen-types seen-variants)
+  (if (null tdecls)
+    (cons t nil)
+    (let* ((td (car tdecls))
+           (kind (car td))
+           (rec (cdr td))
+           (tname (at rec 0)))
+      (if (has seen-types tname)
+        (cons nil (cat "duplicate type declaration: " (str tname)))
+        (let ((st2 (put seen-types tname t)))
+          (if (eq kind 'data)
+            (xal-let-ok ((vr (xal-check-dup-variants-in-vs tname (at rec 1) seen-variants)))
+              (xal-check-dup-tdecls-loop (cdr tdecls) st2 vr))
+            (xal-check-dup-tdecls-loop (cdr tdecls) st2 seen-variants)))))))
+
+;; Extracts the declared type name from a tagged `(struct . rec)` or `(data . rec)` declaration.
+(def xal-tdecl-name (td)
+  (at (cdr td) 0))
+
+;; Maps every declared struct/data type name to t for type-dependency resolution.
+(def xal-build-tdecl-name-map ((tdecls (list any)) (m xal-SymUSet)) -> xal-SymUSet
+  (if (null tdecls)
+    m
+    (xal-build-tdecl-name-map (cdr tdecls) (put m (xal-tdecl-name (car tdecls)) t))))
+
+;; Collects non-self references to user-declared types inside a single type expression.
+(def xal-collect-ty-deps (ty self-name tmap acc)
+  (cond
+    ((symbolp ty)
+     (if (and (not (eq ty self-name)) (has tmap ty))
+       (xal-add-uniq ty acc)
+       acc))
+    ((and (pairp ty) (xal-proper-list-p ty))
+     (xal-collect-tylist-deps ty self-name tmap acc))
+    (t acc)))
+
+;; Collects user-type dependencies across a list of field or argument type expressions.
+(def xal-collect-tylist-deps (tys self-name tmap acc)
+  (if (null tys)
+    acc
+    (xal-collect-tylist-deps (cdr tys) self-name tmap
+      (xal-collect-ty-deps (car tys) self-name tmap acc))))
+
+;; Collects user-type dependencies referenced across all variants of a `data` declaration.
+(def xal-collect-variants-deps (vs self-name tmap acc)
+  (if (null vs)
+    acc
+    (xal-collect-variants-deps (cdr vs) self-name tmap
+      (xal-collect-tylist-deps (at (car vs) 2) self-name tmap acc))))
+
+;; Constructs the dependency graph among user-declared struct and data types for emission ordering.
+(def xal-build-tdecl-deps ((tdecls (list any)) (tmap xal-SymSet) (depmap xal-SymListUMap)) -> xal-SymListUMap
+  (if (null tdecls)
+    depmap
+    (let* ((td (car tdecls))
+           (kind (car td))
+           (rec (cdr td))
+           (tn (at rec 0))
+           (deps (if (eq kind 'data)
+                   (xal-collect-variants-deps (at rec 1) tn tmap nil)
+                   (xal-collect-tylist-deps (at rec 2) tn tmap nil))))
+      (xal-build-tdecl-deps (cdr tdecls) tmap (put depmap tn deps)))))
+
+;; Picks the next struct/data declaration whose referenced user types have already been emitted.
+(def xal-tdecl-topo-pick (rem allowed emitted depmap skipped)
+  (if (null rem)
+    (cons nil (reverse skipped))
+    (let* ((td (car rem))
+           (tn (xal-tdecl-name td)))
+      (if (xal-deps-ready-p (get depmap tn) allowed emitted)
+        (cons td (xal-append-fast (reverse skipped) (cdr rem)))
+        (xal-tdecl-topo-pick (cdr rem) allowed emitted depmap (cons td skipped))))))
+
+;; Topologically sorts type declarations and fails closed on cyclic mutual type dependencies.
+(def xal-tdecl-topo-sort-loop (rem allowed emitted depmap acc)
+  (if (null rem)
+    (cons t (reverse acc))
+    (let ((pick (xal-tdecl-topo-pick rem allowed emitted depmap nil)))
+      (if (null (car pick))
+        (cons nil (cat "cyclic type dependency involving: " (str (xal-tdecl-name (car rem)))))
+        (let* ((td (car pick))
+               (tn (xal-tdecl-name td)))
+          (xal-tdecl-topo-sort-loop (cdr pick) allowed (put emitted tn t) depmap (cons td acc)))))))
+
+;; Orders struct and data declarations so Lean sees every referenced type before its dependents.
+(def xal-topo-sort-tdecls (tdecls)
+  (let* ((tmap (xal-build-tdecl-name-map tdecls (map)))
+         (depmap (xal-build-tdecl-deps tdecls tmap (map))))
+    (xal-tdecl-topo-sort-loop tdecls tmap (map) depmap nil)))
+
+;; Pure-Int Expression Detector (for optional unboxed Int -> Int sibling emission)
+;; Returns the 61-bit fixnum wrap modulus 2^61 computed via bigints to avoid fixnum overflow.
+(def xal-fx-mod-const ()
+  (* (* 1048576 1048576) 2097152))
+
+;; Returns the signed 61-bit fixnum half-range 2^60.
+(def xal-fx-half-const ()
+  (* (* 1048576 1048576) 1048576))
+
+;; Recognizes division and modulo operators that require nonzero divisors for total Int companions.
+(def xal-div-op-p (op)
+  (case op
+    (/ t) (mod t) (fx/ t) (fxmod t)
+    (else nil)))
+
+;; Distinguishes fixnum division/modulo (whose divisor wraps mod 2^61) from unbounded division.
+(def xal-fx-div-op-p (op)
+  (case op
+    (fx/ t) (fxmod t)
+    (else nil)))
+
+;; Tests whether a literal divisor evaluates to zero (including multiples of 2^61 for fixnum ops).
+(def xal-zero-lit-p (expr is-fx)
+  (and (numberp expr)
+       (if is-fx
+         (= (mod expr (xal-fx-mod-const)) 0)
+         (= expr 0))))
+
+;; Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero.
+(def xal-nonzero-lit-p (expr is-fx)
+  (and (numberp expr)
+       (not (xal-zero-lit-p expr is-fx))))
+
+;; Recognizes integer arithmetic/bitwise operators that strictly accept two arguments.
+(def xal-int-bin-only-op-p (op)
+  (case op
+    (/ t) (mod t) (fx/ t) (fxmod t)
+    (fxand t) (fxor t) (fxxor t) (fxshl t) (fxshr t) (fxmulhi t)
+    (else nil)))
+
+;; Recognizes integer arithmetic and bitwise operators eligible for unboxed Lean `Int` companion emission.
+(def xal-int-arith-op-p (op)
+  (case op
+    (+ t) (- t) (* t) (/ t) (mod t)
+    (fx+ t) (fx- t) (fx* t) (fx/ t) (fxmod t)
+    (fxand t) (fxor t) (fxxor t) (fxshl t) (fxshr t) (fxmulhi t)
+    (else nil)))
+
+;; Recognizes numeric comparison operators eligible as conditions inside unboxed `Int` expressions.
+(def xal-int-cmp-op-p (op)
+  (case op
+    (< t) (> t) (<= t) (>= t) (= t)
+    (fx< t) (fx> t) (fx<= t) (fx>= t) (fx= t)
+    (else nil)))
+
+;; Checks whether an `if` test is a binary integer comparison over pure-Int subexpressions.
+(def xal-pure-int-cond-p (expr vars)
+  (and (pairp expr)
+       (symbolp (car expr))
+       (xal-int-cmp-op-p (car expr))
+       (fx= (xal-proper-list-len expr) 3)
+       (xal-pure-int-expr-p (nth 1 expr) vars)
+       (xal-pure-int-expr-p (nth 2 expr) vars)))
+
+;; Verifies that every argument expression in an integer operator call is pure-Int.
+(def xal-pure-int-args-p (args vars)
+  (cond
+    ((null args) t)
+    ((xal-pure-int-expr-p (car args) vars)
+     (xal-pure-int-args-p (cdr args) vars))
+    (t nil)))
+
+;; Checks that all let/let* bindings in a pure-Int function have integer-compatible types and values.
+(def xal-pure-int-binds-p (binds vars seq-p)
+  (if (null binds)
+    (cons t vars)
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xal-proper-list-len b) 2))
+                 (xal-let-lhs-parts (car b))
+                 nil)))
+      (if (and (not (null lp))
+               (or (null (at lp 1)) (eq (xal-scalar-kind (at lp 2)) 'int))
+               (xal-pure-int-expr-p (cadr b) vars))
+        (xal-pure-int-binds-p (cdr binds)
+          (if seq-p (cons (at lp 0) vars) vars)
+          seq-p)
+        (cons nil nil)))))
+
+;; Extracts bound variable names from a let binding list to extend the pure-Int variable environment.
+(def xal-bind-names (binds acc)
+  (if (null binds)
+    acc
+    (let* ((b (car binds))
+           (vsym (if (pairp b) (xal-let-lhs-sym (car b)) nil)))
+      (xal-bind-names (cdr binds) (if (null vsym) acc (cons vsym acc))))))
+
+;; Decides whether an expression stays strictly within total unboxed `Int` arithmetic for companion emission.
+(def xal-pure-int-expr-p (expr vars)
+  (cond
+    ((numberp expr) t)
+    ((symbolp expr) (not (null (member expr vars))))
+    ((not (pairp expr)) nil)
+    ((not (symbolp (car expr))) nil)
+    ((not (xal-proper-list-p expr)) nil)
+    (t
+     (let ((hd (car expr))
+           (len (xal-proper-list-len expr)))
+       (cond
+         ((xal-div-op-p hd)
+          (and (fx= len 3)
+               (xal-nonzero-lit-p (nth 2 expr) (xal-fx-div-op-p hd))
+               (xal-pure-int-expr-p (nth 1 expr) vars)))
+         ((xal-int-bin-only-op-p hd)
+          (and (fx= len 3) (xal-pure-int-args-p (cdr expr) vars)))
+         ((xal-int-arith-op-p hd)
+          (and (fx>= len 2) (xal-pure-int-args-p (cdr expr) vars)))
+         ((and (eq hd 'if) (fx= len 4))
+          (and (xal-pure-int-cond-p (nth 1 expr) vars)
+               (xal-pure-int-expr-p (nth 2 expr) vars)
+               (xal-pure-int-expr-p (nth 3 expr) vars)))
+         ((and (or (eq hd 'let) (eq hd 'par-let)) (fx= len 3) (xal-proper-list-p (cadr expr)))
+          (and (xal-let-binds-no-dup-p (cadr expr) (map))
+               (let ((rb (xal-pure-int-binds-p (cadr expr) vars nil)))
+                 (and (car rb)
+                      (xal-pure-int-expr-p (nth 2 expr) (xal-bind-names (cadr expr) vars))))))
+         ((and (eq hd 'let*) (fx= len 3) (xal-proper-list-p (cadr expr)))
+          (let ((rb (xal-pure-int-binds-p (cadr expr) vars t)))
+            (and (car rb) (xal-pure-int-expr-p (nth 2 expr) (cdr rb)))))
+         (t nil))))))
+
+;; Tests whether a function has a single-expression pure-Int body eligible for an unboxed `_int` sibling.
+(def xal-defun-pure-int-p (d)
+  (let ((params (at d 1))
+        (body (at d 2)))
+    (and (fx= (xal-proper-list-len body) 1)
+         (xal-pure-int-expr-p (car body) params))))
+
+;;; ============================================================================
+;;; Section 5: Lean 4 Identifier Sanitizer, String Escaper & Formal Core Prelude
+;;; ============================================================================
+
+;; Identifies Lean 4 reserved words, tactics, and kernel axioms that must be suffixed when sanitizing names.
+(def xal-lean-keyword-p (s)
+  (let ((n (len s)))
+    (if (or (fx< n 2) (fx> n 13))
+      nil
+      (case (at s 0)
+        (97 (or (equal s "abbrev") (equal s "axiom") (equal s "at") (equal s "as") (equal s "admit")))
+        (98 (equal s "by"))
+        (99 (or (equal s "class") (equal s "calc") (equal s "casesOn")))
+        (100 (or (equal s "def") (equal s "do") (equal s "deriving")))
+        (101 (or (equal s "end") (equal s "else") (equal s "example") (equal s "extends") (equal s "exists") (equal s "export")))
+        (102 (or (equal s "fun") (equal s "for") (equal s "from") (equal s "fuel") (equal s "false") (equal s "forall")))
+        (104 (or (equal s "have") (equal s "hiding")))
+        (105 (or (equal s "if") (equal s "in") (equal s "import") (equal s "inductive") (equal s "instance") (equal s "is")))
+        (108 (or (equal s "let") (equal s "lemma")))
+        (109 (or (equal s "match") (equal s "mutual") (equal s "macro")))
+        (110 (or (equal s "namespace") (equal s "noncomputable") (equal s "noConfusion")))
+        (111 (or (equal s "open") (equal s "opaque") (equal s "of")))
+        (112 (or (equal s "partial") (equal s "private") (equal s "protected") (equal s "prop")))
+        (114 (or (equal s "return") (equal s "rec") (equal s "renaming")))
+        (115 (or (equal s "structure") (equal s "section") (equal s "show") (equal s "syntax") (equal s "set_option") (equal s "sorry") (equal s "sorryAx")))
+        (116 (or (equal s "then") (equal s "theorem") (equal s "try") (equal s "true") (equal s "type") (equal s "to")))
+        (117 (or (equal s "universe") (equal s "using")))
+        (118 (equal s "variable"))
+        (119 (or (equal s "with") (equal s "where")))
+        (else nil)))))
+
+;; Checks whether a byte is an ASCII alphanumeric or underscore allowed directly in Lean identifiers.
+(def xal-is-ident-char (c)
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)))
+
+;; Translates Alien punctuation characters (`-`, `?`, `!`, `+`, etc.) into readable Lean identifier fragments.
+(def xal-san-char (c)
+  (cond
+    ((fx= c 45) "_")
+    ((fx= c 46) "_")
+    ((fx= c 47) "_")
+    ((fx= c 63) "_p")
+    ((fx= c 33) "_bang")
+    ((fx= c 43) "_plus")
+    ((fx= c 42) "_star")
+    ((fx= c 61) "_eq")
+    ((fx= c 60) "_lt")
+    ((fx= c 62) "_gt")
+    (t (cat "_c" (str c) "_"))))
+
+;; Sanitizes each byte of a symbol name into a Lean-safe identifier string.
+(def xal-san-loop (s i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let ((c (at s i)))
+      (if (xal-is-ident-char c)
+        (xal-san-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xal-san-loop s (fx+ i 1) n (fx+ i 1) (cons (xal-san-char c) acc1)))))))
+
+;; Maps an Alien top-level or type symbol to a Lean 4 identifier while avoiding keywords and reserved prefixes.
+(def xal-lean-ident (sym)
+  (let* ((raw (if (symbolp sym) (str sym) sym))
+         (san (xal-san-loop raw 0 (len raw) 0 nil))
+         (san1 (if (fx= (len san) 0) "v_empty" san))
+         (c0 (at san1 0))
+         (san2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "v_" san1) san1))
+         (san3 (if (fx= (at san2 0) 95)
+                 (if (or (xal-str-starts-with-p san2 "__xal_")
+                         (xal-str-starts-with-p san2 "_xa_result")
+                         (xal-str-starts-with-p san2 "_h_req")
+                         (equal san2 "_h")
+                         (equal san2 "_"))
+                   (cat "u" san2)
+                   san2)
+                 san2)))
+    (if (xal-lean-keyword-p san3)
+      (cat san3 "_v")
+      san3)))
+
+;; Encode lexical identifiers injectively in a namespace reserved by
+;; xal-lean-ident. A local cannot capture a different local or an emitted helper.
+(def xal-var-encode-loop (raw i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      raw
+      (let ((acc1 (if (fx< start n) (cons (sub raw start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let ((byte (at raw i)))
+      (if (and (xal-is-ident-char byte) (not (fx= byte 95)))
+        (xal-var-encode-loop raw (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub raw start i) acc) acc)))
+          (xal-var-encode-loop raw (fx+ i 1) n (fx+ i 1) (cons (cat "_" (str byte) "_") acc1)))))))
+
+;; Encodes a local variable name injectively into the `__xal_var_` namespace so locals cannot clash or shadow helpers.
+(def xal-lean-var (sym)
+  (let ((raw (str sym)))
+    (cat "__xal_var_" (xal-var-encode-loop raw 0 (len raw) 0 nil))))
+
+;; Escapes quotes, backslashes, and control characters for Lean 4 string literals.
+(def xal-esc-loop (s i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let* ((c (at s i))
+           (esc (case c
+                  (34 "\\\"")
+                  (92 "\\\\")
+                  (10 "\\n")
+                  (13 "\\r")
+                  (9 "\\t")
+                  (else nil))))
+      (if (null esc)
+        (xal-esc-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xal-esc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
+
+;; Wraps an Alien string in escaped double quotes for Lean 4 source emission.
+(def xal-lean-str (s)
+  (cat "\"" (xal-esc-loop s 0 (len s) 0 nil) "\""))
+
+;; Injective model tag of a data variant: the length-prefixed type name fixes the type/variant boundary, so
+;; (data a_b (c)) and (data a (b_c)) get distinct tags (__data_3:a_b:c vs __data_1:a:b_c).  Only this prefix ever
+;; starts a tag; every other AVal.err message is a short fixed word (type, div0, not-fixnum, ...).
+(def xal-data-tag (ty variant)
+  (cat "__data_" (str (len (str ty))) ":" (str ty) ":" (str variant)))
+
+;; Formats a Lean 4 integer literal, parenthesizing negative numbers to prevent application precedence bugs.
+(def xal-lean-int (n)
+  (if (< n 0)
+    (cat "(" (str n) ")")
+    (str n)))
+
+;; Lists wildcard patterns for every `AVal` constructor to auto-generate off-diagonal `decAVal` branches.
+(def xal-aval-ctor-pats ()
+  (list ".nil" ".int _" ".float _" ".str _" ".sym _" ".pair _ _"
+        ".vec _" ".rawStruct _ _ _" ".i64vec _" ".f64vec _" ".f32vec _" ".i32vec _" ".u8vec _"
+        ".map _" ".err _" ".strbuf _"))
+
+;; Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix.
+(def xal-decaval-fragments (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xal-decaval-fragments (cdr ps)
+        (cons (cons (cat "  | " p ", ") (cat p " => isFalse (by intro h; cases h)\n")) acc)))))
+
+;; Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry.
+(def xal-decaval-offdiag-inner (p1 all acc)
+  (if (null all)
+    acc
+    (let ((p2 (car all)))
+      (xal-decaval-offdiag-inner p1 (cdr all)
+        (if (eq p1 p2) acc (cons (cdr p2) (cons (car p1) acc)))))))
+
+;; Assemble the complete matrix in one final join to keep Lean branch order stable.
+(def xal-decaval-offdiag-loop (ps all acc)
+  (if (null ps)
+    (bytes-concat (reverse acc))
+    (xal-decaval-offdiag-loop (cdr ps) all
+      (xal-decaval-offdiag-inner (car ps) all acc))))
+
+;; Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all.
+(def xal-emit-decaval-offdiag ()
+  (let ((ps (xal-decaval-fragments (xal-aval-ctor-pats) nil)))
+    (xal-decaval-offdiag-loop ps ps nil)))
+
+;; Wave-T11 `fixnump` prelude chunk: `t` exactly for an exact integer inside Alien's 61-bit tagged-fixnum range
+;; [-2^60, 2^60 - 1], so a wider BigInt, a float and every non-number are nil and a true `fixnump` test soundly
+;; narrows an `int` or `num` value into the `i64` domain.
+(def- xal-emit-prelude-fix61 () -> str
+  (bytes-concat (list
+    "@[simp] def aIsFix61 : AVal -> AVal\n"
+    "  | AVal.int n => if decide (-1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975) then aTrue else AVal.nil\n"
+    "  | _ => AVal.nil\n")))
+
+;; Declare the boxed value type shared by the model and the generated definitions.
+(def- xal-emit-prelude-aval () -> str
+  (bytes-concat (list
+    "set_option linter.unusedVariables false\n"
+    "set_option linter.unusedSectionVars false\n\n"
+    "inductive AVal where\n"
+    "  | nil : AVal\n"
+    "  | int : Int -> AVal\n"
+    "  | float : UInt64 -> AVal\n"
+    "  | str : List UInt8 -> AVal\n"
+    "  | sym : String -> AVal\n"
+    "  | pair : AVal -> AVal -> AVal\n"
+    "  | vec : List AVal -> AVal\n"
+    "  | rawStruct : Nat -> String -> List AVal -> AVal\n"
+    "  | i64vec : List Int -> AVal\n"
+    "  | f64vec : List UInt64 -> AVal\n"
+    "  | f32vec : List UInt32 -> AVal\n"
+    "  | i32vec : List Int -> AVal\n"
+    "  | u8vec : List Int -> AVal\n"
+    "  | map : List (AVal × AVal) -> AVal\n"
+    "  | err : String -> AVal\n"
+    "  | strbuf : List UInt8 -> AVal\n"
+    "  deriving Repr, BEq\n\n"))
+)
+
+;; Emit structural DecidableEq for AVal separately from runtime value equality.
+(def- xal-emit-prelude-decidable-equality () -> str
+  (bytes-concat (list
+    "mutual\n"
+    "def decAVal : (a b : AVal) -> Decidable (a = b)\n"
+    "  | .nil, .nil => isTrue rfl\n"
+    "  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .pair a1 a2, .pair b1 b2 =>\n"
+    "    match decAVal a1 b1, decAVal a2 b2 with\n"
+    "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n"
+    "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n"
+    "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n"
+    "  | .vec xs, .vec ys =>\n"
+    "    match decAValList xs ys with\n"
+    "    | isTrue h => isTrue (by subst h; rfl)\n"
+    "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys =>\n"
+    "    if hk : k1 = k2 then\n"
+    "      if ht : t1 = t2 then\n"
+    "        match decAValList xs ys with\n"
+    "        | isTrue h => isTrue (by subst hk; subst ht; subst h; rfl)\n"
+    "        | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n"
+    "      else isFalse (by intro he; cases he; exact ht rfl)\n"
+    "    else isFalse (by intro he; cases he; exact hk rfl)\n"
+    "  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .map xs, .map ys =>\n"
+    "    match decAValPairs xs ys with\n"
+    "    | isTrue h => isTrue (by subst h; rfl)\n"
+    "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    "  | .strbuf a, .strbuf b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n"
+    (xal-emit-decaval-offdiag)
+    "def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n"
+    "  | [], [] => isTrue rfl\n"
+    "  | x :: xs, y :: ys =>\n"
+    "    match decAVal x y, decAValList xs ys with\n"
+    "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n"
+    "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n"
+    "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n"
+    "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n"
+    "def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)\n"
+    "  | [], [] => isTrue rfl\n"
+    "  | (k1, v1) :: xs, (k2, v2) :: ys =>\n"
+    "    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with\n"
+    "    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)\n"
+    "    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)\n"
+    "    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)\n"
+    "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n"
+    "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n"
+    "end\n\n"
+    "instance : DecidableEq AVal := decAVal\n\n"))
+)
+
+;; Declare the abstract interpreter for unmodelled values and the basic truth predicates.
+(def- xal-emit-prelude-interpretation () -> str
+  (bytes-concat (list
+    "instance : Inhabited AVal := ⟨AVal.nil⟩\n"
+    "-- Unspecified operations take an explicit interpretation, with no global instance or default result.\n"
+    "class AValModel where\n"
+    "  unmodelled : String -> AVal -> AVal\n"
+    "  isPid : AVal -> Bool\n"
+    "  isUnmodelledTag : String -> AVal -> Bool\n\n"
+    "variable [AValModel]\n\n"
+    "def aUnmodelled (tag : String) (v : AVal) : AVal := AValModel.unmodelled tag v\n\n"
+    "-- Arithmetic over two UNVALIDATED ints could operate on floats at runtime; leave its result unspecified.\n"
+    "def aUtdInt (op : String) (a b : Int) : Int :=\n"
+    "  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with\n"
+    "  | AVal.int n => n\n"
+    "  | _ => 0\n\n"
+    "abbrev aTrue : AVal := AVal.sym \"t\"\n"
+    "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n"
+    "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n"
+    "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n"
+    "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n"))
+)
+
+;; Emit exact arithmetic, wrapped fixnum operations, and scalar comparisons.
+(def- xal-emit-prelude-numbers () -> str
+  (bytes-concat (list
+    "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fmod a b) | _, _ => AVal.err \"type\"\n"
+    "abbrev aFxModVal : Int := 2305843009213693952\n"
+    "abbrev aFxHalf   : Int := 1152921504606846976\n"
+    "@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)\n"
+    "@[simp] def aFxWrap (n : Int) : Int :=\n"
+    "  let m := Int.emod n aFxModVal\n"
+    "  if m >= aFxHalf then m - aFxModVal else m\n"
+    "@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n"
+    "@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n"
+    "@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n"
+    "-- rt_b_fxmulhi: floor(a * b / 2^60) of the exact product, wrapped like fx* (only -2^60 * -2^60 wraps).\n"
+    "@[simp] def aFxMulHiInt (a b : Int) : Int := aFxWrap (Int.fdiv (aFxWrap a * aFxWrap b) aFxHalf)\n"
+    "@[simp] def aFxDivInt (a b : Int) : Int :=\n"
+    "  let b' := aFxWrap b\n"
+    "  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n"
+    "@[simp] def aFxModInt (a b : Int) : Int :=\n"
+    "  let b' := aFxWrap b\n"
+    "  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')\n"
+    "@[simp] def aFxAndInt (a b : Int) : Int :=\n"
+    "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))\n"
+    "@[simp] def aFxOrInt (a b : Int) : Int :=\n"
+    "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))\n"
+    "@[simp] def aFxXorInt (a b : Int) : Int :=\n"
+    "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))\n"
+    "@[simp] def aFxShlInt (a b : Int) : Int :=\n"
+    "  let s := (Int.emod (aFxWrap b) 64).toNat\n"
+    "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))\n"
+    "@[simp] def aFxShrInt (a b : Int) : Int :=\n"
+    "  let s := (Int.emod (aFxWrap b) 64).toNat\n"
+    "  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))\n"
+    "@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxMulHi : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulHiInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxShlLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShlInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxShrLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShrInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n"
+    "@[simp] def aEq : AVal -> AVal -> AVal\n"
+    "  | AVal.nil, AVal.nil => aTrue\n"
+    "  | AVal.sym a, AVal.sym b => aBool (decide (a = b))\n"
+    "  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n"
+    "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n"
+    "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n"
+    "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n"
+    "  | _, _ => AVal.err \"eq-heap\"\n"))
+)
+
+;; Emit recursive value equality and the NaN scans used by equality and map operations.
+(def- xal-emit-prelude-value-equality () -> str
+  (bytes-concat (list
+    "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n"
+    "  | [] => false\n"
+    "  | hd :: tl => p hd || aPairListAny p tl\n"
+    "@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n"
+    "  | [] => true\n"
+    "  | hd :: tl => p hd && aPairListAll p tl\n"
+    "@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool\n"
+    "  | [], [] => true\n"
+    "  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys\n"
+    "  | _, _ => false\n"
+    "@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool\n"
+    "  | [], [] => true\n"
+    "  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys\n"
+    "  | _, _ => false\n"
+    "mutual\n"
+    "@[simp] def aValEq : AVal -> AVal -> Bool\n"
+    "  | .nil, .nil => true\n"
+    "  | .int a, .int b => decide (a = b)\n"
+    "  | .float a, .float b => Float.ofBits a == Float.ofBits b\n"
+    "  | .str a, .str b => decide (a = b)\n"
+    "  | .sym a, .sym b => decide (a = b)\n"
+    "  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2\n"
+    "  | .vec xs, .vec ys => aValListEq xs ys\n"
+    "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2) && aValListEq xs ys\n"
+    "  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t') && aValListEq xs ys\n"
+    "  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t) && aValListEq xs ys\n"
+    "  | .i64vec xs, .i64vec ys => decide (xs = ys)\n"
+    "  | .f64vec xs, .f64vec ys => aF64ListEq xs ys\n"
+    "  | .f32vec xs, .f32vec ys => aF32ListEq xs ys\n"
+    "  | .i32vec xs, .i32vec ys => decide (xs = ys)\n"
+    "  | .u8vec xs, .u8vec ys => decide (xs = ys)\n"
+    "  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys\n"
+    "  | .err a, .err b => decide (a = b)\n"
+    "  | _, _ => false\n"
+    "@[simp] def aValListEq : List AVal -> List AVal -> Bool\n"
+    "  | [], [] => true\n"
+    "  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys\n"
+    "  | _, _ => false\n"
+    "@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n"
+    "  | [], _ => true\n"
+    "  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys\n"
+    "@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool\n"
+    "  | [], _, _ => false\n"
+    "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n"
+    "end\n"
+    "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n"
+    "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n"
+    "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n"
+    "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n"
+    "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n"
+    "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n"
+    "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n"
+    "  | [] => false\n"
+    "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n"
+    "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n"
+    "  | [] => false\n"
+    "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n"
+    "mutual\n"
+    "-- A builder is also opaque here: runtime `equal` on a strbuf is unspecified, so every comparison with one\n"
+    "-- (equal, case, assoc, member, map keys) stays model-dependent.\n"
+    "@[simp] def aHasNaN : AVal -> Bool\n"
+    "  | .float b => aF64IsNaN b\n"
+    "  | .strbuf _ => true\n"
+    "  | .f64vec xs => aF64ListHasNaN xs\n"
+    "  | .f32vec xs => aF32ListHasNaN xs\n"
+    "  | .pair a b => aHasNaN a || aHasNaN b\n"
+    "  | .vec xs => aHasNaNList xs\n"
+    "  | .rawStruct _ _ xs => aHasNaNList xs\n"
+    "  | .map xs => aHasNaNPairs xs\n"
+    "  | _ => false\n"
+    "@[simp] def aHasNaNList : List AVal -> Bool\n"
+    "  | [] => false\n"
+    "  | x :: xs => aHasNaN x || aHasNaNList xs\n"
+    "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n"
+    "  | [] => false\n"
+    "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n"
+    "end\n"))
+)
+
+;; Recognize the length-prefixed marker used for runtime ADT tags.
+(def- xal-emit-prelude-data-tag-marker () -> str
+  (bytes-concat (list
+    "@[simp] def aIsDataTagStr (s : String) : Bool :=\n"
+    "  match s.toList with\n"
+    "  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true\n"
+    "  | _ => false\n"))
+)
+
+;; Emit guarded equality, pattern matching, and basic pair and predicate operations.
+(def- xal-emit-prelude-matching () -> str
+  (bytes-concat (list
+    "mutual\n"
+    "@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool\n"
+    "  | .err s, .int _ => aIsDataTagStr s\n"
+    "  | .int _, .err s => aIsDataTagStr s\n"
+    "  | .pair a1 a2, .pair b1 b2 => aHasDataTagIntCmp a1 b1 || aHasDataTagIntCmp a2 b2\n"
+    "  | .vec xs, .vec ys => decide (xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+    "  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t' ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+    "  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+    "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2 ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n"
+    "  | .map xs, .map ys => aHasDataTagIntCmpMap xs ys\n"
+    "  | _, _ => false\n"
+    "@[simp] def aHasDataTagIntCmpList : List AVal -> List AVal -> Bool\n"
+    "  | [], [] => false\n"
+    "  | x :: xs, y :: ys => aHasDataTagIntCmp x y || aHasDataTagIntCmpList xs ys\n"
+    "  | _, _ => false\n"
+    "@[simp] def aHasDataTagIntCmpMap : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n"
+    "  | [], _ => false\n"
+    "  | (k, v) :: rest, ys => aPairListAny (fun q => aHasDataTagIntCmp k q.1 || aHasDataTagIntCmp v q.2) ys || aHasDataTagIntCmpMap rest ys\n"
+    "end\n"
+    "@[simp] def aEqual (a b : AVal) : AVal :=\n"
+    "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n"
+    "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n"
+    "  else aBool (aValEq a b)\n"
+    "-- An undecidable key comparison yields a marker over the scrutinee AND every remaining key: a 1-element list\n"
+    "-- keeps the single-key \"case-opaque\" form expected by `alien-fuzz`'s `aCaseHit_int`, while multi-key lists use\n"
+    "-- \"case-opaque-list\" over the remaining vector so neither later keys nor a 1-key vector can collide.\n"
+    "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n"
+    "  | [] => AVal.nil\n"
+    "  | [k] =>\n"
+    "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n"
+    "    else if aValEq sc k then aTrue\n"
+    "    else AVal.nil\n"
+    "  | k :: k2 :: rest =>\n"
+    "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque-list\" (AVal.pair sc (AVal.vec (k :: k2 :: rest)))\n"
+    "    else if aValEq sc k then aTrue\n"
+    "    else aCaseHit sc (k2 :: rest)\n"
+    "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n"
+    "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n"
+    "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n"
+    "  | some false, _ => some false\n"
+    "  | some true, b => b\n"
+    "  | none, some false => some false\n"
+    "  | none, _ => none\n"
+    "@[simp] def aPatOr : Option Bool -> Option Bool -> Option Bool\n"
+    "  | some true, _ => some true\n"
+    "  | some false, b => b\n"
+    "  | none, _ => none\n"
+    "-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while\n"
+    "-- an undecidable (none) test yields the model-dependent marker u, so BOTH the arm body and the fallthrough stay\n"
+    "-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.\n"
+    "@[simp] def aPatTake : Option Bool -> AVal -> AVal\n"
+    "  | some true, _ => aTrue\n"
+    "  | some false, _ => AVal.nil\n"
+    "  | none, u => u\n\n"
+    "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n"
+    "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n"
+    "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n"
+    "@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil\n"
+    "@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)\n"
+    "@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)\n"
+    "@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)\n"
+    "@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)\n"
+    "@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)\n"
+    "@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil\n"
+    "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n"
+    "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n"
+    (xal-emit-prelude-fix61)
+    "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil\n"
+    "@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil\n\n"))
+)
+
+;; Emit map operations and the disjoint-key rewrite laws in the equality stage.
+(def- xal-emit-prelude-maps () -> str
+  (bytes-concat (list
+    "-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n"
+    "@[simp] def aKeyEq : AVal -> AVal -> Bool\n"
+    "  | .sym x, .sym y => decide (x = y)\n"
+    "  | .str x, .str y => decide (x = y)\n"
+    "  | .int x, .int y => decide (x = y)\n"
+    "  | .nil, .nil => true\n"
+    "  | x, y => aValEq x y\n"
+    "@[simp] def aMapEmpty : AVal := AVal.map []\n"
+    "@[simp] def aMapAnyDataTagCmp (k : AVal) : List (AVal × AVal) -> Bool\n"
+    "  | [] => false\n"
+    "  | (k', _) :: rest => aHasDataTagIntCmp k k' || aMapAnyDataTagCmp k rest\n"
+    "@[simp] theorem aMapAnyDataTagCmp_sym (s : String) (kvs : List (AVal × AVal)) :\n"
+    "    aMapAnyDataTagCmp (AVal.sym s) kvs = false := by\n"
+    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n"
+    "@[simp] theorem aMapAnyDataTagCmp_str (s : List UInt8) (kvs : List (AVal × AVal)) :\n"
+    "    aMapAnyDataTagCmp (AVal.str s) kvs = false := by\n"
+    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n"
+    "@[simp] theorem aMapAnyDataTagCmp_nil (kvs : List (AVal × AVal)) :\n"
+    "    aMapAnyDataTagCmp AVal.nil kvs = false := by\n"
+    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n"
+    "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n"
+    "  | [] => AVal.nil\n"
+    "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n"
+    "@[simp] def aMapGet : AVal -> AVal -> AVal\n"
+    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-get-data-tag\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n"
+    "  | _, _ => AVal.nil\n"
+    "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n"
+    "  | [] => d\n"
+    "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n"
+    "-- Wave-T15: call-by-value `map-get-or` evaluates all three arguments, so an error in any of them propagates\n"
+    "-- even when the key is present (a trapping default is never discarded).\n"
+    "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.err e, _, _ => AVal.err e\n"
+    "  | _, AVal.err e, _ => AVal.err e\n"
+    "  | _, _, AVal.err e => AVal.err e\n"
+    "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-get-or-data-tag\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n"
+    "  | _, _, _ => AVal.err \"map-get-or\"\n"
+    "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n"
+    "  | [] => []\n"
+    "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n"
+    "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-put-data-tag\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n"
+    "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n"
+    "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n"
+    "  | [] => false\n"
+    "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n"
+    "@[simp] def aMapHas : AVal -> AVal -> AVal\n"
+    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-has-data-tag\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n"
+    "  | _, _ => AVal.nil\n"
+    "@[simp] def aMapDel : AVal -> AVal -> AVal\n"
+    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-del-data-tag\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n"
+    "  | _, _ => AVal.map []\n"
+    "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n"
+    "-- Wave-T15 record predicates: boolean presence, no duplicate keys, and the entry count as a Nat.\n"
+    "@[simp] def aMapHasB : AVal -> AVal -> Bool | AVal.map kvs, k => aMapHasList k kvs | _, _ => false\n"
+    "@[simp] def aMapNoDupList : List (AVal × AVal) -> Bool\n"
+    "  | [] => true\n"
+    "  | (k, _) :: rest => !(aMapHasList k rest) && aMapNoDupList rest\n"
+    "@[simp] def aMapNoDup : AVal -> Bool | AVal.map kvs => aMapNoDupList kvs | _ => false\n"
+    "@[simp] def aMapLenN : AVal -> Nat | AVal.map kvs => kvs.length | _ => 0\n"
+    "-- Distinct key classes share no matching stored key.\n"
+    "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n"
+    "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n"
+    "@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n"
+    "    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by\n"
+    "  induction kvs with\n"
+    "  | nil => rfl\n"
+    "  | cons hd tl ih =>\n"
+    "    obtain ⟨k, v⟩ := hd\n"
+    "    cases hk : aKeyEq k1 k with\n"
+    "    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]\n"
+    "    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]\n"
+    "@[simp] theorem aMapGetOrList_remove_ne (k1 k2 d : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n"
+    "    aMapGetOrList k2 d (aMapRemoveList k1 kvs) = aMapGetOrList k2 d kvs := by\n"
+    "  induction kvs with\n"
+    "  | nil => rfl\n"
+    "  | cons hd tl ih =>\n"
+    "    obtain ⟨k, v⟩ := hd\n"
+    "    cases hk : aKeyEq k1 k with\n"
+    "    | false => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, ih]\n"
+    "    | true => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, h.2 k hk, ih]\n"
+    "@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n"
+    "    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by\n"
+    "  induction kvs with\n"
+    "  | nil => rfl\n"
+    "  | cons hd tl ih =>\n"
+    "    obtain ⟨k, v⟩ := hd\n"
+    "    cases hk : aKeyEq k1 k with\n"
+    "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n"
+    "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n"))
+)
+
+;; Emit vector reads and runtime shape guards for typed values.
+(def- xal-emit-prelude-shapes () -> str
+  (bytes-concat (list
+    "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n"
+    "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n"
+    "-- returns the model-dependent aUnmodelled for any err element (a data tag, or the product of a trap).\n"
+    "@[simp] def aVecRaw : AVal -> AVal -> AVal\n"
+    "  | AVal.err e, _ => AVal.err e\n"
+    "  | AVal.vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n"
+    "  | AVal.rawStruct _ tag fs, AVal.int i =>\n"
+    "    let xs := AVal.sym tag :: fs\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n"
+    "  | _, _ => AVal.nil\n"
+    "@[simp] def aVecRef (v i : AVal) : AVal :=\n"
+    "  match aVecRaw v i with\n"
+    "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n"
+    "  | x => x\n"
+    "@[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=\n"
+    "  match aVecRaw sv (AVal.int 0) with\n"
+    "  | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false\n"
+    "  | AVal.int _ => none\n"
+    "  | _ => some false\n"
+    "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n"
+    "  match v, i with\n"
+    "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n"
+    "  | AVal.vec xs, AVal.int idx =>\n"
+    "    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx\n"
+    "    if ridx < 0 then d\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | none => d\n"
+    "      | some (AVal.err _) => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n"
+    "      | some x => x\n"
+    "  | AVal.vec _, _ => AVal.err \"vec-get-or-index\"\n"
+    "  | AVal.rawStruct _ tag fs, AVal.int idx =>\n"
+    "    let xs := AVal.sym tag :: fs\n"
+    "    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx\n"
+    "    if ridx < 0 then d\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | none => d\n"
+    "      | some (AVal.err _) => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n"
+    "      | some x => x\n"
+    "  | AVal.rawStruct _ _ _, _ => AVal.err \"vec-get-or-index\"\n"
+    "  | _, _ => AVal.err \"vec-get-or-vec\"\n"
+    "@[simp] def aVecLen : AVal -> AVal\n"
+    "  | AVal.vec xs => AVal.int xs.length\n"
+    "  | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)\n"
+    "  | _ => AVal.nil\n"
+    "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n"
+    "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n"
+    "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err or model-dependent aUnmodelled.\n"
+    "@[simp] def aIn61 : AVal -> Bool\n"
+    "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n"
+    "  | _ => false\n"
+    "@[simp] def aIn64 : AVal -> Bool\n"
+    "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n"
+    "  | _ => false\n"
+    "-- Wave-T11 exact `int` and numeric `num`: an `int` is an arbitrary-precision mathematical integer with NO\n"
+    "-- fix61 range (a typed `int` parameter / return / field only has to BE an integer at runtime), and a `num`\n"
+    "-- is the numeric union i64 | int | f64.  Neither carries a 61-bit assumption, so no fx wrap/trap fact is\n"
+    "-- ever available from them; the extractor fails closed on every fx op over `int` and on all arithmetic\n"
+    "-- over `num` instead of modelling it.\n"
+    "@[simp] def aIsInt : AVal -> Bool | AVal.int _ => true | _ => false\n"
+    "@[simp] def aIsNum : AVal -> Bool | AVal.int _ => true | AVal.float _ => true | _ => false\n"
+    "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n"
+    "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n"
+    "@[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"type\" (AVal.pair x v)\n"
+    "@[simp] def aGuardUnion (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"union\" (AVal.pair x v)\n"
+    "@[simp] def aGuardUnmodelled (tag : String) (x v : AVal) : AVal := aUnmodelled tag (AVal.pair x v)\n"
+    "@[simp] def aGuardOptUnmodelled (tag : String) (x v : AVal) : AVal :=\n"
+    "  match x with\n"
+    "  | AVal.nil => v\n"
+    "  | _ => aUnmodelled tag (AVal.pair x v)\n"
+    "def aIsPid (v : AVal) : Bool := AValModel.isPid v\n"))
+)
+
+;; Connect the truth predicate to the canonical true and nil values.
+(def- xal-emit-prelude-truth-if () -> str
+  (bytes-concat (list
+    "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n"))
+)
+
+;; Emit vector writes and the remaining typed container and data guards.
+(def- xal-emit-prelude-shape-predicates () -> str
+  (bytes-concat (list
+    "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledTag tag v\n"
+    "@[simp] def aIsBoolMember : AVal -> Bool\n"
+    "  | AVal.nil => true\n"
+    "  | AVal.sym \"t\" => true\n"
+    "  | v => aIsUnmodelledTag \"bool\" v\n"
+    "@[simp] def aIsUnion : List (AVal -> Bool) -> AVal -> Bool\n"
+    "  | [], _ => false\n"
+    "  | p :: ps, v => p v || aIsUnion ps v\n"
+    "@[simp] def aIsFloat : AVal -> Bool | AVal.float _ => true | _ => false\n"
+    "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.vec xs, AVal.int i, v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)\n"
+    "  | AVal.rawStruct k tag fs, AVal.int i, v =>\n"
+    "    let n := fs.length + 1\n"
+    "    let ridx := if i < 0 then i + Int.ofNat n else i\n"
+    "    if ridx < 0 || ridx >= Int.ofNat n then AVal.err \"oob\"\n"
+    "    else if ridx == 0 then AVal.vec (v :: fs)\n"
+    "    else\n"
+    "      let fs' := fs.set (ridx - 1).toNat v\n"
+    "      if k == 0 && aIn64 v then AVal.rawStruct 0 tag fs'\n"
+    "      else if k == 1 && aIsFloat v then AVal.rawStruct 1 tag fs'\n"
+    "      else AVal.vec (AVal.sym tag :: fs')\n"
+    "  | AVal.rawStruct _ _ _, _, _ => AVal.err \"oob\"\n"
+    "  | x, _, _ => x\n"
+    "@[simp] def aIsStr : AVal -> Bool | AVal.str _ => true | _ => false\n"
+    "@[simp] def aIsSym : AVal -> Bool | AVal.sym _ => true | _ => false\n"
+    "@[simp] def aIsPair : AVal -> Bool | AVal.pair _ _ => true | _ => false\n"
+    "@[simp] def aIsList : AVal -> Bool | AVal.nil => true | AVal.pair _ _ => true | _ => false\n"
+    "@[simp] def aIsVec : AVal -> Bool | AVal.vec _ => true | AVal.rawStruct _ _ _ => true | _ => false\n"
+    "@[simp] def aIsPvec : AVal -> Bool\n"
+    "  | AVal.vec [AVal.sym \"__pvec\", AVal.int cnt, AVal.int sh, root, AVal.vec tail] =>\n"
+    "    decide (0 <= cnt ∧ cnt <= 1152921504606846975 ∧ 5 <= sh ∧ sh <= 60 ∧ sh % 5 = 0 ∧ tail.length = 32) &&\n"
+    "    (match root with | AVal.nil => true | AVal.vec r => decide (r.length = 32) | _ => false)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsMap : AVal -> Bool | AVal.map _ => true | _ => false\n"
+    "@[simp] def aIsI64Vec : AVal -> Bool | AVal.i64vec _ => true | _ => false\n"
+    "@[simp] def aIsF64Vec : AVal -> Bool | AVal.f64vec _ => true | _ => false\n"
+    "@[simp] def aIsF32Vec : AVal -> Bool | AVal.f32vec _ => true | _ => false\n"
+    "@[simp] def aIsI32Vec : AVal -> Bool | AVal.i32vec _ => true | _ => false\n"
+    "@[simp] def aIsU8Vec : AVal -> Bool | AVal.u8vec _ => true | _ => false\n"
+    "@[simp] def aIsOpt (p : AVal -> Bool) : AVal -> Bool\n"
+    "  | AVal.nil => true\n"
+    "  | v => p v\n"
+    "@[simp] def aIsTuple (n : Nat) : AVal -> Bool\n"
+    "  | AVal.vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "-- Plain-vec length guard matching AOT's subtag-104 check (rejects rawStruct subtags 120/152;\n"
+    "-- boxed structs are subtag-104 vectors of nf + 1 elements incl. their slot-0 tag, matching aIsTuple and vec-len).\n"
+    "@[simp] def aIsVecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsI64VecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.i64vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsI32VecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.i32vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsU8VecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.u8vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsF64VecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.f64vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsF32VecLen (n : Nat) : AVal -> Bool\n"
+    "  | AVal.f32vec xs => decide (xs.length = n)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsRawStruct (kind : Nat) (tag : String) (nf : Nat) : AVal -> Bool\n"
+    "  | AVal.rawStruct k t fs => decide (k = kind ∧ t = tag ∧ fs.length = nf)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsBoxedStruct (tag : String) (nf : Nat) : AVal -> Bool\n"
+    "  | AVal.vec (AVal.sym t :: fs) => decide (t = tag ∧ fs.length = nf)\n"
+    "  | _ => false\n"
+    "@[simp] def aIsDataTag (tag : String) : AVal -> Bool\n"
+    "  | AVal.vec (AVal.err t :: _) => if aIsDataTagStr t then decide (t = tag) else false\n"
+    "  | AVal.vec (AVal.int k :: rest) => aIsUnmodelledTag (\"data:\" ++ tag) (AVal.vec (AVal.int k :: rest))\n"
+    "  | _ => false\n"))
+)
+
+;; Emit lane-specific vector models without changing the staged module boundary.
+(def- xal-emit-prelude-vectors () -> str
+  (bytes-concat (list
+    "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n"
+    "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aPairListToInts : AVal -> List Int\n"
+    "  | AVal.pair (AVal.int h) t => h :: aPairListToInts t\n"
+    "  | AVal.pair _ t => 0 :: aPairListToInts t\n"
+    "  | _ => []\n"
+    "@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)\n"
+    "@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n"
+    "@[simp] def aI64VecRef : AVal -> AVal -> AVal\n"
+    "  | AVal.i64vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | some v => AVal.int v\n"
+    "      | none => AVal.nil\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.i64vec xs, AVal.int i, AVal.int v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)\n"
+    "  | x, _, _ => x\n"
+    "@[simp] def aSumInts : List Int -> Int\n"
+    "  | [] => 0\n"
+    "  | n :: rest => n + aSumInts rest\n"
+    "@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.err \"type\"\n"
+    "@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n"
+    "@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v\n"
+    "@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)\n"
+    "@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then xs else xs.set ridx.toNat v\n"
+    "@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :\n"
+    "    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by\n"
+    "  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n"
+    "@[simp] def aValToFloat : AVal -> Float\n"
+    "  | AVal.float bits => Float.ofBits bits\n"
+    "  | AVal.int n => Int.toFloat n\n"
+    "  | _ => 0.0\n"
+    "@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits\n"
+    "@[simp] def aF64VecRef : AVal -> AVal -> AVal\n"
+    "  | AVal.f64vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | some b => AVal.float b\n"
+    "      | none => AVal.nil\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.f64vec xs, AVal.int i, v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n"
+    "  | x, _, _ => x\n"
+    "-- Round an integer's magnitude directly to f32, using the significand's low bit for ties.\n"
+    "@[simp] def aIntToF32Bits (n : Int) : UInt32 :=\n"
+    "  let mag := n.natAbs\n"
+    "  let e := mag.log2\n"
+    "  let sign : Nat := if n < 0 then 2147483648 else 0\n"
+    "  if mag = 0 then 0\n"
+    "  else if e > 127 then UInt32.ofNat (sign + 2139095040)\n"
+    "  else\n"
+    "    let step := 2 ^ (e - 23)\n"
+    "    let q := mag / step\n"
+    "    let r := mag % step\n"
+    "    let mant := if e < 23 then q * 2 ^ (23 - e)\n"
+    "                else if 2 * r > step ∨ (2 * r = step ∧ q % 2 = 1) then q + 1 else q\n"
+    "    UInt32.ofNat (sign + (e + 126) * 8388608 + mant)\n"
+    "@[simp] def aIntToF32Float (n : Int) : Float := (Float32.ofBits (aIntToF32Bits n)).toFloat\n"
+    "@[simp] def aValToF32Bits : AVal -> UInt32\n"
+    "  | AVal.int n => aIntToF32Bits n\n"
+    "  | v => (aValToFloat v).toFloat32.toBits\n"
+    "@[simp] def aI32Wrap (n : Int) : Int :=\n"
+    "  let m := n % 4294967296\n"
+    "  if m >= 2147483648 then m - 4294967296 else m\n"
+    "@[simp] def aU8Wrap (n : Int) : Int := n % 256\n"
+    "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n"
+    "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aPairListToF32Bits : AVal -> List UInt32\n"
+    "  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t\n"
+    "  | _ => []\n"
+    "@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)\n"
+    "@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n"
+    "@[simp] def aF32VecRef : AVal -> AVal -> AVal\n"
+    "  | AVal.f32vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | some b => AVal.float (Float32.ofBits b).toFloat.toBits\n"
+    "      | none => AVal.nil\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.f32vec xs, AVal.int i, v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))\n"
+    "  | x, _, _ => x\n"
+    "@[simp] def aF32VecAdd : AVal -> AVal -> AVal\n"
+    "  | AVal.f32vec xs, AVal.f32vec ys =>\n"
+    "    if xs.length != ys.length then AVal.err \"pvec-len\"\n"
+    "    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aF32VecScale : AVal -> AVal -> AVal\n"
+    "  | AVal.f32vec xs, s =>\n"
+    "    let sb := aValToF32Bits s\n"
+    "    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aF32VecDot : AVal -> AVal -> AVal\n"
+    "  | AVal.f32vec xs, AVal.f32vec ys =>\n"
+    "    if xs.length != ys.length then AVal.err \"pvec-len\"\n"
+    "    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aF32VecSum : AVal -> AVal\n"
+    "  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits\n"
+    "  | _ => AVal.err \"type\"\n"))
+)
+
+;; Emit narrow integer vectors and the typed lane helpers in their original order.
+(def- xal-emit-prelude-small-vectors () -> str
+  (bytes-concat (list
+    "@[simp] def aI32VecMake : AVal -> AVal -> AVal\n"
+    "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aPairListToI32s : AVal -> List Int\n"
+    "  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t\n"
+    "  | AVal.pair _ t => 0 :: aPairListToI32s t\n"
+    "  | _ => []\n"
+    "@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)\n"
+    "@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n"
+    "@[simp] def aI32VecRef : AVal -> AVal -> AVal\n"
+    "  | AVal.i32vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | some v => AVal.int (aI32Wrap v)\n"
+    "      | none => AVal.nil\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.i32vec xs, AVal.int i, AVal.int v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))\n"
+    "  | x, _, _ => x\n"
+    "@[simp] def aI32VecAdd : AVal -> AVal -> AVal\n"
+    "  | AVal.i32vec xs, AVal.i32vec ys =>\n"
+    "    if xs.length != ys.length then AVal.err \"pvec-len\"\n"
+    "    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aI32VecDot : AVal -> AVal -> AVal\n"
+    "  | AVal.i32vec xs, AVal.i32vec ys =>\n"
+    "    if xs.length != ys.length then AVal.err \"pvec-len\"\n"
+    "    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.err \"type\"\n"
+    "@[simp] def aU8VecMake : AVal -> AVal -> AVal\n"
+    "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aPairListToU8s : AVal -> List Int\n"
+    "  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t\n"
+    "  | AVal.pair _ t => 0 :: aPairListToU8s t\n"
+    "  | _ => []\n"
+    "@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)\n"
+    "@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n"
+    "@[simp] def aU8VecRef : AVal -> AVal -> AVal\n"
+    "  | AVal.u8vec xs, AVal.int i =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.nil\n"
+    "    else match xs[ridx.toNat]? with\n"
+    "      | some v => AVal.int (aU8Wrap v)\n"
+    "      | none => AVal.nil\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.u8vec xs, AVal.int i, AVal.int v =>\n"
+    "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))\n"
+    "  | x, _, _ => x\n"
+    "@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int\n"
+    "  | [] => -1\n"
+    "  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs\n"
+    "@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.u8vec xs, AVal.int ch, AVal.int start =>\n"
+    "    if start < 0 || start > Int.ofNat xs.length then AVal.err \"oob\"\n"
+    "    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))\n"
+    "  | _, _, _ => AVal.err \"type\"\n"
+    "@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.err \"type\"\n"
+    "@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n"
+    "@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)\n"
+    "@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)\n"
+    "@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)\n"
+    "@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys\n"
+    "@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=\n"
+    "  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)\n"
+    "@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)\n"
+    "@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :\n"
+    "    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by\n"
+    "  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n"
+    "@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n"
+    "@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)\n"
+    "@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)\n"
+    "@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)\n"
+    "@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :\n"
+    "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n"
+    "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n"
+    "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n"
+    "  if start < 0 || start >= Int.ofNat xs.length then -1\n"
+    "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n"
+    "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n"
+    "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n"
+    "@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)\n"
+    "@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)\n"
+    "@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=\n"
+    "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
+    "  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)\n"
+    "@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :\n"
+    "    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by\n"
+    "  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n"
+    "@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=\n"
+    "  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys\n"
+    "@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=\n"
+    "  let s32 := s.toFloat32\n"
+    "  xs.map (fun a => (a.toFloat32 * s32).toFloat)\n"
+    "@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :\n"
+    "    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by\n"
+    "  simp [aF32VecLenTyped, aF32VecScaleTyped]\n"
+    "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n"
+    "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n"
+    "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n"
+    "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n"))
+)
+
+;; Emit list access and the runtime equality semantics of association and membership.
+(def- xal-emit-prelude-list-operations () -> str
+  (bytes-concat (list
+    "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n"
+    "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n"
+    "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n"
+    "@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n"
+    "-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n"
+    "@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.length) | xs => AVal.int (aLenAcc xs 0)\n"
+    "@[simp] def aNthNat : Nat -> AVal -> AVal\n"
+    "  | 0, AVal.pair h _ => h\n"
+    "  | n + 1, AVal.pair _ t => aNthNat n t\n"
+    "  | _, _ => AVal.nil\n"
+    "@[simp] def aNth : AVal -> AVal -> AVal\n"
+    "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n"
+    "  | _, _ => AVal.nil\n"
+    "-- A key whose comparison with an element pairs a data-constructor tag with an integer (equal at runtime when the\n"
+    "-- integer is the tag's numeric id) makes the rest of the search kernel-opaque, exactly like `equal` and `case`.\n"
+    "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n"
+    "  | AVal.pair (AVal.pair k' v') rest =>\n"
+    "    if aHasDataTagIntCmp k k' then aUnmodelled \"assoc-data-tag\" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))\n"
+    "    else if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n"
+    "  | AVal.pair _ rest => aAssocList k rest\n"
+    "  | _ => AVal.nil\n"
+    "@[simp] def aAssoc (k xs : AVal) : AVal :=\n"
+    "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n"
+    "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n"
+    "  | AVal.pair h t =>\n"
+    "    if aHasDataTagIntCmp x h then aUnmodelled \"member-data-tag\" (AVal.pair x (AVal.pair h t))\n"
+    "    else if aKeyEq x h then AVal.pair h t else aMemberList x t\n"
+    "  | _ => AVal.nil\n"
+    "@[simp] def aMember (x xs : AVal) : AVal :=\n"
+    "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n"))
+)
+
+;; Emit byte-aware string access, symbol folding, and basic text conversions.
+(def- xal-emit-prelude-strings () -> str
+  (bytes-concat (list
+    "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.length) | _ => AVal.err \"not-str\"\n"
+    "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n"
+    "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n"
+    "@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n"
+    "-- A symbol name is text: interning a byte string that is not UTF-8 is model-dependent.\n"
+    "@[simp] def aBytesToSym (bs : List UInt8) : AVal :=\n"
+    "  match aDecodeUtf8 bs with\n"
+    "  | some s => AVal.sym (aFoldSym s)\n"
+    "  | none => aUnmodelled \"non-utf8-sym\" (AVal.str bs)\n"
+    "@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str (aUtf8 s) | AVal.nil => AVal.str (aUtf8 \"nil\") | _ => AVal.err \"not-sym\"\n"
+    "@[simp] def aStrToSym : AVal -> AVal | AVal.str s => aBytesToSym s | _ => AVal.err \"not-str\"\n"
+    "@[simp] def aNumToStr : AVal -> AVal\n"
+    "  | AVal.int n => AVal.str (aUtf8 (toString n))\n"
+    "  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n"
+    "  | _ => AVal.err \"not-num\"\n"))
+)
+
+;; Emit generic indexed operations after their specialized container models are available.
+(def- xal-emit-prelude-indexed-containers () -> str
+  (bytes-concat (list
+    "@[simp] def aLen : AVal -> AVal\n"
+    "  | AVal.str s => AVal.int (Int.ofNat s.length)\n"
+    "  | AVal.vec xs => AVal.int xs.length\n"
+    "  | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)\n"
+    "  | AVal.i64vec xs => AVal.int xs.length\n"
+    "  | AVal.f64vec xs => AVal.int xs.length\n"
+    "  | AVal.f32vec xs => AVal.int xs.length\n"
+    "  | AVal.i32vec xs => AVal.int xs.length\n"
+    "  | AVal.u8vec xs => AVal.int xs.length\n"
+    "  | AVal.map kvs => AVal.int kvs.length\n"
+    "  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)\n"
+    "  | AVal.nil => AVal.int 0\n"
+    "  | _ => AVal.err \"type\"\n"
+    "@[simp] def aAt : AVal -> AVal -> AVal\n"
+    "  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)\n"
+    "  | AVal.rawStruct k tag fs, AVal.int i => aVecRef (AVal.rawStruct k tag fs) (AVal.int i)\n"
+    "  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)\n"
+    "  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)\n"
+    "  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)\n"
+    "  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)\n"
+    "  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)\n"
+    "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n"
+    "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n"
+    "  | AVal.nil, AVal.int _ => AVal.nil\n"
+    "-- Map indexing differs across runtimes. Preserve both operands in the model-dependent result.\n"
+    "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v\n"
+    "  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v\n"
+    "  | AVal.rawStruct k tag fs, i, v => aVecSet (AVal.rawStruct k tag fs) i v\n"
+    "  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v\n"
+    "  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v\n"
+    "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n"
+    "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n"
+    "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n"
+    "  | _, k, v => AVal.map [(k, v)]\n"))
+)
+
+;; Emit the runtime printer, symbol escaping, and lenient integer parsing.
+(def- xal-emit-prelude-printing () -> str
+  (bytes-concat (list
+    "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n"
+    "-- vectors print without a fixed depth cutoff (bounded by runtime stack trap); typed vectors / maps print as #<kind:N>.\n"
+    "@[simp] def aEscList : List Char -> List Char\n"
+    "  | [] => []\n"
+    "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n"
+    "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n"
+    "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, ASCII A-Z, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n"
+    "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\' || (decide ('A' ≤ c) && decide (c ≤ 'Z'))\n"
+    "@[simp] def aAllDigits : List Char -> Bool\n"
+    "  | [] => true\n"
+    "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n"
+    "@[simp] def aIntLike : List Char -> Bool\n"
+    "  | [] => false\n"
+    "  | c :: t => if c = '-' then (!t.isEmpty && aAllDigits t) else aAllDigits (c :: t)\n"
+    "-- f64-literal-like names ([+-]? D+ (. D+)? ([eE] [+-]? D+)? with a fraction or exponent) also print as |name|: the readers turn them into floats.\n"
+    "@[simp] def aSpanDig : List Char -> Nat × List Char\n"
+    "  | [] => (0, [])\n"
+    "  | c :: t => if decide ('0' ≤ c) && decide (c ≤ '9') then ((aSpanDig t).1 + 1, (aSpanDig t).2) else (0, c :: t)\n"
+    "@[simp] def aSkipSign : List Char -> List Char\n"
+    "  | [] => []\n"
+    "  | c :: t => if c = '-' || c = '+' then t else c :: t\n"
+    "@[simp] def aFloatTail (hasFrac : Bool) : List Char -> Bool\n"
+    "  | [] => hasFrac\n"
+    "  | c :: t => if c = 'e' || c = 'E' then (decide (0 < (aSpanDig (aSkipSign t)).1) && (aSpanDig (aSkipSign t)).2.isEmpty) else false\n"
+    "@[simp] def aFloatFrac : List Char -> Bool\n"
+    "  | '.' :: t => decide (0 < (aSpanDig t).1) && aFloatTail true (aSpanDig t).2\n"
+    "  | l => aFloatTail false l\n"
+    "@[simp] def aFloatLike (l : List Char) : Bool := decide (0 < (aSpanDig (aSkipSign l)).1) && aFloatFrac (aSpanDig (aSkipSign l)).2\n"
+    "@[simp] def aSymNeedsBar (s : String) : Bool := s.isEmpty || decide (s = \"nil\") || decide (s = \".\") || decide (s.toList.head? = some '#') || aIntLike s.toList || aFloatLike s.toList || s.toList.any aSymBadChar\n"
+    "@[simp] def aBarEsc : List Char -> List Char\n"
+    "  | [] => []\n"
+    "  | c :: t => (if c = '|' then ['\\\\', '|'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aBarEsc t\n"
+    "@[simp] def aSymRepr (s : String) : String := if aSymNeedsBar s then \"|\" ++ String.ofList (aBarEsc s.toList) ++ \"|\" else s\n"
+    "mutual\n"
+    "@[simp] def aHasUnprintable : AVal -> Bool\n"
+    "  | .float _ => true\n"
+    "  | .err _ => true\n"
+    "  | .strbuf _ => true\n"
+    "  | .str s => (aDecodeUtf8 s).isNone\n"
+    "  | .pair a b => aHasUnprintable a || aHasUnprintable b\n"
+    "  | .vec xs => aHasUnprintableList xs\n"
+    "  | .rawStruct k _ xs => k == 1 || aHasUnprintableList xs\n"
+    "  | _ => false\n"
+    "@[simp] def aHasUnprintableList : List AVal -> Bool\n"
+    "  | [] => false\n"
+    "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n"
+    "end\n"
+    "mutual\n"
+    "@[simp] def aPrint : AVal -> String\n"
+    "  | .nil => \"nil\"\n"
+    "  | .int n => toString n\n"
+    "  | .float _ => \"#<float>\"\n"
+    "  | .str s => match aDecodeUtf8 s with | some t => \"\\\"\" ++ String.ofList (aEscList t.toList) ++ \"\\\"\" | none => \"#<bytes>\"\n"
+    "  | .sym s => aSymRepr s\n"
+    "  | .pair (.sym \"quote\") (.pair x .nil) => \"'\" ++ aPrint x\n"
+    "  | .pair h t => \"(\" ++ aPrint h ++ aPrintTail t ++ \")\"\n"
+    "  | .vec xs => \"#(\" ++ aPrintItems xs ++ \")\"\n"
+    "  | .rawStruct _ tag xs => \"#(\" ++ aSymRepr tag ++ aPrintItemsTail xs ++ \")\"\n"
+    "  | .i64vec xs => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n"
+    "  | .f64vec xs => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n"
+    "  | .f32vec xs => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n"
+    "  | .i32vec xs => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n"
+    "  | .u8vec xs => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n"
+    "  | .map kvs => \"#<map:\" ++ toString kvs.length ++ \">\"\n"
+    "  | .err _ => \"#<err>\"\n"
+    "  | .strbuf _ => \"#<strbuf>\"\n"
+    "@[simp] def aPrintTail : AVal -> String\n"
+    "  | .nil => \"\"\n"
+    "  | .pair h t => \" \" ++ aPrint h ++ aPrintTail t\n"
+    "  | x => \" . \" ++ aPrint x\n"
+    "@[simp] def aPrintItems : List AVal -> String\n"
+    "  | [] => \"\"\n"
+    "  | x :: xs => aPrint x ++ aPrintItemsTail xs\n"
+    "@[simp] def aPrintItemsTail : List AVal -> String\n"
+    "  | [] => \"\"\n"
+    "  | x :: xs => \" \" ++ aPrint x ++ aPrintItemsTail xs\n"
+    "end\n"
+    "@[simp] def aStr : AVal -> AVal\n"
+    "  | AVal.str s => AVal.str s\n"
+    "  | AVal.sym s => AVal.str (aUtf8 s)\n"
+    "  | AVal.int n => AVal.str (aUtf8 (toString n))\n"
+    "  | AVal.nil => AVal.str (aUtf8 \"nil\")\n"
+    "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aUtf8 (aPrint v))\n"
+    "@[simp] def aSym : AVal -> AVal\n"
+    "  | AVal.sym s => AVal.sym s\n"
+    "  | AVal.str s => aBytesToSym s\n"
+    "  | _ => AVal.err \"type\"\n"
+    "-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n"
+    "-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n"
+    "@[simp] def aSkipWs : List UInt8 -> List UInt8\n"
+    "  | c :: t => if c = 32 || c = 10 || c = 13 || c = 9 then aSkipWs t else c :: t\n"
+    "  | [] => []\n"
+    "@[simp] def aDigitsAcc : List UInt8 -> Int -> Int\n"
+    "  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n"
+    "  | [], acc => acc\n"
+    "@[simp] def aParseIntChars : List UInt8 -> Int\n"
+    "  | 45 :: t => - aDigitsAcc t 0\n"
+    "  | 43 :: t => aDigitsAcc t 0\n"
+    "  | t => aDigitsAcc t 0\n"
+    "@[simp] def aInt : AVal -> AVal\n"
+    "  | AVal.int n => AVal.int n\n"
+    "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s))\n"
+    "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n"
+    "  | _ => AVal.err \"not-num\"\n"
+    "\n"))
+)
+
+;; Generate one source of truth for standalone extraction and the self-test module build.
+;; Chunks carry their self-test module suffix, but standalone extraction concatenates them in source order.
+(def- xal-emit-prelude-parts () -> (list (pair str str))
+  (list
+    (cons "Core" (cat (xal-emit-prelude-aval) (xal-emit-prelude-bytes-core)))
+    (cons "Dec" (xal-emit-prelude-decidable-equality))
+    (cons "Core" (xal-emit-prelude-interpretation))
+    (cons "Numbers" (xal-emit-prelude-numbers))
+    (cons "Equality" (xal-emit-prelude-value-equality))
+    (cons "Core" (xal-emit-prelude-data-tag-marker))
+    (cons "Equality" (cat (xal-emit-prelude-matching) (xal-emit-prelude-maps)))
+    (cons "Shape" (xal-emit-prelude-shapes))
+    (cons "Core" (xal-emit-prelude-truth-if))
+    (cons "Shape" (xal-emit-prelude-shape-predicates))
+    (cons "Vectors" (cat (xal-emit-prelude-vectors) (xal-emit-prelude-small-vectors)))
+    (cons "Equality" (xal-emit-prelude-list-operations))
+    (cons "Text" (xal-emit-prelude-strings))
+    (cons "" (cat (xal-emit-prelude-bytes) (xal-emit-prelude-indexed-containers)))
+    (cons "Text" (xal-emit-prelude-printing))
+    (cons "" (xal-emit-prelude-t18))
+    (cons "" (xal-emit-prelude-t21c))))
+
+;; Emit the full prelude in its original declaration order for ordinary extraction.
+(def xal-emit-prelude-body () -> str
+  (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) (xal-emit-prelude-parts))))
+
+;; Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq)
+(def xal-emit-prelude (mod-name)
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "namespace " mod-name "\n\n"
+      (xal-emit-prelude-body))))
+
+;; Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges.
+(def xal-emit-prelude-standalone () -> str
+  (cat (xal-emit-prelude "AlienPrelude") "\nend AlienPrelude\n"))
+
+;; Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln).
+(def xal-emit-prelude-open (mod-name) -> str
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "import AlienPrelude\n\n"
+      "namespace " mod-name "\n\n"
+      "set_option linter.unusedVariables false\n"
+      "set_option linter.unusedSectionVars false\n\n"
+      "open AlienPrelude\n"
+      "variable [AValModel]\n\n")))
+
+;; Returns the space-separated export list of all AlienPrelude declarations re-exported into each self-test namespace.
+(def xal-emit-prelude-exports ()
+  (bytes-concat
+    (list
+      "AVal AValModel decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool "
+      "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt "
+      "aFxSubInt aFxMulInt aFxMulHiInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd "
+      "aFxSub aFxMul aFxMulHi aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit "
+      "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe "
+      "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq "
+      "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons "
+      "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot "
+      "aPairp aNumP aIsFix61 aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
+      "aMapP aKeyEq aMapEmpty aMapAnyDataTagCmp aMapAnyDataTagCmp_sym aMapAnyDataTagCmp_str aMapAnyDataTagCmp_nil aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
+      "aMapHas aMapDel aMapLen aMapHasB aMapNoDupList aMapNoDup aMapLenN aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr "
+      "aVecSet aVecLen aIn61 aIn64 aIsInt aIsNum aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
+      "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat "
+      "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits "
+      "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s "
+      "aI32VecFromList aI32VecLen aI32VecRef aI32VecSet aI32VecAdd aI32VecDot aI32VecSum aU8VecMake aPairListToU8s aU8VecFromList "
+      "aU8VecLen aU8VecRef aU8VecSet aU8FindList aU8VecFind aU8VecSum aI32VecLenTyped aI32VecMakeTyped aI32VecRefTyped aI32VecSetTyped "
+      "aI32VecAddTyped aI32VecDotTyped aI32VecSumTyped aI32VecLenTyped_set aU8VecLenTyped aU8VecMakeTyped aU8VecRefTyped aU8VecSetTyped aU8VecLenTyped_set aU8VecFindTyped "
+      "aF32Cast aF32VecLenTyped aF32VecMakeTyped aF32VecRefTyped aF32VecSetTyped aF32VecLenTyped_set aF32VecAddTyped aF32VecScaleTyped aF32VecLenTyped_scale aF32VecDotTyped "
+      "aF32VecSumTyped aAppend aRevAcc aReverse aLenAcc aLength aNthNat aNth aAssocList aAssoc "
+      "aMemberList aMember aStrLen aStrAppend aFoldSym aSymToStr aStrToSym aNumToStr aSubstring aCharCodeAt "
+      "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign "
+      "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail "
+      "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym "
+      (xal-emit-prelude-bytes-exports)
+      (xal-emit-prelude-t18-exports)
+      (xal-emit-prelude-t21c-exports))))
+
+;; Emits a self-test header importing the precompiled AlienPrelude .olean and re-exporting all prelude names into mod-name.
+(def xal-emit-prelude-import (mod-name)
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "import AlienPrelude\n\n"
+      "namespace " mod-name "\n\n"
+      "set_option linter.unusedVariables false\n\n"
+      "open AlienPrelude\n"
+      "export AlienPrelude (" (xal-emit-prelude-exports) ")\n"
+      "namespace AVal\n"
+      "export AlienPrelude.AVal (nil int float str sym pair vec rawStruct i64vec f64vec f32vec i32vec u8vec map err strbuf)\n"
+      "end AVal\n\n"
+      "set_option linter.unusedSectionVars false\n"
+      "variable [AValModel]\n\n")))
+
+;;; ============================================================================
+;;; Section 6: AST -> Lean 4 Mechanical Translator (AVal + Unboxed Int + Laws)
+;;; ============================================================================
+
+;; Extracts the struct-declaration map from the translator's 4-slot type environment vector.
+(def xal-tenv-smap (tenv) (if (null tenv) nil (at tenv 0)))
+;; Extracts the `data` ADT declaration map from the translator's type environment vector.
+(def xal-tenv-dmap (tenv) (if (null tenv) nil (at tenv 1)))
+;; Extracts the constructor-variant lookup map from the translator's type environment vector.
+(def xal-tenv-vmap (tenv) (if (null tenv) nil (at tenv 2)))
+;; Extracts the typed struct-operation dispatch map from the translator's type environment vector.
+(def xal-tenv-sop (tenv) (if (null tenv) nil (at tenv 3)))
+;; Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+(def xal-tenv-rmap (tenv) (if (and (not (null tenv)) (fx>= (len tenv) 6)) (at tenv 5) nil))
+;; Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+(def xal-tenv-with-rmap (tenv rmap)
+  (if (null tenv)
+    nil
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) rmap)))
+
+;; Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.
+(def xal-emit-datum-list (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xal-emit-datum-list (cdr xs) (cons (xal-emit-datum (car xs)) acc))))
+
+;; Translates a quoted Alien datum (scalar, symbol, vector literal, or pair tree) into a Lean `AVal` literal.
+(def xal-emit-datum (d)
+  (cond
+    ((null d) "AVal.nil")
+    ((eq d t) "aTrue")
+    ((numberp d) (cat "(AVal.int " (xal-lean-int d) ")"))
+    ((stringp d) (cat "(AVal.str " (xal-lean-bytes d) ")"))
+    ((symbolp d) (cat "(AVal.sym " (xal-lean-str (str d)) ")"))
+    ((vecp d)
+     (cat "(AVal.vec [" (xal-join (xal-emit-datum-list (xal-vec-to-list d) nil) ", ") "])"))
+    ((and (pairp d) (eq (car d) '__xa_vec_lit) (xal-proper-list-p (cdr d)))
+     (cat "(AVal.vec [" (xal-join (xal-emit-datum-list (cdr d) nil) ", ") "])"))
+    ((pairp d)
+     (cat "(AVal.pair " (xal-emit-datum (car d)) " " (xal-emit-datum (cdr d)) ")"))
+    (t "AVal.nil")))
+
+;; Translates a list of argument expressions into Lean `AVal` expressions in source order.
+(def xal-emit-expr-list (xs nf int-vars tenv bvars acc)
+  (if (null xs)
+    (reverse acc)
+    (xal-emit-expr-list (cdr xs) nf int-vars tenv bvars
+      (cons (xal-emit-expr (car xs) nf int-vars tenv bvars) acc))))
+
+;; Left-folds a binary Lean function name over emitted argument strings for variadic operators.
+(def xal-fold-left (op items acc)
+  (if (null items)
+    acc
+    (xal-fold-left op (cdr items) (cat "(" op " " acc " " (car items) ")"))))
+
+;; Right-folds a binary Lean function name (such as `aAppend`) over a reversed argument list.
+(def xal-fold-right-rev (op ritems acc)
+  (if (null ritems)
+    acc
+    (xal-fold-right-rev op (cdr ritems) (cat "(" op " " (car ritems) " " acc ")"))))
+
+;; Emits sequential `progn`/`with-arena` expressions via chained Lean `let _ := ...;` bindings.
+(def xal-emit-progn (exprs nf int-vars tenv bvars)
+  (cond
+    ((null exprs) "AVal.nil")
+    ((null (cdr exprs)) (xal-emit-expr (car exprs) nf int-vars tenv bvars))
+    (t (cat "(let _ := " (xal-emit-expr (car exprs) nf int-vars tenv bvars)
+                      "; " (xal-emit-progn (cdr exprs) nf int-vars tenv bvars) ")"))))
+
+;; Emits short-circuiting `and` using `aTruth`, returning the final value or `AVal.nil`.
+(def xal-emit-and (args nf int-vars tenv bvars)
+  (cond
+    ((null args) "aTrue")
+    ((null (cdr args)) (xal-emit-expr (car args) nf int-vars tenv bvars))
+    (t (cat "(if aTruth " (xal-emit-expr (car args) nf int-vars tenv bvars)
+                      " then " (xal-emit-and (cdr args) nf int-vars tenv bvars)
+                      " else AVal.nil)"))))
+
+;; Emits short-circuiting `or`, binding each test to `__xal_or` so truthy operands evaluate once.
+(def xal-emit-or (args nf int-vars tenv bvars)
+  (cond
+    ((null args) "AVal.nil")
+    ((null (cdr args)) (xal-emit-expr (car args) nf int-vars tenv bvars))
+    (t (cat "(let __xal_or := " (xal-emit-expr (car args) nf int-vars tenv bvars)
+                      "; if aTruth __xal_or then __xal_or else " (xal-emit-or (cdr args) nf int-vars tenv bvars) ")"))))
+
+;; Recognizes an unshadowed `t` cond clause as an unconditional fallback branch.
+(def xal-emit-cond-default-p (test int-vars tenv bvars)
+  (and (eq test t) (not (member test bvars)) (not (member test int-vars))))
+
+;; Translates `cond` clauses into nested Lean `if aTruth ... then ... else ...` expressions.
+(def xal-emit-cond (clauses nf int-vars tenv bvars)
+  (if (null clauses)
+    "AVal.nil"
+    (let* ((cl (car clauses))
+           (test (car cl))
+           (body (cdr cl))
+           (is-def (xal-emit-cond-default-p test int-vars tenv bvars))
+           (bstr (cond
+                   ((null body) (if is-def "aTrue" (xal-emit-expr test nf int-vars tenv bvars)))
+                   (t (xal-emit-progn body nf int-vars tenv bvars)))))
+      (if is-def
+        bstr
+        (cat "(if aTruth " (xal-emit-expr test nf int-vars tenv bvars)
+                       " then " bstr
+                       " else " (xal-emit-cond (cdr clauses) nf int-vars tenv bvars) ")")))))

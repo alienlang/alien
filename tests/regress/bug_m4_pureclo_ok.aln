@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for M4 pureclop bug: a module-wide `pureclop=nil` (caused by an
+;; unrelated function escaping an effectful closure) must NOT prevent pure
+;; HOFs from calling closures with declared-pure `(fn (A) B)` parameter types.
+;; The capability checker validates per-function `!dyn` requirements, so the
+;; per-function declared-caps test is authoritative.
+
+;; Pure higher-order function: callee type `(fn (i64) i64)` guarantees purity.
+(def- apply-pure ((f (fn (i64) i64)) (x i64)) -> i64
+  (f x))
+
+;; Effectful function whose escape as a first-class value sets module `?xe=1`.
+(def- impure-fn () -> sym !actors
+  (let ((_me (self))) 'ok))
+
+;; Entry (`main`, the regress convention, so the eval mode can call it): has `!dyn` (escapes `impure-fn`), but
+;; calls `apply-pure` with a pure lambda.
+(def main () -> i64 (!io !actors !dyn)
+  (let ((_xs (list impure-fn)))
+    (print (apply-pure (lambda ((x i64)) -> i64 (fx+ x 1)) 41))
+    0))

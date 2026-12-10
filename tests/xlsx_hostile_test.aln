@@ -1,0 +1,351 @@
+;;; tests/xlsx_hostile_test.aln -- Crafted hostile .xlsx/formula attacks + 50,000-mutant fuzz harness
+;;; Verifies 0 raises, 0 hangs, <5 ms bounds on ZIP bombs, XML entity bombs, path traversal, cyclic formulas,
+;;; huge refs (ZZZ999999999), OOB shared strings (-1 / 9999999), 10,000 nested parens, huge range A1:XFD1048576,
+;;; plus 50,000 mutated .xlsx ZIPs & formulas with bounded RSS.
+;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/xlsx_hostile_test.aln --run main
+
+(import xlsx :as xlsx)
+(import xlsx_types :as xt)
+(import xlsx_write :as xw)
+(import xlsx_formula :as xf)
+(import archive :as arc)
+(import result :as r)
+
+;; Fail immediately with message when ok is nil.
+(def- chk ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "HOSTILE FAIL: " name))))
+
+;; Repeat string s n times by doubling.
+(def- rep-str ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((h (rep-str s (fxshr n 1))))
+         (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Decode lowercase hex string into raw bytes.
+(def- unhex ((h str) (i i64) (acc (list str))) -> str
+  (if (fx>= (fx+ i 1) (len h))
+    (bytes-concat (reverse acc))
+    (let* ((a (byte h i)) (b (byte h (fx+ i 1)))
+           (va (if (fx<= a 57) (fx- a 48) (fx- a 87)))
+           (vb (if (fx<= b 57) (fx- b 48) (fx- b 87))))
+      (unhex h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 va) vb)) acc)))))
+
+;; Encode low 16 bits as little-endian bytes.
+(def- u16-le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Build a single-entry raw ZIP carrying a DEFLATE bomb at xl/worksheets/sheet1.xml with declared size decl-sz.
+(def- make-zip-bomb ((defl str) (decl-sz i64)) -> str
+  (let* ((nm "xl/worksheets/sheet1.xml")
+         (clen (len defl))
+         (reg (fxshl (fxor 32768 420) 16))
+         (lfh (bytes-concat (list (bytes-u32 67324752) (u16-le 20) (u16-le 0) (u16-le 8) (u16-le 0) (u16-le 33)
+                                  (bytes-u32 0) (bytes-u32 clen) (bytes-u32 decl-sz) (u16-le (len nm)) (u16-le 0) nm)))
+         (cd-off (fx+ (len lfh) clen))
+         (cdh (bytes-concat (list (bytes-u32 33639248) (u16-le 788) (u16-le 20) (u16-le 0) (u16-le 8) (u16-le 0) (u16-le 33)
+                                  (bytes-u32 0) (bytes-u32 clen) (bytes-u32 decl-sz) (u16-le (len nm)) (u16-le 0) (u16-le 0)
+                                  (u16-le 0) (u16-le 0) (bytes-u32 reg) (bytes-u32 0) nm)))
+         (eocd (bytes-concat (list (bytes-u32 101010256) (u16-le 0) (u16-le 0) (u16-le 1) (u16-le 1)
+                                   (bytes-u32 (len cdh)) (bytes-u32 cd-off) (u16-le 0)))))
+    (bytes-concat (list lfh defl cdh eocd))))
+
+;; Build a minimal valid OOXML ZIP with caller-supplied part overrides for crafted hostile tests.
+(def- craft-xlsx ((ct str) (rels str) (wb-xml str) (wb-rels str) (sst str) (sheet1 str)) -> str
+  (let* ((e0 (list (arc/archive-file "[Content_Types].xml" ct)
+                   (arc/archive-file "_rels/.rels" rels)
+                   (arc/archive-file "xl/workbook.xml" wb-xml)
+                   (arc/archive-file "xl/_rels/workbook.xml.rels" wb-rels)
+                   (arc/archive-file "xl/worksheets/sheet1.xml" sheet1)))
+         (es (if (fx> (len sst) 0) (append e0 (list (arc/archive-file "xl/sharedStrings.xml" sst))) e0)))
+    (match (arc/zip-pack es) ((r/Ok b) b) ((r/Err e) (error (cat "craft-xlsx pack err: " e))))))
+
+;; Standard valid OOXML part templates for targeted hostile mutations.
+(def- base-ct () -> str
+  "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>")
+
+;; Standard valid _rels/.rels template.
+(def- base-rels () -> str
+  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+
+;; Standard valid xl/workbook.xml template.
+(def- base-wb () -> str
+  "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")
+
+;; Standard valid xl/_rels/workbook.xml.rels template.
+(def- base-wb-rels ((with-sst bool)) -> str
+  (cat "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+       "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+       (if with-sst "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>" "")
+       "</Relationships>"))
+
+;; Standard valid empty worksheet template.
+(def- base-sheet () -> str
+  "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>")
+
+;; Return minimum elapsed microseconds across reps runs of thunk (reduces host jitter on <5 ms checks).
+(def- best-us ((reps i64) (f (fn () bool)) (best i64)) -> i64 !io
+  (if (fx<= reps 0) best
+    (let* ((t0 (sys-time-ns))
+           (_ok (f))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (best-us (fx- reps 1) f (if (or (fx< best 0) (fx< us best)) us best)))))
+
+;; Verify crafted hostile ZIP bombs, entity bombs, path traversal, huge refs, OOB SST, deep parens, and huge ranges.
+(def- test-crafted-hostile () -> bool (!io !try)
+  (let* ((z20m (cat (unhex "edc0810000000080a0fda917a9" 0 nil) (rep-str (bytes-byte 0) 20000) (bytes-byte 24)))
+         (z100m (cat (unhex "edc0810000000080a0fda917a9" 0 nil) (rep-str (bytes-byte 0) 101606) (bytes-byte 24)))
+         (bomb-honest (make-zip-bomb z100m 104857651))
+         (bomb-lying (make-zip-bomb z20m 65536))
+         (lim-64k (xt/make-xlsxlimits 67108864 65536 16 10000 1000 10000 10000 64 10000))
+         (us-honest (best-us 5 (lambda () -> bool (r/err-p (xlsx/xlsx-open bomb-honest))) -1))
+         (us-lying (best-us 5 (lambda () -> bool (r/err-p (xlsx/xlsx-open-with bomb-lying lim-64k))) -1))
+         ;; Billion Laughs XML entity bombs across every XML part
+         (xxe "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">]><worksheet><sheetData/></worksheet>")
+         (xxe-sst "<?xml version=\"1.0\"?><!DOCTYPE sst [<!ENTITY a \"boom\">]><sst><si><t>&a;</t></si></sst>")
+         (z-xxe-sh (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels nil) "" xxe))
+         (z-xxe-sst (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels t) xxe-sst (base-sheet)))
+         (z-xxe-wb (craft-xlsx (base-ct) (base-rels) xxe (base-wb-rels nil) "" (base-sheet)))
+         ;; Path traversal ../../etc/passwd in _rels/.rels and workbook.xml.rels
+         (trav-root "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"../../etc/passwd\"/></Relationships>")
+         (trav-wb "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"../../etc/passwd\"/></Relationships>")
+         (trav-abs "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/../../etc/passwd\"/></Relationships>")
+         (z-trav1 (craft-xlsx (base-ct) trav-root (base-wb) (base-wb-rels nil) "" (base-sheet)))
+         (z-trav2 (craft-xlsx (base-ct) (base-rels) (base-wb) trav-wb "" (base-sheet)))
+         (z-trav3 (craft-xlsx (base-ct) (base-rels) (base-wb) trav-abs "" (base-sheet)))
+         ;; Huge cell ref ZZZ999999999 in XML + OOB shared strings -1 and 9999999
+         (sh-huge "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"ZZZ999999999\"><v>1</v></c></row></sheetData></worksheet>")
+         (sst1 "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>only0</t></si></sst>")
+         (sh-sst-neg "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>-1</v></c></row></sheetData></worksheet>")
+         (sh-sst-oob "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>9999999</v></c></row></sheetData></worksheet>")
+         (z-huge (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels nil) "" sh-huge))
+         (z-sst-neg (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels t) sst1 sh-sst-neg))
+         (z-sst-oob (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels t) sst1 sh-sst-oob))
+         ;; Cyclic formula workbook A1=B1, B1=A1
+         (cyc-sh (xw/xlsx-make-sheet "S1"
+                   (vec (xw/xlsx-formula-cell 1 1 "B1" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 1 2 "A1" (xt/XEmpty))) nil))
+         (wb-cyc (match (xw/xlsx-make-workbook (list cyc-sh)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (wb-eval (match (xf/xlsx-eval-workbook wb-cyc) ((r/Ok w) w) ((r/Err e) (error e))))
+         ;; 10,000 nested formula parens and huge range A1:XFD1048576
+         (deep-parens (cat "=" (rep-str "(" 10000) "1" (rep-str ")" 10000)))
+         (us-parens (best-us 5 (lambda () -> bool (r/err-p (xf/xlsx-eval-formula wb-cyc "S1" deep-parens))) -1))
+         (us-range (best-us 5 (lambda () -> bool
+                                (match (xf/xlsx-eval-formula wb-cyc "S1" "=SUM(A1:XFD1048576)")
+                                  ((r/Ok v) (xlsx/xlsx-cell-val-equal? v (xt/XErr "#NUM!")))
+                                  (_ nil))) -1))
+         (us-countif (best-us 5 (lambda () -> bool
+                                  (match (xf/xlsx-eval-formula wb-cyc "S1" "=COUNTIF(A1:XFD1048576, \">0\")")
+                                    ((r/Ok v) (xlsx/xlsx-cell-val-equal? v (xt/XErr "#NUM!")))
+                                    (_ nil))) -1))
+         (huge-fref-ok (match (xf/xlsx-eval-formula wb-cyc "S1" "=ZZZ999999999")
+                         ((r/Ok v) (xlsx/xlsx-cell-val-equal? v (xt/XErr "#NAME?")))
+                         (_ nil))))
+    (print (cat "HOSTILE_TIMINGS zip_bomb_100m_us=" (str us-honest)
+                " zip_bomb_lying_us=" (str us-lying)
+                " parens_10k_us=" (str us-parens)
+                " huge_range_sum_us=" (str us-range)
+                " huge_range_countif_us=" (str us-countif)))
+    (and
+      (chk "zip-bomb-100m-rejected" (r/err-p (xlsx/xlsx-open bomb-honest)))
+      (chk "zip-bomb-100m-fast" (fx< us-honest 5000))
+      (chk "zip-bomb-lying-rejected" (r/err-p (xlsx/xlsx-open-with bomb-lying lim-64k)))
+      (chk "zip-bomb-lying-fast" (fx< us-lying 5000))
+      (chk "xxe-sheet" (r/err-p (xlsx/xlsx-open z-xxe-sh)))
+      (chk "xxe-sst" (r/err-p (xlsx/xlsx-open z-xxe-sst)))
+      (chk "xxe-wb" (r/err-p (xlsx/xlsx-open z-xxe-wb)))
+      (chk "traversal-root" (r/err-p (xlsx/xlsx-open z-trav1)))
+      (chk "traversal-wb" (r/err-p (xlsx/xlsx-open z-trav2)))
+      (chk "traversal-abs" (r/err-p (xlsx/xlsx-open z-trav3)))
+      (chk "huge-cell-ref-xml" (r/err-p (xlsx/xlsx-open z-huge)))
+      (chk "sst-neg-1" (r/err-p (xlsx/xlsx-open z-sst-neg)))
+      (chk "sst-oob-9999999" (r/err-p (xlsx/xlsx-open z-sst-oob)))
+      (chk "cyclic-a1" (match (xlsx/xlsx-cell wb-eval "S1" "A1")
+                         ((r/Ok c) (xlsx/xlsx-cell-val-equal? (xt/xlsxcell-val c) (xt/XErr "#REF!")))
+                         (_ nil)))
+      (chk "cyclic-b1" (match (xlsx/xlsx-cell wb-eval "S1" "B1")
+                         ((r/Ok c) (xlsx/xlsx-cell-val-equal? (xt/xlsxcell-val c) (xt/XErr "#REF!")))
+                         (_ nil)))
+      (chk "parens-10k-rejected" (r/err-p (xf/xlsx-eval-formula wb-cyc "S1" deep-parens)))
+      (chk "parens-10k-fast" (fx< us-parens 5000))
+      (chk "huge-range-sum-fast" (fx< us-range 5000))
+      (chk "huge-range-countif-fast" (fx< us-countif 5000))
+      (chk "huge-fref-name" huge-fref-ok))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic xorshift64* PRNG and mutation fuzzer (>= 50,000 inputs)
+;; ---------------------------------------------------------------------------
+
+;; Advance 60-bit non-zero PRNG state deterministically without BigInt allocation.
+(def- rng-next ((s i64)) -> i64
+  (let* ((x1 (fxxor s (fxand (fxshl s 13) 1152921504606846975)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 1152921504606846975))))
+    (if (fx= x3 0) 1337 x3)))
+
+;; Apply one deterministic mutation (byte flip, splice, truncate, insert, overwrite) to raw string.
+(def- mutate-bytes ((raw str) (seed i64)) -> str
+  (let* ((n (len raw))
+         (op (fxmod seed 6))
+         (s1 (rng-next seed))
+         (s2 (rng-next s1))
+         (pos (if (fx= n 0) 0 (fxmod s1 n)))
+         (val (fxand s2 255)))
+    (cond
+      ((fx= n 0) (bytes-byte val))
+      ((fx= op 0)
+       (cat (sub raw 0 pos) (bytes-byte (fxxor (byte raw pos) (fxor 1 (fxand val 127)))) (sub raw (fx+ pos 1) n)))
+      ((fx= op 1)
+       (sub raw 0 (fx+ pos 1)))
+      ((fx= op 2)
+       (let ((p2 (if (fx>= pos (fx- n 1)) n (fx+ pos (fx+ 1 (fxmod s2 (fx- n pos)))))))
+         (cat (sub raw 0 pos) (sub raw p2 n))))
+      ((fx= op 3)
+       (cat (sub raw 0 pos) (bytes-byte val) (bytes-byte (fxand (fxshr s2 8) 255)) (sub raw pos n)))
+      ((fx= op 4)
+       (cat (sub raw 0 pos) (sub raw pos (if (fx< (fx+ pos 8) n) (fx+ pos 8) n)) (sub raw pos n)))
+      (t (let ((chunk (cond ((fx= (fxmod val 4) 0) "<!DOCTYPE x>")
+                            ((fx= (fxmod val 4) 1) "../../etc/passwd")
+                            ((fx= (fxmod val 4) 2) "A1:XFD1048576")
+                            (t "((((((((((("))))
+           (cat (sub raw 0 pos) chunk (sub raw pos n)))))))
+
+;; Build the seed corpus of diverse valid .xlsx archives for mutation fuzzing.
+(def- xlsx-seed-corpus () -> (vec str)
+  (let* ((s1 (xw/xlsx-make-sheet "S1"
+               (vec (xw/xlsx-str-cell 1 1 "Hello") (xw/xlsx-num-cell 1 2 42.0) (xw/xlsx-bool-cell 1 3 t)
+                    (xw/xlsx-date-cell 2 1 46361.0) (xw/xlsx-formula-cell 2 2 "B1*2" (xt/XNum 84.0))
+                    (xw/xlsx-err-cell 2 3 "#N/A"))
+               (list (xt/make-xlsxrange 3 1 4 2))))
+         (s2 (xw/xlsx-make-sheet "S2" (vec (xw/xlsx-formula-cell 1 1 "S1!B1+S1!B2" (xt/XEmpty))) nil))
+         (wb1 (match (xw/xlsx-make-workbook (list s1 s2)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (b1 (match (xw/xlsx-write wb1) ((r/Ok b) b) ((r/Err e) (error e))))
+         (b2 (match (xw/xlsx-write-opts wb1 (xw/make-xlsxwriteopts 0 nil)) ((r/Ok b) b) ((r/Err e) (error e))))
+         (b3 (craft-xlsx (base-ct) (base-rels) (base-wb) (base-wb-rels t)
+                         "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><r><t>a</t></r><r><t>b</t></r></si></sst>"
+                         "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row><c t=\"s\"><v>0</v></c><c t=\"b\"><v>1</v></c></row></sheetData></worksheet>")))
+    (vec b1 b2 b3)))
+
+;; Build seed corpus of diverse Excel formulas for mutation fuzzing.
+(def- formula-seed-corpus () -> (vec str)
+  (vec "=SUM(A1:B2)+AVERAGE(B1:B2)*2-10%"
+       "=IF(A1>0, VLOOKUP(\"x\", A1:C5, 2, FALSE), IFERROR(1/0, 99))"
+       "=CONCAT(LEFT(TRIM(\"  hi  \"), 2), UPPER(RIGHT(\"abc\", 2)), MID(\"abcdef\", 2, 3))"
+       "=ROUND(POWER(ABS(-3.5), 2.5), 2) + FLOOR(7.9, 2) + CEILING(7.1, 2) + MOD(-7, 3)"
+       "=INDEX(A1:C5, MATCH(\"b\", A1:A5, 0), 2) + SUMIF(A1:A5, \">1\", B1:B5) + COUNTIF(A1:A5, \"<>0\")"
+       "=AND(TRUE, OR(FALSE, NOT(0)), \"a\"=\"A\", 1<>2, 3<=4, 5>=5)"
+       "='S1'!$A$1 + S2!B1 - (2^3^2) + SQRT(81) + COUNTA(A1:C3) + COUNT(A1:C3)"
+       "=HLOOKUP(\"k\", A1:D4, 2, TRUE) & LEN(\"🚀\") & LOWER(\"XYZ\")"))
+
+;; Run n-zip mutated .xlsx ZIPs through xlsx-open + xlsx-eval-workbook under xa-try; returns (cons ok-cnt err-cnt).
+(def- fuzz-xlsx-loop ((seeds (vec str)) (lim xt/XlsxLimits) (i i64) (n i64) (rng i64) (okc i64) (errc i64))
+  -> (pair i64 i64) !try
+  (if (fx>= i n) (cons okc errc)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (base (at seeds (fxmod r1 (len seeds))))
+           (m1 (mutate-bytes base r2))
+           (mut (if (fx= (fxand r1 3) 0) (mutate-bytes m1 (rng-next r2)) m1))
+           (res (xa-try (lambda () -> bool
+                          (match (xlsx/xlsx-open-with mut lim)
+                            ((r/Err _) nil)
+                            ((r/Ok wb) (r/ok-p (xf/xlsx-eval-workbook-with wb lim))))))))
+      (if (and (vecp res) (fx= (vec-len res) 2) (eq (vec-ref res 0) 'ok))
+        (let ((was-ok (not (null (vec-ref res 1)))))
+          (fuzz-xlsx-loop seeds lim (fx+ i 1) n r2 (if was-ok (fx+ okc 1) okc) (if was-ok errc (fx+ errc 1))))
+        (error (cat "FUZZ XLSX RAISED at iter " (str i) ": " (format-sexp res)))))))
+
+;; Run n-form mutated formulas through xlsx-parse-formula + xlsx-eval-formula under xa-try.
+(def- fuzz-formula-loop ((seeds (vec str)) (wb xt/XlsxWorkbook) (lim xt/XlsxLimits) (i i64) (n i64) (rng i64) (okc i64) (errc i64))
+  -> (pair i64 i64) !try
+  (if (fx>= i n) (cons okc errc)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (base (at seeds (fxmod r1 (len seeds))))
+           (m1 (mutate-bytes base r2))
+           (mut (if (fx= (fxand r1 3) 0) (mutate-bytes m1 (rng-next r2)) m1))
+           (res (xa-try (lambda () -> bool
+                          (r/ok-p (xf/xlsx-eval-formula-with wb "S1" mut lim))))))
+      (if (and (vecp res) (fx= (vec-len res) 2) (eq (vec-ref res 0) 'ok))
+        (let ((was-ok (not (null (vec-ref res 1)))))
+          (fuzz-formula-loop seeds wb lim (fx+ i 1) n r2 (if was-ok (fx+ okc 1) okc) (if was-ok errc (fx+ errc 1))))
+        (error (cat "FUZZ FORMULA RAISED at iter " (str i) ": " (format-sexp res)))))))
+
+;; Extract VmHWM (peak RSS in KiB) from /proc/self/status when readable, or -1 otherwise.
+(def- read-vmhwm-kb () -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (and (vecp tr) (fx= (vec-len tr) 2) (eq (vec-ref tr 0) 'ok)))
+      -1
+      (let* ((txt (str (vec-ref tr 1)))
+             (p (string-find txt "VmHWM:" 0)))
+        (if (fx< p 0) -1
+          (let ((e (string-find txt "kB" p)))
+            (if (fx< e 0) -1
+              (bind (kb ok) (xt/xlsx-parse-i64-slice txt (fx+ p 6) e)
+                (if ok kb -1)))))))))
+
+;; Mutate one inner OOXML XML part and re-pack as a valid Stored ZIP so mutations directly stress the XML/OOXML parsers.
+(def- fuzz-inner-xml-loop ((lim xt/XlsxLimits) (i i64) (n i64) (rng i64) (okc i64) (errc i64)) -> (pair i64 i64) !try
+  (if (fx>= i n) (cons okc errc)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (which (fxmod r1 5))
+           (base-sh "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" s=\"1\"><v>42.5</v></c><c r=\"C1\"><f>B1*2</f><v>85</v></c><c r=\"D1\" t=\"inlineStr\"><is><r><t>hi</t></r></is></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>")
+           (base-sst "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>hello</t></si><si><r><t>a</t></r><r><t>b</t></r></si></sst>")
+           (ct (if (fx= which 0) (mutate-bytes (base-ct) r2) (base-ct)))
+           (rels (if (fx= which 1) (mutate-bytes (base-rels) r2) (base-rels)))
+           (wbx (if (fx= which 2) (mutate-bytes (base-wb) r2) (base-wb)))
+           (sst (if (fx= which 3) (mutate-bytes base-sst r2) base-sst))
+           (sh1 (if (fx= which 4) (mutate-bytes base-sh r2) base-sh))
+           (es (list (arc/archive-file "[Content_Types].xml" ct)
+                     (arc/archive-file "_rels/.rels" rels)
+                     (arc/archive-file "xl/workbook.xml" wbx)
+                     (arc/archive-file "xl/_rels/workbook.xml.rels" (base-wb-rels t))
+                     (arc/archive-file "xl/sharedStrings.xml" sst)
+                     (arc/archive-file "xl/worksheets/sheet1.xml" sh1)))
+           (zopts (arc/make-zippackopts 0 0 ""))
+           (raw (match (arc/zip-pack-opts es zopts) ((r/Ok b) b) ((r/Err _) "")))
+           (res (xa-try (lambda () -> bool
+                          (match (xlsx/xlsx-open-with raw lim)
+                            ((r/Err _) nil)
+                            ((r/Ok wb) (r/ok-p (xf/xlsx-eval-workbook-with wb lim))))))))
+      (if (and (vecp res) (fx= (vec-len res) 2) (eq (vec-ref res 0) 'ok))
+        (let ((was-ok (not (null (vec-ref res 1)))))
+          (fuzz-inner-xml-loop lim (fx+ i 1) n r2 (if was-ok (fx+ okc 1) okc) (if was-ok errc (fx+ errc 1))))
+        (error (cat "FUZZ INNER XML RAISED at iter " (str i) ": " (format-sexp res)))))))
+
+;; Run crafted hostile suite + n-zip raw ZIP mutants + n-xml inner-XML mutants + n-form formula mutants.
+(def run-hostile ((n-zip i64) (n-xml i64) (n-form i64)) -> str (!io !fs-ro !try)
+  (let* ((_c (test-crafted-hostile))
+         (zseeds (xlsx-seed-corpus))
+         (fseeds (formula-seed-corpus))
+         (wb0 (match (xlsx/xlsx-open (at zseeds 0)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (lim (xt/make-xlsxlimits 1048576 1048576 32 10000 1000 10000 10000 64 10000))
+         (t0 (sys-time-ns))
+         (zr (fuzz-xlsx-loop zseeds lim 0 n-zip 2463534242 0 0))
+         (t1 (sys-time-ns))
+         (xr (fuzz-inner-xml-loop lim 0 n-xml 1928374651 0 0))
+         (t2 (sys-time-ns))
+         (fr (fuzz-formula-loop fseeds wb0 lim 0 n-form 881726454633 0 0))
+         (t3 (sys-time-ns))
+         (zms (fx/ (fx- t1 t0) 1000000))
+         (xms (fx/ (fx- t2 t1) 1000000))
+         (fms (fx/ (fx- t3 t2) 1000000))
+         (tot (fx+ n-zip (fx+ n-xml n-form)))
+         (hwm (read-vmhwm-kb)))
+    (print (cat "FUZZ_STATS zip_mutants=" (str n-zip) " (ok=" (str (car zr)) ",err=" (str (cdr zr)) ",ms=" (str zms) ")"
+                " inner_xml_mutants=" (str n-xml) " (ok=" (str (car xr)) ",err=" (str (cdr xr)) ",ms=" (str xms) ")"
+                " formula_mutants=" (str n-form) " (ok=" (str (car fr)) ",err=" (str (cdr fr)) ",ms=" (str fms) ")"
+                " total=" (str tot) " raises=0 vmhwm_kb=" (str hwm)))
+    (if (and (fx> hwm 0) (fx> hwm 524288))
+      (error (cat "HOSTILE FAIL: excessive peak RSS " (str hwm) " kB"))
+      "ALL_TESTS_PASSED")))
+
+;; Default full entry: crafted hostile suite + 55,000 mutated inputs (15k raw ZIP + 15k inner-XML + 25k formulas).
+(def main () -> str (!io !fs-ro !try)
+  (run-hostile 15000 15000 25000))
+
+;; Quick entry for emulated AArch64 runs: all crafted hostile cases + 4,000 mutated inputs.
+(def main-quick () -> str (!io !fs-ro !try)
+  (run-hostile 1000 1000 2000))

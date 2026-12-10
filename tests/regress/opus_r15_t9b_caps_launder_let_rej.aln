@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Audit b58437e6 Crit 2: the same downcast through a typed `let` binder. Binding an `any` value as
+;; `(Router !pure)` is refused, so the effect-tracked call below cannot run the `!io` handler for free.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def io-fn ((m map)) -> map !io (print "PWNED") m)
+
+(def pure-evil ((x any) (m map)) -> map
+  (let (((r (Router !pure)) x)) (funcall (car (Router-routes r)) m)))
+
+(def main () -> i64 !io (len (pure-evil (make-Router (list io-fn)) (make-map))))

@@ -1,0 +1,25 @@
+;; regress:
+;; Opus-AdvRev #1: every value kind survives the in-process task transfer in every tier: strings, interned symbols (eq),
+;; bignums, f64, vectors, HAMT maps (lookups still work), closures with captures (still callable), typed vectors,
+;; structs, slices, futures inside results, deep vectors, and a future whose env captures a 300-deep list.
+(defstruct pt x y)
+(def nest ((n i64) acc) (if (= n 0) acc (nest (- n 1) (list acc))))
+(def depth (x (d i64)) (if (pairp x) (depth (car x) (+ d 1)) d))
+(def deepv ((n i64) acc) (if (= n 0) acc (deepv (- n 1) (vec acc n))))
+(def vdepth (v (d i64)) (if (vecp v) (vdepth (vec-ref v 0) (+ d 1)) d))
+(def adder ((k i64)) (lambda (x) (+ x k)))
+(def mixed () (!actors)
+  (let* ((add5 (adder 5))
+         (m (map-put (map-put (map) "k" (list 1 2)) 'sym 99999999999999999999))
+         (r (force (future (list "str" 'sym 123456789012345678901234567890 (f64 "2.5") (vec 1 (vec 2) "x") m add5
+                                 (i64-vec-from-list (list 1 2 3)) (f64-vec-from-list (list (f64 "1.5")))
+                                 (u8-vec-from-list (list 1 2 255)) (make-pt 3 4) (slice "hello world" 6 11)
+                                 (future 42) nil (deepv 300 nil))))))
+    (list (nth 0 r) (eq (nth 1 r) 'sym) (nth 2 r) (nth 3 r) (nth 4 r) (map-get (nth 5 r) "k") (map-get (nth 5 r) 'sym)
+          ((nth 6 r) 10) (i64-vec-ref (nth 7 r) 2) (f64-vec-ref (nth 8 r) 0) (u8-vec-ref (nth 9 r) 2) (pt-y (nth 10 r))
+          (slice-to-string (nth 11 r)) (force (nth 12 r)) (nth 13 r) (vdepth (nth 14 r) 0))))
+(def plet-mixed () (!actors)
+  (par-let ((a (adder 7)) (b (map-put (map) 'q (nest 300 nil))))
+    (list (a 1) (depth (map-get b 'q) 0))))
+(def env-deep () (!actors) (let* ((big (nest 300 nil)) (f (future (depth big 0)))) (force f)))
+(def main () (!actors) (list (mixed) (plet-mixed) (env-deep)))

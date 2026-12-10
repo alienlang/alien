@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/slhdsa_ct_taint_test.aln -- Two-level MIR CT-taint probes for FIPS 205 SLH-DSA
+;;;
+;;; Verifies Level A (AIR-L) and Level B (post-RA MIR) at -O1 and -O2 on both x86-64 and aarch64 for all
+;;; 4 production SLH-DSA CT kernels + leaves:
+;;;   1. crypto_slhdsa_internal/slhdsa-prf-msg:1s,2s (SHAKE, SHA2 Cat 1 hmac-sha256, SHA2 Cat 3/5 hmac-sha512)
+;;;   2. crypto_slhdsa_internal/slhdsa-fors-sign:2s (FORS 4x PRF4/F4/H4 + TreeHash auth selection)
+;;;   3. crypto_slhdsa_internal/slhdsa-xmss-sign-layer:2s (WOTS+ 4x chaining + XMSS TreeHash auth selection)
+;;;   4. crypto_slhdsa_internal/slhdsa-xmss-node:1s (keygen PK.root XMSS subtree)
+;;;   5. crypto_slhdsa_hash/slh-prf:2s (slh-shake-prf4/f4/h4 are verified transitively inside Kernels 2-4)
+;;; Plus negative mutation controls for slhdsa-prf-msg, slhdsa-fors-sign, and slhdsa-xmss-sign-layer.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Positive probe source referencing all 4 production SLH-DSA CT kernels + leaf PRFs.
+(def- pos-probe-src () -> str
+  (cat "(import crypto_slhdsa_hash :as h)\n"
+       "(import crypto_slhdsa_internal :as core)\n"
+       "(def main () -> i64\n"
+       "  (let* ((pr256 (h/slh-params (h/SlhSha2_256f)))\n"
+       "         (pr128 (h/slh-params (h/SlhShake_128f)))\n"
+       "         (pk128 (h/slh-make-pk-pad pr128 \"bbbbbbbbbbbbbbbb\"))\n"
+       "         (a0 (h/adrs-encode t 0 0 0 (h/ADRS-WOTS-PRF) 0 0 0))\n"
+       "         (a1 (h/adrs-encode nil 0 0 0 (h/ADRS-WOTS-PRF) 0 0 0))\n"
+       "         (qa (h/make-quadstr a0 a0 a0 a0))\n"
+       "         (r1 (core/slhdsa-prf-msg pr256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"msg\"))\n"
+       "         (r2 (core/slhdsa-fors-sign pr128 \"0123456789012345678901234\" \"aaaaaaaaaaaaaaaa\" pk128 0 0 0))\n"
+       "         (r3 (core/slhdsa-xmss-sign-layer pr128 \"0123456789012345\" \"aaaaaaaaaaaaaaaa\" pk128 0 0 0 0))\n"
+       "         (r4 (core/slhdsa-xmss-node pr128 \"aaaaaaaaaaaaaaaa\" pk128 0 0 0))\n"
+       "         (r5 (h/slh-prf pr256 (h/slh-make-pk-pad pr256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\") \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" a1))\n"
+       "         (r6 (h/slh-shake-prf4 16 \"bbbbbbbbbbbbbbbb\" \"aaaaaaaaaaaaaaaa\" qa)))\n"
+       "    (fx+ (len r1) (fx+ (len (car r2)) (fx+ (len (car r3)) (fx+ (len r4) (fx+ (len r5) (len r6))))))))\n"))
+
+;; Negative mutation controls for Kernels 1, 2, and 3 (must all be rejected by --ct-check).
+(def- neg-probe-src () -> str
+  (cat "(import crypto_slhdsa_hash :as h)\n"
+       "(import crypto_slhdsa_internal :as core)\n"
+       "(def- bad-xor-loop ((k str) (i i64) (acc (list str))) -> str\n"
+       "  (if (fx< i 0) (bytes-concat acc)\n"
+       "    (bad-xor-loop k (fx- i 1) (cons (bytes-byte (fxxor (byte k i) 54)) acc))))\n"
+       "(def neg-prf-msg-bytes-byte ((pr h/SlhParams) (sk-prf str) (opt-rand str) (mp str)) -> str\n"
+       "  (let ((_ (core/slhdsa-prf-msg pr sk-prf opt-rand mp)))\n"
+       "    (bytes-sha512 (bad-xor-loop sk-prf 31 nil))))\n"
+       "(def neg-fors-sign-branch ((pr h/SlhParams) (md str) (sk-seed str) (pk-pad str) (thi i64) (tlo i64) (idx i64)) -> (pair str str)\n"
+       "  (let ((res (core/slhdsa-fors-sign pr md sk-seed pk-pad thi tlo idx)))\n"
+       "    (if (fx= (byte (car res) 0) 0) res (cons (cdr res) (car res)))))\n"
+       "(def neg-xmss-sign-layer-branch ((pr h/SlhParams) (msg str) (sk-seed str) (pk-pad str) (layer i64) (thi i64) (tlo i64) (idx i64)) -> (pair str str)\n"
+       "  (let ((res (core/slhdsa-xmss-sign-layer pr msg sk-seed pk-pad layer thi tlo idx)))\n"
+       "    (if (fx= (byte (cdr res) 0) 0) res (cons (cdr res) (car res)))))\n"
+       "(def main () -> i64\n"
+       "  (let* ((pr256 (h/slh-params (h/SlhSha2_256f)))\n"
+       "         (pr128 (h/slh-params (h/SlhShake_128f)))\n"
+       "         (pk128 (h/slh-make-pk-pad pr128 \"bbbbbbbbbbbbbbbb\"))\n"
+       "         (a (neg-prf-msg-bytes-byte pr256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"m\"))\n"
+       "         (b (neg-fors-sign-branch pr128 \"0123456789012345678901234\" \"aaaaaaaaaaaaaaaa\" pk128 0 0 0))\n"
+       "         (c (neg-xmss-sign-layer-branch pr128 \"0123456789012345\" \"aaaaaaaaaaaaaaaa\" pk128 0 0 0 0)))\n"
+       "    (fx+ (len a) (fx+ (len (car b)) (len (car c))))))\n"))
+
+;; Run alien-ir-verify and verify exit status and expected output marker.
+(def- run-check ((ivf str) (args (list str)) (want-rc i64) (marker str) (label str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (cons ivf args) nil))
+         (rc (at r 0))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (fx= rc want-rc) (s/contains out marker))))
+    (if ok
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn (print (cat "[FAIL] " label " (rc=" (str rc) ")\n" out)) 1))))
+
+;; Run all positive probes (x86-64 + aarch64) and kernel negative controls in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
+        (comp (sh/realpath-existing "build/alien-compiler")))
+    (cond
+      ((or (null ivf) (not (sh/safe-exe-p ivf)))
+       (progn (print "[SKIP] slhdsa_ct_taint_test: build/alien-ir-verify not found") 0))
+      ((or (null comp) (not (sh/safe-exe-p comp)))
+       (progn (print "[SKIP] slhdsa_ct_taint_test: build/alien-compiler not found") 0))
+      (t
+       (sh/with-temp-dir "slhdsa-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((pos-f (cat dir "/pos.aln"))
+                  (neg-f (cat dir "/neg.aln"))
+                  (_1 (write-file pos-f (pos-probe-src)))
+                  (_2 (write-file neg-f (neg-probe-src)))
+                  (pos-specs (list "--ct-check" "crypto_slhdsa_internal/slhdsa-prf-msg:1s,2s"
+                                   "--ct-check" "crypto_slhdsa_internal/slhdsa-fors-sign:2s"
+                                   "--ct-check" "crypto_slhdsa_internal/slhdsa-xmss-sign-layer:2s"
+                                   "--ct-check" "crypto_slhdsa_internal/slhdsa-xmss-node:1s"
+                                   "--ct-check" "crypto_slhdsa_hash/slh-prf:2s"))
+                  (f1 (run-check ivf (append (list "--compiler" comp "--lib-dir" "lib" "--file" pos-f) pos-specs)
+                                 0 "CT-CHECK SUMMARY PASS: 10 of 10" "SLH-DSA CT x86-64 (4 kernels + slh-prf, -O1/-O2, Level A+B)"))
+                  (f2 (run-check ivf (append (list "--compiler" comp "--target" "aarch64-linux" "--lib-dir" "lib" "--file" pos-f) pos-specs)
+                                 0 "CT-CHECK SUMMARY PASS: 10 of 10" "SLH-DSA CT aarch64 (4 kernels + slh-prf, -O1/-O2, Level A+B)"))
+                  (f3 (run-check ivf (list "--compiler" comp "--lib-dir" "lib" "--file" neg-f
+                                           "--ct-check" "neg-prf-msg-bytes-byte:1s,2s")
+                                 1 "CT-CHECK FAIL" "SLH-DSA CT negative control (Kernel 1 slhdsa-prf-msg bytes-byte)"))
+                  (f4 (run-check ivf (list "--compiler" comp "--lib-dir" "lib" "--file" neg-f
+                                           "--ct-check" "neg-fors-sign-branch:2s")
+                                 1 "CT-CHECK FAIL" "SLH-DSA CT negative control (Kernel 2 slhdsa-fors-sign branch)"))
+                  (f5 (run-check ivf (list "--compiler" comp "--lib-dir" "lib" "--file" neg-f
+                                           "--ct-check" "neg-xmss-sign-layer-branch:2s")
+                                 1 "CT-CHECK FAIL" "SLH-DSA CT negative control (Kernel 3 slhdsa-xmss-sign-layer branch)"))
+                  (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+             (if (fx= fails 0)
+               (progn (print "SLHDSA_CT_TAINT_PASSED") 0)
+               1))))))))

@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The whitespace scanner rejects non-fixnum positions.
+(def main () (bytes-skip-ws "  a" 18446744073709551616))

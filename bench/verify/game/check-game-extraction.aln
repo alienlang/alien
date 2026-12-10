@@ -1,0 +1,155 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/game/check-game-extraction.aln -- Fail-closed Lean 4 extraction & proof verifier
+;;; for AlienGames (`make verify-game`).
+;;; 1. Re-extracts lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln via build/alien-lean
+;;;    and verifies exact byte-for-byte equality with bench/verify/game/GameExtracted.lean.
+;;; 2. Audits GameProofs.lean with a word-boundary scan rejecting forbidden tokens (sorry, admit, axiom,
+;;;    unsafe, opaque, native_decide, implemented_by, skipKernelTC, #eval, run_cmd, @[extern]).
+;;; 3. Compiles AlienPrelude.lean -> GameExtracted.lean -> GameProofs.lean with lean -DwarningAsError=true
+;;;    and parses EVERY #print axioms line with a strict allowlist ({propext, Classical.choice, Quot.sound}),
+;;;    requiring the audited theorem count to equal the exact public theorem count in GameProofs.lean (30).
+
+(import sh :as sh)
+(import str :as s)
+
+(def- ident-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95) (fx= b 39)))
+
+(def- has-word-from? ((src str) (tok str) (pos i64) (n i64) (tn i64)) -> bool
+  (if (fx> (fx+ pos tn) n)
+    nil
+    (let ((idx (s/index-of (sub src pos n) tok)))
+      (if (fx< idx 0)
+        nil
+        (let* ((abs (fx+ pos idx))
+               (before-ok (or (fx= abs 0) (not (ident-byte? (byte src (fx- abs 1))))))
+               (after-pos (fx+ abs tn))
+               (after-ok (or (fx>= after-pos n) (not (ident-byte? (byte src after-pos))))))
+          (if (and before-ok after-ok)
+            t
+            (has-word-from? src tok (fx+ abs 1) n tn)))))))
+
+(def- has-word? ((src str) (tok str)) -> bool
+  (has-word-from? src tok 0 (len src) (len tok)))
+
+(def- has-forbidden-token? ((src str)) -> bool
+  (or (has-word? src "sorry")
+      (has-word? src "admit")
+      (has-word? src "axiom")
+      (has-word? src "unsafe")
+      (has-word? src "opaque")
+      (has-word? src "native_decide")
+      (has-word? src "implemented_by")
+      (has-word? src "skipKernelTC")
+      (has-word? src "run_cmd")
+      (fx>= (s/index-of src "#eval") 0)
+      (fx>= (s/index-of src "@[extern") 0)))
+
+(def- count-public-theorems ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (count-public-theorems (cdr lines)
+        (if (and (fx>= (len ln) 8) (equal (sub ln 0 8) "theorem "))
+          (fx+ acc 1)
+          acc)))))
+
+(def- allowed-axiom? ((ax str)) -> bool
+  (or (equal ax "propext")
+      (equal ax "Classical.choice")
+      (equal ax "Quot.sound")))
+
+(def- check-axiom-csv ((csv str)) -> bool
+  (let ((t (s/trim csv)))
+    (if (fx= (len t) 0)
+      nil
+      (let ((comma (s/index-of t ",")))
+        (if (fx< comma 0)
+          (allowed-axiom? t)
+          (and (allowed-axiom? (s/trim (sub t 0 comma)))
+               (check-axiom-csv (sub t (fx+ comma 1) (len t)))))))))
+
+(def- audit-axiom-lines ((lines (list str)) (audited i64)) -> i64
+  (if (null lines)
+    audited
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((fx= (len ln) 0) (audit-axiom-lines (cdr lines) audited))
+        ((fx>= (s/index-of ln "does not depend on any axioms") 0)
+         (if (and (fx>= (len ln) 12) (equal (sub ln 0 12) "'GameProofs."))
+           (audit-axiom-lines (cdr lines) (fx+ audited 1))
+           -1))
+        ((fx>= (s/index-of ln "depends on axioms: [") 0)
+         (let* ((lb (s/index-of ln "["))
+                (rb (s/index-of ln "]")))
+           (if (and (fx>= (len ln) 12) (equal (sub ln 0 12) "'GameProofs.")
+                    (fx>= lb 0) (fx> rb lb)
+                    (check-axiom-csv (sub ln (fx+ lb 1) rb)))
+             (audit-axiom-lines (cdr lines) (fx+ audited 1))
+             -1)))
+        (t (audit-axiom-lines (cdr lines) audited))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lean-ext (sh/abs-path "build/alien-lean"))
+         (extracted "bench/verify/game/GameExtracted.lean")
+         (proofs "bench/verify/game/GameProofs.lean")
+         (prelude "bench/verify/AlienPrelude.lean"))
+    (cond
+      ((not (sh/exec-p lean-ext))
+       (progn (print "[FAIL] verify-game: build/alien-lean not found") 1))
+      ((not (and (sh/file-p extracted) (sh/file-p proofs) (sh/file-p prelude)))
+       (progn (print "[FAIL] verify-game: missing Lean verification files") 1))
+      (t
+       (let* ((proof-src (read-file proofs))
+              (pub-count (count-public-theorems (s/split-lines proof-src) 0)))
+         (cond
+           ((has-forbidden-token? proof-src)
+            (progn (print "[FAIL] verify-game: forbidden proof token in GameProofs.lean") 1))
+           ((not (fx= pub-count 40))
+            (progn (print (cat "[FAIL] verify-game: expected 40 public theorems, found " (str pub-count))) 1))
+           (t
+            (let* ((tmp (sh/mktemp-dir "alien-verify-game"))
+                   (merged (cat tmp "/game_all6.aln"))
+                   (fresh (cat tmp "/GameExtracted.lean"))
+                   (srcs (cat (read-file "lib/game/core_step.aln")
+                              (read-file "lib/game/agin_frame.aln")
+                              (read-file "lib/game/agdl_frame.aln")
+                              (read-file "lib/game/agst_frame.aln")
+                              (read-file "lib/game/agmp_guard.aln")
+                              (read-file "lib/game/rollback.aln"))))
+              (write-file merged srcs)
+              (let ((r-ext (sh/exec-cmd (list lean-ext "--import-prelude" "--file" merged
+                                              "--module" "GameExtracted" "--out" fresh) "")))
+                (if (not (fx= (at r-ext 0) 0))
+                  (progn (sh/rm-rf tmp) (print (cat "[FAIL] alien-lean extraction failed: " (at r-ext 2))) 1)
+                  (let ((checked-in (read-file extracted))
+                        (gen (read-file fresh)))
+                    (if (not (equal checked-in gen))
+                      (progn
+                        (sh/rm-rf tmp)
+                        (print "[FAIL] bench/verify/game/GameExtracted.lean is stale vs lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln")
+                        1)
+                      (let ((lean-bin (sh/which "lean")))
+                        (if (or (null lean-bin) (fx= (len lean-bin) 0))
+                          (progn (sh/rm-rf tmp) (print "[FAIL] verify-game: lean not found in PATH") 1)
+                          (let* ((r1 (sh/exec-cmd (list lean-bin "-o" (cat tmp "/AlienPrelude.olean") prelude) ""))
+                                 (r2 (if (fx= (at r1 0) 0)
+                                       (sh/exec-cmd (list "env" (cat "LEAN_PATH=" tmp) lean-bin "-o" (cat tmp "/GameExtracted.olean") extracted) "")
+                                       r1))
+                                 (r3 (if (fx= (at r2 0) 0)
+                                       (sh/exec-cmd (list "env" (cat "LEAN_PATH=" tmp) lean-bin "-DwarningAsError=true" proofs) "")
+                                       r2)))
+                            (sh/rm-rf tmp)
+                            (cond
+                              ((not (fx= (at r3 0) 0))
+                               (progn (print (cat "[FAIL] lean kernel check failed:\n" (at r3 1) (at r3 2))) 1))
+                              (t
+                               (let ((audited (audit-axiom-lines (s/split-lines (at r3 1)) 0)))
+                                 (if (not (fx= audited pub-count))
+                                   (progn (print (cat "[FAIL] axiom audit rejected GameProofs.lean (audited=" (str audited) ", expected=" (str pub-count) "):\n" (at r3 1))) 1)
+                                   (progn
+                                     (print (cat "[PASS] verify-game: extraction fresh + " (str audited) "/" (str pub-count) " theorems (G-P1..G-P5) verified by Lean 4 (allowlist axioms only)"))
+                                     0))))))))))))))))))))

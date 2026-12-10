@@ -1,0 +1,904 @@
+;;; lib/browser/browser_shell.aln -- Pure Multi-Tab Composable Browser Shell for AlienBrowser
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Composes BrowserSession, A11yFocus, Find-in-Page, Reader Mode (with clean toggle-back),
+;;; CSP Level 3 (parsed pre-load and enforced on navigation/patch), DownloadLedger,
+;;; Origin-Partitioned Storage (storage.aln), HttpCache, First-Party CookieJar, AMLP1 Live Patches
+;;; (nav-token & origin scoped), Incremental Subtree Relayout, and Per-Tab AlienOS Pool Slot
+;;; Free-List with strictly monotonic per-slot generation counters (zero aliasing, zero ABA!).
+;;; Chrome bar paints LAST above a hard-clipped content viewport (immune to omnibox spoofing).
+
+(module browser.browser_shell
+  (export BrowserTab make-browsertab browsertab-p
+          browsertab-tab-id browsertab-slot-idx browsertab-slot-gen browsertab-nav-token
+          browsertab-title browsertab-url browsertab-origin browsertab-session
+          browsertab-a11y-tree browsertab-a11y-focus browsertab-find-res
+          browsertab-csp browsertab-widgets browsertab-reader-mode
+          browsertab-crashed browsertab-crash-reason browsertab-doc-gen browsertab-layout-env
+          BrowserShell browsershell-p
+          browsershell-tabs browsershell-active-idx browsershell-slot-gens browsershell-storage
+          browsershell-cache browsershell-cookies browsershell-downloads
+          browsershell-w-px browsershell-h-px browsershell-chrome-h-px
+          browsershell-omnibox-text browsershell-omnibox-focused browsershell-dark-mode
+          browsershell-next-tab-id browsershell-next-nav-token browsershell-drain-count
+          browsershell-audit-policy
+          ShellEvent EvTabNew EvTabSwitch EvTabClose
+          EvNavigateAml EvNavigateAmlb EvNavigateHtml
+          EvApplyPatchBin EvApplyPatchScoped EvKey EvFind EvToggleReader
+          EvClick EvWheel EvTabCrash EvStorageSet EvBookmarkActive
+          shell-new shell-tab-count shell-active-tab shell-step
+          shell-storage-get shell-snapshot shell-restore-snapshot
+          shell-render-chrome-cmds shell-render-png shell-status-json shell-devtools-json)
+
+  (import result :as res)
+  (import json :as json)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_vm :as vm)
+  (import browser.sec_validate :as sv)
+  (import browser.layout :as lay)
+  (import browser.paint :as pt)
+  (import browser.glyph_atlas :as ga)
+  (import browser.widgets :as wid)
+  (import browser.session :as sess)
+  (import browser.a11y :as a11y)
+  (import browser.reader :as rdr)
+  (import browser.csp :as csp)
+  (import browser.net_cache :as nc)
+  (import browser.storage :as bstor)
+  (import browser.aml_patch :as patch)
+
+  ;; Exactly 8 AlienOS tab pool slots (tab-0..tab-7) -> 1:1 unique slot binding, zero aliasing!
+  (def- MAX-TABS () -> i64 8)
+  (def- CHROME-H-PX () -> i64 48)
+
+  ;; Isolated per-tab state bound to a unique AlienOS domain slot (slot-idx, slot-gen, nav-token).
+  (struct BrowserTab
+    (tab-id i64)
+    (slot-idx i64)
+    (slot-gen i64)
+    (nav-token i64)
+    (title str)
+    (url str)
+    (origin u/Origin)
+    (session sess/BrowserSession)
+    (pre-reader-session (? sess/BrowserSession))
+    (pre-reader-title str)
+    (a11y-tree (? a11y/A11yTree))
+    (a11y-focus (? a11y/FocusState))
+    (find-res (? rdr/FindResult))
+    (csp csp/CspPolicy)
+    (widgets wid/WidgetState)
+    (reader-mode bool)
+    (crashed bool)
+    (crash-reason str)
+    (doc-gen i64)
+    (layout-env lay/LayoutEnv))
+
+  ;; Multi-tab browser shell state with per-slot monotonic generation ledger `slot-gens`.
+  (struct BrowserShell
+    (tabs (vec BrowserTab))
+    (active-idx i64)
+    (slot-gens (vec i64))
+    (storage bstor/BrowserStorage)
+    (cache nc/HttpCache)
+    (cookies nc/CookieJar)
+    (downloads csp/DownloadLedger)
+    (w-px i64)
+    (h-px i64)
+    (chrome-h-px i64)
+    (omnibox-text str)
+    (omnibox-focused bool)
+    (dark-mode bool)
+    (next-tab-id i64)
+    (next-nav-token i64)
+    (drain-count i64)
+    (audit-policy sv/AuditPolicy))
+
+  ;; Unified input and lifecycle event ADT for BrowserShell.
+  (data ShellEvent
+    (EvTabNew (title str))
+    (EvTabSwitch (idx i64))
+    (EvTabClose (idx i64))
+    (EvNavigateAml (url str) (aml str) (csp-hdr str) (now-ms i64))
+    (EvNavigateAmlb (url str) (amlb str) (csp-hdr str) (now-ms i64))
+    (EvNavigateHtml (url str) (html str) (csp-hdr str) (now-ms i64))
+    (EvApplyPatchBin (patch-bin str))
+    (EvApplyPatchScoped (expected-nav-token i64) (patch-bin str))
+    (EvKey (key str))
+    (EvFind (query str))
+    (EvToggleReader)
+    (EvClick (x-px i64) (y-px i64))
+    (EvWheel (delta-y-px i64))
+    (EvTabCrash (tab-idx i64) (reason str))
+    (EvStorageSet (key str) (val str))
+    (EvBookmarkActive (folder str) (now-ms i64)))
+
+  (def- clamp-dim ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Direct palette background RGBA without allocating a ThemePalette struct.
+  (def- bg-for-theme ((dark bool)) -> i64
+    (if dark 236000767 4294967295))
+
+  ;; Sanitize page titles so a page cannot spoof chrome badges (`[Crashed]`/`[Reader]`) or grow unboundedly.
+  (def- clean-title ((s str)) -> str
+    (let* ((n (len s))
+           (m (if (fx> n 64) 64 n))
+           (s1 (sub s 0 m)))
+      (cond
+        ((or (and (fx>= m 9) (equal (sub s1 0 9) "[Crashed]"))
+             (and (fx>= m 8) (equal (sub s1 0 8) "[Reader]")))
+         (cat "Page: " s1))
+        ((fx= m 0) "Untitled")
+        (t s1))))
+
+  (def- make-blank-tab ((tid i64) (slot i64) (sgen i64) (ntok i64) (title str)
+                        (w-px i64) (vp-h i64) (dark bool) (apol sv/AuditPolicy)) -> BrowserTab
+    (let* ((op (u/make-origin 0 "" "" 0 t))
+           (s (sess/session-new w-px vp-h (bg-for-theme dark) apol))
+           (env (lay/make-layoutenv (fx* w-px 16) (fx* vp-h 16) dark 0 nil nil (sv/auditpolicy-limits apol))))
+      (make-browsertab tid slot sgen ntok (if (fx= (len title) 0) "New Tab" (clean-title title)) "" op s
+        nil "" nil nil nil (csp/csp-default-strict) (wid/widget-state-new dark) nil nil "" 0 env)))
+
+  ;; Create a new multi-tab BrowserShell with 1 initial tab in pool slot 0 (gen=1), slots 1..7 free (gen=0).
+  (def shell-new ((w-px i64) (h-px i64) (dark bool) (apol sv/AuditPolicy)) -> BrowserShell
+    (let* ((w (clamp-dim w-px 320 3840))
+           (h (clamp-dim h-px 240 2160))
+           (ch (CHROME-H-PX))
+           (vp-h (fx- h ch))
+           (t0 (make-blank-tab 1 0 1 1 "New Tab" w vp-h dark apol))
+           (sg0 (vec 1 0 0 0 0 0 0 0)))
+      (make-browsershell (vec t0) 0 sg0 (bstor/storage-new) (nc/http-cache-new 256 4194304)
+        (nc/cookie-jar-new) (csp/download-ledger-new) w h ch "" nil dark 2 2 0 apol)))
+
+  (def shell-tab-count ((sh BrowserShell)) -> i64
+    (len (browsershell-tabs sh)))
+
+  (def- clamped-active-idx ((sh BrowserShell)) -> i64
+    (let ((n (len (browsershell-tabs sh))))
+      (if (fx<= n 0) 0 (clamp-dim (browsershell-active-idx sh) 0 (fx- n 1)))))
+
+  ;; Return active tab (clamped to valid range).
+  (def shell-active-tab ((sh BrowserShell)) -> BrowserTab
+    (at (browsershell-tabs sh) (clamped-active-idx sh)))
+
+  ;; Single-pass 8-bit bitmask of in-use pool slots (O(n), zero nested loops).
+  (def- used-slot-mask ((ts (vec BrowserTab)) (i i64) (n i64) (mask i64)) -> i64
+    (if (fx>= i n)
+      mask
+      (used-slot-mask ts (fx+ i 1) n (fxor mask (fxshl 1 (browsertab-slot-idx (at ts i)))))))
+
+  ;; Return lowest free slot index in [0..7] from bitmask, or -1 if all 8 slots are occupied.
+  (def- first-free-bit ((mask i64) (cand i64)) -> i64
+    (cond
+      ((fx>= cand (MAX-TABS)) -1)
+      ((fx= (fxand mask (fxshl 1 cand)) 0) cand)
+      (t (first-free-bit mask (fx+ cand 1)))))
+
+  (def- find-free-slot ((ts (vec BrowserTab))) -> i64
+    (first-free-bit (used-slot-mask ts 0 (len ts) 0) 0))
+
+  ;; O(1) zero-cons monotonic generation bump for 8-slot pool vector (prevents ABA reuse).
+  (def- bump-slot-gen ((sgs (vec i64)) (slot i64)) -> (values i64 (vec i64))
+    (let ((ng (fx+ (at sgs slot) 1)))
+      (values ng
+        (vec (if (fx= slot 0) ng (at sgs 0))
+             (if (fx= slot 1) ng (at sgs 1))
+             (if (fx= slot 2) ng (at sgs 2))
+             (if (fx= slot 3) ng (at sgs 3))
+             (if (fx= slot 4) ng (at sgs 4))
+             (if (fx= slot 5) ng (at sgs 5))
+             (if (fx= slot 6) ng (at sgs 6))
+             (if (fx= slot 7) ng (at sgs 7))))))
+
+  ;; Single-allocation generation bump when closing the last tab and respawning slot 0.
+  (def- bump-slot-gen-close-last ((sgs (vec i64)) (old-slot i64)) -> (values i64 (vec i64))
+    (if (fx= old-slot 0)
+      (let ((ng0 (fx+ (at sgs 0) 2)))
+        (values ng0
+          (vec ng0 (at sgs 1) (at sgs 2) (at sgs 3) (at sgs 4) (at sgs 5) (at sgs 6) (at sgs 7))))
+      (let ((ng0 (fx+ (at sgs 0) 1))
+            (ng-old (fx+ (at sgs old-slot) 1)))
+        (values ng0
+          (vec ng0
+               (if (fx= old-slot 1) ng-old (at sgs 1))
+               (if (fx= old-slot 2) ng-old (at sgs 2))
+               (if (fx= old-slot 3) ng-old (at sgs 3))
+               (if (fx= old-slot 4) ng-old (at sgs 4))
+               (if (fx= old-slot 5) ng-old (at sgs 5))
+               (if (fx= old-slot 6) ng-old (at sgs 6))
+               (if (fx= old-slot 7) ng-old (at sgs 7)))))))
+
+  ;; Zero-cons fixed-arity tab replacement for <= 8 tabs.
+  (def- vec-set-tab ((ts (vec BrowserTab)) (idx i64) (nt BrowserTab)) -> (vec BrowserTab)
+    (case (len ts)
+      (1 (vec nt))
+      (2 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))))
+      (3 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1)) (if (fx= idx 2) nt (at ts 2))))
+      (4 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
+              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))))
+      (5 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
+              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
+              (if (fx= idx 4) nt (at ts 4))))
+      (6 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
+              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
+              (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))))
+      (7 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
+              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
+              (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))
+              (if (fx= idx 6) nt (at ts 6))))
+      (else (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
+                 (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
+                 (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))
+                 (if (fx= idx 6) nt (at ts 6)) (if (fx= idx 7) nt (at ts 7))))))
+
+  ;; Zero-cons fixed-arity tab append for n < 8 tabs.
+  (def- vec-push-tab ((ts (vec BrowserTab)) (nt BrowserTab)) -> (vec BrowserTab)
+    (case (len ts)
+      (0 (vec nt))
+      (1 (vec (at ts 0) nt))
+      (2 (vec (at ts 0) (at ts 1) nt))
+      (3 (vec (at ts 0) (at ts 1) (at ts 2) nt))
+      (4 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) nt))
+      (5 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) nt))
+      (6 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) (at ts 5) nt))
+      (else (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) (at ts 5) (at ts 6) nt))))
+
+  ;; Zero-cons fixed-arity tab deletion for 2 <= n <= 8 tabs.
+  (def- vec-del-tab ((ts (vec BrowserTab)) (idx i64)) -> (vec BrowserTab)
+    (let ((t0 (at ts (if (fx<= idx 0) 1 0))))
+      (case (len ts)
+        (2 (vec t0))
+        (3 (vec t0 (at ts (if (fx<= idx 1) 2 1))))
+        (4 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))))
+        (5 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
+                (at ts (if (fx<= idx 3) 4 3))))
+        (6 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
+                (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))))
+        (7 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
+                (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))
+                (at ts (if (fx<= idx 5) 6 5))))
+        (else (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
+                   (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))
+                   (at ts (if (fx<= idx 5) 6 5)) (at ts (if (fx<= idx 6) 7 6)))))))
+
+  (def- shell-with ((sh BrowserShell) (tabs (vec BrowserTab)) (aidx i64) (sgs (vec i64))
+                    (st bstor/BrowserStorage) (omni str) (ntid i64) (nnt i64) (drains i64)) -> BrowserShell
+    (make-browsershell tabs aidx sgs st (browsershell-cache sh) (browsershell-cookies sh)
+      (browsershell-downloads sh) (browsershell-w-px sh) (browsershell-h-px sh)
+      (browsershell-chrome-h-px sh) omni (browsershell-omnibox-focused sh) (browsershell-dark-mode sh)
+      ntid nnt drains (browsershell-audit-policy sh)))
+
+  ;; Build an exact LayoutEnv synchronized to `s` (eliminates stale scroll-y / vm-state drift!).
+  (def- env-from-session ((sh BrowserShell) (s sess/BrowserSession)) -> lay/LayoutEnv
+    (lay/make-layoutenv (fx* (browsershell-w-px sh) 16)
+      (fx* (fx- (browsershell-h-px sh) (browsershell-chrome-h-px sh)) 16)
+      (browsershell-dark-mode sh) (sess/browsersession-scroll-y-q4 s)
+      (sess/browsersession-font s) (sess/browsersession-vm-state s)
+      (sv/auditpolicy-limits (browsershell-audit-policy sh))))
+
+  ;; Rebuild A11y tree + focus state for a tab after document/layout updates.
+  (def- tab-refresh-a11y ((s sess/BrowserSession) (lims lim/BrowserLimits))
+      -> (pair (? a11y/A11yTree) (? a11y/FocusState))
+    (let ((doc (sess/browsersession-doc s))
+          (rb (sess/browsersession-root-box s)))
+      (if (or (null doc) (null rb))
+        (cons nil nil)
+        (let* ((atree (a11y/a11y-build-tree doc rb lims))
+               (afoc (a11y/a11y-focus-init atree)))
+          (cons atree afoc)))))
+
+  ;; Attenuate a granted capability mask strictly against a tab's active CSP Level 3 policy!
+  (def- csp-attenuate-caps ((cm i64) (cpol csp/CspPolicy) (orig u/Origin)) -> i64
+    (if (u/origin-opaque orig)
+      0
+      (let* ((os (u/origin-to-str orig))
+             (m1 (if (csp/csp-allows-resource? cpol (csp/RES-IMG) orig os "" "")
+                   cm (fxand cm (fx- -1 (lim/CAP-IMG-ALLOWLIST)))))
+             (m2 (if (csp/csp-allows-resource? cpol (csp/RES-FRAME) orig os "" "")
+                   m1 (fxand m1 (fx- -1 (lim/CAP-EMBED)))))
+             (m3 (if (csp/csp-allows-resource? cpol (csp/RES-CONNECT) orig os "" "")
+                   m2 (fxand m2 (fx- -1 (lim/CAP-NET-SAME-ORIGIN))))))
+        m3)))
+
+  ;; Pre-load navigation helper: parses CSP3 BEFORE loading, enforces safe-reader on script-blocked HTML,
+  ;; and ALWAYS starts from a fresh torn-down BrowserSession on cross-origin or reader-mode navigations!
+  (def- prepare-nav-session ((sh BrowserShell) (tb BrowserTab) (raw-url str) (csp-hdr str) (is-html bool))
+      -> (res/Result (tuple sess/BrowserSession csp/CspPolicy bool) str)
+    (let* ((apol (browsershell-audit-policy sh))
+           (upol (sv/auditpolicy-url-policy apol))
+           (cpol (if (fx= (len csp-hdr) 0)
+                   (csp/csp-default-strict)
+                   (csp/csp-intersect (csp/csp-default-strict) (csp/csp-parse-header csp-hdr)))))
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (let* ((new-orig (u/safeurl-origin su))
+                (same-orig? (and (not (browsertab-crashed tb))
+                                 (not (browsertab-reader-mode tb))
+                                 (not (u/origin-opaque (browsertab-origin tb)))
+                                 (not (u/origin-opaque new-orig))
+                                 (u/origin-same? (browsertab-origin tb) new-orig)))
+                (vp-h (fx- (browsershell-h-px sh) (browsershell-chrome-h-px sh)))
+                (base0 (if same-orig?
+                         (browsertab-session tb)
+                         (sess/session-new (browsershell-w-px sh) vp-h
+                           (bg-for-theme (browsershell-dark-mode sh)) apol)))
+                (script-ok (csp/csp-allows-resource? cpol (csp/RES-SCRIPT) new-orig (u/origin-to-str new-orig) "" ""))
+                (base-s (if (and is-html (not script-ok))
+                          (sess/session-set-safe-reader base0 t)
+                          base0)))
+           (res/Ok (vec base-s cpol same-orig?)))))))
+
+  ;; Finalize a successful navigation on active tab: rotates nav-token, advances monotonic doc-gen
+  ;; (prevents gen-1 replay from page A onto page B!), and bumps slot-gen + drain-count on cross-origin!
+  (def- finish-nav ((sh BrowserShell) (s1 sess/BrowserSession) (cpol csp/CspPolicy) (same-orig? bool) (now-ms i64))
+      -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx))
+           (slot (browsertab-slot-idx tb)))
+      (bind ((sgen1 i64) (sgs1 (vec i64)))
+            (if same-orig?
+              (values (browsertab-slot-gen tb) (browsershell-slot-gens sh))
+              (bump-slot-gen (browsershell-slot-gens sh) slot))
+        (let* ((drains1 (if same-orig? (browsershell-drain-count sh) (fx+ (browsershell-drain-count sh) 1)))
+               (ntok1 (browsershell-next-nav-token sh))
+               (canon-url (sess/browsersession-url s1))
+               (new-orig (sess/browsersession-origin s1))
+               (doc (sess/browsersession-doc s1))
+               (title (clean-title (if (null doc) canon-url
+                                     (let ((mt (ast/amlmeta-title (ast/amldoc-meta doc))))
+                                       (if (fx> (len mt) 0) mt canon-url)))))
+               (lims (sv/auditpolicy-limits (browsershell-audit-policy sh)))
+               (ap (tab-refresh-a11y s1 lims))
+               (env1 (env-from-session sh s1))
+               ;; Shell-global monotonic doc-gen derived from next-nav-token (unique across ALL tabs & navigations ->
+               ;; prevents both stale gen-1 replay AND cross-tab/cross-nav gen prediction!).
+               (next-dgen ntok1)
+               (tb1 (make-browsertab (browsertab-tab-id tb) slot sgen1 ntok1
+                      title canon-url new-orig s1 nil "" (car ap) (cdr ap) nil cpol
+                      (wid/widget-state-new (browsershell-dark-mode sh)) nil nil "" next-dgen env1))
+               (st1 (match (bstor/storage-history-record (browsershell-storage sh) canon-url title now-ms)
+                      ((res/Ok hs) hs)
+                      ((res/Err _e) (browsershell-storage sh)))))
+          (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx sgs1 st1
+                    canon-url (browsershell-next-tab-id sh) (fx+ ntok1 1) drains1))))))
+
+  ;; Build owned-bitmap presence map from BrowserSession bitmaps (preserves registered bitmaps on patch/render!).
+  (def- bm-owned-map-go ((ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc (bm-owned-map-go (cdr ks) (put acc (car ks) t))))
+
+  (def- bm-owned-map ((bms (map i64 pt/BitmapAsset))) -> (map i64 bool)
+    (bm-owned-map-go (map-keys bms) (map)))
+
+  ;; Post-apply whole-tree CSP3 verifier: walks the FINAL post-patch `doc1` tree so multi-op path shifts
+  ;; (e.g. `PRemoveChild` + shifted `PSetText` or `PReplaceSubtree` + `PSetText`) can NEVER bypass CSP3!
+  (def- node-csp-ok? ((nd ast/AmlNode) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
+    (let ((k (ast/amlnode-kind nd)) (txt (ast/amlnode-text nd)))
+      (and (cond
+             ((fx= k (ast/NK-IMG)) (csp/csp-allows-resource? cpol (csp/RES-IMG) orig txt "" ""))
+             ((fx= k (ast/NK-EMBED)) (csp/csp-allows-resource? cpol (csp/RES-FRAME) orig txt "" ""))
+             (t t))
+           (children-csp-ok? (ast/amlnode-children nd) cpol orig))))
+
+  (def- children-csp-ok? ((cs (list ast/AmlNode)) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
+    (if (null cs) t (and (node-csp-ok? (car cs) cpol orig) (children-csp-ok? (cdr cs) cpol orig))))
+
+  ;; Apply AMLP1 binary patch on active tab using CSP-attenuated granted caps, order-independent post-apply
+  ;; whole-tree CSP3 verification (TOCTOU-free!), strict nav-token check, reader-mode guard, and global monotonic gen!
+  (def- step-apply-patch ((sh BrowserShell) (require-ntok bool) (exp-ntok i64) (pbin str)) -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx))
+           (s0 (browsertab-session tb))
+           (doc0 (sess/browsersession-doc s0))
+           (rb0 (sess/browsersession-root-box s0)))
+      (cond
+        ((browsertab-crashed tb) (res/Err "ERR_TAB_CRASHED: cannot patch crashed tab"))
+        ((browsertab-reader-mode tb) (res/Err "ERR_PATCH_READER: cannot apply live patches in Reader Mode"))
+        ((and require-ntok (or (fx<= exp-ntok 0) (not (fx= exp-ntok (browsertab-nav-token tb)))))
+         (res/Err "ERR_PATCH_NAV: nav_token missing or mismatch (cross-navigation patch replay blocked)"))
+        ((or (null doc0) (null rb0)) (res/Err "ERR_PATCH_EMPTY: active tab has no loaded document"))
+        (t
+         (let* ((apol (browsershell-audit-policy sh))
+                (lims (sv/auditpolicy-limits apol))
+                (upol (sv/auditpolicy-url-policy apol))
+                (rep (sess/browsersession-report s0))
+                (raw-granted (if (null rep) 0 (sv/secreport-effective-cap-mask rep)))
+                (granted (csp-attenuate-caps raw-granted (browsertab-csp tb) (browsertab-origin tb))))
+           (match (patch/aml-patch-apply-bin-scoped doc0 (sess/browsersession-vm-state s0)
+                    (browsertab-doc-gen tb) pbin granted (browsertab-origin tb) upol lims)
+             ((res/Err e) (res/Err e))
+             ((res/Ok app)
+              (let ((doc1 (patch/amlpatchapplied-doc app)))
+                ;; Order-independent post-apply whole-tree CSP3 check before committing ANY state!
+                (if (not (node-csp-ok? (ast/amldoc-root doc1) (browsertab-csp tb) (browsertab-origin tb)))
+                  (res/Err "ERR_PATCH_CSP: patched document resource URL blocked by active CSP Level 3 policy")
+                  (let* ((vst1 (patch/amlpatchapplied-vm-state app))
+                         (gen1 (patch/amlpatchapplied-gen app))
+                         (cur-nnt (browsershell-next-nav-token sh))
+                         (nnt1 (if (fx>= gen1 cur-nnt) (fx+ gen1 1) cur-nnt))
+                         (env0 (env-from-session sh s0))
+                         (env1 (lay/make-layoutenv (lay/layoutenv-viewport-w-q4 env0) (lay/layoutenv-viewport-h-q4 env0)
+                                 (lay/layoutenv-dark-mode env0) (lay/layoutenv-scroll-y-q4 env0)
+                                 (lay/layoutenv-font env0) vst1 lims))
+                         (rb1 (lay/layout-aml-doc-incremental doc0 env0 rb0 doc1 env1))
+                         (vp (lay/make-rectq4 0 0 (lay/layoutenv-viewport-w-q4 env1) (lay/layoutenv-viewport-h-q4 env1)))
+                         (obm (bm-owned-map (sess/browsersession-bitmaps s0)))
+                         (dl1 (pt/build-display-list-visible rb1 obm vp)))
+                    (match (pt/compositor-validate-display-list (cat "tab-" (str (browsertab-slot-idx tb)))
+                             (browsertab-slot-gen tb) (browsertab-nav-token tb) vp dl1 obm 64 lims)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok fr1)
+                       (let* ((th1 (pt/compositor-tile-hashes fr1 (sess/browsersession-w-px s0) (sess/browsersession-h-px s0)))
+                              (s1 (sess/make-browsersession (sess/browsersession-url s0) (sess/browsersession-origin s0)
+                                    doc1 rep vst1 (sess/browsersession-bitmaps s0)
+                                    (sess/browsersession-bitmap-bytes s0) (sess/browsersession-font s0)
+                                    (sess/browsersession-scroll-y-q4 s0) (sess/browsersession-w-px s0)
+                                    (sess/browsersession-h-px s0) (sess/browsersession-bg-rgba s0)
+                                    (sess/browsersession-safe-reader s0) (sess/browsersession-hist-back s0)
+                                    (sess/browsersession-hist-fwd s0) fr1 th1 (sess/browsersession-tile-hashes s0)
+                                    (sess/browsersession-last-effects s0) (sess/browsersession-last-nav-url s0)
+                                    (sess/browsersession-policy s0) gen1 rb1))
+                              (ap (tab-refresh-a11y s1 lims))
+                              (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                                     (browsertab-slot-gen tb) (browsertab-nav-token tb)
+                                     (browsertab-title tb) (browsertab-url tb) (browsertab-origin tb)
+                                     s1 nil "" (car ap) (cdr ap) nil (browsertab-csp tb)
+                                     (browsertab-widgets tb) nil nil "" gen1 env1)))
+                         (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                                   (browsershell-slot-gens sh) (browsershell-storage sh)
+                                   (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                                   nnt1 (browsershell-drain-count sh))))))))))))))))
+
+  ;; Handle per-tab crash isolation: drains ONLY target tab's slot (bumps slot-gens[slot] + drain-count),
+  ;; clears target session/frame/VM state, sets csp-all-none & opaque origin, leaving ALL OTHER TABS untouched!
+  (def- step-tab-crash ((sh BrowserShell) (tidx i64) (reason str)) -> (res/Result BrowserShell str)
+    (let* ((ts (browsershell-tabs sh))
+           (n (len ts)))
+      (if (or (fx< tidx 0) (fx>= tidx n))
+        (res/Err "ERR_TAB_IDX: crash target index out of bounds")
+        (let* ((tb (at ts tidx))
+               (slot (browsertab-slot-idx tb))
+               (vp-h (fx- (browsershell-h-px sh) (browsershell-chrome-h-px sh)))
+               (fresh-s (sess/session-new (browsershell-w-px sh) vp-h
+                          (bg-for-theme (browsershell-dark-mode sh)) (browsershell-audit-policy sh)))
+               (base-t (if (browsertab-crashed tb) (browsertab-title tb) (cat "[Crashed] " (browsertab-title tb)))))
+          (bind ((sgen1 i64) (sgs1 (vec i64))) (bump-slot-gen (browsershell-slot-gens sh) slot)
+            (let ((tb1 (make-browsertab (browsertab-tab-id tb) slot sgen1 (browsershell-next-nav-token sh)
+                         base-t (browsertab-url tb) (u/make-origin 0 "" "" 0 t) fresh-s nil ""
+                         nil nil nil (csp/csp-all-none) (wid/widget-state-new (browsershell-dark-mode sh))
+                         nil t reason (fx+ (browsertab-doc-gen tb) 1) (env-from-session sh fresh-s))))
+              (res/Ok (shell-with sh (vec-set-tab ts tidx tb1) (clamped-active-idx sh) sgs1
+                        (browsershell-storage sh) (browsershell-omnibox-text sh)
+                        (browsershell-next-tab-id sh) (fx+ (browsershell-next-nav-token sh) 1)
+                        (fx+ (browsershell-drain-count sh) 1)))))))))
+
+  ;; Toggle Reader Mode cleanly ON (extracts zero-cap .aml, stashes original session) and OFF (restores original!).
+  (def- step-toggle-reader ((sh BrowserShell)) -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx))
+           (lims (sv/auditpolicy-limits (browsershell-audit-policy sh))))
+      (cond
+        ((browsertab-crashed tb) (res/Ok sh))
+        ((browsertab-reader-mode tb)
+         (let ((orig-s (browsertab-pre-reader-session tb)))
+           (if (null orig-s)
+             (res/Ok sh)
+             (let* ((ap (tab-refresh-a11y orig-s lims))
+                    (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                           (browsertab-slot-gen tb) (browsertab-nav-token tb)
+                           (browsertab-pre-reader-title tb) (browsertab-url tb)
+                           (browsertab-origin tb) orig-s nil "" (car ap) (cdr ap) nil
+                           (browsertab-csp tb) (browsertab-widgets tb) nil nil ""
+                           (browsertab-doc-gen tb) (env-from-session sh orig-s))))
+               (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                         (browsershell-slot-gens sh) (browsershell-storage sh)
+                         (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                         (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))
+        (t
+         (let ((doc (sess/browsersession-doc (browsertab-session tb))))
+           (if (null doc)
+             (res/Ok sh)
+             (let* ((rd (rdr/reader-extract-aml doc (browsershell-dark-mode sh) lims))
+                    (raml (rdr/readersummary-aml-src rd)))
+               (match (sess/session-load-aml (browsertab-session tb) (browsertab-url tb) raml)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok s1)
+                  (let* ((ap (tab-refresh-a11y s1 lims))
+                         (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                                (browsertab-slot-gen tb) (browsertab-nav-token tb)
+                                (cat "[Reader] " (clean-title (rdr/readersummary-title rd)))
+                                (browsertab-url tb) (browsertab-origin tb) s1
+                                (browsertab-session tb) (browsertab-title tb) (car ap) (cdr ap) nil
+                                (browsertab-csp tb) (browsertab-widgets tb) t nil ""
+                                (browsertab-doc-gen tb) (env-from-session sh s1))))
+                    (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                              (browsershell-slot-gens sh) (browsershell-storage sh)
+                              (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                              (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))))))))
+
+  (def- step-click ((sh BrowserShell) (x i64) (y i64)) -> (res/Result BrowserShell str)
+    (let ((ch (browsershell-chrome-h-px sh))
+          (n (len (browsershell-tabs sh))))
+      (if (fx< y 24)
+        (let* ((tab-w (if (fx> n 0) (fx/ (browsershell-w-px sh) n) (browsershell-w-px sh)))
+               (idx (if (fx> tab-w 0) (clamp-dim (fx/ x tab-w) 0 (fx- n 1)) 0)))
+          (shell-step sh (EvTabSwitch idx)))
+        (let* ((aidx (clamped-active-idx sh))
+               (tb (at (browsershell-tabs sh) aidx))
+               (vy (fx- y ch))
+               (lims (sv/auditpolicy-limits (browsershell-audit-policy sh))))
+          (if (or (browsertab-crashed tb) (fx< vy 0))
+            (res/Ok sh)
+            (match (sess/session-click (browsertab-session tb) x vy)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s1)
+               (let* ((ap (tab-refresh-a11y s1 lims))
+                      (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                             (browsertab-slot-gen tb) (browsertab-nav-token tb) (browsertab-title tb)
+                             (browsertab-url tb) (browsertab-origin tb) s1
+                             (browsertab-pre-reader-session tb) (browsertab-pre-reader-title tb)
+                             (car ap) (cdr ap) (browsertab-find-res tb) (browsertab-csp tb)
+                             (browsertab-widgets tb) (browsertab-reader-mode tb) nil ""
+                             (browsertab-doc-gen tb) (env-from-session sh s1))))
+                 (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                           (browsershell-slot-gens sh) (browsershell-storage sh)
+                           (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                           (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))))))
+
+  (def- step-wheel ((sh BrowserShell) (dy i64)) -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx)))
+      (if (browsertab-crashed tb)
+        (res/Ok sh)
+        (match (sess/session-scroll (browsertab-session tb) dy)
+          ((res/Err e) (res/Err e))
+          ((res/Ok s1)
+           (let ((tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                        (browsertab-slot-gen tb) (browsertab-nav-token tb) (browsertab-title tb)
+                        (browsertab-url tb) (browsertab-origin tb) s1
+                        (browsertab-pre-reader-session tb) (browsertab-pre-reader-title tb)
+                        (browsertab-a11y-tree tb) (browsertab-a11y-focus tb) (browsertab-find-res tb)
+                        (browsertab-csp tb) (browsertab-widgets tb) (browsertab-reader-mode tb)
+                        nil "" (browsertab-doc-gen tb) (env-from-session sh s1))))
+             (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                       (browsershell-slot-gens sh) (browsershell-storage sh)
+                       (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                       (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))))
+
+  ;; Named event helpers keeping `shell-step` well under 50 LOC (Wave R0 compliance).
+  (def- step-tab-new ((sh BrowserShell) (title str)) -> (res/Result BrowserShell str)
+    (let* ((ts (browsershell-tabs sh))
+           (n (len ts))
+           (free-slot (find-free-slot ts)))
+      (if (or (fx>= n (MAX-TABS)) (fx< free-slot 0))
+        (res/Err "ERR_TAB_LIMIT: all 8 AlienOS tab pool slots are in use")
+        (bind ((sgen1 i64) (sgs1 (vec i64))) (bump-slot-gen (browsershell-slot-gens sh) free-slot)
+          (let* ((tid (browsershell-next-tab-id sh))
+                 (ntok (browsershell-next-nav-token sh))
+                 (vp-h (fx- (browsershell-h-px sh) (browsershell-chrome-h-px sh)))
+                 (nt (make-blank-tab tid free-slot sgen1 ntok title (browsershell-w-px sh) vp-h
+                       (browsershell-dark-mode sh) (browsershell-audit-policy sh)))
+                 (ts1 (vec-push-tab ts nt)))
+            (res/Ok (shell-with sh ts1 n sgs1 (browsershell-storage sh) "" (fx+ tid 1) (fx+ ntok 1)
+                      (browsershell-drain-count sh))))))))
+
+  (def- step-tab-close ((sh BrowserShell) (idx i64)) -> (res/Result BrowserShell str)
+    (let ((ts (browsershell-tabs sh)) (n (len (browsershell-tabs sh))))
+      (cond
+        ((or (fx< idx 0) (fx>= idx n)) (res/Err "ERR_TAB_IDX: close index out of bounds"))
+        ((fx<= n 1)
+         (let ((old-slot (browsertab-slot-idx (at ts 0))))
+           (bind ((sgen1 i64) (sgs1 (vec i64))) (bump-slot-gen-close-last (browsershell-slot-gens sh) old-slot)
+             (let* ((tid (browsershell-next-tab-id sh))
+                    (ntok (browsershell-next-nav-token sh))
+                    (vp-h (fx- (browsershell-h-px sh) (browsershell-chrome-h-px sh)))
+                    (nt (make-blank-tab tid 0 sgen1 ntok "New Tab"
+                          (browsershell-w-px sh) vp-h (browsershell-dark-mode sh) (browsershell-audit-policy sh))))
+               (res/Ok (shell-with sh (vec nt) 0 sgs1 (browsershell-storage sh) "" (fx+ tid 1) (fx+ ntok 1)
+                         (fx+ (browsershell-drain-count sh) 1)))))))
+        (t
+         (let ((closed-slot (browsertab-slot-idx (at ts idx))))
+           (bind ((_ng i64) (sgs1 (vec i64))) (bump-slot-gen (browsershell-slot-gens sh) closed-slot)
+             (let* ((ts1 (vec-del-tab ts idx))
+                    (a0 (clamped-active-idx sh))
+                    (a1 (cond ((fx> a0 idx) (fx- a0 1)) ((fx>= a0 (fx- n 1)) (fx- n 2)) (t a0)))
+                    (tb1 (at ts1 a1)))
+               (res/Ok (shell-with sh ts1 a1 sgs1 (browsershell-storage sh) (browsertab-url tb1)
+                         (browsershell-next-tab-id sh) (browsershell-next-nav-token sh)
+                         (fx+ (browsershell-drain-count sh) 1))))))))))
+
+  (def- step-key ((sh BrowserShell) (key str)) -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx))
+           (atree (browsertab-a11y-tree tb))
+           (afoc (browsertab-a11y-focus tb)))
+      (if (or (browsertab-crashed tb) (null atree) (null afoc))
+        (res/Ok sh)
+        (let* ((f1 (match (a11y/a11y-focus-step atree afoc key)
+                     ((a11y/FocusMoved fs) fs)
+                     ((a11y/FocusActivated _ _ _) afoc)
+                     ((a11y/FocusNone fs) fs)))
+               (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                      (browsertab-slot-gen tb) (browsertab-nav-token tb) (browsertab-title tb)
+                      (browsertab-url tb) (browsertab-origin tb) (browsertab-session tb)
+                      (browsertab-pre-reader-session tb) (browsertab-pre-reader-title tb)
+                      atree f1 (browsertab-find-res tb) (browsertab-csp tb) (browsertab-widgets tb)
+                      (browsertab-reader-mode tb) nil "" (browsertab-doc-gen tb) (browsertab-layout-env tb))))
+          (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                    (browsershell-slot-gens sh) (browsershell-storage sh)
+                    (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                    (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))
+
+  (def- step-find ((sh BrowserShell) (q str)) -> (res/Result BrowserShell str)
+    (let* ((aidx (clamped-active-idx sh))
+           (tb (at (browsershell-tabs sh) aidx))
+           (rb (sess/browsersession-root-box (browsertab-session tb))))
+      (if (or (browsertab-crashed tb) (null rb))
+        (res/Ok sh)
+        (let* ((fr (rdr/find-in-page rb q nil nil 256))
+               (tb1 (make-browsertab (browsertab-tab-id tb) (browsertab-slot-idx tb)
+                      (browsertab-slot-gen tb) (browsertab-nav-token tb) (browsertab-title tb)
+                      (browsertab-url tb) (browsertab-origin tb) (browsertab-session tb)
+                      (browsertab-pre-reader-session tb) (browsertab-pre-reader-title tb)
+                      (browsertab-a11y-tree tb) (browsertab-a11y-focus tb) fr (browsertab-csp tb)
+                      (browsertab-widgets tb) (browsertab-reader-mode tb) nil ""
+                      (browsertab-doc-gen tb) (browsertab-layout-env tb))))
+          (res/Ok (shell-with sh (vec-set-tab (browsershell-tabs sh) aidx tb1) aidx
+                    (browsershell-slot-gens sh) (browsershell-storage sh)
+                    (browsershell-omnibox-text sh) (browsershell-next-tab-id sh)
+                    (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))
+
+  (def- step-storage-set ((sh BrowserShell) (k str) (v str)) -> (res/Result BrowserShell str)
+    (let* ((tb (shell-active-tab sh))
+           (rep (sess/browsersession-report (browsertab-session tb)))
+           (cm (if (null rep) 0 (sv/secreport-effective-cap-mask rep)))
+           (quota (if (null rep) 0 (sv/resolvedpolicy-storage-quota (sv/secreport-resolved rep)))))
+      (if (browsertab-crashed tb)
+        (res/Err "ERR_TAB_CRASHED: crashed tab cannot write storage")
+        (match (bstor/storage-kv-set (browsershell-storage sh) (browsertab-origin tb)
+                 (browsertab-origin tb) cm quota k v)
+          ((res/Err e) (res/Err e))
+          ((res/Ok st1)
+           (res/Ok (shell-with sh (browsershell-tabs sh) (clamped-active-idx sh)
+                     (browsershell-slot-gens sh) st1 (browsershell-omnibox-text sh)
+                     (browsershell-next-tab-id sh) (browsershell-next-nav-token sh)
+                     (browsershell-drain-count sh))))))))
+
+  ;; Pure state-machine reducer: BrowserShell x ShellEvent -> Result BrowserShell str.
+  (def shell-step ((sh BrowserShell) (ev ShellEvent)) -> (res/Result BrowserShell str)
+    (match ev
+      ((EvTabNew title) (step-tab-new sh title))
+      ((EvTabSwitch idx)
+       (let ((n (len (browsershell-tabs sh))))
+         (if (or (fx< idx 0) (fx>= idx n))
+           (res/Err "ERR_TAB_IDX: tab index out of bounds")
+           (let ((tb (at (browsershell-tabs sh) idx)))
+             (res/Ok (shell-with sh (browsershell-tabs sh) idx (browsershell-slot-gens sh)
+                       (browsershell-storage sh) (browsertab-url tb) (browsershell-next-tab-id sh)
+                       (browsershell-next-nav-token sh) (browsershell-drain-count sh)))))))
+      ((EvTabClose idx) (step-tab-close sh idx))
+      ((EvNavigateAml url aml csp-hdr now-ms)
+       (let ((tb (shell-active-tab sh)))
+         (match (prepare-nav-session sh tb url csp-hdr nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok prep)
+            (match (sess/session-load-aml (vec-ref prep 0) url aml)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s1) (finish-nav sh s1 (vec-ref prep 1) (vec-ref prep 2) now-ms)))))))
+      ((EvNavigateAmlb url amlb csp-hdr now-ms)
+       (let ((tb (shell-active-tab sh)))
+         (match (prepare-nav-session sh tb url csp-hdr nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok prep)
+            (match (sess/session-load-amlb (vec-ref prep 0) url amlb)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s1) (finish-nav sh s1 (vec-ref prep 1) (vec-ref prep 2) now-ms)))))))
+      ((EvNavigateHtml url html csp-hdr now-ms)
+       (let ((tb (shell-active-tab sh)))
+         (match (prepare-nav-session sh tb url csp-hdr t)
+           ((res/Err e) (res/Err e))
+           ((res/Ok prep)
+            (match (sess/session-load-html (vec-ref prep 0) url html)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s1) (finish-nav sh s1 (vec-ref prep 1) (vec-ref prep 2) now-ms)))))))
+      ((EvApplyPatchBin pbin) (step-apply-patch sh nil 0 pbin))
+      ((EvApplyPatchScoped ntok pbin) (step-apply-patch sh t ntok pbin))
+      ((EvKey key) (step-key sh key))
+      ((EvFind q) (step-find sh q))
+      ((EvToggleReader) (step-toggle-reader sh))
+      ((EvClick x y) (step-click sh x y))
+      ((EvWheel dy) (step-wheel sh dy))
+      ((EvTabCrash tidx reason) (step-tab-crash sh tidx reason))
+      ((EvStorageSet k v) (step-storage-set sh k v))
+      ((EvBookmarkActive folder now-ms)
+       (let ((tb (shell-active-tab sh)))
+         (match (bstor/storage-bookmark-add (browsershell-storage sh) (browsertab-url tb)
+                  (browsertab-title tb) folder now-ms)
+           ((res/Err e) (res/Err e))
+           ((res/Ok st1)
+            (res/Ok (shell-with sh (browsershell-tabs sh) (clamped-active-idx sh)
+                      (browsershell-slot-gens sh) st1 (browsershell-omnibox-text sh)
+                      (browsershell-next-tab-id sh) (browsershell-next-nav-token sh)
+                      (browsershell-drain-count sh)))))))))
+
+  ;; Read partitioned KV entry for the active tab (enforces CAP_STORAGE & origin isolation!).
+  (def shell-storage-get ((sh BrowserShell) (key str)) -> (res/Result (? str) str)
+    (let* ((tb (shell-active-tab sh))
+           (rep (sess/browsersession-report (browsertab-session tb)))
+           (cm (if (null rep) 0 (sv/secreport-effective-cap-mask rep))))
+      (if (browsertab-crashed tb)
+        (res/Err "ERR_TAB_CRASHED: crashed tab cannot read storage")
+        (bstor/storage-kv-get (browsershell-storage sh) (browsertab-origin tb)
+          (browsertab-origin tb) cm key))))
+
+  ;; Export full serializable StorageSnapshot (KV + Bookmarks + History + HttpCache + CookieJar).
+  (def shell-snapshot ((sh BrowserShell)) -> bstor/StorageSnapshot
+    (bstor/make-storagesnapshot (browsershell-storage sh) (browsershell-cache sh) (browsershell-cookies sh)))
+
+  ;; Restore a StorageSnapshot decoded by storage-decode-snapshot into an existing BrowserShell.
+  (def shell-restore-snapshot ((sh BrowserShell) (snap bstor/StorageSnapshot)) -> BrowserShell
+    (make-browsershell (browsershell-tabs sh) (clamped-active-idx sh) (browsershell-slot-gens sh)
+      (bstor/storagesnapshot-storage snap) (bstor/storagesnapshot-cache snap)
+      (bstor/storagesnapshot-cookies snap) (browsershell-downloads sh)
+      (browsershell-w-px sh) (browsershell-h-px sh) (browsershell-chrome-h-px sh)
+      (browsershell-omnibox-text sh) (browsershell-omnibox-focused sh) (browsershell-dark-mode sh)
+      (browsershell-next-tab-id sh) (browsershell-next-nav-token sh)
+      (browsershell-drain-count sh) (browsershell-audit-policy sh)))
+
+  ;; ===========================================================================
+  ;; Chrome Strip + Omnibox + Hard-Clipped Viewport Compositor Renderer
+  ;; ===========================================================================
+
+  (def- utf8-prefix-safe ((s str) (max-b i64)) -> str
+    (let ((n (len s)))
+      (if (fx<= n max-b) s (utf8-back s max-b))))
+
+  (def- utf8-back ((s str) (i i64)) -> str
+    (cond
+      ((fx<= i 0) "")
+      ((fx= (fxand (byte s i) 192) 128) (utf8-back s (fx- i 1)))
+      (t (sub s 0 i))))
+
+  (def- emit-tab-buttons ((ts (vec BrowserTab)) (i i64) (n i64) (aidx i64) (tab-w i64)
+                          (pal ga/ThemePalette) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((tb (at ts i))
+             (x-q4 (fx* (fx* i tab-w) 16))
+             (w-q4 (fx* (fx- tab-w 2) 16))
+             (bg (cond ((browsertab-crashed tb) 2048857855)
+                       ((fx= i aidx) (ga/themepalette-surface pal))
+                       (t (ga/themepalette-bg pal))))
+             (rc (lay/make-rectq4 x-q4 0 w-q4 384))
+             (lbl (utf8-prefix-safe (browsertab-title tb) 20))
+             (a1 (cons (pt/DFillRect rc bg) acc))
+             (a2 (cons (pt/DStrokeRect rc 16 (ga/themepalette-border pal)) a1))
+             (a3 (cons (pt/DDrawText (fx+ x-q4 96) 256 192 (ga/themepalette-fg pal) lbl) a2)))
+        (emit-tab-buttons ts (fx+ i 1) n aidx tab-w pal a3))))
+
+  ;; Emit DisplayCmds for the 48px browser chrome (24px tab strip + 24px omnibox bar).
+  (def shell-render-chrome-cmds ((sh BrowserShell)) -> (list pt/DisplayCmd)
+    (let* ((pal (if (browsershell-dark-mode sh) (ga/theme-dark) (ga/theme-light)))
+           (w-px (browsershell-w-px sh))
+           (ts (browsershell-tabs sh))
+           (n (len ts))
+           (tab-w (if (fx> n 0) (fx/ w-px n) w-px))
+           (tab-cmds (emit-tab-buttons ts 0 n (clamped-active-idx sh) tab-w pal nil))
+           (omni-rc (lay/make-rectq4 64 416 (fx* (fx- w-px 8) 16) 320))
+           (tb (shell-active-tab sh))
+           (omni-txt (if (browsertab-crashed tb)
+                       (cat "CRASHED: " (browsertab-crash-reason tb))
+                       (let ((u0 (browsertab-url tb)))
+                         (if (fx= (len u0) 0) "about:blank" u0))))
+           (bar-rc (lay/make-rectq4 0 384 (fx* w-px 16) 384))
+           (bar-cmds (list (pt/DFillRect bar-rc (ga/themepalette-surface pal))
+                           (pt/DFillRoundedRect omni-rc 64 (ga/themepalette-bg pal))
+                           (pt/DStrokeRect omni-rc 16 (ga/themepalette-border pal))
+                           (pt/DDrawText 160 624 192 (ga/themepalette-fg pal) omni-txt))))
+      (append tab-cmds bar-cmds)))
+
+  (def- shift-cmd-y ((c pt/DisplayCmd) (dy i64)) -> pt/DisplayCmd
+    (match c
+      ((pt/DFillRect r rgba)
+       (pt/DFillRect (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                       (lay/rectq4-w r) (lay/rectq4-h r)) rgba))
+      ((pt/DFillRoundedRect r rad rgba)
+       (pt/DFillRoundedRect (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                              (lay/rectq4-w r) (lay/rectq4-h r)) rad rgba))
+      ((pt/DStrokeRect r bw rgba)
+       (pt/DStrokeRect (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                         (lay/rectq4-w r) (lay/rectq4-h r)) bw rgba))
+      ((pt/DDrawText x y fs rgba txt)
+       (pt/DDrawText x (vs/sec-q4-safe-add y dy) fs rgba txt))
+      ((pt/DDrawBitmap r aid)
+       (pt/DDrawBitmap (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                         (lay/rectq4-w r) (lay/rectq4-h r)) aid))
+      ((pt/DPushClip r)
+       (pt/DPushClip (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                       (lay/rectq4-w r) (lay/rectq4-h r))))
+      ((pt/DPopClip) (pt/DPopClip))
+      ((pt/DHitRegion r nid hk tid)
+       (pt/DHitRegion (lay/make-rectq4 (lay/rectq4-x r) (vs/sec-q4-safe-add (lay/rectq4-y r) dy)
+                        (lay/rectq4-w r) (lay/rectq4-h r)) nid hk tid))))
+
+  (def- shift-cmds-y ((cs (list pt/DisplayCmd)) (dy i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (null cs) (reverse acc) (shift-cmds-y (cdr cs) dy (cons (shift-cmd-y (car cs) dy) acc))))
+
+  ;; Composite hard-clipped page viewport + overlays FIRST, then trusted browser chrome LAST (anti-spoofing!).
+  (def shell-render-png ((sh BrowserShell)) -> (res/Result str str)
+    (let* ((w (browsershell-w-px sh))
+           (h (browsershell-h-px sh))
+           (ch (browsershell-chrome-h-px sh))
+           (dy (fx* ch 16))
+           (lims (sv/auditpolicy-limits (browsershell-audit-policy sh)))
+           (vp (lay/make-rectq4 0 0 (fx* w 16) (fx* h 16)))
+           (content-clip (lay/make-rectq4 0 dy (fx* w 16) (fx* (fx- h ch) 16)))
+           (tb (shell-active-tab sh))
+           (s0 (browsertab-session tb))
+           (bms (sess/browsersession-bitmaps s0))
+           (obm (bm-owned-map bms))
+           (fr-tab (sess/browsersession-frame s0))
+           (pal (if (browsershell-dark-mode sh) (ga/theme-dark) (ga/theme-light)))
+           (tab-cmds (if (or (browsertab-crashed tb) (null fr-tab))
+                       nil
+                       (shift-cmds-y (pt/validatedframe-cmds fr-tab) dy nil)))
+           (foc-cmds (let ((af (browsertab-a11y-focus tb)) (atree (browsertab-a11y-tree tb)))
+                       (if (or (browsertab-crashed tb) (null af) (null atree))
+                         nil
+                         (shift-cmds-y (a11y/a11y-focus-ring-cmds atree af (ga/themepalette-focus pal)) dy nil))))
+           (find-cmds (let ((fres (browsertab-find-res tb)))
+                        (if (or (browsertab-crashed tb) (null fres))
+                          nil
+                          (shift-cmds-y (rdr/find-highlight-cmds fres 4291611903 4286611711) dy nil))))
+           (clipped-page (cons (pt/DPushClip content-clip)
+                           (append tab-cmds (append foc-cmds (append find-cmds (list (pt/DPopClip)))))))
+           ;; Chrome paints strictly AFTER and ABOVE the clipped content viewport!
+           (all-cmds (append clipped-page (shell-render-chrome-cmds sh))))
+      (match (pt/compositor-validate-display-list (cat "tab-" (str (browsertab-slot-idx tb)))
+               (browsertab-slot-gen tb) (browsertab-nav-token tb) vp all-cmds obm 64 lims)
+        ((res/Err e) (res/Err e))
+        ((res/Ok fr)
+         (pt/compositor-paint-png-with-bitmaps fr w h (ga/themepalette-bg pal)
+           (sess/browsersession-font s0) bms lims)))))
+
+  (def- tabs-to-json-go ((ts (vec BrowserTab)) (i i64) (n i64)) -> str
+    (if (fx>= i n) ""
+      (let* ((tb (at ts i))
+             (sep (if (fx= i 0) "" ","))
+             (item (cat sep "{\"tab_id\":" (str (browsertab-tab-id tb))
+                        ",\"slot\":" (str (browsertab-slot-idx tb))
+                        ",\"slot_gen\":" (str (browsertab-slot-gen tb))
+                        ",\"doc_gen\":" (str (browsertab-doc-gen tb))
+                        ",\"title\":" (json/quote-str (browsertab-title tb))
+                        ",\"url\":" (json/quote-str (browsertab-url tb))
+                        ",\"crashed\":" (if (browsertab-crashed tb) "true" "false")
+                        ",\"reader_mode\":" (if (browsertab-reader-mode tb) "true" "false") "}")))
+        (cat item (tabs-to-json-go ts (fx+ i 1) n)))))
+
+  ;; Serialize BrowserShell status summary to JSON (for Wasm32 DevTools & telemetry).
+  (def shell-status-json ((sh BrowserShell)) -> str
+    (let ((st (browsershell-storage sh)))
+      (cat "{\"tab_count\":" (str (len (browsershell-tabs sh)))
+           ",\"active_idx\":" (str (clamped-active-idx sh))
+           ",\"drain_count\":" (str (browsershell-drain-count sh))
+           ",\"storage_partitions\":" (str (bstor/storage-partition-count st))
+           ",\"storage_bytes\":" (str (bstor/browserstorage-total-bytes st))
+           ",\"bookmarks\":" (str (len (bstor/browserstorage-bookmarks st)))
+           ",\"history\":" (str (len (bstor/browserstorage-history st)))
+           ",\"tabs\":[" (tabs-to-json-go (browsershell-tabs sh) 0 (len (browsershell-tabs sh))) "]}")))
+
+  ;; Return compact DevTools JSON for active slot, generation, tab count, drain count, storage count, and history depth.
+  (def shell-devtools-json ((sh BrowserShell)) -> str
+    (let* ((tb (shell-active-tab sh))
+           (st (browsershell-storage sh)))
+      (cat "{\"active_slot\":" (str (browsertab-slot-idx tb))
+           ",\"slot_gen\":" (str (browsertab-slot-gen tb))
+           ",\"nav_token\":" (str (browsertab-nav-token tb))
+           ",\"doc_gen\":" (str (browsertab-doc-gen tb))
+           ",\"tab_count\":" (str (len (browsershell-tabs sh)))
+           ",\"drain_count\":" (str (browsershell-drain-count sh))
+           ",\"storage_count\":" (str (bstor/storage-partition-count st))
+           ",\"history_depth\":" (str (len (bstor/browserstorage-history st))) "}"))))

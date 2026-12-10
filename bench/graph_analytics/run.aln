@@ -1,0 +1,151 @@
+#!/usr/bin/env alien-run
+;;; Rebuild and cross-check six native-language graph analytics arms on identical CSR inputs.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+
+;; One subprocess command per language; Alien takes the fixture through --file-arg.
+(struct Arm (name str) (command (list str)) (alien bool))
+
+;; All fixture RNG arithmetic is defined on 32-bit words.
+(def- rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Directed points deliberately leave 128 vertices with no out-arcs.
+(def- directed ((n i64) (i i64) (m i64) (state i64) (a !strbuf)) -> str
+  (if (fx= i m) (strbuf-to-str a)
+    (let ((x (rng state)))
+      (directed n (fx+ i 1) m x (strbuf-push-u32! (strbuf-push-u32! a (fxmod i (fx- n 128))) (fxmod x n))))))
+
+;; Samples simple undirected edges without replacement; 97% of draws stay in the source block.
+(def- block-edges ((n i64) (i i64) (m i64) (block i64) (state i64) (tries i64)
+                    (seen (!map i64 bool)) (a !strbuf)) -> str
+  (cond ((fx= i m) (strbuf-to-str a))
+        ((fx= tries 0) (error "fixture generator exhausted its draw budget"))
+        (t (let* ((x (rng state)) (y (rng x)) (z (rng y)) (u (fxmod (fxshr x 8) n)) (v0 (fxshr y 8))
+                  (v (if (fx< (fxmod (fxshr z 16) 100) 97) (fx+ (fx* (fx/ u block) block) (fxmod v0 block)) (fxmod v0 n)))
+                  (key (if (fx< u v) (fx+ (fx* u n) v) (fx+ (fx* v n) u))))
+             (if (or (fx= u v) (has seen key)) (block-edges n i m block z (fx- tries 1) seen a)
+               (block-edges n (fx+ i 1) m block z (fx- tries 1) (put seen key t)
+                 (strbuf-push-u32! (strbuf-push-u32! a u) v)))))))
+
+;; Writes the common n, m and edge-pair fixture before any timed sample starts.
+(def- write-fixture ((dir str) (name str) (n i64) (m i64) (block i64)) -> str !fs
+  (let* ((p (sh/path-join dir (cat name ".bin")))
+         ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ 8 (fx* m 8))) n) m))
+         (data (if (fx= block 0) (directed n 0 m 141087 out)
+                 (block-edges n 0 m block 141087 (fx* 8 m) (map) out))))
+    (if (bytes-write-file data p 384) p (error "could not write fixture"))))
+
+;; Reads an environment override without treating its text as shell code.
+(def- setting ((key str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv key))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Requires every tool for the full six-way comparison and names a missing prerequisite.
+(def- tool ((key str) (fallback str)) -> str (!io !fs-ro !exec)
+  (let* ((s (setting key fallback)) (p (if (s/starts-with s "/") (if (sh/exec-p s) s nil) (sh/which s))))
+    (if p p (progn (print (cat "[SKIP] graph analytics: " s " not found")) (error "six-arm prerequisite missing")))))
+
+;; Returns stdout only after a bounded command succeeds.
+(def- checked ((env (list (pair str str))) (args (list str)) (limit i64)) -> str (!fs-ro !exec)
+  (let ((x (sh/exec-timeout limit env args "")))
+    (if (fx= (at x 0) 0) (s/trim (at x 1))
+      (error (cat "graph benchmark command failed: " (s/join-nonempty args " ") "\n" (at x 1) (at x 2))))))
+
+;; Builds optimized reference arms without third-party C/Rust/Go dependencies.
+(def- build ((dir str) (cc str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((al (tool "ALIEN_BIN" (sh/path-join (sh/cwd) "build/alien")))
+         (rs (tool "ALIEN_RUSTC" "rustc")) (go (tool "ALIEN_GO" "go"))
+         (js (tool "ALIEN_NODE_BIN" "node")) (py (tool "ALIEN_PYTHON_BIN" "python3"))
+         (ab (sh/path-join dir "alien")) (cb (sh/path-join dir "c")) (rb (sh/path-join dir "rust")) (gb (sh/path-join dir "go")))
+    (checked nil (list al "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" "bench/graph_analytics/alien_arm.aln" "--bin" ab) 120)
+    (checked nil (list cc "-O3" "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-pthread"
+                   "bench/graph_analytics/baseline.c" "-o" cb) 120)
+    (checked nil (list rs "--edition=2021" "-C" "opt-level=3" "-C" "target-cpu=native" "-D" "warnings"
+                   "bench/graph_analytics/baseline.rs" "-o" rb) 120)
+    (checked (list (cons "GOTOOLCHAIN" "local") (cons "GOPROXY" "off") (cons "GO111MODULE" "off") (cons "CGO_ENABLED" "0")
+               (cons "GOCACHE" (sh/path-join dir "gocache")))
+      (list go "build" "-p=4" "-o" gb "bench/graph_analytics/baseline.go") 120)
+    (list (make-arm "Alien -O2" (list ab) t) (make-arm "C -O3" (list cb) nil) (make-arm "Rust -O3" (list rb) nil)
+      (make-arm "Go" (list gb) nil) (make-arm "Node V8" (list js "bench/graph_analytics/baseline.js") nil)
+      (make-arm "Python" (list py "bench/graph_analytics/baseline.py") nil))))
+
+;; Builds a separate ASan/UBSan executable with integrated leak checking.
+(def- sanitizer ((dir str) (cc str)) -> str (!io !fs-ro !exec)
+  (let* ((a (sh/path-join dir "c-sanitized")) (probe (sh/path-join dir "sanitizer-probe"))
+         (flags (list cc "-O1" "-g" "-fno-pie" "-no-pie" "-ffp-contract=off" "-fsanitize=address,undefined"
+                  "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer" "-pthread"))
+         (r (sh/exec-timeout 30 nil (append flags (list "-x" "c" "-" "-o" probe)) "int main(void) { return 0; }")))
+    (if (fx= (at r 0) 0)
+      (progn (checked nil (append flags (list "bench/graph_analytics/baseline.c" "-o" a)) 120) a)
+      (progn (print (cat "[SKIP] C sanitizer runtime could not link: " (at r 2))) ""))))
+
+;; Parses the strict checksum protocol; a malformed body is never a successful run.
+(def- result-fields ((raw str)) -> (list str)
+  (let* ((n (len raw)) (x (if (and (fx>= n 2) (fx= (byte raw 0) 34) (fx= (byte raw (fx- n 1)) 34)) (sub raw 1 (fx- n 1)) raw))
+         (a (s/split-str x " ")))
+    (if (and (fx= (len a) 5) (equal (car a) "CHECK")) (cdr a) (error (cat "invalid benchmark output: " raw)))))
+
+;; Decodes one positive decimal timing without formatting or target-dependent parsing.
+(def- millis ((text str)) -> f64
+  (let ((p (s/split-str text ".")))
+    (if (and (or (fx= (len p) 1) (fx= (len p) 2)) (fx< (len text) 18))
+      (let* ((whole (s/parse-uint (car p))) (tail (if (null (cdr p)) "0" (cadr p)))
+             (frac (s/parse-uint tail)))
+        (if (and (fixnump whole) (fixnump frac) (fx< whole 1000000000))
+          (let ((v (f64+ (f64 whole) (f64/ (f64 frac) (decimal-scale (len tail) 1.0)))))
+            (if (f64< 0.0 v) v (error "zero benchmark time")))
+          (error (cat "invalid timing: " text))))
+      (error (cat "invalid timing: " text)))))
+
+;; Exact powers of ten suffice for the bounded number of printed fractional digits.
+(def- decimal-scale ((digits i64) (acc f64)) -> f64
+  (if (fx= digits 0) acc (decimal-scale (fx- digits 1) (f64* acc 10.0))))
+
+;; Independent fixture pins ensure a common wrong answer cannot produce a pass.
+(def- pin ((name str)) -> str
+  (cond ((equal name "rank") "119405192") ((equal name "communities") "1248811520") (t "477162851")))
+
+;; Records one median per arm after verifying the pinned checksum, including every warm run.
+(def- matrix ((arms (list Arm)) (name str) (input str) (ps str) (cpu str) (eight bool) (prefix str)) -> str (!fs-ro !exec)
+  (if (null arms) prefix
+    (let* ((a (car arms)) (cmd (if (arm-alien a) (list "--call" name "--file-arg" input) (list name input)))
+           (env (list (cons "GOMAXPROCS" (if eight "8" "1")) (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1")))
+           (out (result-fields (checked env (append (list ps "-c" cpu) (append (arm-command a) cmd)) 180)))
+           (med (bench/median-f64 (list (millis (nth 1 out)) (millis (nth 2 out)) (millis (nth 3 out))))))
+      (if (not (equal (pin name) (car out))) (error (cat "checksum mismatch: " (arm-name a) " " name " " (car out)))
+        (matrix (cdr arms) name input ps cpu eight (cat prefix " " (if med (s/fmt-f64-2 med) "missing") " |"))))))
+
+;; Runs the separately instrumented C arm and checks both stderr and its checksum.
+(def- sanitize ((cc str) (name str) (input str) (ps str) (cpu str)) -> bool (!io !fs-ro !exec)
+  (if (equal cc "") nil
+    (let ((r (sh/exec-timeout 180 (list (cons "ASAN_OPTIONS" "detect_leaks=1:halt_on_error=1")
+                                     (cons "UBSAN_OPTIONS" "halt_on_error=1"))
+               (list ps "-c" cpu cc name input) "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 2)) "")
+               (equal (car (result-fields (s/trim (at r 1)))) (pin name)))
+        (progn (print (cat "[PASS] C ASan+UBSan+LSan: " name)) t)
+        (error (cat "C sanitizer failure: " name "\n" (at r 1) (at r 2)))))))
+
+;; Times all workloads in separate processes so graph construction and stdout are off the clock.
+(def- compare ((dir str) (cc str) (san-cc str) (ps str) (up str) (cpu str) (cpu8 str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((arms (build dir cc)) (san (sanitizer dir san-cc)) (p (write-fixture dir "rank" 50000 400000 0))
+         (b (write-fixture dir "brandes" 1024 4096 1024)) (g (write-fixture dir "communities" 16384 160000 256)))
+    (print (cat "CPU affinity: " cpu " / " cpu8 "; uptime start: " (checked nil (list up) 10)))
+    (print "| Workload | Alien -O2 (ms) | C -O3 | Rust -O3 | Go | Node V8 | Python | Checksum |")
+    (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+    (print (cat (matrix arms "rank" p ps cpu nil "| PageRank |") " `119405192` |"))
+    (print (cat (matrix arms "brandes1" b ps cpu nil "| Brandes 1c |") " `477162851` |"))
+    (print (cat (matrix arms "brandes8" b ps cpu8 t "| Brandes 8c |") " `477162851` |"))
+    (print (cat (matrix arms "communities" g ps cpu nil "| Triangles + k-core + Louvain |") " `1248811520` |"))
+    (print (cat "uptime end: " (checked nil (list up) 10)))
+    (print "[PASS] exact quantized checksum parity across all six arms")
+    (sanitize san "rank" p ps cpu) (sanitize san "brandes1" b ps cpu) (sanitize san "brandes8" b ps cpu8)
+    (sanitize san "communities" g ps cpu)
+    0))
+
+;; Uses isolated scratch and explicit CPU placement for reproducible one- and eight-core comparisons.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (tool "ALIEN_CC" "gcc")) (sc (tool "ALIEN_SANITIZER_CC" cc))
+         (ps (tool "ALIEN_TASKSET" "taskset")) (up (tool "ALIEN_UPTIME" "uptime"))
+         (cpu (setting "ALIEN_BENCH_CPU" "0")) (cpu8 (setting "ALIEN_BENCH_CPU8" "0-7")))
+    (sh/with-temp-dir "graph-analytics" (lambda ((dir str)) -> i64 (compare dir cc sc ps up cpu cpu8)))))

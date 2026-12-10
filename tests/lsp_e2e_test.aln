@@ -1,0 +1,458 @@
+;;; tests/lsp_e2e_test.aln -- Live end-to-end checks of tools/scripts/alien-lsp.aln over piped stdio
+;;;
+;;; Builds the server with alien-run --build-only, then drives real JSON-RPC 2.0 sessions through a stdin pipe:
+;;; initialize, didOpen of the real lib/result.aln and of an unsaved buggy snippet, compiler diagnostics, document
+;;; symbols, hover, cross-file definition, completion, references, alien-fmt formatting, malformed-header recovery,
+;;; shutdown and exit. An interactive session proves a body without a trailing newline is answered at once (no
+;;; deadlock), review round 1 regressions (symlink loops, unsearchable dirs, temp-copy isolation, symlinked modules,
+;;; header resync and a 17 MiB header line) and the round 39 oversized-header smuggling attacks (Reviewer-4's
+;;; rejected-block and glued-name variants included) run in their own sessions, and the --oneshot-index, --replay,
+;;; --self-test and usage paths run through alien-run, and references and documentSymbol stay linear in the document
+;;; (rounds 169 and 169b). Every child runs under timeout(1); missing optional tools print [SKIP].
+
+(import lsp :as lsp)
+(import sh :as sh)
+(import testkit :as tk)
+
+;; Raises a labelled failure unless ok holds.
+(def- check ((label str) (ok bool) (detail str)) -> bool
+  (if ok t (error (cat "exp_lsp_e2e FAIL [" label "]: " detail))))
+
+;; True when needle occurs in hay.
+(def- has-text ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; At most 400 bytes of s for failure messages.
+(def- cut ((s str)) -> str
+  (if (> (len s) 400) (sub s 0 400) s))
+
+;; s without one trailing newline.
+(def- chomp ((s str)) -> str
+  (if (and (> (len s) 0) (= (byte s (- (len s) 1)) 10)) (sub s 0 (- (len s) 1)) s))
+
+;; Framed request text.
+(def- req ((id i64) (method str) (params str)) -> str
+  (lsp/frame-encode (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id) ",\"method\":\"" method "\",\"params\":" params "}")))
+
+;; Framed notification text.
+(def- note ((method str) (params str)) -> str
+  (lsp/frame-encode (cat "{\"jsonrpc\":\"2.0\",\"method\":\"" method "\",\"params\":" params "}")))
+
+;; TextDocumentPositionParams JSON.
+(def- tdp ((uri str) (line i64) (ch i64)) -> str
+  (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"position\":{\"line\":" (str line) ",\"character\":" (str ch) "}}"))
+
+;; didOpen notification.
+(def- open-doc ((uri str) (text str)) -> str
+  (note "textDocument/didOpen"
+    (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) ",\"languageId\":\"alien\",\"version\":1,\"text\":" (lsp/json-quote text) "}}")))
+
+;; Message bodies of the server's framed stdout, decoded with the same framer (proves our framing round-trips).
+(def- bodies ((out str)) -> (list str)
+  (bodies-loop (lsp/framer-feed (lsp/framer-new) out) nil))
+
+;; Collects bodies until the framer needs more input; a malformed frame fails the test.
+(def- bodies-loop ((fr lsp/Framer) (acc (list str))) -> (list str)
+  (match (lsp/framer-next fr)
+    ((lsp/FMsg b fr2) (bodies-loop fr2 (cons b acc)))
+    ((lsp/FBad m _) (error (cat "exp_lsp_e2e FAIL [server framing]: " m)))
+    ((lsp/FNeed fr2)
+     (if (= (lsp/framer-pending fr2) 0) (reverse acc) (error "exp_lsp_e2e FAIL [server framing]: trailing partial frame")))))
+
+;; The body answering request id.
+(def- answer ((bs (list str)) (id i64)) -> str
+  (cond
+    ((null bs) "")
+    ((has-text (car bs) (cat "\"id\":" (str id) ",")) (car bs))
+    (t (answer (cdr bs) id))))
+
+;; The last publishDiagnostics body for uri.
+(def- last-diags ((bs (list str)) (uri str) (best str)) -> str
+  (cond
+    ((null bs) best)
+    ((and (has-text (car bs) "publishDiagnostics") (has-text (car bs) (cat "\"uri\":" (lsp/json-quote uri))))
+     (last-diags (cdr bs) uri (car bs)))
+    (t (last-diags (cdr bs) uri best))))
+
+;; Unsaved document with a type error in bad, a cross-file import and nested lets.
+(def- buggy-text () -> str
+  "(import result :as r)\n;; Wraps x.\n(def wrap ((x i64)) -> (r/Option i64) (r/Some x))\n(def bad ((x i64)) -> str x)\n(def main () -> i64\n  (match (wrap 1) ((r/Some v) (let ((a v)) (let ((b a)) b))) ((r/None) 0)))\n")
+
+;; Main live session through a stdin pipe.
+(def- live-session ((bin str) (repo str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((rpath (cat repo "/lib/result.aln"))
+         (ruri (lsp/path-to-uri rpath))
+         (rtext (read-file rpath))
+         (buri (lsp/path-to-uri (cat tmp "/unsaved/buggy.aln")))
+         (input (cat (req 1 "initialize" (cat "{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]}},\"rootUri\":" (lsp/json-quote (lsp/path-to-uri repo)) "}"))
+                     (note "initialized" "{}")
+                     (open-doc ruri rtext)
+                     (open-doc buri (buggy-text))
+                     (req 2 "textDocument/documentSymbol" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote buri) "}}"))
+                     (req 3 "textDocument/hover" (tdp buri 2 42))
+                     (req 4 "textDocument/definition" (tdp buri 2 42))
+                     (req 5 "textDocument/definition" (tdp buri 5 10))
+                     (req 6 "textDocument/completion" (tdp buri 2 41))
+                     (req 7 "textDocument/references" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote buri) "},\"position\":{\"line\":2,\"character\":6},\"context\":{\"includeDeclaration\":true}}"))
+                     (req 8 "textDocument/hover" (tdp ruri 26 10))
+                     (req 9 "textDocument/formatting" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote buri) "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}"))
+                     "X-Bad\r\nContent-Length: 2\r\n\r\n{}"
+                     (req 12 "textDocument/hover" (tdp buri 3 6))
+                     "Content-Length: nope\r\n\r\n"
+                     (req 10 "workspace/symbol" "{\"query\":\"option-m\"}")
+                     (req 11 "shutdown" "null")
+                     (note "exit" "{}")))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (out (nth 1 res))
+         (bs (bodies out))
+         (rdiag (last-diags bs ruri ""))
+         (bdiag (last-diags bs buri "")))
+    (and
+      (check "exit status 0 after shutdown" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " stderr=" (cut (nth 2 res))))
+      (check "initialize" (has-text (answer bs 1) "\"positionEncoding\":\"utf-16\"") (cut (answer bs 1)))
+      (check "real file has no diagnostics" (has-text rdiag "\"diagnostics\":[]") (cut rdiag))
+      (check "compiler diagnostic on unsaved copy" (has-text bdiag "\"range\":{\"start\":{\"line\":3,\"character\":5},\"end\":{\"line\":3,\"character\":8}},\"severity\":1,\"source\":\"alien\",\"code\":\"type_error\",\"message\":\"Type error in bad: return expected str, got i64\"") (cut bdiag))
+      (check "document symbols" (and (has-text (answer bs 2) "\"name\":\"wrap\"") (has-text (answer bs 2) "\"name\":\"bad\"")) (cut (answer bs 2)))
+      (check "hover across files" (and (has-text (answer bs 3) "(Some (val a))") (has-text (answer bs 3) "*Defined in* `result`")) (cut (answer bs 3)))
+      (check "definition in lib/result.aln" (has-text (answer bs 4) (cat "\"uri\":" (lsp/json-quote ruri) ",\"range\":{\"start\":{\"line\":"))
+             (cut (answer bs 4)))
+      (check "definition in the same file" (has-text (answer bs 5) "\"range\":{\"start\":{\"line\":2,\"character\":5},\"end\":{\"line\":2,\"character\":9}}") (cut (answer bs 5)))
+      (check "qualified completion" (has-text (answer bs 6) "\"label\":\"r/option-map\"") (cut (answer bs 6)))
+      (check "references" (has-text (answer bs 7) "\"start\":{\"line\":5,\"character\":10}") (cut (answer bs 7)))
+      (check "hover in the real file" (has-text (answer bs 8) "Extracts the payload from Some") (cut (answer bs 8)))
+      (check "formatting via alien-fmt" (has-text (answer bs 9) "(let* ((a v)") (cut (answer bs 9)))
+      (check "malformed header answered with -32700" (has-text out "\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: invalid Content-Length: nope\"") (cut out))
+      (check "rejected block skipped" (has-text out "\"message\":\"Parse error: malformed LSP header line: X-Bad\"") (cut out))
+      (check "request after a skipped block" (has-text (answer bs 12) "(def bad ((x i64)) -> str)") (cut (answer bs 12)))
+      (check "recovers after a malformed header" (has-text (answer bs 10) "\"name\":\"option-map\"") (cut (answer bs 10)))
+      (check "shutdown" (has-text (answer bs 11) "\"result\":null") (cut (answer bs 11))))))
+
+;; Runs sh with a script and positional arguments, returning its exit code.
+(def- sh-run ((script str) (args (list str))) -> i64 !exec
+  (nth 0 (sys-exec (append (list "/bin/sh" "-c" script "_") args) "")))
+
+;; Review round 1 regressions over one live session: symlink loops and an unsearchable directory under the workspace
+;; root never kill the server (H1), unsaved copies of closed documents and formatted buffers cannot be imported by
+;; later checks (H3), symlinked modules are refused (M3), and malformed header blocks resynchronize case-insensitively
+;; while duplicate Content-Length blocks are rejected (M1, M2).
+(def- review-session ((bin str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((ws (cat tmp "/ws"))
+         (_s (sh-run "mkdir -p \"$1/locked\" \"$1/u\" && ln -s lib \"$1/lib\" && ln -s docs \"$1/docs\" && ln -s loopmod.aln \"$1/loopmod.aln\" && printf '(def lk () -> str \"x\")\\n' > \"$1/real.aln\" && ln -s real.aln \"$1/linked.aln\" && chmod 000 \"$1/locked\"" (list ws)))
+         (muri (lsp/path-to-uri (cat ws "/main.aln")))
+         (u (lambda ((n str)) -> str (lsp/path-to-uri (cat ws "/u/" n))))
+         (dup (cat "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/hover\",\"params\":" (tdp muri 3 21) "}"))
+         (up (cat "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/hover\",\"params\":" (tdp muri 3 21) "}"))
+         (input (cat (req 1 "initialize" (cat "{\"capabilities\":{},\"rootUri\":" (lsp/json-quote (lsp/path-to-uri ws)) "}"))
+                     (open-doc muri "(import loopmod)\n(import locked.mod)\n(import linked)\n(def main () -> str (lk))\n")
+                     (req 2 "textDocument/hover" (tdp muri 3 21))
+                     (open-doc (funcall u "poisonmod.aln") "(module poisonmod (export pm) (def pm () -> str \"x\"))\n")
+                     (note "textDocument/didClose" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote (funcall u "poisonmod.aln")) "}}"))
+                     (open-doc (funcall u "b1.aln") "(import poisonmod)\n(def main () -> i64 (pm))\n")
+                     (open-doc (funcall u "c1.aln") "(module format (export fm) (def fm () -> str \"y\"))\n")
+                     (req 3 "textDocument/formatting" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote (funcall u "c1.aln")) "},\"options\":{}}"))
+                     (open-doc (funcall u "d1.aln") "(import format)\n(def main () -> i64 (fm))\n")
+                     (open-doc (funcall u "e1.aln") "(def main () -> i64 \"z\")\n")
+                     "X-Foo: 1\r\n\r\n" "CONTENT-LENGTH: " (str (len up)) "\r\n\r\n" up
+                     "Content-Length: " (str (len dup)) "\r\nContent-Length: " (str (len dup)) "\r\n\r\n" dup
+                     (req 4 "shutdown" "null")
+                     (note "exit" "{}")))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (_c (sh-run "chmod -R u+rwx \"$1\"" (list ws)))
+         (out (nth 1 res))
+         (bs (bodies out)))
+    (and
+      (check "H1 server survives symlink loops and an unsearchable dir" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " stderr=" (cut (nth 2 res))))
+      (check "H1 requests answered after initialize" (has-text (answer bs 4) "\"result\":null") (cut out))
+      (check "M3 symlinked module refused" (has-text (answer bs 2) "\"id\":2,\"result\":null") (cut (answer bs 2)))
+      (check "H3 closed unsaved document not importable" (has-text (last-diags bs (funcall u "b1.aln") "") "\"diagnostics\":[]")
+             (cut (last-diags bs (funcall u "b1.aln") "")))
+      (check "H3 formatted buffer not importable" (has-text (last-diags bs (funcall u "d1.aln") "") "\"diagnostics\":[]")
+             (cut (last-diags bs (funcall u "d1.aln") "")))
+      (check "H3 control: checks still run" (has-text (last-diags bs (funcall u "e1.aln") "") "return expected i64, got str")
+             (cut (last-diags bs (funcall u "e1.aln") "")))
+      (check "M1 uppercase header after a bad block" (has-text (answer bs 20) "\"id\":20,\"result\"") (cut out))
+      (check "M2 duplicate Content-Length rejected" (and (has-text out "Parse error: duplicate Content-Length header") (= (len (answer bs 21)) 0))
+             (cut out)))))
+
+;; A 17 MiB header line (past read-line's 16 MiB cap) is rejected with one -32700 and the session continues (H2).
+(def- bigline-session ((bin str)) -> bool (!io !exec)
+  (let* ((junk (cat "X-Junk: " (string-join (repeat-str 17825792 "a") "") "\r\n"))
+         (input (cat junk (req 1 "initialize" "{\"capabilities\":{}}") (req 2 "shutdown" "null") (note "exit" "{}")))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (out (nth 1 res)))
+    (and
+      (check "H2 oversized header line exit status" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " stderr=" (cut (nth 2 res))))
+      (check "H2 one -32700 for the oversized header" (= (count-sub out "LSP header block exceeds 8192 bytes" 0 0) 1) (cut out))
+      (check "H2 session continues" (has-text out "\"id\":2,\"result\":null") (cut out)))))
+
+;; Round 39 review regression (MED-1) over a real pipe: an oversized header line holding `Content-Length:` in its
+;; value, written in two writes one second apart (so the server's 64 KiB reads see it in two chunks), and an
+;; oversized block of 450 short headers with the length inside a later header value. The smuggled initialize (id 7)
+;; is never answered, each block draws exactly one -32700, and the next real request (id 8) is.
+(def- smuggle-session ((bin str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((body "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (rest (cat body (req 8 "initialize" "{\"capabilities\":{}}") (req 9 "shutdown" "null") (note "exit" "{}")))
+         (pad (rep-loop 9000 "a" ""))
+         (fa (cat tmp "/smuggle_a1"))
+         (fb (cat tmp "/smuggle_a2"))
+         (fc (cat tmp "/smuggle_c"))
+         (_w1 (write-file fa (cat "X-Pad: " pad " Content-Length: " (str (len body)))))
+         (_w2 (write-file fb (cat "\r\n\r\n" rest)))
+         (_w3 (write-file fc (cat (string-join (make-pads 450 nil) "") "X-Note: Content-Length: " (str (len body)) "\r\n\r\n" rest)))
+         (ra (sys-exec (list "/bin/sh" "-c" "{ cat \"$1\"; sleep 1; cat \"$2\"; } | /usr/bin/timeout -k 5 120 \"$3\" --stdio" "_" fa fb bin) ""))
+         (rc (sys-exec (list "/usr/bin/timeout" "-k" "5" "120" bin "--stdio") (read-file fc))))
+    (and
+      (check "MED-1 streamed oversized line: exit status" (= (nth 0 ra) 0) (cat "rc=" (str (nth 0 ra)) " " (cut (nth 2 ra))))
+      (check "MED-1 streamed oversized line: id 7 never answered" (not (has-text (nth 1 ra) "\"id\":7,")) (cut (nth 1 ra)))
+      (check "MED-1 streamed oversized line: one -32700" (= (count-sub (nth 1 ra) "\"code\":-32700" 0 0) 1) (cut (nth 1 ra)))
+      (check "MED-1 streamed oversized line: next request answered" (has-text (nth 1 ra) "\"id\":8,\"result\":{\"capabilities\"") (cut (nth 1 ra)))
+      (check "MED-1 short-line oversized block: exit status" (= (nth 0 rc) 0) (cat "rc=" (str (nth 0 rc)) " " (cut (nth 2 rc))))
+      (check "MED-1 short-line oversized block: id 7 never answered" (not (has-text (nth 1 rc) "\"id\":7,")) (cut (nth 1 rc)))
+      (check "MED-1 short-line oversized block: one -32700" (= (count-sub (nth 1 rc) "\"code\":-32700" 0 0) 1) (cut (nth 1 rc)))
+      (check "MED-1 short-line oversized block: next request answered" (has-text (nth 1 rc) "\"id\":8,\"result\":{\"capabilities\"") (cut (nth 1 rc))))))
+
+;; Round 39 Reviewer-4 regressions (MED-1, LOW-1) over real pipes, one server per attack: a block already rejected by a
+;; bad charset (A1) or a NUL byte (A2) before it grows past 8 KiB and then declares its length, an oversized line
+;; followed by a malformed line-start Content-Length (A5), and a Content-Length glued into a malformed name after a
+;; valid line (A7b). The smuggled initialize (id 7) is never answered, each attack draws exactly one -32700, and the
+;; next real request (id 8) is answered.
+(def- rev4-session ((bin str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((body "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (cl (cat "Content-Length: " (str (len body)) "\r\n\r\n"))
+         (rest (cat (req 8 "initialize" "{\"capabilities\":{}}") (req 9 "shutdown" "null") (note "exit" "{}")))
+         (pads (string-join (make-pads 450 nil) "")))
+    (rev4-cases bin tmp
+      (list (list "A1 charset error then >8 KiB" (cat "Content-Type: text/plain; charset=latin1\r\n" pads cl body rest))
+            (list "A2 NUL byte then >8 KiB" (cat "X-Bad: " (bytes-byte 0) "\r\n" pads cl body rest))
+            (list "A5 oversized line then a bad Content-Length" (cat "X-Pad: " (rep-loop 9000 "a" "") "\r\nContent-Length: bad\r\n\r\n" rest))
+            (list "A7b glued Content-Length after a valid line" (cat "X-Valid: 1\r\nX Note " cl body rest)))
+      0)))
+
+;; Runs each (label input) attack through its own server, feeding the input from a file so control bytes reach the
+;; pipe unchanged, and checks the four outcomes.
+(def- rev4-cases ((bin str) (tmp str) (cases (list (list str))) (k i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((label (car (car cases)))
+           (path (cat tmp "/rev4_" (str k)))
+           (_w (write-file path (nth 1 (car cases))))
+           (r (sys-exec (list "/bin/sh" "-c" "/usr/bin/timeout -k 5 120 \"$2\" --stdio < \"$1\"" "_" path bin) ""))
+           (out (nth 1 r)))
+      (and
+        (check (cat label ": exit status") (= (nth 0 r) 0) (cat "rc=" (str (nth 0 r)) " " (cut (nth 2 r))))
+        (check (cat label ": id 7 never answered") (not (has-text out "\"id\":7,")) (cut out))
+        (check (cat label ": one -32700") (= (count-sub out "\"code\":-32700" 0 0) 1) (cut out))
+        (check (cat label ": next request answered") (has-text out "\"id\":8,\"result\":{\"capabilities\"") (cut out))
+        (rev4-cases bin tmp (cdr cases) (+ k 1))))))
+
+;; Round 65 review regressions (MED-1, LOW-1) over real pipes, one server per attack: a bad charset, NUL, DEL or bare
+;; CR at or after the 8 KiB crossing of a clean prefix (ADV_1a..2e), a line-start Content-Length holding a bare CR
+;; after a 9 KiB line (ADV_5a..5c), and the same attacks written in two reads one second apart (split inside the
+;; charset value, a NUL opening the second read, a bare CR closing the first). id 7 is never answered, each attack
+;; draws exactly one -32700 and the next real request (id 8) is answered, also after a clean CRLF split across reads.
+(def- sol2-r65-session ((bin str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((body "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (n7 (str (len body)))
+         (cl (cat "Content-Length: " n7 "\r\n\r\n"))
+         (rest (cat (req 8 "initialize" "{\"capabilities\":{}}") (req 9 "shutdown" "null") (note "exit" "{}")))
+         (p450 (string-join (make-pads 450 nil) ""))
+         (p431 (string-join (make-pads 431 nil) ""))
+         (big (cat "X-Pad: " (rep-loop 9000 "a" "")))
+         (latin1 "Content-Type: text/plain; charset=latin1\r\n"))
+    (and
+      (rev4-cases bin tmp
+        (list (list "ADV_1a charset after 8 KiB" (cat p450 latin1 cl body rest))
+              (list "ADV_1b charset line crossing 8 KiB" (cat p431 latin1 cl body rest))
+              (list "ADV_2a NUL after 8 KiB" (cat p450 "X-Bad: " (bytes-byte 0) "\r\n" cl body rest))
+              (list "ADV_2b NUL line crossing 8 KiB" (cat p431 "X-Bad: " (bytes-byte 0) "\r\n" cl body rest))
+              (list "ADV_2c NUL inside a 9 KiB line" (cat big (bytes-byte 0) "\r\n" cl body rest))
+              (list "ADV_2d DEL after 8 KiB" (cat p450 "X-Bad: " (bytes-byte 127) "\r\n" cl body rest))
+              (list "ADV_2e bare CR after 8 KiB" (cat p450 "X-Bad: a\rb\r\n" cl body rest))
+              (list "ADV_5a bare CR ending a CL after a 9 KiB line" (cat big "\r\nContent-Length: " n7 "\r\r\n\r\n" body rest))
+              (list "ADV_5b bare CR leading a CL value after a 9 KiB line" (cat big "\r\nContent-Length: \r" n7 "\r\n\r\n" body rest))
+              (list "ADV_5c bare CR ending a CL, no body" (cat big "\r\nContent-Length: " n7 "\r\r\n\r\n" rest)))
+        100)
+      (stream-cases bin tmp
+        (list (list "STREAM_1b charset split inside its value" (cat p431 "Content-Type: text/plain; charset=lat") (cat "in1\r\n" cl body rest))
+              (list "STREAM_2c NUL opening the second read" big (cat (bytes-byte 0) "\r\n" cl body rest))
+              (list "STREAM_5a CL split between a bare CR and its CRLF" (cat big "\r\nContent-Length: " n7 "\r") (cat "\r\n\r\n" body rest))
+              (list "STREAM_6 bare CR closing the first read" (cat big "\r") (cat "x\r\n" cl body rest))
+              (list "STREAM_H2 clean CRLF split across reads" (cat big "\r") (cat "\n" rest)))
+        0))))
+
+;; Runs each (label first second) attack through its own server, writing the two parts one second apart so the
+;; server reads them separately, and checks the four outcomes of rev4-cases.
+(def- stream-cases ((bin str) (tmp str) (cases (list (list str))) (k i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (label (nth 0 c))
+           (pa (cat tmp "/stream_" (str k) "a"))
+           (pb (cat tmp "/stream_" (str k) "b"))
+           (_wa (write-file pa (nth 1 c)))
+           (_wb (write-file pb (nth 2 c)))
+           (r (sys-exec (list "/bin/sh" "-c" "{ cat \"$1\"; sleep 1; cat \"$2\"; } | /usr/bin/timeout -k 5 120 \"$3\" --stdio" "_" pa pb bin) ""))
+           (out (nth 1 r)))
+      (and
+        (check (cat label ": exit status") (= (nth 0 r) 0) (cat "rc=" (str (nth 0 r)) " " (cut (nth 2 r))))
+        (check (cat label ": id 7 never answered") (not (has-text out "\"id\":7,")) (cut out))
+        (check (cat label ": one -32700") (= (count-sub out "\"code\":-32700" 0 0) 1) (cut out))
+        (check (cat label ": next request answered") (has-text out "\"id\":8,\"result\":{\"capabilities\"") (cut out))
+        (stream-cases bin tmp (cdr cases) (+ k 1))))))
+
+;; Round 39 review regression (MED-2) with the real lib/result.aln loaded from disk: in `(import result)` followed by
+;; `(None fallback)`, hover and definition on None reach the stdlib constructor, never a local match pattern.
+(def- med2-session ((bin str) (repo str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((uri (lsp/path-to-uri (cat tmp "/med2/user.aln")))
+         (src "(import result)\n(def unwrap-or ((opt (Option i64)) (fallback i64)) -> i64\n  (match opt\n    (None fallback)\n    ((Some v) v)))\n")
+         (_d (sh-run "mkdir -p \"$1/med2\"" (list tmp)))
+         (_f (write-file (cat tmp "/med2/user.aln") src))
+         (input (cat (req 1 "initialize" (cat "{\"capabilities\":{},\"rootUri\":" (lsp/json-quote (lsp/path-to-uri repo)) "}"))
+                     (open-doc uri src)
+                     (req 2 "textDocument/hover" (tdp uri 3 6))
+                     (req 3 "textDocument/definition" (tdp uri 3 6))
+                     (req 4 "textDocument/hover" (tdp uri 4 14))
+                     (req 5 "shutdown" "null")
+                     (note "exit" "{}")))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (bs (bodies (nth 1 res))))
+    (and
+      (check "MED-2 exit status" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " " (cut (nth 2 res))))
+      (check "MED-2 None hover reaches lib/result.aln" (and (has-text (answer bs 2) "*Defined in* `result`") (not (has-text (answer bs 2) "Local match pattern")))
+             (cut (answer bs 2)))
+      (check "MED-2 None definition in lib/result.aln" (has-text (answer bs 3) (cat "\"uri\":" (lsp/json-quote (lsp/path-to-uri (cat repo "/lib/result.aln")))))
+             (cut (answer bs 3)))
+      (check "MED-2 pattern variable v stays local" (has-text (answer bs 4) "Local match pattern") (cut (answer bs 4))))))
+
+;; n copies of a short valid header line.
+(def- make-pads ((n i64) (acc (list str))) -> (list str)
+  (if (<= n 0) acc (make-pads (- n 1) (cons "X-Pad: aaaaaaaaaa\r\n" acc))))
+
+;; A list of k strings that join to n copies of s (s must be one byte; built by doubling).
+(def- repeat-str ((n i64) (s str)) -> (list str)
+  (list (rep-loop n s "")))
+
+;; n copies of one-byte s by binary doubling.
+(def- rep-loop ((n i64) (unit str) (acc str)) -> str
+  (cond
+    ((= n 0) acc)
+    ((= (fxand n 1) 1) (rep-loop (fxshr n 1) (cat unit unit) (cat acc unit)))
+    (t (rep-loop (fxshr n 1) (cat unit unit) acc))))
+
+;; Occurrences of needle in hay from i.
+(def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((k (string-find hay needle i)))
+    (if (< k 0) acc (count-sub hay needle (+ k (len needle)) (+ acc 1)))))
+
+;; Round 169: references and documentSymbol must stay linear in the document. References resolved every candidate
+;; token with a fresh walk from the top level (quadratic in the number of top-level forms and in the width of one long
+;; list), and every location or symbol range counted UTF-16 units from its line start (quadratic on one long line).
+;; Wall time of one request (method, params) in ns against a fresh server, -1 unless its answer holds needle exactly
+;; want times; the trailing ")" is a reader error, so no compiler check runs in the timed session.
+(def- r169-ns ((bin str) (doc str) (method str) (params str) (needle str) (want i64)) -> i64 (!io !exec)
+  (let* ((input (cat (req 1 "initialize" "{\"capabilities\":{}}") (note "initialized" "{}") (open-doc "file:///tmp/r169/big.aln" (cat doc ")"))
+                     (req 2 method params) (req 3 "shutdown" "null") (note "exit" "{}")))
+         (t0 (sys-time-ns))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (dt (- (sys-time-ns) t0)))
+    (if (and (= (nth 0 res) 0) (= (count-sub (answer (bodies (nth 1 res)) 2) needle 0 0) want)) dt -1)))
+
+;; Best of k runs of r169-ns (-1 when any run fails).
+(def- r169-best ((bin str) (doc str) (rq (list str)) (want i64) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (= k 0)
+    best
+    (let ((dt (r169-ns bin doc (nth 0 rq) (nth 1 rq) (nth 2 rq) want)))
+      (if (< dt 0) -1 (r169-best bin doc rq want (- k 1) (if (or (< best 0) (< dt best)) dt best))))))
+
+;; The 4n/n time ratio of a document family (n + 1 answer items) is linear: under 8 (the quadratic paths gave 11 to
+;; 16), or a 4n run under 0.3 s, so scheduling noise on tiny runs cannot fail it.
+(def- r169-linear ((bin str) (label str) (n i64) (mk (fn (i64) str)) (rq (list str))) -> bool (!io !exec)
+  (let* ((t1 (r169-best bin (funcall mk n) rq (+ n 1) 3 -1))
+         (t4 (r169-best bin (funcall mk (* 4 n)) rq (+ (* 4 n) 1) 3 -1)))
+    (check (cat "R169 linear: " label) (and (> t1 0) (> t4 0) (or (< t4 300000000) (< t4 (* 8 t1))))
+           (cat "n=" (str n) " t(n)=" (str t1) "ns t(4n)=" (str t4) "ns"))))
+
+;; references request at line 0, character ch, with the locations' "uri" as the counted needle.
+(def- r169-refs ((ch i64)) -> (list str)
+  (list "textDocument/references" (cat "{\"textDocument\":{\"uri\":\"file:///tmp/r169/big.aln\"},\"position\":{\"line\":0,\"character\":" (str ch)
+                                       "},\"context\":{\"includeDeclaration\":true}}")
+        "\"uri\""))
+
+;; References to g from n top-level forms and to x from one line of n uses, and the outline of n + 1 definitions on
+;; one line; then the review shapes, each quadratic before: the outline of n imports on one line (they missed the
+;; position walk), references through a let* of n bindings, a match of n clauses and a definition of n parameters
+;; (each rescanned per token), and n bare "/x" tokens (each resolved from the top level).
+(def- refs-linear-session ((bin str)) -> bool (!io !exec)
+  (let ((syms (list "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///tmp/r169/big.aln\"}}" "\"selectionRange\"")))
+    (and (r169-linear bin "references, many top-level forms" 8000 (lambda ((n i64)) -> str (cat "(def g () 1)\n" (rep-loop n "(def f () (g))\n" "")))
+                      (r169-refs 5))
+         (r169-linear bin "references, one long line" 6000 (lambda ((n i64)) -> str (cat "(def f (x) (list " (rep-loop n "x " "") "))\n")) (r169-refs 8))
+         (r169-linear bin "documentSymbol, one long line" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)" (rep-loop n "(def f () 1)" ""))) syms)
+         (r169-linear bin "documentSymbol, imports on one long line" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)" (rep-loop n "(import m)" ""))) syms)
+         (r169-linear bin "references, wide let*" 4000 (lambda ((n i64)) -> str (cat "(def f (x) (let* (" (rep-loop n "(v x)" "") ") 0))")) (r169-refs 8))
+         (r169-linear bin "references, wide match" 8000 (lambda ((n i64)) -> str (cat "(def f (x) (match y " (rep-loop n "((A) x)" "") "))")) (r169-refs 8))
+         (r169-linear bin "references, wide parameter list" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)(def f (" (rep-loop n "p " "") ") (list " (rep-loop n "g " "") "))"))
+                      (r169-refs 5))
+         (r169-linear bin "references, bare /x tokens" 8000 (lambda ((n i64)) -> str (cat "(def x () 1)" (rep-loop n "(def f () (x /x))" ""))) (r169-refs 5)))))
+
+;; Interactive session: a body without a trailing newline must be answered before any further input arrives.
+(def- interactive ((bin str)) -> bool (!io !exec !try)
+  (let* ((h (proc-spawn (list "/usr/bin/timeout" "-k" "2" "60" bin "--stdio")))
+         (_w (proc-write h (req 1 "initialize" "{\"capabilities\":{}}")))
+         (line (proc-read-line h))
+         (ok1 (and (stringp line) (has-text line "Content-Length: ")))
+         (_x (proc-write h (cat (req 2 "shutdown" "null") (note "exit" "{}"))))
+         (rc (proc-wait h)))
+    (and (check "answer without a trailing newline (no deadlock)" ok1 (format-sexp line))
+         (check "interactive exit status" (= rc 0) (cat "rc=" (str rc))))))
+
+;; Runs alien-run on the server script with args under timeout(1), returning (rc stdout stderr).
+(def- run-script ((repo str) (args (list str))) -> (list any) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "300" (cat repo "/build/alien-run") (cat repo "/tools/scripts/alien-lsp.aln")) args) ""))
+
+;; --oneshot-index, --replay, --self-test and usage errors through alien-run.
+(def- cli-modes ((repo str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((mini (run-script repo (list "--oneshot-index" (cat repo "/bench/mini_alien.aln"))))
+         (resj (run-script repo (list "--oneshot-index" (cat repo "/lib/result.aln"))))
+         (rfile (cat tmp "/replay.txt"))
+         (_w (write-file rfile (cat (req 1 "initialize" "{}") (req 2 "shutdown" "null") (note "exit" "{}"))))
+         (rep (run-script repo (list "--replay" rfile)))
+         (st (run-script repo (list "--self-test")))
+         (bad (run-script repo (list "--bogus"))))
+    (and
+      (check "oneshot mini_alien" (and (= (nth 0 mini) 0) (has-text (nth 1 mini) "\"readerAgrees\":true")
+                                       (has-text (nth 1 mini) "\"name\":\"bm-list-len-loop\"") (has-text (nth 1 mini) "\"diagnostics\":[]"))
+             (cut (cat (nth 1 mini) (nth 2 mini))))
+      (check "oneshot result" (and (= (nth 0 resj) 0) (has-text (nth 1 resj) "\"module\":\"result\"") (has-text (nth 1 resj) "\"name\":\"option-map\""))
+             (cut (cat (nth 1 resj) (nth 2 resj))))
+      (check "replay" (and (= (nth 0 rep) 0) (has-text (nth 1 rep) "\"id\":2,\"result\":null")) (cut (cat (nth 1 rep) (nth 2 rep))))
+      (check "self-test" (and (= (nth 0 st) 0) (has-text (nth 1 st) " 0 failed")) (cut (cat (nth 1 st) (nth 2 st))))
+      (check "usage error exits 2" (= (nth 0 bad) 2) (str (nth 0 bad))))))
+
+;; Missing optional host tools, as the names a [SKIP] line reports.
+(def- missing-tools () -> (list str) !fs-ro
+  (append (if (sh/file-p "/usr/bin/timeout") nil (list "/usr/bin/timeout"))
+          (if (or (sh/file-p "/usr/bin/head") (sh/file-p "/bin/head")) nil (list "head"))))
+
+;; Suite entry: run from the repository root. build/alien-fmt is a required native tool (built by make tools), so its
+;; absence fails; a missing optional host tool declares a whole-suite skip (tk/skip-suite!) and returns no pass marker,
+;; and a failed session exits nonzero.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((repo (let ((d (sh/cwd))) (if (stringp d) d ".")))
+         (skips (missing-tools)))
+    (cond
+      ((not (sh/file-p (cat repo "/build/alien-fmt")))
+       (error "exp_lsp_e2e: build/alien-fmt not found (a required native tool: run from the repository root after make tools)"))
+      ((not (null skips))
+       (tk/skip-suite! "exp_lsp_e2e" (cat (string-join skips ", ") " not found"))
+       "SKIPPED")
+      (t
+       (let* ((bo (sys-exec (list (cat repo "/build/alien-run") "--build-only" (cat repo "/tools/scripts/alien-lsp.aln")) ""))
+              (bin (chomp (nth 1 bo)))
+              (tmp (sh/mktemp-dir "exp_lsp_e2e")))
+         (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
+         (check "temporary directory" (stringp tmp) "mktemp failed")
+         (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
+                        (med2-session bin repo tmp) (refs-linear-session bin) (cli-modes repo tmp))))
+           (sh/rm-rf tmp)
+           (if ok "ALL_TESTS_PASSED" (error "exp_lsp_e2e: FAILED (see the failed checks above)"))))))))

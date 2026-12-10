@@ -1,0 +1,267 @@
+;;; bench/ml/bench_cr11_optim_guard.aln -- CR11-W3 A100 benchmark: device-side NaN/Inf optimizer guard vs a host .item() check.
+;;;
+;;; One CUDA daemon (ALIEN_ML_PLAN_CGRAPH=1: every plan replays one auto-captured CUDA Graph) trains a linear layer
+;;; W [K, N] with AdamW and a [K, N] embedding-style table with rowwise Adagrad from dW = X^T dY (GEMM + bf16 copy),
+;;; feeding a NaN batch every 10th step. Each mode runs ALIEN_BENCH_STEPS steps (default 100) from the same initial
+;;; state, timed from the first enqueue until the last step completed on the GPU:
+;;;   guarded_async  ONE plan (GEMM, CAST, GRAD_FINITE_INIT / _CHECK, ADAMW_STEP_GUARDED, ROWWISE_ADAGRAD_GUARDED,
+;;;                  GRAD_GUARD_STEP_ADVANCE) per step via PLAN_RUN ASYNC, verdict of step t-1 read on step t with
+;;;                  GRAD_FINITE_POLL_ASYNC / _READ (no host join inside the loop)
+;;;   guarded_sync   the same plan with a joining PLAN_RUN per step (the replay's own sync, no readback)
+;;;   host_item      backward plan (GEMM, CAST, INIT, CHECKs), then a blocking flag readback (.item()) and, when
+;;;                  finite, the optimizer plan: the host-synchronizing pattern the guard removes
+;;; Fail-closed: every mode must apply the same steps (device step state t == applied verdicts) and end with finite,
+;;; close W / E (not bit-identical: the plan GEMM's cuBLAS algorithm may differ in the last bits between the modes'
+;;; plans, which AdamW's normalized update amplifies; the bit-exact guard parity lives in m13_cr11_optim_guard_test).
+;;; Reports median per-step wall time, host joins per step (INFO cuda_syncs on the step itself: a replay join or a
+;;; flag readback) and verdict waits per step (guarded_async only blocks on a ticket 12 steps old once 12 are in flight,
+;;; the bounded-queue backpressure of a GPU-bound loop) over ALIEN_BENCH_ROUNDS ABC rounds (default 3).
+;;;
+;;; Run from the repo root on a CUDA host inside your exclusive GPU allocation:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr11_optim_guard.aln --bin /tmp/b && /tmp/b --call main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon, else rt-build-daemon), ALIEN_BENCH_STEPS, ALIEN_BENCH_ROUNDS,
+;;;      ALIEN_BENCH_K / ALIEN_BENCH_N / ALIEN_BENCH_B (layer shape, default 1024 / 1024 / 256), ALIEN_BENCH_OUT
+;;;      (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import ml.optim_guard :as og)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr11_optim_guard: " label))))
+
+;; Unwraps (ok . v) or raises with the daemon error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr11_optim_guard " label ": " (format-sexp r)))))
+
+;; Positive integer environment setting or the default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt))))) (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; The session's RPC function for the transport-injected ml.optim_guard helpers.
+(defmacro rpc-of (sess)
+  `(lambda ((c str)) (rt/rt-rpc ,sess c)))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; Integer INFO field.
+(def- info-int ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get-or (ok "INFO" (rt/rt-info sess)) k "")))) (if (null v) -1 v)))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Layer shape (K, N, B) and the batches: finite X, NaN X, dY.
+(struct Setup (k i64) (n i64) (b i64) (xs (list i64)))
+
+;; Resident state of one run: W, m, v, E, S, flag, step state.
+(struct Model (w i64) (m i64) (v i64) (e i64) (s i64) (flag i64) (state i64))
+
+;; Uploads a fresh model (identical initial values every time).
+(def- model! ((sess rt/RtSession) (su Setup)) -> Model (!io !fs !net !try)
+  (let ((kn (fx* (setup-k su) (setup-n su))))
+    (make-model (ok "W" (rt/rt-upload-f32 sess (rnd 1 kn 0.5))) (ok "m" (rt/rt-upload-f32 sess (f32-vec-make kn 0.0)))
+                (ok "v" (rt/rt-upload-f32 sess (f32-vec-make kn 0.0))) (ok "E" (rt/rt-upload-f32 sess (rnd 2 kn 0.5)))
+                (ok "S" (rt/rt-upload-f32 sess (f32-vec-make (setup-k su) 0.0)))
+                (ok "flag" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0))))
+                (ok "state" (rt/rt-upload-f64 sess (f64-vec-from-list (og/og-state-init)))))))
+
+;; Model handles.
+(def- model-hs ((md Model)) -> (list i64)
+  (list (model-w md) (model-m md) (model-v md) (model-e md) (model-s md) (model-flag md) (model-state md)))
+
+;; AdamW and Adagrad hyperparameters.
+(def- acfg () -> og/AdamCfg
+  (og/make-adamcfg 0.001 0.9 0.999 1.0e-8 0.01))
+
+;; Rowwise Adagrad hyperparameters.
+(def- gcfg () -> og/AdagradCfg
+  (og/make-adagradcfg 0.05 0.0 1.0e-8))
+
+;; The backward lines: dW = X^T dY (GEMM M=K N=N K=B, ta) and its bf16 copy for the table.
+(def- bwd-lines ((su Setup) (x str) (dy str)) -> (list str)
+  (list (cat "GEMM " x " " dy " " (str (setup-k su)) " " (str (setup-n su)) " " (str (setup-b su)) " 1 0") "CAST bf16 r:0"))
+
+;; Optimizer tensors of a model given the two grad refs.
+(def- adam-p ((md Model) (g str)) -> og/AdamParam
+  (og/make-adamparam (og/ref-h (model-w md)) g (og/ref-h (model-m md)) (og/ref-h (model-v md))))
+
+;; Adagrad table of a model given its grad ref.
+(def- ada-p ((md Model) (su Setup) (g str)) -> og/AdagradParam
+  (og/make-adagradparam (og/ref-h (model-e md)) g (og/ref-h (model-s md)) (setup-k su) (setup-n su)))
+
+;; The single guarded plan of a model.
+(def- guarded-plan! ((sess rt/RtSession) (su Setup) (md Model)) -> i64 (!io !fs !net !try)
+  (let ((gs (og/guarded-step-lines (bwd-lines su "p:0" "p:1") (og/ref-h (model-flag md)) (og/ref-h (model-state md)) ""
+                                   (acfg) (list (adam-p md "r:0")) (gcfg) (list (ada-p md su "r:1")) nil)))
+    (ok "PLAN_CREATE guarded" (rt/rt-plan-create sess 2 (og/guardstep-out-regs gs) (og/guardstep-lines gs)))))
+
+;; The host .item() pair: backward + checks (outputs dW, dW bf16) and the optimizer plan over those grads.
+(def- item-plans! ((sess rt/RtSession) (su Setup) (md Model)) -> (pair i64 i64) (!io !fs !net !try)
+  (let* ((f (og/ref-h (model-flag md)))
+         (bwd (append (bwd-lines su "p:0" "p:1") (list (og/init-line f) (og/check-line "r:0" f) (og/check-line "r:1" f))))
+         (opt (list (og/adamw-line (adam-p md "p:0") f (acfg) (og/ref-h (model-state md)) "")
+                    (og/adagrad-line (ada-p md su "p:1") f (gcfg) "") (og/advance-line f (og/ref-h (model-state md)) (acfg)))))
+    (cons (ok "PLAN_CREATE bwd" (rt/rt-plan-create sess 2 '(0 1) bwd)) (ok "PLAN_CREATE opt" (rt/rt-plan-create sess 2 '(2) opt)))))
+
+;; Inputs of step i: the NaN batch every 10th step.
+(def- step-ins ((su Setup) (i i64)) -> (list i64)
+  (let ((xs (setup-xs su))) (list (if (fx= (fxmod i 10) 9) (at xs 1) (at xs 0)) (at xs 2))))
+
+;; Guarded loop of n steps from step i.
+(def- run-guarded! ((sess rt/RtSession) (su Setup) (lp og/GuardLoop) (i i64) (n i64)) -> og/GuardLoop (!io !net !try)
+  (if (fx>= i n) lp (run-guarded! sess su (og/og-loop-step! (rpc-of sess) lp (step-ins su i)) (fx+ i 1) n)))
+
+;; Host .item() loop: backward, blocking flag readback, optimizer when finite; returns (applied . last outputs).
+(def- run-item! ((sess rt/RtSession) (su Setup) (md Model) (pp (pair i64 i64)) (i i64) (n i64) (applied i64) (outs (list i64)))
+  -> (pair i64 (list i64)) (!io !fs-ro !net !try)
+  (if (fx>= i n)
+    (cons applied outs)
+    (let* ((g (ok "bwd" (og/og-plan-run! (rpc-of sess) (car pp) (step-ins su i) outs nil)))
+           (fin (fx= 0 (int (at (ok "item" (rt/rt-download-i32 sess (model-flag md))) 0))))
+           (o (if fin (ok "opt" (og/og-plan-run! (rpc-of sess) (cdr pp) g nil nil)) nil)))
+      (run-item! sess su md pp (fx+ i 1) n (if fin (fx+ applied 1) applied) (append g o)))))
+
+;; One timed mode run from a fresh model: (ns per step, host joins per step x 100 (cuda_syncs minus verdict waits, the
+;; closing SYNC excluded), applied steps, W, E, step state t, verdict waits per step x 100).
+(def- run-mode! ((sess rt/RtSession) (su Setup) (mode sym) (steps i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((md (model! sess su)) (gp (if (eq mode 'host_item) 0 (guarded-plan! sess su md)))
+         (pp (if (eq mode 'host_item) (item-plans! sess su md) (cons 0 0)))
+         (warm (warm! sess su md mode gp pp)) (_r (ok "reset" (rt/rt-sync sess)))
+         (s0 (info-int sess "cuda_syncs")) (w0 (waits sess)) (t0 (sys-time-ns))
+         (res (if (eq mode 'host_item)
+                (let ((r (run-item! sess su md pp 0 steps 0 nil))) (cons (car r) (cdr r)))
+                (let ((lp (og/og-loop-drain! (rpc-of sess) (run-guarded! sess su (og/og-loop-new gp (model-flag md) 0 (og/scaler-default) (eq mode 'guarded_async)) 0 steps))))
+                  (cons (og/guardloop-applied lp) (og/guardloop-outs lp)))))
+         (_j (ok "join" (rt/rt-sync sess))) (t1 (sys-time-ns)) (s1 (info-int sess "cuda_syncs")) (w1 (waits sess))
+         (wv (ok "W" (rt/rt-download-f32 sess (model-w md)))) (ev (ok "E" (rt/rt-download-f32 sess (model-e md))))
+         (tv (at (ok "state" (rt/rt-download-f64 sess (model-state md))) 0)))
+    (free-all! sess (append (cdr res) (append warm (model-hs md))))
+    (if (eq mode 'host_item) (let ((_a (rt/rt-plan-free sess (car pp)))) (rt/rt-plan-free sess (cdr pp))) (rt/rt-plan-free sess gp))
+    (list (fx/ (fx- t1 t0) steps) (fx/ (fx* 100 (fx- (fx- (fx- s1 s0) 1) (fx- w1 w0))) steps) (car res) wv ev tv
+          (fx/ (fx* 100 (fx- w1 w0)) steps))))
+
+;; GRAD_FINITE_INFO poll_waits: blocking verdict waits (queue backpressure on a step 12 behind, or the final drain).
+(def- waits ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get-or (ok "GRAD_FINITE_INFO" (og/og-info! (rpc-of sess))) "poll_waits" "")))) (if (null v) 0 v)))
+
+;; Untimed warm-up on the NaN batch: captures every plan of the mode while the guard leaves the model
+;; untouched (the step is skipped on the device); returns the warm-up output handles to free.
+(def- warm! ((sess rt/RtSession) (su Setup) (md Model) (mode sym) (gp i64) (pp (pair i64 i64))) -> (list i64) (!io !fs-ro !net !try)
+  (if (eq mode 'host_item)
+    (let* ((g (ok "warm bwd" (og/og-plan-run! (rpc-of sess) (car pp) (step-ins su 9) nil nil)))
+           (o (ok "warm opt" (og/og-plan-run! (rpc-of sess) (cdr pp) g nil nil))))
+      (check "warm-up step skipped" (fx= 1 (int (at (ok "flag" (rt/rt-download-i32 sess (model-flag md))) 0))))
+      (append g o))
+    (ok "warm" (og/og-plan-run! (rpc-of sess) gp (step-ins su 9) nil nil))))
+
+;; Median of a list of integers.
+(def- median ((xs (list i64))) -> i64
+  (at (sort-i64 xs) (fx/ (length xs) 2)))
+
+;; Insertion sort.
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
+
+;; Inserts x into a sorted list.
+(def- insert-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert-i64 x (cdr xs)))))
+
+;; Largest |a[i] - b[i]| (1e30 on NaN or a length mismatch).
+(def- max-diff ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
+  (cond ((not (fx= (len a) (len b))) 1.0e30)
+        ((fx>= i (len a)) m)
+        (t (let* ((d (f64- (f64 (at a i)) (f64 (at b i)))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+             (max-diff a b (fx+ i 1) (if (f64= ad ad) (f64-max ad m) 1.0e30))))))
+
+;; max(a, b).
+(def- f64-max ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))
+
+;; ABC rounds: per mode, the list of (ns/step, syncs x100/step); the first round's results are cross-checked.
+(def- rounds! ((sess rt/RtSession) (su Setup) (steps i64) (r i64) (acc (list (list any)))) -> (list (list any)) (!io !fs !fs-ro !net !try)
+  (if (fx<= r 0)
+    acc
+    (let* ((a (run-mode! sess su 'guarded_async steps)) (b (run-mode! sess su 'guarded_sync steps)) (c (run-mode! sess su 'host_item steps)))
+      (check (cat "applied steps equal: " (str (at a 2)) " " (str (at b 2)) " " (str (at c 2)))
+             (and (fx= (at a 2) (at b 2)) (fx= (at a 2) (at c 2)) (fx< (at a 2) steps)))
+      (check (cat "step state t == applied steps in every mode: " (str (at a 5)) " " (str (at b 5)) " " (str (at c 5)))
+             (and (f64= (at a 5) (f64 (at a 2))) (f64= (at b 5) (f64 (at b 2))) (f64= (at c 5) (f64 (at c 2)))))
+      (check (cat "final W / E finite and close across modes (max abs diff W " (str (max-diff (at a 3) (at c 3) 0 0.0))
+                  ", E " (str (max-diff (at a 4) (at c 4) 0 0.0)) ")")
+             (and (f64< (max-diff (at a 3) (at c 3) 0 0.0) 0.05) (f64< (max-diff (at a 4) (at c 4) 0 0.0) 0.5)
+                  (f64< (max-diff (at a 3) (at b 3) 0 0.0) 0.05)))
+      (rounds! sess su steps (fx- r 1) (cons (list a b c) acc)))))
+
+;; Column of a mode (0 async, 1 sync, 2 item) and metric (0 ns, 1 syncs) over rounds.
+(def- col ((rs (list (list any))) (mode i64) (metric i64)) -> (list i64)
+  (if (null rs) nil (cons (at (at (car rs) mode) metric) (col (cdr rs) mode metric))))
+
+;; Fixed-point x100 value as "a.bc".
+(def- x100 ((v i64)) -> str
+  (cat (str (fx/ v 100)) "." (if (fx< (fxmod v 100) 10) "0" "") (str (fxmod v 100))))
+
+;; One result line and JSON object.
+(def- report ((name str) (pad str) (ns i64) (joins100 i64) (waits100 i64) (base-ns i64)) -> str !io
+  (print (cat "  " name pad (str (fx/ ns 1000)) " us/step  host joins/step " (x100 joins100) "  verdict waits/step "
+              (x100 waits100) "  speedup vs host_item " (str (f64/ (f64 base-ns) (f64 (if (fx> ns 0) ns 1)))) "x"))
+  (cat "{\"mode\":\"" name "\",\"ns_per_step\":" (str ns) ",\"host_joins_per_step_x100\":" (str joins100)
+       ",\"verdict_waits_per_step_x100\":" (str waits100) "}"))
+
+;; Writes a launcher exporting the CUDA Graph env before execing the daemon.
+(def- launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cgraph")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Benchmark entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr11-bench"))
+         (bin0 (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (bin (if (equal bin0 "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin0))
+         (sr (rt/rt-start (launcher! dir bin) "cuda")))
+    (if (not (eq (car sr) 'ok))
+      (let ((_s (print (cat "[SKIP] bench_cr11_optim_guard: no CUDA daemon: " (format-sexp sr))))) (sh/rm-rf dir) 0)
+      (let* ((sess (cdr sr)) (k (env-int "ALIEN_BENCH_K" 1024)) (n (env-int "ALIEN_BENCH_N" 1024)) (b (env-int "ALIEN_BENCH_B" 256))
+             (steps (env-int "ALIEN_BENCH_STEPS" 100)) (nr (env-int "ALIEN_BENCH_ROUNDS" 3))
+             (x (rnd 3 (fx* b k) 1.0))
+             (su (make-setup k n b (list (ok "X" (rt/rt-upload-f32 sess x)) (ok "Xnan" (rt/rt-upload-f32 sess (put x 5 (f64/ 0.0 0.0))))
+                                         (ok "dY" (rt/rt-upload-f32 sess (rnd 4 (fx* b n) 0.1))))))
+             (_h (print (cat "bench_cr11_optim_guard: K=" (str k) " N=" (str n) " B=" (str b) " steps=" (str steps) " rounds=" (str nr)
+                             " (NaN batch every 10th step; AdamW " (str (fx* k n)) " params + Adagrad [" (str k) ", " (str n) "])")))
+             (rs (rounds! sess su steps nr nil))
+             (base (median (col rs 2 0)))
+             (js (list (report "guarded_async" "  " (median (col rs 0 0)) (median (col rs 0 1)) (median (col rs 0 6)) base)
+                       (report "guarded_sync" "   " (median (col rs 1 0)) (median (col rs 1 1)) (median (col rs 1 6)) base)
+                       (report "host_item" "      " base (median (col rs 2 1)) (median (col rs 2 6)) base)))
+             (out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+        (free-all! sess (setup-xs su))
+        (rt/rt-stop sess)
+        (if (equal out "") nil
+          (check "write JSON" (sh/write-atomic out (cat "{\"bench\":\"cr11_optim_guard\",\"k\":" (str k) ",\"n\":" (str n) ",\"b\":" (str b)
+                                                        ",\"steps\":" (str steps) ",\"results\":[" (string-join js ",") "]}\n") 420)))
+        (sh/rm-rf dir)
+        (print "BENCH_CR11_OPTIM_GUARD_DONE")
+        0))))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

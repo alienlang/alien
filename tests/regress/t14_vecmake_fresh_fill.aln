@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; A vec-make fill built by a direct builtin fresh constructor (`vec-make`, `vec`, `make-map`, `(apply vec xs)`) is a
+;; plain shared value, so it is accepted even in a function that also holds a `!T` (the uniqueness checker runs
+;; there); a `nil` placeholder fill and a literal count of 0 leave the element type open.
+
+;; A 2-D grid and other fresh fills next to an in-place update of a unique vector.
+(def- grid () -> list
+  (let (((a (!vec i64)) (vec 1)))
+    (list (put a 0 2) (vec-make 2 (vec-make 3 0)) (vec-len (vec-make 2 (vec)))
+          (map-len (vec-ref (vec-make 2 (make-map)) 1)) (vec-make 2 (apply vec (list 4 5))))))
+
+;; A nil placeholder fill takes later stores of any type.
+(def- holes () -> list
+  (let ((v (vec-make 3 nil)))
+    (list (put v 0 5) (put (put v 1 "s") 2 'q))))
+
+;; An empty vec-make fits any element type.
+(def- none () -> (vec str) (vec-make 0 0))
+
+(def main () (list (grid) (holes) (none)))

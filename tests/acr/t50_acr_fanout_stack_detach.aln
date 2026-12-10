@@ -1,0 +1,473 @@
+;;; tests/acr/t50_acr_fanout_stack_detach.aln -- Recv-park stack + heap detach, relocation and re-attach
+;;; Above ALIEN_ACR_TC_CACHE a clean slab actor parked in recv moves its live nursery (one minor GC), sparse TC
+;;; snapshot and live stack bytes into a compact block and recycles its whole slab slot; on wake it runs on another
+;;; slot with the frame-pointer chain, the root restore record and the saved hp/hl rebased. The parent re-executes
+;;; itself under ALIEN_ACR_TC_CACHE=2 (every recv park detaches) and checks:
+;;;   - multi-level recursion with live heap locals and closures across repeated recv parks, while a pinned actor
+;;;     (recv inside xa-try, never detached) holds the slot just freed, so the receiver wakes on a different stack;
+;;;   - allocation-heavy work and repeated minor GCs after every re-attach (frame roots stay intact);
+;;;   - nested xa-try catches after re-attach, then an uncaught crash (the rebased root record) seen as (down p error);
+;;;   - exit-actor 'kill of a stack-detached actor, seen as (down p error);
+;;;   - a deep-stack actor (> 1536 B of live stack) that keeps its slot and still round-trips correctly;
+;;;   - ALIEN_ACR_SIM_SEED determinism and ALIEN_ACR_SIM_TC_OOM=1 (re-attach OOM kills detached receivers cleanly);
+;;;   - bounded peak RSS for 20,000 simultaneously parked actors (well under one 4 KiB page per actor);
+;;;   - FIFO order, selective receive and kill across the receiver's private mailbox batch (act+232).
+;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t50_acr_fanout_stack_detach.aln --bin <out>
+
+(import acr_supervisor :as sup)
+
+;; Abort with a test-specific diagnostic unless cond-ok is truthy.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok t (error (cat "t50 FAIL: " label))))
+
+;; Receive the next list message whose head is tag and return it whole, or nil after 30 s.
+(def- recv-tag ((tag sym)) !actors
+  (recv-match
+    ((cons x rest) :when (eq x tag) (cons x rest))
+    ((:after 30000) nil)))
+
+;; Wait for the (down p reason) notice of p and return reason ('timeout after 30 s).
+(def- down-reason ((p pid)) !actors
+  (recv-match
+    ((list 'down who reason) :when (equal who p) reason)
+    ((:after 30000) 'timeout)))
+
+;; Recurse n levels keeping a heap list and a closure live in every frame, park in recv at the bottom, then verify
+;; every level on the way out. Returns the received value plus the sum of the levels.
+(def- nest ((n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    (let ((m (recv)))
+      (if (numberp m) m 0))
+    (let* ((loc (list n (fx* n n)))
+           (f (lambda (x) (fx+ x n)))
+           (r (nest (fx- n 1))))
+      (assert-ok (cat "nest level " (str n)) (and (equal loc (list n (fx* n n))) (fx= (funcall f 1) (fx+ n 1))))
+      (fx+ r n))))
+
+;; Build a k-element list and sum it, forcing several minor GCs in a 16 KiB actor nursery.
+(def- churn-heap ((k i64)) -> i64
+  (sum-doubled (build-list k nil) 0))
+
+;; Build the list (0 1 ... k-1).
+(def- build-list ((k i64) acc) -> (list i64)
+  (if (fx<= k 0) acc (build-list (fx- k 1) (cons (fx- k 1) acc))))
+
+;; Sum of twice every element of xs (allocating one cons per element to keep the GC busy).
+(def- sum-doubled (xs (acc i64)) -> i64
+  (if (null xs) acc (sum-doubled (cdr (cons 0 (cdr xs))) (fx+ acc (fx* 2 (car xs))))))
+
+;; Throw from n frames deep so xa-try must unwind through re-attached frames.
+(def- throw-deep ((n i64)) -> i64
+  (if (fx<= n 0) (error "t50-deep-throw") (fx+ 1 (throw-deep (fx- n 1)))))
+
+;; Receiver: rounds of (nest depth) parks, each followed by heap churn and a caught deep throw, then reports.
+;; A 'crash message afterwards raises an uncaught error.
+(def- relocator ((parent pid) (depth i64) (rounds i64) (acc i64)) (!actors !try)
+  (if (fx<= rounds 0)
+    (progn
+      (send parent (list 'reloc-done depth acc))
+      (if (eq (recv) 'crash) (error "t50-intentional-crash") 'done))
+    (progn
+      (send parent (list 'reloc-parked depth))
+      (let* ((v (nest depth))
+             (h (churn-heap 3000))
+             (caught (xa-try (lambda () (throw-deep 6))))
+             (inner (xa-try (lambda () (at (xa-try (lambda () (throw-deep 3))) 0)))))
+        (assert-ok "heap churn after re-attach" (fx= h (fx* 3000 2999)))
+        (assert-ok "deep throw caught" (eq (at caught 0) 'err))
+        (assert-ok "nested catch" (and (eq (at inner 0) 'ok) (eq (at inner 1) 'err)))
+        (relocator parent depth (fx- rounds 1) (fx+ acc v))))))
+
+;; Stay attached in recv inside xa-try (never detached), keeping whichever slot it was given.
+(def- pin ((parent pid)) (!actors !try)
+  (xa-try (lambda () (send parent (list 'pin-ready)) (recv))))
+
+;; Wait for one park report per relocator in ps, then park a fresh pin on the slot the last one just freed.
+(def- park-round ((me pid) (n i64) (pins (list pid))) -> (list pid) (!actors !try)
+  (if (fx<= n 0)
+    (let ((p (spawn pin (list me))))
+      (assert-ok "pin ready" (not (null (recv-tag 'pin-ready))))
+      (cons p pins))
+    (progn
+      (assert-ok "relocator parked" (not (null (recv-tag 'reloc-parked))))
+      (park-round me (fx- n 1) pins))))
+
+;; Send v to every pid in ps.
+(def- send-all ((ps (list pid)) v) !actors
+  (if (null ps) t (progn (send (car ps) v) (send-all (cdr ps) v))))
+
+;; Monitor every pid in ps.
+(def- monitor-all ((ps (list pid))) !actors
+  (if (null ps) t (progn (monitor (car ps)) (monitor-all (cdr ps)))))
+
+;; Require (down p reason) for every pid in ps.
+(def- expect-downs ((ps (list pid)) reason) !actors
+  (if (null ps)
+    t
+    (progn
+      (assert-ok (cat "down reason " (format-sexp reason)) (eq (down-reason (car ps)) reason))
+      (expect-downs (cdr ps) reason))))
+
+;; Spawn one relocator per depth, returning their pids in depth order.
+(def- spawn-relocators ((me pid) depths (rounds i64) acc) -> (list pid) (!actors !try)
+  (if (null depths)
+    (reverse acc)
+    (spawn-relocators me (cdr depths) rounds (cons (spawn relocator (list me (car depths) rounds 0)) acc))))
+
+;; Round i of rounds: wait for every relocator to park, pin the slot just freed, then wake all with 7 * i.
+(def- drive-rounds ((me pid) (ps (list pid)) (i i64) (rounds i64) pins) -> (list pid) (!actors !try)
+  (if (fx> i rounds)
+    pins
+    (let ((np (park-round me (length ps) pins)))
+      (send-all ps (fx* 7 i))
+      (drive-rounds me ps (fx+ i 1) rounds np))))
+
+;; Collect n (depth acc) completion reports.
+(def- collect-done ((n i64) acc) !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-tag 'reloc-done)))
+      (assert-ok "relocator done" (not (null r)))
+      (collect-done (fx- n 1) (cons (cdr r) acc)))))
+
+;; Each relocator of depth d must report 7 * (1 + ... + rounds) plus rounds * d * (d + 1) / 2.
+(def- check-done (done (rounds i64) (n i64)) !actors
+  (assert-ok "every relocator reported" (fx= (length done) n))
+  (if (null done)
+    t
+    (let* ((d (nth 0 (car done)))
+           (want (fx+ (fx* 7 (/ (fx* rounds (fx+ rounds 1)) 2)) (fx* rounds (/ (fx* d (fx+ d 1)) 2)))))
+      (assert-ok (cat "relocator result depth " (str d) " got " (str (nth 1 (car done))) " want " (str want))
+        (fx= (nth 1 (car done)) want))
+      (check-done (cdr done) rounds (fx- n 1)))))
+
+;; Zero-arg actor allocating >8 KiB directly in old-gen (leaving nursery empty and remset-count=1) before parking;
+;; waking on a fresh slot and triggering minor GCs must never dereference a stale or zeroed remset buffer.
+(def- remset-detach-actor () !actors
+  (let* ((big (i64-vec-make 10000 42))
+         (parent (recv))
+         (h (churn-heap 3000)))
+    (send parent (list 'remset-detach-ok (i64-vec-ref big 0) (i64-vec-ref big 9999) h))))
+
+;; Drive rounds of park/pin/wake over relocators of several depths, then check results, a crash, a kill and remset detach.
+(def- run-relocate () (!io !actors !try)
+  (let* ((me (self))
+         (depths (list 1 3 5 8 40))
+         (rounds 4)
+         (ps (spawn-relocators me depths rounds nil)))
+    (monitor-all ps)
+    (let ((pins (drive-rounds me ps 1 rounds nil)))
+      (check-done (collect-done (length ps) nil) rounds (length ps))
+      ;; Uncaught error in a re-attached actor unwinds through the rebased root record.
+      (send (car ps) 'crash)
+      (assert-ok "crash after re-attach is an error exit" (eq (down-reason (car ps)) 'error))
+      (send-all (cdr ps) 'stop)
+      (expect-downs (cdr ps) 'normal)
+      (send-all pins 'stop)
+      ;; Kill a receiver while its stack is detached.
+      (let ((k (spawn relocator (list me 2 1 0))))
+        (monitor k)
+        (assert-ok "victim parked" (not (null (recv-tag 'reloc-parked))))
+        (spawn pin (list me))
+        (assert-ok "victim pin" (not (null (recv-tag 'pin-ready))))
+        (sup/exit-actor k 'kill)
+        (assert-ok "killed detached receiver" (eq (down-reason k) 'error)))
+      ;; Detach an actor with empty nursery and nonzero in-slot remset (rt_w2s_alloc_old_large), then run minor GCs.
+      (let ((rv (spawn remset-detach-actor nil))
+            (rp1 (spawn pin (list me)))
+            (rp2 (spawn pin (list me))))
+        (assert-ok "remset pin 1" (not (null (recv-tag 'pin-ready))))
+        (assert-ok "remset pin 2" (not (null (recv-tag 'pin-ready))))
+        ;; Let rv park and recycle its slot, then pin recycled slots so rv wakes on a fresh zeroed slot.
+        (let ((_s (spawn (lambda (par) (recv-timeout 40) (send par (list 'remset-tick))) (list me))))
+          (assert-ok "remset tick" (not (null (recv-tag 'remset-tick)))))
+        (let ((rp3 (spawn pin (list me)))
+              (rp4 (spawn pin (list me))))
+          (assert-ok "remset pin 3" (not (null (recv-tag 'pin-ready))))
+          (assert-ok "remset pin 4" (not (null (recv-tag 'pin-ready))))
+          (send rv me)
+          (let ((rr (recv-tag 'remset-detach-ok)))
+            (assert-ok "remset detach ok" (equal rr (list 'remset-detach-ok 42 42 (fx* 3000 2999)))))
+          (send rp1 'stop)
+          (send rp2 'stop)
+          (send rp3 'stop)
+          (send rp4 'stop)))
+      (print "RELOCATE-OK")
+      0)))
+
+;; Fanout child parked at a barrier until 'go, then reporting its id.
+(def- fan-child ((parent pid) (id i64)) !actors
+  (send parent 'ready)
+  (if (eq (recv) 'go) (send parent id) (send parent -1)))
+
+;; Spawn n fanout children, returning their pids.
+(def- fan-spawn ((me pid) (i i64) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx> i n) acc (fan-spawn me (fx+ i 1) n (cons (spawn fan-child (list me i)) acc))))
+
+;; Receive n messages and sum the numeric ones.
+(def- fan-sum ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "fanout message" (pairp m))
+      (fan-sum (fx- n 1) (if (numberp (cdr m)) (fx+ acc (cdr m)) acc)))))
+
+;; Resident set size of this process in KiB, from /proc/self/status VmRSS.
+(def- rss-kb () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmRSS:" 0)))
+    (if (fx< i 0) 0 (parse-digits s (fx+ i 6) 0 nil))))
+
+;; Parse the first decimal number at or after byte i of s (skipping leading blanks).
+(def- parse-digits ((s str) (i i64) (acc i64) seen) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t (parse-digits s (fx+ i 1) acc nil))))))
+
+;; Park 20,000 fanout children at once and require the RSS growth to stay well under 4 KiB per actor.
+(def- run-rss () (!io !fs-ro !actors)
+  (let* ((me (self))
+         (n 20000)
+         (r0 (rss-kb))
+         (ps (fan-spawn me 1 n nil))
+         (_ready (fan-sum n 0))
+         (r1 (rss-kb))
+         (_go (send-all ps 'go))
+         (total (fan-sum n 0))
+         (per (/ (fx* (fx- r1 r0) 1024) n)))
+    (assert-ok "fanout checksum" (fx= total (/ (fx* n (fx+ n 1)) 2)))
+    (assert-ok (cat "parked RSS per actor " (str per) " B") (fx< per 3000))
+    (print (cat "RSS-OK per_actor_bytes=" (str per)))
+    0))
+
+;; Receiver whose re-attach fails under ALIEN_ACR_SIM_TC_OOM=1: it must die as an error without resuming.
+(def- oom-child ((parent pid)) !actors
+  (send parent (list 'oom-parked))
+  (recv)
+  (send parent (list 'oom-resumed)))
+
+;; Spawn n oom-child actors.
+(def- spawn-oom ((me pid) (n i64) acc) -> (list pid) !actors
+  (if (fx<= n 0) acc (spawn-oom me (fx- n 1) (cons (spawn oom-child (list me)) acc))))
+
+;; Receive n messages tagged tag.
+(def- await-tag ((tag sym) (n i64)) !actors
+  (if (fx<= n 0)
+    t
+    (progn
+      (assert-ok (cat "awaiting " (str tag)) (not (null (recv-tag tag))))
+      (await-tag tag (fx- n 1)))))
+
+;; Every detached receiver woken under simulated re-attach OOM ends with (down p error) and never resumes.
+(def- run-oom () (!io !actors !try)
+  (let* ((me (self))
+         (ps (spawn-oom me 8 nil)))
+    (monitor-all ps)
+    (await-tag 'oom-parked (length ps))
+    (spawn pin (list me))
+    (assert-ok "oom pin" (not (null (recv-tag 'pin-ready))))
+    (send-all (cdr ps) 'wake)
+    (sup/exit-actor (car ps) 'kill)
+    (expect-downs ps 'error)
+    (assert-ok "no oom victim resumed"
+      (null (recv-match ((cons 'oom-resumed _r) t) ((:after 200) nil))))
+    (print "OOM-OK")
+    0))
+
+;; Receiver for the private mailbox batch check: waits for 'start (queued behind a backlog it must not see yet), then
+;; drains n messages in order, picks one marked message out of order with recv-match, and reports what it saw.
+(def- batch-child ((parent pid) (n i64)) !actors
+  (recv-match ('start t) ((:after 30000) (error "t50 batch start")))
+  (let* ((picked (recv-match ((list 'mark v) v) ((:after 30000) -1)))
+         (seen (batch-drain n nil)))
+    (send parent (list 'batch-seen picked seen))))
+
+;; Receive n messages, returning them in arrival order.
+(def- batch-drain ((n i64) acc) !actors
+  (if (fx<= n 0) (reverse acc) (batch-drain (fx- n 1) (cons (recv) acc))))
+
+;; The message sent at position i of the backlog: immediates, immediate pairs and heap (wire) messages mixed.
+(def- batch-msg ((i i64))
+  (cond
+    ((fx= (fxand i 7) 3) (cons i (fx+ i 1)))
+    ((fx= (fxand i 15) 9) (list "w" i))
+    (t i)))
+
+;; Send backlog messages i..n-1 to p.
+(def- batch-send ((p pid) (i i64) (n i64)) !actors
+  (if (fx>= i n) t (progn (send p (batch-msg i)) (batch-send p (fx+ i 1) n))))
+
+;; Expected arrival order for backlog positions i..n-1.
+(def- batch-expect ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (batch-expect (fx+ i 1) n (cons (batch-msg i) acc))))
+
+;; Spin through k iterations of pure work (an actor that keeps running with an unread private batch).
+(def- busy ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (busy (fx- k 1) (fxand (fx+ (fx* acc 31) k) 1048575))))
+
+;; Compute long enough for the parent to queue a large backlog, take one message (the rest of its page becomes the
+;; private batch), then compute until killed.
+(def- batch-victim ((parent pid)) !actors
+  (busy 20000000 0)
+  (let ((m (recv)))
+    (send parent (list 'victim-took m))
+    (busy 4000000000 m)))
+
+;; A backlog of mixed messages queued while the receiver waits is delivered in FIFO order across private batches,
+;; selective receive still finds a later message, and an actor killed with an unread private batch exits cleanly.
+(def- run-batch () (!io !actors)
+  (let* ((me (self))
+         (n 3000)
+         (c (spawn batch-child (list me n))))
+    (batch-send c 0 1500)
+    (send c (list 'mark 77))
+    (batch-send c 1500 n)
+    (send c 'start)
+    (let ((r (recv-tag 'batch-seen)))
+      (assert-ok "batch reply" (not (null r)))
+      (assert-ok "selective receive found the marked message" (equal (nth 1 r) 77))
+      (assert-ok "backlog FIFO order" (equal (nth 2 r) (batch-expect 0 n nil)))))
+  (let* ((me (self))
+         (v (spawn batch-victim (list me))))
+    (monitor v)
+    (batch-send v 0 2000)
+    (assert-ok "victim took the first message" (equal (recv-tag 'victim-took) (list 'victim-took 0)))
+    (sup/exit-actor v 'kill)
+    (assert-ok "victim killed with an unread batch" (eq (down-reason v) 'error)))
+  (print "BATCH-OK")
+  0)
+
+;; Run this executable in mode under env (bounded by a 120 s timeout), returning (rc stdout stderr).
+(def- run-mode ((pre (list str)) (exe str) (env (list str)) (mode str)) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env pre (list exe "--" mode)) ""))
+
+;; True when path names an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Return the absolute qemu-aarch64 path (checking QEMU_AARCH64, PATH, and standard dirs), or nil.
+(def- qemu-path () (!fs-ro !exec)
+  (let ((via-sh (if (exec-file-p "/bin/sh")
+                  (let* ((script (cat "q=${QEMU_AARCH64-}; "
+                                      "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
+                                      "case $q in /*) printf '%s' \"$q\";; *) printf './%s' \"$q\";; esac"))
+                         (r (sys-exec (list "/bin/sh" "-c" script) "")))
+                    (if (and (fx= (nth 0 r) 0) (fx> (len (nth 1 r)) 0)) (nth 1 r) nil))
+                  nil)))
+    (cond
+      ((not (null via-sh)) via-sh)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      (t nil))))
+
+;; Prefix needed to re-execute this binary: none natively, qemu-aarch64 for a foreign AArch64 build, or the
+;; symbol 'skip when it cannot be re-executed at all.
+(def- exec-prefix ((exe str)) (!exec !fs-ro)
+  (let ((r (sys-exec (list exe "--" "--probe") "")))
+    (cond
+      ((and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "PROBE-OK" 0) 0)) nil)
+      ((not (null (qemu-path))) (list (qemu-path)))
+      (t 'skip))))
+
+;; Assert a child mode exited 0 and printed marker.
+(def- assert-mode ((label str) r (marker str))
+  (assert-ok (cat label " rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
+    (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) marker 0) 0))))
+
+;; Try sending v to dst, returning t on success and nil on mailbox-full error.
+(def- try-send-ok ((dst pid) v) -> bool (!actors !try)
+  (eq (at (xa-try (lambda () (send dst v))) 0) 'ok))
+
+;; Drain up to n messages using a short timeout, returning them in arrival order.
+(def- drain-short ((n i64) acc) !actors
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((r (recv-timeout 250)))
+      (if (null r) (reverse acc) (drain-short (fx- n 1) (cons (cdr r) acc))))))
+
+;; Reader that pulls two immediates (moving the remaining two into act+232), pauses off-mailbox in sys-exec,
+;; and then drains whatever stayed within ALIEN_ACR_MAX_MBOX.
+(def- max-mbox-reader ((parent pid)) (!actors !exec)
+  (sys-exec (list "/bin/sleep" "0.05") "")
+  (let ((m0 (recv))
+        (m1 (recv)))
+    (send parent (list 'mm-read m0 m1))
+    (sys-exec (list "/bin/sleep" "0.15") "")
+    (send parent (list 'mm-drained (drain-short 16 nil)))))
+
+;; Verify ALIEN_ACR_MAX_MBOX=4 counts unread words held in the private batch (act+232) against the cap.
+(def- run-max-mbox () -> i64 (!io !actors !exec !try)
+  (let* ((me (self))
+         (r (spawn max-mbox-reader (list me)))
+         (s1 (try-send-ok r 10))
+         (s2 (try-send-ok r 20))
+         (s3 (try-send-ok r 30))
+         (s4 (try-send-ok r 40))
+         (s5 (try-send-ok r 50)))
+    (assert-ok "initial 4 fill cap and 5th rejects" (equal (list s1 s2 s3 s4 s5) (list t t t t nil)))
+    (assert-ok "reader took first two" (equal (recv-tag 'mm-read) (list 'mm-read 10 20)))
+    ;; Two unread messages (30 40) sit in act+232: at most two more sends may succeed under MAX_MBOX=4.
+    (let* ((e1 (try-send-ok r 50))
+           (e2 (try-send-ok r 60))
+           (e3 (try-send-ok r 70))
+           (e4 (try-send-ok r 80))
+           (dr (recv-tag 'mm-drained)))
+      (assert-ok (cat "private batch enforces cap got=" (format-sexp (list e1 e2 e3 e4)))
+        (equal (list e1 e2 e3 e4) (list t t nil nil)))
+      (assert-ok (cat "exact FIFO drained got=" (format-sexp dr))
+        (equal dr (list 'mm-drained (list 30 40 50 60))))))
+  (print "MAX-MBOX-OK")
+  0)
+
+;; Dispatch one child-process mode by name, returning 0.
+(def- run-child-mode ((mode str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (cond
+    ((equal mode "--probe") (progn (print "PROBE-OK") 0))
+    ((equal mode "--relocate") (run-relocate))
+    ((equal mode "--rss") (run-rss))
+    ((equal mode "--oom") (run-oom))
+    ((equal mode "--batch") (run-batch))
+    ((equal mode "--max-mbox") (run-max-mbox))
+    (t (error (cat "t50: unknown mode " mode)))))
+
+;; Run every mode under the environments that force detach, determinism and re-attach OOM.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((args (cli-args)))
+    (if (not (null args))
+      (run-child-mode (car args))
+      (let* ((exe (nth 0 (sys-argv)))
+             (pre (exec-prefix exe)))
+        (if (eq pre 'skip)
+          (progn (print "[SKIP] t50: cannot re-execute this binary natively") 0)
+          (progn
+            (assert-mode "relocate W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=2") "--relocate")
+              "RELOCATE-OK")
+            (assert-mode "relocate W=4" (run-mode pre exe (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2") "--relocate")
+              "RELOCATE-OK")
+            (assert-mode "relocate budget 1"
+              (run-mode pre exe (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2" "ALIEN_ACR_BUDGET=1") "--relocate")
+              "RELOCATE-OK")
+            (assert-mode "relocate 64 KiB nursery"
+              (run-mode pre exe (list "ALIEN_ACR_TC_CACHE=2" "ALIEN_ACR_NURSERY_KB=64") "--relocate") "RELOCATE-OK")
+            (assert-mode "relocate guard pages (no detach)"
+              (run-mode pre exe (list "ALIEN_ACR_TC_CACHE=2" "ALIEN_ACR_GUARD_PAGES=1") "--relocate") "RELOCATE-OK")
+            (let ((a (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=2") "--relocate"))
+                  (b (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=2") "--relocate")))
+              (assert-mode "relocate seeded" a "RELOCATE-OK")
+              (assert-ok "seeded runs agree" (equal (nth 1 a) (nth 1 b))))
+            (assert-mode "re-attach OOM"
+              (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1") "--oom")
+              "OOM-OK")
+            (assert-mode "parked RSS" (run-mode pre exe (list "ALIEN_ACR_WORKERS=4") "--rss") "RSS-OK")
+            (assert-mode "private mailbox batch W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--batch") "BATCH-OK")
+            (assert-mode "private mailbox batch W=4 detach"
+              (run-mode pre exe (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2") "--batch") "BATCH-OK")
+            (assert-mode "private mailbox max-mbox=4"
+              (run-mode pre exe (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_MBOX=4") "--max-mbox") "MAX-MBOX-OK")
+            (print "PASS t50_acr_fanout_stack_detach: relocate=W1+W4+budget1+nursery64+guard seeded=ok oom=ok rss=ok batch=ok max-mbox=ok")
+            0))))))

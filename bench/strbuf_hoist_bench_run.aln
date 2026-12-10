@@ -1,0 +1,203 @@
+#!/usr/bin/env alien-run
+;;; bench/strbuf_hoist_bench_run.aln -- strbuf append-loop and strbuf-to-str microbenchmarks, Before against After
+;;; Builds bench/strbuf_hoist_bench.aln with the Alien CLI under test (and, with --against, a second CLI), runs every
+;;; kernel of both builds in interleaved rounds (rotating which arm runs first), checks that the arms of a kernel agree
+;;; on the checksum, and prints per arm the median kernel milliseconds, the --gc-stats ALLOC_BYTES and, when `perf` is
+;;; installed, the median user-mode instruction count of the whole run.
+
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import bench :as bench)
+
+;; One timed sample: kernel nanoseconds, checksum, ALLOC_BYTES and user-mode instructions (-1 when not measured).
+(type Sample (list int))
+
+;; The kernels of bench/strbuf_hoist_bench.aln, in report order.
+(def- kernels () -> (list str)
+  (list "mask-byte-64k" "mask-byte-1m" "mask-u56-64k" "mask-u56-1m" "freeze-64k" "freeze-1m"))
+
+;; Print usage to stdout, or to stderr after an argument error.
+(def- print-usage ((to-err bool)) !io
+  (let ((msg (cat "Usage: bench/strbuf_hoist_bench_run.aln [--reps N] [--compiler PATH] [--against PATH]\n"
+                  "\n"
+                  "Times the strbuf append-loop and strbuf-to-str kernels built by the Alien CLI PATH (default: build/alien\n"
+                  "in this repository) and, with --against, by a second Alien CLI, over N interleaved rounds (default 7).\n"
+                  "\n"
+                  "Environment variables:\n"
+                  "  PIN    CPU list for taskset (default: unpinned)")))
+    (if to-err (print-err msg) (print msg))))
+
+;; Directory holding this script (bench/), from ALIEN_SCRIPT_PATH or the working directory.
+(def- bench-dir () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH")))
+         (sp (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") "")))
+    (if (fx> (len sp) 0)
+      (let ((rp (sh/realpath sp))) (sh/dirname (if (null rp) sp rp)))
+      (sh/path-join (sh/cwd) "bench"))))
+
+;; Integer after the marker `key` in text `tx` (digits up to the next non-digit), or -1.
+(def- int-after ((tx str) (key str)) -> int
+  (let ((i (string-find tx key 0)))
+    (if (fx< i 0) -1 (digits-at tx (fx+ i (len key)) 0 nil))))
+
+;; Decimal digits of `tx` from index `i` (thousands separators skipped), or -1 when there are none.
+(def- digits-at ((tx str) (i i64) (acc int) (any bool)) -> int
+  (cond
+    ((fx>= i (len tx)) (if any acc -1))
+    ((and (fx>= (byte tx i) 48) (fx<= (byte tx i) 57)) (digits-at tx (fx+ i 1) (+ (* acc 10) (fx- (byte tx i) 48)) t))
+    ((and any (fx= (byte tx i) 44)) (digits-at tx (fx+ i 1) acc any))
+    (t (if any acc -1))))
+
+;; User-mode instructions from `perf stat -x,` output: the field before ",,instructions".
+(def- perf-insns ((tx str)) -> int
+  (let ((j (string-find tx ",,instructions" 0)))
+    (if (fx< j 0) -1 (digits-at tx (line-start tx j) 0 nil))))
+
+;; Index of the start of the line holding index `j` of `tx`.
+(def- line-start ((tx str) (j i64)) -> i64
+  (cond ((fx<= j 0) 0) ((fx= (byte tx (fx- j 1)) 10) j) (t (line-start tx (fx- j 1)))))
+
+;; Parse one run: "(kernel-ns checksum)" on stdout, ALLOC_BYTES and perf counts on stderr; nil when malformed.
+(def- parse-sample ((out str) (err str)) -> (? Sample)
+  (let* ((r (try-parse-lisp (s/trim out)))
+         (forms (if (eq (at r 0) 'ok) (at r 1) nil))
+         (v (if (pairp forms) (car forms) nil)))
+    (if (and (pairp v) (pairp (cdr v)) (integerp (car v)) (integerp (cadr v)))
+      (list (car v) (cadr v) (int-after err "ALLOC_BYTES=") (perf-insns err))
+      nil)))
+
+;; Run one arm once; returns its sample, or nil after printing the failure.
+(def- run-arm ((argv (list str))) -> (? Sample) (!io !exec)
+  (let ((r (sh/exec-cmd argv nil)))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "ERROR: " (string-join argv " ") " exited " (str (at r 0)) ": " (at r 2))) nil)
+      (let ((smp (parse-sample (at r 1) (at r 2))))
+        (if (null smp) (progn (print-err (cat "ERROR: unparsable output: " (at r 1))) nil) smp)))))
+
+;; Prepend smp to the i-th per-arm sample list.
+(def- slot-push ((slots (list (list Sample))) (i i64) (smp Sample) (acc (list (list Sample)))) -> (list (list Sample))
+  (cond
+    ((null slots) (reverse acc))
+    ((fx= i 0) (slot-push (cdr slots) -1 smp (cons (cons smp (car slots)) acc)))
+    (t (slot-push (cdr slots) (fx- i 1) smp (cons (car slots) acc)))))
+
+;; Run all n arms once, starting at arm `start` and wrapping, so no arm always runs first.
+(def- run-round ((arms (list (list str))) (n i64) (start i64) (k i64) (slots (list (list Sample))))
+  -> (? (list (list Sample))) (!io !exec)
+  (if (fx= k n) slots
+    (let* ((i (fxmod (fx+ start k) n))
+           (smp (run-arm (nth i arms))))
+      (if (null smp) nil (run-round arms n start (fx+ k 1) (slot-push slots i smp nil))))))
+
+;; Collect reps rounds of samples for every arm, or nil after any failure.
+(def- collect ((arms (list (list str))) (n i64) (reps i64) (r i64) (slots (list (list Sample))))
+  -> (? (list (list Sample))) (!io !exec)
+  (if (fx= r reps) slots
+    (let ((next (run-round arms n (fxmod r n) 0 slots)))
+      (if (null next) nil (collect arms n reps (fx+ r 1) next)))))
+
+;; One empty sample list per arm.
+(def- empty-slots ((n i64) (acc (list (list Sample)))) -> (list (list Sample))
+  (if (fx= n 0) acc (empty-slots (fx- n 1) (cons nil acc))))
+
+;; Field `f` of every sample in xs.
+(def- field ((xs (list Sample)) (f i64) (acc (list int))) -> (list int)
+  (if (null xs) acc (field (cdr xs) f (cons (nth f (car xs)) acc))))
+
+;; Median of field `f` of the samples.
+(def- med ((xs (list Sample)) (f i64)) -> int (bench/median-i64 (field xs f nil)))
+
+;; True when every sample in xs carries checksum c.
+(def- sums-agree-p ((xs (list Sample)) (c int)) -> bool
+  (or (null xs) (and (equal (cadr (car xs)) c) (sums-agree-p (cdr xs) c))))
+
+;; One arm's summary: median ms, ALLOC_BYTES and (when measured) median instructions.
+(def- arm-str ((label str) (xs (list Sample))) -> str
+  (let ((ins (med xs 3)))
+    (cat label " " (bench/fmt-f64-2 (f64/ (f64 (med xs 0)) 1000000.0)) " ms, ALLOC_BYTES " (str (med xs 2))
+         (if (< ins 0) "" (cat ", " (str ins) " insns")))))
+
+;; Print one kernel row; returns true when all its samples agree on the checksum.
+(def- print-row ((k str) (slots (list (list Sample))) (j i64) (per i64)) -> bool !io
+  (let* ((a (nth j slots))
+         (c (cadr (car a)))
+         (agree (and (sums-agree-p a c) (or (fx= per 1) (sums-agree-p (nth (fx+ j 1) slots) c)))))
+    (progn
+      (print (cat k ": " (arm-str "after" a)
+                  (if (fx= per 1)
+                    ""
+                    (let ((b (nth (fx+ j 1) slots)))
+                      (cat "; " (arm-str "before" b) " (after "
+                           (bench/ratio-str (f64 (med b 0)) (f64 (med a 0))) " faster)")))
+                  (if agree ", checksums agree" ", CHECKSUM MISMATCH")))
+      agree)))
+
+;; Print every kernel row; returns true when all checksums agree.
+(def- print-rows ((ks (list str)) (slots (list (list Sample))) (j i64) (per i64) (ok bool)) -> bool !io
+  (if (null ks) ok
+    (let ((agree (print-row (car ks) slots j per)))
+      (print-rows (cdr ks) slots (fx+ j per) per (and ok agree)))))
+
+;; Argument vectors of every arm, kernel by kernel: the build under test, then the --against build when present.
+(def- arm-argvs ((ks (list str)) (pre (list str)) (elf str) (belf (? str)) (acc (list (list str)))) -> (list (list str))
+  (if (null ks) (reverse acc)
+    (let ((a1 (append pre (list elf "--gc-stats" "--call" (car ks)))))
+      (arm-argvs (cdr ks) pre elf belf
+        (if (null belf) (cons a1 acc) (cons (append pre (list belf "--gc-stats" "--call" (car ks))) (cons a1 acc)))))))
+
+;; Build the kernels with Alien CLI `alien` into `out`; returns the error text, or nil on success.
+(def- build ((alien str) (src str) (out str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list alien "-O2" "--file" src "--out-elf" out) nil)))
+    (if (fx= (at r 0) 0) nil (at r 2))))
+
+;; The argv prefix of every run: taskset when PIN is set, perf stat when perf is installed.
+(def- run-prefix () -> (list str) (!io !fs-ro !exec)
+  (let* ((env (sh/getenv-many (list "PIN")))
+         (pin (if (has env "PIN") (s/trim (get env "PIN")) ""))
+         (ts (if (and (fx> (len pin) 0) (sh/exec-p "/usr/bin/taskset")) (list "/usr/bin/taskset" "-c" pin) nil))
+         (perf (sh/which "perf")))
+    (if (null perf)
+      (progn (print "[SKIP] instruction counts: perf not found") ts)
+      (append ts (list perf "stat" "-x," "-e" "instructions:u" "--")))))
+
+;; Build both programs into work, then time and report every kernel; returns the process exit status.
+(def- run-bench ((alien str) (against (? str)) (reps i64) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join (bench-dir) "strbuf_hoist_bench.aln"))
+         (elf (sh/path-join work "after"))
+         (belf (if (null against) nil (sh/path-join work "before")))
+         (e1 (build alien src elf))
+         (e2 (if (null against) nil (build against src belf))))
+    (cond
+      ((not (null e1)) (progn (print-err (cat "ERROR: build failed: " e1)) 1))
+      ((not (null e2)) (progn (print-err (cat "ERROR: --against build failed: " e2)) 1))
+      (t
+       (let* ((ks (kernels))
+              (arms (arm-argvs ks (run-prefix) elf belf nil))
+              (n (length arms))
+              (slots (collect arms n reps 0 (empty-slots n nil))))
+         (cond
+           ((null slots) 1)
+           ((print-rows ks slots 0 (if (null belf) 1 2) t) 0)
+           (t 1)))))))
+
+;; Parse CLI arguments and dispatch the benchmark in a private scratch directory.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((specs (list (list "reps" 'pos-int nil 7 "Rounds per arm")
+                      (list "compiler" 'str nil nil "Alien CLI under test (default: build/alien in this repository)")
+                      (list "against" 'str nil nil "Alien CLI of the Before build")))
+         (pr (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p pr))
+      (progn (print-err (cat "ERROR: " (cdr pr))) (print-usage t) 2)
+      (let* ((opts (cdr pr))
+             (comp (if (get opts "compiler") (get opts "compiler")
+                     (sh/path-join (sh/dirname (bench-dir)) "build/alien")))
+             (against (get opts "against")))
+        (cond
+          ((get opts "help") (progn (print-usage nil) 0))
+          ((not (sh/exec-p comp)) (progn (print-err (cat "ERROR: Alien CLI not executable: " comp)) 2))
+          ((and (not (null against)) (not (sh/exec-p against)))
+           (progn (print-err (cat "ERROR: --against CLI not executable: " against)) 2))
+          (t (let* ((work (sh/mktemp-dir "strbuf_hoist_bench"))
+                    (rc (run-bench comp against (get opts "reps") work)))
+               (progn (sh/rm-rf work) rc))))))))

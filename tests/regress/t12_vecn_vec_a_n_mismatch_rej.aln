@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: the length index of `(vec a N)` is checked just like a packed vector length, so two vector
+;; literals of different sizes do not unify.
+(def (zip a N) ((xs (vec a N)) (ys (vec a N))) -> (vec a N) xs)
+(def main () -> i64 (vec-ref (zip (vec 1 2 3) (vec 4 5)) 0))

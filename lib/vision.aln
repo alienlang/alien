@@ -1,0 +1,468 @@
+;;; lib/vision.aln -- Unified pure zero-dependency Computer Vision & Image Processing facade
+;;; Usage:
+;;;   (import vision :as vis)
+;;;   (vis/vision-gaussian-blur-par img 3.0 'clamp)
+;;;   (vis/vision-canny-par img 1.4 30.0 90.0)
+;;;   (vis/vision-resize-par img 1024 1024 'lanczos3)
+;;;   (vis/vision-connected-components bin-img 8)
+;;;   (vis/vision-harris-corners-par img 1.5 0.04 1.0e-4)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`) layered cleanly on image / png.
+;;; Re-exports core image types, limits, and image interop (vision_core), convolutions, filtering,
+;;; Sobel/Scharr, Canny, bilateral, and median filters (vision_conv), separable resampling, affine/perspective
+;;; warps, color spaces, and histograms/Otsu (vision_geom), plus morphology, Union-Find connected components,
+;;; Harris & FAST-9 corners, and ZNCC template matching (vision_feat).
+
+(module vision
+  (export VisionLimits GrayImg RgbaImg BorderMode ResampleMode SobelResult CcResult Corner TemplateMatchResult
+          vision-max-vec-elems vision-max-str-bytes vision-max-rgba-pixels
+          vision-default-limits vision-limits
+          visionlimits-max-width visionlimits-max-height visionlimits-max-pixels visionlimits-max-kernel-radius
+          visionlimits-with-max-width visionlimits-with-max-height
+          visionlimits-with-max-pixels visionlimits-with-max-kernel-radius
+          make-grayimg grayimg-p grayimg-w grayimg-h grayimg-data
+          make-rgbaimg rgbaimg-p rgbaimg-w rgbaimg-h rgbaimg-data
+          vision-gray-new vision-gray-new-opts vision-gray-zeros vision-gray-zeros-opts
+          vision-gray-at vision-gray-equal?
+          vision-rgba-new vision-rgba-new-opts vision-rgba-zeros vision-rgba-zeros-opts
+          vision-rgba-at vision-rgba-equal?
+          vision-gray-from-image vision-gray-from-image-opts vision-gray-to-image
+          vision-rgba-from-image vision-rgba-from-image-opts vision-rgba-to-image
+          border-clamp border-reflect border-zero
+          interp-nearest interp-bilinear interp-bicubic interp-mitchell interp-lanczos3
+          sobelresult-w sobelresult-h sobelresult-gx sobelresult-gy sobelresult-mag sobelresult-angle
+          ccresult-w ccresult-h ccresult-count ccresult-labels ccresult-areas ccresult-bboxes ccresult-cx ccresult-cy
+          corner-x corner-y corner-response
+          templatematchresult-w templatematchresult-h templatematchresult-scores
+          templatematchresult-best-x templatematchresult-best-y templatematchresult-best-score
+          vision-gaussian-kernel vision-gaussian-kernel-opts
+          vision-convolve-sep vision-convolve-sep-opts
+          vision-gaussian-blur vision-gaussian-blur-opts
+          vision-gaussian-blur-par vision-gaussian-blur-par-opts
+          vision-gaussian-blur-f64 vision-gaussian-blur-f64-par
+          vision-gaussian-blur-rgba vision-gaussian-blur-rgba-par
+          vision-box-blur vision-box-blur-opts vision-box-blur-par
+          vision-sobel vision-sobel-opts vision-sobel-par vision-scharr vision-sobel-mag-u8
+          vision-canny vision-canny-opts vision-canny-par vision-canny-par-opts
+          vision-bilateral vision-bilateral-opts vision-bilateral-par
+          vision-median vision-median-opts vision-median-par
+          vision-resize vision-resize-opts vision-resize-par vision-resize-par-opts
+          vision-resize-rgba vision-resize-rgba-par
+          vision-warp-affine vision-warp-affine-opts vision-warp-affine-par
+          vision-warp-perspective vision-warp-perspective-opts vision-warp-perspective-par
+          vision-rgb-to-gray vision-gray-to-rgba
+          rgb-to-hsv-px hsv-to-rgb-px vision-rgb-to-hsv vision-hsv-to-rgb
+          rgb-to-lab-px lab-to-rgb-px vision-rgb-to-lab vision-lab-to-rgb
+          vision-histogram vision-hist-eq vision-otsu-threshold vision-threshold
+          vision-erode vision-erode-opts vision-erode-par
+          vision-dilate vision-dilate-opts vision-dilate-par
+          vision-open vision-open-opts vision-close vision-close-opts
+          vision-connected-components vision-connected-components-opts
+          vision-harris-response vision-harris-response-par
+          vision-harris-corners vision-harris-corners-opts vision-harris-corners-par
+          vision-fast9-corners vision-fast9-corners-opts
+          vision-match-template vision-match-template-opts)
+
+  (import result :as res)
+  (import image :as img)
+  (import vision_core :as c)
+  (import vision_conv :as vc)
+  (import vision_geom :as vg)
+  (import vision_feat :as vf)
+
+  ;; Re-exported types across the four vision modules.
+  (type VisionLimits c/VisionLimits)
+  (type GrayImg c/GrayImg)
+  (type RgbaImg c/RgbaImg)
+  (type BorderMode c/BorderMode)
+  (type ResampleMode vg/ResampleMode)
+  (type SobelResult vc/SobelResult)
+  (type CcResult vf/CcResult)
+  (type Corner vf/Corner)
+  (type TemplateMatchResult vf/TemplateMatchResult)
+
+  ;; Hard runtime vector lane cap (33,554,432).
+  (def vision-max-vec-elems () -> i64 (c/vision-max-vec-elems))
+  ;; Hard runtime string byte cap (67,108,864).
+  (def vision-max-str-bytes () -> i64 (c/vision-max-str-bytes))
+  ;; Maximum RGBA pixels keeping 4*w*h within 67,108,864 bytes.
+  (def vision-max-rgba-pixels () -> i64 (c/vision-max-rgba-pixels))
+  ;; Default VisionLimits (16384x16384, 16 MP, radius <= 256).
+  (def vision-default-limits () -> VisionLimits (c/vision-default-limits))
+  ;; Clamped VisionLimits constructor accepting any exact integer arguments.
+  (def (vision-limits a b c d) ((mw a) (mh b) (mp c) (mr d)) -> VisionLimits (c/vision-limits mw mh mp mr))
+  ;; Maximum image width allowed by lim.
+  (def visionlimits-max-width ((lim VisionLimits)) -> i64 (c/visionlimits-max-width lim))
+  ;; Maximum image height allowed by lim.
+  (def visionlimits-max-height ((lim VisionLimits)) -> i64 (c/visionlimits-max-height lim))
+  ;; Maximum total pixel count allowed by lim.
+  (def visionlimits-max-pixels ((lim VisionLimits)) -> i64 (c/visionlimits-max-pixels lim))
+  ;; Maximum filter kernel radius allowed by lim.
+  (def visionlimits-max-kernel-radius ((lim VisionLimits)) -> i64 (c/visionlimits-max-kernel-radius lim))
+  ;; Returns copy of lim with updated clamped max-width.
+  (def (visionlimits-with-max-width a) ((lim VisionLimits) (v a)) -> VisionLimits (c/visionlimits-with-max-width lim v))
+  ;; Returns copy of lim with updated clamped max-height.
+  (def (visionlimits-with-max-height a) ((lim VisionLimits) (v a)) -> VisionLimits (c/visionlimits-with-max-height lim v))
+  ;; Returns copy of lim with updated clamped max-pixels.
+  (def (visionlimits-with-max-pixels a) ((lim VisionLimits) (v a)) -> VisionLimits (c/visionlimits-with-max-pixels lim v))
+  ;; Returns copy of lim with updated clamped max-kernel-radius.
+  (def (visionlimits-with-max-kernel-radius a) ((lim VisionLimits) (v a)) -> VisionLimits
+    (c/visionlimits-with-max-kernel-radius lim v))
+
+  ;; Raw GrayImg constructor (public operations always re-validate dimensions and buffer length).
+  (def make-grayimg ((w i64) (h i64) (data u8-vec)) -> GrayImg (c/make-grayimg w h data))
+  ;; Predicate for GrayImg struct values.
+  (def grayimg-p ((x GrayImg)) -> bool (c/grayimg-p x))
+  ;; Width of GrayImg in pixels.
+  (def grayimg-w ((g GrayImg)) -> i64 (c/grayimg-w g))
+  ;; Height of GrayImg in pixels.
+  (def grayimg-h ((g GrayImg)) -> i64 (c/grayimg-h g))
+  ;; Packed row-major u8-vec pixel buffer of GrayImg.
+  (def grayimg-data ((g GrayImg)) -> u8-vec (c/grayimg-data g))
+
+  ;; Raw RgbaImg constructor (public operations always re-validate dimensions and buffer length).
+  (def make-rgbaimg ((w i64) (h i64) (data u8-vec)) -> RgbaImg (c/make-rgbaimg w h data))
+  ;; Predicate for RgbaImg struct values.
+  (def rgbaimg-p ((x RgbaImg)) -> bool (c/rgbaimg-p x))
+  ;; Width of RgbaImg in pixels.
+  (def rgbaimg-w ((im RgbaImg)) -> i64 (c/rgbaimg-w im))
+  ;; Height of RgbaImg in pixels.
+  (def rgbaimg-h ((im RgbaImg)) -> i64 (c/rgbaimg-h im))
+  ;; Packed row-major RGBA u8-vec pixel buffer of RgbaImg.
+  (def rgbaimg-data ((im RgbaImg)) -> u8-vec (c/rgbaimg-data im))
+
+  ;; Validated GrayImg constructor under default limits.
+  (def vision-gray-new ((w i64) (h i64) (data u8-vec)) -> (res/Result GrayImg str) (c/vision-gray-new w h data))
+  ;; Validated GrayImg constructor under explicit limits.
+  (def vision-gray-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (c/vision-gray-new-opts w h data lim))
+  ;; Zero-filled GrayImg allocator under default limits.
+  (def vision-gray-zeros ((w i64) (h i64)) -> (res/Result GrayImg str) (c/vision-gray-zeros w h))
+  ;; Zero-filled GrayImg allocator under explicit limits.
+  (def vision-gray-zeros-opts ((w i64) (h i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (c/vision-gray-zeros-opts w h lim))
+  ;; Safe GrayImg pixel read (-1 if out of bounds).
+  (def vision-gray-at ((g GrayImg) (x i64) (y i64)) -> i64 (c/vision-gray-at g x y))
+  ;; Exact pixel and dimension equality for GrayImg.
+  (def vision-gray-equal? ((a GrayImg) (b GrayImg)) -> bool (c/vision-gray-equal? a b))
+
+  ;; Validated RgbaImg constructor under default limits.
+  (def vision-rgba-new ((w i64) (h i64) (data u8-vec)) -> (res/Result RgbaImg str) (c/vision-rgba-new w h data))
+  ;; Validated RgbaImg constructor under explicit limits.
+  (def vision-rgba-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result RgbaImg str)
+    (c/vision-rgba-new-opts w h data lim))
+  ;; Zero-filled RgbaImg allocator under default limits.
+  (def vision-rgba-zeros ((w i64) (h i64)) -> (res/Result RgbaImg str) (c/vision-rgba-zeros w h))
+  ;; Zero-filled RgbaImg allocator under explicit limits.
+  (def vision-rgba-zeros-opts ((w i64) (h i64) (lim VisionLimits)) -> (res/Result RgbaImg str)
+    (c/vision-rgba-zeros-opts w h lim))
+  ;; Safe RgbaImg pixel channel read (-1 if out of bounds).
+  (def vision-rgba-at ((im RgbaImg) (x i64) (y i64) (ch i64)) -> i64 (c/vision-rgba-at im x y ch))
+  ;; Exact pixel and dimension equality for RgbaImg.
+  (def vision-rgba-equal? ((a RgbaImg) (b RgbaImg)) -> bool (c/vision-rgba-equal? a b))
+
+  ;; Converts image/Image into a validated 8-bit GrayImg under default limits.
+  (def vision-gray-from-image ((im img/Image)) -> (res/Result GrayImg str) (c/vision-gray-from-image im))
+  ;; Converts image/Image into a validated 8-bit GrayImg under explicit limits.
+  (def vision-gray-from-image-opts ((im img/Image) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (c/vision-gray-from-image-opts im lim))
+  ;; Converts GrayImg into a 1-channel 8-bit image/Image (encodable with png).
+  (def vision-gray-to-image ((g GrayImg)) -> (res/Result img/Image str) (c/vision-gray-to-image g))
+  ;; Converts image/Image into a validated 8-bit RgbaImg under default limits.
+  (def vision-rgba-from-image ((im img/Image)) -> (res/Result RgbaImg str) (c/vision-rgba-from-image im))
+  ;; Converts image/Image into a validated 8-bit RgbaImg under explicit limits.
+  (def vision-rgba-from-image-opts ((im img/Image) (lim VisionLimits)) -> (res/Result RgbaImg str)
+    (c/vision-rgba-from-image-opts im lim))
+  ;; Converts RgbaImg into a 4-channel 8-bit image/Image (encodable with png).
+  (def vision-rgba-to-image ((im RgbaImg)) -> (res/Result img/Image str) (c/vision-rgba-to-image im))
+
+  ;; Edge-clamp border mode constant.
+  (def border-clamp () -> BorderMode (c/border-clamp))
+  ;; Mirror-reflect border mode constant.
+  (def border-reflect () -> BorderMode (c/border-reflect))
+  ;; Zero-padding border mode constant.
+  (def border-zero () -> BorderMode (c/border-zero))
+  ;; Nearest-neighbor resampling mode constant.
+  (def interp-nearest () -> ResampleMode (vg/interp-nearest))
+  ;; Bilinear resampling mode constant.
+  (def interp-bilinear () -> ResampleMode (vg/interp-bilinear))
+  ;; Catmull-Rom bicubic resampling mode constant.
+  (def interp-bicubic () -> ResampleMode (vg/interp-bicubic))
+  ;; Mitchell-Netravali cubic resampling mode constant.
+  (def interp-mitchell () -> ResampleMode (vg/interp-mitchell))
+  ;; Lanczos-3 resampling mode constant.
+  (def interp-lanczos3 () -> ResampleMode (vg/interp-lanczos3))
+
+  ;; SobelResult accessors.
+  (def sobelresult-w ((s SobelResult)) -> i64 (vc/sobelresult-w s))
+  ;; Height of SobelResult gradient planes.
+  (def sobelresult-h ((s SobelResult)) -> i64 (vc/sobelresult-h s))
+  ;; Horizontal Sobel/Scharr derivative plane.
+  (def sobelresult-gx ((s SobelResult)) -> f64-vec (vc/sobelresult-gx s))
+  ;; Vertical Sobel/Scharr derivative plane.
+  (def sobelresult-gy ((s SobelResult)) -> f64-vec (vc/sobelresult-gy s))
+  ;; Gradient magnitude plane sqrt(gx^2 + gy^2).
+  (def sobelresult-mag ((s SobelResult)) -> f64-vec (vc/sobelresult-mag s))
+  ;; Gradient orientation plane atan2(gy, gx) in radians.
+  (def sobelresult-angle ((s SobelResult)) -> f64-vec (vc/sobelresult-angle s))
+
+  ;; CcResult width accessor.
+  (def ccresult-w ((r CcResult)) -> i64 (vf/ccresult-w r))
+  ;; CcResult height accessor.
+  (def ccresult-h ((r CcResult)) -> i64 (vf/ccresult-h r))
+  ;; Number of detected foreground connected components.
+  (def ccresult-count ((r CcResult)) -> i64 (vf/ccresult-count r))
+  ;; Per-pixel raster-ordered component label map (0 = background, 1..count).
+  (def ccresult-labels ((r CcResult)) -> i32-vec (vf/ccresult-labels r))
+  ;; Pixel area for each component 1..count.
+  (def ccresult-areas ((r CcResult)) -> i32-vec (vf/ccresult-areas r))
+  ;; Packed inclusive bounding boxes [minx miny maxx maxy] for each component.
+  (def ccresult-bboxes ((r CcResult)) -> i32-vec (vf/ccresult-bboxes r))
+  ;; Component x-centroids.
+  (def ccresult-cx ((r CcResult)) -> f64-vec (vf/ccresult-cx r))
+  ;; Component y-centroids.
+  (def ccresult-cy ((r CcResult)) -> f64-vec (vf/ccresult-cy r))
+
+  ;; Corner x pixel coordinate.
+  (def corner-x ((k Corner)) -> i64 (vf/corner-x k))
+  ;; Corner y pixel coordinate.
+  (def corner-y ((k Corner)) -> i64 (vf/corner-y k))
+  ;; Corner strength response score.
+  (def corner-response ((k Corner)) -> f64 (vf/corner-response k))
+
+  ;; TemplateMatchResult score-map width.
+  (def templatematchresult-w ((r TemplateMatchResult)) -> i64 (vf/templatematchresult-w r))
+  ;; TemplateMatchResult score-map height.
+  (def templatematchresult-h ((r TemplateMatchResult)) -> i64 (vf/templatematchresult-h r))
+  ;; Dense ZNCC score map in [-1.0, 1.0].
+  (def templatematchresult-scores ((r TemplateMatchResult)) -> f64-vec (vf/templatematchresult-scores r))
+  ;; Best matching top-left x coordinate.
+  (def templatematchresult-best-x ((r TemplateMatchResult)) -> i64 (vf/templatematchresult-best-x r))
+  ;; Best matching top-left y coordinate.
+  (def templatematchresult-best-y ((r TemplateMatchResult)) -> i64 (vf/templatematchresult-best-y r))
+  ;; Peak ZNCC score at (best-x, best-y).
+  (def templatematchresult-best-score ((r TemplateMatchResult)) -> f64 (vf/templatematchresult-best-score r))
+
+  ;; Convolution, blur, gradient, Canny, bilateral, and median facade forwarders.
+  (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str) (vc/vision-gaussian-kernel sigma))
+  ;; Normalized 1D Gaussian kernel with explicit radius and limits.
+  (def vision-gaussian-kernel-opts ((sigma f64) (radius i64) (lim VisionLimits)) -> (res/Result f64-vec str)
+    (vc/vision-gaussian-kernel-opts sigma radius lim))
+  ;; General separable 1D convolution under default limits.
+  (def vision-convolve-sep ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)) -> (res/Result GrayImg str)
+    (vc/vision-convolve-sep g kx ky border))
+  ;; General separable 1D convolution under explicit limits.
+  (def vision-convolve-sep-opts ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)
+                                 (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-convolve-sep-opts g kx ky border lim))
+  ;; Separable Gaussian blur under default limits.
+  (def vision-gaussian-blur ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vc/vision-gaussian-blur g sigma border))
+  ;; Separable Gaussian blur with explicit radius and limits.
+  (def vision-gaussian-blur-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
+                                  (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-gaussian-blur-opts g sigma radius border lim))
+  ;; Parallel pmap-vec separable Gaussian blur (bit-exact with vision-gaussian-blur).
+  (def vision-gaussian-blur-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vc/vision-gaussian-blur-par g sigma border))
+  ;; Parallel pmap-vec separable Gaussian blur with explicit radius and limits.
+  (def vision-gaussian-blur-par-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
+                                      (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-gaussian-blur-par-opts g sigma radius border lim))
+  ;; Unquantized f64 separable Gaussian blur.
+  (def vision-gaussian-blur-f64 ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (vc/vision-gaussian-blur-f64 g sigma border))
+  ;; Parallel unquantized f64 separable Gaussian blur.
+  (def vision-gaussian-blur-f64-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (vc/vision-gaussian-blur-f64-par g sigma border))
+  ;; Separable Gaussian blur over RGB channels of an RgbaImg.
+  (def vision-gaussian-blur-rgba ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
+    (vc/vision-gaussian-blur-rgba im sigma border))
+  ;; Parallel separable Gaussian blur over RGB channels of an RgbaImg.
+  (def vision-gaussian-blur-rgba-par ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
+    (vc/vision-gaussian-blur-rgba-par im sigma border))
+  ;; Fast O(1)-per-pixel box blur under default limits.
+  (def vision-box-blur ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vc/vision-box-blur g radius border))
+  ;; Fast O(1)-per-pixel box blur under explicit limits.
+  (def vision-box-blur-opts ((g GrayImg) (radius i64) (border BorderMode)
+                             (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-box-blur-opts g radius border lim))
+  ;; Parallel O(1)-per-pixel box blur.
+  (def vision-box-blur-par ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vc/vision-box-blur-par g radius border))
+  ;; 3x3 Sobel gradient operator returning (gx, gy, mag, angle).
+  (def vision-sobel ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel g))
+  ;; 3x3 Sobel/Scharr gradient operator under explicit limits.
+  (def vision-sobel-opts ((g GrayImg) (scharr-p bool) (lim VisionLimits)) -> (res/Result SobelResult str)
+    (vc/vision-sobel-opts g scharr-p lim))
+  ;; Parallel 3x3 Sobel gradient operator.
+  (def vision-sobel-par ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel-par g))
+  ;; 3x3 Scharr gradient operator returning (gx, gy, mag, angle).
+  (def vision-scharr ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-scharr g))
+  ;; Converts SobelResult gradient magnitude to an 8-bit GrayImg.
+  (def vision-sobel-mag-u8 ((sr SobelResult)) -> (res/Result GrayImg str) (vc/vision-sobel-mag-u8 sr))
+  ;; Full Canny edge detector under default limits.
+  (def vision-canny ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
+    (vc/vision-canny g sigma low high))
+  ;; Full Canny edge detector under explicit limits.
+  (def vision-canny-opts ((g GrayImg) (sigma f64) (low f64) (high f64)
+                          (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-canny-opts g sigma low high lim))
+  ;; Parallel pmap-vec Canny edge detector (bit-exact with vision-canny).
+  (def vision-canny-par ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
+    (vc/vision-canny-par g sigma low high))
+  ;; Parallel pmap-vec Canny edge detector under explicit limits.
+  (def vision-canny-par-opts ((g GrayImg) (sigma f64) (low f64) (high f64)
+                              (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-canny-par-opts g sigma low high lim))
+  ;; Edge-preserving bilateral filter under default limits.
+  (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
+    (vc/vision-bilateral g radius sigma-s sigma-r))
+  ;; Edge-preserving bilateral filter under explicit limits.
+  (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)
+                              (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-bilateral-opts g radius sigma-s sigma-r lim))
+  ;; Parallel bilateral filter.
+  (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
+    (vc/vision-bilateral-par g radius sigma-s sigma-r))
+  ;; Median filter (3x3 sorting network for r=1, Huang histogram for r>=2).
+  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vc/vision-median g radius))
+  ;; Median filter under explicit limits.
+  (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vc/vision-median-opts g radius lim))
+  ;; Parallel median filter.
+  (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vc/vision-median-par g radius))
+
+  ;; Geometry, resampling, color space, and histogram facade forwarders.
+  (def vision-resize ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result GrayImg str)
+    (vg/vision-resize g new-w new-h mode))
+  ;; Separable resampling under explicit limits.
+  (def vision-resize-opts ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)
+                           (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vg/vision-resize-opts g new-w new-h mode lim))
+  ;; Parallel pmap-vec separable resampling (bit-exact with vision-resize).
+  (def vision-resize-par ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result GrayImg str)
+    (vg/vision-resize-par g new-w new-h mode))
+  ;; Parallel separable resampling under explicit limits.
+  (def vision-resize-par-opts ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)
+                               (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vg/vision-resize-par-opts g new-w new-h mode lim))
+  ;; Separable RGBA resampling.
+  (def vision-resize-rgba ((im RgbaImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result RgbaImg str)
+    (vg/vision-resize-rgba im new-w new-h mode))
+  ;; Parallel separable RGBA resampling.
+  (def vision-resize-rgba-par ((im RgbaImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result RgbaImg str)
+    (vg/vision-resize-rgba-par im new-w new-h mode))
+  ;; Affine warp with bilinear interpolation.
+  (def vision-warp-affine ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vg/vision-warp-affine g m ow oh border))
+  ;; Affine warp under explicit limits.
+  (def vision-warp-affine-opts ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)
+                                (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vg/vision-warp-affine-opts g m ow oh border lim))
+  ;; Parallel affine warp.
+  (def vision-warp-affine-par ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (vg/vision-warp-affine-par g m ow oh border))
+  ;; Perspective homography warp with bilinear interpolation.
+  (def vision-warp-perspective ((g GrayImg) (hmat f64-vec) (ow i64) (oh i64)
+                                (border BorderMode)) -> (res/Result GrayImg str)
+    (vg/vision-warp-perspective g hmat ow oh border))
+  ;; Perspective homography warp under explicit limits.
+  (def vision-warp-perspective-opts ((g GrayImg) (hmat f64-vec) (ow i64) (oh i64) (border BorderMode)
+                                     (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vg/vision-warp-perspective-opts g hmat ow oh border lim))
+  ;; Parallel perspective homography warp.
+  (def vision-warp-perspective-par ((g GrayImg) (hmat f64-vec) (ow i64) (oh i64)
+                                    (border BorderMode)) -> (res/Result GrayImg str)
+    (vg/vision-warp-perspective-par g hmat ow oh border))
+  ;; BT.709 RGB-to-grayscale conversion.
+  (def vision-rgb-to-gray ((im RgbaImg)) -> (res/Result GrayImg str) (vg/vision-rgb-to-gray im))
+  ;; Grayscale-to-opaque-RGBA expansion.
+  (def vision-gray-to-rgba ((g GrayImg)) -> (res/Result RgbaImg str) (vg/vision-gray-to-rgba g))
+  ;; Single-pixel RGB to HSV conversion.
+  (def rgb-to-hsv-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64) (vg/rgb-to-hsv-px r g b))
+  ;; Single-pixel HSV to RGB conversion.
+  (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64) (vg/hsv-to-rgb-px h s v))
+  ;; Image RGB to packed HSV conversion.
+  (def vision-rgb-to-hsv ((im RgbaImg)) -> (res/Result f64-vec str) (vg/vision-rgb-to-hsv im))
+  ;; Packed HSV to RgbaImg conversion.
+  (def vision-hsv-to-rgb ((w i64) (h i64) (hsv f64-vec)) -> (res/Result RgbaImg str) (vg/vision-hsv-to-rgb w h hsv))
+  ;; Single-pixel sRGB to CIE Lab (D65) conversion.
+  (def rgb-to-lab-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64) (vg/rgb-to-lab-px r g b))
+  ;; Single-pixel CIE Lab (D65) to sRGB conversion.
+  (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64) (vg/lab-to-rgb-px l a b))
+  ;; Image sRGB to packed CIE Lab (D65) conversion.
+  (def vision-rgb-to-lab ((im RgbaImg)) -> (res/Result f64-vec str) (vg/vision-rgb-to-lab im))
+  ;; Packed CIE Lab (D65) to RgbaImg conversion.
+  (def vision-lab-to-rgb ((w i64) (h i64) (lab f64-vec)) -> (res/Result RgbaImg str) (vg/vision-lab-to-rgb w h lab))
+  ;; 256-bin intensity histogram.
+  (def vision-histogram ((g GrayImg)) -> (res/Result i64-vec str) (vg/vision-histogram g))
+  ;; Global CDF histogram equalization.
+  (def vision-hist-eq ((g GrayImg)) -> (res/Result GrayImg str) (vg/vision-hist-eq g))
+  ;; Otsu optimal global binary threshold in [0, 255].
+  (def vision-otsu-threshold ((g GrayImg)) -> (res/Result i64 str) (vg/vision-otsu-threshold g))
+  ;; Global binary threshold (pixel > thresh -> 255, else 0).
+  (def vision-threshold ((g GrayImg) (thresh i64)) -> (res/Result GrayImg str) (vg/vision-threshold g thresh))
+
+  ;; Morphology, connected components, corners, and template-matching facade forwarders.
+  (def vision-erode ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-erode g radius))
+  ;; Morphological erosion under explicit limits.
+  (def vision-erode-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vf/vision-erode-opts g radius lim))
+  ;; Parallel morphological erosion.
+  (def vision-erode-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-erode-par g radius))
+  ;; Morphological dilation.
+  (def vision-dilate ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-dilate g radius))
+  ;; Morphological dilation under explicit limits.
+  (def vision-dilate-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vf/vision-dilate-opts g radius lim))
+  ;; Parallel morphological dilation.
+  (def vision-dilate-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-dilate-par g radius))
+  ;; Morphological opening (erode then dilate).
+  (def vision-open ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-open g radius))
+  ;; Morphological opening under explicit limits.
+  (def vision-open-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vf/vision-open-opts g radius lim))
+  ;; Morphological closing (dilate then erode).
+  (def vision-close ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-close g radius))
+  ;; Morphological closing under explicit limits.
+  (def vision-close-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (vf/vision-close-opts g radius lim))
+  ;; Two-pass Union-Find connected-component labeling (4- or 8-connectivity).
+  (def vision-connected-components ((g GrayImg) (conn i64)) -> (res/Result CcResult str)
+    (vf/vision-connected-components g conn))
+  ;; Connected-component labeling under explicit limits.
+  (def vision-connected-components-opts ((g GrayImg) (conn i64) (lim VisionLimits)) -> (res/Result CcResult str)
+    (vf/vision-connected-components-opts g conn lim))
+  ;; Dense Harris corner response map.
+  (def vision-harris-response ((g GrayImg) (sigma f64) (k f64)) -> (res/Result f64-vec str)
+    (vf/vision-harris-response g sigma k))
+  ;; Parallel dense Harris corner response map.
+  (def vision-harris-response-par ((g GrayImg) (sigma f64) (k f64)) -> (res/Result f64-vec str)
+    (vf/vision-harris-response-par g sigma k))
+  ;; Harris corner detector under default limits.
+  (def vision-harris-corners ((g GrayImg) (sigma f64) (k f64) (thresh f64)) -> (res/Result (vec Corner) str)
+    (vf/vision-harris-corners g sigma k thresh))
+  ;; Harris corner detector with explicit NMS radius, corner cap, and limits.
+  (def vision-harris-corners-opts ((g GrayImg) (sigma f64) (k f64) (thresh f64) (nms-r i64)
+                                   (max-corners i64) (lim VisionLimits)) -> (res/Result (vec Corner) str)
+    (vf/vision-harris-corners-opts g sigma k thresh nms-r max-corners lim))
+  ;; Parallel pmap-vec Harris corner detector (bit-exact with vision-harris-corners).
+  (def vision-harris-corners-par ((g GrayImg) (sigma f64) (k f64) (thresh f64)) -> (res/Result (vec Corner) str)
+    (vf/vision-harris-corners-par g sigma k thresh))
+  ;; FAST-9 corner detector under default limits.
+  (def vision-fast9-corners ((g GrayImg) (thresh i64) (nms-p bool)) -> (res/Result (vec Corner) str)
+    (vf/vision-fast9-corners g thresh nms-p))
+  ;; FAST-9 corner detector under explicit corner cap and limits.
+  (def vision-fast9-corners-opts ((g GrayImg) (thresh i64) (nms-p bool) (max-corners i64)
+                                  (lim VisionLimits)) -> (res/Result (vec Corner) str)
+    (vf/vision-fast9-corners-opts g thresh nms-p max-corners lim))
+  ;; Zero-mean normalized cross-correlation (ZNCC) template matching.
+  (def vision-match-template ((g GrayImg) (templ GrayImg)) -> (res/Result TemplateMatchResult str)
+    (vf/vision-match-template g templ))
+  ;; ZNCC template matching under explicit limits.
+  (def vision-match-template-opts ((g GrayImg) (templ GrayImg)
+                                   (lim VisionLimits)) -> (res/Result TemplateMatchResult str)
+    (vf/vision-match-template-opts g templ lim)))

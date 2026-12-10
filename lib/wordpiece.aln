@@ -1,0 +1,120 @@
+;;; Greedy WordPiece and the uncased BERT basic tokenization pipeline.
+(module wordpiece
+  (export WordPiece wordpiece-new wordpiece-encode-word wordpiece-encode)
+  (import result :as res)
+  (import unicode :as uc)
+  (import unicode_utf8 :as utf)
+  (import unicode_data_prop :as prop)
+
+  ;; Limits apply to Unicode scalar counts, not UTF-8 bytes or graphemes.
+  (struct WordPiece (vocab (map str i64)) (unknown i64) (maximum i64) (uncased bool) (first-bytes i64) (tail-bytes i64))
+
+  ;; Validates spellings/IDs while computing separate first and continuation byte caps.
+  (def- vocab-caps ((v (map str i64)) (keys (list str)) (first i64) (tail i64)) -> (values i64 i64)
+    (if (null keys) (values first tail)
+      (let* ((s (car keys)) (id (get-or v s -1)) (n (len s)))
+        (if (or (fx= n 0) (fx> n 4100) (fx< id 0) (fx> id 2147483647) (fx< (utf/valid-to s 0 n) n))
+          (values -1 0)
+          (let ((suffix (if (string-eq-at s 0 "##") (fx- n 2) 0)))
+            (vocab-caps v (cdr keys) (if (fx> n first) n first) (if (fx> suffix tail) suffix tail)))))))
+
+  ;; Validates the vocabulary and configured unknown token before accepting it.
+  (def wordpiece-new ((v (map str i64)) (unknown str) (max-chars i64) (uncased bool)) -> (res/Result WordPiece str)
+    (let ((id (get-or v unknown -1)))
+      (if (or (fx< id 0) (fx< max-chars 1) (fx> max-chars 1024) (fx> (len v) 1048576))
+        (res/Err "wordpiece: invalid vocabulary, unknown token or character cap")
+        (bind ((first i64) (tail i64)) (vocab-caps v (map-keys v) 0 0)
+          (if (fx< first 0) (res/Err "wordpiece: invalid vocabulary")
+            (res/Ok (make-wordpiece v id max-chars uncased first tail)))))))
+
+  ;; Restricts candidate length by the vocabulary, rounding down to a UTF-8 boundary.
+  (def- candidate-end ((s str) (i i64) (n i64) (cap i64)) -> i64
+    (let ((j (fx+ i cap)))
+      (cond ((fx>= j n) n)
+            ((fx= (fxand (byte s j) 192) 128) (utf/prev-start s (fx+ j 1)))
+            (t j))))
+
+  ;; Looks up the longest candidate while backtracking only at scalar boundaries.
+  (def- longest ((v (map str i64)) (s str) (i i64) (j i64) (first bool)) -> (values i64 i64)
+    (if (fx<= j i) (values -1 i)
+      (let* ((token (sub s i j)) (key (if first token (cat "##" token))) (id (get-or v key -1)))
+        (if (fx>= id 0) (values id j) (longest v s i (utf/prev-start s j) first)))))
+
+  ;; Discards all tentative IDs when any suffix has no match.
+  (def- greedy ((w WordPiece) (s str) (i i64) (n i64) (ids (list i64)) (out (list i64))) -> (list i64)
+    (if (fx= i n) (append ids out)
+      (bind ((id i64) (j i64))
+        (longest (wordpiece-vocab w) s i (candidate-end s i n (if (fx= i 0) (wordpiece-first-bytes w) (wordpiece-tail-bytes w))) (fx= i 0))
+        (if (fx< id 0) (cons (wordpiece-unknown w) out) (greedy w s j n (cons id ids) out)))))
+
+  ;; Encodes one already-normalized word, accumulating output backwards for the document scanner.
+  (def- one-word ((w WordPiece) (s str) (out (list i64))) -> (list i64)
+    (if (or (fx> (len s) (fx* 4 (wordpiece-maximum w)))
+            (fx> (utf/count-cps s 0 (len s) 0) (wordpiece-maximum w)))
+      (cons (wordpiece-unknown w) out) (greedy w s 0 (len s) nil out)))
+
+  ;; Direct WordPiece API for callers with normalized and segmented words.
+  (def wordpiece-encode-word ((w WordPiece) (s str)) -> (res/Result i32-vec str)
+    (if (fx< (utf/valid-to s 0 (len s)) (len s)) (res/Err "wordpiece: invalid UTF-8")
+      (res/Ok (i32-vec-from-list (reverse (one-word w s nil))))))
+
+  ;; BERT excludes supplementary compatibility ranges not listed in its original CJK predicate.
+  (def- cjk? ((cp i64)) -> bool
+    (or (and (fx>= cp 19968) (fx<= cp 40959)) (and (fx>= cp 13312) (fx<= cp 19903))
+        (and (fx>= cp 131072) (fx<= cp 173791)) (and (fx>= cp 173824) (fx<= cp 177983))
+        (and (fx>= cp 177984) (fx<= cp 178207)) (and (fx>= cp 178208) (fx<= cp 183983))
+        (and (fx>= cp 63744) (fx<= cp 64255)) (and (fx>= cp 194560) (fx<= cp 195103))))
+
+  ;; Cleans controls, collapses whitespace, and surrounds each CJK scalar before lowercasing.
+  (def- clean ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (let* ((d (utf/dec s i n)) (cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (gc (prop/gc-of cp)))
+        (cond ((or (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= gc 29))
+               (clean s j n (strbuf-push-byte! out 32)))
+              ((or (fx= cp 65533) (fx= gc 1) (fx= gc 2)) (clean s j n out))
+              ((cjk? cp)
+               (let* (((a !strbuf) (strbuf-push-byte! out 32)) ((b !strbuf) (strbuf-push-slice! a s i j)))
+                 (clean s j n (strbuf-push-byte! b 32))))
+              (t (clean s j n (strbuf-push-slice! out s i j)))))))
+
+  ;; Implements BERT's accent stripping (NFD followed by deletion of nonspacing marks).
+  (def- strip-marks ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (let* ((d (utf/dec s i n)) (j (fx+ i (fxand d 7))))
+        (if (fx= (prop/gc-of (fxshr d 3)) 12) (strip-marks s j n out)
+          (strip-marks s j n (strbuf-push-slice! out s i j))))))
+
+  ;; BERT considers ASCII symbol ranges as punctuation, as well as Unicode P*.
+  (def- punctuation? ((cp i64) (gc i64)) -> bool
+    (or (and (fx>= cp 33) (fx<= cp 47)) (and (fx>= cp 58) (fx<= cp 64))
+        (and (fx>= cp 91) (fx<= cp 96)) (and (fx>= cp 123) (fx<= cp 126))
+        (and (fx>= gc 16) (fx<= gc 22))))
+
+  ;; Joins each basic word or punctuation unit to the output without crossing whitespace boundaries.
+  (def- words ((w WordPiece) (s str) (i i64) (n i64) (start i64) (out (list i64))) -> (list i64)
+    (if (fx= i n) (if (fx< start i) (one-word w (sub s start i) out) out)
+      (let* ((d (utf/dec s i n)) (cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (gc (prop/gc-of cp))
+             (space (or (fx= cp 32) (fx= cp 133) (fx>= gc 27))) (punct (punctuation? cp gc)))
+        (if (or space punct)
+          (let ((a (if (fx< start i) (one-word w (sub s start i) out) out)))
+            (words w s j n j (if punct (one-word w (sub s i j) a) a)))
+          (words w s j n start out)))))
+
+  ;; Lowercases and removes combining accents only for an uncased vocabulary.
+  (def- normalize ((s str) (uncased bool)) -> (res/Result str str)
+    (if (not uncased) (res/Ok s)
+      (match (uc/to-lower s)
+        ((res/Err e) (res/Err e))
+        ((res/Ok lower)
+         (match (uc/nfd lower)
+           ((res/Err e) (res/Err e))
+           ((res/Ok nfd) (res/Ok (strip-marks nfd 0 (len nfd) (strbuf-new (len nfd))))))))))
+
+  ;; Runs BERT-style basic tokenization then full-word-fallback WordPiece.
+  (def wordpiece-encode ((w WordPiece) (s str)) -> (res/Result i32-vec str)
+    (let ((n (len s)))
+      (cond ((fx> n 4194304) (res/Err "wordpiece: input exceeds limit"))
+            ((fx< (utf/valid-to s 0 n) n) (res/Err "wordpiece: invalid UTF-8"))
+            (t (match (normalize (clean s 0 n (strbuf-new n)) (wordpiece-uncased w))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok text) (res/Ok (i32-vec-from-list (reverse (words w text 0 (len text) 0 nil)))))))))))

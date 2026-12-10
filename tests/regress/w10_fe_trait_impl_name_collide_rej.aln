@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 / Opus r15 audit C1: the old `__xat_impl_<trait>_<type>_<method>` mangling sanitized every character
+;; outside `[a-z0-9]` to `_`, which is not injective: the distinct struct types `A-B` and `A_B` both lowered to
+;; `__xat_impl_ord_a_b_cmp` (first silently, then rejected as a collision). Components are now z-encoded, so the
+;; two impls lower to `__xat_impl_ord_az2db_cmp` and `__xat_impl_ord_az5fb_cmp` and each call reaches its own impl.
+(trait (Ord a) (cmp ((x a)) -> i64))
+
+(struct A-B (v i64))
+
+(struct A_B (v i64))
+
+(impl (Ord A-B) (def cmp ((x A-B)) -> i64 111))
+
+(impl (Ord A_B) (def cmp ((x A_B)) -> i64 222))
+
+;; Reaches the `A-B` impl.
+(def one ((x A-B)) -> i64 (cmp x))
+
+;; Reaches the `A_B` impl.
+(def two ((x A_B)) -> i64 (cmp x))
+
+(def main () -> (list i64) (list (one (make-A-B 1)) (two (make-A_B 2))))

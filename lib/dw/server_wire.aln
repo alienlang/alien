@@ -1,0 +1,666 @@
+;;; lib/dw/server_wire.aln -- Multi-protocol ACR Wire Server for AlienDW (M2b)
+;;; Effects: !io !actors. Implements Section 6.3 of docs/ALIEN-DW-DESIGN.md with strict fail-closed security:
+;;;   - Because acr_net/acr-tcp-listen-opt binds INADDR_ANY, dw-server-validate-cfg UNCONDITIONALLY requires
+;;;     an explicit auth-token >= 16 bytes (zero unauthenticated exposure!) verified in constant time.
+;;;   - Pre-payload ALNR authentication: authenticates the small 12B+auth header BEFORE allocating/reading
+;;;     large payloads; per-connection total monotonic deadline defeats slowloris DoS.
+;;;   - O(N) chunked HTTP/1.1 header parser: case-insensitive anchored header parsing, duplicate Content-Length
+;;;     rejection, strict ASCII digit & max-frame-bytes cap, exact body slicing, and RFC 4180 CSV escaping.
+;;;   - Bounded client-side reply limits (<= 64 MiB), validated table names (^[A-Za-z0-9_]{1,64}$), and
+;;;     pure AlienQL (AQL) execution over native binary ALNR RPC and HTTP `/query/aql` (zero SQL/PGWire).
+
+(module dw.server_wire
+  (export
+    ALNR-OP-PING ALNR-OP-LIST-TABLES ALNR-OP-AQL-CSV ALNR-OP-AQL-ARROW
+    ALNR-OP-INGEST-ARROW ALNR-OP-EXPORT-PARQUET
+    DwServerCfg make-dwservercfg dwservercfg-host dwservercfg-port dwservercfg-auth-token
+    dwservercfg-max-frame-bytes
+    dw-server-default-cfg dw-server-validate-cfg
+    DwWireCatalog make-dwwirecatalog dwwirecatalog-tables dwwirecatalog-cfg
+    dw-alnr-handle-frame dw-http-handle-request
+    dw-alnr-encode-frame dw-alnr-decode-reply
+    dw-alnr-server-start dw-alnr-client-call
+    dw-http-server-start dw-http-client-call)
+
+  (import result :as res)
+  (import ct :as ct)
+  (import acr_net :as net)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.storage :as st)
+  (import dw.aql :as aql)
+  (import dw.codec_arrow :as carrow)
+  (import dw.codec_parquet :as cpq)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Protocol Constants, Configuration & Strict Security Boundary (Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  (def ALNR-OP-PING () -> i64 0)
+  (def ALNR-OP-LIST-TABLES () -> i64 1)
+  (def ALNR-OP-AQL-CSV () -> i64 2)
+  (def ALNR-OP-AQL-ARROW () -> i64 3)
+  (def ALNR-OP-INGEST-ARROW () -> i64 4)
+  (def ALNR-OP-EXPORT-PARQUET () -> i64 5)
+
+  ;; Server bind & security configuration.
+  (struct DwServerCfg
+    (host str)
+    (port i64)
+    (auth-token str)
+    (max-frame-bytes i64))
+
+  ;; Construct default server config requiring an explicit auth-token >= 16 bytes (32 MiB max frame).
+  (def dw-server-default-cfg ((port i64) (auth-token str)) -> DwServerCfg
+    (make-dwservercfg "127.0.0.1" port auth-token 33554432))
+
+  ;; Fail-closed security validation: because acr_net/acr-tcp-listen-opt binds all interfaces,
+  ;; EVERY server instance MUST configure an explicit auth-token of length 16..256 bytes!
+  (def dw-server-validate-cfg ((cfg DwServerCfg)) -> (res/Result bool s/DwErr)
+    (let ((port (dwservercfg-port cfg))
+          (tok (dwservercfg-auth-token cfg))
+          (mfb (dwservercfg-max-frame-bytes cfg)))
+      (cond
+        ((or (fx< port 0) (fx> port 65535))
+         (res/Err (s/DwErrInvalidArg "server port must be in 0..65535")))
+        ((or (fx< mfb 1024) (fx> mfb 67108864))
+         (res/Err (s/DwErrInvalidArg "max-frame-bytes must be in 1 KiB..64 MiB")))
+        ((or (fx< (len tok) 16) (fx> (len tok) 256))
+         (res/Err (s/DwErrInvalidArg "server requires explicit auth-token of length 16..256 bytes")))
+        (t (res/Ok t)))))
+
+  ;; Verify client auth token in constant time via shared ct/ct-eq (ALWAYS rejects if server token < 16 bytes!).
+  (def- check-auth-ok ((cfg DwServerCfg) (got str)) -> bool
+    (let ((want (dwservercfg-auth-token cfg)))
+      (and (fx>= (len want) 16) (ct/ct-eq want got))))
+
+  ;; Immutable catalog snapshot served by wire handlers.
+  (struct DwWireCatalog
+    (tables (map str c/DwTable))
+    (cfg DwServerCfg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Result Formatting (RFC 4180 CSV, Arrow IPC Stream, PostgreSQL v3 Wire)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format one DwVal as string cell.
+  (def- val->str ((v s/DwVal)) -> str
+    (match v
+      (s/DwValNull "")
+      ((s/DwValI64 x) (str x))
+      ((s/DwValI32 x) (str x))
+      ((s/DwValF64 x) (str x))
+      ((s/DwValF32 x) (str x))
+      ((s/DwValBool b) (if b "true" "false"))
+      ((s/DwValStr st) st)
+      ((s/DwValBytes bs) bs)
+      (_ "")))
+
+  ;; True iff string needs RFC 4180 CSV quoting (contains ',', '"', '\n', or '\r').
+  (def- csv-needs-quote-p ((st str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte st i)))
+        (if (or (fx= b 44) (fx= b 34) (fx= b 10) (fx= b 13)) t (csv-needs-quote-p st (fx+ i 1) n)))))
+
+  ;; Double internal '"' characters and wrap in RFC 4180 double quotes.
+  (def- csv-escape-loop ((st str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (cons "\"" (append (reverse acc) (list "\""))))
+      (let ((b (byte st i)))
+        (csv-escape-loop st (fx+ i 1) n (cons (if (fx= b 34) "\"\"" (bytes-byte b)) acc)))))
+
+  ;; Format one DwVal cell with RFC 4180 CSV escaping.
+  (def- csv-cell ((v s/DwVal)) -> str
+    (match v
+      (s/DwValNull "")
+      (_ (let ((s0 (val->str v)))
+           (if (csv-needs-quote-p s0 0 (len s0)) (csv-escape-loop s0 0 (len s0) nil) s0)))))
+
+  ;; Format one result row as RFC 4180 CSV line.
+  (def- row->csv ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((cell (csv-cell (pvec-ref r i)))
+             (sep (if (fx= i 0) "" ",")))
+        (row->csv r (fx+ i 1) n (cons cell (cons sep acc))))))
+
+  ;; Format list of result rows as newline-delimited RFC 4180 CSV.
+  (def- rows->csv ((rows (list (pvec s/DwVal))) (acc (list str))) -> str
+    (if (null rows)
+      (bytes-concat (reverse acc))
+      (let ((r (car rows)))
+        (rows->csv (cdr rows) (cons "\n" (cons (row->csv r 0 (pvec-len r) nil) acc))))))
+
+  ;; Find first non-NULL DwVal at column ci across all rows (defaulting to DwStrView if all NULL).
+  (def- first-nonnull-type ((rows (list (pvec s/DwVal))) (ci i64)) -> s/DwType
+    (if (null rows)
+      (s/DwStrView)
+      (match (pvec-ref (car rows) ci)
+        (s/DwValNull (first-nonnull-type (cdr rows) ci))
+        ((s/DwValI64 _) (s/DwI64))
+        ((s/DwValI32 _) (s/DwI32))
+        ((s/DwValF64 _) (s/DwF64))
+        ((s/DwValF32 _) (s/DwF32))
+        ((s/DwValBool _) (s/DwBool))
+        ((s/DwValBytes _) (s/DwBytes))
+        (_ (s/DwStrView)))))
+
+  ;; Build DwSchema for SQL result rows by scanning for first non-NULL value per column!
+  (def- infer-result-schema ((rows (list (pvec s/DwVal))) (i i64) (n i64) (acc (pvec s/DwColDef)))
+                            -> (res/Result s/DwSchema s/DwErr)
+    (if (fx>= i n)
+      (s/dw-make-schema "sql_result" acc (pvec-empty))
+      (infer-result-schema rows (fx+ i 1) n
+                           (pvec-push acc (s/make-dwcoldef (cat "c" (str i)) (first-nonnull-type rows i) t)))))
+
+  ;; Convert SQL result rows into an Arrow IPC Stream payload!
+  (def- rows->arrow-stream ((rows (list (pvec s/DwVal)))) -> (res/Result str s/DwErr)
+    (if (null rows)
+      (match (s/dw-make-schema "empty" (s/dw-pvec-from-list (list (s/make-dwcoldef "c0" (s/DwI64) t))) (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sc) (carrow/dw-table->arrow-ipc-stream (c/dw-table-from-stripes sc (pvec-empty)) nil)))
+      (match (infer-result-schema rows 0 (pvec-len (car rows)) (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sc)
+         (let* ((sbbf-t (s/dw-sbbf-make-table))
+                (dt (c/dw-build-table-from-rows sbbf-t sc (s/dw-pvec-from-list rows) 0)))
+           (carrow/dw-table->arrow-ipc-stream dt nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. ALNR Binary Framing & Request Dispatcher (Pure Core!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode unsigned 32-bit little-endian integer as 4-byte string.
+  (def- enc-u32 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 24) 255))))
+
+  ;; Encode ALNR binary request frame: `"ALNR" || u32(op) || u32(len(auth)) || auth || u32(len(payload)) || payload`.
+  (def dw-alnr-encode-frame ((op i64) (auth str) (payload str)) -> str
+    (bytes-concat (list "ALNR" (enc-u32 op) (enc-u32 (len auth)) auth (enc-u32 (len payload)) payload)))
+
+  ;; Encode ALNR binary reply frame: `u32(status: 0=Ok, 1=Err) || u32(len(body)) || body`.
+  (def- encode-alnr-reply ((status i64) (body str)) -> str
+    (bytes-concat (list (enc-u32 status) (enc-u32 (len body)) body)))
+
+  ;; Decode ALNR reply frame into (pair status body).
+  (def dw-alnr-decode-reply ((bs str)) -> (res/Result (pair i64 str) s/DwErr)
+    (if (fx< (len bs) 8)
+      (res/Err (s/DwErrCorrupt "ALNR reply truncated (< 8 B)"))
+      (let ((st (bytes-u32-at bs 0))
+            (bl (bytes-u32-at bs 4)))
+        (if (not (fx= (len bs) (fx+ 8 bl)))
+          (res/Err (s/DwErrCorrupt "ALNR reply length mismatch"))
+          (res/Ok (cons st (sub bs 8 (fx+ 8 bl))))))))
+
+  ;; Join table names list into comma-separated string.
+  (def- join-commas ((xs (list str)) (first bool) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (join-commas (cdr xs) nil (cons (car xs) (if first acc (cons "," acc))))))
+
+  ;; Execute an already-authenticated ALNR op + payload against catalog.
+  (def- dispatch-alnr-op ((wcat DwWireCatalog) (op i64) (payload str)) -> (pair DwWireCatalog str)
+    (let ((tbls (dwwirecatalog-tables wcat)))
+      (cond
+        ((fx= op (ALNR-OP-PING)) (cons wcat (encode-alnr-reply 0 "PONG")))
+        ((fx= op (ALNR-OP-LIST-TABLES))
+         (cons wcat (encode-alnr-reply 0 (join-commas (map-keys tbls) t nil))))
+        ((fx= op (ALNR-OP-AQL-CSV))
+         (match (aql/dw-aql-query (s/dw-default-config) tbls payload)
+           ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
+           ((res/Ok qr) (cons wcat (encode-alnr-reply 0 (rows->csv (aql/dwaqlresult-rows qr) nil))))))
+        ((fx= op (ALNR-OP-AQL-ARROW))
+         (match (aql/dw-aql-query (s/dw-default-config) tbls payload)
+           ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
+           ((res/Ok qr)
+            (match (rows->arrow-stream (aql/dwaqlresult-rows qr))
+              ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
+              ((res/Ok abs) (cons wcat (encode-alnr-reply 0 abs)))))))
+        ((fx= op (ALNR-OP-INGEST-ARROW))
+         (let ((sep (bytes-find-byte payload 0 0)))
+           (if (fx<= sep 0)
+             (cons wcat (encode-alnr-reply 1 "INGEST_ARROW expects table_name NUL arrow_bytes"))
+             (let ((tname (sub payload 0 sep))
+                   (abs (sub payload (fx+ sep 1) (len payload))))
+               (cond
+                 ((not (st/dw-valid-table-name-p tname))
+                  (cons wcat (encode-alnr-reply 1 "invalid table name (must match [A-Za-z0-9_]{1,64})")))
+                 ((has tbls tname)
+                  (cons wcat (encode-alnr-reply 1 (cat "table already exists: " tname))))
+                 (t
+                  (match (carrow/dw-arrow-ipc->table (s/dw-sbbf-make-table) tname abs)
+                    ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
+                    ((res/Ok dt)
+                     (let ((ncat (make-dwwirecatalog (put tbls tname dt) (dwwirecatalog-cfg wcat))))
+                       (cons ncat (encode-alnr-reply 0 (str (c/dwtable-total-rows dt)))))))))))))
+        ((fx= op (ALNR-OP-EXPORT-PARQUET))
+         (if (not (has tbls payload))
+           (cons wcat (encode-alnr-reply 1 (cat "table not found: " payload)))
+           (match (cpq/dw-table->parquet (get tbls payload) (cpq/PQ-CODEC-LZ4-RAW) 65536)
+             ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
+             ((res/Ok pqbs) (cons wcat (encode-alnr-reply 0 pqbs))))))
+        (t (cons wcat (encode-alnr-reply 1 "unknown ALNR opcode"))))))
+
+  ;; Handle one complete ALNR binary frame against catalog, returning `(pair new-catalog reply-bytes)`.
+  (def dw-alnr-handle-frame ((wcat DwWireCatalog) (frame str)) -> (pair DwWireCatalog str)
+    (let ((flen (len frame)))
+      (if (or (fx< flen 16) (not (string-eq-at frame 0 "ALNR")))
+        (cons wcat (encode-alnr-reply 1 "invalid ALNR frame magic"))
+        (let* ((op (bytes-u32-at frame 4))
+               (alen (bytes-u32-at frame 8)))
+          (if (or (fx< alen 0) (fx> alen 256) (fx> alen (fx- flen 16)))
+            (cons wcat (encode-alnr-reply 1 "invalid ALNR auth length"))
+            (let* ((auth (sub frame 12 (fx+ 12 alen)))
+                   (poff (fx+ 12 alen))
+                   (plen (bytes-u32-at frame poff)))
+              (cond
+                ((or (fx< plen 0) (not (fx= (fx+ poff (fx+ 4 plen)) flen)))
+                 (cons wcat (encode-alnr-reply 1 "invalid ALNR payload length")))
+                ((not (check-auth-ok (dwwirecatalog-cfg wcat) auth))
+                 (cons wcat (encode-alnr-reply 1 "unauthorized: invalid auth token")))
+                (t (dispatch-alnr-op wcat op (sub frame (fx+ poff 4) flen))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Hardened HTTP/1.1 + Arrow Flight-Style REST Parser & Handler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build HTTP/1.1 response with exact Content-Length & Content-Type.
+  (def- http-resp ((code i64) (reason str) (ctype str) (body str)) -> str
+    (bytes-concat
+      (list "HTTP/1.1 " (str code) " " reason "\r\nContent-Type: " ctype
+            "\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n" body)))
+
+  ;; Trim leading & trailing ASCII SP/HTAB from header value.
+  (def- trim-ws-start ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-ws-start s (fx+ i 1) n) i))
+
+  (def- trim-ws-end ((s str) (i i64) (st i64)) -> i64
+    (if (and (fx> i st) (or (fx= (byte s (fx- i 1)) 32) (fx= (byte s (fx- i 1)) 9))) (trim-ws-end s (fx- i 1) st) i))
+
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s)) (a (trim-ws-start s 0 n)) (b (trim-ws-end s n a))) (sub s a b)))
+
+  ;; Strictly parse non-negative ASCII decimal Content-Length capped at max-v (-1 on invalid/overflow!).
+  (def- parse-clen-strict ((st str) (i i64) (n i64) (acc i64) (max-v i64)) -> i64
+    (cond
+      ((fx= n 0) -1)
+      ((fx>= i n) acc)
+      (t
+       (let ((b (byte st i)))
+         (if (or (fx< b 48) (fx> b 57))
+           -1
+           (let ((nv (fx+ (fx* acc 10) (fx- b 48))))
+             (if (fx> nv max-v) -1 (parse-clen-strict st (fx+ i 1) n nv max-v))))))))
+
+  ;; Parsed HTTP/1.1 headers (anchored line-by-line, case-insensitive, duplicate Content-Length rejected!).
+  (struct HttpParsedHdrs
+    (auth-tok str)
+    (accept-val str)
+    (clen i64)
+    (has-clen bool))
+
+  ;; Parse HTTP header lines starting at `pos` (after request line CRLF) up to `end`.
+  (def- parse-http-hdrs-loop ((hdrs str) (pos i64) (end i64) (max-b i64) (st HttpParsedHdrs))
+                             -> (res/Result HttpParsedHdrs str)
+    (if (fx>= pos end)
+      (res/Ok st)
+      (let* ((nl (string-find hdrs "\r\n" pos))
+             (lend (if (or (fx< nl 0) (fx> nl end)) end nl))
+             (next-p (if (fx< lend end) (fx+ lend 2) end))
+             (line (sub hdrs pos lend))
+             (col (bytes-find-byte line 0 58)))
+        (if (fx<= col 0)
+          (res/Err "malformed HTTP header line")
+          (let* ((k (string-downcase (trim-ws (sub line 0 col))))
+                 (v (trim-ws (sub line (fx+ col 1) (len line)))))
+            (cond
+              ((equal k "content-length")
+               (if (httpparsedhdrs-has-clen st)
+                 (res/Err "duplicate Content-Length header")
+                 (let ((cv (parse-clen-strict v 0 (len v) 0 max-b)))
+                   (if (fx< cv 0)
+                     (res/Err "invalid or oversized Content-Length")
+                     (parse-http-hdrs-loop hdrs next-p end max-b
+                                           (make-httpparsedhdrs (httpparsedhdrs-auth-tok st)
+                                                                (httpparsedhdrs-accept-val st) cv t))))))
+              ((equal k "authorization")
+               (let ((tok (if (and (fx>= (len v) 7) (equal (string-downcase (sub v 0 7)) "bearer "))
+                            (sub v 7 (len v))
+                            "")))
+                 (parse-http-hdrs-loop hdrs next-p end max-b
+                                       (make-httpparsedhdrs tok (httpparsedhdrs-accept-val st)
+                                                            (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st)))))
+              ((equal k "accept")
+               (parse-http-hdrs-loop hdrs next-p end max-b
+                                     (make-httpparsedhdrs (httpparsedhdrs-auth-tok st) (string-downcase v)
+                                                          (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st))))
+              (t (parse-http-hdrs-loop hdrs next-p end max-b st))))))))
+
+  ;; Handle one complete HTTP/1.1 request string against catalog, returning `(pair new-catalog http-response-bytes)`.
+  (def dw-http-handle-request ((wcat DwWireCatalog) (req str)) -> (pair DwWireCatalog str)
+    (let ((hend (string-find req "\r\n\r\n" 0))
+          (mfb (dwservercfg-max-frame-bytes (dwwirecatalog-cfg wcat))))
+      (if (fx< hend 0)
+        (cons wcat (http-resp 400 "Bad Request" "text/plain" "malformed HTTP headers"))
+        (let* ((rl-end (let ((p (string-find req "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
+               (rline (sub req 0 rl-end))
+               (sp1 (bytes-find-byte rline 0 32))
+               (sp2 (if (fx> sp1 0) (bytes-find-byte rline (fx+ sp1 1) 32) -1)))
+          (if (or (fx<= sp1 0) (fx<= sp2 sp1))
+            (cons wcat (http-resp 400 "Bad Request" "text/plain" "malformed request line"))
+            (let ((meth (sub rline 0 sp1))
+                  (path (sub rline (fx+ sp1 1) sp2))
+                  (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
+              (match (parse-http-hdrs-loop req hstart hend mfb (make-httpparsedhdrs "" "" 0 nil))
+                ((res/Err msg) (cons wcat (http-resp 400 "Bad Request" "text/plain" msg)))
+                ((res/Ok ph)
+                 (let* ((bstart (fx+ hend 4))
+                        (avail (fx- (len req) bstart))
+                        (clen (httpparsedhdrs-clen ph)))
+                   (cond
+                     ((not (check-auth-ok (dwwirecatalog-cfg wcat) (httpparsedhdrs-auth-tok ph)))
+                      (cons wcat (http-resp 401 "Unauthorized" "text/plain" "invalid bearer token")))
+                     ((and (httpparsedhdrs-has-clen ph) (fx< avail clen))
+                      (cons wcat (http-resp 400 "Bad Request" "text/plain" "truncated HTTP body")))
+                     (t
+                      (let ((body (if (httpparsedhdrs-has-clen ph) (sub req bstart (fx+ bstart clen)) ""))
+                            (tbls (dwwirecatalog-tables wcat)))
+                        (cond
+                          ((and (equal meth "GET") (equal path "/health"))
+                           (cons wcat (http-resp 200 "OK" "application/json" "{\"status\":\"ok\",\"engine\":\"AlienDW\"}")))
+                          ((and (equal meth "GET") (equal path "/tables"))
+                           (cons wcat (http-resp 200 "OK" "text/plain" (join-commas (map-keys tbls) t nil))))
+                          ((and (equal meth "POST") (equal path "/query/aql"))
+                           (let ((want-arrow (fx>= (string-find (httpparsedhdrs-accept-val ph)
+                                                                "application/vnd.apache.arrow.stream" 0) 0)))
+                             (match (aql/dw-aql-query (s/dw-default-config) tbls body)
+                               ((res/Err e) (cons wcat (http-resp 400 "Bad Request" "text/plain" (s/dw-err-msg e))))
+                               ((res/Ok qr)
+                                (let ((rs (aql/dwaqlresult-rows qr)))
+                                  (if want-arrow
+                                    (match (rows->arrow-stream rs)
+                                      ((res/Err e) (cons wcat (http-resp 500 "Error" "text/plain" (s/dw-err-msg e))))
+                                      ((res/Ok abs) (cons wcat (http-resp 200 "OK" "application/vnd.apache.arrow.stream" abs))))
+                                    (cons wcat (http-resp 200 "OK" "text/csv" (rows->csv rs nil)))))))))
+                          ((and (equal meth "GET") (string-eq-at path 0 "/export/parquet/"))
+                           (let ((tn (sub path 16 (len path))))
+                             (cond
+                               ((not (st/dw-valid-table-name-p tn))
+                                (cons wcat (http-resp 400 "Bad Request" "text/plain" "invalid table name")))
+                               ((not (has tbls tn))
+                                (cons wcat (http-resp 404 "Not Found" "text/plain" (cat "table not found: " tn))))
+                               (t
+                                (match (cpq/dw-table->parquet (get tbls tn) (cpq/PQ-CODEC-LZ4-RAW) 65536)
+                                  ((res/Err e) (cons wcat (http-resp 500 "Error" "text/plain" (s/dw-err-msg e))))
+                                  ((res/Ok pqbs) (cons wcat (http-resp 200 "OK" "application/vnd.apache.parquet" pqbs))))))))
+                          (t (cons wcat (http-resp 404 "Not Found" "text/plain" "unknown endpoint"))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Live ACR TCP Server Loops & Bounded Clients (Deadline-Guarded!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute remaining ms until monotonic deadline-ns (0 if expired).
+  (def- rem-ms ((deadline-ns i64)) -> i64 !io
+    (let ((d (fx- deadline-ns (sys-time-ns))))
+      (if (fx<= d 0) 0 (fx+ 1 (fx/ d 1000000)))))
+
+  ;; Read exact byte count from ACR TCP fd under total per-connection monotonic deadline (anti-slowloris!).
+  (def- tcp-read-exact ((fd i64) (want i64) (got i64) (deadline-ns i64) (acc (list str)))
+                       -> (res/Result str s/DwErr) !io
+    (if (fx>= got want)
+      (res/Ok (bytes-concat (reverse acc)))
+      (let ((tms (rem-ms deadline-ns)))
+        (if (fx<= tms 0)
+          (res/Err (s/DwErrIo "TCP connection deadline exceeded"))
+          (let ((chunk (net/acr-tcp-read-opt fd (fx- want got) tms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              (res/Err (s/DwErrIo "unexpected EOF or timeout on TCP stream"))
+              (tcp-read-exact fd want (fx+ got (len chunk)) deadline-ns (cons chunk acc))))))))
+
+  ;; Write all bytes of `data` under total monotonic deadline.
+  (def- tcp-write-all ((fd i64) (data str) (off i64) (n i64) (deadline-ns i64)) -> bool !io
+    (if (fx>= off n)
+      t
+      (let ((tms (rem-ms deadline-ns)))
+        (if (fx<= tms 0)
+          nil
+          (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) data (sub data off n)) tms)))
+            (if (or (null w) (fx<= w 0))
+              nil
+              (tcp-write-all fd data (fx+ off w) n deadline-ns)))))))
+
+  ;; O(N) chunked HTTP header reader under pre-auth deadline (checks header cap BEFORE accepting terminator!).
+  (def- tcp-read-http-hdrs ((fd i64) (max-h i64) (got i64) (deadline-ns i64) (tail str) (chunks (list str))) -> (res/Result (pair str i64) s/DwErr) !io
+    (let ((tms (rem-ms deadline-ns)))
+      (if (fx<= tms 0)
+        (res/Err (s/DwErrIo "HTTP header deadline exceeded"))
+        (let ((ch (net/acr-tcp-read-opt fd 4096 tms)))
+          (if (or (null ch) (fx= (len ch) 0))
+            (res/Err (s/DwErrIo "unexpected EOF reading HTTP headers"))
+            (let* ((probe (cat tail ch))
+                   (pos (string-find probe "\r\n\r\n" 0))
+                   (ngot (fx+ got (len ch))))
+              (cond
+                ((fx>= pos 0)
+                 (let ((hend (fx+ (fx- got (len tail)) pos)))
+                   (if (fx> (fx+ hend 4) max-h)
+                     (res/Err (s/DwErrValueTooLarge "HTTP headers exceed 16 KiB limit"))
+                     (res/Ok (cons (bytes-concat (reverse (cons ch chunks))) hend)))))
+                ((fx>= ngot max-h)
+                 (res/Err (s/DwErrValueTooLarge "HTTP headers exceed 16 KiB limit")))
+                (t
+                 (let* ((plen (len probe))
+                        (ntail (if (fx> plen 3) (sub probe (fx- plen 3) plen) probe)))
+                   (tcp-read-http-hdrs fd max-h ngot deadline-ns ntail (cons ch chunks)))))))))))
+
+  ;; Read complete HTTP request (O(N) chunks, 2s pre-auth header deadline, authenticates Bearer BEFORE reading body!).
+  ;; Returns `(pair raw-req auth-ok?)` so unauthenticated requests never consume `max-reqs` quota.
+  (def- tcp-read-http ((fd i64) (cfg DwServerCfg) (pre-dl i64) (full-dl i64)) -> (res/Result (pair str bool) s/DwErr) !io
+    (let ((max-b (dwservercfg-max-frame-bytes cfg)))
+      (match (tcp-read-http-hdrs fd 16384 0 pre-dl "" nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((buf (car pr))
+                (hend (cdr pr))
+                (rl-end (let ((p (string-find buf "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
+                (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
+           (match (parse-http-hdrs-loop buf hstart hend max-b (make-httpparsedhdrs "" "" 0 nil))
+             ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
+             ((res/Ok ph)
+              (if (not (check-auth-ok cfg (httpparsedhdrs-auth-tok ph)))
+                ;; Return header-only request without reading body so handler emits immediate 401!
+                (res/Ok (cons (sub buf 0 (fx+ hend 4)) nil))
+                (let* ((bstart (fx+ hend 4))
+                       (have (fx- (len buf) bstart))
+                       (need (if (httpparsedhdrs-has-clen ph) (httpparsedhdrs-clen ph) 0)))
+                  (if (fx>= have need)
+                    (res/Ok (cons buf t))
+                    (match (tcp-read-exact fd (fx- need have) 0 full-dl nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok rest) (res/Ok (cons (cat buf rest) t))))))))))))))
+
+  ;; Handle one ALNR TCP client with 2s pre-auth deadline & 10s post-auth deadline.
+  ;; Returns `(pair new-catalog valid-auth-req?)`.
+  (def- handle-alnr-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog bool) !io
+    (let* ((now (sys-time-ns))
+           (pre-dl (fx+ now 2000000000))
+           (cfg (dwwirecatalog-cfg wcat))
+           (mfb (dwservercfg-max-frame-bytes cfg)))
+      (match (tcp-read-exact cfd 16 0 pre-dl nil)
+        ((res/Err _) (cons wcat nil))
+        ((res/Ok h16)
+          ;; Outer 4B frame len + "ALNR"(4) + op(4) + alen(4) = 16 bytes!
+          (let* ((flen (bytes-u32-at h16 0))
+                 (op (bytes-u32-at h16 8))
+                 (alen (bytes-u32-at h16 12)))
+            (if (or (fx< flen 16) (fx> flen mfb) (not (string-eq-at h16 4 "ALNR"))
+                    (fx< alen 0) (fx> alen 256) (fx> alen (fx- flen 16)))
+              (let ((_w (tcp-write-all cfd (encode-alnr-reply 1 "invalid ALNR header") 0 27 pre-dl)))
+                (cons wcat nil))
+              ;; Read ONLY auth + 4B payload_len FIRST and authenticate BEFORE allocating/reading payload!
+              (match (tcp-read-exact cfd (fx+ alen 4) 0 pre-dl nil)
+                ((res/Err _) (cons wcat nil))
+                ((res/Ok ap)
+                  (let* ((auth (sub ap 0 alen))
+                         (plen (bytes-u32-at ap alen)))
+                    (cond
+                      ((not (check-auth-ok cfg auth))
+                       (let* ((rb (encode-alnr-reply 1 "unauthorized: invalid auth token"))
+                              (_w (tcp-write-all cfd rb 0 (len rb) pre-dl)))
+                         (cons wcat nil)))
+                      ((or (fx< plen 0) (not (fx= (fx+ 16 (fx+ alen plen)) flen)))
+                       (let* ((rb (encode-alnr-reply 1 "invalid ALNR payload length"))
+                              (_w (tcp-write-all cfd rb 0 (len rb) pre-dl)))
+                         (cons wcat nil)))
+                      (t
+                       (let ((dl (fx+ (sys-time-ns) 10000000000)))
+                         (match (if (fx= plen 0) (res/Ok "") (tcp-read-exact cfd plen 0 dl nil))
+                           ((res/Err _) (cons wcat nil))
+                           ((res/Ok payload)
+                            (let* ((pr (dispatch-alnr-op wcat op payload))
+                                   (rb (cdr pr))
+                                   (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                              (cons (car pr) t))))))))))))))))
+
+  ;; Accept and serve `rem` authenticated ALNR requests with rolling bad-connection rate limiting
+  ;; (bad/unauthenticated connections throttle only and NEVER decrement `idle-left` or `rem`).
+  (def- alnr-accept-loop ((lfd i64) (wcat DwWireCatalog) (rem i64) (idle-left i64)
+                          (win-start i64) (win-bad i64)) -> i64 (!io !actors)
+    (if (or (fx<= rem 0) (fx<= idle-left 0))
+      (let ((_c (net/acr-tcp-close lfd))) 0)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 2000)))
+        (if (null cfd)
+          (alnr-accept-loop lfd wcat rem (fx- idle-left 1) win-start win-bad)
+          (let* ((hr (handle-alnr-conn cfd wcat))
+                 (cat2 (car hr))
+                 (_cc (net/acr-tcp-close cfd)))
+            (if (cdr hr)
+              (alnr-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad)
+              (let* ((now (sys-time-ns))
+                     (reset (fx>= (fx- now win-start) 1000000000))
+                     (nws (if reset now win-start))
+                     (nwb (if reset 1 (fx+ win-bad 1)))
+                     (_th (if (fx>= nwb 32) (recv-timeout 25) nil)))
+                (alnr-accept-loop lfd cat2 rem idle-left nws nwb))))))))
+
+  ;; Start a validated ALNR binary TCP server actor serving `max-reqs` authenticated connections; returns bound port!
+  (def dw-alnr-server-start ((wcat DwWireCatalog) (max-reqs i64)) -> (res/Result i64 s/DwErr) (!io !actors)
+    (let ((cfg (dwwirecatalog-cfg wcat)))
+      (match (dw-server-validate-cfg cfg)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((fp (net/acr-tcp-listen-opt (dwservercfg-port cfg))))
+           (if (null fp)
+             (res/Err (s/DwErrIo "ALNR listen failed"))
+             (let* ((lfd (car fp))
+                    (port (cdr fp))
+                    (_p (spawn (lambda ((a (pair i64 DwWireCatalog))) -> i64
+                                 (alnr-accept-loop (car a) (cdr a) max-reqs 30 (sys-time-ns) 0))
+                               (list (cons lfd wcat)))))
+               (res/Ok port))))))))
+
+  ;; Send one ALNR binary frame over ACR TCP and read bounded (<= 64 MiB) reply under 10s deadline!
+  (def dw-alnr-client-call ((host str) (port i64) (op i64) (auth str) (payload str))
+                           -> (res/Result (pair i64 str) s/DwErr) !io
+    (let ((fd (net/acr-tcp-connect-opt host port 5000)))
+      (if (null fd)
+        (res/Err (s/DwErrIo "ALNR connect failed"))
+        (let* ((dl (fx+ (sys-time-ns) 10000000000))
+               (frame (dw-alnr-encode-frame op auth payload))
+               (wire (cat (enc-u32 (len frame)) frame))
+               (wok (tcp-write-all fd wire 0 (len wire) dl))
+               (r (if (not wok)
+                    (res/Err (s/DwErrIo "ALNR write failed"))
+                    (match (tcp-read-exact fd 8 0 dl nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok h8)
+                       (let ((st (bytes-u32-at h8 0))
+                             (bl (bytes-u32-at h8 4)))
+                         (cond
+                           ((fx> bl 67108864) (res/Err (s/DwErrValueTooLarge "ALNR reply exceeds 64 MiB client cap")))
+                           ((fx= bl 0) (res/Ok (cons st "")))
+                           (t (match (tcp-read-exact fd bl 0 dl nil)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok body) (res/Ok (cons st body)))))))))))
+               (_c (net/acr-tcp-close fd)))
+          r))))
+
+  ;; Handle one HTTP/1.1 TCP client with 2s pre-auth deadline & 10s post-auth deadline.
+  ;; Returns `(pair new-catalog valid-auth-req?)`.
+  (def- handle-http-conn ((cfd i64) (wcat DwWireCatalog)) -> (pair DwWireCatalog bool) !io
+    (let* ((now (sys-time-ns))
+           (pre-dl (fx+ now 2000000000))
+           (full-dl (fx+ now 10000000000)))
+      (match (tcp-read-http cfd (dwwirecatalog-cfg wcat) pre-dl full-dl)
+        ((res/Err _) (cons wcat nil))
+        ((res/Ok rp)
+         (let* ((req (car rp))
+                (auth-ok (cdr rp))
+                (pr (dw-http-handle-request wcat req))
+                (rb (cdr pr))
+                (_w (tcp-write-all cfd rb 0 (len rb) (if auth-ok full-dl pre-dl))))
+           (cons (car pr) auth-ok))))))
+
+  ;; Accept and serve `rem` authenticated HTTP/1.1 requests with rolling bad-connection rate limiting
+  ;; (bad/unauthenticated connections throttle only and NEVER decrement `idle-left` or `rem`).
+  (def- http-accept-loop ((lfd i64) (wcat DwWireCatalog) (rem i64) (idle-left i64)
+                          (win-start i64) (win-bad i64)) -> i64 (!io !actors)
+    (if (or (fx<= rem 0) (fx<= idle-left 0))
+      (let ((_c (net/acr-tcp-close lfd))) 0)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 2000)))
+        (if (null cfd)
+          (http-accept-loop lfd wcat rem (fx- idle-left 1) win-start win-bad)
+          (let* ((hr (handle-http-conn cfd wcat))
+                 (cat2 (car hr))
+                 (_cc (net/acr-tcp-close cfd)))
+            (if (cdr hr)
+              (http-accept-loop lfd cat2 (fx- rem 1) idle-left win-start win-bad)
+              (let* ((now (sys-time-ns))
+                     (reset (fx>= (fx- now win-start) 1000000000))
+                     (nws (if reset now win-start))
+                     (nwb (if reset 1 (fx+ win-bad 1)))
+                     (_th (if (fx>= nwb 32) (recv-timeout 25) nil)))
+                (http-accept-loop lfd cat2 rem idle-left nws nwb))))))))
+
+  ;; Start a validated HTTP/1.1 + Arrow-stream server actor; returns bound port!
+  (def dw-http-server-start ((wcat DwWireCatalog) (max-reqs i64)) -> (res/Result i64 s/DwErr) (!io !actors)
+    (let ((cfg (dwwirecatalog-cfg wcat)))
+      (match (dw-server-validate-cfg cfg)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((fp (net/acr-tcp-listen-opt (dwservercfg-port cfg))))
+           (if (null fp)
+             (res/Err (s/DwErrIo "HTTP listen failed"))
+             (let* ((lfd (car fp))
+                    (port (cdr fp))
+                    (_p (spawn (lambda ((a (pair i64 DwWireCatalog))) -> i64
+                                 (http-accept-loop (car a) (cdr a) max-reqs 30 (sys-time-ns) 0))
+                               (list (cons lfd wcat)))))
+               (res/Ok port))))))))
+
+  ;; Send one HTTP/1.1 request over ACR TCP and read bounded (<= 64 MiB) response under 10s deadline!
+  (def dw-http-client-call ((host str) (port i64) (raw-req str)) -> (res/Result str s/DwErr) !io
+    (let ((fd (net/acr-tcp-connect-opt host port 5000)))
+      (if (null fd)
+        (res/Err (s/DwErrIo "HTTP connect failed"))
+        (let* ((dl (fx+ (sys-time-ns) 10000000000))
+               (wok (tcp-write-all fd raw-req 0 (len raw-req) dl))
+               (r (if (not wok) (res/Err (s/DwErrIo "HTTP write failed")) (tcp-read-all-bounded fd 67108864 0 dl nil)))
+               (_c (net/acr-tcp-close fd)))
+          r))))
+
+  ;; Read TCP stream until peer closes connection, bounded by max-bytes & monotonic deadline!
+  (def- tcp-read-all-bounded ((fd i64) (max-b i64) (got i64) (deadline-ns i64) (acc (list str)))
+                             -> (res/Result str s/DwErr) !io
+    (let ((tms (rem-ms deadline-ns)))
+      (if (fx<= tms 0)
+        (res/Err (s/DwErrIo "HTTP client read deadline exceeded"))
+        (let ((ch (net/acr-tcp-read-opt fd 65536 tms)))
+          (cond
+            ((or (null ch) (fx= (len ch) 0)) (res/Ok (bytes-concat (reverse acc))))
+            ((fx> (fx+ got (len ch)) max-b) (res/Err (s/DwErrValueTooLarge "HTTP response exceeds 64 MiB client cap")))
+            (t (tcp-read-all-bounded fd max-b (fx+ got (len ch)) deadline-ns (cons ch acc)))))))))

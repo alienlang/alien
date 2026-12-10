@@ -1,0 +1,215 @@
+;;; tests/ml/m12_bh4_recsys_ann_ptx_test.aln -- ML-BH4 regression suite: PTX parser bounds, bank-check soundness
+;;;
+;;; Run: build/alien -O1 --lib-dir lib --file tests/ml/m12_bh4_recsys_ann_ptx_test.aln --run main
+;;; Pure (no daemon, no handles). Prints M12_BH4_ALL_PASSED on success.
+;;;
+;;;   1. ptx_parse.aln: hostile PTX could request billions of registers (.reg %r<N> built an N-entry map),
+;;;      wrap the shared-memory size fixnum (.b64 x[2^58] became a 0-byte array), declare more than the
+;;;      48 KiB static shared limit or a .maxntid beyond 1024 threads, and nest '{' braces for quadratic
+;;;      time. All are now rejected up front; in-limit PTX still parses.
+;;;   2. gpu_bank_check.aln: an access whose per-lane index was unknown (loop-mutated or data-dependent)
+;;;      reported conflict degree 1, and block ids / grid dims were fixed to 0 / 1, so 32-way conflicts
+;;;      were reported conflict-free. Unknown lanes now get a sound bound; loop induction variables and
+;;;      short-interval locals are enumerated so real kernels keep their exact degrees.
+
+(import str :as s)
+(import ml.ptx_parse :as pp)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.gpu_bank_check :as gbc)
+(import ml.flash_attn :as fa)
+(import ml.kernels :as kr)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises an error when actual does not equal expected.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "FAIL: " msg " (expected " (format-sexp expected) ", got " (format-sexp actual) ")"))))
+
+;; Unwraps (ok . val) or raises an error.
+(def- assert-ok ((msg str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAIL: " msg " expected ok, got " (format-sexp res)))))
+
+;; Asserts res is (err . msg) whose message contains needle.
+(def- assert-err-has ((msg str) (res any) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (s/contains (str (cdr res)) needle))
+    t
+    (error (cat "FAIL: " msg " expected err containing '" needle "', got "
+                (if (and (pairp res) (eq (car res) 'ok)) "ok" (format-sexp res))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. ptx_parse hostile-input bounds
+;; ---------------------------------------------------------------------------
+
+;; Standard PTX header with a configurable .maxntid line.
+(def- ptx-hdr ((maxntid str)) -> str
+  (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n.maxntid " maxntid "\n{\n"))
+
+;; Wraps body lines in a 1-thread kernel.
+(def- ptx-kernel ((body str)) -> str
+  (cat (ptx-hdr "1, 1, 1") body "    ret;\n}\n"))
+
+;; Builds d levels of braces around s.
+(def- nest-braces ((d i64) (s str)) -> str
+  (if (fx<= d 0) s (nest-braces (fx- d 1) (cat "{" s "}"))))
+
+;; Checks every ptx_parse resource bound and the in-limit counterparts.
+(def- test-ptx-parse-bounds! () -> bool (!io)
+  ;; Registers: 70000 slots exceed the 65536 cap (previously accepted); 10^17 must fail fast, not hang.
+  (assert-err-has "reg count above cap" (pp/ptx-parse (ptx-kernel "    .reg .b32 %r<70000>;\n")) "too many PTX registers")
+  (assert-err-has "reg count 10^17" (pp/ptx-parse (ptx-kernel "    .reg .b32 %r<100000000000000000>;\n"))
+                  "too many PTX registers")
+  (assert-err-has "reg total across decls above cap"
+                  (pp/ptx-parse (ptx-kernel "    .reg .b32 %r<40000>;\n    .reg .f32 %f<30000>;\n"))
+                  "too many PTX registers")
+  (let ((prog (assert-ok "65536 regs at the cap" (pp/ptx-parse (ptx-kernel "    .reg .b32 %r<65535>;\n    .reg .pred %p0;\n")))))
+    (assert-eq "nregs at cap" 65536 (pp/ptxprog-nregs prog)))
+  ;; Shared memory: 2^58 .b64 elements wrapped count * 8 to 0 bytes; >48 KiB was accepted.
+  (assert-err-has "smem count * width wrap"
+                  (pp/ptx-parse (ptx-kernel "    .shared .align 8 .b64 sa[288230376151711744];\n    .shared .align 8 .b8 sb[16];\n"))
+                  "shared memory exceeds 49152")
+  (assert-err-has "smem single array above 48 KiB"
+                  (pp/ptx-parse (ptx-kernel "    .shared .align 8 .b8 sa[49153];\n")) "shared memory exceeds 49152")
+  (assert-err-has "smem total above 48 KiB"
+                  (pp/ptx-parse (ptx-kernel "    .shared .align 4 .f32 sa[8192];\n    .shared .align 4 .f32 sb[4097];\n"))
+                  "total shared memory exceeds 49152")
+  (assert-err-has "smem huge alignment"
+                  (pp/ptx-parse (ptx-kernel "    .shared .align 576460752303423488 .b8 sa[1];\n"))
+                  "shared memory exceeds 49152")
+  (let ((prog (assert-ok "exactly 48 KiB smem" (pp/ptx-parse (ptx-kernel "    .shared .align 4 .f32 sa[8192];\n    .shared .align 4 .f32 sb[4096];\n")))))
+    (assert-eq "smem total at limit" 49152 (pp/ptxprog-smem-total prog)))
+  ;; .maxntid: CUDA block limits (bx, by <= 1024, bz <= 64, product <= 1024).
+  (assert-err-has "maxntid product" (pp/ptx-parse (cat (ptx-hdr "1024, 2, 1") "    ret;\n}\n")) "1024-thread block limit")
+  (assert-err-has "maxntid bz" (pp/ptx-parse (cat (ptx-hdr "1, 1, 65") "    ret;\n}\n")) "1024-thread block limit")
+  (assert-err-has "maxntid huge dims"
+                  (pp/ptx-parse (cat (ptx-hdr "1000000000000000000, 1000000000000000000, 1") "    ret;\n}\n"))
+                  "1024-thread block limit")
+  (let ((prog (assert-ok "maxntid 32,32,1" (pp/ptx-parse (cat (ptx-hdr "32, 32, 1") "    ret;\n}\n")))))
+    (assert-eq "maxntid dims" (list 32 32 1) (list (pp/ptxprog-bx prog) (pp/ptxprog-by prog) (pp/ptxprog-bz prog))))
+  ;; Nested braces in a vector operand are rejected before any recursion (was one level per brace).
+  (assert-err-has "nested register vector braces"
+                  (pp/ptx-parse (ptx-kernel (cat "    .reg .b32 %r0;\n    mov.b32 " (nest-braces 20000 "%r0") ", %r0;\n")))
+                  "nested braces")
+  (assert-ok "flat register vector still parses"
+             (pp/ptx-parse (ptx-kernel "    .reg .b32 %r<2>;\n    .reg .u64 %rd0;\n    st.global.v2.b32 [%rd0], {%r0, %r1};\n")))
+  (print "  [PASS] ptx_parse: register cap, smem wrap and 48 KiB limit, .maxntid limits, nested braces")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 2. gpu_bank_check soundness and precision
+;; ---------------------------------------------------------------------------
+
+;; Parses, verifies and bank-checks a kernel AST, returning the report map.
+(def- bank-rep ((name str) (ast any)) -> any !try
+  (assert-ok (cat name " bank-check")
+             (gbc/analyze-kernel-smem-banks (assert-ok (cat name " verify")
+                                                       (gv/verify-kernel (assert-ok (cat name " parse") (fe/parse-kernel ast)))))))
+
+;; Per-access conflict degrees of a report, in program order.
+(def- degrees ((accs (list any))) -> (list i64)
+  (if (null accs) nil (cons (gbc/smemaccessreport-conflict-degree (car accs)) (degrees (cdr accs)))))
+
+;; Checks the false negatives and the precision kept on real kernels.
+(def- test-bank-check-soundness! () -> bool (!io !try)
+  (let* ((loop-rep (bank-rep "loop stride-32"
+                             '(def-kernel bh4-loop ((a (slice f32 global)))
+                                (:block (32 1 1) :smem ((s f32 1024)))
+                                (let ((tx i32 (tid-x)) (i i32 0))
+                                  (while (< i 4)
+                                    (shared-put! s (+ (* tx 32) i) 1.0)
+                                    (set! i (+ i 1)))))))
+         (bid-rep (bank-rep "block-id stride"
+                            '(def-kernel bh4-bid ((a (slice f32 global)))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((tx i32 (tid-x)) (b i32 (bid-x)))
+                                 (shared-put! s (* (% (* tx b) 32) 32) 1.0)))))
+         (gdim-rep (bank-rep "grid-dim stride"
+                             '(def-kernel bh4-gdim ((a (slice f32 global)))
+                                (:block (32 1 1) :smem ((s f32 1024)))
+                                (let ((tx i32 (tid-x)))
+                                  (shared-put! s (* (% (* tx (gdim-x)) 32) 32) 1.0)))))
+         (data-rep (bank-rep "data-dependent lane index"
+                             '(def-kernel bh4-data ((a (slice f32 global)) (n i32))
+                                (:block (32 1 1) :smem ((s f32 1024)))
+                                (let ((tx i32 (tid-x)))
+                                  (shared-put! s (* (min (max (+ n tx) 0) 31) 32) 1.0)))))
+         (strided-rep (bank-rep "lane-strided induction variable"
+                                '(def-kernel bh4-strided ((a (slice f32 global)))
+                                   (:block (32 1 1) :smem ((s f32 1024)))
+                                   (let ((i i32 (tid-x)))
+                                     (while (< i 1024)
+                                       (shared-put! s i 1.0)
+                                       (shared-put! s (% (* i 32) 1024) 1.0)
+                                       (set! i (+ i 32)))))))
+         (bcast-rep (bank-rep "uniform loop broadcast"
+                              '(def-kernel bh4-bcast ((a (slice f32 global)))
+                                 (:block (32 1 1) :smem ((s f32 1024)))
+                                 (let ((i i32 0) (acc f32 0.0))
+                                   (while (< i 32)
+                                     (set! acc (+ acc (shared-at s (* i 32))))
+                                     (set! i (+ i 1)))))))
+         (free-rep (bank-rep "short-interval lane index"
+                             '(def-kernel bh4-free ((a (slice f32 global)) (n i32))
+                                (:block (32 1 1) :smem ((s f32 1056)))
+                                (let ((q i32 (min (max (+ n (tid-x)) 0) 31)))
+                                  (shared-put! s (+ (* q 33) 7) 1.0))))))
+    ;; Each of these was reported as 1-way (conflict-free) before the fix.
+    (assert-eq "loop-mutated index: 32-way" 32 (get loop-rep "max-conflict-degree"))
+    (assert-eq "bid-dependent index: 32-way in block 1" 32 (get bid-rep "max-conflict-degree"))
+    (assert-eq "gdim-dependent index: 32-way when gdim = 1 mod 32" 32 (get gdim-rep "max-conflict-degree"))
+    (assert-eq "data-dependent index: 32-way" 32 (get data-rep "max-conflict-degree"))
+    (assert-eq "lane-strided induction: stride-1 then stride-32" (list 1 32) (degrees (get strided-rep "accesses")))
+    ;; Precision: a uniform induction variable is a broadcast, and stride-33 rows never share a bank.
+    (assert-eq "uniform loop index stays a broadcast" (list 1) (degrees (get bcast-rep "accesses")))
+    (assert-eq "uniform loop broadcast flag" t (gbc/smemaccessreport-broadcast-p (car (get bcast-rep "accesses"))))
+    (assert-eq "short-interval padded rows stay conflict-free" 1 (get free-rep "max-conflict-degree"))
+    (assert-eq "bounds unaffected" 0 (get loop-rep "oob-count")))
+  ;; i64 loops whose step or offset span leaves the fixnum range fall back to the bound instead of raising.
+  (assert-eq "negative base, 2^60 step" 32
+             (get (bank-rep "bigint step"
+                            '(def-kernel bh4-bigstep ((a (slice f32 global)))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((tx i32 (tid-x)) (i i64 -10))
+                                 (while (< i 0)
+                                   (shared-put! s (* tx 32) 1.0)
+                                   (set! i (+ i 1152921504606846976))))))
+                  "max-conflict-degree"))
+  (assert-eq "negative base, span above 2^60" 32
+             (get (bank-rep "wide span"
+                            '(def-kernel bh4-span ((a (slice f32 global)))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((tx i32 (tid-x)) (i i64 -1100000000000000000))
+                                 (while (< i 500000000000000000)
+                                   (shared-put! s (* tx 32) 1.0)
+                                   (set! i (+ i 400000000000000000))))))
+                  "max-conflict-degree"))
+  ;; A free marker whose interval ends at the fixnum maximum enumerates without stepping past it.
+  (assert-eq "free marker at fixnum max" 1
+             (get (bank-rep "fixnum-max interval"
+                            '(def-kernel bh4-fxmax ((a (slice f32 global)) (n i64))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((q i64 (min (max n 1152921504606846970) 1152921504606846975)))
+                                 (shared-put! s (cast i32 (- q 1152921504606846970)) 1.0))))
+                  "max-conflict-degree"))
+  ;; Real kernels keep their exact degrees through enumeration.
+  (assert-eq "flash-attn-fwd 32x32x32" 1 (get (bank-rep "fa-fwd" (fa/flash-attn-fwd-kernel 32 32 32 nil)) "max-conflict-degree"))
+  (assert-eq "flash-attn-fwd padded 33" 1 (get (bank-rep "fa-fwd-33" (fa/flash-attn-fwd-kernel 32 32 33 nil)) "max-conflict-degree"))
+  (assert-eq "flash-attn-bwd causal" 1 (get (bank-rep "fa-bwd-c" (fa/flash-attn-bwd-kernel 16 16 32 t)) "max-conflict-degree"))
+  (assert-eq "mma-bf16 gemm" 4 (get (bank-rep "mma" (fa/mma-bf16-gemm-kernel)) "max-conflict-degree"))
+  (assert-eq "tiled matmul" 1 (get (bank-rep "matmul" (kr/kernel-tiled-matmul-f32)) "max-conflict-degree"))
+  (print "  [PASS] gpu_bank_check: loop, bid, gdim and data-dependent conflicts found; real kernels stay exact")
+  t)
+
+;; Runs every ML-BH4 regression gate.
+(def main () -> i64 (!io !try)
+  (print "=== ML-BH4 Regression Suite (ptx_parse bounds, gpu_bank_check soundness) ===")
+  (test-ptx-parse-bounds!)
+  (test-bank-check-soundness!)
+  (print "M12_BH4_ALL_PASSED")
+  0)

@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Verify H1: vec-get-or, map-get-or, and get-or borrow !vec / !map arg 0 without consuming ownership.
+
+(def bump-vec ((v (!vec i64))) -> (!vec i64)
+  (let ((x (vec-get-or v 0 99)))
+    (vec-set v 0 (+ x 1))))
+
+(def bump-map ((m (!map str i64))) -> (!map str i64)
+  (let* ((a (map-get-or m "k" 10))
+         (b (get-or m "missing" 5)))
+    (map-put m "k" (+ a b))))
+
+(def main ()
+  (let* ((v (bump-vec (vec 41)))
+         (m (bump-map (map "k" 37))))
+    (list (vec-ref v 0) (map-get-or m "k" 0))))

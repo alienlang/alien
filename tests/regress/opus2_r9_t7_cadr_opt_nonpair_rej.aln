@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; cadr on (? (pair i64 i64)) has non-pair cdr type i64, so it must be rejected instead of yielding any.
+
+;; cadr on a nullable pair whose cdr is i64.
+(def f ((p (? (pair i64 i64)))) -> str (cadr p))
+
+;; Entry point (never reached: compilation must fail).
+(def main () -> str (f (cons 1 2)))

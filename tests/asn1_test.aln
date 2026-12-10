@@ -1,0 +1,299 @@
+;;; Conformance and fail-closed tests for the pure DER, PEM, and certificate inspector.
+(import asn1 :as a)
+(import crypto :as crypto)
+(import result :as r)
+
+;; Decode a known hexadecimal fixture without adding host tools to the test suite.
+(def hex-bytes ((s str)) -> str
+  (match (crypto/hex-decode s) ((r/Ok b) b) ((r/Err _) "")))
+
+;; Real OpenSSL Ed25519 certificate with six DN fields and all four inspected extensions.
+(def certificate-fixture () -> str
+  (hex-bytes
+    (cat "3082024c308201fea0030201020203012345300506032b65703066310b3009060355040613025553310b300906035504080c0243413113"
+         "301106035504070c0a4d656e6c6f205061726b310e300c060355040a0c05416c69656e310e300c060355040b0c05436f64656331153013"
+         "06035504030c0c666978747572652e74657374301e170d3236313230353139333930365a170d3236313230373139333930365a3066310b"
+         "3009060355040613025553310b300906035504080c0243413113301106035504070c0a4d656e6c6f205061726b310e300c060355040a0c"
+         "05416c69656e310e300c060355040b0c05436f6465633115301306035504030c0c666978747572652e74657374302a300506032b657003"
+         "2100b4cdb22608e7ef5054c8cba720d094bdfbdd28976bce4bfba9b257c6c2457005a381ce3081cb301d0603551d0e04160414f4cf1366"
+         "7596b4896bf00da8ca0479c4233d2ad4301f0603551d23041830168014f4cf13667596b4896bf00da8ca0479c4233d2ad430120603551d"
+         "130101ff040830060101ff020101300e0603551d0f0101ff040403020186301d0603551d250416301406082b0601050507030106082b06"
+         "01050507030230460603551d11043f303d820c666978747572652e746573748704c0000201871020010db8000000000000000000000001"
+         "861568747470733a2f2f666978747572652e746573742f300506032b6570034100d95b6f0798871b4bbfe8b22171df26a1bc81659db0e"
+         "9298dd1557e7022b07df7f3c7175d261d9cecf7b662ae5f51ac26bf777659be6ddee599c3944646a29c02")))
+
+;; Record a readable assertion name without requiring I/O in the test executable.
+(def- check ((label str) (ok bool) (errors (list str))) -> (list str)
+  (if ok errors (cons label errors)))
+
+;; Validate a set of canonical round-trips against independent wire literals.
+(def- rounds ((hexes (list str)) (errors (list str))) -> (list str)
+  (if (null hexes) errors
+    (let* ((h (car hexes)) (b (hex-bytes h)))
+      (rounds (cdr hexes)
+        (check h (match (a/der-decode b) ((r/Some v) (equal (a/der-encode v) (r/Some b))) ((r/None) nil)) errors)))))
+
+;; Check malformed inputs and BER alternatives against the strict entrypoint.
+(def- rejects ((hexes (list str)) (errors (list str))) -> (list str)
+  (if (null hexes) errors
+    (rejects (cdr hexes) (check (cat "reject " (car hexes)) (r/none-p (a/der-decode (hex-bytes (car hexes)))) errors))))
+
+;; Test ASN.1 canonical primitives, all four classes, and high-tag/minimal-length boundaries.
+(def- wire-suite ((errors (list str))) -> (list str)
+  (->> errors
+    (rounds '("010100" "0101ff" "02020080" "0202ff7f" "030100" "03020780" "0402ff00" "0500"
+              "0603883703" "070162" "090380ff03" "090143" "0a017f" "0c04f09f9880" "0d028100"
+              "1203302031" "13032b2f3f" "140161" "150162" "1602007f" "170d3234303232393030303030305a"
+              "180f32303030303232393030303030305a" "190161" "1a013f" "1b0161" "1c040001f600" "1e0200e9"
+              "3000" "310405000500" "3106020101020102" "5f1f00" "bf810003020100" "df81800000"
+              "df87ffffffffffff7f00"))
+    (rejects '("" "00" "0000" "ff" "050000" "050100" "010101" "01017f" "0100" "0200" "0202007f"
+               "0202ff80" "0300" "030101" "03020800" "03020301" "0600" "060180" "060181" "06028000"
+               "048100" "04820080" "048401000000" "04850100000000" "30800000" "24800401000000" "1000"
+               "1f1000" "9f801f00" "df888080808080800000" "bf1f01ff" "30020501" "3106020102020101"
+               "090381ff02" "090383010104" "0a02ffff" "0c02c080" "0c03eda080" "30060c01c2030100"
+               "160180" "130140" "180f31393030303232393030303030305a" "170d3234303233303030303030305a"
+               "170d3234313330323030303030305a" "180f32303030303232393030303030302b" "1c0400110000" "1e02d800"))))
+
+;; Exercise built-in schemas and newer universal types in addition to certificate types.
+(def- extra-types ((errors (list str))) -> (list str)
+  (->> errors
+    (rounds '(
+               "280606012a810161" "2b06a00285008200" "3d06a00285008200"
+               "0a01ff" "0908032d31392e452b30" "0e0a323032342d30322d3239"
+               "0e1d323032342d30322d32395431353a32373a34362e3530302b30343a3135" "1f1f083230323430323239" "1f2006323430303030"
+               "1f210e3230323430323239323430303030" "1f220932394d54302e30304d" "1f2204332e3557"
+               "1f230a2f322f466f6f2fe4be8b" "1f240ae4be8b2f612d622f3432"
+               "2b0ca008a00680012a81012a8200" "2b0ca008a30680010181012a8200" "3d0ca008a00680012a81012a8200"
+               "0e19323032342d30322d32395431353a32373a34362b30303a3330" "0e19323032342d30322d32395431353a32373a34362d30303a3330"))
+    (rejects '(
+                "28028100" "280606012a820101" "2b06a00285008100"
+                "3d06a0028500a200" "09070331302e452b30" "090603312e452b31"
+                "0e0a323032342d30322d3330" "0e1b323032342d30322d32395431353a32373a34362e352b30343a3030" "1f1f083230323430323330"
+                "1f2006323430303031" "1f210e3230323430323239323430313030" "1f220430593244"
+                "1f2207322e3559543148" "1f23072f322f2f466f6f" "1f23092f322f61622d2d6364"
+                "1f24023031"
+                "2b0ca008a00606012a06012a8200" "2b0ca008a30602010106012a8200" "3d0ca008a00606012a06012a8200"
+                "2b0da009a3078002000181012a8200" "2b0da009a0078002802a81012a8200"
+                "0e16323032342d30322d32395431353a32373a34362d3030" "0e16323032342d30322d32395431353a32373a34362b3030"))))
+
+;; Verify integer accessors preserve exact signed values across the fixnum boundary.
+(def- integer-cases ((errors (list str))) -> (list str)
+  (->> errors
+    (check "minimal +128" (match (a/der-integer 128) ((r/Some v) (equal (a/der-encode v) (r/Some (hex-bytes "02020080")))) ((r/None) nil)))
+    (check "minimal -129" (match (a/der-integer -129) ((r/Some v) (equal (a/der-encode v) (r/Some (hex-bytes "0202ff7f")))) ((r/None) nil)))
+    (check "very large signed bytes"
+      (match (a/der-integer -10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
+        ((r/Some v) (equal (a/der-integer-value v)
+                        (r/Some -10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)))
+        ((r/None) nil)))))
+
+;; Check that explicit SET and SET OF ordering differ where tag form bits differ.
+(def- ordering-cases ((errors (list str))) -> (list str)
+  (let* ((fields (r/some-val (a/asn1opts-with-set-order (a/asn1-opts) 'fields)))
+         (primitive (r/some-val (a/asn1-primitive 2 1 "")))
+         (constructed (r/some-val (a/asn1-constructed 2 0 nil)))
+         (v (r/some-val (a/asn1-constructed 0 17 (list primitive constructed))))
+         (dupe (r/some-val (a/asn1-constructed 0 17 (list primitive primitive)))))
+    (->> errors
+      (check "SET OF sorts complete TLVs" (equal (a/der-encode v) (r/Some (hex-bytes "31048100a000"))))
+      (check "SET fields ignore constructed bit" (equal (a/der-encode-opts v fields) (r/Some (hex-bytes "3104a0008100"))))
+      (check "SET fields reject lexical-only order" (r/none-p (a/der-decode-opts (hex-bytes "31048100a000") fields)))
+      (check "SET OF accepts repeated values" (r/some-p (a/der-encode dupe)))
+      (check "SET fields reject duplicate tags" (r/none-p (a/der-encode-opts dupe fields))))))
+
+;; Check dotted OIDs, multi-octet fused arcs, and invalid lexical alternatives.
+(def- oid-cases ((errors (list str))) -> (list str)
+  (let ((big "2.10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")
+        (edges "2.1152921504606846975.4503599627370495.4503599627370496.576460752303423487.576460752303423488.1152921504606846976.0.127.128"))
+    (->> errors
+      (check "RSA SHA-256 OID bytes" (equal (a/oid-encode "1.2.840.113549.1.1.11") (r/Some (hex-bytes "2a864886f70d01010b"))))
+      (check "big fused OID round-trip" (match (a/oid-encode big) ((r/Some raw) (equal (a/oid-decode raw) (r/Some big))) ((r/None) nil)))
+      (check "machine-word arc boundaries" (match (a/oid-encode edges) ((r/Some raw) (equal (a/oid-decode raw) (r/Some edges))) ((r/None) nil)))
+      (check "invalid dotted OIDs" (and (r/none-p (a/oid-encode "0.40")) (r/none-p (a/oid-encode "1.02.3"))
+                                      (r/none-p (a/oid-encode "2.42.")) (r/none-p (a/oid-encode "2.42.+2"))
+                                      (r/none-p (a/oid-encode 'not-text)))))))
+
+;; Exercise malformed vectors, exact BigInts, and improper tails without a try capability.
+(def- forged-cases ((errors (list str))) -> (list str)
+  (let* ((bad-opts (parse-lisp "#(asn1-options 4611686018427387904 128 200000 of)"))
+         (bad-node (parse-lisp "#(__struct_asn1/der 0 -4611686018427387904 \"\")"))
+         (bad-child (parse-lisp "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\") . 4))"))
+         (bad-boolean (parse-lisp "#(__struct_asn1/der 0 1 \"x\")"))
+         (bad-view (parse-lisp "#(x509-view -4611686018427387904 nil nil nil nil nil nil nil nil)"))
+         (big 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000))
+    (->> errors
+      (check "forged opts" (and (r/none-p (a/asn1opts-max-bytes bad-opts)) (r/none-p (a/der-decode-opts "" bad-opts))
+                             (r/none-p (a/der-encode-opts bad-node bad-opts)) (r/none-p (a/asn1opts-with-max-nodes bad-opts 7))))
+      (check "forged arity and fields" (and (r/none-p (a/asn1-content (parse-lisp "#(__struct_asn1/der 0 5)")))
+                                        (r/none-p (a/asn1-tag bad-node)) (r/none-p (a/der-encode bad-view))
+                                        (r/none-p (a/x509-version bad-view)) (r/none-p (a/x509-san-dns bad-view))
+                                        (r/none-p (a/spki-key-bytes 'spki-view)) (r/none-p (a/pem-bytes (cons 1 2)))))
+      (check "forged nested shape" (and (r/none-p (a/der-encode bad-child)) (r/none-p (a/der-encode bad-boolean))))
+      (check "limits never narrow large values" (and (r/none-p (a/asn1opts-with-max-bytes (a/asn1-opts) big))
+                                                 (r/none-p (a/asn1opts-with-max-depth (a/asn1-opts) (- 0 big)))
+                                                 (r/none-p (a/asn1-primitive big 0 "")))))))
+
+;; Fill short boundary fixtures without a host tool or a linear recursion stack.
+(def- fill ((piece str) (n i64)) -> str
+  (if (fx= n 0) ""
+    (let ((half (fill piece (fxshr n 1))))
+      (if (fx= (fxand n 1) 0) (cat half half) (cat half half piece)))))
+
+;; Build only the certificate envelope so tests can inject values the inspector did not produce.
+(type (ForgedCert a b c) (tuple sym i64 str str a b str str bool c))
+
+;; Put untrusted values at the exact offsets of one certificate view.
+(def- (forged-cert a b c) ((issuer a) (subject b) (extensions c)) -> (ForgedCert a b c)
+  (vec 'x509-view 3 "01" "1.3.101.112" issuer subject "20240101000000Z" "20250101000000Z" nil extensions))
+
+;; Exercise every collection projection on proper lists, wrong members, and improper tails.
+(def- forged-x509-lists ((errors (list str))) -> (list str)
+  (let* ((dns (hex-bytes "551d11")) (eku (hex-bytes "551d25"))
+         (bad-name (map 1 '("wrong key")))
+         (bad-dn (map "CN" (cons "ok" 1)))
+         (bad-san (vec '("ok.test") '("192.0.2.1") (list 77)))
+         (dotted-san (vec '("ok.test") (cons "192.0.2.1" 1) '("https://ok.test")))
+         (bad (forged-cert bad-name bad-dn (map dns (cons t bad-san) eku (cons nil (cons "1.2.3" 1)))))
+         (mixed (forged-cert (map "CN" (list 77)) (map "CN" "not a list")
+                            (map dns (cons nil dotted-san) eku (cons t (list 77)))))
+         (good (forged-cert (map "CN" '("ok.test")) (map "CN" '("ok.test"))
+                           (map dns (cons t (vec '("ok.test") '("192.0.2.1") '("https://ok.test")))
+                                eku (cons nil '("1.2.3"))))))
+    (->> errors
+      (check "forged DN map keys and entries" (and (r/none-p (a/x509-issuer bad)) (r/none-p (a/x509-subject bad))
+                                                    (r/none-p (a/x509-issuer mixed)) (r/none-p (a/x509-subject mixed))))
+      (check "forged SAN and EKU lists" (and (r/none-p (a/x509-san-dns bad)) (r/none-p (a/x509-san-uris bad))
+                                              (r/none-p (a/x509-san-ips mixed)) (r/none-p (a/x509-ext-key-usage mixed))
+                                              (r/none-p (a/x509-ext-key-usage bad))))
+      (check "well-shaped collection views" (and (r/some-p (a/x509-issuer good)) (r/some-p (a/x509-subject good))
+                                                   (equal (a/x509-san-dns good) (r/Some '("ok.test")))
+                                                   (equal (a/x509-ext-key-usage good) (r/Some '("1.2.3"))))))))
+
+;; Test text canonicality and the exact signed DER boundary independently of the decimal checker.
+(def- forged-basic-cases ((errors (list str))) -> (list str)
+  (let* ((oid (hex-bytes "551d13"))
+         (zeroes (parse-lisp "#(basic-view t \"0001\")"))
+         (not-ca (parse-lisp "#(basic-view nil \"1\")"))
+         (node (r/some-val (a/asn1-primitive 0 2 (cat (bytes-byte 127) (fill (bytes-byte 255) 1023)))))
+         (largest (r/some-val (a/der-integer-value node)))
+         (limit (vec 'basic-view t (str largest)))
+         (above (vec 'basic-view t (str (+ (int largest) 1))))
+         (wide (vec 'basic-view t (fill "9" 2467))))
+    (->> errors
+      (check "reject leading zero and inconsistent CA" (and (r/none-p (a/basic-constraints-path-len zeroes))
+                                                              (r/none-p (a/basic-constraints-ca? not-ca))
+                                                              (r/none-p (a/x509-basic-constraints (forged-cert nil nil (map oid (cons nil zeroes)))))
+                                                              (r/none-p (a/x509-basic-constraints (forged-cert nil nil (map oid (cons nil not-ca)))))))
+      (check "enforce exact pathLen signed INTEGER limit" (and (fx= (len (str largest)) 2466)
+                                                                (equal (a/basic-constraints-path-len limit) (r/Some largest))
+                                                                (r/none-p (a/basic-constraints-path-len above))
+                                                                (r/none-p (a/basic-constraints-path-len wide))
+                                                                (r/none-p (a/x509-basic-constraints (forged-cert nil nil (map oid (cons t above))))))))))
+
+;; Assemble canonical lengths for a small synthetic certificate carrying a boundary-sized SAN.
+(def- fixture-tlv ((tag i64) (body str)) -> str
+  (let ((n (len body)))
+    (cat (bytes-byte tag)
+         (cond ((fx< n 128) (bytes-byte n))
+               ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+               (else (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte n))))
+         body)))
+
+;; Use an Ed25519 certificate envelope with a single dNSName and synthetic key/signature bytes.
+(def- dns-certificate ((dns str)) -> str
+  (let* ((alg (hex-bytes "300506032b6570"))
+         (name (hex-bytes "300c310a300806035504030c0161"))
+         (validity (hex-bytes "301e170d3236313230353139333930365a170d3236313230373139333930365a"))
+         (spki (cat (hex-bytes "302a300506032b6570032100") (fill (bytes-byte 0) 32)))
+         (extensions (fixture-tlv 163 (fixture-tlv 48 (fixture-tlv 48
+                        (cat (hex-bytes "0603551d11") (fixture-tlv 4 (fixture-tlv 48 (fixture-tlv 130 dns))))))))
+         (tbs (fixture-tlv 48 (cat (hex-bytes "a003020102020101") alg name validity name spki extensions))))
+    (fixture-tlv 48 (cat tbs alg (hex-bytes "034100") (fill (bytes-byte 0) 64)))))
+
+;; A trailing root dot may take the presentation to 254 bytes, not an extra label byte.
+(def- dns-length-cases ((errors (list str))) -> (list str)
+  (let* ((prefix (cat (fill "a" 63) "." (fill "b" 63) "." (fill "c" 63) "."))
+         (plain (cat prefix (fill "d" 61))) (rooted (cat plain ".")))
+    (check "DNS SAN wire-length boundary"
+      (and (r/some-p (a/x509-parse (dns-certificate plain)))
+           (r/some-p (a/x509-parse (dns-certificate rooted)))
+           (r/none-p (a/x509-parse (dns-certificate (cat plain "d"))))) errors)))
+
+;; Check exact budgets on both decode and expanded encode.
+(def- bounds ((errors (list str))) -> (list str)
+  (let* ((s (hex-bytes "3006050005000500")) (v (r/some-val (a/der-decode s))) (o (a/asn1-opts))
+         (small (r/some-val (a/asn1opts-with-max-bytes o 7)))
+         (shallow (r/some-val (a/asn1opts-with-max-depth o 1)))
+         (few (r/some-val (a/asn1opts-with-max-nodes o 3))))
+    (->> errors
+      (check "byte cap decode and encode" (and (r/none-p (a/der-decode-opts s small)) (r/none-p (a/der-encode-opts v small))))
+      (check "depth cap decode and encode" (and (r/none-p (a/der-decode-opts s shallow)) (r/none-p (a/der-encode-opts v shallow))))
+      (check "node cap decode and encode" (and (r/none-p (a/der-decode-opts s few)) (r/none-p (a/der-encode-opts v few)))))))
+
+;; Validate PEM line wrapping, pad bits, labels, and exact bundle boundaries.
+(def- pem-cases ((errors (list str))) -> (list str)
+  (let* ((one "-----BEGIN TEST LABEL-----\nZg==\n-----END TEST LABEL-----\n")
+         (two "-----BEGIN NEXT-----\r\nZm8=\r\n-----END NEXT-----\r\n")
+         (body "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM")
+         (want "-----BEGIN TEST-----\nMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktM\nTQ==\n-----END TEST-----\n"))
+    (->> errors
+      (check "canonical wrapping" (equal (a/pem-encode "TEST" body) (r/Some want)))
+      (check "single block" (match (a/pem-decode one)
+                              ((r/Some b) (and (equal (a/pem-label b) (r/Some "TEST LABEL")) (equal (a/pem-bytes b) (r/Some "f"))))
+                              ((r/None) nil)))
+      (check "bundle and CRLF" (match (a/pem-decode-all (cat one "\n" two))
+                                ((r/Some xs) (and (fx= (len xs) 2) (equal (a/pem-bytes (car (cdr xs))) (r/Some "fo"))))
+                                ((r/None) nil)))
+      (check "no junk or mixed boundaries" (and (r/none-p (a/pem-decode (cat one two)))
+                                             (r/none-p (a/pem-decode-all (cat one "JUNK" two)))
+                                             (r/none-p (a/pem-decode "-----BEGIN A-----\nZg==\n-----END B-----\n"))
+                                             (r/none-p (a/pem-encode "A--B" "f"))))
+      (check "invalid padding and whitespace" (and (r/none-p (a/pem-decode "-----BEGIN A-----\nZh==\n-----END A-----\n"))
+                                                (r/none-p (a/pem-decode "-----BEGIN A-----\nZm9=\n-----END A-----\n"))
+                                                (r/none-p (a/pem-decode "-----BEGIN A-----\n Zg==\n-----END A-----\n")))))))
+
+;; Replace an equal-width fixture slice, leaving outer DER lengths intact.
+(def- change ((der str) (from str) (to str)) -> str
+  (let ((i (string-find der from 0)))
+    (if (or (fx< i 0) (not (fx= (len from) (len to)))) ""
+      (cat (sub der 0 i) to (sub der (fx+ i (len from)) (len der))))))
+
+;; Check every exposed certificate field and the important RFC 5280 schema rejections.
+(def- cert-cases ((errors (list str))) -> (list str)
+  (let* ((der (certificate-fixture)) (p (a/x509-parse der))
+         (spki-der (hex-bytes "302a300506032b6570032100b4cdb22608e7ef5054c8cba720d094bdfbdd28976bce4bfba9b257c6c2457005"))
+         (spki (a/spki-parse spki-der))
+         (dn (map "CN" '("fixture.test") "O" '("Alien") "OU" '("Codec") "C" '("US") "ST" '("CA") "L" '("Menlo Park"))))
+    (->> errors
+      (check "real Ed25519 metadata" (match p
+        ((r/Some v)
+         (and (equal (a/x509-version v) (r/Some 3)) (equal (a/x509-serial-hex v) (r/Some "012345"))
+              (equal (a/x509-sig-alg-oid v) (r/Some "1.3.101.112")) (equal (a/x509-issuer v) (r/Some dn))
+              (equal (a/x509-subject v) (r/Some dn)) (equal (a/x509-not-before v) (r/Some "20261205193906Z"))
+              (equal (a/x509-not-after v) (r/Some "20261207193906Z"))
+              (equal (a/x509-spki-alg-oid v) (r/Some "1.3.101.112"))
+              (match spki ((r/Some s) (and (equal (a/spki-alg-oid s) (a/x509-spki-alg-oid v))
+                                       (equal (a/spki-key-bytes s) (a/x509-spki-key-bytes v)))) ((r/None) nil))
+              (match (a/x509-basic-constraints v)
+                ((r/Some b) (and (equal (a/basic-constraints-ca? b) (r/Some t))
+                              (equal (a/basic-constraints-path-len b) (r/Some 1)))) ((r/None) nil))
+              (equal (a/x509-key-usage v) (r/Some 97))
+              (equal (a/x509-ext-key-usage v) (r/Some '("1.3.6.1.5.5.7.3.1" "1.3.6.1.5.5.7.3.2")))
+              (equal (a/x509-san-dns v) (r/Some '("fixture.test")))
+              (equal (a/x509-san-ips v) (r/Some '("192.0.2.1" "2001:db8::1")))
+              (equal (a/x509-san-uris v) (r/Some '("https://fixture.test/")))))
+        ((r/None) nil)))
+      (check "PEM certificate" (match (a/pem-encode "CERTIFICATE" der) ((r/Some s) (equal (a/x509-parse-pem s) p)) ((r/None) nil)))
+      (check "duplicate ext / omitted false / malformed critical / invalid SPKI"
+        (and (r/none-p (a/x509-parse (change der (hex-bytes "0603551d25") (hex-bytes "0603551d13"))))
+             (r/none-p (a/x509-parse (change der (hex-bytes "551d130101ff") (hex-bytes "551d13010100"))))
+             (r/none-p (a/x509-parse (change der (hex-bytes "551d130101ff04083006") (hex-bytes "551d130101ff04083106"))))
+             (r/none-p (a/x509-parse (change der (hex-bytes "551d130101ff") (hex-bytes "551d630101ff"))))
+             (r/none-p (a/spki-parse (change spki-der (hex-bytes "032100") (hex-bytes "032101")))))))))
+
+;; Run all zero-capability conformance and forged-input tests.
+(def main () -> str
+  (let ((errors (->> nil wire-suite extra-types integer-cases ordering-cases oid-cases forged-cases
+                    forged-x509-lists forged-basic-cases dns-length-cases bounds pem-cases cert-cases)))
+    (if (null errors) "ALL_TESTS_PASSED" (cat "FAIL: " (string-join (reverse errors) ", ")))))

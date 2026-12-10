@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; H3: concrete 0-arity struct inside alias body is not captured by enclosing function type parameter.
+(struct Y (v i64))
+(type (Wrap x) (pair x Y))
+(def (f Y) ((p (Wrap i64))) -> Y (cdr p))
+(def main () (f (cons 1 (make-Y 9))))

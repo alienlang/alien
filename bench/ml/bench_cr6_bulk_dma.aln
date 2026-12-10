@@ -1,0 +1,199 @@
+;;; CR6 bulk DMA benchmark: ABBA-interleaved per-tensor V1 calls (A) versus the bulk
+;;; multi-tensor path (B) on one CUDA (or CPU) daemon, for 2/4/53-tensor batches and
+;;; 8-32 MiB H2D + D2H transfers. Reports mean microseconds, speedups and effective GB/s.
+;;; Set ALIEN_ML_RT_BIN to a prebuilt daemon (default: rt-build-daemon) and
+;;; ALIEN_ML_BENCH_BACKEND=cpu for a CPU-only run. Run under the designated GPU lock:
+;;; build/alien -O2 --lib-dir lib --file bench/ml/bench_cr6_bulk_dma.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Bridge the legacy runtime Result at the benchmark boundary.
+(def- legacy ((x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+;; Unwrap a typed bulk result inside the benchmark's cleanup boundary.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; One workload: upload inputs, their persistent targets, download handles and byte counts.
+(struct Work (xs (list bulk/BulkTensor)) (hs (list i64)) (out (list i64)) (down-bytes i64))
+
+;; Build k f32 tensors of the given byte size with distinct contents (untimed).
+(def- tensors ((k i64) (bytes i64) (acc (list bulk/BulkTensor))) -> (list bulk/BulkTensor)
+  (if (fx= k 0) acc
+    (tensors (fx- k 1) bytes
+             (cons (bulk/make-bulktensor "f32" (fx/ bytes 4) (s/repeat (bytes-u32 (fx+ 1065353216 k)) (fx/ bytes 4)))
+                   acc))))
+
+;; Build the 26-table CR5 request shape: IDs, offsets and one dense feature tensor.
+(def- request53 ((i i64) (xs (list bulk/BulkTensor))) -> (list bulk/BulkTensor)
+  (if (fx= i 26)
+    (cons (bulk/make-bulktensor "f32" 32 (s/repeat (bytes-u32 1065353216) 32)) xs)
+    (request53 (fx+ i 1)
+               (cons (bulk/make-bulktensor "i64" 16 (s/repeat (cat (bytes-u32 i) (bytes-u32 0)) 16))
+                     (cons (bulk/make-bulktensor "i32" 16 (s/repeat (bytes-u32 i) 16)) xs)))))
+
+;; Upload each tensor with the single-tensor public API, in order.
+(def- single-all ((sess rt/RtSession) (xs (list bulk/BulkTensor))) -> bool (!io !fs !net !try)
+  (if (null xs) t
+    (let ((x (car xs)))
+      (legacy (rt/rt-upload-bytes sess (bulk/bulktensor-dtype x) (bulk/bulktensor-numel x) (bulk/bulktensor-bytes x)))
+      (single-all sess (cdr xs)))))
+
+;; Download each handle with the single-tensor public API and sum the byte counts.
+(def- single-down ((sess rt/RtSession) (hs (list i64)) (n i64)) -> i64 (!io !fs-ro !net !try)
+  (if (null hs) n
+    (single-down sess (cdr hs) (fx+ n (len (legacy (rt/rt-download-bytes sess (car hs))))))))
+
+;; Time a fresh-allocation upload; the epoch that recycles its slots is excluded.
+(def- time-new ((sess rt/RtSession) (xs (list bulk/BulkTensor)) (multi bool)) -> i64 (!io !fs !net !try)
+  (legacy (rt/rt-epoch-push sess))
+  (let* ((t0 (sys-time-ns))
+         (_ (if multi (value (bulk/rt-upload-multi-bytes sess xs)) (single-all sess xs)))
+         (dt (fx- (sys-time-ns) t0)))
+    (legacy (rt/rt-epoch-pop sess nil))
+    dt))
+
+;; Time an in-place update of persistent targets (no allocation, no epoch).
+(def- time-into ((sess rt/RtSession) (hs (list i64)) (xs (list bulk/BulkTensor))) -> i64 (!io !fs !net !try)
+  (let ((t0 (sys-time-ns)))
+    (value (bulk/rt-upload-multi-into sess hs xs))
+    (fx- (sys-time-ns) t0)))
+
+;; Touch the first and last byte of every borrowed view so the readback is observed.
+(def- touch-views ((vs (list bulk/ArenaView)) (n i64)) -> i64 !fs-ro
+  (if (null vs) n
+    (let* ((v (car vs)) (sz (bulk/arenaview-size v)))
+      (if (fx> sz 0)
+        (progn (bulk/arena-read-bytes v 0 1) (bulk/arena-read-bytes v (fx- sz 1) 1)))
+      (touch-views (cdr vs) (fx+ n sz)))))
+
+;; Sum the owned snapshot sizes, touching the last byte of each non-empty view.
+(def- view-bytes ((vs (list bulk/BulkView)) (n i64)) -> i64
+  (if (null vs) n
+    (let* ((b (bulk/bulkview-bytes (car vs))) (k (slice-len b)))
+      (if (and (fx> k 0) (fx< (slice-ref b (fx- k 1)) 0)) (error "bad byte"))
+      (view-bytes (cdr vs) (fx+ n k)))))
+
+;; Total payload bytes of a tensor list.
+(def- payload ((xs (list bulk/BulkTensor)) (n i64)) -> i64
+  (if (null xs) n (payload (cdr xs) (fx+ n (len (bulk/bulktensor-bytes (car xs)))))))
+
+;; Time a download in one of three modes: 0 single calls, 1 owned bulk snapshot, 2 scoped arena view.
+(def- time-down ((sess rt/RtSession) (hs (list i64)) (mode i64) (want i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (n (cond
+              ((fx= mode 0) (single-down sess hs 0))
+              ((fx= mode 1) (view-bytes (value (bulk/rt-download-multi-bytes sess hs)) 0))
+              (t (value (bulk/rt-with-download-multi-arena sess hs (lambda ((vs (list bulk/ArenaView))) (touch-views vs 0)))))))
+         (dt (fx- (sys-time-ns) t0)))
+    (if (fx= n want) dt (error "download byte count mismatch"))))
+
+;; Dispatch one timed step: 0 single uploads, 1 UPLOAD_MULTI, 2 UPLOAD_MULTI_INTO,
+;; 3 single downloads, 4 owned DOWNLOAD_MULTI, 5 scoped arena view.
+(def- step ((sess rt/RtSession) (w Work) (op i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (cond
+    ((fx= op 0) (time-new sess (work-xs w) nil))
+    ((fx= op 1) (time-new sess (work-xs w) t))
+    ((fx= op 2) (time-into sess (work-hs w) (work-xs w)))
+    (t (time-down sess (work-out w) (fx- op 3) (work-down-bytes w)))))
+
+;; Display name of a step.
+(def- op-name ((op i64)) -> str
+  (at (vec "single" "UPLOAD_MULTI" "UPLOAD_MULTI_INTO" "single" "DOWNLOAD_MULTI owned" "DOWNLOAD_MULTI_ARENA view") op))
+
+;; Sum n timed runs of one step.
+(def- run-n ((sess rt/RtSession) (w Work) (op i64) (n i64) (acc i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (fx= n 0) acc (run-n sess w op (fx- n 1) (fx+ acc (step sess w op)))))
+
+;; Format num/den with two decimals (e.g. microseconds from ns, speedups, GB/s from bytes/ns).
+(def- ratio ((num i64) (den i64)) -> str
+  (let* ((c (fx/ (fx* num 100) (if (fx> den 0) den 1)))
+         (frac (fxmod c 100)))
+    (cat (str (fx/ c 100)) (if (fx< frac 10) ".0" ".") (str frac))))
+
+;; Run A B B A blocks of n samples each and print means, speedup and effective bandwidth.
+(def- abba ((sess rt/RtSession) (w Work) (label str) (a i64) (b i64) (n i64) (bytes i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((_warm (fx+ (run-n sess w a 3 0) (run-n sess w b 3 0)))
+         (a1 (run-n sess w a n 0)) (b1 (run-n sess w b n 0)) (b2 (run-n sess w b n 0)) (a2 (run-n sess w a n 0))
+         (ta (fx/ (fx+ a1 a2) (fx* 2 n))) (tb (fx/ (fx+ b1 b2) (fx* 2 n))))
+    (print (cat label ": " (op-name a) " " (ratio ta 1000) " us -> " (op-name b) " " (ratio tb 1000)
+                " us, speedup=" (ratio ta tb) "x, GB/s " (ratio bytes ta) " -> " (ratio bytes tb)))
+    tb))
+
+;; Fresh-upload, in-place and download comparisons for one small or medium batch.
+(def- small-case ((sess rt/RtSession) (label str) (xs (list bulk/BulkTensor)) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bytes (payload xs 0))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (w (make-work xs hs hs bytes)))
+    (abba sess w (cat label " H2D new") 0 1 n bytes)
+    (abba sess w (cat label " H2D into") 0 2 n bytes)
+    (abba sess w (cat label " D2H") 3 4 n bytes)
+    (legacy (rt/rt-epoch-pop sess nil))
+    (legacy (rt/rt-epoch-push sess))
+    t))
+
+;; Large H2D and D2H of k tensors each, printing the end-to-end bulk H2D+D2H bandwidth.
+(def- large-case ((sess rt/RtSession) (label str) (k i64) (up-each i64) (down-each i64) (n i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((xs (tensors k up-each nil))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (out (value (bulk/rt-upload-multi-bytes sess (tensors k down-each nil))))
+         (up-bytes (fx* k up-each))
+         (down-bytes (fx* k down-each))
+         (w (make-work xs hs out down-bytes))
+         (_new (abba sess w (cat label " H2D new") 0 1 n up-bytes))
+         (up (abba sess w (cat label " H2D into") 0 2 n up-bytes))
+         (owned (abba sess w (cat label " D2H owned") 3 4 n down-bytes))
+         (view (abba sess w (cat label " D2H view") 3 5 n down-bytes))
+         (total (fx+ up-bytes down-bytes)))
+    (print (cat label " E2E H2D+D2H (into+view): " (ratio (fx+ up view) 1000) " us, "
+                (ratio total (fx+ up view)) " GB/s; (into+owned): "
+                (ratio (fx+ up owned) 1000) " us, " (ratio total (fx+ up owned)) " GB/s"))
+    (legacy (rt/rt-epoch-pop sess nil))
+    (legacy (rt/rt-epoch-push sess))
+    t))
+
+;; Small and medium batches: 2, 4 and 53 tensors from 64 B to 64 KiB each.
+(def- bench-small ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (small-case sess "2x64B" (tensors 2 64 nil) 400)
+  (small-case sess "2x4KiB" (tensors 2 4096 nil) 400)
+  (small-case sess "2x64KiB" (tensors 2 65536 nil) 200)
+  (small-case sess "4x64B" (tensors 4 64 nil) 400)
+  (small-case sess "4x4KiB" (tensors 4 4096 nil) 400)
+  (small-case sess "4x64KiB" (tensors 4 65536 nil) 200)
+  (small-case sess "53-tensor" (request53 0 nil) 200))
+
+;; Large transfers: 8-32 MiB single tensors, the TBE request/response shape and a staged 4-piece frame.
+(def- bench-large ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (large-case sess "8MiB" 1 8388608 8388608 12)
+  (large-case sess "16MiB" 1 16777216 16777216 8)
+  (large-case sess "32MiB" 1 33554432 33554432 6)
+  (large-case sess "TBE 8MiB+13.6MB" 1 8388608 13631488 12)
+  (large-case sess "4x2MiB staged" 4 2097152 2097152 12))
+
+;; Run the selected groups (ALIEN_ML_BENCH_ONLY=small|large) inside one epoch.
+(def- bench ((sess rt/RtSession) (only str)) -> bool (!io !fs !fs-ro !net !try)
+  (legacy (rt/rt-epoch-push sess))
+  (if (equal only "large") t (bench-small sess))
+  (if (equal only "small") t (bench-large sess))
+  (legacy (rt/rt-epoch-pop sess nil))
+  t)
+
+;; Start one daemon and reap it even after a failed measurement.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
+         (backend (sh/getenv-or "ALIEN_ML_BENCH_BACKEND" "cuda"))
+         (only (sh/getenv-or "ALIEN_ML_BENCH_ONLY" ""))
+         ((sess rt/RtSession) (legacy (rt/rt-start bin backend)))
+         (run (xa-try (lambda () (bench sess only))))
+         (stop (rt/rt-stop sess)))
+    (cond
+      ((not (equal stop (cons 'ok 0))) (error (cat "daemon shutdown failed: " (str stop))))
+      ((not (eq (at run 0) 'ok)) (error (str (at run 1))))
+      (t (print (cat "CR6 bulk DMA bench done: " backend)) 0))))

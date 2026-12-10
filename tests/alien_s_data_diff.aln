@@ -1,0 +1,191 @@
+;; Differential test fixture for typed Alien-S migrated data leaf kernels:
+;;   - rt_w1d_eq_bytes_raw (via rt_w1d_slice_eq_range, rt_b_slice_eq, rt_str_range_eq, rt_b_string_eq_at)
+;;   - rt_w1d_find_byte_raw (via rt_b_u8_vec_find, preserving rt_w1d_sb_charge fuel accounting)
+;;   - rt_w1d_cmp_bytes regression check (via map-keys)
+;; Must produce identical stdout across x86-64 and --target aarch64-linux, under -O1, -O2, and --gc-size 65536.
+
+;; Opaque identity helper to prevent constant folding in runtime error tests.
+(def id (x) x)
+
+;; Execute a thunk under `xa-try`, tagging success as `(ok val)` or failure as `(err msg)`.
+(def try-tag (thunk) !try
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok) (list 'ok (at r 1)) (list 'err (at r 1)))))
+
+;; Build a 4-byte raw string from four unsigned byte values (including high bytes >= 128).
+(def make-high-str (a b c d)
+  (bytes-concat (list (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d))))
+
+;; Exercise `rt_b_slice_eq` across strings, slices, high bytes, empty ranges, and type errors.
+(def test-slice-eq () !try
+  (let* ((s "xxabcdefyy")
+         (s2 "zzabcdefww")
+         (sl1 (slice s 2 8))
+         (sl2 (slice s2 2 8))
+         (sl-same (slice s 2 8))
+         (sl-diff-first (slice "zzXbcdefww" 2 8))
+         (sl-diff-mid (slice "zzabcXefww" 2 8))
+         (sl-diff-last (slice "zzabcdeXww" 2 8))
+         (sl-short (slice s 2 7))
+         (sl-empty1 (slice s 4 4))
+         (sl-empty2 (slice s2 0 0))
+         (hi1 (make-high-str 0 127 128 255))
+         (hi2 (make-high-str 0 127 128 255))
+         (hi3 (make-high-str 0 127 128 127)))
+    (list
+      (slice-eq sl1 sl2)
+      (slice-eq sl1 sl-same)
+      (slice-eq sl1 "abcdef")
+      (slice-eq "abcdef" sl2)
+      (slice-eq "abcdef" "abcdef")
+      (slice-eq sl1 sl-diff-first)
+      (slice-eq sl1 sl-diff-mid)
+      (slice-eq sl1 sl-diff-last)
+      (slice-eq sl1 sl-short)
+      (slice-eq sl-empty1 sl-empty2)
+      (slice-eq sl-empty1 "")
+      (slice-eq "" sl-empty2)
+      (slice-eq (slice hi1 0 4) (slice hi2 0 4))
+      (slice-eq (slice hi1 0 4) (slice hi3 0 4))
+      (slice-eq (slice hi1 0 3) (slice hi3 0 3))
+      (try-tag (lambda () (slice-eq (id 42) "abc")))
+      (try-tag (lambda () (slice-eq "abc" (id 42)))))))
+
+;; Exercise `-O2` fused `rt_str_range_eq` and unfused `-O1` `slice-eq`, including OOB/type errors.
+(def test-str-range-eq () !try
+  (let* ((s "0123456789")
+         (sub (slice s 1 9))
+         (hi1 (make-high-str 1 127 128 255))
+         (hi2 (make-high-str 1 127 128 254)))
+    (list
+      (slice-eq (slice s 2 6) "2345")
+      (slice-eq "2345" (slice s 2 6))
+      (slice-eq (slice s 2 6) "2346")
+      (slice-eq (slice s 2 6) "X345")
+      (slice-eq (slice s 2 6) "234")
+      (slice-eq (slice s 3 3) "")
+      (slice-eq (slice sub 1 5) "2345")
+      (slice-eq (slice sub 1 5) (slice s 2 6))
+      (slice-eq (slice hi1 0 4) hi1)
+      (slice-eq (slice hi1 0 4) hi2)
+      (slice-eq (slice hi1 0 3) (slice hi2 0 3))
+      (try-tag (lambda () (slice-eq (slice s -1 2) "01")))
+      (try-tag (lambda () (slice-eq (slice s 5 3) "")))
+      (try-tag (lambda () (slice-eq (slice s 0 11) "01234567890")))
+      (try-tag (lambda () (slice-eq (slice s 0 3) (id 99))))
+      (try-tag (lambda () (slice-eq (id 99) (slice s 0 3)))))))
+
+;; Exercise `-O2` fused `rt_map_get_str_range` -> `rt_w1d_slice_eq_range` map lookups.
+(def test-map-str-range () !try
+  (let* ((base "alpha:beta:gamma:beta2:delta")
+         (k-alpha (slice base 0 5))
+         (k-beta (slice base 6 10))
+         (k-gamma (slice base 11 16))
+         (k-empty (slice base 0 0))
+         (hi-a (make-high-str 10 128 255 0))
+         (hi-b (make-high-str 10 128 255 1))
+         (m0 (make-map))
+         (m1 (map-put m0 k-alpha 101))
+         (m2 (map-put m1 k-beta 202))
+         (m3 (map-put m2 k-gamma 303))
+         (m4 (map-put m3 k-empty 404))
+         (m5 (map-put m4 (slice hi-a 0 4) 505))
+         (m6 (map-put m5 "string-key" 606))
+         (q "XXalphaYYbetaZZgammaWW")
+         (q-sub (slice q 2 13))
+         (hi-copy (make-high-str 10 128 255 0)))
+    (list
+      (map-get m6 (slice base 0 5))
+      (map-get m6 (slice q 2 7))
+      (map-get m6 (slice q 9 13))
+      (map-get m6 (slice q 15 20))
+      (map-get m6 (slice q-sub 0 5))
+      (map-get m6 (slice q 4 4))
+      (map-get m6 (slice hi-copy 0 4))
+      (map-get m6 (slice hi-b 0 4))
+      (map-get m6 (slice "alphX" 0 5))
+      (map-get m6 (slice "string-key" 0 10))
+      (try-tag (lambda () (map-get m6 (slice q 0 99)))))))
+
+;; Exercise `rt_b_string_eq_at` across offsets, empty substrings, high bytes, and errors.
+(def test-string-eq-at () !try
+  (let* ((s "hello world!")
+         (hi (make-high-str 0 127 128 255))
+         (hi-sub (bytes-concat (list (bytes-byte 128) (bytes-byte 255))))
+         (hi-miss (bytes-concat (list (bytes-byte 128) (bytes-byte 127)))))
+    (list
+      (string-eq-at s 0 "hello")
+      (string-eq-at s 6 "world!")
+      (string-eq-at s 12 "")
+      (string-eq-at s 0 "")
+      (string-eq-at s 6 "world?")
+      (string-eq-at s 7 "world!")
+      (string-eq-at s -1 "h")
+      (string-eq-at s 13 "")
+      (string-eq-at hi 2 hi-sub)
+      (string-eq-at hi 2 hi-miss)
+      (try-tag (lambda () (string-eq-at (id 1) 0 "a")))
+      (try-tag (lambda () (string-eq-at s (id "x") "a")))
+      (try-tag (lambda () (string-eq-at s 0 (id 1)))))))
+
+;; Exercise `rt_b_u8_vec_find` across matches, misses, start bounds, high bytes, and type errors.
+(def test-u8-vec-find () !try
+  (let* ((v (u8-vec-from-list (list 0 10 127 128 255 10 42 255)))
+         (empty (u8-vec-make 0 0)))
+    (list
+      (u8-vec-find v 0 0)
+      (u8-vec-find v 10 0)
+      (u8-vec-find v 10 2)
+      (u8-vec-find v 10 6)
+      (u8-vec-find v 127 0)
+      (u8-vec-find v 128 0)
+      (u8-vec-find v 255 0)
+      (u8-vec-find v 255 5)
+      (u8-vec-find v 42 0)
+      (u8-vec-find v 99 0)
+      (u8-vec-find v 255 8)
+      (u8-vec-find empty 0 0)
+      (try-tag (lambda () (u8-vec-find v 0 -1)))
+      (try-tag (lambda () (u8-vec-find v 0 9)))
+      (try-tag (lambda () (u8-vec-find v -1 0)))
+      (try-tag (lambda () (u8-vec-find v 256 0)))
+      (try-tag (lambda () (u8-vec-find (id "nope") 0 0)))
+      (try-tag (lambda () (u8-vec-find v 0 (id "x")))))))
+
+;; Verify `u8-vec-find` preserves sandbox fuel accounting under `xa-jit-sandbox` (invoked via `--jit-aln`).
+(def test-u8-vec-find-sandbox-fuel () (!jit !try)
+  (let* ((code '((def run-find (n)
+                   (let ((v (u8-vec-make n 7)))
+                     (u8-vec-find v 99 0)))))
+         (ok-r (xa-jit-sandbox code "run-find" (list 64) "none" 1048576 10000))
+         (low-r (xa-jit-sandbox code "run-find" (list 4096) "none" 1048576 50)))
+    (list
+      (at ok-r 0)
+      (at ok-r 1)
+      (at low-r 0)
+      (at low-r 1))))
+
+;; Convert a 4-byte raw string into a list of its 4 unsigned byte codes for deterministic printable output.
+(def str4-codes (s)
+  (list (char-code-at s 0) (char-code-at s 1) (char-code-at s 2) (char-code-at s 3)))
+
+;; Regression check for `rt_w1d_cmp_bytes` via `map-keys` ordering on high-byte strings.
+(def test-cmp-bytes-regress ()
+  (let* ((a (make-high-str 1 127 128 255))
+         (b (make-high-str 1 128 0 0))
+         (c (make-high-str 1 127 128 254))
+         (m (map-put (map-put (map-put (make-map) b 2) a 1) c 3))
+         (ks (map-keys m)))
+    (list (str4-codes (nth 0 ks)) (str4-codes (nth 1 ks)) (str4-codes (nth 2 ks)))))
+
+;; Run all standalone differential test groups and print the combined result list.
+(def main () (!try !io)
+  (print (list
+    (test-slice-eq)
+    (test-str-range-eq)
+    (test-map-str-range)
+    (test-string-eq-at)
+    (test-u8-vec-find)
+    (test-cmp-bytes-regress))))
+
+(main)

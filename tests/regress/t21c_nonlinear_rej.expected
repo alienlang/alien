@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: nonlinear length (* m n): a length may multiply a variable only by a non-negative integer literal

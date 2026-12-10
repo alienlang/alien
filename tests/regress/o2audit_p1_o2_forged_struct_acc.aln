@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for opus-o2audit P1: -O2 struct/ADT accessor expansion must preserve return type guards on forged boxed structs/ADTs.
+(struct Cnt (n i64) (s str))
+(struct Box (s slice))
+(data Opt (Some (v i64)) None)
+(def get-n ((c Cnt)) (cnt-n c))
+(def bump ((c Cnt)) (fx+ (get-n c) 1))
+(def get-box-len ((b Box)) (slice-len (box-s b)))
+(def get-some ((o Opt)) (some-v o))
+(def id (x) x)
+
+(def main () !try
+  (list (bump (make-cnt 41 "ok"))
+        (let ((c (make-cnt 9 "hi"))) (fx+ (cnt-n c) (string-length (cnt-s c))))
+        (get-box-len (make-box (slice "hello" 1 4)))
+        (let ((o (Some 7))) (some-v o))
+        (xa-try (lambda () (bump (id (vec '__struct_cnt "zzzzzzzz" "s")))))
+        (xa-try (lambda () (cnt-n (id (vec '__struct_cnt "zzzzzzzz" "s")))))
+        (xa-try (lambda () (cnt-n (id (vec '__struct_cnt 41)))))
+        (xa-try (lambda () (get-box-len (id (vec '__struct_box 42)))))
+        (xa-try (lambda () (get-some (id (vec-set (Some 7) 1 "bad")))))))

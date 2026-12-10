@@ -1,0 +1,1790 @@
+
+;;; ============================================================================
+;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
+;;; ============================================================================
+
+;;; Options vec (15 slots):
+;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+;; Construct the default CLI options vector expected by xal-parse-cli.
+(def- xal-default-cli-opts () -> vec
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" ""))
+
+;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+(def xal-parse-cli ((args xal-StrList) (opts vec))
+  (cond
+    ((fx< (len opts) 11)
+     (values nil "Internal error: xal-parse-cli requires an 11-slot options vector"))
+    ((null args)
+     (values opts nil))
+    (t
+     (let ((flag (car args))
+           (rem (cdr args)))
+       (cond
+         ((or (equal flag "--help") (equal flag "-h"))
+          (values 'help nil))
+         ((equal flag "--self-test")
+          (xal-parse-cli rem (put opts 7 t)))
+         ((equal flag "--json")
+          (xal-parse-cli rem (put opts 6 t)))
+         ((equal flag "--verify-ir")
+          (xal-parse-cli rem (put opts 10 t)))
+         ((or (equal flag "-O2") (equal flag "--O2"))
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: -O2 requires a 14-slot options vector"))
+            ((equal (at opts 13) "acr-coop")
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 12 t)))))
+         ((equal flag "--acr")
+          (if (fx< (len opts) 14)
+            (values nil "Internal error: --acr requires a 14-slot options vector")
+            (xal-parse-cli rem (if (equal (at opts 13) "acr-coop") opts (put opts 13 "acr")))))
+         ((equal flag "--acr-coop")
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: --acr-coop requires a 14-slot options vector"))
+            ((at opts 12)
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 13 "acr-coop")))))
+         ((or (equal flag "--fp-contract=fast") (equal flag "--fp-contract=off"))
+          (if (fx< (len opts) 12)
+            (values nil "Internal error: --fp-contract requires a 12-slot options vector")
+            (xal-parse-cli rem (put opts 11 (sub flag 14 (len flag))))))
+         ((or (equal flag "--a64-lse") (equal flag "--no-a64-lse"))
+          (if (fx< (len opts) 15)
+            (values nil "Internal error: --a64-lse requires a 15-slot options vector")
+            (xal-parse-cli rem (put opts 14 (if (equal flag "--a64-lse") "on" "off")))))
+         ((equal flag "--strict-types")
+          (if (equal (at opts 9) "notc")
+            (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
+            (xal-parse-cli rem (put opts 9 "strict"))))
+         ((equal flag "--no-typecheck")
+          (if (equal (at opts 9) "strict")
+            (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
+            (xal-parse-cli rem (put opts 9 "notc"))))
+         ((equal flag "--manifest")
+          (if (null rem) (values nil "Missing value for --manifest")
+            (xal-parse-cli (cdr rem) (put opts 0 (car rem)))))
+         ((equal flag "--out-elf")
+          (if (null rem) (values nil "Missing value for --out-elf")
+            (xal-parse-cli (cdr rem) (put opts 1 (car rem)))))
+         ((equal flag "--compiler")
+          (if (null rem) (values nil "Missing value for --compiler")
+            (xal-parse-cli (cdr rem) (put opts 2 (car rem)))))
+         ((equal flag "--cache-dir")
+          (if (null rem) (values nil "Missing value for --cache-dir")
+            (xal-parse-cli (cdr rem) (put opts 3 (car rem)))))
+         ((equal flag "--target")
+          (if (null rem)
+            (values nil "Missing value for --target")
+            (let ((ntgt (xal-norm-target (car rem))))
+              (if ntgt
+                (xal-parse-cli (cdr rem) (put opts 8 ntgt))
+                (values nil (cat "Invalid --target (expected x86_64-linux or aarch64-linux): " (car rem)))))))
+         ((equal flag "--workers")
+          (if (null rem)
+            (values nil "Missing value for --workers")
+            (bind (w ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+              (if (and ok (fx>= w 0) (fx<= w 64))
+                (xal-parse-cli (cdr rem) (put opts 4 w))
+                (values nil (cat "Invalid --workers (must be 0..64): " (car rem)))))))
+         ((equal flag "--bss-size")
+          (if (null rem)
+            (values nil "Missing value for --bss-size")
+            (bind (b ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+              (if (and ok (fx>= b 0) (fx<= b 268435456))
+                (xal-parse-cli (cdr rem) (put opts 5 b))
+                (values nil (cat "Invalid --bss-size (must be 0..268435456): " (car rem)))))))
+         (t
+          (values nil (cat "Unknown argument: " flag))))))))
+
+;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
+(def xalj-hex-nibble ((v i64)) -> str
+  (if (fx< v 10)
+    (bytes-byte (fx+ 48 v))
+    (bytes-byte (fx+ 87 v))))
+
+;; Escape a special or invalid byte into its JSON string escape sequence.
+(def xalj-json-esc-char ((cc i64)) -> str
+  (cond
+    ((fx= cc 92) "\\\\")
+    ((fx= cc 34) "\\\"")
+    ((fx= cc 10) "\\n")
+    ((fx= cc 13) "\\r")
+    ((fx= cc 9) "\\t")
+    (t (cat "\\u00"
+            (xalj-hex-nibble (fxand (fxshr cc 4) 15))
+            (xalj-hex-nibble (fxand cc 15))))))
+
+;; Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
+(def xalj-cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+  (and (fx< i n)
+       (fx>= (at s i) lo)
+       (fx<= (at s i) hi)))
+
+;; Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
+;; byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
+;; surrogate, > U+10FFFF, truncated, lone continuation).
+(def xalj-utf8-len ((s str) (i i64) (n i64)) -> i64
+  (let ((c (at s i)))
+    (cond
+      ((and (fx>= c 194) (fx<= c 223))
+       (if (xalj-cont-at-p s (fx+ i 1) n 128 191) 2 0))
+      ((fx= c 224)
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 160 191)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+      ((fx= c 237)
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 159)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+      ((and (fx>= c 225) (fx<= c 239))
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 191)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+      ((fx= c 240)
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 144 191)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)
+                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
+      ((fx= c 244)
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 143)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)
+                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
+      ((and (fx>= c 241) (fx<= c 243))
+       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 191)
+                (xalj-cont-at-p s (fx+ i 2) n 128 191)
+                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
+      (t 0))))
+
+;; Valid UTF-8 passes through unchanged; every byte of an invalid sequence
+;; becomes \u00XX; quote, backslash and controls are escaped.
+(def xalj-json-esc-loop ((s str) (i i64) (n i64) (seg i64) (acc xal-StrList)) -> str
+  (if (fx>= i n)
+    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (bytes-concat (reverse acc2)))
+    (let ((cc (at s i)))
+      (if (fx< cc 128)
+        (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32))
+          (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+            (xalj-json-esc-loop s (fx+ i 1) n (fx+ i 1)
+              (cons (xalj-json-esc-char cc) acc2)))
+          (xalj-json-esc-loop s (fx+ i 1) n seg acc))
+        (let ((ul (xalj-utf8-len s i n)))
+          (if (fx> ul 0)
+            (xalj-json-esc-loop s (fx+ i ul) n seg acc)
+            (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+              (xalj-json-esc-loop s (fx+ i 1) n (fx+ i 1)
+                (cons (xalj-json-esc-char cc) acc2)))))))))
+
+;; Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop.
+(def xal-json-esc-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
+  (xalj-json-esc-loop s i n i acc))
+
+;; Format a string as a double-quoted JSON string literal.
+(def xal-json-str ((s str)) -> str
+  (bytes-concat (list "\"" (xal-json-esc-loop s 0 (len s) nil) "\"")))
+
+;; Format a Lisp boolean as JSON 'true' or 'false'.
+(def xal-json-bool ((b bool)) -> str (if b "true" "false"))
+
+;; Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+(def xal-print-build-json ((st vec)) !io
+  (print
+    (bytes-concat
+      (list
+        "{\n"
+        "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
+        "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+        "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+        "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+        "  \"total_objects\": " (str (at st 4)) ",\n"
+        "  \"user_objects\": " (str (at st 5)) ",\n"
+        "  \"include_stdlib\": " (xal-json-bool (at st 6)) ",\n"
+        "  \"hits\": " (str (at st 7)) ",\n"
+        "  \"misses\": " (str (at st 8)) ",\n"
+        "  \"user_hits\": " (str (at st 9)) ",\n"
+        "  \"user_misses\": " (str (at st 10)) ",\n"
+        "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
+        "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
+        "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+        "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+        "  \"load_ms\": " (xal-fmt-ms10 (at st 15)) ",\n"
+        "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+        "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+        "  \"elf_bytes\": " (str (at st 18)) ",\n"
+        "  \"code_bytes\": " (str (at st 19)) ",\n"
+        "  \"data_bytes\": " (str (at st 20)) ",\n"
+        "  \"symbols\": " (str (at st 21)) ",\n"
+        "  \"exports\": " (str (at st 22)) ",\n"
+        "  \"rel32\": " (str (at st 23)) ",\n"
+        "  \"rel64\": " (str (at st 24)) "\n"
+        "}"))))
+
+;; Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
+(def xal-print-build-text ((st vec)) !io
+  (print
+    (bytes-concat
+      (list
+        "Built " (at st 0) " (" (str (at st 18)) " B, "
+        (str (at st 5)) " engines, cache "
+        (str (at st 7)) "/" (str (at st 4)) " hits) in "
+        (xal-fmt-ms10 (at st 17)) " ms (scan=" (xal-fmt-ms10 (at st 13))
+        ", compile=" (xal-fmt-ms10 (at st 14))
+        ", load=" (xal-fmt-ms10 (at st 15))
+        ", link=" (xal-fmt-ms10 (at st 16)) ")"))))
+
+;; Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
+(def xal-st-name-escape ()
+  (let* ((txt (cat "XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n"
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")))
+    (bind (o1 e1) (xal-parse-xao1 txt)
+      (if e1
+        (cat "name-escape parse: " e1)
+        (let ((defs (at o1 7)))
+          (bind (q1 d1) (xal-decode-xao2 (xal-encode-xao2 o1))
+            (if d1
+              (cat "name-escape XAO7 round trip: " d1)
+              (let ((s1 (xal-serialize-xao1 q1)))
+                (cond
+                  ((fx< (string-find s1 "TEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e" 0) 0)
+                   "name-escape: serializer did not re-escape names")
+                  ((fx< (string-find s1 "EXPORT \\e xclo: " 0) 0)
+                   "name-escape: empty name not re-escaped")
+                  (t
+                   (bind (o2 e2) (xal-parse-xao1 s1)
+                     (if (or e2 (not (equal (at o2 7) defs)))
+                       "name-escape: serialize/parse round trip differs"
+                       (bind (_o3 e3) (xal-parse-xao1 "XAO1 o_bad_\nTEXT_DEF xfn:a\\q 0\nEND\n")
+                         (if (null e3) "name-escape: malformed escape accepted" nil))))))))))))))
+
+;;; Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
+;; Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
+(def xal-st-hex-ok-p ((h str)) -> bool
+  (and (fx= (len h) 64) (equal h (string-downcase h))))
+
+;; Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, scanner-version sig invalidation, and bumped cache filenames.
+(def xal-st-cache-checks-1 ()
+  (let* ((src-a "(def f () 1)")
+         (ha (xal-hash16 src-a))
+         (fa (list (vec 0 "m/a.aln" 12 7 ha)))
+         (fb (list (vec 0 "m/a.aln" 12 7 (xal-hash16 "(def f () 2)"))))
+         (k1 (xal-manifest-key "ck" fa))
+         (k2 (xal-manifest-key "ck" fb))
+         (k3 (xal-manifest-key "ck2" fa))
+         (eh (xal-sig-entry-hash ha))
+         (sum-cur (xal-scan-summary src-a 12 7 ha))
+         (sum-stale (vec 12 7 ha (at sum-cur 3) (at sum-cur 4) (at sum-cur 5) (at sum-cur 6)
+                         (at sum-cur 7) (at sum-cur 8) (at sum-cur 9) (at sum-cur 10)))
+         (b-stale (xal-enc-sig-entries (list "m/a.aln") (put (map) "m/a.aln" sum-stale) (list (bytes-u32 1) "XSG8")))
+         (m-stale (xal-dec-sig-entries b-stale 8 (len b-stale) 1 (map)))
+         (b-cur (xal-enc-sig-entries (list "m/a.aln") (put (map) "m/a.aln" sum-cur) (list (bytes-u32 1) "XSG8")))
+         (m-cur (xal-dec-sig-entries b-cur 8 (len b-cur) 1 (map)))
+         (p-stale (xal-prep-sources (list "m/a.aln") fa m-stale nil nil (map) nil))
+         (p-cur (xal-prep-sources (list "m/a.aln") fa m-cur nil nil (map) nil)))
+    (cond
+      ((not (and (equal (xal-hash16 "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                 (equal (xal-sha256-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                 (equal (xal-hash8 "abc") "ba7816bf")))
+       "cache self-test: unexpected SHA-256 hex encoding")
+      ((not (and (xal-valid-plan-path-p "/cache/object.xao2" "/cache")
+                 (xal-valid-plan-path-p "/cache/.object" "/cache/")
+                 (xal-valid-plan-path-p "nested/object.xao2" ".")
+                 (not (xal-valid-plan-path-p "/cache2/object.xao2" "/cache"))
+                 (not (xal-valid-plan-path-p "/cache/nested/object.xao2" "/cache"))
+                 (not (xal-valid-plan-path-p "/cache/.." "/cache/"))
+                 (not (xal-valid-plan-path-p "/cache/" "/cache"))
+                 (not (xal-valid-plan-path-p "/object.xao2" "."))
+                 (not (xal-valid-plan-path-p "nested//object.xao2" "."))
+                 (not (xal-valid-plan-path-p "nested/" "."))
+                 (not (xal-valid-plan-path-p (cat "object" (bytes-byte 0)) "."))))
+       "cache self-test: plan path validation mismatch")
+      ((not (xal-st-hex-ok-p k1)) "cache self-test: manifest key is not a 256-bit hex digest")
+      ((equal k1 k2) "cache self-test: manifest key unchanged after a one-byte source change")
+      ((equal k1 k3) "cache self-test: manifest key ignores the compiler key")
+      ((equal (xal-hash16 "(def f () 1)") (xal-hash16 "(def f () 2)")) "cache self-test: source hash ignores a one-byte change")
+      ((equal (xal-hash16-multi (list "ab" "c")) (xal-hash16-multi (list "a" "bc"))) "cache self-test: multi-key encoding is ambiguous")
+      ((or (not (xal-st-hex-ok-p eh)) (equal eh ha)) "cache self-test: sig entry hash did not mix scanner version")
+      ((or (not (fx= (map-len (at p-stale 2)) 0)) (not (fx= (xal-list-len (at p-stale 3)) 1)))
+       "cache self-test: stale pre-versioning XSG8 entry was not invalidated")
+      ((or (not (fx= (map-len (at p-cur 2)) 1)) (not (null (at p-cur 3))))
+       "cache self-test: current-version XSG8 entry did not hit")
+      ((equal (xal-plan-file-name) "_plan_v1.bin") "cache self-test: plan cache format not bumped")
+      ((equal (xal-sig-file-name) "_sigs_v5.bin") "cache self-test: sig cache format not bumped")
+      (t nil))))
+
+;; Self-test verifying private cache dir validation, stale .tmp_ reaping, legacy-format cleanup, and preservation of user files.
+(def xal-st-cache-dir-checks ((td str)) (!fs !exec !try)
+  (let* ((old-t (xal-path-join td ".tmp_mall_123.aln"))
+         (new-t (xal-path-join td ".tmp_mall_456.aln"))
+         (keep (xal-path-join td "keep_x.xao2"))
+         (oldp (xal-path-join td "_plan_v1.bin"))
+         (olds (xal-path-join td "_sigs_v5.bin"))
+         (oldo (xal-path-join td "mod_0123456789abcdef.xao2"))
+         (newo (xal-path-join td (cat "mod_" (xal-hash16 "k") ".xao2")))
+         (w6 (xa-try (lambda () (bytes-write-file "x" oldo 384))))
+         (look (xal-path-join td "notes_0123456789abcdef.xao2"))
+         (look2 (xal-path-join td "_sigs_v3.bin"))
+         (orph (xal-path-join td "xif_0123456789abcdef.xif.mac"))
+         (wl (xa-try (lambda () (bytes-write-file "user" look 384))))
+         (wl2 (xa-try (lambda () (bytes-write-file "user" look2 384))))
+         (wm (xa-try (lambda () (bytes-write-file "m" orph 384))))
+         (wm1 (xa-try (lambda () (bytes-write-file "m" (cat oldp ".mac") 384))))
+         (wm2 (xa-try (lambda () (bytes-write-file "m" (cat olds ".mac") 384))))
+         (wm3 (xa-try (lambda () (bytes-write-file "m" (cat oldo ".mac") 384))))
+         (w7 (xa-try (lambda () (bytes-write-file "x" newo 384))))
+         (mk (xal-path-join td ".alien-cache-marker"))
+         (w8 (xa-try (lambda () (bytes-write-file "marker" mk 384))))
+         (w1 (xa-try (lambda () (bytes-write-file "x" old-t 384))))
+         (w2 (xa-try (lambda () (bytes-write-file "x" new-t 384))))
+         (w3 (xa-try (lambda () (bytes-write-file "x" keep 384))))
+         (w4 (xa-try (lambda () (bytes-write-file "XPL1garbage-garbage-garbage-garbage" oldp 384))))
+         (w5 (xa-try (lambda () (bytes-write-file "XSG6garbage" olds 384))))
+         (_t (sys-exec (list "/usr/bin/touch" "-d" "3 hours ago" old-t keep) "")))
+    (cond
+      ((not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok) (eq (at w3 0) 'ok) (eq (at w4 0) 'ok) (eq (at w5 0) 'ok)
+                (eq (at w6 0) 'ok) (eq (at w7 0) 'ok) (eq (at w8 0) 'ok)
+                (eq (at wl 0) 'ok) (eq (at wl2 0) 'ok) (eq (at wm 0) 'ok)
+                (eq (at wm1 0) 'ok) (eq (at wm2 0) 'ok) (eq (at wm3 0) 'ok)))
+       "cache self-test: cannot create fixtures")
+      ((null (xal-prepare-cache-dir td)) "cache self-test: private cache dir rejected")
+      ((sys-stat old-t) "cache self-test: stale .tmp_ file was not reaped")
+      ((null (sys-stat new-t)) "cache self-test: fresh .tmp_ file was reaped")
+      ((null (sys-stat keep)) "cache self-test: non-temp cache file was reaped")
+      ((sys-stat oldp) "cache self-test: old-format plan file was not removed")
+      ((sys-stat olds) "cache self-test: old-format sig file was not removed")
+      ((sys-stat oldo) "cache self-test: old-format 16-hex object was not removed")
+      ((sys-stat (cat oldp ".mac")) "cache self-test: old-format plan sidecar was left behind")
+      ((sys-stat (cat olds ".mac")) "cache self-test: old-format sig sidecar was left behind")
+      ((sys-stat (cat oldo ".mac")) "cache self-test: old-format object sidecar was left behind")
+      ((sys-stat orph) "cache self-test: orphan old-format sidecar was not removed")
+      ((null (sys-stat look)) "cache self-test: look-alike user .xao2 without sidecar was deleted")
+      ((null (sys-stat look2)) "cache self-test: look-alike user _sigs_v3.bin without sidecar was deleted")
+      ((null (sys-stat newo)) "cache self-test: current-format 64-hex object was removed")
+      ((null (sys-stat mk)) "cache self-test: Makefile .alien-cache-marker was removed")
+      (t
+       (let* ((key "0123456789abcdef0123456789abcdef0123456789abcdef")
+              (sg (xa-try (lambda () (xal-load-sig-cache key (xal-path-join td (xal-sig-file-name))))))
+              (pl (xa-try (lambda () (xal-try-load-plan key (xal-path-join td (xal-plan-file-name)) (xal-hash16 "m") td)))))
+         (cond
+           ((not (and (eq (at sg 0) 'ok) (fx= (xal-list-len (map-keys (at sg 1))) 0)))
+            "cache self-test: old-format sig cache was not ignored")
+           ((not (eq (at pl 0) 'ok)) "cache self-test: old-format plan cache was not ignored")
+           (t nil)))))))
+
+;; A refused (group-writable or symlinked/traversal) cache dir must be left untouched: no reaping or subdir creation.
+(def xal-st-refused-dir-check ((td str)) (!io !fs !exec !try)
+  (let* ((bad (xal-path-join td "refused"))
+         (t1 (xal-path-join bad ".tmp_old_1.aln"))
+         (o1 (xal-path-join bad "_plan_v1.bin"))
+         (victim (xal-path-join td "refused_sym_victim"))
+         (exsub (xal-path-join victim "existing_sub"))
+         (reald (xal-path-join td "refused_real_dir"))
+         (symc (xal-path-join td "refused_sym_cache"))
+         (dang (xal-path-join td "refused_dang_sym"))
+         (_m (sys-exec (list "/bin/mkdir" "-m" "770" bad) ""))
+         (_mv (sys-exec (list "/bin/mkdir" "-m" "700" victim) ""))
+         (_me (sys-exec (list "/bin/mkdir" "-m" "700" exsub) ""))
+         (_mr (sys-exec (list "/bin/mkdir" "-m" "700" reald) ""))
+         (_ln (sys-exec (list "/bin/ln" "-s" "--" victim symc) ""))
+         (_lnd (sys-exec (list "/bin/ln" "-s" "--" (xal-path-join victim "nonexistent") dang) ""))
+         (w1 (xa-try (lambda () (bytes-write-file "x" t1 384))))
+         (w2 (xa-try (lambda () (bytes-write-file "x" o1 384))))
+         (_t (sys-exec (list "/usr/bin/touch" "-d" "3 hours ago" t1) ""))
+         (_c (sys-exec (list "/bin/chmod" "770" bad) ""))
+         (exe (car (sys-argv)))
+         (comp (xal-path-join td "refused_sym_fake_comp"))
+         (src (xal-path-join td "refused_sym_u.aln"))
+         (man (xal-path-join td "refused_sym_m.manifest"))
+         (wc (xa-try (lambda () (bytes-write-file "fake" comp 448))))
+         (ws (xa-try (lambda () (bytes-write-file "(def main () 0)\n" src 384))))
+         (wm (xa-try (lambda () (bytes-write-file (cat src "\n") man 384))))
+         (out-ex (xal-path-join td "refused_sym_out.elf"))
+         (r-cwd (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+                                symc exe "--manifest" man "--out-elf" out-ex
+                                "--compiler" comp "--cache-dir" "rel_sub")
+                          ""))
+         (r-cwd-ex (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+                                   symc exe "--manifest" man "--out-elf" out-ex
+                                   "--compiler" comp "--cache-dir" "existing_sub")
+                             ""))
+         (pf-sym (bind (st _d _k _s _si) (xal-preflight-build (xal-path-join symc "existing_sub") out-ex) st))
+         (pf-dot (bind (st _d _k _s _si) (xal-preflight-build (xal-path-join td "refused_real_dir/../refused_sym_cache/existing_sub") out-ex) st)))
+    (cond
+      ((not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok) (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) (eq (at wm 0) 'ok)))
+       "refused-dir self-test: cannot create fixtures")
+      ((xal-prepare-cache-dir bad) "refused-dir self-test: group-writable cache dir was accepted")
+      ((null (sys-stat t1)) "refused-dir self-test: stale .tmp_ file deleted in a refused dir")
+      ((null (sys-stat o1)) "refused-dir self-test: old-format file deleted in a refused dir")
+      ((xal-prepare-cache-dir symc) "refused-dir self-test: direct symlink cache dir was accepted")
+      ((xal-prepare-cache-dir (xal-path-join symc "sub")) "refused-dir self-test: child of symlink cache dir was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_sym_cache/sub"))
+       "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_sym_cache/.."))
+       "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_dang_sym/.."))
+       "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_dang_sym/../sub"))
+       "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted")
+      ((not (eq pf-sym 'bad-cache))
+       "refused-dir self-test: xal-preflight-build accepted existing 0700 dir under symlink parent")
+      ((not (eq pf-dot 'bad-cache))
+       "refused-dir self-test: xal-preflight-build accepted real_dir/../sym_cache/existing_sub")
+      ((fx= (car r-cwd) 0) "refused-dir self-test: relative --cache-dir in symlinked CWD was accepted")
+      ((fx= (car r-cwd-ex) 0) "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted")
+      ((sys-stat (xal-path-join victim "sub")) "refused-dir self-test: sub dir created inside symlink target")
+      ((sys-stat (xal-path-join victim "rel_sub")) "refused-dir self-test: rel_sub created inside symlink target via CWD")
+      (t nil))))
+
+;; Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic.
+(def xal-st-alias-expect-hit ((label str) (out str) cdir kfile pfile sdir (want-sub str)) (!fs-ro !exec !try)
+  (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
+    (cond
+      (err (cat "cache-alias self-test (" label "): unexpected check error: " err))
+      ((null hit) (cat "cache-alias self-test (" label "): aliased output was accepted: " out))
+      ((fx< (string-find hit want-sub 0) 0)
+       (cat "cache-alias self-test (" label "): expected '" want-sub "' in: " hit))
+      (t nil))))
+
+;; Self-test assertion requiring xal-output-cache-alias to accept a valid non-aliasing output path.
+(def xal-st-alias-expect-ok ((label str) (out str) cdir kfile pfile sdir) (!fs-ro !exec !try)
+  (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
+    (cond
+      (err (cat "cache-alias self-test (" label "): unexpected check error: " err))
+      (hit (cat "cache-alias self-test (" label "): valid output rejected: " hit))
+      (t nil))))
+
+;; End-to-end CLI self-test asserting that alien-link rejects an aliased --out-elf before writing or staging.
+(def xal-st-cli-alias-reject ((label str) (exe str) kf (man str) (comp str) (cdir str) (out str) (want-sub str)) !exec
+  (let* ((cmd (if kf
+                (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" kf) exe
+                      "--manifest" man "--out-elf" out "--compiler" comp "--cache-dir" cdir)
+                (list exe "--manifest" man "--out-elf" out "--compiler" comp "--cache-dir" cdir)))
+         (r (sys-exec cmd ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (cond
+      ((fx= (car r) 0) (cat "cache-alias CLI (" label "): accepted aliased --out-elf " out))
+      ((fx< (string-find comb want-sub 0) 0)
+       (cat "cache-alias CLI (" label "): expected '" want-sub "', got: " (xal-tail-str comb 200)))
+      (t nil))))
+
+;; Comprehensive self-test covering cache-dir, key-file, plan-file, staging-dir, symlink, and input aliasing guards.
+(def xal-st-cache-alias-checks ((td str)) (!io !fs !exec !actors !try)
+  (let* ((exe (car (sys-argv)))
+         (cdir (xal-path-join td "acache"))
+         (cdir2 (xal-path-join td "acache2"))
+         (cdir-sym (xal-path-join td "acache_sym"))
+         (kdir (xal-path-join td "akeys"))
+         (kfile (xal-path-join kdir "cache.key"))
+         (sdir (xal-path-join td ".alien-xao.fake"))
+         (fhome (xal-path-join td "fhome"))
+         (defkey (xal-path-join fhome ".config/alien/xao-cache.key"))
+         (comp (xal-path-join td "fake_comp"))
+         (src (xal-path-join td "u.aln"))
+         (man (xal-path-join td "m.manifest"))
+         (plan (xal-path-join cdir (xal-plan-file-name)))
+         (sym-cdir (xal-path-join td "sym_cache"))
+         (sym-plan (xal-path-join td "sym_plan"))
+         (sym-new (xal-path-join td "sym_new"))
+         (sym-key (xal-path-join td "sym_key"))
+         (sym-in (xal-path-join td "sym_in"))
+         (sym-dang-in (xal-path-join td "sym_dang_in"))
+         (sym-dir (xal-path-join td "sym_dir"))
+         (out-in-cache (xal-path-join cdir-sym "out_link"))
+         (setup
+           (sys-exec
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; umask 077; "
+                        "mkdir -m 700 -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; "
+                        "printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > \"$7\"; chmod 600 -- \"$7\"; "
+                        "ln -s -- \"$1\" \"$8\"; "
+                        "ln -s -- \"$1/_plan_v2.bin\" \"$9\"; "
+                        "ln -s -- \"$1/nonexistent.xao2\" \"${10}\"; "
+                        "ln -s -- \"$7\" \"${11}\"; "
+                        "ln -s -- \"${12}\" \"${13}\"; "
+                        "ln -s -- \"${14}/not_yet.aln\" \"${15}\"; "
+                        "ln -s -- \"${14}\" \"${16}\"; "
+                        "ln -s -- \"${14}/safe_out\" \"${17}\"")
+                   "_" cdir cdir2 cdir-sym kdir sdir fhome kfile
+                   sym-cdir sym-plan sym-new sym-key src sym-in td sym-dang-in sym-dir out-in-cache)
+             ""))
+         (wc (xa-try (lambda () (bytes-write-file "fake-compiler-bytes" comp 448))))
+         (ws (xa-try (lambda () (bytes-write-file "(def xa-cli-main () 0)\n" src 384))))
+         (wm (xa-try (lambda () (bytes-write-file (cat src "\n") man 384)))))
+    (if (not (and (fx= (car setup) 0) (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) (eq (at wm 0) 'ok)))
+      "cache-alias self-test: cannot create fixtures"
+      (or
+        ;; Direct cache dir / trailing slash / dot / symlink to cache dir
+        (xal-st-alias-expect-hit "cache-dir" cdir cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-slash" (cat cdir "/") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-dot" (xal-path-join cdir ".") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-dotdot" (xal-path-join cdir "..") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-sub-dotdot2" (xal-path-join cdir "sub/../..") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-sym" sym-cdir cdir kfile plan sdir "cache directory")
+        ;; Key file direct and symlink
+        (xal-st-alias-expect-hit "key-file" kfile cdir kfile plan sdir "cache key file")
+        (xal-st-alias-expect-hit "key-sym" sym-key cdir kfile plan sdir "cache key file")
+        ;; Non-existent plan file direct and via dangling symlink
+        (xal-st-alias-expect-hit "plan-missing" plan cdir kfile plan sdir "plan file")
+        (xal-st-alias-expect-hit "plan-dangling-sym" sym-plan cdir kfile plan sdir "plan file")
+        ;; Non-existent file/subdir inside cache dir & via symlinked cache dir & dangling symlink into cache
+        (xal-st-alias-expect-hit "cache-new-file" (xal-path-join cdir "new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-new-sub" (xal-path-join cdir "sub/new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-new" (xal-path-join sym-cdir "new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dangling-sym" sym-new cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-pointing-out" out-in-cache cdir-sym kfile "" sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-pointing-out-slash" (cat out-in-cache "/") cdir-sym kfile "" sdir "cache directory")
+        ;; Private staging dir & file inside it
+        (xal-st-alias-expect-hit "stage-dir" sdir cdir kfile plan sdir "staging directory")
+        (xal-st-alias-expect-hit "stage-file" (xal-path-join sdir "compiler") cdir kfile plan sdir "staging directory")
+        (xal-st-alias-expect-hit "stage-new" (xal-path-join sdir "new.elf") cdir kfile plan sdir "staging directory")
+        ;; Non-aliasing valid paths (including prefix-similar sibling acache2)
+        (xal-st-alias-expect-ok "normal-new" (xal-path-join td "normal.elf") cdir kfile plan sdir)
+        (xal-st-alias-expect-ok "sibling-prefix" (xal-path-join cdir2 "sibling.elf") cdir kfile plan sdir)
+        (xal-st-alias-expect-ok "new-parent-dir" (xal-path-join td "fresh_out/normal.elf") cdir kfile plan sdir)
+        ;; Input alias check works even for symlinks and non-existent target paths
+        (xal-binds
+            (((a1 e1) (xal-output-input-alias sym-in (list comp man src)))
+             ((a2 e2) (xal-output-input-alias sym-dang-in (list (xal-path-join td "not_yet.aln"))))
+             ((a3 e3) (xal-output-input-alias (xal-path-join sym-dir "u.aln") (list comp man src)))
+             ((a4 e4) (xal-output-input-alias (xal-path-join td "brand_new.elf") (list comp man src))))
+          (cond
+            ((or e1 (not (equal a1 src))) "cache-alias self-test: symlink to input was not caught")
+            ((or e2 (null a2)) "cache-alias self-test: dangling symlink to non-existent input was not caught")
+            ((or e3 (not (equal a3 src))) "cache-alias self-test: symlinked-dir path to input was not caught")
+            ((or e4 a4) "cache-alias self-test: non-existent non-aliasing output falsely flagged")
+            (t nil)))
+        (let ((lf-path (xal-path-join td "line\nbreak.aln")))
+          (bind (alias err) (xal-output-input-alias lf-path (list comp lf-path src))
+            (if (or err (not (equal alias lf-path)))
+              "cache-alias self-test: input with a newline was not caught"
+              nil)))
+        ;; Direct xal-build-manifest-private rejects non-existent plan/cache/key/staging aliases
+        (let ((fake-comp (vec comp "ck" comp "0123456789abcdef0123456789abcdef" "x86_64-linux" kfile sdir)))
+          (cond
+            ((xal-st-lacks-p (xal-err-of (xal-build-manifest-private man plan fake-comp cdir (cons 1 65536))) "plan file")
+             "cache-alias private: plan file not rejected")
+            ((xal-st-lacks-p (xal-err-of (xal-build-manifest-private man sym-plan fake-comp cdir (cons 1 65536))) "plan file")
+             "cache-alias private: dangling plan symlink not rejected")
+            ((xal-st-lacks-p (xal-err-of (xal-build-manifest-private man kfile fake-comp cdir (cons 1 65536))) "key file")
+             "cache-alias private: key file not rejected")
+            ((xal-st-lacks-p (xal-err-of (xal-build-manifest-private man (xal-path-join sdir "new.elf") fake-comp cdir (cons 1 65536))) "staging directory")
+             "cache-alias private: staging path not rejected")
+            (t nil)))
+        ;; End-to-end CLI checks (ALIEN_XAO_KEY_FILE + default key file + non-existent cache/plan/subdir)
+        (xal-st-cli-alias-reject "cli-cdir" exe kfile man comp cdir cdir "XAO output aliases")
+        (xal-st-cli-alias-reject "cli-key" exe kfile man comp cdir kfile "cache key file")
+        (xal-st-cli-alias-reject "cli-sym-key" exe kfile man comp cdir sym-key "cache key file")
+        (xal-st-cli-alias-reject "cli-plan" exe kfile man comp cdir plan "plan file")
+        (xal-st-cli-alias-reject "cli-sym-plan" exe kfile man comp cdir sym-plan "plan file")
+        (xal-st-cli-alias-reject "cli-sym-new" exe kfile man comp cdir sym-new "cache directory")
+        (xal-st-cli-alias-reject "cli-sub-in-cache" exe kfile man comp cdir (xal-path-join cdir "sub/evil") "cache directory")
+        ;; Verify sub/ was NEVER created inside cache-dir before rejection
+        (if (sys-stat (xal-path-join cdir "sub"))
+          "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf"
+          nil)
+        ;; Default key file (no ALIEN_XAO_KEY_FILE, custom HOME)
+        (let* ((rd (sys-exec (list "/usr/bin/env" "-u" "ALIEN_XAO_KEY_FILE" "-u" "XDG_CONFIG_HOME"
+                                   (cat "HOME=" fhome) exe
+                                   "--manifest" man "--out-elf" defkey "--compiler" comp "--cache-dir" cdir) ""))
+               (comb (cat (cadr rd) (nth 2 rd))))
+          (cond
+            ((fx= (car rd) 0) "cache-alias CLI (default-key): accepted default key file as --out-elf")
+            ((fx< (string-find comb "cache key file" 0) 0)
+             (cat "cache-alias CLI (default-key): expected 'cache key file', got: " (xal-tail-str comb 200)))
+            ((not (equal (read-file kfile) "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+             "cache-alias CLI: key file content was modified")
+            (t nil)))))))
+
+;; Create n regular cache-entry fixtures `e<k>.bin` (mode 0600) in dir.
+(def xal-st-mk-entries ((dir str) (k i64) (n i64)) (!fs !try)
+  (if (fx> k n)
+    t
+    (let ((w (xa-try (lambda () (bytes-write-file "x" (xal-path-join dir (cat "e" (str k) ".bin")) 384)))))
+      (if (eq (at w 0) 'ok) (xal-st-mk-entries dir (fx+ k 1) n) nil))))
+
+;; The single-pass cache-entry check (stat lines split once instead of popped one by one) must still vet every entry:
+;; a private dir of 150 files passes, and one group-writable or hard-linked entry near the end fails it.
+(def xal-st-cache-entry-checks ((td str)) (!fs !exec !try)
+  (let* ((dir (xal-path-join td "entries"))
+         (_mk (sys-mkdir dir))
+         (_ch (sys-exec (list "/bin/chmod" "700" dir) ""))
+         (ok (xal-st-mk-entries dir 1 150))
+         (e149 (xal-path-join dir "e149.bin")))
+    (cond
+      ((not ok) "cache entry self-test: cannot create fixtures")
+      ((null (xal-prepare-cache-dir dir)) "cache entry self-test: 150 private entries rejected")
+      (t
+       (let* ((_g (sys-exec (list "/bin/chmod" "660" e149) ""))
+              (r-gw (xal-prepare-cache-dir dir))
+              (_r (sys-exec (list "/bin/chmod" "600" e149) ""))
+              (_l (sys-exec (list "/bin/ln" "--" e149 (xal-path-join dir "zz-hard.bin")) ""))
+              (r-hl (xal-prepare-cache-dir dir)))
+         (cond
+           ((not (null r-gw)) "cache entry self-test: group-writable entry accepted")
+           ((not (null r-hl)) "cache entry self-test: hard-linked entry accepted")
+           (t nil)))))))
+
+;; Verify an authenticated _plan_v2.bin saved under another cache directory (e.g. after moving a cache dir) misses cleanly
+;; instead of raising an uncaught LispError, while keeping its foreign path untouched.
+(def xal-st-moved-plan-check ((td str)) (!io !fs !try)
+  (let* ((d1 (xal-path-join td "plan_src"))
+         (d2 (xal-path-join td "plan_dst"))
+         (key "0123456789abcdef0123456789abcdef0123456789abcdef")
+         (mkey (xal-hash16 "moved-plan-manifest"))
+         (obj1 (xal-path-join d1 (cat "u_" (xal-hash16 "u") ".xao2")))
+         (pl2 (xal-path-join d2 (xal-plan-file-name))))
+    (sys-mkdir d1)
+    (sys-mkdir d2)
+    (xal-atomic-write-auth key "stub" obj1 384 "obj")
+    (xal-save-plan key pl2 mkey t (list obj1))
+    (let ((r (xa-try (lambda () (xal-try-load-plan key pl2 mkey d2)))))
+      (cond
+        ((not (eq (at r 0) 'ok)) (cat "moved-plan self-test: raised error instead of cache miss: " (str (at r 1))))
+        ((not (null (at r 1))) "moved-plan self-test: accepted plan referencing a foreign cache directory")
+        (t nil)))))
+
+;; Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
+(def xal-st-bad-comp-script () -> str
+  (cat "#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
+       "case \" $* \" in\n"
+       "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n"
+       "  *\" xa-xao-expand-unit\"*) printf '(def main () (* 2' > \"$out\";;\n"
+       "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n"
+       "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n"
+       "esac\nexit 0\n"))
+
+;; Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
+(def xal-st-unsigned-p ((p str)) -> bool !fs-ro
+  (and (null (sys-stat p)) (null (sys-stat (xal-mac-path p)))))
+
+;; A compiler that exits 0 but emits malformed XAO7, XIF1, macro-expansion, or prelude output must fail the job
+;; without HMAC-signing it into the cache, where every later build would load it as a hit and fail.
+(def xal-st-compiler-output-check ((td str)) (!io !fs !exec !try)
+  (let* ((comp (xal-path-join td "bad_out_comp.sh"))
+         (wc (xa-try (lambda () (bytes-write-file (xal-st-bad-comp-script) comp 448))))
+         (key "st-key")
+         (src (xal-path-join td "bad_out_u.aln"))
+         (src-txt "(def main () 0)\n")
+         (ws (xa-try (lambda () (bytes-write-file src-txt src 384))))
+         (obj (xal-path-join td (cat "u_" (xal-hash16 "bad-xao7") ".xao2")))
+         (rx (xa-try (lambda () (xal-compile-one-xao-nt (list comp "--call" "xa-compile-xao-air-x64")
+                                  obj "bad (bad.aln)" td "u0" key "1"))))
+         (xif (xal-path-join td "xif_bad.xif"))
+         (ri (xa-try (lambda () (xal-exec-iface-job-nt
+                                  (vec 'iface comp src nil (vec td 0 (xal-hash16 src-txt) src) xif 0 key) "2"))))
+         (pre (xal-path-join td "xmp_bad.xmp"))
+         (pre-txt "(defmacro twice (x) (list (quote *) 2 x))\n")
+         (wp (xal-atomic-write-auth key pre-txt pre 384 "xmp"))
+         (ck "st-comp-key")
+         (xme (xal-path-join td "xme_bad.xme"))
+         (rm (xa-try (lambda () (xal-exec-mexp-job-nt
+                                  (vec 'mexp comp src pre
+                                       (vec td 0 (xal-hash16 src-txt) (xal-sha256-hex src-txt)
+                                            (xal-sha256-multi-hex (list ck "xmac2" pre-txt)) ck)
+                                       xme 0 key)
+                                  "3"))))
+         (rp (bind (ptxt perr) (xal-extract-macro-prelude (list src-txt) comp td "4") (vec ptxt perr))))
+    (cond
+      ((not (and (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) wp)) "compiler-output self-test: cannot create fixtures")
+      ((and (eq (at rx 0) 'ok) (null (at rx 1)))
+       "compiler-output self-test: malformed compiler XAO7 was accepted into the cache")
+      ((and (eq (at rx 0) 'err) (fx< (string-find (str (at rx 1)) "Malformed XAO7" 0) 0))
+       (cat "compiler-output self-test: unexpected XAO7 error: " (str (at rx 1))))
+      ((not (and (eq (at ri 0) 'ok) (stringp (at ri 1))
+                 (fx>= (string-find (at ri 1) "malformed interface" 0) 0)))
+       (cat "compiler-output self-test: malformed XIF1 interface was not rejected: " (str (at ri 1))))
+      ((not (and (eq (at rm 0) 'ok) (stringp (at rm 1))
+                 (fx>= (string-find (at rm 1) "malformed macro expansion" 0) 0)))
+       (cat "compiler-output self-test: truncated macro expansion was not rejected: " (str (at rm 1))))
+      ((not (and (null (at rp 0)) (stringp (at rp 1)) (fx>= (string-find (at rp 1) "malformed manifest macro prelude" 0) 0)))
+       "compiler-output self-test: truncated macro prelude was not rejected")
+      ((not (and (xal-st-unsigned-p obj) (xal-st-unsigned-p xif) (xal-st-unsigned-p xme)))
+       "compiler-output self-test: malformed compiler output left a signed cache artifact")
+      (t nil))))
+
+;; Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
+(def xal-st-cache-checks () (!io !fs !exec !actors !try)
+  (or (xal-st-cache-checks-1)
+      (bind (td td-err) (xal-mktemp-dir "xa_xao_cachetest")
+        (if td-err
+          td-err
+          (let ((e2 (or (xal-st-cache-dir-checks td)
+                        (xal-st-cache-entry-checks td)
+                        (xal-st-moved-plan-check td)
+                        (xal-st-compiler-output-check td)
+                        (xal-st-refused-dir-check td)
+                        (xal-st-cache-alias-checks td))))
+            (xal-rm-temp-dir td)
+            e2)))))
+
+;; Self-test verifying AArch64 XAO1/XAO7 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
+(def xal-st-a64-xao6-and-parse ()
+  (let* ((rt-txt
+           (bytes-concat
+             (list
+               "XAO1 _runtime\nARCH aarch64\nINIT NONE\n"
+               "TEXT_LEN 24\n"
+               "TEXT_HEX 000000940000001401000090210000910000000000000000\n"
+               "TEXT_DEF _start 0\n"
+               "TEXT_REL_A64_CALL26 0 xa_init_program\n"
+               "TEXT_REL_A64_JUMP26 4 obj2_fn\n"
+               "TEXT_REL_A64_ADR21 8 rt_cval\n"
+               "TEXT_REL_A64_ABS64 16 obj2_cval\n"
+               "GDATA_LEN 0\nGDATA_HEX \n"
+               "CDATA_LEN 8\nCDATA_HEX 7b00000000000000\n"
+               "CDATA_DEF rt_cval 0\nEND\n"))))
+    (bind (o1 e1) (xal-parse-xao1 rt-txt)
+      (if e1
+        (cat "a64 XAO1 parse failed: " e1)
+        (let ((enc (xal-encode-xao2 o1)))
+          (bind (o2 e2) (xal-decode-xao2 enc)
+            (cond
+              (e2 (cat "a64 XAO7 decode failed: " e2))
+              ((fx= (fxand (xal-read-u32-at enc 4) 16) 0)
+               "a64 XAO7 flags bit 4 (16) not set")
+              ((not (and (fx= (len o2) 27) (at o2 22)))
+               "a64 XAO7 decode did not set slot 22 = t")
+              (t
+               (let ((ser (xal-serialize-xao1 o2)))
+                 (cond
+                   ((fx< (string-find ser "ARCH aarch64\n" 0) 0)
+                    "a64 XAO1 serializer missing ARCH aarch64")
+                   ((or (fx< (string-find ser "TEXT_REL_A64_CALL26 0 " 0) 0)
+                        (fx< (string-find ser "TEXT_REL_A64_JUMP26 4 " 0) 0)
+                        (fx< (string-find ser "TEXT_REL_A64_ADR21 8 " 0) 0)
+                        (fx< (string-find ser "TEXT_REL_A64_ABS64 16 " 0) 0))
+                    "a64 XAO1 serializer missing TEXT_REL_A64_* lines")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nARCH sparc64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")))
+                    "unknown ARCH was not rejected")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nTEXT_REL_A64_CALL26 2 foo\nEND\n")))
+                    "unaligned TEXT_REL_A64_CALL26 was not rejected")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 3\nTEXT_HEX 010203\nEND\n")))
+                    "non-4B-aligned AArch64 .text was not rejected")
+                   ((xal-st-lacks-p (xal-err-of (xal-parse-xao1 "XAO1 o_dup_\nARCH aarch64\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")) "Duplicate ARCH directive in XAO1")
+                    "duplicate ARCH directive was not rejected")
+                   ((xal-st-lacks-p (xal-err-of (xal-parse-xao1 "XAO1 o_dup2_\nARCH aarch64\nARCH x86_64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")) "Duplicate ARCH directive in XAO1")
+                    "conflicting ARCH directive was not rejected")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3909090\nTEXT_DEF o_bad_fn 10000\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")))
+                    "out-of-bounds private TEXT_DEF was not rejected")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nGDATA_DEF o_bad_g 4096\nCDATA_LEN 0\nCDATA_HEX \nEND\n")))
+                    "out-of-bounds private GDATA_DEF was not rejected")
+                   ((null (xal-err-of (xal-parse-xao1 "XAO1 o_bad_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nGDATA_DEF o_bad_g 0\nCDATA_LEN 0\nCDATA_HEX \nEND\n")))
+                    "zero-length section GDATA_DEF was not rejected")
+                   (t nil)))))))))))
+
+;; Self-test linking synthetic AArch64 objects and asserting EM_AARCH64 headers, 64 KiB alignment, and exact CALL26/JUMP26/ADR21/ABS64 encodings.
+(def xal-st-a64-link-and-relocs () (!fs !exec !actors !try)
+  (let* ((rt-txt
+           (bytes-concat
+             (list
+               "XAO1 _runtime\nARCH aarch64\nINIT NONE\n"
+               "TEXT_LEN 24\n"
+               "TEXT_HEX 000000940000001401000090210000910000000000000000\n"
+               "TEXT_DEF _start 0\n"
+               "TEXT_REL_A64_CALL26 0 xa_init_program\n"
+               "TEXT_REL_A64_JUMP26 4 obj2_fn\n"
+               "TEXT_REL_A64_ADR21 8 rt_cval\n"
+               "TEXT_REL_A64_ABS64 16 obj2_cval\n"
+               "GDATA_LEN 0\nGDATA_HEX \n"
+               "CDATA_LEN 8\nCDATA_HEX 7b00000000000000\n"
+               "CDATA_DEF rt_cval 0\nEND\n")))
+         (o2-txt
+           (bytes-concat
+             (list
+               "XAO1 o_a64_\nARCH aarch64\nINIT init_a64\n"
+               "TEXT_LEN 20\n"
+               "TEXT_HEX c0035fd60200009042000091c0035fd61f2003d5\n"
+               "TEXT_DEF init_a64 0\n"
+               "TEXT_DEF obj2_fn 4\n"
+               "TEXT_REL_A64_ADR21 4 o_a64_local_c\n"
+               "GDATA_LEN 0\nGDATA_HEX \n"
+               "CDATA_LEN 16\nCDATA_HEX 4d000000000000000000000000000000\n"
+               "CDATA_DEF obj2_cval 0\n"
+               "CDATA_DEF o_a64_local_c 8\n"
+               "CDATA_REL64 8 obj2_fn\nEND\n"))))
+    (bind (p1 e1) (xal-parse-xao1 rt-txt)
+      (bind (p2 e2) (xal-parse-xao1 o2-txt)
+        (if (or e1 e2)
+          (cat "a64 link parse failed: " (or e1 e2))
+          (bind (q1 d1) (xal-decode-xao2 (xal-encode-xao2 p1))
+            (bind (q2 d2) (xal-decode-xao2 (xal-encode-xao2 p2))
+              (if (or d1 d2)
+                (cat "a64 link XAO7 failed: " (or d1 d2))
+                (bind (td td-err) (xal-mktemp-dir "xa_a64_linktest")
+                  (if td-err
+                    td-err
+                    (let ((elf-path (xal-path-join td "a64_test.elf")))
+                      (bind (_stats lerr) (xal-link-xao-objects (list q1 q2) elf-path 65536 2)
+                        (if lerr
+                          (progn (xal-rm-temp-dir td) (cat "a64 link failed: " lerr))
+                          (let ((elf (read-file elf-path)))
+                            (xal-rm-temp-dir td)
+                            (let* ((emach (fxand (fxshr (xal-read-u32-at elf 16) 16) 65535))
+                                   (p1-align (xal-read-u64-at elf (fx+ 64 48)))
+                                   (p2-off (xal-read-u64-at elf (fx+ 120 8)))
+                                   (p2-va (xal-read-u64-at elf (fx+ 120 16)))
+                                   (p2-align (xal-read-u64-at elf (fx+ 120 48)))
+                                   (w-bl (xal-read-u32-at elf 192))
+                                   (w-b (xal-read-u32-at elf 196))
+                                   (w-adrp (xal-read-u32-at elf 200))
+                                   (w-add (xal-read-u32-at elf 204))
+                                   (v-abs64 (xal-read-u64-at elf 208))
+                                   (w-pad1 (xal-read-u32-at elf 216))
+                                   (w-loc-adrp (xal-read-u32-at elf 228))
+                                   (w-loc-add (xal-read-u32-at elf 232))
+                                   (w-pad2 (xal-read-u32-at elf 244))
+                                   (w-init0 (xal-read-u32-at elf 256))
+                                   (w-init1 (xal-read-u32-at elf 260))
+                                   (w-init2 (xal-read-u32-at elf 264))
+                                   (w-init3 (xal-read-u32-at elf 268))
+                                   (w-init-bl (xal-read-u32-at elf 272))
+                                   (w-init4 (xal-read-u32-at elf 276))
+                                   (w-init5 (xal-read-u32-at elf 280))
+                                   (w-init6 (xal-read-u32-at elf 284))
+                                   (v-crel64 (xal-read-u64-at elf 65552)))
+                              (cond
+                                ((not (fx= emach 183))
+                                 (cat "a64 ELF64 e_machine expected 183, got " (str emach)))
+                                ((not (and (fx= p1-align 65536) (fx= p2-align 65536) (fx= p2-off 65536) (fx= p2-va 4259840)))
+                                 "a64 ELF64 64KiB p_align/dataoff mismatch")
+                                ((not (and (fx= w-pad1 3573751839) (fx= w-pad2 3573751839)))
+                                 "a64 inter-object NOP padding mismatch")
+                                ((not (fx= w-bl 2483027984))
+                                 (cat "a64 CALL26 mismatch: " (str w-bl)))
+                                ((not (fx= w-b 335544328))
+                                 (cat "a64 JUMP26 mismatch: " (str w-b)))
+                                ((not (and (fx= w-adrp 2415919233) (fx= w-add 2432696353)))
+                                 "a64 external ADR21 mismatch")
+                                ((not (fx= v-abs64 4259848))
+                                 (cat "a64 ABS64 mismatch: " (str v-abs64)))
+                                ((not (and (fx= w-loc-adrp 2415919234) (fx= w-loc-add 2432712770)))
+                                 "a64 local ADR21 mismatch")
+                                ((not (and (fx= w-init0 2847898621)
+                                           (fx= w-init1 2432697341)
+                                           (fx= w-init2 3506455551)
+                                           (fx= w-init3 2835382271)
+                                           (fx= w-init-bl 2550136820)
+                                           (fx= w-init4 2432697279)
+                                           (fx= w-init5 2831252477)
+                                           (fx= w-init6 3596551104)))
+                                 "a64 xa_init_program stub mismatch")
+                                ((not (fx= v-crel64 4194532))
+                                 "a64 CDATA_REL64 mismatch")
+                                (t nil)))))))))))))))))
+
+;; Self-test verifying mixed-arch link rejection, AArch64 x16 veneer deduplication/encoding, and x86-64/aarch64 cache isolation.
+(def xal-st-a64-veneer-and-guards () (!fs !exec !actors !try)
+  (let* ((rt-b (bytes-concat (list (bytes-u32 2483027968) (bytes-u32 335544320) (bytes-u32 2483027968) (bytes-u32 3596551104))))
+         (q-rt (xal-build-obj-arch
+                 "_runtime" nil t
+                 rt-b (list (cons "_start" 0))
+                 (list (cons 0 "target_far")
+                       (cons (fxor (fxshl 1 29) 4) "target_far")
+                       (cons 8 "target_near"))
+                 "" nil "" nil "" nil nil nil t))
+         (o2-b (xal-repeat-chunk (bytes-u32 3596551104) 20 nil))
+         (q-o2 (xal-build-obj-arch
+                 "o_ven_" nil nil
+                 o2-b (list (cons "target_near" 0) (cons "target_far" 64))
+                 nil "" nil "" nil "" nil nil nil t))
+         (q-x64 (xal-build-obj "_runtime" nil t (xal-bytes-of '(195)) (list (cons "_start" 0)) nil "" nil "" nil "" nil nil nil)))
+    (bind (_ms merr) (xal-link-xao-objects (list q-x64 q-o2) "/dev/null" 0 1)
+      (if (not (equal merr "Cannot link mixed x86-64 and aarch64 objects"))
+        (cat "a64 mixed-arch guard mismatch: " (or merr "nil"))
+        (bind (td td-err) (xal-mktemp-dir "xa_a64_veneer")
+          (if td-err
+            td-err
+            (let ((elf-path (xal-path-join td "a64_ven.elf")))
+              (bind (_st verr) (xal-link-xao-objects-with-thresh (list q-rt q-o2) elf-path 65536 1 64)
+                (if verr
+                  (progn (xal-rm-temp-dir td) (cat "a64 veneer link failed: " verr))
+                  (let ((elf (read-file elf-path)))
+                    (xal-rm-temp-dir td)
+                    (let* ((tva 4194592)
+                           (w-far-bl (xal-read-u32-at elf 192))
+                           (w-far-b (xal-read-u32-at elf 196))
+                           (w-near-bl (xal-read-u32-at elf 200))
+                           (v0 (xal-read-u32-at elf 208))
+                           (v1 (xal-read-u32-at elf 212))
+                           (v2 (xal-read-u32-at elf 216))
+                           (v3 (xal-read-u32-at elf 220))
+                           (exp-v0 (fxor 3531603984 (fxshl (fxand tva 65535) 5)))
+                           (exp-v1 (fxor 4070572048 (fxshl (fxand (fxshr tva 16) 65535) 5)))
+                           (exp-v2 (fxor 4072669200 (fxshl (fxand (fxshr tva 32) 65535) 5)))
+                           (exp-v3 3592356352)
+                           (k-x64 (xal-compiler-cache-key "x86_64-linux" "same"))
+                           (k-a64 (xal-compiler-cache-key "aarch64-linux" "same"))
+                           (fake-fs (list (vec 0 "a.aln" 1 0 (xal-hash16 "x")))))
+                      (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (xal-default-cli-opts))
+                        (bind (cli-a64b cli-err1b) (xal-parse-cli '("--target" "aarch64") (xal-default-cli-opts))
+                        (cond
+                          ((not (fx= w-far-bl 2483027972))
+                           (cat "a64 veneer bl mismatch: " (str w-far-bl)))
+                          ((not (fx= w-far-b 335544323))
+                           (cat "a64 veneer b mismatch: " (str w-far-b)))
+                          ((not (fx= w-near-bl 2483027974))
+                           (cat "a64 near direct bl mismatch: " (str w-near-bl)))
+                          ((not (and (fx= v0 exp-v0) (fx= v1 exp-v1) (fx= v2 exp-v2) (fx= v3 exp-v3)))
+                           "a64 x16 veneer instruction words mismatch")
+                          ((not (fx= (xal-read-u64-at elf (fx+ 64 32)) 348))
+                           "a64 veneer island codeend / deduplication mismatch")
+                          ((equal k-x64 k-a64)
+                           "cache key collided between x86_64-linux and aarch64-linux")
+                          ((equal (xal-plan-file-name-for "x86_64-linux") (xal-plan-file-name-for "aarch64-linux"))
+                           "plan file name collided across targets")
+                          ((equal (xal-sig-file-name-for "x86_64-linux") (xal-sig-file-name-for "aarch64-linux"))
+                           "sig file name collided across targets")
+                          ((equal (xal-manifest-key k-x64 fake-fs) (xal-manifest-key k-a64 fake-fs))
+                           "manifest key collided across targets")
+                          ((or cli-err1 (not (equal (at cli-a64 8) "aarch64-linux")))
+                           "alien-link --target arm64-linux normalization failed")
+                          ((or cli-err1b (not (equal (at cli-a64b 8) "aarch64-linux")))
+                           "alien-link --target aarch64 normalization failed")
+                          ((null (xal-err-of (xal-parse-cli '("--target" "riscv64-linux") (xal-default-cli-opts))))
+                           "alien-link invalid --target was not rejected")
+                          ((null (xal-err-of (xal-parse-cli '("--backend" "elf") (xal-default-cli-opts))))
+                           "alien-link --backend was not rejected")
+                          ((null (xal-err-of (xal-parse-cli '("--target" "x86_64-linux-air") (xal-default-cli-opts))))
+                           "alien-link --target x86_64-linux-air was not rejected")
+                          (t nil)))))))))))))))
+
+;; Self-test verifying forward AArch64 veneer island placement and rejection of invalid ADR21 templates or rd=31.
+(def xal-st-a64-fwd-veneer-and-guards () (!fs !exec !actors !try)
+  (let* ((thresh 128)
+         (f0-b (bytes-concat (list (bytes-u32 2483027968) (bytes-u32 3596551104) (bytes-u32 3573751839) (bytes-u32 3573751839))))
+         (q-f0 (xal-build-obj-arch
+                 "_runtime" nil t
+                 f0-b (list (cons "_start" 0))
+                 (list (cons 0 "target_in_obj2"))
+                 "" nil "" nil "" nil nil nil t))
+         (f1-b (xal-repeat-chunk (bytes-u32 3596551104) 40 nil))
+         (q-f1 (xal-build-obj-arch "o_mid_" nil nil f1-b nil nil "" nil "" nil "" nil nil nil t))
+         (f2-b (xal-repeat-chunk (bytes-u32 3596551104) 4 nil))
+         (q-f2 (xal-build-obj-arch "o_end_" nil nil f2-b (list (cons "target_in_obj2" 0)) nil "" nil "" nil "" nil nil nil t)))
+    (bind (td td-err) (xal-mktemp-dir "xa_a64_fwdven")
+      (if td-err
+        td-err
+        (let ((elf-path (xal-path-join td "a64_fwd.elf")))
+          (bind (_st ferr) (xal-link-xao-objects-with-thresh (list q-f0 q-f1 q-f2) elf-path 65536 1 thresh)
+            (if ferr
+              (progn (xal-rm-temp-dir td) (cat "a64 forward veneer link failed: " ferr))
+              (let ((elf (read-file elf-path)))
+                (xal-rm-temp-dir td)
+                (let* ((pc 4194496)
+                       (veneer-va 4194512)
+                       (obj1-va 4194528)
+                       (tva 4194688)
+                       (init-end-va 4194748)
+                       (w-bl (xal-read-u32-at elf 192))
+                       (v0 (xal-read-u32-at elf 208))
+                       (v1 (xal-read-u32-at elf 212))
+                       (v2 (xal-read-u32-at elf 216))
+                       (v3 (xal-read-u32-at elf 220))
+                       (exp-v0 (fxor 3531603984 (fxshl (fxand tva 65535) 5)))
+                       (exp-v1 (fxor 4070572048 (fxshl (fxand (fxshr tva 16) 65535) 5)))
+                       (exp-v2 (fxor 4072669200 (fxshl (fxand (fxshr tva 32) 65535) 5)))
+                       (exp-v3 3592356352)
+                       (bad-nop-txt
+                         (bytes-concat
+                           (list "XAO1 _runtime\nARCH aarch64\nINIT NONE\n"
+                                 "TEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\n"
+                                 "TEXT_DEF _start 0\nTEXT_REL_A64_ADR21 0 rt_c\n"
+                                 "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0100000000000000\n"
+                                 "CDATA_DEF rt_c 0\nEND\n")))
+                       (bad-xzr-txt
+                         (bytes-concat
+                           (list "XAO1 _runtime\nARCH aarch64\nINIT NONE\n"
+                                 "TEXT_LEN 8\nTEXT_HEX 1f000090ff030091\n"
+                                 "TEXT_DEF _start 0\nTEXT_REL_A64_ADR21 0 rt_c\n"
+                                 "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0100000000000000\n"
+                                 "CDATA_DEF rt_c 0\nEND\n")))
+                       (rtag-bad (xa-try (lambda () (xal-a64-rel-tag 4)))))
+                  (bind (onop _e1) (xal-parse-xao1 bad-nop-txt)
+                    (bind (oxzr _e2) (xal-parse-xao1 bad-xzr-txt)
+                      (cond
+                        ((or (fx< (fx- tva pc) thresh) (fx<= (fx- init-end-va pc) thresh))
+                         "a64 forward veneer test geometry invalid")
+                        ((or (fx>= veneer-va obj1-va) (fx>= (fx- veneer-va pc) thresh))
+                         "a64 forward veneer placement invalid")
+                        ((not (fx= w-bl 2483027972))
+                         (cat "a64 forward veneer bl mismatch: " (str w-bl)))
+                        ((not (and (fx= v0 exp-v0) (fx= v1 exp-v1) (fx= v2 exp-v2) (fx= v3 exp-v3)))
+                         "a64 forward veneer x16 words mismatch")
+                        ((xal-st-lacks-p (xal-err-of (xal-link-xao-objects (list onop) "/dev/null" 65536 1)) "invalid AArch64 ADR21 template or rd=31")
+                         "a64 ADR21 NOP;NOP template was not rejected")
+                        ((xal-st-lacks-p (xal-err-of (xal-link-xao-objects (list oxzr) "/dev/null" 65536 1)) "invalid AArch64 ADR21 template or rd=31")
+                         "a64 ADR21 rd=31 (XZR/SP) was not rejected")
+                        ((not (and (equal (xal-norm-target "arm64-linux") "aarch64-linux")
+                                   (equal (xal-norm-target "aarch64") "aarch64-linux")
+                                   (equal (xal-norm-target "arm64") "aarch64-linux")
+                                   (equal (xal-norm-target "x86-64-linux") "x86_64-linux")
+                                   (null (xal-norm-target "riscv64-linux"))))
+                         "xal-norm-target failed")
+                        ((not (eq (at rtag-bad 0) 'err))
+                         "xal-a64-rel-tag accepted invalid kind 4")
+                        (t nil)))))))))))))
+
+;; Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
+(def xal-st-init-freeze-top-order ()
+  (let* ((x-rt (xal-build-obj "_runtime" nil t (xal-bytes-of '(195 195))
+                 (list (cons "_start" 0) (cons "rt_freeze_const_globals" 1)) nil "" nil "" nil "" nil nil nil))
+         (x-u1 (xal-build-obj "u1" "xa_init_u1" nil (xal-bytes-of '(195))
+                 (list (cons "xa_init_u1" 0)) nil "" nil "" nil "" nil nil nil))
+         (x-u2 (xal-build-obj "u2" "xa_init_u2" nil (xal-bytes-of '(195 195))
+                 (list (cons "xa_init_u2" 0) (cons "xa_top_u2" 1)) nil "" nil "" nil "" nil nil nil))
+         (x-u3 (xal-build-obj "u3" "xa_init_u3" nil (xal-bytes-of '(195 195))
+                 (list (cons "xa_init_u3" 0) (cons "xa_top_u3" 1)) nil "" nil "" nil "" nil nil nil))
+         (a-ret (bytes-u32 3596551104))
+         (a-ret2 (bytes-concat (list a-ret a-ret)))
+         (a-rt (xal-build-obj-arch "_runtime" nil t a-ret2
+                 (list (cons "_start" 0) (cons "rt_freeze_const_globals" 4)) nil "" nil "" nil "" nil nil nil t))
+         (a-u1 (xal-build-obj-arch "u1" "xa_init_u1" nil a-ret
+                 (list (cons "xa_init_u1" 0)) nil "" nil "" nil "" nil nil nil t))
+         (a-u2 (xal-build-obj-arch "u2" "xa_init_u2" nil a-ret2
+                 (list (cons "xa_init_u2" 0) (cons "xa_top_u2" 4)) nil "" nil "" nil "" nil nil nil t))
+         (a-u3 (xal-build-obj-arch "u3" "xa_init_u3" nil a-ret2
+                 (list (cons "xa_init_u3" 0) (cons "xa_top_u3" 4)) nil "" nil "" nil "" nil nil nil t))
+         (exp-full (list "xa_init_u1" "xa_init_u2" "xa_init_u3" "rt_freeze_const_globals" "xa_top_u2" "xa_top_u3"))
+         (exp-notop (list "xa_init_u1"))
+         (exp-nofreeze (list "xa_init_u2" "xa_top_u2"))
+         (tx1 (xal-p1-layout-text (xal-idx-list (list x-rt x-u1 x-u2 x-u3) 0 nil) nil 134217728))
+         (tx2 (xal-p1-layout-text (xal-idx-list (list x-rt x-u1) 0 nil) nil 134217728))
+         (tx3 (xal-p1-layout-text (xal-idx-list (list x-u2) 0 nil) nil 134217728))
+         (ta1 (xal-p1-layout-text (xal-idx-list (list a-rt a-u1 a-u2 a-u3) 0 nil) t 134217728))
+         (ta2 (xal-p1-layout-text (xal-idx-list (list a-rt a-u1) 0 nil) t 134217728))
+         (ta3 (xal-p1-layout-text (xal-idx-list (list a-u2) 0 nil) t 134217728)))
+    (cond
+      ((or (at tx1 12) (not (equal (at tx1 1) exp-full)))
+       "x64 init/freeze/top ordering mismatch")
+      ((or (at tx2 12) (not (equal (at tx2 1) exp-notop)))
+       "x64 no-top init list mismatch")
+      ((or (at tx3 12) (not (equal (at tx3 1) exp-nofreeze)))
+       "x64 no-freeze init/top list mismatch")
+      ((or (at ta1 12) (not (equal (at ta1 1) exp-full)))
+       "a64 init/freeze/top ordering mismatch")
+      ((or (at ta2 12) (not (equal (at ta2 1) exp-notop)))
+       "a64 no-top init list mismatch")
+      ((or (at ta3 12) (not (equal (at ta3 1) exp-nofreeze)))
+       "a64 no-freeze init/top list mismatch")
+      (t nil))))
+
+;; Verify a linked ELF64's xa_exports_table + BTBL + barrier layout at file offset exp-off for one architecture.
+(def xal-st-check-btbl-elf ((elf str) (exp-off i64) (cva i64) (rt-va i64) (obj-bar-va i64) (tag str))
+  (let ((e0-cstr (xal-read-u64-at elf exp-off))
+        (e0-clo (xal-read-u64-at elf (fx+ exp-off 8)))
+        (e0-ar (xal-read-u64-at elf (fx+ exp-off 16)))
+        (t0-q0 (xal-read-u64-at elf (fx+ exp-off 24)))
+        (t0-q1 (xal-read-u64-at elf (fx+ exp-off 32)))
+        (t0-q2 (xal-read-u64-at elf (fx+ exp-off 40)))
+        (b0-q0 (xal-read-u64-at elf (fx+ exp-off 48)))
+        (b0-q1 (xal-read-u64-at elf (fx+ exp-off 56)))
+        (b0-q2 (xal-read-u64-at elf (fx+ exp-off 64)))
+        (b1-cstr (xal-read-u64-at elf (fx+ exp-off 72)))
+        (b1-clo (xal-read-u64-at elf (fx+ exp-off 80)))
+        (b2-cstr (xal-read-u64-at elf (fx+ exp-off 96)))
+        (b2-clo (xal-read-u64-at elf (fx+ exp-off 104)))
+        (b3-cstr (xal-read-u64-at elf (fx+ exp-off 120)))
+        (b3-clo (xal-read-u64-at elf (fx+ exp-off 128)))
+        (b4-q0 (xal-read-u64-at elf (fx+ exp-off 144)))
+        (b4-q1 (xal-read-u64-at elf (fx+ exp-off 152)))
+        (b4-q2 (xal-read-u64-at elf (fx+ exp-off 160)))
+        (end-q0 (xal-read-u64-at elf (fx+ exp-off 168)))
+        (end-q1 (xal-read-u64-at elf (fx+ exp-off 176)))
+        (end-q2 (xal-read-u64-at elf (fx+ exp-off 184))))
+    (cond
+      ((not (and (fx= e0-cstr (fx+ cva 72)) (fx= e0-clo cva) (fx= e0-ar 1)))
+       (cat tag ": public export entry mismatch"))
+      ((not (and (fx= t0-q0 0) (fx= t0-q1 1112817986) (fx= t0-q2 0)))
+       (cat tag ": BTBL sentinel terminator mismatch"))
+      ((not (and (fx= b0-q0 1) (fx= b0-q1 0) (fx= b0-q2 rt-va)))
+       (cat tag ": runtime barrier entry mismatch"))
+      ((not (and (fx= b1-cstr (fx+ cva 72)) (fx= b1-clo cva)))
+       (cat tag ": BTBL public entry mismatch"))
+      ((not (and (fx= b2-cstr (fx+ cva 80)) (fx= b2-clo (fx+ cva 24))))
+       (cat tag ": BTBL private def- entry mismatch"))
+      ((not (and (fx= b3-cstr (fx+ cva 80)) (fx= b3-clo (fx+ cva 48))))
+       (cat tag ": BTBL lifted-lambda entry mismatch"))
+      ((not (and (fx= b4-q0 1) (fx= b4-q1 0) (fx= b4-q2 obj-bar-va)))
+       (cat tag ": object non-user barrier entry mismatch"))
+      ((not (and (fx= end-q0 0) (fx= end-q1 0) (fx= end-q2 0)))
+       (cat tag ": BTBL trailing zero terminator mismatch"))
+      (t nil))))
+
+;; Verify M1/M2 short-closure (< 16B) guards across XAO1 parse, lazy xclo:* link, binary XAO7 EXPORT, and valid slow BTBL.
+(def xal-st-btbl-short-clo-guards ((rx1 vec)) (!fs !exec !actors !try)
+  (bind (_s1 es1)
+    (xal-parse-xao1 "XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
+    (bind (_s2 es2)
+      (xal-parse-xao1 "XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
+      (bind (_s3 es3)
+        (xal-parse-xao1 "XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
+        (bind (oa-short eoa-s)
+          (xal-parse-xao1 "XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_DEF xclo:short_f 0\nEND\n")
+          (bind (ob-short eob-s)
+            (xal-parse-xao1 "XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:short_f o_b_xen_1\nEND\n")
+            (bind (oa-ok eoa-ok)
+              (xal-parse-xao1 "XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 24\nCDATA_HEX 000000000000000000000000000000000000000000000000\nCDATA_DEF xclo:ext_f 0\nEND\n")
+              (bind (ob-ok eob-ok)
+                (xal-parse-xao1 "XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:ext_f o_b_xen_1\nEND\n")
+                (cond
+                  ((null es1) "short local EXPORT closure (< 16B) was not rejected at parse time")
+                  ((null es2) "short local BTBL xclo closure (< 16B) was not rejected at parse time")
+                  ((null es3) "short local BTBL global closure (< 16B) was not rejected at parse time")
+                  ((or eoa-s eob-s eoa-ok eob-ok)
+                   (cat "cross-object BTBL fixture parse failed: " (or eoa-s eob-s eoa-ok eob-ok)))
+                  (t
+                   (let* ((xshort-res (xa-try (lambda () (xal-link-xao-objects (list rx1 oa-short ob-short) "/dev/null" 65536 1))))
+                          (bad-exp-bin (bytes-concat (list (bytes-u32 1) "f" (bytes-u32 16) (bytes-u32 0) (bytes-u32 0))))
+                          (ok-bt-bin (bytes-concat (list (bytes-u32 0) (bytes-u32 0))))
+                          (ob-bin-base (put (put (put (xal-build-obj-full "o_x_" nil nil (xal-bytes-of '(195)) nil nil "" nil "" nil (xal-zeros 24) nil nil nil nil nil nil)
+                                                      14 bad-exp-bin)
+                                                 23 ok-bt-bin)
+                                            24 1))
+                          (bin-exp-res (xa-try (lambda () (xal-link-xao-objects (list rx1 ob-bin-base) "/dev/null" 65536 1)))))
+                     (cond
+                       ((not (eq (at xshort-res 0) 'err))
+                        "cross-object 8B lazy xclo:* BTBL target was not rejected at link time")
+                       ((not (eq (at bin-exp-res 0) 'err))
+                        "binary XAO7 8B local EXPORT closure alongside BTBL was not rejected at link time")
+                       (t
+                        (bind (td td-err) (xal-mktemp-dir "xa_btbl_slow")
+                          (if td-err
+                            td-err
+                            (let ((elf-p (xal-path-join td "slow_bt.elf")))
+                              (bind (_st sl-err) (xal-link-xao-objects (list rx1 oa-ok ob-ok) elf-p 65536 1)
+                                (xal-rm-temp-dir td)
+                                (if sl-err
+                                  (cat "valid cross-object lazy xclo:* BTBL slow link failed: " sl-err)
+                                  nil))))))))))))))))))
+
+;; Self-test verifying XAO7 BTBL + USER_TEXT_END round-trips, stale XAO6 rejection, and x86-64/AArch64 ELF64 BTBL layouts.
+(def xal-st-btbl-and-xao7 () (!fs !exec !actors !try)
+  (let* ((cdata-hex (xal-hex-encode (bytes-concat (list (xal-zeros 72) "pub" (xal-zeros 5) "prv" (xal-zeros 5)))))
+         (rt-x64-txt "XAO1 _runtime\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n")
+         (o-x64-txt
+           (bytes-concat
+             (list "XAO1 o_bt_\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\n"
+                   "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xlam_0 8\nTEXT_DEF init_bt 12\n"
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX " cdata-hex "\n"
+                   "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n"
+                   "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n"
+                   "EXPORT pub xclo:pub o_bt_xen_1 1\n"
+                   "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n"
+                   "USER_TEXT_END 12\nEND\n")))
+         (rt-a64-txt "XAO1 _runtime\nARCH aarch64\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n")
+         (o-a64-txt
+           (bytes-concat
+             (list "XAO1 o_bt_\nARCH aarch64\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c0035fd6c0035fd6c0035fd6c0035fd6\n"
+                   "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xfn_lam_0 8\nTEXT_DEF init_bt 12\n"
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX " cdata-hex "\n"
+                   "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n"
+                   "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n"
+                   "EXPORT pub xclo:pub o_bt_xen_1 1\n"
+                   "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n"
+                   "USER_TEXT_END 12\nEND\n")))
+         (stale-xao6 (bytes-concat (list "XAO6" (xal-zeros 88))))
+         (dec-stale (xa-try (lambda () (xal-decode-xao2 stale-xao6))))
+         (trunc-bt (bytes-concat (list "XAO7" (xal-zeros 80) (bytes-u32 4) (bytes-u32 4294967295) (bytes-u32 0))))
+         (dec-trunc-bt (xa-try (lambda () (xal-decode-xao2 trunc-bt)))))
+    (cond
+      ((not (eq (at dec-stale 0) 'err))
+       "stale XAO6 magic was not rejected by XAO7 decoder")
+      ((not (eq (at dec-trunc-bt 0) 'err))
+       "truncated XAO7 btbl section was not rejected by decoder")
+      ((null (xal-err-of (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 1\nUSER_TEXT_END 2\nEND\n")))
+       "duplicate USER_TEXT_END was not rejected")
+      ((null (xal-err-of (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 8\nEND\n")))
+       "out-of-bounds USER_TEXT_END was not rejected")
+      ((null (xal-err-of (xal-parse-xao1 "XAO1 o_b_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nUSER_TEXT_END 2\nEND\n")))
+       "unaligned AArch64 USER_TEXT_END was not rejected")
+      ((null (xal-err-of (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n")))
+       "out-of-bounds BTBL @cdata offset was not rejected")
+      ((xal-st-lacks-p (xal-err-of (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")) "EXPORT @cdata offset out of range")
+       "out-of-bounds EXPORT @cdata offset was not rejected")
+      (t
+       (xal-binds
+           (((rx1 er1) (xal-parse-xao1 rt-x64-txt))
+            ((ox1 eo1) (xal-parse-xao1 o-x64-txt))
+            ((ra1 era1) (xal-parse-xao1 rt-a64-txt))
+            ((oa1 eoa1) (xal-parse-xao1 o-a64-txt)))
+         (if (or er1 eo1 era1 eoa1)
+           (cat "btbl XAO1 parse failed: " (or er1 eo1 era1 eoa1))
+           (let ((gerr (xal-st-btbl-short-clo-guards rx1)))
+             (if gerr
+               gerr
+               (let* ((ex1 (xal-encode-xao2 ox1))
+                      (ea1 (xal-encode-xao2 oa1)))
+                 (bind (dx1 edx1) (xal-decode-xao2 ex1)
+                   (bind (da1 eda1) (xal-decode-xao2 ea1)
+                     (cond
+                       ((or edx1 eda1) (cat "btbl XAO7 decode failed: " (or edx1 eda1)))
+                       ((or (not (string-eq-at ex1 0 "XAO7")) (not (string-eq-at ea1 0 "XAO7")))
+                        "XAO7 magic missing from encoded object")
+                       ((or (not (fx= (len dx1) 27)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
+                        "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch")
+                       ((or (not (fx= (len da1) 27)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
+                        "a64 XAO7 BTBL/USER_TEXT_END decode mismatch")
+                       (t
+                        (let ((sx1 (xal-serialize-xao1 dx1))
+                              (sa1 (xal-serialize-xao1 da1)))
+                          (if (or (fx< (string-find sx1 "BTBL @cdata+24 @cdata+80\n" 0) 0)
+                                  (fx< (string-find sx1 "USER_TEXT_END 12\n" 0) 0)
+                                  (fx< (string-find sa1 "BTBL @cdata+48 @cdata+80\n" 0) 0)
+                                  (fx< (string-find sa1 "USER_TEXT_END 12\n" 0) 0))
+                            "XAO1 serializer missing BTBL or USER_TEXT_END lines"
+                            (xal-binds
+                                (((rx2 _er2) (xal-parse-xao1 (xal-serialize-xao1 rx1)))
+                                 ((ox2 eo2) (xal-parse-xao1 sx1))
+                                 ((ra2 _era2) (xal-parse-xao1 (xal-serialize-xao1 ra1)))
+                                 ((oa2 eoa2) (xal-parse-xao1 sa1)))
+                              (if (or eo2 eoa2)
+                                (cat "btbl XAO1 round-trip parse failed: " (or eo2 eoa2))
+                                (bind (td td-err) (xal-mktemp-dir "xa_btbl_test")
+                                  (if td-err
+                                    td-err
+                                    (let ((elf-x64 (xal-path-join td "bt_x64.elf"))
+                                          (elf-a64 (xal-path-join td "bt_a64.elf")))
+                                      (bind (_s1 l1) (xal-link-xao-objects (list rx2 ox2) elf-x64 65536 1)
+                                        (bind (_s2 l2) (xal-link-xao-objects (list ra2 oa2) elf-a64 65536 1)
+                                          (if (or l1 l2)
+                                            (progn (xal-rm-temp-dir td) (cat "btbl link failed: " (or l1 l2)))
+                                            (let ((bx (read-file elf-x64))
+                                                  (ba (read-file elf-a64)))
+                                              (xal-rm-temp-dir td)
+                                              (let ((cx (xal-st-check-btbl-elf bx 4184 4198400 4194496 4194540 "x86-64 btbl")))
+                                                (if cx
+                                                  cx
+                                                  (xal-st-check-btbl-elf ba 65624 4259840 4194496 4194540 "a64 btbl")))))))))))))))))))))))))))
+
+;; A nonzero .text slice bias must not change branch PCs or local target bases on either architecture.
+(def xal-st-reloc-slice-bias ()
+  (let* ((tb (xal-zeros 16))
+         (base 4194304)
+         (bvas (vec base 0 0 0))
+         (vas (bytes-u64 (fx+ base 32)))
+         (tr (bytes-concat (list (bytes-u32 0) (bytes-u32 0) (bytes-u32 8) (bytes-u32 2147483648))))
+         (x64 (xal-patch-job-text tb tr 0 16 0 bvas vas nil "bias"))
+         (a64-cfg (vec nil 134217728))
+         (a64 (xal-patch-job-text tb tr 0 16 0 bvas vas a64-cfg "bias"))
+         (xb (xal-patch-job-text (sub tb 8 16) (sub tr 8 16) 0 8 8 bvas vas nil "bias"))
+         (ab (xal-patch-job-text (sub tb 8 16) (sub tr 8 16) 0 8 8 bvas vas a64-cfg "bias"))
+         (xo (xal-patch-job-text (sub tb 8 16) (sub tr 0 8) 0 8 8 bvas vas nil "bias"))
+         (ao (xal-patch-job-text (sub tb 8 16) (sub tr 0 8) 0 8 8 bvas vas a64-cfg "bias")))
+    (cond
+      ((or (at x64 1) (at a64 1) (at xb 1) (at ab 1)) "Relocation slice patch failed")
+      ((not (equal (at xb 0) (sub (at x64 0) 8 16))) "x86-64 relocation slice changed PC displacement")
+      ((not (equal (at ab 0) (sub (at a64 0) 8 16))) "AArch64 relocation slice changed PC displacement")
+      ((not (and (at xo 1) (at ao 1))) "Relocation before the slice was not rejected")
+      (t nil))))
+
+;; Check local BTBL boundary offsets and both orders of mixed local/external fields.
+(def xal-st-btbl-framing ()
+  (let* ((clo (bytes-u32 0))
+         (name (bytes-u32 15))
+         (ext (cat (bytes-u32 4294967295) (bytes-u32 1) "n"))
+         (local (cat clo name))
+         (ext-first (cat ext name local))
+         (ext-last (cat local clo ext)))
+    (cond
+      ((not (xal-validate-btbl-bin local 0 8 16)) "Local BTBL boundary offsets were rejected")
+      ((or (xal-validate-btbl-bin local 0 8 15)
+           (xal-validate-btbl-bin (cat clo (bytes-u32 16)) 0 8 16)
+           (xal-validate-btbl-bin local 0 7 16))
+       "Invalid local BTBL framing or offset was accepted")
+      ((not (and (xal-validate-btbl-bin ext-first 0 (len ext-first) 16)
+                 (xal-validate-btbl-bin ext-last 0 (len ext-last) 16)))
+       "Mixed local/external BTBL framing was rejected")
+      ((xal-validate-btbl-bin ext-last 0 (fx- (len ext-last) 1) 16)
+       "Truncated external BTBL field was accepted")
+      (t nil))))
+
+;; Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
+(def xal-st-a64-tests () (!fs !exec !actors !try)
+  (or (xal-st-reloc-slice-bias)
+      (xal-st-btbl-framing)
+      (xal-st-init-freeze-top-order)
+      (xal-st-a64-xao6-and-parse)
+      (xal-st-a64-link-and-relocs)
+      (xal-st-a64-veneer-and-guards)
+      (xal-st-a64-fwd-veneer-and-guards)
+      (xal-st-btbl-and-xao7)))
+
+;; Write fixture units and return a manifest in source order.
+(def xal-st-xif-write-units ((td str) (sources xal-StrList) (i i64) (paths xal-StrList)) -> xal-StrList (!io !fs)
+  (if (null sources)
+    (reverse paths)
+    (let* ((path (xal-path-join td (cat "unit-" (str i) ".aln")))
+           (_w (bytes-write-file (car sources) path 384)))
+      (xal-st-xif-write-units td (cdr sources) (fx+ i 1) (cons (cat path "\n") paths)))))
+
+;; Run one manifest through each target and check the value `main` prints or the specific build error. An
+;; aarch64-linux binary runs under `qemu`; with `qemu` "" it is only built (the caller reports the run as [SKIP]).
+(def xal-st-xif-backends ((td str) (comp str) (man str) (targets xal-StrList) (want str) (bad bool) (qemu str)) (!io !fs !exec !actors !try)
+  (if (null targets)
+    nil
+    (let* ((target (car targets))
+           (a64 (equal target "aarch64-linux"))
+           (out (xal-path-join td (cat target ".elf")))
+           (cache (xal-path-join td (cat "cache-" target))))
+      (bind (_stats err) (xal-build-manifest-target man out comp cache (cons 0 180224) target)
+        (let ((problem (cond
+                         (bad (if (and err (fx>= (string-find err want 0) 0)) nil (cat "expected " want ", got " (or err "success"))))
+                         (err err)
+                         ((and a64 (equal qemu "")) nil)
+                         (t (let ((r (sys-exec (if a64 (list qemu out "--call" "main") (list out "--call" "main")) "")))
+                              (if (and (fx= (car r) 0) (equal (cadr r) (cat want "\n"))) nil
+                                (cat "expected " want ", got " (cadr r) (nth 2 r))))))))
+          (if problem
+            (cat target ": " problem)
+            (xal-st-xif-backends td comp man (cdr targets) want bad qemu)))))))
+
+;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on `targets` (AArch64 runs under `qemu`).
+(def xal-st-xif-build-on ((comp str) (label str) (sources xal-StrList) (want str) (bad bool) (targets xal-StrList) (qemu str)) (!io !fs !exec !actors !try)
+  (bind (td temp-err) (xal-mktemp-dir "xa_xif_test")
+    (if temp-err
+      temp-err
+      (let* ((man (xal-path-join td "test.manifest"))
+             (paths (xal-st-xif-write-units td sources 0 nil))
+             (_w (bytes-write-file (bytes-concat paths) man 384))
+             (problem (xal-st-xif-backends td comp man targets want bad qemu)))
+        (xal-rm-temp-dir td)
+        (if problem (cat label ": " problem) nil)))))
+
+;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on x86-64 AIR.
+(def xal-st-xif-build ((comp str) (label str) (sources xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+  (xal-st-xif-build-on comp label sources want bad '("x86_64-linux") ""))
+
+;; First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
+(def xal-st-which-in ((nm str) (dirs xal-StrList)) -> str !fs-ro
+  (if (null dirs)
+    ""
+    (let* ((p (cat (car dirs) "/" nm))
+           (st (sys-stat p)))
+      (if (and st (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))
+        p
+        (xal-st-which-in nm (cdr dirs))))))
+
+;; Probe `$HOME/.local/bin/<nm>` for an optional tool only when it and that directory are owned by the user and not
+;; group- (unless the user's own group) or world-writable; "" otherwise.
+(def xal-st-which-local ((nm str)) -> str !exec
+  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" nm) "")))
+    (if (fx= (car ex) 0) (cadr ex) "")))
+
+;; Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
+(def xal-st-which ((nm str)) -> str (!fs-ro !exec)
+  (let ((p (xal-st-which-in nm '("/usr/bin" "/bin" "/usr/local/bin"))))
+    (if (equal p "") (xal-st-which-local nm) p)))
+
+;; Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
+(def xal-st-find-qemu () -> str (!fs-ro !exec)
+  (let ((q (xal-st-which "qemu-aarch64")))
+    (if (equal q "") (xal-st-which "qemu-aarch64-static") q)))
+
+;; Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
+(def xal-st-xif-resolution ((comp str)) (!io !fs !exec !actors !try)
+  (or
+    (xal-st-xif-build comp "cross-unit fields"
+      (list "(type (Id a) a) (struct (Box a) (val a)) (data (Opt a) None (Some (val a)))"
+        "(struct Pt (x (Id f64))) (struct Hold (b (Box i64))) (data Wrap (W (x (Opt i64))) Empty)
+         (def mk () (list (pt-x (make-pt 1.5)) (box-val (hold-b (make-hold (make-box 42))))))
+         (def wrap () -> Wrap (W (Some 24)))"
+        "(def main () (list (mk) (match (wrap) ((W (Some n)) n) (_ 0))))")
+      "((1.5 42) 24)" nil)
+    (xal-st-xif-build comp "undefined generic field"
+      (list "(struct Hold (b (Missing i64)))" "(def main () 42)")
+      "unknown parameterized type missing" t)
+    (xal-st-xif-build comp "wrong sibling type arity"
+      (list "(struct (Box a) (val a))" "(struct Hold (b (Box i64 str))) (def main () 42)")
+      "Type box expects 1 type argument, got 2" t)
+    (xal-st-xif-build comp "caller-owned Wave-2 alias"
+      (list "(def get-k ((m MyMap)) -> i64 (map-get-or m \"k\" 0))"
+        "(type MyMap (map str i64)) (def dyn-list () -> any (list 42))
+         (def take-str ((s str)) -> i64 (string-length s))
+         (def main () -> i64
+           (let ((xs (dyn-list)) (n (get-k (map \"k\" 7))))
+             (+ n (if (and (pairp xs) (stringp (car xs))) (take-str (car xs)) 0))))")
+      "7" nil)
+    (xal-st-xif-build comp "reserved parser twin"
+      (list "(def xa-std-parse-lisp-try (s) nil)" "(def main () 42)")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved parser twin via data"
+      (list "(data Fake (xa-std-parse-lisp-try (x any)))"
+        "(def main () !try (xa-std-parse-lisp-try \"(+ 1 2)\"))")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved pvec len via data"
+      (list "(data Fake (xa-pvec-len (x any)))"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "Reserved internal name: xa-pvec-len" t)
+    (xal-st-xif-build comp "reserved pvec pred via struct"
+      (list "(struct xa-pvec-ok (v i64))"
+        "(def main () (xa-pvec-ok-p (pvec-empty)))")
+      "Reserved internal name: xa-pvec-ok-p" t)
+    (xal-st-xif-build comp "reserved pvec acc via struct"
+      (list "(struct xa-pvec (len i64) (ref i64))"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "Reserved internal name: xa-pvec-len" t)
+    (xal-st-xif-build comp "reserved parser acc via struct"
+      (list "(struct xa-std-parse-lisp (try i64))"
+        "(def main () (xa-std-parse-lisp-try \"(+ 1 2)\"))")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved pvec len via defmacro"
+      (list "(defmacro xa-pvec-len (x) 999)"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "reserved name" t)
+    (xal-st-xif-build comp "cross-unit macro with mixed-case head"
+      (list "(DeFmAcRo inc1 (x) `(+ ,x 1))" "(def main () (inc1 41))")
+      "42" nil)
+    (xal-st-xif-build comp "cross-unit macro with escaped head"
+      (list "(|def\\macro| inc1 (x) `(+ ,x 1))" "(def main () (inc1 41))")
+      "42" nil)
+    (xal-st-xif-build comp "module field and macro prelude"
+      (list "(type Real f64)"
+        "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))"
+        "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))")
+      "3.5" nil)
+    (xal-st-xif-build comp "module field with outer type and sibling import"
+      (list "(type Real f64)"
+        "(module a (export wrap-real) (def wrap-real () 99))
+         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))"
+        "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))")
+      "(2.5 99)" nil)
+    (xal-st-xif-build comp "genuine 2-field module import collision still rejected"
+      (list "(module a (export wrap-real) (def wrap-real () 99))
+         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))"
+        "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))")
+      "conflicts with local definition in b" t)
+    (xal-st-xif-build comp "cross-unit effect-poly direct effectful fn arg"
+      (list "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))"
+        "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))"
+        "(def main () -> i64 !io (mh/apply1 mio/bump-io 41))")
+      "42" nil)
+    (xal-st-xif-build comp "cross-unit effect-poly missing caller cap rejected"
+      (list "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))"
+        "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))"
+        "(def main () -> i64 (mh/apply1 mio/bump-io 41))")
+      "requires !io" t)
+    ;; An untyped sibling's inferred `values` arity is not exported: AIR callers (and a local function tail-calling it)
+    ;; must receive dynamically, and cross-unit tail calls between untyped functions keep O(1) stack.
+    (xal-st-xif-build comp "untyped cross-unit multiple values"
+      (list "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))
+         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))"
+        "(def fwd () (two)) (def spin-b (n) (spin-a n))"
+        "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))
+           (spin-a 1000000)))")
+      "((1 2) (1 2) (5 6 7) done)" nil)
+    ;; A sibling's `&rest` arity travels in its XIF1 stub, bare as well as typed, so a cross-unit call packs its
+    ;; extra arguments into the one rest slot exactly as a same-file call does, through direct calls and `apply`.
+    (xal-st-xif-build comp "cross-unit &rest packing (bare and typed, direct and apply)"
+      (list "(def g (a &rest xs) (list a xs))
+         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))"
+        "(def fwd (q) (g q 20 30))"
+        "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))")
+      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)
+    ;; Module-private defmacro alongside cross-unit sibling import must not fail Phase-1 isolated interface extraction.
+    (xal-st-xif-build comp "private defmacro with cross-unit module import"
+      (list "(module m1 (export f) (def f () -> i64 42))"
+        "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "private defmacro with unqualified cross-unit import"
+      (list "(module m1 (export f) (def f () -> i64 40))"
+        "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "private defmacro calling imported sibling pure helper"
+      (list "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))"
+        "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "chained private-macro helper called by needed sibling private macro"
+      (list "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))"
+        "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))"
+        "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))")
+      "42" nil)))
+
+;; Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
+;; `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
+;; constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)` or
+;; one `(trait, constructor)` blanket impl provided by two units, while two types stay legal.
+(def xal-st-xif-t9c-cross-unit ((comp str)) (!io !fs !exec !actors !try)
+  (let ((trait-u "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n")
+        (impl-i64 "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n")
+        (bimpl-l "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n")
+        (impl-str "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"))
+    (or
+      ;; Unit 1 has no trait syntax at all: its `(cmp 9 2)` and its own constrained generic resolve through unit 0.
+      (xal-st-xif-build comp "cross-unit trait call and constrained generic"
+        (list (cat trait-u impl-i64)
+          (cat "(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n" "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n"))
+        "(7 8)" nil)
+      ;; An effect-polymorphic constrained generic keeps its `!e` parameter through monomorphization.
+      (xal-st-xif-build comp "cross-unit effect-polymorphic constrained generic"
+        (list (cat trait-u impl-i64)
+          (cat "(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n" "(def main () -> i64 (mx 7 3))\n"))
+        "7" nil)
+      ;; One trait implemented for two types by two units is legal and dispatches per type.
+      (xal-st-xif-build comp "one trait implemented for two types across units"
+        (list trait-u impl-i64 impl-str "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n")
+        "(7 2)" nil)
+      ;; Two units implementing (Ord i64) are incoherent: the linker rejects them instead of letting manifest order win.
+      (xal-st-xif-build comp "duplicate cross-unit impl rejected"
+        (list trait-u "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n"
+          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n" "(def main () -> i64 (cmp 1 2))\n")
+        "duplicate impl of trait" t)
+      ;; Wave-T11 audit F5: two units declaring the same blanket impl of one constructor are incoherent too, and
+      ;; each unit's `(trait, constructor)` coherence record makes the linker say so instead of linking both.
+      (xal-st-xif-build comp "duplicate cross-unit blanket impl rejected"
+        (list (cat trait-u impl-i64 bimpl-l "(def h1 () -> i64 (cmp (list 1) (list 2)))\n")
+          (cat bimpl-l "(def main () -> i64 (+ (h1) (cmp (list 3) (list 4))))\n"))
+        "duplicate impl of trait" t))))
+
+;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
+;; taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
+;; the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
+(def xal-st-xif-adt-bases ((comp str) (qemu str)) (!io !fs !exec !actors !try)
+  (let ((tgts '("x86_64-linux" "aarch64-linux")))
+    (or
+      ;; Every unit (including unit 2, whose own tab would probe only past its seeded taa) uses the whole-program bases.
+      (xal-st-xif-build-on comp "whole-program ADT tag bases across colliding units"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (y i64))) (def mk-g2 (n) (G2 n)) (def tg (v) (match v ((G1) 'g1) ((G2 y) (list 'g2 y)) (_ 'other)))"
+          "(def ta (v) (match v ((A1) 'a1) ((A2 x) (list 'a2 x)) (_ 'other))) (data Tab (B1) (B2 (z i64)))"
+          "(def main () (list (A2 1) (mk-g2 2) (B2 3) (ta (mk-g2 4)) (tg (A2 5)) (tg (B2 6)) (taa-p (mk-g2 7)) (tab-p (B2 8))))")
+        "(#(1480489 1) #(1480553 2) #(1480617 3) other other other nil t)" nil tgts qemu)
+      ;; Trigger A: pinned tguh (1480552) has a field of sibling tab, whose isolated base is that same 1480552.
+      (xal-st-xif-build-on comp "pinned ADT field naming a sibling isolated at its pinned base"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))"
+          "(data Tab (B1) (B2 (z i64)))"
+          "(def main () (list (A2 1) (G2 (B2 2)) (B2 3) (tg (G2 (B1))) (tg (B2 4)) (taa-p (G1)) (tguh-p (B1)) (tab-p (G2 (B1)))
+             (match (G2 (B2 5)) ((G2 (B2 z)) z) (_ 0))))")
+        "(#(1480489 1) #(1480553 #(1480617 2)) #(1480617 3) (g2 t) other nil nil nil 5)" nil tgts qemu)
+      ;; The same with a generic sibling: tguh's pins-only round must leave `(Tab i64)` provisional, not reject it.
+      (xal-st-xif-build-on comp "pinned ADT field naming a generic sibling"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (b (Tab i64)))) (def tg ((v Tguh)) (match v ((G1) 'g1) ((G2 (B2 z)) (list 'g2 z)) ((G2 b) (list 'g2b (tab-p b)))))"
+          "(data (Tab a) (B1) (B2 (z a)))"
+          "(def main () (list (G2 (B2 2)) (B2 3) (tg (G2 (B2 4))) (tg (G2 (B1))) (tg (G1)) (tab-p (G1)) (tguh-p (B1)) (taa-p (G1))))")
+        "(#(1480553 #(1480617 2)) #(1480617 3) (g2 4) (g2b t) g1 nil nil nil)" nil tgts qemu)
+      ;; Trigger B: pinned tab has fields of siblings taa and tguh, whose isolated bases are both 1480488.
+      (xal-st-xif-build-on comp "pinned ADT fields naming two siblings isolated at one base"
+        (list "(data Taa (A1) (A2 (x i64)))" "(data Tguh (G1) (G2 (y i64)))"
+          "(data Tab (B1 (a Taa) (g Tguh)) (B2)) (def tb (v) (match v ((B1 a g) (list (taa-p a) (tguh-p g) (tguh-p a))) ((B2) 'b2) (_ 'other)))"
+          "(def main () (list (A2 1) (G2 2) (B1 (A1) (G2 3)) (tb (B1 (A2 4) (G1))) (tb (G2 5)) (tb (B2)) (taa-p (G1)) (tguh-p (A1))
+             (match (B1 (A2 6) (G2 7)) ((B1 (A2 x) (G2 y)) (list x y)) (_ 0))))")
+        "(#(1480489 1) #(1480553 2) #(1480616 #(1480488) #(1480553 3)) (t t nil) other b2 nil nil (6 7))" nil tgts qemu)
+      ;; Mutual (tguh <-> tab) and chained (tab -> tac -> taa -> tgui -> tac) references across five units, four pinned
+      ;; by cascading probes (tgui's slot 23118 holds tguh, then tab and tac, so it lands on 23121), and unpinned taa
+      ;; naming pinned tgui.
+      (xal-st-xif-build-on comp "mutual and chained colliding ADTs across units"
+        (list "(data Taa (A1) (A2 (i Tgui)))"
+          "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))"
+          "(data Tab (B1) (B2 (g Tguh)) (B3 (c Tac)))
+           (def tb (v) (match v ((B1) 'b1) ((B2 g) (list 'b2 (tguh-p g))) ((B3 c) (list 'b3 (tac-p c))) (_ 'other)))"
+          "(data Tac (C1 (a Taa)) (C2))"
+          "(data Tgui (I1) (I2 (c Tac))) (def ti (v) (match v ((I1) 'i1) ((I2 c) (list 'i2 (tac-p c))) (_ 'other)))"
+          "(def main () (list (A2 (I2 (C2))) (G2 (B2 (G1))) (B3 (C1 (A1))) (I1) (tg (B1)) (tg (G2 (B3 (C2)))) (tb (G2 (B1)))
+             (tb (B2 (G1))) (tb (B3 (C2))) (ti (C2)) (ti (I2 (C1 (A1)))) (taa-p (I1)) (tab-p (G1)) (tac-p (I1)) (tgui-p (B1))
+             (match (A2 (I2 (C1 (A2 (I1))))) ((A2 (I2 (C1 (A2 (I1))))) 'deep) (_ 'flat))))")
+        "(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)"
+        nil tgts qemu))))
+
+;; Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
+(def xal-st-r16-malformed () (!io !fs !exec !actors !try)
+  (let* ((e1 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -1 foo\nEND\n")))
+         (e2 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 4294967296 foo\nEND\n")))
+         (e3 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -4294967296 foo\nEND\n")))
+         (e4 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 2 foo\nEND\n")))
+         (e5 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_REL64 4294967296 foo\nEND\n")))
+         (e6 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nXAO1 o2_\nEND\n")))
+         (e7 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n")))
+         (e8 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")))
+         (ex1 (xal-err-of (xal-decode-xao2-safe (cat "XAO7" (xal-zeros 88)))))
+         (ex2 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 32) (bytes-u32 3) (xal-zeros 80) "o1_")))))
+         (ex3 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 16) (bytes-u32 3) (bytes-u32 0) (bytes-u32 5) (xal-zeros 72) "o1_12345")))))
+         (ei1 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_struct_meta)\n")))
+         (ei2 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_meta)\n")))
+         (ei3 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_mod_meta \"m\" (123) () () ())\n")))
+         (ei4 (xal-err-of (xal-xif-parse "XIF1\nS f 1 (def f (x . y) nil)\n")))
+         (ei5 (xal-err-of (xal-xif-parse "XIF1\nS f 99 (def f (x) nil)\n")))
+         (ei6 (xal-err-of (xal-xif-parse "XIF1\nT a\nT b\n")))
+         (ei7 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_base \"m0/s\")\n")))
+         (ei8 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_base \"m0/s\" 1001)\n")))
+         (ei9 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_base \"\" 1000)\n")))
+         (efp (xal-err-of (xal-xif-refine-fp 4 4 (map) (map) (vec) nil nil nil nil nil "" "" "" "" nil (map) 1))))
+    (if (and e1 e2 e3 e4 e5 e6 e7 e8 ex1 ex2 ex3 ei1 ei2 ei3 ei4 ei5 ei6 ei7 ei8 ei9
+             efp (fx>= (string-find efp "did not converge" 0) 0))
+      nil
+      "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded")))
+
+;; Build the `m0..m<hops-1>` module-alias chain units followed by `mw` (`(struct W (x T<hops-1>))`) and `main-src`.
+(def xal-st-r18-alias-chain-loop ((i i64) (hops i64) (main-src str) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= i hops)
+    (let* ((last-i (str (fx- hops 1)))
+           (mw (bytes-concat (list "(module mw (export W make-w w-x w-p) (import m" last-i ") (struct W (x T" last-i ")))"))))
+      (reverse (cons main-src (cons mw acc))))
+    (let* ((si (str i))
+           (u (if (fx= i 0)
+                "(module m0 (export T0) (type T0 f64))"
+                (let ((sp (str (fx- i 1))))
+                  (bytes-concat (list "(module m" si " (export T" si ") (import m" sp ") (type T" si " T" sp "))"))))))
+      (xal-st-r18-alias-chain-loop (fx+ i 1) hops main-src (cons u acc)))))
+
+;; Construct a multi-unit manifest with a `hops`-long cross-unit module alias chain feeding `(struct W (x T<hops-1>))`.
+(def xal-st-r18-alias-chain ((hops i64) (main-src str)) -> xal-StrList
+  (xal-st-r18-alias-chain-loop 0 hops main-src nil))
+
+;; Round-16/18 cross-unit XAO/XIF1 self-tests on x86-64 AIR and aarch64-linux: cross-unit module imports (diamond, cyclic,
+;; 3/9/12-hop alias chains, ADT match, defmacro), duplicate module rejection, module privacy + opaque types + colliding
+;; private ADT tag-base allocation, and concrete effect-annotated fn params + funcall/apply eta-wrapping.
+(def xal-st-r16-xao-checks ((comp str) (qemu str)) (!io !fs !exec !actors !try)
+  (let ((tgts '("x86_64-linux" "aarch64-linux"))
+        (priv-u0 "(module m0 (export leak leak2) (data Secret S1 S2) (def leak () -> any (S2)) (def leak2 () -> any (S1))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))")
+        (priv-u0-ar "(module m0 (export leak leak2) (data Secret (S1 (a i64) (b i64)) (S2 (c i64))) (def leak () -> any (S2 99)) (def leak2 () -> any (S1 1 2))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))")
+        (nire-u1 "(data Nire Red Green)")
+        (cls-u2 "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))"))
+    (or
+      (xal-st-r16-malformed)
+      (xal-st-xif-build-on comp "r16 diamond cross-unit module import + raw-f64 struct"
+        (list "(module base (export Real Pt make-pt pt-x pt-y pt-p) (type Real f64) (struct Pt (x Real) (y Real)))"
+          "(module left (export add-x) (import base) (def add-x ((p Pt) (dx Real)) -> Real (f64+ (pt-x p) dx)))"
+          "(module right (export add-y) (import base) (def add-y ((p Pt) (dy Real)) -> Real (f64+ (pt-y p) dy)))"
+          "(import base) (import left) (import right)
+           (def main () (let ((p (make-pt 1.5 2.5)) (fake (vec '__struct_base/pt 1.5 2.5)))
+             (list (pt-p p) (pt-p fake) (add-x p 10.0) (add-y p 20.0) (match p ((Pt a b) (f64+ a b)) (_ -1.0)))))")
+        "(t nil 11.5 22.5 4.0)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 cyclic cross-unit module imports"
+        (list "(module m0 (export even-p) (import m1) (def even-p ((n i64)) -> bool (if (= n 0) t (odd-p (- n 1)))))"
+          "(module m1 (export odd-p) (import m0) (def odd-p ((n i64)) -> bool (if (= n 0) nil (even-p (- n 1)))))"
+          "(import m0) (def main () (list (even-p 10) (even-p 11)))")
+        "(t nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 3-hop module alias chain + 1-field raw-f64 struct"
+        (list "(module u0 (export Real) (type Real f64))"
+          "(module m1 (export MyR) (import u0) (type MyR Real))"
+          "(module m2 (export Wrap make-wrap wrap-x wrap-p) (import m1) (struct Wrap (x MyR)))"
+          "(import m2) (def main () (let ((w (make-wrap 3.5)) (fake (vec '__struct_m2/wrap 3.5))) (list (wrap-p w) (wrap-p fake) (wrap-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain + 1-field raw-f64 struct"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain rejects wrong 2-arg ctor call"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (make-w 3.5 9.25))")
+        "expects 1" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 9-hop module alias chain rejects wrong 2-field struct pattern"
+        (xal-st-r18-alias-chain 9
+          "(import mw) (def main () (match (make-w 3.5) ((W a b) (list a b)) (_ nil)))")
+        "match: wrong arity for struct" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 12-hop module alias chain + 1-field raw-f64 struct"
+        (xal-st-r18-alias-chain 12
+          "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))")
+        "(t nil 3.5)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 cross-unit imported ADT + defmacro"
+        (list "(module m0 (export Color Red Green Blue add2) (data Color Red Green Blue) (defmacro add2 (x) `(+ ,x 2)))"
+          "(import m0 :as c) (def main () (list (c/add2 40) (match (c/Red) (c/Red 1) (c/Green 2) (c/Blue 3))))")
+        "(42 1)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 duplicate module across units rejected"
+        (list "(module m (export f) (def f () 1))" "(module m (export g) (def g () 2))" "(def main () (+ (m/f) (m/g)))")
+        "duplicate module m" t tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private struct ctor/accessor blocked"
+        (list "(module m0 (export pub-fn) (struct Secret (x i64)) (def pub-fn () (secret-x (make-secret 42))))"
+          "(def main () (m0/secret-x (m0/make-secret 99)))")
+        "Unbound variable" t tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private opaque struct pass-through ok"
+        (list "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))"
+          "(import m0) (def main () (read-op (mk-op 42)))")
+        "42" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 module private opaque struct external match blocked"
+        (list "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))"
+          "(def main () (match (m0/mk-op 42) ((m0/Secret x) x) (_ -1)))")
+        "unknown pattern head" t tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (private first, hash 46197)"
+        (list priv-u0 nire-u1 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (public first, private pinned)"
+        (list nire-u1 priv-u0 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r18 colliding private module ADT vs public ADT (differing variant arities)"
+        (list priv-u0-ar nire-u1 cls-u2)
+        "(other other nil nil)" nil tgts qemu)
+      (xal-st-xif-build-on comp "r16 concrete effect fn param + alias + funcall/apply"
+        (list "(type IoFn (fn (i64) i64 !io))"
+          "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))
+           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))"
+          "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))"
+          "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))")
+        "(42 42 42 42)" nil tgts qemu))))
+
+;; Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+(def- xal-st-verify-ir-modes ((argv xal-StrList) (modes (list bool)) (misses (list i64))) -> (? str) !exec
+  (if (null modes)
+    nil
+    (let* ((verified (car modes))
+           (r (sys-exec (if verified (append argv (list "--verify-ir")) argv) ""))
+           (want (cat "\"user_misses\": " (str (car misses)) ",")))
+      (if (and (fx= (car r) 0) (fx>= (string-find (cadr r) want 0) 0))
+        (xal-st-verify-ir-modes argv (cdr modes) (cdr misses))
+        (cat "XAO --verify-ir cache mode=" (str verified) ": expected " want "\n" (cadr r) (nth 2 r))))))
+
+;; Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+(def- xal-st-verify-ir ((comp str)) -> (? str) (!io !fs !exec !try)
+  (bind (td err) (xal-mktemp-dir "xa_verify_ir")
+    (if err
+      err
+      (let* ((man (xal-path-join td "test.manifest"))
+             (paths (xal-st-xif-write-units td
+                      (list (cat "(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)"
+                                 "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))")
+                            (cat "(def main () (let ((f (through bump))) (funcall f 41)))"
+                                 "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")) 0 nil))
+             (_w (bytes-write-file (bytes-concat paths) man 384))
+             (argv (list (car (sys-argv)) "--manifest" man "--compiler" comp "--json"
+                         "--out-elf" (xal-path-join td "out.elf") "--cache-dir" (xal-path-join td "cache")))
+             (modes (list nil t t nil))
+             (misses (list 2 2 0 0))
+             (problem (or (xal-st-verify-ir-modes argv modes misses)
+                          (xal-st-verify-ir-modes (append argv (list "--target" "aarch64-linux")) modes misses))))
+        (xal-rm-temp-dir td)
+        problem))))
+
+;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
+(def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
+  (let ((rerr
+          (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests))))
+    (progn
+      (if (null (xal-rc-corpus-path))
+        (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        nil)
+      (print (cat (if (null rerr) "[PASS] " "[FAIL] ") "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers"
+                  (if (null rerr) "" (cat ": " rerr))))
+      (let ((ierr (cond
+                    (rerr rerr)
+                    ((and (not (equal comp "")) (null (xal-stat-quiet comp))) (cat "Compiler not found: " comp))
+                    ((or (not (equal comp "")) (xal-stat-quiet "build/alien-compiler"))
+                     (let* ((c (if (equal comp "") "build/alien-compiler" comp))
+                            (err (or (xal-st-verify-ir c) (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
+                       (if err
+                         err
+                         (let* ((_p (print "[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)"))
+                                (qemu (xal-st-find-qemu))
+                                (aerr (xal-st-xif-adt-bases c qemu)))
+                           (if aerr
+                             aerr
+                             (let* ((_p2 (if (equal qemu "")
+                                           (progn
+                                             (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
+                                             (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))
+                                           (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")))
+                                    (r16err (or (xal-st-r16-xao-checks c qemu) (xal-st-xif-t14-cross-unit c qemu) (xal-st-t18c-xif c))))
+                               (cond
+                                 (r16err r16err)
+                                 ((equal qemu "")
+                                  (progn
+                                    (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)")
+                                    (print "[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found")
+                                    nil))
+                                 (t (progn (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)") nil)))))))))
+                    (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
+        (if ierr
+          (values nil ierr)
+          (xal-run-self-test))))))

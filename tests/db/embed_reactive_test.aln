@@ -1,0 +1,260 @@
+#!/usr/bin/env alien-run
+;;; Run from repository root with build/alien-run --lib-dir lib tests/db/embed_reactive_test.aln.
+;;; The native Alien executable calls module functions directly (--link-exe is
+;;; required for modules with export-c); an independent C harness exercises the
+;;; generated header and library trampolines. Other targets are
+;;; object emission checks, not execution checks.
+
+(import sh :as sh)
+
+;; Generates an Alien caller that exercises the module without C-ABI wrappers.
+(def- alien-driver () -> str
+  (cat
+    "(import db.embed_reactive :as r)\n"
+    "(def verify ((h int) (other int)) -> bool !ffi\n"
+    "  (let ((cnt (r/react-subscribe-table h 31 2 -10 10))\n"
+    "        (sum (r/react-subscribe-table h 31 3 -10 10))\n"
+    "        (val (r/react-subscribe-table h 31 1 -4 0)))\n"
+    "    (and (= cnt 1) (= sum 2) (= val 3)\n"
+    "         (= (r/react-put-i64 h 31 -4 9223372036854775808) -1)\n"
+    "         (= (r/react-put-i64 h 31 -9223372036854775809 0) -1)\n"
+    "         (= (r/react-del h 31 9223372036854775808) -1)\n"
+    "         (= (r/react-subscribe-table h 31 3 -9223372036854775809 0) -1)\n"
+    "         (= (r/react-subscribe-table h 31 2 0 9223372036854775808) -1)\n"
+    "         (= (r/react-revision h) 0) (= (r/react-dirty-mask h) 0)\n"
+    "         (= (r/react-poll-dirty h val) 0) (= (r/react-version h val) 0)\n"
+    "         (= (r/react-put-i64 h 31 -4 0) 1)\n"
+    "         (= (r/react-put-i64 h 31 -4 -9223372036854775809) -1)\n"
+    "         (= (r/react-revision h) 1) (= (r/react-dirty-mask h) 2147483648)\n"
+    "         (= (r/react-version h cnt) 1) (= (r/react-version h sum) 0)\n"
+    "         (= (r/react-result-aux h val) 0) (= (r/react-poll-dirty h val) 1)\n"
+    "         (= (r/react-result-i64 h val) 0) (= (r/react-result-aux h val) 1)\n"
+    "         (= (r/react-dirty-mask h) 2147483648)\n"
+    "         (= (r/react-poll-dirty h cnt) 1) (= (r/react-result-i64 h cnt) 1)\n"
+    "         (= (r/react-dirty-mask h) 0) (= (r/react-poll-dirty h sum) 0)\n"
+    "         (= (r/react-put-i64 h 31 -4 -2) 1)\n"
+    "         (= (r/react-version h cnt) 1) (= (r/react-version h sum) 1)\n"
+    "         (= (r/react-poll-dirty h sum) 1) (= (r/react-result-i64 h sum) -2)\n"
+    "         (= (r/react-result-aux h sum) -1)\n"
+    "         (= (r/react-put-i64 other 31 -4 17) 1) (= (r/react-revision other) 1)\n"
+    "         (= (r/react-dirty-mask other) 0)\n"
+    "         (= (r/react-del h 31 -4) 1) (= (r/react-del h 31 -4) 0)\n"
+    "         (= (r/react-poll-dirty h cnt) 1) (= (r/react-result-i64 h cnt) 0)\n"
+    "         (= (r/react-poll-dirty h val) 1) (= (r/react-result-aux h val) 0)\n"
+    "         (= (r/react-poll-dirty h sum) 1) (= (r/react-result-i64 h sum) 0)\n"
+    "         (= (r/react-dirty-mask h) 0) (= (r/react-revision h) 3))))\n"
+    "(def register-many ((h int) (id i64)) -> bool !ffi\n"
+    "  (if (> id 64) t\n"
+    "    (and (= id (r/react-subscribe-table h 0 3 -9223372036854775808 9223372036854775807))\n"
+    "         (register-many h (+ id 1)))))\n"
+    "(def stress ((h int) (n i64)) -> bool !ffi\n"
+    "  (if (= n 0) (and (= (r/react-version h 64) 200) (= (r/react-revision h) 200))\n"
+    "    (let* ((neg (= (mod n 2) 0)) (v (if neg -9223372036854775808 9223372036854775807)))\n"
+    "      (and (= (r/react-put-i64 h 0 7 v) 1) (= (r/react-poll-dirty h 1) 1)\n"
+    "           (= (r/react-result-i64 h 1) v) (= (r/react-result-aux h 1) (if neg -1 0))\n"
+    "           (= (r/react-dirty-mask h) 1) (stress h (- n 1))))))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((h (r/react-open)) (other (r/react-open)) (ok (verify h other)))\n"
+    "    (r/react-close h) (r/react-close other)\n"
+    "    (let* ((fresh (r/react-open)) (s (and (register-many fresh 1) (stress fresh 200))))\n"
+    "      (r/react-close fresh)\n"
+    "      (if (and ok s) (progn (print \"REACT_ALIEN_OK\") 0)\n"
+    "        (progn (print (list 'behavior ok 'stress s)) 1)))))\n"))
+
+;; C harness for full-width marshaling, per-query changes, exact sums and capacity.
+(def- c-driver () -> str
+  (cat
+    "#include \"embed_reactive.h\"\n"
+    "#include <limits.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#define R(name) alndb_react_##name\n"
+    "static void fail(int line, const char *expr) {\n"
+    "  const char *err = alien_last_error();\n"
+    "  fprintf(stderr, \"line %d: %s (%s)\\n\", line, expr, err ? err : \"no Alien error\");\n"
+    "  exit(1);\n"
+    "}\n"
+    "#define assert(expr) ((expr) ? (void)0 : fail(__LINE__, #expr))\n"
+    "static void reactive(void *h, void *other) {\n"
+    "  assert(R(put_i64)(h, 0, INT64_MIN, INT64_MAX) == 1);\n"
+    "  int point = R(subscribe_table)(h, 0, 1, INT64_MIN, 0);\n"
+    "  int count = R(subscribe_table)(h, 0, 2, 0, INT64_MAX);\n"
+    "  int sum = R(subscribe_table)(h, 0, 3, INT64_MIN, INT64_MAX);\n"
+    "  int disjoint = R(subscribe_table)(h, 31, 1, INT64_MIN, 0);\n"
+    "  assert(point == 1 && count == 2 && sum == 3 && disjoint == 4);\n"
+    "  assert(R(result_i64)(h, point) == INT64_MAX && R(result_aux)(h, point) == 1);\n"
+    "  assert(alien_lib_thread_detach() == 0);\n"
+    "  assert(R(result_i64)(h, point) == INT64_MAX && R(result_aux)(h, point) == 1);\n"
+    "  assert(R(result_i64)(h, count) == 1 && R(poll_dirty)(h, point) == 0);\n"
+    "  assert(R(version)(h, point) == 0 && R(dirty_mask)(h) == 0);\n"
+    "  assert(R(put_i64)(other, 0, INT64_MIN, 7) == 1 && R(dirty_mask)(other) == 0);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MAX, INT64_MAX) == 1);\n"
+    "  assert(R(revision)(h) == 2 && R(poll_dirty)(h, point) == 0);\n"
+    "  assert(R(result_i64)(h, sum) == INT64_MAX && R(version)(h, sum) == 1);\n"
+    "  assert(R(poll_dirty)(h, sum) == 1 && R(result_i64)(h, sum) == -2);\n"
+    "  assert(R(result_aux)(h, sum) == 0 && R(dirty_mask)(h) == 1);\n"
+    "  assert(R(put_i64)(h, 31, INT64_MIN, 17) == 1);\n"
+    "  assert(R(dirty_mask)(h) == INT64_C(2147483649));\n"
+    "  assert(R(poll_dirty)(h, count) == 1 && R(result_i64)(h, count) == 2);\n"
+    "  assert(R(dirty_mask)(h) == INT64_C(2147483648));\n"
+    "  assert(R(poll_dirty)(h, disjoint) == 1 && R(result_i64)(h, disjoint) == 17);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MIN, INT64_MIN) == 1);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MIN, INT64_MAX) == 1);\n"
+    "  assert(R(version)(h, point) == 2 && R(version)(h, count) == 3);\n"
+    "  assert(R(dirty_mask)(h) == 1);\n"
+    "  assert(R(poll_dirty)(h, point) == 0 && R(poll_dirty)(h, count) == 0);\n"
+    "  assert(R(poll_dirty)(h, sum) == 0 && R(dirty_mask)(h) == 0);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MIN, INT64_MAX) == 0 && R(revision)(h) == 5);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MIN, INT64_MIN) == 1);\n"
+    "  assert(R(put_i64)(h, 0, INT64_MAX, INT64_MIN) == 1);\n"
+    "  assert(R(poll_dirty)(h, sum) == 1 && R(result_i64)(h, sum) == 0);\n"
+    "  assert(R(result_aux)(h, sum) == -1);\n"
+    "  assert(R(put_i64)(h, 0, 0, -3) == 1);\n"
+    "  assert(R(poll_dirty)(h, sum) == 1 && R(result_i64)(h, sum) == -3);\n"
+    "  assert(R(result_aux)(h, sum) == -2);\n"
+    "  assert(R(del)(h, 0, INT64_MIN) == 1 && R(del)(h, 0, INT64_MIN) == 0);\n"
+    "  assert(R(poll_dirty)(h, point) == 1 && R(result_aux)(h, point) == 0);\n"
+    "  int moved = R(subscribe_table)(h, 0, 1, 0, 0);\n"
+    "  assert(moved == 5 && R(result_i64)(h, moved) == -3);\n"
+    "  assert(R(poll_dirty)(h, sum) == 1 && R(result_i64)(h, sum) == INT64_MAX - 2);\n"
+    "  assert(R(result_aux)(h, sum) == -1 && R(revision)(h) == 9);\n"
+    "  assert(R(poll_dirty)(h, count) == 1 && R(result_i64)(h, count) == 0);\n"
+    "  assert(R(dirty_mask)(h) == 0 && R(revision)(other) == 1);\n"
+    "  assert(alien_last_error() == NULL);\n"
+    "}\n"
+    "static void capacity(void *h) {\n"
+    "  assert(R(put_i64)(NULL, 0, 0, 0) == -1);\n"
+    "  assert(R(subscribe_table)(h, -1, 1, 0, 0) == -1);\n"
+    "  assert(R(subscribe_table)(h, 32, 1, 0, 0) == -1);\n"
+    "  assert(R(subscribe_table)(h, 1, 0, 0, 0) == -1);\n"
+    "  assert(R(subscribe_table)(h, 1, 2, 1, 0) == -1);\n"
+    "  assert(R(poll_dirty)(h, 0) == -1 && R(version)(h, INT32_MAX) == -1);\n"
+    "  for (int i = 0; i < 256; i++) assert(R(put_i64)(h, 1, i, i) == 1);\n"
+    "  for (int i = 2; i <= 64; i++) assert(R(subscribe_table)(h, 1, 2, 0, 255) == i);\n"
+    "  assert(R(subscribe_table)(h, 1, 2, 0, 255) == -2);\n"
+    "  assert(R(put_i64)(h, 1, 256, 0) == -2 && R(revision)(h) == 257);\n"
+    "  assert(R(version)(h, 64) == 0 && R(dirty_mask)(h) == 0);\n"
+    "  assert(R(del)(h, 1, 0) == 1 && R(poll_dirty)(h, 64) == 1);\n"
+    "  assert(R(result_i64)(h, 64) == 255 && R(dirty_mask)(h) == 2);\n"
+    "  assert(R(put_i64)(h, 1, 256, 0) == 1 && R(poll_dirty)(h, 64) == 1);\n"
+    "  assert(R(result_i64)(h, 64) == 256 && R(version)(h, 64) == 2);\n"
+    "  for (int i = 2; i < 64; i++) assert(R(poll_dirty)(h, i) == 0 && R(version)(h, i) == 2);\n"
+    "  assert(R(dirty_mask)(h) == 0 && R(revision)(h) == 259);\n"
+    "  /* Unsubscribe dirty subscription clears dirty mask and frees slot for reuse past 64 total subs */\n"
+    "  assert(R(del)(h, 1, 256) == 1 && R(dirty_mask)(h) == 2);\n"
+    "  for (int i = 2; i <= 64; i++) assert(R(unsubscribe)(h, i) == 1);\n"
+    "  assert(R(dirty_mask)(h) == 0);\n"
+    "  assert(R(unsubscribe)(h, 2) == -1 && R(unsubscribe)(h, 0) == -1 && R(unsubscribe)(h, 65) == -1);\n"
+    "  assert(R(poll_dirty)(h, 2) == -1 && R(version)(h, 2) == -1 && R(result_i64)(h, 2) == 0);\n"
+    "  for (int round = 0; round < 3; round++) {\n"
+    "    for (int i = 2; i <= 64; i++) {\n"
+    "      int id = R(subscribe_table)(h, 1, 2, 0, 255);\n"
+    "      assert(id == i && R(version)(h, id) == 0 && R(result_i64)(h, id) == 255);\n"
+    "    }\n"
+    "    assert(R(subscribe_table)(h, 1, 2, 0, 255) == -2);\n"
+    "    for (int i = 2; i <= 64; i++) assert(R(unsubscribe)(h, i) == 1);\n"
+    "  }\n"
+    "  assert(alien_last_error() == NULL);\n"
+    "}\n"
+    "static void high_word_only(void) {\n"
+    "  void *h = R(open)();\n"
+    "  assert(h && R(subscribe_table)(h, 0, 3, INT64_MIN, INT64_MAX) == 1);\n"
+    "  assert(R(result_i64)(h, 1) == 0 && R(result_aux)(h, 1) == 0);\n"
+    "  assert(R(put_i64)(h, 0, 1, INT64_MIN) == 1);\n"
+    "  assert(R(put_i64)(h, 0, 2, INT64_MIN) == 1);\n"
+    "  assert(R(poll_dirty)(h, 1) == 1);\n"
+    "  assert(R(result_i64)(h, 1) == 0 && R(result_aux)(h, 1) == -1);\n"
+    "  assert(alien_last_error() == NULL);\n"
+    "  R(close)(h);\n"
+    "}\n"
+    "int main(void) {\n"
+    "  assert(alien_lib_init() == 0);\n"
+    "  void *h = R(open)(), *other = R(open)();\n"
+    "  assert(h && other && h != other);\n"
+    "  assert(R(subscribe_table)(other, 31, 1, 0, 0) == 1);\n"
+    "  reactive(h, other);\n"
+    "  capacity(other);\n"
+    "  high_word_only();\n"
+    "  R(close)(h); R(close)(other); R(close)(NULL);\n"
+    "  assert(alien_lib_thread_detach() == 0);\n"
+    "  assert(alien_lib_shutdown() == 0);\n"
+    "  puts(\"REACT_C_OK\");\n"
+    "}\n"))
+
+;; Carries the process status and both output streams for diagnostics.
+(type ExecResult (tuple i64 str str))
+
+;; Runs a subprocess with a watchdog to bound failed compiler or harness runs.
+(def- run ((args (list str))) -> ExecResult !exec
+  (sh/exec-cmd (cons "timeout" (cons "120" args)) ""))
+
+;; Prints compiler or runner output on failure without hiding the exit status.
+(def- report ((name str) (r ExecResult) (ok bool)) -> bool !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") name))
+  (if ok nil (print-err (cat (at r 1) (at r 2))))
+  ok)
+
+;; Recognizes the explicit check marker rather than just a zero process status.
+(def- marker-ok? ((r ExecResult) (marker str)) -> bool
+  (and (= (at r 0) 0) (>= (string-find (at r 1) marker 0) 0)))
+
+;; Builds and runs one native Alien optimization/GC configuration.
+(def- native ((src str) (out str) (opt str) (gc str)) -> bool (!io !exec)
+  (let* ((build (run (list "build/alien" opt "--gc-size" gc "--lib-dir" "lib" "--file" src
+                          "--link-exe" out)))
+         (r (if (= (at build 0) 0) (run (list out)) build)))
+    (report (cat "native Alien " opt " GC=" gc) r (marker-ok? r "REACT_ALIEN_OK"))))
+
+;; Builds a --lib object and verifies that an object and generated header exist.
+(def- build-object ((tmp str) (target str)) -> bool (!io !fs-ro !exec)
+  (let* ((obj (cat tmp "/" target ".o"))
+         (hdr (cat tmp (if (equal target "x86-64-linux") "/embed_reactive.h" (cat "/" target ".h"))))
+         (r (run (list "build/alien" "-O2" "--target" target "--lib" "--lib-dir" "lib"
+                      "--file" "lib/db/embed_reactive.aln" "--out-obj" obj "--emit-header" hdr)))
+         (built (and (= (at r 0) 0) (sh/file-p obj) (sh/file-p hdr))))
+    (report (if built (cat target " --lib object (" (str (sh/file-size obj)) " bytes)") target) r built)))
+
+;; Links the generated host header/object against the inline C11 regression suite.
+(def- c-check ((tmp str) (gcc str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/driver.c"))
+         (bin (cat tmp "/driver-c"))
+         (obj (cat tmp "/x86-64-linux.o")))
+    (if (not (sh/write-atomic src (c-driver) nil))
+      (progn (print-err "[FAIL] cannot write C harness") nil)
+      (let* ((build (run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pedantic"
+                               "-I" tmp src obj "-pthread" "-lm" "-o" bin)))
+             (r (if (= (at build 0) 0) (run (list bin)) build)))
+        (report "gcc -O2 C ABI harness" r (marker-ok? r "REACT_C_OK"))))))
+
+;; Exercises both direct Alien execution and all five native object formats/targets.
+(def- suite ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((gcc (sh/which "gcc"))
+         (src (cat tmp "/driver.aln"))
+         (bin (cat tmp "/driver"))
+         (wrote (sh/write-atomic src (alien-driver) nil))
+         (cc (sh/which "cc"))
+         (alien (if (null cc) (progn (print "[SKIP] native Alien --link-exe checks: cc not found") t)
+                  (let ((o1 (and wrote (native src bin "-O1" "1048576")))
+                        (o2 (and wrote (native src bin "-O2" "1048576")))
+                        (gc (and wrote (native src bin "-O2" "65536"))))
+                    (and o1 o2 gc))))
+         (x64 (build-object tmp "x86-64-linux"))
+         (c (if (null gcc) (progn (print "[SKIP] C ABI harness: gcc not found") t)
+              (and x64 (c-check tmp gcc))))
+         (arm (build-object tmp "aarch64-linux"))
+         (mac (build-object tmp "aarch64-apple-darwin"))
+         (android (build-object tmp "aarch64-linux-android"))
+         (windows (build-object tmp "x86-64-pc-windows-msvc")))
+    (if wrote nil (print-err "[FAIL] cannot write native Alien driver"))
+    (if (and wrote alien x64 c arm mac android windows) 0 1)))
+
+;; Checks runner dependencies before opening a scoped temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (cond
+    ((not (sh/exec-p "build/alien")) (print-err "[FAIL] build/alien not found") 1)
+    ((not (sh/exec-p "build/alien-compiler")) (print-err "[FAIL] build/alien-compiler not found") 1)
+    ((null (sh/which "timeout")) (print-err "[FAIL] timeout not found") 1)
+    ((null (sh/which "mktemp")) (print-err "[FAIL] mktemp not found") 1)
+    ((null (sh/which "chmod")) (print-err "[FAIL] chmod not found") 1)
+    ((null (sh/which "rm")) (print-err "[FAIL] rm not found") 1)
+    (t (sh/with-temp-dir "alndb-react-" suite))))

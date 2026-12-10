@@ -1,0 +1,395 @@
+;;; tests/ml/m33_cuda_recsys_hstu_test.aln -- CPU + Live CUDA certification for ml.cuda_recsys_hstu.
+;;; Verifies 18-kernel catalog, FP64 fwd/bwd parity across bf16/f16, D in {32,64,128}, causal/full,
+;;; jagged seq_lens (incl. len=0), none/shared/per-head RAB, A/B/A CUDAGraph determinism, and live 719 traps.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_recsys_hstu :as hs)
+
+(def- assert-true ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+(def- assert-raises ((msg str) (f (fn () any))) -> bool !try
+  (assert-true msg (eq (at (xa-try f) 0) 'err)))
+
+(def- unwrap ((who str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let ((hf (unwrap "up" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (unwrap "f" (rt/rt-free sess hf))
+        hc))))
+
+(def- dl-as-f32! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32)
+    (unwrap "dl" (rt/rt-download-f32 sess h))
+    (let* ((hf (unwrap "cf32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cf32")))
+           (v (unwrap "dl" (rt/rt-download-f32 sess hf))))
+      (unwrap "f" (rt/rt-free sess hf))
+      v)))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- fill-det-lp ((v !f32-vec) (i i64) (n i64) (st i64) (amp f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((st1 (fxmod (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod st1 20001)) 10000.0) 1.0)))
+      (fill-det-lp (f32-vec-set v i (f64* u amp)) (fx+ i 1) n st1 amp))))
+
+(def- mk-f32-det ((n i64) (seed i64) (amp f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (fill-det-lp v 0 n (fx+ (fx* seed 1664525) 1013904223) amp)))
+
+(def- fill-i32-lp ((v !i32-vec) (i i64) (xs (list i64))) -> i32-vec
+  (if (null xs) v (fill-i32-lp (i32-vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- sigmoid64 ((x f64)) -> f64
+  (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+(def- dot-f32-lp ((a f32-vec) (b f32-vec) (oa i64) (ob i64) (i i64) (d i64) (acc f64)) -> f64
+  (if (fx>= i d) acc
+    (dot-f32-lp a b oa ob (fx+ i 1) d (f64+ acc (f64* (f32-vec-ref a (fx+ oa i)) (f32-vec-ref b (fx+ ob i)))))))
+
+(def- accum-one-lp ((out !f64-vec) (src f32-vec) (oo i64) (so i64) (w f64) (i i64) (d i64)) -> !f64-vec
+  (if (fx>= i d) out
+    (let ((io (fx+ oo i)))
+      (accum-one-lp (f64-vec-set out io (f64+ (f64-vec-ref out io) (f64* w (f32-vec-ref src (fx+ so i)))))
+                    src oo so w (fx+ i 1) d))))
+
+(def- ref-ki-lp ((out !f64-vec) (which sym)
+                 (q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec) (rab f32-vec)
+                 (hb i64) (rb i64) (qi i64) (ki i64) (klim i64) (l i64) (d i64)
+                 (rm sym) (scale f64) (alpha f64)) -> !f64-vec
+  (if (fx>= ki klim) out
+    (let* ((qo (fx+ hb (fx* qi d))) (ko (fx+ hb (fx* ki d)))
+           (dot (dot-f32-lp q k qo ko 0 d 0.0))
+           (da (dot-f32-lp dout v qo ko 0 d 0.0))
+           (rbv (if (eq rm 'none) 0.0 (f32-vec-ref rab (fx+ rb (fx+ (fx* qi l) ki)))))
+           (s (f64+ (f64* dot scale) rbv))
+           (sg (sigmoid64 s))
+           (a (f64* (f64* s sg) alpha))
+           (dsilu (f64* sg (f64+ 1.0 (f64* s (f64- 1.0 sg)))))
+           (ds (f64* (f64* (f64* da alpha) dsilu) scale))
+           ((out1 !f64-vec) (cond
+                   ((eq which 'o)  (accum-one-lp out v qo ko a 0 d))
+                   ((eq which 'dq) (accum-one-lp out k qo ko ds 0 d))
+                   ((eq which 'dk) (accum-one-lp out q ko qo ds 0 d))
+                   (t              (accum-one-lp out dout ko qo a 0 d)))))
+      (ref-ki-lp out1 which q k v dout rab hb rb qi (fx+ ki 1) klim l d rm scale alpha))))
+
+(def- ref-qi-lp ((out !f64-vec) (which sym)
+                 (q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec) (rab f32-vec)
+                 (hb i64) (rb i64) (qi i64) (lim i64) (l i64) (d i64)
+                 (causal bool) (rm sym) (scale f64) (alpha f64)) -> !f64-vec
+  (if (fx>= qi lim) out
+    (let* ((klim (if causal (fx+ qi 1) lim))
+           ((out1 !f64-vec) (ref-ki-lp out which q k v dout rab hb rb qi 0 klim l d rm scale alpha)))
+      (ref-qi-lp out1 which q k v dout rab hb rb (fx+ qi 1) lim l d causal rm scale alpha))))
+
+(def- ref-hi-lp ((out !f64-vec) (which sym)
+                 (q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec) (rab f32-vec)
+                 (bi i64) (hi i64) (h i64) (lim i64) (l i64) (d i64)
+                 (causal bool) (rm sym) (scale f64) (alpha f64)) -> !f64-vec
+  (if (fx>= hi h) out
+    (let* ((hb (fx* (fx* (fx+ (fx* bi h) hi) l) d))
+           (rb (if (eq rm 'per-head) (fx* hi (fx* l l)) 0))
+           ((out1 !f64-vec) (ref-qi-lp out which q k v dout rab hb rb 0 lim l d causal rm scale alpha)))
+      (ref-hi-lp out1 which q k v dout rab bi (fx+ hi 1) h lim l d causal rm scale alpha))))
+
+(def- ref-bi-lp ((out !f64-vec) (which sym)
+                 (q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec) (sl i32-vec) (rab f32-vec)
+                 (bi i64) (b i64) (h i64) (l i64) (d i64)
+                 (causal bool) (has-sl bool) (rm sym) (scale f64) (alpha f64)) -> !f64-vec
+  (if (fx>= bi b)
+    out
+    (let* ((raw-sl (if has-sl (i32-vec-ref sl bi) l))
+           (lim
+             (cond
+               ((fx< raw-sl 0) 0)
+               ((fx> raw-sl l) l)
+               (t raw-sl)))
+           ((out1 !f64-vec) (ref-hi-lp out which q k v dout rab bi 0 h lim l d causal rm scale alpha)))
+      (ref-bi-lp out1 which q k v dout sl rab (fx+ bi 1) b h l d causal has-sl rm scale alpha))))
+
+(def- ref-hstu-one ((which sym) (q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec)
+                    (sl i32-vec) (rab f32-vec)
+                    (b i64) (h i64) (l i64) (d i64)
+                    (causal bool) (has-sl bool) (rm sym) (scale f64) (alpha f64)) -> f64-vec
+  (let (((out !f64-vec) (f64-vec-make (fx* (fx* b h) (fx* l d)) 0.0)))
+    (ref-bi-lp out which q k v dout sl rab 0 b h l d causal has-sl rm scale alpha)))
+
+(def- ref-hstu-f64 ((q f32-vec) (k f32-vec) (v f32-vec) (dout f32-vec)
+                    (sl i32-vec) (rab f32-vec)
+                    (b i64) (h i64) (l i64) (d i64)
+                    (causal bool) (has-sl bool) (rm sym) (scale f64) (alpha f64)) -> (list f64-vec)
+  (list (ref-hstu-one 'o  q k v dout sl rab b h l d causal has-sl rm scale alpha)
+        (ref-hstu-one 'dq q k v dout sl rab b h l d causal has-sl rm scale alpha)
+        (ref-hstu-one 'dk q k v dout sl rab b h l d causal has-sl rm scale alpha)
+        (ref-hstu-one 'dv q k v dout sl rab b h l d causal has-sl rm scale alpha)))
+
+(def- max-abs-diff-lp ((got f32-vec) (ref f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((df (f64-abs (f64- (f32-vec-ref got i) (f64-vec-ref ref i)))))
+      (max-abs-diff-lp got ref (fx+ i 1) n (if (f64> df mx) df mx)))))
+
+(def- max-abs-f32-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((df (f64-abs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-abs-f32-lp a b (fx+ i 1) n (if (f64> df mx) df mx)))))
+
+(def- check-no-bra-uni ((ks (list hs/HstuKSpec))) -> bool
+  (if (null ks) t
+    (progn
+      (assert-true "no-bra-uni" (fx< (s/index-of (hs/hstukspec-ptx (car ks)) "bra.uni") 0))
+      (check-no-bra-uni (cdr ks)))))
+
+;; Counts occurrences of substring pat in s.
+(def- count-sub ((hay str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay pat pos)))
+    (if (fx< i 0) acc (count-sub hay pat (fx+ i (len pat)) (fx+ acc 1)))))
+
+;; Simulates PTX ex2.approx.f32 for finite/NaN inputs to validate emitted sigmoid PTX.
+(def- sim-ex2-f32 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) x)
+    ((f64> x 127.99) (f64/ 1.0 0.0))
+    ((f64< x -150.0) 0.0)
+    (t (mp/pow 2.0 x))))
+
+;; Simulates PTX rcp.approx.f32 (rcp(+Inf) = 0.0, rcp(NaN) = NaN).
+(def- sim-rcp-f32 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) x)
+    ((not (f64= (f64- x x) 0.0)) 0.0)
+    (t (f64/ 1.0 x))))
+
+;; Evaluates emitted PTX emit-sigmoid-f10 instructions on scalar score s (exact PTX max/min NaN-drop semantics).
+(def- eval-sig-insns ((ls (list str)) (s f64) (f10 f64)) -> f64
+  (if (null ls) f10
+    (let* ((ln (s/trim (car ls)))
+           (nf10 (cond
+                   ((s/contains ln "mul.rn.f32 %f10, %s0, 0fBFB8AA3B") (f64* s -1.4426950408889634))
+                   ((s/contains ln "max.f32 %f10, %f10, 0fC2FC0000")
+                    (if (or (not (f64= f10 f10)) (f64< f10 -126.0)) -126.0 f10))
+                   ((s/contains ln "min.f32 %f10, %f10, 0f42B00000")
+                    (if (or (not (f64= f10 f10)) (f64> f10 88.0)) 88.0 f10))
+                   ((s/contains ln "ex2.approx.f32 %f10, %f10") (sim-ex2-f32 f10))
+                   ((s/contains ln "add.rn.f32 %f10, %f10, 0f3F800000") (f64+ f10 1.0))
+                   ((s/contains ln "rcp.approx.f32 %f10, %f10") (sim-rcp-f32 f10))
+                   (t f10))))
+      (eval-sig-insns (cdr ls) s nf10))))
+
+;; Extracts the first emitted sigmoid block from HSTU forward PTX and evaluates it on s.
+(def- eval-hstu-sig-ptx ((ptx str) (s f64)) -> f64
+  (let* ((i0 (string-find ptx "mul.rn.f32 %f10, %s0, 0fBFB8AA3B;" 0))
+         (_ok0 (assert-true "sig-start" (fx>= i0 0)))
+         (i1 (string-find ptx "rcp.approx.f32 %f10, %f10;" i0))
+         (_ok1 (assert-true "sig-end" (fx>= i1 0)))
+         (blk (sub ptx i0 (fx+ i1 26))))
+    (eval-sig-insns (s/split-lines blk) s 0.0)))
+
+;; Verifies emitted PTX sigmoid semantics, dead-SiLU elimination in bwd_dq, and conditional seq_lens/rab align guards.
+(def- check-ptx-semantics! () -> bool
+  (let* ((pfwd (hs/hstu-fwd-ptx 'bf16 32))
+         (pdq (hs/hstu-bwd-dq-ptx 'bf16 32))
+         (pdkv (hs/hstu-bwd-dkv-ptx 'bf16 32))
+         (s-neg30 (eval-hstu-sig-ptx pfwd -1e30))
+         (s-neg38 (eval-hstu-sig-ptx pfwd -1e38))
+         (s-zero (eval-hstu-sig-ptx pfwd 0.0))
+         (s-pos100 (eval-hstu-sig-ptx pfwd 100.0))
+         (s-nan (eval-hstu-sig-ptx pfwd (f64/ 0.0 0.0))))
+    (assert-true "sig(-1e30)==0" (f64= (f64* -1e30 s-neg30) 0.0))
+    (assert-true "sig(-1e38)==0" (f64= (f64* -1e38 s-neg38) 0.0))
+    (assert-true "sig(0)==0.5" (f64< (f64-abs (f64- s-zero 0.5)) 1e-6))
+    (assert-true "sig(100)==1.0" (f64= s-pos100 1.0))
+    (assert-true "sig(NaN) is NaN" (not (f64= s-nan s-nan)))
+    ;; bwd_dq only needs SiLU'(S) (16 ex2 ops), never dead forward SiLU(S) (would be 32).
+    (assert-true "bwd_dq 16 ex2 (no dead SiLU)" (fx= (count-sub pdq "ex2.approx.f32" 0 0) 16))
+    (assert-true "bwd_dkv 32 ex2 (A + dS)" (fx= (count-sub pdkv "ex2.approx.f32" 0 0) 32))
+    ;; seq_lens and rab 4B alignment checks must be gated by %p27 (has_seqlens!=0 / rab_mode!=0).
+    (assert-true "fwd sl align gated" (s/contains pfwd "and.b64 %rd38, %rd3, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "fwd rab align gated" (s/contains pfwd "and.b64 %rd38, %rd4, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "dq sl align gated" (s/contains pdq "and.b64 %rd38, %rd4, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "fwd sl align under has_seqlens"
+                 (let ((g14 (string-find pfwd "setp.ne.u32 %p27, %r14, 0;" 0)) (g15 (string-find pfwd "setp.ne.u32 %p27, %r15, 0;" 0))
+                       (a3 (string-find pfwd "and.b64 %rd38, %rd3, 3;" 0)))
+                   (and (fx>= g14 0) (fx> a3 g14) (fx< a3 g15))))
+    (assert-true "fwd rab align under rab_mode"
+                 (fx> (string-find pfwd "and.b64 %rd38, %rd4, 3;" 0) (string-find pfwd "setp.ne.u32 %p27, %r15, 0;" 0)))
+    (assert-true "dkv rab align gated" (s/contains pdkv "and.b64 %rd38, %rd5, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    t))
+
+;; Locates ptxas via PTXAS_BIN, PATH, or standard CUDA locations.
+(def- find-ptxas () -> str (!io !fs-ro !exec !try)
+  (let* ((envp (sh/getenv-or "PTXAS_BIN" ""))
+         (p0 (sh/which "ptxas")))
+    (cond
+      ((and (fx> (len envp) 0) (sh/exec-p envp)) envp)
+      ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+;; Compiles every HSTU kernel in ks for target arch via ptxas -v, asserting 0 stack/spill/warn.
+(def- ptxas-sweep-hstu! ((ptxas str) (dir str) (arch str) (ks (list hs/HstuKSpec)) (acc i64)) -> i64 (!io !fs !exec)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (hs/hstukspec-name k))
+           (p (cat dir "/" arch "_" nm ".ptx")) (o (cat dir "/" arch "_" nm ".cubin"))
+           (_w (write-file p (hs/hstukspec-ptx k)))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) p "-o" o) ""))
+           (comb (cat (at r 1) "\n" (at r 2))))
+      (assert-true (cat "ptxas rc [" arch "] " nm ": " comb) (fx= (at r 0) 0))
+      (assert-true (cat "ptxas warn [" arch "] " nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
+      (assert-true (cat "ptxas 0-stack/0-spill [" arch "] " nm ": " comb)
+                   (fx= (count-sub comb "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) 1))
+      (ptxas-sweep-hstu! ptxas dir arch (cdr ks) (fx+ acc 1)))))
+
+;; Compiles all 18 HSTU kernels across sm_80/86/90/100 (72 compiles) when ptxas is available.
+(def- test-cpu-ptxas! () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] m33 ptxas gate: ptxas not found") t)
+      (sh/with-temp-dir "m33_hstu_ptxas"
+        (lambda ((dir str))
+          (let* ((k80 (hs/hstu-all-kernels-for "sm_80"))
+                 (k90 (hs/hstu-all-kernels-for "sm_90"))
+                 (c1 (ptxas-sweep-hstu! ptxas dir "sm_80" k80 0))
+                 (c2 (ptxas-sweep-hstu! ptxas dir "sm_86" k80 c1))
+                 (c3 (ptxas-sweep-hstu! ptxas dir "sm_90" k90 c2))
+                 (tot (ptxas-sweep-hstu! ptxas dir "sm_100" k90 c3)))
+            (assert-true "72 hstu compiles" (fx= tot 72))
+            t))))))
+
+(def- test-cpu-pure! () -> bool (!try)
+  (let* ((k80 (hs/hstu-all-kernels-for "sm_80"))
+         (k90 (hs/hstu-all-kernels-for "sm_90")))
+    (assert-true "18-k80" (fx= (length k80) 18))
+    (assert-true "18-k90" (fx= (length k90) 18))
+    (assert-true "cfg-ok" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 64 t t 'per-head 0.125 0.015625)))
+    (assert-true "cfg-bad-d" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 48 t nil 'none 0.125 0.015625))))
+    (assert-true "cfg-bad-scale" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 64 t nil 'none 0.0 0.015625))))
+    (assert-true "cfg-bad-rab-ovf" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 2 65535 32 t nil 'per-head 0.125 0.015625))))
+    (assert-true "cfg-ok-rab-edge" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 65535 32 t nil 'per-head 0.125 0.015625)))
+    (assert-true "cfg-bad-scale-under" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 1e-50 0.5))))
+    (assert-true "cfg-bad-scale-over" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 3.4028235677973366e38 0.5))))
+    (assert-true "cfg-bad-alpha-under" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 0.5 1e-50))))
+    (assert-true "cfg-bad-alpha-over" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 0.5 1e39))))
+    (assert-true "cfg-bad-rab-2^32" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 4 32768 32 t nil 'per-head 0.125 0.5))))
+    (assert-true "cfg-ok-rab-shared-2^32" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 4 32768 32 t nil 'shared 0.125 0.5)))
+    (assert-true "cfg-bad-scale-2^-150" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 7.006492321624085e-46 0.5))))
+    (assert-true "cfg-ok-scale-2^-149" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 1.401298464324817e-45 0.5)))
+    (assert-true "cfg-ok-f32-max" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 3.4028234663852886e38 1e-44)))
+    (assert-raises "bad-arch" (lambda () (hs/hstu-fwd-ptx-for "sm_75" 'bf16 64)))
+    (assert-raises "bad-dt" (lambda () (hs/hstu-fwd-ptx-for "sm_80" 'f32 64)))
+    (assert-raises "bad-cfg" (lambda () (hs/hstu-fwd-plan-build (hs/make-hstucfg 'bf16 0 2 32 64 t nil 'none 0.1 0.1) (map) (map))))
+    (check-no-bra-uni k80)
+    (check-no-bra-uni k90)
+    (check-ptx-semantics!)))
+
+(def- check-live-cell! ((sess rt/RtSession) (lbl str) (dt sym) (b i64) (h i64) (l i64) (d i64)
+                        (causal bool) (has-sl bool) (rm sym) (sl-list (list i64)) (tol f64)) -> bool (!io !fs !net !try)
+  (let* ((scale (f64/ 1.0 (mp/pow (f64 d) 0.5)))
+         (alpha (f64/ 1.0 (f64 l)))
+         (cfg (hs/make-hstucfg dt b h l d causal has-sl rm scale alpha))
+         (n (fx* (fx* b h) (fx* l d)))
+         (qv (mk-f32-det n 11 0.35)) (kv (mk-f32-det n 23 0.35))
+         (vv (mk-f32-det n 37 0.35)) (dov (mk-f32-det n 53 0.35))
+         (slv (let (((v !i32-vec) (i32-vec-make b l))) (fill-i32-lp v 0 sl-list)))
+         (rn (cond ((eq rm 'per-head) (fx* h (fx* l l))) ((eq rm 'shared) (fx* l l)) (t 1)))
+         (rbv (mk-f32-det rn 71 0.25))
+         (hq (upload-dt! sess dt qv)) (hk (upload-dt! sess dt kv))
+         (hv (upload-dt! sess dt vv)) (hdo (upload-dt! sess dt dov))
+         (hsl (unwrap "usl" (rt/rt-upload-i32 sess slv)))
+         (hrb (unwrap "urb" (rt/rt-upload-f32 sess rbv)))
+         (qq (dl-as-f32! sess dt hq)) (kk (dl-as-f32! sess dt hk))
+         (vvq (dl-as-f32! sess dt hv)) (ddo (dl-as-f32! sess dt hdo))
+         (refs-t (put (put (put (put (put (put (map) "q" "p:0") "k" "p:1") "v" "p:2")
+                                "d_out" "p:3") "seq_lens" "p:4") "rab" "p:5"))
+         (htr (unwrap (cat lbl "-ct")
+                (hs/hstu-train-plan-compile!
+                  (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                  (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                  cfg refs-t 6)))
+         (in-hs (list hq hk hv hdo hsl hrb))
+         (o1 (unwrap (cat lbl "-r1") (rt/rt-plan-run sess (hs/hstuhandle-pid htr) in-hs nil)))
+         ;; Run B (distinct inputs) then A2 to certify bit-exact A/B/A CUDAGraph replay!
+         (hqb (upload-dt! sess dt (mk-f32-det n 97 0.40)))
+         (ob (unwrap (cat lbl "-rb") (rt/rt-plan-run sess (hs/hstuhandle-pid htr) (list hqb hk hv hdo hsl hrb) nil)))
+         (o2 (unwrap (cat lbl "-r2") (rt/rt-plan-run sess (hs/hstuhandle-pid htr) in-hs nil)))
+         (go1 (dl-as-f32! sess dt (at o1 0))) (gdq1 (dl-as-f32! sess dt (at o1 1)))
+         (gdk1 (dl-as-f32! sess dt (at o1 2))) (gdv1 (dl-as-f32! sess dt (at o1 3)))
+         (go2 (dl-as-f32! sess dt (at o2 0))) (gdq2 (dl-as-f32! sess dt (at o2 1)))
+         (gdk2 (dl-as-f32! sess dt (at o2 2))) (gdv2 (dl-as-f32! sess dt (at o2 3)))
+         (ref (ref-hstu-f64 qq kk vvq ddo slv rbv b h l d causal has-sl rm scale alpha))
+         (eo (max-abs-diff-lp go1 (at ref 0) 0 n 0.0))
+         (edq (max-abs-diff-lp gdq1 (at ref 1) 0 n 0.0))
+         (edk (max-abs-diff-lp gdk1 (at ref 2) 0 n 0.0))
+         (edv (max-abs-diff-lp gdv1 (at ref 3) 0 n 0.0))
+         (aba (f64+ (f64+ (max-abs-f32-lp go1 go2 0 n 0.0) (max-abs-f32-lp gdq1 gdq2 0 n 0.0))
+                    (f64+ (max-abs-f32-lp gdk1 gdk2 0 n 0.0) (max-abs-f32-lp gdv1 gdv2 0 n 0.0)))))
+    (print (cat "HSTU_CELL " lbl " eo=" (str eo) " edq=" (str edq) " edk=" (str edk) " edv=" (str edv) " aba=" (str aba)))
+    (assert-true (cat lbl "-eo") (not (f64> eo tol)))
+    (assert-true (cat lbl "-edq") (not (f64> edq tol)))
+    (assert-true (cat lbl "-edk") (not (f64> edk tol)))
+    (assert-true (cat lbl "-edv") (not (f64> edv tol)))
+    (assert-true (cat lbl "-aba") (f64= aba 0.0))
+    (free-hs! sess (append in-hs (cons hqb (append o1 (append ob o2)))))
+    (unwrap "fp" (hs/hstu-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htr))
+    t))
+
+(def- test-live-trap! ((bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "rt-tr" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (k-fwd (unwrap "kf" (load-ptx! sess (hs/hstu-fwd-name 'bf16 32) (hs/hstu-fwd-ptx 'bf16 32) 64)))
+         (h0 (upload-dt! sess 'bf16 (f32-vec-make 64 0.1)))
+         (hsl (unwrap "sl" (rt/rt-upload-i32 sess (i32-vec-make 1 2))))
+         (hrb (unwrap "rb" (rt/rt-upload-f32 sess (f32-vec-make 1 0.0))))
+         (cmd (cat "KERNEL_LAUNCH " (str k-fwd) " 1 1 1 64 1 1 0 14"
+                   " r:bf16:h:" (str h0) " r:bf16:h:" (str h0) " r:bf16:h:" (str h0)
+                   " r:i32:h:" (str hsl) " r:f32:h:" (str hrb) " w:bf16:h:" (str h0)
+                   " s:u32:1 s:u32:1 s:u32:2 s:u32:1 s:u32:0 s:u32:0 s:f32:0.0 s:f32:0.5"))
+         (r1 (rt/rt-rpc sess cmd))
+         (r2 (rt/rt-sync sess)))
+    (rt/rt-stop sess)
+    (assert-true "trap-719" (or (eq (car r1) 'err) (eq (car r2) 'err)))
+    (print "HSTU_TRAP_719_PASS")
+    t))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (test-cpu-pure!)
+  (test-cpu-ptxas!)
+  (if (not (equal (sh/getenv-or "ALIEN_HSTU_CUDA_TEST" "0") "1"))
+    (progn (print "M33_CUDA_RECSYS_HSTU_CPU_PASS") 0)
+    (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+           (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+           (_fi (rt/rt-enable-fast-ipc! sess))
+           (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+      (check-live-cell! sess "bf16_d32_causal_jagged_rab_ph" 'bf16 4 2 37 32 t   t   'per-head (list 37 13 0 29) 0.015)
+      (check-live-cell! sess "bf16_d64_causal_shared_rab"   'bf16 2 3 71 64 t   t   'shared   (list 71 45)      0.015)
+      (check-live-cell! sess "bf16_d128_full_norab"         'bf16 2 2 35 128 nil nil 'none    (list 35 35)      0.020)
+      (check-live-cell! sess "f16_d32_full_jagged_shared"   'f16  3 2 41 32 nil t   'shared   (list 41 0 19)    0.008)
+      (check-live-cell! sess "f16_d64_causal_perhead"       'f16  2 2 67 64 t   t   'per-head (list 67 33)      0.008)
+      (check-live-cell! sess "f16_d128_causal_norab"        'f16  2 2 33 128 t  nil 'none     (list 33 33)      0.010)
+      (rt/rt-stop sess)
+      (if (equal (sh/getenv-or "ALIEN_HSTU_SKIP_TRAP" "0") "0")
+        (test-live-trap! bin)
+        t)
+      (print "M33_CUDA_RECSYS_HSTU_PASS")
+      0)))

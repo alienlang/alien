@@ -1,0 +1,42 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: bounded-increment
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: bounded integer increment/decrement loops, typed i64 accumulators, signed bounds, clamping, GC survival.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Sum integers i up to limit (exclusive) via typed i64 recursion.
+(def- inc-up ((i i64) (limit i64) (acc i64))
+  (if (>= i limit)
+    acc
+    (inc-up (fx+ i 1) limit (fx+ acc i))))
+
+;; Sum integers i down to limit (exclusive) via typed i64 recursion.
+(def- dec-down ((i i64) (limit i64) (acc i64))
+  (if (<= i limit)
+    acc
+    (dec-down (fx- i 1) limit (fx+ acc i))))
+
+;; Sum integers i..limit by step while allocating pairs under GC.
+(def- inc-step ((i i64) (limit i64) (step i64) (acc i64))
+  (if (> i limit)
+    acc
+    (let ((junk (cons i acc)))
+      (inc-step (fx+ i step) limit step (fx+ acc (car junk))))))
+
+;; Increment x by 1 and clamp result to [lo, hi].
+(def- clamp-inc ((x i64) (lo i64) (hi i64))
+  (let ((next (fx+ x 1)))
+    (cond
+      ((< next lo) lo)
+      ((> next hi) hi)
+      (t next))))
+
+(print (inc-up (box 0) (box 0) (box 7)) (inc-up (box 0) (box 10) (box 0)) (inc-up (box -5) (box 6) (box 0)) (inc-up (box 10) (box 5) (box 99)))
+(print (dec-down (box 10) (box 0) (box 0)) (dec-down (box 3) (box -4) (box 0)) (dec-down (box -5) (box 0) (box 77)))
+(print (inc-step (box 0) (box 200) (box 7) (box 0)) (inc-step (box -20) (box 20) (box 5) (box 100)))
+(print (clamp-inc (box -10) (box -5) (box 5)) (clamp-inc (box -6) (box -5) (box 5)) (clamp-inc (box 4) (box -5) (box 5)) (clamp-inc (box 5) (box -5) (box 5)))

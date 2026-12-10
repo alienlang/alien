@@ -1,0 +1,564 @@
+;;; CR6-W3: In-plan TOPK_F32 + CUDA Graph ESR + Multi-TBE ml-compile-fast-multi-tbe! + Concat/Copy Fusion.
+;;; From the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr6_graph_topk_multitbe_test.aln --bin /tmp/cr6-w3-test
+;;;   /tmp/cr6-w3-test --call main
+;;; On an exclusively allocated CUDA device (enables CUDA Graph capture):
+;;;   ALIEN_ML_CR6_CUDA=1 /tmp/cr6-w3-test --call main
+
+(import ml.autograd :as ag)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed on numerical, protocol, or resource regressions.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR6-W3: " label))))
+
+;; Unwraps a daemon or compiler tagged result without losing its diagnostic.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CR6-W3 " label ": " (format-sexp (cdr r))))))
+
+;; Asserts that a tagged result is an error.
+(def- expect-err! ((label str) (r (pair sym any))) -> bool
+  (if (eq (car r) 'err) t (error (cat "CR6-W3 expected err for " label ", got ok"))))
+
+;; Frees a list of resident handles on sess.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (ok! "free" (rt/rt-free sess (car hs))))) (free-hs! sess (cdr hs)))))
+
+;; Builds a deterministic dyadic f32 list of length n.
+(def- sample-f32-loop ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (let ((v (fx- (fxmod (fx+ (fx* n (fx+ 17 seed)) (fx* seed 7)) 43) 21)))
+      (sample-f32-loop (fx- n 1) seed (cons (f64* 0.03125 (f64 v)) acc)))))
+
+;; Constructs a deterministic rank-2 f32 Tensor.
+(def- sample-2d ((rows i64) (cols i64) (seed i64)) -> ten/Tensor
+  (ten/tensor-from-f32-list (list rows cols) (sample-f32-loop (fx* rows cols) seed nil)))
+
+;; Constructs a 1D i64 Tensor.
+(def- i64-ten ((xs (list i64))) -> ten/Tensor
+  (ten/tensor-from-i64-list (list (len xs)) xs))
+
+;; Builds 0..n inclusive for 1-element EMBEDDING_BAG gather offsets.
+(def- iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
+
+;; Returns true when a <= b (and neither is NaN).
+(def- f64-le ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+;; Returns absolute difference of two f64 numbers.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes max absolute error between two f64 lists, failing closed on NaN or length mismatch.
+(def- max-abs-diff ((a (list f64)) (b (list f64)) (best f64)) -> f64
+  (cond
+    ((not (f64= best best)) 1.0e9)
+    ((and (null a) (null b)) best)
+    ((or (null a) (null b)) 1.0e9)
+    (t (let* ((x (car a))
+              (y (car b))
+              (d (abs-f64 (f64- x y))))
+         (if (or (not (f64= x x)) (not (f64= y y)) (not (f64= d d)))
+           1.0e9
+           (max-abs-diff (cdr a) (cdr b) (if (f64> d best) d best)))))))
+
+;; Verifies max-abs-diff fails closed on NaN in either operand or difference.
+(def- test-max-abs-diff-nan () -> bool
+  (let ((nan (f64/ 0.0 0.0))
+        (inf (f64/ 1.0 0.0)))
+    (and (check "max-abs-diff flags NaN in actual" (not (f64-le (max-abs-diff (list 1.0 nan) (list 1.0 2.0) 0.0) 1.0e-5)))
+         (check "max-abs-diff flags NaN in expected" (not (f64-le (max-abs-diff (list 1.0 2.0) (list 1.0 nan) 0.0) 1.0e-5)))
+         (check "max-abs-diff flags NaN in both" (not (f64-le (max-abs-diff (list nan) (list nan) 0.0) 1.0e-5)))
+         (check "max-abs-diff flags inf-inf NaN" (not (f64-le (max-abs-diff (list inf) (list inf) 0.0) 1.0e-5)))
+         (check "max-abs-diff finite parity" (f64-le (max-abs-diff (list 1.0 2.5) (list 1.0 2.5) 0.0) 1.0e-9)))))
+
+;; Converts an f32-vec to a list of f64 values.
+(def- f32v-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32v-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Converts an i64-vec to a list of i64 values.
+(def- i64v-to-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i64v-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+;; Downloads an f32 handle as a list of f64 values.
+(def- dl-f32! ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+  (let ((v (ok! "dl-f32" (rt/rt-download-f32 sess h))))
+    (f32v-to-list v (fx- (f32-vec-len v) 1) nil)))
+
+;; Downloads an i64 handle as a list of i64 values.
+(def- dl-i64! ((sess rt/RtSession) (h i64)) -> (list i64) (!io !fs-ro !net !try)
+  (let ((v (ok! "dl-i64" (rt/rt-download-i64 sess h))))
+    (i64v-to-list v (fx- (i64-vec-len v) 1) nil)))
+
+;; Uploads a list of f64 values as an f32 resident handle.
+(def- up-f32! ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (ok! "up-f32" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Uploads a list of i64 values as an i64 resident handle.
+(def- up-i64! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (ok! "up-i64" (rt/rt-upload-i64 sess (i64-vec-from-list xs))))
+
+;; Uploads a pure Tensor and returns a resident handle-backed Tensor.
+(def- upload-ten! ((sess rt/RtSession) (t0 ten/Tensor)) -> ten/Tensor (!io !fs !net !try)
+  (let* ((dt (ten/tensor-dtype t0))
+         (h (cond
+              ((eq dt 'f32) (up-f32! sess (ten/tensor-to-list t0)))
+              ((eq dt 'i64) (up-i64! sess (ten/tensor-to-list t0)))
+              (t (error (cat "CR6-W3: unsupported upload dtype " (str dt)))))))
+    (ten/tensor-from-rt-handle h dt (ten/tensor-shape t0))))
+
+;; Downloads a resident or pure Tensor to a list of f64 values.
+(def- ten-f32-vals! ((sess rt/RtSession) (t0 ten/Tensor)) -> (list f64) (!io !fs-ro !net !try)
+  (if (ten/tensor-is-rt-p t0)
+    (dl-f32! sess (ten/tensor-rt-handle t0))
+    (ten/tensor-to-list (ten/ml-eval-pure t0))))
+
+;; Queries daemon active handle count via INFO.
+(def- live-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((raw (ok! "rt-info" (rt/rt-rpc sess "INFO")))
+         (v (popt/plan-info-int raw "active_handles")))
+    (if (fx>= v 0) v 0)))
+
+;; Queries daemon PLAN_INFO string for plan pid.
+(def- plan-info-str! ((sess rt/RtSession) (pid i64)) -> str (!io !net !try)
+  (ok! "plan-info" (rt/rt-plan-info sess pid)))
+
+;; Builds a temporary daemon binary if ALIEN_ML_RT_BIN is unset, returning (bin . tmpdir-or-nil).
+(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len env) 0)
+      (cons env nil)
+      (let* ((dir (sh/mktemp-dir "cr6w3_rt"))
+             (bin (cat dir "/alien-ml-rt"))
+             (r (sh/exec-cmd (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                   "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"
+                                   "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin)
+                             "")))
+        (if (fx= (at r 0) 0)
+          (cons bin dir)
+          (error (cat "CR6-W3: failed to build alien-ml-rt: " (at r 2))))))))
+
+;; Starts a fresh daemon session on cpu or cuda (with CGRAPH enabled for cuda via wrapper).
+(def- start-sess! ((bin str) (backend str) (wrap-dir str)) -> rt/RtSession (!io !fs !net !exec !try)
+  (if (equal backend "cuda")
+    (let* ((wp (cat wrap-dir "/rt_cgraph_wrap.sh"))
+           (_w (sh/write-atomic wp (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec \"" bin "\" \"$@\"\n") 448)))
+      (ok! "start-cuda" (rt/rt-start wp "cuda")))
+    (ok! "start-cpu" (rt/rt-start bin "cpu"))))
+
+;; ---------------------------------------------------------------------------
+;; 1. In-plan TOPK_F32 tests (ties, NaN, K=0/1/10/100/256, CUDA Graph, validation)
+;; ---------------------------------------------------------------------------
+
+;; Builds a tricky row with ties, negative zero, infinities, and NaN for TOPK verification.
+(def- tricky-scores-row ((n i64) (row i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (cond
+               ((fx= i 0) (f64/ 0.0 0.0))
+               ((fx= i 1) 1.5)
+               ((fx= i 2) -0.0)
+               ((fx= i 3) 1.5)
+               ((fx= i 4) 0.0)
+               ((fx= i 5) (f64/ 1.0 0.0))
+               ((fx= i 6) (f64/ -1.0 0.0))
+               ((fx= i 7) 1.5)
+               (t (f64* 0.125 (f64 (fx- (fxmod (fx+ (fx* i 31) (fx* row 19)) 37) 18)))))))
+      (tricky-scores-row n row (fx+ i 1) (cons v acc)))))
+
+;; Builds B rows of tricky scores of width N.
+(def- tricky-scores ((b i64) (n i64) (r i64) (acc (list f64))) -> (list f64)
+  (if (fx>= r b) acc (tricky-scores b n (fx+ r 1) (append acc (tricky-scores-row n r 0 nil)))))
+
+;; Runs a compiled TOPK_F32 plan and returns (vals-bytes . idx-list), checking CGRAPH when cuda-p holds.
+(def- run-topk-plan! ((sess rt/RtSession) (xs (list f64)) (b i64) (n i64) (k i64)
+                      (cuda-p bool)) -> (pair any (list i64)) (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live-handles! sess))
+         (pid (ok! "topk-plan" (popt/rt-topk-plan-create! sess b n k)))
+         (hx (up-f32! sess xs))
+         (r1 (ok! "topk-r1" (rt/rt-plan-run sess pid (list hx) nil)))
+         (_f1 (free-hs! sess r1))
+         (r2 (ok! "topk-r2" (rt/rt-plan-run sess pid (list hx) nil)))
+         (_f2 (free-hs! sess r2))
+         (r3 (ok! "topk-r3" (rt/rt-plan-run sess pid (list hx) nil)))
+         (vb (ok! "topk-vb" (rt/rt-download-bytes sess (car r3))))
+         (il (dl-i64! sess (cadr r3)))
+         (info (plan-info-str! sess pid))
+         (_cg (if cuda-p
+                (check (cat "TOPK_F32 CUDA Graph replay K=" (str k) " info=" info)
+                       (and (fx= (popt/plan-info-int info "cgraph") 1)
+                            (fx>= (popt/plan-info-int info "replays") 2)))
+                t))
+         (_f3 (free-hs! sess (cons hx r3)))
+         (_fp (ok! "plan-free" (rt/rt-plan-free sess pid)))
+         (h1 (live-handles! sess))
+         (_lk (check (cat "TOPK_F32 zero handle leak K=" (str k)) (fx= h0 h1))))
+    (cons vb il)))
+
+;; Verifies TOPK_F32 static validation errors and exact CPU vs CUDA Graph parity across K=0/1/10/100/256.
+(def- test-topk-plans! ((cpu rt/RtSession) (gpu (? rt/RtSession))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_e1 (expect-err! "TOPK K>N" (rt/rt-plan-create cpu 1 '(1 0) '("ALLOC i64 8" "TOPK_F32 p:0 2 3 4 r:0"))))
+         (_e2 (expect-err! "TOPK self-alias" (rt/rt-plan-create cpu 1 '(1 0) '("ALLOC i64 8" "TOPK_F32 r:0 2 4 4 r:0"))))
+         (_e3 (expect-err! "TOPK non-reg idx" (rt/rt-plan-create cpu 1 '(0) '("TOPK_F32 p:0 2 4 2 p:0"))))
+         (_e4 (if (null gpu) t
+                (expect-err! "CUDA TOPK K=1025"
+                             (rt/rt-plan-create gpu 1 '(1 0) '("ALLOC i64 1025" "TOPK_F32 p:0 1 2000 1025 r:0")))))
+         (cases '((3 16 0) (3 16 1) (3 32 10) (2 256 100) (2 512 256))))
+    (test-topk-cases-loop! cpu gpu cases)))
+
+;; Iterates TOPK test shapes comparing CPU plan vs direct RPC and CUDA Graph plan byte-for-byte.
+(def- test-topk-cases-loop! ((cpu rt/RtSession) (gpu (? rt/RtSession)) (cases (list (list i64)))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    (let ((_p (print "[OK] TOPK_F32 in-plan CPU + CUDA Graph parity (ties/NaN/K=0,1,10,100,256) & validation")))
+      t)
+    (let* ((c (car cases))
+           (b (nth 0 c)) (n (nth 1 c)) (k (nth 2 c))
+           (xs (tricky-scores b n 0 nil))
+           (cr (run-topk-plan! cpu xs b n k nil))
+           ;; Also verify direct RPC matches compiled plan on CPU.
+           (hx (up-f32! cpu xs))
+           (hi (ok! "direct-idx" (rt/rt-fill cpu 'i64 (fx* b k) 0)))
+           (hv (ok! "direct-topk" (popt/rt-topk-f32! cpu hx b n k hi)))
+           (dvb (ok! "direct-vb" (rt/rt-download-bytes cpu hv)))
+           (dil (dl-i64! cpu hi))
+           (_f (free-hs! cpu (list hx hi hv)))
+           (_c1 (check (cat "CPU plan == direct TOPK vals K=" (str k)) (equal (car cr) dvb)))
+           (_c2 (check (cat "CPU plan == direct TOPK idxs K=" (str k)) (equal (cdr cr) dil)))
+           (_cg (if (null gpu) t
+                  (let ((gr (run-topk-plan! gpu xs b n k t)))
+                    (and (check (cat "GPU Graph == CPU TOPK vals K=" (str k)) (equal (car cr) (car gr)))
+                         (check (cat "GPU Graph == CPU TOPK idxs K=" (str k)) (equal (cdr cr) (cdr gr))))))))
+      (test-topk-cases-loop! cpu gpu (cdr cases)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. ESR 2-stage Retrieve -> Rank Single-Graph E2E (CPU + A100 GPU 2)
+;; ---------------------------------------------------------------------------
+
+;; Creates a single-graph 2-stage ESR plan:
+;; inputs: p:0=Q[B,D], p:1=corpus[N,D], p:2=one_bag_offsets[B*K+1], p:3=W1[D,H], p:4=B1[H], p:5=W2[H,1], p:6=B2[1]
+;; outputs: (r:2=topk_vals[B,K], r:1=topk_idx[B,K], r:5=rank_logits[B*K,1]).
+(def- create-esr-plan! ((sess rt/RtSession) (b i64) (n i64) (d i64) (k i64) (h i64)) -> i64 (!io !fs !net !try)
+  (let* ((bk (fx* b k))
+         (ops (list
+                (cat "GEMM p:0 p:1 " (str b) " " (str n) " " (str d) " 0 1")
+                (popt/alloc-plan-line 'i64 bk)
+                (popt/topk-f32-plan-line "r:0" b n k "r:1")
+                (cat "EMBEDDING_BAG p:1 r:1 p:2 none " (str n) " " (str bk) " " (str d) " 0")
+                (popt/gemm-epi-plan-line 'relu "r:3" "p:3" "p:4" "none" bk h d nil nil)
+                (popt/gemm-epi-plan-line 'none "r:4" "p:5" "p:6" "none" bk 1 h nil nil))))
+    (ok! "esr-plan-create" (rt/rt-plan-create sess 7 '(2 1 5) ops))))
+
+;; Runs 2-stage ESR on sess (3 runs to exercise CUDA Graph capture + replay) and returns (vals idxs logits).
+(def- run-esr-e2e! ((sess rt/RtSession) (q (list f64)) (corp (list f64)) (w1 (list f64)) (b1 (list f64))
+                    (w2 (list f64)) (b2 (list f64)) (b i64) (n i64) (d i64) (k i64) (h i64)
+                    (cuda-p bool)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live-handles! sess))
+         (pid (create-esr-plan! sess b n d k h))
+         (hq (up-f32! sess q))
+         (hc (up-f32! sess corp))
+         (ho (up-i64! sess (iota-list 0 (fx* b k) nil)))
+         (hw1 (up-f32! sess w1))
+         (hb1 (up-f32! sess b1))
+         (hw2 (up-f32! sess w2))
+         (hb2 (up-f32! sess b2))
+         (ins (list hq hc ho hw1 hb1 hw2 hb2))
+         (o1 (ok! "esr-r1" (rt/rt-plan-run sess pid ins nil)))
+         (_f1 (free-hs! sess o1))
+         (o2 (ok! "esr-r2" (rt/rt-plan-run sess pid ins nil)))
+         (_f2 (free-hs! sess o2))
+         (o3 (ok! "esr-r3" (rt/rt-plan-run sess pid ins nil)))
+         (vals (dl-f32! sess (nth 0 o3)))
+         (idxs (dl-i64! sess (nth 1 o3)))
+         (logits (dl-f32! sess (nth 2 o3)))
+         (info (plan-info-str! sess pid))
+         (_cg (if cuda-p
+                (check (cat "ESR single-graph CUDA Graph replay info=" info)
+                       (and (fx= (popt/plan-info-int info "cgraph") 1)
+                            (fx= (popt/plan-info-int info "captures") 1)
+                            (fx>= (popt/plan-info-int info "replays") 2)))
+                t))
+         (_f3 (free-hs! sess (append ins o3)))
+         (_fp (ok! "esr-free" (rt/rt-plan-free sess pid)))
+         (h1 (live-handles! sess))
+         (_lk (check "ESR zero handle leak" (fx= h0 h1))))
+    (list vals idxs logits)))
+
+;; Verifies single-graph 2-stage ESR retrieve->rank E2E parity between CPU and A100 CUDA Graph.
+(def- test-esr-single-graph! ((cpu rt/RtSession) (gpu (? rt/RtSession))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 4)
+         (n 256)
+         (d 16)
+         (k 16)
+         (h 16)
+         (q (sample-f32-loop (fx* b d) 3 nil))
+         (corp (sample-f32-loop (fx* n d) 11 nil))
+         (w1 (sample-f32-loop (fx* d h) 19 nil))
+         (b1 (sample-f32-loop h 23 nil))
+         (w2 (sample-f32-loop h 29 nil))
+         (b2 (sample-f32-loop 1 31 nil))
+         (cr (run-esr-e2e! cpu q corp w1 b1 w2 b2 b n d k h nil))
+         (_ok (if (null gpu) t
+                (let* ((gr (run-esr-e2e! gpu q corp w1 b1 w2 b2 b n d k h t))
+                       (dv (max-abs-diff (nth 0 cr) (nth 0 gr) 0.0))
+                       (dl (max-abs-diff (nth 2 cr) (nth 2 gr) 0.0)))
+                  (and (check (cat "ESR topk vals diff=" (str dv)) (f64-le dv 1.0e-5))
+                       (check "ESR topk indices exact match" (equal (nth 1 cr) (nth 1 gr)))
+                       (check (cat "ESR rank logits diff=" (str dl)) (f64-le dl 1.0e-4))))))
+         (_p (print "[OK] ESR 2-stage retrieve->rank single-graph E2E (CPU + CUDA Graph parity)")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Multi-TBE ml-compile-fast-multi-tbe! (2 sparse tables in ONE CUDA Graph plan)
+;; ---------------------------------------------------------------------------
+
+;; Dual-TBE training forward+backward returning (loss grad_pooled_a grad_pooled_b).
+(def- dual-tbe-step-fn ((ins (list ten/Tensor))) -> (list ten/Tensor)
+  (let* ((wa (nth 0 ins)) (roa (nth 1 ins)) (ixa (nth 2 ins)) (boa (nth 3 ins))
+         (wb (nth 4 ins)) (rob (nth 5 ins)) (ixb (nth 6 ins)) (bob (nth 7 ins))
+         (w-proj (nth 8 ins))
+         (pa (ops/t-tbe-fwd wa roa ixa boa nil 3 2 4 'sum))
+         (pb (ops/t-tbe-fwd wb rob ixb bob nil 3 2 4 'sum))
+         (vg (ag/value-and-grad
+               (lambda (p)
+                 (let* ((ea (ten/t-reshape (get p "a") '(3 8)))
+                        (eb (ten/t-reshape (get p "b") '(3 8)))
+                        (cat1 (ops/t-concat (list ea eb) 1))
+                        (h (ops/t-relu (ops/t-matmul cat1 w-proj))))
+                   (ops/t-mul (ops/t-mean (ops/t-mul h h) nil nil) (ten/tensor-full '() 'f32 0.25))))
+               (put (put (map) "a" pa) "b" pb)))
+         (gs (cdr vg)))
+    (list (car vg) (get gs "a") (get gs "b"))))
+
+;; Builds input specs for dual-TBE training (2 tables x 4 tensors + 1 projection weight).
+(def- dual-tbe-specs () -> (list any)
+  (list (list "wa" 'f32 '(10 4)) (list "roa" 'i64 '(3)) (list "ixa" 'i64 '(8)) (list "boa" 'i64 '(7))
+        (list "wb" 'f32 '(12 4)) (list "rob" 'i64 '(3)) (list "ixb" 'i64 '(9)) (list "bob" 'i64 '(7))
+        (list "wp" 'f32 '(16 6))))
+
+;; Runs eager 2-table reference TBE_BWD_ADAGRAD updates on sess for parity check.
+(def- run-eager-dual-tbe-ref! ((sess rt/RtSession) (wa-h i64) (acca-h i64) (wb-h i64) (accb-h i64)
+                               (ins-t (list ten/Tensor)) (lr f64) (eps f64) (wd f64)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((cg (ok! "eager-ref-compile" (frt/ml-compile-fast sess "dual_tbe_ref" 1 dual-tbe-step-fn (dual-tbe-specs) nil)))
+         (outs (ok! "eager-ref-run" (frt/ml-exec-compiled! sess cg ins-t nil)))
+         (loss (ten-f32-vals! sess (nth 0 outs)))
+         (ga-h (ten/tensor-rt-handle (nth 1 outs)))
+         (gb-h (ten/tensor-rt-handle (nth 2 outs)))
+         (_ua (ok! "eager-tbe-a"
+                   (rt/rt-tbe-bwd-adagrad sess wa-h acca-h ga-h
+                                          (ten/tensor-rt-handle (nth 1 ins-t))
+                                          (ten/tensor-rt-handle (nth 2 ins-t))
+                                          (ten/tensor-rt-handle (nth 3 ins-t))
+                                          nil 3 2 4 lr eps wd 0 t)))
+         (_ub (ok! "eager-tbe-b"
+                   (rt/rt-tbe-bwd-adagrad sess wb-h accb-h gb-h
+                                          (ten/tensor-rt-handle (nth 5 ins-t))
+                                          (ten/tensor-rt-handle (nth 6 ins-t))
+                                          (ten/tensor-rt-handle (nth 7 ins-t))
+                                          nil 3 2 4 lr eps wd 0 t)))
+         (_fo (free-hs! sess (list (ten/tensor-rt-handle (nth 0 outs)) ga-h gb-h)))
+         (_fc (ok! "eager-ref-free" (frt/ml-free-compiled! sess cg))))
+    loss))
+
+;; Verifies ml-compile-fast-multi-tbe! (2 sparse tables in 1 CUDA Graph plan) vs eager reference + validation.
+(def- test-multi-tbe! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live-handles! gpu))
+         (lr 0.05)
+         (eps 1.0e-4)
+         (wd 0.0)
+         (wa0 (sample-2d 10 4 5))
+         (wb0 (sample-2d 12 4 9))
+         (wp0 (sample-2d 16 6 13))
+         (roa (i64-ten '(0 5 10)))
+         (ixa (i64-ten '(0 2 2 4 1 3 0 4)))
+         (boa (i64-ten '(0 2 3 4 6 6 8)))
+         (rob (i64-ten '(0 6 12)))
+         (ixb (i64-ten '(1 5 0 2 3 4 4 1 2)))
+         (bob (i64-ten '(0 1 3 5 6 8 9)))
+         ;; Upload separate copies for fused multi-TBE plan vs eager reference.
+         (wa-f (upload-ten! gpu wa0))
+         (wb-f (upload-ten! gpu wb0))
+         (acca-f (ok! "acca-f" (rt/rt-fill gpu 'f32 10 0.0)))
+         (accb-f (ok! "accb-f" (rt/rt-fill gpu 'f32 12 0.0)))
+         (wa-r (upload-ten! gpu wa0))
+         (wb-r (upload-ten! gpu wb0))
+         (acca-r (ok! "acca-r" (rt/rt-fill gpu 'f32 10 0.0)))
+         (accb-r (ok! "accb-r" (rt/rt-fill gpu 'f32 12 0.0)))
+         (roa-t (upload-ten! gpu roa))
+         (ixa-t (upload-ten! gpu ixa))
+         (boa-t (upload-ten! gpu boa))
+         (rob-t (upload-ten! gpu rob))
+         (ixb-t (upload-ten! gpu ixb))
+         (bob-t (upload-ten! gpu bob))
+         (wp-t (upload-ten! gpu wp0))
+         (upd-a (cr/make-tbeupdate 0 1 1 2 3 nil lr eps wd 'sum))
+         (upd-b (cr/make-tbeupdate 4 2 5 6 7 nil lr eps wd 'sum))
+         (wa-fh (ten/tensor-rt-handle wa-f))
+         (wb-fh (ten/tensor-rt-handle wb-f))
+         ;; Negative validation checks.
+         (_v1 (expect-err! "empty updates" (frt/ml-compile-fast-multi-tbe! gpu "bad1" 1 dual-tbe-step-fn (dual-tbe-specs) nil nil)))
+         (_v2 (expect-err! "dup weights-pos"
+                           (frt/ml-compile-fast-multi-tbe! gpu "bad2" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                           (list (list upd-a wa-fh acca-f) (list upd-a wb-fh accb-f)))))
+         (_v3 (expect-err! "aliased handles"
+                           (frt/ml-compile-fast-multi-tbe! gpu "bad3" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                           (list (list upd-a wa-fh acca-f) (list upd-b wa-fh accb-f)))))
+         (_v3b (expect-err! "bad entry type"
+                            (frt/ml-compile-fast-multi-tbe! gpu "bad3b" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                            (list (list "not-a-tbe" wa-fh acca-f)))))
+         (_v3c (expect-err! "bad handle type"
+                            (frt/ml-compile-fast-multi-tbe! gpu "bad3c" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                            (list (list upd-a "bad" acca-f)))))
+         (_v3d (expect-err! "cross-table metadata aliases weights"
+                            (frt/ml-compile-fast-multi-tbe! gpu "bad3d" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                            (list (list upd-a wa-fh acca-f)
+                                                                  (list (cr/make-tbeupdate 4 2 5 0 7 nil lr eps wd 'sum)
+                                                                        wb-fh accb-f)))))
+         ;; Compile ONE single multi-TBE plan for both tables.
+         (cg (ok! "multi-tbe-compile"
+                  (frt/ml-compile-fast-multi-tbe! gpu "dual_tbe_fused" 1 dual-tbe-step-fn (dual-tbe-specs) nil
+                                                  (list (list upd-a wa-fh acca-f) (list upd-b wb-fh accb-f)))))
+         (ins-f (list wa-f roa-t ixa-t boa-t wb-f rob-t ixb-t bob-t wp-t))
+         (ins-r (list wa-r roa-t ixa-t boa-t wb-r rob-t ixb-t bob-t wp-t))
+         ;; Reject donating or substituting a persistent table handle.
+         (_v4 (expect-err! "donate persistent weight" (frt/ml-exec-compiled! gpu cg ins-f (list wb-f))))
+         (_v5 (expect-err! "substitute weight handle" (frt/ml-exec-compiled! gpu cg ins-r nil)))
+         ;; Execute 3 training steps on both fused 1-RPC plan and eager 2-table reference.
+         (ok-steps (run-dual-tbe-steps! gpu cg ins-f ins-r
+                                        (ten/tensor-rt-handle wa-r) acca-r (ten/tensor-rt-handle wb-r) accb-r
+                                        lr eps wd 3))
+         (info (ok! "multi-tbe-info" (frt/ml-plan-info gpu cg)))
+         (_cg (check (cat "multi-TBE CUDA Graph replay info=" info)
+                     (and (fx= (popt/plan-info-int info "cgraph") 1)
+                          (fx>= (popt/plan-info-int info "replays") 2))))
+         ;; Compare final weights and AdaGrad accumulators for BOTH tables, and verify weights moved.
+         (wa-final (dl-f32! gpu wa-fh))
+         (wb-final (dl-f32! gpu wb-fh))
+         (d-wa (max-abs-diff wa-final (dl-f32! gpu (ten/tensor-rt-handle wa-r)) 0.0))
+         (d-wb (max-abs-diff wb-final (dl-f32! gpu (ten/tensor-rt-handle wb-r)) 0.0))
+         (d-aa (max-abs-diff (dl-f32! gpu acca-f) (dl-f32! gpu acca-r) 0.0))
+         (d-ab (max-abs-diff (dl-f32! gpu accb-f) (dl-f32! gpu accb-r) 0.0))
+         (move-a (max-abs-diff wa-final (ten/tensor-to-list wa0) 0.0))
+         (move-b (max-abs-diff wb-final (ten/tensor-to-list wb0) 0.0))
+         (_cw (and (check (cat "table A weights diff=" (str d-wa)) (f64-le d-wa 1.0e-5))
+                   (check (cat "table B weights diff=" (str d-wb)) (f64-le d-wb 1.0e-5))
+                   (check (cat "table A acc diff=" (str d-aa)) (f64-le d-aa 1.0e-5))
+                   (check (cat "table B acc diff=" (str d-ab)) (f64-le d-ab 1.0e-5))
+                   (check (cat "table A weights moved=" (str move-a)) (and (f64> move-a 0.0) (f64-le move-a 1.0e6)))
+                   (check (cat "table B weights moved=" (str move-b)) (and (f64> move-b 0.0) (f64-le move-b 1.0e6)))))
+         (_fc (ok! "multi-tbe-free" (frt/ml-free-compiled! gpu cg)))
+         (_fh (free-hs! gpu (list wa-fh wb-fh acca-f accb-f
+                                  (ten/tensor-rt-handle wa-r) (ten/tensor-rt-handle wb-r) acca-r accb-r
+                                  (ten/tensor-rt-handle roa-t) (ten/tensor-rt-handle ixa-t) (ten/tensor-rt-handle boa-t)
+                                  (ten/tensor-rt-handle rob-t) (ten/tensor-rt-handle ixb-t) (ten/tensor-rt-handle bob-t)
+                                  (ten/tensor-rt-handle wp-t))))
+         (h1 (live-handles! gpu))
+         (_lk (check "multi-TBE zero handle leak" (fx= h0 h1)))
+         (_p (print "[OK] Multi-TBE ml-compile-fast-multi-tbe! (2 tables, 1 CUDA Graph, 3 steps parity & zero leaks)")))
+    ok-steps))
+
+;; Executes n paired training steps on fused multi-TBE plan vs eager reference, checking loss each step.
+(def- run-dual-tbe-steps! ((gpu rt/RtSession) (cg frt/CompiledGraph) (ins-f (list ten/Tensor))
+                           (ins-r (list ten/Tensor)) (wa-rh i64) (acca-r i64) (wb-rh i64) (accb-r i64)
+                           (lr f64) (eps f64) (wd f64) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0)
+    t
+    (let* ((of (ok! "fused-step" (frt/ml-exec-compiled! gpu cg ins-f nil)))
+           (lf (ten-f32-vals! gpu (nth 0 of)))
+           (_f (free-hs! gpu (list (ten/tensor-rt-handle (nth 0 of))
+                                   (ten/tensor-rt-handle (nth 1 of))
+                                   (ten/tensor-rt-handle (nth 2 of)))))
+           (lr-val (run-eager-dual-tbe-ref! gpu wa-rh acca-r wb-rh accb-r ins-r lr eps wd))
+           (dl (max-abs-diff lf lr-val 0.0))
+           (_c (check (cat "dual-TBE step loss diff=" (str dl)) (f64-le dl 1.0e-5))))
+      (run-dual-tbe-steps! gpu cg ins-f ins-r wa-rh acca-r wb-rh accb-r lr eps wd (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Concat/Copy Fusion tests (nested concat flattening + identity copy elimination)
+;; ---------------------------------------------------------------------------
+
+;; Builds a graph with nested same-axis concats, single-input concat, contiguous, and identity slice/expand.
+(def- concat-copy-fn ((ins (list ten/Tensor))) -> (list ten/Tensor)
+  (let* ((a (ten/t-contiguous (nth 0 ins)))
+         (b (ten/t-slice (nth 1 ins) 0 0 4))
+         (c (ten/t-expand (nth 2 ins) '(4 6)))
+         (c1 (ops/t-concat (list a b) 1))
+         (c2 (ops/t-concat (list c1 c) 1))
+         (c3 (ops/t-concat (list c2) 1)))
+    (list (ops/t-relu c3))))
+
+;; Verifies nested concat flattening and identity copy elimination reduce launches with exact parity.
+(def- test-concat-copy-fusion! ((cpu rt/RtSession) (gpu (? rt/RtSession))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((specs (list (list "a" 'f32 '(4 3)) (list "b" 'f32 '(4 5)) (list "c" 'f32 '(4 6))))
+         (a (sample-2d 4 3 2))
+         (b (sample-2d 4 5 4))
+         (c (sample-2d 4 6 6))
+         (ref (ten/tensor-to-list (ten/ml-eval-pure (car (concat-copy-fn (list a b c))))))
+         ;; Pure fusion plan inspection: 7 unfused ops -> 2 launches (1 flattened concat + 1 relu)!
+         (rc (ok! "cc-capture" (gr/ml-capture "cc_fuse" 1 concat-copy-fn specs nil)))
+         (fp-cpu (ok! "cc-fuse-cpu" (fu/fuse-graph rc)))
+         (fp-gpu (ok! "cc-fuse-gpu" (fu/fuse-graph-cuda rc t)))
+         (_c1 (check (cat "CPU concat/copy launches=" (str (fu/fusedplan-fused-launches fp-cpu))
+                          " unfused=" (str (fu/fusedplan-unfused-ops fp-cpu)))
+                     (fx<= (fu/fusedplan-fused-launches fp-cpu) 2)))
+         (_c2 (check (cat "CUDA concat/copy launches=" (str (fu/fusedplan-fused-launches fp-gpu))
+                          " unfused=" (str (fu/fusedplan-unfused-ops fp-gpu)))
+                     (fx<= (fu/fusedplan-fused-launches fp-gpu) 2)))
+         ;; Live execution parity on CPU.
+         (cg-c (ok! "cc-compile-cpu" (frt/ml-compile-plan cpu "cc_cpu" 1 concat-copy-fn specs nil)))
+         (in-c (list (upload-ten! cpu a) (upload-ten! cpu b) (upload-ten! cpu c)))
+         (out-c (ok! "cc-run-cpu" (frt/ml-exec-compiled! cpu cg-c in-c nil)))
+         (vc (ten-f32-vals! cpu (car out-c)))
+         (_fc (free-hs! cpu (list (ten/tensor-rt-handle (nth 0 in-c))
+                                  (ten/tensor-rt-handle (nth 1 in-c))
+                                  (ten/tensor-rt-handle (nth 2 in-c))
+                                  (ten/tensor-rt-handle (car out-c)))))
+         (_fpc (ok! "cc-free-cpu" (frt/ml-free-compiled! cpu cg-c)))
+         (_pc (check "CPU concat/copy parity" (f64-le (max-abs-diff vc ref 0.0) 1.0e-6)))
+         ;; Live execution parity on CUDA Graph when GPU available.
+         (_pg (if (null gpu) t
+                (let* ((cg-g (ok! "cc-compile-gpu" (frt/ml-compile-fast gpu "cc_gpu" 1 concat-copy-fn specs nil)))
+                       (in-g (list (upload-ten! gpu a) (upload-ten! gpu b) (upload-ten! gpu c)))
+                       (out-g (ok! "cc-run-gpu" (frt/ml-exec-compiled! gpu cg-g in-g nil)))
+                       (vg (ten-f32-vals! gpu (car out-g)))
+                       (_fg (free-hs! gpu (list (ten/tensor-rt-handle (nth 0 in-g))
+                                                (ten/tensor-rt-handle (nth 1 in-g))
+                                                (ten/tensor-rt-handle (nth 2 in-g))
+                                                (ten/tensor-rt-handle (car out-g)))))
+                       (_fpg (ok! "cc-free-gpu" (frt/ml-free-compiled! gpu cg-g))))
+                  (check "GPU concat/copy parity" (f64-le (max-abs-diff vg ref 0.0) 1.0e-6)))))
+         (_p (print (cat "[OK] Concat/Copy fusion: " (str (fu/fusedplan-unfused-ops fp-gpu))
+                         " ops -> " (str (fu/fusedplan-fused-launches fp-gpu)) " launches (CPU + GPU parity)"))))
+    t))
+
+;; Entry point: runs CPU tests unconditionally and CUDA Graph tests when ALIEN_ML_CR6_CUDA=1.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dm (resolve-daemon!))
+         (bin (car dm))
+         (tmpdir (cdr dm))
+         (wrap-dir (sh/mktemp-dir "cr6w3_wrap"))
+         (run-cuda (equal (sh/getenv-or "ALIEN_ML_CR6_CUDA" "") "1"))
+         (cpu (start-sess! bin "cpu" wrap-dir))
+         (gpu (if run-cuda (start-sess! bin "cuda" wrap-dir) nil))
+         (_t0 (test-max-abs-diff-nan))
+         (_t1 (test-topk-plans! cpu gpu))
+         (_t2 (test-esr-single-graph! cpu gpu))
+         (_t3 (if run-cuda (test-multi-tbe! gpu) (let ((_s (print "[SKIP] Multi-TBE CUDA: set ALIEN_ML_CR6_CUDA=1"))) t)))
+         (_t4 (test-concat-copy-fusion! cpu gpu))
+         (_sc (rt/rt-stop cpu))
+         (_sg (if (null gpu) t (rt/rt-stop gpu)))
+         (_rw (sh/rm-rf wrap-dir))
+         (_rm (if (null tmpdir) t (sh/rm-rf tmpdir)))
+         (_p (print (if run-cuda "M13_CR6_GRAPH_TOPK_MULTITBE_ALL_PASSED"
+                      "M13_CR6_GRAPH_TOPK_MULTITBE_CPU_PASSED"))))
+    0))

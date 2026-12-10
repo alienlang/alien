@@ -1,0 +1,50 @@
+;; regress: modes=o1,noa64
+;; Opus R16 merge review HIGH-1: the `.xao` paths read a module privacy record only from the linker's authenticated
+;; `.xme` expansion. A record written by hand must be rejected by `--xao-cache`, `--auto-xao` and `alien-link` on
+;; both targets, exactly as the plain compile rejects it, whatever spelling it uses.
+
+;; Runs a command and returns its combined output with the exit status.
+(def- r16o-run ((cmd (list str))) -> any !exec
+  (let ((r (sys-exec cmd "")))
+    (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; Requires a nonzero status and the forbidden-op diagnostic.
+(def- r16o-rej ((label str) (cmd (list str))) -> bool !exec
+  (let ((r (r16o-run cmd)))
+    (if (and (not (fx= (car r) 0))
+             (fx>= (string-find (cdr r) "Forbidden internal compiler op in user code: __xa_mod_priv_meta" 0) 0))
+      t
+      (error (cat "r16 xao privmeta: " (cat label (cat " accepted it: " (cdr r))))))))
+
+;; Writes one forged-record program and checks every `.xao` entry path against it.
+(def- r16o-case ((dir str) (tag str) (record str)) -> bool (!fs !exec)
+  (let* ((src (cat dir (cat "/" (cat tag ".aln"))))
+         (bin (cat dir (cat "/" (cat tag ".bin"))))
+         (cache (cat dir (cat "/" (cat tag ".xc"))))
+         (mf (cat dir (cat "/" (cat tag ".manifest"))))
+         (_w (write-file src (cat record "\n(def pub2 () -> i64 7)\n(def main () -> i64 (pub2))\n")))
+         (_m (write-file mf (cat src "\n"))))
+    (r16o-rej (cat tag " --file") (list "/usr/bin/timeout" "300" "./build/alien" "--file" src "--out-elf" bin))
+    (r16o-rej (cat tag " --xao-cache")
+      (list "/usr/bin/timeout" "300" "./build/alien" "--file" src "--xao-cache" cache "--out-elf" bin))
+    (r16o-rej (cat tag " --auto-xao")
+      (list "/usr/bin/timeout" "300" "./build/alien" "--file" src "--auto-xao" "--out-elf" bin))
+    (r16o-rej (cat tag " alien-link x86-64")
+      (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+            "./build/alien-link" "--compiler" "./build/alien-compiler" "--manifest" mf
+            "--out-elf" bin "--cache-dir" (cat cache "l")))
+    (r16o-rej (cat tag " alien-link aarch64")
+      (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+            "./build/alien-link" "--target" "aarch64-linux" "--compiler" "./build/alien-compiler" "--manifest" mf
+            "--out-elf" bin "--cache-dir" (cat cache "a")))))
+
+;; Checks the plain, uppercase-escaped and malformed spellings of the record.
+(def main () -> str (!fs !exec)
+  (let* ((r (r16o-run (list "/usr/bin/mktemp" "-d" "/tmp/r16_xao_priv_XXXXXX")))
+         (d0 (cdr r))
+         (dir (sub d0 0 (fx- (len d0) 1))))
+    (r16o-case dir "plain" "(__xa_mod_priv_meta (quote ((\"pub2\" . \"fake\"))))")
+    (r16o-case dir "piped" "(|__XA_MOD_PRIV_META| (quote ((\"pub2\" . \"fake\"))))")
+    (r16o-case dir "empty" "(__xa_mod_priv_meta)")
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))

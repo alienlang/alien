@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; W13-C C3: an exported loop over two raw-f64 `Pt` parameters runs both struct guards at its entry. The only direct
+;; caller passes two fresh constructors (W1 `shape` witnesses), so -O2 retargets it to the twin `__air_u_norm2`
+;; whose struct guards are folded away; an untyped wrong value still meets the checked entry and its guard.
+(struct Pt (x f64) (y f64))
+
+;; Exported dot-product loop over two points.
+(def norm2 ((p Pt) (q Pt) (n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc (norm2 p q (fx- n 1) (f64+ acc (f64+ (f64* (Pt-x p) (Pt-x q)) (f64* (Pt-y p) (Pt-y q)))))))
+
+;; Untyped identity, so a wrong value can reach the typed entry at runtime.
+(def anyv (x) x)
+
+;; Message of the error `f` raises, else its value.
+(def err-msg (f) !try (at (xa-try f) 1))
+
+(def main () !try
+  (list (norm2 (make-Pt 1.0 2.0) (make-Pt 3.0 4.0) 10 0.0)
+        (err-msg (lambda () (funcall (anyv norm2) (anyv (vec 'x 1.0 2.0)) (make-Pt 3.0 4.0) 1 0.0)))))

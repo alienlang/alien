@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; MergeRev-W1-Core H1: xa-try unwind must preserve actor selective-receive stash (TLS[65480]).
+(def worker1 ((parent pid)) (!actors !try)
+  (let* ((r (xa-try (lambda ()
+                      (recv-match
+                        ((list 'second y) (error (cat "saw-" (str y))))))))
+         (f (recv-match
+              ((list 'first z) z)
+              ((:after 500) 'lost_msg))))
+    (send parent (list 'w1 (vec-ref r 0) (vec-ref r 1) f))))
+
+(def worker2 ((parent pid)) (!actors !try)
+  (let* ((g (recv-match
+              ((list 'go x) x)))
+         (r (xa-try (lambda ()
+                      (let ((p (recv-match
+                                 ((list 'pre v) v))))
+                        (error (cat "consumed-" (str p)))))))
+         (after (recv-match
+                  ((list 'pre v) (list 'duplicate v))
+                  ((:after 200) 'consumed_once))))
+    (send parent (list 'w2 g (vec-ref r 0) (vec-ref r 1) after))))
+
+(def main () (!actors !try)
+  (let* ((me (self))
+         (p1 (spawn worker1 (list me)))
+         (_s1 (send p1 (list 'first 111)))
+         (_s2 (send p1 (list 'second 222)))
+         (r1 (recv-timeout 5000))
+         (p2 (spawn worker2 (list me)))
+         (_s3 (send p2 (list 'pre 777)))
+         (_s4 (send p2 (list 'go 333)))
+         (r2 (recv-timeout 5000)))
+    (list (cdr r1) (cdr r2))))

@@ -1,0 +1,499 @@
+;;; Build with --strict-types -O2 --lib-dir lib and run main.
+(import result :as res)
+(import db.wal_fast :as w)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as gin)
+
+;; Turn a failing invariant into a nonzero process exit.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (error msg)))
+
+;; Convert missing handles into a test failure.
+(def- must-open ((log (? w/WalFastLog))) -> w/WalFastLog
+  (if log log (error "cannot open fast WAL")))
+
+;; Commit distinct values without releasing the generation or breaking affine ownership.
+(def- fill ((log w/WalFastLog) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec (!fs !fs-ro)
+  (if (fx= i n) buf
+    (fill log (w/wal-fast-put log buf i (fx- 0 i) (fx* i 17) (fxand i 3)) (fx+ i 1) n)))
+
+;; Check the full persisted payload, including signed values and zero key.
+(def- verify-rows ((log w/WalFastLog) (buf &u8-vec) (i i64) (n i64)) -> bool !fs-ro
+  (or (fx= i n)
+      (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get log buf i)
+        (and ok (fx= a (fx- 0 i)) (fx= b (fx* i 17)) (fx= c (fxand i 3))
+             (verify-rows log buf (fx+ i 1) n)))))
+
+;; Child acknowledges committed rows, then blocks without close, flush or checkpoint.
+(def kill-child ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((log (must-open (w/wal-fast-create dir 128 (w/FastUnbuffered))))
+         (buf (fill log (w/wal-fast-state log) 0 128))
+         (_ (check (verify-rows log buf 0 128) "child failed to commit"))
+         (_ack (print 90210)) (_wait (read-line)))
+    (error "child unexpectedly survived SIGKILL handshake")))
+
+;; Kill the exact child after its last successful write and recover all acknowledged rows.
+(def- kill-test ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cat "(\"" dir "\")"))
+         (h (proc-spawn (list "sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "wal-child"
+                            (car (sys-argv)) "--call" "kill-child" "--args" args)))
+         (pid (proc-read-line h))
+         (ready (proc-read-line h))
+         (locked (if (equal ready "90210") (w/wal-fast-open dir 128 (w/FastUnbuffered)) nil))
+         (kill (if (and pid (fixnump (int pid)) (fx> (int pid) 1))
+                 (sys-exec (list "sh" "-c" "kill -KILL \"$1\"" "kill-wal" pid) "")
+                 (error "missing child pid")))
+         (rc (proc-wait h))
+         (_ (check (and (equal ready "90210") (not locked) (fx= (at kill 0) 0) (fx= rc 137))
+              "SIGKILL handshake or live LOCK exclusion failed"))
+         (log (must-open (w/wal-fast-open dir 128 (w/FastUnbuffered))))
+         (buf (w/wal-fast-state log))
+         (_v (check (verify-rows log buf 0 128) "SIGKILL lost a committed row")))
+    (check (fx= (w/wal-fast-close log buf) 0) "close after SIGKILL recovery failed")))
+
+;; Append bytes to simulate a torn write after the last acknowledged record.
+(def- append-tail ((dir str) (bytes str)) -> i64 (!fs !fs-ro)
+  (let* ((fd (fd-open (cat dir "/fast.adbw") 2 0))
+         (_ (check (fx>= fd 0) "cannot open tail fixture"))
+         (rc (fd-pwrite fd bytes (fd-size fd))) (_cl (fd-close fd)))
+    (check (fx= rc (len bytes)) "cannot append tail fixture")))
+
+;; Check that replay removes only the bad append and retains each acknowledged record.
+(def- replay-tail ((dir str) (bytes str)) -> i64 (!fs !fs-ro !try)
+  (let* ((_ (append-tail dir bytes)) (log (must-open (w/wal-fast-open dir 128 (w/FastUnbuffered))))
+         ((buf !u8-vec) (w/wal-fast-state log))
+         (_v (check (and (verify-rows log buf 0 128) (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 128 48))))
+               "tail recovery changed prior records or retained torn bytes")))
+    (check (fx= (w/wal-fast-close log buf) 0) "tail replay close failed")))
+
+;; Check that generation replacement keeps the lock and preserves later synced appends across reopen.
+(def- checkpoint-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((old (must-open (w/wal-fast-open dir 129 (w/FastSync))))
+         ((buf !u8-vec) (w/wal-fast-state old))
+         (log (must-open (w/wal-fast-checkpoint old buf)))
+         (_alive (check (and (not (w/wal-fast-alive-p old)) (w/wal-fast-alive-p log)
+                             (fx< (w/wal-fast-abort old) 0) (not (w/wal-fast-open dir 129 (w/FastSync))))
+                   "checkpoint failed to fence old handle or dropped LOCK"))
+         ((next !u8-vec) (fill log (w/wal-fast-state log) 128 129))
+         (_p (check (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 129 48))) "sync append missing on disk"))
+         (_cl (check (fx= (w/wal-fast-close log next) 0) "checkpoint generation close failed"))
+         (opened (must-open (w/wal-fast-open dir 129 (w/FastSync))))
+         (state (w/wal-fast-state opened))
+         (_v (check (verify-rows opened state 0 129) "bad checkpoint replay")))
+    (check (fx= (w/wal-fast-close opened state) 0) "sync close failed")))
+
+;; Force a checkpoint failure, then occupy the exact old WAL fd with an unrelated file.
+(def- victim-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((stale (must-open (w/wal-fast-open dir 129 (w/FastBuffered))))
+         (old-fd (w/walfastlog-fd stale))
+         ((state !u8-vec) (w/wal-fast-state stale))
+         (second (res/from-try (xa-try (lambda () -> i64 (len (w/wal-fast-state stale))))))
+         (_claim (match second ((res/Err _) 0) ((res/Ok _) (error "state could be claimed twice"))))
+         (_ (sys-mkdir (cat dir "/fast.adbw.tmp")))
+         (failed (w/wal-fast-checkpoint stale (w/wal-fast-put stale state 0 -3 4 -5)))
+         (_f (check (and (not failed) (not (w/wal-fast-alive-p stale))) "failed checkpoint did not fence generation"))
+         (path (cat dir "/victim")) (_w (write-file path "unrelated file"))
+         (guard (fd-open path 2 0)) (victim (fd-open path 2 0))
+         (_reuse (check (fx= victim old-fd) "test did not reproduce WAL fd reuse"))
+         (retry (res/from-try (xa-try (lambda () -> i64
+                     (len (w/wal-fast-put stale (u8-vec-make 32784 0) 0 1 2 3))))))
+         (_retry (match retry ((res/Err _) 0) ((res/Ok _) (error "stale handle accepted a write"))))
+         (_close (check (and (fx< (w/wal-fast-close stale (u8-vec-make 32784 0)) 0)
+                             (fx< (w/wal-fast-abort stale) 0)) "stale close succeeded"))
+         (_intact (check (and (fx= (fd-size victim) 14) (equal (fd-pread victim 14 0) "unrelated file"))
+                    "stale operation closed or overwrote the victim fd"))
+         (_v (fd-close victim)) (_g (fd-close guard))
+         (live (must-open (w/wal-fast-open dir 129 (w/FastUnbuffered))))
+         (buf (w/wal-fast-state live)))
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get live buf 0)
+      (let ((_value (check (and ok (fx= a -3) (fx= b 4) (fx= c -5)) "checkpoint failure lost the prior flush")))
+        (check (fx= (w/wal-fast-close live buf) 0) "cannot close reopened victim test")))))
+
+;; Fail closed when corruption is inside the checkpoint rather than the append tail.
+(def- corrupt-checkpoint ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((fd (fd-open (cat dir "/fast.adbw") 2 0))
+         (_w (check (fx= (fd-pwrite fd "BAD!" 24) 4) "cannot corrupt checkpoint fixture"))
+         (_c (fd-close fd)))
+    (check (not (w/wal-fast-open dir 129 (w/FastUnbuffered))) "ignored checkpoint corruption")))
+
+;; Buffered mode persists complete batches only. The last 18 commits require a flush or close.
+(def- buffered-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((path (cat dir "/buffered")) (_m (sys-mkdir path))
+         (log (must-open (w/wal-fast-create path 700 (w/FastBuffered))))
+         ((buf !u8-vec) (fill log (w/wal-fast-state log) 0 700))
+         (_s (check (and (verify-rows log buf 0 700) (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 682 48))))
+               "buffered WAL did not flush precisely the first full batch"))
+         (_a (check (fx= (w/wal-fast-abort log) 0) "buffered abort failed"))
+         (readback (must-open (w/wal-fast-open path 700 (w/FastSync))))
+         ((state !u8-vec) (w/wal-fast-state readback)))
+    (bind ((found bool) (_a i64) (_b i64) (_c i64)) (w/wal-fast-get readback state 699)
+      (let* ((_v (check (and (not found) (verify-rows readback state 0 682)) "buffered abort recovery mismatch"))
+             ((next !u8-vec) (w/wal-fast-put readback state 699 -1152921504606846976 1152921504606846975 -1))
+             (_cl (check (fx= (w/wal-fast-close readback next) 0) "buffered recovery close failed"))
+             (r (must-open (w/wal-fast-open path 700 (w/FastUnbuffered)))) (out (w/wal-fast-state r)))
+        (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get r out 699)
+          (let ((_edge (check (and ok (fx= a -1152921504606846976) (fx= b 1152921504606846975) (fx= c -1))
+                         "signed endpoints did not survive recovery")))
+            (check (fx= (w/wal-fast-close r out) 0) "buffered test final close failed")))))))
+
+;; Child attempts creation under RLIMIT_FSIZE 0, so its first header write fails with EFBIG.
+(def create-fault-child ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let ((log (w/wal-fast-create dir 16 (w/FastUnbuffered))))
+    (if log
+      (let ((_a (w/wal-fast-abort log))) (print "CREATE-FAULT-OK"))
+      (print "CREATE-FAULT-NIL"))
+    0))
+
+;; True when `path` names nothing, not even a dangling symlink.
+(def- absent? ((path str)) -> bool !fs-ro
+  (null (sys-lstat path)))
+
+;; File type bits of `path` from lstat (S_IFMT), or -1 when it is absent.
+(def- ftype ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 61440))))
+
+;; Recreate the state a crash inside an older creation left: a log file holding `bytes`, shorter than a header.
+(def- leftover ((dir str) (bytes str)) -> i64 (!fs !fs-ro)
+  (let* ((_m (sys-mkdir dir)) (fd (fd-open (cat dir "/fast.adbw") 22 420))
+         (_ (check (fx>= fd 0) "cannot create leftover fixture"))
+         (rc (if (fx= (len bytes) 0) 0 (fd-pwrite fd bytes 0))) (_c (fd-close fd)))
+    (check (fx= rc (len bytes)) "cannot write leftover fixture")))
+
+;; Create, commit one row, close, then reopen and read the row back.
+(def- create-usable ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((log (must-open (w/wal-fast-create dir 16 (w/FastSync))))
+         ((buf !u8-vec) (w/wal-fast-put log (w/wal-fast-state log) 3 -7 8 -9))
+         (_c (check (fx= (w/wal-fast-close log buf) 0) "close after recreate failed"))
+         (r (must-open (w/wal-fast-open dir 16 (w/FastUnbuffered)))) (st (w/wal-fast-state r)))
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get r st 3)
+      (let* ((_v (check (and ok (fx= a -7) (fx= b 8) (fx= c -9)) "row lost after recreate"))
+             (_t (check (absent? (cat dir "/fast.adbw.tmp")) "creation left fast.adbw.tmp behind")))
+        (check (fx= (w/wal-fast-close r st) 0) "reopen close after recreate failed")))))
+
+;; Creation must fail at once and replace nothing when fast.adbw is a symlink (even to an empty file), a directory
+;; or a FIFO. The FIFO probe runs in a child under timeout, so a blocking open fails the test instead of hanging it.
+(def- special-test ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sl (cat dir "/cf-link")) (_lm (sys-mkdir sl))
+         (_lt (check (write-file (cat sl "/target") "") "cannot write symlink target fixture"))
+         (_ls (check (fx= (at (sys-exec (list "ln" "-s" "target" (cat sl "/fast.adbw")) "") 0) 0)
+                "cannot create symlink fixture"))
+         (_lc (check (and (not (w/wal-fast-create sl 16 (w/FastSync))) (fx= (ftype (cat sl "/fast.adbw")) 40960)
+                          (equal (read-file (cat sl "/target")) "") (absent? (cat sl "/fast.adbw.tmp")))
+                "a symlinked fast.adbw was replaced or written through"))
+         (sd (cat dir "/cf-dir")) (_dm (sys-mkdir sd)) (_dd (sys-mkdir (cat sd "/fast.adbw")))
+         (_dc (check (and (not (w/wal-fast-create sd 16 (w/FastSync))) (fx= (ftype (cat sd "/fast.adbw")) 16384)
+                          (absent? (cat sd "/fast.adbw.tmp")))
+                "a directory named fast.adbw was replaced"))
+         (fi (cat dir "/cf-fifo")) (_fm (sys-mkdir fi))
+         (_fs (check (fx= (at (sys-exec (list "mkfifo" (cat fi "/fast.adbw")) "") 0) 0) "cannot create FIFO fixture"))
+         (r (sys-exec (list "timeout" "30" (car (sys-argv)) "--call" "create-fault-child" "--args" (cat "(\"" fi "\")"))
+              "")))
+    (check (and (fx= (at r 0) 0) (>= (string-find (at r 1) "CREATE-FAULT-NIL" 0) 0)
+                (fx= (ftype (cat fi "/fast.adbw")) 4096) (absent? (cat fi "/fast.adbw.tmp")))
+      "a FIFO named fast.adbw blocked creation or was replaced")))
+
+;; A failed or interrupted creation must leave the directory creatable, never a header-less log on which both
+;; create and open fail forever; a file holding at least a header, or anything but a regular file, is never replaced.
+(def- create-fault-test ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cf (cat dir "/cf")) (_m (sys-mkdir cf))
+         (r (sys-exec (list "sh" "-c" "trap '' XFSZ; ulimit -f 0 && exec \"$0\" --call create-fault-child --args \"$1\""
+                            (car (sys-argv)) (cat "(\"" cf "\")"))
+              ""))
+         (_f (check (>= (string-find (at r 1) "CREATE-FAULT-NIL" 0) 0) "EFBIG did not fail the child creation"))
+         (_g (check (and (absent? (cat cf "/fast.adbw")) (absent? (cat cf "/fast.adbw.tmp")))
+               "EFBIG creation left fast.adbw or fast.adbw.tmp behind"))
+         (_a (create-usable cf))
+         (sc (cat dir "/cf-stale")) (_sm (sys-mkdir sc))
+         (_sw (check (write-file (cat sc "/fast.adbw.tmp") "stale staging bytes from an interrupted creation")
+                "cannot write stale fast.adbw.tmp fixture"))
+         (_s (create-usable sc))
+         (_e (leftover (cat dir "/cf-empty") ""))
+         (_b (create-usable (cat dir "/cf-empty")))
+         (_p (leftover (cat dir "/cf-part") "ADBWF"))
+         (_c (create-usable (cat dir "/cf-part")))
+         (_n (leftover (cat dir "/cf-23") "01234567890123456789012"))
+         (_d (create-usable (cat dir "/cf-23")))
+         (_x (special-test dir))
+         (bad (cat dir "/cf-bad")) (junk "012345678901234567890123") (_j (leftover bad junk)))
+    (check (and (not (w/wal-fast-create bad 16 (w/FastSync))) (not (w/wal-fast-open bad 16 (w/FastSync)))
+                (equal (read-file (cat bad "/fast.adbw")) junk))
+      "a header-sized corrupt log was replaced or opened")))
+
+;; Put rows i..n-1 into fast WAL to exercise multi-chunk batched checkpoint (> 682 rows -> multiple 32 KiB chunks).
+(def- put-fast-many ((log w/WalFastLog) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec (!fs !fs-ro)
+  (if (fx>= i n) buf (put-fast-many log (w/wal-fast-put log buf i (fx* i 3) (fx* i 5) (fx* i 7)) (fx+ i 1) n)))
+
+;; Verify every row i..n-1 in fast WAL after batched checkpoint and reopen.
+(def- verify-fast-many ((log w/WalFastLog) (buf &u8-vec) (i i64) (n i64)) -> i64 (!fs-ro)
+  (if (fx>= i n) 0
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get log buf i)
+      (let ((_ (check (and ok (fx= a (fx* i 3)) (fx= b (fx* i 5)) (fx= c (fx* i 7)))
+                 (cat "P1 batched checkpoint row mismatch at pk " (str i)))))
+        (verify-fast-many log buf (fx+ i 1) n)))))
+
+;; M6 + P1 regression: interior bad frame past checkpoint truncates cleanly in FastBuffered/FastUnbuffered
+;; (while FastSync still fails closed), and 1500-row batched checkpoint (> 2 32 KiB chunks) recovers exact parity.
+(def- m6-p1-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d (cat dir "/m6p1")) (_m (sys-mkdir d))
+         (l0 (must-open (w/wal-fast-create d 2048 (w/FastBuffered))))
+         ((b0 !u8-vec) (put-fast-many l0 (w/wal-fast-state l0) 0 1500))
+         (l1 (must-open (w/wal-fast-checkpoint l0 b0)))
+         ((b1 !u8-vec) (w/wal-fast-state l1))
+         (_v1 (verify-fast-many l1 b1 0 1500))
+         ;; Append 3 post-checkpoint frames (pks 1500, 1501, 1502) and flush.
+         ((b2 !u8-vec) (w/wal-fast-put l1 (w/wal-fast-put l1 (w/wal-fast-put l1 b1 1500 10 20 30) 1501 11 21 31) 1502 12 22 32))
+         (_c1 (check (fx= (w/wal-fast-close l1 b2) 0) "m6p1 close failed"))
+         ;; Corrupt frame 1501 (middle of the 3 post-checkpoint frames: offset 24 + 1500*48 + 48 + 10).
+         (path (cat d "/fast.adbw")) (raw (read-file path))
+         (fpos (fx+ 24 (fx* 1501 48)))
+         (corrupt (cat (sub raw 0 (fx+ fpos 10)) (bytes-byte (fxxor (byte raw (fx+ fpos 10)) 255))
+                       (sub raw (fx+ fpos 11) (len raw))))
+         (_w (bytes-write-file corrupt path 420))
+         ;; FastSync MUST fail closed on interior corruption!
+         (_sync-rej (check (not (w/wal-fast-open d 2048 (w/FastSync))) "M6: FastSync must fail closed on interior corruption"))
+         ;; FastBuffered MUST truncate cleanly at frame 1501, preserving checkpoint (0..1499) + frame 1500!
+         (l2 (must-open (w/wal-fast-open d 2048 (w/FastBuffered))))
+         (b3 (w/wal-fast-state l2))
+         (_v2 (verify-fast-many l2 b3 0 1500)))
+    (bind ((ok0 bool) (a0 i64) (_b0 i64) (_c0 i64)) (w/wal-fast-get l2 b3 1500)
+      (bind ((ok1 bool) (_a1 i64) (_b1 i64) (_c1 i64)) (w/wal-fast-get l2 b3 1501)
+        (let ((_chk (check (and ok0 (fx= a0 10) (not ok1)) "M6: FastBuffered did not truncate at first bad frame")))
+          (check (fx= (w/wal-fast-close l2 b3) 0) "m6p1 final close failed"))))))
+
+;; Exercise the disk modes and failure cases in one private directory tree.
+(def- check-disk ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_cf (create-fault-test dir))
+         (_ (kill-test dir))
+         (_s (replay-tail dir "partial torn record"))
+         (_c (replay-tail dir "012345678901234567890123456789012345678901234567"))
+         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)) (_m6 (m6-p1-test dir)))
+    (corrupt-checkpoint dir)))
+
+;; Parse fixture data exactly as a supplied document or needle would be parsed.
+(def- json ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok d) d) ((res/Err _) (error "bad JSON fixture"))))
+
+;; Scan the independent document map using only the JSONB containment oracle.
+(def- oracle ((docs (map i64 jb/Jsonb)) (ids (list i64)) (q jb/Jsonb) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (let ((doc (get docs (car ids))))
+      (oracle docs (cdr ids) q (if (and doc (jb/jsonb-contains? doc q)) (cons (car ids) acc) acc)))))
+
+;; Include empty containers, nested arrays, signed zero, strings, booleans, nulls and correlation decoys.
+(def- query ((i i64)) -> jb/Jsonb
+  (json (case (fxmod i 13)
+    (0 "{}") (1 "[]") (2 "{\"a\":[]}") (3 "{\"a\":[{}]}")
+    (4 "{\"a\":[{\"k\":true,\"v\":1.0}]}") (5 "{\"a\":[[null]]}")
+    (6 "{\"n\":-0.0}") (7 "{\"n\":4611686018427387904.0}")
+    (8 "true") (9 "null") (10 "\"ok\"") (11 "{\"a\":{\"z\":false}}")
+    (else (cat "{\"user\":{\"id\":" (str (fxmod i 29)) "}}")))))
+
+;; Generate both matching values and documents where array predicates occur in different elements.
+(def- doc ((i i64)) -> jb/Jsonb
+  (json (case (fxmod i 11)
+    (0 "{}") (1 "[]") (2 "{\"a\":[{\"k\":true},{\"v\":1}]}")
+    (3 "{\"a\":[{\"k\":true,\"v\":1},{\"k\":true,\"v\":1}]}") (4 "{\"a\":[[null]]}")
+    (5 "{\"n\":0,\"a\":[]}") (6 "{\"n\":4611686018427387904}") (7 "[null,\"ok\",true]")
+    (8 "true") (9 "{\"a\":{\"z\":false}}")
+    (else (cat "{\"user\":{\"id\":" (str (fxmod i 29)) "}}")))))
+
+;; Compare exact ordered results after each edit and also confirm the old snapshot was not mutated.
+(def- mutate ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb)) (i i64)) -> i64
+  (if (fx= i 500) i
+    (let* ((id (fxmod (fx* i 17) 29)) (remove (fx= (fxmod i 3) 0)) (d (doc i))
+           (edited (if remove (gin/jsonb-gin-del idx id) (gin/jsonb-gin-put idx id d)))
+           (after (if remove (del docs id) (put docs id d))) (q (query i))
+           (_ (check (and (fx= (gin/jsonb-gin-doc-count edited) (len after))
+                          (equal (gin/jsonb-gin-contains edited q) (oracle after (map-keys after) q nil))
+                          (equal (gin/jsonb-gin-contains idx q) (oracle docs (map-keys docs) q nil)))
+                (cat "GIN oracle mismatch at edit " (str i)))))
+      (mutate edited after (fx+ i 1)))))
+
+;; Check one containment result against its expected ordered ID list.
+(def- expect-gin ((idx gin/JsonbGinIdx) (needle jb/Jsonb) (expected (list i64))) -> i64
+  (check (equal (gin/jsonb-gin-contains idx needle) expected) "GIN edge-case mismatch"))
+
+;; True when doc and needle agree exactly at every composite path, in both @> directions.
+(def- test-paths-eq? ((doc jb/Jsonb) (needle jb/Jsonb) (paths (list (list str)))) -> bool
+  (or (null paths)
+      (let ((dv (jb/jsonb-get-path doc (car paths))) (nv (jb/jsonb-get-path needle (car paths))))
+        (and dv nv (jb/jsonb-contains? dv nv) (jb/jsonb-contains? nv dv)
+             (test-paths-eq? doc needle (cdr paths))))))
+
+;; Scan a document map with the composite oracle, returning ascending matches.
+(def- comp-scan ((docs (map i64 jb/Jsonb)) (ids (list i64)) (q jb/Jsonb) (paths (list (list str))) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (let ((doc (get docs (car ids))))
+      (comp-scan docs (cdr ids) q paths
+        (if (and doc (test-paths-eq? doc q paths)) (cons (car ids) acc) acc)))))
+
+;; Check one composite lookup against the independent path-equality oracle.
+(def- expect-comp ((idx gin/JsonbMultiExprIdx) (docs (map i64 jb/Jsonb)) (needle jb/Jsonb) (paths (list (list str)))) -> i64
+  (check (equal (gin/jsonb-multi-expr-idx-lookup idx needle)
+                (comp-scan docs (map-keys docs) needle paths nil))
+         "composite lookup oracle mismatch"))
+
+;; Exercise escaped keys, BigInt and float numeric equivalence, null/bool and empty containers.
+(def- gin-edge-tests () -> i64
+  (let* ((docs (apply vec (list (json "{\"a.b\":{\"x\\\"y\":1}}") (json "{\"a\":{\"b\":1}}")
+                               (json "{\"n\":4611686018427387904}") (json "{\"n\":4611686018427387904.0}")
+                               (json "{\"n\":1}") (json "{\"n\":1.0}") (json "{\"n\":-0.0}") (json "{\"n\":0}")
+                               (json "{\"n\":1.5}") (json "{\"a\":null}") (json "{\"a\":false}") (json "{\"a\":true}")
+                               (json "{\"a\":[1,2]}") (json "{\"a\":[{\"k\":1},{\"v\":2}]}")
+                               (json "{\"a\":[{\"k\":1,\"v\":2}]}") (json "{}") (json "[]")
+                               (json "{\"a\":{}}") (json "{\"a\":[]}")
+                               (json "{\"n\":9007199254740993}") (json "{\"n\":9007199254740992.0}")
+                               (json "{\"big\":9223372036854775807}") (json "{\"big\":-9223372036854775808}")
+                               (json "{\"s\":\"a\\\"b\"}") (json "{\"n\":72057594037927937}")
+                               (json "{\"big\":1152921504606846976}"))))
+         (idx (gin/jsonb-gin-build docs))
+         (_1 (expect-gin idx (json "{\"a.b\":{\"x\\\"y\":1}}") (list 0)))
+         (_2 (expect-gin idx (json "{\"a.b\":1}") nil))
+         (_3 (expect-gin idx (json "{\"a\":{\"b\":1}}") (list 1)))
+         (_4 (expect-gin idx (json "{\"n\":4611686018427387904.0}") (list 2 3)))
+         (_5 (expect-gin idx (json "{\"n\":1.0}") (list 4 5)))
+         (_6 (expect-gin idx (json "{\"n\":-0.0}") (list 6 7)))
+         (_7 (expect-gin idx (json "{\"n\":1.5}") (list 8)))
+         (_8 (expect-gin idx (json "{\"a\":null}") (list 9)))
+         (_9 (expect-gin idx (json "{\"a\":false}") (list 10)))
+         (_10 (expect-gin idx (json "{\"a\":true}") (list 11)))
+         (_11 (expect-gin idx (json "{\"a\":[{\"k\":1,\"v\":2}]}") (list 14)))
+         (_12 (expect-gin idx (json "{}") (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18 19 20 21 22 23 24 25)))
+         (_13 (expect-gin idx (json "[]") (list 16)))
+         (_14 (expect-gin idx (json "{\"a\":{}}") (list 1 17)))
+         (_15 (expect-gin idx (json "{\"a\":[]}") (list 12 13 14 18)))
+         (_16 (expect-gin idx (json "{\"n\":9007199254740993}") (list 19)))
+         (_17 (expect-gin idx (json "{\"big\":9223372036854775807}") (list 21)))
+         (_18 (expect-gin idx (json "{\"big\":-9223372036854775808}") (list 22)))
+         (_19 (expect-gin idx (json "{\"s\":\"a\\\"b\"}") (list 23)))
+         (_20 (expect-gin idx (json "{\"n\":72057594037927937}") (list 24)))
+         (_21 (expect-gin idx (json "{\"big\":1152921504606846976.0}") (list 25))))
+    0))
+
+;; Match a deep conjunction only when all exact, escaped leaves occur in the same document.
+(def- gin-deep-tests () -> i64
+  (let* ((want (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\\u0000abcdef\",\"z\":7},\"other\":0}}"))
+         (split (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\\u0000abcdef\",\"z\":8}}}"))
+         (prefix (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\",\"z\":7}}}"))
+         (alias (json "{\"\":true,\"deep\":{\"é\":{\"a\":{\"b\":\"é\\u0000abcdef\"},\"z\":7}}}"))
+         (needle (json "{\"deep\":{\"\\u00e9\":{\"z\":7.0,\"a.b\":\"\\u00e9\\u0000abcdef\"}},\"\":true}")))
+    (expect-gin (gin/jsonb-gin-build (vec want split prefix alias)) needle (list 0))))
+
+;; Append enough unrelated keys to force the sparse wide-object fallback inside a nested lookup.
+(def- wide-fields ((i i64) (acc str)) -> str
+  (if (fx= i 24) acc (wide-fields (fx+ i 1) (cat acc ",\"d" (str i) "\":0"))))
+
+;; Confirm prefix ordering under fallback and a narrow override driver after a common posting.
+(def- gin-driver-tests () -> i64
+  (let* ((wide (json (cat "{\"obj\":{\"a\":0,\"ab\":1" (wide-fields 0 "") "}}")))
+         (_wide (expect-gin (gin/jsonb-gin-build (vec wide)) (json "{\"obj\":{\"ab\":1}}") (list 0)))
+         (common (json "{\"zz\":true}"))
+         (needle (json "{\"aa\":7,\"zz\":true}"))
+         (base (gin/jsonb-gin-build (vec-make 64 common)))
+         (with-rare (gin/jsonb-gin-put base 90 needle))
+         (_match (expect-gin with-rare needle (list 90)))
+         (_old (expect-gin base needle nil)))
+    (expect-gin (gin/jsonb-gin-del with-rare 90) needle nil)))
+
+;; Verify tuple framing, literal path segments and scalar-only indexing with embedded NUL bytes.
+(def- gin-composite-key-tests () -> i64
+  (let* ((a (json "{\"p.q\":{\"0\":\"a\\u0000bcdefgh\"},\"\":\"c\"}"))
+         (b (json "{\"p.q\":{\"0\":\"a\\u0000\"},\"\":\"bcdefghc\"}"))
+         (c (json "{\"p\":{\"q\":{\"0\":\"a\\u0000b\"}},\"\":\"c\"}"))
+         (d (json "{\"p.q\":[\"a\\u0000b\"],\"\":\"c\"}"))
+         (e (json "{\"p.q\":{\"0\":[]},\"\":\"c\"}"))
+         (idx (gin/jsonb-multi-expr-idx-build (vec a b c d e) (list (list "p.q" "0") (list "")))))
+    (check (and (equal (gin/jsonb-multi-expr-idx-lookup idx a) (list 0))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx b) (list 1))
+                (null (gin/jsonb-multi-expr-idx-lookup idx c))
+                (null (gin/jsonb-multi-expr-idx-lookup idx d))
+                (null (gin/jsonb-multi-expr-idx-lookup idx e)))
+      "composite tuple framing or literal path mismatch")))
+
+;; Verify that the covering key has the same numeric equality as scalar containment.
+(def- gin-composite-number-tests () -> i64
+  (let* ((zero (json "{\"n\":0}")) (minus (json "{\"n\":-0.0}"))
+         (big (json "{\"n\":1152921504606846976}"))
+         (near (json "{\"n\":9007199254740993}"))
+         (lo (json "{\"n\":-9223372036854775808}")) (hi (json "{\"n\":9223372036854775807}"))
+         (f (json "{\"n\":1.5}")) (n (json "{\"n\":null}")) (b (json "{\"n\":false}"))
+         (idx (gin/jsonb-multi-expr-idx-build (vec zero minus big near lo hi f n b) (list (list "n")))))
+    (check (and (equal (gin/jsonb-multi-expr-idx-lookup idx minus) (list 0 1))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":1152921504606846976.0}")) (list 2))
+                (null (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":9007199254740993.0}")))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":-9223372036854775808.0}")) (list 4))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx hi) (list 5))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx f) (list 6))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx n) (list 7))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx b) (list 8)))
+      "composite numeric canonicalization mismatch")))
+
+;; Exercise exact scalar tuples, missing operands and visibility across persistent edits.
+(def- gin-composite-tests () -> i64
+  (let* ((paths (list (list "user" "city") (list "user" "role") (list "active")))
+         (d0 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":true}"))
+         (d1 (json "{\"user\":{\"city\":\"10000\",\"role\":\"visitor\"},\"active\":false}"))
+         (d2 (json "{\"user\":{\"city\":\"10001\",\"role\":\"admin\"},\"active\":true}"))
+         (d3 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":false}"))
+         (d4 (json "{\"user\":{\"city\":\"10000\"}}"))
+         (d5 (json "{\"user\":{\"city\":10000,\"role\":\"admin\"},\"active\":true}"))
+         (d6 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":true,\"extra\":1}"))
+         (docs (apply vec (list d0 d1 d2 d3 d4 d5 d6)))
+         (idx (gin/jsonb-multi-expr-idx-build docs paths))
+         (dmap (put (put (put (put (put (put (put (map) 0 d0) 1 d1) 2 d2) 3 d3) 4 d4) 5 d5) 6 d6))
+         (_1 (expect-comp idx dmap d0 paths))
+         (_2 (expect-comp idx dmap (json "{\"user\":{\"city\":10000.0,\"role\":\"admin\"},\"active\":true}") paths))
+         (_3 (expect-comp idx dmap (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"}}") paths))
+         (_4 (expect-comp idx dmap (json "{\"user\":{\"city\":{\"c\":\"10000\"},\"role\":\"admin\"},\"active\":true}") paths))
+         (_5 (check (equal (gin/jsonb-multi-expr-idx-lookup idx d0) (list 0 6)) "composite lookup mismatch"))
+         (put8 (gin/jsonb-multi-expr-idx-put idx 8 d0))
+         (_6 (check (equal (gin/jsonb-multi-expr-idx-lookup put8 d0) (list 0 6 8)) "composite put mismatch"))
+         (del0 (gin/jsonb-multi-expr-idx-del put8 0))
+         (_7 (check (equal (gin/jsonb-multi-expr-idx-lookup del0 d0) (list 6 8)) "composite del mismatch"))
+         (rep1 (gin/jsonb-multi-expr-idx-put del0 1 d0))
+         (_8 (check (equal (gin/jsonb-multi-expr-idx-lookup rep1 d0) (list 1 6 8)) "composite replace mismatch"))
+         (gin-idx (gin/jsonb-gin-build docs))
+         (from-gin (gin/jsonb-gin-add-composite-path gin-idx paths))
+         (key (gin/jsonb-multi-expr-idx-key from-gin d0))
+         (_9 (check (and key (equal (gin/jsonb-multi-expr-idx-lookup-key from-gin key) (list 0 6))) "GIN composite mismatch"))
+         (edited-gin (gin/jsonb-gin-put (gin/jsonb-gin-put (gin/jsonb-gin-del gin-idx 0) 1 d0) 9 d0))
+         (from-edited (gin/jsonb-gin-add-composite-path edited-gin paths))
+         (_10 (check (and (equal (gin/jsonb-multi-expr-idx-lookup from-edited d0) (list 1 6 9))
+                          (null (gin/jsonb-multi-expr-idx-lookup from-edited d1))
+                          (equal (gin/jsonb-multi-expr-idx-lookup from-gin d0) (list 0 6)))
+                "edited GIN composite mismatch"))
+         (missing (gin/jsonb-multi-expr-idx-put from-edited 1 d4))
+         (_11 (check (and (equal (gin/jsonb-multi-expr-idx-lookup missing d0) (list 6 9))
+                          (equal (gin/jsonb-multi-expr-idx-lookup from-edited d0) (list 1 6 9)))
+                "missing value retained stale posting or changed an older snapshot"))
+         (no-base (gin/jsonb-gin-put edited-gin 1 d4))
+         (no-sparse (gin/jsonb-gin-put (gin/jsonb-gin-put no-base 10 d0) 9 d4))
+         (removed (gin/jsonb-gin-add-composite-path (gin/jsonb-gin-del no-sparse 10) paths))
+         (_12 (check (equal (gin/jsonb-multi-expr-idx-lookup removed d0) (list 6))
+                "composite build retained a deleted or no-longer-indexable GIN entry")))
+    0))
+
+;; Regression entrypoint that checks the opt-in index without performing disk I/O.
+(def gin-only () -> i64
+  (let* ((a (doc 3)) (b (doc 7)) (c (doc 10)) (idx (gin/jsonb-gin-build (vec a b c)))
+         (docs (put (put (put (map) 0 a) 1 b) 2 c))
+         (_e (gin-edge-tests)) (_d (gin-deep-tests)) (_c (gin-composite-tests))
+         (_k (gin-composite-key-tests)) (_n (gin-composite-number-tests)) (_dr (gin-driver-tests)))
+    (mutate idx docs 0)))
+
+;; Use a private directory and clean it even when the disk suite fails an assertion.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-w12-wal.XXXXXXXX") ""))
+         (raw (at mk 1))
+         (dir (if (and (fx= (at mk 0) 0) (fx> (len raw) 1)) (sub raw 0 (fx- (len raw) 1))
+                (error "mktemp failed")))
+         (disk (res/from-try (xa-try (lambda () -> i64 (check-disk dir)))))
+         (rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+    (match disk
+      ((res/Err e) (error e))
+      ((res/Ok _)
+       (let* ((_cleanup (check (fx= (at rm 0) 0) "test directory cleanup failed"))
+              (n (gin-only)) (_v (check (fx= n 500) "GIN count mismatch"))
+              (_p (print "PASS: fast WAL SIGKILL, create faults, lifecycle, locking, CRC recovery, checkpoint, sync; 500 GIN oracle edits")))
+         0)))))

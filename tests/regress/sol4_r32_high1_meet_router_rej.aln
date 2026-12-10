@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R32 HIGH-1: the contravariant parameter meet of `(list (Router !pure))` and
+;; `(pair (Router !io) (list (Router !io)))` keeps the pair side only when it fits the list side, so the joined
+;; function no longer takes an `!io` router for `f1` and `forge` cannot return it as a pure one.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def f1 ((xs (list (Router !pure)))) -> (Router !pure) (car xs))
+
+(def f2 ((p (pair (Router !io) (list (Router !io))))) -> (Router !pure) (make-Router inc))
+
+(def forge ((c bool) (r (Router !io))) -> (Router !pure) !dyn
+  (funcall (if c f1 f2) (cons r (list r))))
+
+(def main () -> i64 (!io !dyn)
+  (pure-call (forge t (make-Router io-fn)) 1))

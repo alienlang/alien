@@ -1,0 +1,94 @@
+;;; Hostile-input regressions for GP shapes, resource limits, numerical inputs and wide integers.
+(import result :as r)
+(import gp_kernel :as k)
+(import gp_fit :as g)
+(import gp_bo :as b)
+
+;; Supplies a deterministic objective; invalid calls must reject before using it.
+(def- objective ((x f64-vec)) -> f64 (f64-vec-ref x 0))
+
+;; Supplies a valid-width objective that returns an invalid response.
+(def- bad-objective ((x f64-vec)) -> f64 (f64/ (f64- (f64-vec-ref x 0) (f64-vec-ref x 0)) 0.0))
+
+;; Exercises positive and negative integers outside the fixnum range and beyond machine width.
+(def- wide ((i i64)) -> int
+  (case (fxmod i 5)
+    (0 1152921504606846976)
+    (1 4611686018427387904)
+    (2 -9223372036854775808)
+    (3 18446744073709551616)
+    (t -170141183460469231731687303715884105729)))
+
+;; Preserves valid vectors and opaque models across every hostile operation.
+(struct EdgeFixture (lim k/GpLimits) (ker k/GpKernel) (model g/GpModel) (sparse g/GpVfe)
+  (x f64-vec) (y f64-vec) (lo f64-vec) (hi f64-vec) (opt b/GpBoOptions))
+
+;; Tests one member of each public error surface against a deterministic invalid operand stream.
+(def- reject ((s EdgeFixture) (i i64)) -> bool
+  (let* ((lim (edgefixture-lim s)) (ker (edgefixture-ker s)) (model (edgefixture-model s))
+         (x (edgefixture-x s)) (y (edgefixture-y s)) (lo (edgefixture-lo s)) (hi (edgefixture-hi s))
+         (o (edgefixture-opt s)) (w (wide i)) (empty (f64-vec-make 0 0.0))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (too-small (k/make-gplimits 2 2 3 4 8)))
+    (case (fxmod i 32)
+      (0 (r/err-p (k/gp-kernel lim 'rbf w nil x)))
+      (1 (r/err-p (k/gp-gram lim ker w x 2 x)))
+      (2 (r/err-p (k/gp-gram lim ker 2 x w x)))
+      (3 (r/err-p (k/gp-gram-deriv lim ker 2 x 2 x w)))
+      (4 (r/err-p (g/gp-fit lim ker w x y 0.0 0.0)))
+      (5 (r/err-p (g/gp-predict lim model w x (fx= (fxmod i 3) 0))))
+      (6 (r/err-p (g/gp-optimize-lml lim model w 1.0e-8)))
+      (7 (r/err-p (g/gp-vfe-fit lim ker w x y 1 lo 0.1 0.0)))
+      (8 (r/err-p (g/gp-vfe-fit lim ker 2 x y w lo 0.1 0.0)))
+      (9 (r/err-p (g/gp-vfe-predict lim (edgefixture-sparse s) w x)))
+      (10 (r/err-p (b/gp-bo-minimize lim objective lo hi w o)))
+      (11 (r/err-p (b/gp-bo-suggest-batch lim model lo hi 0.0 o w)))
+      (12 (r/err-p (b/gp-bo-suggest lim model lo hi 0.0 (b/make-gpbooptions w 2))))
+      (13 (r/err-p (b/gp-bo-suggest lim model lo hi 0.0 (b/make-gpbooptions 2 w))))
+      (14 (not (k/gp-limits-valid? (case (fxmod i 5)
+                                   (0 (k/make-gplimits w 2 4 4 4)) (1 (k/make-gplimits 2 w 4 4 4))
+                                   (2 (k/make-gplimits 2 2 w 4 4)) (3 (k/make-gplimits 2 2 4 w 4))
+                                   (t (k/make-gplimits 2 2 4 4 w))))))
+      (15 (r/err-p (g/gp-fit (k/make-gplimits 8192 64 33554433 256 128) ker 2 x y 0.0 0.0)))
+      (16 (r/err-p (g/gp-fit lim ker 0 empty empty 0.0 0.0)))
+      (17 (r/err-p (g/gp-fit lim ker 2 lo y 0.0 0.0)))
+      (18 (r/err-p (g/gp-fit lim ker 2 x hi 0.0 0.0)))
+      (19 (r/err-p (g/gp-fit lim ker 2 (f64-vec-make 2 (f64 i)) y 0.0 0.0)))
+      (20 (r/err-p (g/gp-fit lim ker 2 x y (f64/ -1.0 (f64 (fx+ i 1))) 0.0)))
+      (21 (r/err-p (g/gp-fit lim ker 2 x y 1.0 -0.1)))
+      (22 (r/err-p (g/gp-vfe-fit lim ker 2 x y (if (fx= (fxmod i 3) 0) 0 3) lo 0.1 0.0)))
+      (23 (r/err-p (g/gp-vfe-fit lim ker 2 x y 1 lo 0.0 0.0)))
+      (24 (r/err-p (b/gp-bo-suggest lim model hi (if (fx= (fxmod i 3) 0) hi lo) 0.0 o)))
+      (25 (r/err-p (k/gp-kernel lim 'rbf 1 nil (f64-vec-set x 1 (if (fx= (fxmod i 3) 0) nan (f64/ -1.0 0.0))))))
+      (26 (r/err-p (g/gp-fit lim ker 2 (f64-vec-set x 0 nan) y 0.1 0.0)))
+      (27 (r/err-p (g/gp-fit lim ker 2 x (f64-vec-set y 1 inf) 0.1 0.0)))
+      (28 (r/err-p (g/gp-fit too-small ker 2 x y 0.1 0.0)))
+      (29 (r/err-p (k/gp-gram lim ker 8193 empty 2 x)))
+      (30 (case (fxmod (fx/ i 32) 4)
+            (0 (r/err-p (b/gp-ei nan 2.0 0.0))) (1 (r/err-p (b/gp-log-ei 0.0 -1.0 0.0)))
+            (2 (r/err-p (b/gp-pi 0.0 1.0 inf))) (t (r/err-p (b/gp-ucb 0.0 1.0 -2.0)))))
+      (t (r/err-p (b/gp-bo-minimize lim bad-objective lo hi 2 o))))))
+
+;; Returns the rejected trial count, or the first unexpected Ok as a negative index.
+(def- trials ((s EdgeFixture) (i i64) (n i64)) -> i64
+  (cond
+    ((fx= i n) i)
+    ((reject s i) (trials s (fx+ i 1) n))
+    (t (fx- 0 (fx+ i 1)))))
+
+;; Runs 51,200 deterministic trials without effects or exception handlers.
+(def main () -> str
+  (let* ((lim (k/gp-limits-default)) (x (f64-vec-from-list (list 0.1 0.9))) (y (f64-vec-from-list (list 1.0 -0.5)))
+         (lo (f64-vec-make 1 0.0)) (hi (f64-vec-make 1 1.0)) (o (b/make-gpbooptions 4 4)))
+    (match (k/gp-kernel lim 'rbf 1 nil (f64-vec-from-list (list -0.375 -0.875)))
+      ((r/Err e) e)
+      ((r/Ok ker)
+       (match (g/gp-fit lim ker 2 x y 0.1 0.0)
+         ((r/Err e) e)
+         ((r/Ok model)
+          (match (g/gp-vfe-fit lim ker 2 x y 1 hi 0.1 0.0)
+            ((r/Err e) e)
+            ((r/Ok sparse)
+             (let ((n (trials (make-edgefixture lim ker model sparse x y lo hi o) 0 51200)))
+               (if (fx= n 51200) "GP_BO_EDGE_OK trials=51200 raises=0 unexpected_ok=0"
+                 (cat "FAIL first GP edge trial at zero-based index " (str (fx- -1 n)))))))))))))

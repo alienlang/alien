@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; F1 (MergeRev 2a): top-down fn-type UV DAG must hit the unification step budget instead of resetting n on fn-vs-fn.
+(def (is-fn a) ((x a) (y (fn (a a) i64))) -> i64 1)
+(def (is-take1 a) ((x a) (h (fn (a) i64))) -> i64 1)
+(def (same a) ((x a) (y a)) -> i64 1)
+(def main ()
+  (let ((g (lambda (h a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23
+                    b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 b19 b20 b21 b22 b23)
+             (is-take1 a0 h)
+             (is-fn a1 a0) (is-fn a2 a1) (is-fn a3 a2) (is-fn a4 a3) (is-fn a5 a4) (is-fn a6 a5)
+             (is-fn a7 a6) (is-fn a8 a7) (is-fn a9 a8) (is-fn a10 a9) (is-fn a11 a10) (is-fn a12 a11)
+             (is-fn a13 a12) (is-fn a14 a13) (is-fn a15 a14) (is-fn a16 a15) (is-fn a17 a16) (is-fn a18 a17)
+             (is-fn a19 a18) (is-fn a20 a19) (is-fn a21 a20) (is-fn a22 a21) (is-fn a23 a22)
+             (is-fn b1 b0) (is-fn b2 b1) (is-fn b3 b2) (is-fn b4 b3) (is-fn b5 b4) (is-fn b6 b5)
+             (is-fn b7 b6) (is-fn b8 b7) (is-fn b9 b8) (is-fn b10 b9) (is-fn b11 b10) (is-fn b12 b11)
+             (is-fn b13 b12) (is-fn b14 b13) (is-fn b15 b14) (is-fn b16 b15) (is-fn b17 b16) (is-fn b18 b17)
+             (is-fn b19 b18) (is-fn b20 b19) (is-fn b21 b20) (is-fn b22 b21) (is-fn b23 b22)
+             (same a23 1) (same b23 1)
+             (funcall h b0))))
+    1))

@@ -1,0 +1,196 @@
+;;; bench/ml/bench_qwen3_omni.aln -- Wave 5: Qwen3-Omni-30B-A3B native omni-modal Thinker benchmark (Alien-ML)
+;;;
+;;; Build & run on a CUDA host (cases from bench/ml/bench_qwen3_omni_pt.py --mode qa):
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_qwen3_omni.aln --bin /tmp/bench_omni
+;;;   /tmp/bench_omni --ckpt-dir DIR --cases DIR/omni_cases.json [--json OUT] [--ctx 512] [--steps 64] [--iters 7]
+;;;                   [--attn bf16|w4]
+;;; Measures (medians): cold load + on-GPU W4 quantization, audio encode (16 kHz WAV file -> log-mel -> 32-layer
+;;; audio tower, one CUDA Graph), vision encode (RGB -> 27-layer ViT + DeepStack, one CUDA Graph), end-to-end joint
+;;; TTFT from raw inputs (WAV + RGB -> encoders -> joint MRoPE prefill -> first token), 128-expert CUDA-Graph decode
+;;; tok/s at B = 1, 4, 8, 16, 32, allocator peak and driver-level VRAM; writes a JSON summary.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.qwen3_omni_serve :as om)
+
+;; Unwraps (ok . v) or raises.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Flag value or default.
+(def flag-val (xs flag defv)
+  (cond ((or (null xs) (null (cdr xs))) defv) ((equal (car xs) flag) (car (cdr xs))) (t (flag-val (cdr xs) flag defv))))
+
+;; JSON vector -> list.
+(def vec->list (v) (if (vecp v) (vl-go v 0 (len v) nil) v))
+(def vl-go (v i n acc) (if (fx>= i n) (reverse acc) (vl-go v (fx+ i 1) n (cons (at v i) acc))))
+
+(def ms (ns) (f64/ (f64 ns) 1000000.0))
+
+;; Median of a list of f64.
+(def median (xs) (s/median-f64 xs))
+
+;; Timed-op kinds (no effectful closures): 0 audio encode, 1 image encode, 2 end-to-end TTFT.
+(def run-op (sess kind a b c d e f) (!io !fs !fs-ro !net !try)
+  (cond ((fx= kind 0) (encode-audio! sess a b))
+        ((fx= kind 1) (encode-image! sess a b))
+        (t (ttft-once sess a b c d e f))))
+
+;; Median ms of iters runs of op kind after warm warm-ups.
+(def time-med (sess kind a b c d e f warm iters) (!io !fs !fs-ro !net !try)
+  (warm-n sess kind a b c d e f warm)
+  (l3/l3-call! sess "SYNC")
+  (median (time-list sess kind a b c d e f iters nil)))
+(def warm-n (sess kind a b c d e f n) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) t (progn (run-op sess kind a b c d e f) (warm-n sess kind a b c d e f (fx- n 1)))))
+(def time-list (sess kind a b c d e f n acc) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) acc
+    (let* ((t0 (sys-time-ns)) (_r (run-op sess kind a b c d e f)) (_s (l3/l3-call! sess "SYNC")))
+      (time-list sess kind a b c d e f (fx- n 1) (cons (ms (fx- (sys-time-ns) t0)) acc)))))
+
+;; Driver-level used bytes on this GPU (total - free) and allocator peak bytes.
+(def kv-int (toks pfx)
+  (cond ((null toks) 0)
+        ((s/starts-with (car toks) pfx) (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks)))))) (if (null v) 0 v)))
+        (t (kv-int (cdr toks) pfx))))
+(def driver-used (sess) (!io !net !try)
+  (let ((toks (s/split-ws (l3/l3-call! sess "POOL_STATS"))))
+    (fx- (kv-int toks "driver_total_bytes=") (kv-int toks "driver_free_bytes="))))
+(def alloc-peak (sess) (!io !net !try)
+  (let ((v (map-get-or (must "info" (rt/rt-info sess)) "peak_bytes" nil))) (if (null v) 0 (s/parse-int-strict v))))
+(def gib (b) (f64/ (f64 b) 1073741824.0))
+
+;; Audio plan for a WAV path (created once; graph-captured).
+(def audio-plan (sess md wav) (!io !fs !net !try)
+  (must "aplan" (oe/omni-audio-plan-new! sess (om/omnimodel-enc md) (car (oe/omni-wav-probe! sess wav)) t)))
+
+;; ViT plan for an image map.
+(def vit-plan (sess md im) (!io !fs !net !try)
+  (must "vplan" (oe/omni-vit-plan-new! sess (om/omnimodel-enc md) (map-get-or im "height" 0) (map-get-or im "width" 0) t)))
+
+;; Encodes the WAV file through the plan (file read + upload + mel + tower).
+(def encode-audio! (sess p wav) (!io !net !try)
+  (oe/omni-audio-load-wav! sess p wav)
+  (oe/omni-audio-run! sess p))
+
+;; Encodes the RGB file through the ViT plan (file read + upload + ViT).
+(def encode-image! (sess p im) (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* (map-get-or im "height" 0) (fx* (map-get-or im "width" 0) 3)))
+         (rh (must "rgb" (rt/rt-upload-bytes sess "u8" n (read-file (map-get-or im "rgb" ""))))))
+    (oe/omni-vit-run-rgb! sess p rh)
+    (l3/l3-call! sess (cat "FREE " (str rh)))))
+
+;; Audio encode medians for audio-only cases: list of (name seconds tokens ms).
+(def bench-audio (sess md cs iters acc) (!io !fs !fs-ro !net !try)
+  (if (null cs) (reverse acc)
+    (let* ((c (car cs)) (wav (map-get-or c "wav" "")) (im (map-get-or c "image" nil)))
+      (if (or (fx= (len wav) 0) (mapp im)) (bench-audio sess md (cdr cs) iters acc)
+        (let* ((p (audio-plan sess md wav))
+               (m (time-med sess 0 p wav nil nil nil nil 2 iters))
+               (r (list (map-get-or c "name" "") (f64/ (f64 (oe/omniaudioplan-n p)) 16000.0) (oe/omniaudioplan-n-audio p) m)))
+          (print (cat "  audio " (nth 0 r) " (" (str (nth 1 r)) " s, " (str (nth 2 r)) " tokens): " (str m) " ms"))
+          (oe/omni-audio-plan-free! sess p)
+          (bench-audio sess md (cdr cs) iters (cons r acc)))))))
+
+;; Vision encode medians for image cases: list of (WxH tokens ms).
+(def bench-vision (sess md cs iters acc) (!io !fs !fs-ro !net !try)
+  (if (null cs) (reverse acc)
+    (let ((im (map-get-or (car cs) "image" nil)))
+      (if (not (mapp im)) (bench-vision sess md (cdr cs) iters acc)
+        (let* ((p (vit-plan sess md im)) (m (time-med sess 1 p im nil nil nil nil 2 iters))
+               (r (list (cat (str (map-get-or im "width" 0)) "x" (str (map-get-or im "height" 0))) (oe/omnivitplan-n-vis p) m)))
+          (print (cat "  vision " (nth 0 r) " (" (str (nth 1 r)) " tokens): " (str m) " ms"))
+          (oe/omni-vit-plan-free! sess p)
+          (bench-vision sess md (cdr cs) iters (cons r acc)))))))
+
+;; One end-to-end TTFT run: raw inputs -> encoders -> prefill -> first token.
+(def ttft-once (sess eng tok md c ap vp) (!io !fs !fs-ro !net !try)
+  (let* ((wav (map-get-or c "wav" "")) (im (map-get-or c "image" nil)))
+    (if ap (encode-audio! sess ap wav) nil)
+    (if vp (encode-image! sess vp im) nil)
+    (let* ((na (if ap (oe/omniaudioplan-n-audio ap) 0)) (nv (if vp (oe/omnivitplan-n-vis vp) 0))
+           (ids (vec->list (map-get-or c "prompt_ids" nil)))
+           (mm (om/make-omnimm (if ap (oe/omniaudioplan-out ap) 0) na (if vp (oe/omnivitplan-vis-out vp) 0)
+                               (if vp (oe/omnivitplan-ds-outs vp) nil) (if vp (fx/ (oe/omnivitplan-grid-h vp) 2) 0)
+                               (if vp (fx/ (oe/omnivitplan-grid-w vp) 2) 0))))
+      (must "ttft" (om/omni-generate! sess eng ids mm 1)))))
+
+;; TTFT medians for every case: list of (name prompt-tokens ms).
+(def bench-ttft (sess eng tok md cs iters acc) (!io !fs !fs-ro !net !try)
+  (if (null cs) (reverse acc)
+    (let* ((c (car cs)) (wav (map-get-or c "wav" "")) (im (map-get-or c "image" nil))
+           (ap (if (fx> (len wav) 0) (audio-plan sess md wav) nil)) (vp (if (mapp im) (vit-plan sess md im) nil))
+           (m (time-med sess 2 eng tok md c ap vp 1 iters))
+           (r (list (map-get-or c "name" "") (length (vec->list (map-get-or c "prompt_ids" nil))) m)))
+      (print (cat "  TTFT " (nth 0 r) " (S=" (str (nth 1 r)) ", raw WAV/RGB -> first token): " (str m) " ms"))
+      (if ap (oe/omni-audio-plan-free! sess ap) nil)
+      (if vp (oe/omni-vit-plan-free! sess vp) nil)
+      (bench-ttft sess eng tok md (cdr cs) iters (cons r acc)))))
+
+;; Decode throughput per batch size: list of (B tok/s ms-per-step driver-bytes).
+(def bench-decode (sess md bs ctx steps acc) (!io !fs !fs-ro !net !try)
+  (if (null bs) (reverse acc)
+    (let* ((b (car bs)) (eng (must "engine" (om/omni-engine-new! sess md b (fx+ ctx (fx+ steps 32)) t)))
+           (ns (om/omni-bench-decode! sess eng b ctx 8 steps)) (used (driver-used sess))
+           (tps (f64/ (f64 (fx* b steps)) (f64/ (f64 ns) 1000000000.0)))
+           (r (list b tps (f64/ (ms ns) (f64 steps)) used)))
+      (print (cat "  decode B=" (str b) " S=" (str ctx) ": " (str tps) " tok/s (" (str (nth 2 r)) " ms/step, driver "
+                  (str (gib used)) " GiB)"))
+      (om/omni-engine-free! sess eng)
+      (bench-decode sess md (cdr bs) ctx steps (cons r acc)))))
+
+;; JSON helpers.
+(def jstr (x) (cat "\"" x "\""))
+(def jlist (xs f) (!dyn) (cat "[" (string-join (jl-go xs f nil) ", ") "]"))
+(def jl-go (xs f acc) (!dyn) (if (null xs) (reverse acc) (jl-go (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv))) (ckpt (flag-val args "--ckpt-dir" "")) (cases-path (flag-val args "--cases" ""))
+         (out (flag-val args "--json" "")) (ctx (s/parse-int-strict (flag-val args "--ctx" "512")))
+         (steps (s/parse-int-strict (flag-val args "--steps" "64"))) (iters (s/parse-int-strict (flag-val args "--iters" "7")))
+         (attn (if (equal (flag-val args "--attn" "bf16") "w4") 'w4 'bf16))
+         (_c (if (or (fx= (len ckpt) 0) (fx= (len cases-path) 0)) (error "usage: --ckpt-dir DIR --cases omni_cases.json") nil))
+         (sess (must "start" (rt/rt-start "build/alien-ml-rt" "cuda"))) (_f (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+         (base (driver-used sess)) (t0 (sys-time-ns))
+         (md (must "load" (om/omni-load-dir! sess ckpt attn))) (load-s (f64/ (ms (fx- (sys-time-ns) t0)) 1000.0))
+         (model-used (driver-used sess))
+         (_p (print (cat "[ALIEN-BENCH] cold load + on-GPU W4 quantization: " (str load-s) " s; resident "
+                         (str (gib (om/omnimodel-weight-bytes md))) " GiB; driver " (str (gib model-used)) " GiB")))
+         (tok (must "tok" (om/omni-load-tokenizer ckpt)))
+         (cs (vec->list (cdr (sj/decode (read-file cases-path)))))
+         (au (bench-audio sess md cs iters nil)) (vi (bench-vision sess md cs iters nil))
+         (eng (must "engine" (om/omni-engine-new! sess md 1 4096 t)))
+         (tt (bench-ttft sess eng tok md cs iters nil))
+         (_x (om/omni-engine-free! sess eng))
+         (dec (bench-decode sess md (list 1 4 8 16 32) ctx steps nil))
+         (peak (alloc-peak sess)) (dmax (s/max-i64 (cons model-used (map-4th dec)))))
+    (print (cat "[ALIEN-BENCH] allocator peak " (str (gib peak)) " GiB; driver-level peak " (str (gib dmax)) " GiB (context baseline "
+                (str (gib base)) " GiB)"))
+    (if (fx> (len out) 0)
+      (write-file out
+        (cat "{\"engine\": \"Alien-ML\", \"attn\": " (jstr (str attn)) ", \"load_s\": " (str load-s)
+             ", \"resident_weight_gib\": " (str (gib (om/omnimodel-weight-bytes md)))
+             ", \"alloc_peak_gib\": " (str (gib peak)) ", \"driver_peak_gib\": " (str (gib dmax))
+             ", \"driver_context_gib\": " (str (gib base))
+             ", \"audio\": " (jlist au (lambda (r) (cat "{\"name\": " (jstr (nth 0 r)) ", \"seconds\": " (str (nth 1 r))
+                                                         ", \"tokens\": " (str (nth 2 r)) ", \"encode_ms\": " (str (nth 3 r)) "}")))
+             ", \"vision\": " (jlist vi (lambda (r) (cat "{\"size\": " (jstr (nth 0 r)) ", \"tokens\": " (str (nth 1 r))
+                                                          ", \"encode_ms\": " (str (nth 2 r)) "}")))
+             ", \"ttft\": " (jlist tt (lambda (r) (cat "{\"name\": " (jstr (nth 0 r)) ", \"prompt_tokens\": " (str (nth 1 r))
+                                                        ", \"ttft_ms\": " (str (nth 2 r)) "}")))
+             ", \"decode\": " (jlist dec (lambda (r) (cat "{\"B\": " (str (nth 0 r)) ", \"S\": " (str ctx) ", \"tok_s\": " (str (nth 1 r))
+                                                           ", \"ms_per_step\": " (str (nth 2 r)) ", \"driver_gib\": " (str (gib (nth 3 r))) "}")))
+             "}\n"))
+      nil)
+    (om/omni-model-free! sess md)
+    (rt/rt-stop sess)
+    (print "BENCH_QWEN3_OMNI_DONE")
+    0))
+(def map-4th (xs) (if (null xs) nil (cons (nth 3 (car xs)) (map-4th (cdr xs)))))
+
+(def xa-cli-main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (main))

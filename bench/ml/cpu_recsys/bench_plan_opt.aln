@@ -1,0 +1,546 @@
+;;; bench/ml/cpu_recsys/bench_plan_opt.aln -- Interleaved CPU RecSys PLAN_RUN benchmark (CR1-W3)
+;;;
+;;; Compiles identically against wt-w3/lib (new) and wt-base/lib (origin/main baseline).
+;;; Modes (via ALIEN_BENCH_MODE):
+;;;   worker : persistent stdin/stdout worker executing ml-compile-fast PLAN_RUN
+;;;   driver : interleaved A/B orchestrator across W3, origin/main baseline, and PyTorch 2.5.1
+
+(import str :as s)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+
+;; ---------------------------------------------------------------------------
+;; Pure helpers (deterministic data generation, PLAN_INFO parsing, stats)
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) result or raises a descriptive error.
+(def- assert-ok ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok)
+    (cdr res)
+    (error (cat "BENCH FAIL [" label "]: " (str (cdr res))))))
+
+;; Generates a deterministic pseudo-random f32 list of length n in [-scale, scale].
+(def- gen-f32-loop ((n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (u (f64- (f64* 2.0 (f64/ (f64 (fxmod ns 10007)) 10007.0)) 1.0)))
+      (gen-f32-loop (fx- n 1) ns scale (cons (f64* u scale) acc)))))
+
+;; Generates a deterministic pseudo-random f32 list of length n.
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-f32-loop n seed scale nil))
+
+;; Generates deterministic binary 0.0/1.0 labels of length n.
+(def- gen-labels-loop ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (if (fx= (fxand ns 1) 0) 0.0 1.0)))
+      (gen-labels-loop (fx- n 1) ns (cons v acc)))))
+
+;; Generates deterministic integer indices in [0, vocab) of length n.
+(def- gen-ids-loop ((n i64) (vocab i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (id (fxmod ns vocab)))
+      (gen-ids-loop (fx- n 1) vocab ns (cons id acc)))))
+
+;; Generates uniform CSR offsets [0, bag-len, 2*bag-len, ..., B*bag-len].
+(def- gen-offsets-loop ((i i64) (b i64) (bag-len i64) (acc (list i64))) -> (list i64)
+  (if (fx> i b)
+    (reverse acc)
+    (gen-offsets-loop (fx+ i 1) b bag-len (cons (fx* i bag-len) acc))))
+
+;; Parses integer value for key=N in a space-delimited PLAN_INFO string, or -1 if absent.
+(def- parse-info-field-loop ((toks (list str)) (pfx str)) -> i64
+  (if (null toks)
+    -1
+    (let ((tok (car toks)))
+      (if (s/starts-with tok pfx)
+        (let ((v (s/parse-int-strict (sub tok (len pfx) (len tok)))))
+          (if (null v) -1 v))
+        (parse-info-field-loop (cdr toks) pfx)))))
+
+;; Returns the integer value of key in a PLAN_INFO payload, or -1 if missing.
+(def- info-int ((info str) (key str)) -> i64
+  (parse-info-field-loop (s/split-ws info) (cat key "=")))
+
+;; Computes absolute f64 difference.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Parses an integer token strictly or raises an error.
+(def- req-int ((label str) (tok str)) -> i64
+  (let ((v (s/parse-int-strict tok)))
+    (if (null v) (error (cat "BENCH FAIL [" label "]: bad int: " tok)) v)))
+
+;; Reads a required environment variable or raises an error.
+(def- req-env ((name str)) -> str (!exec)
+  (let ((v (sh/getenv name)))
+    (if (null v) (error (cat "BENCH FAIL: missing env " name)) v)))
+
+;; Parses an f64 token from string (minimal decimal/negative parser via parse-lisp).
+(def- parse-f64-tok ((tok str)) -> f64
+  (let ((v (car (parse-lisp tok))))
+    (f64 v)))
+
+;; Frees a list of runtime tensors on sess.
+(def- free-tensors! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((_ (assert-ok "free-t" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))))
+      (free-tensors! sess (cdr ts)))))
+
+;; Uploads a list of pure tensors to the daemon in order.
+(def- upload-list-loop! ((sess rt/RtSession) (ts (list ten/Tensor)) (acc (list ten/Tensor)))
+  -> (list ten/Tensor) (!io !fs !net !try)
+  (if (null ts)
+    (reverse acc)
+    (let ((rt-t (assert-ok "upload" (xrt/ml-upload-tensor! sess (car ts)))))
+      (upload-list-loop! sess (cdr ts) (cons rt-t acc)))))
+
+;; Builds (list name dtype shape) specs from a list of tensors.
+(def- specs-from-tensors-loop ((ts (list ten/Tensor)) (idx i64) (acc (list any))) -> (list any)
+  (if (null ts)
+    (reverse acc)
+    (let ((t0 (car ts)))
+      (specs-from-tensors-loop (cdr ts) (fx+ idx 1)
+                               (cons (list (cat "in_" (str idx)) (ten/tensor-dtype t0) (ten/tensor-shape t0)) acc)))))
+
+;; Sorts a list of parameter keys deterministically.
+(def- sorted-param-keys ((pm (map str ten/Tensor))) -> (list str)
+  (s/sort-strings (map-keys pm)))
+
+;; Extracts tensor values from pm in key order.
+(def- values-by-keys-loop ((pm (map str ten/Tensor)) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (null ks)
+    (reverse acc)
+    (values-by-keys-loop pm (cdr ks) (cons (get pm (car ks)) acc))))
+
+;; Rebuilds a map from ordered keys and corresponding list of tensors.
+(def- zip-param-map-loop ((ks (list str)) (ts (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks)
+    acc
+    (zip-param-map-loop (cdr ks) (cdr ts) (put acc (car ks) (car ts)))))
+
+;; Builds SGD parameter update outputs (w - lr * g) in key order.
+(def- sgd-update-loop ((ks (list str)) (pm (map str ten/Tensor)) (gm (map str ten/Tensor))
+                       (lr ten/Tensor) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (null ks)
+    (reverse acc)
+    (let* ((k (car ks))
+           (w (get pm k))
+           (g (get gm k))
+           (nw (ops/t-sub w (ops/t-mul lr g))))
+      (sgd-update-loop (cdr ks) pm gm lr (cons nw acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Model Workload Builders (DLRM, MMoE, DCNv2 -- open-source RecSys models)
+;; ---------------------------------------------------------------------------
+
+;; Builds a CSR bag map for 4 DLRM tables of vocab 1024 and bag length 4.
+(def- build-dlrm-bags-pure ((b i64)) -> (map str rec/CsrBag)
+  (let* ((offs (gen-offsets-loop 0 b 4 nil))
+         (b0 (rec/csr-bag-from-offsets offs (gen-ids-loop (fx* b 4) 1024 101 nil) nil))
+         (b1 (rec/csr-bag-from-offsets offs (gen-ids-loop (fx* b 4) 1024 202 nil) nil))
+         (b2 (rec/csr-bag-from-offsets offs (gen-ids-loop (fx* b 4) 1024 303 nil) nil))
+         (b3 (rec/csr-bag-from-offsets offs (gen-ids-loop (fx* b 4) 1024 404 nil) nil)))
+    (put (put (put (put (map) "t0" b0) "t1" b1) "t2" b2) "t3" b3)))
+
+;; Reconstructs CsrBag map from plan input tensors (pairs of values, offsets per table).
+(def- dlrm-bags-from-ins ((b i64) (ins (list ten/Tensor)) (start i64)) -> (map str rec/CsrBag)
+  (let* ((c0 (rec/make-csrbag b (at ins start) (at ins (fx+ start 1)) nil))
+         (c1 (rec/make-csrbag b (at ins (fx+ start 2)) (at ins (fx+ start 3)) nil))
+         (c2 (rec/make-csrbag b (at ins (fx+ start 4)) (at ins (fx+ start 5)) nil))
+         (c3 (rec/make-csrbag b (at ins (fx+ start 6)) (at ins (fx+ start 7)) nil)))
+    (put (put (put (put (map) "t0" c0) "t1" c1) "t2" c2) "t3" c3)))
+
+;; Compiles and prepares one (model, mode, B) workload returning (list cg rt-inputs).
+(def- prepare-workload! ((sess rt/RtSession) (model str) (mode str) (b i64))
+  -> (list any) (!io !fs !net !try)
+  (cond
+    ((equal model "dlrm")
+     (let* ((cfg (rec/make-dlrmcfg 13 64 '("t0" "t1" "t2" "t3") '(1024 1024 1024 1024)
+                                   '(128 64) '(256 128 1) 'sum))
+            (params (rec/init-dlrm cfg (cons 17 31)))
+            (flat-p (rec/flatten-param-tree params))
+            (pkeys (sorted-param-keys flat-p))
+            (pvals (values-by-keys-loop flat-p pkeys nil))
+            (np (length pkeys))
+            (dx-p (ten/tensor-from-f32-list (list b 13) (gen-f32 (fx* b 13) 11 0.5)))
+            (bags-p (build-dlrm-bags-pure b))
+            (bag-ts (list (rec/csrbag-values (get bags-p "t0")) (rec/csrbag-offsets (get bags-p "t0"))
+                          (rec/csrbag-values (get bags-p "t1")) (rec/csrbag-offsets (get bags-p "t1"))
+                          (rec/csrbag-values (get bags-p "t2")) (rec/csrbag-offsets (get bags-p "t2"))
+                          (rec/csrbag-values (get bags-p "t3")) (rec/csrbag-offsets (get bags-p "t3"))))
+            (triu-p (rec/dlrm-triu-indices 4)))
+       (if (equal mode "infer")
+         (let* ((pure-ins (cons dx-p (append bag-ts pvals)))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let* ((dx (car ins))
+                             (bmap (dlrm-bags-from-ins b ins 1))
+                             (pm (rec/unflatten-param-tree (zip-param-map-loop pkeys (list-drop ins 9) (map)))))
+                        (list (rec/dlrm-forward-csr cfg pm dx bmap triu-p)))))
+                (cg (assert-ok "dlrm-inf-cg" (frt/ml-compile-fast sess "dlrm_inf" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins))
+         (let* ((lbl-p (ten/tensor-from-f32-list (list b 1) (gen-labels-loop b 55 nil)))
+                (pure-ins (cons dx-p (cons lbl-p (append bag-ts pvals))))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let* ((dx (at ins 0))
+                             (lbl (at ins 1))
+                             (bmap (dlrm-bags-from-ins b ins 2))
+                             (fmap (zip-param-map-loop pkeys (list-drop ins 10) (map)))
+                             (vg (ag/value-and-grad
+                                   (lambda (fp)
+                                     (rec/dlrm-loss-csr cfg (rec/unflatten-param-tree fp) dx bmap lbl nil triu-p))
+                                   fmap))
+                             (lr (ten/tensor-full '() 'f32 0.01)))
+                        (cons (car vg) (sgd-update-loop pkeys fmap (cdr vg) lr nil)))))
+                (cg (assert-ok "dlrm-trn-cg" (frt/ml-compile-fast sess "dlrm_trn" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins)))))
+    ((equal model "mmoe")
+     (let* ((cfg (rm/make-mmoecfg 128 4 '(128 64) 2 '(64) 1))
+            (pm0 (rm/init-mmoe cfg (cons 23 41)))
+            (pkeys (sorted-param-keys pm0))
+            (pvals (values-by-keys-loop pm0 pkeys nil))
+            (x-p (ten/tensor-from-f32-list (list b 128) (gen-f32 (fx* b 128) 21 0.5))))
+       (if (equal mode "infer")
+         (let* ((pure-ins (cons x-p pvals))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let ((pm (zip-param-map-loop pkeys (cdr ins) (map))))
+                        (rm/mmoe-forward cfg pm (car ins)))))
+                (cg (assert-ok "mmoe-inf-cg" (frt/ml-compile-fast sess "mmoe_inf" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins))
+         (let* ((t0-p (ten/tensor-from-f32-list (list b 1) (gen-labels-loop b 61 nil)))
+                (t1-p (ten/tensor-from-f32-list (list b 1) (gen-labels-loop b 62 nil)))
+                (pure-ins (cons x-p (cons t0-p (cons t1-p pvals))))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let* ((xi (at ins 0))
+                             (t0 (at ins 1))
+                             (t1 (at ins 2))
+                             (pm (zip-param-map-loop pkeys (list-drop ins 3) (map)))
+                             (vg (ag/value-and-grad
+                                   (lambda (p) (rm/mmoe-loss cfg p xi (list t0 t1) '(0.5 0.5)))
+                                   pm))
+                             (lr (ten/tensor-full '() 'f32 0.01)))
+                        (cons (car vg) (sgd-update-loop pkeys pm (cdr vg) lr nil)))))
+                (cg (assert-ok "mmoe-trn-cg" (frt/ml-compile-fast sess "mmoe_trn" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins)))))
+    ((equal model "dcnv2")
+     (let* ((cfg (rm/make-dcnv2cfg 128 3 '(256 128) 'parallel 1))
+            (pm0 (rm/init-dcnv2 cfg (cons 53 71)))
+            (pkeys (sorted-param-keys pm0))
+            (pvals (values-by-keys-loop pm0 pkeys nil))
+            (x-p (ten/tensor-from-f32-list (list b 128) (gen-f32 (fx* b 128) 31 0.5))))
+       (if (equal mode "infer")
+         (let* ((pure-ins (cons x-p pvals))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let ((pm (zip-param-map-loop pkeys (cdr ins) (map))))
+                        (list (rm/dcnv2-forward cfg pm (car ins))))))
+                (cg (assert-ok "dcnv2-inf-cg" (frt/ml-compile-fast sess "dcnv2_inf" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins))
+         (let* ((lbl-p (ten/tensor-from-f32-list (list b 1) (gen-labels-loop b 73 nil)))
+                (pure-ins (cons x-p (cons lbl-p pvals)))
+                (specs (specs-from-tensors-loop pure-ins 0 nil))
+                (fn (lambda (ins)
+                      (let* ((xi (at ins 0))
+                             (lbl (at ins 1))
+                             (pm (zip-param-map-loop pkeys (list-drop ins 2) (map)))
+                             (vg (ag/value-and-grad
+                                   (lambda (p) (rm/dcnv2-loss cfg p xi lbl))
+                                   pm))
+                             (lr (ten/tensor-full '() 'f32 0.01)))
+                        (cons (car vg) (sgd-update-loop pkeys pm (cdr vg) lr nil)))))
+                (cg (assert-ok "dcnv2-trn-cg" (frt/ml-compile-fast sess "dcnv2_trn" 1 fn specs nil)))
+                (rt-ins (upload-list-loop! sess pure-ins nil)))
+           (list cg rt-ins)))))
+    (t (error (cat "unknown model: " model)))))
+
+;; Drops first k elements of a generic list.
+(def- list-drop ((xs (list any)) (k i64)) -> (list any)
+  (if (or (fx<= k 0) (null xs)) xs (list-drop (cdr xs) (fx- k 1))))
+
+;; Runs k consecutive compiled plan steps, freeing output handles each step.
+(def- run-k-steps! ((sess rt/RtSession) (cg frt/CompiledGraph) (rt-ins (list ten/Tensor)) (k i64))
+  -> bool (!io !fs !net !try)
+  (if (fx<= k 0)
+    t
+    (let* ((outs (assert-ok "step" (frt/ml-exec-compiled! sess cg rt-ins nil)))
+           (_ (free-tensors! sess outs)))
+      (run-k-steps! sess cg rt-ins (fx- k 1)))))
+
+;; Emits a list of numeric values as space-separated "V ..." lines in chunks of up to chunk-sz.
+(def- emit-val-chunks-loop! ((xs (list any)) (acc (list str)) (n i64) (chunk-sz i64)) -> bool !io
+  (cond
+    ((null xs)
+     (if (fx> n 0)
+       (progn (print (cat "V " (string-join (reverse acc) " "))) t)
+       t))
+    ((fx>= n chunk-sz)
+     (progn
+       (print (cat "V " (string-join (reverse acc) " ")))
+       (emit-val-chunks-loop! xs nil 0 chunk-sz)))
+    (t
+     (emit-val-chunks-loop! (cdr xs) (cons (str (f64 (car xs))) acc) (fx+ n 1) chunk-sz))))
+
+;; Downloads and streams every output tensor in outs as chunked "V ..." lines.
+(def- emit-all-outs-loop! ((sess rt/RtSession) (outs (list ten/Tensor))) -> bool (!io !fs !net !try)
+  (if (null outs)
+    t
+    (let* ((vals (assert-ok "prep-dl" (xrt/ml-to-host-list! sess (car outs))))
+           (_ (emit-val-chunks-loop! vals nil 0 512)))
+      (emit-all-outs-loop! sess (cdr outs)))))
+
+;; Computes elementwise max-abs difference between two numeric token lists, returning (best . count).
+(def- max-abs-toks-loop ((as (list str)) (bs (list str)) (best f64) (cnt i64)) -> (pair f64 i64)
+  (cond
+    ((and (null as) (null bs)) (cons best cnt))
+    ((or (null as) (null bs)) (error "PARITY MISMATCH: output length mismatch"))
+    (t
+     (let* ((d (abs-f64 (f64- (parse-f64-tok (car as)) (parse-f64-tok (car bs)))))
+            (nb (if (f64> d best) d best)))
+       (max-abs-toks-loop (cdr as) (cdr bs) nb (fx+ cnt 1))))))
+
+;; Reads lockstep "V ..." chunks from both workers until "V_END", returning (max_abs . total_elems).
+(def- stream-parity-loop! ((ph-w3 i64) (ph-base i64) (best f64) (cnt i64)) -> (pair f64 i64) (!exec !try)
+  (let* ((l1 (proc-read-line ph-w3))
+         (l2 (proc-read-line ph-base)))
+    (if (or (null l1) (null l2))
+      (error "PARITY MISMATCH: unexpected EOF while streaming outputs")
+      (let ((s1 (s/trim l1))
+            (s2 (s/trim l2)))
+        (cond
+          ((and (equal s1 "V_END") (equal s2 "V_END")) (cons best cnt))
+          ((or (equal s1 "V_END") (equal s2 "V_END"))
+           (error "PARITY MISMATCH: output chunk count mismatch"))
+          (t
+           (let* ((t1 (cdr (s/split-ws s1)))
+                  (t2 (cdr (s/split-ws s2)))
+                  (r (max-abs-toks-loop t1 t2 best cnt)))
+             (stream-parity-loop! ph-w3 ph-base (car r) (cdr r)))))))))
+
+;; Persistent worker loop reading PREP / STEP / CLEANUP / QUIT commands from stdin.
+(def- worker-loop! ((sess rt/RtSession) (cur any)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((raw (read-line)))
+    (if (null raw)
+      0
+      (let* ((line (s/trim raw))
+             (toks (if (fx= (len line) 0) nil (s/split-ws line))))
+        (if (null toks)
+          (worker-loop! sess cur)
+          (let ((cmd (car toks)))
+            (cond
+              ((equal cmd "QUIT") 0)
+              ((equal cmd "CLEANUP")
+               (let ((_ (if (not (null cur))
+                          (progn
+                            (free-tensors! sess (cadr cur))
+                            (assert-ok "free-cg" (frt/ml-free-compiled! sess (car cur))))
+                          nil)))
+                 (print "CLEANED")
+                 (worker-loop! sess nil)))
+              ((equal cmd "PREP")
+               (let* ((model (at toks 1))
+                      (mode (at toks 2))
+                      (b (req-int "prep-b" (at toks 3)))
+                      (wl (prepare-workload! sess model mode b))
+                      (cg (car wl))
+                      (rt-ins (cadr wl))
+                      ;; 3 warmup runs (run 1 builds static arena on W3; runs 2-3 warm caches)
+                      (_ (run-k-steps! sess cg rt-ins 2))
+                      (outs3 (assert-ok "prep-out" (frt/ml-exec-compiled! sess cg rt-ins nil)))
+                      (info (assert-ok "prep-info" (frt/ml-plan-info sess cg)))
+                      (ops (info-int info "ops"))
+                      (allocs-raw (info-int info "arena_last_host_allocs"))
+                      (allocs-s (if (fx>= allocs-raw 0) (str allocs-raw) (cat "~" (str ops))))
+                      (abytes-raw (info-int info "arena_bytes"))
+                      (abytes (if (fx>= abytes-raw 0) abytes-raw 0)))
+                 (print (cat "PREPPED " (str ops) " " allocs-s " " (str abytes) " " (str (length outs3))))
+                 (emit-all-outs-loop! sess outs3)
+                 (free-tensors! sess outs3)
+                 (print "V_END")
+                 (worker-loop! sess wl)))
+              ((equal cmd "STEP")
+               (let* ((iters (req-int "step-iters" (at toks 1)))
+                      (cg (car cur))
+                      (rt-ins (cadr cur))
+                      (t0 (sys-time-ns))
+                      (_ (run-k-steps! sess cg rt-ins iters))
+                      (t1 (sys-time-ns))
+                      (ns-per (fx/ (fx- t1 t0) iters)))
+                 (print (cat "TIME " (str ns-per)))
+                 (worker-loop! sess cur)))
+              (t
+               (print (cat "ERR unknown_cmd " cmd))
+               (worker-loop! sess cur)))))))))
+
+;; Runs worker mode: starts daemon from ALIEN_BENCH_DAEMON and serves stdin commands.
+(def- run-worker! () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (req-env "ALIEN_BENCH_DAEMON"))
+         (sess (assert-ok "worker-rt-start" (rt/rt-start bin "cpu"))))
+    (print "READY")
+    (let ((rc (worker-loop! sess nil))
+          (_ (rt/rt-stop sess)))
+      rc)))
+
+;; ---------------------------------------------------------------------------
+;; Interleaved A/B Driver (W3 vs origin/main Base vs PyTorch 2.5.1)
+;; ---------------------------------------------------------------------------
+
+;; Sends one line to a child worker process and reads its reply line.
+(def- worker-rpc! ((ph i64) (cmd str)) -> str (!exec !try)
+  (let* ((_ (proc-write ph (cat cmd "\n")))
+         (rl (proc-read-line ph)))
+    (if (null rl) (error (cat "worker EOF on cmd: " cmd)) (s/trim rl))))
+
+;; Runs 9 interleaved rounds of W3, Base, and PyTorch workers, alternating W3/Base order.
+(def- interleaved-rounds-loop! ((r i64) (n-rounds i64) (iters i64)
+                                (ph-w3 i64) (ph-base i64) (ph-pt i64)
+                                (w3-acc (list i64)) (base-acc (list i64))
+                                (pte-acc (list i64)) (ptc-acc (list i64)))
+  -> (list (list i64)) (!exec !try)
+  (if (fx>= r n-rounds)
+    (list w3-acc base-acc pte-acc ptc-acc)
+    (let* ((cmd (cat "STEP " (str iters)))
+           (even-p (fx= (fxmod r 2) 0))
+           (r-pair (if even-p
+                     (let* ((tw (worker-rpc! ph-w3 cmd))
+                            (tb (worker-rpc! ph-base cmd)))
+                       (cons tw tb))
+                     (let* ((tb (worker-rpc! ph-base cmd))
+                            (tw (worker-rpc! ph-w3 cmd)))
+                       (cons tw tb))))
+           (tp (worker-rpc! ph-pt cmd))
+           (w3-ns (req-int "w3-ns" (at (s/split-ws (car r-pair)) 1)))
+           (bs-ns (req-int "bs-ns" (at (s/split-ws (cdr r-pair)) 1)))
+           (pt-toks (s/split-ws tp))
+           (pe-ns (req-int "pe-ns" (at pt-toks 1)))
+           (pc-ns (req-int "pc-ns" (at pt-toks 2))))
+      (interleaved-rounds-loop! (fx+ r 1) n-rounds iters ph-w3 ph-base ph-pt
+                                (cons w3-ns w3-acc) (cons bs-ns base-acc)
+                                (cons pe-ns pte-acc) (cons pc-ns ptc-acc)))))
+
+;; Formats nanoseconds as milliseconds with 2 decimal places.
+(def- fmt-ms ((ns f64)) -> str
+  (if (f64< ns 0.0)
+    "N/A"
+    (s/fmt-f64-2 (f64/ ns 1000000.0))))
+
+;; Benchmarks one (model, mode, B) case across all workers and prints a Markdown table row.
+(def- bench-one-case! ((ph-w3 i64) (ph-base i64) (ph-pt i64)
+                       (model str) (mode str) (b i64)) -> bool (!io !exec !try)
+  (let* ((iters (cond ((fx<= b 20) 15) ((fx<= b 256) 5) (t 2)))
+         (pcmd (cat "PREP " model " " mode " " (str b)))
+         (_ (proc-write ph-w3 (cat pcmd "\n")))
+         (_ (proc-write ph-base (cat pcmd "\n")))
+         (pw3-line (proc-read-line ph-w3))
+         (pbase-line (proc-read-line ph-base))
+         (pw3 (s/split-ws (if (null pw3-line) (error "worker w3 EOF on PREP") (s/trim pw3-line))))
+         (pbase (s/split-ws (if (null pbase-line) (error "worker base EOF on PREP") (s/trim pbase-line))))
+         (_ (if (not (equal (at pw3 4) (at pbase 4)))
+              (error (cat "PARITY MISMATCH: output tensor count " (at pw3 4) " vs " (at pbase 4)))
+              t))
+         (par (stream-parity-loop! ph-w3 ph-base 0.0 0))
+         (diff (car par))
+         (n-elems (cdr par))
+         (_ (if (or (fx<= n-elems 0) (f64> diff 1e-4))
+              (error (cat "PARITY MISMATCH " model "/" mode "/B=" (str b) ": max_abs=" (str diff) " elems=" (str n-elems)))
+              t))
+         (ppt (s/split-ws (worker-rpc! ph-pt pcmd)))
+         (ops-w3 (at pw3 1))
+         (alloc-w3 (at pw3 2))
+         (ops-base (at pbase 1))
+         (alloc-base (at pbase 2))
+         (res (interleaved-rounds-loop! 0 9 iters ph-w3 ph-base ph-pt nil nil nil nil))
+         (w3-s (s/sort-ints (at res 0)))
+         (bs-s (s/sort-ints (at res 1)))
+         (pe-s (s/sort-ints (at res 2)))
+         (pc-s (s/sort-ints (at res 3)))
+         (w3-p10 (f64 (at w3-s 1))) (w3-med (f64 (at w3-s 4))) (w3-p90 (f64 (at w3-s 7)))
+         (bs-p10 (f64 (at bs-s 1))) (bs-med (f64 (at bs-s 4))) (bs-p90 (f64 (at bs-s 7)))
+         (pe-med (f64 (at pe-s 4)))
+         (pc-med (f64 (at pc-s 4)))
+         (speedup (f64/ bs-med w3-med))
+         (_ (worker-rpc! ph-w3 "CLEANUP"))
+         (_ (worker-rpc! ph-base "CLEANUP"))
+         (_ (worker-rpc! ph-pt "CLEANUP")))
+    (print (cat "| " model " | " mode " | " (str b)
+                " | " (fmt-ms bs-med) " (" (fmt-ms bs-p10) "/" (fmt-ms bs-p90) ")"
+                " | " (fmt-ms w3-med) " (" (fmt-ms w3-p10) "/" (fmt-ms w3-p90) ")"
+                " | " (s/fmt-f64-2 speedup) "x"
+                " | " (fmt-ms pe-med)
+                " | " (fmt-ms pc-med)
+                " | " ops-base " -> " ops-w3
+                " | " alloc-base " -> " alloc-w3
+                " | " (if (f64< diff 1e-5) "OK" (s/fmt-f64-2 diff)) " |"))
+    t))
+
+;; Iterates over batch sizes for a given (model, mode).
+(def- bench-batches-loop! ((ph-w3 i64) (ph-base i64) (ph-pt i64)
+                           (model str) (mode str) (bs (list i64))) -> bool (!io !exec !try)
+  (if (null bs)
+    t
+    (let ((_ (bench-one-case! ph-w3 ph-base ph-pt model mode (car bs))))
+      (bench-batches-loop! ph-w3 ph-base ph-pt model mode (cdr bs)))))
+
+;; Runs driver mode: spawns W3, Base, and PyTorch workers and runs interleaved benchmarks.
+(def- run-driver! () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((w3-bin (req-env "ALIEN_BENCH_W3_BIN"))
+         (w3-rt (req-env "ALIEN_BENCH_W3_RT"))
+         (base-bin (req-env "ALIEN_BENCH_BASE_BIN"))
+         (base-rt (req-env "ALIEN_BENCH_BASE_RT"))
+         (pt-py (req-env "ALIEN_BENCH_PT_PY"))
+         (pt-script (req-env "ALIEN_BENCH_PT_SCRIPT"))
+         (nthreads (let ((e (sh/getenv "ALIEN_ML_THREADS"))) (if (null e) "4" e)))
+         (ph-w3 (proc-spawn (list "/usr/bin/env" (cat "ALIEN_ML_THREADS=" nthreads)
+                                  "ALIEN_BENCH_MODE=worker" (cat "ALIEN_BENCH_DAEMON=" w3-rt) w3-bin "--call" "main")))
+         (ph-base (proc-spawn (list "/usr/bin/env" (cat "ALIEN_ML_THREADS=" nthreads)
+                                    "ALIEN_BENCH_MODE=worker" (cat "ALIEN_BENCH_DAEMON=" base-rt) base-bin "--call" "main")))
+         (ph-pt (proc-spawn (list "/usr/bin/env" (cat "ALIEN_ML_THREADS=" nthreads)
+                                  pt-py pt-script)))
+         (_r1 (proc-read-line ph-w3))
+         (_r2 (proc-read-line ph-base))
+         (_r3 (proc-read-line ph-pt))
+         (batches '(1 20 256 2048)))
+    (print (cat "# CPU RecSys PLAN_RUN Interleaved A/B Benchmark (threads=" nthreads ", 9 interleaved rounds after warmup)"))
+    (print "| Model | Mode | B | Base ms (p10/p90) | W3 ms (p10/p90) | Speedup | PT Eager ms | PT Compile ms | Ops (Base->W3) | Allocs/step (~ops Base->W3) | MaxAbs Parity |")
+    (print "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    (bench-batches-loop! ph-w3 ph-base ph-pt "dlrm" "infer" batches)
+    (bench-batches-loop! ph-w3 ph-base ph-pt "dlrm" "train" batches)
+    (bench-batches-loop! ph-w3 ph-base ph-pt "mmoe" "infer" batches)
+    (bench-batches-loop! ph-w3 ph-base ph-pt "mmoe" "train" batches)
+    (bench-batches-loop! ph-w3 ph-base ph-pt "dcnv2" "infer" batches)
+    (bench-batches-loop! ph-w3 ph-base ph-pt "dcnv2" "train" batches)
+    (let* ((_ (proc-write ph-w3 "QUIT\n"))
+           (_ (proc-write ph-base "QUIT\n"))
+           (_ (proc-write ph-pt "QUIT\n"))
+           (_ (proc-wait ph-w3))
+           (_ (proc-wait ph-base))
+           (_ (proc-wait ph-pt)))
+      0)))
+
+;; Entrypoint dispatching worker vs interleaved driver mode.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((mode (sh/getenv "ALIEN_BENCH_MODE")))
+    (if (and (not (null mode)) (equal mode "worker"))
+      (run-worker!)
+      (run-driver!))))

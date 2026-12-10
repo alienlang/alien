@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: a par-let branch cannot return a borrowed plain-base newtype.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(def- par ((n &Names)) -> i64 (par-let ((a n) (b 1)) b))
+(def main () (par (make-names (vec "a"))))

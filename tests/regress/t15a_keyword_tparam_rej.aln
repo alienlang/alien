@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: a keyword is never a type parameter.
+(def (f a :foo) ((x a)) -> a x)
+(def main () -> i64 (f 1))

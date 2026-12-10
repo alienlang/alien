@@ -1,0 +1,70 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 1: effect-parameterized structs, ADTs and type aliases, with callbacks extracted out
+;; of every container shape and called without !dyn.
+
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+(type (Handler !e) (fn (i64) i64 !e))
+
+;; A callback read back out of a struct field keeps the struct's effect parameter.
+(def (dispatch !e) ((r (Router !e)) (req map)) -> map !e
+  (funcall (car (Router-routes r)) req))
+
+;; `match` on an effect-parameterized ADT yields a callable callback.
+(def (run-box !e) ((b (Box !e)) (x i64)) -> i64 !e
+  (match b
+    ((HBox h) (funcall h x))
+    ((NoBox n) n)))
+
+;; An accessor extraction through `let*` is just as callable.
+(def (run-box-let !e) ((b (Box !e)) (x i64)) -> i64 !e
+  (if (HBox-p b) (let* ((h (HBox-h b))) (funcall h x)) 0))
+
+;; Every container shape carries the effect parameter through.
+(def (run-list !e) ((fs (list (Handler !e))) (x i64)) -> i64 !e (funcall (car fs) x))
+
+(def (run-vec !e) ((fs (vec (Handler !e))) (x i64)) -> i64 !e (funcall (vec-ref fs 0) x))
+
+(def (run-map !e) ((fs (map str (Handler !e))) (x i64)) -> i64 !e
+  (let ((h (get-or fs "k" nil))) (if (null h) -1 (funcall h x))))
+
+(def (run-tuple !e) ((fs (tuple i64 (Handler !e))) (x i64)) -> i64 !e (funcall (at fs 1) x))
+
+(def (run-opt !e) ((f (? (Handler !e))) (x i64)) -> i64 !e (if (null f) -1 (funcall f x)))
+
+(def (run-let !e) ((fs (list (Handler !e))) (x i64)) -> i64 !e
+  (let ((h (car fs))) (funcall h x)))
+
+;; Concrete capabilities, !pure and another effect variable are all valid type arguments.
+(def use-pure ((r (Router !pure)) (q map)) -> map (funcall (car (Router-routes r)) q))
+
+(def (use-evar !e2) ((r (Router !e2)) (q map)) -> map !e2 (dispatch r q))
+
+(def io-router ((r (Router !io)) (q map)) -> map !io (dispatch r q))
+
+;; Effect parameters erase: the runtime struct and ADT guards are unchanged.
+(def echo ((m map)) -> map m)
+
+(def inc ((n i64)) -> i64 (+ n 1))
+
+(def main () -> (list i64)
+  (let* ((r (make-Router (list echo)))
+         (b (HBox inc))
+         (nb (NoBox 17)))
+    (list (len (dispatch r (put (make-map) "a" 1)))
+          (len (use-pure r (make-map)))
+          (len (use-evar r (make-map)))
+          (run-box b 1)
+          (run-box nb 0)
+          (run-box-let b 2)
+          (run-list (list inc) 3)
+          (run-vec (vec inc) 4)
+          (run-map (put (make-map) "k" inc) 5)
+          (run-tuple (vec 0 inc) 6)
+          (run-opt nil 7)
+          (run-opt inc 7)
+          (run-let (list inc) 8)
+          (if (Router-p r) 1 0)
+          (if (HBox-p b) 1 0))))

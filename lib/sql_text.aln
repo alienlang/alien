@@ -1,0 +1,134 @@
+;;; lib/sql_text.aln -- UTF-8 character, trim, split and LIKE matching helpers on raw strings for sql
+;;; Macro-free internal helper sub-module imported by lib/sql.aln (not a public API).
+
+(module sql_text
+  (export split-on char-count skip-chars ascii-case substr-adjust char-list trim-left trim-right count-occ
+          like-match char-count-all)
+
+  ;; Pieces of s between occurrences of sep.
+  (def split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((j (string-find s sep i)))
+      (if (fx< j 0)
+        (reverse (cons (sub s i (len s)) acc))
+        (split-on s sep (fx+ j (len sep)) (cons (sub s i j) acc)))))
+
+  ;; Byte length of the UTF-8 character starting at i (SQLite's SQLITE_SKIP_UTF8 rule).
+  (def- char-len ((s str) (i i64) (n i64)) -> i64
+    (if (fx< (byte s i) 192) 1 (fx- (skip-cont s (fx+ i 1) n) i)))
+
+  ;; Offset after the continuation bytes starting at i.
+  (def- skip-cont ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (fxand (byte s i) 192) 128)) (skip-cont s (fx+ i 1) n) i))
+
+  ;; Number of characters in s[i .. n), stopping at a NUL byte.
+  (def char-count ((s str) (i i64) (n i64) (k i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 0)) k (char-count s (fx+ i (char-len s i n)) n (fx+ k 1))))
+
+  ;; Byte offset after skipping k characters from i (stopping at the end or a NUL byte).
+  (def skip-chars ((s str) (i i64) (n i64) (k i64)) -> i64
+    (if (or (fx<= k 0) (fx>= i n) (fx= (byte s i) 0)) i (skip-chars s (fx+ i (char-len s i n)) n (fx- k 1))))
+
+  ;; ASCII case mapping of every byte from i: lower when down, else upper.
+  (def ascii-case ((s str) (down bool)) -> str
+    (if down (string-downcase s) (string-join (upper-loop s 0 (len s) nil) "")))
+
+  ;; Uppercased byte strings of s from i.
+  (def- upper-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((c (byte s i)))
+        (upper-loop s (fx+ i 1) n (cons (if (and (fx>= c 97) (fx<= c 122)) (bytes-byte (fx- c 32)) (sub s i (fx+ i 1))) acc)))))
+
+  ;; Start offset and length after SQLite's p1 adjustment (negative counts from the end, 0 shortens by one).
+  (def substr-adjust ((p1 i64) (p2 i64) (slen i64)) -> (values i64 i64)
+    (cond
+      ((fx< p1 0)
+       (let ((q (fx+ p1 slen)))
+         (if (fx< q 0)
+           (let ((r (fx+ p2 q))) (values 0 (if (fx< r 0) 0 r)))
+           (values q p2))))
+      ((fx> p1 0) (values (fx- p1 1) p2))
+      ((fx> p2 0) (values 0 (fx- p2 1)))
+      (t (values 0 p2))))
+
+  ;; Characters of a trim set as byte strings.
+  (def char-list ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((l (char-len s i n)))
+        (char-list s (fx+ i l) n (cons (sub s i (fx+ i l)) acc)))))
+
+  ;; Offset of the first character from i not in the set.
+  (def trim-left ((s str) (i i64) (n i64) (set (list str))) -> i64
+    (if (fx>= i n)
+      i
+      (let ((l (char-len s i n)))
+        (if (member (sub s i (fx+ i l)) set) (trim-left s (fx+ i l) n set) i))))
+
+  ;; End offset after removing set characters from the end (no earlier than lo).
+  (def trim-right ((s str) (lo i64) (e i64) (set (list str))) -> i64
+    (if (fx<= e lo)
+      e
+      (let ((m (trim-right-match s lo e set)))
+        (if (fx< m 0) e (trim-right s lo m set)))))
+
+  ;; Start offset of a set character that ends exactly at e, or -1.
+  (def- trim-right-match ((s str) (lo i64) (e i64) (set (list str))) -> i64
+    (cond
+      ((null set) -1)
+      ((let ((c (car set))) (and (fx<= (fx+ lo (len c)) e) (string-eq-at s (fx- e (len c)) c))) (fx- e (len (car set))))
+      (t (trim-right-match s lo e (cdr set)))))
+
+  ;; Number of non-overlapping occurrences of a non-empty sep in s from i.
+  (def count-occ ((s str) (sep str) (i i64) (k i64)) -> i64
+    (let ((j (string-find s sep i)))
+      (if (fx< j 0) k (count-occ s sep (fx+ j (len sep)) (fx+ k 1)))))
+
+  ;; True when byte c is an ASCII uppercase letter.
+  (def- upper-p ((c i64)) -> bool
+    (and (fx>= c 65) (fx<= c 90)))
+
+  ;; ASCII case-insensitive equality of the characters at s[i] and p[j] (non-ASCII bytes compare exactly).
+  (def- like-char-eq ((s str) (i i64) (li i64) (p str) (j i64) (lj i64)) -> bool
+    (if (and (fx= li 1) (fx= lj 1))
+      (let ((a (byte s i))
+            (b (byte p j)))
+        (fx= (if (upper-p a) (fx+ a 32) a) (if (upper-p b) (fx+ b 32) b)))
+      (and (fx= li lj) (equal (sub s i (fx+ i li)) (sub p j (fx+ j lj))))))
+
+  ;; Resumes LIKE matching after a mismatch: the last % absorbs one more character, or the match fails.
+  (def- like-retry ((s str) (ns i64) (p str) (np i64) (esc str) (sp i64) (ss i64)) -> bool
+    (if (and (fx>= sp 0) (fx< ss ns))
+      (let ((ss2 (fx+ ss (char-len s ss ns))))
+        (like-match s ns p np esc ss2 sp sp ss2))
+      nil))
+
+  ;; LIKE matcher with % / _ wildcards and an optional escape character (backtracking to the last %).
+  (def like-match ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64)) -> bool
+    (cond
+      ((fx>= pj np) (if (fx>= si ns) t (like-retry s ns p np esc sp ss)))
+      ((and (fx> (len esc) 0) (string-eq-at p pj esc))
+       (let ((j2 (fx+ pj (len esc))))
+         (cond
+           ((fx>= j2 np) nil)
+           ((fx>= si ns) (like-retry s ns p np esc sp ss))
+           (t (let ((lj (char-len p j2 np))
+                    (li (char-len s si ns)))
+                (if (like-char-eq s si li p j2 lj)
+                  (like-match s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss)
+                  (like-retry s ns p np esc sp ss)))))))
+      ((fx= (byte p pj) 37) (like-match s ns p np esc si (fx+ pj 1) (fx+ pj 1) si))
+      ((fx= (byte p pj) 95)
+       (if (fx< si ns)
+         (like-match s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss)
+         (like-retry s ns p np esc sp ss)))
+      ((fx>= si ns) (like-retry s ns p np esc sp ss))
+      (t (let ((lj (char-len p pj np))
+               (li (char-len s si ns)))
+           (if (like-char-eq s si li p pj lj)
+             (like-match s ns p np esc (fx+ si li) (fx+ pj lj) sp ss)
+             (like-retry s ns p np esc sp ss))))))
+
+  ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
+  (def char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
+    (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1)))))

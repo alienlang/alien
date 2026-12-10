@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T15 NH8: Pass B infers record field types through `get`, `map-get`, `get-or` and `map-get-or` on record
+;; parameters, record aliases, `let` annotations, nested records, `:opt` fields and constrained generics.
+(type Ep (record (:k i64) (:v :opt str) (:sub (record (:n i64)))))
+(trait (Show a) (show ((x a)) -> str))
+(impl (Show i64) (def show ((x i64)) -> str (number-to-string x)))
+(impl (Show str) (def show ((x str)) -> str x))
+(impl ((a Show)) (Show (? a))
+  (def show ((x (? a))) -> str (if (null x) "none" (show x))))
+
+;; Direct NH8 reproducer: trait call on `(get r ':k)` of a structural record parameter.
+(def show-k ((r (record (:k i64) (:v str)))) -> str
+  (show (get r ':k)))
+
+;; Constrained generic calling a trait method on a field of a parameterized record (in-order call).
+(def (show-gen a :where (Show a)) ((r (record (:k a) (:v str)))) -> str
+  (show (get r ':k)))
+
+;; Exercises `get`, `map-get`, `:opt` nullable `get`, `get-or`, `map-get-or` and nested `get` on a record alias.
+(def show-ep ((r Ep)) -> (list str)
+  (list (show (get r ':k))
+        (show (map-get r ':k))
+        (show (get r ':v))
+        (show (get-or r ':v "def"))
+        (show (map-get-or r ':v "def2"))
+        (show (get (get r ':sub) ':n))))
+
+;; Verifies every record field inference path produces its expected trait output.
+(def main () -> (list str)
+  (let* (((r1 Ep) (map ':k 1 ':sub (map ':n 9)))
+         ((r2 (record (:k i64) (:v str))) (map ':k 42 ':v "hi")))
+    (cons (show-k r2) (cons (show-gen r2) (cons (show (get r2 ':v)) (show-ep r1))))))

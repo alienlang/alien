@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A merge review H12: every genuinely sized or indexable receiver still passes `len`, `vec-len`
+;; and `at`, including a union narrowed to its vector member.
+(def lens ((s str) (v (vec i64)) (xs (list i64)) (m (map str i64))) -> (list i64)
+  (list (len s) (len v) (len xs) (len m) (vec-len v) (at v 0)))
+
+(def narrowed ((x (or (vec i64) i64))) -> i64
+  (if (vecp x) (len x) 0))
+
+(def main () -> (list i64)
+  (cons (narrowed (vec 1 2 3)) (lens "ab" (vec 7 8) (list 1 2 3) (map-put (make-map) "k" 1))))

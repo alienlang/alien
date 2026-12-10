@@ -1,0 +1,278 @@
+;;; examples/ml/train_minigpt.aln -- End-to-end 2-layer MiniGPT training demo in pure Alien
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_minigpt.aln --run main
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_minigpt.aln --out-elf /tmp/train_minigpt
+;;;   /tmp/train_minigpt --call main -- --backend cuda --device 0 --steps 50
+;;; Render Python view:
+;;;   build/alien --render py --lib-dir lib --file examples/ml/train_minigpt.aln
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+;; Asserts that cond-val is truthy, raising an error with name otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED: " name))))
+
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag))))
+
+;; Returns t if backend is one of "cpu", "cuda", or "auto".
+(def valid-backend-p (b)
+  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
+(def parse-int-flag (flag raw min-val)
+  (let ((v (strx/parse-int-strict raw)))
+    (if (and (not (null v)) (fx>= v min-val))
+      v
+      (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
+
+;; Returns the first n elements of xs.
+(def list-take (n xs)
+  (if (or (fx<= n 0) (null xs))
+    nil
+    (cons (car xs) (list-take (fx- n 1) (cdr xs)))))
+
+;; Drops the first n elements of xs and returns the remainder.
+(def list-drop (n xs)
+  (if (or (fx<= n 0) (null xs))
+    xs
+    (list-drop (fx- n 1) (cdr xs))))
+
+;; Collects values from map m in the exact order of key list ks.
+(def map-vals-by-keys (m ks)
+  (if (null ks)
+    nil
+    (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
+
+;; Builds a string-keyed map from parallel key list ks and value list vs.
+(def map-from-keys-vals-loop (ks vs acc)
+  (if (null ks)
+    acc
+    (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Builds a map from key list ks and value list vs.
+(def map-from-keys-vals (ks vs)
+  (map-from-keys-vals-loop ks vs (make-map)))
+
+;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
+(def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((rt-t (assert-ok "ml-upload-tensor!" (xrt/ml-upload-tensor! sess (car ts)))))
+      (cons rt-t (upload-list! sess (cdr ts))))))
+
+;; Uploads a string-keyed map of Tensors to sess preserving keys ks.
+(def upload-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (map-from-keys-vals ks (upload-list! sess (map-vals-by-keys m ks))))
+
+;; Downloads a list of rt-backed Tensors to host f32 Tensors.
+(def download-host-f32-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let* ((t (car ts))
+           (vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess t)))
+           (ht (ten/tensor-from-f32-list (ten/tensor-shape t) vals)))
+      (cons ht (download-host-f32-list! sess (cdr ts))))))
+
+;; Downloads a map of rt-backed f32 Tensors to host Tensors preserving keys ks.
+(def download-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (map-from-keys-vals ks (download-host-f32-list! sess (map-vals-by-keys m ks))))
+
+;; Frees every rt-backed Tensor in list ts on sess.
+(def free-tensor-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (let* ((t (car ts))
+           (_f (if (ten/tensor-is-rt-p t)
+                 (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t)))
+                 t)))
+      (free-tensor-list! sess (cdr ts)))))
+
+;; Queries active_handles from the runtime daemon as i64.
+(def get-active-handles! (sess) (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (s (get info "active_handles")))
+    (strx/parse-int-strict s)))
+
+;; Builds a flat list of synthetic token ids for one (batch, seq) pair.
+(def make-seq-tokens-loop (b s batch-size seq-len vocab-size shift acc)
+  (cond
+    ((fx>= b batch-size) (reverse acc))
+    ((fx>= s seq-len)
+     (make-seq-tokens-loop (fx+ b 1) 0 batch-size seq-len vocab-size shift acc))
+    (t
+     (let ((tok (fxmod (fx+ (fx* b 7) (fx+ (fx* (fx+ s shift) 3) 1)) vocab-size)))
+       (make-seq-tokens-loop b (fx+ s 1) batch-size seq-len vocab-size shift (cons tok acc))))))
+
+;; Builds repeating synthetic (input-ids . target-ids) i64 Tensors of shape (B, S).
+(def make-synthetic-batch (batch-size seq-len vocab-size)
+  (let* ((in-vals (make-seq-tokens-loop 0 0 batch-size seq-len vocab-size 0 nil))
+         (tgt-vals (make-seq-tokens-loop 0 0 batch-size seq-len vocab-size 1 nil))
+         (in-t (ten/tensor-from-i64-list (list batch-size seq-len) in-vals))
+         (tgt-t (ten/tensor-from-i64-list (list batch-size seq-len) tgt-vals)))
+    (cons in-t tgt-t)))
+
+;; Runs one MiniGPT AdamW training step with cosine warmup, grad clipping, and whole-graph :donate.
+(def train-step! (sess cfg ks params opt-state x-ids y-ids step total-steps) (!io !fs !fs-ro !net !try)
+  (let* ((lr (opt/cosine-warmup-lr (fx- step 1) 5 total-steps 0.03 0.003))
+         (vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x-ids y-ids -100)) params))
+         (loss-expr (car vg))
+         (raw-grads (cdr vg))
+         (clipped (opt/clip-grad-norm raw-grads 1.0))
+         (grads (car clipped))
+         (upd (opt/adamw-step params grads opt-state lr 0.9 0.999 1e-8 0.01))
+         (new-p (car upd))
+         (new-opt (cdr upd))
+         (n (length ks))
+         (out-exprs (cons loss-expr
+                          (append (map-vals-by-keys new-p ks)
+                                  (append (map-vals-by-keys (opt/adamstate-m new-opt) ks)
+                                          (map-vals-by-keys (opt/adamstate-v new-opt) ks)))))
+         (donate-ts (append (map-vals-by-keys params ks)
+                            (append (map-vals-by-keys (opt/adamstate-m opt-state) ks)
+                                    (map-vals-by-keys (opt/adamstate-v opt-state) ks))))
+         (realized (assert-ok "ml-run! step" (xrt/ml-run! sess out-exprs donate-ts)))
+         (loss-t (car realized))
+         (rest1 (cdr realized))
+         (p-ts (list-take n rest1))
+         (rest2 (list-drop n rest1))
+         (m-ts (list-take n rest2))
+         (v-ts (list-drop n rest2))
+         (loss-val (car (assert-ok "dl loss" (xrt/ml-to-host-list! sess loss-t))))
+         (_fl (assert-ok "free loss" (rt/rt-free sess (ten/tensor-rt-handle loss-t))))
+         (params1 (map-from-keys-vals ks p-ts))
+         (opt1 (opt/make-adamstate (opt/adamstate-step new-opt)
+                                   (map-from-keys-vals ks m-ts)
+                                   (map-from-keys-vals ks v-ts))))
+    (list loss-val params1 opt1)))
+
+;; Runs the training loop from step to total-steps, tracking loss_1 and loss_last.
+(def train-loop! (sess cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try)
+  (if (fx> step total-steps)
+    (list loss-first loss-last params opt-state)
+    (let* ((res (train-step! sess cfg ks params opt-state x-ids y-ids step total-steps))
+           (lv (nth 0 res))
+           (p1 (nth 1 res))
+           (o1 (nth 2 res))
+           (lf (if (fx= step 1) lv loss-first))
+           (_log (if (or (fx= step 1) (fx= (fxmod step 10) 0) (fx= step total-steps))
+                   (print (cat "  step " (str step) "/" (str total-steps) " loss=" (str lv)))
+                   t)))
+      (train-loop! sess cfg ks p1 o1 x-ids y-ids (fx+ step 1) total-steps lf lv))))
+
+;; Verifies reloaded checkpoint tensor map matches expected keys, shapes, dtypes, and values.
+(def verify-reloaded-params (expected actual ks)
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (_has (assert-true (cat "reloaded has key " k) (has actual k)))
+           (t1 (get expected k))
+           (t2 (get actual k))
+           (_sh (assert-true (cat "reloaded shape " k)
+                             (equal (ten/tensor-shape t1) (ten/tensor-shape t2))))
+           (_dt (assert-true (cat "reloaded dtype " k)
+                             (equal (ten/tensor-dtype t1) (ten/tensor-dtype t2))))
+           (_vs (assert-true (cat "reloaded values " k)
+                             (equal (ten/tensor-to-list t1) (ten/tensor-to-list t2)))))
+      (verify-reloaded-params expected actual (cdr ks)))))
+
+;; Runs the end-to-end 2-layer MiniGPT training demo and saves/reloads a .safetensors checkpoint.
+(def run-demo! (sess tmpdir backend device total-steps) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1e-5))
+         (key (ph/rng-key 42 7))
+         (init-params (nn/init-minigpt cfg key))
+         (ks (map-keys init-params))
+         (init-opt (opt/adamw-init init-params))
+         (rt-params (upload-param-map! sess init-params ks))
+         (rt-m (upload-param-map! sess (opt/adamstate-m init-opt) ks))
+         (rt-v (upload-param-map! sess (opt/adamstate-v init-opt) ks))
+         (rt-opt (opt/make-adamstate 0 rt-m rt-v))
+         (batch (make-synthetic-batch 2 8 32))
+         (x-ids (assert-ok "upload x-ids" (xrt/ml-upload-tensor! sess (car batch))))
+         (y-ids (assert-ok "upload y-ids" (xrt/ml-upload-tensor! sess (cdr batch))))
+         (_hdr (print (cat "Training 2-layer MiniGPT for " (str total-steps)
+                           " AdamW steps (backend=" backend ", device=" (str device) ")...")))
+         (res (train-loop! sess cfg ks rt-params rt-opt x-ids y-ids 1 total-steps 0.0 0.0))
+         (loss-first (nth 0 res))
+         (loss-last (nth 1 res))
+         (final-params (nth 2 res))
+         (final-opt (nth 3 res))
+         (_conv (cond
+                  ((fx>= total-steps 50)
+                   (assert-true "loss_last < 0.5 * loss_1" (f64< loss-last (f64* 0.5 loss-first))))
+                  ((fx> total-steps 1)
+                   (assert-true "loss_last < loss_1" (f64< loss-last loss-first)))
+                  (t
+                   (assert-true "loss_last finite" (f64= loss-last loss-last)))))
+         (host-params (download-param-map! sess final-params ks))
+         (step-str (str total-steps))
+         (ckpt-path (cat tmpdir "/minigpt_step" step-str ".safetensors"))
+         (meta (put (put (make-map) "model" "MiniGPT") "step" step-str))
+         (_sv (assert-ok "safetensors-save" (ckpt/safetensors-save ckpt-path host-params meta)))
+         (reloaded (assert-ok "safetensors-load" (ckpt/safetensors-load ckpt-path)))
+         (reloaded-params (car reloaded))
+         (reloaded-meta (cdr reloaded))
+         (_rk (assert-true "reloaded param count matches"
+                           (fx= (length (map-keys reloaded-params)) (length ks))))
+         (_rm1 (assert-true "reloaded meta model"
+                            (equal (get reloaded-meta "model") "MiniGPT")))
+         (_rm2 (assert-true "reloaded meta step"
+                            (equal (get reloaded-meta "step") step-str)))
+         (_rv (verify-reloaded-params host-params reloaded-params ks))
+         (_fp (free-tensor-list! sess (map-vals-by-keys final-params ks)))
+         (_fm (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-m final-opt) ks)))
+         (_fv (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-v final-opt) ks)))
+         (_fx (free-tensor-list! sess (list x-ids y-ids)))
+         (active (get-active-handles! sess))
+         (_ah (assert-true "active_handles == 0" (fx= active 0))))
+    (print (cat "Saved and reloaded checkpoint: " ckpt-path))
+    t))
+
+;; Entry point for the MiniGPT training demo; supports --backend, --device, and --steps.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (backend (or (cli-get args "--backend") "cpu"))
+         (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
+                           (valid-backend-p backend)))
+         (raw-device (cli-get args "--device"))
+         (device (if (null raw-device) 0 (parse-int-flag "--device" raw-device 0)))
+         (total-steps (parse-int-flag "--steps" (or (cli-get args "--steps") "50") 1))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "rt-start"
+                 (if (null raw-device)
+                   (rt/rt-start rt-bin backend)
+                   (rt/rt-start-device rt-bin backend device))))
+         (tmpdir (sh/mktemp-dir "minigpt-demo"))
+         (tr (xa-try (lambda () (run-demo! sess tmpdir backend device total-steps))))
+         (_rm (sh/rm-rf tmpdir))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "MINIGPT_TRAIN_OK")
+        0)
+      (error (cat "MINIGPT DEMO FAILED: " (str (at tr 1)))))))

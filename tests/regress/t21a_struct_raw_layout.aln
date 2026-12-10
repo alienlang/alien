@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A struct whose fields are all f64-based newtypes gets the raw f64 layout; accessors wrap raw reads.
+(newtype Meters f64)
+(struct Pt (x Meters) (y Meters))
+(def- norm1 ((p Pt)) -> f64 (f64+ (meters-val (pt-x p)) (meters-val (pt-y p))))
+(def main () (let ((p (make-pt (make-meters 1.5) (make-meters 2.0)))) (list (norm1 p) (norm1 (pt-with-y p (make-meters 4.0))))))

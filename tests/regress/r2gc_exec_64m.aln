@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-7: sys-exec admits up to 512 MiB of child output, but the portable runtime built the result string with the
+;; 64 MiB-capped rt_str_alloc, so 64 MiB + 1 byte of stdout raised "Index out of bounds".
+(def main () (!exec !try)
+  (xa-try (lambda ()
+    (let ((r (sys-exec (list "/bin/sh" "-c" "head -c 67108865 /dev/zero") "")))
+      (list (car r) (len (cadr r)) (len (car (cddr r))) (char-code-at (cadr r) 67108864))))))

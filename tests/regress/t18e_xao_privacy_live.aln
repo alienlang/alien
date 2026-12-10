@@ -1,0 +1,75 @@
+;; regress: modes=o1,noa64
+;; Wave-T18E live: module privacy and capture rules for transported parameterized impls and default methods. A
+;; caller pulls module `ta`'s `__xa_pimpl_meta` records (so its compile sees the private function `ta/llen` the
+;; transported `(Seq (list a))` templates call), yet its own code may not name that private function, may not define
+;; it itself, and may not privately define a stdlib name the template calls (`reverse`). A unit whose default method
+;; or parameterized impl calls a private top-level helper publishes a refusal record, and a sibling that inherits
+;; the default or instantiates the impl gets the reason at compile time. A concrete impl of a sibling trait at a
+;; structured target gets the ordinary impl diagnostic (its interface derivation publishes no inherited stub).
+
+;; Unit A: a module trait with an associated type, its parameterized impl and a private linked helper.
+(def- t18-a () -> str
+  (string-join
+    (list "(module ta (export Seq Elem seq-len seq-empty)"
+      "  (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (def seq-empty ((xs c)) -> bool (= (seq-len xs) 0)))"
+      "  (def- llen (xs (n i64)) -> i64 (if (null xs) n (llen (cdr xs) (+ n 1))))"
+      "  (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (llen (reverse xs) 0))))"
+      "")
+    "\n"))
+
+;; Unit L: a top-level trait whose default and parameterized impl call a private top-level helper.
+(def- t18-l () -> str
+  (string-join
+    (list "(def- hid ((n i64)) -> i64 (+ n 1))"
+      "(trait (Show2 a) (sh ((x a)) -> i64) (def sh2 ((x a)) -> i64 (hid (sh x))))"
+      "(impl ((a Show2)) (Show2 (list a)) (def sh ((x (list a))) -> i64 (hid 1)))"
+      "(def l-ready () -> i64 1)"
+      "")
+    "\n"))
+
+;; Unit O: a module trait with a published default method.
+(def- t18-o () -> str
+  "(module to (export Ord cmp gt)\n  (trait (Ord a) (cmp ((x a) (y a)) -> i64) (def gt ((x a) (y a)) -> str (cat \"GT\" (str (cmp x y))))))\n")
+
+;; True when `needle` occurs in `hay`.
+(def- t18-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t18-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Builds the library unit `lib` plus one caller unit `src` through a fresh XAO cache and runs `main`, returning
+;; stdout + stderr.
+(def- t18-run ((dir str) (tag str) (lib str) (src str)) -> str (!io !fs !exec)
+  (let* ((sub (cat dir (cat "/" tag)))
+         (_md (t18-mkpriv sub))
+         (_w1 (write-file (cat sub "/lib.aln") lib))
+         (_w2 (write-file (cat sub "/use.aln") src))
+         (man (cat sub "/m.txt"))
+         (_wm (write-file man (cat sub (cat "/lib.aln\n" (cat sub "/use.aln\n")))))
+         (cache (cat sub "/cache"))
+         (_mc (t18-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; One verdict per guard, plus the unrestricted caller that builds and runs.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t18e_priv_" (str (sys-time-ns))))
+         (_md (t18-mkpriv dir))
+         (o1 (t18-run dir "esc" (t18-a) "(def main () (ta/llen (list 1) 0))\n"))
+         (o2 (t18-run dir "capt" (t18-a) "(defun ta/llen (xs n) 99)\n(def main () (ta/seq-len (list 1)))\n"))
+         (o3 (t18-run dir "free" (t18-a) "(def- reverse (xs) xs)\n(def main () (ta/seq-len (list 1)))\n"))
+         (o4 (t18-run dir "tdn" (t18-l) "(impl (Show2 i64) (def sh ((x i64)) -> i64 x))\n(def main () (sh2 1))\n"))
+         (o5 (t18-run dir "pin" (t18-l) "(def main () (sh (list 1)))\n"))
+         (o6 (t18-run dir "ok" (t18-a) "(import ta :as a)\n(def main () !io (progn (print (list (a/seq-len (list 1 2 3)) (a/seq-empty (list 1)))) 0))\n"))
+         (o7 (t18-run dir "struct" (t18-o) "(import to :as a)\n(impl (a/Ord (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 1))\n(def main () (a/cmp (list 1) (list 2)))\n"))
+         (res (list (t18-has o1 "ta/llen is private to the separately compiled unit")
+                    (t18-has o2 "this unit defines ta/llen, which a constrained generic of a separately compiled unit calls")
+                    (t18-has o3 "this unit defines reverse, which a constrained generic of a separately compiled unit calls")
+                    (t18-has o4 "default method sh2 of trait show2 cannot be inherited from its separately compiled unit: it calls hid")
+                    (t18-has o5 "show2 (list i64) from a separately compiled unit cannot be instantiated across units: it calls hid")
+                    (t18-has o6 "(3 nil)")
+                    (t18-has o7 "Impl error: invalid target type (list i64) for trait to/ord")))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

@@ -1,0 +1,569 @@
+;;; tests/ml/m11_client_graph_speed_test.aln -- client-side graph building fast paths stay bit-identical:
+;;; specialized 120-bit tensor ID hashing, fast exact shape helpers, shared broadcast constants
+;;; (t-gelu-tanh-cached, t-decode-attention-cached, RoPE table views) and the CPU lowering memo.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_client_graph_speed_test.aln --run main
+;;; Optional env vars:
+;;;   ALIEN_M11_RT_BIN : override the alien-ml-rt daemon binary
+
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.shape :as sh-ml)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless cond-val is truthy.
+(def- assert-true (name cond-val)
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Raises unless two values are structurally equal, printing both.
+(def- assert-equal (name got want)
+  (if (equal got want)
+    t
+    (error (cat "ASSERTION FAILED " name ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; Returns the payload of an (ok . val) result or raises.
+(def- assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Runs thunk and returns (ok . value) or (err . message), so error results compare by message.
+(def- capture (thunk) (!try)
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Reference 120-bit hashing (the generic ml.num mixer chain tensor IDs are defined by)
+;; ---------------------------------------------------------------------------
+
+;; Mixes an attribute value exactly as the original generic hash-any did.
+(def- ref-hash-any (h v)
+  (cond
+    ((null v) (num/hash120-mix-int h 0))
+    ((numberp v) (num/hash120-mix-int (num/hash120-mix-int h 1) v))
+    ((f64p v)
+     (let ((bits (bc/f64-to-bits v)))
+       (num/hash120-mix-int (num/hash120-mix-int (num/hash120-mix-int h 2) (car bits)) (cdr bits))))
+    ((eq v t) (num/hash120-mix-int h 3))
+    ((symbolp v) (num/hash120-mix-str (num/hash120-mix-int h 4) (str v)))
+    ((stringp v) (num/hash120-mix-str (num/hash120-mix-int h 5) v))
+    ((ten/tensor-p v) (num/hash120-mix-id (num/hash120-mix-int h 6) (ten/tensor-id v)))
+    ((pairp v) (ref-hash-any (ref-hash-any (num/hash120-mix-int h 7) (car v)) (cdr v)))
+    (t (num/hash120-mix-int h 8))))
+
+;; Mixes input tensor IDs in order.
+(def- ref-hash-tensors (h ts)
+  (if (null ts) h (ref-hash-tensors (num/hash120-mix-id h (ten/tensor-id (car ts))) (cdr ts))))
+
+;; Reference op ID: prefix "op" + op name, input count, input IDs, then attrs.
+(def- ref-hash-op-id (op inputs attrs)
+  (let ((h (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") (str op))))
+    (ref-hash-any (ref-hash-tensors (num/hash120-mix-int h (length inputs)) inputs) attrs)))
+
+;; Reference ID of a pure-buf constant from its dtype, shape and element values.
+(def- ref-const-id (dt shape vals)
+  (let ((h0 (ref-hash-any (num/hash120-mix-str (num/hash120-init) (cat "const-" (str dt))) shape)))
+    (ref-const-loop dt vals h0)))
+
+;; Mixes constant elements with the per-dtype canonical bit encodings.
+(def- ref-const-loop (dt vals h)
+  (if (null vals)
+    h
+    (let* ((v (car vals))
+           (h1 (cond
+                 ((eq dt 'f32) (num/hash120-mix-int h (bc/f32-rounded-to-bits v)))
+                 ((eq dt 'f64)
+                  (let ((bits (bc/f64-to-bits v)))
+                    (num/hash120-mix-int (num/hash120-mix-int h (car bits)) (cdr bits))))
+                 ((eq dt 'bool) (num/hash120-mix-int h (cond ((eq v t) 1) ((null v) 0) (t v))))
+                 (t (num/hash120-mix-int h v)))))
+      (ref-const-loop dt (cdr vals) h1))))
+
+;; ---------------------------------------------------------------------------
+;; T1: hash-op-id over edge-case and random attribute trees
+;; ---------------------------------------------------------------------------
+
+;; Edge-case attribute atoms covering every hash-any dispatch arm and string length class.
+(def- edge-atoms ()
+  (list nil 0 1 -1 7 -7 1152921504606846975 -1152921504606846976 576460752303423487 -576460752303423488
+        0.0 -0.0 1.5 -2.25 1e-310 1e300 (num/f64-inf) (num/f64-ninf) (f64/ 0.0 0.0)
+        t 'f32 'i64 'f64 'bool 'i32 'bf16 'f16 'u8 'add 'custom-sym '|odd sym|
+        "" "a" "abcdefg" "abcdefgh" "abcdefghi" "0123456789abcdef" "0123456789abcdefg"
+        "\xc3\xa9t\xc3\xa9" (vec 1 2) (map)))
+
+;; Deterministic 60-bit LCG step.
+(def- lcg (x)
+  (fxand (fx+ (fx* x 6364136223846793) 1442695040888963) 1152921504606846975))
+
+;; Builds a random attribute tree of bounded depth from the edge atoms, tensors and nested lists.
+(def- rand-attr (seed depth tensors)
+  (let* ((r (lcg seed))
+         (k (fxand (fxshr r 7) 7)))
+    (cond
+      ((or (fx<= depth 0) (fx< k 4))
+       (let ((atoms (append (edge-atoms) tensors)))
+         (cons (list-ref atoms (fxand (fxshr r 13) 1048575)) r)))
+      ((fx= k 4)
+       (let* ((a (rand-attr r (fx- depth 1) tensors))
+              (b (rand-attr (cdr a) (fx- depth 1) tensors)))
+         (cons (cons (car a) (car b)) (cdr b))))
+      (t (rand-attr-list r (fx- depth 1) tensors (fxand (fxshr r 21) 3) nil)))))
+
+;; Builds a proper list of n random attribute trees.
+(def- rand-attr-list (seed depth tensors n acc)
+  (if (fx<= n 0)
+    (cons (reverse acc) seed)
+    (let ((a (rand-attr seed depth tensors)))
+      (rand-attr-list (cdr a) depth tensors (fx- n 1) (cons (car a) acc)))))
+
+;; Returns element (i mod length) of a nonempty list.
+(def- list-ref (xs i)
+  (list-ref-loop xs (mod i (length xs))))
+
+;; Walks to index i of xs.
+(def- list-ref-loop (xs i)
+  (if (fx= i 0) (car xs) (list-ref-loop (cdr xs) (fx- i 1))))
+
+;; Ops covering the precomputed (op, arity) states, the precomputed op prefixes and generic names.
+(def- probe-ops ()
+  (list 'mul 'add 'matmul 'sub 'div 'gather 'concat 'bmm 'max 'expand 'reshape 'transpose 'slice
+        'cast 'sum 'reduce-max 'exp 'tanh 'contiguous 'rsqrt 'neg 'where 'layer-norm
+        'fill 'arange 'permute 'gelu 'silu 'relu 'sqrt 'min 'my-custom-op '|x y|))
+
+;; Checks hash-op-id against the reference for every probe op, arities 0..3 and many random attrs.
+(def- check-hash-op-loop (i n seed tensors)
+  (if (fx>= i n)
+    t
+    (let* ((op (list-ref (probe-ops) i))
+           (arity (mod (fx/ i 3) 4))
+           (ins (take-list tensors arity))
+           (a (rand-attr seed 3 tensors))
+           (got (ten/hash-op-id op ins (car a)))
+           (want (ref-hash-op-id op ins (car a))))
+      (if (equal got want)
+        t
+        (error (cat "ASSERTION FAILED hash-op-id " (str op) "/" (str arity) " seed " (str seed))))
+      (check-hash-op-loop (fx+ i 1) n (cdr a) tensors))))
+
+;; Returns the first k elements of xs.
+(def- take-list (xs k)
+  (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-list (cdr xs) (fx- k 1)))))
+
+;; Checks every edge atom alone and wrapped in lists against the reference.
+(def- check-edge-atoms (atoms tensors)
+  (if (null atoms)
+    t
+    (let ((v (car atoms)))
+      (assert-true "hash-op-id edge atom" (equal (ten/hash-op-id 'fill nil v) (ref-hash-op-id 'fill nil v)))
+      (assert-true "hash-op-id edge atom in lists"
+                   (equal (ten/hash-op-id 'mul tensors (list v (cons v v) (list v)))
+                          (ref-hash-op-id 'mul tensors (list v (cons v v) (list v)))))
+      (check-edge-atoms (cdr atoms) tensors))))
+
+;; T1 driver.
+(def- test-t1-hash-op-id () (!io !try)
+  (let ((tensors (list (ten/tensor-from-rt-handle 5 'f32 (list 2 3))
+                       (ten/tensor-full (list 4) 'f64 0.25)
+                       (ten/tensor-symbolic "x" 'i64 (list 3)))))
+    (check-edge-atoms (edge-atoms) tensors)
+    (check-hash-op-loop 0 3000 12345 tensors)
+    (assert-equal "BigInt attr error parity"
+                  (capture (lambda () (ten/hash-op-id 'foo nil (list 1 9223372036854775807))))
+                  (capture (lambda () (ref-hash-op-id 'foo nil (list 1 9223372036854775807)))))
+    (assert-equal "BigInt fill error parity"
+                  (car (capture (lambda () (ten/tensor-full (list 2) 'i64 1e30)))) 'err)
+    (print "  [OK] T1 hash-op-id matches the generic reference (edge atoms + 3000 random attr trees)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T2: every node of real GPT-2 / MiniGPT train graphs re-derives to its original ID
+;; ---------------------------------------------------------------------------
+
+;; Ops built by make-view-tensor, whose ID also covers strides and offset.
+(def- view-op-p (op)
+  (or (eq op 'reshape) (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand)))
+
+;; Recomputes one tensor's ID from its node with the reference formulas, or nil when unchecked.
+(def- ref-node-id (x)
+  (let ((node (ten/tensor-node x))
+        (dt (ten/tensor-dtype x))
+        (shape (ten/tensor-shape x)))
+    (cond
+      ((and (pairp node) (eq (car node) 'op))
+       (let* ((op (car (cdr node)))
+              (ins (car (cdr (cdr node))))
+              (attrs (car (cdr (cdr (cdr node)))))
+              (op-id (ref-hash-op-id op ins (list dt shape attrs))))
+         (if (view-op-p op)
+           (let ((view-id (ref-hash-op-id op ins (list dt shape (ten/tensor-strides x) (ten/tensor-offset x) attrs))))
+             (if (equal view-id (ten/tensor-id x)) view-id op-id))
+           op-id)))
+      ((and (pairp node) (eq (car node) 'symbolic))
+       (ref-hash-any (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "symbolic") (car (cdr node)))
+                     (list dt shape)))
+      ((and (pairp node) (eq (car node) 'const) (ten/tensor-is-rt-p x))
+       (ref-hash-any (num/hash120-mix-int (num/hash120-mix-str (num/hash120-init) "rt") (ten/tensor-rt-handle x))
+                     (list dt shape)))
+      ((and (pairp node) (eq (car node) 'const) (ten/tensor-is-pure-p x)
+            (member dt (list 'f32 'f64 'i32 'i64 'bool)))
+       (ref-const-id dt shape (ten/tensor-to-list x)))
+      (t nil))))
+
+;; Walks a DAG once per ID, checking each node; returns (seen . checked-count).
+(def- check-graph (ts seen n)
+  (if (null ts)
+    (cons seen n)
+    (let* ((x (car ts))
+           (k (ten/tensor-id x)))
+      (if (has seen k)
+        (check-graph (cdr ts) seen n)
+        (let* ((node (ten/tensor-node x))
+               (ins (cond ((and (pairp node) (eq (car node) 'op)) (car (cdr (cdr node))))
+                          ((and (pairp node) (eq (car node) 'tag-leaf)) (list (car (cdr node))))
+                          (t nil)))
+               (want (ref-node-id x))
+               (_c (if (or (null want) (equal k want))
+                     t
+                     (error (cat "ASSERTION FAILED node ID of " (if (pairp node) (str (car node)) "?") " "
+                                 (if (and (pairp node) (eq (car node) 'op)) (str (car (cdr node))) "")
+                                 " shape " (format-sexp (ten/tensor-shape x))
+                                 ": got " (format-sexp k) " want " (format-sexp want)))))
+               (sub (check-graph ins (put seen k t) (if (null want) n (fx+ n 1)))))
+          (check-graph (cdr ts) (car sub) (cdr sub)))))))
+
+;; Rebinds every parameter to a runtime handle tensor, as uploads produce.
+(def- to-rt-loop (ks m i acc)
+  (if (null ks)
+    acc
+    (let ((x (get m (car ks))))
+      (to-rt-loop (cdr ks) m (fx+ i 1)
+                  (put acc (car ks) (ten/tensor-from-rt-handle i (ten/tensor-dtype x) (ten/tensor-shape x)))))))
+
+;; Flattens per-layer (k . v) cache pairs.
+(def- flatten-kv (layers acc)
+  (if (null layers)
+    (reverse acc)
+    (flatten-kv (cdr layers) (cons (cdr (car layers)) (cons (car (car layers)) acc)))))
+
+;; Collects every Tensor in a nested map/pair tree.
+(def- tree-leaves (x acc)
+  (cond
+    ((ten/tensor-p x) (cons x acc))
+    ((mapp x) (tree-leaves-ks (map-keys x) x acc))
+    ((pairp x) (tree-leaves (cdr x) (tree-leaves (car x) acc)))
+    (t acc)))
+
+;; Collects tensors under each key of a map.
+(def- tree-leaves-ks (ks m acc)
+  (if (null ks) acc (tree-leaves-ks (cdr ks) m (tree-leaves (get m (car ks)) acc))))
+
+;; Builds GPT-2 decode + prefill and a MiniGPT value-and-grad + clip + AdamW graph.
+(def- model-graphs ()
+  (let* ((cfg (gpt2/make-gpt2config 256 64 64 2 4 1e-5 t))
+         (p0 (gpt2/gpt2-init-params cfg 42))
+         (params (to-rt-loop (map-keys p0) p0 100 (map)))
+         (kv (list (cons (ten/tensor-from-rt-handle 7 'f32 (list 1 4 8 16)) (ten/tensor-from-rt-handle 8 'f32 (list 1 4 8 16)))
+                   (cons (ten/tensor-from-rt-handle 9 'f32 (list 1 4 8 16)) (ten/tensor-from-rt-handle 10 'f32 (list 1 4 8 16)))))
+         (dec (gpt2/gpt2-decode-step cfg params 5 (gpt2/make-kvcache kv 8 1)))
+         (pre (gpt2/gpt2-prefill cfg params (list 3 4 5 6 7 8 9 10)))
+         (mcfg (nn/make-minigptcfg 256 64 4 2 128 32 10000.0 1e-5))
+         (mp0 (nn/init-minigpt mcfg (ph/rng-key 42 7)))
+         (mks (map-keys mp0))
+         (mparams (to-rt-loop mks mp0 1000 (map)))
+         (st (opt/make-adamstate 0 (to-rt-loop mks mp0 2000 (map)) (to-rt-loop mks mp0 3000 (map))))
+         (x-ids (ten/tensor-from-rt-handle 77 'i64 (list 2 32)))
+         (y-ids (ten/tensor-from-rt-handle 78 'i64 (list 2 32)))
+         (vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss mcfg p x-ids y-ids -100)) mparams))
+         (clipped (opt/clip-grad-norm (cdr vg) 1.0))
+         (upd (opt/adamw-step mparams (car clipped) st 0.001 0.9 0.999 1e-8 0.01)))
+    (append (cons (car dec) (flatten-kv (gpt2/kvcache-layers (cdr dec)) nil))
+            (append (cons (car pre) (flatten-kv (gpt2/kvcache-layers (cdr pre)) nil))
+                    (cons (car vg) (tree-leaves (car upd) (tree-leaves (opt/adamstate-m (cdr upd)) nil)))))))
+
+;; Builds constructor probes: fills/aranges of every dtype, const lists, views and symbolic leaves.
+(def- constructor-probes ()
+  (let* ((base (ten/tensor-from-rt-handle 41 'f32 (list 2 3 4)))
+         (fills (fill-probes (list 'f32 'f64 'i64 'bool 'i32 'bf16 'f16 'u8)
+                             (list nil (list 1) (list 3) (list 2 3) (list 0 4) (list 1 1 64))
+                             (list 0.5 -0.0 7 -3 1e9 (f64/ 0.0 0.0)) nil)))
+    (append fills
+            (list (ten/tensor-arange 5 'i64) (ten/tensor-arange 0 'f32) (ten/tensor-arange 9 'i32) (ten/tensor-arange 3 'f64)
+                  (ten/tensor-from-f32-list (list 2 2) (list 1.0 -0.0 3.5 1e-40))
+                  (ten/tensor-from-f64-list (list 3) (list 1.0 (num/f64-inf) -2.5))
+                  (ten/tensor-from-i32-list (list 2) (list -7 2147483647))
+                  (ten/tensor-from-i64-list (list 1 1) (list 5))
+                  (ten/tensor-from-bool-list (list 3) (list t nil t))
+                  (ten/tensor-from-f32-list nil (list 2.0))
+                  (ten/tensor-symbolic "tokens" 'i64 (list 2 8))
+                  (ten/t-reshape base (list 6 4)) (ten/t-transpose base 0 2) (ten/t-permute base (list 2 0 1))
+                  (ten/t-slice base 1 1 3) (ten/t-expand (ten/tensor-full nil 'f32 2.0) (list 5 6))
+                  (ten/t-expand (ten/tensor-from-rt-handle 42 'f32 (list 3 1)) (list 2 3 4))
+                  (ten/t-unsqueeze base 0)
+                  (ten/make-op-tensor 'my-op 'f32 (list 2) (list base base) (list 1 -2.5 "s" 'sym nil t (list 3 4)))))))
+
+;; Builds tensor-full probes over the dtype x shape x value product.
+(def- fill-probes (dts shapes vals acc)
+  (if (null dts)
+    acc
+    (fill-probes (cdr dts) shapes vals (fill-probes-shapes (car dts) shapes vals acc))))
+
+;; Adds fills of one dtype for every shape and value.
+(def- fill-probes-shapes (dt shapes vals acc)
+  (if (null shapes)
+    acc
+    (fill-probes-shapes dt (cdr shapes) vals (fill-probes-vals dt (car shapes) vals acc))))
+
+;; Adds fills of one dtype and shape for every value.
+(def- fill-probes-vals (dt shape vals acc)
+  (if (null vals)
+    acc
+    (fill-probes-vals dt shape (cdr vals) (cons (ten/tensor-full shape dt (car vals)) acc))))
+
+;; T2 driver.
+(def- test-t2-graph-ids () !io
+  (let* ((r1 (check-graph (constructor-probes) (map) 0))
+         (r2 (check-graph (model-graphs) (map) 0))
+         (_p (print (cat "    checked " (str (cdr r1)) " probes, " (str (cdr r2)) " model nodes"))))
+    (assert-true "constructor probes checked" (fx> (cdr r1) 200))
+    (assert-true "model graph nodes checked" (fx> (cdr r2) 900))
+    (print (cat "  [OK] T2 " (str (cdr r1)) " constructor probes and " (str (cdr r2))
+                " GPT-2/MiniGPT train-graph nodes re-derive to their original IDs"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T3: fast exact shape helpers agree with ml.shape (values and error messages)
+;; ---------------------------------------------------------------------------
+
+;; Dimension values probing every validity class, including BigInt and f64 dims.
+(def- dim-probes ()
+  (list 0 1 2 3 -1 1073741823 1073741824 1125899906842623 1125899906842624 1180591620717411303424 2.0))
+
+;; Enumerates all shapes of rank <= 2 over dims plus selected rank-3/4 shapes.
+(def- shape-probes ()
+  (let ((ds (dim-probes)))
+    (append (list nil (list 2 3 4) (list 1 3 1 5) (list 4 1 3) (list 0 3 5) (list 33554432 33554432 2)
+                  (list 1073741824 1073741824) (list 1048576 1048576 1024) (list 2 2 2 2 2 2))
+            (append (map-list (lambda (d) (list d)) ds) (pairs-of ds ds)))))
+
+;; Maps f over a list.
+(def- map-list (f xs)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; All two-element lists (a b) with a from as and b from bs.
+(def- pairs-of (as bs)
+  (if (null as) nil (append (map-list (lambda (b) (list (car as) b)) bs) (pairs-of (cdr as) bs))))
+
+;; Checks fast-shape-valid-p on every probe (an f64 dim raises in both).
+(def- check-valid (shapes) !try
+  (if (null shapes)
+    t
+    (let ((x (car shapes)))
+      (assert-equal (cat "fast-shape-valid-p " (format-sexp x))
+                    (capture (lambda () (ten/fast-shape-valid-p x))) (capture (lambda () (sh-ml/shape-valid-p x))))
+      (check-valid (cdr shapes)))))
+
+;; Checks fast broadcast and matmul helpers on every probe pair.
+(def- check-pairs (as bs all) !try
+  (cond
+    ((null as) t)
+    ((null bs) (check-pairs (cdr as) all all))
+    (t
+     (let ((a (car as)) (b (car bs)))
+       (assert-equal (cat "fast-shape-broadcast " (format-sexp a) " " (format-sexp b))
+                     (capture (lambda () (ten/fast-shape-broadcast a b)))
+                     (capture (lambda () (sh-ml/shape-broadcast a b))))
+       (assert-equal (cat "fast-shape-matmul " (format-sexp a) " " (format-sexp b))
+                     (capture (lambda () (ten/fast-shape-matmul a b)))
+                     (capture (lambda () (sh-ml/shape-matmul a b))))
+       (check-pairs as (cdr bs) all)))))
+
+;; Stride probes for expand: valid, broadcast-zero, negative, out-of-range and non-integer strides.
+(def- stride-probes ()
+  (list 0 1 3 -1 1152921504606846975 1152921504606846976 2.0))
+
+;; Checks fast-shape-expand for each source shape against every target, with assorted strides.
+(def- check-expand (srcs targets all-targets k) !try
+  (cond
+    ((null srcs) t)
+    ((null targets) (check-expand (cdr srcs) all-targets all-targets k))
+    (t
+     (let* ((src (car srcs))
+            (st (map-list (lambda (d) (list-ref (stride-probes) (fx+ k (if (numberp d) d 0)))) src)))
+       (assert-equal (cat "fast-shape-expand " (format-sexp src) " " (format-sexp st) " -> " (format-sexp (car targets)))
+                     (capture (lambda () (ten/fast-shape-expand src st (car targets))))
+                     (capture (lambda () (sh-ml/shape-expand src st (car targets)))))
+       (assert-equal (cat "fast-shape-expand contiguous " (format-sexp src) " -> " (format-sexp (car targets)))
+                     (capture (lambda () (ten/fast-shape-expand src (sh-ml/shape-contiguous-strides src) (car targets))))
+                     (capture (lambda () (sh-ml/shape-expand src (sh-ml/shape-contiguous-strides src) (car targets)))))
+       (check-expand srcs (cdr targets) all-targets (fx+ k 1))))))
+
+;; T3 driver.
+(def- test-t3-shape-helpers () (!io !try)
+  (let* ((shapes (shape-probes))
+         (small (list nil (list 3) (list 1) (list 2 3) (list 1 3) (list 3 1) (list 0 3) (list 4 2 3)
+                      (list 2 1 3) (list 5 3 2) (list 2 3 4) (list 1 4 3) (list -1 3) (list 2.0 3)
+                      (list 1125899906842624 1) (list 33554432 33554432) (list 3 33554432))))
+    (check-valid shapes)
+    (check-pairs small small small)
+    (check-pairs shapes (list nil (list 2 3) (list 3) (list 1 1)) (list nil (list 2 3) (list 3) (list 1 1)))
+    (check-expand small small small 0)
+    (assert-equal "expand rank mismatch strides"
+                  (capture (lambda () (ten/fast-shape-expand (list 3) (list 1 1) (list 2 3))))
+                  (capture (lambda () (sh-ml/shape-expand (list 3) (list 1 1) (list 2 3)))))
+    (print "  [OK] T3 fast shape helpers match ml.shape values and errors on valid/invalid/BigInt/f64 probes")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T4: shared broadcast constants keep graphs identical
+;; ---------------------------------------------------------------------------
+
+;; True iff two tensors have the same content ID.
+(def- same-id-p (a b)
+  (equal (ten/tensor-id a) (ten/tensor-id b)))
+
+;; T4 driver.
+(def- test-t4-cached-consts () (!io !try)
+  (let* ((x1 (ten/tensor-from-rt-handle 11 'f32 (list 1 1 256)))
+         (x2 (ten/tensor-from-rt-handle 12 'f32 (list 1 1 256)))
+         (x3 (ten/tensor-from-rt-handle 13 'f32 (list 1 2 256)))
+         (x4 (ten/tensor-from-rt-handle 14 'f64 (list 1 1 256)))
+         (xs (ten/tensor-from-rt-handle 15 'f32 nil))
+         (g1 (ops/t-gelu-tanh-cached x1 nil))
+         (g2 (ops/t-gelu-tanh-cached x2 (cdr g1)))
+         (g3 (ops/t-gelu-tanh-cached x3 (cdr g2)))
+         (g4 (ops/t-gelu-tanh-cached x4 (cdr g3)))
+         (g5 (ops/t-gelu-tanh-cached xs 42))
+         (q (ten/tensor-from-rt-handle 20 'f32 (list 1 4 1 16)))
+         (k (ten/tensor-from-rt-handle 21 'f32 (list 1 4 9 16)))
+         (v (ten/tensor-from-rt-handle 22 'f32 (list 1 4 9 16)))
+         (k2 (ten/tensor-from-rt-handle 23 'f32 (list 1 4 10 16)))
+         (v2 (ten/tensor-from-rt-handle 24 'f32 (list 1 4 10 16)))
+         (a1 (ops/t-decode-attention-cached q k v 0.25 nil))
+         (a2 (ops/t-decode-attention-cached q k v 0.25 (cdr a1)))
+         (a3 (ops/t-decode-attention-cached q k2 v2 0.25 (cdr a2)))
+         (a4 (ops/t-decode-attention-cached q k v 0.0 (cdr a3)))
+         (a5 (ops/t-decode-attention-cached q k v -0.0 (cdr a4)))
+         (a6 (ops/t-decode-attention-cached q k v 0.5 "junk")))
+    (assert-true "gelu nil cache" (same-id-p (car g1) (ops/t-gelu-tanh x1)))
+    (assert-true "gelu shared cache" (same-id-p (car g2) (ops/t-gelu-tanh x2)))
+    (assert-true "gelu cache reused" (eq (cdr g1) (cdr g2)))
+    (assert-true "gelu shape change" (same-id-p (car g3) (ops/t-gelu-tanh x3)))
+    (assert-true "gelu dtype change" (same-id-p (car g4) (ops/t-gelu-tanh x4)))
+    (assert-true "gelu scalar + junk cache" (same-id-p (car g5) (ops/t-gelu-tanh xs)))
+    (assert-true "gelu hint kept" (not (null (ops/tensor-cpu-fusion (car g2)))))
+    (assert-true "decode nil cache" (same-id-p (car a1) (ops/t-decode-attention q k v 0.25)))
+    (assert-true "decode shared cache" (same-id-p (car a2) (ops/t-decode-attention q k v 0.25)))
+    (assert-true "decode cache reused" (eq (cdr a1) (cdr a2)))
+    (assert-true "decode length change" (same-id-p (car a3) (ops/t-decode-attention q k2 v2 0.25)))
+    (assert-true "decode scale 0.0" (same-id-p (car a4) (ops/t-decode-attention q k v 0.0)))
+    (assert-true "decode scale -0.0 not served from 0.0 cache" (same-id-p (car a5) (ops/t-decode-attention q k v -0.0)))
+    (assert-true "decode scale -0.0 differs from 0.0" (not (same-id-p (car a4) (car a5))))
+    (assert-true "decode junk cache" (same-id-p (car a6) (ops/t-decode-attention q k v 0.5)))
+    (assert-true "decode hint kept" (not (null (ops/tensor-cpu-fusion (car a2)))))
+    (let* ((qr (ten/tensor-from-rt-handle 30 'f32 (list 2 4 8 16)))
+           (kr (ten/tensor-from-rt-handle 31 'f32 (list 2 4 8 16)))
+           (kg (ten/tensor-from-rt-handle 32 'f32 (list 2 2 8 16)))
+           (p1 (ops/t-rope-pair-offset qr kr 10000.0 3))
+           (p2 (ops/t-rope-pair-offset qr kg 10000.0 0)))
+      (assert-true "rope pair q" (same-id-p (car p1) (ops/t-rope-offset qr 10000.0 3)))
+      (assert-true "rope pair k" (same-id-p (cdr p1) (ops/t-rope-offset kr 10000.0 3)))
+      (assert-true "rope GQA q" (same-id-p (car p2) (ops/t-rope-offset qr 10000.0 0)))
+      (assert-true "rope GQA k" (same-id-p (cdr p2) (ops/t-rope-offset kg 10000.0 0))))
+    (print "  [OK] T4 cached GELU/decode-attention/RoPE constants: identical IDs, -0.0 vs 0.0 kept apart")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T5: CPU lowering memo (lo-keyed chains) keeps CSE, plan seeding and handle hygiene
+;; ---------------------------------------------------------------------------
+
+;; Returns the active handle count reported by daemon INFO.
+(def- active-handles! (sess) (!io !net !try)
+  (s/parse-int-strict (get (assert-ok "rt-info" (rt/rt-info sess)) "active_handles")))
+
+;; Frees every runtime tensor in a list.
+(def- free-all! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (progn (assert-ok "free" (rt/rt-free sess (ten/tensor-rt-handle (car ts)))) (free-all! sess (cdr ts)))))
+
+;; Converts an integer or f64 to f64.
+(def- num-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Max absolute difference of two equal-length numeric lists.
+(def- max-abs-diff (a b acc)
+  (if (or (null a) (null b))
+    acc
+    (let* ((d (f64- (num-f64 (car a)) (num-f64 (car b))))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff (cdr a) (cdr b) (if (f64< acc ad) ad acc)))))
+
+;; Builds the same subgraph from fresh objects twice so lowering must CSE by content ID.
+(def- dup-graph (x w)
+  (let* ((h1 (ops/t-gelu-tanh (ops/t-matmul x w)))
+         (h2 (ops/t-gelu-tanh (ops/t-matmul x w)))
+         (s (ops/t-add (ops/t-softmax h1 -1) (ops/t-mul h2 (ten/tensor-full nil 'f32 0.5)))))
+    (ops/t-sum (ops/t-add s (ten/t-transpose (ten/t-transpose s -2 -1) -2 -1)) -1 nil)))
+
+;; Resolves the daemon binary path.
+(def- resolve-daemon-bin! () (!fs !fs-ro !exec)
+  (let ((env-bin (sh/getenv "ALIEN_M11_RT_BIN")))
+    (if (and (not (null env-bin)) (fx> (len env-bin) 0))
+      env-bin
+      (assert-ok "build-rt" (rt/rt-build-daemon "." nil)))))
+
+;; T5 driver.
+(def- test-t5-lowering! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((h0 (active-handles! sess))
+         (xv (map-list (lambda (i) (f64/ (f64 (fx- (mod (fx* i 37) 23) 11)) 7.0)) (range-list 0 24)))
+         (wv (map-list (lambda (i) (f64/ (f64 (fx- (mod (fx* i 53) 19) 9)) 5.0)) (range-list 0 32)))
+         (xp (ten/tensor-from-f32-list (list 2 3 4) xv))
+         (wp (ten/tensor-from-f32-list (list 4 8) wv))
+         (x (assert-ok "upload x" (xrt/ml-upload-tensor! sess xp)))
+         (w (assert-ok "upload w" (xrt/ml-upload-tensor! sess wp)))
+         (pure (ten/tensor-to-list (ten/ml-eval-pure (dup-graph xp wp))))
+         (y (dup-graph x w))
+         (run (assert-ok "ml-run! dup graph" (xrt/ml-run! sess (list y y (dup-graph x w)) nil)))
+         (got (assert-ok "download" (xrt/ml-to-host-list! sess (car run))))
+         (got3 (assert-ok "download third" (xrt/ml-to-host-list! sess (car (cddr run)))))
+         (plan-dup (xrt/ml-plan-compile! sess (list x x) (list (ops/t-add x x)))))
+    (assert-true "dup graph CPU vs pure" (f64< (max-abs-diff got pure 0.0) 1e-5))
+    (assert-equal "same-ID outputs share values" got3 got)
+    (assert-true "duplicate plan inputs rejected"
+                 (and (pairp plan-dup) (eq (car plan-dup) 'err) (s/contains (str (cdr plan-dup)) "duplicate input")))
+    (free-all! sess (append run (list x w)))
+    (assert-equal "zero leaked handles" (active-handles! sess) h0)
+    (print "  [OK] T5 CPU lowering memo: CSE across fresh same-ID subgraphs, duplicate plan inputs, 0 leaked handles")
+    t))
+
+;; Integers [lo, hi).
+(def- range-list (lo hi)
+  (if (fx>= lo hi) nil (cons lo (range-list (fx+ lo 1) hi))))
+
+;; Runs the client graph fast-path regression suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (progn
+    (test-t1-hash-op-id)
+    (test-t2-graph-ids)
+    (test-t3-shape-helpers)
+    (test-t4-cached-consts)
+    (let* ((sess (assert-ok "rt-start" (rt/rt-start (resolve-daemon-bin!) "cpu")))
+           (tr (xa-try (lambda () (test-t5-lowering! sess))))
+           (_stop (rt/rt-stop sess)))
+      (if (eq (at tr 0) 'ok)
+        (progn (print "M11_CLIENT_GRAPH_ALL_PASSED") 0)
+        (error (cat "M11_CLIENT_GRAPH FAILED: " (str (at tr 1))))))))

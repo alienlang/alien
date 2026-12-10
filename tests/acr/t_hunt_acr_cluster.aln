@@ -1,0 +1,304 @@
+;;; Distributed registry, monitor churn, and TLS stream regression.
+;;; Bootstraps its own loopback-only ALIEN_NODE_COOKIE.
+
+(import acr_cluster :as cluster)
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Name the failing invariant rather than comparing an undifferentiated PASS count.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt_acr_cluster: " label))))
+
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
+  (let ((d (sys-stat dir))
+        (p (cat dir "/" name)))
+    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+;; qemu-aarch64 for an AArch64 child on a host without binfmt_misc: an absolute executable $QEMU_AARCH64 (the a64
+;; runner passes its own), else /usr/local/bin, /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when neither
+;; the file nor its directory is group- or other-writable), else nil.
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64"))
+        (home (env-of "HOME")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+      (t nil))))
+
+;; Run a child under the same architecture as the parent: an AArch64 ELF (e_machine 183) goes through find-qemu when
+;; one is found, else runs directly (a native AArch64 host, or binfmt_misc).
+(def- exec-prefix ((exe str)) -> (list str) !fs-ro
+  (let ((q (if (fx= (byte (read-file exe) 18) 183) (find-qemu) nil)))
+    (if (null q) (list exe) (list q exe))))
+
+;; Relay the bootstrapped test's output before collecting its exit status.
+(def- relay-output ((h i64)) -> bool (!io !exec)
+  (let ((line (proc-read-line h)))
+    (if (null line) t (progn (print line) (relay-output h)))))
+
+;; Retry only listener startup to avoid occasional collisions with parallel fixtures.
+(def- start ((nid i64) (port i64) (left i64)) -> (pair cluster/ClusterNode i64) (!io !net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cluster/cluster-start nid port)))))
+    (cond
+      ((eq (at r 0) 'ok) (cons (at r 1) port))
+      ((fx> left 0) (start nid (fx+ port 2) (fx- left 1)))
+      (t (error "registry listen failed")))))
+
+;; Wait for a live local target to exit when asked by the test.
+(def- stand-by () -> sym !actors
+  (recv)
+  'done)
+
+;; Allow the independent registry monitor notification to reach its mailbox.
+(def- evicted ((c cluster/ClusterNode) (name str) (left i64)) -> bool (!actors !dyn)
+  (cond
+    ((null (cluster/cluster-whereis c name)) t)
+    ((fx= left 0) nil)
+    (t (recv-timeout 10) (evicted c name (fx- left 1)))))
+
+;; Exercise repeated rebinding while both local watchers must remain reusable.
+(def- rebind ((c cluster/ClusterNode) (a (pid sym)) (b (pid sym)) (left i64)) -> bool (!actors !dyn)
+  (if (fx= left 0) t
+    (progn
+      (check "rebind first actor" (cluster/cluster-register c "service" a))
+      (check "rebind second actor" (cluster/cluster-register c "service" b))
+      (rebind c a b (fx- left 1)))))
+
+;; Old and replacement actors can exit independently without evicting the wrong name.
+(def- registry-case ((c cluster/ClusterNode) (port i64)) -> bool (!io !net !actors !dyn)
+  (let ((a (spawn stand-by nil))
+        (b (spawn stand-by nil)))
+    (check "self connection rejected" (not (cluster/cluster-connect c 201 "127.0.0.1" port (cluster/cluster-reg-pid c))))
+    (check "self connection under a different node ID rejected"
+      (not (cluster/cluster-connect c 202 "127.0.0.1" port (cluster/cluster-reg-pid c))))
+    (check "self connection cannot publish node 202" (equal (cluster/cluster-nodes c) (list 201)))
+    (check "register" (cluster/cluster-register c "service" a))
+    (check "idempotent local bind" (cluster/cluster-register c "service" a))
+    (rebind c a b 64)
+    (send a 'quit)
+    (check "lookup replacement" (equal b (cluster/cluster-whereis c "service")))
+    (send b 'quit)
+    (check "replacement exit eviction" (evicted c "service" 100))))
+
+;; Drain an ordered burst and report its exact count to the sending node.
+(def- (sink m) ((parent (pid m)) (next i64) (limit i64)) -> bool (!actors !dyn)
+  (if (fx= next limit)
+    (let ((reply (if (fx= 0 1) 'reply (list 'drained next))))
+      (send parent reply))
+    (recv-match
+      (n (check "burst sequence" (equal n next)) (sink parent (fx+ next 1) limit))
+      ((:after 10000) (error "missing burst message")))))
+
+;; Hold the ACK until the caller has observed the timeout, then send it to exercise cancellation.
+(def- silent-peer () -> sym (!net !actors !dyn)
+  (let ((parent (make-pid 201 1)))
+    (recv-match
+      ((list 'peer-hello 201 _host _port reg _names waiter)
+       (send parent 'hello-received)
+       (recv-match
+         ('ack-now (send reg (list 'peer-hello-ack 202 (self) nil waiter)) (send parent 'late-ack-sent))
+         ((:after 15000) (error "silent peer was not asked to acknowledge"))))
+      ((:after 15000) (error "silent peer did not receive hello"))))
+  (stand-by))
+
+;; The child publishes its registry, a silent peer, and its root for the monitor tests.
+(def- child ((parent-port i64)) -> i64 (!io !net !actors !try !dyn)
+  (let* ((started (start 202 (fx+ parent-port 1) 16))
+         (parent (make-pid 201 1))
+         (silent (spawn silent-peer nil)))
+    (node-connect 201 "127.0.0.1" parent-port)
+    (check "register remote service" (cluster/cluster-register (car started) "remote" (self)))
+    (send parent (list 'ready (self) (cdr started) (cluster/cluster-reg-pid (car started)) silent))
+    (sink parent 0 8192)
+    (recv-match ('quit (send silent 'quit) (cluster/cluster-stop (car started)) 0)
+      ((:after 30000) (error "parent did not finish")))))
+
+;; Repeatedly cancel monitors while leaving the target alive, yielding periodically for control I/O.
+(def- (churn m) ((target (pid m)) (n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (let ((ref (monitor target)))
+      (check "remote ref" (numberp ref))
+      (cluster/demonitor ref)
+      (if (fx= (fxand n 63) 0) (recv-timeout 1) nil)
+      (churn target (fx- n 1)))))
+
+;; Send sequential numbers and preserve order across multiple transport writes.
+(def- burst ((target (pid (or sym i64))) (n i64)) -> bool !actors
+  (if (fx= n 8192) t
+    (progn (send target n) (burst target (fx+ n 1)))))
+
+;; Verify real transport on a second process, and then check exactly one final DOWN.
+(def- distributed ((c cluster/ClusterNode) (exe str) (port i64)) -> bool (!io !fs-ro !exec !actors !dyn !net)
+  (let* ((h (proc-spawn (append (exec-prefix exe) (list "child" (str port) "--gc-size" "65536"))))
+         (info (recv-match ((list 'ready p cp rp silent) (vec p cp rp silent)) ((:after 15000) nil))))
+    (if (null info) (error "child not ready")
+      (let ((target (at info 0)) (peer-port (at info 1)) (registry (at info 2)))
+        (check "remote PID under a different node ID rejected"
+          (not (cluster/cluster-connect c 203 "127.0.0.1" peer-port registry)))
+        (check "live remote non-registry does not complete handshake"
+          (not (cluster/cluster-connect c 202 "127.0.0.1" peer-port (at info 3))))
+        (check "silent peer received the hello"
+          (recv-match ('hello-received t) ((:after 1000) nil)))
+        (check "timed-out attempt cannot publish node 202" (equal (cluster/cluster-nodes c) (list 201)))
+        (send (at info 3) 'ack-now)
+        (check "silent peer sent the late ACK" (recv-match ('late-ack-sent t) ((:after 1000) nil)))
+        (check "late ACK cannot publish node 202" (equal (cluster/cluster-nodes c) (list 201)))
+        (check "cluster connect" (cluster/cluster-connect c 202 "127.0.0.1" peer-port registry))
+        (check "snapshot contains remote service" (equal (cluster/cluster-whereis c "remote") target))
+        (churn target 4608)
+        (let ((ref (monitor target)))
+          (burst target 0)
+          (check "burst drained" (recv-match ((list 'drained 8192) t) ((:after 15000) nil)))
+          (check "no early DOWN" (recv-match
+            ((list ':DOWN _r p _reason) :when (equal p target) nil)
+            ((:after 75) t)))
+          (send target 'quit)
+          (check "final monitor" (recv-match
+            ((list ':DOWN r p reason) :when (equal p target)
+             (and (equal r ref) (or (eq reason 'normal) (eq reason ':noconnection))))
+            ((:after 10000) nil)))
+          (check "no duplicate or cancelled DOWN" (recv-match
+            ((list ':DOWN _r p _reason) :when (equal p target) nil)
+            ((:after 150) t))))
+        (check "child status" (fx= (proc-wait h) 0))
+        (check "disconnected service eviction" (evicted c "remote" 100))))))
+
+;; Require one TLS application record and retain the read-side sequence state.
+(def- read-record ((c tls/TLSConnection) (expected str)) -> tls/TLSConnection !io
+  (let ((r (tls/acr-tls-read c 5000)))
+    (if (and (not (null r)) (equal (cdr r) expected)) (car r)
+      (error "unexpected TLS record"))))
+
+;; Require a transport write before attempting the next fixture step.
+(def- write-record ((c tls/TLSConnection) (data str)) -> tls/TLSConnection !io
+  (let ((next (tls/acr-tls-write c data)))
+    (if (null next) (error "TLS fixture write failed") next)))
+
+;; Double a header to build a batch of zero-length frames in one record.
+(def- repeat-header ((header str) (doublings i64)) -> str
+  (if (fx= doublings 0) header
+    (repeat-header (cat header header) (fx- doublings 1))))
+
+;; Drain coalesced empty replies before switching back to a single outstanding RPC.
+(def- rpc-after-zero ((c tls/TLSConnection) (left i64)) -> (? (pair tls/TLSConnection str)) !io
+  (if (fx= left 0) (cluster/cluster-tls-send c "ordinary reply" 5000)
+    (rpc-after-zero (read-record c (bytes-u32 0)) (fx- left 1))))
+
+;; Exercise split and coalesced frames, then return to the public single-request API.
+(def- tls-stream ((cert str) (seed str) (pin str)) -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((srv (cluster/cluster-tls-listen 0 cert seed (lambda ((s str)) s)))
+         (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" (cluster/cluster-tls-port srv) pin 10000)))
+    (if (null conn) (error "TLS fixture connect failed")
+      (let* ((one (bytes-u32 50331648))
+             (two (bytes-u32 33554432))
+             (c1 (write-record conn (sub one 0 2)))
+             (c2 (write-record c1 (cat (sub one 2 4) "a")))
+             (c3 (write-record c2 (cat "bc" (bytes-u32 0) two "xy")))
+             (r1 (read-record c3 (cat one "abc")))
+             (r2 (read-record r1 (bytes-u32 0)))
+             (r3 (read-record r2 (cat two "xy")))
+             (rpc (rpc-after-zero (write-record r3 (repeat-header (bytes-u32 0) 10)) 1024)))
+        (if (null rpc) (error "ordinary TLS RPC must return a connection and reply")
+          (progn
+            (check "ordinary TLS RPC payload" (equal (cdr rpc) "ordinary reply"))
+            (cluster/cluster-tls-close (car rpc))
+            (cluster/cluster-tls-stop srv)))))))
+
+;; Report successful header/first-fragment writes and timestamp both pauses before the final write.
+(def- delayed-reply ((lfd i64) (cert str) (seed str) (parent (pid (list i64)))) -> bool (!io !fs-ro !actors)
+  (let ((c (tls/acr-tls-accept lfd cert seed 10000)))
+    (if (null c) nil
+      (let* ((r (read-record c (bytes-u32 0)))
+             (hdr (write-record r (bytes-u32 50331648)))
+             (start1 (sys-time-ns))
+             (_pause1 (recv-timeout 120))
+             (end1 (sys-time-ns))
+             (a (write-record hdr "a"))
+             (start2 (sys-time-ns))
+             (_pause2 (recv-timeout 120))
+             (end2 (sys-time-ns))
+             (bc (tls/acr-tls-write a "bc")))
+        (cluster/cluster-tls-close (if (null bc) a bc))
+        (send parent (list start1 end1 start2 end2))))))
+
+;; The client timeout must apply across all TLS records, not once per read.
+(def- tls-budget ((cert str) (seed str) (pin str)) -> bool (!io !fs-ro !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         ((parent (pid (list i64))) (self))
+         (_srv (spawn (lambda () (delayed-reply lfd cert seed parent)) nil))
+         (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" (cdr lp) pin 10000)))
+    (if (null conn) (error "TLS budget connect failed")
+      (let* ((start (sys-time-ns))
+             (r (cluster/cluster-tls-send conn "" 200))
+             (elapsed (fx- (sys-time-ns) start)))
+        (if (null r) nil (cluster/cluster-tls-close (car r)))
+        (check "deadline shared by TLS fragments" (null r))
+        (check "TLS read waited for its deadline" (and (fx>= elapsed 200000000) (fx< elapsed 1000000000)))
+        (recv-match
+          ((list start1 end1 start2 end2)
+           (check "both server pauses elapsed" (and (fx>= (fx- end1 start1) 120000000) (fx>= (fx- end2 start2) 120000000)))
+           (check "first fragment in budget, final fragment delayed past it"
+             (and (fx< (fx- start2 start) 200000000) (fx> (fx- end2 start) 200000000))))
+          ((:after 5000) (error "TLS server did not finish both pauses")))
+        (net/acr-tcp-close lfd)))))
+
+;; Exercise both transports after the entry point has installed the fixture cookie.
+(def- run-parent ((exe str)) -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
+  (let* ((base (fx+ 31500 (fxand (fxshr (sys-time-ns) 10) 1023)))
+         (prelisten (spawn stand-by nil))
+         (started (start 201 base 16))
+         (c (car started))
+         (cert (tls/acr-tls-self-signed-cert))
+         (pin (tls/acr-tls-cert-pubkey (car cert))))
+    (registry-case c (cdr started))
+    (check "register pre-listen PID" (cluster/cluster-register c "prelisten" prelisten))
+    (send prelisten 'quit)
+    (check "pre-listen PID eviction" (evicted c "prelisten" 100))
+    (distributed c exe (cdr started))
+    (check "stop registry" (cluster/cluster-stop c))
+    (if (null pin) (error "fixture certificate missing pin")
+      (progn
+        (check "TLS pipelined stream" (tls-stream (car cert) (cdr cert) pin))
+        (tls-budget (car cert) (cdr cert) pin)))
+    (print "PASS t_hunt_acr_cluster: registry, 4608 cancellations, 8192 ordered messages, TLS stream and budget")
+    0))
+
+;; Re-exec the parent with a fixture cookie so neither architecture needs caller environment setup.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
+  (let* ((args (sys-argv))
+         (exe (car args))
+         (mode (if (fx>= (len args) 2) (nth 1 args) "")))
+    (cond
+      ((equal mode "child") (child (int (nth 2 args))))
+      ((equal mode "--parent") (run-parent exe))
+      (t
+       (let* ((cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_cluster_test_cookie_01234567")
+                     (append (exec-prefix exe) (cons "--parent" (cdr args)))))
+              (h (proc-spawn cmd)))
+         (relay-output h)
+         (proc-wait h))))))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; case literal keys are compared with the newtype scrutinee: message 13.
+(newtype UserId i64)
+(def f ((u UserId)) -> i64 (case u (1 10) (t 20)))
+(def main () (f (make-userid 1)))

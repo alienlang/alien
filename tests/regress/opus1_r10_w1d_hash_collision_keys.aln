@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R10 audit of 56469d89 hash-guarded HAMT leaves under full 64-bit hash collisions: vector keys that differ
+;; only past the 32 hashed slots, pairs that differ only past hash depth 16, and future keys (one constant hash) all
+;; land in collision buckets, where rt_w1d_key_eq must still separate them on put, lookup, overwrite and delete.
+
+;; Builds the list (n-1 ... 0) of n copies of x.
+(def fill (n x acc)
+  (if (<= n 0) acc (fill (- n 1) x (cons x acc))))
+
+;; 40-slot vector key equal to every other key in its first 32 slots (identical hash), distinct at slot 35.
+(def wide-key (i)
+  (apply vec (append (fill 35 7 nil) (list i 0 0 0 0))))
+
+;; Pair chain of depth 24 whose leaf (past hash depth 16) is i, so every key shares one hash.
+(def deep-key (i)
+  (deep-loop 24 (list i)))
+
+;; Worker of `deep-key`.
+(def deep-loop (n x)
+  (if (<= n 0) x (deep-loop (- n 1) (cons x nil))))
+
+;; Inserts keys lo..hi built by kind k with value i * mul.
+(def put-all (m k lo hi mul)
+  (if (> lo hi) m (put-all (map-put m (if (eq k 'wide) (wide-key lo) (deep-key lo)) (* lo mul)) k (+ lo 1) hi mul)))
+
+;; Counts keys lo..hi whose lookup through a fresh equal copy is not i * mul.
+(def bad-all (m k lo hi mul acc)
+  (if (> lo hi)
+    acc
+    (bad-all m k (+ lo 1) hi mul
+      (if (equal (map-get m (if (eq k 'wide) (wide-key lo) (deep-key lo))) (* lo mul)) acc (+ acc 1)))))
+
+;; Deletes keys lo..hi by fresh equal copies.
+(def del-all (m k lo hi)
+  (if (> lo hi) m (del-all (map-del m (if (eq k 'wide) (wide-key lo) (deep-key lo))) k (+ lo 1) hi)))
+
+;; Runs the collision-bucket scenario for one key kind, returning counters.
+(def run-kind (k n)
+  (let* ((m1 (put-all (make-map) k 0 (- n 1) 1))
+         (m2 (put-all m1 k 0 (- n 1) 5))
+         (m3 (del-all m2 k 0 (- (fx/ n 2) 1))))
+    (list (len (map-keys m1)) (bad-all m1 k 0 (- n 1) 1 0) (len (map-keys m2)) (bad-all m2 k 0 (- n 1) 5 0)
+          (len (map-keys m3)) (bad-all m3 k (fx/ n 2) (- n 1) 5 0) (map-get m3 (if (eq k 'wide) (wide-key 0) (deep-key 0))))))
+
+;; Future keys share one constant hash; equality is identity.
+(def future-keys ()
+  (let* ((f1 (future 1))
+         (f2 (future 2))
+         (f3 (future 3))
+         (m (map-put (map-put (map-put (make-map) f1 'a) f2 'b) (list f3) 'c)))
+    (list (len (map-keys m)) (map-get m f1) (map-get m f2) (map-get m f3) (map-get m (list f3)) (map-get m (list f2))
+          (len (map-keys (map-del m f1))) (map-get (map-del m f1) f2))))
+
+;; Collects every scenario.
+(def main ()
+  (list (run-kind 'wide 40) (run-kind 'deep 40) (future-keys)))

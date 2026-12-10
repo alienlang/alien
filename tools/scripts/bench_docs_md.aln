@@ -1,0 +1,2329 @@
+;;; tools/scripts/bench_docs_md.aln -- Markdown table and summary builders for update-bench-docs
+
+(module bench_docs_md
+  (export build-highlights-speed build-highlights-tokens build-highlights-conc build-headline-table
+          build-steady-summary build-steady-table build-verif-table build-token-table
+          build-code-table build-concurrency-table build-concurrency-summary build-ml-table
+          build-ml-summary build-ml-infer-summary build-ml-headline)
+  (import str :as s)
+  (import sjson :as j)
+  (import bench_docs_common)
+
+  ;; ===========================================================================
+  ;; Private JSON Binding Macros
+  ;; ===========================================================================
+
+  ;; Binds multiple non-negative integer fields from JSON map m via (valid-nonneg-int (jget-raw m key)).
+  (defmacro let-jints (m specs &rest body)
+    (let ((go (lambda (self mv xs acc)
+                (if (null xs)
+                  (reverse acc)
+                  (let ((sp (car xs)))
+                    (funcall self self mv (cdr xs)
+                      (cons `(,(car sp) (valid-nonneg-int (jget-raw ,mv ,(cadr sp)))) acc)))))))
+      `(let ((m# ,m))
+         (let ,(funcall go go `m# specs nil)
+           ,@body))))
+
+  ;; Binds Alien and PyTorch float metrics from ml.training: ((al-var pt-var wkey fkey) ...).
+  (defmacro let-ml-train (ml specs &rest body)
+    (let ((go (lambda (self mv xs acc)
+                (if (null xs)
+                  (reverse acc)
+                  (let ((sp (car xs)))
+                    (funcall self self mv (cdr xs)
+                      (cons `(,(cadr sp) (get-ml-train-f64 ,mv "pytorch" ,(nth 2 sp) ,(nth 3 sp)))
+                            (cons `(,(car sp) (get-ml-train-f64 ,mv "alien" ,(nth 2 sp) ,(nth 3 sp))) acc))))))))
+      `(let ((ml# ,ml))
+         (let ,(funcall go go `ml# specs nil)
+           ,@body))))
+
+  ;; ===========================================================================
+  ;; Markdown Builders (1-4): Highlights, Headline Table, Steady Summary
+  ;; ===========================================================================
+
+  ;; Computes finite positive ratio num/den strictly below 1e9, or nil if invalid or overflowing.
+  (def- safe-ratio (num den)
+    (if (and (pos-f64-p num) (pos-f64-p den))
+      (let ((r (f64/ num den)))
+        (if (and (f64-finite-p r) (f64> r 0.0) (f64< r 1.0e9)) r nil))
+      nil))
+
+  ;; Computes finite positive ratio num/den from positive exact ints via int->finite-f64-opt, or nil on overflow.
+  (def- safe-int-ratio (num den)
+    (if (and (pos-int-p num) (pos-int-p den))
+      (safe-ratio (int->finite-f64-opt num) (int->finite-f64-opt den))
+      nil))
+
+  ;; Computes finite non-negative ratio num/den from non-negative num and positive den exact ints, or nil on overflow.
+  (def- safe-nonneg-int-ratio (num den)
+    (if (and (not (null num)) (>= num 0) (pos-int-p den))
+      (let ((nf (int->finite-f64-opt num))
+            (df (int->finite-f64-opt den)))
+        (if (and (not (null nf)) (not (null df)) (f64> df 0.0))
+          (let ((r (f64/ nf df)))
+            (if (and (f64-finite-p r) (f64< r 1.0e9)) r nil))
+          nil))
+      nil))
+
+  ;; Formats a non-negative integer via fmt-k-exact, falling back to fmt-int-compact on f64 overflow.
+  (def- safe-fmt-k-exact (n)
+    (if (null (int->finite-f64-opt n))
+      (fmt-int-compact n)
+      (fmt-k-exact n)))
+
+  ;; Formats a non-negative integer via fmt-count-short, falling back to fmt-int-compact on f64 overflow.
+  (def- safe-fmt-count-short (n)
+    (if (null (int->finite-f64-opt n))
+      (fmt-int-compact n)
+      (fmt-count-short n)))
+
+  ;; Collects positive finite compile speedup ratios other/al for all valid (al, other) pairs.
+  (def- collect-compile-ratios (al-list other-list acc)
+    (if (null al-list)
+      (reverse acc)
+      (let ((al (car al-list)))
+        (collect-compile-ratios (cdr al-list) other-list
+          (if (pos-f64-p al)
+            (collect-compile-ratios-inner al other-list acc)
+            acc)))))
+
+  ;; Inner loop computing finite other/al ratios against a single Alien compile time al.
+  (def- collect-compile-ratios-inner (al others acc)
+    (if (null others)
+      acc
+      (let ((r (safe-ratio (car others) al)))
+        (collect-compile-ratios-inner al (cdr others)
+          (if (null r) acc (cons r acc))))))
+
+  ;; Returns finite compile ratios peer/al for every positive Alien tier when all tiers beat peer by >= 1.05, else nil.
+  (def- compile-peer-sweep-ratios (al-list peer-ms)
+    (let ((valid-als (lfilter-map (lambda (v) (if (pos-f64-p v) v nil)) al-list)))
+      (if (or (null valid-als) (not (pos-f64-p peer-ms)))
+        nil
+        (let ((rs (collect-compile-ratios valid-als (list peer-ms) nil)))
+          (if (and (fx= (length rs) (length valid-als))
+                   (f64-ge (list-min-f64 rs) 1.05))
+            rs
+            nil)))))
+
+  ;; Collects finite steady-state speedup ratios target/alien_o2 across workloads where both arms are positive.
+  (def- collect-vm-ratios (results workloads arm acc)
+    (if (null workloads)
+      (reverse acc)
+      (let* ((w (car workloads))
+             (tv (get-workload-ms results w arm))
+             (av (get-workload-ms results w "alien_o2"))
+             (r (safe-ratio tv av)))
+        (collect-vm-ratios results (cdr workloads) arm
+          (if (null r) acc (cons r acc))))))
+
+  ;; Formats a list of items as "a", "a and b", or "a, b, and c".
+  (def- join-comma-and (xs)
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      ((null (cddr xs)) (cat (car xs) " and " (cadr xs)))
+      (t (cat (string-join (list-init xs) ", ") ", and " (list-last xs)))))
+
+  ;; Formats a positive speedup ratio range "lo x" or "lo x-hi x" from a non-empty f64 list.
+  (def- fmt-ratio-span-1 (ratios)
+    (let ((lo (fmt1 (list-min-f64 ratios)))
+          (hi (fmt1 (list-max-f64 ratios))))
+      (if (equal lo hi)
+        (cat lo "x")
+        (cat lo "x" (u-ndash) hi "x"))))
+
+  ;; Classifies Alien -O2 vs arm across workloads into #(all label) for a >= 1.05x sweep, #(some label) for partial wins, or nil.
+  (def- speed-peer-entry (results workloads arm label show-span)
+    (let ((ratios (collect-vm-ratios results workloads arm nil)))
+      (cond
+        ((and (fx= (length ratios) (length workloads)) (f64-ge (list-min-f64 ratios) 1.05))
+         (vec 'all (if show-span (cat label " (**" (fmt-ratio-span-1 ratios) "**)") label)))
+        ((and (not (null ratios)) (f64-ge (list-max-f64 ratios) 1.05))
+         (vec 'some (cat label " (up to **" (fmt1 (list-max-f64 ratios)) "x**)")))
+        (t nil))))
+
+  ;; Builds the HIGHLIGHTS_SPEED parent bullet and 1-result-per-line compile/runtime sub-bullets for README.md.
+  (def build-highlights-speed (results)
+    (let* ((c-a1 (get-compile-ms results "alien_pure"))
+           (c-a2 (get-compile-ms results "alien_o2"))
+           (c-c2 (get-compile-ms results "c_o2"))
+           (c-ro (get-compile-ms results "rust_o"))
+           (c2-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-c2))
+           (ro-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-ro))
+           (comp-ratios (append c2-rs ro-rs))
+           (comp-peers (keep-some
+                         (list (if (null c2-rs) nil "C `-O2`")
+                               (if (null ro-rs) nil "Rust `-O`"))))
+           (comp-line (if (and (not (null comp-ratios))
+                               (not (null comp-peers)))
+                        (let ((cold-note (if (and (pos-f64-p c-a1) (f64< c-a1 1.0e9))
+                                           (cat " (**~" (s/fmt-commas (round-even-int c-a1)) " ms** cold)")
+                                           "")))
+                          (cat "  - Compiles **" (fmt-ratio-span-1 comp-ratios) " faster** than "
+                               (string-join comp-peers " / ") cold-note))
+                        "  - Compiles directly to static zero-libc ELF64"))
+           (w3 (list "parse_audit" "eval_symbolic" "parallel_batch"))
+           (entries (keep-some
+                      (list (speed-peer-entry results w3 "c_o2" "C `-O2`" nil)
+                            (speed-peer-entry results w3 "rust_o" "Rust `-O`" t)
+                            (speed-peer-entry results w3 "go" "Go" nil)
+                            (speed-peer-entry results w3 "node" "Node" nil)
+                            (speed-peer-entry results w3 "erlang" "Erlang" nil)
+                            (speed-peer-entry results w3 "python" "Python" nil))))
+           (all-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'all) (at e 1) nil)) entries))
+           (some-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'some) (at e 1) nil)) entries))
+           (rt-line (cond
+                      ((and (not (null all-wins)) (null some-wins))
+                       (cat "  - Beats " (join-comma-and all-wins)
+                            " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      ((not (null all-wins))
+                       (cat "  - Beats " (join-comma-and all-wins)
+                            " across [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      ((not (null some-wins))
+                       (cat "  - Beats " (join-comma-and some-wins)
+                            " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      (t
+                       "  - Native `-O2` tier for [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))))
+      (cat "- **Fast Compilation & Native Speed:**\n" comp-line "\n" rt-line)))
+
+  ;; Collects positive integer metric values for all non-Alien languages in a list.
+  (def- collect-other-code-ints (results langs primary fallback acc)
+    (if (null langs)
+      (reverse acc)
+      (let ((v (get-code-int results (car langs) primary fallback)))
+        (collect-other-code-ints results (cdr langs) primary fallback
+          (if (pos-int-p v) (cons v acc) acc)))))
+
+  ;; Collects #(label val ratio) vectors for systems languages present with finite metric ratios >= 1.05 over a-val.
+  (def- collect-sys-metric-entries (results specs a-val primary fallback acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (v (get-code-int results (car sp) primary fallback))
+             (r (safe-int-ratio v a-val)))
+        (collect-sys-metric-entries results (cdr specs) a-val primary fallback
+          (if (and (not (null r)) (f64-ge r 1.05))
+            (cons (vec (cdr sp) v r) acc)
+            acc)))))
+
+  ;; Formats a non-empty integer list as a single safe-fmt-k-exact value or "lo-hi" en-dash range.
+  (def- fmt-k-span (vals)
+    (let ((lo (safe-fmt-k-exact (s/min-i64 vals)))
+          (hi (safe-fmt-k-exact (s/max-i64 vals))))
+      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+
+  ;; Builds the HIGHLIGHTS_TOKENS parent bullet and 1-result-per-line token/LOC sub-bullets for README.md.
+  (def build-highlights-tokens (results)
+    (let* ((a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
+           (a-loc (get-code-int results "alien" "code_loc" "loc"))
+           (others (list "python" "erlang" "node" "go" "rust" "c"))
+           (other-toks (collect-other-code-ints results others "code_est_llm_tokens" "est_llm_tokens" nil))
+           (is-lowest (and (pos-int-p a-tok) (not (null other-toks)) (< a-tok (s/min-i64 other-toks))))
+           (sys-specs (list (cons "go" "Go") (cons "rust" "Rust") (cons "c" "C")))
+           (tok-entries (collect-sys-metric-entries results sys-specs a-tok "code_est_llm_tokens" "est_llm_tokens" nil))
+           (loc-entries (collect-sys-metric-entries results sys-specs a-loc "code_loc" "loc" nil))
+           (loc-line (if (not (null loc-entries))
+                       (let ((loc-names (lmap (lambda (e) (at e 0)) loc-entries))
+                             (loc-ratios (lmap (lambda (e) (at e 2)) loc-entries)))
+                         (cat "  - **" (fmt-ratio-span-1 loc-ratios) " fewer LOC** than "
+                              (join-comma-and loc-names)))
+                       nil))
+           (title (if (and is-lowest (not (null tok-entries)))
+                    "Lowest Token Cost"
+                    "Compact Footprint"))
+           (parent (cat "- **Zero Syntax Overhead & " title ":**"))
+           (sub-lines
+             (cond
+               ((and (pos-int-p a-tok) (not (null tok-entries)))
+                (let ((tok-names (lmap (lambda (e) (at e 0)) tok-entries))
+                      (tok-vals (lmap (lambda (e) (at e 1)) tok-entries))
+                      (tok-ratios (lmap (lambda (e) (at e 2)) tok-entries)))
+                  (keep-some
+                    (list (cat "  - **" (fmt-ratio-span-1 tok-ratios) " fewer LLM tokens** (**"
+                               (safe-fmt-k-exact a-tok) "** vs " (fmt-k-span tok-vals) ") than "
+                               (join-comma-and tok-names))
+                          loc-line))))
+               ((pos-int-p a-tok)
+                (keep-some
+                  (list (cat "  - Pure S-expression ASTs keep `mini_alien` to **"
+                             (safe-fmt-k-exact a-tok) " LLM tokens**")
+                        loc-line)))
+               ((not (null loc-line))
+                (list loc-line
+                      "  - Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate"))
+               (t
+                (list "  - Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate")))))
+      (string-join (cons parent sub-lines) "\n")))
+
+  ;; Formats one millisecond cell with 1 decimal and "ms", or "n/a".
+  (def- single-ms-1 (v)
+    (if (null v) "n/a" (cat (fmt-ms v 1) " ms")))
+
+  ;; Formats the combined Code Tokens / LOC / Binary entry in HEADLINE_TABLE.
+  (def- headline-code-bin-cell (results lkey bin-str)
+    (let ((tok (get-code-int results lkey "code_est_llm_tokens" "est_llm_tokens"))
+          (cloc (get-code-int results lkey "code_loc" "loc")))
+      (if (and (null tok) (null cloc))
+        "n/a"
+        (let* ((p3 (if (and (stringp bin-str) (fx> (len bin-str) 0)) (list bin-str) nil))
+               (p2 (if (not (null cloc)) (cons (cat (s/fmt-commas cloc) " LOC") p3) p3))
+               (parts (if (not (null tok)) (cons (cat (safe-fmt-k-exact tok) " tok") p2) p2)))
+          (string-join parts " / ")))))
+
+  ;; Formats Alien -O1 / -O2 headline timing pair bolded when present, or unbolded n/a.
+  (def- headline-alien-pair (a b)
+    (let ((p (fmt-pair-ms a b nil)))
+      (if (equal p "n/a")
+        "Alien -O1 / -O2: n/a"
+        (cat "**Alien -O1 / -O2 " p "**"))))
+
+  ;; Formats one HEADLINE_TABLE metric as a bold top-level bullet with a middle-dot peer sub-bullet.
+  (def- headline-nested (title alien-val peers)
+    (cat "- **" title ":** " alien-val "\n  - "
+         (string-join peers (cat " " (u-mdot) " "))))
+
+  ;; Formats one pure steady-state runtime workload as a nested bullet pair for HEADLINE_TABLE.
+  (def- headline-w-item (results title wkey node-lbl py-lbl)
+    (headline-nested title
+      (headline-alien-pair (get-workload-ms results wkey "alien_pure")
+        (get-workload-ms results wkey "alien_o2"))
+      (list (cat "C: " (fmt-pair-ms (get-workload-ms results wkey "c_o0")
+                         (get-workload-ms results wkey "c_o2") nil))
+            (cat "Rust: " (fmt-pair-ms (get-workload-ms results wkey "rust_o0")
+                            (get-workload-ms results wkey "rust_o") nil))
+            (cat "Go: " (single-ms-1 (get-workload-ms results wkey "go")))
+            (cat node-lbl ": " (single-ms-1 (get-workload-ms results wkey "node")))
+            (cat "Erlang: " (single-ms-1 (get-workload-ms results wkey "erlang")))
+            (cat py-lbl ": " (single-ms-1 (get-workload-ms results wkey "python"))))))
+
+  ;; Formats the live-codegen dynamic-codegen runtime workload as a nested bullet pair for HEADLINE_TABLE.
+  (def- headline-live-codegen-item (results)
+    (let* ((lc-ss (get-workload-ms results "live_codegen" "alien_pure"))
+           (lc-1shot (get-workload-ms results "live_codegen" "alien_jit_1shot"))
+           (lc-al (cond
+                    ((and (not (null lc-ss)) (not (null lc-1shot)))
+                     (cat "**Alien " (fmt-ms lc-ss 1) " ms** *(1-shot " (fmt-ms lc-1shot 1) " ms)*"))
+                    ((not (null lc-ss)) (cat "**Alien " (fmt-ms lc-ss 1) " ms**"))
+                    (t "Alien: n/a"))))
+      (headline-nested "Runtime: live-codegen (20 fns x 50k)<sup>1</sup>" lc-al
+        (list (cat "C: " (fmt-pair-ms (get-workload-ms results "live_codegen" "c_o0")
+                           (get-workload-ms results "live_codegen" "c_o2") nil))
+              (cat "Rust: " (fmt-pair-ms (get-workload-ms results "live_codegen" "rust_o0")
+                              (get-workload-ms results "live_codegen" "rust_o") nil))
+              (cat "Go: " (single-ms-1 (get-workload-ms results "live_codegen" "go")))
+              (cat "Node.js: " (single-ms-1 (get-workload-ms results "live_codegen" "node")))
+              (cat "Erlang: " (single-ms-1 (get-workload-ms results "live_codegen" "erlang")))
+              (cat "Python: " (single-ms-1 (get-workload-ms results "live_codegen" "python")))))))
+
+  ;; Formats the Lean 4 verification and static-hazards metric as a nested bullet pair for HEADLINE_TABLE.
+  (def- headline-verif-item (verif)
+    (let* ((lean (j/jget-map verif "lean4_formal_verification" (map)))
+           (surface (j/jget-map verif "static_verification_surface" (map)))
+           (al-lean (j/jget-map lean "alien" (map)))
+           (c11-lean (j/jget-map lean "c11_model" (map)))
+           (al-loc (valid-nonneg-int (jget-raw al-lean "proofs_lean_loc")))
+           (al-hyps (valid-nonneg-int (jget-raw al-lean "total_hypotheses_7_theorems")))
+           (al-haz (compute-static-hazards (jget-raw surface "alien")))
+           (c-vloc (valid-nonneg-int (jget-raw c11-lean "model_and_proofs_lean_loc")))
+           (c-vhyps (valid-nonneg-int (jget-raw c11-lean "total_hypotheses_7_theorems")))
+           (c-haz (compute-static-hazards (jget-raw surface "c")))
+           (haz-cell (lambda (k pfx)
+                       (let ((h (compute-static-hazards (jget-raw surface k))))
+                         (if (not (null h)) (cat pfx (s/fmt-commas h)) "n/a"))))
+           (v-al (if (and (not (null al-loc)) (not (null al-hyps)) (not (null al-haz)))
+                   (cat "**Alien " (s/fmt-commas al-loc) " LOC / " (str al-hyps) " / " (s/fmt-commas al-haz) "**")
+                   "Alien: n/a"))
+           (v-c (if (and (not (null c-vloc)) (not (null c-vhyps)) (not (null c-haz)))
+                  (cat (s/fmt-commas c-vloc) " LOC / " (str c-vhyps) " / " (s/fmt-commas c-haz))
+                  "n/a")))
+      (headline-nested "Lean 4 Verify (7 thms / hyps / hazards)" v-al
+        (list (cat "C: " v-c)
+              (cat "Rust: " (funcall haz-cell "rust" "manual / "))
+              (cat "Go: " (funcall haz-cell "go" "no verifier / "))
+              (cat "Node.js: " (funcall haz-cell "node" "no verifier / "))
+              (cat "Erlang: " (funcall haz-cell "erlang" "no verifier / "))
+              (cat "Python: " (funcall haz-cell "python" "no verifier / "))))))
+
+  ;; Formats the Code Tokens / LOC / Binary metric as a nested bullet pair for HEADLINE_TABLE.
+  (def- headline-code-item (results)
+    (let* ((a1-b (get-compile-bytes results "alien_pure"))
+           (a2-b (get-compile-bytes results "alien_o2"))
+           (a-bin-sz (cond
+                       ((and (pos-int-p a1-b) (pos-int-p a2-b))
+                        (let ((lo-b (if (< a1-b a2-b) a1-b a2-b))
+                              (hi-b (if (> a1-b a2-b) a1-b a2-b)))
+                          (if (< hi-b 1000000)
+                            (let ((lo-k (fmt0 (f64/ (f64 lo-b) 1000.0)))
+                                  (hi-k (fmt0 (f64/ (f64 hi-b) 1000.0))))
+                              (if (equal lo-k hi-k)
+                                (cat lo-k " KB")
+                                (cat lo-k (u-ndash) hi-k " KB")))
+                            (let ((lo-s (safe-fmt-bytes-si lo-b t))
+                                  (hi-s (safe-fmt-bytes-si hi-b t)))
+                              (if (equal lo-s hi-s) lo-s (cat lo-s (u-ndash) hi-s))))))
+                       ((pos-int-p a1-b) (safe-fmt-bytes-si a1-b t))
+                       ((pos-int-p a2-b) (safe-fmt-bytes-si a2-b t))
+                       (t nil)))
+           (a-bin (if (null a-bin-sz) nil (cat a-bin-sz " static ELF64")))
+           (a-max (cond
+                    ((and (pos-int-p a1-b) (pos-int-p a2-b)) (if (> a1-b a2-b) a1-b a2-b))
+                    ((pos-int-p a1-b) a1-b)
+                    ((pos-int-p a2-b) a2-b)
+                    (t nil)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (go-b (get-compile-bytes results "go"))
+           (rs-b (get-compile-bytes results "rust_o"))
+           (bin-note (if (and (pos-int-p a-max) (pos-int-p go-b) (pos-int-p rs-b)
+                              (< a-max go-b) (< a-max rs-b)
+                              (pos-int-p c-b) (< c-b a-max))
+                       " *(compact native vs Go/Rust; 2nd only to C+libc)*"
+                       ""))
+           (opt-bin (lambda (arm compact)
+                      (let ((b (get-compile-bytes results arm)))
+                        (if (pos-int-p b) (safe-fmt-bytes-si b compact) nil))))
+           (c-bin (let ((s (funcall opt-bin "c_o2" t)))
+                    (if (null s) nil (cat s " (dynamic libc)"))))
+           (erl-bin (let ((s (funcall opt-bin "erlang" t)))
+                      (if (null s) nil (cat s " (.beam + BEAM VM)"))))
+           (a-raw (headline-code-bin-cell results "alien" a-bin))
+           (a-lbl (if (equal a-raw "n/a") "Alien: n/a" (cat "**Alien " a-raw "**" bin-note))))
+      (headline-nested "Code Tokens / LOC / Binary" a-lbl
+        (list (cat "C: " (headline-code-bin-cell results "c" c-bin))
+              (cat "Rust: " (headline-code-bin-cell results "rust" (funcall opt-bin "rust_o" nil)))
+              (cat "Go: " (headline-code-bin-cell results "go" (funcall opt-bin "go" nil)))
+              (cat "Node.js: " (headline-code-bin-cell results "node" nil))
+              (cat "Erlang: " (headline-code-bin-cell results "erlang" erl-bin))
+              (cat "Python: " (headline-code-bin-cell results "python" nil))))))
+
+  ;; Builds the 7-language HEADLINE_TABLE nested-bullet Markdown block for README.md (compile and runtime separate).
+  (def build-headline-table (results verif)
+    (let* ((py-short (get-py-short results))
+           (go-ver (get-go-version-short results "go"))
+           (node-lbl (get-node-label results))
+           (erl-ver (get-erlang-label results "BEAM OTP"))
+           (pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
+           (pb-kv (parse-out-kv (get-workload-out results "parallel_batch")))
+           (pa-nodes (j/jget-int pa-kv "nodes" 0))
+           (pa-desc (if (> pa-nodes 0) (cat (safe-fmt-count-short pa-nodes) " nodes") "Mini-Alien corpus"))
+           (pb-files (j/jget-int pb-kv "files" 56))
+           (pb-nodes (j/jget-int pb-kv "nodes" 0))
+           (pb-desc (if (> pb-nodes 0)
+                      (cat (str pb-files) " files, " (safe-fmt-count-short pb-nodes) " nodes")
+                      (cat (str pb-files) " files"))))
+      (string-join
+        (list
+          (headline-nested "Cold Compile"
+            (headline-alien-pair (get-compile-ms results "alien_pure")
+              (get-compile-ms results "alien_o2"))
+            (list (cat "C -O0 / -O2: " (fmt-pair-ms (get-compile-ms results "c_o0")
+                                         (get-compile-ms results "c_o2") nil))
+                  (cat "Rust -O0 / -O: " (fmt-pair-ms (get-compile-ms results "rust_o0")
+                                           (get-compile-ms results "rust_o") nil))
+                  (cat "Go (" go-ver "): " (single-ms-1 (get-compile-ms results "go")))
+                  (cat "Erlang (" erl-ver "): " (single-ms-1 (get-compile-ms results "erlang")))))
+          (headline-w-item results (cat "Runtime: parse-audit (" pa-desc ")")
+            "parse_audit" node-lbl (cat "Python (" py-short ")"))
+          (headline-w-item results "Runtime: eval-symbolic (50k TCO + HAMT)"
+            "eval_symbolic" "Node.js" "Python")
+          (headline-w-item results (cat "Runtime: parallel-batch (" pb-desc ")")
+            "parallel_batch" "Node.js" "Python")
+          (headline-live-codegen-item results)
+          (headline-verif-item verif)
+          (headline-code-item results))
+        "\n")))
+
+  ;; Counts how many elements in rs satisfy pred.
+  (def- count-ratios-loop (rs pred acc)
+    (if (null rs)
+      acc
+      (count-ratios-loop (cdr rs) pred (if (funcall pred (car rs)) (fx+ acc 1) acc))))
+
+  ;; Formats one compiled rival comparison clause for STEADY_SUMMARY into #(kind text) or nil when absent.
+  (def- steady-compiled-peer (results w3 arm label detail)
+    (let ((ratios (collect-vm-ratios results w3 arm nil)))
+      (if (null ratios)
+        nil
+        (let* ((m (length ratios))
+               (wins (count-ratios-loop ratios (lambda (r) (f64-ge r 1.05)) 0))
+               (losses (count-ratios-loop ratios (lambda (r) (f64-le (f64* r 1.05) 1.0)) 0)))
+          (cond
+            ((fx= wins m)
+             (vec 'beat (cat label " by **" (fmt-ratio-span-1 ratios) "**" detail)))
+            ((and (fx= wins 0) (fx= losses m))
+             (vec 'trail label))
+            ((and (fx= wins 0) (fx= losses 0))
+             (vec 'parity label))
+            ((fx= wins 0)
+             (vec 'mix (cat "trails " label " on " (str losses) "/" (str m)
+                            (if (fx= m 1) " workload" " workloads"))))
+            ((fx> losses 0)
+             (vec 'mix (cat "wins **" (str wins) "/" (str m) "** workloads vs " label
+                            " (up to **" (fmt1 (list-max-f64 ratios)) "x**; trails on "
+                            (str losses) ")")))
+            (t
+             (vec 'mix (cat "wins **" (str wins) "/" (str m) "** workloads vs " label
+                            " (up to **" (fmt1 (list-max-f64 ratios)) "x**)"))))))))
+
+  ;; Builds Bullet 1 of STEADY_SUMMARY comparing Alien -O2 against compiled rivals (Rust, C, Go).
+  (def- steady-compiled-bullet (results w3 corpus-phrase)
+    (let* ((pb-a2 (get-workload-ms results "parallel_batch" "alien_o2"))
+           (pb-ro (get-workload-ms results "parallel_batch" "rust_o"))
+           (pb-r (safe-ratio pb-ro pb-a2))
+           (rust-det (if (and (not (null pb-r)) (f64-ge pb-r 1.05))
+                       (cat " (**" (fmt1 pb-a2) " ms** vs " (fmt1 pb-ro) " ms on `parallel-batch`)")
+                       ""))
+           (entries (keep-some
+                      (list (steady-compiled-peer results w3 "rust_o" "`rustc -O`" rust-det)
+                            (steady-compiled-peer results w3 "c_o2" "`gcc -O2`" "")
+                            (steady-compiled-peer results w3 "go" "Go" ""))))
+           (beats (lfilter-map (lambda (e) (if (eq (at e 0) 'beat) (at e 1) nil)) entries))
+           (mixes (lfilter-map (lambda (e) (if (eq (at e 0) 'mix) (at e 1) nil)) entries))
+           (parities (lfilter-map (lambda (e) (if (eq (at e 0) 'parity) (at e 1) nil)) entries))
+           (trails (lfilter-map (lambda (e) (if (eq (at e 0) 'trail) (at e 1) nil)) entries))
+           (segs (keep-some
+                   (append
+                     (list (if (null beats) nil (cat "beats " (join-comma-and beats))))
+                     (append mixes
+                             (list (if (null parities) nil (cat "runs alongside " (join-comma-and parities)))
+                                   (if (null trails) nil (cat "trails " (join-comma-and trails)))))))))
+      (if (null segs)
+        nil
+        (cat "- **Compiled rivals (" corpus-phrase "):** Alien `-O2` " (string-join segs "; ") "."))))
+
+  ;; Builds Bullet 2 of STEADY_SUMMARY comparing Alien -O2 against Node.js, Erlang/BEAM, and Python.
+  (def- steady-vm-bullet (results w3)
+    (let* ((mk (lambda (arm label)
+                 (let ((rs (collect-vm-ratios results w3 arm nil)))
+                   (if (and (not (null rs)) (f64-ge (list-min-f64 rs) 1.05))
+                     (cat label " by **" (fmt-ratio-span-1 rs) "**")
+                     nil))))
+           (bits (keep-some
+                   (list (funcall mk "node" "Node.js")
+                         (funcall mk "erlang" "Erlang/BEAM")
+                         (funcall mk "python" "Python")))))
+      (if (null bits)
+        nil
+        (cat "- **Managed & dynamic rivals:** Beats " (join-comma-and bits)
+             " across steady-state workloads."))))
+
+  ;; Formats one single-peer cold-compile speedup clause from finite >= 1.05 ratios via fmt-ratio-span-1, or nil.
+  (def- steady-compile-peer-clause (c-a1 c-a2 peer-ms label)
+    (let* ((r1 (safe-ratio peer-ms c-a1))
+           (r2 (safe-ratio peer-ms c-a2))
+           (ok1 (and (not (null r1)) (f64-ge r1 1.05)))
+           (ok2 (and (not (null r2)) (f64-ge r2 1.05)))
+           (rs (keep-some (list (if ok1 r1 nil) (if ok2 r2 nil)))))
+      (cond
+        ((null rs) nil)
+        ((and ok1 ok2)
+         (cat "**" (fmt-ratio-span-1 rs) " faster** than " label))
+        (ok1
+         (cat "**" (fmt-ratio-span-1 rs) " faster** than " label " (`-O1`)"))
+        (t
+         (cat "**" (fmt-ratio-span-1 rs) " faster** than " label " (`-O2`)")))))
+
+  ;; Builds Bullet 3 of STEADY_SUMMARY summarizing cold compile speed vs C, Rust, Go, and Erlang.
+  (def- steady-compile-bullet (results)
+    (let* ((c-a1 (get-compile-ms results "alien_pure"))
+           (c-a2 (get-compile-ms results "alien_o2"))
+           (c-c2 (get-compile-ms results "c_o2"))
+           (c-ro (get-compile-ms results "rust_o"))
+           (c-go (get-compile-ms results "go"))
+           (c-erl (get-compile-ms results "erlang"))
+           (c2-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-c2))
+           (ro-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-ro))
+           (comp-ratios (append c2-rs ro-rs))
+           (comp-peers (keep-some
+                         (list (if (null c2-rs) nil "C `-O2`")
+                               (if (null ro-rs) nil "Rust `-O`"))))
+           (cr-seg (if (and (not (null comp-ratios)) (not (null comp-peers)))
+                     (cat "**" (fmt-ratio-span-1 comp-ratios) " faster** than "
+                          (string-join comp-peers " / "))
+                     nil))
+           (go-seg (steady-compile-peer-clause c-a1 c-a2 c-go "Go"))
+           (erl-seg (steady-compile-peer-clause c-a1 c-a2 c-erl "Erlang `erlc`"))
+           (comp-bits (keep-some (list cr-seg go-seg erl-seg))))
+      (if (null comp-bits)
+        nil
+        (cat "- **Cold compile speed:** Compiles " (join-comma-and comp-bits) "."))))
+
+  ;; Builds the mobile-friendly 3-bullet STEADY_SUMMARY shared by README.md and docs/benchmarks.md.
+  (def build-steady-summary (results)
+    (let* ((pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
+           (pa-nodes (j/jget-int pa-kv "nodes" 0))
+           (corpus-phrase (if (> pa-nodes 0)
+                            (cat (safe-fmt-count-short pa-nodes) "-node corpus")
+                            "Mini-Alien corpus"))
+           (w3 (list "parse_audit" "eval_symbolic" "parallel_batch"))
+           (bullets (keep-some
+                      (list (steady-compiled-bullet results w3 corpus-phrase)
+                            (steady-vm-bullet results w3)
+                            (steady-compile-bullet results)))))
+      (if (null bullets)
+        (cat "Runtime summary for the " corpus-phrase " is unavailable.")
+        (string-join bullets "\n"))))
+
+  ;; ===========================================================================
+  ;; Markdown Builders (5-8): Steady, Verif, Token, and Code Lists
+  ;; ===========================================================================
+
+  ;; Wraps text in Markdown bold markers when flag is true and text is not "n/a".
+  (def- md-bold-if (txt flag)
+    (if (and flag (not (equal txt "n/a"))) (cat "**" txt "**") txt))
+
+  ;; Formats a nested Markdown bullet group with a bold title and indented "- **label:** val" sub-bullets.
+  (def- md-bullet-group (title items)
+    (string-join
+      (cons (cat "- **" title ":**")
+            (lmap (lambda (p) (cat "  - **" (car p) ":** " (cdr p))) items))
+      "\n"))
+
+  ;; Zips parallel label and value lists into (label . value) pairs onto acc.
+  (def- md-zip-pairs (labels vals acc)
+    (if (or (null labels) (null vals))
+      (reverse acc)
+      (md-zip-pairs (cdr labels) (cdr vals)
+        (cons (cons (car labels) (car vals)) acc))))
+
+  ;; Formats a nested Markdown bullet group from parallel label and value lists.
+  (def- md-bullet-zip (title labels vals)
+    (md-bullet-group title (md-zip-pairs labels vals nil)))
+
+  ;; Formats one 2-decimal steady-state timing value for workload and arm, optionally bolded.
+  (def- steady-cell (results wkey arm bold)
+    (let ((v (get-workload-ms results wkey arm)))
+      (if (null v)
+        "n/a"
+        (let ((txt (cat (fmt2c v) " ms")))
+          (if bold (cat "**" txt "**") txt)))))
+
+  ;; Tests whether byte b is printable ASCII (32..126) excluding Markdown, HTML, and escape breakers (` | < > \).
+  (def- steady-out-safe-byte-p (b)
+    (and (fx>= b 32) (fx<= b 126)
+         (not (fx= b 96)) (not (fx= b 124))
+         (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 92))))
+
+  ;; Tail-recursively verifies every byte in s[i..n) satisfies steady-out-safe-byte-p.
+  (def- steady-out-safe-loop (s i n)
+    (cond
+      ((fx>= i n) t)
+      ((steady-out-safe-byte-p (byte s i)) (steady-out-safe-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validates workload stdout text before Markdown code-span interpolation (non-blank printable ASCII <= 256 B, no ` | < > \).
+  (def- steady-out-safe-p (s)
+    (and (stringp s) (not (s/blank-p s))
+         (fx> (len s) 0) (fx<= (len s) 256)
+         (steady-out-safe-loop s 0 (len s))))
+
+  ;; Collects verified workload stdout bullets for STEADY_TABLE, dropping any unsafe stdout strings.
+  (def- collect-steady-outs (results specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (o (get-workload-out results (car sp))))
+        (collect-steady-outs results (cdr specs)
+          (if (steady-out-safe-p o)
+            (cons (cat "- `" (cdr sp) "`: `" o "`") acc)
+            acc)))))
+
+  ;; Formats one pure steady-state runtime workload as a nested Markdown bullet group.
+  (def- steady-w-bullet (results title wkey go-ver node-lbl erl-ver py-short)
+    (md-bullet-group title
+      (list (cons "Alien `-O2`" (steady-cell results wkey "alien_o2" t))
+            (cons "Alien `-O1`" (steady-cell results wkey "alien_pure" nil))
+            (cons "C `-O2`" (steady-cell results wkey "c_o2" nil))
+            (cons (cat "Go (`" go-ver "`)") (steady-cell results wkey "go" nil))
+            (cons "Rust `-O`" (steady-cell results wkey "rust_o" nil))
+            (cons node-lbl (steady-cell results wkey "node" nil))
+            (cons (cat "Erlang (" erl-ver ")") (steady-cell results wkey "erlang" nil))
+            (cons (cat "Python (" py-short ")") (steady-cell results wkey "python" nil))
+            (cons "C `-O0` / Rust `-O0`"
+                  (fmt-pair-ms (get-workload-ms results wkey "c_o0")
+                    (get-workload-ms results wkey "rust_o0") nil)))))
+
+  ;; Formats the live-codegen dynamic-codegen workload as a nested Markdown bullet group without em dashes.
+  (def- steady-live-codegen-bullet (results go-ver node-lbl erl-ver py-short)
+    (let* ((lc-ss (get-workload-ms results "live_codegen" "alien_pure"))
+           (lc-1s (get-workload-ms results "live_codegen" "alien_jit_1shot"))
+           (lc-a1 (if (and (not (null lc-ss)) (not (null lc-1s)))
+                    (cat "**" (fmt2c lc-ss) " ms** *(1-shot " (fmt2c lc-1s) ")*")
+                    (steady-cell results "live_codegen" "alien_pure" t))))
+      (md-bullet-group "`live-codegen` (`20` fns x `50k`)<sup>1</sup>"
+        (list (cons "Alien `-O1`" lc-a1)
+              (cons "C `-O2`" (steady-cell results "live_codegen" "c_o2" nil))
+              (cons (cat "Go (`" go-ver "`)") (steady-cell results "live_codegen" "go" nil))
+              (cons "Rust `-O`" (steady-cell results "live_codegen" "rust_o" nil))
+              (cons node-lbl (steady-cell results "live_codegen" "node" nil))
+              (cons (cat "Erlang (" erl-ver ")") (steady-cell results "live_codegen" "erlang" nil))
+              (cons (cat "Python (" py-short ")") (steady-cell results "live_codegen" "python" nil))
+              (cons "C `-O0` / Rust `-O0`"
+                    (fmt-pair-ms (get-workload-ms results "live_codegen" "c_o0")
+                      (get-workload-ms results "live_codegen" "rust_o0") nil))))))
+
+  ;; Builds the STEADY_TABLE nested-bullet Markdown block for docs/benchmarks.md.
+  (def build-steady-table (results)
+    (let* ((py-short (get-py-short results))
+           (go-ver (get-go-version-short results "go"))
+           (node-lbl (get-node-label results))
+           (erl-ver (get-erlang-label results "BEAM OTP"))
+           (pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
+           (pb-kv (parse-out-kv (get-workload-out results "parallel_batch")))
+           (pa-desc (if (has pa-kv "nodes")
+                      (cat "`" (s/fmt-commas (get pa-kv "nodes")) "` nodes")
+                      "Mini-Alien corpus"))
+           (pb-desc (if (has pb-kv "nodes")
+                      (cat "`" (str (j/jget-int pb-kv "files" 56)) "` files, `"
+                           (s/fmt-commas (get pb-kv "nodes")) "` nodes, 4c")
+                      "`56` files, 4c"))
+           (has-node (or (not (null (get-workload-ms results "parse_audit" "node")))
+                         (not (null (get-workload-ms results "eval_symbolic" "node")))
+                         (not (null (get-workload-ms results "parallel_batch" "node")))
+                         (not (null (get-workload-ms results "live_codegen" "node")))))
+           (base-rows
+             (list
+               (steady-w-bullet results (cat "`parse-audit` (" pa-desc ")")
+                 "parse_audit" go-ver node-lbl erl-ver py-short)
+               (steady-w-bullet results "`eval-symbolic` (`50k` TCO + HAMT)"
+                 "eval_symbolic" go-ver node-lbl erl-ver py-short)
+               (steady-w-bullet results (cat "`parallel-batch` (" pb-desc ")")
+                 "parallel_batch" go-ver node-lbl erl-ver py-short)
+               (steady-live-codegen-bullet results go-ver node-lbl erl-ver py-short)))
+           (out-lines (collect-steady-outs results
+                        (list (cons "parse_audit" "parse-audit")
+                              (cons "eval_symbolic" "eval-symbolic")
+                              (cons "parallel_batch" "parallel-batch")
+                              (cons "live_codegen" "live-codegen"))
+                        nil))
+           (arms-hdr (if has-node
+                       "Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):"
+                       "Verified bit-for-bit identical stdout across all 9 execution arms (6 languages):")))
+      (if (null out-lines)
+        (string-join base-rows "\n")
+        (string-join
+          (append base-rows
+            (cons ""
+                  (cons arms-hdr out-lines)))
+          "\n"))))
+
+  ;; Formats an optional integer with commas and optional bolding, or "n/a".
+  (def- fmt-opt-int (v bold)
+    (if (null v)
+      "n/a"
+      (let ((txt (s/fmt-commas v)))
+        (if bold (cat "**" txt "**") txt))))
+
+  ;; Formats "LOC / functions" for a verification-surface entry, or "n/a".
+  (def- verif-loc-fn (d bold)
+    (let ((loc (valid-nonneg-int (jget-raw d "loc")))
+          (fn (valid-nonneg-int (jget-raw d "functions"))))
+      (if (or (null loc) (null fn))
+        "n/a"
+        (let ((txt (cat (s/fmt-commas loc) " / " (str fn))))
+          (if bold (cat "**" txt "**") txt)))))
+
+  ;; Formats a pair of optional integer keys "v1 / v2" for a verification-surface entry.
+  (def- verif-pair-int (d k1 k2 bold)
+    (let ((v1 (valid-nonneg-int (jget-raw d k1)))
+          (v2 (valid-nonneg-int (jget-raw d k2))))
+      (if (and (null v1) (null v2))
+        "n/a"
+        (let ((txt (cat (fmt-opt-int v1 nil) " / " (fmt-opt-int v2 nil))))
+          (if bold (cat "**" txt "**") txt)))))
+
+  ;; Formats a JSON boolean field from map d using yes-s / no-s / "n/a".
+  (def- verif-bool-cell (d key yes-s no-s)
+    (let ((tri (jget-bool-tri d key)))
+      (cond
+        ((eq tri 'true) yes-s)
+        ((eq tri 'false) no-s)
+        (t "n/a"))))
+
+  ;; Builds the Static Verification-Surface Audit nested-bullet list across all 7 languages.
+  (def- build-verif-surface-table (surface al-l)
+    (let* ((al (j/jget-map surface "alien" (map)))
+           (er (j/jget-map surface "erlang" (map)))
+           (py (j/jget-map surface "python" (map)))
+           (rs (j/jget-map surface "rust" (map)))
+           (go (j/jget-map surface "go" (map)))
+           (nd (j/jget-map surface "node" (map)))
+           (cc (j/jget-map surface "c" (map)))
+           (langs (list (cons al t) (cons er nil) (cons py nil) (cons rs nil)
+                        (cons go nil) (cons nd nil) (cons cc nil)))
+           (hdrs (list "Alien" "Erlang/OTP" "Python" "Rust" "Go" "Node.js" "C11"))
+           (haz-c (compute-static-hazards cc))
+           (c-mg (valid-nonneg-int (jget-raw cc "mutable_globals")))
+           (c-atomic (valid-nonneg-int (jget-raw cc "atomic_shared_fields")))
+           (c-glob (if (null c-mg)
+                     "n/a"
+                     (cat (s/fmt-commas c-mg)
+                          (if (pos-int-p c-atomic) (cat " *(" (s/fmt-commas c-atomic) " atomic)*") ""))))
+           (rs-mut (valid-nonneg-int (jget-raw rs "mut_bindings")))
+           (rs-rc (valid-nonneg-int (jget-raw rs "refcell_interior_mut")))
+           (rs-mut-cell (cond
+                          ((and (not (null rs-mut)) (not (null rs-rc)))
+                           (cat (s/fmt-commas rs-mut) " `mut` + " (s/fmt-commas rs-rc) " `RefCell`"))
+                          ((not (null rs-mut)) (cat (s/fmt-commas rs-mut) " `mut`"))
+                          (t "n/a")))
+           (mut-sites-cell (lambda (d)
+                             (let ((v (valid-nonneg-int (jget-raw d "mutating_assign_sites"))))
+                               (if (not (null v)) (cat (s/fmt-commas v) " mut sites") "n/a"))))
+           (c-mut-cell (if (and (> (map-len cc) 0)
+                                (or (not (null haz-c))
+                                    (not (null (valid-nonneg-int (jget-raw cc "loc"))))))
+                         "unmanaged"
+                         "n/a"))
+           (c-unsafe-raw (jget-raw cc "unsafe_blocks"))
+           (c-ffi (valid-nonneg-int (jget-raw cc "ffi_sites")))
+           (c-unsafe-cell (if (and (or (null c-unsafe-raw) (j/json-null-p c-unsafe-raw)) (null c-ffi))
+                            "n/a"
+                            (let ((c-u-s (if (equal c-unsafe-raw "entire_file_unmanaged")
+                                           "ALL*"
+                                           (fmt-opt-int (valid-nonneg-int c-unsafe-raw) nil))))
+                              (cat c-u-s " / " (fmt-opt-int c-ffi nil)))))
+           (ext-ms (valid-nonneg-float (jget-raw al-l "extraction_ms")))
+           (al-ext-yes (if (not (null ext-ms)) (cat "**YES (`" (fmt2 ext-ms) " ms`)**") "**YES**"))
+           (int-grp (lambda (lbl key)
+                      (md-bullet-zip lbl hdrs
+                        (lmap (lambda (p) (fmt-opt-int (valid-nonneg-int (jget-raw (car p) key)) (cdr p))) langs))))
+           (bool-grp (lambda (lbl key)
+                       (md-bullet-zip lbl hdrs
+                         (lmap (lambda (p) (verif-bool-cell (car p) key (if (cdr p) "**YES**" "YES") "no")) langs)))))
+      (list
+        "#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 7 Languages)"
+        ""
+        (md-bullet-zip "Total LOC / Functions" hdrs
+          (lmap (lambda (p) (verif-loc-fn (car p) (cdr p))) langs))
+        (md-bullet-zip "Mutable globals" hdrs
+          (append (lmap (lambda (p) (fmt-opt-int (valid-nonneg-int (jget-raw (car p) "mutable_globals")) (cdr p)))
+                        (list (cons al t) (cons er nil) (cons py nil) (cons rs nil) (cons go nil) (cons nd nil)))
+                  (list c-glob)))
+        (md-bullet-zip "Mutating bindings / `RefCell`" hdrs
+          (list (fmt-opt-int (valid-nonneg-int (jget-raw al "mutating_assign_sites")) t)
+                (fmt-opt-int (valid-nonneg-int (jget-raw er "mutating_assign_sites")) nil)
+                (funcall mut-sites-cell py) rs-mut-cell (funcall mut-sites-cell go)
+                (funcall mut-sites-cell nd) c-mut-cell))
+        (md-bullet-zip "Raw ptr derefs / `malloc`+`free`" hdrs
+          (lmap (lambda (p) (verif-pair-int (car p) "raw_ptr_derefs" "manual_alloc_free" (cdr p))) langs))
+        (md-bullet-zip "`unsafe` blocks / FFI (`dlopen`/plugin)" hdrs
+          (append (lmap (lambda (p) (verif-pair-int (car p) "unsafe_blocks" "ffi_sites" (cdr p)))
+                        (list (cons al t) (cons er nil) (cons py nil) (cons rs nil) (cons go nil) (cons nd nil)))
+                  (list c-unsafe-cell)))
+        (funcall int-grp "Signed `int64_t` overflow UB sites" "int64_overflow_ub_sites")
+        (funcall int-grp "Dynamic `exec`/`eval`" "dynamic_exec_eval_sites")
+        (md-bullet-zip "Total counted hazards" hdrs
+          (lmap (lambda (p) (fmt-opt-int (compute-static-hazards (car p)) (cdr p))) langs))
+        (funcall bool-grp "GC managed" "gc_managed")
+        (funcall bool-grp "Compiler pure enforcement" "compiler_enforced_pure")
+        (md-bullet-zip "Direct 1-to-1 Lean 4 extraction" hdrs
+          (list (verif-bool-cell al "direct_lean4_extraction" al-ext-yes "no")
+                (verif-bool-cell er "direct_lean4_extraction" "YES" "no")
+                (verif-bool-cell py "direct_lean4_extraction" "YES" "no")
+                (verif-bool-cell rs "direct_lean4_extraction" "YES" "no *(Charon/Aeneas)*")
+                (verif-bool-cell go "direct_lean4_extraction" "YES" "no")
+                (verif-bool-cell nd "direct_lean4_extraction" "YES" "no")
+                (verif-bool-cell cc "direct_lean4_extraction" "YES" "no *(CompCert/VST)*")))
+        ""
+        "*\\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*")))
+
+  ;; Builds the Live Lean 4 Kernel Proof Comparison nested-bullet list and suite footnote.
+  (def- build-verif-lean-table (lean suites)
+    (let* ((al-l (j/jget-map lean "alien" (map)))
+           (c-l (j/jget-map lean "c11_model" (map)))
+           (ratios (j/jget-map lean "ratios" (map)))
+           (lean-ver-short (extract-lean-ver-short lean))
+           (ext-ms (valid-nonneg-float (jget-raw al-l "extraction_ms"))))
+      (let-jints al-l
+        ((al-ext-loc "extracted_lean_loc")
+         (al-ploc "proofs_lean_loc")
+         (al-pcode "proofs_lean_code_loc")
+         (al-tloc0 "total_lean_loc")
+         (al-hyps "total_hypotheses_7_theorems")
+         (al-proved "core_theorems_proved")
+         (al-total "core_theorems_total")
+         (al-bonus "bonus_corollaries_proved")
+         (al-sorry "sorry_count"))
+        (let-jints c-l
+          ((c-ploc "model_and_proofs_lean_loc")
+           (c-pcode "model_and_proofs_code_loc")
+           (c-hyps "total_hypotheses_7_theorems")
+           (c-proved "core_theorems_proved")
+           (c-total "core_theorems_total")
+           (c-sorry "sorry_count"))
+          (let* ((al-tloc (if (and (null al-tloc0) (not (null al-ext-loc)) (not (null al-ploc)))
+                            (+ al-ext-loc al-ploc)
+                            al-tloc0))
+                 (r-hw0 (valid-pos-float (jget-raw ratios "c_vs_alien_handwritten_loc")))
+                 (r-hw (if (and (not (null r-hw0)) (f64< r-hw0 1.0e9))
+                         r-hw0
+                         (if (null r-hw0) (safe-nonneg-int-ratio c-ploc al-ploc) nil)))
+                 (r-hw-code0 (valid-pos-float (jget-raw ratios "c_vs_alien_handwritten_code_loc")))
+                 (r-hw-code (if (and (not (null r-hw-code0)) (f64< r-hw-code0 1.0e9))
+                              r-hw-code0
+                              (if (null r-hw-code0) (safe-nonneg-int-ratio c-pcode al-pcode) nil)))
+                 (al-ext-cell (cond
+                                ((and (not (null ext-ms)) (not (null al-ext-loc)))
+                                 (cat "**" (fmt2 ext-ms) " ms** *(" (s/fmt-commas al-ext-loc) " LOC auto)*"))
+                                ((not (null ext-ms)) (cat "**" (fmt2 ext-ms) " ms**"))
+                                ((not (null al-ext-loc)) (cat "**" (s/fmt-commas al-ext-loc) " LOC auto**"))
+                                (t "n/a")))
+                 (c-mech (jget-bool-tri c-l "mechanical_extraction"))
+                 (c-ext-cell (cond ((eq c-mech 'false) "manual") ((eq c-mech 'true) "automated") (t "n/a")))
+                 (al-mech (jget-bool-tri al-l "mechanical_extraction"))
+                 (ratio-ext-cell (cond ((eq al-mech 'true) "automated") ((eq al-mech 'false) "manual") (t "n/a")))
+                 (al-hw-cell (if (not (null al-ploc))
+                               (cat "**" (s/fmt-commas al-ploc) " LOC**"
+                                    (if (not (null al-pcode)) (cat " *(" (s/fmt-commas al-pcode) " code LOC)*") ""))
+                               "n/a"))
+                 (c-hw-cell (if (not (null c-ploc))
+                              (cat (s/fmt-commas c-ploc) " LOC"
+                                   (if (not (null c-pcode)) (cat " *(" (s/fmt-commas c-pcode) " code LOC)*") ""))
+                              "n/a"))
+                 (r-hw-cell (if (not (null r-hw))
+                              (cat (if (f64> r-hw 1.0) (cat "**" (fmt2 r-hw) "x**") (cat (fmt2 r-hw) "x"))
+                                   (if (not (null r-hw-code)) (cat " *(" (fmt2 r-hw-code) "x code)*") ""))
+                              "n/a"))
+                 (al-tloc-cell (if (not (null al-tloc)) (cat (s/fmt-commas al-tloc) " LOC") "n/a"))
+                 (c-tloc-cell (if (not (null c-ploc)) (cat (s/fmt-commas c-ploc) " LOC") "n/a"))
+                 (tloc-r (safe-nonneg-int-ratio c-ploc al-tloc))
+                 (tloc-ratio-cell (if (not (null tloc-r))
+                                    (cat (fmt2 tloc-r) "x")
+                                    "n/a"))
+                 (hyp-label (if (not (null al-total))
+                              (cat "Side-condition hypotheses (" (str al-total) " thms)")
+                              "Side-condition hypotheses"))
+                 (al-hyp-cell (cond
+                                ((null al-hyps) "n/a")
+                                ((= al-hyps 1) (cat "**" (s/fmt-commas al-hyps) "** *(`k1 != k2` only)*"))
+                                (t (cat "**" (s/fmt-commas al-hyps) "**"))))
+                 (c-hyp-cell (if (not (null c-hyps)) (cat (s/fmt-commas c-hyps) " *(ptr/alias/frame/UB)*") "n/a"))
+                 (r-hyp-cell (if (and (not (null al-hyps)) (not (null c-hyps)))
+                               (if (= al-hyps 0)
+                                 (if (> c-hyps 0) (cat "**0 vs " (s/fmt-commas c-hyps) "**") "0 vs 0")
+                                 (let* ((rh0 (valid-pos-float (jget-raw ratios "c_vs_alien_hypotheses")))
+                                        (rh (if (and (not (null rh0)) (f64< rh0 1.0e9))
+                                              rh0
+                                              (if (null rh0) (safe-nonneg-int-ratio c-hyps al-hyps) nil))))
+                                   (if (null rh)
+                                     "n/a"
+                                     (if (f64> rh 1.0) (cat "**" (fmt1 rh) "x**") (cat (fmt1 rh) "x")))))
+                               "n/a"))
+                 (al-kern-cell (if (and (not (null al-proved)) (not (null al-total)) (not (null al-sorry)))
+                                 (let ((st (if (and (= al-proved al-total) (= al-sorry 0)) "PASS" "PARTIAL"))
+                                       (bs (if (pos-int-p al-bonus) (cat " (+" (str al-bonus) " cor.)") "")))
+                                   (cat "**" (str al-proved) "/" (str al-total) " " st bs
+                                        " (`" (str al-sorry) " sorry`)**"))
+                                 "n/a"))
+                 (c-kern-cell (if (and (not (null c-proved)) (not (null c-total)) (not (null c-sorry)))
+                                (let ((st (if (and (= c-proved c-total) (= c-sorry 0)) "PASS" "PARTIAL")))
+                                  (cat (str c-proved) "/" (str c-total) " " st " (`" (str c-sorry) " sorry`)"))
+                                "n/a"))
+                 (kern-parity-cell (if (and (not (null al-proved)) (not (null al-total))
+                                            (not (null al-sorry)) (= al-sorry 0)
+                                            (not (null c-proved)) (not (null c-total))
+                                            (not (null c-sorry)) (= c-sorry 0)
+                                            (= al-proved c-proved) (= al-total c-total))
+                                     "exact parity"
+                                     "n/a"))
+                 (t2-heading (if (and (not (null al-proved)) (not (null al-total)))
+                               (cat "#### Live " lean-ver-short " Kernel Proof Comparison ("
+                                    (str al-proved) "/" (str al-total) " Universal Theorems)")
+                               (cat "#### Live " lean-ver-short " Kernel Proof Comparison")))
+                 (lean-hdrs (list "Alien" "C11 Machine Model" "Ratio (C11 / Alien)"))
+                 (t2-base (list
+                            "" t2-heading ""
+                            (md-bullet-zip "Mechanical AST -> Lean 4 extraction" lean-hdrs
+                              (list al-ext-cell c-ext-cell ratio-ext-cell))
+                            (md-bullet-zip "Handwritten Lean 4 proof/model LOC" lean-hdrs
+                              (list al-hw-cell c-hw-cell r-hw-cell))
+                            (md-bullet-zip "Total Lean LOC (auto + handwritten)" lean-hdrs
+                              (list al-tloc-cell c-tloc-cell tloc-ratio-cell))
+                            (md-bullet-zip hyp-label lean-hdrs
+                              (list al-hyp-cell c-hyp-cell r-hyp-cell))
+                            (md-bullet-zip "Kernel result (`#print axioms`)" lean-hdrs
+                              (list al-kern-cell c-kern-cell kern-parity-cell))))
+                 (tot-suite (valid-nonneg-int (jget-raw suites "total_theorems_verified")))
+                 (opt-cert (valid-nonneg-int (jget-raw suites "opt_builtin_laws_certified")))
+                 (opt-tot (valid-nonneg-int (jget-raw suites "opt_builtin_laws_total"))))
+            (if (pos-int-p tot-suite)
+              (let ((opt-clause (if (and (not (null opt-cert)) (not (null opt-tot)))
+                                  (cat " (including **" (str opt-cert) "/" (str opt-tot)
+                                       "** certified E-graph optimizer laws)")
+                                  "")))
+                (append t2-base
+                  (list ""
+                        (cat "In addition to the " (str (if (pos-int-p al-total) al-total 7))
+                             " benchmark theorems, `make verify` kernel-checks **"
+                             (s/fmt-commas tot-suite)
+                             " formal theorems** across 6 compiler/security/GC/actor/macro suites"
+                             opt-clause " with **0 `sorry`** and **0 `sorryAx`**."))))
+              t2-base))))))
+
+  ;; Builds the two-section VERIF_TABLE nested-bullet Markdown block for docs/benchmarks.md.
+  (def build-verif-table (verif)
+    (let* ((surface (j/jget-map verif "static_verification_surface" (map)))
+           (lean (j/jget-map verif "lean4_formal_verification" (map)))
+           (suites (j/jget-map verif "formal_security_suites" (map)))
+           (al-l (j/jget-map lean "alien" (map))))
+      (string-join
+        (append (build-verif-surface-table surface al-l)
+                (build-verif-lean-table lean suites))
+        "\n")))
+
+  ;; Comparator sorting TOKEN_TABLE items #(tok lkey label bold) ascending, nil last, Alien first on tie.
+  (def- token-item-le (a b)
+    (let ((ta (at a 0))
+          (tb (at b 0)))
+      (cond
+        ((and (null ta) (null tb))
+         (<= (if (equal (at a 1) "alien") 0 1) (if (equal (at b 1) "alien") 0 1)))
+        ((null ta) nil)
+        ((null tb) t)
+        ((< ta tb) t)
+        ((> ta tb) nil)
+        (t (<= (if (equal (at a 1) "alien") 0 1) (if (equal (at b 1) "alien") 0 1))))))
+
+  ;; Collects sortable TOKEN_TABLE items #(tok lkey label is-bold) for all 7 languages.
+  (def- collect-token-table-items (specs results acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (lkey (at sp 0))
+             (tok (get-code-int results lkey "code_est_llm_tokens" "est_llm_tokens")))
+        (collect-token-table-items (cdr specs) results
+          (cons (vec tok lkey (at sp 1) (at sp 2)) acc)))))
+
+  ;; Formats all sorted language entries of TOKEN_TABLE as nested Markdown bullet groups onto acc.
+  (def- emit-token-table-rows (items results a-tok acc)
+    (if (null items)
+      (reverse acc)
+      (let* ((it (car items))
+             (tok (at it 0))
+             (lkey (at it 1))
+             (label (at it 2))
+             (is-bold (at it 3))
+             (cloc (get-code-int results lkey "code_loc" "loc"))
+             (cbytes (get-code-int results lkey "code_bytes" "bytes"))
+             (lex (get-code-int results lkey "code_lex_tokens" "lex_tokens"))
+             (gz (get-code-int results lkey "code_gzip_bytes" nil))
+             (cloc-s0 (if (null cloc) "n/a" (s/fmt-commas cloc)))
+             (cbytes-s0 (if (null cbytes) "n/a" (safe-fmt-bytes-si cbytes nil)))
+             (tok-s0 (if (null tok) "n/a" (s/fmt-commas tok)))
+             (lex-s (if (null lex) "n/a" (s/fmt-commas lex)))
+             (gz-s0 (if (null gz) "n/a" (safe-fmt-bytes-si gz nil)))
+             (ratio-v (safe-nonneg-int-ratio tok a-tok))
+             (ratio-s0 (if (not (null ratio-v))
+                         (cat (fmt2 ratio-v) "x")
+                         "n/a"))
+             (row (md-bullet-group label
+                    (list (cons "Code LOC" (md-bold-if cloc-s0 is-bold))
+                          (cons "Code Bytes" (md-bold-if cbytes-s0 is-bold))
+                          (cons "Est. LLM Tokens (`chars/4`)" (md-bold-if tok-s0 is-bold))
+                          (cons "Lex Tokens" lex-s)
+                          (cons "Gzip Entropy" (md-bold-if gz-s0 is-bold))
+                          (cons "Ratio vs Alien" (md-bold-if ratio-s0 is-bold))))))
+        (emit-token-table-rows (cdr items) results a-tok (cons row acc)))))
+
+  ;; Checks whether Alien's integer metric al-val is strictly smaller than every present non-Alien value.
+  (def- alien-strict-min-p (results other-keys al-val primary fallback)
+    (if (null other-keys)
+      t
+      (let ((v (get-code-int results (car other-keys) primary fallback)))
+        (if (or (null v) (< al-val v))
+          (alien-strict-min-p results (cdr other-keys) al-val primary fallback)
+          nil))))
+
+  ;; Finds the label of the language with the minimum lex-token count (first tie wins, matching Python min).
+  (def- find-min-lex-label (specs results best-lbl best-val)
+    (if (null specs)
+      best-lbl
+      (let* ((sp (car specs))
+             (v (get-code-int results (at sp 0) "code_lex_tokens" "lex_tokens"))
+             (clean-lbl (s/replace-all (at sp 1) "**" "")))
+        (if (and (not (null v)) (or (null best-val) (< v best-val)))
+          (find-min-lex-label (cdr specs) results clean-lbl v)
+          (find-min-lex-label (cdr specs) results best-lbl best-val)))))
+
+  ;; Builds the TOKEN_TABLE nested-bullet Markdown block for docs/benchmarks.md.
+  (def build-token-table (results)
+    (let* ((lang-specs (list
+                         (vec "alien" "Alien (`mini_alien.aln`)" t)
+                         (vec "python" "Python (`mini_alien.py`)" nil)
+                         (vec "erlang" "Erlang (`mini_alien.erl`)" nil)
+                         (vec "node" "Node.js (`mini_alien.js`)" nil)
+                         (vec "go" "Go (`mini_alien.go`)" nil)
+                         (vec "rust" "Rust (`mini_alien.rs`)" nil)
+                         (vec "c" "C11 (`mini_alien.c`)" nil)))
+           (a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
+           (has-node (not (null (get-code-int results "node" "code_est_llm_tokens" "est_llm_tokens"))))
+           (items (sort-by (collect-token-table-items lang-specs results nil) token-item-le))
+           (body-rows (emit-token-table-rows items results a-tok nil))
+           (al-cloc (get-code-int results "alien" "code_loc" "loc"))
+           (al-cb (get-code-int results "alien" "code_bytes" "bytes"))
+           (al-gz (get-code-int results "alien" "code_gzip_bytes" nil))
+           (other-keys (list "python" "erlang" "node" "go" "rust" "c"))
+           (all-min-ok (and (not (null al-cloc)) (not (null al-cb))
+                            (not (null a-tok)) (not (null al-gz))
+                            (alien-strict-min-p results other-keys al-cloc "code_loc" "loc")
+                            (alien-strict-min-p results other-keys al-cb "code_bytes" "bytes")
+                            (alien-strict-min-p results other-keys a-tok "code_est_llm_tokens" "est_llm_tokens")
+                            (alien-strict-min-p results other-keys al-gz "code_gzip_bytes" nil)))
+           (lex-min-lbl (find-min-lex-label lang-specs results nil nil))
+           (lex-note (if (null lex-min-lbl) "" (cat " (where " lex-min-lbl " is lowest)")))
+           (win-note (if all-min-ok
+                       (cat " while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all "
+                            (if has-node "7" "6") " languages.")
+                       "."))
+           (foot (cat "*Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens`"
+                      lex-note win-note "*")))
+      (string-join (append body-rows (list "" foot)) "\n")))
+
+  ;; Formats all 10 arm entries of CODE_TABLE as nested Markdown bullet groups onto acc.
+  (def- emit-code-table-rows (specs results py-ldd node-ldd acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (arm-key (at sp 0))
+             (lang-key (at sp 1))
+             (label (at sp 2))
+             (is-bold (at sp 3))
+             (compile-map (j/jget-map results "compile" (map)))
+             (c-entry (jget-raw compile-map arm-key))
+             (is-py (equal arm-key "python"))
+             (is-node (equal arm-key "node"))
+             (is-erl (equal arm-key "erlang"))
+             (is-interp (or is-py is-node))
+             (has-c (mapp c-entry))
+             (c-med0 (cond
+                       (is-interp "n/a")
+                       (has-c
+                        (let ((mv (get-compile-ms results arm-key)))
+                          (if (null mv) "n/a" (cat (fmt2c mv) " ms"))))
+                       (t "n/a")))
+             (c-min (cond
+                      (is-interp "n/a")
+                      (has-c
+                       (let ((mv (get-compile-min-ms results arm-key)))
+                         (if (null mv) "n/a" (cat (fmt2c mv) " ms"))))
+                      (t "n/a")))
+             (bsz0 (cond
+                     (is-interp "n/a")
+                     (has-c
+                      (let ((s (safe-fmt-bytes-si (get-compile-bytes results arm-key) nil)))
+                        (if (and is-erl (not (equal s "n/a"))) (cat s " (.beam)") s)))
+                     (t "n/a")))
+             (ldd0 (cond
+                     (is-py py-ldd)
+                     (is-node node-ldd)
+                     (has-c
+                      (let ((raw (get-compile-ldd results arm-key "n/a")))
+                        (if (and is-erl (not (equal raw "n/a"))) (cat raw " (VM required)") raw)))
+                     (t "n/a")))
+             (loc (get-code-int results lang-key "loc" nil))
+             (sbytes (get-code-int results lang-key "bytes" nil))
+             (toks (get-code-int results lang-key "est_llm_tokens" nil))
+             (loc-s0 (if (null loc) "n/a" (s/fmt-commas loc)))
+             (sbytes-s0 (if (null sbytes) "n/a" (safe-fmt-bytes-si sbytes nil)))
+             (toks-s0 (if (null toks) "n/a" (cat "~" (s/fmt-commas toks))))
+             (row (md-bullet-group label
+                    (list (cons "Compile (med)" (md-bold-if c-med0 is-bold))
+                          (cons "Compile (min)" c-min)
+                          (cons "Binary / Bytecode" (md-bold-if bsz0 is-bold))
+                          (cons "Deps / Runtime" (md-bold-if ldd0 is-bold))
+                          (cons "Source LOC" (md-bold-if loc-s0 is-bold))
+                          (cons "Source Bytes" (md-bold-if sbytes-s0 is-bold))
+                          (cons "Est. LLM Tokens" (md-bold-if toks-s0 is-bold))))))
+        (emit-code-table-rows (cdr specs) results py-ldd node-ldd (cons row acc)))))
+
+  ;; Builds the CODE_TABLE nested-bullet Markdown block for docs/benchmarks.md.
+  (def build-code-table (results)
+    (let* ((py-ldd (get-compile-ldd results "python" "CPython"))
+           (node-ldd (get-node-ldd results "Node.js"))
+           (node-ver (get-node-version results ""))
+           (node-row-lbl (if (fx> (len node-ver) 0) (cat "Node.js (" node-ver ")") "Node.js"))
+           (go-ver (get-go-version-short results "go"))
+           (erl-ver (get-erlang-label results "BEAM OTP"))
+           (arm-specs (list
+                        (vec "alien_pure" "alien" "Alien (`-O1`)" t)
+                        (vec "alien_o2" "alien" "Alien (`-O2`)" t)
+                        (vec "go" "go" (cat "Go (`" go-ver "`)") nil)
+                        (vec "erlang" "erlang" (cat "Erlang (`erlc`, " erl-ver ")") nil)
+                        (vec "c_o0" "c" "C11 (`gcc -O0`)" nil)
+                        (vec "c_o2" "c" "C11 (`gcc -O2`)" nil)
+                        (vec "rust_o0" "rust" "Rust (`rustc -O0`)" nil)
+                        (vec "rust_o" "rust" "Rust (`rustc -O`)" nil)
+                        (vec "node" "node" node-row-lbl nil)
+                        (vec "python" "python" (cat "Python (" py-ldd ")") nil)))
+           (rows (emit-code-table-rows arm-specs results py-ldd node-ldd nil)))
+      (string-join rows "\n")))
+
+  ;; ===========================================================================
+  ;; Markdown Builders (9-10): 6-Language ACR Concurrency Table & Summary
+  ;; ===========================================================================
+
+  ;; Formats a latency table cell "<metric> (<wall> ms)", bolding the metric when it leads the row.
+  (def- conc-lat-cell (conc wkey lkey fkey dec best)
+    (let ((mv (get-conc-float conc wkey lkey fkey))
+          (ms (get-conc-float conc wkey lkey "elapsed_ms")))
+      (if (null mv)
+        "n/a"
+        (let* ((ms-part (if (null ms) "" (cat " (" (fmt2c ms) " ms)")))
+               (mstr (fmt-f64-dec mv dec t))
+               (mfmt (if (conc-near-p mv best) (cat "**" mstr "**") mstr)))
+          (cat mfmt ms-part)))))
+
+  ;; Formats a fanout table cell with wall time, peak VmHWM, KB/actor, and N or OS-limit label.
+  (def- conc-fanout-cell (conc lkey best-green)
+    (let* ((res (get-conc-result conc "fanout" lkey))
+           (ms (valid-pos-float (jget-raw res "elapsed_ms")))
+           (rss0 (valid-nonneg-int (jget-raw res "vmhwm_kb")))
+           (rss (if (pos-int-p rss0) rss0 nil))
+           (kpa (valid-pos-float (jget-raw res "kb_per_actor")))
+           (nv (valid-nonneg-int (jget-raw res "n")))
+           (os-lim (eq (jget-bool-tri res "os_thread_limit") 'true)))
+      (if (and (null ms) (null rss))
+        "n/a"
+        (let* ((ms-s (if (null ms) "n/a" (cat (fmt2c ms) " ms")))
+               (rss-s (if (null rss) "n/a" (cat (s/fmt-commas rss) " KB")))
+               (lead (cat ms-s " / " rss-s))
+               (lead-fmt (if (and (not os-lim) (conc-near-p ms best-green))
+                           (cat "**" lead "**")
+                           lead))
+               (n-tag
+                 (cond
+                   ((pos-int-p nv)
+                    (cat "N=" (safe-fmt-count-short nv) (if os-lim " OS-limit" "")))
+                   (os-lim "OS-limit")
+                   (t "")))
+               (d2 (if (fx> (len n-tag) 0) (list n-tag) nil))
+               (d1 (if (null kpa) d2 (cons (cat (fmt2 kpa) " KB/act") d2))))
+          (if (null d1)
+            lead-fmt
+            (cat lead-fmt " (" (string-join d1 ", ") ")"))))))
+
+  ;; Formats an http_ka or http_ka_varied (wkey) metric cell with throughput req/s, p50/p99 us latency, and server VmHWM.
+  (def- conc-http-cell (conc wkey lkey best-rps)
+    (let* ((res (get-conc-result conc wkey lkey))
+           (rps (valid-pos-float (jget-raw res "req_per_sec")))
+           (p50 (valid-pos-float (jget-raw res "p50_us")))
+           (p99 (valid-pos-float (jget-raw res "p99_us")))
+           (rss (valid-nonneg-int (jget-raw res "server_vmhwm_kb"))))
+      (if (null rps)
+        "n/a"
+        (let* ((rps-s (fmt1c rps))
+               (rps-fmt (if (conc-near-p rps best-rps) (cat "**" rps-s "**") rps-s))
+               (lat-s (if (and (not (null p50)) (not (null p99)))
+                        (cat (fmt1c p50) " / " (fmt1c p99) " us")
+                        nil))
+               (rss-s (if (pos-int-p rss) (cat (s/fmt-commas rss) " KB") nil))
+               (p2 (if (null rss-s) nil (list rss-s)))
+               (parts (if (null lat-s) p2 (cons lat-s p2))))
+          (if (null parts)
+            rps-fmt
+            (cat rps-fmt " (" (string-join parts ", ") ")"))))))
+
+  ;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
+  (def- conc-fmt-speedup (num den)
+    (let ((r (safe-ratio num den)))
+      (cond
+        ((null r) "n/a")
+        ((f64-ge (round-even-f64 r 2) 10.0) (cat (fmt0 r) "x"))
+        (t (cat (fmt2 r) "x")))))
+
+  ;; Highest positive req/s of workload wkey across the six languages.
+  (def- conc-http-best (conc wkey)
+    (conc-max-pos (lmap (lambda (l) (get-conc-float conc wkey l "req_per_sec")) (list "alien" "go" "erl" "node" "c" "rust"))))
+
+  ;; Formats one ACR concurrency workload as a nested Markdown bullet group with metric and per-language sub-bullets.
+  (def- conc-bullet-group (title metric lang-hdrs vals)
+    (md-bullet-zip title (cons "Metric" lang-hdrs) (cons metric vals)))
+
+  ;; The http_ka_varied bullet group (each request carries a unique X-Request-Id), or nil for results files without it.
+  (def- conc-http-varied-rows (conc langs lang-hdrs ht-c ht-r ht-tot)
+    (if (= (map-len (get-conc-result conc "http_ka_varied" "alien")) 0)
+      nil
+      (let ((best (conc-http-best conc "http_ka_varied")))
+        (list (conc-bullet-group
+                (cat "`http_ka_varied` (`" (str ht-c) "x" (str ht-r) "` = `" (s/fmt-commas ht-tot)
+                     "` reqs, unique `X-Request-Id`)")
+                "req/s (`p50` / `p99` us, server VmHWM)"
+                lang-hdrs
+                (lmap (lambda (l) (conc-http-cell conc "http_ka_varied" l best)) langs))))))
+
+  ;; Builds the CONCURRENCY_TABLE nested-bullet Markdown block covering all ACR workloads and checksums across 6 languages.
+  (def build-concurrency-table (conc)
+    (let* ((meta (j/jget-map conc "meta" (map)))
+           (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+           (workers (if (pos-int-p workers-v) workers-v 4))
+           (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+           (runs (if (pos-int-p runs-v) runs-v 3))
+           (commit (get-conc-meta-str conc "alien_commit" ""))
+           (chk-cnt (conc-checksums-verified-count conc))
+           (go-ver (get-conc-ver conc "go" ""))
+           (erl-ver (get-conc-ver conc "erlang" ""))
+           (node-ver (get-conc-ver conc "node" ""))
+           (go-hdr (if (fx> (len go-ver) 0) (cat "Go (`" go-ver "`)") "Go"))
+           (erl-hdr (if (fx> (len erl-ver) 0) (cat "Erlang (`" erl-ver "`)") "Erlang"))
+           (node-hdr (if (fx> (len node-ver) 0) (cat "Node.js (`" node-ver "`)") "Node.js"))
+           (lang-hdrs (list "Alien ACR" go-hdr erl-hdr node-hdr "C (`pthreads`/`epoll`)" "Rust (`std`)"))
+           (pp-rounds (get-conc-param-int conc "pingpong" "rounds" 100000))
+           (pp-hops (get-conc-param-int conc "pingpong" "hops" (* pp-rounds 2)))
+           (rg-n (get-conc-param-int conc "ring" "n" 1000))
+           (rg-m (get-conc-param-int conc "ring" "m" 100))
+           (rg-hops (get-conc-param-int conc "ring" "hops" (* rg-n rg-m)))
+           (ch-n (get-conc-param-int conc "churn" "n" 10000))
+           (ch-batch (get-conc-param-int conc "churn" "batch" 64))
+           (ht-c (get-conc-param-int conc "http_ka" "clients" 64))
+           (ht-r (get-conc-param-int conc "http_ka" "reqs_per_client" 200))
+           (ht-tot (get-conc-param-int conc "http_ka" "total_reqs" (* ht-c ht-r)))
+           (conc-langs (list "alien" "go" "erl" "node" "c" "rust"))
+           (pp-best (conc-min-pos (lmap (lambda (l) (get-conc-float conc "pingpong" l "ns_per_hop")) conc-langs)))
+           (rg-best (conc-min-pos (lmap (lambda (l) (get-conc-float conc "ring" l "ns_per_hop")) conc-langs)))
+           (fn-best (conc-min-pos
+                      (lmap (lambda (l)
+                              (if (eq (jget-bool-tri (get-conc-result conc "fanout" l) "os_thread_limit") 'true)
+                                nil
+                                (get-conc-float conc "fanout" l "elapsed_ms")))
+                            (list "alien" "go" "erl" "node"))))
+           (ch-best (conc-min-pos (lmap (lambda (l) (get-conc-float conc "churn" l "us_per_actor")) conc-langs)))
+           (ht-best (conc-http-best conc "http_ka"))
+           (rows
+             (append
+               (list
+                 (conc-bullet-group
+                   (cat "`pingpong` (`" (safe-fmt-count-short pp-rounds) "` rounds / `"
+                        (safe-fmt-count-short pp-hops) "` hops)")
+                   "ns/hop (wall ms)" lang-hdrs
+                   (lmap (lambda (l) (conc-lat-cell conc "pingpong" l "ns_per_hop" 2 pp-best)) conc-langs))
+                 (conc-bullet-group
+                   (cat "`ring` (`N=" (s/fmt-commas rg-n) "`, `M=" (s/fmt-commas rg-m) "` / `"
+                        (safe-fmt-count-short rg-hops) "` hops)")
+                   "ns/hop (wall ms)" lang-hdrs
+                   (lmap (lambda (l) (conc-lat-cell conc "ring" l "ns_per_hop" 2 rg-best)) conc-langs))
+                 (conc-bullet-group
+                   "`fanout` (live barrier + sum `1..N`)"
+                   "wall ms / VmHWM (`KB/actor`)" lang-hdrs
+                   (lmap (lambda (l) (conc-fanout-cell conc l fn-best)) conc-langs))
+                 (conc-bullet-group
+                   (cat "`churn` (`N=" (s/fmt-commas ch-n) "`, `batch=" (str ch-batch) "`)")
+                   "us/actor (wall ms)" lang-hdrs
+                   (lmap (lambda (l) (conc-lat-cell conc "churn" l "us_per_actor" 2 ch-best)) conc-langs))
+                 (conc-bullet-group
+                   (cat "`http_ka` (`" (str ht-c) "x" (str ht-r) "` = `" (s/fmt-commas ht-tot) "` reqs)")
+                   "req/s (`p50` / `p99` us, server VmHWM)" lang-hdrs
+                   (lmap (lambda (l) (conc-http-cell conc "http_ka" l ht-best)) conc-langs)))
+               (conc-http-varied-rows conc conc-langs lang-hdrs ht-c ht-r ht-tot)))
+           (pp-chk (get-conc-param-int conc "pingpong" "expected_checksum" 0))
+           (rg-chk (get-conc-param-int conc "ring" "expected_checksum" 0))
+           (fg-chk (get-conc-param-int conc "fanout" "expected_green_checksum" 0))
+           (fo-chk (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
+           (ch-chk (get-conc-param-int conc "churn" "expected_checksum" 0))
+           (ht-chk (get-conc-param-int conc "http_ka" "expected_checksum" 0))
+           (fan-gn (get-conc-param-int conc "fanout" "green_n" 50000))
+           (fan-on (get-conc-param-int conc "fanout" "os_thread_n" 1000))
+           (chk-note
+             (if (and (> chk-cnt 0) (> pp-chk 0) (> rg-chk 0) (> fg-chk 0) (> ch-chk 0) (> ht-chk 0))
+               (let ((ctag (if (fx> (len commit) 0) (cat ", commit `" commit "`") ""))
+                     (os-chk-part
+                       (if (> fo-chk 0)
+                         (cat " / `" (str fo-chk) "` (`N=" (s/fmt-commas fan-on) "` OS-limit)")
+                         "")))
+                 (list ""
+                       (cat "Verified bit-for-bit identical checksums across all " (str chk-cnt)
+                            " languages (`W=" (str workers) "` workers, median of " (str runs)
+                            " runs, stdlib-only with zero external packages" ctag "): "
+                            "`pingpong=" (str pp-chk) "`, `ring=" (str rg-chk) "`, `fanout="
+                            (str fg-chk) "` (`N=" (s/fmt-commas fan-gn) "`)" os-chk-part
+                            ", `churn=" (str ch-chk) "`, `http_ka=" (str ht-chk) "`.")))
+               nil)))
+      (string-join (append rows chk-note) "\n")))
+
+  ;; Formats an optional C/Rust lower-is-better speedup span (e.g. "**139x-146x** C/Rust") when either arm is beaten.
+  (def- conc-cr-span (al c-val r-val use-dec1)
+    (let* ((c-ok (and (pos-f64-p c-val) (conc-beats-p c-val al) (f64< (f64/ c-val al) 1.0e9)))
+           (r-ok (and (pos-f64-p r-val) (conc-beats-p r-val al) (f64< (f64/ r-val al) 1.0e9)))
+           (fmt-fn (lambda (v) (if use-dec1 (cat (fmt1 (f64/ v al)) "x") (ml-fmt-x2 (f64/ v al))))))
+      (cond
+        ((and c-ok r-ok)
+         (let ((lo-s (funcall fmt-fn (f64-min c-val r-val)))
+               (hi-s (funcall fmt-fn (f64-max c-val r-val))))
+           (if (equal lo-s hi-s)
+             (cat "**" lo-s "** C/Rust")
+             (cat "**" lo-s (u-ndash) hi-s "** C/Rust"))))
+        (c-ok (cat "**" (funcall fmt-fn c-val) "** C"))
+        (r-ok (cat "**" (funcall fmt-fn r-val) "** Rust"))
+        (t nil))))
+
+  ;; Builds Bullet 1 (setup and ping-pong) for CONCURRENCY_SUMMARY, or nil when pingpong is absent.
+  (def- conc-summary-pingpong (conc setup-tag)
+    (let* ((pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
+           (pp-g (get-conc-float conc "pingpong" "go" "ns_per_hop"))
+           (pp-n (get-conc-float conc "pingpong" "node" "ns_per_hop"))
+           (pp-e (get-conc-float conc "pingpong" "erl" "ns_per_hop"))
+           (pp-c (get-conc-float conc "pingpong" "c" "ns_per_hop"))
+           (pp-r (get-conc-float conc "pingpong" "rust" "ns_per_hop"))
+           (pp-rss (get-conc-nonneg-int conc "pingpong" "alien" "vmhwm_kb")))
+      (if (not (pos-f64-p pp-a))
+        nil
+        (let* ((peer-wins (lfilter-map
+                            (lambda (pr)
+                              (if (conc-beats-p (car pr) pp-a)
+                                (cat "**" (ml-fmt-x2 (f64/ (car pr) pp-a)) "** " (cdr pr))
+                                nil))
+                            (list (cons pp-g "Go") (cons pp-n "Node.js") (cons pp-e "Erlang"))))
+               (cr-seg (conc-cr-span pp-a pp-c pp-r nil))
+               (all-wins (if (null cr-seg) peer-wins (append peer-wins (list cr-seg))))
+               (rss-s (if (pos-int-p pp-rss) (cat "**" (safe-fmt-bytes-si (* pp-rss 1000) nil) "** VmHWM") nil))
+               (pp-leads (and (or (pos-f64-p pp-g) (pos-f64-p pp-n) (pos-f64-p pp-e)
+                                  (pos-f64-p pp-c) (pos-f64-p pp-r))
+                              (or (null pp-g) (f64< pp-a pp-g))
+                              (or (null pp-n) (f64< pp-a pp-n))
+                              (or (null pp-e) (f64< pp-a pp-e))
+                              (or (null pp-c) (f64< pp-a pp-c))
+                              (or (null pp-r) (f64< pp-a pp-r))))
+               (detail (conc-fmt-paren (if (null all-wins) nil (string-join all-wins ", "))
+                                       (keep-some (list rss-s)))))
+          (cat "- **Ping-pong " setup-tag ":** "
+               (if pp-leads "Leads at **" "Runs at **")
+               (conc-fmt-ns pp-a) "/hop**" detail ".")))))
+
+  ;; Builds Bullet 3 (HTTP/1.1 keep-alive) for CONCURRENCY_SUMMARY, or nil when absent.
+  (def- conc-summary-http (conc)
+    (let* ((ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
+           (ht-g (get-conc-float conc "http_ka" "go" "req_per_sec"))
+           (ht-e (get-conc-float conc "http_ka" "erl" "req_per_sec"))
+           (ht-n (get-conc-float conc "http_ka" "node" "req_per_sec")))
+      (if (not (pos-f64-p ht-a))
+        nil
+        (let* ((ht-wins (lfilter-map
+                          (lambda (pr)
+                            (if (conc-beats-p ht-a (car pr))
+                              (cat "**" (fmt-ratio ht-a (car pr) 2) "** " (cdr pr))
+                              nil))
+                          (list (cons ht-g "Go `net/http`") (cons ht-e "Erlang") (cons ht-n "Node.js"))))
+               (win-s (if (null ht-wins) "" (cat " (" (string-join ht-wins ", ") ")"))))
+          (cat "- **HTTP/1.1 keep-alive:** Delivers **" (conc-fmt-rps ht-a) "**" win-s
+               " with actor-per-connection isolation.")))))
+
+  ;; Formats the ring segment for CONCURRENCY_SUMMARY, or nil when ring is absent.
+  (def- conc-summary-ring-seg (conc)
+    (let* ((rg-a (get-conc-float conc "ring" "alien" "ns_per_hop"))
+           (rg-g (get-conc-float conc "ring" "go" "ns_per_hop"))
+           (rg-n (get-conc-float conc "ring" "node" "ns_per_hop"))
+           (rg-e (get-conc-float conc "ring" "erl" "ns_per_hop")))
+      (if (not (pos-f64-p rg-a))
+        nil
+        (let* ((vs-go (cond
+                        ((conc-beats-p rg-g rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-g rg-a)) "** Go"))
+                        ((and (pos-f64-p rg-g) (f64> rg-g rg-a)) "matching Go")
+                        ((and (pos-f64-p rg-g) (f64-ge rg-a rg-g))
+                         (let ((pct (f64* (f64/ (f64- rg-a rg-g) rg-g) 100.0)))
+                           (if (and (f64-finite-p pct) (f64-le pct 50.5))
+                             (let ((gap (round-even-int pct)))
+                               (cond
+                                 ((= gap 0) "matching Go")
+                                 ((and (>= gap 1) (<= gap 50)) (cat "within **" (str gap) "%** of Go"))
+                                 (t nil)))
+                             nil)))
+                        (t nil)))
+               (vs-n (if (conc-beats-p rg-n rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-n rg-a)) "** Node.js") nil))
+               (vs-e (if (conc-beats-p rg-e rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-e rg-a)) "** Erlang") nil))
+               (bits (keep-some (list vs-go vs-n vs-e))))
+          (cat "`ring` at **" (conc-fmt-ns rg-a) "/hop**"
+               (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
+
+  ;; Returns precise churn elapsed_ns when positive, falling back to us_per_actor for minimal fixtures.
+  (def- conc-churn-ratio-val (conc lang)
+    (let ((ns (get-conc-float conc "churn" lang "elapsed_ns")))
+      (if (pos-f64-p ns) ns (get-conc-float conc "churn" lang "us_per_actor"))))
+
+  ;; Formats the churn segment for CONCURRENCY_SUMMARY, or nil when churn is absent.
+  (def- conc-summary-churn-seg (conc)
+    (let* ((ch-a (get-conc-float conc "churn" "alien" "us_per_actor"))
+           (ra (conc-churn-ratio-val conc "alien"))
+           (re (conc-churn-ratio-val conc "erl"))
+           (rc (conc-churn-ratio-val conc "c"))
+           (rr (conc-churn-ratio-val conc "rust")))
+      (if (not (pos-f64-p ch-a))
+        nil
+        (let* ((vs-e (if (conc-beats-p re ra) (cat "**" (ml-fmt-x2 (f64/ re ra)) "** Erlang") nil))
+               (vs-cr (conc-cr-span ra rc rr t))
+               (bits (keep-some (list vs-e vs-cr))))
+          (cat "`churn` at **" (conc-fmt-us ch-a) "/actor**"
+               (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
+
+  ;; Builds Bullet 2 (ring and actor churn) for CONCURRENCY_SUMMARY, or nil when both are absent.
+  (def- conc-summary-ring-churn (conc)
+    (let ((segs (keep-some (list (conc-summary-ring-seg conc) (conc-summary-churn-seg conc)))))
+      (if (null segs)
+        nil
+        (cat "- **Ring & actor churn:** " (string-join segs "; ") "."))))
+
+  ;; Builds Bullet 4 (fanout scalability) for CONCURRENCY_SUMMARY, or nil when absent.
+  (def- conc-summary-fanout (conc workers)
+    (let* ((fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
+           (fn-kpa-a (get-conc-float conc "fanout" "alien" "kb_per_actor"))
+           (fn-kpa-g (get-conc-float conc "fanout" "go" "kb_per_actor"))
+           (fn-kpa-n (get-conc-float conc "fanout" "node" "kb_per_actor"))
+           (fn-kpa-e (get-conc-float conc "fanout" "erl" "kb_per_actor"))
+           (fn-c-os (if (eq (jget-bool-tri (get-conc-result conc "fanout" "c") "os_thread_limit") 'true)
+                      (get-conc-nonneg-int conc "fanout" "c" "n")
+                      nil))
+           (fn-r-os (if (eq (jget-bool-tri (get-conc-result conc "fanout" "rust") "os_thread_limit") 'true)
+                      (get-conc-nonneg-int conc "fanout" "rust" "n")
+                      nil)))
+      (if (not (pos-int-p fn-n))
+        nil
+        (let* ((kpa-s (if (pos-f64-p fn-kpa-a) (cat " at **" (fmt2 fn-kpa-a) " KB/actor**") ""))
+               (rss-clause
+                 (cond
+                   ((and (pos-f64-p fn-kpa-a) (pos-f64-p fn-kpa-g) (pos-f64-p fn-kpa-n) (pos-f64-p fn-kpa-e))
+                    (cat "vs Go " (fmt2 fn-kpa-g) ", Node.js " (fmt2 fn-kpa-n)
+                         ", Erlang " (fmt2 fn-kpa-e) " KB/actor"))
+                   ((and (pos-f64-p fn-kpa-a) (pos-f64-p fn-kpa-g) (pos-f64-p fn-kpa-e))
+                    (cat "vs Go " (fmt2 fn-kpa-g) ", Erlang " (fmt2 fn-kpa-e) " KB/actor"))
+                   (t nil)))
+               (os-clause
+                 (cond
+                   ((and (pos-int-p fn-c-os) (pos-int-p fn-r-os))
+                    (if (= fn-c-os fn-r-os)
+                      (cat "C/Rust hit OS-thread limits at " (s/fmt-commas fn-c-os))
+                      (cat "C/Rust hit OS-thread limits at "
+                           (s/fmt-commas fn-c-os) "/" (s/fmt-commas fn-r-os))))
+                   ((pos-int-p fn-c-os)
+                    (cat "C hits OS-thread limits at " (s/fmt-commas fn-c-os)))
+                   ((pos-int-p fn-r-os)
+                    (cat "Rust hits OS-thread limits at " (s/fmt-commas fn-r-os)))
+                   (t nil)))
+               (parens (keep-some (list rss-clause os-clause)))
+               (p-str (if (null parens) "" (cat " (" (string-join parens "; ") ")"))))
+          (cat "- **Fanout scale-up:** Scales to **" (s/fmt-commas fn-n) "** live actors on "
+               (str workers) " workers" kpa-s p-str ".")))))
+
+  ;; Builds the mobile-friendly bulleted CONCURRENCY_SUMMARY shared by README.md and docs/benchmarks.md.
+  (def build-concurrency-summary (conc)
+    (let* ((meta (j/jget-map conc "meta" (map)))
+           (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+           (workers (if (pos-int-p workers-v) workers-v 4))
+           (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+           (runs (if (pos-int-p runs-v) runs-v 3))
+           (chk-ok (conc-checksums-verified-p conc))
+           (setup-inner (cat "W=" (str workers) " workers, median of " (str runs) " runs"
+                             (if chk-ok ", verified checksums" "")))
+           (setup-tag (cat "(" setup-inner ")"))
+           (b-pp (conc-summary-pingpong conc setup-tag))
+           (rest (keep-some (list (conc-summary-ring-churn conc)
+                                  (conc-summary-http conc)
+                                  (conc-summary-fanout conc workers))))
+           (bullets (cond
+                      ((not (null b-pp)) (cons b-pp rest))
+                      ((not (null rest)) (cons (cat "- **Setup:** " setup-inner ".") rest))
+                      (t nil))))
+      (if (null bullets)
+        "Concurrency benchmark summary is unavailable (run `./bench/acr/conc_bench/run_conc_bench.sh` to populate)."
+        (string-join bullets "\n"))))
+
+  ;; Checks whether language lk has a measured metric (or fanout OS-thread-limit record) on workload spec sp.
+  (def- conc-spec-lang-present-p (conc sp lk)
+    (let* ((wkey (at sp 0))
+           (fkey (at sp 1))
+           (skip-os-lim (at sp 3))
+           (res (get-conc-result conc wkey lk))
+           (os-lim (and skip-os-lim (eq (jget-bool-tri res "os_thread_limit") 'true))))
+      (if (equal lk "alien")
+        (and (not os-lim) (pos-f64-p (get-conc-float conc wkey "alien" fkey)))
+        (or os-lim (pos-f64-p (get-conc-float conc wkey lk fkey))))))
+
+  ;; Counts how many languages in langs compete in at least one workload spec where Alien is measured.
+  (def- conc-count-langs (conc measured-specs langs acc)
+    (if (null langs)
+      acc
+      (let* ((lk (car langs))
+             (hit (not (null (lfilter-map
+                               (lambda (sp)
+                                 (if (conc-spec-lang-present-p conc sp lk) t nil))
+                               measured-specs)))))
+        (conc-count-langs conc measured-specs (cdr langs) (if hit (fx+ acc 1) acc)))))
+
+  ;; Evaluates Alien vs competitors on one concurrency workload via conc-beats-p, returning 'win, 'loss, 'tie, or 'none.
+  (def- conc-wl-outcome (conc wkey fkey higher-better skip-os-lim)
+    (let* ((al-res (get-conc-result conc wkey "alien"))
+           (al-os (and skip-os-lim (eq (jget-bool-tri al-res "os_thread_limit") 'true)))
+           (av (if al-os nil (get-conc-float conc wkey "alien" fkey))))
+      (if (not (pos-f64-p av))
+        'none
+        (let* ((others (list "go" "erl" "node" "c" "rust"))
+               (cvals (lfilter-map
+                        (lambda (lk)
+                          (let ((r (get-conc-result conc wkey lk)))
+                            (if (and skip-os-lim (eq (jget-bool-tri r "os_thread_limit") 'true))
+                              nil
+                              (get-conc-float conc wkey lk fkey))))
+                        others))
+               (has-os-lim (and skip-os-lim
+                                (not (null (lfilter-map
+                                             (lambda (lk)
+                                               (if (eq (jget-bool-tri (get-conc-result conc wkey lk) "os_thread_limit") 'true)
+                                                 t nil))
+                                             others))))))
+          (cond
+            ((and (null cvals) has-os-lim) 'win)
+            ((null cvals) 'none)
+            (t
+             (let* ((beat-all (null (lfilter-map
+                                      (lambda (ov)
+                                        (let ((ok (if higher-better (conc-beats-p av ov) (conc-beats-p ov av))))
+                                          (if ok nil t)))
+                                      cvals)))
+                    (lost-any (not (null (lfilter-map
+                                           (lambda (ov)
+                                             (let ((lost (if higher-better (conc-beats-p ov av) (conc-beats-p av ov))))
+                                               (if lost t nil)))
+                                           cvals)))))
+               (cond
+                 (beat-all 'win)
+                 (lost-any 'loss)
+                 (t 'tie)))))))))
+
+  ;; Tallies comparative concurrency workloads into #(total wins trailed-names-list measured-specs).
+  (def- conc-tally-outcomes (conc specs tot wins trailed measured)
+    (if (null specs)
+      (vec tot wins (reverse trailed) (reverse measured))
+      (let* ((sp (car specs))
+             (out (conc-wl-outcome conc (at sp 0) (at sp 1) (at sp 2) (at sp 3))))
+        (cond
+          ((eq out 'win)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) (fx+ wins 1) trailed (cons sp measured)))
+          ((eq out 'loss)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) wins (cons (at sp 4) trailed) (cons sp measured)))
+          ((eq out 'tie)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) wins trailed (cons sp measured)))
+          (t
+           (conc-tally-outcomes conc (cdr specs) tot wins trailed measured))))))
+
+  ;; Formats an optional leading note and metric list into a single parenthetical separated by "; ".
+  (def- conc-fmt-paren (lead-seg metric-segs)
+    (let* ((m-str (if (null metric-segs) nil (string-join metric-segs ", ")))
+           (parts (keep-some (list lead-seg m-str))))
+      (if (null parts) "" (cat " (" (string-join parts "; ") ")"))))
+
+  ;; Accumulates Alien-vs-peer win ratios across specs, returning "Label **lo-hi**" only when Alien wins every comparable workload.
+  (def- conc-peer-win-loop (conc specs peer wins losses ratios)
+    (if (null specs)
+      (if (and (> wins 0) (= losses 0) (not (null ratios)))
+        (ml-fmt-ratio-range ratios)
+        nil)
+      (let* ((sp (car specs))
+             (wkey (at sp 0))
+             (fkey (at sp 1))
+             (hi (at sp 2))
+             (skip-os (at sp 3))
+             (al-res (get-conc-result conc wkey "alien"))
+             (ov-res (get-conc-result conc wkey peer))
+             (al-os (and skip-os (eq (jget-bool-tri al-res "os_thread_limit") 'true)))
+             (ov-os (and skip-os (eq (jget-bool-tri ov-res "os_thread_limit") 'true)))
+             (av (if al-os nil (get-conc-float conc wkey "alien" fkey)))
+             (ov (if ov-os nil (get-conc-float conc wkey peer fkey))))
+        (if (and (pos-f64-p av) (pos-f64-p ov))
+          (let ((beats (if hi (conc-beats-p av ov) (conc-beats-p ov av)))
+                (r (if hi (f64/ av ov) (f64/ ov av))))
+            (if (and beats (f64-finite-p r) (f64< r 1.0e9))
+              (conc-peer-win-loop conc (cdr specs) peer (fx+ wins 1) losses (cons r ratios))
+              (conc-peer-win-loop conc (cdr specs) peer wins (fx+ losses 1) ratios)))
+          (conc-peer-win-loop conc (cdr specs) peer wins losses ratios)))))
+
+  ;; Formats a concise peer win-range clause like "Go **1.2x-2.8x**" when Alien sweeps all comparable ACR workloads.
+  (def- conc-peer-win-range (conc specs peer label)
+    (let ((span (conc-peer-win-loop conc specs peer 0 0 nil)))
+      (if (null span) nil (cat label " **" span "**"))))
+
+  ;; Builds the HIGHLIGHTS_CONC parent bullet and 1-result-per-line ACR concurrency sub-bullets for README.md.
+  (def build-highlights-conc (conc)
+    (let* ((specs (list (vec "pingpong" "ns_per_hop" nil nil "`pingpong`")
+                        (vec "ring" "ns_per_hop" nil nil "`ring`")
+                        (vec "fanout" "elapsed_ms" nil t "`fanout`")
+                        (vec "churn" (if (pos-f64-p (get-conc-float conc "churn" "alien" "elapsed_ns")) "elapsed_ns" "us_per_actor") nil nil "`churn`")
+                        (vec "http_ka" "req_per_sec" t nil "`http_ka`")))
+           (tally (conc-tally-outcomes conc specs 0 0 nil nil))
+           (tot (at tally 0))
+           (wins (at tally 1))
+           (trailed (at tally 2))
+           (measured (at tally 3))
+           (lcnt (conc-count-langs conc measured (list "alien" "go" "erl" "node" "c" "rust") 0))
+           (lang-s (if (> lcnt 1) (cat " across " (str lcnt) " languages") ""))
+           (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
+           (ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
+           (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
+           (fn-kpa (get-conc-float conc "fanout" "alien" "kb_per_actor"))
+           (fn-line (cond
+                      ((and (pos-f64-p fn-kpa) (f64< fn-kpa 1.0e9) (pos-int-p fn-n))
+                       (cat "  - **" (fmt2 fn-kpa) " KB/actor** at " (safe-fmt-count-short fn-n) " actors"))
+                      ((and (pos-f64-p fn-kpa) (f64< fn-kpa 1.0e9))
+                       (cat "  - **" (fmt2 fn-kpa) " KB/actor**"))
+                      ((pos-int-p fn-n) (cat "  - **" (fmt-int-compact fn-n) "** live actors"))
+                      (t nil)))
+           (metric-lines
+             (keep-some
+               (list (if (pos-f64-p ht-a) (cat "  - **" (conc-fmt-rps ht-a) "** HTTP/1.1 keep-alive") nil)
+                     fn-line
+                     (if (pos-f64-p pp-a) (cat "  - **" (conc-fmt-ns pp-a) "/hop** actor ping-pong") nil))))
+           (peer-wins (keep-some
+                        (list (conc-peer-win-range conc specs "go" "Go")
+                              (conc-peer-win-range conc specs "erl" "Erlang")
+                              (conc-peer-win-range conc specs "node" "Node"))))
+           (beat-line (if (null peer-wins) nil (cat "  - Beats " (join-comma-and peer-wins))))
+           (cmp-lines
+             (cond
+               ((and (> tot 0) (= wins tot))
+                (list (if (not (null beat-line)) beat-line (cat "  - Leads ACR concurrency" lang-s))))
+               ((and (> tot 0) (> wins 0))
+                (let ((t-line (if (null trailed) nil (cat "  - Trails on " (join-comma-and trailed)))))
+                  (cond
+                    ((and (not (null beat-line)) (not (null t-line))) (list beat-line t-line))
+                    ((not (null beat-line)) (list beat-line))
+                    ((not (null t-line)) (list t-line))
+                    (t (list (cat "  - Matches or leads baselines" lang-s))))))
+               ((and (> tot 0) (not (null trailed)))
+                (keep-some (list beat-line (cat "  - Trails on " (join-comma-and trailed)))))
+               ((> tot 0)
+                (keep-some (list beat-line (cat "  - Matches baselines" lang-s))))
+               (t nil)))
+           (body-lines
+             (let ((lines (append metric-lines cmp-lines)))
+               (if (null lines)
+                 (list "  - Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking")
+                 lines)))
+           (parent (cat "- **Lock-Free Parallelism & Green Actors (`--acr` " (u-mdot)
+                        " [ACR](docs/ACR.md) " (u-mdot)
+                        " [Benchmarks](bench/acr/conc_bench/README.md)):**")))
+      (string-join (cons parent body-lines) "\n")))
+
+  ;; ===========================================================================
+  ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
+  ;; ===========================================================================
+
+  ;; Formats an ML peak_bytes integer as "0 B", binary KiB, binary MiB, or "n/a" for Markdown tables.
+  (def- ml-table-mem (bytes)
+    (cond
+      ((null bytes) "n/a")
+      ((= bytes 0) "0 B")
+      ((< bytes 1024) (cat (s/fmt-commas bytes) " B"))
+      ((< bytes 10240) (cat (fmt1 (f64/ (int->finite-f64 bytes) 1024.0)) " KiB"))
+      ((null (int->finite-f64-opt bytes)) (cat (fmt-int-compact bytes) " B"))
+      (t (ml-fmt-mib (bytes-to-mib bytes)))))
+
+  ;; Wraps cell text in Markdown bold markers when cond is true and text is not "n/a".
+  (def- ml-bold-if (txt flag)
+    (if (and flag (not (equal txt "n/a"))) (cat "**" txt "**") txt))
+
+  ;; Formats an ML speed comparison cell for lower-is-better latency (Alien vs PyTorch), keeping any suffix in every branch.
+  (def- ml-cmp-lower-cell (al pt suffix)
+    (if (and (pos-f64-p al) (pos-f64-p pt))
+      (let ((r (f64/ pt al))
+            (sfx (if (fx> (len suffix) 0) (cat " " suffix) "")))
+        (cond
+          ((not (f64-finite-p r)) "n/a")
+          ((f64-ge r 1.05)
+           (cat "**" (ml-fmt-x2 r) " faster" sfx "**"))
+          ((f64-ge r 0.95)
+           (cat (fmt2 r) "x (parity" sfx ")"))
+          (t (cat (fmt2 r) "x" sfx))))
+      "n/a"))
+
+  ;; Formats one quantized inference mode entry for the second section in ML_BENCH_TABLE using binary KiB.
+  (def- ml-inf-mode-row (ml mkey label fp32-b best-tps min-lb note)
+    (let* ((m (get-ml-inf-mode ml mkey))
+           (ttft (valid-pos-float (jget-raw m "median_ttft_ms")))
+           (tpot (valid-pos-float (jget-raw m "median_tpot_ms")))
+           (tps (valid-pos-float (jget-raw m "decode_tok_per_sec")))
+           (lb (valid-nonneg-int (jget-raw m "linear_bytes")))
+           (cx0 (valid-pos-float (jget-raw m "compression_x")))
+           (cx
+             (cond
+               ((not (null cx0)) cx0)
+               ((and (pos-int-p lb) (pos-int-p fp32-b))
+                (safe-int-ratio fp32-b lb))
+               (t nil)))
+           (tps-win (conc-near-p tps best-tps))
+           (stor-win (and (pos-int-p lb) (pos-int-p min-lb) (pos-int-p fp32-b)
+                          (= lb min-lb) (< lb fp32-b)))
+           (tps-str (if (pos-f64-p tps) (ml-bold-if (ml-fmt-tps tps) tps-win) "n/a"))
+           (metric (if (and (pos-f64-p ttft) (pos-f64-p tpot) (pos-f64-p tps))
+                     (cat (fmt2 ttft) " ms TTFT / " (fmt2 tpot) " ms TPOT (" tps-str ")")
+                     "n/a"))
+           (stor (if (pos-int-p lb)
+                   (let* ((kbs (if (null (int->finite-f64-opt lb))
+                                 (cat (fmt-int-compact lb) " B")
+                                 (ml-fmt-kib lb)))
+                          (raw (if (and (pos-f64-p cx) (f64< cx 1.0e9))
+                                 (cat kbs " (" (fmt2 cx) "x)")
+                                 kbs)))
+                     (ml-bold-if raw stor-win))
+                   "n/a"))
+           (note2 (cond
+                    ((not (null note)) note)
+                    ((and (pos-int-p lb) (pos-int-p fp32-b) (< lb fp32-b))
+                     (let* ((lbf (int->finite-f64-opt lb))
+                            (fpf (int->finite-f64-opt fp32-b))
+                            (pct (if (and (not (null lbf)) (not (null fpf)))
+                                   (fmt-pct-better lbf fpf)
+                                   nil)))
+                       (if (null pct) "Quantized weights" (cat pct " smaller linear weights"))))
+                    (t "n/a"))))
+      (md-bullet-group label
+        (list (cons "Metric" metric)
+              (cons "Storage / Speedup" stor)
+              (cons "Notes" note2)))))
+
+  ;; Finds the smallest positive integer in a list of optional integers, or nil if none exist.
+  (def- ml-min-pos-int-loop (xs best)
+    (if (null xs)
+      best
+      (let ((v (car xs)))
+        (if (and (pos-int-p v) (or (null best) (< v best)))
+          (ml-min-pos-int-loop (cdr xs) v)
+          (ml-min-pos-int-loop (cdr xs) best)))))
+
+  ;; Builds the optional Markdown metadata footer line for ML_BENCH_TABLE using only fields present in ml.
+  (def- build-ml-table-footer (cpu threads iters commit inf-peak zero-leaks)
+    (let* ((d3 (if (fx> (len commit) 0) (list (cat "commit `" commit "`")) nil))
+           (d2 (if (not (null iters)) (cons (cat "median of `" (str iters) "` runs") d3) d3))
+           (d1 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") d2) d2))
+           (host-seg
+             (cond
+               ((and (fx> (len cpu) 0) (not (null d1)))
+                (cat "Host: `" cpu "` (" (string-join d1 ", ") ")"))
+               ((fx> (len cpu) 0) (cat "Host: `" cpu "`"))
+               ((not (null d1)) (cat "Config: " (string-join d1 ", ")))
+               (t nil)))
+           (p3 (if zero-leaks (list "active handles after all benchmarks: `0` (0 leaks)") nil))
+           (p2 (if (pos-int-p inf-peak)
+                 (cons (cat "peak inference tensor pool: `" (ml-table-mem inf-peak) "`") p3)
+                 p3))
+           (parts (if (null host-seg) p2 (cons host-seg p2))))
+      (if (null parts)
+        nil
+        (cat "*" (string-join parts "; ") ".*"))))
+
+  ;; Formats an Alien-vs-PyTorch training workload as a nested Markdown bullet group with automatic winner bolding.
+  (def- ml-train-row (lbl pt-hdr al-v pt-v al-txt pt-txt cmp-txt al-mem pt-mem)
+    (md-bullet-group lbl
+      (list (cons "Alien-ML" (ml-bold-if al-txt (conc-beats-p pt-v al-v)))
+            (cons pt-hdr (ml-bold-if pt-txt (conc-beats-p al-v pt-v)))
+            (cons "Comparison" cmp-txt)
+            (cons "Alien-ML tensor-pool peak" al-mem)
+            (cons "PyTorch process RSS" pt-mem))))
+
+  ;; Formats an inference speedup cell comparing baseline vs candidate latency (bold "**Xx faster**" when faster).
+  (def- ml-inf-speedup-cell (base cand win)
+    (if (and (pos-f64-p base) (pos-f64-p cand))
+      (let ((r (f64/ base cand)))
+        (cond
+          ((or (not (f64-finite-p r)) (not (f64> r 0.0))) "n/a")
+          (win (cat "**" (ml-fmt-x2 r) " faster**"))
+          ((f64-ge (round-even-f64 r 0) 1.0e9) (conc-fmt-sci r "x"))
+          (t (cat (fmt2 r) "x"))))
+      "n/a"))
+
+  ;; Formats an ML latency cell with optional parenthesized secondary metric (e.g. GFLOP/s or tok/s).
+  (def- ml-val-with-extra (v fmt-v extra fmt-extra)
+    (if (pos-f64-p v)
+      (cat (funcall fmt-v v) (if (pos-f64-p extra) (cat " (" (funcall fmt-extra extra) ")") ""))
+      "n/a"))
+
+  ;; Builds the Alien-ML vs PyTorch training, fusion, and graph compilation nested-bullet Markdown list.
+  (def- build-ml-train-table (ml)
+    (let-ml-train ml
+      ((al-g-ms pt-g-ms "gemm_f32_256" "median_ms")
+       (al-g-gf pt-g-gf "gemm_f32_256" "gflops")
+       (al-gb-ms pt-gb-ms "gemm_f32_256" "batch_median_ms")
+       (al-gb-gf pt-gb-gf "gemm_f32_256" "batch_gflops")
+       (al-fe pt-fe "fused_rmsnorm_gelu_block" "eager_median_ms")
+       (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
+       (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms")
+       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
+       (al-cm pt-cm "cold_compile_plan" "median_ms")
+       (al-kv-ms pt-kv-ms "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-kv-tps pt-kv-tps "gpt2_kv_decode" "kv_tok_per_sec")
+       (al-st-ms pt-st-ms "minigpt_step_small" "median_ms")
+       (al-st-tps pt-st-tps "minigpt_step_small" "tok_per_sec"))
+      (let* ((pt-ver (get-ml-meta-str ml "pytorch_version" ""))
+             (pt-hdr (if (fx> (len pt-ver) 0) (cat "PyTorch (`" pt-ver "`)") "PyTorch"))
+             (fmt-gf (lambda (x) (cat (fmt0 x) " GF/s")))
+             (fmt-mstok (lambda (x) (cat (ml-fmt-ms-num x) " ms/tok")))
+             (al-uops (get-ml-train-int ml "alien" "fused_rmsnorm_gelu_block" "unfused_ops"))
+             (al-fln (get-ml-train-int ml "alien" "fused_rmsnorm_gelu_block" "fused_launches"))
+             (al-ff-cell (if (pos-f64-p al-ff)
+                           (cat (ml-bold-if (ml-fmt-ms al-ff) (conc-beats-p pt-ff al-ff))
+                                (if (and (pos-int-p al-uops) (pos-int-p al-fln))
+                                  (cat " (" (str al-uops) " -> " (str al-fln) " launches)")
+                                  ""))
+                           "n/a"))
+             (al-kv-sp (get-ml-train-f64 ml "alien" "gpt2_kv_decode" "speedup"))
+             (kv-toks (get-ml-train-int ml "alien" "gpt2_kv_decode" "decode_tokens"))
+             (kv-cmp (let ((base (ml-cmp-lower-cell al-kv-ms pt-kv-ms "")))
+                       (if (and (not (equal base "n/a")) (pos-f64-p al-kv-sp) (f64> al-kv-sp 1.01))
+                         (cat base " (" (fmt2 al-kv-sp) "x vs recompute)")
+                         base)))
+             (st-toks (get-ml-train-int ml "alien" "minigpt_step_small" "tokens_per_step"))
+             (al-m-g (ml-table-mem (get-ml-train-int ml "alien" "gemm_f32_256" "peak_bytes")))
+             (pt-m-g (ml-table-mem (get-ml-train-int ml "pytorch" "gemm_f32_256" "peak_bytes")))
+             (al-m-f (ml-table-mem (get-ml-train-int ml "alien" "fused_rmsnorm_gelu_block" "peak_bytes")))
+             (pt-m-f (ml-table-mem (get-ml-train-int ml "pytorch" "fused_rmsnorm_gelu_block" "peak_bytes")))
+             (al-m-c (ml-table-mem (get-ml-train-int ml "alien" "cold_compile_plan" "peak_bytes")))
+             (pt-m-c (ml-table-mem (get-ml-train-int ml "pytorch" "cold_compile_plan" "peak_bytes"))))
+        (list
+          (cat "#### Alien-ML vs. " pt-hdr " (CPU Training, Fusion & Graph Compilation)")
+          ""
+          (ml-train-row "`gemm_f32_256` (single)" pt-hdr al-g-ms pt-g-ms
+            (ml-val-with-extra al-g-ms ml-fmt-ms al-g-gf fmt-gf)
+            (ml-val-with-extra pt-g-ms ml-fmt-ms pt-g-gf fmt-gf)
+            (ml-cmp-lower-cell al-g-ms pt-g-ms "single") al-m-g pt-m-g)
+          (ml-train-row "`gemm_f32_256` (batch-8)" pt-hdr al-gb-ms pt-gb-ms
+            (ml-val-with-extra al-gb-ms ml-fmt-ms al-gb-gf fmt-gf)
+            (ml-val-with-extra pt-gb-ms ml-fmt-ms pt-gb-gf fmt-gf)
+            (ml-cmp-lower-cell al-gb-ms pt-gb-ms "batch-8") al-m-g pt-m-g)
+          (ml-train-row "`fused_rmsnorm_gelu_block` (eager, unfused)" pt-hdr al-fe pt-fe
+            (ml-fmt-ms al-fe) (ml-fmt-ms pt-fe)
+            (ml-cmp-lower-cell al-fe pt-fe "eager") al-m-f pt-m-f)
+          (md-bullet-group "`fused_rmsnorm_gelu_block` (fused)"
+            (list (cons "Alien-ML" al-ff-cell)
+                  (cons pt-hdr (ml-bold-if (ml-fmt-ms pt-ff) (conc-beats-p al-ff pt-ff)))
+                  (cons "Comparison" (ml-cmp-lower-cell al-ff pt-ff "fused"))
+                  (cons "Alien-ML tensor-pool peak" al-m-f)
+                  (cons "PyTorch process RSS" pt-m-f)))
+          (ml-train-row "`fused_rmsnorm_gelu_block` (graph compile)" pt-hdr al-fc pt-fc
+            (ml-fmt-ms al-fc) (ml-fmt-ms pt-fc)
+            (ml-cmp-lower-cell al-fc pt-fc "") al-m-f pt-m-f)
+          (ml-train-row "`cold_compile_plan` (1st)" pt-hdr al-c1 pt-c1
+            (ml-fmt-ms al-c1) (ml-fmt-ms pt-c1)
+            (ml-cmp-lower-cell al-c1 pt-c1 "") al-m-c pt-m-c)
+          (ml-train-row "`cold_compile_plan` (median)" pt-hdr al-cm pt-cm
+            (ml-fmt-ms al-cm) (ml-fmt-ms pt-cm)
+            (ml-cmp-lower-cell al-cm pt-cm "") al-m-c pt-m-c)
+          (ml-train-row (cat "`gpt2_kv_decode` (" (str (if (pos-int-p kv-toks) kv-toks 16)) " tok)")
+            pt-hdr al-kv-ms pt-kv-ms
+            (ml-val-with-extra al-kv-ms fmt-mstok al-kv-tps ml-fmt-tps)
+            (ml-val-with-extra pt-kv-ms fmt-mstok pt-kv-tps ml-fmt-tps)
+            kv-cmp
+            (ml-table-mem (get-ml-train-int ml "alien" "gpt2_kv_decode" "peak_bytes"))
+            (ml-table-mem (get-ml-train-int ml "pytorch" "gpt2_kv_decode" "peak_bytes")))
+          (ml-train-row (cat "`minigpt_step_small` (" (str (if (pos-int-p st-toks) st-toks 64)) " tok/step)")
+            pt-hdr al-st-ms pt-st-ms
+            (ml-val-with-extra al-st-ms ml-fmt-ms al-st-tps ml-fmt-tps)
+            (ml-val-with-extra pt-st-ms ml-fmt-ms pt-st-tps ml-fmt-tps)
+            (ml-cmp-lower-cell al-st-ms pt-st-ms "")
+            (ml-table-mem (get-ml-train-int ml "alien" "minigpt_step_small" "peak_bytes"))
+            (ml-table-mem (get-ml-train-int ml "pytorch" "minigpt_step_small" "peak_bytes")))
+          ""
+          "*Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*"))))
+
+  ;; Builds the Alien-ML quantized inference, radix prefix cache, CoW fork, and speculative decode nested-bullet list.
+  (def- build-ml-inf-table (ml)
+    (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
+           (threads (get-ml-meta-int-opt ml "threads"))
+           (iters (get-ml-meta-int-opt ml "iters"))
+           (commit (get-ml-meta-str ml "alien_commit" ""))
+           (inf (j/jget-map ml "inference" (map)))
+           (mdl (j/jget-map inf "model" (map)))
+           (arch (conc-safe-str (jget-raw mdl "arch") "llama"))
+           (nlayers (valid-nonneg-int (jget-raw mdl "n_layers")))
+           (dmodel (valid-nonneg-int (jget-raw mdl "d_model")))
+           (modes (lmap (lambda (k) (get-ml-inf-mode ml k)) (list "fp32" "q8_0" "q8_vnni" "q4_g32")))
+           (b-fp32 (valid-nonneg-int (jget-raw (car modes) "linear_bytes")))
+           (min-lb (ml-min-pos-int-loop
+                     (lmap (lambda (m) (valid-nonneg-int (jget-raw m "linear_bytes"))) modes) nil))
+           (best-tps (conc-max-pos
+                       (lmap (lambda (m) (valid-pos-float (jget-raw m "decode_tok_per_sec"))) modes)))
+           (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
+           (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
+           (rc-ptok (get-ml-inf-int ml "radix_prefix_cache" "prefix_tokens"))
+           (rc-win (conc-beats-p rc-cold rc-warm))
+           (rc-slow (conc-beats-p rc-warm rc-cold))
+           (rc-met (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm))
+                     (cat (ml-bold-if (cat (fmt2 rc-cold) " ms") rc-slow) " cold -> "
+                          (ml-bold-if (cat (fmt2 rc-warm) " ms") rc-win) " warm TTFT")
+                     "n/a"))
+           (rc-note (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm))
+                      (cond
+                        (rc-win
+                         (let ((p (fmt-pct-better rc-warm rc-cold)))
+                           (if (null p) "Prefix KV reuse" (cat p " lower warm TTFT"))))
+                        (rc-slow "Warm TTFT slower than cold")
+                        (t "Prefix KV reuse"))
+                      "n/a"))
+           (fk-ind (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
+           (fk-frk (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
+           (fk-g (get-ml-inf-int ml "fork_rollouts" "group_size"))
+           (fk-nt (get-ml-inf-int ml "fork_rollouts" "max_new_tokens"))
+           (fk-sh (get-ml-inf-int ml "fork_rollouts" "shared_tokens"))
+           (fk-win (conc-beats-p fk-ind fk-frk))
+           (fk-slow (conc-beats-p fk-frk fk-ind))
+           (fk-met (if (and (pos-f64-p fk-ind) (pos-f64-p fk-frk))
+                     (cat (ml-bold-if (cat (fmt2 fk-ind) " ms") fk-slow) " indep -> "
+                          (ml-bold-if (cat (fmt2 fk-frk) " ms") fk-win) " fork")
+                     "n/a"))
+           (sp-ref (get-ml-inf-f64 ml "speculative_decode" "fp32_ref_ms"))
+           (sp-ms (get-ml-inf-f64 ml "speculative_decode" "spec_ms"))
+           (sp-k (get-ml-inf-int ml "speculative_decode" "draft_k"))
+           (sp-toks (get-ml-inf-int ml "speculative_decode" "tokens"))
+           (sp-win (conc-beats-p sp-ref sp-ms))
+           (sp-slow (conc-beats-p sp-ms sp-ref))
+           (sp-met (if (and (pos-f64-p sp-ms) (pos-f64-p sp-ref))
+                     (cat (ml-bold-if (cat (fmt2 sp-ms) " ms") sp-win) " vs "
+                          (ml-bold-if (cat (fmt2 sp-ref) " ms") sp-slow) " FP32 ref"
+                          (if (pos-int-p sp-toks) (cat " (" (str sp-toks) " tok)") ""))
+                     "n/a"))
+           (sp-par-tri (jget-bool-tri (j/jget-map inf "speculative_decode" (map)) "exact_parity"))
+           (sp-note (cond
+                      ((eq sp-par-tri 'true) "Exact speculative-decode parity verified")
+                      ((eq sp-par-tri 'false) "Parity not verified")
+                      (t "n/a")))
+           (inf-peak (valid-nonneg-int (jget-raw inf "peak_bytes")))
+           (zero-leaks (ml-zero-leaks-p ml))
+           (mdl-tag (if (and (pos-int-p nlayers) (pos-int-p dmodel))
+                      (cat "`" arch "`, " (str nlayers) "L / `d=" (str dmodel) "`")
+                      (cat "`" arch "`")))
+           (foot (build-ml-table-footer cpu threads iters commit inf-peak zero-leaks))
+           (t2-core (list
+                      ""
+                      (cat "#### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (" mdl-tag ")")
+                      ""
+                      (ml-inf-mode-row ml "fp32" "FP32" b-fp32 best-tps min-lb "Baseline weights")
+                      (ml-inf-mode-row ml "q8_0" "Q8_0" b-fp32 best-tps min-lb nil)
+                      (ml-inf-mode-row ml "q8_vnni" "Q8_VNNI" b-fp32 best-tps min-lb "AVX-512 VNNI int8 path")
+                      (ml-inf-mode-row ml "q4_g32" "Q4_G32" b-fp32 best-tps min-lb nil)
+                      (md-bullet-group
+                        (cat "Radix Prefix Cache (" (str (if (pos-int-p rc-ptok) rc-ptok 32)) "-tok prefix)")
+                        (list (cons "Metric" rc-met)
+                              (cons "Storage / Speedup" (ml-inf-speedup-cell rc-cold rc-warm rc-win))
+                              (cons "Notes" rc-note)))
+                      (md-bullet-group
+                        (cat "CoW Fork Rollouts ("
+                             (str (if (pos-int-p fk-g) fk-g 4)) "x"
+                             (str (if (pos-int-p fk-nt) fk-nt 8)) " tok"
+                             (if (pos-int-p fk-sh) (cat ", " (str fk-sh) " shared") "") ")")
+                        (list (cons "Metric" fk-met)
+                              (cons "Storage / Speedup" (ml-inf-speedup-cell fk-ind fk-frk fk-win))
+                              (cons "Notes" "Copy-on-write KV sharing")))
+                      (md-bullet-group
+                        (cat "Speculative Decode (Q4 draft `k="
+                             (str (if (pos-int-p sp-k) sp-k 4)) "` -> FP32)")
+                        (list (cons "Metric" sp-met)
+                              (cons "Storage / Speedup" (ml-inf-speedup-cell sp-ref sp-ms sp-win))
+                              (cons "Notes" sp-note))))))
+      (if (null foot) t2-core (append t2-core (list "" foot)))))
+
+  ;; Builds the two-section ML_BENCH_TABLE nested-bullet Markdown block for docs/benchmarks.md and docs/ML-GUIDE.md.
+  (def build-ml-table (ml)
+    (string-join (append (build-ml-train-table ml) (build-ml-inf-table ml)) "\n"))
+
+  ;; Joins prose clauses grammatically: "A", "A and B", or "A, B, and C".
+  (def- ml-join-clauses (parts)
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      ((null (cddr parts)) (cat (car parts) " and " (cadr parts)))
+      (t (cat (string-join (list-init parts) ", ") ", and " (list-last parts)))))
+
+  ;; Formats a non-empty list of positive millisecond values as "a-b ms" or single "a ms", optionally bolded.
+  (def- ml-fmt-ms-range (vs bold)
+    (let* ((lo (ml-fmt-ms-num (list-min-f64 vs)))
+           (hi (ml-fmt-ms-num (list-max-f64 vs)))
+           (txt (if (equal lo hi)
+                  (cat lo " ms")
+                  (cat lo (u-ndash) hi " ms"))))
+      (if bold (cat "**" txt "**") txt)))
+
+  ;; Builds the JSON-grounded lead-in prefix for ML summaries from host, threads, optional count-part, and zero-leaks.
+  (def- build-ml-summary-prefix (cpu threads count-part zero-leaks)
+    (let* ((d3 (if zero-leaks (list "`0` leaked handles") nil))
+           (d2 (if (and (stringp count-part) (fx> (len count-part) 0)) (cons count-part d3) d3))
+           (d1 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") d2) d2)))
+      (cond
+        ((and (fx> (len cpu) 0) (not (null d1)))
+         (cat "On `" cpu "` (" (string-join d1 ", ") "), "))
+        ((fx> (len cpu) 0) (cat "On `" cpu "`, "))
+        ((not (null d1)) (cat "With " (string-join d1 ", ") ", "))
+        (t ""))))
+
+  ;; Formats the compact ML hardware/thread/leak parenthetical tag without backticks for bold headings, or "" when absent.
+  (def- ml-meta-parens (cpu threads zero-leaks)
+    (let* ((p3 (if zero-leaks (list "0 leaked handles") nil))
+           (p2 (if (not (null threads)) (cons (cat (str threads) " threads") p3) p3))
+           (parts (if (fx> (len cpu) 0) (cons cpu p2) p2)))
+      (if (null parts) "" (cat " (" (string-join parts ", ") ")"))))
+
+  ;; Builds Bullet 1 (graph compile speed) of ML_BENCH_SUMMARY, or nil when no compile plans won.
+  (def- ml-summary-compile-bullet (c-tally pt-lbl meta-s)
+    (let ((c-valid-n (at c-tally 0))
+          (c-win-n (at c-tally 1))
+          (c-win-pairs (at c-tally 4)))
+      (if (null c-win-pairs)
+        nil
+        (let ((comp-obj (cond
+                          ((and (fx= c-win-n c-valid-n) (fx= c-win-n 1)) "a graph plan")
+                          ((fx= c-win-n c-valid-n) "graph plans")
+                          (t (cat (str c-win-n) " of " (str c-valid-n) " graph plans")))))
+          (cat "- **Graph compile" meta-s ":** Compiles " comp-obj " **"
+               (ml-fmt-ratio-range (ml-pairs-ratios c-win-pairs)) " faster** than " pt-lbl
+               " (" (ml-fmt-ms-range (lmap car c-win-pairs) t) " vs "
+               (ml-fmt-ms-range (lmap cdr c-win-pairs) nil) ").")))))
+
+  ;; Builds Bullet 2 (GEMM and fused RMSNorm+GELU blocks) of ML_BENCH_SUMMARY, or nil when absent.
+  (def- ml-summary-kern-bullet (al-g-ms pt-g-ms al-g-gf pt-g-gf al-fe pt-fe al-ff pt-ff pt-lbl meta-s)
+    (let* ((gemm-r (safe-ratio pt-g-ms al-g-ms))
+           (gemm-s (if (and (not (null gemm-r)) (f64-ge gemm-r 1.05)) (ml-fmt-x2 gemm-r) "n/a"))
+           (gemm-fast (not (equal gemm-s "n/a")))
+           (gemm-par (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms)
+                          (not (null gemm-r))
+                          (f64-le al-g-ms (f64* pt-g-ms 1.05))
+                          (f64-le pt-g-ms (f64* al-g-ms 1.05))))
+           (gemm-gf-tag (if (and (pos-f64-p al-g-gf) (pos-f64-p pt-g-gf))
+                          (cat " (**" (fmt-f64-dec al-g-gf 0 t) " GF/s** vs " (fmt-f64-dec pt-g-gf 0 t) " GF/s)")
+                          (cat " (**" (ml-fmt-ms-num al-g-ms) " ms** vs " (ml-fmt-ms-num pt-g-ms) " ms)")))
+           (cl-gemm (cond
+                      (gemm-fast
+                       (cat "`256x256` GEMM **" gemm-s " faster**" gemm-gf-tag))
+                      (gemm-par (cat "at parity with " pt-lbl " on `256x256` GEMM" gemm-gf-tag))
+                      (t nil)))
+           (ff-r (safe-ratio pt-ff al-ff))
+           (ff-s (if (and (conc-beats-p pt-ff al-ff) (not (null ff-r)) (f64-ge ff-r 1.05))
+                   (ml-fmt-x2 ff-r) "n/a"))
+           (fe-r (safe-ratio pt-fe al-fe))
+           (fe-s (if (and (conc-beats-p pt-fe al-fe) (not (null fe-r)) (f64-ge fe-r 1.05))
+                   (ml-fmt-x2 fe-r) "n/a"))
+           (cl-fuse (cond
+                      ((not (equal ff-s "n/a"))
+                       (cat "fused RMSNorm+GELU **" ff-s " faster** (**"
+                            (ml-fmt-ms-num al-ff) " ms** vs " (ml-fmt-ms-num pt-ff) " ms)"))
+                      ((not (equal fe-s "n/a"))
+                       (cat "unfused eager RMSNorm+GELU **" fe-s " faster** (**"
+                            (ml-fmt-ms-num al-fe) " ms** vs " (ml-fmt-ms-num pt-fe) " ms)"))
+                      (t nil)))
+           (clauses (keep-some (list cl-gemm cl-fuse))))
+      (if (null clauses)
+        nil
+        (cat "- **GEMM & fused blocks" meta-s ":** Runs " (ml-join-clauses clauses) "."))))
+
+  ;; Builds Bullet 3 (MiniGPT training step and GPT-2 KV decode) of ML_BENCH_SUMMARY, or nil when absent.
+  (def- ml-summary-train-bullet (al-step pt-step al-kv pt-kv meta-s)
+    (let* ((step-r (safe-ratio pt-step al-step))
+           (step-s (if (and (conc-beats-p pt-step al-step) (not (null step-r)) (f64-ge step-r 1.05))
+                     (ml-fmt-x2 step-r) "n/a"))
+           (cl-step (if (not (equal step-s "n/a"))
+                      (cat "MiniGPT training step **" step-s
+                           " faster** (**" (ml-fmt-ms-num al-step) " ms** vs " (ml-fmt-ms-num pt-step) " ms)")
+                      nil))
+           (kv-r (safe-ratio pt-kv al-kv))
+           (kv-s (if (and (conc-beats-p pt-kv al-kv) (not (null kv-r)) (f64-ge kv-r 1.05))
+                   (ml-fmt-x2 kv-r) "n/a"))
+           (cl-kv (if (not (equal kv-s "n/a"))
+                    (cat "GPT-2 KV decode **" kv-s
+                         " faster** (**" (ml-fmt-ms-num al-kv) " ms/tok** vs " (ml-fmt-ms-num pt-kv) " ms/tok)")
+                    nil))
+           (clauses (keep-some (list cl-step cl-kv))))
+      (if (null clauses)
+        nil
+        (cat "- **Training & KV decode" meta-s ":** Runs " (ml-join-clauses clauses) "."))))
+
+  ;; Builds the mobile-friendly bulleted ML_BENCH_SUMMARY (Alien-ML vs PyTorch) for docs/benchmarks.md and docs/ML-GUIDE.md.
+  (def build-ml-summary (ml)
+    (let-ml-train ml
+      ((al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
+       (al-cm pt-cm "cold_compile_plan" "median_ms")
+       (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms")
+       (al-fe pt-fe "fused_rmsnorm_gelu_block" "eager_median_ms")
+       (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
+       (al-g-gf pt-g-gf "gemm_f32_256" "gflops")
+       (al-g-ms pt-g-ms "gemm_f32_256" "median_ms")
+       (al-gb-ms pt-gb-ms "gemm_f32_256" "batch_median_ms")
+       (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-step pt-step "minigpt_step_small" "median_ms"))
+      (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
+             (threads (get-ml-meta-int-opt ml "threads"))
+             (iters (get-ml-meta-int-opt ml "iters"))
+             (pt-ver (get-ml-meta-str ml "pytorch_version" ""))
+             (pt-lbl (if (fx> (len pt-ver) 0) (cat "PyTorch `" pt-ver "`") "PyTorch"))
+             (zero-leaks (ml-zero-leaks-p ml))
+             (meta-s (ml-meta-parens cpu threads zero-leaks))
+             (c-tally (ml-p2-tally-loop (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)) 0 0 0 0 nil))
+             (b-comp (ml-summary-compile-bullet c-tally pt-lbl meta-s))
+             (b-kern (ml-summary-kern-bullet al-g-ms pt-g-ms al-g-gf pt-g-gf al-fe pt-fe al-ff pt-ff pt-lbl
+                       (if (null b-comp) meta-s "")))
+             (b-train (ml-summary-train-bullet al-step pt-step al-kv pt-kv
+                        (if (and (null b-comp) (null b-kern)) meta-s "")))
+             (bullets (keep-some (list b-comp b-kern b-train)))
+             (all-vals (list al-c1 pt-c1 al-cm pt-cm al-fc pt-fc al-fe pt-fe al-ff pt-ff
+                             al-g-ms pt-g-ms al-gb-ms pt-gb-ms al-kv pt-kv al-step pt-step
+                             al-g-gf pt-g-gf))
+             (has-any (not (null (conc-max-pos all-vals))))
+             (count-part (if (not (null iters)) (cat "median of `" (str iters) "` runs") nil))
+             (prefix (build-ml-summary-prefix cpu threads count-part zero-leaks)))
+        (cond
+          ((not has-any)
+           "ML benchmark summary is unavailable (run `bench/ml` to populate).")
+          ((null bullets)
+           (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart above for full per-workload numbers."))
+          (t (string-join bullets "\n"))))))
+
+  ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
+  (def build-ml-infer-summary (ml)
+    (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
+           (threads (get-ml-meta-int-opt ml "threads"))
+           (trials (get-ml-inf-trials ml))
+           (zero-leaks (ml-zero-leaks-p ml))
+           (m-fp32 (get-ml-inf-mode ml "fp32"))
+           (m-q8 (get-ml-inf-mode ml "q8_0"))
+           (m-vnni (get-ml-inf-mode ml "q8_vnni"))
+           (m-q4 (get-ml-inf-mode ml "q4_g32"))
+           (b-fp32 (valid-nonneg-int (jget-raw m-fp32 "linear_bytes")))
+           (b-q8 (valid-nonneg-int (jget-raw m-q8 "linear_bytes")))
+           (b-vnni (valid-nonneg-int (jget-raw m-vnni "linear_bytes")))
+           (b-q4 (valid-nonneg-int (jget-raw m-q4 "linear_bytes")))
+           (tps-fp32 (valid-pos-float (jget-raw m-fp32 "decode_tok_per_sec")))
+           (tps-q8 (valid-pos-float (jget-raw m-q8 "decode_tok_per_sec")))
+           (tps-vnni (valid-pos-float (jget-raw m-vnni "decode_tok_per_sec")))
+           (tps-q4 (valid-pos-float (jget-raw m-q4 "decode_tok_per_sec")))
+           (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
+           (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
+           (fk-ind (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
+           (fk-frk (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
+           (inf-parts
+             (keep-some
+               (list
+                 (let ((q4-r (safe-int-ratio b-fp32 b-q4)))
+                   (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4)
+                            (not (null q4-r)) (f64-ge q4-r 1.05))
+                     (cat "shrinks linear weights by **"
+                          (fmt1 q4-r)
+                          "x** with `Q4_G32` (`"
+                          (if (null (int->finite-f64-opt b-q4)) (cat (fmt-int-compact b-q4) " B") (ml-fmt-kib b-q4))
+                          "` vs `"
+                          (if (null (int->finite-f64-opt b-fp32)) (cat (fmt-int-compact b-fp32) " B") (ml-fmt-kib b-fp32))
+                          "`)")
+                     nil))
+                 (if (conc-beats-p rc-cold rc-warm)
+                   (cat "accelerates warm TTFT by **" (ml-fmt-x2 (f64/ rc-cold rc-warm))
+                        "** with radix prefix caching (`" (fmt2 rc-warm) "` vs `" (fmt2 rc-cold) " ms`)")
+                   nil)
+                 (if (conc-beats-p fk-ind fk-frk)
+                   (cat "speeds up CoW fork rollouts by **" (ml-fmt-x2 (f64/ fk-ind fk-frk))
+                        "** (`" (fmt2 fk-frk) "` vs `" (fmt2 fk-ind) " ms`)")
+                   nil))))
+           (has-any (or (not (null (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4
+                                                       rc-cold rc-warm fk-ind fk-frk))))
+                        (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
+           (count-part (if (not (null trials)) (cat "median of `" (str trials) "` trials per mode") nil))
+           (prefix (build-ml-summary-prefix cpu threads count-part zero-leaks)))
+      (cond
+        ((not has-any)
+         "ML quantized inference summary is unavailable (run `bench/ml` with `--with-infer` to populate).")
+        ((null inf-parts)
+         (cat prefix "Alien-ML quantized inference settings ran with no speedups over the FP32 and uncached baselines; see the chart and table above for full numbers."))
+        (t (cat prefix
+                (if (fx> (len prefix) 0) "in " "In ")
+                "quantized inference (Alien-only settings), Alien-ML "
+                (ml-join-clauses inf-parts) ".")))))
+
+  ;; Uppercases ASCII a-z bytes in a short backend tag (e.g. "cpu" -> "CPU").
+  (def- ml-ascii-upper-loop (txt i n acc)
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte txt i))
+             (u (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
+        (ml-ascii-upper-loop txt (fx+ i 1) n (cons (bytes-byte u) acc)))))
+
+  ;; Strips any +suffix (such as "+cpu") from a sanitized PyTorch version string.
+  (def- ml-short-pt-ver (ver)
+    (let ((plus (bytes-find-byte ver 0 43)))
+      (if (fx< plus 0) ver (s/trim (sub ver 0 plus)))))
+
+  ;; Builds the bold "vs PyTorch ..." lead-in from sanitized version and backend metadata in ml.
+  (def- ml-headline-lead (ml)
+    (let* ((pt-map (j/jget-map (j/jget-map ml "training" (map)) "pytorch" (map)))
+           (raw-ver (let ((v (get-ml-meta-str ml "pytorch_version" "")))
+                      (if (fx> (len v) 0) v (conc-safe-str (jget-raw pt-map "torch_version") ""))))
+           (ver (ml-short-pt-ver raw-ver))
+           (raw-be (let ((b (get-ml-meta-str ml "backend" "")))
+                     (if (fx> (len b) 0) b (conc-safe-str (jget-raw pt-map "backend") ""))))
+           (be (if (fx> (len raw-be) 0) (ml-ascii-upper-loop raw-be 0 (len raw-be) nil) ""))
+           (ver-part (if (fx> (len ver) 0) (cat " " ver) ""))
+           (be-part (if (fx> (len be) 0) (cat " (" be ")") "")))
+      (cat "**vs PyTorch" ver-part be-part ":**")))
+
+  ;; Joins short category labels with commas and an ampersand: "A", "A & B", or "A, B & C".
+  (def- ml-join-amp (parts)
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      ((null (cddr parts)) (cat (car parts) " & " (cadr parts)))
+      (t (cat (string-join (list-init parts) ", ") " & " (list-last parts)))))
+
+  ;; Tests whether at least one (alien . pytorch) pair in pairs records an Alien win via conc-beats-p.
+  (def- ml-cat-won-p (pairs)
+    (> (at (ml-p2-tally-loop pairs 0 0 0 0 nil) 1) 0))
+
+  ;; Builds the tight single-line range ML_HEADLINE callout vs PyTorch for README.md (<= 190 chars).
+  (def build-ml-headline (ml)
+    (let-ml-train ml
+      ((al-g pt-g "gemm_f32_256" "median_ms")
+       (al-gb pt-gb "gemm_f32_256" "batch_median_ms")
+       (al-fe pt-fe "fused_rmsnorm_gelu_block" "eager_median_ms")
+       (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
+       (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-st pt-st "minigpt_step_small" "median_ms")
+       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
+       (al-cm pt-cm "cold_compile_plan" "median_ms")
+       (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms"))
+      (let* ((lead (ml-headline-lead ml))
+             (gemm-ps (list (cons al-g pt-g) (cons al-gb pt-gb)))
+             (fuse-ps (list (cons al-fe pt-fe) (cons al-ff pt-ff)))
+             (kv-ps (list (cons al-kv pt-kv)))
+             (st-ps (list (cons al-st pt-st)))
+             (rt-tally (ml-p2-tally-loop (append gemm-ps (append fuse-ps (append kv-ps st-ps))) 0 0 0 0 nil))
+             (rt-tot (at rt-tally 0))
+             (rt-wins (at rt-tally 1))
+             (rt-losses (at rt-tally 2))
+             (rt-win-ps (at rt-tally 4))
+             (cats (keep-some
+                     (list (if (ml-cat-won-p gemm-ps) "GEMM" nil)
+                           (if (ml-cat-won-p fuse-ps) "fused blocks" nil)
+                           (if (ml-cat-won-p kv-ps) "KV decode" nil)
+                           (if (ml-cat-won-p st-ps) "MiniGPT" nil))))
+             (rt-seg (cond
+                       ((and (> rt-wins 0) (fx= rt-wins rt-tot))
+                        (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                             " faster** across " (ml-join-amp cats)))
+                       ((> rt-wins 0)
+                        (let ((trail (if (> rt-losses 0) (cat " (trails on " (str rt-losses) ")") "")))
+                          (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                               " faster** on " (str rt-wins) " of " (str rt-tot) " runtime ops" trail)))
+                       ((> rt-tot 0)
+                        (cat "parity or trailing on " (str rt-tot)
+                             (if (= rt-tot 1) " runtime op" " runtime ops")))
+                       (t nil)))
+             (c-tally (ml-p2-tally-loop (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)) 0 0 0 0 nil))
+             (c-tot (at c-tally 0))
+             (c-wins (at c-tally 1))
+             (c-losses (at c-tally 2))
+             (c-win-ps (at c-tally 4))
+             (c-seg (cond
+                      ((and (> c-wins 0) (fx= c-wins c-tot))
+                       (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps)) " faster** graph compile"))
+                      ((> c-wins 0)
+                       (let ((trail (if (> c-losses 0) (cat " (trails on " (str c-losses) ")") "")))
+                         (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps))
+                              " faster** on " (str c-wins) " of " (str c-tot) " compile plans" trail)))
+                      ((> c-tot 0)
+                       (cat "parity or trailing on " (str c-tot)
+                            (if (= c-tot 1) " compile plan" " compile plans")))
+                      (t nil)))
+             (segs (keep-some (list rt-seg c-seg))))
+        (if (null segs)
+          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#2-machine-learning-alien-ml)).")
+          (cat lead " " (string-join segs "; ") " ([details](#2-machine-learning-alien-ml)).")))))
+
+)

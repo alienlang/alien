@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review C6: a non-constant index into a heterogeneous tuple yields the union of its slots, not
+;; gradual any, so an effectful callback read out of it is still checked.
+(def pure-tup ((fs (tuple (fn (i64) i64 !io) (fn (i64) i64 !io))) (i i64) (x i64)) -> i64
+  (funcall (at fs i) x))
+
+(def main () -> i64 0)

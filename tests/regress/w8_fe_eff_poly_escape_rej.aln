@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Passing an effect-polymorphic function into a pure callback/try wrapper must not bypass !io.
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def io-fn ((x i64)) -> i64 !io (print x) (+ x 1))
+(def pure-bad () -> i64
+  (let ((g (lambda ((x i64)) -> i64 (apply-e io-fn x))))
+    (g 1)))
+(def main () -> i64 (pure-bad))

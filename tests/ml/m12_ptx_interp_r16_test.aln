@@ -1,0 +1,450 @@
+;;; tests/ml/m12_ptx_interp_r16_test.aln -- R16 ptx_interp regression suite (.param binding, opcode forms, setp, bar.sync)
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_ptx_interp_r16_test.aln --run main
+;;;
+;;; Covers the ptx_interp findings of Neon review 3e4e1e6c:
+;;;   HIGH-2    ld.param loaded any .param into any register, and norm-scalar-param boxed .u16/.b16/.u8/.b8 and
+;;;             .pred params as 64-bit pairs: crashes (uncaught LispError) and silently inverted predicates.
+;;;   HIGH-3    a bare `cvt` crashed register-kind validation with (nth -1 ...).
+;;;   MEDIUM-4  setp lacked equ/ltu/leu/gtu/geu, mov/selp accepted unknown type suffixes, and bar.sync ids
+;;;             were never range checked or compared across threads.
+;;; plus a ptx_emit -> ptx_interp == simt_sim parity check over every emitted scalar parameter type.
+
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and launch helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless expected and actual are structurally equal.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " msg ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Raises unless c is truthy.
+(def- assert-true ((msg str) (c any)) -> bool
+  (if c t (error (cat "ASSERTION FAILED: " msg))))
+
+;; Raises unless r is (err . msg) with msg containing needle.
+(def- assert-err-has ((msg str) (r any) (needle str)) -> bool
+  (if (and (pairp r) (eq (car r) 'err) (stringp (cdr r)) (fx>= (string-find (cdr r) needle 0) 0))
+    t
+    (error (cat "ASSERTION FAILED in " msg ": expected err containing \"" needle "\" got " (format-sexp r)))))
+
+;; Builds a kernel with the p_out slice, extra .param lines, scratch registers of every kind, and body.
+(def- src ((params str) (maxntid str) (body str)) -> str
+  (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+       ".visible .entry r16(\n    .param .u64 p_out_ptr,\n    .param .u64 p_out_len" params "\n)\n"
+       ".maxntid " maxntid "\n{\n"
+       "    .reg .u64 %rd<4>;\n    .reg .u32 %r<4>;\n    .reg .s32 %s<2>;\n    .reg .u16 %h<2>;\n"
+       "    .reg .u8 %c<2>;\n    .reg .f32 %f<4>;\n    .reg .f64 %fd<4>;\n    .reg .pred %p<3>;\n"
+       "    ld.param.u64 %rd0, [p_out_ptr];\n" body "    ret;\n}\n"))
+
+;; Launches body on a block of `block` threads with a 16-slot i32 out slice plus scalars (raw result).
+(def- launch ((params str) (block i64) (scalars (list any)) (body str)) -> any
+  (pi/ptx-launch (src params (cat (str block) ", 1, 1") body) (list 1 1 1) (list block 1 1)
+                 (cons (sim/sim-arg-slice 'i32 (sim/buf-i32-make 16 0)) scalars) 10000))
+
+;; Runs body on one thread and returns the out slice as signed i32 values, raising on a launch error.
+(def- run-out ((params str) (scalars (list any)) (body str)) -> (list any)
+  (let ((r (launch params 1 scalars body)))
+    (if (eq (car r) 'ok)
+      (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out"))
+      (error (cat "PTX launch failed: " (format-sexp r))))))
+
+;; Returns out[0] of run-out.
+(def- run1 ((params str) (scalars (list any)) (body str)) -> any
+  (car (run-out params scalars body)))
+
+;; Returns (out[0] out[1]), the signed limbs of a 64-bit store.
+(def- run2 ((params str) (scalars (list any)) (body str)) -> (list any)
+  (let ((xs (run-out params scalars body)))
+    (list (car xs) (cadr xs))))
+
+;; Returns the signed i32 view of an unsigned 32-bit bit pattern, as an i32 out slot stores it.
+(def- s32 ((u i64)) -> i64
+  (num/u32-to-i32 u))
+
+;; ---------------------------------------------------------------------------
+;; HIGH-2. .param binding and ld.param validation
+;; ---------------------------------------------------------------------------
+
+;; Verifies the seven HIGH-2 reproducers now return values or a clean err (no LispError, no inversion).
+(def- test-high2-reproducers () -> bool !io
+  (assert-err-has "1. .param .u64 via ld.param.u32"
+                  (launch ",\n    .param .u64 p_x" 1 (list (sim/sim-arg-scalar 'u64 7))
+                          "    ld.param.u32 %r0, [p_x];\n    add.u32 %r0, %r0, 1;\n    st.global.u32 [%rd0], %r0;\n")
+                  "param p_x is declared .u64")
+  (assert-err-has "2. .param .u32 via ld.param.u64"
+                  (launch ",\n    .param .u32 p_x" 1 (list (sim/sim-arg-scalar 'u32 7))
+                          "    ld.param.u64 %rd1, [p_x];\n    add.u64 %rd1, %rd1, 1;\n    st.global.u64 [%rd0], %rd1;\n")
+                  "param p_x is declared .u32")
+  (assert-err-has "3. .param .u32 via ld.param.f32"
+                  (launch ",\n    .param .u32 p_x" 1 (list (sim/sim-arg-scalar 'u32 7))
+                          "    ld.param.f32 %f0, [p_x];\n    add.rn.f32 %f0, %f0, %f0;\n    st.global.f32 [%rd0], %f0;\n")
+                  "param p_x is declared .u32")
+  (assert-eq "4. .param .u16 feeds 32-bit ops" 6
+             (run1 ",\n    .param .u16 p_h" (list (sim/sim-arg-scalar 'u32 5))
+                   (cat "    ld.param.u16 %h0, [p_h];\n    cvt.u32.u16 %r0, %h0;\n    add.u32 %r0, %r0, 1;\n"
+                        "    st.global.u32 [%rd0], %r0;\n")))
+  (assert-eq "5. .param .pred from bool nil is false" 0
+             (run1 ",\n    .param .pred p_b" (list (sim/sim-arg-scalar 'bool nil))
+                   "    ld.param.pred %p0, [p_b];\n    @%p0 mov.u32 %r0, 1;\n    st.global.u32 [%rd0], %r0;\n"))
+  (assert-err-has "6. .param .pred from a u32 argument is rejected"
+                  (launch ",\n    .param .pred p_b" 1 (list (sim/sim-arg-scalar 'u32 0))
+                          "    ld.param.pred %p0, [p_b];\n    @%p0 mov.u32 %r0, 1;\n    st.global.u32 [%rd0], %r0;\n")
+                  "u32 argument 0 cannot bind .pred param p_b")
+  (assert-err-has "7. ld.param.pred from a .u32 param"
+                  (launch ",\n    .param .u32 p_z" 1 (list (sim/sim-arg-scalar 'u32 0))
+                          "    ld.param.pred %p0, [p_z];\n    @%p0 mov.u32 %r0, 1;\n    st.global.u32 [%rd0], %r0;\n")
+                  "param p_z is declared .u32")
+  (print "  [OK] HIGH-2 reproducers 1-7: mismatched loads err, sub-32-bit and .pred params bind exactly")
+  t)
+
+;; Runs a one-thread kernel loading .pred param p_b from a bool argument and returns 1 iff @%p0 executed.
+(def- pred-param-fires ((v any)) -> any
+  (run1 ",\n    .param .pred p_b" (list (sim/sim-arg-scalar 'bool v))
+        "    ld.param.pred %p0, [p_b];\n    @%p0 mov.u32 %r0, 1;\n    @!%p0 mov.u32 %r0, 2;\n    st.global.u32 [%rd0], %r0;\n"))
+
+;; Verifies every parser-accepted .param type binds and loads with the exact register representation.
+(def- test-param-types-round-trip () -> bool !io
+  (let ((big (* 1024 (* 1073741824 1073741824))))
+    (assert-eq ".u8 wraps 300 to 44 and feeds and.b32" 44
+               (run1 ",\n    .param .u8 p_c" (list (sim/sim-arg-scalar 'u32 300))
+                     "    ld.param.u8 %c0, [p_c];\n    and.b32 %r0, %c0, 255;\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".b8 stores through st.global.u8" 171
+               (run1 ",\n    .param .b8 p_c" (list (sim/sim-arg-scalar 'u32 171))
+                     "    ld.param.b8 %c0, [p_c];\n    st.global.u8 [%rd0], %c0;\n"))
+    (assert-eq ".b16 wraps 0x12345 to 0x2345" 9029
+               (run1 ",\n    .param .b16 p_h" (list (sim/sim-arg-scalar 'u32 74565))
+                     "    ld.param.b16 %h0, [p_h];\n    cvt.u32.u16 %r0, %h0;\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".u32 from i32 -1" -1
+               (run1 ",\n    .param .u32 p_x" (list (sim/sim-arg-scalar 'i32 -1))
+                     "    ld.param.u32 %r0, [p_x];\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".s32 keeps its sign through add.s32" -4
+               (run1 ",\n    .param .s32 p_x" (list (sim/sim-arg-scalar 'i32 -5))
+                     "    ld.param.s32 %s0, [p_x];\n    add.s32 %s0, %s0, 1;\n    st.global.s32 [%rd0], %s0;\n"))
+    (assert-eq ".s32 via ld.param.u32 (signedness may differ)" -5
+               (run1 ",\n    .param .s32 p_x" (list (sim/sim-arg-scalar 'i32 -5))
+                     "    ld.param.u32 %r0, [p_x];\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".b32 high bit" -2147483648
+               (run1 ",\n    .param .b32 p_x" (list (sim/sim-arg-scalar 'u32 2147483648))
+                     "    ld.param.b32 %r0, [p_x];\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".u32 from bool t (ptx_emit bool convention)" 1
+               (run1 ",\n    .param .u32 p_x" (list (sim/sim-arg-scalar 'bool t))
+                     "    ld.param.u32 %r0, [p_x];\n    st.global.u32 [%rd0], %r0;\n"))
+    (assert-eq ".u64 from a limb pair" (list 5 7)
+               (run2 ",\n    .param .u64 p_x" (list (sim/sim-arg-scalar 'u64 (cons 5 7)))
+                     "    ld.param.u64 %rd1, [p_x];\n    st.global.u64 [%rd0], %rd1;\n"))
+    (assert-eq ".s64 from fixnum -2 via ld.param.s64" (list -2 -1)
+               (run2 ",\n    .param .s64 p_x" (list (sim/sim-arg-scalar 'i64 -2))
+                     "    ld.param.s64 %rd1, [p_x];\n    st.global.u64 [%rd0], %rd1;\n"))
+    (assert-eq ".u64 via ld.param.b64" (list 9 0)
+               (run2 ",\n    .param .u64 p_x" (list (sim/sim-arg-scalar 'u64 9))
+                     "    ld.param.b64 %rd1, [p_x];\n    st.global.u64 [%rd0], %rd1;\n"))
+    (assert-eq ".u64 from bool t" (list 1 0)
+               (run2 ",\n    .param .u64 p_x" (list (sim/sim-arg-scalar 'bool t))
+                     "    ld.param.u64 %rd1, [p_x];\n    st.global.u64 [%rd0], %rd1;\n"))
+    (assert-eq ".f32 from 1.5" (s32 (bc/f32-to-bits 1.5))
+               (run1 ",\n    .param .f32 p_x" (list (sim/sim-arg-scalar 'f32 1.5))
+                     "    ld.param.f32 %f0, [p_x];\n    st.global.f32 [%rd0], %f0;\n"))
+    (assert-eq ".f32 from integer 3" (s32 (bc/f32-to-bits 3.0))
+               (run1 ",\n    .param .f32 p_x" (list (sim/sim-arg-scalar 'i32 3))
+                     "    ld.param.f32 %f0, [p_x];\n    st.global.f32 [%rd0], %f0;\n"))
+    (let ((b (bc/f64-to-bits -2.25)))
+      (assert-eq ".f64 from -2.25" (list (s32 (num/u64-lo b)) (s32 (num/u64-hi b)))
+                 (run2 ",\n    .param .f64 p_x" (list (sim/sim-arg-scalar 'f64 -2.25))
+                       "    ld.param.f64 %fd0, [p_x];\n    st.global.f64 [%rd0], %fd0;\n")))
+    (assert-eq ".pred from bool t fires @%p0" 1 (pred-param-fires t))
+    (assert-eq ".pred from bool nil fires @!%p0" 2 (pred-param-fires nil))
+    (assert-eq ".pred from bool 0 is false" 2 (pred-param-fires 0))
+    (assert-eq ".pred from bool 7 is true" 1 (pred-param-fires 7))
+    (assert-eq ".pred from a BigInt bool is true" 1 (pred-param-fires big))
+    (print "  [OK] HIGH-2 every .param type (u8 b8 b16 u32 s32 b32 u64 s64 b64 f32 f64 pred) binds exactly")
+    t))
+
+;; Launches one thread with a single scalar argument for a .param of type ty and returns the raw result.
+(def- bind-one ((ty str) (arg any)) -> any
+  (launch (cat ",\n    .param ." ty " p_x") 1 (list arg) ""))
+
+;; Verifies scalar arguments whose type or shape cannot represent the .param return err, never a LispError.
+(def- test-param-arg-shapes () -> bool !io
+  (let ((big (* 1024 (* 1073741824 1073741824)))
+        (cannot "cannot bind"))
+    (assert-err-has "f32 value for .u32" (bind-one "u32" (sim/sim-arg-scalar 'f32 1.5)) cannot)
+    (assert-err-has "limb pair for .u32" (bind-one "u32" (sim/sim-arg-scalar 'i64 (cons 1 0))) cannot)
+    (assert-err-has "nil (non-bool) for .u32" (bind-one "u32" (sim/sim-arg-scalar 'u32 nil)) cannot)
+    (assert-err-has "BigInt for .s32" (bind-one "s32" (sim/sim-arg-scalar 'i32 big)) cannot)
+    (assert-err-has "float for .u16" (bind-one "u16" (sim/sim-arg-scalar 'u32 1.0)) cannot)
+    (assert-err-has "t (non-bool) for .u64" (bind-one "u64" (sim/sim-arg-scalar 'u64 t)) cannot)
+    (assert-err-has "float for .u64" (bind-one "u64" (sim/sim-arg-scalar 'u64 2.5)) cannot)
+    (assert-err-has "float limb for .u64" (bind-one "u64" (sim/sim-arg-scalar 'i64 (cons 1.5 0))) cannot)
+    (assert-err-has "BigInt for .u64" (bind-one "u64" (sim/sim-arg-scalar 'i64 big)) cannot)
+    (assert-err-has "bool for .f32" (bind-one "f32" (sim/sim-arg-scalar 'bool t)) cannot)
+    (assert-err-has "nil for .f32" (bind-one "f32" (sim/sim-arg-scalar 'f32 nil)) cannot)
+    (assert-err-has "string for .f64" (bind-one "f64" (sim/sim-arg-scalar 'f64 "x")) cannot)
+    (assert-err-has "string bool for .pred" (bind-one "pred" (sim/sim-arg-scalar 'bool "yes")) cannot)
+    (assert-err-has "float bool for .pred" (bind-one "pred" (sim/sim-arg-scalar 'bool 0.5)) cannot)
+    (assert-err-has "bare fixnum argument" (bind-one "u32" 5) "malformed argument")
+    (assert-err-has "two-element argument" (bind-one "u32" (list 'sim-scalar 'u32)) "malformed argument")
+    (assert-err-has "non-sym scalar tag" (bind-one "u32" (list 'sim-scalar "u32" 1)) "malformed argument")
+    (assert-err-has "nil scalar tag" (bind-one "u32" (list 'sim-scalar nil 1)) "malformed argument")
+    (assert-err-has "slice argument without a SimBuf"
+                    (pi/ptx-launch (src "" "1, 1, 1" "") (list 1 1 1) (list 1 1 1)
+                                   (list (sim/sim-arg-slice 'i32 42)) 10000)
+                    "needs a SimBuf")
+    (assert-err-has "slice argument for a 32-bit ptr param"
+                    (pi/ptx-launch (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+                                        ".visible .entry r16(\n    .param .u32 p_out_ptr,\n    .param .u64 p_out_len\n)\n"
+                                        ".maxntid 1, 1, 1\n{\n    ret;\n}\n")
+                                   (list 1 1 1) (list 1 1 1) (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0))) 10000)
+                    "64-bit integer ptr/len params")
+    (assert-err-has "p__err_flag declared .u32"
+                    (pi/ptx-launch (src ",\n    .param .u32 p__err_flag" "1, 1, 1" "") (list 1 1 1) (list 1 1 1)
+                                   (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0))) 10000)
+                    "p__err_flag must be a 64-bit integer param")
+    (print "  [OK] HIGH-2 mismatched scalar shapes, malformed arguments, and narrow buffer params return err")
+    t))
+
+;; Verifies ld.param requires the declared .param's register kind and bit width, even when never executed.
+(def- test-ld-param-validation () -> bool !io
+  (assert-err-has ".u16 via ld.param.u32"
+                  (launch ",\n    .param .u16 p_x" 1 (list (sim/sim-arg-scalar 'u32 1)) "    ld.param.u32 %r0, [p_x];\n")
+                  "param p_x is declared .u16")
+  (assert-err-has ".u8 via ld.param.u16"
+                  (launch ",\n    .param .u8 p_x" 1 (list (sim/sim-arg-scalar 'u32 1)) "    ld.param.u16 %h0, [p_x];\n")
+                  "param p_x is declared .u8")
+  (assert-err-has ".f64 via ld.param.f32"
+                  (launch ",\n    .param .f64 p_x" 1 (list (sim/sim-arg-scalar 'f64 1.0)) "    ld.param.f32 %f0, [p_x];\n")
+                  "param p_x is declared .f64")
+  (assert-err-has ".f32 via ld.param.b32"
+                  (launch ",\n    .param .f32 p_x" 1 (list (sim/sim-arg-scalar 'f32 1.0)) "    ld.param.b32 %r0, [p_x];\n")
+                  "param p_x is declared .f32")
+  (assert-err-has "ld.param.bogus"
+                  (launch ",\n    .param .u32 p_x" 1 (list (sim/sim-arg-scalar 'u32 1)) "    ld.param.bogus %r0, [p_x];\n")
+                  "unknown type suffix")
+  (assert-err-has "ld.param.v2.u32"
+                  (launch ",\n    .param .u32 p_x" 1 (list (sim/sim-arg-scalar 'u32 1)) "    ld.param.v2.u32 %r0, [p_x];\n")
+                  "unknown type suffix")
+  (assert-err-has "predicated-off mismatched ld.param is still rejected"
+                  (launch ",\n    .param .u64 p_x" 1 (list (sim/sim-arg-scalar 'u64 1))
+                          "    @%p1 ld.param.u32 %r0, [p_x];\n")
+                  "param p_x is declared .u64")
+  (assert-err-has "ld.param.u32 into a 64-bit register"
+                  (launch ",\n    .param .u32 p_x" 1 (list (sim/sim-arg-scalar 'u32 1)) "    ld.param.u32 %rd1, [p_x];\n")
+                  "register kind mismatch")
+  (print "  [OK] HIGH-2 ld.param checks the declared .param kind and width statically")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; HIGH-3. Bare and untyped opcodes
+;; ---------------------------------------------------------------------------
+
+;; Verifies cvt / setp / mov / selp without their type suffixes return err instead of crashing validation.
+(def- test-high3-bare-opcodes () -> bool !io
+  (assert-err-has "bare cvt (3 operands)" (launch "" 1 nil "    cvt %r0, %r1, %r2;\n") "PTX invalid cvt")
+  (assert-err-has "bare cvt (2 operands)" (launch "" 1 nil "    cvt %r0, %r1;\n") "malformed operands for cvt")
+  (assert-err-has "cvt with one type" (launch "" 1 nil "    cvt.f32 %f0, %r0;\n") "missing type suffixes")
+  (assert-err-has "setp with one dot" (launch "" 1 nil "    setp.eq %p0, %r0, %r1;\n") "missing type suffixes")
+  (assert-err-has "bare setp" (launch "" 1 nil "    setp %p0, %r0, %r1;\n") "missing type suffixes")
+  (assert-err-has "bare mov" (launch "" 1 nil "    mov %r0, %r1;\n") "malformed operands for mov")
+  (assert-err-has "bare mov with 3 operands" (launch "" 1 nil "    mov %r0, %r1, %r2;\n") "unknown type suffix")
+  (assert-err-has "bare selp" (launch "" 1 nil "    selp %r0, %r1, %r2, %p0;\n") "malformed operands for selp")
+  (assert-err-has "bare selp with 3 operands" (launch "" 1 nil "    selp %r0, %r1, %r2;\n") "unknown type suffix")
+  (assert-eq "typed cvt still round-trips" 7
+             (run1 "" nil (cat "    mov.u32 %r1, 7;\n    cvt.rn.f32.s32 %f0, %r1;\n    cvt.rzi.s32.f32 %r0, %f0;\n"
+                               "    st.global.u32 [%rd0], %r0;\n")))
+  (print "  [OK] HIGH-3 bare/untyped cvt, setp, mov, selp return err (no nth -1 crash)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; MEDIUM-4. Float setp predicates, mov/selp suffixes, bar.sync ids
+;; ---------------------------------------------------------------------------
+
+;; The 14 PTX floating-point setp comparison operators.
+(def- float-cmps () -> (list str)
+  (list "eq" "ne" "lt" "le" "gt" "ge" "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan"))
+
+;; Reference PTX setp semantics from the a/b trichotomy: ordered compares are false and unordered ones
+;; true when either operand is NaN.
+(def- ref-setp ((cmp str) (a f64) (b f64)) -> i64
+  (let* ((un (or (not (f64= a a)) (not (f64= b b))))
+         (lt (and (not un) (f64< a b)))
+         (gt (and (not un) (f64< b a)))
+         (same (and (not un) (not lt) (not gt)))
+         (r (cond
+              ((equal cmp "eq") same)
+              ((equal cmp "ne") (or lt gt))
+              ((equal cmp "lt") lt)
+              ((equal cmp "le") (or lt same))
+              ((equal cmp "gt") gt)
+              ((equal cmp "ge") (or gt same))
+              ((equal cmp "equ") (or un same))
+              ((equal cmp "neu") (or un lt gt))
+              ((equal cmp "ltu") (or un lt))
+              ((equal cmp "leu") (or un lt same))
+              ((equal cmp "gtu") (or un gt))
+              ((equal cmp "geu") (or un gt same))
+              ((equal cmp "num") (not un))
+              (t un))))
+    (if r 1 0)))
+
+;; Returns ref-setp of every comparison in cmps for operands a and b.
+(def- ref-row ((cmps (list str)) (a f64) (b f64)) -> (list any)
+  (if (null cmps) nil (cons (ref-setp (car cmps) a b) (ref-row (cdr cmps) a b))))
+
+;; Emits setp.<cmp>.<ty> %p0, ra, rb for each comparison with its 0/1 result stored to out[i].
+(def- setp-body-loop ((cmps (list str)) (ty str) (ra str) (rb str) (i i64) (acc str)) -> str
+  (if (null cmps)
+    acc
+    (setp-body-loop (cdr cmps) ty ra rb (fx+ i 1)
+                    (cat acc "    setp." (car cmps) "." ty " %p0, " ra ", " rb ";\n"
+                         "    selp.u32 %r0, 1, 0, %p0;\n    add.u64 %rd1, %rd0, " (str (fx* 4 i)) ";\n"
+                         "    st.global.u32 [%rd1], %r0;\n"))))
+
+;; Returns the first n elements of xs.
+(def- take-n ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Checks all 14 float setp operators for each (a . b) pair in .f32 and .f64 against ref-setp.
+(def- setp-pairs-loop ((pairs (list any))) -> bool
+  (if (null pairs)
+    t
+    (let* ((a (car (car pairs)))
+           (b (cdr (car pairs)))
+           (want (ref-row (float-cmps) a b))
+           (p32 ",\n    .param .f32 p_a,\n    .param .f32 p_b")
+           (p64 ",\n    .param .f64 p_a,\n    .param .f64 p_b")
+           (b32 (cat "    ld.param.f32 %f0, [p_a];\n    ld.param.f32 %f1, [p_b];\n"
+                     (setp-body-loop (float-cmps) "f32" "%f0" "%f1" 0 "")))
+           (b64 (cat "    ld.param.f64 %fd0, [p_a];\n    ld.param.f64 %fd1, [p_b];\n"
+                     (setp-body-loop (float-cmps) "f64" "%fd0" "%fd1" 0 "")))
+           (got32 (take-n (run-out p32 (list (sim/sim-arg-scalar 'f32 a) (sim/sim-arg-scalar 'f32 b)) b32) 14))
+           (got64 (take-n (run-out p64 (list (sim/sim-arg-scalar 'f64 a) (sim/sim-arg-scalar 'f64 b)) b64) 14)))
+      (assert-eq (cat "setp.*.f32 " (format-sexp (car pairs))) want got32)
+      (assert-eq (cat "setp.*.f64 " (format-sexp (car pairs))) want got64)
+      (setp-pairs-loop (cdr pairs)))))
+
+;; Verifies all 14 float setp operators (including the unordered equ/ltu/leu/gtu/geu) on finite, signed-zero,
+;; infinite, and NaN operands.
+(def- test-setp-unordered () -> bool !io
+  (let* ((nan (num/f64-nan))
+         (inf (num/f64-inf)))
+    (setp-pairs-loop (list (cons 1.0 2.0) (cons 2.0 1.0) (cons 1.5 1.5) (cons nan 1.0) (cons 1.0 nan)
+                           (cons nan nan) (cons (num/f64-neg-zero) 0.0) (cons inf 1.0) (cons (f64- 0.0 inf) inf)))
+    (assert-eq "reference: unordered true and ordered false on NaN" (list 1 0 1 1 0)
+               (ref-row (list "ltu" "lt" "equ" "geu" "ge") nan 1.0))
+    (print "  [OK] MEDIUM-4 setp eq/ne/lt/le/gt/ge, equ/neu/ltu/leu/gtu/geu, num/nan on .f32 and .f64")
+    t))
+
+;; Verifies mov / selp reject unknown type suffixes while modeled suffixes keep working.
+(def- test-mov-selp-suffixes () -> bool !io
+  (assert-err-has "mov.bogus" (launch "" 1 nil "    mov.u32 %r1, 9;\n    mov.bogus %r0, %r1;\n") "unknown type suffix")
+  (assert-err-has "selp.bogus" (launch "" 1 nil "    selp.bogus %r0, %r1, %r2, %p0;\n") "unknown type suffix")
+  (assert-err-has "mov.s16 (not modeled)" (launch "" 1 nil "    mov.s16 %h0, %h1;\n") "unknown type suffix")
+  (assert-err-has "mov.u32.u32" (launch "" 1 nil "    mov.u32.u32 %r0, %r1;\n") "unknown type suffix")
+  (assert-eq "mov.u8 masks the immediate" 44 (run1 "" nil "    mov.u8 %c0, 300;\n    st.global.u8 [%rd0], %c0;\n"))
+  (assert-eq "selp.s32 picks by predicate" -3
+             (run1 "" nil (cat "    setp.eq.u32 %p0, 1, 1;\n    selp.s32 %s0, -3, 4, %p0;\n"
+                               "    st.global.s32 [%rd0], %s0;\n")))
+  (print "  [OK] MEDIUM-4 mov.bogus / selp.bogus rejected, modeled suffixes unchanged")
+  t)
+
+;; Runs a 4-thread exchange through shared memory around bar.sync with barrier operand bar-op.
+(def- bar-exchange ((bar-op str)) -> any
+  (let ((r (pi/ptx-launch
+            (src "" "4, 1, 1"
+                 (cat ".shared .align 4 .b8 sm[16];\n"
+                      "    mov.u32 %r1, %tid.x;\n    shl.b32 %r2, %r1, 2;\n    st.shared.u32 [%r2], %r1;\n"
+                      "    mov.u32 %r3, 2;\n    bar.sync " bar-op ";\n"
+                      "    add.u32 %r2, %r1, 1;\n    and.b32 %r2, %r2, 3;\n    shl.b32 %r2, %r2, 2;\n"
+                      "    ld.shared.u32 %r0, [%r2];\n    cvt.u64.u32 %rd1, %r1;\n    shl.b64 %rd1, %rd1, 2;\n"
+                      "    add.u64 %rd1, %rd0, %rd1;\n    st.global.u32 [%rd1], %r0;\n"))
+            (list 1 1 1) (list 4 1 1) (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 4 0))) 10000)))
+    (if (eq (car r) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out")) r)))
+
+;; Verifies bar.sync ids outside 0..15 and ids that differ across threads return err, statically and dynamically.
+(def- test-bar-sync-ids () -> bool !io
+  (assert-err-has "bar.sync 999" (launch "" 1 nil "    bar.sync 999;\n") "barrier id outside 0..15")
+  (assert-err-has "bar.sync 16" (launch "" 1 nil "    bar.sync 16;\n") "barrier id outside 0..15")
+  (assert-err-has "bar.sync -1" (launch "" 1 nil "    bar.sync -1;\n") "barrier id outside 0..15")
+  (assert-err-has "bar.sync 2^32 does not truncate to 0" (launch "" 1 nil "    bar.sync 4294967296;\n")
+                  "barrier id outside 0..15")
+  (assert-err-has "never-executed bar.sync 99 is still rejected" (launch "" 1 nil "    @%p1 bar.sync 99;\n")
+                  "barrier id outside 0..15")
+  (assert-true "bar.sync 15 accepted" (eq 'ok (car (launch "" 2 nil "    bar.sync 15;\n"))))
+  (assert-err-has "dynamic id 16" (launch "" 2 nil "    mov.u32 %r1, 16;\n    bar.sync %r1;\n")
+                  "barrier id outside 0..15: 16")
+  (assert-err-has "dynamic s32 id -1" (launch "" 1 nil "    mov.s32 %s0, -1;\n    bar.sync %s0;\n")
+                  "barrier id outside 0..15: 4294967295")
+  (assert-err-has "per-thread register ids differ" (launch "" 2 nil "    mov.u32 %r1, %tid.x;\n    bar.sync %r1;\n")
+                  "barrier id differs across threads")
+  (assert-err-has "bar.sync %tid.x differs" (launch "" 2 nil "    bar.sync %tid.x;\n") "barrier id differs across threads")
+  (assert-eq "matching register id still synchronizes" (list 1 2 3 0) (bar-exchange "%r3"))
+  (assert-eq "immediate id still synchronizes" (list 1 2 3 0) (bar-exchange "0"))
+  (print "  [OK] MEDIUM-4 bar.sync ids range-checked (static + dynamic) and required to match across threads")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; ptx_emit parity: every emitted scalar parameter type still binds
+;; ---------------------------------------------------------------------------
+
+;; Launches k under simt_sim and its emitted PTX under ptx_interp, returning both out lists.
+(def- emit-parity ((k any) (ptx str) (scalars (list any))) -> (pair any any)
+  (let* ((args (append scalars (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 2 0)))))
+         (sr (sim/sim-launch k (list 1 1 1) args 10000))
+         (pr (pi/ptx-launch-for-kernel ptx k (list 1 1 1) args 10000)))
+    (if (and (eq (car sr) 'ok) (eq (car pr) 'ok))
+      (cons (sim/buf-i32-to-list (map-get (cadr (cdr sr)) "out"))
+            (sim/buf-i32-to-list (map-get (cadr (cdr pr)) "out")))
+      (error (cat "emit parity launch failed: " (format-sexp (list sr pr)))))))
+
+;; Verifies a kernel with bool/i32/u32/i64/f32/f64 scalars matches simt_sim through ptx_emit + ptx_interp.
+(def- test-emit-param-parity () -> bool !io
+  (let* ((k0 (fe/parse-kernel '(def-kernel r16-emit-params
+                                 ((flag bool) (n i32) (u u32) (w i64) (x f32) (y f64) (out (slice i32 global mut)))
+                                 (:block (2 1 1))
+                                 (let ((i i64 (cast i64 (tid-x))))
+                                   (put! out i (if flag
+                                                 (+ n (+ (cast i32 x) (+ (cast i32 y) (cast i32 w))))
+                                                 (cast i32 u)))))))
+         (k (cdr (gv/verify-kernel (cdr k0))))
+         (ptx (cdr (pe/emit-ptx k 'sm_80)))
+         (mk (lambda ((flag any))
+               (list (sim/sim-arg-scalar 'bool flag) (sim/sim-arg-scalar 'i32 -3) (sim/sim-arg-scalar 'u32 4000000000)
+                     (sim/sim-arg-scalar 'i64 (cons 10 0)) (sim/sim-arg-scalar 'f32 2.75) (sim/sim-arg-scalar 'f64 -1.5))))
+         (on (emit-parity k ptx (funcall mk t)))
+         (off (emit-parity k ptx (funcall mk nil))))
+    (assert-true "emit kernel parses" (eq (car k0) 'ok))
+    (assert-eq "flag t: simt_sim == ptx_interp" (car on) (cdr on))
+    (assert-eq "flag t value" (list 8 8) (cdr on))
+    (assert-eq "flag nil: simt_sim == ptx_interp" (car off) (cdr off))
+    (assert-eq "flag nil value" (list (s32 4000000000) (s32 4000000000)) (cdr off))
+    (print "  [OK] ptx_emit bool/i32/u32/i64/f32/f64 params: ptx_interp == simt_sim")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs every R16 ptx_interp regression and prints the pass marker.
+(def main () !io
+  (print "=== M12 R16 ptx_interp regression suite (.param binding, opcode forms, setp, bar.sync) ===")
+  (test-high2-reproducers)
+  (test-param-types-round-trip)
+  (test-param-arg-shapes)
+  (test-ld-param-validation)
+  (test-high3-bare-opcodes)
+  (test-setp-unordered)
+  (test-mov-selp-suffixes)
+  (test-bar-sync-ids)
+  (test-emit-param-parity)
+  (print "M12_PTX_INTERP_R16_ALL_PASSED")
+  0)

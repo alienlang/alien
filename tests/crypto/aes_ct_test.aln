@@ -1,0 +1,276 @@
+;;; tests/crypto/aes_ct_test.aln -- KAT, differential & timing suite for the bitsliced crypto_aes_ct cipher
+;;;
+;;;   build/alien --strict-types --lib-dir lib [-O1|-O2] [--target aarch64-linux] \
+;;;     --file tests/crypto/aes_ct_test.aln --bin /tmp/aes_ct_test
+;;;   /tmp/aes_ct_test [--gc-size 65536] --call main     # pure KATs + differential parity (--caps none)
+;;;   The !io Welch t-test timing sanity lives in tests/crypto/aes_ct_dudect.aln.
+;;;
+;;; main checks FIPS 197 Appendix B/C.1/C.3 and SP 800-38A ECB vectors, all 256 S-box entries, NIST GCM test
+;;; cases 1-4 through the AES-128-GCM builtins (same contract as acr_tls), NIST GCM test case 15 (AES-256 GCTR) and seeded random parity of
+;;; AES-128/AES-256 blocks and inc32 counter mode against a byte-oriented table-driven FIPS 197 reference.
+;;; It returns "AES_CT_TEST PASS n=<checks>" or the failure list.
+
+(import crypto_aes_ct :as aes)
+(import crypto :as c)
+(import result :as res)
+
+;; AES-128-GCM seal mirroring acr_tls aes128-gcm-encrypt (kept local so the suite stays --caps none).
+(def- gcm-seal ((key str) (nonce str) (aad str) (pt str)) -> str
+  (if (or (not (fx= (len key) 16)) (not (fx= (len nonce) 12)))
+    (error "AES-128-GCM requires a 16-byte key and a 12-byte nonce")
+    (bytes-aes128-gcm-seal key nonce aad pt)))
+
+;; AES-128-GCM open mirroring acr_tls aes128-gcm-decrypt: plaintext, or nil on malformed input or bad tag.
+(def- gcm-open ((key str) (nonce str) (aad str) (ct str)) -> (? str)
+  (if (or (fx< (len ct) 16) (not (fx= (len key) 16)) (not (fx= (len nonce) 12))) nil
+    (bytes-aes128-gcm-open key nonce aad ct)))
+
+;; Tally of checks executed and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one boolean assertion into tally tl.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Assert byte-string equality between want and got.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (record (equal want got) (cat label ": want " (c/hex-encode want) " got " (c/hex-encode got)) tl))
+
+;; Decode a hex fixture, aborting only on malformed test input.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "aes_ct_test: bad hex: " e)))))
+
+;; ============================================================
+;; 1. Table-driven FIPS 197 reference cipher (test oracle only)
+;; ============================================================
+
+;; FIPS 197 Figure 7 forward S-box.
+(def- ref-sbox () -> str
+  (hx (cat "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d83115"
+           "04c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf"
+           "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d1973"
+           "60814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08"
+           "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df"
+           "8ca1890dbfe6426841992d0fb054bb16")))
+
+;; GF(2^8) doubling modulo x^8+x^4+x^3+x+1.
+(def- ref-xtime ((a i64)) -> i64
+  (fxxor (fxand (fxshl a 1) 255) (if (fx= (fxand a 128) 0) 0 27)))
+
+;; Substitute the four bytes of a little-endian word through the table.
+(def- ref-sub-word ((sb str) (w i64)) -> i64
+  (fxor (fxor (byte sb (fxand w 255)) (fxshl (byte sb (fxand (fxshr w 8) 255)) 8))
+        (fxor (fxshl (byte sb (fxand (fxshr w 16) 255)) 16) (fxshl (byte sb (fxshr w 24)) 24))))
+
+;; FIPS 197 5.2 key expansion into little-endian words w[i..total).
+(def- ref-expand ((sb str) (w !i64-vec) (i i64) (nk i64) (total i64) (rcon i64)) -> !i64-vec
+  (if (fx= i total) w
+    (let* ((prev (at w (fx- i 1)))
+           (ph (fxmod i nk))
+           (tmp (cond
+                  ((fx= ph 0) (fxxor (ref-sub-word sb (fxor (fxshr prev 8) (fxshl (fxand prev 255) 24))) rcon))
+                  ((and (fx= nk 8) (fx= ph 4)) (ref-sub-word sb prev))
+                  (t prev)))
+           ((w !i64-vec) (put w i (fxxor (at w (fx- i nk)) tmp))))
+      (ref-expand sb w (fx+ i 1) nk total (if (fx= ph 0) (ref-xtime rcon) rcon)))))
+
+;; Load key words and expand them for a 16- or 32-byte key.
+(def- ref-key-words ((sb str) (key str)) -> i64-vec
+  (let* ((nk (fxshr (len key) 2))
+         (total (fx* 4 (fx+ nk 7)))
+         ((w !i64-vec) (i64-vec-make total 0))
+         ((w !i64-vec) (ref-load w key 0 nk)))
+    (ref-expand sb w nk nk total 1)))
+
+;; Copy nk little-endian key words into w.
+(def- ref-load ((w !i64-vec) (key str) (i i64) (nk i64)) -> !i64-vec
+  (if (fx= i nk) w
+    (let (((w !i64-vec) (put w i (bytes-u32-at key (fx* 4 i)))))
+      (ref-load w key (fx+ i 1) nk))))
+
+;; State byte (row r, column c) of the 4-word state s0..s3.
+(def- st-byte ((s (list i64)) (r i64) (c i64)) -> i64
+  (fxand (fxshr (nth (fxand c 3) s) (fx* 8 r)) 255))
+
+;; SubBytes + ShiftRows: new byte (r, c) = S[old byte (r, c + r)].
+(def- ref-sub-shift ((sb str) (s (list i64))) -> (list i64)
+  (let ((col (lambda ((c i64)) -> i64
+               (fxor (fxor (byte sb (st-byte s 0 c)) (fxshl (byte sb (st-byte s 1 (fx+ c 1))) 8))
+                     (fxor (fxshl (byte sb (st-byte s 2 (fx+ c 2))) 16) (fxshl (byte sb (st-byte s 3 (fx+ c 3))) 24))))))
+    (list (funcall col 0) (funcall col 1) (funcall col 2) (funcall col 3))))
+
+;; MixColumns of one little-endian column word.
+(def- ref-mix-col ((w i64)) -> i64
+  (let* ((a0 (fxand w 255)) (a1 (fxand (fxshr w 8) 255)) (a2 (fxand (fxshr w 16) 255)) (a3 (fxshr w 24))
+         (b0 (fxxor (fxxor (ref-xtime (fxxor a0 a1)) a1) (fxxor a2 a3)))
+         (b1 (fxxor (fxxor (ref-xtime (fxxor a1 a2)) a2) (fxxor a3 a0)))
+         (b2 (fxxor (fxxor (ref-xtime (fxxor a2 a3)) a3) (fxxor a0 a1)))
+         (b3 (fxxor (fxxor (ref-xtime (fxxor a3 a0)) a0) (fxxor a1 a2))))
+    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+
+;; XOR round key r into the state.
+(def- ref-ark ((w i64-vec) (r i64) (s (list i64))) -> (list i64)
+  (list (fxxor (nth 0 s) (at w (fx* 4 r))) (fxxor (nth 1 s) (at w (fx+ (fx* 4 r) 1)))
+        (fxxor (nth 2 s) (at w (fx+ (fx* 4 r) 2))) (fxxor (nth 3 s) (at w (fx+ (fx* 4 r) 3)))))
+
+;; Rounds r..nr of the reference cipher.
+(def- ref-rounds ((sb str) (w i64-vec) (r i64) (nr i64) (s (list i64))) -> (list i64)
+  (let ((u (ref-sub-shift sb s)))
+    (if (fx= r nr) (ref-ark w r u)
+      (ref-rounds sb w (fx+ r 1) nr
+        (ref-ark w r (list (ref-mix-col (nth 0 u)) (ref-mix-col (nth 1 u)) (ref-mix-col (nth 2 u)) (ref-mix-col (nth 3 u))))))))
+
+;; Reference single-block encryption under a 16- or 32-byte key.
+(def- ref-encrypt ((key str) (blk str)) -> str
+  (let* ((sb (ref-sbox))
+         (w (ref-key-words sb key))
+         (nr (fx- (fxshr (len w) 2) 1))
+         (s (ref-rounds sb w 1 nr
+              (ref-ark w 0 (list (bytes-u32-at blk 0) (bytes-u32-at blk 4) (bytes-u32-at blk 8) (bytes-u32-at blk 12))))))
+    (cat (bytes-u32 (nth 0 s)) (bytes-u32 (nth 1 s)) (bytes-u32 (nth 2 s)) (bytes-u32 (nth 3 s)))))
+
+;; Reference inc32 counter mode keystream XOR built from reference blocks.
+(def- ref-ctr ((key str) (nonce str) (ctr i64) (data str) (off i64) (acc (list str))) -> str
+  (let ((rem (fx- (len data) off)))
+    (if (fx<= rem 0) (bytes-concat (reverse acc))
+      (let* ((ksb (ref-encrypt key (cat nonce (be32 ctr))))
+             (n (if (fx< rem 16) rem 16))
+             (chunk (xor-prefix (sub data off (fx+ off n)) ksb 0 (strbuf-new n))))
+        (ref-ctr key nonce (fxand (fx+ ctr 1) 4294967295) data (fx+ off n) (cons chunk acc))))))
+
+;; Big-endian 4-byte encoding of a 32-bit counter.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; XOR a with the first len(a) bytes of b.
+(def- xor-prefix ((a str) (b str) (i i64) (buf !strbuf)) -> str
+  (if (fx>= i (len a)) (strbuf-to-str buf)
+    (let (((buf !strbuf) (strbuf-push-byte! buf (fxxor (byte a i) (byte b i)))))
+      (xor-prefix a b (fx+ i 1) buf))))
+
+;; ============================================================
+;; 2. Known-answer tests
+;; ============================================================
+
+;; FIPS 197 Appendix B / C.1 / C.3 and SP 800-38A F.1.1 / F.1.5 single-block vectors.
+(def- check-block-kats ((tl Tally)) -> Tally
+  (let* ((p0 (hx "00112233445566778899aabbccddeeff"))
+         (p1 (hx "6bc1bee22e409f96e93d7e117393172a")))
+    (->>
+      (ck "FIPS197 B" (hx "3925841d02dc09fbdc118597196a0b32")
+        (aes/aes128-ct-block (hx "2b7e151628aed2a6abf7158809cf4f3c") (hx "3243f6a8885a308d313198a2e0370734")) tl)
+      (ck "FIPS197 C.1"
+        (hx "69c4e0d86a7b0430d8cdb78070b4c55a")
+        (aes/aes128-ct-block (hx "000102030405060708090a0b0c0d0e0f") p0))
+      (ck "FIPS197 C.3"
+        (hx "8ea2b7ca516745bfeafc49904b496089")
+        (aes/aes256-ct-block (hx "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") p0))
+      (ck "SP800-38A F.1.1"
+        (hx "3ad77bb40d7a3660a89ecaf32466ef97")
+        (aes/aes128-ct-block (hx "2b7e151628aed2a6abf7158809cf4f3c") p1))
+      (ck "SP800-38A F.1.5"
+        (hx "f3eed1bdb5d2a03c064b5a7e3db181f8")
+        (aes/aes256-ct-block (hx "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4") p1))
+      (ck "hp-mask prefix"
+        (sub (hx "3ad77bb40d7a3660a89ecaf32466ef97") 0 5)
+        (aes/aes128-ct-hp-mask (hx "2b7e151628aed2a6abf7158809cf4f3c") p1)))))
+
+;; Every S-box entry: SubWord over the four bytes 4i..4i+3 for i = 0..63 against the table.
+(def- check-sbox ((sb str) (i i64) (tl Tally)) -> Tally
+  (if (fx= i 64) tl
+    (let* ((b (fx* 4 i))
+           (w (fxor (fxor b (fxshl (fx+ b 1) 8)) (fxor (fxshl (fx+ b 2) 16) (fxshl (fx+ b 3) 24)))))
+      (check-sbox sb (fx+ i 1)
+        (record (fx= (aes/aes-ct-sub-word w) (ref-sub-word sb w)) (cat "sbox word " (str i)) tl)))))
+
+;; NIST GCM test cases 1-4 (AES-128) through acr_tls, plus test case 15 GCTR (AES-256) via aes-ct-gcm-ctr.
+(def- check-gcm ((tl Tally)) -> Tally
+  (let* ((z16 (hx "00000000000000000000000000000000")) (z12 (sub z16 0 12))
+         (k (hx "feffe9928665731c6d6a8f9467308308")) (iv (hx "cafebabefacedbaddecaf888"))
+         (p (hx (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                     "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")))
+         (c3 (hx (cat "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+                      "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985")))
+         (aad (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (tl (ck "GCM TC1" (hx "58e2fccefa7e3061367f1d57a4e7455a") (gcm-seal z16 z12 "" "") tl))
+         (tl (ck "GCM TC2" (hx "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+               (gcm-seal z16 z12 "" z16) tl))
+         (tl (ck "GCM TC3" (cat c3 (hx "4d5c2af327cd64a62cf35abd2ba6fab4")) (gcm-seal k iv "" p) tl))
+         (tc4 (gcm-seal k iv aad (sub p 0 60)))
+         (tl (ck "GCM TC4" (cat (sub c3 0 60) (hx "5bc94fbc3221a5db94fae95ae7121a47")) tc4 tl))
+         (tl (record (equal (gcm-open k iv aad tc4) (sub p 0 60)) "GCM TC4 open" tl))
+         (tl (record (null (gcm-open k iv (sub aad 1 20) tc4)) "GCM TC4 aad tamper" tl))
+         (k256 (cat k k)))
+    (ck "GCM TC15 GCTR"
+      (hx (cat "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+               "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"))
+      (aes/aes-ct-gcm-ctr (aes/aes-ct-key-schedule k256) iv 2 p 0 (len p)) tl)))
+
+;; ============================================================
+;; 3. Seeded random differential parity
+;; ============================================================
+
+;; Advance a deterministic 48-bit LCG state.
+(def- rng-step ((st i64)) -> i64
+  (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+;; Draw n pseudorandom bytes, returning (bytes . next-state).
+(def- rng-bytes ((st i64) (n i64) (buf !strbuf)) -> (pair str i64)
+  (if (fx<= n 0) (cons (strbuf-to-str buf) st)
+    (let* ((s2 (rng-step st))
+           ((buf !strbuf) (strbuf-push-byte! buf (fxand (fxshr s2 24) 255))))
+      (rng-bytes s2 (fx- n 1) buf))))
+
+;; Random single-block parity for n cases alternating 16- and 32-byte keys.
+(def- check-rand-blocks ((i i64) (n i64) (st i64) (tl Tally)) -> Tally
+  (if (fx= i n) tl
+    (let* ((klen (if (fx= (fxand i 1) 0) 16 32))
+           (kp (rng-bytes st klen (strbuf-new klen)))
+           (bp (rng-bytes (cdr kp) 16 (strbuf-new 16)))
+           (key (car kp)) (blk (car bp)))
+      (check-rand-blocks (fx+ i 1) n (cdr bp)
+        (ck (cat "rand block " (str i)) (ref-encrypt key blk)
+          (aes/aes-ct-encrypt-block (aes/aes-ct-key-schedule key) blk) tl)))))
+
+;; Random counter-mode parity: lengths 0..199, counters near the 2^32 wrap every fourth case.
+(def- check-rand-ctr ((i i64) (n i64) (st i64) (tl Tally)) -> Tally
+  (if (fx= i n) tl
+    (let* ((klen (if (fx= (fxand i 1) 0) 16 32))
+           (kp (rng-bytes st klen (strbuf-new klen)))
+           (np (rng-bytes (cdr kp) 12 (strbuf-new 12)))
+           (s3 (rng-step (cdr np)))
+           (dlen (fxmod (fxshr s3 20) 200))
+           (dp (rng-bytes s3 dlen (strbuf-new 64)))
+           (ctr (if (fx= (fxand i 3) 3) (fx- 4294967295 (fxand i 7)) (fxand (fxshr s3 8) 65535)))
+           (key (car kp)) (nonce (car np)) (data (car dp)))
+      (check-rand-ctr (fx+ i 1) n (cdr dp)
+        (ck (cat "rand ctr " (str i) " len " (str dlen)) (ref-ctr key nonce ctr data 0 nil)
+          (aes/aes-ct-gcm-ctr (aes/aes-ct-key-schedule key) nonce ctr data 0 dlen) tl)))))
+
+;; Sub-range counter mode: encrypting data[off..end) equals the reference over the same slice.
+(def- check-ctr-range ((tl Tally)) -> Tally
+  (let* ((key (hx "000102030405060708090a0b0c0d0e0f")) (nonce (hx "0a0b0c0d0e0f101112131415"))
+         (data (car (rng-bytes 77 130 (strbuf-new 130)))))
+    (ck "ctr sub-range" (ref-ctr key nonce 5 (sub data 7 101) 0 nil)
+      (aes/aes-ct-gcm-ctr (aes/aes-ct-key-schedule key) nonce 5 data 7 101) tl)))
+
+;; Format the final tally.
+(def- summary ((tl Tally)) -> str
+  (if (null (tally-fails tl))
+    (cat "AES_CT_TEST PASS n=" (str (tally-n tl)))
+    (cat "AES_CT_TEST FAIL n=" (str (tally-n tl)) " fails=" (str (len (tally-fails tl))) "\n"
+         (string-join (reverse (tally-fails tl)) "\n"))))
+
+;; Pure entry point: run every KAT and differential check.
+(def main () -> str
+  (->> (make-tally 0 nil)
+    check-block-kats
+    (check-sbox (ref-sbox) 0)
+    check-gcm
+    (check-rand-blocks 0 400 12345)
+    (check-rand-ctr 0 160 67890)
+    check-ctr-range
+    summary))

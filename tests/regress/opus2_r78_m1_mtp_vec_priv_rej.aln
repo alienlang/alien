@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R78 (R77 MED-1): alien-eval qualifies a macro template's two-element container return like the compiler does,
+;; so the element spec's call of the private helper `pos-p` is rejected in every tool instead of silently calling the
+;; top-level `pos-p` in alien-eval.
+(def pos-p ((n i64)) -> bool t)
+(module m
+  (export mk)
+  (def- pos-p ((n i64)) -> bool (> n 0))
+  (defmacro mk (name)
+    `(def ,name ((x i64)) -> (vec (i64 p (pos-p p))) (vec x))))
+(import m)
+(m/mk g)
+(def main () -> i64 (len (g -5)))

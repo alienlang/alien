@@ -1,0 +1,176 @@
+;;; lib/ml/verify_infer.aln -- Quantization, VNNI, speculative decoding, grammar PDA, and sampling contracts
+;;; Standalone pure arithmetic and control-flow models, not proofs of the native kernels,
+;;; floating-point sampler, decoder callbacks, or compiled grammar tables.
+;;; Verify native: build/alien --verify-native --file lib/ml/verify_infer.aln --json
+;;; Verify Lean 4: build/alien --verify --file lib/ml/verify_infer.aln --json
+
+;; ---------------------------------------------------------------------------
+;; Quantized weight packing, nibble roundtrip, symmetric clamping, and VNNI safety
+;; ---------------------------------------------------------------------------
+
+;; Prove exact VNNI u8*i8 bias-subtraction identity (a + 128) * w - 128 * w == a * w for all integers.
+(law q8-vnni-bias-identity (a w) (- (* (+ a 128) w) (* 128 w)) (* a w))
+
+;; Prove Q8 packed weight element index n * K + k lies in [0, N * K).
+(def q8-packed-index-in-bounds ((n i64) (k i64) (big-n i64) (big-k i64) (total i64)) -> i64
+  (requires (and (>= n 0) (< n big-n) (>= k 0) (< k big-k)
+                 (>= big-n 1) (>= big-k 1) (>= total 1)
+                 (= total (* big-n big-k))
+                 (>= (* n big-k) 0)
+                 (<= (+ (* n big-k) big-k) total)))
+  (ensures (and (>= result 0) (< result total)))
+  (+ (* n big-k) k))
+
+;; Prove Q4 packed byte index n * (K / 2) + (k / 2) lies in [0, N * (K / 2)) when K is even.
+(def q4-packed-byte-in-bounds ((n i64) (k i64) (big-n i64) (half-k i64) (total-bytes i64)) -> i64
+  (requires (and (>= n 0) (< n big-n)
+                 (>= half-k 1) (<= half-k 1048576)
+                 (>= k 0) (< k (* half-k 2))
+                 (>= big-n 1) (>= total-bytes 1)
+                 (= total-bytes (* big-n half-k))
+                 (>= (* n half-k) 0)
+                 (<= (+ (* n half-k) half-k) total-bytes)))
+  (ensures (and (>= result 0) (< result total-bytes)))
+  (+ (* n half-k) (/ k 2)))
+
+;; Prove Q4 scale-group index n * (K / G) + (k / G) lies in [0, N * (K / G)) for G in {32, 64, 128}.
+(def q4-group-index-in-bounds ((n i64) (k i64) (big-n i64) (num-groups i64)
+                               (group-size i64) (total-scales i64)) -> i64
+  (requires (and (>= n 0) (< n big-n)
+                 (>= num-groups 1) (<= num-groups 1048576)
+                 (or (= group-size 32) (= group-size 64) (= group-size 128))
+                 (>= k 0) (< k (* num-groups group-size))
+                 (>= big-n 1) (>= total-scales 1)
+                 (= total-scales (* big-n num-groups))
+                 (>= (* n num-groups) 0)
+                 (<= (+ (* n num-groups) num-groups) total-scales)))
+  (ensures (and (>= result 0) (< result total-scales)))
+  (cond
+    ((= group-size 32) (+ (* n num-groups) (/ k 32)))
+    ((= group-size 64) (+ (* n num-groups) (/ k 64)))
+    ((= group-size 128) (+ (* n num-groups) (/ k 128)))
+    (t 0)))
+
+;; Bias a symmetric signed Q4 weight q in [-7, 7] into unsigned nibble q + 8 in [1, 15].
+(def q4-nibble-range-valid ((q i64)) -> i64
+  (requires (and (>= q -7) (<= q 7)))
+  (ensures (and (= result (+ q 8)) (>= result 1) (<= result 15)))
+  (+ q 8))
+
+;; Pack two 4-bit nibbles (even lo in [3:0], odd hi in [7:4]) into a u8 byte and prove exact roundtrip.
+(def q4-nibble-roundtrip ((lo i64) (hi i64)) -> i64
+  (requires (and (>= lo 0) (<= lo 15) (>= hi 0) (<= hi 15)))
+  (ensures (and (>= result 0) (<= result 255)
+                (= (mod result 16) lo)
+                (= (/ result 16) hi)))
+  (+ lo (* hi 16)))
+
+;; Clamp any integer quantized value into the symmetric INT8 range [-127, 127].
+(def q8-clamp-symmetric ((x i64)) -> i64
+  (ensures (and (>= result -127) (<= result 127)))
+  (cond
+    ((< x -127) -127)
+    ((> x 127) 127)
+    (t x)))
+
+;; Bound the magnitude of a 16384-element raw u8*i8 chunk, including weights of -128.
+(def q8-vnni-chunk-no-i32-overflow ((chunk-k i64)) -> i64
+  (requires (and (>= chunk-k 0) (<= chunk-k 16384)))
+  (ensures (and (= result (* chunk-k 32640))
+                (>= result 0) (<= result 2147483647) (>= (- 0 result) -2147483648)))
+  (* chunk-k 32640))
+
+;; Prove single-step VNNI chunk accumulator update preserves raw-dot - 128 * w-sum == signed-dot.
+(def q8-vnni-bias-chunk-step ((raw-dot i64) (w-sum i64) (signed-dot i64)
+                              (term i64) (w i64)) -> i64
+  (requires (and (= (- raw-dot (* 128 w-sum)) signed-dot)
+                 (>= w -128) (<= w 127)
+                 (>= term -16256) (<= term 16256)
+                 (>= raw-dot -536870912) (<= raw-dot 536870912)
+                 (>= w-sum -4194304) (<= w-sum 4194304)))
+  (ensures (= result (+ signed-dot term)))
+  (let ((next-raw (+ raw-dot (+ term (* 128 w))))
+        (next-wsum (+ w-sum w)))
+    (- next-raw (* 128 next-wsum))))
+
+;; ---------------------------------------------------------------------------
+;; Speculative decoding cursor conservation and rollback invariants
+;; ---------------------------------------------------------------------------
+
+;; Model ordinary, non-terminal rounds; a stop or exhausted output budget may skip the bonus token.
+(def spec-accepted-bounds ((accepted i64) (k i64)) -> i64
+  (requires (and (>= k 1) (<= k 1024) (>= accepted 0) (<= accepted k)))
+  (ensures (and (>= result 1) (<= result (+ k 1))))
+  (if (< accepted k) (+ accepted 1) (+ k 1)))
+
+;; Compute committed KV length after rejection at reject-idx < K and prove it lies in [N + 1, N + K].
+(def spec-kv-len-after-reject ((n i64) (reject-idx i64) (k i64)) -> i64
+  (requires (and (>= n 0) (<= n 1073741824)
+                 (>= k 1) (<= k 1024)
+                 (>= reject-idx 0) (< reject-idx k)))
+  (ensures (and (>= result (+ n 1)) (<= result (+ n k))))
+  (+ (+ n reject-idx) 1))
+
+;; Prove target and synced draft KV lengths agree exactly at N + K + 1 when all K draft tokens are accepted.
+(def spec-kv-len-after-all-accept ((n i64) (k i64)) -> i64
+  (requires (and (>= n 0) (<= n 1073741824) (>= k 1) (<= k 1024)))
+  (ensures (and (= result (+ (+ n k) 1)) (> result (+ n k))))
+  (+ n (+ k 1)))
+
+;; Compute KV rollback token count on rejection at reject-idx < K and prove it equals K - reject-idx >= 1.
+(def spec-rollback-nonneg ((n i64) (reject-idx i64) (k i64)) -> i64
+  (requires (and (>= n 0) (<= n 1073741824)
+                 (>= k 1) (<= k 1024)
+                 (>= reject-idx 0) (< reject-idx k)))
+  (ensures (and (= result (- k reject-idx)) (>= result 1) (<= result k)))
+  (- (+ (+ n k) 1) (+ (+ n reject-idx) 1)))
+
+;; ---------------------------------------------------------------------------
+;; Constrained JSON PDA progress/depth and sampling top-k / top-p survival
+;; ---------------------------------------------------------------------------
+
+;; Read a mask bit safely so proof preconditions and postconditions use the same total lookup.
+(def- grammar-mask-bit ((mask i64-vec) (idx i64)) -> i64
+  (if (and (>= idx 0) (< idx (i64-vec-len mask)))
+    (let ((bit (i64-vec-ref mask idx)))
+      (if (= bit 1) 1 0))
+    0))
+
+;; Find a valid grammar mask bit below rem when the caller has one concrete in-range witness.
+(def grammar-nonempty-mask-progress ((mask i64-vec) (rem i64) (witness i64)) -> i64
+  (requires (>= witness 0))
+  (requires (< witness rem))
+  (requires (<= rem (i64-vec-len mask)))
+  (requires (= (grammar-mask-bit mask witness) 1))
+  (decreases rem)
+  (ensures (and (= (grammar-mask-bit mask result) 1) (>= result witness) (< result rem)))
+  (let ((idx (- rem 1)))
+    (cond
+      ((<= idx witness) witness)
+      ((= (grammar-mask-bit mask idx) 1) idx)
+      (t (grammar-nonempty-mask-progress mask idx witness)))))
+
+;; Apply a guarded PDA nesting push (+1), stay (0), or pop (-1) and prove depth remains in [0, max-depth].
+(def grammar-depth-bound-preserved ((depth i64) (max-depth i64) (delta i64)) -> i64
+  (requires (and (>= max-depth 1) (>= depth 0) (<= depth max-depth)
+                 (or (= delta -1) (= delta 0) (= delta 1))))
+  (ensures (and (>= result 0) (<= result max-depth)))
+  (cond
+    ((= delta 1) (if (< depth max-depth) (+ depth 1) depth))
+    ((= delta -1) (if (> depth 0) (- depth 1) depth))
+    (t depth)))
+
+;; Compute effective top-k candidate count (0 disables top-k) and prove it always lies in [1, vocab].
+(def sampling-topk-effective-pos ((vocab i64) (top-k i64)) -> i64
+  (requires (and (>= vocab 1) (>= top-k 0)))
+  (ensures (and (>= result 1) (<= result vocab)))
+  (cond
+    ((= top-k 0) vocab)
+    ((> top-k vocab) vocab)
+    (t top-k)))
+
+;; Compute surviving candidate count after top-p/min-p filtering (always retaining top-1) in [1, vocab].
+(def sampling-topp-keeps-top1 ((vocab i64) (extra-kept i64)) -> i64
+  (requires (and (>= vocab 1) (>= extra-kept 0) (< extra-kept vocab)))
+  (ensures (and (>= result 1) (<= result vocab)))
+  (+ 1 extra-kept))

@@ -1,0 +1,6 @@
+;; Wave-T21 Pillar A Stage-0 negative smoke test: a `->>` step headed by `newtype` is rejected like every reserved head.
+;; Expected error: Invalid ->> step: (newtype x)
+
+;; Threads a value through a step headed by the reserved `newtype` declaration name.
+(def main ()
+  (->> 1 (newtype x)))

@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sound uses of effect-carrying types stay accepted next to the Wave-T9B closures: generics instantiated with routers
+;; (direct, `funcall`, `let`-polymorphic, recursive, consumer-only), an empty `(vec)` prototype, lookups in typed maps
+;; of routers and router-holding structs, `apply` over a literal list, `pfold` with typed workers, an optional struct
+;; narrowed by its predicate, and pure higher-order calls with arguments that trust no effect claim.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct Holder2 (r (Router !pure)))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (id A) ((x A)) -> A x)
+
+(def (first-or A) ((xs (list A)) (d A)) -> A (if (null xs) d (car xs)))
+
+(def (last-of A) ((xs (list A)) (d A)) -> A (if (null xs) d (last-of (cdr xs) (car xs))))
+
+(def (count-of A) ((xs (list A)) (junk any)) -> i64 (len xs))
+
+(def (decode-into A) ((proto A) (s str)) -> A (parse-lisp s))
+
+(def apply-it ((h any) (x any)) -> i64 (funcall h x))
+
+(def hold ((h Holder2)) -> i64 (pure-call (Holder2-r h) 3))
+
+(def lookup ((m (map str (Router !pure))) (hm (map str Holder2))) -> i64
+  (+ (if (has m "a") (pure-call (get m "a") 4) 0) (if (has hm "h") (hold (get hm "h")) 0)))
+
+(def opt-narrow ((h (? Holder2))) -> i64 (if (Holder2-p h) (pure-call (Holder2-r h) 5) 0))
+
+(def folded ((r0 (Router !pure))) -> i64
+  (pure-call (pfold (lambda ((n i64)) -> i64 n) (lambda ((a (Router !pure)) (b i64)) -> (Router !pure) a) r0 (list 1 2)) 6))
+
+(def main () -> (list i64)
+  (let* ((r (make-Router inc))
+         (g id)
+         (n (funcall g 7)))
+    (list (pure-call (id r) 0)
+          (pure-call (funcall g r) 1)
+          n
+          (pure-call (first-or (list) r) 2)
+          (pure-call (last-of (list r r) r) 3)
+          (count-of (list r r r) 9)
+          (len (decode-into (vec) "(1 2 3 4)"))
+          (lookup (put (make-map) "a" r) (put (make-map) "h" (make-Holder2 r)))
+          (opt-narrow (make-Holder2 r))
+          (opt-narrow nil)
+          (folded r)
+          (apply pure-call (list r 10))
+          (apply-it inc 11))))

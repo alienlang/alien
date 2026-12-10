@@ -1,0 +1,856 @@
+;;; tests/png_test.aln -- Strict pure (--caps none --strict-types) conformance suite for png
+;;; Covers PNG decoding of all color types (0/2/3/4/6), bit depths 1/2/4/8/16, tRNS, Adam7 interlacing,
+;;; all 5 scanline filters, multiple IDAT chunks, gAMA/sRGB metadata, APNG skipping, encoder round-trips,
+;;; and security rejections (CRC mismatch, chunk length > 2^31, dimension/byte caps, decompression bombs).
+
+(import result :as res)
+(import deflate :as z)
+(import png_geom :as pg)
+(import png_unfilter :as pu)
+(import png_filter :as pf)
+(import png_zlib :as pz)
+(import png_enc :as penc)
+(import image :as img)
+(import png :as png)
+
+;; Appends big-endian u32 to affine strbuf.
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Appends big-endian u16 to affine strbuf.
+(def- push-be16 ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+;; Returns the standard 8-byte PNG signature.
+(def- png-sig () -> str
+  (let* (((s0 !strbuf) (strbuf-new 8))
+         ((s1 !strbuf) (strbuf-push-byte! s0 137))
+         ((s2 !strbuf) (strbuf-push-byte! s1 80))
+         ((s3 !strbuf) (strbuf-push-byte! s2 78))
+         ((s4 !strbuf) (strbuf-push-byte! s3 71))
+         ((s5 !strbuf) (strbuf-push-byte! s4 13))
+         ((s6 !strbuf) (strbuf-push-byte! s5 10))
+         ((s7 !strbuf) (strbuf-push-byte! s6 26)))
+    (strbuf-to-str (strbuf-push-byte! s7 10))))
+
+;; Builds one PNG chunk with valid IEEE CRC-32.
+(def- mk-chunk ((ctype str) (payload str)) -> str
+  (let* ((crc (z/crc32-update (z/crc32 ctype) payload))
+         ((s0 !strbuf) (strbuf-new (fx+ 12 (len payload))))
+         ((s1 !strbuf) (push-be32 s0 (len payload)))
+         ((s2 !strbuf) (strbuf-push-str! s1 ctype))
+         ((s3 !strbuf) (strbuf-push-str! s2 payload)))
+    (strbuf-to-str (push-be32 s3 crc))))
+
+;; Builds a 13-byte IHDR payload.
+(def- mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (interlace i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 13))
+         ((s1 !strbuf) (push-be32 s0 w))
+         ((s2 !strbuf) (push-be32 s1 h))
+         ((s3 !strbuf) (strbuf-push-byte! s2 bd))
+         ((s4 !strbuf) (strbuf-push-byte! s3 ct))
+         ((s5 !strbuf) (strbuf-push-byte! s4 0))
+         ((s6 !strbuf) (strbuf-push-byte! s5 0)))
+    (strbuf-to-str (strbuf-push-byte! s6 interlace))))
+
+;; Converts a list of bytes into a str.
+(def- bytes-of ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Builds a string of k zero bytes by doubling.
+(def- zeros ((k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat (bytes-byte 0) (zeros (fx- k 1))))
+    (t (let ((h (zeros (fxshr k 1)))) (cat h h)))))
+
+;; Unwraps Ok PngDecoded or raises.
+(def- ok-dec ((r (res/Result png/PngDecoded str)) (tag str)) -> png/PngDecoded
+  (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Unwraps Ok str or raises.
+(def- ok-str ((r (res/Result str str)) (tag str)) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Unwraps Ok Image or raises.
+(def- ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
+  (match r ((res/Ok im) im) ((res/Err e) (error (cat tag ": " e)))))
+
+;; True iff PNG decode returns Err.
+(def- dec-err? ((r (res/Result png/PngDecoded str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Fills a deterministic gradient pattern into an affine u8-vec.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))
+
+;; Tests encoder + decoder round-trips across gray/GA/RGB/RGBA (8-bit and 16-bit) and all 6 filter modes.
+(def- test-encode-roundtrips () -> bool
+  (let* ((g8 (ok-img (img/image-make 17 13 1 8 (fill-pat (u8-vec-make 221 0) 0 221)) "g8"))
+         (ga8 (ok-img (img/image-make 11 9 2 8 (fill-pat (u8-vec-make 198 0) 0 198)) "ga8"))
+         (rgb8 (ok-img (img/image-make 19 15 3 8 (fill-pat (u8-vec-make 855 0) 0 855)) "rgb8"))
+         (rgba8 (ok-img (img/image-make 13 11 4 8 (fill-pat (u8-vec-make 572 0) 0 572)) "rgba8"))
+         (rgb16 (ok-img (img/image-to-16bit rgb8) "rgb16"))
+         (rgba16 (ok-img (img/image-to-16bit rgba8) "rgba16"))
+         (rt (lambda ((im img/Image) (lv i64) (fm sym)) -> bool
+               (let* ((raw (ok-str (png/png-encode-opts im lv fm) "enc"))
+                      (dec (ok-dec (png/png-decode raw) "dec")))
+                 (img/image-equal? im (png/pngdecoded-image dec))))))
+    (and (funcall rt g8 6 'adaptive)
+         (funcall rt ga8 6 'adaptive)
+         (funcall rt rgb8 0 'none)
+         (funcall rt rgb8 1 'sub)
+         (funcall rt rgb8 6 'up)
+         (funcall rt rgb8 6 'avg)
+         (funcall rt rgb8 9 'paeth)
+         (funcall rt rgba8 6 'adaptive)
+         (funcall rt rgb16 6 'paeth)
+         (funcall rt rgba16 6 'adaptive))))
+
+;; Tests sub-byte grayscale (1/2/4-bit), palette with tRNS, gray/RGB tRNS, multi-IDAT, gAMA, sRGB, and APNG skipping.
+(def- test-subbyte-trns-meta () -> bool
+  (let* ((g4-raw (bytes-of (list 0 240 0 18) (strbuf-new 4)))
+         (g4-trns (strbuf-to-str (push-be16 (strbuf-new 2) 15)))
+         (g4-png (cat (png-sig)
+                      (mk-chunk "IHDR" (mk-ihdr 2 2 4 0 0))
+                      (mk-chunk "gAMA" (strbuf-to-str (push-be32 (strbuf-new 4) 45455)))
+                      (mk-chunk "sRGB" (bytes-byte 2))
+                      (mk-chunk "tRNS" g4-trns)
+                      (mk-chunk "acTL" (zeros 8))
+                      (mk-chunk "IDAT" (z/zlib-compress g4-raw))
+                      (mk-chunk "IDAT" "")
+                      (mk-chunk "fdAT" "ignored")
+                      (mk-chunk "IEND" "")))
+         (d4 (ok-dec (png/png-decode g4-png) "g4"))
+         (im4 (png/pngdecoded-image d4))
+         ;; 2-bit palette (4 pixels in 1 byte: indices 0, 1, 2, 3 = 0b00_01_10_11 = 27) with partial tRNS (2 entries)
+         (plte (bytes-of (list 10 20 30 40 50 60 70 80 90 100 110 120) (strbuf-new 12)))
+         (trns-p (bytes-of (list 0 128) (strbuf-new 2)))
+         (zpl (z/zlib-compress (bytes-of (list 0 27) (strbuf-new 2))))
+         (mid (fxshr (len zpl) 1))
+         (pal-png (cat (png-sig)
+                       (mk-chunk "IHDR" (mk-ihdr 4 1 2 3 0))
+                       (mk-chunk "PLTE" plte)
+                       (mk-chunk "tRNS" trns-p)
+                       (mk-chunk "IDAT" (sub zpl 0 mid))
+                       (mk-chunk "IDAT" (sub zpl mid (len zpl)))
+                       (mk-chunk "IEND" "")))
+         (dp (ok-dec (png/png-decode pal-png) "pal"))
+         (imp (png/pngdecoded-image dp))
+         ;; RGB 8-bit with tRNS matching (1, 2, 3)
+         (rgb-raw (bytes-of (list 0 1 2 3 4 5 6) (strbuf-new 7)))
+         (rgb-trns (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6)))
+         (rgb-png (cat (png-sig)
+                       (mk-chunk "IHDR" (mk-ihdr 2 1 8 2 0))
+                       (mk-chunk "tRNS" rgb-trns)
+                       (mk-chunk "IDAT" (z/zlib-compress rgb-raw))
+                       (mk-chunk "IEND" "")))
+         (dr (ok-dec (png/png-decode rgb-png) "rgb-trns"))
+         (imr (png/pngdecoded-image dr)))
+    (and (fx= (png/pngdecoded-gamma d4) 45455)
+         (fx= (png/pngdecoded-srgb-intent d4) 2)
+         (fx= (img/image-channels im4) 2)
+         (fx= (img/image-sample-at im4 0 0 0) 255)
+         (fx= (img/image-sample-at im4 0 0 1) 0)
+         (fx= (img/image-sample-at im4 1 0 0) 0)
+         (fx= (img/image-sample-at im4 1 0 1) 255)
+         (fx= (img/image-sample-at im4 0 1 0) 17)
+         (fx= (img/image-sample-at im4 1 1 0) 34)
+         (fx= (img/image-channels imp) 4)
+         (fx= (img/image-sample-at imp 0 0 0) 10)
+         (fx= (img/image-sample-at imp 0 0 3) 0)
+         (fx= (img/image-sample-at imp 1 0 3) 128)
+         (fx= (img/image-sample-at imp 2 0 3) 255)
+         (fx= (img/image-sample-at imp 3 0 2) 120)
+         (fx= (img/image-channels imr) 4)
+         (fx= (img/image-sample-at imr 0 0 3) 0)
+         (fx= (img/image-sample-at imr 1 0 3) 255))))
+
+;; Tests Adam7 interlacing on a 3x3 8-bit grayscale image (skips empty passes cleanly).
+(def- test-adam7 () -> bool
+  (let* (;; 3x3 pixels [[1,2,3],[4,5,6],[7,8,9]]:
+         ;; Pass 0 (0,0,8,8): 1x1 -> (0,0)=1 -> [0, 1]
+         ;; Pass 1 (4,0,8,8): 0x1 -> empty
+         ;; Pass 2 (0,4,4,8): 1x0 -> empty
+         ;; Pass 3 (2,0,4,4): 1x1 -> (2,0)=3 -> [0, 3]
+         ;; Pass 4 (0,2,2,4): 2x1 -> (0,2)=7,(2,2)=9 -> [0, 7, 9]
+         ;; Pass 5 (1,0,2,2): 1x2 -> (1,0)=2; (1,2)=8 -> [0, 2, 0, 8]
+         ;; Pass 6 (0,1,1,2): 3x1 -> (0,1)=4,(1,1)=5,(2,1)=6 -> [0, 4, 5, 6]
+         (raw (bytes-of (list 0 1 0 3 0 7 9 0 2 0 8 0 4 5 6) (strbuf-new 15)))
+         (p (cat (png-sig)
+                 (mk-chunk "IHDR" (mk-ihdr 3 3 8 0 1))
+                 (mk-chunk "IDAT" (z/zlib-compress raw))
+                 (mk-chunk "IEND" "")))
+         (d (ok-dec (png/png-decode p) "a7"))
+         (im (png/pngdecoded-image d)))
+    (and (png/pngdecoded-interlaced d)
+         (fx= (img/image-sample-at im 0 0 0) 1)
+         (fx= (img/image-sample-at im 1 0 0) 2)
+         (fx= (img/image-sample-at im 2 0 0) 3)
+         (fx= (img/image-sample-at im 0 1 0) 4)
+         (fx= (img/image-sample-at im 1 1 0) 5)
+         (fx= (img/image-sample-at im 2 1 0) 6)
+         (fx= (img/image-sample-at im 0 2 0) 7)
+         (fx= (img/image-sample-at im 1 2 0) 8)
+         (fx= (img/image-sample-at im 2 2 0) 9))))
+
+;; Tests security rejections: bad sig, CRC mismatch, chunk len > 2^31, unknown critical, non-consec IDAT,
+;; OOB palette index, dimension/byte caps, and a decompression bomb bounded by expected scanlines.
+(def- test-security-rejections () -> bool
+  (let* ((good-raw (ok-str (png/png-encode (ok-img (img/image-make 2 2 3 8 (u8-vec-make 12 42)) "g")) "genc"))
+         ;; Flip last CRC byte of good-raw
+         (bad-crc (cat (sub good-raw 0 (fx- (len good-raw) 1)) (bytes-byte (fxxor (byte good-raw (fx- (len good-raw) 1)) 1))))
+         ;; Chunk length > 2^31 - 1
+         (big-len (cat (png-sig) (strbuf-to-str (push-be32 (strbuf-new 4) 2147483649)) "IHDR" (zeros 20)))
+         ;; Unknown critical chunk "FOOB"
+         (unk-crit (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "FOOB" "")
+                        (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2)))) (mk-chunk "IEND" "")))
+         ;; Non-consecutive IDAT
+         (z2 (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2))))
+         (non-consec (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))
+                          (mk-chunk "IDAT" (sub z2 0 4)) (mk-chunk "tEXt" "k\0v")
+                          (mk-chunk "IDAT" (sub z2 4 (len z2))) (mk-chunk "IEND" "")))
+         ;; Out-of-range palette index (PLTE has 1 entry, pixel has index 2)
+         (oob-pal (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                       (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 2) (strbuf-new 2))))
+                       (mk-chunk "IEND" "")))
+         ;; Decompression bomb: 2x2 gray (6 expected bytes) with 65536 zero bytes compressed in IDAT
+         (bomb (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 2 8 0 0))
+                    (mk-chunk "IDAT" (z/zlib-compress (zeros 65536))) (mk-chunk "IEND" "")))
+         ;; Giant header 50000x50000
+         (giant (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 50000 50000 8 6 0))
+                     (mk-chunk "IDAT" (z/zlib-compress (bytes-byte 0))) (mk-chunk "IEND" "")))
+         ;; Trailing garbage after IEND
+         (trail (cat good-raw "X"))
+         ;; Dimension cap override
+         (cap-err (dec-err? (png/png-decode-opts good-raw (img/image-limits 1 1 1 1)))))
+    (and (dec-err? (png/png-decode ""))
+         (dec-err? (png/png-decode "not a png"))
+         (dec-err? (png/png-decode bad-crc))
+         (dec-err? (png/png-decode big-len))
+         (dec-err? (png/png-decode unk-crit))
+         (dec-err? (png/png-decode non-consec))
+         (dec-err? (png/png-decode oob-pal))
+         (dec-err? (png/png-decode bomb))
+         (dec-err? (png/png-decode giant))
+         (dec-err? (png/png-decode trail))
+         cap-err)))
+
+;; Repeats string s exactly k times via doubling.
+(def- rep-str ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat s (rep-str s (fx- k 1))))
+    (t (let ((h (rep-str s (fxshr k 1)))) (cat h h)))))
+
+;; Tests review regressions: M1 (static RO-data slice-by-8 CRC-32 across lengths + 200 empty chunks),
+;; L3 (0-length palette tRNS stays 3-channel RGB), and L6 (no doubled "png: png:" error prefix).
+(def- test-review-regressions () -> bool
+  (let* (;; M1: slice-by-8 CRC-32 exact match vs deflate/crc32 on lengths 0..17 and 200 empty chunks
+         (s17 "123456789ABCDEFGH")
+         (v6k (u8-vec-make 6000 173))
+         (crc-ok (and (fx= (pz/crc32-range 0 "" 0 0) 0)
+                      (fx= (pz/crc32-range 0 "123456789" 0 9) 3421780262)
+                      (fx= (pz/crc32-range -1 "" 0 0) 4294967295)
+                      (fx= (pz/crc32-range 4294967297 "" 0 0) 1)
+                      (fx= (pz/crc32-range 305419896 s17 9 3) 305419896)
+                      (fx= (pz/crc32-range 0 s17 -5 100) (z/crc32 s17))
+                      (fx= (pz/crc32-range 0 s17 9 3) 0)
+                      (fx= (pz/crc32-range (pz/crc32-range 0 s17 0 7) s17 7 17) (z/crc32 s17))
+                      (fx= (pz/crc32-range 0 s17 0 4) (z/crc32 (sub s17 0 4)))
+                      (fx= (pz/crc32-range 0 s17 0 7) (z/crc32 (sub s17 0 7)))
+                      (fx= (pz/crc32-range 0 s17 0 8) (z/crc32 (sub s17 0 8)))
+                      (fx= (pz/crc32-range 0 s17 0 15) (z/crc32 (sub s17 0 15)))
+                      (fx= (pz/crc32-range 0 s17 0 16) (z/crc32 (sub s17 0 16)))
+                      (fx= (pz/crc32-range 0 s17 0 17) (z/crc32 s17))
+                      (fx= (pz/adler32-update-u8 1 v6k 0) 1)
+                      (fx= (pz/adler32-update-u8 1 v6k -5) 1)
+                      (fx= (pz/adler32-update-u8 (fxor (fxshl 65521 16) 65521) v6k 0) 0)
+                      (fx= (pz/adler32-update-u8 (fxor (fxshl 65521 16) 65522) v6k 100)
+                           (z/adler32 (bytes-from-tvec v6k 0 100)))
+                      (fx= (pz/adler32-update-u8 1 v6k 6000) (z/adler32 (bytes-from-tvec v6k 0 6000)))
+                      (fx= (pz/adler32-update-u8 1 v6k 99999) (z/adler32 (bytes-from-tvec v6k 0 6000)))))
+         (many-ck (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))
+                       (rep-str (mk-chunk "zzZz" "") 200)
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 77) (strbuf-new 2))))
+                       (mk-chunk "IEND" "")))
+         (d-many (ok-dec (png/png-decode many-ck) "many-ck"))
+         ;; L3: 0-length tRNS on indexed palette must NOT add an alpha channel (matches libpng/Pillow)
+         (zero-trns (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                         (mk-chunk "PLTE" (bytes-of (list 10 20 30) (strbuf-new 3)))
+                         (mk-chunk "tRNS" "")
+                         (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2))))
+                         (mk-chunk "IEND" "")))
+         (d-ztrns (ok-dec (png/png-decode zero-trns) "ztrns"))
+         (im-ztrns (png/pngdecoded-image d-ztrns))
+         ;; L6: scanline mismatch must NOT produce doubled "png: png:" prefix
+         (short-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 2 8 0 0))
+                          (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 1) (strbuf-new 2))))
+                          (mk-chunk "IEND" "")))
+         (no-dbl-pfx (match (png/png-decode short-idat)
+                       ((res/Ok _) nil)
+                       ((res/Err e) (and (not (and (fx>= (len e) 10) (string-eq-at e 0 "png: png: ")))
+                                         (fx>= (len e) 5) (string-eq-at e 0 "png: ")))))
+         ;; M-A: multi-IDAT 1-byte header/trailer splits across stored & compressed zlib chunks
+         (z-st (z/zlib-compress-level (bytes-of (list 0 12 34 56 0 78 90 123) (strbuf-new 8)) 0))
+         (zlen (len z-st))
+         (split-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 2 8 2 0))
+                         (mk-chunk "IDAT" (sub z-st 0 1))
+                         (mk-chunk "IDAT" (sub z-st 1 3))
+                         (mk-chunk "IDAT" (sub z-st 3 (fx- zlen 3)))
+                         (mk-chunk "IDAT" (sub z-st (fx- zlen 3) (fx- zlen 1)))
+                         (mk-chunk "IDAT" (sub z-st (fx- zlen 1) zlen))
+                         (mk-chunk "IEND" "")))
+         (d-split (ok-dec (png/png-decode split-png) "split-idat"))
+         (im-split (png/pngdecoded-image d-split)))
+    (and crc-ok
+         (fx= (img/image-sample-at (png/pngdecoded-image d-many) 0 0 0) 77)
+         (fx= (img/image-channels im-ztrns) 3)
+         (fx= (img/image-sample-at im-ztrns 0 0 0) 10)
+         (fx= (img/image-sample-at im-ztrns 0 0 1) 20)
+         (fx= (img/image-sample-at im-ztrns 0 0 2) 30)
+         no-dbl-pfx
+         (fx= (img/image-sample-at im-split 0 0 0) 12)
+         (fx= (img/image-sample-at im-split 0 1 2) 123))))
+
+;; Freezes an affine !u8-vec into an immutable u8-vec for heterogeneous-free (vec u8-vec) literals.
+(def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
+
+;; True iff Result r is Err whose message equals want.
+(def- (err-eq? a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; True iff Result r is any Err.
+(def- (err-any? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff Result r is Ok.
+(def- (ok-any? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Reference scalar unfilter for differential checks across widths 1..17, bpp 1..8, filters 0..4.
+(def- ref-unfilt-row ((raw str) (prev str) (hp bool) (rb i64) (bpp i64) (ft i64) (i i64) (out !u8-vec)) -> str
+  (if (fx>= i rb)
+    (bytes-from-tvec out 0 rb)
+    (let* ((a (if (fx>= i bpp) (u8-vec-ref out (fx- i bpp)) 0))
+           (b (if hp (byte prev i) 0))
+           (c (if (and hp (fx>= i bpp)) (byte prev (fx- i bpp)) 0))
+           (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+           (v (fxand (fx+ (byte raw (fx+ i 1)) pred) 255)))
+      (ref-unfilt-row raw prev hp rb bpp ft (fx+ i 1) (u8-vec-set out i v)))))
+
+;; Deterministic byte string of length n seeded by seed.
+(def- det-bytes ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (det-bytes n seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* (fx+ i seed) 73) 19) 255)))))
+
+;; Verifies pu/unfilter-str-row matches scalar reference for width w, bpp, filter ft, and row0/row1.
+(def- check-unfilt-case ((w i64) (bpp i64) (ft i64)) -> bool
+  (let* ((rb (fx* w bpp))
+         (raw (cat (bytes-byte ft) (det-bytes rb (fx+ (fx* w 31) (fx+ (fx* bpp 17) ft)) 0 (strbuf-new rb))))
+         (prev (det-bytes rb (fx+ (fx* w 53) (fx+ (fx* bpp 11) ft)) 0 (strbuf-new rb)))
+         (e0 (ref-unfilt-row raw prev nil rb bpp ft 0 (u8-vec-make rb 0)))
+         (e1 (ref-unfilt-row raw prev t rb bpp ft 0 (u8-vec-make rb 0)))
+         (ok0 (match (pu/unfilter-str-row raw 0 prev nil rb bpp) ((res/Ok g) (equal g e0)) ((res/Err _) nil)))
+         (ok1 (match (pu/unfilter-str-row raw 0 prev t rb bpp) ((res/Ok g) (equal g e1)) ((res/Err _) nil))))
+    (and ok0 ok1)))
+
+;; Loops filters 0..4 for a given (w, bpp).
+(def- check-unfilt-fts ((w i64) (bpp i64) (ft i64)) -> bool
+  (cond ((fx> ft 4) t) ((not (check-unfilt-case w bpp ft)) nil) (t (check-unfilt-fts w bpp (fx+ ft 1)))))
+
+;; Loops widths 1..17 for a given bpp.
+(def- check-unfilt-widths ((w i64) (bpp i64)) -> bool
+  (cond ((fx> w 17) t) ((not (check-unfilt-fts w bpp 0)) nil) (t (check-unfilt-widths (fx+ w 1) bpp))))
+
+;; Checks all bpp in (1, 2, 3, 4, 6, 8) across widths 1..17 and filters 0..4 (row 0 and row > 0).
+(def- check-unfilt-all ((bpps (list i64))) -> bool
+  (cond ((null bpps) t) ((not (check-unfilt-widths 1 (car bpps))) nil) (t (check-unfilt-all (cdr bpps)))))
+
+;; Builds a valid minimal PNG with gray8 255x128 (S = 32,768 exact page boundary) or custom raw bytes.
+(def- mk-zero-str ((n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= (strbuf-len sb) n) (strbuf-to-str sb))
+    ((fx<= (fx+ (strbuf-len sb) 4) n) (mk-zero-str n (strbuf-push-u32! sb 0)))
+    (t (mk-zero-str n (strbuf-push-byte! sb 0)))))
+
+;; Tests W2 Section 4.2 & 7.2 regressions: png-expected-bytes, PngSpec/page/slice validation, self-checks,
+;; short tRNS and out-of-range gray8 tRNS key preservation.
+(def- test-w2-validation () -> bool
+  (let* ((e0 (u8-vec-make 0 0))
+         ;; png-expected-bytes regressions (Section 4.2)
+         (eb-ok (and (fx= (pf/png-expected-bytes -1 1 0 8 0) -1)
+                     (fx= (pf/png-expected-bytes 0 1 0 8 1) -1)
+                     (fx= (pf/png-expected-bytes 1 1 1 8 0) -1)
+                     (fx= (pf/png-expected-bytes 1 1 2 4 0) -1)
+                     (fx= (pf/png-expected-bytes 1 1 0 8 2) -1)
+                     (fx= (pf/png-expected-bytes 255 128 0 8 0) 32768)
+                     (fx= (pg/png-expected-bytes 255 128 0 8 0) 32768)))
+         ;; Exact 32,768-byte boundary (255x128 gray8, S = 32768) on both string and paged exports
+         (sp32k (pf/make-pngspec 255 128 8 0 0 1 8 'gray e0 0 nil e0 0 0 0))
+         (raw32k (mk-zero-str 32768 (strbuf-new 32768)))
+         (pg32k (u8-vec-make 32768 0))
+         (ok-32k (and (ok-any? (pf/png-decode-pixels-str sp32k raw32k))
+                      (ok-any? (pf/png-decode-pixels sp32k (vec pg32k)))))
+         ;; Wrong page layouts (correct total length, wrong split; empty page vec; right page count+total with 32767/32769 split)
+         (sp-sm (pf/make-pngspec 4 2 8 0 0 1 8 'gray e0 0 nil e0 0 0 0))
+         (sp64k (pf/make-pngspec 511 128 8 0 0 1 8 'gray e0 0 nil e0 0 0 0))
+         (bad-pages (and (err-eq? (pf/png-decode-pixels sp-sm (vec)) "png: invalid inflated page layout")
+                         (err-eq? (pf/png-decode-pixels sp-sm (vec (freeze-u8 (u8-vec-make 5 0)) (freeze-u8 (u8-vec-make 5 0)))) "png: invalid inflated page layout")
+                         (err-eq? (pf/png-decode-pixels sp32k (vec (freeze-u8 (u8-vec-make 16384 0)) (freeze-u8 (u8-vec-make 16384 0)))) "png: invalid inflated page layout")
+                         (err-eq? (pf/png-decode-pixels sp64k (vec (freeze-u8 (u8-vec-make 32767 0)) (freeze-u8 (u8-vec-make 32769 0)))) "png: invalid inflated page layout")
+                         (err-eq? (pf/png-decode-pixels-str sp-sm "") "png: raw scanline length mismatch")
+                         (err-eq? (pf/png-decode-pixels-str sp-sm "123") "png: raw scanline length mismatch")))
+         ;; Invalid specs on both exports with exact error assertions
+         (sp-fmt (pf/make-pngspec 2 2 8 0 0 3 8 'rgb e0 0 nil e0 0 0 0))
+         (sp-ovf (pf/make-pngspec 1000000 1000000 8 6 0 4 8 'rgba e0 0 nil e0 0 0 0))
+         (sp-pal-short (pf/make-pngspec 2 1 8 3 0 4 8 'rgba (u8-vec-make 12 0) 4 t (u8-vec-make 2 255) 0 0 0))
+         (sp-wide (pf/make-pngspec 1048577 1 1 0 0 1 8 'gray e0 0 nil e0 0 0 0))
+         (sp-rgba-trns (pf/make-pngspec 1 1 8 6 0 4 8 'rgba e0 0 t e0 0 0 0))
+         (bad-specs (and (err-eq? (pf/png-decode-pixels-str sp-fmt "000000") "png: inconsistent spec output format")
+                         (err-eq? (pf/png-decode-pixels sp-fmt (vec (u8-vec-make 6 0))) "png: inconsistent spec output format")
+                         (err-eq? (pf/png-decode-pixels-str sp-ovf "") "png: filtered scanline size exceeds limit")
+                         (err-eq? (pf/png-decode-pixels sp-ovf (vec)) "png: filtered scanline size exceeds limit")
+                         (err-eq? (pf/png-decode-pixels-str sp-pal-short "000") "png: invalid spec tRNS alpha length")
+                         (err-eq? (pf/png-decode-pixels sp-pal-short (vec (u8-vec-make 3 0))) "png: invalid spec tRNS alpha length")
+                         (err-eq? (pf/png-decode-pixels-str sp-wide (mk-zero-str 131074 (strbuf-new 131074))) "png: spec dimensions exceed hard ceiling")
+                         (err-eq? (pf/png-decode-pixels sp-wide (vec (u8-vec-make 32768 0))) "png: spec dimensions exceed hard ceiling")
+                         (err-eq? (pf/png-decode-pixels-str sp-rgba-trns "00000") "png: tRNS forbidden for color types with alpha")
+                         (err-eq? (pf/png-decode-pixels sp-rgba-trns (vec (u8-vec-make 5 0))) "png: tRNS forbidden for color types with alpha")))
+         ;; Exported png_unfilter/unfilter-str-row totality and validation regressions (Section 7.1)
+         (unf-bad (and (err-eq? (pu/unfilter-str-row "" 0 "" nil 1 1) "png: invalid scanline span")
+                       (err-eq? (pu/unfilter-str-row "01234" -1 "" nil 1 1) "png: invalid scanline span")
+                       (err-eq? (pu/unfilter-str-row "01234" 0 "" nil 0 1) "png: invalid scanline span")
+                       (err-eq? (pu/unfilter-str-row "01234" 0 "" nil 4 0) "png: invalid scanline span")
+                       (err-eq? (pu/unfilter-str-row "01234" 0 "" nil 4 9) "png: invalid scanline span")
+                       (err-eq? (pu/unfilter-str-row "01234" 0 "" t 4 1) "png: previous scanline too short")
+                       (err-eq? (pu/unfilter-str-row (cat (bytes-byte 1) "abcdeXYZW") 0 "" nil 5 4) "png: scanline width not divisible by bpp")
+                       (err-eq? (pu/unfilter-str-row (cat (bytes-byte 1) "abcde") 0 "" nil 5 4) "png: scanline width not divisible by bpp")
+                       (err-eq? (pu/unfilter-str-row (cat (bytes-byte 5) "abcd") 0 "" nil 4 4) "png: invalid scanline filter type")))
+         ;; zlib-inflate-png-slices & zlib-inflate-png validation regressions (Section 4.2)
+         (z1 (z/zlib-compress "abc"))
+         (zl (len z1))
+         (zlib-bad (and (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 zl)) zl 0) "png: non-positive expected size")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 zl)) zl -3) "png: non-positive expected size")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 zl)) -1 3) "png: IDAT total mismatch")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 zl)) (fx+ zl 1) 3) "png: IDAT total mismatch")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 zl)) (fx- zl 1) 3) "png: IDAT total mismatch")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 2 1)) 1 3) "png: invalid IDAT range")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons -1 1)) 2 3) "png: invalid IDAT range")
+                        (err-eq? (pz/zlib-inflate-png-slices z1 (list (cons 0 (fx+ zl 1))) (fx+ zl 1) 3) "png: invalid IDAT range")
+                        (err-eq? (pz/zlib-inflate-png "" 0 0 0) "png: non-positive expected size")
+                        (err-eq? (pz/zlib-inflate-png "" 0 0 1) "png: empty IDAT stream")
+                        (err-eq? (pz/zlib-inflate-png "" -1152921504606846976 0 1) "png: invalid IDAT range")))
+         ;; Reduced-ceiling self-checks (packed-span limit + routing cutoffs + overlapping chunked matches + strip routing)
+         (selftests (and (match (pz/png-zlib-check-selftest) ((res/Ok n) (fx= n 10)) ((res/Err _) nil))
+                         (match (pf/png-filter-check-selftest) ((res/Ok n) (fx= n 3)) ((res/Err _) nil))
+                         (err-eq? (penc/png-encode-raw 4 1 1 8 'gray (u8-vec-make 3 0) (vec) 0 1 'none)
+                                  "png: pixel buffer shorter than image dimensions")
+                         (err-eq? (penc/png-encode-raw 4 2 1 8 'gray (u8-vec-make 0 0) (vec) 1152921504606846975 1 'none)
+                                  "png: pixel buffer shorter than image dimensions")
+                         (test-enc-filter-oracle)))
+         ;; Whole-file preserved behaviors: short palette tRNS padded with 255; out-of-range gray8 tRNS key 300 matches nothing
+         (pal-short-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 1 8 3 0))
+                             (mk-chunk "PLTE" (bytes-of (list 10 20 30 40 50 60 70 80 90) (strbuf-new 9)))
+                             (mk-chunk "tRNS" (bytes-of (list 12) (strbuf-new 1)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 2) (strbuf-new 3))))
+                             (mk-chunk "IEND" "")))
+         (d-ps (ok-dec (png/png-decode pal-short-png) "pal-short"))
+         (im-ps (png/pngdecoded-image d-ps))
+         (gray-key300 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 1 8 0 0))
+                           (mk-chunk "tRNS" (bytes-of (list 1 44) (strbuf-new 2)))
+                           (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 44 0) (strbuf-new 3))))
+                           (mk-chunk "IEND" "")))
+         (d-g300 (ok-dec (png/png-decode gray-key300) "gray-key300"))
+         (im-g300 (png/pngdecoded-image d-g300))
+         (preserved (and (fx= (img/image-sample-at im-ps 0 0 3) 12)
+                         (fx= (img/image-sample-at im-ps 1 0 3) 255)
+                         (fx= (img/image-sample-at im-g300 0 0 0) 44)
+                         (fx= (img/image-sample-at im-g300 0 0 1) 255))))
+    (and eb-ok ok-32k bad-pages bad-specs unf-bad zlib-bad selftests preserved)))
+
+;; Tests W2 kernel edge cases: widths 1..17 x bpp 1,2,3,4,6,8 x filters 0..4, sub-byte gray/palette tables & tails,
+;; palette OOB rejection on filter-0, filtered, scalar-tail, and sub-byte rows.
+(def- test-w2-kernels () -> bool
+  (let* ((unfilt-ok (check-unfilt-all (list 1 2 3 4 6 8)))
+         ;; Palette 8-bit OOB index rejected in both 4-pixel bulk AND scalar tail (pixel index 4 of 5)
+         (pal-oob0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
+                        (mk-chunk "PLTE" (bytes-of (list 1 2 3 4 5 6) (strbuf-new 6)))
+                        (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 1 0 2 0) (strbuf-new 6))))
+                        (mk-chunk "IEND" "")))
+         (pal-oob0-tail (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
+                             (mk-chunk "PLTE" (bytes-of (list 1 2 3 4 5 6) (strbuf-new 6)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 1 0 1 2) (strbuf-new 6))))
+                             (mk-chunk "IEND" "")))
+         (pal-oob1-tail (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
+                             (mk-chunk "PLTE" (bytes-of (list 1 2 3 4 5 6) (strbuf-new 6)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 1 0 1 0 0 1) (strbuf-new 6))))
+                             (mk-chunk "IEND" "")))
+         (pal4-oob (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 1 4 3 0))
+                        (mk-chunk "PLTE" (bytes-of (list 1 2 3 4 5 6) (strbuf-new 6)))
+                        (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 1 32) (strbuf-new 3))))
+                        (mk-chunk "IEND" "")))
+         (oob-ok (and (err-eq? (png/png-decode pal-oob0) "png: palette index out of range")
+                      (err-eq? (png/png-decode pal-oob0-tail) "png: palette index out of range")
+                      (err-eq? (png/png-decode pal-oob1-tail) "png: palette index out of range")
+                      (err-eq? (png/png-decode pal4-oob) "png: palette index out of range")))
+         ;; Sub-byte 1-bit gray width 13 (non-multiple of 8) with filter 0 + Adam7
+         (g1-raw (bytes-of (list 0 170 240 0 85 128) (strbuf-new 6)))
+         (g1-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 13 2 1 0 0))
+                      (mk-chunk "IDAT" (z/zlib-compress g1-raw))
+                      (mk-chunk "IEND" "")))
+         (im-g1 (png/pngdecoded-image (ok-dec (png/png-decode g1-png) "g1-13")))
+         (g1-ok (and (fx= (img/image-sample-at im-g1 0 0 0) 255)
+                     (fx= (img/image-sample-at im-g1 1 0 0) 0)
+                     (fx= (img/image-sample-at im-g1 8 0 0) 255)
+                     (fx= (img/image-sample-at im-g1 11 0 0) 255)
+                     (fx= (img/image-sample-at im-g1 12 0 0) 0)
+                     (fx= (img/image-sample-at im-g1 8 1 0) 255)
+                     (fx= (img/image-sample-at im-g1 9 1 0) 0)))
+         ;; Sub-byte 2-bit gray width 7 (rem=3) and 4-bit gray width 5 (odd)
+         (g2-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 7 1 2 0 0))
+                      (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 27 228) (strbuf-new 3))))
+                      (mk-chunk "IEND" "")))
+         (im-g2 (png/pngdecoded-image (ok-dec (png/png-decode g2-png) "g2-7")))
+         (g4-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 4 0 0))
+                      (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 18 52 80) (strbuf-new 4))))
+                      (mk-chunk "IEND" "")))
+         (im-g4 (png/pngdecoded-image (ok-dec (png/png-decode g4-png) "g4-5")))
+         (sub-ok (and (fx= (img/image-sample-at im-g2 0 0 0) 0)
+                      (fx= (img/image-sample-at im-g2 1 0 0) 85)
+                      (fx= (img/image-sample-at im-g2 2 0 0) 170)
+                      (fx= (img/image-sample-at im-g2 3 0 0) 255)
+                      (fx= (img/image-sample-at im-g2 4 0 0) 255)
+                      (fx= (img/image-sample-at im-g2 5 0 0) 170)
+                      (fx= (img/image-sample-at im-g2 6 0 0) 85)
+                      (fx= (img/image-sample-at im-g4 0 0 0) 17)
+                      (fx= (img/image-sample-at im-g4 1 0 0) 34)
+                      (fx= (img/image-sample-at im-g4 4 0 0) 85))))
+    (and unfilt-ok oob-ok g1-ok sub-ok)))
+
+;; Independent scalar PNG encoder filter predictor for bit-exact residual oracle.
+(def- ref-enc-byte ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> i64
+  (let* ((x (u8-vec-ref buf (fx+ (fx* y rb) i)))
+         (a (if (fx>= i bpp) (u8-vec-ref buf (fx+ (fx* y rb) (fx- i bpp))) 0))
+         (b (if (fx> y 0) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) i)) 0))
+         (c (if (and (fx> y 0) (fx>= i bpp)) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) (fx- i bpp))) 0))
+         (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c)))))
+    (fxand (fx- x pred) 255)))
+
+;; Independent scalar sum-of-abs score for filter ft on row y.
+(def- ref-enc-score ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64) (acc i64)) -> i64
+  (if (fx>= i rb)
+    acc
+    (let ((d (ref-enc-byte ft buf rb y i bpp)))
+      (ref-enc-score ft buf rb y (fx+ i 1) bpp (fx+ acc (if (fx< d 128) d (fx- 256 d)))))))
+
+;; Picks adaptive filter type via independent scalar oracle (strict < preserves tie-break order 0..4).
+(def- ref-enc-pick ((buf u8-vec) (rb i64) (y i64) (bpp i64) (ft i64) (best-ft i64) (best-c i64)) -> i64
+  (if (fx>= ft 5)
+    best-ft
+    (let ((c (ref-enc-score ft buf rb y 0 bpp 0)))
+      (if (fx< c best-c)
+        (ref-enc-pick buf rb y bpp (fx+ ft 1) ft c)
+        (ref-enc-pick buf rb y bpp (fx+ ft 1) best-ft best-c)))))
+
+;; Emits reference filtered row bytes (tag + rb residuals) into affine strbuf.
+(def- ref-enc-row ((sb !strbuf) (ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> !strbuf
+  (if (fx>= i rb)
+    sb
+    (ref-enc-row (strbuf-push-byte! sb (ref-enc-byte ft buf rb y i bpp)) ft buf rb y (fx+ i 1) bpp)))
+
+;; Builds complete reference filtered scanlines for all h rows.
+(def- ref-enc-all ((sb !strbuf) (buf u8-vec) (rb i64) (h i64) (bpp i64) (fmode i64) (y i64)) -> str
+  (if (fx>= y h)
+    (strbuf-to-str sb)
+    (let* ((ft (if (fx< fmode 0) (ref-enc-pick buf rb y bpp 0 0 922337203685477580) fmode))
+           ((s1 !strbuf) (strbuf-push-byte! sb ft))
+           ((s2 !strbuf) (ref-enc-row s1 ft buf rb y 0 bpp)))
+      (ref-enc-all s2 buf rb h bpp fmode (fx+ y 1)))))
+
+;; Extracts the IDAT payload from a single-IDAT encoded PNG (offset 8 + 25 IHDR = 33).
+(def- extract-idat-zlib ((raw str)) -> str
+  (let* ((clen (fxor (fxor (fxshl (byte raw 33) 24) (fxshl (byte raw 34) 16))
+                     (fxor (fxshl (byte raw 35) 8) (byte raw 36)))))
+    (sub raw 41 (fx+ 41 clen))))
+
+;; Checks that png-encode-opts emits bit-exact filter tags and residuals vs scalar oracle for one image + mode.
+(def- check-enc-oracle-one ((w i64) (h i64) (ch i64) (cs sym) (buf u8-vec) (fm sym) (fmode i64)) -> bool
+  (match (img/image-make-cs w h ch 8 cs buf)
+    ((res/Err _) nil)
+    ((res/Ok im)
+     (match (png/png-encode-opts im 1 fm)
+       ((res/Err _) nil)
+       ((res/Ok raw)
+        (match (z/zlib-decompress (extract-idat-zlib raw))
+          ((res/Err _) nil)
+          ((res/Ok got)
+           (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 (fx* w ch)))) buf (fx* w ch) h ch fmode 0)))))))))
+
+;; Fills n bytes with deterministic pattern seed + i * step mod 256.
+(def- mk-pat-u8 ((v !u8-vec) (i i64) (n i64) (seed i64) (step i64)) -> u8-vec
+  (if (fx>= i n) v (mk-pat-u8 (u8-vec-set v i (fxand (fx+ seed (fx* i step)) 255)) (fx+ i 1) n seed step)))
+
+;; Verifies bit-exact PNG encoder filter tags & residuals across all 6 modes, rb < 4, rb % 4 != 0, ties, and batch-mid threshold crossings.
+(def- test-enc-filter-oracle () -> bool
+  (let* (;; Row lengths < 4 (w=1,3 gray), not % 4 (w=5,7 gray; w=3 rgb), >= 8 (w=9 gray), plus ties & batch-mid threshold crossing
+         (b1 (mk-pat-u8 (u8-vec-make 3 0) 0 3 17 53))
+         (b3 (mk-pat-u8 (u8-vec-make 9 0) 0 9 7 41))
+         (b5 (mk-pat-u8 (u8-vec-make 15 0) 0 15 11 37))
+         (b7 (mk-pat-u8 (u8-vec-make 21 0) 0 21 29 67))
+         ;; Tie + mid-batch threshold crossing: row 0 = [5,5,5,5,5,5,5,5,5], row 1 = [5,6,7,200,5,5,5,5,5] (Up beats None at byte 0..2, crosses at byte 3 inside batch)
+         (bt0 (u8-vec-make 18 5))
+         (bt1 (u8-vec-set (u8-vec-set (u8-vec-set bt0 10 6) 11 7) 12 200))
+         (brgb (mk-pat-u8 (u8-vec-make 27 0) 0 27 19 83)))
+    (and (check-enc-oracle-one 1 3 1 'gray b1 'adaptive -1)
+         (check-enc-oracle-one 1 3 1 'gray b1 'up 2)
+         (check-enc-oracle-one 3 3 1 'gray b3 'adaptive -1)
+         (check-enc-oracle-one 3 3 1 'gray b3 'none 0)
+         (check-enc-oracle-one 3 3 1 'gray b3 'sub 1)
+         (check-enc-oracle-one 3 3 1 'gray b3 'up 2)
+         (check-enc-oracle-one 3 3 1 'gray b3 'avg 3)
+         (check-enc-oracle-one 3 3 1 'gray b3 'paeth 4)
+         (check-enc-oracle-one 5 3 1 'gray b5 'adaptive -1)
+         (check-enc-oracle-one 5 3 1 'gray b5 'up 2)
+         (check-enc-oracle-one 7 3 1 'gray b7 'adaptive -1)
+         (check-enc-oracle-one 9 2 1 'gray bt1 'adaptive -1)
+         (check-enc-oracle-one 9 2 1 'gray bt1 'up 2)
+         (check-enc-oracle-one 3 3 3 'rgb brgb 'adaptive -1)
+         (check-enc-oracle-one 3 3 3 'rgb brgb 'up 2))))
+
+;; Splits flat pixel buffer buf into chunks of at most crows rows each for chunked-storage testing.
+(def- split-chunks ((buf u8-vec) (rb i64) (h i64) (crows i64) (y i64) (ci i64) (out (vec u8-vec))) -> (vec u8-vec)
+  (if (fx>= y h)
+    out
+    (let* ((rem (fx- h y))
+           (rows (if (fx< rem crows) rem crows))
+           (nb (fx* rows rb))
+           (off (fx* y rb))
+           (filled (copy-u8-span buf off (u8-vec-make nb 0) 0 nb)))
+      (split-chunks buf rb h crows (fx+ y rows) (fx+ ci 1) (vec-set out ci filled)))))
+
+;; Copies nb bytes from src[soff..soff+nb) into affine dst[0..nb).
+(def- copy-u8-span ((src u8-vec) (soff i64) (dst !u8-vec) (i i64) (nb i64)) -> u8-vec
+  (if (fx>= i nb) dst (copy-u8-span src soff (u8-vec-set dst i (u8-vec-ref src (fx+ soff i))) (fx+ i 1) nb)))
+
+;; Checks bit-exact filtered scanline equivalence vs scalar oracle for any (w, h, ch, depth, cs, crows, fm).
+(def- check-enc-oracle-full ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec)
+                             (crows i64) (fm sym) (fmode i64)) -> bool
+  (let* ((bpp (fx* ch (fxshr depth 3)))
+         (rb (fx* w bpp))
+         (empty (vec-make 0 buf))
+         (nch (if (fx> crows 0) (fx+ 1 (fx/ (fx- h 1) crows)) 0))
+         (chunks (if (fx> crows 0) (split-chunks buf rb h crows 0 0 (vec-make nch buf)) empty))
+         (raw-in (if (fx> crows 0) (u8-vec-make 0 0) buf)))
+    (match (penc/png-encode-raw w h ch depth cs raw-in chunks crows 0 fm)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (match (z/zlib-decompress (extract-idat-zlib raw))
+         ((res/Err _) nil)
+         ((res/Ok got)
+          (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 rb))) buf rb h bpp fmode 0))))))))
+
+;; Checks all 6 filter modes for one geometry and storage layout.
+(def- check-all-6-modes ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec) (crows i64)) -> bool
+  (and (check-enc-oracle-full w h ch depth cs buf crows 'adaptive -1)
+       (check-enc-oracle-full w h ch depth cs buf crows 'none 0)
+       (check-enc-oracle-full w h ch depth cs buf crows 'sub 1)
+       (check-enc-oracle-full w h ch depth cs buf crows 'up 2)
+       (check-enc-oracle-full w h ch depth cs buf crows 'avg 3)
+       (check-enc-oracle-full w h ch depth cs buf crows 'paeth 4)))
+
+;; Checks adaptive + fixed filter oracle across a list of widths for one (h, ch, depth, cs, crows).
+(def- check-widths ((ws (list i64)) (h i64) (ch i64) (depth i64) (cs sym) (crows i64)) -> bool
+  (if (null ws)
+    t
+    (let* ((w (car ws))
+           (nb (fx* h (fx* w (fx* ch (fxshr depth 3)))))
+           (buf (mk-pat-u8 (u8-vec-make nb 0) 0 nb (fx+ w 13) 73)))
+      (and (check-all-6-modes w h ch depth cs buf crows)
+           (check-widths (cdr ws) h ch depth cs crows)))))
+
+;; Exhaustive 256-value equivalence check for branchless byte-cost.
+(def- check-byte-cost-256 ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((s (fx- (fxxor b 128) 128))
+           (m (fxshr s 60))
+           (fast (fx- (fxxor s m) m))
+           (ref (if (fx< b 128) b (fx- 256 b))))
+      (and (fx= fast ref) (check-byte-cost-256 (fx+ b 1))))))
+
+;; RFC 2083 reference Paeth predictor for tie-breaking equivalence verification.
+(def- rfc-paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((p (fx- (fx+ a b) c))
+         (pa (let ((d (fx- p a))) (if (fx< d 0) (fx- 0 d) d)))
+         (pb (let ((d (fx- p b))) (if (fx< d 0) (fx- 0 d) d)))
+         (pc (let ((d (fx- p c))) (if (fx< d 0) (fx- 0 d) d))))
+    (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+          ((fx<= pb pc) b)
+          (t c))))
+
+;; Fast t3 Paeth formula matching lib/png_enc.aln.
+(def- fast-paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+         (t3 (fx- (fx* c 3) (fx+ a b))))
+    (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
+
+;; Checks fast-paeth == rfc-paeth over a 17-point grid covering boundaries and all tie surfaces.
+(def- check-paeth-grid ((ai i64) (bi i64) (ci i64)) -> bool
+  (let ((vals #(0 1 2 15 16 63 64 127 128 129 191 192 240 252 253 254 255)))
+    (cond
+      ((fx>= ai 17) t)
+      ((fx>= bi 17) (check-paeth-grid (fx+ ai 1) 0 0))
+      ((fx>= ci 17) (check-paeth-grid ai (fx+ bi 1) 0))
+      (t (let ((a (vec-ref vals ai)) (b (vec-ref vals bi)) (c (vec-ref vals ci)))
+           (and (fx= (fast-paeth a b c) (rfc-paeth a b c))
+                (check-paeth-grid ai bi (fx+ ci 1))))))))
+
+;; Fills v[i..n) with constant byte val.
+(def- mk-const-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> u8-vec
+  (if (fx>= i n) v (mk-const-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+
+;; Fills v[i..n) with alternating 0 and 255 bytes.
+(def- mk-alt-u8 ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (mk-alt-u8 (u8-vec-set v i (if (fx= (fxand i 1) 0) 0 255)) (fx+ i 1) n)))
+
+;; Fills v[i..n) with deterministic LCG pseudorandom bytes (independent consecutive rows).
+(def- mk-lcg-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (mk-lcg-u8 (u8-vec-set v i (fxand (fxshr ns 16) 255)) (fx+ i 1) n ns))))
+
+;; Fills h rows of rb bytes with targeted tie-breaking and early-abandon filter patterns.
+(def- mk-tie-abandon-u8 ((v !u8-vec) (y i64) (h i64) (x i64) (rb i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x rb) (mk-tie-abandon-u8 v (fx+ y 1) h 0 rb))
+    (t (let* ((m (fxand y 3))
+              (b (cond
+                   ((fx= m 0) 0)
+                   ((fx= m 1) (fxand x 7))
+                   ((fx= m 2) (fxand x 7))
+                   (t (if (fx= (fxand x 1) 0) 128 0)))))
+         (mk-tie-abandon-u8 (u8-vec-set v (fx+ (fx* y rb) x) b) y h (fx+ x 1) rb)))))
+
+;; Checks all 5 byte patterns (zero, const, alt 0/255, LCG, tie+early-abandon) across all 6 filter modes.
+(def- check-patterns-6 ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (crows i64) (seed i64)) -> bool
+  (let* ((rb (fx* w (fx* ch (fxshr depth 3))))
+         (nb (fx* h rb)))
+    (and (check-all-6-modes w h ch depth cs (u8-vec-make nb 0) crows)
+         (check-all-6-modes w h ch depth cs (mk-const-u8 (u8-vec-make nb 0) 0 nb 137) crows)
+         (check-all-6-modes w h ch depth cs (mk-alt-u8 (u8-vec-make nb 0) 0 nb) crows)
+         (check-all-6-modes w h ch depth cs (mk-lcg-u8 (u8-vec-make nb 0) 0 nb seed) crows)
+         (check-all-6-modes w h ch depth cs (mk-tie-abandon-u8 (u8-vec-make nb 0) 0 h 0 rb) crows))))
+
+;; Parameterized W9-A matrix check for one (ch, depth, cs) across widths, heights 1/2/16, flat/chunked, and patterns.
+(def- check-format-matrix ((ws (list i64)) (ch i64) (depth i64) (cs sym) (seed i64)) -> bool
+  (let* ((rb16 (fx* 7 (fx* ch (fxshr depth 3))))
+         (b16 (mk-lcg-u8 (u8-vec-make (fx* 16 rb16) 0) 0 (fx* 16 rb16) seed)))
+    (and (check-widths ws 1 ch depth cs 0)
+         (check-widths ws 2 ch depth cs 0)
+         (check-all-6-modes 7 16 ch depth cs b16 0)
+         (check-all-6-modes 7 16 ch depth cs b16 1)
+         (check-all-6-modes 7 16 ch depth cs b16 3)
+         (check-patterns-6 17 4 ch depth cs 0 (fx+ seed 17))
+         (check-patterns-6 17 4 ch depth cs 3 (fx+ seed 31)))))
+
+;; Verifies W9-A exhaustive filter equivalence across all 8 color/depth formats, widths 1..1920, heights 1/2/16,
+;; contiguous & chunked (crows=1,3) layouts, and diverse byte patterns (zero, const, alt, LCG, tie/early-abandon).
+(def- test-w9a-filter-matrix () -> bool
+  (let* ((ws (list 1 2 3 4 5 6 7 15 16 17 63 64))
+         (b1920-g (mk-lcg-u8 (u8-vec-make 3840 0) 0 3840 1901))
+         (b1920-rgb (mk-lcg-u8 (u8-vec-make 11520 0) 0 11520 2303))
+         (b1920-rgba (mk-lcg-u8 (u8-vec-make 15360 0) 0 15360 3107)))
+    (and (check-byte-cost-256 0)
+         (check-paeth-grid 0 0 0)
+         ;; All 8 color/depth combinations (bpp in {1, 2, 3, 4, 6, 8})
+         (check-format-matrix ws 1 8 'gray 101)
+         (check-format-matrix ws 2 8 'gray-alpha 202)
+         (check-format-matrix ws 1 16 'gray 303)
+         (check-format-matrix ws 3 8 'rgb 404)
+         (check-format-matrix ws 4 8 'rgba 505)
+         (check-format-matrix ws 2 16 'gray-alpha 606)
+         (check-format-matrix ws 3 16 'rgb 707)
+         (check-format-matrix ws 4 16 'rgba 808)
+         ;; Explicit targeted chunked geometries: 1x16 16-bit RGBA (crows=1) & 6x16 8-bit RGBA (crows=3)
+         (check-patterns-6 1 16 4 16 'rgba 1 909)
+         (check-patterns-6 6 16 4 8 'rgba 3 1011)
+         ;; Width 1920 on 8-bit gray, RGB, RGBA
+         (check-all-6-modes 1920 2 1 8 'gray b1920-g 0)
+         (check-all-6-modes 1920 2 3 8 'rgb b1920-rgb 0)
+         (check-all-6-modes 1920 2 4 8 'rgba b1920-rgba 0))))
+
+;; Verifies unfilter-str-to-u8! and unfilter-u8-to-u8! bit-exact parity vs unfilter-str-row for one (bpp, ft, w, has-prev).
+(def- check-unfilter-u8-one ((bpp i64) (ft i64) (w i64) (has-prev bool)) -> bool
+  (let* ((rb (fx* w bpp))
+         (prev-u8 (mk-pat-u8 (u8-vec-make rb 0) 0 rb (fx+ 13 (fx* bpp 7)) 37))
+         (prev-s (bytes-from-tvec prev-u8 0 rb))
+         (raw-u8 (mk-pat-u8 (u8-vec-make (fx+ rb 1) 0) 0 (fx+ rb 1) (fx+ 29 (fx* ft 11)) 53))
+         (raw-u8-f (u8-vec-set raw-u8 0 ft))
+         (raw-s (bytes-from-tvec raw-u8-f 0 (fx+ rb 1)))
+         (ref (pu/unfilter-str-row raw-s 0 prev-s has-prev rb bpp))
+         ((d0 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx* rb 2) 0) 0 prev-s))
+         (chk-s (pu/unfilter-check-str-u8 raw-s 0 (fx* rb 2) rb 0 has-prev rb bpp))
+         (out-s (pu/unfilter-str-to-u8! raw-s 0 d0 rb 0 has-prev rb bpp))
+         ((d1 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx* rb 2) 0) 0 prev-s))
+         (chk-u (pu/unfilter-check-u8-u8 raw-u8-f 0 (fx* rb 2) rb 0 has-prev rb bpp))
+         (out-u (pu/unfilter-u8-to-u8! raw-u8-f 0 d1 rb 0 has-prev rb bpp)))
+    (match ref
+      ((res/Err _) nil)
+      ((res/Ok want)
+       (and (match chk-s ((res/Ok _) t) ((res/Err _) nil))
+            (match chk-u ((res/Ok _) t) ((res/Err _) nil))
+            (equal (bytes-from-tvec out-s rb rb) want)
+            (equal (bytes-from-tvec out-u rb rb) want))))))
+
+;; Loops over widths 1..17 and 1920 for one (bpp, ft).
+(def- check-unfilter-u8-widths ((bpp i64) (ft i64) (w i64)) -> bool
+  (cond
+    ((fx> w 17)
+     (and (check-unfilter-u8-one bpp ft 1920 nil) (check-unfilter-u8-one bpp ft 1920 t)))
+    (t
+     (and (check-unfilter-u8-one bpp ft w nil)
+          (check-unfilter-u8-one bpp ft w t)
+          (check-unfilter-u8-widths bpp ft (fx+ w 1))))))
+
+;; Loops over filter types 0..4 for one bpp.
+(def- check-unfilter-u8-fts ((bpp i64) (ft i64)) -> bool
+  (if (fx> ft 4) t (and (check-unfilter-u8-widths bpp ft 1) (check-unfilter-u8-fts bpp (fx+ ft 1)))))
+
+;; Verifies W4B-C unfilter-str-to-u8! and unfilter-u8-to-u8! across all bpp in (1,2,3,4,6,8), overlap, and OOB rejections.
+(def- test-w4b-unfilter-u8 () -> bool
+  (let* ((raw-s (cat (bytes-byte 2) "ABCDEFGH"))
+         (ov (pu/unfilter-check-str-u8 raw-s 0 16 4 0 t 8 4))
+         (oob (pu/unfilter-check-str-u8 raw-s 0 10 4 0 nil 8 4))
+         (bad-ft (pu/unfilter-check-str-u8 (cat (bytes-byte 5) "ABCDEFGH") 0 16 0 0 nil 8 4)))
+    (and (check-unfilter-u8-fts 1 0)
+         (check-unfilter-u8-fts 2 0)
+         (check-unfilter-u8-fts 3 0)
+         (check-unfilter-u8-fts 4 0)
+         (check-unfilter-u8-fts 6 0)
+         (check-unfilter-u8-fts 8 0)
+         (match ov ((res/Err m) (equal m "png: overlapping scanline spans")) ((res/Ok _) nil))
+         (match oob ((res/Err m) (equal m "png: invalid destination scanline span")) ((res/Ok _) nil))
+         (match bad-ft ((res/Err m) (equal m "png: invalid scanline filter type")) ((res/Ok _) nil)))))
+
+;; Runs all png pure tests.
+(def main () -> str
+  (cond
+    ((not (test-encode-roundtrips)) "FAIL: test-encode-roundtrips")
+    ((not (test-subbyte-trns-meta)) "FAIL: test-subbyte-trns-meta")
+    ((not (test-adam7)) "FAIL: test-adam7")
+    ((not (test-security-rejections)) "FAIL: test-security-rejections")
+    ((not (test-review-regressions)) "FAIL: test-review-regressions")
+    ((not (test-w2-validation)) "FAIL: test-w2-validation")
+    ((not (test-w2-kernels)) "FAIL: test-w2-kernels")
+    ((not (test-enc-filter-oracle)) "FAIL: test-enc-filter-oracle")
+    ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")
+    ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
+    (t "ALL_TESTS_PASSED")))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: a field typed by a closed singleton union is a declared union for exhaustive `case`, and its
+;; runtime guard is the union guard.
+(type Method (or 'get 'post))
+(type Req (record (:method Method) (:path str)))
+(def route ((r Req)) -> i64 (case (get r ':method) ((get) 1) ((post) 2)))
+(def forge (x) x)
+(def main () !try (list (route (map ':method 'get ':path "/")) (route (map ':method 'post ':path "/"))
+  (eq (vec-ref (xa-try (lambda () (route (forge (map ':method 'put ':path "/"))))) 0) 'err)))

@@ -1,0 +1,1204 @@
+;;; Pure-integer entropy math, length-limited canonical Huffman, Meta-Huffman clustering, and VP8L bit emission.
+
+(module webp_encode_huff
+  (export BitW bitw-new bitw-ok? bitw-written bitw-bb bitw-nb bitw-put bitw-to-strbuf bitw-finish
+          GroupCodes make-groupcodes groupcodes-g groupcodes-r groupcodes-b groupcodes-a groupcodes-d
+          MetaRes make-metares metares-k metares-chs metares-meta metares-rem
+          high-bit log2-mant-lut log2-q8 hcost-q8 hcost-q8-sparse hcost-q8-sparse-clear! clear-touched!
+          prefix-encode prefix-sym
+          build-code-lengths build-canonical-codes write-huff-tree
+          build-and-write-group emit-tokens-single-sb emit-tokens-meta-sb emit-tokens-meta-hb-sb emit-subimage-bw
+          hist-tokens-single! build-meta-huff build-meta-huff-opts)
+
+  ;; Append-only header/sub-image bit writer tracking byte count against payload_cap (written < 0 on cap overflow).
+  (struct BitW (acc (list str)) (written i64) (cap i64) (bb i64) (nb i64))
+
+  ;; Five canonical LSB-first reversed code tables (entry = (rev_code << 4) | len) for one VP8L prefix group.
+  (struct GroupCodes (g i32-vec) (r i32-vec) (b i32-vec) (a i32-vec) (d i32-vec))
+
+  ;; Result of tile-row streaming Meta-Huffman clustering (k = -1 on work-budget exhaustion).
+  (struct MetaRes (k i64) (chs (vec i32-vec)) (meta i32-vec) (rem i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure-integer math & Q8 entropy helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Highest set bit of positive x >= 256 in O(1) bounded steps.
+  (def- high-bit-hi ((n i64)) -> i64
+    (let* ((a (if (fx>= n 4294967296) 32 0)) (x0 (fxshr n a))
+           (b (if (fx>= x0 65536) 16 0)) (x1 (fxshr x0 b))
+           (c (if (fx>= x1 256) 8 0)) (x2 (fxshr x1 c))
+           (d (if (fx>= x2 16) 4 0)) (x3 (fxshr x2 d))
+           (e (if (fx>= x3 4) 2 0)) (x4 (fxshr x3 e)))
+      (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (if (fx>= x4 2) 1 0))))))))
+
+  ;; Index of the highest set bit of a positive 61-bit fixnum (high-bit(1) = 0), with 1-byte fast path.
+  (def high-bit ((n i64)) -> i64
+    (cond
+      ((fx< n 2) 0)
+      ((fx< n 256)
+       (let* ((d (if (fx>= n 16) 4 0)) (x3 (fxshr n d))
+              (e (if (fx>= x3 4) 2 0)) (x4 (fxshr x3 e)))
+         (fx+ d (fx+ e (if (fx>= x4 2) 1 0)))))
+      (t (high-bit-hi n))))
+
+  ;; Deterministic 256-byte table floor(256 * log2(1 + m / 256)) for m in 0..255.
+  (def log2-mant-lut () -> str
+    (cat (bytes-u32 67240192) (bytes-u32 151521029) (bytes-u32 252578827) (bytes-u32 353571344)
+         (bytes-u32 437851926) (bytes-u32 522067227) (bytes-u32 623059489) (bytes-u32 707274534)
+         (bytes-u32 791555115) (bytes-u32 875770160) (bytes-u32 959985205) (bytes-u32 1044200250)
+         (bytes-u32 1128349759) (bytes-u32 1195787588) (bytes-u32 1280002633) (bytes-u32 1364217421)
+         (bytes-u32 1431589714) (bytes-u32 1515804759) (bytes-u32 1583176795) (bytes-u32 1667391840)
+         (bytes-u32 1734763876) (bytes-u32 1818913128) (bytes-u32 1886350957) (bytes-u32 1953722993)
+         (bytes-u32 2021095029) (bytes-u32 2088467065) (bytes-u32 2155839101) (bytes-u32 2240054145)
+         (bytes-u32 2307426182) (bytes-u32 2358021002) (bytes-u32 2425327245) (bytes-u32 2492699281)
+         (bytes-u32 2560071317) (bytes-u32 2627443353) (bytes-u32 2694815389) (bytes-u32 2745344673)
+         (bytes-u32 2812716452) (bytes-u32 2880088488) (bytes-u32 2930617772) (bytes-u32 2997989551)
+         (bytes-u32 3048584371) (bytes-u32 3115890614) (bytes-u32 3166485434) (bytes-u32 3233791677)
+         (bytes-u32 3284320961) (bytes-u32 3351692740) (bytes-u32 3402221768) (bytes-u32 3452816587)
+         (bytes-u32 3520122830) (bytes-u32 3570651857) (bytes-u32 3621181141) (bytes-u32 3671775704)
+         (bytes-u32 3739081947) (bytes-u32 3789610974) (bytes-u32 3840140001) (bytes-u32 3890669029)
+         (bytes-u32 3941198056) (bytes-u32 3991727083) (bytes-u32 4042256366) (bytes-u32 4092785393)
+         (bytes-u32 4143314420) (bytes-u32 4193843191) (bytes-u32 4244372218) (bytes-u32 4294901245)))
+
+  ;; Pure-integer Q8 log2 approximation: 0 for x <= 1, else (k << 8) + LUT[mantissa]; overflow-free for all 61-bit x.
+  (def log2-q8 ((lut str) (x i64)) -> i64
+    (cond
+      ((fx<= x 1) 0)
+      ((fx< x 256)
+       (let* ((d (if (fx>= x 16) 4 0)) (x3 (fxshr x d))
+              (e (if (fx>= x3 4) 2 0)) (x4 (fxshr x3 e))
+              (k (fx+ d (fx+ e (if (fx>= x4 2) 1 0)))))
+         (fx+ (fxshl k 8) (byte lut (fx- (fxshr (fxshl x 8) k) 256)))))
+      (t
+       (let* ((k (high-bit-hi x))
+              (m (fx- (if (fx<= k 51) (fxshr (fxshl x 8) k) (fxshr x (fx- k 8))) 256)))
+         (fx+ (fxshl k 8) (byte lut m))))))
+
+  ;; Dense Q8 Shannon entropy cost sum_{c > 0} c * (log2_q8(total) - log2_q8(c)) over hist[off..off+n).
+  (def hcost-q8 ((lut str) (hist i32-vec) (off i64) (n i64) (total i64)) -> i64
+    (if (fx<= total 0)
+      0
+      (hcost-q8-go lut hist off (fx+ off n) (log2-q8 lut total) 0)))
+
+  ;; Tail-recursive dense hcost-q8 loop.
+  (def- hcost-q8-go ((lut str) (hist i32-vec) (i i64) (end i64) (ltot i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (i32-vec-ref hist i)))
+        (if (fx<= c 0)
+          (hcost-q8-go lut hist (fx+ i 1) end ltot acc)
+          (hcost-q8-go lut hist (fx+ i 1) end ltot (fx+ acc (fx* c (fx- ltot (log2-q8 lut c)))))))))
+
+  ;; Sparse Q8 entropy cost iterating only over touched[0..nt) for O(tile_pixels) scoring.
+  (def hcost-q8-sparse ((lut str) (hist i32-vec) (touched i32-vec) (nt i64) (total i64)) -> i64
+    (if (or (fx<= total 0) (fx<= nt 0))
+      0
+      (hcost-q8-sparse-go lut hist touched 0 nt (log2-q8 lut total) 0)))
+
+  ;; Tail-recursive sparse hcost-q8 loop.
+  (def- hcost-q8-sparse-go ((lut str) (hist i32-vec) (touched i32-vec) (j i64) (nt i64) (ltot i64) (acc i64)) -> i64
+    (if (fx>= j nt)
+      acc
+      (let ((c (i32-vec-ref hist (i32-vec-ref touched j))))
+        (hcost-q8-sparse-go lut hist touched (fx+ j 1) nt ltot (fx+ acc (fx* c (fx- ltot (log2-q8 lut c))))))))
+
+  ;; Zeros only the touched bins in hist[touched[j..nt)) in O(nt) time.
+  (def clear-touched! ((hist !i32-vec) (touched i32-vec) (nt i64) (j i64)) -> !i32-vec
+    (if (fx>= j nt)
+      hist
+      (clear-touched! (i32-vec-set hist (i32-vec-ref touched j) 0) touched nt (fx+ j 1))))
+
+  ;; Single-pass sparse hcost_q8 + clear: sums cost over touched[j..nt), zeros those bins, stores cost & nt at cost-slot.
+  (def- hcost-clear-go! ((lut str) (hist !i32-vec) (touched i32-vec) (j i64) (nt i64)
+                         (ltot i64) (acc i64) (cost-slot i64)) -> !i32-vec
+    (if (fx>= j nt)
+      (i32-vec-set (i32-vec-set hist cost-slot acc) (fx+ cost-slot 1) nt)
+      (let* ((idx (i32-vec-ref touched j))
+             (c (i32-vec-ref hist idx)))
+        (hcost-clear-go! lut (i32-vec-set hist idx 0) touched (fx+ j 1) nt ltot
+                         (fx+ acc (fx* c (fx- ltot (log2-q8 lut c)))) cost-slot))))
+
+  ;; Computes sparse Q8 entropy cost, clears touched bins back to 0, and writes (cost, nt) into hist[cost-slot..+1].
+  (def hcost-q8-sparse-clear! ((lut str) (hist !i32-vec) (touched i32-vec) (nt i64) (total i64)
+                               (cost-slot i64)) -> !i32-vec
+    (if (or (fx<= total 0) (fx<= nt 0))
+      (i32-vec-set (i32-vec-set hist cost-slot 0) (fx+ cost-slot 1) 0)
+      (hcost-clear-go! lut hist touched 0 nt (log2-q8 lut total) 0 cost-slot)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; BitWriter (headers & sub-images) and !strbuf transfer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates an empty header bit writer bounded by payload byte cap.
+  (def bitw-new ((cap i64)) -> BitW
+    (make-bitw nil 0 cap 0 0))
+
+  ;; True iff the bit writer has not exceeded its byte cap.
+  (def bitw-ok? ((bw BitW)) -> bool
+    (fx>= (bitw-written bw) 0))
+
+  ;; Appends k (0..24) LSB-first bits to bw, flushing 32-bit words while enforcing cap.
+  (def bitw-put ((bw BitW) (val i64) (k i64)) -> BitW
+    (let ((wr (bitw-written bw)))
+      (cond
+        ((or (fx< wr 0) (fx<= k 0)) bw)
+        (t
+         (let* ((b (fxor (bitw-bb bw) (fxshl val (bitw-nb bw))))
+                (c (fx+ (bitw-nb bw) k))
+                (cap (bitw-cap bw)))
+           (if (fx>= c 32)
+             (if (fx> (fx+ wr 4) cap)
+               (make-bitw nil -1 cap 0 0)
+               (make-bitw (cons (bytes-u32 (fxand b 4294967295)) (bitw-acc bw))
+                          (fx+ wr 4) cap (fxshr b 32) (fx- c 32)))
+             (make-bitw (bitw-acc bw) wr cap b c)))))))
+
+  ;; Copies reversed string chunks into an affine !strbuf.
+  (def- push-chunks! ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-chunks! (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Materializes accumulated BitW header chunks into an append-only !strbuf for main token streaming.
+  (def bitw-to-strbuf ((bw BitW) (init-sz i64)) -> !strbuf
+    (push-chunks! (reverse (bitw-acc bw)) (strbuf-new init-sz)))
+
+  ;; Flushes remaining partial bits of bw into a string, returning "" if cap is exceeded.
+  (def bitw-finish ((bw BitW)) -> str
+    (let ((wr (bitw-written bw)))
+      (if (fx< wr 0)
+        ""
+        (let* ((nb (bitw-nb bw))
+               (tail (fxshr (fx+ nb 7) 3)))
+          (if (fx> (fx+ wr tail) (bitw-cap bw))
+            ""
+            (finish-bits-sb (bitw-to-strbuf bw (fx+ wr tail)) wr (bitw-cap bw) (bitw-bb bw) nb))))))
+
+  ;; Flushes remaining partial bits into !strbuf while enforcing cap, returning "" on overflow.
+  (def- finish-bits-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)) -> str
+    (cond
+      ((fx<= nb 0) (strbuf-to-str out))
+      ((fx>= wr cap) "")
+      (t (finish-bits-sb (strbuf-push-byte! out (fxand bb 255)) (fx+ wr 1) cap (fxshr bb 8) (fx- nb 8)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Length/distance prefix code encoding (RFC 9649 Section 4.2.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encodes value v >= 1 into (sym << 24) | (extra_bits << 19) | extra_val.
+  (def prefix-encode ((v i64)) -> i64
+    (if (fx<= v 4)
+      (fxshl (fx- v 1) 24)
+      (let* ((v0 (fx- v 1))
+             (lg (high-bit v0))
+             (eb (fx- lg 1))
+             (sym0 (fxor (fxshl lg 1) (fxand (fxshr v0 eb) 1)))
+             (ev (fxand v0 (fx- (fxshl 1 eb) 1))))
+        (fxor (fxshl sym0 24) (fxor (fxshl eb 19) ev)))))
+
+  ;; Returns only the prefix symbol index (0..23 for length, 0..39 for distance) for v >= 1.
+  (def prefix-sym ((v i64)) -> i64
+    (if (fx<= v 4)
+      (fx- v 1)
+      (let* ((v0 (fx- v 1))
+             (lg (high-bit v0)))
+        (fxor (fxshl lg 1) (fxand (fxshr v0 (fx- lg 1)) 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Length-limited canonical Huffman construction (max_bits = 15 or 7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sifts element i down in a max-heap over a[0..n) for deterministic O(n log n) ascending sort.
+  (def- sift-down! ((a !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l n)
+        a
+        (let* ((r (fx+ l 1))
+               (vi (i64-vec-ref a i))
+               (vl (i64-vec-ref a l))
+               (big (if (fx> vl vi) l i))
+               (vbig (if (fx> vl vi) vl vi))
+               (best (if (and (fx< r n) (fx> (i64-vec-ref a r) vbig)) r big)))
+          (if (fx= best i)
+            a
+            (let* ((vb (i64-vec-ref a best))
+                   ((a1 !i64-vec) (i64-vec-set a i vb))
+                   ((a2 !i64-vec) (i64-vec-set a1 best vi)))
+              (sift-down! a2 best n)))))))
+
+  ;; Builds a max-heap bottom-up over a[0..n).
+  (def- heapify! ((a !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0) a (heapify! (sift-down! a i n) (fx- i 1) n)))
+
+  ;; Extracts max elements from heap a[0..end) to sort ascending in place.
+  (def- heap-extract! ((a !i64-vec) (end i64)) -> !i64-vec
+    (if (fx<= end 0)
+      a
+      (let* ((v0 (i64-vec-ref a 0))
+             (ve (i64-vec-ref a end))
+             ((a1 !i64-vec) (i64-vec-set a 0 ve))
+             ((a2 !i64-vec) (i64-vec-set a1 end v0)))
+        (heap-extract! (sift-down! a2 0 end) (fx- end 1)))))
+
+  ;; Counts nonzero entries in freqs[off..off+n).
+  (def- count-nz ((freqs i32-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (count-nz freqs (fx+ i 1) end (if (fx> (i32-vec-ref freqs i) 0) (fx+ acc 1) acc))))
+
+  ;; Collects nonzero (freq << 16) | sym entries into out[0..m) for deterministic sorting.
+  (def- collect-nz! ((freqs i32-vec) (off i64) (i i64) (n i64) (k i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (let ((c (i32-vec-ref freqs (fx+ off i))))
+        (if (fx> c 0)
+          (collect-nz! freqs off (fx+ i 1) n (fx+ k 1) (i64-vec-set out k (fxor (fxshl c 16) i)))
+          (collect-nz! freqs off (fx+ i 1) n k out)))))
+
+  ;; Builds a Huffman tree from m >= 2 ascending sorted leaves using the linear two-queue algorithm.
+  ;; Packs (left << 16) | right into children[0..m-1) and stores internal weights in iw[0..m-1).
+  (def- build-huff-queues! ((leaves i64-vec) (m i64) (li i64) (ih i64) (it i64)
+                            (iw !i64-vec) (ch !i32-vec)) -> i32-vec
+    (if (fx>= it (fx- m 1))
+      ch
+      (let* ((use-l1 (or (fx>= ih it) (and (fx< li m) (fx<= (fxshr (i64-vec-ref leaves li) 16) (i64-vec-ref iw ih)))))
+             (n1 (if use-l1 li (fx+ m ih)))
+             (w1 (if use-l1 (fxshr (i64-vec-ref leaves li) 16) (i64-vec-ref iw ih)))
+             (li1 (if use-l1 (fx+ li 1) li))
+             (ih1 (if use-l1 ih (fx+ ih 1)))
+             (use-l2 (or (fx>= ih1 it) (and (fx< li1 m) (fx<= (fxshr (i64-vec-ref leaves li1) 16) (i64-vec-ref iw ih1)))))
+             (n2 (if use-l2 li1 (fx+ m ih1)))
+             (w2 (if use-l2 (fxshr (i64-vec-ref leaves li1) 16) (i64-vec-ref iw ih1)))
+             (li2 (if use-l2 (fx+ li1 1) li1))
+             (ih2 (if use-l2 ih1 (fx+ ih1 1))))
+        (build-huff-queues! leaves m li2 ih2 (fx+ it 1)
+                            (i64-vec-set iw it (fx+ w1 w2))
+                            (i32-vec-set ch it (fxor (fxshl n1 16) n2))))))
+
+  ;; Propagates node depths top-down from root (2m - 2) down to internal node m.
+  (def- prop-depths! ((ch i32-vec) (m i64) (k i64) (dep !i32-vec)) -> !i32-vec
+    (if (fx< k 0)
+      dep
+      (let* ((d1 (fx+ (i32-vec-ref dep (fx+ m k)) 1))
+             (pair0 (i32-vec-ref ch k))
+             ((d2 !i32-vec) (i32-vec-set dep (fxshr pair0 16) d1)))
+        (prop-depths! ch m (fx- k 1) (i32-vec-set d2 (fxand pair0 65535) d1)))))
+
+  ;; Clamps leaf depths[0..m) to max-bits and returns Kraft sum K = sum(1 << (max-bits - d)).
+  (def- clamp-depths! ((dep !i32-vec) (i i64) (m i64) (max-bits i64) (ksum i64)) -> (pair i32-vec i64)
+    (if (fx>= i m)
+      (cons dep ksum)
+      (let* ((d0 (i32-vec-ref dep i))
+             (d (if (fx> d0 max-bits) max-bits d0)))
+        (clamp-depths! (if (fx= d d0) dep (i32-vec-set dep i d)) (fx+ i 1) m max-bits
+                       (fx+ ksum (fxshl 1 (fx- max-bits d)))))))
+
+  ;; Fixes oversubscription (ksum > target) by deepening lowest-frequency leaves < max-bits, with explicit termination fuel.
+  (def- fix-over! ((dep !i32-vec) (i i64) (m i64) (max-bits i64) (ksum i64) (target i64) (fuel i64)) -> (pair i32-vec i64)
+    (cond
+      ((or (fx<= ksum target) (fx<= fuel 0)) (cons dep ksum))
+      ((fx>= i m) (fix-over! dep 0 m max-bits ksum target (fx- fuel 1)))
+      (t (let ((d (i32-vec-ref dep i)))
+           (if (fx< d max-bits)
+             (let ((d1 (fx+ d 1)))
+               (fix-over! (i32-vec-set dep i d1) (fx+ i 1) m max-bits
+                          (fx- ksum (fxshl 1 (fx- max-bits d1))) target (fx- fuel 1)))
+             (fix-over! dep (fx+ i 1) m max-bits ksum target (fx- fuel 1)))))))
+
+  ;; Fixes undersubscription (ksum < target) by shortening highest-frequency leaves >= 2 that fit in target - ksum.
+  ;; Invariant: after fix-over!, ksum <= target and every leaf has d <= max_bits, so the deepest leaf has minimal
+  ;; power-of-2 gain = 2^(max_bits - d) which divides (target - ksum); each decrement strictly increases ksum and
+  ;; terminates within <= m * (max_bits + 1) steps (enforced by explicit fuel).
+  (def- fix-under! ((dep !i32-vec) (i i64) (m i64) (max-bits i64) (ksum i64) (target i64) (fuel i64)) -> i32-vec
+    (cond
+      ((or (fx>= ksum target) (fx<= fuel 0)) dep)
+      ((fx< i 0) (fix-under! dep (fx- m 1) m max-bits ksum target (fx- fuel 1)))
+      (t (let ((d (i32-vec-ref dep i)))
+           (if (fx>= d 2)
+             (let ((gain (fxshl 1 (fx- max-bits d))))
+               (if (fx<= gain (fx- target ksum))
+                 (fix-under! (i32-vec-set dep i (fx- d 1)) i m max-bits (fx+ ksum gain) target (fx- fuel 1))
+                 (fix-under! dep (fx- i 1) m max-bits ksum target (fx- fuel 1))))
+             (fix-under! dep (fx- i 1) m max-bits ksum target (fx- fuel 1)))))))
+
+  ;; Copies leaf depths into the full n-symbol u8-vec code-length array.
+  (def- scatter-lens! ((leaves i64-vec) (dep i32-vec) (i i64) (m i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i m)
+      out
+      (scatter-lens! leaves dep (fx+ i 1) m
+                     (u8-vec-set out (fxand (i64-vec-ref leaves i) 65535) (i32-vec-ref dep i)))))
+
+  ;; Finds the first nonzero index in freqs[off..off+n).
+  (def- find-sole-nz ((freqs i32-vec) (off i64) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx> (i32-vec-ref freqs (fx+ off i)) 0)) i (find-sole-nz freqs off (fx+ i 1) n)))
+
+  ;; Computes length-limited Kraft-complete code lengths (<= max-bits in 1..15) for freqs[off..off+n).
+  ;; Fails closed to all-zero lengths when max-bits is out of range or m > 2^max-bits (unsatisfiable Kraft bound).
+  (def build-code-lengths ((freqs i32-vec) (off i64) (n i64) (max-bits i64)) -> u8-vec
+    (if (or (fx<= n 0) (fx< max-bits 1) (fx> max-bits 15))
+      (u8-vec-make (if (fx> n 0) n 0) 0)
+      (let ((m (count-nz freqs off (fx+ off n) 0))
+            (target (fxshl 1 max-bits)))
+        (cond
+          ((or (fx= m 0) (fx> m target)) (u8-vec-make n 0))
+          ((fx= m 1) (u8-vec-set (u8-vec-make n 0) (find-sole-nz freqs off 0 n) 1))
+          (t
+           (let* (((raw !i64-vec) (collect-nz! freqs off 0 n 0 (i64-vec-make m 0)))
+                  ((heaped !i64-vec) (heapify! raw (fx- (fxshr m 1) 1) m))
+                  (leaves (heap-extract! heaped (fx- m 1)))
+                  (ch (build-huff-queues! leaves m 0 0 0 (i64-vec-make m 0) (i32-vec-make m 0)))
+                  ((dep0 !i32-vec) (prop-depths! ch m (fx- m 2) (i32-vec-make (fx- (fxshl m 1) 1) 0)))
+                  (clamped (clamp-depths! dep0 0 m max-bits 0))
+                  (ksum0 (cdr clamped))
+                  (dep-final
+                    (if (fx= ksum0 target)
+                      (car clamped)
+                      (let* (((dep-copy !i32-vec) (copy-i32-prefix (car clamped) 0 m (i32-vec-make m 0)))
+                             (fuel (fx* m (fx+ max-bits 2)))
+                             (ov (fix-over! dep-copy 0 m max-bits ksum0 target fuel))
+                             ((dep-copy2 !i32-vec) (copy-i32-prefix (car ov) 0 m (i32-vec-make m 0))))
+                        (fix-under! dep-copy2 (fx- m 1) m max-bits (cdr ov) target fuel)))))
+             (scatter-lens! leaves dep-final 0 m (u8-vec-make n 0))))))))
+
+  ;; Copies m entries from immutable src into fresh affine dst.
+  (def- copy-i32-prefix ((src i32-vec) (i i64) (m i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i m) dst (copy-i32-prefix src (fx+ i 1) m (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Reverses the low k bits of v into LSB-first order.
+  (def- rev-bits ((v i64) (k i64) (acc i64)) -> i64
+    (if (fx= k 0) acc (rev-bits (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+  ;; Counts code lengths into bl[0..16).
+  (def- count-lens! ((lens u8-vec) (i i64) (n i64) (bl !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      bl
+      (let ((l (u8-vec-ref lens i)))
+        (count-lens! lens (fx+ i 1) n (i32-vec-set bl l (fx+ (i32-vec-ref bl l) 1))))))
+
+  ;; Computes canonical starting code per bit length 1..15 (expects bl[0] == 0).
+  (def- next-codes! ((bl i32-vec) (b i64) (code i64) (nc !i32-vec)) -> !i32-vec
+    (if (fx> b 15)
+      nc
+      (let ((c (fxshl (fx+ code (i32-vec-ref bl (fx- b 1))) 1)))
+        (next-codes! bl (fx+ b 1) c (i32-vec-set nc b c)))))
+
+  ;; Assigns (rev_code << 4) | len to every nonzero symbol in lens[0..n).
+  (def- assign-codes! ((lens u8-vec) (i i64) (n i64) (nc !i32-vec) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      out
+      (let ((l (u8-vec-ref lens i)))
+        (if (fx= l 0)
+          (assign-codes! lens (fx+ i 1) n nc out)
+          (let ((c (i32-vec-ref nc l)))
+            (assign-codes! lens (fx+ i 1) n (i32-vec-set nc l (fx+ c 1))
+                           (i32-vec-set out i (fxor (fxshl (rev-bits c l 0) 4) l))))))))
+
+  ;; Builds canonical LSB-first codes packed as (rev_code << 4) | len (0 for 0/1-symbol alphabets).
+  (def build-canonical-codes ((lens u8-vec) (n i64)) -> i32-vec
+    (let* (((bl0 !i32-vec) (count-lens! lens 0 n (i32-vec-make 16 0)))
+           (active (fx- n (i32-vec-ref bl0 0))))
+      (if (fx<= active 1)
+        (i32-vec-make n 0)
+        (let* ((bl (i32-vec-set bl0 0 0))
+               ((nc !i32-vec) (next-codes! bl 1 0 (i32-vec-make 16 0))))
+          (assign-codes! lens 0 n nc (i32-vec-make n 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VP8L Huffman tree header writer (Simple 1/2-sym, Normal singleton, RLE CL)
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 9649 code-length alphabet permutation (19 bytes).
+  (def- cl-order () -> str
+    (cat (bytes-u64 361417177238082065) (bytes-u64 867798387104613904) (sub (bytes-u32 986637) 0 3)))
+
+  ;; Scans lens[0..n) returning (tuple active s0 s1 last-nz).
+  (def- scan-active ((lens u8-vec) (i i64) (n i64) (act i64) (s0 i64) (s1 i64) (last i64)) -> (tuple i64 i64 i64 i64)
+    (cond
+      ((fx>= i n) (vec act s0 s1 last))
+      ((fx> (u8-vec-ref lens i) 0)
+       (scan-active lens (fx+ i 1) n (fx+ act 1)
+                    (if (fx= act 0) i s0)
+                    (if (fx= act 1) i s1)
+                    i))
+      (t (scan-active lens (fx+ i 1) n act s0 s1 last))))
+
+  ;; Counts consecutive occurrences of val in lens[i..limit).
+  (def- count-run ((lens u8-vec) (i i64) (limit i64) (val i64) (acc i64)) -> i64
+    (if (or (fx>= i limit) (not (fx= (u8-vec-ref lens i) val)))
+      acc
+      (count-run lens (fx+ i 1) limit val (fx+ acc 1))))
+
+  ;; RLE-encodes lens[0..limit) in a single affine pass without copying, writing count into rle[limit].
+  (def- rle-encode-fast! ((lens u8-vec) (i i64) (limit i64) (prev i64) (k i64) (rle !i32-vec)) -> i32-vec
+    (if (fx>= i limit)
+      (i32-vec-set rle limit k)
+      (let* ((v (u8-vec-ref lens i))
+             (run (count-run lens i limit v 0)))
+        (cond
+          ((fx= v 0)
+           (cond
+             ((fx>= run 11)
+              (let ((take (if (fx> run 138) 138 run)))
+                (rle-encode-fast! lens (fx+ i take) limit prev (fx+ k 1)
+                                  (i32-vec-set rle k (fxor 18 (fxshl (fx- take 11) 5))))))
+             ((fx>= run 3)
+              (rle-encode-fast! lens (fx+ i run) limit prev (fx+ k 1)
+                                (i32-vec-set rle k (fxor 17 (fxshl (fx- run 3) 5)))))
+             (t (rle-encode-fast! lens (fx+ i 1) limit prev (fx+ k 1) (i32-vec-set rle k 0)))))
+          ((and (fx= v prev) (fx>= run 3))
+           (let ((take (if (fx> run 6) 6 run)))
+             (rle-encode-fast! lens (fx+ i take) limit v (fx+ k 1)
+                               (i32-vec-set rle k (fxor 16 (fxshl (fx- take 3) 5))))))
+          (t (rle-encode-fast! lens (fx+ i 1) limit v (fx+ k 1) (i32-vec-set rle k v)))))))
+
+  ;; Counts frequencies of actual RLE-encoded CL symbols (0..18) across rle[0..cnt).
+  (def- hist-rle! ((rle i32-vec) (i i64) (cnt i64) (h !i32-vec)) -> !i32-vec
+    (if (fx>= i cnt)
+      h
+      (let ((s (fxand (i32-vec-ref rle i) 31)))
+        (hist-rle! rle (fx+ i 1) cnt (i32-vec-set h s (fx+ (i32-vec-ref h s) 1))))))
+
+  ;; Single-pass scan over 19-symbol affine CL histogram h; pads a dummy 2nd symbol (0 or 1) iff exactly 1 symbol is active.
+  (def- ensure-cl-go! ((h !i32-vec) (i i64) (act i64) (sole i64)) -> i32-vec
+    (cond
+      ((fx>= i 19)
+       (if (fx= act 1) (i32-vec-set h (if (fx= sole 0) 1 0) 1) h))
+      ((fx> (i32-vec-ref h i) 0)
+       (ensure-cl-go! h (fx+ i 1) (fx+ act 1) i))
+      (t (ensure-cl-go! h (fx+ i 1) act sole))))
+
+  ;; Ensures the 19-symbol CL histogram has >= 2 active symbols so the CL Huffman tree always has exact Kraft sum 1.
+  ;; Dummy symbol 0 (or 1 when 0 is sole) lies inside the mandatory first 4 cl-order slots (zero num-cl growth).
+  (def- ensure-cl-complete! ((h !i32-vec)) -> i32-vec
+    (ensure-cl-go! h 0 0 0))
+
+  ;; Finds the number of CL code lengths to emit (>= 4) in RFC 9649 cl-order.
+  (def- cl-num-codes ((cl-lens u8-vec) (ord str) (j i64)) -> i64
+    (cond
+      ((fx<= j 3) 4)
+      ((fx> (u8-vec-ref cl-lens (byte ord j)) 0) (fx+ j 1))
+      (t (cl-num-codes cl-lens ord (fx- j 1)))))
+
+  ;; Writes num-cl 3-bit code-length code lengths in RFC 9649 order.
+  (def- write-cl-lens ((bw BitW) (cl-lens u8-vec) (ord str) (j i64) (num-cl i64)) -> BitW
+    (if (fx>= j num-cl)
+      bw
+      (write-cl-lens (bitw-put bw (u8-vec-ref cl-lens (byte ord j)) 3) cl-lens ord (fx+ j 1) num-cl)))
+
+  ;; Writes all RLE tokens using canonical CL codes (preserving repeat extra bits even for singleton CL trees).
+  (def- write-rle-tokens ((bw BitW) (rle i32-vec) (i i64) (cnt i64) (cl-codes i32-vec)) -> BitW
+    (if (fx>= i cnt)
+      bw
+      (let* ((tok (i32-vec-ref rle i))
+             (s (fxand tok 31))
+             (ex (fxshr tok 5))
+             (ce (i32-vec-ref cl-codes s))
+             (bw1 (bitw-put bw (fxshr ce 4) (fxand ce 15)))
+             (bw2 (cond
+                    ((fx= s 16) (bitw-put bw1 ex 2))
+                    ((fx= s 17) (bitw-put bw1 ex 3))
+                    ((fx= s 18) (bitw-put bw1 ex 7))
+                    (t bw1))))
+        (write-rle-tokens bw2 rle (fx+ i 1) cnt cl-codes))))
+
+  ;; Computes selector in 0..7 such that cap < (1 << (2 + 2 * selector)).
+  (def- cap-selector ((cap i64) (sel i64)) -> i64
+    (if (fx< cap (fxshl 1 (fx+ 2 (fxshl sel 1)))) sel (cap-selector cap (fx+ sel 1))))
+
+  ;; Writes a Normal VP8L Huffman tree header (including 1-symbol normal singletons for s >= 256).
+  (def- write-normal-tree ((bw BitW) (lens u8-vec) (n i64) (last-nz i64)) -> BitW
+    (let* ((lim0 (fx+ last-nz 1))
+           (rle0 (rle-encode-fast! lens 0 lim0 8 0 (i32-vec-make (fx+ lim0 1) 0)))
+           (cnt0 (i32-vec-ref rle0 lim0))
+           (use-max (and (fx< lim0 n) (fx>= cnt0 2) (fx<= cnt0 n)))
+           (rle (if use-max rle0 (rle-encode-fast! lens 0 n 8 0 (i32-vec-make (fx+ n 1) 0))))
+           (cnt (if use-max cnt0 (i32-vec-ref rle n)))
+           (cl-hist (ensure-cl-complete! (hist-rle! rle 0 cnt (i32-vec-make 19 0))))
+           (cl-lens (build-code-lengths cl-hist 0 19 7))
+           (cl-codes (build-canonical-codes cl-lens 19))
+           (ord (cl-order))
+           (num-cl (cl-num-codes cl-lens ord 18))
+           (bw1 (bitw-put (bitw-put bw 0 1) (fx- num-cl 4) 4))
+           (bw2 (write-cl-lens bw1 cl-lens ord 0 num-cl))
+           (bw3 (if use-max
+                  (let* ((cap (fx- cnt 2))
+                         (sel (cap-selector cap 0)))
+                    (bitw-put (bitw-put (bitw-put bw2 1 1) sel 3) cap (fx+ 2 (fxshl sel 1))))
+                  (bitw-put bw2 0 1))))
+      (write-rle-tokens bw3 rle 0 cnt cl-codes)))
+
+  ;; Writes one VP8L Huffman tree (simple 1/2-symbol or normal code) to bw.
+  (def write-huff-tree ((bw BitW) (lens u8-vec) (n i64)) -> BitW
+    (let* ((sc (scan-active lens 0 n 0 0 0 0))
+           (act (vec-ref sc 0))
+           (s0 (vec-ref sc 1))
+           (s1 (vec-ref sc 2))
+           (last-nz (vec-ref sc 3)))
+      (cond
+        ((fx= act 0) (bitw-put bw 1 4))
+        ((and (fx= act 1) (fx< s0 256))
+         (if (fx< s0 2)
+           (bitw-put bw (fxor 1 (fxshl s0 3)) 4)
+           (bitw-put bw (fxor 5 (fxshl s0 3)) 11)))
+        ((and (fx= act 2) (fx< s0 256) (fx< s1 256))
+         (if (fx< s0 2)
+           (bitw-put bw (fxor 3 (fxor (fxshl s0 3) (fxshl s1 4))) 12)
+           (bitw-put bw (fxor 7 (fxor (fxshl s0 3) (fxshl s1 11))) 19)))
+        (t (write-normal-tree bw lens n last-nz)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5-alphabet group building and fast !strbuf token stream emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and writes all 5 trees for one prefix group stored in a 1344-entry histogram.
+  (def build-and-write-group ((bw BitW) (hist i32-vec) (hoff i64) (green-sz i64)) -> (pair BitW GroupCodes)
+    (let* ((gl (build-code-lengths hist hoff green-sz 15))
+           (rl (build-code-lengths hist (fx+ hoff 536) 256 15))
+           (bl (build-code-lengths hist (fx+ hoff 792) 256 15))
+           (al (build-code-lengths hist (fx+ hoff 1048) 256 15))
+           (dl (build-code-lengths hist (fx+ hoff 1304) 40 15))
+           (bw1 (write-huff-tree bw gl green-sz))
+           (bw2 (write-huff-tree bw1 rl 256))
+           (bw3 (write-huff-tree bw2 bl 256))
+           (bw4 (write-huff-tree bw3 al 256))
+           (bw5 (write-huff-tree bw4 dl 40))
+           (gc (make-groupcodes (build-canonical-codes gl green-sz)
+                                (build-canonical-codes rl 256)
+                                (build-canonical-codes bl 256)
+                                (build-canonical-codes al 256)
+                                (build-canonical-codes dl 40))))
+      (cons bw5 gc)))
+
+  ;; Accumulates 5-alphabet token frequencies into a single 1344-entry histogram.
+  (def hist-tokens-single! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec)) -> i32-vec
+    (if (fx>= i ntok)
+      h
+      (let ((tb (i32-vec-ref tok-b i)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (g (fxand (fxshr px 8) 255))
+                  (r (fx+ 536 (fxand (fxshr px 16) 255)))
+                  (b (fx+ 792 (fxand px 255)))
+                  (a (fx+ 1048 (fxand (fxshr px 24) 255)))
+                  ((h1 !i32-vec) (i32-vec-set h g (fx+ (i32-vec-ref h g) 1)))
+                  ((h2 !i32-vec) (i32-vec-set h1 r (fx+ (i32-vec-ref h1 r) 1)))
+                  ((h3 !i32-vec) (i32-vec-set h2 b (fx+ (i32-vec-ref h2 b) 1))))
+             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1)))))
+          ((fx< tb 0)
+           (let ((gs (fx+ 280 (fx- -1 tb))))
+             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h gs (fx+ (i32-vec-ref h gs) 1)))))
+          (t
+           (let* ((ls (fx+ 256 (prefix-sym tb)))
+                  (ds (fx+ 1304 (prefix-sym (i32-vec-ref tok-a i))))
+                  ((h1 !i32-vec) (i32-vec-set h ls (fx+ (i32-vec-ref h ls) 1))))
+             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)))))))))
+
+  ;; Tight self-tail-recursive single-group token emitter streaming directly into !strbuf.
+  (def emit-tokens-single-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                              (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> str
+    (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok
+                 (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc) (groupcodes-d gc) i))
+
+  ;; Stage-2 bounded bit-buffer emitter for single-group tokens: appends (v3, k3 <= 15) and (v4, k4 <= 18),
+  ;; flushing 32 bits after each field so peak buffered bits <= 31 + 18 = 49 < 60 (never overflows 61-bit fixnum).
+  (def- emit-s1-pair2 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                       (v3 i64) (k3 i64) (v4 i64) (k4 i64)
+                       (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
+                       (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
+    (let ((w3 (fxor bb (fxshl v3 nb)))
+          (n3 (fx+ nb k3)))
+      (if (fx>= n3 32)
+        (if (fx> (fx+ wr 4) cap)
+          ""
+          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w3 4294967295)))
+                 (w4 (fxor (fxshr w3 32) (fxshl v4 (fx- n3 32))))
+                 (n4 (fx+ (fx- n3 32) k4)))
+            (if (fx>= n4 32)
+              (if (fx> (fx+ wr 8) cap)
+                ""
+                (emit-tok-s1 (strbuf-push-u32! o1 (fxand w4 4294967295)) (fx+ wr 8) cap
+                             (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
+              (emit-tok-s1 o1 (fx+ wr 4) cap w4 n4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
+        (let ((w4 (fxor w3 (fxshl v4 n3)))
+              (n4 (fx+ n3 k4)))
+          (if (fx>= n4 32)
+            (if (fx> (fx+ wr 4) cap)
+              ""
+              (emit-tok-s1 (strbuf-push-u32! out (fxand w4 4294967295)) (fx+ wr 4) cap
+                           (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
+            (emit-tok-s1 out wr cap w4 n4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))))
+
+  ;; Stage-1 bounded bit-buffer emitter for single-group tokens: appends (v1, k1 <= 15) and (v2, k2 <= 15),
+  ;; flushing 32 bits after each field (peak <= 46 < 60), then tail-calls emit-s1-pair2.
+  (def- emit-s1-pair1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                       (v1 i64) (k1 i64) (v2 i64) (k2 i64) (v3 i64) (k3 i64) (v4 i64) (k4 i64)
+                       (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
+                       (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
+    (let ((w1 (fxor bb (fxshl v1 nb)))
+          (n1 (fx+ nb k1)))
+      (if (fx>= n1 32)
+        (if (fx> (fx+ wr 4) cap)
+          ""
+          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w1 4294967295)))
+                 (w2 (fxor (fxshr w1 32) (fxshl v2 (fx- n1 32))))
+                 (n2 (fx+ (fx- n1 32) k2)))
+            (emit-s1-pair2 o1 (fx+ wr 4) cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i)))
+        (let ((w2 (fxor w1 (fxshl v2 n1)))
+              (n2 (fx+ n1 k2)))
+          (if (fx>= n2 32)
+            (if (fx> (fx+ wr 4) cap)
+              ""
+              (emit-s1-pair2 (strbuf-push-u32! out (fxand w2 4294967295)) (fx+ wr 4) cap
+                             (fxshr w2 32) (fx- n2 32) v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))
+            (emit-s1-pair2 out wr cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))))))
+
+  ;; Inner loop of emit-tokens-single-sb with all five canonical code tables pre-unpacked and inlined fast-path flushing.
+  (def- emit-tok-s1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                     (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
+                     (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
+    (if (fx>= i ntok)
+      (finish-bits-sb out wr cap bb nb)
+      (let ((tb (i32-vec-ref tok-b i)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (ge (i32-vec-ref gt (fxand (fxshr px 8) 255)))
+                  (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
+                  (be (i32-vec-ref bt (fxand px 255)))
+                  (ae (i32-vec-ref at0 (fxand (fxshr px 24) 255))))
+             (if (fx> (fx+ wr 16) cap)
+               (emit-s1-pair1 out wr cap bb nb
+                              (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
+                              (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)
+                              tok-a tok-b ntok gt rt bt at0 dt i)
+               (let* ((w1 (fxor bb (fxshl (fxshr ge 4) nb)))
+                      (n1 (fx+ nb (fxand ge 15)))
+                      (f1 (fx>= n1 32))
+                      ((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
+                      (wr1 (if f1 (fx+ wr 4) wr))
+                      (b1 (if f1 (fxshr w1 32) w1))
+                      (m1 (if f1 (fx- n1 32) n1))
+                      (w2 (fxor b1 (fxshl (fxshr re 4) m1)))
+                      (n2 (fx+ m1 (fxand re 15)))
+                      (f2 (fx>= n2 32))
+                      ((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
+                      (wr2 (if f2 (fx+ wr1 4) wr1))
+                      (b2 (if f2 (fxshr w2 32) w2))
+                      (m2 (if f2 (fx- n2 32) n2))
+                      (w3 (fxor b2 (fxshl (fxshr be 4) m2)))
+                      (n3 (fx+ m2 (fxand be 15)))
+                      (f3 (fx>= n3 32))
+                      ((o3 !strbuf) (if f3 (strbuf-push-u32! o2 (fxand w3 4294967295)) o2))
+                      (wr3 (if f3 (fx+ wr2 4) wr2))
+                      (b3 (if f3 (fxshr w3 32) w3))
+                      (m3 (if f3 (fx- n3 32) n3)))
+                 (if (fx= ae 0)
+                   (emit-tok-s1 o3 wr3 cap b3 m3 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
+                   (let* ((w4 (fxor b3 (fxshl (fxshr ae 4) m3)))
+                          (n4 (fx+ m3 (fxand ae 15)))
+                          (f4 (fx>= n4 32))
+                          ((o4 !strbuf) (if f4 (strbuf-push-u32! o3 (fxand w4 4294967295)) o3))
+                          (wr4 (if f4 (fx+ wr3 4) wr3))
+                          (b4 (if f4 (fxshr w4 32) w4))
+                          (m4 (if f4 (fx- n4 32) n4)))
+                     (emit-tok-s1 o4 wr4 cap b4 m4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))
+          ((fx< tb 0)
+           (let* ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb))))
+                  (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
+             (if (fx>= n1 32)
+               (if (fx> (fx+ wr 4) cap)
+                 ""
+                 (emit-tok-s1 (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                              (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
+               (emit-tok-s1 out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
+          (t
+           (let* ((lp (prefix-encode tb))
+                  (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
+                  (leb (fxand (fxshr lp 19) 31))
+                  (lev (fxand lp 524287))
+                  (dp (prefix-encode (i32-vec-ref tok-a i)))
+                  (de (i32-vec-ref dt (fxshr dp 24)))
+                  (deb (fxand (fxshr dp 19) 31))
+                  (dev (fxand dp 524287)))
+             (emit-s1-pair1 out wr cap bb nb
+                            (fxshr ge 4) (fxand ge 15) lev leb
+                            (fxshr de 4) (fxand de 15) dev deb
+                            tok-a tok-b ntok gt rt bt at0 dt i)))))))
+
+  ;; Advances (x, y) by step pixels across raster width w, returning (y << 16) | x.
+  (def- advance-xy ((x i64) (y i64) (step i64) (w i64)) -> i64
+    (let ((nx (fx+ x step)))
+      (if (fx< nx w)
+        (fxor (fxshl y 16) nx)
+        (let ((dy (fx/ nx w)))
+          (fxor (fxshl (fx+ y dy) 16) (fx- nx (fx* dy w)))))))
+
+  ;; Stage-2 bounded bit-buffer emitter for Meta-Huffman tokens (peak buffered bits <= 49 < 60).
+  (def- emit-meta-pair2 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                         (v3 i64) (k3 i64) (v4 i64) (k4 i64)
+                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
+                         (meta i32-vec) (groups (vec GroupCodes)) (ni i64) (nx i64) (ny i64)) -> str
+    (let ((w3 (fxor bb (fxshl v3 nb)))
+          (n3 (fx+ nb k3)))
+      (if (fx>= n3 32)
+        (if (fx> (fx+ wr 4) cap)
+          ""
+          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w3 4294967295)))
+                 (w4 (fxor (fxshr w3 32) (fxshl v4 (fx- n3 32))))
+                 (n4 (fx+ (fx- n3 32) k4)))
+            (if (fx>= n4 32)
+              (if (fx> (fx+ wr 8) cap)
+                ""
+                (emit-tokens-meta-hb-sb (strbuf-push-u32! o1 (fxand w4 4294967295)) (fx+ wr 8) cap
+                                        (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok w tw hbits meta groups ni nx ny))
+              (emit-tokens-meta-hb-sb o1 (fx+ wr 4) cap w4 n4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))
+        (let ((w4 (fxor w3 (fxshl v4 n3)))
+              (n4 (fx+ n3 k4)))
+          (if (fx>= n4 32)
+            (if (fx> (fx+ wr 4) cap)
+              ""
+              (emit-tokens-meta-hb-sb (strbuf-push-u32! out (fxand w4 4294967295)) (fx+ wr 4) cap
+                                      (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok w tw hbits meta groups ni nx ny))
+            (emit-tokens-meta-hb-sb out wr cap w4 n4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))))
+
+  ;; Stage-1 bounded bit-buffer emitter for Meta-Huffman tokens (peak buffered bits <= 46 < 60).
+  (def- emit-meta-pair1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                         (v1 i64) (k1 i64) (v2 i64) (k2 i64) (v3 i64) (k3 i64) (v4 i64) (k4 i64)
+                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
+                         (meta i32-vec) (groups (vec GroupCodes)) (ni i64) (nx i64) (ny i64)) -> str
+    (let ((w1 (fxor bb (fxshl v1 nb)))
+          (n1 (fx+ nb k1)))
+      (if (fx>= n1 32)
+        (if (fx> (fx+ wr 4) cap)
+          ""
+          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w1 4294967295)))
+                 (w2 (fxor (fxshr w1 32) (fxshl v2 (fx- n1 32))))
+                 (n2 (fx+ (fx- n1 32) k2)))
+            (emit-meta-pair2 o1 (fx+ wr 4) cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny)))
+        (let ((w2 (fxor w1 (fxshl v2 n1)))
+              (n2 (fx+ n1 k2)))
+          (if (fx>= n2 32)
+            (if (fx> (fx+ wr 4) cap)
+              ""
+              (emit-meta-pair2 (strbuf-push-u32! out (fxand w2 4294967295)) (fx+ wr 4) cap
+                               (fxshr w2 32) (fx- n2 32) v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))
+            (emit-meta-pair2 out wr cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))))
+
+  ;; Multi-group token emitter for Meta-Huffman with configurable tile shift hbits (5 or 6) and inlined fast-path flushing.
+  (def emit-tokens-meta-hb-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                               (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
+                               (meta i32-vec) (groups (vec GroupCodes)) (i i64) (x i64) (y i64)) -> str
+    (if (fx>= i ntok)
+      (finish-bits-sb out wr cap bb nb)
+      (let* ((gid (fxand (fxshr (i32-vec-ref meta (fx+ (fx* (fxshr y hbits) tw) (fxshr x hbits))) 8) 255))
+             (gc (at groups gid))
+             (tb (i32-vec-ref tok-b i))
+             (step (if (fx> tb 0) tb 1))
+             (nxy (advance-xy x y step w))
+             (nx (fxand nxy 65535))
+             (ny (fxshr nxy 16))
+             (ni (fx+ i 1)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (ge (i32-vec-ref (groupcodes-g gc) (fxand (fxshr px 8) 255)))
+                  (re (i32-vec-ref (groupcodes-r gc) (fxand (fxshr px 16) 255)))
+                  (be (i32-vec-ref (groupcodes-b gc) (fxand px 255)))
+                  (ae (i32-vec-ref (groupcodes-a gc) (fxand (fxshr px 24) 255))))
+             (if (fx> (fx+ wr 16) cap)
+               (emit-meta-pair1 out wr cap bb nb
+                                (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
+                                (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)
+                                tok-a tok-b ntok w tw hbits meta groups ni nx ny)
+               (let* ((w1 (fxor bb (fxshl (fxshr ge 4) nb)))
+                      (n1 (fx+ nb (fxand ge 15)))
+                      (f1 (fx>= n1 32))
+                      ((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
+                      (wr1 (if f1 (fx+ wr 4) wr))
+                      (b1 (if f1 (fxshr w1 32) w1))
+                      (m1 (if f1 (fx- n1 32) n1))
+                      (w2 (fxor b1 (fxshl (fxshr re 4) m1)))
+                      (n2 (fx+ m1 (fxand re 15)))
+                      (f2 (fx>= n2 32))
+                      ((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
+                      (wr2 (if f2 (fx+ wr1 4) wr1))
+                      (b2 (if f2 (fxshr w2 32) w2))
+                      (m2 (if f2 (fx- n2 32) n2))
+                      (w3 (fxor b2 (fxshl (fxshr be 4) m2)))
+                      (n3 (fx+ m2 (fxand be 15)))
+                      (f3 (fx>= n3 32))
+                      ((o3 !strbuf) (if f3 (strbuf-push-u32! o2 (fxand w3 4294967295)) o2))
+                      (wr3 (if f3 (fx+ wr2 4) wr2))
+                      (b3 (if f3 (fxshr w3 32) w3))
+                      (m3 (if f3 (fx- n3 32) n3))
+                      (w4 (fxor b3 (fxshl (fxshr ae 4) m3)))
+                      (n4 (fx+ m3 (fxand ae 15)))
+                      (f4 (fx>= n4 32))
+                      ((o4 !strbuf) (if f4 (strbuf-push-u32! o3 (fxand w4 4294967295)) o3))
+                      (wr4 (if f4 (fx+ wr3 4) wr3))
+                      (b4 (if f4 (fxshr w4 32) w4))
+                      (m4 (if f4 (fx- n4 32) n4)))
+                 (emit-tokens-meta-hb-sb o4 wr4 cap b4 m4 tok-a tok-b ntok w tw hbits meta groups ni nx ny)))))
+          ((fx< tb 0)
+           (let* ((ge (i32-vec-ref (groupcodes-g gc) (fx+ 280 (fx- -1 tb))))
+                  (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
+             (if (fx>= n1 32)
+               (if (fx> (fx+ wr 4) cap)
+                 ""
+                 (emit-tokens-meta-hb-sb (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                         (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok w tw hbits meta groups ni nx ny))
+               (emit-tokens-meta-hb-sb out wr cap w1 n1 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))
+          (t
+           (let* ((lp (prefix-encode tb))
+                  (ge (i32-vec-ref (groupcodes-g gc) (fx+ 256 (fxshr lp 24))))
+                  (leb (fxand (fxshr lp 19) 31))
+                  (lev (fxand lp 524287))
+                  (dp (prefix-encode (i32-vec-ref tok-a i)))
+                  (de (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
+                  (deb (fxand (fxshr dp 19) 31))
+                  (dev (fxand dp 524287)))
+             (emit-meta-pair1 out wr cap bb nb
+                              (fxshr ge 4) (fxand ge 15) lev leb
+                              (fxshr de 4) (fxand de 15) dev deb
+                              tok-a tok-b ntok w tw hbits meta groups ni nx ny)))))))
+
+  ;; Multi-group token emitter for Meta-Huffman (32x32 tiles, hbits = 5).
+  (def emit-tokens-meta-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                            (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64)
+                            (meta i32-vec) (groups (vec GroupCodes)) (i i64) (x i64) (y i64)) -> str
+    (emit-tokens-meta-hb-sb out wr cap bb nb tok-a tok-b ntok w tw 5 meta groups i x y))
+
+  ;; Writes sub-image tokens into BitW (cache_bits = 0, single group).
+  (def- emit-sub-tokens-bw ((bw BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> BitW
+    (if (or (fx>= i ntok) (not (bitw-ok? bw)))
+      bw
+      (let ((tb (i32-vec-ref tok-b i)))
+        (if (fx= tb 0)
+          (let* ((px (i32-vec-ref tok-a i))
+                 (ge (i32-vec-ref (groupcodes-g gc) (fxand (fxshr px 8) 255)))
+                 (re (i32-vec-ref (groupcodes-r gc) (fxand (fxshr px 16) 255)))
+                 (be (i32-vec-ref (groupcodes-b gc) (fxand px 255)))
+                 (ae (i32-vec-ref (groupcodes-a gc) (fxand (fxshr px 24) 255)))
+                 (bw1 (bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                 (bw2 (bitw-put bw1 (fxshr re 4) (fxand re 15)))
+                 (bw3 (bitw-put bw2 (fxshr be 4) (fxand be 15)))
+                 (bw4 (bitw-put bw3 (fxshr ae 4) (fxand ae 15))))
+            (emit-sub-tokens-bw bw4 tok-a tok-b ntok gc (fx+ i 1)))
+          (let* ((lp (prefix-encode tb))
+                 (ge (i32-vec-ref (groupcodes-g gc) (fx+ 256 (fxshr lp 24))))
+                 (dp (prefix-encode (i32-vec-ref tok-a i)))
+                 (de (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
+                 (bw1 (bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                 (bw2 (bitw-put bw1 (fxand lp 524287) (fxand (fxshr lp 19) 31)))
+                 (bw3 (bitw-put bw2 (fxshr de 4) (fxand de 15)))
+                 (bw4 (bitw-put bw3 (fxand dp 524287) (fxand (fxshr dp 19) 31))))
+            (emit-sub-tokens-bw bw4 tok-a tok-b ntok gc (fx+ i 1)))))))
+
+  ;; Emits a headerless VP8L sub-image (no color cache, no meta-huffman) directly into bw.
+  (def emit-subimage-bw ((bw BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64)) -> BitW
+    (if (not (bitw-ok? bw))
+      bw
+      (let* ((hist (hist-tokens-single! tok-a tok-b 0 ntok (i32-vec-make 1344 0)))
+             (bw0 (bitw-put bw 0 1))
+             (gr (build-and-write-group bw0 hist 0 280)))
+        (emit-sub-tokens-bw (car gr) tok-a tok-b ntok (cdr gr) 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tile-row streaming Meta-Huffman clustering (presets 5..6, w >= 64 && h >= 64)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulates Q8 merge delta for one alphabet into cstate[43168], threading unique cstate linearly.
+  (def- alpha-merge-delta! ((lut str) (cstate !i64-vec) (coff i64) (th i32-vec) (toff i64) (n i64)
+                             (i i64) (acc i64)) -> !i64-vec
+    (if (fx>= i n)
+      (i64-vec-set cstate 43168 (fx+ (i64-vec-ref cstate 43168) acc))
+      (let ((c2 (i32-vec-ref th (fx+ toff i))))
+        (if (fx= c2 0)
+          (alpha-merge-delta! lut cstate coff th toff n (fx+ i 1) acc)
+          (let ((c1 (i64-vec-ref cstate (fx+ coff i))))
+            (if (fx= c1 0)
+              (alpha-merge-delta! lut cstate coff th toff n (fx+ i 1) acc)
+              (let* ((cs (fx+ c1 c2))
+                     (d (fx- (fx+ (fx* c1 (log2-q8 lut c1)) (fx* c2 (log2-q8 lut c2)))
+                             (fx* cs (log2-q8 lut cs)))))
+                (alpha-merge-delta! lut cstate coff th toff n (fx+ i 1) (fx+ acc d)))))))))
+
+  ;; Adds exact Q8 delta for one alphabet (hcost(C+T) - hcost(C) - hcost(T)) into cstate[43168].
+  (def- alpha-delta-full! ((lut str) (cstate !i64-vec) (coff i64) (th i32-vec) (toff i64) (n i64)
+                            (ctot i64) (ttot i64)) -> !i64-vec
+    (if (or (fx<= ctot 0) (fx<= ttot 0))
+      cstate
+      (let* ((stot (fx+ ctot ttot))
+             (base (fx- (fx* stot (log2-q8 lut stot))
+                        (fx+ (fx* ctot (log2-q8 lut ctot)) (fx* ttot (log2-q8 lut ttot))))))
+        (alpha-merge-delta! lut cstate coff th toff n 0 base))))
+
+  ;; Computes exact Q8 delta_q8(k, tx) across all 5 alphabets into cstate[43168].
+  (def- tile-cluster-delta! ((lut str) (cstate !i64-vec) (k i64) (th i32-vec) (tt i32-vec)
+                              (tx i64) (gsz i64)) -> !i64-vec
+    (let* ((cb0 (fx* k 1344))
+           (ck (fx+ 43008 (fx* k 5)))
+           (tb0 (fx* tx 1344))
+           (tk (fx* tx 5))
+           ((s0 !i64-vec) (i64-vec-set cstate 43168 0))
+           (ct0 (i64-vec-ref s0 ck))
+           (ct1 (i64-vec-ref s0 (fx+ ck 1)))
+           (ct2 (i64-vec-ref s0 (fx+ ck 2)))
+           (ct3 (i64-vec-ref s0 (fx+ ck 3)))
+           (ct4 (i64-vec-ref s0 (fx+ ck 4)))
+           ((s1 !i64-vec) (alpha-delta-full! lut s0 cb0 th tb0 gsz ct0 (i32-vec-ref tt tk)))
+           ((s2 !i64-vec) (alpha-delta-full! lut s1 (fx+ cb0 536) th (fx+ tb0 536) 256 ct1 (i32-vec-ref tt (fx+ tk 1))))
+           ((s3 !i64-vec) (alpha-delta-full! lut s2 (fx+ cb0 792) th (fx+ tb0 792) 256 ct2 (i32-vec-ref tt (fx+ tk 2))))
+           ((s4 !i64-vec) (alpha-delta-full! lut s3 (fx+ cb0 1048) th (fx+ tb0 1048) 256 ct3 (i32-vec-ref tt (fx+ tk 3)))))
+      (alpha-delta-full! lut s4 (fx+ cb0 1304) th (fx+ tb0 1304) 40 ct4 (i32-vec-ref tt (fx+ tk 4)))))
+
+  ;; Finds cluster k in 0..nk-1 minimizing delta_q8(k, tx), storing (bk, bd) in cstate[43169..43170].
+  (def- best-cluster! ((lut str) (cstate !i64-vec) (nk i64) (th i32-vec) (tt i32-vec)
+                       (tx i64) (gsz i64) (k i64) (bk i64) (bd i64)) -> !i64-vec
+    (if (fx>= k nk)
+      (i64-vec-set (i64-vec-set cstate 43169 bk) 43170 bd)
+      (let* (((s1 !i64-vec) (tile-cluster-delta! lut cstate k th tt tx gsz))
+             (d (i64-vec-ref s1 43168)))
+        (if (fx< d bd)
+          (best-cluster! lut s1 nk th tt tx gsz (fx+ k 1) k d)
+          (best-cluster! lut s1 nk th tt tx gsz (fx+ k 1) bk bd)))))
+
+  ;; Adds tile histogram th[toff..toff+1344) into flat cluster array cstate at coff in place.
+  (def- add-hist-flat! ((cstate !i64-vec) (coff i64) (th i32-vec) (toff i64) (i i64)) -> !i64-vec
+    (if (fx>= i 1344)
+      cstate
+      (let ((v (i32-vec-ref th (fx+ toff i))))
+        (if (fx= v 0)
+          (add-hist-flat! cstate coff th toff (fx+ i 1))
+          (add-hist-flat! (i64-vec-set cstate (fx+ coff i) (fx+ (i64-vec-ref cstate (fx+ coff i)) v))
+                          coff th toff (fx+ i 1))))))
+
+  ;; Adds 5 tile totals tt[tk..tk+5) into flat cluster totals cstate[ck..ck+5) in place.
+  (def- add-tots-flat! ((cstate !i64-vec) (ck i64) (tt i32-vec) (tk i64) (i i64)) -> !i64-vec
+    (if (fx>= i 5)
+      cstate
+      (add-tots-flat! (i64-vec-set cstate (fx+ ck i) (fx+ (i64-vec-ref cstate (fx+ ck i)) (i32-vec-ref tt (fx+ tk i))))
+                      ck tt tk (fx+ i 1))))
+
+  ;; Copies 1344-entry slice from frozen cstate at coff into a fresh i32-vec.
+  (def- slice-cluster-hist ((cstate i64-vec) (coff i64) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i 1344)
+      out
+      (slice-cluster-hist cstate coff (fx+ i 1) (i32-vec-set out i (i64-vec-ref cstate (fx+ coff i))))))
+
+  ;; Materializes nk cluster histograms from frozen cstate into a (vec i32-vec) of length nk.
+  (def- unpack-clusters ((cstate i64-vec) (k i64) (nk i64) (acc (list i32-vec))) -> (vec i32-vec)
+    (if (fx>= k nk)
+      (apply vec (reverse acc))
+      (unpack-clusters cstate (fx+ k 1) nk (cons (slice-cluster-hist cstate (fx* k 1344) 0 (i32-vec-make 1344 0)) acc))))
+
+  ;; Accumulates tokens belonging to tile-row ty into th[0..tw*1344) and tt[0..tw*5), returning next (i, x, y, rem).
+  (def- accum-band! ((tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (hbits i64) (y-end i64)
+                     (i i64) (x i64) (y i64) (th !i32-vec) (tt !i32-vec) (rem i64))
+                     -> (tuple i64 i64 i64 i32-vec i32-vec i64)
+    (if (or (fx>= i ntok) (fx>= y y-end) (fx<= rem 0))
+      (vec i x y th tt rem)
+      (let* ((tx (fxshr x hbits))
+             (bo (fx* tx 1344))
+             (to (fx* tx 5))
+             (tb (i32-vec-ref tok-b i))
+             (step (if (fx> tb 0) tb 1))
+             (nxy (advance-xy x y step w))
+             (nx (fxand nxy 65535))
+             (ny (fxshr nxy 16)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (g (fx+ bo (fxand (fxshr px 8) 255)))
+                  (r (fx+ bo (fx+ 536 (fxand (fxshr px 16) 255))))
+                  (b (fx+ bo (fx+ 792 (fxand px 255))))
+                  (a (fx+ bo (fx+ 1048 (fxand (fxshr px 24) 255))))
+                  ((h1 !i32-vec) (i32-vec-set th g (fx+ (i32-vec-ref th g) 1)))
+                  ((h2 !i32-vec) (i32-vec-set h1 r (fx+ (i32-vec-ref h1 r) 1)))
+                  ((h3 !i32-vec) (i32-vec-set h2 b (fx+ (i32-vec-ref h2 b) 1)))
+                  ((h4 !i32-vec) (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1)))
+                  ((t1 !i32-vec) (i32-vec-set tt to (fx+ (i32-vec-ref tt to) 1)))
+                  ((t2 !i32-vec) (i32-vec-set t1 (fx+ to 1) (fx+ (i32-vec-ref t1 (fx+ to 1)) 1)))
+                  ((t3 !i32-vec) (i32-vec-set t2 (fx+ to 2) (fx+ (i32-vec-ref t2 (fx+ to 2)) 1)))
+                  ((t4 !i32-vec) (i32-vec-set t3 (fx+ to 3) (fx+ (i32-vec-ref t3 (fx+ to 3)) 1))))
+             (accum-band! tok-a tok-b ntok w hbits y-end (fx+ i 1) nx ny h4 t4 (fx- rem 1))))
+          ((fx< tb 0)
+           (let* ((gs (fx+ bo (fx+ 280 (fx- -1 tb))))
+                  ((h1 !i32-vec) (i32-vec-set th gs (fx+ (i32-vec-ref th gs) 1)))
+                  ((t1 !i32-vec) (i32-vec-set tt to (fx+ (i32-vec-ref tt to) 1))))
+             (accum-band! tok-a tok-b ntok w hbits y-end (fx+ i 1) nx ny h1 t1 (fx- rem 1))))
+          (t
+           (let* ((ls (fx+ bo (fx+ 256 (prefix-sym tb))))
+                  (ds (fx+ bo (fx+ 1304 (prefix-sym (i32-vec-ref tok-a i)))))
+                  ((h1 !i32-vec) (i32-vec-set th ls (fx+ (i32-vec-ref th ls) 1)))
+                  ((h2 !i32-vec) (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)))
+                  ((t1 !i32-vec) (i32-vec-set tt to (fx+ (i32-vec-ref tt to) 1)))
+                  ((t2 !i32-vec) (i32-vec-set t1 (fx+ to 4) (fx+ (i32-vec-ref t1 (fx+ to 4)) 1))))
+             (accum-band! tok-a tok-b ntok w hbits y-end (fx+ i 1) nx ny h2 t2 (fx- rem 1))))))))
+
+  ;; Accumulates Q8 merge delta between two clusters inside cstate for one alphabet into cstate[43168].
+  (def- cc-merge-delta! ((lut str) (cstate !i64-vec) (off1 i64) (off2 i64) (n i64) (i i64) (acc i64)) -> !i64-vec
+    (if (fx>= i n)
+      (i64-vec-set cstate 43168 (fx+ (i64-vec-ref cstate 43168) acc))
+      (let ((c2 (i64-vec-ref cstate (fx+ off2 i))))
+        (if (fx= c2 0)
+          (cc-merge-delta! lut cstate off1 off2 n (fx+ i 1) acc)
+          (let ((c1 (i64-vec-ref cstate (fx+ off1 i))))
+            (if (fx= c1 0)
+              (cc-merge-delta! lut cstate off1 off2 n (fx+ i 1) acc)
+              (let* ((cs (fx+ c1 c2))
+                     (d (fx- (fx+ (fx* c1 (log2-q8 lut c1)) (fx* c2 (log2-q8 lut c2)))
+                             (fx* cs (log2-q8 lut cs)))))
+                (cc-merge-delta! lut cstate off1 off2 n (fx+ i 1) (fx+ acc d)))))))))
+
+  ;; Adds exact Q8 delta for one alphabet between clusters a and b into cstate[43168].
+  (def- cc-alpha-delta! ((lut str) (cstate !i64-vec) (off1 i64) (off2 i64) (n i64) (t1 i64) (t2 i64)) -> !i64-vec
+    (if (or (fx<= t1 0) (fx<= t2 0))
+      cstate
+      (let* ((ts (fx+ t1 t2))
+             (base (fx- (fx* ts (log2-q8 lut ts))
+                        (fx+ (fx* t1 (log2-q8 lut t1)) (fx* t2 (log2-q8 lut t2))))))
+        (cc-merge-delta! lut cstate off1 off2 n 0 base))))
+
+  ;; Computes exact Q8 merge delta between clusters a and b across all 5 alphabets into cstate[43168].
+  (def- cluster-pair-delta! ((lut str) (cstate !i64-vec) (a i64) (b i64) (gsz i64)) -> !i64-vec
+    (let* ((oa (fx* a 1344)) (ob (fx* b 1344))
+           (ta (fx+ 43008 (fx* a 5))) (tb (fx+ 43008 (fx* b 5)))
+           ((s0 !i64-vec) (i64-vec-set cstate 43168 0))
+           (a0 (i64-vec-ref s0 ta)) (b0 (i64-vec-ref s0 tb))
+           (a1 (i64-vec-ref s0 (fx+ ta 1))) (b1 (i64-vec-ref s0 (fx+ tb 1)))
+           (a2 (i64-vec-ref s0 (fx+ ta 2))) (b2 (i64-vec-ref s0 (fx+ tb 2)))
+           (a3 (i64-vec-ref s0 (fx+ ta 3))) (b3 (i64-vec-ref s0 (fx+ tb 3)))
+           (a4 (i64-vec-ref s0 (fx+ ta 4))) (b4 (i64-vec-ref s0 (fx+ tb 4)))
+           ((s1 !i64-vec) (cc-alpha-delta! lut s0 oa ob gsz a0 b0))
+           ((s2 !i64-vec) (cc-alpha-delta! lut s1 (fx+ oa 536) (fx+ ob 536) 256 a1 b1))
+           ((s3 !i64-vec) (cc-alpha-delta! lut s2 (fx+ oa 792) (fx+ ob 792) 256 a2 b2))
+           ((s4 !i64-vec) (cc-alpha-delta! lut s3 (fx+ oa 1048) (fx+ ob 1048) 256 a3 b3)))
+      (cc-alpha-delta! lut s4 (fx+ oa 1304) (fx+ ob 1304) 40 a4 b4)))
+
+  ;; Finds pair (a, b) with 0 <= a < b < nk minimizing cluster-pair-delta!, debiting rem (stored in cstate[43172]).
+  (def- find-best-pair! ((lut str) (cstate !i64-vec) (nk i64) (gsz i64) (a i64) (b i64)
+                         (ba i64) (bb i64) (bd i64) (rem i64)) -> !i64-vec
+    (cond
+      ((fx<= rem 0) (i64-vec-set cstate 43172 rem))
+      ((fx>= a (fx- nk 1))
+       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cstate 43169 ba) 43170 bb) 43171 bd) 43172 rem))
+      ((fx>= b nk) (find-best-pair! lut cstate nk gsz (fx+ a 1) (fx+ a 2) ba bb bd rem))
+      (t
+       (let ((rem1 (fx- rem 1344)))
+         (if (fx< rem1 0)
+           (i64-vec-set cstate 43172 rem1)
+           (let* (((s1 !i64-vec) (cluster-pair-delta! lut cstate a b gsz))
+                  (d (i64-vec-ref s1 43168)))
+             (if (fx< d bd)
+               (find-best-pair! lut s1 nk gsz a (fx+ b 1) a b d rem1)
+               (find-best-pair! lut s1 nk gsz a (fx+ b 1) ba bb bd rem1))))))))
+
+  ;; Adds cluster b into cluster a in place, then moves last cluster (nk - 1) into slot b if b < nk - 1.
+  (def- merge-clusters-in! ((cstate !i64-vec) (oa i64) (ob i64) (ol i64) (move? bool) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      cstate
+      (let* ((va (i64-vec-ref cstate (fx+ oa i)))
+             (vb (i64-vec-ref cstate (fx+ ob i)))
+             ((s1 !i64-vec) (i64-vec-set cstate (fx+ oa i) (fx+ va vb)))
+             ((s2 !i64-vec) (if move? (i64-vec-set s1 (fx+ ob i) (i64-vec-ref s1 (fx+ ol i))) s1)))
+        (merge-clusters-in! s2 oa ob ol move? (fx+ i 1) n))))
+
+  ;; Remaps tile cluster IDs in meta[0..nmeta): b -> a, last -> b (when b != last).
+  (def- remap-meta! ((meta !i32-vec) (i i64) (nmeta i64) (a i64) (b i64) (last i64)) -> !i32-vec
+    (if (fx>= i nmeta)
+      meta
+      (let ((k (fxand (fxshr (i32-vec-ref meta i) 8) 255)))
+        (cond
+          ((fx= k b) (remap-meta! (i32-vec-set meta i (fxor -16777216 (fxshl a 8))) (fx+ i 1) nmeta a b last))
+          ((fx= k last) (remap-meta! (i32-vec-set meta i (fxor -16777216 (fxshl b 8))) (fx+ i 1) nmeta a b last))
+          (t (remap-meta! meta (fx+ i 1) nmeta a b last))))))
+
+  ;; Bottom-up greedy pairwise merge consolidating fragmented clusters whenever delta < merge-thresh, debiting rem.
+  (def- consolidate-clusters! ((lut str) (cstate !i64-vec) (meta !i32-vec) (nmeta i64)
+                               (nk i64) (gsz i64) (merge-thresh i64) (rem i64)) -> MetaRes
+    (cond
+      ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
+      ((fx<= nk 1) (make-metares nk (unpack-clusters cstate 0 nk nil) meta rem))
+      (t
+       (let* (((s1 !i64-vec) (find-best-pair! lut cstate nk gsz 0 1 0 1 1152921504606846975 rem))
+              (rem1 (i64-vec-ref s1 43172)))
+         (if (fx<= rem1 0)
+           (make-metares -1 (vec) (i32-vec-make 0 0) rem1)
+           (let ((ba (i64-vec-ref s1 43169))
+                 (bb (i64-vec-ref s1 43170))
+                 (bd (i64-vec-ref s1 43171)))
+             (if (fx>= bd merge-thresh)
+               (make-metares nk (unpack-clusters s1 0 nk nil) meta rem1)
+               (let ((rem2 (fx- rem1 (fx+ 1349 nmeta))))
+                 (if (fx< rem2 0)
+                   (make-metares -1 (vec) (i32-vec-make 0 0) rem2)
+                   (let* ((last (fx- nk 1))
+                          (mv (not (fx= bb last)))
+                          ((s2 !i64-vec) (merge-clusters-in! s1 (fx* ba 1344) (fx* bb 1344) (fx* last 1344) mv 0 1344))
+                          ((s3 !i64-vec) (merge-clusters-in! s2 (fx+ 43008 (fx* ba 5)) (fx+ 43008 (fx* bb 5)) (fx+ 43008 (fx* last 5)) mv 0 5))
+                          ((m1 !i32-vec) (remap-meta! meta 0 nmeta ba bb last)))
+                     (consolidate-clusters! lut s3 m1 nmeta last gsz merge-thresh rem2)))))))))))
+
+  ;; Streams tile bands across ty = 0..th-1, clustering into at most 32 Huffman groups in place, then consolidates.
+  (def- meta-bands-go! ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
+                        (hbits i64) (tw i64) (th-rows i64) (gsz i64) (thresh i64) (ty i64) (i i64) (x i64) (y i64)
+                        (nk i64) (cstate !i64-vec) (meta !i32-vec) (rem i64)) -> MetaRes
+    (cond
+      ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
+      ((fx>= ty th-rows)
+       (consolidate-clusters! lut cstate meta (fx* tw th-rows) nk gsz thresh rem))
+      (t
+       (let* ((rem0 (fx- rem (fx* tw 1344)))
+              (y-end (let ((ye (fxshl (fx+ ty 1) hbits))) (if (fx< ye h) ye h))))
+         (if (fx<= rem0 0)
+           (make-metares -1 (vec) (i32-vec-make 0 0) rem0)
+           (let* ((ab (accum-band! tok-a tok-b ntok w hbits y-end i x y
+                                   (i32-vec-make (fx* tw 1344) 0) (i32-vec-make (fx* tw 5) 0) rem0))
+                  (rem1 (vec-ref ab 5)))
+             (if (fx<= rem1 0)
+               (make-metares -1 (vec) (i32-vec-make 0 0) rem1)
+               (meta-flush-tx! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
+                               (vec-ref ab 0) (vec-ref ab 1) (vec-ref ab 2)
+                               (vec-ref ab 3) (vec-ref ab 4) 0 nk cstate meta rem1))))))))
+
+  ;; Tail-recursive per-tile merge loop inside one tile-row, threading both unique cstate and unique meta linearly.
+  (def- meta-flush-tx! ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
+                        (hbits i64) (tw i64) (th-rows i64) (gsz i64) (thresh i64) (ty i64)
+                        (ni i64) (nx i64) (ny i64) (th i32-vec) (tt i32-vec) (tx i64)
+                        (nk i64) (cstate !i64-vec) (meta !i32-vec) (rem i64)) -> MetaRes
+    (cond
+      ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
+      ((fx>= tx tw)
+       (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh (fx+ ty 1)
+                       ni nx ny nk cstate meta rem))
+      (t
+       (let* ((rem1 (fx- rem (fx* (if (fx= nk 0) 1 nk) 1344)))
+              ((s1 !i64-vec) (if (fx= nk 0)
+                               (i64-vec-set (i64-vec-set cstate 43169 0) 43170 (fx+ thresh 1))
+                               (best-cluster! lut cstate nk th tt tx gsz 0 0 1152921504606846975)))
+              (bk (i64-vec-ref s1 43169))
+              (bd (i64-vec-ref s1 43170))
+              (open-new (or (fx= nk 0) (and (fx> bd thresh) (fx< nk 32))))
+              (k (if open-new nk bk))
+              (nk1 (if open-new (fx+ nk 1) nk))
+              ((s2 !i64-vec) (add-hist-flat! s1 (fx* k 1344) th (fx* tx 1344) 0))
+              ((s3 !i64-vec) (add-tots-flat! s2 (fx+ 43008 (fx* k 5)) tt (fx* tx 5) 0))
+              ((m1 !i32-vec) (i32-vec-set meta (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl k 8)))))
+         (meta-flush-tx! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
+                         ni nx ny th tt (fx+ tx 1) nk1 s3 m1 rem1)))))
+
+  ;; Configurable tile-row streaming Meta-Huffman clustering (hbits = 5 or 6, thresh Q8, K <= 32).
+  (def build-meta-huff-opts ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
+                             (cb i64) (hbits i64) (thresh i64) (rem i64)) -> MetaRes
+    (let* ((mask (fx- (fxshl 1 hbits) 1))
+           (tw (fxshr (fx+ w mask) hbits))
+           (th-rows (fxshr (fx+ h mask) hbits))
+           (gsz (if (fx> cb 0) (fx+ 280 (fxshl 1 cb)) 280)))
+      (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh 0 0 0 0 0
+                      (i64-vec-make 43173 0) (i32-vec-make (fx* tw th-rows) 0) rem)))
+
+  ;; Default entry point for tile-row streaming Meta-Huffman clustering (w >= 64, h >= 64, hbits = 5, K <= 32).
+  (def build-meta-huff ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
+                        (cb i64) (rem i64)) -> MetaRes
+    (build-meta-huff-opts lut tok-a tok-b ntok w h cb 5 524288 rem)))

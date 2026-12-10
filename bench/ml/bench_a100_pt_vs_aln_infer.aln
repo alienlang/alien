@@ -1,0 +1,1161 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_a100_pt_vs_aln_infer.aln -- A100-80GB Alien-ML Inference Benchmark & Parity Suite (STRAT-4)
+;;;
+;;; Benchmarks real Llama-3 1B, 3B, and 8B inference on NVIDIA A100-80GB across:
+;;;   - Prefill (seq=128, 512) using native-BSHD Tensor-Core FLASH_ATTN_FWD (no Q/K/V/O layout
+;;;     permutes: RoPE writes token-major heads and O lands directly in the Wo input rows) + fused
+;;;     XFORM kernels + CUDA Graphs
+;;;   - Single-stream (B=1) and batched continuous-batching (B=8, 32) decode using PagedAttention
+;;;     (fused ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE, block_size=16, FlashDecoding split-KV) + CUDA
+;;;     Graphs, with RoPE positions, slot mappings and context lengths read from device slots
+;;;   - Precision & quantization modes: bf16, f32, w8a16 (QUANT_W8A16_GEMV/MMA/GEMM), and
+;;;     w4a16 (W4T_GEMV turbo BF16 for M<=8, QUANT_W4A16_GEMM for M>8)
+;;;   - Shared-weight numerical parity against bench_a100_pt_infer.py (greedy top-1 identity and
+;;;     max logit diff across FP32, BF16, W8A16, and W4A16)
+;;;   - Strict handle accounting: asserts active_handles == 0 after every run.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+
+;; Unwraps an (ok . v) RPC result or aborts with contextual diagnostics.
+(def- must ((ctx str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Reads a string field from the daemon INFO response map.
+(def- info-str! ((sess rt/RtSession) (k str)) -> str (!io !net !try)
+  (let ((m (must "rt-info" (rt/rt-info sess))))
+    (map-get-or m k "")))
+
+;; Reads an integer field from the daemon INFO response map.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (info-str! sess k))))
+    (if (null v) -1 v)))
+
+;; Parses a floating-point field from the daemon INFO response map.
+(def- info-f64! ((sess rt/RtSession) (k str)) -> f64 (!io !net !try)
+  (let ((raw (info-str! sess k)))
+    (if (fx= (len raw) 0) 0.0 (f64 raw))))
+
+;; Returns current monotonic wall-clock time in milliseconds.
+(def- now-ms () -> f64 !io
+  (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Formats an f64 with 2 decimal places for tabular reports and JSON numbers.
+(def- f2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
+         (w (fx/ sc 100))
+         (fr (fxmod sc 100))
+         (fs (if (fx< fr 10) (cat "0" (str fr)) (str fr))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Formats an f64 with 4 decimal places for millisecond timings.
+(def- f4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000))
+         (fr (fxmod sc 10000))
+         (fs (cond
+               ((fx< fr 10) (cat "000" (str fr)))
+               ((fx< fr 100) (cat "00" (str fr)))
+               ((fx< fr 1000) (cat "0" (str fr)))
+               (t (str fr)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Llama-3 model geometry matching bench_a100_pt_infer.py exactly.
+(struct LlamaCfg
+  (name str)
+  (d i64)
+  (nl i64)
+  (h i64)
+  (hkv i64)
+  (dh i64)
+  (ff i64)
+  (v i64)
+  (tied bool))
+
+;; Maps a model name to its static Llama-3 geometry, or nil when unknown.
+(def- cfg-of ((name str)) -> (? LlamaCfg)
+  (cond
+    ((equal name "llama3_1b") (make-llamacfg "llama3_1b" 2048 16 32 8 64 8192 128256 t))
+    ((equal name "llama3_3b") (make-llamacfg "llama3_3b" 3072 28 24 8 128 8192 128256 t))
+    ((equal name "llama3_8b") (make-llamacfg "llama3_8b" 4096 32 32 8 128 14336 128256 nil))
+    ((equal name "parity_1b_dh64") (make-llamacfg "parity_1b_dh64" 2048 2 32 8 64 8192 2048 nil))
+    ((equal name "parity_3b_dh128") (make-llamacfg "parity_3b_dh128" 3072 2 24 8 128 8192 2048 nil))
+    ((equal name "parity_8b_dh128") (make-llamacfg "parity_8b_dh128" 4096 2 32 8 128 14336 2048 nil))
+    (t nil)))
+
+;; Returns fused QKV projection output width (H + 2*Hkv) * Dh.
+(def- qkv-width ((c LlamaCfg)) -> i64
+  (fx* (fx+ (llamacfg-h c) (fx* 2 (llamacfg-hkv c))) (llamacfg-dh c)))
+
+;; Returns activation dtype string for a benchmark mode ("f32" for f32, else "bf16").
+(def- act-dtype ((mode str)) -> str
+  (if (equal mode "f32") "f32" "bf16"))
+
+;; Device handles for one quantized or dense linear weight matrix [N, K].
+(struct LinW
+  (mode str)
+  (n i64)
+  (k i64)
+  (dense i64)
+  (qpack i64)
+  (qscale i64)
+  (qzero i64)
+  (w4t-pack i64))
+
+;; Frees all non-zero device handles owned by one LinW descriptor.
+(def- free-linw! ((sess rt/RtSession) (lw LinW)) -> bool (!io !net !try)
+  (if (fx> (linw-dense lw) 0) (must "free dense" (rt/rt-free sess (linw-dense lw))) nil)
+  (if (fx> (linw-qpack lw) 0) (must "free qpack" (rt/rt-free sess (linw-qpack lw))) nil)
+  (if (fx> (linw-qscale lw) 0) (must "free qscale" (rt/rt-free sess (linw-qscale lw))) nil)
+  (if (fx> (linw-qzero lw) 0) (must "free qzero" (rt/rt-free sess (linw-qzero lw))) nil)
+  (if (fx> (linw-w4t-pack lw) 0) (must "free w4t" (rt/rt-free sess (linw-w4t-pack lw))) nil)
+  t)
+
+;; Device handles for one Llama-3 transformer layer.
+(struct LayerW
+  (attn-norm i64)
+  (wqkv LinW)
+  (wo LinW)
+  (mlp-norm i64)
+  (wgu LinW)
+  (wdown LinW))
+
+;; Frees all device handles owned by one transformer layer.
+(def- free-layerw! ((sess rt/RtSession) (lw LayerW)) -> bool (!io !net !try)
+  (must "free attn_norm" (rt/rt-free sess (layerw-attn-norm lw)))
+  (free-linw! sess (layerw-wqkv lw))
+  (free-linw! sess (layerw-wo lw))
+  (must "free mlp_norm" (rt/rt-free sess (layerw-mlp-norm lw)))
+  (free-linw! sess (layerw-wgu lw))
+  (free-linw! sess (layerw-wdown lw))
+  t)
+
+;; Frees a list of LayerW structs.
+(def- free-layers! ((sess rt/RtSession) (ls (list LayerW))) -> bool (!io !net !try)
+  (if (null ls)
+    t
+    (progn (free-layerw! sess (car ls)) (free-layers! sess (cdr ls)))))
+
+;; Device handles for a full Llama-3 model (weights + RoPE cos/sin tables).
+(struct ModelW
+  (cfg LlamaCfg)
+  (mode str)
+  (tok-emb i64)
+  (layers (list LayerW))
+  (norm-w i64)
+  (lm-head i64)
+  (rope-cos i64)
+  (rope-sin i64))
+
+;; Frees all device handles owned by a ModelW struct.
+(def- free-modelw! ((sess rt/RtSession) (mw ModelW)) -> bool (!io !net !try)
+  (must "free tok_emb" (rt/rt-free sess (modelw-tok-emb mw)))
+  (free-layers! sess (modelw-layers mw))
+  (must "free norm_w" (rt/rt-free sess (modelw-norm-w mw)))
+  (if (not (fx= (modelw-lm-head mw) (modelw-tok-emb mw)))
+    (must "free lm_head" (rt/rt-free sess (modelw-lm-head mw)))
+    nil)
+  (must "free rope_cos" (rt/rt-free sess (modelw-rope-cos mw)))
+  (must "free rope_sin" (rt/rt-free sess (modelw-rope-sin mw)))
+  t)
+
+;; Frees a list of GPU slot handles.
+(def- free-handle-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (if (fx> (car hs) 0) (must "free handle" (rt/rt-free sess (car hs))) nil)
+      (free-handle-list! sess (cdr hs)))))
+
+;; Packs an existing device weight handle into the requested dense/quantized LinW representation.
+(def- pack-linw-from-gpu! ((sess rt/RtSession) (mode str) (w-src i64) (n i64) (k i64) (free-src bool))
+  -> LinW (!io !net !try)
+  (cond
+    ((or (equal mode "bf16") (equal mode "f32"))
+     (if free-src
+       (make-linw mode n k w-src 0 0 0 0)
+       (let ((dst (must "alloc lin" (cg/cg-alloc! sess mode (fx* n k)))))
+         (must "cast lin" (xf/xf-cast! sess w-src dst (fx* n k)))
+         (make-linw mode n k dst 0 0 0 0))))
+    ((equal mode "w8a16")
+     (let* ((packed (must "alloc w8" (cg/cg-alloc! sess "u8" (fx* n k))))
+            (scale (must "alloc w8 scale" (cg/cg-alloc! sess "f32" n))))
+       (must "pack w8" (qnt/quant-pack-w8-into! sess w-src packed scale n k))
+       (if free-src (must "free src w8" (rt/rt-free sess w-src)) nil)
+       (make-linw mode n k 0 packed scale 0 0)))
+    ((equal mode "w4a16")
+     (let* ((groups (fx/ k 128))
+            (packed (must "alloc w4 u32" (cg/cg-alloc! sess "u32" (fx* n (fx/ k 8)))))
+            (scale (must "alloc w4 scale" (cg/cg-alloc! sess "f32" (fx* n groups))))
+            (zero (must "alloc w4 zero" (cg/cg-alloc! sess "f32" (fx* n groups))))
+            (tnum (w4t/w4t-packed-numel n k))
+            (tpack (must "alloc w4t" (cg/cg-alloc! sess "u32" tnum))))
+       (must "pack w4" (qnt/quant-pack-w4-into! sess w-src packed scale zero n k 128 t))
+       (must "pack w4t" (w4t/w4t-pack! sess packed tpack n k))
+       (if free-src (must "free src w4" (rt/rt-free sess w-src)) nil)
+       (make-linw mode n k 0 packed scale zero tpack)))
+    (t (error (cat "unsupported mode: " mode)))))
+
+;; Allocates one synthetic linear weight matrix directly on GPU with constant finite fill.
+(def- init-synth-linw! ((sess rt/RtSession) (mode str) (n i64) (k i64)) -> LinW (!io !net !try)
+  (let* ((fill-dt (if (equal mode "f32") "f32" "bf16"))
+         (src (must "fill linw" (rt/rt-fill sess fill-dt (fx* n k) 0.005))))
+    (pack-linw-from-gpu! sess mode src n k t)))
+
+;; Allocates synthetic Llama-3 transformer layers [l, nl) directly in VRAM.
+(def- init-synth-layers! ((sess rt/RtSession) (c LlamaCfg) (mode str) (l i64) (acc (list LayerW)))
+  -> (list LayerW) (!io !net !try)
+  (if (fx>= l (llamacfg-nl c))
+    (reverse acc)
+    (let* ((dt (act-dtype mode))
+           (d (llamacfg-d c))
+           (ff (llamacfg-ff c))
+           (qw (qkv-width c))
+           (an (must "fill an" (rt/rt-fill sess dt d 1.0)))
+           (wqkv (init-synth-linw! sess mode qw d))
+           (wo (init-synth-linw! sess mode d d))
+           (mn (must "fill mn" (rt/rt-fill sess dt d 1.0)))
+           (wgu (init-synth-linw! sess mode (fx* 2 ff) d))
+           (wdown (init-synth-linw! sess mode d ff)))
+      (init-synth-layers! sess c mode (fx+ l 1)
+                          (cons (make-layerw an wqkv wo mn wgu wdown) acc)))))
+
+;; Computes inverse frequency theta^(-i/half) using exp(-log(theta) * i / half).
+(def- rope-inv-freq ((theta f64) (i i64) (half i64)) -> f64
+  (mp/exp (f64* (f64- 0.0 (mp/log theta)) (f64/ (f64 i) (f64 half)))))
+
+;; Fills a host f32-vec buffer with NeoX RoPE cos or sin table [max_seq, dh/2].
+(def- fill-rope-table ((vec !f32-vec) (p i64) (max-seq i64) (i i64) (half i64) (theta f64) (is-sin bool))
+  -> !f32-vec
+  (cond
+    ((fx>= p max-seq) vec)
+    ((fx>= i half) (fill-rope-table vec (fx+ p 1) max-seq 0 half theta is-sin))
+    (t
+     (let* ((ang (f64* (f64 p) (rope-inv-freq theta i half)))
+            (idx (fx+ (fx* p half) i))
+            ((v1 !f32-vec) (put vec idx (if is-sin (mp/sin ang) (mp/cos ang)))))
+       (fill-rope-table v1 p max-seq (fx+ i 1) half theta is-sin)))))
+
+;; Uploads precomputed f32 RoPE cos and sin tables [max_seq, dh/2] to GPU.
+(def- upload-rope-tables! ((sess rt/RtSession) (max-seq i64) (dh i64)) -> (pair i64 i64) (!io !fs !net !try)
+  (let* ((half (fx/ dh 2))
+         (n (fx* max-seq half))
+         ((cv !f32-vec) (f32-vec-make n 0.0))
+         ((sv !f32-vec) (f32-vec-make n 0.0))
+         (hc (must "upload cos" (rt/rt-upload-f32 sess (fill-rope-table cv 0 max-seq 0 half 500000.0 nil))))
+         (hs (must "upload sin" (rt/rt-upload-f32 sess (fill-rope-table sv 0 max-seq 0 half 500000.0 t)))))
+    (cons hc hs)))
+
+;; Builds a full synthetic Llama-3 model directly on GPU for A100 throughput benchmarking.
+(def- init-synth-model! ((sess rt/RtSession) (c LlamaCfg) (mode str) (max-seq i64))
+  -> ModelW (!io !fs !net !try)
+  (let* ((dt (act-dtype mode))
+         (d (llamacfg-d c))
+         (v (llamacfg-v c))
+         (emb (must "fill emb" (rt/rt-fill sess dt (fx* v d) 0.005)))
+         (layers (init-synth-layers! sess c mode 0 nil))
+         (nw (must "fill nw" (rt/rt-fill sess dt d 1.0)))
+         (lm (if (llamacfg-tied c) emb (must "fill lm" (rt/rt-fill sess dt (fx* v d) 0.005))))
+         (rp (upload-rope-tables! sess max-seq (llamacfg-dh c))))
+    (make-modelw c mode emb layers nw lm (car rp) (cdr rp))))
+
+;; Dispatches one linear projection Y[M, N] = X[M, K] @ W[N, K]^T for dense, W8A16, or W4A16.
+(def- emit-linear! ((sess rt/RtSession) (lw LinW) (x i64) (y i64) (m i64)) -> any (!io !net !try)
+  (let ((mode (linw-mode lw))
+        (n (linw-n lw))
+        (k (linw-k lw)))
+    (cond
+      ((or (equal mode "bf16") (equal mode "f32"))
+       (must "xf-gemm" (xf/xf-gemm! sess x (linw-dense lw) y 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+      ((equal mode "w8a16")
+       (must "quant-w8" (qnt/quant-linear-w8-into! sess x (linw-qpack lw) (linw-qscale lw) y m n k 0 0)))
+      ((equal mode "w4a16")
+       (if (fx<= m 8)
+         (must "w4t-gemv"
+               (w4t/w4t-gemv! sess x (linw-w4t-pack lw) (linw-qscale lw) 0 0 0 y m n k 128))
+         (must "quant-w4-gemm"
+               (qnt/quant-linear-w4-into! sess x (linw-qpack lw) (linw-qscale lw) (linw-qzero lw) y m n k 128 0 0))))
+      (t (error (cat "unknown linear mode: " mode))))))
+
+;; Returns the output dtype produced by emit-linear! for a given mode and row count M.
+(def- linear-out-dtype ((mode str) (m i64)) -> str
+  (cond
+    ((equal mode "f32") "f32")
+    ((equal mode "bf16") "bf16")
+    ((equal mode "w8a16") "f32")
+    ((equal mode "w4a16") (if (fx<= m 8) "bf16" "f32"))
+    (t "f32")))
+
+;; ---------------------------------------------------------------------------
+;; Prefill Execution (Tensor-Core FLASH_ATTN_FWD + Fused XFORM + CUDA Graph)
+;; ---------------------------------------------------------------------------
+
+;; Preallocated activation scratch slots for B=1 prefill of length S (Q/K/V and att are token-major BSHD).
+(struct PrefillBufs
+  (x i64) (h i64) (qkv i64) (q i64) (k i64) (v i64)
+  (lse i64) (att i64) (t-out i64) (ff i64) (ffo i64)
+  (logits i64) (tok-ids i64))
+
+;; Allocates exact-sized scratch buffers for B=1 prefill of length sl.
+(def- alloc-prefill-bufs! ((sess rt/RtSession) (c LlamaCfg) (mode str) (sl i64) (ids (list i64)))
+  -> PrefillBufs (!io !fs !net !try)
+  (let* ((dt (act-dtype mode))
+         (ldt (linear-out-dtype mode sl))
+         (d (llamacfg-d c))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (ff (llamacfg-ff c))
+         (qw (qkv-width c))
+         (bx (must "alloc x" (cg/cg-alloc! sess dt (fx* sl d))))
+         (bh (must "alloc h" (cg/cg-alloc! sess dt (fx* sl d))))
+         (bqkv (must "alloc qkv" (cg/cg-alloc! sess ldt (fx* sl qw))))
+         (bq (must "alloc q_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
+         (bk (must "alloc k_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (bv (must "alloc v_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (blse (must "alloc lse" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (batt (must "alloc att" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
+         (bt (must "alloc t" (cg/cg-alloc! sess ldt (fx* sl d))))
+         (bff (must "alloc ff" (cg/cg-alloc! sess ldt (fx* sl (fx* 2 ff)))))
+         (bffo (must "alloc ffo" (cg/cg-alloc! sess dt (fx* sl ff))))
+         (blg (must "alloc logits" (cg/cg-alloc! sess dt (llamacfg-v c))))
+         (btok (must "upload tok" (rt/rt-upload-i64 sess (i64-vec-from-list ids)))))
+    (make-prefillbufs bx bh bqkv bq bk bv blse batt bt bff bffo blg btok)))
+
+;; Frees all scratch slots owned by PrefillBufs.
+(def- free-prefill-bufs! ((sess rt/RtSession) (pb PrefillBufs)) -> bool (!io !net !try)
+  (free-handle-list! sess
+    (list (prefillbufs-x pb) (prefillbufs-h pb) (prefillbufs-qkv pb)
+          (prefillbufs-q pb) (prefillbufs-k pb) (prefillbufs-v pb)
+          (prefillbufs-lse pb) (prefillbufs-att pb)
+          (prefillbufs-t-out pb) (prefillbufs-ff pb) (prefillbufs-ffo pb)
+          (prefillbufs-logits pb) (prefillbufs-tok-ids pb))))
+
+;; Native-BSHD causal FlashAttention (GAP-2, FLASH_ATTN_FWD ... bshd): Q [S,Hq,Dh] and K/V [S,Hkv,Dh]
+;; are read token-major and O is written as token-major [S, Hq*Dh] rows, so no layout permute is needed.
+(def- flash-attn-fwd-bshd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (lse i64)
+                            (hq i64) (hkv i64) (sl i64) (dh i64)) -> (pair sym any) (!io !net !try)
+  (rt/rt-rpc sess (cat "FLASH_ATTN_FWD " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                       " 0 1 " (str hq) " " (str hkv) " " (str sl) " " (str sl) " " (str dh) " "
+                       (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
+
+;; Rotates Q/K (V copied) from packed QKV rows into contiguous BSHD heads, optionally scatters K/V into
+;; paged pools (slots > 0), then runs native-BSHD FlashAttention straight into the token-major att rows.
+(def- emit-prefill-attn! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
+                          (kp i64) (vp i64) (slots i64)) -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (qw (qkv-width c))
+         (qkv (prefillbufs-qkv pb)))
+    (must "rope q bshd"
+          (xf/xf-rope-fwd! sess (list (xf/xf-at qkv 0) nil nil) (list (prefillbufs-q pb) nil nil)
+                           (modelw-rope-cos mw) (modelw-rope-sin mw)
+                           1 sl h dh 1 0 qw 0 (fx* h dh) nil 0))
+    (must "rope kv bshd"
+          (xf/xf-rope-fwd! sess
+            (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
+            (list (prefillbufs-k pb) (prefillbufs-v pb) nil)
+            (modelw-rope-cos mw) (modelw-rope-sin mw)
+            1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
+    (if (fx> slots 0)
+      (must "prefill paged kv write"
+            (pa/pa-kv-write! sess (prefillbufs-k pb) (prefillbufs-v pb) kp vp slots hkv dh 16))
+      nil)
+    (must "flash-attn-fwd bshd"
+          (flash-attn-fwd-bshd! sess (prefillbufs-q pb) (prefillbufs-k pb) (prefillbufs-v pb)
+                                (prefillbufs-att pb) (prefillbufs-lse pb) h hkv sl dh))))
+
+;; Emits all transformer layers for B=1 prefill of length sl; non-zero slots also fill paged KV pools.
+(def- emit-prefill-layers! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
+                            (ls (list LayerW)) (kps (list i64)) (vps (list i64)) (slots i64))
+  -> any (!io !net !try)
+  (if (null ls)
+    nil
+    (let* ((c (modelw-cfg mw))
+           (lw (car ls))
+           (rest (cdr ls))
+           (d (llamacfg-d c))
+           (ff (llamacfg-ff c))
+           (next-norm (if (null rest) (modelw-norm-w mw) (layerw-attn-norm (car rest)))))
+      (emit-linear! sess (layerw-wqkv lw) (prefillbufs-h pb) (prefillbufs-qkv pb) sl)
+      (emit-prefill-attn! sess mw pb sl (if (null kps) 0 (car kps)) (if (null vps) 0 (car vps)) slots)
+      (emit-linear! sess (layerw-wo lw) (prefillbufs-att pb) (prefillbufs-t-out pb) sl)
+      (must "res-rms-mlp"
+            (xf/xf-residual-rmsnorm-fwd! sess
+              (prefillbufs-t-out pb) (prefillbufs-x pb) nil (layerw-mlp-norm lw)
+              (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
+      (emit-linear! sess (layerw-wgu lw) (prefillbufs-h pb) (prefillbufs-ff pb) sl)
+      (must "swiglu"
+            (xf/xf-swiglu-fwd! sess
+              (xf/xf-at (prefillbufs-ff pb) 0) (xf/xf-at (prefillbufs-ff pb) ff)
+              (prefillbufs-ffo pb) sl ff (fx* 2 ff)))
+      (emit-linear! sess (layerw-wdown lw) (prefillbufs-ffo pb) (prefillbufs-t-out pb) sl)
+      (must "res-rms-next"
+            (xf/xf-residual-rmsnorm-fwd! sess
+              (prefillbufs-t-out pb) (prefillbufs-x pb) nil next-norm
+              (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
+      (emit-prefill-layers! sess mw pb sl rest (if (null kps) nil (cdr kps)) (if (null vps) nil (cdr vps))
+                            slots))))
+
+;; Emits a full B=1 prefill pass (embedding, L layers, last-token lm_head); slots > 0 also fills paged KV.
+(def- emit-prefill! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
+                     (kps (list i64)) (vps (list i64)) (slots i64)) -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (d (llamacfg-d c))
+         (v (llamacfg-v c))
+         (ls (modelw-layers mw)))
+    (must "embed"
+          (xf/xf-embed-fwd-v! sess (modelw-tok-emb mw) (prefillbufs-tok-ids pb) nil
+                              (prefillbufs-x pb) sl d sl sl nil v 0))
+    (must "rms0"
+          (xf/xf-rmsnorm-fwd! sess (prefillbufs-x pb) (layerw-attn-norm (car ls))
+                              (prefillbufs-h pb) nil sl d 0.00001))
+    (emit-prefill-layers! sess mw pb sl ls kps vps slots)
+    ;; lm_head on the final prompt token (row sl - 1)
+    (must "lm_head"
+          (xf/xf-gemm! sess (xf/xf-at (prefillbufs-h pb) (fx* (fx- sl 1) d))
+                       (modelw-lm-head mw) (prefillbufs-logits pb)
+                       1 1 v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))))
+
+;; ---------------------------------------------------------------------------
+;; Continuous-Batching Decode (PagedAttention + FlashDecoding + CUDA Graph)
+;; ---------------------------------------------------------------------------
+
+;; Preallocated activation and PagedAttention KV-cache buffers for batch size B. qkv-a is a cache-dtype
+;; copy of qkv (0 when the projection already emits the cache dtype); pos holds per-sequence RoPE positions.
+(struct DecodeBufs
+  (x i64) (h i64) (qkv i64) (qkv-a i64) (q i64)
+  (att i64) (t-out i64) (ff i64) (ffo i64) (logits i64)
+  (tok-ids i64) (out-ids i64)
+  (k-pools (list i64)) (v-pools (list i64))
+  (slot-map i64) (block-tables i64) (ctx-lens i64) (pos i64)
+  (max-blocks i64))
+
+;; Allocates per-layer paged KV pools [num_blocks, Hkv, 16, Dh] filled with finite values.
+(def- alloc-kv-pools! ((sess rt/RtSession) (dt str) (nl i64) (pool-numel i64) (fill-p bool)
+                       (ks (list i64)) (vs (list i64))) -> (pair (list i64) (list i64)) (!io !net !try)
+  (if (fx<= nl 0)
+    (cons (reverse ks) (reverse vs))
+    (let ((kh (if fill-p
+                (must "fill kpool" (rt/rt-fill sess dt pool-numel 0.005))
+                (must "alloc kpool" (cg/cg-alloc! sess dt pool-numel))))
+          (vh (if fill-p
+                (must "fill vpool" (rt/rt-fill sess dt pool-numel 0.005))
+                (must "alloc vpool" (cg/cg-alloc! sess dt pool-numel)))))
+      (alloc-kv-pools! sess dt (fx- nl 1) pool-numel fill-p (cons kh ks) (cons vh vs)))))
+
+;; Builds per-sequence sequential physical block lists for B sequences with max-blocks each.
+(def- seq-blocks-go ((b i64) (bsz i64) (mb i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= b bsz)
+    (reverse acc)
+    (let ((base (fx* b mb)))
+      (seq-blocks-go (fx+ b 1) bsz mb (cons (iota-range base mb nil) acc)))))
+
+;; Produces the list [start, start + 1, ..., start + count - 1].
+(def- iota-range ((start i64) (count i64) (acc (list i64))) -> (list i64)
+  (if (fx<= count 0)
+    (reverse acc)
+    (iota-range (fx+ start 1) (fx- count 1) (cons start acc))))
+
+;; Repeats integer value x n times into a list.
+(def- repeat-i64 ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 x (fx- n 1) (cons x acc))))
+
+;; Allocates exact-sized decode buffers and paged KV pools for batch B at context length ctx-len.
+(def- alloc-decode-bufs! ((sess rt/RtSession) (c LlamaCfg) (mode str) (bsz i64) (ctx-len i64) (fill-kv bool))
+  -> DecodeBufs (!io !fs !net !try)
+  (let* ((dt (act-dtype mode))
+         (ldt (linear-out-dtype mode bsz))
+         (d (llamacfg-d c))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (ff (llamacfg-ff c))
+         (qw (qkv-width c))
+         (mb (pa/pa-blocks-needed (fx+ ctx-len 16) 16))
+         (nblocks (fx* bsz mb))
+         (pool-numel (fx* (fx* nblocks hkv) (fx* 16 dh)))
+         (pools (alloc-kv-pools! sess dt (llamacfg-nl c) pool-numel fill-kv nil nil))
+         (seqs (seq-blocks-go 0 bsz mb nil))
+         (bt-flat (must "bt flat" (pa/pa-block-table-flat seqs mb)))
+         (pos-list (repeat-i64 ctx-len bsz nil))
+         (slots-list (pa/pa-slot-mapping seqs pos-list 16))
+         (clens-list (repeat-i64 (fx+ ctx-len 1) bsz nil))
+         (tok-list (iota-range 1 bsz nil))
+         (bx (must "alloc dx" (cg/cg-alloc! sess dt (fx* bsz d))))
+         (bh (must "alloc dh" (cg/cg-alloc! sess dt (fx* bsz d))))
+         (bqkv (must "alloc dqkv" (cg/cg-alloc! sess ldt (fx* bsz qw))))
+         (bqa (if (equal ldt dt) 0 (must "alloc dqkv-a" (cg/cg-alloc! sess dt (fx* bsz qw)))))
+         (bq (must "alloc dq" (cg/cg-alloc! sess dt (fx* (fx* bsz h) dh))))
+         (batt (must "alloc datt" (cg/cg-alloc! sess dt (fx* bsz d))))
+         (bt (must "alloc dt" (cg/cg-alloc! sess ldt (fx* bsz d))))
+         (bff (must "alloc dff" (cg/cg-alloc! sess ldt (fx* bsz (fx* 2 ff)))))
+         (bffo (must "alloc dffo" (cg/cg-alloc! sess dt (fx* bsz ff))))
+         (blg (must "alloc dlg" (cg/cg-alloc! sess dt (fx* bsz (llamacfg-v c)))))
+         (btok (must "upload dtok" (rt/rt-upload-i64 sess (i64-vec-from-list tok-list))))
+         (boid (must "alloc doid" (cg/cg-alloc! sess "i64" bsz)))
+         (bsm (must "upload sm" (pa/pa-upload-i32! sess slots-list)))
+         (bbt (must "upload bt" (pa/pa-upload-i32! sess bt-flat)))
+         (bcl (must "upload cl" (pa/pa-upload-i32! sess clens-list)))
+         (bpos (must "upload pos" (pa/pa-upload-i32! sess pos-list))))
+    (make-decodebufs bx bh bqkv bqa bq batt bt bff bffo blg btok boid
+                     (car pools) (cdr pools) bsm bbt bcl bpos mb)))
+
+;; Frees all scratch and paged KV pool handles owned by DecodeBufs.
+(def- free-decode-bufs! ((sess rt/RtSession) (db DecodeBufs)) -> bool (!io !net !try)
+  (free-handle-list! sess (decodebufs-k-pools db))
+  (free-handle-list! sess (decodebufs-v-pools db))
+  (free-handle-list! sess
+    (list (decodebufs-x db) (decodebufs-h db) (decodebufs-qkv db)
+          (decodebufs-qkv-a db) (decodebufs-q db)
+          (decodebufs-att db) (decodebufs-t-out db) (decodebufs-ff db)
+          (decodebufs-ffo db) (decodebufs-logits db)
+          (decodebufs-tok-ids db) (decodebufs-out-ids db)
+          (decodebufs-slot-map db) (decodebufs-block-tables db) (decodebufs-ctx-lens db)
+          (decodebufs-pos db))))
+
+;; Fused GAP-3 ROPE_PAGED_KV_WRITE (NeoX half-split): rotates Q into q-out and K into the paged pools
+;; (V copied) at device-resident positions/slots in ONE launch, replacing 2x XFORM_ROPE + PAGED_KV_WRITE.
+(def- rope-paged-kv-write! ((sess rt/RtSession) (qkv i64) (q-out i64) (kp i64) (vp i64) (cos i64) (sin i64)
+                            (pos i64) (slots i64) (ntok i64) (hq i64) (hkv i64) (dh i64) (ld i64))
+  -> (pair sym any) (!io !net !try)
+  (rt/rt-rpc sess (cat "ROPE_PAGED_KV_WRITE " (str qkv) " " (str q-out) " " (str kp) " " (str vp) " "
+                       (str cos) " " (str sin) " " (str pos) " " (str slots) " " (str ntok) " "
+                       (str hq) " " (str hkv) " " (str dh) " " (str ld) " 16 0")))
+
+;; Decode attention for one layer: casts f32 QKV to the cache dtype when needed, then fused RoPE + paged
+;; K/V write and FlashDecoding split-KV PagedAttention over the block tables.
+(def- emit-decode-attn! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64) (kp i64) (vp i64))
+  -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (qw (qkv-width c))
+         (qa (decodebufs-qkv-a db))
+         (src (if (fx> qa 0) qa (decodebufs-qkv db))))
+    (if (fx> qa 0) (must "dec cast qkv" (xf/xf-cast! sess (decodebufs-qkv db) qa (fx* bsz qw))) nil)
+    (must "rope-paged-kv-write"
+          (rope-paged-kv-write! sess src (decodebufs-q db) kp vp (modelw-rope-cos mw) (modelw-rope-sin mw)
+                                (decodebufs-pos db) (decodebufs-slot-map db) bsz h hkv dh qw))
+    (must "paged-attn-decode"
+          (pa/pa-decode! sess (decodebufs-att db) (decodebufs-q db) kp vp (decodebufs-block-tables db)
+                         (decodebufs-ctx-lens db) bsz h hkv dh 16 (decodebufs-max-blocks db)
+                         (f64/ 1.0 (f64sqrt (f64 dh)))))))
+
+;; Emits all transformer layers for a continuous-batching decode step of batch B (RoPE position on device).
+(def- emit-decode-layers! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64)
+                           (ls (list LayerW)) (kps (list i64)) (vps (list i64))) -> any (!io !net !try)
+  (if (null ls)
+    nil
+    (let* ((c (modelw-cfg mw))
+           (lw (car ls))
+           (rest (cdr ls))
+           (d (llamacfg-d c))
+           (ff (llamacfg-ff c))
+           (next-norm (if (null rest) (modelw-norm-w mw) (layerw-attn-norm (car rest)))))
+      (emit-linear! sess (layerw-wqkv lw) (decodebufs-h db) (decodebufs-qkv db) bsz)
+      (emit-decode-attn! sess mw db bsz (car kps) (car vps))
+      (emit-linear! sess (layerw-wo lw) (decodebufs-att db) (decodebufs-t-out db) bsz)
+      (must "dec res-rms-mlp"
+            (xf/xf-residual-rmsnorm-fwd! sess
+              (decodebufs-t-out db) (decodebufs-x db) nil (layerw-mlp-norm lw)
+              (decodebufs-x db) (decodebufs-h db) nil bsz d 0.00001))
+      (emit-linear! sess (layerw-wgu lw) (decodebufs-h db) (decodebufs-ff db) bsz)
+      (must "dec swiglu"
+            (xf/xf-swiglu-fwd! sess
+              (xf/xf-at (decodebufs-ff db) 0) (xf/xf-at (decodebufs-ff db) ff)
+              (decodebufs-ffo db) bsz ff (fx* 2 ff)))
+      (emit-linear! sess (layerw-wdown lw) (decodebufs-ffo db) (decodebufs-t-out db) bsz)
+      (must "dec res-rms-next"
+            (xf/xf-residual-rmsnorm-fwd! sess
+              (decodebufs-t-out db) (decodebufs-x db) nil next-norm
+              (decodebufs-x db) (decodebufs-h db) nil bsz d 0.00001))
+      (emit-decode-layers! sess mw db bsz rest (cdr kps) (cdr vps)))))
+
+;; Emits one full decode step (embed, L layers with PagedAttention, lm_head, GPU argmax). The RoPE
+;; position, slot mapping and context lengths are read from DecodeBufs device slots at replay time.
+(def- emit-decode-step! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64)) -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (d (llamacfg-d c))
+         (v (llamacfg-v c))
+         (ls (modelw-layers mw)))
+    (must "dec embed"
+          (xf/xf-embed-fwd-v! sess (modelw-tok-emb mw) (decodebufs-tok-ids db) nil
+                              (decodebufs-x db) bsz d 1 1 nil v 0))
+    (must "dec rms0"
+          (xf/xf-rmsnorm-fwd! sess (decodebufs-x db) (layerw-attn-norm (car ls))
+                              (decodebufs-h db) nil bsz d 0.00001))
+    (emit-decode-layers! sess mw db bsz ls (decodebufs-k-pools db) (decodebufs-v-pools db))
+    (must "dec lm_head"
+          (xf/xf-gemm! sess (decodebufs-h db) (modelw-lm-head mw) (decodebufs-logits db)
+                       1 bsz v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "dec argmax"
+          (xf/xf-argmax! sess (decodebufs-logits db) (decodebufs-out-ids db) bsz v 1 nil 0))))
+
+;; ---------------------------------------------------------------------------
+;; Roofline Math & Timing Helpers
+;; ---------------------------------------------------------------------------
+
+;; Computes exact prefill FLOPs matching bench_a100_pt_infer.py.
+(def- prefill-flops ((c LlamaCfg) (sl i64)) -> f64
+  (let* ((d (f64 (llamacfg-d c)))
+         (nl (f64 (llamacfg-nl c)))
+         (h (f64 (llamacfg-h c)))
+         (dh (f64 (llamacfg-dh c)))
+         (ff (f64 (llamacfg-ff c)))
+         (qw (f64 (qkv-width c)))
+         (sf (f64 sl))
+         (lin (f64* (f64* 2.0 sf) (f64* d (f64+ qw (f64+ d (f64* 3.0 ff))))))
+         (attn (f64* (f64* 2.0 (f64* sf sf)) (f64* h dh)))
+         (lm (f64* 2.0 (f64* d (f64 (llamacfg-v c))))))
+    (f64+ (f64* nl (f64+ lin attn)) lm)))
+
+;; Computes algorithmic HBM bytes read per decode step (weights + KV cache).
+(def- decode-bytes-read ((c LlamaCfg) (mode str) (bsz i64) (ctx-len i64)) -> f64
+  (let* ((d (f64 (llamacfg-d c)))
+         (nl (f64 (llamacfg-nl c)))
+         (hkv (f64 (llamacfg-hkv c)))
+         (dh (f64 (llamacfg-dh c)))
+         (ff (f64 (llamacfg-ff c)))
+         (qw (f64 (qkv-width c)))
+         (wb (cond ((equal mode "f32") 4.0)
+                   ((equal mode "bf16") 2.0)
+                   ((equal mode "w8a16") 1.0)
+                   ((equal mode "w4a16") 0.53125)
+                   (t 2.0)))
+         (ab (if (equal mode "f32") 4.0 2.0))
+         (layer-params (f64* nl (f64* d (f64+ qw (f64+ d (f64* 3.0 ff))))))
+         (norm-params (f64* (f64+ (f64* 2.0 nl) 1.0) d))
+         (lm-params (f64* (f64 (llamacfg-v c)) d))
+         (w-bytes (f64+ (f64* layer-params wb) (f64* (f64+ norm-params lm-params) ab)))
+         (kv-bytes (f64* (f64 bsz)
+                         (f64* nl (f64* 2.0 (f64* hkv (f64* (f64 (fx+ ctx-len 1)) (f64* dh ab))))))))
+    (f64+ w-bytes kv-bytes)))
+
+;; Computes decode FLOPs per step for batch B at context length ctx-len.
+(def- decode-flops ((c LlamaCfg) (bsz i64) (ctx-len i64)) -> f64
+  (let* ((d (f64 (llamacfg-d c)))
+         (nl (f64 (llamacfg-nl c)))
+         (h (f64 (llamacfg-h c)))
+         (dh (f64 (llamacfg-dh c)))
+         (ff (f64 (llamacfg-ff c)))
+         (qw (f64 (qkv-width c)))
+         (lin (f64* 2.0 (f64* d (f64+ qw (f64+ d (f64* 3.0 ff))))))
+         (attn (f64* 4.0 (f64* h (f64* dh (f64 (fx+ ctx-len 1))))))
+         (lm (f64* 2.0 (f64* d (f64 (llamacfg-v c))))))
+    (f64* (f64 bsz) (f64+ (f64* nl (f64+ lin attn)) lm))))
+
+;; Inserts f64 x into an ascending sorted list for exact median computation.
+(def- insert-sorted-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-sorted-f64 x (cdr xs))))))
+
+;; Returns the k-th element (0-indexed) of a non-empty f64 list.
+(def- nth-f64 ((xs (list f64)) (k i64)) -> f64
+  (if (or (fx<= k 0) (null (cdr xs))) (car xs) (nth-f64 (cdr xs) (fx- k 1))))
+
+;; Collects n individually synchronized single-replay CUDA event timings into a sorted list.
+(def- collect-synced-ms! ((sess rt/RtSession) (gid i64) (rem i64) (acc (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= rem 0)
+    acc
+    (let* ((_r (must "cg single" (cg/cg-run! sess gid t 1)))
+           (ms (info-f64! sess "last_batch_ms")))
+      (collect-synced-ms! sess gid (fx- rem 1) (insert-sorted-f64 ms acc)))))
+
+;; Times a captured CUDA Graph with BOTH back-to-back event mean and synced single-replay median.
+;; Matches PyTorch time_cuda_dual identically.
+(def- time-cgraph! ((sess rt/RtSession) (gid i64) (warm i64) (iters i64)) -> (pair f64 f64) (!io !net !try)
+  (must "cg warm" (cg/cg-run! sess gid t warm))
+  (let* ((_r (must "cg run" (cg/cg-run! sess gid t iters)))
+         (gpu-mean-ms (info-f64! sess "last_batch_ms"))
+         (sorted (collect-synced-ms! sess gid iters nil))
+         (mid (fx/ iters 2))
+         (med-ms (if (fx= (fxmod iters 2) 1)
+                   (nth-f64 sorted mid)
+                   (f64* 0.5 (f64+ (nth-f64 sorted (fx- mid 1)) (nth-f64 sorted mid))))))
+    (cons gpu-mean-ms med-ms)))
+
+;; Benchmarks prefill for one sequence length and returns a JSON fragment.
+(def- bench-prefill-one! ((sess rt/RtSession) (mw ModelW) (sl i64) (iters i64)) -> str (!io !fs !net !try)
+  (let* ((c (modelw-cfg mw))
+         (mode (modelw-mode mw))
+         (pb (alloc-prefill-bufs! sess c mode sl (iota-range 1 sl nil)))
+         ;; Eager warmup before CUDA Graph capture
+         (_w (emit-prefill! sess mw pb sl nil nil 0))
+         (_s (must "sync pre" (rt/rt-sync sess)))
+         (_cb (must "cg begin pre" (cg/cg-begin! sess)))
+         (_ce (emit-prefill! sess mw pb sl nil nil 0))
+         (gid (must "cg end pre" (cg/cg-end! sess)))
+         (tm (time-cgraph! sess gid 3 iters))
+         (gpu-ms (car tm))
+         (med-ms (cdr tm))
+         (tok-s (if (f64> gpu-ms 0.0) (f64/ (f64* (f64 sl) 1000.0) gpu-ms) 0.0))
+         (tflops (if (f64> gpu-ms 0.0) (f64/ (prefill-flops c sl) (f64* gpu-ms 1000000000.0)) 0.0))
+         (peak (if (equal mode "f32") 19.5 312.0))
+         (pct (f64* 100.0 (f64/ tflops peak))))
+    (must "cg free pre" (cg/cg-free! sess gid))
+    (free-prefill-bufs! sess pb)
+    (print (cat "  [ALN] " (llamacfg-name c) " " mode " prefill S=" (str sl)
+                ": cg_gpu=" (f4 gpu-ms) " ms (med=" (f4 med-ms) " ms) | "
+                (f2 tok-s) " tok/s | " (f2 tflops) " TF/s (" (f2 pct) "%)"))
+    (cat "\"s" (str sl) "\":{\"seq_len\":" (str sl)
+         ",\"cudagraph_gpu_ms\":" (f4 gpu-ms)
+         ",\"synced_median_ms\":" (f4 med-ms)
+         ",\"cudagraph_tok_s\":" (f2 tok-s)
+         ",\"tflops\":" (f2 tflops)
+         ",\"tc_pct\":" (f2 pct) "}")))
+
+;; Benchmarks continuous-batching PagedAttention decode for one batch size and returns JSON.
+(def- bench-decode-one! ((sess rt/RtSession) (mw ModelW) (bsz i64) (ctx-len i64) (iters i64))
+  -> str (!io !fs !net !try)
+  (let* ((c (modelw-cfg mw))
+         (mode (modelw-mode mw))
+         (db (alloc-decode-bufs! sess c mode bsz ctx-len t))
+         ;; Eager warmup before CUDA Graph capture
+         (_w (emit-decode-step! sess mw db bsz))
+         (_s (must "sync dec" (rt/rt-sync sess)))
+         (_cb (must "cg begin dec" (cg/cg-begin! sess)))
+         (_ce (emit-decode-step! sess mw db bsz))
+         (gid (must "cg end dec" (cg/cg-end! sess)))
+         (tm (time-cgraph! sess gid 5 iters))
+         (gpu-ms (car tm))
+         (med-ms (cdr tm))
+         (tok-s (if (f64> gpu-ms 0.0) (f64/ (f64* (f64 bsz) 1000.0) gpu-ms) 0.0))
+         (bytes (decode-bytes-read c mode bsz ctx-len))
+         (hbm-gbs (if (f64> gpu-ms 0.0) (f64/ bytes (f64* gpu-ms 1000000.0)) 0.0))
+         (hbm-pct (f64* 100.0 (f64/ hbm-gbs 2039.0)))
+         (tflops (if (f64> gpu-ms 0.0) (f64/ (decode-flops c bsz ctx-len) (f64* gpu-ms 1000000000.0)) 0.0))
+         (peak (if (equal mode "f32") 19.5 312.0))
+         (tc-pct (f64* 100.0 (f64/ tflops peak))))
+    (must "cg free dec" (cg/cg-free! sess gid))
+    (free-decode-bufs! sess db)
+    (print (cat "  [ALN] " (llamacfg-name c) " " mode " decode B=" (str bsz) " ctx=" (str ctx-len)
+                ": cg_gpu=" (f4 gpu-ms) " ms (med=" (f4 med-ms) " ms) | " (f2 tok-s) " tok/s | "
+                (f2 hbm-gbs) " GB/s (" (f2 hbm-pct) "% HBM) | " (f2 tflops) " TF/s"))
+    (cat "\"b" (str bsz) "\":{\"batch\":" (str bsz) ",\"ctx_len\":" (str ctx-len)
+         ",\"step_ms\":" (f4 gpu-ms) ",\"synced_median_ms\":" (f4 med-ms)
+         ",\"tpot_ms\":" (f4 gpu-ms) ",\"tok_s\":" (f2 tok-s)
+         ",\"bytes_read_gb\":" (f4 (f64/ bytes 1000000000.0))
+         ",\"hbm_bw_gbs\":" (f2 hbm-gbs) ",\"hbm_bw_pct\":" (f2 hbm-pct)
+         ",\"tflops\":" (f4 tflops) ",\"tc_pct\":" (f2 tc-pct) "}")))
+
+;; Benchmarks one (model, mode) pair across prefill lengths and decode batches, checking leaks.
+(def- bench-model-mode! ((sess rt/RtSession) (c LlamaCfg) (mode str) (ctx-len i64) (iters i64))
+  -> str (!io !fs !net !try)
+  (let* ((max-seq (if (fx> (fx+ ctx-len 64) 1024) (fx+ ctx-len 64) 1024))
+         (_chk (if (or (fx< ctx-len 1) (fx>= (fx+ ctx-len 1) max-seq))
+                 (error (cat "invalid --ctx-len (must satisfy 1 <= ctx_len < max_seq): " (str ctx-len)))
+                 nil))
+         (mw (init-synth-model! sess c mode max-seq))
+         (p128 (bench-prefill-one! sess mw 128 iters))
+         (p512 (bench-prefill-one! sess mw 512 iters))
+         (d1 (bench-decode-one! sess mw 1 ctx-len iters))
+         (d8 (bench-decode-one! sess mw 8 ctx-len iters))
+         (d32 (bench-decode-one! sess mw 32 ctx-len iters))
+         (_fm (free-modelw! sess mw))
+         (ah (info-int! sess "active_handles")))
+    (if (not (fx= ah 0))
+      (error (cat "HANDLE LEAK after " (llamacfg-name c) " " mode ": active_handles=" (str ah)))
+      nil)
+    (cat "\"" mode "\":{\"prefill\":{" p128 "," p512 "},\"decode\":{" d1 "," d8 "," d32
+         "},\"active_handles_after\":0}")))
+
+;; Runs all requested modes for one Llama-3 model and returns its JSON object fragment.
+(def- bench-model-modes! ((sess rt/RtSession) (c LlamaCfg) (modes (list str)) (ctx-len i64)
+                          (iters i64) (acc (list str))) -> str (!io !fs !net !try)
+  (if (null modes)
+    (cat "\"" (llamacfg-name c) "\":{" (string-join (reverse acc) ",") "}")
+    (let ((frag (bench-model-mode! sess c (car modes) ctx-len iters)))
+      (bench-model-modes! sess c (cdr modes) ctx-len iters (cons frag acc)))))
+
+;; Runs all requested Llama-3 models sequentially and joins their JSON fragments.
+(def- bench-all-models! ((sess rt/RtSession) (models (list str)) (modes (list str)) (ctx-len i64)
+                         (iters i64) (acc (list str))) -> str (!io !fs !net !try)
+  (if (null models)
+    (string-join (reverse acc) ",")
+    (let ((c (cfg-of (car models))))
+      (if (null c)
+        (error (cat "unknown model: " (car models)))
+        (let ((frag (bench-model-modes! sess c modes ctx-len iters nil)))
+          (bench-all-models! sess (cdr models) modes ctx-len iters (cons frag acc)))))))
+
+;; ---------------------------------------------------------------------------
+;; Shared-Weight Numerical Parity vs PyTorch (FP32, BF16, W8A16, W4A16)
+;; ---------------------------------------------------------------------------
+
+;; Copies bytes [i, n) of a binary string into an affine u8-vec.
+(def- str->u8-go ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let (((o1 !u8-vec) (put out i (byte raw i))))
+      (str->u8-go raw o1 (fx+ i 1) n))))
+
+;; Decodes raw little-endian f32 bytes into an f32-vec.
+(def- bytes->f32v ((raw str)) -> f32-vec
+  (let (((u !u8-vec) (u8-vec-make (len raw) 0)))
+    (bc/unpack-f32-vec-le (str->u8-go raw u 0 (len raw)))))
+
+;; Streams <=16M-element f32 chunk files w_<name>.c<i>.f32 into a GPU slot cast to dst-dt.
+(def- upload-chunks-go! ((sess rt/RtSession) (cdir str) (tname str) (dst i64) (off i64) (total i64)
+                         (ci i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= off total)
+    t
+    (let* ((chunk-cap 16777216)
+           (rem (fx- total off))
+           (cnt (if (fx< rem chunk-cap) rem chunk-cap))
+           (raw (read-file (cat cdir "/w_" tname ".c" (str ci) ".f32")))
+           (hf (must "upload chunk f32" (rt/rt-upload-bytes sess "f32" cnt raw))))
+      (must "cast chunk" (xf/xf-cast! sess hf (xf/xf-at dst off) cnt))
+      (must "free chunk f32" (rt/rt-free sess hf))
+      (upload-chunks-go! sess cdir tname dst (fx+ off cnt) total (fx+ ci 1)))))
+
+;; Allocates a GPU tensor of dtype dst-dt and streams all chunks of w_<tname>.c*.f32 into it.
+(def- upload-tensor-chunks! ((sess rt/RtSession) (cdir str) (tname str) (n i64) (dst-dt str))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (let ((dst (must "alloc chunk dst" (cg/cg-alloc! sess dst-dt n))))
+    (upload-chunks-go! sess cdir tname dst 0 n 0)
+    dst))
+
+;; Loads one linear weight matrix from chunked f32 files and packs it for mode.
+(def- upload-linw-chunks! ((sess rt/RtSession) (cdir str) (tname str) (n i64) (k i64) (mode str))
+  -> LinW (!io !fs !fs-ro !net !try)
+  (let* ((src-dt (if (equal mode "f32") "f32" "bf16"))
+         (hw (upload-tensor-chunks! sess cdir tname (fx* n k) src-dt)))
+    (pack-linw-from-gpu! sess mode hw n k t)))
+
+;; Loads parity transformer layers [l, nl) from chunked tensor files.
+(def- load-parity-layers! ((sess rt/RtSession) (c LlamaCfg) (mode str) (cdir str)
+                           (l i64) (acc (list LayerW))) -> (list LayerW) (!io !fs !fs-ro !net !try)
+  (if (fx>= l (llamacfg-nl c))
+    (reverse acc)
+    (let* ((dt (act-dtype mode))
+           (d (llamacfg-d c))
+           (ff (llamacfg-ff c))
+           (qw (qkv-width c))
+           (p (cat "l" (str l) "."))
+           (an (upload-tensor-chunks! sess cdir (cat p "attn_norm") d dt))
+           (wqkv (upload-linw-chunks! sess cdir (cat p "wqkv") qw d mode))
+           (wo (upload-linw-chunks! sess cdir (cat p "wo") d d mode))
+           (mn (upload-tensor-chunks! sess cdir (cat p "mlp_norm") d dt))
+           (wgu (upload-linw-chunks! sess cdir (cat p "wgu") (fx* 2 ff) d mode))
+           (wdown (upload-linw-chunks! sess cdir (cat p "wdown") d ff mode)))
+      (load-parity-layers! sess c mode cdir (fx+ l 1)
+                           (cons (make-layerw an wqkv wo mn wgu wdown) acc)))))
+
+;; Loads a complete parity ModelW from PyTorch's chunked f32 tensor files.
+(def- load-parity-model! ((sess rt/RtSession) (c LlamaCfg) (mode str) (cdir str) (max-seq i64))
+  -> ModelW (!io !fs !fs-ro !net !try)
+  (let* ((dt (act-dtype mode))
+         (d (llamacfg-d c))
+         (v (llamacfg-v c))
+         (half (fx/ (llamacfg-dh c) 2))
+         (emb (upload-tensor-chunks! sess cdir "tok_emb" (fx* v d) dt))
+         (layers (load-parity-layers! sess c mode cdir 0 nil))
+         (nw (upload-tensor-chunks! sess cdir "norm_w" d dt))
+         (lm (upload-tensor-chunks! sess cdir "lm_head" (fx* v d) dt))
+         (rcos (upload-tensor-chunks! sess cdir "rope_cos" (fx* max-seq half) "f32"))
+         (rsin (upload-tensor-chunks! sess cdir "rope_sin" (fx* max-seq half) "f32")))
+    (make-modelw c mode emb layers nw lm rcos rsin)))
+
+;; Downloads logits slot (bf16 or f32) as raw f32 bytes of length v*4.
+(def- download-logits-f32-bytes! ((sess rt/RtSession) (lg i64) (mode str) (v i64))
+  -> str (!io !fs-ro !net !try)
+  (if (equal mode "f32")
+    (must "dl lg f32" (rt/rt-download-bytes sess lg))
+    (let* ((tmp (must "alloc lg f32" (cg/cg-alloc! sess "f32" v)))
+           (_c (must "cast lg->f32" (xf/xf-cast! sess lg tmp v)))
+           (raw (must "dl lg cast" (rt/rt-download-bytes sess tmp))))
+      (must "free lg tmp" (rt/rt-free sess tmp))
+      raw)))
+
+;; Computes max |a[i] - b[boff+i]| over i < n (returns 1e30 on NaN).
+(def- max-abs-diff ((a f32-vec) (b f32-vec) (boff i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((dd (f64- (f32-vec-ref a i) (f32-vec-ref b (fx+ boff i))))
+           (ad (if (f64< dd 0.0) (f64- 0.0 dd) dd)))
+      (if (not (f64= ad ad))
+        1.0e30
+        (max-abs-diff a b boff (fx+ i 1) n (if (f64> ad acc) ad acc))))))
+
+;; Returns argmax index of an f32-vec [0, n).
+(def- vec-argmax ((v f32-vec) (i i64) (n i64) (best-i i64) (best-v f64)) -> i64
+  (if (fx>= i n)
+    best-i
+    (let ((val (f32-vec-ref v i)))
+      (if (f64> val best-v)
+        (vec-argmax v (fx+ i 1) n i val)
+        (vec-argmax v (fx+ i 1) n best-i best-v)))))
+
+;; Runs n-dec teacher-forced decode steps using PagedAttention and records logits + top-1 tokens.
+(def- run-parity-decode-loop! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (refd f32-vec)
+                               (prompt-len i64) (j i64) (n-dec i64)
+                               (mx f64) (raw-acc (list str)) (toks (list i64)))
+  -> (pair f64 (pair (list str) (list i64))) (!io !fs !fs-ro !net !try)
+  (if (fx>= j n-dec)
+    (cons mx (cons (reverse raw-acc) (reverse toks)))
+    (let* ((pos (fx+ prompt-len j))
+           (cur-tok (fx+ 1 (fxmod (fx+ (fx* pos 13) 7) 1024)))
+           (c (modelw-cfg mw))
+           (v (llamacfg-v c))
+           ;; Update input token, RoPE pos=[pos], slot_mapping=[pos], context_lens=[pos+1]
+           (up-tok (must "up tok" (rt/rt-upload-i64 sess (i64-vec-from-list (list cur-tok)))))
+           (_ct (must "copy tok" (cg/cg-copy-into! sess up-tok (decodebufs-tok-ids db))))
+           (_ft (must "free up tok" (rt/rt-free sess up-tok)))
+           (_us (must "up slot" (pa/pa-update-i32! sess (decodebufs-slot-map db) (list pos))))
+           (_uc (must "up clen" (pa/pa-update-i32! sess (decodebufs-ctx-lens db) (list (fx+ pos 1)))))
+           (_up (must "up pos" (pa/pa-update-i32! sess (decodebufs-pos db) (list pos))))
+           (_em (emit-decode-step! sess mw db 1))
+           (_sy (must "sync step" (rt/rt-sync sess)))
+           (raw (download-logits-f32-bytes! sess (decodebufs-logits db) (modelw-mode mw) v))
+           (lv (bytes->f32v raw))
+           (dj (max-abs-diff lv refd (fx* j v) 0 v 0.0))
+           (next-tok (vec-argmax lv 1 v 0 (f32-vec-ref lv 0))))
+      (run-parity-decode-loop! sess mw db refd prompt-len (fx+ j 1) n-dec
+                               (if (f64> dj mx) dj mx) (cons raw raw-acc) (cons next-tok toks)))))
+
+;; Generates deterministic prompt token IDs with offset base matching bench_a100_pt_infer.py.
+(def- parity-prompt-ids-off ((base i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (parity-prompt-ids-off base (fx+ i 1) n
+                           (cons (fx+ 1 (fxmod (fx+ (fx* (fx+ base i) 13) 7) 1024)) acc))))
+
+;; Prefills B=8 distinct prompts into 8 disjoint paged KV block ranges for multi-sequence decode parity.
+(def- parity-prefill-b8-go! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (b i64) (plen i64))
+  -> bool (!io !fs !net !try)
+  (if (fx>= b 8)
+    t
+    (let* ((c (modelw-cfg mw))
+           (mode (modelw-mode mw))
+           (mb (decodebufs-max-blocks db))
+           (base-slot (fx* (fx* b mb) 16))
+           (pids (parity-prompt-ids-off (fx* b 41) 0 plen nil))
+           (pb (alloc-prefill-bufs! sess c mode plen pids))
+           (slots (must "up b8 pre slots" (pa/pa-upload-i32! sess (iota-range base-slot plen nil)))))
+      (emit-prefill! sess mw pb plen (decodebufs-k-pools db) (decodebufs-v-pools db) slots)
+      (free-handle-list! sess (list slots))
+      (free-prefill-bufs! sess pb)
+      (parity-prefill-b8-go! sess mw db (fx+ b 1) plen))))
+
+;; Builds the 8 distinct decode token IDs for B=8 PagedAttention parity matching bench_a100_pt_infer.py.
+(def- b8-dec-toks-go ((b i64) (plen i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b 8)
+    (reverse acc)
+    (b8-dec-toks-go (fx+ b 1) plen
+                    (cons (fx+ 1 (fxmod (fx+ (fx* (fx+ plen (fx+ (fx* b 29) 5)) 17) 3) 1024)) acc))))
+
+;; Builds the 8 physical KV write slot indices at position plen for B=8 distinct block ranges.
+(def- b8-dec-slots-go ((b i64) (mb i64) (plen i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b 8)
+    (reverse acc)
+    (b8-dec-slots-go (fx+ b 1) mb plen (cons (fx+ (fx* (fx* b mb) 16) plen) acc))))
+
+;; Runs S=128 FlashAttention+M>8 GEMM prefill parity and B=8 distinct-block PagedAttention decode parity.
+(def- run-parity-ext-s128-b8! ((sess rt/RtSession) (mw ModelW) (cdir str) (tol f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (modelw-cfg mw))
+         (mode (modelw-mode mw))
+         (v (llamacfg-v c))
+         ;; 1. S=128 FlashAttention + M=128 (>8) W4/W8 GEMM prefill parity
+         (p128-ids (parity-prompt-ids-off 0 0 128 nil))
+         (pb128 (alloc-prefill-bufs! sess c mode 128 p128-ids))
+         (_em128 (emit-prefill! sess mw pb128 128 nil nil 0))
+         (_sy128 (must "sync s128" (rt/rt-sync sess)))
+         (raw128 (download-logits-f32-bytes! sess (prefillbufs-logits pb128) mode v))
+         (v128 (bytes->f32v raw128))
+         (ref128 (bytes->f32v (read-file (cat cdir "/pt_prefill128_" mode ".f32"))))
+         (d128 (max-abs-diff v128 ref128 0 0 v 0.0))
+         (_w128 (write-file (cat cdir "/aln_prefill128_" mode ".f32") raw128))
+         (_f128 (free-prefill-bufs! sess pb128))
+         ;; 2. B=8 distinct-prompt, distinct-block-table PagedAttention decode parity
+         (plen 16)
+         (db8 (alloc-decode-bufs! sess c mode 8 (fx+ plen 2) nil))
+         (_pf8 (parity-prefill-b8-go! sess mw db8 0 plen))
+         (up-t8 (must "up b8 toks" (rt/rt-upload-i64 sess (i64-vec-from-list (b8-dec-toks-go 0 plen nil)))))
+         (_cp8 (must "cp b8 toks" (cg/cg-copy-into! sess up-t8 (decodebufs-tok-ids db8))))
+         (_ft8 (must "free up b8" (rt/rt-free sess up-t8)))
+         (_us8 (must "up b8 slots" (pa/pa-update-i32! sess (decodebufs-slot-map db8)
+                                                      (b8-dec-slots-go 0 (decodebufs-max-blocks db8) plen nil))))
+         (_uc8 (must "up b8 clens" (pa/pa-update-i32! sess (decodebufs-ctx-lens db8)
+                                                      (repeat-i64 (fx+ plen 1) 8 nil))))
+         (_up8 (must "up b8 pos" (pa/pa-update-i32! sess (decodebufs-pos db8) (repeat-i64 plen 8 nil))))
+         (_em8 (emit-decode-step! sess mw db8 8))
+         (_sy8 (must "sync b8" (rt/rt-sync sess)))
+         (rawb8 (download-logits-f32-bytes! sess (decodebufs-logits db8) mode (fx* 8 v)))
+         (vb8 (bytes->f32v rawb8))
+         (refb8 (bytes->f32v (read-file (cat cdir "/pt_b8_" mode ".f32"))))
+         (db8-diff (max-abs-diff vb8 refb8 0 0 (fx* 8 v) 0.0)))
+    (write-file (cat cdir "/aln_b8_" mode ".f32") rawb8)
+    (free-decode-bufs! sess db8)
+    (print (cat "    [ALN-PARITY-EXT] " (llamacfg-name c) " " mode
+                ": s128_max_abs=" (f64->str d128) " b8_paged_max_abs=" (f64->str db8-diff)))
+    (and (f64< d128 tol) (f64< db8-diff tol))))
+
+;; Computes the top-1 minus top-2 logit margin of v[0..n) for exact tie detection.
+(def- top2-margin-go ((v f32-vec) (i i64) (n i64) (m1 f64) (m2 f64)) -> f64
+  (if (fx>= i n)
+    (f64- m1 m2)
+    (let ((x (f32-vec-ref v i)))
+      (cond
+        ((f64> x m1) (top2-margin-go v (fx+ i 1) n x m1))
+        ((f64> x m2) (top2-margin-go v (fx+ i 1) n m1 x))
+        (t (top2-margin-go v (fx+ i 1) n m1 m2))))))
+
+;; Runs shared-weight prefill + teacher-forced decode parity against PyTorch for one config and mode.
+(def- run-parity-case! ((sess rt/RtSession) (pdir str) (cname str) (mode str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c0 (cfg-of cname))
+         (c (if (null c0) (error (cat "unknown parity config: " cname)) c0))
+         (cdir (cat pdir "/" cname))
+         (prompt-len 16)
+         (n-dec 8)
+         (max-seq 160)
+         (pids (parity-prompt-ids-off 0 0 prompt-len nil))
+         (refp (bytes->f32v (read-file (cat cdir "/pt_prefill_" mode ".f32"))))
+         (refd (bytes->f32v (read-file (cat cdir "/pt_decode_" mode ".f32"))))
+         (mw (load-parity-model! sess c mode cdir max-seq))
+         (pb (alloc-prefill-bufs! sess c mode prompt-len pids))
+         (db (alloc-decode-bufs! sess c mode 1 (fx+ prompt-len n-dec) nil))
+         (pre-slots (must "up pre slots" (pa/pa-upload-i32! sess (iota-range 0 prompt-len nil))))
+         (v (llamacfg-v c)))
+    ;; Native-BSHD FlashAttention prefill that also scatters prompt K/V into the paged KV pools
+    (emit-prefill! sess mw pb prompt-len (decodebufs-k-pools db) (decodebufs-v-pools db) pre-slots)
+    (must "p sync" (rt/rt-sync sess))
+    (let* ((pre-raw (download-logits-f32-bytes! sess (prefillbufs-logits pb) mode v))
+           (pre-v (bytes->f32v pre-raw))
+           (pre-diff (max-abs-diff pre-v refp 0 0 v 0.0))
+           (pt-tok0 (vec-argmax refp 1 v 0 (f32-vec-ref refp 0)))
+           (aln-tok0 (vec-argmax pre-v 1 v 0 (f32-vec-ref pre-v 0)))
+           (dres (run-parity-decode-loop! sess mw db refd prompt-len 0 n-dec 0.0 nil nil))
+           (dec-diff (car dres))
+           (dec-raws (car (cdr dres)))
+           (tol (if (equal mode "f32") 0.0005 0.15))
+           (margin (top2-margin-go refp 0 v -1.0e30 -1.0e30))
+           (top1-ok (or (fx= pt-tok0 aln-tok0) (not (f64> margin (f64* 2.0 pre-diff)))))
+           (ext-ok (if (equal cname "parity_1b_dh64")
+                     (run-parity-ext-s128-b8! sess mw cdir tol)
+                     t))
+           (ok (and top1-ok (f64< pre-diff tol) (f64< dec-diff tol) ext-ok)))
+      (write-file (cat cdir "/aln_prefill_" mode ".f32") pre-raw)
+      (write-file (cat cdir "/aln_decode_" mode ".f32") (apply cat dec-raws))
+      (free-handle-list! sess (list pre-slots))
+      (free-prefill-bufs! sess pb)
+      (free-decode-bufs! sess db)
+      (free-modelw! sess mw)
+      (let ((ah (info-int! sess "active_handles")))
+        (if (not (fx= ah 0))
+          (error (cat "PARITY HANDLE LEAK " cname " " mode ": active_handles=" (str ah)))
+          nil))
+      (print (cat "  [ALN-PARITY] " cname " " mode
+                  ": prefill_max_abs=" (f64->str pre-diff)
+                  " decode_max_abs=" (f64->str dec-diff)
+                  " top1_prefill=" (str aln-tok0) "(pt=" (str pt-tok0) ")"
+                  " active_handles=0 ok=" (if ok "true" "false")))
+      ok)))
+
+;; ---------------------------------------------------------------------------
+;; CLI Argument Parsing & Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Returns user arguments after "--" or the raw tail of sys-argv.
+(def- cli-args ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    (t (cli-args (cdr xs)))))
+
+;; Looks up a "--flag value" pair in argv, returning default-val if absent.
+(def- cli-opt ((args (list str)) (flag str) (default-val str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) default-val)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-opt (cdr args) flag default-val))))
+
+;; Splits a comma-separated string into non-empty tokens.
+(def- split-csv ((raw str)) -> (list str)
+  (if (fx= (len raw) 0) nil (s/split-str raw ",")))
+
+;; Runs parity across all (config, mode) pairs in the list.
+(def- run-parity-pairs! ((sess rt/RtSession) (pdir str) (pairs (list (pair str str))) (all-ok bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null pairs)
+    all-ok
+    (let ((ok (run-parity-case! sess pdir (car (car pairs)) (cdr (car pairs)))))
+      (run-parity-pairs! sess pdir (cdr pairs) (and all-ok ok)))))
+
+;; Entry point supporting --mode bench and --mode parity.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((raw-args (cli-args (sys-argv)))
+         (args (if (null raw-args) (cdr (sys-argv)) raw-args))
+         (run-mode (cli-opt args "--mode" "bench"))
+         (rt-bin (cli-opt args "--rt" "ext/ml/build/alien-ml-rt"))
+         (models (split-csv (cli-opt args "--models" "llama3_1b,llama3_3b,llama3_8b")))
+         (dtypes (split-csv (cli-opt args "--dtypes" "bf16,f32,w8a16,w4a16")))
+         (ctx-len (or (s/parse-int-strict (cli-opt args "--ctx-len" "128")) 128))
+         (iters (or (s/parse-int-strict (cli-opt args "--iters" "15")) 15))
+         (out-json (cli-opt args "--out-json" ""))
+         (pdir (cli-opt args "--parity-dir" "./parity_tmp"))
+         (sess-r (rt/rt-start-device rt-bin "cuda" 0)))
+    (if (eq (car sess-r) 'err)
+      (progn
+        (print (cat "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (" (str (cdr sess-r)) ")"))
+        0)
+      (let* ((sess (cdr sess-r))
+             (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
+             (_qw (must "quant warmup" (qnt/quant-warmup! sess)))
+             (sm-arch (info-str! sess "sm_arch")))
+        (print (cat "=== [ALN A100-80GB] sm_arch=" sm-arch " | ctx=" (str ctx-len) " | mode=" run-mode " ==="))
+        (if (equal run-mode "parity")
+          (let* ((pairs (list (cons "parity_1b_dh64" "f32")
+                              (cons "parity_1b_dh64" "bf16")
+                              (cons "parity_1b_dh64" "w8a16")
+                              (cons "parity_1b_dh64" "w4a16")
+                              (cons "parity_3b_dh128" "f32")
+                              (cons "parity_3b_dh128" "bf16")
+                              (cons "parity_8b_dh128" "bf16")))
+                 (ok (run-parity-pairs! sess pdir pairs t))
+                 (ah (info-int! sess "active_handles")))
+            (rt/rt-stop sess)
+            (if (and ok (fx= ah 0)) 0 1))
+          (let* ((runs-json (bench-all-models! sess models dtypes ctx-len iters nil))
+                 (ah (info-int! sess "active_handles"))
+                 (full-json (cat "{\"backend\":\"alien-ml-cuda\",\"sm_arch\":\"" sm-arch
+                                 "\",\"hbm_peak_gbs\":2039.0,\"tc_bf16_peak_tflops\":312.0"
+                                 ",\"fp32_peak_tflops\":19.5"
+                                 ",\"attn_path\":{\"prefill\":\"FLASH_ATTN_FWD bshd\""
+                                 ",\"decode\":\"ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE\"}"
+                                 ",\"active_handles_end\":" (str ah)
+                                 ",\"runs\":{" runs-json "}}\n")))
+            (rt/rt-stop sess)
+            (if (not (fx= ah 0))
+              (error (cat "FINAL HANDLE LEAK: active_handles=" (str ah)))
+              nil)
+            (if (fx> (len out-json) 0)
+              (progn
+                (write-file out-json full-json)
+                (print (cat "Wrote ALN results to " out-json)))
+              nil)
+            0))))))
+
+;; Exposes main for alien-run script execution.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

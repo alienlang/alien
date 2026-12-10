@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Feature 2: nullable (? T) and flow-sensitive predicate narrowing.
+(struct t7-pt (x i64) (y i64))
+
+(def find-name ((id i64)) -> (? str)
+  (if (= id 1) "alice" nil))
+
+(def nested-opt ((v (? (? i64)))) -> i64
+  (if (not (null v)) (+ v 10) 0))
+
+(def or-default ((s (? str))) -> str
+  (or s "fallback"))
+
+(def cond-narrow ((s (? str))) -> i64
+  (cond
+    ((null s) 0)
+    ((and s (> (string-length s) 3)) (string-length s))
+    (t (string-length s))))
+
+(def struct-narrow ((p (? t7-pt))) -> i64
+  (if (t7-pt-p p) (+ (t7-pt-x p) (t7-pt-y p)) -1))
+
+(def pred-narrow ((x any)) -> i64
+  (cond
+    ((stringp x) (string-length x))
+    ((t7-pt-p x) (t7-pt-x x))
+    (t 0)))
+
+(def main () -> (list i64)
+  (let ((a (find-name 1))
+        (b (find-name 2)))
+    (list (if a (string-length a) 0)
+          (if (null b) 99 (string-length b))
+          (nested-opt 5)
+          (nested-opt nil)
+          (string-length (or-default nil))
+          (cond-narrow a)
+          (struct-narrow (make-t7-pt 3 4))
+          (struct-narrow nil)
+          (pred-narrow "xyz"))))

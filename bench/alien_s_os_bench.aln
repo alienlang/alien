@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; Linux x86-64: run from the repository root with build/ and gcc on PATH.
+;;; Usage: alien-run --lib-dir lib bench/alien_s_os_bench.aln WORK [ROUNDS [ITERATIONS [BASELINE_WORK]]]
+;;; Pin the whole command with taskset on an idle physical core for comparable timings.
+;;; Rerun in a different WORK after rebuilding, passing the first WORK as BASELINE_WORK.
+
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+
+;; Run a bounded subprocess and report its diagnostics on failure.
+(def- run ((argv (list str))) -> str (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout 150 nil argv "")))
+    (if (= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat (str argv) ": " (at r 1) (at r 2)))
+        (error (cat "benchmark subprocess exited " (str (at r 0))))))))
+
+;; Build the exact test leaves and four timed loops using the currently assembled compiler.
+(def- build-leaves ((work str)) -> str (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/emit.aln"))
+         (driver (cat work "/emit"))
+         (elf (cat work "/alien.elf"))
+         (offsets (cat work "/offsets.txt")))
+    (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (read-file "bench/alien_s_os_kernels.aln"))))
+    (run (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+               "--aln-file-arg" src "--out-elf" driver))
+    (if (not (equal (s/trim (run (list driver "--call" "xa-os-bench-emit" "--args"
+                                      (str (list elf offsets))))) "\"ok\""))
+      (error "could not emit benchmark leaves"))
+    elf))
+
+;; Record raw nanoseconds and reject any disagreement in results or final memory.
+(def- sample ((timer str) (kernel str) (iterations str) (arm str) (expected (? str))) -> (vec str) (!fs-ro !exec !io)
+  (let* ((parts (s/split-ws (run (list timer kernel iterations arm))))
+         (digest (nth 1 parts)))
+    (if (not (and (= (length parts) 2) (s/parse-pos-int (car parts))
+                  (or (null expected) (equal expected digest))))
+      (error (cat "bad sample for kernel " kernel " arm " arm ": " (str parts) ", expected digest " (str expected)))
+      (vec (car parts) digest))))
+
+;; Rotate the first arm by round to reduce order bias, collecting every raw timing by arm.
+(def- rounds ((timer str) (kernel str) (iterations str) (arms (list str))
+              (round i64) (left i64) (count i64) (expected (? str)) (times map)) -> map (!fs-ro !exec !io)
+  (if (= left 0)
+    times
+    (let* ((arm (nth (mod (+ round (/ round count)) count) arms))
+           (result (sample timer kernel iterations arm expected))
+           (prev (get-or times arm nil)))
+      (rounds timer kernel iterations arms (+ round 1) (- left 1) count (at result 1)
+              (put times arm (cons (s/parse-pos-int (at result 0)) prev))))))
+
+;; Print the raw distribution plus its median normalized to the corresponding operation count.
+(def- print-arms ((names (list str)) (arms (list str)) (times map) (ops i64)) -> nil !io
+  (if (pairp arms)
+    (let* ((xs (get times (car arms)))
+           (median (bench/median-i64 xs)))
+      (print (cat "  " (car names) " " (bench/fmt-f64-2 (f64/ (f64 median) (f64 ops)))
+                  " ns/op [ns=" (str (reverse xs)) "]"))
+      (print-arms (cdr names) (cdr arms) times ops))
+    nil))
+
+;; Benchmark each kernel separately; one IPC operation is one enqueue/dequeue pair.
+(def- kernels ((timer str) (names (list str)) (arms (list str)) (round-count i64)
+               (iters i64) (idx i64) (kernels-left (list str))) -> nil (!fs-ro !exec !io)
+  (if (pairp kernels-left)
+    (let* ((count (length arms))
+           (times (rounds timer (str idx) (str iters) arms 0 (* round-count count) count nil (map)))
+           (ops (if (= idx 3) (* iters 4) iters)))
+      (print (cat (car kernels-left) " (" (str ops) " ops/sample)"))
+      (print-arms names arms times ops)
+      (kernels timer names arms round-count iters (+ idx 1) (cdr kernels-left)))
+    nil))
+
+;; Prepare scratch binaries and run two or three arms with the same C timer and reset state.
+(def- benchmark ((work str) (round-count i64) (iters i64) (baseline (? str))) -> i64 (!fs-ro !fs !exec !io)
+  (let ((gcc (sh/which "gcc")) (timeout (sh/which "timeout")))
+    (cond
+      ((null gcc) (print "[SKIP] Layer-0 benchmark: gcc not found") 1)
+      ((null timeout) (print "[SKIP] Layer-0 benchmark: timeout not found") 1)
+      ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] Layer-0 benchmark: build/alien-compiler not found") 1)
+      ((not (sh/mkdir-p work)) (error (cat "cannot create benchmark directory " work)))
+      (t
+       (let* ((timer (cat work "/timer"))
+              (alien (build-leaves work))
+              (names (if baseline (list "gcc -O3" "Alien-S before" "Alien-S after") (list "gcc -O3" "Alien-S")))
+              (arms (if baseline (list "c" baseline alien) (list "c" alien))))
+         (run (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/alien_s_os_bench.c" "-o" timer))
+         (kernels timer names arms round-count iters 0 (list "bitmap" "PTE" "capability" "IPC"))
+         0)))))
+
+;; Validate the bounds of the sampling run and keep all generated binaries in caller-provided scratch.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv)))
+         (count (length args))
+         (round-count (if (>= count 2) (s/parse-pos-int (nth 1 args)) 9))
+         (iters (if (>= count 3) (s/parse-pos-int (nth 2 args)) 5000000)))
+    (if (or (< count 1) (> count 4) (null round-count) (> round-count 99) (null iters) (> iters 50000000))
+      (progn (print-err "Usage: alien-run --lib-dir lib bench/alien_s_os_bench.aln WORK [ROUNDS [ITERATIONS [BASELINE_WORK]]]") 2)
+      (let* ((work (if (s/starts-with (car args) "/") (car args) (cat "./" (car args))))
+             (old (if (= count 4) (cat (nth 3 args) "/alien.elf") nil)))
+        (if (and old (or (not (sh/file-p old)) (equal (sh/realpath work) (sh/realpath (nth 3 args)))))
+          (error "BASELINE_WORK must be an existing separate benchmark directory")
+          (benchmark work round-count iters old))))))

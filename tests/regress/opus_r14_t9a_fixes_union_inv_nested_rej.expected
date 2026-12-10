@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to same2 expected (map ? (tuple ?)), got (map i64 (tuple (or i64 str)))

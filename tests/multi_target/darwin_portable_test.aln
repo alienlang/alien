@@ -1,0 +1,324 @@
+#!/usr/bin/env alien-run
+;;; Native Apple Silicon subsets of alien-test phases, run from the repository root.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/darwin_portable_test.aln -- PHASE WORK_DIRECTORY COMPILER EVAL CLI
+;;; Dispatch phases 1,6,7,8,9,17,18,19,21 here on Darwin. Other phases remain unported.
+;;; Phase 1 includes native compiler AIR verifier/optimizer self-tests; phase 6 uses --acr/kqueue.
+;;; Exit 0 means the named subset passed, 1 means failure, 77 means unsupported host/phase.
+;;; The caller owns the existing private work directory and its cleanup. No shared build outputs are written.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Execute only a preflighted executable, preserving stdout and stderr for diagnostics.
+(def- dpt-run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (if (sh/exec-p (car argv))
+    (sh/exec-cmd argv "")
+    (vec 127 "" (cat (car argv) " not found or not executable"))))
+
+;; Report a concrete check without hiding a failed child command behind its output.
+(def- dpt-check ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn (print-err (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Keep command failure diagnostics bounded while retaining both output streams and status.
+(def- dpt-diag ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " stdout=" (s/trunc (at r 1) 800 "...")
+       " stderr=" (s/trunc (at r 2) 1600 "...")))
+
+;; Check the Mach-O magic, ARM64 CPU type, and MH_EXECUTE header without external inspectors.
+(def- dpt-macho ((path str)) -> bool !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (let ((b (read-file path)))
+      (and (fx>= (len b) 32)
+           (fx= (byte b 0) 207) (fx= (byte b 1) 250)
+           (fx= (byte b 2) 237) (fx= (byte b 3) 254)
+           (fx= (byte b 4) 12) (fx= (byte b 5) 0)
+           (fx= (byte b 6) 0) (fx= (byte b 7) 1)
+           (fx= (byte b 12) 2) (fx= (byte b 13) 0)
+           (fx= (byte b 14) 0) (fx= (byte b 15) 0)))))
+
+;; Compile through the supplied CLI so native linking and compiler selection follow the public interface.
+(def- dpt-build ((cli str) (compiler str) (src str) (bin str) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (dpt-run (append (list cli "--compiler" compiler "--lib-dir" "lib"
+                                "--target" "aarch64-apple-darwin" "--file" src "--bin" bin) flags))))
+    (dpt-check (cat "native Mach-O " (sh/basename bin))
+      (and (fx= (at r 0) 0) (sh/exec-p bin) (dpt-macho bin)) (dpt-diag r))))
+
+;; Verify exact value output or an intentional runtime error in each build configuration.
+(def- dpt-expect ((bin str) (expected str) (error-text str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (dpt-run (list bin))))
+    (if (equal error-text "")
+      (dpt-check (cat (sh/basename bin) " value parity")
+        (and (fx= (at r 0) 0) (equal (at r 1) (cat expected "\n"))) (dpt-diag r))
+      (dpt-check (cat (sh/basename bin) " error parity")
+        (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) error-text)) (dpt-diag r)))))
+
+;; Build separate O1, O2, and O2/64KiB nurseries: native script entrypoints own argv, so GC size is a build flag.
+(def- dpt-parity-loop ((cli str) (compiler str) (src str) (base str) (expected str)
+                      (error-text str) (acr bool) (modes (list any)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null modes)
+    fail
+    (let* ((mode (car modes))
+           (bin (cat base "-" (car mode)))
+           (flags (append (cdr mode) (if acr (list "--acr") nil)))
+           (built (dpt-build cli compiler src bin flags))
+           (ran (if (fx= built 0) (dpt-expect bin expected error-text) 0)))
+      (dpt-parity-loop cli compiler src base expected error-text acr (cdr modes) (fx+ fail (fx+ built ran))))))
+
+;; Write a fixture only inside the caller's private phase directory and exercise all three native modes.
+(def- dpt-parity ((cli str) (compiler str) (work str) (name str) (source str)
+                 (expected str) (error-text str) (acr bool)) -> i64 (!io !fs !exec)
+  (let ((src (cat work "/" name ".aln")))
+    (write-file src source)
+    (dpt-parity-loop cli compiler src (cat work "/" name) expected error-text acr
+      (list (cons "o1" nil) (cons "o2" (list "-O2"))
+            (cons "gc64k" (list "-O2" "--gc-size" "65536"))) 0)))
+
+;; Attach a native script entry while leaving a pure answer function available to the evaluator oracle.
+(def- dpt-main ((body str)) -> str
+  (cat body "\n;; Print the portable fixture's observable value.\n"
+       "(def xa-cli-main () -> i64 !io (print (dpt-answer)) 0)\n"))
+
+;; Retain a live list across repeated allocation and exercise BigInt promotion and tail calls.
+(def- dpt-runtime-src () -> str
+  (dpt-main
+    (cat ";; Sum without growing the native stack.\n"
+         "(def- dpt-sum ((n i64) (acc i64)) -> i64\n"
+         "  (if (fx= n 0) acc (dpt-sum (fx- n 1) (fx+ acc n))))\n"
+         ";; Construct the live roots for the nursery collection test.\n"
+         "(def- dpt-live ((n i64) (xs (list i64))) -> (list i64)\n"
+         "  (if (fx= n 0) xs (dpt-live (fx- n 1) (cons n xs))))\n"
+         ";; Walk the retained list after collection to detect damaged live roots.\n"
+         "(def- dpt-sum-live ((xs (list i64)) (acc i64)) -> i64\n"
+         "  (if (null xs) acc (dpt-sum-live (cdr xs) (fx+ acc (car xs)))))\n"
+         ";; Allocate observable temporary lists while keeping an older list live.\n"
+         "(def- dpt-churn ((n i64) (live (list i64)) (last (list i64))) -> i64\n"
+         "  (if (fx= n 0) (fx+ (dpt-sum-live live 0) (car last))\n"
+         "    (dpt-churn (fx- n 1) live (list (mod n 2) n))))\n"
+         ";; Return independent tail-call, BigInt, and live-root checks.\n"
+         "(def dpt-answer () -> (list any)\n"
+         "  (list (dpt-sum 10000 0) (+ 1152921504606846975 1)\n"
+         "        (dpt-churn 30000 (dpt-live 1000 nil) nil)))\n")))
+
+;; Exercise portable strings, reader symbols/dotted pairs, HAMT and persistent vectors.
+(def- dpt-collections-src () -> str
+  (dpt-main
+    (cat ";; Check portable collection and reader semantics.\n"
+         "(def dpt-answer ()\n"
+         "  (let* ((m (put (put (map) \"b\" 2) \"a\" 1))\n"
+         "         (v (pvec-push (pvec-push (pvec-empty) 20) 22)))\n"
+         "    (list (map-keys m) (get-or m \"missing\" 7)\n"
+         "          (fx+ (pvec-ref v 0) (pvec-ref v 1))\n"
+         "          (sub \"abcdef\" 1 4)\n"
+         "          (equal (car (parse-lisp \"(|a.b| . 2)\")) (cons (sym \"a.b\") 2)))))\n")))
+
+;; Test optimizer shadowing, captured values, and a dynamic division at all native tiers.
+(def- dpt-opt-src () -> str
+  (dpt-main
+    (cat ";; Keep a division operand dynamic across a call boundary.\n"
+         "(def- dpt-div ((n i64)) -> i64 (/ n 7))\n"
+         ";; Preserve lexical bindings through inlining and closure capture.\n"
+         "(def dpt-answer () -> (list i64)\n"
+         "  (let* ((x 10) (f (lambda ((y i64)) -> i64 (fx+ x y))))\n"
+         "    (list (let ((x 99)) (f x)) (dpt-div -100)\n"
+         "          (->> 5 (fx+ 2) (fx* 3)))))\n")))
+
+;; Cover typed struct accessors and f64 arithmetic without naming architecture-specific SIMD operations.
+(def- dpt-typed-src () -> str
+  (dpt-main
+    (cat "(struct Point (x i64) (y f64))\n"
+         ";; Check typed scalar access and native floating-point lowering.\n"
+         "(def dpt-answer () -> (list i64)\n"
+         "  (let ((p (make-point 7 (f64 \"3.5\"))))\n"
+         "    (list (point-x p) (f64->int (f64* (point-y p) (f64 2))))))\n")))
+
+;; Import the real opt-in standard library and exercise arena escape copying and pure parallel work.
+(def- dpt-stdlib-src () -> str
+  (cat "(import result :as r)\n"
+       ";; Provide typed pure work for the parallel pool.\n"
+       "(def- dpt-square ((n i64)) -> i64 (fx* n n))\n"
+       ";; Exercise generic library combinators, arena escape, and parallel results.\n"
+       "(def dpt-answer () -> (list i64) !actors\n"
+       "  (let ((v (with-arena (vec 20 22))))\n"
+       "    (list (r/option-unwrap-or (r/Some 42) 0)\n"
+       "          (r/result-unwrap-or (r/Err \"bad\") 9)\n"
+       "          (fx+ (at v 0) (at v 1))\n"
+       "          (par-let ((a (dpt-square 7)) (b (dpt-square 8))) (fx+ a b)))))\n"
+       ";; Print the library and pure parallel workload.\n"
+       "(def xa-cli-main () -> i64 (!io !actors) (print (dpt-answer)) 0)\n"))
+
+;; Check nested generic matching and module-private helpers in native object builds.
+(def- dpt-generics-src () -> str
+  (dpt-main
+    (cat "(module dp.box\n"
+         "  (export answer)\n"
+         "  (data (Option a) (None) (Some (val a)))\n"
+         "  (data (Result a e) (Ok (val a)) (Err (msg e)))\n"
+         "  ;; Unwrap nested generic values through exhaustive matching.\n"
+         "  (def- unwrap ((x (Option (Result i64 str)))) -> i64\n"
+         "    (match x ((None) 0) ((Some r) (match r ((Ok n) n) ((Err _) -1)))))\n"
+         "  ;; Expose only the module's observable generic results.\n"
+         "  (def answer () -> (list i64)\n"
+         "    (list (unwrap (None)) (unwrap (Some (Ok 42))) (unwrap (Some (Err \"bad\"))))))\n"
+         "(import dp.box :as b)\n"
+         ";; Invoke the imported module while respecting private helper visibility.\n"
+         "(def dpt-answer () -> (list i64) (b/answer))\n")))
+
+;; Exercise dynamic f64 boxing/comparisons and vector literal preservation.
+(def- dpt-numeric-src () -> str
+  (dpt-main
+    (cat ";; Keep operands boxed through the gradual any boundary.\n"
+         "(def- dpt-dynamic ((x any) (y any))\n"
+         "  (list (< x y) (= (+ x y) (f64 \"5.5\")) (> (* x y) (f64 7))))\n"
+         ";; Return dynamic numeric and vector-literal results.\n"
+         "(def dpt-answer ()\n"
+         "  (list (dpt-dynamic (f64 2) (f64 \"3.5\")) (at #(20 22) 1)))\n")))
+
+;; Verify gensym hygiene and exported/private module macros alongside canonical map ordering.
+(def- dpt-macro-src () -> str
+  (dpt-main
+    (cat "(module dp.mac\n"
+         "  (export twice)\n"
+         "  ;; Expand the operand exactly once under a hygienic temporary.\n"
+         "  (defmacro twice (x) `(let ((tmp# ,x)) (fx+ tmp# tmp#))))\n"
+         "(import dp.mac :as m)\n"
+         ";; Expand an imported macro inside a typed private helper.\n"
+         "(def- dpt-double ((x i64)) -> i64 (m/twice x))\n"
+         ";; Exercise quasiquote splicing and typed use of an imported macro.\n"
+         "(def dpt-answer ()\n"
+         "  (let ((tmp 99) (xs '(2 3)))\n"
+         "    (list tmp (dpt-double 21) `(1 ,@xs 4)\n"
+         "          (map-keys (put (put (map) \"z\" 1) \"a\" 2)))))\n")))
+
+;; Force an ACR reactor timer before a typed selective mailbox reply with a bounded wait.
+(def- dpt-actor-src () -> str
+  (cat "(data Reply (Done (value i64)))\n"
+       ";; Wait on the reactor timer and send a typed reply.\n"
+       "(def- dpt-worker ((parent pid)) !actors\n"
+       "  (recv-match ((:after 10) (send parent (Done 42)))))\n"
+       ";; Check an empty-mailbox timer and an actual green-actor round trip.\n"
+       "(def xa-cli-main () -> i64 (!io !actors)\n"
+       "  (let* ((empty (recv-match ((:after 1) 7)))\n"
+       "         (_p (spawn dpt-worker (list (self))))\n"
+       "         (value (recv-match ((Done n) n) ((:after 5000) -1))))\n"
+       "    (print (list empty value))\n"
+       "    (if (fx= value 42) 0 1)))\n"))
+
+;; Build compiler-level tests as a native program because the Darwin compiler dispatcher does not export them.
+(def- dpt-air ((cli str) (compiler str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat work "/air-selftest.aln"))
+         (bin (cat work "/air-selftest")))
+    (write-file src
+      (cat (read-file "src/xa_compiler_all.aln")
+           "\n;; Run pure compiler verifier and optimizer tests without Linux executables.\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((v (xa-air-m4a-selftest)) (o (xa-air-opt-selftest)))\n"
+           "    (if (and (car v) (car o)) (progn (print \"DARWIN_AIR_OK\") 0)\n"
+           "      (progn (print (list v o)) 1))))\n"))
+    (let ((built (dpt-build cli compiler src bin nil)))
+      (if (fx= built 0) (dpt-expect bin "DARWIN_AIR_OK" "") built))))
+
+;; Use the supplied evaluator only for the pure runtime fixture; missing optional evaluators are explicit skips.
+(def- dpt-oracle ((eval-bin str) (work str)) -> i64 (!io !fs-ro !exec)
+  (if (not (sh/exec-p eval-bin))
+    (progn (print (cat "  [SKIP] Phase 1 runtime oracle: " eval-bin " not found")) 0)
+    (let ((r (dpt-run (list eval-bin "--eval-file" (cat work "/runtime.aln") "--call" "dpt-answer"))))
+      (dpt-check "Phase 1 runtime evaluator oracle"
+        (and (fx= (at r 0) 0) (equal (at r 1) "(50005000 1152921504606846976 500501)\n")) (dpt-diag r)))))
+
+;; Map only meaningful native subsets to existing phase numbers, leaving Linux-only coverage unclaimed.
+(def- dpt-dispatch ((phase str) (work str) (compiler str) (eval-bin str) (cli str)) -> i64 (!io !fs !exec)
+  (cond
+    ((equal phase "1")
+     (let* ((p (dpt-parity cli compiler work "runtime" (dpt-runtime-src)
+                 "(50005000 1152921504606846976 500501)" "" nil))
+            (o (dpt-oracle eval-bin work))
+            (a (dpt-air cli compiler work)))
+       (fx+ p (fx+ o a))))
+    ((equal phase "6") (dpt-parity cli compiler work "kqueue-actor" (dpt-actor-src) "(7 42)" "" t))
+    ((equal phase "7") (dpt-parity cli compiler work "collections" (dpt-collections-src)
+                         "((\"a\" \"b\") 7 42 \"bcd\" t)" "" nil))
+    ((equal phase "8")
+     (let* ((v (dpt-parity cli compiler work "optimizer" (dpt-opt-src) "(109 -15 21)" "" nil))
+            (e (dpt-parity cli compiler work "runtime-error"
+                 ";; Exercise runtime error parity without platform-specific exploits.\n(def xa-cli-main () -> i64 (error \"DARWIN_PORTABLE_ERROR\"))\n"
+                 "" "DARWIN_PORTABLE_ERROR" nil)))
+       (fx+ v e)))
+    ((equal phase "9") (dpt-parity cli compiler work "typed" (dpt-typed-src) "(7 7)" "" nil))
+    ((equal phase "17") (dpt-parity cli compiler work "stdlib" (dpt-stdlib-src) "(42 9 42 113)" "" nil))
+    ((equal phase "18") (dpt-parity cli compiler work "generics" (dpt-generics-src) "(0 42 -1)" "" nil))
+    ((equal phase "19") (dpt-parity cli compiler work "numeric" (dpt-numeric-src) "((t t nil) 22)" "" nil))
+    ((equal phase "21") (dpt-parity cli compiler work "macros" (dpt-macro-src)
+                          "(99 42 (1 2 3 4) (\"a\" \"z\"))" "" nil))
+    (t (progn (print (cat "[SKIP] Darwin Phase " phase ": no portable subset implemented")) 77))))
+
+;; Preflight supplied binaries and the host C driver before any compilation; optional tools never become passes.
+(def- dpt-preflight ((compiler str) (cli str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cc-name (sh/getenv-or "CC" "cc"))
+         (hit (cond
+                ((equal cc-name "") nil)
+                ((s/starts-with cc-name "/") (if (sh/exec-p cc-name) cc-name nil))
+                ((s/contains cc-name "/") nil)
+                (t (sh/which cc-name))))
+         (cc (or hit (sh/which "cc")))
+         (c (dpt-check "compiler preflight" (sh/exec-p compiler) (cat compiler " not found")))
+         (a (dpt-check "CLI preflight" (sh/exec-p cli) (cat cli " not found")))
+         (l (dpt-check "native linker driver preflight" (sh/exec-p cc) (cat cc-name " not found"))))
+    (fx+ c (fx+ a l))))
+
+;; Keep unsupported phases independent of optional native build dependencies.
+(def- dpt-supported ((phase str)) -> bool
+  (not (null (member phase (list "1" "6" "7" "8" "9" "17" "18" "19" "21")))))
+
+;; Standalone self-check when invoked with zero arguments (e.g. multi-target CI directory discovery): verify the
+;; portable phase registry and fixture source builders everywhere, and skip native Darwin execution on non-Darwin hosts.
+(def- dpt-standalone () -> i64 (!io !fs-ro !exec)
+  (let* ((reg-ok (and (dpt-supported "1") (dpt-supported "6") (dpt-supported "7") (dpt-supported "8")
+                      (dpt-supported "9") (dpt-supported "17") (dpt-supported "18") (dpt-supported "19")
+                      (dpt-supported "21") (not (dpt-supported "0")) (not (dpt-supported "2"))))
+         (src-ok (and (fx> (len (dpt-runtime-src)) 0) (fx> (len (dpt-collections-src)) 0)
+                      (fx> (len (dpt-opt-src)) 0) (fx> (len (dpt-typed-src)) 0)
+                      (fx> (len (dpt-stdlib-src)) 0) (fx> (len (dpt-generics-src)) 0)
+                      (fx> (len (dpt-numeric-src)) 0) (fx> (len (dpt-macro-src)) 0)
+                      (fx> (len (dpt-actor-src)) 0)))
+         (c1 (dpt-check "Darwin portable subset registry and fixture builders" (and reg-ok src-ok) "registry or builder empty"))
+         (uname (sh/which "uname"))
+         (host (if uname (dpt-run (list uname "-sm")) (vec 127 "" "uname not found"))))
+    (cond
+      ((not (fx= c1 0)) 1)
+      ((not (fx= (at host 0) 0)) (dpt-check "host preflight" nil (dpt-diag host)))
+      ((equal (s/trim (at host 1)) "Darwin arm64")
+       (progn (print "[PASS] Darwin arm64 host detected (run phase subsets via alien-test)") 0))
+      (t (progn (print "[SKIP] Darwin portable subsets: native Darwin arm64 host required") 0)))))
+
+;; Validate the invocation and host, then report the subset result separately from full Linux phase coverage.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw)))
+    (cond
+      ((null args) (dpt-standalone))
+      ((not (fx= (len args) 5))
+       (progn (print-err "Usage: darwin_portable_test.aln PHASE WORK_DIRECTORY COMPILER EVAL CLI") 1))
+      ((not (dpt-supported (car args)))
+       (progn (print (cat "[SKIP] Darwin Phase " (car args) ": no portable subset implemented")) 77))
+      ((or (not (sh/exec-p "/bin/sh")) (not (sh/exec-p "/usr/bin/env")))
+       (progn (print-err "[FAIL] Darwin portable preflight: /bin/sh or /usr/bin/env not found") 1))
+      (t
+       (let* ((phase (nth 0 args)) (work (nth 1 args)) (compiler (nth 2 args))
+              (eval-bin (nth 3 args)) (cli (nth 4 args))
+              (uname (sh/which "uname"))
+              (host (if uname (dpt-run (list uname "-sm")) (vec 127 "" "uname not found"))))
+         (cond
+           ((not (fx= (at host 0) 0)) (dpt-check "host preflight" nil (dpt-diag host)))
+           ((not (equal (s/trim (at host 1)) "Darwin arm64"))
+            (progn (print "[SKIP] Darwin portable subsets: native Darwin arm64 host required") 77))
+           ((not (sh/dir-p work)) (dpt-check "work directory preflight" nil (cat work " not found")))
+           ((not (fx= (dpt-preflight compiler cli) 0)) 1)
+           (t
+            (let ((fail (dpt-dispatch phase work compiler eval-bin cli)))
+              (cond
+                ((fx= fail 77) 77)
+                ((fx= fail 0) (progn (print (cat "[PASS] Darwin Phase " phase " portable subset (full phase not ported)")) 0))
+                (t (progn (print-err (cat "[FAIL] Darwin Phase " phase " portable subset: " (str fail) " failed checks")) 1)))))))))))

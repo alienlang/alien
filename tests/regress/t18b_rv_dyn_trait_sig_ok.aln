@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: a trait method signature may mention a dyn type.
+
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(trait (Eater s) (eat ((x s) (src (dyn Source))) -> i64))
+(struct Mem (v i64))
+(struct Hungry (n i64))
+(impl (Source Mem) (def read-v ((x Mem)) -> i64 (Mem-v x)))
+(impl (Eater Hungry) (def eat ((x Hungry) (src (dyn Source))) -> i64 (+ (Hungry-n x) (read-v src))))
+(def main () -> i64 (eat (make-Hungry 2) (pack-dyn Source (make-Mem 40))))

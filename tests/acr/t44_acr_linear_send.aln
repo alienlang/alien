@@ -1,0 +1,377 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/t44_acr_linear_send.aln -- O(1) zero-copy linear !i64-vec / !f64-vec actor sends and ownership rejects
+;;; A uniquely owned packed vector of >= 64 KiB sent with (send pid v) under --acr moves its pages to the receiver
+;;; (rt_acr_send_move, rt_acr_mv_detach, rt_acr_mv_adopt) instead of a wire copy; acr_linear/recv-i64-vec and
+;;; recv-f64-vec hand it back as a fresh unique vector that can be updated in place and moved on again.
+;;; x86-64 moves the data pages at both ends; AArch64 copies once when detaching (qemu-user mishandles
+;;; MREMAP_DONTUNMAP) and still moves them into the receiver.
+;;; Build: build/alien --acr --strict-types --lib-dir lib --file tests/acr/t44_acr_linear_send.aln --bin <out>
+;;; Run the binary normally for the runtime checks, or with --negative for the compile-time ownership rejects
+;;; (which call build/alien from the repository root).
+
+(import acr_linear :as lin)
+
+(type Sources (list str))
+
+;; Lanes of the 8 MiB ping-pong buffer (1048576 * 8 bytes).
+(def- big-n () -> i64 1048576)
+
+;; Lanes of each 4 MiB dead-PID or unread-mailbox buffer.
+(def- mid-n () -> i64 524288)
+
+;; Ping-pong round trips of the 8 MiB buffer (two moves each: 4 GiB of logical payload in 500 rounds).
+(def- rounds () -> i64 500)
+
+;; Abort on a concrete mismatch rather than leaving a receiver parked indefinitely.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t44: " label))))
+
+;; Allocate short-lived lists so the current heap takes many minor and some major collections.
+(def- churn ((n i64) (xs (list (list i64)))) -> i64
+  (if (fx= n 0)
+    (len xs)
+    (churn (fx- n 1) (cons (list n n n n) (if (fx= (fxand n 31) 0) nil xs)))))
+
+;; Fill every lane with 3*i in place (FBIP on the uniquely owned vector).
+(def- fill3 ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx= i (len v))
+    v
+    (fill3 (i64-vec-set v i (fx* i 3)) (fx+ i 1))))
+
+;; Add one to lane j in place.
+(def- bump ((v !i64-vec) (j i64)) -> !i64-vec
+  (let ((x (at v j)))
+    (i64-vec-set v j (fx+ x 1))))
+
+;; Expected value of lane i after r ping-pong rounds: 3*i, +1 from the partner (lanes < r) and from main (top r).
+(def- expect-lane ((i i64) (n i64) (r i64)) -> i64
+  (fx+ (fx* i 3) (fx+ (if (fx< i r) 1 0) (if (fx>= i (fx- n r)) 1 0))))
+
+;; Count lanes that differ from expect-lane, checking every element.
+(def- bad-lanes ((v i64-vec) (i i64) (r i64) (acc i64)) -> i64
+  (if (fx= i (len v))
+    acc
+    (bad-lanes v (fx+ i 1) r (if (fx= (at v i) (expect-lane i (len v) r)) acc (fx+ acc 1)))))
+
+;; Check every lane of a constant-filled vector.
+(def- all-eq ((v i64-vec) (i i64) (x i64)) -> bool
+  (if (fx= i (len v))
+    t
+    (and (fx= (at v i) x) (all-eq v (fx+ i 1) x))))
+
+;; Ping-pong partner: take the moved buffer as a unique vector, bump lane r in place and move it back.
+(def- echo ((parent (pid i64-vec)) (r i64) (n i64)) -> bool !actors
+  (if (fx= r n)
+    t
+    (let (((v !i64-vec) (lin/recv-i64-vec 20000)))
+      (let (((w !i64-vec) (bump v r)))
+        (send parent w))
+      (echo parent (fx+ r 1) n))))
+
+;; Main side of the ping-pong: bump a top lane, move the buffer out, churn the heap while it is away, take it back.
+(def- pingpong ((p (pid i64-vec)) (v !i64-vec) (r i64) (n i64)) -> !i64-vec !actors
+  (if (fx= r n)
+    v
+    (let ((top (fx- (len v) (fx+ r 1))))
+      (let (((w !i64-vec) (bump v top)))
+        (send p w))
+      (churn 160 nil)
+      (pingpong p (lin/recv-i64-vec 20000) (fx+ r 1) n))))
+
+;; Copy-path partner for calibration: plain recv and plain (copying) send of a shared vector.
+(def- echo-copy ((parent (pid i64-vec)) (n i64)) -> bool !actors
+  (if (fx= n 0)
+    t
+    (let ((v (cdr (recv-timeout 20000))))
+      (send parent v)
+      (echo-copy parent (fx- n 1)))))
+
+;; Bounce a shared vector n round trips through the copying wire path.
+(def- pingpong-copy ((p (pid i64-vec)) (v i64-vec) (n i64)) -> i64 !actors
+  (if (fx= n 0)
+    (len v)
+    (progn
+      (send p v)
+      (pingpong-copy p (cdr (recv-timeout 20000)) (fx- n 1)))))
+
+;; List of n f64 zeros used to seed a fresh unique f64-vec.
+(def- zero-list ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0) acc (zero-list (fx- n 1) (cons 0.0 acc))))
+
+;; Fill every f64 lane with i/2 in place.
+(def- fill-half ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx= i (len v))
+    v
+    (fill-half (f64-vec-set v i (f64* (f64 i) 0.5)) (fx+ i 1))))
+
+;; f64 partner: take the moved buffer, add 1.0 to lane r in place and move it back.
+(def- echo-f64 ((parent (pid f64-vec)) (r i64) (n i64)) -> bool !actors
+  (if (fx= r n)
+    t
+    (let (((v !f64-vec) (lin/recv-f64-vec 20000)))
+      (let ((x (f64-vec-ref v r)))
+        (send parent (f64-vec-set v r (f64+ x 1.0))))
+      (echo-f64 parent (fx+ r 1) n))))
+
+;; Main side of the f64 ping-pong.
+(def- pingpong-f64 ((p (pid f64-vec)) (v !f64-vec) (r i64) (n i64)) -> !f64-vec !actors
+  (if (fx= r n)
+    v
+    (progn
+      (send p v)
+      (pingpong-f64 p (lin/recv-f64-vec 20000) (fx+ r 1) n))))
+
+;; Count f64 lanes that differ from i/2 (+1.0 for lanes < r).
+(def- bad-f64 ((v f64-vec) (i i64) (r i64) (acc i64)) -> i64
+  (if (fx= i (len v))
+    acc
+    (bad-f64 v (fx+ i 1) r
+      (if (f64= (f64-vec-ref v i) (f64+ (f64* (f64 i) 0.5) (if (fx< i r) 1.0 0.0))) acc (fx+ acc 1)))))
+
+;; Plain-recv receiver: a moved buffer arrives as an ordinary heap vector; inspect it after the sender's churn.
+(def- receiver ((parent (pid sym))) -> bool !actors
+  (let ((msg (cdr (recv-timeout 20000))))
+    (check "packed payload type" (i64-vecp msg))
+    (check "post-GC barrier" (equal (cdr (recv-timeout 20000)) 'ready))
+    (check "4 MiB payload length" (fx= (len msg) (mid-n)))
+    (check "4 MiB payload integrity" (all-eq msg 0 91))
+    (send parent 'intact)
+    t))
+
+;; Both branch-local owners may consume the same input independently.
+(def- branch-send ((p (pid (vec i64))) (v (!vec i64)) (left bool)) -> bool !actors
+  (if left (send p v) (send p v))
+  t)
+
+;; A non-send branch may also drop ownership without poisoning the other branch.
+(def- branch-drop ((p (pid (vec i64))) (v (!vec i64)) (left bool)) -> bool !actors
+  (if left (send p v) (progn v nil))
+  t)
+
+;; Retire only after the parent has installed a monitor, avoiding a startup race.
+(def- retiring () -> bool !actors
+  (check "retirement command" (equal (cdr (recv-timeout 20000)) 'retire))
+  t)
+
+;; Spin without receiving until the deadline, then crash with the moved buffers still unread in the mailbox.
+(def- stuck ((until-ns i64)) -> bool (!actors !io)
+  (if (fx> (sys-time-ns) until-ns)
+    (error "t44 planned crash with unread moved buffers")
+    (stuck until-ns)))
+
+;; Accumulate the decimal digits of s from byte i, skipping leading blanks and tabs.
+(def- digits-at ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (at s i)))
+      (cond
+        ((and (fx= acc 0) (or (fx= c 32) (fx= c 9))) (digits-at s (fx+ i 1) acc))
+        ((and (fx>= c 48) (fx<= c 57)) (digits-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))
+        (t acc)))))
+
+;; Integer kB value of a /proc/self/status field such as "VmRSS:" (0 when absent).
+(def- status-kb ((key str)) -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s key 0)))
+    (if (fx< i 0) 0 (digits-at s (fx+ i (len key)) 0))))
+
+;; Move n fresh 4 MiB buffers to a dead PID, returning how many sends emptied the sender's vector (moved).
+(def- dead-sends ((dead (pid i64-vec)) (i i64) (n i64) (moved i64)) -> i64 !actors
+  (if (fx= i n)
+    moved
+    (let* (((buf !i64-vec) (i64-vec-make (mid-n) 91))
+           (r (send dead buf)))
+      (dead-sends dead (fx+ i 1) n (if (fx= (len r) 0) (fx+ moved 1) moved)))))
+
+;; Move k fresh 4 MiB buffers into p's mailbox, returning how many were moved.
+(def- flood ((p (pid i64-vec)) (k i64) (moved i64)) -> i64 !actors
+  (if (fx= k 0)
+    moved
+    (let* (((buf !i64-vec) (i64-vec-make (mid-n) 17))
+           (r (send p buf)))
+      (flood p (fx- k 1) (if (fx= (len r) 0) (fx+ moved 1) moved)))))
+
+;; Crash n receivers that each die holding 4 unread moved 4 MiB buffers; returns the moved-buffer count.
+(def- crash-rounds ((i i64) (n i64) (moved i64)) -> i64 (!actors !io)
+  (if (fx= i n)
+    moved
+    (let ((p (spawn stuck (list (fx+ (sys-time-ns) 30000000)))))
+      (monitor p)
+      (let ((m (flood p 4 0)))
+        (check "crashed receiver DOWN" (equal (cdr (recv-timeout 20000)) (list 'down p 'error)))
+        (crash-rounds (fx+ i 1) n (fx+ moved m))))))
+
+;; (a)-(c): 500 O(1) round trips of an 8 MiB !i64-vec with in-place updates, timing, peak RSS and full integrity.
+(def- run-pingpong () -> i64 (!actors !io !fs-ro)
+  (let* ((me (self))
+         (n (big-n))
+         (r (rounds))
+         ((v0 !i64-vec) (fill3 (i64-vec-make n 0) 0))
+         (hwm0 (status-kb "VmHWM:"))
+         (p (spawn echo (list me 0 r)))
+         (t0 (sys-time-ns))
+         ((v !i64-vec) (pingpong p v0 0 r))
+         (t1 (sys-time-ns))
+         (hwm1 (status-kb "VmHWM:"))
+         (move-ns (fx- t1 t0))
+         (hop-us (/ move-ns (fx* 2000 r)))
+         (vlen (len v))
+         (_c (churn 30000 nil))
+         (bad (bad-lanes v 0 r 0))
+         (q (spawn echo-copy (list me 8)))
+         (shared (i64-vec-make n 5))
+         (c0 (sys-time-ns))
+         (clen (pingpong-copy q shared 8))
+         (c1 (sys-time-ns))
+         (copy-hop-us (/ (fx- c1 c0) 16000)))
+    (print (cat "t44 ping-pong: " (str (fx* 2 r)) " moves of 8 MiB in " (str (/ move-ns 1000000)) " ms ("
+             (str hop-us) " us/move; copy path " (str copy-hop-us) " us/hop), peak RSS (VmHWM) +"
+             (str (fx- hwm1 hwm0)) " kB"))
+    (check "8 MiB payload length" (fx= vlen n))
+    (check (cat "8 MiB payload integrity: bad lanes " (str bad)) (fx= bad 0))
+    (check "copy calibration length" (fx= clen n))
+    (check (cat "move not 3x faster than the copy path: " (str hop-us) " vs " (str copy-hop-us) " us")
+      (fx< (fx* hop-us 3) copy-hop-us))
+    (check (cat "1000 moves took " (str (/ move-ns 1000000)) " ms") (fx< move-ns 20000000000))
+    (check (cat "peak RSS grew " (str (fx- hwm1 hwm0)) " kB") (fx< (fx- hwm1 hwm0) 32768))
+    hop-us))
+
+;; f64 moves, self-sends and the small-vector copy fallback.
+(def- run-f64-and-fallback () -> bool !actors
+  (let* ((me (self))
+         (nf 262144)
+         (p (spawn echo-f64 (list me 0 40)))
+         ((fv0 !f64-vec) (fill-half (f64-vec-from-list (zero-list nf nil)) 0))
+         ((fv !f64-vec) (pingpong-f64 p fv0 0 40))
+         (flen (len fv))
+         (fbad (bad-f64 fv 0 40 0))
+         ((s !i64-vec) (i64-vec-make 100 5))
+         (sr (send me s))
+         (sback (lin/recv-i64-vec 20000))
+         ((big !i64-vec) (i64-vec-make 65536 23))
+         (br (send me big))
+         (bback (lin/recv-i64-vec 20000)))
+    (check "f64 2 MiB payload length" (fx= flen nf))
+    (check (cat "f64 2 MiB payload integrity: bad lanes " (str fbad)) (fx= fbad 0))
+    (check "small vector keeps the copy path" (fx= (len sr) 100))
+    (check "small vector payload" (and (fx= (len sback) 100) (all-eq sback 0 5)))
+    (check "512 KiB self-move empties the sender" (fx= (len br) 0))
+    (check "512 KiB self-move payload" (and (fx= (len bback) 65536) (all-eq bback 0 23)))
+    t))
+
+;; Ownership compatibility (from the W3 regressions): plain-recv adoption, sender GC, branch-local moves.
+(def- run-compat () -> bool !actors
+  (let* ((me (self))
+         (p (spawn receiver (list me)))
+         ((payload !i64-vec) (i64-vec-make (mid-n) 91)))
+    (monitor p)
+    (check "plain-recv move empties the sender" (fx= (len (send p payload)) 0))
+    (churn 12000 nil)
+    (send p 'ready)
+    (check "receiver result" (equal (cdr (recv-timeout 20000)) 'intact))
+    (check "receiver exit" (equal (cdr (recv-timeout 20000)) (list 'down p 'normal)))
+    (branch-send me (vec 10) t)
+    (check "then branch" (equal (cdr (recv-timeout 20000)) (vec 10)))
+    (branch-send me (vec 20) nil)
+    (check "else branch" (equal (cdr (recv-timeout 20000)) (vec 20)))
+    (branch-drop me (vec 30) t)
+    (check "send/drop branch" (equal (cdr (recv-timeout 20000)) (vec 30)))
+    (branch-drop me (vec 40) nil)
+    (check "drop branch" (null (recv-timeout 0)))
+    t))
+
+;; (d) 500 dead-PID moves and (e) receivers crashing on unread moved buffers must not grow RSS. A 100-move
+;; warm-up first lets the heap reach its steady old-generation size (notably under --gc-size 65536).
+(def- run-reclaim () -> i64 (!actors !io !fs-ro)
+  (let* ((dead (spawn retiring nil))
+         (_m (monitor dead))
+         (_s (send dead 'retire))
+         (_d (check "dead actor monitor" (equal (cdr (recv-timeout 20000)) (list 'down dead 'normal))))
+         (_w (dead-sends dead 0 100 0))
+         (rss0 (status-kb "VmRSS:"))
+         (dmoved (dead-sends dead 0 500 0))
+         (_c1 (churn 12000 nil))
+         (rss1 (status-kb "VmRSS:"))
+         (cmoved (crash-rounds 0 40 0))
+         (_c2 (churn 12000 nil))
+         (rss2 (status-kb "VmRSS:")))
+    (print (cat "t44 reclaim: dead-PID moves=" (str dmoved) " RSS " (str (fx- rss1 rss0)) " kB; unread-crash moves="
+             (str cmoved) " RSS " (str (fx- rss2 rss1)) " kB"))
+    (check "dead-PID sends moved" (fx= dmoved 500))
+    (check (cat "dead-PID moves leaked " (str (fx- rss1 rss0)) " kB") (fx< (fx- rss1 rss0) 16384))
+    (check "unread-crash sends moved" (fx= cmoved 160))
+    (check (cat "unread-crash moves leaked " (str (fx- rss2 rss1)) " kB") (fx< (fx- rss2 rss1) 16384))
+    dmoved))
+
+;; Expand the same use-after-send counterexamples over each existing buffer type.
+(def- negative-sources ((typ str)) -> Sources
+  (let* ((base (if (equal typ "!vec") "(vec i64)" (sub typ 1 (len typ))))
+         (unique (if (equal typ "!vec") "(!vec i64)" typ))
+         (hdr (cat "(def f ((p (pid " base ")) (v " unique ")) -> bool !actors ")))
+    (list
+      (cat hdr "(send p v) (at v 0) t)\n")
+      (cat hdr "(send p v) (send p v) t)\n")
+      (cat hdr "(if (pidp p) (send p v) nil) (at v 0) t)\n")
+      (cat hdr "(send p v) (f p v))\n"))))
+
+;; Move-specific counterexamples: reuse of a linearly received buffer, closure capture after a move, a move in a
+;; binding then the body, and a moved f64 buffer passed on to a consuming helper.
+(def- move-negative-sources () -> Sources
+  (let ((imp "(import acr_linear :as lin)\n"))
+    (list
+      (cat imp "(def f ((p (pid i64-vec))) -> bool !actors "
+        "(let (((v !i64-vec) (lin/recv-i64-vec 10))) (send p v) (send p v)) t)\n")
+      (cat imp "(def f ((p (pid i64-vec))) -> bool !actors "
+        "(let (((v !i64-vec) (lin/recv-i64-vec 10))) (send p v) (funcall (lambda () (at v 0))) t))\n")
+      "(def f ((p (pid i64-vec)) (v !i64-vec)) -> bool !actors (let ((r (send p v))) (send p v) (pidp r)))\n"
+      (cat "(def- g ((v !f64-vec)) -> i64 (len v))\n"
+        "(def f ((p (pid f64-vec)) (v !f64-vec)) -> bool !actors (send p v) (fx= (g v) 0))\n"))))
+
+;; Compile each negative through the public CLI and require an ownership diagnostic.
+(def- reject-loop ((cases Sources) (i i64) (prefix str)) -> i64 (!fs !exec !io)
+  (if (null cases)
+    i
+    (let* ((src (cat prefix ".aln"))
+           (bin (cat prefix ".elf")))
+      (write-file src (car cases))
+      (let* ((r (sys-exec (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                              "--file" src "--bin" bin) ""))
+             (diag (cat (at r 1) (at r 2))))
+        (sys-unlink src)
+        (sys-unlink bin)
+        (check (cat "negative unexpectedly compiled: " (str i)) (not (fx= (at r 0) 0)))
+        (check (cat "negative " (str i) " lacked ownership error: " diag)
+          (fx>= (string-find diag "Uniqueness error" 0) 0))
+        (reject-loop (cdr cases) (fx+ i 1) prefix)))))
+
+;; Keep compiler-failure tests inside this fixture but out of its normal actor entrypoint.
+(def t44-check-negatives () -> i64 (!fs !exec !io)
+  (check "build/alien missing" (not (null (sys-stat "build/alien"))))
+  (check "build/alien-compiler missing" (not (null (sys-stat "build/alien-compiler"))))
+  (let* ((prefix (cat "/tmp/acr-w4-lin-negative-" (str (sys-time-ns))))
+         (cases (append (negative-sources "!vec")
+                  (append (negative-sources "!i64-vec")
+                    (append (negative-sources "!f64-vec")
+                      (append (negative-sources "!u8-vec") (move-negative-sources))))))
+         (n (reject-loop cases 0 prefix)))
+    (check "negative case count" (fx= n 20))
+    (print "PASS t44_acr_linear_send: 20 compile-time use-after-send/branch/loop/move rejects")
+    n))
+
+;; Run every runtime check, printing one PASS line for the ACR test runner.
+(def- runtime-tests () -> i64 (!actors !io !fs-ro)
+  ;; The ping-pong runs first so its VmHWM baseline is not hidden by an earlier, larger peak.
+  (let* ((hop (run-pingpong))
+         (_c (run-compat))
+         (_f (run-f64-and-fallback))
+         (dead (run-reclaim)))
+    (print (cat "PASS t44_acr_linear_send: 1000 linear 8 MiB moves (" (str hop) " us/move, >= 3x faster than the wire copy, full integrity),"
+             " f64 + self + small fallback, plain-recv adoption, " (str dead) " dead-PID + 160 unread-crash moves"
+             " reclaimed, branch-local ownership"))
+    0))
+
+;; Select opt-in compiler rejects without spawning compiler subprocesses in normal runs.
+(def xa-cli-main () -> i64 (!actors !fs !fs-ro !exec !io)
+  (if (equal (list-head-or (cdr (sys-argv)) "") "--negative")
+    (progn (t44-check-negatives) 0)
+    (runtime-tests)))

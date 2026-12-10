@@ -1,0 +1,55 @@
+;;; tests/game/test_swarm_gliese.aln -- Pure (--caps none --strict-types) unit tests for Game #3 Swarm of Gliese:
+;;; schema hash drift, auto-fire + orbiting moon combat, XP gems, AGST v1 round-trip & corruption rejection.
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.schema_hash :as gsh)
+(import swarm_gliese :as sg)
+
+(def- make-agin ((kdown i64) (kpress i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 64))
+         ((s1 !strbuf) (strbuf-push-u32! s0 1313425217)) ;; "AGIN"
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kdown) kpress))
+         ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 180.0) 320.0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 0) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) 0))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
+    (strbuf-to-str s7)))
+
+(def- step-n ((st sg/SgState) (n i64) (kdown i64)) -> sg/SgState
+  (if (fx<= n 0) st
+    (step-n (cdr (sg/sg-step st (make-agin kdown 0) "" 16667)) (fx- n 1) kdown)))
+
+(def main () -> i64
+  (let* ((computed (gsh/ag-compute-schema-hash (sg/sg-game-id) (sg/sg-fixed-dt-us) (sg/sg-param-contract) (sg/sg-body-desc)))
+         (embedded (sg/sg-schema-hash)))
+    (cond
+      ((not (gcore/ag-bytes-eq? computed embedded)) 1)
+      ((not (gcore/ag-param-contract-valid? (sg/sg-param-contract))) 2)
+      (t
+       (let* ((st0 (sg/sg-init 2026 360 640))
+              (st1 (step-n st0 120 2)) ;; Move right while auto-firing & zapping
+              (dl (sg/sg-render st1))
+              (snap (sg/sg-snapshot st1)))
+         (cond
+           ((not (fx= (sg/sg-state-world st0) 5)) 3) ;; Default world Gliese (5)
+           ((fx<= (sg/sg-state-kills st1) 0) 4)      ;; Auto-fire / Tesla Zap must score kills!
+           ((fx< (len dl) 40) 5)
+           ((fx< (len snap) 4300) 6)
+           (t
+            (match (sg/sg-restore snap)
+              ((r/Err _) 7)
+              ((r/Ok st-r)
+               (let ((st1b (step-n st1 30 1))
+                     (strb (step-n st-r 30 1)))
+                 (cond
+                   ((not (gcore/ag-bytes-eq? (sg/sg-snapshot st1b) (sg/sg-snapshot strb))) 8)
+                   (t
+                    (let* (((sb !strbuf) (strbuf-new (len snap)))
+                           ((sb !strbuf) (strbuf-push-str! sb (sub snap 0 (fx- (len snap) 1))))
+                           ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte snap (fx- (len snap) 1)) 1)))
+                           (bad (strbuf-to-str sb)))
+                      (match (sg/sg-restore bad)
+                        ((r/Err rc) (if (fx= rc -7) 0 9))
+                        ((r/Ok _) 10)))))))))))))))

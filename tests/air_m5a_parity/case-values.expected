@@ -1,0 +1,5 @@
+("sym-ab" alpha) ("sym-ab" beta) ("other" gamma)
+("num" 0) ("num" -1) ("num" 42) ("other" 7)
+("str" 2) ("str" 2) ("str" 0) ("other" "nope")
+is-nil is-t ("other" (1 . 2))
+12-xy 12-other three outer-other

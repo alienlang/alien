@@ -1,0 +1,1191 @@
+#!/usr/bin/env alien-run
+;;; Adversarial numerics and CUDA Graph determinism on a physical NVIDIA GPU.
+;;; Run from the repository root under the shared GPU lock.
+;;; Use ALIEN_ML_RT to supply an alternate runtime for differential regression checks.
+
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.flash_attn :as fa)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as fr)
+(import ml.autograd :as ag)
+(import ml.cuda_graph :as cg)
+(import ml.exec_rt :as xrt)
+(import ml.mixed_precision :as mp)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+
+;; Applies a CUDA test action to each element, preserving list order.
+(def replay-map (f xs) (!io !fs !fs-ro !net !try !dyn)
+  (if (null xs) nil
+    (cons (f (car xs)) (replay-map f (cdr xs)))))
+
+;; Reports protocol failures in the context of the operation under test.
+(def replay-ok (label result)
+  (if (eq (car result) 'ok)
+    (cdr result)
+    (error (cat label ": " (str (cdr result))))))
+
+;; Creates deterministic FP32 values with both cancellation and varied mantissas.
+(def replay-values ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx= i n)
+    (reverse acc)
+    (let* ((next (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (sample (f64* scale (f64/ (f64 (fx- (fxmod next 10000) 5000)) 5000.0))))
+      (replay-values (fx+ i 1) n next scale (cons sample acc)))))
+
+;; Uploads reproducible, nonuniform f32 data for a graph input.
+(def replay-f32! (sess n seed scale) (!io !fs !net !try !dyn)
+  (let ((tensor (ten/tensor-from-f32-list (list n) (replay-values 0 n seed scale nil))))
+    (ten/tensor-rt-handle (replay-ok "upload random inputs" (xrt/ml-upload-tensor! sess tensor)))))
+
+;; Uploads signed indices without converting them through floating point.
+(def replay-i32! (sess xs) (!io !fs !net !try !dyn)
+  (ten/tensor-rt-handle
+    (replay-ok "upload i32" (xrt/ml-upload-tensor! sess (ten/tensor-from-i32-list (list (len xs)) xs)))))
+
+;; Allocates an output or an uninitialized snapshot slot.
+(def replay-alloc! ((sess rt/RtSession) (n i64)) -> i64 (!io !net !try !dyn)
+  (replay-ok "allocate f32 output" (cg/cg-alloc! sess "f32" n)))
+
+;; Returns a device allocation with known contents for mutable optimizer state.
+(def replay-fill! ((sess rt/RtSession) (n i64) (value f64)) -> i64 (!io !fs !net !try !dyn)
+  (replay-ok "fill f32 state" (rt/rt-fill sess 'f32 n value)))
+
+;; Keeps one device-side copy per mutable (handle . element-count) pair.
+(def replay-save-state! (sess buffers) (!io !fs !fs-ro !net !try !dyn)
+  (replay-map (lambda (buf)
+            (let ((saved (replay-alloc! sess (cdr buf))))
+              (replay-ok "save initial state" (cg/cg-copy-into! sess (car buf) saved))
+              (cons (car buf) saved)))
+          buffers))
+
+;; Restores the input state before each independent replay.
+(def replay-restore! (sess snapshots) (!io !fs !fs-ro !net !try !dyn)
+  (replay-map (lambda (pair)
+            (replay-ok "restore initial state" (cg/cg-copy-into! sess (cdr pair) (car pair))))
+          snapshots))
+
+;; Downloads exact device bytes, including signed zeros and NaN payloads.
+(def replay-bytes! (sess handles) (!io !fs !fs-ro !net !try !dyn)
+  (replay-map (lambda (h) (replay-ok "read graph output bytes" (rt/rt-download-bytes sess h))) handles))
+
+;; Requires exact equality and identifies the first differing buffer on failure.
+(def replay-check-bytes (label trial index expected actual)
+  (cond
+    ((null expected) t)
+    ((equal (car expected) (car actual))
+     (replay-check-bytes label trial (fx+ index 1) (cdr expected) (cdr actual)))
+    (t
+     (error (cat label " replay " (str trial) " differs in buffer " (str index))))))
+
+;; Reuses the same captured graph and verifies every output for each trial.
+(def replay-repeat! (sess label gid snapshots handles golden trial) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> trial 20)
+    (print (cat "[PASS] " label " (20 identical-state CUDA Graph replays)"))
+    (progn
+      (replay-restore! sess snapshots)
+      (replay-ok "launch CUDA graph" (cg/cg-run! sess gid t 1))
+      (replay-check-bytes label trial 0 golden (replay-bytes! sess handles))
+      (replay-repeat! sess label gid snapshots handles golden (fx+ trial 1)))))
+
+;; Rejects NaN and infinity in every f32 lane before accepting the reference replay.
+(def replay-finite ((raw str) (i i64)) -> bool
+  (if (fx>= i (len raw))
+    t
+    (and (not (and (fx= (fxand (byte raw (fx+ i 3)) 127) 127)
+              (fx= (fxand (byte raw (fx+ i 2)) 128) 128)))
+         (replay-finite raw (fx+ i 4)))))
+
+;; Compares one reference launch and 19 further launches from the captured initial state.
+(def replay-graph! (sess label gid snapshots outputs) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((state (replay-map (lambda (snapshot) (car snapshot)) snapshots))
+         (handles (append outputs state))
+         (checked-state (if (null state) nil (list (car state) (cadr state))))
+         (initial (replay-bytes! sess checked-state)))
+    (replay-ok "initial CUDA Graph launch" (cg/cg-run! sess gid t 1))
+    (let ((golden (replay-bytes! sess handles)))
+      (if state
+        (let ((updated (replay-bytes! sess checked-state)))
+          (if (or (equal (car initial) (car updated))
+                  (equal (cadr initial) (cadr updated)))
+            (error (cat label " did not update its first weight and associated optimizer state"))
+            nil))
+        nil)
+      (replay-map (lambda (raw)
+                    (if (replay-finite raw 0) t (error (cat label " produced nonfinite replay output"))))
+                  golden)
+      (replay-repeat! sess label gid snapshots handles golden 2))
+    (replay-ok "free CUDA graph" (cg/cg-free! sess gid))))
+
+;; Builds ascending FP32 integer samples with an exact expected sum.
+(def replay-reduction-values ((k i64) (acc (list f64))) -> (list f64)
+  (if (fx= k 0) acc (replay-reduction-values (fx- k 1) (cons (f64 k) acc))))
+
+;; Creates a tensor input with sequential small integer samples and a nonaligned tail.
+(def replay-reduction-input! (sess width) (!io !fs !net !try !dyn)
+  (let ((x (ten/tensor-from-f32-list (list 2 width)
+             (append (replay-reduction-values width nil)
+                     (replay-values 0 width 173 17.0 nil)))))
+    (replay-ok "upload reduction input" (xrt/ml-upload-tensor! sess x))))
+
+;; Exercises both sum and max at widths selecting serial, warp, and block execution.
+(def replay-reduction! (sess width) (!io !fs !fs-ro !net !try !dyn)
+  (replay-ok "begin reduction epoch" (rt/rt-epoch-push sess))
+  (let* ((a (replay-reduction-input! sess width))
+         (sum (ops/t-sum a 1 nil))
+         (max (ops/t-reduce-max a 1 nil))
+         (s (replay-alloc! sess 2))
+         (m (replay-alloc! sess 2))
+         (run! (lambda ()
+                 (let ((outs (replay-ok "execute reductions" (xrt/ml-run! sess (list sum max) nil))))
+                   (replay-ok "copy sum" (cg/cg-copy-into! sess (ten/tensor-rt-handle (car outs)) s))
+                   (replay-ok "copy max" (cg/cg-copy-into! sess (ten/tensor-rt-handle (cadr outs)) m))
+                   outs)))
+         (warm (run!)))
+    (replay-ok "warm up reductions" (rt/rt-sync sess))
+    (replay-map (lambda (out) (replay-ok "free warm tensor" (rt/rt-free sess (ten/tensor-rt-handle out)))) warm)
+    (replay-ok "capture reductions" (cg/cg-begin! sess))
+    (run!)
+    (replay-graph! sess (cat "sum and max width " (str width))
+                   (replay-ok "finish reduction capture" (cg/cg-end! sess)) nil (list s m))
+    (let ((actual-s (f32-vec-ref (replay-ok "read sum" (rt/rt-download-f32 sess s)) 0))
+          (actual-m (f32-vec-ref (replay-ok "read max" (rt/rt-download-f32 sess m)) 0)))
+      (if (and (f64= actual-s (f64 (fx/ (fx* width (fx+ width 1)) 2)))
+               (f64= actual-m (f64 width)))
+        nil
+        (error (cat "incorrect CUDA reduction for width " (str width))))))
+  (replay-ok "end reduction epoch" (rt/rt-epoch-pop sess nil)))
+
+;; Stores mutable Adam parameter/moment buffers and their common element count.
+(def replay-adam-state! (sess param n) (!io !fs !net !try !dyn)
+  (list param (replay-fill! sess n 0.0) (replay-fill! sess n 0.0) n))
+
+;; Adds all optimizer state to the bytewise replay comparison.
+(def replay-adam-buffers (states)
+  (if (null states)
+    nil
+    (let* ((row (car states))
+           (n (nth 3 row)))
+      (cons (cons (car row) n)
+            (cons (cons (cadr row) n)
+                  (cons (cons (nth 2 row) n) (replay-adam-buffers (cdr states))))))))
+
+;; Updates each parameter from its corresponding gradient on the captured stream.
+(def replay-adam! (sess states grads step lr wd coupled) (!io !net !try !dyn)
+  (if (null states)
+    nil
+    (let ((p (car states)))
+      (replay-ok "fused Adam update"
+                 (cg/cg-adam-step! sess (car p) (car grads) (cadr p) (nth 2 p)
+                                   step lr 0.9 0.999 1e-8 wd coupled))
+      (replay-adam! sess (cdr states) (cdr grads) step lr wd coupled))))
+
+;; Creates the on-device fused Adam bias-correction state.
+(def replay-step! (sess) (!io !fs !net !try !dyn)
+  (ten/tensor-rt-handle
+    (replay-ok "upload Adam step" (xrt/ml-upload-tensor! sess
+      (ten/tensor-from-f32-list '(4) '(0.1 0.001 1.0 1.0))))))
+
+;; Binds the uploaded MiniGPT parameters to the original parameter names.
+(def replay-parameter-map (keys tensors acc)
+  (if (null keys)
+    acc
+    (replay-parameter-map (cdr keys) (cdr tensors) (put acc (car keys) (car tensors)))))
+
+;; Captures two real Transformer blocks, cross-entropy backward, and in-place AdamW.
+(def replay-minigpt! (sess) (!io !fs !fs-ro !net !try !dyn)
+  (replay-ok "begin MiniGPT epoch" (rt/rt-epoch-push sess))
+  (let* ((cfg (nn/make-minigptcfg 64 64 4 2 128 32 10000.0 1e-5))
+         (initial (nn/init-minigpt cfg (cons 31 41)))
+         (keys (map-keys initial))
+         (params (replay-ok "upload GPT weights"
+                   (xrt/ml-run! sess (replay-map (lambda (k) (get initial k)) keys) nil)))
+         (pm (replay-parameter-map keys params (map)))
+         (states (replay-map (lambda (p)
+                           (replay-adam-state! sess (ten/tensor-rt-handle p) (ten/tensor-numel p)))
+                         params))
+         (step (replay-step! sess))
+         (x (replay-ok "upload GPT tokens" (xrt/ml-upload-tensor! sess
+              (ten/tensor-from-i64-list '(2 8) '(3 10 17 24 31 38 45 52 59 2 9 16 23 30 37 44)))))
+         (y (replay-ok "upload GPT targets" (xrt/ml-upload-tensor! sess
+              (ten/tensor-from-i64-list '(2 8) '(10 17 24 31 38 45 52 59 2 9 16 23 30 37 44 51)))))
+         (loss-slot (replay-alloc! sess 1))
+         (snapshots (replay-save-state! sess (append (replay-adam-buffers states) (list (cons step 4)))))
+         (run! (lambda ()
+                 (let* ((vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x y -100)) pm))
+                        (grad (cdr vg))
+                        (out (replay-ok "MiniGPT forward/backward"
+                               (xrt/ml-run! sess (cons (car vg) (replay-map (lambda (k) (get grad k)) keys)) nil))))
+                   (replay-ok "copy MiniGPT loss" (cg/cg-copy-into! sess (ten/tensor-rt-handle (car out)) loss-slot))
+                   (replay-ok "advance Adam step" (cg/cg-adam-advance! sess step 0.9 0.999))
+                   (replay-adam! sess states (replay-map (lambda (out) (ten/tensor-rt-handle out)) (cdr out)) step 0.001 0.01 nil)
+                   out)))
+         (warm (run!)))
+    (replay-ok "warm up MiniGPT" (rt/rt-sync sess))
+    (replay-map (lambda (out) (replay-ok "free warm tensor" (rt/rt-free sess (ten/tensor-rt-handle out)))) warm)
+    (replay-restore! sess snapshots)
+    (replay-ok "capture MiniGPT" (cg/cg-begin! sess))
+    (run!)
+    (replay-graph! sess "MiniGPT-2L forward/backward/AdamW"
+                   (replay-ok "finish MiniGPT capture" (cg/cg-end! sess)) snapshots (list loss-slot))
+    (let ((loss (f32-vec-ref (replay-ok "download GPT loss" (rt/rt-download-f32 sess loss-slot)) 0)))
+      (if (and (num/f64-finite-p loss) (f64> loss 0.0)) nil (error "invalid MiniGPT loss"))))
+  (replay-ok "end MiniGPT epoch" (rt/rt-epoch-pop sess nil)))
+
+;; Holds all buffers needed for a captured linear layer and its backward pass.
+(struct ReplayLinear
+  (input-width i64) (output-width i64) (relu bool)
+  (weights (list any)) (bias (list any))
+  (preact i64) (out i64) (dpreact i64) (dw i64) (db i64) (dx i64))
+
+;; Allocates a fully trainable affine layer with seeded weights.
+(def replay-linear! (sess batch input-width output-width relu seed) (!io !fs !net !try !dyn)
+  (let* ((wn (fx* input-width output-width))
+         (on (fx* batch output-width))
+         (w (replay-f32! sess wn seed 0.05))
+         (b (replay-fill! sess output-width 0.0)))
+    (make-replaylinear input-width output-width relu
+                       (replay-adam-state! sess w wn) (replay-adam-state! sess b output-width)
+                       (replay-alloc! sess on) (replay-alloc! sess on) (replay-alloc! sess on)
+                       (replay-alloc! sess wn) (replay-alloc! sess output-width)
+                       (replay-alloc! sess (fx* batch input-width)))))
+
+;; Runs the CUDA Graph-capable cuBLAS affine layer and optional ReLU.
+(def replay-linear-forward! ((sess rt/RtSession) (batch i64) (layer ReplayLinear) (x i64)) -> i64 (!io !net !try)
+  (let ((n (replaylinear-output-width layer))
+        (pre (replaylinear-preact layer))
+        (y (replaylinear-out layer)))
+    (replay-ok "linear GEMM"
+      (cg/cg-gemm-into! sess x (car (replaylinear-weights layer)) pre batch n (replaylinear-input-width layer) nil t))
+    (replay-ok "linear bias/ReLU"
+      (cg/cg-bias-relu-fwd! sess pre (car (replaylinear-bias layer)) y batch n (replaylinear-relu layer)))
+    y))
+
+;; Computes weight, bias, and input gradients with the actual fused bias reduction.
+(def replay-linear-backward! ((sess rt/RtSession) (batch i64) (layer ReplayLinear) (x i64) (dy i64)) -> i64 (!io !net !try)
+  (let ((k (replaylinear-input-width layer))
+        (n (replaylinear-output-width layer))
+        (dp (replaylinear-dpreact layer))
+        (dx (replaylinear-dx layer)))
+    (replay-ok "linear ReLU/bias gradients"
+      (cg/cg-relu-bias-bwd! sess (replaylinear-out layer) dy dp (replaylinear-db layer)
+                            batch n (replaylinear-relu layer)))
+    (replay-ok "linear weight gradient" (cg/cg-gemm-into! sess dp x (replaylinear-dw layer) n k batch t nil))
+    (replay-ok "linear input gradient"
+      (cg/cg-gemm-into! sess dp (car (replaylinear-weights layer)) dx batch k n nil nil))
+    dx))
+
+;; Returns Adam states in the same order as the affine gradients.
+(def replay-linear-states (layers)
+  (if (null layers)
+    nil
+    (let ((layer (car layers)))
+      (cons (replaylinear-weights layer)
+            (cons (replaylinear-bias layer) (replay-linear-states (cdr layers)))))))
+
+;; Applies a training step after all affine backward passes have run.
+(def replay-linear-step! (sess layers step lr wd coupled) (!io !net !try !dyn)
+  (if (null layers)
+    nil
+    (let ((layer (car layers)))
+      (replay-adam! sess (list (replaylinear-weights layer) (replaylinear-bias layer))
+                    (list (replaylinear-dw layer) (replaylinear-db layer)) step lr wd coupled)
+      (replay-linear-step! sess (cdr layers) step lr wd coupled))))
+
+;; Generates class labels, bag offsets, or session IDs without random host state.
+(def replay-indices ((n i64) (transform (fn (i64) i64)) (acc (list i64))) -> (list i64)
+  (if (fx= n 0)
+    acc
+    (let ((i (fx- n 1)))
+      (replay-indices i transform (cons (transform i) acc)))))
+
+;; Uploads binary labels with one positive at the start of each session.
+(def replay-labels! (sess batch period) (!io !fs !net !try !dyn)
+  (let* ((ys (replay-indices batch (lambda (i) (if (fx= (fxmod i period) 0) 1 0)) nil))
+         (xs (replay-map (lambda (v) (f64 v)) ys)))
+    (ten/tensor-rt-handle
+      (replay-ok "upload class labels" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list batch) xs))))))
+
+;; Captures the model after warming up cuBLAS, then replays on restored state.
+(def replay-recsys-capture! (sess label run! mutable outputs) (!io !fs !fs-ro !net !try !dyn)
+  (let ((snapshots (replay-save-state! sess mutable)))
+    (run!)
+    (replay-ok "warmup recsys stream" (rt/rt-sync sess))
+    (replay-restore! sess snapshots)
+    (replay-ok "capture recsys training" (cg/cg-begin! sess))
+    (run!)
+    (replay-graph! sess label (replay-ok "finish recsys capture" (cg/cg-end! sess)) snapshots outputs)
+    (let ((loss (f32-vec-ref (replay-ok "read recsys loss" (rt/rt-download-f32 sess (car outputs))) 0)))
+      (if (and (num/f64-finite-p loss) (f64> loss 0.0)) nil (error (cat "invalid " label " loss"))))))
+
+;; Trains a compact DLRM with dense, sparse, interaction, and over-arch modules.
+;; Every bag has three copies of the same row, so the sparse update has high contention.
+(def replay-dlrm! (sess) (!io !fs !fs-ro !net !try !dyn)
+  (replay-ok "begin DLRM epoch" (rt/rt-epoch-push sess))
+  (let* ((batch 257)
+         (d 33)
+         (nnz (fx* batch 3))
+         (tables (replay-f32! sess d 101 0.05))
+         (rows (replay-fill! sess 1 0.0))
+         (rowoffs (ten/tensor-rt-handle
+                    (replay-ok "upload row offsets" (xrt/ml-upload-tensor! sess
+                      (ten/tensor-from-i64-list '(2) '(0 1))))))
+         (indices (replay-ok "zero-valued repeated row IDs" (rt/rt-fill sess 'i32 nnz 0)))
+         (offsets (replay-i32! sess (replay-indices (fx+ batch 1) (lambda (i) (fx* 3 i)) nil)))
+         (pair-i (replay-i32! sess '(0)))
+         (pair-j (replay-i32! sess '(1)))
+         (keys (replay-ok "TBE keys" (cg/cg-alloc! sess "i32" 8)))
+         (slots (replay-ok "TBE slots" (cg/cg-alloc! sess "i32" 8)))
+         (active (replay-ok "TBE active rows" (cg/cg-alloc! sess "i32" 1)))
+         (count (replay-ok "TBE active count" (cg/cg-alloc! sess "i32" 1)))
+         (nnz-slot (replay-ok "TBE incidence slots" (cg/cg-alloc! sess "i32" nnz)))
+         (sparse-grad (replay-alloc! sess d))
+         (x (replay-f32! sess (fx* batch 8) 77 0.5))
+         (y (replay-labels! sess batch 3))
+         (dense (replay-linear! sess batch 8 d t 200))
+         (head (replay-linear! sess batch (fx+ d 1) 1 nil 500))
+         (layers (list dense head))
+         (all-f (replay-alloc! sess (fx* batch (fx* 2 d))))
+         (d-all-f (replay-alloc! sess (fx* batch (fx* 2 d))))
+         (d-dense (replay-alloc! sess (fx* batch d)))
+         (interaction (replay-alloc! sess (fx* batch (fx+ d 1))))
+         (dl (replay-alloc! sess batch))
+         (loss (replay-alloc! sess 1))
+         (step (replay-step! sess))
+         (run! (lambda ()
+                 (let ((dense-f (replay-linear-forward! sess batch dense x)))
+                   (replay-ok "insert dense embedding" (cg/cg-copy-2d-to-3d! sess dense-f all-f batch 2 d 0))
+                   (replay-ok "TBE mean forward"
+                     (cg/cg-tbe-fwd! sess tables rowoffs indices offsets all-f batch 1 d 2 1 t))
+                   (replay-ok "DLRM interactions"
+                     (cg/cg-dlrm-interact-fwd! sess all-f pair-i pair-j interaction batch 2 d 1))
+                   (let ((logits (replay-linear-forward! sess batch head interaction)))
+                     (replay-ok "DLRM BCE" (cg/cg-bce-fwd-bwd! sess logits y dl loss batch 1.0))
+                     (let ((di (replay-linear-backward! sess batch head interaction dl)))
+                       (replay-ok "DLRM interaction gradients"
+                         (cg/cg-dlrm-interact-bwd! sess all-f di d-all-f batch 2 d 1))
+                       (replay-ok "TBE RowWiseAdagrad"
+                         (cg/cg-tbe-bwd-adagrad! sess tables rows rowoffs indices offsets d-all-f keys slots
+                                               active count nnz-slot sparse-grad batch 1 d 2 1 t 8 1 0.02 1e-8))
+                       (replay-ok "extract dense gradients" (cg/cg-copy-3d-to-2d! sess d-all-f d-dense batch 2 d 0))
+                       (replay-linear-backward! sess batch dense x d-dense)
+                       (replay-ok "advance DLRM Adam" (cg/cg-adam-advance! sess step 0.9 0.999))
+                       (replay-linear-step! sess layers step 0.02 1e-5 t)))))))
+    (replay-recsys-capture! sess "DLRM forward/backward/RowWiseAdagrad/Adam" run!
+      (append (list (cons tables d) (cons rows 1) (cons step 4))
+              (replay-adam-buffers (replay-linear-states layers)))
+      (list loss dl sparse-grad (replaylinear-db dense) (replaylinear-db head))))
+  (replay-ok "end DLRM epoch" (rt/rt-epoch-pop sess nil)))
+
+;; Captures FundraiserV1's two feature towers, sparse input, head, BCE + hinge, and AdamW.
+(def replay-fundraiser! (sess) (!io !fs !fs-ro !net !try !dyn)
+  (replay-ok "begin FundraiserV1 epoch" (rt/rt-epoch-push sess))
+  (let* ((batch 64)
+         (dense (replay-f32! sess (fx* batch 17) 31 0.5))
+         (w2v (replay-f32! sess (fx* batch 64) 47 0.5))
+         (sparse (replay-fill! sess (fx* batch 64) 0.0))
+         (y (replay-labels! sess batch 4))
+         (session-ids (replay-i32! sess (replay-indices batch (lambda (i) (fx/ i 4)) nil)))
+         (features (replay-alloc! sess (fx* batch 144)))
+         (dd (replay-alloc! sess (fx* batch 16)))
+         (dw (replay-alloc! sess (fx* batch 64)))
+         (loss (replay-alloc! sess 1))
+         (dl (replay-alloc! sess batch))
+         (step (replay-step! sess))
+         (l-d1 (replay-linear! sess batch 17 64 t 11))
+         (l-d2 (replay-linear! sess batch 64 16 t 13))
+         (l-w1 (replay-linear! sess batch 64 64 t 17))
+         (l-h1 (replay-linear! sess batch 144 16 t 19))
+         (l-h2 (replay-linear! sess batch 16 1 nil 23))
+         (layers (list l-d1 l-d2 l-w1 l-h1 l-h2))
+         (run! (lambda ()
+                 (let* ((h-d1 (replay-linear-forward! sess batch l-d1 dense))
+                        (h-d2 (replay-linear-forward! sess batch l-d2 h-d1))
+                        (h-w1 (replay-linear-forward! sess batch l-w1 w2v)))
+                   (replay-ok "concat dense" (cg/cg-copy-2d-slice! sess h-d2 features batch 16 0 144 0 16))
+                   (replay-ok "concat w2v" (cg/cg-copy-2d-slice! sess h-w1 features batch 64 0 144 16 64))
+                   (replay-ok "concat sparse" (cg/cg-copy-2d-slice! sess sparse features batch 64 0 144 80 64))
+                   (let* ((h-h1 (replay-linear-forward! sess batch l-h1 features))
+                          (logits (replay-linear-forward! sess batch l-h2 h-h1)))
+                     (replay-ok "Fundraiser weighted BCE" (cg/cg-bce-fwd-bwd! sess logits y dl loss batch 5.0))
+                     (replay-ok "Fundraiser session hinge"
+                       (cg/cg-hinge-fwd-bwd! sess logits y session-ids dl loss batch (f64/ 1.0 48.0)))
+                     (let* ((dh1 (replay-linear-backward! sess batch l-h2 h-h1 dl))
+                            (df (replay-linear-backward! sess batch l-h1 features dh1)))
+                       (replay-ok "split dense gradients" (cg/cg-copy-2d-slice! sess df dd batch 144 0 16 0 16))
+                       (replay-ok "split w2v gradients" (cg/cg-copy-2d-slice! sess df dw batch 144 16 64 0 64))
+                       (replay-linear-backward! sess batch l-d1 dense (replay-linear-backward! sess batch l-d2 h-d1 dd))
+                       (replay-linear-backward! sess batch l-w1 w2v dw)
+                       (replay-ok "advance Fundraiser AdamW" (cg/cg-adam-advance! sess step 0.9 0.999))
+                       (replay-linear-step! sess layers step 0.001 0.0001 nil)))))))
+    (replay-recsys-capture! sess "FundraiserV1 forward/backward/AdamW" run!
+      (append (replay-adam-buffers (replay-linear-states layers)) (list (cons step 4)))
+      (list loss dl (replaylinear-db l-d1) (replaylinear-db l-d2)
+            (replaylinear-db l-w1) (replaylinear-db l-h1) (replaylinear-db l-h2))))
+  (replay-ok "end FundraiserV1 epoch" (rt/rt-epoch-pop sess nil)))
+
+;; Unwrap a recsys runtime result and identify the failed operation.
+(def s16-recsys-must ((result (pair sym any)) (op str)) -> any !io
+  (if (eq (car result) 'ok) (cdr result)
+    (error (cat op " failed: " (str (cdr result))))))
+
+;; Fill an f32 fixture with source values rounded to device precision.
+(def s16-recsys-f32-fill ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (s16-recsys-f32-fill (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Fill an i32 fixture with CSR indices or session ids.
+(def s16-recsys-i32-fill ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (s16-recsys-i32-fill (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Upload an f32 fixture using the live CUDA runtime.
+(def s16-recsys-f32 ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (s16-recsys-must (rt/rt-upload-f32 sess (s16-recsys-f32-fill xs v 0)) "upload f32")))
+
+;; Upload CSR or loss metadata using the live CUDA runtime.
+(def s16-recsys-i32 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+    (s16-recsys-must (rt/rt-upload-i32 sess (s16-recsys-i32-fill xs v 0)) "upload i32")))
+
+;; Require each scalar to be finite and match the reference within its absolute tolerance.
+(def s16-recsys-near ((label str) (actual f64) (expected f64) (atol f64)) -> any !io
+  (let ((diff (num/f64-abs (f64- actual expected))))
+    (if (and (num/f64-finite-p actual) (num/f64-le diff atol))
+      nil
+      (error (cat label " expected " (str expected) ", received " (str actual))))))
+
+;; Check each downloaded gradient against the reference.
+(def s16-recsys-vector ((label str) (actual f32-vec) (expected (list f64))
+                        (atol f64) (i i64)) -> any !io
+  (if (null expected)
+    (if (fx= i (len actual)) nil (error (cat label " unexpected vector length")))
+    (progn
+      (s16-recsys-near (cat label "[" (str i) "]") (at actual i) (car expected) atol)
+      (s16-recsys-vector label actual (cdr expected) atol (fx+ i 1)))))
+
+;; Check extreme BCE against CUDA PyTorch references, with separate cases for tiny loss tails.
+(def s16-recsys-bce! ((sess rt/RtSession) (label str) (xs (list f64)) (ys (list f64))
+                      (loss-expected f64) (grads-expected (list f64)) (atol f64))
+  -> any (!io !fs !net !try !fs-ro)
+  (let* ((n (length xs))
+         (x (s16-recsys-f32 sess xs))
+         (y (s16-recsys-f32 sess ys))
+         (dx (s16-recsys-must (cg/cg-alloc! sess "f32" n) "allocate BCE gradients"))
+         (loss (s16-recsys-must (cg/cg-alloc! sess "f32" 1) "allocate BCE loss")))
+    (s16-recsys-must (cg/cg-bce-fwd-bwd! sess x y dx loss n 3.0) "BCE")
+    (s16-recsys-near label (at (s16-recsys-must (rt/rt-download-f32 sess loss) label) 0)
+                      loss-expected atol)
+    (s16-recsys-vector label (s16-recsys-must (rt/rt-download-f32 sess dx) label)
+                        grads-expected atol 0)))
+
+;; Average many saturated but nonzero loss tails without rounding each contribution to zero.
+(def s16-recsys-bce-subnormal! ((sess rt/RtSession)) -> any (!io !fs !net !try !fs-ro)
+  (let* ((b 256)
+         (x (s16-recsys-must (rt/rt-fill sess 'f32 b 100.0) "fill subnormal BCE logits"))
+         (y (s16-recsys-must (rt/rt-fill sess 'f32 b 1.0) "fill subnormal BCE labels"))
+         (dx (s16-recsys-must (cg/cg-alloc! sess "f32" b) "allocate subnormal BCE gradients"))
+         (loss (s16-recsys-must (cg/cg-alloc! sess "f32" 1) "allocate subnormal BCE loss")))
+    (s16-recsys-must (cg/cg-bce-fwd-bwd! sess x y dx loss b 3.0) "BCE subnormal mean")
+    (s16-recsys-near "subnormal BCE mean"
+                      (at (s16-recsys-must (rt/rt-download-f32 sess loss) "read subnormal BCE loss") 0)
+                      1.1350517561031018e-43 1.5e-45)))
+
+;; Homogeneous sessions contribute zero loss and gradients, including when the caller supplies zero normalization.
+(def s16-recsys-empty-hinge! ((sess rt/RtSession) (label f64) (normalization f64))
+  -> any (!io !fs !net !try !fs-ro)
+  (let* ((x (s16-recsys-f32 sess (list 500.0 -500.0 80.0 -80.0)))
+         (y (s16-recsys-must (rt/rt-fill sess 'f32 4 label) "fill hinge labels"))
+         (ids (s16-recsys-i32 sess (list 0 0 1 1)))
+         (dx (s16-recsys-must (rt/rt-fill sess 'f32 4 0.0) "zero hinge gradients"))
+         (loss (s16-recsys-must (rt/rt-fill sess 'f32 1 0.0) "zero hinge loss")))
+    (s16-recsys-must (cg/cg-hinge-fwd-bwd! sess x y ids dx loss 4 normalization) "empty hinge")
+    (s16-recsys-near "empty hinge loss"
+                      (at (s16-recsys-must (rt/rt-download-f32 sess loss) "read hinge loss") 0)
+                      0.0 0.0)
+    (s16-recsys-vector "empty hinge gradient"
+                        (s16-recsys-must (rt/rt-download-f32 sess dx) "read hinge gradient")
+                        (list 0.0 0.0 0.0 0.0) 0.0 0)))
+
+;; Build sequential CSR offsets for bags with exactly one occurrence.
+(def s16-recsys-range ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (s16-recsys-range (fx- i 1) (cons i acc))))
+
+;; Build duplicate CSR bags with contributions of different magnitudes.
+(def s16-recsys-mixed-grads ((i i64) (d i64) (v !f32-vec)) -> !f32-vec
+  (if (fx< i 0) v
+    (let ((x (case (fxmod (fx/ i d) 4) (0 10000.0) (1 0.001) (2 -10000.0) (else 0.0))))
+      (s16-recsys-mixed-grads (fx- i 1) d (put v i x)))))
+
+;; Allocate the integer hash, list, and gradient buffers for sparse RowWiseAdagrad.
+(def s16-recsys-tbe-scratch! ((sess rt/RtSession) (nnz i64) (rows i64) (d i64)) -> (list i64)
+  (!io !net !try)
+  (let ((ht-cap 16))
+    (list (s16-recsys-must (cg/cg-alloc! sess "i32" ht-cap) "reserve TBE hash keys")
+          (s16-recsys-must (cg/cg-alloc! sess "i32" ht-cap) "reserve TBE hash links")
+          (s16-recsys-must (cg/cg-alloc! sess "i32" rows) "reserve TBE active rows")
+          (s16-recsys-must (cg/cg-alloc! sess "i32" 1) "reserve TBE active count")
+          (s16-recsys-must (cg/cg-alloc! sess "i32" nnz) "reserve TBE occurrences")
+          (s16-recsys-must (cg/cg-alloc! sess "f32" (fx* rows d)) "reserve TBE gradients"))))
+
+;; Update sparse f32 weights on GPU with a fixed learning rate and epsilon.
+(def s16-recsys-update! ((sess rt/RtSession) (weights i64) (acc i64) (row-offsets i64)
+                         (indices i64) (offsets i64) (grads i64) (b i64) (d i64) (rows i64)
+                         (scratch (list i64))) -> any (!io !net !try)
+  (s16-recsys-must
+    (cg/cg-tbe-bwd-adagrad! sess weights acc row-offsets indices offsets grads
+      (nth 0 scratch) (nth 1 scratch) (nth 2 scratch) (nth 3 scratch)
+      (nth 4 scratch) (nth 5 scratch) b 1 d 1 0 nil 16 rows 0.001 1e-8)
+    "TBE RowWiseAdagrad"))
+
+;; Read downloaded buffers as values and check all lanes of a row.
+(def s16-recsys-adagrad-row ((v f32-vec) (label str) (i i64) (end i64)
+                             (expected f64) (atol f64)) -> any !io
+  (if (fx>= i end) nil
+    (progn
+      (s16-recsys-near label (at v i) expected atol)
+      (s16-recsys-adagrad-row v label (fx+ i 1) end expected atol))))
+
+;; Verify the TBE accumulators and weights, including subnormals and the second warp.
+(def s16-recsys-adagrad-values! ((sess rt/RtSession) (weights i64) (acc i64) (d i64)
+                                 (step i64) (large-weight f64) (tiny-weight f64))
+  -> any (!io !fs-ro !net !try)
+  (let ((vs (s16-recsys-must (rt/rt-download-f32 sess weights) "read Adagrad weights"))
+        (as (s16-recsys-must (rt/rt-download-f32 sess acc) "read Adagrad state"))
+        (end2 (fx* 2 d)))
+    (s16-recsys-near "large Adagrad accumulator" (at as 0) (if (fx= step 1) 100000000.0 1000068087808.0)
+                      0.0)
+    (s16-recsys-near "subnormal Adagrad accumulator" (at as 1) (if (fx= step 1) 9.99994610111476e-41 9.999679293887152e-37) 0.0)
+    (s16-recsys-near "untouched Adagrad accumulator" (at as 2) 0.0 0.0)
+    (s16-recsys-adagrad-row vs "large Adagrad update" 0 d large-weight 0.0)
+    (s16-recsys-adagrad-row vs "tiny Adagrad update" d end2 tiny-weight 0.0)
+    (s16-recsys-adagrad-row vs "untouched Adagrad row" end2 (fx* 3 d) 0.0 0.0)))
+
+;; Exercise eps=1e-8 at the first and ten-thousandth RowWiseAdagrad steps.
+(def s16-recsys-adagrad! ((sess rt/RtSession)) -> any (!io !fs !net !try !fs-ro)
+  (let* ((d 64) (rows 3)
+         (weights (s16-recsys-must (rt/rt-fill sess 'f32 (fx* rows d) 0.0) "zero weights"))
+         (acc (s16-recsys-must (rt/rt-fill sess 'f32 rows 0.0) "zero Adagrad accumulator"))
+         (row-offsets (s16-recsys-must (rt/rt-upload-i64 sess (i64-vec-make 1 0)) "upload row offset"))
+         (indices (s16-recsys-i32 sess (list 0 1)))
+         (offsets (s16-recsys-i32 sess (list 0 1 2)))
+         ((gv !f32-vec) (f32-vec-make (fx* 2 d) 1e-20))
+         (grads (s16-recsys-must
+                  (rt/rt-upload-f32 sess (s16-recsys-set-large gv d)) "upload extreme gradients"))
+         (scratch (s16-recsys-tbe-scratch! sess 2 rows d)))
+    (s16-recsys-update! sess weights acc row-offsets indices offsets grads 2 d rows scratch)
+    (s16-recsys-adagrad-values! sess weights acc d 1 -0.0010000000474974513 -1.0000000036274937e-15)
+    (s16-recsys-must (cg/cg-begin! sess) "capture Adagrad")
+    (s16-recsys-update! sess weights acc row-offsets indices offsets grads 2 d rows scratch)
+    (let ((graph (s16-recsys-must (cg/cg-end! sess) "finish Adagrad capture")))
+      (s16-recsys-must (cg/cg-run! sess graph t 9999) "replay Adagrad steps")
+      (s16-recsys-adagrad-values! sess weights acc d 10000 -0.19854147732257843 -1.0000522979169979e-11)
+      (s16-recsys-must (cg/cg-free! sess graph) "free Adagrad graph"))))
+
+;; Fill the first row without changing the subnormal-gradient row.
+(def s16-recsys-set-large ((v !f32-vec) (n i64)) -> !f32-vec
+  (if (fx= n 0) v
+    (let ((i (fx- n 1))) (s16-recsys-set-large (put v i 10000.0) i))))
+
+;; Snapshot sparse weights, accumulated squares, ReLU gradients, and bias gradients byte-for-byte.
+(def s16-recsys-snapshot! ((sess rt/RtSession) (ids (list i64))) -> (list any)
+  (!io !fs-ro !net !try)
+  (if (null ids) nil
+    (cons (s16-recsys-must (rt/rt-download-bytes sess (car ids)) "read replay buffer")
+          (s16-recsys-snapshot! sess (cdr ids)))))
+
+;; Repeat the identical captured input state and compare every output bit.
+(def s16-recsys-replay! ((sess rt/RtSession) (graph i64) (ids (list i64))
+                         (expected (list any)) (left i64)) -> any (!io !fs-ro !net !try)
+  (if (fx<= left 0) nil
+    (progn
+      (s16-recsys-must (cg/cg-run! sess graph t 1) "replay recsys kernels")
+      (if (equal expected (s16-recsys-snapshot! sess ids))
+        (s16-recsys-replay! sess graph ids expected (fx- left 1))
+        (error (cat "TBE or RELU_BIAS_BWD drift during graph replay " (str (fx- 20 left))))))))
+
+;; Replay contended TBE, ReLU bias reduction, and weighted BCE with identical inputs.
+(def s16-recsys-determinism! ((sess rt/RtSession) (b i64)) -> any (!io !fs !net !try !fs-ro)
+  (let* ((d 64) (n (fx* b d))
+         (zero (s16-recsys-must (rt/rt-fill sess 'f32 d 0.0) "zero initial TBE weights"))
+         (zero-acc (s16-recsys-must (rt/rt-fill sess 'f32 1 0.0) "zero initial TBE state"))
+         (weights (s16-recsys-must (cg/cg-alloc! sess "f32" d) "allocate TBE weights"))
+         (acc (s16-recsys-must (cg/cg-alloc! sess "f32" 1) "allocate TBE state"))
+         (row-offsets (s16-recsys-must (rt/rt-upload-i64 sess (i64-vec-make 1 0)) "row offset"))
+         (indices (s16-recsys-must (rt/rt-upload-i32 sess (i32-vec-make b 0)) "duplicate TBE rows"))
+         (offsets (s16-recsys-i32 sess (s16-recsys-range b nil)))
+         (gv (s16-recsys-mixed-grads (fx- n 1) d (f32-vec-make n 0.0)))
+         (grads (s16-recsys-must (rt/rt-upload-f32 sess gv) "upload mixed gradients"))
+         (activation (s16-recsys-must (rt/rt-fill sess 'f32 n 1.0) "fill positive activations"))
+         (dx (s16-recsys-must (cg/cg-alloc! sess "f32" n) "allocate ReLU gradient"))
+         (db (s16-recsys-must (cg/cg-alloc! sess "f32" d) "allocate bias gradient"))
+         (labels (s16-recsys-must (rt/rt-fill sess 'f32 b 1.0) "fill BCE labels"))
+         (dlogits (s16-recsys-must (cg/cg-alloc! sess "f32" b) "allocate BCE gradient"))
+         (loss (s16-recsys-must (cg/cg-alloc! sess "f32" 1) "allocate BCE loss"))
+         (scratch (s16-recsys-tbe-scratch! sess b 1 d))
+         (ids (list weights acc dx db dlogits loss)))
+    (s16-recsys-must (cg/cg-begin! sess) "begin sparse/BCE replay capture")
+    (s16-recsys-must (cg/cg-copy-into! sess zero weights) "reset TBE weights")
+    (s16-recsys-must (cg/cg-copy-into! sess zero-acc acc) "reset TBE accumulator")
+    (s16-recsys-update! sess weights acc row-offsets indices offsets grads b d 1 scratch)
+    (s16-recsys-must (cg/cg-relu-bias-bwd! sess activation grads dx db b d t) "RELU_BIAS_BWD")
+    (s16-recsys-must (cg/cg-bce-fwd-bwd! sess grads labels dlogits loss b 3.0) "capture BCE")
+    (let ((graph (s16-recsys-must (cg/cg-end! sess) "finish sparse replay capture")))
+      (s16-recsys-must (cg/cg-run! sess graph t 1) "baseline recsys replay")
+      (let ((g (f64/ (f64 b) 4096.0))
+            (v (s16-recsys-must (rt/rt-download-f32 sess acc) "read replay TBE state")))
+        (s16-recsys-near "TBE fixed CSR summation" (at v 0) (f64* g g) 0.0))
+      (s16-recsys-replay! sess graph ids (s16-recsys-snapshot! sess ids) 19)
+      (s16-recsys-must (cg/cg-free! sess graph) "free sparse replay graph"))))
+
+;; Preserve the forward NaN and PyTorch threshold gradient in the fused ReLU path.
+(def s16-recsys-relu-nan! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((x (s16-recsys-f32 sess (list -1.0 0.0 2.0 (num/f64-nan))))
+         (bias (s16-recsys-must (rt/rt-fill sess 'f32 4 0.0) "zero ReLU bias"))
+         (y (s16-recsys-must (cg/cg-alloc! sess "f32" 4) "allocate ReLU activation"))
+         (dy (s16-recsys-f32 sess (list 3.0 4.0 5.0 6.0)))
+         (dx (s16-recsys-must (cg/cg-alloc! sess "f32" 4) "allocate ReLU gradients"))
+         (db (s16-recsys-must (cg/cg-alloc! sess "f32" 4) "allocate ReLU bias gradients")))
+    (s16-recsys-must (cg/cg-bias-relu-fwd! sess x bias y 1 4 t) "NaN BIAS_RELU_FWD")
+    (let ((v (s16-recsys-must (rt/rt-download-f32 sess y) "read ReLU activation")))
+      (if (num/f64-nan-p (at v 3)) nil (error "ReLU dropped NaN activation")))
+    (s16-recsys-must (cg/cg-relu-bias-bwd! sess y dy dx db 1 4 t) "NaN RELU_BIAS_BWD")
+    (s16-recsys-vector "NaN ReLU input gradient"
+                        (s16-recsys-must (rt/rt-download-f32 sess dx) "read ReLU input gradients")
+                        (list 0.0 0.0 5.0 6.0) 0.0 0)
+    (s16-recsys-vector "NaN ReLU bias gradient"
+                        (s16-recsys-must (rt/rt-download-f32 sess db) "read ReLU bias gradients")
+                        (list 0.0 0.0 5.0 6.0) 0.0 0)))
+
+;; Run fused GPU loss and optimizer edge cases and exact graph replay checks.
+(def s16-recsys! ((sess rt/RtSession)) -> any (!io !fs !net !try !fs-ro)
+  (s16-recsys-must (rt/rt-epoch-push sess) "open recsys test epoch")
+  (s16-recsys-bce! sess "weighted BCE mixed labels" (list 80.0 -80.0 500.0 -500.0)
+                    (list 0.25 0.25 0.75 0.75) 342.5 (list 0.1875 -0.1875 0.0625 -0.5625) 0.0)
+  (s16-recsys-bce! sess "weighted BCE positive tail" (list 80.0) (list 1.0)
+                    5.414554e-35 (list -5.414554e-35) 1e-40)
+  (s16-recsys-bce! sess "weighted BCE negative tail" (list -80.0) (list 0.0)
+                    1.804851e-35 (list 1.804851e-35) 1e-40)
+  (s16-recsys-bce! sess "weighted BCE saturated positive/negative" (list 500.0 -500.0)
+                    (list 1.0 0.0) 0.0 (list 0.0 0.0) 0.0)
+  (s16-recsys-bce-subnormal! sess)
+  (s16-recsys-empty-hinge! sess 1.0 0.0)
+  (s16-recsys-empty-hinge! sess 1.0 (num/f64-inf))
+  (s16-recsys-empty-hinge! sess 0.0 1.0)
+  (s16-recsys-adagrad! sess)
+  (s16-recsys-relu-nan! sess)
+  (s16-recsys-determinism! sess 256)
+  (s16-recsys-determinism! sess 640)
+  (s16-recsys-must (rt/rt-epoch-pop sess nil) "close recsys test epoch")
+  (print "[PASS] recsys BCE, zero-pair hinge, extreme Adagrad, and 20 exact replays per CSR shape"))
+
+;; Unwraps an AMP test runtime result.
+(def amp-ok ((res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res) (error (cat "AMP numerics: " (str res)))))
+
+;; Asserts a numerical invariant on CUDA.
+(def amp-check ((tag str) (ok bool)) -> bool
+  (if ok t (error (cat "AMP numerics failed: " tag))))
+
+;; Uploads float32 test data while preserving its shape.
+(def amp-upload! ((sess rt/RtSession) (shape (list i64)) (xs (list f64))) -> ten/Tensor (!io !fs !net !try)
+  (amp-ok (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list shape xs))))
+
+;; Frees the handles owned by one AMP test.
+(def amp-free! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((_ (amp-ok (rt/rt-free sess (ten/tensor-rt-handle (car ts))))))
+      (amp-free! sess (cdr ts)))))
+
+;; Downloads a realized GPU tensor as a reference-value list.
+(def amp-values! ((sess rt/RtSession) (ts ten/Tensor)) -> (list f64) (!io !fs-ro !net !try)
+  (amp-ok (xrt/ml-to-host-list! sess ts)))
+
+;; Returns PyTorch 2.17.0a0 CUDA fused Adam reference samples from the A100.
+(def amp-adam-reference ((coupled bool)) -> (list any)
+  (if coupled
+    '((1
+     (0.2498999983072281 -0.4999000132083893 -9.999998183390365e-17 9.999998183390365e-17 0.9998999834060669)
+     (1000.0005493164062 -1000.000732421875 1.0000001702139143e-21 -1.0000001702139143e-21 0.0010000001639127731)
+     (99998.765625 99998.8046875 9.949219096706201e-44 9.949219096706201e-44 9.999870798083066e-08))
+      (2
+     (0.24979999661445618 -0.49980002641677856 5.063156806387999e-15 -5.063156806387999e-15 0.9997999668121338)
+     (1900.0009765625 -1900.0013427734375 -9.81000081959577e-20 9.81000081959577e-20 0.0018999002641066909)
+     (199897.53125 199897.609375 9.801872563182447e-40 9.801872563182447e-40 1.9987740529359144e-07))
+      (10
+     (0.24899998307228088 -0.4990001320838928 2.3891450837254524e-05 -2.3891450837254524e-05 0.998999834060669)
+     (6513.21826171875 -6513.22021484375 -6.394451634861298e-09 6.394451634861298e-09 0.006509728264063597)
+     (995499.6875 995500.1875 4.77428052768355e-18 4.77428052768355e-18 9.946018053597072e-07))
+      (100
+     (0.23999983072280884 -0.4900013208389282 -9.058598493538739e-08 9.058598493538739e-08 0.9900168776512146)
+     (9999.7353515625 -9999.7392578125 2.0543029777275734e-10 -2.0543029777275734e-10 0.009909866377711296)
+     (9520675.0 9520677.0 2.935274358794958e-16 2.935274358794958e-16 9.425237294635735e-06))
+      (1000
+     (0.14999830722808838 -0.4000132083892822 -4.4645270236287615e-07 4.4645270236287615e-07 0.9021846652030945)
+     (9999.9970703125 -10000.0009765625 2.687124966982424e-10 -2.687124966982424e-10 0.009031426161527634)
+     (63229988.0 63230024.0 3.6603716193360817e-16 3.6603716193360817e-16 5.6247103202622384e-05))
+      (10000
+     (-0.7500157356262207 0.49994128942489624 -7.339479024537354e-11 7.339479024537354e-11 0.1518983542919159)
+     (9999.99609375 -10000.0 3.556609013918334e-14 -3.556609013918334e-14 0.0015254688914865255)
+     (99995832.0 99995888.0 3.226438493342276e-16 3.226438493342276e-16 5.5455534493376035e-06)))
+    '((1
+     (0.2498997449874878 -0.4998995065689087 -9.999998183390365e-17 9.999998183390365e-17 0.9999989867210388)
+     (1000.000244140625 -1000.000244140625 1.0000001702139143e-21 -1.0000001702139143e-21 0.0)
+     (99998.7109375 99998.7109375 9.949219096706201e-44 9.949219096706201e-44 0.0))
+      (2
+     (0.24979948997497559 -0.4997990131378174 -1.999998577886889e-16 1.999998577886889e-16 0.9999979734420776)
+     (1900.00048828125 -1900.00048828125 1.9000003436012763e-21 -1.9000003436012763e-21 0.0)
+     (199897.421875 199897.421875 1.9898438193412402e-43 1.9898438193412402e-43 0.0))
+      (10
+     (0.24899744987487793 -0.4989950656890869 -9.999953449462838e-16 9.999953449462838e-16 0.9999898672103882)
+     (6513.21630859375 -6513.21630859375 6.513216104274705e-21 -6.513216104274705e-21 0.0)
+     (995499.1875 995499.1875 9.921193127419705e-43 9.921193127419705e-43 0.0))
+      (100
+     (0.23997536301612854 -0.48995116353034973 -9.999496686946031e-15 9.999496686946031e-15 0.9998986721038818)
+     (9999.734375 -9999.734375 9.9997339185717e-21 -9.9997339185717e-21 0.0)
+     (9520670.0 9520670.0 9.472777618835763e-42 9.472777618835763e-42 0.0))
+      (1000
+     (0.1497984230518341 -0.39956286549568176 -9.994916949206817e-14 9.994916949206817e-14 0.9989867210388184)
+     (9999.99609375 -9999.99609375 9.99999564368739e-21 -9.99999564368739e-21 0.0)
+     (63229956.0 63229956.0 6.290568936200536e-41 6.290568936200536e-41 0.0))
+      (10000
+     (-0.7475208640098572 0.4999338388442993 -9.95038903703338e-13 9.95038903703338e-13 0.9898672103881836)
+     (9999.99609375 -9999.99609375 9.99999564368739e-21 -9.99999564368739e-21 0.0)
+     (99995952.0 99995952.0 9.879294303336393e-41 9.879294303336393e-41 0.0)))))
+
+;; Measures absolute error and rejects length mismatches or nonfinite results.
+(def amp-max-diff ((expected (list f64)) (actual (list f64)) (peak f64)) -> f64
+  (cond
+    ((and (null expected) (null actual)) peak)
+    ((or (null expected) (null actual)) (error "AMP parity result has the wrong length"))
+    (t (amp-max-diff (cdr expected) (cdr actual)
+         (num/f64-max-nan peak (num/f64-abs (f64- (car expected) (car actual))))))))
+
+;; Checks PyTorch parity at each checkpoint and verifies underflow of the beta1 power.
+(def amp-adam-samples! ((sess rt/RtSession) (gid i64) (xs (list ten/Tensor))
+                        (kind str) (prev i64) (reference (list any)) (max-error f64)) -> bool (!io !fs-ro !net !try)
+  (if (null reference)
+    (progn (print (cat kind " max_abs_diff=" (str max-error))) t)
+    (let* ((sample (car reference))
+           (step (car sample))
+           (_ (amp-ok (cg/cg-run! sess gid t (fx- step prev))))
+           (weights (amp-values! sess (car xs)))
+           (m (amp-values! sess (car (cdr xs))))
+           (v (amp-values! sess (car (cdr (cdr xs)))))
+           (powers (amp-values! sess (car (cdr (cdr (cdr xs))))))
+           (werr (amp-max-diff (car (cdr sample)) weights 0.0))
+           (merr (amp-max-diff (car (cdr (cdr sample))) m 0.0))
+           (verr (amp-max-diff (car (cdr (cdr (cdr sample)))) v 0.0))
+           (beta1-power (car (cdr (cdr powers))))
+           (beta2-power (car (cdr (cdr (cdr powers))))))
+      (amp-check (cat kind " weight parity at step " (str step)) (num/f64-le werr 3.0e-7))
+      (amp-check (cat kind " first-moment parity at step " (str step)) (num/f64-le merr 1.0e-6))
+      (amp-check (cat kind " second-moment parity at step " (str step)) (num/f64-le verr 1.0e-6))
+      (amp-check (cat kind " beta powers at step " (str step))
+        (and (if (fx< step 1000) (f64> beta1-power 0.0) (f64= beta1-power 0.0))
+             (f64> beta2-power 0.0) (f64< beta2-power 1.0)))
+      (amp-adam-samples! sess gid xs kind step (cdr reference) (num/f64-max-nan max-error werr)))))
+
+;; Runs fused Adam or AdamW through step 10000 with huge and tiny gradients.
+(def amp-adam! ((sess rt/RtSession) (coupled bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (amp-upload! sess '(5) '(0.25 -0.5 0.0 0.0 1.0)))
+         (g (amp-upload! sess '(5) '(1.0e4 -1.0e4 1.0e-20 -1.0e-20 0.0)))
+         (m (amp-upload! sess '(5) '(0.0 0.0 0.0 0.0 0.0)))
+         (v (amp-upload! sess '(5) '(0.0 0.0 0.0 0.0 0.0)))
+         (step (amp-upload! sess '(4) '(0.1 0.001 1.0 1.0)))
+         (sh (ten/tensor-rt-handle step))
+         (_b (amp-ok (cg/cg-begin! sess)))
+         (_a (amp-ok (cg/cg-adam-advance! sess sh 0.9 0.999)))
+         (_s (amp-ok (cg/cg-adam-step! sess (ten/tensor-rt-handle p) (ten/tensor-rt-handle g)
+                                      (ten/tensor-rt-handle m) (ten/tensor-rt-handle v)
+                                      sh 0.0001 0.9 0.999 1.0e-8 0.01 coupled)))
+         (gid (amp-ok (cg/cg-end! sess))))
+    (amp-adam-samples! sess gid (list p m v step) (if coupled "Adam" "AdamW") 0 (amp-adam-reference coupled) 0.0)
+    (amp-ok (cg/cg-free! sess gid))
+    (amp-free! sess (list p g m v step))))
+
+;; Checks that a representable variance and useful update survive an overflowing raw square.
+(def amp-adam-square-overflow! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (amp-upload! sess '(1) '(1.0)))
+         (g (amp-upload! sess '(1) '(1.0e20)))
+         (m (amp-upload! sess '(1) '(0.0)))
+         (v (amp-upload! sess '(1) '(0.0)))
+         (step (amp-upload! sess '(4) '(0.1 0.001 1.0 1.0)))
+         (sh (ten/tensor-rt-handle step))
+         (upd (opt/adamw-step p g (opt/adamw-init p) 0.01 0.9 0.999 1.0e-8 0.0))
+         (outputs (amp-ok (xrt/ml-run! sess (list (car upd) (opt/adamstate-v (cdr upd))) nil))))
+    (amp-ok (cg/cg-adam-advance! sess sh 0.9 0.999))
+    (amp-ok (cg/cg-adam-step! sess (ten/tensor-rt-handle p) (ten/tensor-rt-handle g)
+                             (ten/tensor-rt-handle m) (ten/tensor-rt-handle v)
+                             sh 0.01 0.9 0.999 1.0e-8 0.0 nil))
+    (let ((fused-p (car (amp-values! sess p)))
+          (fused-v (car (amp-values! sess v)))
+          (dag-p (car (amp-values! sess (car outputs))))
+          (dag-v (car (amp-values! sess (car (cdr outputs))))))
+      (amp-check "fused AdamW survives square overflow"
+        (and (num/f64-le (num/f64-abs (f64- fused-p 0.99)) 6.0e-8)
+             (num/f64-le (num/f64-abs (f64- (f64/ fused-v 1.0e37) 1.0)) 2.0e-5)))
+      (amp-check "AdamW DAG survives square overflow"
+        (and (num/f64-le (num/f64-abs (f64- dag-p 0.99)) 6.0e-8)
+             (num/f64-le (num/f64-abs (f64- (f64/ dag-v 1.0e37) 1.0)) 2.0e-5))))
+    (amp-free! sess outputs)
+    (amp-free! sess (list p g m v step))))
+
+;; Avoids loss of a representable AdamW update through an f32 numerator.
+(def amp-adam-final-step! ((sess rt/RtSession) (g-value f64) (lr f64)
+                           (expected f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (amp-upload! sess '(1) '(0.0)))
+         (g (amp-upload! sess '(1) (list g-value)))
+         (m (amp-upload! sess '(1) '(0.0)))
+         (v (amp-upload! sess '(1) '(0.0)))
+         (step (amp-upload! sess '(4) '(0.1 0.001 1.0 1.0)))
+         (sh (ten/tensor-rt-handle step)))
+    (amp-ok (cg/cg-adam-advance! sess sh 0.9 0.999))
+    (amp-ok (cg/cg-adam-step! sess (ten/tensor-rt-handle p) (ten/tensor-rt-handle g)
+                             (ten/tensor-rt-handle m) (ten/tensor-rt-handle v)
+                             sh lr 0.9 0.999 1.0e-8 0.0 nil))
+    (let ((actual (car (amp-values! sess p))))
+      (amp-check (cat "finite AdamW update for gradient " (str g-value) " and lr " (str lr))
+        (and (num/f64-finite-p actual)
+             (num/f64-le (num/f64-abs (f64- (f64/ actual expected) 1.0)) 2.0e-6))))
+    (amp-free! sess (list p g m v step))))
+;; Generates a scaled gradient through a CUDA autocast linear backward pass.
+(def amp-scaled-grad ((policy mp/AutocastPolicy) (scaler mp/GradScaler)
+                      (x ten/Tensor) (p ten/Tensor) (poison (? f64))) -> ten/Tensor
+  (let* ((vg (ag/value-and-grad
+               (lambda ((weight ten/Tensor))
+                 (mp/grad-scaler-scale-loss scaler
+                   (ops/t-sum (mp/autocast-linear policy x weight nil) nil nil)))
+               p))
+         (grad (mp/autocast-cast-in policy (cdr vg))))
+    (if (null poison)
+      grad
+      (let* ((mask (ops/t-gt (ten/tensor-from-f32-list '(1 2) '(0.0 1.0))
+                              (ten/tensor-scalar-f32 0.0)))
+             (injected (ten/tensor-full '() (ten/tensor-dtype grad) poison)))
+        (ops/t-where mask injected grad)))))
+
+;; Reads the exact device bytes of a parameter or state tensor.
+(def amp-bytes! ((sess rt/RtSession) (tensor ten/Tensor)) -> any (!io !fs-ro !net !try)
+  (amp-ok (rt/rt-download-bytes sess (ten/tensor-rt-handle tensor))))
+
+;; Runs two skipped optimizer steps and one successful step through the CUDA AMP API.
+(def amp-scaler! ((sess rt/RtSession) (policy mp/AutocastPolicy)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dtype (str (mp/autocastpolicy-compute-dtype policy)))
+         (p (amp-upload! sess '(1 2) '(0.25 -0.5)))
+         (x (amp-upload! sess '(1 2) '(1.0 2.0)))
+         (m (amp-upload! sess '(1 2) '(0.0 0.0)))
+         (v (amp-upload! sess '(1 2) '(0.0 0.0)))
+         (st0 (opt/make-adamstate 0 m v))
+         (original (list (amp-bytes! sess p) (amp-bytes! sess m) (amp-bytes! sess v)))
+         (sc0 (mp/grad-scaler-init 128.0))
+         (after-inf (amp-ok (xrt/ml-grad-scaler-adamw-step! sess sc0 p
+                     (amp-scaled-grad policy sc0 x p (num/f64-inf)) st0 0.01 0.9 0.999 1.0e-8 0.01)))
+         (sc1 (cdr after-inf))
+         (after-nan (amp-ok (xrt/ml-grad-scaler-adamw-step! sess sc1 (car (car after-inf))
+                     (amp-scaled-grad policy sc1 x p (num/f64-nan)) (cdr (car after-inf))
+                     0.01 0.9 0.999 1.0e-8 0.01)))
+         (sc2 (cdr after-nan))
+         (skip-p (car (car after-nan)))
+         (skip-state (cdr (car after-nan))))
+    (amp-check (cat dtype " overflow backoff") (f64= (mp/gradscaler-scale sc1) 64.0))
+    (amp-check (cat dtype " NaN backoff") (f64= (mp/gradscaler-scale sc2) 32.0))
+    (amp-check (cat dtype " skip keeps state identity")
+      (and (fx= (opt/adamstate-step skip-state) 0)
+           (fx= (ten/tensor-rt-handle p) (ten/tensor-rt-handle skip-p))
+           (fx= (ten/tensor-rt-handle m) (ten/tensor-rt-handle (opt/adamstate-m skip-state)))
+           (fx= (ten/tensor-rt-handle v) (ten/tensor-rt-handle (opt/adamstate-v skip-state)))))
+    (amp-check (cat dtype " skip leaves weights and moments byte-identical")
+      (equal original (list (amp-bytes! sess p) (amp-bytes! sess m) (amp-bytes! sess v))))
+    (let* ((after-finite (amp-ok (xrt/ml-grad-scaler-adamw-step! sess sc2 skip-p
+                          (amp-scaled-grad policy sc2 x skip-p nil) skip-state 0.01 0.9 0.999 1.0e-8 0.01)))
+           (upd (car after-finite))
+           (next-scaler (cdr after-finite))
+           (next-state (cdr upd))
+           (outputs (amp-ok (xrt/ml-run! sess
+                     (list (car upd) (opt/adamstate-m next-state) (opt/adamstate-v next-state)) nil)))
+           (weights (amp-values! sess (car outputs)))
+           (diff (num/f64-max-nan (num/f64-abs (f64- (car weights) 0.2399749904870987))
+                              (num/f64-abs (f64- (car (cdr weights)) -0.5099499821662903)))))
+      (amp-check (cat dtype " finite recovery") (and (fx= (opt/adamstate-step next-state) 1)
+                       (f64= (mp/gradscaler-scale next-scaler) 32.0)
+                       (fx= (mp/gradscaler-good-steps next-scaler) 1)
+                       (num/f64-le diff 6.0e-8)))
+      (print (cat "GradScaler " dtype " recovery max_abs_diff=" (str diff)))
+      (amp-free! sess outputs)
+      (amp-free! sess (list p x m v)))))
+
+;; Runs the A100 AMP and native Adam adversarial numerical cases.
+(def amp-numerics! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (amp-scaler! sess (mp/make-f16-policy))
+  (amp-scaler! sess (mp/make-bf16-policy))
+  (amp-adam! sess t)
+  (amp-adam! sess nil)
+  (amp-adam-square-overflow! sess)
+  (amp-adam-final-step! sess 1.0e-38 1.0e-8 -1.0e-38)
+  (amp-adam-final-step! sess 1.0e4 3.0e38 -3.0e38))
+
+;; Unwraps GPU results with the operation name in any failure.
+(def- dense-ok (name result)
+  (if (eq (car result) 'ok)
+    (cdr result)
+    (error (cat name ": " (str (cdr result))))))
+
+;; Requires a dense numerical invariant.
+(def- dense-check (name ok)
+  (if ok t (error name)))
+
+;; Packs unsigned f32 bit patterns directly to avoid quieting sNaN on the host.
+(def- dense-f32-bytes (bits)
+  (if (null bits) "" (cat (bytes-u32 (car bits)) (dense-f32-bytes (cdr bits)))))
+
+;; Checks each uint16 cast result against a PyTorch CUDA golden.
+(def- dense-check-half-bits (label raw expected i)
+  (if (null expected)
+    (dense-check label (fx= i (len raw)))
+    (let ((actual (fx+ (byte raw i) (fx* 256 (byte raw (fx+ i 1))))))
+      (dense-check (cat label " at byte " (str i) ", got " (str actual)) (fx= actual (car expected)))
+      (dense-check-half-bits label raw (cdr expected) (fx+ i 2)))))
+
+;; Compares f32 round-trips bit-for-bit with A100 PyTorch for signed zeros, q/sNaNs, infinities, overflow, subnormals and ties.
+(def- dense-half-casts (sess) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((input-bits '(0 2147483648 2139095040 4286578688 2143289344 2139095041 4290847557 4286653253
+                       1199562752 1199563008 1199566592 1199566848 1343554297 925353388 864082265 71362
+                       2139029504 1065357312 1065365504 1065385984 1065451520 855638016 3003121664 32768))
+         (input (dense-ok "raw cast input" (rt/rt-upload-bytes sess 'f32 (length input-bits) (dense-f32-bytes input-bits))))
+         (f16 (dense-ok "f32 to f16" (rt/rt-cast sess 'f16 input)))
+         (bf16 (dense-ok "f32 to bf16" (rt/rt-cast sess 'bf16 input)))
+         (f16-back (dense-ok "f16 to f32" (rt/rt-cast sess 'f32 f16)))
+         (bf16-back (dense-ok "bf16 to f32" (rt/rt-cast sess 'f32 bf16))))
+    (dense-check-half-bits "f16 intermediate" (dense-ok "download f16" (rt/rt-download-bytes sess f16))
+      '(0 32768 31744 64512 32767 32767 32767 32767 31743 31743 31743 31744
+        31744 168 1 0 31744 15360 15362 15364 15372 0 32768 0) 0)
+    (dense-check-half-bits "bf16 intermediate" (dense-ok "download bf16" (rt/rt-download-bytes sess bf16))
+      '(0 32768 32640 65408 32767 32767 32767 32767 18304 18304 18304 18304
+        20501 14120 13185 1 32639 16256 16256 16256 16258 13056 45824 0) 0)
+    (dense-check "f16 round-trip bits" (equal (dense-ok "download f16 round-trip" (rt/rt-download-bytes sess f16-back))
+      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2147483647 2147483647 2147483647 2147483647
+                         1199562752 1199562752 1199562752 2139095040 2139095040 925368320 864026624 0
+                         2139095040 1065353216 1065369600 1065385984 1065451520 0 2147483648 0))))
+    (dense-check "bf16 round-trip bits" (equal (dense-ok "download bf16 round-trip" (rt/rt-download-bytes sess bf16-back))
+      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2147418112 2147418112 2147418112 2147418112
+                         1199570944 1199570944 1199570944 1199570944 1343553536 925368320 864092160 65536
+                         2139029504 1065353216 1065353216 1065353216 1065484288 855638016 3003121664 0))))))
+
+;; Evaluates lazy tensors on the CUDA daemon and returns host lists in matching order.
+(def- dense-download-tensors (sess outputs) (!io !fs !fs-ro !net !exec !try !dyn)
+  (if (null outputs)
+    nil
+    (cons (dense-ok "download CUDA tensor" (xrt/ml-to-host-list! sess (car outputs)))
+          (dense-download-tensors sess (cdr outputs)))))
+
+;; Runs a batch of dense expressions on live CUDA and reads outputs for reference comparison.
+(def- dense-run (sess outputs) (!io !fs !fs-ro !net !exec !try !dyn)
+  (dense-download-tensors sess (dense-ok "execute dense CUDA ops" (xrt/ml-run! sess outputs nil))))
+
+;; Computes finite errors and requires exact, matching NaN and infinity classifications.
+(def- dense-check-values (label got want tol i max-error) (!io !fs !fs-ro !net !exec !try !dyn)
+  (if (null want)
+    (progn
+      (dense-check (cat label " output length") (null got))
+      (print (cat label " max_abs_diff=" (str max-error))))
+    (let* ((a (car got))
+           (b (car want))
+           (same (f64= a b))
+           (nonfinite (or (num/f64-nan-p a) (num/f64-inf-p a) (num/f64-nan-p b) (num/f64-inf-p b)))
+           (diff (if (or same nonfinite) 0.0 (num/f64-abs (f64- a b)))))
+      (dense-check (cat label " at " (str i) " got " (str a) " expected " (str b))
+        (or same
+            (and (num/f64-nan-p a) (num/f64-nan-p b))
+            (and (not nonfinite) (not (f64> diff tol)))))
+      (dense-check-values label (cdr got) (cdr want) tol (fx+ i 1) (if (f64> diff max-error) diff max-error)))))
+
+;; Compares extreme and partly masked logits with the A100 PyTorch softmax and log-softmax oracles.
+(def- dense-softmax (sess) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((ni (num/f64-ninf))
+         (nan (num/f64-nan))
+         (xs (ten/tensor-from-f32-list '(4 3) (list 1000.0 -1000.0 0.0 -1e9 -1e9 0.0 ni ni ni 1.0 ni 2.0)))
+         (out (dense-run sess (list (ops/t-softmax xs -1) (ops/t-log-softmax xs -1)))))
+    (dense-check-values "softmax" (car out)
+      (list 1.0 0.0 0.0 0.0 0.0 1.0 nan nan nan 0.2689414322376251 0.0 0.7310585379600525) 1e-7 0 0.0)
+    (dense-check-values "log-softmax" (cadr out)
+      (list 0.0 -2000.0 -1000.0 -1e9 -1e9 0.0 nan nan nan -1.3132617473602295 ni -0.3132617473602295) 2e-7 0 0.0)))
+
+;; Checks ignored and empty mean CrossEntropy separately from PyTorch's all-ignored NaN mean.
+(def- dense-cross-entropy (sess) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((ni (num/f64-ninf))
+         (logits (ten/tensor-from-f32-list '(2 2) (list ni ni 1000.0 999.0)))
+         (targets (ten/tensor-from-i64-list '(2) '(-100 0)))
+         (ignored (ten/tensor-from-i64-list '(2) '(-100 -100)))
+         (empty-logits (ten/tensor-from-f32-list '(0 2) nil))
+         (empty-idx (ten/tensor-from-i64-list '(0) nil))
+         (mixed (ag/value-and-grad (lambda (x) (ops/t-cross-entropy x targets -100)) logits))
+         (none (ag/value-and-grad (lambda (x) (ops/t-cross-entropy x ignored -100)) logits))
+         (empty (ag/value-and-grad (lambda (x) (ops/t-cross-entropy x empty-idx -100)) empty-logits))
+         (ys (dense-run sess (list (car mixed) (cdr mixed) (car none) (cdr none) (car empty) (cdr empty)))))
+    (dense-check-values "cross-entropy loss" (car ys) '(0.31326165795326233) 1e-7 0 0.0)
+    (dense-check-values "cross-entropy gradient" (cadr ys) '(0.0 0.0 -0.26894140243530273 0.2689414322376251) 1e-7 0 0.0)
+    (dense-check "all labels ignored, zero loss and gradients" (and (equal (nth 2 ys) '(0.0)) (equal (nth 3 ys) '(0.0 0.0 0.0 0.0))))
+    (dense-check "empty batch, scalar-zero loss and empty gradient" (and (equal (nth 4 ys) '(0.0)) (null (nth 5 ys))))))
+
+;; Tests constant and zero f32 rows and derivatives with a nonuniform upstream gradient.
+(def- dense-normalization (sess) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(0.0 0.0 0.0 2.0 2.0 2.0)))
+         (upstream (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 1.0 2.0 3.0)))
+         (weight (ten/tensor-ones '(3) 'f32))
+         (layer (ops/t-layernorm x weight nil 1e-5))
+         (rms (ops/t-rmsnorm x weight 1e-5))
+         (lg (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-layernorm z weight nil 1e-5) upstream) nil nil)) x))
+         (rg (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-rmsnorm z weight 1e-5) upstream) nil nil)) x))
+         (ys (dense-run sess (list layer (cdr lg) rms (cdr rg)))))
+    (dense-check-values "LayerNorm values" (car ys) '(0.0 0.0 0.0 0.0 0.0 0.0) 0.0 0 0.0)
+    (dense-check-values "LayerNorm gradient" (cadr ys)
+      '(-316.227783203125 0.0 316.227783203125 -316.227783203125 0.0 316.227783203125) 0.00013 0 0.0)
+    (dense-check-values "RMSNorm values" (nth 2 ys)
+      '(0.0 0.0 0.0 0.9999986886978149 0.9999986886978149 0.9999986886978149) 2e-7 0 0.0)
+    (dense-check-values "RMSNorm gradient" (nth 3 ys)
+      '(316.227783203125 632.45556640625 948.6832885742188 -0.4999968111515045 2.54312817560276e-06 0.5000019073486328)
+      0.00013 0 0.0)))
+
+;; Runs the CUDA dense numerical regressions using a caller-owned session.
+(def dense-numerics (sess) (!io !fs !fs-ro !net !exec !try !dyn)
+  (dense-half-casts sess)
+  (print "CUDA f16 and bf16 casts match PyTorch bit-for-bit")
+  (dense-softmax sess)
+  (dense-cross-entropy sess)
+  (dense-normalization sess)
+  (dense-wide-normalization sess)
+  (dense-fused-normalization sess)
+  (dense-flash-masked sess)
+  t)
+;; Checks large f32 constant rows, whose uncentered sum or square is outside the f32 range.
+(def- dense-wide-normalization (sess) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((x (ten/tensor-from-f32-list '(1 3) '(3.0e38 3.0e38 3.0e38)))
+         (upstream (ten/tensor-from-f32-list '(1 3) '(1.0 2.0 3.0)))
+         (w (ten/tensor-ones '(3) 'f32))
+         (layer (ops/t-layernorm x w nil 1e-5))
+         (rms (ops/t-rmsnorm x w 1e-5))
+         (lg (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-layernorm z w nil 1e-5) upstream) nil nil)) x))
+         (rg (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-rmsnorm z w 1e-5) upstream) nil nil)) x))
+         (ys (dense-run sess (list layer (cdr lg) rms (cdr rg))))
+         (zero (ten/tensor-zeros '(1 3) 'f32))
+         (tiny-l (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-layernorm z w nil 1e-30) upstream) nil nil)) zero))
+         (tiny-r (ag/value-and-grad (lambda (z) (ops/t-sum (ops/t-mul (ops/t-rmsnorm z w 1e-30) upstream) nil nil)) zero))
+         (scale (ten/tensor-scalar-f32 1e-15))
+         (ts (dense-run sess (list (ops/t-mul (cdr tiny-l) scale) (ops/t-mul (cdr tiny-r) scale)))))
+    (dense-check-values "wide LayerNorm values" (car ys) '(0.0 0.0 0.0) 0.0 0 0.0)
+    (dense-check-values "wide LayerNorm gradient" (cadr ys) '(-316.227783203125 0.0 316.227783203125) 0.00007 0 0.0)
+    (dense-check-values "wide RMSNorm values" (nth 2 ys) '(1.0 1.0 1.0) 0.0 0 0.0)
+    (dense-check-values "wide RMSNorm gradient" (nth 3 ys) '(-3.333333e-39 0.0 3.333333e-39) 3e-45 0 0.0)
+    (dense-check-values "tiny epsilon scaled LayerNorm gradient" (car ts) '(-1.0 0.0 1.0) 2e-7 0 0.0)
+    (dense-check-values "tiny epsilon scaled RMSNorm gradient" (cadr ts) '(1.0 2.0 3.0) 3e-7 0 0.0)))
+
+;; Executes the widened RMSNorm through the actual compiled graph path.
+(def- dense-fused-normalization (sess) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((fn (lambda (ins) (ops/t-rmsnorm (car ins) (cadr ins) 1e-5)))
+         (specs '(("x" f32 (1 3)) ("w" f32 (3))))
+         (plan (dense-ok "compile widened RMSNorm" (fr/ml-compile-plan sess "s16_rmsnorm" 1 fn specs nil)))
+         (graph (fr/compiled-graph-plan plan))
+         (x (ten/tensor-from-f32-list '(1 3) '(3.0e38 3.0e38 3.0e38)))
+         (w (ten/tensor-ones '(3) 'f32))
+         (outs (dense-ok "execute widened RMSNorm" (fr/ml-exec-compiled! sess plan (list x w) nil)))
+         (ys (dense-download-tensors sess outs)))
+    (dense-check "widened RMSNorm executes as one fused kernel" (fx= (fu/fusedplan-fused-launches graph) 1))
+    (dense-check-values "fused wide RMSNorm output" (car ys) '(1.0 1.0 1.0) 0.0 0 0.0)
+    (dense-ok "free widened RMSNorm" (fr/ml-free-compiled! sess plan))))
+;; Loads a verified FlashAttention kernel for the active physical GPU.
+(def- dense-load-flash (sess ast) (!io !fs !net !try)
+  (let* ((parsed (dense-ok "parse FlashAttention" (fe/parse-kernel ast)))
+         (verified (dense-ok "verify FlashAttention" (gv/verify-kernel parsed))))
+    (dense-ok "load FlashAttention" (rt/rt-kernel-load sess verified))))
+
+;; Decodes a small f32 CUDA buffer without losing the sign of infinity.
+(def- dense-f32-list (sess handle n i) (!io !fs-ro !net !try)
+  (let ((xs (dense-ok "download FlashAttention f32 buffer" (rt/rt-download-f32 sess handle))))
+    (reverse (dense-f32-list-loop xs n i nil))))
+
+;; Copies all remaining elements into a reversed list.
+(def- dense-f32-list-loop (xs n i acc)
+  (if (fx>= i n) acc (dense-f32-list-loop xs n (fx+ i 1) (cons (f32-vec-ref xs i) acc))))
+
+;; Checks forward and backward for one pattern of masked keys.
+(def- dense-flash-case (sess label k scale expected-out expected-lse expected-dv) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((fwd (dense-load-flash sess (fa/flash-attn-fwd-kernel 2 2 1 nil)))
+         (bwd (dense-load-flash sess (fa/flash-attn-bwd-kernel 2 2 1 nil)))
+         (q (dense-ok "upload FlashAttention Q" (rt/rt-fill sess 'f32 2 1.0)))
+         (v (dense-ok "upload FlashAttention V"
+                (rt/rt-upload-bytes sess 'f32 2 (dense-f32-bytes '(1092616192 1109917696)))))
+         (out (dense-ok "allocate FlashAttention output" (rt/rt-fill sess 'f32 2 42.0)))
+         (lse (dense-ok "allocate FlashAttention LSE" (rt/rt-fill sess 'f32 2 42.0)))
+         (dout (dense-ok "upload FlashAttention dO" (rt/rt-fill sess 'f32 2 1.0)))
+         (dq (dense-ok "allocate FlashAttention dQ" (rt/rt-fill sess 'f32 2 0.0)))
+         (dk (dense-ok "allocate FlashAttention dK" (rt/rt-fill sess 'f32 2 42.0)))
+         (dv (dense-ok "allocate FlashAttention dV" (rt/rt-fill sess 'f32 2 42.0)))
+         (args (list (list 'r 'f32 q) (list 'r 'f32 k) (list 'r 'f32 v)))
+         (scalar-args (list '(s i32 2) (list 's 'f32 scale)))
+         (fr (dense-ok "launch FlashAttention fwd" (rt/rt-kernel-launch sess fwd '(1 1 1) '(2 1 1) t
+               (append args (list (list 'w 'f32 out) (list 'w 'f32 lse)) scalar-args))))
+         (br (dense-ok "launch FlashAttention bwd" (rt/rt-kernel-launch sess bwd '(1 1 1) '(2 1 1) t
+               (append args (list (list 'r 'f32 out) (list 'r 'f32 dout) (list 'r 'f32 lse)
+                                  (list 'w 'f32 dq) (list 'w 'f32 dk) (list 'w 'f32 dv)) scalar-args)))))
+    (dense-check "FlashAttention kernel success flags" (and (fx= fr 0) (fx= br 0)))
+    (dense-check-values (cat label " FlashAttention output") (dense-f32-list sess out 2 0) expected-out 0.0 0 0.0)
+    (dense-check-values (cat label " FlashAttention LSE") (dense-f32-list sess lse 2 0) expected-lse 0.0 0 0.0)
+    (dense-check-values (cat label " FlashAttention dQ") (dense-f32-list sess dq 2 0) '(0.0 0.0) 0.0 0 0.0)
+    (dense-check-values (cat label " FlashAttention dK") (dense-f32-list sess dk 2 0) '(0.0 0.0) 0.0 0 0.0)
+    (dense-check-values (cat label " FlashAttention dV") (dense-f32-list sess dv 2 0) expected-dv 0.0 0 0.0)))
+
+;; Verifies fully and partially masked rows skip all outputs or gradients attributable to masked keys.
+(def- dense-flash-masked (sess) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((all-masked (dense-ok "upload FlashAttention finite K" (rt/rt-fill sess 'f32 2 -3.0e38)))
+         (mixed (dense-ok "upload FlashAttention mixed K"
+                  (rt/rt-upload-bytes sess 'f32 2 (dense-f32-bytes '(4286578688 0)))))
+         (ni (num/f64-ninf)))
+    (dense-flash-case sess "all-masked" all-masked 2.0 '(0.0 0.0) (list ni ni) '(0.0 0.0))
+    (dense-flash-case sess "partly-masked" mixed 1.0 '(42.0 42.0) '(0.0 0.0) '(0.0 2.0))))
+
+;; Runs the numerical and replay checks in a real CUDA session.
+(def fuzz-cuda-suite! ((rt-bin str)) -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (replay-ok "start CUDA runtime" (rt/rt-start-device rt-bin "cuda" 0)))
+         ;; The bitwise replay checks need the fixed-order recsys kernels, which are opt-in
+         ;; (the default TBE/bias-grad path uses faster atomic accumulation).
+         (_det (replay-ok "enable deterministic recsys kernels" (rt/rt-set-deterministic sess t)))
+         (result (xa-try (lambda ()
+                          (replay-reduction! sess 31)
+                          (replay-reduction! sess 65)
+                          (replay-reduction! sess 513)
+                          (replay-minigpt! sess)
+                          (replay-dlrm! sess)
+                          (replay-fundraiser! sess)
+                          (s16-recsys! sess)
+                          (amp-numerics! sess)
+                          (dense-numerics sess)
+                          0))))
+    (replay-ok "stop CUDA runtime" (rt/rt-stop sess))
+    (if (eq (at result 0) 'ok) 0 (error (str (at result 1))))))
+
+;; Builds a temporary runtime when invoked from a clean checkout.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((override (sh/getenv "ALIEN_ML_RT"))
+         (rt-bin (or override "build/alien-ml-rt")))
+    (if (or override (sh/file-p rt-bin))
+      (fuzz-cuda-suite! rt-bin)
+      (let* ((dir (sh/mktemp-dir "gpu-numerics"))
+             (tmp-bin (sh/path-join dir "alien-ml-rt"))
+             (result (xa-try (lambda ()
+                              (replay-ok "build CUDA runtime" (rt/rt-build-daemon tmp-bin nil))
+                              (fuzz-cuda-suite! tmp-bin)))))
+        (sh/rm-rf dir)
+        (if (not (eq (at result 0) 'ok)) (error (str (at result 1))) nil)))
+    (print "GPU_NUMERICS_FUZZ_PASSED")
+    0))
+
+;; Supports direct execution via alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (main))

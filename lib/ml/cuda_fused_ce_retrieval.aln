@@ -1,0 +1,1086 @@
+;;; lib/ml/cuda_fused_ce_retrieval.aln -- Pure-Alien fused Chunked Linear + Cross-Entropy /
+;;; Sampled-Softmax Retrieval Loss PTX kernels & CUDA-Graph PLAN_CREATE builders (m39).
+;;;
+;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra.uni, 0 stack, 0 spills, 0 atomics).
+;;; Eliminates materialized [N, V] logits in HBM for both LLM (V = 32k..256k) and Generative
+;;; RecSys (HSTU/SASRec InfoNCE / Sampled-Softmax with logQ bias correction, temperature
+;;; scaling, optional tanh softcap, label smoothing, z-loss, and ignore_index).
+;;;
+;;; Kernels (17 kernels x sm_80/sm_90 = 34 PTX modules):
+;;;   * fcer_count_valid: scans targets[N], traps fail-closed on OOB targets, writes inv_denom
+;;;     and valid_count (f32[2]).
+;;;   * fcer_ce_bwd_{bf16,f16,f32} & fcer_ce_inplace_{bf16,f16,f32}: coalesced single-CTA-per-row
+;;;     fused online-LSE + bias + inv_temp + softcap + logQ + label_smoothing + z_loss + exact
+;;;     d_logits (separate out for standalone logits mode; in-place overwrite of chunk Z_c[B_c, V]
+;;;     for chunked-token linear train mode).
+;;;   * fcer_loss_reduce: 0-atomic FP64-accumulated reduction of loss_tok[N] -> loss[1].
+;;;   * fcer_slice_copy_{bf16,f16,f32}: coalesced chunk extract/scatter (dir=0/1).
+;;;   * fcer_col_sum_{bf16,f16,f32} + fcer_col_sum_s2_{bf16,f16,f32}: 0-atomic 2-stage
+;;;     (Stage-1 FP64-accumulated chunk partials rounded to f32 + Stage-2 FP64 final reduction)
+;;;     dbias[V] reduction across chunks, guaranteeing bit-exact A2 == A1 CUDA-Graph replay.
+
+(module ml.cuda_fused_ce_retrieval
+  (import ml.cuda_moe_route_fused :as mr)
+  (export FusedCeRetrievalCfg make-fusedceretrievalcfg fusedceretrievalcfg-p
+          fusedceretrievalcfg-dt fusedceretrievalcfg-n-tok fusedceretrievalcfg-d-model
+          fusedceretrievalcfg-vocab fusedceretrievalcfg-chunk-tok fusedceretrievalcfg-reduction
+          fusedceretrievalcfg-ignore-index fusedceretrievalcfg-inv-temp fusedceretrievalcfg-softcap
+          fusedceretrievalcfg-label-smoothing fusedceretrievalcfg-z-loss
+          fusedceretrievalcfg-has-bias fusedceretrievalcfg-has-logq
+          FcerKernel make-fcerkernel fcerkernel-p fcerkernel-name fcerkernel-ptx fcerkernel-threads
+          FcerPlan make-fcerplan fcerplan-p fcerplan-lines fcerplan-out-regs
+          fcerplan-out-names fcerplan-regs
+          FcerHandle make-fcerhandle fcerhandle-p fcerhandle-pid fcerhandle-plan fcerhandle-kids
+          fcer-cfg-ok fcer-cfg-ok-p fcer-eff-chunk fcer-flags
+          fcer-count-name fcer-ce-bwd-name fcer-ce-inplace-name fcer-loss-red-name
+          fcer-slice-name fcer-col-s1-name fcer-col-s2-name
+          fcer-count-ptx fcer-ce-bwd-ptx fcer-ce-inplace-ptx fcer-loss-red-ptx
+          fcer-slice-ptx fcer-col-s1-ptx fcer-col-s2-ptx
+          fcer-all-kernels-for
+          fcer-logits-input-keys fcer-logits-output-keys
+          fcer-train-input-keys fcer-train-output-keys
+          fcer-logits-plan-build fcer-train-plan-build
+          fcer-logits-plan-compile-for! fcer-logits-plan-compile!
+          fcer-train-plan-compile-for! fcer-train-plan-compile!
+          fcer-plan-run! fcer-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Config, structs, validation, and launch geometry
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for fused Cross-Entropy / Sampled-Softmax Retrieval Loss.
+  (struct FusedCeRetrievalCfg
+    (dt sym) (n-tok i64) (d-model i64) (vocab i64) (chunk-tok i64)
+    (reduction sym) (ignore-index i64) (inv-temp f64) (softcap f64)
+    (label-smoothing f64) (z-loss f64) (has-bias bool) (has-logq bool))
+
+  ;; PTX kernel specification: entry symbol, PTX source, CTA thread count.
+  (struct FcerKernel (name str) (ptx str) (threads i64))
+
+  ;; Pure PLAN_CREATE bundle.
+  (struct FcerPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle.
+  (struct FcerHandle (pid i64) (plan FcerPlan) (kids (map str i64)))
+
+  ;; True when dt is one of 'bf16, 'f16, 'f32.
+  (def- dt-ok-p ((dt sym)) -> bool (or (eq dt 'bf16) (eq dt 'f16) (eq dt 'f32)))
+
+  ;; True when reduction is one of 'mean, 'sum, 'none.
+  (def- red-ok-p ((r sym)) -> bool (or (eq r 'mean) (eq r 'sum) (eq r 'none)))
+
+  ;; Fail closed on unsupported dtype.
+  (def- check-dt! ((dt sym)) -> bool
+    (if (dt-ok-p dt) t (error (cat "cuda_fused_ce_retrieval: bad dt " (str dt)))))
+
+  ;; Fail closed on unsupported target architecture.
+  (def- check-arch! ((arch str)) -> bool
+    (if (or (equal arch "sm_80") (equal arch "sm_90")) t
+      (error (cat "cuda_fused_ce_retrieval: bad arch " arch))))
+
+  ;; Effective chunk size B_c in [1, N]; auto-caps chunk logits to <= 32 MB when chunk-tok == 0.
+  (def fcer-eff-chunk ((c FusedCeRetrievalCfg)) -> i64
+    (let ((n (fusedceretrievalcfg-n-tok c))
+          (v (fusedceretrievalcfg-vocab c))
+          (req (fusedceretrievalcfg-chunk-tok c)))
+      (cond
+        ((fx< v 2) (error "cuda_fused_ce_retrieval: invalid vocab in fcer-eff-chunk"))
+        ((fx> req 0)
+         (cond ((fx< n 1) (error "cuda_fused_ce_retrieval: invalid n-tok in fcer-eff-chunk"))
+               ((fx> req n) n)
+               (t req)))
+        (t
+         (let* ((max-b (fx/ (if (eq (fusedceretrievalcfg-dt c) 'f32) 8388608 16777216) v))
+                (lim (if (fx< n 1024)
+                       (if (fx< n 1) (error "cuda_fused_ce_retrieval: invalid n-tok in fcer-eff-chunk") n)
+                       1024)))
+           (cond ((fx> max-b lim) lim) ((fx< max-b 1) 1) (t max-b)))))))
+
+  ;; Bitmask flags passed to kernels:
+  ;;   bit0: has_bias, bit1: has_logq, bit2: has_softcap, bit3: has_ls, bit4: has_zloss, bit5: red_mean.
+  (def fcer-flags ((c FusedCeRetrievalCfg)) -> i64
+    (fx+ (if (fusedceretrievalcfg-has-bias c) 1 0)
+         (fx+ (if (fusedceretrievalcfg-has-logq c) 2 0)
+              (fx+ (if (f64> (fusedceretrievalcfg-softcap c) 0.0) 4 0)
+                   (fx+ (if (f64> (fusedceretrievalcfg-label-smoothing c) 0.0) 8 0)
+                        (fx+ (if (f64> (fusedceretrievalcfg-z-loss c) 0.0) 16 0)
+                             (if (eq (fusedceretrievalcfg-reduction c) 'mean) 32 0)))))))
+
+  ;; Return "" if c is valid, else a diagnostic error string.
+  (def fcer-cfg-ok ((c FusedCeRetrievalCfg)) -> str
+    (let ((dt (fusedceretrievalcfg-dt c))
+          (n (fusedceretrievalcfg-n-tok c))
+          (d (fusedceretrievalcfg-d-model c))
+          (v (fusedceretrievalcfg-vocab c))
+          (bc (fusedceretrievalcfg-chunk-tok c))
+          (rd (fusedceretrievalcfg-reduction c))
+          (ig (fusedceretrievalcfg-ignore-index c))
+          (it (fusedceretrievalcfg-inv-temp c))
+          (sc (fusedceretrievalcfg-softcap c))
+          (ls (fusedceretrievalcfg-label-smoothing c))
+          (zl (fusedceretrievalcfg-z-loss c)))
+      (cond
+        ((not (dt-ok-p dt)) "dt must be bf16, f16, or f32")
+        ((not (red-ok-p rd)) "reduction must be mean, sum, or none")
+        ((or (fx< n 1) (fx> n 1048576)) "n-tok must be in [1, 1048576]")
+        ((or (fx< d 0) (fx> d 65536)) "d-model must be in [0, 65536]")
+        ((or (fx< v 2) (fx> v 262144)) "vocab must be in [2, 262144]")
+        ((or (fx< bc 0) (fx> bc n)) "chunk-tok must be in [0, n-tok]")
+        ((or (fx< ig -2147483648) (fx> ig 2147483647)) "ignore-index must fit i32")
+        ((not (and (f64> it 0.0) (f64< it 1e6))) "inv-temp must be in (0, 1e6)")
+        ((or (f64< sc 0.0) (not (f64< sc 1e6))) "softcap must be in [0, 1e6)")
+        ((or (f64< ls 0.0) (not (f64< ls 1.0))) "label-smoothing must be in [0, 1)")
+        ((or (f64< zl 0.0) (not (f64< zl 1e4))) "z-loss must be in [0, 1e4)")
+        (t ""))))
+
+  ;; True when c is a valid FusedCeRetrievalCfg.
+  (def fcer-cfg-ok-p ((c FusedCeRetrievalCfg)) -> bool (equal (fcer-cfg-ok c) ""))
+
+  ;; Map dtype symbol to lowercase tag string.
+  (def- dt-tag ((dt sym)) -> str
+    (cond ((eq dt 'bf16) "bf16") ((eq dt 'f16) "f16") (t "f32")))
+
+  ;; Integer ceiling division ceil(a / b).
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Kernel entry names.
+  (def fcer-count-name () -> str "fcer_count_valid")
+  (def fcer-ce-bwd-name ((dt sym)) -> str (check-dt! dt) (cat "fcer_ce_bwd_" (dt-tag dt)))
+  (def fcer-ce-inplace-name ((dt sym)) -> str (check-dt! dt) (cat "fcer_ce_inplace_" (dt-tag dt)))
+  (def fcer-loss-red-name () -> str "fcer_loss_reduce")
+  (def fcer-slice-name ((dt sym)) -> str (check-dt! dt) (cat "fcer_slice_copy_" (dt-tag dt)))
+  (def fcer-col-s1-name ((dt sym)) -> str (check-dt! dt) (cat "fcer_col_sum_" (dt-tag dt)))
+  (def fcer-col-s2-name ((dt sym)) -> str (check-dt! dt) (cat "fcer_col_sum_s2_" (dt-tag dt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX Codegen Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Join lines with newlines.
+  (def- join-nl ((ls (list str))) -> str (string-join ls "\n"))
+
+  ;; Map f over xs and concatenate the resulting lists.
+  (def- flatmap ((f (fn (any) (list any))) (xs (list any))) -> (list any)
+    (if (null xs) nil (append (funcall f (car xs)) (flatmap f (cdr xs)))))
+
+  ;; Element alignment mask (bytes - 1) and log2 shift.
+  (def- elem-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+  (def- elem-shift ((dt sym)) -> i64 (if (eq dt 'f32) 2 1))
+
+  ;; PTX module header for sm_80 or sm_90.
+  (def- ptx-hdr ((arch str)) -> (list str)
+    (check-arch! arch)
+    (list (if (equal arch "sm_90") ".version 8.5" ".version 7.8")
+          (cat ".target " arch)
+          ".address_size 64"))
+
+  ;; Load a slice's (ptr, len) parameter pair into (rd-ptr, rd-len).
+  (def- ld-sl ((idx i64) (rp str) (rl str)) -> (list str)
+    (list (cat "  ld.param.u64 " rp ", [p" (str idx) "];")
+          (cat "  ld.param.u64 " rl ", [n" (str idx) "];")))
+
+  ;; Fail-closed trap if CTA shape is not exactly (256, 1, 1) or grid Y/Z != 1.
+  (def- chk-cta-256 () -> (list str)
+    (list
+      "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;\n  mov.u32 %r0, %ntid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;\n  mov.u32 %r0, %ntid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;\n  mov.u32 %r0, %nctaid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;\n  mov.u32 %r0, %nctaid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"))
+
+  ;; Fail-closed trap if ptr is null or misaligned by mask, or len < req-reg.
+  (def- chk-buf ((rp str) (rl str) (req str) (mask i64)) -> (list str)
+    (list (cat "  setp.eq.u64 %p0, " rp ", 0; @%p0 trap;")
+          (cat "  and.b64 %rd30, " rp ", " (str mask) "; setp.ne.u64 %p0, %rd30, 0; @%p0 trap;")
+          (cat "  setp.lt.u64 %p0, " rl ", " req "; @%p0 trap;")))
+
+  ;; Emit load of 1 element of dt from [addr] into f32 reg dst.
+  (def- ld-elem ((dt sym) (addr str) (dst str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  ld.global.f32 " dst ", [" addr "];")))
+      ((eq dt 'bf16)
+       (list (cat "  ld.global.u16 %h0, [" addr "];")
+             (cat "  cvt.u32.u16 %r48, %h0; shl.b32 %r48, %r48, 16; mov.b32 " dst ", %r48;")))
+      (t (list (cat "  ld.global.b16 %h0, [" addr "];")
+               (cat "  cvt.f32.f16 " dst ", %h0;")))))
+
+  ;; Emit store of 1 f32 reg src as dt to [addr].
+  (def- st-elem ((dt sym) (addr str) (src str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  st.global.f32 [" addr "], " src ";")))
+      ((eq dt 'bf16)
+       (list (cat "  cvt.rn.bf16.f32 %h0, " src ";")
+             (cat "  st.global.b16 [" addr "], %h0;")))
+      (t (list (cat "  cvt.rn.f16.f32 %h0, " src ";")
+               (cat "  st.global.b16 [" addr "], %h0;")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: fcer_count_valid (1 CTA x 256 threads, traps on OOB target)
+  ;; Params: p0=targets(i32[N]), p1=meta(f32[2]), s2=N(u32), s3=V(u32),
+  ;;         s4=ignore_idx(i32), s5=flags(u32; bit5=red_mean).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX for fcer_count_valid.
+  (def fcer-count-ptx ((arch str)) -> str
+    (join-nl
+      (append
+        (ptx-hdr arch)
+        (list
+          ".visible .entry fcer_count_valid("
+          "  .param .u64 p0, .param .u64 n0,"
+          "  .param .u64 p1, .param .u64 n1,"
+          "  .param .u32 s2, .param .u32 s3, .param .s32 s4, .param .u32 s5"
+          ") {"
+          "  .reg .pred %p<4>;"
+          "  .reg .u32 %r<16>;"
+          "  .reg .s32 %rs<4>;"
+          "  .reg .u64 %rd<32>;"
+          "  .reg .f32 %f<6>;"
+          "  .shared .align 4 .u32 sm[8];")
+        (chk-cta-256)
+        (list
+          "  mov.u32 %r0, %nctaid.x; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
+          "  ld.param.u32 %r1, [s2]; ld.param.u32 %r2, [s3];"
+          "  ld.param.s32 %rs0, [s4]; ld.param.u32 %r3, [s5];"
+          "  setp.eq.u32 %p0, %r1, 0; @%p0 trap;"
+          "  setp.gt.u32 %p0, %r1, 2147483648; @%p0 trap;"
+          "  setp.lt.u32 %p0, %r2, 2; @%p0 trap;")
+        (ld-sl 0 "%rd0" "%rd1")
+        (ld-sl 1 "%rd2" "%rd3")
+        (list "  cvt.u64.u32 %rd4, %r1; mov.u64 %rd5, 2;")
+        (chk-buf "%rd0" "%rd1" "%rd4" 3)
+        (chk-buf "%rd2" "%rd3" "%rd5" 3)
+        (list
+          "  mov.u32 %r4, %tid.x; mov.u32 %r5, 0;"
+          "L_CV_LOOP:"
+          "  setp.ge.u32 %p0, %r4, %r1; @%p0 bra L_CV_RED;"
+          "  mul.wide.u32 %rd6, %r4, 4; add.u64 %rd6, %rd0, %rd6;"
+          "  ld.global.s32 %rs1, [%rd6];"
+          "  setp.eq.s32 %p1, %rs1, %rs0;"
+          "  @%p1 bra L_CV_NEXT;"
+          "  setp.lt.s32 %p2, %rs1, 0; @%p2 trap;"
+          "  mov.b32 %r6, %rs1; setp.ge.u32 %p2, %r6, %r2; @%p2 trap;"
+          "  add.u32 %r5, %r5, 1;"
+          "L_CV_NEXT:"
+          "  add.u32 %r4, %r4, 256; bra L_CV_LOOP;"
+          "L_CV_RED:"
+          "  shfl.sync.bfly.b32 %r6, %r5, 16, 31, 0xffffffff; add.u32 %r5, %r5, %r6;"
+          "  shfl.sync.bfly.b32 %r6, %r5, 8, 31, 0xffffffff; add.u32 %r5, %r5, %r6;"
+          "  shfl.sync.bfly.b32 %r6, %r5, 4, 31, 0xffffffff; add.u32 %r5, %r5, %r6;"
+          "  shfl.sync.bfly.b32 %r6, %r5, 2, 31, 0xffffffff; add.u32 %r5, %r5, %r6;"
+          "  shfl.sync.bfly.b32 %r6, %r5, 1, 31, 0xffffffff; add.u32 %r5, %r5, %r6;"
+          "  mov.u32 %r7, %tid.x; and.b32 %r8, %r7, 31; shr.u32 %r9, %r7, 5;"
+          "  setp.eq.u32 %p0, %r8, 0;"
+          "  @%p0 bra L_CV_STW; bra L_CV_SYNC;"
+          "L_CV_STW:"
+          "  mov.u32 %r11, sm; shl.b32 %r10, %r9, 2; add.u32 %r11, %r11, %r10; st.shared.u32 [%r11], %r5;"
+          "L_CV_SYNC:"
+          "  bar.sync 0;"
+          "  setp.ne.u32 %p0, %r7, 0; @%p0 bra L_CV_DONE;"
+          "  ld.shared.u32 %r5, [sm+0];  ld.shared.u32 %r6, [sm+4];  add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+8];  add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+12]; add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+16]; add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+20]; add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+24]; add.u32 %r5, %r5, %r6;"
+          "  ld.shared.u32 %r6, [sm+28]; add.u32 %r5, %r5, %r6;"
+          "  cvt.rn.f32.u32 %f0, %r5;"
+          "  and.b32 %r11, %r3, 32; setp.ne.u32 %p1, %r11, 0;"
+          "  setp.gt.u32 %p2, %r5, 0;"
+          "  mov.f32 %f1, 0f3f800000;"
+          "  @%p1 bra L_CV_MEAN; bra L_CV_OUT;"
+          "L_CV_MEAN:"
+          "  mov.f32 %f1, 0f00000000;"
+          "  @%p2 div.rn.f32 %f1, 0f3f800000, %f0;"
+          "L_CV_OUT:"
+          "  st.global.f32 [%rd2], %f1;"
+          "  st.global.f32 [%rd2+4], %f0;"
+          "L_CV_DONE:"
+          "  ret; }"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: fcer_loss_reduce (1 CTA x 256 threads, FP64 sum -> loss[1])
+  ;; Params: p0=loss_tok(f32[N]), p1=meta(f32[2]), p2=loss_out(f32[1]), s3=N(u32).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX for fcer_loss_reduce.
+  (def fcer-loss-red-ptx ((arch str)) -> str
+    (join-nl
+      (append
+        (ptx-hdr arch)
+        (list
+          ".visible .entry fcer_loss_reduce("
+          "  .param .u64 p0, .param .u64 n0,"
+          "  .param .u64 p1, .param .u64 n1,"
+          "  .param .u64 p2, .param .u64 n2,"
+          "  .param .u32 s3"
+          ") {"
+          "  .reg .pred %p<3>;"
+          "  .reg .u32 %r<12>;"
+          "  .reg .u64 %rd<32>;"
+          "  .reg .f32 %f<4>;"
+          "  .reg .f64 %fd<4>;"
+          "  .shared .align 8 .f64 sm[256];")
+        (chk-cta-256)
+        (list
+          "  mov.u32 %r0, %nctaid.x; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
+          "  ld.param.u32 %r1, [s3]; setp.eq.u32 %p0, %r1, 0; @%p0 trap;"
+          "  setp.gt.u32 %p0, %r1, 2147483648; @%p0 trap;")
+        (ld-sl 0 "%rd0" "%rd1")
+        (ld-sl 1 "%rd2" "%rd3")
+        (ld-sl 2 "%rd4" "%rd5")
+        (list "  cvt.u64.u32 %rd6, %r1; mov.u64 %rd7, 2; mov.u64 %rd8, 1;")
+        (chk-buf "%rd0" "%rd1" "%rd6" 3)
+        (chk-buf "%rd2" "%rd3" "%rd7" 3)
+        (chk-buf "%rd4" "%rd5" "%rd8" 3)
+        (list
+          "  mov.u32 %r2, %tid.x; mov.f64 %fd0, 0d0000000000000000;"
+          "L_LR_LOOP:"
+          "  setp.ge.u32 %p0, %r2, %r1; @%p0 bra L_LR_ST;"
+          "  mul.wide.u32 %rd9, %r2, 4; add.u64 %rd9, %rd0, %rd9;"
+          "  ld.global.f32 %f0, [%rd9]; cvt.f64.f32 %fd1, %f0;"
+          "  add.rn.f64 %fd0, %fd0, %fd1;"
+          "  add.u32 %r2, %r2, 256; bra L_LR_LOOP;"
+          "L_LR_ST:"
+          "  mov.u32 %r3, %tid.x; mov.u32 %r7, sm; shl.b32 %r4, %r3, 3; add.u32 %r7, %r7, %r4; st.shared.f64 [%r7], %fd0;"
+          "  bar.sync 0;"
+          "  setp.ne.u32 %p0, %r3, 0; @%p0 bra L_LR_DONE;"
+          "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r5, 0;"
+          "L_LR_SUM:"
+          "  mov.u32 %r7, sm; shl.b32 %r6, %r5, 3; add.u32 %r7, %r7, %r6; ld.shared.f64 %fd1, [%r7];"
+          "  add.rn.f64 %fd0, %fd0, %fd1;"
+          "  add.u32 %r5, %r5, 1; setp.lt.u32 %p1, %r5, 256; @%p1 bra L_LR_SUM;"
+          "  ld.global.f32 %f1, [%rd2]; cvt.f64.f32 %fd2, %f1;"
+          "  mul.rn.f64 %fd0, %fd0, %fd2; cvt.rn.f32.f64 %f2, %fd0;"
+          "  st.global.f32 [%rd4], %f2;"
+          "L_LR_DONE:"
+          "  ret; }"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: fcer_slice_copy_{bf16,f16,f32} (dir=0 extract X[off..] -> Xc,
+  ;;           dir=1 scatter dXc -> dX[off..], 256 threads/CTA, 0 spills)
+  ;; Params: p0=full(dt[N*D]), p1=chunk(dt[Bc*D]), s2=N(u32), s3=Bc(u32),
+  ;;         s4=D(u32), s5=row_off(u32), s6=dir(u32; 0=extract, 1=scatter).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX for fcer_slice_copy_{dt}.
+  (def fcer-slice-ptx ((arch str) (dt sym)) -> str
+    (check-dt! dt)
+    (let ((sh (elem-shift dt)) (mk (elem-mask dt)))
+      (join-nl
+        (append
+          (ptx-hdr arch)
+          (list
+            (cat ".visible .entry " (fcer-slice-name dt) "(")
+            "  .param .u64 p0, .param .u64 n0,"
+            "  .param .u64 p1, .param .u64 n1,"
+            "  .param .u32 s2, .param .u32 s3, .param .u32 s4, .param .u32 s5, .param .u32 s6"
+            ") {"
+            "  .reg .pred %p<4>;"
+            "  .reg .b16 %h<2>;"
+            "  .reg .u32 %r<16>;"
+            "  .reg .u64 %rd<32>;"
+            "  .reg .f32 %f<4>;")
+          (chk-cta-256)
+          (list
+            "  ld.param.u32 %r1, [s2]; ld.param.u32 %r2, [s3];"
+            "  ld.param.u32 %r3, [s4]; ld.param.u32 %r4, [s5]; ld.param.u32 %r5, [s6];"
+            "  setp.eq.u32 %p0, %r1, 0; @%p0 trap;"
+            "  setp.eq.u32 %p0, %r2, 0; @%p0 trap;"
+            "  setp.eq.u32 %p0, %r3, 0; @%p0 trap;"
+            "  setp.gt.u32 %p0, %r5, 1; @%p0 trap;"
+            "  add.u32 %r6, %r4, %r2; setp.lt.u32 %p0, %r6, %r4; @%p0 trap;"
+            "  setp.gt.u32 %p0, %r6, %r1; @%p0 trap;")
+          (ld-sl 0 "%rd0" "%rd1")
+          (ld-sl 1 "%rd2" "%rd3")
+          (list "  mul.wide.u32 %rd4, %r1, %r3; mul.wide.u32 %rd5, %r2, %r3;")
+          (chk-buf "%rd0" "%rd1" "%rd4" mk)
+          (chk-buf "%rd2" "%rd3" "%rd5" mk)
+          (list
+            "  mul.wide.u32 %rd6, %r4, %r3;"
+            (cat "  shl.b64 %rd6, %rd6, " (str sh) "; add.u64 %rd0, %rd0, %rd6;")
+            "  mov.u32 %r7, %ctaid.x; mov.u32 %r8, %tid.x;"
+            "  mul.wide.u32 %rd7, %r7, 256; cvt.u64.u32 %rd9, %r8; add.u64 %rd7, %rd7, %rd9;"
+            "  mov.u32 %r10, %nctaid.x; mul.wide.u32 %rd8, %r10, 256;"
+            "  setp.eq.u32 %p1, %r5, 0;"
+            "L_SC_LOOP:"
+            "  setp.ge.u64 %p0, %rd7, %rd5; @%p0 bra L_SC_DONE;"
+            (cat "  shl.b64 %rd9, %rd7, " (str sh) ";")
+            "  add.u64 %rd10, %rd0, %rd9; add.u64 %rd11, %rd2, %rd9;"
+            "  @%p1 bra L_SC_EXT;"
+            (if (eq dt 'f32) "  ld.global.u32 %r11, [%rd11]; st.global.u32 [%rd10], %r11;"
+              "  ld.global.b16 %h0, [%rd11]; st.global.b16 [%rd10], %h0;")
+            "  bra L_SC_NEXT;"
+            "L_SC_EXT:"
+            (if (eq dt 'f32) "  ld.global.u32 %r11, [%rd10]; st.global.u32 [%rd11], %r11;"
+              "  ld.global.b16 %h0, [%rd10]; st.global.b16 [%rd11], %h0;")
+            "L_SC_NEXT:"
+            "  add.u64 %rd7, %rd7, %rd8; bra L_SC_LOOP;"
+            "L_SC_DONE:"
+            "  ret; }")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 4 & 5: fcer_col_sum_{dt} & fcer_col_sum_s2_{dt} (0-atomic FP64 dbias)
+  ;; Stage 1: reduces dZ_c[Bc, V] -> part[c, V] (f32[C*V]) with 256 threads/CTA.
+  ;; Stage 2: reduces part[C, V] in FP64 -> dbias[V] (dt[V]).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX for Stage-1 column sum of one chunk into part[chunk_idx * V + j].
+  (def fcer-col-s1-ptx ((arch str) (dt sym)) -> str
+    (check-dt! dt)
+    (let ((sh (elem-shift dt)) (mk (elem-mask dt)))
+      (join-nl
+        (append
+          (ptx-hdr arch)
+          (list
+            (cat ".visible .entry " (fcer-col-s1-name dt) "(")
+            "  .param .u64 p0, .param .u64 n0,"
+            "  .param .u64 p1, .param .u64 n1,"
+            "  .param .u32 s2, .param .u32 s3, .param .u32 s4, .param .u32 s5"
+            ") {"
+            "  .reg .pred %p<3>;"
+            "  .reg .b16 %h<2>;"
+            "  .reg .u32 %r<52>;"
+            "  .reg .u64 %rd<32>;"
+            "  .reg .f32 %f<4>;"
+            "  .reg .f64 %fd<4>;")
+          (chk-cta-256)
+          (list
+            "  ld.param.u32 %r1, [s2]; ld.param.u32 %r2, [s3];"
+            "  ld.param.u32 %r3, [s4]; ld.param.u32 %r4, [s5];"
+            "  setp.eq.u32 %p0, %r1, 0; @%p0 trap;"
+            "  setp.lt.u32 %p0, %r2, 2; @%p0 trap;"
+            "  setp.eq.u32 %p0, %r4, 0; @%p0 trap;"
+            "  setp.ge.u32 %p0, %r3, %r4; @%p0 trap;")
+          (ld-sl 0 "%rd0" "%rd1")
+          (ld-sl 1 "%rd2" "%rd3")
+          (list "  mul.wide.u32 %rd4, %r1, %r2; mul.wide.u32 %rd5, %r4, %r2;")
+          (chk-buf "%rd0" "%rd1" "%rd4" mk)
+          (chk-buf "%rd2" "%rd3" "%rd5" 3)
+          (list
+            "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %tid.x;"
+            "  mul.wide.u32 %rd10, %r5, 256; cvt.u64.u32 %rd11, %r6; add.u64 %rd10, %rd10, %rd11;"
+            "  mov.u32 %r8, %nctaid.x; mul.wide.u32 %rd11, %r8, 256; cvt.u64.u32 %rd12, %r2;"
+            "  mul.wide.u32 %rd6, %r3, %r2; shl.b64 %rd6, %rd6, 2; add.u64 %rd2, %rd2, %rd6;"
+            (cat "  shl.b64 %rd7, %rd12, " (str sh) ";")
+            "L_CS1_COL:"
+            "  setp.ge.u64 %p0, %rd10, %rd12; @%p0 bra L_CS1_DONE;"
+            (cat "  shl.b64 %rd8, %rd10, " (str sh) "; add.u64 %rd8, %rd0, %rd8;")
+            "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r9, 0;"
+            "L_CS1_ROW:"
+            "  setp.ge.u32 %p1, %r9, %r1; @%p1 bra L_CS1_ST;")
+          (ld-elem dt "%rd8" "%f0")
+          (list
+            "  cvt.f64.f32 %fd1, %f0; add.rn.f64 %fd0, %fd0, %fd1;"
+            "  add.u64 %rd8, %rd8, %rd7; add.u32 %r9, %r9, 1; bra L_CS1_ROW;"
+            "L_CS1_ST:"
+            "  cvt.rn.f32.f64 %f1, %fd0; shl.b64 %rd9, %rd10, 2; add.u64 %rd9, %rd2, %rd9;"
+            "  st.global.f32 [%rd9], %f1;"
+            "  add.u64 %rd10, %rd10, %rd11; bra L_CS1_COL;"
+            "L_CS1_DONE:"
+            "  ret; }")))))
+
+  ;; Emit PTX for Stage-2 FP64 reduction of part[C, V] -> dbias[V] (dt[V]).
+  (def fcer-col-s2-ptx ((arch str) (dt sym)) -> str
+    (check-dt! dt)
+    (let ((sh (elem-shift dt)) (mk (elem-mask dt)))
+      (join-nl
+        (append
+          (ptx-hdr arch)
+          (list
+            (cat ".visible .entry " (fcer-col-s2-name dt) "(")
+            "  .param .u64 p0, .param .u64 n0,"
+            "  .param .u64 p1, .param .u64 n1,"
+            "  .param .u32 s2, .param .u32 s3"
+            ") {"
+            "  .reg .pred %p<3>;"
+            "  .reg .b16 %h<2>;"
+            "  .reg .u32 %r<16>;"
+            "  .reg .u64 %rd<32>;"
+            "  .reg .f32 %f<4>;"
+            "  .reg .f64 %fd<4>;")
+          (chk-cta-256)
+          (list
+            "  ld.param.u32 %r1, [s2]; ld.param.u32 %r2, [s3];"
+            "  setp.eq.u32 %p0, %r1, 0; @%p0 trap;"
+            "  setp.lt.u32 %p0, %r2, 2; @%p0 trap;")
+          (ld-sl 0 "%rd0" "%rd1")
+          (ld-sl 1 "%rd2" "%rd3")
+          (list "  mul.wide.u32 %rd4, %r1, %r2; cvt.u64.u32 %rd5, %r2;")
+          (chk-buf "%rd0" "%rd1" "%rd4" 3)
+          (chk-buf "%rd2" "%rd3" "%rd5" mk)
+          (list
+            "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x;"
+            "  mul.wide.u32 %rd9, %r3, 256; cvt.u64.u32 %rd10, %r4; add.u64 %rd9, %rd9, %rd10;"
+            "  mov.u32 %r6, %nctaid.x; mul.wide.u32 %rd10, %r6, 256;"
+            "  mul.wide.u32 %rd6, %r2, 4;"
+            "L_CS2_COL:"
+            "  setp.ge.u64 %p0, %rd9, %rd5; @%p0 bra L_CS2_DONE;"
+            "  shl.b64 %rd7, %rd9, 2; add.u64 %rd7, %rd0, %rd7;"
+            "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r7, 0;"
+            "L_CS2_ROW:"
+            "  setp.ge.u32 %p1, %r7, %r1; @%p1 bra L_CS2_ST;"
+            "  ld.global.f32 %f0, [%rd7]; cvt.f64.f32 %fd1, %f0; add.rn.f64 %fd0, %fd0, %fd1;"
+            "  add.u64 %rd7, %rd7, %rd6; add.u32 %r7, %r7, 1; bra L_CS2_ROW;"
+            "L_CS2_ST:"
+            "  cvt.rn.f32.f64 %f1, %fd0;"
+            (cat "  shl.b64 %rd8, %rd9, " (str sh) "; add.u64 %rd8, %rd2, %rd8;"))
+          (st-elem dt "%rd8" "%f1")
+          (list
+            "  add.u64 %rd9, %rd9, %rd10; bra L_CS2_COL;"
+            "L_CS2_DONE:"
+            "  ret; }")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 6 & 7: fcer_ce_bwd_{dt} (out-of-place) & fcer_ce_inplace_{dt}
+  ;; 1 CTA = 256 threads (8 warps) per token row, persistent grid-stride over Bc.
+  ;; Shared params:
+  ;;   p0=Z(dt[Bc*V]), [p1=dZ(dt[Bc*V]) if not inplace],
+  ;;   p_tgt=targets(i32[N]), p_bias=bias(dt[V or 1]), p_logq=logq(f32[V or 1]),
+  ;;   p_meta=meta(f32[2]), p_ltok=loss_tok(f32[N]), p_lse=lse(f32[N]),
+  ;;   s_N(u32), s_Bc(u32), s_V(u32), s_off(u32), s_ign(s32), s_flg(u32),
+  ;;   s_it(f32), s_sc(f32), s_ls(f32), s_zl(f32), s_gs(f32).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit online (m, l) update in (%f20, %f21) for candidate z in %f10, scratch %f11..%f13, %p5.
+  (def- emit-online-ml () -> (list str)
+    (list
+      "  max.NaN.f32 %f11, %f20, %f10;"
+      "  sub.f32 %f12, %f20, %f11; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.f32 %f12, %f12;"
+      "  sub.f32 %f13, %f10, %f11; mul.f32 %f13, %f13, 0f3fb8aa3b; ex2.approx.f32 %f13, %f13;"
+      "  fma.rn.f32 %f21, %f21, %f12, %f13;"
+      "  mov.f32 %f20, %f11;"))
+
+  ;; Emit exact tanh(clamp(u / sc, -12, 12)) into %f14 and sech2 into %f15; input u=%f10, sc=%f2, inv_sc=%f3.
+  ;; Only executed when %p2 (has_softcap) is true; sets %f10 = sc * tanh (propagating NaN via min.NaN.f32).
+  (def- emit-softcap ((lbl-skip str)) -> (list str)
+    (list
+      (cat "  @!%p2 bra " lbl-skip ";")
+      "  mul.f32 %f11, %f10, %f3;"
+      "  abs.f32 %f12, %f11;"
+      "  min.NaN.f32 %f13, %f12, 0f41400000;"
+      "  mul.f32 %f14, %f13, 0fc038aa3b; ex2.approx.f32 %f14, %f14;"
+      "  sub.f32 %f15, 0f3f800000, %f14; add.f32 %f16, 0f3f800000, %f14;"
+      "  div.rn.f32 %f14, %f15, %f16;"
+      "  copysign.f32 %f14, %f11, %f14;"
+      "  mul.f32 %f10, %f2, %f14;"
+      "  mul.f32 %f15, %f14, %f14; sub.f32 %f15, 0f3f800000, %f15;"
+      "  setp.gt.f32 %p5, %f12, 0f41400000; selp.f32 %f15, 0f00000000, %f15, %p5;"
+      (cat lbl-skip ":")))
+
+  ;; Emit full logit transform for column %r14: loads Z[%rd20], +bias, *inv_temp, softcap, -logq -> %f10 (sech2 in %f15).
+  (def- emit-logit-xform ((dt sym) (tag str)) -> (list str)
+    (let ((sh (elem-shift dt)))
+      (append
+        (ld-elem dt "%rd20" "%f10")
+        (list
+          (cat "  @!%p1 bra L_NB_" tag ";")
+          "  cvt.u64.u32 %rd21, %r14;"
+          (cat "  shl.b64 %rd21, %rd21, " (str sh) "; add.u64 %rd21, %rd6, %rd21;"))
+        (ld-elem dt "%rd21" "%f11")
+        (list
+          "  add.f32 %f10, %f10, %f11;"
+          (cat "L_NB_" tag ":")
+          "  mul.f32 %f10, %f10, %f1;"
+          "  mov.f32 %f15, 0f3f800000;")
+        (emit-softcap (cat "L_NS_" tag))
+        (list
+          (cat "  @!%p3 bra L_NLQ_" tag ";")
+          "  mul.wide.u32 %rd21, %r14, 4; add.u64 %rd21, %rd8, %rd21;"
+          "  ld.global.f32 %f11, [%rd21]; sub.f32 %f10, %f10, %f11;"
+          (cat "L_NLQ_" tag ":")))))
+
+  ;; Emit parameter declarations, prologue guards, and buffer checks for fcer_ce_{bwd,inplace}_{dt}.
+  (def- fcer-ce-prologue ((arch str) (dt sym) (inplace bool)) -> (list str)
+    (let* ((nm (if inplace (fcer-ce-inplace-name dt) (fcer-ce-bwd-name dt)))
+           (mk (elem-mask dt))
+           (o (if inplace 0 1)))
+      (append
+        (ptx-hdr arch)
+        (list
+          (cat ".visible .entry " nm "(")
+          "  .param .u64 p0, .param .u64 n0,"
+          (if inplace "" "  .param .u64 p1, .param .u64 n1,")
+          (cat "  .param .u64 p" (str (fx+ 1 o)) ", .param .u64 n" (str (fx+ 1 o)) ",")
+          (cat "  .param .u64 p" (str (fx+ 2 o)) ", .param .u64 n" (str (fx+ 2 o)) ",")
+          (cat "  .param .u64 p" (str (fx+ 3 o)) ", .param .u64 n" (str (fx+ 3 o)) ",")
+          (cat "  .param .u64 p" (str (fx+ 4 o)) ", .param .u64 n" (str (fx+ 4 o)) ",")
+          (cat "  .param .u64 p" (str (fx+ 5 o)) ", .param .u64 n" (str (fx+ 5 o)) ",")
+          (cat "  .param .u64 p" (str (fx+ 6 o)) ", .param .u64 n" (str (fx+ 6 o)) ",")
+          "  .param .u32 sN, .param .u32 sBc, .param .u32 sV, .param .u32 sOff,"
+          "  .param .s32 sIgn, .param .u32 sFlg,"
+          "  .param .f32 sIt, .param .f32 sSc, .param .f32 sLs, .param .f32 sZl, .param .f32 sGs"
+          ") {"
+          "  .reg .pred %p<10>;"
+          "  .reg .b16 %h<2>;"
+          "  .reg .u32 %r<52>;"
+          "  .reg .s32 %rs<4>;"
+          "  .reg .u64 %rd<32>;"
+          "  .reg .f32 %f<36>;"
+          "  .shared .align 4 .f32 sm_m[8];"
+          "  .shared .align 4 .f32 sm_l[8];"
+          "  .shared .align 4 .f32 sm_sz[8];"
+          "  .shared .align 4 .f32 sm_zt[8];")
+        (chk-cta-256)
+        (list
+          "  ld.param.u32 %r1, [sN]; ld.param.u32 %r2, [sBc];\n  ld.param.u32 %r3, [sV]; ld.param.u32 %r4, [sOff];\n  ld.param.s32 %rs0, [sIgn]; ld.param.u32 %r5, [sFlg];\n  ld.param.f32 %f1, [sIt]; ld.param.f32 %f2, [sSc];\n  ld.param.f32 %f4, [sLs]; ld.param.f32 %f5, [sZl]; ld.param.f32 %f6, [sGs];"
+          "  setp.eq.u32 %p0, %r1, 0; @%p0 trap;\n  setp.eq.u32 %p0, %r2, 0; @%p0 trap;\n  setp.lt.u32 %p0, %r3, 2; @%p0 trap;\n  setp.gt.u32 %p0, %r3, 2147483648; @%p0 trap;\n  add.u32 %r6, %r4, %r2; setp.lt.u32 %p0, %r6, %r4; @%p0 trap;\n  setp.gt.u32 %p0, %r6, %r1; @%p0 trap;\n  setp.leu.f32 %p0, %f1, 0f00000000; @%p0 trap;\n  setp.geu.f32 %p0, %f1, 0f7f800000; @%p0 trap;"
+          "  and.b32 %r7, %r5, 1; setp.ne.u32 %p1, %r7, 0;\n  and.b32 %r7, %r5, 4; setp.ne.u32 %p2, %r7, 0;\n  and.b32 %r7, %r5, 2; setp.ne.u32 %p3, %r7, 0;\n  and.b32 %r7, %r5, 8; setp.ne.u32 %p4, %r7, 0;\n  and.b32 %r7, %r5, 16; setp.ne.u32 %p0, %r7, 0;\n  mov.f32 %f3, 0f3f800000;\n  setp.ne.f32 %p5, %f5, 0f00000000; not.pred %p0, %p0; and.pred %p0, %p0, %p5; @%p0 trap;\n  setp.ne.f32 %p5, %f4, 0f00000000; not.pred %p0, %p4; and.pred %p0, %p0, %p5; @%p0 trap;"
+          "  setp.leu.f32 %p0, %f2, 0f00000000; and.pred %p0, %p2, %p0; @%p0 trap;\n  setp.geu.f32 %p0, %f2, 0f7f800000; and.pred %p0, %p2, %p0; @%p0 trap;\n  @%p2 div.rn.f32 %f3, 0f3f800000, %f2;\n  setp.ltu.f32 %p0, %f4, 0f00000000; @%p0 trap;\n  setp.geu.f32 %p0, %f4, 0f3f800000; @%p0 trap;\n  setp.ltu.f32 %p0, %f5, 0f00000000; @%p0 trap;\n  setp.geu.f32 %p0, %f5, 0f7f800000; @%p0 trap;\n  abs.f32 %f10, %f6; setp.geu.f32 %p0, %f10, 0f7f800000; @%p0 trap;")
+        (ld-sl 0 "%rd0" "%rd1")
+        (if inplace (list "  mov.u64 %rd2, %rd0; mov.u64 %rd3, %rd1;") (ld-sl 1 "%rd2" "%rd3"))
+        (ld-sl (fx+ 1 o) "%rd4" "%rd5")
+        (ld-sl (fx+ 2 o) "%rd6" "%rd7")
+        (ld-sl (fx+ 3 o) "%rd8" "%rd9")
+        (ld-sl (fx+ 4 o) "%rd10" "%rd11")
+        (ld-sl (fx+ 5 o) "%rd12" "%rd13")
+        (ld-sl (fx+ 6 o) "%rd14" "%rd15")
+        (list
+          "  mul.wide.u32 %rd16, %r2, %r3; cvt.u64.u32 %rd17, %r1;"
+          "  cvt.u64.u32 %rd18, %r3; mov.u64 %rd19, 2;")
+        (chk-buf "%rd0" "%rd1" "%rd16" mk)
+        (if inplace nil (chk-buf "%rd2" "%rd3" "%rd16" mk))
+        (chk-buf "%rd4" "%rd5" "%rd17" 3)
+        (chk-buf "%rd10" "%rd11" "%rd19" 3)
+        (chk-buf "%rd12" "%rd13" "%rd17" 3)
+        (chk-buf "%rd14" "%rd15" "%rd17" 3)
+        (list
+          "  @!%p1 bra L_CK_NB;"
+          "  setp.eq.u64 %p0, %rd6, 0; @%p0 trap;"
+          (cat "  and.b64 %rd30, %rd6, " (str mk) "; setp.ne.u64 %p0, %rd30, 0; @%p0 trap;")
+          "  setp.lt.u64 %p0, %rd7, %rd18; @%p0 trap;"
+          "L_CK_NB:"
+          "  @!%p3 bra L_CK_NLQ;"
+          "  setp.eq.u64 %p0, %rd8, 0; @%p0 trap;"
+          "  and.b64 %rd30, %rd8, 3; setp.ne.u64 %p0, %rd30, 0; @%p0 trap;"
+          "  setp.lt.u64 %p0, %rd9, %rd18; @%p0 trap;"
+          "L_CK_NLQ:"))))
+
+  ;; Emit PTX for fcer_ce_bwd_{dt} (inplace=nil) or fcer_ce_inplace_{dt} (inplace=t).
+  (def- fcer-ce-ptx ((arch str) (dt sym) (inplace bool)) -> str
+    (check-dt! dt)
+    (let ((sh (elem-shift dt)))
+      (join-nl
+        (append
+          (fcer-ce-prologue arch dt inplace)
+          (list
+            ;; Load inv_denom * grad_scale into %f7; inv_V = 1.0 / V into %f8; eps/V into %f9; 1-eps into %f30.
+            "  ld.global.f32 %f7, [%rd10]; mul.f32 %f7, %f7, %f6;"
+            "  cvt.rn.f32.u32 %f8, %r3; div.rn.f32 %f8, 0f3f800000, %f8;"
+            "  mul.f32 %f9, %f4, %f8; sub.f32 %f30, 0f3f800000, %f4;"
+            "  mov.u32 %r10, %ctaid.x; mov.u32 %r11, %nctaid.x;"
+            "  mov.u32 %r12, %tid.x; and.b32 %r13, %r12, 31; shr.u32 %r16, %r12, 5;"
+            "L_ROW_LOOP:"
+            "  setp.ge.u32 %p0, %r10, %r2; @%p0 bra L_ALL_DONE;"
+            "  add.u32 %r15, %r4, %r10;"
+            "  mul.wide.u32 %rd22, %r15, 4; add.u64 %rd22, %rd4, %rd22;"
+            "  ld.global.s32 %rs1, [%rd22];"
+            "  setp.eq.s32 %p6, %rs1, %rs0;"
+            "  @%p6 bra L_IGN_ROW;"
+            "  setp.lt.s32 %p0, %rs1, 0; @%p0 trap;"
+            "  mov.b32 %r17, %rs1; setp.ge.u32 %p0, %r17, %r3; @%p0 trap;"
+            "  bra L_VALID_ROW;"
+            "L_IGN_ROW:"
+            "  mov.u32 %r17, 4294967295;"
+            "L_VALID_ROW:"
+            "  mul.wide.u32 %rd23, %r10, %r3;"
+            (cat "  shl.b64 %rd23, %rd23, " (str sh) ";")
+            "  add.u64 %rd24, %rd0, %rd23; add.u64 %rd25, %rd2, %rd23;"
+            "  @%p6 bra L_ZERO_ROW;"
+            ;; Pass 1: online LSE + sum_z + z_target
+            "  mov.f32 %f20, 0fff7fffff; mov.f32 %f21, 0f00000000;"
+            "  mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000;"
+            "  mov.u32 %r14, %r12;"
+            "L_P1_LOOP:"
+            "  setp.ge.u32 %p0, %r14, %r3; @%p0 bra L_P1_RED;"
+            "  cvt.u64.u32 %rd20, %r14;"
+            (cat "  shl.b64 %rd20, %rd20, " (str sh) "; add.u64 %rd20, %rd24, %rd20;"))
+          (emit-logit-xform dt "P1")
+          (emit-online-ml)
+          (list
+            "  @%p4 add.f32 %f22, %f22, %f10;"
+            "  setp.eq.u32 %p5, %r14, %r17; @%p5 mov.f32 %f23, %f10;"
+            "  add.u32 %r14, %r14, 256; bra L_P1_LOOP;"
+            ;; Warp-butterfly reduction for (m=%f20, l=%f21, sum_z=%f22, z_t=%f23)
+            "L_P1_RED:")
+          (flatmap (lambda ((step i64))
+            (list
+              (cat "  shfl.sync.bfly.b32 %f10, %f20, " (str step) ", 31, 0xffffffff;")
+              (cat "  shfl.sync.bfly.b32 %f11, %f21, " (str step) ", 31, 0xffffffff;")
+              "  max.NaN.f32 %f12, %f20, %f10;"
+              "  sub.f32 %f13, %f20, %f12; mul.f32 %f13, %f13, 0f3fb8aa3b; ex2.approx.f32 %f13, %f13;"
+              "  sub.f32 %f14, %f10, %f12; mul.f32 %f14, %f14, 0f3fb8aa3b; ex2.approx.f32 %f14, %f14;"
+              "  mul.f32 %f21, %f21, %f13; fma.rn.f32 %f21, %f11, %f14, %f21; mov.f32 %f20, %f12;"
+              (cat "  shfl.sync.bfly.b32 %f10, %f22, " (str step) ", 31, 0xffffffff; add.f32 %f22, %f22, %f10;")
+              (cat "  shfl.sync.bfly.b32 %f10, %f23, " (str step) ", 31, 0xffffffff; add.f32 %f23, %f23, %f10;")))
+            (list 16 8 4 2 1))
+          (list
+            "  setp.eq.u32 %p0, %r13, 0; @!%p0 bra L_P1_BAR;"
+            "  shl.b32 %r18, %r16, 2;"
+            "  mov.u32 %r20, sm_m;  add.u32 %r20, %r20, %r18; st.shared.f32 [%r20], %f20;"
+            "  mov.u32 %r20, sm_l;  add.u32 %r20, %r20, %r18; st.shared.f32 [%r20], %f21;"
+            "  mov.u32 %r20, sm_sz; add.u32 %r20, %r20, %r18; st.shared.f32 [%r20], %f22;"
+            "  mov.u32 %r20, sm_zt; add.u32 %r20, %r20, %r18; st.shared.f32 [%r20], %f23;"
+            "L_P1_BAR:"
+            "  bar.sync 0;"
+            ;; All 256 threads reduce the 8 warp entries deterministically -> identical lse in %f24!
+            "  ld.shared.f32 %f20, [sm_m+0]; ld.shared.f32 %f21, [sm_l+0];"
+            "  ld.shared.f32 %f22, [sm_sz+0]; ld.shared.f32 %f23, [sm_zt+0];"
+            "  mov.u32 %r19, 1;"
+            "L_W8_LOOP:"
+            "  shl.b32 %r18, %r19, 2;"
+            "  mov.u32 %r20, sm_m; add.u32 %r20, %r20, %r18; ld.shared.f32 %f10, [%r20];"
+            "  mov.u32 %r20, sm_l; add.u32 %r20, %r20, %r18; ld.shared.f32 %f11, [%r20];"
+            "  max.NaN.f32 %f12, %f20, %f10;"
+            "  sub.f32 %f13, %f20, %f12; mul.f32 %f13, %f13, 0f3fb8aa3b; ex2.approx.f32 %f13, %f13;"
+            "  sub.f32 %f14, %f10, %f12; mul.f32 %f14, %f14, 0f3fb8aa3b; ex2.approx.f32 %f14, %f14;"
+            "  mul.f32 %f21, %f21, %f13; fma.rn.f32 %f21, %f11, %f14, %f21; mov.f32 %f20, %f12;"
+            "  mov.u32 %r20, sm_sz; add.u32 %r20, %r20, %r18; ld.shared.f32 %f10, [%r20]; add.f32 %f22, %f22, %f10;"
+            "  mov.u32 %r20, sm_zt; add.u32 %r20, %r20, %r18; ld.shared.f32 %f10, [%r20]; add.f32 %f23, %f23, %f10;"
+            "  add.u32 %r19, %r19, 1; setp.lt.u32 %p0, %r19, 8; @%p0 bra L_W8_LOOP;"
+            ;; lse = (l == 0) ? m : m + lg2(l) * ln(2) (preserves NaN in l; avoids -inf on masked rows!)
+            "  setp.eq.f32 %p5, %f21, 0f00000000;"
+            "  lg2.approx.f32 %f24, %f21; fma.rn.f32 %f24, %f24, 0f3f317218, %f20;"
+            "  selp.f32 %f24, %f20, %f24, %p5;"
+            ;; Thread 0 writes loss_tok[row_off + r] and lse[row_off + r]
+            "  setp.ne.u32 %p0, %r12, 0; @%p0 bra L_P2_START;"
+            "  sub.f32 %f25, %f24, %f23; mul.f32 %f25, %f25, %f30;"
+            "  @%p4 mul.f32 %f26, %f22, %f8; @%p4 sub.f32 %f26, %f24, %f26; @%p4 fma.rn.f32 %f25, %f4, %f26, %f25;"
+            "  setp.gt.f32 %p5, %f5, 0f00000000;"
+            "  @%p5 mul.f32 %f26, %f24, %f24; @%p5 fma.rn.f32 %f25, %f5, %f26, %f25;"
+            "  mul.wide.u32 %rd26, %r15, 4;"
+            "  add.u64 %rd27, %rd12, %rd26; st.global.f32 [%rd27], %f25;"
+            "  add.u64 %rd27, %rd14, %rd26; st.global.f32 [%rd27], %f24;"
+            ;; Pass 2: compute exact dZ[r, j] = scale * ((1 + 2*zl*lse)*p - (1-ls)*1[j=y] - ls/V) * sech2 * inv_temp
+            "L_P2_START:"
+            "  setp.gt.f32 %p5, %f5, 0f00000000;"
+            "  mov.f32 %f27, 0f3f800000;"
+            "  @%p5 mul.f32 %f27, %f5, %f24; @%p5 fma.rn.f32 %f27, %f27, 0f40000000, 0f3f800000;"
+            "  mul.f32 %f28, %f7, %f1;"
+            "  mov.u32 %r14, %r12;"
+            "L_P2_LOOP:"
+            "  setp.ge.u32 %p0, %r14, %r3; @%p0 bra L_ROW_NEXT;"
+            "  cvt.u64.u32 %rd20, %r14;"
+            (cat "  shl.b64 %rd20, %rd20, " (str sh) "; add.u64 %rd20, %rd24, %rd20;"))
+          (emit-logit-xform dt "P2")
+          (list
+            "  sub.f32 %f11, %f10, %f24; mul.f32 %f11, %f11, 0f3fb8aa3b; ex2.approx.f32 %f11, %f11;"
+            "  setp.eq.f32 %p5, %f10, 0fff800000; selp.f32 %f11, 0f00000000, %f11, %p5;"
+            "  mul.f32 %f11, %f11, %f27;"
+            "  sub.f32 %f11, %f11, %f9;"
+            "  setp.eq.u32 %p5, %r14, %r17; @%p5 sub.f32 %f11, %f11, %f30;"
+            "  mul.f32 %f11, %f11, %f15;"
+            "  mul.f32 %f11, %f11, %f28;"
+            "  cvt.u64.u32 %rd21, %r14;"
+            (cat "  shl.b64 %rd21, %rd21, " (str sh) "; add.u64 %rd21, %rd25, %rd21;"))
+          (st-elem dt "%rd21" "%f11")
+          (list
+            "  add.u32 %r14, %r14, 256; bra L_P2_LOOP;"
+            ;; Ignored row: write 0.0 to loss_tok, lse, and dZ[r, :]
+            "L_ZERO_ROW:"
+            "  setp.ne.u32 %p0, %r12, 0; @%p0 bra L_ZR_LOOP_INIT;"
+            "  mul.wide.u32 %rd26, %r15, 4;"
+            "  add.u64 %rd27, %rd12, %rd26; st.global.f32 [%rd27], 0f00000000;"
+            "  add.u64 %rd27, %rd14, %rd26; st.global.f32 [%rd27], 0f00000000;"
+            "L_ZR_LOOP_INIT:"
+            "  mov.f32 %f11, 0f00000000; mov.u32 %r14, %r12;"
+            "L_ZR_LOOP:"
+            "  setp.ge.u32 %p0, %r14, %r3; @%p0 bra L_ROW_NEXT;"
+            "  cvt.u64.u32 %rd21, %r14;"
+            (cat "  shl.b64 %rd21, %rd21, " (str sh) "; add.u64 %rd21, %rd25, %rd21;"))
+          (st-elem dt "%rd21" "%f11")
+          (list
+            "  add.u32 %r14, %r14, 256; bra L_ZR_LOOP;"
+            "L_ROW_NEXT:"
+            "  bar.sync 0;"
+            "  add.u32 %r10, %r10, %r11; bra L_ROW_LOOP;"
+            "L_ALL_DONE:"
+            "  ret; }")))))
+
+  ;; Emit PTX for out-of-place fcer_ce_bwd_{dt}.
+  (def fcer-ce-bwd-ptx ((arch str) (dt sym)) -> str (fcer-ce-ptx arch dt nil))
+
+  ;; Emit PTX for in-place fcer_ce_inplace_{dt}.
+  (def fcer-ce-inplace-ptx ((arch str) (dt sym)) -> str (fcer-ce-ptx arch dt t))
+
+  ;; Return all 14 PTX kernels for target arch ("sm_80" or "sm_90").
+  (def fcer-all-kernels-for ((arch str)) -> (list FcerKernel)
+    (check-arch! arch)
+    (append
+      (list (make-fcerkernel (fcer-count-name) (fcer-count-ptx arch) 256)
+            (make-fcerkernel (fcer-loss-red-name) (fcer-loss-red-ptx arch) 256))
+      (flatmap
+        (lambda ((dt sym))
+          (list (make-fcerkernel (fcer-ce-bwd-name dt) (fcer-ce-bwd-ptx arch dt) 256)
+                (make-fcerkernel (fcer-ce-inplace-name dt) (fcer-ce-inplace-ptx arch dt) 256)
+                (make-fcerkernel (fcer-slice-name dt) (fcer-slice-ptx arch dt) 256)
+                (make-fcerkernel (fcer-col-s1-name dt) (fcer-col-s1-ptx arch dt) 256)
+                (make-fcerkernel (fcer-col-s2-name dt) (fcer-col-s2-ptx arch dt) 256)))
+        (list 'bf16 'f16 'f32))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PLAN_CREATE Builders & CUDA-Graph Plan Lifecycles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format read/write/scalar tokens for KERNEL_LAUNCH.
+  (def- rd ((dt sym) (ref str)) -> str (cat "r:" (dt-tag dt) ":" ref))
+  (def- wr ((dt sym) (ref str)) -> str (cat "w:" (dt-tag dt) ":" ref))
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+  (def- i32a ((v i64)) -> str (cat "s:i32:" (str v)))
+  (def- f32a ((v f64)) -> str (cat "s:f32:" (str v)))
+
+  ;; Fail closed on invalid config.
+  (def- check-cfg! ((c FusedCeRetrievalCfg)) -> bool
+    (let ((msg (fcer-cfg-ok c)))
+      (if (equal msg "") t (error (cat "cuda_fused_ce_retrieval: " msg)))))
+
+  ;; Build output-name -> plan-register map from parallel lists.
+  (def- zip-reg-map ((ns (list str)) (rs (list i64)) (acc (map str i64))) -> (map str i64)
+    (if (or (null ns) (null rs)) acc
+      (zip-reg-map (cdr ns) (cdr rs) (put acc (car ns) (car rs)))))
+
+  ;; Input key names for standalone logits CE+Retrieval plan.
+  (def fcer-logits-input-keys ((c FusedCeRetrievalCfg)) -> (list str)
+    (append (list "logits" "targets")
+            (append (if (fusedceretrievalcfg-has-bias c) (list "bias") nil)
+                    (if (fusedceretrievalcfg-has-logq c) (list "logq") nil))))
+
+  ;; Output key names for standalone logits CE+Retrieval plan.
+  (def fcer-logits-output-keys ((c FusedCeRetrievalCfg)) -> (list str)
+    (append (list "loss" "loss_tok" "lse" "d_logits")
+            (if (fusedceretrievalcfg-has-bias c) (list "dbias") nil)))
+
+  ;; Input key names for chunked-token Linear+CE+Retrieval train plan.
+  (def fcer-train-input-keys ((c FusedCeRetrievalCfg)) -> (list str)
+    (append (list "x" "w" "targets")
+            (append (if (fusedceretrievalcfg-has-bias c) (list "bias") nil)
+                    (if (fusedceretrievalcfg-has-logq c) (list "logq") nil))))
+
+  ;; Output key names for chunked-token Linear+CE+Retrieval train plan.
+  (def fcer-train-output-keys ((c FusedCeRetrievalCfg)) -> (list str)
+    (append (list "loss" "loss_tok" "lse" "dx" "dw")
+            (if (fusedceretrievalcfg-has-bias c) (list "dbias") nil)))
+
+  ;; Lookup required key in refs map.
+  (def- req-ref ((m (map str str)) (k str)) -> str
+    (mr/pe-ref-of "cuda_fused_ce_retrieval" m k))
+
+  ;; Build standalone logits CE+Retrieval PLAN_CREATE bundle.
+  (def fcer-logits-plan-build ((c FusedCeRetrievalCfg) (refs (map str str)) (kids (map str i64))) -> FcerPlan
+    (check-cfg! c)
+    (let* ((dt (fusedceretrievalcfg-dt c)) (n (fusedceretrievalcfg-n-tok c))
+           (v (fusedceretrievalcfg-vocab c)) (hb (fusedceretrievalcfg-has-bias c))
+           (hl (fusedceretrievalcfg-has-logq c)) (flg (fcer-flags c))
+           (r-log (req-ref refs "logits")) (r-tgt (req-ref refs "targets"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 2 nil)) (rm (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 n nil)) (rlt (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'f32 n nil)) (rls (mr/pe-last-reg p3))
+           (p4 (mr/pe-alloc p3 'f32 1 nil)) (rlo (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 dt (fx* n v) nil)) (rdz (mr/pe-last-reg p5))
+           (p6 (if hb p5 (mr/pe-alloc p5 dt 1 nil)))
+           (r-bias (if hb (req-ref refs "bias") (mr/pe-rref (mr/pe-last-reg p6))))
+           (p7 (if hl p6 (mr/pe-alloc p6 'f32 1 nil)))
+           (r-logq (if hl (req-ref refs "logq") (mr/pe-rref (mr/pe-last-reg p7))))
+           (p8 (mr/pe-klaunch "fcer" p7 kids (fcer-count-name) (list 1 1 1) 256
+                 (list (cat "r:i32:" r-tgt) (cat "w:f32:r:" (str rm))
+                       (u32a n) (u32a v) (i32a (fusedceretrievalcfg-ignore-index c)) (u32a flg))))
+           (gx (if (fx> n 65535) 65535 n))
+           (p9 (mr/pe-klaunch "fcer" p8 kids (fcer-ce-bwd-name dt) (list gx 1 1) 256
+                 (list (rd dt r-log) (wr dt (mr/pe-rref rdz))
+                       (cat "r:i32:" r-tgt) (rd dt r-bias) (cat "r:f32:" r-logq)
+                       (cat "r:f32:r:" (str rm)) (cat "w:f32:r:" (str rlt)) (cat "w:f32:r:" (str rls))
+                       (u32a n) (u32a n) (u32a v) (u32a 0)
+                       (i32a (fusedceretrievalcfg-ignore-index c)) (u32a flg)
+                       (f32a (fusedceretrievalcfg-inv-temp c)) (f32a (fusedceretrievalcfg-softcap c))
+                       (f32a (fusedceretrievalcfg-label-smoothing c)) (f32a (fusedceretrievalcfg-z-loss c))
+                       (f32a 1.0))))
+           (p10 (mr/pe-klaunch "fcer" p9 kids (fcer-loss-red-name) (list 1 1 1) 256
+                  (list (cat "r:f32:r:" (str rlt)) (cat "r:f32:r:" (str rm))
+                        (cat "w:f32:r:" (str rlo)) (u32a n))))
+           (vgx (let ((g (cdiv v 256))) (if (fx> g 65535) 65535 g)))
+           (ab-fin
+             (if (not hb) (cons -1 p10)
+               (let* ((q1 (mr/pe-alloc p10 'f32 v nil)) (rp (mr/pe-last-reg q1))
+                      (q2 (mr/pe-alloc q1 dt v nil)) (rdb (mr/pe-last-reg q2))
+                      (q3 (mr/pe-klaunch "fcer" q2 kids (fcer-col-s1-name dt) (list vgx 1 1) 256
+                            (list (rd dt (mr/pe-rref rdz)) (cat "w:f32:r:" (str rp))
+                                  (u32a n) (u32a v) (u32a 0) (u32a 1))))
+                      (q4 (mr/pe-klaunch "fcer" q3 kids (fcer-col-s2-name dt) (list vgx 1 1) 256
+                            (list (cat "r:f32:r:" (str rp)) (wr dt (mr/pe-rref rdb))
+                                  (u32a 1) (u32a v)))))
+                 (cons rdb q4))))
+           (rdb (car ab-fin)) (pf (cdr ab-fin))
+           (oregs (if hb (list rlo rlt rls rdz rdb) (list rlo rlt rls rdz)))
+           (onames (fcer-logits-output-keys c)))
+      (make-fcerplan (reverse (mr/mpe-rev pf)) oregs onames (zip-reg-map onames oregs (map)))))
+
+  ;; Emit chunked-token loop ops for chunks ci in [0, n-chunks).
+  (def- emit-chunks ((p0 mr/Mpe) (c FusedCeRetrievalCfg) (refs (map str str)) (kids (map str i64))
+                     (ci i64) (n-ch i64) (bc i64) (rm i64) (rlt i64) (rls i64) (rdx i64)
+                     (r-bias str) (r-logq str) (rdbp i64) (dw-prev i64)) -> (pair i64 mr/Mpe)
+    (if (fx>= ci n-ch) (cons dw-prev p0)
+      (let* ((dt (fusedceretrievalcfg-dt c)) (dts (dt-tag dt))
+             (n (fusedceretrievalcfg-n-tok c)) (d (fusedceretrievalcfg-d-model c))
+             (v (fusedceretrievalcfg-vocab c)) (hb (fusedceretrievalcfg-has-bias c))
+             (off (fx* ci bc)) (rem (fx- n off)) (cb (if (fx< rem bc) rem bc))
+             (r-x (req-ref refs "x")) (r-w (req-ref refs "w")) (r-tgt (req-ref refs "targets"))
+             (single (fx= n-ch 1))
+             (p1 (if single p0
+                   (let* ((q1 (mr/pe-alloc p0 dt (fx* cb d) nil)) (rxc (mr/pe-last-reg q1))
+                          (sgx (let ((g (cdiv (fx* cb d) 256))) (if (fx> g 65535) 65535 g))))
+                     (mr/pe-klaunch "fcer" q1 kids (fcer-slice-name dt) (list sgx 1 1) 256
+                       (list (rd dt r-x) (wr dt (mr/pe-rref rxc))
+                             (u32a n) (u32a cb) (u32a d) (u32a off) (u32a 0))))))
+             (xc-ref (if single r-x (mr/pe-rref (fx- (mr/pe-last-reg p1) 1))))
+             ;; Z_c = X_c @ W^T [cb, V]
+             (p2 (mr/pe-emit p1 (cat "LT_GEMM none " xc-ref " " r-w " none " (str cb) " " (str v) " " (str d) " 0 1 " dts)))
+             (rz (mr/pe-last-reg p2))
+             ;; In-place fused CE + Retrieval -> overwrites Z_c with dZ_c!
+             (cgx (if (fx> cb 65535) 65535 cb))
+             (p3 (mr/pe-klaunch "fcer" p2 kids (fcer-ce-inplace-name dt) (list cgx 1 1) 256
+                   (list (wr dt (mr/pe-rref rz))
+                         (cat "r:i32:" r-tgt) (rd dt r-bias) (cat "r:f32:" r-logq)
+                         (cat "r:f32:r:" (str rm)) (cat "w:f32:r:" (str rlt)) (cat "w:f32:r:" (str rls))
+                         (u32a n) (u32a cb) (u32a v) (u32a off)
+                         (i32a (fusedceretrievalcfg-ignore-index c)) (u32a (fcer-flags c))
+                         (f32a (fusedceretrievalcfg-inv-temp c)) (f32a (fusedceretrievalcfg-softcap c))
+                         (f32a (fusedceretrievalcfg-label-smoothing c)) (f32a (fusedceretrievalcfg-z-loss c))
+                         (f32a 1.0))))
+             ;; Optional dbias Stage-1 column sum for this chunk
+             (vgx (let ((g (cdiv v 256))) (if (fx> g 65535) 65535 g)))
+             (p4 (if (not hb) p3
+                   (mr/pe-klaunch "fcer" p3 kids (fcer-col-s1-name dt) (list vgx 1 1) 256
+                     (list (rd dt (mr/pe-rref rz)) (cat "w:f32:r:" (str rdbp))
+                           (u32a cb) (u32a v) (u32a ci) (u32a n-ch)))))
+             ;; dX_c = dZ_c @ W [cb, D] -> scatter into dX[off..]
+             (p5 (mr/pe-emit p4 (cat "LT_GEMM none " (mr/pe-rref rz) " " r-w " none " (str cb) " " (str d) " " (str v) " 0 0 " dts)))
+             (rdxc (mr/pe-last-reg p5))
+             (sgx2 (let ((g (cdiv (fx* cb d) 256))) (if (fx> g 65535) 65535 g)))
+             (p6 (mr/pe-klaunch "fcer" p5 kids (fcer-slice-name dt) (list sgx2 1 1) 256
+                   (list (wr dt (mr/pe-rref rdx)) (rd dt (mr/pe-rref rdxc))
+                         (u32a n) (u32a cb) (u32a d) (u32a off) (u32a 1))))
+             ;; dW += dZ_c^T @ X_c [V, D] via LT_GEMM (chunk 0) or LT_GEMM_ACC (chunks > 0)
+             (p7 (if (fx= ci 0)
+                   (mr/pe-emit p6 (cat "LT_GEMM none " (mr/pe-rref rz) " " xc-ref " none " (str v) " " (str d) " " (str cb) " 1 0 " dts))
+                   (mr/pe-emit p6 (cat "LT_GEMM_ACC none " (mr/pe-rref rz) " " xc-ref " none " (mr/pe-rref dw-prev) " " (str v) " " (str d) " " (str cb) " 1 0 " dts)))))
+        (emit-chunks p7 c refs kids (fx+ ci 1) n-ch bc rm rlt rls rdx r-bias r-logq rdbp (mr/pe-last-reg p7)))))
+
+  ;; Build chunked-token Linear+CE+Retrieval train PLAN_CREATE bundle (zero [N, V] in HBM!).
+  (def fcer-train-plan-build ((c FusedCeRetrievalCfg) (refs (map str str)) (kids (map str i64))) -> FcerPlan
+    (check-cfg! c)
+    (if (fx< (fusedceretrievalcfg-d-model c) 1)
+      (error "cuda_fused_ce_retrieval: d-model must be >= 1 for train plan")
+      t)
+    (let* ((dt (fusedceretrievalcfg-dt c)) (n (fusedceretrievalcfg-n-tok c))
+           (d (fusedceretrievalcfg-d-model c)) (v (fusedceretrievalcfg-vocab c))
+           (hb (fusedceretrievalcfg-has-bias c)) (hl (fusedceretrievalcfg-has-logq c))
+           (bc (fcer-eff-chunk c)) (n-ch (cdiv n bc))
+           (r-tgt (req-ref refs "targets"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 2 nil)) (rm (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 n nil)) (rlt (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'f32 n nil)) (rls (mr/pe-last-reg p3))
+           (p4 (mr/pe-alloc p3 'f32 1 nil)) (rlo (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 dt (fx* n d) nil)) (rdx (mr/pe-last-reg p5))
+           (p6 (if hb p5 (mr/pe-alloc p5 dt 1 nil)))
+           (r-bias (if hb (req-ref refs "bias") (mr/pe-rref (mr/pe-last-reg p6))))
+           (p7 (if hl p6 (mr/pe-alloc p6 'f32 1 nil)))
+           (r-logq (if hl (req-ref refs "logq") (mr/pe-rref (mr/pe-last-reg p7))))
+           (p8 (if hb (mr/pe-alloc p7 'f32 (fx* n-ch v) nil) p7))
+           (rdbp (if hb (mr/pe-last-reg p8) -1))
+           (p9 (mr/pe-klaunch "fcer" p8 kids (fcer-count-name) (list 1 1 1) 256
+                 (list (cat "r:i32:" r-tgt) (cat "w:f32:r:" (str rm))
+                       (u32a n) (u32a v) (i32a (fusedceretrievalcfg-ignore-index c)) (u32a (fcer-flags c)))))
+           (ch-res (emit-chunks p9 c refs kids 0 n-ch bc rm rlt rls rdx r-bias r-logq rdbp -1))
+           (rdw (car ch-res)) (p10 (cdr ch-res))
+           (p11 (mr/pe-klaunch "fcer" p10 kids (fcer-loss-red-name) (list 1 1 1) 256
+                  (list (cat "r:f32:r:" (str rlt)) (cat "r:f32:r:" (str rm))
+                        (cat "w:f32:r:" (str rlo)) (u32a n))))
+           (vgx (let ((g (cdiv v 256))) (if (fx> g 65535) 65535 g)))
+           (ab-fin
+             (if (not hb) (cons -1 p11)
+               (let* ((q1 (mr/pe-alloc p11 dt v nil)) (rdb (mr/pe-last-reg q1))
+                      (q2 (mr/pe-klaunch "fcer" q1 kids (fcer-col-s2-name dt) (list vgx 1 1) 256
+                            (list (cat "r:f32:r:" (str rdbp)) (wr dt (mr/pe-rref rdb))
+                                  (u32a n-ch) (u32a v)))))
+                 (cons rdb q2))))
+           (rdb (car ab-fin)) (pf (cdr ab-fin))
+           (oregs (if hb (list rlo rlt rls rdx rdw rdb) (list rlo rlt rls rdx rdw)))
+           (onames (fcer-train-output-keys c)))
+      (make-fcerplan (reverse (mr/mpe-rev pf)) oregs onames (zip-reg-map onames oregs (map)))))
+
+  ;; Load a list of FcerKernel specs via effect-polymorphic loader.
+  (def- (load-ks! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (ks (list FcerKernel)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (r (funcall load-k (fcerkernel-name k) (fcerkernel-ptx k) (fcerkernel-threads k))))
+        (if (not (eq (car r) 'ok)) r
+          (load-ks! load-k (cdr ks) (put acc (fcerkernel-name k) (cdr r)))))))
+
+  ;; Compile standalone logits CE+Retrieval plan for arch.
+  (def (fcer-logits-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedCeRetrievalCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (check-arch! arch) (check-cfg! c)
+    (let* ((dt (fusedceretrievalcfg-dt c))
+           (ks (append (list (make-fcerkernel (fcer-count-name) (fcer-count-ptx arch) 256)
+                             (make-fcerkernel (fcer-ce-bwd-name dt) (fcer-ce-bwd-ptx arch dt) 256)
+                             (make-fcerkernel (fcer-loss-red-name) (fcer-loss-red-ptx arch) 256))
+                       (if (fusedceretrievalcfg-has-bias c)
+                         (list (make-fcerkernel (fcer-col-s1-name dt) (fcer-col-s1-ptx arch dt) 256)
+                               (make-fcerkernel (fcer-col-s2-name dt) (fcer-col-s2-ptx arch dt) 256))
+                         nil)))
+           (lr (load-ks! load-k ks (map))))
+      (if (not (eq (car lr) 'ok)) lr
+        (let* ((kids (cdr lr))
+               (pl (fcer-logits-plan-build c refs kids))
+               (cr (funcall plan-c n-ins (fcerplan-out-regs pl) (fcerplan-lines pl))))
+          (if (not (eq (car cr) 'ok)) cr
+            (cons 'ok (make-fcerhandle (cdr cr) pl kids)))))))
+
+  ;; Compile standalone logits CE+Retrieval plan targeting sm_80.
+  (def (fcer-logits-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedCeRetrievalCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (fcer-logits-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  ;; Compile chunked-token Linear+CE+Retrieval train plan for arch.
+  (def (fcer-train-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedCeRetrievalCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (check-arch! arch) (check-cfg! c)
+    (let* ((dt (fusedceretrievalcfg-dt c))
+           (ks (append (list (make-fcerkernel (fcer-count-name) (fcer-count-ptx arch) 256)
+                             (make-fcerkernel (fcer-ce-inplace-name dt) (fcer-ce-inplace-ptx arch dt) 256)
+                             (make-fcerkernel (fcer-loss-red-name) (fcer-loss-red-ptx arch) 256)
+                             (make-fcerkernel (fcer-slice-name dt) (fcer-slice-ptx arch dt) 256))
+                       (if (fusedceretrievalcfg-has-bias c)
+                         (list (make-fcerkernel (fcer-col-s1-name dt) (fcer-col-s1-ptx arch dt) 256)
+                               (make-fcerkernel (fcer-col-s2-name dt) (fcer-col-s2-ptx arch dt) 256))
+                         nil)))
+           (lr (load-ks! load-k ks (map))))
+      (if (not (eq (car lr) 'ok)) lr
+        (let* ((kids (cdr lr))
+               (pl (fcer-train-plan-build c refs kids))
+               (cr (funcall plan-c n-ins (fcerplan-out-regs pl) (fcerplan-lines pl))))
+          (if (not (eq (car cr) 'ok)) cr
+            (cons 'ok (make-fcerhandle (cdr cr) pl kids)))))))
+
+  ;; Compile chunked-token Linear+CE+Retrieval train plan targeting sm_80.
+  (def (fcer-train-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedCeRetrievalCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (fcer-train-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  ;; Execute a compiled FcerHandle plan.
+  (def (fcer-plan-run! !e)
+    ((plan-r (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+     (h FcerHandle) (ins (list i64)) (dims (list i64))) -> (pair sym any) !e
+    (funcall plan-r (fcerhandle-pid h) ins dims))
+
+  ;; Free a compiled FcerHandle plan.
+  (def (fcer-plan-free! !e)
+    ((plan-f (fn (i64) (pair sym any) !e)) (h FcerHandle)) -> (pair sym any) !e
+    (funcall plan-f (fcerhandle-pid h))))

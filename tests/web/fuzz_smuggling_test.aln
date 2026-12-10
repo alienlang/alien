@@ -1,0 +1,386 @@
+;;; tests/web/fuzz_smuggling_test.aln -- Live TCP HTTP/1.1 smuggling/parser stress & ALNR v1 binary frame fuzzer
+;;; Drives web.server and web.rpc_net over real loopback sockets with hand-built hostile wire bytes:
+;;; CL/TE desync, duplicate/negative/hex/overflow Content-Length, obs-fold, bare LF, CTL/DEL bytes, Host and
+;;; Authorization duplication, Expect handling, dot-segment paths, 1-byte trickle writes, 413/414/417/431/505
+;;; limits, and ALNR wrong magic/version/oversize/even-stream/PING/GOAWAY/mid-frame EOF. Ends with liveness checks.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/fuzz_smuggling_test.aln --run main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/fuzz_smuggling_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
+(import web.rpc_net :as rnet)
+
+;; Fail loudly with the failing probe label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; ---------------------------------------------------------------------------
+;; 0. Raw socket helpers
+;; ---------------------------------------------------------------------------
+
+;; Read from fd until EOF or the absolute deadline, returning everything received.
+(def- read-all ((fd i64) (acc (list str)) (dl-ns i64)) -> str !io
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (if (null acc) "" (bytes-concat (reverse acc)))
+      (let ((r (net/acr-tcp-read-opt fd 65536 rem)))
+        (if (or (null r) (fx= (len r) 0))
+          (if (null acc) "" (bytes-concat (reverse acc)))
+          (read-all fd (cons r acc) dl-ns))))))
+
+;; Write wire one byte per write with a 1 ms pause so the server sees maximally fragmented reads.
+(def- trickle ((fd i64) (wire str) (i i64)) -> bool (!io !actors)
+  (if (fx>= i (len wire))
+    t
+    (let ((w (net/acr-tcp-write-opt fd (sub wire i (fx+ i 1)) 1000)))
+      (if (or (null w) (fx<= w 0))
+        nil
+        (progn
+          (recv-match ((:after 1) t))
+          (trickle fd wire (fx+ i 1)))))))
+
+;; Send wire on a fresh loopback connection (optionally trickled) and collect the full reply until close.
+(def- probe-mode ((port i64) (wire str) (slow bool) (wait-ms i64)) -> str (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (if slow (trickle fd wire 0) (net/acr-tcp-write-opt fd wire 2000)))
+             (r (read-all fd nil (fx+ (net/acr-monotonic-ns) (fx* wait-ms 1000000)))))
+        (net/acr-tcp-close fd)
+        r))))
+
+;; Single-write probe with a 3 s reply window.
+(def- probe ((port i64) (wire str)) -> str (!io !actors)
+  (probe-mode port wire nil 3000))
+
+;; HTTP status code of the first response line in r, or -1.
+(def- status-of ((r str)) -> i64
+  (if (and (fx>= (len r) 12) (string-eq-at r 0 "HTTP/1.1 "))
+    (let ((a (fx- (byte r 9) 48)) (b (fx- (byte r 10) 48)) (c (fx- (byte r 11) 48)))
+      (fx+ (fx* a 100) (fx+ (fx* b 10) c)))
+    -1))
+
+;; Count occurrences of needle in s.
+(def- count-sub ((s str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((p (string-find s needle pos)))
+    (if (fx< p 0) n (count-sub s needle (fx+ p (len needle)) (fx+ n 1)))))
+
+;; Build n copies of s.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Build n distinct "X-Hn: v" header lines.
+(def- many-hdrs ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (many-hdrs (fx- n 1) (strbuf-push-str! sb (cat "X-H" (str n) ": v\r\n")))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Live HTTP/1.1 smuggling corpus against web.server
+;; ---------------------------------------------------------------------------
+
+;; Router-backed handler: /hi/:name greets, /echo/* echoes path and body, everything else 404/405.
+(def- smuggle-handler ((r wr/Router)) -> (fn (wt/WebReq wt/ReqEnv) wt/WebResp)
+  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))
+      (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+        ((wr/RouteHit m)
+         (if (fx= (wr/routematch-id m) 1)
+           (wt/resp-text 200 (cat "hi " (cdr (at (wr/routematch-params m) 0))))
+           (wt/resp-text 200 (cat "echo path=" (wt/webreq-path req) " body=" body))))
+        ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+        ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))))))
+
+;; Assert that every (label wire expected-status) case returns exactly the expected first status code.
+(def- status-corpus ((port i64) (cases (list (pair str (pair str i64))))) -> bool (!io !actors)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (got (status-of (probe port (car (cdr c))))))
+      (and (chk (cat "h1-" (car c) " want=" (str (cdr (cdr c))) " got=" (str got)) (fx= got (cdr (cdr c))))
+           (status-corpus port (cdr cases))))))
+
+;; Request-line, version, framing and Content-Length/Transfer-Encoding desync corpus.
+(def- framing-cases () -> (list (pair str (pair str i64)))
+  (let ((h "Host: localhost\r\nConnection: close\r\n"))
+    (list (cons "baseline" (cons (cat "GET /hi/a HTTP/1.1\r\n" h "\r\n") 200))
+          (cons "http10-no-host" (cons "GET /hi/a HTTP/1.0\r\n\r\n" 200))
+          (cons "cl-te" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") 400))
+          (cons "te-cl" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n") 400))
+          (cons "dup-cl-same" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 1\r\nContent-Length: 1\r\n\r\nA") 400))
+          (cons "dup-cl-diff" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 1\r\ncontent-length: 2\r\n\r\nAB") 400))
+          (cons "cl-list" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 1, 1\r\n\r\nA") 400))
+          (cons "cl-negative" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: -1\r\n\r\n") 400))
+          (cons "cl-plus" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: +1\r\n\r\nA") 400))
+          (cons "cl-hex" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 0x1\r\n\r\nA") 400))
+          (cons "cl-overflow" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 99999999999999999999\r\n\r\n") 400))
+          (cons "cl-empty" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length:\r\n\r\n") 400))
+          (cons "cl-too-large" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Content-Length: 2000000\r\n\r\n") 413))
+          (cons "te-chunked-411" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n") 411))
+          (cons "te-chunked-case-411" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "transfer-encoding: CHUNKED\r\n\r\n0\r\n\r\n") 411))
+          (cons "te-identity" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: identity\r\n\r\n") 400))
+          (cons "te-gzip-chunked" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: gzip, chunked\r\n\r\n") 400))
+          (cons "te-chunked-identity" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: chunked, identity\r\n\r\n") 400))
+          (cons "te-dup" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n") 400))
+          (cons "te-http10" (cons "POST /echo/x HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" 400))
+          (cons "te-space-before-colon" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding : chunked\r\n\r\n") 400))
+          (cons "te-vtab" (cons (cat "POST /echo/x HTTP/1.1\r\n" h "Transfer-Encoding:" (bytes-byte 11) "chunked\r\n\r\n") 400))
+          (cons "version-2" (cons (cat "GET /hi/a HTTP/2.0\r\n" h "\r\n") 505))
+          (cons "version-12" (cons (cat "GET /hi/a HTTP/1.2\r\n" h "\r\n") 505))
+          (cons "version-lower" (cons (cat "GET /hi/a http/1.1\r\n" h "\r\n") 505))
+          (cons "req-line-no-target" (cons (cat "GET\r\n" h "\r\n") 400))
+          (cons "req-line-double-space" (cons (cat "GET  /hi/a HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-absolute-form" (cons (cat "GET http://evil/hi/a HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-asterisk" (cons (cat "OPTIONS * HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-bad-method" (cons (cat "G@T /hi/a HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-del-in-target" (cons (cat "GET /hi/a" (bytes-byte 127) " HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-nul-in-target" (cons (cat "GET /hi/a" (bytes-byte 0) " HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "req-line-414" (cons (cat "GET /" (rep-str "a" 9000 (strbuf-new 9000)) " HTTP/1.1\r\n" h "\r\n") 414))
+          (cons "req-line-tab-separator" (cons (cat "GET\t/hi/a HTTP/1.1\r\n" h "\r\n") 400))
+          (cons "lowercase-method-405" (cons (cat "get /hi/a HTTP/1.1\r\n" h "\r\n") 405))
+          (cons "trace-405" (cons (cat "TRACE /hi/a HTTP/1.1\r\n" h "\r\n") 405)))))
+
+;; Header-syntax corpus: obs-fold, bare LF, CTL/DEL, Host/Authorization duplication, Expect, limits.
+(def- header-cases () -> (list (pair str (pair str i64)))
+  (let ((g "GET /hi/a HTTP/1.1\r\n")
+        (h "Host: localhost\r\nConnection: close\r\n"))
+    (list (cons "obs-fold" (cons (cat g h "X-A: 1\r\n  folded\r\n\r\n") 400))
+          (cons "obs-fold-tab" (cons (cat g h "X-A: 1\r\n\tfolded\r\n\r\n") 400))
+          (cons "bare-lf-in-value" (cons (cat g h "X-A: 1\nX-B: 2\r\n\r\n") 400))
+          (cons "bare-lf-in-host" (cons (cat g "Host: localhost\nX: y\r\nConnection: close\r\n\r\n") 400))
+          (cons "bare-cr-in-value" (cons (cat g h "X-A: 1\rX-B: 2\r\n\r\n") 400))
+          (cons "del-in-value" (cons (cat g h "X-A: a" (bytes-byte 127) "b\r\n\r\n") 400))
+          (cons "ctl-in-value" (cons (cat g h "X-A: a" (bytes-byte 1) "b\r\n\r\n") 400))
+          (cons "nul-in-value" (cons (cat g h "X-A: a" (bytes-byte 0) "b\r\n\r\n") 400))
+          (cons "del-in-name" (cons (cat g h "X-" (bytes-byte 127) "A: b\r\n\r\n") 400))
+          (cons "space-in-name" (cons (cat g h "X A: b\r\n\r\n") 400))
+          (cons "empty-name" (cons (cat g h ": b\r\n\r\n") 400))
+          (cons "no-colon" (cons (cat g h "XAb\r\n\r\n") 400))
+          (cons "missing-host" (cons (cat g "Connection: close\r\n\r\n") 400))
+          (cons "dup-host-same" (cons (cat g "Host: a\r\nHost: a\r\nConnection: close\r\n\r\n") 400))
+          (cons "dup-host-case" (cons (cat g "Host: a\r\nhOsT: b\r\nConnection: close\r\n\r\n") 400))
+          (cons "empty-host" (cons (cat g "Host:\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-space" (cons (cat g "Host: a b\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-slash" (cons (cat g "Host: a/b\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-at" (cons (cat g "Host: user@a\r\nConnection: close\r\n\r\n") 400))
+          (cons "dup-authorization" (cons (cat g h "Authorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n") 400))
+          (cons "expect-bogus-417" (cons (cat g h "Expect: bogus\r\n\r\n") 417))
+          (cons "expect-100-bodyless-ok" (cons (cat g h "Expect: 100-continue\r\n\r\n") 200))
+          (cons "too-many-headers-431" (cons (cat g h (many-hdrs 101 (strbuf-new 1500)) "\r\n") 431))
+          (cons "100-headers-ok" (cons (cat g "Host: localhost\r\n" (many-hdrs 98 (strbuf-new 1500)) "Connection: close\r\n\r\n") 200))
+          (cons "obs-text-value-ok" (cons (cat g h "X-A: caf" (bytes-byte 195) (bytes-byte 169) "\r\n\r\n") 200))
+          (cons "host-no-space-ok" (cons (cat g "Host:localhost\r\nConnection: close\r\n\r\n") 200))
+          (cons "host-port-ok" (cons (cat g "Host: localhost:8080\r\nConnection: close\r\n\r\n") 200))
+          (cons "host-ipv6-ok" (cons (cat g "Host: [::1]:80\r\nConnection: close\r\n\r\n") 200))
+          (cons "name-257-bytes" (cons (cat g h (rep-str "n" 257 (strbuf-new 257)) ": v\r\n\r\n") 400))
+          (cons "value-8193-bytes" (cons (cat g h "X-A: " (rep-str "v" 8193 (strbuf-new 8193)) "\r\n\r\n") 400))
+          (cons "oversize-headers-431"
+            (cons (cat g h (rep-str (cat "X-Big: " (rep-str "b" 4000 (strbuf-new 4000)) "\r\n") 20 (strbuf-new 81000)) "\r\n") 431)))))
+
+;; Router dot-segment / slash canonicalization corpus (no traversal ever reaches a handler).
+(def- path-cases () -> (list (pair str (pair str i64)))
+  (let ((h " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    (list (cons "path-dotdot" (cons (cat "GET /hi/.." h) 404))
+          (cons "path-dot" (cons (cat "GET /hi/." h) 404))
+          (cons "path-trailing-slash" (cons (cat "GET /hi/a/" h) 404))
+          (cons "path-double-slash" (cons (cat "GET //hi/a" h) 404))
+          (cons "path-inner-dotdot" (cons (cat "GET /echo/../hi/a" h) 404))
+          ;; Backslash is not a separator on Linux: the whole "a\\..\\b" is ONE literal :name segment (reported as LOW).
+          (cons "path-backslash-literal-segment" (cons (cat "GET /hi/a\\..\\b" h) 200))
+          (cons "path-pct-dotdot-literal" (cons (cat "GET /hi/%2e%2e" h) 200))
+          (cons "path-query-ok" (cons (cat "GET /hi/a?x=../../etc" h) 200)))))
+
+;; Body-embedded request smuggling, pipelining order, Expect: 100-continue body, and 1-byte trickle parsing.
+(def- test-h1-streams ((p i64)) -> bool (!io !actors)
+  (let* ((inner "GET /hi/smuggled HTTP/1.1\r\nHost: x\r\n\r\n")
+         (r-body (probe p (cat "POST /echo/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: "
+                               (str (len inner)) "\r\n\r\n" inner)))
+         (r-pipe (probe p (cat "GET /hi/one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                               "GET /hi/two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+         (r-cont (probe p "POST /echo/c HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"))
+         (r-trickle (probe-mode p "POST /echo/t HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc" t 5000))
+         (t0 (net/acr-monotonic-ns))
+         (r-slow (probe-mode p "GET /hi/a HTTP/1.1\r\nHost: local" nil 9000))
+         (slow-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (r-pipe-bad (probe p (cat "GET /hi/one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                                   "GET /hi/two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nX"
+                                   "GET /hi/three HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))))
+    ;; Slowloris: the 5 s header deadline must close the connection (server.aln closes silently instead of 408: LOW, reported).
+    (and (chk (cat "h1-slowloris-header-deadline-closes ms=" (str slow-ms))
+           (and (fx>= slow-ms 4000) (fx< slow-ms 8000) (or (equal r-slow "") (fx= (status-of r-slow) 408))))
+         (chk "h1-body-embedded-request-not-dispatched"
+           (and (fx= (count-sub r-body "HTTP/1.1 " 0 0) 1) (fx>= (string-find r-body "body=GET /hi/smuggled" 0) 0)
+                (fx< (string-find r-body "hi smuggled" 0) 0)))
+         (chk "h1-pipelined-in-order"
+           (let ((a (string-find r-pipe "hi one" 0)) (b (string-find r-pipe "hi two" 0)))
+             (and (fx>= a 0) (fx> b a))))
+         (chk "h1-expect-100-continue-body" (and (fx>= (string-find r-cont "body=hello" 0) 0)))
+         (chk "h1-trickle-1-byte-writes" (fx>= (string-find r-trickle "path=/echo/t body=abc" 0) 0))
+         (chk "h1-pipeline-desync-stops-at-bad-request"
+           (and (fx>= (string-find r-pipe-bad "hi one" 0) 0) (fx>= (string-find r-pipe-bad " 400 " 0) 0)
+                (fx< (string-find r-pipe-bad "hi three" 0) 0))))))
+
+;; Start the live HTTP/1.1 server and run every smuggling corpus, then confirm it still serves and stops cleanly.
+(def- test-h1-smuggling () -> bool (!io !fs-ro !actors)
+  (let ((r (match (wr/router-build (list (wr/make-routespec "GET" "/hi/:name" 1) (wr/make-routespec "POST" "/echo/*rest" 2)))
+             ((res/Ok rt) rt) ((res/Err _) (error "router")))))
+    (match (srv/web-server-start 0 (smuggle-handler r))
+      ((res/Err e) (chk (cat "h1-start " e) nil))
+      ((res/Ok ws)
+       (let* ((p (srv/web-server-port ws))
+              (ok (and (status-corpus p (framing-cases))
+                       (status-corpus p (header-cases))
+                       (status-corpus p (path-cases))
+                       (test-h1-streams p)
+                       (chk "h1-still-alive-after-fuzz"
+                         (fx>= (string-find (probe p "GET /hi/alive HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") "hi alive" 0) 0)))))
+         (srv/web-server-stop ws)
+         ok)))))
+
+;; Regression for W5-S1: handler-chosen 1xx / out-of-range statuses must never reach the H1 status line.
+;; Both 101 and 1000 must be answered with a fail-closed 500 instead.
+(def- probe-status-known-issue () -> bool (!io !fs-ro !actors)
+  (match (srv/web-server-start 0
+           (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+             (if (equal (wt/webreq-path req) "/s101") (wt/resp-text 101 "upgrade?") (wt/resp-text 1000 "huge"))))
+    ((res/Err e) (chk (cat "status-probe-start " e) nil))
+    ((res/Ok ws)
+     (let* ((p (srv/web-server-port ws))
+            (r101 (probe p "GET /s101 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+            (r1000 (probe p "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")))
+       (srv/web-server-stop ws)
+       (and (chk "w5-s1-status-101-rejected-500" (fx= (status-of r101) 500))
+            (chk "w5-s1-status-1000-rejected-500" (fx= (status-of r1000) 500)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Live ALNR v1 binary frame fuzzer against web.rpc_net
+;; ---------------------------------------------------------------------------
+
+;; Encode an unsigned 16-bit little-endian value.
+(def- u16le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Build a raw 16-byte ALNR header with arbitrary (possibly invalid) magic, version, kind, flags, sid, and plen.
+(def- raw-hdr ((magic str) (ver i64) (kind i64) (flags i64) (sid i64) (plen i64)) -> str
+  (cat magic (bytes-byte ver) (bytes-byte kind) (u16le flags) (bytes-u32 sid) (bytes-u32 plen)))
+
+;; Valid unary REQ_OPEN frame (FIN) for method 1 carrying an ABV1 i61 argument.
+(def- req-open-frame ((svc (rpc/RpcService !pure)) (sid i64) (sh i64) (arg i64)) -> str
+  (let ((pl (match (alnr/alnr-encode-req-open
+                     (alnr/make-alnrreqopen (rpc/rpcservice-id svc) 1 sh 0 1 4096 nil (bytes-u64 arg)) nil)
+              ((res/Ok x) x) ((res/Err e) (error e)))))
+    (match (alnr/alnr-encode-frame (alnr/make-alnrframe (alnr/ALNR-K-REQ-OPEN) (alnr/ALNR-F-FIN) sid pl) 4194304)
+      ((res/Ok w) w)
+      ((res/Err e) (error e)))))
+
+;; PING frame with an 8-byte opaque cookie.
+(def- ping-frame ((cookie str)) -> str
+  (cat (raw-hdr "ALNR" 1 (alnr/ALNR-K-PING) 0 0 8) cookie))
+
+;; Client GOAWAY frame (last-sid 0, code 0, empty message).
+(def- goaway-frame () -> str
+  (match (alnr/alnr-encode-goaway 0 0 "")
+    ((res/Ok pl) (cat (raw-hdr "ALNR" 1 (alnr/ALNR-K-GOAWAY) 0 0 (len pl)) pl))
+    ((res/Err e) (error e))))
+
+;; Decode every complete ALNR frame in buf into its kind byte list (stops at the first undecodable byte).
+(def- frame-kinds ((buf str) (off i64) (acc (list i64))) -> (list i64)
+  (match (alnr/alnr-decode-frame buf off 16777216)
+    ((res/Err _) (reverse acc))
+    ((res/Ok fp) (frame-kinds buf (cdr fp) (cons (alnr/alnrframe-kind (car fp)) acc)))))
+
+;; True iff the reply is exactly one GOAWAY frame (server rejected the connection cleanly and closed it).
+(def- goaway-only-p ((r str)) -> bool
+  (equal (frame-kinds r 0 nil) (list 10)))
+
+;; Hostile header corpus: every case must produce a single GOAWAY then close (or silent close where noted).
+(def- test-alnr-headers ((p i64) (svc (rpc/RpcService !pure)) (sh i64)) -> bool (!io !actors)
+  (let ((ro (req-open-frame svc 1 sh 5)))
+    (and (chk "alnr-wrong-magic" (goaway-only-p (probe p (cat "XLNR" (sub ro 4 (len ro))))))
+         (chk "alnr-bad-version" (goaway-only-p (probe p (cat "ALNR" (bytes-byte 2) (sub ro 5 (len ro))))))
+         (chk "alnr-oversize-frame" (goaway-only-p (probe p (raw-hdr "ALNR" 1 1 1 1 4194305))))
+         (chk "alnr-even-stream-id" (goaway-only-p (probe p (cat (raw-hdr "ALNR" 1 1 1 2 (fx- (len ro) 16)) (sub ro 16 (len ro))))))
+         (chk "alnr-zero-stream-id" (goaway-only-p (probe p (cat (raw-hdr "ALNR" 1 1 1 0 (fx- (len ro) 16)) (sub ro 16 (len ro))))))
+         (chk "alnr-sid-over-2^31" (goaway-only-p (probe p (cat (raw-hdr "ALNR" 1 1 1 4294967295 (fx- (len ro) 16)) (sub ro 16 (len ro))))))
+         (chk "alnr-reserved-flags" (goaway-only-p (probe p (cat (raw-hdr "ALNR" 1 1 17 1 (fx- (len ro) 16)) (sub ro 16 (len ro))))))
+         (chk "alnr-ping-with-sid" (goaway-only-p (probe p (cat (raw-hdr "ALNR" 1 8 0 1 8) "abcdefgh"))))
+         (chk "alnr-unknown-kind" (goaway-only-p (probe p (raw-hdr "ALNR" 1 99 0 1 0))))
+         (chk "alnr-client-cancel-unsupported" (goaway-only-p (probe p (raw-hdr "ALNR" 1 (alnr/ALNR-K-CANCEL) 0 1 0))))
+         (chk "alnr-client-resp-ok-unsupported" (goaway-only-p (probe p (raw-hdr "ALNR" 1 (alnr/ALNR-K-RESP-OK) 1 1 0))))
+         (chk "alnr-ping-short-payload-silent-close" (equal (probe p (cat (raw-hdr "ALNR" 1 8 0 0 4) "abcd")) ""))
+         (chk "alnr-truncated-header-eof" (equal (probe-mode p "ALNR" nil 500) ""))
+         (chk "alnr-mid-frame-eof" (equal (probe-mode p (cat (raw-hdr "ALNR" 1 1 1 1 100) "0123456789") nil 500) ""))
+         (chk "alnr-goaway-silent-close" (equal (probe p (goaway-frame)) "")))))
+
+;; Interleaved PING/REQ_OPEN/GOAWAY streams, monotonic stream-id enforcement, schema mismatch, and trickled frames.
+(def- test-alnr-streams ((p i64) (svc (rpc/RpcService !pure)) (sh i64)) -> bool (!io !actors)
+  (let* ((mix (probe p (cat (ping-frame "pingAAAA") (ping-frame "pingBBBB") (req-open-frame svc 1 sh 7)
+                            (ping-frame "pingCCCC") (req-open-frame svc 3 sh 8) (goaway-frame))))
+         (nonmono (probe p (cat (req-open-frame svc 5 sh 1) (req-open-frame svc 3 sh 1))))
+         (dup (probe p (cat (req-open-frame svc 1 sh 1) (req-open-frame svc 1 sh 1))))
+         (badsh (probe p (cat (req-open-frame svc 1 (fx+ sh 1) 1) (goaway-frame))))
+         (slow (probe-mode p (cat (req-open-frame svc 1 sh 4) (goaway-frame)) t 8000)))
+    (and (chk "alnr-interleaved-order" (equal (frame-kinds mix 0 nil) (list 9 9 2 9 2)))
+         (chk "alnr-pong-echo" (fx>= (string-find mix "pingBBBB" 0) 0))
+         (chk "alnr-non-monotonic-sid-goaway" (equal (frame-kinds nonmono 0 nil) (list 2 10)))
+         (chk "alnr-duplicate-sid-goaway" (equal (frame-kinds dup 0 nil) (list 2 10)))
+         (chk "alnr-schema-mismatch-resp-err" (equal (frame-kinds badsh 0 nil) (list 3)))
+         (chk "alnr-trickled-frame-ok" (equal (frame-kinds slow 0 nil) (list 2))))))
+
+;; Random byte blobs (raw or behind a valid magic+version prefix) must never hang or crash the server.
+(def- alnr-random-loop ((p i64) (i i64) (iters i64) (s i64)) -> bool (!io !actors)
+  (if (fx>= i iters)
+    t
+    (let* ((s1 (fxand (fx+ (fx* (fxand s 16777215) 1103515245) 12345) 2147483647))
+           (n (fxmod (fxshr s1 4) 40))
+           (blob (rand-blob s1 n (strbuf-new n)))
+           (wire (if (fx= (fxand s1 1) 0) (cat "ALNR" (bytes-byte 1) blob) blob))
+           (_r (probe-mode p wire nil 150)))
+      (alnr-random-loop p (fx+ i 1) iters s1))))
+
+;; Build n LCG-derived random bytes from seed s.
+(def- rand-blob ((s i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((s1 (fxand (fx+ (fx* (fxand s 16777215) 1103515245) 12345) 2147483647)))
+      (rand-blob s1 (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr s1 9) 255))))))
+
+;; Start the live ALNR server, run all frame fuzzers, then prove the server still answers a real client.
+(def- test-alnr-fuzz () -> bool (!io !fs-ro !actors)
+  (let ((svc (match (rpc/rpc-service-build "alien.fuzz.v1" "Calc"
+                      (list (rpc/make-rpcmethod 1 "triple" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                              (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                                (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+                                  ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+                                  ((res/Ok p1) (res/Ok (bytes-u64 (fx* (car p1) 3)))))))))
+               ((res/Ok s) s) ((res/Err e) (error e)))))
+    (match (rnet/alnr-server-start 0 2 svc)
+      ((res/Err e) (chk (cat "alnr-start " e) nil))
+      ((res/Ok rs)
+       (let* ((p (rnet/alnr-server-port rs))
+              (sh (rpc/rpcservice-schema-hash svc))
+              (ok (and (test-alnr-headers p svc sh)
+                       (test-alnr-streams p svc sh)
+                       (alnr-random-loop p 0 200 424242)
+                       (chk "alnr-alive-after-fuzz"
+                         (match (rnet/alnr-client-connect "127.0.0.1" p (rpc/rpcservice-id svc) sh 2000)
+                           ((res/Err _) nil)
+                           ((res/Ok c)
+                            (let ((cr (rnet/alnr-client-call-unary c 1 (bytes-u64 14) 2000)))
+                              (rnet/alnr-client-close (cdr cr))
+                              (match (car cr)
+                                ((res/Ok out) (match (alnr/abv-dec-i61 out (alnr/abv-budget-new out))
+                                                ((res/Ok p1) (fx= (car p1) 42)) ((res/Err _) nil)))
+                                ((res/Err _) nil)))))))))
+         (rnet/alnr-server-stop rs)
+         ok)))))
+
+;; Entry point: HTTP/1.1 smuggling corpus, then ALNR v1 frame fuzzing.
+(def main () -> i64 (!io !fs-ro !actors !try)
+  (if (and (test-h1-smuggling) (probe-status-known-issue) (test-alnr-fuzz))
+    (progn (print "ALL LIVE SMUGGLING & ALNR FUZZ TESTS PASSED!") 42)
+    1))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a type alias present, alias expansion keeps an extra variant field element so the field check rejects it.
+(type myint i64)
+(data d (V (f myint 99)))
+(def main () (v-f (V 3)))

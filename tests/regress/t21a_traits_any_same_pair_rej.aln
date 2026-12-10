@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A `pack-dyn` inside a constrained generic over `(pair (? a) a)`, called at `(pair (? any) i64)`, binds `a` to `any`
+;; at the option element and keeps it at the `i64` element, so compiled code and alien-eval reject the call alike.
+(trait (W a) (w ((x a)) -> i64))
+(impl (W i64) (def w ((x i64)) -> i64 7))
+(impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 42))
+(impl ((a W) (b W)) (W (pair a b)) (def w ((x (pair a b))) -> i64 555))
+(def via ((d (dyn W))) -> i64 (w d))
+(def (f (a W)) ((x (pair (? a) a))) -> i64 (via (pack-dyn W x)))
+(def main ()
+  (let (((p (pair (? any) i64)) (cons nil 5)))
+    (f p)))

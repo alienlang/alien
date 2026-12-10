@@ -1,0 +1,2 @@
+;; regress: modes=o1,o2,gc64k
+(def main () -> (vec i64) (pmap-vec (lambda (x) (fx+ x 1)) #("a" "b")))

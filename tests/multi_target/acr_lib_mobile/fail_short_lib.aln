@@ -1,0 +1,16 @@
+;;; tests/multi_target/acr_lib_mobile/fail_short_lib.aln -- --acr --lib fixture behind fail_host.c: top-level init
+;;; code spawns a short-lived green actor and then fails, so alien_lib_init must roll back every ACR thread (-1),
+;;; return the thread count to its baseline and let alien_lib_shutdown return 0 before dlclose.
+
+;; Short-lived green actor: returns at once.
+(def- fs-worker ((n i64)) -> i64 !actors
+  (+ n 1))
+
+;; Export kept so the library has a user entry point; never reached after the failed init.
+(def fs-ping () -> i64
+  1)
+
+(export-c "fs_ping" fs-ping () -> i64)
+
+(spawn fs-worker 41)
+(error "init failed after spawn")

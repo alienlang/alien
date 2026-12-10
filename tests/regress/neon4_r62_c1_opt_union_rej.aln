@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: a nullable closed union `(? (or f64 str))` was pruned the same way under a held `f64p`; the
+;; branch is now kept and narrowed to `f64` by the union path, so the `(list i64)` it returns is rejected.
+(def leak ((x (? (or f64 str)))) -> (list str) (if (f64p x) (list 99) (list "ok")))
+
+(def main () -> i64 (string-length (car (leak 1.5))))

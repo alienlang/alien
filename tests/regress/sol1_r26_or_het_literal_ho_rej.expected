@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to funcall expected (list (or i64 str))

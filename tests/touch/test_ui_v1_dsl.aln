@@ -1,0 +1,384 @@
+;;; tests/touch/test_ui_v1_dsl.aln -- Golden vector verification for lib/touch/dsl.aln
+;;; Verifies ALL rgba_signed_i32, pinch_fx/pan_v, and all 13 pinch_translate_delta_vectors
+;;; from tests/touch/golden_ui_v1_vectors.json (ALIEN-UI-DESIGN §2.2.B.3 & §6).
+
+(import touch.app :as app)
+(import touch.codec :as cod)
+(import touch.dsl :as d)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import result :as res)
+
+;; Fail immediately with message msg when condition ok is false.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (progn (error (cat "FAIL: " msg)) 1)))
+
+;; Verify one pinch-translate-delta golden vector across all 7 output fields.
+(def- check-pinch ((name str) (t0x i64) (t0y i64) (s0 i64) (rot0 i64)
+                   (scale-q8 i64) (min-s i64) (max-s i64)
+                   (f0x i64) (f0y i64) (dfx i64) (dfy i64)
+                   (w-q4 i64) (h-q4 i64)
+                   (e-seff i64) (e-tx i64) (e-ty i64)
+                   (e-dtx i64) (e-dty i64) (e-cos i64) (e-sin i64)) -> i64
+  (let ((r (d/pinch-translate-delta t0x t0y s0 rot0 scale-q8 min-s max-s
+                                    f0x f0y dfx dfy w-q4 h-q4)))
+    (progn
+      (check (= (d/PinchResult-s-eff r) e-seff) (cat name ": s_eff"))
+      (check (= (d/PinchResult-tx-q4 r) e-tx) (cat name ": tx_q4"))
+      (check (= (d/PinchResult-ty-q4 r) e-ty) (cat name ": ty_q4"))
+      (check (= (d/PinchResult-dtx-q4 r) e-dtx) (cat name ": dtx_q4"))
+      (check (= (d/PinchResult-dty-q4 r) e-dty) (cat name ": dty_q4"))
+      (check (= (d/PinchResult-cos-q16 r) e-cos) (cat name ": cos_q16"))
+      (check (= (d/PinchResult-sin-q16 r) e-sin) (cat name ": sin_q16"))
+      0)))
+
+;; Verify rgba, pt, pinch-fx, pan-vx/vy, and fluent VNode/Style builders.
+(def- check-basics () -> i64
+  (progn
+    (check (= (d/pt 54) 864) "pt(54) == AM_SHEET_TOP_MARGIN_Q4")
+    (check (= (d/rgba 255 255 255 255) -1) "rgba white")
+    (check (= (d/rgba 255 0 128 255) -16744193) "rgba magenta")
+    (check (= (d/rgba 128 0 0 0) -2147483648) "rgba min i32")
+    (check (= (d/rgba 127 255 255 255) 2147483647) "rgba max i32")
+    (check (= (d/rgba 15 23 42 255) 253176575) "rgba slate")
+    (check (= (d/pinch-fx-u32 4294967168) -128) "pinch-fx neg")
+    (check (= (d/pinch-fx-u32 1600) 1600) "pinch-fx pos")
+    (check (= (d/pan-vx-u32 4216324546) -1200) "pan-vx neg")
+    (check (= (d/pan-vy-u32 4216324546) 450) "pan-vy pos")
+    (let* ((st (d/st-pad-xy (d/st-size (d/st-default) (d/pt 200) (d/pt 100)) (d/pt 12) (d/pt 8)))
+           (card (d/on-native
+                   (d/p-anim
+                     (d/p-rotate
+                       (d/p-translate
+                         (d/p-scale (d/ui-native 7 st "alienpic.world_card" "{\"id\":13}") 512)
+                         480 -320)
+                       480)
+                     260 (p/AM-ANIM-CURVE-SPRING-SNAPPY))
+                   13)))
+      (check (= (ui/VNode-kind card) (p/AM-VIEW-NATIVE)) "ui-native kind")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-SCALE-Q8)) 512) "p-scale")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-TRANSLATE-X-Q4)) 480) "p-translate x")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-TRANSLATE-Y-Q4)) -320) "p-translate y")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ROTATE-Q4)) 480) "p-rotate")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ANIM-DURATION-MS)) 260) "p-anim dur")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ANIM-CURVE)) 2) "p-anim curve")
+      (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-KIND)) "alienpic.world_card") "p-native-kind")
+      (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-CONFIG)) "{\"id\":13}") "p-native-config"))
+    ;; Pure Alien codec/app AM_PROFILE_UI_V1 parity checks
+    (check (res/ok-p (cod/validate-eff-native-payload "native.share\n{\"text\":\"hi\"}")) "pure eff_native valid")
+    (check (res/err-p (cod/validate-eff-native-payload "native.share")) "pure eff_native no lf")
+    (check (res/err-p (cod/validate-eff-native-payload "Native.Share\n{}")) "pure eff_native upper")
+    (let* ((spec (app/make-appspec
+                   (lambda () -> i64 0)
+                   (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+                     (res/Ok (cons s nil)))
+                   (lambda ((s i64)) -> ui/ViewTree
+                     (ui/make-view-tree (res/Some (d/ui-native 1 (d/st-size (d/st-default) (d/pt 100) (d/pt 50)) "ok.card" "")) nil))
+                   (res/None)
+                   (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+           (bad-p (app/app-init-profile 3 spec))
+           (ok-p (app/app-init-profile (p/AM-PROFILE-UI-V1) spec)))
+      (check (res/err-p bad-p) "pure app-init-profile rejects profile 3")
+      (check (res/ok-p ok-p) "pure app-init-profile accepts UI_V1"))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Pure-engine AM_PROFILE_UI_V1 parity with the C core (ALIEN-UI-DESIGN §2.1, §2.2.E, §2.2.G)
+;; ---------------------------------------------------------------------------
+
+;; Build an AppSpec whose TAP handler emits effs and whose view is root plus screens.
+(def- tap-spec ((effs (list ui/Effect)) (root ui/VNode) (screens (list ui/PresentEntry))) -> (app/AppSpec i64)
+  (app/make-appspec
+    (lambda () -> i64 0)
+    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+      (res/Ok (cons (+ s 1) effs)))
+    (lambda ((s i64)) -> ui/ViewTree (ui/make-view-tree (res/Some root) screens))
+    (res/None)
+    (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+
+;; Encode evs under profile at rt's committed epochs, then step; returns the staged pair.
+(def- step-evs ((profile i64) (rt (app/AppRuntime i64)) (evs (list cod/AmevRecord)))
+  -> (res/Result (pair (app/AppRuntime i64) app/PatchEnvelope) i64)
+  (match (cod/encode-amev-profile profile (cod/make-amevpacket 0 (app/appruntime-committed-view-epoch rt)
+                                                                 (app/appruntime-committed-frame-seq rt) evs))
+    ((res/Err e) (res/Err e))
+    ((res/Ok b) (app/app-step rt b))))
+
+;; Step evs and commit the staged turn.
+(def- step-commit ((profile i64) (rt (app/AppRuntime i64)) (evs (list cod/AmevRecord)))
+  -> (res/Result (app/AppRuntime i64) i64)
+  (match (step-evs profile rt evs)
+    ((res/Err e) (res/Err e))
+    ((res/Ok pr) (app/app-commit (car pr) (app/patchenvelope-pending-token (cdr pr))))))
+
+;; Mount spec under profile with one 400x600 pt viewport (zero insets).
+(def- mount ((profile i64) (spec (app/AppSpec i64))) -> (res/Result (app/AppRuntime i64) i64)
+  (match (app/app-init-profile profile spec)
+    ((res/Err e) (res/Err e))
+    ((res/Ok rt)
+     (step-commit profile rt (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 6400 9600 0 0 1 ""))))))
+
+;; Mount, then deliver one TAP to root node 1 bound to handler 5.
+(def- mount-then-tap ((profile i64) (spec (app/AppSpec i64))) -> (res/Result (app/AppRuntime i64) i64)
+  (match (mount profile spec)
+    ((res/Err e) (res/Err e))
+    ((res/Ok rt)
+     (step-commit profile rt (list (cod/make-amevrecord (p/AM-EV-TAP) 1 5 2 0 0 0
+                                                         (app/appruntime-committed-view-epoch rt) 0 0 ""))))))
+
+;; Collapse a runtime result to its error code, or 0 on success.
+(def- rc-of ((r (res/Result (app/AppRuntime i64) i64))) -> i64
+  (match r ((res/Err e) e) ((res/Ok _) 0)))
+
+;; Build n identical tracked AM_EFF_TIMER effects.
+(def- timer-effects ((n i64) (acc (list ui/Effect))) -> (list ui/Effect)
+  (if (= n 0) acc (timer-effects (- n 1) (cons (ui/make-effect 0 (p/AM-EFF-TIMER) "10") acc))))
+
+;; Build an n-byte string of 'x' by doubling.
+(def- xs ((n i64)) -> str
+  (if (<= n 1)
+    (if (= n 1) "x" "")
+    (let ((h (xs (/ n 2))))
+      (if (= (- n (* 2 (/ n 2))) 0) (cat h h) (cat h (cat h "x"))))))
+
+;; Find the SET_FRAME height emitted for node nid, or -1.
+(def- frame-h-of ((ops (list cod/BpOp)) (nid i64)) -> i64
+  (if (null ops)
+    -1
+    (match (car ops)
+      ((cod/BpSetFrame n x y w h) (if (= n nid) h (frame-h-of (cdr ops) nid)))
+      (_ (frame-h-of (cdr ops) nid)))))
+
+;; Find the root node id of the first presented screen, or -1.
+(def- first-screen-root ((ops (list cod/BpOp))) -> i64
+  (if (null ops)
+    -1
+    (match (car ops)
+      ((cod/BpPresentStack es) (if (null es) -1 (cod/bppresententry-root-node-id (car es))))
+      (_ (first-screen-root (cdr ops))))))
+
+;; UI_V1 trees (AM_VIEW_NATIVE, compositor props, gesture binds, SHEET screen) render in the
+;; pure engine exactly where am_ambp_next_op_profile admits them; LEGACY still rejects them.
+(def- check-ui-v1-render () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (card (d/p-rotate (d/p-scale (d/ui-native 7 st "alienpic.world_card" "{\"id\":13}") 512) 480))
+         (pinch (ui/vnode-bind (ui/v-box 8 st nil) (p/AM-EV-PINCH) 9))
+         (root (ui/vnode-bind (ui/v-vstack 1 (d/st-default) (list (d/on-native card 13) pinch)) (p/AM-EV-TAP) 5))
+         (sheet (ui/make-present-entry 10 (ui/v-box 99 (d/st-default) nil) (p/AM-PRES-SHEET) "Detail"))
+         (spec (tap-spec nil root (list sheet)))
+         (staged (match (app/app-init-profile 2 spec)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rt) (step-evs 2 rt (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16
+                                                                          6400 9600 0 0 1 "")))))))
+    (match staged
+      ((res/Err e) (check nil (cat "UI_V1 native/transform/pinch/sheet mount failed: " (str e))))
+      ((res/Ok pr)
+       (let* ((bytes (app/patchenvelope-patch-bytes (cdr pr)))
+              (ops (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pr)))))
+         (progn
+           (check (res/ok-p (cod/decode-ambp-profile 2 bytes)) "UI_V1 patch decodes under UI_V1")
+           (check (res/err-p (cod/decode-ambp bytes)) "UI_V1 patch rejected by LEGACY decode")
+           (check (= (frame-h-of ops (first-screen-root ops)) (- 9600 (p/AM-SHEET-TOP-MARGIN-Q4)))
+                  "SHEET root laid out at vp.h - AM_SHEET_TOP_MARGIN_Q4")
+           (check (= (rc-of (mount 0 spec)) (p/AM-ERR-INVALID)) "LEGACY rejects the UI_V1 tree")
+           (check (= (rc-of (mount 1 spec)) (p/AM-ERR-INVALID)) "WAVE3 rejects the UI_V1 tree")
+           0))))))
+
+;; AM_EFF_NATIVE flows through register-effects and AMEF exactly like add_effect: tracked, kind 6
+;; on the wire, framing and size violations (INVALID / UTF8) reported before the 256-slot cap.
+(def- check-native-effects () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (root (ui/vnode-bind (ui/v-box 1 st nil) (p/AM-EV-TAP) 5))
+         (share (ui/make-effect 0 (p/AM-EFF-NATIVE) "native.share\n{\"text\":\"hi\"}"))
+         (bad (ui/make-effect 0 (p/AM-EFF-NATIVE) "Native.Share\n{}"))
+         (bad-utf8 (ui/make-effect 0 (p/AM-EFF-NATIVE) (cat "native.share\n" (bytes-byte 255))))
+         (full (timer-effects 256 nil))
+         (ok-r (mount-then-tap 2 (tap-spec (list share) root nil))))
+    (progn
+      (match ok-r
+        ((res/Err e) (check nil (cat "UI_V1 AM_EFF_NATIVE turn failed: " (str e))))
+        ((res/Ok rt)
+         (let ((ef (app/app-read-effects rt)))
+           (progn
+             (check (= (byte ef 20) (p/AM-EFF-NATIVE)) "AMEF record kind == AM_EFF_NATIVE")
+             (check (= (len (app/appruntime-pending-async rt)) 1) "AM_EFF_NATIVE tracked in pending_async")
+             (check (res/ok-p (cod/decode-amef-profile 2 ef)) "AMEF decodes under UI_V1")
+             (check (res/err-p (cod/decode-amef ef)) "AMEF kind 6 rejected under LEGACY")))))
+      (check (= (rc-of (mount-then-tap 0 (tap-spec (list share) root nil))) (p/AM-ERR-INVALID))
+             "LEGACY rejects AM_EFF_NATIVE")
+      (check (= (rc-of (mount-then-tap 2 (tap-spec (append full (list bad)) root nil))) (p/AM-ERR-INVALID))
+             "native framing INVALID precedes the slot cap")
+      (check (= (rc-of (mount-then-tap 2 (tap-spec (append full (list bad-utf8)) root nil))) (p/AM-ERR-UTF8))
+             "native body UTF8 precedes the slot cap")
+      (check (= (rc-of (mount-then-tap 2 (tap-spec (append full (list share)) root nil))) (p/AM-ERR-EFFECT-CAP))
+             "257th tracked effect hits the slot cap")
+      (check (= (rc-of (mount-then-tap 0 (tap-spec (list (ui/make-effect 0 (p/AM-EFF-LOG) (xs 65536))) root nil)))
+                (p/AM-ERR-INVALID))
+             "effect payload > 65535 B is INVALID like add_effect")
+      0)))
+
+;; Build n LOG effects carrying len-byte payloads.
+(def- log-effects ((n i64) (len i64) (acc (list ui/Effect))) -> (list ui/Effect)
+  (if (= n 0) acc (log-effects (- n 1) len (cons (ui/make-effect 0 (p/AM-EFF-LOG) (xs len)) acc))))
+
+;; A turn whose AMEF records outgrow the 256 KiB effect buffer fails like add_effect on AM_SLAB_MAX:
+;; AM_ERR_OOM under UI_V1 (§2.2.E.2 pre-commit guard), AM_ERR_EFFECT_CAP under LEGACY; 262,124 B fits.
+(def- check-amef-caps () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (root (ui/vnode-bind (ui/v-box 1 st nil) (p/AM-EV-TAP) 5))
+         (over (tap-spec (log-effects 5 60000 nil) root nil))
+         (fits (tap-spec (log-effects 4 65519 nil) root nil)))
+    (progn
+      (check (= (rc-of (mount-then-tap 2 over)) (p/AM-ERR-OOM)) "UI_V1 AMEF overflow -> AM_ERR_OOM")
+      (check (= (rc-of (mount-then-tap 0 over)) (p/AM-ERR-EFFECT-CAP)) "LEGACY AMEF overflow -> EFFECT_CAP")
+      (check (= (rc-of (mount-then-tap 2 fits)) 0) "UI_V1 262,124 B AMEF fits")
+      (check (= (rc-of (mount-then-tap 0 fits)) 0) "LEGACY 262,124 B AMEF fits")
+      0)))
+
+;; An AMEV header count the buffer cannot hold is AM_ERR_INVALID before any record is validated, exactly as
+;; am_amev_decode_profile decides it, even when the one present record carries invalid UTF-8 (C vector in
+;; test_ui_v1_core.c test_amev_overcount_precedence).
+(def- check-amev-overcount () -> i64
+  (let* ((ev (cod/make-amevrecord (p/AM-EV-NATIVE-EVENT) 9 13 1 7 0 0 1 0 0 "ab"))
+         (pkt (cod/make-amevpacket 0 1 1 (list ev))))
+    (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) pkt)
+      ((res/Err e) (check nil (cat "encode native_event: " (str e))))
+      ((res/Ok b)
+       (let* ((n (len b))
+              (count2 (bytes-concat (list (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+              (bad (bytes-concat (list (sub b 0 16) count2 (sub b 20 (- n 2)) (bytes-byte 255) (bytes-byte 254)))))
+         (progn
+           (check (res/ok-p (cod/decode-amev-profile (p/AM-PROFILE-UI-V1) b)) "well-formed native_event decodes")
+           (check (match (cod/decode-amev-profile (p/AM-PROFILE-UI-V1) bad)
+                    ((res/Err e) (= e (p/AM-ERR-INVALID)))
+                    ((res/Ok _) nil))
+                  "overcounted AMEV batch is INVALID before the record's UTF-8 check")
+           0))))))
+
+;; Build n BOX children (keys 101..100+n) that each carry pad as AM_PROP_TEST_ID.
+(def- padded-boxes ((n i64) (st ui/Style) (pad str) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (= n 0)
+    acc
+    (padded-boxes (- n 1) st pad (cons (ui/vnode-set-str (ui/v-box (+ 100 n) st nil) (p/AM-PROP-TEST-ID) pad) acc))))
+
+;; AppSpec rendering small until the first event updates the state, then big (TAP target: root node 1, handler 5).
+(def- grow-spec ((small ui/VNode) (big ui/VNode)) -> (app/AppSpec i64)
+  (app/make-appspec
+    (lambda () -> i64 0)
+    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+      (res/Ok (cons (+ s 1) nil)))
+    (lambda ((s i64)) -> ui/ViewTree (ui/make-view-tree (res/Some (if (= s 0) small big)) nil))
+    (res/None)
+    (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+
+;; A FULL_RESET over the 4 MiB patch buffer within AM_MAX_PATCH_OPS (70 boxes x 60,000 B TEST_ID, ~283 ops) is
+;; AM_ERR_OOM under UI_V1 (am_reconcile.c §3.1 guard 2), on mount and when an incremental frame outgrows it;
+;; LEGACY_V1 keeps AM_ERR_FRAME_LIMIT.
+(def- check-reset-over-patch-buf () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (big (ui/vnode-bind (ui/v-vstack 1 (d/st-default) (padded-boxes 70 st (xs 60000) nil)) (p/AM-EV-TAP) 5))
+         (small (ui/vnode-bind (ui/v-vstack 1 (d/st-default) nil) (p/AM-EV-TAP) 5))
+         (big-spec (tap-spec nil big nil))
+         (grow (grow-spec small big)))
+    (progn
+      (check (= (rc-of (mount 2 big-spec)) (p/AM-ERR-OOM)) "UI_V1 FULL_RESET over 4 MiB -> AM_ERR_OOM")
+      (check (= (rc-of (mount 0 big-spec)) (p/AM-ERR-FRAME-LIMIT)) "LEGACY FULL_RESET over 4 MiB -> FRAME_LIMIT")
+      (check (= (rc-of (mount-then-tap 2 grow)) (p/AM-ERR-OOM)) "UI_V1 frame outgrowing 4 MiB -> AM_ERR_OOM")
+      (check (= (rc-of (mount-then-tap 0 grow)) (p/AM-ERR-FRAME-LIMIT)) "LEGACY frame outgrowing 4 MiB -> FRAME_LIMIT")
+      0)))
+
+;; Build n AM_VIEW_NATIVE leaves (keys 301..300+n), each with an 8,192 B NATIVE_CONFIG.
+(def- big-natives ((n i64) (st ui/Style) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (= n 0) acc (big-natives (- n 1) st (cons (d/ui-native (+ 300 n) st "map.view" (xs 8192)) acc))))
+
+;; Mount status under profile of a VSTACK (key 1) holding kids, presenting screens.
+(def- mount-kids-rc ((profile i64) (kids (list ui/VNode)) (screens (list ui/PresentEntry))) -> i64
+  (rc-of (mount profile (tap-spec nil (ui/v-vstack 1 (d/st-default) kids) screens))))
+
+;; Admission follows am_rt_mk_str / am_rt_mk_vnode: a non-UTF-8 string prop or screen title is AM_ERR_UTF8 ahead
+;; of the node's INVALID props, the aggregate NATIVE_CONFIG OOM and sibling DUP_KEY; app-set TEXT_REV,
+;; SCROLL_CONTENT_H off a SCROLL_VIEW, FIELD_ID off a TEXT_FIELD and a zero or missing FIELD_ID are INVALID.
+(def- check-admission-precedence () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (bad (cat "ok" (bytes-byte 255)))
+         (bad-text (ui/v-text 2 st bad))
+         (agg (big-natives 9 st nil))
+         (dup (list (ui/v-box 7 st nil) (ui/v-box 7 st nil)))
+         (sheet (ui/make-present-entry 10 (ui/v-box 99 st nil) (p/AM-PRES-SHEET) bad))
+         (tf-none (ui/make-vnode (p/AM-VIEW-TEXT-FIELD) 3 st nil (list (ui/make-propstr (p/AM-PROP-TEXT) "x"))
+                                 nil nil (res/None) (res/None))))
+    (progn
+      (check (= (mount-kids-rc 2 (cons bad-text agg) nil) (p/AM-ERR-UTF8)) "TEXT UTF-8 precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons bad-text dup) nil) (p/AM-ERR-UTF8)) "TEXT UTF-8 precedes sibling DUP_KEY")
+      (check (= (mount-kids-rc 2 (list (ui/vnode-set-i32 bad-text (p/AM-PROP-FONT-SIZE-Q4) 5)) nil) (p/AM-ERR-UTF8))
+             "TEXT UTF-8 precedes the node's INVALID scalar")
+      (check (= (mount-kids-rc 2 agg (list sheet)) (p/AM-ERR-UTF8)) "screen title UTF-8 precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons (ui/v-text-field 3 st 0 "x" 0) agg) nil) (p/AM-ERR-INVALID))
+             "zero FIELD_ID precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons tf-none agg) nil) (p/AM-ERR-INVALID)) "missing FIELD_ID precedes aggregate OOM")
+      (check (= (mount-kids-rc 0 (list (ui/vnode-set-i32 (ui/v-box 4 st nil) (p/AM-PROP-TEXT-REV) 1)) nil)
+                (p/AM-ERR-INVALID))
+             "app-set TEXT_REV is INVALID")
+      (check (= (mount-kids-rc 2 (list (ui/vnode-set-i32 (ui/v-box 5 st nil) (p/AM-PROP-SCROLL-CONTENT-H) 160)) nil)
+                (p/AM-ERR-INVALID))
+             "SCROLL_CONTENT_H off a SCROLL_VIEW is INVALID")
+      (check (= (mount-kids-rc 0 (list (ui/vnode-set-i32 (ui/v-box 6 st nil) (p/AM-PROP-FIELD-ID) 9)) nil)
+                (p/AM-ERR-INVALID))
+             "FIELD_ID off a TEXT_FIELD is INVALID")
+      (check (= (mount-kids-rc 2 (list (ui/v-scroll-view 8 st (list (ui/v-text 9 st "in")))) nil) 0)
+             "SCROLL_VIEW with its layout-injected extent still mounts")
+      0)))
+
+;; Run all 13 frozen pinch_translate_delta_vectors plus basic DSL checks.
+(def main () -> i64 !io
+  (progn
+    (check-basics)
+    (check-ui-v1-render)
+    (check-native-effects)
+    (check-amef-caps)
+    (check-amev-overcount)
+    (check-reset-over-patch-buf)
+    (check-admission-precedence)
+    (check-pinch "feed_identity_stationary_offcenter"
+                 0 0 256 0 512 256 1024 2400 1200 0 0 3200 1600
+                 512 -800 -400 -800 -400 65536 0)
+    (check-pinch "lightbox_zoomed_s0_512_rot0"
+                 160 -80 512 0 512 16 4096 2000 1000 64 -32 3200 1600
+                 1024 -512 -544 -672 -464 65536 0)
+    (check-pinch "lightbox_rot90_stationary"
+                 0 0 512 1440 384 16 4096 2000 1000 0 0 3200 1600
+                 768 200 -400 200 -400 0 65536)
+    (check-pinch "rot30_moving_focal"
+                 32 -48 256 480 512 16 4096 1800 900 120 -60 3200 1600
+                 512 42 -226 10 -178 56756 32768)
+    (check-pinch "neg_37_5_deg_fractional"
+                 0 0 384 -600 320 16 4096 1500 700 -80 40 3201 1601
+                 480 -5 127 -5 127 51991 -39895)
+    (check-pinch "pos_135_25_deg_odd_dims"
+                 100 200 512 2164 384 16 4096 1111 555 77 -33 3201 1601
+                 768 -483 525 -583 325 -46541 46137)
+    (check-pinch "wraparound_359_5_deg"
+                 0 0 256 5752 512 16 4096 2400 1200 48 -16 3200 1600
+                 512 -755 -409 -755 -409 65531 -572)
+    (check-pinch "neg_360_deg_full_turn"
+                 0 0 256 -5760 512 16 4096 2400 1200 48 -16 3200 1600
+                 512 -752 -416 -752 -416 65536 0)
+    (check-pinch "alienpic_clamp_min_256"
+                 0 0 256 0 128 256 1024 2400 1200 100 -50 3200 1600
+                 256 100 -50 100 -50 65536 0)
+    (check-pinch "alienpic_clamp_max_1024"
+                 0 0 512 0 768 256 1024 2400 1200 100 -50 3200 1600
+                 1024 -1400 -900 -1400 -900 65536 0)
+    (check-pinch "inverted_clamp_bounds_swap"
+                 0 0 256 0 512 1024 256 2400 1200 0 0 3200 1600
+                 512 -800 -400 -800 -400 65536 0)
+    (check-pinch "t0_saturation_max_q4"
+                 536870901 -536870902 256 0 256 16 4096 1600 800 500 -500 3200 1600
+                 256 536870911 -536870912 500 -500 65536 0)
+    (check-pinch "distinguishing_descending_frac"
+                 0 0 256 17 512 16 4096 2400 1200 128 -64 3200 1600
+                 512 -663 -476 -663 -476 65525 1215)
+    (print "[PASS] lib/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
+    (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
+    (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
+    0))

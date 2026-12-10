@@ -1,0 +1,37 @@
+;; regress: modes=o1,noa64
+;; Chained packed-vector puts and strbuf pushes inside a Tier-1 xa-jit-sandbox run in sandbox mode 2, where every
+;; put and push takes the checked slow path: the writable-flag pass must never carry an in-place proof into or across
+;; them. The sandboxed chains (i64-vec with generic `+`, f64-vec, strbuf) must return the same values as the same
+;; chains run by the host, on the default heap and on a 64 KiB heap.
+
+;; The --jit-aln program: the same three chains in the host and inside the sandbox, compared.
+(def- sb-src () -> str
+  (string-join
+    (list
+      "(def- c4 ((v !i64-vec) (a i64)) -> !i64-vec (put (put (put (put v 0 (+ a 1)) 1 (+ a 2)) 2 (+ a 3)) 3 (+ a 4)))"
+      "(def- cf ((v !f64-vec) (x f64)) -> !f64-vec (put (put (put v 0 (f64+ x 0.5)) 1 (f64* x 2.0)) 2 (f64- x 1.25)))"
+      "(def- sb3 ((s !strbuf) (k i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s 65) (fx+ 65 k)) 67))"
+      "(def- li ((v i64-vec) (i i64) (acc list)) -> list (if (fx< i 0) acc (li v (fx- i 1) (cons (at v i) acc))))"
+      "(def- lf ((v f64-vec) (i i64) (acc list)) -> list (if (fx< i 0) acc (lf v (fx- i 1) (cons (at v i) acc))))"
+      "(def- host () -> list (list (li (c4 (i64-vec-make 4 0) 10) 3 nil) (lf (cf (f64-vec-from-list (list 0.0 0.0 0.0)) 3.0) 2 nil) (strbuf-to-str (sb3 (strbuf-new 4) 1))))"
+      "(def run () !jit"
+      "  (let* ((r (xa-jit-sandbox"
+      "              '((def- c4 ((v !i64-vec) (a i64)) -> !i64-vec (put (put (put (put v 0 (+ a 1)) 1 (+ a 2)) 2 (+ a 3)) 3 (+ a 4)))"
+      "                (def- cf ((v !f64-vec) (x f64)) -> !f64-vec (put (put (put v 0 (f64+ x 0.5)) 1 (f64* x 2.0)) 2 (f64- x 1.25)))"
+      "                (def- sb3 ((s !strbuf) (k i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s 65) (fx+ 65 k)) 67))"
+      "                (def- li ((v i64-vec) (i i64) (acc list)) -> list (if (fx< i 0) acc (li v (fx- i 1) (cons (at v i) acc))))"
+      "                (def- lf ((v f64-vec) (i i64) (acc list)) -> list (if (fx< i 0) acc (lf v (fx- i 1) (cons (at v i) acc))))"
+      "                (def g () (list (li (c4 (i64-vec-make 4 0) 10) 3 nil) (lf (cf (f64-vec-from-list (list 0.0 0.0 0.0)) 3.0) 2 nil) (strbuf-to-str (sb3 (strbuf-new 4) 1)))))"
+      "              \"g\" nil \"none\" 1048576 100000)))"
+      "    (list (at r 0) (at r 1) (host) (equal (at r 1) (host)))))"
+      "")
+    "\n"))
+
+;; Run the program on both heap sizes and return each exit code and printed result.
+(def main () (!io !fs !exec)
+  (let* ((f (cat "/tmp/alien_pset_sb2_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file f (sb-src)))
+         (r1 (sys-exec (list "./build/alien-compiler" "--jit-aln" f "--call" "run") ""))
+         (r2 (sys-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" f "--call" "run") ""))
+         (_u (sys-unlink f)))
+    (list (car r1) (cadr r1) (car r2) (cadr r2))))

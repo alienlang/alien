@@ -1,0 +1,451 @@
+#!/usr/bin/env alien-run
+;;; Auto-generate mobile-friendly (640px) docs/assets/alienmvc-benchmarks.svg from bench/web/mvc/results.json.
+;;; Usage: ./bench/web/mvc/render_svg.aln [--check] [results.json] [out.svg]
+(import sh :as sh)
+(import sjson :as sj)
+(import str :as text)
+
+;; Escape special XML characters in dynamic text nodes.
+(def- xml-esc-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((c (byte s i))
+           (rep (cond ((fx= c 38) "&amp;")
+                      ((fx= c 60) "&lt;")
+                      ((fx= c 62) "&gt;")
+                      ((fx= c 34) "&quot;")
+                      (t (sub s i (fx+ i 1))))))
+      (xml-esc-loop s (fx+ i 1) n (cat acc rep)))))
+
+;; Return XML-escaped string for SVG text content.
+(def- xml-esc ((s str)) -> str
+  (xml-esc-loop s 0 (len s) ""))
+
+;; Insert ASCII commas into a nonnegative decimal digit string.
+(def- add-commas-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((rem (fx- n i))
+           (sep (if (and (fx> i 0) (fx= (fxmod rem 3) 0)) "," "")))
+      (add-commas-loop s (fx+ i 1) n (cat acc sep (sub s i (fx+ i 1)))))))
+
+;; Format a rounded integer with thousands separators.
+(def- fmt-int ((v f64)) -> str
+  (let* ((n (f64->int (f64+ v 0.5)))
+         (s (str (if (fx< n 0) 0 n))))
+    (add-commas-loop s 0 (len s) "")))
+
+;; Format a float with one decimal place (e.g. "24.7").
+(def- fmt-f1 ((v f64)) -> str
+  (text/fmt-f64-1 v))
+
+;; Format a float with two decimal places for exact SVG pixel coordinates.
+(def- fmt-px ((v f64)) -> str
+  (text/fmt-f64-2 v))
+
+;; Format a throughput bound concisely (e.g. "743", "5.2k", "115k").
+(def- fmt-k ((v f64)) -> str
+  (cond
+    ((not (f64< v 100000.0)) (cat (str (f64->int (f64+ (f64/ v 1000.0) 0.5))) "k"))
+    ((not (f64< v 1000.0)) (cat (fmt-f1 (f64/ v 1000.0)) "k"))
+    (t (str (f64->int (f64+ v 0.5))))))
+
+;; Format a nice axis upper-bound label (e.g. "0-60k req/s").
+(def- fmt-scale-label ((s f64)) -> str
+  (let ((k (f64->int (f64+ (f64/ s 1000.0) 0.5))))
+    (cat "0-" (str k) "k req/s")))
+
+;; Round a maximum value up to a clean chart axis ceiling.
+(def- nice-scale ((mx f64)) -> f64
+  (let* ((step (cond ((not (f64> mx 10000.0)) 2000.0)
+                     ((not (f64> mx 30000.0)) 5000.0)
+                     ((not (f64> mx 70000.0)) 10000.0)
+                     (t 20000.0)))
+         (k (f64->int (f64+ (f64/ mx step) 0.9999))))
+    (f64* (f64 (if (fx< k 1) 1 k)) step)))
+
+;; Compute scaled bar width clamped to [0, bar-w].
+(def- scale-w ((v f64) (smax f64) (bar-w f64)) -> f64
+  (if (or (not (f64> smax 0.0)) (not (f64> v 0.0))) 0.0
+    (let ((w (f64* (f64/ v smax) bar-w)))
+      (if (f64> w bar-w) bar-w w))))
+
+;; Return the canonical display label for a benchmark arm key.
+(def- arm-label ((k str)) -> str
+  (cond ((equal k "alienmvc") "AlienMVC")
+        ((equal k "raw_alienweb") "Raw AlienWeb")
+        ((equal k "go") "Go 1.27")
+        ((equal k "bun") "Bun 1.3")
+        ((equal k "node") "Node.js v24")
+        ((equal k "python") "Python 3.9")
+        (t k)))
+
+;; Return the CSS class name for a benchmark arm key.
+(def- arm-class ((k str)) -> str
+  (cond ((equal k "alienmvc") "mvc")
+        ((equal k "raw_alienweb") "raw")
+        (t k)))
+
+;; Extract a float field from a decoded JSON object map (0.0 fallback).
+(def- jnum ((m any) (k str)) -> f64
+  (let ((v (sj/jget-f64 m k 0.0)))
+    (cond
+      ((f64p v) v)
+      ((fixnump v) (f64 v))
+      (t 0.0))))
+
+;; Extract a string field from a decoded JSON object map.
+(def- jstr ((m any) (k str)) -> str
+  (let ((v (sj/jget-str m k "")))
+    (if (stringp v) v "")))
+
+;; Extract an integer field from a decoded JSON object map.
+(def- jint ((m any) (k str)) -> i64
+  (let ((v (sj/jget-int m k 0)))
+    (if (fixnump v) v 0)))
+
+;; Find the maximum of a field across a list of arm keys in a workload map.
+(def- workload-max-field ((wmap any) (arms (list str)) (field str) (acc f64)) -> f64
+  (if (null arms) acc
+    (let* ((amap (sj/jget-map wmap (car arms) (map)))
+           (v (jnum amap field)))
+      (workload-max-field wmap (cdr arms) field (if (f64> v acc) v acc)))))
+
+;; Render one stack row inside a 600px-wide throughput card (bar + min..max whisker + median [min-max] label).
+(def- render-rate-row ((ry i64) (arm str) (amap any) (smax f64) (best-med f64)) -> str
+  (let* ((med (jnum amap "median_req_per_sec"))
+         (lo (jnum amap "min_req_per_sec"))
+         (hi (jnum amap "max_req_per_sec"))
+         (bx 140)
+         (bar-w 272.0)
+         (bw (scale-w med smax bar-w))
+         (xlo (f64+ (f64 bx) (scale-w lo smax bar-w)))
+         (xhi (f64+ (f64 bx) (scale-w hi smax bar-w)))
+         (by (fx- ry 9))
+         (wy (fx- ry 4))
+         (is-lead (not (f64< med (f64- best-med 0.05))))
+         (ncls (if is-lead "num lead" "num"))
+         (val-txt (cat (fmt-int med) " [" (fmt-k lo) "-" (fmt-k hi) "]")))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" (arm-label arm) "</text>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"272\" height=\"10\" rx=\"3\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"" (fmt-px bw) "\" height=\"10\" rx=\"3\" class=\"" (arm-class arm) "\"/>\n"
+         "  <line x1=\"" (fmt-px xlo) "\" y1=\"" (str wy) "\" x2=\"" (fmt-px xhi) "\" y2=\"" (str wy) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-px xlo) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-px xlo) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-px xhi) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-px xhi) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <text x=\"604\" y=\"" (str ry) "\" class=\"" ncls "\" text-anchor=\"end\">" val-txt "</text>\n")))
+
+;; Render all 6 arm rows inside a throughput card.
+(def- render-rate-rows ((ry i64) (arms (list str)) (wmap any) (smax f64) (best f64) (acc str)) -> str
+  (if (null arms) acc
+    (let* ((a (car arms))
+           (amap (sj/jget-map wmap a (map)))
+           (row (render-rate-row ry a amap smax best)))
+      (render-rate-rows (fx+ ry 24) (cdr arms) wmap smax best (cat acc row)))))
+
+;; Render one complete stacked M1-M4 throughput card (width 600, height 214).
+(def- render-workload-card ((cy i64) (title str) (sub str) (wmap any) (arms (list str))) -> str
+  (let* ((hi (workload-max-field wmap arms "max_req_per_sec" 1.0))
+         (best (workload-max-field wmap arms "median_req_per_sec" 0.0))
+         (smax (nice-scale hi)))
+    (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"214\" rx=\"10\" class=\"card\"/>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"endpoint\">" (xml-esc title) "</text>\n"
+         "  <rect x=\"506\" y=\"" (str (fx+ cy 11)) "\" width=\"98\" height=\"20\" rx=\"10\" class=\"pill-bg\"/>\n"
+         "  <text x=\"555\" y=\"" (str (fx+ cy 25)) "\" class=\"pill\" text-anchor=\"middle\">" (fmt-scale-label smax) "</text>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 46)) "\" class=\"sub\">" (xml-esc sub) "</text>\n"
+         (render-rate-rows (fx+ cy 74) arms wmap smax best ""))))
+
+;; Render one row in the Matched Feature-Parity App LOC card.
+(def- render-loc-row ((ry i64) (label str) (cls str) (loc i64) (base-loc i64) (max-loc f64)) -> str
+  (let* ((bx 140)
+         (bw (scale-w (f64 loc) max-loc 306.0))
+         (ratio (f64/ (f64 loc) (f64 base-loc)))
+         (lead (fx= loc base-loc))
+         (ncls (if lead "num lead" "num"))
+         (txt (if lead (cat (str loc) " LOC (base)") (cat (str loc) " LOC (" (fmt-f1 ratio) "x)"))))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" label "</text>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 9)) "\" width=\"306\" height=\"10\" rx=\"3\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 9)) "\" width=\"" (fmt-px bw) "\" height=\"10\" rx=\"3\" class=\"" cls "\"/>\n"
+         "  <text x=\"604\" y=\"" (str ry) "\" class=\"" ncls "\" text-anchor=\"end\">" txt "</text>\n")))
+
+;; Render the Matched Feature-Parity App LOC card (lower is better, width 600, height 240).
+(def- render-loc-card ((cy i64) (loc-map any)) -> str
+  (let* ((l-mvc (jint loc-map "alienmvc"))
+         (l-raw (jint loc-map "raw_alienweb"))
+         (l-go (jint loc-map "go"))
+         (l-bun (jint loc-map "bun_total"))
+         (l-node (jint loc-map "node_total"))
+         (l-py (jint loc-map "python"))
+         (max-loc 600.0)
+         (r-raw (fmt-f1 (f64/ (f64 l-raw) (f64 l-mvc))))
+         (r-go (fmt-f1 (f64/ (f64 l-go) (f64 l-mvc)))))
+    (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"240\" rx=\"10\" class=\"card\"/>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"endpoint\">Matched Feature-Parity App LOC (lower is better)</text>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 46)) "\" class=\"sub\">Same M1-M4 board + 50/100 seeder: " r-raw "x smaller than Raw, " r-go "x than Go</text>\n"
+         (render-loc-row (fx+ cy 74) "AlienMVC" "mvc" l-mvc l-mvc max-loc)
+         (render-loc-row (fx+ cy 98) "Python 3.9" "python" l-py l-mvc max-loc)
+         (render-loc-row (fx+ cy 122) "Bun 1.3" "bun" l-bun l-mvc max-loc)
+         (render-loc-row (fx+ cy 146) "Node.js v24" "node" l-node l-mvc max-loc)
+         (render-loc-row (fx+ cy 170) "Go 1.27" "go" l-go l-mvc max-loc)
+         (render-loc-row (fx+ cy 194) "Raw AlienWeb" "raw" l-raw l-mvc max-loc)
+         "  <text x=\"36\" y=\"" (str (fx+ cy 224)) "\" class=\"sub\">Exact wc -l counts (Bun/Node include shared mvc_js_core.mjs)</text>\n")))
+
+;; Return the minimum and maximum median RSS across M1, M2, and M4 for an arm.
+(def- arm-read-rss ((ws any) (arm str)) -> (pair f64 f64)
+  (let* ((r1 (jnum (sj/jget-map (sj/jget-map ws "m1" (map)) arm (map)) "median_rss_mb"))
+         (r2 (jnum (sj/jget-map (sj/jget-map ws "m2" (map)) arm (map)) "median_rss_mb"))
+         (r4 (jnum (sj/jget-map (sj/jget-map ws "m4" (map)) arm (map)) "median_rss_mb"))
+         (lo0 (if (f64< r1 r2) r1 r2))
+         (lo (if (f64< lo0 r4) lo0 r4))
+         (hi0 (if (f64> r1 r2) r1 r2))
+         (hi (if (f64> hi0 r4) hi0 r4)))
+    (cons lo hi)))
+
+;; Return M3 write-workload median RSS for an arm.
+(def- arm-m3-rss ((ws any) (arm str)) -> f64
+  (jnum (sj/jget-map (sj/jget-map ws "m3" (map)) arm (map)) "median_rss_mb"))
+
+;; Find lowest read-max RSS across all 6 arms so we bold the true lowest-memory stack honestly.
+(def- min-read-peak ((ws any) (arms (list str)) (acc f64)) -> f64
+  (if (null arms) acc
+    (let ((hi (cdr (arm-read-rss ws (car arms)))))
+      (min-read-peak ws (cdr arms) (if (f64< hi acc) hi acc)))))
+
+;; Find overall max RSS across all workloads and arms for the RSS axis scale.
+(def- max-all-rss ((ws any) (arms (list str)) (acc f64)) -> f64
+  (if (null arms) acc
+    (let* ((hi (cdr (arm-read-rss ws (car arms))))
+           (m3 (arm-m3-rss ws (car arms)))
+           (mx (if (f64> hi m3) hi m3)))
+      (max-all-rss ws (cdr arms) (if (f64> mx acc) mx acc)))))
+
+;; Render one dual-bar row (top bar: M1/M2/M4 peak, bottom bar: M3 write peak) in the RSS card.
+(def- render-rss-row ((ry i64) (arm str) (ws any) (smax f64) (best-read f64)) -> str
+  (let* ((rr (arm-read-rss ws arm))
+         (rlo (car rr))
+         (rhi (cdr rr))
+         (m3 (arm-m3-rss ws arm))
+         (bx 140)
+         (bar-w 256.0)
+         (w-rd (scale-w rhi smax bar-w))
+         (w-m3 (scale-w m3 smax bar-w))
+         (lead (not (f64> rhi (f64+ best-read 0.05))))
+         (ncls (if lead "num lead" "num"))
+         (star (if (equal arm "python") "*" ""))
+         (txt (cat (fmt-f1 rlo) "-" (fmt-f1 rhi) " / " (fmt-f1 m3) " MB" star)))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" (arm-label arm) "</text>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 11)) "\" width=\"256\" height=\"6\" rx=\"2\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 11)) "\" width=\"" (fmt-px w-rd) "\" height=\"6\" rx=\"2\" class=\"" (arm-class arm) "\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 3)) "\" width=\"256\" height=\"5\" rx=\"2\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str (fx- ry 3)) "\" width=\"" (fmt-px w-m3) "\" height=\"5\" rx=\"2\" class=\"" (arm-class arm) "\" opacity=\"0.45\"/>\n"
+         "  <text x=\"604\" y=\"" (str ry) "\" class=\"" ncls "\" text-anchor=\"end\">" txt "</text>\n")))
+
+;; Render all 6 arm rows in the honest Peak RSS card.
+(def- render-rss-rows ((ry i64) (arms (list str)) (ws any) (smax f64) (best f64) (acc str)) -> str
+  (if (null arms) acc
+    (render-rss-rows (fx+ ry 28) (cdr arms) ws smax best
+      (cat acc (render-rss-row ry (car arms) ws smax best)))))
+
+;; Render the Peak Resident Memory card covering ALL 4 workloads (width 600, height 268).
+(def- render-rss-card ((cy i64) (ws any) (arms (list str))) -> str
+  (let* ((best-rd (min-read-peak ws arms 99999.0))
+         (mx (max-all-rss ws arms 100.0))
+         (smax (f64* (f64 (fx+ (fx/ (f64->int mx) 50) 1)) 50.0)))
+    (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"268\" rx=\"10\" class=\"card\"/>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"endpoint\">Peak RSS Across M1-M4 (VmHWM, lower is better)</text>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 46)) "\" class=\"sub\">Top bar: M1/M2/M4 read range · Bottom bar: M3 write peak (0-" (str (f64->int smax)) " MB)</text>\n"
+         (render-rss-rows (fx+ cy 76) arms ws smax best-rd "")
+         "  <text x=\"36\" y=\"" (str (fx+ cy 250)) "\" class=\"sub\">* Python sums 4 worker processes (upper bound due to CoW pages)</text>\n")))
+
+;; Look up an entry by name in the decoded html_microbench vector.
+(def- find-micro-loop ((items any) (i i64) (n i64) (target str)) -> any
+  (if (fx>= i n) (map)
+    (let ((it (at items i)))
+      (if (equal (jstr it "name") target) it (find-micro-loop items (fx+ i 1) n target)))))
+
+;; Return the matching html_microbench entry map or an empty map if absent.
+(def- find-micro-entry ((items any) (target str)) -> any
+  (if (vecp items) (find-micro-loop items 0 (len items) target) (map)))
+
+;; Compute max max_ns_per_page across html_microbench entries in microseconds.
+(def- max-micro-loop ((items any) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let* ((it (at items i))
+           (v (f64/ (jnum it "max_ns_per_page") 1000.0)))
+      (max-micro-loop items (fx+ i 1) n (if (f64> v acc) v acc)))))
+
+;; Return the maximum microbenchmark upper bound in microseconds.
+(def- max-micro-us ((items any) (acc f64)) -> f64
+  (if (vecp items) (max-micro-loop items 0 (len items) acc) acc))
+
+;; Render one row in the pure-Alien HTML microbenchmark card.
+(def- render-micro-row ((ry i64) (label str) (cls str) (entry any) (smax f64) (lead bool)) -> str
+  (let* ((med (f64/ (jnum entry "median_ns_per_page") 1000.0))
+         (lo (f64/ (jnum entry "min_ns_per_page") 1000.0))
+         (hi (f64/ (jnum entry "max_ns_per_page") 1000.0))
+         (bx 180)
+         (bar-w 250.0)
+         (bw (scale-w med smax bar-w))
+         (xlo (f64+ (f64 bx) (scale-w lo smax bar-w)))
+         (xhi (f64+ (f64 bx) (scale-w hi smax bar-w)))
+         (by (fx- ry 9))
+         (wy (fx- ry 4))
+         (ncls (if lead "num lead" "num"))
+         (txt (cat (fmt-f1 med) " us [" (fmt-f1 lo) "-" (fmt-f1 hi) "]")))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" (xml-esc label) "</text>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"250\" height=\"10\" rx=\"3\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"" (fmt-px bw) "\" height=\"10\" rx=\"3\" class=\"" cls "\"/>\n"
+         "  <line x1=\"" (fmt-px xlo) "\" y1=\"" (str wy) "\" x2=\"" (fmt-px xhi) "\" y2=\"" (str wy) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-px xlo) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-px xlo) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-px xhi) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-px xhi) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <text x=\"604\" y=\"" (str ry) "\" class=\"" ncls "\" text-anchor=\"end\">" txt "</text>\n")))
+
+;; Render the pure-Alien HTML microbenchmark card (width 600, height 182).
+(def- render-micro-card ((cy i64) (items any)) -> str
+  (let* ((e-def (find-micro-entry items "deferred_tablepage_100row"))
+         (e-dv (find-micro-entry items "defview_m1_50posts_100comments"))
+         (e-hn (find-micro-entry items "htmlnode_tree_100row_table"))
+         (e-sb (find-micro-entry items "safehtmlbuilder_100row_table"))
+         (mx (max-micro-us items 100.0))
+         (smax (f64* (f64 (fx+ (fx/ (f64->int mx) 25) 1)) 25.0)))
+    (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"182\" rx=\"10\" class=\"card\"/>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"endpoint\">HTML Microbenchmark (us/page, lower is better)</text>\n"
+         "  <rect x=\"514\" y=\"" (str (fx+ cy 11)) "\" width=\"90\" height=\"20\" rx=\"10\" class=\"pill-bg\"/>\n"
+         "  <text x=\"559\" y=\"" (str (fx+ cy 25)) "\" class=\"pill\" text-anchor=\"middle\">0-" (str (f64->int smax)) " us</text>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 46)) "\" class=\"sub\">Single-core pinned mvc_html_micro.aln · Median [min-max] of 5 x 2,000 iters</text>\n"
+         (render-micro-row (fx+ cy 74) "deferred TablePage" "raw" e-def smax t)
+         (render-micro-row (fx+ cy 100) "defview M1 (20 KB)" "mvc" e-dv smax t)
+         (render-micro-row (fx+ cy 126) "HtmlNode (100 rows)" "go" e-hn smax nil)
+         (render-micro-row (fx+ cy 152) "SafeHtmlBuilder" "bun" e-sb smax nil))))
+
+;; Extract the first whitespace-delimited token (e.g. 1-minute load average from /proc/loadavg).
+(def- first-word ((s str)) -> str
+  (let ((sp (bytes-find-byte s 0 32)))
+    (if (fx< sp 0) s (sub s 0 sp))))
+
+;; Build the complete mobile-friendly 640px SVG XML document from a decoded results.json root map.
+(def- render-svg ((root any)) -> str
+  (let* ((meta (sj/jget-map root "meta" (map)))
+         (ws (sj/jget-map root "workloads" (map)))
+         (loc-map (sj/jget-map meta "app_loc" (map)))
+         (micro (sj/jget-vec root "html_microbench" (vec)))
+         (runs (jint meta "runs"))
+         (workers (jint meta "workers"))
+         (clients (jint meta "clients"))
+         (min-ms (jint meta "min_sample_ms"))
+         (warm (jint meta "warmup_per_client"))
+         (scpu (jstr meta "server_cpus"))
+         (ccpu (jstr meta "client_cpus"))
+         (l0 (first-word (jstr meta "loadavg_start")))
+         (l1 (first-word (jstr meta "loadavg_end")))
+         (cpu (jstr meta "cpu_model"))
+         (arms (list "alienmvc" "raw_alienweb" "go" "bun" "node" "python"))
+         (pill-top (cat "RUNS=" (str runs) " · " (str workers) "W · " (str clients) "C"))
+         (sub1 (cat "HTTP/1.1 keep-alive · " (str workers) " workers · " (str clients) " clients · Median [min-max] of " (str runs) " runs"))
+         (sub2 (cat (str warm) " warmup/client · >= " (str min-ms) " ms/sample · Bars = median, whiskers = min-max"))
+         (pin-line (if (and (not (equal scpu "")) (not (equal ccpu "")))
+                     (cat "Pinned CPUs: server=" scpu " · client=" ccpu)
+                     "Unpinned CPUs"))
+         (foot1 (cat "Host: " cpu " · 1m load " l0 " -> " l1))
+         (foot3 "Conformance: 12 reqs / 28 checks per arm · Storage: AlienDB / Go / JS / SQLite"))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 1944\" width=\"640\" height=\"1944\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">AlienMVC benchmark results and matched App LOC</title>\n"
+         "  <desc id=\"desc\">Mobile-friendly Multi-User Board MVC benchmark comparing AlienMVC, Raw AlienWeb, Go, Bun, Node.js, and Python across M1-M4 workloads, matched App LOC, Peak RSS, and HTML microbenchmark.</desc>\n"
+         "  <style>\n"
+         "    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }\n"
+         "    .frame { fill: #fff; stroke: #d0d7de; }\n"
+         "    .card { fill: #f6f8fa; stroke: #d0d7de; }\n"
+         "    .track { fill: #eaeef2; }\n"
+         "    .rule { stroke: #d0d7de; }\n"
+         "    .pill-bg { fill: #e6f4f1; stroke: #99d6cc; }\n"
+         "    .pill { font-size: 11px; font-weight: 700; fill: #0f766e; }\n"
+         "    .whisker { stroke: #1f2328; stroke-width: 1.5; opacity: 0.78; }\n"
+         "    .title { font-size: 21px; font-weight: 700; }\n"
+         "    .section { font-size: 16px; font-weight: 700; }\n"
+         "    .endpoint { font-size: 16px; font-weight: 700; }\n"
+         "    .label, .num, .sub, .foot { font-size: 12px; }\n"
+         "    .num { font-variant-numeric: tabular-nums; }\n"
+         "    .sub, .foot { fill: #57606a; }\n"
+         "    .num.lead { font-weight: 700; }\n"
+         "    .mvc { fill: #0f766e; }\n"
+         "    .raw { fill: #0d9488; }\n"
+         "    .go { fill: #0284c7; }\n"
+         "    .bun { fill: #4f46e5; }\n"
+         "    .node { fill: #16a34a; }\n"
+         "    .python { fill: #b45309; }\n"
+         "    @media (prefers-color-scheme: dark) {\n"
+         "      text { fill: #e6edf3; }\n"
+         "      .frame { fill: #0d1117; stroke: #30363d; }\n"
+         "      .card { fill: #161b22; stroke: #30363d; }\n"
+         "      .track { fill: #21262d; }\n"
+         "      .rule { stroke: #30363d; }\n"
+         "      .pill-bg { fill: #122b29; stroke: #1f5c55; }\n"
+         "      .pill { fill: #5eead4; }\n"
+         "      .whisker { stroke: #e6edf3; opacity: 0.85; }\n"
+         "      .sub, .foot { fill: #a1abb6; }\n"
+         "      .mvc { fill: #5eead4; }\n"
+         "      .raw { fill: #2dd4bf; }\n"
+         "      .go { fill: #38bdf8; }\n"
+         "      .bun { fill: #a5b4fc; }\n"
+         "      .node { fill: #4ade80; }\n"
+         "      .python { fill: #fbbf24; }\n"
+         "    }\n"
+         "  </style>\n"
+         "  <rect x=\"0.5\" y=\"0.5\" width=\"639\" height=\"1943\" rx=\"10\" class=\"frame\"/>\n"
+         "  <text x=\"20\" y=\"34\" class=\"title\">AlienMVC Benchmarks</text>\n"
+         "  <rect x=\"492\" y=\"16\" width=\"128\" height=\"22\" rx=\"11\" class=\"pill-bg\"/>\n"
+         "  <text x=\"556\" y=\"31\" class=\"pill\" text-anchor=\"middle\">" (xml-esc pill-top) "</text>\n"
+         "  <text x=\"20\" y=\"56\" class=\"sub\">" (xml-esc sub1) "</text>\n"
+         "  <text x=\"20\" y=\"74\" class=\"sub\">" (xml-esc sub2) "</text>\n"
+         "  <line x1=\"20\" y1=\"88\" x2=\"620\" y2=\"88\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"112\" class=\"section\">M1-M4 Throughput (req/s, higher is better)</text>\n"
+         "  <rect x=\"20\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"mvc\"/>\n"
+         "  <text x=\"36\" y=\"133\" class=\"label\">AlienMVC</text>\n"
+         "  <rect x=\"108\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"raw\"/>\n"
+         "  <text x=\"124\" y=\"133\" class=\"label\">Raw AlienWeb</text>\n"
+         "  <rect x=\"224\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"go\"/>\n"
+         "  <text x=\"240\" y=\"133\" class=\"label\">Go 1.27</text>\n"
+         "  <rect x=\"304\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"bun\"/>\n"
+         "  <text x=\"320\" y=\"133\" class=\"label\">Bun 1.3</text>\n"
+         "  <rect x=\"384\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"node\"/>\n"
+         "  <text x=\"400\" y=\"133\" class=\"label\">Node.js v24</text>\n"
+         "  <rect x=\"492\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"python\"/>\n"
+         "  <text x=\"508\" y=\"133\" class=\"label\">Python 3.9</text>\n"
+         "  <text x=\"20\" y=\"153\" class=\"sub\">Per-card linear scale · Bold = highest median per workload</text>\n"
+         (render-workload-card 166 "M1: SSR Index (GET /)" "AEAD cookie + CSRF + 50 posts + 100 comments (~20 KB HTML)" (sj/jget-map ws "m1" (map)) arms)
+         (render-workload-card 394 "M2: JSON REST API (GET /api/v1/posts)" "HS256 Bearer JWT + 50 posts public JSON (~7.1-8.1 KB)" (sj/jget-map ws "m2" (map)) arms)
+         (render-workload-card 622 "M3: Form POST Create (POST /posts)" "AEAD + Origin + CSRF + validate + DB commit -> 303" (sj/jget-map ws "m3" (map)) arms)
+         (render-workload-card 850 "M4: Validation 422 (POST /posts)" "AEAD + Origin + CSRF + validate + escaped 422 SSR re-render" (sj/jget-map ws "m4" (map)) arms)
+         "  <line x1=\"20\" y1=\"1080\" x2=\"620\" y2=\"1080\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"1104\" class=\"section\">Code Footprint, Peak RSS &amp; HTML Microbenchmark</text>\n"
+         (render-loc-card 1118 loc-map)
+         (render-rss-card 1372 ws arms)
+         (render-micro-card 1654 micro)
+         "  <line x1=\"20\" y1=\"1852\" x2=\"620\" y2=\"1852\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"1874\" class=\"foot\">" (xml-esc foot1) "</text>\n"
+         "  <text x=\"20\" y=\"1892\" class=\"foot\">" (xml-esc pin-line) "</text>\n"
+         "  <text x=\"20\" y=\"1910\" class=\"foot\">" (xml-esc foot3) "</text>\n"
+         "  <text x=\"20\" y=\"1928\" class=\"foot\">Auto-generated from bench/web/mvc/results.json via bench/web/mvc/render_svg.aln</text>\n"
+         "</svg>\n")))
+
+;; Entry point: read results.json, generate SVG, and either write or verify exact parity (--check).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+  (let* ((raw-args (cdr (sys-argv)))
+         (args (if (and (not (null raw-args)) (equal (car raw-args) "--")) (cdr raw-args) raw-args))
+         (check-mode (and (not (null args)) (equal (car args) "--check")))
+         (rest (if check-mode (cdr args) args))
+         (in-path (if (null rest) "bench/web/mvc/results.json" (car rest)))
+         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/alienmvc-benchmarks.svg" (car (cdr rest))))
+         (raw (sh/read-file-or in-path "")))
+    (if (equal raw "")
+      (progn (print (cat "FAIL: cannot read " in-path)) 1)
+      (let ((dec (sj/decode raw)))
+        (if (not (car dec))
+          (progn (print (cat "FAIL: invalid JSON in " in-path)) 1)
+          (let ((svg (render-svg (cdr dec))))
+            (cond
+              (check-mode
+               (let ((cur (sh/read-file-or out-path "")))
+                 (if (equal cur svg)
+                   (progn (print (cat "OK: " out-path " matches " in-path)) 0)
+                   (progn (print (cat "DRIFT: " out-path " differs from " in-path " (run ./bench/web/mvc/render_svg.aln)")) 1))))
+              ((sh/write-atomic out-path svg nil)
+               (progn (print (cat "Wrote " out-path " (" (str (len svg)) " B) from " in-path)) 0))
+              (t (progn (print (cat "FAIL: cannot write " out-path)) 1)))))))))

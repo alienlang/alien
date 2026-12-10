@@ -1,0 +1,241 @@
+#!/usr/bin/env alien-run
+;;; Host regressions for CUDA launch geometry, graph lifetimes and RecSys validation.
+(import ml.cuda_graph :as cg)
+(import ml.cuda_ops :as ops)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails with the name of the invariant that did not hold.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M9 CUDA graph: " label))))
+
+;; Unwraps a result without concealing a host or driver error.
+(def- expect-ok ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Engine-level checks with a CPU fake driver, including fault injection.
+(def- harness () -> str
+  (cat "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <assert.h>\n"
+       "struct CUstream_st { int unused; };\n"
+       "struct CUmod_st { int unused; };\n"
+       "struct CUgraph_st { int unused; };\n"
+       "struct CUgraphExec_st { int unused; };\n"
+       "static struct CUstream_st stream;\n"
+       "static struct CUmod_st mod;\n"
+       "static struct CUgraph_st graph;\n"
+       "static struct CUgraphExec_st exec;\n"
+       "static int destroys, launches, fail_at;\n"
+       "static bool capture_invalid, fail_instantiate, fail_sync;\n"
+       "static CUresult sync_mock(CUstream s) { assert(s == &stream); return fail_sync ? 1 : 0; }\n"
+       "static CUresult begin_mock(CUstream s, CUstreamCaptureMode m) {\n"
+       "  assert(s == &stream && m == CU_STREAM_CAPTURE_MODE_THREAD_LOCAL); return 0;\n"
+       "}\n"
+       "static CUresult end_mock(CUstream s, CUgraph *g) {\n"
+       "  assert(s == &stream); *g = capture_invalid ? NULL : &graph;\n"
+       "  return capture_invalid ? RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED : 0;\n"
+       "}\n"
+       "static CUresult instantiate_mock(CUgraphExec *e, CUgraph g, unsigned long long flags) {\n"
+       "  assert(g == &graph && flags == 0); *e = fail_instantiate ? NULL : &exec;\n"
+       "  return fail_instantiate ? 1 : 0;\n"
+       "}\n"
+       "static CUresult destroy_graph_mock(CUgraph g) { assert(g == &graph); return 0; }\n"
+       "static CUresult destroy_exec_mock(CUgraphExec e) { assert(e == &exec); ++destroys; return 0; }\n"
+       "static CUresult launch_mock(CUgraphExec e, CUstream s) {\n"
+       "  assert(e == &exec && s == &stream); return ++launches == fail_at ? 1 : 0;\n"
+       "}\n"
+       "static CUresult upload_mock(CUdeviceptr dst, const void *src, size_t n) {\n"
+       "  (void)dst; (void)src; (void)n; abort();\n"
+       "}\n"
+       "static CUresult memset_mock(CUdeviceptr dst, unsigned int word, size_t n, CUstream s) {\n"
+       "  assert(dst == 256 && word == 0x8a341200u && n == 1 && s == &stream); return 0;\n"
+       "}\n"
+       "static CUresult launch_kernel_mock(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,\n"
+       "  unsigned int bx, unsigned int by, unsigned int bz, unsigned int smem, CUstream s, void **p, void **e) {\n"
+       "  (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s; (void)p; (void)e;\n"
+       "  assert(!\"unexpected cuLaunchKernel on rejected call\"); return 1;\n"
+       "}\n"
+       "static cublasStatus_t sgemm_mock(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,\n"
+       "  int m, int n, int k, const float *al, const float *a, int lda, const float *b, int ldb,\n"
+       "  const float *be, float *c, int ldc) {\n"
+       "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)al; (void)a; (void)lda;\n"
+       "  (void)b; (void)ldb; (void)be; (void)c; (void)ldc;\n"
+       "  assert(!\"unexpected cublasSgemm_v2 on aliased output\"); return 1;\n"
+       "}\n"
+       "static cublasStatus_t sgemm_bmm_mock(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,\n"
+       "  int m, int n, int k, const float *al, const float *a, int lda, long long sa,\n"
+       "  const float *b, int ldb, long long sb, const float *be, float *c, int ldc, long long sc, int bc) {\n"
+       "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)al; (void)a; (void)lda; (void)sa;\n"
+       "  (void)b; (void)ldb; (void)sb; (void)be; (void)c; (void)ldc; (void)sc; (void)bc;\n"
+       "  assert(!\"unexpected cublasSgemmStridedBatched on aliased output\"); return 1;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc > 1) return rt_daemon_main(argc, argv);\n"
+       "  char code[64], msg[256];\n"
+       "  RtState *st = calloc(1, sizeof(*st)); assert(st);\n"
+       "  st->is_cuda = st->cu.loaded = true; st->cu.stream = &stream; st->cu.recsys_mod = &mod;\n"
+       "  st->cu.cuStreamSynchronize = sync_mock; st->cu.cuStreamBeginCapture_v2 = begin_mock;\n"
+       "  st->cu.cuStreamEndCapture = end_mock; st->cu.cuGraphInstantiateWithFlags = instantiate_mock;\n"
+       "  st->cu.cuGraphDestroy = destroy_graph_mock; st->cu.cuGraphExecDestroy = destroy_exec_mock;\n"
+       "  st->cu.cuGraphLaunch = launch_mock; st->cu.cuMemcpyHtoD_v2 = upload_mock;\n"
+       "  st->cu.cuMemsetD32Async = memset_mock; st->cu.cuLaunchKernel = launch_kernel_mock;\n"
+       "  st->cublas.loaded = true; st->cublas.cublasSgemm_v2 = sgemm_mock;\n"
+       "  st->cublas.cublasSgemmStridedBatched = sgemm_bmm_mock;\n"
+       "  st->active_handles = st->last_new_slot = 1;\n"
+       "  st->slots[1] = (RtSlot){ .in_use = true, .is_cuda = true, .gen = 2, .dev_ptr = 256,\n"
+       "                           .dtype = DT_F32, .numel = 4, .nbytes = 16 };\n"
+       "  st->cu_pool[0] = (CudaPoolEntry){ .dev_ptr = 512, .alloc_bytes = 256 };\n"
+       "  st->cu_pool_len = 1; st->cu_pool_bytes = 256;\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  const uint8_t src[] = {0, 0x12, 0x34, 0x8a};\n"
+       "  assert(rt_cuda_upload_bytes_cap_safe(st, 256, src, sizeof(src)) == CUDA_SUCCESS);\n"
+       "  int id = rt_cgraph_end(st, code, msg, sizeof(msg)); assert(id > 0 && st->cu_pool_len == 0);\n"
+       "  assert(rt_cgraph_run(st, id, false, 8, false, code, msg, sizeof(msg)));\n"
+       "  assert(launches == 8 && st->cuda_launches == 8);\n"
+       "  assert(!rt_cgraph_run(st, id, false, 0, false, code, msg, sizeof(msg)));\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_cgraph_free(st, id, code, msg, sizeof(msg)) && destroys == 0);\n"
+       "  capture_invalid = true;\n"
+       "  assert(rt_cgraph_end(st, code, msg, sizeof(msg)) == -1 && !st->poisoned);\n"
+       "  capture_invalid = false;\n"
+       "  st->slots[1].gen = 3; ++st->cuda_reuses;\n"
+       "  assert(!rt_cgraph_run(st, id, false, 1, false, code, msg, sizeof(msg)));\n"
+       "  assert(strcmp(code, \"ERR_STALE_HANDLE\") == 0 && launches == 8);\n"
+       "  assert(rt_cgraph_free(st, id, code, msg, sizeof(msg)));\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1);\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  fail_instantiate = true; assert(rt_cgraph_end(st, code, msg, sizeof(msg)) < 0);\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1); fail_instantiate = false;\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  uint8_t large[1028] = {0};\n"
+       "  assert(rt_cuda_upload_bytes_cap_safe(st, 256, large, sizeof(large)) == RT_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);\n"
+       "  assert(rt_cgraph_end(st, code, msg, sizeof(msg)) < 0);\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1);\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  int id2 = rt_cgraph_end(st, code, msg, sizeof(msg)); assert(id2 > 0 && id2 != id);\n"
+       "  assert(!rt_cgraph_free(st, id, code, msg, sizeof(msg)) && destroys == 1);\n"
+       "  RtSlot a = st->slots[1], b = a; b.dtype = DT_I32; b.dev_ptr += 256;\n"
+       "  assert(!rt_cuda_copy_into(st, &a, &b, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_bias_relu_fwd(st, &a, &a, &b, INT_MAX, INT_MAX, 1, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &a, &a, 1, 2, 2, 0, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &a, &b, 1, 2, 2, 0, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &a, &a, 2, 2, 2, 0, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_2d_slice(st, &a, &a, 1, 2, 0, 2, 0, 2, 1.0f, false, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_2d_slice(st, &a, &a, 1, 2, 0, 2, 1, 2, 1.0f, true, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_adam_advance(st, &b, 0.9f, 0.99f, code, msg, sizeof(msg)));\n"
+       "  RtSlot m1 = a, m2 = a, m3 = a; m1.dev_ptr = 512; m2.dev_ptr = 768; m3.dev_ptr = 1024;\n"
+       "  assert(!rt_recsys_adam_step(st, &a, &a, &m1, &m2, &m3, 0.01f, 0.9f, 0.99f, 1e-8f, 0.0f, 0, code, msg, sizeof(msg)));\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0 && strstr(msg, \"distinct\") != NULL);\n"
+       "  assert(!rt_cublas_gemm(st, &a, &m1, &a, 2, 2, 2, false, false, msg, sizeof(msg)));\n"
+       "  assert(!rt_cublas_gemm(st, &a, &m1, &m1, 2, 2, 2, false, false, msg, sizeof(msg)));\n"
+       "  assert(!rt_cublas_bmm(st, &a, &m1, &a, 1, 2, 2, 2, false, false, msg, sizeof(msg)));\n"
+       "  assert(!rt_cublas_bmm(st, &a, &m1, &m1, 1, 2, 2, 2, false, false, msg, sizeof(msg)));\n"
+       "  st->slots[2] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=512, .dtype=DT_F32, .numel=4, .nbytes=16 };\n"
+       "  st->slots[3] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=768, .dtype=DT_I64, .numel=1, .nbytes=8 };\n"
+       "  st->slots[4] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=1024, .dtype=DT_I32, .numel=1, .nbytes=4 };\n"
+       "  st->slots[5] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=1280, .dtype=DT_I32, .numel=2, .nbytes=8 };\n"
+       "  st->slots[6] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=1536, .dtype=DT_F32, .numel=4, .nbytes=16 };\n"
+       "  st->slots[7] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=1792, .dtype=DT_I32, .numel=2, .nbytes=8 };\n"
+       "  st->slots[8] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=2048, .dtype=DT_I32, .numel=2, .nbytes=8 };\n"
+       "  st->slots[9] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=2304, .dtype=DT_I32, .numel=1, .nbytes=4 };\n"
+       "  st->slots[10] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=2560, .dtype=DT_I32, .numel=1, .nbytes=4 };\n"
+       "  st->slots[11] = (RtSlot){ .in_use=true, .is_cuda=true, .gen=1, .dev_ptr=2816, .dtype=DT_F32, .numel=8, .nbytes=32 };\n"
+       "  char hs[12][32], pay[64];\n"
+       "  for (int i = 1; i <= 11; ++i) snprintf(hs[i], sizeof(hs[i]), \"%llu\", (unsigned long long)rt_make_handle(i, st->slots[i].gen));\n"
+       "  char *gemm_toks[11] = {\"V1\",\"1\",\"GEMM_INTO\",hs[1],hs[2],hs[1],\"2\",\"2\",\"2\",\"0\",\"0\"};\n"
+       "  assert(rt_cuda_ext_dispatch(st, \"GEMM_INTO\", gemm_toks, 11, pay, sizeof(pay), code, msg, sizeof(msg)) == -1);\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
+       "  char *bmm_toks[12] = {\"V1\",\"1\",\"BMM_INTO\",hs[1],hs[2],hs[2],\"1\",\"2\",\"2\",\"2\",\"0\",\"0\"};\n"
+       "  assert(rt_cuda_ext_dispatch(st, \"BMM_INTO\", bmm_toks, 12, pay, sizeof(pay), code, msg, sizeof(msg)) == -1);\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
+       "  char *tbe_toks[25] = {\"V1\",\"1\",\"TBE_BWD_ADAGRAD\",hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],hs[7],hs[7],hs[8],hs[9],hs[10],hs[11],\"1\",\"1\",\"4\",\"1\",\"0\",\"0\",\"2\",\"2\",\"0.1\",\"0.01\"};\n"
+       "  assert(rt_cuda_ext_dispatch(st, \"TBE_BWD_ADAGRAD\", tbe_toks, 25, pay, sizeof(pay), code, msg, sizeof(msg)) == -1);\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0 && strstr(msg, \"distinct\") != NULL);\n"
+       "  for (int i = 2; i <= 11; ++i) st->slots[i].in_use = false;\n"
+       "  fail_at = launches + 2;\n"
+       "  assert(!rt_cgraph_run(st, id2, false, 3, false, code, msg, sizeof(msg)) && st->poisoned);\n"
+       "  assert(st->cuda_launches == 9 && st->cu_pool_len == 0);\n"
+       "  assert(!rt_cgraph_free(st, id2, code, msg, sizeof(msg)) && destroys == 1);\n"
+       "  int slot2 = rt_cgraph_lookup_slot(st, id2); assert(slot2 > 0);\n"
+       "  free(st->cgraphs[slot2].pinned_pool); free(st->cgraphs[slot2].ref_handles);\n"
+       "  free(st->cgraphs[slot2].owned); free(st);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Tests CUDA launch limits, including overflow that previously wrapped to a tiny grid.
+(def- geometry! () -> bool (!io !try)
+  (check "one block for empty launch" (equal '(1 1 1) (ops/cuda-op-grid-1d 0 64)))
+  (check "maximum X grid" (equal '(2147483647 1 1) (ops/cuda-op-grid-1d 137438953408 64)))
+  (check "maximum Y/Z grid" (equal '(1 65535 65535) (ops/cuda-op-grid-3d 65535 1048560 8 16 16)))
+  (check "floating rank rejected" (not (ops/cuda-op-copy-strided-supported-p 'f32 2.0)))
+  (check "too many threads" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-2d 1 1 1024 1024))) 0)))
+  (check "too many batches" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-3d 65536 1 1 16 16))) 0)))
+  (check "oversized grid" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-1d 1152921504606846975 64))) 0)))
+  (check "scatter product cannot wrap" (eq 'err (at (xa-try (lambda () (ops/cuda-op-scatter-add-grid 'f32 4294967296 1 4294967296 2))) 0))))
+
+;; Runs the production RPC parser on a CPU session, so there is no GPU dependency.
+;; TBE_BWD_ADAGRAD and TBE_FWD are routed by wire arity: a CPU session refuses the fused CUDA forms
+;; (25 and 14 tokens) with ERR_INVALID_ARG (#194), the CPU forms (18 and 12 tokens) reach the CPU
+;; ops, and any other arity is a parse error (rev-4 R28 MED-1).
+(def- rpc! ((bin str)) -> bool (!io !net !exec !try)
+  (let* ((sess (expect-ok "CPU daemon" (rt/rt-start bin "cpu")))
+         (r (xa-try
+              (lambda ()
+                (let* ((h (expect-ok "allocate f32" (cg/cg-alloc! sess "f32" 4)))
+                       (malformed (cg/cg-alloc! sess "f32\nV1 2 PING" 4))
+                       (capture (cg/cg-begin! sess))
+                       (run (cg/cg-run! sess 1 nil 0))
+                       (copy (cg/cg-copy-into! sess h h))
+                       (tbe (cg/cg-tbe-bwd-adagrad! sess h h h h h h h h h h h h 1 1 4 1 0 nil 2 2 0.1 0.01))
+                       (tbe-fwd (cg/cg-tbe-fwd! sess h h h h h 1 1 4 1 0 nil))
+                       (cpu-bwd (rt/rt-raw-rpc sess "V1 31 TBE_BWD_ADAGRAD 0 0 0 0 0 0 none 1 1 4 0.1 0.01 0.0 0 0"))
+                       (cpu-fwd (rt/rt-raw-rpc sess "V1 32 TBE_FWD 0 0 0 0 none 1 1 4 0"))
+                       (bad-bwd (rt/rt-raw-rpc sess "V1 33 TBE_BWD_ADAGRAD 0 0 0"))
+                       (bad-fwd (rt/rt-raw-rpc sess "V1 34 TBE_FWD 0 0 0")))
+                  (check "no raw dtype framing" (eq 'err (car malformed)))
+                  (check "CUDA unsupported on CPU" (s/contains (cdr capture) "ERR_UNSUPPORTED"))
+                  (check "repeat zero rejected by client" (eq 'err (car run)))
+                  (check "CPU tensors rejected for COPY_INTO" (eq 'err (car copy)))
+                  (check "long TBE RPC preserves wire arity" (s/contains (cdr tbe) "ERR_INVALID_ARG"))
+                  (check "long TBE_FWD RPC preserves wire arity" (s/contains (cdr tbe-fwd) "ERR_INVALID_ARG"))
+                  (check "18-token TBE_BWD_ADAGRAD reaches the CPU op"
+                         (s/contains (cdr cpu-bwd) "ERR_STALE_HANDLE stale TBE_BWD_ADAGRAD handle"))
+                  (check "12-token TBE_FWD reaches the CPU op" (s/contains (cdr cpu-fwd) "ERR_STALE_HANDLE"))
+                  (check "malformed TBE_BWD_ADAGRAD arity"
+                         (s/contains (cdr bad-bwd) "ERR_PARSE TBE_BWD_ADAGRAD expects 15 args"))
+                  (check "malformed TBE_FWD arity" (s/contains (cdr bad-fwd) "ERR_PARSE TBE_FWD expects 9 args"))
+                  (expect-ok "session remains usable" (rt/rt-ping sess)))))))
+    (expect-ok "stop CPU daemon" (rt/rt-stop sess))
+    (check (cat "CPU RPC checks: " (format-sexp r)) (eq 'ok (at r 0)))))
+
+;; Builds the test fixture in a private directory and runs both execution layers.
+(def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((src (sh/path-join dir "graph-test.c"))
+         (bin (sh/path-join dir "graph-test"))
+         (_write (check "write fake-driver harness" (sh/write-atomic src (harness) 384)))
+         (build (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                   src "-lm" "-ldl" "-pthread" "-o" bin) "")))
+    (check (cat "compile fake-driver harness: " (at build 2)) (fx= 0 (at build 0)))
+    (check "fake-driver assertions" (fx= 0 (at (sh/exec-cmd (list bin) "") 0)))
+    (rpc! bin)))
+
+;; Runs geometry in all environments and host tests when a C compiler is present.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (geometry!)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] CUDA Graph fake-driver and daemon RPC: cc not found")
+      (let* ((dir (sh/mktemp-dir "m9-cudagraph-r12"))
+             (_dir (check "temporary directory" (stringp dir)))
+             (r (xa-try (lambda () (run-host! dir cc)))))
+        (sh/rm-rf dir)
+        (check (cat "host checks: " (format-sexp r)) (eq 'ok (at r 0))))))
+  (print "M9_CUDAGRAPH_R12_PASSED")
+  0)
+
+;; Provides the same checks through the standalone Alien script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

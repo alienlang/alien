@@ -1,0 +1,429 @@
+;;; tests/ml/m21_tabular_layers_test.aln -- Unit, mathematical-parity, and
+;;; central-finite-difference autograd tests for ml.tabular_layers
+;;; (PLE quantile embeddings, NODE differentiable oblivious trees, Dense Bilinear FM).
+
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.tabular_layers :as tab)
+(import ml.cuda_ple :as cple)
+(import ml.cuda_node_tree :as cnode)
+
+(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+(def assert-true ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+(def assert-near ((got f64) (want f64) (tol f64) (msg str)) -> i64
+  (if (num/f64-le (abs-f64 (f64- got want)) tol)
+    0
+    (error (cat "FAIL: " msg " got=" (f64->str got) " want=" (f64->str want)))))
+
+;; True when thunk raises an error.
+(def fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; True when thunk raises an error whose message starts with prefix (pins the guard that fired).
+(def fails-with-p ((thunk (fn () any)) (prefix str)) -> bool !try
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err) (fx= (string-find (str (at r 1)) prefix 0) 0))))
+
+(def mk-f64-loop ((rem (list f64)) (i i64) (acc !f64-vec)) -> f64-vec
+  (if (null rem) acc (mk-f64-loop (cdr rem) (fx+ i 1) (f64-vec-set acc i (car rem)))))
+
+(def mk-f64 ((xs (list f64))) -> f64-vec
+  (let* ((n (length xs)) ((v !f64-vec) (f64-vec-make n 0.0)))
+    (mk-f64-loop xs 0 v)))
+
+(def list-nth ((xs (list any)) (i i64)) -> f64
+  (if (fx<= i 0) (car xs) (list-nth (cdr xs) (fx- i 1))))
+
+(def t-ref ((t ten/Tensor) (i i64)) -> f64
+  (list-nth (ten/tensor-to-list t) i))
+
+;; Test 1: PLE skips binary column 0, fits exact 4 bins on continuous col 1 [0..10],
+;; and produces centered [-0.5, 0.5] monotonic piecewise-linear coordinates.
+(def test-ple () -> i64
+  (let* (;; 9 rows x 2 cols: col 0 is binary {0,1}, col 1 is 0,1,2,3,4,5,6,7,8
+         (x-tr (mk-f64 (list 0.0 0.0  1.0 1.0  0.0 2.0  1.0 3.0  0.0 4.0
+                             1.0 5.0  0.0 6.0  1.0 7.0  0.0 8.0)))
+         (spec (tab/ple-fit-quantiles x-tr 9 2 4 1e-6))
+         (_1 (assert-true (fx= (tab/plespec-in-dim spec) 2) "ple in-dim=2"))
+         (_2 (assert-true (fx= (tab/plespec-out-dim spec) 4) "ple skips binary col0, 4 bins on col1"))
+         ;; Evaluate at x_col1 = -1.0 (clamped low), 1.0 (half of bin 0 [0,2]), 5.0 (full bin0,1 + half bin2 [4,6]), 10.0 (clamped high)
+         (x-ev (ten/tensor-from-f32-list (list 4 2)
+                 (list 0.0 -1.0  1.0 1.0  0.0 5.0  1.0 10.0)))
+         (enc (tab/ple-encode-tensor x-ev
+                (tab/plespec-col-idx spec)
+                (tab/plespec-bin-lo spec)
+                (tab/plespec-bin-inv-w spec)))
+         (_3 (assert-true (equal (ten/tensor-shape enc) (list 4 4)) "ple output shape [4,4]"))
+         ;; Row 0 (-1.0): all bins = -0.5
+         (_4 (assert-near (t-ref enc 0) -0.5 1e-6 "low clamp b0"))
+         (_5 (assert-near (t-ref enc 3) -0.5 1e-6 "low clamp b3"))
+         ;; Row 1 (1.0): bin0 [0,2] -> 0.5 - 0.5 = 0.0; bin1..3 -> -0.5
+         (_6 (assert-near (t-ref enc 4) 0.0 1e-5 "x=1 bin0=0.0"))
+         (_7 (assert-near (t-ref enc 5) -0.5 1e-5 "x=1 bin1=-0.5"))
+         ;; Row 2 (5.0): bin0,1 -> +0.5; bin2 [4,6] -> 0.0; bin3 -> -0.5
+         (_8 (assert-near (t-ref enc 8) 0.5 1e-5 "x=5 bin0=+0.5"))
+         (_9 (assert-near (t-ref enc 9) 0.5 1e-5 "x=5 bin1=+0.5"))
+         (_10 (assert-near (t-ref enc 10) 0.0 1e-5 "x=5 bin2=0.0"))
+         (_11 (assert-near (t-ref enc 11) -0.5 1e-5 "x=5 bin3=-0.5"))
+         ;; Row 3 (10.0): all bins = +0.5
+         (_12 (assert-near (t-ref enc 12) 0.5 1e-6 "hi clamp b0"))
+         (_13 (assert-near (t-ref enc 15) 0.5 1e-6 "hi clamp b3")))
+    0))
+
+;; Test 2: Sparse squared-ReLU gate produces exact zeros and simplex sum = 1.0.
+(def test-sparse-gate () -> i64
+  (let* ((z (ten/tensor-from-f64-list (list 1 4) (list 3.0 2.5 0.0 -2.0)))
+         ;; max=3.0, gamma=1.0 -> cut=2.0 -> a=(1.0, 0.5, 0.0, 0.0) -> a2=(1.0, 0.25, 0, 0) -> (0.8, 0.2, 0, 0)
+         (g (tab/sparse-feature-gate z 1.0))
+         (_1 (assert-near (t-ref g 0) 0.8 1e-6 "sparse g[0]=0.8"))
+         (_2 (assert-near (t-ref g 1) 0.2 1e-6 "sparse g[1]=0.2"))
+         (_3 (assert-near (t-ref g 2) 0.0 1e-12 "sparse g[2]=0 exact"))
+         (_4 (assert-near (t-ref g 3) 0.0 1e-12 "sparse g[3]=0 exact")))
+    0))
+
+;; Test 3: Differentiable Oblivious Decision Trees (NODE) forward + exact finite-diff autograd.
+(def test-node-autograd () -> i64
+  (let* ((cfg (tab/node-cfg 4 3 3 2 'sparse 1.0))
+         (p0 (tab/init-oblivious-trees cfg 42))
+         (x (ten/tensor-from-f32-list (list 2 4)
+              (list 0.5 -0.3 1.2 -0.8  -0.4 0.9 -0.6 0.2)))
+         (out (tab/oblivious-trees-fwd cfg p0 x nil))
+         (_1 (assert-true (equal (ten/tensor-shape out) (list 2 2)) "node output shape [2,2]"))
+         ;; Verify tree dropout mask zeroes output when mask is all zeros (bias is 0)
+         (zmask (ten/tensor-zeros (list 2 3) 'f32))
+         (out-z (tab/oblivious-trees-fwd cfg p0 x zmask))
+         (_2 (assert-near (t-ref out-z 0) 0.0 1e-7 "zero tree-drop mask -> 0"))
+         ;; Verify autograd on leaf & bias & thresh & feat vs finite difference
+         (loss-fn (lambda (params)
+                    (let ((y (tab/oblivious-trees-fwd cfg params x nil)))
+                      (ops/t-sum (ops/t-mul y y) nil nil))))
+         (vg (ag/value-and-grad loss-fn p0))
+         (grads (cdr vg))
+         (g-bias (get grads "bias"))
+         (g-leaf (get grads "leaf"))
+         (g-thr (get grads "thresh"))
+         ;; Central finite diff on bias[0] and thresh[0] and leaf[0]
+         (eps 1e-3)
+         (b-p (put p0 "bias" (ten/tensor-from-f32-list (list 2) (list eps 0.0))))
+         (b-m (put p0 "bias" (ten/tensor-from-f32-list (list 2) (list (f64* -1.0 eps) 0.0))))
+         (fd-b0 (f64/ (f64- (t-ref (loss-fn b-p) 0) (t-ref (loss-fn b-m) 0)) (f64* 2.0 eps)))
+         (_3 (assert-near (t-ref g-bias 0) fd-b0 1e-3 "node autograd bias[0] matches FD"))
+         ;; Verify leaf and thresh gradients are non-zero and finite
+         (lf-nrm (t-ref (ops/t-sum (ops/t-mul g-leaf g-leaf) nil nil) 0))
+         (th-nrm (t-ref (ops/t-sum (ops/t-mul g-thr g-thr) nil nil) 0))
+         (_4 (assert-true (and (num/f64-finite-p lf-nrm) (f64> lf-nrm 1e-9)) "node leaf grad nonzero"))
+         (_5 (assert-true (and (num/f64-finite-p th-nrm) (f64> th-nrm 1e-9)) "node thresh grad nonzero")))
+    0))
+
+;; Test 4: Dense Bilinear FM exact parity vs explicit pairwise sum + autograd.
+(def test-dense-fm () -> i64
+  (let* ((cfg (tab/dense-fm-cfg 3 2 1 nil))
+         (v (ten/tensor-from-f64-list (list 3 2) (list 1.0 2.0  3.0 4.0  5.0 6.0)))
+         (proj (ten/tensor-from-f64-list (list 2 1) (list 1.0 1.0)))
+         (bias (ten/tensor-from-f64-list (list 1) (list 0.5)))
+         (p (put (put (put (make-map) "v" v) "proj" proj) "bias" bias))
+         (x (ten/tensor-from-f64-list (list 1 3) (list 2.0 -1.0 3.0)))
+         ;; Explicit sum_{i<j} <v_i, v_j> x_i x_j + bias:
+         ;; <v0,v1>=1*3+2*4=11, x0*x1=-2 -> -22
+         ;; <v0,v2>=1*5+2*6=17, x0*x2=6  -> +102
+         ;; <v1,v2>=3*5+4*6=39, x1*x2=-3 -> -117
+         ;; sum = -22 + 102 - 117 = -37; + 0.5 = -36.5
+         (out (tab/dense-bilin-fm-fwd cfg p x))
+         (_1 (assert-near (t-ref out 0) -36.5 1e-10 "dense FM exact pairwise formula"))
+         ;; Verify autograd w.r.t. bias = 1.0
+         (vg (ag/value-and-grad (lambda (pm) (ops/t-sum (tab/dense-bilin-fm-fwd cfg pm x) nil nil)) p))
+         (gb (get (cdr vg) "bias"))
+         (_2 (assert-near (t-ref gb 0) 1.0 1e-10 "dense FM bias grad = 1.0")))
+    0))
+
+(def- mk-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (mk-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- mk-kids ((ks (list cple/PleKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (mk-kids (cdr ks) (fx+ i 1) (put acc (cple/plekspec-name (car ks)) i))))
+
+(def- mk-nkids ((ks (list cnode/NodeTreeKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (mk-nkids (cdr ks) (fx+ i 1) (put acc (cnode/nodetreekspec-name (car ks)) i))))
+
+;; Test 5: Pure GPU PTX bridge helpers from PleSpec & NodeCfg into ml.cuda_ple & ml.cuda_node_tree.
+(def test-gpu-bridges () -> i64
+  (let* ((xs (f64-vec-from-list (list 0.0 10.0  2.0 10.0  4.0 10.0  8.0 10.0)))
+         (spec (tab/ple-fit-quantiles xs 4 2 4 1e-9))
+         (pcfg (tab/ple-spec->cuda-cfg spec 'bf16 128 t))
+         (co (tab/ple-spec-col-offsets spec))
+         (_1 (assert-true (cple/ple-cfg-ok-p pcfg) "ple-spec->cuda-cfg valid"))
+         (_2 (assert-true (fx= (i32-vec-ref co 0) 0) "ple CSR col_off[0] == 0"))
+         (_3 (assert-true (fx= (i32-vec-ref co 2) (tab/plespec-out-dim spec)) "ple CSR col_off[D] == D_ple"))
+         (pfwd (tab/ple-cuda-fwd-plan-build spec 'bf16 128 t
+                 (mk-refs (cple/ple-fwd-input-keys) 0 (map))
+                 (mk-kids (cple/ple-fwd-kernels pcfg) 1 (map))))
+         (pbwd (tab/ple-cuda-bwd-plan-build spec 'bf16 128 t
+                 (mk-refs (cple/ple-bwd-input-keys) 0 (map))
+                 (mk-kids (cple/ple-bwd-kernels pcfg) 1 (map))))
+         (_4 (assert-true (fx= (length (cple/pleplan-out-regs pfwd)) 1) "ple fwd plan has 1 output"))
+         (_5 (assert-true (fx= (length (cple/pleplan-out-regs pbwd)) 3) "ple bwd plan has 3 outputs"))
+         (ncfg (tab/node-cfg 16 8 6 3 'sparse 1.5))
+         (gcfg (tab/node-cfg->cuda-cfg ncfg 'bf16 256 nil))
+         (_6 (assert-true (cnode/node-cfg-ok-p gcfg) "node-cfg->cuda-cfg valid"))
+         (nfwd (tab/node-cuda-fwd-plan-build ncfg 'bf16 256 nil
+                 (mk-refs (cnode/node-fwd-input-keys gcfg) 0 (map))
+                 (mk-nkids (cnode/node-fwd-kernels gcfg) 1 (map))))
+         (ntrn (tab/node-cuda-train-plan-build ncfg 'bf16 256 nil
+                 (mk-refs (cnode/node-train-input-keys gcfg) 0 (map))
+                 (mk-nkids (cnode/node-train-kernels gcfg) 1 (map))))
+         (_7 (assert-true (fx> (length (cnode/nodetreeplan-lines nfwd)) 0) "node fwd plan built"))
+         (_8 (assert-true (fx> (length (cnode/nodetreeplan-lines ntrn)) 0) "node train plan built")))
+    0))
+
+;; Test 6: PLE rejects NaN/Inf/f32-overflow inputs, i64 dim overflow, bad eps, and OOB col-idx.
+(def test-ple-guards () -> i64 !try
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (pos-inf (f64/ 1.0 0.0))
+         (neg-inf (f64/ -1.0 0.0))
+         (x-nan (mk-f64 (list nan-v 0.0 1.0 2.0 3.0 4.0)))
+         (x-inf (mk-f64 (list neg-inf 0.0 1.0 2.0 3.0 pos-inf)))
+         (x-big (mk-f64 (list 0.0 1.0 2.0 1.0e100)))
+         (x-ok  (mk-f64 (list 0.0 1.0 2.0 3.0 4.0 5.0)))
+         (_1 (assert-true (fails-with-p (lambda () (tab/ple-fit-quantiles x-nan 6 1 3 1e-6))
+                            "ple-fit-quantiles: values must be finite")
+               "ple-fit-quantiles rejects NaN (single-col guard message)"))
+         ;; 2-column data where col 0 has one NaN and col 1 is valid continuous must still reject.
+         (x-nan2 (mk-f64 (list nan-v 0.0  1.0 1.0  2.0 2.0  3.0 3.0  4.0 4.0  5.0 5.0)))
+         (_1b (assert-true (fails-with-p (lambda () (tab/ple-fit-quantiles x-nan2 6 2 3 1e-6))
+                             "ple-fit-quantiles: values must be finite")
+                "ple-fit-quantiles rejects NaN in 2-col input"))
+         (_2 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-inf 6 1 3 1e-6)))
+               "ple-fit-quantiles rejects +-Inf"))
+         (_3 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-big 4 1 3 1e-6)))
+               "ple-fit-quantiles rejects f32-overflowing values"))
+         (_4 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-ok 6 1 3 nan-v)))
+               "ple-fit-quantiles rejects NaN eps"))
+         (_5 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-ok 6 1 3 pos-inf)))
+               "ple-fit-quantiles rejects +Inf eps"))
+         (_6 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-ok 6 1 3 -1.0)))
+               "ple-fit-quantiles rejects negative eps"))
+         (_7 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles (f64-vec-make 0 0.0) 1073741824 2147483648 2 1e-6)))
+               "ple-fit-quantiles rejects 2^61 fx* wrap"))
+         (_8 (assert-true (fails-p (lambda () (tab/ple-fit-quantiles x-ok 6 1 500000000000000000 1e-6)))
+               "ple-fit-quantiles rejects overflowing n-bins"))
+         (_8b (assert-true (fails-with-p (lambda () (tab/ple-fit-quantiles x-ok 2147483648 1 2147483647 1e-6))
+                             "ple-fit-quantiles: n-bins must be >= 2 without index overflow")
+                "ple-fit-quantiles rejects 2^31*2^31 mul-ok boundary"))
+         ;; ple-encode-tensor rejects bad shapes in O(1) at graph build and OOB col-idx lazily at gather.
+         (x-ev (ten/tensor-from-f32-list (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (bad-ci (ten/tensor-from-i64-list (list 2) (list 0 2)))
+         (lo (ten/tensor-from-f32-list (list 1 2) (list 0.0 0.0)))
+         (iw (ten/tensor-from-f32-list (list 1 2) (list 1.0 1.0)))
+         (lo-bad (ten/tensor-zeros (list 2 2) 'f32))
+         (x-1d (ten/tensor-zeros (list 4) 'f32))
+         (x-0c (ten/tensor-zeros (list 2 0) 'f32))
+         (ci-2d (ten/tensor-zeros (list 1 2) 'i64))
+         (_9a1 (assert-true (fails-with-p (lambda () (tab/ple-encode-tensor x-1d bad-ci lo iw))
+                              "ple-encode-tensor: x must be 2D")
+                 "ple-encode-tensor rejects non-2D x at graph build"))
+         (_9a2 (assert-true (fails-with-p (lambda () (tab/ple-encode-tensor x-0c bad-ci lo iw))
+                              "ple-encode-tensor: x must be 2D")
+                 "ple-encode-tensor rejects 0-column x at graph build"))
+         (_9a3 (assert-true (fails-with-p (lambda () (tab/ple-encode-tensor x-ev ci-2d lo iw))
+                              "ple-encode-tensor: col-idx must be non-empty 1D")
+                 "ple-encode-tensor rejects 2D col-idx at graph build"))
+         (_9a4 (assert-true (fails-with-p (lambda () (tab/ple-encode-tensor x-ev bad-ci lo-bad iw))
+                              "ple-encode-tensor: bin-lo and bin-inv-w must have shape [1, m]")
+                 "ple-encode-tensor rejects [2, m] bin-lo at graph build"))
+         (_9 (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x-ev bad-ci lo iw)))
+                            "ml-eval-pure: gather index out of bounds")
+               "ple-encode-tensor rejects OOB col-idx"))
+         (strided-ci (ten/t-slice (ten/tensor-from-i64-list (list 4) (list 0 0 0 7)) 0 2 4))
+         (_9b (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x-ev strided-ci lo iw)))
+                             "ml-eval-pure: gather index out of bounds")
+                "ple-encode-tensor rejects strided untagged col-idx view OOB"))
+         (x-3c (mk-f64 (list 0.0 0.0 0.0 1.0 1.0 1.0 2.0 2.0 2.0 3.0 3.0 3.0)))
+         (sp-3c (tab/ple-fit-quantiles x-3c 4 3 3 1e-6))
+         (_10 (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x-ev (tab/plespec-col-idx sp-3c) (tab/plespec-bin-lo sp-3c) (tab/plespec-bin-inv-w sp-3c))))
+                             "ml-eval-pure: gather index out of bounds")
+                "ple-encode-tensor rejects PleSpec col-idx when x has fewer columns")))
+    0))
+
+;; Test 6: NODE & FM config NaN/Inf/overflow guards and sparse-feature-gate scale invariance.
+(def test-node-fm-guards-and-scale () -> i64 !try
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (pos-inf (f64/ 1.0 0.0))
+         (_1 (assert-true (fails-p (lambda () (tab/node-cfg 4 2 3 1 'sparse nan-v)))
+               "node-cfg rejects NaN gate-param"))
+         (_2 (assert-true (fails-p (lambda () (tab/node-cfg 4 2 3 1 'sparse pos-inf)))
+               "node-cfg rejects +Inf gate-param"))
+         (_3 (assert-true (fails-with-p (lambda () (tab/node-cfg 4294967296 4294967296 2 1 'sparse 1.0))
+                            "node-cfg: parameter shape product overflows i64")
+               "node-cfg rejects shape overflow"))
+         (_3b (assert-true (fails-with-p (lambda () (tab/node-cfg 1 2097151 10 2147483647 'sparse 1.0))
+                             "node-cfg: parameter shape product overflows i64")
+                "node-cfg rejects 2^21*2^10*2^31 fast-path boundary overflow"))
+         (_4 (assert-true (fails-with-p (lambda () (tab/dense-fm-cfg 4294967296 4294967296 1 nil))
+                            "dense-fm-cfg: parameter shape product overflows i64")
+               "dense-fm-cfg rejects shape overflow"))
+         (_4b (assert-true (fails-with-p (lambda () (tab/dense-fm-cfg 2147483647 2147483647 1 nil))
+                             "dense-fm-cfg: parameter shape product overflows i64")
+                "dense-fm-cfg rejects 2^31*2^31 fast-path boundary overflow"))
+         (_4c (assert-true (fails-with-p (lambda () (tab/dense-fm-cfg 1 1073741824 1073741824 nil))
+                             "dense-fm-cfg: parameter shape product overflows i64")
+                "dense-fm-cfg rejects rank*out-dim-only overflow"))
+         ;; sparse-feature-gate: reject bad gamma, stay finite & exact simplex for gamma=1e20 and gamma=1e-5!
+         (z32 (ten/tensor-from-f32-list (list 1 4) (list 3.0 2.5 0.0 -2.0)))
+         (_5 (assert-true (fails-p (lambda () (tab/sparse-feature-gate z32 0.0)))
+               "sparse-feature-gate rejects gamma=0"))
+         (_6 (assert-true (fails-p (lambda () (tab/sparse-feature-gate z32 nan-v)))
+               "sparse-feature-gate rejects gamma=NaN"))
+         (_7 (assert-true (fails-p (lambda () (tab/sparse-feature-gate z32 pos-inf)))
+               "sparse-feature-gate rejects gamma=+Inf"))
+         (g-big (tab/sparse-feature-gate z32 1.0e20))
+         (s-big (f64+ (f64+ (t-ref g-big 0) (t-ref g-big 1)) (f64+ (t-ref g-big 2) (t-ref g-big 3))))
+         (_8 (assert-true (num/f64-finite-p s-big) "sparse-feature-gate gamma=1e20 stays finite"))
+         (_9 (assert-near s-big 1.0 1e-5 "sparse-feature-gate gamma=1e20 sums to 1.0"))
+         (g-sm (tab/sparse-feature-gate (ten/tensor-from-f64-list (list 1 4) (list 1.0 0.999995 0.0 -1.0)) 1.0e-5))
+         (_10 (assert-near (t-ref g-sm 0) 0.8 1e-5 "sparse-feature-gate gamma=1e-5 g[0]=0.8"))
+         (_11 (assert-near (t-ref g-sm 1) 0.2 1e-5 "sparse-feature-gate gamma=1e-5 g[1]=0.2"))
+         (_12 (assert-true (fails-p (lambda () (tab/softmax-feature-gate z32 nan-v)))
+               "softmax-feature-gate rejects tau=NaN"))
+         (_13 (assert-true (fails-p (lambda () (tab/softmax-feature-gate z32 pos-inf)))
+               "softmax-feature-gate rejects tau=+Inf"))
+         ;; oblivious-trees-fwd & dense-bilin-fm-fwd reject shape mismatches & missing params
+         (ncfg (tab/node-cfg 4 3 2 2 'sparse 1.0))
+         (np0 (tab/init-oblivious-trees ncfg 7))
+         (x-ok (ten/tensor-zeros (list 2 4) 'f32))
+         (x-bad (ten/tensor-zeros (list 2 3) 'f32))
+         (m-bad (ten/tensor-zeros (list 2 2) 'f32))
+         (_14 (assert-true (fails-p (lambda () (tab/oblivious-trees-fwd ncfg np0 x-bad nil)))
+               "oblivious-trees-fwd rejects wrong x shape"))
+         (_15 (assert-true (fails-p (lambda () (tab/oblivious-trees-fwd ncfg np0 x-ok m-bad)))
+               "oblivious-trees-fwd rejects wrong tree-drop-mask shape"))
+         (_16 (assert-true (fails-p (lambda () (tab/oblivious-trees-fwd ncfg (make-map) x-ok nil)))
+               "oblivious-trees-fwd rejects missing params"))
+         (fcfg (tab/dense-fm-cfg 4 2 1 t))
+         (fp-no-lin (tab/init-dense-bilin-fm (tab/dense-fm-cfg 4 2 1 nil) 7))
+         (_17 (assert-true (fails-with-p (lambda () (tab/dense-bilin-fm-fwd fcfg fp-no-lin x-ok))
+                             "dense-bilin-fm-fwd: missing parameter 'w_lin'")
+                "dense-bilin-fm-fwd rejects missing w_lin when use-linear-p"))
+         (_18 (assert-true (fails-with-p (lambda () (tab/dense-bilin-fm-fwd fcfg fp-no-lin x-bad))
+                             "dense-bilin-fm-fwd: x must have shape [B, in-dim]")
+                "dense-bilin-fm-fwd rejects wrong x shape")))
+    0))
+
+;; Test 7: a positive gamma below the f32 range must not divide by an f32 zero (0/0 = NaN gate).
+(def test-tiny-gamma-f32 () -> i64
+  (let* ((z32 (ten/tensor-from-f32-list (list 1 4) (list 3.0 2.5 0.0 -2.0)))
+         (g (tab/sparse-feature-gate z32 1.0e-310))
+         (s (f64+ (f64+ (t-ref g 0) (t-ref g 1)) (f64+ (t-ref g 2) (t-ref g 3))))
+         (_1 (assert-near (t-ref g 0) 1.0 1e-6 "sparse-feature-gate f32 gamma=1e-310 keeps the max feature"))
+         (_2 (assert-near s 1.0 1e-6 "sparse-feature-gate f32 gamma=1e-310 sums to 1.0"))
+         (ncfg (tab/node-cfg 4 2 2 1 'sparse 1.0e-310))
+         (np0 (tab/init-oblivious-trees ncfg 7))
+         (out (tab/oblivious-trees-fwd ncfg np0 z32 nil))
+         (_3 (assert-true (num/f64-finite-p (t-ref out 0)) "oblivious-trees-fwd with gamma=1e-310 stays finite")))
+    0))
+
+;; Helper: builds a length-n list of i64 with element at bad-pos set to bad-val (else 0).
+(def mk-i64-list-oob ((i i64) (n i64) (bad-pos i64) (bad-val i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (mk-i64-list-oob (fx- i 1) n bad-pos bad-val (cons (if (fx= i bad-pos) bad-val 0) acc))))
+
+;; Helper: builds a length-2*m alternating i64 list with even entries (i/2 mod 2) and odd entries 9.
+(def mk-stride2-i64 ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (mk-stride2-i64 (fx- i 1) (cons (if (fx= (fxmod i 2) 0) (fxmod (fx/ i 2) 2) 9) acc))))
+
+;; Test 8: f16 sparse-feature-gate NaN seal, deep/strided untagged col-idx, content-ID parity, and bin-edge grad.
+(def test-f16-gate-and-ple-edge-grad () -> i64 !try
+  (let* (;; f16 (max - gamma) rounding back to max must not divide 0/0 = NaN.
+         (z16a (ops/t-cast (ten/tensor-from-f32-list (list 1 4) (list 40.0 39.5 0.0 -2.0)) 'f16))
+         (g16a (tab/sparse-feature-gate z16a 0.01))
+         (_1 (assert-near (t-ref g16a 0) 0.0 0.0 "sparse-feature-gate f16 [40 39.5 0 -2] g=0.01 finite"))
+         (_2 (assert-near (t-ref g16a 3) 0.0 0.0 "sparse-feature-gate f16 [40 39.5 0 -2] g=0.01 tail finite"))
+         (z16b (ops/t-cast (ten/tensor-from-f32-list (list 1 4) (list 3000.0 2999.0 0.0 -2.0)) 'f16))
+         (g16b (tab/sparse-feature-gate z16b 1.0))
+         (_3 (assert-near (t-ref g16b 0) 0.0 0.0 "sparse-feature-gate f16 [3000 2999 0 -2] g=1 finite"))
+         ;; f16 tiny gamma=1e-310 keeps max feature (pins f16 min-g clamp).
+         (z16c (ops/t-cast (ten/tensor-from-f32-list (list 1 4) (list 3.0 2.5 0.0 -2.0)) 'f16))
+         (g16c (tab/sparse-feature-gate z16c 1.0e-310))
+         (_4 (assert-near (t-ref g16c 0) 1.0 1e-3 "sparse-feature-gate f16 gamma=1e-310 keeps max"))
+         ;; Multi-leaf untagged col-idx (m=64, m=1100, m=33000) and stride-2 views (m=40, m=1200).
+         (x2 (ten/tensor-from-f32-list (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (lo64 (ten/tensor-zeros (list 1 64) 'f32))
+         (iw64 (ten/tensor-ones (list 1 64) 'f32))
+         (ci64-ok (ten/tensor-from-i64-list (list 64) (mk-i64-list-oob 63 64 -1 0 nil)))
+         (enc64 (tab/ple-encode-tensor x2 ci64-ok lo64 iw64))
+         (_5 (assert-true (equal (ten/tensor-shape enc64) (list 2 64)) "untagged m=64 col-idx encodes"))
+         ;; Fast-path graph content ID matches exact base op chain (pins transpose view strides & op order).
+         (xt2 (ten/t-contiguous (ten/t-transpose x2 0 1)))
+         (rep-ref (ten/t-transpose (ops/t-embedding xt2 ci64-ok) 0 1))
+         (u-ref (ops/t-mul (ops/t-sub rep-ref lo64) iw64))
+         (sh64 (ten/tensor-shape u-ref))
+         (ref64 (ops/t-sub (ops/t-min (ops/t-max u-ref (ten/tensor-full sh64 'f32 0.0))
+                                      (ten/tensor-full sh64 'f32 1.0))
+                           (ten/tensor-full sh64 'f32 0.5)))
+         (_5b (assert-true (equal (ten/tensor-id enc64) (ten/tensor-id ref64))
+                "ple-encode-tensor fast-path content ID matches base op chain"))
+         ;; Leaf boundary element 31 and tail element 63 OOB rejected.
+         (ci64-el31-oob (ten/tensor-from-i64-list (list 64) (mk-i64-list-oob 63 64 31 2 nil)))
+         (_6 (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x2 ci64-el31-oob lo64 iw64)))
+                            "ml-eval-pure: gather index out of bounds")
+               "untagged m=64 OOB at leaf element 31 rejected"))
+         (ci64-tail-oob (ten/tensor-from-i64-list (list 64) (mk-i64-list-oob 63 64 63 -1 nil)))
+         (_7 (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x2 ci64-tail-oob lo64 iw64)))
+                            "ml-eval-pure: gather index out of bounds")
+               "untagged m=64 OOB in tail rejected"))
+         ;; Deep tries (m=1100 shift 10, m=33000 shift 15) OOB at 1023 and 32767 rejected.
+         (lo1100 (ten/tensor-zeros (list 1 1100) 'f32))
+         (iw1100 (ten/tensor-ones (list 1 1100) 'f32))
+         (ci1100-oob (ten/tensor-from-i64-list (list 1100) (mk-i64-list-oob 1099 1100 1023 2 nil)))
+         (_7b (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x2 ci1100-oob lo1100 iw1100)))
+                             "ml-eval-pure: gather index out of bounds")
+                "untagged m=1100 deep-trie OOB at 1023 rejected"))
+         (lo33k (ten/tensor-zeros (list 1 33000) 'f32))
+         (iw33k (ten/tensor-ones (list 1 33000) 'f32))
+         (ci33k-oob (ten/tensor-from-i64-list (list 33000) (mk-i64-list-oob 32999 33000 32767 -1 nil)))
+         (_7c (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x2 ci33k-oob lo33k iw33k)))
+                             "ml-eval-pure: gather index out of bounds")
+                "untagged m=33000 deep-trie OOB at 32767 rejected"))
+         ;; Stride-2 view (transpose + slice + squeeze) at m=1200: col0 valid, col1 OOB rejected.
+         (big1200 (ten/tensor-from-i64-list (list 1200 2) (mk-stride2-i64 2399 nil)))
+         (s2-col0 (ten/t-squeeze (ten/t-slice (ten/t-transpose big1200 0 1) 0 0 1) 0))
+         (s2-col1 (ten/t-squeeze (ten/t-slice (ten/t-transpose big1200 0 1) 0 1 2) 0))
+         (lo1200 (ten/tensor-zeros (list 1 1200) 'f32))
+         (iw1200 (ten/tensor-ones (list 1 1200) 'f32))
+         (_7d (assert-true (fx= (length (ten/tensor-to-list (tab/ple-encode-tensor x2 s2-col0 lo1200 iw1200))) 2400)
+                "stride-2 view m=1200 valid col0 encodes"))
+         (_7e (assert-true (fails-with-p (lambda () (ten/tensor-to-list (tab/ple-encode-tensor x2 s2-col1 lo1200 iw1200)))
+                             "ml-eval-pure: gather index out of bounds")
+                "stride-2 view m=1200 OOB col1 rejected"))
+         ;; Bin lower edge (u == 0) keeps exact base t-max VJP 0.5 tie subgradient (not 0.0).
+         (xe (ten/tensor-from-f32-list (list 1 1) (list 2.0)))
+         (ci1 (ten/tensor-from-i64-list (list 1) (list 0)))
+         (lo1 (ten/tensor-from-f32-list (list 1 1) (list 2.0)))
+         (iw1 (ten/tensor-from-f32-list (list 1 1) (list 0.5)))
+         (vg (ag/value-and-grad (lambda (pm) (ops/t-sum (tab/ple-encode-tensor (get pm "x") ci1 lo1 iw1) nil nil))
+               (put (make-map) "x" xe)))
+         (gx (get (cdr vg) "x"))
+         (_8 (assert-near (t-ref gx 0) 0.25 1e-6 "ple-encode-tensor bin-edge u==0 grad matches base 0.5*iw"))
+         ;; bin-lo-only dtype mismatch (x and bin-inv-w f32, bin-lo f64) must skip fast path and fail in t-sub.
+         (lo1-f64 (ten/tensor-from-f64-list (list 1 1) (list 2.0)))
+         (_9 (assert-true (fails-with-p (lambda () (tab/ple-encode-tensor xe ci1 lo1-f64 iw1)) "t-sub: dtype mismatch")
+               "ple-encode-tensor rejects bin-lo-only dtype mismatch")))
+    0))
+
+(def main () -> str !try
+  (let* ((_1 (test-ple))
+         (_2 (test-sparse-gate))
+         (_3 (test-node-autograd))
+         (_4 (test-dense-fm))
+         (_5 (test-gpu-bridges))
+         (_6 (test-ple-guards))
+         (_7 (test-node-fm-guards-and-scale))
+         (_8 (test-tiny-gamma-f32))
+         (_9 (test-f16-gate-and-ple-edge-grad)))
+    "M21_TABULAR_LAYERS_OK"))

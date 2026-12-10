@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; <n>-p cannot tell two newtypes over one representation apart (message 11).
+(newtype UserId i64)
+(newtype OrderId i64)
+(def- chk ((x (or UserId OrderId))) -> bool (userid-p x))
+(def main () (chk (make-userid 1)))

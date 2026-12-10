@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A data type and a non-exhaustive match generated together by one macro are validated after expansion everywhere.
+(defmacro mk-type () '(progn (data A (A1 (x i64)) (A2)) (def g (v) (match v ((A1 x) x)))))
+(mk-type)
+(def main () (g (A1 5)))

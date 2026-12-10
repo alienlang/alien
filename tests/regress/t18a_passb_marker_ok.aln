@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Pass B dispatches a trait call on a pattern binder and an if-some binder.
+(trait (Show a) (shw ((v a)) -> str))
+(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+(impl (Show str) (def shw ((v str)) -> str v))
+(def describe ((v (or i64 str))) -> str (match v ((: n i64) (shw n)) ((: s str) (shw s))))
+(def opt ((v (? i64))) -> str (if-some (n v) (shw n) "none"))
+(def main () (list (describe 5) (describe "q") (opt 3) (opt nil)))

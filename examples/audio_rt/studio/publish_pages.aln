@@ -1,0 +1,158 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; examples/audio_rt/studio/publish_pages.aln -- Reproducible GitHub Pages verifier for /audio/.
+;;; Runs build_studio.aln into --out-dir (default build/audio-studio-pages) unless --check-only is set,
+;;; and verifies strict offline CSP, zero external URLs, non-symlink regular files, exact SHA-256 digests
+;;; in studio_manifest.json, and Wasm32 magic header on every deployed module.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+
+;; Abort with a clear message when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "audio_rt publish_pages: " msg))))
+
+;; Parse CLI flag value or default.
+(def- parse-flag ((args (list str)) (flag str) (defv str)) -> str
+  (cond
+    ((null args) defv)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-flag (cdr args) flag defv))))
+
+;; True when flag is present in args.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Convert raw 32-byte sha256 to 64-char lowercase hex.
+(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (byte b i))
+           (hx "0123456789abcdef"))
+      (bytes-to-hex-loop b (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4))) (byte hx (fxand v 15)))))))
+
+;; Lowercase hex SHA-256 of string s.
+(def- sha256-hex ((s str)) -> str
+  (let ((h (sha256 s))) (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+
+;; Lowercase ASCII copy of s.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (ascii-lower-loop s (fx+ i 1) n
+        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+;; Lowercase ASCII string.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Reject any forbidden external URL or smuggling substring in text asset.
+(def- reject-needles ((lo str) (needles (list str)) (label str)) -> bool
+  (if (null needles)
+    t
+    (let ((nd (car needles)))
+      (need (not (s/contains lo nd)) (cat "forbidden external pattern '" nd "' in " label))
+      (reject-needles lo (cdr needles) label))))
+
+;; Verify all required CSP directives exist in index.html.
+(def- verify-csp ((html str)) -> bool
+  (let ((lo (ascii-lower html)))
+    (need (s/contains lo "content-security-policy") "missing CSP meta tag in index.html")
+    (need (s/contains lo "default-src 'none'") "missing default-src 'none'")
+    (need (s/contains lo "script-src 'self' 'wasm-unsafe-eval'") "missing script-src 'self' 'wasm-unsafe-eval'")
+    (need (s/contains lo "style-src 'self'") "missing style-src 'self'")
+    (need (s/contains lo "connect-src 'self'") "missing connect-src 'self'")
+    (need (s/contains lo "worker-src 'self'") "missing worker-src 'self'")
+    (need (s/contains lo "base-uri 'none'") "missing base-uri 'none'")
+    (need (s/contains lo "frame-ancestors 'none'") "missing frame-ancestors 'none'")
+    t))
+
+;; Verify a single text asset contains zero external URLs or CDN references.
+(def- verify-text-offline ((out-dir str) (fname str)) -> bool (!fs-ro)
+  (let* ((raw (read-file (sh/path-join out-dir fname)))
+         (lo (ascii-lower raw)))
+    (reject-needles lo (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis" "unpkg.com" "jsdelivr") fname)
+    (if (equal fname "index.html") (verify-csp raw) t)))
+
+;; Verify Wasm binary magic header (`\0asm\x01\0\0\0`) and exact SHA-256 / byte length.
+(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool (!fs-ro)
+  (let* ((fp (sh/path-join out-dir fname))
+         (raw (read-file fp)))
+    (need (fx= (len raw) exp-bytes) (cat "byte mismatch for " fname))
+    (need (equal (sha256-hex raw) exp-sha) (cat "sha256 mismatch for " fname))
+    (need (and (fx>= (len raw) 8) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+               (fx= (byte raw 2) 115) (fx= (byte raw 3) 109) (fx= (byte raw 4) 1))
+          (cat "invalid wasm magic header in " fname))
+    t))
+
+;; Verify all static text assets listed in the manifest.
+(def- verify-assets ((out-dir str) (ks (list str)) (assets any)) -> i64 (!fs-ro)
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (ent (get assets k))
+           (exp-b (json/get-int ent "bytes" -1))
+           (exp-s (json/get-str ent "sha256" ""))
+           (raw (read-file (sh/path-join out-dir k))))
+      (need (fx= (len raw) exp-b) (cat "asset byte mismatch: " k))
+      (need (equal (sha256-hex raw) exp-s) (cat "asset sha256 mismatch: " k))
+      (verify-text-offline out-dir k)
+      (fx+ 1 (verify-assets out-dir (cdr ks) assets)))))
+
+;; Verify all Wasm modules listed in the manifest.
+(def- verify-modules ((out-dir str) (ks (list str)) (mods any)) -> i64 (!fs-ro)
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (ent (get mods k))
+           (uf (json/get-str ent "unshared" ""))
+           (ub (json/get-int ent "unshared_bytes" -1))
+           (us (json/get-str ent "unshared_sha256" ""))
+           (sf (json/get-str ent "shared" ""))
+           (sb (json/get-int ent "shared_bytes" -1))
+           (ss (json/get-str ent "shared_sha256" ""))
+           (mf (json/get-str ent "manifest" ""))
+           (mb (json/get-int ent "manifest_bytes" -1))
+           (ms (json/get-str ent "manifest_sha256" ""))
+           (mraw (read-file (sh/path-join out-dir mf))))
+      (verify-wasm-file out-dir uf ub us)
+      (verify-wasm-file out-dir sf sb ss)
+      (need (fx= (len mraw) mb) (cat "manifest byte mismatch: " mf))
+      (need (equal (sha256-hex mraw) ms) (cat "manifest sha256 mismatch: " mf))
+      (fx+ 1 (verify-modules out-dir (cdr ks) mods)))))
+
+;; Main verification entrypoint.
+(def- run-publish-check () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cli-args))
+         (out-dir (parse-flag args "--out-dir" "build/audio-studio-pages"))
+         (check-only (has-flag-p args "--check-only")))
+    (if (not check-only)
+      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                   "examples/audio_rt/studio/build_studio.aln" "--" "--out-dir" out-dir) ""))
+             (rc (at r 0)))
+        (if (not (equal (s/trim (at r 1)) "")) (print (s/trim (at r 1))) nil)
+        (need (fx= rc 0) (cat "build_studio failed:\n" (at r 2))))
+      nil)
+    (let* ((mraw (read-file (sh/path-join out-dir "studio_manifest.json")))
+           (pr (json/parse mraw))
+           (_ok (need (car pr) (cat "invalid studio_manifest.json: " (str (cdr pr)))))
+           (doc (cdr pr))
+           (mods (get doc "modules"))
+           (assets (get doc "assets"))
+           (mkeys (map-keys mods))
+           (akeys (map-keys assets))
+           (nm (verify-modules out-dir mkeys mods))
+           (na (verify-assets out-dir akeys assets)))
+      (need (fx>= nm 7) "expected at least 7 audited wasm32 DSP modules")
+      (need (fx>= na 6) "expected at least 6 static offline web assets")
+      (print (cat "[PASS] audio_rt publish_pages: verified " (str nm) " wasm32 SIMD128 modules + "
+                  (str na) " offline CSP-clean assets in " out-dir))
+      0)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (run-publish-check))

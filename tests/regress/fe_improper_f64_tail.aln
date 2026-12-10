@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: improper list with f64 tail in code position must stay improper (never wrap tail in quote).
+(def main () (cond (t 1) (t . 1.5)))

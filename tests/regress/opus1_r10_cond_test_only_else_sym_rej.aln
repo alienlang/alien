@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Catch-all test-only (cond (else)) synthesizes bool (matching literal t), not nil, rejecting -> sym with got bool.
+
+;; Generic identity ensuring xa-gtyp-check-mod runs in plain mode.
+(def (id a) ((x a)) -> a x)
+
+;; Returning let-bound (cond (else)) as sym must report got bool, not got nil.
+(def f () -> sym
+  (let ((y (cond (else))))
+    y))
+
+;; Entry point (never reached: compilation must fail).
+(def main () -> sym (id (f)))

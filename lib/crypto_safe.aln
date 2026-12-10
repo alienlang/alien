@@ -1,0 +1,644 @@
+;;; lib/crypto_safe.aln -- Misuse-resistant crypto: affine nonce-unique AEAD streams, RFC 8452 AES-256-GCM-SIV
+;;; and domain-separated opaque typed keys
+;;;
+;;; 100% pure (`--caps none --strict-types`), opt-in, zero new primitives: every cipher, hash and signature comes from
+;;; crypto, crypto_aes_ct (bitsliced AES-256), crypto_hpke (GHASH / AES-256-GCM), crypto_mldsa and
+;;; crypto_mlkem. What this module adds is structure that turns the classic crypto failures into compile errors:
+;;;
+;;; - Nonce reuse: AeadStream / AeadOpenStream are affine unique `!record` handles. aead-stream-seal! consumes the
+;;;   handle and returns the next one (counter + 1, ciphertext in its :out field), so encrypting twice with one handle
+;;;   is a compile-time `Uniqueness error`. Nonces are never caller-supplied. A sender refuses (sticky Err) before the
+;;;   per-algorithm message / volume limit, and a receiver verifies before releasing plaintext and closes on the first
+;;;   failure. Keys and nonces are separated per direction (client->server vs server->client), so reflecting a
+;;;   message back to its sender fails authentication, and a final-message flag in the nonce detects truncation.
+;;;   Limit: the type system stops accidental reuse; deliberately re-wrapping the opaque state read out of a handle into
+;;;   a fresh record literal is not prevented (Alien has no nominal unique structs), and creating two streams for the
+;;;   same (key, alg, role, context) repeats nonces, so derive one fresh key or context per session.
+;;; - Stateless nonce reuse: aes256-gcm-siv-seal / -open (RFC 8452) leak only message equality when a nonce repeats.
+;;; - Key confusion: distinct nominal key structs whose constructors check lengths (and point / modulus validity for
+;;;   public keys) and are the only way to build them. Passing an Ed25519SignKey where an Ed25519VerifyKey is
+;;;   expected, or an Aead256Key where a GcmSiv256Key is expected, is a compile-time type error. Secret key bytes are
+;;;   never exported; keys compare only in constant time (key-ct-eq) and derive subkeys only through
+;;;   domain-separated HKDF-SHA256 (derive-subkey). Secret bytes sit behind closures, so printing a key or a stream
+;;   handle never shows them.
+
+(module crypto_safe
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_aes_ct :as aes)
+  (import crypto_hpke :as hp)
+  (import crypto_mldsa :as dsa)
+  (import crypto_mlkem :as kem)
+  (export Aead256Key GcmSiv256Key Aead256SlotKey GcmSiv256SlotKey
+          Ed25519SignKey Ed25519VerifyKey MlDsa65SignKey MlDsa65VerifyKey
+          HybridKemSecretKey HybridKemPublicKey AeadTx AeadRx AeadStream AeadOpenStream
+          SafeKey key-ct-eq Subkey derive-subkey
+          aead256-key gcm-siv256-key aead256-key-from-secret
+          aead256-slot-key aead256-slot-key-derive aead256-slot-key-wipe!
+          aead256-slot-stream-new aead256-slot-open-stream-new
+          gcm-siv256-slot-key gcm-siv256-slot-key-derive gcm-siv256-slot-seal gcm-siv256-slot-open gcm-siv256-slot-key-wipe!
+          ed25519-sign-key ed25519-verify-key ed25519-verify-key-of ed25519-verify-key-bytes sign-ed25519 verify-ed25519
+          mldsa65-sign-key mldsa65-verify-key mldsa65-verify-key-of mldsa65-verify-key-bytes sign-mldsa65 verify-mldsa65
+          hybrid-kem-secret-key hybrid-kem-public-key hybrid-kem-public-key-of hybrid-kem-public-key-bytes
+          hybrid-kem-encaps hybrid-kem-decaps
+          aes256-gcm-siv-seal aes256-gcm-siv-open
+          aead-stream-new aead-open-stream-new aead-stream-seal! aead-stream-seal-final! aead-stream-open!
+          aead-stream-open-final! aead-stream-close! aead-open-stream-close!
+          aead-stream-limit! aead-open-stream-limit! aead-stream-out aead-open-stream-out
+          aead-stream-count aead-open-stream-count aead-stream-max-messages)
+
+  ;; ==========================================================================
+  ;; 1. Byte helpers
+  ;; ==========================================================================
+
+  ;; n zero bytes.
+  (def- zeros ((n i64)) -> str
+    (strbuf-to-str (zero-fill (strbuf-new n) n)))
+
+  ;; Append n zero bytes to b.
+  (def- zero-fill ((b !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) b (zero-fill (strbuf-push-byte! b 0) (fx- n 1))))
+
+  ;; XOR b[0..len b) into a starting at a[0] (len b <= len a), keeping the rest of a.
+  (def- xor-prefix ((a str) (b str)) -> str
+    (strbuf-to-str (xor-loop (strbuf-new (len a)) a b 0)))
+
+  ;; Byte loop behind xor-prefix (indices are public).
+  (def- xor-loop ((buf !strbuf) (a str) (b str) (i i64)) -> !strbuf
+    (cond
+      ((fx>= i (len a)) buf)
+      ((fx< i (len b)) (xor-loop (strbuf-push-byte! buf (fxxor (byte a i) (byte b i))) a b (fx+ i 1)))
+      (t (xor-loop (strbuf-push-byte! buf (byte a i)) a b (fx+ i 1)))))
+
+  ;; LE64(u) || LE64(v) for non-negative u, v, written through a strbuf.
+  (def- le64x2 ((u i64) (v i64)) -> str
+    (strbuf-to-str
+      (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (fxand u 4294967295))
+                                                              (fxand (fxshr u 32) 4294967295))
+                                            (fxand v 4294967295))
+                        (fxand (fxshr v 32) 4294967295))))
+
+  ;; 64-bit big-endian encoding of a non-negative v.
+  (def- be64 ((v i64)) -> str
+    (strbuf-to-str (be-loop (strbuf-new 8) v 56)))
+
+  ;; Append the bytes of v from bit sh down to bit 0, most significant first.
+  (def- be-loop ((b !strbuf) (v i64) (sh i64)) -> !strbuf
+    (if (fx< sh 0) b (be-loop (strbuf-push-byte! b (fxand (fxshr v sh) 255)) v (fx- sh 8))))
+
+  ;; HKDF-SHA256 output of length n, or "" when HKDF rejects n (never for the fixed lengths used here).
+  (def- hkdf ((salt str) (ikm str) (info str) (n i64)) -> str
+    (match (c/hkdf-sha256 salt ikm info n)
+      ((res/Ok v) v)
+      ((res/Err _) "")))
+
+  ;; Hide secret bytes behind a closure, so printing or `str` of a key or stream shows `#<fn>`, never the bytes.
+  (def- hide ((s str)) -> (fn () str)
+    (lambda () -> str s))
+
+  ;; Version label every derivation in this module is bound to.
+  (def- label () -> str "alien.crypto_safe.v1")
+
+  ;; ==========================================================================
+  ;; 2. Opaque typed keys
+  ;; ==========================================================================
+
+  ;; A 256-bit key for the nonce-managed AEAD streams (ChaCha20-Poly1305 or AES-256-GCM).
+  (struct Aead256Key (k (fn () str)))
+  ;; A 256-bit RFC 8452 AES-256-GCM-SIV key.
+  (struct GcmSiv256Key (k (fn () str)))
+  ;; A non-moving wipeable SecretSlot-backed 256-bit AEAD key (zero GC-heap secret copies).
+  (struct Aead256SlotKey (slot i64))
+  ;; A non-moving wipeable SecretSlot-backed 256-bit RFC 8452 AES-256-GCM-SIV key (zero GC-heap secret copies).
+  (struct GcmSiv256SlotKey (slot i64))
+  ;; An RFC 8032 Ed25519 signing key: its 32-byte seed and the expanded key from crypto.
+  (struct Ed25519SignKey (seed (fn () str)) (x (fn () c/Ed25519Key)))
+  ;; A strictly decoded, non-torsion Ed25519 public key.
+  (struct Ed25519VerifyKey (pub str))
+  ;; A FIPS 204 ML-DSA-65 signing key: its 32-byte seed xi and the pre-expanded key.
+  (struct MlDsa65SignKey (xi (fn () str)) (x (fn () dsa/SigningKey)))
+  ;; A length-checked, pre-expanded ML-DSA-65 public key.
+  (struct MlDsa65VerifyKey (x dsa/VerifyKey))
+  ;; An X25519MLKEM768 decapsulation key: 64-byte ML-KEM seed, 32-byte X25519 scalar and the derived public share.
+  (struct HybridKemSecretKey (seed (fn () str)) (xsk (fn () str)) (share str))
+  ;; A validated 1216-byte X25519MLKEM768 public share (ML-KEM-768 modulus check passed).
+  (struct HybridKemPublicKey (share str))
+
+  ;; Constant-time equality is the only comparison offered on keys.
+  (trait (SafeKey a) (key-ct-eq ((x a) (y a)) -> bool))
+  (impl (SafeKey Aead256Key)
+    (def key-ct-eq ((x Aead256Key) (y Aead256Key)) -> bool
+      (c/ct-eq (funcall (aead256key-k x)) (funcall (aead256key-k y)))))
+  (impl (SafeKey GcmSiv256Key)
+    (def key-ct-eq ((x GcmSiv256Key) (y GcmSiv256Key)) -> bool
+      (c/ct-eq (funcall (gcmsiv256key-k x)) (funcall (gcmsiv256key-k y)))))
+  (impl (SafeKey Ed25519SignKey)
+    (def key-ct-eq ((x Ed25519SignKey) (y Ed25519SignKey)) -> bool
+      (c/ct-eq (funcall (ed25519signkey-seed x)) (funcall (ed25519signkey-seed y)))))
+  (impl (SafeKey Ed25519VerifyKey)
+    (def key-ct-eq ((x Ed25519VerifyKey) (y Ed25519VerifyKey)) -> bool
+      (c/ct-eq (ed25519verifykey-pub x) (ed25519verifykey-pub y))))
+  (impl (SafeKey MlDsa65SignKey)
+    (def key-ct-eq ((x MlDsa65SignKey) (y MlDsa65SignKey)) -> bool
+      (c/ct-eq (funcall (mldsa65signkey-xi x)) (funcall (mldsa65signkey-xi y)))))
+  (impl (SafeKey MlDsa65VerifyKey)
+    (def key-ct-eq ((x MlDsa65VerifyKey) (y MlDsa65VerifyKey)) -> bool
+      (c/ct-eq (mldsa65-verify-key-bytes x) (mldsa65-verify-key-bytes y))))
+  (impl (SafeKey HybridKemSecretKey)
+    (def key-ct-eq ((x HybridKemSecretKey) (y HybridKemSecretKey)) -> bool
+      (c/ct-eq (cat (funcall (hybridkemsecretkey-seed x)) (funcall (hybridkemsecretkey-xsk x)))
+               (cat (funcall (hybridkemsecretkey-seed y)) (funcall (hybridkemsecretkey-xsk y))))))
+  (impl (SafeKey HybridKemPublicKey)
+    (def key-ct-eq ((x HybridKemPublicKey) (y HybridKemPublicKey)) -> bool
+      (c/ct-eq (hybridkempublickey-share x) (hybridkempublickey-share y))))
+
+  ;; HKDF-SHA256 subkey of the same type: salt = version label, info = type tag || 0x00 || domain, so equal domains
+  ;; under different key types (or different domains) never collide. An empty domain is rejected.
+  (def- subkey-bytes ((k str) (tag str) (domain str)) -> (res/Result str str)
+    (if (fx= (len domain) 0)
+      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
+      (res/Ok (hkdf (label) k (cat tag (bytes-byte 0) domain) 32))))
+
+  ;; Mandatory domain-separated subkey derivation for symmetric keys.
+  (trait (Subkey a) (derive-subkey ((k a) (domain str)) -> (res/Result a str)))
+  (impl (Subkey Aead256Key)
+    (def derive-subkey ((k Aead256Key) (domain str)) -> (res/Result Aead256Key str)
+      (match (subkey-bytes (funcall (aead256key-k k)) "aead256" domain)
+        ((res/Ok b) (res/Ok (make-aead256key (hide b))))
+        ((res/Err e) (res/Err e)))))
+  (impl (Subkey GcmSiv256Key)
+    (def derive-subkey ((k GcmSiv256Key) (domain str)) -> (res/Result GcmSiv256Key str)
+      (match (subkey-bytes (funcall (gcmsiv256key-k k)) "gcm-siv256" domain)
+        ((res/Ok b) (res/Ok (make-gcmsiv256key (hide b))))
+        ((res/Err e) (res/Err e)))))
+
+  ;; Wrap exactly 32 secret bytes as an AEAD stream key.
+  (def aead256-key ((b str)) -> (res/Result Aead256Key str)
+    (if (fx= (len b) 32) (res/Ok (make-aead256key (hide b))) (res/Err "crypto_safe: Aead256Key must be 32 bytes")))
+
+  ;; Wrap exactly 32 secret bytes as an AES-256-GCM-SIV key.
+  (def gcm-siv256-key ((b str)) -> (res/Result GcmSiv256Key str)
+    (if (fx= (len b) 32) (res/Ok (make-gcmsiv256key (hide b))) (res/Err "crypto_safe: GcmSiv256Key must be 32 bytes")))
+
+  ;; Turn a high-entropy shared secret (for example hybrid-kem-encaps output) into an Aead256Key with
+  ;; HKDF-SHA256(salt, ikm, label || 0x00 || domain); ikm must be at least 32 bytes and domain non-empty.
+  (def aead256-key-from-secret ((ikm str) (salt str) (domain str)) -> (res/Result Aead256Key str)
+    (if (or (fx< (len ikm) 32) (fx= (len domain) 0))
+      (res/Err "crypto_safe: aead256-key-from-secret needs >= 32 secret bytes and a non-empty domain")
+      (res/Ok (make-aead256key (hide (hkdf salt ikm (cat (label) " aead256-from-secret" (bytes-byte 0) domain) 32))))))
+
+  ;; ==========================================================================
+  ;; 3. Typed signatures and hybrid KEM
+  ;; ==========================================================================
+
+  ;; Ed25519 signing key from a 32-byte seed.
+  (def ed25519-sign-key ((seed str)) -> (res/Result Ed25519SignKey str)
+    (match (c/ed25519-expand-key seed)
+      ((res/Ok x) (res/Ok (make-ed25519signkey (hide seed) (lambda () -> c/Ed25519Key x))))
+      ((res/Err e) (res/Err e))))
+
+  ;; Ed25519 verification key from 32 public bytes; rejects non-canonical and small-order encodings.
+  (def ed25519-verify-key ((pub str)) -> (res/Result Ed25519VerifyKey str)
+    (if (eq (c/ed25519-point-status pub) 'valid)
+      (res/Ok (make-ed25519verifykey pub))
+      (res/Err "crypto_safe: invalid or small-order Ed25519 public key")))
+
+  ;; The verification key matching sk.
+  (def ed25519-verify-key-of ((sk Ed25519SignKey)) -> Ed25519VerifyKey
+    (make-ed25519verifykey (c/ed25519key-pub (funcall (ed25519signkey-x sk)))))
+
+  ;; The 32 public bytes of vk.
+  (def ed25519-verify-key-bytes ((vk Ed25519VerifyKey)) -> str (ed25519verifykey-pub vk))
+
+  ;; Deterministic RFC 8032 Ed25519 signature over msg.
+  (def sign-ed25519 ((sk Ed25519SignKey) (msg str)) -> str
+    (c/ed25519-sign-expanded (funcall (ed25519signkey-x sk)) msg))
+
+  ;; Strict RFC 8032 verification (canonical S, R and A, no torsion).
+  (def verify-ed25519 ((vk Ed25519VerifyKey) (msg str) (sig str)) -> bool
+    (c/ed25519-verify (ed25519verifykey-pub vk) msg sig))
+
+  ;; ML-DSA-65 signing key from a 32-byte seed xi.
+  (def mldsa65-sign-key ((xi str)) -> (res/Result MlDsa65SignKey str)
+    (match (dsa/mldsa-expand-sk 65 xi)
+      ((res/Ok x) (res/Ok (make-mldsa65signkey (hide xi) (lambda () -> dsa/SigningKey x))))
+      ((res/Err e) (res/Err e))))
+
+  ;; ML-DSA-65 verification key from its exact 1952-byte encoding.
+  (def mldsa65-verify-key ((pk str)) -> (res/Result MlDsa65VerifyKey str)
+    (match (dsa/mldsa-expand-pk 65 pk)
+      ((res/Ok x) (res/Ok (make-mldsa65verifykey x)))
+      ((res/Err e) (res/Err e))))
+
+  ;; The verification key matching sk (its public key always has the exact length, so expansion cannot fail).
+  (def mldsa65-verify-key-of ((sk MlDsa65SignKey)) -> MlDsa65VerifyKey
+    (match (mldsa65-verify-key (dsa/signingkey-pk (funcall (mldsa65signkey-x sk))))
+      ((res/Ok vk) vk)
+      ((res/Err e) (error e))))
+
+  ;; The 1952 public bytes of vk.
+  (def mldsa65-verify-key-bytes ((vk MlDsa65VerifyKey)) -> str (dsa/verifykey-pk (mldsa65verifykey-x vk)))
+
+  ;; Hedged FIPS 204 ML-DSA-65 signature; rnd must be a fresh 32-byte CSPRNG draw, ctx at most 255 bytes.
+  (def sign-mldsa65 ((sk MlDsa65SignKey) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
+    (dsa/mldsa-sign-expanded (funcall (mldsa65signkey-x sk)) msg ctx rnd))
+
+  ;; FIPS 204 ML-DSA-65 verification.
+  (def verify-mldsa65 ((vk MlDsa65VerifyKey) (msg str) (ctx str) (sig str)) -> bool
+    (dsa/mldsa-verify-expanded (mldsa65verifykey-x vk) msg ctx sig))
+
+  ;; X25519MLKEM768 decapsulation key from 96 secret bytes: 64-byte ML-KEM-768 seed || 32-byte X25519 scalar.
+  (def hybrid-kem-secret-key ((b str)) -> (res/Result HybridKemSecretKey str)
+    (if (not (fx= (len b) 96))
+      (res/Err "crypto_safe: HybridKemSecretKey needs 96 bytes (ML-KEM seed || X25519 scalar)")
+      (match (kem/x25519-mlkem768-client-share (sub b 0 64) (sub b 64 96))
+        ((res/Ok share) (res/Ok (make-hybridkemsecretkey (hide (sub b 0 64)) (hide (sub b 64 96)) share)))
+        ((res/Err e) (res/Err e)))))
+
+  ;; Validated X25519MLKEM768 public share (1216 bytes, ML-KEM-768 encapsulation key modulus check).
+  (def hybrid-kem-public-key ((share str)) -> (res/Result HybridKemPublicKey str)
+    (if (and (fx= (len share) 1216) (kem/mlkem768-check-ek (sub share 0 1184)))
+      (res/Ok (make-hybridkempublickey share))
+      (res/Err "crypto_safe: invalid X25519MLKEM768 public share")))
+
+  ;; The public share matching sk.
+  (def hybrid-kem-public-key-of ((sk HybridKemSecretKey)) -> HybridKemPublicKey
+    (make-hybridkempublickey (hybridkemsecretkey-share sk)))
+
+  ;; The 1216 public bytes of pk.
+  (def hybrid-kem-public-key-bytes ((pk HybridKemPublicKey)) -> str (hybridkempublickey-share pk))
+
+  ;; Encapsulate to pk with 64 fresh CSPRNG bytes (ML-KEM message || ephemeral X25519 scalar): Ok (ct 1120 bytes,
+  ;; ss 64 bytes); an all-zero X25519 secret fails closed.
+  (def hybrid-kem-encaps ((pk HybridKemPublicKey) (rnd str)) -> (res/Result kem/KemEnc str)
+    (if (not (fx= (len rnd) 64))
+      (res/Err "crypto_safe: hybrid-kem-encaps needs 64 random bytes")
+      (kem/x25519-mlkem768-server-encaps (hybridkempublickey-share pk) (sub rnd 0 32) (sub rnd 32 64))))
+
+  ;; Decapsulate a 1120-byte ciphertext into the 64-byte shared secret (ML-KEM implicit rejection on tamper).
+  (def hybrid-kem-decaps ((sk HybridKemSecretKey) (ct str)) -> (res/Result str str)
+    (kem/x25519-mlkem768-client-decaps (funcall (hybridkemsecretkey-seed sk)) (funcall (hybridkemsecretkey-xsk sk)) ct))
+
+  ;; ==========================================================================
+  ;; 4. RFC 8452 AES-256-GCM-SIV
+  ;; ==========================================================================
+
+  ;; RFC 8452 P_MAX = A_MAX = 2^36 bytes.
+  (def- siv-max () -> i64 68719476736)
+
+  ;; Append s zero-padded to whole 16-byte blocks with every block byte-reversed (the RFC 8452 Appendix A bridge
+  ;; between POLYVAL and GHASH): output byte i is s[16*(i/16) + 15 - i mod 16], or 0 past the end. Public indices.
+  (def- rev-into ((b !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      b
+      (let ((j (fx+ (fxand i -16) (fx- 15 (fxand i 15)))))
+        (rev-into (strbuf-push-byte! b (if (fx< j (len s)) (byte s j) 0)) s (fx+ i 1) n))))
+
+  ;; Padded length of s in whole blocks.
+  (def- padded ((s str)) -> i64 (fx* 16 (fxshr (fx+ (len s) 15) 4)))
+
+  ;; s padded and block-reversed as a fresh string.
+  (def- rev-blocks ((s str)) -> str
+    (strbuf-to-str (rev-into (strbuf-new (padded s)) s 0 (padded s))))
+
+  ;; mulX_GHASH of a 16-byte big-endian block: shift right by one with the masked x^128 reduction 0xE1 (no
+  ;; secret-dependent branch).
+  (def- mulx-ghash ((r str)) -> str
+    (strbuf-to-str (mulx-loop (strbuf-new 16) r 0 (fxand (fx- 0 (fxand (byte r 15) 1)) 225))))
+
+  ;; Byte loop behind mulx-ghash.
+  (def- mulx-loop ((b !strbuf) (r str) (i i64) (red i64)) -> !strbuf
+    (if (fx>= i 16)
+      b
+      (let ((carry (if (fx= i 0) red (fxshl (fxand (byte r (fx- i 1)) 1) 7))))
+        (mulx-loop (strbuf-push-byte! b (fxxor (fxshr (byte r i) 1) carry)) r (fx+ i 1) red))))
+
+  ;; POLYVAL_H(aad padded || pt padded || LE64(8 |aad|) || LE64(8 |pt|)) via GHASH (RFC 8452 Appendix A).
+  (def- polyval ((h str) (aad str) (pt str)) -> str
+    (rev-blocks (hp/ghash-blocks3 (mulx-ghash (rev-blocks h)) (rev-blocks aad) (rev-blocks pt)
+                  (rev-blocks (le64x2 (fx* 8 (len aad)) (fx* 8 (len pt)))))))
+
+  ;; 16-byte block s XOR x placed at offset xo, then byte 15 masked with andm and ORed with orm (public indices).
+  (def- blk-fix ((s str) (x str) (xo i64) (andm i64) (orm i64)) -> str
+    (strbuf-to-str (fix-loop (strbuf-new 16) s x xo andm orm 0)))
+
+  ;; Byte loop behind blk-fix (public indices).
+  (def- fix-loop ((b !strbuf) (s str) (x str) (xo i64) (andm i64) (orm i64) (i i64)) -> !strbuf
+    (if (fx>= i 16)
+      b
+      (let* ((k (fx- i xo))
+             (v (fxxor (byte s i) (if (and (fx>= k 0) (fx< k (len x))) (byte x k) 0)))
+             (w (if (fx= i 15) (fxor (fxand v andm) orm) v)))
+        (fix-loop (strbuf-push-byte! b w) s x xo andm orm (fx+ i 1)))))
+
+  ;; The first 8 bytes of each 16-byte block i0, i0+1, ... (count blocks) of blk, concatenated.
+  (def- halves ((b !strbuf) (blk str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+      b
+      (halves (strbuf-push-byte! b (byte blk (fx+ (fx* 16 (fxshr i 3)) (fxand i 7)))) blk (fx+ i 1) end)))
+
+  ;; Per-nonce keys (RFC 8452 4): the first 8 bytes of AES_K(LE32(i) || nonce) for i = 0..5 give the 16-byte
+  ;; message-authentication key and the expanded 32-byte message-encryption key.
+  (def- siv-keys ((key str) (nonce str)) -> (pair str i64-vec)
+    (let ((blk (aes/aes-ct-ctr32le (aes/aes-ct-key-schedule key) (blk-fix (zeros 16) nonce 4 255 0)
+                 (zeros 96))))
+      (cons (strbuf-to-str (halves (strbuf-new 16) blk 0 16))
+            (aes/aes-ct-key-schedule (strbuf-to-str (halves (strbuf-new 32) blk 16 48))))))
+
+  ;; The 16-byte tag: AES_enc(POLYVAL ^ (nonce || 0^4) with the top bit of byte 15 cleared).
+  (def- siv-tag ((ks i64-vec) (auth str) (nonce str) (aad str) (pt str)) -> str
+    (aes/aes-ct-encrypt-block ks (blk-fix (polyval auth aad pt) nonce 0 127 0)))
+
+  ;; CTR with the initial block = tag with the top bit of byte 15 set (word-wise, as aes-ct-ctr32le reads it).
+  (def- siv-ctr ((ks i64-vec) (tag str) (data str)) -> str
+    (aes/aes-ct-ctr32le ks
+      (strbuf-to-str
+        (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (bytes-u32-at tag 0))
+                                                                (bytes-u32-at tag 4))
+                                              (bytes-u32-at tag 8))
+                          (fxor (bytes-u32-at tag 12) 2147483648)))
+      data))
+
+  ;; Runtime string concatenation ceiling minus the 16-byte AEAD tag (64 MiB - 16 B).
+  (def- siv-max-pt () -> i64 67108848)
+
+  ;; RFC 8452 AES-256-GCM-SIV seal: Ok (ct || 16-byte tag) via hardware-dispatched AES-NI/VAES + PCLMULQDQ/VPCLMULQDQ
+  ;; (bit-identical portable fallback elsewhere). A repeated nonce reveals only whether two (aad, pt) pairs are equal.
+  (def aes256-gcm-siv-seal ((key GcmSiv256Key) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+      ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
+      ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
+      (t (res/Ok (bytes-aes256-gcm-siv-seal (funcall (gcmsiv256key-k key)) nonce aad pt)))))
+
+  ;; RFC 8452 AES-256-GCM-SIV open: decrypts into a private buffer, recomputes the tag and releases the plaintext
+  ;; only when the constant-time tag comparison succeeds (Err otherwise, wiping the output buffer).
+  (def aes256-gcm-siv-open ((key GcmSiv256Key) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((n (fx- (len ct-tag) 16)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+        ((fx< n 0) (res/Err "aes256-gcm-siv: ciphertext too short"))
+        ((or (fx> n (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
+        (t (let ((pt (bytes-aes256-gcm-siv-open (funcall (gcmsiv256key-k key)) nonce aad ct-tag)))
+             (if (stringp pt)
+               (res/Ok pt)
+               (res/Err "aes256-gcm-siv: authentication failed")))))))
+
+  ;; Wrap a 32-byte key into a non-moving wipeable SecretSlot-backed Aead256SlotKey.
+  (def aead256-slot-key ((b str)) -> (res/Result Aead256SlotKey str)
+    (if (fx= (len b) 32)
+      (res/Ok (make-aead256slotkey (secret-slot-from-bytes b)))
+      (res/Err "crypto_safe: Aead256SlotKey must be 32 bytes")))
+
+  ;; Derive a domain-separated child Aead256SlotKey directly SecretSlot -> SecretSlot (zero GC str secret).
+  ;; Pre-hashes domain via SHA-256 so arbitrarily long domain labels never exceed the HKDF info cap.
+  (def aead256-slot-key-derive ((k Aead256SlotKey) (domain str)) -> (res/Result Aead256SlotKey str)
+    (if (fx= (len domain) 0)
+      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
+      (res/Ok (make-aead256slotkey
+                (secret-slot-hkdf-expand 1 (aead256slotkey-slot k)
+                  (cat (label) (bytes-byte 0) "aead256-slot" (bytes-byte 0) (sha256 domain)) 32)))))
+
+  ;; Deterministically zeroize (store-rel + fence) and release an Aead256SlotKey.
+  (def aead256-slot-key-wipe! ((k Aead256SlotKey)) -> bool
+    (secret-slot-wipe! (aead256slotkey-slot k)))
+
+  ;; Wrap a 32-byte key into a non-moving wipeable SecretSlot-backed GcmSiv256SlotKey.
+  (def gcm-siv256-slot-key ((b str)) -> (res/Result GcmSiv256SlotKey str)
+    (if (fx= (len b) 32)
+      (res/Ok (make-gcmsiv256slotkey (secret-slot-from-bytes b)))
+      (res/Err "crypto_safe: GcmSiv256SlotKey must be 32 bytes")))
+
+  ;; Derive a domain-separated child GcmSiv256SlotKey directly SecretSlot -> SecretSlot (zero GC str secret).
+  ;; Pre-hashes domain via SHA-256 so arbitrarily long domain labels never exceed the HKDF info cap.
+  (def gcm-siv256-slot-key-derive ((k GcmSiv256SlotKey) (domain str)) -> (res/Result GcmSiv256SlotKey str)
+    (if (fx= (len domain) 0)
+      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
+      (res/Ok (make-gcmsiv256slotkey
+                (secret-slot-hkdf-expand 1 (gcmsiv256slotkey-slot k)
+                  (cat (label) (bytes-byte 0) "gcm-siv256-slot" (bytes-byte 0) (sha256 domain)) 32)))))
+
+  ;; Hardware-dispatched RFC 8452 AES-256-GCM-SIV seal reading the key directly from non-moving SecretSlot.
+  (def gcm-siv256-slot-seal ((key GcmSiv256SlotKey) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+      ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
+      ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
+      (t (res/Ok (secret-slot-aead-seal 4 (gcmsiv256slotkey-slot key) nonce aad pt)))))
+
+  ;; Hardware-dispatched RFC 8452 AES-256-GCM-SIV open reading the key directly from non-moving SecretSlot.
+  (def gcm-siv256-slot-open ((key GcmSiv256SlotKey) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((n (fx- (len ct-tag) 16)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+        ((fx< n 0) (res/Err "aes256-gcm-siv: ciphertext too short"))
+        ((or (fx> n (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
+        (t (let ((pt (secret-slot-aead-open 4 (gcmsiv256slotkey-slot key) nonce aad ct-tag)))
+             (if (stringp pt) (res/Ok pt) (res/Err "aes256-gcm-siv: authentication failed")))))))
+
+  ;; Deterministically zeroize (store-rel + fence) and release a GcmSiv256SlotKey.
+  (def gcm-siv256-slot-key-wipe! ((k GcmSiv256SlotKey)) -> bool
+    (secret-slot-wipe! (gcmsiv256slotkey-slot k)))
+
+  ;; ==========================================================================
+  ;; 5. Affine nonce-unique AEAD streams (SecretSlot-backed, wiped on close/final)
+  ;; ==========================================================================
+
+  ;; Opaque sender state: algorithm, non-moving SecretSlot handle (0 when closed/wiped), 12-byte IV, counter, limits, closed.
+  (struct AeadTx (alg sym) (slot i64) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64) (closed bool))
+  ;; Opaque receiver state, the same fields as AeadTx under a distinct nominal type.
+  (struct AeadRx (alg sym) (slot i64) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64) (closed bool))
+
+  ;; The sealing handle: affine unique, so every handle encrypts at most once. :out holds the last result.
+  (type AeadStream (!record (:tx AeadTx) (:out (res/Result str str))))
+  ;; The opening handle: affine unique; :out holds the last verified plaintext or the error.
+  (type AeadOpenStream (!record (:rx AeadRx) (:out (res/Result str str))))
+
+  ;; Hard per-key message limit: AES-256-GCM 2^24 messages (RFC 8446 5.5 / draft-irtf-cfrg-aead-limits margin),
+  ;; ChaCha20-Poly1305 2^48 (RFC 8439 leaves 96-bit nonces; capped well inside the 64-bit counter); 0 if unknown.
+  (def aead-stream-max-messages ((alg sym)) -> i64
+    (cond ((eq alg 'aes-256-gcm) 16777216) ((eq alg 'chacha20-poly1305) 281474976710656) (t 0)))
+
+  ;; Hard per-key plaintext volume: AES-256-GCM 2^38 bytes (about 2^34 blocks), ChaCha20-Poly1305 2^56 bytes.
+  (def- max-volume ((alg sym)) -> i64
+    (if (eq alg 'aes-256-gcm) 274877906944 72057594037927936))
+
+  ;; Direction label of a (role, sending?) pair: a client sends and a server receives on c2s, and vice versa;
+  ;; "" for an unknown role.
+  (def- dir-label ((role sym) (send bool)) -> str
+    (cond
+      ((eq role 'client) (if send "c2s" "s2c"))
+      ((eq role 'server) (if send "s2c" "c2s"))
+      (t "")))
+
+  ;; 44 bytes of direction key || IV: HKDF-SHA256(label, key, "aead-stream" || alg || dir || context).
+  (def- dir-material ((key Aead256Key) (alg sym) (dir str) (context str)) -> str
+    (let ((z (bytes-byte 0)))
+      (hkdf (label) (funcall (aead256key-k key)) (cat "aead-stream" z (str alg) z dir z context) 44)))
+
+  ;; True when alg and role are supported.
+  (def- stream-ok ((alg sym) (role sym)) -> bool
+    (and (fx> (aead-stream-max-messages alg) 0) (fx> (len (dir-label role t)) 0)))
+
+  ;; A new sealing stream for role 'client or 'server under alg 'chacha20-poly1305 or 'aes-256-gcm, bound to
+  ;; context. Direction key is stored in a non-moving SecretSlot and deterministically wiped on close/final.
+  (def aead-stream-new ((key Aead256Key) (alg sym) (role sym) (context str)) -> AeadStream
+    (let* ((ok (stream-ok alg role))
+           (m (if ok (dir-material key alg (dir-label role t) context) ""))
+           (sl (if ok (secret-slot-from-bytes (sub m 0 32)) 0)))
+      (map ':tx (make-aeadtx alg sl (if ok (sub m 32 44) "") 0 (aead-stream-max-messages alg) 0 (max-volume alg)
+                             (not ok))
+           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+
+  ;; The opening stream matching the peer's aead-stream-new for the same key, alg and context (the opposite role).
+  (def aead-open-stream-new ((key Aead256Key) (alg sym) (role sym) (context str)) -> AeadOpenStream
+    (let* ((ok (stream-ok alg role))
+           (m (if ok (dir-material key alg (dir-label role nil) context) ""))
+           (sl (if ok (secret-slot-from-bytes (sub m 0 32)) 0)))
+      (map ':rx (make-aeadrx alg sl (if ok (sub m 32 44) "") 0 (aead-stream-max-messages alg) 0 (max-volume alg)
+                             (not ok))
+           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+
+  ;; Zero-GC-residue sealing stream deriving its 32-byte direction key and 12-byte IV directly from SecretSlot.
+  (def aead256-slot-stream-new ((key Aead256SlotKey) (alg sym) (role sym) (context str)) -> AeadStream
+    (let* ((ok (stream-ok alg role))
+           (z (bytes-byte 0))
+           (dir (dir-label role t))
+           (ch (sha256 context))
+           (kinfo (cat (label) z "aead-slot-key" z (str alg) z dir z ch))
+           (ivinfo (cat (label) z "aead-slot-iv" z (str alg) z dir z ch))
+           (sl (if ok (secret-slot-hkdf-expand 1 (aead256slotkey-slot key) kinfo 32) 0))
+           (iv (if ok (secret-slot-hkdf-iv12 1 (aead256slotkey-slot key) ivinfo) "")))
+      (map ':tx (make-aeadtx alg sl iv 0 (aead-stream-max-messages alg) 0 (max-volume alg) (not ok))
+           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+
+  ;; Zero-GC-residue opening stream matching aead256-slot-stream-new.
+  (def aead256-slot-open-stream-new ((key Aead256SlotKey) (alg sym) (role sym) (context str)) -> AeadOpenStream
+    (let* ((ok (stream-ok alg role))
+           (z (bytes-byte 0))
+           (dir (dir-label role nil))
+           (ch (sha256 context))
+           (kinfo (cat (label) z "aead-slot-key" z (str alg) z dir z ch))
+           (ivinfo (cat (label) z "aead-slot-iv" z (str alg) z dir z ch))
+           (sl (if ok (secret-slot-hkdf-expand 1 (aead256slotkey-slot key) kinfo 32) 0))
+           (iv (if ok (secret-slot-hkdf-iv12 1 (aead256slotkey-slot key) ivinfo) "")))
+      (map ':rx (make-aeadrx alg sl iv 0 (aead-stream-max-messages alg) 0 (max-volume alg) (not ok))
+           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+
+  ;; Per-message nonce: IV XOR (0^3 || final-flag || BE64(counter)) (STREAM-style, so truncation is detected).
+  (def- msg-nonce ((iv str) (ctr i64) (final bool)) -> str
+    (xor-prefix iv (cat (zeros 3) (bytes-byte (if final 1 0)) (be64 ctr))))
+
+  ;; One AEAD call reading the direction key directly from its non-moving SecretSlot.
+  (def- aead-slot-call ((alg sym) (enc bool) (slot i64) (nonce str) (aad str) (data str)) -> (res/Result str str)
+    (let ((id (if (eq alg 'aes-256-gcm) 2 3)))
+      (if enc
+        (res/Ok (secret-slot-aead-seal id slot nonce aad data))
+        (let ((pt (secret-slot-aead-open id slot nonce aad data)))
+          (if (stringp pt) (res/Ok pt) (res/Err "crypto_safe: AEAD stream authentication failed"))))))
+
+  ;; Wipe the sender slot (if live) and mark the sender state closed.
+  (def- tx-close ((x AeadTx)) -> AeadTx
+    (let ((_w (if (fx> (aeadtx-slot x) 0) (secret-slot-wipe! (aeadtx-slot x)) nil)))
+      (make-aeadtx (aeadtx-alg x) 0 "" (aeadtx-ctr x) (aeadtx-limit x) (aeadtx-vol x) (aeadtx-vlimit x) t)))
+
+  ;; Wipe the receiver slot (if live) and mark the receiver state closed.
+  (def- rx-close ((x AeadRx)) -> AeadRx
+    (let ((_w (if (fx> (aeadrx-slot x) 0) (secret-slot-wipe! (aeadrx-slot x)) nil)))
+      (make-aeadrx (aeadrx-alg x) 0 "" (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) t)))
+
+  ;; Refusal reason for the next message of a stream with the given fields, or "" when it may proceed.
+  (def- refusal ((closed bool) (ctr i64) (limit i64) (vol i64) (vlimit i64) (n i64)) -> str
+    (cond
+      (closed "crypto_safe: AEAD stream is closed")
+      ((fx>= ctr limit) "crypto_safe: AEAD stream message limit reached (rekey)")
+      ((fx> n (fx- vlimit vol)) "crypto_safe: AEAD stream volume limit reached (rekey)")
+      (t "")))
+
+  ;; Seal with the sender state x: the next state and the result. Closing/final wipes the SecretSlot deterministically.
+  (def- tx-step ((x AeadTx) (aad str) (pt str) (final bool)) -> (pair AeadTx (res/Result str str))
+    (let ((why (refusal (aeadtx-closed x) (aeadtx-ctr x) (aeadtx-limit x) (aeadtx-vol x) (aeadtx-vlimit x) (len pt))))
+      (cond
+        ((fx> (len why) 0) (cons (tx-close x) (res/Err why)))
+        ((fx> (len pt) (siv-max-pt))
+         (cons (if final (tx-close x) x)
+               (res/Err "crypto_safe: plaintext exceeds 64 MiB runtime output cap")))
+        (t
+         (match (aead-slot-call (aeadtx-alg x) t (aeadtx-slot x) (msg-nonce (aeadtx-iv x) (aeadtx-ctr x) final)
+                                aad pt)
+           ((res/Ok ct)
+            (let ((next (make-aeadtx (aeadtx-alg x) (aeadtx-slot x) (aeadtx-iv x) (fx+ (aeadtx-ctr x) 1)
+                                     (aeadtx-limit x) (fx+ (aeadtx-vol x) (len pt)) (aeadtx-vlimit x) final)))
+              (cons (if final (tx-close next) next) (res/Ok ct))))
+           ((res/Err e) (cons (if final (tx-close x) x) (res/Err e))))))))
+
+  ;; Open with the receiver state x: verify-before-release; enforces volume budget before opening and wipes on close/failure.
+  (def- rx-step ((x AeadRx) (aad str) (ct str) (final bool)) -> (pair AeadRx (res/Result str str))
+    (let* ((pt-len (if (fx>= (len ct) 16) (fx- (len ct) 16) 0))
+           (why (refusal (aeadrx-closed x) (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) pt-len)))
+      (if (fx> (len why) 0)
+        (cons (rx-close x) (res/Err why))
+        (match (aead-slot-call (aeadrx-alg x) nil (aeadrx-slot x) (msg-nonce (aeadrx-iv x) (aeadrx-ctr x) final)
+                               aad ct)
+          ((res/Ok pt)
+           (let ((next (make-aeadrx (aeadrx-alg x) (aeadrx-slot x) (aeadrx-iv x) (fx+ (aeadrx-ctr x) 1)
+                                    (aeadrx-limit x) (fx+ (aeadrx-vol x) (len pt)) (aeadrx-vlimit x) final)))
+             (cons (if final (rx-close next) next) (res/Ok pt))))
+          ((res/Err _) (cons (rx-close x) (res/Err "crypto_safe: AEAD stream authentication failed")))))))
+
+  ;; Deterministically wipe and close a sealing stream early (returns closed handle).
+  (def aead-stream-close! ((s AeadStream)) -> AeadStream
+    (let ((r (cons (tx-close (get s ':tx)) (res/Ok "")))) (tx-put s r)))
+
+  ;; Deterministically wipe and close an opening stream early (returns closed handle).
+  (def aead-open-stream-close! ((s AeadOpenStream)) -> AeadOpenStream
+    (let ((r (cons (rx-close (get s ':rx)) (res/Ok "")))) (rx-put s r)))
+
+  ;; Seal state into the consumed handle s and return it.
+  (def- tx-put ((s AeadStream) (r (pair AeadTx (res/Result str str)))) -> AeadStream
+    (let (((s AeadStream) (put s ':tx (car r)))) (put s ':out (cdr r))))
+
+  ;; Open state into the consumed handle s and return it.
+  (def- rx-put ((s AeadOpenStream) (r (pair AeadRx (res/Result str str)))) -> AeadOpenStream
+    (let (((s AeadOpenStream) (put s ':rx (car r)))) (put s ':out (cdr r))))
+
+  ;; Encrypt pt under the next nonce: consumes s and returns the advanced handle with Ok (ct || tag) in :out (Err and
+  ;; a closed stream at the message / volume limit). Reusing s afterwards is a compile-time uniqueness error.
+  (def aead-stream-seal! ((s AeadStream) (aad str) (pt str)) -> AeadStream
+    (let ((r (tx-step (get s ':tx) aad pt nil))) (tx-put s r)))
+
+  ;; Like aead-stream-seal! but marks the message final in its nonce and closes the stream afterwards.
+  (def aead-stream-seal-final! ((s AeadStream) (aad str) (pt str)) -> AeadStream
+    (let ((r (tx-step (get s ':tx) aad pt t))) (tx-put s r)))
+
+  ;; Verify and decrypt the next non-final message: consumes s; :out is Ok plaintext, or Err with the stream closed.
+  (def aead-stream-open! ((s AeadOpenStream) (aad str) (ct str)) -> AeadOpenStream
+    (let ((r (rx-step (get s ':rx) aad ct nil))) (rx-put s r)))
+
+  ;; Verify and decrypt the final message (sealed by aead-stream-seal-final!); the stream is closed afterwards.
+  (def aead-stream-open-final! ((s AeadOpenStream) (aad str) (ct str)) -> AeadOpenStream
+    (let ((r (rx-step (get s ':rx) aad ct t))) (rx-put s r)))
+
+  ;; Lower (never raise) the message limit of a sealing stream, for application rekey policies.
+  (def aead-stream-limit! ((s AeadStream) (n i64)) -> AeadStream
+    (let ((x (get s ':tx)))
+      (put s ':tx (aeadtx-with-limit x (if (fx< n (aeadtx-limit x)) (if (fx< n 0) 0 n) (aeadtx-limit x))))))
+
+  ;; Lower (never raise) the message limit of an opening stream.
+  (def aead-open-stream-limit! ((s AeadOpenStream) (n i64)) -> AeadOpenStream
+    (let ((x (get s ':rx)))
+      (put s ':rx (aeadrx-with-limit x (if (fx< n (aeadrx-limit x)) (if (fx< n 0) 0 n) (aeadrx-limit x))))))
+
+  ;; Last result of a sealing stream (borrowed: the handle stays owned by the caller).
+  (def aead-stream-out ((s (&record (:tx AeadTx) (:out (res/Result str str))))) -> (res/Result str str) (get s ':out))
+
+  ;; Last result of an opening stream (borrowed).
+  (def aead-open-stream-out ((s (&record (:rx AeadRx) (:out (res/Result str str))))) -> (res/Result str str)
+    (get s ':out))
+
+  ;; Messages sealed so far (borrowed).
+  (def aead-stream-count ((s (&record (:tx AeadTx) (:out (res/Result str str))))) -> i64 (aeadtx-ctr (get s ':tx)))
+
+  ;; Messages opened so far (borrowed).
+  (def aead-open-stream-count ((s (&record (:rx AeadRx) (:out (res/Result str str))))) -> i64
+    (aeadrx-ctr (get s ':rx))))

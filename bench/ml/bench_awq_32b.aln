@@ -1,0 +1,211 @@
+;;; bench/ml/bench_awq_32b.aln -- Wave 5 Stream 11: Real 64-layer Qwen3-32B-AWQ serving & quality benchmark
+;;;
+;;; Modes:
+;;;   --mode quality --ckpt DIR --prompts FILE --targets FILE --gen-out FILE --logits-dir DIR
+;;;       Loads real Qwen3-32B-AWQ, generates full outputs on all prompts (including 2K needle),
+;;;       and captures teacher-forced logits for exact Top-1 / Top-5 / KL comparison vs PyTorch 2.17.
+;;;   --mode bench --ckpt DIR --batches 1,4,8,16,32,64 --contexts 512,2048,8192 --kv bf16,fp8 --steps 32 --warmup 6
+;;;       Benchmarks real 64-layer 32B CUDA-Graph decode throughput, TTFT, TPOT, HBM BW & VRAM.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.awq_gptq_serve :as awq)
+
+;; Unwraps (ok . v) or raises.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Returns the argument following flag, or defv.
+(def flag-or (xs flag defv)
+  (cond ((or (null xs) (null (cdr xs))) defv)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-or (cdr xs) flag defv))))
+
+;; Parses comma-separated integers into a list.
+(def parse-int-csv (strv)
+  (parse-int-go (s/split-str strv ",") nil))
+
+;; Helper for parse-int-csv.
+(def parse-int-go (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((t1 (s/trim (car xs))))
+      (if (fx= (len t1) 0)
+        (parse-int-go (cdr xs) acc)
+        (parse-int-go (cdr xs) (cons (s/parse-int-strict t1) acc))))))
+
+;; Parses comma-separated strings into a list.
+(def parse-str-csv (strv)
+  (parse-str-go (s/split-str strv ",") nil))
+
+;; Helper for parse-str-csv.
+(def parse-str-go (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((t1 (s/trim (car xs))))
+      (if (fx= (len t1) 0) (parse-str-go (cdr xs) acc) (parse-str-go (cdr xs) (cons t1 acc))))))
+
+;; Formats integer list as comma-separated string.
+(def fmt-int-csv (xs)
+  (string-join (fmt-int-go xs nil) ","))
+
+;; Helper for fmt-int-csv.
+(def fmt-int-go (xs acc)
+  (if (null xs) (reverse acc) (fmt-int-go (cdr xs) (cons (str (car xs)) acc))))
+
+;; Parses "name id0,id1,..." lines from file into list of (name . ids).
+(def read-named-seqs (path) !fs-ro
+  (read-named-go (s/split-lines (read-file path)) nil))
+
+;; Helper for read-named-seqs.
+(def read-named-go (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((l (s/trim (car lines))))
+      (if (fx= (len l) 0)
+        (read-named-go (cdr lines) acc)
+        (let* ((ps (s/split-ws l))
+               (nm (nth 0 ps))
+               (ids (parse-int-csv (nth 1 ps))))
+          (read-named-go (cdr lines) (cons (cons nm ids) acc)))))))
+
+;; Reads GPU VRAM used in GiB from daemon INFO (vram_total - vram_free).
+(def vram-used-gib (sess) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess)))
+         (tot (s/parse-int-strict (map-get-or m "vram_total" "0")))
+         (fre (s/parse-int-strict (map-get-or m "vram_free" "0"))))
+    (if (and (not (null tot)) (not (null fre)) (fx> tot 0))
+      (f64/ (f64 (fx- tot fre)) 1073741824.0)
+      0.0)))
+
+;; Generates deterministic synthetic prompt of length sl with vocab v.
+(def synth-prompt (seed sl v i acc)
+  (if (fx>= i sl)
+    (reverse acc)
+    (let ((x (fxmod (fx+ (fx* (fx+ seed i) 1103515245) 12345) v)))
+      (synth-prompt seed sl v (fx+ i 1) (cons (if (fx< x 0) (fx- 0 x) x) acc)))))
+
+;; Builds b synthetic prompts of length sl.
+(def synth-batch (b sl v i acc)
+  (if (fx>= i b)
+    (reverse acc)
+    (synth-batch b sl v (fx+ i 1) (cons (synth-prompt (fx+ 100 (fx* i 997)) sl v 0 nil) acc))))
+
+;; Runs quality mode: autoregressive generation + teacher-forced logits capture for all prompts.
+(def run-quality! (sess md prompts targets gen-out ldir max-new) (!io !fs !fs-ro !net !try)
+  (let* ((eg (must "qual eng" (awq/awq-engine-new! sess md 1 3072 (awq/awq-greedy) 'bf16 t)))
+         (gen-lines (gen-all! sess eg prompts max-new nil)))
+    (write-file gen-out (cat (string-join (reverse gen-lines) "\n") "\n"))
+    (if (not (null targets))
+      (tf-all! sess eg prompts targets ldir)
+      nil)
+    (awq/awq-engine-free! sess eg)
+    (print (cat "QUALITY_ALIEN_DONE gen_out=" gen-out))))
+
+;; Generates responses for each prompt and formats "name id0,id1,..." lines.
+(def gen-all! (sess eng prompts max-new acc) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    acc
+    (let* ((p (car prompts)) (nm (car p)) (ids (cdr p))
+           (t0 (sys-time-ns))
+           (out (must (cat "gen " nm) (awq/awq-generate! sess eng ids max-new 151645)))
+           (dt-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+      (print (cat "  [GEN] " nm " prompt_toks=" (str (length ids)) " gen_toks=" (str (length out))
+                  " wall_ms=" (str dt-ms)))
+      (gen-all! sess eng (cdr prompts) max-new (cons (cat nm " " (fmt-int-csv out)) acc)))))
+
+;; Captures teacher-forced logits for every (prompt, target) pair.
+(def tf-all! (sess eng prompts targets ldir) (!io !fs !fs-ro !net !try)
+  (if (or (null prompts) (null targets))
+    t
+    (let* ((p (car prompts)) (tg (car targets)) (nm (car p))
+           (opath (sh/path-join ldir (cat "alien_tf_" nm ".safetensors"))))
+      (must (cat "tf " nm) (awq/awq-teacher-force-logits! sess eng (cdr p) (cdr tg) opath))
+      (print (cat "  [TF]  " nm " -> " opath))
+      (tf-all! sess eng (cdr prompts) (cdr targets) ldir))))
+
+;; Runs one (kv-dtype, S, B) benchmark configuration and prints a machine-readable BENCH_ALIEN line.
+(def bench-one! (sess md kdt b sl warmup steps) (!io !fs !fs-ro !net !try)
+  (let* ((max-ctx (fx+ sl (fx+ warmup (fx+ steps 16))))
+         (er (awq/awq-engine-new! sess md b max-ctx (awq/awq-greedy) kdt t)))
+    (if (eq (car er) 'err)
+      (print (cat "BENCH_ALIEN kv=" (str kdt) " B=" (str b) " S=" (str sl) " status=oom err=" (str (cdr er))))
+      (let* ((eng (cdr er))
+             (c (awq/awqmodel-cfg md))
+             (prompts (synth-batch b sl (awq/awqconfig-vocab c) 0 nil))
+             (chunk (let ((ck (fx/ 8192 sl))) (cond ((fx< ck 1) 1) ((fx> ck b) b) (t ck))))
+             (rr (awq/awq-generate-batch! sess eng prompts warmup steps chunk))
+             (vram (vram-used-gib sess)))
+        (if (eq (car rr) 'err)
+          (print (cat "BENCH_ALIEN kv=" (str kdt) " B=" (str b) " S=" (str sl) " status=err err=" (str (cdr rr))))
+          (let* ((res (cdr rr))
+                 (pre-ns (nth 0 res)) (dec-ns (nth 1 res))
+                 (ttft-ms (f64/ (f64 pre-ns) 1000000.0))
+                 (tpot-ms (f64/ (f64 dec-ns) (f64 (fx* steps 1000000))))
+                 (tok-s (f64/ (f64 (fx* (fx* b steps) 1000000000)) (f64 dec-ns)))
+                 (ctx-mid (fx* b (fx+ sl (fx+ warmup (fx/ steps 2)))))
+                 (act-b (awq/awq-step-active-bytes md ctx-mid kdt))
+                 (bw-gbs (f64/ (f64 (fx* act-b steps)) (f64 dec-ns)))
+                 (kv-gib (f64/ (f64 (awq/awqengine-kv-bytes eng)) 1073741824.0)))
+            (print (cat "BENCH_ALIEN kv=" (str kdt) " B=" (str b) " S=" (str sl)
+                        " status=ok ttft_ms=" (str ttft-ms) " tpot_ms=" (str tpot-ms)
+                        " tok_s=" (str tok-s) " bw_gbs=" (str bw-gbs)
+                        " kv_gib=" (str kv-gib) " vram_gib=" (str vram)))))
+        (awq/awq-engine-free! sess eng)))))
+
+;; Loops over batches for fixed (kv, S).
+(def bench-batches! (sess md kdt sl bs warmup steps) (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    t
+    (progn (bench-one! sess md kdt (car bs) sl warmup steps)
+           (bench-batches! sess md kdt sl (cdr bs) warmup steps))))
+
+;; Loops over contexts for fixed kv.
+(def bench-contexts! (sess md kdt sls bs warmup steps) (!io !fs !fs-ro !net !try)
+  (if (null sls)
+    t
+    (progn (bench-batches! sess md kdt (car sls) bs warmup steps)
+           (bench-contexts! sess md kdt (cdr sls) bs warmup steps))))
+
+;; Loops over kv-dtypes.
+(def bench-kvs! (sess md kvs sls bs warmup steps) (!io !fs !fs-ro !net !try)
+  (if (null kvs)
+    t
+    (let ((kdt (if (equal (car kvs) "fp8") 'fp8 'bf16)))
+      (bench-contexts! sess md kdt sls bs warmup steps)
+      (bench-kvs! sess md (cdr kvs) sls bs warmup steps))))
+
+;; Entrypoint.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (mode (flag-or args "--mode" "bench"))
+         (ckpt (flag-or args "--ckpt" "/tmp/ckpts/qwen3_32b_awq"))
+         (rtbin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e "build/alien-ml-rt")))
+         (sess (must "start cuda" (rt/rt-start rtbin "cuda"))))
+    (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+    (let* ((md (must "load ckpt" (awq/awq-load-dir! sess ckpt)))
+           (wt-gib (f64/ (f64 (awq/awqmodel-weight-bytes md)) 1073741824.0))
+           (vram0 (vram-used-gib sess)))
+      (print (cat "BENCH_ALIEN_LOAD ckpt=" ckpt " load_ms=" (str (awq/awqmodel-load-ms md))
+                  " weights_gib=" (str wt-gib) " vram_gib=" (str vram0)))
+      (if (equal mode "quality")
+        (let* ((pfile (flag-or args "--prompts" ""))
+               (tfile (flag-or args "--targets" ""))
+               (gout (flag-or args "--gen-out" "/tmp/wave5_awq_gen.txt"))
+               (ldir (flag-or args "--logits-dir" "/tmp/wave5_awq_qual"))
+               (max-new (s/parse-int-strict (flag-or args "--max-new" "96")))
+               (prompts (read-named-seqs pfile))
+               (targets (if (fx> (len tfile) 0) (read-named-seqs tfile) nil)))
+          (run-quality! sess md prompts targets gout ldir max-new))
+        (let* ((bs (parse-int-csv (flag-or args "--batches" "1,4,8,16,32,64")))
+               (sls (parse-int-csv (flag-or args "--contexts" "512,2048,8192")))
+               (kvs (parse-str-csv (flag-or args "--kv" "bf16,fp8")))
+               (steps (s/parse-int-strict (flag-or args "--steps" "24")))
+               (warmup (s/parse-int-strict (flag-or args "--warmup" "4"))))
+          (bench-kvs! sess md kvs sls bs warmup steps)))
+      (awq/awq-model-free! sess md))
+    (rt/rt-stop sess)))

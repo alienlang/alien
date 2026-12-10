@@ -1,0 +1,238 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Multi-store SLP (two to four stored vectors per loop, single-latch and source-unrolled two-latch) and hoisted
+;; broadcasts commuted into the second operand of `f64` add and mul (after a dispatch NaN test of the invariant): every
+;; kernel runs odd, short and zero trip counts over IEEE-754 corner values (signed zeros, infinities, subnormals,
+;; DBL_MAX, quiet and signaling NaN payloads of both signs, kept to one input vector per kernel so no hashed operation
+;; meets two NaNs) and is compared bit for bit with a list-based scalar reference (no vectorizer touches lists).
+;; Covered: an in-place complex multiply, a three-store rotation with invariant coefficients, four outputs from one
+;; source, a 2x-unrolled two-store update with a commuted invariant, a store whose next element another store reads
+;; (vectorizable), a recurrence through the previous element and a load of the element just stored (both must keep
+;; scalar order), NaN invariants (the dispatch falls back to the scalar loop), out-of-bounds trip counts (the trap is
+;; caught by xa-try) and updates inside `with-arena`, where vectors allocated outside are not writable and copy.
+;; Printed checksums map this target's default NaN (computed at run time) to 1, so they match on every target.
+
+;; Bit-pattern f64 (signs, NaN payloads and subnormals exactly).
+(def- fb ((b int)) -> f64 (bits->f64 b))
+
+;; Special value k of a 12-entry table: zeros, infinities, subnormals, DBL_MAX, NaN payloads and plain numbers.
+(def- special ((k i64)) -> f64
+  (case k
+    ((0) (fb 9223372036854775808)) ((1) (fb 9218868437227405312)) ((2) (fb 18442240474082181120)) ((3) (fb 1))
+    ((4) (fb 4503599627370495)) ((5) (fb 9218868437227405311)) ((6) (fb 9221120237041090851))
+    ((7) (fb 18445618173803412702)) ((8) (fb 9218868437227407223)) ((9) (fb 18442240474082183577)) ((10) 0.0)
+    (t 1e300)))
+
+;; Finite lane value of a deterministic sequence with seed `s` (signed, occasionally tiny or huge).
+(def- plain ((i i64) (s i64)) -> f64
+  (let ((h (fxand (fx+ (fx* (fx+ i s) 1103515245) 12345) 1048575)))
+    (cond
+      ((fx= (fxmod h 17) 0) (f64/ (f64 (fx- h 524288)) 1e300))
+      ((fx= (fxmod h 13) 0) (f64* (f64 (fx- h 524288)) 1e290))
+      (t (f64/ (f64 (fx- h 524288)) 4096.0)))))
+
+;; Lane list of length n: plain values, with a special value on every third lane when `sp` (never two in a row).
+(def- lanes ((n i64) (s i64) (sp bool) (i i64) (acc list)) -> list
+  (if (fx>= i n)
+    (reverse acc)
+    (lanes n s sp (fx+ i 1) (cons (if (and sp (fx= (fxmod i 3) 1)) (special (fxmod (fx+ i s) 12)) (plain i s)) acc))))
+
+;; Unique vector holding the list xs.
+(def- uvec ((xs list)) -> !f64-vec (f64-vec-from-list xs))
+
+;; Kernel 1 (two stores, in place): (ar, ai) = (ar * br - ai * bi, ar * bi + ai * br).
+(def- k-cmul ((ar !f64-vec) (ai !f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list ar ai)
+    (let* ((xr (f64-vec-ref ar i)) (xi (f64-vec-ref ai i)) (yr (f64-vec-ref br i)) (yi (f64-vec-ref bi i)))
+      (k-cmul (f64-vec-set ar i (f64- (f64* xr yr) (f64* xi yi))) (f64-vec-set ai i (f64+ (f64* xr yi) (f64* xi yr)))
+              br bi (fx+ i 1) n))))
+
+;; Kernel 2 (three stores, invariant first operands): x, y, z = c x - s y, s x + c y, k z.
+(def- k-rot3 ((x !f64-vec) (y !f64-vec) (z !f64-vec) (c f64) (s f64) (k f64) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list x y z)
+    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)) (w (f64-vec-ref z i)))
+      (k-rot3 (f64-vec-set x i (f64- (f64* c a) (f64* s b))) (f64-vec-set y i (f64+ (f64* s a) (f64* c b)))
+              (f64-vec-set z i (f64* k w)) c s k (fx+ i 1) n))))
+
+;; Kernel 3 (four stores from one source): s[i] + p, s[i] * q, s[i + 1] - s[i], q * (s[i + 1] + s[i]).
+(def- k-four ((o1 !f64-vec) (o2 !f64-vec) (o3 !f64-vec) (o4 !f64-vec) (s f64-vec) (p f64) (q f64) (i i64) (n i64))
+    -> list
+  (if (fx>= i n)
+    (list o1 o2 o3 o4)
+    (let* ((a (f64-vec-ref s i)) (b (f64-vec-ref s (fx+ i 1))))
+      (k-four (f64-vec-set o1 i (f64+ a p)) (f64-vec-set o2 i (f64* a q)) (f64-vec-set o3 i (f64- b a))
+              (f64-vec-set o4 i (f64* q (f64+ b a))) s p q (fx+ i 1) n))))
+
+;; Kernel 4 (source-unrolled two-latch loop, two stores per lane): a[i] = a[i] + c * s[i], b[i] = s[i] - a[i].
+(def- k-unr ((a !f64-vec) (b !f64-vec) (s f64-vec) (c f64) (i i64) (n i64)) -> list
+  (cond
+    ((fx<= (fx+ i 2) n)
+     (let* ((i1 (fx+ i 1)) (x0 (f64-vec-ref s i)) (x1 (f64-vec-ref s i1)) (y0 (f64-vec-ref a i)) (y1 (f64-vec-ref a i1))
+            ((a2 !f64-vec) (f64-vec-set (f64-vec-set a i (f64+ y0 (f64* c x0))) i1 (f64+ y1 (f64* c x1)))))
+       (k-unr a2 (f64-vec-set (f64-vec-set b i (f64- x0 y0)) i1 (f64- x1 y1)) s c (fx+ i 2) n)))
+    ((fx< i n)
+     (let ((x0 (f64-vec-ref s i)) (y0 (f64-vec-ref a i)))
+       (k-unr (f64-vec-set a i (f64+ y0 (f64* c x0))) (f64-vec-set b i (f64- x0 y0)) s c (fx+ i 1) n)))
+    (t (list a b))))
+
+;; Kernel 5 (the next element of a stored vector, read before any lane writes it): a[i] += a[i + 1], b[i] = 2 a[i + 1].
+(def- k-nbr ((a !f64-vec) (b !f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list a b)
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref a (fx+ i 1))))
+      (k-nbr (f64-vec-set a i (f64+ x y)) (f64-vec-set b i (f64* y 2.0)) (fx+ i 1) n))))
+
+;; Kernel 6 (recurrence through the element the previous iteration stored): a[i] += a[i - 1], b[i] = a[i] * a[i - 1].
+(def- k-prev ((a !f64-vec) (b !f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list a b)
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref a (fx- i 1))))
+      (k-prev (f64-vec-set a i (f64+ x y)) (f64-vec-set b i (f64* x y)) (fx+ i 1) n))))
+
+;; Kernel 7 (a load of the element just stored): a[i] = 3 a[i], then b[i] = a[i] + 1 with the new a[i].
+(def- k-raw ((a !f64-vec) (b !f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list a b)
+    (let* (((a2 !f64-vec) (f64-vec-set a i (f64* (f64-vec-ref a i) 3.0))) (v (f64-vec-ref a2 i)))
+      (k-raw a2 (f64-vec-set b i (f64+ v 1.0)) (fx+ i 1) n))))
+
+;; Kernel 8 (one store, invariant first operands of mul and add): d[i] = k * (s[i + 1] - s[i]) + (k + s[i]).
+(def- k-bc ((d !f64-vec) (s f64-vec) (k f64) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    d
+    (let* ((a (f64-vec-ref s i)) (b (f64-vec-ref s (fx+ i 1))))
+      (k-bc (f64-vec-set d i (f64+ (f64* k (f64- b a)) (f64+ k a))) s k (fx+ i 1) n))))
+
+;; Reference lists of the kernels over lane lists (same operation order, no vector code).
+(def- r-cmul ((ar list) (ai list) (br list) (bi list) (re list) (im list)) -> list
+  (if (null ar)
+    (list (reverse re) (reverse im))
+    (let ((xr (car ar)) (xi (car ai)) (yr (car br)) (yi (car bi)))
+      (r-cmul (cdr ar) (cdr ai) (cdr br) (cdr bi) (cons (f64- (f64* xr yr) (f64* xi yi)) re)
+        (cons (f64+ (f64* xr yi) (f64* xi yr)) im)))))
+
+;; Reference of k-rot3.
+(def- r-rot3 ((xs list) (ys list) (zs list) (c f64) (s f64) (k f64) (ox list) (oy list) (oz list)) -> list
+  (if (null xs)
+    (list (reverse ox) (reverse oy) (reverse oz))
+    (let ((a (car xs)) (b (car ys)) (w (car zs)))
+      (r-rot3 (cdr xs) (cdr ys) (cdr zs) c s k (cons (f64- (f64* c a) (f64* s b)) ox) (cons (f64+ (f64* s a) (f64* c b)) oy)
+        (cons (f64* k w) oz)))))
+
+;; Reference of k-four over s (length n + 1).
+(def- r-four ((s list) (p f64) (q f64) (o1 list) (o2 list) (o3 list) (o4 list)) -> list
+  (if (or (null s) (null (cdr s)))
+    (list (reverse o1) (reverse o2) (reverse o3) (reverse o4))
+    (let ((a (car s)) (b (car (cdr s))))
+      (r-four (cdr s) p q (cons (f64+ a p) o1) (cons (f64* a q) o2) (cons (f64- b a) o3) (cons (f64* q (f64+ b a)) o4)))))
+
+;; Reference of k-unr (lane by lane).
+(def- r-unr ((as list) (ss list) (c f64) (oa list) (ob list)) -> list
+  (if (null as)
+    (list (reverse oa) (reverse ob))
+    (let ((y (car as)) (x (car ss)))
+      (r-unr (cdr as) (cdr ss) c (cons (f64+ y (f64* c x)) oa) (cons (f64- x y) ob)))))
+
+;; Reference of k-nbr over a (length n + 1): the result keeps the untouched last lane.
+(def- r-nbr ((as list) (oa list) (ob list)) -> list
+  (if (null (cdr as))
+    (list (reverse (cons (car as) oa)) (reverse ob))
+    (let ((x (car as)) (y (car (cdr as))))
+      (r-nbr (cdr as) (cons (f64+ x y) oa) (cons (f64* y 2.0) ob)))))
+
+;; Reference of k-prev from lane 1 (`prev` is the updated previous lane).
+(def- r-prev ((as list) (prev f64) (oa list) (ob list)) -> list
+  (if (null as)
+    (list (reverse oa) (reverse ob))
+    (let* ((x (car as)) (na (f64+ x prev)))
+      (r-prev (cdr as) na (cons na oa) (cons (f64* x prev) ob)))))
+
+;; Reference of k-raw.
+(def- r-raw ((as list) (oa list) (ob list)) -> list
+  (if (null as)
+    (list (reverse oa) (reverse ob))
+    (let ((v (f64* (car as) 3.0)))
+      (r-raw (cdr as) (cons v oa) (cons (f64+ v 1.0) ob)))))
+
+;; Reference of k-bc over s (length n + 1).
+(def- r-bc ((s list) (k f64) (acc list)) -> list
+  (if (or (null s) (null (cdr s)))
+    (reverse acc)
+    (let ((a (car s)) (b (car (cdr s))))
+      (r-bc (cdr s) k (cons (f64+ (f64* k (f64- b a)) (f64+ k a)) acc)))))
+
+;; Lanes of v (from lane i) whose bits differ from the list rs, plus any length difference.
+(def- mism ((v f64-vec) (rs list) (i i64) (acc i64)) -> i64
+  (cond
+    ((null rs) (fx+ acc (fx- (len v) i)))
+    ((fx>= i (len v)) (fx+ acc (len rs)))
+    (t (mism v (cdr rs) (fx+ i 1) (if (equal (f64->bits (f64-vec-ref v i)) (f64->bits (car rs))) acc (fx+ acc 1))))))
+
+;; Mismatches of every vector of vs against the matching reference list of rs.
+(def- mism-all ((vs list) (rs list) (acc i64)) -> i64
+  (if (or (null vs) (null rs)) acc (mism-all (cdr vs) (cdr rs) (fx+ acc (mism (car vs) (car rs) 0 0)))))
+
+;; Checksum of the lane bits of v, this target's default NaN `dn` counted as 1.
+(def- hsum ((v f64-vec) (i i64) (dn int) (acc int)) -> int
+  (if (fx>= i (len v))
+    acc
+    (let ((b (f64->bits (f64-vec-ref v i))))
+      (hsum v (fx+ i 1) dn (mod (+ (* acc 1000003) (if (equal b dn) 1 b)) 2305843009213693951)))))
+
+;; Checksums of every vector of vs.
+(def- hsums ((vs list) (dn int) (acc list)) -> list
+  (if (null vs) (reverse acc) (hsums (cdr vs) dn (cons (hsum (car vs) 0 dn 0) acc))))
+
+;; First n lanes of xs.
+(def- take ((xs list) (n i64) (acc list)) -> list
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Complex multiply, rotation and four-output kernels at trip count n: (mismatches hashes...).
+(def- t-maps ((n i64) (dn int)) -> list
+  (let* ((sa (lanes n 3 t 0 nil)) (pb (lanes n 5 nil 0 nil)) (pc (lanes n 7 nil 0 nil)) (pd (lanes n 11 nil 0 nil))
+         (s1 (lanes (fx+ n 1) 13 t 0 nil))
+         (c1 (k-cmul (uvec sa) (uvec pb) (f64-vec-from-list pc) (f64-vec-from-list pd) 0 n))
+         (c2 (k-rot3 (uvec sa) (uvec pb) (uvec pc) 0.75 -1.25 3.5 0 n))
+         (c3 (k-rot3 (uvec sa) (uvec pb) (uvec pc) 0.75 (fb 9221120237041090851) 3.5 0 n))
+         (c4 (k-four (uvec (take sa n nil)) (uvec pb) (uvec pc) (uvec pd) (f64-vec-from-list s1) 2.5 -0.5 0 n))
+         (bad (fx+ (fx+ (mism-all c1 (r-cmul sa pb pc pd nil nil) 0)
+                        (mism-all c2 (r-rot3 sa pb pc 0.75 -1.25 3.5 nil nil nil) 0))
+                   (fx+ (mism-all c3 (r-rot3 sa pb pc 0.75 (fb 9221120237041090851) 3.5 nil nil nil) 0)
+                        (mism-all c4 (r-four s1 2.5 -0.5 nil nil nil nil) 0)))))
+    (cons bad (append (hsums c1 dn nil) (append (hsums c2 dn nil) (hsums c4 dn nil))))))
+
+;; Unrolled, neighbor, recurrence, read-after-write and broadcast kernels at trip count n.
+(def- t-deps ((n i64) (dn int)) -> list
+  (let* ((sa (lanes n 17 t 0 nil)) (pb (lanes n 19 nil 0 nil)) (s1 (lanes (fx+ n 1) 23 t 0 nil))
+         (p1 (lanes (fx+ n 1) 29 nil 0 nil))
+         (u1 (k-unr (uvec pb) (uvec sa) (f64-vec-from-list sa) -2.0 0 n))
+         (n1 (k-nbr (uvec s1) (uvec pb) 0 n))
+         (q1 (k-prev (uvec p1) (uvec (cons 0.0 pb)) 1 (fx+ n 1)))
+         (w1 (k-raw (uvec pb) (uvec sa) 0 n))
+         (b1 (k-bc (uvec pb) (f64-vec-from-list s1) 1.5 0 n))
+         (b2 (k-bc (uvec pb) (f64-vec-from-list s1) (fb 18445618173803412702) 0 n))
+         (rq (r-prev (cdr p1) (car p1) nil nil))
+         (bad (fx+ (fx+ (mism-all u1 (r-unr pb sa -2.0 nil nil) 0) (mism-all n1 (r-nbr s1 nil nil) 0))
+                   (fx+ (fx+ (mism (car q1) (cons (car p1) (car rq)) 0 0) (mism (cadr q1) (cons 0.0 (cadr rq)) 0 0))
+                        (fx+ (mism-all w1 (r-raw pb nil nil) 0)
+                             (fx+ (mism b1 (r-bc s1 1.5 nil) 0 0) (mism b2 (r-bc s1 (fb 18445618173803412702) nil) 0 0)))))))
+    (cons bad (append (hsums u1 dn nil) (append (hsums n1 dn nil) (append (hsums q1 dn nil) (list (hsum b1 0 dn 0))))))))
+
+;; Trap and arena cases: out-of-bounds trip counts and updates of vectors allocated outside a `with-arena` scope.
+(def- t-edge ((dn int)) !try
+  (let* ((sa (lanes 9 31 t 0 nil)) (pb (lanes 9 37 nil 0 nil))
+         (o1 (xa-try (lambda () (len (car (k-cmul (uvec sa) (uvec pb) (f64-vec-from-list pb) (f64-vec-from-list pb) 0 12))))))
+         (o2 (xa-try (lambda () (len (car (k-four (uvec pb) (uvec pb) (uvec pb) (uvec (take pb 5 nil))
+                                                  (f64-vec-from-list sa) 1.0 2.0 0 8))))))
+         ((x !f64-vec) (uvec sa))
+         ((y !f64-vec) (uvec pb))
+         (h (with-arena (hsums (k-cmul x y (f64-vec-from-list pb) (f64-vec-from-list sa) 0 9) dn nil))))
+    (list (str (vec-ref o1 0)) (str (vec-ref o2 0)) h)))
+
+;; Entry point: (default-NaN-free results per trip count, edge cases); the default NaN comes from inf - inf at run time.
+(def main () !try
+  (let* ((iv (f64-vec-from-list (list (special 1))))
+         (dn (f64->bits (f64- (f64-vec-ref iv 0) (f64-vec-ref iv 0)))))
+    (list (t-maps 0 dn) (t-maps 1 dn) (t-maps 3 dn) (t-maps 37 dn) (t-deps 0 dn) (t-deps 5 dn) (t-deps 41 dn)
+          (t-edge dn))))

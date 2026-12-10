@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; f64-vec-axpy always returns a unique vector: a shared y is never written (the non-FBIP routine allocates a fresh
+;; result, an empty one included), so the result binds to a `!f64-vec` and is then updated in place, while the shared
+;; y (a symbol or a compound expression) keeps its lanes.
+
+;; The lanes of v as a list.
+(def- lanes ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (lanes v (fx- i 1) (cons (f64-vec-ref v i) acc))))
+
+;; All lanes of v.
+(def- all ((v f64-vec)) -> (list f64) (lanes v (fx- (f64-vec-len v) 1) nil))
+
+;; A shared symbol target: the unique result is bumped in place, y is unchanged.
+(def- from-shared ((x f64-vec) (y f64-vec)) -> (list (list f64))
+  (let (((v !f64-vec) (f64-vec-axpy 2.0 x y)))
+    (list (all (put (put v 0 -1.0) 2 9.5)) (all y))))
+
+;; A compound shared target: the result of a function call that keeps a reference to its argument.
+(def- from-call ((x f64-vec) (y f64-vec)) -> (list (list f64))
+  (let (((v !f64-vec) (f64-vec-axpy 0.5 x (car (list y)))))
+    (list (all (put v 1 4.0)) (all y))))
+
+;; Returned through a `!f64-vec` result type, then extended by an in-place axpy on the unique result.
+(def- chained ((x f64-vec) (y f64-vec)) -> !f64-vec
+  (f64-vec-axpy 1.0 x (f64-vec-axpy 1.0 x y)))
+
+(def main ()
+  (let* ((x (f64-vec-from-list '(1.0 2.0 3.0)))
+         (y (f64-vec-from-list '(10.0 20.0 30.0)))
+         (e (f64-vec-from-list nil)))
+    (list (from-shared x y) (from-call x y) (all (chained x y)) (all y)
+          (f64-vec-len (let (((w !f64-vec) (f64-vec-axpy 3.0 e e))) w)))))

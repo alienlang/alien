@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module traits: two modules may each declare a trait named Ord and implement it for the same type;
+;; the canonical identities m/Ord and n/Ord keep the two impls coherent and distinctly dispatched.
+(module m
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(module n
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y))))
+(import m :as mm)
+(import n :as nn)
+(def main () -> (list i64) (list (mm/cmp 7 2) (nn/cmp 7 2)))

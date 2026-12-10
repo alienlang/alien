@@ -1,0 +1,1419 @@
+;;; lib/ml/triton.aln -- Pure Certifying Triton-Like Tile-Level GPU DSL & Auto-Optimizing Compiler.
+;;;
+;;; 100% pure (--caps none). Provides:
+;;;   - Seven specialized kernel families and a generic 1D elementwise subset of Tile IR.
+;;;   - (deftile name (params...) body...) or (deftile name ((params...) :meta (NAMES...)) body...).
+;;;     Call (name nil) for the TileSpec or (name cfg) for a verified kernel and pass report.
+;;;   - TileOptConfig and TileOptReport structs. Lowering applies the passes supported by the family:
+;;;       Pass 1: Coalesced lane mapping & masked load/store lowering
+;;;       Pass 2: Automatic shared-memory bank-conflict elimination (swizzle / +1-padding)
+;;;       Pass 3: Automatic cp.async 2-stage double-buffered loads (gpu_verify forbids shared
+;;;               memory access while a cp.async is pending, so copies do not overlap compute)
+;;;       Pass 4: Automatic Tensor Core mma.sync.aligned.m16n8k16 & warp shfl.sync lowering
+;;;       Pass 5: Automatic register epilogue fusion (bias, GELU, SiLU, ReLU, residual, etc.)
+;;;   - 7 built-in high-level tile kernels written in ~15-30 lines of tile DSL
+;;;   - Strict recognizers: a specialized family lowers only a body matching its canonical template
+;;;     (matmul epilogue chains are checked by data flow); any other body fails closed with an error
+;;;   - Built-in pure translation validation (verify-tile-opt-equiv) over every mutable f32 output
+;;;
+;;; Every public struct, export and the deftile macro live here. Macro-free internals are imported
+;;; unqualified from triton_pat.aln (AST scanners, strict recognizers) and triton_emit.aln (GPU-FE
+;;; kernel AST builders), so plain, :as and :only imports of ml.triton are unchanged.
+
+(module ml.triton
+  (import ml.num :as num)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml.simt_sim :as sim)
+  (import ml.ptx_emit :as pe)
+  (import ml.ptx_interp :as pi)
+  (import ml.triton_pat)
+  (import ml.triton_emit)
+  (export TileOptConfig make-tileoptconfig tileoptconfig-p
+          tileoptconfig-block-m tileoptconfig-block-n tileoptconfig-block-k
+          tileoptconfig-num-warps tileoptconfig-num-stages tileoptconfig-swizzle-pad
+          tileoptconfig-use-mma tileoptconfig-fuse-epilogue tileoptconfig-vectorize
+          tileoptconfig-with-block-m tileoptconfig-with-block-n tileoptconfig-with-block-k
+          tileoptconfig-with-num-warps tileoptconfig-with-num-stages tileoptconfig-with-swizzle-pad
+          tileoptconfig-with-use-mma tileoptconfig-with-fuse-epilogue tileoptconfig-with-vectorize
+          default-tile-config make-unopt-config tile-config-threads
+          TileOptReport make-tileoptreport tileoptreport-p
+          tileoptreport-kernel-name
+          tileoptreport-pass1-coalesced-loads tileoptreport-pass1-masked-ops
+          tileoptreport-pass2-smem-tiles
+          tileoptreport-pass2-bank-conflicts-before tileoptreport-pass2-bank-conflicts-after
+          tileoptreport-pass2-swizzle-pad
+          tileoptreport-pass3-num-stages tileoptreport-pass3-cp-async-enabled
+          tileoptreport-pass3-double-buffered-bytes
+          tileoptreport-pass4-mma-enabled tileoptreport-pass4-shfl-reductions
+          tileoptreport-pass5-epilogue-fused tileoptreport-pass5-fused-ops
+          tileoptreport-pass5-saved-hbm-roundtrips
+          tileoptreport-passes-applied
+          TileSpec make-tilespec tilespec-p
+          tilespec-name tilespec-params tilespec-meta-names tilespec-kind tilespec-body
+          TileEquivResult make-tileequivresult tileequivresult-p
+          tileequivresult-k-ref tileequivresult-k-opt
+          tileequivresult-report-ref tileequivresult-report-opt
+          tileequivresult-ptx-opt
+          tileequivresult-max-diff-ref-opt tileequivresult-max-diff-sim-ptx
+          tileequivresult-bit-exact-ref-opt tileequivresult-bit-exact-sim-ptx
+          smem-bank-conflict-degree smem-optimal-pad
+          make-tile-spec-from-ast compile-tile-kernel
+          deftile
+          tile-fused-matmul-epilogue tile-fused-rmsnorm-silu
+          tile-softmax-online tile-flash-attn-fwd
+          tile-q8-gemv tile-q4-gemv tile-paged-attn-decode
+          tile-matmul-grid tile-row-grid tile-flash-grid tile-1d-grid tile-paged-decode-grid
+          verify-tile-opt-equiv)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration, report, IR spec, and translation-validation structs
+  ;; ---------------------------------------------------------------------------
+
+  (struct TileOptConfig
+    (block-m i64)
+    (block-n i64)
+    (block-k i64)
+    (num-warps i64)
+    (num-stages i64)
+    (swizzle-pad i64)
+    (use-mma bool)
+    (fuse-epilogue bool)
+    (vectorize i64))
+
+  (struct TileOptReport
+    (kernel-name str)
+    (pass1-coalesced-loads i64)
+    (pass1-masked-ops i64)
+    (pass2-smem-tiles i64)
+    (pass2-bank-conflicts-before i64)
+    (pass2-bank-conflicts-after i64)
+    (pass2-swizzle-pad i64)
+    (pass3-num-stages i64)
+    (pass3-cp-async-enabled bool)
+    (pass3-double-buffered-bytes i64)
+    (pass4-mma-enabled bool)
+    (pass4-shfl-reductions i64)
+    (pass5-epilogue-fused bool)
+    (pass5-fused-ops (list sym))
+    (pass5-saved-hbm-roundtrips i64)
+    (passes-applied (list str)))
+
+  (struct TileSpec
+    (name str)
+    (params (list any))
+    (meta-names (list sym))
+    (kind sym)
+    (body (list any)))
+
+  (struct TileEquivResult
+    (k-ref ir/GirKernel)
+    (k-opt ir/GirKernel)
+    (report-ref TileOptReport)
+    (report-opt TileOptReport)
+    (ptx-opt str)
+    (max-diff-ref-opt f64)
+    (max-diff-sim-ptx f64)
+    (bit-exact-ref-opt bool)
+    (bit-exact-sim-ptx bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure utility helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps value v in an ok result pair.
+  (def- ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Wraps error message msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns t iff r is an ok result pair.
+  (def- ok-p ((r any)) -> bool
+    (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Finds the conflict degree of a stride in bank words from its lowest set bit.
+  (def- bank-degree ((words i64)) -> i64
+    (let ((r (fxand words 31)))
+      (if (fx= r 0) 32 (fxand r (fx- 0 r)))))
+
+  ;; Computes ceiling division ceil(a / b) for positive a and b, returning 1 when a <= 0 or b <= 0
+  ;; so grid helpers never divide by zero or return non-positive grid dimensions for invalid configs.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx<= a 0) (fx<= b 0)) 1)
+      (t (fx+ 1 (fx/ (fx- a 1) b)))))
+
+  ;; Returns the maximum of two integers.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Returns the minimum of two integers.
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
+  ;; Returns the absolute difference |a - b| for two f64 numbers.
+  (def- abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Returns the default balanced TileOptConfig.
+  (def default-tile-config () -> TileOptConfig
+    (make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+
+  ;; Derives the unoptimized reference TileOptConfig (num-stages=1, swizzle-pad=0, use-mma=nil, fuse-epilogue=nil).
+  (def make-unopt-config ((cfg TileOptConfig)) -> TileOptConfig
+    (make-tileoptconfig
+      (tileoptconfig-block-m cfg)
+      (tileoptconfig-block-n cfg)
+      (tileoptconfig-block-k cfg)
+      (tileoptconfig-num-warps cfg)
+      1
+      0
+      nil
+      nil
+      1))
+
+  ;; Returns total threads per block for cfg (num-warps * 32).
+  (def tile-config-threads ((cfg TileOptConfig)) -> i64
+    (fx* (max-i64 1 (tileoptconfig-num-warps cfg)) 32))
+
+  ;; Computes 3D grid dimensions for a 2D tiled matmul kernel.
+  (def tile-matmul-grid ((m i64) (n i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div m (tileoptconfig-block-m cfg))
+          (ceil-div n (tileoptconfig-block-n cfg))
+          1))
+
+  ;; Computes 3D grid dimensions for a row-wise tile kernel (RMSNorm, Softmax).
+  (def tile-row-grid ((rows i64)) -> (list i64)
+    (list (max-i64 1 rows) 1 1))
+
+  ;; Computes 3D grid dimensions for a block-tiled FlashAttention-2 forward kernel.
+  (def tile-flash-grid ((bh i64) (seq-len i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div seq-len (tileoptconfig-block-m cfg))
+          (max-i64 1 bh)
+          1))
+
+  ;; Computes 3D grid dimensions for a 1D elementwise tile kernel.
+  (def tile-1d-grid ((n i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div n (tileoptconfig-block-n cfg)) 1 1))
+
+  ;; Computes 3D grid dimensions for single-token paged attention decode (n-heads x batch).
+  (def tile-paged-decode-grid ((batch i64) (n-heads i64)) -> (list i64)
+    (list (max-i64 1 n-heads) (max-i64 1 batch) 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 2 analytical shared-memory bank-conflict model (32-bank SMEM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the static 32-bank conflict degree gcd(stride * words_per_elem, 32).
+  (def smem-bank-conflict-degree ((stride i64) (elem-ty sym)) -> i64
+    (let* ((bytes (max-i64 4 (ir/ty-bytes elem-ty)))
+           (words (max-i64 1 (fx/ bytes 4)))
+           (word-stride (fx* (fxand (max-i64 1 stride) 31) words)))
+      (bank-degree word-stride)))
+
+  ;; Charges one f32 shared array at the .align 8 size used by PTX.
+  (def- aligned-f32-smem-bytes ((elems i64)) -> i64
+    (fx* (fx+ elems (fxand elems 1)) 4))
+
+  ;; Chooses the smallest requested-or-larger pad with an odd stride, when padding is needed.
+  (def smem-optimal-pad ((stride i64) (elem-ty sym) (requested-pad i64)) -> i64
+    (let ((words (max-i64 1 (fx/ (ir/ty-bytes elem-ty) 4))))
+      (cond
+        ((fx<= requested-pad 0) 0)
+        ((fx= (smem-bank-conflict-degree stride elem-ty) (bank-degree words)) 0)
+        (t (fx+ requested-pad (fx- 1 (fxand requested-pad 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tile spec construction & recognizer adapters (scanners live in ml.triton_pat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs a normalized TileSpec from name, params, meta-names, and body AST.
+  (def make-tile-spec-from-ast ((name any) (params any) (meta-names any) (body any)) -> TileSpec
+    (let* ((nm (if (stringp name) name (str name)))
+           (nparams (tl-normalize-ast params))
+           (nmeta (tl-normalize-ast meta-names))
+           (nbody (tl-normalize-ast body))
+           (kind (classify-tile-body nbody)))
+      (make-tilespec nm nparams nmeta kind nbody)))
+
+  ;; Formats a recognizer rejection so unsupported tile programs fail closed with an explanation.
+  (def- unsupported-tile ((spec TileSpec) (detail str)) -> (pair sym any)
+    (err (cat "triton: " (tilespec-name spec) " (" (str (tilespec-kind spec))
+              ") is not a supported tile program: " detail)))
+
+  ;; Runs the strict matmul-epilogue recognizer on spec; ok carries (out bias res epi-ops).
+  (def- spec-recognize-matmul ((spec TileSpec)) -> (pair sym any)
+    (recognize-matmul (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                      (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict RMSNorm recognizer on spec; ok carries (has-gate silu-p).
+  (def- spec-recognize-rmsnorm ((spec TileSpec)) -> (pair sym any)
+    (recognize-rmsnorm (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                       (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict online-softmax recognizer on spec.
+  (def- spec-recognize-softmax ((spec TileSpec)) -> (pair sym any)
+    (recognize-softmax (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                       (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict FlashAttention recognizer on spec; ok carries the causal flag.
+  (def- spec-recognize-flash ((spec TileSpec)) -> (pair sym any)
+    (recognize-flash (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                     (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict word-packed Q8 GEMV recognizer on spec.
+  (def- spec-recognize-q8 ((spec TileSpec)) -> (pair sym any)
+    (recognize-q8 (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                  (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict word-packed Q4 GEMV recognizer on spec.
+  (def- spec-recognize-q4 ((spec TileSpec)) -> (pair sym any)
+    (recognize-q4 (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                  (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; Runs the strict PagedAttention decode recognizer on spec.
+  (def- spec-recognize-paged ((spec TileSpec)) -> (pair sym any)
+    (recognize-paged (tilespec-name spec) (tilespec-kind spec) (tilespec-params spec)
+                     (tilespec-meta-names spec) (tilespec-body spec)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 1: Tiled 2D GEMM + Fused Epilogue (FMA or Tensor Core MMA, 1/2-stage)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns nil when the matmul tuning knobs are lowerable, else the (err . msg) rejection.
+  ;; Checks run in a fixed order so the first invalid knob always produces the same message.
+  (def- matmul-cfg-error ((bm i64) (bn i64) (bk i64) (raw-warps i64) (raw-stages i64)
+                          (req-pad i64) (use-mma bool)) -> any
+    (cond
+      ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
+       (err "tile-matmul requires positive block-m, block-n, block-k"))
+      ((or (fx> bm 12288) (fx> bn 12288) (fx> bk 12288) (fx> req-pad 12288))
+       (err "tile-matmul dimensions or padding exceed the shared-memory element limit"))
+      ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+       (err "tile-matmul requires num-warps in [1, 32]"))
+      ((fx<= raw-stages 0)
+       (err "tile-matmul requires positive num-stages"))
+      ((fx< req-pad 0)
+       (err "tile-matmul requires non-negative swizzle-pad"))
+      ((and use-mma (or (not (fx= (fxmod bm 16) 0))
+                        (not (fx= (fxmod bn 8) 0))
+                        (not (fx= (fxmod bk 16) 0))))
+       (err "tile-matmul with use-mma=t requires block-m % 16 == 0, block-n % 8 == 0, block-k % 16 == 0"))
+      (t nil)))
+
+  ;; Returns the per-thread FMA cell indices (FMA path) for a bm x bn output tile.
+  (def- matmul-cell-list ((bm i64) (bn i64) (num-warps i64)) -> (list i64)
+    (range-i64 0 (ceil-div (fx* bm bn) (fx* num-warps 32))))
+
+  ;; Returns the per-warp m16n8 MMA slot indices (Tensor Core path) for a bm x bn output tile.
+  (def- matmul-slot-list ((bm i64) (bn i64) (num-warps i64)) -> (list i64)
+    (range-i64 0 (ceil-div (fx* (fx/ bm 16) (fx/ bn 8)) num-warps)))
+
+  ;; Builds (acc-decls compute-body): accumulator bindings and the per-K-tile FMA or MMA compute statements.
+  (def- build-matmul-compute ((bm i64) (bn i64) (bk i64) (ld-a i64) (ld-b i64)
+                              (num-warps i64) (use-mma bool)) -> (list any)
+    (let* ((block-threads (fx* num-warps 32))
+           (total-cells (fx* bm bn))
+           (p-list (matmul-cell-list bm bn num-warps))
+           (n-sub (fx/ bn 8))
+           (total-sub (fx* (fx/ bm 16) n-sub))
+           (slot-list (matmul-slot-list bm bn num-warps)))
+      (if use-mma
+        (list (build-mma-acc-decls slot-list nil)
+              (build-mma-compute-slots slot-list num-warps total-sub n-sub (fx/ bk 16) ld-a ld-b))
+        (list (map-list (lambda (p) (list (idx-sym "_acc" p) 'f32 0.0)) p-list)
+              (list
+                (list 'let '((kk i32 0))
+                  (cons 'while
+                        (cons (list '< 'kk bk)
+                              (append (build-fma-k-updates p-list block-threads total-cells bn ld-a ld-b nil)
+                                      (list '(set! kk (+ kk 1))))))))))))
+
+  ;; Builds the output store statements, folding the epilogue chain into registers when fused and
+  ;; appending a separate re-read epilogue pass when it is not.
+  (def- build-matmul-stores ((bm i64) (bn i64) (num-warps i64) (use-mma bool) (fuse-epi bool) (rec any)) -> (list any)
+    (let* ((block-threads (fx* num-warps 32))
+           (total-cells (fx* bm bn))
+           (n-sub (fx/ bn 8))
+           (total-sub (fx* (fx/ bm 16) n-sub))
+           (out-sym (nth 0 (cdr rec)))
+           (bias-sym (nth 1 (cdr rec)))
+           (res-sym (nth 2 (cdr rec)))
+           (all-epi-ops (nth 3 (cdr rec)))
+           (fused-epi-ops (if fuse-epi all-epi-ops nil))
+           (base-store-stmts
+            (if use-mma
+              (build-mma-store-slots (matmul-slot-list bm bn num-warps) num-warps total-sub n-sub
+                                     fused-epi-ops bias-sym res-sym out-sym)
+              (build-fma-stores (matmul-cell-list bm bn num-warps) block-threads total-cells bn
+                                fused-epi-ops bias-sym res-sym out-sym))))
+      (if (and (not fuse-epi) (not (null all-epi-ops)))
+        (append base-store-stmts
+                (build-unfused-epilogue-pass total-cells bn block-threads all-epi-ops bias-sym res-sym out-sym))
+        base-store-stmts)))
+
+  ;; Builds the complete matmul-epilogue def-kernel AST (Passes 1-5) for padded strides ld-a and ld-b.
+  (def- build-matmul-ast ((spec TileSpec) (rec any) (bm i64) (bn i64) (bk i64) (ld-a i64) (ld-b i64)
+                          (num-warps i64) (stages i64) (use-mma bool) (fuse-epi bool)) -> any
+    (let* ((block-threads (fx* num-warps 32))
+           (sa-stage-elems (fx* bm ld-a))
+           (sb-stage-elems (fx* bk ld-b))
+           (cb (build-matmul-compute bm bn bk ld-a ld-b num-warps use-mma))
+           (k-loop-stmts (build-matmul-k-loop bm bn bk ld-a ld-b sa-stage-elems sb-stage-elems
+                                              block-threads (fx>= stages 2) (cadr cb)))
+           (store-stmts (build-matmul-stores bm bn num-warps use-mma fuse-epi rec))
+           (hdr-bindings
+            (append
+              (list '(tid i32 (tid-x))
+                    '(warp-id i32 (shr tid 5))
+                    '(lane i32 (bit-and tid 31))
+                    '(mg i32 (shr lane 2))
+                    '(mt2 i32 (shl (bit-and lane 3) 1))
+                    '(sh16 u32 (cast u32 16))
+                    (list 'm-base 'i32 (list '* '(bid-x) bm))
+                    (list 'n-base 'i32 (list '* '(bid-y) bn))
+                    (list 'k-tiles 'i32 (list 'div-ceil 'k bk)))
+              (car cb))))
+      (list 'def-kernel (sym (tilespec-name spec)) (tilespec-params spec)
+            (list ':block (list block-threads 1 1)
+                  ':smem (list (list 'sa 'f32 (fx* stages sa-stage-elems))
+                               (list 'sb 'f32 (fx* stages sb-stage-elems))))
+            (cons 'let* (cons hdr-bindings (append k-loop-stmts store-stmts))))))
+
+  ;; Builds the matmul-epilogue TileOptReport from the Pass 2 analysis and the enabled passes.
+  (def- matmul-report ((spec TileSpec) (rec any) (pad i64) (bc-before i64) (bc-after i64) (stages i64)
+                       (total-smem-bytes i64) (use-mma bool) (fuse-epi bool)) -> TileOptReport
+    (let* ((all-epi-ops (nth 3 (cdr rec)))
+           (use-cp-async (fx>= stages 2))
+           (epi-fused (and fuse-epi (not (null all-epi-ops))))
+           (passes
+            (append
+              (list "pass1:coalesced-lane-mapping")
+              (append
+                (if (fx> pad 0) (list "pass2:smem-bank-conflict-elim") nil)
+                (append
+                  (if use-cp-async (list "pass3:cp-async-2stage-pipeline") nil)
+                  (append
+                    (if use-mma (list "pass4:tensor-core-mma-m16n8k16") nil)
+                    (if epi-fused (list "pass5:register-epilogue-fusion") nil)))))))
+      (make-tileoptreport
+        (tilespec-name spec)
+        (count-loads (tilespec-body spec))
+        (count-masked-ops (tilespec-body spec))
+        2
+        bc-before
+        bc-after
+        pad
+        stages
+        use-cp-async
+        (if use-cp-async total-smem-bytes 0)
+        use-mma
+        0
+        epi-fused
+        (if fuse-epi all-epi-ops nil)
+        (if fuse-epi (length all-epi-ops) 0)
+        passes)))
+
+  ;; Runs Pass 2 (bank-conflict padding) and the shared-memory budget check, then builds the kernel and report.
+  (def- lower-matmul-tiles ((spec TileSpec) (rec any) (bm i64) (bn i64) (bk i64) (num-warps i64)
+                            (stages i64) (req-pad i64) (use-mma bool) (fuse-epi bool)) -> (pair sym any)
+    (let* ((bc-before (max-i64 (smem-bank-conflict-degree bk 'f32) (smem-bank-conflict-degree bn 'f32)))
+           (pad-a (smem-optimal-pad bk 'f32 req-pad))
+           (pad-b (smem-optimal-pad bn 'f32 req-pad))
+           (ld-a (fx+ bk pad-a))
+           (ld-b (fx+ bn pad-b))
+           (bc-after (max-i64 (smem-bank-conflict-degree ld-a 'f32) (smem-bank-conflict-degree ld-b 'f32)))
+           (total-smem-bytes (fx+ (aligned-f32-smem-bytes (fx* stages (fx* bm ld-a)))
+                                  (aligned-f32-smem-bytes (fx* stages (fx* bk ld-b))))))
+      (if (fx> total-smem-bytes 49152)
+        (err (cat "tile-matmul shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+        (ok (list (build-matmul-ast spec rec bm bn bk ld-a ld-b num-warps stages use-mma fuse-epi)
+                  (matmul-report spec rec (max-i64 pad-a pad-b) bc-before bc-after stages
+                                 total-smem-bytes use-mma fuse-epi))))))
+
+  ;; Lowers a matmul-epilogue TileSpec through all 5 optimization passes to (def-kernel AST + TileOptReport).
+  ;; The body must first pass recognize-matmul; an in-place residual (residual param == output param) is
+  ;; always lowered fused because the unfused re-read pass would observe the overwritten residual.
+  (def- lower-matmul-epilogue ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((rec (spec-recognize-matmul spec))
+           (in-place-res (and (ok-p rec)
+                              (not (null (nth 2 (cdr rec))))
+                              (eq (nth 2 (cdr rec)) (nth 0 (cdr rec)))))
+           (bm (tileoptconfig-block-m cfg))
+           (bn (tileoptconfig-block-n cfg))
+           (bk (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (use-mma (tileoptconfig-use-mma cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (cfg-err (matmul-cfg-error bm bn bk raw-warps raw-stages req-pad use-mma)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((not (null cfg-err)) cfg-err)
+        (t (lower-matmul-tiles spec rec bm bn bk (max-i64 1 raw-warps) (if (fx>= raw-stages 2) 2 1)
+                               req-pad use-mma (or (tileoptconfig-fuse-epilogue cfg) in-place-res))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 2: Row-wise Fused RMSNorm + SwiGLU/SiLU (tl-sum warp shfl.sync)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers a fused RMSNorm + SiLU-gate TileSpec using Pass 1, Pass 4 (shfl.sync), and Pass 5 (fusion).
+  ;; The body must pass recognize-rmsnorm; column loops run in i64 so cols near 2^31 cannot wrap.
+  (def- lower-rmsnorm-silu ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let ((raw-warps (tileoptconfig-num-warps cfg))
+          (rec (spec-recognize-rmsnorm spec)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-rmsnorm-silu requires num-warps in [1, 32]"))
+        (t
+        (let* ((num-warps raw-warps)
+           (block-threads (fx* num-warps 32))
+           (has-gate (nth 0 (cdr rec)))
+           (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (red-stmts (build-block-reduce 'p-sum 'row-sum 'add num-warps 'sred))
+           (norm-e (list '* (list '* 'xv 'inv-rms) (list 'at 'w 'ci64)))
+           (act-e (if (nth 1 (cdr rec))
+                    (gpu-silu-expr norm-e)
+                    norm-e))
+           (final-e (if has-gate
+                      (list '* act-e (list 'at 'gate 'gidx))
+                      act-e))
+           (kname-sym (sym (tilespec-name spec)))
+           (opts (if (null smem-decl)
+                   (list ':block (list block-threads 1 1))
+                   (list ':block (list block-threads 1 1) ':smem smem-decl)))
+           (ast
+            (list 'def-kernel kname-sym (tilespec-params spec) opts
+              (cons 'let*
+                    (cons (list '(tid i32 (tid-x))
+                                '(warp-id i32 (shr tid 5))
+                                '(lane i32 (bit-and tid 31))
+                                '(row i32 (bid-x))
+                                '(row-off i64 (* (cast i64 row) (cast i64 cols)))
+                                '(p-sum f32 0.0)
+                                '(row-sum f32 0.0)
+                                '(cols64 i64 (cast i64 cols))
+                                '(c i64 (cast i64 tid)))
+                          (append
+                            (list
+                              (list 'if '(< row rows)
+                                (list 'while '(< c cols64)
+                                  '(let ((xv f32 (at x (+ row-off c))))
+                                     (set! p-sum (fma xv xv p-sum)))
+                                  (list 'set! 'c (list '+ 'c block-threads)))))
+                            (append
+                              red-stmts
+                              (list
+                                (list 'if '(< row rows)
+                                  (list 'let*
+                                    (list '(mean-sq f32 (/ row-sum (cast f32 cols)))
+                                          '(inv-rms f32 (rsqrt-approx (+ mean-sq eps)))
+                                          '(c2 i64 (cast i64 tid)))
+                                    (list 'while '(< c2 cols64)
+                                      (list 'let*
+                                        (list '(ci64 i64 c2)
+                                              '(gidx i64 (+ row-off ci64))
+                                              '(xv f32 (at x gidx)))
+                                        (list 'put! 'out 'gidx final-e))
+                                      (list 'set! 'c2 (list '+ 'c2 block-threads))))))))))))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              (if (fx> num-warps 1) 1 0)
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              1
+              t
+              epi-ops
+              (length epi-ops)
+              (list "pass1:coalesced-lane-mapping"
+                    "pass4:warp-shfl-tree-reduction"
+                    "pass5:register-epilogue-fusion"))))
+          (ok (list ast report)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 3: Online Softmax Row Kernel (tl-max + tl-sum warp shfl.sync)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers an online softmax TileSpec using warp shfl.sync reductions for both max and sum.
+  ;; The body must pass recognize-softmax; column loops run in i64 so cols near 2^31 cannot wrap.
+  (def- lower-softmax-online ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let ((raw-warps (tileoptconfig-num-warps cfg))
+          (rec (spec-recognize-softmax spec)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-softmax-online requires num-warps in [1, 32]"))
+        (t
+        (let* ((num-warps raw-warps)
+           (block-threads (fx* num-warps 32))
+           (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (max-stmts (build-block-reduce 'p-max 'row-max 'max num-warps 'sred))
+           (sum-stmts (build-block-reduce 'p-sum 'row-sum 'add num-warps 'sred))
+           (kname-sym (sym (tilespec-name spec)))
+           (opts (if (null smem-decl)
+                   (list ':block (list block-threads 1 1))
+                   (list ':block (list block-threads 1 1) ':smem smem-decl)))
+           (ast
+            (list 'def-kernel kname-sym (tilespec-params spec) opts
+              (cons 'let*
+                    (cons (list '(tid i32 (tid-x))
+                                '(warp-id i32 (shr tid 5))
+                                '(lane i32 (bit-and tid 31))
+                                '(row i32 (bid-x))
+                                '(row-off i64 (* (cast i64 row) (cast i64 cols)))
+                                '(neg-inf f32 (/ -1.0 0.0))
+                                '(log2e f32 1.4426950408889634)
+                                '(p-max f32 neg-inf)
+                                '(row-max f32 neg-inf)
+                                '(p-sum f32 0.0)
+                                '(row-sum f32 0.0)
+                                '(cols64 i64 (cast i64 cols))
+                                '(c i64 (cast i64 tid)))
+                          (append
+                            (list
+                              (list 'if '(< row rows)
+                                (list 'while '(< c cols64)
+                                  '(let ((xv f32 (at x (+ row-off c))))
+                                     (set! p-max (max p-max xv)))
+                                  (list 'set! 'c (list '+ 'c block-threads)))))
+                            (append
+                              max-stmts
+                              (append
+                                (list
+                                  '(set! c (cast i64 tid))
+                                  (list 'if '(< row rows)
+                                    (list 'while '(< c cols64)
+                                      '(let* ((xv f32 (at x (+ row-off c)))
+                                              (ev f32 (if (= xv row-max) 1.0 (exp2-approx (* (- xv row-max) log2e)))))
+                                         (set! p-sum (+ p-sum ev)))
+                                      (list 'set! 'c (list '+ 'c block-threads)))))
+                                (append
+                                  sum-stmts
+                                  (list
+                                    (list 'if '(< row rows)
+                                      (list 'let '((inv-sum f32 (/ 1.0 row-sum))
+                                                   (c2 i64 (cast i64 tid)))
+                                        (list 'while '(< c2 cols64)
+                                          '(let* ((gidx i64 (+ row-off c2))
+                                                  (xv f32 (at x gidx))
+                                                  (ev f32 (if (= xv row-max) 1.0 (exp2-approx (* (- xv row-max) log2e)))))
+                                             (put! out gidx (* ev inv-sum)))
+                                          (list 'set! 'c2 (list '+ 'c2 block-threads))))))))))))))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              (if (fx> num-warps 1) 1 0)
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              2
+              t
+              epi-ops
+              (length epi-ops)
+              (list "pass1:coalesced-lane-mapping"
+                    "pass4:warp-shfl-tree-reduction"
+                    "pass5:register-epilogue-fusion"))))
+          (ok (list ast report)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 4: Block-Tiled FlashAttention-2 Forward (swizzle-pad + cp.async!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns nil when the FlashAttention tuning knobs are lowerable, else the (err . msg) rejection.
+  (def- flash-cfg-error ((br i64) (bc i64) (head-dim i64) (raw-stages i64) (req-pad i64)) -> any
+    (cond
+      ((or (fx<= br 0) (fx<= bc 0) (fx<= head-dim 0))
+       (err "tile-flash-attn-fwd requires positive block-m (Br), block-n (Bc), and block-k (head-dim)"))
+      ((fx> br 1024)
+       (err "tile-flash-attn-fwd requires block-m (Br) <= 1024"))
+      ((or (fx> bc 12288) (fx> head-dim 12288) (fx> req-pad 12288))
+       (err "tile-flash-attn-fwd dimensions or padding exceed the shared-memory element limit"))
+      ((fx<= raw-stages 0)
+       (err "tile-flash-attn-fwd requires positive num-stages"))
+      ((fx< req-pad 0)
+       (err "tile-flash-attn-fwd requires non-negative swizzle-pad"))
+      (t nil)))
+
+  ;; Builds the FlashAttention-2 forward TileOptReport from the Pass 2 analysis and the enabled passes.
+  (def- flash-report ((spec TileSpec) (pad-d i64) (bc-before i64) (bc-after i64) (stages i64)
+                      (kv-smem i64)) -> TileOptReport
+    (let* ((use-cp-async (fx>= stages 2))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (passes
+            (append
+              (list "pass1:coalesced-lane-mapping")
+              (append
+                (if (fx> pad-d 0) (list "pass2:smem-bank-conflict-elim") nil)
+                (append
+                  (if use-cp-async (list "pass3:cp-async-2stage-pipeline") nil)
+                  (list "pass5:register-epilogue-fusion"))))))
+      (make-tileoptreport
+        (tilespec-name spec)
+        (count-loads (tilespec-body spec))
+        (count-masked-ops (tilespec-body spec))
+        4
+        bc-before
+        bc-after
+        pad-d
+        stages
+        use-cp-async
+        (if use-cp-async (fx* 2 (aligned-f32-smem-bytes kv-smem)) 0)
+        nil
+        0
+        t
+        epi-ops
+        (length epi-ops)
+        passes)))
+
+  ;; Runs Pass 2 padding and the shared-memory budget check, then builds the FlashAttention kernel and report.
+  (def- lower-flash-tiles ((spec TileSpec) (br i64) (bc i64) (head-dim i64) (stages i64) (req-pad i64)
+                           (causal-p bool)) -> (pair sym any)
+    (let* ((bc-before (smem-bank-conflict-degree head-dim 'f32))
+           (pad-d (smem-optimal-pad head-dim 'f32 req-pad))
+           (ld-d (fx+ head-dim pad-d))
+           (bc-after (smem-bank-conflict-degree ld-d 'f32))
+           (q-smem (fx* br ld-d))
+           (kv-stage-elems (fx* bc ld-d))
+           (kv-smem (fx* stages kv-stage-elems))
+           (total-smem-bytes (fx* 2 (fx+ (aligned-f32-smem-bytes q-smem) (aligned-f32-smem-bytes kv-smem)))))
+      (if (fx> total-smem-bytes 49152)
+        (err (cat "tile-flash-attn-fwd shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+        (ok (list (build-flash-kernel-ast (sym (tilespec-name spec)) (tilespec-params spec) br bc head-dim
+                                          ld-d q-smem kv-stage-elems kv-smem causal-p (fx>= stages 2))
+                  (flash-report spec pad-d bc-before bc-after stages kv-smem))))))
+
+  ;; Lowers a block-tiled FlashAttention-2 forward TileSpec through Passes 1, 2, 3, and 5.
+  ;; The body must pass recognize-flash, which also decides causal masking.
+  (def- lower-flash-attn-fwd ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((rec (spec-recognize-flash spec))
+           (br (tileoptconfig-block-m cfg))
+           (bc (tileoptconfig-block-n cfg))
+           (head-dim (tileoptconfig-block-k cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (cfg-err (flash-cfg-error br bc head-dim raw-stages req-pad)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((not (null cfg-err)) cfg-err)
+        (t (lower-flash-tiles spec br bc head-dim (if (fx>= raw-stages 2) 2 1) req-pad (cdr rec))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile. BLOCK_N always names the
+  ;; configured block size, so no parameter or binding may reuse it, and bindings may not shadow parameters.
+  (def- lower-generic-tile ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((raw-bn (tileoptconfig-block-n cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (pnames (param-names (tilespec-params spec)))
+           (binder-err (generic-stmts-binder-error
+                         (tilespec-body spec)
+                         (cons 'BLOCK_N (append pnames (tilespec-meta-names spec))))))
+      (cond
+        ((or (fx<= raw-bn 0) (fx> raw-bn 2147483647))
+         (err "tile-generic requires block-n in [1, 2147483647]"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-generic requires num-warps in [1, 32]"))
+        ((or (ast-contains-sym-p (tilespec-params spec) '_tile-off)
+             (ast-contains-sym-p (tilespec-params spec) '_tile-gid)
+             (ast-contains-sym-p (tilespec-body spec) '_tile-off)
+             (ast-contains-sym-p (tilespec-body spec) '_tile-gid))
+         (err "tile-generic: _tile-off and _tile-gid are reserved lane variables"))
+        ((not (null (member 'BLOCK_N pnames)))
+         (unsupported-tile spec "parameter BLOCK_N collides with the generic block-size name"))
+        ((not (null binder-err)) (unsupported-tile spec binder-err))
+        (t
+         (let* ((bn raw-bn)
+                (block-threads (fx* raw-warps 32))
+                (n-sym (find-i32-param (tilespec-params spec)))
+                (bn-expr (list 'cast 'i64 bn))
+                (env (generic-scalar-types (tilespec-params spec) (map)))
+                (inner-stmts (lower-generic-stmts (tilespec-body spec) env bn n-sym nil))
+                (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+                (kname-sym (sym (tilespec-name spec)))
+                (ast
+                 (list 'def-kernel kname-sym (tilespec-params spec)
+                   (list ':block (list block-threads 1 1))
+                   (list 'let '((_tile-off i64 (cast i64 (tid-x))))
+                     (list 'while (list '< '_tile-off bn-expr)
+                       (cons 'let
+                             (cons (list (list '_tile-gid 'i64
+                                           (list '+ (list '* '(cast i64 (bid-x)) bn-expr) '_tile-off)))
+                                   inner-stmts))
+                       (list 'set! '_tile-off (list '+ '_tile-off block-threads))))))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              0
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              0
+              (not (null epi-ops))
+              epi-ops
+              (length epi-ops)
+              (if (null epi-ops)
+                (list "pass1:coalesced-lane-mapping")
+                (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
+           (ok (list ast report)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowerings 5-7: Word-Packed Q8 GEMV, Word-Packed Q4 GEMV, PagedAttn Decode
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns nil when the packed-GEMV tuning knobs are lowerable, else the (err . msg) rejection.
+  (def- packed-gemv-cfg-error ((kname str) (epw i64) (bk i64) (raw-warps i64) (raw-stages i64)
+                               (req-pad i64)) -> any
+    (cond
+      ((or (fx<= bk 0) (not (fx= (fxmod bk epw) 0)))
+       (err (cat kname " requires positive block-k divisible by " (str epw))))
+      ((or (fx> bk 12288) (fx> req-pad 12288))
+       (err (cat kname " capacity or padding exceeds the shared-memory element limit")))
+      ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+       (err (cat kname " requires num-warps in [1, 32]")))
+      ((fx<= raw-stages 0)
+       (err (cat kname " requires positive num-stages")))
+      ((fx< req-pad 0)
+       (err (cat kname " requires non-negative swizzle-pad")))
+      (t nil)))
+
+  ;; Builds the packed-GEMV TileOptReport (q4 group dequant or q8 row-scale epilogue).
+  (def- packed-gemv-report ((spec TileSpec) (q4 bool) (num-warps i64) (use-smem bool) (use-cp-async bool)
+                            (bc-before i64) (bc-after i64) (pad-k i64) (total-smem-bytes i64)) -> TileOptReport
+    (let ((passes
+           (append
+             (list (if q4 "pass1:coalesced-u32-nibble-loads" "pass1:coalesced-u32-word-loads"))
+             (append
+               (if use-smem (list "pass2:smem-bank-conflict-pad") nil)
+               (append
+                 (if use-cp-async (list "pass3:cp-async-staging") nil)
+                 (list "pass4:warp-shfl-tree-reduction"
+                       (if q4 "pass5:register-group-dequant" "pass5:register-scale-epilogue")))))))
+      (make-tileoptreport
+        (tilespec-name spec)
+        (count-loads (tilespec-body spec))
+        (count-masked-ops (tilespec-body spec))
+        (fx+ (if use-smem 1 0) (if (fx> num-warps 1) 1 0))
+        bc-before
+        bc-after
+        pad-k
+        (if use-cp-async 2 1)
+        use-cp-async
+        (if use-cp-async total-smem-bytes 0)
+        nil
+        1
+        t
+        (list (if q4 'tl-group-dequant 'tl-scale-epilogue))
+        1
+        passes)))
+
+  ;; Plans optional x staging in shared memory (Pass 2/3), checks the budget, then builds kernel and report.
+  (def- lower-packed-gemv-tiles ((spec TileSpec) (kname str) (q4 bool) (bk i64) (num-warps i64)
+                                 (raw-stages i64) (req-pad i64)) -> (pair sym any)
+    (let* ((epw (if q4 8 4))
+           (block-threads (fx* num-warps 32))
+           (use-cp-async (fx>= raw-stages 2))
+           (use-smem (or use-cp-async (fx> req-pad 0)))
+           (bc-before (if use-smem (smem-bank-conflict-degree bk 'f32) 1))
+           (pad-k (if use-smem (smem-optimal-pad bk 'f32 req-pad) 0))
+           (ld-k (fx+ bk pad-k))
+           (bc-after (if use-smem (smem-bank-conflict-degree ld-k 'f32) 1))
+           (smem-x (if use-smem (list (list 'sx 'f32 ld-k)) nil))
+           (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (smem-decl (append smem-x smem-red))
+           (total-smem-bytes (fx+ (if use-smem (aligned-f32-smem-bytes ld-k) 0)
+                                  (if (fx> num-warps 1) (aligned-f32-smem-bytes num-warps) 0))))
+      (if (fx> total-smem-bytes 49152)
+        (err (cat kname " shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+        (ok (list (build-packed-gemv-ast (sym (tilespec-name spec)) (tilespec-params spec) q4 epw bk
+                                         num-warps block-threads smem-decl use-smem use-cp-async)
+                  (packed-gemv-report spec q4 num-warps use-smem use-cp-async
+                                      bc-before bc-after pad-k total-smem-bytes))))))
+
+  ;; Lowers a word-packed GEMV TileSpec (q8: 4 int8 per u32 with row scales; q4: 8 int4 per u32 with group scales).
+  ;; rec is the recognize-q8/q4 result, so any other packed tile program is rejected instead of replaced.
+  (def- lower-packed-gemv ((spec TileSpec) (cfg TileOptConfig) (rec any) (q4 bool)) -> (pair sym any)
+    (let* ((kname (if q4 "tile-q4-gemv" "tile-q8-gemv"))
+           (bk (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (cfg-err (packed-gemv-cfg-error kname (if q4 8 4) bk raw-warps raw-stages req-pad)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((not (null cfg-err)) cfg-err)
+        (t (lower-packed-gemv-tiles spec kname q4 bk raw-warps raw-stages req-pad)))))
+
+  ;; Returns nil when the PagedAttention decode tuning knobs are lowerable, else the (err . msg) rejection.
+  (def- paged-cfg-error ((d-cap i64) (raw-warps i64) (raw-stages i64) (req-pad i64)) -> any
+    (cond
+      ((fx<= d-cap 0)
+       (err "tile-paged-attn-decode requires positive block-k (head-dim capacity)"))
+      ((or (fx> d-cap 12288) (fx> req-pad 12288))
+       (err "tile-paged-attn-decode capacity or padding exceeds the shared-memory element limit"))
+      ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+       (err "tile-paged-attn-decode requires num-warps in [1, 32]"))
+      ((fx<= raw-stages 0)
+       (err "tile-paged-attn-decode requires positive num-stages"))
+      ((fx< req-pad 0)
+       (err "tile-paged-attn-decode requires non-negative swizzle-pad"))
+      (t nil)))
+
+  ;; Builds the PagedAttention decode TileOptReport from the Pass 2 analysis and the enabled passes.
+  (def- paged-report ((spec TileSpec) (num-warps i64) (use-smem-kv bool) (use-cp-async bool)
+                      (bc-before i64) (bc-after i64) (pad-d i64) (total-smem-bytes i64)) -> TileOptReport
+    (let ((passes
+           (append
+             (list "pass1:coalesced-paged-kv-load"
+                   "pass2:smem-bank-conflict-pad")
+             (append
+               (if use-cp-async (list "pass3:cp-async-kv-staging") nil)
+               (list "pass4:warp-shfl-dot-reduction"
+                     "pass5:online-softmax-register-fusion")))))
+      (make-tileoptreport
+        (tilespec-name spec)
+        (count-loads (tilespec-body spec))
+        (count-masked-ops (tilespec-body spec))
+        (fx+ (if use-smem-kv 4 2) (if (fx> num-warps 1) 1 0))
+        bc-before
+        bc-after
+        pad-d
+        (if use-cp-async 2 1)
+        use-cp-async
+        (if use-cp-async total-smem-bytes 0)
+        nil
+        1
+        t
+        (list 'tl-online-softmax)
+        2
+        passes)))
+
+  ;; Plans q/o (and optional K/V staging) shared memory, checks the budget, then builds kernel and report.
+  (def- lower-paged-tiles ((spec TileSpec) (d-cap i64) (num-warps i64) (raw-stages i64) (req-pad i64))
+                          -> (pair sym any)
+    (let* ((block-threads (fx* num-warps 32))
+           (use-cp-async (fx>= raw-stages 2))
+           (use-smem-kv (or use-cp-async (fx> req-pad 0)))
+           (bc-before (smem-bank-conflict-degree d-cap 'f32))
+           (pad-d (smem-optimal-pad d-cap 'f32 req-pad))
+           (ld-d (fx+ d-cap pad-d))
+           (bc-after (smem-bank-conflict-degree ld-d 'f32))
+           (smem-base (list (list 'sq 'f32 ld-d) (list 'so 'f32 ld-d)))
+           (smem-kv (if use-smem-kv (list (list 'sk 'f32 ld-d) (list 'sv 'f32 ld-d)) nil))
+           (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (smem-decl (append smem-base (append smem-kv smem-red)))
+           (total-smem-bytes
+            (fx+ (fx* (if use-smem-kv 4 2) (aligned-f32-smem-bytes ld-d))
+                 (if (fx> num-warps 1) (aligned-f32-smem-bytes num-warps) 0))))
+      (if (fx> total-smem-bytes 49152)
+        (err (cat "tile-paged-attn-decode shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+        (ok (list (build-paged-attn-ast (sym (tilespec-name spec)) (tilespec-params spec) d-cap num-warps
+                                        block-threads smem-decl use-smem-kv use-cp-async)
+                  (paged-report spec num-warps use-smem-kv use-cp-async
+                                bc-before bc-after pad-d total-smem-bytes))))))
+
+  ;; Lowers single-token GQA PagedAttention decode with bank-conflict-free SMEM & online softmax.
+  ;; The body must pass recognize-paged; any other paged tile program is rejected instead of replaced.
+  (def- lower-paged-attn-decode ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((rec (spec-recognize-paged spec))
+           (d-cap (tileoptconfig-block-k cfg))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (cfg-err (paged-cfg-error d-cap raw-warps raw-stages req-pad)))
+      (cond
+        ((not (ok-p rec)) rec)
+        ((not (null cfg-err)) cfg-err)
+        (t (lower-paged-tiles spec d-cap raw-warps raw-stages req-pad)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns nil when cfg is a valid TileOptConfig for every lowering, else a description of the invalid field.
+  ;; Invalid tuning knobs are rejected instead of being silently clamped to a different kernel.
+  (def- tile-config-error ((cfg TileOptConfig)) -> any
+    (let ((bm (tileoptconfig-block-m cfg))
+          (bn (tileoptconfig-block-n cfg))
+          (bk (tileoptconfig-block-k cfg))
+          (nw (tileoptconfig-num-warps cfg)))
+      (cond
+        ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
+         (cat "block-m, block-n, and block-k must be positive, got ("
+              (str bm) ", " (str bn) ", " (str bk) ")"))
+        ((or (fx< nw 1) (fx> nw 32)) (cat "num-warps must be in [1, 32], got " (str nw)))
+        ((fx< (tileoptconfig-num-stages cfg) 1)
+         (cat "num-stages must be >= 1, got " (str (tileoptconfig-num-stages cfg))))
+        ((fx< (tileoptconfig-swizzle-pad cfg) 0)
+         (cat "swizzle-pad must be >= 0, got " (str (tileoptconfig-swizzle-pad cfg))))
+        ((fx< (tileoptconfig-vectorize cfg) 1)
+         (cat "vectorize must be >= 1, got " (str (tileoptconfig-vectorize cfg))))
+        (t nil))))
+
+  ;; Returns nil when meta-parameter names are distinct symbols disjoint from pnames, else a description.
+  ;; The reader folds case, so BLOCK_N and a parameter block_n are the same symbol and must be rejected.
+  (def- meta-names-error ((ms any) (pnames (list any)) (seen (list any))) -> any
+    (cond
+      ((null ms) nil)
+      ((not (pairp ms)) "meta-parameter list must be a proper list")
+      ((or (not (symbolp (car ms))) (null (car ms)) (eq (car ms) t))
+       (cat "meta-parameter " (format-sexp (car ms)) " must be a symbol"))
+      ((not (null (member (car ms) seen))) (cat "duplicate meta-parameter " (str (car ms))))
+      ((not (null (member (car ms) pnames))) (cat "meta-parameter " (str (car ms)) " collides with a kernel parameter"))
+      (t (meta-names-error (cdr ms) pnames (cons (car ms) seen)))))
+
+  ;; Returns nil when every kernel parameter is a (symbol type) entry with a distinct name, else a description,
+  ;; so recognizers and lowerings never resolve a name to the wrong one of two duplicate parameters.
+  (def- param-list-error ((ps any) (seen (list any))) -> any
+    (cond
+      ((null ps) nil)
+      ((not (pairp ps)) "kernel parameter list must be a proper list")
+      ((not (and (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps))))
+                 (not (eq (car (car ps)) t)) (pairp (cdr (car ps)))))
+       (cat "malformed kernel parameter " (format-sexp (car ps))))
+      ((not (null (member (car (car ps)) seen))) (cat "duplicate kernel parameter " (str (car (car ps)))))
+      (t (param-list-error (cdr ps) (cons (car (car ps)) seen)))))
+
+  ;; Validates cfg and the spec's parameter and meta names, dispatches to the family lowering (which fails
+  ;; closed on bodies outside its canonical template), then parses with gpu_fe and checks with gpu_verify.
+  ;; Returns (ok (list GirKernel TileOptReport)) or (err . message).
+  (def compile-tile-kernel ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((cfg-err (tile-config-error cfg))
+           (param-err (param-list-error (tilespec-params spec) nil))
+           (meta-err (if (null param-err)
+                       (meta-names-error (tilespec-meta-names spec) (param-names (tilespec-params spec)) nil)
+                       nil))
+           (lowered
+            (cond
+              ((not (null cfg-err)) (err (cat "triton: invalid TileOptConfig for " (tilespec-name spec) ": " cfg-err)))
+              ((not (null param-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " param-err)))
+              ((not (null meta-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " meta-err)))
+              ((eq (tilespec-kind spec) 'matmul-epilogue) (lower-matmul-epilogue spec cfg))
+              ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
+              ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
+              ((eq (tilespec-kind spec) 'flash-attn-fwd) (lower-flash-attn-fwd spec cfg))
+              ((eq (tilespec-kind spec) 'q8-gemv) (lower-packed-gemv spec cfg (spec-recognize-q8 spec) nil))
+              ((eq (tilespec-kind spec) 'q4-gemv) (lower-packed-gemv spec cfg (spec-recognize-q4 spec) t))
+              ((eq (tilespec-kind spec) 'paged-attn-decode) (lower-paged-attn-decode spec cfg))
+              (t (lower-generic-tile spec cfg)))))
+      (if (not (ok-p lowered))
+        lowered
+        (let* ((ast (car (cdr lowered)))
+               (report (cadr (cdr lowered)))
+               (pr (fe/parse-kernel ast)))
+          (if (not (ok-p pr))
+            (err (cat "triton gpu_fe parse error in " (tilespec-name spec) ": " (str (cdr pr))))
+            (let ((vr (gv/verify-kernel (cdr pr))))
+              (if (not (ok-p vr))
+                (err (cat "triton gpu_verify error in " (tilespec-name spec) ": " (str (cdr vr))))
+                (ok (list (cdr vr) report)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Staged Hygienic (deftile ...) Macro (sandbox-compact compile-time validation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff xs is a proper nil-terminated list (macro-time helper).
+  (def- dt-proper-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((pairp xs) (dt-proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Returns t iff s is a valid identifier symbol (macro-time helper).
+  (def- dt-valid-ident-p (s)
+    (and (symbolp s) (not (null s)) (not (eq s t))
+         (not (eq s 'true)) (not (eq s 'false))))
+
+  ;; Extracts (params meta) from a deftile signature form ((params...) :meta (M1 ...)) or (params...).
+  (def- dt-parse-sig (sig who)
+    (cond
+      ((null (dt-proper-list-p sig))
+       (error (cat who ": signature must be a proper list")))
+      ((and (pairp sig) (pairp (cdr sig)) (eq (cadr sig) ':meta))
+       (if (or (null (cddr sig)) (not (null (cdr (cddr sig)))))
+         (error (cat who ": expected ((params...) :meta (META...))"))
+         (let ((ps (car sig))
+               (ms (nth 2 sig)))
+           (if (and (dt-proper-list-p ps) (dt-proper-list-p ms))
+             (list ps ms)
+             (error (cat who ": params and :meta must be proper lists"))))))
+      (t (list sig nil))))
+
+  ;; Defines a tile-level GPU kernel as (deftile name (params...) body...) or with
+  ;; ((params...) :meta (NAMES...)) to record symbolic names; config fields supply the sizes.
+  ;; Calling (name nil) returns its TileSpec; (name cfg) returns (ok (list GirKernel TileOptReport)) or (err . message).
+  ;; Specialized families lower only bodies that match their canonical templates and reject anything else.
+  ;; Generic 1D lowering supports i64 index arithmetic and explicit masks; omitting a mask uses linear lane
+  ;; indexing and the first i32 parameter as the implicit bound. Bindings may not shadow parameters or metas.
+  (defmacro deftile (name sig &rest body)
+    (let* ((_n (if (dt-valid-ident-p name)
+                 t
+                 (error (cat "deftile: invalid kernel name " (format-sexp name)))))
+           (parsed (dt-parse-sig sig "deftile"))
+           (params (nth 0 parsed))
+           (meta (nth 1 parsed))
+           (_b (if (and (dt-proper-list-p body) (not (null body)))
+                 t
+                 (error "deftile: body must be a non-empty proper list"))))
+      `(def ,name ((cfg any)) -> any
+         (let ((spec (make-tile-spec-from-ast ',name ',params ',meta ',body)))
+           (if (null cfg)
+             spec
+             (compile-tile-kernel spec cfg))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Built-in High-Level Tile Kernels (~15-30 lines of clean tile DSL each!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Built-in TileSpec for fused GEMM + bias + GELU + residual: C = GELU(A @ B + bias) + residual.
+  (def tile-fused-matmul-epilogue () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-fused-matmul-epilogue
+      '((a (slice f32 global))
+        (b (slice f32 global))
+        (bias (slice f32 global))
+        (residual (slice f32 global))
+        (out (slice f32 global mut))
+        (m i32)
+        (n i32)
+        (k i32))
+      '(BLOCK_M BLOCK_N BLOCK_K)
+      '((tl-let ((pid-m (tl-program-id 0))
+                 (pid-n (tl-program-id 1))
+                 (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+                 (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+                 (offs-k (tl-arange 0 BLOCK_K))
+                 (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                      :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+                     (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                      :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+              (tl-set! acc (tl-dot a-tile b-tile :acc acc :mma t))))
+          (tl-let ((b-vec (tl-load bias (offs-n) :mask (< offs-n n) :other 0.0))
+                   (r-tile (tl-load residual (offs-m offs-n)
+                                    :mask (and (< offs-m m) (< offs-n n)) :other 0.0))
+                   (y0 (tl-bias-add acc b-vec))
+                   (y1 (tl-gelu y0))
+                   (y2 (tl-residual-add y1 r-tile)))
+            (tl-store out (offs-m offs-n) y2 :mask (and (< offs-m m) (< offs-n n))))))))
+
+  ;; Built-in TileSpec for fused row-wise RMSNorm + SwiGLU/SiLU gate using tl-sum warp reduction.
+  (def tile-fused-rmsnorm-silu () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-fused-rmsnorm-silu
+      '((x (slice f32 global))
+        (w (slice f32 global))
+        (gate (slice f32 global))
+        (out (slice f32 global mut))
+        (rows i32)
+        (cols i32)
+        (eps f32))
+      '(BLOCK_N)
+      '((tl-let ((row (tl-program-id 0))
+                 (offs (tl-arange 0 BLOCK_N))
+                 (x-tile (tl-load x (row offs) :mask (< offs cols) :other 0.0))
+                 (w-tile (tl-load w (offs) :mask (< offs cols) :other 0.0))
+                 (g-tile (tl-load gate (row offs) :mask (< offs cols) :other 0.0))
+                 (sq (tl-mul x-tile x-tile))
+                 (sum-sq (tl-sum sq :axis 0))
+                 (mean-sq (tl-div sum-sq cols))
+                 (inv-rms (tl-rsqrt (tl-add mean-sq eps)))
+                 (normed (tl-mul (tl-mul x-tile inv-rms) w-tile))
+                 (gated (tl-mul (tl-silu normed) g-tile)))
+          (tl-store out (row offs) gated :mask (< offs cols))))))
+
+  ;; Built-in TileSpec for numerically stable online softmax row kernel (tl-max + tl-sum).
+  (def tile-softmax-online () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-softmax-online
+      '((x (slice f32 global))
+        (out (slice f32 global mut))
+        (rows i32)
+        (cols i32))
+      '(BLOCK_N)
+      '((tl-let ((row (tl-program-id 0))
+                 (offs (tl-arange 0 BLOCK_N))
+                 (x-tile (tl-load x (row offs) :mask (< offs cols) :other -3.4028234663852886e38))
+                 (row-max (tl-max x-tile :axis 0))
+                 (shifted (tl-sub x-tile row-max))
+                 (exps (tl-exp shifted))
+                 (denom (tl-sum exps :axis 0))
+                 (probs (tl-div exps denom)))
+          (tl-store out (row offs) probs :mask (< offs cols))))))
+
+  ;; Built-in TileSpec for block-tiled FlashAttention-2 forward (causal-p toggles causal masking).
+  (def tile-flash-attn-fwd ((causal-p bool)) -> TileSpec
+    (make-tile-spec-from-ast
+      (if causal-p 'tile-flash-attn-fwd-causal 'tile-flash-attn-fwd)
+      '((q (slice f32 global))
+        (k (slice f32 global))
+        (v (slice f32 global))
+        (out (slice f32 global mut))
+        (lse (slice f32 global mut))
+        (seq-len i32)
+        (scale f32))
+      '(BLOCK_M BLOCK_N HEAD_DIM)
+      (list
+        (list 'tl-let
+          '((pid-q (tl-program-id 0))
+            (pid-bh (tl-program-id 1))
+            (offs-m (tl-add (tl-mul pid-q BLOCK_M) (tl-arange 0 BLOCK_M)))
+            (offs-d (tl-arange 0 HEAD_DIM))
+            (q-tile (tl-load q (pid-bh offs-m offs-d) :mask (< offs-m seq-len) :other 0.0))
+            (acc (tl-zeros BLOCK_M HEAD_DIM f32))
+            (m-i (tl-full BLOCK_M -3.4028234663852886e38 f32))
+            (l-i (tl-zeros BLOCK_M f32)))
+          (list 'tl-for '(kv-start 0 seq-len BLOCK_N)
+            (list 'tl-let
+              (list '(offs-n (tl-add kv-start (tl-arange 0 BLOCK_N)))
+                    '(k-tile (tl-load k (pid-bh offs-n offs-d) :mask (< offs-n seq-len) :other 0.0))
+                    '(v-tile (tl-load v (pid-bh offs-n offs-d) :mask (< offs-n seq-len) :other 0.0))
+                    (list 'qk (if causal-p
+                                '(tl-causal-mask (tl-mul (tl-dot q-tile k-tile :transpose-b t) scale))
+                                '(tl-mul (tl-dot q-tile k-tile :transpose-b t) scale)))
+                    '(m-ij (tl-max qk :axis 1))
+                    '(m-new (tl-max m-i m-ij))
+                    '(alpha (tl-exp (tl-sub m-i m-new)))
+                    '(p (tl-exp (tl-sub qk m-new)))
+                    '(l-new (tl-add (tl-mul l-i alpha) (tl-sum p :axis 1))))
+              '(tl-set! acc (tl-add (tl-mul acc alpha) (tl-dot p v-tile)))
+              '(tl-set! m-i m-new)
+              '(tl-set! l-i l-new)))
+          '(tl-store out (pid-bh offs-m offs-d) (tl-div acc l-i) :mask (< offs-m seq-len))
+          '(tl-store lse (pid-bh offs-m) (tl-add m-i (tl-log l-i)) :mask (< offs-m seq-len))))))
+
+  ;; Built-in TileSpec for 32-bit word-packed W8A32 GEMV (4 int8 weights per u32 word).
+  (def tile-q8-gemv () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-q8-gemv
+      '((x (slice f32 global))
+        (qw-u32 (slice u32 global))
+        (scales (slice f32 global))
+        (out (slice f32 global mut))
+        (n i32)
+        (k i32))
+      '(BLOCK_K)
+      '((tl-let ((row (tl-program-id 0))
+                 (acc (tl-zeros 1 f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((x-tile (tl-load x (kt) :mask (< kt k) :other 0.0))
+                     (w-word (tl-load qw-u32 (row kt) :mask (< row n) :other 0))
+                     (w-f32 (tl-dequant-q8-word w-word)))
+              (tl-set! acc (tl-add acc (tl-sum (tl-mul x-tile w-f32) :axis 0)))))
+          (tl-let ((sc (tl-load scales (row) :mask (< row n) :other 1.0)))
+            (tl-store out (row) (tl-mul acc sc) :mask (< row n)))))))
+
+  ;; Built-in TileSpec for 32-bit word-packed groupwise W4A32 GEMV (8 int4 nibbles per u32 word).
+  (def tile-q4-gemv () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-q4-gemv
+      '((x (slice f32 global))
+        (qw-u32 (slice u32 global))
+        (scales (slice f32 global))
+        (out (slice f32 global mut))
+        (n i32)
+        (k i32)
+        (group-size i32))
+      '(BLOCK_K)
+      '((tl-let ((row (tl-program-id 0))
+                 (acc (tl-zeros 1 f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((x-tile (tl-load x (kt) :mask (< kt k) :other 0.0))
+                     (w-word (tl-load qw-u32 (row kt) :mask (< row n) :other 0))
+                     (sc (tl-load scales (row kt) :mask (< row n) :other 1.0))
+                     (w-f32 (tl-dequant-q4-word w-word)))
+              (tl-set! acc (tl-add acc (tl-mul (tl-sum (tl-mul x-tile w-f32) :axis 0) sc)))))
+          (tl-store out (row) acc :mask (< row n))))))
+
+  ;; Built-in TileSpec for single-token GQA PagedAttention decode with online softmax.
+  (def tile-paged-attn-decode () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-paged-attn-decode
+      '((q (slice f32 global))
+        (k-pool (slice f32 global))
+        (v-pool (slice f32 global))
+        (block-table (slice i32 global))
+        (seq-lens (slice i32 global))
+        (out (slice f32 global mut))
+        (n-heads i32)
+        (n-kv-heads i32)
+        (block-size i32)
+        (head-dim i32)
+        (max-blocks i32)
+        (scale f32))
+      '(HEAD_DIM)
+      '((tl-let ((qh (tl-program-id 0))
+                 (b (tl-program-id 1))
+                 (q-vec (tl-load q (b qh) :mask (< qh n-heads) :other 0.0))
+                 (sl (tl-load seq-lens (b) :mask (>= b 0) :other 0))
+                 (acc (tl-zeros HEAD_DIM f32))
+                 (m-i -3.4028234663852886e38)
+                 (l-i 0.0))
+          (tl-for (kp 0 sl 1)
+            (tl-let ((kv-k (tl-paged-kv-load k-pool block-table b qh kp block-size))
+                     (kv-v (tl-paged-kv-load v-pool block-table b qh kp block-size))
+                     (s (tl-mul (tl-sum (tl-mul q-vec kv-k) :axis 0) scale))
+                     (m-new (tl-max m-i s))
+                     (alpha (tl-exp (tl-sub m-i m-new)))
+                     (p (tl-exp (tl-sub s m-new))))
+              (tl-set! acc (tl-add (tl-mul acc alpha) (tl-mul kv-v p)))
+              (tl-set! m-i m-new)
+              (tl-set! l-i (tl-add (tl-mul l-i alpha) p))))
+          (tl-store out (b qh) (tl-div acc l-i) :mask (< qh n-heads))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Built-in Pure Translation Validation (verify-tile-opt-equiv)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compares f32-rounded simulator storage directly, distinguishing the two zeros.
+  (def- compare-tile-f32-loop ((xs any) (ys any) (i i64) (n i64) (max-d f64) (exact-p bool)) -> (pair sym any)
+    (if (fx= i n)
+      (ok (list max-d exact-p))
+      (let* ((a (pvec-ref xs i))
+             (b (pvec-ref ys i))
+             (d (abs-f64 (f64- a b))))
+        (if (not (num/f64-finite-p d))
+          (err (cat "non-finite diff during translation validation: " (str a) " vs " (str b)))
+          (compare-tile-f32-loop xs ys (fx+ i 1) n (if (f64> d max-d) d max-d)
+            (and exact-p (f64= d 0.0)
+                 (or (not (f64= a 0.0)) (eq (num/f64-neg-zero-p a) (num/f64-neg-zero-p b)))))))))
+
+  ;; Compares every named output against the requested tolerance and tracks exactness.
+  (def- compare-out-maps-loop ((names (list str)) (m1 any) (m2 any) (tol f64)
+                               (max-d f64) (exact-p bool) (tag str)) -> (pair sym any)
+    (if (null names)
+      (ok (list max-d exact-p))
+      (let* ((nm (car names))
+             (b1 (map-get-or m1 nm nil))
+             (b2 (map-get-or m2 nm nil)))
+        (cond
+          ((or (null b1) (null b2)) (err (cat tag ": missing output buffer " nm)))
+          ((or (not (eq (sim/simbuf-elem-ty b1) 'f32))
+               (not (eq (sim/simbuf-elem-ty b2) 'f32)))
+           (err (cat tag ": expected f32 output buffer " nm)))
+          ((not (fx= (sim/buf-f32-len b1) (sim/buf-f32-len b2)))
+           (err (cat tag ": output buffer length mismatch on " nm)))
+          (t
+           (let ((cr (compare-tile-f32-loop (sim/simbuf-data b1) (sim/simbuf-data b2)
+                       0 (sim/buf-f32-len b1) max-d exact-p)))
+             (if (not (ok-p cr))
+               cr
+               (let ((md (car (cdr cr)))
+                     (ep (cadr (cdr cr))))
+                 (cond
+                   ((and (f64= tol 0.0) (not ep))
+                    (err (cat tag " on " nm ": expected bit-exact match, got max-diff=" (str md))))
+                   ((f64> md tol)
+                    (err (cat tag " on " nm ": max-diff " (str md) " exceeds tol " (str tol))))
+                   (t (compare-out-maps-loop (cdr names) m1 m2 tol md ep tag)))))))))))
+
+  ;; Requires each writable parameter exactly once, so no output can escape comparison.
+  (def- check-tile-output-names ((params (list ir/GirParam)) (names (list str)) (count i64)) -> (pair sym any)
+    (cond
+      ((null params)
+       (if (and (fx> count 0) (fx= count (length names)))
+         (ok t)
+         (err "verify-tile-opt-equiv: name all mutable outputs exactly once")))
+      ((not (eq (ir/girparam-kind (car params)) 'slice-mut))
+       (check-tile-output-names (cdr params) names count))
+      ((not (member (ir/girparam-name (car params)) names))
+       (err (cat "verify-tile-opt-equiv: missing mutable output " (ir/girparam-name (car params)))))
+      ((not (eq (ir/girparam-elem-ty (car params)) 'f32))
+       (err (cat "verify-tile-opt-equiv: unsupported mutable output type for " (ir/girparam-name (car params)))))
+      (t (check-tile-output-names (cdr params) names (fx+ count 1)))))
+
+  ;; Identifies configurations exactly equal to make-unopt-config's result.
+  (def- reference-tile-config-p ((cfg TileOptConfig)) -> bool
+    (and (fx= (tileoptconfig-num-stages cfg) 1)
+         (fx= (tileoptconfig-swizzle-pad cfg) 0)
+         (not (tileoptconfig-use-mma cfg))
+         (not (tileoptconfig-fuse-epilogue cfg))
+         (fx= (tileoptconfig-vectorize cfg) 1)))
+
+  ;; Normalizes simulator and interpreter launch results, rejecting indicated memory errors.
+  (def- tile-launch-outputs ((res (pair sym any)) (tag str)) -> (pair sym any)
+    (cond
+      ((not (ok-p res)) (err (cat "verify-tile-opt-equiv " tag " failed: " (str (cdr res)))))
+      ((not (fx= (car (cdr res)) 0)) (err (cat "verify-tile-opt-equiv " tag " nonzero err-flag")))
+      (t (ok (cadr (cdr res))))))
+
+  ;; Simulates the verified kernels and requires independent interpreter agreement.
+  (def- verify-compiled-tile ((ref any) (opt any) (same-config bool) (grid (list i64))
+                              (args (list any)) (names (list str)) (tol f64) (arch sym) (max-steps i64)) -> (pair sym any)
+    (let* ((k-ref (car ref))
+           (k-opt (car opt))
+           (outs (check-tile-output-names (ir/girkernel-params k-opt) names 0)))
+      (if (not (ok-p outs))
+        outs
+        (let ((ep (pe/emit-ptx k-opt arch)))
+          (if (not (ok-p ep))
+            (err (cat "verify-tile-opt-equiv ptx_emit failed: " (str (cdr ep))))
+            (let* ((ptx-opt (cdr ep))
+                   (sim-opt (tile-launch-outputs (sim/sim-launch k-opt grid args max-steps) "sim(opt)"))
+                   (sim-ref (cond
+                              ((not (ok-p sim-opt)) sim-opt)
+                              (same-config sim-opt)
+                              (t (tile-launch-outputs (sim/sim-launch k-ref grid args max-steps) "sim(ref)"))))
+                   (cmp-ro (cond
+                             ((not (ok-p sim-ref)) sim-ref)
+                             (same-config (ok (list 0.0 t)))
+                             (t (compare-out-maps-loop names (cdr sim-ref) (cdr sim-opt) tol 0.0 t "sim(ref) vs sim(opt)")))))
+              (if (not (ok-p cmp-ro))
+                cmp-ro
+                (let* ((ptx-out (tile-launch-outputs (pi/ptx-launch-for-kernel ptx-opt k-opt grid args max-steps) "ptx_interp(opt)"))
+                       (cmp-sp (if (ok-p ptx-out)
+                                 (compare-out-maps-loop names (cdr sim-opt) (cdr ptx-out) 0.0 0.0 t "sim(opt) vs ptx_interp(opt)")
+                                 ptx-out)))
+                  (if (not (ok-p cmp-sp))
+                    cmp-sp
+                    (ok (make-tileequivresult k-ref k-opt (cadr ref) (cadr opt) ptx-opt
+                          (car (cdr cmp-ro)) (car (cdr cmp-sp))
+                          (cadr (cdr cmp-ro)) (cadr (cdr cmp-sp)))))))))))))
+
+  ;; Compares all writable f32 outputs on the supplied launch, not all possible inputs.
+  ;; Reference/optimized SIMT use ref-opt-tol; optimized SIMT and interpreted PTX must match bit for bit.
+  (def verify-tile-opt-equiv ((spec TileSpec) (opt-cfg TileOptConfig) (grid (list i64))
+                              (args (list any)) (out-names (list str))
+                              (ref-opt-tol f64) (arch sym) (max-steps i64)) -> (pair sym any)
+    (cond
+      ((or (not (num/f64-finite-p ref-opt-tol)) (f64< ref-opt-tol 0.0))
+       (err "verify-tile-opt-equiv: tolerance must be finite and non-negative"))
+      ((null out-names) (err "verify-tile-opt-equiv: at least one mutable output is required"))
+      (t
+       (let* ((same-config (reference-tile-config-p opt-cfg))
+              (ref (compile-tile-kernel spec (if same-config opt-cfg (make-unopt-config opt-cfg)))))
+         (if (not (ok-p ref))
+           (err (cat "verify-tile-opt-equiv ref compile failed: " (str (cdr ref))))
+           (let ((opt (if same-config ref (compile-tile-kernel spec opt-cfg))))
+             (if (not (ok-p opt))
+               (err (cat "verify-tile-opt-equiv opt compile failed: " (str (cdr opt))))
+               (verify-compiled-tile (cdr ref) (cdr opt) same-config grid args out-names ref-opt-tol arch max-steps))))))))
+)

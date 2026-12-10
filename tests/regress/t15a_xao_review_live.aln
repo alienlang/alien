@@ -1,0 +1,61 @@
+;; regress: modes=o1,noa64
+;; Wave-T15 live (review fixes): multi-unit XAO builds of exported `:where` generics with equality constraints, a
+;; caller template over an imported projection-typed template, sibling-declared associated type bounds and
+;; multi-supertraits, an impl published before its trait's record was seen, and inherited default methods.
+
+;; True when `needle` occurs in `hay`.
+(def- t15-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t15-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Writes units `u0.aln ...` of one scenario and returns their manifest lines.
+(def- t15-write ((dir str) (srcs (list str)) (i i64) (acc (list str))) -> (list str) !fs
+  (if (null srcs)
+    (reverse (cons "" acc))
+    (let* ((p (cat dir (cat "/u" (cat (str i) ".aln"))))
+           (_w (write-file p (car srcs))))
+      (t15-write dir (cdr srcs) (+ i 1) (cons p acc)))))
+
+;; Builds and runs one scenario in a fresh directory; true when its output contains `want`.
+(def- t15-run ((tag str) (srcs (list str)) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t15a_rv_" (cat tag (str (sys-time-ns)))))
+         (_md (t15-mkpriv dir))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (t15-write dir srcs 0 nil) "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t15-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (and (fx= (car r) 0) (t15-has out want))))
+
+;; Scenario `where_export`.
+(def- t15-where-export () -> bool (!io !fs !exec !try)
+  (t15-run "where_export" (list "(module x10lib (export Seq Elem seq-len sum-seq)\n  (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))\n  (impl (Seq str) (:type Elem i64) (def seq-len ((xs str)) -> i64 (len xs)))\n  (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs)))\n" "(import x10lib)\n(def main () !io (progn (print (sum-seq \"abc\")) 0))\n") "3"))
+
+;; Scenario `template_projection`.
+(def- t15-template-projection () -> bool (!io !fs !exec !try)
+  (t15-run "template_projection" (list "(module x14a (export Seq Elem seq-head first-or)\n  (trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))\n  (impl (Seq str) (:type Elem i64) (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0))))\n  (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-head xs))) (if (null h) d h))))\n" "(import x14a)\n(def (wrap-first c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (first-or xs d))\n(def main () !io (progn (print (wrap-first \"A\" 0)) 0))\n") "65"))
+
+;; Scenario `sibling_bound`.
+(def- t15-sibling-bound () -> bool (!io !fs !exec !try)
+  (t15-run "sibling_bound" (list "(module x15a (export Show shw)\n  (trait (Show a) (shw ((v a)) -> str))\n  (impl (Show i64) (def shw ((v i64)) -> str (number-to-string v))))\n" "(module x15b (export Seq Elem seq-len)\n  (import x15a)\n  (trait (Seq c) (:type Elem Show) (seq-len ((xs c)) -> i64))\n  (impl (Seq str) (:type Elem i64) (def seq-len ((xs str)) -> i64 (len xs))))\n" "(import x15b)\n(def main () !io (progn (print (seq-len \"abcd\")) 0))\n") "4"))
+
+;; Scenario `sibling_multi_super_default`.
+(def- t15-sibling-multi-super-default () -> bool (!io !fs !exec !try)
+  (t15-run "sibling_multi_super_default" (list "(module x9a (export Convert convert)\n  (trait (Convert a b) (convert ((x a)) -> b))\n  (impl (Convert i64 str) (def convert ((x i64)) -> str (number-to-string x)))\n  (impl (Convert str i64) (def convert ((x str)) -> i64 (string-to-number x))))\n" "(module x9b (export Bijection consistent-p)\n  (import x9a)\n  (trait (Bijection a b) :super ((Convert a b) (Convert b a))\n    (def consistent-p ((x a) (y b)) -> bool (and (equal (convert x) y) (equal (convert y) x))))\n  (impl (Bijection i64 str)))\n" "(import x9b)\n(def main () !io (progn (print (consistent-p 3 \"3\")) 0))\n") "t"))
+
+;; Scenario `old_shape_impl`.
+(def- t15-old-shape-impl () -> bool (!io !fs !exec !try)
+  (t15-run "old_shape_impl" (list "(module p23ba (export Conv conv SelfConv sc Sub2 sub2m)\n  (trait (Conv a b) (conv ((x a)) -> b))\n  (impl (Conv i64 i64) (def conv ((x i64)) -> i64 (+ x 1)))\n  (trait (SelfConv a) :super (Conv a a) (sc ((x a)) -> a))\n  (trait (Sub2 a b) :super (SelfConv a) (sub2m ((x a) (y b)) -> a)))\n" "(import p23ba)\n(impl (SelfConv i64) (def sc ((x i64)) -> i64 (* 2 x)))\n(def b-ready () -> i64 1)\n" "(import p23ba)\n(impl (Sub2 i64 str) (def sub2m ((x i64) (y str)) -> i64 (sc x)))\n(def main () !io (progn (print (list (sub2m 5 \"x\") (b-ready))) 0))\n") "(10 1)"))
+
+;; Scenario `inherited_default`.
+(def- t15-inherited-default () -> bool (!io !fs !exec !try)
+  (t15-run "inherited_default" (list "(module x2lib (export Eq2 eq2 neq2)\n  (trait (Eq2 a b) (eq2 ((x a) (y b)) -> bool) (def neq2 ((x a) (y b)) -> bool (not (eq2 x y))))\n  (impl (Eq2 i64 i64) (def eq2 ((x i64) (y i64)) -> bool (fx= x y))))\n" "(import x2lib)\n(def main () !io (progn (print (neq2 1 2)) 0))\n") "t"))
+
+;; Every scenario builds, links and prints its expected value.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (list (t15-where-export) (t15-template-projection) (t15-sibling-bound) (t15-sibling-multi-super-default) (t15-old-shape-impl) (t15-inherited-default)))

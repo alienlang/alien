@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for Wave-T12: a closed singleton symbol union inside immutable/covariant containers
+;; (`pair`, `list`, `vec`, `tuple`, `map`, `future`) widens one-way to plain `sym`, preserving
+;; `(cons 'ok v)` / `(cons 'err e)` branch-join compatibility with `(pair sym any)` (e.g. `ml.simt_sim`).
+(def mk-res ((flag bool) (x i64)) -> (pair sym any)
+  (if flag (cons 'ok x) (cons 'err "bad")))
+
+(def mk-tags ((flag bool)) -> (list sym)
+  (let ((xs (list (if flag 'ok 'err)))) xs))
+
+(def mk-tup ((flag bool)) -> (tuple sym i64)
+  (vec (if flag 'ok 'err) 7))
+
+(def main () -> (list any)
+  (list (car (mk-res t 10)) (car (mk-res nil 10)) (car (mk-tags t)) (vec-ref (mk-tup nil) 0)))

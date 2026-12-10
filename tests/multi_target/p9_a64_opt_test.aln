@@ -1,0 +1,368 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/p9_a64_opt_test.aln -- P9-C1 AArch64 optimization parity suite
+;;; Verifies the AArch64 post-RA peephole (cset sinking, cbz/cbnz, frame reload forwarding, ldp/stp), the no-heap-regs
+;;; (NHR) call facts (callers of NHR leaves drop counted GC frames), and the f64 constant forms (`movi #0`,
+;;; `fmov #imm8`, data-pool `adrp`+`ldr d`): exhaustive IEEE-754 `l.fcmp` branch/select semantics on +-0, +-1, +-inf,
+;;; NaN and inexact values under qemu-aarch64, Alien-level f64 compare and NHR/arena/GC64K parity across
+;;; -O1/-O2/GC64K/x86-64/alien-eval, disassembly checks, and ELF + Mach-O + Android object validity.
+
+(import str :as s)
+
+;; Record a pass/fail/skip check result into state tuple (pass fail skip).
+(def- p9-record ((st any) (tag str) (label str)) -> any !io
+  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)))
+    (print (cat "  [" tag "] " label))
+    (cond
+      ((equal tag "PASS") (list (fx+ p 1) f k))
+      ((equal tag "FAIL") (list p (fx+ f 1) k))
+      (t (list p f (fx+ k 1))))))
+
+;; Assert boolean ok and record PASS or FAIL with detail message.
+(def- p9-check ((st any) (label str) (ok bool) (detail str)) -> any !io
+  (if ok
+    (p9-record st "PASS" label)
+    (p9-record st "FAIL" (cat label ": " detail))))
+
+;; Run a shell command and return (rc stdout stderr).
+(def- p9-sh ((cmd str)) -> any !exec
+  (sys-exec (list "/bin/sh" "-c" cmd) ""))
+
+;; Find an objdump binary supporting AArch64 disassembly, or return "".
+(def- p9-find-objdump () -> str !exec
+  (let ((r (p9-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
+    (s/trim (nth 1 r))))
+
+;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
+(def- p9-find-qemu () -> str !exec
+  (let ((r (p9-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
+    (s/trim (nth 1 r))))
+
+;; Count lines of `cmd` output matching extended regex `pat`.
+(def- p9-count ((cmd str) (pat str)) -> i64 !exec
+  (let ((txt (s/trim (nth 1 (p9-sh (cat cmd " | grep -Ec '" pat "'"))))))
+    (if (fx= (len txt) 0) 0 (int txt))))
+
+;; Raw-binary AArch64 disassembly command for a standalone ELF.
+(def- p9-dis-cmd ((od str) (path str)) -> str
+  (cat "\"" od "\" -D -b binary -m aarch64 \"" path "\""))
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Exhaustive AIR-L l.fcmp branch + select semantics (raw AArch64 ELF)
+;;; ---------------------------------------------------------------------------
+
+;; Test values `(hex rank)`: rank orders the non-NaN values (+0 and -0 share a rank), -1 marks NaN.
+(def- p9-vals () -> any
+  (list (list "#x0000000000000000" 2) (list "#x8000000000000000" 2) (list "#x3ff0000000000000" 4)
+        (list "#xbff0000000000000" 1) (list "#x7ff0000000000000" 6) (list "#xfff0000000000000" 0)
+        (list "#x7ff8000000000000" -1) (list "#x4004000000000000" 5) (list "#x3fb999999999999a" 3)))
+
+;; All 14 AIR-L `l.fcmp` predicates (ordered, unordered, ord/uno).
+(def- p9-preds () -> any
+  (list "oeq" "one" "olt" "ole" "ogt" "oge" "ueq" "une" "ult" "ule" "ugt" "uge" "ord" "uno"))
+
+;; Reference IEEE-754 truth of predicate `p` from value ranks (rank -1 is NaN, so every comparison is unordered).
+(def- p9-pred-ref ((p str) (ra i64) (rb i64)) -> bool
+  (let ((un (or (fx< ra 0) (fx< rb 0))))
+    (cond
+      ((equal p "ord") (not un))
+      ((equal p "uno") un)
+      (t
+       (let* ((base (sub p 1 3))
+              (r (cond
+                   ((equal base "eq") (fx= ra rb))
+                   ((equal base "ne") (not (fx= ra rb)))
+                   ((equal base "lt") (fx< ra rb))
+                   ((equal base "le") (fx<= ra rb))
+                   ((equal base "gt") (fx> ra rb))
+                   (t (fx>= ra rb)))))
+         (if (equal (sub p 0 1) "o") (and (not un) r) (or un r)))))))
+
+;; AIR-L text of the `br_<p>` (fused fcmp + conditional branch) and `sel_<p>` (fcmp + select) probes for predicate p.
+(def- p9-pred-fns ((p str)) -> str
+  (cat "  (func br_" p " ((a f64) (b f64)) -> (i64)\n    (attrs (effects) (caps) noguard)\n"
+       "    (block entry ((a f64) (b f64))\n      (= (c b1) (l.fcmp (sym " p ") a b))\n      (br c t1 f1))\n"
+       "    (block t1 () (ret (i 1)))\n    (block f1 () (ret (i 0))))\n"
+       "  (func sel_" p " ((a f64) (b f64)) -> (i64)\n    (attrs (effects) (caps) noguard)\n"
+       "    (block entry ((a f64) (b f64))\n      (= (c b1) (l.fcmp (sym " p ") a b))\n"
+       "      (= (r i64) (l.select c (i 1) (i 0)))\n      (ret r)))\n"))
+
+;; Append one call/compare/record step: on mismatch the accumulator becomes `code`; returns `(k' prev' lines')`.
+(def- p9-check-step ((kind str) (p str) (code i64) (va any) (vb any) (k i64) (prev str) (lines any)) -> any
+  (let* ((e (if (p9-pred-ref p (nth 1 va) (nth 1 vb)) "1" "0"))
+         (ks (str k))
+         (l1 (cat "      (= (r" ks " i64) (call (sym " kind "_" p ") (f " (nth 0 va) ") (f " (nth 0 vb) ")))\n"
+                  "      (= (e" ks " b1) (l.ne r" ks " (i " e ")))\n"
+                  "      (= (a" ks " i64) (l.select e" ks " (i " (str code) ") " prev "))\n")))
+    (list (fx+ k 1) (cat "a" ks) (cons l1 lines))))
+
+;; Emit the checks of predicate `p` with probe `kind` for every (a b) value pair of `xa` x `xb-all`.
+(def- p9-check-pairs ((kind str) (p str) (code i64) (xa any) (xb any) (xb-all any) (stt any)) -> any
+  (cond
+    ((null xa) stt)
+    ((null xb) (p9-check-pairs kind p code (cdr xa) xb-all xb-all stt))
+    (t
+     (p9-check-pairs kind p code xa (cdr xb) xb-all
+       (p9-check-step kind p code (car xa) (car xb) (nth 0 stt) (nth 1 stt) (nth 2 stt))))))
+
+;; Emit checks for every predicate in `ps` (codes 1..14 for branch probes, 15..28 for select probes).
+(def- p9-check-preds ((ps any) (idx i64) (stt any)) -> any
+  (if (null ps)
+    stt
+    (let ((vs (p9-vals)))
+      (->> stt
+        (p9-check-pairs "br" (car ps) (fx+ idx 1) vs vs vs)
+        (p9-check-pairs "sel" (car ps) (fx+ idx 15) vs vs vs)
+        (p9-check-preds (cdr ps) (fx+ idx 1))))))
+
+;; Concatenate the probe functions of every predicate in `ps`.
+(def- p9-all-pred-fns ((ps any) (acc str)) -> str
+  (if (null ps) acc (p9-all-pred-fns (cdr ps) (cat acc (p9-pred-fns (car ps))))))
+
+;; Full raw-ELF AIR source: probes, the `check` driver (returns 0 or the first failing probe code) and `_start`.
+(def- p9-fcmp-air () -> str
+  (let* ((stt (p9-check-preds (p9-preds) 0 (list 0 "(i 0)" nil)))
+         (body (string-join (reverse (nth 2 stt)) "")))
+    (cat "(air-module \"p9_fcmp\"\n  (attrs privileged)\n" (p9-all-pred-fns (p9-preds) "")
+         "  (func check () -> (i64)\n    (attrs (effects trap) (caps) noguard)\n    (block entry ()\n"
+         body "      (ret " (nth 1 stt) "))))\n"
+         "(lbl \"_start\")\n(sub-i 31 31 512)\n(add-i 28 31 0)\n(bl \"xfn_check\")\n(movz 8 94 0)\n(svc 0)\n")))
+
+;; Disassembly checks on the fcmp probe ELF: single-insn `fcmp; b.<cc>` for each IEEE predicate class (incl. the
+;; two-branch `ueq`/`one` forms), `movi #0` and `fmov #imm8` constants, and data-pool `adrp` + `ldur d`.
+(def- p9-fcmp-disasm ((st any) (od str) (elf str)) -> any (!io !exec)
+  (let* ((dc (p9-dis-cmd od elf))
+         (fused (p9-count (cat dc " | grep -A1 -E 'fcmp\\s+d' | grep -E 'b\\.(mi|ls|gt|ge|lt|le|hi|pl|vs|vc|eq|ne)'") "."))
+         (ccs (p9-count (cat dc " | grep -A1 -E 'fcmp\\s+d' | grep -oE 'b\\.(mi|ls|gt|ge|lt|le|hi|pl|vs|vc|eq|ne)' | sort -u") "."))
+         (movi (p9-count dc "movi\\s+v[0-9]+\\.2d, #0x0"))
+         (fimm (p9-count dc "fmov\\s+d[0-9]+, #"))
+         (pool (p9-count (cat dc " | grep -A2 -E 'adrp\\s+x16' | grep -E 'ldur\\s+d[0-9]+, \\[x16\\]'") "."))
+         (s1 (p9-check st "fused fcmp + b.<cc> branches for all 14 predicates (>= 10 distinct NZCV conditions)"
+               (and (fx>= fused 14) (fx>= ccs 10)) (cat "fused=" (str fused) " distinct=" (str ccs))))
+         (s2 (p9-check s1 "f64 +0.0 materialized as one movi v.2d, #0" (fx> movi 0) "no movi #0")))
+    (p9-check (p9-check s2 "f64 1.0/-1.0/2.5 materialized as one fmov d, #imm8" (fx> fimm 0) "no fmov #imm")
+      "f64 inf/NaN/0.1 loaded from the data pool via adrp + add + ldur d" (fx> pool 0) (str pool))))
+
+;; Compile the exhaustive fcmp probe and run it under qemu: exit 0 means all 14 x 81 x {br, select} results match.
+(def- p9-test-fcmp ((st any) (od str) (qemu str) (tmp str)) -> any (!io !fs !exec)
+  (let* ((air-file (cat tmp "/fcmp.aln"))
+         (elf (cat tmp "/fcmp.elf"))
+         (_w (write-file air-file (p9-fcmp-air)))
+         (r (sys-exec (list "build/alien-compiler" "--call" "xa-be-a64-emit-air-raw-elf"
+                            "--aln-file-arg" air-file "--out-elf" elf) ""))
+         (s0 (p9-check st "compile 14-predicate x 81-pair l.fcmp probe to AArch64 ELF" (fx= (nth 0 r) 0) (nth 2 r))))
+    (if (not (fx= (nth 0 r) 0))
+      s0
+      (let* ((_ch (p9-sh (cat "chmod +x \"" elf "\"")))
+             (s1 (if (fx= (len od) 0)
+                   (p9-record s0 "SKIP" "fcmp probe disassembly: aarch64 objdump not found")
+                   (p9-fcmp-disasm s0 od elf))))
+        (if (fx= (len qemu) 0)
+          (p9-record s1 "SKIP" "fcmp NaN/+-0/+-inf semantics under QEMU: qemu-aarch64 not found")
+          (let ((rq (p9-sh (cat "timeout 60 \"" qemu "\" \"" elf "\""))))
+            (p9-check s1 "l.fcmp branch + select == IEEE-754 reference on +-0/+-1/+-inf/NaN/0.1/2.5 (QEMU)"
+              (fx= (nth 0 rq) 0) (cat "first failing probe code " (str (nth 0 rq))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Alien-level f64 compare + NHR/arena/GC parity programs
+;;; ---------------------------------------------------------------------------
+
+;; Alien program printing branch- and value-context f64 compares over +-0, +-1, +-inf, NaN, 0.1 and 2.5.
+(def- p9-cmp-src () -> str
+  (cat "(def- fv ((i i64)) -> f64\n"
+       "  (cond ((fx= i 0) 0.0) ((fx= i 1) (f64* -1.0 0.0)) ((fx= i 2) 1.0) ((fx= i 3) -1.0)\n"
+       "        ((fx= i 4) (f64/ 1.0 0.0)) ((fx= i 5) (f64/ -1.0 0.0)) ((fx= i 6) (f64/ 0.0 0.0))\n"
+       "        ((fx= i 7) 2.5) (t 0.1)))\n"
+       "(def- bs ((b bool)) -> str (if b \"1\" \"0\"))\n"
+       "(def- br-bits ((a f64) (b f64)) -> str\n"
+       "  (cat (if (f64< a b) \"1\" \"0\") (if (or (f64< a b) (f64= a b)) \"1\" \"0\") (if (f64> a b) \"1\" \"0\")\n"
+       "       (if (or (f64> a b) (f64= a b)) \"1\" \"0\") (if (f64= a b) \"1\" \"0\") (if (not (f64= a b)) \"1\" \"0\")\n"
+       "       (if (not (f64< a b)) \"1\" \"0\") (if (not (f64> a b)) \"1\" \"0\")))\n"
+       "(def- val-bits ((a f64) (b f64)) -> str\n"
+       "  (let ((lt (f64< a b)) (gt (f64> a b)) (eq (f64= a b)))\n"
+       "    (cat (bs lt) (bs (or lt eq)) (bs gt) (bs (or gt eq)) (bs eq) (bs (not eq)))))\n"
+       "(def- row ((i i64) (j i64) (acc str)) -> str\n"
+       "  (if (fx>= j 9) acc (row i (fx+ j 1) (cat acc (br-bits (fv i) (fv j)) \":\" (val-bits (fv i) (fv j)) \" \"))))\n"
+       "(def- rows ((i i64)) -> i64 !io\n"
+       "  (if (fx>= i 9) 0 (progn (print (row i 0 \"\")) (rows (fx+ i 1)))))\n"
+       "(rows 0)\n"))
+
+;; Alien program exercising NHR leaves (recursive `fib`, list `walk`) under allocating callers, an arena and GC churn.
+(def- p9-nhr-src () -> str
+  (cat "(def- fib ((n i64)) -> i64 (if (fx< n 2) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))\n"
+       "(def- mix ((a i64) (b i64)) -> i64 (fxand (fxxor (fx* a 31) b) 1048575))\n"
+       "(def- walk ((xs (list i64)) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (walk (cdr xs) (mix (fx+ acc (fib 9)) (car xs)))))\n"
+       "(def- build ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+       "  (if (fx>= i n) acc (build (fx+ i 1) n (cons (fx+ i (fib (fxand i 7))) acc))))\n"
+       "(def- churn ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx= k 0) acc (churn (fx- k 1) (mix acc (walk (build 0 300 nil) k)))))\n"
+       "(def- in-arena ((n i64)) -> i64 (with-arena (walk (build 0 n nil) 7)))\n"
+       "(def- keep ((k i64) (acc (list i64))) -> (list i64)\n"
+       "  (if (fx= k 0) acc (keep (fx- k 1) (cons (fib (fxand k 15)) (build 0 20 acc)))))\n"
+       "(print (fib 22))\n"
+       "(print (churn 400 1))\n"
+       "(print (in-arena 5000))\n"
+       "(print (walk (keep 2000 nil) 3))\n"))
+
+;; Build `src` with `flags` for `tgt` into `out`; returns (rc stdout stderr).
+(def- p9-build ((src str) (flags any) (tgt str) (out str)) -> any !exec
+  (sys-exec (append (list "build/alien" "--file" src "--target" tgt "--out-elf" out) flags) ""))
+
+;; Run the AArch64 build of `src` for each flag set in `cfgs` under QEMU, returning `(ok-p detail)` versus `want`.
+(def- p9-a64-runs ((qemu str) (src str) (tmp str) (tag str) (cfgs any) (i i64) (want str)) -> any !exec
+  (if (null cfgs)
+    (list t "")
+    (let* ((bin (cat tmp "/" tag "_a64_" (str i)))
+           (rb (p9-build src (car cfgs) "aarch64-linux" bin))
+           (rq (if (fx= (nth 0 rb) 0) (p9-sh (cat "timeout 120 \"" qemu "\" \"" bin "\"")) (list 1 "" (nth 2 rb)))))
+      (if (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) want))
+        (p9-a64-runs qemu src tmp tag (cdr cfgs) (fx+ i 1) want)
+        (list nil (cat "config " (str i) " rc=" (str (nth 0 rq)) " " (s/trunc (cat (nth 1 rq) (nth 2 rq)) 300 "...")))))))
+
+;; Differential parity of program `src`: x86-64 -O2 == alien-eval == AArch64 -O1 == -O2 == -O2 GC64K (QEMU).
+(def- p9-parity ((st any) (qemu str) (tmp str) (tag str) (src-text str) (label str)) -> any (!io !fs !exec)
+  (let* ((src (cat tmp "/" tag ".aln"))
+         (_w (write-file src src-text))
+         (xbin (cat tmp "/" tag "_x64"))
+         (rx (p9-build src (list "-O2") "x86-64-linux" xbin))
+         (ox (if (fx= (nth 0 rx) 0) (sys-exec (list xbin) "") (list 1 "" (nth 2 rx))))
+         (re (sys-exec (list "build/alien-eval" "--eval-file" src) ""))
+         (ev-ok (and (fx= (nth 0 re) 0) (s/starts-with (nth 1 re) (nth 1 ox))))
+         (s0 (p9-check st (cat label ": x86-64 -O2 output == alien-eval")
+               (and (fx= (nth 0 ox) 0) (fx> (len (nth 1 ox)) 0) ev-ok)
+               (s/trunc (cat (nth 1 ox) " | " (nth 1 re) (nth 2 re)) 300 "..."))))
+    (if (fx= (len qemu) 0)
+      (p9-record s0 "SKIP" (cat label ": AArch64 QEMU parity: qemu-aarch64 not found"))
+      (let ((r (p9-a64-runs qemu src tmp tag (list (list "-O1") (list "-O2") (list "-O2" "--gc-size" "65536")) 0 (nth 1 ox))))
+        (p9-check s0 (cat label ": AArch64 -O1 == -O2 == -O2 GC64K == x86-64 (QEMU)") (nth 0 r) (nth 1 r))))))
+
+;; "1" for true, "0" for false.
+(def- p9-b ((x bool)) -> str (if x "1" "0"))
+
+;; Reference text of the compare program from the rank table (`row` output format, 8 branch + 6 value bits per pair).
+(def- p9-cmp-ref-row ((ra i64) (vs any) (acc str)) -> str
+  (if (null vs)
+    acc
+    (let* ((rb (car vs))
+           (lt (p9-pred-ref "olt" ra rb)) (le (p9-pred-ref "ole" ra rb)) (gt (p9-pred-ref "ogt" ra rb))
+           (ge (p9-pred-ref "oge" ra rb)) (eq (p9-pred-ref "oeq" ra rb))
+           (bits (cat (p9-b lt) (p9-b le) (p9-b gt) (p9-b ge) (p9-b eq) (p9-b (not eq)) (p9-b (not lt)) (p9-b (not gt))
+                      ":" (p9-b lt) (p9-b le) (p9-b gt) (p9-b ge) (p9-b eq) (p9-b (not eq)))))
+      (p9-cmp-ref-row ra (cdr vs) (cat acc bits " ")))))
+
+;; Expected compare-program stdout for the value order of `p9-cmp-src` (+0 -0 1 -1 +inf -inf NaN 2.5 0.1).
+(def- p9-cmp-ref ((rs any) (all any) (acc str)) -> str
+  (if (null rs) acc (p9-cmp-ref (cdr rs) all (cat acc (p9-cmp-ref-row (car rs) all "") "\n"))))
+
+;; Alien-level f64 compare semantics: x86-64 output equals the IEEE reference table, then cross-target parity.
+(def- p9-test-cmp-parity ((st any) (qemu str) (tmp str)) -> any (!io !fs !exec)
+  (let* ((ranks (list 2 2 4 1 6 0 -1 5 3))
+         (want (p9-cmp-ref ranks ranks ""))
+         (src (cat tmp "/cmpref.aln"))
+         (_w (write-file src (p9-cmp-src)))
+         (xbin (cat tmp "/cmpref_x64"))
+         (rx (p9-build src (list "-O2") "x86-64-linux" xbin))
+         (ox (if (fx= (nth 0 rx) 0) (sys-exec (list xbin) "") (list 1 "" (nth 2 rx))))
+         (s0 (p9-check st "f64 <,<=,>,>=,==,!= (branch + value) on +-0/+-inf/NaN == IEEE reference (x86-64)"
+               (equal (nth 1 ox) want) (s/trunc (cat (nth 1 ox) (nth 2 ox)) 300 "..."))))
+    (p9-parity s0 qemu tmp "cmp" (p9-cmp-src) "f64 compares")))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. MIR dump + object checks (NHR frames, peepholes, ELF/Mach-O relocations)
+;;; ---------------------------------------------------------------------------
+
+;; Return the counted-GC-slot field of the MIR dump entry whose body calls its own label (`bl "<lbl>"`), or -1.
+(def- p9-self-rec-ngc ((lines any) (cur-lbl str) (cur-ngc i64) (found i64)) -> i64
+  (cond
+    ((null lines) found)
+    ((s/starts-with (car lines) "(\"xfn_")
+     (let* ((parts (s/split-ws (car lines)))
+            (lbl (sub (nth 0 parts) 1 (len (nth 0 parts)))))
+       (p9-self-rec-ngc (cdr lines) lbl (int (nth 1 parts)) found)))
+    ((and (fx> (len cur-lbl) 0) (equal (car lines) (cat "(bl " cur-lbl ")")))
+     (p9-self-rec-ngc (cdr lines) cur-lbl cur-ngc (if (fx> cur-ngc found) cur-ngc found)))
+    (t (p9-self-rec-ngc (cdr lines) cur-lbl cur-ngc found))))
+
+;; NHR: the recursive leaf `fib` keeps no counted GC frame (n-gc 0 in the AArch64 -O2 MIR dump) while the program still
+;; allocates around it; the bool-returning `f64<` boxes through one `csel ... mi` (cset/cmp fused after sinking).
+(def- p9-test-mir ((st any) (tmp str)) -> any (!io !fs !exec)
+  (let* ((src (cat tmp "/nhrdump.aln"))
+         (dump (cat tmp "/nhrdump.mir"))
+         (_w (write-file src (cat (p9-nhr-src) "(def- blt ((a f64) (b f64)) -> bool (f64< a b))\n"
+                                  "(print (blt (f64 (fib 3)) 2.5))\n")))
+         (r (sys-exec (list "build/alien-compiler" "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" src "--arg" dump) ""))
+         (txt (if (fx= (nth 0 r) 0) (read-file dump) ""))
+         (lines (s/split-lines txt))
+         (ngc (p9-self-rec-ngc lines "" 0 -1))
+         (s0 (p9-check st "NHR: self-recursive leaf `fib` drops its counted GC frame (n-gc 0)" (fx= ngc 0)
+               (cat "n-gc=" (str ngc) " " (nth 2 r))))
+         (s1 (p9-check s0 "NHR: allocating callers keep counted GC frames" (s/contains txt "(bl \"rt_alloc\")") "no rt_alloc"))
+         (fused (fx> (p9-count (cat "cat \"" dump "\"") "^\\(csel [0-9]+ [0-9]+ [0-9]+ \"mi\"\\)$") 0)))
+    (p9-check s1 "bool f64< boxing fuses cset + cmp #0 + csel into one csel ... mi" fused "no csel mi")))
+
+;; Library source with f64 constants of every materialization class plus peephole-friendly integer code.
+(def- p9-lib-src () -> str
+  (cat "(def lerp3 ((a f64) (b f64)) -> f64 (f64+ a (f64* (f64- b a) 0.3333333333333333)))\n"
+       "(def scale3 ((a f64)) -> f64 (f64+ (f64* a 3.0) 0.0))\n"
+       "(def pick ((a f64) (b f64)) -> f64 (if (f64< a b) (f64* a -2.5) (f64+ b 1.0)))\n"
+       "(def zsum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (zsum (cdr xs) (if (fx= (car xs) 0) acc (fx+ acc 1)))))\n"
+       "(export-c \"p9_lerp3\" lerp3 ((a f64) (b f64)) -> f64)\n"
+       "(export-c \"p9_scale3\" scale3 ((a f64)) -> f64)\n"
+       "(export-c \"p9_pick\" pick ((a f64) (b f64)) -> f64)\n"))
+
+;; One object target check: build, parse headers, and require fmov #imm, movi/fmov-xzr zero and pool relocations.
+(def- p9-obj-one ((st any) (od str) (tmp str) (src str) (tgt str) (reloc-pat str)) -> any (!io !exec)
+  (let* ((o (cat tmp "/lib_" tgt ".o"))
+         (r (sys-exec (list "build/alien" "--file" src "-O2" "--lib" "--target" tgt "--out-obj" o) ""))
+         (dc (cat "\"" od "\" -dr \"" o "\""))
+         (hdr-ok (and (fx= (nth 0 r) 0) (fx= (nth 0 (p9-sh (cat "\"" od "\" -h \"" o "\" >/dev/null"))) 0)))
+         (fimm (if hdr-ok (p9-count dc "fmov\\s+d[0-9]+, #") 0))
+         (zero (if hdr-ok (p9-count dc "movi\\s+v[0-9]+\\.2d, #0x0") 0))
+         (pool (if hdr-ok (p9-count (cat dc " | grep -A4 -E 'adrp\\s+x16' | grep -B3 -E 'ldur\\s+d[0-9]+, \\[x16\\]'") reloc-pat) 0)))
+    (p9-check st (cat tgt " object: valid headers, fmov #imm, movi #0, pool " reloc-pat " + ldur d")
+      (and hdr-ok (fx> fimm 0) (fx> zero 0) (fx> pool 0))
+      (cat "rc=" (str (nth 0 r)) " fimm=" (str fimm) " zero=" (str zero) " pool=" (str pool) " " (nth 2 r)))))
+
+;; ELF (Linux, Android) and Mach-O (Darwin, iOS simulator) objects carry the f64 constant forms with correct relocations.
+(def- p9-test-objs ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
+  (if (fx= (len od) 0)
+    (p9-record st "SKIP" "ELF + Mach-O object checks: aarch64 objdump not found")
+    (let* ((src (cat tmp "/p9lib.aln"))
+           (_w (write-file src (p9-lib-src)))
+           (s1 (p9-obj-one st od tmp src "aarch64-linux" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC"))
+           (s2 (p9-obj-one s1 od tmp src "aarch64-linux-android" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC"))
+           (s3 (p9-obj-one s2 od tmp src "aarch64-apple-darwin" "PAGE21|PGOFF12")))
+      (p9-obj-one s3 od tmp src "aarch64-apple-ios-sim" "PAGE21|PGOFF12"))))
+
+;; Peephole disassembly on a linked AArch64 ELF of the NHR program: cbz/cbnz zero tests and ldp/stp pairs survive.
+(def- p9-test-peep-disasm ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
+  (if (fx= (len od) 0)
+    (p9-record st "SKIP" "peephole disassembly: aarch64 objdump not found")
+    (let* ((src (cat tmp "/peep.aln"))
+           (bin (cat tmp "/peep_a64"))
+           (_w (write-file src (p9-nhr-src)))
+           (rb (p9-build src (list "-O2") "aarch64-linux" bin))
+           (dc (p9-dis-cmd od bin))
+           (cbz (if (fx= (nth 0 rb) 0) (p9-count dc "\\scbn?z\\s") 0))
+           (ldp (if (fx= (nth 0 rb) 0) (p9-count dc "\\s(ldp|stp)\\s+x") 0))
+           (self (if (fx= (nth 0 rb) 0) (p9-count dc "mov\\s+(x[0-9]+), \\1$") 0)))
+      (p9-check st "AArch64 -O2 ELF: cbz/cbnz + ldp/stp present and zero `mov xA, xA`"
+        (and (fx> cbz 0) (fx> ldp 0) (fx= self 0))
+        (cat "cbz=" (str cbz) " ldp/stp=" (str ldp) " self-mov=" (str self) " " (nth 2 rb))))))
+
+;; Run every P9-C1 check, print the summary, and exit 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((od (p9-find-objdump))
+         (qemu (p9-find-qemu))
+         (tmp (s/trim (nth 1 (p9-sh "mktemp -d /tmp/p9_a64_opt.XXXXXX")))))
+    (print "=== P9-C1: AArch64 Peephole, NHR & f64 Constant Parity Suite ===")
+    (let* ((s0 (list 0 0 0))
+           (s1 (p9-test-fcmp s0 od qemu tmp))
+           (s2 (p9-test-cmp-parity s1 qemu tmp))
+           (s3 (p9-parity s2 qemu tmp "nhr" (p9-nhr-src) "NHR leaves + allocating callers + arena + GC churn"))
+           (s4 (p9-test-mir s3 tmp))
+           (s5 (p9-test-objs s4 od tmp))
+           (s6 (p9-test-peep-disasm s5 od tmp))
+           (_rm (p9-sh (cat "rm -rf \"" tmp "\""))))
+      (print (cat "=== SUMMARY: PASS=" (str (nth 0 s6)) " FAIL=" (str (nth 1 s6)) " SKIP=" (str (nth 2 s6)) " ==="))
+      (if (fx> (nth 1 s6) 0) 1 0))))

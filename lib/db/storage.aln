@@ -1,0 +1,1010 @@
+;;; lib/db/storage.aln -- Durable embedded file storage (Tier 0 memory, Tier 1 WAL, Tier 2 sync)
+;;; Effects: !fs !fs-ro !try. Implements manifest-selected immutable epoch-paired ckpt.<E>/wal.<E>
+;;; files, post-torn-tail automatic epoch rollover E -> E+1, uncertain-write fencing, and auto-ckpt.
+;;; Tier 2 adds a persistent WAL fd, fd-write-append, fallocate KEEP_SIZE extents, fdatasync, flock, group-commit.
+
+(module db.storage
+  (export
+    DurabilityMode DurableMemory DurableWalBuffered DurableTier2Sync
+    DiskDb make-diskdb diskdb-p diskdb-dir diskdb-mode diskdb-epoch diskdb-wal-bytes
+    diskdb-ckpt-thresh diskdb-engine diskdb-crc-tbl diskdb-wal-fd diskdb-lock-fd
+    diskdb-wal-scratch diskdb-wal-alloc-end diskdb-last-ckpt-err
+    diskdb-snap diskdb-fenced-p disk-db-ckpt-failed-p disk-db-last-ckpt-err
+    DiskTxnOut DiskTxnOk DiskTxnErr
+    disk-db-create disk-db-open disk-db-open-mode disk-db-exec-txn disk-db-exec-txn-checked
+    disk-db-begin-si disk-db-commit-si-checked disk-db-release-si
+    disk-db-exec-batch-checked disk-db-checkpoint disk-db-close
+    disk-db-read-ckpt-mmap disk-db-exec-batch-uring
+    disk-db-put-row-fast)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.wal :as wal)
+
+  ;; Explicit durability tier: memory only, WAL buffered (no fsync), or Tier 2 with real fdatasync.
+  (data DurabilityMode
+    (DurableMemory)
+    (DurableWalBuffered)
+    (DurableTier2Sync))
+
+  ;; Live embedded database handle with persistent lock-fd and optional open WAL fd.
+  (struct DiskDb
+    (dir str)
+    (mode DurabilityMode)
+    (epoch i64)
+    (wal-bytes i64)
+    (ckpt-thresh i64)
+    (engine st/DbEngine)
+    (crc-tbl i64-vec)
+    (wal-fd i64)
+    (lock-fd i64)
+    (wal-scratch u8-vec)
+    (wal-alloc-end i64)
+    (last-ckpt-err str))
+
+  ;; Outcome of a durable transaction always returning the updated (possibly FENCED) DiskDb handle.
+  (data (DiskTxnOut a)
+    (DiskTxnOk (db DiskDb) (val a))
+    (DiskTxnErr (db DiskDb) (err dbt/DbErr)))
+
+  ;; Outcome of one checkpoint handover E -> E+1: done at E+1; FENCED after a failure it can neither undo nor resolve
+  ;; (old WAL fd closed, every epoch file kept for recovery); or failed with MANIFEST at E and the handle unchanged.
+  (data CkptOut
+    (CkptDone (db DiskDb))
+    (CkptFenced (db DiskDb) (err dbt/DbErr))
+    (CkptFailed (err dbt/DbErr)))
+
+  ;; Recovered manifest replay state: snapshot, epoch, valid WAL end offset, and torn-tail rollover flag.
+  (struct ManifestRec
+    (snap st/DbSnap)
+    (epoch i64)
+    (wal-off i64)
+    (needs-rollover bool))
+
+  ;; Encoded single batch transaction: updated engine, boolean return, and serialized WAL frame bytes.
+  (struct EncodedTxn
+    (eng st/DbEngine)
+    (ret bool)
+    (frame str))
+
+  ;; Queued batch transaction record prior to arena-based WAL frame encoding.
+  (struct BatchRec
+    (snap st/DbSnap)
+    (lsn i64)
+    (txid i64)
+    (ops (list st/TxnOp)))
+
+  ;; Return the current committed immutable DbSnap from handle ddb.
+  (def diskdb-snap ((ddb DiskDb)) -> st/DbSnap
+    (st/dbengine-snap (diskdb-engine ddb)))
+
+  ;; Return t iff the embedded writer handle has been fenced after an uncertain I/O error.
+  (def diskdb-fenced-p ((ddb DiskDb)) -> bool
+    (st/dbengine-fenced (diskdb-engine ddb)))
+
+  ;; Return t iff the last automatic checkpoint on handle ddb failed (cleared on the next successful checkpoint).
+  (def disk-db-ckpt-failed-p ((ddb DiskDb)) -> bool
+    (fx> (len (diskdb-last-ckpt-err ddb)) 0))
+
+  ;; Return the error message from the last failed automatic checkpoint on handle ddb, or "" when none is pending.
+  (def disk-db-last-ckpt-err ((ddb DiskDb)) -> str
+    (diskdb-last-ckpt-err ddb))
+
+  ;; Extract a guaranteed non-empty error description from a checkpoint DbErr.
+  (def- ckpt-err-msg ((e dbt/DbErr)) -> str
+    (let ((m (dbt/db-err-msg e)))
+      (if (fx> (len m) 0) m "checkpoint failed")))
+
+  ;; Return a copy of ddb recording a sticky checkpoint error message.
+  (def- ddb-with-ckpt-err ((ddb DiskDb) (msg str)) -> DiskDb
+    (make-diskdb (diskdb-dir ddb) (diskdb-mode ddb) (diskdb-epoch ddb) (diskdb-wal-bytes ddb)
+                 (diskdb-ckpt-thresh ddb) (diskdb-engine ddb) (diskdb-crc-tbl ddb)
+                 (diskdb-wal-fd ddb) (diskdb-lock-fd ddb) (diskdb-wal-scratch ddb)
+                 (diskdb-wal-alloc-end ddb) msg))
+
+  ;; Build a joined file path inside directory dir.
+  (def- pjoin ((dir str) (name str)) -> str (cat dir "/" name))
+
+  ;; Build epoch-named checkpoint path.
+  (def- ckpt-path ((dir str) (ep i64)) -> str (pjoin dir (cat "ckpt." (str ep) ".adbc")))
+
+  ;; Build epoch-named WAL path.
+  (def- wal-path ((dir str) (ep i64)) -> str (pjoin dir (cat "wal." (str ep) ".adbw")))
+
+  ;; Sentinel fd value meaning no persistent fd is open.
+  (def- NO-FD () -> i64 -1)
+
+  ;; Perform a checked file write wrapped in xa-try, surfacing I/O failures as DbErrIo.
+  (def- safe-write ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (bytes-write-file data path 420))))
+      ((res/Ok _) (res/Ok t))
+      ((res/Err msg) (res/Err (dbt/DbErrIo (cat "write failed: " path ": " msg))))))
+
+  ;; Write data to path via fd-open + fd-pwrite + fd-fdatasync + fd-close for crash safety.
+  (def- safe-write-durable ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (let ((fd (fd-open path 22 420)))
+      (if (< fd 0)
+        (res/Err (dbt/DbErrIo (cat "open failed: " path ": errno=" (str (fx* fd -1)))))
+        (let ((wrc (fd-pwrite fd data 0)))
+          (if (or (< wrc 0) (not (= wrc (len data))))
+            (let ((_ (fd-close fd)))
+              (res/Err (dbt/DbErrUncertainWrite (cat "write failed: " path))))
+            (let* ((src (fd-fdatasync fd))
+                   (_ (fd-close fd)))
+              (if (< src 0)
+                (res/Err (dbt/DbErrUncertainWrite (cat "fdatasync failed: " path)))
+                (res/Ok t))))))))
+
+  ;; Choose the appropriate file-write strategy based on durability mode.
+  (def- mode-write ((mode DurabilityMode) (path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match mode
+      (DurableTier2Sync (safe-write-durable path data))
+      (_ (safe-write path data))))
+
+  ;; Perform a checked file append wrapped in xa-try, surfacing failures as DbErrUncertainWrite.
+  (def- safe-append ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (append-file path data))))
+      ((res/Ok _) (res/Ok t))
+      ((res/Err msg) (res/Err (dbt/DbErrUncertainWrite (cat "append uncertain: " path ": " msg))))))
+
+  ;; Perform a checked file read wrapped in xa-try.
+  (def- safe-read ((path str)) -> (res/Result str dbt/DbErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (read-file path))))
+      ((res/Ok s) (res/Ok s))
+      ((res/Err msg) (res/Err (dbt/DbErrIo (cat "read failed: " path ": " msg))))))
+
+  ;; Perform a checked atomic rename. sys-rename reports an OS failure (EIO, EACCES, ENOSPC, EXDEV, ...) by returning
+  ;; nil instead of raising, so a nil result is an error too; after either error dst may or may not have been replaced.
+  (def- safe-rename ((src str) (dst str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (sys-rename src dst))))
+      ((res/Ok ok) (if ok (res/Ok t) (res/Err (dbt/DbErrUncertainWrite (cat "rename failed: " src " -> " dst)))))
+      ((res/Err msg) (res/Err (dbt/DbErrUncertainWrite (cat "rename uncertain: " dst ": " msg))))))
+
+  ;; Best-effort unlink of an obsolete epoch file (ignored if already absent).
+  (def- try-unlink ((path str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-unlink path))))) t))
+
+  ;; Scan backwards from i to find the parent directory of path ("" when none).
+  (def- parent-dir-scan ((path str) (i i64)) -> str
+    (cond
+      ((fx<= i 0) "")
+      ((fx= (byte path i) 47) (sub path 0 i))
+      (t (parent-dir-scan path (fx- i 1)))))
+
+  ;; Create one path component, fsyncing its parent directory when newly created (ignoring an existing dir).
+  (def- mkdir-one ((path str)) -> bool (!fs !try)
+    (let ((r (xa-try (lambda () (sys-mkdir path)))))
+      (if (and (vecp r) (eq (vec-ref r 0) 'ok) (not (null (vec-ref r 1))))
+        (let* ((par (parent-dir-scan path (fx- (len path) 1)))
+               (_ (if (fx> (len par) 0) (fd-fsync-dir par) 0)))
+          t)
+        t)))
+
+  ;; Create dir and every missing ancestor (mkdir -p), so a nested database path works on a fresh host
+  ;; where only an outer directory exists; an uncreatable component is reported by ensure-dir.
+  (def- mkdir-parents ((dir str) (i i64)) -> bool (!fs !try)
+    (cond
+      ((fx>= i (len dir)) (mkdir-one dir))
+      ((and (fx= (at dir i) 47) (fx> i 0))
+       (let ((_ (mkdir-one (sub dir 0 i)))) (mkdir-parents dir (fx+ i 1))))
+      (t (mkdir-parents dir (fx+ i 1)))))
+
+  ;; Ensure a non-empty dir exists as a directory, creating missing ancestors, and fail closed with the real
+  ;; reason instead of letting the lock open or first checkpoint write report an opaque I/O error.
+  (def- ensure-dir ((dir str)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((_ (mkdir-parents dir 0))
+           (st (xa-try (lambda () (sys-stat dir))))
+           (info (if (and (vecp st) (eq (vec-ref st 0) 'ok)) (vec-ref st 1) nil)))
+      (cond
+        ((null info) (res/Err (dbt/DbErrIo (cat "cannot create database directory: " dir))))
+        ((null (nth 3 info)) (res/Err (dbt/DbErrIo (cat "database path is not a directory: " dir))))
+        (t (res/Ok t)))))
+
+  ;; Validate a new database path before anything is written: reject an empty path first (so "" never probes
+  ;; "/MANIFEST" on the host root), then an existing database, then create the directory and its ancestors.
+  (def- create-preflight ((dir str)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
+    (if (fx= (len dir) 0)
+      (res/Err (dbt/DbErrIo "empty database directory path"))
+      (let ((exists (xa-try (lambda () (sys-stat (pjoin dir "MANIFEST"))))))
+        (if (and (vecp exists) (eq (vec-ref exists 0) 'ok) (not (null (vec-ref exists 1))))
+          (res/Err (dbt/DbErrConflict (cat "database already exists at: " dir)))
+          (ensure-dir dir)))))
+
+  ;; Fence the engine writer after an uncertain I/O error until explicit recovery resolves state.
+  (def- fence-engine ((eng st/DbEngine)) -> st/DbEngine
+    (st/make-dbengine (st/dbengine-snap eng) (st/dbengine-history eng) (st/dbengine-min-retained-tx eng)
+                      (st/dbengine-leases eng) (st/dbengine-next-lease-id eng) t (st/dbengine-max-mem-rows eng)))
+
+  ;; Acquire an exclusive non-blocking flock on <dir>/LOCK, returning lock-fd or DbErr. Only Tier 2 needs the kernel
+  ;; lock: Tier 1 documents externally enforced single-writer ownership, so where flock is missing (ENOSYS, the Apple
+  ;; and Windows PAL stubs) it keeps the unlocked fd instead of failing every create and open.
+  (def- open-lock-fd ((dir str) (mode DurabilityMode)) -> (res/Result i64 dbt/DbErr) (!fs)
+    (let ((fd (fd-open (pjoin dir "LOCK") 6 420)))
+      (if (< fd 0)
+        (res/Err (dbt/DbErrIo (cat "lock open failed: " dir ": errno=" (str (fx* fd -1)))))
+        (let ((lk (fd-flock fd 6)))
+          (cond
+            ((= lk 0) (res/Ok fd))
+            ((and (= lk -38) (not (tier2-p mode))) (res/Ok fd))
+            ((= lk -11) (let ((_ (fd-close fd))) (res/Err (dbt/DbErrConflict (cat "database locked: " dir)))))
+            (t (let ((_ (fd-close fd))) (res/Err (dbt/DbErrIo (cat "flock failed: errno=" (str (fx* lk -1))))))))))))
+
+  ;; Open the WAL file with O_APPEND|O_WRONLY|O_CLOEXEC, returning fd or error.
+  (def- open-wal-fd ((path str)) -> (res/Result i64 dbt/DbErr) (!fs)
+    (let ((fd (fd-open path 33 420)))
+      (if (< fd 0)
+        (res/Err (dbt/DbErrIo (cat "wal open failed: " path ": errno=" (str (fx* fd -1)))))
+        (res/Ok fd))))
+
+  ;; Close a persistent WAL or lock fd if open.
+  (def- close-wal-fd ((fd i64)) -> i64 (!fs)
+    (if (< fd 0) 0 (fd-close fd)))
+
+  ;; Append data to WAL via persistent open fd, returning bytes written or error result.
+  (def- fd-safe-append ((fd i64) (data str)) -> (res/Result i64 dbt/DbErr) (!fs)
+    (let ((rc (fd-write-append fd data)))
+      (if (or (< rc 0) (not (= rc (len data))))
+        (res/Err (dbt/DbErrUncertainWrite (cat "fd-write-append failed: rc=" (str rc) " expected=" (str (len data)))))
+        (res/Ok rc))))
+
+  ;; Fsync the WAL fd to ensure durability.
+  (def- fd-safe-sync ((fd i64)) -> (res/Result bool dbt/DbErr) (!fs)
+    (let ((rc (fd-fdatasync fd)))
+      (if (< rc 0)
+        (res/Err (dbt/DbErrUncertainWrite (cat "fdatasync failed: errno=" (str (fx* rc -1)))))
+        (res/Ok t))))
+
+  ;; Fsync a directory, failing closed if negative.
+  (def- safe-fsync-dir ((dir str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (let ((rc (fd-fsync-dir dir)))
+      (if (< rc 0)
+        (res/Err (dbt/DbErrIo (cat "fsync-dir failed: " dir ": errno=" (str (fx* rc -1)))))
+        (res/Ok t))))
+
+  ;; True for the Tier 2 (real fdatasync) durability mode.
+  (def- tier2-p ((mode DurabilityMode)) -> bool
+    (match mode (DurableTier2Sync t) (_ nil)))
+
+  ;; Fsync the database directory in Tier 2 only. Tier 1 is documented as process-crash safe with no fdatasync or
+  ;; directory fsync, so it neither pays for one nor fails where fsync is missing (ENOSYS on Apple).
+  (def- mode-fsync-dir ((mode DurabilityMode) (dir str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (if (tier2-p mode) (safe-fsync-dir dir) (res/Ok t)))
+
+  ;; Size of the reserved wal-scratch buffer: 0, since a u8-vec held in the shared handle cannot be updated in place
+  ;; (value semantics would copy it per byte), so each commit encodes into one fresh exact-size nursery u8-vec instead.
+  (def- WAL-SCRATCH-SIZE () -> i64 0)
+
+  ;; Tier 2 WAL extent preallocation chunk size (256 KiB, one fallocate per ~1,700 single-row commits).
+  (def- WAL-PREALLOC-CHUNK () -> i64 262144)
+
+  ;; Tier 1 WAL extent preallocation chunk size (4 MiB). One btrfs/XFS fallocate costs about 0.2-0.5 ms whatever its
+  ;; length, so buffered commits reserve in large steps (one fallocate per ~39,000 single-row commits) and every later
+  ;; pwrite lands in already allocated blocks instead of growing the extent tree per write.
+  (def- WAL-T1-PREALLOC-CHUNK () -> i64 4194304)
+
+  ;; Rebuild the DiskDb struct with updated fields, preserving any sticky auto-checkpoint error.
+  (def- ddb-with ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64)) -> DiskDb
+    (make-diskdb (diskdb-dir ddb) (diskdb-mode ddb) ep wb
+                 (diskdb-ckpt-thresh ddb) eng (diskdb-crc-tbl ddb) wfd (diskdb-lock-fd ddb)
+                 (diskdb-wal-scratch ddb) (diskdb-wal-alloc-end ddb) (diskdb-last-ckpt-err ddb)))
+
+  ;; Create a brand-new database at dir, failing closed before any file is written on an empty path, an existing
+  ;; MANIFEST, or a directory that cannot be created (see create-preflight).
+  (def disk-db-create ((dir str) (db-uuid str) (mode DurabilityMode) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (let ((eng0 (st/db-empty-engine db-uuid max-rows))
+          (ctbl (dbt/crc32c-make-table)))
+      (match mode
+        (DurableMemory (res/Ok (make-diskdb dir mode 1 0 ckpt-thresh eng0 ctbl (NO-FD) (NO-FD)
+                                             (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))
+        (_
+         (match (create-preflight dir)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (open-lock-fd dir mode)
+              ((res/Err e) (res/Err e))
+              ((res/Ok lkfd)
+               (let* ((snap0 (st/dbengine-snap eng0))
+                      (m1 (wal/make-manifest db-uuid 1 0 0)))
+                 (match (wal/ckpt-encode snap0 1)
+                   ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                   ((res/Ok ck-bs)
+                    (match (wal/wal-header-encode db-uuid 1)
+                      ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                      ((res/Ok wh-bs)
+                       (match (wal/manifest-encode m1)
+                         ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                         ((res/Ok m-bs)
+                          (match (mode-write mode (ckpt-path dir 1) ck-bs)
+                            ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                            ((res/Ok _)
+                             (match (mode-write mode (wal-path dir 1) wh-bs)
+                               ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                               ((res/Ok _)
+                                (match (mode-write mode (pjoin dir "MANIFEST.tmp") m-bs)
+                                  ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                                  ((res/Ok _)
+                                   (match (mode-fsync-dir mode dir)
+                                     ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                                     ((res/Ok _)
+                                      (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+                                        ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                                        ((res/Ok _)
+                                         (match (mode-fsync-dir mode dir)
+                                           ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                                           ((res/Ok _)
+                                            (match (match mode (DurableMemory (res/Ok (NO-FD))) (_ (open-wal-fd (wal-path dir 1))))
+                                              ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+                                              ((res/Ok wfd)
+                                               (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl wfd lkfd
+                                                                      (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))))))))))))))))))))))))))))))
+
+  ;; Epoch named by the MANIFEST on disk, or -1 when it cannot be read or decoded. A checkpoint reads it back to learn
+  ;; whether a MANIFEST rename that reported failure took effect.
+  (def- disk-manifest-epoch ((dir str)) -> i64 (!fs-ro !try)
+    (match (safe-read (pjoin dir "MANIFEST"))
+      ((res/Err _) -1)
+      ((res/Ok m-bs)
+       (match (wal/manifest-decode m-bs)
+         ((res/Err _) -1)
+         ((res/Ok m) (wal/manifest-epoch m))))))
+
+  ;; True when path exists; a stat error counts as absent.
+  (def- path-present-p ((path str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-stat path)))))
+      (and (vecp r) (eq (vec-ref r 0) 'ok) (not (null (vec-ref r 1))))))
+
+  ;; Encode the checkpoint image of snap for epoch ep, reporting a raise (a snapshot past the 64 MiB string cap) as
+  ;; DbErrRange, so every checkpoint, including the automatic one after an acknowledged commit, fails with an error.
+  (def- ckpt-encode-safe ((snap st/DbSnap) (ep i64)) -> (res/Result str dbt/DbErr) (!try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result str dbt/DbErr) (wal/ckpt-encode snap ep))))
+      ((res/Ok r) r)
+      ((res/Err msg) (res/Err (dbt/DbErrRange (cat "checkpoint encode failed: " msg))))))
+
+  ;; Encode the E+1 checkpoint, WAL header and manifest and write ckpt.<E+1>, wal.<E+1> and MANIFEST.tmp (durably in
+  ;; Tier 2). MANIFEST still names epoch E whenever this returns an error.
+  (def- ckpt-stage ((ddb DiskDb) (new-ep i64)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (let* ((dir (diskdb-dir ddb))
+           (snap (diskdb-snap ddb))
+           (uuid (st/dbsnap-db-uuid snap))
+           (dmode (diskdb-mode ddb)))
+      (match (ckpt-encode-safe snap new-ep)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ck-bs)
+         (match (wal/wal-header-encode uuid new-ep)
+           ((res/Err e) (res/Err e))
+           ((res/Ok wh-bs)
+            (match (wal/manifest-encode (wal/make-manifest uuid new-ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok m-bs)
+               (match (mode-write dmode (ckpt-path dir new-ep) ck-bs)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (match (mode-write dmode (wal-path dir new-ep) wh-bs)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (mode-write dmode (pjoin dir "MANIFEST.tmp") m-bs)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _) (mode-fsync-dir dmode dir)))))))))))))))
+
+  ;; Finish a handover whose MANIFEST names E+1: fsync the directory (Tier 2), open wal.<E+1>, then close wal.<E> and
+  ;; drop the epoch E files. A failure here cannot be undone, so it fences the handle at E+1 and keeps every file.
+  (def- ckpt-finish ((ddb DiskDb) (old-ep i64) (new-ep i64)) -> CkptOut (!fs !try)
+    (let ((dir (diskdb-dir ddb)))
+      (match (match (mode-fsync-dir (diskdb-mode ddb) dir)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _) (open-wal-fd (wal-path dir new-ep))))
+        ((res/Ok new-wfd)
+         ;; Close old WAL fd only after new one is open and manifest committed.
+         (let* ((_ (close-wal-fd (diskdb-wal-fd ddb)))
+                (_1 (try-unlink (ckpt-path dir old-ep)))
+                (_2 (try-unlink (wal-path dir old-ep))))
+           (CkptDone (make-diskdb dir (diskdb-mode ddb) new-ep 36 (diskdb-ckpt-thresh ddb) (diskdb-engine ddb)
+                                  (diskdb-crc-tbl ddb) new-wfd (diskdb-lock-fd ddb) (diskdb-wal-scratch ddb) 0 ""))))
+        ((res/Err e)
+         (let ((_ (close-wal-fd (diskdb-wal-fd ddb))))
+           (CkptFenced (ddb-with-ckpt-err (ddb-with ddb (fence-engine (diskdb-engine ddb)) new-ep 36 (NO-FD))
+                                          (ckpt-err-msg e)) e))))))
+
+  ;; Run one crash-safe checkpoint handover E -> E+1 (see CkptOut). A MANIFEST rename that reports failure is resolved
+  ;; by reading MANIFEST back: still E with MANIFEST.tmp in place means the rename did not happen, E+1 means it landed,
+  ;; and anything else is uncertain and fences the handle.
+  (def- ckpt-handover ((ddb DiskDb)) -> CkptOut (!fs !try)
+    (let* ((dir (diskdb-dir ddb))
+           (old-ep (diskdb-epoch ddb))
+           (new-ep (fx+ old-ep 1)))
+      (match (ckpt-stage ddb new-ep)
+        ((res/Err e) (CkptFailed e))
+        ((res/Ok _)
+         (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+           ((res/Ok _) (ckpt-finish ddb old-ep new-ep))
+           ((res/Err e)
+            (let ((on-disk (disk-manifest-epoch dir)))
+              (cond
+                ((and (fx= on-disk old-ep) (path-present-p (pjoin dir "MANIFEST.tmp"))) (CkptFailed e))
+                ((fx= on-disk new-ep) (ckpt-finish ddb old-ep new-ep))
+                (t
+                 (let ((_ (close-wal-fd (diskdb-wal-fd ddb))))
+                   (CkptFenced (ddb-with-ckpt-err
+                                 (ddb-with ddb (fence-engine (diskdb-engine ddb)) old-ep (diskdb-wal-bytes ddb) (NO-FD))
+                                 (ckpt-err-msg e))
+                               e)))))))))))
+
+  ;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem. A fenced handle is refused like any
+  ;; other write. An error leaves MANIFEST at E and ddb usable. A failure that cannot be undone (after the MANIFEST
+  ;; rename, or a failed rename that leaves MANIFEST unreadable) returns a FENCED handle instead (writes refused until
+  ;; reopen, epoch files kept for crash recovery), never an error that would leave callers appending acknowledged
+  ;; commits to wal.<E>, which recovery may no longer read.
+  (def disk-db-checkpoint ((ddb DiskDb)) -> (res/Result DiskDb dbt/DbErr) (!fs !try)
+    (cond
+      ((diskdb-fenced-p ddb) (res/Err (dbt/DbErrUncertainWrite "writer fenced until recovery")))
+      (t
+       (match (diskdb-mode ddb)
+         (DurableMemory (res/Ok (ddb-with-ckpt-err ddb "")))
+         (_
+          (match (ckpt-handover ddb)
+            ((CkptDone d) (res/Ok d))
+            ((CkptFenced d _) (res/Ok d))
+            ((CkptFailed e) (res/Err e))))))))
+
+  ;; Open and recover an existing database, auto-rolling epoch E -> E+1 if a torn tail was discarded.
+  (def disk-db-open ((dir str) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (disk-db-open-mode dir max-rows ckpt-thresh (DurableWalBuffered)))
+
+  ;; Read MANIFEST, decode ckpt.<E>, and stream-replay wal.<E> in bounded chunks via fd-pread.
+  (def- recover-manifest ((dir str) (max-rows i64)) -> (res/Result ManifestRec dbt/DbErr) (!fs !fs-ro !try)
+    (match (safe-read (pjoin dir "MANIFEST"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m-bs)
+       (match (wal/manifest-decode m-bs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m)
+          (let ((ep (wal/manifest-epoch m)))
+            (match (safe-read (ckpt-path dir ep))
+              ((res/Err e) (res/Err e))
+              ((res/Ok ck-bs)
+               (match (wal/ckpt-decode ck-bs m)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ck-snap)
+                  (match (wal/wal-replay-file ck-snap ep (wal-path dir ep))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok rec)
+                     (res/Ok (make-manifestrec (wal/walrecovery-snap rec) ep
+                                               (wal/walrecovery-last-valid-off rec)
+                                               (wal/walrecovery-needs-rollover rec)))))))))))))))
+
+  ;; Open in DurableMemory mode (no lock, no WAL fd).
+  (def- open-mode-memory ((dir str) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match (recover-manifest dir max-rows)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rv)
+       (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
+              (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv))
+              (eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
+              (ddb (make-diskdb dir (DurableMemory) ep woff ckpt-thresh eng (dbt/crc32c-make-table) (NO-FD) (NO-FD)
+                                   (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))
+         (if rollp (disk-db-checkpoint ddb) (res/Ok ddb))))))
+
+  ;; Open with lock + WAL fd for Tier 1/Tier 2 durability. A discarded torn tail rolls the database to E+1, and a rollover
+  ;; that fails is an open error even past the MANIFEST rename, so an opener never receives a born-fenced handle.
+  (def- open-mode-locked ((dir str) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match (open-lock-fd dir mode)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lkfd)
+       (match (recover-manifest dir max-rows)
+         ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+         ((res/Ok rv)
+          (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
+                 (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv)))
+            (match (open-wal-fd (wal-path dir ep))
+              ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
+              ((res/Ok wfd)
+               (let* ((eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
+                      (ddb (make-diskdb dir mode ep woff ckpt-thresh eng (dbt/crc32c-make-table) wfd lkfd
+                                         (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))
+                 (if rollp
+                   (match (ckpt-handover ddb)
+                     ((CkptDone ddb2) (res/Ok ddb2))
+                     ;; The fenced handover already closed wfd; only the lock fd is still open.
+                     ((CkptFenced _ e)
+                      (let ((_l (fd-close lkfd)))
+                        (res/Err (dbt/DbErrUncertainWrite
+                                   (cat "torn-tail rollover did not complete, reopen to recover: " (dbt/db-err-msg e))))))
+                     ((CkptFailed e) (let ((_w (fd-close wfd)) (_l (fd-close lkfd))) (res/Err e))))
+                   (res/Ok ddb)))))))))))
+
+  ;; Open with explicit durability mode.
+  (def disk-db-open-mode ((dir str) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match mode
+      (DurableMemory (open-mode-memory dir max-rows ckpt-thresh))
+      (_ (open-mode-locked dir max-rows ckpt-thresh mode))))
+
+  ;; Complete a WAL commit of nbytes with the handle's WAL extent end aend, applying the auto-checkpoint threshold.
+  ;; The WAL commit is already durable, so a failed auto-checkpoint still returns DiskTxnOk with the committed handle
+  ;; and records the sticky error in last-ckpt-err (cleared on the next successful checkpoint).
+  (def- finish-wal-commit-at ((ddb DiskDb) (eng1 st/DbEngine) (ret a) (nbytes i64) (aend i64))
+      -> (DiskTxnOut a) (!fs !try)
+    (let* ((wlen (fx+ (diskdb-wal-bytes ddb) nbytes))
+           (ddb1 (make-diskdb (diskdb-dir ddb) (diskdb-mode ddb) (diskdb-epoch ddb) wlen
+                              (diskdb-ckpt-thresh ddb) eng1 (diskdb-crc-tbl ddb)
+                              (diskdb-wal-fd ddb) (diskdb-lock-fd ddb) (diskdb-wal-scratch ddb)
+                              aend (diskdb-last-ckpt-err ddb))))
+      (if (and (fx> (diskdb-ckpt-thresh ddb) 0) (fx>= wlen (diskdb-ckpt-thresh ddb)))
+        (match (disk-db-checkpoint ddb1)
+          ((res/Err e) (DiskTxnOk (ddb-with-ckpt-err ddb1 (ckpt-err-msg e)) ret))
+          ((res/Ok ddb2) (DiskTxnOk ddb2 ret)))
+        (DiskTxnOk ddb1 ret))))
+
+  ;; Complete a WAL commit after bytes have been written, applying auto-checkpoint threshold.
+  (def- finish-wal-commit ((ddb DiskDb) (eng1 st/DbEngine) (ret a) (nbytes i64))
+      -> (DiskTxnOut a) (!fs !try)
+    (finish-wal-commit-at ddb eng1 ret nbytes (diskdb-wal-alloc-end ddb)))
+
+  ;; The handle with its writer fenced after an uncertain WAL write or sync (the WAL offset is left unchanged).
+  (def- fenced-ddb ((ddb DiskDb)) -> DiskDb
+    (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb)))
+
+  ;; Tier 2 WAL extent growth after a write ending at end: once fewer than 4 KiB remain below alloc-end, reserve blocks
+  ;; through the next WAL-PREALLOC-CHUNK boundary with fd-fallocate-keep-size, so later commits write into allocated
+  ;; blocks while EOF stays at the logical WAL end (recovery, O_APPEND writes and torn-tail checks are unchanged).
+  ;; Returns the new alloc-end; a failed fallocate (ENOSYS, EOPNOTSUPP) returns -1, disabling it for the handle.
+  (def- wal-maybe-prealloc ((wfd i64) (end i64) (alloc-end i64) (chunk i64)) -> i64 (!fs)
+    (if (or (fx< alloc-end 0) (fx<= (fx+ end 4096) alloc-end))
+      alloc-end
+      (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))
+        (if (fx< (fd-fallocate-keep-size wfd end (fx- new-end end)) 0) -1 new-end))))
+
+  ;; Make a WAL write ending at end durable per tier: Tier 1 returns aend untouched; Tier 2 grows the preallocation
+  ;; (wal-maybe-prealloc) and then issues the commit's one real fdatasync. Returns the new alloc-end, or -2 when the
+  ;; fdatasync failed (the caller fences).
+  (def- wal-sync-tail ((wfd i64) (end i64) (aend i64) (sync-p bool)) -> i64 (!fs)
+    (let ((aend2 (wal-maybe-prealloc wfd end aend (if sync-p (WAL-PREALLOC-CHUNK) (WAL-T1-PREALLOC-CHUNK)))))
+      (cond
+        ((not sync-p) aend2)
+        ((fx< (fd-fdatasync wfd) 0) -2)
+        (t aend2))))
+
+  ;; True when a Tier 1 WAL pwrite failing with ENOSYS (the Apple PAL stub) at offset off may append through the path
+  ;; instead: only when the WAL file really ends at off (KEEP_SIZE preallocation never moves EOF; anything else, such
+  ;; as a zero extent left by a crash, fences the writer rather than appending past it).
+  (def- enosys-append-ok-p ((ddb DiskDb) (rc i64) (off i64)) -> bool !fs
+    (and (fx= rc -38) (not (tier2-p (diskdb-mode ddb))) (fx= (fd-size (diskdb-wal-fd ddb)) off)))
+
+  ;; Encode ops into a fresh u8-vec and pwrite it at foff (no sync). Returns bytes written, -1 (encode error),
+  ;; -3 (hard WAL ceiling exceeded), -38 (ENOSYS, see enosys-append-ok-p) or -2 (any other failed or short write).
+  (def- wal-write-u8-fast ((tbl i64-vec) (snap st/DbSnap) (flsn i64) (txid i64) (ops (list st/TxnOp))
+                           (wfd i64) (foff i64)) -> i64 (!fs)
+    (match (wal/wal-encode-txn-u8 tbl snap flsn txid ops)
+      ((res/Err _) -1)
+      ((res/Ok u8v)
+       (let ((blen (u8-vec-len u8v)))
+         (if (fx> (fx+ foff blen) (wal/WAL-HARD-CEILING))
+           -3
+           (let ((rc (fd-pwrite-u8 wfd u8v 0 blen foff)))
+             (cond
+               ((fx= rc blen) blen)
+               ((fx= rc -38) -38)
+               (t -2))))))))
+
+  ;; Fast-path single-row PUT bypassing closure, DbTxn and TxnOp allocation: db-snap-put-direct builds the published
+  ;; snapshot in one step and the WAL frame is written to the OS (and fdatasynced in Tier 2) before the commit returns.
+  (def disk-db-put-row-fast ((ddb DiskDb) (tid i64) (row dbt/DbRow))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let ((eng0 (diskdb-engine ddb)))
+      (if (st/dbengine-fenced eng0)
+        (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery"))
+        (let ((snap0 (st/dbengine-snap eng0))
+              (maxr (st/dbengine-max-mem-rows eng0)))
+          (match (st/db-snap-put-direct snap0 tid row maxr)
+            ((res/Err e) (DiskTxnErr ddb e))
+            ((res/Ok pub-snap) (put-row-commit ddb eng0 snap0 pub-snap tid row maxr)))))))
+
+  ;; Build the committed engine for a fast single PUT (SI history only while leases are pinned, pruned like
+  ;; publish-commit), then make it durable.
+  (def- put-row-commit ((ddb DiskDb) (eng0 st/DbEngine) (snap0 st/DbSnap) (pub-snap st/DbSnap) (tid i64)
+                        (row dbt/DbRow) (maxr i64))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let* ((ntx (st/dbsnap-tx-id pub-snap))
+           (pk (dbt/dbrow-pk row))
+           (leases (st/dbengine-leases eng0))
+           (has-leases (fx> (len leases) 0))
+           (hist1 (if has-leases
+                    (cons (st/make-commithistentry ntx (put (map) (cat (str tid) ":" (str pk)) t))
+                          (st/dbengine-history eng0))
+                    nil))
+           (min-ret (if has-leases (st/dbengine-min-retained-tx eng0) ntx))
+           (eng-c (st/make-dbengine pub-snap hist1 min-ret leases (st/dbengine-next-lease-id eng0) nil maxr))
+           (eng1 (if has-leases (st/db-prune-history eng-c) eng-c))
+           (mode (diskdb-mode ddb)))
+      (match mode
+        (DurableMemory (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
+        (_ (put-row-wal-fast ddb mode snap0 pub-snap eng1 tid pk row)))))
+
+  ;; Encode the PUT frame with one string builder (both CRCs by crc32c-str) and pwrite it at the WAL offset inside a
+  ;; scratch arena (the frame never outlives the write). No WAL fd, a row needing the validating encoder, or an
+  ;; allowed ENOSYS write takes the generic path.
+  (def- put-row-wal-fast ((ddb DiskDb) (mode DurabilityMode) (snap0 st/DbSnap) (pub st/DbSnap) (eng1 st/DbEngine)
+                          (tid i64) (pk i64) (row dbt/DbRow))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let ((wfd (diskdb-wal-fd ddb))
+          (total (wal/wal-put-frame-size pk row)))
+      (cond
+        ((or (< wfd 0) (fx<= total 0)) (wal-commit-single ddb eng1 t (list (st/TxnPut tid pk row))))
+        ((fx> (fx+ (diskdb-wal-bytes ddb) total) (wal/WAL-HARD-CEILING))
+         (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required")))
+        (t
+         (let* ((foff (diskdb-wal-bytes ddb))
+                (lsn (st/dbsnap-lsn pub))
+                (txid (st/dbsnap-tx-id pub))
+                (tbl (diskdb-crc-tbl ddb))
+                (rc (with-arena (fd-pwrite wfd (wal/wal-encode-put-frame tbl snap0 lsn txid tid pk row total) foff))))
+           (cond
+             ((fx= rc total)
+              (let ((aend (wal-sync-tail wfd (fx+ foff total) (diskdb-wal-alloc-end ddb) (tier2-p mode))))
+                (if (fx< aend -1)
+                  (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal fdatasync failed"))
+                  (finish-put-commit ddb mode eng1 (fx+ foff total) aend))))
+             ((enosys-append-ok-p ddb rc foff) (wal-commit-append ddb eng1 t (list (st/TxnPut tid pk row))))
+             (t (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal write failed")))))))))
+
+  ;; Publish a fast PUT whose frame ends at WAL offset wlen: the handle at eng1/wlen/aend, then the auto-checkpoint
+  ;; threshold. Because the WAL frame is already durable, a failed auto-checkpoint still returns DiskTxnOk with the
+  ;; committed handle and records the sticky error in last-ckpt-err (cleared on the next successful checkpoint).
+  (def- finish-put-commit ((ddb DiskDb) (mode DurabilityMode) (eng1 st/DbEngine) (wlen i64) (aend i64))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let* ((thr (diskdb-ckpt-thresh ddb))
+           (ddb1 (make-diskdb (diskdb-dir ddb) mode (diskdb-epoch ddb) wlen thr eng1 (diskdb-crc-tbl ddb)
+                              (diskdb-wal-fd ddb) (diskdb-lock-fd ddb) (diskdb-wal-scratch ddb)
+                              aend (diskdb-last-ckpt-err ddb))))
+      (if (and (fx> thr 0) (fx>= wlen thr))
+        (match (disk-db-checkpoint ddb1)
+          ((res/Err e) (DiskTxnOk (ddb-with-ckpt-err ddb1 (ckpt-err-msg e)) t))
+          ((res/Ok ddb2) (DiskTxnOk ddb2 t)))
+        (DiskTxnOk ddb1 t))))
+
+  ;; Commit through append-file on the WAL path: Tier 1 without a WAL fd, or after an allowed ENOSYS pwrite. Tier 2
+  ;; requires the fd; enforces hard WAL ceiling before writing; any I/O failure fences the handle.
+  (def- wal-commit-append ((ddb DiskDb) (eng1 st/DbEngine) (ret a) (ops (list st/TxnOp)))
+      -> (DiskTxnOut a) (!fs !try)
+    (let ((snap-before (diskdb-snap ddb)))
+      (match (wal/wal-encode-txn-with-table (diskdb-crc-tbl ddb) snap-before (fx+ (st/dbsnap-lsn snap-before) 1)
+                                            (fx+ (st/dbsnap-tx-id snap-before) 1) ops)
+        ((res/Err e) (DiskTxnErr ddb e))
+        ((res/Ok fbs)
+         (if (fx> (fx+ (diskdb-wal-bytes ddb) (len fbs)) (wal/WAL-HARD-CEILING))
+           (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required"))
+           (let ((wr-res (match (diskdb-mode ddb)
+                           (DurableTier2Sync (res/Err (dbt/DbErrIo "Tier 2 requires open WAL fd")))
+                           (_ (safe-append (wal-path (diskdb-dir ddb) (diskdb-epoch ddb)) fbs)))))
+             (match wr-res
+               ((res/Err e) (DiskTxnErr (fenced-ddb ddb) e))
+               ((res/Ok _) (finish-wal-commit ddb eng1 ret (len fbs))))))))))
+
+  ;; Internal WAL commit for a single transaction via a positional zero-string fd-pwrite-u8 (Tier 2: plus the extent
+  ;; growth and fdatasync of wal-sync-tail), or append-file without a WAL fd or after an allowed ENOSYS write.
+  (def- wal-commit-single ((ddb DiskDb) (eng1 st/DbEngine) (ret a) (ops (list st/TxnOp)))
+      -> (DiskTxnOut a) (!fs !try)
+    (let* ((snap-before (diskdb-snap ddb))
+           (flsn (fx+ (st/dbsnap-lsn snap-before) 1))
+           (txid (fx+ (st/dbsnap-tx-id snap-before) 1))
+           (wfd (diskdb-wal-fd ddb))
+           (foff (diskdb-wal-bytes ddb)))
+      (if (< wfd 0)
+        (wal-commit-append ddb eng1 ret ops)
+        (let ((rc (wal-write-u8-fast (diskdb-crc-tbl ddb) snap-before flsn txid ops wfd foff)))
+          (cond
+            ((fx>= rc 0)
+             (let ((aend (wal-sync-tail wfd (fx+ foff rc) (diskdb-wal-alloc-end ddb) (tier2-p (diskdb-mode ddb)))))
+               (if (fx< aend -1)
+                 (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal fdatasync failed"))
+                 (finish-wal-commit-at ddb eng1 ret rc aend))))
+            ((fx= rc -3) (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required")))
+            ((fx= rc -1)
+             (match (wal/wal-encode-txn-u8 (diskdb-crc-tbl ddb) snap-before flsn txid ops)
+               ((res/Err e) (DiskTxnErr ddb e))
+               ((res/Ok _) (DiskTxnErr ddb (dbt/DbErrIo "wal encode failed")))))
+            ((enosys-append-ok-p ddb rc foff) (wal-commit-append ddb eng1 ret ops))
+            (t (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal fd-pwrite-u8 failed"))))))))
+
+  ;; Execute a pure transaction returning updated (possibly FENCED) DiskDb handle.
+  (def (disk-db-exec-txn-checked a) ((ddb DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))
+      -> (DiskTxnOut a) (!fs !try)
+    (let ((eng0 (diskdb-engine ddb)))
+      (match (st/db-exec-txn eng0 body)
+        ((res/Err e) (DiskTxnErr ddb e))
+        ((res/Ok tup)
+         (let ((eng1 (vec-ref tup 0))
+               (ret (vec-ref tup 1))
+               (ops (vec-ref tup 2)))
+           (match (diskdb-mode ddb)
+             (DurableMemory
+              (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) ret))
+             (_ (wal-commit-single ddb eng1 ret ops))))))))
+
+  ;; Pin an SI snapshot in the disk handle and return its transaction staging context.
+  (def disk-db-begin-si ((ddb DiskDb) (now-ms i64) (lease-ms i64)) -> (pair DiskDb st/DbTxn)
+    (let* ((pr (st/db-begin-si (diskdb-engine ddb) now-ms lease-ms))
+           (ddb2 (ddb-with ddb (car pr) (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb))))
+      (cons ddb2 (cdr pr))))
+
+  ;; Commit a pinned SI transaction with the same durability and fencing rules as ordinary writes.
+  (def disk-db-commit-si-checked ((ddb DiskDb) (tx st/DbTxn) (now-ms i64))
+      -> (DiskTxnOut bool) (!fs !try)
+    (match (st/db-commit-si (diskdb-engine ddb) tx now-ms)
+      ((res/Err e) (DiskTxnErr ddb e))
+      ((res/Ok pr)
+       (let ((eng1 (car pr)) (ops (cdr pr)))
+         (match (diskdb-mode ddb)
+           (DurableMemory (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
+           (_ (wal-commit-single ddb eng1 t ops)))))))
+
+  ;; Release a pinned SI lease after rollback or disconnect.
+  (def disk-db-release-si ((ddb DiskDb) (lease-id i64)) -> DiskDb
+    (ddb-with ddb (st/db-release-lease (diskdb-engine ddb) lease-id)
+              (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb)))
+
+  ;; Convenience wrapper returning Result (pair DiskDb a) DbErr over disk-db-exec-txn-checked.
+  (def (disk-db-exec-txn a) ((ddb DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))
+      -> (res/Result (pair DiskDb a) dbt/DbErr) (!fs !try)
+    (match (disk-db-exec-txn-checked ddb body)
+      ((DiskTxnOk db2 v) (res/Ok (cons db2 v)))
+      ((DiskTxnErr _ e) (res/Err e))))
+
+  ;; Encode one WAL frame for a transaction body, returning (eng ret fbs) or error.
+  (def- encode-one-txn ((ddb DiskDb) (eng st/DbEngine) (lsn i64) (txid i64)
+                        (body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+      -> (res/Result EncodedTxn dbt/DbErr)
+    (match (st/db-exec-txn eng body)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tup)
+       (let ((eng1 (vec-ref tup 0))
+             (bret (vec-ref tup 1))
+             (ops (vec-ref tup 2)))
+         (match (wal/wal-encode-txn-with-table (diskdb-crc-tbl ddb) (st/dbengine-snap eng) lsn txid ops)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fbs) (res/Ok (make-encodedtxn eng1 bret fbs))))))))
+
+  ;; Group-commit: batch multiple txn bodies into one WAL write per 64 MiB chunk (+ ONE fdatasync in Tier 2).
+  (def disk-db-exec-batch-checked ((ddb DiskDb) (bodies (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))) -> (DiskTxnOut (list bool)) (!fs !try)
+    (cond
+      ((diskdb-fenced-p ddb)
+       (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery")))
+      ((null bodies) (DiskTxnOk ddb nil))
+      (t
+       (match (diskdb-mode ddb)
+         (DurableMemory (batch-mem-loop ddb (diskdb-engine ddb) bodies nil))
+         (_
+          (if (>= (diskdb-wal-fd ddb) 0)
+            (batch-exec-u8-loop ddb (diskdb-engine ddb) (diskdb-snap ddb) bodies nil nil)
+            (batch-encode-loop ddb (diskdb-engine ddb) (diskdb-snap ddb) bodies nil nil)))))))
+
+  ;; Largest string cat or bytes-concat can build; a batch's WAL bytes are written in chunks no larger than this.
+  (def- BATCH-CHUNK-BYTES () -> i64 67108864)
+
+  ;; Join frames and append them through wfd, returning the bytes written or -2 on a short or failed write.
+  (def- fd-append-joined ((wfd i64) (frames (list str))) -> i64 (!fs)
+    (let* ((buf (bytes-concat frames))
+           (rc (fd-write-append wfd buf)))
+      (if (or (< rc 0) (not (= rc (len buf)))) -2 rc)))
+
+  ;; Append chronological frames through wfd in chunks of at most BATCH-CHUNK-BYTES, split only between transactions
+  ;; (each one encodes to at most that cap). Each chunk is joined in its own nested arena and dropped once written, so a
+  ;; batch past the string cap needs one chunk of scratch beyond its frames. Returns the total bytes written or -2.
+  (def- fd-append-frames ((wfd i64) (frames (list str)) (cur (list str)) (cur-len i64) (n i64)) -> i64 (!fs)
+    (cond
+      ((and (not (null cur)) (or (null frames) (fx> (fx+ cur-len (len (car frames))) (BATCH-CHUNK-BYTES))))
+       (let ((rc (with-arena (fd-append-joined wfd (reverse cur)))))
+         (if (fx< rc 0) -2 (fd-append-frames wfd frames nil 0 (fx+ n rc)))))
+      ((null frames) n)
+      (t (fd-append-frames wfd (cdr frames) (cons (car frames) cur) (fx+ cur-len (len (car frames))) n))))
+
+  ;; Encode reversed batch records (newest first) into chronological frames inside the caller's arena, check hard WAL
+  ;; ceiling before writing, then write in chunks below 64 MiB and sync once. Returns bytes written, -1 on encode error,
+  ;; -3 when WAL ceiling would be exceeded (nothing written), or -2 on write/sync error.
+  (def- batch-encode-str-arena ((tbl i64-vec) (recs (list BatchRec)) (acc (list str)) (tot i64)
+                                (base-off i64) (wfd i64) (sync-p bool)) -> i64 (!fs)
+    (if (null recs)
+      (if (fx> (fx+ base-off tot) (wal/WAL-HARD-CEILING))
+        -3
+        (let ((n (if (fx<= tot (BATCH-CHUNK-BYTES))
+                   (fd-append-joined wfd acc)
+                   (fd-append-frames wfd acc nil 0 0))))
+          (cond
+            ((fx< n 0) -2)
+            (sync-p (if (< (fd-fdatasync wfd) 0) -2 n))
+            (t n))))
+      (let* ((rec (car recs))
+             (snap (batchrec-snap rec))
+             (lsn (batchrec-lsn rec))
+             (txid (batchrec-txid rec))
+             (ops (batchrec-ops rec)))
+        (match (wal/wal-encode-txn-with-table tbl snap lsn txid ops)
+          ((res/Err _) -1)
+          ((res/Ok fbs)
+           (batch-encode-str-arena tbl (cdr recs) (cons fbs acc) (fx+ tot (len fbs)) base-off wfd sync-p))))))
+
+  ;; Execute all batched txn bodies, then encode + flush the entire batch inside a scratch arena.
+  (def- batch-exec-u8-loop ((ddb DiskDb) (eng st/DbEngine) (snap st/DbSnap)
+                            (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                            (acc (list bool)) (recs (list BatchRec)))
+      -> (DiskTxnOut (list bool)) (!fs !try)
+    (if (null bs)
+      (let* ((wfd (diskdb-wal-fd ddb))
+             (sync-p (match (diskdb-mode ddb) (DurableTier2Sync t) (_ nil)))
+             (rc (with-arena
+                   (batch-encode-str-arena (diskdb-crc-tbl ddb) recs nil 0 (diskdb-wal-bytes ddb) wfd sync-p))))
+        (cond
+          ((fx>= rc 0) (finish-wal-commit ddb eng (reverse acc) rc))
+          ((fx= rc -3) (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required")))
+          ((fx= rc -1) (DiskTxnErr ddb (dbt/DbErrRange "batch wal encode failed")))
+          (t
+           (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb))
+                                 (diskdb-epoch ddb) (diskdb-wal-bytes ddb) wfd)
+                       (dbt/DbErrUncertainWrite "batch fd-write-append or fdatasync failed")))))
+      (let* ((lsn (fx+ (st/dbsnap-lsn snap) 1))
+             (txid (fx+ (st/dbsnap-tx-id snap) 1)))
+        (match (st/db-exec-txn eng (car bs))
+          ((res/Err e) (DiskTxnErr ddb e))
+          ((res/Ok tup)
+           (let ((eng1 (vec-ref tup 0))
+                 (bret (vec-ref tup 1))
+                 (ops (vec-ref tup 2)))
+             (batch-exec-u8-loop ddb eng1 (st/dbengine-snap eng1) (cdr bs)
+               (cons bret acc) (cons (make-batchrec snap lsn txid ops) recs))))))))
+
+  ;; Loop executing batch bodies in memory mode.
+  (def- batch-mem-loop ((ddb DiskDb) (eng st/DbEngine)
+                        (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                        (acc (list bool))) -> (DiskTxnOut (list bool))
+    (if (null bs)
+      (DiskTxnOk (ddb-with ddb eng (diskdb-epoch ddb) 0 (NO-FD)) (reverse acc))
+      (match (st/db-exec-txn eng (car bs))
+        ((res/Err e) (DiskTxnErr ddb e))
+        ((res/Ok tup) (batch-mem-loop ddb (vec-ref tup 0) (cdr bs) (cons (vec-ref tup 1) acc))))))
+
+  ;; Encode all txn frames, collect in list, then join them into chunks, write those and sync once.
+  (def- batch-encode-loop ((ddb DiskDb) (eng st/DbEngine) (snap st/DbSnap)
+                           (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                           (acc (list bool)) (frames (list str)))
+      -> (DiskTxnOut (list bool)) (!fs !try)
+    (if (null bs)
+      (batch-flush ddb eng acc (batch-chunks (reverse frames) nil 0 nil))
+      (let* ((lsn (fx+ (st/dbsnap-lsn snap) 1))
+             (txid (fx+ (st/dbsnap-tx-id snap) 1)))
+        (match (encode-one-txn ddb eng lsn txid (car bs))
+          ((res/Err e) (DiskTxnErr ddb e))
+          ((res/Ok et)
+           (batch-encode-loop ddb (encodedtxn-eng et) (st/dbengine-snap (encodedtxn-eng et))
+                              (cdr bs) (cons (encodedtxn-ret et) acc) (cons (encodedtxn-frame et) frames)))))))
+
+  ;; Join WAL frame strings (oldest first) into write chunks of at most BATCH-CHUNK-BYTES each, split only between
+  ;; transactions. One transaction's frames never exceed that cap, so a batch of any total size commits.
+  (def- batch-chunks ((frames (list str)) (cur (list str)) (cur-len i64) (acc (list str))) -> (list str)
+    (cond
+      ((null frames) (reverse (if (null cur) acc (cons (bytes-concat (reverse cur)) acc))))
+      ((and (not (null cur)) (fx> (fx+ cur-len (len (car frames))) (BATCH-CHUNK-BYTES)))
+       (batch-chunks frames nil 0 (cons (bytes-concat (reverse cur)) acc)))
+      (t (batch-chunks (cdr frames) (cons (car frames) cur) (fx+ cur-len (len (car frames))) acc))))
+
+  ;; Total byte length of a batch's WAL chunks.
+  (def- chunks-len ((cs (list str)) (n i64)) -> i64
+    (if (null cs) n (chunks-len (cdr cs) (fx+ n (len (car cs))))))
+
+  ;; Append each chunk through the persistent WAL fd, or append-file on Tier 1 without one; Tier 2 requires the fd.
+  (def- batch-append ((ddb DiskDb) (chunks (list str))) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (cond
+      ((null chunks) (res/Ok t))
+      ((>= (diskdb-wal-fd ddb) 0)
+       (match (fd-safe-append (diskdb-wal-fd ddb) (car chunks))
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (batch-append ddb (cdr chunks)))))
+      ((tier2-p (diskdb-mode ddb)) (res/Err (dbt/DbErrIo "Tier 2 requires open WAL fd")))
+      (t (match (safe-append (wal-path (diskdb-dir ddb) (diskdb-epoch ddb)) (car chunks))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (batch-append ddb (cdr chunks)))))))
+
+  ;; Flush the batch's WAL chunks with one write each and, in Tier 2, a single fdatasync for the whole group; enforces
+  ;; hard WAL ceiling before writing; any I/O failure fences the handle.
+  (def- batch-flush ((ddb DiskDb) (eng st/DbEngine) (acc (list bool)) (chunks (list str)))
+      -> (DiskTxnOut (list bool)) (!fs !try)
+    (let ((tot (chunks-len chunks 0)))
+      (if (fx> (fx+ (diskdb-wal-bytes ddb) tot) (wal/WAL-HARD-CEILING))
+        (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required"))
+        (let ((wr-res (match (batch-append ddb chunks)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _)
+                         (match (diskdb-mode ddb)
+                           (DurableTier2Sync (fd-safe-sync (diskdb-wal-fd ddb)))
+                           (_ (res/Ok t)))))))
+          (match wr-res
+            ((res/Err e)
+             (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb))
+                                   (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb)) e))
+            ((res/Ok _) (finish-wal-commit ddb eng (reverse acc) tot)))))))
+
+  ;; Cleanly close a database handle, closing its WAL fd and lock fd. <dir>/LOCK is never unlinked: removing it after the
+  ;; flock is released would let an opener holding the old inode lock it while the next opener creates a fresh LOCK.
+  (def disk-db-close ((ddb DiskDb)) -> bool (!fs !try)
+    (let ((_ (close-wal-fd (diskdb-wal-fd ddb)))
+          (_lk (close-wal-fd (diskdb-lock-fd ddb))))
+      t))
+
+  ;; Fast-path checkpoint read via mmap: opens file, mmaps it, reads an i64 at byte 0, and returns it.
+  ;; Wraps all I/O in xa-try to guarantee fd-close and fd-munmap on every error path.
+  (def disk-db-read-ckpt-mmap ((dir str) (ep i64)) -> (res/Result i64 dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((path (ckpt-path dir ep))
+           (fd (fd-open path 0 0)))
+      (if (< fd 0)
+        (res/Err (dbt/DbErrIo (cat "mmap open failed: " path)))
+        (let ((sz (fd-size fd)))
+          (if (< sz 8)
+            (let ((_ (fd-close fd))) (res/Err (dbt/DbErrIo (cat "mmap size too small: " path))))
+            (let* ((handle (fd-mmap-ro fd sz 0))
+                   (_ (fd-close fd)))
+              (if (< handle 0)
+                (res/Err (dbt/DbErrIo (cat "mmap failed: " path)))
+                (match (res/from-try (xa-try (lambda () -> i64 (fd-mmap-read-i64 handle 0))))
+                  ((res/Ok v)
+                   (let ((_ (fd-munmap handle))) (res/Ok v)))
+                  ((res/Err msg)
+                   (let ((_ (fd-munmap handle)))
+                     (res/Err (dbt/DbErrIo (cat "mmap read failed: " path ": " msg)))))))))))))
+
+  ;; Batch writer using io_uring (or pwrite64 fallback): writes multiple WAL frames in one batch call.
+  ;; Returns DiskTxnOut so any fenced DiskDb handle is preserved on uncertain write failure.
+  (def disk-db-exec-batch-uring ((ddb DiskDb) (frames (list str))) -> (DiskTxnOut i64) (!fs !try)
+    (cond
+      ((diskdb-fenced-p ddb)
+       (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery")))
+      ((null frames) (DiskTxnOk ddb 0))
+      (t
+       (let* ((do-sync (match (diskdb-mode ddb) (DurableTier2Sync 1) (_ 0)))
+              (wal-fd (diskdb-wal-fd ddb)))
+         (if (< wal-fd 0)
+           (DiskTxnErr ddb (dbt/DbErrIo "no open WAL fd for uring batch"))
+           (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0))))))
+
+  ;; Build sequential offsets for batch write starting at base-off.
+  (def- disk-db-build-offsets ((bufs (vec str)) (n i64) (i i64) (off i64) (acc (list i64)))
+      -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (disk-db-build-offsets bufs n (fx+ i 1) (fx+ off (len (vec-ref bufs i))) (cons off acc))))
+
+  ;; Chunked uring batch loop: writes frames in chunks of <= 1024, updating wal-bytes and fencing on error.
+  (def- disk-db-exec-batch-uring-loop ((ddb DiskDb) (frames (list str)) (wal-fd i64) (do-sync i64)
+                                       (cur-off i64) (written i64))
+      -> (DiskTxnOut i64) (!fs !try)
+    (if (null frames)
+      (DiskTxnOk (ddb-with ddb (diskdb-engine ddb) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb)) written)
+      (let* ((chunk (take-up-to-acc frames 1024 nil))
+             (rest (drop-up-to frames 1024))
+             (bufs (apply vec chunk))
+             (n (vec-len bufs))
+             (offsets (disk-db-build-offsets bufs n 0 cur-off nil))
+             (sync-now (if (null rest) do-sync 0)))
+        (match (res/from-try (xa-try (lambda () -> i64 (uring-batch-pwrite-sync wal-fd bufs (apply vec offsets) sync-now))))
+          ((res/Err msg)
+           (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                       (dbt/DbErrUncertainWrite (cat "uring batch write failed: " msg))))
+          ((res/Ok rc)
+           (if (< rc 0)
+             (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                         (dbt/DbErrUncertainWrite (cat "uring batch write failed: errno=" (str (fx* rc -1)))))
+             (disk-db-exec-batch-uring-loop ddb rest wal-fd do-sync (fx+ cur-off rc) (fx+ written rc))))))))
+
+  ;; Tail-recursive take up to n elements from a list.
+  (def- take-up-to-acc ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-up-to-acc (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drop up to n elements from a list.
+  (def- drop-up-to ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) xs (drop-up-to (cdr xs) (fx- n 1)))))
+

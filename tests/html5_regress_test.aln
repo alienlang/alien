@@ -1,0 +1,196 @@
+;;; tests/html5_regress_test.aln -- One check per adversarial-review finding against html5, html5_sanitize
+;;; and css_selector (H1-H4, M1-M4; M2 pins the current WHATWG attribute escaping the review questioned). Every
+;;; check runs under xa-try, so a reproducer that raises counts as a failure instead of aborting the run; failures
+;;; are listed by finding id.
+
+(import result :as res)
+(import html5 :as h)
+(import html5_sanitize :as sz)
+(import css_selector :as css)
+(import css_selector_parse :as cp)
+(import html5_tags :as tg)
+(import html5_ent :as ent)
+
+;; Unwraps a parse, aborting on an unexpected Err.
+(def- doc-of ((r (res/Result h/HtmlDoc str))) -> h/HtmlDoc
+  (match r ((res/Ok d) d) ((res/Err e) (error e))))
+
+;; Ok payload of a string Result, or "ERR:" plus the message.
+(def- out-of ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (cat "ERR:" e))))
+
+;; True iff a Result is Err.
+(def- (is-err? a) ((x (res/Result a str))) -> bool
+  (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Element ids of a query (empty on Err).
+(def- ids ((r (res/Result (list i64) str))) -> (list i64)
+  (match r ((res/Ok xs) xs) ((res/Err _) nil)))
+
+;; Runs one check under xa-try; returns the failure list extended with id when it raised or returned false.
+(def- probe ((id str) (th (fn () bool)) (fails (list str))) -> (list str) !try
+  (let ((rv (xa-try th)))
+    (if (and (eq (at rv 0) 'ok) (at rv 1)) fails (cons id fails))))
+
+;; True when every public node accessor treats the handle stored in word k of vv as invalid without raising. The
+;; handle is read inside, so a wide word reaches each library call directly instead of crossing a typed boundary.
+(def- invalid-at? ((doc h/HtmlDoc) (vv i64-vec) (k i64)) -> bool
+  (let ((n (i64-vec-ref vv k)) (sel (sel-p)))
+    (and (not (h/html-node? doc n)) (eq (h/html-node-kind doc n) 'invalid) (equal (h/html-tag-name doc n) "")
+         (eq (h/html-namespace doc n) 'html) (none? (h/html-attr doc n "class"))
+         (null (h/html-attrs doc n)) (null (h/html-attr-names doc n)) (fx= (h/html-parent doc n) -1)
+         (null (h/html-children doc n)) (null (h/html-element-children doc n)) (null (h/html-descendants doc n))
+         (equal (h/html-text doc n) "") (equal (h/html-text-content doc n) "")
+         (is-err? (h/html-inner-html doc n)) (is-err? (h/html-outer-html doc n))
+         (is-err? (css/css-select-within doc n sel)) (not (css/css-matches? doc n "p"))
+         (not (css/css-matches-compiled? doc n sel)))))
+
+;; invalid-at? for a single handle value.
+(def- all-invalid? ((doc h/HtmlDoc) (n i64)) -> bool
+  (invalid-at? doc (i64-vec-set (i64-vec-make 1 0) 0 n) 0))
+
+;; The compiled selector "p".
+(def- sel-p () -> cp/CssSelector
+  (match (css/css-compile "p") ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; True for an empty Option.
+(def- none? ((o (res/Option str))) -> bool
+  (match o ((res/Some _) nil) ((res/None) t)))
+
+;; Finds the arena position in [e, e+14) holding word w, or -1.
+(def- find-word ((m i64-vec) (e i64) (k i64) (w i64)) -> i64
+  (cond ((fx>= k 14) -1) ((fx= (i64-vec-ref m (fx+ e k)) w) (fx+ e k)) (t (find-word m e (fx+ k 1) w))))
+
+;; H1: fixnum-edge handles, unclamped hash ranges, and a class Bloom word equal to an old node header.
+(def- h1 ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse "<p class=k648>hi</p><p>x</p>"))))
+    (->> fails
+      (probe "H1 html-node? 2^60-1" (lambda () -> bool (not (h/html-node? doc 1152921504606846975))))
+      (probe "H1 every accessor at 2^60-1" (lambda () -> bool (all-invalid? doc 1152921504606846975)))
+      (probe "H1 every accessor at 2^60-13" (lambda () -> bool (all-invalid? doc 1152921504606846963)))
+      (probe "H1 every accessor at -1 and 48" (lambda () -> bool (and (all-invalid? doc -1) (all-invalid? doc 48))))
+      (probe "H1 html-class-bits clamps" (lambda () -> bool (fx= (h/html-class-bits "foo" -1 3) (h/html-class-bits "foo" 0 3))))
+      (probe "H1 html-id-bits clamps" (lambda () -> bool (fx= (h/html-id-bits "foo" 0 1152921504606846975) (h/html-id-bits "foo" 0 3))))
+      (probe "H1 class Bloom word is not a node header"
+        (lambda () -> bool
+          (let* ((e (match (css/css-query-one doc ".k648") ((res/Ok e) e) ((res/Err _) -1)))
+                 (q (find-word (h/html-doc-mem doc) e 1 1099511627777)))
+            (and (fx> q 0) (all-invalid? doc q))))))))
+
+;; H2: wide integers on every public integer parameter (i64-vec-ref yields a BigInt at runtime for words outside
+;; the 61-bit fixnum range while its static type stays i64).
+(def- h2 ((fails (list str))) -> (list str) !try
+  (let* ((doc (doc-of (h/html-parse "<p id=a>hi &amp; bye</p>")))
+         (vv (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 1152921504606846976) 1 -1152921504606846977))
+         (big (i64-vec-ref vv 0))
+         (neg (i64-vec-ref vv 1)))
+    (->> fails
+      (probe "H2 html-node? wide" (lambda () -> bool (and (not (h/html-node? doc big)) (not (h/html-node? doc neg)))))
+      (probe "H2 every accessor wide" (lambda () -> bool (and (invalid-at? doc vv 0) (invalid-at? doc vv 1))))
+      (probe "H2 css-parse-limited wide cap"
+        (lambda () -> bool (and (not (is-err? (cp/css-parse-limited "p" big))) (is-err? (cp/css-parse-limited "p" neg)))))
+      (probe "H2 html5_tags wide ids"
+        (lambda () -> bool (and (equal (tg/html-tag-name big) "") (fx= (tg/html-tag-props big) 0) (fx= (tg/html-tag-id "div" 0 big) 0)
+                                (fx= (tg/html-tag-id "div" neg 3) 0))))
+      (probe "H2 hash ranges wide" (lambda () -> bool (fx= (h/html-class-bits "foo" neg big) (h/html-class-bits "foo" 0 3))))
+      (probe "H2 html5_ent wide ranges"
+        (lambda () -> bool
+          (and (equal (ent/html-decode-refs "a&amp;b" neg big nil) "a&b") (ent/html-ref-needs-decode? "a&amp;b" neg big)
+               (equal (strbuf-to-str (ent/html-push-utf8 (strbuf-new 4) big)) (strbuf-to-str (ent/html-push-utf8 (strbuf-new 4) 65533)))
+               (bind (c1 _c2 used) (ent/html-entity-match "amp;" neg big) (and (fx= c1 38) (fx= used 4)))
+               (bind (cp used) (ent/html-numeric-ref "65;" neg big) (and (fx= cp 65) (fx= used 3)))))))))
+
+;; Sanitizes twice and returns (pair first second).
+(def- twice ((src str)) -> (pair str str)
+  (let ((a (out-of (sz/html-sanitize src)))) (cons a (out-of (sz/html-sanitize a)))))
+
+;; True when sanitizing src is idempotent and its output equals want (when want is not "").
+(def- idem? ((src str) (want str)) -> bool
+  (let ((p (twice src))) (and (equal (car p) (cdr p)) (or (equal want "") (equal (car p) want)))))
+
+;; H3: default html-sanitize is idempotent, including leading LF inside pre behind dropped or unwrapped nodes.
+(def- h3 ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "H3 p > button > p" (lambda () -> bool (idem? "<p><button><p>x</p></button></p>" "")))
+    (probe "H3 p > b > button > div" (lambda () -> bool (idem? "<p><b><button><div>x</div></button></b></p>" "")))
+    (probe "H3 p > marquee > div" (lambda () -> bool (idem? "<p><marquee><div>x</div></marquee></p>" "")))
+    (probe "H3 pre comment LF" (lambda () -> bool (idem? "<pre><!--c-->\nhello</pre>" "<pre>\n\nhello</pre>")))
+    (probe "H3 pre unwrapped LF" (lambda () -> bool (idem? "<pre><foo>\nhello</foo></pre>" "<pre>\n\nhello</pre>")))
+    (probe "H3 pre script LF" (lambda () -> bool (idem? "<pre><script>x</script>\nhello</pre>" "<pre>\n\nhello</pre>")))))
+
+;; H4: every URL of srcset, imagesrcset and ping is checked against the scheme allowlist.
+(def- h4 ((fails (list str))) -> (list str) !try
+  (let ((o (sz/sanitize-opts '("img" "a" "link") '("srcset" "imagesrcset" "href" "ping") '("https") nil)))
+    (->> fails
+      (probe "H4 srcset javascript/data"
+        (lambda () -> bool (equal (out-of (sz/html-sanitize-opts "<img srcset=\"javascript:alert(1) 1x, data:text/html,x 2x\">" o)) "<img>")))
+      (probe "H4 srcset later candidate"
+        (lambda () -> bool (equal (out-of (sz/html-sanitize-opts "<img srcset=\"a.png 1x,javascript:alert(1) 2x\">" o)) "<img>")))
+      (probe "H4 ping second URL"
+        (lambda () -> bool
+          (equal (out-of (sz/html-sanitize-opts "<a href=\"https://ok.example\" ping=\"https://ok.example javascript:alert(1)\">x</a>" o))
+                 "<a href=\"https://ok.example\">x</a>")))
+      (probe "H4 safe srcset kept"
+        (lambda () -> bool
+          (equal (out-of (sz/html-sanitize-opts "<img srcset=\"a.png 1x, https://x.example/b.png 2x\">" o))
+                 "<img srcset=\"a.png 1x, https://x.example/b.png 2x\">"))))))
+
+;; Builds n copies of s.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat s (rep s (fx- n 1)))))
+
+;; M1: fragment queries never return the synthetic root; of-type positions still work past 64 top-level elements.
+(def- m1 ((fails (list str))) -> (list str) !try
+  (let ((fr (doc-of (h/html-parse-fragment "<p id=p1>hi</p><span id=s1>yo</span>")))
+        (big (doc-of (h/html-parse-fragment (cat (rep "<i></i>" 70) "<b></b>")))))
+    (->> fails
+      (probe "M1 fragment * excludes root"
+        (lambda () -> bool (equal (map-tags fr (ids (css/css-query-all fr "*")) nil) (list "p" "span"))))
+      (probe "M1 fragment html selector empty" (lambda () -> bool (null (ids (css/css-query-all fr "html")))))
+      (probe "M1 fragment query-one first element"
+        (lambda () -> bool (equal (h/html-tag-name fr (match (css/css-query-one fr "*") ((res/Ok e) e) ((res/Err _) -1))) "p")))
+      (probe "M1 >64 top-level of-type"
+        (lambda () -> bool
+          (and (fx= (length (ids (css/css-query-all big "i:nth-of-type(70)"))) 1)
+               (fx= (length (ids (css/css-query-all big "i:last-of-type"))) 1)
+               (fx= (length (ids (css/css-query-all big "b:first-of-type:last-of-type"))) 1)))))))
+
+;; Maps element ids to tag names.
+(def- map-tags ((doc h/HtmlDoc) (xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-tags doc (cdr xs) (cons (h/html-tag-name doc (car xs)) acc))))
+
+;; True when compiling selector sel fails.
+(def- css-err? ((sel str)) -> bool
+  (match (css/css-compile sel) ((res/Ok _) nil) ((res/Err _) t)))
+
+;; M2 (kept): the current WHATWG serializer escapes < and > in attribute values as well as text, as parse5 8 does.
+(def- m2 ((fails (list str))) -> (list str) !try
+  (probe "M2 attribute < > escaped per current spec"
+    (lambda () -> bool
+      (equal (out-of (h/html-serialize (doc-of (h/html-parse-fragment "<a title=\"a<b>c\">x</a>")))) "<a title=\"a&lt;b&gt;c\">x</a>"))
+    fails))
+
+;; M3: whitespace is required before `of`; CR and FF count as newlines in escapes and strings.
+(def- m3 ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse "<p title=ab>x</p>"))) (cr (bytes-byte 13)) (ff (bytes-byte 12)) (lf (bytes-byte 10)))
+    (->> fails
+      (probe "M3 nth-child 2n+1of" (lambda () -> bool (and (css-err? ":nth-child(2n+1of p)") (not (css-err? ":nth-child(2n+1 of p)")))))
+      (probe "M3 nth-child 2nof" (lambda () -> bool (css-err? "p:nth-child(2nof p)")))
+      (probe "M3 escape before CR or FF" (lambda () -> bool (and (css-err? (cat ".a\\" cr "b")) (css-err? (cat ".a\\" ff "b")))))
+      (probe "M3 raw CR or FF in string" (lambda () -> bool (and (css-err? (cat "[title=\"a" cr "b\"]")) (css-err? (cat "[title=\"a" ff "b\"]")))))
+      (probe "M3 backslash CRLF continues string"
+        (lambda () -> bool (fx= (length (ids (css/css-query-all doc (cat "[title=\"a\\" cr lf "b\"]")))) 1))))))
+
+;; M4: a query whose only candidate (the last element) exhausts the work budget reports Err instead of a silent
+;; empty Ok; nested :nth-child(n of ...) costs about n^4 matching steps there.
+(def- m4 ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse (cat (rep "<i></i>" 300) "<b></b>")))))
+    (probe "M4 budget on the last candidate"
+      (lambda () -> bool (is-err? (css/css-query-all doc "b:nth-child(n of :nth-child(n of :nth-child(n of :nth-child(n of *))))")))
+      fails)))
+
+;; Runs every finding's checks and reports the failures by id.
+(def main () -> str !try
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4)))))
+    (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
+      (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

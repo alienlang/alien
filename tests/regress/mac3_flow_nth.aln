@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; template returned through nth of a list
+(module mm
+  (export m f1 f2)
+  (def f1 (x) (+ x 10))
+  (def f2 (x) (* x 3))
+
+  (defmacro m (a)
+    (nth 0 (list `(f1 ,a)))))
+(import mm :as q)
+(def f1 (x) 1000)
+(def f2 (x) 2000)
+(def main () (q/m 5))

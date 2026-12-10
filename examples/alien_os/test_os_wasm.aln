@@ -1,0 +1,988 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/test_os_wasm.aln -- Alien-First E2E test harness for compiled `alien_os.wasm`
+;;; Runs native `os_json_lite` vs `lib/json` differential checks, compiles `examples/alien_os/os_wasm.aln` via
+;;; `build_os_wasm.aln` (`--target wasm32-web -O1 --wasm-compact --wasm-no-eh`), preflights `node`
+;;; (printing `[SKIP]` if absent), and verifies all kernel/shell/idempotency invariants inside live Wasm.
+
+(import sh :as sh)
+(import json :as json)
+(import os_json_lite :as jl)
+(import os_kernel :as k)
+(import os_shell :as shell)
+(import os_snapshot :as snap)
+(import os_capstone_demo :as cap)
+
+;; Find a usable `node` executable on PATH or standard directories, or return nil.
+(def- find-node () -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+      (let* ((s (at r 1))
+             (n (len s)))
+        (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+      nil)))
+
+;; Exercise the live Wasm wire boundary with malformed, truncated, over-limit and valid requests.
+(def- node-wire-cases () -> str
+  (cat
+    "  const request = (state, cmd = 'status') => TE.encode(JSON.stringify({state, cmd}));\n"
+    "  const rejectState = (bytes, label) => {\n"
+    "    const r = callWasm(exp, exp.os_step_json, bytes, 16);\n"
+    "    const j = JSON.parse(r.text);\n"
+    "    assert(r.resized && j.ok === false && !('state' in j), label);\n"
+    "    assert.match(j.output, /^ERR_STATE:/, label);\n"
+    "  };\n"
+    "  const validReqJson = JSON.stringify({state: boot.state, cmd: 'status'});\n"
+    "  assert.strictEqual(JSON.parse(callWasm(exp, exp.os_step_json, TE.encode(validReqJson), 65536).text).ok, true, 'valid baseline');\n"
+    "  rejectState(TE.encode('{'), 'truncated JSON');\n"
+    "  rejectState(TE.encode('[]'), 'non-object request');\n"
+    "  rejectState(TE.encode('['.repeat(64) + ']'.repeat(64)), 'deeply nested JSON');\n"
+    "  // Single-fault envelope mutations wrapping valid boot.state so each rejects only for the tested check.\n"
+    "  rejectState(TE.encode(validReqJson.slice(0, -1) + ',\"cmd\":\"reset\"}'), 'duplicate envelope key');\n"
+    "  const o1Marker = '\"o1\":{';\n"
+    "  const o1Idx = validReqJson.indexOf(o1Marker);\n"
+    "  assert(o1Idx > 0, 'o1 object entry located in boot state');\n"
+    "  const dupObjWire = validReqJson.slice(0, o1Idx) + '\"o1\":' + JSON.stringify(boot.state.objects.o1) + ',' + validReqJson.slice(o1Idx);\n"
+    "  assert(JSON.parse(dupObjWire).state.objects.o1.id === 'o1', 'standard JSON.parse accepts dup object key');\n"
+    "  rejectState(TE.encode(dupObjWire), 'duplicate object key in state via os_step_json');\n"
+    "  rejectState(TE.encode(validReqJson.slice(0, -1) + ',\"extra\":0}'), 'unknown request key with state');\n"
+    "  rejectState(TE.encode('{\"cmd\":\"status\",\"extra\":0}'), 'unknown request key without state');\n"
+    "  const utf8Good = TE.encode(JSON.stringify({state: boot.state, cmd: 'status_UTF8X'}));\n"
+    "  assert.strictEqual(JSON.parse(callWasm(exp, exp.os_step_json, utf8Good, 65536).text).ok, true, 'UTF-8 baseline');\n"
+    "  const badUtf8 = utf8Good.slice();\n"
+    "  const badUtf8Idx = Buffer.from(badUtf8).indexOf('UTF8X');\n"
+    "  assert(badUtf8Idx > 0, 'cmd marker located');\n"
+    "  badUtf8[badUtf8Idx + 4] = 0xff;\n"
+    "  rejectState(badUtf8, 'malformed UTF-8 inside cmd of valid request');\n"
+    "  rejectState(request({audit: 123}), 'partial snapshot');\n"
+    "  rejectState(request(boot.state, []), 'wrong command type');\n"
+    "  // Wasm rejects >64 KiB commands at the wire envelope (ERR_STATE:, ok=false, no state); native shell returns ERR_SIZE:.\n"
+    "  rejectState(request(boot.state, ' '.repeat(65537)), 'oversized command');\n"
+    "  rejectState(request({...boot.state, fs: {'/sample': []}}), 'non-string file');\n"
+    "  rejectState(request({...boot.state, fs: {'/sample': 'file', '/sample/child': 'file'}}), 'file ancestor');\n"
+    "  rejectState(request({...boot.state, fs: {'/sample/../sample': 'file'}}), 'non-canonical path');\n"
+    "  rejectState(request({...boot.state, fs: {'/sample': 'x'.repeat(65537)}}), 'per-file limit');\n"
+    "  rejectState(new Uint8Array(2097153).fill(32), 'oversized request');\n"
+    "  const largeFs = Object.fromEntries(Array.from({length: 3}, (_, i) => ['/sample/f' + i, '\\x01'.repeat(65536)]));\n"
+    "  rejectState(request({...boot.state, fs: largeFs}, 'reset'), 'encoded input snapshot limit even on reset');\n"
+    "  const stillValid = request(boot.state, 'status' + ' '.repeat(65530));\n"
+    "  const p = (cap) => callWasm(exp, exp.os_step_json, stillValid, cap);\n"
+    "  const p64 = p(65536);\n"
+    "  const j64 = JSON.parse(p64.text);\n"
+    "  assert.strictEqual(j64.ok, true, '65536-byte command must succeed');\n"
+    "  assert(j64.output.startsWith('AlienOS'), '65536-byte status command must return AlienOS status');\n"
+    "  assert.strictEqual(p(16).text, p64.text, 'exact command limit and byte-identical resize');\n"
+    "  const control = JSON.parse(callWasm(exp, exp.os_step_json, request(boot.state, 'tick 1\\x00'), 16).text);\n"
+    "  assert.match(control.output, /^ERR_ARG:/); assert.deepStrictEqual(control.state, boot.state);\n"
+    "  const unicode = (cmd, state) => JSON.parse(callWasm(exp, exp.os_step_json, request(state, cmd), 16).text);\n"
+    "  const wr = unicode('write /sample shell café 🐢', boot.state);\n"
+    "  assert.strictEqual(unicode('cat /sample', wr.state).output, 'café 🐢');\n"
+    "  // Adversarial json-depth-ok-p & compact-stack checks: string brackets, escapes, mixed nesting, 32 vs 33, 1 MiB flat, near-1-MiB valid state.\n"
+    "  const brkStr = '['.repeat(36);\n"
+    "  const wrBrk = unicode('write /tmp/brk shell ' + brkStr, boot.state);\n"
+    "  assert.strictEqual(wrBrk.ok, true, 'brackets inside string literal accepted');\n"
+    "  assert.strictEqual(unicode('cat /tmp/brk', wrBrk.state).output, brkStr, 'brackets string round-tripped');\n"
+    "  const escBrk = 'a\\\\\"' + '['.repeat(36);\n"
+    "  const wrEsc = unicode('write /tmp/esc shell ' + escBrk, boot.state);\n"
+    "  assert.strictEqual(wrEsc.ok, true, 'escaped quote + brackets inside string literal accepted');\n"
+    "  assert.strictEqual(unicode('cat /tmp/esc', wrEsc.state).output, escBrk, 'escaped quote + brackets round-tripped');\n"
+    "  rejectState(TE.encode('{\"a\":\"x\\\\\"\",\"b\":' + '['.repeat(33) + ']'.repeat(33) + '}'), 'escaped quote before deep nesting');\n"
+    "  rejectState(TE.encode('{\"a\":\"x\\\\\\\\\",\"b\":' + '['.repeat(33) + ']'.repeat(33) + '}'), 'escaped backslash before deep nesting');\n"
+    "  rejectState(TE.encode('{\"a\":['.repeat(16) + '{}' + ']}'.repeat(16)), 'mixed {/[ nesting depth 33');\n"
+    "  rejectState(TE.encode('['.repeat(32) + ']'.repeat(32)), 'exact depth 32 rejected cleanly without trap');\n"
+    "  rejectState(TE.encode('['.repeat(33) + ']'.repeat(33)), 'exact depth 33 rejected cleanly without trap');\n"
+    "  rejectState(TE.encode('{\"state\":null,\"cmd\":\"' + 'a'.repeat(1048576) + '\"}'), '1 MiB flat string O(1)-stack scan');\n"
+    "  const pad1m = JSON.parse(callWasm(exp, exp.os_step_json, TE.encode(' '.repeat(1048576) + validReqJson), 65536).text);\n"
+    "  assert.strictEqual(pad1m.ok, true, '1 MiB leading whitespace O(1)-stack scan accepted');\n"
+    "  const maxFs = Object.fromEntries(Array.from({length: 7}, (_, i) => ['/big/f' + i, 'a'.repeat(60000) + '\\n\\t\\\"\\\\'.repeat(64)]));\n"
+    "  const maxResp = JSON.parse(callWasm(exp, exp.os_step_json, request({...boot.state, fs: maxFs}, 'status'), 65536).text);\n"
+    "  assert.strictEqual(maxResp.ok, true, 'near-max escaped valid snapshot succeeds under --wasm-compact + 16 pages');\n"
+    "  assert.strictEqual(Object.keys(maxResp.state.fs).length, 7, 'near-max escaped valid snapshot preserved');\n"
+    "  const overFs = Object.fromEntries(Array.from({length: 8}, (_, i) => ['/big/f' + i, '\\n'.repeat(65536)]));\n"
+    "  rejectState(request({...boot.state, fs: overFs}, 'status'), 'escaped snapshot just over 1 MiB rejected');\n"
+    "  // Frames-only >1 MiB snapshot (empty fs) & 7000 small frames (~1.27 MB, empty data) pre-rejected on fresh\n"
+    "  // instances before json/stringify (avoids >2400-page heap blowup and >150s compact-Wasm stalls).\n"
+    "  const rejectBounded = async (bytes, maxPages, label) => {\n"
+    "    const fresh = (await WebAssembly.instantiate(mod)).exports;\n"
+    "    assert.strictEqual(fresh.alien_lib_init(), 0);\n"
+    "    const t0 = Date.now();\n"
+    "    const r = callWasm(fresh, fresh.os_step_json, bytes, 16);\n"
+    "    const j = JSON.parse(r.text);\n"
+    "    assert(r.resized && j.ok === false && !('state' in j) && /^ERR_STATE:/.test(j.output), label);\n"
+    "    const pages = fresh.memory.buffer.byteLength / 65536;\n"
+    "    assert.ok(pages <= maxPages, label + ' memory blowup: ' + pages + ' > ' + maxPages + ' pages');\n"
+    "    assert.ok(Date.now() - t0 < 15000, label + ' stalled: ' + (Date.now() - t0) + ' ms');\n"
+    "  };\n"
+    "  const bigFrames = {...boot.state.frames};\n"
+    "  for (let i = 8; i < 140; i++) {\n"
+    "    bigFrames['f' + i] = {id: 'f' + i, owner: 'shell', label: 'pad-' + i, data: '\\n'.repeat(4096), state: 'owned', prev_owner: '', moves: 0, tombstones: []};\n"
+    "  }\n"
+    "  await rejectBounded(request({...boot.state, fs: {}, frames: bigFrames, next_frame: 140}, 'status'), 512, 'frames-only >1 MiB snapshot rejected cleanly');\n"
+    "  const manyFrames = {...boot.state.frames};\n"
+    "  for (let i = 8; i < 7008; i++) {\n"
+    "    manyFrames['f' + i] = {id: 'f' + i, owner: 'shell', label: 'L'.repeat(64), data: '', state: 'owned', prev_owner: '', moves: 0, tombstones: []};\n"
+    "  }\n"
+    "  await rejectBounded(request({...boot.state, fs: {}, frames: manyFrames, next_frame: 7008}, 'status'), 768, '7000 small frames (~1.27 MB) rejected cleanly');\n"
+    "  assert(step('status').out.startsWith('AlienOS'), 'instance recovers after malformed request');\n"))
+
+;; Test the actual browser-side allocator and loader in Node, including their defensive return-code contracts.
+(def- node-browser-cases () -> str
+  (cat
+    "  const { callWasm: callBrowser, loadAlienOsWasm } = await import(pathToFileURL(process.argv[4]).href);\n"
+    "  globalThis.window = {__ALIEN_OS_WASM_B64__: raw.toString('base64')};\n"
+    "  const browser = await loadAlienOsWasm();\n"
+    "  assert.strictEqual(browser.wasmBytes, raw.length);\n"
+    "  assert.strictEqual(callBrowser(browser.exp, browser.exp.os_boot_json), b.text);\n"
+    "  let allocs = 0, calls = 0, frees = 0;\n"
+    "  const liveAllocs = new Map();\n"
+    "  const instrumented = {\n"
+    "    ...browser.exp,\n"
+    "    alien_wasm_alloc: (n) => {\n"
+    "      allocs++;\n"
+    "      const ptr = browser.exp.alien_wasm_alloc(n);\n"
+    "      if (ptr) liveAllocs.set(ptr, n);\n"
+    "      return ptr;\n"
+    "    },\n"
+    "    alien_wasm_free: (ptr, n) => {\n"
+    "      frees++;\n"
+    "      assert.strictEqual(liveAllocs.get(ptr), n, 'free(ptr, n) must match live allocation size');\n"
+    "      liveAllocs.delete(ptr);\n"
+    "      browser.exp.alien_wasm_free(ptr, n);\n"
+    "    },\n"
+    "  };\n"
+    "  const badResize = () => { calls++; return -4194306n; };\n"
+    "  assert.throws(() => callBrowser(instrumented, badResize, new Uint8Array(2097153)), /request exceeds/);\n"
+    "  assert.strictEqual(allocs, 0, 'oversized input must fail before any Wasm allocation');\n"
+    "  assert.strictEqual(calls, 0); assert.strictEqual(frees, 0);\n"
+    "  assert.throws(() => callBrowser(instrumented, badResize), /invalid wasm resize length/);\n"
+    "  assert.strictEqual(allocs, 1); assert.strictEqual(calls, 1); assert.strictEqual(frees, 1);\n"
+    "  assert.throws(() => callBrowser(instrumented, () => -2n), /invalid wasm resize length/);\n"
+    "  assert.strictEqual(allocs, 2); assert.strictEqual(frees, 2);\n"
+    "  assert.throws(() => callBrowser(instrumented, (_ptr, cap) => cap + 1n), /wasm error rc=/);\n"
+    "  assert.strictEqual(allocs, 3); assert.strictEqual(frees, 3);\n"
+    "  for (const badVal of [null, '0', undefined, {}]) {\n"
+    "    assert.throws(() => callBrowser(instrumented, () => badVal), /invalid wasm return type/);\n"
+    "  }\n"
+    "  assert.strictEqual(allocs, 7); assert.strictEqual(frees, 7);\n"
+    "  for (const badNum of [Number.NaN, 1.5]) {\n"
+    "    assert.throws(() => callBrowser(instrumented, () => badNum), /wasm error rc=/);\n"
+    "  }\n"
+    "  assert.strictEqual(allocs, 9); assert.strictEqual(frees, 9);\n"
+    "  const shortRetry = (_ptr, cap) => cap === 65536n ? -65538n : 1n;\n"
+    "  assert.throws(() => callBrowser(instrumented, shortRetry), /inconsistent wasm resize result/);\n"
+    "  assert.strictEqual(allocs, 11); assert.strictEqual(frees, 11);\n"
+    "  const input = TE.encode(JSON.stringify({state: {...boot.state, fs: {'/sample': 'x'.repeat(45000)}}, cmd: 'cat /sample'}));\n"
+    "  const probe = callWasm(browser.exp, browser.exp.os_step_json, input, 16);\n"
+    "  assert(probe.resized && probe.text.length > 65536);\n"
+    "  assert.strictEqual(callBrowser(instrumented, instrumented.os_step_json, input), probe.text);\n"
+    "  assert.strictEqual(allocs, 14); assert.strictEqual(frees, 14, 'input and both output buffers freed on real resize');\n"
+    "  assert.strictEqual(liveAllocs.size, 0, 'every allocated buffer freed with exact (ptr, n)');\n"))
+
+;; Static web hygiene: no HTML-parsing sinks, strict CSP on both pages, no external URLs, and standalone CSP
+;; hash sources that match each inline block byte-for-byte.
+(def- node-hygiene-cases () -> str
+  (cat
+    "  // 8. Static web hygiene: no HTML-parsing sinks, strict CSP, no external URLs, standalone CSP hashes that match.\n"
+    "  const path = require('path'), crypto = require('crypto');\n"
+    "  const demo = await import(pathToFileURL(process.argv[4]).href);\n"
+    "  const dist = path.dirname(htmlPath);\n"
+    "  const mjs = fs.readFileSync(process.argv[4], 'utf8');\n"
+    "  for (const sink of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'createContextualFragment', 'DOMParser', 'eval(', 'new Function', 'srcdoc', 'javascript:']) {\n"
+    "    assert(!mjs.includes(sink), 'os_demo.mjs must not use ' + sink);\n"
+    "  }\n"
+    "  const index = fs.readFileSync(path.join(dist, 'index.html'), 'utf8');\n"
+    "  const cspOf = (h) => { const m = /<meta http-equiv=\"Content-Security-Policy\" content=\"([^\"]+)\"/.exec(h); assert(m, 'CSP meta present'); return m[1]; };\n"
+    "  const directives = (csp) => Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\\s+/)).map(([k, ...v]) => [k, v]));\n"
+    "  const ic = directives(cspOf(index));\n"
+    "  const want = {'default-src': [\"'none'\"], 'script-src': [\"'self'\", \"'wasm-unsafe-eval'\"], 'style-src': [\"'self'\"], 'connect-src': [\"'self'\"],\n"
+    "    'object-src': [\"'none'\"], 'base-uri': [\"'none'\"], 'form-action': [\"'none'\"], 'require-trusted-types-for': [\"'script'\"]};\n"
+    "  for (const [k, v] of Object.entries(want)) assert.deepStrictEqual(ic[k], v, 'index.html CSP ' + k);\n"
+    "  assert(index.indexOf('Content-Security-Policy') < index.indexOf('<link') && !/<script(?![^>]*\\ssrc=)[^>]*>/.test(index), 'CSP first; no inline scripts');\n"
+    "  assert(!/\\son[a-z]+\\s*=/i.test(index) && !/\\sstyle\\s*=/i.test(index), 'no inline handlers or style attributes');\n"
+    "  for (const f of ['index.html', 'os_demo.mjs', 'os_demo.css']) assert(!/https?:\\/\\/|\\/\\/cdn|@import/.test(fs.readFileSync(path.join(dist, f), 'utf8')), f + ' has no external dependency');\n"
+    "  const sa = fs.readFileSync(htmlPath, 'utf8');\n"
+    "  const sc = directives(cspOf(sa));\n"
+    "  for (const k of ['default-src', 'connect-src', 'object-src', 'base-uri']) assert.deepStrictEqual(sc[k], [\"'none'\"], 'standalone CSP ' + k);\n"
+    "  assert.deepStrictEqual(sc['require-trusted-types-for'], [\"'script'\"]);\n"
+    "  assert(!sc['script-src'].includes(\"'unsafe-inline'\") && !sc['script-src'].includes(\"'self'\"), 'standalone scripts are hash-pinned only');\n"
+    "  assert(sc['script-src'].includes(\"'wasm-unsafe-eval'\") && !sc['style-src'].includes(\"'unsafe-inline'\"), 'standalone wasm compile allowed, styles pinned');\n"
+    "  const pinsOf = (k) => sc[k].filter((x) => x.startsWith(\"'sha256-\"));\n"
+    "  const blocks = [...sa.matchAll(/<(script|style)([^>]*)>([\\s\\S]*?)<\\/\\1>/g)];\n"
+    "  assert.strictEqual(blocks.length, 3, 'two inline scripts and one inline style');\n"
+    "  for (const blk of blocks) {\n"
+    "    const h = \"'sha256-\" + crypto.createHash('sha256').update(blk[3], 'utf8').digest('base64') + \"'\";\n"
+    "    assert(pinsOf(blk[1] + '-src').includes(h), blk[1] + ' hash pinned by its own CSP directive');\n"
+    "  }\n"
+    "  assert(pinsOf('script-src').length === 2 && pinsOf('style-src').length === 1 && !/\\r/.test(sa), 'exact pins, no CR');\n"
+    "  assert.deepStrictEqual(fs.readdirSync(dist).sort(), ['alien_os.wasm', 'alien_os_standalone.html', 'index.html', 'os_demo.css', 'os_demo.mjs'], 'only validated outputs installed');\n"
+    "  assert(!/<link\\s/.test(sa) && !/<script[^>]*\\ssrc=/.test(sa), 'standalone page loads no external resource');\n"))
+
+;; Browser-owned snapshot contract: hostile snapshots, oversize commands, traps, failed resets and bad allocator
+;; pointers never replace the caller's state, and recovery uses alien_wasm_reset or a fresh validated instance.
+(def- node-session-cases () -> str
+  (cat
+    "  // 9. Browser-owned snapshots: hostile snapshots, oversize commands and traps never replace the caller's state.\n"
+    "  const loaded = await loadAlienOsWasm();\n"
+    "  const sess = demo.createOsSession(loaded);\n"
+    "  const b0 = await demo.bootOsState(sess);\n"
+    "  assert(b0.ok && b0.state.tick === 1, 'session boot');\n"
+    "  const s0 = b0.state, frozen = JSON.stringify(s0);\n"
+    "  const clone = (x) => JSON.parse(JSON.stringify(x));\n"
+    "  let chain = s0;\n"
+    "  for (let i = 0; i < 8; i++) chain = (await demo.stepOsState(sess, chain, 'grant c' + (i === 0 ? 1 : 7 + i) + ' nic 33')).state;\n"
+    "  assert(chain.caps.c15 && chain.caps.c15.parent === 'c14', 'eight nested grants in Wasm');\n"
+    "  const r9 = await demo.stepOsState(sess, chain, 'grant c15 nic 33');\n"
+    "  assert(r9.ok && r9.output.startsWith('ERR_LIMIT: delegation depth 8') && !r9.state.caps.c16, 'ninth nested grant refused in Wasm');\n"
+    "  const hostile = [];\n"
+    "  const mutate = (label, f) => { const h = clone(s0); f(h); hostile.push([label, h]); };\n"
+    "  mutate('forged root rights', (h) => { h.caps.c2.rights = 255; });\n"
+    "  mutate('self-parent slot', (h) => { h.caps.c8 = {...h.caps.c1, id: 'c8', parent: 'c8'}; h.next_cap = 9; });\n"
+    "  mutate('ANSI frame label', (h) => { h.frames.f2.label = 'x\\u001b[2J'; });\n"
+    "  mutate('bidi audit line', (h) => { h.audit = ['[t=1] ok \\u202egnirts']; });\n"
+    "  mutate('file under file', (h) => { h.fs['/etc/motd/x'] = 'nested'; });\n"
+    "  mutate('negative restarts', (h) => { h.domains.nic.restarts = -1; });\n"
+    "  mutate('tick overflow', (h) => { h.tick = 1e13; });\n"
+    "  mutate('missing field', (h) => { delete h.ipc; });\n"
+    "  mutate('future epoch', (h) => { h.caps.c1.obj_epoch = 2; });\n"
+    "  mutate('duplicate frame id', (h) => { h.frames.f9 = {...h.frames.f2}; h.next_frame = 10; });\n"
+    "  const deep = clone(chain); deep.caps.c16 = {...deep.caps.c15, id: 'c16', parent: 'c15'}; deep.next_cap = 17;\n"
+    "  hostile.push(['depth-9 chain', deep]);\n"
+    "  for (const [label, h] of hostile) {\n"
+    "    const r = await demo.stepOsState(sess, h, 'write /tmp/pwn shell x');\n"
+    "    assert(r.ok === false && r.state === h && /^ERR_STATE:/.test(r.output), label + ' must be rejected without adopting state: ' + r.output);\n"
+    "  }\n"
+    "  assert.strictEqual(JSON.stringify(s0), frozen, 'stepOsState never mutates its input');\n"
+    "  let stepCalls = 0;\n"
+    "  const counting = {...sess, exp: {...sess.exp, os_step_json: (...a) => { stepCalls++; return sess.exp.os_step_json(...a); }}};\n"
+    "  const big = await demo.stepOsState(counting, s0, 'status' + ' '.repeat(65531));\n"
+    "  assert(big.ok === false && big.state === s0 && /^ERR_SIZE:/.test(big.output) && stepCalls === 0, 'oversize command rejected before Wasm');\n"
+    "  assert((await demo.stepOsState(counting, s0, 'status' + ' '.repeat(65530))).ok && stepCalls === 1, 'exact command limit accepted');\n"
+    "  assert((await demo.stepOsState(counting, s0, 42)).state === s0 && stepCalls === 1, 'non-string command rejected locally');\n"
+    "  // A trap after a full real activation (and one before entering Wasm) is recovered with alien_wasm_reset.\n"
+    "  const real = sess.exp;\n"
+    "  let resets = 0, tallocs = 0, tfrees = 0, mode = 'after';\n"
+    "  const trapExp = {...real,\n"
+    "    alien_wasm_alloc: (n) => { tallocs++; return real.alien_wasm_alloc(n); },\n"
+    "    alien_wasm_free: (p, n) => { tfrees++; real.alien_wasm_free(p, n); },\n"
+    "    alien_wasm_reset: () => { resets++; if (mode === 'poison') throw new WebAssembly.RuntimeError('reset failed'); real.alien_wasm_reset(); },\n"
+    "    os_step_json: (...a) => { if (mode !== 'before') real.os_step_json(...a); throw new WebAssembly.RuntimeError('unreachable'); },\n"
+    "  };\n"
+    "  const ts = demo.createOsSession({...loaded, exp: trapExp});\n"
+    "  for (const m of ['after', 'before']) {\n"
+    "    mode = m;\n"
+    "    const t = await demo.stepOsState(ts, s0, 'crash nic');\n"
+    "    assert(t.ok === false && t.state === s0 && /^WASM TRAP \\(recovered via alien_wasm_reset; snapshot unchanged\\)/.test(t.output), t.output);\n"
+    "  }\n"
+    "  assert(resets === 2 && tallocs === 4 && tfrees === 4 && ts.traps === 2 && ts.resets === 2 && !demo.isPoisoned(trapExp), 'trap recovery frees every buffer');\n"
+    "  const so = {...ts, exp: {...trapExp, os_step_json: () => { throw new RangeError('Maximum call stack size exceeded'); }}};\n"
+    "  assert(/^WASM TRAP/.test((await demo.stepOsState(so, s0, 'status')).output), 'stack exhaustion inside Wasm is a trap');\n"
+    "  const healthy = await demo.stepOsState(sess, s0, 'crash nic');\n"
+    "  assert(healthy.ok && healthy.state.domains.nic.restarts === 1, 'instance healthy after trap recovery');\n"
+    "  mode = 'poison';\n"
+    "  const t2 = await demo.stepOsState(ts, s0, 'status');\n"
+    "  assert(t2.ok === false && t2.state === s0 && /instance discarded/.test(t2.output) && demo.isPoisoned(trapExp), 'failed reset poisons');\n"
+    "  const t3 = await demo.stepOsState(ts, s0, 'status');\n"
+    "  assert(t3.ok && ts.reinstantiations === 1 && ts.exp !== trapExp && t3.state.tick === s0.tick, 'poisoned instance replaced losslessly');\n"
+    "  // Every allocator result is validated as an unsigned in-bounds, non-overlapping region before use.\n"
+    "  const mem = real.memory, size = mem.buffer.byteLength;\n"
+    "  for (const [ret, re] of [[size + 64, /outside/], [-16, /outside/], [1.5, /invalid wasm pointer/], ['16', /invalid wasm pointer/]]) {\n"
+    "    const ex = {...real, alien_wasm_alloc: () => ret};\n"
+    "    assert.throws(() => callBrowser(ex, real.os_boot_json), re);\n"
+    "    assert(demo.isPoisoned(ex), 'bad allocator result poisons the instance');\n"
+    "  }\n"
+    "  const p0 = real.alien_wasm_alloc(64);\n"
+    "  const overlap = {...real, alien_wasm_alloc: () => p0};\n"
+    "  assert.throws(() => callBrowser(overlap, real.os_step_json, TE.encode('{\"cmd\":\"status\"}')), /overlapping/);\n"
+    "  real.alien_wasm_free(p0, 64);\n"
+    "  assert.strictEqual(demo.checkRegion(mem, size - 4, 4), size - 4);\n"
+    "  assert.throws(() => demo.checkRegion(mem, size - 4, 5), /outside/);\n"
+    "  assert.throws(() => demo.checkRegion(mem, 0, 0), /outside/);\n"
+    "  assert.throws(() => demo.checkRegion(mem, 16, -1), /invalid wasm length/);\n"
+    "  assert.throws(() => callBrowser(real, () => 0n), /wasm error rc=0/);\n"
+    "  assert.throws(() => demo.checkRegion(mem, 2 ** 32 + 64, 16), /invalid wasm pointer/);\n"
+    "  // A free that fails during the resize path frees nothing twice and still releases the input buffer.\n"
+    "  const freed = [];\n"
+    "  let failFirst = true;\n"
+    "  const flaky = {...real, alien_wasm_free: (p, n) => { freed.push(p); if (failFirst) { failFirst = false; throw new Error('free failed'); } real.alien_wasm_free(p, n); }};\n"
+    "  assert.throws(() => callBrowser(flaky, (_ip, _il, _op, cap) => -(cap + 2n), TE.encode('{}')), /free failed/);\n"
+    "  assert(freed.length === 2 && freed[0] !== freed[1], 'no double free on a failing resize free: ' + freed);\n"
+    "  const ff = {...real, os_step_json: () => { const e2 = new Error('too much recursion'); e2.name = 'InternalError'; throw e2; }};\n"
+    "  assert(/^WASM TRAP/.test((await demo.stepOsState(demo.createOsSession({...loaded, exp: ff}), s0, 'status')).output), 'SpiderMonkey recursion is a trap');\n"
+    "  // Scenario commands enqueued together run back to back even when another command is enqueued mid-flight.\n"
+    "  const order = [], q = demo.serialQueue((err) => order.push('err:' + err.message));\n"
+    "  const task = (name, ms, fail) => () => new Promise((res, rej) => setTimeout(() => { order.push(name); fail ? rej(new Error(name)) : res(); }, ms));\n"
+    "  const scenario = Promise.all(['a1', 'a2', 'a3'].map((n, i) => q(task(n, 5 - i, n === 'a2'))));\n"
+    "  q(task('b', 0));\n"
+    "  await scenario;\n"
+    "  await q(async () => {});\n"
+    "  assert.deepStrictEqual(order, ['a1', 'a2', 'err:a2', 'a3', 'b'], 'FIFO, failure isolated: ' + order);\n"
+    "  const ws = demo.createOsSession(loaded); ws.exp = {...real, alien_wasm_alloc: () => -16};\n"
+    "  assert(/outside/.test((await demo.stepOsState(ws, s0, 'status')).output));\n"
+    "  assert((await demo.stepOsState(ws, s0, 'status')).ok && ws.reinstantiations === 1, 'boundary-poisoned instance replaced');\n"
+    "  globalThis.window = {__ALIEN_OS_WASM_B64__: {tagName: 'IMG'}};\n"
+    "  await assert.rejects(loadAlienOsWasm(), (e) => !/atob|Invalid character|base64/i.test(e.message), 'clobbered global ignored');\n"
+    "  globalThis.window = {__ALIEN_OS_WASM_B64__: raw.toString('base64')};\n"))
+
+;; Render kernel-produced XSS payloads through a fake document that throws on any HTML-parsing property.
+(def- node-dom-cases () -> str
+  (cat
+    "  // 10. Rendering: hostile strings stay text; the fake document throws if any HTML-parsing property is touched.\n"
+    "  const made = [];\n"
+    "  const fakeDoc = {\n"
+    "    createElement(tag) {\n"
+    "      const node = {tag, kids: [], className: '', append(...ks) { for (const k of ks) { assert(k && (k.tag || typeof k.text === 'string'), 'append takes nodes only'); this.kids.push(k); } }};\n"
+    "      for (const p of ['innerHTML', 'outerHTML']) Object.defineProperty(node, p, {set() { throw new Error(p + ' assigned'); }, get() { throw new Error(p + ' read'); }});\n"
+    "      made.push(node);\n"
+    "      return node;\n"
+    "    },\n"
+    "    createTextNode(text) { assert.strictEqual(typeof text, 'string'); return {text}; },\n"
+    "  };\n"
+    "  const xss = '<img src=x onerror=alert(1)>';\n"
+    "  let xs = (await demo.stepOsState(sess, s0, 'write /tmp/xss shell ' + xss)).state;\n"
+    "  xs = (await demo.stepOsState(sess, xs, 'alloc shell <svg/onload=alert(1)> payload')).state;\n"
+    "  xs = (await demo.stepOsState(sess, xs, 'grant <b>c1</b> sandbox 1')).state;\n"
+    "  xs = (await demo.stepOsState(sess, xs, 'uam-demo')).state;\n"
+    "  const texts = [];\n"
+    "  const walk = (n) => { if (typeof n.text === 'string') texts.push(n.text); else n.kids.forEach(walk); };\n"
+    "  for (const tab of ['domains', 'caps', 'frames', 'audit']) demo.inspectorNodes(fakeDoc, xs, tab).forEach(walk);\n"
+    "  demo.statsNodes(fakeDoc, xs, 1024).forEach(walk);\n"
+    "  const layout = new Set(['div', 'span', 'strong', 'table', 'thead', 'tbody', 'tr', 'th', 'td']);\n"
+    "  assert(made.length > 50 && made.every((n) => layout.has(n.tag)), 'only layout elements are created');\n"
+    "  assert(texts.includes(xss) && texts.includes('<svg/onload=alert(1)>'), 'hostile RamFS content and frame labels stay literal text');\n"
+    "  assert(texts.some((t) => t.includes('DENY grant from <b>c1</b>')), 'hostile audit text stays literal');\n"
+    "  for (const tab of ['domains', 'caps', 'frames', 'audit']) demo.inspectorNodes(fakeDoc, {domains: 5, caps: null, frames: 'x', audit: {}, fs: [], ipc: 'y', objects: 7}, tab);\n"
+    "  // RamFS contents are raw data: terminal, C1, bidi and line-separator controls are displayed as visible code points.\n"
+    "  const ctl = 'ok \\u001b[2J \\u202egpj.exe\\u2028\\u0085\\u2066 tab\\tnl\\n';\n"
+    "  const shown = [];\n"
+    "  demo.inspectorNodes(fakeDoc, {...xs, fs: {'/tmp/ctl': ctl}}, 'domains').forEach(function w(n) { if (typeof n.text === 'string') shown.push(n.text); else n.kids.forEach(w); });\n"
+    "  assert(shown.includes('ok [U+001B][2J [U+202E]gpj.exe[U+2028][U+0085][U+2066] tab\\tnl\\n'), 'controls rendered visibly');\n"
+    "  assert(texts.concat(shown).every((t) => !/[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]/.test(t)), 'no raw control reaches a text node');\n"
+    "  assert.strictEqual(demo.visibleText('caf\\u00e9 \\u05e9\\u05dc\\u05d5\\u05dd \\ud83d\\ude00'), 'caf\\u00e9 \\u05e9\\u05dc\\u05d5\\u05dd \\ud83d\\ude00', 'ordinary text unchanged');\n"
+    "  assert.deepStrictEqual(demo.inspectorNodes(fakeDoc, null, 'caps'), []);\n"))
+
+;; Capstone V2 vertical slice E2E checks: boot, quiet-interval consent, 5-rank NetBroker, replay, provenance, SSRF/zone.
+(def- node-capstone-cases () -> str
+  (cat
+    "  // 8. Capstone V2 vertical slice (Stage-1 boot, AOSD1 consent, AOSN1 5-rank, replay, provenance, SSRF, zone)\n"
+    "  step('reset');\n"
+    "  assert(step('cap status').out.includes('not booted'));\n"
+    "  const cb = step('capstone-boot').out;\n"
+    "  assert(cb.includes('AOSU1/AOSC') && cb.includes('FloorPort 1->2') && cb.includes('AOSP1=') && cb.includes('alien-ai=13'), cb);\n"
+    "  assert(step('cap consent sunset 100').out.includes('ERR_PERM'), '100ms quiet interval must deny');\n"
+    "  assert(step('cap consent sunset 450').out.includes('minted one-shot Cap32 h1'), '450ms consent must mint h1');\n"
+    "  assert(step('cap export h1 169.254.169.254 alien-pic').out.includes('ERR_SSRF'), 'link-local SSRF must deny');\n"
+    "  assert(step('cap export h1 10.42.0.1 alien-ai').out.includes('ERR_ZONE'), 'untrusted alien-ai must deny');\n"
+    "  const ex = step('cap export h1 10.42.0.1 alien-pic').out;\n"
+    "  assert(ex.includes('AOSN1 EXPORT OK') && ex.includes('AOSRCPT1') && ex.includes('CoW #1'), ex);\n"
+    "  assert(step('cap export h1 10.42.0.1 alien-pic').out.includes('ERR_STALE'), 'one-shot replay must fail ERR_STALE');\n"
+    "  assert(step('cap consent secret 450').out.includes('minted one-shot Cap32 h2'), 'secret.ppm consent must mint h2');\n"
+    "  const pr = step('cap export h2 10.42.0.1 alien-pic').out;\n"
+    "  assert(pr.includes('ERR_PROVENANCE') && pr.includes('dom_hwm=2') && pr.includes('preserved unburned'), pr);\n"
+    "  assert.strictEqual(st.capstone.dom_hwm, 2, 'pre-burn merge must raise dom_hwm=2');\n"
+    "  assert.strictEqual(st.capstone.handles.h2.state, 'live', 'h2 must stay unburned on ERR_PROVENANCE');\n"
+    "  const cs = step('cap status').out;\n"
+    "  assert(cs.includes('dom_hwm=2') && cs.includes('cow_count=1') && cs.includes('AOSRCPT1'), cs);\n"
+    "  // Overlong and unsafe caller/handle/IP arguments must deny cleanly without bricking the session.\n"
+    "  const longCaller = 'A'.repeat(300);\n"
+    "  assert(step('cap export h1 10.42.0.1 ' + longCaller).out.includes('ERR_ZONE'), '300-char caller must deny cleanly');\n"
+    "  assert(step('cap export ' + 'H'.repeat(300) + ' 10.42.0.1 alien-pic').out.includes('ERR_CAP'), '300-char handle must deny cleanly');\n"
+    "  assert(step('cap export h2 ' + '9'.repeat(300) + ' alien-pic').out.includes('ERR_SSRF'), '300-char IP must deny cleanly');\n"
+    "  assert(step('cap status').out.includes('Capstone V2 Status:'), 'session must remain valid after overlong arguments');\n"
+    "  const ctlExport = JSON.parse(callWasm(exp, exp.os_step_json, request(st, 'cap export h1 10.42.0.1 bad\\x07caller'), 65536).text);\n"
+    "  assert.strictEqual(ctlExport.ok, true, 'control-char command handled cleanly');\n"
+    "  assert(step('cap status').out.includes('Capstone V2 Status:'), 'session still healthy after control-char probe');\n"
+    "  // Hostile capstone snapshots must be rejected with ERR_STATE.\n"
+    "  const capBase = JSON.parse(JSON.stringify(st));\n"
+    "  const capBad = (label, mutateFn) => {\n"
+    "    const h = JSON.parse(JSON.stringify(capBase));\n"
+    "    mutateFn(h.capstone);\n"
+    "    rejectState(request(h, 'cap status'), 'hostile capstone: ' + label);\n"
+    "  };\n"
+    "  capBad('bad handle key h5 when next_h=2', (c) => {\n"
+    "    c.next_h = 2;\n"
+    "    c.handles = { h5: { id: 'h5', file: 'sunset.ppm', cls: 1, owner: 'alien-pic', gen: 5, epoch: 3, state: 'live' } };\n"
+    "  });\n"
+    "  capBad('unsafe control-char handle ID', (c) => {\n"
+    "    c.next_h = 2;\n"
+    "    c.handles = { 'h\\u0007': { id: 'h\\u0007', file: 'sunset.ppm', cls: 1, owner: 'alien-pic', gen: 1, epoch: 3, state: 'live' } };\n"
+    "  });\n"
+    "  capBad('consumed cls=2 handle with dom_hwm=1', (c) => {\n"
+    "    c.dom_hwm = 1;\n"
+    "    c.next_h = 2;\n"
+    "    c.handles = { h1: { id: 'h1', file: 'secret.ppm', cls: 2, owner: 'alien-pic', gen: 1, epoch: 3, state: 'consumed' } };\n"
+    "  });\n"
+    "  capBad('len(exports) > cow_count', (c) => {\n"
+    "    c.cow_count = 0;\n"
+    "    c.exports = ['AOSRCPT1 h1 sunset.ppm -> 10.42.0.1:4242 cow#1'];\n"
+    "  });\n"
+    "  capBad('overlong denial entry > 256 B', (c) => {\n"
+    "    c.denials = ['D'.repeat(257)];\n"
+    "  });\n"
+    "  capBad('wrong capstone key count', (c) => {\n"
+    "    c.extra_key = 1;\n"
+    "  });\n"
+    "  capBad('next_h > 1000', (c) => {\n"
+    "    c.next_h = 1001;\n"
+    "  });\n"
+    "  // Capstone V2.1: vTPM S0..S6, KeystoreCap (OBJ_KEYSTORE=14), 4-step AOSKBLK1 CoW, NEG-11 rollback & NEG-12 unseal/mint\n"
+    "  assert(step('cap ks-mint').out.includes('ERR_STATE'), 'ks-mint before vtpm-boot must fail');\n"
+    "  const vb = step('cap vtpm-boot').out;\n"
+    "  assert(vb.includes('S0..S6') && vb.includes('TPM_H_MARKER') && vb.includes('TPM_H_SEED') && vb.includes('PCR 12/13'), vb);\n"
+    "  assert.strictEqual(st.capstone.v21.vtpm_stage, 'S6');\n"
+    "  assert.strictEqual(st.capstone.v21.pcr12_closed, 1);\n"
+    "  assert(step('cap ks-mint alien-pic').out.includes('AOS_EPERM'), 'wrong-domain ks-mint must fail AOS_EPERM');\n"
+    "  const km = step('cap ks-mint').out;\n"
+    "  assert(km.includes('KEYSTORECAP MINT OK') && km.includes('OBJ_KEYSTORE=14') && km.includes('REGION3'), km);\n"
+    "  assert.strictEqual(st.capstone.v21.ks_cap, 'ks1');\n"
+    "  const ks = step('cap ks-seal export.log').out;\n"
+    "  assert(ks.includes('AOSKBLK1 SEAL OK') && ks.includes('RESERVE') && ks.includes('AES-256-GCM-SIV'), ks);\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'SEALED');\n"
+    "  assert(step('cap ks-seal export.log').out.includes('AOS_EAOSK_STALE'), 'double seal before commit must fail');\n"
+    "  assert(step('cap ks-mint').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.ks_cap === 'ks1', 'mint while SEALED must deny without swapping cap');\n"
+    "  assert(step('cap ks-commit wrong.log').out.includes('does not match sealed payload'), 'mismatched commit payload must deny');\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'SEALED', 'mismatched commit payload must keep SEALED phase');\n"
+    "  const kc = step('cap ks-commit export.log').out;\n"
+    "  assert(kc.includes('AOSKBLK1 COMMIT OK') && kc.includes('STAGE_ROOT') && kc.includes('TPM_H_FRESH'), kc);\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'IDLE');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, 2);\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, 1);\n"
+    "  const kc2 = step('cap ks-commit export.log', 16);\n"
+    "  assert(kc2.resized && kc2.out.includes('4-step RESERVE->SEAL->STAGE_ROOT->COMMIT') && st.capstone.v21.fresh_gen === 3, kc2.out);\n"
+    "  // M1/N1: TPM NV monotonicity across re-provisioning (cap vtpm-boot), soft V2 reboot (cap boot), and OS reset.\n"
+    "  const preGen = st.capstone.v21.fresh_gen, preWctr = st.capstone.v21.write_ctr, preBlks = st.capstone.v21.sealed_blocks.length;\n"
+    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE'), 'second vtpm-boot must deny without rollback');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'vtpm-boot must preserve fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'vtpm-boot must preserve write_ctr');\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, preBlks, 'vtpm-boot must preserve sealed_blocks');\n"
+    "  assert(step('cap boot').out.includes('TPM NV preserved'), 'cap boot must preserve S6 TPM NV anchors');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'cap boot must never decrease fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'cap boot must never decrease write_ctr');\n"
+    "  const rstOut = step('reset').out;\n"
+    "  assert(rstOut.includes('TPM NV preserved: stage=S6'), 'reset must preserve provisioned S6 TPM NV');\n"
+    "  assert.strictEqual(st.capstone.booted, null, 'reset must return Capstone V2 to pre-boot state');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'reset must never decrease fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'reset must never decrease write_ctr');\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, preBlks, 'reset must preserve sealed_blocks');\n"
+    "  assert(step('cap consent sunset 450').out.includes('Capstone V2 not booted'), 'consent must fail before cap boot after reset');\n"
+    "  assert(step('cap ks-mint').out.includes('ERR_STATE: Capstone not booted'), 'M4: ks-mint after reset must fail closed');\n"
+    "  assert(step('cap vtpm-lab').out.includes('ERR_STATE: Capstone not booted'), 'M4: vtpm-lab after reset must fail closed');\n"
+    "  const postRstStatus = step('cap status').out;\n"
+    "  assert(postRstStatus.includes('pre-boot') && postRstStatus.includes('stage=S6') && postRstStatus.includes('fresh_gen=' + preGen), postRstStatus);\n"
+    "  // Forged V2.1 state with booted=null must fail closed with ERR_STATE.\n"
+    "  const preBootForged = JSON.parse(JSON.stringify(st));\n"
+    "  preBootForged.capstone.v21.pcr12_closed = 0;\n"
+    "  rejectState(request(preBootForged, 'cap status'), 'forged v21 with booted=null');\n"
+    "  assert(step('cap vtpm-boot').out.includes('vTPM REBOOT OK') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'M4: vtpm-boot after reset restores booted=1 while keeping monotonic NV');\n"
+    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.fresh_gen === preGen, 'second vtpm-boot after resume must deny rollback');\n"
+    "  assert(step('cap boot').out.includes('TPM NV preserved') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'cap boot preserves S6 monotonic NV');\n"
+    "  // L4/N4: Live predicate evaluation for neg-rollback [gen] (incl. out-of-range) and neg-unseal [caller].\n"
+    "  const nr = step('cap neg-rollback').out;\n"
+    "  assert(nr.includes('AOS_EAOSK_STALE') && nr.includes('NEG-11') && nr.includes('rollback to gen=2 <'), nr);\n"
+    "  assert(step('cap neg-rollback 3').out.includes('single-block replay at gen=3 =='), 'equal gen must hit replay branch');\n"
+    "  assert(step('cap neg-rollback 99').out.includes('unanchored future gen=99 >'), 'future gen must hit unanchored branch');\n"
+    "  assert(step('cap neg-rollback nope').out.includes('ERR_ARG:'), 'non-numeric gen must return ERR_ARG');\n"
+    "  assert(step('cap neg-rollback 1000001').out.includes('out of range (0..1000000)'), 'out-of-range gen must report 0..1000000');\n"
+    "  const nu = step('cap neg-unseal').out;\n"
+    "  assert(nu.includes('AOS_EKEY_SEALED') && nu.includes('AOS_EPERM') && nu.includes('NEG-12'), nu);\n"
+    "  const nuInit = step('cap neg-unseal init').out;\n"
+    "  assert(nuInit.includes('AOS_EKEY_SEALED') && !nuInit.includes('AOS_EPERM'), 'init hits PCR12-only denial');\n"
+    "  const denBeforeLab = st.capstone.denials.length;\n"
+    "  const vlab = step('cap vtpm-lab').out;\n"
+    "  assert(vlab.includes('3/3 attacks blocked') && vlab.includes('TPM_RC_INITIALIZE') && vlab.includes('TPM_RC_POLICY_FAIL') && vlab.includes('pcr12_closed=1') && vlab.includes('NEG-11b') && vlab.includes('AOS_EAOSK_STALE') && vlab.includes('hw_frozen=1') && vlab.includes('AOS_EAOSK_FROZEN') && vlab.includes('NEG-10a') && vlab.includes('ERR_TPM_FAULT') && vlab.includes('ERR_CORRUPT'), vlab);\n"
+    "  assert.strictEqual(st.capstone.denials.length - denBeforeLab, 3, 'L5: vtpm-lab must record exactly 3 concise denials (1 per probe)');\n"
+    "  assert.deepStrictEqual(st.capstone.v21.lab_results, {pcr12: 'blocked', replay: 'blocked', downgrade: 'blocked'}, 'L4: structured lab_results populated');\n"
+    "  assert.strictEqual(st.capstone.v21.hw_frozen, 1, 'H1: replay probe must latch real hw_frozen=1 in state');\n"
+    "  assert(step('cap ks-seal frozen.log').out.includes('AOS_EAOSK_FROZEN'), 'H1: writes must reject while hw_frozen=1');\n"
+    "  assert(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0, 'ks-recover must cleanly restore hw_frozen=0');\n"
+    "  assert(step('cap vtpm-lab pcr12').out.includes('TPM_RC_POLICY_FAIL'));\n"
+    "  assert(step('cap vtpm-lab replay').out.includes('hw_frozen=1') && st.capstone.v21.hw_frozen === 1);\n"
+    "  assert(step('cap vtpm-lab downgrade').out.includes('ERR_TPM_FAULT'));\n"
+    "  assert(step('cap vtpm-lab bogus').out.includes('ERR_ARG:'));\n"
+    "  assert(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0);\n"
+    "  const stV21 = step('cap status').out;\n"
+    "  assert(stV21.includes('stage=S6') && stV21.includes('pcr12=CLOSED') && stV21.includes('ks_cap=ks1') && stV21.includes('AOSKBLK1 gen=3'), stV21);\n"
+    "  // M2/N3: Hostile V2.1 snapshot mutations must fail closed with ERR_STATE.\n"
+    "  const v21Base = JSON.parse(JSON.stringify(st));\n"
+    "  const v21Bad = (label, mutateFn) => {\n"
+    "    const h = JSON.parse(JSON.stringify(v21Base));\n"
+    "    mutateFn(h.capstone.v21);\n"
+    "    rejectState(request(h, 'cap status'), 'hostile v21: ' + label);\n"
+    "  };\n"
+    "  v21Bad('S6 with open PCR 12', (v) => { v.pcr12_closed = 0; });\n"
+    "  v21Bad('S6 with tpm_started=0', (v) => { v.tpm_started = 0; });\n"
+    "  v21Bad('S6 with tpm_mode=0', (v) => { v.tpm_mode = 0; });\n"
+    "  v21Bad('S6 with r3_format=AOSB', (v) => { v.r3_format = 'AOSB'; });\n"
+    "  v21Bad('S6 with hw_frozen=2', (v) => { v.hw_frozen = 2; });\n"
+    "  v21Bad('mismatched write_ctr_floor', (v) => { v.write_ctr_floor = v.write_ctr - 1; });\n"
+    "  v21Bad('forged merkle_root', (v) => { v.merkle_root = 'sha256:00000000..'; });\n"
+    "  v21Bad('forged lab_results value', (v) => { v.lab_results.pcr12 = 'forged'; });\n"
+    "  v21Bad('S0 with forged ks_cap', (v) => { v.vtpm_stage = 'S0'; v.pcr12_closed = 0; v.tpm_started = 0; v.hw_frozen = 0; v.tpm_mode = 0; v.r3_format = 'AOSB'; v.fresh_gen = 0; v.write_ctr = 0; v.write_ctr_floor = 0; v.merkle_root = ''; v.sealed_blocks = []; v.lab_results = {pcr12: '', replay: '', downgrade: ''}; });\n"
+    "  v21Bad('rewound write_ctr below fresh_gen+2', (v) => { v.write_ctr = 2; });\n"
+    "  v21Bad('IDLE write_ctr inflated (+500)', (v) => { v.write_ctr = v.fresh_gen + 500; });\n"
+    "  v21Bad('fresh_gen=5 with empty sealed_blocks', (v) => { v.fresh_gen = 5; v.write_ctr = 7; v.sealed_blocks = []; });\n"
+    "  v21Bad('forged high counters + forged 20 blocks', (v) => {\n"
+    "    v.fresh_gen = 1000; v.write_ctr = 10000; v.ks_next = 100; v.ks_cap = 'ks99'; v.cow_phase = 'SEALED'; v.cow_payload = 'p';\n"
+    "    v.sealed_blocks = Array.from({length: 20}, () => 'AOSKBLK1 gen=1 wctr=0 forged root=sha256:00000000.. (pwned)');\n"
+    "  });\n"
+    "  v21Bad('forged root hex-tag in sealed_blocks', (v) => {\n"
+    "    v.sealed_blocks[0] = 'AOSKBLK1 gen=2 wctr=3 4096B AES-256-GCM-SIV root=sha256:00000000.. (pwned)';\n"
+    "  });\n"
+    "  v21Bad('mismatched ks_cap vs ks_next', (v) => { v.ks_cap = 'ks9'; });\n"
+    "  v21Bad('fabricated sealed_blocks > fresh_gen-1', (v) => { v.fresh_gen = 1; v.write_ctr = 3; });\n"
+    "  v21Bad('unknown cow_phase', (v) => { v.cow_phase = 'COMMITTED'; });\n"
+    "  v21Bad('non-empty cow_payload in IDLE', (v) => { v.cow_payload = 'stale.log'; });\n"
+    "  v21Bad('extra v21 key', (v) => { v.rogue = 1; });\n"
+    "  v21Bad('control char in sealed_blocks payload', (v) => {\n"
+    "    v.sealed_blocks[0] = v.sealed_blocks[0].replace('(export.log)', '(export\\u001blog)');\n"
+    "  });\n"))
+
+;; Verify `--wasm-compact` stays linear-time and bounded-memory on a large valid 1,500-frame snapshot (no 64 KiB cliff).
+(def- node-compact-scale-cases () -> str
+  (cat
+    "  // 11. Large valid snapshot under --wasm-compact must stay fast (no O(N^2) old-gen strbuf copy cliff).\n"
+    "  const scaleInst = (await WebAssembly.instantiate(mod)).exports;\n"
+    "  assert.ok(scaleInst.memory.buffer.byteLength <= 16 * 65536, 'fresh scale instance starts <= 16 pages');\n"
+    "  assert.strictEqual(scaleInst.alien_lib_init(), 0);\n"
+    "  const scaleFrames = {...boot.state.frames};\n"
+    "  const scaleBase = Object.keys(boot.state.frames).length;\n"
+    "  for (let i = scaleBase; i < scaleBase + 1500; i++) {\n"
+    "    scaleFrames['f' + i] = {id: 'f' + i, owner: 'shell', label: 'L'.repeat(64), data: '', state: 'owned', prev_owner: '', moves: 0, tombstones: []};\n"
+    "  }\n"
+    "  const scaleReq = TE.encode(JSON.stringify({state: {...boot.state, fs: {}, frames: scaleFrames, next_frame: scaleBase + 1500}, cmd: 'status'}));\n"
+    "  const scaleT0 = process.hrtime.bigint();\n"
+    "  const scaleOut = JSON.parse(callWasm(scaleInst, scaleInst.os_step_json, scaleReq, 512 * 1024).text);\n"
+    "  const scaleMs = Number(process.hrtime.bigint() - scaleT0) / 1e6;\n"
+    "  const scalePages = scaleInst.memory.buffer.byteLength / 65536;\n"
+    "  assert.strictEqual(scaleOut.ok, true, '1500-frame snapshot must succeed under --wasm-compact');\n"
+    "  assert.strictEqual(Object.keys(scaleOut.state.frames).length, scaleBase + 1500, '1500-frame snapshot preserved');\n"
+    "  assert.ok(scaleMs < 2000, '1500-frame --wasm-compact snapshot took ' + Math.round(scaleMs) + ' ms (expected < 2000 ms)');\n"
+    "  assert.ok(scalePages <= 320, '1500-frame --wasm-compact snapshot grew to ' + scalePages + ' pages (expected <= 320)');\n"))
+
+;; Inline Node.js E2E verification script exercising the live compiled `alien_os.wasm` binary.
+(def- node-e2e-script () -> str
+  (cat
+    "const fs = require('fs'), assert = require('assert'), {pathToFileURL} = require('node:url');\n"
+    "const wasmPath = process.argv[2];\n"
+    "const htmlPath = process.argv[3];\n"
+    "const TE = new TextEncoder(), TD = new TextDecoder('utf-8', {fatal: true});\n"
+    "function callWasm(exp, fn, bytes, initCap) {\n"
+    "  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;\n"
+    "  let inPtr = 0, inLen = 0;\n"
+    "  if (bytes !== null) {\n"
+    "    inLen = bytes.length;\n"
+    "    inPtr = alloc(Math.max(1, inLen));\n"
+    "    if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(bytes);\n"
+    "  }\n"
+    "  let cap = initCap, outPtr = alloc(cap), resized = false;\n"
+    "  try {\n"
+    "    new Uint8Array(memory.buffer, outPtr, cap).fill(0xa5);\n"
+    "    let rc = Number(bytes === null ? fn(outPtr, BigInt(cap)) : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap)));\n"
+    "    if (rc <= -2) {\n"
+    "      assert(-rc - 1 > cap && new Uint8Array(memory.buffer, outPtr, cap).every(b => b === 0xa5), 'resize must not write partial output');\n"
+    "      resized = true; free(outPtr, cap); cap = -rc - 1; outPtr = alloc(cap);\n"
+    "      rc = Number(bytes === null ? fn(outPtr, BigInt(cap)) : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap)));\n"
+    "      assert.strictEqual(rc, cap, 'resize result must match the exact reported length');\n"
+    "    }\n"
+    "    assert(rc >= 0 && rc <= cap, 'wasm rc=' + rc);\n"
+    "    return { text: TD.decode(new Uint8Array(memory.buffer, outPtr, rc).slice()), resized };\n"
+    "  } finally { free(outPtr, cap); if (inPtr) free(inPtr, Math.max(1, inLen)); }\n"
+    "}\n"
+    "(async () => {\n"
+    "  const raw = fs.readFileSync(wasmPath);\n"
+    "  const mod = await WebAssembly.compile(raw);\n"
+    "  assert.deepStrictEqual(WebAssembly.Module.imports(mod), []);\n"
+    "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
+    "  const instance = await WebAssembly.instantiate(mod);\n"
+    "  const exp = instance.exports;\n"
+    "  assert.ok(raw.length <= 327680, 'alien_os.wasm raw size must stay <= 320 KiB, got ' + raw.length);\n"
+    "  assert.ok(exp.memory.buffer.byteLength <= 16 * 65536, 'initial linear memory must stay <= 16 pages (1 MiB)');\n"
+    "  assert.strictEqual(exp.alien_lib_init(), 0);\n"
+    "  // 1. Force resize retry on os_boot_json (initCap=32) to prove idempotent resize protocol\n"
+    "  const b = callWasm(exp, exp.os_boot_json, null, 32);\n"
+    "  assert.strictEqual(b.resized, true, 'expected resize retry');\n"
+    "  assert.strictEqual(b.text, callWasm(exp, exp.os_boot_json, null, 65536).text);\n"
+    "  const boot = JSON.parse(b.text);\n"
+    "  assert.strictEqual(boot.ok, true);\n"
+    "  let st = boot.state;\n"
+    "  const step = (cmd, cap = 65536) => {\n"
+    "    const r = callWasm(exp, exp.os_step_json, TE.encode(JSON.stringify({ state: st, cmd })), cap);\n"
+    "    const j = JSON.parse(r.text); assert.strictEqual(j.ok, true); st = j.state; return { out: j.output, resized: r.resized };\n"
+    "  };\n"
+    "  // 2. Resize-retry idempotency on state-mutating command (crash nic must restart ONCE, not twice!)\n"
+    "  const crashReq = TE.encode(JSON.stringify({state: st, cmd: 'crash nic'}));\n"
+    "  const crashRetry = callWasm(exp, exp.os_step_json, crashReq, 16);\n"
+    "  assert.strictEqual(crashRetry.text, callWasm(exp, exp.os_step_json, crashReq, 65536).text);\n"
+    "  const cr = step('crash nic', 16);\n"
+    "  assert.strictEqual(cr.resized, true);\n"
+    "  assert(cr.out.includes('CRASH+RECOVERY OK: nic'), cr.out);\n"
+    "  assert.strictEqual(st.domains.nic.restarts, 1, 'resize retry must be idempotent');\n"
+    "  assert(step('check-cap c3 8').out.includes('ERR_CAP_REVOKED_SLOT'));\n"
+    "  step('reset');\n"
+    "  // 3. Linear IPC transfer + ERR_MOVED use-after-move trap\n"
+    "  const uam = step('uam-demo');\n"
+    "  assert(uam.out.includes('IPC MOVE #1') && uam.out.includes('TRAP ERR_MOVED'), uam.out);\n"
+    "  // 4. Sandbox write denied + shell write allowed\n"
+    "  assert(step('write /etc/motd sandbox x').out.includes('ERR_CAP_DENIED'));\n"
+    "  assert(step('write /tmp/wasm shell ok-in-wasm').out.includes('RAMFS WRITE OK'));\n"
+    "  assert.strictEqual(step('cat /tmp/wasm sandbox').out, 'ok-in-wasm');\n"
+    "  // 5. Monotonic attenuation + O(1) revoke-slot + O(1) revoke-obj\n"
+    "  assert(step('grant c1 sandbox 3').out.includes('minted c8'));\n"
+    "  assert(step('grant c1 sandbox 1').out.includes('minted c9'));\n"
+    "  assert(step('revoke-slot c8').out.includes('REVOKE-SLOT O(1)'));\n"
+    "  assert(step('check-cap c8 1').out.includes('ERR_CAP_REVOKED_SLOT'));\n"
+    "  assert(step('check-cap c9 1').out.includes('VALID'));\n"
+    "  assert(step('revoke-obj o1').out.includes('REVOKE-OBJ O(1)'));\n"
+    "  assert(step('check-cap c9 1').out.includes('ERR_CAP_STALE_EPOCH'));\n"
+    "  // 6. MIR policy simulation, hardened input/state validation, multi-hop IPC & standalone HTML check\n"
+    "  assert(step('mir-demo rt-pal-mprotect').out.includes('REJECT'));\n"
+    "  assert(step('tick 99999999999999999999').out.includes('tick='));\n"
+    "  assert(step('ipc-send shell sandbox f2').out.includes('IPC_RECV'));\n"
+    "  assert(step('ipc-send shell shell f2').out.includes('ERR_SELF_SEND'));\n"
+    "  assert(step('ipc-send shell ramfs f2').out.includes('IPC MOVE'));\n"
+    "  assert(step('ipc-send ramfs nic f2').out.includes('IPC MOVE'));\n"
+    "  assert(step('read-frame shell f2').out.includes('TRAP ERR_MOVED'));\n"
+    "  assert(step('read-frame ramfs f2').out.includes('TRAP ERR_MOVED'));\n"
+    (node-wire-cases)
+    "  // 7. Built-in capability-checked shell apps (app-cat, app-pipe, app-monitor) run inside compiled Wasm over os_kernel + os_vfs\n"
+    "  assert(step('run app-cat').out.includes('LAUNCH DENIED: ERR_STALE'), 'revoke-obj o1 earlier must deny the launch');\n"
+    "  step('reset');\n"
+    "  const ap = step('apps').out;\n"
+    "  assert(ap.includes('app-cat') && ap.includes('app-pipe') && ap.includes('app-monitor'), ap);\n"
+    "  const ca = step('run app-cat').out;\n"
+    "  assert(ca.includes('[exit 0]') && ca.includes('ERR_RIGHTS') && ca.includes('ERR_PATH') && ca.includes('Welcome'), ca);\n"
+    "  assert(step('run app-cat missing/file').out.includes('ERR_ENOENT: /missing/file'), 'L1: missing file must return ERR_ENOENT');\n"
+    "  const pp = step('run app-pipe wasm-msg').out;\n"
+    "  assert(pp.includes('[exit 0]') && pp.includes('received') && pp.includes('wasm-msg') && pp.includes('ERR_MOVED'), pp);\n"
+    "  const mo = step('run app-monitor 7').out;\n"
+    "  assert(mo.includes('[exit 0]') && mo.includes('after: yes'), mo);\n"
+    "  assert(step('run app-nope').out.includes('ERR_ARG'));\n"
+    "  const html = fs.readFileSync(htmlPath, 'utf8');\n"
+    "  assert(html.includes('__ALIEN_OS_WASM_B64__') && html.includes('os_boot_json'));\n"
+    (node-browser-cases)
+    (node-hygiene-cases)
+    (node-session-cases)
+    (node-dom-cases)
+    (node-capstone-cases)
+    (node-compact-scale-cases)
+    "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B, no imports, resize-idempotent, SDK apps, '\n"
+    "    + 'standalone HTML, CSP hash pins, ' + hostile.length + ' hostile snapshots rolled back, trap/reset recovery, '\n"
+    "    + 'pointer bounds, text-only DOM verified)');\n"
+    "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+;; Bytes of a header-only Wasm 1.0 module followed by `sections`.
+(def- wasm-module ((sections str)) -> str
+  (cat (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) sections))
+
+;; Run `build_os_wasm.aln --check-wasm` on `bytes` and require failure output containing `why`.
+(def- check-rejects-p ((root str) (work str) (name str) (bytes str) (why str)) -> bool (!fs !exec)
+  (let* ((path (cat work "/" name ".wasm"))
+         (_ (write-file path bytes))
+         (r (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                               (cat root "/examples/alien_os/build_os_wasm.aln") "--check-wasm" path) "")))
+    (and (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) why 0) 0))))
+
+;; The build's own binary gate (crafted modules live in `work`, beside the build's `work/dist`): the real module passes;
+;; an import, missing exports, truncation and malformed section structure fail closed.
+(def- build-gate-ok-p ((root str) (work str) (build-out str)) -> bool (!fs-ro !fs !exec)
+  (let ((import-sec (cat (bytes-byte 2) (bytes-byte 7) (bytes-byte 1) (bytes-byte 1) "e" (bytes-byte 1) "f"
+                         (bytes-byte 0) (bytes-byte 0)))
+        (good (read-file (cat work "/dist/alien_os.wasm"))))
+    (and (fx>= (string-find build-out " imports=0 exports=" 0) 0)
+         (check-rejects-p root work "with-import" (wasm-module import-sec) "requires 1 imports")
+         (check-rejects-p root work "no-exports" (wasm-module "") "lacks required exports memory:2")
+         (check-rejects-p root work "truncated" (sub good 0 100) "truncated section")
+         (check-rejects-p root work "not-wasm" (cat "<html>" (sub good 6 64)) "not a WebAssembly 1.0 binary")
+         (malformed-rejected-p root work))))
+
+;; Bytes for a list of 0..255 values.
+(def- bytes-of ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "") (bytes-of (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Section-structure bypasses: trailing import bytes, duplicate or out-of-order sections, unknown IDs, 2^32 LEB values.
+(def- malformed-rejected-p ((root str) (work str)) -> bool (!fs !exec)
+  (let ((exp-sec (bytes-of (list 7 5 1 1 109 2 0) nil)))
+    (and (check-rejects-p root work "import-trailing" (wasm-module (bytes-of (list 2 3 0 222 173) nil))
+                          "import section has trailing bytes")
+         (check-rejects-p root work "dup-export" (wasm-module (cat exp-sec exp-sec)) "duplicate or out-of-order section 7")
+         (check-rejects-p root work "out-of-order" (wasm-module (cat exp-sec (bytes-of (list 2 1 0) nil)))
+                          "duplicate or out-of-order section 2")
+         (check-rejects-p root work "unknown-id" (wasm-module (bytes-of (list 99 0) nil))
+                          "unknown, duplicate or out-of-order section 99")
+         (check-rejects-p root work "leb-2-32" (wasm-module (bytes-of (list 7 9 1 1 109 0 128 128 128 128 16) nil))
+                          "truncated export index"))))
+
+;; Assert condition `ok` during native differential checks, aborting with `msg` on failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_wasm diff: " msg))))
+
+;; Assert `os-json-parse-unique` and `json/parse-unique` agree (accept/reject and value) on every input in `xs`.
+(def- check-parse-parity ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs)) (r1 (jl/os-json-parse-unique s)) (r2 (json/parse-unique s)))
+      (need (equal (car r1) (car r2)) (cat "accept/reject mismatch on: " s))
+      (if (car r1) (need (equal (cdr r1) (cdr r2)) (cat "value mismatch on: " s)) t)
+      (check-parse-parity (cdr xs)))))
+
+;; Verify escaping & round-trip parity with `lib/json` for bytes `0..31`, `"`, `\`, and invalid UTF-8 fallback.
+(def- check-esc-bytes ((b i64)) -> bool
+  (if (fx> b 31)
+    (let* ((q-dq (jl/os-json-quote-str "\"")) (q-bs (jl/os-json-quote-str "\\"))
+           (bad-u (jl/os-json-quote-str (cat "a" (bytes-byte 255) "b"))))
+      (need (equal q-dq (json/quote-str "\"")) "quote-str mismatch on double-quote")
+      (need (equal q-bs (json/quote-str "\\")) "quote-str mismatch on backslash")
+      (need (equal (cdr (jl/os-json-parse-unique q-dq)) "\"") "round-trip mismatch on double-quote")
+      (need (equal (cdr (jl/os-json-parse-unique q-bs)) "\\") "round-trip mismatch on backslash")
+      (need (equal bad-u "\"a\\u00ffb\"") "invalid UTF-8 lossy escape mismatch"))
+    (let* ((s (bytes-byte b)) (q1 (jl/os-json-quote-str s)) (q2 (json/quote-str s))
+           (pr (jl/os-json-parse-unique q1)))
+      (need (equal q1 q2) (cat "escape mismatch for byte " (str b)))
+      (need (equal (jl/os-json-stringify s) (json/stringify s)) (cat "stringify mismatch for byte " (str b)))
+      (need (and (car pr) (equal (cdr pr) s)) (cat "round-trip mismatch for byte " (str b)))
+      (check-esc-bytes (fx+ b 1)))))
+
+;; Build a nested JSON array of exact depth `n` (`[[...]]`).
+(def- nest-arr ((n i64) (l str) (r str)) -> str
+  (if (fx= n 0) (cat l r) (nest-arr (fx- n 1) (cat l "[") (cat "]" r))))
+
+;; Verify `os_json_lite` saturation (L1), float sentinel, depth 32/33, and fail-closed stringify (L2).
+(def- check-json-lite-contracts () -> bool
+  (let* ((p-exact (jl/os-json-parse-unique "999999999999999"))
+         (p-nexact (jl/os-json-parse-unique "-999999999999999"))
+         (p-123 (jl/os-json-parse-unique "123456789012345"))
+         (p-sat0 (jl/os-json-parse-unique "1000000000000000"))
+         (p-sat1 (jl/os-json-parse-unique "1000000000000001"))
+         (p-sat2 (jl/os-json-parse-unique "99999999999999999999"))
+         (p-nsat (jl/os-json-parse-unique "-99999999999999999999")))
+    (need (and (car p-exact) (fx= (cdr p-exact) 999999999999999)) "10^15-1 exact decode")
+    (need (and (car p-nexact) (fx= (cdr p-nexact) -999999999999999)) "-(10^15-1) exact decode")
+    (need (and (car p-123) (fx= (cdr p-123) 123456789012345)) "123456789012345 exact decode")
+    (need (and (car p-sat0) (fx= (cdr p-sat0) 1000000000000000)) "10^15 saturation")
+    (need (and (car p-sat1) (fx= (cdr p-sat1) 1000000000000000)) "10^15+1 saturation")
+    (need (and (car p-sat2) (fx= (cdr p-sat2) 1000000000000000)) "big-int saturation")
+    (need (and (car p-nsat) (fx= (cdr p-nsat) -1000000000000000)) "neg big-int saturation")
+    (need (and (fx= (k/os-as-i64 (cdr p-sat0) -7) -7) (fx= (k/os-as-i64 (cdr p-nsat) -7) -7))
+          "saturated integers must fail os-as-i64")
+    (let ((flts (list "1.5" "-0.0" "1e5" "1E-2" "1.25e+3")))
+      (need (check-float-sentinels flts) "fraction/exponent must yield 'json-float"))
+    (need (car (jl/os-json-parse-unique (nest-arr 32 "" ""))) "depth 32 accepted")
+    (need (not (car (jl/os-json-parse-unique (nest-arr 33 "" "")))) "depth 33 rejected")
+    (need (equal (jl/os-json-stringify (json/json-true)) "true") "stringify json-true")
+    (need (equal (jl/os-json-stringify (json/json-false)) "false") "stringify json-false")
+    (need (equal (jl/os-json-stringify (json/json-null)) "null") "stringify json-null")
+    (need (equal (jl/os-json-stringify t) "") "L2: bare t must fail closed")
+    (need (equal (jl/os-json-stringify nil) "") "L2: nil must fail closed")
+    (need (equal (jl/os-json-stringify (list 1 2)) "") "L2: list must fail closed")
+    (need (equal (jl/os-json-stringify 1.5) "") "L2: f64 must fail closed")
+    (need (equal (jl/os-json-stringify 'foo) "") "L2: unknown sym must fail closed")
+    (need (equal (jl/os-json-stringify (vec 1 'foo)) "") "L2: nested bad vec elem must fail closed")
+    (need (equal (jl/os-json-stringify (map "a" (list 1))) "") "L2: nested bad map val must fail closed")))
+
+;; Assert every float literal in `xs` parses to `'json-float` and fails `os-as-i64`.
+(def- check-float-sentinels ((xs (list str))) -> bool
+  (if (null xs) t
+    (let ((pr (jl/os-json-parse-unique (car xs))))
+      (and (car pr) (eq (cdr pr) 'json-float) (fx= (k/os-as-i64 (cdr pr) -99) -99)
+           (check-float-sentinels (cdr xs))))))
+
+;; Walk live shell commands asserting exact byte-for-byte `os-json-stringify` == `json/stringify` parity,
+;; exact reparse parity, snapshot validity, and strict monotonic `fresh_gen` across ALL commands (including `reset`).
+(def- check-live-state-parity ((st (map str any)) (cmds (list str)) (min-fgen i64)) -> bool
+  (if (null cmds) t
+    (let* ((cmd (car cmds))
+           (r (shell/os-exec-cmd st cmd))
+           (st1 (at r 0))
+           (s1 (jl/os-json-stringify st1))
+           (s2 (json/stringify st1))
+           (p1 (jl/os-json-parse-unique s1))
+           (p2 (json/parse-unique s1))
+           (cs (get-or st1 "capstone" nil))
+           (fg (if (mapp cs) (get (get cs "v21") "fresh_gen") 0)))
+      (need (snap/os-valid-snapshot-p st1) (cat "invalid snapshot after: " cmd))
+      (need (equal s1 s2) (cat "stringify byte mismatch after: " cmd))
+      (need (and (car p1) (car p2) (equal (cdr p1) (cdr p2))) (cat "reparse mismatch after: " cmd))
+      (need (fx>= fg min-fgen) (cat "fresh_gen decreased after: " cmd))
+      (check-live-state-parity st1 (cdr cmds) fg))))
+
+;; Run the full native `os_json_lite` vs `lib/json` differential suite (M3 + L1/L2/L3 + M1 monotonicity).
+(def- run-json-lite-diff-suite () -> bool
+  (let ((cases
+          (list
+            ;; Surrogate pairs & Unicode escapes
+            "\"\\uD83D\\uDE00\"" "\"\\uD834\\uDD1E\"" "\"a\\uD83D\\uDE80b\"" "\"\\u0000\"" "\"\\u0041\\u00e9\""
+            "\"\\uD800\"" "\"\\uDFFF\"" "\"\\uD800a\"" "\"\\uD800\\u0041\"" "\"\\uD800\\uD800\"" "\"\\uDC00\\uD800\""
+            "\"\\uD800\\u\"" "\"\\uD80\""
+            ;; Duplicate & escaped-duplicate keys
+            "{\"a\":1,\"a\":2}" "{\"a\":1,\"\\u0061\":2}" "{\"\\u0061\":1,\"a\":2}"
+            "{\"\\u0061\":1,\"\\u0061\":2}" "{\"\\n\":1,\"\\u000a\":2}" "{\"a\":1,\"\\u0062\":2}"
+            ;; Leading zeros, -0, malformed numbers, trailing commas/garbage, BOM, controls, bad UTF-8
+            "0" "-0" "-1" "42" "-999999999999" "true" "false" "null" "[]" "{}" "[1,\"a\",true,false,null]"
+            "00" "01" "-01" "+1" ".5" "1." "1e" "1e+" "-" "01.5" "1.e5" "1e-" "1.2.3"
+            "1 2" "[1,]" "{\"a\":1,}" "" "   "
+            (cat (bytes-byte 11) "1")
+            (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "1")
+            (cat "\"a" (bytes-byte 0) "b\"") "\"a\nb\"" "\"\\x\""
+            (cat "\"abc" (bytes-byte 255) "\"")
+            "\"</script><!--\""))
+        (cmds
+          (list "status" "write /tmp/u shell café 🐢" "uam-demo" "crash nic" "run app-cat"
+                "cap boot" "cap consent sunset 450" "cap export h1 10.42.0.1 alien-pic"
+                "cap vtpm-boot" "cap ks-mint" "cap ks-seal export.log" "cap ks-mint"
+                "cap ks-commit wrong.log" "cap ks-commit export.log" "cap ks-commit export.log"
+                "cap vtpm-boot" "cap boot" "cap neg-rollback 1" "cap neg-rollback 3"
+                "cap neg-rollback 99" "cap neg-rollback 1000001" "cap neg-unseal init"
+                "cap neg-unseal sandbox" "cap vtpm-lab" "cap status" "reset" "cap status" "cap vtpm-boot"
+                "cap consent sunset 450" "cap boot" "cap status")))
+    (check-parse-parity cases)
+    (check-esc-bytes 0)
+    (check-json-lite-contracts)
+    (check-live-state-parity (k/os-boot) cmds 0)))
+
+;; True when `hay` contains `needle`.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Unit-test BOTH positive and negative paths of the real V2.1 vTPM & AOSKBLK1 state-machine checks.
+(def- check-vtpm-state-machine () -> bool
+  (let* ((st-s6 (at (shell/os-exec-cmd (k/os-boot) "cap vtpm-boot") 0))
+         (v6 (get (get st-s6 "capstone") "v21"))
+         (v0 (put (put v6 "tpm_started" 0) "pcr12_closed" 0))
+         ;; 1. vtpm-startup-check: positive (0 -> 1 OK) and negative (1 -> TPM_RC_INITIALIZE)
+         (su-ok (cap/vtpm-startup-check v0))
+         (su-no (cap/vtpm-startup-check v6))
+         (_ (need (and (at su-ok 0) (fx= (get (at su-ok 1) "tpm_started") 1)) "vtpm-startup-check positive"))
+         (_ (need (and (not (at su-no 0)) (has-sub-p (at su-no 2) "TPM_RC_INITIALIZE")
+                       (fx= (get (at su-no 1) "pcr12_closed") 1)) "vtpm-startup-check negative"))
+         ;; 2. vtpm-unseal-check: positive (pcr12=0 -> OK) and negative (pcr12=1 -> TPM_RC_POLICY_FAIL)
+         (un-ok (cap/vtpm-unseal-check v0))
+         (un-no (cap/vtpm-unseal-check v6))
+         (_ (need (and (at un-ok 0) (has-sub-p (at un-ok 1) "OK:")) "vtpm-unseal-check positive"))
+         (_ (need (and (not (at un-no 0)) (has-sub-p (at un-no 1) "TPM_RC_POLICY_FAIL")) "vtpm-unseal-check negative"))
+         ;; 3. aosk-verify-sector-check + aosk-write-check: positive & stale/future gen, stale wctr, Merkle mismatch -> hw_frozen=1
+         (fg (get v6 "fresh_gen")) (wf (get v6 "write_ctr_floor")) (mr (get v6 "merkle_root"))
+         (sc-ok (cap/aosk-verify-sector-check v6 fg wf mr))
+         (sc-oldg (cap/aosk-verify-sector-check v6 (fx- fg 1) wf mr))
+         (sc-futg (cap/aosk-verify-sector-check v6 (fx+ fg 1) wf mr))
+         (sc-stale (cap/aosk-verify-sector-check v6 fg (fx- wf 1) mr))
+         (sc-merk (cap/aosk-verify-sector-check v6 fg wf "sha256:00000000.."))
+         (wr-ok (cap/aosk-write-check v6))
+         (wr-frz (cap/aosk-write-check (at sc-stale 1)))
+         (_ (need (and (at sc-ok 0) (fx= (get (at sc-ok 1) "hw_frozen") 0) (at wr-ok 0)) "aosk sector/write positive"))
+         (_ (need (and (not (at sc-oldg 0)) (has-sub-p (at sc-oldg 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-oldg 1) "hw_frozen") 1)) "M1: stale gen-1 rejected and latches hw_frozen=1"))
+         (_ (need (and (not (at sc-futg 0)) (has-sub-p (at sc-futg 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-futg 1) "hw_frozen") 1)) "M1: future gen+1 rejected and latches hw_frozen=1"))
+         (_ (need (and (not (at sc-stale 0)) (has-sub-p (at sc-stale 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-stale 1) "hw_frozen") 1)) "aosk stale wctr latches hw_frozen=1"))
+         (_ (need (and (not (at sc-merk 0)) (has-sub-p (at sc-merk 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-merk 1) "hw_frozen") 1)) "aosk Merkle mismatch latches hw_frozen=1"))
+         (_ (need (and (not (at wr-frz 0)) (has-sub-p (at wr-frz 1) "AOS_EAOSK_FROZEN")) "write rejected while hw_frozen=1"))
+         ;; L1: ks-recover rejects tampered merkle_root independently of self-comparison
+         (st-tamp (put st-s6 "capstone" (put (get st-s6 "capstone") "v21" (put (put v6 "hw_frozen" 1) "merkle_root" "sha256:deadbeef.."))))
+         (r-trec (shell/os-exec-cmd st-tamp "cap ks-recover"))
+         (_ (need (and (has-sub-p (at r-trec 1) "ERR_STATE: recovery anchor verification failed")
+                       (fx= (get (get (get (at r-trec 0) "capstone") "v21") "hw_frozen") 1)) "L1: ks-recover rejects tampered anchor"))
+         ;; 4. aosk-mount-format-check: both valid and both invalid directions
+         (m1 (cap/aosk-mount-format-check 1 "AOSKBLK1"))
+         (m2 (cap/aosk-mount-format-check 0 "AOSB"))
+         (m3 (cap/aosk-mount-format-check 1 "AOSB"))
+         (m4 (cap/aosk-mount-format-check 0 "AOSKBLK1")))
+    (need (and (at m1 0) (at m2 0)
+               (not (at m3 0)) (has-sub-p (at m3 1) "ERR_TPM_FAULT")
+               (not (at m4 0)) (has-sub-p (at m4 1) "ERR_CORRUPT"))
+          "aosk-mount-format-check all 4 directions")))
+
+;; Unit-test Neon M4 (`s6-cap` post-reset deny) + Opus M2/M3/L1/L2 (`os_shell` apps, 52-bit timer, rollback, ERR_ENOENT/ERR_STALE).
+(def- check-shell-and-m4-contracts () -> bool
+  (let* ((st0 (k/os-boot))
+         ;; Neon M4 + Opus L2: cap vtpm-boot -> cap vtpm-lab -> reset clears lab_results & denies ks-mint/vtpm-lab
+         (s1 (at (shell/os-exec-cmd (at (shell/os-exec-cmd st0 "cap vtpm-boot") 0) "cap vtpm-lab") 0))
+         (s2 (at (shell/os-exec-cmd s1 "reset") 0))
+         (lr-rst (get (get (get s2 "capstone") "v21") "lab_results"))
+         (_ (need (and (equal (get lr-rst "pcr12") "") (equal (get lr-rst "replay") "") (equal (get lr-rst "downgrade") ""))
+                  "L2: reset clears session-local lab_results"))
+         (r-mint-rst (shell/os-exec-cmd s2 "cap ks-mint"))
+         (r-lab-rst (shell/os-exec-cmd s2 "cap vtpm-lab"))
+         (_ (need (has-sub-p (at r-mint-rst 1) "ERR_STATE: Capstone not booted") "M4: ks-mint denied after reset"))
+         (_ (need (has-sub-p (at r-lab-rst 1) "ERR_STATE: Capstone not booted") "M4: vtpm-lab denied after reset"))
+         (r-res (shell/os-exec-cmd s2 "cap vtpm-boot"))
+         (_ (need (and (has-sub-p (at r-res 1) "vTPM REBOOT OK")
+                       (fx= (get (get (at r-res 0) "capstone") "booted") 1)) "M4: vtpm-boot resumes booted=1"))
+         (_ (need (has-sub-p (at (shell/os-exec-cmd (at r-res 0) "cap ks-mint") 1) "KEYSTORECAP MINT OK") "M4: ks-mint works after resume"))
+         ;; Opus L3: ERR_KIND when c1 is bound to wrong object (o2 instead of o1)
+         (c1-bad (put (get (get st0 "caps") "c1") "obj_id" "o2"))
+         (st-kind (put st0 "caps" (put (get st0 "caps") "c1" c1-bad)))
+         (_ (need (has-sub-p (at (shell/os-exec-cmd st-kind "run app-cat") 1) "ERR_KIND:") "L3: ERR_KIND on wrong object"))
+         ;; Opus M2: app-monitor 52-bit timer deadline overflow
+         (st-hi (put st0 "tick" 4503599620))
+         (r-mon (shell/os-exec-cmd st-hi "run app-monitor 10"))
+         (_ (need (has-sub-p (at r-mon 1) "[exit 1] ERR_LIMIT: timer deadline exceeds 52-bit counter limit") "M2: 52-bit timer limit"))
+         ;; Opus L1: ERR_ENOENT on missing file & ERR_STALE on retired object
+         (r-noent (shell/os-exec-cmd st0 "run app-cat no/such/file"))
+         (_ (need (has-sub-p (at r-noent 1) "[exit 1] ERR_ENOENT: /no/such/file") "L1: ERR_ENOENT"))
+         (o1-ret (put (put (get (get st0 "objects") "o1") "active" (json/json-false)) "epoch" 1000000000000))
+         (st-ret (put st0 "objects" (put (get st0 "objects") "o1" o1-ret)))
+         (r-ret (shell/os-exec-cmd st-ret "run app-cat"))
+         (_ (need (has-sub-p (at r-ret 1) "LAUNCH DENIED: ERR_STALE:") "L1: retired obj maps to ERR_STALE"))
+         ;; Opus L2: denied launch rolls back untouched state (zero burned next_cap)
+         (st-noc7 (at (shell/os-exec-cmd st0 "revoke-slot c7") 0))
+         (nc7 (get st-noc7 "next_cap"))
+         (r-d7 (shell/os-exec-cmd st-noc7 "run app-cat"))
+         (_ (need (and (has-sub-p (at r-d7 1) "LAUNCH DENIED: ERR_REVOKED:")
+                       (fx= (get (at r-d7 0) "next_cap") nc7) (equal (at r-d7 0) st-noc7)) "L2: c7 deny leaves next_cap untouched"))
+         (st-noc4 (at (shell/os-exec-cmd st0 "revoke-slot c4") 0))
+         (nc4 (get st-noc4 "next_cap"))
+         (r-d4 (shell/os-exec-cmd st-noc4 "run app-pipe hi"))
+         (_ (need (and (has-sub-p (at r-d4 1) "LAUNCH DENIED: ERR_REVOKED:")
+                       (fx= (get (at r-d4 0) "next_cap") nc4) (equal (at r-d4 0) st-noc4)) "L2: c4 deny leaves next_cap untouched"))
+         ;; Opus M3: derive-launch verifies owner=="shell" and app-pipe reads actual received frame payload
+         (c1-sb (put (get (get st0 "caps") "c1") "owner" "sandbox"))
+         (st-own (put st0 "caps" (put (get st0 "caps") "c1" c1-sb)))
+         (r-own (shell/os-exec-cmd st-own "run app-cat"))
+         (_ (need (has-sub-p (at r-own 1) "LAUNCH DENIED: ERR_PERM: slot c1 not owned by shell") "M3: owner check"))
+         (r-pipe (shell/os-exec-cmd st0 "run app-pipe live-ipc-payload-99")))
+    (need (and (has-sub-p (at r-pipe 1) "[exit 0]") (has-sub-p (at r-pipe 1) "worker[worker] received f8@1: live-ipc-payload-99")
+               (has-sub-p (at r-pipe 1) "ERR_MOVED")) "M3: app-pipe real IPC receive")))
+
+;; Build the Wasm bundle into a temp scratch dir and run the Node.js E2E test against the live `.wasm`.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (run-json-lite-diff-suite)
+  (check-vtpm-state-machine)
+  (check-shell-and-m4-contracts)
+  (print "[PASS] os_json_lite diff + V2.1 vTPM state-machine (pos/neg) + Neon M4 + shell capability/timer/rollback contracts")
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+         (work (sh/mktemp-dir "alien-os-wasm-test"))
+         (node-bin (find-node)))
+    (if (null work)
+      (progn (print-err "FAIL: mktemp-dir failed") 1)
+      (let* ((dist (cat work "/dist"))
+             (bcmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                         (cat root "/examples/alien_os/build_os_wasm.aln") "--out-dir" dist))
+             (br (sh/exec-cmd bcmd "")))
+        (cond
+          ((not (fx= (at br 0) 0))
+           (progn
+             (print-err (cat "FAIL: build_os_wasm failed:\n" (at br 1) (at br 2)))
+             (sh/rm-rf work)
+             1))
+          ((not (build-gate-ok-p root work (at br 1)))
+           (progn
+             (print-err (cat "FAIL: build_os_wasm binary gate (imports=0, required exports, truncation) did not fail closed\n"
+                             (at br 1)))
+             (sh/rm-rf work)
+             1))
+          ((null node-bin)
+           (progn
+             (print "[SKIP] AlienOS wasm32-web E2E execution: node not found (compilation and binary gate succeeded)")
+             (sh/rm-rf work)
+             0))
+          (t
+           (let* ((js-path (cat work "/test_e2e.js"))
+                  (_ (write-file js-path (node-e2e-script)))
+                  (nr (sh/exec-cmd (list node-bin js-path (cat dist "/alien_os.wasm")
+                                         (cat dist "/alien_os_standalone.html") (cat dist "/os_demo.mjs")) "")))
+             (print (cat "[PASS] build_os_wasm binary gate: imports=0 enforced; import, missing-export, truncated, non-Wasm, "
+                         "trailing-import, duplicate/out-of-order/unknown-section and 2^32-LEB modules rejected"))
+             (print (at nr 1))
+             (if (not (equal (at nr 2) "")) (print-err (at nr 2)))
+             (sh/rm-rf work)
+             (at nr 0))))))))

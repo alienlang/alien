@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R76 (R75 HIGH-1): a container alias that reaches itself, `(type A (map str A))`, is the cyclic alias it spells
+;; in every tool; the compiler's acyclicity walk never matched its string start key, pruned nothing, and overflowed its
+;; stack expanding the element checks.
+(type A (map str A))
+(def f ((x A)) -> i64 (len x))
+(def main () -> i64 (f (map)))

@@ -1,0 +1,460 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/slhdsa_test.aln -- Comprehensive FIPS 205 SLH-DSA test suite
+;;;
+;;; Covers all 12 parameter-set layouts, MSB-first base_2b, split-64 TreeIdx edge cases,
+;;; ADRS / ADRS^c setTypeAndClear, all 6 f-variants + 128s end-to-end, Pure & Pre-Hash
+;;; domain separation and >= 8n-bit strength enforcement, safe-by-default PK.root validation,
+;;; cross-param 128s->128f raw-key rejection, ct-eq 0x01/0x01 cancellation, message-cap
+;;; boundaries, hostile mutations, and lib/crypto_slhdsa_secret SecretBuf lifecycle.
+
+(import crypto_slhdsa :as slh)
+(import crypto_slhdsa_hash :as h)
+(import crypto_slhdsa_internal :as core)
+(import crypto_slhdsa_secret :as slhsec)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Build a deterministic n-byte string with byte i = (base + i * 7) & 255.
+(def- fill-bytes-go ((sb !strbuf) (i i64) (n i64) (base i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fill-bytes-go (strbuf-push-byte! sb (fxand (fx+ base (fx* i 7)) 255)) (fx+ i 1) n base)))
+
+;; Allocate an n-byte deterministic byte string starting from base.
+(def- mk-bytes ((n i64) (base i64)) -> str
+  (fill-bytes-go (strbuf-new n) 0 n base))
+
+;; Flip byte at pos by mask using strbuf-push-slice! / strbuf-push-byte!.
+(def- flip-byte ((s str) (pos i64) (mask i64)) -> str
+  (let* ((n (len s))
+         ((sb !strbuf) (strbuf-new n))
+         ((sb !strbuf) (strbuf-push-slice! sb s 0 pos))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte s pos) mask)))
+         ((sb !strbuf) (strbuf-push-slice! sb s (fx+ pos 1) n)))
+    (strbuf-to-str sb)))
+
+;; Assert predicate ok; print [FAIL] and return 1 on failure, 0 on pass.
+(def- chk ((ok bool) (label str)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] " label)) 1)))
+
+;; True when Result is Err.
+(def- is-err ((r (res/Result any str))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Parameter table completeness across all 12 FIPS 205 sets
+;; ---------------------------------------------------------------------------
+
+;; Verify one parameter set's exact FIPS 205 Table 2 constants and name/OID roundtrip.
+(def- check-param ((p slh/ParamSet) (n i64) (hval i64) (d i64) (hp i64) (a i64) (k i64)
+                   (m i64) (sig i64) (name str) (oid str)) -> i64 !io
+  (let* ((pr (h/slh-params p))
+         (parsed (slh/slhdsa-param-from-name name))
+         (ok-parse (match parsed ((res/Ok p2) (equal (slh/slhdsa-param-name p2) name)) ((res/Err _) nil))))
+    (chk (and (fx= (h/slhparams-n pr) n)
+              (fx= (h/slhparams-h pr) hval)
+              (fx= (h/slhparams-d pr) d)
+              (fx= (h/slhparams-hp pr) hp)
+              (fx= (h/slhparams-a pr) a)
+              (fx= (h/slhparams-k pr) k)
+              (fx= (h/slhparams-m pr) m)
+              (fx= (slh/slhdsa-pk-len p) (fx* 2 n))
+              (fx= (slh/slhdsa-sk-len p) (fx* 4 n))
+              (fx= (slh/slhdsa-sig-len p) sig)
+              (equal (slh/slhdsa-param-name p) name)
+              (equal (slh/slhdsa-param-oid p) oid)
+              ok-parse)
+         (cat "param table " name))))
+
+;; Check all 12 standardized FIPS 205 parameter sets and unknown-name rejection.
+(def- test-all-12-params () -> i64 !io
+  (fx+ (check-param (slh/SlhSha2_128s)  16 63  7 9 12 14 30  7856 "SLH-DSA-SHA2-128s"  "2.16.840.1.101.3.4.3.20")
+  (fx+ (check-param (slh/SlhSha2_128f)  16 66 22 3  6 33 34 17088 "SLH-DSA-SHA2-128f"  "2.16.840.1.101.3.4.3.21")
+  (fx+ (check-param (slh/SlhSha2_192s)  24 63  7 9 14 17 39 16224 "SLH-DSA-SHA2-192s"  "2.16.840.1.101.3.4.3.22")
+  (fx+ (check-param (slh/SlhSha2_192f)  24 66 22 3  8 33 42 35664 "SLH-DSA-SHA2-192f"  "2.16.840.1.101.3.4.3.23")
+  (fx+ (check-param (slh/SlhSha2_256s)  32 64  8 8 14 22 47 29792 "SLH-DSA-SHA2-256s"  "2.16.840.1.101.3.4.3.24")
+  (fx+ (check-param (slh/SlhSha2_256f)  32 68 17 4  9 35 49 49856 "SLH-DSA-SHA2-256f"  "2.16.840.1.101.3.4.3.25")
+  (fx+ (check-param (slh/SlhShake_128s) 16 63  7 9 12 14 30  7856 "SLH-DSA-SHAKE-128s" "2.16.840.1.101.3.4.3.26")
+  (fx+ (check-param (slh/SlhShake_128f) 16 66 22 3  6 33 34 17088 "SLH-DSA-SHAKE-128f" "2.16.840.1.101.3.4.3.27")
+  (fx+ (check-param (slh/SlhShake_192s) 24 63  7 9 14 17 39 16224 "SLH-DSA-SHAKE-192s" "2.16.840.1.101.3.4.3.28")
+  (fx+ (check-param (slh/SlhShake_192f) 24 66 22 3  8 33 42 35664 "SLH-DSA-SHAKE-192f" "2.16.840.1.101.3.4.3.29")
+  (fx+ (check-param (slh/SlhShake_256s) 32 64  8 8 14 22 47 29792 "SLH-DSA-SHAKE-256s" "2.16.840.1.101.3.4.3.30")
+  (fx+ (check-param (slh/SlhShake_256f) 32 68 17 4  9 35 49 49856 "SLH-DSA-SHAKE-256f" "2.16.840.1.101.3.4.3.31")
+       (chk (is-err (slh/slhdsa-param-from-name "SLH-DSA-UNKNOWN")) "reject unknown param"))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. base_2b, split-64 TreeIdx, and ADRS / setTypeAndClear codec tests
+;; ---------------------------------------------------------------------------
+
+;; Verify MSB-first base_2b bit-stream semantics and 40-byte FORS digest extraction.
+(def- test-base-2b () -> i64 !io
+  (let* ((b14 (h/base-2b (cat (bytes-byte 128) (bytes-byte 0)) 14 1))
+         (b4 (h/base-2b (cat (bytes-byte 171) (bytes-byte 205)) 4 4))
+         (b9 (h/base-2b (mk-bytes 40 17) 9 35))
+         (f1 (chk (fx= (at b14 0) 8192) "base_2b MSB-first 0x8000 b=14 == 8192"))
+         (f2 (chk (and (fx= (at b4 0) 10) (fx= (at b4 1) 11) (fx= (at b4 2) 12) (fx= (at b4 3) 13))
+                  "base_2b b=4 0xABCD"))
+         (f3 (chk (and (fx= (len b9) 35) (fx>= (at b9 34) 0) (fx< (at b9 34) 512))
+                  "base_2b 40-byte FORS 256f")))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; Verify split-64 TreeIdx maximal-half steps (hi = lo = 2^32 - 1) and 63/64-bit digest splitting.
+(def- test-tree-idx () -> i64 !io
+  (let* ((u32max 4294967295)
+         (ti-max (h/make-treeidx u32max u32max))
+         (lf9 (h/tree-idx-step-leaf ti-max 9))
+         (nx9 (h/tree-idx-step-next ti-max 9))
+         (lf4 (h/tree-idx-step-leaf ti-max 4))
+         (nx4 (h/tree-idx-step-next ti-max 4))
+         (pr128f (h/slh-params (slh/SlhShake_128f)))
+         (pr256f (h/slh-params (slh/SlhShake_256f)))
+         ;; All-0xFF digest: 128f masks tree to 63 bits (hi = 2^31 - 1), 256f keeps full 64 bits (hi = 2^32 - 1).
+         (d128 (cat (mk-bytes 25 255) (cat (cat (bytes-byte 255) (bytes-byte 255))
+                    (cat (cat (bytes-byte 255) (bytes-byte 255))
+                         (cat (cat (bytes-byte 255) (bytes-byte 255))
+                              (cat (bytes-byte 255) (cat (bytes-byte 255) (bytes-byte 255))))))))
+         (d256 (cat (mk-bytes 40 255) (cat (cat (bytes-byte 255) (bytes-byte 255))
+                    (cat (cat (bytes-byte 255) (bytes-byte 255))
+                         (cat (cat (bytes-byte 255) (bytes-byte 255))
+                              (cat (bytes-byte 255) (cat (bytes-byte 255) (bytes-byte 255))))))))
+         (t128 (h/digest-split-tree pr128f d128))
+         (l128 (h/digest-split-leaf pr128f d128))
+         (t256 (h/digest-split-tree pr256f d256))
+         (l256 (h/digest-split-leaf pr256f d256)))
+    (fx+ (chk (and (fx= lf9 511) (fx= (h/treeidx-lo nx9) u32max) (fx= (h/treeidx-hi nx9) (fxshr u32max 9)))
+              "TreeIdx max step hp=9")
+    (fx+ (chk (and (fx= lf4 15) (fx= (h/treeidx-lo nx4) u32max) (fx= (h/treeidx-hi nx4) (fxshr u32max 4)))
+              "TreeIdx max step hp=4")
+    (fx+ (chk (and (fx= (h/treeidx-hi t128) 2147483647) (fx= (h/treeidx-lo t128) u32max) (fx= l128 7))
+              "TreeIdx 63-bit mask 128f")
+         (chk (and (fx= (h/treeidx-hi t256) u32max) (fx= (h/treeidx-lo t256) u32max) (fx= l256 15))
+              "TreeIdx 64-bit full 256f"))))))
+
+;; Verify 32-byte ADRS and 22-byte ADRS^c setTypeAndClear zeroing and field preservation.
+(def- test-adrs () -> i64 !io
+  (let* ((a32 (h/adrs-encode t 5 1122867 287454020 (h/ADRS-WOTS-HASH) 7 13 15))
+         (c32 (h/adrs-set-type-and-clear t a32 (h/ADRS-WOTS-PK)))
+         (a22 (h/adrs-encode nil 5 1122867 287454020 (h/ADRS-FORS-PRF) 7 13 15))
+         (c22 (h/adrs-set-type-and-clear nil a22 (h/ADRS-FORS-ROOTS))))
+    (fx+ (chk (and (fx= (len a32) 32) (fx= (len c32) 32)
+                   (fx= (bytes-u32be-at c32 0) 5) (fx= (bytes-u32be-at c32 8) 1122867)
+                   (fx= (bytes-u32be-at c32 12) 287454020) (fx= (bytes-u32be-at c32 16) 1)
+                   (fx= (bytes-u32be-at c32 20) 0) (fx= (bytes-u32be-at c32 24) 0) (fx= (bytes-u32be-at c32 28) 0))
+              "ADRS 32B setTypeAndClear")
+         (chk (and (fx= (len a22) 22) (fx= (len c22) 22)
+                   (fx= (byte c22 0) 5) (fx= (bytes-u32be-at c22 1) 1122867)
+                   (fx= (bytes-u32be-at c22 5) 287454020) (fx= (byte c22 9) 4)
+                   (fx= (bytes-u32be-at c22 10) 0) (fx= (bytes-u32be-at c22 14) 0) (fx= (bytes-u32be-at c22 18) 0))
+              "ADRS^c 22B setTypeAndClear"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. End-to-end keygen, sign, verify, context, pre-hash, and hostile checks
+;; ---------------------------------------------------------------------------
+
+;; Run full Pure deterministic + hedged + tamper round-trip on parameter set p.
+(def- test-roundtrip ((p slh/ParamSet) (tag str)) -> i64 !io
+  (let* ((n (slh/slhdsa-n p))
+         (seed (mk-bytes (fx* 3 n) 11))
+         (rnd (mk-bytes n 99))
+         (msg "FIPS 205 SLH-DSA roundtrip message")
+         (ctx "ctx-domain"))
+    (match (slh/slhdsa-keygen-from-seed p seed)
+      ((res/Err e) (chk nil (cat tag " keygen: " e)))
+      ((res/Ok kp)
+       (let* ((vk (slh/slhdsa-keypair-vk kp))
+              (sk (slh/slhdsa-keypair-sk kp))
+              (pk-bytes (slh/slhdsa-export-pk vk))
+              (sk-bytes (slh/slhdsa-export-sk sk))
+              (r-det (slh/slhdsa-sign-expanded-deterministic sk msg ctx))
+              (r-rnd (slh/slhdsa-sign-expanded sk msg ctx rnd)))
+         (match r-det
+           ((res/Err e) (chk nil (cat tag " det sign: " e)))
+           ((res/Ok sig-det)
+            (match r-rnd
+              ((res/Err e) (chk nil (cat tag " rnd sign: " e)))
+              ((res/Ok sig-rnd)
+               (let* ((bad-r (flip-byte sig-det 0 1))
+                      (bad-fors (flip-byte sig-det n 1))
+                      (bad-ht (flip-byte sig-det (fx- (len sig-det) 1) 1))
+                      (bad-pk-cancel (flip-byte (flip-byte pk-bytes (fx- (len pk-bytes) 2) 1)
+                                                (fx- (len pk-bytes) 1) 1)))
+                 (chk (and (fx= (len sig-det) (slh/slhdsa-sig-len p))
+                           (not (equal sig-det sig-rnd))
+                           (slh/slhdsa-verify-expanded vk msg ctx sig-det)
+                           (slh/slhdsa-verify p pk-bytes msg ctx sig-rnd)
+                           (not (slh/slhdsa-verify p pk-bytes msg ctx bad-r))
+                           (not (slh/slhdsa-verify p pk-bytes msg ctx bad-fors))
+                           (not (slh/slhdsa-verify p pk-bytes msg ctx bad-ht))
+                           (not (slh/slhdsa-verify p pk-bytes msg "wrong-ctx" sig-det))
+                           (not (slh/slhdsa-verify p bad-pk-cancel msg ctx sig-det))
+                           (not (slh/slhdsa-verify p pk-bytes msg ctx (sub sig-det 0 (fx- (len sig-det) 1))))
+                           (not (is-err (slh/slhdsa-expand-sk p sk-bytes))))
+                      (cat tag " roundtrip & mutations"))))))))))))
+
+;; Test Pre-Hash strength enforcement (>= 8n bits), Pure/PreHash disjointness, and internal allow-weak.
+(def- test-prehash-and-strength () -> i64 !io
+  (let* ((p128 (slh/SlhShake_128f))
+         (p192 (slh/SlhSha2_192f))
+         (p256 (slh/SlhShake_256f))
+         (kp128 (match (slh/slhdsa-keygen-from-seed p128 (mk-bytes 48 1)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (kp192 (match (slh/slhdsa-keygen-from-seed p192 (mk-bytes 72 2)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (kp256 (match (slh/slhdsa-keygen-from-seed p256 (mk-bytes 96 3)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (sk128 (slh/slhdsa-keypair-sk kp128)) (vk128 (slh/slhdsa-keypair-vk kp128))
+         (sk192 (slh/slhdsa-keypair-sk kp192)) (vk192 (slh/slhdsa-keypair-vk kp192))
+         (sk256 (slh/slhdsa-keypair-sk kp256)) (vk256 (slh/slhdsa-keypair-vk kp256))
+         (s128-sha256 (match (slh/slhdsa-hash-sign-expanded-deterministic sk128 (slh/PhSha256) "msg" "c")
+                        ((res/Ok s) s) ((res/Err e) (error e))))
+         (s128-pure (match (slh/slhdsa-sign-expanded-deterministic sk128 "msg" "c")
+                      ((res/Ok s) s) ((res/Err e) (error e))))
+         (s192-sha384 (match (slh/slhdsa-hash-sign-expanded-deterministic sk192 (slh/PhSha384) "msg" "c")
+                        ((res/Ok s) s) ((res/Err e) (error e))))
+         (s256-sha3-512 (match (slh/slhdsa-hash-sign-expanded-deterministic sk256 (slh/PhSha3_512) "msg" "c")
+                          ((res/Ok s) s) ((res/Err e) (error e))))
+         (sk256-raw (slh/slhdsa-export-sk sk256))
+         (pk256-raw (slh/slhdsa-export-pk vk256))
+         (weak-sig (match (core/slh-hash-sign-internal-allow-weak p256 (slh/PhSha256) sk256-raw "msg" "c" (mk-bytes 32 5))
+                     ((res/Ok s) s) ((res/Err e) (error e)))))
+    (fx+ (chk (and (slh/slhdsa-hash-verify-expanded vk128 (slh/PhSha256) "msg" "c" s128-sha256)
+                   (not (slh/slhdsa-verify-expanded vk128 "msg" "c" s128-sha256))
+                   (not (slh/slhdsa-hash-verify-expanded vk128 (slh/PhSha256) "msg" "c" s128-pure))
+                   (slh/slhdsa-hash-verify-expanded vk192 (slh/PhSha384) "msg" "c" s192-sha384)
+                   (slh/slhdsa-hash-verify-expanded vk256 (slh/PhSha3_512) "msg" "c" s256-sha3-512))
+              "Pre-Hash valid pairings and Pure disjointness")
+         (chk (and (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk192 (slh/PhSha256) "msg" "c"))
+                   (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk192 (slh/PhSha3_256) "msg" "c"))
+                   (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk192 (slh/PhShake128_256) "msg" "c"))
+                   (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk256 (slh/PhSha256) "msg" "c"))
+                   (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk256 (slh/PhSha384) "msg" "c"))
+                   (is-err (slh/slhdsa-hash-sign-expanded-deterministic sk256 (slh/PhSha3_384) "msg" "c"))
+                   (not (slh/slhdsa-hash-verify-expanded vk256 (slh/PhSha256) "msg" "c" weak-sig))
+                   (core/slh-hash-verify-internal-allow-weak p256 (slh/PhSha256) pk256-raw "msg" "c" weak-sig))
+              "Pre-Hash weak-pairing rejection & ACVP allow-weak"))))
+
+;; Test safe-by-default PK.root validation, 128s->128f cross-param rejection, ctx > 255, and message-cap boundaries.
+(def- test-safety-boundaries () -> i64 !io
+  (let* ((p128s (slh/SlhSha2_128s))
+         (p128f (slh/SlhSha2_128f))
+         (kp-s (match (slh/slhdsa-keygen-from-seed p128s (mk-bytes 48 33)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (sk-s-raw (slh/slhdsa-export-sk (slh/slhdsa-keypair-sk kp-s)))
+         (kp-f (match (slh/slhdsa-keygen-from-seed p128f (mk-bytes 48 44)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (sk-f (slh/slhdsa-keypair-sk kp-f))
+         (vk-f (slh/slhdsa-keypair-vk kp-f))
+         (sk-f-raw (slh/slhdsa-export-sk sk-f))
+         (bad-sk-root (flip-byte (flip-byte sk-f-raw 62 1) 63 1))
+         (ctx255 (mk-bytes 255 3))
+         (ctx256 (mk-bytes 256 3))
+         (sig255 (match (slh/slhdsa-sign-expanded-deterministic sk-f "ok" ctx255)
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Build a 67,100,000-byte message via doubling for fast O(log N) allocation
+         (big1 (h/slh-zero-bytes 1000))
+         (big2
+           (let* ((a (cat big1 big1))
+                  (b (cat a a))
+                  (c (cat b b))
+                  (d (cat c c))
+                  (e (cat d d))
+                  (f (cat e e))
+                  ;; 64,000 bytes
+                  (g (cat f f))
+                  (h1 (cat g g))
+                  (i1 (cat h1 h1))
+                  (j1 (cat i1 i1))
+                  (k1 (cat j1 j1))
+                  ;; 2,048,000 bytes
+                  (l1 (cat k1 k1))
+                  (m1 (cat l1 l1))
+                  (n1 (cat m1 m1))
+                  (o1 (cat n1 n1)))
+             ;; 32,768,000 bytes -> 2*o1 = 65,536,000 + 1,564,000 = 67,100,000
+             (cat (cat o1 o1) (sub k1 0 1564000))))
+         (big-over (cat big2 "x"))
+         (mp-over (cat big-over (mk-bytes 257 0)))
+         (sig-max (match (slh/slhdsa-sign-expanded-deterministic sk-f big2 ctx255)
+                    ((res/Ok s) s) ((res/Err e) (error e)))))
+    (fx+ (chk (and (is-err (slh/slhdsa-expand-sk p128f bad-sk-root))
+                   (not (is-err (slh/slhdsa-expand-sk-unchecked p128f bad-sk-root)))
+                   (is-err (slh/slhdsa-sign-deterministic p128f bad-sk-root "m" ""))
+                   (is-err (slh/slhdsa-sign-deterministic p128f sk-s-raw "m" ""))
+                   (is-err (slh/slhdsa-sign p128f sk-s-raw "m" "" (mk-bytes 16 1))))
+              "safe-by-default PK.root & 128s->128f cross-param rejection")
+    (fx+ (chk (and (slh/slhdsa-verify-expanded vk-f "ok" ctx255 sig255)
+                   (is-err (slh/slhdsa-sign-expanded-deterministic sk-f "ok" ctx256))
+                   (not (slh/slhdsa-verify-expanded vk-f "ok" ctx256 sig255))
+                   (is-err (slh/slhdsa-keygen-from-seed p128f "short"))
+                   (is-err (slh/slhdsa-sign-expanded sk-f "ok" "" "short")))
+              "ctx=255/256 & invalid key/seed/addrnd length rejections")
+         (chk (and (fx= (len big2) 67100000)
+                   (slh/slhdsa-verify-expanded vk-f big2 ctx255 sig-max)
+                   (is-err (slh/slhdsa-sign-expanded-deterministic sk-f big-over ""))
+                   (not (slh/slhdsa-verify-expanded vk-f big-over "" sig-max))
+                   (is-err (core/slh-sign-internal p128f sk-f-raw mp-over (mk-bytes 16 1)))
+                   (not (core/slh-verify-internal p128f (slh/slhdsa-export-pk vk-f) mp-over sig-max)))
+              "SLHDSA-MAX-MSG-BYTES (67100000 + ctx=255) & cap rejections")))))
+
+;; Test Wave 3 OS CSPRNG + wipeable SecretBuf wrapper (lib/crypto_slhdsa_secret.aln).
+(def- test-secret-wrapper () -> i64 (!io !fs-ro !ffi)
+  (let ((p (slh/SlhShake_128f)))
+    (match (slhsec/slhdsa-keygen-os p)
+      ((res/Err e) (chk nil (cat "slhdsa-keygen-os: " e)))
+      ((res/Ok sk)
+       (let* ((pk (slhsec/slhdsa-secret-pk sk))
+              (ok1 (match (slhsec/slhdsa-sign-os sk "os-msg" "os-ctx")
+                     ((res/Ok sig) (slh/slhdsa-verify p pk "os-msg" "os-ctx" sig))
+                     ((res/Err _) nil)))
+              (ok2 (match (slhsec/slhdsa-hash-sign-os sk (slh/PhSha256) "os-msg" "os-ctx")
+                     ((res/Ok sig) (slh/slhdsa-hash-verify p (slh/PhSha256) pk "os-msg" "os-ctx" sig))
+                     ((res/Err _) nil)))
+              (_ (slhsec/slhdsa-secret-free! sk)))
+         (chk (and ok1 ok2) "lib/crypto_slhdsa_secret SecretBuf lifecycle"))))))
+
+;; Hex-encode byte string s to lowercase hexadecimal for bit-exact KAT digest comparison.
+(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           (c0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (c1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+      (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb c0) c1)))))
+
+;; Convert raw byte string s to lowercase hex.
+(def- to-hex ((s str)) -> str
+  (to-hex-loop s 0 (len s) (strbuf-new (fxshl (len s) 1))))
+
+;; Verify one Pure SLH-DSA standalone KAT (OpenSSL 3.5.9 bit-exact PK + deterministic & hedged sig SHA-256).
+(def- check-pure-kat ((p slh/ParamSet) (want-pk str) (want-det str) (want-rnd str) (tag str)) -> i64 !io
+  (let* ((n (slh/slhdsa-n p))
+         (seed (mk-bytes (fx* 3 n) 42))
+         (rnd (mk-bytes n 77))
+         (msg "FIPS 205 standalone KAT message")
+         (ctx "alien-kat-ctx")
+         (kp (match (slh/slhdsa-keygen-from-seed p seed) ((res/Ok k) k) ((res/Err e) (error e))))
+         (vk (slh/slhdsa-keypair-vk kp))
+         (sk (slh/slhdsa-keypair-sk kp))
+         (pk-hex (to-hex (slh/slhdsa-export-pk vk)))
+         (s-det (match (slh/slhdsa-sign-expanded-deterministic sk msg ctx) ((res/Ok s) s) ((res/Err e) (error e))))
+         (s-rnd (match (slh/slhdsa-sign-expanded sk msg ctx rnd) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (and (equal pk-hex want-pk)
+              (equal (to-hex (sha256 s-det)) want-det)
+              (equal (to-hex (sha256 s-rnd)) want-rnd)
+              (slh/slhdsa-verify-expanded vk msg ctx s-det)
+              (slh/slhdsa-verify-expanded vk msg ctx s-rnd))
+         (cat "standalone Pure KAT " tag))))
+
+;; Verify one Internal SLH-DSA standalone KAT (OpenSSL 3.5.9 message-encoding:0 PK + sig SHA-256).
+(def- check-internal-kat ((p slh/ParamSet) (want-pk str) (want-sig str) (tag str)) -> i64 !io
+  (let* ((n (slh/slhdsa-n p))
+         (seed (mk-bytes (fx* 3 n) 13))
+         (rnd (mk-bytes n 55))
+         (mp "raw-internal-mprime-vector")
+         (pair (match (core/slh-keygen-internal p seed) ((res/Ok kv) kv) ((res/Err e) (error e))))
+         (pk (car pair))
+         (sk (cdr pair))
+         (sig (match (core/slh-sign-internal p sk mp rnd) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (and (equal (to-hex pk) want-pk)
+              (equal (to-hex (sha256 sig)) want-sig)
+              (core/slh-verify-internal p pk mp sig))
+         (cat "standalone Internal KAT " tag))))
+
+;; Verify one HashSLH-DSA Pre-Hash standalone KAT (OpenSSL 3.5.9 bit-exact sig SHA-256).
+(def- check-prehash-kat ((p slh/ParamSet) (ph slh/PreHash) (want-sig str) (tag str)) -> i64 !io
+  (let* ((n (slh/slhdsa-n p))
+         (seed (mk-bytes (fx* 3 n) 42))
+         (msg "FIPS 205 standalone KAT message")
+         (ctx "alien-kat-ctx")
+         (kp (match (slh/slhdsa-keygen-from-seed p seed) ((res/Ok k) k) ((res/Err e) (error e))))
+         (vk (slh/slhdsa-keypair-vk kp))
+         (sk (slh/slhdsa-keypair-sk kp))
+         (sig (match (slh/slhdsa-hash-sign-expanded-deterministic sk ph msg ctx) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (and (equal (to-hex (sha256 sig)) want-sig)
+              (slh/slhdsa-hash-verify-expanded vk ph msg ctx sig))
+         (cat "standalone Pre-Hash KAT " tag))))
+
+;; Standalone OpenSSL 3.5.9-verified Pure, Internal, and Pre-Hash KATs (zero-OpenSSL coverage for AArch64/Wasm32).
+(def- test-standalone-kats () -> i64 !io
+  (let* ((f-pure
+           (fx+ (check-pure-kat (slh/SlhSha2_128s)
+                  "0a11181f262d343b424950575e656c732eaa659f2e7e2e62892e5c6f6282451d"
+                  "4922114cf4d2dfc7dee91bc1df8bab1cd5e85c865822f712d2477cd7848f09d8"
+                  "6ae46462db9b5b03928a8b6dc56c184503fc7b5a5c1715a640be8e96359a50b2" "SHA2-128s")
+           (fx+ (check-pure-kat (slh/SlhSha2_128f)
+                  "0a11181f262d343b424950575e656c731d37263df0cf7d4d316616d14b08502a"
+                  "f885c7303780491cccf8f50e52722358377cf88ad3ac43f45121d763ae4703d4"
+                  "bc732fa66f214f5e88a62d9f437ffcde3e5af7c39383681a0b6b61f8b65590fd" "SHA2-128f")
+           (fx+ (check-pure-kat (slh/SlhSha2_192f)
+                  "7a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b36d8ba7fe0985a7e987b24cab97e5a070e626e97c4daafbe"
+                  "0fda03a0212d89c82c2c2afec7a8e5ec03bf4c272afd91ef31f6e42f0bffc420"
+                  "92c48995f9a4be72067d448748d8177c31d8b7724c9e451a4b82c629de46e511" "SHA2-192f")
+           (fx+ (check-pure-kat (slh/SlhSha2_256f)
+                  "eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc33e16aafb3754b1a3dfd0ff64ad59ac13f15fa576453ec0af8e295fc4d36f667a"
+                  "077f15c143759b1d27d0227155c589e4ba8650d5ac36f0e3c1f549229fa4f51c"
+                  "4e172da5b935bf5dd5aa78cbf7f3b4bbba06bf02e956c4649d5f4a98436247df" "SHA2-256f")
+           (fx+ (check-pure-kat (slh/SlhShake_128f)
+                  "0a11181f262d343b424950575e656c734113b42647a4678446f1f115f367f3a3"
+                  "798b17d18766b19518f12a0a0ec8536a70bffe6f0caa476b4caa6c790396b3cf"
+                  "b11586470820f724846da6f0fb1265faf95f9859ec5536369e315873378af63c" "SHAKE-128f")
+           (fx+ (check-pure-kat (slh/SlhShake_192f)
+                  "7a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b9810813126f1cadaef939a83e4917d3059e6f14b9a5f6a9c"
+                  "6f856b4e6766132cf4aa4589ea9fdcd94d1e327e6c0e3d6bd9fe6e5e32a002ce"
+                  "67e31dbf93a7baa5497d2d0ae2ff8754ca7ae5a9baefaba031cfc96471c0ae7e" "SHAKE-192f")
+                (check-pure-kat (slh/SlhShake_256f)
+                  "eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc38ca5c852a21b9d20c98e93101f2e2aed6fb4d1dbac46dd7c39a03a9c22940e64"
+                  "72c134192e799600db486d1a6b350a8242ba366e07fc801164cf6ecb04580050"
+                  "7b2299c9bf6873fb033a8f05741c7b597c668ada62dc9594ac4d1f9037069cce" "SHAKE-256f"))))))))
+         (f-int
+           (fx+ (check-internal-kat (slh/SlhSha2_128f)
+                  "edf4fb020910171e252c333a41484f566d3affa179ba2b056701fadf07ab60f8"
+                  "34eed37304cebd147ceefbe29ab57bd82a3ed988f0ebc963227f9f9e415e89fe" "SHA2-128f")
+           (fx+ (check-internal-kat (slh/SlhShake_128f)
+                  "edf4fb020910171e252c333a41484f564c3914f058f098a7755c87cbc5734a02"
+                  "7145e6cc21d3fbf705f0b4f1a733319995819722e4e029c45d62b608490b8e1a" "SHAKE-128f")
+                (check-internal-kat (slh/SlhShake_256f)
+                  "cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6a3955d33666eca3ac35abf945e4d513d6e0cfa821751615ff324ff22efb57434"
+                  "313e7e494f3fcce5f772d132c74196e5653f6eb520af2e385ebce92427d74015" "SHAKE-256f"))))
+         (f-ph
+           (fx+ (check-prehash-kat (slh/SlhSha2_128f) (slh/PhSha256)
+                  "5823210fc93f2616c1e90e06290edbe67bf21b3402cebb6f5fa2563e24fa60d7" "SHA2-128f/SHA-256")
+           (fx+ (check-prehash-kat (slh/SlhShake_128f) (slh/PhSha3_256)
+                  "78043812e8eb68ab185e2202602f689afc523b80ca9e10a305f496efe718925d" "SHAKE-128f/SHA3-256")
+           (fx+ (check-prehash-kat (slh/SlhShake_128f) (slh/PhShake128_256)
+                  "5b3122f72ad6193b4373b679cd8ed7efee2191717976b78ace5143970e6cbf56" "SHAKE-128f/SHAKE128")
+           (fx+ (check-prehash-kat (slh/SlhSha2_192f) (slh/PhSha384)
+                  "870b16c8050cbb217dd1aadb3cbdd51c935ae7aa4cb4d66e26d574eaa16d7e3a" "SHA2-192f/SHA-384")
+           (fx+ (check-prehash-kat (slh/SlhShake_192f) (slh/PhSha3_384)
+                  "e8dc3927b6ec09ee12d79a2c83a7f405b3386c4bb1d42744f24ecd5aa93036b5" "SHAKE-192f/SHA3-384")
+           (fx+ (check-prehash-kat (slh/SlhSha2_256f) (slh/PhSha512)
+                  "43c751801911b3536e0ddee75c44667bc42fc877e6ebe5db985a46dbb61d79fe" "SHA2-256f/SHA-512")
+           (fx+ (check-prehash-kat (slh/SlhShake_256f) (slh/PhSha3_512)
+                  "857b35134ec04e567c55418740e35cff315f6df1f056251f365ae621cfa1712a" "SHAKE-256f/SHA3-512")
+                (check-prehash-kat (slh/SlhShake_256f) (slh/PhShake256_512)
+                  "f67c6978cda4404dacaf16da589f7e2303896ae3fc9a59c1aabbb08955f500ac" "SHAKE-256f/SHAKE256")))))))))
+         ;; Explicit FIPS 205 Section 10.2.2 skip accounting for the 4 unsupported pre-hash algorithms.
+         (_ (print "[INFO] HashSLH-DSA excluded pre-hash algorithms (4, excluded from PreHash ADT): SHA2-224, SHA2-512-224, SHA2-512-256, SHA3-224")))
+    (fx+ f-pure (fx+ f-int f-ph))))
+
+;; Run the complete SLH-DSA test suite (fast default < 15s covering all 6 f-variants + 128s + all 12 tables + KATs).
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((f0 (test-all-12-params))
+         (f1 (test-base-2b))
+         (f2 (test-tree-idx))
+         (f3 (test-adrs))
+         (f4 (test-roundtrip (slh/SlhSha2_128f) "SLH-DSA-SHA2-128f"))
+         (f5 (test-roundtrip (slh/SlhSha2_192f) "SLH-DSA-SHA2-192f"))
+         (f6 (test-roundtrip (slh/SlhSha2_256f) "SLH-DSA-SHA2-256f"))
+         (f7 (test-roundtrip (slh/SlhShake_128f) "SLH-DSA-SHAKE-128f"))
+         (f8 (test-roundtrip (slh/SlhShake_192f) "SLH-DSA-SHAKE-192f"))
+         (f9 (test-roundtrip (slh/SlhShake_256f) "SLH-DSA-SHAKE-256f"))
+         (f10 (test-roundtrip (slh/SlhSha2_128s) "SLH-DSA-SHA2-128s"))
+         (f11 (test-prehash-and-strength))
+         (f12 (test-safety-boundaries))
+         (f13 (test-secret-wrapper))
+         (f14 (test-standalone-kats))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6
+                (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 f14))))))))))))))))
+    (if (fx= fails 0)
+      (progn (print "ALL_SLHDSA_TESTS_PASSED") 0)
+      (progn (print (cat "SLHDSA_TESTS_FAILED: " (str fails))) 1))))

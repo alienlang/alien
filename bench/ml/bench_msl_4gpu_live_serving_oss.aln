@@ -1,0 +1,63 @@
+;;; bench/ml/bench_msl_4gpu_live_serving_oss.aln -- MSL-13 Native 4-GPU TP4 OpenAI HTTP/SSE Server CLI
+;;;
+;;; Compiles with `build/alien --acr -O2 --lib-dir lib` to a standalone zero-Python Linux ELF
+;;; serving real HuggingFace AutoAWQ Llama-3.3-70B-Instruct across 4x A100-80GB GPUs with:
+;;;   - Refcounted 16-token Radix KV Prefix Cache with in-flight deduplication
+;;;   - Bucketed Whole-Step CUDA Graphs (T=1,2,4,8,16,32,64,128) with mb=2 overlap & 1 MiB two-shot AR
+;;;   - Sharded 2 KiB greedy argmax + non-blocking epoll ACR HTTP/1.1 + SSE (/v1/completions, /v1/chat/completions)
+
+(import str :as s)
+(import ml.tp4_oai_server :as srv)
+
+;; Returns tail starting after "--", or xs when absent.
+(def- after-dashes ((xs (list str))) -> (list str)
+  (let ((r (after-go xs))) (if (null r) xs (cdr r))))
+
+;; Finds "--" in argument list.
+(def- after-go ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") xs) (t (after-go (cdr xs)))))
+
+;; Looks up --flag value in CLI args with fallback.
+(def- arg-or ((args (list str)) (flag str) (fb str)) -> str
+  (cond ((or (null args) (null (cdr args))) fb)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (arg-or (cdr args) flag fb))))
+
+;; Returns t iff boolean flag is present.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Parses integer CLI flag with fallback.
+(def- int-arg ((args (list str)) (flag str) (fb i64)) -> i64
+  (let ((v (s/parse-int-strict (arg-or args flag (str fb))))) (if (null v) fb v)))
+
+;; CLI entrypoint launching the native 4-GPU TP4 OpenAI HTTP/SSE server.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((args (after-dashes (cdr (sys-argv))))
+         (ckpt (arg-or args "--ckpt-dir" "/tmp/ckpts/llama3_3_70b_awq_int4"))
+         (rt-bin (arg-or args "--rt-bin" "build/alien-ml-rt"))
+         (model-name (arg-or args "--model-name" ckpt))
+         (port (int-arg args "--port" 8080))
+         (dist-port (int-arg args "--dist-port" 29860))
+         (max-seqs (int-arg args "--max-seqs" 64))
+         (max-ctx (int-arg args "--max-ctx" 4096))
+         (nblocks (int-arg args "--nblocks" 2048))
+         (tmax (int-arg args "--tmax" 128))
+         (chunk (int-arg args "--chunk" tmax))
+         (mix-budget (int-arg args "--mix-budget" 64))
+         (pf-mode-s (arg-or args "--pf-mode" "wlrpf"))
+         (pf-mode (cond ((equal pf-mode-s "rr") 'rr)
+                        ((equal pf-mode-s "lrpf") 'lrpf)
+                        (t 'wlrpf)))
+         (pf-win (int-arg args "--pf-win" 12))
+         (prefix-on (not (has-flag args "--no-prefix-cache")))
+         (dense-on (not (has-flag args "--no-dense-prefill")))
+         (graphs (not (has-flag args "--no-graphs")))
+         (ready-file (arg-or args "--ready-file" ""))
+         (stop-file (arg-or args "--stop-file" ""))
+         (opts (map 'ckpt-dir ckpt 'rt-bin rt-bin 'model-name model-name 'port port
+                    'dist-port dist-port 'max-seqs max-seqs 'max-ctx max-ctx 'nblocks nblocks
+                    'tmax tmax 'chunk chunk 'mix-budget mix-budget 'pf-mode pf-mode 'pf-win pf-win
+                    'prefix-cache prefix-on 'dense-prefill dense-on
+                    'graphs graphs 'ready-file ready-file 'stop-file stop-file)))
+    (srv/tp4-oai-run-main! opts)))

@@ -1,0 +1,78 @@
+;;; tests/multi_target/acr_lib_mobile/rbuf_lib.aln -- --acr --lib fixture: host threads (no ACR worker) read TCP
+;;; at once. Each host thread pumps echoes of its own letter through a green echo actor and counts any reply that
+;;; holds another connection's bytes (regression for receive buffers shared across threads without a worker).
+;;; Driven by rbuf_host.c from tests/multi_target/acr_lib_mobile_test.aln.
+
+(import acr_net)
+
+;; Echo one connection: read up to 65536 bytes (scratch-backed on a worker), write them back.
+(def- rb-echo ((fd i64)) !io
+  (let ((chunk (acr_net/acr-tcp-read-opt fd 65536 30000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (acr_net/acr-tcp-close fd)
+      (progn
+        (acr_net/acr-tcp-write-opt fd chunk 30000)
+        (rb-echo fd)))))
+
+;; Accept n connections on lfd, one green echo actor each.
+(def- rb-accept ((lfd i64) (n i64)) (!io !actors)
+  (if (fx<= n 0)
+    t
+    (let ((c (acr_net/acr-tcp-accept-opt lfd 30000)))
+      (if (null c)
+        nil
+        (progn
+          (spawn rb-echo (list c))
+          (rb-accept lfd (fx- n 1)))))))
+
+;; Start a green echo server for n connections on an ephemeral port; returns the port or -1.
+(def rb-server ((n i64)) -> i64 (!io !actors)
+  (let ((lp (acr_net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      -1
+      (progn
+        (spawn rb-accept (list (car lp) n))
+        (cdr lp)))))
+
+;; Connect to 127.0.0.1:port from the calling host thread; returns the handle or -1.
+(def rb-connect ((port i64)) -> i64 !io
+  (let ((fd (acr_net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+    (if (null fd) -1 fd)))
+
+;; s doubled until it holds at least n bytes, cut to n.
+(def- rb-fill ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (rb-fill (cat s s) n)))
+
+;; Read exactly want bytes with non-blocking (timeout 0) reads; nil after spins empty polls or on EOF.
+(def- rb-read-nb ((fd i64) (want i64) (acc str) (spins i64)) -> (? str) !io
+  (cond
+    ((fx>= (len acc) want) acc)
+    ((fx<= spins 0) nil)
+    (t
+     (let ((c (acr_net/acr-tcp-read-opt fd 65536 0)))
+       (cond
+         ((null c) (rb-read-nb fd want acc (fx- spins 1)))
+         ((fx= (len c) 0) nil)
+         (t (rb-read-nb fd want (cat acc c) spins)))))))
+
+;; Rounds i..n-1: write a payload of the id's letter (size varies per round), read it back, count mismatches.
+(def- rb-rounds ((fd i64) (letter str) (i i64) (n i64) (bad i64)) -> i64 !io
+  (if (fx>= i n)
+    bad
+    (let* ((sz (fx+ 1000 (fx* (fxmod (fx* i 7919) 59) 1000)))
+           (p (rb-fill letter sz))
+           (w (acr_net/acr-tcp-write-opt fd p 10000))
+           (got (if (null w) nil (rb-read-nb fd sz "" 50000000))))
+      (cond
+        ((null got) (fx- 0 1000000))
+        ((equal got p) (rb-rounds fd letter (fx+ i 1) n bad))
+        (t (rb-rounds fd letter (fx+ i 1) n (fx+ bad 1)))))))
+
+;; Pump n echo rounds on fd for thread id from the calling host thread; returns the number of corrupted echoes
+;; (negative on a timeout or I/O error).
+(def rb-pump ((fd i64) (id i64) (n i64)) -> i64 !io
+  (rb-rounds fd (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZ" (fxmod id 26) (fx+ (fxmod id 26) 1)) 0 n 0))
+
+(export-c "rb_server" rb-server ((n i64)) -> i64)
+(export-c "rb_connect" rb-connect ((port i64)) -> i64)
+(export-c "rb_pump" rb-pump ((fd i64) (id i64) (n i64)) -> i64)

@@ -1,0 +1,2957 @@
+% [Alien pure view (erlang) | 160 fns, 0 structs | 1 effectful]
+-module(alien_mod).
+-export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_parse_params_loop/4, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_check_exp_params_loop/6, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_list_ltr/2, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_append_tail_loop/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_label_of/2, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_check_cb_params_loop/5, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_c99_params_loop/4, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_emit_exports_loop_cb/3, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1]).
+
+%% Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
+xa_ffi_mk_extern(AlienName, CSym, ParamsTyped, RetType) ->
+    ['extern-c', AlienName, CSym, ParamsTyped, RetType].
+
+%% Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
+xa_ffi_mk_export(CSym, AlienFn, ParamsTyped, RetType) ->
+    ['export-c', CSym, AlienFn, ParamsTyped, RetType].
+
+%% Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+xa_ffi_mk_export_err(CSym, AlienFn, ParamsTyped, RetType, OnError) ->
+    case ((OnError =:= nil orelse OnError =:= []) orelse (OnError =:= 0)) of
+        true -> ['export-c', CSym, AlienFn, ParamsTyped, RetType];
+        false -> ['export-c', CSym, AlienFn, ParamsTyped, RetType, OnError]
+    end.
+
+%% Return the Alien-side binding name of an extern-c declaration.
+xa_ffi_ext_alien_name(D) ->
+    al_nth(1, D).
+
+%% Return the logical C linker symbol name of an extern-c declaration.
+xa_ffi_ext_c_sym(D) ->
+    al_nth(2, D).
+
+%% Return the typed parameter list ((name . ffi-ty) ...) of an extern-c declaration.
+xa_ffi_ext_params(D) ->
+    al_nth(3, D).
+
+%% Return the FFI return type string of an extern-c declaration.
+xa_ffi_ext_ret(D) ->
+    al_nth(4, D).
+
+%% Return the logical C linker symbol name of an export-c declaration.
+xa_ffi_exp_c_sym(D) ->
+    al_nth(1, D).
+
+%% Return the target Alien function name of an export-c declaration.
+xa_ffi_exp_alien_fn(D) ->
+    al_nth(2, D).
+
+%% Return the typed parameter list ((name . ffi-ty) ...) of an export-c declaration.
+xa_ffi_exp_params(D) ->
+    al_nth(3, D).
+
+%% Return the FFI return type string of an export-c declaration.
+xa_ffi_exp_ret(D) ->
+    al_nth(4, D).
+
+%% Return the compile-time integer error sentinel of an export-c declaration (default 0).
+xa_ffi_exp_on_error(D) ->
+    T5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(D))))),
+    case (is_list(T5) andalso T5 =/= []) of
+        true -> al_car(T5);
+        false -> 0
+    end.
+
+%% Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
+xa_ffi_c_ident_start_p(C) ->
+    (((C >= 65) andalso (C =< 90)) orelse ((C >= 97) andalso (C =< 122)) orelse (C =:= 95)).
+
+%% Check whether an ASCII byte code is a valid C identifier continuation character (`A-Z`, `a-z`, `0-9`, `_`).
+xa_ffi_c_ident_cont_p(C) ->
+    case xa_ffi_c_ident_start_p(C) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((C >= 48) andalso (C =< 57))
+    end.
+
+%% Tail-recursively verify every character in `s` from index `i` to `n` is a valid C identifier continuation.
+xa_ffi_c_ident_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_ffi_c_ident_cont_p(al_at(S, I))) of
+            true -> xa_ffi_c_ident_loop(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% Return true when `s` is a non-empty string matching `^[A-Za-z_][A-Za-z0-9_]*$`.
+xa_ffi_c_ident_p(S) ->
+    case (al_null(is_list(S)) orelse (al_len(S) =:= 0)) of
+        true -> nil;
+        false -> case al_truthy(xa_ffi_c_ident_start_p(al_at(S, 0))) of
+            true -> xa_ffi_c_ident_loop(S, 1, al_len(S));
+            false -> nil
+        end
+    end.
+
+%% Return the first internal linker namespace matched by a C symbol spelling, or nil.
+xa_ffi_internal_sym_prefix(S, Prefixes) ->
+    case (Prefixes =:= nil orelse Prefixes =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Prefixes),
+            case ((al_len(S) >= al_len(P)) andalso (al_sub(S, 0, al_len(P)) =:= P)) of
+                true -> P;
+                false -> xa_ffi_internal_sym_prefix(S, al_cdr(Prefixes))
+            end
+    end.
+
+%% Keep foreign declarations distinct from backend/runtime symbols, including after target mangling; a symbol in the
+%% rt_/xa_/acr_ runtime namespaces also names that namespace in the diagnostic.
+xa_ffi_check_c_symbol_namespace(S) ->
+    P = xa_ffi_internal_sym_prefix(
+        S,
+        [
+            "__alien_",
+            "__xa_",
+            "rt_",
+            "xfn_",
+            "xclo_",
+            "xstr_",
+            "xsym_",
+            "xsymn_",
+            "xbig_",
+            "xbign_",
+            "xen_",
+            "xq_"
+        ]
+    ),
+    Ip = xa_ffi_internal_prefix(S),
+    case (P =:= nil orelse P =:= []) of
+        true -> true;
+        false -> case (Ip =:= nil orelse Ip =:= []) of
+            true -> error(("FFI error: C symbol uses reserved internal prefix " ++ (P ++ (": " ++ S))));
+            false -> error(("FFI error: C symbol uses reserved internal prefix " ++ (P ++ (": " ++ (S ++ (" (the internal runtime namespace " ++ (Ip ++ ")")))))))
+        end
+    end.
+
+%% Return true when `--lib-prefix` is empty or a valid C identifier.
+xa_ffi_lib_prefix_valid_p(Pfx) ->
+    case is_list(Pfx) of
+        true ->
+            case (al_len(Pfx) =:= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_ffi_c_ident_p(Pfx)
+            end;
+        false -> nil
+    end.
+
+%% Tail-recursively compute the length of a proper list, returning -1 for improper lists.
+xa_ffi_list_len_loop(Xs, N) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> N;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xa_ffi_list_len_loop(al_cdr(Xs), al_wrap((N + 1)));
+            false -> -1
+        end
+    end.
+
+%% Return the length of proper list `xs`, or -1 if `xs` is improper.
+xa_ffi_list_len(Xs) ->
+    xa_ffi_list_len_loop(Xs, 0).
+
+%% Test whether string `s` appears in string list `xs`.
+xa_ffi_str_in_p(S, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (S =:= al_car(Xs)) of
+            true -> true;
+            false -> xa_ffi_str_in_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`.
+xa_ffi_type_tok(X) ->
+    Ty = case is_atom(X) of
+        true -> string:lowercase(al_str(X));
+        false -> case is_list(X) of
+            true -> string:lowercase(X);
+            false -> nil
+        end
+    end,
+    case (Ty =:= "int") of
+        true -> "i64";
+        false -> Ty
+    end.
+
+%% Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
+xa_ffi_atomic_param_type_valid_p(Ty) ->
+    (is_list(Ty) andalso
+        ((Ty =:= "i64") orelse
+            (Ty =:= "u64") orelse
+            (Ty =:= "i32") orelse
+            (Ty =:= "u32") orelse
+            (Ty =:= "f64") orelse
+            (Ty =:= "f32") orelse
+            (Ty =:= "bool") orelse
+            (Ty =:= "c-ptr") orelse
+            (Ty =:= "c-str"))).
+
+%% Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
+xa_ffi_param_type_valid_p(Ty) ->
+    case xa_ffi_atomic_param_type_valid_p(Ty) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_ffi_c_fn_ty_p(Ty)
+    end.
+
+%% Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
+xa_ffi_ret_type_valid_p(Ty) ->
+    (is_list(Ty) andalso
+        ((Ty =:= "i64") orelse
+            (Ty =:= "u64") orelse
+            (Ty =:= "i32") orelse
+            (Ty =:= "u32") orelse
+            (Ty =:= "f64") orelse
+            (Ty =:= "f32") orelse
+            (Ty =:= "bool") orelse
+            (Ty =:= "c-ptr") orelse
+            (Ty =:= "void"))).
+
+%% Return the parameter list `((name . ffi-ty) ...)` of a structured `(c-fn ...)` type AST.
+xa_ffi_c_fn_params(Fty) ->
+    al_nth(1, Fty).
+
+%% Return the return type string of a structured `(c-fn ...)` type AST.
+xa_ffi_c_fn_ret(Fty) ->
+    al_nth(2, Fty).
+
+%% Return true when raw S-expression `x` has head symbol `c-fn` (case-insensitive).
+xa_ffi_raw_c_fn_form_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        is_atom(al_car(X)) andalso
+        (string:lowercase(al_str(al_car(X))) =:= "c-fn")).
+
+%% Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
+xa_ffi_type_is_fpr_p(Ty) ->
+    (is_list(Ty) andalso ((Ty =:= "f64") orelse (Ty =:= "f32"))).
+
+%% Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+%% fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+%% [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
+xa_ffi_type_to_alien_norm(Ty) ->
+    case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
+        true -> 0;
+        false -> case ((Ty =:= "i32") orelse (Ty =:= "u32")) of
+            true -> 1;
+            false -> case ((Ty =:= "f64") orelse (Ty =:= "f32")) of
+                true -> "f64";
+                false -> case (Ty =:= "bool") of
+                    true -> "bool";
+                    false -> case (Ty =:= "c-str") of
+                        true -> "str";
+                        false -> 0
+                    end
+                end
+            end
+        end
+    end.
+
+%% Extract the lowercased atomic raw type symbol string from `raw-ty`, or nil if absent/compound.
+xa_ffi_raw_type_atom(RawTy) ->
+    case (RawTy =:= nil orelse RawTy =:= []) of
+        true -> nil;
+        false -> case is_atom(RawTy) of
+            true -> string:lowercase(al_str(RawTy));
+            false -> case is_list(RawTy) of
+                true -> string:lowercase(RawTy);
+                false -> nil
+            end
+        end
+    end.
+
+%% Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+%% unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+%% outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
+xa_ffi_alien_type_compat_p(FfiTy, NormTy, RawTy, IsRetP) ->
+    Ratom = xa_ffi_raw_type_atom(RawTy),
+    case (al_truthy(IsRetP) andalso (FfiTy =:= "void")) of
+        true -> true;
+        false -> case ((NormTy =:= 0) andalso ((Ratom =:= nil orelse Ratom =:= []) orelse (Ratom =:= "any"))) of
+            true -> true;
+            false -> case (FfiTy =:= "i64") of
+                true -> (((NormTy =:= 1) orelse (NormTy =:= "int")) andalso
+                    ((Ratom =:= nil orelse Ratom =:= []) orelse
+                        (Ratom =:= "int") orelse
+                        (Ratom =:= "i64") orelse
+                        (Ratom =:= "fixnum")));
+                false -> case ((FfiTy =:= "u64") orelse (FfiTy =:= "c-ptr")) of
+                    true -> ((NormTy =:= "int") andalso ((Ratom =:= nil orelse Ratom =:= []) orelse (Ratom =:= "int")));
+                    false -> case ((FfiTy =:= "i32") orelse (FfiTy =:= "u32")) of
+                        true -> (((NormTy =:= 1) orelse (NormTy =:= "int")) andalso
+                            ((Ratom =:= nil orelse Ratom =:= []) orelse
+                                (Ratom =:= "i64") orelse
+                                (Ratom =:= "int") orelse
+                                (Ratom =:= "fixnum")));
+                        false -> case ((FfiTy =:= "f64") orelse (FfiTy =:= "f32")) of
+                            true -> (NormTy =:= "f64");
+                            false -> case (FfiTy =:= "bool") of
+                                true -> (NormTy =:= "bool");
+                                false -> case (FfiTy =:= "c-str") of
+                                    true -> (NormTy =:= "str");
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Parse and validate a structured `(c-fn ((p0 ty0) ...) -> ret-ty)` callback type (non-nested atomic members only in v2.0).
+xa_ffi_parse_c_fn_type(Raw, Ctx) ->
+    case (al_null((is_list(Raw) andalso Raw =/= [])) orelse (not (xa_ffi_list_len(Raw) =:= 4))) of
+        true -> error(("FFI error in " ++ (Ctx ++ ": c-fn type requires (c-fn ((p0 ty0) ...) -> ret-ty)")));
+        false ->
+            RawPs = al_nth(1, Raw),
+            Arrow = al_nth(2, Raw),
+            RawRet = al_nth(3, Raw),
+            case (xa_ffi_list_len(RawPs) < 0) of
+                true -> error(("FFI error in " ++ (Ctx ++ ": c-fn parameter list must be a proper list")));
+                false -> case (xa_ffi_list_len(RawPs) > 16) of
+                    true -> error(("FFI error in " ++ (Ctx ++ ": c-fn has too many parameters (max 16)")));
+                    false -> case (al_null(is_atom(Arrow)) orelse (not (al_str(Arrow) =:= "->"))) of
+                        true -> error(("FFI error in " ++ (Ctx ++ ": c-fn expected -> before return type")));
+                        false -> case al_truthy(xa_ffi_raw_c_fn_form_p(RawRet)) of
+                            true -> error(("FFI error in " ++ (Ctx ++ ": nested c-fn return types are not supported in v2.0")));
+                            false -> Ps = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, (Ctx ++ " c-fn"), nil, true),
+                            Rty = xa_ffi_type_tok(RawRet),
+                            case (Rty =:= "c-str") of
+                                true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as c-fn return type")));
+                                false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
+                                    true -> error(("FFI error in " ++ (Ctx ++ (": invalid c-fn return type " ++ al_str(RawRet)))));
+                                    false -> ['c-fn', Ps, Rty]
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`, optionally allowing `c-fn`.
+xa_ffi_parse_params_loop_opts(Ps, Seen, Acc, Ctx, AllowCfn, InCfn) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            case (al_null((is_list(P) andalso P =/= [])) orelse
+                (not (xa_ffi_list_len(P) =:= 2)) orelse
+                al_null(is_atom(al_car(P)))) of
+                true -> error(("FFI error in " ++ (Ctx ++ ": parameter must be (name type)")));
+                false ->
+                    Pnm = al_str(al_car(P)),
+                    RawTy = al_nth(1, P),
+                    case al_truthy(xa_ffi_str_in_p(Pnm, Seen)) of
+                        true -> error(("FFI error in " ++ (Ctx ++ (": duplicate parameter name " ++ Pnm))));
+                        false -> case al_truthy(xa_ffi_raw_c_fn_form_p(RawTy)) of
+                            true -> case al_truthy(InCfn) of
+                                true -> error(("FFI error in " ++ (Ctx ++ ": nested c-fn callback types are not supported in v2.0")));
+                                false -> case (AllowCfn =:= nil orelse AllowCfn =:= []) of
+                                    true -> error(("FFI error in " ++ (Ctx ++ ": c-fn callback types are only allowed in extern-c parameters in v2.0")));
+                                    false -> Cfn = xa_ffi_parse_c_fn_type(RawTy, Ctx),
+                                    xa_ffi_parse_params_loop_opts(
+                                        al_cdr(Ps),
+                                        al_cons(Pnm, Seen),
+                                        al_cons(al_cons(Pnm, Cfn), Acc),
+                                        Ctx,
+                                        AllowCfn,
+                                        InCfn
+                                    )
+                                end
+                            end;
+                            false -> Ty = xa_ffi_type_tok(RawTy),
+                            case (Ty =:= "void") of
+                                true -> error(("FFI error in " ++ (Ctx ++ ": void is only allowed as a return type")));
+                                false -> case al_null(xa_ffi_atomic_param_type_valid_p(Ty)) of
+                                    true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI parameter type " ++ al_str(RawTy)))));
+                                    false -> xa_ffi_parse_params_loop_opts(
+                                        al_cdr(Ps),
+                                        al_cons(Pnm, Seen),
+                                        al_cons(al_cons(Pnm, Ty), Acc),
+                                        Ctx,
+                                        AllowCfn,
+                                        InCfn
+                                    )
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)` (atomic types only).
+xa_ffi_parse_params_loop(Ps, Seen, Acc, Ctx) ->
+    xa_ffi_parse_params_loop_opts(Ps, Seen, Acc, Ctx, nil, nil).
+
+%% Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+%% `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+%% any call, so an extern-c binding of that name could never be called.
+xa_ffi_special_form_name_p(Low) ->
+    xa_ffi_str_in_p(
+        Low,
+        [
+            "quote",
+            "quasiquote",
+            "unquote",
+            "unquote-splicing",
+            "if",
+            "cond",
+            "case",
+            "match",
+            "recv-match",
+            "let",
+            "let*",
+            "par-let",
+            "mv-let",
+            "bind",
+            "lambda",
+            "fn",
+            "progn",
+            "and",
+            "or",
+            "def",
+            "def-",
+            "defun",
+            "defun-local",
+            "defmacro",
+            "struct",
+            "defstruct",
+            "data",
+            "module",
+            "import",
+            "export",
+            "setq",
+            "defvar",
+            "while",
+            "with-arena",
+            "catch-return",
+            "return-val",
+            "values",
+            "future",
+            "->>",
+            "extern-c",
+            "export-c",
+            "ffi-callback"
+        ]
+    ).
+
+%% Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
+xa_ffi_parse_extern(Form) ->
+    case (al_null((is_list(Form) andalso Form =/= [])) orelse (not (xa_ffi_list_len(Form) =:= 6))) of
+        true -> error("FFI error: extern-c requires (extern-c alien-name \"c_sym\" ((p0 ty0) ...) -> ret-ty)");
+        false ->
+            AnameSym = al_nth(1, Form),
+            CSym = al_nth(2, Form),
+            RawPs = al_nth(3, Form),
+            Arrow = al_nth(4, Form),
+            RawRet = al_nth(5, Form),
+            case (al_null(is_atom(AnameSym)) orelse
+                (AnameSym =:= nil orelse AnameSym =:= []) orelse
+                (AnameSym =:= true)) of
+                true -> error("FFI error: extern-c alien-name must be a non-reserved symbol");
+                false -> case (string:lowercase(al_str(AnameSym)) =:= "ffi-callback") of
+                    true -> error("FFI error: extern-c alien-name ffi-callback is a reserved form");
+                    false -> case al_truthy(xa_ffi_special_form_name_p(string:lowercase(al_str(AnameSym)))) of
+                        true -> error(("FFI error: extern-c alien-name " ++ (al_str(AnameSym) ++ " is a special form or reserved keyword (the form would shadow every call)")));
+                        false -> case al_truthy(begin
+                            Low = string:lowercase(al_str(AnameSym)),
+                            ((al_len(Low) >= 5) andalso (al_sub(Low, 0, 5) =:= "__xa_"))
+                        end) of
+                            true -> error(("FFI error: extern-c alien-name cannot start with __xa_: " ++ al_str(AnameSym)));
+                            false -> case al_null(xa_ffi_c_ident_p(CSym)) of
+                                true -> error(("FFI error: extern-c C symbol must be a valid C identifier: " ++ al_str(CSym)));
+                                false -> case (xa_ffi_list_len(RawPs) < 0) of
+                                    true -> error(("FFI error in extern-c " ++ (al_str(AnameSym) ++ ": parameter list must be a proper list")));
+                                    false -> case (xa_ffi_list_len(RawPs) > 16) of
+                                        true -> error(("FFI error in extern-c " ++ (al_str(AnameSym) ++ (": too many parameters (" ++ (al_str(xa_ffi_list_len(RawPs)) ++ ", max 16)")))));
+                                        false -> case (al_null(is_atom(Arrow)) orelse (not (al_str(Arrow) =:= "->"))) of
+                                            true -> error(("FFI error in extern-c " ++ (al_str(AnameSym) ++ ": expected -> before return type")));
+                                            false -> case al_truthy(xa_ffi_raw_c_fn_form_p(RawRet)) of
+                                                true -> error(("FFI error in extern-c " ++ (al_str(AnameSym) ++ ": c-fn is not allowed as a return type in v2.0")));
+                                                false -> _Ns = xa_ffi_check_c_symbol_namespace(CSym),
+                                                Ctx = ("extern-c " ++ al_str(AnameSym)),
+                                                Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, true, nil),
+                                                Rty = xa_ffi_type_tok(RawRet),
+                                                case (Rty =:= "c-str") of
+                                                    true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                                    false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
+                                                        true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
+                                                        false -> xa_ffi_mk_extern(al_str(AnameSym), CSym, Params, Rty)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+xa_ffi_on_error_ret_valid_p(Rty) ->
+    (is_list(Rty) andalso
+        ((Rty =:= "i64") orelse
+            (Rty =:= "u64") orelse
+            (Rty =:= "i32") orelse
+            (Rty =:= "u32") orelse
+            (Rty =:= "c-ptr"))).
+
+%% Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+xa_ffi_on_error_in_range_p(Rty, V) ->
+    case (Rty =:= "i32") of
+        true -> ((V >= -2147483648) andalso (V =< 2147483647));
+        false -> case (Rty =:= "u32") of
+            true -> ((V >= 0) andalso (V =< 4294967295));
+            false -> case (Rty =:= "i64") of
+                true -> ((V >= -9223372036854775808) andalso (V =< 9223372036854775807));
+                false -> case ((Rty =:= "u64") orelse (Rty =:= "c-ptr")) of
+                    true -> ((V >= 0) andalso (V =< 18446744073709551615));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+xa_ffi_parse_export_on_error(Form, Ctx, Rty) ->
+    Kw = al_nth(6, Form),
+    Val = al_nth(7, Form),
+    case (al_null(is_atom(Kw)) orelse (not (string:lowercase(al_str(Kw)) =:= ":on-error"))) of
+        true -> error(("FFI error in " ++ (Ctx ++ (": unknown export-c option " ++ (al_str(Kw) ++ " (expected :on-error <const-int>)")))));
+        false -> case al_null(xa_ffi_on_error_ret_valid_p(Rty)) of
+            true -> error(("FFI error in " ++ (Ctx ++ (": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not " ++ Rty))));
+            false -> case (al_null(is_number(Val)) orelse is_float(Val)) of
+                true -> error(("FFI error in " ++ (Ctx ++ (": :on-error value must be a compile-time integer literal, got " ++ al_str(Val)))));
+                false -> case al_null(xa_ffi_on_error_in_range_p(Rty, Val)) of
+                    true -> error(("FFI error in " ++ (Ctx ++ (": :on-error value " ++ (al_str(Val) ++ (" is out of range for return type " ++ Rty))))));
+                    false -> Val
+                end
+            end
+        end
+    end.
+
+%% Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
+xa_ffi_parse_export(Form) ->
+    Flen = case (is_list(Form) andalso Form =/= []) of
+        true -> xa_ffi_list_len(Form);
+        false -> -1
+    end,
+    case (not ((Flen =:= 6) orelse (Flen =:= 8))) of
+        true -> error("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])");
+        false ->
+            CSym = al_nth(1, Form),
+            AfnSym = al_nth(2, Form),
+            RawPs = al_nth(3, Form),
+            Arrow = al_nth(4, Form),
+            RawRet = al_nth(5, Form),
+            case al_null(xa_ffi_c_ident_p(CSym)) of
+                true -> error(("FFI error: export-c C symbol must be a valid C identifier: " ++ al_str(CSym)));
+                false -> case (al_null(is_atom(AfnSym)) orelse (AfnSym =:= nil orelse AfnSym =:= []) orelse (AfnSym =:= true)) of
+                    true -> error("FFI error: export-c target function must be a non-reserved symbol");
+                    false -> case (xa_ffi_list_len(RawPs) < 0) of
+                        true -> error(("FFI error in export-c " ++ (CSym ++ ": parameter list must be a proper list")));
+                        false -> case (xa_ffi_list_len(RawPs) > 16) of
+                            true -> error(("FFI error in export-c " ++ (CSym ++ (": too many parameters (" ++ (al_str(xa_ffi_list_len(RawPs)) ++ ", max 16)")))));
+                            false -> case (al_null(is_atom(Arrow)) orelse (not (al_str(Arrow) =:= "->"))) of
+                                true -> error(("FFI error in export-c " ++ (CSym ++ ": expected -> before return type")));
+                                false -> case al_truthy(xa_ffi_raw_c_fn_form_p(RawRet)) of
+                                    true -> error(("FFI error in export-c " ++ (CSym ++ ": c-fn is not allowed as a return type in v2.0")));
+                                    false -> _Ns = xa_ffi_check_c_symbol_namespace(CSym),
+                                    Ctx = ("export-c " ++ CSym),
+                                    Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, nil, nil),
+                                    Rty = xa_ffi_type_tok(RawRet),
+                                    case (Rty =:= "c-str") of
+                                        true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                        false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
+                                            true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
+                                            false -> OnErr = case (Flen =:= 8) of
+                                                true -> xa_ffi_parse_export_on_error(Form, Ctx, Rty);
+                                                false -> 0
+                                            end,
+                                            xa_ffi_mk_export_err(CSym, al_str(AfnSym), Params, Rty, OnErr)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
+xa_ffi_parse_callback(Form) ->
+    case (al_null((is_list(Form) andalso Form =/= [])) orelse (not (xa_ffi_list_len(Form) =:= 5))) of
+        true -> error("FFI error: ffi-callback requires (ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)");
+        false ->
+            AfnSym = al_nth(1, Form),
+            RawPs = al_nth(2, Form),
+            Arrow = al_nth(3, Form),
+            RawRet = al_nth(4, Form),
+            case ((is_list(AfnSym) andalso AfnSym =/= []) andalso
+                is_atom(al_car(AfnSym)) andalso
+                (string:lowercase(al_str(al_car(AfnSym))) =:= "lambda")) of
+                true -> error("FFI error: ffi-callback target must be a top-level def function (lambdas/closures are not allowed)");
+                false -> case (al_null(is_atom(AfnSym)) orelse (AfnSym =:= nil orelse AfnSym =:= []) orelse (AfnSym =:= true)) of
+                    true -> error("FFI error: ffi-callback target must be a top-level def function symbol");
+                    false -> case (xa_ffi_list_len(RawPs) < 0) of
+                        true -> error(("FFI error in ffi-callback " ++ (al_str(AfnSym) ++ ": parameter list must be a proper list")));
+                        false -> case (xa_ffi_list_len(RawPs) > 16) of
+                            true -> error(("FFI error in ffi-callback " ++ (al_str(AfnSym) ++ (": too many parameters (" ++ (al_str(xa_ffi_list_len(RawPs)) ++ ", max 16)")))));
+                            false -> case (al_null(is_atom(Arrow)) orelse (not (al_str(Arrow) =:= "->"))) of
+                                true -> error(("FFI error in ffi-callback " ++ (al_str(AfnSym) ++ ": expected -> before return type")));
+                                false -> case al_truthy(xa_ffi_raw_c_fn_form_p(RawRet)) of
+                                    true -> error(("FFI error in ffi-callback " ++ (al_str(AfnSym) ++ ": c-fn is not allowed as a return type in v2.0")));
+                                    false -> Ctx = ("ffi-callback " ++ al_str(AfnSym)),
+                                    Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, nil, true),
+                                    Rty = xa_ffi_type_tok(RawRet),
+                                    case (Rty =:= "c-str") of
+                                        true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                        false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
+                                            true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
+                                            false -> ['ffi-callback', al_str(AfnSym), Params, Rty]
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Tail-recursively count GPR and FPR arguments in a typed FFI parameter list.
+xa_ffi_count_regs_loop(Params, Gpr, Fpr) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> al_cons(Gpr, Fpr);
+        false ->
+            Ty = al_cdr(al_car(Params)),
+            case al_truthy(xa_ffi_type_is_fpr_p(Ty)) of
+                true -> xa_ffi_count_regs_loop(al_cdr(Params), Gpr, al_wrap((Fpr + 1)));
+                false -> xa_ffi_count_regs_loop(al_cdr(Params), al_wrap((Gpr + 1)), Fpr)
+            end
+    end.
+
+%% Enforce FFI v2 C ABI parameter limits (0..16 parameters on all targets).
+xa_ffi_check_abi_regs(Params, Isa, Ctx) ->
+    N = xa_ffi_list_len(Params),
+    case (N > 16) of
+        true -> error(("FFI error in " ++ (Ctx ++ (": too many parameters (" ++ (al_str(N) ++ ", max 16)")))));
+        false -> true
+    end.
+
+%% Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
+xa_ffi_lifecycle_names(LibPfx) ->
+    [
+        (LibPfx ++ "alien_abi_version"),
+        (LibPfx ++ "alien_lib_init"),
+        (LibPfx ++ "alien_lib_thread_detach"),
+        (LibPfx ++ "alien_lib_shutdown"),
+        (LibPfx ++ "alien_last_error")
+    ].
+
+%% Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`.
+xa_ffi_norm_sym(SymPfx, CName) ->
+    (SymPfx ++ CName).
+
+%% Compare two FFI types (atomic strings or structured `c-fn` ASTs) for structural equality (ignoring param names).
+xa_ffi_type_eq_p(T1, T2) ->
+    case (al_truthy(xa_ffi_c_fn_ty_p(T1)) andalso al_truthy(xa_ffi_c_fn_ty_p(T2))) of
+        true -> xa_ffi_sigs_equal_p(
+            xa_ffi_c_fn_params(T1),
+            xa_ffi_c_fn_ret(T1),
+            xa_ffi_c_fn_params(T2),
+            xa_ffi_c_fn_ret(T2)
+        );
+        false -> (T1 =:= T2)
+    end.
+
+%% Compare two FFI parameter lists for structurally identical boundary type sequences.
+xa_ffi_param_types_eq_p(P1, P2) ->
+    case ((P1 =:= nil orelse P1 =:= []) andalso (P2 =:= nil orelse P2 =:= [])) of
+        true -> true;
+        false -> case ((P1 =:= nil orelse P1 =:= []) orelse (P2 =:= nil orelse P2 =:= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_ffi_type_eq_p(al_cdr(al_car(P1)), al_cdr(al_car(P2)))) of
+                true -> xa_ffi_param_types_eq_p(al_cdr(P1), al_cdr(P2));
+                false -> nil
+            end
+        end
+    end.
+
+%% Return true when two FFI declarations have structurally identical C parameter types and return type.
+xa_ffi_sigs_equal_p(P1, R1, P2, R2) ->
+    case al_truthy(xa_ffi_type_eq_p(R1, R2)) of
+        true ->
+            xa_ffi_param_types_eq_p(P1, P2);
+        false -> nil
+    end.
+
+%% Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
+%% the compiled object defines its runtime routines, trampolines and globals under these prefixes.
+xa_ffi_internal_prefix(S) ->
+    case ((al_len(S) >= 3) andalso (al_sub(S, 0, 3) =:= "rt_")) of
+        true -> "rt_";
+        false -> case ((al_len(S) >= 3) andalso (al_sub(S, 0, 3) =:= "xa_")) of
+            true -> "xa_";
+            false -> case ((al_len(S) >= 4) andalso (al_sub(S, 0, 4) =:= "acr_")) of
+                true -> "acr_";
+                false -> nil
+            end
+        end
+    end.
+
+%% Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
+xa_ffi_libc_reserved_p(S) ->
+    xa_ffi_str_in_p(
+        S,
+        [
+            "malloc",
+            "free",
+            "calloc",
+            "realloc",
+            "reallocarray",
+            "posix_memalign",
+            "aligned_alloc",
+            "memalign",
+            "valloc",
+            "pvalloc",
+            "malloc_usable_size",
+            "memcpy",
+            "memmove",
+            "memset",
+            "memcmp",
+            "memchr",
+            "strlen",
+            "strnlen",
+            "strcmp",
+            "strncmp",
+            "strcpy",
+            "strncpy",
+            "strcat",
+            "strdup",
+            "strndup",
+            "strchr",
+            "strrchr",
+            "strstr",
+            "abort",
+            "exit",
+            "_exit",
+            "_Exit",
+            "atexit",
+            "at_quick_exit",
+            "quick_exit",
+            "errno",
+            "environ",
+            "getauxval",
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "dlerror",
+            "dladdr",
+            "signal",
+            "sigaction",
+            "sigprocmask",
+            "raise",
+            "fork",
+            "vfork",
+            "execve",
+            "execvp",
+            "system",
+            "getpid",
+            "gettid",
+            "syscall",
+            "setjmp",
+            "longjmp",
+            "sigsetjmp",
+            "siglongjmp",
+            "printf",
+            "fprintf",
+            "sprintf",
+            "snprintf",
+            "puts",
+            "fputs",
+            "fwrite",
+            "fread",
+            "fflush",
+            "fopen",
+            "fclose",
+            "stdin",
+            "stdout",
+            "stderr",
+            "_init",
+            "_fini"
+        ]
+    ).
+
+%% Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
+%% runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+xa_ffi_export_reserved_why(S, PalImports) ->
+    Ip = xa_ffi_internal_prefix(S),
+    case (not (Ip =:= nil orelse Ip =:= [])) of
+        true -> ("the internal runtime namespace " ++ Ip);
+        false -> case ((al_len(S) >= 2) andalso (al_sub(S, 0, 2) =:= "__")) of
+            true -> "a reserved C identifier (leading __)";
+            false -> case ((al_len(S) >= 2) andalso
+                (al_at(S, 0) =:= 95) andalso
+                (al_at(S, 1) >= 65) andalso
+                (al_at(S, 1) =< 90)) of
+                true -> "a reserved C identifier (leading _ and an uppercase letter)";
+                false -> case ((al_len(S) >= 8) andalso (al_sub(S, 0, 8) =:= "pthread_")) of
+                    true -> "the pthread namespace the runtime imports";
+                    false -> case al_truthy(xa_ffi_str_in_p(S, PalImports)) of
+                        true -> "a libc/libSystem symbol the Alien runtime imports";
+                        false -> case al_truthy(xa_ffi_libc_reserved_p(S)) of
+                            true -> "a core libc/loader symbol (a global definition would interpose it)";
+                            false -> case ((al_len(S) >= 1) andalso (al_at(S, 0) =:= 95) andalso (not (S =:= "_start"))) of
+                                true -> "a reserved C file-scope identifier (leading _)";
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
+%% names, or nil.
+xa_ffi_lifecycle_reserved_loop(Names) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            Why = xa_ffi_export_reserved_why(al_car(Names), nil),
+            case (Why =:= nil orelse Why =:= []) of
+                true -> xa_ffi_lifecycle_reserved_loop(al_cdr(Names));
+                false -> (al_car(Names) ++ (" is reserved: " ++ Why))
+            end
+    end.
+
+%% Explain why `--lib-prefix` pfx is reserved, or nil: a leading underscore is reserved for C file-scope identifiers
+%% (and turns into a double underscore in Apple Mach-O names), and every generated lifecycle symbol (pfx +
+%% alien_lib_init, ...) must pass the export-c reserved-name rules (runtime rt_/xa_/acr_ namespaces, __, _[A-Z],
+%% pthread_).
+xa_ffi_lib_prefix_reserved_why(Pfx) ->
+    case ((not is_list(Pfx)) orelse (al_len(Pfx) =:= 0)) of
+        true -> nil;
+        false -> case (al_at(Pfx, 0) =:= 95) of
+            true -> "a leading underscore is reserved for C file-scope identifiers";
+            false -> xa_ffi_lifecycle_reserved_loop(xa_ffi_lifecycle_names(Pfx))
+        end
+    end.
+
+%% Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
+xa_ffi_seed_sym_map(Names, SymPfx, Tag, Tbl) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Tbl;
+        false ->
+            Nsym = xa_ffi_norm_sym(SymPfx, al_car(Names)),
+            Hit = xa_sb_get_val(Nsym, Tbl),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> error(("FFI error: linker symbol collision on " ++ Nsym));
+                false -> xa_ffi_seed_sym_map(al_cdr(Names), SymPfx, Tag, xa_sb_put(Nsym, al_cons(Tag, al_car(Names)), Tbl))
+            end
+    end.
+
+%% Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
+%% would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
+%% symbol collisions.
+xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, Funs, Tbl) ->
+    case (Exts =:= nil orelse Exts =:= []) of
+        true -> Tbl;
+        false ->
+            D = al_car(Exts),
+            Anm = xa_ffi_ext_alien_name(D),
+            Csym = xa_ffi_ext_c_sym(D),
+            Ps = xa_ffi_ext_params(D),
+            Rty = xa_ffi_ext_ret(D),
+            Nsym = xa_ffi_norm_sym(SymPfx, Csym),
+            Akey = (" ?extern-c-binding:" ++ string:lowercase(Anm)),
+            Ahit = xa_sb_get_val(Akey, Tbl),
+            Ip = xa_ffi_internal_prefix(Csym),
+            _Ns = case (Ip =:= nil orelse Ip =:= []) of
+                true -> xa_ffi_check_c_symbol_namespace(Nsym);
+                false -> true
+            end,
+            _Rok = xa_ffi_check_abi_regs(Ps, Isa, ("extern-c " ++ Anm)),
+            Hit = xa_sb_get_val(Nsym, Tbl),
+            case (not (Ip =:= nil orelse Ip =:= [])) of
+                true -> error(("FFI error: extern-c symbol " ++ (Csym ++ (" uses the internal runtime namespace " ++ Ip))));
+                false -> case ((not (Ahit =:= nil orelse Ahit =:= [])) andalso
+                    (not ((al_car(Ahit) =:= Csym) andalso
+                        al_truthy(xa_ffi_sigs_equal_p(Ps, Rty, al_nth(1, Ahit), al_nth(2, Ahit)))))) of
+                    true -> error(("FFI error: duplicate extern-c binding " ++ (Anm ++ " with a different C symbol or signature")));
+                    false -> case ((not (Funs =:= nil orelse Funs =:= [])) andalso
+                        (not al_null(xa_sb_get_val(string:lowercase(Anm), Funs)))) of
+                        true -> error(("FFI error: extern-c binding " ++ (Anm ++ " collides with a defined function")));
+                        false -> case (Hit =:= nil orelse Hit =:= []) of
+                            true -> xa_ffi_validate_externs_loop(
+                                al_cdr(Exts),
+                                Isa,
+                                SymPfx,
+                                Funs,
+                                xa_sb_put(Akey, [Csym, Ps, Rty], xa_sb_put(Nsym, ['extern-c', Ps, Rty, Anm], Tbl))
+                            );
+                            false -> case (al_car(Hit) =:= 'extern-c') of
+                                true -> case al_truthy(xa_ffi_sigs_equal_p(Ps, Rty, al_nth(1, Hit), al_nth(2, Hit))) of
+                                    true -> xa_ffi_validate_externs_loop(al_cdr(Exts), Isa, SymPfx, Funs, xa_sb_put(Akey, [Csym, Ps, Rty], Tbl));
+                                    false -> error(("FFI error: conflicting extern-c signatures for C symbol " ++ Csym))
+                                end;
+                                false -> error(("FFI error: extern-c symbol collides with " ++ (al_str(al_car(Hit)) ++ (" symbol " ++ Nsym))))
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return true when object-CLI flag `a` consumes a following value argument after `--`.
+xa_ffi_cli_obj_val_flag_p(A) ->
+    xa_ffi_str_in_p(
+        A,
+        [
+            "--target",
+            "--out-obj",
+            "--gc-size",
+            "--lib-prefix",
+            "--emit-header",
+            "--emit-modulemap",
+            "--minos",
+            "--sdk-version",
+            "--caps",
+            "--file",
+            "--aln-manifest",
+            "--wasm-min-pages",
+            "--wasm-max-pages",
+            "--debug-comp-dir",
+            "--debug-src",
+            "--debug-rt",
+            "--debug-rt-root"
+        ]
+    ).
+
+%% Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+xa_ffi_cli_strict_c_abi_after_dd_p(Argv, SeenDd) ->
+    case (not (is_list(Argv) andalso Argv =/= [])) of
+        true -> nil;
+        false ->
+            A = al_car(Argv),
+            Rest = al_cdr(Argv),
+            case (not al_truthy(SeenDd)) of
+                true -> xa_ffi_cli_strict_c_abi_after_dd_p(Rest, (A =:= "--"));
+                false -> case (A =:= "--strict-c-abi") of
+                    true -> true;
+                    false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> xa_ffi_cli_strict_c_abi_after_dd_p(al_cdr(Rest), true);
+                            false -> nil
+                        end;
+                        false -> xa_ffi_cli_strict_c_abi_after_dd_p(Rest, true)
+                    end
+                end
+            end
+    end.
+
+%% Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+% !caps: (!io !try)
+xa_ffi_cli_strict_c_abi_p() ->
+    R = al_try(fun() -> sys_argv() end),
+    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
+        true -> xa_ffi_cli_strict_c_abi_after_dd_p(al_cdr(al_at(R, 1)), nil);
+        false -> nil
+    end.
+
+%% Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+xa_ffi_strict_i64_narrow_p(Fty, Nty, RawTy) ->
+    case (Fty =:= "i64") of
+        true ->
+            case (Nty =:= 1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    begin
+                        Ratom = xa_ffi_raw_type_atom(RawTy),
+                        ((Ratom =:= "i64") orelse (Ratom =:= "fixnum"))
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+xa_ffi_strict_i64_err(Ctx, Idx, Afn, RawTy) ->
+    Ratom = xa_ffi_raw_type_atom(RawTy),
+    Disp = case ((Ratom =:= "i64") orelse (Ratom =:= "fixnum")) of
+        true -> Ratom;
+        false -> "i64"
+    end,
+    error(("FFI error in " ++ (Ctx ++ (": --strict-c-abi rejects narrow 61-bit Alien parameter " ++ (al_str(Idx) ++ (" (" ++ (Disp ++ (") of " ++ (Afn ++ " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)"))))))))).
+
+%% Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+%% `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+xa_ffi_check_exp_params_loop_opts(FfiPs, NormPs, RawPs, Idx, Csym, Afn, StrictP) ->
+    case (FfiPs =:= nil orelse FfiPs =:= []) of
+        true -> true;
+        false ->
+            Fty = al_cdr(al_car(FfiPs)),
+            Nty = case (is_list(NormPs) andalso NormPs =/= []) of
+                true -> al_car(NormPs);
+                false -> 0
+            end,
+            Rty = case (is_list(RawPs) andalso RawPs =/= []) of
+                true -> al_car(RawPs);
+                false -> nil
+            end,
+            case (al_truthy(StrictP) andalso al_truthy(xa_ffi_strict_i64_narrow_p(Fty, Nty, Rty))) of
+                true -> xa_ffi_strict_i64_err(("export-c " ++ Csym), Idx, Afn, Rty);
+                false -> case al_truthy(xa_ffi_alien_type_compat_p(Fty, Nty, Rty, nil)) of
+                    true -> xa_ffi_check_exp_params_loop_opts(
+                        al_cdr(FfiPs),
+                        case (is_list(NormPs) andalso NormPs =/= []) of
+                            true -> al_cdr(NormPs);
+                            false -> nil
+                        end,
+                        case (is_list(RawPs) andalso RawPs =/= []) of
+                            true -> al_cdr(RawPs);
+                            false -> nil
+                        end,
+                        al_wrap((Idx + 1)),
+                        Csym,
+                        Afn,
+                        StrictP
+                    );
+                    false -> error(("FFI error in export-c " ++ (Csym ++ (": parameter " ++ (al_str(Idx) ++ (" of " ++ (Afn ++ (" is incompatible with FFI type " ++ Fty))))))))
+                end
+            end
+    end.
+
+%% Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+xa_ffi_check_exp_params_loop(FfiPs, NormPs, RawPs, Idx, Csym, Afn) ->
+    xa_ffi_check_exp_params_loop_opts(FfiPs, NormPs, RawPs, Idx, Csym, Afn, nil).
+
+%% Detect optional-arity markers even when parsed as ordinary parameter names.
+xa_ffi_optional_param_p(Ps) ->
+    case (is_list(Ps) andalso Ps =/= []) of
+        true ->
+            case (string:lowercase(al_str(al_car(Ps))) =:= "&optional") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_ffi_optional_param_p(al_cdr(Ps))
+            end;
+        false -> nil
+    end.
+
+%% Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
+xa_ffi_fixed_target_p(Afn, Frec, Stypes) ->
+    (al_null(xa_sb_get((" ?rest:" ++ Afn), Stypes)) andalso
+        (not al_truthy(xa_ffi_optional_param_p(al_nth(2, Frec))))).
+
+%% Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
+%% namespaces, C-reserved identifiers, pthread/runtime imports and core libc symbols), and linker symbol uniqueness.
+xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl, PalImports, Tbl) ->
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> Tbl;
+        false ->
+            D = al_car(Exps),
+            Csym = xa_ffi_exp_c_sym(D),
+            Afn = xa_ffi_exp_alien_fn(D),
+            Ps = xa_ffi_exp_params(D),
+            Rty = xa_ffi_exp_ret(D),
+            OnErr = xa_ffi_exp_on_error(D),
+            StrictP = xa_cmod_strict_c_abi_p(Mod),
+            Nsym = xa_ffi_norm_sym(SymPfx, Csym),
+            _Ns = case al_null(xa_ffi_internal_prefix(Csym)) of
+                true -> xa_ffi_check_c_symbol_namespace(Nsym);
+                false -> true
+            end,
+            Why = xa_ffi_export_reserved_why(Csym, PalImports),
+            _Why = case (Why =:= nil orelse Why =:= []) of
+                true -> true;
+                false -> error(("FFI error: export-c symbol " ++ (Csym ++ (" is reserved: " ++ Why))))
+            end,
+            _Rok = xa_ffi_check_abi_regs(Ps, Isa, ("export-c " ++ Csym)),
+            _Werr = case ((Isa =:= "wasm32") andalso (Rty =:= "c-ptr") andalso (OnErr > 4294967295)) of
+                true -> error(("FFI error in export-c " ++ (Csym ++ ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]")));
+                false -> true
+            end,
+            Hit = xa_sb_get_val(Nsym, Tbl),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> error(("FFI error: export-c symbol collides with " ++ (al_str(al_car(Hit)) ++ (" symbol " ++ Nsym))));
+                false ->
+                    Frec = xa_sb_get_val(Afn, Funs),
+                    case (Frec =:= nil orelse Frec =:= []) of
+                        true -> error(("FFI error in export-c " ++ (Csym ++ (": undefined target function " ++ Afn))));
+                        false -> case (not al_truthy(xa_ffi_fixed_target_p(Afn, Frec, Stypes))) of
+                            true -> error(("FFI error in export-c " ++ (Csym ++ (": target must have fixed arity (no &rest or &optional): " ++ Afn))));
+                            false -> case ((not al_null(xa_sb_get_val((" ?gfntp:" ++ Afn), Stypes))) orelse
+                                (not al_null(xa_sb_get_val((" ?gfneff:" ++ Afn), Stypes)))) of
+                                true -> error(("FFI error in export-c " ++ (Csym ++ (": target function " ++ (Afn ++ " cannot be generic")))));
+                                false -> case al_truthy(begin
+                                    Rc = xa_cmod_declared_retcnt(Afn, Mod),
+                                    (is_number(Rc) andalso (not (Rc =:= 1)))
+                                end) of
+                                    true -> error(("FFI error in export-c " ++ (Csym ++ (": target function " ++ (Afn ++ " cannot return multiple values")))));
+                                    false -> case (not (al_nth(1, Frec) =:= xa_ffi_list_len(Ps))) of
+                                        true -> error(("FFI error in export-c " ++ (Csym ++ (": arity mismatch for " ++ (Afn ++ (" (expected " ++ (al_str(al_nth(1, Frec)) ++ (", got " ++ (al_str(xa_ffi_list_len(Ps)) ++ ")")))))))));
+                                        false -> case (not al_null(xa_sb_get_val(Afn, Utbl))) of
+                                            true -> error(("FFI error in export-c " ++ (Csym ++ (": target function " ++ (Afn ++ " cannot use affine !T types")))));
+                                            false -> Ft = case (Ftypes =:= nil orelse Ftypes =:= []) of
+                                                true -> nil;
+                                                false -> xa_sb_get_val(Afn, Ftypes)
+                                            end,
+                                            NormPs = case (is_list(Ft) andalso Ft =/= []) of
+                                                true -> al_car(Ft);
+                                                false -> nil
+                                            end,
+                                            NormRet = case (is_list(Ft) andalso Ft =/= []) of
+                                                true -> al_cdr(Ft);
+                                                false -> 0
+                                            end,
+                                            RawRec = case (Stypes =:= nil orelse Stypes =:= []) of
+                                                true -> nil;
+                                                false -> xa_sb_get_val((" ?ffi_raw:" ++ Afn), Stypes)
+                                            end,
+                                            RawPs = case (is_list(RawRec) andalso RawRec =/= []) of
+                                                true -> al_car(RawRec);
+                                                false -> nil
+                                            end,
+                                            RawRet = case (is_list(RawRec) andalso RawRec =/= []) of
+                                                true -> al_cdr(RawRec);
+                                                false -> nil
+                                            end,
+                                            _Pok = xa_ffi_check_exp_params_loop_opts(Ps, NormPs, RawPs, 0, Csym, Afn, StrictP),
+                                            case al_null(xa_ffi_alien_type_compat_p(Rty, NormRet, RawRet, true)) of
+                                                true -> error(("FFI error in export-c " ++ (Csym ++ (": return type of " ++ (Afn ++ (" is incompatible with FFI type " ++ Rty))))));
+                                                false ->
+                                                    xa_ffi_validate_exports_loop(
+                                                        al_cdr(Exps),
+                                                        Mod,
+                                                        Isa,
+                                                        SymPfx,
+                                                        Funs,
+                                                        Ftypes,
+                                                        Stypes,
+                                                        Utbl,
+                                                        PalImports,
+                                                        xa_sb_put(Nsym, ['export-c', Ps, Rty, Afn], Tbl)
+                                                    )
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Reject any function whose declared capabilities intersect deny-mask (the target's denied set, plus ffi on builds
+%% that are not --out-obj); sound because functions are pure by default (declared caps cover every inferred use).
+xa_ffi_check_denied_caps_loop(Names, Fncaps, DenyMask) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> true;
+        false ->
+            Fn = al_car(Names),
+            Cs = xa_sb_get_val(Fn, Fncaps),
+            Caps = case (is_list(Cs) andalso Cs =/= []) of
+                true -> al_car(Cs);
+                false -> nil
+            end,
+            Cmask = xa_caps_to_mask(Caps),
+            Bad = (Cmask band DenyMask),
+            case (not (Bad =:= 0)) of
+                true -> error(("Target error in " ++ (Fn ++ (": capability not supported on target: " ++ al_car(xa_mask_to_caps(Bad))))));
+                false -> xa_ffi_check_denied_caps_loop(al_cdr(Names), Fncaps, DenyMask)
+            end
+    end.
+
+%% Build a canonical structural type key string for an FFI parameter list (ignoring parameter names).
+xa_ffi_param_types_key_loop(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            Ty = al_cdr(al_car(Ps)),
+            Ts = case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
+                true -> ("cfn(" ++ (xa_ffi_sig_type_key(xa_ffi_c_fn_params(Ty), xa_ffi_c_fn_ret(Ty)) ++ ")"));
+                false -> al_str(Ty)
+            end,
+            Nacc = case (al_len(Acc) =:= 0) of
+                true -> Ts;
+                false -> (Acc ++ ("," ++ Ts))
+            end,
+            xa_ffi_param_types_key_loop(al_cdr(Ps), Nacc)
+    end.
+
+%% Build a canonical structural signature key string for `(params -> ret)` (ignoring parameter names).
+xa_ffi_sig_type_key(Params, Rty) ->
+    (xa_ffi_param_types_key_loop(Params, "") ++ ("->" ++ al_str(Rty))).
+
+%% Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
+xa_ffi_cb_sig_key(Afn, Params, Rty) ->
+    (Afn ++ ("|" ++ xa_ffi_sig_type_key(Params, Rty))).
+
+%% Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
+xa_ffi_cb_sanitize_fn(S) ->
+    case (is_list(S) andalso (al_len(S) > 0)) of
+        true -> string:lowercase(xa_ffi_sanitize_param_loop(S, 0, al_len(S), ""));
+        false -> "fn"
+    end.
+
+%% Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
+xa_ffi_head_is_p(E, Nm) ->
+    ((is_list(E) andalso E =/= []) andalso (al_car(E) =:= Nm)).
+
+%% Join sanitized C parameter names of `ps` with commas (the canonical `__xa_ffi_cb` name field).
+xa_ffi_cb_names_loop(Ps, Idx, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            Nm = xa_ffi_c_param_name(al_car(al_car(Ps)), Idx),
+            Nacc = case (Idx =:= 0) of
+                true -> Nm;
+                false -> (Acc ++ ("," ++ Nm))
+            end,
+            xa_ffi_cb_names_loop(al_cdr(Ps), al_wrap((Idx + 1)), Nacc)
+    end.
+
+%% Encode a parsed `(ffi-callback afn params rty)` into the opaque canonical `(__xa_ffi_cb "afn" "names" "sig")` form.
+xa_ffi_cb_encode(Cb) ->
+    [
+        '__xa_ffi_cb',
+        al_nth(1, Cb),
+        xa_ffi_cb_names_loop(al_nth(2, Cb), 0, ""),
+        xa_ffi_sig_type_key(al_nth(2, Cb), al_nth(3, Cb))
+    ].
+
+%% Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
+xa_ffi_cb_canon_p(E) ->
+    case al_truthy(xa_ffi_head_is_p(E, '__xa_ffi_cb')) of
+        true ->
+            ((xa_ffi_list_len(E) =:= 4) andalso
+                is_list(al_nth(1, E)) andalso
+                is_list(al_nth(2, E)) andalso
+                is_list(al_nth(3, E)));
+        false -> nil
+    end.
+
+%% Split string `s` on byte `sep` from index `i`, collecting the reversed field list into `acc`.
+xa_ffi_split_loop(S, Sep, I, Start, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(al_cons(al_sub(S, Start, N), Acc));
+        false -> case (al_at(S, I) =:= Sep) of
+            true -> xa_ffi_split_loop(S, Sep, al_wrap((I + 1)), al_wrap((I + 1)), N, al_cons(al_sub(S, Start, I), Acc));
+            false -> xa_ffi_split_loop(S, Sep, al_wrap((I + 1)), Start, N, Acc)
+        end
+    end.
+
+%% Split string `s` on byte `sep`, returning nil for the empty string.
+xa_ffi_split(S, Sep) ->
+    case (al_len(S) =:= 0) of
+        true -> nil;
+        false -> xa_ffi_split_loop(S, Sep, 0, 0, al_len(S), nil)
+    end.
+
+%% Zip callback parameter names and atomic type strings into `((name . ty) ...)`, failing closed on mismatch.
+xa_ffi_cb_zip_loop(Names, Tys, Acc) ->
+    case ((Names =:= nil orelse Names =:= []) andalso (Tys =:= nil orelse Tys =:= [])) of
+        true -> lists:reverse(Acc);
+        false -> case ((Names =:= nil orelse Names =:= []) orelse (Tys =:= nil orelse Tys =:= [])) of
+            true -> error("FFI error: malformed internal ffi-callback descriptor");
+            false -> case al_null(xa_ffi_atomic_param_type_valid_p(al_car(Tys))) of
+                true -> error(("FFI error: invalid ffi-callback parameter type " ++ al_car(Tys)));
+                false -> xa_ffi_cb_zip_loop(al_cdr(Names), al_cdr(Tys), al_cons(al_cons(al_car(Names), al_car(Tys)), Acc))
+            end
+        end
+    end.
+
+%% Decode a canonical `(__xa_ffi_cb ...)` form back into the parsed `(ffi-callback afn params rty)` shape.
+xa_ffi_cb_decode(E) ->
+    Afn = al_nth(1, E),
+    Sig = al_nth(3, E),
+    Ai = string_find(Sig, "->", 0),
+    case ((Ai =:= nil orelse Ai =:= []) orelse (Ai < 0)) of
+        true -> error("FFI error: malformed internal ffi-callback signature");
+        false ->
+            Tys = xa_ffi_split(al_sub(Sig, 0, Ai), 44),
+            Rty = al_sub(Sig, al_wrap((Ai + 2)), al_len(Sig)),
+            Ps = xa_ffi_cb_zip_loop(xa_ffi_split(al_nth(2, E), 44), Tys, nil),
+            case al_null(xa_ffi_ret_type_valid_p(Rty)) of
+                true -> error(("FFI error: invalid ffi-callback return type " ++ Rty));
+                false -> ['ffi-callback', Afn, Ps, Rty]
+            end
+    end.
+
+%% Push elements of proper list `xs` onto worklist `stk` in left-to-right evaluation order.
+xa_ffi_push_list_ltr(Xs, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> xa_ffi_push_list_ltr(al_cdr(Xs), al_cons(al_car(Xs), Stk))
+    end.
+
+%% Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
+xa_ffi_push_any(Xs, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xa_ffi_push_any(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+            false -> al_cons(Xs, Stk)
+        end
+    end.
+
+%% Iteratively test whether any raw `(ffi-callback ...)` form occurs outside quoted data in worklist `stk`.
+xa_ffi_cb_has_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case al_null((is_list(E) andalso E =/= [])) of
+                true -> xa_ffi_cb_has_p(Rem);
+                false -> case (al_truthy(xa_ffi_head_is_p(E, quote)) orelse al_truthy(xa_ffi_head_is_p(E, '__xa_vec_lit'))) of
+                    true -> xa_ffi_cb_has_p(Rem);
+                    false -> case al_truthy(xa_ffi_head_is_p(E, 'ffi-callback')) of
+                        true -> true;
+                        false -> xa_ffi_cb_has_p(xa_ffi_push_any(E, Rem))
+                    end
+                end
+            end
+    end.
+
+%% Rewrite one expression, replacing raw `(ffi-callback ...)` forms in expression positions by canonical `__xa_ffi_cb`
+%% forms (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
+xa_ffi_cb_rw_expr(E, Afns) ->
+    case al_null((is_list(E) andalso E =/= [])) of
+        true -> al_cons(E, Afns);
+        false -> case (al_truthy(xa_ffi_head_is_p(E, quote)) orelse al_truthy(xa_ffi_head_is_p(E, '__xa_vec_lit'))) of
+            true -> al_cons(E, Afns);
+            false -> case al_truthy(xa_ffi_head_is_p(E, 'ffi-callback')) of
+                true -> Cb = xa_ffi_parse_callback(E),
+                [xa_ffi_cb_encode(Cb) | al_cons(al_nth(1, Cb), Afns)];
+                false -> case ((al_truthy(xa_ffi_head_is_p(E, 'let')) orelse al_truthy(xa_ffi_head_is_p(E, 'let*'))) andalso
+                    al_pairp(al_cdr(E))) of
+                    true -> Rb = xa_ffi_cb_rw_bnds(al_nth(1, E), nil, Afns),
+                    Rr = xa_ffi_cb_rw_list(al_cdr(al_cdr(E)), nil, al_cdr(Rb)),
+                    al_cons([al_car(E) | al_cons(al_car(Rb), al_car(Rr))], al_cdr(Rr));
+                    false -> case ((al_truthy(xa_ffi_head_is_p(E, lambda)) orelse
+                            al_truthy(xa_ffi_head_is_p(E, 'mv-let')) orelse
+                            al_truthy(xa_ffi_head_is_p(E, '__xa_setq'))) andalso
+                        al_pairp(al_cdr(E))) of
+                        true -> Rr_1 = xa_ffi_cb_rw_list(al_cdr(al_cdr(E)), nil, Afns),
+                        al_cons([al_car(E) | al_cons(al_nth(1, E), al_car(Rr_1))], al_cdr(Rr_1));
+                        false -> case (al_truthy(xa_ffi_head_is_p(E, 'case')) andalso al_pairp(al_cdr(E))) of
+                            true -> Rk = xa_ffi_cb_rw_list([al_nth(1, E)], nil, Afns),
+                            Rc = xa_ffi_cb_rw_clauses(al_cdr(al_cdr(E)), true, nil, al_cdr(Rk)),
+                            al_cons([al_car(E) | al_cons(al_car(al_car(Rk)), al_car(Rc))], al_cdr(Rc));
+                            false -> case al_truthy(xa_ffi_head_is_p(E, 'cond')) of
+                                true -> Rc_1 = xa_ffi_cb_rw_clauses(al_cdr(E), nil, nil, Afns),
+                                al_cons(al_cons(al_car(E), al_car(Rc_1)), al_cdr(Rc_1));
+                                false -> xa_ffi_cb_rw_list(E, nil, Afns)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrite `let`/`let*` bindings: binder names and type annotations are kept, only each binding's RHS is rewritten.
+xa_ffi_cb_rw_bnds(Bnds, Out, Afns) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> al_cons(lists:reverse(Out), Afns);
+        false -> case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+            true -> al_cons(xa_ffi_append_tail(lists:reverse(Out), Bnds), Afns);
+            false -> B = al_car(Bnds),
+            case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso (xa_ffi_list_len(B) >= 2)) of
+                true ->
+                    Rb = lists:reverse(B),
+                    Rr = xa_ffi_cb_rw_expr(al_car(Rb), Afns),
+                    xa_ffi_cb_rw_bnds(
+                        al_cdr(Bnds),
+                        al_cons(lists:reverse(al_cons(al_car(Rr), al_cdr(Rb))), Out),
+                        al_cdr(Rr)
+                    );
+                false -> xa_ffi_cb_rw_bnds(al_cdr(Bnds), al_cons(B, Out), Afns)
+            end
+        end
+    end.
+
+%% Rewrite `case` (`keep-head` t: clause keys kept) or `cond` (every clause element is an expression) clauses.
+xa_ffi_cb_rw_clauses(Cls, KeepHead, Out, Afns) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> al_cons(lists:reverse(Out), Afns);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> al_cons(xa_ffi_append_tail(lists:reverse(Out), Cls), Afns);
+            false -> Cl = al_car(Cls),
+            case al_null((is_list(Cl) andalso Cl =/= [])) of
+                true -> xa_ffi_cb_rw_clauses(al_cdr(Cls), KeepHead, al_cons(Cl, Out), Afns);
+                false -> case al_truthy(KeepHead) of
+                    true -> Rr = xa_ffi_cb_rw_list(al_cdr(Cl), nil, Afns),
+                    xa_ffi_cb_rw_clauses(
+                        al_cdr(Cls),
+                        KeepHead,
+                        al_cons(al_cons(al_car(Cl), al_car(Rr)), Out),
+                        al_cdr(Rr)
+                    );
+                    false -> Rr_1 = xa_ffi_cb_rw_list(Cl, nil, Afns),
+                    xa_ffi_cb_rw_clauses(al_cdr(Cls), KeepHead, al_cons(al_car(Rr_1), Out), al_cdr(Rr_1))
+                end
+            end
+        end
+    end.
+
+%% Rewrite each element of (possibly improper) list `xs` via `xa-ffi-cb-rw-expr`, accumulating reversed output.
+xa_ffi_cb_rw_list(Xs, Out, Afns) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Out), Afns);
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> R = xa_ffi_cb_rw_expr(al_car(Xs), Afns),
+            xa_ffi_cb_rw_list(al_cdr(Xs), al_cons(al_car(R), Out), al_cdr(R));
+            false -> R_1 = xa_ffi_cb_rw_expr(Xs, Afns),
+            al_cons(xa_ffi_append_tail(lists:reverse(Out), al_car(R_1)), al_cdr(R_1))
+        end
+    end.
+
+%% Rebuild proper list `xs` with improper dotted tail `tl` (used for dotted forms during callback rewriting).
+xa_ffi_append_tail(Xs, Tl) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Tl;
+        false -> xa_ffi_append_tail_loop(lists:reverse(Xs), Tl)
+    end.
+
+%% Tail-recursively cons reversed elements `rxs` onto tail `acc`.
+xa_ffi_append_tail_loop(Rxs, Acc) ->
+    case (Rxs =:= nil orelse Rxs =:= []) of
+        true -> Acc;
+        false -> xa_ffi_append_tail_loop(al_cdr(Rxs), al_cons(al_car(Rxs), Acc))
+    end.
+
+%% Rewrite all raw `(ffi-callback ...)` forms in expression list `body`; returns `(new-body . target-fn-names)`.
+xa_ffi_cb_rewrite_body(Body) ->
+    case al_null(xa_ffi_cb_has_p(xa_ffi_push_any(Body, nil))) of
+        true -> [Body];
+        false -> xa_ffi_cb_rw_list(Body, nil, nil)
+    end.
+
+%% Iteratively walk expression worklist `stk` to collect and deduplicate callback descriptors `(lbl afn ps rty)`.
+xa_ffi_collect_cbs_loop(Stk, Seen, Idx, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seen);
+        false ->
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case al_null((is_list(E) andalso E =/= [])) of
+                true -> xa_ffi_collect_cbs_loop(Rem, Seen, Idx, Acc);
+                false -> case (al_truthy(xa_ffi_head_is_p(E, quote)) orelse al_truthy(xa_ffi_head_is_p(E, '__xa_vec_lit'))) of
+                    true -> xa_ffi_collect_cbs_loop(Rem, Seen, Idx, Acc);
+                    false -> case al_truthy(xa_ffi_cb_canon_p(E)) of
+                        true -> Cb = xa_ffi_cb_decode(E),
+                        Afn = al_nth(1, Cb),
+                        Ps = al_nth(2, Cb),
+                        Rty = al_nth(3, Cb),
+                        Key = xa_ffi_cb_sig_key(Afn, Ps, Rty),
+                        case maps:is_key(Key, Seen) of
+                            true -> xa_ffi_collect_cbs_loop(Rem, Seen, Idx, Acc);
+                            false ->
+                                Lbl = ("__alien_cb_" ++ (al_str(Idx) ++ ("_" ++ xa_ffi_cb_sanitize_fn(Afn)))),
+                                Desc = [Lbl, Afn, Ps, Rty],
+                                xa_ffi_collect_cbs_loop(Rem, al_put(Seen, Key, Lbl), al_wrap((Idx + 1)), al_cons(Desc, Acc))
+                        end;
+                        false -> xa_ffi_collect_cbs_loop(xa_ffi_push_any_ltr(E, Rem), Seen, Idx, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Push all elements (and any dotted tail) of `xs` onto `stk` so they pop in left-to-right order.
+xa_ffi_push_any_ltr(Xs, Stk) ->
+    xa_ffi_push_list_ltr(xa_ffi_push_any(Xs, nil), Stk).
+
+%% Collect expression roots from all compiled functions in `funord` followed by top-level forms `tops`.
+xa_ffi_cmod_all_exprs_loop(Names, Funs, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Hit = xa_sb_get(al_car(Names), Funs),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_ffi_cmod_all_exprs_loop(al_cdr(Names), Funs, Acc);
+                false -> xa_ffi_cmod_all_exprs_loop(al_cdr(Names), Funs, xa_ffi_push_list_ltr(al_nth(3, al_cdr(Hit)), Acc))
+            end
+    end.
+
+%% Collect `(descs . key-to-label-map)` deterministically across all functions and top-level forms in `cmod`.
+xa_ffi_collect_callbacks_full(Cmod) ->
+    case ((Cmod =:= nil orelse Cmod =:= []) orelse al_null(xa_ffi_cmod_cb_used_p(Cmod))) of
+        true -> al_cons(nil, #{});
+        false ->
+            Fexprs = xa_ffi_cmod_all_exprs_loop(xa_cmod_xcmfunord(Cmod), xa_cmod_xcmfuns(Cmod), nil),
+            AllRev = xa_ffi_push_list_ltr(xa_cmod_xcmtops(Cmod), Fexprs),
+            Stk0 = lists:reverse(AllRev),
+            xa_ffi_collect_cbs_loop(Stk0, #{}, 0, nil)
+    end.
+
+%% Return true when the scanner recorded at least one `ffi-callback` in `cmod` (the `" ?ffi_cb_used"` stypes marker).
+xa_ffi_cmod_cb_used_p(Cmod) ->
+    Tt = xa_cmod_typtbl(Cmod),
+    ((is_list(Tt) andalso Tt =/= []) andalso
+        al_pairp(al_cdr(Tt)) andalso
+        (not al_null(xa_sb_get_val(" ?ffi_cb_used", al_car(al_cdr(Tt)))))).
+
+%% Collect `(descs . key-to-label-map)` deterministically from a raw top-level form list (AIR forms-lowering path).
+xa_ffi_collect_callbacks_forms(Forms) ->
+    xa_ffi_collect_cbs_loop(Forms, #{}, 0, nil).
+
+%% Build a map from `(xa-ffi-cb-sig-key afn params rty)` to `"__alien_cb_<N>_<fn>"` for `cmod`.
+xa_ffi_collect_callback_map(Cmod) ->
+    al_cdr(xa_ffi_collect_callbacks_full(Cmod)).
+
+%% Return the callback label for parsed callback `cb` from key map `cb-map`, or nil when unregistered.
+xa_ffi_cb_label_of(Cb, CbMap) ->
+    case (CbMap =:= nil orelse CbMap =:= []) of
+        true -> nil;
+        false -> maps:get(xa_ffi_cb_sig_key(al_nth(1, Cb), al_nth(2, Cb), al_nth(3, Cb)), CbMap, nil)
+    end.
+
+%% Convert internal `((name . ty) ...)` callback params into the frozen `((name ty) ...)` descriptor format.
+xa_ffi_cb_params_2list(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_ffi_cb_params_2list(al_cdr(Ps), al_cons([al_car(al_car(Ps)), al_cdr(al_car(Ps))], Acc))
+    end.
+
+%% Convert internal callback descriptors into the frozen `(cb-label alien-fn-name ((name ty) ...) ret-ty)` format.
+xa_ffi_cb_descs_frozen(Ds, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Ds),
+            xa_ffi_cb_descs_frozen(
+                al_cdr(Ds),
+                al_cons([al_nth(0, D), al_nth(1, D), xa_ffi_cb_params_2list(al_nth(2, D), nil), al_nth(3, D)], Acc)
+            )
+    end.
+
+%% Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+%% enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+xa_ffi_check_cb_params_loop_opts(FfiPs, NormPs, RawPs, Idx, Afn, StrictP) ->
+    case (FfiPs =:= nil orelse FfiPs =:= []) of
+        true -> true;
+        false ->
+            Fty = al_cdr(al_car(FfiPs)),
+            Nty = case (is_list(NormPs) andalso NormPs =/= []) of
+                true -> al_car(NormPs);
+                false -> 0
+            end,
+            Rty = case (is_list(RawPs) andalso RawPs =/= []) of
+                true -> al_car(RawPs);
+                false -> nil
+            end,
+            case (al_truthy(StrictP) andalso al_truthy(xa_ffi_strict_i64_narrow_p(Fty, Nty, Rty))) of
+                true -> xa_ffi_strict_i64_err(("ffi-callback " ++ Afn), Idx, Afn, Rty);
+                false -> case al_truthy(xa_ffi_alien_type_compat_p(Fty, Nty, Rty, nil)) of
+                    true -> xa_ffi_check_cb_params_loop_opts(
+                        al_cdr(FfiPs),
+                        case (is_list(NormPs) andalso NormPs =/= []) of
+                            true -> al_cdr(NormPs);
+                            false -> nil
+                        end,
+                        case (is_list(RawPs) andalso RawPs =/= []) of
+                            true -> al_cdr(RawPs);
+                            false -> nil
+                        end,
+                        al_wrap((Idx + 1)),
+                        Afn,
+                        StrictP
+                    );
+                    false -> error(("FFI error in ffi-callback " ++ (Afn ++ (": parameter " ++ (al_str(Idx) ++ (" of " ++ (Afn ++ (" is incompatible with FFI type " ++ Fty))))))))
+                end
+            end
+    end.
+
+%% Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+xa_ffi_check_cb_params_loop(FfiPs, NormPs, RawPs, Idx, Afn) ->
+    xa_ffi_check_cb_params_loop_opts(FfiPs, NormPs, RawPs, Idx, Afn, nil).
+
+%% Validate all collected callback descriptors against their target top-level Alien `def` functions.
+xa_ffi_validate_callbacks_loop(Cbs, Mod, Isa, Funs, Ftypes, Stypes, Utbl) ->
+    case (Cbs =:= nil orelse Cbs =:= []) of
+        true -> true;
+        false ->
+            D = al_car(Cbs),
+            Afn = al_nth(1, D),
+            Ps = al_nth(2, D),
+            Rty = al_nth(3, D),
+            _Rok = xa_ffi_check_abi_regs(Ps, Isa, ("ffi-callback " ++ Afn)),
+            Frec = xa_sb_get_val(Afn, Funs),
+            case (Frec =:= nil orelse Frec =:= []) of
+                true -> error(("FFI error in ffi-callback: target must be a defined top-level def function: " ++ Afn));
+                false -> case (not al_truthy(xa_ffi_fixed_target_p(Afn, Frec, Stypes))) of
+                    true -> error(("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " ++ Afn));
+                    false -> case ((not al_null(xa_sb_get_val((" ?gfntp:" ++ Afn), Stypes))) orelse
+                        (not al_null(xa_sb_get_val((" ?gfneff:" ++ Afn), Stypes)))) of
+                        true -> error(("FFI error in ffi-callback: target function " ++ (Afn ++ " cannot be generic")));
+                        false -> case al_truthy(begin
+                            Rc = xa_cmod_declared_retcnt(Afn, Mod),
+                            (is_number(Rc) andalso (not (Rc =:= 1)))
+                        end) of
+                            true -> error(("FFI error in ffi-callback: target function " ++ (Afn ++ " cannot return multiple values")));
+                            false -> case (not (al_nth(1, Frec) =:= xa_ffi_list_len(Ps))) of
+                                true -> error(("FFI error in ffi-callback: arity mismatch for " ++ (Afn ++ (" (expected " ++ (al_str(al_nth(1, Frec)) ++ (", got " ++ (al_str(xa_ffi_list_len(Ps)) ++ ")")))))));
+                                false -> case (not al_null(xa_sb_get_val(Afn, Utbl))) of
+                                    true -> error(("FFI error in ffi-callback: target function " ++ (Afn ++ " cannot use affine !T types")));
+                                    false -> Ft = case (Ftypes =:= nil orelse Ftypes =:= []) of
+                                        true -> nil;
+                                        false -> xa_sb_get_val(Afn, Ftypes)
+                                    end,
+                                    NormPs = case (is_list(Ft) andalso Ft =/= []) of
+                                        true -> al_car(Ft);
+                                        false -> nil
+                                    end,
+                                    NormRet = case (is_list(Ft) andalso Ft =/= []) of
+                                        true -> al_cdr(Ft);
+                                        false -> 0
+                                    end,
+                                    RawRec = case (Stypes =:= nil orelse Stypes =:= []) of
+                                        true -> nil;
+                                        false -> xa_sb_get_val((" ?ffi_raw:" ++ Afn), Stypes)
+                                    end,
+                                    RawPs = case (is_list(RawRec) andalso RawRec =/= []) of
+                                        true -> al_car(RawRec);
+                                        false -> nil
+                                    end,
+                                    RawRet = case (is_list(RawRec) andalso RawRec =/= []) of
+                                        true -> al_cdr(RawRec);
+                                        false -> nil
+                                    end,
+                                    _Pok = xa_ffi_check_cb_params_loop_opts(Ps, NormPs, RawPs, 0, Afn, xa_cmod_strict_c_abi_p(Mod)),
+                                    case al_null(xa_ffi_alien_type_compat_p(Rty, NormRet, RawRet, true)) of
+                                        true -> error(("FFI error in ffi-callback " ++ (Afn ++ (": return type of " ++ (Afn ++ (" is incompatible with FFI type " ++ Rty))))));
+                                        false -> xa_ffi_validate_callbacks_loop(al_cdr(Cbs), Mod, Isa, Funs, Ftypes, Stypes, Utbl)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Find callback-typed parameters that require static call-site verification.
+xa_ffi_has_c_fn_param_p(Ps) ->
+    case (is_list(Ps) andalso Ps =/= []) of
+        true ->
+            case xa_ffi_c_fn_ty_p(al_cdr(al_car(Ps))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_ffi_has_c_fn_param_p(al_cdr(Ps))
+            end;
+        false -> nil
+    end.
+
+%% Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+%% calls and rejects any extern-c binding used as a first-class value.
+xa_ffi_extern_params_map_loop(Exts, Tbl) ->
+    case (Exts =:= nil orelse Exts =:= []) of
+        true -> Tbl;
+        false ->
+            D = al_car(Exts),
+            xa_ffi_extern_params_map_loop(
+                al_cdr(Exts),
+                al_put(Tbl, xa_ffi_ext_alien_name(D), xa_ffi_ext_params(D))
+            )
+    end.
+
+%% Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+%% directly (a direct call is also what lets the checker verify c-fn callback arguments).
+xa_ffi_first_class_extern_err(Nm, Ps) ->
+    case al_truthy(xa_ffi_has_c_fn_param_p(Ps)) of
+        true -> error(("FFI error: extern-c with c-fn parameters requires a direct call: " ++ Nm));
+        false -> error(("FFI error: extern-c " ++ (Nm ++ " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")))
+    end.
+
+%% Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
+xa_ffi_cb_mismatch_err(ExtName, Idx, Cb, ExpPs, ExpRty) ->
+    error(("FFI error in call to extern-c " ++ (ExtName ++ (" parameter " ++ (al_str(Idx) ++ (": ffi-callback signature mismatch (got " ++ (xa_ffi_sig_type_key(al_nth(2, Cb), al_nth(3, Cb)) ++ (", expected " ++ (xa_ffi_sig_type_key(ExpPs, ExpRty) ++ ")"))))))))).
+
+%% Collect the possible result expressions of a cond with an unshadowed final `t` clause.
+xa_ffi_cb_cond_results(Cls, Env, Acc) ->
+    case ((Cls =:= nil orelse Cls =:= []) orelse (not al_pairp(al_car(Cls)))) of
+        true -> nil;
+        false ->
+            Cl = al_car(Cls),
+            Res = xa_ffi_last_elem(Cl),
+            Out = al_cons(Res, Acc),
+            case al_null(al_cdr(Cls)) of
+                true ->
+                    case ((al_car(Cl) =:= true) andalso (not maps:is_key("t", Env))) of
+                        true -> Out;
+                        false -> nil
+                    end;
+                false -> xa_ffi_cb_cond_results(al_cdr(Cls), Env, Out)
+            end
+    end.
+
+%% Prove every possible result has one known callback ABI; nil means this flow cannot be checked.
+xa_ffi_cb_prove_loop(Stk, Env, Proven) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Proven;
+        false ->
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            Cb = case al_truthy(xa_ffi_cb_canon_p(E)) of
+                true -> xa_ffi_cb_decode(E);
+                false -> case (is_atom(E) andalso (not (E =:= nil orelse E =:= [])) andalso maps:is_key(al_str(E), Env)) of
+                    true -> maps:get(al_str(E), Env, nil);
+                    false -> nil
+                end
+            end,
+            case (is_list(Cb) andalso Cb =/= []) of
+                true -> case ((Proven =:= nil orelse Proven =:= []) orelse
+                    al_truthy(xa_ffi_sigs_equal_p(al_nth(2, Cb), al_nth(3, Cb), al_nth(2, Proven), al_nth(3, Proven)))) of
+                    true -> xa_ffi_cb_prove_loop(Rem, Env, Cb);
+                    false -> nil
+                end;
+                false -> case ((is_list(E) andalso E =/= []) andalso (al_car(E) =:= 'if') andalso (xa_ffi_list_len(E) =:= 4)) of
+                    true -> xa_ffi_cb_prove_loop([al_nth(2, E) | al_cons(al_nth(3, E), Rem)], Env, Proven);
+                    false -> case ((is_list(E) andalso E =/= []) andalso (al_car(E) =:= 'cond')) of
+                        true -> Rs = xa_ffi_cb_cond_results(al_cdr(E), Env, nil),
+                        case al_truthy(Rs) of
+                            true -> xa_ffi_cb_prove_loop(xa_rev_prepend(Rs, Rem), Env, Proven);
+                            false -> nil
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Require a proven callback ABI at each c-fn parameter, not merely an integer address.
+xa_ffi_check_ext_call_args(ExtName, Args, Params, Idx, CbEnv) ->
+    case ((Args =:= nil orelse Args =:= []) orelse (Params =:= nil orelse Params =:= [])) of
+        true -> true;
+        false ->
+            Arg = al_car(Args),
+            Fty = al_cdr(al_car(Params)),
+            case al_truthy(xa_ffi_c_fn_ty_p(Fty)) of
+                true ->
+                    ExpPs = xa_ffi_c_fn_params(Fty),
+                    ExpRty = xa_ffi_c_fn_ret(Fty),
+                    Cb = xa_ffi_cb_prove_loop([Arg], CbEnv, nil),
+                    case (al_truthy(xa_ffi_head_is_p(Arg, lambda)) orelse al_truthy(xa_ffi_head_is_p(Arg, fn))) of
+                        true -> error(("FFI error in call to extern-c " ++ (ExtName ++ (" parameter " ++ (al_str(Idx) ++ ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")))));
+                        false -> case (Cb =:= nil orelse Cb =:= []) of
+                            true -> error(("FFI error in call to extern-c " ++ (ExtName ++ (" parameter " ++ (al_str(Idx) ++ ": ffi-callback passed to c-fn parameter must be statically known on every path")))));
+                            false -> case (not al_truthy(xa_ffi_sigs_equal_p(al_nth(2, Cb), al_nth(3, Cb), ExpPs, ExpRty))) of
+                                true -> xa_ffi_cb_mismatch_err(ExtName, Idx, Cb, ExpPs, ExpRty);
+                                false -> xa_ffi_check_ext_call_args(ExtName, al_cdr(Args), al_cdr(Params), al_wrap((Idx + 1)), CbEnv)
+                            end
+                        end
+                    end;
+                false -> xa_ffi_check_ext_call_args(ExtName, al_cdr(Args), al_cdr(Params), al_wrap((Idx + 1)), CbEnv)
+            end
+    end.
+
+%% Pair each initializer with its actual lexical scope and record proven, immutable callback aliases.
+xa_ffi_cb_env_bind_loop(Bnds, CurEnv, OrigEnv, SeqP, Stk) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(CurEnv, Stk);
+        false ->
+            B = al_car(Bnds),
+            case ((is_list(B) andalso B =/= []) andalso
+                is_atom(al_car(B)) andalso
+                (not al_null(al_car(B))) andalso
+                al_pairp(al_cdr(B))) of
+                true -> Vn = al_str(al_car(B)),
+                Rhs = xa_ffi_last_elem(B),
+                LookupEnv = case al_truthy(SeqP) of
+                    true -> CurEnv;
+                    false -> OrigEnv
+                end,
+                Mutated = maps:get('ffi-mutated', CurEnv, nil),
+                Cb = case al_truthy(xa_avl_get(Vn, Mutated)) of
+                    true -> nil;
+                    false -> xa_ffi_cb_prove_loop([Rhs], LookupEnv, nil)
+                end,
+                Nenv = al_put(CurEnv, Vn, case al_truthy(Cb) of
+    true -> Cb;
+    false -> true
+end),
+                xa_ffi_cb_env_bind_loop(al_cdr(Bnds), Nenv, OrigEnv, SeqP, al_cons(al_cons(Rhs, LookupEnv), Stk));
+                false -> case (is_atom(B) andalso (not (B =:= nil orelse B =:= []))) of
+                    true -> xa_ffi_cb_env_bind_loop(al_cdr(Bnds), al_put(CurEnv, al_str(B), true), OrigEnv, SeqP, Stk);
+                    false -> xa_ffi_cb_env_bind_loop(al_cdr(Bnds), CurEnv, OrigEnv, SeqP, Stk)
+                end
+            end
+    end.
+
+%% Mark every symbol bound by a lambda/def/mv-let parameter list as a plain (non-callback) local in `env`.
+xa_ffi_cb_env_unbind_params(Ps, Env) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Env;
+        false -> case is_atom(Ps) of
+            true -> al_put(Env, al_str(Ps), true);
+            false -> case (is_list(Ps) andalso Ps =/= []) of
+                true -> P = al_car(Ps),
+                Nm = case is_atom(P) of
+                    true -> P;
+                    false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
+                        true -> al_car(P);
+                        false -> nil
+                    end
+                end,
+                xa_ffi_cb_env_unbind_params(
+                    al_cdr(Ps),
+                    case (Nm =:= nil orelse Nm =:= []) of
+                        true -> Env;
+                        false -> al_put(Env, al_str(Nm), true)
+                    end
+                );
+                false -> Env
+            end
+        end
+    end.
+
+%% Push `(expr . cb-env)` items for a list of expressions onto the call-site checker worklist.
+xa_ffi_push_env_exprs(Xs, CbEnv, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xa_ffi_push_env_exprs(al_cdr(Xs), CbEnv, al_cons(al_cons(al_car(Xs), CbEnv), Stk));
+            false -> al_cons(al_cons(Xs, CbEnv), Stk)
+        end
+    end.
+
+%% Reject a callback form whose target name is shadowed by a local binding (closures can never be C callbacks).
+xa_ffi_check_cb_target_local(E, CbEnv) ->
+    Cb = xa_ffi_cb_decode(E),
+    case maps:is_key(al_nth(1, Cb), CbEnv) of
+        true -> error(("FFI error in ffi-callback: target " ++ (al_nth(1, Cb) ++ " is a local binding (lambdas/closures are not allowed); it must name a top-level def function")));
+        false -> true
+    end.
+
+%% Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+%% callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
+xa_ffi_check_cb_calls_loop(Stk, ExtMap) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            Item = al_car(Stk),
+            E = al_car(Item),
+            CbEnv = al_cdr(Item),
+            Rem = al_cdr(Stk),
+            case al_null((is_list(E) andalso E =/= [])) of
+                true ->
+                    case (is_atom(E) andalso
+                        (not (E =:= nil orelse E =:= [])) andalso
+                        maps:is_key(al_str(E), ExtMap) andalso
+                        (not maps:is_key(al_str(E), CbEnv))) of
+                        true -> xa_ffi_first_class_extern_err(al_str(E), maps:get(al_str(E), ExtMap, nil));
+                        false -> xa_ffi_check_cb_calls_loop(Rem, ExtMap)
+                    end;
+                false ->
+                    Hd = al_car(E),
+                    Args = al_cdr(E),
+                    case (al_null(is_atom(Hd)) orelse (Hd =:= nil orelse Hd =:= [])) of
+                        true -> xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(E, CbEnv, Rem), ExtMap);
+                        false ->
+                            Hn = string:lowercase(al_str(Hd)),
+                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                true -> xa_ffi_check_cb_calls_loop(Rem, ExtMap);
+                                false -> case al_truthy(xa_ffi_cb_canon_p(E)) of
+                                    true -> _Ok = xa_ffi_check_cb_target_local(E, CbEnv),
+                                    xa_ffi_check_cb_calls_loop(Rem, ExtMap);
+                                    false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> xa_ffi_check_cb_calls_loop(
+                                            al_cons(al_cons(al_car(Args), CbEnv), xa_ffi_push_case_bodies(al_cdr(Args), CbEnv, Rem)),
+                                            ExtMap
+                                        );
+                                        false -> case (Hn =:= "cond") of
+                                            true -> xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_leaf_cond_push(Args, nil), CbEnv, Rem), ExtMap);
+                                            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                                (is_list(Args) andalso Args =/= []) andalso
+                                                al_truthy(xa_ffi_list_len_ok_p(al_car(Args)))) of
+                                                true -> Bound = xa_ffi_cb_env_bind_loop(al_car(Args), CbEnv, CbEnv, (Hn =:= "let*"), Rem),
+                                                xa_ffi_check_cb_calls_loop(
+                                                    xa_ffi_push_env_exprs(al_cdr(Args), al_car(Bound), al_cdr(Bound)),
+                                                    ExtMap
+                                                );
+                                                false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                                    true -> xa_ffi_check_cb_calls_loop(
+                                                        xa_ffi_push_env_exprs(al_cdr(Args), xa_ffi_cb_env_unbind_params(al_car(Args), CbEnv), Rem),
+                                                        ExtMap
+                                                    );
+                                                    false -> case ((Hn =:= "mv-let") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                        true -> xa_ffi_check_cb_calls_loop(
+                                                            al_cons(al_cons(al_nth(1, Args), CbEnv), xa_ffi_push_env_exprs(al_cdr(al_cdr(Args)), xa_ffi_cb_env_unbind_params(al_car(Args), CbEnv), Rem)),
+                                                            ExtMap
+                                                        );
+                                                        false -> case (maps:is_key(al_str(Hd), ExtMap) andalso (not maps:is_key(al_str(Hd), CbEnv))) of
+                                                            true -> _Ok_1 = xa_ffi_check_ext_call_args(al_str(Hd), Args, maps:get(al_str(Hd), ExtMap, nil), 0, CbEnv),
+                                                            xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(Args, CbEnv, Rem), ExtMap);
+                                                            false -> xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(Args, CbEnv, Rem), ExtMap)
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Push the body expressions (never the keys) of every `case` clause onto the checker worklist.
+xa_ffi_push_case_bodies(Cls, CbEnv, Stk) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Cls),
+            xa_ffi_push_case_bodies(
+                al_cdr(Cls),
+                CbEnv,
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_ffi_push_env_exprs(al_cdr(Cl), CbEnv, Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% Return true when `xs` is a proper (possibly empty) list.
+xa_ffi_list_len_ok_p(Xs) ->
+    (xa_ffi_list_len(Xs) >= 0).
+
+%% Collect the top-level function bodies of `mod` into checker worklist items paired with an empty callback env.
+xa_ffi_cmod_env_items_loop(Names, Funs, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Hit = xa_sb_get(al_car(Names), Funs),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_ffi_cmod_env_items_loop(al_cdr(Names), Funs, Acc);
+                false ->
+                    Frec = al_cdr(Hit),
+                    Body = al_nth(3, Frec),
+                    Env0 = xa_ffi_cb_env_unbind_params(al_nth(2, Frec), xa_ffi_cb_body_env(Body)),
+                    xa_ffi_cmod_env_items_loop(al_cdr(Names), Funs, xa_ffi_push_env_exprs(Body, Env0, Acc))
+            end
+    end.
+
+%% Conservatively forget aliases of any names assigned within the same function or top-level body.
+xa_ffi_cb_body_env(Body) ->
+    al_put(#{}, 'ffi-mutated', xa_typ_scan_mset_loop(Body, nil)).
+
+%% Check all functions and top-level expressions of a module with callbacks or extern-c declarations.
+xa_ffi_check_callback_call_sites(Mod, Exts, Cbs) ->
+    ExtMap = xa_ffi_extern_params_map_loop(Exts, #{}),
+    case ((Cbs =:= nil orelse Cbs =:= []) andalso (al_len(ExtMap) =:= 0)) of
+        true -> true;
+        false ->
+            Tops = xa_cmod_xcmtops(Mod),
+            Fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(Mod), xa_cmod_xcmfuns(Mod), nil),
+            xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(Tops, xa_ffi_cb_body_env(Tops), Fitems), ExtMap)
+    end.
+
+%% Return the last element of non-empty proper list `xs` (the RHS of a plain or typed `let` binding).
+xa_ffi_last_elem(Xs) ->
+    case al_null(al_pairp(al_cdr(Xs))) of
+        true -> al_car(Xs);
+        false -> xa_ffi_last_elem(al_cdr(Xs))
+    end.
+
+%% Reject callbacks outside object mode and check targets and call sites before dead code can be removed.
+xa_ffi_check_callbacks_early(Mod) ->
+    Cbs = al_car(xa_ffi_collect_callbacks_full(Mod)),
+    Ffi = xa_cmod_ffi(Mod),
+    Exts = case (is_list(Ffi) andalso Ffi =/= []) of
+        true -> al_car(Ffi);
+        false -> nil
+    end,
+    case (Cbs =:= nil orelse Cbs =:= []) of
+        true -> case (Exts =:= nil orelse Exts =:= []) of
+            true -> true;
+            false -> xa_ffi_check_callback_call_sites(Mod, Exts, nil)
+        end;
+        false -> case (not al_truthy(xa_cmod_out_obj_p(Mod))) of
+            true -> error("FFI error: ffi-callback requires --out-obj <path.o>");
+            false -> Td = xa_cmod_target_desc(Mod),
+            Isa = case (Td =:= nil orelse Td =:= []) of
+                true -> nil;
+                false -> xa_tgt_isa(Td)
+            end,
+            Tt = xa_cmod_typtbl(Mod),
+            Ftypes = case (Tt =:= nil orelse Tt =:= []) of
+                true -> nil;
+                false -> al_car(Tt)
+            end,
+            Stypes = case (Tt =:= nil orelse Tt =:= []) of
+                true -> nil;
+                false -> al_car(al_cdr(Tt))
+            end,
+            _V = xa_ffi_validate_callbacks_loop(Cbs, Mod, Isa, xa_cmod_xcmfuns(Mod), Ftypes, Stypes, nil),
+            xa_ffi_check_callback_call_sites(Mod, Exts, Cbs)
+        end
+    end.
+
+%% Run full §2.1, §3.3, and §6 static validation for FFI declarations, callbacks, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
+xa_ffi_validate_mod(Mod) ->
+    Td = xa_cmod_target_desc(Mod),
+    Isa = xa_tgt_isa(Td),
+    SymPfx = xa_tgt_sym_pfx(Td),
+    OutObjP = xa_cmod_out_obj_p(Mod),
+    LibP = xa_cmod_lib_mode_p(Mod),
+    LibPfx = xa_cmod_lib_prefix(Mod),
+    Ffi = xa_cmod_ffi(Mod),
+    Exts = case (is_list(Ffi) andalso Ffi =/= []) of
+        true -> al_car(Ffi);
+        false -> nil
+    end,
+    Exps = case (is_list(Ffi) andalso Ffi =/= []) of
+        true -> al_cdr(Ffi);
+        false -> nil
+    end,
+    Cbs = al_car(xa_ffi_collect_callbacks_full(Mod)),
+    case al_null(xa_ffi_lib_prefix_valid_p(LibPfx)) of
+        true -> error(("FFI error: invalid --lib-prefix identifier: " ++ al_str(LibPfx)));
+        false -> case (al_truthy(LibP) andalso (not al_null(xa_ffi_lib_prefix_reserved_why(LibPfx)))) of
+            true -> error(("FFI error: --lib-prefix " ++ (LibPfx ++ (" is reserved: " ++ xa_ffi_lib_prefix_reserved_why(LibPfx)))));
+            false -> case (al_truthy(LibP) andalso (not al_truthy(OutObjP))) of
+                true -> error("Target error: --lib requires --out-obj <path.o>");
+                false -> case (al_truthy(LibP) andalso (not al_null(xa_cmod_xcmglobord(Mod)))) of
+                    true -> error("FFI error: --lib mode forbids mutable defvar globals");
+                    false -> case ((not al_truthy(OutObjP)) andalso (not (Exts =:= nil orelse Exts =:= []))) of
+                        true -> error("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
+                        false -> case ((not al_truthy(OutObjP)) andalso (not (Exps =:= nil orelse Exps =:= []))) of
+                            true -> error("FFI error: export-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
+                            false -> case ((not al_truthy(OutObjP)) andalso (not (Cbs =:= nil orelse Cbs =:= []))) of
+                                true -> error("FFI error: ffi-callback requires --out-obj <path.o> (not supported in static --out-elf mode)");
+                                false -> EffDeny = xa_caps_eff_deny_mask(Mod),
+                                _Dok = case (EffDeny =:= 0) of
+                                    true -> true;
+                                    false -> xa_ffi_check_denied_caps_loop(xa_cmod_xcmfunord(Mod), xa_cmod_fncaps(Mod), EffDeny)
+                                end,
+                                HasFfi = case (not (Exts =:= nil orelse Exts =:= [])) of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case (not (Exps =:= nil orelse Exps =:= [])) of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                case (not (Cbs =:= nil orelse Cbs =:= [])) of
+                                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                    _ ->
+                                                        LibP
+                                                end
+                                        end
+                                end,
+                                case (HasFfi =:= nil orelse HasFfi =:= []) of
+                                    true -> Mod;
+                                    false ->
+                                        T0 = xa_ffi_seed_sym_map(["main", "_start"], SymPfx, reserved, #{}),
+                                        T1 = xa_ffi_seed_sym_map(xa_ffi_lifecycle_names(LibPfx), SymPfx, lifecycle, T0),
+                                        T2 = xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, xa_cmod_xcmfuns(Mod), T1),
+                                        Tt = xa_cmod_typtbl(Mod),
+                                        Ftypes = case (Tt =:= nil orelse Tt =:= []) of
+                                            true -> nil;
+                                            false -> al_car(Tt)
+                                        end,
+                                        Stypes = case (Tt =:= nil orelse Tt =:= []) of
+                                            true -> nil;
+                                            false -> al_car(al_cdr(Tt))
+                                        end,
+                                        PalImports = case (Exps =:= nil orelse Exps =:= []) of
+                                            true -> nil;
+                                            false -> xa_air_rt_pal_import_names()
+                                        end,
+                                        _T3 = xa_ffi_validate_exports_loop(
+                                            Exps,
+                                            Mod,
+                                            Isa,
+                                            SymPfx,
+                                            xa_cmod_xcmfuns(Mod),
+                                            Ftypes,
+                                            Stypes,
+                                            xa_cmod_utbl(Mod),
+                                            PalImports,
+                                            T2
+                                        ),
+                                        _T4 = xa_ffi_validate_callbacks_loop(
+                                            Cbs,
+                                            Mod,
+                                            Isa,
+                                            xa_cmod_xcmfuns(Mod),
+                                            Ftypes,
+                                            Stypes,
+                                            xa_cmod_utbl(Mod)
+                                        ),
+                                        _T5 = case ((Exts =:= nil orelse Exts =:= []) andalso (Cbs =:= nil orelse Cbs =:= [])) of
+                                            true -> true;
+                                            false -> xa_ffi_check_callback_call_sites(Mod, Exts, Cbs)
+                                        end,
+                                        Mod
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Tail-recursively collect and parse `(extern-c ...)` and `(export-c ...)` forms from a top-level form list.
+xa_ffi_collect_decls_loop(Forms, Exts, Exps) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(lists:reverse(Exts), lists:reverse(Exps));
+        false ->
+            F = al_car(Forms),
+            Rem = al_cdr(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "extern-c") of
+                        true -> xa_ffi_collect_decls_loop(Rem, al_cons(xa_ffi_parse_extern(F), Exts), Exps);
+                        false -> case (Hn =:= "export-c") of
+                            true -> xa_ffi_collect_decls_loop(Rem, Exts, al_cons(xa_ffi_parse_export(F), Exps));
+                            false -> xa_ffi_collect_decls_loop(Rem, Exts, Exps)
+                        end
+                    end;
+                false -> xa_ffi_collect_decls_loop(Rem, Exts, Exps)
+            end
+    end.
+
+%% Collect and parse all `(extern-c ...)` and `(export-c ...)` declarations from `forms`, returning `(externs . exports)`.
+xa_ffi_collect_decls(Forms) ->
+    xa_ffi_collect_decls_loop(Forms, nil, nil).
+
+%% Convert an ASCII string to uppercase for deterministic C header include guards.
+xa_ffi_upper_ascii_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            C = al_at(S, I),
+            Ch = case ((C >= 97) andalso (C =< 122)) of
+                true -> al_sub("ABCDEFGHIJKLMNOPQRSTUVWXYZ", al_wrap((C - 97)), al_wrap((C - 96)));
+                false -> al_sub(S, I, al_wrap((I + 1)))
+            end,
+            xa_ffi_upper_ascii_loop(S, al_wrap((I + 1)), N, (Acc ++ Ch))
+    end.
+
+%% Return the uppercase ASCII version of string `s`.
+xa_ffi_upper_ascii(S) ->
+    xa_ffi_upper_ascii_loop(S, 0, al_len(S), "").
+
+%% Map an FFI boundary type string to its C99 type spelling for `--emit-header`.
+xa_ffi_type_to_c99(Ty) ->
+    case (Ty =:= "i64") of
+        true -> "int64_t";
+        false -> case (Ty =:= "u64") of
+            true -> "uint64_t";
+            false -> case (Ty =:= "i32") of
+                true -> "int32_t";
+                false -> case (Ty =:= "u32") of
+                    true -> "uint32_t";
+                    false -> case (Ty =:= "f64") of
+                        true -> "double";
+                        false -> case (Ty =:= "f32") of
+                            true -> "float";
+                            false -> case (Ty =:= "bool") of
+                                true -> "bool";
+                                false -> case (Ty =:= "c-ptr") of
+                                    true -> "void *";
+                                    false -> case (Ty =:= "c-str") of
+                                        true -> "const char *";
+                                        false -> case (Ty =:= "void") of
+                                            true -> "void";
+                                            false -> error(("FFI error: unknown FFI type for C99 header: " ++ al_str(Ty)))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
+xa_ffi_c_keyword_p(S) ->
+    xa_ffi_str_in_p(
+        S,
+        [
+            "auto",
+            "break",
+            "case",
+            "char",
+            "const",
+            "continue",
+            "default",
+            "do",
+            "double",
+            "else",
+            "enum",
+            "extern",
+            "float",
+            "for",
+            "goto",
+            "if",
+            "inline",
+            "int",
+            "long",
+            "register",
+            "restrict",
+            "return",
+            "short",
+            "signed",
+            "sizeof",
+            "static",
+            "struct",
+            "switch",
+            "typedef",
+            "union",
+            "unsigned",
+            "void",
+            "volatile",
+            "while",
+            "bool",
+            "true",
+            "false",
+            "class",
+            "namespace",
+            "template",
+            "typename",
+            "new",
+            "delete",
+            "operator",
+            "private",
+            "protected",
+            "public",
+            "virtual",
+            "this",
+            "try",
+            "catch",
+            "throw",
+            "using",
+            "nullptr",
+            "alignas",
+            "alignof",
+            "and",
+            "and_eq",
+            "asm",
+            "bitand",
+            "bitor",
+            "char8_t",
+            "char16_t",
+            "char32_t",
+            "compl",
+            "concept",
+            "consteval",
+            "constexpr",
+            "constinit",
+            "const_cast",
+            "co_await",
+            "co_return",
+            "co_yield",
+            "decltype",
+            "dynamic_cast",
+            "explicit",
+            "export",
+            "friend",
+            "mutable",
+            "noexcept",
+            "not",
+            "not_eq",
+            "or",
+            "or_eq",
+            "reinterpret_cast",
+            "requires",
+            "static_assert",
+            "static_cast",
+            "thread_local",
+            "typeid",
+            "wchar_t",
+            "xor",
+            "xor_eq",
+            "NULL",
+            "offsetof",
+            "max_align_t",
+            "ptrdiff_t",
+            "size_t",
+            "nullptr_t",
+            "intptr_t",
+            "uintptr_t",
+            "intmax_t",
+            "uintmax_t",
+            "rsize_t"
+        ]
+    ).
+
+%% Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
+xa_ffi_c_stdint_name_p(S) ->
+    P = xa_ffi_internal_sym_prefix(S, ["uint_fast", "int_fast", "uint_least", "int_least", "uint", "int"]),
+    case al_truthy(P) of
+        true ->
+            xa_ffi_str_in_p(al_sub(S, al_len(P), al_len(S)), ["8_t", "16_t", "32_t", "64_t"]);
+        false -> nil
+    end.
+
+%% Reject implementation-reserved names and standard header macros that could change a declaration.
+xa_ffi_c_header_reserved_p(S) ->
+    case (al_at(S, 0) =:= 95) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_ffi_c_keyword_p(S) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_ffi_c_stdint_name_p(S) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_ffi_internal_sym_prefix(
+                                S,
+                                [
+                                    "ALIEN_FFI_",
+                                    "INT8_",
+                                    "INT16_",
+                                    "INT32_",
+                                    "INT64_",
+                                    "UINT8_",
+                                    "UINT16_",
+                                    "UINT32_",
+                                    "UINT64_",
+                                    "INT_LEAST",
+                                    "UINT_LEAST",
+                                    "INT_FAST",
+                                    "UINT_FAST",
+                                    "INTPTR_",
+                                    "UINTPTR_",
+                                    "INTMAX_",
+                                    "UINTMAX_",
+                                    "PTRDIFF_",
+                                    "SIG_ATOMIC_",
+                                    "SIZE_",
+                                    "RSIZE_",
+                                    "WCHAR_",
+                                    "WINT_"
+                                ]
+                            )
+                    end
+            end
+    end.
+
+%% Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
+xa_ffi_sanitize_param_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            C = al_at(S, I),
+            Ch = case al_truthy(xa_ffi_c_ident_cont_p(C)) of
+                true -> al_sub(S, I, al_wrap((I + 1)));
+                false -> "_"
+            end,
+            xa_ffi_sanitize_param_loop(S, al_wrap((I + 1)), N, (Acc ++ Ch))
+    end.
+
+%% Produce a valid, non-keyword C99/C++ parameter identifier from an Alien parameter name and index.
+xa_ffi_c_param_name(Raw, Idx) ->
+    S0 = case (is_list(Raw) andalso (al_len(Raw) > 0)) of
+        true -> xa_ffi_sanitize_param_loop(Raw, 0, al_len(Raw), "");
+        false -> ("arg" ++ al_str(Idx))
+    end,
+    S1 = case al_truthy(xa_ffi_c_ident_start_p(al_at(S0, 0))) of
+        true -> S0;
+        false -> ("p_" ++ S0)
+    end,
+    case al_truthy(xa_ffi_c_header_reserved_p(S1)) of
+        true -> ("p_" ++ S1);
+        false -> S1
+    end.
+
+%% Format a C99 declaration pair (`type` + `name`) without a redundant space after `*`.
+xa_ffi_c99_decl(Cty, Name) ->
+    N = al_len(Cty),
+    case ((N > 0) andalso (al_at(Cty, al_wrap((N - 1))) =:= 42)) of
+        true -> (Cty ++ Name);
+        false -> (Cty ++ (" " ++ Name))
+    end.
+
+%% Suffix a colliding C99 parameter candidate with _<k> until unique in seen.
+xa_ffi_c99_dedup_param_k(Cand, K, Seen) ->
+    Nm = (Cand ++ ("_" ++ al_str(K))),
+    case (not maps:is_key(Nm, Seen)) of
+        true -> Nm;
+        false -> xa_ffi_c99_dedup_param_k(Cand, al_wrap((K + 1)), Seen)
+    end.
+
+%% Resolve a sanitized C99 parameter name against seen names, appending _<idx> on collision.
+xa_ffi_c99_dedup_param(Base, Idx, Seen) ->
+    case (not maps:is_key(Base, Seen)) of
+        true -> Base;
+        false ->
+            Cand = (Base ++ ("_" ++ al_str(Idx))),
+            case (not maps:is_key(Cand, Seen)) of
+                true -> Cand;
+                false -> xa_ffi_c99_dedup_param_k(Cand, 1, Seen)
+            end
+    end.
+
+%% Map an FFI boundary type (atomic or `c-fn` looked up in `cb-map`) to its C99 type spelling.
+xa_ffi_type_to_c99_with_cb(Ty, CbMap) ->
+    case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
+        true ->
+            Key = xa_ffi_sig_type_key(xa_ffi_c_fn_params(Ty), xa_ffi_c_fn_ret(Ty)),
+            case ((not (CbMap =:= nil orelse CbMap =:= [])) andalso maps:is_key(Key, CbMap)) of
+                true -> maps:get(Key, CbMap, nil);
+                false -> "void *"
+            end;
+        false -> xa_ffi_type_to_c99(Ty)
+    end.
+
+%% Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`.
+xa_ffi_c99_params_loop_cb(Ps, Idx, Seen, CbMap, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true ->
+            case (Idx =:= 0) of
+                true -> "void";
+                false -> Acc
+            end;
+        false ->
+            P = al_car(Ps),
+            Pnm0 = xa_ffi_c_param_name(al_car(P), Idx),
+            Pnm = xa_ffi_c99_dedup_param(Pnm0, Idx, Seen),
+            Nseen = al_put(Seen, Pnm, true),
+            Cty = xa_ffi_type_to_c99_with_cb(al_cdr(P), CbMap),
+            Decl = xa_ffi_c99_decl(Cty, Pnm),
+            Nacc = case (Idx =:= 0) of
+                true -> Decl;
+                false -> (Acc ++ (", " ++ Decl))
+            end,
+            xa_ffi_c99_params_loop_cb(al_cdr(Ps), al_wrap((Idx + 1)), Nseen, CbMap, Nacc)
+    end.
+
+%% Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
+xa_ffi_c99_params_loop(Ps, Idx, Seen, Acc) ->
+    xa_ffi_c99_params_loop_cb(Ps, Idx, Seen, nil, Acc).
+
+%% Generate a numbered callback typedef identifier, leaving user-exported names available unchanged.
+xa_ffi_next_cb_typedef(Pfx, Idx, Exports) ->
+    Nm = (Pfx ++ ("cb_" ++ (al_str(Idx) ++ "_t"))),
+    case maps:is_key(Nm, Exports) of
+        true -> xa_ffi_next_cb_typedef(Pfx, al_wrap((Idx + 1)), Exports);
+        false -> al_cons(Nm, al_wrap((Idx + 1)))
+    end.
+
+%% Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
+xa_ffi_collect_cb_typedefs_params(Ps, Pfx, CbMap, Idx, LinesRev, Exports) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> [CbMap, Idx, LinesRev];
+        false ->
+            Ty = al_cdr(al_car(Ps)),
+            case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
+                true ->
+                    Cps = xa_ffi_c_fn_params(Ty),
+                    Crty = xa_ffi_c_fn_ret(Ty),
+                    Key = xa_ffi_sig_type_key(Cps, Crty),
+                    case maps:is_key(Key, CbMap) of
+                        true -> xa_ffi_collect_cb_typedefs_params(al_cdr(Ps), Pfx, CbMap, Idx, LinesRev, Exports);
+                        false ->
+                            Td = xa_ffi_next_cb_typedef(Pfx, Idx, Exports),
+                            TdName = al_car(Td),
+                            RetC = xa_ffi_type_to_c99(Crty),
+                            PsC = xa_ffi_c99_params_loop(Cps, 0, #{}, ""),
+                            Sep = case ((al_len(RetC) > 0) andalso (al_at(RetC, al_wrap((al_len(RetC) - 1))) =:= 42)) of
+                                true -> "";
+                                false -> " "
+                            end,
+                            Line = ("typedef " ++ (RetC ++ (Sep ++ ("(*" ++ (TdName ++ (")(" ++ (PsC ++ ");\n"))))))),
+                            xa_ffi_collect_cb_typedefs_params(
+                                al_cdr(Ps),
+                                Pfx,
+                                al_put(CbMap, Key, TdName),
+                                al_cdr(Td),
+                                al_cons(Line, LinesRev),
+                                Exports
+                            )
+                    end;
+                false -> xa_ffi_collect_cb_typedefs_params(al_cdr(Ps), Pfx, CbMap, Idx, LinesRev, Exports)
+            end
+    end.
+
+%% Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
+xa_ffi_collect_cb_typedefs_decls(Decls, Pfx, CbMap, Idx, LinesRev, Exports) ->
+    case (Decls =:= nil orelse Decls =:= []) of
+        true -> [CbMap, Idx, LinesRev];
+        false ->
+            D = al_car(Decls),
+            Ps = al_nth(3, D),
+            Res = xa_ffi_collect_cb_typedefs_params(Ps, Pfx, CbMap, Idx, LinesRev, Exports),
+            xa_ffi_collect_cb_typedefs_decls(
+                al_cdr(Decls),
+                Pfx,
+                al_nth(0, Res),
+                al_nth(1, Res),
+                al_nth(2, Res),
+                Exports
+            )
+    end.
+
+%% Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+%% annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+xa_ffi_emit_exports_loop_cb_pfx(Exps, CbMap, Pfx, Acc) ->
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Exps),
+            Csym = xa_ffi_exp_c_sym(D),
+            Ps = xa_ffi_exp_params(D),
+            Rty = xa_ffi_exp_ret(D),
+            OnErr = xa_ffi_exp_on_error(D),
+            RetC = xa_ffi_type_to_c99(Rty),
+            PsC = xa_ffi_c99_params_loop_cb(Ps, 0, #{}, CbMap, ""),
+            Note = case (OnErr =:= 0) of
+                true -> "";
+                false -> (" /* returns " ++ (al_str(OnErr) ++ (" on runtime/lifecycle error; inspect " ++ (Pfx ++ "alien_last_error() */"))))
+            end,
+            Line = (xa_ffi_c99_decl(RetC, Csym) ++ ("(" ++ (PsC ++ (");" ++ (Note ++ "\n"))))),
+            xa_ffi_emit_exports_loop_cb_pfx(al_cdr(Exps), CbMap, Pfx, (Acc ++ Line))
+    end.
+
+%% Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+xa_ffi_emit_exports_loop_cb(Exps, CbMap, Acc) ->
+    xa_ffi_emit_exports_loop_cb_pfx(Exps, CbMap, "", Acc).
+
+%% Format all `(export-c ...)` entries into C99 function prototype lines.
+xa_ffi_emit_exports_loop(Exps, Acc) ->
+    xa_ffi_emit_exports_loop_cb(Exps, nil, Acc).
+
+%% Concatenate a list of strings in order into a single string.
+xa_ffi_join_strs(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_ffi_join_strs(al_cdr(Xs), (Acc ++ al_car(Xs)))
+    end.
+
+%% Record public C export names and reject names that cannot be spelled unchanged in a portable header.
+xa_ffi_header_export_names(Exports, Seen) ->
+    case (Exports =:= nil orelse Exports =:= []) of
+        true -> Seen;
+        false ->
+            Nm = xa_ffi_exp_c_sym(al_car(Exports)),
+            case al_truthy(xa_ffi_c_header_reserved_p(Nm)) of
+                true -> error(("FFI error: cannot emit header for reserved C/C++ export name: " ++ Nm));
+                false -> xa_ffi_header_export_names(al_cdr(Exports), al_put(Seen, Nm, true))
+            end
+    end.
+
+%% Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
+    Pfx = case (LibPfx =:= nil orelse LibPfx =:= []) of
+        true -> "";
+        false -> LibPfx
+    end,
+    case al_null(xa_ffi_lib_prefix_valid_p(Pfx)) of
+        true -> error(("FFI error: invalid --lib-prefix identifier: " ++ al_str(Pfx)));
+        false ->
+            Guard = case (al_len(Pfx) > 0) of
+                true -> ("ALIEN_FFI_" ++ (xa_ffi_upper_ascii(Pfx) ++ "_EXPORTS_H"));
+                false -> "ALIEN_FFI_EXPORTS_H"
+            end,
+            ExportNames = xa_ffi_header_export_names(Exports, #{}),
+            CbR1 = xa_ffi_collect_cb_typedefs_decls(Externs, Pfx, #{}, 0, nil, ExportNames),
+            CbR2 = xa_ffi_collect_cb_typedefs_decls(
+                Exports,
+                Pfx,
+                al_nth(0, CbR1),
+                al_nth(1, CbR1),
+                al_nth(2, CbR1),
+                ExportNames
+            ),
+            CbMap = al_nth(0, CbR2),
+            CbLines = lists:reverse(al_nth(2, CbR2)),
+            CbSec = case (CbLines =:= nil orelse CbLines =:= []) of
+                true -> "";
+                false -> ("/* Callback function-pointer typedefs */\n" ++ (xa_ffi_join_strs(CbLines, "") ++ "\n"))
+            end,
+            Hdr = xa_ffi_join_strs(
+                [
+                    "/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n",
+                    " *\n",
+                    " * Safety and ABI Contract (v1):\n",
+                    " * - c-str is param-only in v1 (disallowed as return values).\n",
+                    " * - ",
+                    Pfx,
+                    "alien_last_error() returns a thread-local NUL-terminated UTF-8\n",
+                    " *   error string (or NULL) valid until the next Alien call or thread\n",
+                    " *   detach on the same thread.\n",
+                    " * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n",
+                    " *   cancellation across active Alien frames is Undefined Behavior.\n",
+                    " * - The host must quiesce all concurrent calls into this library and\n",
+                    " *   detach or join all worker threads before calling\n",
+                    " *   ",
+                    Pfx,
+                    "alien_lib_shutdown() or dlclose().\n",
+                    " */\n#ifndef ",
+                    Guard,
+                    "\n#define ",
+                    Guard,
+                    "\n\n"
+                ],
+                ""
+            ),
+            Incs = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n" ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"),
+            Life = xa_ffi_join_strs(
+                [
+                    "/* Alien library lifecycle and error-reporting exports */\n",
+                    "uint32_t ",
+                    Pfx,
+                    "alien_abi_version(void);\n",
+                    "int32_t ",
+                    Pfx,
+                    "alien_lib_init(void);\n",
+                    "int32_t ",
+                    Pfx,
+                    "alien_lib_thread_detach(void);\n",
+                    "int32_t ",
+                    Pfx,
+                    "alien_lib_shutdown(void);\n",
+                    "const char *",
+                    Pfx,
+                    "alien_last_error(void);\n\n"
+                ],
+                ""
+            ),
+            Body = case (Exports =:= nil orelse Exports =:= []) of
+                true -> "";
+                false -> ("/* User-exported Alien functions (export-c) */\n" ++ (xa_ffi_emit_exports_loop_cb_pfx(Exports, CbMap, Pfx, "") ++ "\n"))
+            end,
+            Ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " ++ (Guard ++ " */\n")),
+            xa_ffi_join_strs([Hdr, Incs, CbSec, Life, Body, Ftr], "")
+    end.
+
+%% Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+xa_ffi_emit_header(Exports, LibPfx) ->
+    xa_ffi_emit_header_ext(Exports, nil, LibPfx).
+
+%% Report whether an FFI type AST represents a structured `(c-fn ...)` callback type.
+xa_ffi_c_fn_ty_p(Fty) ->
+    ((is_list(Fty) andalso Fty =/= []) andalso (al_car(Fty) =:= 'c-fn')).
+
+%% Extract the FFI type from a parameter entry of the form `(name . ty)`, `(name ty)`, or bare `ty`.
+xa_ffi_param_ty_of(P) ->
+    case al_truthy(xa_ffi_c_fn_ty_p(P)) of
+        true -> P;
+        false -> case is_list(P) of
+            true -> P;
+            false -> case (is_list(P) andalso P =/= []) of
+                true -> D = al_cdr(P),
+                Ty = case ((is_list(D) andalso D =/= []) andalso al_null(al_cdr(D)) andalso al_null(xa_ffi_c_fn_ty_p(D))) of
+                    true -> al_car(D);
+                    false -> D
+                end,
+                case is_atom(Ty) of
+                    true -> al_str(Ty);
+                    false -> Ty
+                end;
+                false -> al_str(P)
+            end
+        end
+    end.
+
+%% Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
+xa_ffi_type_size(Ty) ->
+    case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
+        true -> 8;
+        false -> case (Ty =:= "bool") of
+            true -> 1;
+            false -> case ((Ty =:= "i32") orelse (Ty =:= "u32") orelse (Ty =:= "f32")) of
+                true -> 4;
+                false -> 8
+            end
+        end
+    end.
+
+%% Round non-negative byte offset `off` up to the next multiple of power-of-two `align`.
+xa_ffi_align_up(Off, Align) ->
+    case (Align =< 1) of
+        true -> Off;
+        false ->
+            Rem = (Off band al_wrap((Align - 1))),
+            case (Rem =:= 0) of
+                true -> Off;
+                false -> al_wrap((Off + al_wrap((Align - Rem))))
+            end
+    end.
+
+%% Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
+xa_ffi_classify_win64_loop(Ps, Idx, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ty = xa_ffi_param_ty_of(al_car(Ps)),
+            Sz = xa_ffi_type_size(Ty),
+            Cls = case (Idx < 4) of
+                true ->
+                    case al_truthy(xa_ffi_type_is_fpr_p(Ty)) of
+                        true -> "fpr";
+                        false -> "gpr"
+                    end;
+                false -> "stack"
+            end,
+            Slot = case (Idx < 4) of
+                true -> Idx;
+                false -> al_wrap((32 + al_wrap((al_wrap((Idx - 4)) * 8))))
+            end,
+            xa_ffi_classify_win64_loop(al_cdr(Ps), al_wrap((Idx + 1)), al_cons([Idx, Cls, Slot, Sz], Acc))
+    end.
+
+%% Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
+xa_ffi_classify_indep8_loop(Ps, Idx, Gpr, Fpr, StkOff, MaxGpr, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ty = xa_ffi_param_ty_of(al_car(Ps)),
+            Sz = xa_ffi_type_size(Ty),
+            IsFpr = xa_ffi_type_is_fpr_p(Ty),
+            case (al_truthy(IsFpr) andalso (Fpr < 8)) of
+                true -> xa_ffi_classify_indep8_loop(
+                    al_cdr(Ps),
+                    al_wrap((Idx + 1)),
+                    Gpr,
+                    al_wrap((Fpr + 1)),
+                    StkOff,
+                    MaxGpr,
+                    al_cons([Idx, "fpr", Fpr, Sz], Acc)
+                );
+                false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < MaxGpr)) of
+                    true -> xa_ffi_classify_indep8_loop(
+                        al_cdr(Ps),
+                        al_wrap((Idx + 1)),
+                        al_wrap((Gpr + 1)),
+                        Fpr,
+                        StkOff,
+                        MaxGpr,
+                        al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                    );
+                    false -> xa_ffi_classify_indep8_loop(
+                        al_cdr(Ps),
+                        al_wrap((Idx + 1)),
+                        Gpr,
+                        Fpr,
+                        al_wrap((StkOff + 8)),
+                        MaxGpr,
+                        al_cons([Idx, "stack", StkOff, Sz], Acc)
+                    )
+                end
+            end
+    end.
+
+%% Classify Apple arm64 (AAPCS64-Darwin) arguments: packed naturally-aligned fixed stack args, 8-byte variadic stack slots.
+xa_ffi_classify_apple_a64_loop(Ps, Idx, Gpr, Fpr, StkOff, Nfixed, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ty = xa_ffi_param_ty_of(al_car(Ps)),
+            Sz = xa_ffi_type_size(Ty),
+            IsFpr = xa_ffi_type_is_fpr_p(Ty),
+            IsVar = ((Nfixed > 0) andalso (Idx >= Nfixed)),
+            case al_truthy(IsVar) of
+                true -> Off = xa_ffi_align_up(StkOff, 8),
+                xa_ffi_classify_apple_a64_loop(
+                    al_cdr(Ps),
+                    al_wrap((Idx + 1)),
+                    Gpr,
+                    Fpr,
+                    al_wrap((Off + 8)),
+                    Nfixed,
+                    al_cons([Idx, "stack", Off, 8], Acc)
+                );
+                false -> case (al_truthy(IsFpr) andalso (Fpr < 8)) of
+                    true -> xa_ffi_classify_apple_a64_loop(
+                        al_cdr(Ps),
+                        al_wrap((Idx + 1)),
+                        Gpr,
+                        al_wrap((Fpr + 1)),
+                        StkOff,
+                        Nfixed,
+                        al_cons([Idx, "fpr", Fpr, Sz], Acc)
+                    );
+                    false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < 8)) of
+                        true -> xa_ffi_classify_apple_a64_loop(
+                            al_cdr(Ps),
+                            al_wrap((Idx + 1)),
+                            al_wrap((Gpr + 1)),
+                            Fpr,
+                            StkOff,
+                            Nfixed,
+                            al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                        );
+                        false -> Off_1 = xa_ffi_align_up(StkOff, Sz),
+                        xa_ffi_classify_apple_a64_loop(
+                            al_cdr(Ps),
+                            al_wrap((Idx + 1)),
+                            Gpr,
+                            Fpr,
+                            al_wrap((Off_1 + Sz)),
+                            Nfixed,
+                            al_cons([Idx, "stack", Off_1, Sz], Acc)
+                        )
+                    end
+                end
+            end
+    end.
+
+%% Classify FFI parameter list into `(list param-index class slot size)` entries for target descriptor `td` and `nfixed`.
+xa_ffi_classify_args(Params, Td, Nfixed) ->
+    Nf = case (is_number(Nfixed) andalso (Nfixed > 0)) of
+        true -> Nfixed;
+        false -> 0
+    end,
+    case al_truthy(xa_tgt_win64_abi_p(Td)) of
+        true -> xa_ffi_classify_win64_loop(Params, 0, nil);
+        false -> case al_truthy(xa_tgt_x64_p(Td)) of
+            true -> xa_ffi_classify_indep8_loop(Params, 0, 0, 0, 0, 6, nil);
+            false -> case (al_truthy(xa_tgt_a64_p(Td)) andalso al_truthy(xa_tgt_apple_p(Td))) of
+                true -> xa_ffi_classify_apple_a64_loop(Params, 0, 0, 0, 0, Nf, nil);
+                false -> xa_ffi_classify_indep8_loop(Params, 0, 0, 0, 0, 8, nil)
+            end
+        end
+    end.
+
+%% Clang's modulemap lexer retains escapes in header names; reject ambiguous path bytes rather than changing the lookup path.
+xa_ffi_modulemap_path_safe_p(Path, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(Path, I),
+            case (C >= 32) of
+                true ->
+                    case (not (C =:= 127)) of
+                        true ->
+                            case (not (C =:= 34)) of
+                                true ->
+                                    case (not (C =:= 92)) of
+                                        true ->
+                                            xa_ffi_modulemap_path_safe_p(Path, al_wrap((I + 1)), N);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
+xa_ffi_emit_modulemap(ModName, HdrFile) ->
+    case ((not al_truthy(xa_ffi_c_ident_p(ModName))) orelse
+        al_truthy(xa_ffi_str_in_p(
+            ModName,
+            [
+                "module",
+                "explicit",
+                "framework",
+                "extern",
+                "export",
+                "export_as",
+                "use",
+                "requires",
+                "header",
+                "umbrella",
+                "textual",
+                "private",
+                "exclude",
+                "link",
+                "config_macros",
+                "conflict"
+            ]
+        ))) of
+        true -> error(("FFI error: invalid modulemap module name: " ++ al_str(ModName)));
+        false -> case (al_null(is_list(HdrFile)) orelse (al_len(HdrFile) =:= 0)) of
+            true -> error("FFI error: modulemap header path must be a non-empty string");
+            false -> case (not al_truthy(xa_ffi_modulemap_path_safe_p(HdrFile, 0, al_len(HdrFile)))) of
+                true -> error("FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes");
+                false -> ("module " ++ (ModName ++ (" {\n  header \"" ++ (HdrFile ++ "\"\n  export *\n}\n"))))
+            end
+        end
+    end.
+
+%% Collect static `ffi-callback` descriptors `(list cb-label alien-fn-name ((name ty) ...) ret-ty)` recorded in `cmod`.
+xa_ffi_collect_callbacks(Cmod) ->
+    xa_ffi_cb_descs_frozen(al_car(xa_ffi_collect_callbacks_full(Cmod)), nil).
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

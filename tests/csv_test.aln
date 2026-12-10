@@ -1,0 +1,312 @@
+;;; Zero-capability CSV grammar, limits, serialization and table regressions.
+(import csv :as csv)
+(import result :as res)
+
+;; Check both Result success and exact value equality.
+(def- (ok-is a) ((got (res/Result a str)) (want a)) -> bool
+  (match got ((res/Ok value) (equal value want)) ((res/Err _) nil)))
+
+;; Check the public error namespace and a useful diagnostic fragment.
+(def- (err-has a) ((got (res/Result a str)) (needle str)) -> bool
+  (match got
+    ((res/Err msg) (and (string-eq-at msg 0 "csv: ") (fx>= (string-find msg needle 0) 0)))
+    ((res/Ok _) nil)))
+
+;; Build repeated fixtures in logarithmic construction depth.
+(def repeat-csv-fixture ((s str) (n i64)) -> str
+  (cond
+    ((fx= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((half (repeat-csv-fixture s (fxshr n 1))))
+         (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+
+;; Verify record terminators, exact content, escaped quotes and empty field boundaries.
+(def- grammar-tests () -> bool
+  (and
+    (ok-is (csv/csv-parse "") (vec))
+    (err-has (csv/csv-parse 42) "input must be a string")
+    (ok-is (csv/csv-parse "\n") (vec (vec "")))
+    (ok-is (csv/csv-parse "a,b\r\n\r\nc,d\re,f\n\n")
+      (vec (vec "a" "b") (vec "") (vec "c" "d") (vec "e" "f") (vec "")))
+    (ok-is (csv/csv-parse ",x,\n,,\n,") (vec (vec "" "x" "") (vec "" "" "") (vec "" "")))
+    (ok-is (csv/csv-parse "a,\"b,b\",\"c\"\"d\",\"\"\r\n\"x\r\ny\nz\rw\",\"\"\"\",  p  ")
+      (vec (vec "a" "b,b" "c\"d" "") (vec "x\r\ny\nz\rw" "\"" "  p  ")))
+    (ok-is (csv/csv-parse "\"last\"") (vec (vec "last")))
+    (ok-is (csv/csv-parse "\"a\"\"b\"\"\",z") (vec (vec "a\"b\"" "z")))
+    (err-has (csv/csv-parse "\"") "unclosed")
+    (err-has (csv/csv-parse "\"a\"\"") "unclosed")
+    (err-has (csv/csv-parse "a\"") "stray quote")
+    (err-has (csv/csv-parse "a, \"x\"") "stray quote")
+    (err-has (csv/csv-parse "\"a\" ") "after closing quote")
+    (err-has (csv/csv-parse "a\r\n\"b\"x,c") "after closing quote")))
+
+;; Check configurable dialect, optional initial BOM removal and no rewriting of all other bytes.
+(def- dialect-tests ((o csv/CsvOpts)) -> bool
+  (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (custom (csv/csvopts-with-quote-byte (csv/csvopts-with-delimiter o "|") "'"))
+         (raw (cat "x" (bytes-byte 0) (bytes-byte 255))))
+    (and
+      (ok-is (csv/csv-parse bom) (vec))
+      (ok-is (csv/csv-parse (cat bom "a," bom "b")) (vec (vec "a" (cat bom "b"))))
+      (ok-is (csv/csv-parse-opts (cat bom "a,b") (csv/csvopts-with-strip-bom o nil)) (vec (vec (cat bom "a") "b")))
+      (ok-is (csv/csv-parse (cat "\"" bom "x\"")) (vec (vec (cat bom "x"))))
+      (ok-is (csv/tsv-parse "a\t\"b\tc\"\t\"d\n\"\r\n") (vec (vec "a" "b\tc" "d\n")))
+      (ok-is (csv/csv-parse-opts "a;b;c" (csv/csvopts-with-delimiter o ";")) (vec (vec "a" "b" "c")))
+      (ok-is (csv/csv-parse-opts "x|'a|b''c'|\"z\"" custom) (vec (vec "x" "a|b'c" "\"z\"")))
+      (ok-is (csv/csv-parse (cat raw "," raw)) (vec (vec raw raw)))
+      (err-has (csv/csv-parse-opts "" (csv/csvopts-with-delimiter o "")) "delimiter or quote")
+      (err-has (csv/csv-parse-opts "x" (csv/csvopts-with-delimiter o "ü")) "delimiter or quote")
+      (err-has (csv/csv-parse-opts "x" (csv/csvopts-with-delimiter o "\n")) "delimiter or quote")
+      (err-has (csv/csv-parse-opts "x" (csv/csvopts-with-quote-byte o "\r")) "delimiter or quote")
+      (err-has (csv/csv-parse-opts "x" (csv/csvopts-with-quote-byte o ",")) "delimiter or quote"))))
+
+;; Test exact inclusive limits, decoded quote lengths, hard clamping and rectangular enforcement.
+(def- parse-limits ((o csv/CsvOpts)) -> bool
+  (let* ((rows (vec (vec "x" "y") (vec "" "")))
+         (src "x,y\n,")
+         (f3 (csv/csvopts-with-max-field-bytes o 3))
+         (f0 (csv/csvopts-with-max-field-bytes o -9223372036854775808123456789))
+         (strict (csv/csvopts-with-strict-cols o t)))
+    (and
+      (ok-is (csv/csv-parse-opts src (csv/csvopts-with-max-bytes o 5)) rows)
+      (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-bytes o 4)) "max-bytes")
+      (ok-is (csv/csv-parse-opts src (csv/csvopts-with-max-rows o 2)) rows)
+      (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-rows o 1)) "max-rows")
+      (ok-is (csv/csv-parse-opts src (csv/csvopts-with-max-cols o 2)) rows)
+      (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-cols o 1)) "max-cols")
+      (ok-is (csv/csv-parse-opts src (csv/csvopts-with-max-cells o 4)) rows)
+      (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-cells o 3)) "max-cells")
+      (ok-is (csv/csv-parse-opts "abc,\"a\"\"b\"" f3) (vec (vec "abc" "a\"b")))
+      (err-has (csv/csv-parse-opts "abcd" f3) "max-field-bytes")
+      (err-has (csv/csv-parse-opts "\"a\"\"bc\"" f3) "max-field-bytes")
+      (ok-is (csv/csv-parse-opts ",\"\",\n" f0) (vec (vec "" "" "")))
+      (err-has (csv/csv-parse-opts "x" f0) "max-field-bytes")
+      (ok-is (csv/csv-parse-opts "" (csv/csvopts-with-max-rows o -7)) (vec))
+      (err-has (csv/csv-parse-opts "\n" (csv/csvopts-with-max-rows o -7)) "max-rows")
+      (err-has (csv/csv-parse-opts (repeat-csv-fixture "," 4096)
+                 (csv/csvopts-with-max-cols o 9223372036854775807123456789)) "max-cols")
+      (ok-is (csv/csv-parse-opts src strict) rows)
+      (ok-is (csv/csv-parse "a,b\nc") (vec (vec "a" "b") (vec "c")))
+      (err-has (csv/csv-parse-opts "a,b\nc" strict) "nonrectangular")
+      (err-has (csv/csv-parse-records "a,b\nc") "nonrectangular")
+      (err-has (csv/csv-parse-records "a,a\nx,y") "duplicate")
+      (err-has (csv/csv-parse-records ",\n") "duplicate")
+      (err-has (csv/csv-parse-records "") "missing header"))))
+
+;; Check minimal quoting, formula prefix ordering, byte counts, and empty-row representation.
+(def- format-tests ((o csv/CsvOpts)) -> bool
+  (let* ((sample (vec (vec "a" "x,y" "a\"b" "c\rd\ne" "") (vec "") (vec "ends")))
+         (lf (csv/csvopts-with-crlf o nil))
+         (guarded (csv/csvopts-with-escape-formulas lf t))
+         (danger (vec (vec "=a" "+b" "-c" "@d" "\te" "\rf" " '=g" "'=h" "")))
+         (one (vec (vec "a\"b")))
+         (apos-q (csv/csvopts-with-quote-byte guarded "'"))
+         (apos-d (csv/csvopts-with-delimiter guarded "'")))
+    (and
+      (ok-is (csv/csv-format (vec)) "")
+      (err-has (csv/csv-format (vec (vec))) "at least one field")
+      (ok-is (csv/csv-format sample) "a,\"x,y\",\"a\"\"b\",\"c\rd\ne\",\r\n\r\nends\r\n")
+      (ok-is (csv/csv-format-opts (vec (vec "a" "")) (csv/csvopts-with-quote-all lf t)) "\"a\",\"\"\n")
+      (ok-is (csv/csv-format-opts danger guarded) "'=a,'+b,'-c,'@d,'\te,\"'\rf\", '=g,'=h,\n")
+      (ok-is (csv/csv-format-opts danger lf) "=a,+b,-c,@d,\te,\"\rf\", '=g,'=h,\n")
+      (ok-is (csv/csv-format-opts (vec (vec "=x" "y")) apos-q) "'''=x',y\n")
+      (ok-is (csv/csv-format-opts (vec (vec "=x" "y")) apos-d) "\"'=x\"'y\n")
+      (ok-is (csv/csv-escape-formula "\r=x") "'\r=x")
+      (ok-is (csv/csv-escape-formula "'=x") "'=x")
+      (ok-is (csv/csv-escape-formula "") "")
+      (ok-is (csv/csv-format-opts one (csv/csvopts-with-max-bytes lf 7)) "\"a\"\"b\"\n")
+      (err-has (csv/csv-format-opts one (csv/csvopts-with-max-bytes lf 6)) "max-bytes")
+      (err-has (csv/csv-format-opts (vec (vec "=x")) (csv/csvopts-with-max-field-bytes guarded 2)) "max-field-bytes")
+      (ok-is (csv/csv-format-opts (vec (vec "=x")) (csv/csvopts-with-max-field-bytes guarded 3)) "'=x\n")
+      (err-has (csv/csv-format-opts sample (csv/csvopts-with-max-rows o 2)) "max-rows")
+      (err-has (csv/csv-format-opts sample (csv/csvopts-with-max-cols o 4)) "max-cols")
+      (err-has (csv/csv-format-opts sample (csv/csvopts-with-max-cells o 6)) "max-cells")
+      (err-has (csv/csv-format-opts sample (csv/csvopts-with-strict-cols o t)) "nonrectangular")
+      (err-has (csv/csv-format-opts sample (csv/csvopts-with-delimiter o "\r")) "delimiter or quote")
+      (match (csv/csv-format sample)
+        ((res/Ok encoded) (ok-is (csv/csv-parse encoded) sample))
+        ((res/Err _) nil)))))
+
+;; Assert each table helper against independent expected rows, keys, or output.
+(def- table-tests () -> bool
+  (match (csv/csv-parse-records "group,count,ratio,active,empty,text\nx,10,2,true,,s\ny,-3,.5,false,,t\nx,,1e1,,,u\n,2,3.,true,,v")
+    ((res/Err _) nil)
+    ((res/Ok table)
+     (and
+       (equal (csv/csvtable-columns table) (vec "group" "count" "ratio" "active" "empty" "text"))
+       (fx= (get-or (csv/csvtable-index table) "ratio" -1) 2)
+       (ok-is (csv/csv-col table "count") (vec "10" "-3" "" "2"))
+       (err-has (csv/csv-col table "missing") "unknown column")
+       (err-has (csv/csv-select table (vec "missing")) "unknown column")
+       (err-has (csv/csv-select table (vec "count" "count")) "duplicate")
+       (err-has (csv/csv-select table (vec)) "at least one")
+       (equal (csv/csv-infer-schema table) (vec 'str 'int 'float 'bool 'empty 'str))
+       (match (csv/csv-select table (vec "text" "group"))
+         ((res/Err _) nil)
+         ((res/Ok view)
+          (and (ok-is (csv/csv-col view "text") (vec "s" "t" "u" "v"))
+               (ok-is (csv/csv-format-table view) "text,group\r\ns,x\r\nt,y\r\nu,x\r\nv,\r\n"))))
+       (let ((view (csv/csv-filter-rows table (lambda ((row (vec str))) -> bool (equal (at row 0) "x")))))
+         (ok-is (csv/csv-col view "count") (vec "10" "")))
+       (match (csv/csv-group-count table "group")
+         ((res/Err _) nil)
+         ((res/Ok counts) (and (fx= (len counts) 3) (fx= (get-or counts "x" 0) 2)
+                            (fx= (get-or counts "y" 0) 1) (fx= (get-or counts "" 0) 1))))
+       (match (csv/csv-stats-col table "count")
+         ((res/Err _) nil)
+         ((res/Ok stats) (and (fx= (csv/csvstats-count stats) 3) (fx= (csv/csvstats-empty stats) 1)
+                           (match (csv/csvstats-min stats) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -3)) (_ nil))
+                           (match (csv/csvstats-max stats) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) 10)) (_ nil)))))
+       (match (csv/csv-sum-col table "ratio") ((res/Ok (csv/CsvFloat x)) (f64= x 15.5)) (_ nil))
+       (match (csv/csv-sum-col table "count") ((res/Ok (csv/CsvInteger x)) (= (csv/csvint-value x) 9)) (_ nil))
+       (match (csv/csv-stats-col table "empty")
+         ((res/Err _) nil)
+         ((res/Ok stats) (and (fx= (csv/csvstats-empty stats) 4) (res/none-p (csv/csvstats-min stats)))))
+       (err-has (csv/csv-sum-col table "active") "invalid or overflowing numeric cell")))))
+
+;; Get the sum of a one-column fixture while preserving parse failures.
+(def- sum-fixture ((body str)) -> (res/Result csv/CsvNumber str)
+  (match (csv/csv-parse-records (cat "n\n" body))
+    ((res/Ok table) (csv/csv-sum-col table "n"))
+    ((res/Err msg) (res/Err msg))))
+
+;; Check the full i64 range, wider intermediates, and complete finite f64 syntax.
+(def- numeric-tests () -> bool
+  (and
+    (match (sum-fixture "9223372036854775807\n1\n-1")
+      ((res/Ok (csv/CsvInteger x)) (= (csv/csvint-value x) 9223372036854775807)) (_ nil))
+    (match (sum-fixture "-9223372036854775808\n-1\n+00001")
+      ((res/Ok (csv/CsvInteger x)) (= (csv/csvint-value x) -9223372036854775808)) (_ nil))
+    (match (sum-fixture "9223372036854775807\n-9223372036854775808")
+      ((res/Ok (csv/CsvInteger x)) (= (csv/csvint-value x) -1)) (_ nil))
+    (match (sum-fixture "1.00000000000000011102230246251565404236316680908203125")
+      ((res/Ok (csv/CsvFloat x)) (f64= x 1.0)) (_ nil))
+    (match (sum-fixture "+4.9406564584124654e-324")
+      ((res/Ok (csv/CsvFloat x)) (f64> x 0.0)) (_ nil))
+    (err-has (sum-fixture "9223372036854775808") "overflowing numeric cell")
+    (err-has (sum-fixture "-9223372036854775809") "overflowing numeric cell")
+    (err-has (sum-fixture "9223372036854775807\n1") "integer sum overflow")
+    (err-has (sum-fixture "-9223372036854775808\n-1") "integer sum overflow")
+    (err-has (sum-fixture "1e309") "overflowing numeric cell")
+    (err-has (sum-fixture "1e308\n1e308") "floating-point sum overflow")
+    (err-has (sum-fixture "nan") "invalid")
+    (err-has (sum-fixture "-inf") "invalid")
+    (err-has (sum-fixture "12junk") "invalid")
+    (err-has (sum-fixture " 12") "invalid")
+    (err-has (sum-fixture "1e+") "invalid")
+    (err-has (sum-fixture "0x1p1") "invalid")))
+
+;; Reuse the same immutable row or cell when constructing a large boundary fixture.
+(def- (repeat-item a) ((x a) (n i64) (acc (list a))) -> (list a)
+  (if (fx= n 0) acc (repeat-item x (fx- n 1) (cons x acc))))
+
+;; Check the true 64 MiB ceiling without ever building an oversized input string.
+(def- hard-byte-limit ((o csv/CsvOpts)) -> bool
+  (let* ((cell (repeat-csv-fixture "x" 1048576))
+         (tail (sub cell 0 (fx- (len cell) 64)))
+         (exact (vec (apply vec (repeat-item cell 63 (list tail)))))
+         (over (vec (apply vec (repeat-item cell 63 (list (sub cell 0 (fx+ (len tail) 1))))))))
+    (and
+      (err-has (csv/csv-format-opts over o) "max-bytes")
+      (match (csv/csv-format-opts exact o)
+        ((res/Err _) nil)
+        ((res/Ok out)
+         (and (fx= (len out) 67108864)
+              (err-has (csv/csv-parse out) "max-bytes")
+              (ok-is (csv/csv-parse-opts out o) exact)))))))
+
+;; Check the hard row and cell ceilings independently of the byte and column caps.
+(def- hard-count-limits ((o csv/CsvOpts)) -> bool
+  (let* ((wide (apply vec (repeat-item "" 4096 nil)))
+         (exact (apply vec (repeat-item wide 1220 (list (apply vec (repeat-item "" 2880 nil))))))
+         (over (apply vec (repeat-item wide 1220 (list (apply vec (repeat-item "" 2881 nil)))))))
+    (and
+      (err-has (csv/csv-parse-opts (repeat-csv-fixture "\n" 500001) o) "max-rows")
+      (err-has (csv/csv-format-opts over o) "max-cells")
+      (match (csv/csv-format-opts exact o)
+        ((res/Err _) nil)
+        ((res/Ok out) (fx= (len out) 5000000))))))
+
+;; Exercise real allocation ceilings separately from the small cross-target fixtures.
+(def main-caps () -> str
+  (let* ((o (csv/csvopts-with-crlf (csv/default-csv-opts) nil))
+         (o (csv/csvopts-with-max-bytes o 9223372036854775807999))
+         (o (csv/csvopts-with-max-rows o 9223372036854775807999))
+         (o (csv/csvopts-with-max-cells o 9223372036854775807999))
+         (o (csv/csvopts-with-max-field-bytes o 9223372036854775807999)))
+    (cond
+      ((not (hard-byte-limit o)) "FAIL: hard byte cap")
+      ((not (hard-count-limits o)) "FAIL: hard row/cell caps")
+      ((not (err-has (csv/csv-parse-opts (repeat-csv-fixture "x" 1048577) o) "max-field-bytes")) "FAIL: hard field cap")
+      (t "CSV_CAPS_OK"))))
+
+;; Covers direct strbuf table serialization preserving any caller prefix.
+(def- finish-append-tests ((o csv/CsvOpts)) -> bool
+  (match (csv/csv-parse-records "a,b\n1,\"x,y\"\n2,\"q\"\"r\"\n")
+    ((res/Err _) nil)
+    ((res/Ok tbl)
+     (let* (((sb0 !strbuf) (strbuf-new 64))
+            ((sb !strbuf) (strbuf-push-str! sb0 "HDR\n"))
+            (r1 (csv/csv-format-table-finish tbl o sb))
+            (r2 (csv/csv-format-table tbl)))
+       (and (res/ok-p r1) (res/ok-p r2)
+            (equal (res/result-unwrap-or r1 "") (cat "HDR\n" (res/result-unwrap-or r2 ""))))))))
+
+;; A first cell that starts with a UTF-8 BOM is quoted at byte zero only, so it survives the default BOM-stripping
+;; parse in every formatter path.
+(def- bom-round-trip-tests ((o csv/CsvOpts)) -> bool
+  (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (rows (vec (vec (cat bom "a") "b") (vec (cat bom "c") "d")))
+         (semi (csv/csvopts-with-delimiter o ";"))
+         (esc (csv/csvopts-with-escape-formulas o t)))
+    (and (ok-is (csv/csv-format rows) (cat "\"" bom "a\",b\r\n" bom "c,d\r\n"))
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format rows) "")) rows)
+         (ok-is (csv/csv-parse-opts (res/result-unwrap-or (csv/csv-format-opts rows semi) "") semi) rows)
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format-opts rows esc) "")) rows)
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format (vec (vec bom))) "")) (vec (vec bom)))
+         (ok-is (csv/csv-format (vec (vec "x") (vec (cat bom "y")))) (cat "x\r\n" bom "y\r\n"))
+         (match (csv/csv-parse-records (cat "\"" bom "k\",v\n1,2\n"))
+           ((res/Err _) nil)
+           ((res/Ok tbl)
+            (match (csv/csv-parse-records (res/result-unwrap-or (csv/csv-format-table tbl) ""))
+              ((res/Err _) nil)
+              ((res/Ok back) (equal (csv/csvtable-columns back) (vec (cat bom "k") "v")))))))))
+
+;; Reinterpret a value through a polymorphic runtime lookup to test forged struct fields under --strict-types.
+(def- (dyn-cast a b) ((x a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Forged CsvOpts slots outside their declared ceilings must clamp instead of overflowing packed bit fields.
+(def- (forge-csvopts a) ((o csv/CsvOpts) (slot i64) (v a)) -> csv/CsvOpts
+  (let (((raw (vec a)) (dyn-cast o)))
+    (dyn-cast (vec-set raw slot v))))
+
+;; Verify out-of-range forged CsvOpts fields fail closed on parse and format without corrupting adjacent fields.
+(def- forged-opts-tests ((o csv/CsvOpts)) -> bool
+  (let* ((hi-rows (forge-csvopts o 6 524298))
+         (neg-cols (forge-csvopts o 7 -1))
+         (neg-field (forge-csvopts o 9 -1))
+         (big-field (forge-csvopts o 9 2097152))
+         (wide-row (cat (repeat-csv-fixture "a," 4096) "a\n")))
+    (and (err-has (csv/csv-parse-opts wide-row hi-rows) "max-cols")
+         (err-has (csv/csv-parse-opts "a,b\nc,d\n" neg-cols) "max-cols")
+         (err-has (csv/csv-parse-opts "ab\ncd\n" neg-field) "max-field-bytes")
+         (ok-is (csv/csv-parse-opts "ab,cd\nef,gh\n" big-field) (vec (vec "ab" "cd") (vec "ef" "gh")))
+         (ok-is (csv/csv-format-opts (vec (vec "ab" "cd")) big-field) "ab,cd\r\n")
+         (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-field) "max-field-bytes")
+         (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-cols) "max-cols"))))
+
+;; Identify the failing class without requiring I/O or a throwing assertion.
+(def main () -> str
+  (let ((o (csv/default-csv-opts)))
+    (cond
+      ((not (grammar-tests)) "FAIL: grammar")
+      ((not (dialect-tests o)) "FAIL: dialect and BOM")
+      ((not (parse-limits o)) "FAIL: parser limits")
+      ((not (format-tests o)) "FAIL: formatter")
+      ((not (table-tests)) "FAIL: table queries")
+      ((not (numeric-tests)) "FAIL: numeric boundaries")
+      ((not (finish-append-tests o)) "FAIL: csv-format-table-finish")
+      ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
+      ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
+      (t "ALL_TESTS_PASSED"))))

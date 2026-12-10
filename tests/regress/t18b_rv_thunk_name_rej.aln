@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: source may not name a generated dyn thunk.
+
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(struct IoSrc (v i64))
+(impl (Source IoSrc !io) (def read-v ((x IoSrc)) -> i64 !io (IoSrc-v x)))
+(def mk ((x IoSrc)) -> (dyn (Source !io)) (pack-dyn (Source !io) x))
+(def steal () -> any __xat_dyn_source_iosrc_readz2dv)
+(def main () -> i64 0)

@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; xa-try unwinding through arenas, catch-return and deep frames with values re-read after the unwind,
+;; plus typed i64 division/modulo edge cases (zero divisor, negative operands, fixnum extremes).
+(def op (s) (car (parse-lisp s)))
+
+;; Catches the first error raised by a thunk.
+(def tr (th) !try (xa-try th))
+
+;; Non-tail recursion that errors at the bottom.
+(def deep (n) (if (= n 0) (error "bottom") (+ 1 (deep (- n 1)))))
+
+;; xa-try inside nested arenas.
+(def ar (n) !try (with-arena (list (tr (lambda () (with-arena (deep n)))) (with-arena (length (list 1 2 3))))))
+
+;; xa-try inside catch-return: the thunk's own catch-return does not leak.
+(def cr (n) !try
+  (catch-return (let ((r (tr (lambda () (catch-return (return-val (deep n))))))) (return-val (list 'after r)))))
+
+;; Values read before two unwinding thunks are re-read afterwards.
+(def live (x) !try
+  (let* ((a (car x)) (b (cdr x)) (c (tr (lambda () (deep 50)))) (d (car x)) (e (tr (lambda () (/ (car x) 0)))))
+    (list a b c d e (car x) (cdr x) (pairp x))))
+
+;; Nested xa-try chain unwinding one level at a time.
+(def nest (n) !try (if (= n 0) (error "deep") (vec-ref (xa-try (lambda () (nest (- n 1)))) 0)))
+
+;; Typed i64 division by constants (power-of-two and general) and by an opaque divisor.
+(def dv ((x i64) (y i64)) !try
+  (list (/ x 8) (mod x 8) (/ x -8) (mod x -8) (/ x 7) (mod x 7) (/ x -7) (mod x -7) (fx/ x 1000000007)
+        (fxmod x -1000000007) (tr (lambda () (/ x y))) (tr (lambda () (mod x y))) (tr (lambda () (fx/ x y)))
+        (tr (lambda () (fxmod x y)))))
+
+;; Runs dv over extreme and sign-mixed operands.
+(def dvs (xs ys acc) !try
+  (if (null xs) (reverse acc) (dvs (cdr xs) (cdr ys) (cons (dv (car xs) (car ys)) acc))))
+
+;; Entry point.
+(def main () !try
+  (list (ar 100) (ar 1000) (cr 10) (live (list 3 4)) (nest 50)
+        (dvs (list (op "0") (op "1") (op "-1") (op "7") (op "-7") (op "1152921504606846975") (op "-1152921504606846976"))
+             (list (op "0") (op "-1") (op "2") (op "-7") (op "3") (op "-1") (op "-1")) nil)))

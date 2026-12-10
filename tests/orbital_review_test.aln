@@ -1,0 +1,93 @@
+;;; Numerical regressions for conditioning, degeneracy, and embedded error overflow.
+(import result :as r)
+(import orbit_kepler :as k)
+(import orbit_lambert :as l)
+(import orbit_prop :as p)
+
+;; Build a numerical witness in its public packed layout.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Compare finite values while keeping NaN or Inf from satisfying the test.
+(def- close? ((x f64) (y f64) (tol f64)) -> bool
+  (let ((d (f64- x y))) (and (f64< d tol) (f64> d (f64* -1.0 tol)))))
+
+;; Check three contiguous lanes without computing a difference norm that could overflow.
+(def- triple? ((got f64-vec) (ref f64-vec) (i i64) (n i64) (tol f64)) -> bool
+  (or (fx= i n)
+      (and (close? (f64-vec-ref got i) (f64-vec-ref ref i) tol)
+           (triple? got ref (fx+ i 1) n tol))))
+
+;; Decimal, 75-digit evaluation of the two-body hyperbolic anomaly and its perifocal state.
+(def- inbound? () -> bool
+  (let* ((s (fv 1.0 0.0 0.0 -22041.593823849696 -4.5212055194626816e-5 -3.767671266218902e-6))
+         (ref (fv -1.5272170590215937e-17 1.199999999999999 0.09999999999999992
+                3.767671238263888e-5 21965.456822448465 1830.454735204039)))
+    (match (k/orbit-kepler-state s 0.0001 1.0)
+      ((r/Err _) nil)
+      ((r/Ok state) (and (triple? state ref 0 3 3.0e-13) (triple? state ref 3 6 3.0e-9))))))
+
+;; Small-chord solutions must actually reach their endpoint, not just fit a loose time residual.
+(def- small-lambert? ((b f64-vec) (t0 f64)) -> bool
+  (let ((a (fv 1.0 0.0 0.0)))
+    (match (l/orbit-lambert a b t0 1.0 t 0 'left)
+      ((r/Err _) nil)
+      ((r/Ok s)
+       (let ((v (fv (f64-vec-ref s 0) (f64-vec-ref s 1) (f64-vec-ref s 2))))
+         (match (k/orbit-kepler-propagate a v t0 1.0)
+           ((r/Err _) nil)
+           ((r/Ok end) (triple? end b 0 3 2.0e-12))))))))
+
+;; Roundoff in normalized cross products must not invent an orbital plane.
+(def- radial? () -> bool
+  (let ((s (fv 1.0 2.0 3.0 -0.1 -0.2 -0.3)))
+    (and (r/err-p (k/orbit-kepler-state s 0.1 1.0))
+         (r/err-p (k/orbit-cartesian-to-classical s 1.0))
+         (r/err-p (k/orbit-cartesian-to-equinoctial s 1.0)))))
+
+;; Decimal proportionality can differ by one bit after input rounding. A real near-antipode must still work.
+(def- collinear? () -> bool
+  (let ((a (fv 1.0 2.0 3.0)))
+    (and (r/err-p (l/orbit-lambert a (fv -3.7 -7.4 -11.1) 50.0 1.0 t 0 'left))
+         (r/ok-p (l/orbit-lambert (fv 1.0 0.0 0.0) (fv -1.0 1.0e-10 2.0e-10) 1.8 1.0 t 0 'left)))))
+
+;; At half a period the periapses of these nearly radial ellipses are below binary64 resolution.
+(def- plunge? () -> bool
+  (and (r/err-p (k/orbit-kepler-state (fv 1.0 0.0 0.0 0.0 1.0e-10 0.0) 1.1107207345395915 1.0))
+       (r/err-p (k/orbit-kepler-state (fv 1.0 0.0 0.0 0.0 1.0e-200 0.0) 1.1107207345395915 1.0))))
+
+;; A short time can still correspond to a large hyperbolic anomaly at high initial speed.
+(def- fast? () -> bool
+  (match (k/orbit-kepler-state (fv 1.0 0.0 0.0 0.0 2000.0 0.0) 0.1 1.0)
+    ((r/Err _) nil)
+    ((r/Ok s)
+     (let* ((x (f64-vec-ref s 0)) (y (f64-vec-ref s 1)) (vx (f64-vec-ref s 3)) (vy (f64-vec-ref s 4))
+            (r0 (f64sqrt (f64+ (f64* x x) (f64* y y))))
+            (e (f64- (f64* 0.5 (f64+ (f64* vx vx) (f64* vy vy))) (f64/ 1.0 r0))))
+       (and (close? x 1.0 0.0001) (close? y 200.0 0.0001) (close? e 1999999.0 1.0e-6))))))
+
+;; One step at a nonsensical tolerance overflows E3 while E5 remains finite. It must never be accepted as zero error.
+(def- dop-defect? () -> bool
+  (match (k/orbit-limits 32 8 1)
+    ((r/Err _) nil)
+    ((r/Ok lim)
+     (match (p/orbit-body 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+       ((r/Err _) nil)
+       ((r/Ok body)
+        (r/err-p (p/orbit-prop-dop853 (fv 1.0 0.0 0.0 0.0 1.0 0.0) body 0.8 1.0e-157 1.0e-157 0.8 lim)))))))
+
+;; The forward chart must not return fields its inverse rejects as out of range.
+(def- chart? () -> bool
+  (r/err-p (k/orbit-cartesian-to-equinoctial (fv 1.0 0.0 0.0 0.0 -1.0 1.0e-151) 1.0)))
+
+;; NaN propagation takes precedence over the finite zero-vector convention.
+(def- nan-angle? () -> bool
+  (let ((x (k/orbit-atan2 (f64/ 0.0 0.0) 0.0))) (not (f64= x x))))
+
+;; Print each check on either revision, so a single failure cannot conceal the remaining regression evidence.
+(def main () -> str
+  (let* ((a (inbound?))
+         (b (small-lambert? (fv 0.9999995000000417 0.0009999998333333417 0.0) 0.0005))
+         (c (small-lambert? (fv 0.999999995 0.00009999999983333334 0.0) 0.00015000000000000001))
+         (d (radial?)) (e (collinear?)) (f (plunge?)) (g (fast?)) (h (dop-defect?)) (i (chart?)) (j (nan-angle?)))
+    (cat (if (and a b c d e f g h i j) "ORBITAL_REVIEW_OK ALL_TESTS_PASSED" "ORBITAL_REVIEW_FAILED")
+      " " (str (list a b c d e f g h i j)))))

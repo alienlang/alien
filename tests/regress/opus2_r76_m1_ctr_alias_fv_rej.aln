@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R76 (R75 MED-1): alien-eval's free-variable scan reads a container alias's element specs, so `y` is rejected
+;; as the compiler rejects it rather than read from the use site.
+(type BadCtr (vec (i64 p (= p y))))
+(def f ((x BadCtr) (y i64)) -> i64 (len x))
+(def main () -> i64 (f (vec 5) 99))

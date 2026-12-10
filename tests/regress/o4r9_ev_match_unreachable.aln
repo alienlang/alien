@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An arm after an unguarded wildcard is rejected as unreachable before evaluation, even in an uncalled function.
+(data Color (Red) (Green) (Blue))
+(def unused (c) (match c (Red 1) (_ 2) (Green 3)))
+(def main () 0)

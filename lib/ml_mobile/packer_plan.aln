@@ -1,0 +1,1709 @@
+;;; lib/ml_mobile/packer_plan.aln -- Pure Alien greedy static-slab planner, binary64 RoPE generator,
+;;; GPT-2 byte-level BPE tokenizer builder, and real Llama 3.2 GGUF->AMPK v1 repacker
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.2, 6.3 and 9.1).
+;;; Compiles cleanly with `--lib-dir lib --strict-types --caps none`.
+
+(module ml_mobile.packer_plan
+  (import ml.math_pure :as mp)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_plan_check :as pc)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.ref_layout :as rl)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.tok_unicode :as tu)
+  (export BufReq make-bufreq bufreq-id bufreq-persistent bufreq-size bufreq-align bufreq-first bufreq-last
+          PlacedPlan make-placedplan placedplan-region placedplan-buffers
+          plan-static-buffers build-rope-cos-sin
+          gpt2-byte-to-utf8 gpt2-unmap-token
+          FetchTask make-fetchtask fetchtask-kind fetchtask-off1 fetchtask-len1 fetchtask-off2 fetchtask-len2
+          fetchtask-src-dtype fetchtask-dst-dtype fetchtask-layout fetchtask-dims fetchtask-span
+          fetchtask-qoff fetchtask-qlen fetchtask-soff fetchtask-slen fetchtask-name
+          StreamLayout make-streamlayout streamlayout-prefix streamlayout-weights-off streamlayout-weights-size
+          streamlayout-file-size streamlayout-tasks streamlayout-rope-cos streamlayout-rope-sin
+          LlamaJob make-llamajob llamajob-rope-freqs-off llamajob-rope-freqs-len llamajob-tasks
+          llamajob-max-src-end
+          llama-plan-tasks text-plan-tasks llama-validate-structure llama-prepare-stream
+          repack-task-bytes pack-gguf-llama pack-gguf-text
+          PlanB make-planb planb-nb planb-nv planb-bsz planb-vs planb-ops pb-alloc-buf pb-add-view pb-op pb-ops
+          build-tensor-views list->tvec tvec-dt w-act-rb emit-q-mm derive-intervals map-view-bufs build-nonp-reqs)
+
+  ;; One logical buffer request for greedy static-slab placement.
+  ;; Persistent buffers have persistent=t and are live across all ops.
+  (struct BufReq (id i64) (persistent bool) (size i64) (align i64) (first i64) (last i64))
+
+  ;; Placed buffer with resolved slab byte offset.
+  (struct PlacedBuf (id i64) (persistent bool) (off i64) (size i64) (align i64) (first i64) (last i64))
+
+  ;; Result of greedy static-slab planning: tight region size + AmpkBuffer list in id order 0..nb-1.
+  (struct PlacedPlan (region i64) (buffers (list af/AmpkBuffer)))
+
+  ;; Per-layer tensor IDs in the TENSORS table (-1 for absent optional biases/head norms).
+  (struct LayerSlots (tid-an i64) (tid-q i64) (tid-k i64) (tid-v i64) (tid-o i64)
+                     (tid-fn i64) (tid-gu i64) (tid-dn i64)
+                     (tid-bq i64) (tid-bk i64) (tid-bv i64)
+                     (tid-qn i64) (tid-kn i64))
+
+  ;; One tensor task for streaming repack: kind 0=single GGUF tensor, 1=fused gate+up, 2=rope-cos, 3=rope-sin.
+  (struct FetchTask (kind i64) (name str) (off1 i64) (len1 i64) (off2 i64) (len2 i64)
+                    (src-dtype i64) (dst-dtype i64) (layout i64) (dims (list i64)) (span i64)
+                    (qoff i64) (qlen i64) (soff i64) (slen i64))
+
+  ;; Validated Llama packing job derived strictly from GGUF header metadata (zero weight bytes read).
+  (struct LlamaJob (nl i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64) (vocab i64)
+                   (tmax i64) (p-cap i64) (kv-fmt i64) (max-threads i64)
+                   (eps-bits i64) (rb-bits i64) (tied-out bool)
+                   (rope-freqs-off i64) (rope-freqs-len i64)
+                   (tasks (list FetchTask)) (spans (list (pair i64 i64)))
+                   (meta str) (tok-sec str) (tensors-sec str) (plan-sec str) (memplan-sec str)
+                   (max-src-end i64))
+
+  ;; Pre-validated streaming AMPK output layout ready for sequential fd-pwrite + streaming XXH64.
+  (struct StreamLayout (prefix str) (weights-off i64) (weights-size i64) (file-size i64)
+                       (tasks (list FetchTask)) (rope-cos str) (rope-sin str))
+
+  ;; ---- Greedy static-slab planner with strict overflow and input validation (Section 6.3) ----
+
+  ;; Checked aligned sum `a + b` keeping result < 2^48, or -1 on overflow.
+  (def- add48 ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx>= a (ad/value-limit)) (fx>= b (ad/value-limit))
+            (fx> b (fx- (fx- (ad/value-limit) 1) a)))
+      -1
+      (fx+ a b)))
+
+  ;; Checked align-up keeping result < 2^48, or -1 on overflow.
+  (def- align48 ((v i64) (al i64)) -> i64
+    (let* ((m (fx- al 1))
+           (s (add48 v m)))
+      (if (fx< s 0) -1 (fx- s (fxand s m)))))
+
+  ;; Validate all BufReq records before placement.
+  (def- check-reqs ((xs (list BufReq)) (seen (list i64))) -> (? str)
+    (if (null xs)
+      nil
+      (let* ((r (car xs)) (id (bufreq-id r)) (sz (bufreq-size r)) (al (bufreq-align r)))
+        (cond
+          ((fx< id 0) "buffer id must be non-negative")
+          ((ad/member-p id seen) "duplicate buffer id")
+          ((or (fx<= sz 0) (fx>= sz (ad/value-limit))) "buffer size out of range (1 .. 2^48-1)")
+          ((or (fx< al 0) (fx> al 16)) "buffer alignment exponent out of range (0..16)")
+          ((and (not (bufreq-persistent r)) (or (fx< (bufreq-first r) 0) (fx> (bufreq-first r) (bufreq-last r))))
+           "invalid buffer live interval")
+          (t (check-reqs (cdr xs) (cons id seen)))))))
+
+  ;; True when two buffers have intersecting live intervals (persistent buffers overlap everything).
+  (def- live-overlap-p ((a BufReq) (b PlacedBuf)) -> bool
+    (or (bufreq-persistent a)
+        (placedbuf-persistent b)
+        (and (fx<= (bufreq-first a) (placedbuf-last b))
+             (fx<= (placedbuf-first b) (bufreq-last a)))))
+
+  ;; True when half-open byte ranges [o1, o1+s1) and [o2, o2+s2) overlap.
+  (def- byte-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
+    (and (fx> s1 0) (fx> s2 0) (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
+
+  ;; Find lowest aligned offset >= cand avoiding every live-overlapping PlacedBuf, or -1 on 2^48 overflow.
+  (def- find-first-fit ((req BufReq) (placed (list PlacedBuf)) (cand i64) (al-bytes i64)) -> i64
+    (let ((end (add48 cand (bufreq-size req))))
+      (if (fx< end 0)
+        -1
+        (let ((bump (first-conflict req placed cand)))
+          (if (fx< bump 0)
+            cand
+            (let ((nx (align48 bump al-bytes)))
+              (if (fx< nx 0) -1 (find-first-fit req placed nx al-bytes))))))))
+
+  ;; End byte offset of first live-overlapping PlacedBuf colliding with [cand, cand+size), or -1.
+  (def- first-conflict ((req BufReq) (placed (list PlacedBuf)) (cand i64)) -> i64
+    (if (null placed)
+      -1
+      (let ((pb (car placed)))
+        (if (and (live-overlap-p req pb) (byte-overlap-p cand (bufreq-size req) (placedbuf-off pb) (placedbuf-size pb)))
+          (fx+ (placedbuf-off pb) (placedbuf-size pb))
+          (first-conflict req (cdr placed) cand)))))
+
+  ;; Sort BufReq descending by size, ties broken by ascending id (Section 6.3).
+  (def- sort-reqs-desc ((xs (list BufReq))) -> (list BufReq)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-reqs xs nil nil)))
+        (merge-reqs-desc (sort-reqs-desc (car sp)) (sort-reqs-desc (cdr sp))))))
+
+  ;; Split BufReq list.
+  (def- split-reqs ((xs (list BufReq)) (a (list BufReq)) (b (list BufReq))) -> (pair (list BufReq) (list BufReq))
+    (if (null xs) (cons a b) (split-reqs (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed BufReq accumulator onto tail (tail-recursive).
+  (def- rev-app-reqs ((rev (list BufReq)) (tail (list BufReq))) -> (list BufReq)
+    (if (null rev) tail (rev-app-reqs (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two BufReq lists descending by size, ties by ascending id.
+  (def- merge-reqs-desc-acc ((a (list BufReq)) (b (list BufReq)) (acc (list BufReq))) -> (list BufReq)
+    (cond
+      ((null a) (rev-app-reqs acc b))
+      ((null b) (rev-app-reqs acc a))
+      ((or (fx> (bufreq-size (car a)) (bufreq-size (car b)))
+           (and (fx= (bufreq-size (car a)) (bufreq-size (car b)))
+                (fx< (bufreq-id (car a)) (bufreq-id (car b)))))
+       (merge-reqs-desc-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-reqs-desc-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge BufReq descending by size in O(1) stack space.
+  (def- merge-reqs-desc ((a (list BufReq)) (b (list BufReq))) -> (list BufReq)
+    (merge-reqs-desc-acc a b nil))
+
+  ;; Sort PlacedBuf ascending by id.
+  (def- sort-placed-id ((xs (list PlacedBuf))) -> (list PlacedBuf)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-pb xs nil nil)))
+        (merge-pb-id (sort-placed-id (car sp)) (sort-placed-id (cdr sp))))))
+
+  ;; Split PlacedBuf list.
+  (def- split-pb ((xs (list PlacedBuf)) (a (list PlacedBuf)) (b (list PlacedBuf)))
+    -> (pair (list PlacedBuf) (list PlacedBuf))
+    (if (null xs) (cons a b) (split-pb (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed PlacedBuf accumulator onto tail (tail-recursive).
+  (def- rev-app-pb ((rev (list PlacedBuf)) (tail (list PlacedBuf))) -> (list PlacedBuf)
+    (if (null rev) tail (rev-app-pb (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of PlacedBuf lists ascending by id.
+  (def- merge-pb-id-acc ((a (list PlacedBuf)) (b (list PlacedBuf)) (acc (list PlacedBuf))) -> (list PlacedBuf)
+    (cond
+      ((null a) (rev-app-pb acc b))
+      ((null b) (rev-app-pb acc a))
+      ((fx<= (placedbuf-id (car a)) (placedbuf-id (car b))) (merge-pb-id-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-pb-id-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge PlacedBuf ascending by id in O(1) stack space.
+  (def- merge-pb-id ((a (list PlacedBuf)) (b (list PlacedBuf))) -> (list PlacedBuf)
+    (merge-pb-id-acc a b nil))
+
+  ;; Partition persistent vs non-persistent requests.
+  (def- part-reqs ((xs (list BufReq)) (pers (list BufReq)) (nonp (list BufReq))) -> (pair (list BufReq) (list BufReq))
+    (cond
+      ((null xs) (cons (reverse pers) (reverse nonp)))
+      ((bufreq-persistent (car xs)) (part-reqs (cdr xs) (cons (car xs) pers) nonp))
+      (t (part-reqs (cdr xs) pers (cons (car xs) nonp)))))
+
+  ;; Place requests greedily; returns (ok . placed).
+  (def- place-loop ((reqs (list BufReq)) (placed (list PlacedBuf))) -> (pair bool (list PlacedBuf))
+    (if (null reqs)
+      (cons t placed)
+      (let* ((r (car reqs))
+             (al-b (fxshl 1 (bufreq-align r)))
+             (off (find-first-fit r placed 0 al-b)))
+        (if (fx< off 0)
+          (cons nil nil)
+          (place-loop (cdr reqs)
+                      (cons (make-placedbuf (bufreq-id r) (bufreq-persistent r) off (bufreq-size r)
+                                            (bufreq-align r) (bufreq-first r) (bufreq-last r))
+                            placed))))))
+
+  ;; Compute tight static region size = max over all placed buffers of align_up(off + size, 2^align), or -1.
+  (def- max-aligned-end ((ps (list PlacedBuf)) (acc i64)) -> i64
+    (if (null ps)
+      acc
+      (let* ((p (car ps))
+             (al-b (fxshl 1 (placedbuf-align p)))
+             (s (add48 (placedbuf-off p) (placedbuf-size p)))
+             (e (if (fx< s 0) -1 (align48 s al-b))))
+        (if (fx< e 0) -1 (max-aligned-end (cdr ps) (if (fx> e acc) e acc))))))
+
+  ;; Convert PlacedBuf list to AmpkBuffer list (tail-recursive).
+  (def- to-ampk-bufs ((ps (list PlacedBuf)) (acc (list af/AmpkBuffer))) -> (list af/AmpkBuffer)
+    (if (null ps)
+      (reverse acc)
+      (let ((p (car ps)))
+        (to-ampk-bufs (cdr ps)
+                      (cons (af/make-ampkbuffer (placedbuf-persistent p) (placedbuf-off p)
+                                                (placedbuf-size p) (placedbuf-align p)) acc)))))
+
+  ;; Greedy static-slab planner (Section 6.3): validates inputs & 2^48 bounds, places persistent buffers
+  ;; first, then non-persistent buffers descending by size using first-fit on derived live intervals.
+  ;; Returns (t . ("" . PlacedPlan)) or (nil . (err . nil)).
+  (def plan-static-buffers ((reqs (list BufReq))) -> (pair bool (pair str (? PlacedPlan)))
+    (let ((err (check-reqs reqs nil)))
+      (if (not (null err))
+        (cons nil (cons err nil))
+        (let* ((pr (part-reqs reqs nil nil))
+               (r1 (place-loop (car pr) nil))
+               (r2 (if (car r1) (place-loop (sort-reqs-desc (cdr pr)) (cdr r1)) (cons nil nil))))
+          (if (not (car r2))
+            (cons nil (cons "static slab placement overflows 2^48" nil))
+            (let* ((sorted (sort-placed-id (cdr r2)))
+                   (reg (max-aligned-end sorted 0)))
+              (if (fx< reg 0)
+                (cons nil (cons "static slab region size overflows 2^48" nil))
+                (cons t (cons "" (make-placedplan reg (to-ampk-bufs sorted nil)))))))))))
+
+  ;; ---- Binary64 RoPE cos/sin table generator with exact RNE narrowing & rope_freqs (Sections 5.2, 9.1) ----
+
+  ;; Exact binary64 -> binary32 RNE bit pattern (never truncating).
+  (def- f64-to-f32-rne-bits ((x f64)) -> i64 (rn/f32-bits (rn/r32 x)))
+
+  ;; True when IEEE-754 f32 bit pattern represents a finite strictly positive number.
+  (def- f32-bits-finite-pos-p ((u i64)) -> bool
+    (let ((sign (fxand (fxshr u 31) 1)) (exp (fxand (fxshr u 23) 255)))
+      (and (fx= sign 0) (fx< exp 255) (not (fx= (fxand u 2147483647) 0)))))
+
+  ;; Parse optional F32 rope_freqs.weight bytes into positive finite f64 divisors, or error.
+  (def- decode-rope-freqs ((raw str) (half i64) (i i64) (acc (list f64))) -> (pair bool (pair str (list f64)))
+    (cond
+      ((fx>= i half) (cons t (cons "" (reverse acc))))
+      ((fx> (fx+ (fx* i 4) 4) (len raw)) (cons nil (cons "short rope_freqs.weight tensor" nil)))
+      (t (let ((bits (ad/u32 raw (fx* i 4))))
+           (if (not (f32-bits-finite-pos-p bits))
+             (cons nil (cons "non-finite or non-positive factor in rope_freqs.weight" nil))
+             (decode-rope-freqs raw half (fx+ i 1) (cons (rn/f32-from-bits bits) acc)))))))
+
+  ;; Compute `inv_freq[j] = base^(-2*j / head_dim) / factor[j]` in binary64 for j in [0, half).
+  (def- rope-inv-freqs ((half i64) (hd i64) (log-base f64) (j i64) (facs (? (list f64))) (acc (list f64)))
+    -> (list f64)
+    (if (fx>= j half)
+      (reverse acc)
+      (let* ((expo (f64/ (f64* -2.0 (f64 j)) (f64 hd)))
+             (base-f (mp/exp (f64* expo log-base)))
+             (freq (if (null facs) base-f (f64/ base-f (car facs)))))
+        (rope-inv-freqs half hd log-base (fx+ j 1) (if (null facs) nil (cdr facs)) (cons freq acc)))))
+
+  ;; Emit RoPE cos and sin tables `[t_max, head_dim / 2]` computed in binary64, rounded once (RNE) to binary32.
+  ;; `rope-freqs`: optional list of `head_dim / 2` positive divisors from `rope_freqs.weight` (Section 9.1).
+  (def build-rope-cos-sin ((t-max i64) (hd i64) (rope-base f64) (rope-freqs (? (list f64)))) -> (pair str str)
+    (let* ((half (fx/ hd 2))
+           (freqs (rope-inv-freqs half hd (mp/log rope-base) 0 rope-freqs nil)))
+      (rope-rows-loop 0 t-max freqs nil nil)))
+
+  ;; Row loop for build-rope-cos-sin.
+  (def- rope-rows-loop ((pos i64) (t-max i64) (freqs (list f64)) (c-acc (list str)) (s-acc (list str)))
+    -> (pair str str)
+    (if (fx>= pos t-max)
+      (cons (bytes-concat (reverse c-acc)) (bytes-concat (reverse s-acc)))
+      (let ((p (rope-cols-loop (f64 pos) freqs c-acc s-acc)))
+        (rope-rows-loop (fx+ pos 1) t-max freqs (car p) (cdr p)))))
+
+  ;; Column loop for build-rope-cos-sin (exact RNE narrowing).
+  (def- rope-cols-loop ((pf f64) (freqs (list f64)) (c-acc (list str)) (s-acc (list str)))
+    -> (pair (list str) (list str))
+    (if (null freqs)
+      (cons c-acc s-acc)
+      (let* ((ang (f64* pf (car freqs)))
+             (cb (ad/le32 (f64-to-f32-rne-bits (mp/cos ang))))
+             (sb (ad/le32 (f64-to-f32-rne-bits (mp/sin ang)))))
+        (rope-cols-loop pf (cdr freqs) (cons cb c-acc) (cons sb s-acc)))))
+
+  ;; ---- GPT-2 byte-to-Unicode inverse map & validated AMPK tokenizer builder (Appendix A.8) ----
+
+  ;; Encode raw byte `b` (0..255) into its GPT-2 byte-level BPE UTF-8 string (for Llama 3 fixtures/tests).
+  (def gpt2-byte-to-utf8 ((b i64)) -> str
+    (let ((cp (cond
+                ((or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (and (fx>= b 174) (fx<= b 255))) b)
+                ((and (fx>= b 0) (fx<= b 32)) (fx+ 256 b))
+                ((and (fx>= b 127) (fx<= b 160)) (fx+ 162 b))
+                ((fx= b 173) 323)
+                (t 256))))
+      (if (fx< cp 128)
+        (bytes-byte cp)
+        (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+  ;; Inverse GPT-2 Unicode codepoint -> raw byte (0..255), or -1 if outside the 256-entry GPT-2 table.
+  (def- gpt2-cp-to-byte ((cp i64)) -> i64
+    (cond
+      ((or (and (fx>= cp 33) (fx<= cp 126)) (and (fx>= cp 161) (fx<= cp 172)) (and (fx>= cp 174) (fx<= cp 255))) cp)
+      ((and (fx>= cp 256) (fx<= cp 288)) (fx- cp 256))
+      ((and (fx>= cp 289) (fx<= cp 322)) (fx- cp 162))
+      ((fx= cp 323) 173)
+      (t -1)))
+
+  ;; Decode a GPT-2 byte-level BPE UTF-8 token string back into raw bytes; returns (ok . raw-or-err).
+  (def gpt2-unmap-token ((s str)) -> (pair bool str)
+    (gpt2-unmap-loop s 0 (len s) nil))
+
+  ;; Loop for gpt2-unmap-token.
+  (def- gpt2-unmap-loop ((s str) (i i64) (n i64) (acc (list str))) -> (pair bool str)
+    (if (fx>= i n)
+      (cons t (bytes-concat (reverse acc)))
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128)
+           (let ((out (gpt2-cp-to-byte b0)))
+             (if (fx< out 0)
+               (cons nil "invalid ASCII codepoint in GPT-2 byte-level token")
+               (gpt2-unmap-loop s (fx+ i 1) n (cons (bytes-byte out) acc)))))
+          ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
+           (let ((b1 (byte s (fx+ i 1))))
+             (if (not (fx= (fxand b1 192) 128))
+               (cons nil "malformed UTF-8 continuation in GPT-2 token")
+               (let* ((cp (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)))
+                      (out (gpt2-cp-to-byte cp)))
+                 (if (fx< out 0)
+                   (cons nil "unmapped Unicode codepoint in GPT-2 byte-level token")
+                   (gpt2-unmap-loop s (fx+ i 2) n (cons (bytes-byte out) acc)))))))
+          (t (cons nil "unsupported UTF-8 sequence in GPT-2 byte-level token"))))))
+
+  ;; True when byte string `a` is strictly lexicographically less than `b`.
+  (def- bytes-lt-p ((a str) (b str)) -> bool (bytes-lt-loop a b 0 (len a) (len b)))
+
+  ;; Loop for bytes-lt-p.
+  (def- bytes-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil) ((fx>= i na) t) ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+      (t (bytes-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Sort `(tok-id . bytes)` special-token pairs ascending by bytes.
+  (def- sort-specials ((xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-sp xs nil nil)))
+        (merge-sp (sort-specials (car sp)) (sort-specials (cdr sp))))))
+
+  ;; Split special-token list.
+  (def- split-sp ((xs (list (pair i64 str))) (a (list (pair i64 str))) (b (list (pair i64 str))))
+    -> (pair (list (pair i64 str)) (list (pair i64 str)))
+    (if (null xs) (cons a b) (split-sp (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed special-token accumulator onto tail (tail-recursive).
+  (def- rev-app-sp ((rev (list (pair i64 str))) (tail (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null rev) tail (rev-app-sp (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of special-token lists by byte string.
+  (def- merge-sp-acc ((a (list (pair i64 str))) (b (list (pair i64 str)))
+                      (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond
+      ((null a) (rev-app-sp acc b))
+      ((null b) (rev-app-sp acc a))
+      ((bytes-lt-p (cdr (car b)) (cdr (car a))) (merge-sp-acc a (cdr b) (cons (car b) acc)))
+      (t (merge-sp-acc (cdr a) b (cons (car a) acc)))))
+
+  ;; Merge special-token lists by byte string in O(1) stack space.
+  (def- merge-sp ((a (list (pair i64 str))) (b (list (pair i64 str)))) -> (list (pair i64 str))
+    (merge-sp-acc a b nil))
+
+  ;; Check strictly increasing special-token strings (no duplicates).
+  (def- specials-strict-p ((xs (list (pair i64 str)))) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) t)
+      ((bytes-lt-p (cdr (car xs)) (cdr (cadr xs))) (specials-strict-p (cdr xs)))
+      (t nil)))
+
+  ;; Note: Alien i64 is 61-bit signed fixnum! Use 8 chunks of 32 bits (`b >> 5` in 0..7, `1 << (b & 31)`) so bits never overflow.
+  (def- mark-byte-32 ((m (list i64)) (b i64)) -> (list i64)
+    (mark-b32-loop m 0 (fxshr b 5) (fxshl 1 (fxand b 31))))
+
+  ;; Update chunk `idx` of 8-chunk 256-bit byte mask.
+  (def- mark-b32-loop ((m (list i64)) (i i64) (idx i64) (bit i64)) -> (list i64)
+    (if (null m)
+      nil
+      (cons (if (fx= i idx) (fxor (car m) bit) (car m)) (mark-b32-loop (cdr m) (fx+ i 1) idx bit))))
+
+  ;; True when all 8 chunks equal 0xFFFFFFFF (all 256 single-byte ordinary tokens seen).
+  (def- all-256-seen-p ((m (list i64))) -> bool
+    (cond ((null m) t) ((not (fx= (car m) 4294967295)) nil) (t (all-256-seen-p (cdr m)))))
+
+  ;; True when newline (0x0A) and all printable ASCII (0x20..0x7E) single-byte ordinary tokens are seen
+  ;; (required for Family 3 SmolLM2, whose official checkpoint omits 21 rare/non-UTF-8 single bytes).
+  (def- smollm2-ascii-seen-p ((m (list i64))) -> bool
+    (and (fx= (fxand (car m) 1024) 1024)
+         (fx= (car (cdr m)) 4294967295)
+         (fx= (car (cdr (cdr m))) 4294967295)
+         (fx= (fxand (car (cdr (cdr (cdr m)))) 2147483647) 2147483647)))
+
+  ;; Find index of ASCII space (32) in string s starting at i, or -1 if absent.
+  (def- find-ascii-sp ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte s i) 32) i) (t (find-ascii-sp s (fx+ i 1) n))))
+
+  ;; Pack merge key `(left << 24) | right` for duplicate detection (vocab <= 262,144 < 2^19).
+  (def- mg-key ((l i64) (r i64)) -> i64 (fxor (fxshl l 24) r))
+
+  ;; Parse GGUF `tokenizer.ggml.merges` ("left right" strings) into unsorted (l r dst rank) records.
+  (def- parse-gguf-merges ((ms (list str)) (gpt2-p bool) (tmap (map str i64)) (rank i64)
+                           (seen (map i64 bool)) (acc (list (list i64))))
+    -> (pair bool (pair str (list (list i64))))
+    (if (null ms)
+      (cons t (cons "" (reverse acc)))
+      (let* ((s (car ms)) (n (len s)) (sp (find-ascii-sp s 0 n)))
+        (if (or (fx<= sp 0) (fx>= (fx+ sp 1) n)
+                (and gpt2-p (fx>= (find-ascii-sp s (fx+ sp 1) n) 0)))
+          (cons nil (cons (cat "malformed GGUF BPE merge at rank " (str rank)) nil))
+          (let* ((rl (if gpt2-p (gpt2-unmap-token (sub s 0 sp)) (cons t (sub s 0 sp))))
+                 (rr (if gpt2-p (gpt2-unmap-token (sub s (fx+ sp 1) n)) (cons t (sub s (fx+ sp 1) n)))))
+            (if (or (not (car rl)) (not (car rr)))
+              (cons nil (cons (cat "invalid GPT-2 merge bytes at rank " (str rank)) nil))
+              (let* ((bl (cdr rl)) (br (cdr rr))
+                     (lid (get tmap bl)) (rid (get tmap br)) (dst (get tmap (cat bl br))))
+                (cond
+                  ((or (null lid) (null rid) (null dst) (fx= (len bl) 0) (fx= (len br) 0)
+                       (fx= lid dst) (fx= rid dst))
+                   (cons nil (cons (cat "merge references missing, empty, or special token at rank " (str rank)) nil)))
+                  ((not (null (get seen (mg-key lid rid))))
+                   (cons nil (cons (cat "duplicate BPE merge pair at rank " (str rank)) nil)))
+                  (t (parse-gguf-merges (cdr ms) gpt2-p tmap (fx+ rank 1)
+                                        (put seen (mg-key lid rid) t)
+                                        (cons (list lid rid dst rank) acc)))))))))))
+
+  ;; Merge-sort merge records `(l r dst rank)` strictly ascending by `(l, r)`.
+  (def- sort-merges ((xs (list (list i64)))) -> (list (list i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-mg xs nil nil)))
+        (merge-mg (sort-merges (car p)) (sort-merges (cdr p)) nil))))
+
+  ;; Split helper for sort-merges.
+  (def- split-mg ((xs (list (list i64))) (a (list (list i64))) (b (list (list i64))))
+    -> (pair (list (list i64)) (list (list i64)))
+    (if (null xs) (cons a b) (split-mg (cdr xs) b (cons (car xs) a))))
+
+  ;; Key comparison `(l1, r1) < (l2, r2)`.
+  (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
+    (or (fx< (at a 0) (at b 0)) (and (fx= (at a 0) (at b 0)) (fx< (at a 1) (at b 1)))))
+
+  ;; Prepend reversed merge-record accumulator onto tail (tail-recursive, O(1) stack).
+  (def- rev-app-mg ((rev (list (list i64))) (tail (list (list i64)))) -> (list (list i64))
+    (if (null rev) tail (rev-app-mg (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge helper for sort-merges.
+  (def- merge-mg ((a (list (list i64))) (b (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null a) (rev-app-mg acc b))
+      ((null b) (rev-app-mg acc a))
+      ((mg-lt (car a) (car b)) (merge-mg (cdr a) b (cons (car a) acc)))
+      (t (merge-mg a (cdr b) (cons (car b) acc)))))
+
+  ;; Encode sorted merge records as 16-byte Appendix A.8 entries.
+  (def- enc-merges ((ms (list (list i64))) (acc (list str))) -> str
+    (if (null ms)
+      (bytes-concat (reverse acc))
+      (let ((m (car ms)))
+        (enc-merges (cdr ms)
+                    (cons (cat (ad/le32 (at m 0)) (cat (ad/le32 (at m 1))
+                               (cat (ad/le32 (at m 2)) (ad/le32 (at m 3))))) acc)))))
+
+  ;; Decode & validate all tokens and optional GGUF BPE merges into `(t . (n-merges . (sp-bytes . tok-sec)))`
+  ;; or `(nil . (0 . (0 . err)))`. Requires exact `vocab` length whenever `has-types` is true.
+  (def- build-validated-tok ((fam i64) (vocab i64) (gpt2-p bool) (toks (list str)) (has-types bool)
+                             (types (list i64)) (merges-raw (list str)))
+    -> (pair bool (pair i64 (pair i64 str)))
+    (cond
+      ((not (fx= (len toks) vocab))
+       (cons nil (cons 0 (cons 0 "tokenizer.ggml.tokens missing or count != vocab"))))
+      ((and has-types (not (fx= (len types) vocab)))
+       (cons nil (cons 0 (cons 0 "tokenizer.ggml.token_type length != vocab"))))
+      ((fx> (len merges-raw) 1000000)
+       (cons nil (cons 0 (cons 0 "tokenizer.ggml.merges exceeds 1,000,000 cap"))))
+      (t (dec-tok-loop fam vocab gpt2-p toks types merges-raw 0 0 0 0 (list 0 0 0 0 0 0 0 0)
+                       (map) nil nil nil))))
+
+  ;; Loop decoding & validating tokens and merges against Appendix A.8 / ampk_validate_tokenizer rules.
+  ;; GGUF token_type: 1=NORMAL, 2=UNKNOWN, 3=CONTROL (flag 1), 4=USER_DEFINED (flag 2), 5=UNUSED, 6=BYTE.
+  (def- dec-tok-loop ((fam i64) (vocab i64) (gpt2-p bool) (toks (list str)) (types (list i64))
+                      (merges-raw (list str)) (id i64) (off i64) (sp-cnt i64) (sp-bytes i64)
+                      (bmask (list i64)) (tmap (map str i64))
+                      (t-acc (list str)) (b-acc (list str)) (sp-acc (list (pair i64 str))))
+    -> (pair bool (pair i64 (pair i64 str)))
+    (if (null toks)
+      (cond
+        ((and (fx<= fam 2) (not (all-256-seen-p bmask)))
+         (cons nil (cons 0 (cons 0 "tokenizer missing one or more single-byte ordinary tokens (0..255)"))))
+        ((and (fx= fam 3) (not (smollm2-ascii-seen-p bmask)))
+         (cons nil (cons 0 (cons 0 "SmolLM2 tokenizer missing printable ASCII or newline single-byte ordinary token"))))
+        ((fx> sp-cnt 1024)
+         (cons nil (cons 0 (cons 0 "tokenizer exceeds 1024 special tokens"))))
+        ((fx> sp-bytes 262144)
+         (cons nil (cons 0 (cons 0 "tokenizer special_bytes exceeds 262144"))))
+        (t (let ((sorted-sp (sort-specials sp-acc)))
+             (if (not (specials-strict-p sorted-sp))
+               (cons nil (cons 0 (cons 0 "duplicate special token text in tokenizer")))
+               (let ((mr (if (null merges-raw)
+                           (cons t (cons "" nil))
+                           (parse-gguf-merges merges-raw gpt2-p tmap 0 (map) nil))))
+                 (if (not (car mr))
+                   (cons nil (cons 0 (cons 0 (car (cdr mr)))))
+                   (let* ((mgs (sort-merges (cdr (cdr mr))))
+                          (nm (len mgs))
+                          (mg-b (enc-merges mgs nil))
+                          ;; Emit Unicode 16.0.0 pre-tokenizer ranges when real merges are present OR the
+                          ;; ordinary vocabulary is purely single-byte (256 tokens); multi-byte vocabs
+                          ;; missing `tokenizer.ggml.merges` stay decode-only (ranges = 0).
+                          (can-tok (and (fx<= fam 3) (or (fx> nm 0) (fx= (fx- vocab sp-cnt) 256))))
+                          (nr (if can-tok (tu/unicode-range-count) 0))
+                          (rb (if (fx> nr 0) (tu/unicode-ranges-bytes) ""))
+                          (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 vocab) (ad/le32 nm) (ad/le32 nr)
+                                                   (ad/le32 off) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
+                          (sec (bytes-concat (list hdr (bytes-concat (reverse t-acc))
+                                                   (enc-sp-idx sorted-sp nil) mg-b rb (bytes-concat (reverse b-acc))))))
+                     (if (fx> (len sec) 50331648)
+                       (cons nil (cons 0 (cons 0 "TOKENIZER section exceeds 48 MiB")))
+                       (cons t (cons nm (cons sp-bytes sec)))))))))))
+      (let* ((raw-s (car toks))
+             (tt (if (null types) 1 (car types))))
+        (if (or (fx< tt 1) (fx> tt 6))
+          (cons nil (cons 0 (cons 0 (cat "invalid tokenizer.ggml.token_type tag " (cat (str tt) (cat " on token " (str id)))))))
+          (let* ((tok-fl (cond ((fx= tt 3) 1) ((fx= tt 4) 2) (t 0)))
+                 (is-sp (fx>= tok-fl 1))
+                 (dr (if (and gpt2-p (not is-sp)) (gpt2-unmap-token raw-s) (cons t raw-s))))
+            (if (not (car dr))
+              (cons nil (cons 0 (cons 0 (cat "token " (cat (str id) (cat ": " (cdr dr)))))))
+              (let* ((bs (cdr dr)) (bl (len bs)))
+                (cond
+                  ((fx> bl 256) (cons nil (cons 0 (cons 0 (cat "token " (cat (str id) " exceeds 256 bytes"))))))
+                  ((and is-sp (fx= bl 0)) (cons nil (cons 0 (cons 0 (cat "empty special token " (str id))))))
+                  ((fx> (fx+ off bl) 50331648) (cons nil (cons 0 (cons 0 "tokenizer blob exceeds 48 MiB"))))
+                  (t (let* ((bm2 (if (and (not is-sp) (fx= bl 1)) (mark-byte-32 bmask (byte bs 0)) bmask))
+                            (tmap2 (if (and (not is-sp) (null (get tmap bs))) (put tmap bs id) tmap)))
+                       (dec-tok-loop fam vocab gpt2-p (cdr toks) (if (null types) nil (cdr types)) merges-raw
+                                     (fx+ id 1) (fx+ off bl)
+                                     (if is-sp (fx+ sp-cnt 1) sp-cnt)
+                                     (if is-sp (fx+ sp-bytes bl) sp-bytes)
+                                     bm2 tmap2
+                                     (cons (cat (ad/le32 off) (cat (ad/le32 bl) (ad/le32 tok-fl))) t-acc)
+                                     (cons bs b-acc)
+                                     (if is-sp (cons (cons id bs) sp-acc) sp-acc))))))))))))
+
+  ;; Encode sorted special-token index array (u32[]).
+  (def- enc-sp-idx ((xs (list (pair i64 str))) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (enc-sp-idx (cdr xs) (cons (ad/le32 (car (car xs))) acc))))
+
+  ;; Collect end-of-sequence stop token IDs across Llama 3, Qwen2/3 and SmolLM2 families.
+  (def- collect-eos-ids ((toks (list str)) (id i64) (acc (list i64))) -> (list i64)
+    (if (null toks)
+      (reverse acc)
+      (let ((s (car toks)))
+        (if (and (or (equal s "<|end_of_text|>") (equal s "<|eot_id|>") (equal s "<|eom_id|>")
+                     (equal s "<|im_end|>") (equal s "<|endoftext|>"))
+                 (not (ad/member-p id acc)))
+          (collect-eos-ids (cdr toks) (fx+ id 1) (cons id acc))
+          (collect-eos-ids (cdr toks) (fx+ id 1) acc)))))
+
+  ;; Encode list of u32 token IDs.
+  (def- enc-u32-list ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (enc-u32-list (cdr xs) (cons (ad/le32 (car xs)) acc))))
+
+  ;; Build META tail with optional EOS array (key 3) and BOS (key 4) token IDs (all validated < vocab).
+  (def- build-meta-tail ((kvs (list gs/GgufKv)) (toks (list str)) (vocab i64)) -> str
+    (let* ((eos (gs/gguf-kv-int kvs "tokenizer.ggml.eos_token_id"))
+           (bos (gs/gguf-kv-int kvs "tokenizer.ggml.bos_token_id"))
+           (seed-eos (if (and (not (null eos)) (fx>= eos 0) (fx< eos vocab)) (list eos) nil))
+           (all-eos (collect-eos-ids toks 0 seed-eos))
+           (e1 (if (not (null all-eos)) (list (cons 3 (enc-u32-list all-eos nil))) nil))
+           (es (if (and (not (null bos)) (fx>= bos 0) (fx< bos vocab)) (append e1 (list (cons 4 (ad/le32 bos)))) e1)))
+      (if (null es) "" (enc-meta-tail es (fx+ 4 (fx* 12 (len es))) nil nil))))
+
+  ;; Encode META tail records + payload blob.
+  (def- enc-meta-tail ((es (list (pair i64 str))) (off i64) (r-acc (list str)) (b-acc (list str))) -> str
+    (if (null es)
+      (bytes-concat (list (ad/le32 (len r-acc)) (bytes-concat (reverse r-acc)) (bytes-concat (reverse b-acc))))
+      (let* ((k (car (car es))) (p (cdr (car es))))
+        (enc-meta-tail (cdr es) (fx+ off (len p))
+                       (cons (cat (ad/le32 k) (cat (ad/le32 off) (ad/le32 (len p)))) r-acc)
+                       (cons p b-acc)))))
+
+  ;; ---- Real Llama 3.2 GGUF upfront validation, multi-span layout, and dtype-aware plan ----
+
+  ;; Destination AMPK dtype after packing: BF16 -> F32, and F16 norms -> F32.
+  (def- dst-dtype-for ((src-dt i64) (is-norm bool)) -> i64
+    (cond
+      ((fx= src-dt 30) 0)
+      ((and is-norm (fx= src-dt 1)) 0)
+      (t src-dt)))
+
+  ;; Destination AMPK layout for a tensor under `wmode` (0=GGUF L0, 1=L1 Q4_0/Q8_0 + L3 K-quant,
+  ;; 2=L2 (8,8) Q4_0/Q8_0 + L3 K-quant). Embeddings with Q4_0/Q8_0 pass wmode=0 for fast row gather.
+  (def- dst-layout-for ((dst-dt i64) (dims (list i64)) (wmode i64)) -> i64
+    (let ((rows (if (null (cdr dims)) 1 (car (cdr dims)))))
+      (cond
+        ((or (fx<= wmode 0) (fx<= rows 1)) 0)
+        ((or (fx= dst-dt 2) (fx= dst-dt 8)) (if (fx= wmode 2) 2 1))
+        ((or (fx= dst-dt 12) (fx= dst-dt 14)) 3)
+        (t 0))))
+
+  ;; Required activation representation for a MATMUL weight dtype: 0=F32, 1=A8_32, 2=A8_256.
+  (def- act-rep-for-dt ((dt i64)) -> i64
+    (cond ((or (fx= dt 0) (fx= dt 1)) 0) ((or (fx= dt 2) (fx= dt 8)) 1) (t 2)))
+
+  ;; Row bytes for activation representation `rep` (0=F32, 1=A8_32=36 B, 2=A8_256=276 B) of width `k`.
+  (def- act-row-bytes ((k i64) (rep i64)) -> i64
+    (cond ((fx= rep 0) (fx* 4 k)) ((fx= rep 1) (fx* (fx/ k 32) 36)) (t (fx* (fx/ k 256) 276))))
+
+  ;; Check tensor exists, has supported dtype, exact expected dims (length & values), and valid nbytes.
+  (def- check-req-tensor ((ts (list gs/GgufTensor)) (name str) (want-dims (list i64)) (norm-only bool))
+    -> (pair bool (pair str (? gs/GgufTensor)))
+    (let ((gt (gs/gguf-find-tensor ts name)))
+      (cond
+        ((null gt) (cons nil (cons (cat "missing required GGUF tensor: " name) nil)))
+        ((not (gs/gguf-supported-dtype-p (gs/gguftensor-dtype gt)))
+         (cons nil (cons (cat "unsupported GGUF tensor type "
+                              (cat (gs/gguf-dtype-name (gs/gguftensor-dtype gt))
+                                   (cat " on tensor '" (cat name "'")))) nil)))
+        ((fx<= (gs/gguftensor-nbytes gt) 0)
+         (cons nil (cons (cat "invalid byte size on GGUF tensor: " name) nil)))
+        ((and norm-only (not (or (fx= (gs/gguftensor-dtype gt) 0) (fx= (gs/gguftensor-dtype gt) 1)
+                                 (fx= (gs/gguftensor-dtype gt) 30))))
+         (cons nil (cons (cat "norm tensor must be F32/F16/BF16: " name) nil)))
+        ((not (equal (gs/gguftensor-dims gt) want-dims))
+         (cons nil (cons (cat "unexpected shape on GGUF tensor: " name) nil)))
+        (t (cons t (cons "" gt))))))
+
+  ;; Build a single-source FetchTask (span/offsets filled in during multi-span placement).
+  (def- mk-single-task ((gt gs/GgufTensor) (is-norm bool) (wmode i64)) -> FetchTask
+    (let* ((sdt (gs/gguftensor-dtype gt))
+           (ddt (dst-dtype-for sdt is-norm))
+           (dims (gs/gguftensor-dims gt))
+           (lay (dst-layout-for ddt dims wmode))
+           (sz (af/tensor-sizes ddt lay dims)))
+      (make-fetchtask 0 (gs/gguftensor-name gt) (gs/gguftensor-offset gt) (gs/gguftensor-nbytes gt)
+                      0 0 sdt ddt lay dims 0 0 (car sz) 0 (cdr sz))))
+
+  ;; Check optional 1D F32/F16/BF16 vector tensor (bias or head norm): returns (ok . (err . (? GgufTensor))).
+  (def- check-opt-vec ((ts (list gs/GgufTensor)) (name str) (dim i64) (required bool))
+    -> (pair bool (pair str (? gs/GgufTensor)))
+    (let ((gt (gs/gguf-find-tensor ts name)))
+      (cond
+        ((null gt)
+         (if required (cons nil (cons (cat "missing required GGUF tensor: " name) nil)) (cons t (cons "" nil))))
+        (t (check-req-tensor ts name (list dim) t)))))
+
+  ;; Append an optional vector tensor task to reversed accumulator and return `(tid . (next-tid . acc))`.
+  (def- push-opt-vec ((gt (? gs/GgufTensor)) (next-tid i64) (acc (list FetchTask)))
+    -> (pair i64 (pair i64 (list FetchTask)))
+    (if (null gt)
+      (cons -1 (cons next-tid acc))
+      (cons next-tid (cons (fx+ next-tid 1) (cons (mk-single-task gt t 0) acc)))))
+
+  ;; Build all layers' FetchTasks and exact LayerSlots (supporting split gate+up, Qwen2.5 required Q/K/V biases,
+  ;; and Qwen3 required Q/K per-head norms). Returns `(ok . (err . (tasks . slots)))`.
+  (def- build-layer-tasks ((ts (list gs/GgufTensor)) (l i64) (nl i64) (arch-id i64) (emb i64) (ffn i64)
+                           (qdim i64) (kvdim i64) (hd i64) (wmode i64) (next-tid i64)
+                           (t-acc (list FetchTask)) (s-acc (list LayerSlots)))
+    -> (pair bool (pair str (pair (list FetchTask) (list LayerSlots))))
+    (if (fx>= l nl)
+      (cons t (cons "" (cons (reverse t-acc) (reverse s-acc))))
+      (let* ((p (cat "blk." (cat (str l) ".")))
+             (need-qkv-bias (fx= arch-id 2))
+             (need-qk-norm (fx= arch-id 3))
+             (r-an (check-req-tensor ts (cat p "attn_norm.weight") (list emb) t))
+             (r-q (if (car r-an) (check-req-tensor ts (cat p "attn_q.weight") (list emb qdim) nil) r-an))
+             (r-k (if (car r-q) (check-req-tensor ts (cat p "attn_k.weight") (list emb kvdim) nil) r-q))
+             (r-v (if (car r-k) (check-req-tensor ts (cat p "attn_v.weight") (list emb kvdim) nil) r-k))
+             (r-o (if (car r-v) (check-req-tensor ts (cat p "attn_output.weight") (list qdim emb) nil) r-v))
+             (r-fn (if (car r-o) (check-req-tensor ts (cat p "ffn_norm.weight") (list emb) t) r-o))
+             (r-dn (if (car r-fn) (check-req-tensor ts (cat p "ffn_down.weight") (list ffn emb) nil) r-fn))
+             (r-bq (if (car r-dn) (check-opt-vec ts (cat p "attn_q.bias") qdim need-qkv-bias) r-dn))
+             (r-bk (if (car r-bq) (check-opt-vec ts (cat p "attn_k.bias") kvdim need-qkv-bias) r-bq))
+             (r-bv (if (car r-bk) (check-opt-vec ts (cat p "attn_v.bias") kvdim need-qkv-bias) r-bk))
+             (r-qn (if (car r-bv) (check-opt-vec ts (cat p "attn_q_norm.weight") hd need-qk-norm) r-bv))
+             (r-kn (if (car r-qn) (check-opt-vec ts (cat p "attn_k_norm.weight") hd need-qk-norm) r-qn)))
+        (if (not (car r-kn))
+          (cons nil (cons (car (cdr r-kn)) (cons nil nil)))
+          (let ((r-gu (build-ffn-gu-task ts p emb ffn wmode)))
+            (if (not (car r-gu))
+              (cons nil (cons (car (cdr r-gu)) (cons nil nil)))
+              (let ((an (cdr (cdr r-an))) (q (cdr (cdr r-q))) (k (cdr (cdr r-k))) (v (cdr (cdr r-v)))
+                    (o (cdr (cdr r-o))) (fn (cdr (cdr r-fn))) (dn (cdr (cdr r-dn))) (gu (cdr (cdr r-gu))))
+                (if (or (null an) (null q) (null k) (null v) (null o) (null fn) (null dn) (null gu))
+                  (cons nil (cons "internal null layer tensor" (cons nil nil)))
+                  (let* ((t8 (cons (mk-single-task dn nil wmode)
+                                   (cons gu
+                                         (cons (mk-single-task fn t 0)
+                                               (cons (mk-single-task o nil wmode)
+                                                     (cons (mk-single-task v nil wmode)
+                                                           (cons (mk-single-task k nil wmode)
+                                                                 (cons (mk-single-task q nil wmode)
+                                                                       (cons (mk-single-task an t 0) t-acc)))))))))
+                         (p-bq (push-opt-vec (cdr (cdr r-bq)) (fx+ next-tid 8) t8))
+                         (p-bk (push-opt-vec (cdr (cdr r-bk)) (car (cdr p-bq)) (cdr (cdr p-bq))))
+                         (p-bv (push-opt-vec (cdr (cdr r-bv)) (car (cdr p-bk)) (cdr (cdr p-bk))))
+                         (p-qn (push-opt-vec (cdr (cdr r-qn)) (car (cdr p-bv)) (cdr (cdr p-bv))))
+                         (p-kn (push-opt-vec (cdr (cdr r-kn)) (car (cdr p-qn)) (cdr (cdr p-qn))))
+                         (slot (make-layerslots next-tid (fx+ next-tid 1) (fx+ next-tid 2) (fx+ next-tid 3)
+                                                (fx+ next-tid 4) (fx+ next-tid 5) (fx+ next-tid 6) (fx+ next-tid 7)
+                                                (car p-bq) (car p-bk) (car p-bv) (car p-qn) (car p-kn))))
+                    (build-layer-tasks ts (fx+ l 1) nl arch-id emb ffn qdim kvdim hd wmode
+                                       (car (cdr p-kn)) (cdr (cdr p-kn)) (cons slot s-acc)))))))))))
+
+  ;; Build FFN gate+up FetchTask: prefers split `ffn_gate.weight` + `ffn_up.weight`
+  ;; (fusing rows `[gate || up]`), falling back to pre-fused `ffn_gate_up.weight` if present.
+  (def- build-ffn-gu-task ((ts (list gs/GgufTensor)) (p str) (emb i64) (ffn i64) (wmode i64))
+    -> (pair bool (pair str (? FetchTask)))
+    (let ((g (gs/gguf-find-tensor ts (cat p "ffn_gate.weight")))
+          (u (gs/gguf-find-tensor ts (cat p "ffn_up.weight"))))
+      (if (and (not (null g)) (not (null u)))
+        (let ((rg (check-req-tensor ts (cat p "ffn_gate.weight") (list emb ffn) nil))
+              (ru (check-req-tensor ts (cat p "ffn_up.weight") (list emb ffn) nil)))
+          (cond
+            ((not (car rg)) (cons nil (cons (car (cdr rg)) nil)))
+            ((not (car ru)) (cons nil (cons (car (cdr ru)) nil)))
+            ((not (fx= (gs/gguftensor-dtype g) (gs/gguftensor-dtype u)))
+             (cons nil (cons (cat "mismatched dtypes on split gate/up in " p) nil)))
+            (t (let* ((sdt (gs/gguftensor-dtype g))
+                      (ddt (dst-dtype-for sdt nil))
+                      (dims (list emb (fx* 2 ffn)))
+                      (lay (dst-layout-for ddt dims wmode))
+                      (sz (af/tensor-sizes ddt lay dims)))
+                 (cons t (cons "" (make-fetchtask 1 (cat p "ffn_gate+up.weight")
+                                                  (gs/gguftensor-offset g) (gs/gguftensor-nbytes g)
+                                                  (gs/gguftensor-offset u) (gs/gguftensor-nbytes u)
+                                                  sdt ddt lay dims 0 0 (car sz) 0 (cdr sz))))))))
+        (let ((rf (check-req-tensor ts (cat p "ffn_gate_up.weight") (list emb (fx* 2 ffn)) nil)))
+          (if (not (car rf))
+            (cons nil (cons (cat "missing required GGUF tensors: " (cat p "ffn_gate.weight and ffn_up.weight")) nil))
+            (let ((gt (cdr (cdr rf))))
+              (if (null gt)
+                (cons nil (cons "null ffn_gate_up" nil))
+                (cons t (cons "" (mk-single-task gt nil wmode))))))))))
+
+  ;; Assign multi-span indices (<= 1 GiB/span) and exact WEIGHTS offsets to all tasks in tensor order.
+  ;; Returns (ok . (err . (spans . placed-tasks))).
+  (def- place-weight-spans ((ts (list FetchTask)) (span i64) (sbase i64) (cur i64)
+                            (spans (list (pair i64 i64))) (acc (list FetchTask))) -> (pair bool (pair str (pair (list (pair i64 i64)) (list FetchTask))))
+    (if (null ts)
+      (let* ((sz (ad/align-up (fx- cur sbase) 16384))
+             (all-sp (reverse (cons (cons sbase (if (fx= sz 0) 16384 sz)) spans))))
+        (cons t (cons "" (cons all-sp (reverse acc)))))
+      (let* ((t0 (car ts))
+             (ql (fetchtask-qlen t0))
+             (sl (fetchtask-slen t0))
+             (q0 (ad/align-up cur 64))
+             (qe (fx+ q0 ql))
+             (s0 (if (fx= sl 0) 0 (ad/align-up qe 64)))
+             (end0 (if (fx= sl 0) qe (fx+ s0 sl)))
+             (used (ad/align-up (fx- end0 sbase) 16384)))
+        (cond
+          ((fx> used 1073741824)
+           (cond
+             ((fx= cur sbase)
+              (cons nil (cons (cat "single tensor exceeds 1 GiB span limit: " (fetchtask-name t0)) (cons nil nil))))
+             ((fx>= (fx+ span 1) 1024)
+              (cons nil (cons "package exceeds 1024 spans" (cons nil nil))))
+             (t
+              (let* ((prev-sz (ad/align-up (fx- cur sbase) 16384))
+                     (nbase (fx+ sbase prev-sz)))
+                (place-weight-spans ts (fx+ span 1) nbase nbase (cons (cons sbase prev-sz) spans) acc)))))
+          (t (place-weight-spans (cdr ts) span sbase end0 spans
+                                 (cons (make-fetchtask (fetchtask-kind t0) (fetchtask-name t0)
+                                                       (fetchtask-off1 t0) (fetchtask-len1 t0)
+                                                       (fetchtask-off2 t0) (fetchtask-len2 t0)
+                                                       (fetchtask-src-dtype t0) (fetchtask-dst-dtype t0)
+                                                       (fetchtask-layout t0) (fetchtask-dims t0)
+                                                       span q0 ql s0 sl) acc)))))))
+
+  ;; Encode TENSORS section directly from placed FetchTasks + spans (no payload bytes needed).
+  (def- encode-tensors-from-tasks ((ts (list FetchTask)) (spans (list (pair i64 i64)))) -> str
+    (cat (cat (ad/le32 (len ts)) (cat (ad/le32 (len spans)) (ad/le64 0)))
+         (cat (enc-task-entries ts 0 nil) (enc-span-entries spans nil))))
+
+  ;; Encode 64-byte TENSORS entries from FetchTasks.
+  (def- enc-task-entries ((ts (list FetchTask)) (i i64) (acc (list str))) -> str
+    (if (null ts)
+      (bytes-concat (reverse acc))
+      (let* ((t0 (car ts)) (ds (fetchtask-dims t0))
+             (d0 (if (null ds) 1 (car ds)))
+             (d1 (if (or (null ds) (null (cdr ds))) 1 (cadr ds)))
+             (e (bytes-concat (list (ad/le32 i) (ad/le16 (fetchtask-dst-dtype t0)) (ad/le16 (fetchtask-layout t0))
+                                    (ad/le32 (len ds)) (ad/le32 (fetchtask-span t0))
+                                    (ad/le32 d0) (ad/le32 d1) (ad/le32 1) (ad/le32 1)
+                                    (ad/le64 (fetchtask-qoff t0)) (ad/le64 (fetchtask-qlen t0))
+                                    (ad/le64 (fetchtask-soff t0)) (ad/le64 (fetchtask-slen t0))))))
+        (enc-task-entries (cdr ts) (fx+ i 1) (cons e acc)))))
+
+  ;; Encode 16-byte span entries.
+  (def- enc-span-entries ((ss (list (pair i64 i64))) (acc (list str))) -> str
+    (if (null ss)
+      (bytes-concat (reverse acc))
+      (enc-span-entries (cdr ss) (cons (cat (ad/le64 (car (car ss))) (ad/le64 (cdr (car ss)))) acc))))
+
+  ;; Build tensor views directly from FetchTasks.
+  (def- build-task-views ((ts (list FetchTask)) (tid i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (null ts)
+      (reverse acc)
+      (let* ((t0 (car ts))
+             (dt (fetchtask-dst-dtype t0)) (lay (fetchtask-layout t0)) (ds (fetchtask-dims t0))
+             (d0 (car ds)) (rows (if (null (cdr ds)) 1 (cadr ds)))
+             (rb (if (fx= lay 0) (fx* (fx/ d0 (ad/block-elems dt)) (ad/block-bytes dt)) 0)))
+        (build-task-views (cdr ts) (fx+ tid 1)
+                          (cons (af/make-ampkview (fxor tid 2147483648) 0 0 rb rb rows) acc)))))
+
+  ;; Index FetchTask list.
+  (def- nth-task ((ts (list FetchTask)) (i i64)) -> FetchTask
+    (if (fx<= i 0) (car ts) (nth-task (cdr ts) (fx- i 1))))
+
+  ;; Check max source byte extent across all GGUF tasks (including optional rope_freqs).
+  (def- max-src-extent ((ts (list FetchTask)) (acc i64)) -> i64
+    (if (null ts)
+      acc
+      (let* ((t0 (car ts))
+             (e1 (if (or (fx= (fetchtask-kind t0) 0) (fx= (fetchtask-kind t0) 1))
+                   (fx+ (fetchtask-off1 t0) (fetchtask-len1 t0)) 0))
+             (e2 (if (fx= (fetchtask-kind t0) 1) (fx+ (fetchtask-off2 t0) (fetchtask-len2 t0)) 0))
+             (m1 (if (fx> e1 acc) e1 acc))
+             (m2 (if (fx> e2 m1) e2 m1)))
+        (max-src-extent (cdr ts) m2))))
+
+  ;; Check K-quant divisibility (`k % 256 == 0`) if any projection uses Q4_K/Q6_K.
+  (def- check-kquant-dims ((ts (list FetchTask)) (emb i64) (qdim i64) (ffn i64)) -> (? str)
+    (if (null ts)
+      nil
+      (let* ((t0 (car ts)) (dt (fetchtask-dst-dtype t0)) (d0 (car (fetchtask-dims t0))))
+        (if (and (or (fx= dt 12) (fx= dt 14)) (not (fx= (fxmod d0 256) 0)))
+          (cat "K-quant tensor requires inner dim multiple of 256: " (fetchtask-name t0))
+          (check-kquant-dims (cdr ts) emb qdim ffn)))))
+
+  ;; Check EVERY tensor in the GGUF directory has a supported dtype (Section 9.1), even extra tensors.
+  (def- check-all-gguf-dtypes ((ts (list gs/GgufTensor))) -> (? str)
+    (if (null ts)
+      nil
+      (let ((t0 (car ts)))
+        (if (gs/gguf-supported-dtype-p (gs/gguftensor-dtype t0))
+          (check-all-gguf-dtypes (cdr ts))
+          (cat "unsupported GGUF tensor type "
+               (cat (gs/gguf-dtype-name (gs/gguftensor-dtype t0))
+                    (cat " on tensor '" (cat (gs/gguftensor-name t0) "'"))))))))
+
+  ;; Index LayerSlots list.
+  (def- nth-slot ((ss (list LayerSlots)) (i i64)) -> LayerSlots
+    (if (fx<= i 0) (car ss) (nth-slot (cdr ss) (fx- i 1))))
+
+  ;; Pack a layer's activation-representation signature so grouped plans (> 96 layers) NEVER share
+  ;; a logical buffer ID across incompatible activation representations or strides (Section 6.2).
+  (def- layer-rep-sig ((rq i64) (rk i64) (rv i64) (ro i64) (rgu i64) (rdn i64)) -> i64
+    (fx+ rq (fx* 4 (fx+ rk (fx* 4 (fx+ rv (fx* 4 (fx+ ro (fx* 4 (fx+ rgu (fx* 4 rdn)))))))))))
+
+  ;; Update pure `(map i64 i64)` with `max(existing, val)`.
+  (def- map-put-max ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64)
+    (let ((old (get m k)))
+      (if (or (null old) (fx> v old)) (put m k v) m)))
+
+  ;; Build pure `(map i64 i64)` mapping view id -> target buffer id (non-tensor views only).
+  (def- index-view-bufs ((vs (list af/AmpkView)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null vs)
+      m
+      (let ((tgt (af/ampkview-target (car vs))))
+        (index-view-bufs (cdr vs) (fx+ i 1) (if (fx< tgt 2147483648) (put m i tgt) m)))))
+
+  ;; Single-pass O(nops) live-interval derivation across all ops; returns `(lo-map . hi-map)`.
+  (def- derive-all-intervals ((ops (list af/AmpkOp)) (vmap (map i64 i64)) (idx i64)
+                              (lom (map i64 i64)) (him (map i64 i64)))
+    -> (pair (map i64 i64) (map i64 i64))
+    (if (null ops)
+      (cons lom him)
+      (let ((p (record-op-vids (af/ampkop-views (car ops)) vmap idx lom him)))
+        (derive-all-intervals (cdr ops) vmap (fx+ idx 1) (car p) (cdr p)))))
+
+  ;; Record op index `idx` on every buffer referenced by `vids`.
+  (def- record-op-vids ((vids (list i64)) (vmap (map i64 i64)) (idx i64)
+                        (lom (map i64 i64)) (him (map i64 i64)))
+    -> (pair (map i64 i64) (map i64 i64))
+    (if (null vids)
+      (cons lom him)
+      (let ((bid (get vmap (car vids))))
+        (if (null bid)
+          (record-op-vids (cdr vids) vmap idx lom him)
+          (let* ((lo2 (if (null (get lom bid)) (put lom bid idx) lom))
+                 (hi2 (put him bid idx)))
+            (record-op-vids (cdr vids) vmap idx lo2 hi2))))))
+
+  ;; Build dense BufReq list for buffer IDs `b .. nb-1` from `sz-map`, `lo-map`, `hi-map`.
+  (def- make-derived-reqs ((b i64) (nb i64) (p-cap i64) (szm (map i64 i64))
+                           (lom (map i64 i64)) (him (map i64 i64)) (acc (list BufReq))) -> (list BufReq)
+    (if (fx>= b nb)
+      (reverse acc)
+      (let* ((rb0 (get szm b)) (rb (if (null rb0) 64 rb0))
+             (lo0 (get lom b)) (lo (if (null lo0) 0 lo0))
+             (hi0 (get him b)) (hi (if (null hi0) 0 hi0))
+             (sz (ad/align-up (fx* p-cap rb) 64)))
+        (make-derived-reqs (fx+ b 1) nb p-cap szm lom him (cons (make-bufreq b nil sz 6 lo hi) acc)))))
+
+  ;; Build per-layer buffer views, buffer sizes, and ops across Llama, Qwen2.5, Qwen3 and SmolLM2.
+  (def- build-text-plan ((all-ts (list FetchTask)) (slots (list LayerSlots)) (nl i64) (emb i64) (ffn i64)
+                         (heads i64) (kvh i64) (hd i64) (vocab i64) (tmax i64) (p-cap i64)
+                         (rope-mode i64) (eps-bits i64) (tied-out bool))
+    -> (pair bool (pair str (pair (list af/AmpkView) (pair (list af/AmpkOp) (pair i64 (list af/AmpkBuffer))))))
+    (let* ((tv (build-task-views all-ts 0 nil))
+           (bv0 (len tv))
+           (out-tid (if tied-out 0 4))
+           (x-groups (fx+ (fx/ (fx- nl 1) 32) 1))
+           (grp-stride (if (fx<= nl 96) 1 16))
+           (base-t (fx+ 5 x-groups))
+           (first-lay-vid (fx+ (fx+ bv0 1) x-groups))
+           (sc-bits (f64-to-f32-rne-bits (mp/rsqrt (f64 hd))))
+           (qdim (fx* heads hd)) (kvdim (fx* kvh hd))
+           (st (emit-all-layers all-ts slots 0 nl grp-stride (map) base-t first-lay-vid
+                                bv0 emb ffn heads kvh hd qdim kvdim rope-mode eps-bits sc-bits nil nil (map))))
+      (if (not (car st))
+        (cons nil (cons (car (cdr st)) (cons nil (cons nil (cons 0 nil)))))
+        (let* ((nbufs (car (cdr (cdr st))))
+               (lay-bvs (car (cdr (cdr (cdr st)))))
+               (lay-ops (car (cdr (cdr (cdr (cdr st))))))
+               (szm (cdr (cdr (cdr (cdr (cdr st))))))
+               (bvs-tok (list (af/make-ampkview 0 1 0 4 4 0)))
+               (bvs-x (make-x-views 0 x-groups (fx* 4 emb) nil))
+               (views (append tv (append bvs-tok (append bvs-x lay-bvs))))
+               (v-tok bv0) (v-x0 (fx+ bv0 1)) (v-xlast (fx+ bv0 x-groups))
+               (op-emb (af/make-ampkop 1 0 (list 0 v-tok v-x0) nil 0 0))
+               (op-end (list (af/make-ampkop 2 0 (list v-xlast 3 v-xlast) (list emb) eps-bits 0)
+                             (af/make-ampkop 21 0 (list v-xlast out-tid) nil 0 0)))
+               (ops (append (cons op-emb lay-ops) op-end))
+               (nops (len ops))
+               (vmap (index-view-bufs views 0 (map)))
+               (ivs (derive-all-intervals ops vmap 0 (map) (map)))
+               (samp-sz (fx+ (fx* 12 vocab) (fx/ (fx+ vocab 7) 8)))
+               (role-reqs (list (make-bufreq 0 t (fx* 4 p-cap) 6 0 nops)
+                                (make-bufreq 1 t (fx* 4 vocab) 6 0 nops)
+                                (make-bufreq 2 t (fx* 4 tmax) 6 0 nops)
+                                (make-bufreq 3 t samp-sz 6 0 nops)
+                                (make-bufreq 4 t 1572864 6 0 nops)))
+               (szm-x (fill-x-szs 0 x-groups (fx* 4 emb) szm))
+               (nonp-reqs (make-derived-reqs 5 nbufs p-cap szm-x (car ivs) (cdr ivs) nil))
+               (pr (plan-static-buffers (append role-reqs nonp-reqs)))
+               (pp (cdr (cdr pr))))
+          (if (or (not (car pr)) (null pp))
+            (cons nil (cons (car (cdr pr)) (cons nil (cons nil (cons 0 nil)))))
+            (cons t (cons "" (cons views (cons ops (cons (placedplan-region pp) (placedplan-buffers pp)))))))))))
+
+  ;; Build a MATMUL op with optional F32 bias tensor `tid-b` (-1 for none).
+  (def- mk-mm-op ((tid-w i64) (v-in i64) (v-out i64) (tid-b i64)) -> af/AmpkOp
+    (if (fx>= tid-b 0)
+      (af/make-ampkop 6 4 (list tid-w v-in v-out tid-b) nil 0 0)
+      (af/make-ampkop 6 0 (list tid-w v-in v-out) nil 0 0)))
+
+  ;; Populate residual x buffer row-bytes into `szm`.
+  (def- fill-x-szs ((i i64) (n i64) (rb i64) (szm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i n) szm (fill-x-szs (fx+ i 1) n rb (put szm (fx+ 5 i) rb))))
+
+  ;; Build views for residual x buffers `5 .. 5+x-groups-1`.
+  (def- make-x-views ((i i64) (n i64) (rb i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (fx>= i n)
+      (reverse acc)
+      (make-x-views (fx+ i 1) n rb (cons (af/make-ampkview (fx+ 5 i) 1 0 rb rb 0) acc))))
+
+  ;; Pick the Q/K/V activation view matching representation `r` (0=vxa, 1=vxa1, 2=vxa2).
+  (def- pick-qkv-view ((r i64) (vxa i64) (vxa1 i64) (vxa2 i64)) -> i64
+    (cond ((fx= r 1) vxa1) ((fx= r 2) vxa2) (t vxa)))
+
+  ;; Emit per-layer views, ops (including mixed Q/K/V activation quantization, optional Q/K/V biases,
+  ;; and Qwen3 Q/K HEAD_RMSNORM), and dense buffer map. Reuses buffer groups by `(window, signature)` via
+  ;; `win-map` (reset every `gstride` layers) so alternating mixed-dtype layers above 96 stay well under 1,024 buffers.
+  (def- emit-all-layers ((all-ts (list FetchTask)) (slots (list LayerSlots)) (l i64) (nl i64) (gstride i64)
+                         (win-map (map i64 i64)) (next-bid i64) (next-vid i64)
+                         (bv0 i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64) (qdim i64) (kvdim i64)
+                         (rope-mode i64) (eps-bits i64) (sc-bits i64)
+                         (bv-acc (list af/AmpkView)) (op-acc (list af/AmpkOp)) (szm (map i64 i64)))
+    -> (pair bool (pair str (pair i64 (pair (list af/AmpkView) (pair (list af/AmpkOp) (map i64 i64))))))
+    (if (fx>= l nl)
+      (cons t (cons "" (cons next-bid (cons (reverse bv-acc) (cons (reverse op-acc) szm)))))
+      (let* ((sl (nth-slot slots l))
+             (rq (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-q sl)))))
+             (rk (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-k sl)))))
+             (rv (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-v sl)))))
+             (ro (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-o sl)))))
+             (rgu (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-gu sl)))))
+             (rdn (act-rep-for-dt (fetchtask-dst-dtype (nth-task all-ts (layerslots-tid-dn sl)))))
+             (mixed-qkv (or (not (fx= rq rk)) (not (fx= rq rv))))
+             (qkv-r0 (if mixed-qkv 0 rq))
+             (need-q1 (and mixed-qkv (or (fx= rq 1) (fx= rk 1) (fx= rv 1))))
+             (need-q2 (and mixed-qkv (or (fx= rq 2) (fx= rk 2) (fx= rv 2))))
+             (need-oa (not (fx= ro 0)))
+             (sig (layer-rep-sig rq rk rv ro rgu rdn))
+             (wmap0 (if (fx= (fxmod l gstride) 0) (map) win-map))
+             (existing-b0 (get wmap0 sig))
+             (new-grp (null existing-b0))
+             (xg (fx/ l 32))
+             (xg-next (if (and (fx< (fx+ l 1) nl) (fx= (fxmod (fx+ l 1) 32) 0)) (fx+ xg 1) xg))
+             (vx (fx+ (fx+ bv0 1) xg)) (vx-out (fx+ (fx+ bv0 1) xg-next))
+             (n-extra (fx+ (if need-oa 1 0) (fx+ (if need-q1 1 0) (if need-q2 1 0))))
+             (b0 (if (null existing-b0) next-bid existing-b0))
+             (nbid2 (if new-grp (fx+ b0 (fx+ 9 n-extra)) next-bid))
+             (wmap1 (if new-grp (put wmap0 sig b0) wmap0))
+             (rb-qkv (act-row-bytes emb qkv-r0)) (rb-q (fx* 4 qdim)) (rb-kv (fx* 4 kvdim))
+             (rb-oa (act-row-bytes qdim ro)) (rb-emb (fx* 4 emb))
+             (rb-fna (act-row-bytes emb rgu)) (rb-gu (fx* 8 ffn)) (rb-sw (act-row-bytes ffn rdn))
+             (rb-q1 (act-row-bytes emb 1)) (rb-q2 (act-row-bytes emb 2))
+             (b-oa (fx+ b0 9))
+             (b-q1 (fx+ b-oa (if need-oa 1 0)))
+             (b-q2 (fx+ b-q1 (if need-q1 1 0)))
+             (sz1 (map-put-max (map-put-max (map-put-max (map-put-max szm b0 rb-qkv) (fx+ b0 1) rb-q)
+                                            (fx+ b0 2) rb-kv) (fx+ b0 3) rb-kv))
+             (sz2 (map-put-max (map-put-max (map-put-max (map-put-max (map-put-max sz1 (fx+ b0 4) rb-emb)
+                                                                      (fx+ b0 5) rb-fna)
+                                                         (fx+ b0 6) rb-gu)
+                                            (fx+ b0 7) rb-sw) (fx+ b0 8) rb-emb))
+             (sz3 (if need-oa (map-put-max sz2 b-oa rb-oa) sz2))
+             (sz4 (if need-q1 (map-put-max sz3 b-q1 rb-q1) sz3))
+             (sz5 (if need-q2 (map-put-max sz4 b-q2 rb-q2) sz4))
+             (base-bvs (list (af/make-ampkview b0 1 0 rb-qkv rb-qkv 0)
+                             (af/make-ampkview (fx+ b0 1) 1 0 rb-q rb-q 0)
+                             (af/make-ampkview (fx+ b0 2) 1 0 rb-kv rb-kv 0)
+                             (af/make-ampkview (fx+ b0 3) 1 0 rb-kv rb-kv 0)
+                             (af/make-ampkview (fx+ b0 4) 1 0 rb-emb rb-emb 0)
+                             (af/make-ampkview (fx+ b0 5) 1 0 rb-fna rb-fna 0)
+                             (af/make-ampkview (fx+ b0 6) 1 0 rb-gu rb-gu 0)
+                             (af/make-ampkview (fx+ b0 7) 1 0 rb-sw rb-sw 0)
+                             (af/make-ampkview (fx+ b0 8) 1 0 rb-emb rb-emb 0)))
+             (ext-bvs (append (if need-oa (list (af/make-ampkview b-oa 1 0 rb-oa rb-oa 0)) nil)
+                              (append (if need-q1 (list (af/make-ampkview b-q1 1 0 rb-q1 rb-q1 0)) nil)
+                                      (if need-q2 (list (af/make-ampkview b-q2 1 0 rb-q2 rb-q2 0)) nil))))
+             (nbvs (append base-bvs ext-bvs))
+             (vxa next-vid) (vq (fx+ next-vid 1)) (vk (fx+ next-vid 2)) (vv (fx+ next-vid 3))
+             (vta (fx+ next-vid 4)) (vxf (fx+ next-vid 5)) (vgu (fx+ next-vid 6))
+             (vsw (fx+ next-vid 7)) (vtf (fx+ next-vid 8))
+             (voa (fx+ next-vid 9))
+             (vxa1 (fx+ voa (if need-oa 1 0)))
+             (vxa2 (fx+ vxa1 (if need-q1 1 0)))
+             (nvid2 (fx+ next-vid (fx+ 9 n-extra)))
+             (v-in-q (if mixed-qkv (pick-qkv-view rq vxa vxa1 vxa2) vxa))
+             (v-in-k (if mixed-qkv (pick-qkv-view rk vxa vxa1 vxa2) vxa))
+             (v-in-v (if mixed-qkv (pick-qkv-view rv vxa vxa1 vxa2) vxa))
+             (q-ops (append (if need-q1 (list (af/make-ampkop 5 1 (list vxa vxa1) (list emb) 0 0)) nil)
+                            (if need-q2 (list (af/make-ampkop 5 2 (list vxa vxa2) (list emb) 0 0)) nil)))
+             (hn-ops (append (if (fx>= (layerslots-tid-qn sl) 0)
+                               (list (af/make-ampkop 4 0 (list vq (layerslots-tid-qn sl)) (list heads) eps-bits 0))
+                               nil)
+                             (if (fx>= (layerslots-tid-kn sl) 0)
+                               (list (af/make-ampkop 4 0 (list vk (layerslots-tid-kn sl)) (list kvh) eps-bits 0))
+                               nil)))
+             (o-ops (if (not need-oa)
+                      (list (af/make-ampkop 6 0 (list (layerslots-tid-o sl) vq vta) nil 0 0))
+                      (list (af/make-ampkop 5 ro (list vq voa) (list qdim) 0 0)
+                            (af/make-ampkop 6 0 (list (layerslots-tid-o sl) voa vta) nil 0 0))))
+             (pre-ops (append (cons (af/make-ampkop 2 qkv-r0 (list vx (layerslots-tid-an sl) vxa) (list emb) eps-bits 0) q-ops)
+                              (list (mk-mm-op (layerslots-tid-q sl) v-in-q vq (layerslots-tid-bq sl))
+                                    (mk-mm-op (layerslots-tid-k sl) v-in-k vk (layerslots-tid-bk sl))
+                                    (mk-mm-op (layerslots-tid-v sl) v-in-v vv (layerslots-tid-bv sl)))))
+             (att-ops (list (af/make-ampkop 18 0 (list vq 1 2) (list heads rope-mode) 0 0)
+                            (af/make-ampkop 19 8 (list vk vv 1 2) (list l) 0 0)
+                            (af/make-ampkop 20 0 (list vq vq) (list l 0) sc-bits 0)))
+             (ffn-ops (list (af/make-ampkop 7 0 (list vx vta vx) (list emb) 0 0)
+                            (af/make-ampkop 2 rgu (list vx (layerslots-tid-fn sl) vxf) (list emb) eps-bits 0)
+                            (af/make-ampkop 6 0 (list (layerslots-tid-gu sl) vxf vgu) nil 0 0)
+                            (af/make-ampkop 10 rdn (list vgu vsw) (list ffn) 0 0)
+                            (af/make-ampkop 6 0 (list (layerslots-tid-dn sl) vsw vtf) nil 0 0)
+                            (af/make-ampkop 7 0 (list vx vtf vx-out) (list emb) 0 0)))
+             (l-ops (append pre-ops (append hn-ops (append att-ops (append o-ops ffn-ops))))))
+        (emit-all-layers all-ts slots (fx+ l 1) nl gstride wmap1 nbid2 nvid2
+                         bv0 emb ffn heads kvh hd qdim kvdim rope-mode eps-bits sc-bits
+                         (rev-push-views nbvs bv-acc) (rev-push-ops l-ops op-acc) sz5))))
+
+  ;; Detect supported text architecture & strictly whitelist `tokenizer.ggml.pre` against architecture:
+  ;; returns `(ok . (err . (arch-id . (tok-fam . (rope-mode . kv-pfx)))))`.
+  (def- detect-text-arch ((kvs (list gs/GgufKv)))
+    -> (pair bool (pair str (pair i64 (pair i64 (pair i64 str)))))
+    (let* ((akv (gs/gguf-find-kv kvs "general.architecture"))
+           (arch (if (and (not (null akv)) (fx= (gs/ggufkv-vtype akv) 8)) (gs/ggufkv-sval akv) ""))
+           (pkv (gs/gguf-find-kv kvs "tokenizer.ggml.pre"))
+           (pre (if (and (not (null pkv)) (fx= (gs/ggufkv-vtype pkv) 8)) (gs/ggufkv-sval pkv) ""))
+           (pre-bad-t (and (not (null pkv)) (not (fx= (gs/ggufkv-vtype pkv) 8))))
+           (mg-kv (gs/gguf-find-kv kvs "tokenizer.ggml.merges"))
+           (has-mg (not (null mg-kv))))
+      (cond
+        (pre-bad-t
+         (cons nil (cons "tokenizer.ggml.pre must be a GGUF string" (cons 0 (cons 0 (cons 0 ""))))))
+        ((and (equal arch "llama") (or (equal pre "smollm") (equal pre "smollm2")))
+         (cons t (cons "" (cons 4 (cons 3 (cons 1 "llama."))))))
+        ((equal arch "smollm2")
+         (cond
+           ((or (equal pre "smollm") (equal pre "smollm2") (and (equal pre "") (not has-mg)))
+            (let ((pfx (if (not (null (gs/gguf-find-kv kvs "smollm2.block_count"))) "smollm2." "llama.")))
+              (cons t (cons "" (cons 4 (cons 3 (cons 1 pfx)))))))
+           (t (cons nil (cons (cat "unsupported tokenizer.ggml.pre for smollm2: '" (cat pre "'"))
+                              (cons 0 (cons 0 (cons 0 ""))))))))
+        ((equal arch "llama")
+         (cond
+           ((or (equal pre "llama-bpe") (equal pre "llama3") (equal pre "llama-v3")
+                (and (equal pre "") (not has-mg)))
+            (cons t (cons "" (cons 1 (cons 1 (cons 1 "llama."))))))
+           ((equal pre "")
+            (cons nil (cons "llama GGUF with tokenizer.ggml.merges requires explicit tokenizer.ggml.pre (e.g. 'llama-bpe' or 'smollm')"
+                            (cons 0 (cons 0 (cons 0 ""))))))
+           (t (cons nil (cons (cat "unsupported tokenizer.ggml.pre for llama: '" (cat pre "'"))
+                              (cons 0 (cons 0 (cons 0 ""))))))))
+        ((or (equal arch "qwen2") (equal arch "qwen3"))
+         (let ((aid (if (equal arch "qwen2") 2 3))
+               (pfx (if (equal arch "qwen2") "qwen2." "qwen3.")))
+           (cond
+             ((or (equal pre "qwen2") (equal pre "deepseek-r1-qwen") (and (equal pre "") (not has-mg)))
+              (cons t (cons "" (cons aid (cons 2 (cons 2 pfx))))))
+             ((equal pre "")
+              (cons nil (cons (cat arch " GGUF with tokenizer.ggml.merges requires explicit tokenizer.ggml.pre ('qwen2')")
+                              (cons 0 (cons 0 (cons 0 ""))))))
+             (t (cons nil (cons (cat "unsupported tokenizer.ggml.pre for " (cat arch (cat ": '" (cat pre "'"))))
+                                (cons 0 (cons 0 (cons 0 "")))))))))
+        (t (cons nil (cons (cat "unsupported GGUF general.architecture: '" (cat arch "'"))
+                           (cons 0 (cons 0 (cons 0 "")))))))))
+
+  ;; True when `hd` is in the Appendix A.7 allowlist `{32, 64, 80, 96, 128, 256}`.
+  (def- valid-head-dim-p ((hd i64)) -> bool
+    (or (fx= hd 32) (fx= hd 64) (fx= hd 80) (fx= hd 96) (fx= hd 128) (fx= hd 256)))
+
+  ;; Validate unsupported RoPE scaling, sliding-window, and non-causal attention keys upfront; returns nil if clean.
+  (def- check-unsupported-attn-kvs ((kvs (list gs/GgufKv)) (pfx str) (has-rf bool)) -> (? str)
+    (let* ((st-kv (gs/gguf-find-kv kvs (cat pfx "rope.scaling.type")))
+           (st (if (and (not (null st-kv)) (fx= (gs/ggufkv-vtype st-kv) 8)) (gs/ggufkv-sval st-kv) ""))
+           (sf-kv (gs/gguf-find-kv kvs (cat pfx "rope.scaling.factor")))
+           (sf-bits (if (and (not (null sf-kv)) (gs/gguf-kv-is-float-p sf-kv)) (gs/ggufkv-fval sf-kv) nil))
+           (sw-kv (gs/gguf-find-kv kvs (cat pfx "attention.sliding_window")))
+           (sw (if (and (not (null sw-kv)) (gs/gguf-kv-is-int-p sw-kv)) (gs/ggufkv-ival sw-kv) nil))
+           (cs-kv (gs/gguf-find-kv kvs (cat pfx "attention.causal"))))
+      (cond
+        ((and (not (null cs-kv)) (not (fx= (gs/ggufkv-vtype cs-kv) 7)))
+         "attention.causal must be a GGUF boolean")
+        ((and (not (null cs-kv)) (fx= (gs/ggufkv-ival cs-kv) 0))
+         "non-causal attention (attention.causal = false) is unsupported")
+        ((and (not (null st-kv)) (not (fx= (gs/ggufkv-vtype st-kv) 8)))
+         "rope.scaling.type must be a GGUF string")
+        ((and (not (equal st "")) (not (equal st "none")) (not (equal st "llama3")))
+         (cat "unsupported rope.scaling.type: '" (cat st "'")))
+        ((and (equal st "llama3") (not has-rf))
+         "rope.scaling.type='llama3' requires rope_freqs.weight tensor")
+        ((and (not (null sf-kv)) (null sf-bits))
+         "rope.scaling.factor must be a GGUF f32")
+        ((and (not (null sf-bits)) (not has-rf) (not (fx= sf-bits 1065353216))) ;; != 1.0f
+         "unsupported non-unit rope.scaling.factor without rope_freqs.weight")
+        ((and (not (null sw-kv)) (null sw))
+         "attention.sliding_window must be a valid GGUF integer")
+        ((and (not (null sw)) (fx< sw 0))
+         "attention.sliding_window must be non-negative")
+        ((and (not (null sw)) (fx> sw 0))
+         "sliding-window attention (attention.sliding_window > 0) is unsupported")
+        (t nil))))
+
+  ;; Reject present optional hyperparameter KVs that carry a wrong GGUF type or out-of-range integer.
+  (def- check-opt-hyper-kvs ((kvs (list gs/GgufKv)) (pfx str)) -> (? str)
+    (let* ((bad-int (lambda ((suf str))
+                      (let ((kv (gs/gguf-find-kv kvs (cat pfx suf))))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-int-p kv))))))
+           (bad-f32 (lambda ((suf str))
+                      (let ((kv (gs/gguf-find-kv kvs (cat pfx suf))))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-float-p kv))))))
+           (bad-tok (lambda ((k str))
+                      (let ((kv (gs/gguf-find-kv kvs k)))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-int-p kv)))))))
+      (cond
+        ((funcall bad-int "attention.head_count_kv") "attention.head_count_kv must be a valid GGUF integer")
+        ((funcall bad-int "context_length") "context_length must be a valid GGUF integer")
+        ((funcall bad-int "attention.key_length") "attention.key_length must be a valid GGUF integer")
+        ((funcall bad-int "attention.value_length") "attention.value_length must be a valid GGUF integer")
+        ((funcall bad-int "rope.dimension_count") "rope.dimension_count must be a valid GGUF integer")
+        ((funcall bad-f32 "attention.layer_norm_rms_epsilon") "attention.layer_norm_rms_epsilon must be a GGUF f32")
+        ((funcall bad-f32 "rope.freq_base") "rope.freq_base must be a GGUF f32")
+        ((funcall bad-tok "tokenizer.ggml.bos_token_id") "tokenizer.ggml.bos_token_id must be a valid GGUF integer")
+        ((funcall bad-tok "tokenizer.ggml.eos_token_id") "tokenizer.ggml.eos_token_id must be a valid GGUF integer")
+        (t nil))))
+
+  ;; Check that every GGUF tensor in `ts` was consumed by `used-names` (no silently dropped extra biases/weights).
+  (def- check-no-extra-tensors ((ts (list gs/GgufTensor)) (used (map str bool))) -> (? str)
+    (cond
+      ((null ts) nil)
+      ((null (get used (gs/gguftensor-name (car ts))))
+       (cat "unsupported extra GGUF tensor not represented in AMPK plan: '"
+            (cat (gs/gguftensor-name (car ts)) "'")))
+      (t (check-no-extra-tensors (cdr ts) used))))
+
+  ;; Record all consumed GGUF tensor names for `raw-all` (splitting fused `blk.L.ffn_gate+up.weight` into both source names).
+  (def- mark-used-tasks ((tasks (list FetchTask)) (used (map str bool))) -> (map str bool)
+    (if (null tasks)
+      used
+      (let* ((t0 (car tasks)) (k (fetchtask-kind t0)) (nm (fetchtask-name t0)))
+        (cond
+          ((or (fx= k 2) (fx= k 3)) (mark-used-tasks (cdr tasks) used))
+          ((fx= k 1)
+           (let ((pfx (sub nm 0 (fx- (len nm) 18))))
+             (mark-used-tasks (cdr tasks)
+                              (put (put used (cat pfx "ffn_gate.weight") t) (cat pfx "ffn_up.weight") t))))
+          (t (mark-used-tasks (cdr tasks) (put used nm t)))))))
+
+  ;; Push AmpkView list onto accumulator.
+  (def- rev-push-views ((xs (list af/AmpkView)) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (null xs) acc (rev-push-views (cdr xs) (cons (car xs) acc))))
+
+  ;; Push AmpkOp list onto accumulator.
+  (def- rev-push-ops ((xs (list af/AmpkOp)) (acc (list af/AmpkOp))) -> (list af/AmpkOp)
+    (if (null xs) acc (rev-push-ops (cdr xs) (cons (car xs) acc))))
+
+  ;; Stage 1 (Header-only): validate ALL text-model metadata (Llama 3.2, Qwen2.5, Qwen3, SmolLM2),
+  ;; tensor inventory, shapes, dtypes, spans, tokenizer + BPE merges, PLAN, MEMPLAN, and META.
+  ;; `weight-mode`: 0=Layout 0, 1=Layout 1 Q4_0/Q8_0 + Layout 3 K-quant, 2=Layout 2 Q4_0/Q8_0 + Layout 3 K-quant.
+  (def text-plan-tasks ((hdr gs/GgufHeader) (weight-mode i64) (kv-fmt i64) (p-cap i64)
+                        (max-threads i64) (t-max-cap i64)) -> (pair bool (pair str (? LlamaJob)))
+    (let* ((kvs (gs/ggufheader-kvs hdr))
+           (ts (gs/ggufheader-tensors hdr))
+           (dt-all-err (check-all-gguf-dtypes ts))
+           (ar (detect-text-arch kvs)))
+      (cond
+        ((not (null dt-all-err)) (cons nil (cons dt-all-err nil)))
+        ((not (car ar)) (cons nil (cons (car (cdr ar)) nil)))
+        ((or (fx< weight-mode 0) (fx> weight-mode 2))
+         (cons nil (cons "weight-mode must be 0, 1 or 2" nil)))
+        (t (let* ((arch-id (car (cdr (cdr ar))))
+                  (tok-fam (car (cdr (cdr (cdr ar)))))
+                  (rope-mode (car (cdr (cdr (cdr (cdr ar))))))
+                  (pfx (cdr (cdr (cdr (cdr (cdr ar))))))
+                  (nl (gs/gguf-kv-int kvs (cat pfx "block_count")))
+                  (emb (gs/gguf-kv-int kvs (cat pfx "embedding_length")))
+                  (ffn (gs/gguf-kv-int kvs (cat pfx "feed_forward_length")))
+                  (heads (gs/gguf-kv-int kvs (cat pfx "attention.head_count")))
+                  (kvh-opt (gs/gguf-kv-int kvs (cat pfx "attention.head_count_kv")))
+                  (ctx-opt (gs/gguf-kv-int kvs (cat pfx "context_length")))
+                  (kl-opt (gs/gguf-kv-int kvs (cat pfx "attention.key_length")))
+                  (vl-opt (gs/gguf-kv-int kvs (cat pfx "attention.value_length")))
+                  (rdim-opt (gs/gguf-kv-int kvs (cat pfx "rope.dimension_count")))
+                  (eps-opt (gs/gguf-kv-f32-bits kvs (cat pfx "attention.layer_norm_rms_epsilon")))
+                  (rb-opt (gs/gguf-kv-f32-bits kvs (cat pfx "rope.freq_base")))
+                  (emb-gt (gs/gguf-find-tensor ts "token_embd.weight"))
+                  (has-rf (not (null (gs/gguf-find-tensor ts "rope_freqs.weight"))))
+                  (attn-kv-err (check-unsupported-attn-kvs kvs pfx has-rf))
+                  (opt-kv-err (if (null attn-kv-err) (check-opt-hyper-kvs kvs pfx) attn-kv-err)))
+             (cond
+               ((not (null opt-kv-err)) (cons nil (cons opt-kv-err nil)))
+               ((or (null nl) (null emb) (null ffn) (null heads) (null emb-gt))
+                (cons nil (cons "missing required typed text hyperparameters or token_embd.weight" nil)))
+               ((and (or (fx= arch-id 2) (fx= arch-id 3)) (or (null eps-opt) (null rb-opt)))
+                (cons nil (cons "Qwen2/Qwen3 GGUF requires explicit attention.layer_norm_rms_epsilon and rope.freq_base" nil)))
+               (t (let* ((kvh (if (null kvh-opt) heads kvh-opt))
+                         (raw-ctx (if (null ctx-opt) 128 ctx-opt))
+                         (tmax (if (and (fx> t-max-cap 0) (fx< t-max-cap raw-ctx)) t-max-cap raw-ctx))
+                         (hd (if (null kl-opt) (if (fx> heads 0) (fx/ emb heads) 0) kl-opt))
+                         (vd (if (null vl-opt) hd vl-opt))
+                         (rdim (if (null rdim-opt) hd rdim-opt))
+                         (eps-bits (if (null eps-opt) (f64-to-f32-rne-bits 1.0e-5) eps-opt))
+                         (rb-bits (if (null rb-opt) (f64-to-f32-rne-bits 500000.0) rb-opt))
+                         (edims (gs/gguftensor-dims emb-gt)))
+                    (cond
+                      ((or (fx< nl 1) (fx> nl 256)) (cons nil (cons "block_count must be in 1..256" nil)))
+                      ((or (fx< emb 32) (fx> emb 16384) (not (fx= (fxmod emb 32) 0)))
+                       (cons nil (cons "embedding_length must be multiple of 32 in 32..16384" nil)))
+                      ((or (fx< ffn 32) (fx> ffn 65536) (not (fx= (fxmod ffn 32) 0)))
+                       (cons nil (cons "feed_forward_length must be multiple of 32 in 32..65536" nil)))
+                      ((or (fx< heads 1) (fx> heads 256) (fx< kvh 1) (fx> kvh heads) (not (fx= (fxmod heads kvh) 0)))
+                       (cons nil (cons "invalid head_count / head_count_kv" nil)))
+                      ((or (not (valid-head-dim-p hd)) (not (fx= (fxmod (fx* heads hd) 32) 0))
+                           (fx> (fx* heads hd) 65536) (not (fx= vd hd)))
+                       (cons nil (cons "invalid head_dim (must be in {32,64,80,96,128,256} with key_length == value_length)" nil)))
+                      ((and (fx= kv-fmt 8) (not (fx= (fxmod hd 32) 0)))
+                       (cons nil (cons "Q8_0 KV cache requires head_dim multiple of 32" nil)))
+                      ((not (fx= rdim hd))
+                       (cons nil (cons "partial RoPE (rope.dimension_count != head_dim) unsupported" nil)))
+                      ((or (fx< tmax 1) (fx> tmax 131072)) (cons nil (cons "context_length out of range 1..131072" nil)))
+                      ((or (fx< p-cap 1) (fx> p-cap 512) (fx> p-cap tmax)) (cons nil (cons "p-cap out of range 1..min(512,tmax)" nil)))
+                      ((and (not (fx= kv-fmt 1)) (not (fx= kv-fmt 8))) (cons nil (cons "kv-fmt must be 1 (F16) or 8 (Q8_0)" nil)))
+                      ((or (fx< max-threads 1) (fx> max-threads 64)) (cons nil (cons "max-threads must be in 1..64" nil)))
+                      ((or (fx< eps-bits 729808896) (fx> eps-bits 1065353216)) ;; [2^-40, 1.0] (Appendix A.7)
+                       (cons nil (cons "norm epsilon must be in [2^-40, 1.0]" nil)))
+                      ((not (f32-bits-finite-pos-p rb-bits)) (cons nil (cons "rope.freq_base must be finite > 0" nil)))
+                      ((or (not (fx= (len edims) 2)) (not (fx= (car edims) emb)))
+                       (cons nil (cons "token_embd.weight must be 2D [embed, vocab]" nil)))
+                      (t (let ((vocab (cadr edims)))
+                           (if (or (fx< vocab 256) (fx> vocab 262144))
+                             (cons nil (cons "vocab size out of range 256..262144" nil))
+                             (finish-text-job kvs ts arch-id tok-fam rope-mode nl emb ffn heads kvh hd vocab
+                                              tmax p-cap kv-fmt max-threads eps-bits rb-bits weight-mode)))))))))))))
+
+  ;; Backward-compatible Wave 1 wrapper (`use-l1 = t` -> weight-mode 1, `nil` -> 0).
+  (def llama-plan-tasks ((hdr gs/GgufHeader) (use-l1 bool) (kv-fmt i64) (p-cap i64)
+                         (max-threads i64) (t-max-cap i64)) -> (pair bool (pair str (? LlamaJob)))
+    (text-plan-tasks hdr (if use-l1 1 0) kv-fmt p-cap max-threads t-max-cap))
+
+  ;; Embedding weight-mode: Layout 3 for K-quants when wmode >= 1, Layout 0 for Q4_0/Q8_0 (fast 1-row gather).
+  (def- emb-wmode ((gt gs/GgufTensor) (wmode i64)) -> i64
+    (let ((dt (gs/gguftensor-dtype gt)))
+      (if (and (fx>= wmode 1) (or (fx= dt 12) (fx= dt 14))) wmode 0)))
+
+  ;; Complete header-only LlamaJob validation & structural section construction across all 4 text architectures.
+  (def- finish-text-job ((kvs (list gs/GgufKv)) (ts (list gs/GgufTensor))
+                         (arch-id i64) (tok-fam i64) (rope-mode i64)
+                         (nl i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64) (vocab i64)
+                         (tmax i64) (p-cap i64) (kv-fmt i64) (max-threads i64)
+                         (eps-bits i64) (rb-bits i64) (wmode i64))
+    -> (pair bool (pair str (? LlamaJob)))
+    (let* ((r-emb (check-req-tensor ts "token_embd.weight" (list emb vocab) nil))
+           (r-nf (if (car r-emb) (check-req-tensor ts "output_norm.weight" (list emb) t) r-emb))
+           (out-gt (gs/gguf-find-tensor ts "output.weight"))
+           (tied-out (null out-gt))
+           (r-out (if (and (car r-nf) (not tied-out))
+                    (check-req-tensor ts "output.weight" (list emb vocab) nil) r-nf))
+           (rf-gt (gs/gguf-find-tensor ts "rope_freqs.weight"))
+           (r-rf (if (and (car r-out) (not (null rf-gt)))
+                   (check-req-tensor ts "rope_freqs.weight" (list (fx/ hd 2)) nil) r-out))
+           (first-lay-tid (if tied-out 4 5))
+           (r-lay (if (car r-rf)
+                    (build-layer-tasks ts 0 nl arch-id emb ffn (fx* heads hd) (fx* kvh hd) hd wmode first-lay-tid nil nil)
+                    (cons nil (cons (car (cdr r-rf)) (cons nil nil))))))
+      (cond
+        ((not (car r-lay)) (cons nil (cons (car (cdr r-lay)) nil)))
+        ((and (not (null rf-gt)) (not (fx= (gs/gguftensor-dtype rf-gt) 0)))
+         (cons nil (cons "rope_freqs.weight must have dtype F32" nil)))
+        (t (let ((emb-t (cdr (cdr r-emb))) (nf-t (cdr (cdr r-nf))) (out-t (cdr (cdr r-out))))
+             (if (or (null emb-t) (null nf-t) (and (not tied-out) (null out-t)))
+               (cons nil (cons "internal null base tensor" nil))
+               (let* ((t-emb (mk-single-task emb-t nil (emb-wmode emb-t wmode)))
+                      (t-nf (mk-single-task nf-t t 0))
+                      (rope-sz (fx* (fx* (fx/ hd 2) tmax) 4))
+                      (t-cos (make-fetchtask 2 "rope.cos" 0 0 0 0 0 0 0 (list (fx/ hd 2) tmax) 0 0 rope-sz 0 0))
+                      (t-sin (make-fetchtask 3 "rope.sin" 0 0 0 0 0 0 0 (list (fx/ hd 2) tmax) 0 0 rope-sz 0 0))
+                      (base-ts (if (or tied-out (null out-t))
+                                 (list t-emb t-cos t-sin t-nf)
+                                 (list t-emb t-cos t-sin t-nf (mk-single-task out-t nil wmode))))
+                      (lay-ts (car (cdr (cdr r-lay))))
+                      (slots (cdr (cdr (cdr r-lay))))
+                      (raw-all (append base-ts lay-ts))
+                      (used0 (mark-used-tasks raw-all (if (null rf-gt) (map) (put (map) "rope_freqs.weight" t))))
+                      (extra-err (check-no-extra-tensors ts used0))
+                      (kq-err (check-kquant-dims raw-all emb (fx* heads hd) ffn)))
+                 (cond
+                   ((not (null extra-err)) (cons nil (cons extra-err nil)))
+                   ((not (null kq-err)) (cons nil (cons kq-err nil)))
+                   (t (let ((sp-r (place-weight-spans raw-all 0 0 0 nil nil)))
+                        (if (not (car sp-r))
+                          (cons nil (cons (car (cdr sp-r)) nil))
+                          (build-job-sections kvs arch-id tok-fam rope-mode nl emb ffn heads kvh hd vocab
+                                              tmax p-cap kv-fmt max-threads eps-bits rb-bits tied-out rf-gt
+                                              (car (cdr (cdr sp-r))) (cdr (cdr (cdr sp-r))) slots))))))))))))
+
+  ;; Build & validate TOKENIZER (with real BPE merges + Unicode 16.0.0 ranges), PLAN, MEMPLAN, TENSORS, and META.
+  (def- build-job-sections ((kvs (list gs/GgufKv)) (arch-id i64) (tok-fam i64) (rope-mode i64)
+                            (nl i64) (emb i64) (ffn i64) (heads i64) (kvh i64) (hd i64)
+                            (vocab i64) (tmax i64) (p-cap i64) (kv-fmt i64) (max-threads i64)
+                            (eps-bits i64) (rb-bits i64) (tied-out bool) (rf-gt (? gs/GgufTensor))
+                            (spans (list (pair i64 i64))) (all-ts (list FetchTask)) (slots (list LayerSlots)))
+    -> (pair bool (pair str (? LlamaJob)))
+    (let* ((tok-kv (gs/gguf-find-kv kvs "tokenizer.ggml.tokens"))
+           (tok-list (if (and (not (null tok-kv)) (fx= (gs/ggufkv-vtype tok-kv) 9)) (gs/ggufkv-arr tok-kv) nil))
+           (tt-kv (gs/gguf-find-kv kvs "tokenizer.ggml.token_type"))
+           (has-tt (not (null tt-kv)))
+           (tt-bad (if (null tt-kv)
+                     nil
+                     (or (not (fx= (gs/ggufkv-vtype tt-kv) 9))
+                         (and (not (fx= (gs/ggufkv-elem-type tt-kv) 4)) (not (fx= (gs/ggufkv-elem-type tt-kv) 5))))))
+           (tt-list (if (or (null tt-kv) tt-bad) nil (gs/ggufkv-iarr tt-kv)))
+           (tm-kv (gs/gguf-find-kv kvs "tokenizer.ggml.model"))
+           (tm-bad (if (null tm-kv)
+                     nil
+                     (or (not (fx= (gs/ggufkv-vtype tm-kv) 8))
+                         (not (equal (gs/ggufkv-sval tm-kv) "gpt2")))))
+           (gpt2-p (if (or (null tm-kv) tm-bad) nil (equal (gs/ggufkv-sval tm-kv) "gpt2")))
+           (mg-kv (gs/gguf-find-kv kvs "tokenizer.ggml.merges"))
+           (mg-bad (and (not (null mg-kv))
+                        (or (not (fx= (gs/ggufkv-vtype mg-kv) 9)) (not (fx= (gs/ggufkv-elem-type mg-kv) 8)))))
+           (mg-list (if (and (not (null mg-kv)) (not mg-bad)) (gs/ggufkv-arr mg-kv) nil))
+           (tok-r (cond
+                    (tm-bad (cons nil (cons 0 (cons 0 "unsupported or non-string tokenizer.ggml.model (expected 'gpt2')"))))
+                    (tt-bad (cons nil (cons 0 (cons 0 "tokenizer.ggml.token_type must be an I32/U32 GGUF array"))))
+                    (mg-bad (cons nil (cons 0 (cons 0 "tokenizer.ggml.merges must be a GGUF string array"))))
+                    ((and (not (null mg-kv)) (not gpt2-p))
+                     (cons nil (cons 0 (cons 0 "tokenizer.ggml.merges requires tokenizer.ggml.model='gpt2'"))))
+                    (t (build-validated-tok tok-fam vocab gpt2-p tok-list has-tt tt-list mg-list)))))
+      (if (not (car tok-r))
+        (cons nil (cons (cdr (cdr (cdr tok-r))) nil))
+        (let* ((n-merges (car (cdr tok-r)))
+               (sp-bytes (car (cdr (cdr tok-r))))
+               (tok-sec (cdr (cdr (cdr tok-r))))
+               (pl-r (build-text-plan all-ts slots nl emb ffn heads kvh hd vocab tmax p-cap rope-mode eps-bits tied-out)))
+          (if (not (car pl-r))
+            (cons nil (cons (car (cdr pl-r)) nil))
+            (let* ((views (car (cdr (cdr pl-r))))
+                   (ops (car (cdr (cdr (cdr pl-r)))))
+                   (reg-sz (car (cdr (cdr (cdr (cdr pl-r))))))
+                   (bufs (cdr (cdr (cdr (cdr (cdr pl-r))))))
+                   (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                                (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+                   (plan-sec (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+                   (mp-sec (af/memplan-section reg-sz bufs roles))
+                   (ten-sec (encode-tensors-from-tasks all-ts spans))
+                   (tail (build-meta-tail kvs tok-list vocab))
+                   (meta (af/meta-section
+                           (list (cons 0 1) (cons 4 arch-id) (cons 16 (len bufs)) (cons 20 (len roles))
+                                 (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                                 (cons 36 nl) (cons 44 emb) (cons 48 ffn) (cons 52 heads) (cons 56 kvh)
+                                 (cons 60 hd) (cons 64 vocab) (cons 68 tmax) (cons 72 p-cap)
+                                 (cons 76 kv-fmt) (cons 80 rope-mode) (cons 84 rb-bits)
+                                 (cons 164 n-merges) (cons 168 sp-bytes) (cons 172 max-threads) (cons 176 eps-bits))
+                           reg-sz tail))
+                   (rf-off (if (null rf-gt) -1 (gs/gguftensor-offset rf-gt)))
+                   (rf-len (if (null rf-gt) 0 (gs/gguftensor-nbytes rf-gt)))
+                   (m1 (max-src-extent all-ts 0))
+                   (m2 (if (fx>= rf-off 0) (fx+ rf-off rf-len) 0))
+                   (te (af/meta-tail-error meta)))
+              (if (not (null te))
+                (cons nil (cons (cat "META tail: " te) nil))
+                (cons t (cons "" (make-llamajob nl emb ffn heads kvh hd vocab tmax p-cap kv-fmt max-threads
+                                                eps-bits rb-bits tied-out rf-off rf-len all-ts spans
+                                                meta tok-sec ten-sec plan-sec mp-sec (if (fx> m2 m1) m2 m1)))))))))))
+
+  ;; Build & validate structural AMPK prefix (header + section table + META/TOKENIZER/TENSORS/PLAN/MEMPLAN)
+  ;; without reading `rope_freqs.weight` or computing RoPE tables. Returns `(ok . (err . (pref . (off-w . (wsize . fsize)))))`.
+  (def- build-checked-prefix ((job LlamaJob))
+    -> (pair bool (pair str (pair str (pair i64 (pair i64 i64)))))
+    (let* ((meta (llamajob-meta job)) (tok (llamajob-tok-sec job))
+           (ten (llamajob-tensors-sec job)) (plan (llamajob-plan-sec job))
+           (mp (llamajob-memplan-sec job))
+           (spans (llamajob-spans job))
+           (last-sp (car (reverse spans)))
+           (wend (fx+ (car last-sp) (cdr last-sp)))
+           (wsize (ad/align-up (if (fx= wend 0) 65536 wend) 65536))
+           (off-meta 640)
+           (off-tok (ad/align-up (fx+ off-meta (len meta)) 64))
+           (off-ten (ad/align-up (fx+ off-tok (len tok)) 64))
+           (off-plan (ad/align-up (fx+ off-ten (len ten)) 64))
+           (off-mp (ad/align-up (fx+ off-plan (len plan)) 64))
+           (off-w (ad/align-up (fx+ off-mp (len mp)) 65536))
+           (fsize (fx+ off-w wsize)))
+      (cond
+        ((fx> off-w 67108864)
+         (cons nil (cons "output AMPK structural prefix exceeds 64 MiB" (cons "" (cons 0 (cons 0 0))))))
+        ((fx>= fsize 1099511627776)
+         (cons nil (cons "output AMPK file size reaches 2^40 bytes" (cons "" (cons 0 (cons 0 0))))))
+        (t (let* ((pkr "alien-gguf-pack-w2")
+               (hdr (bytes-concat (list (ad/le32 1263553857) (ad/le16 1) (ad/le16 0)
+                                        (ad/le32 128) (ad/le32 6) (ad/le64 fsize)
+                                        (ad/le32 0) (ad/le32 0)
+                                        (cat pkr (ad/zeros (fx- 24 (len pkr))))
+                                        (ad/le64 0) (ad/zeros 64))))
+               (tbl (bytes-concat (list (sec-slot 1 0 off-meta (len meta) 6)
+                                        (sec-slot 6 0 off-tok (len tok) 6)
+                                        (sec-slot 2 0 off-ten (len ten) 6)
+                                        (sec-slot 4 0 off-plan (len plan) 6)
+                                        (sec-slot 5 0 off-mp (len mp) 6)
+                                        (sec-slot 3 0 off-w wsize 16)
+                                        (ad/zeros (fx* 32 10)))))
+               (body (bytes-concat (list meta
+                                         (ad/zeros (fx- off-tok (fx+ off-meta (len meta)))) tok
+                                         (ad/zeros (fx- off-ten (fx+ off-tok (len tok)))) ten
+                                         (ad/zeros (fx- off-plan (fx+ off-ten (len ten)))) plan
+                                         (ad/zeros (fx- off-mp (fx+ off-plan (len plan)))) mp
+                                         (ad/zeros (fx- off-w (fx+ off-mp (len mp)))))))
+               (pref (cat hdr (cat tbl body)))
+               (p1152 (sub pref 0 1152))
+               (v1 (ac/check-prefix p1152 fsize nil))
+               (v2 (if (ac/v-ok-p v1) (ac/check-tensors ten (len ten) wsize) v1))
+               (v3 (if (ac/v-ok-p v2) (pc/check-plan-full p1152 ten plan mp) v2)))
+          (if (not (ac/v-ok-p v3))
+            (cons nil (cons (cat "AMPK structural checker rejected package: rule "
+                                 (cat (str (ac/verdict-check v3)) (cat " at " (str (ac/verdict-where v3)))))
+                            (cons "" (cons 0 (cons 0 0)))))
+            (cons t (cons "" (cons pref (cons off-w (cons wsize fsize)))))))))))
+
+  ;; Stage 1.5: validate full AMPK structure BEFORE reading `rope_freqs.weight` or computing RoPE tables.
+  (def llama-validate-structure ((job LlamaJob)) -> (pair bool str)
+    (let ((pr (build-checked-prefix job)))
+      (if (car pr) (cons t "") (cons nil (car (cdr pr))))))
+
+  ;; Stage 2: build & validate the AMPK header/table/structural prefix + RoPE tables (no weight bytes loaded).
+  (def llama-prepare-stream ((job LlamaJob) (rope-freqs-raw (? str)))
+    -> (pair bool (pair str (? StreamLayout)))
+    (let ((pr (build-checked-prefix job)))
+      (if (not (car pr))
+        (cons nil (cons (car (cdr pr)) nil))
+        (let* ((half (fx/ (llamajob-hd job) 2))
+               (rfr (if (null rope-freqs-raw)
+                      (cons t (cons "" nil))
+                      (decode-rope-freqs rope-freqs-raw half 0 nil))))
+          (if (not (car rfr))
+            (cons nil (cons (car (cdr rfr)) nil))
+            (let* ((facs (if (null rope-freqs-raw) nil (cdr (cdr rfr))))
+                   (rope (build-rope-cos-sin (llamajob-tmax job) (llamajob-hd job)
+                                             (rn/f32-from-bits (llamajob-rb-bits job)) facs))
+                   (pref (car (cdr (cdr pr))))
+                   (off-w (car (cdr (cdr (cdr pr)))))
+                   (wsize (car (cdr (cdr (cdr (cdr pr))))))
+                   (fsize (cdr (cdr (cdr (cdr (cdr pr)))))))
+              (cons t (cons "" (make-streamlayout pref off-w wsize fsize (llamajob-tasks job)
+                                                  (car rope) (cdr rope))))))))))
+
+  ;; Encode one 32-byte section table slot.
+  (def- sec-slot ((kind i64) (flags i64) (off i64) (sz i64) (al i64)) -> str
+    (bytes-concat (list (ad/le32 kind) (ad/le32 flags) (ad/le64 off) (ad/le64 sz) (ad/le32 al) (ad/le32 0))))
+
+  ;; Repack ONE tensor task's raw bytes into `(ok . (quant-bytes . scale-bytes))` (or error in `quant-bytes`).
+  ;; Supports BF16/F16->F32 widening, Layout 1/2 (Q4_0/Q8_0), and Layout 3 split (Q4_K/Q6_K).
+  (def repack-task-bytes ((t0 FetchTask) (raw1 str) (raw2 str)) -> (pair bool (pair str str))
+    (let* ((k (fetchtask-kind t0))
+           (sdt (fetchtask-src-dtype t0)) (ddt (fetchtask-dst-dtype t0))
+           (lay (fetchtask-layout t0)) (dims (fetchtask-dims t0))
+           (d0 (car dims)) (rows (if (null (cdr dims)) 1 (cadr dims)))
+           (raw (if (fx= k 1) (cat raw1 raw2) raw1)))
+      (cond
+        ((and (fx= sdt 30) (fx= ddt 0))
+         (let ((wr (gs/bf16-to-f32-bytes raw)))
+           (if (car wr) (cons t (cons (cdr wr) "")) (cons nil (cons (cdr wr) "")))))
+        ((and (fx= sdt 1) (fx= ddt 0))
+         (let ((wr (gs/f16-to-f32-bytes raw)))
+           (if (car wr) (cons t (cons (cdr wr) "")) (cons nil (cons (cdr wr) "")))))
+        ((and (fx= lay 1) (fx= ddt 2)) (cons t (rl/pack-layout1-q4-0 raw rows (fx/ d0 32))))
+        ((and (fx= lay 1) (fx= ddt 8)) (cons t (rl/pack-layout1-q8-0 raw rows (fx/ d0 32))))
+        ((and (fx= lay 2) (fx= ddt 2)) (cons t (rl/pack-layout2-q4-0 raw rows (fx/ d0 32))))
+        ((and (fx= lay 2) (fx= ddt 8)) (cons t (rl/pack-layout2-q8-0 raw rows (fx/ d0 32))))
+        ((and (fx= lay 3) (fx= ddt 12)) (cons t (rl/pack-layout3-q4-k raw rows (fx/ d0 256))))
+        ((and (fx= lay 3) (fx= ddt 14)) (cons t (rl/pack-layout3-q6-k raw rows (fx/ d0 256))))
+        (t (cons t (cons raw ""))))))
+
+  ;; Pure in-memory multi-architecture GGUF -> AMPK text packer (Llama 3.2, Qwen2.5, Qwen3, SmolLM2).
+  ;; Enforces Alien's 64 MiB single-string cap upfront before invoking `fetch`.
+  (def pack-gguf-text ((hdr gs/GgufHeader) (fetch (fn (i64 i64) str)) (weight-mode i64)
+                       (kv-fmt i64) (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str)
+    (let* ((jr (text-plan-tasks hdr weight-mode kv-fmt p-cap max-threads t-max-cap))
+           (job (cdr (cdr jr))))
+      (if (or (not (car jr)) (null job))
+        (cons nil (car (cdr jr)))
+        (let ((pr (build-checked-prefix job)))
+          (cond
+            ((not (car pr)) (cons nil (car (cdr pr))))
+            ((fx> (cdr (cdr (cdr (cdr (cdr pr))))) 67108864)
+             (cons nil "packed AMPK exceeds 64 MiB in-memory string limit; use gguf_pack_io.pack-gguf-file-ex"))
+            (t (let* ((rf-off (llamajob-rope-freqs-off job)) (rf-len (llamajob-rope-freqs-len job))
+                      (rf-raw (if (fx>= rf-off 0) (funcall fetch rf-off rf-len) nil)))
+                 (if (and (not (null rf-raw)) (not (fx= (len rf-raw) rf-len)))
+                   (cons nil "short read for rope_freqs.weight")
+                   (let* ((sr (llama-prepare-stream job rf-raw))
+                          (sl (cdr (cdr sr))))
+                     (if (or (not (car sr)) (null sl))
+                       (cons nil (car (cdr sr)))
+                       (let ((wr (collect-repacked-weights (streamlayout-tasks sl) fetch
+                                                           (streamlayout-rope-cos sl) (streamlayout-rope-sin sl)
+                                                           0 (streamlayout-weights-size sl) nil)))
+                         (if (not (car wr))
+                           (cons nil (cdr wr))
+                           (let* ((file (cat (streamlayout-prefix sl) (cdr wr)))
+                                  (v0 (ac/check-package file nil)))
+                             (if (not (ac/v-ok-p v0))
+                               (cons nil (cat "packed check failed: rule " (str (ac/verdict-check v0))))
+                               (let* ((h (bytes-xxh64 file 0 (len file) 0))
+                                      (lo (mod h 4294967296)))
+                                 (cons t (bytes-patch-u32 (bytes-patch-u32 file 56 lo) 60 (/ (- h lo) 4294967296))))))))))))))))))
+
+  ;; Backward-compatible Wave 1 Llama wrapper (`use-l1 = t` -> weight-mode 1, `nil` -> 0).
+  (def pack-gguf-llama ((hdr gs/GgufHeader) (fetch (fn (i64 i64) str)) (use-l1 bool)
+                        (kv-fmt i64) (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str)
+    (pack-gguf-text hdr fetch (if use-l1 1 0) kv-fmt p-cap max-threads t-max-cap))
+
+  ;; Collect repacked weight pieces into one WEIGHTS section for pure in-memory pack-gguf-llama.
+  (def- collect-repacked-weights ((ts (list FetchTask)) (fetch (fn (i64 i64) str))
+                                  (rcos str) (rsin str) (cur i64) (wsize i64) (acc (list str)))
+    -> (pair bool str)
+    (if (null ts)
+      (cons t (bytes-concat (reverse (cons (ad/zeros (fx- wsize cur)) acc))))
+      (let* ((t0 (car ts)) (k (fetchtask-kind t0))
+             (pr (cond
+                   ((fx= k 2) (cons t (cons rcos "")))
+                   ((fx= k 3) (cons t (cons rsin "")))
+                   ((fx= k 0)
+                    (let ((r1 (funcall fetch (fetchtask-off1 t0) (fetchtask-len1 t0))))
+                      (if (fx= (len r1) (fetchtask-len1 t0))
+                        (repack-task-bytes t0 r1 "")
+                        (cons nil (cons (cat "short read for GGUF tensor: " (fetchtask-name t0)) "")))))
+                   (t (let ((r1 (funcall fetch (fetchtask-off1 t0) (fetchtask-len1 t0)))
+                            (r2 (funcall fetch (fetchtask-off2 t0) (fetchtask-len2 t0))))
+                        (if (and (fx= (len r1) (fetchtask-len1 t0)) (fx= (len r2) (fetchtask-len2 t0)))
+                          (repack-task-bytes t0 r1 r2)
+                          (cons nil (cons (cat "short read for GGUF tensor: " (fetchtask-name t0)) ""))))))))
+        (if (not (car pr))
+          (cons nil (car (cdr pr)))
+          (let* ((qb (car (cdr pr))) (sb (cdr (cdr pr)))
+                 (qo (fetchtask-qoff t0)) (so (fetchtask-soff t0))
+                 (a1 (cons qb (cons (ad/zeros (fx- qo cur)) acc)))
+                 (c1 (fx+ qo (len qb)))
+                 (a2 (if (fx= (len sb) 0) a1 (cons sb (cons (ad/zeros (fx- so c1)) a1))))
+                 (c2 (if (fx= (len sb) 0) c1 (fx+ so (len sb)))))
+            (collect-repacked-weights (cdr ts) fetch rcos rsin c2 wsize a2))))))
+
+  ;; ---- Plan builder accumulator shared by the speech and vision packers ----
+
+  ;; Build whole-tensor AmpkViews for every AmpkTensor in ts (tid 0..len-1).
+  (def build-tensor-views ((ts (list af/AmpkTensor)) (tid i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (null ts)
+      (reverse acc)
+      (let* ((t0 (car ts)) (dt (af/ampktensor-dtype t0)) (lay (af/ampktensor-layout t0))
+             (ds (af/ampktensor-dims t0)) (d0 (car ds))
+             (rows (if (null (cdr ds)) 1 (cadr ds)))
+             (rb (if (fx= lay 0) (fx* (fx/ d0 (ad/block-elems dt)) (ad/block-bytes dt)) 0)))
+        (build-tensor-views (cdr ts) (fx+ tid 1)
+                            (cons (af/make-ampkview (fxor tid 2147483648) 0 0 rb rb rows) acc)))))
+
+  ;; Return dtype of tensor tid inside a pvec of AmpkTensor.
+  (def tvec-dt ((tv (pvec af/AmpkTensor)) (tid i64)) -> i64
+    (af/ampktensor-dtype (pvec-ref tv tid)))
+
+  ;; Convert AmpkTensor list to pvec for O(1) lookup.
+  (def list->tvec ((ts (list af/AmpkTensor)) (acc (pvec af/AmpkTensor))) -> (pvec af/AmpkTensor)
+    (if (null ts) acc (list->tvec (cdr ts) (pvec-push acc (car ts)))))
+
+  ;; Activation row bytes for F32 (q8=nil) or A8_32 (q8=t) of width k.
+  (def w-act-rb ((k i64) (q8 bool)) -> i64
+    (if q8 (fx* (fx/ k 32) 36) (fx* 4 k)))
+
+  ;; Mutable-style pure plan builder state (shared by the speech and vision packers): next buffer id, next view id, buffer size map (bid -> total bytes),
+  ;; views (reversed), ops (reversed).
+  (struct PlanB (nb i64) (nv i64) (bsz (map i64 i64)) (vs (list af/AmpkView)) (ops (list af/AmpkOp)))
+
+  ;; Allocate a new non-persistent buffer + one view; returns (vid . (bid . updated PlanB)).
+  (def pb-alloc-buf ((pb PlanB) (mode i64) (rb i64) (rows i64) (total-bytes i64))
+    -> (pair i64 (pair i64 PlanB))
+    (let* ((bid (planb-nb pb)) (vid (planb-nv pb))
+           (v (af/make-ampkview bid mode 0 rb rb (if (fx= mode 0) rows 0)))
+           (pb1 (make-planb (fx+ bid 1) (fx+ vid 1) (put (planb-bsz pb) bid (ad/align-up total-bytes 64))
+                            (cons v (planb-vs pb)) (planb-ops pb))))
+      (cons vid (cons bid pb1))))
+
+  ;; Add one view targeting an existing buffer; returns (vid . updated PlanB).
+  (def pb-add-view ((pb PlanB) (v af/AmpkView)) -> (pair i64 PlanB)
+    (let ((vid (planb-nv pb)))
+      (cons vid (make-planb (planb-nb pb) (fx+ vid 1) (planb-bsz pb) (cons v (planb-vs pb)) (planb-ops pb)))))
+
+  ;; Append one AmpkOp to PlanB.
+  (def pb-op ((pb PlanB) (op af/AmpkOp)) -> PlanB
+    (make-planb (planb-nb pb) (planb-nv pb) (planb-bsz pb) (planb-vs pb) (cons op (planb-ops pb))))
+
+  ;; Append a list of AmpkOps to PlanB.
+  (def pb-ops ((pb PlanB) (ops (list af/AmpkOp))) -> PlanB
+    (if (null ops) pb (pb-ops (pb-op pb (car ops)) (cdr ops))))
+
+  ;; Emit optional QUANT_A8 + MATMUL (with optional bias tid-b >= 0); returns updated PlanB.
+  (def emit-q-mm ((pb PlanB) (tv (pvec af/AmpkTensor)) (tid-w i64) (tid-b i64) (v-in-f32 i64)
+                   (v-out i64) (k i64) (mode i64) (rows i64) (p-cap i64)) -> PlanB
+    (let* ((is-q8 (fx= (tvec-dt tv tid-w) 8))
+           (mm-fl (if (fx>= tid-b 0) 4 0)))
+      (if (not is-q8)
+        (pb-op pb (af/make-ampkop 6 mm-fl (if (fx>= tid-b 0) (list tid-w v-in-f32 v-out tid-b)
+                                            (list tid-w v-in-f32 v-out)) nil 0 0))
+        (let* ((rb-a8 (w-act-rb k t))
+               (tot (fx* (if (fx= mode 1) p-cap rows) rb-a8))
+               (aq (pb-alloc-buf pb mode rb-a8 rows tot))
+               (v-a8 (car aq)) (pb1 (cdr (cdr aq))))
+          (pb-ops pb1 (list (af/make-ampkop 5 1 (list v-in-f32 v-a8) (list k) 0 0)
+                            (af/make-ampkop 6 mm-fl (if (fx>= tid-b 0) (list tid-w v-a8 v-out tid-b)
+                                                      (list tid-w v-a8 v-out)) nil 0 0)))))))
+
+  ;; Derive per-buffer live intervals across a list of ops given view -> buffer map.
+  (def derive-intervals ((ops (list af/AmpkOp)) (vmap (map i64 i64)) (idx i64)
+                          (lom (map i64 i64)) (him (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (null ops)
+      (cons lom him)
+      (let ((p (rec-vids (af/ampkop-views (car ops)) vmap idx lom him)))
+        (derive-intervals (cdr ops) vmap (fx+ idx 1) (car p) (cdr p)))))
+
+  ;; Update first/last op maps for views referenced by one op.
+  (def- rec-vids ((vids (list i64)) (vmap (map i64 i64)) (idx i64)
+                  (lom (map i64 i64)) (him (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (null vids)
+      (cons lom him)
+      (let ((bid (get vmap (car vids))))
+        (if (null bid)
+          (rec-vids (cdr vids) vmap idx lom him)
+          (rec-vids (cdr vids) vmap idx
+                    (if (null (get lom bid)) (put lom bid idx) lom)
+                    (put him bid idx))))))
+
+  ;; Map each buffer view id -> target buffer id.
+  (def map-view-bufs ((vs (list af/AmpkView)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null vs)
+      m
+      (let ((tgt (af/ampkview-target (car vs))))
+        (map-view-bufs (cdr vs) (fx+ i 1) (if (fx< tgt 2147483648) (put m i tgt) m)))))
+
+  ;; Build non-persistent BufReqs for buffer IDs b .. nb - 1.
+  (def build-nonp-reqs ((b i64) (nb i64) (bsz (map i64 i64)) (lom (map i64 i64)) (him (map i64 i64))
+                         (acc (list BufReq))) -> (list BufReq)
+    (if (fx>= b nb)
+      (reverse acc)
+      (let ((sz (get-or bsz b 64)) (lo (get-or lom b 0)) (hi (get-or him b 0)))
+        (build-nonp-reqs (fx+ b 1) nb bsz lom him (cons (make-bufreq b nil sz 6 lo hi) acc))))))

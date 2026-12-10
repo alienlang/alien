@@ -1,0 +1,136 @@
+;;; GIF89a animation writer with local palettes and disposal-aware rectangle cropping.
+
+(module gif_encode
+  (export encode)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif_lzw :as lzw)
+  (import gif_quant :as q)
+
+  ;; Inclusive/exclusive pixel rectangle used for the emitted image descriptor.
+  (struct Box (left i64) (top i64) (right i64) (bottom i64))
+
+  ;; Validated stream geometry and palette policy shared by all frames.
+  (struct Options (width i64) (height i64) (clear bool) (dither bool) (limits c/CodecLimits))
+
+  ;; Tests whether an alpha channel yields any transparent palette index after 8-bit conversion.
+  (def- transparent ((im img/Image) (ch i64) (x i64) (y i64)) -> bool
+    (cond
+      ((fx= y (img/image-height im)) nil)
+      ((fx= x (img/image-width im)) (transparent im ch 0 (fx+ y 1)))
+      ((fx< (img/image-sample-at im x y ch) (if (fx= (img/image-depth im) 8) 128 32768)) t)
+      (t (transparent im ch (fx+ x 1) y))))
+
+  ;; Validates all frame dimensions, delays and count before allocating encoder scratch buffers.
+  (def- check-frames ((frames (list img/Image)) (delays (list i64)) (w i64) (h i64) (left i64) (clear bool))
+                      -> (res/Result bool str)
+    (cond
+      ((and (null frames) (null delays)) (res/Ok clear))
+      ((or (null frames) (null delays) (fx= left 0)) (res/Err "gif: invalid frame count or delay list"))
+      (t (let* ((im (car frames)) (d (car delays)) (cs (img/image-colorspace im)))
+           (if (or (not (fx= (img/image-width im) w)) (not (fx= (img/image-height im) h)) (fx< d 0) (fx> d 65535))
+             (res/Err "gif: invalid frame dimensions or delay")
+             (check-frames (cdr frames) (cdr delays) w h (fx- left 1)
+                           (or clear (and (or (eq cs 'rgba) (eq cs 'gray-alpha))
+                                          (transparent im (fx- (img/image-channels im) 1) 0 0)))))))))
+
+  ;; Gets the rendered RGB of an opaque quantized pixel, including local palette differences.
+  (def- rgb ((quant q/Quant) (i i64)) -> i64
+    (i64-vec-ref (q/quant-palette quant) (u8-vec-ref (q/quant-indices quant) i)))
+
+  ;; Computes the minimal delta bounding box. An unchanged frame still emits a 1x1 image for its delay.
+  (def- delta ((cur q/Quant) (prev q/Quant) (w i64) (h i64) (p i64) (x i64) (y i64)
+               (l i64) (t0 i64) (r i64) (b i64)) -> Box
+    (cond
+      ((fx= y h) (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b)))
+      ((fx= x w) (delta cur prev w h p 0 (fx+ y 1) l t0 r b))
+      ((fx= (rgb cur p) (rgb prev p)) (delta cur prev w h (fx+ p 1) (fx+ x 1) y l t0 r b))
+      (t (delta cur prev w h (fx+ p 1) (fx+ x 1) y (if (fx< x l) x l) (if (fx< y t0) y t0)
+                (if (fx>= x r) (fx+ x 1) r) (fx+ y 1)))))
+
+  ;; Extracts row-major indices for the checked delta rectangle.
+  (def- crop ((src u8-vec) (w i64) (box Box) (x i64) (y i64) (i i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx= y (box-bottom box)) out)
+      ((fx= x (box-right box)) (crop src w box (box-left box) (fx+ y 1) i out))
+      (t (crop src w box (fx+ x 1) y (fx+ i 1) (u8-vec-set out i (u8-vec-ref src (fx+ (fx* y w) x)))))))
+
+  ;; Serializes the local 256-entry color table in GIF RGB order.
+  (def- palette ((out !strbuf) (tab i64-vec) (i i64)) -> !strbuf
+    (if (fx= i 256) out
+      (let ((v (i64-vec-ref tab i)))
+        (palette (strbuf-push-byte! (c/push-u16le out v) (fxshr v 16)) tab (fx+ i 1)))))
+
+  ;; Splits LZW bytes into conventional 255-byte sub-blocks and appends a terminator.
+  (def- sub-blocks ((out !strbuf) (s str) (p i64) (n i64)) -> str
+    (if (fx= p n) (strbuf-to-str (strbuf-push-byte! out 0))
+      (let* ((k (if (fx> (fx- n p) 255) 255 (fx- n p))) (q (fx+ p k)))
+        (sub-blocks (strbuf-push-str! (strbuf-push-byte! out k) (sub s p q)) s q n))))
+
+  ;; Writes one graphic control extension, descriptor, local palette and framed LZW payload.
+  (def- frame-bytes ((quant q/Quant) (box Box) (width i64) (height i64) (delay i64) (clear bool)
+                     (raw str) (size i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-byte! (c/push-u16le (strbuf-new size) 63777) 4))
+           (flags (fx+ (if clear 8 4) (if (q/quant-transparent quant) 1 0)))
+           ((s1 !strbuf) (c/push-u16le (strbuf-push-byte! s0 flags) delay))
+           ((s2 !strbuf) (strbuf-push-byte! (c/push-u16le s1 0) 44))
+           ((s3 !strbuf) (c/push-u16le (c/push-u16le s2 (box-left box)) (box-top box)))
+           ((s4 !strbuf) (c/push-u16le (c/push-u16le s3 width) height))
+           ((s5 !strbuf) (palette (strbuf-push-byte! s4 135) (q/quant-palette quant) 0)))
+      (sub-blocks (strbuf-push-byte! s5 8) raw 0 (len raw))))
+
+  ;; Finishes the file into an exactly sized builder once total output fits the string budget.
+  (def- join ((parts (list str)) (out !strbuf)) -> str
+    (if (null parts) (strbuf-to-str (strbuf-push-byte! out 59))
+      (join (cdr parts) (strbuf-push-str! out (car parts)))))
+
+  ;; Encodes successive frames, retaining only the last quantized frame for bound computation.
+  (def- frames-out ((images (list img/Image)) (delays (list i64)) (opt Options) (prev (res/Option q/Quant))
+                     (parts (list str)) (used i64) (blocks-left i64)) -> (res/Result str str)
+    (if (null images) (res/Ok (join (reverse parts) (strbuf-new (fx+ used 1))))
+      (match (c/rgba8 (car images) (options-limits opt))
+        ((res/Err e) (res/Err e))
+        ((res/Ok rgba)
+         (let* ((w (options-width opt)) (h (options-height opt))
+                (quant (q/quantize (img/image-bytes rgba) w (options-dither opt)))
+                (box (if (options-clear opt) (make-box 0 0 w h)
+                       (match prev ((res/None) (make-box 0 0 w h)) ((res/Some p) (delta quant p w h 0 0 0 w h 0 0))))))
+           (emit-frame images delays opt quant box parts used blocks-left))))))
+
+  ;; Enforces both byte and framing budgets before allocating the serialized frame.
+  (def- emit-frame ((images (list img/Image)) (delays (list i64)) (opt Options) (quant q/Quant) (box Box)
+                      (parts (list str)) (used i64) (blocks-left i64)) -> (res/Result str str)
+    (let* ((w (fx- (box-right box) (box-left box))) (h (fx- (box-bottom box) (box-top box)))
+           (src (q/quant-indices quant))
+           (indices (if (and (fx= w (options-width opt)) (fx= h (options-height opt))) src
+                       (crop src (options-width opt) box (box-left box) (box-top box) 0 (u8-vec-make (fx* w h) 0))))
+           (raw (lzw/lzw-encode indices 8)) (nb (fx/ (fx+ (len raw) 254) 255))
+           (size (fx+ 788 (fx+ (len raw) nb))) (total (fx+ used size)) (lim (options-limits opt)))
+      (if (or (fx>= total (c/codeclimits-max-input lim)) (fx> (fx+ nb 3) blocks-left))
+        (res/Err "gif: encoded output exceeds limits")
+        (let ((s (frame-bytes quant box w h (car delays) (options-clear opt) raw size)))
+          (frames-out (cdr images) (cdr delays) opt (res/Some quant) (cons s parts) total (fx- blocks-left (fx+ nb 3)))))))
+
+  ;; No global palette: the decoder sees transparent black after each restore-to-background disposal.
+  (def- header ((w i64) (h i64) (loops i64) (size i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new size) "GIF89a"))
+           ((s1 !strbuf) (c/push-u16le (c/push-u16le s0 w) h))
+           ((s2 !strbuf) (c/push-u16le (strbuf-push-byte! s1 112) 0)))
+      (if (fx< loops 0) (strbuf-to-str s2)
+        (let* (((s3 !strbuf) (strbuf-push-byte! (c/push-u16le s2 65313) 11))
+               ((s4 !strbuf) (c/push-u16le (strbuf-push-str! s3 "NETSCAPE2.0") 259)))
+          (strbuf-to-str (strbuf-push-byte! (c/push-u16le s4 loops) 0))))))
+
+  ;; Encodes equal-sized frames. Transparent animations use full-rectangle background disposal to erase old pixels.
+  (def encode ((images (list img/Image)) (delays (list i64)) (loops i64) (dither bool)
+                (lim c/CodecLimits)) -> (res/Result str str)
+    (if (or (null images) (fx< loops -1) (fx> loops 65535)) (res/Err "gif: invalid frames or loop count")
+      (let* ((w (img/image-width (car images))) (h (img/image-height (car images)))
+             (size (if (fx< loops 0) 13 32)) (blocks (fx- (c/codeclimits-max-blocks lim) (if (fx< loops 0) 0 3))))
+        (if (or (fx< (c/raster-bytes w h lim) 0) (fx>= size (c/codeclimits-max-input lim)) (fx< blocks 0))
+          (res/Err "gif: dimensions or output exceed limits")
+          (match (check-frames images delays w h (c/codeclimits-max-frames lim) nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok clear)
+             (frames-out images delays (make-options w h clear dither lim) (res/None) (list (header w h loops size)) size blocks))))))))

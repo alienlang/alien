@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a defmacro and a module, a 4-element parameter spec keeps its extra element and is rejected.
+(defmacro twice (x) `(* 2 ,x))
+(module m (export f) (def f ((x i64 (> x 0) 99)) x))
+(import m)
+(def main () (twice (f 1)))

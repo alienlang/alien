@@ -1,0 +1,716 @@
+;;; lib/browser/csp.aln -- Fail-Closed CSP Level 3, Permissions-Policy, Referrer-Policy & Download Quarantine
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Enforces:
+;;;   1. CSP Level 3 directive evaluation (`default-src`, `script-src`, `img-src`, `style-src`, `connect-src`,
+;;;      `frame-src`, `frame-ancestors`), splitting comma-joined multi-policy headers and folding via `csp-intersect`,
+;;;      rejecting `'unsafe-inline'`, `'unsafe-eval'`, wildcards, path-bearing host sources, and cleartext `http://`
+;;;      on scripts/frames; bounds overflows fail closed to all-`'none'`.
+;;;   2. Monotonic strictest-policy intersection (`csp-intersect`) with true lattice meet for `Referrer-Policy`.
+;;;   3. `X-Content-Type-Options: nosniff` MIME lock and downgrade-safe, fragment/userinfo-stripped `Referrer-Policy`.
+;;;   4. Unforgeable `DownloadLedger` + `CAP_DOWNLOAD` quarantine staging with origin binding, traversal/reserved-name
+;;;      sanitization, executable extension + MIME + magic-byte blocking (`ELF`/`MZ`/`#!`/Mach-O), and SHA-256.
+
+(module browser.csp
+  (export RES-SCRIPT RES-IMG RES-STYLE RES-CONNECT RES-FRAME
+          CspSource CspNone CspSelf CspOrigin CspScheme CspNonce CspSha256
+          CspPolicy make-csppolicy csppolicy-p
+          csppolicy-default-src csppolicy-script-src csppolicy-img-src csppolicy-style-src
+          csppolicy-connect-src csppolicy-frame-src csppolicy-frame-ancestors
+          csppolicy-has-default csppolicy-has-script csppolicy-has-img csppolicy-has-style
+          csppolicy-has-connect csppolicy-has-frame-src csppolicy-has-frame-anc
+          csppolicy-nosniff csppolicy-referrer-policy
+          csppolicy-perm-camera csppolicy-perm-mic csppolicy-perm-geo csppolicy-perm-clipboard
+          csp-all-none csp-default-strict csp-parse-header csp-from-headers csp-intersect
+          csp-allows-resource? csp-allows-framing? csp-nosniff-mime-ok? csp-referrer-for
+          csp-summary-json
+          DownloadGrant downloadgrant-p
+          downloadgrant-id downloadgrant-origin downloadgrant-max-bytes downloadgrant-used
+          DownloadLedger downloadledger-p
+          downloadledger-next-id downloadledger-minted downloadledger-consumed
+          DownloadArtifact make-downloadartifact downloadartifact-p
+          downloadartifact-safe-name downloadartifact-mime downloadartifact-size
+          downloadartifact-sha256 downloadartifact-exec-allowed downloadartifact-bytes
+          DownloadOutcome make-downloadoutcome downloadoutcome-p
+          downloadoutcome-artifact downloadoutcome-grant
+          DownloadLedgerOutcome downloadledgeroutcome-p
+          downloadledgeroutcome-artifact downloadledgeroutcome-ledger
+          download-grant-new download-ledger-new download-ledger-mint download-ledger-stage
+          download-sanitize-filename download-stage-quarantined)
+
+  (import result :as res)
+  (import browser.verify_sec :as vs)
+  (import browser.sec_url :as u)
+
+  ;; Resource fetch destination kinds for CSP evaluation.
+  (def RES-SCRIPT () -> i64 0)
+  (def RES-IMG () -> i64 1)
+  (def RES-STYLE () -> i64 2)
+  (def RES-CONNECT () -> i64 3)
+  (def RES-FRAME () -> i64 4)
+
+  ;; Allowed CSP source expressions (deliberately omits unsafe-inline / unsafe-eval / wildcard '*').
+  (data CspSource
+    (CspNone)
+    (CspSelf)
+    (CspOrigin (origin str))
+    (CspScheme (scheme str))
+    (CspNonce (val str))
+    (CspSha256 (hex-or-b64 str)))
+
+  (struct CspPolicy
+    (default-src (list CspSource))
+    (script-src (list CspSource))
+    (img-src (list CspSource))
+    (style-src (list CspSource))
+    (connect-src (list CspSource))
+    (frame-src (list CspSource))
+    (frame-ancestors (list CspSource))
+    (has-default bool)
+    (has-script bool)
+    (has-img bool)
+    (has-style bool)
+    (has-connect bool)
+    (has-frame-src bool)
+    (has-frame-anc bool)
+    (nosniff bool)
+    (referrer-policy str)
+    (perm-camera bool)
+    (perm-mic bool)
+    (perm-geo bool)
+    (perm-clipboard bool))
+
+  ;; Fail-closed all-`'none'` policy returned on bounds overflow or malformed multi-policy headers.
+  (def csp-all-none () -> CspPolicy
+    (make-csppolicy (list (CspNone)) (list (CspNone)) (list (CspNone)) (list (CspNone))
+      (list (CspNone)) (list (CspNone)) (list (CspNone)) t t t t t t t t "no-referrer" nil nil nil nil))
+
+  ;; Default strict AlienBrowser CSP: self for default/img/style/connect, none for script/frame-src/frame-ancestors.
+  (def csp-default-strict () -> CspPolicy
+    (make-csppolicy (list (CspSelf)) (list (CspNone)) (list (CspSelf)) (list (CspSelf))
+      (list (CspSelf)) (list (CspNone)) (list (CspNone)) t t t t t t t t "no-referrer" nil nil nil nil))
+
+  (def- ascii-lower-str ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (ascii-lower-str s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+
+  (def- lower ((s str)) -> str (ascii-lower-str s 0 (len s) (strbuf-new (len s))))
+
+  (def- trim-ws-lo ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (trim-ws-lo s (fx+ i 1) n) i))))
+
+  (def- trim-ws-hi ((s str) (i i64) (lo i64)) -> i64
+    (if (fx<= i lo)
+      lo
+      (let ((c (byte s (fx- i 1))))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (trim-ws-hi s (fx- i 1) lo) i))))
+
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-ws-lo s 0 n)) (hi (trim-ws-hi s n lo)))
+      (sub s lo hi)))
+
+  ;; Bounded split on ASCII separator byte `sep`; returns `nil` on overflow (> max-parts) to fail closed!
+  (def- split-byte-strict ((s str) (i i64) (start i64) (n i64) (sep i64) (rem i64)
+                            (acc (list str))) -> (? (list str))
+    (cond
+      ((fx<= rem 0) nil)
+      ((fx>= i n) (reverse (cons (sub s start n) acc)))
+      ((fx= (byte s i) sep)
+       (split-byte-strict s (fx+ i 1) (fx+ i 1) n sep (fx- rem 1) (cons (sub s start i) acc)))
+      (t (split-byte-strict s (fx+ i 1) start n sep rem acc))))
+
+  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) i (scan-non-ws s (fx+ i 1) n)))))
+
+  (def- split-ws-loop ((s str) (i i64) (n i64) (rem i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i n) (fx<= rem 0))
+      (reverse acc)
+      (let ((lo (trim-ws-lo s i n)))
+        (if (fx>= lo n)
+          (reverse acc)
+          (let ((hi (scan-non-ws s lo n)))
+            (split-ws-loop s hi n (fx- rem 1) (cons (sub s lo hi) acc)))))))
+
+  (def- has-ctl-or-comma? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((c (byte s i))) (or (fx< c 32) (fx= c 127) (fx= c 44))) t)
+      (t (has-ctl-or-comma? s (fx+ i 1) n))))
+
+  ;; Parse one CSP source token fail-closed (rejects unsafe-inline/eval, '*', commas, path-bearing origins,
+  ;; and cleartext `http://` when `allow-http?` is nil!).
+  (def- parse-csp-source ((tok str) (allow-scheme? bool) (allow-http? bool)) -> (? CspSource)
+    (let ((lo (lower tok)) (n (len tok)))
+      (cond
+        ((or (fx= n 0) (has-ctl-or-comma? tok 0 n)) nil)
+        ((equal lo "'none'") (CspNone))
+        ((equal lo "'self'") (CspSelf))
+        ((or (equal lo "'unsafe-inline'") (equal lo "'unsafe-eval'") (equal lo "*")) nil)
+        ((and (fx> n 8) (equal (sub lo 0 7) "'nonce-") (fx= (byte tok (fx- n 1)) 39))
+         (CspNonce (sub tok 7 (fx- n 1))))
+        ((and (fx> n 9) (equal (sub lo 0 8) "'sha256-") (fx= (byte tok (fx- n 1)) 39))
+         (CspSha256 (sub tok 8 (fx- n 1))))
+        ((and allow-scheme? (or (equal lo "https:") (equal lo "data:")))
+         (CspScheme lo))
+        ((or (and (fx> n 8) (equal (sub lo 0 8) "https://"))
+             (and allow-http? (fx> n 7) (equal (sub lo 0 7) "http://")))
+         (match (u/sec-url-parse tok (u/url-default-policy))
+           ((res/Ok su)
+            ;; Fail closed on path/query/fragment-bearing host sources so policies are never silently widened!
+            (let ((p (u/safeurl-path su)))
+              (if (and (or (equal p "") (equal p "/")) (fx= (len (u/safeurl-query su)) 0))
+                (CspOrigin (u/origin-to-str (u/safeurl-origin su)))
+                nil)))
+           ((res/Err _) nil)))
+        (t nil))))
+
+  (def- parse-sources-loop ((toks (list str)) (allow-scheme? bool) (allow-http? bool)
+                            (acc (list CspSource))) -> (list CspSource)
+    (if (null toks)
+      (if (null acc) (list (CspNone)) (reverse acc))
+      (let ((src (parse-csp-source (car toks) allow-scheme? allow-http?)))
+        (if (null src)
+          (parse-sources-loop (cdr toks) allow-scheme? allow-http? acc)
+          (match src
+            ((CspNone) (list (CspNone)))
+            (_ (parse-sources-loop (cdr toks) allow-scheme? allow-http? (cons src acc))))))))
+
+  (def- apply-directive ((pol CspPolicy) (seg str)) -> CspPolicy
+    (let ((toks (split-ws-loop (trim seg) 0 (len (trim seg)) 64 nil)))
+      (if (null toks)
+        pol
+        (let ((name (lower (car toks))) (vals (cdr toks)))
+          (cond
+            ((equal name "default-src")
+             (if (csppolicy-has-default pol) pol
+               (make-csppolicy (parse-sources-loop vals t t nil) (csppolicy-script-src pol)
+                 (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
+                 (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
+                 t (csppolicy-has-script pol) (csppolicy-has-img pol) (csppolicy-has-style pol)
+                 (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "script-src")
+             (if (csppolicy-has-script pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (parse-sources-loop vals nil nil nil)
+                 (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
+                 (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
+                 (csppolicy-has-default pol) t (csppolicy-has-img pol) (csppolicy-has-style pol)
+                 (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "img-src")
+             (if (csppolicy-has-img pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
+                 (parse-sources-loop vals t t nil) (csppolicy-style-src pol) (csppolicy-connect-src pol)
+                 (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
+                 (csppolicy-has-default pol) (csppolicy-has-script pol) t (csppolicy-has-style pol)
+                 (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "style-src")
+             (if (csppolicy-has-style pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
+                 (csppolicy-img-src pol) (parse-sources-loop vals nil t nil) (csppolicy-connect-src pol)
+                 (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
+                 (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol) t
+                 (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "connect-src")
+             (if (csppolicy-has-connect pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
+                 (csppolicy-img-src pol) (csppolicy-style-src pol) (parse-sources-loop vals nil t nil)
+                 (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
+                 (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
+                 (csppolicy-has-style pol) t (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "frame-src")
+             (if (csppolicy-has-frame-src pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
+                 (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
+                 (parse-sources-loop vals nil nil nil) (csppolicy-frame-ancestors pol)
+                 (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
+                 (csppolicy-has-style pol) (csppolicy-has-connect pol) t (csppolicy-has-frame-anc pol)
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            ((equal name "frame-ancestors")
+             (if (csppolicy-has-frame-anc pol) pol
+               (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
+                 (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
+                 (csppolicy-frame-src pol) (parse-sources-loop vals nil nil nil)
+                 (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
+                 (csppolicy-has-style pol) (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) t
+                 (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+                 (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+                 (csppolicy-perm-clipboard pol))))
+            (t pol))))))
+
+  (def- apply-dirs-loop ((pol CspPolicy) (segs (list str))) -> CspPolicy
+    (if (null segs) pol (apply-dirs-loop (apply-directive pol (car segs)) (cdr segs))))
+
+  ;; Parse ONE single CSP policy (already split on `,`); fails closed to `csp-all-none` if > 32 `;` directives!
+  (def- parse-single-policy ((hdr str)) -> CspPolicy
+    (let ((segs (split-byte-strict hdr 0 0 (len hdr) 59 32 nil)))
+      (if (null segs)
+        (csp-all-none)
+        (let* ((empty (make-csppolicy (list (CspNone)) (list (CspNone)) (list (CspNone)) (list (CspNone))
+                        (list (CspNone)) (list (CspNone)) (list (CspNone))
+                        nil nil nil nil nil nil nil t "no-referrer" nil nil nil nil))
+               (p (apply-dirs-loop empty segs))
+               (def-s (if (csppolicy-has-default p) (csppolicy-default-src p) (list (CspSelf)))))
+          (make-csppolicy def-s
+            (if (csppolicy-has-script p) (csppolicy-script-src p) (list (CspNone)))
+            (if (csppolicy-has-img p) (csppolicy-img-src p) def-s)
+            (if (csppolicy-has-style p) (csppolicy-style-src p) def-s)
+            (if (csppolicy-has-connect p) (csppolicy-connect-src p) def-s)
+            (if (csppolicy-has-frame-src p) (csppolicy-frame-src p) def-s)
+            (if (csppolicy-has-frame-anc p) (csppolicy-frame-ancestors p) (list (CspNone)))
+            t t t t t t t t "no-referrer" nil nil nil nil)))))
+
+  (def- fold-policies-intersect ((ps (list str)) (acc CspPolicy)) -> CspPolicy
+    (if (null ps) acc (fold-policies-intersect (cdr ps) (csp-intersect acc (parse-single-policy (car ps))))))
+
+  ;; Parse a `Content-Security-Policy` header string (splitting comma-joined multi-policy HTTP headers and
+  ;; folding via `csp-intersect`; fails closed to `csp-all-none` on length > 8192 B or segment overflow).
+  (def csp-parse-header ((hdr str)) -> CspPolicy
+    (cond
+      ((fx= (len hdr) 0) (csp-default-strict))
+      ((fx> (len hdr) 8192) (csp-all-none))
+      (t
+       (let ((pols (split-byte-strict hdr 0 0 (len hdr) 44 16 nil)))
+         (if (or (null pols) (null (car pols)))
+           (csp-all-none)
+           (fold-policies-intersect (cdr pols) (parse-single-policy (car pols))))))))
+
+  ;; Build effective CspPolicy from normalized lowercase HTTP response header map, applying fail-closed
+  ;; defaults for omitted script-src/frame-ancestors/nosniff/referrer-policy.
+  (def csp-from-headers ((hdrs (map str str))) -> CspPolicy
+    (let* ((base (if (has hdrs "content-security-policy")
+                   (csp-parse-header (get hdrs "content-security-policy"))
+                   (csp-default-strict)))
+           (xcto (lower (trim (get-or hdrs "x-content-type-options" "nosniff"))))
+           (nosniff? (or (csppolicy-nosniff base) (equal xcto "nosniff")))
+           (rp-raw (lower (trim (get-or hdrs "referrer-policy" "no-referrer"))))
+           (rp (if (or (equal rp-raw "no-referrer") (equal rp-raw "same-origin")
+                       (equal rp-raw "strict-origin") (equal rp-raw "strict-origin-when-cross-origin"))
+                 rp-raw
+                 "no-referrer"))
+           (xfo (lower (trim (get-or hdrs "x-frame-options" ""))))
+           (fa (cond
+                 ((equal xfo "deny") (list (CspNone)))
+                 ((equal xfo "sameorigin") (intersect-sources (csppolicy-frame-ancestors base) (list (CspSelf))))
+                 (t (csppolicy-frame-ancestors base)))))
+      (make-csppolicy (csppolicy-default-src base) (csppolicy-script-src base)
+        (csppolicy-img-src base) (csppolicy-style-src base) (csppolicy-connect-src base)
+        (csppolicy-frame-src base) fa t t t t t t t nosniff? rp nil nil nil nil)))
+
+  ;; Exact equality on CspSource for monotonic policy intersection.
+  (def- source-eq? ((a CspSource) (b CspSource)) -> bool
+    (match a
+      ((CspNone) (match b ((CspNone) t) (_ nil)))
+      ((CspSelf) (match b ((CspSelf) t) (_ nil)))
+      ((CspOrigin oa) (match b ((CspOrigin ob) (equal oa ob)) (_ nil)))
+      ((CspScheme sa) (match b ((CspScheme sb) (equal sa sb)) (_ nil)))
+      ((CspNonce na) (match b ((CspNonce nb) (equal na nb)) (_ nil)))
+      ((CspSha256 ha) (match b ((CspSha256 hb) (equal ha hb)) (_ nil)))))
+
+  (def- source-in? ((x CspSource) (ys (list CspSource))) -> bool
+    (cond
+      ((null ys) nil)
+      ((source-eq? x (car ys)) t)
+      (t (source-in? x (cdr ys)))))
+
+  (def- has-none-loop? ((xs (list CspSource))) -> bool
+    (cond
+      ((null xs) nil)
+      ((match (car xs) ((CspNone) t) (_ nil)) t)
+      (t (has-none-loop? (cdr xs)))))
+
+  (def- has-none? ((xs (list CspSource))) -> bool
+    (or (null xs) (has-none-loop? xs)))
+
+  (def- intersect-loop ((a (list CspSource)) (b (list CspSource)) (acc (list CspSource))) -> (list CspSource)
+    (cond
+      ((null a) (if (null acc) (list (CspNone)) (reverse acc)))
+      ((source-in? (car a) b) (intersect-loop (cdr a) b (cons (car a) acc)))
+      (t (intersect-loop (cdr a) b acc))))
+
+  (def- intersect-sources ((a (list CspSource)) (b (list CspSource))) -> (list CspSource)
+    (if (or (has-none? a) (has-none? b))
+      (list (CspNone))
+      (intersect-loop a b nil)))
+
+  ;; True lattice meet for Referrer-Policy: incomparable pairs (`same-origin` meet `strict-origin`) and
+  ;; any unknown policy values strictly collapse to `"no-referrer"` so intersection NEVER widens!
+  (def- stricter-referrer ((a str) (b str)) -> str
+    (cond
+      ((equal a b)
+       (if (or (equal a "no-referrer") (equal a "same-origin")
+               (equal a "strict-origin") (equal a "strict-origin-when-cross-origin"))
+         a
+         "no-referrer"))
+      ((equal a "strict-origin-when-cross-origin")
+       (if (or (equal b "same-origin") (equal b "strict-origin")) b "no-referrer"))
+      ((equal b "strict-origin-when-cross-origin")
+       (if (or (equal a "same-origin") (equal a "strict-origin")) a "no-referrer"))
+      (t "no-referrer")))
+
+  ;; Strictest-policy intersection: `csp-intersect(A, B)` NEVER widens ANY directive, referrer, or permission!
+  (def csp-intersect ((a CspPolicy) (b CspPolicy)) -> CspPolicy
+    (make-csppolicy
+      (intersect-sources (csppolicy-default-src a) (csppolicy-default-src b))
+      (intersect-sources (csppolicy-script-src a) (csppolicy-script-src b))
+      (intersect-sources (csppolicy-img-src a) (csppolicy-img-src b))
+      (intersect-sources (csppolicy-style-src a) (csppolicy-style-src b))
+      (intersect-sources (csppolicy-connect-src a) (csppolicy-connect-src b))
+      (intersect-sources (csppolicy-frame-src a) (csppolicy-frame-src b))
+      (intersect-sources (csppolicy-frame-ancestors a) (csppolicy-frame-ancestors b))
+      t t t t t t t
+      (or (csppolicy-nosniff a) (csppolicy-nosniff b))
+      (stricter-referrer (csppolicy-referrer-policy a) (csppolicy-referrer-policy b))
+      (and (csppolicy-perm-camera a) (csppolicy-perm-camera b))
+      (and (csppolicy-perm-mic a) (csppolicy-perm-mic b))
+      (and (csppolicy-perm-geo a) (csppolicy-perm-geo b))
+      (and (csppolicy-perm-clipboard a) (csppolicy-perm-clipboard b))))
+
+  (def- dir-for-kind ((pol CspPolicy) (kind i64)) -> (list CspSource)
+    (cond
+      ((fx= kind (RES-SCRIPT)) (csppolicy-script-src pol))
+      ((fx= kind (RES-IMG)) (csppolicy-img-src pol))
+      ((fx= kind (RES-STYLE)) (csppolicy-style-src pol))
+      ((fx= kind (RES-CONNECT)) (csppolicy-connect-src pol))
+      ((fx= kind (RES-FRAME)) (csppolicy-frame-src pol))
+      (t (list (CspNone)))))
+
+  (def- source-matches? ((src CspSource) (doc-origin u/Origin) (target-origin (? u/Origin))
+                         (target-scheme str) (nonce str) (sha-val str)) -> bool
+    (match src
+      ((CspNone) nil)
+      ((CspSelf)
+       (and (not (null target-origin)) (not (u/origin-opaque doc-origin))
+            (u/origin-same? doc-origin target-origin)))
+      ((CspOrigin orig-s)
+       (and (not (null target-origin)) (not (u/origin-opaque target-origin))
+            (equal (u/origin-to-str target-origin) orig-s)))
+      ((CspScheme sc) (equal (cat target-scheme ":") sc))
+      ((CspNonce nv) (and (fx> (len nonce) 0) (equal nonce nv)))
+      ((CspSha256 hv) (and (fx> (len sha-val) 0) (equal sha-val hv)))))
+
+  (def- any-source-matches? ((srcs (list CspSource)) (doc-origin u/Origin) (target-origin (? u/Origin))
+                             (target-scheme str) (nonce str) (sha-val str)) -> bool
+    (cond
+      ((null srcs) nil)
+      ((match (car srcs) ((CspNone) t) (_ nil)) nil)
+      ((source-matches? (car srcs) doc-origin target-origin target-scheme nonce sha-val) t)
+      (t (any-source-matches? (cdr srcs) doc-origin target-origin target-scheme nonce sha-val))))
+
+  ;; Evaluate whether `pol` permits fetching/executing `target-url` (with optional nonce/sha256) for `kind`.
+  (def csp-allows-resource? ((pol CspPolicy) (kind i64) (doc-origin u/Origin) (target-url str)
+                             (nonce str) (body-sha256 str)) -> bool
+    (let ((srcs (dir-for-kind pol kind)))
+      (if (has-none? srcs)
+        nil
+        (match (u/sec-url-parse target-url (u/url-default-policy))
+          ((res/Err _) nil)
+          ((res/Ok su)
+           (let ((sc (cond
+                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)) "https")
+                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP)) "http")
+                       ((fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG)) "data")
+                       (t ""))))
+             ;; Never allow HTTPS document to load cleartext HTTP active/fetch resources (script/frame/style/connect)!
+             (if (and (fx= (u/origin-scheme-id doc-origin) (vs/SCHEME-HTTPS))
+                      (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP))
+                      (or (fx= kind (RES-SCRIPT)) (fx= kind (RES-FRAME))
+                          (fx= kind (RES-STYLE)) (fx= kind (RES-CONNECT))))
+               nil
+               (any-source-matches? srcs doc-origin (u/safeurl-origin su) sc nonce body-sha256))))))))
+
+  ;; Evaluate `frame-ancestors`: `'none'` strictly returns nil (clickjacking impossibility).
+  (def csp-allows-framing? ((pol CspPolicy) (doc-origin u/Origin) (ancestor-origin u/Origin)) -> bool
+    (let ((fa (csppolicy-frame-ancestors pol)))
+      (if (or (has-none? fa) (u/origin-opaque ancestor-origin))
+        nil
+        (any-source-matches? fa doc-origin ancestor-origin (u/origin-scheme ancestor-origin) "" ""))))
+
+  (def- strip-mime-params ((ct str) (i i64) (n i64)) -> str
+    (cond
+      ((fx>= i n) (trim (lower ct)))
+      ((fx= (byte ct i) 59) (trim (lower (sub ct 0 i))))
+      (t (strip-mime-params ct (fx+ i 1) n))))
+
+  ;; Enforce `X-Content-Type-Options: nosniff` strict MIME matching per destination kind (unknown kinds fail closed).
+  (def csp-nosniff-mime-ok? ((pol CspPolicy) (kind i64) (content-type str)) -> bool
+    (let ((m (strip-mime-params content-type 0 (len content-type))))
+      (cond
+        ((not (csppolicy-nosniff pol)) t)
+        ((fx= kind (RES-SCRIPT))
+         (or (equal m "text/javascript") (equal m "application/javascript")))
+        ((fx= kind (RES-STYLE)) (equal m "text/css"))
+        ((fx= kind (RES-IMG))
+         (or (equal m "image/png") (equal m "image/jpeg") (equal m "image/webp")
+             (equal m "image/gif") (equal m "image/svg+xml")))
+        ((or (fx= kind (RES-CONNECT)) (fx= kind (RES-FRAME)))
+         (and (fx> (len m) 0) (not (has-ctl-or-comma? m 0 (len m)))))
+        (t nil))))
+
+  ;; Sanitize a same-origin Referer URL via sec_url (strips userinfo + fragment, verifies origin, caps <= 4096 B).
+  (def- sanitize-referer-url ((from-origin u/Origin) (from-url str)) -> str
+    (if (fx> (len from-url) 4096)
+      ""
+      (match (u/sec-url-parse from-url (u/url-default-policy))
+        ((res/Err _) "")
+        ((res/Ok su)
+         (if (not (u/origin-same? from-origin (u/safeurl-origin su)))
+           ""
+           (let ((q (u/safeurl-query su)))
+             (cat (u/origin-to-str (u/safeurl-origin su))
+                  (u/safeurl-path su)
+                  (if (fx> (len q) 0) (cat "?" q) ""))))))))
+
+  ;; Compute downgrade-safe, sanitized Referer header value (never leaks HTTPS referrer onto HTTP or fragments/userinfo).
+  (def csp-referrer-for ((pol CspPolicy) (from-origin u/Origin) (to-origin u/Origin) (from-url str)) -> str
+    (let* ((rp (csppolicy-referrer-policy pol))
+           (downgrade? (and (fx= (u/origin-scheme-id from-origin) (vs/SCHEME-HTTPS))
+                            (not (fx= (u/origin-scheme-id to-origin) (vs/SCHEME-HTTPS))))))
+      (cond
+        ((or downgrade? (u/origin-opaque from-origin) (equal rp "no-referrer")) "")
+        ((equal rp "same-origin")
+         (if (u/origin-same? from-origin to-origin) (sanitize-referer-url from-origin from-url) ""))
+        ((equal rp "strict-origin") (cat (u/origin-to-str from-origin) "/"))
+        ((equal rp "strict-origin-when-cross-origin")
+         (if (u/origin-same? from-origin to-origin)
+           (sanitize-referer-url from-origin from-url)
+           (cat (u/origin-to-str from-origin) "/")))
+        (t ""))))
+
+  (def- safe-rp-json ((rp str)) -> str
+    (if (or (equal rp "no-referrer") (equal rp "same-origin")
+            (equal rp "strict-origin") (equal rp "strict-origin-when-cross-origin"))
+      rp
+      "no-referrer"))
+
+  (def csp-summary-json ((pol CspPolicy)) -> str
+    (cat "{\"nosniff\":" (if (csppolicy-nosniff pol) "true" "false")
+         ",\"referrer_policy\":\"" (safe-rp-json (csppolicy-referrer-policy pol)) "\""
+         ",\"script_blocked\":" (if (has-none? (csppolicy-script-src pol)) "true" "false")
+         ",\"frame_ancestors_none\":" (if (has-none? (csppolicy-frame-ancestors pol)) "true" "false")
+         ",\"camera\":" (if (csppolicy-perm-camera pol) "true" "false")
+         ",\"mic\":" (if (csppolicy-perm-mic pol) "true" "false")
+         ",\"geo\":" (if (csppolicy-perm-geo pol) "true" "false")
+         ",\"clipboard\":" (if (csppolicy-perm-clipboard pol) "true" "false") "}"))
+
+  ;; ===========================================================================
+  ;; One-Shot CAP_DOWNLOAD Quarantine Staging & Consumed-ID Ledger
+  ;; ===========================================================================
+
+  (struct DownloadGrant
+    (id i64)
+    (origin u/Origin)
+    (max-bytes i64)
+    (used bool))
+
+  (struct DownloadLedger
+    (next-id i64)
+    (minted (map i64 u/Origin))
+    (consumed (map i64 bool)))
+
+  (struct DownloadArtifact
+    (safe-name str)
+    (mime str)
+    (size i64)
+    (sha256 str)
+    (exec-allowed bool)
+    (bytes str))
+
+  (struct DownloadOutcome
+    (artifact DownloadArtifact)
+    (grant DownloadGrant))
+
+  (struct DownloadLedgerOutcome
+    (artifact DownloadArtifact)
+    (ledger DownloadLedger))
+
+  ;; Mint a fresh standalone download grant with id=0 (disjoint from ledger-minted IDs >= 1, clamped to <= 16 MiB).
+  (def download-grant-new ((origin u/Origin) (max-bytes i64)) -> DownloadGrant
+    (let ((cap (cond ((fx< max-bytes 1) 1) ((fx> max-bytes 16777216) 16777216) (t max-bytes))))
+      (make-downloadgrant 0 origin cap nil)))
+
+  ;; Create a fresh DownloadLedger tracking both minted grant IDs (with bound origins) and consumed IDs.
+  (def download-ledger-new () -> DownloadLedger
+    (make-downloadledger 1 (map) (map)))
+
+  ;; Mint a ledger-tracked unique DownloadGrant (id >= 1) bound to `origin` and `max-bytes`.
+  (def download-ledger-mint ((led DownloadLedger) (origin u/Origin) (max-bytes i64))
+      -> (pair DownloadGrant DownloadLedger)
+    (let* ((id (downloadledger-next-id led))
+           (cap (cond ((fx< max-bytes 1) 1) ((fx> max-bytes 16777216) 16777216) (t max-bytes))))
+      (cons (make-downloadgrant id origin cap nil)
+            (make-downloadledger (fx+ id 1) (put (downloadledger-minted led) id origin)
+              (downloadledger-consumed led)))))
+
+  (def- last-slash ((s str) (i i64) (last i64)) -> i64
+    (if (fx>= i (len s))
+      last
+      (let ((c (byte s i)))
+        (last-slash s (fx+ i 1) (if (or (fx= c 47) (fx= c 92)) i last)))))
+
+  (def- safe-fname-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 45) (fx= c 46) (fx= c 95)))
+
+  (def- sanitize-fname-loop ((s str) (i i64) (n i64) (written i64) (sb !strbuf)) -> str
+    (if (or (fx>= i n) (fx>= written 128))
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ;; Strip leading '.' or '-' and collapse consecutive '..' so hidden/flag/traversal names are impossible!
+          ((and (fx= written 0) (or (fx= c 46) (fx= c 45)))
+           (sanitize-fname-loop s (fx+ i 1) n written sb))
+          ((and (fx= c 46) (fx> i 0) (fx= (byte s (fx- i 1)) 46))
+           (sanitize-fname-loop s (fx+ i 1) n written sb))
+          ((safe-fname-byte? c)
+           (sanitize-fname-loop s (fx+ i 1) n (fx+ written 1) (strbuf-push-byte! sb c)))
+          (t
+           (sanitize-fname-loop s (fx+ i 1) n (fx+ written 1) (strbuf-push-byte! sb 95)))))))
+
+  (def- strip-trailing-dots ((s str) (hi i64)) -> str
+    (if (and (fx> hi 0) (fx= (byte s (fx- hi 1)) 46))
+      (strip-trailing-dots s (fx- hi 1))
+      (sub s 0 hi)))
+
+  (def- win-reserved-name? ((stem str)) -> bool
+    (let ((u (lower stem)))
+      (or (equal u "con") (equal u "prn") (equal u "aux") (equal u "nul")
+          (equal u "com0") (equal u "com1") (equal u "com2") (equal u "com3") (equal u "com4")
+          (equal u "com5") (equal u "com6") (equal u "com7") (equal u "com8") (equal u "com9")
+          (equal u "lpt0") (equal u "lpt1") (equal u "lpt2") (equal u "lpt3") (equal u "lpt4")
+          (equal u "lpt5") (equal u "lpt6") (equal u "lpt7") (equal u "lpt8") (equal u "lpt9"))))
+
+  (def- first-dot ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte s i) 46) i) (t (first-dot s (fx+ i 1) n))))
+
+  (def- last-dot ((s str) (i i64) (last i64)) -> i64
+    (if (fx>= i (len s)) last (last-dot s (fx+ i 1) (if (fx= (byte s i) 46) i last))))
+
+  ;; Strip path separators, traversal `..`, leading `.`/`-`, trailing `.`, Windows reserved device names,
+  ;; NUL/control bytes, and clamp to <= 128 safe ASCII bytes.
+  (def download-sanitize-filename ((raw str)) -> str
+    (let* ((ls (last-slash raw 0 -1))
+           (base (if (fx>= ls 0) (sub raw (fx+ ls 1) (len raw)) raw))
+           (c0 (sanitize-fname-loop base 0 (len base) 0 (strbuf-new 64)))
+           (clean (strip-trailing-dots c0 (len c0)))
+           (stem (sub clean 0 (first-dot clean 0 (len clean)))))
+      (if (or (fx= (len clean) 0) (equal clean ".") (equal clean "..") (win-reserved-name? stem))
+        "download.bin"
+        clean)))
+
+  (def- blocked-exec-mime? ((mime str)) -> bool
+    (let ((m (strip-mime-params mime 0 (len mime))))
+      (or (equal m "application/x-executable")
+          (equal m "application/x-elf")
+          (equal m "application/x-mach-binary")
+          (equal m "application/x-msdownload")
+          (equal m "application/x-msdos-program")
+          (equal m "application/vnd.microsoft.portable-executable")
+          (equal m "application/java-archive")
+          (equal m "application/x-sh")
+          (equal m "application/x-shellscript")
+          (equal m "text/x-shellscript"))))
+
+  (def- blocked-exec-ext? ((fname str)) -> bool
+    (let* ((n (len fname)) (ld (last-dot fname 0 -1)))
+      (if (fx< ld 0)
+        nil
+        (let ((ext (lower (sub fname ld n))))
+          (or (equal ext ".exe") (equal ext ".sh") (equal ext ".bat") (equal ext ".cmd")
+              (equal ext ".msi") (equal ext ".jar") (equal ext ".hta") (equal ext ".lnk")
+              (equal ext ".desktop") (equal ext ".elf") (equal ext ".dll") (equal ext ".so")
+              (equal ext ".dylib") (equal ext ".ps1") (equal ext ".vbs") (equal ext ".com")
+              (equal ext ".scr") (equal ext ".js") (equal ext ".wsf") (equal ext ".reg")
+              (equal ext ".cpl") (equal ext ".pif") (equal ext ".url") (equal ext ".pkg")
+              (equal ext ".dmg") (equal ext ".deb") (equal ext ".rpm") (equal ext ".apk")
+              (equal ext ".appimage") (equal ext ".run") (equal ext ".command"))))))
+
+  ;; Sniff executable binary magic headers (ELF, PE/MZ, #! shebang, Mach-O LE/BE 32/64/fat) regardless of server MIME!
+  (def- blocked-exec-magic? ((p str)) -> bool
+    (let ((n (len p)))
+      (or (and (fx>= n 4) (fx= (byte p 0) 127) (fx= (byte p 1) 69) (fx= (byte p 2) 76) (fx= (byte p 3) 70))
+          (and (fx>= n 2) (fx= (byte p 0) 77) (fx= (byte p 1) 90))
+          (and (fx>= n 2) (fx= (byte p 0) 35) (fx= (byte p 1) 33))
+          (and (fx>= n 4) (fx= (byte p 0) 207) (fx= (byte p 1) 250) (fx= (byte p 2) 237) (fx= (byte p 3) 254))
+          (and (fx>= n 4) (fx= (byte p 0) 206) (fx= (byte p 1) 250) (fx= (byte p 2) 237) (fx= (byte p 3) 254))
+          (and (fx>= n 4) (fx= (byte p 0) 254) (fx= (byte p 1) 237) (fx= (byte p 2) 250) (fx= (byte p 3) 207))
+          (and (fx>= n 4) (fx= (byte p 0) 254) (fx= (byte p 1) 237) (fx= (byte p 2) 250) (fx= (byte p 3) 206))
+          (and (fx>= n 4) (fx= (byte p 0) 202) (fx= (byte p 1) 254) (fx= (byte p 2) 186) (fx= (byte p 3) 190)))))
+
+  (def- stage-core ((safe str) (mime str) (payload str) (max-bytes i64)) -> (res/Result DownloadArtifact str)
+    (let ((cap (cond ((fx< max-bytes 1) 1) ((fx> max-bytes 16777216) 16777216) (t max-bytes)))
+          (clean-mime (strip-mime-params mime 0 (len mime))))
+      (cond
+        ((fx> (len payload) cap) (res/Err "ERR_LIMIT: download payload exceeds grant max_bytes"))
+        ((or (blocked-exec-mime? mime) (blocked-exec-ext? safe) (blocked-exec-magic? payload))
+         (res/Err "ERR_DOWNLOAD_EXEC: executable MIME, extension, or binary header blocked in quarantine"))
+        ((has-ctl-or-comma? clean-mime 0 (len clean-mime))
+         (res/Err "ERR_DOWNLOAD_MIME: invalid characters in MIME type"))
+        (t
+         (res/Ok (make-downloadartifact safe (if (fx= (len clean-mime) 0) "application/octet-stream" clean-mime)
+                   (len payload) (sha256 payload) nil payload))))))
+
+  ;; Ledger-enforced one-shot quarantine staging: verifies `1 <= gid < next-id` AND `gid` was minted by THIS ledger
+  ;; for `req-origin`, re-clamps `max-bytes <= 16 MiB`, and records `gid` in `consumed` to block all replays!
+  (def download-ledger-stage ((led DownloadLedger) (grant DownloadGrant) (req-origin u/Origin)
+                              (raw-name str) (mime str) (payload str))
+      -> (res/Result DownloadLedgerOutcome str)
+    (let ((gid (downloadgrant-id grant))
+          (minted (downloadledger-minted led)))
+      (cond
+        ((or (fx< gid 1) (fx>= gid (downloadledger-next-id led)) (not (has minted gid)))
+         (res/Err "ERR_CAP_FORGED: DownloadGrant ID was not minted by this DownloadLedger"))
+        ((or (downloadgrant-used grant) (has (downloadledger-consumed led) gid))
+         (res/Err "ERR_CAP_REPLAY: one-shot CAP_DOWNLOAD grant already consumed"))
+        ((or (u/origin-opaque (get minted gid)) (u/origin-opaque req-origin)
+             (not (u/origin-same? (get minted gid) req-origin))
+             (not (u/origin-same? (downloadgrant-origin grant) req-origin)))
+         (res/Err "ERR_ORIGIN: requesting origin does not match CAP_DOWNLOAD grant origin"))
+        (t
+         (match (stage-core (download-sanitize-filename raw-name) mime payload (downloadgrant-max-bytes grant))
+           ((res/Err e) (res/Err e))
+           ((res/Ok art)
+            (let ((led1 (make-downloadledger (downloadledger-next-id led) minted
+                          (put (downloadledger-consumed led) gid t))))
+              (res/Ok (make-downloadledgeroutcome art led1)))))))))
+
+  ;; Convenience stateless one-shot quarantine staging (returns consumed DownloadGrant; use DownloadLedger for stateful replay protection).
+  (def download-stage-quarantined ((grant DownloadGrant) (raw-name str) (mime str) (payload str))
+      -> (res/Result DownloadOutcome str)
+    (cond
+      ((downloadgrant-used grant)
+       (res/Err "ERR_CAP_REPLAY: one-shot CAP_DOWNLOAD grant already consumed"))
+      ((u/origin-opaque (downloadgrant-origin grant))
+       (res/Err "ERR_ORIGIN: opaque origin cannot stage downloads"))
+      (t
+       (match (stage-core (download-sanitize-filename raw-name) mime payload (downloadgrant-max-bytes grant))
+         ((res/Err e) (res/Err e))
+         ((res/Ok art)
+          (let ((consumed (make-downloadgrant (downloadgrant-id grant) (downloadgrant-origin grant)
+                            (downloadgrant-max-bytes grant) t)))
+            (res/Ok (make-downloadoutcome art consumed)))))))))

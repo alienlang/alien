@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: the Section 3.1 Seq trait with an associated type; Elem resolves to i64 for both receivers.
+(trait (Seq c)
+  (:type Elem)
+  (seq-head ((xs c)) -> (? Elem))
+  (seq-len ((xs c)) -> i64))
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))
+  (def seq-len ((xs (list a))) -> i64 (len xs)))
+(impl (Seq str)
+  (:type Elem i64)
+  (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0)))
+  (def seq-len ((xs str)) -> i64 (len xs)))
+(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+  (let ((h (seq-head xs))) (if (null h) d h)))
+(def demo () -> i64
+  (+ (first-or (list 4 5) 0) (first-or "A" 0)))
+(def main () -> list (list (demo) (first-or (list "x") "d") (first-or (cdr (list 1)) 7) (first-or "" 3)))

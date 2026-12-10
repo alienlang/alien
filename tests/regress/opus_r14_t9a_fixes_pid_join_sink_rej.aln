@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: a joined `(or (pid i64) (pid str))` no longer passes as `(pid i64)`; it used to join to
+;; `(pid any)`, which the strict `(pid M)` check accepts for any `M`.
+(def sink ((p (pid i64))) -> i64 0)
+
+(def bad ((c bool) (pi (pid i64)) (ps (pid str))) -> i64 !actors
+  (sink (if c pi ps)))
+
+(def main () -> i64 0)

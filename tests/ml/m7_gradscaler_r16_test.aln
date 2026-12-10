@@ -1,0 +1,112 @@
+;;; tests/ml/m7_gradscaler_r16_test.aln -- Regression tests for ef7cdb5b LOW-3:
+;;;   grad-scaler-update must never step a binary32-safe GradScaler past binary32 FLT_MAX
+;;;   or below the reciprocal FLT_MAX floor (which would permanently lock out scale-loss / unscale-grads),
+;;;   while preserving pure-f64 scalers initialized outside binary32 range.
+;;; Run: build/alien -O1 --lib-dir lib --file tests/ml/m7_gradscaler_r16_test.aln --run main
+
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
+
+;; Raise a descriptive error if cond-val is falsy.
+(def assert-true ((msg str) (cond-val any)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED: " msg))))
+
+;; Raise a descriptive error if expected does not equal actual structurally.
+(def assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED (" msg "): expected " (str expected) " got " (str actual)))))
+
+;; Assert that zero-arg thunk f raises an error.
+(def assert-err ((msg str) (f (fn () any))) -> bool !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err)
+      t
+      (error (cat "ASSERTION FAILED (" msg "): expected error, got " (str (at r 1)))))))
+
+;; Verify grad-scaler-scale-loss and grad-scaler-unscale-grads succeed with finite outputs across f32, bf16, f16, and f64.
+(def assert-scaler-usable-all-dtypes ((label str) (sc mp/GradScaler)) -> bool
+  (let* ((l-f32 (ten/tensor-full '() 'f32 0.25))
+         (l-bf16 (ops/t-cast l-f32 'bf16))
+         (l-f16 (ops/t-cast l-f32 'f16))
+         (l-f64 (ten/tensor-full '() 'f64 0.25))
+         (g-f32 (ten/tensor-from-f32-list '(2) '(1.0 -2.0)))
+         (g-bf16 (ops/t-cast g-f32 'bf16))
+         (g-f16 (ops/t-cast g-f32 'f16))
+         (g-f64 (ten/tensor-from-f64-list '(2) '(1.0 -2.0)))
+         (sl-f32 (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc l-f32))))
+         (sl-bf16 (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc l-bf16))))
+         (sl-f16 (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc l-f16))))
+         (sl-f64 (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc l-f64))))
+         (ug (mp/grad-scaler-unscale-grads sc (list g-f32 g-bf16 g-f16 g-f64)))
+         (u0 (ten/tensor-to-list (ten/ml-eval-pure (nth 0 ug))))
+         (u1 (ten/tensor-to-list (ten/ml-eval-pure (nth 1 ug))))
+         (u2 (ten/tensor-to-list (ten/ml-eval-pure (nth 2 ug))))
+         (u3 (ten/tensor-to-list (ten/ml-eval-pure (nth 3 ug)))))
+    (assert-true (cat label ": scale-loss f32 finite") (num/f64-finite-p (car sl-f32)))
+    (assert-true (cat label ": scale-loss bf16 finite") (num/f64-finite-p (car sl-bf16)))
+    (assert-true (cat label ": scale-loss f16 finite") (num/f64-finite-p (car sl-f16)))
+    (assert-true (cat label ": scale-loss f64 finite") (num/f64-finite-p (car sl-f64)))
+    (assert-true (cat label ": unscale f32 finite") (num/f64-finite-p (car u0)))
+    (assert-true (cat label ": unscale bf16 finite") (num/f64-finite-p (car u1)))
+    (assert-true (cat label ": unscale f16 finite") (num/f64-finite-p (car u2)))
+    (assert-true (cat label ": unscale f64 finite") (num/f64-finite-p (car u3)))
+    t))
+
+;; Repeatedly step grad-scaler-update n times with found-inf-p, verifying scale-loss/unscale never lock out.
+(def step-scaler-loop ((sc mp/GradScaler) (n i64) (found-inf-p bool)) -> mp/GradScaler
+  (if (fx<= n 0)
+    sc
+    (let ((ns (mp/grad-scaler-update sc found-inf-p)))
+      (assert-true "step scale stays binary32-finite" (num/f64-finite-p (num/f32-round (mp/gradscaler-scale ns))))
+      (assert-true "step 1/scale stays binary32-finite" (num/f64-finite-p (num/f32-round (f64/ 1.0 (mp/gradscaler-scale ns)))))
+      (step-scaler-loop ns (fx- n 1) found-inf-p))))
+
+;; Run all GradScaler binary32 non-lockout and f64-mode preservation checks.
+(def main () -> i64 (!io !try)
+  (let ((f32-max 3.4028234663852886e38)
+        (f32-min 2.938735964636876e-39))
+    ;; 1. Exact ef7cdb5b repro: 2^127 * 2.0 with max-scale=1e300 must cap at FLT_MAX instead of locking out.
+    (let* ((sc0 (mp/make-gradscaler 1.7014118346046923e38 2.0 0.5 1 0 1.0 1.0e300))
+           (sc1 (mp/grad-scaler-update sc0 nil))
+           (sc2 (mp/grad-scaler-update sc1 nil)))
+      (assert-eq "ef7 repro caps scale at FLT_MAX" f32-max (mp/gradscaler-scale sc1))
+      (assert-eq "ef7 repro caps max-scale at FLT_MAX" f32-max (mp/gradscaler-max-scale sc1))
+      (assert-eq "repeated growth remains at FLT_MAX" f32-max (mp/gradscaler-scale sc2))
+      (assert-scaler-usable-all-dtypes "ef7-repro-sc1" sc1))
+    ;; 2. 150 consecutive doublings from 1.0 with max-scale=1e300 never cross FLT_MAX or lock out.
+    (let* ((sc-init (mp/make-gradscaler 1.0 2.0 0.5 1 0 1.0 1.0e300))
+           (sc-end (step-scaler-loop sc-init 150 nil)))
+      (assert-eq "150 doublings cap at FLT_MAX" f32-max (mp/gradscaler-scale sc-end))
+      (assert-scaler-usable-all-dtypes "150-doublings" sc-end))
+    ;; 3. Exact 1-ULP upper boundary: sub-halfway scale and +0.5 ULP max-scale cap cleanly to FLT_MAX.
+    (let* ((sc-edge (mp/make-gradscaler 3.4028235677973362e38 2.0 0.5 1 0 1.0 3.4028235677973366e38))
+           (sc-edge1 (mp/grad-scaler-update sc-edge nil)))
+      (assert-eq "1-ULP edge caps at FLT_MAX" f32-max (mp/gradscaler-scale sc-edge1))
+      (assert-scaler-usable-all-dtypes "1-ulp-edge" sc-edge1))
+    ;; 4. Non-growing step still caps max-scale immediately on binary32-safe scaler.
+    (let* ((sc-ng (mp/make-gradscaler 64.0 2.0 0.5 2000 0 1.0 1.0e300))
+           (sc-ng1 (mp/grad-scaler-update sc-ng nil)))
+      (assert-eq "non-growing step keeps scale" 64.0 (mp/gradscaler-scale sc-ng1))
+      (assert-eq "non-growing step caps max-scale" f32-max (mp/gradscaler-max-scale sc-ng1))
+      (assert-eq "non-growing step increments good-steps" 1 (mp/gradscaler-good-steps sc-ng1)))
+    ;; 5. Symmetric backoff guard: min-scale=1e-45 caps at 2.938735964636876e-39 so 1/scale never overflows f32.
+    (let* ((sc-lo (mp/make-gradscaler 1.0e-38 2.0 0.5 1 0 1.0e-45 1024.0))
+           (sc-lo-end (step-scaler-loop sc-lo 20 t)))
+      (assert-eq "backoff caps at reciprocal FLT_MAX floor" f32-min (mp/gradscaler-scale sc-lo-end))
+      (assert-eq "backoff caps min-scale at floor" f32-min (mp/gradscaler-min-scale sc-lo-end))
+      (assert-scaler-usable-all-dtypes "backoff-floor" sc-lo-end))
+    ;; 6. Pathological bounds with zero binary32 overlap fail closed.
+    (assert-err "min-scale > FLT_MAX on binary32 scaler fails closed"
+                (lambda () (mp/grad-scaler-update (mp/make-gradscaler 1.0 2.0 0.5 1 0 1.0e40 1.0e50) nil)))
+    (assert-err "max-scale < f32-min on binary32 scaler fails closed"
+                (lambda () (mp/grad-scaler-update (mp/make-gradscaler 1.0 2.0 0.5 1 0 1.0e-45 1.0e-40) t)))
+    ;; 7. Explicit f64-only scaler (already outside binary32 range) preserves f64 clamping.
+    (let* ((sc-f64 (mp/make-gradscaler 1.0e308 2.0 0.5 1 0 1.0 1.0e308))
+           (sc-f64-2 (mp/grad-scaler-update sc-f64 nil)))
+      (assert-true "f64-mode scale stays finite" (num/f64-finite-p (mp/gradscaler-scale sc-f64-2)))
+      (assert-eq "f64-mode clamps at 1e308" 1.0e308 (mp/gradscaler-scale sc-f64-2))))
+  (print "M7_GRADSCALER_R16_ALL_PASSED")
+  0)

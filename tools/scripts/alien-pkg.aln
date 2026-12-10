@@ -1,0 +1,1684 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-pkg.aln -- AlienOS boot-pkg release tool: anchors, build, sign, verify, inspect, release
+;;;
+;;; Usage (exit 0 ok, 1 a refused or failed artifact, 2 usage error):
+;;;   alien-pkg.aln anchors --epoch N --device-class N --thr P,R,S,V --pin HEX --key KEY:ROLE ... --out FILE
+;;;   alien-pkg.aln build --spec FILE --out FILE         system bundle (SysBundle) from a manifest spec
+;;;   alien-pkg.aln sign --kind N --doc FILE --key KEY ... --out FILE
+;;;   alien-pkg.aln verify --slot FILE --anchors FILE --partition-size BYTES --tier T --stage1-version V --svn-bound N
+;;;                        [--floor SVN] [--max-epoch E] [--lineage HEX] [--recovery] [--no-trial] [--rotation]
+;;;                        [--recovery-slots]
+;;;   alien-pkg.aln inspect FILE [--partition-size N]    AOST1, AOSU1, AOSA1, AOSI1, a slot image or a system bundle
+;;;   alien-pkg.aln release --spec FILE --out FILE [--history FILE] [--first-release] [--history-out FILE]
+;;;                         [--lineage HEX] [--strict-runtime]
+;;;
+;;; KEY is demo:1..8 (public test seeds sha256("AOST1-DEMO-ED25519-k") and sha256("AOST1-DEMO-MLDSA65-k"), never for
+;;; devices; 1..4 are the Appendix C anchors of docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md, 5..8 a second set; the
+;;; roles cycle PLATFORM, RELEASE, STORE, RECOVERY) or a key file holding two lowercase hex lines, the Ed25519 seed
+;;; and the ML-DSA-65 seed xi. Signatures are deterministic (ML-DSA-65 with rnd = 32 x 0x00).
+;;;
+;;; Specs are text files of `key value...` lines (`#` starts a comment; paths are relative to the spec):
+;;;   manifest: app_id, version MAJ MIN PATCH, app_svn, min_os_svn, chunk_size, tier_mask, isolation,
+;;;     dom_sinks_cap, data_schema, display_name TEXT, and repeated `entry KIND FILE SYMBOL`,
+;;;     `resource LABEL TYPE_BIT CONF_CLS FILE`, `fs ROLE SPACE KIND OPS TYPES SINKS META MAX_CLS`,
+;;;     `ipc SERVICE OPS` lines (system bundle values are implied: sig_policy 0, TC-SYSTEM, SCOPE-DEVICE).
+;;;   release (every field required): kind, tier, trust_epoch, device_class, release_seq, svn, min_stage1,
+;;;     schema_epoch, chunk_size, max_tries, trial_deadline_ms, recovery_floor, kernel FILE, init FILE, aosi1 FILE,
+;;;     anchors FILE, aosp1/aosbs1/aosn1/aosd1/aosh1 HEX|zero, board_f_ms (the board's qualified budget F), ab 0|1,
+;;;     trial 0|1, partition_size, stage1_version, svn_bound, rotation 0|1 (a TPM board that rotates anchors),
+;;;     recovery_slots 0|1, version_label TEXT, repeated `bundle FILE` and `key KEY` lines;
+;;;     optional `aosp1_profile alienpic-t1|alienpic-t3` or `aosp1_file FILE` (at most one, required when aosp1 is
+;;;     not zero), optional companion wire files `aosn1_file FILE`, `aosh1_file FILE`, `aosd1_file FILE` (with optional
+;;;     board keys `ui_tier 0|1`, `ui_refresh_hz 1..1000`, `ui_takeover_credits 0..2`, `ui_resident_max 1..2^52-1`,
+;;;     `net_prereqs_ok 0|1`, `arch_abi 1|2`, `ram_base`, `ram_len`), and for a rotating release `trust_package FILE`
+;;;     with `next_recovery HEX`.
+;;;
+;;; `release` is the release builder of Sections 5.2, 5.3 and 6.4: every bundle passes the manifest-only stage,
+;;; its blobs recompute, AOSI1 passes Section 9.1 validation and policy joins, companion policies (AOSP1/AOSN1/AOSH1/
+;;; AOSD1) are decoded and cross-checked unconditionally when provided (including dom=2 trusted, V6 trust agreement,
+;;; pre-mount closure, dom=17 decoder binding, Appendix B.2 desktop budgets, and 1-to-1 FS/Net/UI projections),
+;;; `--strict-runtime` additionally requires native ELF64 admission on kernel and init and real companion files for
+;;; every non-zero policy digest, and the release history keeps schema_epoch constant per device class and boot Spaces
+;;; constant per kind and device class. Every input file is read once.
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os_access_profiles :as prof)
+(import os_access_cert :as afs)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_policy :as bp)
+
+;; ---------------------------------------------------------------------------
+;; Arguments, files and specs
+;; ---------------------------------------------------------------------------
+
+;; The options that take a value: their value token is never read as an option or a switch.
+(def- value-opts () -> (list str)
+  (list "--spec" "--out" "--history" "--history-out" "--lineage" "--slot" "--anchors" "--partition-size" "--tier"
+        "--stage1-version" "--floor" "--svn-bound" "--max-epoch" "--kind" "--doc" "--key" "--epoch" "--device-class" "--thr"
+        "--pin"))
+
+;; The value of the first occurrence of value option flag in args, or nil (values are consumed in order, so a value
+;; that spells an option name is never taken for one).
+(def- arg ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) flag) (car (cdr args)))
+    ((member (car args) (value-opts)) (arg (cdr (cdr args)) flag))
+    (t (arg (cdr args) flag))))
+
+;; Every value of a repeated value option, in order (values consumed as in arg).
+(def- arg-all ((args (list str)) (flag str) (acc (list str))) -> (list str)
+  (cond
+    ((or (null args) (null (cdr args))) (reverse acc))
+    ((equal (car args) flag) (arg-all (cdr (cdr args)) flag (cons (car (cdr args)) acc)))
+    ((member (car args) (value-opts)) (arg-all (cdr (cdr args)) flag acc))
+    (t (arg-all (cdr args) flag acc))))
+
+;; The first option token of args that the subcommand does not define, or a value option given as the last token
+;; with no value ("" when every option is defined and has its value): either is a usage error, never dropped.
+(def- bad-opt ((args (list str)) (values (list str)) (switches (list str))) -> str
+  (cond
+    ((null args) "")
+    ((member (car args) values) (if (null (cdr args)) (car args) (bad-opt (cdr (cdr args)) values switches)))
+    ((and (s/starts-with (car args) "--") (not (member (car args) switches))) (car args))
+    (t (bad-opt (cdr args) values switches))))
+
+;; True when switch flag occurs in an option position of args (never as the value of a value option).
+(def- flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    ((member (car args) (value-opts)) (flag-p (if (null (cdr args)) nil (cdr (cdr args))) flag))
+    (t (flag-p (cdr args) flag))))
+
+;; A parsed spec: its directory and its (key . tokens) lines.
+(struct Spec (dir str) (lines (list (pair str (list str)))))
+
+;; Non-empty tokens of a line.
+(def- tokens ((l str)) -> (list str)
+  (s/split-ws (s/trim l)))
+
+;; Parse spec text: blank lines and `#` comments are skipped.
+(def- parse-spec ((dir str) (ls (list str)) (acc (list (pair str (list str))))) -> Spec
+  (if (null ls)
+      (make-spec dir (reverse acc))
+    (let ((ts (tokens (car ls))))
+      (if (or (null ts) (s/starts-with (car ts) "#"))
+          (parse-spec dir (cdr ls) acc)
+        (parse-spec dir (cdr ls) (cons (cons (car ts) (cdr ts)) acc))))))
+
+;; Parse spec bytes read from path (paths inside are relative to its directory).
+(def- spec-of ((path str) (bytes str)) -> Spec
+  (parse-spec (sh/dirname path) (s/split-lines bytes) nil))
+
+;; The tokens of the first line with key, or nil.
+(def- sget ((sp Spec) (key str)) -> (? (list str))
+  (spec-find (spec-lines sp) key))
+
+;; Search spec lines.
+(def- spec-find ((ls (list (pair str (list str)))) (key str)) -> (? (list str))
+  (cond
+    ((null ls) nil)
+    ((equal (car (car ls)) key) (cdr (car ls)))
+    (t (spec-find (cdr ls) key))))
+
+;; The first key of a spec that is not in allowed, or that repeats although it is not in repeatable ("" when none).
+(def- bad-key ((sp Spec) (allowed (list str)) (repeatable (list str))) -> str
+  (bad-key-in (spec-lines sp) allowed repeatable nil))
+
+;; Scan lines, remembering the keys seen.
+(def- bad-key-in ((ls (list (pair str (list str)))) (allowed (list str)) (repeatable (list str)) (seen (list str))) -> str
+  (cond
+    ((null ls) "")
+    ((not (member (car (car ls)) allowed)) (car (car ls)))
+    ((and (member (car (car ls)) seen) (not (member (car (car ls)) repeatable))) (car (car ls)))
+    (t (bad-key-in (cdr ls) allowed repeatable (cons (car (car ls)) seen)))))
+
+;; The first key of a spec whose line has the wrong number of tokens ("" when none): text keys take one or more,
+;; version three, entry three, resource four, fs eight, ipc two, every other key exactly one.
+(def- bad-arity ((sp Spec)) -> str
+  (bad-arity-in (spec-lines sp)))
+
+;; Scan lines for an arity mismatch.
+(def- bad-arity-in ((ls (list (pair str (list str))))) -> str
+  (if (null ls)
+      ""
+    (let* ((k (car (car ls))) (n (len (cdr (car ls))))
+           (want (cond ((member k (list "display_name" "version_label")) -1) ((member k (list "version" "entry")) 3)
+                       ((equal k "resource") 4) ((equal k "fs") 8) ((equal k "ipc") 2) (t 1))))
+      (if (if (fx< want 0) (fx< n 1) (not (fx= n want))) k (bad-arity-in (cdr ls))))))
+
+;; True when entry kinds and resource labels are strictly ascending (checked before any payload file is read).
+(def- rows-canonical-p ((sp Spec)) -> bool
+  (and (kinds-ascending-p (sall sp "entry") 0) (labels-ascending-p (sall sp "resource") "")))
+
+;; Entry kinds strictly ascending.
+(def- kinds-ascending-p ((ls (list (list str))) (prev i64)) -> bool
+  (or (null ls) (and (fx> (int-tok (car (car ls))) prev) (kinds-ascending-p (cdr ls) (int-tok (car (car ls)))))))
+
+;; Resource labels strictly ascending by bytes.
+(def- labels-ascending-p ((ls (list (list str))) (prev str)) -> bool
+  (or (null ls)
+      (and (or (equal prev "") (bc/bpk-bytes-lt-p prev (car (car ls)))) (labels-ascending-p (cdr ls) (car (car ls))))))
+
+;; The keys of a manifest spec.
+(def- manifest-keys () -> (list str)
+  (list "app_id" "version" "app_svn" "min_os_svn" "chunk_size" "tier_mask" "isolation" "dom_sinks_cap" "data_schema"
+        "display_name" "entry" "resource" "fs" "ipc"))
+
+;; The keys of a release spec.
+(def- release-keys () -> (list str)
+  (append (list "kernel" "init" "aosi1" "anchors" "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1" "aosp1_profile"
+                "aosp1_file" "aosn1_file" "aosh1_file" "aosd1_file" "ui_tier" "ui_refresh_hz" "ui_takeover_credits"
+                "ui_resident_max" "net_prereqs_ok" "arch_abi" "ram_base" "ram_len"
+                "version_label" "bundle" "key" "trust_package" "next_recovery")
+          (int-keys (release-ints) nil)))
+
+;; The keys of integer rules.
+(def- int-keys ((rs (list (pair str (pair i64 i64)))) (acc (list str))) -> (list str)
+  (if (null rs) acc (int-keys (cdr rs) (cons (car (car rs)) acc))))
+
+;; True when some line has key (with or without tokens).
+(def- skey-p ((sp Spec) (key str)) -> bool
+  (skey-in-p (spec-lines sp) key))
+
+;; Search for a key.
+(def- skey-in-p ((ls (list (pair str (list str)))) (key str)) -> bool
+  (and (not (null ls)) (or (equal (car (car ls)) key) (skey-in-p (cdr ls) key))))
+
+;; The tokens of every line with key, in order.
+(def- sall ((sp Spec) (key str)) -> (list (list str))
+  (spec-all (spec-lines sp) key nil))
+
+;; Collect spec lines.
+(def- spec-all ((ls (list (pair str (list str)))) (key str) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null ls) (reverse acc))
+    ((equal (car (car ls)) key) (spec-all (cdr ls) key (cons (cdr (car ls)) acc)))
+    (t (spec-all (cdr ls) key acc))))
+
+;; A non-negative decimal integer token of at most 18 digits (so it stays a fixnum), or -1.
+(def- int-tok ((t0 str)) -> i64
+  (if (or (fx= (len t0) 0) (fx> (len t0) 18))
+      -1
+    (let ((v (s/parse-int-strict t0)))
+      (if (or (null v) (fx< v 0)) -1 v))))
+
+;; The integer value of key (first token), or -1 when absent or malformed.
+(def- sint ((sp Spec) (key str)) -> i64
+  (let ((ts (sget sp key)))
+    (if (or (null ts) (null (car ts))) -1 (int-tok (car ts)))))
+
+;; The rest of a key's line as text (tokens joined by one space), or "".
+(def- stext ((sp Spec) (key str)) -> str
+  (let ((ts (sget sp key)))
+    (if (null ts) "" (join-sp ts ""))))
+
+;; Join tokens with single spaces.
+(def- join-sp ((ts (list str)) (acc str)) -> str
+  (cond
+    ((null ts) acc)
+    ((equal acc "") (join-sp (cdr ts) (car ts)))
+    (t (join-sp (cdr ts) (cat acc " " (car ts))))))
+
+;; A path token relative to the spec directory.
+(def- spath ((sp Spec) (p str)) -> str
+  (if (s/starts-with p "/") p (sh/path-join (spec-dir sp) p)))
+
+;; Raw bytes of a 64-hex-digit token, the zero digest for `zero`, or "" when malformed.
+(def- digest-tok ((t0 str)) -> str
+  (cond
+    ((equal t0 "zero") (bc/bpk-zero32))
+    ((not (fx= (len t0) 64)) "")
+    (t (let ((b (s/hex-to-bytes t0))) (if (null b) "" b)))))
+
+;; The digest value of key, or "" when absent or malformed.
+(def- sdigest ((sp Spec) (key str)) -> str
+  (let ((ts (sget sp key)))
+    (if (null ts) "" (digest-tok (car ts)))))
+
+;; Print a refusal and return 1.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "alien-pkg: " msg)) 1))
+
+;; Print usage and return 2.
+(def- usage () -> i64 !io
+  (progn (print-err "usage: alien-pkg.aln anchors|build|sign|verify|inspect|release ... (see the file header)") 2))
+
+;; ---------------------------------------------------------------------------
+;; Signing keys
+;; ---------------------------------------------------------------------------
+
+;; A signing key: Ed25519 seed, ML-DSA-65 seed, public keys and key id.
+(struct Key (ed-seed str) (xi str) (ed-pk str) (ml-pk str) (id str))
+
+;; The key with these seeds ("" public keys on failure).
+(def- key-of ((seed str) (xi str)) -> Key
+  (let* ((ed (c/ed25519-public-key seed)) (kp (md/mldsa-keygen 65 xi))
+         (epk (if (res/ok-p ed) (res/ok-val ed) "")) (mpk (if (res/ok-p kp) (md/keypair-pk (res/ok-val kp)) "")))
+    (make-key seed xi epk mpk (bc/bpk-key-id epk mpk))))
+
+;; The role of demo key k (1..4 are the Appendix C anchors; 5..8 are further public test seeds of the same form, used
+;; for rotations to distinct keys).
+(def- demo-role ((k i64)) -> i64
+  (cond ((or (fx= k 1) (fx= k 5)) 1) ((or (fx= k 2) (fx= k 6)) 2) ((or (fx= k 3) (fx= k 7)) 4) ((or (fx= k 4) (fx= k 8)) 8) (t 0)))
+
+;; Load a key reference: demo:1..8 or a two-line hex key file; nil when malformed.
+(def- load-key ((ref str)) -> (? Key) (!fs-ro !try !fs)
+  (cond
+    ((s/starts-with ref "demo:")
+     (let ((k (int-tok (sub ref 5 (len ref)))))
+       (if (fx< (demo-role k) 1)
+           nil
+         (key-of (sha256 (cat "AOST1-DEMO-ED25519-" (str k))) (sha256 (cat "AOST1-DEMO-MLDSA65-" (str k)))))))
+    (t
+     (let* ((raw (read-capped ref 4096)) (ls (if (null raw) nil (tokens raw))))
+       (if (not (fx= (len ls) 2))
+           nil
+         (let ((a (s/hex-to-bytes (car ls))) (b (s/hex-to-bytes (car (cdr ls)))))
+           (if (or (null a) (null b) (not (fx= (len a) 32)) (not (fx= (len b) 32))) nil (key-of a b))))))))
+
+;; Load every key reference; nil when any is malformed.
+(def- load-keys ((refs (list str)) (acc (list Key))) -> (? (list Key)) (!fs-ro !try !fs)
+  (if (null refs)
+      (reverse acc)
+    (let ((k (load-key (car refs))))
+      (if (null k) nil (load-keys (cdr refs) (cons k acc))))))
+
+;; The hybrid entry of key k over stmt.
+(def- sign-entry ((k Key) (stmt str)) -> bc/SigEntry
+  (let ((ed (c/ed25519-sign (key-ed-seed k) stmt)) (ml (md/mldsa-sign-deterministic 65 (key-xi k) stmt (sg/bpk-sig-ctx))))
+    (bc/make-sigentry (key-id k) (if (res/ok-p ed) (res/ok-val ed) "") (if (res/ok-p ml) (res/ok-val ml) ""))))
+
+;; Insert an entry by key id.
+(def- ins-entry ((e bc/SigEntry) (es (list bc/SigEntry))) -> (list bc/SigEntry)
+  (cond
+    ((null es) (list e))
+    ((bc/bpk-bytes-lt-p (bc/sigentry-key-id e) (bc/sigentry-key-id (car es))) (cons e es))
+    (t (cons (car es) (ins-entry e (cdr es))))))
+
+;; The SigBlock of keys over the statement of kind for doc.
+(def- sign-doc ((keys (list Key)) (kind i64) (doc str)) -> str
+  (bc/bpk-sigblock-encode (sign-all keys (bc/bpk-stmt kind (sha256 doc)) nil)))
+
+;; Entries of every key, sorted by key id.
+(def- sign-all ((keys (list Key)) (stmt str) (acc (list bc/SigEntry))) -> (list bc/SigEntry)
+  (if (null keys) acc (sign-all (cdr keys) stmt (ins-entry (sign-entry (car keys) stmt) acc))))
+
+;; ---------------------------------------------------------------------------
+;; anchors, sign and build
+;; ---------------------------------------------------------------------------
+
+;; Insert a trust key by key id.
+(def- ins-tkey ((k bc/TrustKey) (ks (list bc/TrustKey))) -> (list bc/TrustKey)
+  (cond
+    ((null ks) (list k))
+    ((bc/bpk-bytes-lt-p (bc/trustkey-key-id k) (bc/trustkey-key-id (car ks))) (cons k ks))
+    (t (cons (car ks) (ins-tkey k (cdr ks))))))
+
+;; The (key reference . role) of an anchors --key token: `demo:N` (its own role), `demo:N:ROLE`, or `PATH:ROLE` split at
+;; the final colon; ROLE is exactly 1, 2, 4 or 8; nil for any other form (a key file needs an explicit role).
+(def- key-role-ref ((tok str)) -> (? (pair str i64))
+  (let* ((i (last-colon tok (fx- (len tok) 1)))
+         (head (if (fx< i 0) tok (sub tok 0 i))) (tail (if (fx< i 0) "" (sub tok (fx+ i 1) (len tok))))
+         (role-ok (member tail (list "1" "2" "4" "8"))))
+    (cond
+      ((and (s/starts-with tok "demo:") (fx= (len (s/split-char tok ":")) 2)) (let ((k (int-tok (sub tok 5 (len tok)))))
+                                                                              (if (fx< (demo-role k) 1) nil (cons tok (demo-role k)))))
+      ((and (s/starts-with tok "demo:") (fx= (len (s/split-char tok ":")) 3) role-ok
+            (fx>= (demo-role (int-tok (sub head 5 (len head)))) 1))
+       (cons head (int-tok tail)))
+      ((s/starts-with tok "demo:") nil)
+      ((and role-ok (fx> (len head) 0)) (cons head (int-tok tail)))
+      (t nil))))
+
+;; The index of the last colon of tok at or before i, or -1.
+(def- last-colon ((tok str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte tok i) 58) i)
+    (t (last-colon tok (fx- i 1)))))
+
+;; Trust keys from anchors --key tokens (parsed by key-role-ref); nil when any token is malformed or its key does
+;; not load.
+(def- trust-keys ((refs (list str)) (acc (list bc/TrustKey))) -> (? (list bc/TrustKey)) (!fs-ro !try !fs)
+  (if (null refs)
+      acc
+    (let* ((rr (key-role-ref (car refs))) (k (if (null rr) nil (load-key (car rr)))))
+      (if (or (null rr) (null k))
+          nil
+        (trust-keys (cdr refs) (ins-tkey (bc/make-trustkey (key-id k) (cdr rr) (key-ed-pk k) (key-ml-pk k)) acc))))))
+
+;; `anchors`: write a validated AOST1 (keys validated as Section 4.1 requires) and print its digest.
+(def- cmd-anchors ((args (list str))) -> i64 (!io !fs !try !exec)
+  (let* ((thr (s/split-char (or (arg args "--thr") "") ","))
+         (nk (len (arg-all args "--key" nil)))
+         (ks (if (fx> nk 32) nil (trust-keys (arg-all args "--key" nil) nil)))
+         (pin (digest-tok (or (arg args "--pin") "")))
+         (ep (int-tok (or (arg args "--epoch") ""))) (dc (int-tok (or (arg args "--device-class") "")))
+         (out (arg args "--out")))
+    (cond
+      ((or (null out) (null (arg-all args "--key" nil)) (not (fx= (len thr) 4)) (not (fx= (len pin) 32))) (usage))
+      ((fx> nk 32) (fail "more than 32 --key arguments (checked before any key is loaded)"))
+      ((null ks) (fail "a --key is malformed (demo:N, demo:N:ROLE or PATH:ROLE, ROLE one of 1, 2, 4, 8)"))
+      ((or (fx< ep 1) (fx> ep 4294967295) (fx< dc 1) (fx> dc 4294967295)) (fail "--epoch and --device-class must be 1..4294967295"))
+      ((not (thresholds-ok-p thr)) (fail "--thr needs four thresholds in 0..8"))
+      ((not (out-free-p out (key-paths (arg-all args "--key" nil) nil))) (fail "--out names a key file"))
+      (t (let* ((set (bc/make-trustanchorset 1 ep dc (int-tok (at thr 0)) (int-tok (at thr 1)) (int-tok (at thr 2)) (int-tok (at thr 3)) pin ks))
+                (w (bc/bpk-aost1-encode set)) (d (bc/bpk-aost1-decode w)))
+           (cond
+             ((res/err-p d) (fail (res/err-err d)))
+             ((res/err-p (sg/bpk-sig-prepare (res/ok-val d))) (fail (res/err-err (sg/bpk-sig-prepare (res/ok-val d)))))
+             ((not (sh/write-atomic out w nil)) (fail "cannot write the output (a link, a directory or an I/O error)"))
+             (t (progn (print (cat "aost1 " (bc/bpk-hex (sha256 w)) " " (str (len w)) " B")) 0))))))))
+
+;; The non-demo key references of sign, verbatim (load-key opens the whole token).
+(def- file-refs ((refs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null refs) acc)
+    ((s/starts-with (car refs) "demo:") (file-refs (cdr refs) acc))
+    (t (file-refs (cdr refs) (cons (car refs) acc)))))
+
+;; The key-file paths of anchors --key tokens, parsed exactly as trust-keys parses them (malformed tokens are refused
+;; there).
+(def- key-paths ((refs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null refs) acc)
+    (t (let ((rr (key-role-ref (car refs))))
+         (key-paths (cdr refs) (if (or (null rr) (s/starts-with (car rr) "demo:")) acc (cons (car rr) acc)))))))
+
+;; True when every threshold token is an integer in 0..8.
+(def- thresholds-ok-p ((ts (list str))) -> bool
+  (or (null ts) (and (fx>= (int-tok (car ts)) 0) (fx<= (int-tok (car ts)) 8) (thresholds-ok-p (cdr ts)))))
+
+;; `sign`: write the SigBlock of distinct keys over a document (read once, at most 65,536 bytes), checked by the
+;; SigBlock decoder before it is written.
+(def- cmd-sign ((args (list str))) -> i64 (!io !fs !try !exec)
+  (let* ((kind (int-tok (or (arg args "--kind") ""))) (doc (arg args "--doc")) (out (arg args "--out"))
+         (nk (len (arg-all args "--key" nil)))
+         (keys (if (fx> nk 16) nil (load-keys (arg-all args "--key" nil) nil))) (raw (if (null doc) nil (read-capped doc 65536))))
+    (cond
+      ((fx> nk 16) (fail "more than 16 --key arguments (checked before any key is loaded)"))
+      ((or (null doc) (null out) (null keys) (fx< (sg/bpk-sig-kind-role kind) 1)) (usage))
+      ((null raw) (fail "no such document, or it exceeds the 65,536-byte cap of signed documents"))
+      ((fx= (len raw) 0) (fail "the document is empty (every signed document is a non-empty AOST1, AOSU1 or AOSTR1)"))
+      ((fx> (len keys) 16) (fail "a SigBlock holds at most 16 entries"))
+      ((not (distinct-keys-p keys)) (fail "the same key is given twice"))
+      ((not (out-free-p out (cons doc (file-refs (arg-all args "--key" nil) nil)))) (fail "--out names the document or a key file"))
+      (t (let ((b (sign-doc keys kind raw)))
+           (cond
+             ((res/err-p (bc/bpk-sigblock-decode b)) (fail "the signed block does not decode"))
+             ((not (sh/write-atomic out b nil)) (fail "cannot write the output (a link, a directory or an I/O error)"))
+             (t (progn (print (cat "sigblock " (bc/bpk-hex (sha256 b)) " " (str (len b)) " B")) 0))))))))
+
+;; True when no two keys share a key id.
+(def- distinct-keys-p ((ks (list Key))) -> bool
+  (or (null ks) (and (not (key-in-p (key-id (car ks)) (cdr ks))) (distinct-keys-p (cdr ks)))))
+
+;; True when some key has id.
+(def- key-in-p ((id str) (ks (list Key))) -> bool
+  (and (not (null ks)) (or (equal (key-id (car ks)) id) (key-in-p id (cdr ks)))))
+
+;; `entry KIND FILE SYMBOL` lines, each file read within the remaining payload budget and hashed into
+;; (entries . blobs); nil when a line is malformed or a file is missing or over the budget.
+(def- spec-entries ((sp Spec) (ls (list (list str))) (chunk i64) (budget i64) (acc (list bc/AppEntry)) (blobs (list str)))
+  -> (? (pair (list bc/AppEntry) (list str))) (!fs-ro !try !fs)
+  (cond
+    ((null ls) (cons (reverse acc) (reverse blobs)))
+    ((not (and (fx= (len (car ls)) 3) (ints-in-p (list (at (car ls) 0)) 1 255))) nil)
+    (t (let ((b (read-capped (spath sp (at (car ls) 1)) budget)))
+         (if (null b)
+             nil
+           (spec-entries sp (cdr ls) chunk (fx- budget (len b))
+                         (cons (bc/make-appentry (int-tok (at (car ls) 0)) (bb/bpk-blob-cid b chunk) (len b) (at (car ls) 2)) acc)
+                         (cons b blobs)))))))
+
+;; `resource LABEL TYPE_BIT CONF_CLS FILE` lines, each file read within the 1 MiB v1 resource cap and the remaining
+;; payload budget and hashed into (resources . blobs); nil when a line is malformed or a file is missing or over a cap.
+(def- spec-resources ((sp Spec) (ls (list (list str))) (chunk i64) (budget i64) (acc (list bc/AppResource)) (blobs (list str)))
+  -> (? (pair (list bc/AppResource) (list str))) (!fs-ro !try !fs)
+  (cond
+    ((null ls) (cons (reverse acc) (reverse blobs)))
+    ((not (and (fx= (len (car ls)) 4) (ints-in-p (list (at (car ls) 1)) 1 65535) (ints-in-p (list (at (car ls) 2)) 0 255))) nil)
+    (t (let ((b (read-capped (spath sp (at (car ls) 3)) (if (fx< budget 1048576) budget 1048576))))
+         (if (null b)
+             nil
+           (spec-resources sp (cdr ls) chunk (fx- budget (len b))
+                           (cons (bc/make-appresource (at (car ls) 0) (int-tok (at (car ls) 1)) (int-tok (at (car ls) 2))
+                                                      (bb/bpk-blob-cid b chunk) (len b))
+                                 acc)
+                           (cons b blobs)))))))
+
+;; `fs ROLE SPACE KIND OPS TYPES SINKS META MAX_CLS` lines (optional 0).
+(def- spec-fs ((ls (list (list str))) (acc (list bc/FsRequest))) -> (res/Result (list bc/FsRequest) str)
+  (cond
+    ((null ls) (res/Ok (reverse acc)))
+    ((not (fx= (len (car ls)) 8)) (res/Err "an fs line needs 8 fields"))
+    ((not (and (ints-in-p (list (at (car ls) 0) (at (car ls) 2)) 0 255) (ints-in-p (list (at (car ls) 3) (at (car ls) 4) (at (car ls) 5)) 0 65535)
+               (ints-in-p (list (at (car ls) 6) (at (car ls) 7)) 0 255)))
+     (res/Err "an fs line field is not an integer of its wire width"))
+    (t (let ((r (car ls)))
+         (spec-fs (cdr ls) (cons (bc/make-fsrequest (int-tok (at r 0)) (at r 1) (int-tok (at r 2)) (int-tok (at r 3)) (int-tok (at r 4))
+                                                    (int-tok (at r 5)) (int-tok (at r 6)) (int-tok (at r 7)) 0)
+                                 acc))))))
+
+;; `ipc SERVICE OPS` lines.
+(def- spec-ipc ((ls (list (list str))) (acc (list bc/IpcRequest))) -> (res/Result (list bc/IpcRequest) str)
+  (cond
+    ((null ls) (res/Ok (reverse acc)))
+    ((not (fx= (len (car ls)) 2)) (res/Err "an ipc line needs 2 fields"))
+    ((not (ints-in-p (cdr (car ls)) 0 65535)) (res/Err "an ipc line's ops must be 0..65535"))
+    (t (spec-ipc (cdr ls) (cons (bc/make-ipcrequest (at (car ls) 0) (int-tok (at (car ls) 1))) acc)))))
+
+;; The manifest and blob bytes a manifest spec describes, or an error; every scalar is checked before any file is
+;; read or hashed.
+(def- spec-manifest ((sp Spec)) -> (res/Result (pair bc/AppManifest (list str)) str) (!fs-ro !try !fs)
+  (let ((chunk (sint sp "chunk_size")) (ver (or (sget sp "version") nil)))
+    (cond
+      ((or (null ver) (not (fx= (len ver) 3)) (not (ints-in-p ver 0 4294967295)))
+       (res/Err "manifest spec needs `version MAJ MIN PATCH` (each 0..4294967295)"))
+      ((not (equal (bad-key sp (manifest-keys) (list "entry" "resource" "fs" "ipc")) ""))
+       (res/Err (cat "manifest spec: unknown, unsupported (net, ui, ks) or repeated key `" (bad-key sp (manifest-keys) (list "entry" "resource" "fs" "ipc")) "`")))
+      ((not (equal (bad-arity sp) "")) (res/Err (cat "manifest spec: wrong number of tokens on the `" (bad-arity sp) "` line")))
+      ((not (rows-canonical-p sp)) (res/Err "manifest spec: entry kinds and resource labels must be strictly ascending (canonical order)"))
+      ((not (equal (bad-ints sp (manifest-ints)) "")) (res/Err (cat "manifest spec: missing or out-of-range `" (bad-ints sp (manifest-ints)) "`")))
+      ((not (fx= (fxand chunk (fx- chunk 1)) 0)) (res/Err "manifest spec: chunk_size must be a power of two"))
+      ((not (bc/bpk-app-id-p (stext sp "app_id"))) (res/Err "manifest spec: app_id violates the Section 5.2 grammar"))
+      ((let ((dn (stext sp "display_name"))) (not (and (fx>= (len dn) 1) (fx<= (len dn) 64) (bc/bpk-printable-p dn))))
+       (res/Err "manifest spec: display_name must be 1..64 printable bytes"))
+      ((and (not (fx= (fxand (sint sp "tier_mask") 15) 0)) (not (fx= (fxand (sint sp "tier_mask") 112) 0)))
+       (res/Err "manifest spec: tier_mask must name tiers of one chunk class"))
+      ((not (fx= chunk (if (fx= (fxand (sint sp "tier_mask") 112) 0) 4096 65536)))
+       (res/Err "manifest spec: chunk_size differs from the pinned chunk size of its tier_mask"))
+      (t (spec-manifest-rows sp chunk ver)))))
+
+;; The total length of blobs.
+(def- blobs-total ((bs (list str)) (acc i64)) -> i64
+  (if (null bs) acc (blobs-total (cdr bs) (fx+ acc (len (car bs))))))
+
+;; The rows of a scalar-checked manifest spec: entries and resources (files read and hashed), AlienFS and IPC lines.
+(def- spec-manifest-rows ((sp Spec) (chunk i64) (ver (list str))) -> (res/Result (pair bc/AppManifest (list str)) str) (!fs-ro !try !fs)
+  (let* ((es (spec-entries sp (sall sp "entry") chunk (payload-cap) nil nil))
+         (rs (if (null es) nil (spec-resources sp (sall sp "resource") chunk (fx- (payload-cap) (blobs-total (cdr es) 0)) nil nil)))
+         (fs (spec-fs (sall sp "fs") nil)) (is (spec-ipc (sall sp "ipc") nil)))
+    (cond
+      ((or (null es) (null rs))
+       (res/Err "malformed entry or resource line, or a missing or over-cap file (all payloads 67,043,324 B, a resource 1 MiB)"))
+      ((res/err-p fs) (res/Err (res/err-err fs)))
+      ((res/err-p is) (res/Err (res/err-err is)))
+      (t (res/Ok (cons (bc/make-appmanifest (stext sp "app_id") (int-tok (at ver 0)) (int-tok (at ver 1)) (int-tok (at ver 2))
+                                            (sint sp "app_svn") (sint sp "min_os_svn") chunk (sint sp "tier_mask") 0 (bc/bpk-zero32) 1
+                                            (sint sp "isolation") 0 (sint sp "dom_sinks_cap") (sint sp "data_schema") (car es) (car rs)
+                                            (sort-fs (res/ok-val fs) nil) nil (sort-ipc (res/ok-val is) nil) nil nil
+                                            (stext sp "display_name"))
+                       (append (cdr es) (cdr rs))))))))
+
+;; The integer fields of a manifest spec with their inclusive ranges.
+(def- manifest-ints () -> (list (pair str (pair i64 i64)))
+  (list (cons "app_svn" (cons 0 4294967295)) (cons "min_os_svn" (cons 0 4294967295)) (cons "chunk_size" (cons 64 65536))
+        (cons "tier_mask" (cons 1 127)) (cons "isolation" (cons 0 2)) (cons "dom_sinks_cap" (cons 0 63)) (cons "data_schema" (cons 0 65535))))
+
+;; True when every token is an integer in lo..hi.
+(def- ints-in-p ((ts (list str)) (lo i64) (hi i64)) -> bool
+  (or (null ts) (and (fx>= (int-tok (car ts)) lo) (fx<= (int-tok (car ts)) hi) (ints-in-p (cdr ts) lo hi))))
+
+;; True when AlienFS request a sorts strictly before b by (space_role, space_name, cap_kind).
+(def- fs-lt-p ((a bc/FsRequest) (b bc/FsRequest)) -> bool
+  (cond
+    ((not (fx= (bc/fsrequest-space-role a) (bc/fsrequest-space-role b))) (fx< (bc/fsrequest-space-role a) (bc/fsrequest-space-role b)))
+    ((not (equal (bc/fsrequest-space-name a) (bc/fsrequest-space-name b)))
+     (bc/bpk-bytes-lt-p (bc/fsrequest-space-name a) (bc/fsrequest-space-name b)))
+    (t (fx< (bc/fsrequest-cap-kind a) (bc/fsrequest-cap-kind b)))))
+
+;; Insertion sort of AlienFS requests into canonical order.
+(def- sort-fs ((xs (list bc/FsRequest)) (acc (list bc/FsRequest))) -> (list bc/FsRequest)
+  (if (null xs) acc (sort-fs (cdr xs) (ins-fs (car xs) acc))))
+
+;; Insert one AlienFS request.
+(def- ins-fs ((x bc/FsRequest) (xs (list bc/FsRequest))) -> (list bc/FsRequest)
+  (cond ((null xs) (list x)) ((fs-lt-p x (car xs)) (cons x xs)) (t (cons (car xs) (ins-fs x (cdr xs))))))
+
+;; Insertion sort of IPC requests by service.
+(def- sort-ipc ((xs (list bc/IpcRequest)) (acc (list bc/IpcRequest))) -> (list bc/IpcRequest)
+  (if (null xs) acc (sort-ipc (cdr xs) (ins-ipc (car xs) acc))))
+
+;; Insert one IPC request.
+(def- ins-ipc ((x bc/IpcRequest) (xs (list bc/IpcRequest))) -> (list bc/IpcRequest)
+  (cond
+    ((null xs) (list x))
+    ((bc/bpk-bytes-lt-p (bc/ipcrequest-service x) (bc/ipcrequest-service (car xs))) (cons x xs))
+    (t (cons (car xs) (ins-ipc x (cdr xs))))))
+
+;; `build`: write the SysBundle of a manifest spec (read once, at most 1 MiB) and print its aosa1.
+(def- cmd-build ((args (list str))) -> i64 (!io !fs !try !exec)
+  (let* ((sp-path (arg args "--spec")) (out (arg args "--out")) (raw (if (null sp-path) nil (read-capped sp-path 1048576))))
+    (cond
+      ((or (null sp-path) (null out)) (usage))
+      ((null raw) (fail "no such spec, or it exceeds 1 MiB"))
+      ((not (out-free-p out (cons sp-path (build-paths (spec-of sp-path raw)))))
+       (fail "--out names the spec or one of its payload files"))
+      (t (let ((m (spec-manifest (spec-of sp-path raw))))
+           (if (res/err-p m)
+               (fail (res/err-err m))
+             (let* ((w (bc/bpk-aosa1-encode (car (res/ok-val m)))) (d (bc/bpk-aosa1-decode w))
+                    (v1 (if (res/ok-p d) (bc/bpk-aosa1-v1-check (res/ok-val d)) d)))
+               (cond
+                 ((res/err-p v1) (fail (res/err-err v1)))
+                 ((fx> (bc/bpk-sysbundle-size (len w) (blobs-total (cdr (res/ok-val m)) 0)) (bc/BPK-STR-CAP))
+                  (fail "the bundle would exceed the 64 MiB string cap"))
+                 (t (write-bundle out w (bc/bpk-sysbundle-encode w (cdr (res/ok-val m)))))))))))))
+
+;; Write bundle b of manifest w to out and report it.
+(def- write-bundle ((out str) (w str) (b str)) -> i64 (!io !fs !try)
+  (if (not (sh/write-atomic out b nil))
+      (fail "cannot write the output (a link, a directory or an I/O error)")
+    (progn (print (cat "aosa1 " (bc/bpk-hex (sha256 w)) " bundle " (str (len b)) " B")) 0)))
+
+;; The payload budget of one bundle: the runtime's string cap less the u32 length and the 65,536-byte AOSA1 cap, so
+;; every bundle within it can be encoded (67,043,324 B).
+(def- payload-cap () -> i64
+  (fx- (bc/BPK-STR-CAP) 65540))
+
+;; The payload files of a manifest spec (entry and resource lines), resolved from the spec directory.
+(def- build-paths ((sp Spec)) -> (list str)
+  (append (nth-paths sp (sall sp "entry") 1 nil) (nth-paths sp (sall sp "resource") 3 nil)))
+
+;; Token k of each line as a spec-relative path (lines too short are skipped).
+(def- nth-paths ((sp Spec) (ls (list (list str))) (k i64) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) acc)
+    ((fx> (len (car ls)) k) (nth-paths sp (cdr ls) k (cons (spath sp (at (car ls) k)) acc)))
+    (t (nth-paths sp (cdr ls) k acc))))
+
+;; ---------------------------------------------------------------------------
+;; verify: a slot image against an anchor set (Section 4.4 order, Appendix B.11)
+;; ---------------------------------------------------------------------------
+
+;; The device facts a host verification judges a release against (on a device they are board constants and
+;; hardware records): the slot partition size, the device tier (which fixes the pinned chunk size), the Stage 1
+;; version, the svn floor and the usable svn bound of the mode's floor counter, the trust epoch budget, the lineage
+;; id, whether the profile has a boot trial, whether a recovery release is expected, whether the board can rotate
+;; anchors (a TPM board, Section 4.5 step 10) and whether it has recovery slots (Section 4.2).
+(struct Facts (partition i64) (tier i64) (stage1 i64) (floor i64) (svn-bound i64) (max-epoch i64) (lineage str) (trial bool)
+  (recovery bool) (rotation bool) (recovery-slots bool))
+
+;; The prepared keys and decoded set of AOST1 bytes (keys validated: Section 4.1).
+(def- prep-set ((w str)) -> (res/Result (pair bc/TrustAnchorSet (list sg/SigKey)) str)
+  (let ((d (bc/bpk-aost1-decode w)))
+    (if (res/err-p d)
+        (res/Err (res/err-err d))
+      (let ((k (sg/bpk-sig-prepare (res/ok-val d))))
+        (if (res/err-p k) (res/Err (res/err-err k)) (res/Ok (cons (res/ok-val d) (res/ok-val k))))))))
+
+;; n_valid of block over the statement of kind for doc, as an Ok count or the verifier's error.
+(def- count-doc ((keys (list sg/SigKey)) (kind i64) (doc str) (block str)) -> (res/Result i64 str)
+  (sg/bpk-sig-count-doc keys kind doc block))
+
+;; Stream the blobs of a bundle (entries then resources) from buf at off, one chunk at a time against each
+;; manifest CID; the caller already checked that the declared sizes fill the bundle span exactly.
+(def- check-blobs ((buf str) (off i64) (cids (list (pair str i64))) (chunk i64)) -> (res/Result bool str)
+  (if (null cids)
+      (res/Ok t)
+    (let ((r (stream-blob buf off (cdr (car cids)) (car (car cids)) chunk)))
+      (if (res/err-p r) r (check-blobs buf (fx+ off (cdr (car cids))) (cdr cids) chunk)))))
+
+;; Verify the size-byte blob at buf[off..] against cid by feeding chunk-size slices to the streaming verifier.
+(def- stream-blob ((buf str) (off i64) (size i64) (cid str) (chunk i64)) -> (res/Result bool str)
+  (if (fx> size (fx- (len buf) off))
+      (bc/bpk-corrupt "blob beyond its span")
+    (feed-span (bb/bpk-blob-new cid chunk size) buf off (fx+ off size) chunk)))
+
+;; Feed buf[p..end) chunk by chunk, then finish (a 0-byte blob finishes without a feed).
+(def- feed-span ((st bb/BlobState) (buf str) (p i64) (end i64) (chunk i64)) -> (res/Result bool str)
+  (if (fx>= p end)
+      (bb/bpk-blob-finish st)
+    (let* ((e (if (fx> (fx+ p chunk) end) end (fx+ p chunk))) (r (bb/bpk-blob-feed st (sub buf p e))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (feed-span (res/ok-val r) buf e end chunk)))))
+
+;; (cid . size) of every entry then every resource of a manifest.
+(def- blob-refs ((m bc/AppManifest)) -> (list (pair str i64))
+  (append (entry-refs (bc/appmanifest-entries m) nil) (res-refs (bc/appmanifest-resources m) nil)))
+
+;; Entry refs.
+(def- entry-refs ((es (list bc/AppEntry)) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null es) (reverse acc) (entry-refs (cdr es) (cons (cons (bc/appentry-cid (car es)) (bc/appentry-size (car es))) acc))))
+
+;; Resource refs.
+(def- res-refs ((rs (list bc/AppResource)) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null rs) (reverse acc) (res-refs (cdr rs) (cons (cons (bc/appresource-cid (car rs)) (bc/appresource-size (car rs))) acc))))
+
+;; Verify the system bundle spanning [start, start + n) of buf: the raw manifest digest against the authenticated
+;; reference first (when one is given), then the decode and the manifest-only stage of those same bytes, the release
+;; chunk size, the declared blob sizes against the span, and only then every blob, streamed in place.
+(def- check-bundle ((buf str) (start i64) (n i64) (want-aosa1 str) (chunk i64)) -> (res/Result bc/AppManifest str)
+  (let ((sp (bc/bpk-sysbundle-split-at buf start n)))
+    (cond
+      ((res/err-p sp) (res/Err (res/err-err sp)))
+      ((and (not (equal want-aosa1 "")) (not (equal (sha256 (car (res/ok-val sp))) want-aosa1)))
+       (bc/bpk-corrupt "bundle manifest digest differs from AOSU1"))
+      (t (let* ((d (bc/bpk-aosa1-decode (car (res/ok-val sp)))) (v1 (if (res/ok-p d) (bc/bpk-aosa1-v1-check (res/ok-val d)) d)))
+           (cond
+             ((res/err-p v1) v1)
+             ((not (fx= (bc/appmanifest-chunk-size (res/ok-val v1)) chunk)) (bc/bpk-arg "bundle chunk_size differs from the release"))
+             ((not (fx= (refs-total (blob-refs (res/ok-val v1)) 0) (fx- (fx+ start n) (cdr (res/ok-val sp)))))
+              (bc/bpk-corrupt "bundle length differs from its declared blob sizes"))
+             (t (let ((r (check-blobs buf (cdr (res/ok-val sp)) (blob-refs (res/ok-val v1)) chunk)))
+                  (if (res/err-p r) (res/Err (res/err-err r)) v1)))))))))
+
+;; The total of the declared blob sizes.
+(def- refs-total ((rs (list (pair str i64))) (acc i64)) -> i64
+  (if (null rs) acc (refs-total (cdr rs) (fx+ acc (cdr (car rs))))))
+
+;; Verify every app of a release inside the region starting at roff of img (each bundle admits the release tier).
+(def- check-apps ((img str) (roff i64) (as (list bc/SysBundleRef)) (chunk i64) (tier i64)) -> (res/Result bool str)
+  (if (null as)
+      (res/Ok t)
+    (let* ((a (car as)) (r (check-bundle img (fx+ roff (bc/sysbundleref-offset a)) (bc/sysbundleref-len a) (bc/sysbundleref-aosa1 a) chunk)))
+      (cond
+        ((res/err-p r) (res/Err (cat (bc/sysbundleref-app-id a) ": " (res/err-err r))))
+        ((not (equal (bc/appmanifest-app-id (res/ok-val r)) (bc/sysbundleref-app-id a))) (bc/bpk-corrupt "bundle app_id differs from AOSU1"))
+        ((fx= (fxand (bc/appmanifest-tier-mask (res/ok-val r)) (ba/os-ba-tier-bit tier)) 0)
+         (bc/bpk-arg (cat (bc/sysbundleref-app-id a) ": the release tier is not in tier_mask")))
+        (t (check-apps img roff (cdr as) chunk tier))))))
+
+;; The signature verdicts root 3 needs: n_valid and threshold of the release under the effective set, and for a
+;; rotation the current set's count and threshold; rotating is 1 only for an uncommitted rotation.
+(struct Sigs (n i64) (thr i64) (rotating i64) (n-cur i64) (thr-cur i64) (eff-epoch i64))
+
+;; The rotation verdict of Section 4.4/4.5 over a framed trust package, in order: the digest binding, the current
+;; PLATFORM threshold over the AOSTR1 reconstructed from the lineage and the current aost1, only then the new
+;; anchors (parsed and their keys validated), the new PLATFORM count and root 10; Ok (new set . new keys).
+(def- check-rotation ((pkg str) (m bc/ReleaseManifest) (cur bc/TrustAnchorSet) (ck (list sg/SigKey)) (aost1 str) (f Facts))
+  -> (res/Result (pair bc/TrustAnchorSet (list sg/SigKey)) str)
+  (let ((sp (bc/bpk-trust-package-split pkg)))
+    (cond
+      ((not (equal (sha256 pkg) (bc/releasemanifest-trust-pkg-digest m))) (bc/bpk-corrupt "trust package digest differs from AOSU1"))
+      ((res/err-p sp) (res/Err (res/err-err sp)))
+      ((not (fx= (len (facts-lineage f)) 32)) (bc/bpk-arg "an uncommitted rotation needs --lineage (the device's lineage_id)"))
+      (t (let* ((nw (car (res/ok-val sp))) (psb (cdr (res/ok-val sp)))
+                (tr (bc/bpk-aostr1 (facts-lineage f) aost1 (sha256 nw) (fx+ (bc/trustanchorset-trust-epoch cur) 1)))
+                (n-old (count-doc ck 1 tr psb)))
+           (cond
+             ((res/err-p n-old) (res/Err (cat "current PLATFORM over AOSTR1: " (res/err-err n-old))))
+             ((not (sg/bpk-sig-meets (res/ok-val n-old) (bc/trustanchorset-thr-platform cur)))
+              (bc/bpk-err "ERR_SIG" "current PLATFORM threshold not met over AOSTR1"))
+             (t (new-set-verdict nw psb tr cur (res/ok-val n-old) f))))))))
+
+;; The new-set half of the rotation verdict: parse and validate the new anchors, count the new PLATFORM entries
+;; over the same AOSTR1, then root 10 (bind-ok is 1: the statement was rebuilt from this lineage and aost1).
+(def- new-set-verdict ((nw str) (psb str) (tr str) (cur bc/TrustAnchorSet) (n-old i64) (f Facts))
+  -> (res/Result (pair bc/TrustAnchorSet (list sg/SigKey)) str)
+  (let ((ns (prep-set nw)))
+    (if (res/err-p ns)
+        ns
+      (let* ((nset (car (res/ok-val ns))) (n-new (count-doc (cdr (res/ok-val ns)) 1 tr psb)))
+        (cond
+          ((res/err-p n-new) (res/Err (res/err-err n-new)))
+          ((not (ba/os-ba-rotate-ok n-old (bc/trustanchorset-thr-platform cur) (res/ok-val n-new) (bc/trustanchorset-thr-platform nset)
+                                    (bc/trustanchorset-trust-epoch nset) (bc/trustanchorset-trust-epoch cur) (facts-max-epoch f)
+                                    (bc/trustanchorset-device-class nset) (bc/trustanchorset-device-class cur) 1
+                                    (if (equal (bc/trustanchorset-aosbs1-pin nset) (bc/trustanchorset-aosbs1-pin cur)) 1 0)))
+           (bc/bpk-err "ERR_SIG" "rotation refused by root 10 (thresholds, epoch, class or sealed pin)"))
+          (t ns))))))
+
+;; The release threshold of a set for the requested verification (RECOVERY or RELEASE).
+(def- thr-of ((s0 bc/TrustAnchorSet) (f Facts)) -> i64
+  (if (facts-recovery f) (bc/trustanchorset-thr-recovery s0) (bc/trustanchorset-thr-release s0)))
+
+;; The release signature counts given n0, the current set's count over the raw AOSU1. A package on a profile without
+;; rotation is ERR_STATE (Section 7.4 V1); an already committed package (its framed new aost1 equals the current
+;; set, which is possible only from epoch 2 on; Section 4.5 step 6; its digest binding was checked by the caller) is
+;; skipped and the release counts under the current set alone; otherwise the rotation is verified and the release
+;; counts under the new set with the current-set co-signature.
+(def- release-sigs ((uw str) (sb str) (pkg str) (m bc/ReleaseManifest) (cur bc/TrustAnchorSet) (ck (list sg/SigKey)) (aost1 str) (f Facts)
+                    (n0 i64)) -> (res/Result Sigs str)
+  (let* ((kind (if (facts-recovery f) 3 2)) (sp (bc/bpk-trust-package-split pkg))
+         (committed (and (res/ok-p sp) (equal (sha256 (car (res/ok-val sp))) aost1))))
+    (cond
+      ((equal pkg "") (res/Ok (make-sigs n0 (thr-of cur f) 0 0 0 (bc/trustanchorset-trust-epoch cur))))
+      ((not (facts-rotation f)) (bc/bpk-err "ERR_STATE" "a rotating release on a profile without rotation"))
+      ((and committed (fx< (bc/trustanchorset-trust-epoch cur) 2)) (bc/bpk-corrupt "a package naming the epoch-1 set cannot be committed"))
+      (committed (res/Ok (make-sigs n0 (thr-of cur f) 0 0 0 (bc/trustanchorset-trust-epoch cur))))
+      ((not (facts-recovery-slots f)) (bc/bpk-err "ERR_STATE" "a rotation needs recovery slots (Section 4.5: the next-epoch recovery release)"))
+      (t (let ((rot (check-rotation pkg m cur ck aost1 f)))
+           (if (res/err-p rot)
+               (res/Err (res/err-err rot))
+             (let ((n1 (count-doc (cdr (res/ok-val rot)) kind uw sb)))
+               (cond
+                 ((res/err-p n1) (res/Err (res/err-err n1)))
+                 ((and (facts-recovery-slots f) (fx< (bc/trustanchorset-thr-recovery (car (res/ok-val rot))) 1))
+                  (bc/bpk-err "ERR_SIG" "the new anchor set has no RECOVERY threshold on a profile with recovery slots"))
+                 (t (res/Ok (make-sigs (res/ok-val n1) (thr-of (car (res/ok-val rot)) f) 1 n0 (thr-of cur f)
+                                       (bc/trustanchorset-trust-epoch (car (res/ok-val rot))))))))))))))
+
+;; Root 3 over the decoded release, its signature counts and the device facts.
+(def- root3-ok-p ((m bc/ReleaseManifest) (g Sigs) (cur bc/TrustAnchorSet) (f Facts)) -> bool
+  (ba/os-ba-release-admit-core (sigs-n g) (sigs-thr g) (sigs-rotating g) (sigs-n-cur g) (sigs-thr-cur g) (bc/releasemanifest-kind m)
+                               (if (facts-recovery f) 2 1) (bc/releasemanifest-trust-epoch m) (sigs-eff-epoch g)
+                               (bc/releasemanifest-svn m) (facts-floor f) (facts-svn-bound f) (bc/releasemanifest-device-class m)
+                               (bc/trustanchorset-device-class cur) (bc/releasemanifest-tier m) (facts-tier f)
+                               (bc/releasemanifest-min-stage1 m) (facts-stage1 f)))
+
+;; True for the tiers whose boards can rotate anchors in v1 (a TPM board: native T2 and T3-HW; Section 4.5 step 10).
+(def- rotation-tier-p ((tier i64)) -> bool
+  (or (fx= tier 4) (fx= tier 6)))
+
+;; The chunk size pinned for a tier (4,096 B on T0..T1-TLS, 65,536 B on T2..T3-HW; Section 5.1).
+(def- tier-chunk ((tier i64)) -> i64
+  (if (fx<= tier 3) 4096 65536))
+
+;; Verify a slot image against AOST1 bytes and the device facts; Ok with the manifest. Order (B.11): framing and
+;; caps, the current RELEASE (or RECOVERY) threshold over the raw AOSU1, the authenticated decode, the kind, chunk
+;; size and package checks, the rotation package, root 3, then the payload (kernel, init and every bundle).
+(def- verify-slot ((img str) (aw str) (f Facts)) -> (res/Result bc/ReleaseManifest str)
+  (let* ((fr (bc/bpk-slot-split img (facts-partition f))) (ps (prep-set aw)))
+    (cond
+      ((res/err-p fr) (res/Err (res/err-err fr)))
+      ((res/err-p ps) (res/Err (res/err-err ps)))
+      ((and (facts-recovery-slots f) (fx< (bc/trustanchorset-thr-recovery (car (res/ok-val ps))) 1))
+       (bc/bpk-err "ERR_SIG" "the anchor set has no RECOVERY threshold on a profile with recovery slots"))
+      (t (let* ((fm (res/ok-val fr)) (cur (car (res/ok-val ps))) (ck (cdr (res/ok-val ps))) (uw (bc/slotframe-aosu1-wire fm))
+                (n0 (count-doc ck (if (facts-recovery f) 3 2) uw (bc/slotframe-sigblock fm))))
+           (cond
+             ((res/err-p n0) (res/Err (res/err-err n0)))
+             ((not (sg/bpk-sig-meets (res/ok-val n0) (thr-of cur f))) (bc/bpk-err "ERR_SIG" "current release threshold not met"))
+             (t (let ((du (bc/bpk-aosu1-decode uw (facts-trial f))))
+                  (if (res/err-p du) du (verify-release img fm (res/ok-val du) cur ck (sha256 aw) f (res/ok-val n0)))))))))))
+
+;; The release checks after the authenticated decode: the tier's pinned chunk size and the package binding first
+;; (before any package byte is parsed), then the signature counts, root 3 (which also judges an authenticated release
+;; kind that does not match the requested mode) and the payload.
+(def- verify-release ((img str) (fm bc/SlotFrame) (m bc/ReleaseManifest) (cur bc/TrustAnchorSet) (ck (list sg/SigKey)) (aost1 str) (f Facts)
+                      (n0 i64)) -> (res/Result bc/ReleaseManifest str)
+  (let ((pkg (bc/slotframe-trust-pkg fm)) (rot (not (bc/bpk-zero32-p (bc/releasemanifest-trust-pkg-digest m)))))
+    (cond
+      ((not (fx= (bc/releasemanifest-chunk-size m) (tier-chunk (facts-tier f)))) (bc/bpk-corrupt "chunk_size differs from the board constant"))
+      ((not (eq rot (fx> (len pkg) 0))) (bc/bpk-corrupt "trust package presence differs from AOSU1"))
+      ((and rot (not (equal (sha256 pkg) (bc/releasemanifest-trust-pkg-digest m)))) (bc/bpk-corrupt "trust package digest differs from AOSU1"))
+      (t (let ((g (release-sigs (bc/slotframe-aosu1-wire fm) (bc/slotframe-sigblock fm) pkg m cur ck aost1 f n0)))
+           (cond
+             ((res/err-p g) (res/Err (res/err-err g)))
+             ((not (root3-ok-p m (res/ok-val g) cur f))
+              (bc/bpk-err "ERR_SIG" "release refused by root 3 (threshold, kind, epoch, svn, class, tier or Stage 1)"))
+             (t (verify-payload img fm m))))))))
+
+;; The payload part of full slot verification, streamed from the slot buffer in place: region length, kernel and init
+;; CIDs, every bundle.
+(def- verify-payload ((img str) (fm bc/SlotFrame) (m bc/ReleaseManifest)) -> (res/Result bc/ReleaseManifest str)
+  (let* ((roff (bc/slotframe-region-off fm)) (chunk (bc/releasemanifest-chunk-size m))
+         (ks (bc/releasemanifest-kernel-size m)) (is (bc/releasemanifest-init-size m)))
+    (if (not (fx= (fx- (len img) roff) (bc/bpk-region-len m)))
+        (bc/bpk-corrupt "payload region length differs from AOSU1")
+      (let* ((r2 (stream-blob img roff ks (bc/releasemanifest-kernel-cid m) chunk))
+             (r3 (if (res/err-p r2) r2 (stream-blob img (fx+ roff ks) is (bc/releasemanifest-init-cid m) chunk)))
+             (r4 (if (res/err-p r3) r3 (check-apps img roff (bc/releasemanifest-apps m) chunk (bc/releasemanifest-tier m)))))
+        (if (res/err-p r4) (res/Err (res/err-err r4)) (res/Ok m))))))
+
+;; The lineage id (a Stage 1 build constant held in the write-once LineageRecord, Section 4.2): the given hex, or ""
+;; when absent; only an uncommitted rotation needs it (AOSTR1 binds it), and refuses without it.
+(def- lineage-of ((given (? str)) (aw str)) -> str
+  (if (null given) "" (digest-tok given)))
+
+;; The device facts of `verify` arguments, or an error message.
+(def- verify-facts ((args (list str)) (aw str)) -> (res/Result Facts str)
+  (let* ((part (int-tok (or (arg args "--partition-size") ""))) (tier (int-tok (or (arg args "--tier") "")))
+         (s1 (int-tok (or (arg args "--stage1-version") ""))) (floor (int-tok (or (arg args "--floor") "0")))
+         (bound (int-tok (or (arg args "--svn-bound") ""))) (mx (int-tok (or (arg args "--max-epoch") "4294967295")))
+         (lin (lineage-of (arg args "--lineage") aw)))
+    (cond
+      ((fx< part 1) (res/Err "verify needs --partition-size BYTES (the trusted slot partition size)"))
+      ((or (fx< tier 0) (fx> tier 6)) (res/Err "verify needs --tier 0..6 (the device tier)"))
+      ((or (fx< s1 0) (fx> s1 4294967295)) (res/Err "verify needs --stage1-version N (the device's Stage 1 version)"))
+      ((or (fx< bound 1) (fx> bound 4294967295)) (res/Err "verify needs --svn-bound N (the usable bound of the floor counter)"))
+      ((or (fx< floor 0) (fx> floor bound) (fx< mx 1) (fx> mx 4294967295)) (res/Err "malformed --floor or --max-epoch"))
+      ((and (not (null (arg args "--lineage"))) (not (fx= (len lin) 32))) (res/Err "--lineage must be 64 hex digits"))
+      ((res/err-p (bc/bpk-aost1-decode aw)) (res/Err (res/err-err (bc/bpk-aost1-decode aw))))
+      ((and (not (flag-p args "--rotation")) (not (anchors-epoch1-p aw))) (res/Err "a profile without rotation trusts the embedded epoch-1 anchor set"))
+      ((and (flag-p args "--rotation") (not (rotation-tier-p tier))) (res/Err "--rotation needs a TPM tier (T2 or T3-HW)"))
+      (t (res/Ok (make-facts part tier s1 floor bound mx lin (not (flag-p args "--no-trial")) (flag-p args "--recovery")
+                             (flag-p args "--rotation") (flag-p args "--recovery-slots")))))))
+
+;; `verify`: print the verdict for a slot image (the anchors and the slot each read once, within their caps). The slot
+;; file is read whole once through one descriptor, bounded by the partition size (the B.11 cap of a slot image), and
+;; only then parsed, framing first; Stage 1 reads the framing from flash first.
+(def- cmd-verify ((args (list str))) -> i64 (!io !fs-ro !try !fs)
+  (let* ((img (arg args "--slot")) (an (arg args "--anchors")) (aw (if (null an) nil (read-capped an 64000))))
+    (cond
+      ((or (null img) (null an)) (usage))
+      ((null aw) (fail "ERR_CORRUPT: no such anchor file, or it exceeds the AOST1 cap"))
+      (t (let ((fs (verify-facts args aw)))
+           (if (res/err-p fs)
+               (fail (res/err-err fs))
+             (let ((ib (read-capped img (facts-partition (res/ok-val fs)))))
+               (if (null ib)
+                   (fail "ERR_CORRUPT: no such slot image, or it exceeds its partition")
+                 (let ((r (verify-slot ib aw (res/ok-val fs))))
+                   (if (res/err-p r)
+                       (fail (res/err-err r))
+                     (progn (print (cat "OK aosu1 " (bc/bpk-hex (sha256 (bc/bpk-aosu1-encode (res/ok-val r)))) " apps "
+                                        (str (len (bc/releasemanifest-apps (res/ok-val r))))))
+                            0)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; inspect
+;; ---------------------------------------------------------------------------
+
+;; Print a decoded anchor set.
+(def- show-aost1 ((a bc/TrustAnchorSet)) -> i64 !io
+  (progn
+    (print (cat "AOST1 trust_epoch " (str (bc/trustanchorset-trust-epoch a)) " device_class " (str (bc/trustanchorset-device-class a))
+                " thresholds " (str (bc/trustanchorset-thr-platform a)) "/" (str (bc/trustanchorset-thr-release a)) "/"
+                (str (bc/trustanchorset-thr-store a)) "/" (str (bc/trustanchorset-thr-recovery a))
+                " aosbs1_pin " (bc/bpk-hex (bc/trustanchorset-aosbs1-pin a))))
+    (show-keys (bc/trustanchorset-anchors a))))
+
+;; Print anchors.
+(def- show-keys ((ks (list bc/TrustKey))) -> i64 !io
+  (if (null ks)
+      0
+    (progn (print (cat "  anchor role " (str (bc/trustkey-role (car ks))) " key_id " (bc/bpk-hex (bc/trustkey-key-id (car ks)))))
+           (show-keys (cdr ks)))))
+
+;; Print a decoded release.
+(def- show-aosu1 ((m bc/ReleaseManifest)) -> i64 !io
+  (progn
+    (print (cat "AOSU1 kind " (str (bc/releasemanifest-kind m)) " tier " (str (bc/releasemanifest-tier m)) " trust_epoch "
+                (str (bc/releasemanifest-trust-epoch m)) " device_class " (str (bc/releasemanifest-device-class m)) " release_seq "
+                (str (bc/releasemanifest-release-seq m)) " svn " (str (bc/releasemanifest-svn m)) " schema_epoch "
+                (str (bc/releasemanifest-schema-epoch m)) " chunk " (str (bc/releasemanifest-chunk-size m)) " label "
+                (bc/releasemanifest-version-label m)))
+    (print (cat "  kernel " (bc/bpk-hex (bc/releasemanifest-kernel-cid m)) " " (str (bc/releasemanifest-kernel-size m)) " B"))
+    (print (cat "  init " (bc/bpk-hex (bc/releasemanifest-init-cid m)) " " (str (bc/releasemanifest-init-size m)) " B"))
+    (show-apps (bc/releasemanifest-apps m))))
+
+;; Print release apps.
+(def- show-apps ((as (list bc/SysBundleRef))) -> i64 !io
+  (if (null as)
+      0
+    (let ((a (car as)))
+      (progn (print (cat "  app " (bc/sysbundleref-app-id a) " aosa1 " (bc/bpk-hex (bc/sysbundleref-aosa1 a)) " at "
+                         (str (bc/sysbundleref-offset a)) " " (str (bc/sysbundleref-len a)) " B"))
+             (show-apps (cdr as))))))
+
+;; Print a decoded manifest.
+(def- show-aosa1 ((m bc/AppManifest)) -> i64 !io
+  (progn
+    (print (cat "AOSA1 " (bc/appmanifest-app-id m) " " (str (bc/appmanifest-ver-major m)) "." (str (bc/appmanifest-ver-minor m)) "."
+                (str (bc/appmanifest-ver-patch m)) " app_svn " (str (bc/appmanifest-app-svn m)) " tier_mask "
+                (str (bc/appmanifest-tier-mask m)) " entries " (str (len (bc/appmanifest-entries m))) " resources "
+                (str (len (bc/appmanifest-resources m))) " fs " (str (len (bc/appmanifest-fs m))) " net " (str (len (bc/appmanifest-net m)))
+                " ipc " (str (len (bc/appmanifest-ipc m))) " ui " (str (len (bc/appmanifest-ui m))) " name " (bc/appmanifest-display-name m)))
+    0))
+
+;; Print a decoded policy.
+(def- show-aosi1 ((p bc/InitPolicy)) -> i64 !io
+  (progn
+    (print (cat "AOSI1 services " (str (len (bc/initpolicy-services p))) " trial_settle_ms " (str (bc/initpolicy-trial-settle-ms p))
+                " update_grant_id " (str (bc/initpolicy-update-grant-id p)) " ceilings fs/net/ipc/ks "
+                (str (len (bc/initpolicy-fs-ceilings p))) "/" (str (len (bc/initpolicy-net-ceilings p))) "/"
+                (str (len (bc/initpolicy-ipc-ceilings p))) "/" (str (len (bc/initpolicy-ks-ceilings p)))))
+    (show-svcs (bc/initpolicy-services p))))
+
+;; Print services.
+(def- show-svcs ((vs (list bc/ServiceSpec))) -> i64 !io
+  (if (null vs)
+      0
+    (let ((v (car vs)))
+      (progn (print (cat "  dom " (str (bc/servicespec-dom-id v)) " " (bc/servicespec-name v) " app " (bc/servicespec-app-id v)
+                         " crit " (str (bc/servicespec-crit v)) " requires " (str (len (bc/servicespec-requires v)))))
+             (show-svcs (cdr vs))))))
+
+;; `inspect FILE [--partition-size N]`: decode an artifact by its magic; the file is read within 1 MiB (the largest
+;; standalone document is 65,536 B), or within the given partition size for a slot image. Exactly one FILE.
+(def- cmd-inspect ((args (list str))) -> i64 (!io !fs-ro !try !fs)
+  (let* ((ops (operands args nil)) (path (if (null ops) "" (car ops))) (ps (arg args "--partition-size"))
+         (cap (if (null ps) 1048576 (int-tok ps)))
+         (raw (if (or (not (fx= (len ops) 1)) (fx< cap 1)) nil (read-capped path cap))))
+    (cond
+      ((or (not (fx= (len ops) 1)) (fx< cap 1)) (usage))
+      ((null raw) (fail "no such artifact, or it exceeds its cap (1 MiB, or --partition-size for a slot image)"))
+      (t (inspect-bytes raw)))))
+
+;; The tokens of args that are neither options nor option values, in order.
+(def- operands ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((member (car args) (value-opts)) (operands (if (null (cdr args)) nil (cdr (cdr args))) acc))
+    ((s/starts-with (car args) "--") (operands (cdr args) acc))
+    (t (operands (cdr args) (cons (car args) acc)))))
+
+;; Decode artifact bytes by their magic.
+(def- inspect-bytes ((b str)) -> i64 !io
+  (let* ((m8 (if (fx>= (len b) 8) (sub b 0 8) "")) (m6 (if (fx>= (len b) 6) (sub b 0 6) "")))
+      (cond
+        ((equal m6 (cat "AOST1" (bc/bpk-u8 0)))
+         (let* ((r (bc/bpk-aost1-decode b)) (k (if (res/ok-p r) (sg/bpk-sig-prepare (res/ok-val r)) (res/Err ""))))
+           (cond
+             ((res/err-p r) (fail (res/err-err r)))
+             ((res/err-p k) (fail (res/err-err k)))
+             (t (show-aost1 (res/ok-val r))))))
+        ((equal m6 (cat "AOSU1" (bc/bpk-u8 0)))
+         (let ((r (bc/bpk-aosu1-decode b nil))) (if (res/err-p r) (fail (res/err-err r)) (show-aosu1 (res/ok-val r)))))
+        ((equal m6 (cat "AOSA1" (bc/bpk-u8 0)))
+         (let ((r (bc/bpk-aosa1-decode b))) (if (res/err-p r) (fail (res/err-err r)) (show-aosa1 (res/ok-val r)))))
+        ((equal m6 (cat "AOSI1" (bc/bpk-u8 0)))
+         (let ((r (bc/bpk-aosi1-decode b))) (if (res/err-p r) (fail (res/err-err r)) (show-aosi1 (res/ok-val r)))))
+        ((equal m8 "AOSSLOT1") (inspect-slot b))
+        (t (let* ((sp (bc/bpk-sysbundle-split b)) (d (if (res/ok-p sp) (bc/bpk-aosa1-decode (car (res/ok-val sp))) (res/Err "unrecognized"))))
+             (if (res/ok-p d) (show-aosa1 (res/ok-val d)) (fail "unrecognized artifact")))))))
+
+;; Inspect a slot image: its frame, then its release.
+(def- inspect-slot ((b str)) -> i64 !io
+  (let ((fr (bc/bpk-slot-split b (len b))))
+    (if (res/err-p fr)
+        (fail (res/err-err fr))
+      (let ((f (res/ok-val fr)))
+        (progn
+          (print (cat "SLOT " (str (len b)) " B aosu1 " (bc/bpk-hex (sha256 (bc/slotframe-aosu1-wire f))) " sigblock "
+                      (str (len (bc/slotframe-sigblock f))) " B trust_package " (str (len (bc/slotframe-trust-pkg f))) " B region "
+                      (str (fx- (len b) (bc/slotframe-region-off f))) " B"))
+          (let ((r (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire f) nil)))
+            (if (res/err-p r) (fail (res/err-err r)) (show-aosu1 (res/ok-val r)))))))))
+
+;; ---------------------------------------------------------------------------
+;; release: the release builder
+;; ---------------------------------------------------------------------------
+
+;; The certified AlienFS profile rows of a named AOSP1 profile, or nil.
+(def- profile-rows ((name str)) -> (? (pair (list prof/SpacePolicy) (list prof/AppGrantSpec)))
+  (cond
+    ((equal name "alienpic-t1") (cons (prof/os-prof-alienpic-spaces-t1) (prof/os-prof-alienpic-grants)))
+    ((equal name "alienpic-t3") (cons (prof/os-prof-alienpic-spaces-t3) (prof/os-prof-alienpic-grants)))
+    (t nil)))
+
+;; The stricter of a manifest's isolation and that of the service running it.
+(def- strict-iso ((m bc/AppManifest) (vs (list bc/ServiceSpec))) -> i64
+  (let ((sv (svc-iso vs (bc/appmanifest-app-id m))))
+    (if (fx> sv (bc/appmanifest-isolation m)) sv (bc/appmanifest-isolation m))))
+
+;; The isolation of the service running app a (0 when none).
+(def- svc-iso ((vs (list bc/ServiceSpec)) (a str)) -> i64
+  (cond
+    ((null vs) 0)
+    ((equal (bc/servicespec-app-id (car vs)) a) (bc/servicespec-isolation (car vs)))
+    (t (svc-iso (cdr vs) a))))
+
+;; True when some entry is launchable on a release of tier: on T3-Wasm (tier 5) WASM32 (4); on native tiers,
+;; when strict is t and abi is 1 (x86-64) or 2 (AArch64), mirrors the kernel's prepare-verified-bundle exactly
+;; (SIP-REQUIRED -> 8 or 16; non-SIP -> exact arch ELF 1 or 2); otherwise accepts any native architecture of its class.
+(def- target-entry-p ((es (list bc/AppEntry)) (tier i64) (sip bool) (strict bool) (abi i64)) -> bool
+  (and (not (null es))
+       (let ((k (bc/appentry-kind (car es))))
+         (or (cond
+               ((fx= tier 5) (and (not sip) (fx= k 4)))
+               ((and strict (fx= abi 1)) (if sip (fx= k 8) (fx= k 1)))
+               ((and strict (fx= abi 2)) (if sip (fx= k 16) (fx= k 2)))
+               (t (or (fx= k 8) (fx= k 16) (and (not sip) (or (fx= k 1) (fx= k 2))))))
+             (target-entry-p (cdr es) tier sip strict abi)))))
+
+;; The dom_id of the service running app a in policy p (-1 when none).
+(def- dom-of ((vs (list bc/ServiceSpec)) (a str)) -> i64
+  (cond
+    ((null vs) -1)
+    ((equal (bc/servicespec-app-id (car vs)) a) (bc/servicespec-dom-id (car vs)))
+    (t (dom-of (cdr vs) a))))
+
+;; The per-bundle release checks: policy join (unlaunched bundles have no join), tier, os svn floor,
+;; target-arch entry (exact abi under --strict-runtime), and AlienFS/AlienNet/desktop projections.
+(def- check-joins ((ms (list bc/AppManifest)) (p bc/InitPolicy) (aosp (? bp/AospCert)) (aosn (? bp/AosnCert))
+                   (aosd (? bp/AosdCert)) (tier i64) (svn i64) (strict bool) (abi i64)) -> (res/Result bool str)
+  (if (null ms)
+      (res/Ok t)
+    (let* ((m (car ms)) (a (bc/appmanifest-app-id m)) (dom (dom-of (bc/initpolicy-services p) a))
+           (j (if (fx< dom 0) (res/Ok m) (bp/bpk-policy-join p m))))
+      (cond
+        ((res/err-p j) (res/Err (cat a ": " (res/err-err j))))
+        ((and (fx< dom 0) (not (null (bc/appmanifest-ipc m)))) (bc/bpk-arg (cat a ": an unlaunched bundle has no requires edge for its IPC requests")))
+        ((fx= (fxand (bc/appmanifest-tier-mask m) (ba/os-ba-tier-bit tier)) 0) (bc/bpk-arg (cat a ": the release tier is not in tier_mask")))
+        ((fx> (bc/appmanifest-min-os-svn m) svn) (bc/bpk-arg (cat a ": min_os_svn above the release svn")))
+        ((and (fx>= dom 0) (or (fx< (bc/appmanifest-app-svn m) 1) (null (bc/appmanifest-entries m))))
+         (bc/bpk-arg (cat a ": a scheduled bundle needs app_svn >= 1 and an entry (root 14 refuses it on every target)")))
+        ((and (fx>= dom 0) (not (target-entry-p (bc/appmanifest-entries m) tier (fx= (strict-iso m (bc/initpolicy-services p)) 2) strict abi)))
+         (bc/bpk-arg (cat a ": no entry the release tier can launch (Wasm on T3-Wasm; native ELF or MIR elsewhere, MIR only when SIP is required)")))
+        ((and (not (null (bc/appmanifest-net m))) (null aosn))
+         (bc/bpk-arg (cat a ": AlienNet requests need the certified AOSN1 rows (aosn1_file)")))
+        ((and (not (null (bc/appmanifest-net m))) (not (null aosn)) (not (bp/bpk-net-proj-ok-p aosn dom (bc/appmanifest-net m))))
+         (bc/bpk-arg (cat a ": an AlienNet request is not the projection of exactly one AOSN1 row")))
+        ((and (not (null (bc/appmanifest-ui m))) (null aosd))
+         (bc/bpk-arg (cat a ": desktop requests need the certified AOSD1 rows (aosd1_file)")))
+        ((and (not (null (bc/appmanifest-ui m))) (not (null aosd)) (not (bp/bpk-ui-proj-ok-p aosd dom (bc/appmanifest-ui m))))
+         (bc/bpk-arg (cat a ": a desktop request is not the projection of its AOSD1 row")))
+        ((and (null aosp) (not (null (bc/appmanifest-fs m)))) (bc/bpk-arg "AlienFS requests need the certified AOSP1 rows (aosp1_profile or aosp1_file)"))
+        ((and (not (null aosp)) (not (bp/bpk-fs-proj-ok-p aosp dom (bc/appmanifest-fs m))))
+         (bc/bpk-arg (cat a ": an AlienFS request is not the projection of exactly one AOSP1 row")))
+        (t (check-joins (cdr ms) p aosp aosn aosd tier svn strict abi))))))
+
+;; Check every bundle (read once); Ok ((manifest . bundle bytes) ...) sorted by app_id, each app_id once.
+(def- load-bundles ((bs (list (pair str str))) (chunk i64) (acc (list (pair bc/AppManifest str)))) -> (res/Result (list (pair bc/AppManifest str)) str)
+  (if (null bs)
+      (res/Ok acc)
+    (let ((r (check-bundle (cdr (car bs)) 0 (len (cdr (car bs))) "" chunk)))
+      (cond
+        ((res/err-p r) (res/Err (cat (car (car bs)) ": " (res/err-err r))))
+        ((not (equal (dup-app-id (res/ok-val r) acc) "")) (bc/bpk-arg (cat "two bundles share app_id " (bc/appmanifest-app-id (res/ok-val r)))))
+        (t (load-bundles (cdr bs) chunk (ins-bundle (cons (res/ok-val r) (cdr (car bs))) acc)))))))
+
+;; The app_id of m when an already loaded bundle has it, else "".
+(def- dup-app-id ((m bc/AppManifest) (acc (list (pair bc/AppManifest str)))) -> str
+  (cond
+    ((null acc) "")
+    ((equal (bc/appmanifest-app-id (car (car acc))) (bc/appmanifest-app-id m)) (bc/appmanifest-app-id m))
+    (t (dup-app-id m (cdr acc)))))
+
+;; Insert a bundle by app_id.
+(def- ins-bundle ((x (pair bc/AppManifest str)) (xs (list (pair bc/AppManifest str)))) -> (list (pair bc/AppManifest str))
+  (cond
+    ((null xs) (list x))
+    ((bc/bpk-bytes-lt-p (bc/appmanifest-app-id (car x)) (bc/appmanifest-app-id (car (car xs)))) (cons x xs))
+    (t (cons (car xs) (ins-bundle x (cdr xs))))))
+
+;; The AOSU1 app rows of sorted bundles from offset off.
+(def- app-rows ((bs (list (pair bc/AppManifest str))) (off i64) (acc (list bc/SysBundleRef))) -> (list bc/SysBundleRef)
+  (if (null bs)
+      (reverse acc)
+    (let* ((b (cdr (car bs))) (sp (bc/bpk-sysbundle-split b)) (w (if (res/ok-p sp) (car (res/ok-val sp)) "")))
+      (app-rows (cdr bs) (fx+ off (len b)) (cons (bc/make-sysbundleref (bc/appmanifest-app-id (car (car bs))) (sha256 w) off (len b)) acc)))))
+
+;; The app ids of sorted bundles.
+(def- app-ids ((bs (list (pair bc/AppManifest str))) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (app-ids (cdr bs) (cons (bc/appmanifest-app-id (car (car bs))) acc))))
+
+;; The manifests of loaded bundles.
+(def- manifests ((bs (list (pair bc/AppManifest str))) (acc (list bc/AppManifest))) -> (list bc/AppManifest)
+  (if (null bs) (reverse acc) (manifests (cdr bs) (cons (car (car bs)) acc))))
+
+;; The bundles' bytes in order (one join).
+(def- bundle-bytes ((bs (list (pair bc/AppManifest str))) (acc str)) -> str
+  (cat acc (string-join (bundle-list bs nil) "")))
+
+;; The bundles' byte strings, in order.
+(def- bundle-list ((bs (list (pair bc/AppManifest str))) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (bundle-list (cdr bs) (cons (cdr (car bs)) acc))))
+
+;; The history check (Section 6.4), over rows `kind class schema_epoch release_seq aosu1 spaces`: every row is well
+;; formed; every row of this device class, whatever its kind, keeps this schema_epoch (update step V1 refuses any other
+;; schema); the rows of this kind and class keep its boot-Space fingerprint; and a row of this kind and class must
+;; exist, except for its first release (first = t), where none may exist yet.
+(def- history-ok ((ls (list str)) (kind i64) (class i64) (schema i64) (fp str) (seen bool) (first bool)) -> str
+  (if (null ls)
+      (cond
+        ((and first seen) "the history already holds releases of this kind and device class (drop --first-release)")
+        ((or first seen) "")
+        (t "the history has no earlier release of this kind and device class (use --first-release)"))
+    (let ((ts (tokens (car ls))))
+      (cond
+        ((null ts) (history-ok (cdr ls) kind class schema fp seen first))
+        ((not (history-row-p ts)) "malformed release history row")
+        ((not (fx= (int-tok (at ts 1)) class)) (history-ok (cdr ls) kind class schema fp seen first))
+        ((not (fx= (int-tok (at ts 2)) schema)) "schema_epoch differs from an earlier release of this device class")
+        ((not (fx= (int-tok (at ts 0)) kind)) (history-ok (cdr ls) kind class schema fp seen first))
+        ((not (equal (at ts 5) fp)) "the boot Spaces differ from an earlier release of this kind and device class")
+        (t (history-ok (cdr ls) kind class schema fp t first))))))
+
+;; A well-formed history row's tokens.
+(def- history-row-p ((ts (list str))) -> bool
+  (and (fx= (len ts) 6) (fx>= (int-tok (at ts 0)) 1) (fx<= (int-tok (at ts 0)) 2) (fx>= (int-tok (at ts 1)) 1)
+       (fx<= (int-tok (at ts 1)) 4294967295) (fx>= (int-tok (at ts 2)) 0) (fx<= (int-tok (at ts 2)) 4294967295)
+       (fx>= (int-tok (at ts 3)) 1) (fx<= (int-tok (at ts 3)) 4503599627370495)
+       (not (equal (at ts 4) "zero")) (fx= (len (digest-tok (at ts 4))) 32)
+       (or (equal (at ts 5) "zero") (fx= (len (digest-tok (at ts 5))) 32))))
+
+;; The integer fields of a release spec with their inclusive ranges.
+(def- release-ints () -> (list (pair str (pair i64 i64)))
+  (list (cons "kind" (cons 1 2)) (cons "tier" (cons 0 6)) (cons "trust_epoch" (cons 1 4294967295)) (cons "device_class" (cons 1 4294967295))
+        (cons "release_seq" (cons 1 4503599627370495)) (cons "svn" (cons 0 4294967295)) (cons "min_stage1" (cons 0 4294967295))
+        (cons "schema_epoch" (cons 0 4294967295)) (cons "chunk_size" (cons 64 65536)) (cons "max_tries" (cons 1 7))
+        (cons "trial_deadline_ms" (cons 0 4294967295)) (cons "recovery_floor" (cons 0 4294967295)) (cons "board_f_ms" (cons 0 4294967295))
+        (cons "ab" (cons 0 1)) (cons "trial" (cons 0 1)) (cons "partition_size" (cons 1 4503599627370495))
+        (cons "stage1_version" (cons 0 4294967295)) (cons "svn_bound" (cons 1 4294967295)) (cons "rotation" (cons 0 1))
+        (cons "recovery_slots" (cons 0 1))))
+
+;; The first missing or out-of-range integer field, or "".
+(def- bad-ints ((sp Spec) (rs (list (pair str (pair i64 i64))))) -> str
+  (cond
+    ((null rs) "")
+    ((let ((v (sint sp (car (car rs))))) (or (fx< v (car (cdr (car rs)))) (fx> v (cdr (cdr (car rs)))))) (car (car rs)))
+    (t (bad-ints sp (cdr rs)))))
+
+;; The first missing or malformed digest field, or "".
+(def- bad-digests ((sp Spec) (ks (list str))) -> str
+  (cond
+    ((null ks) "")
+    ((not (fx= (len (sdigest sp (car ks))) 32)) (car ks))
+    (t (bad-digests sp (cdr ks)))))
+
+;; Optional board/platform integer keys checked BEFORE reading any input files.
+(def- opt-board-ints () -> (list (pair str (pair i64 i64)))
+  (list (cons "ui_tier" (cons 0 1)) (cons "ui_refresh_hz" (cons 1 1000)) (cons "ui_takeover_credits" (cons 0 2))
+        (cons "ui_resident_max" (cons 1 4503599627370495)) (cons "net_prereqs_ok" (cons 0 1))
+        (cons "arch_abi" (cons 1 2)) (cons "ram_base" (cons 4096 4503599627370495))
+        (cons "ram_len" (cons 4096 4503599627370495))))
+
+;; First present-but-out-of-range optional board integer field, or "".
+(def- bad-opt-board ((sp Spec) (rs (list (pair str (pair i64 i64))))) -> str
+  (cond
+    ((null rs) "")
+    ((and (skey-p sp (car (car rs)))
+          (let ((v (sint sp (car (car rs))))) (or (fx< v (car (cdr (car rs)))) (fx> v (cdr (cdr (car rs)))))))
+     (car (car rs)))
+    (t (bad-opt-board sp (cdr rs)))))
+
+;; Every input of a release, each file read exactly once (including optional companion policy files).
+(struct RelIn (kernel str) (init str) (aosi1 str) (anchors str) (pkg str) (bundles (list (pair str str)))
+              (aosp1-wire str) (aosn1-wire str) (aosh1-wire str) (aosd1-wire str))
+
+;; Read an optional 64 KiB companion policy file; "" when key absent, nil on missing/over-cap/empty file.
+(def- sfile-opt-policy ((sp Spec) (key str)) -> (? str) (!fs-ro !try !fs)
+  (if (not (skey-p sp key)) ""
+    (let ((b (sfile-cap sp key 65536))) (if (or (null b) (fx= (len b) 0)) nil b))))
+
+;; Read the named files of a release spec once, each through read-capped: AOSI1, AOST1, optional companion policies,
+;; and TrustPackage against their B.11 caps, then kernel, init and bundles against one running partition budget.
+(def- read-inputs ((sp Spec)) -> (? RelIn) (!fs-ro !try !fs)
+  (let* ((pk (sget sp "trust_package")) (tp (if (null pk) "" (sfile-cap sp "trust_package" 118489)))
+         (a (sfile-cap sp "aosi1" 65536)) (an (sfile-cap sp "anchors" 64000))
+         (pf (sfile-opt-policy sp "aosp1_file")) (nf (sfile-opt-policy sp "aosn1_file"))
+         (hf (sfile-opt-policy sp "aosh1_file")) (df (sfile-opt-policy sp "aosd1_file"))
+         (cap (if (fx< (sint sp "partition_size") (bc/BPK-STR-CAP)) (sint sp "partition_size") (bc/BPK-STR-CAP)))
+         (budget (fx- (fx- cap 20) (if (null tp) 0 (len tp))))
+         (k (sfile-cap sp "kernel" budget))
+         (i (if (null k) nil (sfile-cap sp "init" (fx- budget (len k)))))
+         (bf (if (null i) (cons nil nil) (map-files sp (sall sp "bundle") (fx- (fx- budget (len k)) (len i)) nil))))
+    (cond
+      ((or (null tp) (null a) (null an) (null pf) (null nf) (null hf) (null df) (null k) (null i) (not (car bf))) nil)
+      ((and (not (null pk)) (fx= (len tp) 0)) nil)
+      (t (make-relin k i a an tp (cdr bf) pf nf hf df)))))
+
+;; (name . bytes) of every bundle line, charged against the remaining partition budget; (ok . files), ok nil when a file
+;; is missing or the budget is exceeded (an empty bundle list is valid).
+(def- map-files ((sp Spec) (ls (list (list str))) (budget i64) (acc (list (pair str str)))) -> (pair bool (list (pair str str))) (!fs-ro !try !fs)
+  (cond
+    ((null ls) (cons t (reverse acc)))
+    ((null (car ls)) (cons nil nil))
+    (t (let ((b (read-capped (spath sp (car (car ls))) budget)))
+         (if (null b) (cons nil nil) (map-files sp (cdr ls) (fx- budget (len b)) (cons (cons (car (car ls)) b) acc)))))))
+
+;; The bytes of path when it is a regular file of at most cap bytes, read through one descriptor: a stat of the path
+;; refuses anything but a regular file, and any size over cap, before it is opened; the open descriptor's own size
+;; (fstat) must be at most cap, and one positioned read of that size plus one byte must return exactly that size, so a
+;; file that grows or shrinks, or reports a size its content does not have (a procfs file reports 0), is refused after
+;; at most size + 1 bytes. The descriptor is closed on every path. Every probe runs under xa-try, so a symlink loop or
+;; an unreadable directory is nil, never a crash (a path swapped to a FIFO between the stat and the open can still
+;; block the open: a local denial of service only). nil otherwise.
+(def- read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
+  (let ((st (xa-try (lambda () (sys-stat path)))))
+    (cond
+      ((not (eq (at st 0) 'ok)) nil)
+      ((null (at st 1)) nil)
+      ((not (fx= (fxand (at (at st 1) 2) 61440) 32768)) nil)
+      ((or (fx< (at (at st 1) 0) 0) (fx> (at (at st 1) 0) cap)) nil)
+      (t (read-fd path cap)))))
+
+;; Open path read-only and read it within cap through the descriptor (size from fstat, one read of size + 1 bytes),
+;; closing the descriptor on every path; nil on any failure or size mismatch.
+(def- read-fd ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
+  (let* ((o (xa-try (lambda () (fd-open path 0 0)))) (fd (if (eq (at o 0) 'ok) (at o 1) -1)))
+    (if (fx< fd 0)
+        nil
+      (let* ((sz (fd-size fd))
+             (rd (if (or (fx< sz 0) (fx> sz cap)) (xa-try (lambda () (error "over cap"))) (xa-try (lambda () (fd-pread fd (fx+ sz 1) 0)))))
+             (closed (fd-close fd)))
+        (cond
+          ((not (eq (at rd 0) 'ok)) nil)
+          ((not (fx= closed 0)) nil)
+          ((not (fx= (len (at rd 1)) sz)) nil)
+          (t (at rd 1)))))))
+
+;; True when path exists or is a (possibly dangling) symbolic link; a probe error counts as existing (fail closed).
+(def- taken-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (or (sh/exists-p path) (sh/symlink-p path))))))
+    (if (eq (at r 0) 'ok) (at r 1) t)))
+
+;; True when path is a symbolic link; a probe error counts as one (fail closed).
+(def- link-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/symlink-p path)))))
+    (if (eq (at r 0) 'ok) (at r 1) t)))
+
+;; The bytes of the file named by key, at most cap bytes, or nil.
+(def- sfile-cap ((sp Spec) (key str) (cap i64)) -> (? str) (!fs-ro !try !fs)
+  (let ((ts (sget sp key)))
+    (if (null ts) nil (read-capped (spath sp (car ts)) cap))))
+
+;; `release`: build, check, sign and verify a slot image. The spec and the history are each read once (within 1 MiB
+;; and 16 MiB), and the one parsed spec drives both the alias check and the build.
+(def- cmd-release ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let* ((sp-path (arg args "--spec")) (out (arg args "--out")) (hp (arg args "--history")) (ho (arg args "--history-out"))
+         (raw (if (null sp-path) nil (read-capped sp-path 1048576))) (hraw (if (null hp) "" (read-capped hp 16777216))))
+    (cond
+      ((or (null sp-path) (null out)) (usage))
+      ((null raw) (fail "no such release spec, or it exceeds 1 MiB"))
+      ((null hraw) (fail "no such release history, or it exceeds 16 MiB"))
+      ((and (null hp) (not (flag-p args "--first-release"))) (fail "release needs --history FILE, or --first-release for the first one"))
+      ((and (not (null ho)) (taken-p ho)) (fail "--history-out must name a new file"))
+      ((link-p out) (fail "--out must not be a symbolic link"))
+      (t (let ((sp (spec-of sp-path raw)))
+           (if (not (out-distinct-p out ho (cons sp-path (if (null hp) nil (list hp))) sp))
+               (fail "--out or --history-out names an input of this release or each other (spec, history, spec files, keys)")
+             (release-checked sp args out (s/split-lines hraw))))))))
+
+;; The release builder after the spec's scalars, optional board fields and digests are checked (before any input file is read).
+(def- release-checked ((sp Spec) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
+  (let ((bi (bad-ints sp (release-ints))) (bo (bad-opt-board sp (opt-board-ints)))
+        (bd (bad-digests sp (list "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1"))))
+    (cond
+      ((not (equal (bad-key sp (release-keys) (list "bundle" "key")) ""))
+       (fail (cat "release spec: unknown or repeated key `" (bad-key sp (release-keys) (list "bundle" "key")) "`")))
+      ((not (equal (bad-arity sp) "")) (fail (cat "release spec: wrong number of tokens on the `" (bad-arity sp) "` line")))
+      ((not (equal bi "")) (fail (cat "release spec: missing or out-of-range `" bi "`")))
+      ((not (equal bo "")) (fail (cat "release spec: out-of-range optional board key `" bo "`")))
+      ((not (equal bd "")) (fail (cat "release spec: missing or malformed digest `" bd "`")))
+      ((and (skey-p sp "aosp1_profile") (skey-p sp "aosp1_file"))
+       (fail "release spec: specify at most one of `aosp1_profile` or `aosp1_file`"))
+      ((not (eq (skey-p sp "trust_package") (skey-p sp "next_recovery"))) (fail "`trust_package` and `next_recovery` go together"))
+      ((and (skey-p sp "next_recovery") (or (not (fx= (len (sdigest sp "next_recovery")) 32)) (bc/bpk-zero32-p (sdigest sp "next_recovery"))))
+       (fail "`next_recovery` must be a non-zero digest"))
+      ((not (and (fx>= (len (stext sp "version_label")) 1) (bc/bpk-printable-p (stext sp "version_label"))))
+       (fail "release spec needs a printable `version_label`"))
+      (t (let ((in (read-inputs sp)))
+           (cond
+             ((null in) (fail "release spec needs existing kernel, init, aosi1, anchors, companion policy and bundle files within their caps (and a named trust_package must be non-empty)"))
+             ((res/err-p (bc/bpk-aost1-decode (relin-anchors in))) (fail (cat "anchors: " (res/err-err (bc/bpk-aost1-decode (relin-anchors in))))))
+             (t (release-from sp in args out hist))))))))
+
+;; True when out and the history output ho (when given) are distinct from each other and from every input: the
+;; given paths, every file a spec names (key files and companion policy files included); paths compare after symlink resolution.
+(def- out-distinct-p ((out str) (ho (? str)) (paths (list str)) (sp Spec)) -> bool (!fs-ro !exec)
+  (let* ((o (canon out)) (h (if (null ho) "" (canon ho)))
+         (ins (map-canon (append paths (spec-file-paths sp (list "kernel" "init" "aosi1" "anchors" "trust_package"
+                                                                 "aosp1_file" "aosn1_file" "aosh1_file" "aosd1_file" "bundle") nil)
+                                 (key-file-paths sp (sall sp "key") nil))
+                         nil)))
+    (and (not (equal o "")) (not (member o ins)) (or (null ho) (and (not (equal h "")) (not (equal h o)) (not (member h ins)))))))
+
+;; The symlink-resolved absolute form of a path (readlink -f on the path as given, so a symlink followed by `..`
+;; resolves as the kernel would open it; the final component may be missing), or "" on failure.
+(def- canon ((p str)) -> str (!fs-ro !exec)
+  (let ((r (sh/realpath p)))
+    (if (stringp r) r "")))
+
+;; True when out (a path to publish) differs after symlink resolution from every input path.
+(def- out-free-p ((out str) (ins (list str))) -> bool (!fs-ro !exec)
+  (let ((o (canon out)))
+    (and (not (equal o "")) (not (member o (map-canon ins nil))))))
+
+;; Canonical forms of paths.
+(def- map-canon ((ps (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null ps) acc (map-canon (cdr ps) (cons (canon (car ps)) acc))))
+
+;; The key files (non-demo KEY tokens) of `key` lines, resolved from the spec directory exactly as they are loaded.
+(def- key-file-paths ((sp Spec) (ls (list (list str))) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) acc)
+    ((or (null (car ls)) (s/starts-with (car (car ls)) "demo:")) (key-file-paths sp (cdr ls) acc))
+    (t (key-file-paths sp (cdr ls) (cons (spath sp (car (car ls))) acc)))))
+
+;; The paths named by every line of the given keys.
+(def- spec-file-paths ((sp Spec) (keys (list str)) (acc (list str))) -> (list str)
+  (if (null keys) acc (spec-file-paths sp (cdr keys) (append (line-paths sp (sall sp (car keys)) nil) acc))))
+
+;; The first-token paths of spec lines.
+(def- line-paths ((sp Spec) (ls (list (list str))) (acc (list str))) -> (list str)
+  (if (null ls) acc (line-paths sp (cdr ls) (if (null (car ls)) acc (cons (spath sp (car (car ls))) acc)))))
+
+;; Resolve the raw AOSP1 wire bytes from aosp1_file or aosp1_profile ("" when neither given; nil on unknown profile).
+(def- resolve-aosp1-wire ((sp Spec) (in RelIn)) -> (? str)
+  (cond
+    ((not (equal (relin-aosp1-wire in) "")) (relin-aosp1-wire in))
+    ((not (null (sget sp "aosp1_profile")))
+     (let ((rows (profile-rows (car (sget sp "aosp1_profile")))))
+       (if (null rows) nil
+         (let ((w (afs/os-cert-aosp1-bytes (car rows) (cdr rows)))) (if (res/ok-p w) (res/ok-val w) nil)))))
+    (t "")))
+
+;; Build UiPlatSpec from optional board keys in sp (defaults to T3-Wasm on tier=5, T3-HW 1 credit 2 GiB on tier=6).
+(def- spec-ui-plat ((sp Spec) (tier i64)) -> bp/UiPlatSpec
+  (let ((ut
+          (cond
+            ((skey-p sp "ui_tier") (sint sp "ui_tier"))
+            ((fx= tier 5) 0)
+            (t 1)))
+        (hz (if (skey-p sp "ui_refresh_hz") (sint sp "ui_refresh_hz") 300))
+        (tc
+          (cond
+            ((skey-p sp "ui_takeover_credits")
+             (sint sp "ui_takeover_credits"))
+            ((fx= tier 5) 0)
+            (t 1)))
+        (rm (if (skey-p sp "ui_resident_max") (sint sp "ui_resident_max") 2147483648)))
+    (bp/make-uiplatspec ut hz tc rm)))
+
+;; Check dom=17 decoder descriptor in aosd against AOSI1 & loaded bundles (never in AOSI1 services, dotted app_id,
+;; zero grants/sinks, entry sha256 == mod_cid).
+(def- check-dom17-bundles ((pol bc/InitPolicy) (aosd bp/AosdCert) (bs (list (pair bc/AppManifest str)))) -> (res/Result bool str)
+  (let ((row (bp/bpk-aosd1-row-of aosd 17)))
+    (cond
+      ((null row) (res/Err "AOSD1 missing dom=17 decoder row"))
+      ((not (bc/bpk-app-id-p (bp/uicertrow-app-id row)))
+       (res/Err "AOSD1 dom=17 app_id violates Section 5.2 dotted grammar"))
+      ((fx>= (dom-of (bc/initpolicy-services pol) (bp/uicertrow-app-id row)) 0)
+       (res/Err "AOSD1 dom=17 decoder app_id cannot be entered in AOSI1 service graph"))
+      ((or (not (fx= (len (bp/uicertrow-mod-cid row)) 32)) (bc/bpk-zero32-p (bp/uicertrow-mod-cid row)))
+       (res/Err "AOSD1 dom=17 requires non-zero 32-byte module_cid"))
+      (t (find-dom17-match bs (bp/uicertrow-app-id row) (bp/uicertrow-mod-cid row))))))
+
+;; True when any service in vs has dom_id d.
+(def- has-svc-dom-p ((vs (list bc/ServiceSpec)) (d i64)) -> bool
+  (and (not (null vs)) (or (fx= (bc/servicespec-dom-id (car vs)) d) (has-svc-dom-p (cdr vs) d))))
+
+;; Find app_id of service dom_id d in vs, or "".
+(def- app-of-dom ((vs (list bc/ServiceSpec)) (d i64)) -> str
+  (cond ((null vs) "") ((fx= (bc/servicespec-dom-id (car vs)) d) (bc/servicespec-app-id (car vs))) (t (app-of-dom (cdr vs) d))))
+
+;; Sum entry sizes of es.
+(def- ent-sz-sum ((es (list bc/AppEntry)) (acc i64)) -> i64
+  (if (null es) acc (ent-sz-sum (cdr es) (fx+ acc (bc/appentry-size (car es))))))
+
+;; Find public "aosd1" resource slice inside a bundle's resources and compare against aosd1-wire (Section 6.4).
+(def- find-aosd1-res-match ((raw str) (off i64) (rs (list bc/AppResource)) (want str)) -> (res/Result bool str)
+  (cond
+    ((null rs) (res/Err "dom=14 display bundle missing public aosd1 resource (Section 6.4)"))
+    ((equal (bc/appresource-label (car rs)) "aosd1")
+     (let ((sz (bc/appresource-size (car rs))))
+       (cond
+         ((not (fx= (bc/appresource-conf-cls (car rs)) 0)) (res/Err "dom=14 aosd1 resource must be CLS-PUBLIC (conf_cls=0)"))
+         ((not (equal (sub raw off (fx+ off sz)) want)) (res/Err "dom=14 aosd1 resource bytes differ from aosd1_file"))
+         (t (res/Ok t)))))
+    (t (find-aosd1-res-match raw (fx+ off (bc/appresource-size (car rs))) (cdr rs) want))))
+
+;; Verify dom=14 display bundle contains the unique public "aosd1" resource matching aosd1_file (Section 6.4).
+(def- check-dom14-aosd1-bundle ((pol bc/InitPolicy) (bs (list (pair bc/AppManifest str))) (want str)) -> (res/Result bool str)
+  (let ((aid (app-of-dom (bc/initpolicy-services pol) 14)))
+    (if (equal aid "") (res/Err "AOSD1 release requires dom=14 display service in AOSI1")
+      (find-dom14-match bs aid want))))
+
+;; Locate dom=14 bundle among loaded bundles and check its aosd1 resource bytes.
+(def- find-dom14-match ((bs (list (pair bc/AppManifest str))) (aid str) (want str)) -> (res/Result bool str)
+  (cond
+    ((null bs) (res/Err (cat "dom=14 display bundle " aid " missing from release bundles")))
+    ((not (equal (bc/appmanifest-app-id (car (car bs))) aid)) (find-dom14-match (cdr bs) aid want))
+    (t (let* ((m (car (car bs))) (raw (cdr (car bs))) (sp (bc/bpk-sysbundle-split raw)))
+         (if (res/err-p sp) (res/Err "dom=14 display bundle split failed")
+           (find-aosd1-res-match raw (fx+ (cdr (res/ok-val sp)) (ent-sz-sum (bc/appmanifest-entries m) 0))
+                                 (bc/appmanifest-resources m) want))))))
+
+;; Locate dom=17 bundle among loaded bundles and verify zero grants/sinks and entry sha256 == mod_cid.
+(def- find-dom17-match ((bs (list (pair bc/AppManifest str))) (aid str) (mod-cid str)) -> (res/Result bool str)
+  (cond
+    ((null bs) (res/Err (cat "AOSD1 dom=17 app_id " aid " not listed in release bundles")))
+    ((not (equal (bc/appmanifest-app-id (car (car bs))) aid)) (find-dom17-match (cdr bs) aid mod-cid))
+    (t (let* ((m (car (car bs))) (raw (cdr (car bs))) (sp (bc/bpk-sysbundle-split raw)))
+         (cond
+           ((or (not (fx= (bc/appmanifest-dom-sinks-cap m) 0)) (not (null (bc/appmanifest-fs m)))
+                (not (null (bc/appmanifest-net m))) (not (null (bc/appmanifest-ipc m)))
+                (not (null (bc/appmanifest-ks m))) (not (null (bc/appmanifest-ui m))))
+            (res/Err "dom=17 decoder bundle must carry zero grants and dom_sinks_cap 0"))
+           ((res/err-p sp) (res/Err "dom=17 bundle split failed"))
+           ((not (dom17-entry-matches-p raw (cdr (res/ok-val sp)) (bc/appmanifest-entries m) mod-cid))
+            (res/Err "dom=17 decoder entry sha256 differs from AOSD1 module_cid"))
+           (t (res/Ok t)))))))
+
+;; True when some entry slice in raw has raw sha256 equal to mod_cid.
+(def- dom17-entry-matches-p ((raw str) (off i64) (es (list bc/AppEntry)) (mod-cid str)) -> bool
+  (and (not (null es))
+       (let ((sz (bc/appentry-size (car es))))
+         (or (equal (sha256 (sub raw off (fx+ off sz))) mod-cid)
+             (dom17-entry-matches-p raw (fx+ off sz) (cdr es) mod-cid)))))
+
+;; Verify strict-runtime ELF64 admission on kernel and init for native tiers (tier != 5).
+(def- check-strict-elf ((sp Spec) (in RelIn)) -> (res/Result bool str)
+  (if (fx= (sint sp "tier") 5) (res/Ok t)
+    (let* ((abi (if (skey-p sp "arch_abi") (sint sp "arch_abi") 1))
+           (rb (if (skey-p sp "ram_base") (sint sp "ram_base") 1048576))
+           (rl (if (skey-p sp "ram_len") (sint sp "ram_len") 268435456))
+           (kr (bc/bpk-elf64-admit (relin-kernel in) abi (list (bc/make-ramspan rb rl)) nil))
+           (ir (if (res/err-p kr) kr (bc/bpk-elf64-admit-user (relin-init in) abi 4096 (ba/BA-MAX-ID)))))
+      (cond
+        ((res/err-p kr) (res/Err (cat "strict-runtime kernel ELF64: " (res/err-err kr))))
+        ((res/err-p ir) (res/Err (cat "strict-runtime init ELF64: " (res/err-err ir))))
+        (t (res/Ok t))))))
+
+;; The release builder over a loaded spec and its inputs.
+(def- release-from ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
+  (let* ((bs (load-bundles (relin-bundles in) (sint sp "chunk_size") nil))
+         (pi (bc/bpk-aosi1-decode (relin-aosi1 in)))
+         (pw (resolve-aosp1-wire sp in))
+         (keys (if (fx> (len (sall sp "key")) 16) nil (load-keys (spec-key-refs sp (sall sp "key") nil) nil)))
+         (strict (flag-p args "--strict-runtime")) (tier (sint sp "tier")))
+    (cond
+      ((res/err-p bs) (fail (res/err-err bs)))
+      ((res/err-p pi) (fail (cat "aosi1: " (res/err-err pi))))
+      ((fx> (len (sall sp "key")) 16) (fail "release spec has more than 16 key lines (checked before any key is loaded)"))
+      ((or (null keys) (null (sall sp "key"))) (fail "release spec needs at least one valid `key` line"))
+      ((or (fx> (len keys) 16) (not (distinct-keys-p keys))) (fail "release spec keys must be distinct, at most 16"))
+      ((null pw) (fail "unknown aosp1_profile"))
+      ((and (not (equal pw "")) (not (equal (sha256 pw) (sdigest sp "aosp1")))) (fail "aosp1 differs from the named AOSP1 file/profile"))
+      ((and (equal pw "") (not (bc/bpk-zero32-p (sdigest sp "aosp1")))) (fail "a release with an AOSP1 needs aosp1_profile or aosp1_file"))
+      ((and (not (equal (relin-aosn1-wire in) "")) (not (equal (sha256 (relin-aosn1-wire in)) (sdigest sp "aosn1"))))
+       (fail "aosn1 differs from aosn1_file"))
+      ((and (not (equal (relin-aosh1-wire in) "")) (not (equal (sha256 (relin-aosh1-wire in)) (sdigest sp "aosh1"))))
+       (fail "aosh1 differs from aosh1_file"))
+      ((and (not (equal (relin-aosd1-wire in) "")) (not (equal (sha256 (relin-aosd1-wire in)) (sdigest sp "aosd1"))))
+       (fail "aosd1 differs from aosd1_file"))
+      ((and (not (bc/bpk-zero32-p (sdigest sp "aosd1"))) (equal (relin-aosd1-wire in) ""))
+       (fail "desktop-bound releases need aosd1_file (Desktop Shell closed authority)"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosn1"))) (equal (relin-aosn1-wire in) ""))
+       (fail "--strict-runtime requires aosn1_file when aosn1 is non-zero"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosh1"))) (equal (relin-aosh1-wire in) ""))
+       (fail "--strict-runtime requires aosh1_file when aosh1 is non-zero"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosn1"))) (skey-p sp "net_prereqs_ok") (fx= (sint sp "net_prereqs_ok") 0))
+       (fail "--strict-runtime refuses net_prereqs_ok=0 with non-zero aosn1"))
+      ((and (fx= (sint sp "trial") 1) (fx= (sint sp "trial_deadline_ms") 0)) (fail "a profile with a trial needs trial_deadline_ms >= 1"))
+      ((not (or (fx= tier 0) (fx= tier 1) (fx= tier 4) (fx= tier 5) (fx= tier 6)))
+       (fail "release tier must be in closed v1 set {0 T0, 1 T1, 4 T2, 5 T3-Wasm, 6 T3-HW}"))
+      ((not (fx= (sint sp "chunk_size") (tier-chunk tier))) (fail "chunk_size differs from the tier's pinned chunk size"))
+      ((not (aosbs1-ok-p sp (relin-anchors in))) (fail "aosbs1 must equal the anchors' aosbs1_pin (all-zero only without AlienFS)"))
+      ((and (fx= (sint sp "rotation") 1) (not (rotation-tier-p tier))) (fail "rotation needs a TPM tier (T2 or T3-HW)"))
+      ((and (fx> tier 1) (bc/bpk-zero32-p (sdigest sp "aosh1"))) (fail "an all-zero aosh1 is accepted only on T0 and T1 (Section 6.4)"))
+      ((and (fx= tier 0) (not (and (bc/bpk-zero32-p (sdigest sp "aosp1")) (bc/bpk-zero32-p (sdigest sp "aosbs1"))
+                                   (bc/bpk-zero32-p (sdigest sp "aosn1")) (bc/bpk-zero32-p (sdigest sp "aosd1")))))
+       (fail "a T0 release mounts no AlienFS, AlienNet or desktop: aosp1, aosbs1, aosn1 and aosd1 must be all-zero"))
+      ((and (not (bc/bpk-zero32-p (sdigest sp "aosd1"))) (not (or (fx= tier 5) (fx= tier 6))))
+       (fail "desktop-bound AOSD1 releases are restricted to T3 tiers (5 or 6)"))
+      ((and (fx= (sint sp "kind") 2) (not (and (bc/bpk-zero32-p (sdigest sp "aosp1")) (bc/bpk-zero32-p (sdigest sp "aosbs1")))))
+       (fail "a recovery release reads no device store: aosp1 and aosbs1 must be all-zero (Section 6.6)"))
+      ((and (fx= (sint sp "rotation") 0) (not (anchors-epoch1-p (relin-anchors in))))
+       (fail "a profile without rotation trusts the embedded epoch-1 anchor set"))
+      (t (release-companions sp in args out hist (res/ok-val bs) (res/ok-val pi) pw keys strict)))))
+
+;; Decode companion wire policies unconditionally (even without --strict-runtime), validate cross-policy trust,
+;; projections, AOSD1 platform budget/dom=17, strict ELF64 when requested, and write the release slot.
+(def- release-companions ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))
+                           (bs (list (pair bc/AppManifest str))) (pol bc/InitPolicy) (pw str)
+                           (keys (list Key)) (strict bool)) -> i64 (!io !fs !try)
+  (let* ((tier (sint sp "tier"))
+         (dp (if (equal pw "") (res/Ok nil) (bp/bpk-decode-aosp1-wire pw)))
+         (dn (if (equal (relin-aosn1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosn1-wire (relin-aosn1-wire in))))
+         (dh (if (equal (relin-aosh1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosh1-wire (relin-aosh1-wire in))))
+         (dd (if (equal (relin-aosd1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosd1-wire (relin-aosd1-wire in)))))
+    (cond
+      ((res/err-p dp) (fail (cat "aosp1: " (res/err-err dp))))
+      ((res/err-p dn) (fail (cat "aosn1: " (res/err-err dn))))
+      ((res/err-p dh) (fail (cat "aosh1: " (res/err-err dh))))
+      ((res/err-p dd) (fail (cat "aosd1: " (res/err-err dd))))
+      (t (let* ((aosp (res/ok-val dp)) (aosn (res/ok-val dn)) (aosh (res/ok-val dh)) (aosd (res/ok-val dd))
+                (fp (if (null aosp) "zero" (bp/aospcert-spaces-fp aosp)))
+                (uplat (spec-ui-plat sp tier))
+                (env (bp/make-policyenv (app-ids bs nil) (fx= (sint sp "ab") 1)
+                                        (sint sp "trial_deadline_ms") (sint sp "board_f_ms")))
+                (pv (if (and (null aosp) (null aosn) (null aosh) (null aosd))
+                        (bp/bpk-policy-validate pol env)
+                      (bp/bpk-policy-validate-companions pol env tier aosp aosn aosh aosd)))
+                (d14 (if (null aosd) (res/Ok t) (check-dom14-aosd1-bundle pol bs (relin-aosd1-wire in))))
+                (d17 (if (or (res/err-p d14) (null aosd)) d14 (check-dom17-bundles pol aosd bs)))
+                (elf (if strict (check-strict-elf sp in) (res/Ok t)))
+                (abi (if (skey-p sp "arch_abi") (sint sp "arch_abi") 1))
+                (h (history-ok hist (sint sp "kind") (sint sp "device_class") (sint sp "schema_epoch") fp nil (flag-p args "--first-release")))
+                (jn (if (res/err-p pv) pv (check-joins (manifests bs nil) pol aosp aosn aosd tier (sint sp "svn") strict abi))))
+           (cond
+             ((and (has-svc-dom-p (bc/initpolicy-services pol) 14)
+                   (or (not (or (fx= tier 5) (fx= tier 6))) (null aosd)))
+              (fail "dom=14 display service requires a T3 tier (5 or 6) and aosd1_file"))
+             ((and (not (null aosn)) (not (equal (bp/aosncert-aosp1-digest aosn) (sdigest sp "aosp1"))))
+              (fail "aosn1 aosp1_digest differs from release aosp1"))
+             ((and (not (null aosd)) (not (fx= (bp/uiplatspec-tier uplat) (if (fx= tier 5) 0 1))))
+              (fail "ui_tier differs from release T3 tier (0 for T3-Wasm, 1 for T3-HW)"))
+             ((and (not (null aosd)) (not (bp/bpk-aosd1-budget-ok-p aosd uplat)))
+              (fail "AOSD1 violates Appendix B.2 platform or resident budget"))
+             ((res/err-p d17) (fail (res/err-err d17)))
+             ((res/err-p elf) (fail (res/err-err elf)))
+             ((not (equal h "")) (fail h))
+             ((res/err-p jn) (fail (res/err-err jn)))
+             (t (release-write sp in args out bs keys (cons hist fp)))))))))
+
+;; Section 6.4 sealed content: a release that mounts AlienFS (a non-zero aosp1) carries a non-zero aosbs1 equal to its
+;; anchor set's aosbs1_pin; a release without AlienFS carries an all-zero aosbs1.
+(def- aosbs1-ok-p ((sp Spec) (aw str)) -> bool
+  (let ((d (bc/bpk-aost1-decode aw)) (b (sdigest sp "aosbs1")))
+    (if (bc/bpk-zero32-p (sdigest sp "aosp1"))
+        (bc/bpk-zero32-p b)
+      (and (res/ok-p d) (not (bc/bpk-zero32-p b)) (equal b (bc/trustanchorset-aosbs1-pin (res/ok-val d)))))))
+
+;; True when AOST1 bytes decode to a trust-epoch-1 set.
+(def- anchors-epoch1-p ((aw str)) -> bool
+  (let ((d (bc/bpk-aost1-decode aw)))
+    (and (res/ok-p d) (fx= (bc/trustanchorset-trust-epoch (res/ok-val d)) 1))))
+
+;; KEY tokens of `key` lines, a key file resolved from the spec directory (the same path the alias check uses).
+(def- spec-key-refs ((sp Spec) (ls (list (list str))) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((null (car ls)) (spec-key-refs sp (cdr ls) acc))
+    ((s/starts-with (car (car ls)) "demo:") (spec-key-refs sp (cdr ls) (cons (car (car ls)) acc)))
+    (t (spec-key-refs sp (cdr ls) (cons (spath sp (car (car ls))) acc)))))
+
+;; The release fields of a spec as a manifest over the given payload, apps and inputs.
+(def- spec-release ((sp Spec) (in RelIn) (apps (list bc/SysBundleRef))) -> bc/ReleaseManifest
+  (let ((chunk (sint sp "chunk_size")) (pkg (relin-pkg in)))
+    (bc/make-releasemanifest (sint sp "kind") (sint sp "tier") (sint sp "trust_epoch") (sint sp "device_class") (sint sp "release_seq")
+                             (sint sp "svn") (sint sp "min_stage1") (sint sp "schema_epoch") chunk (sint sp "max_tries")
+                             (sint sp "trial_deadline_ms") (sint sp "recovery_floor") (bb/bpk-blob-cid (relin-kernel in) chunk)
+                             (len (relin-kernel in)) (bb/bpk-blob-cid (relin-init in) chunk) (len (relin-init in)) (sdigest sp "aosp1")
+                             (sdigest sp "aosbs1") (sdigest sp "aosn1") (sha256 (relin-aosi1 in)) (sdigest sp "aosd1") (sdigest sp "aosh1")
+                             (if (equal pkg "") (bc/bpk-zero32) (sha256 pkg)) (if (equal pkg "") (bc/bpk-zero32) (sdigest sp "next_recovery"))
+                             apps (stext sp "version_label"))))
+
+;; Assemble, sign, verify and write the slot image; hf is (history lines . boot-Space fingerprint).
+(def- release-write ((sp Spec) (in RelIn) (args (list str)) (out str) (bs (list (pair bc/AppManifest str))) (keys (list Key))
+                     (hf (pair (list str) str))) -> i64 (!io !fs !try)
+  (let* ((m (spec-release sp in (app-rows bs (fx+ (len (relin-kernel in)) (len (relin-init in))) nil)))
+         (uw (bc/bpk-aosu1-encode m)) (recovery (fx= (sint sp "kind") 2)) (sb (sign-doc keys (if recovery 3 2) uw))
+         (size (bc/bpk-slot-size (len uw) (len sb) (len (relin-pkg in))
+                                 (fx+ (fx+ (len (relin-kernel in)) (len (relin-init in))) (bundles-len bs 0))))
+         (img (if (or (fx> size (bc/BPK-STR-CAP)) (fx> size (sint sp "partition_size")))
+                  ""
+                (bc/bpk-slot-encode uw sb (relin-pkg in) (cat (relin-kernel in) (relin-init in) (bundle-bytes bs "")))))
+         (aw (relin-anchors in))
+         (lin (lineage-of (arg args "--lineage") aw))
+         (f (make-facts (sint sp "partition_size") (sint sp "tier") (sint sp "stage1_version") 0 (sint sp "svn_bound") 4294967295 lin
+                        (fx= (sint sp "trial") 1) recovery (fx= (sint sp "rotation") 1) (fx= (sint sp "recovery_slots") 1)))
+         (vr (if (and (not (null (arg args "--lineage"))) (not (fx= (len lin) 32))) (res/Err "--lineage must be 64 hex digits") (verify-slot img aw f)))
+         (ho (arg args "--history-out"))
+         (htext (if (null ho)
+                    ""
+                  (join-lines (append (car hf) (list (cat (str (sint sp "kind")) " " (str (sint sp "device_class")) " "
+                                                           (str (sint sp "schema_epoch")) " " (str (sint sp "release_seq")) " "
+                                                           (bc/bpk-hex (sha256 uw)) " " (cdr hf))))))))
+    (cond
+      ((fx> size (bc/BPK-STR-CAP)) (fail "the slot image would exceed the 64 MiB string cap"))
+      ((fx> size (sint sp "partition_size")) (fail "slot image exceeds its partition"))
+      ((res/err-p vr) (fail (res/err-err vr)))
+      ((fx> (len htext) 16777216) (fail "the history output would exceed its 16 MiB reader cap; nothing was written"))
+      ((not (sh/write-atomic out img nil)) (fail "cannot write the slot output (a link, a directory or an I/O error)"))
+      ((not (history-written-p ho htext))
+       (fail "--history-out names the slot output through a link, or cannot be written; the history was not written"))
+      (t (progn (print (cat "aosu1 " (bc/bpk-hex (sha256 uw)) " slot " (bc/bpk-hex (sha256 img)) " " (str (len img)) " B")) 0)))))
+
+;; The total bytes of the bundles.
+(def- bundles-len ((bs (list (pair bc/AppManifest str))) (acc i64)) -> i64
+  (if (null bs) acc (bundles-len (cdr bs) (fx+ acc (len (cdr (car bs)))))))
+
+;; Write the history text to ho (when given) only if ho still does not exist after the slot was written (a link to
+;; the slot output would exist by now); t when written or not requested.
+(def- history-written-p ((ho (? str)) (text str)) -> bool (!fs !try)
+  (cond
+    ((null ho) t)
+    ((taken-p ho) nil)
+    (t (sh/write-atomic ho text nil))))
+
+;; History lines joined once with newlines, trimmed, blank lines dropped (one string-join, no prefix copying).
+(def- join-lines ((ls (list str))) -> str
+  (let ((kept (nonblank ls nil)))
+    (if (null kept) "" (cat (string-join kept "\n") "\n"))))
+
+;; The trimmed non-blank lines, in order.
+(def- nonblank ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((equal (s/trim (car ls)) "") (nonblank (cdr ls) acc))
+    (t (nonblank (cdr ls) (cons (s/trim (car ls)) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Dispatch the subcommand; an option the subcommand does not define, a value option without its value, a stray
+;; operand (inspect takes exactly one) or a repeated value option other than --key is a usage error.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (cmd (if (null args) "" (car args))) (rest (if (null args) nil (cdr args))))
+    (cond
+      ((not (equal (bad-opt rest (cmd-values cmd) (cmd-switches cmd)) "")) (usage))
+      ((and (not (equal cmd "inspect")) (not (null (operands rest nil)))) (usage))
+      ((repeated-opt-p rest (cmd-values cmd) nil) (usage))
+      ((equal cmd "anchors") (cmd-anchors rest))
+      ((equal cmd "build") (cmd-build rest))
+      ((equal cmd "sign") (cmd-sign rest))
+      ((equal cmd "verify") (cmd-verify rest))
+      ((equal cmd "inspect") (cmd-inspect rest))
+      ((equal cmd "release") (cmd-release rest))
+      (t (usage)))))
+
+;; True when a value option other than --key (the only repeatable one) appears twice.
+(def- repeated-opt-p ((args (list str)) (values (list str)) (seen (list str))) -> bool
+  (cond
+    ((null args) nil)
+    ((member (car args) values)
+     (or (and (member (car args) seen) (not (equal (car args) "--key")))
+         (repeated-opt-p (if (null (cdr args)) nil (cdr (cdr args))) values (cons (car args) seen))))
+    (t (repeated-opt-p (cdr args) values seen))))
+
+;; The value options each subcommand defines.
+(def- cmd-values ((cmd str)) -> (list str)
+  (cond
+    ((equal cmd "anchors") (list "--epoch" "--device-class" "--thr" "--pin" "--key" "--out"))
+    ((equal cmd "build") (list "--spec" "--out"))
+    ((equal cmd "sign") (list "--kind" "--doc" "--key" "--out"))
+    ((equal cmd "verify")
+     (list "--slot" "--anchors" "--partition-size" "--tier" "--stage1-version" "--svn-bound" "--floor" "--max-epoch" "--lineage"))
+    ((equal cmd "inspect") (list "--partition-size"))
+    ((equal cmd "release") (list "--spec" "--out" "--history" "--history-out" "--lineage"))
+    (t nil)))
+
+;; The switches (options without a value) each subcommand defines.
+(def- cmd-switches ((cmd str)) -> (list str)
+  (cond
+    ((equal cmd "verify") (list "--recovery" "--no-trial" "--rotation" "--recovery-slots"))
+    ((equal cmd "release") (list "--first-release" "--strict-runtime"))
+    (t nil)))
+

@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R1-4 / Sol-3: tail (apply f ... xs) fallback must not use bare `t` (shadowable by lexical `t` bound to nil).
+(def sum7 (a b c d e f g) (+ a b c d e f g))
+(def sum8 (a b c d e f g h) (+ a b c d e f g h))
+
+(def apply-param (t g xs)
+  (apply g xs))
+
+(def apply-let (g xs)
+  (let ((t nil))
+    (apply g xs)))
+
+(def apply-prefix (t g p xs)
+  (apply g p xs))
+
+(def tag (th) !try
+  (vec-ref (xa-try th) 0))
+
+(def main () !try
+  (list
+    (apply-param nil sum7 (list 1 2 3 4 5 6 7))
+    (apply-let sum7 (list 1 2 3 4 5 6 7))
+    (apply-prefix nil sum7 1 (list 2 3 4 5 6 7))
+    (apply-param nil sum8 (list 1 2 3 4 5 6 7 8))
+    (apply-let sum8 (list 1 2 3 4 5 6 7 8))
+    (tag (lambda () (apply-param nil sum7 (cons 1 2))))
+    (tag (lambda () (apply-let sum7 42)))))

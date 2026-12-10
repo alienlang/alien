@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review H5: (f64-vec N) and (f32-vec N) are genuinely inhabitable. A *-from-list of a literal
+;; list infers the length, *-make keeps it, and every length-preserving op carries it through.
+(def mk4 () -> (f64-vec 4) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+
+(def mk4q () -> (f64-vec 4) (f64-vec-from-list (quote (1.0 2.0 3.0 4.0))))
+
+(def scale4 ((v (f64-vec 4))) -> (f64-vec 4) (f64-vec-scale v 2.0))
+
+(def add4 ((a (f64-vec 4)) (b (f64-vec 4))) -> (f64-vec 4) (f64-vec-add a b))
+
+(def mul4 ((a (f64-vec 4)) (b (f64-vec 4))) -> (f64-vec 4) (f64-vec-mul a b))
+
+(def set4 ((v (!f64-vec 4))) -> (f64-vec 4) (f64-vec-set v 0 5.0))
+
+(def f32mk () -> (f32-vec 4) (f32-vec-make 4 1.5))
+
+(def f32lst () -> (f32-vec 3) (f32-vec-from-list (list 1.0 2.0 3.0)))
+
+(def f32scale ((v (f32-vec 4))) -> (f32-vec 4) (f32-vec-scale v 3.0))
+
+(def i64lst () -> (i64-vec 3) (i64-vec-from-list (list 1 2 3)))
+
+(def u8lst () -> (u8-vec 2) (u8-vec-from-list (list 1 2)))
+
+(def i32lst () -> (i32-vec 2) (i32-vec-from-list (list 7 8)))
+
+(def main () -> (list i64)
+  (list (int (f64-vec-ref (mk4) 3))
+        (int (f64-vec-ref (mk4q) 2))
+        (int (f64-vec-ref (scale4 (mk4)) 3))
+        (int (f64-vec-ref (add4 (mk4) (mk4)) 0))
+        (int (f64-vec-ref (mul4 (mk4) (mk4)) 2))
+        (int (f64-vec-ref (set4 (f64-vec-from-list (list 0.0 0.0 0.0 0.0))) 0))
+        (int (f32-vec-ref (f32mk) 0))
+        (int (f32-vec-ref (f32lst) 2))
+        (int (f32-vec-ref (f32scale (f32mk)) 1))
+        (i64-vec-ref (i64lst) 2)
+        (u8-vec-ref (u8lst) 1)
+        (i32-vec-ref (i32lst) 0)))

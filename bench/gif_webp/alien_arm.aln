@@ -1,0 +1,200 @@
+;;; Alien -O2 benchmark arm and shared fixture generator for GIF, VP8L WebP, and BMP codecs.
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import gif :as gif)
+(import webp_lossless :as webp)
+(import bmp :as bmp)
+
+;; Unwraps a benchmark fixture Result, aborting immediately on unexpected codec error.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Generates a deterministic 512x512 or 1024x1024 gradient+pattern RGBA8 raster.
+(def- fill-raster ((i i64) (n i64) (w i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i n) out
+    (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+           (r (fxand (fx+ (fx+ (fx* x 3) (fxshr y 1)) (fx* seed 11)) 255))
+           (g (fxand (fx+ (fx+ (fx* y 2) (fxshr x 2)) (fx* seed 7)) 255))
+           (b (fxand (fx+ r (fxshr g 1)) 255))
+           (o (fxshl i 2))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080)))))
+      (fill-raster (fx+ i 1) n w seed (c/put-rgba out o px)))))
+
+;; Paints a small moving colored box onto an existing 512x512 RGBA8 animation frame.
+(def- paint-box ((w i64) (bx i64) (by i64) (bw i64) (bh i64) (px i64) (x i64) (y i64) (out !u8-vec)) -> u8-vec
+  (cond
+    ((fx= y bh) out)
+    ((fx= x bw) (paint-box w bx by bw bh px 0 (fx+ y 1) out))
+    (t (let ((o (fxshl (fx+ (fx* (fx+ by y) w) (fx+ bx x)) 2)))
+         (paint-box w bx by bw bh px (fx+ x 1) y (c/put-rgba out o px))))))
+
+;; Builds a 60-frame 512x512 RGBA8 animation with a moving 128x128 sprite over a 16-color gradient.
+(def- build-anim-frames ((base u8-vec) (i i64) (n i64) (acc (list img/Image))) -> (list img/Image)
+  (if (fx= i n) (reverse acc)
+    (let* ((bx (fx* (fxand (fx* i 7) 31) 12))
+           (by (fx* (fxand (fx* i 5) 31) 12))
+           (r (fxand (fx+ 60 (fx* i 17)) 255))
+           (g (fxand (fx+ 100 (fx* i 29)) 255))
+           (b (fxand (fx+ 140 (fx* i 43)) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080))))
+           ((copy !u8-vec) (u8-vec-copy-str (u8-vec-make 1048576 0) 0 (bytes-from-tvec base 0 1048576)))
+           (im (ok (img/image-make 512 512 4 8 (paint-box 512 bx by 128 128 px 0 0 copy)))))
+      (build-anim-frames base (fx+ i 1) n (cons im acc)))))
+
+;; Builds a list of n equal centisecond delays.
+(def- make-delays ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (make-delays (fx- n 1) v (cons v acc))))
+
+;; Generates all shared benchmark fixtures in dir once before running any language arm.
+(def- gen-fixtures ((dir str)) -> str !fs
+  (let* ((lim (c/codec-default-limits))
+         (u512 (fill-raster 0 262144 512 0 (u8-vec-make 1048576 0)))
+         (u1024 (fill-raster 0 1048576 1024 1 (u8-vec-make 4194304 0)))
+         (im512 (ok (img/image-make 512 512 4 8 u512)))
+         (im1024 (ok (img/image-make 1024 1024 4 8 u1024)))
+         (frames60 (build-anim-frames u512 0 60 nil))
+         (anim60 (ok (gif/gif-encode-anim frames60 (make-delays 60 4 nil) 0)))
+         (wp1024 (ok (webp/webp-lossless-encode im1024)))
+         (b24 (ok (bmp/bmp-encode im1024)))
+         (b32 (ok (bmp/bmp-encode-opts im1024 t lim))))
+    (write-file (cat dir "/raw_512.rgba") (c/u8-string u512))
+    (write-file (cat dir "/raw_1024.rgba") (c/u8-string u1024))
+    (write-file (cat dir "/anim60_512.gif") anim60)
+    (write-file (cat dir "/img_1024.webp") wp1024)
+    (write-file (cat dir "/img_1024.bmp24") b24)
+    (write-file (cat dir "/img_1024.bmp32") b32)
+    "FIXTURES_OK"))
+
+;; Appends each composited GIF frame's SHA-256 digest during verification.
+(def- hash-frame ((acc str) (frame gif/GifFrame)) -> str
+  (cat acc (sha256 (c/u8-string (img/image-bytes (gif/gifframe-image frame))))))
+
+;; Accumulates a lightweight anti-DCE pixel checksum during timed GIF decoding.
+(def- sink-frame ((acc i64) (frame gif/GifFrame)) -> i64
+  (let ((b (img/image-bytes (gif/gifframe-image frame))))
+    (fx+ acc (fx+ (u8-vec-ref b 0) (u8-vec-ref b (fx- (u8-vec-len b) 1))))))
+
+;; Formats a nanosecond total divided by reps as fixed-3-decimal milliseconds.
+(def- format-ms ((ns i64) (reps i64)) -> str
+  (let* ((us (fx/ ns (fx* reps 1000)))
+         (whole (fx/ us 1000))
+         (frac (fx- us (fx* whole 1000))))
+    (cat (str whole) "."
+         (cond ((fx< frac 10) (cat "00" (str frac)))
+               ((fx< frac 100) (cat "0" (str frac)))
+               (t (str frac))))))
+
+;; Runs a GIF decode workload for reps iterations and returns an anti-DCE checksum.
+(def- loop-gif-dec ((raw str) (lim c/CodecLimits) (reps i64) (acc i64)) -> i64
+  (if (fx= reps 0) acc
+    (let ((r (ok (gif/gif-decode-fold raw lim 0 sink-frame))))
+      (loop-gif-dec raw lim (fx- reps 1) (fx+ acc (car r))))))
+
+;; Runs a GIF 512x512 encode workload for reps iterations.
+(def- loop-gif-enc ((im img/Image) (reps i64) (acc i64)) -> i64
+  (if (fx= reps 0) acc
+    (let ((s (ok (gif/gif-encode im))))
+      (loop-gif-enc im (fx- reps 1) (fx+ acc (len s))))))
+
+;; Runs a VP8L 512x512 encode workload for reps iterations.
+(def- loop-vp8l-enc ((im img/Image) (reps i64) (acc i64)) -> i64
+  (if (fx= reps 0) acc
+    (let ((s (ok (webp/webp-lossless-encode im))))
+      (loop-vp8l-enc im (fx- reps 1) (fx+ acc (len s))))))
+
+;; Runs a VP8L 1024x1024 decode workload for reps iterations.
+(def- loop-vp8l-dec ((raw str) (reps i64) (acc i64)) -> i64
+  (if (fx= reps 0) acc
+    (let* ((im (ok (webp/webp-lossless-decode raw))) (b (img/image-bytes im)))
+      (loop-vp8l-dec raw (fx- reps 1) (fx+ acc (fx+ (u8-vec-ref b 0) (u8-vec-ref b (fx- (u8-vec-len b) 1))))))))
+
+;; Runs BMP24 + BMP32 1024x1024 decode workload for reps iterations.
+(def- loop-bmp-dec ((b24 str) (b32 str) (reps i64) (acc i64)) -> i64
+  (if (fx= reps 0) acc
+    (let* ((i1 (ok (bmp/bmp-decode b24))) (i2 (ok (bmp/bmp-decode b32)))
+           (u1 (img/image-bytes i1)) (u2 (img/image-bytes i2)))
+      (loop-bmp-dec b24 b32 (fx- reps 1) (fx+ acc (fx+ (u8-vec-ref u1 0) (u8-vec-ref u2 0)))))))
+
+;; Verifies one workload and writes canonical bytes to <dir>/alien-<workload>.out.
+(def- run-verify ((dir str) (wl str)) -> str !fs
+  (let ((lim (c/codec-default-limits)) (out (cat dir "/alien-" wl ".out")))
+    (cond
+      ((or (equal wl "gif-dec-ios") (equal wl "gif-dec-60"))
+       (let* ((src (mmap-file (cat dir (if (equal wl "gif-dec-ios") "/ios.gif" "/anim60_512.gif"))))
+              (ans (ok (gif/gif-decode-fold src lim "" hash-frame))))
+         (write-file out (car ans))
+         "OK"))
+      ((equal wl "gif-enc-512")
+       (let* ((raw (mmap-file (cat dir "/raw_512.rgba")))
+              (im (ok (img/image-make 512 512 4 8 (u8-vec-copy-str (u8-vec-make 1048576 0) 0 raw)))))
+         (write-file out (ok (gif/gif-encode im)))
+         "OK"))
+      ((equal wl "vp8l-enc-512")
+       (let* ((raw (mmap-file (cat dir "/raw_512.rgba")))
+              (im (ok (img/image-make 512 512 4 8 (u8-vec-copy-str (u8-vec-make 1048576 0) 0 raw)))))
+         (write-file out (ok (webp/webp-lossless-encode im)))
+         "OK"))
+      ((equal wl "vp8l-dec-1024")
+       (let ((im (ok (webp/webp-lossless-decode (mmap-file (cat dir "/img_1024.webp"))))))
+         (write-file out (c/u8-string (img/image-bytes im)))
+         "OK"))
+      ((equal wl "bmp-dec-1024")
+       (let ((i1 (ok (bmp/bmp-decode (mmap-file (cat dir "/img_1024.bmp24")))))
+             (i2 (ok (bmp/bmp-decode (mmap-file (cat dir "/img_1024.bmp32"))))))
+         (write-file out (cat (c/u8-string (img/image-bytes i1)) (c/u8-string (img/image-bytes i2))))
+         "OK"))
+      (t (error (cat "unknown workload: " wl))))))
+
+;; Times one workload (warmup + measured reps) and returns milliseconds per op as a decimal string.
+(def- run-time ((dir str) (wl str)) -> str (!io !fs)
+  (let ((lim (c/codec-default-limits)))
+    (cond
+      ((equal wl "gif-dec-ios")
+       (let* ((raw (mmap-file (cat dir "/ios.gif")))
+              (t0 (sys-time-ns)) (s (loop-gif-dec raw lim 1 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 1) "0.000")))
+      ((equal wl "gif-dec-60")
+       (let* ((raw (mmap-file (cat dir "/anim60_512.gif")))
+              (_w (loop-gif-dec raw lim 1 0))
+              (t0 (sys-time-ns)) (s (loop-gif-dec raw lim 3 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 3) "0.000")))
+      ((equal wl "gif-enc-512")
+       (let* ((raw (mmap-file (cat dir "/raw_512.rgba")))
+              (im (ok (img/image-make 512 512 4 8 (u8-vec-copy-str (u8-vec-make 1048576 0) 0 raw))))
+              (_w (loop-gif-enc im 1 0))
+              (t0 (sys-time-ns)) (s (loop-gif-enc im 5 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 5) "0.000")))
+      ((equal wl "vp8l-enc-512")
+       (let* ((raw (mmap-file (cat dir "/raw_512.rgba")))
+              (im (ok (img/image-make 512 512 4 8 (u8-vec-copy-str (u8-vec-make 1048576 0) 0 raw))))
+              (_w (loop-vp8l-enc im 1 0))
+              (t0 (sys-time-ns)) (s (loop-vp8l-enc im 5 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 5) "0.000")))
+      ((equal wl "vp8l-dec-1024")
+       (let* ((raw (mmap-file (cat dir "/img_1024.webp")))
+              (_w (loop-vp8l-dec raw 1 0))
+              (t0 (sys-time-ns)) (s (loop-vp8l-dec raw 5 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 5) "0.000")))
+      ((equal wl "bmp-dec-1024")
+       (let* ((b24 (mmap-file (cat dir "/img_1024.bmp24")))
+              (b32 (mmap-file (cat dir "/img_1024.bmp32")))
+              (_w (loop-bmp-dec b24 b32 1 0))
+              (t0 (sys-time-ns)) (s (loop-bmp-dec b24 b32 10 0)) (t1 (sys-time-ns)))
+         (if (fx>= s 0) (format-ms (fx- t1 t0) 10) "0.000")))
+      (t (error (cat "unknown workload: " wl))))))
+
+;; Entrypoint called with (dir workload mode), or (dir "gen" "gen"), or (dir "check-vp8l" path) for validation.
+(def main ((dir str) (wl str) (mode str)) -> str (!io !fs)
+  (cond
+    ((equal wl "gen") (gen-fixtures dir))
+    ((equal wl "check-vp8l")
+     (let ((im (ok (webp/webp-lossless-decode (mmap-file mode)))))
+       (write-file (cat mode ".rgba") (c/u8-string (img/image-bytes im)))
+       "OK"))
+    ((equal wl "check-gif")
+     (let ((im (ok (gif/gif-decode (mmap-file mode)))))
+       (if (and (fx= (img/image-width im) 512) (fx= (img/image-height im) 512)) "OK" (error "bad gif dims"))))
+    ((equal mode "verify") (run-verify dir wl))
+    ((equal mode "time") (run-time dir wl))
+    (t (error (cat "unknown mode: " mode)))))

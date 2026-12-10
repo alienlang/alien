@@ -1,0 +1,752 @@
+;;; audio_rt.wasm_enc -- WebAssembly binary encoder with SIMD128 and Threads atomics for audio_rt
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 6.5, and 7.3). Pure.
+;;; Encodes canonical minimal LEB128 integers (u32, s32, s64), IEEE-754 little-endian f32/f64/v128 constants,
+;;; core scalar/SIMD128/atomic instructions (zero trapping float-to-int truncations, zero `unreachable`, zero
+;;; `memory.grow`, zero `call`/`call_indirect`), and complete freestanding modules with fixed min=max memory
+;;; (shared or unshared), zero imports, zero tables, exports, code, and active data segments.
+(module audio_rt.wasm_enc
+  (export
+    WT-VOID WT-I32 WT-I64 WT-F32 WT-F64 WT-V128
+    SEC-TYPE SEC-FUNC SEC-MEM SEC-EXPORT SEC-CODE SEC-DATA
+    EXP-FUNC EXP-MEM
+    sb-u32! sb-s32! sb-s64! sb-u32-le! sb-u64-le! sb-f32-bits! sb-f64-bits! sb-v128-u32x4! sb-v128-u64x2!
+    sb-op! sb-op-u32! sb-op-s32! sb-op-s64! sb-memarg! sb-simd! sb-simd-memarg! sb-simd-lane! sb-atomic!
+    sb-nop! sb-block! sb-loop! sb-if! sb-else! sb-end! sb-br! sb-br-if! sb-ret! sb-drop! sb-select! sb-select-t!
+    sb-lget! sb-lset! sb-ltee!
+    sb-i32-c! sb-i64-c! sb-f32-c! sb-f64-c!
+    sb-i32-ld! sb-i64-ld! sb-f32-ld! sb-f64-ld! sb-i32-ld8u! sb-i32-ld16s! sb-i32-ld16u!
+    sb-i32-st! sb-i64-st! sb-f32-st! sb-f64-st! sb-i32-st8! sb-i32-st16!
+    sb-i32-at-ld! sb-i32-at-st!
+    sb-v128-ld! sb-v128-st! sb-v128-c-u32x4! sb-v128-c-u64x2!
+    sb-trunc-sat-f32-s! sb-trunc-sat-f64-s!
+    OP-I32-EQZ OP-I32-EQ OP-I32-NE OP-I32-LT-S OP-I32-LT-U OP-I32-GT-S OP-I32-GT-U OP-I32-LE-S OP-I32-LE-U
+    OP-I32-GE-S OP-I32-GE-U
+    OP-I64-EQZ OP-I64-EQ OP-I64-NE OP-I64-LT-S OP-I64-LT-U OP-I64-GT-S OP-I64-GT-U OP-I64-LE-S OP-I64-LE-U
+    OP-I64-GE-S OP-I64-GE-U
+    OP-F32-EQ OP-F32-NE OP-F32-LT OP-F32-GT OP-F32-LE OP-F32-GE
+    OP-F64-EQ OP-F64-NE OP-F64-LT OP-F64-GT OP-F64-LE OP-F64-GE
+    OP-I32-CLZ OP-I32-ADD OP-I32-SUB OP-I32-MUL OP-I32-DIV-S OP-I32-DIV-U OP-I32-REM-S OP-I32-REM-U
+    OP-I32-AND OP-I32-OR OP-I32-XOR OP-I32-SHL OP-I32-SHR-S OP-I32-SHR-U
+    OP-I64-CLZ OP-I64-ADD OP-I64-SUB OP-I64-MUL OP-I64-AND OP-I64-OR OP-I64-XOR OP-I64-SHL OP-I64-SHR-S OP-I64-SHR-U
+    OP-F32-ABS OP-F32-NEG OP-F32-SQRT OP-F32-ADD OP-F32-SUB OP-F32-MUL OP-F32-DIV
+    OP-F64-ABS OP-F64-NEG OP-F64-SQRT OP-F64-ADD OP-F64-SUB OP-F64-MUL OP-F64-DIV
+    OP-I32-WRAP-I64 OP-I64-EXTEND-I32-S OP-I64-EXTEND-I32-U OP-I32-EXTEND16-S
+    OP-F32-CVT-I32-S OP-F32-CVT-I32-U OP-F32-CVT-I64-S OP-F32-CVT-I64-U OP-F32-DEMOTE-F64
+    OP-F64-CVT-I32-S OP-F64-CVT-I32-U OP-F64-CVT-I64-S OP-F64-CVT-I64-U OP-F64-PROMOTE-F32
+    OP-I32-REINT-F32 OP-I64-REINT-F64 OP-F32-REINT-I32 OP-F64-REINT-I64
+    SIMD-I16X8-SPLAT SIMD-I32X4-SPLAT SIMD-I64X2-SPLAT SIMD-F32X4-SPLAT SIMD-F64X2-SPLAT
+    SIMD-I16X8-EXT-S SIMD-I16X8-REP SIMD-I32X4-EXT SIMD-I32X4-REP SIMD-I64X2-EXT SIMD-I64X2-REP
+    SIMD-F32X4-EXT SIMD-F32X4-REP SIMD-F64X2-EXT SIMD-F64X2-REP
+    SIMD-I16X8-EQ SIMD-I16X8-LT-S SIMD-I16X8-LT-U SIMD-I16X8-LE-S SIMD-I16X8-LE-U
+    SIMD-I32X4-EQ SIMD-I32X4-LT-S SIMD-I32X4-LT-U SIMD-I32X4-LE-S SIMD-I32X4-LE-U
+    SIMD-F32X4-EQ SIMD-F32X4-NE SIMD-F32X4-LT SIMD-F32X4-GT SIMD-F32X4-LE SIMD-F32X4-GE
+    SIMD-F64X2-EQ SIMD-F64X2-NE SIMD-F64X2-LT SIMD-F64X2-GT SIMD-F64X2-LE SIMD-F64X2-GE
+    SIMD-V128-NOT SIMD-V128-AND SIMD-V128-OR SIMD-V128-XOR SIMD-V128-BITSELECT
+    SIMD-I16X8-ADD SIMD-I16X8-ADD-SAT-S SIMD-I16X8-SUB SIMD-I16X8-SUB-SAT-S SIMD-I16X8-MUL
+    SIMD-I32X4-ADD SIMD-I32X4-SUB SIMD-I32X4-MUL
+    SIMD-F32X4-ABS SIMD-F32X4-NEG SIMD-F32X4-SQRT SIMD-F32X4-ADD SIMD-F32X4-SUB SIMD-F32X4-MUL SIMD-F32X4-DIV
+    SIMD-F32X4-PMIN SIMD-F32X4-PMAX
+    SIMD-F64X2-ABS SIMD-F64X2-NEG SIMD-F64X2-SQRT SIMD-F64X2-ADD SIMD-F64X2-SUB SIMD-F64X2-MUL SIMD-F64X2-DIV
+    SIMD-F64X2-PMIN SIMD-F64X2-PMAX
+    u32-leb s32-leb s64-leb u32-le-bytes u64-le-bytes wasm-name wasm-sec
+    WasmType make-wasmtype wasmtype-params wasmtype-results
+    WasmFunc make-wasmfunc wasmfunc-type-idx wasmfunc-locals wasmfunc-body
+    WasmExport make-wasmexport wasmexport-name wasmexport-kind wasmexport-idx
+    WasmData make-wasmdata wasmdata-offset wasmdata-bytes
+    encode-module)
+
+  ;; Value type bytes (WebAssembly Core 2.0 + SIMD128).
+  ;; Empty block result type (0x40).
+  (def WT-VOID () -> i64 64)
+  ;; 32-bit integer value type (0x7F).
+  (def WT-I32 () -> i64 127)
+  ;; 64-bit integer value type (0x7E).
+  (def WT-I64 () -> i64 126)
+  ;; 32-bit IEEE float value type (0x7D).
+  (def WT-F32 () -> i64 125)
+  ;; 64-bit IEEE float value type (0x7C).
+  (def WT-F64 () -> i64 124)
+  ;; 128-bit SIMD vector value type (0x7B).
+  (def WT-V128 () -> i64 123)
+
+  ;; Standard WebAssembly section IDs used by audio_rt modules.
+  ;; Type section ID (1).
+  (def SEC-TYPE () -> i64 1)
+  ;; Function section ID (3).
+  (def SEC-FUNC () -> i64 3)
+  ;; Memory section ID (5).
+  (def SEC-MEM () -> i64 5)
+  ;; Export section ID (7).
+  (def SEC-EXPORT () -> i64 7)
+  ;; Code section ID (10).
+  (def SEC-CODE () -> i64 10)
+  ;; Data section ID (11).
+  (def SEC-DATA () -> i64 11)
+
+  ;; Export descriptor kind: function (0).
+  (def EXP-FUNC () -> i64 0)
+  ;; Export descriptor kind: memory (2).
+  (def EXP-MEM () -> i64 2)
+
+  ;; Scalar comparison opcodes (i32, i64, f32, f64).
+  (def OP-I32-EQZ () -> i64 69)
+  ;; WebAssembly core opcode `i32_eq` (0x46).
+  (def OP-I32-EQ () -> i64 70)
+  ;; WebAssembly core opcode `i32_ne` (0x47).
+  (def OP-I32-NE () -> i64 71)
+  ;; WebAssembly core opcode `i32_lt_s` (0x48).
+  (def OP-I32-LT-S () -> i64 72)
+  ;; WebAssembly core opcode `i32_lt_u` (0x49).
+  (def OP-I32-LT-U () -> i64 73)
+  ;; WebAssembly core opcode `i32_gt_s` (0x4A).
+  (def OP-I32-GT-S () -> i64 74)
+  ;; WebAssembly core opcode `i32_gt_u` (0x4B).
+  (def OP-I32-GT-U () -> i64 75)
+  ;; WebAssembly core opcode `i32_le_s` (0x4C).
+  (def OP-I32-LE-S () -> i64 76)
+  ;; WebAssembly core opcode `i32_le_u` (0x4D).
+  (def OP-I32-LE-U () -> i64 77)
+  ;; WebAssembly core opcode `i32_ge_s` (0x4E).
+  (def OP-I32-GE-S () -> i64 78)
+  ;; WebAssembly core opcode `i32_ge_u` (0x4F).
+  (def OP-I32-GE-U () -> i64 79)
+
+  ;; WebAssembly core opcode `i64_eqz` (0x50).
+  (def OP-I64-EQZ () -> i64 80)
+  ;; WebAssembly core opcode `i64_eq` (0x51).
+  (def OP-I64-EQ () -> i64 81)
+  ;; WebAssembly core opcode `i64_ne` (0x52).
+  (def OP-I64-NE () -> i64 82)
+  ;; WebAssembly core opcode `i64_lt_s` (0x53).
+  (def OP-I64-LT-S () -> i64 83)
+  ;; WebAssembly core opcode `i64_lt_u` (0x54).
+  (def OP-I64-LT-U () -> i64 84)
+  ;; WebAssembly core opcode `i64_gt_s` (0x55).
+  (def OP-I64-GT-S () -> i64 85)
+  ;; WebAssembly core opcode `i64_gt_u` (0x56).
+  (def OP-I64-GT-U () -> i64 86)
+  ;; WebAssembly core opcode `i64_le_s` (0x57).
+  (def OP-I64-LE-S () -> i64 87)
+  ;; WebAssembly core opcode `i64_le_u` (0x58).
+  (def OP-I64-LE-U () -> i64 88)
+  ;; WebAssembly core opcode `i64_ge_s` (0x59).
+  (def OP-I64-GE-S () -> i64 89)
+  ;; WebAssembly core opcode `i64_ge_u` (0x5A).
+  (def OP-I64-GE-U () -> i64 90)
+
+  ;; WebAssembly core opcode `f32_eq` (0x5B).
+  (def OP-F32-EQ () -> i64 91)
+  ;; WebAssembly core opcode `f32_ne` (0x5C).
+  (def OP-F32-NE () -> i64 92)
+  ;; WebAssembly core opcode `f32_lt` (0x5D).
+  (def OP-F32-LT () -> i64 93)
+  ;; WebAssembly core opcode `f32_gt` (0x5E).
+  (def OP-F32-GT () -> i64 94)
+  ;; WebAssembly core opcode `f32_le` (0x5F).
+  (def OP-F32-LE () -> i64 95)
+  ;; WebAssembly core opcode `f32_ge` (0x60).
+  (def OP-F32-GE () -> i64 96)
+
+  ;; WebAssembly core opcode `f64_eq` (0x61).
+  (def OP-F64-EQ () -> i64 97)
+  ;; WebAssembly core opcode `f64_ne` (0x62).
+  (def OP-F64-NE () -> i64 98)
+  ;; WebAssembly core opcode `f64_lt` (0x63).
+  (def OP-F64-LT () -> i64 99)
+  ;; WebAssembly core opcode `f64_gt` (0x64).
+  (def OP-F64-GT () -> i64 100)
+  ;; WebAssembly core opcode `f64_le` (0x65).
+  (def OP-F64-LE () -> i64 101)
+  ;; WebAssembly core opcode `f64_ge` (0x66).
+  (def OP-F64-GE () -> i64 102)
+
+  ;; Scalar numeric opcodes (i32, i64, f32, f64).
+  (def OP-I32-CLZ () -> i64 103)
+  ;; WebAssembly core opcode `i32_add` (0x6A).
+  (def OP-I32-ADD () -> i64 106)
+  ;; WebAssembly core opcode `i32_sub` (0x6B).
+  (def OP-I32-SUB () -> i64 107)
+  ;; WebAssembly core opcode `i32_mul` (0x6C).
+  (def OP-I32-MUL () -> i64 108)
+  ;; WebAssembly core opcode `i32_div_s` (0x6D).
+  (def OP-I32-DIV-S () -> i64 109)
+  ;; WebAssembly core opcode `i32_div_u` (0x6E).
+  (def OP-I32-DIV-U () -> i64 110)
+  ;; WebAssembly core opcode `i32_rem_s` (0x6F).
+  (def OP-I32-REM-S () -> i64 111)
+  ;; WebAssembly core opcode `i32_rem_u` (0x70).
+  (def OP-I32-REM-U () -> i64 112)
+  ;; WebAssembly core opcode `i32_and` (0x71).
+  (def OP-I32-AND () -> i64 113)
+  ;; WebAssembly core opcode `i32_or` (0x72).
+  (def OP-I32-OR () -> i64 114)
+  ;; WebAssembly core opcode `i32_xor` (0x73).
+  (def OP-I32-XOR () -> i64 115)
+  ;; WebAssembly core opcode `i32_shl` (0x74).
+  (def OP-I32-SHL () -> i64 116)
+  ;; WebAssembly core opcode `i32_shr_s` (0x75).
+  (def OP-I32-SHR-S () -> i64 117)
+  ;; WebAssembly core opcode `i32_shr_u` (0x76).
+  (def OP-I32-SHR-U () -> i64 118)
+
+  ;; WebAssembly core opcode `i64_clz` (0x79).
+  (def OP-I64-CLZ () -> i64 121)
+  ;; WebAssembly core opcode `i64_add` (0x7C).
+  (def OP-I64-ADD () -> i64 124)
+  ;; WebAssembly core opcode `i64_sub` (0x7D).
+  (def OP-I64-SUB () -> i64 125)
+  ;; WebAssembly core opcode `i64_mul` (0x7E).
+  (def OP-I64-MUL () -> i64 126)
+  ;; WebAssembly core opcode `i64_and` (0x83).
+  (def OP-I64-AND () -> i64 131)
+  ;; WebAssembly core opcode `i64_or` (0x84).
+  (def OP-I64-OR () -> i64 132)
+  ;; WebAssembly core opcode `i64_xor` (0x85).
+  (def OP-I64-XOR () -> i64 133)
+  ;; WebAssembly core opcode `i64_shl` (0x86).
+  (def OP-I64-SHL () -> i64 134)
+  ;; WebAssembly core opcode `i64_shr_s` (0x87).
+  (def OP-I64-SHR-S () -> i64 135)
+  ;; WebAssembly core opcode `i64_shr_u` (0x88).
+  (def OP-I64-SHR-U () -> i64 136)
+
+  ;; WebAssembly core opcode `f32_abs` (0x8B).
+  (def OP-F32-ABS () -> i64 139)
+  ;; WebAssembly core opcode `f32_neg` (0x8C).
+  (def OP-F32-NEG () -> i64 140)
+  ;; WebAssembly core opcode `f32_sqrt` (0x91).
+  (def OP-F32-SQRT () -> i64 145)
+  ;; WebAssembly core opcode `f32_add` (0x92).
+  (def OP-F32-ADD () -> i64 146)
+  ;; WebAssembly core opcode `f32_sub` (0x93).
+  (def OP-F32-SUB () -> i64 147)
+  ;; WebAssembly core opcode `f32_mul` (0x94).
+  (def OP-F32-MUL () -> i64 148)
+  ;; WebAssembly core opcode `f32_div` (0x95).
+  (def OP-F32-DIV () -> i64 149)
+
+  ;; WebAssembly core opcode `f64_abs` (0x99).
+  (def OP-F64-ABS () -> i64 153)
+  ;; WebAssembly core opcode `f64_neg` (0x9A).
+  (def OP-F64-NEG () -> i64 154)
+  ;; WebAssembly core opcode `f64_sqrt` (0x9F).
+  (def OP-F64-SQRT () -> i64 159)
+  ;; WebAssembly core opcode `f64_add` (0xA0).
+  (def OP-F64-ADD () -> i64 160)
+  ;; WebAssembly core opcode `f64_sub` (0xA1).
+  (def OP-F64-SUB () -> i64 161)
+  ;; WebAssembly core opcode `f64_mul` (0xA2).
+  (def OP-F64-MUL () -> i64 162)
+  ;; WebAssembly core opcode `f64_div` (0xA3).
+  (def OP-F64-DIV () -> i64 163)
+
+  ;; Non-trapping conversion and reinterpret opcodes.
+  (def OP-I32-WRAP-I64 () -> i64 167)
+  ;; WebAssembly core opcode `i64_extend_i32_s` (0xAC).
+  (def OP-I64-EXTEND-I32-S () -> i64 172)
+  ;; WebAssembly core opcode `i64_extend_i32_u` (0xAD).
+  (def OP-I64-EXTEND-I32-U () -> i64 173)
+  ;; WebAssembly core opcode `f32_cvt_i32_s` (0xB2).
+  (def OP-F32-CVT-I32-S () -> i64 178)
+  ;; WebAssembly core opcode `f32_cvt_i32_u` (0xB3).
+  (def OP-F32-CVT-I32-U () -> i64 179)
+  ;; WebAssembly core opcode `f32_cvt_i64_s` (0xB4).
+  (def OP-F32-CVT-I64-S () -> i64 180)
+  ;; WebAssembly core opcode `f32_cvt_i64_u` (0xB5).
+  (def OP-F32-CVT-I64-U () -> i64 181)
+  ;; WebAssembly core opcode `f32_demote_f64` (0xB6).
+  (def OP-F32-DEMOTE-F64 () -> i64 182)
+  ;; WebAssembly core opcode `f64_cvt_i32_s` (0xB7).
+  (def OP-F64-CVT-I32-S () -> i64 183)
+  ;; WebAssembly core opcode `f64_cvt_i32_u` (0xB8).
+  (def OP-F64-CVT-I32-U () -> i64 184)
+  ;; WebAssembly core opcode `f64_cvt_i64_s` (0xB9).
+  (def OP-F64-CVT-I64-S () -> i64 185)
+  ;; WebAssembly core opcode `f64_cvt_i64_u` (0xBA).
+  (def OP-F64-CVT-I64-U () -> i64 186)
+  ;; WebAssembly core opcode `f64_promote_f32` (0xBB).
+  (def OP-F64-PROMOTE-F32 () -> i64 187)
+  ;; WebAssembly core opcode `i32_reint_f32` (0xBC).
+  (def OP-I32-REINT-F32 () -> i64 188)
+  ;; WebAssembly core opcode `i64_reint_f64` (0xBD).
+  (def OP-I64-REINT-F64 () -> i64 189)
+  ;; WebAssembly core opcode `f32_reint_i32` (0xBE).
+  (def OP-F32-REINT-I32 () -> i64 190)
+  ;; WebAssembly core opcode `f64_reint_i64` (0xBF).
+  (def OP-F64-REINT-I64 () -> i64 191)
+  ;; WebAssembly core opcode `i32_extend16_s` (0xC1).
+  (def OP-I32-EXTEND16-S () -> i64 193)
+
+  ;; SIMD128 sub-opcodes (following prefix byte 0xFD, encoded as unsigned LEB128 u32).
+  (def SIMD-I16X8-SPLAT () -> i64 16)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_splat` (0xFD 0x11).
+  (def SIMD-I32X4-SPLAT () -> i64 17)
+  ;; WebAssembly SIMD128 sub-opcode `i64x2_splat` (0xFD 0x12).
+  (def SIMD-I64X2-SPLAT () -> i64 18)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_splat` (0xFD 0x13).
+  (def SIMD-F32X4-SPLAT () -> i64 19)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_splat` (0xFD 0x14).
+  (def SIMD-F64X2-SPLAT () -> i64 20)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_ext_s` (0xFD 0x18).
+  (def SIMD-I16X8-EXT-S () -> i64 24)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_rep` (0xFD 0x1A).
+  (def SIMD-I16X8-REP () -> i64 26)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_ext` (0xFD 0x1B).
+  (def SIMD-I32X4-EXT () -> i64 27)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_rep` (0xFD 0x1C).
+  (def SIMD-I32X4-REP () -> i64 28)
+  ;; WebAssembly SIMD128 sub-opcode `i64x2_ext` (0xFD 0x1D).
+  (def SIMD-I64X2-EXT () -> i64 29)
+  ;; WebAssembly SIMD128 sub-opcode `i64x2_rep` (0xFD 0x1E).
+  (def SIMD-I64X2-REP () -> i64 30)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_ext` (0xFD 0x1F).
+  (def SIMD-F32X4-EXT () -> i64 31)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_rep` (0xFD 0x20).
+  (def SIMD-F32X4-REP () -> i64 32)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_ext` (0xFD 0x21).
+  (def SIMD-F64X2-EXT () -> i64 33)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_rep` (0xFD 0x22).
+  (def SIMD-F64X2-REP () -> i64 34)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_eq` (0xFD 0x2D).
+  (def SIMD-I16X8-EQ () -> i64 45)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_lt_s` (0xFD 0x2F).
+  (def SIMD-I16X8-LT-S () -> i64 47)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_lt_u` (0xFD 0x30).
+  (def SIMD-I16X8-LT-U () -> i64 48)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_le_s` (0xFD 0x33).
+  (def SIMD-I16X8-LE-S () -> i64 51)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_le_u` (0xFD 0x34).
+  (def SIMD-I16X8-LE-U () -> i64 52)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_eq` (0xFD 0x37).
+  (def SIMD-I32X4-EQ () -> i64 55)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_lt_s` (0xFD 0x39).
+  (def SIMD-I32X4-LT-S () -> i64 57)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_lt_u` (0xFD 0x3A).
+  (def SIMD-I32X4-LT-U () -> i64 58)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_le_s` (0xFD 0x3D).
+  (def SIMD-I32X4-LE-S () -> i64 61)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_le_u` (0xFD 0x3E).
+  (def SIMD-I32X4-LE-U () -> i64 62)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_eq` (0xFD 0x41).
+  (def SIMD-F32X4-EQ () -> i64 65)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_ne` (0xFD 0x42).
+  (def SIMD-F32X4-NE () -> i64 66)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_lt` (0xFD 0x43).
+  (def SIMD-F32X4-LT () -> i64 67)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_gt` (0xFD 0x44).
+  (def SIMD-F32X4-GT () -> i64 68)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_le` (0xFD 0x45).
+  (def SIMD-F32X4-LE () -> i64 69)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_ge` (0xFD 0x46).
+  (def SIMD-F32X4-GE () -> i64 70)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_eq` (0xFD 0x47).
+  (def SIMD-F64X2-EQ () -> i64 71)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_ne` (0xFD 0x48).
+  (def SIMD-F64X2-NE () -> i64 72)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_lt` (0xFD 0x49).
+  (def SIMD-F64X2-LT () -> i64 73)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_gt` (0xFD 0x4A).
+  (def SIMD-F64X2-GT () -> i64 74)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_le` (0xFD 0x4B).
+  (def SIMD-F64X2-LE () -> i64 75)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_ge` (0xFD 0x4C).
+  (def SIMD-F64X2-GE () -> i64 76)
+  ;; WebAssembly SIMD128 sub-opcode `v128_not` (0xFD 0x4D).
+  (def SIMD-V128-NOT () -> i64 77)
+  ;; WebAssembly SIMD128 sub-opcode `v128_and` (0xFD 0x4E).
+  (def SIMD-V128-AND () -> i64 78)
+  ;; WebAssembly SIMD128 sub-opcode `v128_or` (0xFD 0x50).
+  (def SIMD-V128-OR () -> i64 80)
+  ;; WebAssembly SIMD128 sub-opcode `v128_xor` (0xFD 0x51).
+  (def SIMD-V128-XOR () -> i64 81)
+  ;; WebAssembly SIMD128 sub-opcode `v128_bitselect` (0xFD 0x52).
+  (def SIMD-V128-BITSELECT () -> i64 82)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_add` (0xFD 0x8E).
+  (def SIMD-I16X8-ADD () -> i64 142)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_add_sat_s` (0xFD 0x8F).
+  (def SIMD-I16X8-ADD-SAT-S () -> i64 143)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_sub` (0xFD 0x91).
+  (def SIMD-I16X8-SUB () -> i64 145)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_sub_sat_s` (0xFD 0x92).
+  (def SIMD-I16X8-SUB-SAT-S () -> i64 146)
+  ;; WebAssembly SIMD128 sub-opcode `i16x8_mul` (0xFD 0x95).
+  (def SIMD-I16X8-MUL () -> i64 149)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_add` (0xFD 0xAE).
+  (def SIMD-I32X4-ADD () -> i64 174)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_sub` (0xFD 0xB1).
+  (def SIMD-I32X4-SUB () -> i64 177)
+  ;; WebAssembly SIMD128 sub-opcode `i32x4_mul` (0xFD 0xB5).
+  (def SIMD-I32X4-MUL () -> i64 181)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_abs` (0xFD 0xE0).
+  (def SIMD-F32X4-ABS () -> i64 224)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_neg` (0xFD 0xE1).
+  (def SIMD-F32X4-NEG () -> i64 225)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_sqrt` (0xFD 0xE3).
+  (def SIMD-F32X4-SQRT () -> i64 227)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_add` (0xFD 0xE4).
+  (def SIMD-F32X4-ADD () -> i64 228)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_sub` (0xFD 0xE5).
+  (def SIMD-F32X4-SUB () -> i64 229)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_mul` (0xFD 0xE6).
+  (def SIMD-F32X4-MUL () -> i64 230)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_div` (0xFD 0xE7).
+  (def SIMD-F32X4-DIV () -> i64 231)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_pmin` (0xFD 0xEA).
+  (def SIMD-F32X4-PMIN () -> i64 234)
+  ;; WebAssembly SIMD128 sub-opcode `f32x4_pmax` (0xFD 0xEB).
+  (def SIMD-F32X4-PMAX () -> i64 235)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_abs` (0xFD 0xEC).
+  (def SIMD-F64X2-ABS () -> i64 236)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_neg` (0xFD 0xED).
+  (def SIMD-F64X2-NEG () -> i64 237)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_sqrt` (0xFD 0xEF).
+  (def SIMD-F64X2-SQRT () -> i64 239)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_add` (0xFD 0xF0).
+  (def SIMD-F64X2-ADD () -> i64 240)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_sub` (0xFD 0xF1).
+  (def SIMD-F64X2-SUB () -> i64 241)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_mul` (0xFD 0xF2).
+  (def SIMD-F64X2-MUL () -> i64 242)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_div` (0xFD 0xF3).
+  (def SIMD-F64X2-DIV () -> i64 243)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_pmin` (0xFD 0xF6).
+  (def SIMD-F64X2-PMIN () -> i64 246)
+  ;; WebAssembly SIMD128 sub-opcode `f64x2_pmax` (0xFD 0xF7).
+  (def SIMD-F64X2-PMAX () -> i64 247)
+
+  ;; Module descriptors.
+  ;; Function signature: parameter value types and result value types.
+  (struct WasmType (params (list i64)) (results (list i64)))
+
+  ;; Function definition: index into the Type section, non-parameter local types, and encoded instruction body
+  ;; (excluding the trailing `end` byte, which `encode-module` appends).
+  (struct WasmFunc (type-idx i64) (locals (list i64)) (body str))
+
+  ;; Export entry: UTF-8 name, descriptor kind (`EXP-FUNC` or `EXP-MEM`), and index.
+  (struct WasmExport (name str) (kind i64) (idx i64))
+
+  ;; Active data segment initialized at fixed linear-memory byte offset `offset`.
+  (struct WasmData (offset i64) (bytes str))
+
+  ;; Convert an exact `int` in [0, 255] safely to `i64`.
+  (def- to-byte ((x int)) -> i64 (let ((m (mod x 256))) (if (fixnump m) m 0)))
+
+  ;; Push canonical unsigned LEB128 for `u` in [0, 2^32 - 1] onto `sb`.
+  (def- sb-u32-loop! ((sb !strbuf) (u i64)) -> !strbuf
+    (let ((b (fxand u 127))
+          (r (fxshr u 7)))
+      (if (fx= r 0)
+        (strbuf-push-byte! sb b)
+        (sb-u32-loop! (strbuf-push-byte! sb (fxor b 128)) r))))
+
+  ;; Push canonical unsigned 32-bit LEB128 (masked to low 32 bits so negative or oversized inputs stay bounded).
+  (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (sb-u32-loop! sb (fxand v 4294967295)))
+
+  ;; Push canonical signed LEB128 for exact `int` `v` onto `sb` (works for all s32 and s64 values).
+  (def- sb-sleb! ((sb !strbuf) (v int)) -> !strbuf
+    (let* ((m (mod v 128))
+           (b (if (fixnump m) m 0))
+           (r (/ (- v m) 128))
+           (sign-set (not (fx= (fxand b 64) 0))))
+      (if (or (and (= r 0) (not sign-set)) (and (= r -1) sign-set))
+        (strbuf-push-byte! sb b)
+        (sb-sleb! (strbuf-push-byte! sb (fxor b 128)) r))))
+
+  ;; Normalize any exact integer into signed 32-bit range [-2^31, 2^31 - 1] and push signed LEB128.
+  (def sb-s32! ((sb !strbuf) (v int)) -> !strbuf
+    (let* ((u (mod v 4294967296))
+           (s (if (>= u 2147483648) (- u 4294967296) u)))
+      (sb-sleb! sb s)))
+
+  ;; Normalize any exact integer into signed 64-bit range [-2^63, 2^63 - 1] and push signed LEB128.
+  (def sb-s64! ((sb !strbuf) (v int)) -> !strbuf
+    (let* ((u (mod v 18446744073709551616))
+           (s (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+      (sb-sleb! sb s)))
+
+  ;; Push 4 little-endian bytes of unsigned 32-bit `u` onto `sb`.
+  (def sb-u32-le! ((sb !strbuf) (u i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand u 255))
+          (fxand (fxshr u 8) 255))
+        (fxand (fxshr u 16) 255))
+      (fxand (fxshr u 24) 255)))
+
+  ;; Push 8 little-endian bytes of exact unsigned 64-bit `u` onto `sb`.
+  (def sb-u64-le! ((sb !strbuf) (u int)) -> !strbuf
+    (sb-u64-le-loop! sb (mod u 18446744073709551616) 8))
+
+  ;; Push `k` little-endian bytes from exact non-negative `u` onto `sb`.
+  (def- sb-u64-le-loop! ((sb !strbuf) (u int) (k i64)) -> !strbuf
+    (if (fx<= k 0)
+      sb
+      (let ((b (to-byte u)))
+        (sb-u64-le-loop! (strbuf-push-byte! sb b) (/ (- u b) 256) (fx- k 1)))))
+
+  ;; Push 4 raw IEEE binary32 bytes from `bits` (0 .. 2^32 - 1).
+  (def sb-f32-bits! ((sb !strbuf) (bits i64)) -> !strbuf (sb-u32-le! sb bits))
+
+  ;; Push 8 raw IEEE binary64 bytes from `bits` (0 .. 2^64 - 1).
+  (def sb-f64-bits! ((sb !strbuf) (bits int)) -> !strbuf (sb-u64-le! sb bits))
+
+  ;; Push 16 raw bytes from four u32 lanes `(b0, b1, b2, b3)`.
+  (def sb-v128-u32x4! ((sb !strbuf) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> !strbuf
+    (sb-u32-le! (sb-u32-le! (sb-u32-le! (sb-u32-le! sb b0) b1) b2) b3))
+
+  ;; Push 16 raw bytes from two exact u64 lanes `(b0, b1)`.
+  (def sb-v128-u64x2! ((sb !strbuf) (b0 int) (b1 int)) -> !strbuf
+    (sb-u64-le! (sb-u64-le! sb b0) b1))
+
+  ;; Push a single-byte opcode.
+  (def sb-op! ((sb !strbuf) (op i64)) -> !strbuf (strbuf-push-byte! sb op))
+
+  ;; Push a single-byte opcode followed by a u32 LEB128 immediate.
+  (def sb-op-u32! ((sb !strbuf) (op i64) (u i64)) -> !strbuf (sb-u32! (strbuf-push-byte! sb op) u))
+
+  ;; Push a single-byte opcode followed by a signed s32 LEB128 immediate.
+  (def sb-op-s32! ((sb !strbuf) (op i64) (v int)) -> !strbuf (sb-s32! (strbuf-push-byte! sb op) v))
+
+  ;; Push a single-byte opcode followed by a signed s64 LEB128 immediate.
+  (def sb-op-s64! ((sb !strbuf) (op i64) (v int)) -> !strbuf (sb-s64! (strbuf-push-byte! sb op) v))
+
+  ;; Push a memory immediate pair `(align-log2, offset)`.
+  (def sb-memarg! ((sb !strbuf) (align-log2 i64) (offset i64)) -> !strbuf
+    (sb-u32! (sb-u32! sb align-log2) offset))
+
+  ;; Push a `0xFD` SIMD128 instruction with LEB128 u32 sub-opcode `sub`.
+  (def sb-simd! ((sb !strbuf) (sub i64)) -> !strbuf (sb-u32! (strbuf-push-byte! sb 253) sub))
+
+  ;; Push a `0xFD` SIMD128 load/store instruction with memarg `(align-log2, offset)`.
+  (def sb-simd-memarg! ((sb !strbuf) (sub i64) (align-log2 i64) (offset i64)) -> !strbuf
+    (sb-memarg! (sb-simd! sb sub) align-log2 offset))
+
+  ;; Push a `0xFD` SIMD128 lane instruction (`extract_lane` / `replace_lane`) with 1-byte lane index.
+  (def sb-simd-lane! ((sb !strbuf) (sub i64) (lane i64)) -> !strbuf
+    (strbuf-push-byte! (sb-simd! sb sub) lane))
+
+  ;; Push a `0xFE` threads atomic memory instruction with sub-opcode and memarg `(align-log2, offset)`.
+  (def sb-atomic! ((sb !strbuf) (sub i64) (align-log2 i64) (offset i64)) -> !strbuf
+    (sb-memarg! (sb-u32! (strbuf-push-byte! sb 254) sub) align-log2 offset))
+
+  ;; Control instruction emitters.
+  (def sb-nop! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 1))
+  ;; Emit WebAssembly `block` (0x02) with block result type `bt`.
+  (def sb-block! ((sb !strbuf) (bt i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb 2) bt))
+  ;; Emit WebAssembly `loop` (0x03) with block result type `bt`.
+  (def sb-loop! ((sb !strbuf) (bt i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb 3) bt))
+  ;; Emit WebAssembly `if` (0x04) with block result type `bt`.
+  (def sb-if! ((sb !strbuf) (bt i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb 4) bt))
+  ;; Emit WebAssembly `else` (0x05).
+  (def sb-else! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 5))
+  ;; Emit WebAssembly `end` (0x0B).
+  (def sb-end! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 11))
+  ;; Emit WebAssembly `br` (0x0C) with relative label `depth`.
+  (def sb-br! ((sb !strbuf) (depth i64)) -> !strbuf (sb-op-u32! sb 12 depth))
+  ;; Emit WebAssembly `br_if` (0x0D) with relative label `depth`.
+  (def sb-br-if! ((sb !strbuf) (depth i64)) -> !strbuf (sb-op-u32! sb 13 depth))
+  ;; Emit WebAssembly `return` (0x0F).
+  (def sb-ret! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 15))
+  ;; Emit WebAssembly `drop` (0x1A).
+  (def sb-drop! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 26))
+  ;; Emit untyped WebAssembly `select` (0x1B) for numeric scalars.
+  (def sb-select! ((sb !strbuf)) -> !strbuf (strbuf-push-byte! sb 27))
+  ;; Typed select (`0x1C 0x01 <vt>`), required by WebAssembly 2.0 when selecting `v128` values.
+  (def sb-select-t! ((sb !strbuf) (vt i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 28) 1) vt))
+
+  ;; Local access emitters.
+  (def sb-lget! ((sb !strbuf) (idx i64)) -> !strbuf (sb-op-u32! sb 32 idx))
+  ;; Emit WebAssembly `local.set` (0x21) for local `idx`.
+  (def sb-lset! ((sb !strbuf) (idx i64)) -> !strbuf (sb-op-u32! sb 33 idx))
+  ;; Emit WebAssembly `local.tee` (0x22) for local `idx`.
+  (def sb-ltee! ((sb !strbuf) (idx i64)) -> !strbuf (sb-op-u32! sb 34 idx))
+
+  ;; Constant instruction emitters.
+  (def sb-i32-c! ((sb !strbuf) (v int)) -> !strbuf (sb-op-s32! sb 65 v))
+  ;; Emit WebAssembly `i64.const` (0x42) with canonical signed 64-bit LEB128 immediate.
+  (def sb-i64-c! ((sb !strbuf) (v int)) -> !strbuf (sb-op-s64! sb 66 v))
+  ;; Emit WebAssembly `f32.const` (0x43) from exact 32-bit IEEE pattern `bits`.
+  (def sb-f32-c! ((sb !strbuf) (bits i64)) -> !strbuf (sb-f32-bits! (strbuf-push-byte! sb 67) bits))
+  ;; Emit WebAssembly `f64.const` (0x44) from exact 64-bit IEEE pattern `bits`.
+  (def sb-f64-c! ((sb !strbuf) (bits int)) -> !strbuf (sb-f64-bits! (strbuf-push-byte! sb 68) bits))
+
+  ;; Scalar memory load/store emitters.
+  (def sb-i32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 40) al off))
+  ;; Emit WebAssembly `i64.load` (0x29) with alignment log2 `al` and byte `off`.
+  (def sb-i64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 41) al off))
+  ;; Emit WebAssembly `f32.load` (0x2A) with alignment log2 `al` and byte `off`.
+  (def sb-f32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 42) al off))
+  ;; Emit WebAssembly `f64.load` (0x2B) with alignment log2 `al` and byte `off`.
+  (def sb-f64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 43) al off))
+  ;; Emit WebAssembly `i32.load8_u` (0x2D) with alignment log2 `al` and byte `off`.
+  (def sb-i32-ld8u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 45) al off))
+  ;; Emit WebAssembly `i32.load16_s` (0x2E) with alignment log2 `al` and byte `off`.
+  (def sb-i32-ld16s! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 46) al off))
+  ;; Emit WebAssembly `i32.load16_u` (0x2F) with alignment log2 `al` and byte `off`.
+  (def sb-i32-ld16u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 47) al off))
+  ;; Emit WebAssembly `i32.store` (0x36) with alignment log2 `al` and byte `off`.
+  (def sb-i32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 54) al off))
+  ;; Emit WebAssembly `i64.store` (0x37) with alignment log2 `al` and byte `off`.
+  (def sb-i64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 55) al off))
+  ;; Emit WebAssembly `f32.store` (0x38) with alignment log2 `al` and byte `off`.
+  (def sb-f32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 56) al off))
+  ;; Emit WebAssembly `f64.store` (0x39) with alignment log2 `al` and byte `off`.
+  (def sb-f64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 57) al off))
+  ;; Emit WebAssembly `i32.store8` (0x3A) with alignment log2 `al` and byte `off`.
+  (def sb-i32-st8! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 58) al off))
+  ;; Emit WebAssembly `i32.store16` (0x3B) with alignment log2 `al` and byte `off`.
+  (def sb-i32-st16! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 59) al off))
+
+  ;; Threads atomic i32 load/store (natural alignment `align=2`, seq-cst in WebAssembly Threads).
+  (def sb-i32-at-ld! ((sb !strbuf) (off i64)) -> !strbuf (sb-atomic! sb 16 2 off))
+  ;; Emit WebAssembly Threads `i32.atomic.store` (0xFE 0x17, align=2) at byte `off`.
+  (def sb-i32-at-st! ((sb !strbuf) (off i64)) -> !strbuf (sb-atomic! sb 23 2 off))
+
+  ;; SIMD128 load, store, and constant emitters.
+  (def sb-v128-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-simd-memarg! sb 0 al off))
+  ;; Emit WebAssembly SIMD128 `v128.store` (0xFD 0x0B) with alignment log2 `al` and byte `off`.
+  (def sb-v128-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-simd-memarg! sb 11 al off))
+  ;; Emit WebAssembly SIMD128 `v128.const` (0xFD 0x0C) from four u32 lane bit patterns.
+  (def sb-v128-c-u32x4! ((sb !strbuf) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> !strbuf
+    (sb-v128-u32x4! (sb-simd! sb 12) b0 b1 b2 b3))
+  ;; Emit WebAssembly SIMD128 `v128.const` (0xFD 0x0C) from two u64 lane bit patterns.
+  (def sb-v128-c-u64x2! ((sb !strbuf) (b0 int) (b1 int)) -> !strbuf
+    (sb-v128-u64x2! (sb-simd! sb 12) b0 b1))
+
+  ;; Non-trapping saturating float-to-i32 truncation (`0xFC 0x00` and `0xFC 0x02`).
+  (def sb-trunc-sat-f32-s! ((sb !strbuf)) -> !strbuf (sb-u32! (strbuf-push-byte! sb 252) 0))
+  ;; Emit non-trapping `i32.trunc_sat_f64_s` (0xFC 0x02).
+  (def sb-trunc-sat-f64-s! ((sb !strbuf)) -> !strbuf (sb-u32! (strbuf-push-byte! sb 252) 2))
+
+  ;; Standalone string encoders for tests and section assembly.
+  (def u32-leb ((v i64)) -> str (strbuf-to-str (sb-u32! (strbuf-new 8) v)))
+  ;; Encode signed 32-bit `v` as canonical LEB128 bytes.
+  (def s32-leb ((v int)) -> str (strbuf-to-str (sb-s32! (strbuf-new 8) v)))
+  ;; Encode signed 64-bit `v` as canonical LEB128 bytes.
+  (def s64-leb ((v int)) -> str (strbuf-to-str (sb-s64! (strbuf-new 12) v)))
+  ;; Encode unsigned 32-bit `u` as 4 little-endian bytes.
+  (def u32-le-bytes ((u i64)) -> str (strbuf-to-str (sb-u32-le! (strbuf-new 4) u)))
+  ;; Encode unsigned 64-bit `u` as 8 little-endian bytes.
+  (def u64-le-bytes ((u int)) -> str (strbuf-to-str (sb-u64-le! (strbuf-new 8) u)))
+  ;; Encode UTF-8 string `s` with LEB128 u32 byte-length prefix.
+  (def wasm-name ((s str)) -> str (cat (u32-leb (len s)) s))
+  ;; Wrap raw section payload `body` with section byte `id` and LEB128 length.
+  (def wasm-sec ((id i64) (body str)) -> str (cat (bytes-byte id) (u32-leb (len body)) body))
+
+  ;; Push a list of single-byte value types onto `sb` with count prefix.
+  (def- sb-valtypes! ((sb !strbuf) (ts (list i64))) -> !strbuf
+    (sb-byte-list! (sb-u32! sb (len ts)) ts))
+
+  ;; Push raw bytes from `bs` onto `sb`.
+  (def- sb-byte-list! ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) sb (sb-byte-list! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Encode Type section (1).
+  (def- enc-type-sec ((ts (list WasmType))) -> str
+    (let (((sb !strbuf) (enc-types! (sb-u32! (strbuf-new 64) (len ts)) ts)))
+      (wasm-sec (SEC-TYPE) (strbuf-to-str sb))))
+
+  ;; Push all function type entries `0x60 <params> <results>`.
+  (def- enc-types! ((sb !strbuf) (ts (list WasmType))) -> !strbuf
+    (if (null ts) sb
+      (let* ((t (car ts))
+             ((sb1 !strbuf) (strbuf-push-byte! sb 96))
+             ((sb2 !strbuf) (sb-valtypes! sb1 (wasmtype-params t)))
+             ((sb3 !strbuf) (sb-valtypes! sb2 (wasmtype-results t))))
+        (enc-types! sb3 (cdr ts)))))
+
+  ;; Encode Function section (3): maps each function to its Type index.
+  (def- enc-func-sec ((fs (list WasmFunc))) -> str
+    (let (((sb !strbuf) (enc-func-idxs! (sb-u32! (strbuf-new 32) (len fs)) fs)))
+      (wasm-sec (SEC-FUNC) (strbuf-to-str sb))))
+
+  ;; Push function type indices.
+  (def- enc-func-idxs! ((sb !strbuf) (fs (list WasmFunc))) -> !strbuf
+    (if (null fs) sb (enc-func-idxs! (sb-u32! sb (wasmfunc-type-idx (car fs))) (cdr fs))))
+
+  ;; Encode Memory section (5): single memory with fixed `min == max == pages` and `shared` flag (`0x03` vs `0x01`).
+  (def- enc-mem-sec ((pages i64) (shared bool)) -> str
+    (let* ((fl (if shared 3 1))
+           ((sb !strbuf) (sb-u32! (sb-u32! (strbuf-push-byte! (sb-u32! (strbuf-new 16) 1) fl) pages) pages)))
+      (wasm-sec (SEC-MEM) (strbuf-to-str sb))))
+
+  ;; Encode Export section (7).
+  (def- enc-export-sec ((es (list WasmExport))) -> str
+    (let (((sb !strbuf) (enc-exports! (sb-u32! (strbuf-new 128) (len es)) es)))
+      (wasm-sec (SEC-EXPORT) (strbuf-to-str sb))))
+
+  ;; Push export entries.
+  (def- enc-exports! ((sb !strbuf) (es (list WasmExport))) -> !strbuf
+    (if (null es) sb
+      (let* ((e (car es))
+             (nm (wasmexport-name e))
+             ((sb1 !strbuf) (strbuf-push-str! (sb-u32! sb (len nm)) nm))
+             ((sb2 !strbuf) (sb-u32! (strbuf-push-byte! sb1 (wasmexport-kind e)) (wasmexport-idx e))))
+        (enc-exports! sb2 (cdr es)))))
+
+  ;; Run-length encode a flat list of local value types into `(count . valtype)` groups for compact Code bodies.
+  (def- rle-locals ((ls (list i64)) (cur i64) (cnt i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null ls) (reverse (if (fx> cnt 0) (cons (cons cnt cur) acc) acc)))
+      ((fx= cnt 0) (rle-locals (cdr ls) (car ls) 1 acc))
+      ((fx= (car ls) cur) (rle-locals (cdr ls) cur (fx+ cnt 1) acc))
+      (t (rle-locals (cdr ls) (car ls) 1 (cons (cons cnt cur) acc)))))
+
+  ;; Push RLE local declarations `(count, vt)` onto `sb`.
+  (def- sb-local-groups! ((sb !strbuf) (gs (list (pair i64 i64)))) -> !strbuf
+    (if (null gs) sb
+      (sb-local-groups! (strbuf-push-byte! (sb-u32! sb (car (car gs))) (cdr (car gs))) (cdr gs))))
+
+  ;; Encode one function body (locals vector + instructions + `end`) preceded by its byte length.
+  (def- enc-one-func-body ((f WasmFunc)) -> str
+    (let* ((gs (rle-locals (wasmfunc-locals f) 0 0 nil))
+           ((sb !strbuf) (sb-local-groups! (sb-u32! (strbuf-new (fx+ 32 (len (wasmfunc-body f)))) (len gs)) gs))
+           ((sb2 !strbuf) (sb-end! (strbuf-push-str! sb (wasmfunc-body f))))
+           (raw (strbuf-to-str sb2)))
+      (cat (u32-leb (len raw)) raw)))
+
+  ;; Encode Code section (10).
+  (def- enc-code-sec ((fs (list WasmFunc))) -> str
+    (let (((sb !strbuf) (enc-code-loop! (sb-u32! (strbuf-new 256) (len fs)) fs)))
+      (wasm-sec (SEC-CODE) (strbuf-to-str sb))))
+
+  ;; Push encoded function bodies onto `sb`.
+  (def- enc-code-loop! ((sb !strbuf) (fs (list WasmFunc))) -> !strbuf
+    (if (null fs) sb (enc-code-loop! (strbuf-push-str! sb (enc-one-func-body (car fs))) (cdr fs))))
+
+  ;; Encode Data section (11): active memory-0 data segments at `i32.const offset`. Omitted when empty.
+  (def- enc-data-sec ((ds (list WasmData))) -> str
+    (if (null ds)
+      ""
+      (let (((sb !strbuf) (enc-data-loop! (sb-u32! (strbuf-new 128) (len ds)) ds)))
+        (wasm-sec (SEC-DATA) (strbuf-to-str sb)))))
+
+  ;; Push active memory-0 data segment entries (`0x00`, `i32.const off`, `end`, `len`, `bytes`).
+  (def- enc-data-loop! ((sb !strbuf) (ds (list WasmData))) -> !strbuf
+    (if (null ds) sb
+      (let* ((d (car ds))
+             (bs (wasmdata-bytes d))
+             ((sb1 !strbuf) (sb-end! (sb-i32-c! (strbuf-push-byte! sb 0) (wasmdata-offset d))))
+             ((sb2 !strbuf) (strbuf-push-str! (sb-u32! sb1 (len bs)) bs)))
+        (enc-data-loop! sb2 (cdr ds)))))
+
+  ;; WebAssembly magic header `00 61 73 6d 01 00 00 00`.
+  (def- wasm-magic () -> str
+    (strbuf-to-str
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+          (strbuf-new 8) 0) 97) 115) 109) 1) 0) 0) 0)))
+
+  ;; Assemble a complete canonical WebAssembly module binary (zero imports, zero tables, fixed min=max memory).
+  (def encode-module ((types (list WasmType)) (funcs (list WasmFunc)) (pages i64) (shared bool)
+                      (exports (list WasmExport)) (datas (list WasmData))) -> str
+    (cat (wasm-magic)
+         (enc-type-sec types)
+         (enc-func-sec funcs)
+         (enc-mem-sec pages shared)
+         (enc-export-sec exports)
+         (enc-code-sec funcs)
+         (enc-data-sec datas))))

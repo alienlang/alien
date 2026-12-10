@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-14: with the stale type gone the -> i64 return guard (not a forged static i64) reports the string.
+(def (f a) ((n i64) (x a)) (if (= n 0) x (f (- n 1) "oops")))
+(def main () -> i64 (f 1 42))

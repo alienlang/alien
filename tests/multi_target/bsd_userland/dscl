@@ -1,0 +1,41 @@
+#!/bin/sh
+# Directory Services fixture. Unknown queries and lookup errors fail closed.
+set -eu
+[ "${MH_DSCL_CASE:-}" != error ] || exit 2
+g=$(/usr/bin/id -g); gn=$(/usr/bin/id -gn); n=$(/usr/bin/id -un)
+case "$*" in
+  "/Search -read /Groups/$gn GroupMembership NestedGroups")
+    case ${MH_DSCL_CASE:-} in
+      implicit) printf 'No such key: GroupMembership\nNo such key: NestedGroups\n';;
+      empty) printf 'GroupMembership:\nNestedGroups:\n';;
+      member) printf 'GroupMembership: %s other\n' "$n";;
+      nested) printf 'GroupMembership: %s\nNestedGroups: other-uuid\n' "$n";;
+      stderr) printf 'No such key: NestedGroups\n' >&2; printf 'GroupMembership: %s\n' "$n";;
+      *) printf 'No such key: NestedGroups\nGroupMembership: %s\n' "$n";;
+    esac;;
+  ". -read /Groups/$gn")
+    printf 'PrimaryGroupID: %s\nRealName:\n A private group\n' "$g"
+    if [ "${MH_DSCL_CASE:-}" != implicit ]; then printf 'GroupMembership: %s\n' "$n"; fi
+    if [ "${MH_DSCL_CASE:-}" = nested-local ]; then printf 'NestedGroups: other-uuid\n'; fi;;
+  ". -search /Groups PrimaryGroupID $g"|"/Search -search /Groups PrimaryGroupID $g")
+    printf '%s\t\tPrimaryGroupID = (\n    %s\n)\n' "$gn" "$g";;
+  ". -search /Users PrimaryGroupID $g"|"/Search -search /Users PrimaryGroupID $g")
+    # Darwin 25 dscl -search emits a block, unlike dscl -list.
+    if [ "$1" = /Search ]; then
+      case ${MH_DSCL_CASE:-} in
+        wrong-user) printf 'other\t\tPrimaryGroupID = (\n    %s\n)\n' "$g"; exit 0;;
+        wrong-gid) printf '%s\t\tPrimaryGroupID = (\n    %s\n)\n' "$n" "$((g + 1))"; exit 0;;
+        extra-value) printf '%s\t\tPrimaryGroupID = (\n    %s,\n    %s\n)\n' "$n" "$g" "$g"; exit 0;;
+        malformed) printf '%s\t\tPrimaryGroupID = (\n    %s\n' "$n" "$g"; exit 0;;
+      esac
+    fi
+    printf '%s\t\tPrimaryGroupID = (\n    %s\n)\n' "$n" "$g"
+    if [ "$1" = /Search ]; then
+      case ${MH_DSCL_CASE:-} in
+        # Model a shared primary group such as staff.
+        primary) printf 'other\t\tPrimaryGroupID = (\n    %s\n)\n' "$g";;
+        extra-line) printf '\n';;
+      esac
+    fi;;
+  *) exit 2;;
+esac

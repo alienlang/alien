@@ -1,0 +1,289 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/test_os_apps.aln -- SDK app tests across all three drivers
+;;; Runs app-cat, app-pipe and app-monitor (written only against os) on the AlienOS Layer-1 demo
+;;; driver (through the shell), on the reference microkernel, and on the host adapter over a scoped
+;;; temp dir; checks demo-driver authority, isolation and snapshot validity (docs/ALIEN-OS-API.md).
+
+(import str :as s)
+(import sh :as sh)
+(import os :as os)
+(import os_sys :as y)
+(import os_ref :as r)
+(import os_ref_life :as l)
+(import os_host :as h)
+(import os_kernel :as k)
+(import os_shell :as shell)
+(import os_snapshot :as snap)
+(import os_app_driver :as d)
+(import os_apps :as apps)
+
+;; Fail loudly when an assertion does not hold.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "FAIL test_os_apps: " msg))))
+
+;; True when `hay` contains `needle`.
+(def- has-p ((hay any) (needle str)) -> bool
+  (and (stringp hay) (fx>= (string-find hay needle 0) 0)))
+
+;; Registry code of a failed trap result.
+(def- code ((tr (vec any))) -> str
+  (if (at tr 1) "OK" (y/os-err-code (at tr 2))))
+
+;; Run one shell command, asserting the snapshot stays valid: `(vec state output)`.
+(def- sh-run ((st (map str any)) (line str)) -> (vec any)
+  (let ((res (shell/os-exec-cmd st line)))
+    (check (snap/os-valid-snapshot-p (at res 0)) (cat "snapshot invalid after: " line))
+    res))
+
+;; Apps through the demo shell, including isolation from earlier transfers and post-run revocation.
+(def- test-demo-shell () -> bool
+  (let* ((r0 (sh-run (k/os-boot) "apps"))
+         (_ (check (and (has-p (at r0 1) "app-cat") (has-p (at r0 1) "app-pipe") (has-p (at r0 1) "app-monitor")) "apps listing"))
+         (r1 (sh-run (at r0 0) "uam-demo"))
+         (r2 (sh-run (at r1 0) "run app-cat"))
+         (_ (check (and (has-p (at r2 1) "[exit 0]") (has-p (at r2 1) "ERR_RIGHTS") (has-p (at r2 1) "ERR_PATH")) "demo app-cat"))
+         (start (get (at r2 0) "next_cap"))
+         (r3 (sh-run (at r2 0) "run app-pipe pipe-text-1"))
+         (_ (check (and (has-p (at r3 1) "[exit 0]") (has-p (at r3 1) ": pipe-text-1") (has-p (at r3 1) "ERR_MOVED")) "demo app-pipe own frame"))
+         (_ (check (not (has-p (at r3 1) "zero-copy-secret-packet")) "pipe must not receive the earlier uam-demo frame"))
+         (_ (check (revoked-from-p (at r3 0) start) "launch-derived slots revoked after run"))
+         (r4 (sh-run (at r3 0) "run monitor 3"))
+         (_ (check (and (has-p (at r4 1) "[exit 0]") (has-p (at r4 1) "after: yes")) "demo app-monitor"))
+         (r4-def (sh-run (at r4 0) "run app-monitor"))
+         (_ (check (and (has-p (at r4-def 1) "[exit 0]") (has-p (at r4-def 1) "+25 ticks")) "demo app-monitor default ticks"))
+         (r4-bad1 (sh-run (at r4-def 0) "run app-monitor abc"))
+         (_ (check (and (has-p (at r4-bad1 1) "[exit 1]") (has-p (at r4-bad1 1) "ERR_ARG")) "demo app-monitor non-digit rejected"))
+         (r4-bad2 (sh-run (at r4-bad1 0) "run app-monitor 0"))
+         (_ (check (and (has-p (at r4-bad2 1) "[exit 1]") (has-p (at r4-bad2 1) "ERR_ARG")) "demo app-monitor 0 rejected"))
+         (r4-bad3 (sh-run (at r4-bad2 0) "run app-monitor 1000001"))
+         (_ (check (and (has-p (at r4-bad3 1) "[exit 1]") (has-p (at r4-bad3 1) "ERR_ARG")) "demo app-monitor >1M rejected"))
+         (r5 (sh-run (at r4-bad3 0) "run app-unknown")))
+    (check (has-p (at r5 1) "ERR_ARG") "unknown app rejected")))
+
+;; True when every slot from id `start` on is no longer valid.
+(def- revoked-from-p ((st (map str any)) (start i64)) -> bool
+  (rev-loop st start (get st "next_cap")))
+
+;; Check each slot id.
+(def- rev-loop ((st (map str any)) (i i64) (end i64)) -> bool
+  (or (fx>= i end)
+      (and (not (at (k/os-cap-check st (cat "c" (str i)) 0) 0)) (rev-loop st (fx+ i 1) end))))
+
+;; Demo-driver Tier 2 negatives: forged slots, RO writes, unsupported profile ops, stale principals, CAS.
+(def- test-demo-trap () -> bool
+  (let* ((drv (d/aod-driver)) (st (k/os-boot)) (w (d/aod-wrap st (list "shell")))
+         (sb (d/aod-principal st "sandbox")) (sp (d/aod-principal st "shell"))
+         (_ (check (equal (code (y/sys-cap-derive drv w sb "c1" "sandbox" 255 0 "" "")) "ERR_PERM") "sandbox cannot use shell c1"))
+         (_ (check (equal (code (y/svc-fs-write drv w sb "c2" "/etc/motd" "x" 1 (y/os-ctr-max) nil)) "ERR_RIGHTS") "sandbox RO write"))
+         (_ (check (equal (code (y/svc-fs-read drv w sb "c2" "/etc/../etc/motd")) "ERR_PATH") "demo traversal"))
+         (_ (check (equal (code (y/svc-ipc-reserve-move drv w sp "c7" "f2@0" "ramfs")) "ERR_NOSYS") "demo staged IPC is NOSYS"))
+         (_ (check (equal (code (y/sys-cap-derive drv w sp "c1" "shell" 1 1 "/etc/motd" "")) "ERR_NOSYS") "demo one-shot is NOSYS"))
+         (_ (check (equal (code (y/sys-ipc-send-move drv w sp "c7" "f2@0" "sandbox")) "ERR_PERM") "dst without RECV"))
+         (st0 (at (y/svc-fs-stat drv w sp "c1" "/etc/motd") 2))
+         (wr (y/svc-fs-write drv w sp "c1" "/docs/hello.aln" "v2" 1 (get (at (y/svc-fs-stat drv w sp "c1" "/docs/hello.aln") 2) "rev") nil))
+         (_ (check (at wr 1) "demo CAS write"))
+         (_ (check (equal (code (y/svc-fs-write drv (at wr 0) sp "c1" "/docs/hello.aln" "v3" 1 7 nil)) "ERR_CAS") "demo stale CAS"))
+         (init (d/aod-principal st "init"))
+         (cr (y/sys-domain-kill drv w init "nic")))
+    (check (and (map-p st0) (at cr 1)) "init kills nic")
+    (check (equal (code (y/sys-ipc-wait drv (at cr 0) (d/aod-principal st "nic") "c3")) "ERR_PRINCIPAL") "stale nic principal")))
+
+;; Local map predicate.
+(def- map-p ((x any)) -> bool (mapp x))
+
+;; A hostile app that forges a DirCap naming the shell's root slot.
+(def- forge-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-try (rr (os/os-list (os/make-dircap "c1" "/" 99)))
+    (os/os-try (cr (os/make-osreq "clock_ns" (vec)))
+      (os/os-exit (if (and (not (os/osres-ok rr)) (equal (os/os-err-code (os/osres-err rr)) "ERR_PERM")
+                           (equal (os/os-err-code (os/osres-err cr)) "ERR_NOSYS")) 0 2)
+                  (cat (os/osres-err rr) " | " (os/osres-err cr))))))
+
+;; Forged handles and raw Tier 2 requests are rejected by the scheduler on the demo driver.
+(def- test-demo-forgery () -> bool
+  (let* ((st (k/os-boot)) (drv (d/aod-driver)) (spec (os/make-appspec "forge" "" (list "main") forge-main))
+         (la (os/os-launch drv (d/aod-wrap st (list "shell")) (d/aod-launch-rows st (list "main"))))
+         (out (os/os-run drv (at la 0) (at la 2) spec nil 100)))
+    (check (fx= (os/runout-code out) 0) (cat "forgery rejected: " (os/runout-msg out)))))
+
+;; A worker that tries to revoke its launcher-borrowed receive slot.
+(def- revoke-rx-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-let ((w (os/os-switch-role "worker")))
+    (os/os-try (r (os/os-revoke-slot (os/os-bag-rx w "rx")))
+      (os/os-exit (if (equal (os/os-err-code (os/osres-err r)) "ERR_PERM") 0 2) (os/osres-err r)))))
+
+;; Review regressions on the demo driver: borrowed slots, grantor validity, kernel operator, VFS shape, effects.
+(def- test-demo-regress () -> bool
+  (let* ((st (k/os-boot)) (drv (d/aod-driver)) (spec (os/make-appspec "rv" "" (list "main" "worker") revoke-rx-main))
+         (la (os/os-launch drv (d/aod-wrap st (list "shell" "ramfs")) (d/aod-launch-rows st (list "main" "worker"))))
+         (out (os/os-run drv (at la 0) (at la 2) spec nil 100))
+         (_ (check (fx= (os/runout-code out) 0) (cat "borrowed revoke denied: " (os/runout-msg out))))
+         (_ (check (at (k/os-cap-check (d/aod-unwrap (os/runout-kst out)) "c4" 16) 0) "c4 still valid"))
+         (w (d/aod-wrap st (list "shell")))
+         (sp (d/aod-principal st "shell")) (rf (d/aod-principal st "ramfs"))
+         (g1 (y/sys-cap-derive drv w sp "c1" "ramfs" 33 0 "" ""))
+         (g2 (y/sys-cap-derive drv (at g1 0) rf (at g1 2) "sandbox" 1 0 "" ""))
+         (rk (y/sys-cap-revoke drv (at g2 0) sp (at g1 2) "slot"))
+         (_ (check (equal (code (y/sys-cap-revoke drv (at rk 0) rf (at g2 2) "slot")) "ERR_PERM") "revoked grantor cannot revoke"))
+         (_ (check (at (y/sys-cap-revoke drv w (d/aod-principal st "kernel") "c2" "slot") 1) "kernel operator may revoke"))
+         (_ (check (equal (code (y/svc-fs-write drv w sp "c1" "/etc" "x" 1 0 t)) "ERR_EXIST") "file over directory"))
+         (_ (check (equal (code (y/svc-fs-write drv w sp "c1" "/etc/motd/child" "x" 1 0 t)) "ERR_EXIST") "file under file"))
+         (fx (shell/os-exec-cmd-fx st "run app-cat")))
+    (check (and (vecp (at fx 2)) (has-p (at fx 1) "[exit 0]")) "run forwards app effects")))
+
+;; Launch rows for the reference kernel's default topology.
+(def- ref-rows ((st (map str any)) (roles (list str))) -> (list any)
+  (cons (map "role" (car roles) "principal" (r/ref-principal-of st "shell")
+             "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                           (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
+                           (map "name" "inspect" "kind" "inspect" "slot" "c10" "mask" 1 "derive" t)
+                           (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
+        (if (null (cdr roles)) nil
+          (list (map "role" (car (cdr roles)) "principal" (r/ref-principal-of st "ramfs")
+                     "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16) (map "name" "console" "kind" "console" "mask" 2)))))))
+
+;; Run one app on the reference kernel.
+(def- ref-run ((spec os/AppSpec) (args (list str))) -> os/RunOut
+  (let* ((drv (l/os-ref-driver)) (st (at (r/ref-boot 9 0 nil) 1))
+         (la (os/os-launch drv st (ref-rows st (os/appspec-roles spec)))))
+    (check (at la 1) (cat "ref launch: " (str (at la 2))))
+    (os/os-run drv (at la 0) (at la 2) spec args 1000)))
+
+;; The same three apps on the reference microkernel.
+(def- test-ref-apps () -> bool
+  (let ((c (ref-run (apps/os-app-cat) nil)) (p (ref-run (apps/os-app-pipe) (list "ref-msg"))) (m (ref-run (apps/os-app-monitor) (list "4"))))
+    (check (and (fx= (os/runout-code c) 0) (has-p (os/runout-console c) "Welcome")) (cat "ref app-cat: " (os/runout-msg c)))
+    (check (and (fx= (os/runout-code p) 0) (has-p (os/runout-console p) "ref-msg")) (cat "ref app-pipe: " (os/runout-msg p)))
+    (check (fx= (os/runout-code m) 0) (cat "ref app-monitor: " (os/runout-msg m)))))
+
+;; The same three apps on the host adapter over a scoped temp dir.
+(def- test-host-apps () -> bool (!fs-ro !fs !try !exec)
+  (let ((dir (sh/mktemp-dir "alien-os-apps")))
+    (check (not (null dir)) "mktemp")
+    (check (sh/mkdir-p (cat dir "/etc")) "mkdir etc")
+    (write-file (cat dir "/etc/motd") "host motd via os_host")
+    (let ((c (h/os-host-run dir (apps/os-app-cat) nil 35)) (p (h/os-host-run dir (apps/os-app-pipe) (list "host-msg") 1))
+          (m (h/os-host-run dir (apps/os-app-monitor) (list "2") 1)))
+      (sh/rm-rf dir)
+      (check (and (fx= (at c 0) 0) (has-p (at c 1) "host motd") (has-p (at c 1) "ERR_RIGHTS")) (cat "host app-cat: " (str (at c 3))))
+      (check (and (fx= (at p 0) 0) (has-p (at p 1) "host-msg")) (cat "host app-pipe: " (str (at p 3))))
+      (check (fx= (at m 0) 0) (cat "host app-monitor: " (str (at m 3)))))))
+
+;; The apps module imports only the Tier 1 API and str.
+(def- test-app-imports () -> bool (!fs-ro !exec)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" "")) (dir (if (equal script "") "examples/alien_os" (sh/dirname script)))
+         (src (read-file (cat dir "/os_apps.aln"))))
+    (check (and (has-p src "(import os :as os)") (has-p src "(import str :as s)")) "apps import os and str")
+    (check (fx= (count-imports src 0 0) 2) "apps import nothing else")))
+
+;; Count `(import ` occurrences.
+(def- count-imports ((src str) (i i64) (n i64)) -> i64
+  (let ((p (string-find src "(import " i)))
+    (if (fx< p 0) n (count-imports src (fx+ p 1) (fx+ n 1)))))
+
+;; Verify app-pipe uses the worker role's own ConsoleCap (distinct rights and missing-grant error).
+(def- test-pipe-role-console () -> bool
+  (let* ((st (k/os-boot)) (drv (d/aod-driver)) (spec (apps/os-app-pipe))
+         (rows-diff (list (map "role" "main" "principal" (d/aod-principal st "shell")
+                               "grants" (vec (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
+                                             (map "name" "console" "kind" "console" "mask" 3)))
+                          (map "role" "worker" "principal" (d/aod-principal st "ramfs")
+                               "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16)
+                                             (map "name" "console" "kind" "console" "mask" 2)))))
+         (la1 (os/os-launch drv (d/aod-wrap st (list "shell" "ramfs")) rows-diff))
+         (out1 (os/os-run drv (at la1 0) (at la1 2) spec (list "role-console-ok") 500))
+         (_ (check (and (fx= (os/runout-code out1) 0) (has-p (os/runout-console out1) "role-console-ok"))
+                   (cat "app-pipe distinct console rights: " (os/runout-msg out1))))
+         (rows-nocon (list (map "role" "main" "principal" (d/aod-principal st "shell")
+                                "grants" (vec (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
+                                              (map "name" "console" "kind" "console" "mask" 2)))
+                           (map "role" "worker" "principal" (d/aod-principal st "ramfs")
+                                "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16)))))
+         (la2 (os/os-launch drv (d/aod-wrap st (list "shell" "ramfs")) rows-nocon))
+         (out2 (os/os-run drv (at la2 0) (at la2 2) spec (list "no-worker-con") 500)))
+    (check (and (fx= (os/runout-code out2) 1) (has-p (os/runout-msg out2) "missing grant console"))
+           (cat "app-pipe missing worker console: " (os/runout-msg out2)))))
+
+;; Fill `n` small RamFS entries under `/q/` for demo-driver quota tests.
+(def- fill-fs-map ((m (map str any)) (i i64) (n i64)) -> (map str any)
+  (if (fx>= i n) m (fill-fs-map (put m (cat "/q/f" (str i)) "x") (fx+ i 1) n)))
+
+;; Demo driver rolls back partial multi-page alloc at 10^9, preserves ERR_LIMIT/ERR_QUOTA, and handles empty roles.
+(def- test-demo-limits-and-errors () -> bool
+  (let* ((drv (d/aod-driver)) (st (k/os-boot)) (sp (d/aod-principal st "shell")) (init (d/aod-principal st "init"))
+         (st-fmax (put st "next_frame" 1000000000))
+         (w-fmax (d/aod-wrap st-fmax (list "shell")))
+         (r-fmax (y/sys-mem-alloc-pages drv w-fmax sp 1 "lbl" "data"))
+         (_ (check (and (not (at r-fmax 1)) (equal (code r-fmax) "ERR_LIMIT") (equal (at r-fmax 0) w-fmax))
+                   "mem_alloc_pages at 10^9 fails closed with ERR_LIMIT and no phantom handle"))
+         (st-f999 (put st "next_frame" 999999999))
+         (w-f999 (d/aod-wrap st-f999 (list "shell")))
+         (r-f999 (y/sys-mem-alloc-pages drv w-f999 sp 2 "lbl" "data"))
+         (_ (check (and (not (at r-f999 1)) (equal (code r-f999) "ERR_LIMIT") (equal (at r-f999 0) w-f999)
+                        (not (has (get (d/aod-unwrap (at r-f999 0)) "frames") "f999999999")))
+                   "multi-page alloc crossing 10^9 rolls back atomically with 0 leaked frames"))
+         (r-cd (y/sys-cap-derive drv (d/aod-wrap (put st "next_cap" 1000000000) (list "shell")) sp "c1" "shell" 1 0 "" ""))
+         (r-im (y/sys-ipc-send-move drv (d/aod-wrap (put st "next_ipc" 1000000000000) (list "shell")) sp "c7" "f2@0" "ramfs"))
+         (r-dk (y/sys-domain-kill drv (d/aod-wrap st-fmax (list "init")) init "nic"))
+         (st256 (put st "fs" (fill-fs-map (get st "fs") 0 253)))
+         (r-fq (y/svc-fs-write drv (d/aod-wrap st256 (list "shell")) sp "c1" "/q/overflow" "x" 1 0 t)))
+    (check (and (equal (code r-cd) "ERR_LIMIT") (equal (code r-im) "ERR_LIMIT")
+                (equal (code r-dk) "ERR_LIMIT") (equal (code r-fq) "ERR_QUOTA"))
+           "demo driver preserves canonical ERR_LIMIT and ERR_QUOTA codes")
+    (check (null (d/aod-launch-rows st nil)) "aod-launch-rows returns nil for empty role list")))
+
+;; A restart must never publish a new instance with the same generation as the old one.
+(def- test-generation-exhaustion () -> bool
+  (let* ((st0 (k/os-boot)) (doms (get st0 "domains")) (drv (d/aod-driver))
+         (st (put st0 "domains" (put doms "nic" (put (get doms "nic") "restarts" 999999999999))))
+         (old-nic (d/aod-principal st "nic")) (init (d/aod-principal st "init"))
+         (first (y/sys-domain-kill drv (d/aod-wrap st (list "nic")) init "nic"))
+         (dr1 (d/aod-drain (at first 0)))
+         (w (at dr1 0)) (current (d/aod-unwrap w))
+         (denied (d/aod-trap w old-nic "clock_ns" (vec)))
+         (r (y/sys-domain-kill drv w init "nic"))
+         (dr2 (d/aod-drain (at r 0)))
+         (sh-r (shell/os-exec-cmd-fx current "crash nic")))
+    (check (and (at first 1) (fx= (len (at dr1 1)) 2) (snap/os-valid-snapshot-p current)
+                (fx= (get (get (get current "domains") "nic") "restarts") 1000000000000)
+                (equal (code denied) "ERR_PRINCIPAL"))
+           "last representable restart increments the generation, emits 2 effects, and invalidates old principal")
+    (check (and (equal (code r) "ERR_LIMIT") (equal (at r 0) w) (fx= (len (at dr2 1)) 0))
+           "generation exhaustion fails without reclaiming state or emitting driver effects")
+    (check (and (equal (at sh-r 0) current) (has-p (at sh-r 1) "ERR_LIMIT:") (fx= (len (at sh-r 2)) 0))
+           "shell crash on exhausted generation leaves state unchanged with empty effect list")))
+
+;; Receive in delivery order and offer each current frame handle only once.
+(def- test-ipc-current-delivery () -> bool
+  (let* ((boot (k/os-boot)) (drv (d/aod-driver))
+         (start (at (k/os-frame-alloc boot "shell" "test-datagram" "sample") 0))
+         (st1 (at (k/os-ipc-send-move start "shell" "ramfs" "f2") 0))
+         (st2 (at (k/os-ipc-send-move st1 "ramfs" "nic" "f2") 0))
+         (st3 (at (k/os-ipc-send-move st2 "shell" "ramfs" "f8") 0))
+         (st4 (at (k/os-ipc-send-move st3 "nic" "ramfs" "f2") 0))
+         (rf (d/aod-principal st4 "ramfs"))
+         (w (put (d/aod-wrap start (list "shell" "nic" "ramfs")) "kernel" st4))
+         (r1 (y/sys-ipc-recv drv w rf "c4"))
+         (r2 (y/sys-ipc-recv drv (at r1 0) rf "c4"))
+         (r3 (y/sys-ipc-recv drv (at r2 0) rf "c4"))
+         (scoped (put (d/aod-wrap start (list "shell" "ramfs")) "kernel" st4))
+         (scoped-count (y/sys-ipc-wait drv scoped rf "c4")))
+    (check (and (at r1 1) (equal (at r1 2) "f8@1") (at r2 1) (equal (at r2 2) "f2@3") (at r3 1) (null (at r3 2)))
+           "only current handles are delivered once and in FIFO order")
+    (check (and (at scoped-count 1) (fx= (at scoped-count 2) 1)) "latest delivery must originate in the run")))
+
+;; Run every suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
+  (test-demo-shell)
+  (test-pipe-role-console)
+  (test-demo-trap)
+  (test-demo-forgery)
+  (test-demo-regress)
+  (test-demo-limits-and-errors)
+  (test-generation-exhaustion)
+  (test-ipc-current-delivery)
+  (test-ref-apps)
+  (test-host-apps)
+  (test-app-imports)
+  (print "[PASS] AlienOS SDK apps on demo, reference and host drivers (authority, isolation, snapshots, imports)")
+  0)

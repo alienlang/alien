@@ -1,0 +1,59 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Allocation volume well past 2 MiB in every young space: nursery and with-arena growth, a multi-megabyte string,
+;; and pmap-vec workers that each fill their own nursery, with exact checksums so a bad page shows as a wrong sum.
+
+;; Build a list of n cells holding (i, i*i mod 1009) vectors, newest first.
+(def- r15b-build ((i i64) (n i64) acc)
+  (if (>= i n) acc (r15b-build (+ i 1) n (cons (vec i (mod (* i i) 1009)) acc))))
+
+;; Sum both vector fields over the list.
+(def- r15b-sum (xs (acc i64)) -> i64
+  (if (null xs) acc (r15b-sum (cdr xs) (+ acc (+ (at (car xs) 0) (at (car xs) 1))))))
+
+;; Expected sum of i + (i*i mod 1009) for i in [0, n).
+(def- r15b-expect ((i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (r15b-expect (+ i 1) n (+ acc (+ i (mod (* i i) 1009))))))
+
+;; Concatenate k copies of a 64-byte block whose last byte encodes the block index.
+(def- r15b-blocks ((k i64) (i i64) acc)
+  (if (>= i k)
+    (bytes-concat (reverse acc))
+    (r15b-blocks k (+ i 1) (cons (cat "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+                                      (bytes-byte (mod i 251)))
+                                 acc))))
+
+;; Check every block's trailing byte.
+(def- r15b-check-blocks ((s str) (k i64) (i i64)) -> bool
+  (if (>= i k)
+    t
+    (and (= (byte s (+ (* i 64) 63)) (mod i 251)) (= (byte s (* i 64)) 48) (r15b-check-blocks s k (+ i 1)))))
+
+;; Worker task w: allocate about 2.3 MiB of cells and return their checksum.
+(def- r15b-work ((w i64)) -> i64
+  (r15b-sum (r15b-build 0 (+ 70000 w) nil) 0))
+
+;; Task indices [i, n) as a list.
+(def- r15b-iota ((i i64) (n i64) acc)
+  (if (>= i n) (reverse acc) (r15b-iota (+ i 1) n (cons i acc))))
+
+;; Every worker checksum matches its expected value.
+(def- r15b-check-workers ((rs vec) (i i64)) -> bool
+  (if (>= i (len rs))
+    t
+    (and (= (at rs i) (r15b-expect 0 (+ 70000 i) 0)) (r15b-check-workers rs (+ i 1)))))
+
+;; Run every allocation pattern; print t, or the first failing pattern.
+(def main ()
+  (let* ((n 150000)
+         (plain (r15b-sum (r15b-build 0 n nil) 0))
+         (arena (with-arena (r15b-sum (r15b-build 0 n nil) 0)))
+         (s (r15b-blocks 40000 0 nil))
+         (ws (pmap-vec r15b-work (apply vec (r15b-iota 0 8 nil))))
+         (want (r15b-expect 0 n 0)))
+    (cond
+      ((not (= plain want)) (cat "plain " (str plain)))
+      ((not (= arena want)) (cat "arena " (str arena)))
+      ((not (= (len s) 2560000)) (cat "string-len " (str (len s))))
+      ((not (r15b-check-blocks s 40000 0)) "string-bytes")
+      ((not (r15b-check-workers ws 0)) "workers")
+      (t t))))

@@ -1,0 +1,122 @@
+;;; Thin !ffi native serve-loop embedding shell for iOS, Android, and Linux builds of AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2 option B, 5.4, 5.6, 15.2 G-R1 native contingency).
+;;; Holds FfiSlotTable as a tail-recursive loop variable on the dedicated DB thread (100% GC-rooted, zero defvar,
+;;; zero ffi-state-get/set). Commands arrive as a 24-byte LE struct (op:i64, handle:i64, len_or_cap:i64) read via
+;;; ffi-read-str and validated with exact signed 61-bit range checks, so arbitrary 64-bit host values never trap
+;;; inside extern-c return narrowing and cleanly yield ADM-ABI-ERR-RANGE (-4).
+;;; Trap behavior (section 5.6): if an Alien trap unwinds adm_serve_loop without calling adm_host_post_reply, the C
+;;; glue detects the trap via alien_last_error() != NULL on the DB thread exit and runs the section 9 trap drain.
+(module db_mobile.ffi_serve_native
+  (export native-adm-serve-loop)
+
+  (import db_mobile.ffi_slot :as sl)
+  (import db.types :as dbt)
+
+  ;; Block on the C host command queue, write 24 bytes LE [op:i64, handle:i64, len_or_cap:i64] into out_cmd_24b,
+  ;; and return 1 if a command was written or 0 for clean shutdown. Uses i32 return so extern-c never traps.
+  (extern-c host-wait-cmd "adm_host_wait_cmd" ((ctx c-ptr) (out-cmd-24b c-ptr)) -> i32)
+
+  ;; Return the current command's raw buffer pointer from ctx (c-ptr -> int).
+  (extern-c host-cmd-ptr "adm_host_cmd_ptr" ((ctx c-ptr)) -> c-ptr)
+
+  ;; Return the reusable 24-byte command-scratch pointer owned by ctx (avoids heap/PAL alloc per loop iteration).
+  (extern-c host-cmd-scratch "adm_host_cmd_scratch" ((ctx c-ptr)) -> c-ptr)
+
+  ;; Deliver the i64 result code to the waiting producer thread on ctx.
+  (extern-c host-post-reply "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
+
+  ;; Decode an 8-byte LE signed 64-bit integer from raw[off..off+8); returns (values val ok-i61?).
+  ;; Rejects any value outside [-2^60, 2^60 - 1] cleanly without BigInt promotion or trapping.
+  (def- read-cmd-i61 ((raw str) (off i64)) -> (values i64 bool)
+    (let* ((lo (bytes-u32-at raw off))
+           (hi (bytes-u32-at raw (fx+ off 4)))
+           (top4 (fxand hi 4026531840)))
+      (cond
+        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
+        ((fx= top4 4026531840)
+         (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
+           (values (fx+ (dbt/DB-I61-MIN) low60) t)))
+        (t (values 0 nil)))))
+
+  ;; Execute one ADM-CMD-EXEC command on tbl and return (updated-table . reply-code).
+  (def- (run-exec s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (ptr int) (n i64) (n-ok bool)
+                      (step-fn (fn (s str) (pair s (pair str bool))))) -> (pair (sl/FfiSlotTable s) i64) !ffi
+    (if (or (not h-ok) (not n-ok))
+      (cons tbl (sl/ADM-ABI-ERR-RANGE))
+      (let ((chk-h (sl/ffi-table-get-for-exec tbl h))
+            (len-rc (sl/ffi-check-exec-len n nil)))
+        (cond
+          ((fx< (car chk-h) 0) (cons tbl (car chk-h)))
+          ((fx< len-rc 0) (cons tbl len-rc))
+          ((ffi-ptr-null? ptr) (cons tbl (sl/ADM-ABI-ERR-SPAN)))
+          (t
+           (let ((slot (cdr chk-h)))
+             (if (null slot)
+               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
+               (let* ((hid (sl/ffislot-handle slot))
+                      (raw (ffi-read-str ptr len-rc))
+                      (out (funcall step-fn (sl/ffislot-payload slot) raw)))
+                 (sl/ffi-table-commit-exec tbl hid (car out) (car (cdr out)) (cdr (cdr out)))))))))))
+
+  ;; Execute one ADM-CMD-READ command on tbl and return (updated-table . reply-code).
+  (def- (run-read s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (dst int) (cap i64) (c-ok bool))
+      -> (pair (sl/FfiSlotTable s) i64) !ffi
+    (if (or (not h-ok) (not c-ok))
+      (cons tbl (sl/ADM-ABI-ERR-RANGE))
+      (let* ((chk (sl/ffi-table-check-read tbl h cap))
+             (rc (car chk)))
+        (cond
+          ((fx< rc 0) (cons tbl rc))
+          ((and (fx> rc 0) (ffi-ptr-null? dst)) (cons tbl (sl/ADM-ABI-ERR-SPAN)))
+          (t
+           (let ((resp (cdr chk)))
+             (ffi-write-bytes dst rc resp)
+             (cons (sl/ffi-table-consume-read tbl h) rc)))))))
+
+  ;; Tail-recursive command dispatch loop keeping tbl live on the DB thread across every command and GC cycle.
+  (def- (serve-loop s) ((ctx int) (scratch int) (tbl (sl/FfiSlotTable s)) (init-fn (fn () s))
+                        (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
+    (let ((has-cmd (host-wait-cmd ctx scratch)))
+      (if (fx= has-cmd 0)
+        (progn (host-post-reply ctx 0) 0)
+        (let ((cmd-raw (ffi-read-str scratch 24)))
+          (bind (op op-ok) (read-cmd-i61 cmd-raw 0)
+            (bind (h h-ok) (read-cmd-i61 cmd-raw 8)
+              (bind (n n-ok) (read-cmd-i61 cmd-raw 16)
+                (cond
+                  ((not op-ok)
+                   (progn (host-post-reply ctx (sl/ADM-ABI-ERR-RANGE))
+                          (serve-loop ctx scratch tbl init-fn step-fn)))
+                  ((fx= op (sl/ADM-CMD-SHUTDOWN))
+                   (progn (host-post-reply ctx 0) 0))
+                  ((fx= op (sl/ADM-CMD-OPEN))
+                   (let ((pr0 (sl/ffi-table-open tbl (funcall init-fn))))
+                     (host-post-reply ctx (cdr pr0))
+                     (serve-loop ctx scratch (car pr0) init-fn step-fn)))
+                  ((fx= op (sl/ADM-CMD-EXEC))
+                   (let* ((p (host-cmd-ptr ctx))
+                          (pr0 (run-exec tbl h h-ok p n n-ok step-fn)))
+                     (host-post-reply ctx (cdr pr0))
+                     (serve-loop ctx scratch (car pr0) init-fn step-fn)))
+                  ((fx= op (sl/ADM-CMD-READ))
+                   (let* ((p (host-cmd-ptr ctx))
+                          (pr0 (run-read tbl h h-ok p n n-ok)))
+                     (host-post-reply ctx (cdr pr0))
+                     (serve-loop ctx scratch (car pr0) init-fn step-fn)))
+                  ((fx= op (sl/ADM-CMD-CLOSE))
+                   (let ((pr0 (if (not h-ok) (cons tbl (sl/ADM-ABI-ERR-RANGE)) (sl/ffi-table-close tbl h))))
+                     (host-post-reply ctx (cdr pr0))
+                     (serve-loop ctx scratch (car pr0) init-fn step-fn)))
+                  (t
+                   (progn (host-post-reply ctx (sl/ADM-ABI-ERR-RANGE))
+                          (serve-loop ctx scratch tbl init-fn step-fn)))))))))))
+
+  ;; Entrypoint called once by the native DB thread; blocks until ADM-CMD-SHUTDOWN and returns 0 cleanly.
+  (def (native-adm-serve-loop s) ((ctx int) (init-fn (fn () s))
+                                  (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
+    (if (ffi-ptr-null? ctx)
+      (sl/ADM-ABI-ERR-SPAN)
+      (let ((scratch (host-cmd-scratch ctx)))
+        (if (ffi-ptr-null? scratch)
+          (sl/ADM-ABI-ERR-SPAN)
+          (serve-loop ctx scratch (sl/ffi-table-empty 64) init-fn step-fn))))))

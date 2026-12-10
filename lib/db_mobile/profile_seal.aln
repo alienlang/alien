@@ -1,0 +1,119 @@
+;;; AlienDB Mobile standalone ADME v1 sealing FFI library for wasm32 (--lib --wasm-strip --wasm-no-eh --wasm-compact).
+;;; Uses Option 6A (seal_key_wasm.aln, zero SecretSlot or lib/crypto bloat) and exports honest C-ABI
+;;; ADME v1 metadata, keyless sealed-format detectors, keyring lifecycle, and 4-class seal/open APIs.
+(import db_mobile.segment :as sg)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_wasm :as skw)
+(import db_mobile.seal_ffi :as sf)
+
+;; Return the ADME envelope format version (1).
+(def adm-seal-version () -> i64 (sl/ADME-VERSION))
+
+;; Return the supported ADME v1 cipher suite ID (1 = ChaCha20-Poly1305 + HKDF-Expand-SHA256).
+(def adm-seal-suite () -> i64 (sl/ADME-SUITE-CHACHA20-POLY1305))
+
+;; Return 1 if ptr[0..n) is a 64 KiB ADMN v1 manifest slot with seal bit set, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-manifest ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((not (= n (sg/ADMN-SLOT-BYTES))) 0)
+    (t (if (sl/adme-is-sealed-manifest-p (ffi-read-str ptr (sg/ADMN-SLOT-BYTES))) 1 0))))
+
+;; Return 1 if ptr[0..n) starts with the 4-byte "ADME" magic, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-magic ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((< n 4) 0)
+    (t (if (sl/adme-is-sealed-magic-p (ffi-read-str ptr 4)) 1 0))))
+
+;; Run end-to-end ADME v1 round-trip self-test over ADMN, ADMS, ADML, ADMC and wipe; returns 0 on pass.
+(def adm-seal-self-test () -> i64
+  (sl/seal-self-test (skw/seal-backend-wasm)))
+
+;; Open a Wasm32 ADME v1 keyring handle from raw key spans; returns handle >= 1 or negative error.
+(def adm-seal-keyring-open ((did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
+                            (gid int) (sy-ptr int) (sy-len int)) -> i64 !ffi
+  (sf/wasm-seal-keyring-open (skw/seal-backend-wasm) did-ptr did-len ar-ptr ar-len gid sy-ptr sy-len))
+
+;; Wipe and close a Wasm32 ADME v1 keyring handle; returns 0 or negative error.
+(def adm-seal-keyring-close ((h int)) -> i64 !ffi
+  (sf/wasm-seal-keyring-close h))
+
+;; Seal an unsealed 64 KiB ADMN manifest slot with 24-byte manifest and log salts.
+(def adm-seal-manifest-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-manifest-seal h req-ptr req-len dst cap))
+
+;; Select and open dual 64 KiB sealed ADMN manifest slots enforcing min-gen rollback protection.
+(def adm-seal-manifest-select-open ((h int) (min-gen int) (req-ptr int) (req-len int)
+                                    (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-manifest-select-open h min-gen req-ptr req-len dst cap))
+
+;; Seal an ADMS segment payload into a chunked ADME v1 envelope.
+(def adm-seal-segment-seal ((h int) (seg-kind int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-segment-seal h seg-kind req-ptr req-len dst cap))
+
+;; Open and authenticate a sealed ADMS segment envelope.
+(def adm-seal-segment-open ((h int) (expected-kind int) (req-ptr int) (req-len int)
+                            (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-segment-open h expected-kind req-ptr req-len dst cap))
+
+;; Seal a 100-byte ADML log header.
+(def adm-seal-log-header-seal ((h int) (log-seq int) (first-lsn int) (salt-ptr int)
+                               (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-log-header-seal h log-seq first-lsn salt-ptr dst cap))
+
+;; Open and authenticate a 100-byte sealed ADML log header.
+(def adm-seal-log-header-open ((h int) (raw-ptr int) (raw-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-log-header-open h raw-ptr raw-len dst cap))
+
+;; Seal one offset-bound ADML log frame.
+(def adm-seal-log-frame-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-log-frame-seal h req-ptr req-len dst cap))
+
+;; Open and authenticate one offset-bound sealed ADML log frame.
+(def adm-seal-log-frame-open ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-log-frame-open h req-ptr req-len dst cap))
+
+;; Scan and unseal a complete sealed ADML log into unsealed ADML bytes for engine replay.
+(def adm-seal-log-unseal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-log-unseal h req-ptr req-len dst cap))
+
+;; Seal an ADMC sync message into a direction-bound ADME v1 sync envelope.
+(def adm-seal-sync-seal ((h int) (dir int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-sync-seal h dir req-ptr req-len dst cap))
+
+;; Authenticate and open a direction-bound sealed ADMC sync envelope.
+(def adm-seal-sync-open ((h int) (expected-dir int) (env-ptr int) (env-len int)
+                         (dst int) (cap int)) -> i64 !ffi
+  (sf/wasm-seal-sync-open h expected-dir env-ptr env-len dst cap))
+
+(export-c "adm_seal_version" adm-seal-version () -> i64)
+(export-c "adm_seal_suite" adm-seal-suite () -> i64)
+(export-c "adm_seal_is_sealed_manifest" adm-seal-is-sealed-manifest ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_is_sealed_magic" adm-seal-is-sealed-magic ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_self_test" adm-seal-self-test () -> i64)
+(export-c "adm_seal_keyring_open" adm-seal-keyring-open
+          ((did-ptr c-ptr) (did-len i64) (ar-ptr c-ptr) (ar-len i64) (gid i64) (sy-ptr c-ptr) (sy-len i64)) -> i64)
+(export-c "adm_seal_keyring_close" adm-seal-keyring-close ((h i64)) -> i64)
+(export-c "adm_seal_manifest_seal" adm-seal-manifest-seal
+          ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_manifest_select_open" adm-seal-manifest-select-open
+          ((h i64) (min-gen i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_segment_seal" adm-seal-segment-seal
+          ((h i64) (seg-kind i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_segment_open" adm-seal-segment-open
+          ((h i64) (expected-kind i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_log_header_seal" adm-seal-log-header-seal
+          ((h i64) (log-seq i64) (first-lsn i64) (salt-ptr c-ptr) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_log_header_open" adm-seal-log-header-open
+          ((h i64) (raw-ptr c-ptr) (raw-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_log_frame_seal" adm-seal-log-frame-seal
+          ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_log_frame_open" adm-seal-log-frame-open
+          ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_log_unseal" adm-seal-log-unseal
+          ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_sync_seal" adm-seal-sync-seal
+          ((h i64) (dir i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_seal_sync_open" adm-seal-sync-open
+          ((h i64) (expected-dir i64) (env-ptr c-ptr) (env-len i64) (dst c-ptr) (cap i64)) -> i64)

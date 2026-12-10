@@ -1,0 +1,33 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 B1 rule 13: determined effects keep specialization keys type-only: lookup at Mem and at Disk build the
+;; distinct lookup__xat_mem (pure) and lookup__xat_disk (!fs), visible in --emit-air, and only the Disk one needs !fs.
+
+;; The Section 3.1 Store trait with a pure Mem and an !fs Disk impl and the effect-polymorphic lookup.
+(def- ss-base () -> str
+  (cat "(trait (Store s !e) (store-get ((x s) (k str)) -> (? str) !e))\n"
+    (cat "(struct Mem (m (map str str)))\n(struct Disk (dir str))\n"
+      (cat "(impl (Store Mem) (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+        (cat "(impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"
+          "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\")))\n")))))
+
+;; Runs the CLI on one fixture with extra flags, returning stdout + stderr.
+(def- ss-run ((path str) (src str) (flags (list str))) -> str (!io !fs !exec)
+  (progn
+    (write-file path src)
+    (let ((r (sys-exec (append (list "./build/alien" "--file" path) flags) "")))
+      (cat (cadr r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- ss-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Both specializations appear in the IR; a pure caller of the Mem one runs; a pure caller of the Disk one is refused.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (both (cat (ss-base) "(def main () -> str !fs (cat (lookup (make-Mem (map)) \"k\") (lookup (make-Disk \"/tmp\") \"k\")))\n"))
+         (air (ss-run (cat "/tmp/t18b_ss_air_" (cat tag ".aln")) both (list "--emit-air")))
+         (pure (ss-run (cat "/tmp/t18b_ss_ok_" (cat tag ".aln"))
+                 (cat (ss-base) "(def main () -> str (lookup (make-Mem (map \"k\" \"v\")) \"k\"))\n") (list "--run" "main")))
+         (bad (ss-run (cat "/tmp/t18b_ss_bad_" (cat tag ".aln"))
+                (cat (ss-base) "(def main () -> str (lookup (make-Disk \"/tmp\") \"k\"))\n") (list "--run" "main"))))
+    (list (ss-has air "lookup__xat_mem") (ss-has air "lookup__xat_disk") (ss-has pure "\"v\"") (ss-has bad "Capability error in main"))))

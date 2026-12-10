@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 Feature B: record nesting deeper than 16 levels is rejected (17 levels here).
+(type D (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a (record (:a i64)))))))))))))))))))))))))))))))))))
+(def f ((d D)) -> i64 1)
+(def main () 0)

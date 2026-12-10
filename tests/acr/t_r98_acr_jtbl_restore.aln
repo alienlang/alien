@@ -1,0 +1,161 @@
+;;; tests/acr/t_r98_acr_jtbl_restore.aln -- ACR jump-table dispatches whose scratch-temp restore is forwarded
+;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4) and by run-acr-a64-tests.aln for AArch64.
+;;; A dense switch that rebases its scrutinee saves a scratch temp and restores it between the table load and the
+;;; indirect jump; peephole slot forwarding rewrites that reload into a register copy, which the post-RA CFG
+;;; verifier once rejected ("unclaimed jump-table target"), so importing cron, protobuf or dwarf_line
+;;; failed to compile under --acr. Where the restored value is a known constant, constant forwarding goes on to
+;;; rewrite the restore into `mov reg, imm` or a self-zeroing `xor reg, reg`, which the verifier also rejected (the
+;;; b2 switches). Each switch below runs every arm and checks its exact result.
+
+(import cron :as c)
+(import protobuf :as pb)
+(import dwarf_line :as dw)
+(import binfmt_wire :as w)
+(import result :as res)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r98_acr_jtbl_restore FAIL: " label))))
+
+;; The nested dense switches of cron err-text: an outer table at keys 20..29 and an inner one at 0..10.
+(def- nest-sw ((code i64)) -> str
+  (case code
+    (20 "unknown rule part") (21 "duplicate rule part") (22 "malformed rule part") (23 "unsupported rule part")
+    (24 "FREQ is required") (25 "COUNT and UNTIL are mutually exclusive") (26 "BYDAY ordinals need FREQ=MONTHLY or YEARLY")
+    (27 "BYMONTHDAY is not allowed with FREQ=WEEKLY") (28 "BYSETPOS needs another BYxxx part")
+    (29 "BYDAY ordinal outside -5..5 for a monthly scope")
+    (else (cat "invalid value for "
+               (case code (0 "FREQ") (1 "INTERVAL (1..10000)") (2 "COUNT (1..100000)") (3 "UNTIL (YYYYMMDDTHHMMSSZ)")
+                          (4 "WKST") (5 "BYMONTH") (6 "BYMONTHDAY") (7 "BYDAY") (8 "BYHOUR") (9 "BYMINUTE")
+                          (10 "BYSECOND") (else "BYSETPOS"))))))
+
+;; Sum of the result lengths of nest-sw over codes i..30, so every arm and both defaults are dispatched.
+(def- nest-total ((i i64) (acc i64)) -> i64
+  (if (fx> i 30) acc (nest-total (fx+ i 1) (fx+ acc (len (nest-sw i))))))
+
+;; Dense switch on code (keys 20..29) run only when p0 is 999, so the backend knows the value its saved temp is
+;; restored to before `jmp r11` and constant forwarding rewrites that restore into `mov reg, imm`.
+(def b2 ((p0 i64) (code i64)) -> str
+  (if (fx= p0 999)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at p0 = 0, whose restore constant forwarding turns into a self-zeroing `xor reg, reg`.
+(def b2-zero ((p0 i64) (code i64)) -> str
+  (if (fx= p0 0)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at a negative p0.
+(def b2-neg ((p0 i64) (code i64)) -> str
+  (if (fx= p0 -42)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at 268435455, the largest fixnum whose tagged value still fits the i32 immediate of `mov reg, imm`.
+(def b2-i32 ((p0 i64) (code i64)) -> str
+  (if (fx= p0 268435455)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 whose switch arms never read p0.
+(def b2-min ((p0 i64) (code i64)) -> str
+  (if (fx= p0 999)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (str code)))
+    (str p0)))
+
+;; Results of the b2 switches at their constants over codes i..30 (both defaults and every arm), comma-separated.
+(def- b2-row ((i i64) (acc str)) -> str
+  (if (fx> i 30)
+    acc
+    (b2-row (fx+ i 1) (cat acc (b2 999 i) (b2-zero 0 i) (b2-neg -42 i) (b2-i32 268435455 i) (b2-min 999 i) ","))))
+
+;; Error text of an RRULE parse, or "ok".
+(def- rr-err ((s str)) -> str
+  (match (c/rrule-parse s 0)
+    ((res/Ok _) "ok")
+    ((res/Err m) m)))
+
+;; Text-format rendering of a decoded protobuf payload, or the error text.
+(def- pb-text ((sch-text str) (payload str)) -> str
+  (match (pb/pb-schema-parse sch-text)
+    ((res/Err e) (cat "schema: " e))
+    ((res/Ok sch)
+     (match (pb/pb-decode-msg sch "P" payload)
+       ((res/Err e) (cat "decode: " e))
+       ((res/Ok m) (match (pb/pb-to-text sch m) ((res/Ok tx) tx) ((res/Err e) (cat "text: " e))))))))
+
+;; One DWARF 4 .debug_line unit with an empty file table around program prog.
+(def- dw4-unit ((prog str)) -> str
+  (let ((hdr (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                  (bytes-u64 0) (bytes-u32 0) (bytes-byte 0) (bytes-byte 0))))
+    (cat (bytes-u32 (fx+ (fx+ 6 (len hdr)) (len prog))) (sub (bytes-u32 4) 0 2) (bytes-u32 (len hdr)) hdr prog)))
+
+;; Row count and first row address of a parsed line program, or -1 on error.
+(def- dw-rows ((unit str)) -> (pair i64 int)
+  (match (dw/dwarf-line-parse unit nil 8 (w/binfmt-default-limits))
+    ((res/Err _) (cons -1 0))
+    ((res/Ok tbl)
+     (let ((rows (dw/dwarflinetable-rows tbl)))
+       (cons (len rows) (if (fx= (len rows) 0) 0 (dw/dwarflineentry-addr (at rows 0))))))))
+
+;; RRULE inputs whose errors run the outer and inner err-text tables, with their exact messages.
+(def- rr-cases () -> (list (pair str str))
+  (list (cons "FREQ=DAILY;FOO=1" "rrule: unknown rule part: FOO=1")
+        (cons "FREQ=DAILY;FREQ=DAILY" "rrule: duplicate rule part: FREQ=DAILY")
+        (cons "FREQ=DAILY;;" "rrule: malformed rule part: ")
+        (cons "COUNT=3" "rrule: FREQ is required")
+        (cons "FREQ=DAILY;COUNT=2;UNTIL=20250101T000000Z" "rrule: COUNT and UNTIL are mutually exclusive")
+        (cons "FREQ=DAILY;INTERVAL=0" "rrule: invalid value for INTERVAL (1..10000): INTERVAL=0")
+        (cons "FREQ=DAILY;BYMONTH=13" "rrule: invalid value for BYMONTH: 13")
+        (cons "FREQ=WEEKLY;BYMONTHDAY=3" "rrule: BYMONTHDAY is not allowed with FREQ=WEEKLY")
+        (cons "FREQ=DAILY;BYSETPOS=1" "rrule: BYSETPOS needs another BYxxx part")
+        (cons "FREQ=DAILY;BYHOUR=24" "rrule: invalid value for BYHOUR: 24")
+        (cons "FREQ=FOO" "rrule: invalid value for FREQ: FREQ=FOO")
+        (cons "FREQ=DAILY;WKST=XX" "rrule: invalid value for WKST: WKST=XX")))
+
+;; Count of RRULE cases whose parse error is exactly the expected message.
+(def- rr-ok-count ((cs (list (pair str str))) (n i64)) -> i64
+  (cond
+    ((null cs) n)
+    ((equal (rr-err (car (car cs))) (cdr (car cs))) (rr-ok-count (cdr cs) (fx+ n 1)))
+    (t (error (cat "t_r98_acr_jtbl_restore FAIL: rrule " (car (car cs)) " -> " (rr-err (car (car cs))))))))
+
+;; Entry point: every arm of the nested switches and the b2 switches, the cron error tables, the protobuf
+;; scalar decoder and the dwarf_line extended opcodes, under the ACR runtime.
+(def xa-cli-main () -> i64 !io
+  (let* ((tot (nest-total -1 0))
+         (b2r (b2-row 19 ""))
+         (rr (rr-ok-count (rr-cases) 0))
+         (pb-sch "syntax = \"proto3\"; message P { int32 a = 1; double d = 2; fixed32 f = 3; string s = 4; sint64 z = 5; bool b = 6; float g = 7; }")
+         (pb-in (cat (bytes-byte 8) (bytes-byte 150) (bytes-byte 1) (bytes-byte 17) (bytes-u64 4609434218613702656)
+                     (bytes-byte 29) (bytes-u32 7) (bytes-byte 34) (bytes-byte 2) "hi" (bytes-byte 40) (bytes-byte 3)
+                     (bytes-byte 48) (bytes-byte 1) (bytes-byte 61) (bytes-u32 1065353216)))
+         (pbt (pb-text pb-sch pb-in))
+         ;; DW_LNE_set_address 4096, DW_LNE_set_discriminator 5, DW_LNS_copy, DW_LNS_advance_pc 16, DW_LNE_end_sequence.
+         (dwp (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (bytes-u64 4096) (bytes-byte 0) (bytes-byte 2) (bytes-byte 4)
+                   (bytes-byte 5) (bytes-byte 1) (bytes-byte 2) (bytes-byte 16) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (dwr (dw-rows (dw4-unit dwp))))
+    (check "nest-sw arms" (and (equal (nest-sw 24) "FREQ is required") (equal (nest-sw 5) "invalid value for BYMONTH")
+                               (equal (nest-sw 31) "invalid value for BYSETPOS") (equal (nest-sw 10) "invalid value for BYSECOND")
+                               (equal (nest-sw 29) "BYDAY ordinal outside -5..5 for a monthly scope")))
+    (check "nest-sw total" (fx= tot 890))
+    (check "b2 arms" (equal b2r (cat "99919019-42192684354551919,aaaaa,bbbbb,ccccc,ddddd,eeeee,fffff,ggggg,hhhhh,iiiii,"
+                                     "jjjjj,99930030-42302684354553030,")))
+    (check "b2 off-constant" (equal (cat (b2 5 20) (b2-zero 7 21) (b2-neg 42 22) (b2-i32 268435456 23) (b2-min 1 24))
+                                    "57422684354561"))
+    (check "protobuf text" (equal pbt "a: 150\nd: 1.5\nf: 7\ns: \"hi\"\nz: -2\nb: true\ng: 1.0\n"))
+    (check "dwarf rows" (and (fx= (car dwr) 2) (equal (cdr dwr) 4096)))
+    (print (cat "PASS t_r98_acr_jtbl_restore: nest=" (str tot) " b2=" (str (len b2r)) " rrule=" (str rr)
+                " pb=" (str (len pbt)) " dwarf=" (str (car dwr))))
+    0))

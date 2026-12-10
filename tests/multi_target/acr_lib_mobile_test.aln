@@ -1,0 +1,579 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/acr_lib_mobile_test.aln -- cleanly stoppable / joinable --acr --lib teardown on every ACR
+;;; library target, iOS --acr libraries and --emit-header / --emit-modulemap / --lib-prefix with --acr --lib.
+;;; Builds tests/multi_target/acr_lib_mobile/m4_lib.aln (fanout, ping-pong, timers, TCP + AF_UNIX echo, dirty-I/O
+;;; files, all started from the host thread) with --acr --lib --lib-prefix m4_ --emit-header --emit-modulemap for
+;;; x86-64-linux, aarch64-linux, both Android triples and the three Apple triples, then:
+;;; - x86-64-linux: links a .so and runs m4_host.c for 3 dlopen -> init -> workload -> detach -> shutdown == 0 ->
+;;;   dlclose cycles (thread and fd counts back to their pre-dlopen values) and once more under strace, which must
+;;;   show 0 library-mapped anonymous bytes left after each shutdown; busy_lib.aln proves shutdown fails closed (-1)
+;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits; fail_*_lib.aln prove
+;;;   that init code which spawns an actor and then fails rolls every ACR thread back (init -1, shutdown 0 after the
+;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses; rbuf_lib.aln proves 8 host
+;;;   threads reading TCP at once never receive another connection's bytes;
+;;; - Android: zero TPIDR_EL0 writes / x18 / %gs / raw clone / statx / io_uring / epoll_pwait2 in the objects, an NDK
+;;;   clang Bionic .so link, and a static Bionic init -> workload -> shutdown == 0 run (native x86-64, qemu-aarch64);
+;;; - Apple: Mach-O objects with LC_BUILD_VERSION (macOS 1, iOS 2, iOS Simulator 7), the m4_ lifecycle and user exports,
+;;;   libSystem kqueue / kevent / pthread_create / pthread_join imports and zero svc; on macOS also 3 native cycles;
+;;; - stock invariance: examples/hello_pure.aln -O2 still prints its result and carries no ACR code.
+;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
+(def m4t-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Record one check skipped because an optional tool (or host) is missing.
+(def m4t-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; True when needle occurs in haystack.
+(def m4t-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; True when every needle occurs in haystack.
+(def m4t-all-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((m4t-has-p haystack (car needles)) (m4t-all-p haystack (cdr needles)))
+    (t nil)))
+
+;; True when no needle occurs in haystack.
+(def m4t-none-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((m4t-has-p haystack (car needles)) nil)
+    (t (m4t-none-p haystack (cdr needles)))))
+
+;; Number of occurrences of needle in haystack at or after i.
+(def m4t-count ((haystack str) (needle str) (i i64) (n i64)) -> i64
+  (let ((j (string-find haystack needle i)))
+    (if (fx< j 0) n (m4t-count haystack needle (fx+ j (len needle)) (fx+ n 1)))))
+
+;; True when path names an existing file.
+(def m4t-file-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; Run argv under a 300 s timeout when GNU timeout (or Homebrew gtimeout) is installed; on stock macOS without
+;; timeout, resolve bare argv[0] via sh/which and run directly via sh/exec-cmd. Returns (rc stdout stderr).
+(def m4t-run ((argv (list str))) -> (list any) (!fs-ro !exec)
+  (let* ((tb (sh/sys-which "timeout"))
+         (gt (if (null tb) (or (sh/which "timeout") (sh/which "gtimeout")) nil))
+         (r (cond
+              ((not (null tb)) (sh/exec-timeout 300 nil argv ""))
+              ((not (null gt)) (sh/exec-cmd (cons gt (cons "-k" (cons "2" (cons "--" (cons "300" argv))))) ""))
+              (t (let ((w (if (and (pairp argv) (fx< (string-find (car argv) "/" 0) 0)) (sh/which (car argv)) nil)))
+                   (sh/exec-cmd (if (null w) argv (cons w (cdr argv))) ""))))))
+    (list (at r 0) (at r 1) (at r 2))))
+
+;; Run argv, returning t on exit status 0 (printing the command and its stderr otherwise).
+(def m4t-ok ((argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (m4t-run argv)))
+    (if (fx= (nth 0 r) 0)
+      t
+      (progn (print-err (cat "  [CMD] " (str argv) "\n" (nth 2 r))) nil))))
+
+;; Path of a fixture file under tests/multi_target/acr_lib_mobile.
+(def m4t-fx ((name str)) -> str
+  (cat "tests/multi_target/acr_lib_mobile/" name))
+
+;; First executable dir/name among dirs, or "".
+(def m4t-probe ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((and (fx> (len (car dirs)) 0) (sh/exec-p (cat (car dirs) "/" name))) (cat (car dirs) "/" name))
+    (t (m4t-probe name (cdr dirs)))))
+
+;; Resolve a tool: through sh/which first, then dirs (NDK and LLVM bin directories). "" if absent.
+(def m4t-tool ((name str) (dirs (list str))) -> str (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (null w) (m4t-probe name dirs) w)))
+
+;; NDK LLVM bin directory of the first NDK root found (ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK), or "".
+(def m4t-ndk-bin () -> str (!fs-ro !exec)
+  (m4t-ndk-bin-of (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT") (sh/getenv "ANDROID_NDK")
+                        "/opt/android-ndk")))
+
+;; First root among roots holding toolchains/llvm/prebuilt/<host>/bin/clang, as that bin directory, or "".
+(def m4t-ndk-bin-of ((roots (list any))) -> str !fs-ro
+  (cond
+    ((null roots) "")
+    ((not (stringp (car roots))) (m4t-ndk-bin-of (cdr roots)))
+    ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"))
+     (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
+    ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang"))
+     (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
+    ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
+     (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
+    (t (m4t-ndk-bin-of (cdr roots)))))
+
+;; Build the fixture for tgt with build/alien --acr --lib --lib-prefix m4_ into dir/<tag>.o plus dir/<tag>.h and
+;; dir/<tag>/module.modulemap; returns t when all three were written.
+(def m4t-build ((tgt str) (dir str) (tag str)) -> bool (!io !fs !exec)
+  (let ((mmd (cat dir "/" tag)))
+    (sh/mkdir-p mmd)
+    (and (m4t-ok (list "build/alien" "--acr" "--lib" "--lib-dir" "lib" "--lib-prefix" "m4_" "--target" tgt
+                       "--file" (m4t-fx "m4_lib.aln") "--out-obj" (cat dir "/" tag ".o")
+                       "--emit-header" (cat dir "/" tag ".h") "--emit-modulemap" (cat mmd "/module.modulemap")))
+         (m4t-file-p (cat dir "/" tag ".o")) (m4t-file-p (cat dir "/" tag ".h"))
+         (m4t-file-p (cat mmd "/module.modulemap")))))
+
+;; The generated header declares the m4_ lifecycle and every user export (c-str parameters as const char *).
+(def m4t-header-ok-p ((h str)) -> bool
+  (m4t-all-p h (list "int32_t m4_alien_lib_init(void);" "int32_t m4_alien_lib_thread_detach(void);"
+                     "int32_t m4_alien_lib_shutdown(void);" "uint32_t m4_alien_abi_version(void);"
+                     "const char *m4_alien_last_error(void);" "int64_t m4_fan(int64_t n);" "int64_t m4_timers(void);"
+                     "int64_t m4_ux(const char *dir, int64_t id, int64_t n);" "#ifdef __cplusplus")))
+
+;; The generated module map names the header next to it.
+(def m4t-modmap-ok-p ((m str) (tag str)) -> bool
+  (and (m4t-has-p m "module ") (m4t-has-p m (cat "header \"../" tag ".h\"")) (m4t-has-p m "export *")))
+
+;; Build every target's object, header and module map; returns the list of (tag . built) pairs in target order.
+(def m4t-build-all ((dir str) (tgts (list (pair str str))) (acc (list any))) -> (list any) (!io !fs !exec)
+  (if (null tgts)
+    (reverse acc)
+    (m4t-build-all dir (cdr tgts) (cons (cons (cdr (car tgts)) (m4t-build (car (car tgts)) dir (cdr (car tgts)))) acc))))
+
+;; t when tag's build succeeded in the (tag . built) list.
+(def m4t-built-p ((builds (list any)) (tag str)) -> bool
+  (cond
+    ((null builds) nil)
+    ((equal (car (car builds)) tag) (not (null (cdr (car builds)))))
+    (t (m4t-built-p (cdr builds) tag))))
+
+;; Check every build plus its header and module map; returns the counters.
+(def m4t-check-builds ((st (list i64)) (dir str) (builds (list any))) -> (list i64) (!io !fs-ro)
+  (if (null builds)
+    st
+    (let* ((tag (car (car builds)))
+           (ok (not (null (cdr (car builds)))))
+           (h (if ok (read-file (cat dir "/" tag ".h")) ""))
+           (m (if ok (read-file (cat dir "/" tag "/module.modulemap")) ""))
+           (s1 (m4t-check st (cat tag ": --acr --lib --lib-prefix m4_ --emit-header --emit-modulemap builds the object,"
+                                  " a C99/C++ header with the m4_ lifecycle + user exports and a module map")
+                 (and ok (m4t-header-ok-p h) (m4t-modmap-ok-p m tag)))))
+      (m4t-check-builds s1 dir (cdr builds)))))
+
+;;; ------------------------------------------------------------------------------------------------
+;;; strace accounting (anonymous read/write non-stack mappings between M4_BEGIN and M4_END markers)
+;;; ------------------------------------------------------------------------------------------------
+
+;; Decimal prefix of text at i.
+(def m4t-dec ((text str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len text))
+    acc
+    (let ((c (char-code-at text i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (m4t-dec text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc))))
+
+;; Lowercase hexadecimal prefix of text at i (no 0x).
+(def m4t-hex ((text str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len text))
+    acc
+    (let* ((c (char-code-at text i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                (t -1))))
+      (if (fx< d 0) acc (m4t-hex text (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Page-rounded length.
+(def m4t-page ((n i64)) -> i64
+  (fx* (fx/ (fx+ n 4095) 4096) 4096))
+
+;; Remove [u, v) from every live (start . end) mapping, keeping the parts outside it.
+(def m4t-unmap ((live (list any)) (u i64) (v i64) (acc (list any))) -> (list any)
+  (if (null live)
+    acc
+    (let* ((a (car (car live)))
+           (b (cdr (car live)))
+           (hi (if (fx< b u) b u))
+           (acc1 (if (fx< a hi) (cons (cons a hi) acc) acc))
+           (lo (if (fx> a v) a v))
+           (acc2 (if (fx< lo b) (cons (cons lo b) acc1) acc1)))
+      (m4t-unmap (cdr live) u v acc2))))
+
+;; Apply one joined strace line: a successful anonymous read/write mmap(NULL, len, ...) adds a live mapping (libc's
+;; MAP_STACK thread stacks and PROT_NONE malloc arena reservations are not the library's), a successful munmap or
+;; the source of a successful mremap removes its range, and the mremap result becomes live.
+(def m4t-st-step ((l str) (live (list any))) -> (list any)
+  (let ((ui (string-find l "munmap(0x" 0))
+        (ri (string-find l "mremap(0x" 0))
+        (mi (string-find l "mmap(NULL, " 0)))
+    (cond
+      ((fx>= ui 0)
+       (let ((addr (m4t-hex l (fx+ ui 9) 0))
+             (n (m4t-dec l (fx+ (string-find l ", " ui) 2) 0)))
+         (if (s/ends-with (s/trim-right l) " = 0") (m4t-unmap live addr (fx+ addr (m4t-page n)) nil) live)))
+      ((fx>= ri 0)
+       (let* ((addr (m4t-hex l (fx+ ri 9) 0))
+              (c1 (string-find l ", " ri))
+              (n0 (m4t-dec l (fx+ c1 2) 0))
+              (n1 (m4t-dec l (fx+ (string-find l ", " (fx+ c1 2)) 2) 0))
+              (eq (string-find l " = 0x" ri)))
+         (if (fx< eq 0)
+           live
+           (let ((na (m4t-hex l (fx+ eq 5) 0)))
+             (cons (cons na (fx+ na (m4t-page n1))) (m4t-unmap live addr (fx+ addr (m4t-page n0)) nil))))))
+      ((and (fx>= mi 0) (m4t-has-p l "PROT_READ|PROT_WRITE") (m4t-has-p l "MAP_ANONYMOUS") (not (m4t-has-p l "MAP_STACK")))
+       (let ((n (m4t-dec l (fx+ mi 11) 0))
+             (eq (string-find l " = 0x" mi)))
+         (if (fx< eq 0)
+           live
+           (let ((addr (m4t-hex l (fx+ eq 5) 0)))
+             (cons (cons addr (fx+ addr (m4t-page n))) live)))))
+      (t live))))
+
+;; Rejoin strace -f lines split by a thread switch ("<pid> call(... <unfinished ...>" + "<pid> <... call
+;; resumed>rest") into one line at the resume point; other lines lose their pid.
+(def m4t-st-join ((ls (list str)) (pend (map str str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (s/trim-right (car ls)))
+           (sp (string-find l " " 0))
+           (pid (if (fx> sp 0) (sub l 0 sp) ""))
+           (body (if (fx> sp 0) (s/trim-left (sub l (fx+ sp 1) (len l))) l)))
+      (cond
+        ((s/ends-with body " <unfinished ...>")
+         (m4t-st-join (cdr ls) (put pend pid (sub body 0 (fx- (len body) 17))) acc))
+        ((s/starts-with body "<... ")
+         (let ((ri (string-find body "resumed>" 0)))
+           (m4t-st-join (cdr ls) (del pend pid)
+             (cons (cat (if (has pend pid) (get pend pid) "") (if (fx>= ri 0) (sub body (fx+ ri 8) (len body)) "")) acc))))
+        (t (m4t-st-join (cdr ls) pend (cons body acc)))))))
+
+;; Fold joined strace lines: each M4_BEGIN .. M4_END window starts from an empty live set; returns one
+;; (live-bytes . mmap-count) pair per completed window, in order.
+(def m4t-st-windows ((ls (list str)) (on bool) (live (list any)) (maps i64) (acc (list any))) -> (list any)
+  (cond
+    ((null ls) (reverse acc))
+    ((and (m4t-has-p (car ls) "write(") (m4t-has-p (car ls) "M4_BEGIN")) (m4t-st-windows (cdr ls) t nil 0 acc))
+    ((and on (m4t-has-p (car ls) "write(") (m4t-has-p (car ls) "M4_END"))
+     (m4t-st-windows (cdr ls) nil nil 0 (cons (cons (m4t-live-bytes live 0) maps) acc)))
+    (on (m4t-st-windows (cdr ls) t (m4t-st-step (car ls) live)
+          (if (m4t-has-p (car ls) "mmap(NULL, ") (fx+ maps 1) maps) acc))
+    (t (m4t-st-windows (cdr ls) nil live maps acc))))
+
+;; Bytes still mapped.
+(def m4t-live-bytes ((live (list any)) (acc i64)) -> i64
+  (if (null live) acc (m4t-live-bytes (cdr live) (fx+ acc (fx- (cdr (car live)) (car (car live)))))))
+
+;; t when every window left 0 live bytes after mapping something.
+(def m4t-windows-clean-p ((ws (list any))) -> bool
+  (cond
+    ((null ws) t)
+    ((and (fx= (car (car ws)) 0) (fx> (cdr (car ws)) 0)) (m4t-windows-clean-p (cdr ws)))
+    (t nil)))
+
+;; Human-readable "<bytes>B/<mmaps> mmaps" summary of each window.
+(def m4t-windows-str ((ws (list any)) (acc str)) -> str
+  (if (null ws)
+    acc
+    (m4t-windows-str (cdr ws) (cat acc (if (fx= (len acc) 0) "" ", ") (str (car (car ws))) "B/"
+                                   (str (cdr (car ws))) " mmaps"))))
+
+;;; ------------------------------------------------------------------------------------------------
+;;; x86-64-linux live dlopen cycles
+;;; ------------------------------------------------------------------------------------------------
+
+;; Link dir/x64lin.o into dir/libm4.so and m4_host.c (against the generated header) into dir/m4_host; t on success.
+(def m4t-linux-link ((cc str) (dir str)) -> bool (!io !fs !exec)
+  (progn
+    (sh/cp-file (cat dir "/x64lin.h") (cat dir "/m4.h"))
+    (and (m4t-ok (list cc "-shared" "-o" (cat dir "/libm4.so") (cat dir "/x64lin.o") "-pthread"))
+         (m4t-ok (list cc "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D_DEFAULT_SOURCE" "-I" dir (m4t-fx "m4_host.c")
+                       "-o" (cat dir "/m4_host") "-ldl" "-pthread")))))
+
+;; C++ compile check of the generated header (extern "C" block) with cxx; t on success.
+(def m4t-cxx-header-ok ((cxx str) (dir str)) -> bool (!io !fs !exec)
+  (progn
+    (write-file (cat dir "/hdr_check.cc") "#include \"m4.h\"\nint main() { return m4_alien_abi_version() ? 0 : 1; }\n")
+    (m4t-ok (list cxx "-fsyntax-only" "-Wall" "-Werror" "-I" dir (cat dir "/hdr_check.cc")))))
+
+;; x86-64-linux: header compiles as C99 and C++, 3 dlopen cycles pass, and strace shows zero leaked bytes per cycle.
+(def m4t-linux-x64 ((st (list i64)) (dir str) (built bool) (host-x64 bool)) -> (list i64) (!io !fs !exec)
+  (let* ((cc (m4t-tool "cc" (list "/usr/bin")))
+         (cxx (m4t-tool "c++" (list "/usr/bin")))
+         (strace (m4t-tool "strace" (list "/usr/bin")))
+         (n1 "x86-64-linux: 3 dlopen -> m4_alien_lib_init -> ACR workload -> detach -> m4_alien_lib_shutdown == 0 -> dlclose cycles (threads and fds back to baseline)")
+         (n2 "x86-64-linux: strace shows 0 library-mapped anonymous bytes left after each of 3 shutdowns")
+         (n3 "x86-64-linux: generated header compiles as C++ (extern \"C\")"))
+    (cond
+      ((not host-x64) (m4t-skip (m4t-skip st n1 "x86_64 Linux host") n2 "x86_64 Linux host"))
+      ((fx= (len cc) 0) (m4t-skip (m4t-skip st n1 "cc") n2 "cc"))
+      (t
+       (let* ((lk (and built (m4t-linux-link cc dir)))
+              (r (if lk (m4t-run (list (cat dir "/m4_host") (cat dir "/libm4.so") "3" dir)) (list 1 "" "")))
+              (_i (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | "))))
+              (s1 (m4t-check st n1 (and lk (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS")
+                                        (fx= (m4t-count (nth 1 r) " ok\n" 0 0) 3))))
+              (s2a (if (fx= (len cxx) 0) (m4t-skip s1 n3 "c++") (m4t-check s1 n3 (and lk (m4t-cxx-header-ok cxx dir)))))
+              (s2 (m4t-linux-rbuf (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc) dir cc)))
+         (if (fx= (len strace) 0)
+           (m4t-skip s2 n2 "strace")
+           (let* ((log (cat dir "/m4.strace"))
+                  (rs (if lk
+                        (m4t-run (list strace "-f" "-o" log "-e" "trace=mmap,munmap,mremap,write"
+                                       (cat dir "/m4_host") (cat dir "/libm4.so") "3" dir))
+                        (list 1 "" "")))
+                  (ws (if (m4t-file-p log) (m4t-st-windows (m4t-st-join (s/split-lines (read-file log)) (map) nil) nil nil 0 nil) nil)))
+             (print (cat "  [INFO] x86-64-linux strace windows: " (m4t-windows-str ws "")))
+             (m4t-check s2 n2 (and lk (fx= (nth 0 rs) 0) (m4t-has-p (nth 1 rs) "M4:PASS") (fx= (len ws) 3)
+                                   (m4t-windows-clean-p ws))))))))))
+
+;; x86-64-linux: a still-parked green actor makes shutdown fail closed (-1) with the library still usable; after the
+;; host stops it a second shutdown returns 0.
+(def m4t-linux-busy ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((obj (cat dir "/busy.o"))
+         (bin (cat dir "/busy_host"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--target" "x86-64-linux" "--file" (m4t-fx "busy_lib.aln")
+                               "--out-obj" obj))
+                 (m4t-ok (list cc "-std=c99" "-O2" "-D_DEFAULT_SOURCE" (m4t-fx "busy_host.c") obj "-o" bin "-pthread"))))
+         (r (if b (m4t-run (list bin)) (list 1 "" ""))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+    (m4t-check st "x86-64-linux: shutdown fails closed (-1, EBUSY) while a green actor is alive, the library stays usable, then returns 0"
+      (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "BUSY:PASS")))))
+
+;; x86-64-linux: 8 host threads (no ACR worker) pump 300 TCP echoes each through one library at once, and every reply
+;; holds only that thread's bytes (host threads must not share a receive buffer).
+(def m4t-linux-rbuf ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((obj (cat dir "/rbuf.o"))
+         (bin (cat dir "/rbuf_host"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--lib-dir" "lib" "--target" "x86-64-linux" "--file"
+                               (m4t-fx "rbuf_lib.aln") "--out-obj" obj))
+                 (m4t-ok (list cc "-std=c99" "-O2" "-D_DEFAULT_SOURCE" (m4t-fx "rbuf_host.c") obj "-o" bin "-pthread"))))
+         (r (if b (m4t-run (list "timeout" "300" bin "8" "300")) (list 1 "" ""))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+    (m4t-check st "x86-64-linux: 8 host threads reading TCP at once each get only their own connection's bytes"
+      (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "RB:PASS")))))
+
+;; Build fail_<mode>_lib.aln into dir/libfail_<mode>.so and run fail_host on it; returns its (status stdout stderr).
+(def m4t-fail-run ((dir str) (cc str) (mode str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat dir "/fail_" mode ".o"))
+         (so (cat dir "/libfail_" mode ".so"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--target" "x86-64-linux" "--file"
+                               (m4t-fx (cat "fail_" mode "_lib.aln")) "--out-obj" obj))
+                 (m4t-ok (list cc "-shared" "-o" so obj "-pthread"))))
+         (r (if b (m4t-run (list "timeout" "120" (cat dir "/fail_host") so mode)) (list 1 "" ""))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+    r))
+
+;; x86-64-linux: init code that spawns a green actor and then fails rolls every ACR thread back before the globals
+;; are released; a still-live actor keeps shutdown failing closed (-1) until it exits, and never yields a false 0.
+(def m4t-linux-init-fail ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((hb (m4t-ok (list cc "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D_DEFAULT_SOURCE" (m4t-fx "fail_host.c")
+                          "-o" (cat dir "/fail_host") "-ldl")))
+         (r1 (if hb (m4t-fail-run dir cc "short") (list 1 "" "")))
+         (s1 (m4t-check st "x86-64-linux: init spawns a short actor then fails -> init == -1, threads back to baseline, shutdown == 0, dlclose"
+               (and hb (fx= (nth 0 r1) 0) (m4t-has-p (nth 1 r1) "FAIL:PASS"))))
+         (r2 (if hb (m4t-fail-run dir cc "busy") (list 1 "" "")))
+         (s2 (m4t-check s1 "x86-64-linux: init spawns a parked actor then fails -> init == -1 (globals kept), shutdown == -1 while it lives, 0 once it exits, dlclose"
+               (and hb (fx= (nth 0 r2) 0) (m4t-has-p (nth 1 r2) "FAIL:PASS"))))
+         (r3 (if hb (m4t-fail-run dir cc "forever") (list 1 "" ""))))
+    (m4t-check s2 "x86-64-linux: init spawns a never-exiting actor then fails -> every shutdown fails closed (-1) with live ACR threads"
+      (and hb (fx= (nth 0 r3) 0) (m4t-has-p (nth 1 r3) "FAIL:PASS")))))
+
+;;; ------------------------------------------------------------------------------------------------
+;;; Android (Bionic) and aarch64-linux objects
+;;; ------------------------------------------------------------------------------------------------
+
+;; Disassembly needles Android app seccomp policies kill or Bionic forbids (AArch64: msr TPIDR_EL0, clone 220, clone3
+;; 435, statx 291, io_uring 425-427, epoll_pwait2 441; x86-64: %gs, FSGSBASE, arch_prctl 158, clone 56, clone3, statx
+;; 332, io_uring, epoll_pwait2).
+(def m4t-bad-needles ((a64-p bool)) -> (list str)
+  (if a64-p
+    (list "msr\ttpidr_el0" "x8, #0xdc " "x8, #0x1b3 " "x8, #0x123 " "x8, #0x1a9 " "x8, #0x1aa " "x8, #0x1ab "
+          "x8, #0x1b9 ")
+    (list "%gs:" "rdgsbase" "wrgsbase" "$0x9e, %eax" "$0x38, %eax" "$0x1b3, %eax" "$0x14c, %eax" "$0x1a9, %eax"
+          "$0x1aa, %eax" "$0x1ab, %eax" "$0x1b9, %eax")))
+
+;; True when some AArch64 disassembly line names x18 / w18 (the Android platform register) as an operand.
+(def m4t-x18-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((let ((l (car ls)))
+       (or (m4t-has-p l "\tx18") (m4t-has-p l " x18,") (m4t-has-p l " x18]") (m4t-has-p l "[x18")
+           (m4t-has-p l "\tw18") (m4t-has-p l " w18,") (s/ends-with l " x18") (s/ends-with l " w18")))
+     t)
+    (t (m4t-x18-p (cdr ls)))))
+
+;; Disassembly audit of one ELF object: no forbidden needle, x18 untouched on AArch64, and the positive controls (the
+;; raw epoll_pwait reactor syscall, joinable pthread start + pthread_join imports) present.
+(def m4t-elf-audit-ok ((od str) (nm str) (obj str) (a64-p bool)) -> bool (!fs-ro !exec)
+  (let* ((lc (string-downcase (nth 1 (m4t-run (list od "-d" "--no-show-raw-insn" obj)))))
+         (u (nth 1 (m4t-run (list nm "-u" obj))))
+         (d (nth 1 (m4t-run (list nm obj)))))
+    (and (fx> (len lc) 1000) (m4t-none-p lc (m4t-bad-needles a64-p))
+         (m4t-has-p lc (if a64-p "x8, #0x16 " "$0x119, %eax"))
+         (or (not a64-p) (not (m4t-x18-p (s/split-lines lc))))
+         (m4t-all-p u (list "pthread_create" "pthread_join"))
+         (m4t-all-p d (list " T m4_alien_lib_init" " T m4_alien_lib_shutdown" " T m4_fan" " T m4_file"
+                            " t rt_acr_lib_shutdown" " t rt_acr_lib_spawn_tc")))))
+
+;; Static Bionic M4_STATIC host for tag (clang --target=triple) linked with its object, run (via pre) in dir.
+(def m4t-android-static ((clang str) (triple str) (dir str) (tag str) (pre (list str))) -> (list any) (!io !fs !exec)
+  (progn
+    (sh/mkdir-p (cat dir "/" tag "_inc"))
+    (sh/cp-file (cat dir "/" tag ".h") (cat dir "/" tag "_inc/m4.h"))
+    (if (m4t-ok (list clang (cat "--target=" triple) "-std=c99" "-O2" "-static" "-DM4_STATIC" "-D_DEFAULT_SOURCE"
+                      "-I" (cat dir "/" tag "_inc") (m4t-fx "m4_host.c") (cat dir "/" tag ".o")
+                      "-o" (cat dir "/" tag "_static")))
+      (m4t-run (append pre (list (cat dir "/" tag "_static") dir)))
+      (list 1 "" "link failed"))))
+
+;; Android checks for one ISA (tag, API-26 triple for the .so, API-29 triple for the static host, a64-p).
+(def m4t-android-isa ((st (list i64)) (dir str) (bin str) (isa (list any)) (built bool) (qemu str) (host-m str))
+  -> (list i64) (!io !fs !exec)
+  (let* ((tag (nth 0 isa))
+         (a64-p (nth 3 isa))
+         (od (cat bin "/llvm-objdump"))
+         (nm (cat bin "/llvm-nm"))
+         (clang (cat bin "/clang"))
+         (n1 (cat tag ": zero TPIDR_EL0 / x18 / %gs / FSGSBASE / arch_prctl / raw clone / statx / io_uring /"
+                  " epoll_pwait2; joinable pthread_create + pthread_join; m4_ lifecycle, user exports and"
+                  " rt_acr_lib_shutdown"))
+         (n2 (cat tag ": NDK clang links a Bionic .so (-shared -Wl,-z,defs)"))
+         (n3 (cat tag ": static Bionic init -> ACR workload -> detach -> shutdown == 0 (threads and fds back to"
+                  " baseline), re-init -1"))
+         (n4 (cat tag ": dlopen -> shutdown == 0 -> dlclose x 3 on a Bionic device"))
+         (s1 (m4t-check st n1 (and built (m4t-elf-audit-ok od nm (cat dir "/" tag ".o") a64-p))))
+         (s2 (m4t-check s1 n2 (and built (m4t-ok (list clang (cat "--target=" (nth 1 isa)) "-shared" "-Wl,-z,defs"
+                                                      "-Wl,-z,max-page-size=16384" (cat dir "/" tag ".o")
+                                                      "-o" (cat dir "/lib" tag ".so"))))))
+         (runnable (if a64-p (or (equal host-m "aarch64") (fx> (len qemu) 0)) (equal host-m "x86_64")))
+         (pre (if (and a64-p (not (equal host-m "aarch64"))) (list qemu) nil))
+         (s3 (if runnable
+               (let ((r (if built (m4t-android-static clang (nth 2 isa) dir tag pre) (list 1 "" ""))))
+                 (print (cat "  [INFO] " tag ": " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+                 (m4t-check s2 n3 (and built (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS"))))
+               (m4t-skip s2 n3 (if a64-p "qemu-aarch64" "x86_64 host")))))
+    (m4t-skip s3 n4 "Android device (adb)")))
+
+;; aarch64-linux (glibc) library: the object is audited like Android; running it needs an AArch64 glibc host.
+(def m4t-linux-a64 ((st (list i64)) (dir str) (bin str) (built bool)) -> (list i64) (!io !fs !exec)
+  (let* ((n1 "aarch64-linux: zero TPIDR_EL0 / x18 / raw clone / statx / io_uring / epoll_pwait2; joinable pthreads")
+         (n2 "aarch64-linux: 3 dlopen -> init -> ACR workload -> shutdown == 0 -> dlclose cycles")
+         (cc (m4t-tool "aarch64-linux-gnu-gcc" nil))
+         (qemu (m4t-tool "qemu-aarch64" nil))
+         (s1 (if (fx= (len bin) 0)
+               (m4t-skip st n1 "llvm-objdump (Android NDK)")
+               (m4t-check st n1 (and built (m4t-elf-audit-ok (cat bin "/llvm-objdump") (cat bin "/llvm-nm")
+                                             (cat dir "/a64lin.o") t))))))
+    (if (or (fx= (len cc) 0) (fx= (len qemu) 0))
+      (m4t-skip s1 n2 "aarch64-linux-gnu-gcc + qemu-aarch64")
+      (let* ((_d (sh/mkdir-p (cat dir "/a64lin_inc")))
+             (_h (sh/cp-file (cat dir "/a64lin.h") (cat dir "/a64lin_inc/m4.h")))
+             (lk (and built (m4t-ok (list cc "-shared" "-o" (cat dir "/libm4a.so") (cat dir "/a64lin.o")))
+                      (m4t-ok (list cc "-std=c99" "-O2" "-D_DEFAULT_SOURCE" "-I" (cat dir "/a64lin_inc")
+                                    (m4t-fx "m4_host.c") "-o" (cat dir "/m4_host_a64") "-ldl" "-pthread"))))
+             (r (if lk (m4t-run (list qemu "-L" "/usr/aarch64-linux-gnu" (cat dir "/m4_host_a64")
+                                      (cat dir "/libm4a.so") "3" dir))
+                  (list 1 "" ""))))
+        (m4t-check s1 n2 (and lk (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS")))))))
+
+;;; ------------------------------------------------------------------------------------------------
+;;; Apple (macOS, iOS, iOS Simulator) Mach-O objects
+;;; ------------------------------------------------------------------------------------------------
+
+;; Mach-O audit of one Apple object: LC_BUILD_VERSION for platform, the m4_ lifecycle and user exports, libSystem
+;; kqueue / kevent / pthread_create / pthread_join imports, and zero svc instructions (Mach-O objects keep no local
+;; symbols, so the ACR shutdown gate itself is only observable in the native macOS run).
+(def m4t-macho-ok ((od str) (nm str) (obj str) (platform str)) -> bool (!fs-ro !exec)
+  (let* ((ph (nth 1 (m4t-run (list od "--macho" "--private-headers" obj))))
+         (bi (string-find ph "cmd LC_BUILD_VERSION" 0))
+         (u (nth 1 (m4t-run (list nm "-u" obj))))
+         (d (nth 1 (m4t-run (list nm obj))))
+         (dis (nth 1 (m4t-run (list od "-d" "--no-show-raw-insn" obj)))))
+    (and (fx>= bi 0) (m4t-has-p (sub ph bi (len ph)) (cat "platform " platform "\n"))
+         (m4t-all-p d (list " T _m4_alien_lib_init" " T _m4_alien_lib_shutdown" " T _m4_alien_lib_thread_detach"
+                            " T _m4_alien_abi_version" " T _m4_alien_last_error" " T _m4_fan" " T _m4_ux"))
+         (m4t-all-p u (list "_kqueue\n" "_kevent\n" "_pthread_create\n" "_pthread_join\n"))
+         (not (m4t-has-p u "_clone")) (fx> (len dis) 1000) (not (m4t-has-p dis "\tsvc\t")))))
+
+;; Apple checks: three Mach-O audits plus, on a macOS host, 3 native dlopen cycles of a .dylib (sockets under /tmp,
+;; since macOS temporary directories exceed the 104-byte AF_UNIX path limit).
+(def m4t-apple ((st (list i64)) (dir str) (bin str) (builds (list any))) -> (list i64) (!io !fs !exec)
+  (let* ((od (if (fx> (len bin) 0) (cat bin "/llvm-objdump") (m4t-tool "llvm-objdump" nil)))
+         (nm (if (fx> (len bin) 0) (cat bin "/llvm-nm") (m4t-tool "llvm-nm" nil)))
+         (n0 "Apple: --acr --lib Mach-O objects (macOS / iOS / iOS Simulator)")
+         (n4 "aarch64-apple-darwin: 3 native dlopen -> init -> ACR workload -> shutdown == 0 -> dlclose cycles")
+         (darwin (equal (s/trim (nth 1 (m4t-run (list "uname" "-s")))) "Darwin")))
+    (if (or (fx= (len od) 0) (fx= (len nm) 0))
+      (m4t-skip (m4t-skip st n0 "llvm-objdump / llvm-nm") n4 "macOS host")
+      (let* ((s1 (m4t-check st "aarch64-apple-darwin: Mach-O LC_BUILD_VERSION macos, m4_ exports, libSystem kqueue/kevent/pthread_create/pthread_join imports, zero svc"
+                   (and (m4t-built-p builds "darwin") (m4t-macho-ok od nm (cat dir "/darwin.o") "macos"))))
+             (s2 (m4t-check s1 "aarch64-apple-ios: Mach-O LC_BUILD_VERSION ios, m4_ exports, libSystem kqueue/kevent/pthread_create/pthread_join imports, zero svc"
+                   (and (m4t-built-p builds "ios") (m4t-macho-ok od nm (cat dir "/ios.o") "ios"))))
+             (s3 (m4t-check s2 "aarch64-apple-ios-sim: Mach-O LC_BUILD_VERSION iossimulator, m4_ exports, libSystem kqueue/kevent/pthread_create/pthread_join imports, zero svc"
+                   (and (m4t-built-p builds "iossim") (m4t-macho-ok od nm (cat dir "/iossim.o") "iossimulator")))))
+        (if (not darwin)
+          (m4t-skip s3 n4 "macOS host")
+          (let* ((_c (sh/cp-file (cat dir "/darwin.h") (cat dir "/m4.h")))
+                 (lk (and (m4t-built-p builds "darwin")
+                          (m4t-ok (list "clang" "-dynamiclib" "-o" (cat dir "/libm4.dylib") (cat dir "/darwin.o")))
+                          (m4t-ok (list "clang" "-std=c99" "-O2" "-I" dir (m4t-fx "m4_host.c") "-o" (cat dir "/m4_host_mac")))))
+                 (r (if lk (m4t-run (list (cat dir "/m4_host_mac") (cat dir "/libm4.dylib") "3" "/tmp")) (list 1 "" ""))))
+            (print (cat "  [INFO] macOS: " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+            (m4t-check s3 n4 (and lk (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS")))))))))
+
+;;; ------------------------------------------------------------------------------------------------
+;;; Stock invariance and suite driver
+;;; ------------------------------------------------------------------------------------------------
+
+;; examples/hello_pure.aln -O2 (stock runtime) still prints its certified result and links zero ACR code.
+;; Append xa-cli-main calling (demo) so the executable prints the result uniformly on both Linux ELF and macOS Mach-O
+;; (object-linked Mach-O executables invoke xa-cli-main directly rather than carrying the packed-ELF --call dispatcher).
+(def m4t-stock ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((src (cat dir "/hello_pure_run.aln"))
+         (_w (write-file src (cat (read-file "examples/hello_pure.aln") "\n(def xa-cli-main () !io (print (demo)) 0)\n")))
+         (bin (cat dir "/hello_pure"))
+         (b (m4t-ok (list "build/alien" "--file" src "-O2" "--bin" bin)))
+         (r (if b (m4t-run (list bin)) (list 1 "" "")))
+         (g (if b (m4t-run (list "grep" "-c" "-a" "-e" "rt_acr_" "-e" "acr_lib" bin)) (list 0 "1" ""))))
+    (m4t-check st "stock invariance: examples/hello_pure.aln -O2 prints its result and carries zero ACR code"
+      (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "#(pure-ok #(42 2 42 1764) #(42 7) #(88 44 2 333) #(\"ALIEN\" 2 42))")
+           (equal (s/trim (nth 1 g)) "0")))))
+
+;; Every --acr --lib target as (triple . tag).
+(def m4t-targets () -> (list (pair str str))
+  (list (cons "x86-64-linux" "x64lin") (cons "aarch64-linux" "a64lin") (cons "aarch64-linux-android" "a64and")
+        (cons "x86-64-linux-android" "x64and") (cons "aarch64-apple-darwin" "darwin") (cons "aarch64-apple-ios" "ios")
+        (cons "aarch64-apple-ios-sim" "iossim")))
+
+;; Run every section in tmp and return the process exit status (0 when nothing failed).
+(def m4t-suite ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((host-m (s/trim (nth 1 (m4t-run (list "uname" "-m")))))
+         (host-x64 (and (equal host-m "x86_64") (equal (s/trim (nth 1 (m4t-run (list "uname" "-s")))) "Linux")))
+         (bin (m4t-ndk-bin))
+         (qemu (m4t-tool "qemu-aarch64" nil))
+         (builds (m4t-build-all tmp (m4t-targets) nil))
+         (s0 (m4t-check-builds (list 0 0 0) tmp builds))
+         (s1 (m4t-linux-x64 s0 tmp (m4t-built-p builds "x64lin") host-x64))
+         (s2 (m4t-linux-a64 s1 tmp bin (m4t-built-p builds "a64lin")))
+         (s3 (if (fx= (len bin) 0)
+               (m4t-skip s2 "Android NDK checks (objects, Bionic .so link, static Bionic runs)" "Android NDK")
+               (m4t-android-isa (m4t-android-isa s2 tmp bin (list "a64and" "aarch64-linux-android26"
+                                                                    "aarch64-linux-android29" t)
+                                  (m4t-built-p builds "a64and") qemu host-m)
+                 tmp bin (list "x64and" "x86_64-linux-android26" "x86_64-linux-android26" nil)
+                 (m4t-built-p builds "x64and") qemu host-m)))
+         (s4 (m4t-apple s3 tmp bin builds))
+         (s5 (m4t-stock s4 tmp)))
+    (print (cat "=== acr_lib_mobile_test: PASS=" (str (nth 0 s5)) " FAIL=" (str (nth 1 s5)) " SKIP=" (str (nth 2 s5))
+                " ==="))
+    (if (fx= (nth 1 s5) 0) 0 1)))
+
+;; Entry point: run the suite in a fresh temporary directory (kept when ALIEN_KEEP_TMP is set).
+(def xa-cli-main () (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "m4_acr_lib.")))
+    (if (null tmp)
+      (progn (print "  [FAIL] cannot create a temporary directory") 1)
+      (let ((rc (m4t-suite tmp)))
+        (if (null (sh/getenv "ALIEN_KEEP_TMP")) (sh/rm-rf tmp) (print (cat "  [INFO] artifacts kept in " tmp)))
+        rc))))

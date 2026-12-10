@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A review fix: the invariance re-check keeps accepting a type variable that fills several invariant
+;; positions with the same type, union or not, including inside a pid protocol.
+(type U (or i64 str))
+
+(def (same a) ((m (map a a))) -> (map a a) m)
+
+(def (same2 a) ((m (map a (tuple a)))) -> (map a (tuple a)) m)
+
+(def (tell2 a) ((p (pid (map a a))) (x a)) -> i64 !actors
+  (progn (send p (map-put (make-map) x x)) 0))
+
+(def ok1 ((m (map U U))) -> (map U U) (same m))
+
+(def ok2 ((m (map i64 i64))) -> (map i64 i64) (same m))
+
+(def ok3 ((m (map U (tuple U)))) -> (map U (tuple U)) (same2 m))
+
+(def ok4 ((p (pid (map U U)))) -> i64 !actors (tell2 p "s"))
+
+(def ok5 ((p (pid (map i64 i64)))) -> i64 !actors (tell2 p 5))
+
+(def main () -> (list i64)
+  (let (((m (map U U)) (make-map)))
+    (list (len (map-keys (ok1 (map-put m 1 "a"))))
+          (len (map-keys (ok2 (map-put (make-map) 1 2)))))))

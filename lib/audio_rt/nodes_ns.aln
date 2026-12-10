@@ -1,0 +1,426 @@
+;;; audio_rt.nodes_ns -- Faithful ADSP IR port of WebRTC NoiseSuppressor (W8) at 16, 32, and 48 kHz
+;;; across all four suppression levels (6, 12, 18, 21 dB), including 2-band QMF (32 kHz) and 3-band polyphase
+;;; DCT filter bank (48 kHz) around the low-band Wiener filter (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9,
+;;; 10.1, 10.3, 10.4, and 11). Pure.
+;;;
+;;; Upstream provenance:
+;;;   Package:  webrtc-audio-processing 1.3 (SHA-256: 95552fc17faa0202133707bbb3727e8c2cf64d4266fe31bfdb2298d769c1db75)
+;;;   Files:    webrtc/modules/audio_processing/ns/noise_suppressor.{h,cc}
+;;;   License:  BSD-3-Clause with WebRTC Additional IP Rights Grant (Patents).
+;;;             Full verbatim license and patent grant text retained in `lib/audio_rt/THIRD_PARTY_NOTICES.md`.
+(module audio_rt.nodes_ns
+  (export
+    ns-const-regions ns-const-inits
+    ns-state-regions ns-resets
+    emit-ns-analyze-process
+    w8-ns-program)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fft :as nfft)
+  (import audio_rt.nodes_ns_bands :as nsb)
+  (import audio_rt.nodes_ns_model :as nsm)
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar f32 expression for §5.3 state stores.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Convert f64 list to `ev/Val` f32 list.
+  (def- vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
+
+  ;; Repeat f64 `v` `n` times as `ev/Val` f32 list.
+  (def- vf-rep ((n i64) (v f64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx<= n 0) acc (vf-rep (fx- n 1) v (cons (ev/VF (fe/f32-round v)) acc))))
+
+  ;; Repeat integer `v` `n` times as `ev/Val` list.
+  (def- vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
+
+  ;; Exact 96-element `kBlocks160w256FirstHalf` hybrid window from `noise_suppressor.cc`.
+  (def- ns-win96-vals () -> (list ev/Val)
+    (vf-list
+      (list
+        0.00000000 0.01636173 0.03271908 0.04906767 0.06540313 0.08172107 0.09801714 0.11428696
+        0.13052619 0.14673047 0.16289547 0.17901686 0.19509032 0.21111155 0.22707626 0.24298018
+        0.25881905 0.27458862 0.29028468 0.30590302 0.32143947 0.33688985 0.35225005 0.36751594
+        0.38268343 0.39774847 0.41270703 0.42755509 0.44228869 0.45690388 0.47139674 0.48576339
+        0.50000000 0.51410274 0.52806785 0.54189158 0.55557023 0.56910015 0.58247770 0.59569930
+        0.60876143 0.62166057 0.63439328 0.64695615 0.65934582 0.67155895 0.68359230 0.69544264
+        0.70710678 0.71858162 0.72986407 0.74095113 0.75183981 0.76252720 0.77301045 0.78328675
+        0.79335334 0.80320753 0.81284668 0.82226822 0.83146961 0.84044840 0.84920218 0.85772861
+        0.86602540 0.87409034 0.88192126 0.88951608 0.89687274 0.90398929 0.91086382 0.91749450
+        0.92387953 0.93001722 0.93590593 0.94154407 0.94693013 0.95206268 0.95694034 0.96156180
+        0.96592583 0.97003125 0.97387698 0.97746197 0.98078528 0.98384601 0.98664333 0.98917651
+        0.99144486 0.99344778 0.99518473 0.99665524 0.99785892 0.99879546 0.99946459 0.99986614) nil))
+
+  ;; `KConst` regions for W8 NoiseSuppressor (256-pt FFT perm/tw, 96-tap window, 129-entry log_table, level tables).
+  (def ns-const-regions ((sr i64)) -> (list ir/Region)
+    (append (nfft/fft-const-regions "ns256" 256)
+      (append (nsb/ns-bands-const-regions sr)
+        (list
+          (ir/make-region "ns_win96" (ir/EF32) 96 16 (ir/KConst) "")
+          (ir/make-region "ns_log_tbl" (ir/EF32) 129 16 (ir/KConst) "")
+          ;; 4 levels (k6dB, k12dB, k18dB, k21dB): over_sub, min_gain, use_adj
+          (ir/make-region "ns_lvl_ov" (ir/EF32) 4 16 (ir/KConst) "")
+          (ir/make-region "ns_lvl_mg" (ir/EF32) 4 16 (ir/KConst) "")
+          (ir/make-region "ns_lvl_ua" (ir/EI32) 4 16 (ir/KConst) "")))))
+
+  ;; `ConstInit` payloads matching `ns-const-regions`.
+  (def ns-const-inits ((sr i64)) -> (list sc/ConstInit)
+    (append (nfft/fft-const-inits "ns256" 256)
+      (append (nsb/ns-bands-const-inits sr)
+        (list
+          (sc/make-constinit "ns_win96" (ns-win96-vals))
+          (sc/make-constinit "ns_log_tbl" (nsm/ns-log-table-vals))
+          (sc/make-constinit "ns_lvl_ov" (vf-list (list 1.0 1.0 1.1 1.25) nil))
+          (sc/make-constinit "ns_lvl_mg" (vf-list (list 0.5 0.25 0.125 0.09) nil))
+          (sc/make-constinit "ns_lvl_ua" (vi-list (list 0 1 1 1) nil))))))
+
+  ;; `KState` + `KScratch` regions for one W8 NoiseSuppressor node owned by `owner`.
+  (def ns-state-regions ((sr i64) (owner str)) -> (list ir/Region)
+    (append (nsb/ns-bands-state-regions sr owner "nsb")
+      (list
+        (ir/make-region "ns_an_mem" (ir/EF32) 96 16 (ir/KState) owner)
+        (ir/make-region "ns_pr_mem" (ir/EF32) 96 16 (ir/KState) owner)
+        (ir/make-region "ns_sy_mem" (ir/EF32) 96 16 (ir/KState) owner)
+        (ir/make-region "ns_dl1" (ir/EF32) 96 16 (ir/KState) owner)
+        (ir/make-region "ns_dl2" (ir/EF32) 96 16 (ir/KState) owner)
+        (ir/make-region "ns_prev_asig" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_noise" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_pnoise_prev" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_cnoise" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_pnoise" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_ne_sc" (ir/EF32) 4 16 (ir/KState) owner)
+        (ir/make-region "ns_q_dens" (ir/EF32) 387 16 (ir/KState) owner)
+        (ir/make-region "ns_q_lq" (ir/EF32) 387 16 (ir/KState) owner)
+        (ir/make-region "ns_q_val" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_q_cnt" (ir/EI32) 4 16 (ir/KState) owner)
+        (ir/make-region "ns_avg_lrt" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_sprob" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_sm" (ir/EF32) 8 16 (ir/KState) owner)
+        (ir/make-region "ns_pm" (ir/EF32) 8 16 (ir/KState) owner)
+        (ir/make-region "ns_hlrt" (ir/EI32) 1000 16 (ir/KState) owner)
+        (ir/make-region "ns_hflat" (ir/EI32) 1000 16 (ir/KState) owner)
+        (ir/make-region "ns_hdiff" (ir/EI32) 1000 16 (ir/KState) owner)
+        (ir/make-region "ns_wfilt" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_winit" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_wprev" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_meta" (ir/EI32) 4 16 (ir/KState) owner)
+        ;; Working buffers
+        (ir/make-region "ns_ext" (ir/EF32) 256 16 (ir/KState) owner)
+        (ir/make-region "ns_re" (ir/EF32) 256 16 (ir/KScratch) owner)
+        (ir/make-region "ns_im" (ir/EF32) 256 16 (ir/KScratch) owner)
+        (ir/make-region "ns_sp_re" (ir/EF32) 256 16 (ir/KState) owner)
+        (ir/make-region "ns_sp_im" (ir/EF32) 256 16 (ir/KState) owner)
+        (ir/make-region "ns_sig" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_log_sp" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_prior_snr" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_post_snr" (ir/EF32) 129 16 (ir/KState) owner)
+        (ir/make-region "ns_b0" (ir/EF32) 160 16 (ir/KState) owner)
+        (ir/make-region "ns_b1" (ir/EF32) 160 16 (ir/KState) owner)
+        (ir/make-region "ns_b2" (ir/EF32) 160 16 (ir/KState) owner))))
+
+  ;; Non-zero initial state images matching `NoiseSuppressor` constructor.
+  (def ns-resets () -> (list sc/ResetInit)
+    (list
+      (sc/make-resetinit "ns_prev_asig" (vf-rep 129 1.0 nil))
+      (sc/make-resetinit "ns_q_dens" (vf-rep 387 0.3 nil))
+      (sc/make-resetinit "ns_q_lq" (vf-rep 387 8.0 nil))
+      (sc/make-resetinit "ns_q_cnt" (vi-list (list 66 133 200 1) nil))
+      (sc/make-resetinit "ns_avg_lrt" (vf-rep 129 0.5 nil))
+      ;; `ns_sm`: `[lrt=0.5, flat=0.5, diff=0.5, diff_norm=0, sig_en_sum=0, prior_sp=0.5]`
+      (sc/make-resetinit "ns_sm" (vf-list (list 0.5 0.5 0.5 0.0 0.0 0.5 0.0 0.0) nil))
+      ;; `ns_pm`: `[lrt=0.5, flat_thr=0.5, diff_thr=0.5, lrt_w=1.0, flat_w=0, diff_w=0]`
+      (sc/make-resetinit "ns_pm" (vf-list (list 0.5 0.5 0.5 1.0 0.0 0.0 0.0 0.0) nil))
+      (sc/make-resetinit "ns_wfilt" (vf-rep 129 1.0 nil))
+      ;; `ns_meta`: `[num_analyzed_frames=-1, hist_ctr=500, rd_idx=0, 0]` (matches `noise_suppressor.h`!)
+      (sc/make-resetinit "ns_meta" (vi-list (list -1 500 0 0) nil))))
+
+  ;; Emit `FormExtendedFrame(frame[160], old[96], ns_ext[256])` + `ApplyFilterBankWindow(ns_ext)`.
+  (def- emit-form-and-win ((fr-rn str) (mem-rn str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        (ir/SFor "i" 96
+          (list (ir/SStore f32 "ns_ext" (ir/IVar "i") (safe-f (ir/XLoad f32 mem-rn (ir/IVar "i"))))))
+        (ir/SFor "i" 160
+          (list (ir/SStore f32 "ns_ext" (ir/IAdd (ir/IConst 96) (ir/IVar "i"))
+                           (safe-f (ir/XLoad f32 fr-rn (ir/IVar "i"))))))
+        (ir/SFor "i" 96
+          (list (ir/SStore f32 mem-rn (ir/IVar "i")
+                           (safe-f (ir/XLoad f32 "ns_ext" (ir/IAdd (ir/IConst 160) (ir/IVar "i")))))))
+        (ir/SFor "i" 96
+          (list (ir/SStore f32 "ns_ext" (ir/IVar "i")
+                           (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_win96" (ir/IVar "i"))
+                                             (ir/XLoad f32 "ns_ext" (ir/IVar "i")))))))
+        (ir/SFor "i" 95
+          (let ((dst-ix (ir/IAdd (ir/IConst 161) (ir/IVar "i")))
+                (w-ix (ir/IAdd (ir/IConst 95) (ir/IMulc -1 (ir/IVar "i")))))
+            (list (ir/SStore f32 "ns_ext" dst-ix
+                             (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_win96" w-ix)
+                                               (ir/XLoad f32 "ns_ext" dst-ix))))))))))
+
+  ;; Emit `ApplyFilterBankWindow(ns_re)` on IFFT output.
+  (def- emit-synth-win () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        (ir/SFor "i" 96
+          (list (ir/SStore f32 "ns_re" (ir/IVar "i")
+                           (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_win96" (ir/IVar "i"))
+                                     (ir/XLoad f32 "ns_re" (ir/IVar "i"))))))
+        (ir/SFor "i" 95
+          (let ((dst-ix (ir/IAdd (ir/IConst 161) (ir/IVar "i")))
+                (w-ix (ir/IAdd (ir/IConst 95) (ir/IMulc -1 (ir/IVar "i")))))
+            (list (ir/SStore f32 "ns_re" dst-ix
+                             (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_win96" w-ix)
+                                       (ir/XLoad f32 "ns_re" dst-ix)))))))))
+
+  ;; Emit `ComputeMagnitudeSpectrum(ns_re, ns_im, ns_sig)` (`sqrt(re^2 + im^2) + 1.0f`).
+  (def- emit-mag-spec ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        (ir/SStore f32 "ns_sig" (ir/IConst 0)
+                   (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 "ns_re" (ir/IConst 0))) (kf32 1.0))))
+        (ir/SStore f32 "ns_sig" (ir/IConst 128)
+                   (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 "ns_re" (ir/IConst 128))) (kf32 1.0))))
+        (ir/SFor "i0" 127
+          (let ((k (ir/IAdd (ir/IVar "i0") (ir/IConst 1))))
+            (list
+              (ir/SLet "rr" f32 (ir/XLoad f32 "ns_re" k))
+              (ir/SLet "mm" f32 (ir/XLoad f32 "ns_im" k))
+              (ir/SLet "p2" f32 (if fused (ir/XFma f32 (ir/XVar "rr") (ir/XVar "rr") (ir/XFBin (ir/FMul) f32 (ir/XVar "mm") (ir/XVar "mm")))
+                                  (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "rr") (ir/XVar "rr"))
+                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "mm") (ir/XVar "mm")))))
+              (ir/SStore f32 "ns_sig" k (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XFUn (ir/FSqrt) f32 (ir/XVar "p2")) (kf32 1.0))))))))))
+
+  ;; Emit `DelaySignal` + `upper_band_gain` scaling on one upper band `b-rn[0..159]` with 96-sample delay `dl-rn`.
+  (def- emit-upper-band-apply ((b-rn str) (dl-rn str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        ;; Save new tail `b[64..159]` temporarily in `ns_ext[0..95]`, build delayed frame in `ns_ext[96..255]`
+        (ir/SFor "i" 96
+          (list
+            (ir/SStore f32 "ns_ext" (ir/IAdd (ir/IConst 96) (ir/IVar "i")) (safe-f (ir/XLoad f32 dl-rn (ir/IVar "i"))))
+            (ir/SStore f32 dl-rn (ir/IVar "i") (safe-f (ir/XLoad f32 b-rn (ir/IAdd (ir/IConst 64) (ir/IVar "i")))))))
+        (ir/SFor "i" 64
+          (list (ir/SStore f32 "ns_ext" (ir/IAdd (ir/IConst 192) (ir/IVar "i")) (safe-f (ir/XLoad f32 b-rn (ir/IVar "i"))))))
+        (ir/SFor "i" 160
+          (list
+            (ir/SLet "y" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ub_gain")
+                                       (ir/XLoad f32 "ns_ext" (ir/IAdd (ir/IConst 96) (ir/IVar "i")))))
+            (ir/SStore f32 b-rn (ir/IVar "i")
+                       (safe-f (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "y") (kf32 -32768.0)) (kf32 32767.0)))))))))
+
+  ;; Emit `NoiseSuppressor::Analyze` on `ns_b0[0..159]`.
+  (def- emit-ns-analyze ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SFor "i" 129
+          (list (ir/SStore f32 "ns_pnoise_prev" (ir/IVar "i") (safe-f (ir/XLoad f32 "ns_noise" (ir/IVar "i"))))))
+        ;; Zero-frame energy check
+        (ir/SLet "zf_e" f32 (kf32 0.0))
+        (ir/SFor "i" 96
+          (list (ir/SLet "v" f32 (ir/XLoad f32 "ns_an_mem" (ir/IVar "i")))
+                (ir/SSet "zf_e" (ir/XFBin (ir/FAdd) f32 (ir/XVar "zf_e") (ir/XFBin (ir/FMul) f32 (ir/XVar "v") (ir/XVar "v"))))))
+        (ir/SFor "i" 160
+          (list (ir/SLet "v" f32 (ir/XLoad f32 "ns_b0" (ir/IVar "i")))
+                (ir/SSet "zf_e" (ir/XFBin (ir/FAdd) f32 (ir/XVar "zf_e") (ir/XFBin (ir/FMul) f32 (ir/XVar "v") (ir/XVar "v"))))))
+        (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "zf_e"))
+          (append
+            (list
+              (ir/SLet "nf_old" i32 (ir/XLoad i32 "ns_meta" (ir/IConst 0)))
+              (ir/SLet "nfr" i32
+                       (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "nf_old") (ki32 2147483647))
+                                   (ir/XIBin (ir/IAddW) i32 (ir/XVar "nf_old") (ki32 1)) (ki32 2147483647)))
+              (ir/SStore i32 "ns_meta" (ir/IConst 0) (ir/XVar "nfr")))
+            (append (emit-form-and-win "ns_b0" "ns_an_mem")
+              (append (nfft/emit-fft-perm-load-bufs 256 "ns256_perm" "ns_ext" "" "ns_re" "ns_im")
+                (append (nfft/emit-fft-stages 256 nil fused "ns_re" "ns_im" "ns256_tw")
+                  (append (emit-mag-spec fused)
+                    (append
+                      (list
+                        (ir/SLet "sig_en" f32 (kf32 0.0))
+                        (ir/SLet "sig_sum" f32 (kf32 0.0))
+                        (ir/SFor "i" 129
+                          (list
+                            (ir/SLet "rr" f32 (ir/XLoad f32 "ns_re" (ir/IVar "i")))
+                            (ir/SLet "mm" f32 (ir/XLoad f32 "ns_im" (ir/IVar "i")))
+                            (ir/SSet "sig_en" (ir/XFBin (ir/FAdd) f32 (ir/XVar "sig_en")
+                                                        (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "rr") (ir/XVar "rr"))
+                                                                  (ir/XFBin (ir/FMul) f32 (ir/XVar "mm") (ir/XVar "mm")))))
+                            (ir/SSet "sig_sum" (ir/XFBin (ir/FAdd) f32 (ir/XVar "sig_sum") (ir/XLoad f32 "ns_sig" (ir/IVar "i"))))))
+                        (ir/SSet "sig_en" (ir/XFBin (ir/FMul) f32 (ir/XVar "sig_en") (kf32 (f64/ 1.0 129.0)))))
+                      (append (nsm/emit-noise-pre-update fused)
+                        (append (nsm/emit-compute-snr fused)
+                          (append (nsm/emit-speech-prob-update fused)
+                            (append (nsm/emit-noise-post-update fused)
+                              (list (ir/SFor "i" 129
+                                      (list (ir/SStore f32 "ns_prev_asig" (ir/IVar "i")
+                                                       (safe-f (ir/XLoad f32 "ns_sig" (ir/IVar "i")))))))))))))))))
+          nil))))
+
+  ;; Emit `NoiseSuppressor::Process` on `ns_b0` (and upper bands `ns_b1`/`ns_b2` when `num-bands > 1`).
+  (def- emit-ns-process ((fused bool) (num-bands i64)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (append
+        (list (ir/SLet "nfr" i32 (ir/XLoad i32 "ns_meta" (ir/IConst 0))))
+        (append (emit-form-and-win "ns_b0" "ns_pr_mem")
+          (append
+            (list
+              (ir/SLet "en_bef" f32 (kf32 0.0))
+              (ir/SFor "i" 256
+                (list (ir/SLet "v" f32 (ir/XLoad f32 "ns_ext" (ir/IVar "i")))
+                      (ir/SSet "en_bef" (ir/XFBin (ir/FAdd) f32 (ir/XVar "en_bef") (ir/XFBin (ir/FMul) f32 (ir/XVar "v") (ir/XVar "v")))))))
+            (append (nfft/emit-fft-perm-load-bufs 256 "ns256_perm" "ns_ext" "" "ns_re" "ns_im")
+              (append (nfft/emit-fft-stages 256 nil fused "ns_re" "ns_im" "ns256_tw")
+                (append (emit-mag-spec fused)
+                  (append (nsm/emit-wiener-update fused)
+                    (append (if (fx> num-bands 1) (nsm/emit-upper-bands-gain fused) nil)
+                      (append
+                        ;; Apply Wiener gain to bins 0..128 with Hermitian symmetry for real IFFT into `ns_sp_re`/`ns_sp_im`
+                        (list
+                          (ir/SStore f32 "ns_sp_re" (ir/IConst 0)
+                                     (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_re" (ir/IConst 0)) (ir/XLoad f32 "ns_wfilt" (ir/IConst 0)))))
+                          (ir/SStore f32 "ns_sp_im" (ir/IConst 0) (kf32 0.0))
+                          (ir/SStore f32 "ns_sp_re" (ir/IConst 128)
+                                     (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_re" (ir/IConst 128)) (ir/XLoad f32 "ns_wfilt" (ir/IConst 128)))))
+                          (ir/SStore f32 "ns_sp_im" (ir/IConst 128) (kf32 0.0))
+                          (ir/SFor "i0" 127
+                            (let ((k (ir/IAdd (ir/IVar "i0") (ir/IConst 1)))
+                                  (nk (ir/IAdd (ir/IConst 255) (ir/IMulc -1 (ir/IVar "i0")))))
+                              (list
+                                (ir/SLet "g" f32 (ir/XLoad f32 "ns_wfilt" k))
+                                (ir/SLet "fr" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_re" k) (ir/XVar "g")))
+                                (ir/SLet "fm" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_im" k) (ir/XVar "g")))
+                                (ir/SStore f32 "ns_sp_re" k (safe-f (ir/XVar "fr")))
+                                (ir/SStore f32 "ns_sp_im" k (safe-f (ir/XVar "fm")))
+                                (ir/SStore f32 "ns_sp_re" nk (safe-f (ir/XVar "fr")))
+                                (ir/SStore f32 "ns_sp_im" nk (safe-f (ir/XFUn (ir/FNeg) f32 (ir/XVar "fm"))))))))
+                        (append (nfft/emit-fft-perm-load-bufs 256 "ns256_perm" "ns_sp_re" "ns_sp_im" "ns_re" "ns_im")
+                          (append (nfft/emit-fft-stages 256 t fused "ns_re" "ns_im" "ns256_tw")
+                            (append (nfft/emit-fft-scale 256 "ns_re" "ns_im")
+                              (append
+                                (list
+                                  (ir/SLet "en_aft" f32 (kf32 0.0))
+                                  (ir/SFor "i" 256
+                                    (list (ir/SLet "v" f32 (ir/XLoad f32 "ns_re" (ir/IVar "i")))
+                                          (ir/SSet "en_aft" (ir/XFBin (ir/FAdd) f32 (ir/XVar "en_aft") (ir/XFBin (ir/FMul) f32 (ir/XVar "v") (ir/XVar "v")))))))
+                                (append (emit-synth-win)
+                                  (append (nsm/emit-overall-scale fused)
+                                    (append
+                                      ;; Scale + OverlapAndAdd + clamp [-32768, 32767] -> `ns_b0[0..159]`
+                                      (list
+                                        (ir/SFor "i" 256
+                                          (list (ir/SStore f32 "ns_re" (ir/IVar "i")
+                                                           (ir/XFBin (ir/FMul) f32 (ir/XVar "g_adj") (ir/XLoad f32 "ns_re" (ir/IVar "i"))))))
+                                        (ir/SFor "i" 96
+                                          (list
+                                            (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ns_sy_mem" (ir/IVar "i"))
+                                                                       (ir/XLoad f32 "ns_re" (ir/IVar "i"))))
+                                            (ir/SStore f32 "ns_b0" (ir/IVar "i")
+                                                       (safe-f (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "y") (kf32 -32768.0)) (kf32 32767.0))))))
+                                        (ir/SFor "i" 64
+                                          (let ((k (ir/IAdd (ir/IConst 96) (ir/IVar "i"))))
+                                            (list
+                                              (ir/SLet "y" f32 (ir/XLoad f32 "ns_re" k))
+                                              (ir/SStore f32 "ns_b0" k
+                                                         (safe-f (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "y") (kf32 -32768.0)) (kf32 32767.0)))))))
+                                        (ir/SFor "i" 96
+                                          (list (ir/SStore f32 "ns_sy_mem" (ir/IVar "i")
+                                                           (safe-f (ir/XLoad f32 "ns_re" (ir/IAdd (ir/IConst 160) (ir/IVar "i"))))))))
+                                      (append
+                                        (if (fx>= num-bands 2) (emit-upper-band-apply "ns_b1" "ns_dl1") nil)
+                                        (if (fx>= num-bands 3) (emit-upper-band-apply "ns_b2" "ns_dl2") nil))))))))))))))))))))
+
+  ;; Emit complete `Analyze` + `Process` for `num-bands` (`1` = 16 kHz, `2` = 32 kHz, `3` = 48 kHz) reading level `lvl-e`.
+  (def emit-ns-analyze-process ((fused bool) (num-bands i64) (lvl-e ir/Expr)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (append
+        (list
+          (ir/SLet "lvl" i32 lvl-e)
+          (ir/SLet "ov_sub" f32 (ir/XLoad f32 "ns_lvl_ov" (ir/IClamp 0 3 (ir/IVar "lvl"))))
+          (ir/SLet "min_g" f32 (ir/XLoad f32 "ns_lvl_mg" (ir/IClamp 0 3 (ir/IVar "lvl"))))
+          (ir/SLet "use_adj" i32 (ir/XLoad i32 "ns_lvl_ua" (ir/IClamp 0 3 (ir/IVar "lvl")))))
+        (append (emit-ns-analyze fused) (emit-ns-process fused num-bands)))))
+
+  ;; Build certified W8 WebRTC NoiseSuppressor Program for `sr` in `{16000, 32000, 48000}`
+  ;; (10 ms `SKBlock (sr/100)`, param 0 = suppression level 0..3 for 6/12/18/21 dB defaulting to `level-def`, 1 in -> 1 out).
+  (def w8-ns-program ((sr i64) (level-def i64) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (_ (if (or (fx< level-def 0) (fx> level-def 3))
+                (error "audio_rt.nodes_ns: level-def must be 0, 1, 2, or 3")
+                0))
+           (blk (case sr (16000 160) (32000 320) (48000 480)
+                      (else (error "audio_rt.nodes_ns: sr must be 16000, 32000, or 48000"))))
+           (nb (fx/ sr 16000))
+           (kname (cat "adsp_w8_ns_" (str (fx/ sr 1000)) "k"))
+           (lvl-e (ir/XCvt (ir/CvtFI32) f32 i32
+                           (ir/XFBin (ir/FPmin) f32
+                                     (ir/XFBin (ir/FPmax) f32
+                                               (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (kf32 0.0))
+                                               (kf32 0.0))
+                                     (kf32 3.0))))
+           (in-load
+             (if (fx= nb 1)
+               (list (ir/SFor "i" 160
+                       (list (ir/SStore f32 "ns_b0" (ir/IVar "i")
+                                        (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
+                                                          (kf32 32768.0)))))))
+               (append
+                 (list (ir/SFor "i" blk
+                         (list (ir/SStore f32 "ns_full" (ir/IVar "i")
+                                          (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
+                                                            (kf32 32768.0)))))))
+                 (if (fx= nb 2)
+                   (nsb/emit-split-analysis-32k "ns_full" "ns_b0" "ns_b1" "qmf_st" "nsb")
+                   (nsb/emit-split-analysis-48k fused "ns_full" "ns_b0" "ns_b1" "ns_b2" "nsb")))))
+           (out-store
+             (append
+               (cond
+                 ((fx= nb 1)
+                  (list (ir/SFor "i" 160
+                          (list (ir/SStore f32 "ns_out" (ir/IVar "i")
+                                           (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_b0" (ir/IVar "i"))
+                                                             (kf32 (f64/ 1.0 32768.0)))))))))
+                 ((fx= nb 2)
+                  (append (nsb/emit-split-synthesis-32k "ns_b0" "ns_b1" "ns_full" "qmf_st" "nsb")
+                    (list (ir/SFor "i" 320
+                            (list (ir/SStore f32 "ns_out" (ir/IVar "i")
+                                             (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_full" (ir/IVar "i"))
+                                                               (kf32 (f64/ 1.0 32768.0))))))))))
+                 (t
+                  (append (nsb/emit-split-synthesis-48k fused "ns_b0" "ns_b1" "ns_b2" "ns_full" "nsb")
+                    (list (ir/SFor "i" 480
+                            (list (ir/SStore f32 "ns_out" (ir/IVar "i")
+                                             (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "ns_full" (ir/IVar "i"))
+                                                               (kf32 (f64/ 1.0 32768.0)))))))))))
+               (list (ir/SStore i32 "ns_meta" (ir/IConst 2) (ki32 0)))))
+           (extra-regs
+             (append (if (fx> nb 1) (list (ir/make-region "ns_full" (ir/EF32) blk 16 (ir/KState) "ns")) nil)
+                     (list (ir/make-region "ns_out" (ir/EF32) blk 16 (ir/KState) "ns"))))
+           (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
+                               (ns-const-regions sr))
+                         (append (ns-state-regions sr "ns") extra-regs)))
+           (st-blk (ir/make-step "ns" (ir/SKBlock blk) 1 0
+                                 (append in-load (append (emit-ns-analyze-process fused nb lvl-e) out-store))))
+           (st-fr (ir/make-step "ns" (ir/SKFrame) 0 1
+                                (list
+                                  (ir/SLet "ri" i32 (ir/XLoad i32 "ns_meta" (ir/IConst 2)))
+                                  (ir/SOut 0 (ir/XLoad f32 "ns_out" (ir/IClamp 0 (fx- blk 1) (ir/IVar "ri"))))
+                                  (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)))
+                                  (ir/SStore i32 "ns_meta" (ir/IConst 2)
+                                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ki32 blk))
+                                                         (ir/XVar "rn") (ki32 0))))))
+           (ps (list (sc/make-paramspec 0 "level" "g_params" 0 0.0 3.0 (f64 level-def) t 0.0)))
+           (kern (ir/make-kernel kname blk 1 1 (list sr) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
+      (sc/program-build kern blk ps nil nil nil
+                        (list (list (sc/WireIn 0)) nil)
+                        (list (sc/WireOut 1 0))
+                        (ns-resets) (ns-const-inits sr) nil))))

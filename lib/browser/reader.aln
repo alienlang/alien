@@ -1,0 +1,439 @@
+;;; lib/browser/reader.aln -- O(N) Bounded Find-in-Page & Semantic Reader Mode Extractor
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero regex (ReDoS-impossible!).
+;;; Provides:
+;;;   1. Deterministic bounded substring Find-in-Page over LayoutBox text lines with case-insensitive
+;;;      and whole-word matching, next/prev cycling, and highlight overlay DisplayCmds.
+;;;   2. Semantic Reader Mode extractor lowering an AmlDoc into clean, distraction-free, zero-cap
+;;;      high-contrast `.aml` preserving title, headings, paragraphs, code blocks, and image alt-text.
+
+(module browser.reader
+  (export FindMatch make-findmatch findmatch-p
+          findmatch-idx findmatch-node-id findmatch-byte-off findmatch-byte-len findmatch-rect findmatch-snippet
+          FindResult make-findresult findresult-p
+          findresult-query findresult-case-sensitive findresult-whole-word
+          findresult-matches findresult-active-idx findresult-truncated
+          ReaderSummary make-readersummary readersummary-p
+          readersummary-title readersummary-word-count readersummary-est-read-sec
+          readersummary-heading-count readersummary-para-count readersummary-aml-src
+          find-in-page find-next find-prev find-highlight-cmds reader-extract-aml
+          reader-summarize-extractive)
+
+  (import browser.limits :as lim)
+  (import browser.aml_ast :as ast)
+  (import browser.layout :as lay)
+  (import browser.paint :as pt)
+
+  (struct FindMatch
+    (idx i64)
+    (node-id i64)
+    (byte-off i64)
+    (byte-len i64)
+    (rect lay/RectQ4)
+    (snippet str))
+
+  (struct FindResult
+    (query str)
+    (case-sensitive bool)
+    (whole-word bool)
+    (matches (vec FindMatch))
+    (active-idx i64)
+    (truncated bool))
+
+  (struct ReaderSummary
+    (title str)
+    (word-count i64)
+    (est-read-sec i64)
+    (heading-count i64)
+    (para-count i64)
+    (aml-src str))
+
+  (def- ascii-lower ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95)))
+
+  (def- match-at? ((hay str) (pos i64) (q str) (qlen i64) (cs? bool) (i i64)) -> bool
+    (if (fx>= i qlen)
+      t
+      (let ((a (byte hay (fx+ pos i)))
+            (b (byte q i)))
+        (if (fx= (if cs? a (ascii-lower a)) (if cs? b (ascii-lower b)))
+          (match-at? hay pos q qlen cs? (fx+ i 1))
+          nil))))
+
+  (def- whole-word-ok? ((hay str) (hlen i64) (pos i64) (qlen i64)) -> bool
+    (let ((left-ok (or (fx= pos 0) (not (word-byte? (byte hay (fx- pos 1))))))
+          (right-ok (or (fx>= (fx+ pos qlen) hlen) (not (word-byte? (byte hay (fx+ pos qlen)))))))
+      (and left-ok right-ok)))
+
+  (struct FindScanSt
+    (matches-rev (list FindMatch))
+    (count i64)
+    (truncated bool)
+    (next-nid i64)
+    (rem-ops i64))
+
+  ;; UTF-8 character boundary helpers so Find-in-Page snippets never split multi-byte codepoints.
+  (def- utf8-cont? ((c i64)) -> bool (fx= (fxand c 192) 128))
+
+  (def- utf8-align-lo ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (utf8-cont? (byte s i))) (utf8-align-lo s (fx- i 1)) i))
+
+  (def- utf8-align-hi ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (utf8-cont? (byte s i))) (utf8-align-hi s (fx+ i 1) n) i))
+
+  ;; Scan one LayoutBox text line for all non-overlapping occurrences of `q` within `max-m` & `rem-ops` work caps.
+  (def- scan-line-matches ((txt str) (pos i64) (hlen i64) (q str) (qlen i64) (cs? bool) (ww? bool)
+                           (nid i64) (lx i64) (ly i64) (fs i64) (max-m i64) (st FindScanSt)) -> FindScanSt
+    (cond
+      ((fx> (fx+ pos qlen) hlen) st)
+      ((fx<= (findscanst-rem-ops st) 0)
+       (make-findscanst (findscanst-matches-rev st) (findscanst-count st) t (findscanst-next-nid st) 0))
+      ((fx>= (findscanst-count st) max-m)
+       (make-findscanst (findscanst-matches-rev st) (findscanst-count st) t (findscanst-next-nid st)
+         (findscanst-rem-ops st)))
+      ((and (match-at? txt pos q qlen cs? 0) (or (not ww?) (whole-word-ok? txt hlen pos qlen)))
+       (let* ((fsp (fxshr (fx+ fs 15) 4))
+              (s0 (fx/ fsp 6)) (sc (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+              (cw-q4 (fxshl (fx* sc 4) 4))
+              (ch-q4 (fxshl (fx* sc 6) 4))
+              (mx (fx+ lx (fx* pos cw-q4)))
+              (my (fx- ly ch-q4))
+              (mw (fx* qlen cw-q4))
+              (snip-lo (utf8-align-lo txt (let ((v (fx- pos 12))) (if (fx< v 0) 0 v))))
+              (snip-hi (utf8-align-hi txt (let ((v (fx+ (fx+ pos qlen) 12))) (if (fx> v hlen) hlen v)) hlen))
+              (fm (make-findmatch (findscanst-count st) nid pos qlen
+                    (lay/make-rectq4 mx my mw ch-q4) (sub txt snip-lo snip-hi)))
+              (st1 (make-findscanst (cons fm (findscanst-matches-rev st))
+                     (fx+ (findscanst-count st) 1) (findscanst-truncated st) (findscanst-next-nid st)
+                     (fx- (findscanst-rem-ops st) qlen))))
+         (scan-line-matches txt (fx+ pos qlen) hlen q qlen cs? ww? nid lx ly fs max-m st1)))
+      (t
+       (let ((st1 (make-findscanst (findscanst-matches-rev st) (findscanst-count st)
+                    (findscanst-truncated st) (findscanst-next-nid st) (fx- (findscanst-rem-ops st) qlen))))
+         (scan-line-matches txt (fx+ pos 1) hlen q qlen cs? ww? nid lx ly fs max-m st1)))))
+
+  ;; Scan the wrapped lines of one box; line `i` has its baseline at `by + fs + i * lh`, exactly where the
+  ;; compositor's DisplayList draws it (paint.aln emit-text-lines), so highlight rects sit on the matched glyphs.
+  (def- scan-lines ((ls (list str)) (line-idx i64) (q str) (qlen i64) (cs? bool) (ww? bool)
+                    (nid i64) (bx i64) (by i64) (fs i64) (lh i64) (max-m i64) (st FindScanSt)) -> FindScanSt
+    (if (or (null ls) (findscanst-truncated st))
+      st
+      (let* ((txt (car ls))
+             (ly (fx+ (fx+ by fs) (fx* line-idx lh)))
+             (st1 (scan-line-matches txt 0 (len txt) q qlen cs? ww? nid bx ly fs max-m st)))
+        (scan-lines (cdr ls) (fx+ line-idx 1) q qlen cs? ww? nid bx by fs lh max-m st1))))
+
+  (def- scan-box ((lb lay/LayoutBox) (q str) (qlen i64) (cs? bool) (ww? bool)
+                  (depth i64) (max-d i64) (max-m i64) (st FindScanSt)) -> FindScanSt
+    (if (or (fx> depth max-d) (findscanst-truncated st))
+      st
+      (let* ((nid (lay/layoutbox-node-id lb))
+             (style (lay/layoutbox-style lb))
+             (fs0 (ast/computedstyle-font-size-q4 style))
+             (fs (if (fx<= fs0 0) 256 fs0))
+             (lh (fx+ fs (fx/ fs 3)))
+             (rc (lay/layoutbox-rect lb))
+             (bx (fx+ (lay/rectq4-x rc) (ast/computedstyle-pad-l-q4 style)))
+             (by (fx+ (lay/rectq4-y rc) (ast/computedstyle-pad-t-q4 style)))
+             (ls (lay/layoutbox-lines lb))
+             (txt (lay/layoutbox-text lb))
+             (use-ls (if (and (null ls) (fx> (len txt) 0)) (list txt) ls))
+             (st1 (scan-lines use-ls 0 q qlen cs? ww? nid bx by fs lh max-m st)))
+        (scan-box-kids (lay/layoutbox-children lb) q qlen cs? ww? (fx+ depth 1) max-d max-m st1))))
+
+  (def- scan-box-kids ((cs (list lay/LayoutBox)) (q str) (qlen i64) (cs? bool) (ww? bool)
+                       (depth i64) (max-d i64) (max-m i64) (st FindScanSt)) -> FindScanSt
+    (if (or (null cs) (findscanst-truncated st))
+      st
+      (scan-box-kids (cdr cs) q qlen cs? ww? depth max-d max-m
+        (scan-box (car cs) q qlen cs? ww? depth max-d max-m st))))
+
+  ;; Bounded O(N) Find-in-Page over a laid-out page (caps query <= 256 B and matches <= 512).
+  (def find-in-page ((lbox lay/LayoutBox) (query str) (case-sensitive bool) (whole-word bool)
+                     (max-matches i64)) -> FindResult
+    (let* ((qlen (len query))
+           (cap (cond ((fx< max-matches 1) 1) ((fx> max-matches 512) 512) (t max-matches))))
+      (if (or (fx= qlen 0) (fx> qlen 256))
+        (make-findresult query case-sensitive whole-word (vec) -1 nil)
+        (let* ((st (scan-box lbox query qlen case-sensitive whole-word 0 128 cap
+                     (make-findscanst nil 0 nil 0 262144)))
+               (ms (apply vec (reverse (findscanst-matches-rev st)))))
+          (make-findresult query case-sensitive whole-word ms (if (fx> (len ms) 0) 0 -1)
+            (findscanst-truncated st))))))
+
+  (def find-next ((fr FindResult)) -> FindResult
+    (let ((n (len (findresult-matches fr))) (cur (findresult-active-idx fr)))
+      (if (fx<= n 0)
+        fr
+        (let ((ni (if (or (fx< cur 0) (fx>= (fx+ cur 1) n)) 0 (fx+ cur 1))))
+          (make-findresult (findresult-query fr) (findresult-case-sensitive fr) (findresult-whole-word fr)
+            (findresult-matches fr) ni (findresult-truncated fr))))))
+
+  (def find-prev ((fr FindResult)) -> FindResult
+    (let ((n (len (findresult-matches fr))) (cur (findresult-active-idx fr)))
+      (if (fx<= n 0)
+        fr
+        (let ((ni (if (or (fx<= cur 0) (fx>= cur n)) (fx- n 1) (fx- cur 1))))
+          (make-findresult (findresult-query fr) (findresult-case-sensitive fr) (findresult-whole-word fr)
+            (findresult-matches fr) ni (findresult-truncated fr))))))
+
+  (def- hl-cmds-loop ((ms (vec FindMatch)) (i i64) (n i64) (active i64)
+                      (hl-rgba i64) (act-rgba i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((m (at ms i))
+             (col (if (fx= i active) act-rgba hl-rgba)))
+        (hl-cmds-loop ms (fx+ i 1) n active hl-rgba act-rgba
+          (cons (pt/DFillRect (findmatch-rect m) col) acc)))))
+
+  ;; Emit overlay highlight DisplayCmds for all matches (active match emphasized).
+  (def find-highlight-cmds ((fr FindResult) (hl-rgba i64) (active-rgba i64)) -> (list pt/DisplayCmd)
+    (hl-cmds-loop (findresult-matches fr) 0 (len (findresult-matches fr))
+      (findresult-active-idx fr) hl-rgba active-rgba nil))
+
+  ;; Escape AML string literal cleanly for Reader Mode `.aml` synthesis.
+  (def- aml-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34) (aml-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= c 92) (aml-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((or (fx< c 32) (fx= c 127)) (aml-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (aml-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  (def- aml-quote ((s str)) -> str (cat "\"" (aml-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8))) "\""))
+
+  ;; Count whitespace-delimited words in text (for reading-time estimation).
+  (def- count-words-loop ((s str) (i i64) (n i64) (in-w bool) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((ws (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))))
+        (cond
+          (ws (count-words-loop s (fx+ i 1) n nil acc))
+          (in-w (count-words-loop s (fx+ i 1) n t acc))
+          (t (count-words-loop s (fx+ i 1) n t (fx+ acc 1)))))))
+
+  (def- find-alt-prop ((ps (list ast/AmlProp))) -> str
+    (if (null ps)
+      ""
+      (let ((p (car ps)))
+        (if (and (fx= (ast/amlprop-key-id p) (ast/PK-ALT)) (fx= (ast/amlprop-val-kind p) (ast/VK-STR-ID)))
+          (ast/amlprop-val-s p)
+          (find-alt-prop (cdr ps))))))
+
+  (struct ReaderAcc
+    (blocks (list str))
+    (words i64)
+    (headings i64)
+    (paras i64)
+    (visited i64))
+
+  ;; Gather direct inline text from `nd.text` or child NK-TEXT/inline nodes (bounded depth <= 4).
+  (def- gather-inline-kids ((cs (list ast/AmlNode)) (d i64) (sb !strbuf)) -> str
+    (if (or (null cs) (fx<= d 0))
+      (strbuf-to-str sb)
+      (let* ((c (car cs)) (k (ast/amlnode-kind c)) (t0 (ast/amlnode-text c)))
+        (cond
+          ((fx> (len t0) 0)
+           (let (((s1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 32) sb)))
+             (gather-inline-kids (cdr cs) d (strbuf-push-str! s1 t0))))
+          ((or (fx= k (ast/NK-SPAN)) (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE)))
+           (let* ((sub-t (gather-inline-kids (ast/amlnode-children c) (fx- d 1) (strbuf-new 32)))
+                  ((s1 !strbuf) (if (and (fx> (len sub-t) 0) (fx> (strbuf-len sb) 0)) (strbuf-push-byte! sb 32) sb)))
+             (gather-inline-kids (cdr cs) d (strbuf-push-str! s1 sub-t))))
+          (t (gather-inline-kids (cdr cs) d sb))))))
+
+  (def- node-inline-text ((nd ast/AmlNode)) -> str
+    (let ((t0 (ast/amlnode-text nd)))
+      (if (fx> (len t0) 0) t0 (gather-inline-kids (ast/amlnode-children nd) 3 (strbuf-new 64)))))
+
+  ;; Extract clean semantic blocks (h1/h2/h3, p, code, li, img alt), dropping chrome/buttons/inputs/embeds.
+  (def- extract-node ((nd ast/AmlNode) (depth i64) (max-d i64) (max-n i64) (acc ReaderAcc)) -> ReaderAcc
+    (if (or (fx> depth max-d) (fx>= (readeracc-visited acc) max-n))
+      acc
+      (let* ((k (ast/amlnode-kind nd))
+             (acc0 (make-readeracc (readeracc-blocks acc) (readeracc-words acc)
+                     (readeracc-headings acc) (readeracc-paras acc) (fx+ (readeracc-visited acc) 1))))
+        (cond
+          ((or (fx= k (ast/NK-NAV)) (fx= k (ast/NK-FOOTER)) (fx= k (ast/NK-ASIDE))
+               (fx= k (ast/NK-BTN)) (fx= k (ast/NK-INPUT)) (fx= k (ast/NK-TOGGLE))
+               (fx= k (ast/NK-SELECT)) (fx= k (ast/NK-EMBED)))
+           acc0)
+          ((and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))
+           (let ((txt (node-inline-text nd)))
+             (if (fx= (len txt) 0)
+               acc0
+               (let ((tag (cond ((fx= k (ast/NK-H1)) "h1") ((fx= k (ast/NK-H2)) "h2") (t "h3"))))
+                 (make-readeracc (cons (cat "(" tag " " (aml-quote txt) ")") (readeracc-blocks acc0))
+                   (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
+                   (fx+ (readeracc-headings acc0) 1) (readeracc-paras acc0) (readeracc-visited acc0))))))
+          ((or (fx= k (ast/NK-P)) (fx= k (ast/NK-BLOCKQUOTE)) (fx= k (ast/NK-LI)))
+           (let ((txt (node-inline-text nd)))
+             (if (fx= (len txt) 0)
+               acc0
+               (make-readeracc (cons (cat "(p " (aml-quote txt) ")") (readeracc-blocks acc0))
+                 (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
+                 (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0)))))
+          ((or (fx= k (ast/NK-CODE)) (fx= k (ast/NK-PRE)))
+           (let ((txt (node-inline-text nd)))
+             (if (fx= (len txt) 0)
+               acc0
+               (make-readeracc (cons (cat "(box :style codebox (p " (aml-quote txt) "))") (readeracc-blocks acc0))
+                 (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
+                 (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0)))))
+          ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)))
+           (let ((alt (find-alt-prop (ast/amlnode-props nd))))
+             (if (fx> (len alt) 0)
+               (make-readeracc (cons (cat "(p " (aml-quote (cat "[Figure: " alt "]")) ")") (readeracc-blocks acc0))
+                 (fx+ (readeracc-words acc0) (count-words-loop alt 0 (len alt) nil 0))
+                 (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0))
+               acc0)))
+          (t (extract-kids (ast/amlnode-children nd) (fx+ depth 1) max-d max-n acc0))))))
+
+  (def- extract-kids ((cs (list ast/AmlNode)) (depth i64) (max-d i64) (max-n i64) (acc ReaderAcc)) -> ReaderAcc
+    (if (or (null cs) (fx>= (readeracc-visited acc) max-n))
+      acc
+      (extract-kids (cdr cs) depth max-d max-n (extract-node (car cs) depth max-d max-n acc))))
+
+  (def- join-blocks-bounded ((bs (list str)) (max-b i64) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str sb)
+      (let ((b (car bs)))
+        (if (fx> (fx+ (strbuf-len sb) (fx+ (len b) 1)) max-b)
+          (strbuf-to-str sb)
+          (join-blocks-bounded (cdr bs) max-b (strbuf-push-str! (strbuf-push-str! sb " ") b))))))
+
+  ;; Extract distraction-free, high-contrast, zero-capability Reader Mode `.aml` bounded by `max_doc_bytes`.
+  (def reader-extract-aml ((doc ast/AmlDoc) (dark? bool) (limits lim/BrowserLimits)) -> ReaderSummary
+    (let* ((l (lim/browser-clamp-limits limits))
+           (title0 (ast/amlmeta-title (ast/amldoc-meta doc)))
+           (title (let ((t1 (if (fx> (len title0) 0) title0 "Reader View")))
+                    (if (fx> (len t1) 256) (sub t1 0 (utf8-align-lo t1 256)) t1)))
+           (acc (extract-node (ast/amldoc-root doc) 0 (lim/browserlimits-max-depth l)
+                  (lim/browserlimits-max-nodes l) (make-readeracc nil 0 0 0 0)))
+           (bg (if dark? "#0e1116" "#fafafa"))
+           (fg (if dark? "#e6edf3" "#1f2328"))
+           (cbg (if dark? "#161b22" "#eef1f5"))
+           (body-cap (let ((c (fx- (lim/browserlimits-max-doc-bytes l) 512))) (if (fx< c 1024) 1024 c)))
+           (body (if (null (readeracc-blocks acc))
+                   "(p \"No readable article content found.\")"
+                   (join-blocks-bounded (reverse (readeracc-blocks acc)) body-cap (strbuf-new 256))))
+           (aml (cat "(aml 1 (head (title " (aml-quote (cat title " - Reader")) ") (caps none) (theme "
+                     "(style reader (bg " bg ") (fg " fg ") (pad 24px) (gap 12px)) "
+                     "(style codebox (bg " cbg ") (fg " fg ") (pad 10px) (radius 4px)))) "
+                     "(view (page :style reader " body ")))"))
+           (wc (readeracc-words acc))
+           (sec (let ((s (fx/ (fx* wc 60) 200))) (if (and (fx> wc 0) (fx< s 1)) 1 s))))
+      (make-readersummary title wc sec (readeracc-headings acc) (readeracc-paras acc) aml)))
+
+  ;; Split plain text into bounded sentences (<= 512 sentences, <= 64 KiB scanned, zero regex).
+  (def- split-sents-go ((s str) (i i64) (start i64) (n i64) (acc (list str)) (cnt i64)) -> (list str)
+    (cond
+      ((fx>= cnt 512) (reverse acc))
+      ((fx>= i n)
+       (let* ((a (skip-ws-l s start n)) (b (skip-ws-r s a n)))
+         (reverse (if (fx>= (fx- b a) 16) (cons (sub s a b) acc) acc))))
+      (t
+       (let ((c (byte s i)))
+         (if (and (or (fx= c 46) (fx= c 33) (fx= c 63))
+                  (or (fx= (fx+ i 1) n) (fx<= (byte s (fx+ i 1)) 32)))
+           (let* ((a (skip-ws-l s start (fx+ i 1))) (b (skip-ws-r s a (fx+ i 1)))
+                  (ok (fx>= (fx- b a) 20)))
+             (split-sents-go s (fx+ i 1) (fx+ i 1) n (if ok (cons (sub s a b) acc) acc) (if ok (fx+ cnt 1) cnt)))
+           (split-sents-go s (fx+ i 1) start n acc cnt))))))
+
+  (def- skip-ws-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (byte s i) 32)) (skip-ws-l s (fx+ i 1) n) i))
+
+  (def- skip-ws-r ((s str) (lo i64) (e i64)) -> i64
+    (if (and (fx> e lo) (fx<= (byte s (fx- e 1)) 32)) (skip-ws-r s lo (fx- e 1)) e))
+
+  ;; Tokenize ASCII lowercase words of length >= 4 into term-frequency map.
+  (def- tf-add-sent ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
+        (let ((w (bytes-ascii-downcase (sub s wstart n)))) (put tf w (fx+ (get-or tf w 0) 1)))
+        tf)
+      (let* ((c (byte s i))
+             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
+        (cond
+          (alnum (tf-add-sent s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf))
+          ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
+           (let ((w (bytes-ascii-downcase (sub s wstart i))))
+             (tf-add-sent s (fx+ i 1) n -1 (put tf w (fx+ (get-or tf w 0) 1)))))
+          (t (tf-add-sent s (fx+ i 1) n -1 tf))))))
+
+  (def- tf-build ((ss (list str)) (tf (map str i64))) -> (map str i64)
+    (if (null ss) tf (tf-build (cdr ss) (tf-add-sent (car ss) 0 (len (car ss)) -1 tf))))
+
+  (def- score-sent-go ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64)) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
+        (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart n)) 0))
+        acc)
+      (let* ((c (byte s i))
+             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
+        (cond
+          (alnum (score-sent-go s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf acc))
+          ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
+           (score-sent-go s (fx+ i 1) n -1 tf (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart i)) 0))))
+          (t (score-sent-go s (fx+ i 1) n -1 tf acc))))))
+
+  ;; Insert `(score . (idx . text))` descending by score (ties by idx asc), capped at k items.
+  (def- topk-ins ((item (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))) (rem i64))
+      -> (list (pair i64 (pair i64 str)))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list item))
+      ((or (fx> (car item) (car (car xs)))
+           (and (fx= (car item) (car (car xs))) (fx< (car (cdr item)) (car (cdr (car xs))))))
+       (cons item (topk-take xs (fx- rem 1))))
+      (t (cons (car xs) (topk-ins item (cdr xs) (fx- rem 1))))))
+
+  (def- topk-take ((xs (list (pair i64 (pair i64 str)))) (k i64)) -> (list (pair i64 (pair i64 str)))
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (topk-take (cdr xs) (fx- k 1)))))
+
+  (def- score-all ((ss (list str)) (idx i64) (tf (map str i64)) (k i64)
+                   (top (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
+    (if (null ss)
+      top
+      (let* ((s (car ss)) (n (len s))
+             (lead (cond ((fx= idx 0) 6) ((fx<= idx 2) 3) (t 0)))
+             (sc (fx+ lead (score-sent-go s 0 n -1 tf 0)))
+             (snip (if (fx> n 220) (cat (sub s 0 (utf8-align-lo s 217)) "...") s)))
+        (score-all (cdr ss) (fx+ idx 1) tf k (topk-ins (cons sc (cons idx snip)) top k)))))
+
+  (def- sort-by-idx-ins ((item (pair i64 str)) (xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond
+      ((null xs) (list item))
+      ((fx< (car item) (car (car xs))) (cons item xs))
+      (t (cons (car xs) (sort-by-idx-ins item (cdr xs))))))
+
+  (def- sort-by-idx ((xs (list (pair i64 (pair i64 str)))) (acc (list (pair i64 str)))) -> (list str)
+    (if (null xs)
+      (extract-snd acc nil)
+      (sort-by-idx (cdr xs) (sort-by-idx-ins (cdr (car xs)) acc))))
+
+  (def- extract-snd ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (extract-snd (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Deterministic bounded offline extractive key-sentence summarizer (<= 64 KiB, <= 512 sentences, top-k).
+  (def reader-summarize-extractive ((raw str) (max-bullets i64)) -> (list str)
+    (let* ((k (cond ((fx< max-bullets 1) 1) ((fx> max-bullets 8) 8) (t max-bullets)))
+           (n (let ((ln (len raw))) (if (fx> ln 65536) (utf8-align-lo raw 65536) ln)))
+           (s (sub raw 0 n))
+           (sents (split-sents-go s 0 0 n nil 0)))
+      (if (null sents)
+        (let* ((a (skip-ws-l s 0 n)) (b (skip-ws-r s a n)))
+          (if (fx<= b a) nil
+            (let ((snip (sub s a (if (fx> (fx- b a) 220) (fx+ a (utf8-align-lo (sub s a b) 220)) b))))
+              (list snip))))
+        (let* ((tf (tf-build sents (map)))
+               (top (score-all sents 0 tf k nil)))
+          (sort-by-idx top nil))))))

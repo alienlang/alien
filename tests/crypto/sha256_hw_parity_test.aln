@@ -1,0 +1,68 @@
+;;; Run this ELF once per backend: native auto and ALIEN_NO_SHA_NI=1;
+;;; QEMU -cpu max with ALIEN_A64_SHA2=1 and ALIEN_A64_SHA2=0 (unset ALIEN_NO_SHA_NI).
+;;; Every run checks the same pinned transcript. See README.md for dispatch attestation.
+(import crypto :as c)
+
+;; Use a non-periodic-at-block-boundaries binary pattern for the length sweep.
+(def- pattern ((buf !strbuf) (i i64)) -> str
+  (if (fx= i 65536)
+    (strbuf-to-str buf)
+    (pattern (strbuf-push-byte! buf (fxand (fx+ (fx+ (fx* i 73) (fx* (fxshr i 8) 19)) 37) 255)) (fx+ i 1))))
+
+;; Fail before emitting any success marker, including the failing test's name.
+(def- check ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat label ": SHA-256 mismatch"))))
+
+;; Split a prefix so empty, partial, full and unaligned blocks cross update boundaries.
+(def- chunks ((s str) (n i64)) -> (list str)
+  (let* ((a (if (fx< n 13) n 13))
+         (b (if (fx< n 64) n 64))
+         (c (if (fx< n 137) n 137)))
+    (list (sub s 0 a) "" (sub s a b) (sub s b c) (sub s c n) "")))
+
+;; Compare actual incremental compression to runtime dispatch before aggregating results.
+(def- digest-at ((input str) (n i64)) -> str
+  (let ((got (sha256 (sub input 0 n))))
+    (check (cat "streaming parity len=" (str n)) (c/sha256-chunks (chunks input n)) got)
+    got))
+
+;; Accumulate each raw digest in length order, not an XOR or truncated checksum.
+(def- sweep ((input str) (n i64) (buf !strbuf)) -> !strbuf
+  (if (fx> n 512) buf
+    (sweep input (fx+ n 1) (strbuf-push-str! buf (digest-at input n)))))
+
+;; Exercise additional update sizes on either side of a 16-block boundary and beyond.
+(def- sweep-large ((input str) (sizes (list i64)) (buf !strbuf)) -> str
+  (if (null sizes) (strbuf-to-str buf)
+    (sweep-large input (cdr sizes) (strbuf-push-str! buf (digest-at input (car sizes))))))
+
+;; Construct the reference HMAC pad, including zero-extension after the key hash.
+(def- pad ((key-hash str) (mask i64) (i i64) (buf !strbuf)) -> str
+  (if (fx= i 64) (strbuf-to-str buf)
+    (let ((b (if (fx< i 32) (byte key-hash i) 0)))
+      (pad key-hash mask (fx+ i 1) (strbuf-push-byte! buf (fxxor b mask))))))
+
+;; The builtin HMAC compresses distinct pad and message blocks; check the FIPS construction directly.
+(def- hmac-check ((msg str)) -> bool
+  (let* ((key (sub msg 0 131))
+         (kh (sha256 key))
+         (inner (sha256 (cat (pad kh 54 0 (strbuf-new 64)) msg)))
+         (want (sha256 (cat (pad kh 92 0 (strbuf-new 64)) inner))))
+    (check "HMAC compression parity" want (hmac-sha256 key msg))))
+
+;; Anchor the sweep to standard known answers and an independently generated transcript.
+(def main () -> str
+  (let* ((input (pattern (strbuf-new 65536) 0))
+         (transcript (sweep-large input (list 1023 1024 1025 4096 65536) (sweep input 0 (strbuf-new 16576)))))
+    (check "empty" "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" (c/hex-encode (sha256 "")))
+    (check "abc" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" (c/hex-encode (sha256 "abc")))
+    (check "56-byte KAT" "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+           (c/hex-encode (sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")))
+    ;; Python hashlib/OpenSSL: SHA256(concat(SHA256(input[:n]) for n in lengths)).
+    (check "518-length transcript" "4b6adff379330066ff88832813f9ad7873a8da8ded8aa4aefb8742f5dce46e86"
+           (c/hex-encode (sha256 transcript)))
+    (hmac-check (sub input 0 1025))
+    (hmac-check input)
+    "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks"))
+
+(print (main))

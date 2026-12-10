@@ -1,0 +1,244 @@
+;;; Reproducible differential corpus for the three wire codecs. All generated cases are synthetic.
+(import protobuf :as pb)
+(import msgpack :as mp)
+(import cbor :as cb)
+(import result :as r)
+
+;; Never silently skip a failed test setup or constructor.
+(def- (need a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err why) (error why))))
+
+;; Render exact wire bytes and Result errors without lossy UTF-8 decoding.
+(def- (show a) ((v (r/Result a str))) -> str (format-sexp v))
+
+;; Converts a fixture's lowercase hexadecimal nibble to its numeric value.
+(def- hex-nibble ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))
+
+;; Builds bytes from hexadecimal using the byte builder, independent of source string escapes.
+(def- hex-bytes ((h str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len h)) (strbuf-to-str out)
+    (hex-bytes h (fx+ i 2)
+               (strbuf-push-byte! out (fxor (fxshl (hex-nibble (byte h i)) 4) (hex-nibble (byte h (fx+ i 1))))))))
+
+;; Decodes the checked-in fixture fragments without a dependency on the codecs under test.
+(def- hx ((h str)) -> str (hex-bytes h 0 (strbuf-new (fxshr (len h) 1))))
+
+;; Produce varied low words that are stable across tiers and architectures.
+(def- salt ((i i64)) -> i64 (fxand (fx+ (fx* i 1664525) 1013904223) 4294967295))
+
+;; Repeat a raw byte without using a text character conversion.
+(def- push-bytes ((n i64) (b i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out) (push-bytes (fx- n 1) b (strbuf-push-byte! out b))))
+
+;; Build a bounded byte span in one allocation.
+(def- make-string ((n i64) (b i64)) -> str (push-bytes n b (strbuf-new n)))
+
+;; Produce ASCII spans of varying lengths followed by UTF-8 boundary and invalid lead cases.
+(def- text-body ((i i64)) -> str
+  (cat (make-string (fxand (fxshr i 4) 63) (fx+ 65 (fxand i 15)))
+       (case (fxand (fxshr i 3) 15)
+         (0 "") (1 (hx "007f")) (2 (hx "c280")) (3 (hx "dfbf"))
+         (4 (hx "e0a080")) (5 (hx "ed9fbf")) (6 (hx "f0908080")) (7 (hx "f48fbfbf"))
+         (8 (hx "c080")) (9 (hx "c2")) (10 (hx "eda080")) (11 (hx "e09f80"))
+         (12 (hx "f08fbfbf")) (13 (hx "f4908080")) (14 (hx "ff")) (else (hx "80")))))
+
+;; Encode a nonnegative small varint without using the protobuf code under test.
+(def- uvar ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v)
+    (cat (bytes-byte (fxor (fxand v 127) 128)) (uvar (fxshr v 7)))))
+
+;; Generate exact widths of 1 through 10, with non-canonical zero prefixes and overflow covered separately.
+(def- varied-varint ((i i64) (n i64)) -> str
+  (if (fx<= n 1) (bytes-byte (fx+ 1 (fxand i 63)))
+    (cat (varint-prefix i (fx- n 1)) (bytes-byte (if (fx= n 10) 1 (fxand (fxshr i 3) 127))))))
+
+;; Preserve continuation bits on every prefix byte.
+(def- varint-prefix ((i i64) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (cat (bytes-byte (fxor 128 (fxand i 127))) (varint-prefix (fxshr (salt i) 8) (fx- n 1)))))
+
+;; Construct a length-delimited field with the supplied encoded one-byte tag.
+(def- pb-len ((tag i64) (s str)) -> str (cat (bytes-byte tag) (uvar (len s)) s))
+
+;; Wrap one recursive message field per step to cross configured depth limits.
+(def- pb-depth ((wire str) (n i64)) -> str
+  (if (fx<= n 0) wire (pb-depth (pb-len 74 wire) (fx- n 1))))
+
+;; Include every wire type, reinterpreted scalars, packed/unpacked values and deliberately bad bounds.
+(def- pb-input ((i i64)) -> str
+  (let* ((j (salt i)) (w (fx+ 1 (mod (fxshr i 4) 10))) (v (varied-varint j w)))
+    (case (fxand i 15)
+      (0 (cat (hx "08") v (hx "10") v))
+      (1 (cat (hx "25") (bytes-u32 j) (hx "29") (bytes-u64 (+ 1152921504606846976 j)) (hx "31") (bytes-u64 (+ 9223372036854775808 j))))
+      (2 (cat (pb-len 26 (cat v (uvar j) (hx "8000"))) (hx "18") (uvar i) (pb-len 26 "")))
+      (3 (cat (hx "08") (uvar i) (pb-len 58 (text-body i)) (hx "10") v))
+      (4 (cat (pb-len 66 (text-body i)) (pb-len 58 "")))
+      (5 (pb-depth (cat (hx "08") (uvar i)) (fx+ 95 (mod (fxshr i 4) 12))))
+      (6 (cat (hx "08") (uvar i) (hx "830108") v (hx "8401")))
+      (7 (cat (hx "08") (uvar i) (hx "830108") v (hx "8c01")))
+      (8 (cat (hx "08") (varint-prefix j w)))
+      (9 (cat (hx "08") (varint-prefix j 9) (bytes-byte (fx+ 2 (fxand i 127)))))
+      (10 (cat (hx "08") (uvar i) (hx "42ffffffff0f")))
+      (11 (cat (hx "08") (uvar i) (varint-prefix 140 5) (hx "0001")))
+      (12 (cat (hx "08") (uvar i) (bytes-byte (fx+ 80 (fxand (fxshr i 4) 7))) v))
+      (13 (pb-len 26 (cat (uvar i) (varint-prefix j w))))
+      (14 (cat (pb-len 82 (cat (bytes-u32 j) (hx "ffffff"))) (pb-len 82 (bytes-u64 (+ 1152921504606846975 j)))))
+      (else (cat (hx "08") (uvar i) (hx "00") v)))))
+
+;; Compare raw decode, schema decode, canonical size, both encoders, and every error string.
+(def- pb-answer ((s pb/PbSchema) (input str) (i i64)) -> str
+  (let* ((o (pb/pbopts-with-skip-groups (pb/pb-default-opts) (fx= (fxand i 32) 0)))
+         (o2 (if (fx= (fxand i 64) 0) o (pb/pbopts-with-max-fields o (fxand (fxshr i 4) 127))))
+         (raw (show (pb/pb-parse-fields-opts input o2))))
+    (cat raw " "
+         (match (pb/pb-decode-msg-opts s "Node" input o2)
+           ((r/Err why) (format-sexp why))
+           ((r/Ok m) (cat (str (pb/pb-msg-size m)) " " (show (pb/pb-encode-msg s m)) " "
+                          (show (pb/pb-encode-deterministic s m))))))))
+
+;; Emit four- and eight-byte big-endian bit patterns independent of codec primitives.
+(def- be ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc (be s (fx+ i 1) (cat (bytes-byte (byte s i)) acc))))
+
+;; Wrap a known-length small text string using an explicit one-byte length.
+(def- text-wire ((tag i64) (s str)) -> str (cat (bytes-byte tag) (bytes-byte (len s)) s))
+
+;; Build nested arrays without a recursively allocated generator stack.
+(def- nesting ((n i64) (tag i64) (last str)) -> str (cat (make-string n tag) last))
+
+;; Cover exact integer widths, float payloads, timestamps, ext lengths, duplicate and out-of-order keys.
+(def- mp-input ((i i64)) -> str
+  (let* ((j (salt i)) (h (be (bytes-u32 j) 0 "")) (b (bytes-byte (fxand i 127))))
+    (case (fxand i 15)
+      (0 (cat (hx "94cf") (be (bytes-u64 (+ 18446744069414584320 j)) 0 "")
+              (hx "d3") (be (bytes-u64 (- -1152921504606846976 j)) 0 "") (hx "ce") h (hx "d2") h))
+      (1 (cat (hx "94ca7f800000cb8000000000000000ca") h
+              (hx "cb7ff80000") h))
+      (2 (text-wire 217 (text-body i)))
+      (3 (text-wire 196 (text-body i)))
+      (4 (cat (hx "82a17a93c0c3") b (hx "a161c2")))
+      (5 (cat (hx "82a161") b (hx "a161c0")))
+      (6 (cat (hx "8291") b (hx "c0dc0001") b (hx "c3")))
+      (7 (cat (hx "d6ff") h))
+      (8 (cat (hx "d7ff") (be (bytes-u32 (fxshl (fxand j 1073741823) 2)) 0 "") h))
+      (9 (cat (hx "c70cff") h (hx "ffffffff") h))
+      (10 (cat (hx "c80010") (bytes-byte i) (make-string 16 (fxand j 255))))
+      (11 (nesting (fx+ 123 (mod (fxshr i 4) 12)) 145 b))
+      (12 (cat (hx "ddffffffff") h))
+      (13 (cat (hx "de0004a178") b (hx "a17a")))
+      (14 (cat (hx "92c1") h))
+      (else (cat (hx "93dc0000df00000000") b)))))
+
+;; Compare both order policies and the relaxed decoder's behavior on broken UTF-8 or duplicate keys.
+(def- mp-answer ((input str) (i i64)) -> str
+  (let* ((normal (mp/mp-default-opts)) (canon (mp/mpopts-with-canonical? normal t))
+         (loose (mp/mpopts-with-strict-utf8? (mp/mpopts-with-reject-duplicate-keys? normal nil) nil))
+         (bounded (mp/mpopts-with-max-items normal (fxand (fxshr i 4) 127))))
+    (cat (show (mp/mp-decode input)) " " (show (mp/mp-decode-opts input bounded)) " "
+         (match (mp/mp-decode-opts input loose)
+           ((r/Err why) (format-sexp why))
+           ((r/Ok v) (cat (show (mp/mp-encode v)) " " (show (mp/mp-encode-opts v canon)) " "
+                          (show (mp/mp-encode-opts v loose))))))))
+
+;; Mix preferred and nonpreferred widths, NaN/inf/signed-zero, tags, indefinite chunks and malformed heads.
+(def- cb-input ((i i64)) -> str
+  (let* ((j (salt i)) (h (be (bytes-u32 j) 0 "")) (b (bytes-byte (mod i 24))))
+    (case (fxand i 15)
+      (0 (cat (hx "841b") (be (bytes-u64 (+ 18446744069414584320 j)) 0 "")
+              (hx "3b") (be (bytes-u64 (+ 1152921504606846976 j)) 0 "") (hx "1a") h (hx "3a") h))
+      (1 (cat (hx "86f98000f97e01f9fc00fa7f800000fa") h (hx "fb7ff80000") h))
+      (2 (text-wire 120 (text-body i)))
+      (3 (text-wire 88 (text-body i)))
+      (4 (cat (hx "a2617a83f6f5") b (hx "6161d9d9f7f4")))
+      (5 (cat (hx "a26161") b (hx "6161f6")))
+      (6 (cat (hx "a281") b (hx "009f") b (hx "fff5")))
+      (7 (cat (hx "9fbf6161") b (hx "ffc244") h (hx "ff")))
+      (8 (cat (hx "7f6161") (text-wire 120 (text-body i)) (hx "ff")))
+      (9 (cat (hx "5f44") h (hx "4041") b (hx "ff")))
+      (10 (cat (hx "7f61c26180ff") h))
+      (11 (nesting (fx+ 58 (mod (fxshr i 4) 13)) 129 b))
+      (12 (cat (hx "9bffffffffffffffff") h))
+      (13 (cat (hx "bf6178") b (hx "617aff")))
+      (14 (cat (hx "821c") h))
+      (else (cat (hx "839800b80018") b)))))
+
+;; Compare both decode policies, canonical bytes and the semantic diagnostic view.
+(def- cb-answer ((input str) (i i64)) -> str
+  (let* ((o (cb/cbor-opts 64 (fxand (fxshr i 4) 127) 67108864))
+         (relaxed (cb/cboropts-with-reject-duplicate-keys? (cb/cbor-default-opts) nil)))
+    (cat (show (cb/cbor-decode input)) " " (show (cb/cbor-decode-deterministic-opts input o)) " "
+         (match (cb/cbor-decode-opts input relaxed)
+           ((r/Err why) (format-sexp why))
+           ((r/Ok v) (cat (show (cb/cbor-encode v)) " " (show (cb/cbor-to-diag v))))))))
+
+;; Compare constructor and encoder behavior on BigInts on both sides of the wire limits.
+(def- big-answers ((i i64)) -> str
+  (let ((x (+ (case (fxand i 7)
+                (0 -18446744073709551616) (1 -9223372036854775808) (2 -1152921504606846976)
+                (3 1152921504606846976) (4 9223372036854775807) (5 18446744073709551615)
+                (6 18446744073709551616) (else -1152921504606846977))
+              (fx- (fxand i 31) 15))))
+    (cat (show (mp/mp-int x)) " " (show (cb/cbor-int x)) " "
+         (show (pb/pb-u64-from-int x)))))
+
+;; Encode an ordinal separately from the fuzzed body, making each framed input distinct.
+(def- ordinal ((i i64)) -> str (cat (bytes-byte (fxshr i 8)) (bytes-byte i)))
+
+;; Preferred-width CBOR encoding of the case number as an unsigned integer.
+(def- cb-ordinal ((i i64)) -> str
+  (cond ((fx< i 24) (bytes-byte i))
+        ((fx< i 256) (cat (hx "18") (bytes-byte i)))
+        (t (cat (hx "19") (ordinal i)))))
+
+;; Write independently comparable results for 5,200 distinct framed inputs per codec.
+;; The unframed result also exercises whole-input errors and exact root-level depth boundaries.
+(def- cases ((i i64) (schema pb/PbSchema)) -> i64 !io
+  (if (fx= i 5200) 0
+    (let* ((p (pb-input i)) (m (mp-input i)) (c (cb-input i)) (id (str i)))
+      (print (cat "protobuf " id " " (pb-answer schema p i) " | " (pb-answer schema (cat (hx "a006") (uvar i) p) i)))
+      (print (cat "msgpack " id " " (mp-answer m i) " | " (mp-answer (cat (hx "92cd") (ordinal i) m) i)))
+      (print (cat "cbor " id " " (cb-answer c i) " | " (cb-answer (cat (hx "82") (cb-ordinal i) c) i)))
+      (if (fx= (fxand i 63) 0) (print (cat "constructors " id " " (big-answers i))) nil)
+      (cases (fx+ i 1) schema))))
+
+;; Gives the schema both dense small numbers and sparse high numbers, exercising both lookup representations.
+(def- wide-num ((i i64)) -> i64 (if (fx<= i 20) i (fx* i 4096)))
+
+;; Declares fields in numeric order, independently of the order used by the wire fixture.
+(def- wide-schema ((i i64) (out str)) -> str
+  (if (fx> i 24) (cat out "}")
+    (wide-schema (fx+ i 1) (cat out " optional int32 f" (str i) " = " (str (wide-num i)) ";"))))
+
+;; Writes present fields in descending order so deterministic and insertion-order emitters have different results.
+(def- wide-input ((i i64) (out str)) -> str
+  (if (fx= i 0) out (wide-input (fx- i 1) (cat out (uvar (fxshl (wide-num i) 3)) (uvar i)))))
+
+;; Covers storage promotion and ensures replacement and re-insertion keep the documented relative order.
+(def- wide-regression () -> str
+  (let* ((s (need (pb/pb-schema-parse (wide-schema 1 "syntax = \"proto3\"; message Wide {"))))
+         (wire (wide-input 24 ""))
+         (m (need (pb/pb-decode-msg s "Wide" wire)))
+         (m2 (need (pb/pb-clear s m "f16")))
+         (m3 (need (pb/pb-set s m2 "f16" (pb/PbInt 121)))))
+    (if (not (equal wire (need (pb/pb-encode-msg s m)))) (error "wide insertion order changed")
+      (cat (show (pb/pb-encode-msg s m3)) " " (show (pb/pb-encode-deterministic s m3))))))
+
+;; Revalidates a nested payload using a compatible schema with a different packed width.
+(def- plan-regression () -> str
+  (let* ((a (need (pb/pb-schema-parse "syntax = \"proto3\"; message R { repeated C c = 1; } message C { repeated int32 v = 1; }")))
+         (b (need (pb/pb-schema-parse "syntax = \"proto3\"; message R { repeated C c = 1; } message C { repeated int32 v = 1 [packed=false]; }")))
+         (wire (pb-len 10 (pb-len 10 (cat (uvar 1) (uvar 2) (uvar 3)))))
+         (m (need (pb/pb-decode-msg a "R" wire)))
+         (out (need (pb/pb-encode-deterministic b m)))
+         (expected (pb-len 10 (cat (uvar 8) (uvar 1) (uvar 8) (uvar 2) (uvar 8) (uvar 3)))))
+    (if (equal out expected) (format-sexp out)
+      (error "nested prefix did not follow the selected schema"))))
+
+;; Both the baseline and candidate compile this same corpus against their respective library roots.
+(def xa-cli-main () -> i64 !io
+  (print (cat "wide-protobuf " (wide-regression)))
+  (print (cat "cross-schema " (plan-regression)))
+  (cases 0 (need (pb/pb-schema-parse
+    "syntax = \"proto3\"; message Node { uint64 v = 1; sint64 z = 2; repeated uint32 p = 3;
+       fixed32 a = 4; fixed64 b = 5; double d = 6; string s = 7; bytes raw = 8; Node next = 9;
+       repeated fixed64 f = 10; }"))))

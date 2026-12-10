@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; make-<n> checks the refinement under --check-contracts semantics carried by the constructor.
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+(def- mk ((n i64)) -> i64 (port-val (make-port n)))
+(def main () (list (mk 80) (mk 443)))

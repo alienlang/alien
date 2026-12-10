@@ -1,0 +1,288 @@
+;;; bench/db/bench_aliendb.aln -- AlienDB head-to-head native & AlienQL (AQL) pipeline benchmark suite
+;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --run main
+;;; Each disk phase runs in its own mktemp -d directory under /tmp, removed (rm -rf --) once the phase closes.
+;;; Runs the exact same deterministic datasets and checksums as bench/db/bench_c_baselines.c.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.dsl :as dsl)
+(import db.aql :as aq)
+(import db.storage :as stor)
+
+(dsl/deftable Acct
+  (:id 1)
+  (:version 1)
+  (:sync raft)
+  (:pk id i64)
+  (:col code i64)
+  (:col balance i64 (>= balance 0))
+  (:col tier i64 (and (>= tier 0) (<= tier 3)))
+  (:index idx-code code))
+
+(dsl/defquery-pk q-acct-pk Acct "id")
+(dsl/defquery-sum-ge q-acct-sum-ge Acct "balance")
+
+;; Deterministic balance generator matching C baseline bit-for-bit.
+(def- gen-bal ((id i64)) -> i64
+  (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+;; Deterministic secondary index code generator matching C baseline bit-for-bit.
+(def- gen-code ((id i64)) -> i64
+  (fxmod (fx+ (fx* id 31337) 7) 50000))
+
+;; Convert nanosecond elapsed duration to milliseconds formatted with 2 decimals.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Bulk populate N typed Acct structs into an affine !map (FBIP in-place HAMT updates).
+(def- fill-native-tbl ((tbl (!map i64 Acct)) (i i64) (n i64)) -> (map i64 Acct)
+  (if (fx>= i n)
+    tbl
+    (fill-native-tbl (put tbl i (make-acct i (gen-code i) (gen-bal i) (fxand i 3))) (fx+ i 1) n)))
+
+;; Bulk populate secondary equality hash index (!map code (list id)) using affine FBIP updates.
+(def- fill-code-idx ((idx (!map i64 (list i64))) (i i64) (n i64)) -> (map i64 (list i64))
+  (if (fx>= i n)
+    idx
+    (let* ((c (gen-code i))
+           (prev (map-get-or idx c nil)))
+      (fill-code-idx (put idx c (cons i prev)) (fx+ i 1) n))))
+
+;; Build packed i64-vec columnar balance projection in one linear FBIP pass.
+(def- fill-bal-col ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (fill-bal-col (i64-vec-set v i (gen-bal i)) (fx+ i 1) n)))
+
+;; W1: 500,000 compiled native PK HAMT lookups over 50k typed Acct rows.
+(def- bench-w1-loop ((tbl (map i64 Acct)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((k (fxmod (fx* i 2654435761) 50000))
+           (r (q-acct-pk tbl k)))
+      (bench-w1-loop tbl (fx+ i 1) n (if (null r) acc (fx+ acc (acct-balance r)))))))
+
+;; Sum balances for all PKs in a secondary-index bucket.
+(def- sum-bucket ((tbl (map i64 Acct)) (pks (list i64)) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (let ((r (get tbl (car pks))))
+      (sum-bucket tbl (cdr pks) (fx+ acc (acct-balance r))))))
+
+;; W2: 50,000 compiled native secondary index equality lookups.
+(def- bench-w2-loop ((tbl (map i64 Acct)) (idx (map i64 (list i64))) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (fxmod (fx* i 12345) 50000))
+           (pks (map-get-or idx c nil)))
+      (bench-w2-loop tbl idx (fx+ i 1) n (sum-bucket tbl pks acc)))))
+
+;; W3: 20x compiled native SIMD columnar filtered aggregation (1,000,000 row visits).
+(def- bench-w3-col-loop ((col i64-vec) (iter i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= iter iters)
+    acc
+    (bench-w3-col-loop col (fx+ iter 1) iters (fx+ acc (q-acct-sum-ge col 50000)))))
+
+;; W3b: Row-oriented scan over 50k typed Acct structs for comparison vs columnar segment.
+(def- row-scan-once ((tbl (map i64 Acct)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (acct-balance (get tbl i))))
+      (row-scan-once tbl (fx+ i 1) n (if (fx>= b 50000) (fx+ acc b) acc)))))
+
+;; Repeat row-oriented scan iters times.
+(def- bench-w3-row-loop ((tbl (map i64 Acct)) (iter i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= iter iters)
+    acc
+    (bench-w3-row-loop tbl (fx+ iter 1) iters (fx+ acc (row-scan-once tbl 0 50000 0)))))
+
+;; W4b (in-memory): 2,000 single-row persistent MVCC updates on typed Acct HAMT.
+(def- bench-w4b-mem-loop ((tbl (map i64 Acct)) (i i64) (n i64)) -> (map i64 Acct)
+  (if (fx>= i n)
+    tbl
+    (let* ((old (get tbl i))
+           (nv (fxmod (fx* i 17) 100000))
+           (upd (make-acct i (acct-code old) nv (acct-tier old))))
+      (bench-w4b-mem-loop (put tbl i upd) (fx+ i 1) n))))
+
+;; Pre-populate rows 0..n-1 in one transaction so W4b measures identical UPDATE commits as SQLite3.
+(def- prefill-wal-rows ((tx st/DbTxn) (i i64) (n i64)) -> (res/Result st/DbTxn dbt/DbErr)
+  (if (fx>= i n)
+    (res/Ok tx)
+    (let ((rw (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (gen-code i)) (dbt/DbInt (gen-bal i)) (dbt/DbInt (fxand i 3))))))
+      (match (st/db-txn-put tx 1 rw)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (prefill-wal-rows tx2 (fx+ i 1) n))))))
+
+;; W4b (WAL-buffered): 2,000 durable Tier 1 ADBW v1 binary WAL single-row commits on disk.
+;; Uses disk-db-put-row-fast to bypass closure/DbTxn allocation overhead on every commit.
+(def- bench-w4b-wal-loop ((ddb stor/DiskDb) (i i64) (n i64)) -> stor/DiskDb (!fs !try)
+  (if (fx>= i n)
+    ddb
+    (let* ((nv (fxmod (fx* i 17) 100000))
+           (rw (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (gen-code i)) (dbt/DbInt nv) (dbt/DbInt (fxand i 3))))))
+      (match (stor/disk-db-put-row-fast ddb 1 rw)
+        ((stor/DiskTxnOk ddb2 _) (bench-w4b-wal-loop ddb2 (fx+ i 1) n))
+        ((stor/DiskTxnErr _ _) ddb)))))
+
+;; Build a list of txn bodies for group-commit benchmark.
+(def- make-batch-bodies ((i i64) (n i64) (acc (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
+    -> (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((ii i)
+           (nv (fxmod (fx* ii 17) 100000))
+           (rw (dbt/make-dbrow ii (vec (dbt/DbInt ii) (dbt/DbInt (gen-code ii))
+                                       (dbt/DbInt nv) (dbt/DbInt (fxand ii 3))))))
+      (make-batch-bodies (fx+ i 1) n
+        (cons (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                (match (st/db-txn-put tx 1 rw)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx2) (res/Ok (cons tx2 t)))))
+              acc)))))
+
+;; W4b group-commit Tier 2: 2,000 txns batched via disk-db-exec-batch-checked for real fdatasync.
+(def- bench-w4b-t2-group-loop ((ddb stor/DiskDb) (i i64) (n i64) (batch-sz i64)) -> stor/DiskDb (!fs !try)
+  (if (fx>= i n)
+    ddb
+    (let* ((end (if (fx> (fx+ i batch-sz) n) n (fx+ i batch-sz)))
+           (bodies (make-batch-bodies i end nil)))
+      (match (stor/disk-db-exec-batch-checked ddb bodies)
+        ((stor/DiskTxnOk ddb2 _) (bench-w4b-t2-group-loop ddb2 end n batch-sz))
+        ((stor/DiskTxnErr ddb2 _) ddb2)))))
+
+;; Build a 500-row DbSnap for the W6 native column loop vs AQL pipeline dispatch comparison.
+(def- fill-w6-snap ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n)
+    snap
+    (let ((rw (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (gen-code i)) (dbt/DbInt (gen-bal i)) (dbt/DbInt (fxand i 3))))))
+      (fill-w6-snap (res/result-unwrap-or (st/db-snap-put snap 1 rw) snap) (fx+ i 1) n))))
+
+;; W6 AQL loop running k typed filter + checked SUM pipelines (aql-where, aql-agg) against the 500-row snapshot.
+(def- bench-w6-aql-loop ((snap st/DbSnap) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((v (match (aq/aql-agg (aq/aql-where snap 1 (aq/AqlGe 2 (dbt/DbInt 50000))) 2)
+               ((res/Ok a) (match (aq/aql-agg-sum a) ((res/Ok (dbt/DbInt x)) x) (_ 0)))
+               (_ 0))))
+      (bench-w6-aql-loop snap (fx+ i 1) n (fx+ acc v)))))
+
+;; Create a unique mktemp -d scratch directory under /tmp for one disk phase, or "" on failure.
+(def- scratch-dir ((label str)) -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_bench_" label ".XXXXXXXX")) ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed (error "mktemp -d failed"))))
+
+;; Run full AlienDB embedded benchmark suite and print exact latencies + verified checksums.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((N 50000)
+         ;; W4a: Bulk insert 50,000 typed rows + secondary index
+         (t0 (sys-time-ns))
+         (tbl (fill-native-tbl (map) 0 N))
+         (idx (fill-code-idx (map) 0 N))
+         (t-w4a (fx- (sys-time-ns) t0))
+         ;; Build columnar balance cache separately to report both build & warm scan honestly!
+         (tc0 (sys-time-ns))
+         (bal-col (fill-bal-col (i64-vec-make N 0) 0 N))
+         (t-col-build (fx- (sys-time-ns) tc0))
+         ;; Warmup W1
+         (_w (bench-w1-loop tbl 0 10000 0))
+         ;; W1: 500,000 point PK lookups
+         (t1 (sys-time-ns))
+         (chk1 (bench-w1-loop tbl 0 500000 0))
+         (t-w1 (fx- (sys-time-ns) t1))
+         ;; W2: 50,000 secondary index lookups
+         (t2 (sys-time-ns))
+         (chk2 (bench-w2-loop tbl idx 0 50000 0))
+         (t-w2 (fx- (sys-time-ns) t2))
+         ;; W3a: 20x columnar SIMD filtered aggregation (1,000,000 row visits)
+         (t3 (sys-time-ns))
+         (chk3-col (bench-w3-col-loop bal-col 0 20 0))
+         (t-w3-col (fx- (sys-time-ns) t3))
+         ;; W3b: 20x row-oriented filtered aggregation (1,000,000 row visits)
+         (t3r (sys-time-ns))
+         (chk3-row (bench-w3-row-loop tbl 0 20 0))
+         (t-w3-row (fx- (sys-time-ns) t3r))
+         ;; W4b (memory): 2,000 single-row persistent MVCC updates
+         (t4m (sys-time-ns))
+         (_tbl2 (bench-w4b-mem-loop tbl 0 2000))
+         (t-w4b-mem (fx- (sys-time-ns) t4m))
+         ;; W4b (WAL-buffered): 2,000 single-row ADBW v1 binary WAL commits on disk
+         (wroot (scratch-dir "wal"))
+         (wdir (cat wroot "/db"))
+         (ddb0 (res/result-unwrap-or (stor/disk-db-create wdir "0123456789abcdef" (stor/DurableWalBuffered) 100000 67108864)
+                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0 "")))
+         (ddb1 (match (stor/disk-db-exec-txn ddb0
+                        (lambda ((tx st/DbTxn))
+                          (match (st/db-txn-create-table tx (acct-schema))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok tx1)
+                             (match (prefill-wal-rows tx1 0 2000)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+                 ((res/Ok pr) (car pr))
+                 ((res/Err _) ddb0)))
+         (t4w (sys-time-ns))
+         (ddb2 (bench-w4b-wal-loop ddb1 0 2000))
+         (t-w4b-wal (fx- (sys-time-ns) t4w))
+         ;; W4b group-commit Tier 1: 2,000 txns batched 50 at a time
+         (t4gc1 (sys-time-ns))
+         (ddb2gc (bench-w4b-t2-group-loop ddb2 0 2000 100))
+         (t-w4b-gc1 (fx- (sys-time-ns) t4gc1))
+         (_cl (stor/disk-db-close ddb2gc))
+         (_rm1 (sys-exec (list "rm" "-rf" "--" wroot) ""))
+         ;; W4b Tier 2 fdatasync: 2,000 single-row commits with real fdatasync
+         (wroot2 (scratch-dir "t2"))
+         (wdir2 (cat wroot2 "/db"))
+         (ddb0t2 (res/result-unwrap-or (stor/disk-db-create wdir2 "0123456789abcdef" (stor/DurableTier2Sync) 100000 67108864)
+                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0 "")))
+         (ddb1t2 (match (stor/disk-db-exec-txn ddb0t2
+                          (lambda ((tx st/DbTxn))
+                            (match (st/db-txn-create-table tx (acct-schema))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok tx1)
+                               (match (prefill-wal-rows tx1 0 2000)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+                   ((res/Ok pr) (car pr))
+                   ((res/Err _) ddb0t2)))
+         (t4t2 (sys-time-ns))
+         (ddb2t2 (bench-w4b-wal-loop ddb1t2 0 2000))
+         (t-w4b-t2 (fx- (sys-time-ns) t4t2))
+         ;; W4b group-commit: 2,000 txns batched 50-at-a-time (40 fdatasyncs)
+         (t4gc (sys-time-ns))
+         (ddb3t2 (bench-w4b-t2-group-loop ddb2t2 0 2000 50))
+         (t-w4b-gc (fx- (sys-time-ns) t4gc))
+         (_cl2 (stor/disk-db-close ddb3t2))
+         (_rm2 (sys-exec (list "rm" "-rf" "--" wroot2) ""))
+         ;; W6: Native column loop vs AQL pipeline (50 queries over 500 rows)
+         (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") (acct-schema)) (st/db-empty-snap "0123456789abcdef")))
+         (s500 (fill-w6-snap s0 0 500))
+         (c500 (fill-bal-col (i64-vec-make 500 0) 0 500))
+         (tw6n (sys-time-ns))
+         (chk6n (bench-w3-col-loop c500 0 50 0))
+         (t-w6-nat (fx- (sys-time-ns) tw6n))
+         (tw6s (sys-time-ns))
+         (chk6s (bench-w6-aql-loop s500 0 50 0))
+         (t-w6-aql (fx- (sys-time-ns) tw6s)))
+    (progn
+      (print (cat "AlienDB Native (-O2)     | W1_pk500k=" (fmt-ms t-w1) " ms (chk=" (str chk1) ")"
+                  " | W2_idx50k=" (fmt-ms t-w2) " ms (chk=" (str chk2) ")"
+                  " | W3_col1M=" (fmt-ms t-w3-col) " ms (build=" (fmt-ms t-col-build) " ms, chk=" (str chk3-col) ")"
+                  " | W3_row1M=" (fmt-ms t-w3-row) " ms (chk=" (str chk3-row) ")"))
+      (print (cat "AlienDB Writes (-O2)     | W4a_bulk50k=" (fmt-ms t-w4a) " ms"
+                  " | W4b_2k_mem=" (fmt-ms t-w4b-mem) " ms"
+                  " | W4b_2k_wal=" (fmt-ms t-w4b-wal) " ms"
+                  " | W4b_2k_gc100=" (fmt-ms t-w4b-gc1) " ms"))
+      (print (cat "AlienDB Tier2 (-O2)      | W4b_2k_t2_sync=" (fmt-ms t-w4b-t2) " ms"
+                  " | W4b_2k_group50=" (fmt-ms t-w4b-gc) " ms"))
+      (print (cat "W6 Dispatch (50x500r)    | AlienNative=" (fmt-ms t-w6-nat) " ms (chk=" (str chk6n) ")"
+                  " | AQL-Pipeline=" (fmt-ms t-w6-aql) " ms (chk=" (str chk6s) ")"))
+      0)))

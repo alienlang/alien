@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Nested nullary ADT variants inside recv-match compound patterns must match as constructors, not pattern variables.
+(data D (A (x i64)) B)
+(data Color Red Green Blue)
+(def main () !actors
+  (send (self) (cons 99 10))
+  (send (self) (cons (A 1) (A 2)))
+  (send (self) (cons (A 7) (B)))
+  (send (self) (cons (Red) (Red)))
+  (let ((r1 (recv-match ((cons B y) (list 'b y)) (_ 'other1)))
+        (r2 (recv-match ((cons (A x) B) (list 'ab x)) (_ 'other2)))
+        (r3 (recv-match ((cons (A x) B) (list 'ab x)) (_ 'other3)))
+        (r4 (recv-match ((cons Red Red) 'two-reds) (_ 'other4))))
+    (list r1 r2 r3 r4)))

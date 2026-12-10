@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R37 (Wave-T10 audit): a nominal effect-list argument `(ChildSpec (!e))` must be visible to
+;; `xa-fncap-rawt-nom-evars` so calling `(funcall dispatch c 41)` from a pure function cannot bypass `!dyn`/`!io`.
+(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
+
+;; Dispatches an effectful callback stored inside an effect-list-parameterized struct.
+(def (dispatch !e) ((c (ChildSpec (!e))) (x i64)) -> i64 !e
+  (funcall (ChildSpec-start c) x))
+
+;; Effectful handler that must never execute inside a pure function.
+(def io-side-effect ((x i64)) -> i64 !io
+  (print "ESCAPED_IO")
+  (+ x 1))
+
+;; Never reached: calling `dispatch` dynamically requires `!dyn` because its parameter takes nominal `!e`.
+(def pure-escape ((c (ChildSpec (!io)))) -> i64
+  (funcall dispatch c 41))
+
+(def main () -> i64 !io
+  (pure-escape (make-ChildSpec io-side-effect)))

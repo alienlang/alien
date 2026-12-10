@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Branchless f64 min/max (l.fmin / l.fmax: x86-64 minsd / maxsd, AArch64 fcmp + fcsel) keeps the exact branchy select
+;; for every operand pair of {-Inf, -1, -0, +0, +1, +Inf, qNaN1, -qNaN2}: each fused shape (and a `not`-swapped one)
+;; prints, per pair, the index of the input whose bit pattern it returns, so NaN payloads and zero signs are checked.
+(def- vals () -> list
+  (list (f64- 0.0 (f64/ 1.0 0.0)) -1.0 -0.0 0.0 1.0 (f64/ 1.0 0.0) (bits->f64 9221120237041090561)
+        (bits->f64 18444492273895866659)))
+;; The fused shapes.
+(def- mn1 ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+(def- mx1 ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+(def- mx2 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- mn2 ((a f64) (b f64)) -> f64 (if (f64> a b) b a))
+(def- mn3 ((a f64) (b f64)) -> f64 (if (not (f64< a b)) b a))
+;; Index of the element of xs whose bits equal r's (from k), or -1.
+(def- idx ((r f64) (xs list) (k i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((equal (f64->bits r) (f64->bits (car xs))) k)
+    (t (idx r (cdr xs) (fx+ k 1)))))
+;; One shape over every pair (a outer, b inner).
+(def- grid ((s i64) (as list) (bs list) (all list) (acc list)) -> list
+  (cond
+    ((null as) (reverse acc))
+    ((null bs) (grid s (cdr as) all all acc))
+    (t
+     (let* ((a (car as))
+            (b (car bs))
+            (r (cond ((fx= s 0) (mn1 a b)) ((fx= s 1) (mx1 a b)) ((fx= s 2) (mx2 a b)) ((fx= s 3) (mn2 a b)) (t (mn3 a b)))))
+       (grid s as (cdr bs) all (cons (idx r all 0) acc))))))
+(def main ()
+  (let ((xs (vals)))
+    (list (grid 0 xs xs xs nil) (grid 1 xs xs xs nil) (grid 2 xs xs xs nil) (grid 3 xs xs xs nil) (grid 4 xs xs xs nil))))

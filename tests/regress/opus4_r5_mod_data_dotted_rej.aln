@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A dotted ADT variant inside a module gets the canonical diagnostic (the module pass used to crash with an
+;; internal "Expected pair").
+(module mm
+  (export A)
+  (data Foo (A . b)))
+(import mm)
+
+;; Never reached: compilation must fail.
+(def main () 0)

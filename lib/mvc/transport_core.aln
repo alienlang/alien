@@ -1,0 +1,330 @@
+;;; lib/mvc/transport_core.aln -- Pure transport configuration, origin/port validation, peer IP & drain types
+;;; Compile with: build/alien --caps none --strict-types --lib-dir lib ...
+;;; Strictly pure (--caps none): imports ONLY result, cidr, webauth, and web.types
+;;; (ZERO web.proxy, ZERO web.unified, ZERO mvc.model, ZERO acr_* imports).
+
+(module mvc.transport_core
+  (export
+    MVC-DEFAULT-DRAIN-GRACE-MS MVC-MAX-DRAIN-GRACE-MS MVC-TEARDOWN-BUDGET-MS
+    MVC-H1-MAX-NONCE-SLOT MVC-UNIFIED-NONCE-SLOT MVC-DIRECT-NONCE-SLOT
+    MVC-NONCE-SEQ-LIMIT MVC-NONCE-BLOCK-SIZE
+    MvcShutdownTrigger ShutdownNone ShutdownFlagFile
+    ShutdownOutcome ShutdownGraceful ShutdownDeadlineExpired
+    mvc-validate-drain-grace mvc-validate-shutdown-trigger
+    mvc-validate-unified-origin-port mvc-strip-peer-port
+    mvc-peer-is-loopback-p mvc-origin-is-loopback-http-p mvc-origin-https-p mvc-session-cookie-name-for-origin
+    mvc-has-forwarding-headers-p)
+
+  (import result :as res)
+  (import cidr :as cidr)
+  (import webauth :as wa)
+  (import web.types :as wt)
+
+  ;; Match the MVC runtime's TLS decision for the effective origin.
+  (def mvc-origin-https-p ((origin str)) -> bool
+    (string-eq-at origin 0 "https://"))
+
+  ;; Return the actual cookie wire name, not the base name configured in CookieCfg.
+  (def mvc-session-cookie-name-for-origin ((origin str)) -> str
+    (if (mvc-origin-https-p origin) "__Host-sid" "sid"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Timing, Nonce Slot & Shutdown Constants / ADTs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default graceful handler admission drain grace period in milliseconds (15 s).
+  (def MVC-DEFAULT-DRAIN-GRACE-MS () -> i64 15000)
+
+  ;; Maximum permitted graceful handler admission drain grace period in milliseconds (5 min).
+  (def MVC-MAX-DRAIN-GRACE-MS () -> i64 300000)
+
+  ;; Shared Phase B monotonic teardown budget ceiling in milliseconds (28.0 s).
+  (def MVC-TEARDOWN-BUDGET-MS () -> i64 28000)
+
+  ;; Maximum AEAD nonce worker slot usable by plain H1 acceptors (15 + 16 * 999 = 15999).
+  (def MVC-H1-MAX-NONCE-SLOT () -> i64 15999)
+
+  ;; Dedicated AEAD nonce slot owned exclusively by unified transport shard issuers.
+  (def MVC-UNIFIED-NONCE-SLOT () -> i64 65534)
+
+  ;; Dedicated AEAD nonce slot owned exclusively by direct in-process mvc-dispatch.
+  (def MVC-DIRECT-NONCE-SLOT () -> i64 65535)
+
+  ;; Hard per-slot sequence ceiling (2^40, fitting comfortably inside the 48-bit wire field).
+  (def MVC-NONCE-SEQ-LIMIT () -> i64 1099511627776)
+
+  ;; Disjoint sequence range count granted by GateCmd to each unified nonce shard actor.
+  (def MVC-NONCE-BLOCK-SIZE () -> i64 4096)
+
+  ;; Supported asynchronous shutdown triggers for unified MVC servers.
+  (data MvcShutdownTrigger
+    (ShutdownNone)
+    (ShutdownFlagFile (path str) (poll-ms i64)))
+
+  ;; Explicit two-phase shutdown outcome distinguishing confirmed clean stop from bounded timeout.
+  (data ShutdownOutcome
+    (ShutdownGraceful)
+    (ShutdownDeadlineExpired))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Drain Grace & Shutdown Trigger Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate graceful drain grace window (0 <= grace-ms <= MVC-MAX-DRAIN-GRACE-MS).
+  (def mvc-validate-drain-grace ((grace-ms i64)) -> (res/Result i64 str)
+    (cond
+      ((fx< grace-ms 0) (res/Err "transport: drain-grace-ms must be >= 0"))
+      ((fx> grace-ms (MVC-MAX-DRAIN-GRACE-MS)) (res/Err "transport: drain-grace-ms exceeds 300000 ms cap"))
+      (t (res/Ok grace-ms))))
+
+  ;; Return t when s[i..n) contains any ASCII control byte (0..31) or DEL (127).
+  (def- has-ctl-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx<= b 31) (fx= b 127))) t)
+      (t (has-ctl-bytes-p s (fx+ i 1) n))))
+
+  ;; Return t when path contains any ".." or "." dot-segment or empty double-slash "//" traversal.
+  (def- bad-flag-segments-p ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((slash (bytes-find-byte-in s pos n 47))
+             (end (if (fx< slash 0) n slash))
+             (seg (sub s pos end)))
+        (cond
+          ((or (equal seg "") (equal seg ".") (equal seg "..")) t)
+          ((fx< slash 0) nil)
+          (t (bad-flag-segments-p s (fx+ slash 1) n))))))
+
+  ;; Validate an MvcShutdownTrigger (absolute non-traversal path and bounded poll interval for ShutdownFlagFile).
+  (def mvc-validate-shutdown-trigger ((tr MvcShutdownTrigger)) -> (res/Result bool str)
+    (match tr
+      ((ShutdownNone) (res/Ok t))
+      ((ShutdownFlagFile path poll-ms)
+       (let ((n (len path)))
+         (cond
+           ((or (fx<= n 1) (fx> n 4096)) (res/Err "transport: shutdown flag path length must be in 2..4096"))
+           ((not (fx= (byte path 0) 47)) (res/Err "transport: shutdown flag path must be absolute"))
+           ((fx= (byte path (fx- n 1)) 47) (res/Err "transport: shutdown flag path must not end with '/'"))
+           ((has-ctl-bytes-p path 0 n) (res/Err "transport: shutdown flag path contains control bytes"))
+           ((bad-flag-segments-p path 1 n) (res/Err "transport: shutdown flag path contains invalid segments"))
+           ((or (fx< poll-ms 10) (fx> poll-ms 60000))
+            (res/Err "transport: shutdown flag poll-ms must be in 10..60000"))
+           (t (res/Ok t)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Strict Canonical Origin, Host & Port Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return t when byte b is lowercase ASCII letter or digit.
+  (def- lower-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Return t when s[i..hi) contains only lowercase RFC 1123 DNS label bytes ([a-z0-9-]).
+  (def- dns-label-bytes-p ((s str) (i i64) (hi i64)) -> bool
+    (cond
+      ((fx>= i hi) t)
+      ((let ((b (byte s i))) (or (lower-alnum-p b) (fx= b 45))) (dns-label-bytes-p s (fx+ i 1) hi))
+      (t nil)))
+
+  ;; Return t when s[i..n) contains only ASCII digits and dots (used to reject malformed numeric IPv4 as DNS).
+  (def- digits-and-dots-only-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46)))
+       (digits-and-dots-only-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validate lowercase dot-separated RFC 1123 DNS labels in s[pos..end).
+  (def- dns-host-labels-p ((s str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end)
+      nil
+      (let* ((dot (bytes-find-byte-in s pos end 46))
+             (lend (if (fx< dot 0) end dot))
+             (llen (fx- lend pos)))
+        (cond
+          ((or (fx<= llen 0) (fx> llen 63)) nil)
+          ((or (not (lower-alnum-p (byte s pos))) (not (lower-alnum-p (byte s (fx- lend 1))))) nil)
+          ((not (dns-label-bytes-p s pos lend)) nil)
+          ((fx< dot 0) t)
+          ((fx= (fx+ dot 1) end) nil)
+          (t (dns-host-labels-p s (fx+ dot 1) end))))))
+
+  ;; Validate a canonical host authority component: bracketed IPv6, strict IPv4, or lowercase RFC 1123 DNS name.
+  (def- canonical-host-p ((host str)) -> bool
+    (let ((n (len host)))
+      (cond
+        ((or (fx<= n 0) (fx> n 255)) nil)
+        ((fx= (byte host 0) 91)
+         (and (fx> n 2) (fx= (byte host (fx- n 1)) 93)
+              (equal (wt/ascii-lower host) host)
+              (let ((inner (sub host 1 (fx- n 1))))
+                (match (cidr/ip-parse inner)
+                  ((res/Ok ip) (and (fx= (cidr/ipaddr-width ip) 128) (equal inner (cidr/ip-format ip))))
+                  ((res/Err _) nil)))))
+        (t
+         (match (cidr/ip-parse host)
+           ((res/Ok ip) (fx= (cidr/ipaddr-width ip) 32))
+           ((res/Err _)
+            (and (fx<= n 253)
+                 (not (digits-and-dots-only-p host 0 n))
+                 (dns-host-labels-p host 0 n))))))))
+
+  ;; Return t when s contains any whitespace or control byte (<= 32 or >= 127).
+  (def- has-ws-or-ctl-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127))) t)
+      (t (has-ws-or-ctl-p s (fx+ i 1) n))))
+
+  ;; Validate canonical origin authority against parsed Url, scheme requirement, and bound port u-port > 0.
+  (def- validate-concrete-origin ((origin str) (u-port i64) (require-https bool)) -> (res/Result bool str)
+    (let ((n (len origin)))
+      (cond
+        ((fx= n 0) (res/Err "transport: non-empty canonical origin required when port > 0"))
+        ((has-ws-or-ctl-p origin 0 n) (res/Err "transport: origin contains whitespace or control bytes"))
+        (t
+         (match (wa/url-parse origin)
+           ((res/Err _) (res/Err "transport: invalid canonical origin URL"))
+           ((res/Ok u)
+            (let* ((sc (wa/url-scheme u))
+                   (ui (wa/url-userinfo u))
+                   (host (wa/url-host u))
+                   (port (wa/url-port u))
+                   (path (wa/url-path u))
+                   (q (wa/url-query u))
+                   (frag (wa/url-fragment u)))
+              (cond
+                ((or (null sc) (not (or (equal sc "https") (equal sc "http"))))
+                 (res/Err "transport: origin scheme must be https or http"))
+                ((and require-https (not (equal sc "https")))
+                 (res/Err "transport: TLS/H3 unified mode requires canonical https:// origin"))
+                ((not (null ui)) (res/Err "transport: origin must not contain userinfo"))
+                ((not (equal path "")) (res/Err "transport: origin must not contain a path"))
+                ((not (null q)) (res/Err "transport: origin must not contain a query"))
+                ((not (null frag)) (res/Err "transport: origin must not contain a fragment"))
+                ((or (null host) (not (canonical-host-p host)))
+                 (res/Err "transport: origin host is invalid or non-canonical"))
+                ((and (not (null port)) (or (fx< port 1) (fx> port 65535)))
+                 (res/Err "transport: origin port outside 1..65535"))
+                (t
+                 (let* ((def-port (if (equal sc "https") 443 80))
+                        (eff-port (if (null port) def-port port))
+                        (canon (cat sc "://" host (if (null port) "" (cat ":" (str port))))))
+                   (cond
+                     ((not (fx= eff-port u-port))
+                      (res/Err "transport: origin port does not match unified listener port"))
+                     ((not (equal origin canon))
+                      (res/Err "transport: origin must be canonical lowercase authority without leading-zero port"))
+                     (t (res/Ok t)))))))))))))
+
+  ;; Single-source port validation, production port == 0 rejection, and canonical authority validation.
+  (def mvc-validate-unified-origin-port ((origin str) (app-port i64) (u-port i64) (u-host str)
+                                         (en-tls bool) (en-h3 bool) (en-clr bool)
+                                         (allow-ephemeral-port-test bool)) -> (res/Result bool str)
+    (cond
+      ((or (fx< app-port 0) (fx> app-port 65535)) (res/Err "transport: MvcAppCfg.port outside 0..65535"))
+      ((or (fx< u-port 0) (fx> u-port 65535)) (res/Err "transport: UnifiedServerCfg.port outside 0..65535"))
+      ((not (or en-tls en-h3 en-clr)) (res/Err "transport: at least one unified transport must be enabled"))
+      ((and en-tls en-clr) (res/Err "transport: cannot enable both TLS and cleartext"))
+      ((and (fx> app-port 0) (not (fx= app-port u-port)))
+       (res/Err "transport: MvcAppCfg.port disagrees with UnifiedServerCfg.port"))
+      ((fx= u-port 0)
+       (if (and allow-ephemeral-port-test (equal u-host "127.0.0.1") (equal origin ""))
+         (res/Ok t)
+         (res/Err "transport: port == 0 is forbidden in production (test-only loopback override requires empty origin)")))
+      (t (validate-concrete-origin origin u-port (or en-tls en-h3)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Unified Peer-IP Parsing, Loopback & Forwarding-Header Detection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse a strict port slice s[lo..hi) in 1..65535 without leading zeros.
+  (def- valid-port-slice-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (if (or (fx<= n 0) (fx> n 5) (fx= (byte s lo) 48))
+        nil
+        (let ((v (wt/parse-nonneg-i64-strict (sub s lo hi))))
+          (and (not (null v)) (fx>= v 1) (fx<= v 65535))))))
+
+  ;; Strip optional :port on IPv4 ("127.0.0.1:54321" -> "127.0.0.1") or bracketed [ipv6]:port ("[::1]:54321" -> "::1").
+  ;; Matches web.proxy/extract-peer-ip fail-closed conventions.
+  (def mvc-strip-peer-port ((peer str)) -> (? str)
+    (let ((n (len peer)))
+      (cond
+        ((fx<= n 0) nil)
+        ((fx= (byte peer 0) 91)
+         (let ((rb (bytes-find-byte peer 1 93)))
+           (cond
+             ((fx<= rb 1) nil)
+             (t
+              (let ((inner (sub peer 1 rb)))
+                (match (cidr/ip-parse inner)
+                  ((res/Err _) nil)
+                  ((res/Ok ip)
+                   (if (and (fx= (cidr/ipaddr-width ip) 128)
+                            (or (fx= (fx+ rb 1) n)
+                                (and (fx= (byte peer (fx+ rb 1)) 58)
+                                     (valid-port-slice-p peer (fx+ rb 2) n))))
+                     inner
+                     nil))))))))
+        (t
+         (match (cidr/ip-parse peer)
+           ((res/Ok _) peer)
+           ((res/Err _)
+            (let ((col (bytes-find-byte peer 0 58)))
+              (if (and (fx> col 0) (fx< (bytes-find-byte peer (fx+ col 1) 58) 0)
+                       (valid-port-slice-p peer (fx+ col 1) n))
+                (let ((v4 (sub peer 0 col)))
+                  (match (cidr/ip-parse v4)
+                    ((res/Ok ip) (if (fx= (cidr/ipaddr-width ip) 32) v4 nil))
+                    ((res/Err _) nil)))
+                nil))))))))
+
+  ;; True iff peer-addr parses to a loopback IP (127.0.0.0/8, ::1, or IPv4-mapped ::ffff:127.0.0.0/104).
+  ;; Empty or malformed peer-addr fails closed (returns nil).
+  (def mvc-peer-is-loopback-p ((peer-addr str)) -> bool
+    (let ((ip-s (mvc-strip-peer-port peer-addr)))
+      (if (null ip-s)
+        nil
+        (match (cidr/ip-parse ip-s)
+          ((res/Ok ip) (cidr/ip-is-loopback? ip))
+          ((res/Err _) nil)))))
+
+  ;; True iff origin is a canonical http:// origin pointing to a loopback literal (127.0.0.0/8, [::1]) or localhost.
+  (def mvc-origin-is-loopback-http-p ((origin str)) -> bool
+    (if (or (fx= (len origin) 0) (not (string-eq-at origin 0 "http://")) (has-ws-or-ctl-p origin 0 (len origin)))
+      nil
+      (match (wa/url-parse origin)
+        ((res/Err _) nil)
+        ((res/Ok u)
+         (let ((sc (wa/url-scheme u))
+               (host (wa/url-host u))
+               (port (wa/url-port u)))
+           (and (not (null sc)) (equal sc "http")
+                (null (wa/url-userinfo u))
+                (equal (wa/url-path u) "")
+                (null (wa/url-query u))
+                (null (wa/url-fragment u))
+                (not (null host))
+                (canonical-host-p host)
+                (or (null port) (and (fx>= port 1) (fx<= port 65535)))
+                (equal origin (cat "http://" host (if (null port) "" (cat ":" (str port)))))
+                (or (equal host "localhost")
+                    (mvc-peer-is-loopback-p host))))))))
+
+  ;; Tail-recursive header scan detecting any forwarding header on req.
+  (def- has-fwd-loop ((hs (list (pair str str)))) -> bool
+    (if (null hs)
+      nil
+      (let ((lk (wt/ascii-lower (car (car hs)))))
+        (if (or (string-eq-at lk 0 "x-forwarded-")
+                (equal lk "forwarded")
+                (equal lk "x-real-ip")
+                (equal lk "via"))
+          t
+          (has-fwd-loop (cdr hs))))))
+
+  ;; True iff any header on req is x-forwarded-* (any suffix), forwarded, x-real-ip, or via.
+  (def mvc-has-forwarding-headers-p ((req wt/WebReq)) -> bool
+    (has-fwd-loop (wt/webreq-headers req))))

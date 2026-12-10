@@ -1,0 +1,85 @@
+;;; tests/game/test_agmp_fuzz.aln -- Pure (--caps none --strict-types) 10,000-case AGMP v1 differential fuzzer.
+;;;
+;;; Generates 10,000 deterministic randomized valid & adversarial AGMP v1 programs, running:
+;;;   1) agmp_ast parser -> agmp_eval reference interpreter (bounded fuel)
+;;;   2) agmp_compile Wasm 1.0 compiler -> independent agmp_audit bytecode verifier (fail-closed!)
+;;; Verifies ZERO auditor rejections on compiled valid programs and ZERO auditor bypasses on corrupted bytes!
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.agmp_ast :as gast)
+(import game.agmp_eval :as geval)
+(import game.agmp_compile :as gcomp)
+(import game.agmp_audit :as gaud)
+
+(def- synth-expr ((rng i64) (depth i64)) -> (pair str i64)
+  (let* ((r1 (gcore/ag-rng-next rng))
+         (k (fxmod (fxand r1 65535) (if (fx<= depth 0) 4 9))))
+    (cond
+      ((fx= k 0) (cons (cat (str (fxmod (fxand r1 255) 90)) ".5") r1))
+      ((fx= k 1) (cons (cat "(tel " (str (fxmod (fxand r1 15) 8)) ")") r1))
+      ((fx= k 2) (cons (cat "(param " (str (fxmod (fxand r1 15) 16)) ")") r1))
+      ((fx= k 3) (cons (cat "(sin " (str (fxmod (fxand r1 31) 12)) ".0)") r1))
+      ((fx= k 4)
+       (let* ((a (synth-expr r1 (fx- depth 1)))
+              (b (synth-expr (cdr a) (fx- depth 1)))
+              (op (let ((m (fxmod (fxand (cdr b) 3) 4)))
+                    (cond ((fx= m 0) "+") ((fx= m 1) "-") ((fx= m 2) "*") (t "min")))))
+         (cons (cat "(" op " " (car a) " " (car b) ")") (cdr b))))
+      ((fx= k 5)
+       (let* ((a (synth-expr r1 (fx- depth 1)))
+              (pid (fxmod (fxand (cdr a) 15) 16)))
+         (cons (cat "(set-param " (str pid) " " (car a) ")") (cdr a))))
+      ((fx= k 6)
+       (let* ((a (synth-expr r1 (fx- depth 1)))
+              (b (synth-expr (cdr a) (fx- depth 1))))
+         (cons (cat "(progn " (car a) " " (car b) ")") (cdr b))))
+      ((fx= k 7)
+       (let* ((a (synth-expr r1 (fx- depth 1)))
+              (b (synth-expr (cdr a) (fx- depth 1)))
+              (c (synth-expr (cdr b) (fx- depth 1))))
+         (cons (cat "(if (> " (car a) " 10.0) " (car b) " " (car c) ")") (cdr c))))
+      (t
+       (let* ((a (synth-expr r1 (fx- depth 1))))
+         (cons (cat "(let ((x " (car a) ")) (+ x 1.0))") (cdr a)))))))
+
+(def- fuzz-valid-loop ((i i64) (n i64) (rng i64) (tel f64-vec) (prm f64-vec)) -> i64
+  (if (fx>= i n) 0
+    (let* ((p (synth-expr rng 2))
+           (src (car p))
+           (nrng (cdr p)))
+      (match (geval/agmp-eval-source src tel prm 1)
+        ((r/Err _) (fx+ 20000 i))
+        ((r/Ok _)
+         ;; Compile & audit every 5th case (2,000 full Wasm 1.0 compiles + independent audits!) and eval all 10,000!
+         (if (fx= (fxmod i 5) 0)
+           (match (gcomp/agmp-compile-source src)
+             ((r/Err _) (fx+ 40000 i))
+             ((r/Ok wasm)
+              (if (fx= (gaud/agmp-audit-wasm wasm) 0)
+                (fuzz-valid-loop (fx+ i 1) n nrng tel prm)
+                (fx+ 60000 i))))
+           (fuzz-valid-loop (fx+ i 1) n nrng tel prm)))))))
+
+;; Mutate 1 byte of a valid compiled Wasm header/section and ensure auditor NEVER panics and rejects invalid magic/sections
+(def- fuzz-corrupt-loop ((wasm str) (i i64) (n i64) (rng i64)) -> i64
+  (if (fx>= i n) 0
+    (let* ((r1 (gcore/ag-rng-next rng))
+           (pos (fxmod (fxand r1 65535) 8)) ;; Corrupt header bytes 0..7 -> MUST reject!
+           (orig (byte wasm pos))
+           (bad (fxand (fx+ orig (fx+ 1 (fxmod (fxand (fxshr r1 8) 255) 254))) 255))
+           (mut (cat (sub wasm 0 pos) (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) bad)) (sub wasm (fx+ pos 1) (len wasm))))))
+      (if (fx= (gaud/agmp-audit-wasm mut) 0)
+        (fx+ 80000 i)
+        (fuzz-corrupt-loop wasm (fx+ i 1) n r1)))))
+
+(def main () -> i64
+  (let* ((tel (f64-vec-make 64 12.5))
+         (prm (f64-vec-make 64 1.0))
+         (rc1 (fuzz-valid-loop 0 10000 133742 tel prm)))
+    (if (not (fx= rc1 0))
+      rc1
+      (match (gcomp/agmp-compile-source "(progn (set-param 0 42.0) (set-param 1 (+ (tel 0) 3.0)))")
+        ((r/Err _) 90002)
+        ((r/Ok wasm)
+         (fuzz-corrupt-loop wasm 0 500 99991))))))

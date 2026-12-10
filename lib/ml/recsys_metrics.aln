@@ -1,0 +1,882 @@
+;;; lib/ml/recsys_metrics.aln -- Pure RecSys metrics (NE, ROC-AUC), dynamic loss scaling,
+;;; gradient-norm clipping, and PyTorch-compatible .safetensors v1 binary codec.
+;;;
+;;; 100% pure (--caps none, zero dynamic effects). Reuses ml.eval_recsys, ml.bin_codec, ml.num,
+;;; ml.math_pure, json_scan, and sjson without duplicating core math or JSON parsing.
+
+(module ml.recsys_metrics
+  (import str :as s)
+  (import json_scan :as js)
+  (import sjson :as sj)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (import ml.eval_recsys :as ev)
+  (export MetricsAcc make-metricsacc metricsacc-p
+          metricsacc-count metricsacc-pos-sum metricsacc-loss-sum
+          MetricsSummary make-metricssummary metricssummary-p
+          metricssummary-count metricssummary-pos-rate metricssummary-log-loss
+          metricssummary-base-entropy metricssummary-ne metricssummary-roc-auc
+          metrics-acc-init metrics-acc-update metrics-acc-update-logits
+          metrics-acc-count metrics-acc-loss metrics-acc-ne metrics-acc-roc-auc
+          metrics-acc-summary
+          recsys-ne-f64 recsys-roc-auc-f64
+          LossScaler make-lossscaler lossscaler-p
+          lossscaler-scale lossscaler-growth-factor lossscaler-backoff-factor
+          lossscaler-growth-interval lossscaler-good-steps
+          lossscaler-min-scale lossscaler-max-scale
+          lossscaler-skipped-steps lossscaler-total-steps
+          loss-scaler-init loss-scaler-default loss-scaler-update
+          grad-norm-f64 grad-clip-coef grad-clip-f64-vec
+          StEntry make-stentry stentry-p stentry-name stentry-dtype stentry-shape stentry-bytes
+          StTensor make-sttensor sttensor-p sttensor-name sttensor-dtype sttensor-shape sttensor-raw
+          StFile make-stfile stfile-p stfile-metadata stfile-tensors stfile-keys
+          st-dtype-bytes st-encode st-decode
+          st-pack-f32v st-unpack-f32v
+          st-pack-i64-list st-unpack-i64-list
+          st-pack-i32-list st-unpack-i32-list)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Streaming chunk accumulator for binary RecSys evaluation metrics (log-loss, NE, ROC-AUC).
+  (struct MetricsAcc
+    (count i64)
+    (pos-sum f64)
+    (loss-sum f64)
+    (score-kind sym)
+    (prob-chunks (list f64-vec))
+    (label-chunks (list f64-vec)))
+
+  ;; Finalized RecSys binary classification summary.
+  (struct MetricsSummary
+    (count i64)
+    (pos-rate f64)
+    (log-loss f64)
+    (base-entropy f64)
+    (ne f64)
+    (roc-auc f64))
+
+  ;; Deterministic dynamic loss scaler state for mixed-precision (bf16/f16) RecSys training.
+  (struct LossScaler
+    (scale f64)
+    (growth-factor f64)
+    (backoff-factor f64)
+    (growth-interval i64)
+    (good-steps i64)
+    (min-scale f64)
+    (max-scale f64)
+    (skipped-steps i64)
+    (total-steps i64))
+
+  ;; One tensor entry for pure .safetensors encoding.
+  (struct StEntry
+    (name str)
+    (dtype str)
+    (shape (list i64))
+    (bytes str))
+
+  ;; One decoded tensor view with a zero-copy byte slice into the source image.
+  (struct StTensor
+    (name str)
+    (dtype str)
+    (shape (list i64))
+    (raw slice))
+
+  ;; Decoded .safetensors v1 file holding string metadata, tensor map, and sorted keys.
+  (struct StFile
+    (metadata (map str str))
+    (tensors (map str StTensor))
+    (keys (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Streaming Metrics Accumulator, Exact NE & ROC-AUC
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff y is a finite binary label (0.0 or 1.0).
+  (def- binary-label-p ((y f64)) -> bool
+    (and (num/f64-finite-p y) (or (f64= y 0.0) (f64= y 1.0))))
+
+  ;; Clamps probability p into [1e-15, 1 - 1e-15] for numerically stable log-loss.
+  (def- clamp-prob ((p f64)) -> f64
+    (cond
+      ((f64< p 1.0e-15) 1.0e-15)
+      ((f64> p 0.999999999999999) 0.999999999999999)
+      (t p)))
+
+  ;; Validates probs in [0, 1] and binary labels in {0, 1}, accumulating pos-sum and log-loss.
+  (def- scan-probs-loop ((probs f64-vec) (labels f64-vec) (i i64) (n i64)
+                         (pos f64) (loss f64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (cons pos loss))
+      (let ((p (f64-vec-ref probs i))
+            (y (f64-vec-ref labels i)))
+        (cond
+          ((or (not (num/f64-finite-p p)) (f64< p 0.0) (f64> p 1.0))
+           (cons 'err (cat "recsys_metrics: prob out of [0,1] or non-finite at index " (str i))))
+          ((not (binary-label-p y))
+           (cons 'err (cat "recsys_metrics: label must be 0.0 or 1.0 at index " (str i))))
+          (t
+           (let* ((pc (clamp-prob p))
+                  (term (f64- 0.0 (f64+ (f64* y (mp/log pc))
+                                        (f64* (f64- 1.0 y) (mp/log (f64- 1.0 pc)))))))
+             (scan-probs-loop probs labels (fx+ i 1) n (f64+ pos y) (f64+ loss term))))))))
+
+  ;; Validates finite logits and binary labels, summing positive count and numerically stable BCE loss.
+  (def- scan-logits-loop ((logits f64-vec) (labels f64-vec)
+                          (i i64) (n i64) (pos f64) (loss f64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (cons pos loss))
+      (let ((z (f64-vec-ref logits i))
+            (y (f64-vec-ref labels i)))
+        (cond
+          ((not (num/f64-finite-p z))
+           (cons 'err (cat "recsys_metrics: non-finite logit at index " (str i))))
+          ((not (binary-label-p y))
+           (cons 'err (cat "recsys_metrics: label must be 0.0 or 1.0 at index " (str i))))
+          (t
+           (let ((term (ev/bce-logit-term z y)))
+             (scan-logits-loop logits labels (fx+ i 1) n (f64+ pos y) (f64+ loss term))))))))
+
+  ;; Creates an empty streaming MetricsAcc.
+  (def metrics-acc-init () -> MetricsAcc
+    (make-metricsacc 0 0.0 0.0 'none nil nil))
+
+  ;; Appends one validated chunk of probabilities in [0, 1] and binary labels in {0, 1}.
+  (def metrics-acc-update ((acc MetricsAcc) (probs f64-vec) (labels f64-vec)) -> (pair sym any)
+    (let ((np (f64-vec-len probs))
+          (nl (f64-vec-len labels))
+          (sk (metricsacc-score-kind acc)))
+      (cond
+        ((fx<= np 0) (cons 'err "metrics-acc-update: empty chunk"))
+        ((not (fx= np nl)) (cons 'err "metrics-acc-update: probs and labels length mismatch"))
+        ((eq sk 'logit) (cons 'err "metrics-acc-update: cannot mix probabilities with logits in one accumulator"))
+        (t
+         (let ((r (scan-probs-loop probs labels 0 np 0.0 0.0)))
+           (if (eq (car r) 'err)
+             r
+             (let ((dpos (car (cdr r)))
+                   (dloss (cdr (cdr r))))
+               (cons 'ok
+                     (make-metricsacc (fx+ (metricsacc-count acc) np)
+                                      (f64+ (metricsacc-pos-sum acc) dpos)
+                                      (f64+ (metricsacc-loss-sum acc) dloss)
+                                      'prob
+                                      (cons probs (metricsacc-prob-chunks acc))
+                                      (cons labels (metricsacc-label-chunks acc)))))))))))
+
+  ;; Appends one validated chunk of raw logits and binary labels in {0, 1} (ROC-AUC uses raw logits).
+  (def metrics-acc-update-logits ((acc MetricsAcc) (logits f64-vec) (labels f64-vec)) -> (pair sym any)
+    (let ((nz (f64-vec-len logits))
+          (nl (f64-vec-len labels))
+          (sk (metricsacc-score-kind acc)))
+      (cond
+        ((fx<= nz 0) (cons 'err "metrics-acc-update-logits: empty chunk"))
+        ((not (fx= nz nl)) (cons 'err "metrics-acc-update-logits: logits and labels length mismatch"))
+        ((eq sk 'prob) (cons 'err "metrics-acc-update-logits: cannot mix logits with probabilities in one accumulator"))
+        (t
+         (let ((r (scan-logits-loop logits labels 0 nz 0.0 0.0)))
+           (if (eq (car r) 'err)
+             r
+             (let ((dpos (car (cdr r)))
+                   (dloss (cdr (cdr r))))
+               (cons 'ok
+                     (make-metricsacc (fx+ (metricsacc-count acc) nz)
+                                      (f64+ (metricsacc-pos-sum acc) dpos)
+                                      (f64+ (metricsacc-loss-sum acc) dloss)
+                                      'logit
+                                      (cons logits (metricsacc-prob-chunks acc))
+                                      (cons labels (metricsacc-label-chunks acc)))))))))))
+
+  ;; Copies src[0..n) into dst starting at offset off.
+  (def- copy-f64v-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (off i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (copy-f64v-loop src (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) (fx+ i 1) n off)))
+
+  ;; Concatenates a forward-ordered list of f64-vec chunks into a single f64-vec.
+  (def- concat-chunks-loop ((chunks (list f64-vec)) (dst !f64-vec) (off i64)) -> f64-vec
+    (if (null chunks)
+      dst
+      (let* ((c (car chunks))
+             (n (f64-vec-len c)))
+        (concat-chunks-loop (cdr chunks) (copy-f64v-loop c dst 0 n off) (fx+ off n)))))
+
+  ;; Flattens reverse-accumulated f64-vec chunks of total length total into one f64-vec.
+  (def- flatten-chunks ((rev-chunks (list f64-vec)) (total i64)) -> f64-vec
+    (let (((dst !f64-vec) (f64-vec-make total 0.0)))
+      (concat-chunks-loop (reverse rev-chunks) dst 0)))
+
+  ;; Returns total sample count accumulated in acc.
+  (def metrics-acc-count ((acc MetricsAcc)) -> i64
+    (metricsacc-count acc))
+
+  ;; Returns average binary cross-entropy log-loss, or (err . msg) when empty.
+  (def metrics-acc-loss ((acc MetricsAcc)) -> (pair sym any)
+    (let ((n (metricsacc-count acc)))
+      (if (fx<= n 0)
+        (cons 'err "metrics-acc-loss: empty accumulator")
+        (cons 'ok (f64/ (metricsacc-loss-sum acc) (f64 n))))))
+
+  ;; Computes exact Normalized Entropy NE = log_loss / H(p_bar), failing closed on empty or single-class data.
+  (def metrics-acc-ne ((acc MetricsAcc)) -> (pair sym any)
+    (let ((n (metricsacc-count acc)))
+      (if (fx<= n 0)
+        (cons 'err "metrics-acc-ne: empty accumulator")
+        (let* ((pbar (f64/ (metricsacc-pos-sum acc) (f64 n)))
+               (h (ev/binary-entropy pbar)))
+          (if (or (not (num/f64-finite-p h)) (num/f64-le h 0.0))
+            (cons 'err "metrics-acc-ne: degenerate single-class labels (base entropy is 0)")
+            (cons 'ok (f64/ (f64/ (metricsacc-loss-sum acc) (f64 n)) h)))))))
+
+  ;; Computes exact tie-averaged Mann-Whitney / trapezoidal ROC-AUC over all accumulated chunks.
+  (def metrics-acc-roc-auc ((acc MetricsAcc)) -> (pair sym any)
+    (let ((n (metricsacc-count acc)))
+      (if (fx<= n 0)
+        (cons 'err "metrics-acc-roc-auc: empty accumulator")
+        (let* ((pos (metricsacc-pos-sum acc))
+               (neg (f64- (f64 n) pos)))
+          (if (or (num/f64-le pos 0.0) (num/f64-le neg 0.0))
+            (cons 'err "metrics-acc-roc-auc: degenerate single-class labels")
+            (let* ((probs (flatten-chunks (metricsacc-prob-chunks acc) n))
+                   (labels (flatten-chunks (metricsacc-label-chunks acc) n))
+                   (w (f64-vec-make n 1.0))
+                   (auc (ev/weighted-roc-auc probs labels w)))
+              (if (num/f64-finite-p auc)
+                (cons 'ok auc)
+                (cons 'err "metrics-acc-roc-auc: non-finite AUC"))))))))
+
+  ;; Finalizes count, positive rate, log-loss, base entropy, NE, and ROC-AUC into a MetricsSummary.
+  (def metrics-acc-summary ((acc MetricsAcc)) -> (pair sym any)
+    (let ((rn (metrics-acc-ne acc)))
+      (if (eq (car rn) 'err)
+        rn
+        (let ((ra (metrics-acc-roc-auc acc)))
+          (if (eq (car ra) 'err)
+            ra
+            (let* ((n (metricsacc-count acc))
+                   (pbar (f64/ (metricsacc-pos-sum acc) (f64 n)))
+                   (ll (f64/ (metricsacc-loss-sum acc) (f64 n)))
+                   (h (ev/binary-entropy pbar)))
+              (cons 'ok (make-metricssummary n pbar ll h (cdr rn) (cdr ra)))))))))
+
+  ;; Direct exact Normalized Entropy over probabilities in [0, 1] and binary labels in {0, 1}.
+  (def recsys-ne-f64 ((probs f64-vec) (labels f64-vec)) -> (pair sym any)
+    (let ((r (metrics-acc-update (metrics-acc-init) probs labels)))
+      (if (eq (car r) 'err) r (metrics-acc-ne (cdr r)))))
+
+  ;; Validates finite scores and binary labels for direct ROC-AUC calculation.
+  (def- validate-scores-loop ((scores f64-vec) (labels f64-vec) (i i64) (n i64) (pos f64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok pos)
+      (let ((sc (f64-vec-ref scores i))
+            (y (f64-vec-ref labels i)))
+        (cond
+          ((not (num/f64-finite-p sc))
+           (cons 'err (cat "recsys-roc-auc-f64: non-finite score at index " (str i))))
+          ((not (binary-label-p y))
+           (cons 'err (cat "recsys-roc-auc-f64: label must be 0.0 or 1.0 at index " (str i))))
+          (t (validate-scores-loop scores labels (fx+ i 1) n (f64+ pos y)))))))
+
+  ;; Direct exact tie-averaged Mann-Whitney / trapezoidal ROC-AUC over finite scores and binary labels.
+  (def recsys-roc-auc-f64 ((scores f64-vec) (labels f64-vec)) -> (pair sym any)
+    (let ((ns (f64-vec-len scores))
+          (nl (f64-vec-len labels)))
+      (cond
+        ((fx<= ns 0) (cons 'err "recsys-roc-auc-f64: empty input"))
+        ((not (fx= ns nl)) (cons 'err "recsys-roc-auc-f64: scores and labels length mismatch"))
+        (t
+         (let ((vr (validate-scores-loop scores labels 0 ns 0.0)))
+           (if (eq (car vr) 'err)
+             vr
+             (let* ((pos (cdr vr))
+                    (neg (f64- (f64 ns) pos)))
+               (if (or (num/f64-le pos 0.0) (num/f64-le neg 0.0))
+                 (cons 'err "recsys-roc-auc-f64: degenerate single-class labels")
+                 (let* ((w (f64-vec-make ns 1.0))
+                        (auc (ev/weighted-roc-auc scores labels w)))
+                   (if (num/f64-finite-p auc)
+                     (cons 'ok auc)
+                     (cons 'err "recsys-roc-auc-f64: non-finite AUC")))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Dynamic Loss Scaler & Gradient-Norm Clipping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a validated dynamic LossScaler, failing closed on invalid or non-finite parameters.
+  (def loss-scaler-init ((init-scale f64) (growth-factor f64) (backoff-factor f64)
+                         (growth-interval i64) (min-scale f64) (max-scale f64)) -> (pair sym any)
+    (cond
+      ((or (not (num/f64-finite-p init-scale)) (num/f64-le init-scale 0.0))
+       (cons 'err "loss-scaler-init: init-scale must be finite and > 0"))
+      ((or (not (num/f64-finite-p growth-factor)) (num/f64-le growth-factor 1.0))
+       (cons 'err "loss-scaler-init: growth-factor must be finite and > 1"))
+      ((or (not (num/f64-finite-p backoff-factor))
+           (num/f64-le backoff-factor 0.0) (num/f64-ge backoff-factor 1.0))
+       (cons 'err "loss-scaler-init: backoff-factor must be finite in (0, 1)"))
+      ((fx<= growth-interval 0)
+       (cons 'err "loss-scaler-init: growth-interval must be > 0"))
+      ((or (not (num/f64-finite-p min-scale)) (num/f64-le min-scale 0.0))
+       (cons 'err "loss-scaler-init: min-scale must be finite and > 0"))
+      ((or (not (num/f64-finite-p max-scale)) (f64< max-scale min-scale))
+       (cons 'err "loss-scaler-init: max-scale must be finite and >= min-scale"))
+      ((or (f64< init-scale min-scale) (f64> init-scale max-scale))
+       (cons 'err "loss-scaler-init: init-scale must lie in [min-scale, max-scale]"))
+      (t (cons 'ok (make-lossscaler init-scale growth-factor backoff-factor
+                                    growth-interval 0 min-scale max-scale 0 0)))))
+
+  ;; Standard dynamic LossScaler (init=65536, growth=2.0, backoff=0.5, interval=2000).
+  (def loss-scaler-default () -> LossScaler
+    (make-lossscaler 65536.0 2.0 0.5 2000 0 1.0 16777216.0 0 0))
+
+  ;; Updates dynamic loss scaler from grad-norm; returns (ok . (step-ok? . next-scaler)).
+  ;; Backs off and skips optimizer step when grad-norm is NaN, Inf, or negative.
+  (def loss-scaler-update ((ls LossScaler) (grad-norm f64)) -> (pair sym any)
+    (let* ((sc (lossscaler-scale ls))
+           (gf (lossscaler-growth-factor ls))
+           (bf (lossscaler-backoff-factor ls))
+           (gi (lossscaler-growth-interval ls))
+           (gs (lossscaler-good-steps ls))
+           (mn (lossscaler-min-scale ls))
+           (mx (lossscaler-max-scale ls))
+           (sk (lossscaler-skipped-steps ls))
+           (ts (fx+ (lossscaler-total-steps ls) 1)))
+      (if (or (not (num/f64-finite-p grad-norm)) (f64< grad-norm 0.0))
+        (let* ((s1 (f64* sc bf))
+               (s2 (if (f64< s1 mn) mn s1)))
+          (cons 'ok (cons nil (make-lossscaler s2 gf bf gi 0 mn mx (fx+ sk 1) ts))))
+        (let ((gs1 (fx+ gs 1)))
+          (if (fx>= gs1 gi)
+            (let* ((s1 (f64* sc gf))
+                   (s2 (if (f64> s1 mx) mx s1)))
+              (cons 'ok (cons t (make-lossscaler s2 gf bf gi 0 mn mx sk ts))))
+            (cons 'ok (cons t (make-lossscaler sc gf bf gi gs1 mn mx sk ts))))))))
+
+  ;; Accumulates squared L2 norm of one f64-vec, failing closed on any non-finite element.
+  (def- sq-norm-vec-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok acc)
+      (let ((x (f64-vec-ref v i)))
+        (if (not (num/f64-finite-p x))
+          (cons 'err (cat "grad-norm-f64: non-finite gradient at index " (str i)))
+          (sq-norm-vec-loop v (fx+ i 1) n (f64+ acc (f64* x x)))))))
+
+  ;; Cold pass 1: finds max |x| across one f64-vec (all elements already verified finite).
+  (def- max-abs-vec-loop ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let* ((x (f64-vec-ref v i))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (max-abs-vec-loop v (fx+ i 1) n (if (f64> ax mx) ax mx)))))
+
+  ;; Cold pass 1 across a list of f64-vecs: returns global max |x|.
+  (def- max-abs-list-loop ((gs (list f64-vec)) (mx f64)) -> f64
+    (if (null gs)
+      mx
+      (max-abs-list-loop (cdr gs) (max-abs-vec-loop (car gs) 0 (f64-vec-len (car gs)) mx))))
+
+  ;; Cold pass 2: accumulates sum((x / scale)^2) over one f64-vec without overflow or underflow.
+  (def- scaled-sq-vec-loop ((v f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((q (f64/ (f64-vec-ref v i) scale)))
+        (scaled-sq-vec-loop v (fx+ i 1) n scale (f64+ acc (f64* q q))))))
+
+  ;; Cold pass 2 across a list of f64-vecs: accumulates sum((x / scale)^2).
+  (def- scaled-sq-list-loop ((gs (list f64-vec)) (scale f64) (acc f64)) -> f64
+    (if (null gs)
+      acc
+      (scaled-sq-list-loop (cdr gs) scale (scaled-sq-vec-loop (car gs) 0 (f64-vec-len (car gs)) scale acc))))
+
+  ;; Overflow- and underflow-safe max-abs scaled L2 norm fallback when raw sum(x^2) overflows or underflows.
+  (def- grad-norm-scaled ((grads (list f64-vec))) -> (pair sym any)
+    (let ((scale (max-abs-list-loop grads 0.0)))
+      (if (f64= scale 0.0)
+        (cons 'ok 0.0)
+        (let ((res (f64* scale (f64sqrt (scaled-sq-list-loop grads scale 0.0)))))
+          (if (num/f64-finite-p res)
+            (cons 'ok res)
+            (cons 'err "grad-norm-f64: gradient norm overflowed"))))))
+
+  ;; Accumulates squared L2 norm across a list of gradient f64-vecs, falling back to scaled norm on overflow/underflow.
+  (def- sq-norm-list-loop ((all (list f64-vec)) (gs (list f64-vec)) (acc f64)) -> (pair sym any)
+    (if (null gs)
+      (if (and (num/f64-finite-p acc) (not (f64< acc 1.0e-290)))
+        (cons 'ok (f64sqrt acc))
+        (grad-norm-scaled all))
+      (let ((r (sq-norm-vec-loop (car gs) 0 (f64-vec-len (car gs)) acc)))
+        (if (eq (car r) 'err) r (sq-norm-list-loop all (cdr gs) (cdr r))))))
+
+  ;; Computes exact global L2 norm over a list of gradient f64-vecs, failing closed on Inf/NaN.
+  (def grad-norm-f64 ((grads (list f64-vec))) -> (pair sym any)
+    (sq-norm-list-loop grads grads 0.0))
+
+  ;; Computes gradient clipping multiplier min(1.0, max_norm / (grad_norm + 1e-12)).
+  (def grad-clip-coef ((grad-norm f64) (max-norm f64)) -> (pair sym any)
+    (cond
+      ((or (not (num/f64-finite-p max-norm)) (num/f64-le max-norm 0.0))
+       (cons 'err "grad-clip-coef: max-norm must be finite and > 0"))
+      ((or (not (num/f64-finite-p grad-norm)) (f64< grad-norm 0.0))
+       (cons 'err "grad-clip-coef: grad-norm must be finite and >= 0"))
+      ((num/f64-le grad-norm max-norm) (cons 'ok 1.0))
+      (t (cons 'ok (f64/ max-norm (f64+ grad-norm 1.0e-12))))))
+
+  ;; Scales every element of g by coef into out.
+  (def- scale-f64v-loop ((g f64-vec) (out !f64-vec) (i i64) (n i64) (coef f64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (scale-f64v-loop g (f64-vec-set out i (f64* (f64-vec-ref g i) coef)) (fx+ i 1) n coef)))
+
+  ;; Returns a copy of gradient vector g scaled by clip coefficient coef.
+  (def grad-clip-f64-vec ((g f64-vec) (coef f64)) -> f64-vec
+    (let* ((n (f64-vec-len g))
+           ((out !f64-vec) (f64-vec-make n 0.0)))
+      (scale-f64v-loop g out 0 n coef)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure PyTorch-Compatible .safetensors v1 Binary Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte width of supported .safetensors v1 dtypes (F32, BF16, F16, I64, I32, U8), or -1 if unsupported.
+  (def st-dtype-bytes ((dt str)) -> i64
+    (cond
+      ((equal dt "F32") 4)
+      ((equal dt "BF16") 2)
+      ((equal dt "F16") 2)
+      ((equal dt "I64") 8)
+      ((equal dt "I32") 4)
+      ((equal dt "U8") 1)
+      (t -1)))
+
+  ;; Maximum safetensors header size (100 MiB, matching HuggingFace / PyTorch safetensors).
+  (def- st-max-header-bytes () -> i64 104857600)
+
+  ;; Maximum in-memory encoded image size (64 MiB Alien string cap).
+  (def- st-max-image-bytes () -> i64 67108864)
+
+  ;; Maximum tensor name length (4096 bytes).
+  (def- st-max-name-bytes () -> i64 4096)
+
+  ;; 2^64 bound for overflow-safe shape element count / byte size checks.
+  (def- st-u64-limit () -> int 18446744073709551616)
+
+  ;; Lexicographical byte comparison: returns t iff a < b.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      (t
+       (let ((ca (byte a i)) (cb (byte b i)))
+         (cond
+           ((fx< ca cb) t)
+           ((fx> ca cb) nil)
+           (t (str-lt-loop a b (fx+ i 1) na nb)))))))
+
+  ;; True iff string a precedes b in deterministic ASCII byte order.
+  (def- str-lt ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Merges two sorted lists of StEntry by name.
+  (def- merge-entries ((a (list StEntry)) (b (list StEntry)) (acc (list StEntry))) -> (list StEntry)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((str-lt (stentry-name (car b)) (stentry-name (car a)))
+       (merge-entries a (cdr b) (cons (car b) acc)))
+      (t (merge-entries (cdr a) b (cons (car a) acc)))))
+
+  ;; Splits list xs into two halves for merge sort.
+  (def- split-entries ((xs (list StEntry)) (a (list StEntry)) (b (list StEntry)))
+    -> (pair (list StEntry) (list StEntry))
+    (if (null xs)
+      (cons a b)
+      (split-entries (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts StEntry list deterministically by ascending ASCII tensor name.
+  (def- sort-entries ((xs (list StEntry))) -> (list StEntry)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-entries xs nil nil)))
+        (merge-entries (sort-entries (car sp)) (sort-entries (cdr sp)) nil))))
+
+  ;; Merges two sorted string lists.
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((str-lt (car b) (car a)) (merge-strs a (cdr b) (cons (car b) acc)))
+      (t (merge-strs (cdr a) b (cons (car a) acc)))))
+
+  ;; Splits string list into two halves.
+  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons a b) (split-strs (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts strings deterministically in ascending ASCII byte order.
+  (def- sort-strs ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-strs xs nil nil)))
+        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp)) nil))))
+
+  ;; Multiplies validated non-negative shape dims left-to-right, returning -1 on u64 overflow.
+  (def- shape-numel ((dims (list i64)) (acc int)) -> int
+    (if (null dims)
+      acc
+      (let ((d (car dims)))
+        (if (fx< d 0)
+          -1
+          (let ((nxt (* acc d)))
+            (if (>= nxt (st-u64-limit)) -1 (shape-numel (cdr dims) nxt)))))))
+
+  ;; Validates shape rank (<= 8) and non-negative dims, returning byte count or -1.
+  (def- expected-nbytes ((dt str) (shape (list i64))) -> int
+    (let ((es (st-dtype-bytes dt)))
+      (if (or (fx<= es 0) (fx> (length shape) 8))
+        -1
+        (let ((ne (shape-numel shape 1)))
+          (if (< ne 0)
+            -1
+            (let ((nb (* ne es)))
+              (if (>= nb (st-u64-limit)) -1 nb)))))))
+
+  ;; True when a tensor name is valid UTF-8, non-empty, <= 4096 bytes, NUL-free, unique, and not __metadata__.
+  (def- valid-tensor-name-p ((nm str) (seen (map str bool))) -> bool
+    (and (fx> (len nm) 0)
+         (fx<= (len nm) (st-max-name-bytes))
+         (fx< (bytes-find-byte nm 0 0) 0)
+         (js/valid-utf8-p nm)
+         (not (equal nm "__metadata__"))
+         (not (has seen nm))))
+
+  ;; Validates every sorted StEntry, returning (ok . total-data-bytes) or (err . msg).
+  (def- validate-entries ((xs (list StEntry)) (seen (map str bool)) (db i64)) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok db)
+      (let* ((e (car xs))
+             (nm (stentry-name e))
+             (dt (stentry-dtype e))
+             (sh (stentry-shape e))
+             (raw (stentry-bytes e))
+             (nb (expected-nbytes dt sh)))
+        (cond
+          ((not (valid-tensor-name-p nm seen))
+           (cons 'err (cat "st-encode: invalid or duplicate tensor name: " nm)))
+          ((< nb 0)
+           (cons 'err (cat "st-encode: invalid dtype or shape for tensor: " nm)))
+          ((not (= (len raw) nb))
+           (cons 'err (cat "st-encode: payload length mismatch for tensor: " nm)))
+          ((fx> (len raw) (fx- (st-max-image-bytes) db))
+           (cons 'err "st-encode: total payload exceeds 64 MiB cap"))
+          (t (validate-entries (cdr xs) (put seen nm t) (fx+ db (len raw))))))))
+
+  ;; Formats a list of non-negative i64 values as a JSON array "[d0,d1,...]".
+  (def- i64-json-arr-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (cat (string-join (reverse acc) ",") "]"))
+      (i64-json-arr-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Wraps a string as a JSON quoted string literal using sjson's escaper.
+  (def- json-qstr ((v str)) -> str
+    (cat "\"" (cat (sj/json-escape v) "\"")))
+
+  ;; Fast single-pass check that s is NUL-free valid UTF-8 (ASCII fast path, UTF-8 fallback on bytes >= 128).
+  (def- valid-meta-str-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 0) nil)
+          ((fx>= b 128) (and (fx< (bytes-find-byte s i 0) 0) (js/valid-utf8-p s)))
+          (t (valid-meta-str-p s (fx+ i 1) n))))))
+
+  ;; Builds deterministic JSON members for __metadata__, validating NUL-free UTF-8 keys/values in one pass.
+  (def- meta-json-loop ((ks (list str)) (m (map str str)) (acc (list str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok (cat "{\"__metadata__\":{" (string-join (reverse acc) ",") "}"))
+      (let* ((k (car ks))
+             (v (map-get-or m k "")))
+        (cond
+          ((or (fx> (len k) (st-max-name-bytes)) (not (valid-meta-str-p k 0 (len k))))
+           (cons 'err "st-encode: invalid __metadata__ key"))
+          ((not (valid-meta-str-p v 0 (len v)))
+           (cons 'err (cat "st-encode: invalid __metadata__ value for key: " k)))
+          (t
+           (meta-json-loop (cdr ks) m
+                           (cons (cat "\"" (sj/json-escape k) "\":\"" (sj/json-escape v) "\"") acc)))))))
+
+  ;; Builds deterministic JSON tensor entries and collects payloads in sorted key order.
+  (def- encode-body-loop ((xs (list StEntry)) (off i64) (jacc (list str)) (pacc (list str)))
+    -> (pair str (list str))
+    (if (null xs)
+      (cons (string-join (reverse jacc) ",") (reverse pacc))
+      (let* ((e (car xs))
+             (nb (len (stentry-bytes e)))
+             (item (cat (json-qstr (stentry-name e))
+                        ":{\"dtype\":" (json-qstr (stentry-dtype e))
+                        ",\"shape\":" (i64-json-arr-loop (stentry-shape e) nil)
+                        ",\"data_offsets\":[" (str off) "," (str (fx+ off nb)) "]}")))
+        (encode-body-loop (cdr xs) (fx+ off nb) (cons item jacc) (cons (stentry-bytes e) pacc)))))
+
+  ;; Encodes little-endian u64 from non-negative fixnum.
+  (def- u64-le-str ((v i64)) -> str
+    (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Encodes sorted StEntry list + metadata into a PyTorch-compatible .safetensors v1 byte image.
+  (def st-encode ((entries (list StEntry)) (metadata (map str str))) -> (pair sym any)
+    (let* ((sorted (sort-entries entries))
+           (vr (validate-entries sorted (make-map) 0)))
+      (if (eq (car vr) 'err)
+        vr
+        (let* ((m0 (if (has metadata "format") metadata (put metadata "format" "pt")))
+               (mks (sort-strs (map-keys m0)))
+               (mr (meta-json-loop mks m0 nil)))
+          (if (eq (car mr) 'err)
+            mr
+            (let* ((meta-prefix (cdr mr))
+                   (bp (encode-body-loop sorted 0 nil nil))
+                   (tbody (car bp))
+                   (payloads (cdr bp))
+                   (hdr (cat meta-prefix (if (fx= (len tbody) 0) "" (cat "," tbody)) "}"))
+                   (pad (fxmod (fx- 8 (fxmod (fx+ 8 (len hdr)) 8)) 8))
+                   (hlen (fx+ (len hdr) pad))
+                   (total (fx+ (fx+ 8 hlen) (cdr vr))))
+              (cond
+                ((fx> hlen (st-max-header-bytes))
+                 (cons 'err "st-encode: header exceeds 100 MiB cap"))
+                ((fx> total (st-max-image-bytes))
+                 (cons 'err "st-encode: encoded image exceeds 64 MiB cap"))
+                (t (cons 'ok (bytes-concat (cons (u64-le-str hlen)
+                                                 (cons hdr (cons (s/repeat " " pad) payloads)))))))))))))
+
+  ;; Reads a little-endian u64 from img[0..8), returning -1 if >= 2^60.
+  (def- read-u64-le ((img str)) -> i64
+    (let ((lo (bytes-u32-at img 0))
+          (hi (bytes-u32-at img 4)))
+      (if (fx>= hi 268435456)
+        -1
+        (fx+ lo (fxshl hi 32)))))
+
+  ;; Converts a JSON array of non-negative integers into (ok . (list i64)) or (err . msg).
+  (def- parse-shape-vec ((arr vec) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((d (at arr i)))
+        (if (and (fixnump d) (fx>= d 0))
+          (parse-shape-vec arr (fx+ i 1) n (cons d acc))
+          (cons 'err "st-decode: shape dimension must be a non-negative integer")))))
+
+  ;; Validates __metadata__ object as string -> string map.
+  (def- parse-meta-loop ((ks (list any)) (obj (map any any)) (acc (map str str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (v (map-get-or obj k nil)))
+        (if (and (stringp k) (stringp v))
+          (parse-meta-loop (cdr ks) obj (put acc k v))
+          (cons 'err "st-decode: __metadata__ values must be strings")))))
+
+  ;; Sorts (start . end) offset intervals by ascending start, breaking ties by ascending end so [k, k) precedes [k, k+m).
+  (def- merge-iv ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                  (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      (t
+       (let ((a0 (car a)) (b0 (car b)))
+         (if (or (fx< (car b0) (car a0))
+                 (and (fx= (car b0) (car a0)) (fx< (cdr b0) (cdr a0))))
+           (merge-iv a (cdr b) (cons b0 acc))
+           (merge-iv (cdr a) b (cons a0 acc)))))))
+
+  ;; Splits interval list into two halves.
+  (def- split-iv ((xs (list (pair i64 i64))) (a (list (pair i64 i64)))
+                  (b (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-iv (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge-sorts offset intervals by ascending start offset.
+  (def- sort-iv ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-iv xs nil nil)))
+        (merge-iv (sort-iv (car sp)) (sort-iv (cdr sp)) nil))))
+
+  ;; Verifies sorted offset intervals partition [0, data-len) contiguously with no overlaps, gaps, or trailing bytes.
+  (def- check-iv-contiguous ((ivs (list (pair i64 i64))) (prev-end i64) (data-len i64)) -> bool
+    (if (null ivs)
+      (fx= prev-end data-len)
+      (let ((st (car (car ivs)))
+            (en (cdr (car ivs))))
+        (if (or (not (fx= st prev-end)) (fx> en data-len))
+          nil
+          (check-iv-contiguous (cdr ivs) en data-len)))))
+
+  ;; Parses and validates all tensor entries in the decoded header object.
+  (def- decode-entries-loop ((ks (list str)) (obj (map any any)) (img str)
+                             (data-off i64) (data-len i64)
+                             (tmap (map str StTensor)) (ivs (list (pair i64 i64)))
+                             (tkeys (list str))) -> (pair sym any)
+    (if (null ks)
+      (if (not (check-iv-contiguous (sort-iv ivs) 0 data-len))
+        (cons 'err "st-decode: tensor data_offsets must contiguously cover [0, data_len) with no overlaps, gaps, or trailing bytes")
+        (cons 'ok (vec tmap (reverse tkeys))))
+      (let ((k (car ks)))
+        (cond
+          ((equal k "__metadata__")
+           (decode-entries-loop (cdr ks) obj img data-off data-len tmap ivs tkeys))
+          ((or (fx= (len k) 0) (fx> (len k) (st-max-name-bytes)) (fx>= (bytes-find-byte k 0 0) 0))
+           (cons 'err "st-decode: invalid empty, overlong, or NUL-containing tensor name"))
+          (t
+           (let ((ent (map-get-or obj k nil)))
+             (if (not (mapp ent))
+               (cons 'err (cat "st-decode: tensor entry is not an object: " k))
+               (let ((dt (map-get-or ent "dtype" nil))
+                     (shv (map-get-or ent "shape" nil))
+                     (offs (map-get-or ent "data_offsets" nil)))
+                 (cond
+                   ((not (and (stringp dt) (fx> (st-dtype-bytes dt) 0)))
+                    (cons 'err (cat "st-decode: unsupported dtype for tensor: " k)))
+                   ((not (and (vecp shv) (fx<= (len shv) 8)))
+                    (cons 'err (cat "st-decode: invalid shape array for tensor: " k)))
+                   ((not (and (vecp offs) (fx= (len offs) 2)
+                              (fixnump (at offs 0)) (fixnump (at offs 1))))
+                    (cons 'err (cat "st-decode: invalid data_offsets for tensor: " k)))
+                   (t
+                    (let ((sr (parse-shape-vec shv 0 (len shv) nil)))
+                      (if (eq (car sr) 'err)
+                        sr
+                        (let* ((shape (cdr sr))
+                               (o0 (at offs 0))
+                               (o1 (at offs 1))
+                               (exp-nb (expected-nbytes dt shape)))
+                          (cond
+                            ((or (< exp-nb 0) (fx< o0 0) (fx< o1 o0) (fx> o1 data-len))
+                             (cons 'err (cat "st-decode: data_offsets out of bounds for tensor: " k)))
+                            ((not (= (fx- o1 o0) exp-nb))
+                             (cons 'err (cat "st-decode: byte span does not match dtype*shape for tensor: " k)))
+                            (t
+                             (let ((sl (slice img (fx+ data-off o0) (fx+ data-off o1))))
+                               (decode-entries-loop (cdr ks) obj img data-off data-len
+                                                    (put tmap k (make-sttensor k dt shape sl))
+                                                    (cons (cons o0 o1) ivs)
+                                                    (cons k tkeys))))))))))))))))))
+
+  ;; Decodes and strictly validates a .safetensors v1 binary image with zero-copy slice views.
+  (def st-decode ((img str)) -> (pair sym any)
+    (let ((n (len img)))
+      (if (fx< n 8)
+        (cons 'err "st-decode: image shorter than 8-byte header prefix")
+        (let ((hlen (read-u64-le img)))
+          (cond
+            ((or (fx< hlen 2) (fx> hlen (st-max-header-bytes)) (fx> hlen (fx- n 8)))
+             (cons 'err "st-decode: invalid or out-of-bounds header length"))
+            (t
+             (let ((hstr (sub img 8 (fx+ 8 hlen))))
+               (if (not (js/valid-utf8-p hstr))
+                 (cons 'err "st-decode: header is not valid UTF-8")
+                 (let ((jr (sj/decode hstr)))
+                   (if (eq (car jr) 'err)
+                     (cons 'err (cat "st-decode: malformed header JSON: " (str (cdr jr))))
+                     (let ((root (cdr jr)))
+                       (if (not (mapp root))
+                         (cons 'err "st-decode: header root must be a JSON object")
+                         (let* ((mraw (map-get-or root "__metadata__" nil))
+                                (mr (cond
+                                      ((null mraw) (cons 'ok (make-map)))
+                                      ((mapp mraw) (parse-meta-loop (map-keys mraw) mraw (make-map)))
+                                      (t (cons 'err "st-decode: __metadata__ must be an object")))))
+                           (if (eq (car mr) 'err)
+                             mr
+                             (let* ((ks (sort-strs (map-keys root)))
+                                    (data-off (fx+ 8 hlen))
+                                    (data-len (fx- n data-off))
+                                    (er (decode-entries-loop ks root img data-off data-len
+                                                             (make-map) nil nil)))
+                               (if (eq (car er) 'err)
+                                 er
+                                 (let ((st (cdr er)))
+                                   (cons 'ok (make-stfile (cdr mr) (at st 0) (at st 1))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Typed Payload Pack / Unpack Helpers (F32, I64, I32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs an f32-vec into little-endian raw bytes for StEntry.
+  (def st-pack-f32v ((v f32-vec)) -> str
+    (bc/u8-vec-to-bytes (bc/pack-f32-vec-le v)))
+
+  ;; Unpacks a little-endian F32 slice into an f32-vec, failing closed if byte length is not a multiple of 4.
+  (def- unpack-f32v-loop ((s str) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 4))
+             (u (bytes-u32-at s off)))
+        (unpack-f32v-loop s (fx+ i 1) n (f32-vec-set out i (bc/bits-to-f32 u))))))
+
+  ;; Unpacks a zero-copy F32 tensor slice into (ok . f32-vec) or (err . msg).
+  (def st-unpack-f32v ((sl slice)) -> (pair sym any)
+    (let ((nb (len sl)))
+      (if (not (fx= (fxmod nb 4) 0))
+        (cons 'err "st-unpack-f32v: byte length is not a multiple of 4")
+        (let* ((n (fx/ nb 4))
+               (raw (slice-to-string sl)))
+          (cons 'ok (let (((out !f32-vec) (f32-vec-make n 0.0)))
+                      (unpack-f32v-loop raw 0 n out)))))))
+
+  ;; Packs a list of i64 values into little-endian raw bytes (8 bytes each).
+  (def- pack-i64-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (let ((v (car xs)))
+        (pack-i64-loop (cdr xs)
+                       (cons (cat (bytes-u32 (fxand v 4294967295))
+                                  (bytes-u32 (fxand (fxshr v 32) 4294967295))) acc)))))
+
+  ;; Packs a list of i64 values into little-endian I64 bytes.
+  (def st-pack-i64-list ((xs (list i64))) -> str
+    (pack-i64-loop xs nil))
+
+  ;; Unpacks little-endian signed 64-bit integers, failing closed if any value overflows Alien's 61-bit fixnum.
+  (def- unpack-i64-loop ((raw str) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let* ((off (fx* i 8))
+             (lo (bytes-u32-at raw off))
+             (hi (bytes-u32-at raw (fx+ off 4)))
+             (hi-s (if (fx>= hi 2147483648) (fx- hi 4294967296) hi)))
+        (if (or (fx>= hi-s 268435456) (fx< hi-s -268435456))
+          (cons 'err (cat "st-unpack-i64-list: signed i64 out of fixnum range at index " (str i)))
+          (unpack-i64-loop raw (fx+ i 1) n (cons (fx+ lo (fxshl hi-s 32)) acc))))))
+
+  ;; Unpacks a zero-copy I64 tensor slice into (ok . (list i64)) or (err . msg).
+  (def st-unpack-i64-list ((sl slice)) -> (pair sym any)
+    (let ((nb (len sl)))
+      (if (not (fx= (fxmod nb 8) 0))
+        (cons 'err "st-unpack-i64-list: byte length is not a multiple of 8")
+        (unpack-i64-loop (slice-to-string sl) 0 (fx/ nb 8) nil))))
+
+  ;; Packs a list of i32 values into little-endian raw bytes (4 bytes each).
+  (def- pack-i32-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (pack-i32-loop (cdr xs) (cons (bytes-u32 (fxand (car xs) 4294967295)) acc))))
+
+  ;; Packs a list of i32 values into little-endian I32 bytes.
+  (def st-pack-i32-list ((xs (list i64))) -> str
+    (pack-i32-loop xs nil))
+
+  ;; Unpacks little-endian signed 32-bit integers from raw string.
+  (def- unpack-i32-loop ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((u (bytes-u32-at raw (fx* i 4)))
+             (v (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+        (unpack-i32-loop raw (fx+ i 1) n (cons v acc)))))
+
+  ;; Unpacks a zero-copy I32 tensor slice into (ok . (list i64)) or (err . msg).
+  (def st-unpack-i32-list ((sl slice)) -> (pair sym any)
+    (let ((nb (len sl)))
+      (if (not (fx= (fxmod nb 4) 0))
+        (cons 'err "st-unpack-i32-list: byte length is not a multiple of 4")
+        (cons 'ok (unpack-i32-loop (slice-to-string sl) 0 (fx/ nb 4) nil))))))

@@ -1,0 +1,468 @@
+;;; audio_rt.wasm_dec -- WebAssembly 2.0 + SIMD128 + Threads binary decoder for audio_rt.wasm_audit
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5 and 6.6). Pure.
+;;; Reuses canonical LEB128/UTF-8 readers from `lib/wasm_bin.aln` to decode `.wasm` binaries into structured
+;;; sections, memory limits (shared/unshared), active data segments, exports, and exact instruction streams.
+;;; Fails closed early on malformed binaries, multi-memory memarg flags (`al >= 64`), disallowed SIMD lane/splat
+;;; memory or relaxed-SIMD opcodes, oversized bodies (> 7 MB) or excess function/local counts, trailing bytes,
+;;; duplicate or out-of-order sections, or unknown opcodes.
+(module audio_rt.wasm_dec
+  (export
+    WInsn WiUnreachable WiNop WiBlock WiLoop WiIf WiElse WiEnd WiBr WiBrIf WiBrTable WiReturn
+    WiCall WiCallIndirect WiDrop WiSelect WiLocalGet WiLocalSet WiLocalTee WiGlobalOp
+    WiMemLoad WiMemStore WiMemSize WiMemGrow WiI32Const WiI64Const WiF32Const WiF64Const
+    WiOp WiTruncSat WiSimdLoad WiSimdStore WiSimdConst WiSimdLane WiSimdOp
+    WiAtomicLoad WiAtomicStore WiAtomicOther WiUnknown
+    DecMem make-decmem decmem-flags decmem-min decmem-max
+    DecFunc make-decfunc decfunc-locals decfunc-insns decfunc-body-bytes
+    DecMod make-decmod decmod-types decmod-func-types decmod-mems decmod-exports
+    decmod-funcs decmod-datas decmod-forbidden-secs
+    decode-module)
+
+  (import result :as res)
+  (import wasm_bin :as wb)
+  (import audio_rt.wasm_enc :as we)
+
+  ;; Decoded WebAssembly instruction AST preserving every security-relevant immediate.
+  ;; `WiI32Const` carries both signed 32-bit value `v` and unsigned 32-bit bit pattern `u` (0 .. 2^32 - 1).
+  (data WInsn
+    (WiUnreachable)
+    (WiNop)
+    (WiBlock (bt i64))
+    (WiLoop (bt i64))
+    (WiIf (bt i64))
+    (WiElse)
+    (WiEnd)
+    (WiBr (depth i64))
+    (WiBrIf (depth i64))
+    (WiBrTable)
+    (WiReturn)
+    (WiCall (idx i64))
+    (WiCallIndirect)
+    (WiDrop)
+    (WiSelect)
+    (WiLocalGet (idx i64))
+    (WiLocalSet (idx i64))
+    (WiLocalTee (idx i64))
+    (WiGlobalOp (op i64))
+    (WiMemLoad (op i64) (align i64) (off i64) (width i64))
+    (WiMemStore (op i64) (align i64) (off i64) (width i64))
+    (WiMemSize)
+    (WiMemGrow)
+    (WiI32Const (v int) (u i64))
+    (WiI64Const (v int))
+    (WiF32Const (bits i64))
+    (WiF64Const (bits int))
+    (WiOp (op i64))
+    (WiTruncSat (sub i64))
+    (WiSimdLoad (align i64) (off i64))
+    (WiSimdStore (align i64) (off i64))
+    (WiSimdConst)
+    (WiSimdLane (sub i64) (lane i64))
+    (WiSimdOp (sub i64))
+    (WiAtomicLoad (align i64) (off i64))
+    (WiAtomicStore (align i64) (off i64))
+    (WiAtomicOther (sub i64))
+    (WiUnknown (b i64)))
+
+  ;; Decoded memory limits (`flags`: 0=min-only, 1=min+max, 3=min+max+shared; `max` is -1 when absent).
+  (struct DecMem (flags i64) (min i64) (max i64))
+
+  ;; Decoded function body: expanded local value types, instruction list, and raw body byte count.
+  (struct DecFunc (locals (list i64)) (insns (list WInsn)) (body-bytes i64))
+
+  ;; Decoded WebAssembly module AST (including any forbidden section IDs encountered).
+  (struct DecMod
+    (types (list we/WasmType))
+    (func-types (list i64))
+    (mems (list DecMem))
+    (exports (list we/WasmExport))
+    (funcs (list DecFunc))
+    (datas (list we/WasmData))
+    (forbidden-secs (list i64)))
+
+  ;; Convert unsigned 32-bit pattern `u` to exact signed 32-bit `int`.
+  (def- u32-to-s32 ((u i64)) -> int (if (fx>= u 2147483648) (- u 4294967296) u))
+
+  ;; Convert two unsigned 32-bit halves `(lo, hi)` to exact signed 64-bit `int`.
+  (def- u64-halves-to-s64 ((lo i64) (hi i64)) -> int
+    (let ((u (+ lo (* hi 4294967296))))
+      (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+
+  ;; Convert two unsigned 32-bit halves `(lo, hi)` to exact unsigned 64-bit `int`.
+  (def- u64-halves-to-u64 ((lo i64) (hi i64)) -> int (+ lo (* hi 4294967296)))
+
+  ;; Read a single-memory memarg `(align, offset)` starting at `p`.
+  ;; Fails closed on multi-memory bit 6 (`al >= 64`) so engines and decoder can never desync.
+  (def- rd-memarg ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (bind ((al i64) (p1 i64)) (wb/rd-u32 s p end)
+      (cond
+        ((fx< p1 0) (values 0 0 p1))
+        ((fx>= al 64) (values 0 0 -7))
+        (t
+         (bind ((off i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (values al off p2))))))
+
+  ;; Read block type byte (`0x40` void or value type) at `p`.
+  (def- rd-blocktype ((s str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte s p)))
+        (if (or (fx= b 64) (fx= b 127) (fx= b 126) (fx= b 125) (fx= b 124) (fx= b 123))
+          (values b (fx+ p 1))
+          (values 0 -5)))))
+
+  ;; Decode one `0xFC` prefixed instruction (only non-trapping saturating truncations 0..7 recognized).
+  (def- dec-fc ((s str) (p i64) (end i64)) -> (values WInsn i64)
+    (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
+      (cond
+        ((fx< p1 0) (values (WiUnknown 252) p1))
+        ((and (fx>= sub 0) (fx<= sub 7)) (values (WiTruncSat sub) p1))
+        (t (values (WiUnknown 252) p1)))))
+
+  ;; Decode one `0xFD` SIMD128 instruction.
+  ;; Disallowed memory-accessing SIMD sub-opcodes (`1..10`, `84..93`), shuffle (`13`), and relaxed-SIMD (`>= 256`)
+  ;; decode as `WiUnknown 253` (never `WiSimdOp`) after consuming their canonical immediates cleanly.
+  (def- dec-fd ((s str) (p i64) (end i64)) -> (values WInsn i64)
+    (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
+      (cond
+        ((fx< p1 0) (values (WiUnknown 253) p1))
+        ;; v128.load (0) / v128.store (11)
+        ((or (fx= sub 0) (fx= sub 11))
+         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown 253) p2)
+             (values (if (fx= sub 0) (WiSimdLoad al off) (WiSimdStore al off)) p2))))
+        ;; v128.const (12) + 16 raw bytes
+        ((fx= sub 12)
+         (if (fx> (fx+ p1 16) end) (values (WiUnknown 253) -1) (values (WiSimdConst) (fx+ p1 16))))
+        ;; Disallowed i8x16.shuffle (13) + 16 lane bytes -> WiUnknown
+        ((fx= sub 13)
+         (if (fx> (fx+ p1 16) end) (values (WiUnknown 253) -1) (values (WiUnknown 253) (fx+ p1 16))))
+        ;; extract_lane / replace_lane (21..34) + 1 lane byte
+        ((and (fx>= sub 21) (fx<= sub 34))
+         (if (fx>= p1 end) (values (WiUnknown 253) -1) (values (WiSimdLane sub (byte s p1)) (fx+ p1 1))))
+        ;; Disallowed SIMD splat/ext/zero loads (1..10, 92, 93) -> fail memarg check & emit WiUnknown
+        ((or (and (fx>= sub 1) (fx<= sub 10)) (fx= sub 92) (fx= sub 93))
+         (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown 253) p2) (values (WiUnknown 253) p2))))
+        ;; Disallowed SIMD load/store lane ops (84..91) -> fail memarg check & emit WiUnknown
+        ((and (fx>= sub 84) (fx<= sub 91))
+         (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (or (fx< p2 0) (fx>= p2 end)) (values (WiUnknown 253) -1) (values (WiUnknown 253) (fx+ p2 1)))))
+        ;; Relaxed SIMD or unassigned sub-opcodes >= 256 -> WiUnknown
+        ((fx>= sub 256) (values (WiUnknown 253) p1))
+        (t (values (WiSimdOp sub) p1)))))
+
+  ;; Decode one `0xFE` WebAssembly Threads atomic instruction.
+  (def- dec-fe ((s str) (p i64) (end i64)) -> (values WInsn i64)
+    (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
+      (cond
+        ((fx< p1 0) (values (WiUnknown 254) p1))
+        ((fx= sub 3)
+         (if (fx>= p1 end) (values (WiUnknown 254) -1) (values (WiAtomicOther sub) (fx+ p1 1))))
+        ((or (fx= sub 16) (fx= sub 23))
+         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown 254) p2)
+             (values (if (fx= sub 16) (WiAtomicLoad al off) (WiAtomicStore al off)) p2))))
+        (t
+         (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown 254) p2) (values (WiAtomicOther sub) p2)))))))
+
+  ;; Byte access width for core scalar load/store opcodes `0x28..0x3E`.
+  (def- mem-op-width ((op i64)) -> i64
+    (case op
+      (40 4) (41 8) (42 4) (43 8)
+      (44 1) (45 1) (46 2) (47 2)
+      (48 1) (49 1) (50 2) (51 2) (52 4) (53 4)
+      (54 4) (55 8) (56 4) (57 8)
+      (58 1) (59 2) (60 1) (61 2) (62 4)
+      (else 0)))
+
+  ;; Skip a `br_table` immediate list (label vector + default label) starting at `p`.
+  (def- skip-br-table ((s str) (p i64) (end i64)) -> i64
+    (bind ((n i64) (p1 i64)) (wb/rd-u32 s p end)
+      (if (fx< p1 0) p1 (skip-u32s s p1 end (fx+ n 1)))))
+
+  ;; Skip `k` u32 LEB128 values starting at `p`.
+  (def- skip-u32s ((s str) (p i64) (end i64) (k i64)) -> i64
+    (if (fx<= k 0) p
+      (bind ((_v i64) (p1 i64)) (wb/rd-u32 s p end)
+        (if (fx< p1 0) p1 (skip-u32s s p1 end (fx- k 1))))))
+
+  ;; Decode one instruction starting at `p` in `s[0..end)`.
+  (def- dec-one-insn ((s str) (p i64) (end i64)) -> (values WInsn i64)
+    (let ((b (byte s p))
+          (p1 (fx+ p 1)))
+      (cond
+        ((fx= b 0) (values (WiUnreachable) p1))
+        ((fx= b 1) (values (WiNop) p1))
+        ((or (fx= b 2) (fx= b 3) (fx= b 4))
+         (bind ((bt i64) (p2 i64)) (rd-blocktype s p1 end)
+           (values (cond ((fx= b 2) (WiBlock bt)) ((fx= b 3) (WiLoop bt)) (t (WiIf bt))) p2)))
+        ((fx= b 5) (values (WiElse) p1))
+        ((fx= b 11) (values (WiEnd) p1))
+        ((or (fx= b 12) (fx= b 13))
+         (bind ((d i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (values (if (fx= b 12) (WiBr d) (WiBrIf d)) p2)))
+        ((fx= b 14) (values (WiBrTable) (skip-br-table s p1 end)))
+        ((fx= b 15) (values (WiReturn) p1))
+        ((fx= b 16)
+         (bind ((idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiCall idx) p2)))
+        ((fx= b 17)
+         (let ((p2 (skip-u32s s p1 end 2))) (values (WiCallIndirect) p2)))
+        ((fx= b 26) (values (WiDrop) p1))
+        ((fx= b 27) (values (WiSelect) p1))
+        ((fx= b 28)
+         (bind ((_ts (list i64)) (p2 i64)) (wb/rd-valtypes s p1 end 16) (values (WiSelect) p2)))
+        ((or (fx= b 32) (fx= b 33) (fx= b 34))
+         (bind ((idx i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (values (cond ((fx= b 32) (WiLocalGet idx)) ((fx= b 33) (WiLocalSet idx)) (t (WiLocalTee idx))) p2)))
+        ((or (fx= b 35) (fx= b 36))
+         (bind ((_idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiGlobalOp b) p2)))
+        ((and (fx>= b 40) (fx<= b 53))
+         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown b) p2) (values (WiMemLoad b al off (mem-op-width b)) p2))))
+        ((and (fx>= b 54) (fx<= b 62))
+         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
+           (if (fx< p2 0) (values (WiUnknown b) p2) (values (WiMemStore b al off (mem-op-width b)) p2))))
+        ((or (fx= b 63) (fx= b 64))
+         (if (fx>= p1 end) (values (WiUnknown b) -1)
+           (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (fx+ p1 1))))
+        ((fx= b 65)
+         (bind ((u i64) (p2 i64)) (wb/rd-s32 s p1 end) (values (WiI32Const (u32-to-s32 u) u) p2)))
+        ((fx= b 66)
+         (bind ((lo i64) (hi i64) (p2 i64)) (wb/rd-s64 s p1 end)
+           (values (WiI64Const (u64-halves-to-s64 lo hi)) p2)))
+        ((fx= b 67)
+         (bind ((bits i64) (p2 i64)) (wb/rd-u32le s p1 end) (values (WiF32Const bits) p2)))
+        ((fx= b 68)
+         (bind ((lo i64) (p2 i64)) (wb/rd-u32le s p1 end)
+           (if (fx< p2 0) (values (WiUnknown b) p2)
+             (bind ((hi i64) (p3 i64)) (wb/rd-u32le s p2 end)
+               (values (WiF64Const (u64-halves-to-u64 lo hi)) p3)))))
+        ((and (fx>= b 69) (fx<= b 196)) (values (WiOp b) p1))
+        ((fx= b 252) (dec-fc s p1 end))
+        ((fx= b 253) (dec-fd s p1 end))
+        ((fx= b 254) (dec-fe s p1 end))
+        (t (values (WiUnknown b) p1)))))
+
+  ;; Decode all instructions in a function body `[p, end)` (capped at 500000 instructions per body).
+  (def- dec-insns ((s str) (p i64) (end i64) (cnt i64) (acc (list WInsn))) -> (res/Result (list WInsn) str)
+    (cond
+      ((fx= p end) (res/Ok (reverse acc)))
+      ((fx> p end) (res/Err "wasm_dec: instruction overran function body"))
+      ((fx>= cnt 500000) (res/Err "wasm_dec: instruction count exceeds 500000 ceiling"))
+      (t
+       (bind ((ins WInsn) (p2 i64)) (dec-one-insn s p end)
+         (if (fx< p2 0)
+           (res/Err (wb/rd-err p2 "instruction" p))
+           (dec-insns s p2 end (fx+ cnt 1) (cons ins acc)))))))
+
+  ;; Repeat value type `vt` `cnt` times onto `acc`.
+  (def- rep-vt ((cnt i64) (vt i64) (acc (list i64))) -> (list i64)
+    (if (fx<= cnt 0) acc (rep-vt (fx- cnt 1) vt (cons vt acc))))
+
+  ;; Decode `k` local declaration groups `(count, valtype)` enforcing the 50000 local ceiling BEFORE expansion.
+  (def- dec-local-groups ((s str) (p i64) (end i64) (k i64) (tot i64) (acc (list i64)))
+      -> (res/Result (pair (list i64) i64) str)
+    (if (fx<= k 0)
+      (res/Ok (cons (reverse acc) p))
+      (bind ((cnt i64) (p1 i64)) (wb/rd-u32 s p end)
+        (cond
+          ((fx< p1 0) (res/Err (wb/rd-err p1 "local count" p)))
+          ((or (fx> cnt 50000) (fx> (fx+ tot cnt) 50000))
+           (res/Err "wasm_dec: local count exceeds 50000 engine ceiling"))
+          (t
+           (bind ((vt i64) (p2 i64)) (wb/rd-valtype s p1 end)
+             (if (fx< p2 0)
+               (res/Err (wb/rd-err p2 "local type" p1))
+               (dec-local-groups s p2 end (fx- k 1) (fx+ tot cnt) (rep-vt cnt vt acc)))))))))
+
+  ;; Decode Type section (1) entries (capped at 64 types).
+  (def- dec-type-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmType) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "type count" p)) (dec-types-loop s p1 end n nil))))
+
+  ;; Read `n` function type entries `0x60 <params> <results>`.
+  (def- dec-types-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmType)))
+      -> (res/Result (list we/WasmType) str)
+    (cond
+      ((fx<= n 0) (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Type section")))
+      ((or (fx>= p end) (not (fx= (byte s p) 96))) (res/Err "wasm_dec: expected 0x60 functype tag"))
+      (t
+       (bind ((ps (list i64)) (p1 i64)) (wb/rd-valtypes s (fx+ p 1) end 64)
+         (if (fx< p1 0)
+           (res/Err (wb/rd-err p1 "type params" p))
+           (bind ((rs (list i64)) (p2 i64)) (wb/rd-valtypes s p1 end 64)
+             (if (fx< p2 0)
+               (res/Err (wb/rd-err p2 "type results" p1))
+               (dec-types-loop s p2 end (fx- n 1) (cons (we/make-wasmtype ps rs) acc)))))))))
+
+  ;; Decode Function section (3): vector of type indices (capped at 64 entries before decoding code).
+  (def- dec-func-sec ((s str) (p i64) (end i64)) -> (res/Result (list i64) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "func count" p)) (dec-u32-vec s p1 end n nil))))
+
+  ;; Read `n` u32s consuming exact section `[p, end)`.
+  (def- dec-u32-vec ((s str) (p i64) (end i64) (n i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx<= n 0)
+      (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Function section"))
+      (bind ((v i64) (p1 i64)) (wb/rd-u32 s p end)
+        (if (fx< p1 0) (res/Err (wb/rd-err p1 "func type idx" p)) (dec-u32-vec s p1 end (fx- n 1) (cons v acc))))))
+
+  ;; Decode Memory section (5) supporting unshared (`0x00`, `0x01`) and shared (`0x03`) memory limits.
+  (def- dec-mem-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecMem) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 16)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "mem count" p)) (dec-mems-loop s p1 end n nil))))
+
+  ;; Read `n` memory limit entries.
+  (def- dec-mems-loop ((s str) (p i64) (end i64) (n i64) (acc (list DecMem))) -> (res/Result (list DecMem) str)
+    (cond
+      ((fx<= n 0) (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Memory section")))
+      ((fx>= p end) (res/Err "wasm_dec: unexpected end in Memory section"))
+      (t
+       (let ((fl (byte s p)))
+         (if (not (or (fx= fl 0) (fx= fl 1) (fx= fl 3)))
+           (res/Err (cat "wasm_dec: unsupported memory limits flag " (str fl)))
+           (bind ((mn i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
+             (cond
+               ((fx< p1 0) (res/Err (wb/rd-err p1 "mem min" p)))
+               ((fx= fl 0) (dec-mems-loop s p1 end (fx- n 1) (cons (make-decmem fl mn -1) acc)))
+               (t
+                (bind ((mx i64) (p2 i64)) (wb/rd-u32 s p1 end)
+                  (if (fx< p2 0)
+                    (res/Err (wb/rd-err p2 "mem max" p1))
+                    (dec-mems-loop s p2 end (fx- n 1) (cons (make-decmem fl mn mx) acc))))))))))))
+
+  ;; Decode Export section (7) (capped at 64 entries).
+  (def- dec-export-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmExport) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "export count" p)) (dec-exports-loop s p1 end n nil))))
+
+  ;; Read `n` export entries `(name, kind, idx)`.
+  (def- dec-exports-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmExport)))
+      -> (res/Result (list we/WasmExport) str)
+    (if (fx<= n 0)
+      (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Export section"))
+      (bind ((nm str) (p1 i64)) (wb/rd-name s p end)
+        (cond
+          ((fx< p1 0) (res/Err (wb/rd-err p1 "export name" p)))
+          ((fx>= p1 end) (res/Err "wasm_dec: unexpected end in export descriptor"))
+          (t
+           (let ((kd (byte s p1)))
+             (bind ((idx i64) (p2 i64)) (wb/rd-u32 s (fx+ p1 1) end)
+               (if (fx< p2 0)
+                 (res/Err (wb/rd-err p2 "export idx" p1))
+                 (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc))))))))))
+
+  ;; Decode Code section (10): vector of function bodies (capped at 64 bodies and 7 MB per body BEFORE decoding).
+  (def- dec-code-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecFunc) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "code count" p)) (dec-codes-loop s p1 end n nil))))
+
+  ;; Read `n` length-prefixed function bodies enforcing the 7000000-byte engine ceiling before instruction decode.
+  (def- dec-codes-loop ((s str) (p i64) (end i64) (n i64) (acc (list DecFunc))) -> (res/Result (list DecFunc) str)
+    (if (fx<= n 0)
+      (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Code section"))
+      (bind ((sz i64) (p1 i64)) (wb/rd-u32 s p end)
+        (cond
+          ((fx< p1 0) (res/Err (wb/rd-err p1 "code body size" p)))
+          ((fx> sz 7000000) (res/Err "wasm_dec: code body exceeds 7000000-byte engine ceiling"))
+          ((fx> sz (fx- end p1)) (res/Err "wasm_dec: code body exceeds section size"))
+          (t
+           (let ((bend (fx+ p1 sz)))
+             (bind ((ng i64) (p2 i64)) (wb/rd-u32 s p1 bend)
+               (if (fx< p2 0)
+                 (res/Err (wb/rd-err p2 "local groups" p1))
+                 (match (dec-local-groups s p2 bend ng 0 nil)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok lpr)
+                    (match (dec-insns s (cdr lpr) bend 0 nil)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok ins)
+                       (dec-codes-loop s bend end (fx- n 1)
+                                       (cons (make-decfunc (car lpr) ins sz) acc))))))))))))))
+
+  ;; Decode Data section (11): only active memory-0 segments with `i32.const offset; end`.
+  (def- dec-data-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmData) str)
+    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 4096)
+      (if (fx< p1 0) (res/Err (wb/rd-err p1 "data count" p)) (dec-datas-loop s p1 end n nil))))
+
+  ;; Read `n` active memory-0 data segments.
+  (def- dec-datas-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmData)))
+      -> (res/Result (list we/WasmData) str)
+    (if (fx<= n 0)
+      (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Data section"))
+      (bind ((fl i64) (p1 i64)) (wb/rd-u32 s p end)
+        (cond
+          ((fx< p1 0) (res/Err (wb/rd-err p1 "data flag" p)))
+          ((not (fx= fl 0)) (res/Err (cat "wasm_dec: non-active or non-mem0 data segment flag " (str fl))))
+          ((or (fx>= p1 end) (not (fx= (byte s p1) 65))) (res/Err "wasm_dec: data offset must start with i32.const"))
+          (t
+           (bind ((off-u i64) (p2 i64)) (wb/rd-s32 s (fx+ p1 1) end)
+             (cond
+               ((fx< p2 0) (res/Err (wb/rd-err p2 "data offset" p1)))
+               ((or (fx>= p2 end) (not (fx= (byte s p2) 11))) (res/Err "wasm_dec: data offset must end with 0x0B"))
+               (t
+                (bind ((blen i64) (p3 i64)) (wb/rd-u32 s (fx+ p2 1) end)
+                  (cond
+                    ((fx< p3 0) (res/Err (wb/rd-err p3 "data bytes len" p2)))
+                    ((fx> blen (fx- end p3)) (res/Err "wasm_dec: data segment exceeds section bounds"))
+                    (t (dec-datas-loop s (fx+ p3 blen) end (fx- n 1)
+                                       (cons (we/make-wasmdata off-u (sub s p3 (fx+ p3 blen))) acc)))))))))))))
+
+  ;; Walk top-level WebAssembly sections enforcing canonical ordering and uniqueness.
+  (def- dec-sections ((s str) (p i64) (end i64) (last-rank i64)
+                      (ts (list we/WasmType)) (ft (list i64)) (ms (list DecMem))
+                      (es (list we/WasmExport)) (fs (list DecFunc)) (ds (list we/WasmData))
+                      (forb (list i64))) -> (res/Result DecMod str)
+    (if (fx= p end)
+      (res/Ok (make-decmod ts ft ms es fs ds (reverse forb)))
+      (let ((sid (byte s p)))
+        (bind ((slen i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
+          (cond
+            ((fx< p1 0) (res/Err (wb/rd-err p1 "section len" p)))
+            ((fx> slen (fx- end p1)) (res/Err "wasm_dec: section exceeds module length"))
+            (t
+             (let ((send (fx+ p1 slen))
+                   (rk (wb/sec-rank sid nil)))
+               (cond
+                 ((fx< rk 0) (res/Err (cat "wasm_dec: unknown section id " (str sid))))
+                 ((and (not (fx= sid 0)) (fx<= rk last-rank))
+                  (res/Err (cat "wasm_dec: out-of-order or duplicate section id " (str sid))))
+                 ((fx= sid 1)
+                  (match (dec-type-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk v ft ms es fs ds forb))))
+                 ((fx= sid 3)
+                  (match (dec-func-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk ts v ms es fs ds forb))))
+                 ((fx= sid 5)
+                  (match (dec-mem-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk ts ft v es fs ds forb))))
+                 ((fx= sid 7)
+                  (match (dec-export-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk ts ft ms v fs ds forb))))
+                 ((fx= sid 10)
+                  (match (dec-code-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk ts ft ms es v ds forb))))
+                 ((fx= sid 11)
+                  (match (dec-data-sec s p1 send)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok v) (dec-sections s send end rk ts ft ms es fs v forb))))
+                 (t
+                  (let ((nrk (if (fx= sid 0) last-rank rk)))
+                    (dec-sections s send end nrk ts ft ms es fs ds (cons sid forb))))))))))))
+
+  ;; Decode raw WebAssembly binary `bytes` into `DecMod`, failing closed on any structural error.
+  (def decode-module ((bytes str)) -> (res/Result DecMod str)
+    (let ((n (len bytes)))
+      (cond
+        ((fx< n 8) (res/Err "wasm_dec: module shorter than 8-byte header"))
+        ((not (and (fx= (byte bytes 0) 0) (fx= (byte bytes 1) 97) (fx= (byte bytes 2) 115) (fx= (byte bytes 3) 109)
+                   (fx= (byte bytes 4) 1) (fx= (byte bytes 5) 0) (fx= (byte bytes 6) 0) (fx= (byte bytes 7) 0)))
+         (res/Err "wasm_dec: invalid WebAssembly magic or version header"))
+        (t (dec-sections bytes 8 n 0 nil nil nil nil nil nil nil))))))

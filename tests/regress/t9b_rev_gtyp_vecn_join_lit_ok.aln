@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review M3: joining (vec i64 4) with an unindexed vector literal keeps the length index instead
+;; of falsely rejecting the function, and the kept index stays inferred (runtime guards unchanged).
+(def ok ((c bool) (v (vec i64 4))) -> (vec i64 4) (let ((x (if c v (vec 1 2 3 4)))) x))
+
+(def main () -> i64 (vec-ref (ok t (vec 9 8 7 6)) 0))

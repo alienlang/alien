@@ -1,0 +1,112 @@
+;;; Regression oracles for the numerical conditioning boundaries of the vibration suite.
+(import result :as r)
+(import vib_modal :as v)
+(import vib_frf :as f)
+(import vib_rotor :as o)
+
+;; Packs exact row-major fixtures and angular-speed grids.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Requires exactly one positive pole near each independent analytical frequency.
+(def- pole-count ((p f64-vec) (w f64) (i i64) (hits i64)) -> i64
+  (if (fx>= i (len p)) hits
+    (let* ((re (f64-vec-ref p i)) (im (f64-vec-ref p (fx+ i 1))) (tol (f64* w 5.0e-13))
+           (near (and (f64< (f64* re re) (f64* tol tol)) (f64< (f64- w tol) im) (f64< im (f64+ w tol)))))
+      (pole-count p w (fx+ i 2) (if near (fx+ hits 1) hits)))))
+
+;; Uses the two eigenvalues of the mass-whitened matrix [3,1;1,4] times a known scalar.
+(def- scaled-case? ((m f64-vec) (k f64-vec) (scale f64) (l v/VibLimits)) -> bool
+  (match (v/vib-state-modes m (fv 0.0 0.0 0.0 0.0) k 2 l)
+    ((r/Err _) nil)
+    ((r/Ok q)
+     (let* ((p (v/vibmodes-poles q)) (g (f64sqrt 5.0))
+            (lo (f64sqrt (f64* (f64* 0.5 scale) (f64- 7.0 g))))
+            (hi (f64sqrt (f64* (f64* 0.5 scale) (f64+ 7.0 g)))))
+       (and (fx= (len p) 8) (fx= (pole-count p lo 0 0) 1) (fx= (pole-count p hi 0 0) 1))))))
+
+;; Stresses both vastly scaled stiffness and an inertia ratio of a trillion without changing the spectrum ratios.
+(def- modal-scales? ((l v/VibLimits)) -> bool
+  (let ((m (fv 1.0 0.0 0.0 1.0)))
+    (and (scaled-case? m (fv 3.0e12 1.0e12 1.0e12 4.0e12) 1.0e12 l)
+         (scaled-case? m (fv 3.0e15 1.0e15 1.0e15 4.0e15) 1.0e15 l)
+         (scaled-case? m (fv 3.0e-15 1.0e-15 1.0e-15 4.0e-15) 1.0e-15 l)
+         (scaled-case? (fv 1.0 0.0 0.0 1.0e-12) (fv 3.0 1.0e-6 1.0e-6 4.0e-12) 1.0 l))))
+
+;; Builds four steel Timoshenko elements without bearing constraints or grounding springs.
+(def- steel ((i i64) (xs (list o/VibShaft))) -> (r/Result (list o/VibShaft) str)
+  (if (fx= i 4) (r/Ok xs)
+    (match (o/vib-shaft i (fx+ i 1) 0.25 0.04 2.1e11 8.1e10 7850.0 0.85)
+      ((r/Err e) (r/Err e))
+      ((r/Ok s) (steel (fx+ i 1) (cons s xs))))))
+
+;; Checks that only genuine oscillatory branches survive and remain trackable over each grid.
+(def- branches? ((s o/VibRotor) (w f64-vec) (n int) (l v/VibLimits)) -> bool
+  (match (o/vib-campbell s w l)
+    ((r/Err _) nil)
+    ((r/Ok q) (and (= (o/vibcampbell-branches q) n) (r/ok-p (o/vib-critical-speeds s w l))))))
+
+;; Resolves 16 elastic branches near rest and preserves a genuine gyroscopic precession branch at speed.
+(def- free-free? ((l v/VibLimits)) -> bool
+  (match (steel 0 nil)
+    ((r/Err _) nil)
+    ((r/Ok es)
+     (match (o/vib-rotor-assemble 5 es nil nil l)
+       ((r/Err _) nil)
+       ((r/Ok s)
+        (and (branches? s (fv 0.0 0.00001 0.00002 0.0001) 16 l)
+             (branches? s (fv 10.0 90.0 300.0) 17 l)))))))
+
+;; Rejects a numerically singular complex solve and two undamped resonances rounded off the exact root.
+(def- singular? ((l v/VibLimits)) -> bool
+  (let* ((a (fv 0.1 0.0 0.3 0.0 0.3 0.0 0.9 0.0)) (b (fv 1.0 0.0 0.0 0.0))
+         (lu (r/err-p (v/vib-complex-solve a b 2 1 l)))
+         (h (r/err-p (f/vib-frf-sweep (fv 1.0) (fv 0.0) (fv 3.0) 1 (fv (f64sqrt 3.0)) 'receptance l)))
+         (z (fv 0.0 0.0 0.0 0.0)))
+    (match (o/vib-rotor-system (fv 1.0 0.0 0.0 1.0) z (fv 7.0 0.0 0.0 7.0) z 2 l)
+      ((r/Err _) nil)
+      ((r/Ok s)
+       (and lu h (r/err-p (o/vib-unbalance-orbit s (f64sqrt 7.0) 0 1 0 1 0.01 0.0 l))
+            (r/ok-p (o/vib-unbalance-orbit s (f64* 1.000001 (f64sqrt 7.0)) 0 1 0 1 0.01 0.0 l)))))))
+
+;; Writes x on the diagonal of an n x n zero matrix.
+(def- diag ((n i64) (x f64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i n) out (diag n x (f64-vec-set out (fx+ (fx* i n) i) x) (fx+ i 1))))
+
+;; Requires every pole to sit on the exact conjugate pair re +/- i wd.
+(def- on-pair? ((p f64-vec) (re f64) (wd f64) (i i64)) -> bool
+  (or (fx>= i (len p))
+      (and (f64< (f64* (f64- (f64-vec-ref p i) re) (f64- (f64-vec-ref p i) re)) 1.0e-26)
+           (f64< (f64* (f64- (f64* (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ i 1))) (f64* wd wd))
+                       (f64- (f64* (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ i 1))) (f64* wd wd))) 1.0e-26)
+           (on-pair? p re wd (fx+ i 2)))))
+
+;; n decoupled identical copies of m s^2 + d s + k give one semisimple conjugate pair of multiplicity n.
+(def- iso-case? ((n i64) (m f64) (d f64) (k f64) (l v/VibLimits)) -> bool
+  (let ((nn (fx* n n)))
+    (match (v/vib-state-modes (diag n m (f64-vec-make nn 0.0) 0) (diag n d (f64-vec-make nn 0.0) 0)
+             (diag n k (f64-vec-make nn 0.0) 0) n l)
+      ((r/Err _) nil)
+      ((r/Ok q) (on-pair? (v/vibmodes-poles q) (f64/ (f64- 0.0 d) (f64* 2.0 m))
+                  (f64/ (f64sqrt (f64- (f64* 4.0 (f64* m k)) (f64* d d))) (f64* 2.0 m)) 0)))))
+
+;; R104: repeated semisimple roots certify instead of failing as split Francis QR poles.
+(def- isotropic? ((l v/VibLimits)) -> bool
+  (and (iso-case? 4 3.0 0.1 4.0 l) (iso-case? 6 1.0 0.5 1.0 l) (iso-case? 7 1.0 0.5 1.0 l)))
+
+;; Rejects intermediate NaN cancellation during single- and multi-RHS complex elimination (base returns wrong x3 = 1+0i).
+(def- nan-pivot? ((l v/VibLimits)) -> bool
+  (let ((a (fv 1.5e308 0.0 0.0 0.0 1.5e308 1.5e308 0.0 0.0
+               0.0 0.0 1.5e308 0.0 1.4e308 1.4e308 0.0 0.0
+               0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
+               1.4e308 1.4e308 -1.4e308 -1.4e308 0.0 0.0 1.4e308 0.0))
+        (b1 (fv 0.0 0.0 0.0 0.0 1.0 0.0 1.4e308 0.0))
+        (b2 (fv 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 1.0 0.0 1.4e308 0.0 1.4e308 0.0)))
+    (and (r/err-p (v/vib-complex-solve a b1 4 1 l))
+         (r/err-p (v/vib-complex-solve a b2 4 2 l)))))
+
+;; Reports all six independent outcomes even when running on the pre-fix implementation.
+(def main () -> str
+  (let* ((l (v/vib-default-limits)) (m (modal-scales? l)) (c (free-free? l)) (u (singular? l))
+         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)) (np (nan-pivot? l)))
+    (cat "VIB_REVIEW modal=" (str m) " free-free=" (str c) " singular=" (str u) " bandwidth=" (str b)
+      " isotropic=" (str iso) " nan-pivot=" (str np) (if (and m c u b iso np) " ALL_TESTS_PASSED" " REGRESSION"))))

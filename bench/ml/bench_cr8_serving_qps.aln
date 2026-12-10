@@ -1,0 +1,216 @@
+#!/usr/bin/env alien-run
+;;; Closed-loop in-process serving A/B. Run on a reserved GPU with CUDA_VISIBLE_DEVICES
+;;; set by the operator and ALIEN_ML_RT pointing to a freshly built daemon.
+;;; Optional --waves N (default 500). Fixed B measures one request with B rows;
+;;; concurrent c measures c persistent client actors, each submitting one row per wave.
+;;; Both engines share one model and daemon and alternate call by call (fixed B) or wave by
+;;; wave (concurrent), so clock ramps, heap growth and GPU state affect both modes equally.
+;;; This measures Alien I/O and batching, not HTTP or a comparison to another framework.
+
+(import ml.ckpt :as ck)
+(import ml.recsys_serve :as rs)
+(import ml.pt_import :as pt)
+(import ml.runtime :as rt)
+(import ml.serve_gpu :as sg)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as sx)
+
+;; Keep all graph buckets identical across A and B, using a tensor-core-sized candidate matrix.
+(def- write-fixture! ((dir str)) -> (pair str str) (!fs !try)
+  (let* ((w (sh/path-join dir "weights.safetensors")) (m (sh/path-join dir "manifest.json"))
+         (ts (map "dense.retrieve.w" (ten/tensor-full (list 4096 32) 'f32 0.125)
+                  "dense.rerank.w" (ten/tensor-full (list 32 32) 'f32 0.03125)
+                  "dense.rerank.b" (ten/tensor-full (list 32) 'f32 0.5)))
+         (raw (value (ck/safetensors-encode ts (map)))))
+    (write-file w raw)
+    (write-file m (json/encode (map "arch" "ESR_2STAGE" "version" 1 "config"
+                                  (map "num_dense_features" 32 "num_candidates" 4096 "top_k" 32))))
+    (cons w m)))
+
+;; Keep warmup, validation and transport failures out of measured samples.
+(def- value ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+;; Construct fixed-size inputs before timing. Every row's expected scalar logit is exactly 4.5.
+(def- repeat-value ((n i64) (v any) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (repeat-value (fx- n 1) v (cons v acc))))
+
+;; Construct a request with a fixed row count for the isolated bucket sweep.
+(def- request ((rows i64)) -> rs/PredictRequest
+  (rs/make-predictrequest (repeat-value rows (rs/make-predictitem (repeat-value 32 1.0 nil) nil) nil) ""))
+
+;; One timed synchronous call; returns (engine' . ns).
+(def- call! ((io (? pt/ServeBulk)) (eng sg/GpuEngine) (qs (list any))) -> (pair sg/GpuEngine i64) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (r
+           (value
+             (if-some (b io)
+               (pt/serve-gpu-predict-batch! b eng qs)
+               (sg/serve-gpu-predict-batch! eng qs))))
+         (dt (fx- (sys-time-ns) t0)))
+    (if (eq (car (car r)) 'non-finite) (error "non-finite fixed prediction") (cons (nth 1 r) dt))))
+
+;; Alternate legacy and resident calls of the same request, threading both donated output handles.
+(def- fixed! ((io pt/ServeBulk) (el sg/GpuEngine) (er sg/GpuEngine) (qs (list any)) (n i64) (sl (list i64)) (sr (list i64)))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx= n 0)
+    (list el er sl sr)
+    (let* ((a (call! nil el qs)) (b (call! io er qs)))
+      (fixed! io (car a) (car b) qs (fx- n 1) (cons (cdr a) sl) (cons (cdr b) sr)))))
+
+;; Clients do not share the runtime ring. Each waits for its own result before accepting another wave.
+(def- client ((owner pid) (req rs/PredictRequest)) -> bool (!io !actors)
+  (recv-match
+    ((list 'wave seq)
+     (let ((t0 (sys-time-ns)))
+       (send owner (list 'request (self) seq t0 req))
+       (recv-match
+         ((list 'result s ys) :when (fx= seq s)
+          (send owner (list 'sample seq (fx- (sys-time-ns) t0) (equal ys (list 4.5))))))
+       (client owner req)))
+    ((list 'stop) t)))
+
+;; Launch only once per measurement so actor creation is not charged to inference.
+(def- spawn-clients ((owner pid) (req rs/PredictRequest) (n i64) (acc (list pid))) -> (list pid) (!actors !io)
+  (if (fx<= n 0) acc (spawn-clients owner req (fx- n 1) (cons (spawn (lambda () (client owner req)) nil) acc))))
+
+;; Start or finish each client without reordering the server's request queue.
+(def- broadcast ((ps (list pid)) (msg (list any))) -> bool (!io !actors)
+  (if (null ps) t (progn (send (car ps) msg) (broadcast (cdr ps) msg))))
+
+;; Wait for the wave's requests, recording send-side timestamps for client latency.
+(def- arrivals ((seq i64) (n i64) (acc (list any))) -> (list any) (!io !actors)
+  (if (fx= n 0) (reverse acc)
+    (recv-match ((list 'request p s t0 q) :when (fx= seq s) (arrivals seq (fx- n 1) (cons (list p t0 q) acc))))))
+
+;; Feed received requests to the same FIFO prefix policy for both I/O modes.
+(def- queue ((xs (list any))) -> (list (pair i64 any))
+  (if (null xs) nil (cons (cons (fx/ (nth 1 (car xs)) 1000) (nth 2 (car xs))) (queue (cdr xs)))))
+
+;; Return a served prefix to its clients, retaining unserved arrivals for the next batch.
+(def- reply ((seq i64) (xs (list any)) (outs (list any))) -> (list any) (!io !actors)
+  (if (null outs) xs
+    (progn (send (car (car xs)) (list 'result seq (car outs)))
+           (reply seq (cdr xs) (cdr outs)))))
+
+;; Dispatch with a 32-row cap. Waves form a barrier, so max_wait_us=0 flushes the remaining partial prefix.
+(def- dispatch! ((io (? pt/ServeBulk)) (eng sg/GpuEngine) (seq i64) (xs (list any)) (q (list (pair i64 any)))) -> sg/GpuEngine
+  (!io !fs !fs-ro !net !actors !try)
+  (if (null q) eng
+    (let* ((now (fx/ (sys-time-ns) 1000))
+           (r (value (if-some (b io) (pt/serve-gpu-microbatch-step! b eng q 32 0 now)
+                       (sg/serve-gpu-microbatch-step! eng q 32 0 now))))
+           (rest (reply seq xs (nth 2 r))))
+      (dispatch! io (car r) seq rest (nth 1 r)))))
+
+;; Collect one validated end-to-end sample per client.
+(def- samples ((seq i64) (n i64) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (fx= n 0) acc
+    (recv-match
+      ((list 'sample s dt ok) :when (fx= seq s)
+       (if ok (samples seq (fx- n 1) (cons dt acc)) (error "incorrect concurrent prediction"))))))
+
+;; Sustained closed-loop waves include actor handoff, queueing, packing, inference and response delivery.
+;; Waves alternate between the legacy and the resident engine; returns (el er lat-l lat-r ns-l ns-r).
+(def- waves! ((io pt/ServeBulk) (st (list any)) (ps (list pid)) (c i64) (n i64)) -> (list any)
+  (!io !fs !fs-ro !net !actors !try)
+  (if (fx= n 0) st
+    (let* ((res (fx= (fxand n 1) 0)) (t0 (sys-time-ns))
+           (_ (broadcast ps (list 'wave n)))
+           (xs (arrivals n c nil))
+           (e (dispatch! (if res io nil) (if res (nth 1 st) (nth 0 st)) n xs (queue xs)))
+           (lat (samples n c (if res (nth 3 st) (nth 2 st))))
+           (dt (fx- (sys-time-ns) t0)))
+      (waves! io (if res (list (nth 0 st) e (nth 2 st) lat (nth 4 st) (fx+ (nth 5 st) dt))
+                   (list e (nth 1 st) lat (nth 3 st) (fx+ (nth 4 st) dt) (nth 5 st)))
+              ps c (fx- n 1)))))
+
+;; Nearest-rank quantile in microseconds, from already sorted nanosecond samples.
+(def- pct ((v (vec int)) (p i64)) -> f64
+  (f64/ (f64 (at v (fx- (fx/ (fx+ (fx* (len v) p) 99) 100) 1))) 1000.0))
+
+;; Report both request QPS and processed rows/s to disambiguate fixed and coalesced cases.
+(def- report ((mode str) (b i64) (c i64) (dt i64) (xs (list i64))) -> bool !io
+  (let* ((v (apply vec (sx/sort-ints xs))) (qps (f64/ (f64* (f64 (len xs)) 1.0e9) (f64 dt))))
+    (print (json/encode (map "io" mode "B" b "clients" c "samples" (len xs) "qps" qps
+                            "items_per_s" (f64* qps (f64 (if (fx= b 0) 1 b)))
+                            "p50_us" (pct v 50) "p95_us" (pct v 95) "p99_us" (pct v 99))))
+    t))
+
+;; Sum of samples, the closed-loop busy time of one synchronous client.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Measure each fixed bucket, including response materialization, for both modes.
+(def- buckets! ((io pt/ServeBulk) (el sg/GpuEngine) (er sg/GpuEngine) (bs (list i64)) (n i64)) -> (pair sg/GpuEngine sg/GpuEngine)
+  (!io !fs !fs-ro !net !try)
+  (if (null bs) (cons el er)
+    (let* ((b (car bs)) (qs (list (request b))) (w (fixed! io el er qs 20 nil nil))
+           (r (fixed! io (nth 0 w) (nth 1 w) qs n nil nil)))
+      (report "legacy" b 1 (total (nth 2 r) 0) (nth 2 r))
+      (report "resident_bulk" b 1 (total (nth 3 r) 0) (nth 3 r))
+      (buckets! io (nth 0 r) (nth 1 r) (cdr bs) n))))
+
+;; Create persistent clients, run unmeasured waves, then measure and release the actors.
+(def- concurrent! ((io pt/ServeBulk) (el sg/GpuEngine) (er sg/GpuEngine) (cs (list i64)) (n i64)) -> (pair sg/GpuEngine sg/GpuEngine)
+  (!io !fs !fs-ro !net !actors !try)
+  (if (null cs)
+    (cons el er)
+    (let* ((c (car cs))
+           (ps (spawn-clients (self) (request 1) c nil))
+           (r (xa-try (lambda ()
+                       (let* ((w (waves! io (list el er nil nil 0 0) ps c 16))
+                              (m (waves! io (list (nth 0 w) (nth 1 w) nil nil 0 0) ps c (fx* 2 n))))
+                         (report "legacy" 0 c (nth 4 m) (nth 2 m))
+                         (report "resident_bulk" 0 c (nth 5 m) (nth 3 m))
+                         m))))
+           (_ (broadcast ps (list 'stop))))
+      (if (eq (at r 0) 'ok) (concurrent! io (nth 0 (at r 1)) (nth 1 (at r 1)) (cdr cs) n) (error (str (at r 1)))))))
+
+;; A/B changes only the request transfer strategy, not the model, bucket sizes or batching policy.
+;; Each mode owns a separately loaded copy of the model, so CUDA Graph and input-binding state never mix.
+(def- measure! ((rt-s rt/RtSession) (s sg/SgSess) (ml sg/GpuModel) (m sg/GpuModel) (n i64)) -> bool (!io !fs !fs-ro !net !actors !try)
+  (let* ((io (value (pt/serve-gpu-bulk-open! rt-s m)))
+         (r (xa-try (lambda ()
+                     (let* ((el (value (sg/sg-warm! (sg/sg-engine-new s ml))))
+                            (er (value (pt/serve-gpu-warm-bulk! io (sg/sg-engine-new s m))))
+                            (f (buckets! io el er (list 1 12 16 32 128 256) n))
+                            (d (concurrent! io (car f) (cdr f) (list 1 4 16 64) n)))
+                       (sg/serve-gpu-close! (car d))
+                       (sg/serve-gpu-close! (cdr d)))))))
+    (pt/serve-gpu-bulk-close! io)
+    (if (eq (at r 0) 'ok) t (error (str (at r 1))))))
+
+;; Bound memory and the measurement length before spawning client actors.
+(def- wave-count ((args (list str))) -> i64
+  (cond
+    ((null args) 500)
+    ((and (equal (car args) "--waves") (cdr args))
+     (let ((n (sx/parse-int-strict (car (cdr args)))))
+       (if (and n (fx>= n 10) (fx<= n 10000)) n (error "--waves must be 10..10000"))))
+    (t (wave-count (cdr args)))))
+
+;; Exit with nonzero status on fallback, failed inference, or daemon shutdown failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((n (wave-count (sys-argv))) (override (sh/getenv-or "ALIEN_ML_RT" ""))
+         (bin (if (and (fx> (len override) 0) (sh/exec-p override)) (sh/realpath-existing override)
+                (error "set ALIEN_ML_RT to a freshly built executable daemon")))
+         (dir (sh/mktemp-dir "cr8-serving-bench")) (launch (sg/sg-write-launcher! dir bin (list "ALIEN_ML_ALLOW_MOCK=0")))
+         (start (rt/rt-start launch "cuda")))
+    (if (eq (car start) 'err) (progn (sh/rm-rf dir) (error (str (cdr start))))
+      (let* ((r (cdr start))
+             (test (xa-try (lambda ()
+                             (if (not (equal (rt/rtsession-backend r) "cuda")) (error "CUDA required") nil)
+                             (let* ((s (pt/serve-gpu-session r)) (p (write-fixture! dir))
+                                    (ml (value (pt/serve-gpu-load-checkpoint! s (car p) (cdr p) (sg/serve-gpu-buckets) 4)))
+                                    (m (value (pt/serve-gpu-load-checkpoint! s (car p) (cdr p) (sg/serve-gpu-buckets) 4))))
+                               (measure! r s ml m n)
+                               (sg/sg-unload! s ml)
+                               (sg/sg-unload! s m)))))
+             (stop (rt/rt-stop r)))
+        (sh/rm-rf dir)
+        (if (eq (at test 0) 'ok)
+          (if (equal (value stop) 0) 0 (error "daemon shutdown failed"))
+          (error (str (at test 1))))))))

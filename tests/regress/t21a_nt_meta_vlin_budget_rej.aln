@@ -1,0 +1,55 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar A x Pillar C: the base type of an imported `__xa_newtype_meta` goes through the Pillar C length
+;; grammar, so an over-budget compound length is rejected by `xa-xao-iface-with`, `xa-xao-iface-with-xme` and
+;; `xa-compile-xao-air-x64`, while an in-budget one is accepted.
+
+;; Runs a command, returning combined stdout + stderr.
+(def- tn-run ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv ""))) (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- tn-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates a private 0700 directory.
+(def- tn-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Interface items of one marked producer publishing newtype `big` over `(vec i64 <len>)`.
+(def- tn-items ((len-src str)) -> str
+  (cat "((xif-unit 0 t)\n (xif-meta (__xa_xif_feat \"t21\"))\n (xif-meta (__xa_newtype_meta \"big\" 0 () (vec i64 "
+    (cat len-src ") \"val\" nil)))\n")))
+
+;; Invokes phase-2 `entry` on `u.aln` with one interface-items file.
+(def- tn-iface ((dir str) (entry str) (tag str) (items str)) -> str (!fs !exec)
+  (let ((ip (cat dir (cat "/if_" (cat tag ".aln")))))
+    (progn (write-file ip items)
+      (tn-run (list "./build/alien-compiler" "--call" entry "--aln-file-arg" (cat dir "/u.aln") "--aln-file-arg" ip "--raw")))))
+
+;; Invokes `xa-compile-xao-air-x64` on `caller.aln` with one `(externs items)` file.
+(def- tn-compile ((dir str) (tag str) (items str)) -> str (!fs !exec)
+  (let ((ep (cat dir (cat "/ext_" (cat tag ".aln")))))
+    (progn (write-file ep (cat "()\n" items))
+      (tn-run (list "./build/alien-compiler" "--call" "xa-compile-xao-air-x64"
+                "--aln-file-arg" (cat dir "/caller.aln") "--arg" "u0" "--aln-file-arg" ep)))))
+
+;; Checks the three compiler entry points on the over-budget and in-budget base types.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21a_nt_vlin_" (str (sys-time-ns))))
+         (_md (tn-mkpriv dir))
+         (_wu (write-file (cat dir "/u.aln") "(def use-big ((b Big)) -> i64 (vec-len (big-val b)))\n"))
+         (_wc (write-file (cat dir "/caller.aln") "(def main () -> i64 (vec-len (big-val (make-big (vec 1 2 3 4 5)))))\n"))
+         (bad (tn-items "(* 1048576 (* 2 3))"))
+         (good (tn-items "(+ 2 3)"))
+         (want "exceeds the length budget")
+         (r (list (tn-iface dir "xa-xao-iface-with" "w_bad" bad)
+                  (tn-iface dir "xa-xao-iface-with-xme" "x_bad" bad)
+                  (tn-compile dir "c_bad" bad)
+                  (tn-iface dir "xa-xao-iface-with" "w_ok" good)
+                  (tn-iface dir "xa-xao-iface-with-xme" "x_ok" good)
+                  (tn-compile dir "c_ok" good)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (list (tn-has (nth 0 r) want) (tn-has (nth 1 r) want) (tn-has (nth 2 r) want)
+          (and (tn-has (nth 3 r) "XIF1\n") (not (tn-has (nth 3 r) want)))
+          (and (tn-has (nth 4 r) "XIF1\n") (not (tn-has (nth 4 r) want)))
+          (and (tn-has (nth 5 r) "XAO1 u0") (not (tn-has (nth 5 r) want))))))

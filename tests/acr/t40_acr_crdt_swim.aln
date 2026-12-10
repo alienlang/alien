@@ -1,0 +1,1047 @@
+;;; tests/acr/t40_acr_crdt_swim.aln -- Pure CRDT Property Tests + Live 5-Node ACR SWIM Cluster
+;;; Exercises:
+;;;   1. Randomized algebraic join-semilattice property tests (commutativity, associativity,
+;;;      idempotence, out-of-order & duplicate merge convergence, wire round-trip) for all 5 CRDTs:
+;;;      GCounter, PNCounter, LWWRegister, ORSet (add-wins), and MVRegister.
+;;;   2. Live 5-node ACR SWIM cluster: join, concurrent CRDT mutations across all 5 nodes,
+;;;      anti-entropy gossip convergence to identical state, false-suspicion incarnation refutation,
+;;;      abrupt node crash detection (ALIVE -> SUSPECT -> DEAD), and clean shutdown.
+
+(import acr_crdt :as crdt)
+(import acr_swim :as swim)
+
+;; ---------------------------------------------------------------------------
+;; 1. Test Assertion & Deterministic PRNG Helpers
+;; ---------------------------------------------------------------------------
+
+;; Abort with label unless ok is true.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t40_acr_crdt_swim FAIL: " label))))
+
+;; Advance a 31-bit deterministic LCG state.
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Pick a replica name from the 5-replica pool by index.
+(def- replica-name ((idx i64)) -> str
+  (let ((k (fxmod idx 5)))
+    (cond
+      ((fx= k 0) "r0")
+      ((fx= k 1) "r1")
+      ((fx= k 2) "r2")
+      ((fx= k 3) "r3")
+      (t "r4"))))
+
+;; Pick an element name from a 6-element pool by index.
+(def- elem-name ((idx i64)) -> str
+  (let ((k (fxmod idx 6)))
+    (cond
+      ((fx= k 0) "apple")
+      ((fx= k 1) "banana")
+      ((fx= k 2) "cherry:1;2")
+      ((fx= k 3) "date=4")
+      ((fx= k 4) "elder berry")
+      (t "fig"))))
+
+;; Sleep for ms milliseconds using recv-match :after.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ((:after ms) t)))
+
+;; Return t iff string target occurs in list xs.
+(def- str-in-list ((target str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal target (car xs)) t)
+    (t (str-in-list target (cdr xs)))))
+
+;; Find a SwimMember by id in a member list, or nil if absent.
+(def- find-member ((id str) (ms (list swim/SwimMember))) -> (? swim/SwimMember)
+  (cond
+    ((null ms) nil)
+    ((equal id (swim/swimmember-id (car ms))) (car ms))
+    (t (find-member id (cdr ms)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Randomized Algebraic Property Tests for All 5 CRDTs
+;; ---------------------------------------------------------------------------
+
+;; Build a pseudo-random GCounter by applying steps increments.
+(def- gen-gcounter ((steps i64) (rng i64) (acc crdt/GCounter)) -> (pair crdt/GCounter i64)
+  (if (fx<= steps 0)
+    (cons acc rng)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (rep (replica-name r1))
+           (delta (fx+ 1 (fxmod r2 20))))
+      (gen-gcounter (fx- steps 1) r2 (crdt/gcounter-inc acc rep delta)))))
+
+;; Verify comm, assoc, idem, monotonicity, and wire round-trip for n random GCounter triples.
+(def- prop-gcounter ((n i64) (rng i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((ga (gen-gcounter 6 rng (crdt/gcounter-new)))
+           (gb (gen-gcounter 6 (cdr ga) (crdt/gcounter-new)))
+           (gc (gen-gcounter 6 (cdr gb) (crdt/gcounter-new)))
+           (a (car ga))
+           (b (car gb))
+           (c (car gc))
+           (ab (crdt/gcounter-merge a b))
+           (ba (crdt/gcounter-merge b a))
+           (abc1 (crdt/gcounter-merge ab c))
+           (abc2 (crdt/gcounter-merge a (crdt/gcounter-merge b c)))
+           (aa (crdt/gcounter-merge a a))
+           (dup (crdt/gcounter-merge (crdt/gcounter-merge abc1 b) a))
+           (enc (crdt/gcounter-encode abc1))
+           (dec (crdt/gcounter-decode enc)))
+      (assert-ok "gcounter comm" (equal ab ba))
+      (assert-ok "gcounter assoc" (equal abc1 abc2))
+      (assert-ok "gcounter idem" (equal aa a))
+      (assert-ok "gcounter dup" (equal dup abc1))
+      (assert-ok "gcounter mono-l" (fx<= (crdt/gcounter-value a) (crdt/gcounter-value ab)))
+      (assert-ok "gcounter mono-r" (fx<= (crdt/gcounter-value b) (crdt/gcounter-value ab)))
+      (assert-ok "gcounter wire" (and (not (null dec)) (equal dec abc1)))
+      (prop-gcounter (fx- n 1) (cdr gc)))))
+
+;; Build a pseudo-random PNCounter by applying steps inc/dec operations.
+(def- gen-pncounter ((steps i64) (rng i64) (acc crdt/PNCounter)) -> (pair crdt/PNCounter i64)
+  (if (fx<= steps 0)
+    (cons acc rng)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (r3 (rng-next r2))
+           (rep (replica-name r1))
+           (delta (fx+ 1 (fxmod r2 15)))
+           (next (if (fx= (fxmod r3 2) 0)
+                   (crdt/pncounter-inc acc rep delta)
+                   (crdt/pncounter-dec acc rep delta))))
+      (gen-pncounter (fx- steps 1) r3 next))))
+
+;; Verify comm, assoc, idem, duplicate merge, and wire round-trip for n random PNCounter triples.
+(def- prop-pncounter ((n i64) (rng i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((pa (gen-pncounter 6 rng (crdt/pncounter-new)))
+           (pb (gen-pncounter 6 (cdr pa) (crdt/pncounter-new)))
+           (pc (gen-pncounter 6 (cdr pb) (crdt/pncounter-new)))
+           (a (car pa))
+           (b (car pb))
+           (c (car pc))
+           (ab (crdt/pncounter-merge a b))
+           (ba (crdt/pncounter-merge b a))
+           (abc1 (crdt/pncounter-merge ab c))
+           (abc2 (crdt/pncounter-merge a (crdt/pncounter-merge b c)))
+           (aa (crdt/pncounter-merge a a))
+           (dup (crdt/pncounter-merge (crdt/pncounter-merge abc1 c) a))
+           (dec (crdt/pncounter-decode (crdt/pncounter-encode abc1))))
+      (assert-ok "pncounter comm" (equal ab ba))
+      (assert-ok "pncounter assoc" (equal abc1 abc2))
+      (assert-ok "pncounter idem" (equal aa a))
+      (assert-ok "pncounter dup" (equal dup abc1))
+      (assert-ok "pncounter wire" (and (not (null dec)) (equal dec abc1)))
+      (prop-pncounter (fx- n 1) (cdr pc)))))
+
+;; Build a pseudo-random LWWRegister with timestamps in [-5, 5] to exercise tie-breakers.
+(def- gen-lww ((rng i64)) -> (pair crdt/LWWRegister i64)
+  (let* ((r1 (rng-next rng))
+         (r2 (rng-next r1))
+         (r3 (rng-next r2))
+         (ts (fx- (fxmod r1 11) 5))
+         (rep (replica-name r2))
+         (val (elem-name r3)))
+    (cons (crdt/lww-new val ts rep) r3)))
+
+;; Verify comm, assoc, idem, tie-breaker, and wire round-trip for n random LWWRegister triples.
+(def- prop-lww ((n i64) (rng i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((la (gen-lww rng))
+           (lb (gen-lww (cdr la)))
+           (lc (gen-lww (cdr lb)))
+           (a (car la))
+           (b (car lb))
+           (c (car lc))
+           (ab (crdt/lww-merge a b))
+           (ba (crdt/lww-merge b a))
+           (abc1 (crdt/lww-merge ab c))
+           (abc2 (crdt/lww-merge a (crdt/lww-merge b c)))
+           (aa (crdt/lww-merge a a))
+           (dec (crdt/lww-decode (crdt/lww-encode abc1))))
+      (assert-ok "lww comm" (equal ab ba))
+      (assert-ok "lww assoc" (equal abc1 abc2))
+      (assert-ok "lww idem" (equal aa a))
+      (assert-ok "lww wire" (and (not (null dec)) (equal dec abc1)))
+      (prop-lww (fx- n 1) (cdr lc)))))
+
+;; Build a pseudo-random ORSet by applying steps add/remove operations from replicas named pfx + rN.
+;; Each generated state owns a disjoint replica namespace, since a real replica's history is linear.
+(def- gen-orset ((steps i64) (rng i64) (pfx str) (acc crdt/ORSet)) -> (pair crdt/ORSet i64)
+  (if (fx<= steps 0)
+    (cons acc rng)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (r3 (rng-next r2))
+           (rep (cat pfx (replica-name r1)))
+           (el (elem-name r2))
+           (next (if (fx< (fxmod r3 3) 2)
+                   (crdt/orset-add acc rep el)
+                   (crdt/orset-remove acc el))))
+      (gen-orset (fx- steps 1) r3 pfx next))))
+
+;; Verify comm, assoc, idem, add-wins, and wire round-trip for n random ORSet triples.
+(def- prop-orset ((n i64) (rng i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((oa (gen-orset 6 rng "a" (crdt/orset-new)))
+           (ob (gen-orset 6 (cdr oa) "b" (crdt/orset-new)))
+           (oc (gen-orset 6 (cdr ob) "c" (crdt/orset-new)))
+           (a (car oa))
+           (b (car ob))
+           (c (car oc))
+           (ab (crdt/orset-merge a b))
+           (ba (crdt/orset-merge b a))
+           (abc1 (crdt/orset-merge ab c))
+           (abc2 (crdt/orset-merge a (crdt/orset-merge b c)))
+           (aa (crdt/orset-merge a a))
+           (dup (crdt/orset-merge (crdt/orset-merge abc1 b) c))
+           (dec (crdt/orset-decode (crdt/orset-encode abc1))))
+      (assert-ok "orset comm" (equal ab ba))
+      (assert-ok "orset assoc" (equal abc1 abc2))
+      (assert-ok "orset idem" (equal aa a))
+      (assert-ok "orset dup" (equal dup abc1))
+      (assert-ok "orset wire" (and (not (null dec)) (equal dec abc1)))
+      (prop-orset (fx- n 1) (cdr oc)))))
+
+;; Build a pseudo-random MVRegister with genuinely concurrent siblings: each write branches from a
+;; stale snapshot old (dominating nothing newer) and is merged into acc; old sometimes catches up.
+(def- gen-mvreg ((steps i64) (rng i64) (old crdt/MVRegister) (acc crdt/MVRegister)) -> (pair crdt/MVRegister i64)
+  (if (fx<= steps 0)
+    (cons acc rng)
+    (let* ((r1 (rng-next rng))
+           (r2 (rng-next r1))
+           (r3 (rng-next r2))
+           (rep (replica-name r1))
+           (val (elem-name r2))
+           (branch (crdt/mvreg-set old rep val))
+           (next (crdt/mvreg-merge acc branch))
+           (old2 (if (fx= (fxmod r3 3) 0) next old)))
+      (gen-mvreg (fx- steps 1) r3 old2 next))))
+
+;; Verify comm, assoc, idem, duplicate merge, and wire round-trip for n random MVRegister triples.
+(def- prop-mvreg ((n i64) (rng i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((ma (gen-mvreg 5 rng (crdt/mvreg-new) (crdt/mvreg-new)))
+           (mb (gen-mvreg 5 (cdr ma) (crdt/mvreg-new) (crdt/mvreg-new)))
+           (mc (gen-mvreg 5 (cdr mb) (crdt/mvreg-new) (crdt/mvreg-new)))
+           (a (car ma))
+           (b (car mb))
+           (c (car mc))
+           (ab (crdt/mvreg-merge a b))
+           (ba (crdt/mvreg-merge b a))
+           (abc1 (crdt/mvreg-merge ab c))
+           (abc2 (crdt/mvreg-merge a (crdt/mvreg-merge b c)))
+           (aa (crdt/mvreg-merge a a))
+           (dup (crdt/mvreg-merge (crdt/mvreg-merge abc1 a) b))
+           (dec (crdt/mvreg-decode (crdt/mvreg-encode abc1))))
+      (assert-ok "mvreg comm" (equal ab ba))
+      (assert-ok "mvreg assoc" (equal abc1 abc2))
+      (assert-ok "mvreg idem" (equal aa a))
+      (assert-ok "mvreg dup" (equal dup abc1))
+      (assert-ok "mvreg wire" (and (not (null dec)) (equal dec abc1)))
+      (prop-mvreg (fx- n 1) (cdr mc)))))
+
+;; Count how many of n generated MV states hold at least two concurrent siblings.
+(def- count-concurrent-mv ((n i64) (rng i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((g (gen-mvreg 5 rng (crdt/mvreg-new) (crdt/mvreg-new))))
+      (count-concurrent-mv (fx- n 1) (cdr g)
+        (if (fx>= (len (crdt/mvreg-get (car g))) 2) (fx+ acc 1) acc)))))
+
+;; Run deterministic semantic unit checks for LWW tie-breaker, ORSet add-wins, and MVReg siblings.
+(def- run-crdt-semantics () -> bool
+  ;; LWW deterministic (ts, replica) tie-breaker
+  (let* ((r1 (crdt/lww-new "from-a" 42 "node-a"))
+         (r2 (crdt/lww-new "from-b" 42 "node-b"))
+         (m1 (crdt/lww-merge r1 r2))
+         (m2 (crdt/lww-merge r2 r1)))
+    (assert-ok "lww tie-break val" (equal (crdt/lww-get m1) "from-b"))
+    (assert-ok "lww tie-break comm" (equal m1 m2)))
+  ;; ORSet add-wins over concurrent remove
+  (let* ((base (crdt/orset-add (crdt/orset-new) "r1" "item"))
+         (rem-branch (crdt/orset-remove base "item"))
+         (add-branch (crdt/orset-add base "r2" "item"))
+         (m1 (crdt/orset-merge add-branch rem-branch))
+         (m2 (crdt/orset-merge rem-branch add-branch)))
+    (assert-ok "orset remove works locally" (not (crdt/orset-contains rem-branch "item")))
+    (assert-ok "orset add-wins 1" (crdt/orset-contains m1 "item"))
+    (assert-ok "orset add-wins 2" (crdt/orset-contains m2 "item"))
+    (assert-ok "orset add-wins equal" (equal m1 m2)))
+  ;; MVRegister concurrent siblings + causal resolution
+  (let* ((init (crdt/mvreg-set (crdt/mvreg-new) "r1" "v0"))
+         (b1 (crdt/mvreg-set init "r1" "v1"))
+         (b2 (crdt/mvreg-set init "r2" "v2"))
+         (merged (crdt/mvreg-merge b1 b2))
+         (resolved (crdt/mvreg-set merged "r1" "v3")))
+    (assert-ok "mvreg concurrent siblings" (equal (crdt/mvreg-get merged) (list "v1" "v2")))
+    (assert-ok "mvreg causal overwrite" (equal (crdt/mvreg-get resolved) (list "v3"))))
+  ;; The MV property generator really produces concurrent siblings.
+  (assert-ok "mvreg generator concurrency" (fx> (count-concurrent-mv 30 5005 0) 5))
+  ;; Tagged CrdtVal wire round-trip
+  (let* ((cv (crdt/CrdtPNCounter (crdt/pncounter-dec (crdt/pncounter-inc (crdt/pncounter-new) "r1" 7) "r2" 10)))
+         (dec (crdt/crdt-decode (crdt/crdt-encode cv))))
+    (assert-ok "crdt-val wire" (and (not (null dec)) (equal dec cv))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 5. Adversarial-Review Regression Tests (pure CRDT findings #3-#7, #10, #11)
+;; ---------------------------------------------------------------------------
+
+;; Largest non-negative 61-bit fixnum used as the saturation cap.
+(def- fx-cap () -> i64
+  1152921504606846975)
+
+;; Return t iff decoding s as any tagged CrdtVal fails closed with nil.
+(def- rejects ((s str)) -> bool
+  (null (crdt/crdt-decode s)))
+
+;; Decode an MVRegister wire string that the test expects to be valid, failing loudly otherwise.
+(def- must-mv ((s str)) -> crdt/MVRegister
+  (let ((r (crdt/mvreg-decode s)))
+    (if (null r) (error (cat "t40_acr_crdt_swim FAIL: expected valid MV wire " s)) r)))
+
+;; Decode an ORSet wire string that the test expects to be valid, failing loudly otherwise.
+(def- must-os ((s str)) -> crdt/ORSet
+  (let ((r (crdt/orset-decode s)))
+    (if (null r) (error (cat "t40_acr_crdt_swim FAIL: expected valid OR wire " s)) r)))
+
+;; Decode an LWWRegister wire string that the test expects to be valid, failing loudly otherwise.
+(def- must-lw ((s str)) -> crdt/LWWRegister
+  (let ((r (crdt/lww-decode s)))
+    (if (null r) (error (cat "t40_acr_crdt_swim FAIL: expected valid LW wire " s)) r)))
+
+;; Decode a GCounter wire string that the test expects to be valid, failing loudly otherwise.
+(def- must-gc ((s str)) -> crdt/GCounter
+  (let ((r (crdt/gcounter-decode s)))
+    (if (null r) (error (cat "t40_acr_crdt_swim FAIL: expected valid GC wire " s)) r)))
+
+;; Concatenate n copies of chunk onto acc.
+(def- repeat-str ((chunk str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str chunk (fx- n 1) (cat acc chunk))))
+
+;; Build an MV wire body of n concurrent single-replica entries r<i> -> 1 with value v<i>.
+(def- mv-concurrent-body ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((r (cat "r" (str i)))
+           (v (cat "v" (str i))))
+      (mv-concurrent-body (fx+ i 1) n
+        (cons (cat "1;" (str (len r)) ":" r "1;" (str (len v)) ":" v) acc)))))
+
+;; Join a list of strings.
+(def- join-all ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-all (cdr xs) (cat acc (car xs)))))
+
+;; Finding #3: negative vector-clock and counter components are rejected; decoded MV states stay associative.
+(def- reg-negative-components () -> bool
+  (assert-ok "#3 GC negative rejected" (rejects "GC1;1;1:r-1;"))
+  (assert-ok "#3 GC zero rejected" (rejects "GC1;1;1:r0;"))
+  (assert-ok "#3 PN negative rejected" (rejects "PN1;1;1:r-5;0;"))
+  (assert-ok "#3 PN negative neg-side rejected" (rejects "PN1;0;1;1:r-5;"))
+  (assert-ok "#3 MV negative a rejected" (rejects "MV1;1;1;1:r-1;1:a"))
+  (assert-ok "#3 MV negative c rejected" (rejects "MV1;1;2;1:r-2;1:s2;1:c"))
+  (assert-ok "#3 MV empty vc rejected" (rejects "MV1;1;0;1:a"))
+  (assert-ok "#3 OR clock negative rejected" (rejects "OR1;0;0;1;1:r-1;"))
+  (let* ((a (must-mv "MV1;1;1;1:r1;1:a"))
+         (b (must-mv "MV1;1;1;1:s1;1:b"))
+         (c (must-mv "MV1;1;2;1:r2;1:s2;1:c")))
+    (assert-ok "#3 positive MV decodes" (and (not (null a)) (not (null b)) (not (null c))))
+    (let ((l (crdt/mvreg-merge (crdt/mvreg-merge a b) c))
+          (r (crdt/mvreg-merge a (crdt/mvreg-merge b c))))
+      (assert-ok "#3 decoded MV assoc" (equal l r))
+      (assert-ok "#3 decoded MV causal" (equal (crdt/mvreg-get l) (list "c")))))
+  t)
+
+;; Finding #4: ORSet dots must be canonical, positive, disjointly owned, observed, and covered by clocks.
+(def- reg-orset-dots () -> bool
+  (assert-ok "#4 stale clock rejected" (rejects "OR1;1;1:x1;5:1:r:11;5:1:r:10;"))
+  (assert-ok "#4 shared dot rejected" (rejects "OR1;2;1:x1;5:1:r:11:y1;5:1:r:10;1;1:r1;"))
+  (assert-ok "#4 bad dot syntax rejected" (rejects "OR1;1;1:x1;3:abc0;1;1:r1;"))
+  (assert-ok "#4 zero seq rejected" (rejects "OR1;1;1:x1;5:1:r:00;1;1:r1;"))
+  (assert-ok "#4 leading-zero seq rejected" (rejects "OR1;1;1:x1;6:1:r:010;1;1:r1;"))
+  (assert-ok "#4 missing seq rejected" (rejects "OR1;1;1:x1;4:1:r:0;1;1:r1;"))
+  (assert-ok "#4 unobserved tombstone rejected" (rejects "OR1;1;1:x1;5:1:r:11;5:1:r:21;1:r2;"))
+  (assert-ok "#4 empty dot set rejected" (rejects "OR1;1;1:x0;0;0;"))
+  (assert-ok "#4 duplicate element rejected" (rejects "OR1;2;1:x1;5:1:r:11:x1;5:1:r:20;1;1:r2;"))
+  (let ((os (must-os "OR1;1;1:x1;5:1:r:11;5:1:r:11;1:r1;")))
+    (assert-ok "#4 valid tombstoned state decodes" (not (null os)))
+    (assert-ok "#4 decoded x removed" (not (crdt/orset-contains os "x")))
+    (assert-ok "#4 local add after decode is live" (crdt/orset-contains (crdt/orset-add os "r" "x") "x")))
+  t)
+
+;; Every CrdtVal variant sample used for mixed-variant merge laws.
+(def- variant-samples () -> (list crdt/CrdtVal)
+  (list (crdt/CrdtGCounter (crdt/gcounter-inc (crdt/gcounter-new) "a" 3))
+        (crdt/CrdtPNCounter (crdt/pncounter-dec (crdt/pncounter-new) "b" 2))
+        (crdt/CrdtLWW (crdt/lww-new "v" 9 "c"))
+        (crdt/CrdtORSet (crdt/orset-add (crdt/orset-new) "d" "e"))
+        (crdt/CrdtMVReg (crdt/mvreg-set (crdt/mvreg-new) "f" "g"))
+        (crdt/CrdtGCounter (crdt/gcounter-inc (crdt/gcounter-new) "z" 5))))
+
+;; Check comm, assoc and idem of crdt-merge for x against every pair (y, z) drawn from ys.
+(def- mixed-laws-yz ((x crdt/CrdtVal) (ys (list crdt/CrdtVal)) (zs (list crdt/CrdtVal))) -> bool
+  (if (null ys)
+    t
+    (let ((y (car ys)))
+      (assert-ok "#5 mixed comm" (equal (crdt/crdt-merge x y) (crdt/crdt-merge y x)))
+      (assert-ok "#5 mixed idem" (equal (crdt/crdt-merge x x) x))
+      (mixed-laws-z x y zs)
+      (mixed-laws-yz x (cdr ys) zs))))
+
+;; Check associativity of crdt-merge on (x, y, z) for every z in zs.
+(def- mixed-laws-z ((x crdt/CrdtVal) (y crdt/CrdtVal) (zs (list crdt/CrdtVal))) -> bool
+  (if (null zs)
+    t
+    (let ((z (car zs)))
+      (assert-ok "#5 mixed assoc"
+        (equal (crdt/crdt-merge (crdt/crdt-merge x y) z) (crdt/crdt-merge x (crdt/crdt-merge y z))))
+      (mixed-laws-z x y (cdr zs)))))
+
+;; Run mixed-variant merge laws for every x in xs.
+(def- mixed-laws ((xs (list crdt/CrdtVal)) (all (list crdt/CrdtVal))) -> bool
+  (if (null xs)
+    t
+    (progn
+      (mixed-laws-yz (car xs) all all)
+      (mixed-laws (cdr xs) all))))
+
+;; Finding #5: crdt-merge on mismatched variants is a commutative, associative, idempotent ordinal sum.
+(def- reg-mixed-variants () -> bool
+  (let ((vs (variant-samples)))
+    (mixed-laws vs vs)
+    (assert-ok "#5 same-variant predicate"
+      (and (crdt/crdt-same-variant (car vs) (car (cdr (cdr (cdr (cdr (cdr vs)))))))
+           (not (crdt/crdt-same-variant (car vs) (car (cdr vs))))))
+    t))
+
+;; Finding #6: wire decimals and lengths are bounded before multiply/add and never wrap or throw.
+(def- reg-wire-overflow () -> bool
+  (assert-ok "#6 GC count 2^61 rejected" (rejects "GC1;2305843009213693952;"))
+  (assert-ok "#6 LW length 2^61 rejected" (rejects "LW1;2305843009213693952:0;0:"))
+  (assert-ok "#6 LW huge length no throw" (rejects "LW1;1152921504606846975:x0;0:"))
+  (assert-ok "#6 LW ts overflow rejected" (rejects "LW1;1:x1152921504606846976;0:"))
+  (assert-ok "#6 LW ts huge rejected" (rejects "LW1;1:x99999999999999999999999;0:"))
+  (assert-ok "#6 LW -0 rejected" (rejects "LW1;1:x-0;0:"))
+  (assert-ok "#6 LW leading zero rejected" (rejects "LW1;1:x07;0:"))
+  (assert-ok "#6 LW length leading zero rejected" (rejects "LW1;01:x7;0:"))
+  (assert-ok "#6 GC value overflow rejected" (rejects "GC1;1;1:r1152921504606846976;"))
+  (assert-ok "#6 GC count beyond bytes rejected" (rejects "GC1;1000;"))
+  (assert-ok "#6 GC duplicate key rejected" (rejects "GC1;2;1:r1;1:r2;"))
+  (assert-ok "#6 GC unsorted keys rejected" (rejects "GC1;2;1:s1;1:r2;"))
+  (assert-ok "#6 truncated rejected" (rejects "LW1;5:ab"))
+  (assert-ok "#6 trailing bytes rejected" (rejects "GC1;0;x"))
+  (let ((lw (must-lw "LW1;1:x1152921504606846975;0:"))
+        (ln (must-lw "LW1;1:x-1152921504606846975;0:"))
+        (gc (must-gc "GC1;1;1:r1152921504606846975;")))
+    (assert-ok "#6 LW max ts accepted" (and (not (null lw)) (fx= (crdt/lww-ts lw) (fx-cap))))
+    (assert-ok "#6 LW min ts accepted" (and (not (null ln)) (fx= (crdt/lww-ts ln) (fx- 0 (fx-cap)))))
+    (assert-ok "#6 GC max value accepted" (and (not (null gc)) (fx= (crdt/gcounter-value gc) (fx-cap)))))
+  t)
+
+;; Finding #7: local counters, ORSet sequences and MV clocks saturate at the cap instead of wrapping.
+(def- reg-saturation () -> bool
+  (let* ((g1 (crdt/gcounter-inc (crdt/gcounter-new) "r" (fx-cap)))
+         (g2 (crdt/gcounter-inc g1 "r" 1))
+         (g3 (crdt/gcounter-inc g2 "s" (fx-cap)))
+         (p1 (crdt/pncounter-dec (crdt/pncounter-inc (crdt/pncounter-new) "r" (fx-cap)) "r" (fx-cap)))
+         (p2 (crdt/pncounter-dec p1 "q" 7)))
+    (assert-ok "#7 gcounter saturates" (fx= (crdt/gcounter-value g2) (fx-cap)))
+    (assert-ok "#7 gcounter monotone merge" (equal (crdt/gcounter-merge g1 g2) g2))
+    (assert-ok "#7 gcounter sum saturates" (fx= (crdt/gcounter-value g3) (fx-cap)))
+    (assert-ok "#7 pncounter saturates without wrap"
+      (and (fx= (crdt/pncounter-value p1) 0) (fx= (crdt/pncounter-value p2) 0))))
+  (let ((os (must-os "OR1;0;0;1;1:r1152921504606846975;")))
+    (assert-ok "#7 OR max clock decodes" (not (null os)))
+    (assert-ok "#7 OR add at cap refuses" (equal (crdt/orset-add os "r" "x") os))
+    (assert-ok "#7 OR other replica still adds" (crdt/orset-contains (crdt/orset-add os "s" "x") "x")))
+  (let ((mv (must-mv "MV1;1;1;1:r1152921504606846975;1:a")))
+    (assert-ok "#7 MV max clock decodes" (not (null mv)))
+    (assert-ok "#7 MV set at cap refuses" (equal (crdt/mvreg-set mv "r" "b") mv))
+    (assert-ok "#7 MV other replica dominates"
+      (equal (crdt/mvreg-get (crdt/mvreg-merge mv (crdt/mvreg-set mv "s" "c"))) (list "c"))))
+  t)
+
+;; Finding #10: decoded MV states are deduplicated, dominance-filtered and canonically sorted.
+(def- reg-mv-normalize () -> bool
+  (let ((dup (must-mv "MV1;2;1;1:r1;1:a1;1:r1;1:a"))
+        (dom (must-mv "MV1;2;1;1:r1;1:a1;1:r2;1:b"))
+        (uns (must-mv "MV1;2;1;1:s1;1:b1;1:r1;1:a")))
+    (assert-ok "#10 duplicate entries collapse" (equal (crdt/mvreg-get dup) (list "a")))
+    (assert-ok "#10 decoded idem" (equal (crdt/mvreg-merge dup dup) dup))
+    (assert-ok "#10 dominated entry dropped" (equal (crdt/mvreg-get dom) (list "b")))
+    (assert-ok "#10 unsorted canonicalized" (equal (crdt/mvreg-merge uns uns) uns))
+    (assert-ok "#10 canonical re-encode"
+      (equal (must-mv (crdt/mvreg-encode uns)) uns)))
+  t)
+
+;; Finding #11: MV merge is O(1)-stack, dedups before dominance, and wire admission is capped.
+(def- reg-mv-bounds () -> bool
+  (let* ((cap (crdt/crdt-mv-max-entries))
+         (dups (cat "MV1;" (str cap) ";" (repeat-str "1;1:r1;1:a" cap "")))
+         (over (cat "MV1;" (str (fx+ cap 1)) ";" (repeat-str "1;1:r1;1:a" (fx+ cap 1) "")))
+         (wide (cat "MV1;300;" (join-all (mv-concurrent-body 0 300 nil) "")))
+         (d (must-mv dups))
+         (w (must-mv wide)))
+    (assert-ok "#11 cap duplicates decode to one" (and (not (null d)) (equal (crdt/mvreg-get d) (list "a"))))
+    (assert-ok "#11 over-cap rejected" (rejects over))
+    (assert-ok "#11 wide concurrent decode" (and (not (null w)) (fx= (len (crdt/mvreg-get w)) 300)))
+    (assert-ok "#11 wide merge idem" (equal (crdt/mvreg-merge w w) w))
+    (assert-ok "#11 wide merge with dups" (equal (crdt/mvreg-merge w d) (crdt/mvreg-merge d w))))
+  t)
+
+;; Run every pure CRDT adversarial-review regression.
+(def- run-crdt-regressions () -> bool
+  (reg-negative-components)
+  (reg-orset-dots)
+  (reg-mixed-variants)
+  (reg-wire-overflow)
+  (reg-saturation)
+  (reg-mv-normalize)
+  (reg-mv-bounds)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 6. Deterministic SWIM State-Machine Regression Tests (findings #1, #7, #8, #9, #11)
+;; ---------------------------------------------------------------------------
+
+;; Milliseconds to nanoseconds.
+(def- ms ((x i64)) -> i64
+  (fx* x 1000000))
+
+;; Drain every message currently in this actor's mailbox, returning how many were removed.
+(def- drain-mailbox ((n i64)) -> i64 !actors
+  (let ((r (recv-timeout 0)))
+    (if (null r) n (drain-mailbox (fx+ n 1)))))
+
+;; Count SwimAck messages in the mailbox (draining everything), returning the ack count.
+(def- drain-count-acks ((n i64)) -> i64 !actors
+  (recv-match
+    ((swim/SwimAck seq fid fpid rs w) (drain-count-acks (fx+ n 1)))
+    ((:after 0) (progn (drain-mailbox 0) n))))
+
+;; Apply a single-rumor SwimGossip to st at now.
+(def- rumor-in ((st swim/SwimState) (id str) (p swim/SwimPid) (status sym) (inc i64) (now i64)) -> swim/SwimState !actors
+  (swim/swim-state-handle st (swim/SwimGossip (list (swim/make-swimrumor id p status inc)) (map)) now))
+
+;; Status of id in st, or 'absent when unknown.
+(def- status-of ((st swim/SwimState) (id str)) -> sym
+  (let ((mb (swim/swim-state-member st id)))
+    (if (null mb) 'absent (swim/swimmember-status mb))))
+
+;; since-ns of id in st, or -1 when unknown.
+(def- since-of ((st swim/SwimState) (id str)) -> i64
+  (let ((mb (swim/swim-state-member st id)))
+    (if (null mb) -1 (swim/swimmember-since-ns mb))))
+
+;; Build alive rumors for ids dN for i in [i, n) using pid p.
+(def- many-rumors ((i i64) (n i64) (p swim/SwimPid) (status sym) (acc (list swim/SwimRumor))) -> (list swim/SwimRumor)
+  (if (fx>= i n)
+    acc
+    (many-rumors (fx+ i 1) n p status (cons (swim/make-swimrumor (cat "d" (str i)) p status 0) acc))))
+
+;; Count DEAD members in a member list.
+(def- count-dead ((ms (list swim/SwimMember)) (acc i64)) -> i64
+  (cond
+    ((null ms) acc)
+    ((eq (swim/swimmember-status (car ms)) 'dead) (count-dead (cdr ms) (fx+ acc 1)))
+    (t (count-dead (cdr ms) acc))))
+
+;; Finding #1: an expired probe is cleared even when its target is already SUSPECT; DEAD peers are not probed.
+(def- reg-probe-stall ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 1000 60 80 10000 3 3))
+         (s0 (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0))
+         (s1 (swim/swim-state-tick s0 (ms 1000))))
+    (assert-ok "#1 probe started" (and (eq (swim/swim-state-probe-phase s1) 'direct)
+                                       (equal (swim/swim-state-probe-target s1) "b")))
+    (let* ((s2 (rumor-in s1 "b" me 'suspect 0 (ms 1010)))
+           (s3 (swim/swim-state-tick s2 (ms 1061))))
+      (assert-ok "#1 b suspect" (eq (status-of s3 "b") 'suspect))
+      (assert-ok "#1 expired probe cleared (no helpers)" (eq (swim/swim-state-probe-phase s3) 'idle))
+      (let ((s4 (swim/swim-state-tick s3 (ms 2000))))
+        (assert-ok "#1 probing resumes" (eq (swim/swim-state-probe-phase s4) 'direct)))))
+  ;; Indirect path: helper c exists, target already suspect when indirect deadline expires.
+  (let* ((cfg (swim/make-swimconfig 1000 60 80 10000 3 3))
+         (s0 (rumor-in (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0) "c" me 'alive 0 0))
+         (s1 (swim/swim-state-tick s0 (ms 1000)))
+         (tgt (swim/swim-state-probe-target s1))
+         (s2 (rumor-in s1 tgt me 'suspect 0 (ms 1010)))
+         (s3 (swim/swim-state-tick s2 (ms 1061))))
+    (assert-ok "#1 indirect phase" (eq (swim/swim-state-probe-phase s3) 'indirect))
+    (let ((s4 (swim/swim-state-tick s3 (ms 1142))))
+      (assert-ok "#1 expired indirect probe cleared" (eq (swim/swim-state-probe-phase s4) 'idle))))
+  ;; DEAD-only peers are never selected.
+  (let* ((cfg (swim/make-swimconfig 1000 60 80 10000 3 3))
+         (s0 (rumor-in (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0) "b" me 'dead 0 0))
+         (s1 (swim/swim-state-tick s0 (ms 1000))))
+    (assert-ok "#1 dead peer not probed" (eq (swim/swim-state-probe-phase s1) 'idle)))
+  (drain-mailbox 0)
+  t)
+
+;; Run rounds probe rounds (period 1000 ms), acking each probe, collecting the probed target ids.
+(def- rr-rounds ((st swim/SwimState) (me swim/SwimPid) (k i64) (rounds i64) (acc (list str))) -> (list str) !actors
+  (if (fx>= k rounds)
+    acc
+    (let* ((s1 (swim/swim-state-tick st (ms (fx* 1000 (fx+ k 1)))))
+           (tgt (swim/swim-state-probe-target s1))
+           (s2 (swim/swim-state-handle s1 (swim/SwimAck (swim/swim-state-probe-seq s1) tgt me nil (map))
+                                       (ms (fx+ 1 (fx* 1000 (fx+ k 1)))))))
+      (rr-rounds s2 me (fx+ k 1) rounds (cons tgt acc)))))
+
+;; Finding #1 / flake root cause: probe targets rotate round-robin so every live peer is probed each rotation.
+(def- reg-round-robin ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 1000 60 80 100000 3 3))
+         (s0 (rumor-in (rumor-in (rumor-in (rumor-in (swim/swim-state-new "a" me cfg 0)
+                                                     "b" me 'alive 0 0) "c" me 'alive 0 0) "d" me 'alive 0 0) "e" me 'alive 0 0))
+         (got (rr-rounds s0 me 0 8 nil)))
+    (assert-ok "#1 round-robin covers all peers twice"
+      (equal got (list "e" "d" "c" "b" "e" "d" "c" "b"))))
+  (drain-mailbox 0)
+  t)
+
+;; Finding #2 (state level): every tick schedules a bounded future next-tick deadline.
+(def- reg-next-tick ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (s0 (swim/swim-state-new "a" me cfg 0))
+         (s1 (swim/swim-state-tick s0 (ms 40))))
+    (assert-ok "#2 initial tick deadline" (fx= (swim/swim-state-next-tick-ns s0) (ms 40)))
+    (assert-ok "#2 next tick scheduled"
+      (and (fx> (swim/swim-state-next-tick-ns s1) (ms 40))
+           (fx<= (swim/swim-state-next-tick-ns s1) (ms 80)))))
+  (drain-mailbox 0)
+  t)
+
+;; Finding #7 (SWIM): incarnations never wrap; refutation saturates at the cap and bad rumors are ignored.
+(def- reg-incarnation ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (imax (swim/swim-incarnation-max))
+         (s0 (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0))
+         (s1 (rumor-in s0 "a" me 'suspect (fx- imax 1) 0))
+         (s2 (rumor-in s1 "a" me 'suspect imax 0))
+         (s3 (rumor-in s2 "b" me 'suspect -5 0))
+         (s4 (rumor-in s3 "b" me 'bogus 7 0)))
+    (assert-ok "#7 refute to cap" (fx= (swim/swim-state-incarnation s1) imax))
+    (assert-ok "#7 no wrap at cap" (fx= (swim/swim-state-incarnation s2) imax))
+    (assert-ok "#7 negative incarnation ignored" (eq (status-of s3 "b") 'alive))
+    (assert-ok "#7 unknown status ignored" (eq (status-of s4 "b") 'alive)))
+  (drain-mailbox 0)
+  t)
+
+;; Finding #8: a higher-incarnation SUSPECT rumor restarts the suspicion timer.
+(def- reg-suspect-timer ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 300 3 3))
+         (s0 (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0))
+         (s1 (rumor-in s0 "b" me 'suspect 0 0))
+         (s2 (rumor-in s1 "b" me 'suspect 1 (ms 299)))
+         (s3 (swim/swim-state-tick s2 (ms 300))))
+    (assert-ok "#8 timer reset on higher incarnation"
+      (fx= (since-of s2 "b") (ms 299)))
+    (assert-ok "#8 not dead after 1ms" (eq (status-of s3 "b") 'suspect))
+    (assert-ok "#8 dead after full interval" (eq (status-of (swim/swim-state-tick s3 (ms 600)) "b") 'dead)))
+  (drain-mailbox 0)
+  t)
+
+;; Finding #9: ACKs must match the probed target; indirect ACKs are forwarded only for accepted relays.
+(def- reg-ack-validation ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (s0 (rumor-in (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0) "c" me 'alive 0 0))
+         (s1 (swim/swim-state-tick s0 (ms 40)))
+         (tgt (swim/swim-state-probe-target s1))
+         (other (if (equal tgt "b") "c" "b"))
+         (q (swim/swim-state-probe-seq s1))
+         (s2 (swim/swim-state-handle s1 (swim/SwimAck q other me nil (map)) (ms 41)))
+         (s3 (swim/swim-state-handle s2 (swim/SwimAck (fx+ q 1) tgt me nil (map)) (ms 42)))
+         (s4 (swim/swim-state-handle s3 (swim/SwimAck q tgt me nil (map)) (ms 43))))
+    (assert-ok "#9 ack naming other member ignored" (eq (swim/swim-state-probe-phase s2) 'direct))
+    (assert-ok "#9 ack wrong seq ignored" (eq (swim/swim-state-probe-phase s3) 'direct))
+    (assert-ok "#9 matching ack clears probe" (eq (swim/swim-state-probe-phase s4) 'idle)))
+  (drain-mailbox 0)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (s0 (swim/swim-state-new "h" me cfg 0))
+         (s1 (swim/swim-state-handle s0 (swim/SwimIndirectAck 7 "b" me me) 0))
+         (unsolicited (drain-count-acks 0))
+         (s2 (swim/swim-state-handle s1 (swim/SwimPingReq 7 "b" me me nil) 0))
+         (_ (drain-mailbox 0))
+         (s3 (swim/swim-state-handle s2 (swim/SwimIndirectAck 7 "b" me me) (ms 1)))
+         (forwarded (drain-count-acks 0))
+         (s4 (swim/swim-state-handle s3 (swim/SwimIndirectAck 7 "b" me me) (ms 2)))
+         (replayed (drain-count-acks 0)))
+    (assert-ok "#9 unsolicited indirect ack dropped" (fx= unsolicited 0))
+    (assert-ok "#9 relay tracked" (fx= (swim/swim-state-relay-count s2) 1))
+    (assert-ok "#9 solicited indirect ack forwarded" (fx= forwarded 1))
+    (assert-ok "#9 relay consumed" (fx= (swim/swim-state-relay-count s3) 0))
+    (assert-ok "#9 replayed indirect ack dropped" (fx= replayed 0))
+    (assert-ok "#9 relay table unchanged" (fx= (swim/swim-state-relay-count s4) 0)))
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (s0 (fill-relays (swim/swim-state-new "h" me cfg 0) me 0 100))
+         (_ (drain-mailbox 0)))
+    (assert-ok "#9 relay table capped" (fx= (swim/swim-state-relay-count s0) (swim/swim-relay-cap)))
+    (assert-ok "#9 relays expire" (fx= (swim/swim-state-relay-count (swim/swim-state-tick s0 (ms 81))) 0)))
+  (drain-mailbox 0)
+  t)
+
+;; Feed n ping-req messages with seqs [i, n) into st.
+(def- fill-relays ((st swim/SwimState) (me swim/SwimPid) (i i64) (n i64)) -> swim/SwimState !actors
+  (if (fx>= i n)
+    st
+    (fill-relays (swim/swim-state-handle st (swim/SwimPingReq i "b" me me nil) 0) me (fx+ i 1) n)))
+
+;; Finding #11 (SWIM): DEAD records retire after the retention window, are capped, and are not resurrected.
+(def- reg-dead-retention ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 10 3 3))
+         (ret (swim/swim-dead-retention-ns cfg))
+         (s0 (rumor-in (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0) "b" me 'dead 0 0))
+         (s1 (swim/swim-state-tick s0 (fx- ret 1)))
+         (s2 (swim/swim-state-tick s1 ret))
+         (s3 (rumor-in s2 "b" me 'dead 0 ret))
+         (s4 (rumor-in s2 "zz" me 'dead 3 ret)))
+    (assert-ok "#11 dead retained within window" (eq (status-of s1 "b") 'dead))
+    (assert-ok "#11 dead retired after window" (eq (status-of s2 "b") 'absent))
+    (assert-ok "#11 retired dead not resurrected" (eq (status-of s3 "b") 'absent))
+    (assert-ok "#11 unknown dead ignored" (eq (status-of s4 "zz") 'absent)))
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 10 3 3))
+         (alive (many-rumors 0 300 me 'alive nil))
+         (dead (many-rumors 0 300 me 'dead nil))
+         (s0 (swim/swim-state-handle (swim/swim-state-new "a" me cfg 0) (swim/SwimGossip alive (map)) 0))
+         (s1 (swim/swim-state-handle s0 (swim/SwimGossip dead (map)) (ms 1)))
+         (s2 (swim/swim-state-tick s1 (ms 2))))
+    (assert-ok "#11 300 dead before cap" (fx= (count-dead (swim/swim-state-members s1) 0) 300))
+    (assert-ok "#11 dead tombstones capped"
+      (fx= (count-dead (swim/swim-state-members s2) 0) (swim/swim-dead-cap))))
+  (drain-mailbox 0)
+  t)
+
+;; Run every deterministic SWIM state-machine regression using this actor as the fake peer handle.
+(def- run-swim-regressions () -> bool (!io !actors)
+  (let ((me (self)))
+    (reg-probe-stall me)
+    (reg-round-robin me)
+    (reg-next-tick me)
+    (reg-incarnation me)
+    (reg-suspect-timer me)
+    (reg-ack-validation me)
+    (reg-dead-retention me)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Live 5-Node ACR SWIM Cluster Polling & Verification Helpers
+;; ---------------------------------------------------------------------------
+
+;; Return t iff every node in nodes sees exactly want-count alive members.
+(def- all-see-alive-count ((nodes (list swim/SwimPid)) (want-count i64)) -> bool !actors
+  (cond
+    ((null nodes) t)
+    ((not (fx= (len (swim/swim-alive-members (car nodes))) want-count)) nil)
+    (t (all-see-alive-count (cdr nodes) want-count))))
+
+;; Poll until all nodes report want-count alive members or deadline-ns expires.
+(def- wait-alive-count ((nodes (list swim/SwimPid)) (want-count i64) (deadline-ns i64)) -> bool (!io !actors)
+  (cond
+    ((all-see-alive-count nodes want-count) t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t
+     (sleep-ms 25)
+     (wait-alive-count nodes want-count deadline-ns))))
+
+;; Return t iff every node in nodes holds a CrdtVal for key equal to expected.
+(def- all-nodes-match-crdt ((nodes (list swim/SwimPid)) (key str) (expected crdt/CrdtVal)) -> bool !actors
+  (if (null nodes)
+    t
+    (let ((v (swim/swim-get-state (car nodes) key)))
+      (if (and (not (null v)) (equal v expected))
+        (all-nodes-match-crdt (cdr nodes) key expected)
+        nil))))
+
+;; Poll until all nodes converge to expected CrdtVal on all 5 keys or deadline-ns expires.
+(def- wait-crdt-convergence ((nodes (list swim/SwimPid))
+                             (exp-gc crdt/CrdtVal) (exp-pn crdt/CrdtVal)
+                             (exp-lww crdt/CrdtVal) (exp-os crdt/CrdtVal)
+                             (exp-mv crdt/CrdtVal) (deadline-ns i64)) -> bool (!io !actors)
+  (cond
+    ((and (all-nodes-match-crdt nodes "gc" exp-gc)
+          (all-nodes-match-crdt nodes "pn" exp-pn)
+          (all-nodes-match-crdt nodes "lww" exp-lww)
+          (all-nodes-match-crdt nodes "os" exp-os)
+          (all-nodes-match-crdt nodes "mv" exp-mv))
+     t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t
+     (sleep-ms 25)
+     (wait-crdt-convergence nodes exp-gc exp-pn exp-lww exp-os exp-mv deadline-ns))))
+
+;; Return t iff every node in nodes sees target-id as 'alive with incarnation >= min-inc.
+(def- all-see-refuted ((nodes (list swim/SwimPid)) (target-id str) (min-inc i64)) -> bool !actors
+  (if (null nodes)
+    t
+    (let ((mb (find-member target-id (swim/swim-members (car nodes)))))
+      (if (and (not (null mb))
+               (eq (swim/swimmember-status mb) 'alive)
+               (fx>= (swim/swimmember-incarnation mb) min-inc))
+        (all-see-refuted (cdr nodes) target-id min-inc)
+        nil))))
+
+;; Poll until all nodes observe target-id as ALIVE with incarnation >= min-inc.
+(def- wait-refuted ((nodes (list swim/SwimPid)) (target-id str) (min-inc i64) (deadline-ns i64)) -> bool (!io !actors)
+  (cond
+    ((all-see-refuted nodes target-id min-inc) t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t
+     (sleep-ms 25)
+     (wait-refuted nodes target-id min-inc deadline-ns))))
+
+;; Return t iff any node in nodes currently sees target-id in status want-st.
+(def- any-sees-status ((nodes (list swim/SwimPid)) (target-id str) (want-st sym)) -> bool !actors
+  (if (null nodes)
+    nil
+    (let ((mb (find-member target-id (swim/swim-members (car nodes)))))
+      (if (and (not (null mb)) (eq (swim/swimmember-status mb) want-st))
+        t
+        (any-sees-status (cdr nodes) target-id want-st)))))
+
+;; Return t iff every node in nodes currently sees target-id in status want-st.
+(def- all-see-status ((nodes (list swim/SwimPid)) (target-id str) (want-st sym)) -> bool !actors
+  (if (null nodes)
+    t
+    (let ((mb (find-member target-id (swim/swim-members (car nodes)))))
+      (if (and (not (null mb)) (eq (swim/swimmember-status mb) want-st))
+        (all-see-status (cdr nodes) target-id want-st)
+        nil))))
+
+;; Poll until all survivors mark dead-id as 'dead, tracking whether 'suspect was observed along the way.
+(def- wait-crash-detection ((survivors (list swim/SwimPid)) (dead-id str)
+                            (saw-suspect bool) (deadline-ns i64)) -> (pair bool bool) (!io !actors)
+  (let ((now-sus (or saw-suspect (any-sees-status survivors dead-id 'suspect))))
+    (cond
+      ((all-see-status survivors dead-id 'dead) (cons now-sus t))
+      ((fx>= (sys-time-ns) deadline-ns) (cons now-sus nil))
+      (t
+       (sleep-ms 15)
+       (wait-crash-detection survivors dead-id now-sus deadline-ns)))))
+
+;; Stop all SWIM nodes in nodes, asserting each stops cleanly.
+(def- stop-all-nodes ((nodes (list swim/SwimPid))) -> bool !actors
+  (if (null nodes)
+    t
+    (progn
+      (assert-ok "swim-stop" (swim/swim-stop (car nodes)))
+      (stop-all-nodes (cdr nodes)))))
+
+;; Flood node with no-op SwimGossip every ~1 ms until it reports dead-id DEAD or deadline-ns passes.
+(def- flood-until-dead ((node swim/SwimPid) (dead-id str) (i i64) (deadline-ns i64)) -> bool (!io !actors)
+  (cond
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    ((and (fx= (fxmod i 50) 0)
+          (let ((mb (find-member dead-id (swim/swim-members node))))
+            (and (not (null mb)) (eq (swim/swimmember-status mb) 'dead))))
+     t)
+    (t
+     (send node (swim/SwimGossip nil (map)))
+     (sleep-ms 1)
+     (flood-until-dead node dead-id (fx+ i 1) deadline-ns))))
+
+;; Finding #2: continuous mailbox traffic (faster than any receive timeout) must not starve SWIM timers.
+(def- run-swim-flood-test () -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 200 3 3))
+         (f1 (swim/swim-start-opts "f1" cfg))
+         (f2 (swim/swim-start-opts "f2" cfg)))
+    (assert-ok "flood join" (swim/swim-join f2 f1))
+    (assert-ok "flood 2 alive" (wait-alive-count (list f1 f2) 2 (fx+ (sys-time-ns) 10000000000)))
+    (assert-ok "flood crash f2" (swim/swim-crash-node f2))
+    (assert-ok "#2 timers run under continuous traffic"
+      (flood-until-dead f1 "f2" 1 (fx+ (sys-time-ns) 15000000000)))
+    (assert-ok "flood stop f1" (swim/swim-stop f1))
+    t))
+
+;; Return t iff every node holds the same non-nil CrdtVal for key as the first node.
+(def- all-nodes-agree ((nodes (list swim/SwimPid)) (key str) (want (? crdt/CrdtVal))) -> bool !actors
+  (cond
+    ((null want) nil)
+    ((null nodes) t)
+    (t (let ((v (swim/swim-get-state (car nodes) key)))
+         (and (not (null v)) (equal v want) (all-nodes-agree (cdr nodes) key want))))))
+
+;; Poll until all nodes agree on key or deadline-ns expires.
+(def- wait-agree ((nodes (list swim/SwimPid)) (key str) (deadline-ns i64)) -> bool (!io !actors)
+  (cond
+    ((all-nodes-agree nodes key (swim/swim-get-state (car nodes) key)) t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t
+     (sleep-ms 25)
+     (wait-agree nodes key deadline-ns))))
+
+;; Finding #5: concurrent mixed-variant updates under one key converge, and incompatible local updates are rejected.
+(def- run-mixed-variant-live ((nodes (list swim/SwimPid)) (n1 swim/SwimPid) (n2 swim/SwimPid)) -> bool (!io !actors)
+  (swim/swim-gossip-state n1 "mix" (crdt/CrdtGCounter (crdt/gcounter-inc (crdt/gcounter-new) "n1" 4)))
+  (swim/swim-gossip-state n2 "mix" (crdt/CrdtLWW (crdt/lww-new "lw" 1 "n2")))
+  (assert-ok "#5 mixed variants converge" (wait-agree nodes "mix" (fx+ (sys-time-ns) 10000000000)))
+  (let ((before (swim/swim-get-state n1 "mix")))
+    (assert-ok "#5 incompatible update rejected"
+      (not (swim/swim-gossip-state n1 "mix" (crdt/CrdtPNCounter (crdt/pncounter-new)))))
+    (assert-ok "#5 rejected update leaves state" (equal (swim/swim-get-state n1 "mix") before)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 4. Live 5-Node SWIM Cluster End-to-End Test
+;; ---------------------------------------------------------------------------
+
+;; Run the full 5-node SWIM cluster lifecycle: join, CRDT convergence, refutation, crash, shutdown.
+(def- run-swim-cluster-test () -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (n1 (swim/swim-start-opts "n1" cfg))
+         (n2 (swim/swim-start-opts "n2" cfg))
+         (n3 (swim/swim-start-opts "n3" cfg))
+         (n4 (swim/swim-start-opts "n4" cfg))
+         (n5 (swim/swim-start-opts "n5" cfg))
+         (all5 (list n1 n2 n3 n4 n5))
+         (survivors (list n1 n2 n3 n4)))
+    ;; Join n2..n5 to cluster via n1
+    (assert-ok "join n2" (swim/swim-join n2 n1))
+    (assert-ok "join n3" (swim/swim-join n3 n1))
+    (assert-ok "join n4" (swim/swim-join n4 n2))
+    (assert-ok "join n5" (swim/swim-join n5 n3))
+    (assert-ok "cluster 5 alive" (wait-alive-count all5 5 (fx+ (sys-time-ns) 10000000000)))
+
+    ;; Concurrent CRDT mutations across all 5 nodes
+    (let* ((gc1 (crdt/gcounter-inc (crdt/gcounter-new) "n1" 10))
+           (gc2 (crdt/gcounter-inc (crdt/gcounter-new) "n2" 20))
+           (gc3 (crdt/gcounter-inc (crdt/gcounter-new) "n3" 30))
+           (gc4 (crdt/gcounter-inc (crdt/gcounter-new) "n4" 40))
+           (gc5 (crdt/gcounter-inc (crdt/gcounter-new) "n5" 50))
+           (exp-gc (crdt/CrdtGCounter
+                     (crdt/gcounter-merge gc1
+                       (crdt/gcounter-merge gc2
+                         (crdt/gcounter-merge gc3 (crdt/gcounter-merge gc4 gc5))))))
+
+           (pn1 (crdt/pncounter-inc (crdt/pncounter-new) "n1" 100))
+           (pn2 (crdt/pncounter-dec (crdt/pncounter-new) "n2" 15))
+           (pn3 (crdt/pncounter-inc (crdt/pncounter-new) "n3" 50))
+           (pn4 (crdt/pncounter-dec (crdt/pncounter-new) "n4" 25))
+           (pn5 (crdt/pncounter-inc (crdt/pncounter-new) "n5" 10))
+           (exp-pn (crdt/CrdtPNCounter
+                     (crdt/pncounter-merge pn1
+                       (crdt/pncounter-merge pn2
+                         (crdt/pncounter-merge pn3 (crdt/pncounter-merge pn4 pn5))))))
+
+           (lw1 (crdt/lww-new "val-n1" 100 "n1"))
+           (lw2 (crdt/lww-new "val-n2" 100 "n2"))
+           (lw3 (crdt/lww-new "val-n3" 100 "n3"))
+           (lw4 (crdt/lww-new "val-n4" 100 "n4"))
+           (lw5 (crdt/lww-new "val-n5" 100 "n5"))
+           (exp-lww (crdt/CrdtLWW lw5))
+
+           (os1 (crdt/orset-add (crdt/orset-new) "n1" "alpha"))
+           (os2 (crdt/orset-add (crdt/orset-new) "n2" "beta"))
+           (os3 (crdt/orset-add (crdt/orset-new) "n3" "gamma"))
+           (os4 (crdt/orset-add (crdt/orset-new) "n4" "delta"))
+           (os5 (crdt/orset-add (crdt/orset-new) "n5" "epsilon"))
+           (exp-os (crdt/CrdtORSet
+                     (crdt/orset-merge os1
+                       (crdt/orset-merge os2
+                         (crdt/orset-merge os3 (crdt/orset-merge os4 os5))))))
+
+           (mv1 (crdt/mvreg-set (crdt/mvreg-new) "n1" "branch-a"))
+           (mv2 (crdt/mvreg-set (crdt/mvreg-new) "n2" "branch-b"))
+           (exp-mv (crdt/CrdtMVReg (crdt/mvreg-merge mv1 mv2))))
+
+      (assert-ok "gossip gc1" (swim/swim-gossip-state n1 "gc" (crdt/CrdtGCounter gc1)))
+      (assert-ok "gossip gc2" (swim/swim-gossip-state n2 "gc" (crdt/CrdtGCounter gc2)))
+      (assert-ok "gossip gc3" (swim/swim-gossip-state n3 "gc" (crdt/CrdtGCounter gc3)))
+      (assert-ok "gossip gc4" (swim/swim-gossip-state n4 "gc" (crdt/CrdtGCounter gc4)))
+      (assert-ok "gossip gc5" (swim/swim-gossip-state n5 "gc" (crdt/CrdtGCounter gc5)))
+
+      (assert-ok "gossip pn1" (swim/swim-gossip-state n1 "pn" (crdt/CrdtPNCounter pn1)))
+      (assert-ok "gossip pn2" (swim/swim-gossip-state n2 "pn" (crdt/CrdtPNCounter pn2)))
+      (assert-ok "gossip pn3" (swim/swim-gossip-state n3 "pn" (crdt/CrdtPNCounter pn3)))
+      (assert-ok "gossip pn4" (swim/swim-gossip-state n4 "pn" (crdt/CrdtPNCounter pn4)))
+      (assert-ok "gossip pn5" (swim/swim-gossip-state n5 "pn" (crdt/CrdtPNCounter pn5)))
+
+      (assert-ok "gossip lw1" (swim/swim-gossip-state n1 "lww" (crdt/CrdtLWW lw1)))
+      (assert-ok "gossip lw2" (swim/swim-gossip-state n2 "lww" (crdt/CrdtLWW lw2)))
+      (assert-ok "gossip lw3" (swim/swim-gossip-state n3 "lww" (crdt/CrdtLWW lw3)))
+      (assert-ok "gossip lw4" (swim/swim-gossip-state n4 "lww" (crdt/CrdtLWW lw4)))
+      (assert-ok "gossip lw5" (swim/swim-gossip-state n5 "lww" (crdt/CrdtLWW lw5)))
+
+      (assert-ok "gossip os1" (swim/swim-gossip-state n1 "os" (crdt/CrdtORSet os1)))
+      (assert-ok "gossip os2" (swim/swim-gossip-state n2 "os" (crdt/CrdtORSet os2)))
+      (assert-ok "gossip os3" (swim/swim-gossip-state n3 "os" (crdt/CrdtORSet os3)))
+      (assert-ok "gossip os4" (swim/swim-gossip-state n4 "os" (crdt/CrdtORSet os4)))
+      (assert-ok "gossip os5" (swim/swim-gossip-state n5 "os" (crdt/CrdtORSet os5)))
+
+      (assert-ok "gossip mv1" (swim/swim-gossip-state n1 "mv" (crdt/CrdtMVReg mv1)))
+      (assert-ok "gossip mv2" (swim/swim-gossip-state n2 "mv" (crdt/CrdtMVReg mv2)))
+
+      (assert-ok "anti-entropy convergence"
+        (wait-crdt-convergence all5 exp-gc exp-pn exp-lww exp-os exp-mv
+                               (fx+ (sys-time-ns) 10000000000)))
+
+      ;; Double-check converged semantic values on n4
+      (let ((vgc (swim/swim-get-state n4 "gc"))
+            (vpn (swim/swim-get-state n4 "pn"))
+            (vlw (swim/swim-get-state n4 "lww"))
+            (vos (swim/swim-get-state n4 "os"))
+            (vmv (swim/swim-get-state n4 "mv")))
+        (assert-ok "n4 gc=150"
+          (if (null vgc) nil (match vgc ((crdt/CrdtGCounter g) (fx= (crdt/gcounter-value g) 150)) (_ nil))))
+        (assert-ok "n4 pn=120"
+          (if (null vpn) nil (match vpn ((crdt/CrdtPNCounter p) (fx= (crdt/pncounter-value p) 120)) (_ nil))))
+        (assert-ok "n4 lww=val-n5"
+          (if (null vlw) nil (match vlw ((crdt/CrdtLWW r) (equal (crdt/lww-get r) "val-n5")) (_ nil))))
+        (assert-ok "n4 os=5 elems"
+          (if (null vos) nil
+            (match vos
+              ((crdt/CrdtORSet o)
+               (equal (crdt/orset-elements o) (list "alpha" "beta" "delta" "epsilon" "gamma")))
+              (_ nil))))
+        (assert-ok "n4 mv=2 siblings"
+          (if (null vmv) nil
+            (match vmv
+              ((crdt/CrdtMVReg m)
+               (equal (crdt/mvreg-get m) (list "branch-a" "branch-b")))
+              (_ nil)))))
+
+      (run-mixed-variant-live all5 n1 n2)
+
+      ;; False suspicion refutation: suspect live node n3 at incarnation 0 -> n3 refutes to inc >= 1
+      (assert-ok "inject suspect n3" (swim/swim-inject-suspect n1 "n3" 0))
+      (assert-ok "n3 refuted suspicion"
+        (wait-refuted all5 "n3" 1 (fx+ (sys-time-ns) 10000000000)))
+
+      ;; Abrupt crash of n5 -> verify ALIVE -> SUSPECT -> DEAD across all 4 surviving nodes
+      (assert-ok "n5 alive before crash" (all-see-status survivors "n5" 'alive))
+      (assert-ok "crash n5" (swim/swim-crash-node n5))
+      (let ((det (wait-crash-detection survivors "n5" nil (fx+ (sys-time-ns) 15000000000))))
+        (assert-ok "n5 observed SUSPECT" (car det))
+        (assert-ok "n5 promoted DEAD on all survivors" (cdr det)))
+      (assert-ok "survivors alive count=4"
+        (wait-alive-count survivors 4 (fx+ (sys-time-ns) 5000000000)))
+      (assert-ok "n5 absent from n1 alive"
+        (not (str-in-list "n5" (swim/swim-alive-members n1))))
+
+      ;; Clean shutdown of all surviving nodes
+      (stop-all-nodes survivors)
+      t)))
+
+;; Entry point: run randomized CRDT property tests and live 5-node SWIM cluster tests.
+(def xa-cli-main () -> i64 (!io !actors)
+  (prop-gcounter 40 1001)
+  (prop-pncounter 40 2002)
+  (prop-lww 40 3003)
+  (prop-orset 40 4004)
+  (prop-mvreg 30 5005)
+  (run-crdt-semantics)
+  (run-crdt-regressions)
+  (run-swim-regressions)
+  (run-swim-cluster-test)
+  (run-swim-flood-test)
+  (print "PASS t40_acr_crdt_swim: props=5/5 regressions=#1-#11 swim-5node=converged+refuted+dead flood=detected")
+  0)

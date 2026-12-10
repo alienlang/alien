@@ -1,0 +1,633 @@
+;;; AlienOS KVM benchmark kernel: Typed Alien-S syscall handlers over the S1 Layer-0 leaves.
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and kvm_os_inline.aln by
+;;; bench/alien_os/run_kvm_bench.aln.
+;;; Every handler has the uniform syscall ABI (a0, a1, slice1, slice2): the shared Ring-0 entry stub
+;;; passes the two user arguments plus the kernel objects bound to the syscall number.
+
+;; Ring-0 syscall handlers dispatched by number 0..8; each forwards to the checked S1 leaves unchanged.
+(def xa-os-kvm-handlers ()
+  '((def sys_null ((a0 i64) (a1 i64) (s1 (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return 0))
+    (def sys_cap_check ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (return (call-leaf cap_check caps objs (bit-and a0 7) 3)))
+    (def sys_frame_alloc ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_alloc_frame bm)))
+    (def sys_frame_free ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_free_frame bm a0)))
+    (def sys_pte_map ((a0 i64) (a1 i64) (pt (slice u8 mut)) (s2 (slice u8))) -> i64
+      (let* ((off i64 (* (bit-and a0 255) 8))
+             (prev i64 (* (bit-and (- a0 1) 255) 8))
+             (pte i64 (call-leaf pte_encode (shl a1 12) 3 (bit-and a0 2))))
+        (put-u64! pt off pte)
+        (let* ((walked i64 (load-u64 pt prev))
+               (phys i64 (call-leaf pte_phys walked))
+               (ok i64 (call-leaf pte_check walked (bit-and a0 1))))
+          (return (+ (shr phys 12) ok)))))
+    (def sys_ipc_send ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_push ring a0 1 2 4096)))
+    (def sys_ipc_recv ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_pop ring)))
+    (def sys_cap_mint ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (let ((slot i64 (bit-and a0 7)))
+        (return (call-leaf cap_mint caps objs (bit-or (shl slot 32) slot) 39))))
+    (def sys_cap_revoke ((a0 i64) (a1 i64) (caps (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf cap_revoke_slot caps (bit-and a0 7))))))
+
+;; Records file offsets of every routine so the VMM can bind syscall numbers to handler addresses.
+(def xa-os-kvm-offsets (routines tbl acc)
+  (if (null routines)
+    (cat acc "end " (str (- (xa-lbl-get-val "rt_prim_oob" tbl) 4194304)) "\n")
+    (let ((name (car (xa-air-rt-parse-routine-hdr (car routines)))))
+      (xa-os-kvm-offsets (cdr routines) tbl
+        (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
+
+;; Build modes: "plain" (the original packed build), "inline" (call-leaf inlining), "inline-opt" (inlining
+;; plus the AIR-L optimizer); "-align" starts every routine on a 16-byte boundary and "-align64" on a
+;; 64-byte cache-line boundary (matching KHANDLER's aligned(64) on the C handlers).
+(def xa-os-kvm-mode-p (mode flag)
+  (cond
+    ((equal flag "inline")
+     (or (equal mode "inline") (equal mode "inline-align") (equal mode "inline-align64")
+         (xa-os-kvm-mode-p mode "opt")))
+    ((equal flag "opt")
+     (or (equal mode "inline-opt") (equal mode "inline-opt-align") (equal mode "inline-opt-align64")))
+    ((equal flag "align64")
+     (or (equal mode "plain-align64") (equal mode "inline-align64") (equal mode "inline-opt-align64")))
+    (t (or (equal mode "plain-align") (equal mode "inline-align") (equal mode "inline-opt-align")))))
+
+;; Lowers and verifies the kernel, then applies the mode's inlining and optimization, re-verifying the result.
+(def xa-os-kvm-build-mod (routines mode)
+  (xa-os-kvm-build-mod-target routines mode "x86-64"))
+
+;; Rechecks optimized AIR-L on the target whose machine instructions will be audited.
+(def xa-os-kvm-build-mod-target (routines mode target)
+  (if (not (member mode '("plain" "plain-align" "plain-align64" "inline" "inline-align" "inline-align64"
+                          "inline-opt" "inline-opt-align" "inline-opt-align64")))
+    (error (cat "unknown K1 build mode: " mode)))
+  (let* ((m0 (xa-os-s-lower-and-verify routines target))
+         (m1 (if (xa-os-kvm-mode-p mode "inline") (xa-os-il-mod m0 64) m0))
+         (m2 (if (xa-os-kvm-mode-p mode "opt") (xa-os-kvm-opt m1) m1)))
+    (xa-os-kvm-check-target m2 target)))
+
+;; Flattens per-routine code, optionally preceding every routine with a 16-byte nop alignment.
+(def xa-os-kvm-flatten (fn-irs align acc)
+  (cond
+    ((null fn-irs) acc)
+    (align (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (cons (list 51) (car fn-irs)))))
+    (t (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (car fn-irs))))))
+
+;; Collects routine names in emission order.
+(def xa-os-kvm-routine-names (routines acc)
+  (if (null routines)
+    (reverse acc)
+    (xa-os-kvm-routine-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+;; True when `ins` is an align32 directive `(191)` or explicit NOP pad `(191 n)`.
+(def xa-os-kvm-align32-op-p (ins)
+  (and (pairp ins) (numberp (car ins)) (not (f64p (car ins))) (= (car ins) 191)))
+
+;; Strips leading `(191)` and `(191 n)` padding ops, returning `(body pad-bytes saw-align dirty-pre)`.
+;; `pad-bytes` is the exact fixed NOP padding after the first bare `(191)`; `dirty-pre` flags a fixed pad
+;; before the first bare `(191)` or a malformed `(191 ...)` entry so the caller normalizes before sizing.
+(def xa-os-kvm-strip-pad64 (ir pad saw-align dirty-pre)
+  (if (and (pairp ir) (xa-os-kvm-align32-op-p (car ir)))
+    (let ((ins (car ir)))
+      (cond
+        ((null (cdr ins))
+         (if saw-align
+           (xa-os-kvm-strip-pad64 (cdr ir) (+ pad (xa-align32-pad pad)) t dirty-pre)
+           (xa-os-kvm-strip-pad64 (cdr ir) 0 t (or dirty-pre (> pad 0)))))
+        ((and (pairp (cdr ins)) (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins)))
+              (>= (nth 1 ins) 0) (< (nth 1 ins) 1048576))
+         (xa-os-kvm-strip-pad64 (cdr ir) (+ pad (nth 1 ins)) saw-align dirty-pre))
+        (t (xa-os-kvm-strip-pad64 (cdr ir) pad saw-align t))))
+    (list ir pad saw-align dirty-pre)))
+
+;; True when `ir` already begins with the canonical legal prefix for `need-pad` directly before `body`.
+(def xa-os-kvm-pad64-canon-p (ir body need-pad)
+  (if need-pad
+    (and (pairp ir) (equal (car ir) '(191))
+         (pairp (cdr ir)) (equal (cadr ir) '(191 16))
+         (pairp (cddr ir)) (equal (car (cddr ir)) '(191 16))
+         (eq (cdr (cddr ir)) body))
+    (and (pairp ir) (equal (car ir) '(191))
+         (eq (cdr ir) body))))
+
+;; Builds the canonical align32 plus optional legal 32-byte NOP pad `(191 16) (191 16)` (each operand <= 31).
+(def xa-os-kvm-pad64-build (body need-pad)
+  (if need-pad
+    (cons (list 191) (cons (list 191 16) (cons (list 191 16) body)))
+    (cons (list 191) body)))
+
+;; Precedes every routine IR list with one leading align32 directive, stripping any pre-existing pad ops first.
+(def xa-os-kvm-wrap32 (fn-irs acc)
+  (if (null fn-irs)
+    (reverse acc)
+    (let ((info (xa-os-kvm-strip-pad64 (car fn-irs) 0 nil nil)))
+      (xa-os-kvm-wrap32 (cdr fn-irs) (cons (cons (list 191) (car info)) acc)))))
+
+;; Computes the canonical 64-byte-aligned IR for one routine after stripping any pre-existing pad (including
+;; legacy `(191 32)` or stacked stale pads), returning `(changed . new-ir)`.
+(def xa-os-kvm-pad64-one (ir off)
+  (let* ((info (xa-os-kvm-strip-pad64 ir 0 nil nil))
+         (body (nth 0 info))
+         (pad (nth 1 info))
+         (dirty-pre (nth 3 info))
+         (raw-base (- off pad)))
+    (if (or dirty-pre (< raw-base 0))
+      (cons t (xa-os-kvm-pad64-build body nil))
+      (let* ((base32 (+ raw-base (xa-align32-pad raw-base)))
+             (need-pad (not (= (fxand base32 63) 0))))
+        (if (xa-os-kvm-pad64-canon-p ir body need-pad)
+          (cons nil ir)
+          (cons t (xa-os-kvm-pad64-build body need-pad)))))))
+
+;; Updates the first routine whose leading pad is misaligned or stale/non-canonical, returning `(changed . fn-irs)`.
+(def xa-os-kvm-pad64-step (fn-irs names tbl done acc)
+  (cond
+    ((and (null fn-irs) (null names)) (cons done (reverse acc)))
+    ((or (null fn-irs) (null names)) (error "align64 routine/name count mismatch"))
+    (done (xa-os-kvm-pad64-step (cdr fn-irs) (cdr names) tbl t (cons (car fn-irs) acc)))
+    (t
+     (let* ((off (- (xa-lbl-get-val (car names) tbl) 4194304))
+            (one (xa-os-kvm-pad64-one (car fn-irs) off)))
+       (xa-os-kvm-pad64-step (cdr fn-irs) (cdr names) tbl (car one) (cons (cdr one) acc))))))
+
+;; Verifies that every routine starts on a 64-byte cache-line boundary, failing closed otherwise.
+(def xa-os-kvm-verify-align64 (names tbl)
+  (if (null names)
+    t
+    (let ((off (- (xa-lbl-get-val (car names) tbl) 4194304)))
+      (if (= (fxand off 63) 0)
+        (xa-os-kvm-verify-align64 (cdr names) tbl)
+        (error (cat "align64 failed for " (car names) " at offset " (str off)))))))
+
+;; Emits ELF core with every routine aligned to a 64-byte cache-line boundary after jump relaxation.
+(def xa-os-kvm-emit-core64 (fn-irs names entry trap fuel)
+  (let* ((ir (xa-os-kvm-flatten fn-irs nil nil))
+         (core (xa-emit-elf-core (append entry ir trap) nil 0))
+         (tbl (nth 4 core))
+         (step (xa-os-kvm-pad64-step fn-irs names tbl nil nil)))
+    (cond
+      ((null (car step)) (progn (xa-os-kvm-verify-align64 names tbl) core))
+      ((<= fuel 0) (error "align64 did not converge"))
+      (t (xa-os-kvm-emit-core64 (cdr step) names entry trap (- fuel 1))))))
+
+;; Runs the AIR-L optimizer, failing closed on an optimizer error.
+(def xa-os-kvm-opt (m)
+  (let ((r (xa-air-opt-l-mod m)))
+    (if (xa-air-err-p r) (error (cat "AIR-L opt failed: " (str (cdr r)))) (cdr r))))
+
+;; Preserves the x86-64 AIR and S1 checks used by the other AlienOS emitters.
+(def xa-os-kvm-check (m)
+  (xa-os-kvm-check-target m "x86-64"))
+
+;; Re-runs the privileged AIR and S1 leaf checks (noguard, no GC values, zero MIR safepoints).
+(def xa-os-kvm-check-target (m target)
+  (let ((v (xa-air-verify-mod-opts m t)))
+    (if (null (car v))
+      (error (cat "AIR verify failed after inlining: " (str (cdr v))))
+      (progn (xa-os-s-verify-fns (xa-air-mod-funcs m) target) m))))
+
+;; Collects numeric labels immediately followed by `(21)` (`ret`) in x86-64 IR list `ir`.
+(def xa-os-kvm-ret-lbls (ir m)
+  (cond
+    ((or (null ir) (null (cdr ir))) m)
+    ((and (pairp (car ir)) (equal (car (car ir)) 0) (numberp (nth 1 (car ir)))
+          (equal (cadr ir) '(21)))
+     (xa-os-kvm-ret-lbls (cddr ir) (put m (nth 1 (car ir)) t)))
+    (t (xa-os-kvm-ret-lbls (cdr ir) m))))
+
+;; Replaces unconditional `(7 L)` jumps to a bare-`ret` label with direct `(21)` (`ret`).
+(def xa-os-kvm-inline-jmp-ret (ir ret-lbls acc)
+  (if (null ir)
+    (reverse acc)
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (equal (car ins) 7) (numberp (nth 1 ins)) (get ret-lbls (nth 1 ins)))
+        (xa-os-kvm-inline-jmp-ret (cdr ir) ret-lbls (cons '(21) acc))
+        (xa-os-kvm-inline-jmp-ret (cdr ir) ret-lbls (cons ins acc))))))
+
+;; Records any numeric operand matching a label in `ret-lbls` inside non-label instructions (fail-closed over all ops).
+(def xa-os-kvm-mark-args (args ret-lbls m)
+  (if (null args)
+    m
+    (let ((a (car args)))
+      (xa-os-kvm-mark-args (cdr args) ret-lbls
+        (if (and (numberp a) (not (f64p a)) (get ret-lbls a)) (put m a t) m)))))
+
+;; Records every `ret-lbls` label still referenced by any non-label instruction in `ir`.
+(def xa-os-kvm-live-lbls (ir ret-lbls m)
+  (if (null ir)
+    m
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (not (equal (car ins) 0)))
+        (xa-os-kvm-live-lbls (cdr ir) ret-lbls (xa-os-kvm-mark-args (cdr ins) ret-lbls m))
+        (xa-os-kvm-live-lbls (cdr ir) ret-lbls m)))))
+
+;; Drops bare-`ret` numeric labels `(0 L)` in `ret-lbls` that are no longer referenced anywhere in `ir`.
+(def xa-os-kvm-drop-dead-lbls (ir ret-lbls live acc)
+  (if (null ir)
+    (reverse acc)
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (equal (car ins) 0) (numberp (nth 1 ins))
+               (get ret-lbls (nth 1 ins)) (null (get live (nth 1 ins))))
+        (xa-os-kvm-drop-dead-lbls (cdr ir) ret-lbls live acc)
+        (xa-os-kvm-drop-dead-lbls (cdr ir) ret-lbls live (cons ins acc))))))
+
+;; Inserts a 6-byte NOP before a trailing `(163 0 0) (21)` (`xor %eax,%eax; ret`) when exactly two short
+;; instructions separate it from a preceding conditional branch `(5 _ _)` (~11 bytes `jcc..ret`), avoiding
+;; AMD Zen 4 BTB fetch-window branch collisions and 16-byte boundary straddling before `ret`.
+(def xa-os-kvm-space-jcc-ret (ir since-jcc acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((equal op 5) (xa-os-kvm-space-jcc-ret (cdr ir) 0 (cons ins acc)))
+        ((or (equal op 0) (equal op 7) (equal op 21)) (xa-os-kvm-space-jcc-ret (cdr ir) 99 (cons ins acc)))
+        ((and (equal ins '(163 0 0)) (pairp (cdr ir)) (equal (cadr ir) '(21)) (= since-jcc 2))
+         (xa-os-kvm-space-jcc-ret (cddr ir) 99 (cons '(21) (cons ins (cons '(191 6) acc)))))
+        (t (xa-os-kvm-space-jcc-ret (cdr ir) (+ since-jcc 1) (cons ins acc)))))))
+
+;; Applies tail-return inlining, dead label removal, post-peephole folding, and `jcc..ret` BTB spacing.
+(def xa-os-kvm-opt-ret-fn (ir)
+  (let* ((rl (xa-os-kvm-ret-lbls ir (map)))
+         (ir1 (if (null (map-keys rl)) ir (xa-os-kvm-inline-jmp-ret ir rl nil)))
+         (ir2 (if (null (map-keys rl)) ir1 (xa-os-kvm-drop-dead-lbls ir1 rl (xa-os-kvm-live-lbls ir1 rl (map)) nil)))
+         (ir3 (if (null (map-keys rl)) ir2 (xa-be-x64-post-peep-raw-opts ir2 nil t))))
+    (xa-os-kvm-space-jcc-ret ir3 99 nil)))
+
+;; Applies `xa-os-kvm-opt-ret-fn` to every function in `fn-irs`.
+(def xa-os-kvm-opt-ret-all (fn-irs acc)
+  (if (null fn-irs)
+    (reverse acc)
+    (xa-os-kvm-opt-ret-all (cdr fn-irs) (cons (xa-os-kvm-opt-ret-fn (car fn-irs)) acc))))
+
+;; Recognizes the x86-64 ABI callee saves other than the canonical frame pointer.
+(def xa-os-kvm-callee-save-p (r)
+  (member r '(3 12 13 14 15)))
+
+;; Reads the backend's spill-free compact save run in stack order, assigning canonical rbp slots.
+(def xa-os-kvm-save-run (xs off regs slots)
+  (if (and (pairp xs) (= (caar xs) 18) (xa-os-kvm-callee-save-p (nth 1 (car xs))))
+    (let ((r (nth 1 (car xs))))
+      (if (member r regs)
+        (error "duplicate register in compact K1 frame")
+        (xa-os-kvm-save-run (cdr xs) (- off 8) (cons r regs)
+          (cons (cons (cat "r" (str r)) off) slots))))
+    (list xs regs (reverse slots))))
+
+;; Builds rbp-relative save stores in reverse order for the prologue insertion.
+(def xa-os-kvm-save-stores (regs off acc)
+  (if (null regs)
+    acc
+    (xa-os-kvm-save-stores (cdr regs) (- off 8) (cons (list 3 5 off (car regs)) acc))))
+
+;; Consumes the exact reverse pop sequence, leaving its following instruction (normally ret).
+(def xa-os-kvm-match-pops (xs regs)
+  (cond
+    ((null regs) xs)
+    ((and (pairp xs) (equal (car xs) (list 19 (car regs))))
+     (xa-os-kvm-match-pops (cdr xs) (cdr regs)))
+    (t nil)))
+
+;; Distinguishes permanent call-alignment padding from temporary padding before an S1 bounds trap.
+(def xa-os-kvm-returns-from-call-p (xs)
+  (cond
+    ((null xs) nil)
+    ((and (= (caar xs) 9) (not (equal (nth 1 (car xs)) "rt_prim_oob"))) t)
+    (t (xa-os-kvm-returns-from-call-p (cdr xs)))))
+
+;; Extracts the numeric branch target label of `(5 cc L)` or `(7 L)`, or nil.
+(def xa-os-kvm-branch-lbl (ins)
+  (let ((op (car ins)))
+    (cond
+      ((and (= op 5) (integerp (nth 2 ins))) (nth 2 ins))
+      ((and (= op 7) (integerp (nth 1 ins))) (nth 1 ins))
+      (t nil))))
+
+;; Records a branch target in the active side's label map, failing closed on framed/unframed mixes.
+(def xa-os-kvm-note-lbl (lbl unframed pre framed)
+  (cond
+    ((null lbl) (cons pre framed))
+    (unframed
+     (if (get framed lbl) (error "mixed framed/unframed branch target in compact K1 frame")
+       (cons (put pre lbl t) framed)))
+    (t
+     (if (get pre lbl) (error "mixed framed/unframed branch target in compact K1 frame")
+       (cons pre (put framed lbl t))))))
+
+;; Transitions block frame state at a numeric label `(0 L)`, rejecting framed/unframed merges.
+(def xa-os-kvm-label-state (lbl state pre framed)
+  (cond
+    ((eq state 'dead)
+     (if (get pre lbl) (list 'unframed pre framed) (list 'framed pre (put framed lbl t))))
+    ((eq state 'unframed)
+     (if (get framed lbl) (error "unframed block falls through into compact K1 frame")
+       (list 'unframed (put pre lbl t) framed)))
+    (t
+     (if (get pre lbl) (error "compact K1 frame falls through into unframed block")
+       (list 'framed pre (put framed lbl t))))))
+
+;; Gives the backend's compact spill-free frame the verifier's canonical raw shape.
+;; MIR opcode 20 is `push imm`, reserving `[rbp-8]` and preserving 16-byte call alignment with `sub rsp, 8k`.
+(def xa-os-kvm-raw-prologue (xs calls pre framed acc)
+  (let* ((save (xa-os-kvm-save-run xs -16 nil nil))
+         (rest (nth 0 save))
+         (regs (nth 1 save))
+         (k (xa-list-len regs))
+         (pad (and calls (= (fxand k 1) 0) (pairp rest) (equal (car rest) '(12 4 8))))
+         (hdr (xa-be-x64-nhr-hdr-tag (nth 2 save)))
+         (pro (cons (list 12 4 (+ (* 8 k) (if pad 8 0))) (cons (list 20 hdr) (cons '(1 5 4) (cons '(18 5) acc))))))
+    (xa-os-kvm-raw-step (if pad (cdr rest) rest) (list regs pad 0) calls 'framed pre framed
+      (xa-os-kvm-save-stores (reverse regs) -16 pro))))
+
+;; Leaves native frames and pre-prologue early exits alone; rejects unmatched bare `ret` inside a converted frame.
+(def xa-os-kvm-raw-frame (xs frame calls acc)
+  (xa-os-kvm-raw-step xs frame calls (if frame 'framed 'pre) (map) (map) acc))
+
+;; Stateful walk over one function: tracks shrink-wrapped pre-prologue early exits vs framed blocks.
+(def xa-os-kvm-raw-step (xs frame calls state pre framed acc)
+  (if (null xs)
+    (if (and frame (= (nth 2 frame) 0)) (error "missing compact K1 epilogue") (reverse acc))
+    (let* ((ins (car xs)) (op (car ins))
+           (regs (if frame (car frame) nil)) (pad (and frame (nth 1 frame))))
+      (cond
+        ((and (not frame) (equal ins '(18 5))) (xa-rev-prepend acc xs))
+        ((and (not frame) (or (and (= op 18) (xa-os-kvm-callee-save-p (nth 1 ins)))
+                              (and calls (equal ins '(12 4 8)))))
+         (xa-os-kvm-raw-prologue xs calls pre framed acc))
+        ((and (not frame) (= op 0) (integerp (nth 1 ins)))
+         (xa-os-kvm-raw-step (cdr xs) frame calls state (put pre (nth 1 ins) t) framed (cons ins acc)))
+        ((and frame (= op 0) (integerp (nth 1 ins)))
+         (let ((st (xa-os-kvm-label-state (nth 1 ins) state pre framed)))
+           (xa-os-kvm-raw-step (cdr xs) frame calls (nth 0 st) (nth 1 st) (nth 2 st) (cons ins acc))))
+        ((and frame (or (and pad (equal ins '(11 4 8)))
+                        (and regs (not pad) (equal ins (list 19 (car regs))))))
+         (if (not (eq state 'framed)) (error "unexpected compact K1 epilogue outside frame"))
+         (let ((rest (xa-os-kvm-match-pops (if pad (cdr xs) xs) regs)))
+           (if (not (and (pairp rest) (equal (car rest) '(21)))) (error "unexpected compact K1 epilogue"))
+           (xa-os-kvm-raw-step (cdr rest) (list regs pad (+ (nth 2 frame) 1)) calls 'dead pre framed
+             (cons '(21) (xa-os-kvm-raw-restore regs (- (* -8 (xa-list-len regs)) 8) acc)))))
+        ((and frame (= op 21))
+         (if (eq state 'unframed)
+           (xa-os-kvm-raw-step (cdr xs) frame calls 'dead pre framed (cons ins acc))
+           (error "unmatched bare ret in compact K1 frame")))
+        ((and (or (= op 18) (= op 19))
+              (or (xa-os-kvm-callee-save-p (nth 1 ins)) (and frame (= (nth 1 ins) 5))))
+         (error "unmatched compact K1 save or restore"))
+        (t
+         (let* ((unfr (or (not frame) (eq state 'unframed)))
+                (bm (xa-os-kvm-note-lbl (xa-os-kvm-branch-lbl ins) unfr pre framed))
+                (nstate (if (and frame (or (= op 7) (= op 75))) 'dead state)))
+           (xa-os-kvm-raw-step (cdr xs) frame calls nstate (car bm) (cdr bm) (cons ins acc))))))))
+
+;; Restores raw slots in pop order, then releases the canonical frame without changing flags.
+(def xa-os-kvm-raw-restore (regs off acc)
+  (if (null regs)
+    (cons '(19 5) (cons '(1 4 5) acc))
+    (xa-os-kvm-raw-restore (cdr regs) (+ off 8) (cons (list 2 (car regs) 5 off) acc))))
+
+;; Collects the emitted x86-64 IR in module order with the standard call clobbers modeled by strict MIR.
+(def xa-os-kvm-x64-entries (fns labels fset tgt sv-m nogc nhr cmod opt acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns)) (name (xa-air-fn-name fn))
+           (res (xa-be-x64-compile-fn-with-facts-ipra fn labels (map) cmod nil t tgt sv-m nogc nhr nil))
+           (p (if (xa-air-err-p res) (error (cdr res)) (cdr res)))
+           (raw (xa-norm-insts (nth 0 p))) (cm (nth 1 p)) (meta (nth 2 p))
+           (canon (xa-os-kvm-raw-frame raw nil (xa-os-kvm-returns-from-call-p raw) nil))
+           (ir (if opt (xa-os-kvm-opt-ret-fn canon) canon)))
+      (if (not (equal (xa-cmod-xcmdata cm) (xa-cmod-xcmdata cmod)))
+        (error (cat "K1 image cannot contain backend data: " name)))
+      (xa-os-kvm-x64-entries (cdr fns) labels fset tgt sv-m nogc nhr cm opt
+        (cons (list (cat "xfn_" name) (nth 1 meta) (nth 2 meta) t (xa-os-s-xfn-ir ir fset nil) nil) acc)))))
+
+;; Emits the manifest in verifier format without changing instruction operands or order.
+(def xa-os-kvm-mir-text (entries acc)
+  (if (null entries)
+    (xa-join-rev (cons "))\n" acc))
+    (let ((e (car entries)))
+      (xa-os-kvm-mir-text (cdr entries)
+        (cons (cat "(" (xa-ir-sexp-esc (car e)) " " (str (nth 1 e)) " " (str (nth 2 e)) " t\n"
+                (xa-ir-sexp-list (nth 4 e)) " nil)\n") acc)))))
+
+;; Shares the K1 routine inventory between codegen, both MIR architectures and the offset binder.
+(def xa-os-kvm-routines ()
+  (xa-air-rt-s-expand-mod (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers))))
+
+;; Requires exact ordered names and entry labels with no extra or missing functions.
+(def xa-os-kvm-check-inventory (entries names x64)
+  (cond
+    ((and (null entries) (null names)) t)
+    ((or (null entries) (null names)) (error "K1 MIR inventory count mismatch"))
+    ((not (equal (caar entries) (if x64 (cat "xfn_" (car names)) (car names))))
+     (error (cat "K1 MIR inventory mismatch at " (car names))))
+    (t (xa-os-kvm-check-inventory (cdr entries) (cdr names) x64))))
+
+;; Collects one field of every MIR entry, preserving module order for layout.
+(def xa-os-kvm-entry-field (entries field acc)
+  (if (null entries) (reverse acc)
+    (xa-os-kvm-entry-field (cdr entries) field (cons (nth field (car entries)) acc))))
+
+;; Builds the packed image from the audited function bodies and separately controlled entry/trap stubs.
+(def xa-os-kvm-image-core (entries mode)
+  (let* ((fn-irs (xa-os-kvm-entry-field entries 4 nil))
+         (labels (xa-os-kvm-entry-field entries 0 nil))
+         (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (trap (cons '(191) (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))))
+    (if (xa-os-kvm-mode-p mode "align64")
+      (xa-os-kvm-emit-core64 (xa-os-kvm-wrap32 fn-irs nil) labels entry trap (+ (* 2 (xa-list-len labels)) 4))
+      (let ((ir (xa-os-kvm-flatten fn-irs (xa-os-kvm-mode-p mode "align") nil)))
+        (xa-emit-elf-core (append entry ir trap) nil 0)))))
+
+;; Binds the ordered symbols to the packed executable range following the fixed entry stub.
+(def xa-os-kvm-offset-text (names core)
+  (let* ((tbl (nth 4 core)) (code (+ 4194304 (xa-elf-code-off)))
+         (entry (xa-lbl-get-val "_start" tbl)))
+    (if (not (equal entry code)) (error "K1 entry stub moved or was shadowed"))
+    (xa-os-kvm-bound-offsets names tbl entry (+ code (nth 2 core)) "")))
+
+;; Derives the entire ordered offsets sidecar from assembled MIR labels, rejecting aliases and missing labels.
+(def xa-os-kvm-bound-offsets (names tbl prev end acc)
+  (let* ((label (if (null names) "rt_prim_oob" (cat "xfn_" (car names))))
+         (addr (xa-lbl-get-val label tbl)))
+    (if (not (and (numberp addr) (> addr prev) (< addr end)))
+      (error (cat "missing or unordered K1 offset for " label))
+      (let ((line (cat (if (null names) "end" (car names)) " " (str (- addr 4194304)) "\n")))
+        (if (null names) (cat acc line) (xa-os-kvm-bound-offsets (cdr names) tbl addr end (cat acc line)))))))
+
+;; Builds the authoritative routine map (`name offset` per routine, emission order) from the assembled labels.
+(def xa-os-kvm-map-text (names tbl acc)
+  (if (null names)
+    acc
+    (xa-os-kvm-map-text (cdr names) tbl
+      (cat acc (car names) " " (str (- (xa-lbl-get-val (cat "xfn_" (car names)) tbl) 4194304)) "\n"))))
+
+;; Emits one `.globl`/`.type`/`.set` stanza per routine, binding each name to its map offset inside the blob.
+(def xa-os-kvm-wrapper-syms (names tbl acc)
+  (if (null names)
+    acc
+    (let ((name (car names)))
+      (xa-os-kvm-wrapper-syms (cdr names) tbl
+        (cat acc ".globl " name "\n.type " name ", @function\n.set " name ", .Lk1_aos_blob + "
+             (str (- (xa-lbl-get-val (cat "xfn_" name) tbl) 4194304)) "\n")))))
+
+;; Assembler wrapper exporting every verified routine as a C-callable symbol over the unmodified aos.elf bytes.
+(def xa-os-kvm-wrapper-text (names tbl)
+  (cat ".section .k1_aos,\"ax\",@progbits\n.p2align 12\n.Lk1_aos_blob:\n.incbin \"aos.elf\"\n"
+       (xa-os-kvm-wrapper-syms names tbl "") ".section .note.GNU-stack,\"\",@progbits\n"))
+
+;; Writes only a private candidate; the benchmark driver verifies both MIRs and binds bytes before publication.
+(def xa-os-kvm-stage (dir mode) !fs-rw
+  (let* ((routines (xa-os-kvm-routines))
+         (labels (xa-os-s-build-labels routines (map)))
+         (names (xa-os-kvm-routine-names routines nil))
+         (m-x64 (xa-os-kvm-build-mod routines mode))
+         (m-a64 (xa-os-kvm-build-mod-target routines mode "aarch64"))
+         (fns (xa-air-mod-funcs m-x64))
+         (tgt (xa-air-ra-target-x64))
+         (nhr (xa-be-x64-mk-nhr-ctx fns tgt))
+         (entries (xa-os-kvm-x64-entries fns labels (xa-os-s-fn-name-set fns (map)) tgt
+                    (xa-be-x64-compute-sv-lbls fns labels) (xa-be-x64-compute-nogc-fns fns)
+                    nhr (xa-cmod-new) (xa-os-kvm-mode-p mode "opt") nil))
+         (_ (xa-os-kvm-check-inventory entries names t))
+         (core (xa-os-kvm-image-core entries mode)))
+    (write-file (cat dir "/aos-x64.mir") (xa-os-kvm-mir-text entries (list "(xa-air-mir-dump \"x64-k1\" nil nil\n(\n")))
+    (xa-os-s-dump-a64-mir m-a64 labels (cat dir "/aos-a64.mir"))
+    (xa-write-elf-raw (cat dir "/aos.elf") (cons (nth 1 core) (car core)))
+    (write-file (cat dir "/offsets.txt") (xa-os-kvm-offset-text names core))
+    (write-file (cat dir "/aos.elf.map") (xa-os-kvm-map-text names (nth 4 core) ""))
+    (write-file (cat dir "/aos.S") (xa-os-kvm-wrapper-text names (nth 4 core)))
+    "ok"))
+
+;; Reads exactly one verified dump form of the expected architecture.
+(def xa-os-kvm-read-entries (path tag) !fs-ro
+  (let* ((forms (parse-lisp (read-file path))) (form (if (pairp forms) (car forms) nil)))
+    (if (and (pairp form) (null (cdr forms)) (= (xa-list-len form) 5) (or (eq (car form) tag) (and (eq tag 'xa-air-a64-mir-dump) (eq (car form) 'xa-air-a64-mir-dump-v2)))
+             (null (nth 2 form)) (null (nth 3 form)) (pairp (nth 4 form)))
+      (nth 4 form)
+      (error (cat "unexpected K1 MIR format: " path)))))
+
+;; Allows only the routine's entry label plus numeric local labels, never extra global names or embedded data.
+(def xa-os-kvm-check-code (ir)
+  (if (pairp ir)
+    (let* ((ins (car ir)) (op (car ins)))
+      (if (or (and (= op 0) (not (integerp (nth 1 ins)))) (and (>= op 46) (<= op 50)))
+        (error "unexpected label or embedded data in K1 MIR"))
+      (xa-os-kvm-check-code (cdr ir)))
+    t))
+
+;; Checks the closed x86-64 manifest profile before calling the ELF encoder.
+(def xa-os-kvm-check-entries (entries)
+  (if (null entries)
+    t
+    (let* ((e (car entries)) (body (nth 4 e)))
+      (if (not (and (= (xa-list-len e) 6) (null (nth 5 e)) (pairp body)
+                    (equal (car body) (list 0 (car e)))))
+        (error "unexpected x86-64 K1 MIR entry or jump table"))
+      (xa-os-kvm-check-code (cdr body))
+      (xa-os-kvm-check-entries (cdr entries)))))
+
+;; Independently re-encodes verified on-disk MIR and compares every ELF byte and every symbol/offset record.
+(def xa-os-kvm-bind (dir mode) !fs-rw
+  (let* ((names (xa-os-kvm-routine-names (xa-os-kvm-routines) nil))
+         (x64 (xa-os-kvm-read-entries (cat dir "/aos-x64.mir") 'xa-air-mir-dump))
+         (a64 (xa-os-kvm-read-entries (cat dir "/aos-a64.mir") 'xa-air-a64-mir-dump))
+         (_ (xa-os-kvm-check-inventory x64 names t))
+         (_ (xa-os-kvm-check-inventory a64 names nil))
+         (_ (xa-os-kvm-check-entries x64))
+         (core (xa-os-kvm-image-core x64 mode))
+         (check (cat dir "/reencoded.elf")))
+    (xa-write-elf-raw check (cons (nth 1 core) (car core)))
+    (if (not (equal (read-file (cat dir "/aos.elf")) (read-file check)))
+      (error "K1 candidate ELF differs from verified x86-64 MIR"))
+    (if (not (equal (read-file (cat dir "/offsets.txt")) (xa-os-kvm-offset-text names core)))
+      (error "K1 candidate offsets differ from verified x86-64 MIR"))
+    (if (not (equal (read-file (cat dir "/aos.elf.map")) (xa-os-kvm-map-text names (nth 4 core) "")))
+      (error "K1 candidate routine map differs from verified x86-64 MIR"))
+    (if (not (equal (read-file (cat dir "/aos.S")) (xa-os-kvm-wrapper-text names (nth 4 core))))
+      (error "K1 candidate export wrapper differs from verified x86-64 MIR"))
+    (if (not (sys-unlink check)) (error "cannot remove K1 re-encoding scratch file"))
+    "ok"))
+
+;; Verifier output ends in one decimal instruction count and a newline, with nothing following it.
+(def xa-os-kvm-decimal-line-p (s i)
+  (and (< i (len s))
+       (let ((b (at s i)))
+         (if (and (>= b 48) (<= b 57))
+           (xa-os-kvm-decimal-line-p s (+ i 1))
+           (and (= b 10) (= (+ i 1) (len s)))))))
+
+;; Accepts only decimal digits in the verifier's elapsed-time field, never an extra record or newline.
+(def xa-os-kvm-decimal-range-p (s i end)
+  (or (= i end)
+      (let ((b (at s i)))
+        (and (>= b 48) (<= b 57) (xa-os-kvm-decimal-range-p s (+ i 1) end)))))
+
+;; Accepts only a success record bound to the requested path with all 28 MIR functions present.
+(def xa-os-kvm-mir-pass-p (out path)
+  (let* ((field (cat " ms): air-file=" path " air_fns=0 mir_fns=28 mir_insts="))
+         (pos (string-find out field 16))
+         (start (+ pos (len field))))
+    (and (string-eq-at out 0 "IR-VERIFY PASS (") (> pos 16) (xa-os-kvm-decimal-range-p out 16 pos)
+         (< start (len out)) (>= (at out start) 49) (<= (at out start) 57) (xa-os-kvm-decimal-line-p out start))))
+
+;; Runs the required verifier and refuses both command failures and misleading success counts.
+(def xa-os-kvm-verify-mir-file (path arch) !exec
+  (let* ((r (sys-exec (list "timeout" "-k" "2" "--" "120" "./build/alien-ir-verify" "--strict-unpriv" "--arch" arch "--air-file" path) ""))
+         (out (nth 1 r)))
+    (cond
+      ((not (= (car r) 0))
+       (error (cat "K1 " arch " verifier exited " (str (car r)) ": " out (nth 2 r))))
+      ((not (xa-os-kvm-mir-pass-p out path))
+       (error (cat "K1 " arch " verifier did not report mir_fns=28: " out)))
+      (t t))))
+
+;; Checks both targets and binds the exact x86-64 image and symbol addresses before returning a usable candidate.
+(def xa-os-kvm-gated-stage (dir mode) (!fs-rw !exec)
+  (xa-os-kvm-stage dir mode)
+  ;; --air-file dispatches on the manifest tag, so bind each path to its target before invoking the verifier.
+  (xa-os-kvm-read-entries (cat dir "/aos-x64.mir") 'xa-air-mir-dump)
+  (xa-os-kvm-read-entries (cat dir "/aos-a64.mir") 'xa-air-a64-mir-dump)
+  (xa-os-kvm-verify-mir-file (cat dir "/aos-x64.mir") "x86-64")
+  (xa-os-kvm-verify-mir-file (cat dir "/aos-a64.mir") "aarch64")
+  (xa-os-kvm-bind dir mode))
+
+;; Invalidates one published artifact before a new attempt, without following a final symlink.
+(def xa-os-kvm-unlink-output (path) !fs-rw
+  (if (or (sys-unlink path) (null (sys-lstat path))) t (error (cat "cannot unlink stale K1 output: " path))))
+
+;; Creates a private same-filesystem staging directory beside the requested ELF output.
+(def xa-os-kvm-legacy-stage-dir (out) !exec
+  (let* ((r (sys-exec (list "mktemp" "-d" "--" (cat out ".k1.XXXXXXXX")) ""))
+         (line (nth 1 r))
+         (end (- (len line) 1)))
+    (if (and (= (car r) 0) (> end 0) (= (at line end) 10))
+      (sub line 0 end)
+      (error (cat "cannot create K1 staging directory: " (nth 2 r))))))
+
+;; Publishes to distinct paths on one filesystem, from the repository root, using the same verification gate.
+(def xa-os-kvm-emit-mode (out offsets mode) (!fs-rw !exec !try)
+  (if (equal out offsets) (error "K1 ELF and offsets must have distinct output paths"))
+  (xa-os-kvm-unlink-output out)
+  (xa-os-kvm-unlink-output offsets)
+  (let* ((dir (xa-os-kvm-legacy-stage-dir out))
+         (r (xa-try (lambda ()
+                      (xa-os-kvm-gated-stage dir mode)
+                      (if (and (sys-rename (cat dir "/offsets.txt") offsets)
+                               (null (sys-lstat out))
+                               (sys-rename (cat dir "/aos.elf") out))
+                        "ok"
+                        (error "cannot publish K1 ELF and offsets")))))
+         (clean (sys-exec (list "rm" "-rf" "--" dir) "")))
+    (if (and (eq (at r 0) 'ok) (= (car clean) 0))
+      "ok"
+      (progn
+        (xa-os-kvm-unlink-output out)
+        (xa-os-kvm-unlink-output offsets)
+        (error (if (eq (at r 0) 'ok) "cannot clean K1 staging directory" (at r 1)))))))
+
+;; Emits the default inline-opt-align64 image via the verified explicit-offset API.
+(def xa-os-kvm-emit (out offsets) (!fs-rw !exec !try)
+  (xa-os-kvm-emit-mode out offsets "inline-opt-align64"))

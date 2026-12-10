@@ -1,0 +1,1790 @@
+;;; lib/ml/llm_pretrain_4gpu.aln -- Unified 4-GPU production LLM pretraining engine
+;;;
+;;; Decoder-only GPT (LayerNorm, GELU-tanh, learned positions, tied head) and Llama (RMSNorm,
+;;; NeoX RoPE, GQA, SwiGLU, untied head) pretraining on 1..4 GPUs over alien-ml-rt, wiring together
+;;; the Phase 2 training kernels:
+;;;   * S3 FlashAttention-2 fwd+bwd (ml.cuda_flash_attn), causal GQA, f32 or bf16
+;;;   * S2 fused (residual +) RMSNorm / LayerNorm, RoPE + head permutes, embedding and one-kernel
+;;;     cross-entropy (ml.cuda_xform_ops)
+;;;   * S6 cuBLASLt fused-epilogue GEMM (GELU / dGELU aux epilogues) through PT_LT_GEMM, which
+;;;     addresses weights inside flat per-layer slots (ext/ml/rt_cuda_pretrain.h)
+;;;   * S14 dual-projection SwiGLU over one combined gate|up GEMM (ml.cuda_sampling)
+;;;   * S9 multi-tensor AdamW + global L2 clip (ml.cuda_optim): 2 launches for all parameters
+;;;     (f32 ADAM lists, or AMP lists: f32 master + bf16 grads + bf16 model copy)
+;;;   * S11 async NCCL on per-group comm lanes (ml.cuda_streams): one bucket per layer,
+;;;     all-reduced (DDP) or reduce-scattered (ZeRO-1) while earlier layers run backward; every
+;;;     cross-group or compute dependency is an explicit event (lanes of different groups are unordered)
+;;;   * S17 strategies: single GPU, DDP, ZeRO-1 (sharded master/moments + bf16 param all-gather)
+;;;     and 2D TP(2) x DP(2) (Megatron column/row parallel layers inside a TP pair, DP grad sync)
+;;;   * S20 selective activation checkpointing (layer recompute from its saved input) and
+;;;     gradient-accumulating micro-batches
+;;; Every step region between two NCCL operations is captured into a CUDA Graph (up to the
+;;; runtime's graph budget; the rest replays eagerly), so a training step is a handful of graph
+;;; launches plus async collectives.
+;;;
+;;; Parameters live in flat per-buffer slots (emb | layer 0..L-1 | head). Inside a buffer every
+;;; tensor starts at a 128-element boundary and buffers are padded to 512 elements, so every
+;;; cuBLASLt operand is 256-byte aligned and ZeRO shards stay aligned. Linear weights are
+;;; PyTorch [out, in]; layer buffers are [norm1 | norm2 | w_qkv | w_o | w_1 | w_2] with
+;;; w_1 = w_fc (GPT) or w_gate|w_up (Llama) and w_2 = w_proj / w_down.
+
+(module ml.llm_pretrain_4gpu
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_flash_attn :as fa)
+  (import ml.cuda_sampling :as cs)
+  (import ml.cuda_optim :as co)
+  (import ml.cuda_streams :as cst)
+  (import ml.dist_4gpu :as d4)
+  (import ml.bin_codec :as bc)
+  (export PtModel make-ptmodel ptmodel-p ptmodel-family ptmodel-vocab ptmodel-dim ptmodel-layers
+          ptmodel-heads ptmodel-kv-heads ptmodel-ffn ptmodel-smax ptmodel-theta ptmodel-eps
+          PtOpts make-ptopts ptopts-p ptopts-strategy ptopts-bf16 ptopts-b-global ptopts-seq
+          ptopts-n-micro ptopts-ckpt-every ptopts-overlap ptopts-flash ptopts-fuse-epi
+          ptopts-multi-tensor ptopts-graphs ptopts-lr ptopts-beta1 ptopts-beta2 ptopts-eps
+          ptopts-wd ptopts-clip ptopts-seed
+          ptopts-with-strategy ptopts-with-bf16 ptopts-with-b-global ptopts-with-seq
+          ptopts-with-n-micro ptopts-with-ckpt-every ptopts-with-overlap ptopts-with-flash
+          ptopts-with-fuse-epi ptopts-with-multi-tensor ptopts-with-graphs ptopts-with-lr
+          model-gpt12l model-llama350m model-llama1b default-opts
+          model-n-params model-n-matmul-params model-flops-per-token
+          pt-rt-prepare! pt-lt-gemm! pt-ln-bwd! pt-norm-bwd! pt-xent! pt-norm-export! pt-norm-dummy! pt-sumsq! pt-init!
+          PtEngine ptengine-p ptengine-sess ptengine-rank ptengine-world ptengine-model ptengine-opts
+          pt-init-dist! pt-destroy-dist!
+          pt-engine-new! pt-engine-new-cap! pt-engine-free! pt-set-batch! pt-step! pt-run-steps! pt-read-loss!
+          pt-dump-params! pt-full-layout pt-full-n pt-engine-info pt-graph-count
+          pt-step-compute-only! pt-comm-only! pt-peak-bytes
+          pt-make-tokens pt-host-local-slice pt-slot pt-act-slot pt-buf-slot
+          pt-dist-for pt-flush-emb! pt-emb-hist-steps! pt-dump-params-raw! pt-raw->f32 pt-max-abs-diff pt-i64-bytes pt-grad-norm! pt-resources)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Model architecture: family is 'gpt or 'llama; head_dim = dim / heads.
+  (struct PtModel
+    (family sym) (vocab i64) (dim i64) (layers i64) (heads i64) (kv-heads i64) (ffn i64)
+    (smax i64) (theta f64) (eps f64))
+
+  ;; Training configuration. strategy: 'single 'ddp 'zero1 'tp2dp2. ckpt-every k > 0 recomputes
+  ;; every layer l with l mod k = 0 in backward (1 = all layers). graphs nil replays eagerly.
+  (struct PtOpts
+    (strategy sym) (bf16 bool) (b-global i64) (seq i64) (n-micro i64) (ckpt-every i64)
+    (overlap bool) (flash bool) (fuse-epi bool) (multi-tensor bool) (graphs bool)
+    (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (clip f64) (seed i64))
+
+  ;; nanoGPT GPT-2 124M (bias=False): V=50304 D=768 L=12 H=12 FF=3072, 1024 positions.
+  (def model-gpt12l () -> PtModel
+    (make-ptmodel 'gpt 50304 768 12 12 12 3072 1024 10000.0 0.00001))
+
+  ;; Llama-style 355M: V=32000 D=1024 L=24 H=16 KV=4 FF=3072.
+  (def model-llama350m () -> PtModel
+    (make-ptmodel 'llama 32000 1024 24 16 4 3072 2048 10000.0 0.00001))
+
+  ;; TinyLlama-1.1B shape: V=32000 D=2048 L=22 H=32 KV=4 FF=5632.
+  (def model-llama1b () -> PtModel
+    (make-ptmodel 'llama 32000 2048 22 32 4 5632 2048 10000.0 0.00001))
+
+  ;; Production defaults: bf16 AMP, FA2, fused epilogues, multi-tensor AdamW, async overlap, graphs.
+  (def default-opts ((strategy sym) (b-global i64) (seq i64)) -> PtOpts
+    (make-ptopts strategy t b-global seq 1 0 t t t t t 0.0003 0.9 0.95 0.00000001 0.1 1.0 1234))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwraps an (ok . v) RPC result or raises with context.
+  (def- must ((r (pair sym any)) (ctx str)) -> any !io
+    (if (eq (car r) 'ok) (cdr r) (error (cat "llm_pretrain_4gpu [" ctx "]: " (str (cdr r))))))
+
+  ;; Rounds n up to a multiple of q.
+  (def- round-up ((n i64) (q i64)) -> i64 (fx* (fx/ (fx+ n (fx- q 1)) q) q))
+
+  ;; 128-element tensor alignment inside a buffer.
+  (def- pad128 ((n i64)) -> i64 (round-up n 128))
+
+  ;; Formats a boolean as the wire flag "1" / "0".
+  (def- b01 ((b bool)) -> str (if b "1" "0"))
+
+  ;; Token for element off of handle h.
+  (def- at ((h i64) (off i64)) -> str (xf/xf-at h off))
+
+  ;; Integers [a, b).
+  (def- range-go ((a i64) (b i64) (acc (list i64))) -> (list i64)
+    (if (fx>= a b) acc (range-go a (fx- b 1) (cons (fx- b 1) acc))))
+
+  ;; List of integers [a, b).
+  (def- range ((a i64) (b i64)) -> (list i64) (range-go a b nil))
+
+  ;; Calls f on each element of xs for effect.
+  (def- (each! !e) ((xs (list any)) (f (fn (any) any !e))) -> any !e
+    (if (null xs) nil (progn (funcall f (car xs)) (each! (cdr xs) f))))
+
+  ;; Maps f over xs (effectful f allowed).
+  (def- (map-go! !e) ((xs (list any)) (f (fn (any) any !e)) (acc (list any))) -> (list any) !e
+    (if (null xs) (reverse acc) (map-go! (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+  ;; Effectful map.
+  (def- (map! !e) ((xs (list any)) (f (fn (any) any !e))) -> (list any) !e (map-go! xs f nil))
+
+  ;; Concatenates a list of lists.
+  (def- concat-go ((xss (list any)) (acc (list any))) -> (list any)
+    (if (null xss) acc (concat-go (cdr xss) (append acc (car xss)))))
+
+  ;; Flattens one level.
+  (def- concat ((xss (list any))) -> (list any) (concat-go xss nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PT_* runtime verb client (ext/ml/rt_cuda_pretrain.h)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads the pretrain PTX module (call before any CUDA Graph capture).
+  (def pt-rt-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_PREPARE" nil))
+
+  ;; cuBLASLt D = ep(alpha * op(A) @ op(B) + beta * D) on row-major token operands.
+  (def pt-lt-gemm! ((sess rt/RtSession) (ep str) (a any) (b any) (d any) (m i64) (n i64) (k i64)
+                    (ta bool) (tb bool) (alpha f64) (beta f64) (bias any) (aux any)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_LT_GEMM"
+                 (list ep (xf/xf-tok a) (xf/xf-tok b) (xf/xf-tok d) (str m) (str n) (str k) (b01 ta) (b01 tb)
+                       (str alpha) (str beta) (xf/xf-tok bias) (xf/xf-tok aux))))
+
+  ;; Weight-only LayerNorm backward with recomputed statistics.
+  (def pt-ln-bwd! ((sess rt/RtSession) (dy any) (x any) (w any) (dres any) (dx any) (dx2 any) (dw any)
+                   (m i64) (d i64) (eps f64) (accum bool)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_LN_BWD"
+                 (list (xf/xf-tok dy) (xf/xf-tok x) (xf/xf-tok w) (xf/xf-tok dres) (xf/xf-tok dx)
+                       (xf/xf-tok dx2) (xf/xf-tok dw) (str m) (str d) (str eps) (b01 accum))))
+
+  ;; Register-cached LayerNorm ("ln") / RMSNorm ("rms") backward (D <= 2048); inv = saved inv_rms or nil.
+  (def pt-norm-bwd! ((sess rt/RtSession) (mode str) (dy any) (x any) (w any) (inv any) (dres any) (dx any) (dx2 any)
+                     (dw any) (m i64) (d i64) (eps f64) (accum bool)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_NORM_BWD"
+                 (list mode (xf/xf-tok dy) (xf/xf-tok x) (xf/xf-tok w) (xf/xf-tok inv) (xf/xf-tok dres) (xf/xf-tok dx)
+                       (xf/xf-tok dx2) (xf/xf-tok dw) (str m) (str d) (str eps) (b01 accum))))
+
+  ;; Fused cross-entropy fwd + bwd: loss[0] = mean NLL, dlogits (may alias logits) = scale (softmax - onehot) / n.
+  (def pt-xent! ((sess rt/RtSession) (logits any) (tgt any) (dlogits any) (nll any) (loss any) (n i64) (v i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_XENT"
+                 (list (xf/xf-tok logits) (xf/xf-tok tgt) (xf/xf-tok dlogits) (xf/xf-tok nll) (xf/xf-tok loss)
+                       (str n) (str v) (str scale))))
+
+  ;; Moves the S9 state's un-finalized grad-norm partials into f64 out[0..1].
+  (def pt-norm-export! ((sess rt/RtSession) (state i64) (out i64)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_NORM_EXPORT" (list (str state) (str out))))
+
+  ;; z[0] = sqrt(in[0] - sub[0]) (NaN on inf flags); sub may be 0.
+  (def pt-norm-dummy! ((sess rt/RtSession) (in i64) (sub i64) (z i64)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_NORM_DUMMY" (list (str in) (str sub) (str z))))
+
+  ;; buf[0] += sum(x^2) over n elements of token x.
+  (def pt-sumsq! ((sess rt/RtSession) (x any) (n i64) (buf i64)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_SUMSQ" (list (xf/xf-tok x) (str n) (str buf))))
+
+  ;; Deterministic hashed init of an [r, c] view (row stride ld) of a global [*, gcols] tensor.
+  (def pt-init! ((sess rt/RtSession) (dst any) (r i64) (c i64) (ld i64) (row-off i64) (col-off i64)
+                 (gcols i64) (seed i64) (scale f64) (bias f64)) -> (pair sym any) (!io !net !try)
+    (xf/xf-call! sess "PT_INIT"
+                 (list (xf/xf-tok dst) (str r) (str c) (str ld) (str row-off) (str col-off) (str gcols)
+                       (str seed) (str scale) (str bias))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model accounting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parameters of one transformer layer (unpadded, unsharded).
+  (def- layer-params ((md PtModel)) -> i64
+    (let* ((d (ptmodel-dim md)) (h (ptmodel-heads md)) (kv (ptmodel-kv-heads md)) (ff (ptmodel-ffn md))
+           (dh (fx/ d h)) (qkv (fx* (fx+ h (fx* 2 kv)) dh))
+           (mlp (if (eq (ptmodel-family md) 'gpt) (fx* 2 (fx* ff d)) (fx* 3 (fx* ff d)))))
+      (fx+ (fx* 2 d) (fx+ (fx* qkv d) (fx+ (fx* d (fx* h dh)) mlp)))))
+
+  ;; Total unpadded parameter count.
+  (def model-n-params ((md PtModel)) -> i64
+    (let* ((v (ptmodel-vocab md)) (d (ptmodel-dim md))
+           (emb (if (eq (ptmodel-family md) 'gpt) (fx* (fx+ v (ptmodel-smax md)) d) (fx* v d)))
+           (head (if (eq (ptmodel-family md) 'gpt) d (fx+ d (fx* v d)))))
+      (fx+ emb (fx+ head (fx* (ptmodel-layers md) (layer-params md))))))
+
+  ;; Parameters taking part in matmuls: every linear layer plus the (tied or untied) LM head.
+  (def model-n-matmul-params ((md PtModel)) -> i64
+    (let ((d (ptmodel-dim md)))
+      (fx+ (fx* (ptmodel-vocab md) d) (fx* (ptmodel-layers md) (fx- (layer-params md) (fx* 2 d))))))
+
+  ;; PaLM / nanoGPT FLOPs per trained token: 6 N_matmul + 12 L D S.
+  (def model-flops-per-token ((md PtModel) (seq i64)) -> f64
+    (f64+ (f64* 6.0 (f64 (model-n-matmul-params md)))
+          (f64* 12.0 (f64 (fx* (ptmodel-layers md) (fx* (ptmodel-dim md) seq))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dimensions & flat layouts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derived per-rank dimensions as a map (tp = tensor-parallel degree of this layout).
+  (def- dims ((md PtModel) (tp i64)) -> any
+    (let* ((d (ptmodel-dim md)) (h (ptmodel-heads md)) (kv (ptmodel-kv-heads md)) (ff (ptmodel-ffn md))
+           (dh (fx/ d h)) (hl (fx/ h tp)) (kvl (fx/ kv tp)) (ffl (fx/ ff tp))
+           (gpt (eq (ptmodel-family md) 'gpt))
+           (qkvl (fx* (fx+ hl (fx* 2 kvl)) dh)) (hdl (fx* hl dh))
+           (w1rows (if gpt ffl (fx* 2 ffl)))
+           (o-qkv (pad128 (fx* 2 d)))
+           (o-o (fx+ o-qkv (pad128 (fx* qkvl d))))
+           (o-w1 (fx+ o-o (pad128 (fx* d hdl))))
+           (o-w2 (fx+ o-w1 (pad128 (fx* w1rows d))))
+           (n-layer (round-up (fx+ o-w2 (fx* d ffl)) 512))
+           (v (ptmodel-vocab md))
+           (o-wpe (pad128 (fx* v d)))
+           (n-emb (round-up (if gpt (fx+ o-wpe (fx* (ptmodel-smax md) d)) (fx* v d)) 512))
+           (o-lm (pad128 d))
+           (n-head (round-up (if gpt d (fx+ o-lm (fx* v d))) 512)))
+      (map "d" d "h" h "kv" kv "ff" ff "dh" dh "hl" hl "kvl" kvl "ffl" ffl "gpt" gpt "tp" tp
+           "qkvl" qkvl "hdl" hdl "w1rows" w1rows "o-qkv" o-qkv "o-o" o-o "o-w1" o-w1 "o-w2" o-w2
+           "n-layer" n-layer "v" v "o-wpe" o-wpe "n-emb" n-emb "o-lm" o-lm "n-head" n-head
+           "smax" (ptmodel-smax md) "L" (ptmodel-layers md))))
+
+  ;; Builds the (name offset numel) layer entries of the unsharded layout.
+  (def- layout-layers ((l i64) (nlay i64) (ne i64) (nl i64) (acc (list any))) -> (list any)
+    (if (fx>= l nlay)
+      (reverse acc)
+      (layout-layers (fx+ l 1) nlay ne nl (cons (list (cat "layer" (str l)) (fx+ ne (fx* l nl)) nl) acc))))
+
+  ;; Unsharded flat layout: list of (name offset numel) for emb, each layer and head, in file order.
+  (def pt-full-layout ((md PtModel)) -> (list any)
+    (let* ((dm (dims md 1))
+           (ne (get dm "n-emb")) (nl (get dm "n-layer")) (nh (get dm "n-head")) (nlay (get dm "L")))
+      (append (list (list "emb" 0 ne))
+              (append (layout-layers 0 nlay ne nl nil)
+                      (list (list "head" (fx+ ne (fx* nlay nl)) nh))))))
+
+  ;; Total unsharded flat parameter elements (padded).
+  (def pt-full-n ((md PtModel)) -> i64
+    (let ((dm (dims md 1)))
+      (fx+ (get dm "n-emb") (fx+ (get dm "n-head") (fx* (get dm "L") (get dm "n-layer"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine record
+  ;; ---------------------------------------------------------------------------
+
+  ;; A live engine on one rank: st holds every slot, list, graph and plan (string-keyed map).
+  (struct PtEngine
+    (sess rt/RtSession) (rank i64) (world i64) (model PtModel) (opts PtOpts) (st any))
+
+  ;; Engine state lookup.
+  (def- g ((e PtEngine) (k str)) -> any (get (ptengine-st e) k))
+
+  ;; Dims lookup on a live engine.
+  (def- dv ((e PtEngine) (k str)) -> any (get (g e "dm") k))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Process groups
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates the NCCL world group (pg 0) and, for 'tp2dp2, the TP pairs {0,1},{2,3} (pg 1) and
+  ;; DP pairs {0,2},{1,3} (pg 2). Returns a map: world-pg tp-pg dp-pg tp tpr dp dpr.
+  (def pt-init-dist! ((sess rt/RtSession) (rank i64) (world i64) (strategy sym) (port i64) (tag str))
+    -> any (!io !fs !net !try)
+    (cond
+      ((fx<= world 1)
+       (map "world-pg" -1 "tp-pg" -1 "dp-pg" -1 "tp" 1 "tpr" 0 "dp" 1 "dpr" 0 "world" 1 "rank" 0))
+      (t
+       (let ((pg (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port tag 120000) "dist-init")))
+         (if (eq strategy 'tp2dp2)
+           (let* ((tpr (fxmod rank 2)) (dpr (fx/ rank 2))
+                  (_t (must (d4/rt-dist-split sess pg 1 dpr tpr) "split tp"))
+                  (_d (must (d4/rt-dist-split sess pg 2 tpr dpr) "split dp")))
+             (map "world-pg" pg "tp-pg" 1 "dp-pg" 2 "tp" 2 "tpr" tpr "dp" (fx/ world 2) "dpr" dpr
+                  "world" world "rank" rank))
+           (map "world-pg" pg "tp-pg" -1 "dp-pg" pg "tp" 1 "tpr" 0 "dp" world "dpr" rank
+                "world" world "rank" rank))))))
+
+  ;; Destroys the process groups created by pt-init-dist!.
+  (def pt-destroy-dist! ((sess rt/RtSession) (dist any)) -> any (!io !net !try)
+    (if (fx>= (get dist "tp-pg") 0)
+      (progn (must (rt/rt-dist-destroy sess 2) "destroy dp") (must (rt/rt-dist-destroy sess 1) "destroy tp"))
+      nil)
+    (if (fx>= (get dist "world-pg") 0) (must (rt/rt-dist-destroy sess (get dist "world-pg")) "destroy world") nil)
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parameter buffers
+  ;; ---------------------------------------------------------------------------
+
+  ;; One flat parameter buffer: kind 'emb 'layer 'head, local numel n; p f32 master (0 when only
+  ;; shards exist), w model copy used by kernels (bf16, or = p in f32 mode), g grad (model dtype),
+  ;; m/v moments (shard-sized under ZeRO-1); ZeRO-1 shards ps/gs/ws of ns elements (0 otherwise).
+  (struct PtBuf
+    (kind sym) (layer i64) (n i64) (p i64) (w i64) (g i64) (m i64) (v i64)
+    (ns i64) (ps i64) (gs i64) (ws i64))
+
+  ;; Allocates a zero-filled slot.
+  (def- zeros! ((sess rt/RtSession) (dt str) (n i64) (ctx str)) -> i64 (!io !net !try)
+    (must (rt/rt-fill sess dt n (if (or (equal dt "i64") (equal dt "i32")) 0 0.0)) ctx))
+
+  ;; Allocates an uninitialized slot.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64) (ctx str)) -> i64 (!io !net !try)
+    (must (cg/cg-alloc! sess dt n) ctx))
+
+  ;; Seed of logical tensor id under the run seed.
+  (def- tseed ((opts PtOpts) (id i64)) -> i64
+    (fx+ (fx* (fxand (ptopts-seed opts) 1048575) 1000003) id))
+
+  ;; Uniform init scale for std 0.02.
+  (def- wscale () -> f64 0.034641016151377546)
+
+  ;; Initializes rows [row-off, row-off+r) x all c columns of a global tensor into dst.
+  (def- init-rows! ((sess rt/RtSession) (dst any) (r i64) (c i64) (row-off i64) (seed i64) (scale f64) (bias f64))
+    -> any (!io !net !try)
+    (must (pt-init! sess dst r c c row-off 0 c seed scale bias) "init rows"))
+
+  ;; Initializes the local layer-l slice of every tensor into the f32 buffer p.
+  (def- init-layer! ((sess rt/RtSession) (dm any) (opts PtOpts) (l i64) (tpr i64) (p i64)) -> any (!io !net !try)
+    (let* ((d (get dm "d")) (dh (get dm "dh")) (h (get dm "h")) (kv (get dm "kv")) (ff (get dm "ff"))
+           (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl")) (hdl (get dm "hdl"))
+           (base (fx+ 100 (fx* l 16))) (ws (wscale))
+           (oq (get dm "o-qkv")) (oo (get dm "o-o")) (o1 (get dm "o-w1")) (o2 (get dm "o-w2")))
+      (init-rows! sess (at p 0) 1 d 0 (tseed opts base) 0.1 1.0)
+      (init-rows! sess (at p d) 1 d 0 (tseed opts (fx+ base 1)) 0.1 1.0)
+      (init-rows! sess (at p oq) hdl d (fx* tpr hdl) (tseed opts (fx+ base 2)) ws 0.0)
+      (init-rows! sess (at p (fx+ oq (fx* hdl d))) (fx* kvl dh) d (fx* tpr (fx* kvl dh)) (tseed opts (fx+ base 3)) ws 0.0)
+      (init-rows! sess (at p (fx+ oq (fx* (fx+ hdl (fx* kvl dh)) d))) (fx* kvl dh) d (fx* tpr (fx* kvl dh))
+                  (tseed opts (fx+ base 4)) ws 0.0)
+      (must (pt-init! sess (at p oo) d hdl hdl 0 (fx* tpr hdl) (fx* h dh) (tseed opts (fx+ base 5)) ws 0.0) "init wo")
+      (init-rows! sess (at p o1) ffl d (fx* tpr ffl) (tseed opts (fx+ base 6)) ws 0.0)
+      (if (get dm "gpt")
+        nil
+        (init-rows! sess (at p (fx+ o1 (fx* ffl d))) ffl d (fx* tpr ffl) (tseed opts (fx+ base 7)) ws 0.0))
+      (must (pt-init! sess (at p o2) d ffl ffl 0 (fx* tpr ffl) ff (tseed opts (fx+ base 8)) ws 0.0) "init w2")))
+
+  ;; Initializes the (replicated) embedding buffer.
+  (def- init-emb! ((sess rt/RtSession) (dm any) (opts PtOpts) (p i64)) -> any (!io !net !try)
+    (init-rows! sess (at p 0) (get dm "v") (get dm "d") 0 (tseed opts 1) (wscale) 0.0)
+    (if (get dm "gpt")
+      (init-rows! sess (at p (get dm "o-wpe")) (get dm "smax") (get dm "d") 0 (tseed opts 2) (wscale) 0.0)
+      nil))
+
+  ;; Initializes the (replicated) head buffer: final norm (+ untied LM head).
+  (def- init-head! ((sess rt/RtSession) (dm any) (opts PtOpts) (p i64)) -> any (!io !net !try)
+    (init-rows! sess (at p 0) 1 (get dm "d") 0 (tseed opts 9000) 0.1 1.0)
+    (if (get dm "gpt")
+      nil
+      (init-rows! sess (at p (get dm "o-lm")) (get dm "v") (get dm "d") 0 (tseed opts 9001) (wscale) 0.0)))
+
+  ;; Allocates and initializes one buffer for the chosen strategy and precision.
+  (def- make-buf! ((sess rt/RtSession) (dm any) (opts PtOpts) (dist any) (kind sym) (l i64)) -> PtBuf
+    (!io !net !try)
+    (let* ((n (cond ((eq kind 'emb) (get dm "n-emb")) ((eq kind 'head) (get dm "n-head")) (t (get dm "n-layer"))))
+           (bf (ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
+           (zero (eq (ptopts-strategy opts) 'zero1))
+           (world (get dist "world")) (rank (get dist "rank"))
+           (p (zeros! sess "f32" n "buf p")))
+      (cond
+        ((eq kind 'emb) (init-emb! sess dm opts p))
+        ((eq kind 'head) (init-head! sess dm opts p))
+        (t (init-layer! sess dm opts l (get dist "tpr") p)))
+      (if zero
+        (let* ((ns (fx/ n world))
+               (ps (alloc! sess "f32" ns "buf ps"))
+               (_c (must (cg/cg-copy-2d-slice! sess p ps 1 n (fx* rank ns) ns 0 ns) "shard copy"))
+               (w (if bf (alloc! sess "bf16" n "buf w") p))
+               (_w (if bf (must (xf/xf-cast! sess p w n) "cast w") nil))
+               (ws (if bf (alloc! sess "bf16" ns "buf ws") ps))
+               (_s (if bf (must (xf/xf-cast! sess ps ws ns) "cast ws") nil))
+               (_f (if bf (must (rt/rt-free sess p) "free temp p") nil)))
+          (make-ptbuf kind l n (if bf 0 p) w (zeros! sess adt n "buf g")
+                      (zeros! sess "f32" ns "buf m") (zeros! sess "f32" ns "buf v")
+                      ns ps (zeros! sess adt ns "buf gs") ws))
+        (let* ((w (if bf (alloc! sess "bf16" n "buf w") p))
+               (_w (if bf (must (xf/xf-cast! sess p w n) "cast w") nil)))
+          (make-ptbuf kind l n p w (zeros! sess adt n "buf g")
+                      (zeros! sess "f32" n "buf m") (zeros! sess "f32" n "buf v") 0 0 0 0)))))
+
+  ;; Builds emb, layer 0..L-1 and head buffers in order.
+  (def- make-bufs! ((sess rt/RtSession) (dm any) (opts PtOpts) (dist any)) -> (list PtBuf) (!io !net !try)
+    (append (list (make-buf! sess dm opts dist 'emb 0))
+            (append (make-layer-bufs! sess dm opts dist 0 (get dm "L") nil)
+                    (list (make-buf! sess dm opts dist 'head 0)))))
+
+  ;; Layer buffers [l, n).
+  (def- make-layer-bufs! ((sess rt/RtSession) (dm any) (opts PtOpts) (dist any) (l i64) (n i64) (acc (list PtBuf)))
+    -> (list PtBuf) (!io !net !try)
+    (if (fx>= l n) (reverse acc) (make-layer-bufs! sess dm opts dist (fx+ l 1) n (cons (make-buf! sess dm opts dist 'layer l) acc))))
+
+  ;; Buffer accessors on a live engine (bufs = emb, layers..., head).
+  (def- buf-emb ((e PtEngine)) -> PtBuf (car (g e "bufs")))
+  (def- buf-layer ((e PtEngine) (l i64)) -> PtBuf (nth (fx+ l 1) (g e "bufs")))
+  (def- buf-head ((e PtEngine)) -> PtBuf (nth (fx+ (dv e "L") 1) (g e "bufs")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Activations & scratch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates the recomputable activation set of one layer for m rows (bm sequences).
+  (def- alloc-act-set! ((sess rt/RtSession) (dm any) (adt str) (m i64) (bm i64) (s-len i64) (flash bool)) -> any
+    (!io !net !try)
+    (let* ((d (get dm "d")) (dh (get dm "dh")) (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
+           (rows (fx* bm (fx* hl s-len)))
+           (nq (fx* rows dh)) (nkv (fx* bm (fx* kvl (fx* s-len dh))))
+           (gpt (get dm "gpt"))
+           (base (map "q" (alloc! sess adt nq "q") "k" (alloc! sess adt nkv "k") "v" (alloc! sess adt nkv "v")
+                      "o" (alloc! sess adt nq "o")
+                      "om" (alloc! sess adt (fx* m (get dm "hdl")) "om") "x1" (alloc! sess "f32" (fx* m d) "x1")
+                      "h2" (alloc! sess adt (fx* m d) "h2") "inv2" (if gpt 0 (alloc! sess "f32" m "inv2"))
+                      "a1" (alloc! sess adt (fx* m (get dm "w1rows")) "a1") "a2" (alloc! sess adt (fx* m ffl) "a2"))))
+      (if flash
+        (put (put (put base "lse" (alloc! sess "f32" rows "lse")) "nrm" (alloc! sess "f32" (fx* 2 rows) "nrm")) "p" 0)
+        (put (put (put base "p" (alloc! sess adt (fx* rows s-len) "p")) "lse" 0) "nrm" 0))))
+
+  ;; Allocates the saved input of one layer (residual x, normed h1, inv_rms).
+  (def- alloc-input! ((sess rt/RtSession) (dm any) (adt str) (m i64)) -> any (!io !net !try)
+    (map "x" (alloc! sess "f32" (fx* m (get dm "d")) "x") "h1" (alloc! sess adt (fx* m (get dm "d")) "h1")
+         "inv1" (if (get dm "gpt") 0 (alloc! sess "f32" m "inv1"))))
+
+  ;; Copies every key of src into dst.
+  (def- merge-map ((dst any) (src any) (ks (list any))) -> any
+    (if (null ks) dst (merge-map (put dst (car ks) (get src (car ks))) src (cdr ks))))
+
+  ;; True iff layer l is activation-checkpointed.
+  (def- ckpt-p ((opts PtOpts) (l i64)) -> bool
+    (and (fx> (ptopts-ckpt-every opts) 0) (fx= (fxmod l (ptopts-ckpt-every opts)) 0)))
+
+  ;; Per-layer activation maps [l, n): inputs always saved; the rest saved or shared (checkpointed).
+  (def- alloc-acts! ((sess rt/RtSession) (dm any) (opts PtOpts) (adt str) (m i64) (bm i64) (shared any)
+                     (l i64) (n i64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= l n)
+      (reverse acc)
+      (let* ((inp (alloc-input! sess dm adt m))
+             (rest (if (ckpt-p opts l) shared (alloc-act-set! sess dm adt m bm (ptopts-seq opts) (ptopts-flash opts))))
+             (a (put (merge-map inp rest (map-keys rest)) "ckpt" (ckpt-p opts l))))
+        (alloc-acts! sess dm opts adt m bm shared (fx+ l 1) n (cons a acc)))))
+
+  ;; Allocates the shared scratch buffers (gradient temporaries, logits, data, RoPE tables).
+  (def- alloc-scratch! ((sess rt/RtSession) (dm any) (opts PtOpts) (adt str) (m i64) (bm i64) (b-local i64)) -> any (!io !fs !net !try)
+    (let* ((d (get dm "d"))
+           (dh (get dm "dh"))
+           (hl (get dm "hl"))
+           (kvl (get dm "kvl"))
+           (ffl (get dm "ffl"))
+           (s-len (ptopts-seq opts))
+           (rows (fx* bm (fx* hl s-len)))
+           (nq (fx* rows dh))
+           (nkv (fx* bm (fx* kvl (fx* s-len dh))))
+           (bf (ptopts-bf16 opts))
+           (flash (ptopts-flash opts))
+           (gpt (get dm "gpt"))
+           (nmicro (ptopts-n-micro opts))
+           (dx (alloc! sess "f32" (fx* m d) "dx"))
+           (dp (if flash 0 (alloc! sess "f32" (fx* rows s-len) "dP")))
+           (ids (zeros! sess "f32" 1 "dummy")))
+      (rt/rt-free sess ids)
+      (map "qkv"
+        (alloc! sess adt (fx* m (get dm "qkvl")) "qkv")
+        "ao"
+        (alloc! sess adt (fx* m d) "ao")
+        "mo"
+        (alloc! sess adt (fx* m d) "mo")
+        "logits"
+        (alloc! sess adt (fx* m (get dm "v")) "logits")
+        "nll"
+        (alloc! sess "f32" m "nll")
+        "loss"
+        (zeros! sess "f32" 1 "loss")
+        "loss1"
+        (if (fx> nmicro 1) (zeros! sess "f32" 1 "loss1") 0)
+        "one"
+        (if (fx> nmicro 1) (must (rt/rt-fill sess 'f32 1 1.0) "one") 0)
+        "dx"
+        dx
+        "dxl"
+        (if bf (alloc! sess "bf16" (fx* m d) "dxl") dx)
+        "dh"
+        (alloc! sess adt (fx* m d) "dh")
+        "da"
+        (alloc! sess adt (fx* m ffl) "da")
+        "dgu"
+        (alloc! sess adt (fx* m (get dm "w1rows")) "dgu")
+        "dom"
+        (alloc! sess adt (fx* m (get dm "hdl")) "dom")
+        "dO"
+        (alloc! sess adt nq "dO")
+        "dQ"
+        (alloc! sess "f32" nq "dQ")
+        "dK"
+        (alloc! sess "f32" nkv "dK")
+        "dV"
+        (alloc! sess "f32" nkv "dV")
+        "delta"
+        (alloc! sess "f32" rows "delta")
+        "dqkv"
+        (alloc! sess adt (fx* m (get dm "qkvl")) "dqkv")
+        "dP"
+        dp
+        "dS"
+        (cond
+          (flash 0)
+          (bf (alloc! sess "bf16" (fx* rows s-len) "dS"))
+          (t dp))
+        "ng"
+        (if bf (zeros! sess "f32" (fx* (fx+ (fx* 2 (get dm "L")) 1) d) "ng") 0)
+        "dE"
+        (if bf (zeros! sess "f32" (get dm "n-emb") "dE") 0)
+        "ids"
+        (zeros! sess "i64" (fx* b-local s-len) "ids")
+        "tgt"
+        (zeros! sess "i64" (fx* b-local s-len) "tgt")
+        "xL"
+        (alloc! sess "f32" (fx* m d) "xL")
+        "hf"
+        (alloc! sess adt (fx* m d) "hf")
+        "invf"
+        (if gpt 0 (alloc! sess "f32" m "invf")))))
+
+  ;; i64 little-endian bytes of xs (for rt-upload-bytes).
+  (def- i64-bytes-go ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (let* ((u (car xs)) (lo (fxand u 4294967295)) (hi (fxand (fxshr u 32) 4294967295)))
+        (i64-bytes-go (cdr xs) (cons (bytes-u32 hi) (cons (bytes-u32 lo) acc))))))
+
+  ;; Uploads an i64 list into a fresh slot.
+  (def- upload-i64-list! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+    (must (rt/rt-upload-bytes sess "i64" (length xs) (i64-bytes-go xs nil)) "upload i64"))
+
+  ;; Position ids s = row mod S for m rows.
+  (def- pos-list ((m i64) (s-len i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (pos-list m s-len (fx- i 1) (cons (fxmod i s-len) acc))))
+
+  ;; Fills NeoX RoPE cos/sin tables [smax, half] on the GPU (PyTorch f32 formula).
+  (def- pt-rope-table! ((sess rt/RtSession) (cos i64) (sin i64) (smax i64) (half i64) (theta f64)) -> any (!io !net !try)
+    (must (xf/xf-call! sess "PT_ROPE_TABLE" (list (str cos) (str sin) (str smax) (str half) (str theta))) "rope table"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel emitters (each call is one stream-ordered, graph-capturable launch)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Session of an engine.
+  (def- es ((e PtEngine)) -> rt/RtSession (ptengine-sess e))
+
+  ;; Scratch slot lookup.
+  (def- sc ((e PtEngine) (k str)) -> any (get (g e "sc") k))
+
+  ;; Activation map of layer l.
+  (def- act ((e PtEngine) (l i64)) -> any (nth l (g e "acts")))
+
+  ;; Y[m,n] = X[m,k] @ W[n,k]^T with epilogue ep ("none" | "gelu_aux" writing pre-activations to aux).
+  (def- lin-fwd! ((e PtEngine) (x any) (w any) (y any) (m i64) (n i64) (k i64) (ep str) (aux any)) -> any (!io !net !try)
+    (must (pt-lt-gemm! (es e) ep x w y m n k nil t 1.0 0.0 nil aux) (cat "lin fwd " ep)))
+
+  ;; dX[m,k] = dY[m,n] @ W[n,k] with epilogue ep ("none" | "dgelu" reading pre-activations from aux).
+  (def- lin-dx! ((e PtEngine) (dy any) (w any) (dx any) (m i64) (n i64) (k i64) (ep str) (aux any)) -> any (!io !net !try)
+    (must (pt-lt-gemm! (es e) ep dy w dx m k n nil nil 1.0 0.0 nil aux) (cat "lin dx " ep)))
+
+  ;; dW[n,k] += dY[m,n]^T @ X[m,k] (overwrites with beta=0 in single-fast mode; accumulates otherwise).
+  (def- lin-dw! ((e PtEngine) (dy any) (x any) (dw any) (m i64) (n i64) (k i64)) -> any (!io !net !try)
+    (let ((b (if (g e "fast") 0.0 1.0)))
+      (must (pt-lt-gemm! (es e) "none" dy x dw n k m t nil 1.0 b nil nil) "lin dw")))
+
+  ;; Fork/use/join helpers for intra-graph 2-stream dX || dW concurrency in single-fast mode.
+  (def- pt-fork! ((e PtEngine)) -> any (!io !net !try)
+    (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_FORK" nil) "pt fork") nil))
+  (def- pt-use-main! ((e PtEngine)) -> any (!io !net !try)
+    (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_USE" (list "0")) "pt use main") nil))
+  (def- pt-use-aux! ((e PtEngine)) -> any (!io !net !try)
+    (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_USE" (list "1")) "pt use aux") nil))
+  (def- pt-join! ((e PtEngine)) -> any (!io !net !try)
+    (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_JOIN" nil) "pt join") nil))
+
+  ;; Token of the f32 norm-weight gradient (layer l, element off; l = L is the final norm).
+  (def- ng-tok ((e PtEngine) (l i64) (off i64)) -> any
+    (cond
+      ((ptopts-bf16 (ptengine-opts e))
+       (at (sc e "ng") (fx+ (fx* l (fx* 2 (dv e "d"))) off)))
+      ((fx= l (dv e "L")) (at (ptbuf-g (buf-head e)) off))
+      (t (at (ptbuf-g (buf-layer e l)) off))))
+
+  ;; Norm backward with residual-gradient accumulation into dx (and its bf16 copy dxl).
+  (def- norm-bwd! ((e PtEngine) (dy any) (x any) (w any) (inv any) (dres any) (dw any)) -> any (!io !net !try)
+    (let* ((sess (es e)) (m (g e "m")) (d (dv e "d")) (bf (ptopts-bf16 (ptengine-opts e)))
+           (dx (sc e "dx")) (dx2 (if bf (sc e "dxl") nil)) (acc (not (g e "fast"))))
+      (cond
+        ((fx<= d 2048)
+         (must (pt-norm-bwd! sess (if (dv e "gpt") "ln" "rms") dy x w (if (dv e "gpt") nil inv) dres dx dx2 dw m d
+                             (ptmodel-eps (ptengine-model e)) acc) "norm bwd"))
+        ((dv e "gpt") (must (pt-ln-bwd! sess dy x w dres dx dx2 dw m d (ptmodel-eps (ptengine-model e)) acc) "ln bwd"))
+        (t (must (xf/xf-rmsnorm-bwd! sess dy x w inv dres dx dx2 dw m d acc) "rms bwd")))))
+
+  ;; Unfused attention (FA2 toggled off): per KV group j, batched GEMMs over (b, kv) pairs.
+  (def- bmm-attn-fwd! ((e PtEngine) (a any) (j i64) (grp i64)) -> any (!io !net !try)
+    (if (fx>= j grp)
+      nil
+      (let* ((sess (es e)) (s-len (ptopts-seq (ptengine-opts e))) (dh (dv e "dh"))
+             (bkv (fx* (g e "bm") (dv e "kvl"))) (ss (fx* s-len s-len)) (sd (fx* s-len dh))
+             (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
+        (must (xf/xf-gemm! sess (at (get a "q") (fx* j sd)) (get a "k") (at (sc e "dP") (fx* j ss)) bkv s-len s-len dh
+                           nil t dh dh s-len (fx* grp sd) sd (fx* grp ss) scale 0.0) "bmm qk")
+        (bmm-attn-fwd! e a (fx+ j 1) grp))))
+
+  ;; P @ V per KV group.
+  (def- bmm-attn-pv! ((e PtEngine) (a any) (j i64) (grp i64)) -> any (!io !net !try)
+    (if (fx>= j grp)
+      nil
+      (let* ((sess (es e)) (s-len (ptopts-seq (ptengine-opts e))) (dh (dv e "dh"))
+             (bkv (fx* (g e "bm") (dv e "kvl"))) (ss (fx* s-len s-len)) (sd (fx* s-len dh)))
+        (must (xf/xf-gemm! sess (at (get a "p") (fx* j ss)) (get a "v") (at (get a "o") (fx* j sd)) bkv s-len dh s-len
+                           nil nil s-len dh dh (fx* grp ss) sd (fx* grp sd) 1.0 0.0) "bmm pv")
+        (bmm-attn-pv! e a (fx+ j 1) grp))))
+
+  ;; Unfused attention backward part 1 per group: dP = dO V^T, dV += P^T dO.
+  (def- bmm-attn-bwd1! ((e PtEngine) (a any) (j i64) (grp i64)) -> any (!io !net !try)
+    (if (fx>= j grp)
+      nil
+      (let* ((sess (es e)) (s-len (ptopts-seq (ptengine-opts e))) (dh (dv e "dh"))
+             (bkv (fx* (g e "bm") (dv e "kvl"))) (ss (fx* s-len s-len)) (sd (fx* s-len dh)))
+        (must (xf/xf-gemm! sess (at (sc e "dO") (fx* j sd)) (get a "v") (at (sc e "dP") (fx* j ss)) bkv s-len s-len dh
+                           nil t dh dh s-len (fx* grp sd) sd (fx* grp ss) 1.0 0.0) "bmm dP")
+        (must (xf/xf-gemm! sess (at (get a "p") (fx* j ss)) (at (sc e "dO") (fx* j sd)) (sc e "dV") bkv s-len dh s-len
+                           t nil s-len dh dh (fx* grp ss) (fx* grp sd) sd 1.0 (if (fx> j 0) 1.0 0.0)) "bmm dV")
+        (bmm-attn-bwd1! e a (fx+ j 1) grp))))
+
+  ;; Unfused attention backward part 2 per group: dQ = scale dS K, dK += scale dS^T Q.
+  (def- bmm-attn-bwd2! ((e PtEngine) (a any) (j i64) (grp i64)) -> any (!io !net !try)
+    (if (fx>= j grp)
+      nil
+      (let* ((sess (es e)) (s-len (ptopts-seq (ptengine-opts e))) (dh (dv e "dh"))
+             (bkv (fx* (g e "bm") (dv e "kvl"))) (ss (fx* s-len s-len)) (sd (fx* s-len dh))
+             (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
+        (must (xf/xf-gemm! sess (at (sc e "dS") (fx* j ss)) (get a "k") (at (sc e "dQ") (fx* j sd)) bkv s-len dh s-len
+                           nil nil s-len dh dh (fx* grp ss) sd (fx* grp sd) scale 0.0) "bmm dQ")
+        (must (xf/xf-gemm! sess (at (sc e "dS") (fx* j ss)) (at (get a "q") (fx* j sd)) (sc e "dK") bkv s-len dh s-len
+                           t nil s-len dh dh (fx* grp ss) (fx* grp sd) sd scale (if (fx> j 0) 1.0 0.0)) "bmm dK")
+        (bmm-attn-bwd2! e a (fx+ j 1) grp))))
+
+  ;; Layer l part A: qkv projection, RoPE / head split, attention, head merge, output projection -> ao.
+  (def- emit-attn-fwd! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e))
+           (a (act e l))
+           (w (ptbuf-w (buf-layer e l)))
+           (m (g e "m"))
+           (bm (g e "bm"))
+           (s-len (ptopts-seq (ptengine-opts e)))
+           (d (dv e "d"))
+           (dh (dv e "dh"))
+           (hl (dv e "hl"))
+           (kvl (dv e "kvl"))
+           (qkvl (dv e "qkvl"))
+           (hdl (dv e "hdl"))
+           (qkv (sc e "qkv"))
+           (scale (f64/ 1.0 (f64sqrt (f64 dh))))
+           (rows (fx* bm (fx* hl s-len)))
+           (bshd (g e "bshd"))
+           (olay (if bshd 0 1))
+           (qld (if bshd hdl 0))
+           (kld (if bshd (fx* kvl dh) 0)))
+      (lin-fwd! e (get a "h1") (at w (dv e "o-qkv")) qkv m qkvl d "none" nil)
+      (cond
+        ((dv e "gpt")
+         (must (xf/xf-rope-fwd! sess (list qkv (at qkv hdl) (at qkv (fx* 2 hdl))) (list (get a "q") (get a "k") (get a "v"))
+                                nil nil bm s-len hl dh 0 0 qkvl 1 0 nil 0) "split qkv"))
+        ((and bshd (fx= (fxmod dh 8) 0))
+         (must (xf/xf-call! sess "PT_ROPE_GQA_FWD"
+                            (list (str qkv) (str (g e "cos")) (str (g e "sin"))
+                                  (str (get a "q")) (str (get a "k")) (str (get a "v"))
+                                  (str m) (str s-len) (str hl) (str kvl) (str dh)))
+               "rope gqa fwd"))
+        (t
+         (progn
+           (must (xf/xf-rope-fwd! sess (list qkv nil nil) (list (get a "q") nil nil) (g e "cos") (g e "sin")
+                                  bm s-len hl dh 1 0 qkvl olay qld nil 0) "rope q")
+           (must (xf/xf-rope-fwd! sess (list (at qkv hdl) (at qkv (fx+ hdl (fx* kvl dh))) nil) (list (get a "k") (get a "v") nil)
+                                  (g e "cos") (g e "sin") bm s-len kvl dh 1 0 qkvl olay kld nil 0) "rope kv"))))
+      (if (ptopts-flash (ptengine-opts e))
+        (cond
+          (bshd
+           (must (xf/xf-call! sess "FLASH_ATTN_TRAIN_FWD"
+                              (list (str (get a "q")) (str (get a "k")) (str (get a "v")) (str (get a "om"))
+                                    (str (get a "lse")) (str (get a "nrm"))
+                                    (str bm) (str hl) (str kvl) (str s-len) (str s-len) (str dh) (str scale) "1" "bshd"))
+                 "fa train fwd bshd"))
+          ((and (ptopts-bf16 (ptengine-opts e)) (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+           (must (fa/flash-attn-train-fwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (get a "lse")
+                                           (get a "nrm") bm hl kvl s-len s-len dh scale t) "fa train fwd"))
+          (t
+           (must (fa/flash-attn-fwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (get a "lse") (get a "nrm")
+                                     bm hl kvl s-len s-len dh scale t) "fa fwd")))
+        (progn
+          (bmm-attn-fwd! e a 0 (fx/ hl kvl))
+          (must (xf/xf-softmax-fwd! sess (sc e "dP") (get a "p") rows s-len 1.0 t s-len nil 0) "softmax")
+          (bmm-attn-pv! e a 0 (fx/ hl kvl))))
+      (if bshd
+        nil
+        (must (xf/xf-rope-fwd! sess (list (get a "o") nil nil) (list (get a "om") nil nil) nil nil bm s-len hl dh 0 1 0 0 hdl nil 0)
+              "merge heads"))
+      (lin-fwd! e (get a "om") (at w (dv e "o-o")) (sc e "ao") m d hdl "none" nil)))
+
+  ;; Layer l part B: x1 = x + ao, h2 = norm2(x1), MLP -> mo.
+  (def- emit-mlp-fwd! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (w (ptbuf-w (buf-layer e l))) (m (g e "m")) (d (dv e "d"))
+           (ffl (dv e "ffl")) (eps (ptmodel-eps (ptengine-model e))) (o1 (dv e "o-w1")))
+      (if (dv e "gpt")
+        (progn
+          (must (xf/xf-layernorm-fwd! sess (get a "x") (sc e "ao") nil (at w d) nil (get a "x1") (get a "h2") m d eps) "ln2")
+          (if (ptopts-fuse-epi (ptengine-opts e))
+            (lin-fwd! e (get a "h2") (at w o1) (get a "a2") m ffl d "gelu_aux" (get a "a1"))
+            (progn
+              (lin-fwd! e (get a "h2") (at w o1) (get a "a1") m ffl d "none" nil)
+              (must (xf/xf-gelu-fwd! sess (get a "a1") nil (get a "a2") m ffl t) "gelu"))))
+        (progn
+          (must (xf/xf-residual-rmsnorm-fwd! sess (get a "x") (sc e "ao") nil (at w d) (get a "x1") (get a "h2") (get a "inv2")
+                                             m d eps) "rms2")
+          (lin-fwd! e (get a "h2") (at w o1) (get a "a1") m (fx* 2 ffl) d "none" nil)
+          (must (cs/cs-swiglu-fwd! sess (get a "a1") (get a "a2") m ffl 0) "swiglu")))
+      (lin-fwd! e (get a "a2") (at w (dv e "o-w2")) (sc e "mo") m d ffl "none" nil)))
+
+  ;; Layer l part C: x_{l+1} = x1 + mo fused with the next norm (next layer's norm1 or the final norm).
+  (def- emit-next-norm! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (m (g e "m")) (d (dv e "d")) (eps (ptmodel-eps (ptengine-model e)))
+           (last (fx= l (fx- (dv e "L") 1)))
+           (nx (if last (sc e "xL") (get (act e (fx+ l 1)) "x")))
+           (nh (if last (sc e "hf") (get (act e (fx+ l 1)) "h1")))
+           (ni (if last (sc e "invf") (get (act e (fx+ l 1)) "inv1")))
+           (nw (if last (at (ptbuf-w (buf-head e)) 0) (at (ptbuf-w (buf-layer e (fx+ l 1))) 0))))
+      (if (dv e "gpt")
+        (must (xf/xf-layernorm-fwd! sess (get a "x1") (sc e "mo") nil nw nil nx nh m d eps) "ln next")
+        (must (xf/xf-residual-rmsnorm-fwd! sess (get a "x1") (sc e "mo") nil nw nx nh ni m d eps) "rms next"))))
+
+  ;; Embedding lookup (+ learned positions) and layer 0's input norm.
+  ;; In single-fast mode, catches up active embedding rows lazily to tstate[0] before lookup (exact AdamW).
+  (def- emit-emb-fwd! ((e PtEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a0 (act e 0)) (be (buf-emb e)) (we (ptbuf-w be)) (w0 (ptbuf-w (buf-layer e 0)))
+           (m (g e "m")) (d (dv e "d")) (v (dv e "v"))
+           (s-len (ptopts-seq (ptengine-opts e))) (eps (ptmodel-eps (ptengine-model e))))
+      (if (dv e "gpt")
+        (progn
+          (must (xf/xf-embed-fwd-v! sess we (g e "ids-mb") (at we (dv e "o-wpe")) (get a0 "x") m d s-len s-len nil
+                                    v (dv e "smax")) "embed")
+          (must (xf/xf-layernorm-fwd! sess (get a0 "x") nil nil (at w0 0) nil nil (get a0 "h1") m d eps) "ln1 0"))
+        (progn
+          (if (g e "fast")
+            (let ((o (ptengine-opts e)))
+              (must (xf/xf-call! sess "PT_EMB_LAZY_CATCHUP"
+                                 (list (str (ptbuf-p be)) (str (ptbuf-m be)) (str (ptbuf-v be)) (str we)
+                                       (str (g e "ids-mb")) (str (g e "efmask")) (str (g e "euniq"))
+                                       (str (g e "elast")) (str (g e "tstate")) (str (g e "ehist"))
+                                       (str m) (str d) (str v)
+                                       (str (ptopts-beta1 o)) (str (ptopts-beta2 o)) (str (ptopts-eps o))
+                                       (str (g e "ehist-cap"))))
+                    "emb lazy catchup"))
+            nil)
+          (must (xf/xf-embed-fwd-v! sess we (g e "ids-mb") nil (get a0 "x") m d s-len s-len nil v 0) "embed")
+          (must (xf/xf-rmsnorm-fwd! sess (get a0 "x") (at w0 0) (get a0 "h1") (get a0 "inv1") m d eps) "rms1 0")))))
+
+  ;; LM head forward + fused cross-entropy fwd/bwd + head backward into dx / dxl.
+  (def- emit-head! ((e PtEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (opts (ptengine-opts e)) (bf (ptopts-bf16 opts)) (m (g e "m")) (d (dv e "d")) (v (dv e "v"))
+           (bh (buf-head e)) (wh (ptbuf-w bh)) (gh (ptbuf-g bh)) (gpt (dv e "gpt"))
+           (lm-w (if gpt (ptbuf-w (buf-emb e)) (at wh (dv e "o-lm"))))
+           (logits (sc e "logits")) (hf (sc e "hf")) (nm (ptopts-n-micro opts))
+           (loss-tok (if (fx> nm 1) (sc e "loss1") (sc e "loss"))))
+      (lin-fwd! e hf lm-w logits m v d "none" nil)
+      (must (pt-xent! sess logits (g e "tgt-mb") logits (sc e "nll") loss-tok m v (f64/ 1.0 (f64 nm))) "xent")
+      (if (fx> nm 1)
+        (must (xf/xf-gemm! sess (sc e "loss1") (sc e "one") (sc e "loss") 1 1 1 1 nil nil -1 -1 -1 -1 -1 -1
+                           (f64/ 1.0 (f64 nm)) 1.0) "loss acc")
+        nil)
+      (pt-fork! e)
+      (lin-dx! e logits lm-w (sc e "dh") m v d "none" nil)
+      (norm-bwd! e (sc e "dh") (sc e "xL") (at wh 0) (sc e "invf") nil (ng-tok e (dv e "L") 0))
+      (pt-use-aux! e)
+      (cond
+        ((not gpt) (lin-dw! e logits hf (at gh (dv e "o-lm")) m v d))
+        (bf (must (xf/xf-gemm! sess logits hf (sc e "dE") 1 v d m t nil -1 -1 -1 -1 -1 -1 1.0 1.0) "tied lm dW"))
+        (t (lin-dw! e logits hf (ptbuf-g (buf-emb e)) m v d)))
+      (pt-join! e)
+      (if (and bf (not (g e "fast"))) (must (xf/xf-cast! sess (ng-tok e (dv e "L") 0) (at gh 0) d) "cast ngf") nil)))
+
+  ;; Layer l backward part D: MLP backward -> dh (partial under TP).
+  ;; In single-fast mode, overlaps w2.dw || (w2.dx + swiglu_bwd) and w1.dw || (w1.dx + norm2_bwd).
+  (def- emit-mlp-bwd! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (b (buf-layer e l)) (w (ptbuf-w b)) (gr (ptbuf-g b)) (m (g e "m")) (d (dv e "d"))
+           (ffl (dv e "ffl")) (dxl (sc e "dxl")) (da (sc e "da")) (dgu (sc e "dgu")) (gpt (dv e "gpt"))
+           (fused (and gpt (ptopts-fuse-epi (ptengine-opts e)))) (o1 (dv e "o-w1")) (o2 (dv e "o-w2"))
+           (fast (g e "fast")))
+      (pt-fork! e)
+      (if fused
+        (lin-dx! e dxl (at w o2) da m d ffl "dgelu" (get a "a1"))
+        (lin-dx! e dxl (at w o2) da m d ffl "none" nil))
+      (cond
+        (fused nil)
+        (gpt (must (xf/xf-gelu-bwd! sess (get a "a1") nil da dgu nil m ffl t nil) "gelu bwd"))
+        (t (must (cs/cs-swiglu-bwd! sess (get a "a1") da dgu m ffl 0) "swiglu bwd")))
+      (pt-use-aux! e)
+      (lin-dw! e dxl (get a "a2") (at gr o2) m d ffl)
+      (pt-join! e)
+      (let ((dp (if fused da dgu)) (rows1 (dv e "w1rows")))
+        (pt-fork! e)
+        (lin-dx! e dp (at w o1) (sc e "dh") m rows1 d "none" nil)
+        (if fast (norm-bwd! e (sc e "dh") (get a "x1") (at w d) (get a "inv2") (sc e "dx") (ng-tok e l d)) nil)
+        (pt-use-aux! e)
+        (lin-dw! e dp (get a "h2") (at gr o1) m rows1 d)
+        (pt-join! e))))
+
+  ;; Layer l backward part E: norm2 backward, attention backward -> dh (partial under TP).
+  ;; In single-fast mode, overlaps wo.dw || (wo.dx + fa_bwd + rope_bwd) and qkv.dw || (qkv.dx + norm1_bwd).
+  (def- emit-attn-bwd! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e))
+           (a (act e l))
+           (b (buf-layer e l))
+           (w (ptbuf-w b))
+           (gr (ptbuf-g b))
+           (m (g e "m"))
+           (bm (g e "bm"))
+           (s-len (ptopts-seq (ptengine-opts e)))
+           (d (dv e "d"))
+           (dh (dv e "dh"))
+           (hl (dv e "hl"))
+           (kvl (dv e "kvl"))
+           (qkvl (dv e "qkvl"))
+           (hdl (dv e "hdl"))
+           (dxl (sc e "dxl"))
+           (dqkv (sc e "dqkv"))
+           (scale (f64/ 1.0 (f64sqrt (f64 dh))))
+           (rows (fx* bm (fx* hl s-len)))
+           (fast (g e "fast"))
+           (bshd (g e "bshd"))
+           (ilay (if bshd 0 1))
+           (qld (if bshd hdl 0))
+           (kld (if bshd (fx* kvl dh) 0)))
+      (if fast nil (norm-bwd! e (sc e "dh") (get a "x1") (at w d) (get a "inv2") (sc e "dx") (ng-tok e l d)))
+      (pt-fork! e)
+      (lin-dx! e dxl (at w (dv e "o-o")) (sc e "dom") m d hdl "none" nil)
+      (if bshd
+        nil
+        (must (xf/xf-rope-fwd! sess (list (sc e "dom") nil nil) (list (sc e "dO") nil nil) nil nil bm s-len hl dh 0 0 hdl 1 0 nil 0)
+              "split dO"))
+      (if (ptopts-flash (ptengine-opts e))
+        (cond
+          (bshd
+           (must (xf/xf-call! sess "FLASH_ATTN_TRAIN_BWD"
+                              (list (str (get a "q")) (str (get a "k")) (str (get a "v")) (str (get a "om"))
+                                    (str (sc e "dom")) (str (get a "nrm")) (str (sc e "delta"))
+                                    (str (sc e "dQ")) (str (sc e "dK")) (str (sc e "dV"))
+                                    (str bm) (str hl) (str kvl) (str s-len) (str s-len) (str dh) (str scale) "1" "bshd"))
+                 "fa train bwd bshd"))
+          ((and (ptopts-bf16 (ptengine-opts e)) (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+           (must (fa/flash-attn-train-bwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (sc e "dO")
+                                           (get a "nrm") (sc e "delta") (sc e "dQ") (sc e "dK") (sc e "dV")
+                                           bm hl kvl s-len s-len dh scale t) "fa train bwd"))
+          (t
+           (must (fa/flash-attn-bwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (sc e "dO") (get a "nrm")
+                                     (sc e "delta") (sc e "dQ") (sc e "dK") (sc e "dV") bm hl kvl s-len s-len dh scale t)
+                 "fa bwd")))
+        (progn
+          (bmm-attn-bwd1! e a 0 (fx/ hl kvl))
+          (must (xf/xf-softmax-bwd! sess (get a "p") (sc e "dP") (sc e "dS") rows s-len 1.0) "softmax bwd")
+          (bmm-attn-bwd2! e a 0 (fx/ hl kvl))))
+      (cond
+        ((dv e "gpt")
+         (must (xf/xf-rope-bwd! sess (list (sc e "dQ") (sc e "dK") (sc e "dV")) (list dqkv (at dqkv hdl) (at dqkv (fx* 2 hdl)))
+                                nil nil bm s-len hl dh 0 1 0 0 qkvl nil 0) "merge dqkv"))
+        ((and bshd (fx= (fxmod dh 8) 0))
+         (must (xf/xf-call! sess "PT_ROPE_GQA_BWD"
+                            (list (str (sc e "dQ")) (str (sc e "dK")) (str (sc e "dV"))
+                                  (str (g e "cos")) (str (g e "sin")) (str dqkv)
+                                  (str m) (str s-len) (str hl) (str kvl) (str dh)))
+               "rope gqa bwd"))
+        (t
+         (progn
+           (must (xf/xf-rope-bwd! sess (list (sc e "dQ") nil nil) (list dqkv nil nil) (g e "cos") (g e "sin")
+                                  bm s-len hl dh 1 ilay qld 0 qkvl nil 0) "rope bwd q")
+           (must (xf/xf-rope-bwd! sess (list (sc e "dK") (sc e "dV") nil) (list (at dqkv hdl) (at dqkv (fx+ hdl (fx* kvl dh))) nil)
+                                  (g e "cos") (g e "sin") bm s-len kvl dh 1 ilay kld 0 qkvl nil 0) "rope bwd kv"))))
+      (pt-use-aux! e)
+      (lin-dw! e dxl (get a "om") (at gr (dv e "o-o")) m d hdl)
+      (pt-join! e)
+      (pt-fork! e)
+      (lin-dx! e dqkv (at w (dv e "o-qkv")) (sc e "dh") m qkvl d "none" nil)
+      (if fast (norm-bwd! e (sc e "dh") (get a "x") (at w 0) (get a "inv1") (sc e "dx") (ng-tok e l 0)) nil)
+      (pt-use-aux! e)
+      (lin-dw! e dqkv (get a "h1") (at gr (dv e "o-qkv")) m qkvl d)
+      (pt-join! e)))
+
+  ;; Layer l backward part F: norm1 backward and the bf16 copy of its norm-weight grads.
+  (def- emit-norm1-bwd! ((e PtEngine) (l i64)) -> any (!io !net !try)
+    (if (g e "fast")
+      nil
+      (let* ((a (act e l)) (b (buf-layer e l)) (d (dv e "d")))
+        (norm-bwd! e (sc e "dh") (get a "x") (at (ptbuf-w b) 0) (get a "inv1") (sc e "dx") (ng-tok e l 0))
+        (if (ptopts-bf16 (ptengine-opts e))
+          (must (xf/xf-cast! (es e) (ng-tok e l 0) (at (ptbuf-g b) 0) (fx* 2 d)) "cast ng")
+          nil))))
+
+  ;; Embedding (+ position) backward from dx and the bf16 grad copy.
+  (def- emit-emb-bwd! ((e PtEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (bf (ptopts-bf16 (ptengine-opts e))) (be (buf-emb e)) (m (g e "m")) (d (dv e "d"))
+           (s-len (ptopts-seq (ptengine-opts e))) (de (if bf (sc e "dE") (ptbuf-g be))))
+      (if (g e "fast")
+        (must (xf/xf-call! sess "OPTIM_TRAIN_EMBED_BWD"
+                           (list (str (sc e "dx")) (str (g e "ids-mb")) (str (g e "eprev")) (str de)
+                                 (str (g e "emask")) (str m) (str d) (str (dv e "v"))))
+              "embed bwd sparse")
+        (progn
+          (must (xf/xf-embed-bwd-v! sess (sc e "dx") (g e "ids-mb") de m d s-len s-len t (dv e "v")) "embed bwd")
+          (if (dv e "gpt")
+            (must (xf/xf-embed-bwd-v! sess (sc e "dx") (g e "pos") (at de (dv e "o-wpe")) m d s-len s-len t (dv e "smax")) "pos bwd")
+            nil)
+          (if bf (must (xf/xf-cast! sess de (ptbuf-g be) (dv e "n-emb")) "cast dE") nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Async NCCL (S11 per-group comm lanes) helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Launches an in-place all-reduce of slot h on group pg's comm lane after the compute stream's work so far.
+  (def- comm-ar! ((e PtEngine) (pg i64) (h i64) (op str)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (g e "e-ready") -2) "record ready")
+    (must (cst/nccl-allreduce-async! (es e) pg h h op (g e "e-ready") 0) "allreduce async"))
+
+  ;; Launches a reduce-scatter of slot in into shard slot out on the comm stream.
+  (def- comm-rs! ((e PtEngine) (pg i64) (in i64) (out i64) (op str)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (g e "e-ready") -2) "record ready")
+    (must (cst/nccl-reducescatter-async! (es e) pg in out op (g e "e-ready") 0) "reducescatter async"))
+
+  ;; Launches an all-gather of shard slot in into slot out on the comm stream.
+  (def- comm-ag! ((e PtEngine) (pg i64) (in i64) (out i64)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (g e "e-ready") -2) "record ready")
+    (must (cst/nccl-allgather-async! (es e) pg in out (g e "e-ready") 0) "allgather async"))
+
+  ;; Makes the compute stream wait (GPU-side) for everything queued on every comm lane (an event on the legacy
+  ;; comm stream -1 covers every async collective enqueued so far on any group).
+  (def- comm-join! ((e PtEngine)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (g e "e-done") -1) "record done")
+    (must (cst/stream-wait-event! (es e) -2 (g e "e-done")) "wait done"))
+
+  ;; Tensor-parallel sum of a row-parallel [m, d] partial, in place, stream-ordered with the surrounding kernels
+  ;; (stream 0: the daemon runs it on the TP group's comm lane joined both ways with the compute stream, so it
+  ;; never queues behind DP gradient buckets, which run on the DP group's own lane).
+  (def- comm-tp-ar! ((e PtEngine) (h i64)) -> any (!io !net !try)
+    (must (xf/xf-call! (es e) "PT_AR_RANGE" (list (str (get (g e "dist") "tp-pg")) (str h) (str (fx* (g e "m") (dv e "d")))
+                                                 "sum" "0")) "tp all-reduce"))
+
+  ;; Data-parallel gradient sync of one bucket (buffer): DDP all-reduce, ZeRO-1 reduce-scatter. Under TP every
+  ;; TP-replicated grad (embedding, head, each layer's norm weights) is also averaged over the TP pair, so
+  ;; nondeterministic producers (scatter atomics, per-rank cuBLASLt plans) can never make the two TP replicas of
+  ;; those parameters drift apart.
+  ;; Since persist-dist C2 every process group runs its async collectives on its OWN comm lane, so the TP and DP
+  ;; all-reduces of one buffer are no longer FIFO-ordered behind each other or behind the compute stream: every
+  ;; cross-group dependency is an explicit event (wait_eid / done_eid), never queue order (C5 fix of a TP2xDP2
+  ;; gradient race: the TP mean read the norm grads while the backward still wrote them and while the DP
+  ;; all-reduce rewrote them in place).
+  ;;   layer: TP mean of the norm grads first (waits for the compute stream), then the DP all-reduce of the whole
+  ;;          buffer waits for it (e-tp, recorded on the TP lane). The TP lane also carries the stream-ordered TP
+  ;;          activation all-reduces, which the compute stream waits for, so the TP lane must never wait for the
+  ;;          DP lane: then DP gradient traffic keeps overlapping the remaining backward.
+  ;;   head:  DP all-reduce now (done event e-dp); its TP mean is deferred to the embedding bucket (the last one),
+  ;;          so a large untied LM-head all-reduce never sits on the TP lane ahead of the backward's activation
+  ;;          all-reduces.
+  ;;   emb:   TP mean of the head (after the head's DP all-reduce, e-dp), DP all-reduce of the embedding
+  ;;          (re-recording e-dp), then its TP mean after it.
+  (def- bucket-sync! ((e PtEngine) (b PtBuf)) -> any (!io !net !try)
+    (let* ((sess (es e)) (dist (g e "dist")) (strat (ptopts-strategy (ptengine-opts e))) (gb (ptbuf-g b)))
+      (cond
+        ((eq strat 'zero1) (comm-rs! e (get dist "world-pg") gb (ptbuf-gs b) "mean"))
+        ((fx<= (get dist "dp") 1) nil)
+        ((fx<= (get dist "tp") 1) (comm-ar! e (get dist "dp-pg") gb "mean"))
+        ((eq (ptbuf-kind b) 'layer)
+         (progn (must (cst/event-record! sess (g e "e-ready") -2) "record ready")
+                (must (xf/xf-call! sess "PT_AR_RANGE" (list (str (get dist "tp-pg")) (str gb) (str (fx* 2 (dv e "d")))
+                                                            "mean" "1" (str (g e "e-ready")) (str (g e "e-tp"))))
+                      "tp ar norms")
+                (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (g e "e-tp") 0) "dp ar layer")))
+        ((eq (ptbuf-kind b) 'head)
+         (progn (must (cst/event-record! sess (g e "e-ready") -2) "record ready")
+                (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (g e "e-ready") (g e "e-dp"))
+                      "dp ar head")))
+        (t
+         (let ((hg (ptbuf-g (buf-head e))))
+           (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") hg hg "mean" (g e "e-dp") 0) "tp ar head")
+           (must (cst/event-record! sess (g e "e-ready") -2) "record ready")
+           (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (g e "e-ready") (g e "e-dp")) "dp ar emb")
+           (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") gb gb "mean" (g e "e-dp") 0) "tp ar emb"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Step plans: ('seg always thunk) runs on the compute stream (graph-capturable);
+  ;; ('load|'comm|'sync always (lambda (mb) ...)) runs on the host between segments.
+  ;; 'sync items (DP gradient traffic) run on the last micro-batch only.
+  ;; ---------------------------------------------------------------------------
+
+  ;; TP all-reduce item for scratch slot key (none without tensor parallelism).
+  (def- tp-items ((e PtEngine) (key str)) -> (list any)
+    (if (fx> (dv e "tp") 1) (list (list 'comm t (list 'tp-ar key))) nil))
+
+  ;; True iff this run synchronizes gradients across ranks.
+  (def- syncs-p ((e PtEngine)) -> bool
+    (or (eq (ptopts-strategy (ptengine-opts e)) 'zero1) (fx> (get (g e "dist") "dp") 1)))
+
+  ;; Bucket sync item for buffer b (overlap mode only).
+  (def- sync-items ((e PtEngine) (b PtBuf)) -> (list any)
+    (if (and (syncs-p e) (ptopts-overlap (ptengine-opts e))) (list (list 'sync nil (list 'bucket-sync b))) nil))
+
+  ;; ZeRO-1: compute-stream wait for the all-gather of buffer index i (0 = emb, L + 1 = head) issued by the
+  ;; previous optimizer step, so each layer's forward overlaps the remaining parameter all-gathers.
+  (def- ag-wait-items ((e PtEngine) (i i64)) -> (list any)
+    (let ((evs (g e "e-ag")))
+      (if (null evs) nil (list (list 'comm t (list 'ag-wait (nth i evs)))))))
+
+  ;; Forward items of layer l (recompute: checkpoint replay without the next-layer residual/norm).
+  (def- fwd-items ((e PtEngine) (l i64) (recompute bool)) -> (list any)
+    (append (list (list 'seg t (list 'attn-fwd l)))
+            (append (tp-items e "ao")
+                    (append (list (list 'seg t (list 'mlp-fwd l)))
+                            (if recompute
+                              nil
+                              (append (tp-items e "mo")
+                                      (append (ag-wait-items e (fx+ l 2))
+                                              (list (list 'seg t (list 'next-norm l))))))))))
+
+  ;; Backward items of layer l (checkpointed layers first replay their forward).
+  (def- bwd-items ((e PtEngine) (l i64)) -> (list any)
+    (append (if (get (act e l) "ckpt") (fwd-items e l t) nil)
+            (append (list (list 'seg t (list 'mlp-bwd l)))
+                    (append (tp-items e "dh")
+                            (append (list (list 'seg t (list 'attn-bwd l)))
+                                    (append (tp-items e "dh")
+                                            (append (list (list 'seg t (list 'norm1-bwd l)))
+                                                    (sync-items e (buf-layer e l)))))))))
+
+  ;; Forward items for layers [l, n).
+  (def- fwd-all ((e PtEngine) (l i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= l n) acc (fwd-all e (fx+ l 1) n (append acc (fwd-items e l nil)))))
+
+  ;; Backward items for layers l down to 0.
+  (def- bwd-all ((e PtEngine) (l i64) (acc (list any))) -> (list any)
+    (if (fx< l 0) acc (bwd-all e (fx- l 1) (append acc (bwd-items e l)))))
+
+  ;; Copies micro-batch mb's token rows into the fixed per-micro slots (and resets the loss sum at mb 0).
+  (def- load-micro! ((e PtEngine) (mb i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (m (g e "m")))
+      (must (xf/xf-call! sess "PT_COPY" (list (str (g e "ids-mb")) (at (sc e "ids") (fx* mb m)) (str m))) "load ids")
+      (must (xf/xf-call! sess "PT_COPY" (list (str (g e "tgt-mb")) (at (sc e "tgt") (fx* mb m)) (str m))) "load tgt")
+      (if (fx= mb 0) (must (xf/xf-zero! sess (sc e "loss") 1) "zero loss") nil)))
+
+  ;; Syncs every bucket (non-overlapped DDP / ZeRO-1: after the whole backward).
+  (def- sync-all! ((e PtEngine)) -> any (!io !net !try)
+    (each! (reverse (g e "bufs")) (lambda (b) (bucket-sync! e b))))
+
+  ;; One micro-batch: load, embedding, layers, head (+ its bwd), layer bwds with bucket syncs, embedding bwd.
+  (def- micro-items ((e PtEngine)) -> (list any)
+    (let ((nlay (dv e "L")))
+      (concat
+       (list (if (fx> (ptopts-n-micro (ptengine-opts e)) 1) (list (list 'load t (list 'load-micro))) nil)
+             (ag-wait-items e 0)
+             (ag-wait-items e 1)
+             (list (list 'seg t (list 'emb-fwd)))
+             (fwd-all e 0 nlay nil)
+             (list (list 'seg t (list 'head)))
+             (sync-items e (buf-head e))
+             (bwd-all e (fx- nlay 1) nil)
+             (list (list 'seg t (list 'emb-bwd)))
+             (sync-items e (buf-emb e))
+             (if (and (syncs-p e) (not (ptopts-overlap (ptengine-opts e))))
+               (list (list 'sync nil (list 'sync-all)))
+               nil)))))
+
+  ;; Optimizer lists of the engine ("main" or per-buffer lists when multi-tensor is off).
+  (def- opt-lists ((e PtEngine)) -> (list any) (g e "lists"))
+
+  ;; GRAD_NORM over every list (all but the last NO_FINALIZE unless final is nil: then all NO_FINALIZE).
+  (def- norm-lists! ((e PtEngine) (ls (list any)) (final bool)) -> any (!io !net !try)
+    (if (null ls)
+      nil
+      (let ((last (and final (null (cdr ls)))))
+        (must (co/optim-grad-norm! (es e) (car ls) (g e "state") (ptopts-clip (ptengine-opts e))
+                                   (co/optim-norm-flags nil (not last))) "grad norm")
+        (norm-lists! e (cdr ls) final))))
+
+  ;; AdamW over every list (all but the last NO_ADVANCE), clipped by the finalized norm, zeroing grads.
+  (def- adamw-lists! ((e PtEngine) (ls (list any))) -> any (!io !net !try)
+    (if (null ls)
+      nil
+      (let* ((o (ptengine-opts e)) (last (null (cdr ls)))
+             (fl (co/optim-flags (append (list 'use-norm 'decoupled 'zero-grad) (if last nil (list 'no-advance))))))
+        (must (co/optim-adamw! (es e) (car ls) (g e "state") (ptopts-lr o) (ptopts-beta1 o) (ptopts-beta2 o)
+                               (ptopts-eps o) (ptopts-wd o) fl) "adamw")
+        (adamw-lists! e (cdr ls)))))
+
+  ;; Zeroes the f32 gradient scratch (bf16 mode: norm-weight and embedding grads).
+  (def- zero-scratch! ((e PtEngine)) -> any (!io !net !try)
+    (if (ptopts-bf16 (ptengine-opts e))
+      (progn (must (xf/xf-zero! (es e) (sc e "ng") (fx* (fx+ (fx* 2 (dv e "L")) 1) (dv e "d"))) "zero ng")
+             (must (xf/xf-zero! (es e) (sc e "dE") (dv e "n-emb")) "zero dE"))
+      nil))
+
+  ;; Accumulates sum(g^2) of the TP-replicated gradients (embedding, head, layer norms) into nrep.
+  (def- sumsq-replicated! ((e PtEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (nrep (g e "nrep")))
+      (must (cg/cg-copy-into! sess (g e "zero2") nrep) "zero nrep")
+      (must (pt-sumsq! sess (ptbuf-g (buf-emb e)) (dv e "n-emb") nrep) "sumsq emb")
+      (must (pt-sumsq! sess (ptbuf-g (buf-head e)) (dv e "n-head") nrep) "sumsq head")
+      (each! (range 0 (dv e "L"))
+             (lambda (l) (must (pt-sumsq! sess (ptbuf-g (buf-layer e l)) (fx* 2 (dv e "d")) nrep) "sumsq norms")))))
+
+  ;; ZeRO-1: all-gathers every updated bf16 parameter shard on the comm stream, recording one event per
+  ;; buffer that the next step's forward waits on just before first reading that buffer.
+  (def- all-gather-params! ((e PtEngine)) -> any (!io !net !try)
+    (let ((pg (get (g e "dist") "world-pg")))
+      (each! (range 0 (length (g e "bufs")))
+             (lambda (i) (let ((b (nth i (g e "bufs"))))
+                           (comm-ag! e pg (ptbuf-ws b) (ptbuf-w b))
+                           (must (cst/event-record! (es e) (nth i (g e "e-ag")) -1) "record ag"))))))
+
+  ;; Optimizer step items for the strategy.
+  (def- opt-items ((e PtEngine)) -> (list any)
+    (let* ((strat (ptopts-strategy (ptengine-opts e))) (dist (g e "dist")) (multi (fx> (get dist "world") 1)))
+      (concat
+       (list
+        (if multi (list (list 'comm t (list 'comm-join))) nil)
+        (cond
+          ((eq strat 'zero1)
+           (list (list 'seg t (list 'z1-norm))
+                 (list 'sync nil (list 'z1-ar (get dist "world-pg")))
+                 (list 'seg t (list 'z1-step))
+                 (list 'sync nil (list 'z1-ag))))
+          ((eq strat 'tp2dp2)
+           (list (list 'seg t (list 'tp2-norm))
+                 (list 'comm t (list 'tp2-ar (get dist "tp-pg")))
+                 (list 'seg t (list 'tp2-step))))
+          (t
+           (list (list 'seg t (list 'plain-step)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan compilation (CUDA Graph capture of segment runs) and execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Executes one data-encoded segment op (captured into CUDA Graphs or run eagerly).
+  (def- run-seg-op! ((e PtEngine) (op (list any))) -> any (!io !net !try)
+    (let ((tag (car op)))
+      (cond
+        ((eq tag 'attn-fwd) (emit-attn-fwd! e (nth 1 op)))
+        ((eq tag 'mlp-fwd) (emit-mlp-fwd! e (nth 1 op)))
+        ((eq tag 'next-norm) (emit-next-norm! e (nth 1 op)))
+        ((eq tag 'mlp-bwd) (emit-mlp-bwd! e (nth 1 op)))
+        ((eq tag 'attn-bwd) (emit-attn-bwd! e (nth 1 op)))
+        ((eq tag 'norm1-bwd) (emit-norm1-bwd! e (nth 1 op)))
+        ((eq tag 'emb-fwd) (emit-emb-fwd! e))
+        ((eq tag 'head) (emit-head! e))
+        ((eq tag 'emb-bwd) (emit-emb-bwd! e))
+        ((eq tag 'z1-norm)
+         (norm-lists! e (opt-lists e) nil)
+         (must (pt-norm-export! (es e) (g e "state") (g e "nbuf")) "norm export"))
+        ((eq tag 'z1-step)
+         (must (pt-norm-dummy! (es e) (g e "nbuf") 0 (g e "z")) "norm dummy")
+         (norm-lists! e (list (g e "zlist")) t)
+         (adamw-lists! e (opt-lists e))
+         (must (co/optim-zero! (es e) (g e "glist")) "zero full grads")
+         (zero-scratch! e))
+        ((eq tag 'tp2-norm)
+         (norm-lists! e (opt-lists e) nil)
+         (must (pt-norm-export! (es e) (g e "state") (g e "nbuf")) "norm export")
+         (sumsq-replicated! e))
+        ((eq tag 'tp2-step)
+         (must (pt-norm-dummy! (es e) (g e "nbuf") (g e "nrep") (g e "z")) "norm dummy")
+         (norm-lists! e (list (g e "zlist")) t)
+         (adamw-lists! e (opt-lists e))
+         (zero-scratch! e))
+        ((eq tag 'plain-step)
+         (if (g e "fast")
+           (let* ((sess (es e)) (o (ptengine-opts e)) (st (g e "tstate")) (sid (g e "tspans"))
+                  (be (buf-emb e)) (d (dv e "d")) (v (dv e "v")) (m (g e "m")))
+             (must (xf/xf-opt-begin! sess st (ptopts-lr o) (ptopts-beta1 o) (ptopts-beta2 o)) "opt begin")
+             (must (xf/xf-call! sess "PT_EMB_HIST_PUSH"
+                                (list (str st) (str (g e "ehist")) (str (ptopts-lr o)) (str (ptopts-wd o))
+                                      (str (g e "ehist-cap"))))
+                   "emb hist push")
+             (pt-fork! e)
+             (must (xf/xf-call! sess "OPTIM_TRAIN_SPAN_SUMSQ" (list sid (str st))) "span sumsq")
+             (pt-use-aux! e)
+             (must (xf/xf-call! sess "OPTIM_TRAIN_EMBED_SUMSQ"
+                                (list (str (sc e "dE")) (str (g e "ids-mb")) (str m)
+                                      (str d) (str v) (str st)))
+                   "embed sumsq")
+             (pt-join! e)
+             (pt-fork! e)
+             (must (xf/xf-call! sess "OPTIM_TRAIN_SPAN_ADAMW"
+                                (list sid (str st) (str (ptopts-lr o)) (str (ptopts-beta1 o)) (str (ptopts-beta2 o))
+                                      (str (ptopts-eps o)) (str (ptopts-wd o)) (str (ptopts-clip o))))
+                   "span adamw")
+             (pt-use-aux! e)
+             (must (xf/xf-call! sess "PT_EMB_LAZY_STEP"
+                                (list (str (ptbuf-p be)) (str (sc e "dE")) (str (ptbuf-m be)) (str (ptbuf-v be))
+                                      (str (ptbuf-w be)) (str (g e "euniq")) (str (g e "elast")) (str st)
+                                      (str m) (str d) (str v) (str (ptopts-lr o)) (str (ptopts-wd o))
+                                      (str (ptopts-beta1 o)) (str (ptopts-beta2 o)) (str (ptopts-eps o))
+                                      (str (ptopts-clip o))))
+                   "emb lazy step")
+             (pt-join! e))
+           (progn
+             (norm-lists! e (opt-lists e) t)
+             (adamw-lists! e (opt-lists e))
+             (zero-scratch! e))))
+        (t nil))))
+
+  ;; Executes one data-encoded host/comm op for micro-batch mb.
+  (def- run-host-op! ((e PtEngine) (op (list any)) (mb i64)) -> any (!io !net !try)
+    (let ((tag (car op)))
+      (cond
+        ((eq tag 'tp-ar) (comm-tp-ar! e (sc e (nth 1 op))))
+        ((eq tag 'bucket-sync) (bucket-sync! e (nth 1 op)))
+        ((eq tag 'ag-wait) (must (cst/stream-wait-event! (es e) -2 (nth 1 op)) "wait ag"))
+        ((eq tag 'load-micro) (load-micro! e mb))
+        ((eq tag 'sync-all) (sync-all! e))
+        ((eq tag 'comm-join) (comm-join! e))
+        ((eq tag 'z1-ar) (comm-ar! e (nth 1 op) (g e "nbuf") "sum") (comm-join! e))
+        ((eq tag 'z1-ag) (all-gather-params! e))
+        ((eq tag 'tp2-ar)
+         (comm-ar! e (nth 1 op) (g e "nbuf") "sum")
+         (must (cst/nccl-allreduce-async! (es e) (nth 1 op) (g e "nrep") (g e "nrep") "mean" 0 0) "tp ar nrep")
+         (comm-join! e))
+        (t nil))))
+
+  ;; Calls every segment op of a segment group.
+  (def- run-thunks! ((e PtEngine) (ts (list any))) -> any (!io !net !try)
+    (if (null ts) nil (progn (run-seg-op! e (car ts)) (run-thunks! e (cdr ts)))))
+
+  ;; Captures a segment group into a graph when the budget allows and the runtime has a free graph slot
+  ;; (CGRAPH_BEGIN fails cleanly otherwise); else replays it eagerly. Returns (compiled-item . used).
+  (def- flush-group! ((e PtEngine) (grp (list any)) (used i64) (budget i64)) -> (pair any i64) (!io !net !try)
+    (if (and (ptopts-graphs (ptengine-opts e)) (fx< used budget) (eq (car (cg/cg-begin! (es e))) 'ok))
+      (progn
+        (run-thunks! e grp)
+        (cons (list 'graph (must (cg/cg-end! (es e)) "graph end")) (fx+ used 1)))
+      (cons (list 'eager grp) used)))
+
+  ;; Groups consecutive segments and captures them; host items pass through unchanged.
+  (def- compile-go! ((e PtEngine) (items (list any)) (grp (list any)) (used i64) (budget i64) (acc (list any)))
+    -> (pair (list any) i64) (!io !net !try)
+    (cond
+      ((null items)
+       (if (null grp)
+         (cons (reverse acc) used)
+         (let ((r (flush-group! e (reverse grp) used budget))) (cons (reverse (cons (car r) acc)) (cdr r)))))
+      ((eq (car (car items)) 'seg)
+       (compile-go! e (cdr items) (cons (nth 2 (car items)) grp) used budget acc))
+      ((null grp)
+       (compile-go! e (cdr items) nil used budget (cons (car items) acc)))
+      (t
+       (let ((r (flush-group! e (reverse grp) used budget)))
+         (compile-go! e (cdr items) nil (cdr r) budget (cons (car items) (cons (car r) acc)))))))
+
+  ;; Executes compiled (or raw) items for micro-batch mb; mode 'full, 'compute (no DP gradient traffic).
+  (def- run-items! ((e PtEngine) (items (list any)) (mb i64) (last bool) (mode sym)) -> any (!io !net !try)
+    (if (null items)
+      nil
+      (let* ((it (car items)) (k (car it)))
+        (cond
+          ((eq k 'graph) (must (cg/cg-run! (es e) (nth 1 it) nil 1) "graph run"))
+          ((eq k 'eager) (run-thunks! e (nth 1 it)))
+          ((eq k 'seg) (run-seg-op! e (nth 2 it)))
+          ((eq k 'load) (run-host-op! e (nth 2 it) mb))
+          ((eq k 'comm) (if (or (nth 1 it) last) (run-host-op! e (nth 2 it) mb) nil))
+          ((eq k 'sync) (if (and last (eq mode 'full)) (run-host-op! e (nth 2 it) mb) nil))
+          (t nil))
+        (run-items! e (cdr items) mb last mode))))
+
+  ;; Runs all micro-batches then the optimizer, automatically flushing and rebasing the lazy embedding history
+  ;; before it reaches ehist-cap - 1 so both CUDA Graph and eager training support unlimited steps.
+  (def- run-step! ((e PtEngine) (micro (list any)) (opt (list any)) (mode sym)) -> any (!io !net !try)
+    (let ((nm (ptopts-n-micro (ptengine-opts e))))
+      (cond
+        ((and (g e "fast") (eq mode 'full) (fx= nm 1)
+              (fx= (len micro) 1) (null opt) (eq (car (car micro)) 'graph))
+         (let* ((gid (nth 1 (car micro)))
+                (r (cg/cg-run! (es e) gid nil 1)))
+           (cond
+             ((eq (car r) 'ok) nil)
+             ((s/contains (str (cdr r)) "EMB_HIST_FULL")
+              (progn
+                (pt-flush-emb! e)
+                (must (cg/cg-run! (es e) gid nil 1) "graph run after emb flush")))
+             (t (error (cat "llm_pretrain_4gpu [graph run]: " (str (cdr r))))))))
+        (t
+         (if (g e "fast")
+           (let ((rs (int (must (xf/xf-call! (es e) "PT_EMB_HIST_STEPS" (list (str (g e "ehist"))))
+                                "emb hist steps"))))
+             (if (fx>= rs (fx- (g e "ehist-cap") 1))
+               (pt-flush-emb! e)
+               nil))
+           nil)
+         (each! (range 0 nm) (lambda (mb) (run-items! e micro mb (fx= mb (fx- nm 1)) mode)))
+         (run-items! e opt 0 t mode)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Optimizer tuple of a buffer: AMP (master grad m v model) or ADAM (param grad m v), shards under ZeRO-1.
+  (def- buf-tuple ((b PtBuf) (bf bool) (zero bool)) -> (list i64)
+    (let ((p (if zero (ptbuf-ps b) (ptbuf-p b))) (gr (if zero (ptbuf-gs b) (ptbuf-g b)))
+          (w (if zero (ptbuf-ws b) (ptbuf-w b))))
+      (if bf (list p gr (ptbuf-m b) (ptbuf-v b) w) (list p gr (ptbuf-m b) (ptbuf-v b)))))
+
+  ;; Packs one S9 list.
+  (def- pack! ((sess rt/RtSession) (kind str) (tuples (list any))) -> any (!io !net !try)
+    (must (co/optim-pack-list! sess kind tuples nil 0) (cat "pack " kind)))
+
+  ;; Raises unless the configuration divides evenly over the mesh.
+  (def- validate! ((md PtModel) (opts PtOpts) (dist any)) -> any !io
+    (let* ((tp (get dist "tp")) (dp (get dist "dp")) (bl (fx/ (ptopts-b-global opts) dp)))
+      (cond
+        ((not (fx= (fxmod (ptopts-b-global opts) dp) 0)) (error "b-global must divide by the DP degree"))
+        ((not (fx= (fxmod bl (ptopts-n-micro opts)) 0)) (error "local batch must divide by n-micro"))
+        ((not (fx= (fxmod (ptmodel-dim md) (ptmodel-heads md)) 0)) (error "dim must divide by heads"))
+        ((not (fx= (fxmod (ptmodel-heads md) (ptmodel-kv-heads md)) 0)) (error "heads must divide by kv-heads"))
+        ((or (not (fx= (fxmod (ptmodel-kv-heads md) tp) 0)) (not (fx= (fxmod (ptmodel-ffn md) (fx* 8 tp)) 0)))
+         (error "kv-heads and ffn/8 must divide by the TP degree"))
+        ((fx> (ptopts-seq opts) (ptmodel-smax md)) (error "seq exceeds smax"))
+        ((and (eq (ptopts-strategy opts) 'tp2dp2) (not (fx= tp 2))) (error "tp2dp2 needs a 4-rank TP x DP mesh"))
+        ((and (eq (ptopts-strategy opts) 'zero1) (fx< (get dist "world") 2)) (error "zero1 needs world > 1"))
+        ((and (eq (ptopts-strategy opts) 'zero1) (not (fx= (fxmod 512 (get dist "world")) 0)))
+         (error "zero1 needs a world size dividing the 512-element buffer padding (2 or 4)"))
+        ((and (eq (ptopts-strategy opts) 'zero1) (fx> (fx+ (ptmodel-layers md) 4) 63))
+         (error "zero1 needs layers + 4 <= 63 CUDA events"))
+        ((fx< (ptopts-n-micro opts) 1) (error "n-micro must be >= 1"))
+        (t t))))
+
+  ;; Builds one OPTIM_TRAIN_SPANS 9-token descriptor (p g m v shadow count gkind mask rowlen).
+  (def- span-rec ((p any) (gr any) (m any) (v any) (sh any) (cnt i64) (gkind i64) (mask any) (rowlen i64)) -> (list str)
+    (list (xf/xf-tok p) (xf/xf-tok gr) (xf/xf-tok m) (xf/xf-tok v) (xf/xf-tok sh)
+          (str cnt) (str gkind) (if (null mask) "0" (xf/xf-tok mask)) (str rowlen)))
+
+  ;; Builds OPTIM_TRAIN_SPANS descriptors for layer l (norms f32 + 4 bf16 weight matrices).
+  (def- layer-span-recs ((dm any) (b PtBuf) (ng i64) (l i64)) -> (list (list str))
+    (let* ((d (get dm "d")) (p (ptbuf-p b)) (gr (ptbuf-g b)) (m (ptbuf-m b)) (v (ptbuf-v b)) (w (ptbuf-w b))
+           (oq (get dm "o-qkv")) (oo (get dm "o-o")) (o1 (get dm "o-w1")) (o2 (get dm "o-w2"))
+           (nq (fx* (get dm "qkvl") d)) (no (fx* d (get dm "hdl")))
+           (n1 (fx* (get dm "w1rows") d)) (n2 (fx* d (get dm "ffl"))))
+      (list (span-rec (at p 0) (at ng (fx* l (fx* 2 d))) (at m 0) (at v 0) (at w 0) (fx* 2 d) 0 nil 0)
+            (span-rec (at p oq) (at gr oq) (at m oq) (at v oq) (at w oq) nq 1 nil 0)
+            (span-rec (at p oo) (at gr oo) (at m oo) (at v oo) (at w oo) no 1 nil 0)
+            (span-rec (at p o1) (at gr o1) (at m o1) (at v o1) (at w o1) n1 1 nil 0)
+            (span-rec (at p o2) (at gr o2) (at m o2) (at v o2) (at w o2) n2 1 nil 0))))
+
+  ;; Collects layer spans for l..n-1.
+  (def- all-layer-spans ((dm any) (bufs (list PtBuf)) (ng i64) (l i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= l n) acc
+      (all-layer-spans dm bufs ng (fx+ l 1) n (append acc (layer-span-recs dm (nth (fx+ l 1) bufs) ng l)))))
+
+  ;; Splits at most n items off xs -> (cons taken rest).
+  (def- take-spans ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs)
+      (take-spans (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Registers span chunks (<= 16 per RPC) into OPTIM_TRAIN_SPANS list sid.
+  (def- register-spans-go! ((sess rt/RtSession) (sid str) (spans (list any)) (first i64)) -> any (!io !net !try)
+    (if (null spans) nil
+      (let* ((chunk (take-spans spans 16 nil))
+             (head (car chunk)) (rest (cdr chunk))
+             (flat (concat head)))
+        (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS" (append (list sid (str first) (str (length head))) flat))
+              "train spans")
+        (register-spans-go! sess sid rest (fx+ first (length head))))))
+
+  ;; Builds and packs the OPTIM_TRAIN_SPANS list for single-fast BF16 Llama mode (omits emb, handled by PT_EMB_LAZY_*).
+  (def- make-train-spans! ((sess rt/RtSession) (dm any) (bufs (list PtBuf)) (scr any) (emask i64)) -> str (!io !net !try)
+    (let* ((d (get dm "d")) (v (get dm "v")) (nl (get dm "L")) (_em emask)
+           (bh (nth (fx+ nl 1) bufs)) (ng (get scr "ng")) (ol (get dm "o-lm"))
+           (s-fn (span-rec (at (ptbuf-p bh) 0) (at ng (fx* nl (fx* 2 d))) (at (ptbuf-m bh) 0)
+                           (at (ptbuf-v bh) 0) (at (ptbuf-w bh) 0) d 0 nil 0))
+           (s-lm (span-rec (at (ptbuf-p bh) ol) (at (ptbuf-g bh) ol) (at (ptbuf-m bh) ol)
+                           (at (ptbuf-v bh) ol) (at (ptbuf-w bh) ol) (fx* v d) 1 nil 0))
+           (spans (append (all-layer-spans dm bufs ng 0 nl nil) (list s-fn s-lm)))
+           (sid (s/trim (str (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_NEW" (list (str (length spans)))) "spans new")))))
+      (register-spans-go! sess sid spans 0)
+      (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_PACK" (list sid)) "spans pack")
+      sid))
+
+  ;; Zeroes every gradient, shard gradient, f32 scratch and the loss (after the warm-up pass).
+  (def- reset-grads! ((e PtEngine)) -> any (!io !net !try)
+    (let ((sess (es e)))
+      (each! (g e "bufs")
+             (lambda (b) (progn (must (xf/xf-zero! sess (ptbuf-g b) (ptbuf-n b)) "zero g")
+                                (if (fx> (ptbuf-gs b) 0) (must (xf/xf-zero! sess (ptbuf-gs b) (ptbuf-ns b)) "zero gs") nil))))
+      (zero-scratch! e)
+      (if (g e "fast")
+        (progn
+          (must (xf/xf-zero! sess (g e "emask") (fx/ (fx+ (dv e "v") 31) 32)) "zero emask")
+          (let ((neg (must (rt/rt-fill sess 'i64 (g e "m") -1) "fill eprev")))
+            (must (cg/cg-copy-into! sess neg (g e "eprev")) "copy eprev")
+            (must (rt/rt-free sess neg) "free eprev"))
+          (must (xf/xf-zero! sess (g e "efmask") (fx/ (fx+ (dv e "v") 31) 32)) "zero efmask")
+          (must (xf/xf-zero! sess (g e "euniq") (fx+ (g e "m") 1)) "zero euniq")
+          (must (xf/xf-zero! sess (g e "elast") (dv e "v")) "zero elast")
+          (must (xf/xf-zero! sess (g e "ehist") (fx* 4 (g e "ehist-cap"))) "zero ehist")
+          (must (xf/xf-zero! sess (g e "tstate") 8) "zero tstate"))
+        nil)
+      (must (xf/xf-zero! sess (sc e "loss") 1) "zero loss")))
+
+  ;; Builds a ready-to-train engine with an explicit lazy-embedding history epoch capacity (>= 2, <= 1048576).
+  (def pt-engine-new-cap! ((sess rt/RtSession) (dist any) (md PtModel) (opts PtOpts) (ehist-cap i64)) -> PtEngine
+    (!io !fs !fs-ro !net !try)
+    (if (or (fx< ehist-cap 2) (fx> ehist-cap 1048576))
+      (error "llm_pretrain_4gpu: ehist-cap must be in [2, 1048576]")
+      nil)
+    (validate! md opts dist)
+    (must (rt/rt-epoch-push sess) "epoch push")
+    (let ((depth (info-int sess "epoch_depth")))
+      (pt-engine-build! sess dist md opts depth ehist-cap)))
+
+  ;; Builds a ready-to-train engine: buffers, activations, optimizer lists, then one eager warm-up pass
+  ;; of the micro-batch plan (cuBLASLt plans, modules) and CUDA Graph capture of every segment run.
+  ;; Every slot lives in a runtime epoch pushed here and popped by pt-engine-free!, so engines must be freed
+  ;; in LIFO order and callers must not keep slots allocated while an engine is alive past its free.
+  (def pt-engine-new! ((sess rt/RtSession) (dist any) (md PtModel) (opts PtOpts)) -> PtEngine
+    (!io !fs !fs-ro !net !try)
+    (pt-engine-new-cap! sess dist md opts 65536))
+
+  ;; Builds the engine inside the epoch pushed by pt-engine-new! (depth = that epoch's depth).
+  (def- pt-engine-build! ((sess rt/RtSession) (dist any) (md PtModel) (opts PtOpts) (depth i64) (ehist-cap i64)) -> PtEngine
+    (!io !fs !fs-ro !net !try)
+    (must (pt-rt-prepare! sess) "pt prepare")
+    (must (fa/flash-attn-prepare! sess) "fa prepare")
+    (let* ((world (get dist "world")) (tp (get dist "tp")) (dp (get dist "dp"))
+           (strat (ptopts-strategy opts)) (zero (eq strat 'zero1))
+           (dm (dims md tp)) (gpt (get dm "gpt"))
+           (bf (ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
+           (s-len (ptopts-seq opts)) (nm (ptopts-n-micro opts))
+           (b-local (fx/ (ptopts-b-global opts) dp)) (bm (fx/ b-local nm)) (m (fx* bm s-len))
+           (dh (get dm "dh")) (d (get dm "d")) (v (get dm "v"))
+           (fast (and (eq strat 'single) bf (fx= nm 1) (not gpt) (ptopts-multi-tensor opts)
+                      (fx= (fxmod d 4) 0) (fx< (fx* v d) 2000000000)))
+           (bshd (and fast (ptopts-flash opts) (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128))))
+           (bufs (make-bufs! sess dm opts dist))
+           (shared (if (fx> (ptopts-ckpt-every opts) 0) (alloc-act-set! sess dm adt m bm s-len (ptopts-flash opts)) (map)))
+           (acts (alloc-acts! sess dm opts adt m bm shared 0 (get dm "L") nil))
+           (scr (alloc-scratch! sess dm opts adt m bm b-local))
+           (half (fx/ dh 2))
+           (cos (if gpt 0 (alloc! sess "f32" (fx* (get dm "smax") half) "cos")))
+           (sin (if gpt 0 (alloc! sess "f32" (fx* (get dm "smax") half) "sin")))
+           (_r (if gpt nil (pt-rope-table! sess cos sin (get dm "smax") half (ptmodel-theta md))))
+           (state (if fast 0 (must (co/optim-state-new! sess 65536.0 2.0 0.5 2000) "optim state")))
+           (tuples (if fast nil (map-go! bufs (lambda (b) (buf-tuple b bf zero)) nil)))
+           (kind (if bf "AMP" "ADAM"))
+           (lists (cond (fast nil)
+                        ((ptopts-multi-tensor opts) (list (pack! sess kind tuples)))
+                        (t (map-go! tuples (lambda (tu) (pack! sess kind (list tu))) nil))))
+           (tstate (if fast (zeros! sess "f32" 8 "tstate") 0))
+           (emask (if fast (zeros! sess "i32" (fx/ (fx+ v 31) 32) "emask") 0))
+           (eprev (if fast (must (rt/rt-fill sess 'i64 m -1) "eprev") 0))
+           (efmask (if fast (zeros! sess "i32" (fx/ (fx+ v 31) 32) "efmask") 0))
+           (euniq (if fast (zeros! sess "i32" (fx+ m 1) "euniq") 0))
+           (elast (if fast (zeros! sess "i32" v "elast") 0))
+           (ehist (if fast (zeros! sess "f32" (fx* 4 ehist-cap) "ehist") 0))
+           (tspans (if fast (make-train-spans! sess dm bufs scr emask) ""))
+           (glist (if zero (pack! sess "G" (map-go! bufs (lambda (b) (list (ptbuf-g b))) nil)) nil))
+           (dummy (or zero (eq strat 'tp2dp2)))
+           (z (if dummy (zeros! sess "f32" 1 "z") 0))
+           (zlist (if dummy (pack! sess "G" (list (list z))) nil))
+           (st (map "dm" dm "dist" dist "bufs" bufs "acts" acts "sc" scr "m" m "bm" bm "b-local" b-local "epoch" depth
+                    "fast" fast "bshd" bshd "tstate" tstate "emask" emask "eprev" eprev
+                    "efmask" efmask "euniq" euniq "elast" elast "ehist" ehist "ehist-cap" ehist-cap
+                    "tspans" tspans
+                    "ids-mb" (if (fx> nm 1) (zeros! sess "i64" m "ids-mb") (get scr "ids"))
+                    "tgt-mb" (if (fx> nm 1) (zeros! sess "i64" m "tgt-mb") (get scr "tgt"))
+                    "pos" (if gpt (upload-i64-list! sess (pos-list m s-len (fx- m 1) nil)) 0)
+                    "cos" cos "sin" sin "state" state "lists" lists "glist" glist "z" z "zlist" zlist
+                    "nbuf" (if dummy (zeros! sess "f64" 2 "nbuf") 0) "nrep" (if dummy (zeros! sess "f64" 2 "nrep") 0)
+                    "zero2" (if dummy (zeros! sess "f64" 2 "zero2") 0)
+                    "e-ready" (if (fx> world 1) (must (cst/event-create-flags! sess 2) "event ready") 0)
+                    "e-done" (if (fx> world 1) (must (cst/event-create-flags! sess 2) "event done") 0)
+                    "e-tp" (if (fx> tp 1) (must (cst/event-create-flags! sess 2) "event tp") 0)
+                    "e-dp" (if (fx> tp 1) (must (cst/event-create-flags! sess 2) "event dp") 0)
+                    "e-ag" (if zero (map-go! bufs (lambda (b) (must (cst/event-create-flags! sess 2) "event ag")) nil) nil)))
+           (e0 (make-ptengine sess (get dist "rank") world md opts st))
+           (micro-raw (micro-items e0))
+           (opt-raw (opt-items e0)))
+      (run-items! e0 micro-raw 0 t 'full)
+      (if (fx> world 1) (comm-join! e0) nil)
+      (must (rt/rt-sync sess) "sync warmup")
+      (reset-grads! e0)
+      (must (rt/rt-sync sess) "sync reset")
+      (if fast
+        (let ((cu (compile-go! e0 (append micro-raw opt-raw) nil 0 60 nil)))
+          (make-ptengine sess (get dist "rank") world md opts
+                         (put (put (put st "micro" (car cu)) "opt" nil) "ngraphs" (cdr cu))))
+        (let* ((cm (compile-go! e0 micro-raw nil 0 60 nil))
+               (cop (compile-go! e0 opt-raw nil (cdr cm) 60 nil)))
+          (make-ptengine sess (get dist "rank") world md opts
+                         (put (put (put st "micro" (car cm)) "opt" (car cop)) "ngraphs" (cdr cop)))))))
+
+  ;; Number of CUDA Graphs the engine captured.
+  (def pt-graph-count ((e PtEngine)) -> i64 (g e "ngraphs"))
+
+  ;; Frees graphs of compiled items.
+  (def- free-graphs! ((e PtEngine) (items (list any))) -> any (!io !net !try)
+    (if (null items)
+      nil
+      (progn (if (eq (car (car items)) 'graph) (must (cg/cg-free! (es e) (nth 1 (car items))) "graph free") nil)
+             (free-graphs! e (cdr items)))))
+
+  ;; The list itself, or nil.
+  (def- map-or-nil ((xs any)) -> (list any) (if (null xs) nil xs))
+
+  ;; Releases every graph, optimizer list, event and slot of the engine (epoch pop).
+  (def pt-engine-free! ((e PtEngine)) -> any (!io !net !try)
+    (let ((sess (es e)))
+      (if (not (fx= (info-int sess "epoch_depth") (g e "epoch")))
+        (error "pt-engine-free!: the engine's epoch is not on top (free engines in LIFO order and pop caller epochs first)")
+        nil)
+      (must (rt/rt-sync sess) "sync free")
+      (if (fx> (ptengine-world e) 1) (must (cst/nccl-comm-sync! sess) "comm sync free") nil)
+      (free-graphs! e (g e "micro"))
+      (free-graphs! e (g e "opt"))
+      (if (g e "fast")
+        (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_FREE" (list (g e "tspans"))) "tspans free")
+        nil)
+      (each! (g e "lists") (lambda (l) (must (co/optim-list-free! sess l) "list free")))
+      (if (g e "glist") (must (co/optim-list-free! sess (g e "glist")) "glist free") nil)
+      (if (g e "zlist") (must (co/optim-list-free! sess (g e "zlist")) "zlist free") nil)
+      (if (fx> (g e "e-ready") 0) (must (cst/event-free! sess (g e "e-ready")) "event free") nil)
+      (if (fx> (g e "e-done") 0) (must (cst/event-free! sess (g e "e-done")) "event free") nil)
+      (if (fx> (g e "e-tp") 0) (must (cst/event-free! sess (g e "e-tp")) "event free") nil)
+      (if (fx> (g e "e-dp") 0) (must (cst/event-free! sess (g e "e-dp")) "event free") nil)
+      (each! (map-or-nil (g e "e-ag")) (lambda (ev) (must (cst/event-free! sess ev) "event free")))
+      (must (rt/rt-epoch-pop sess nil) "epoch pop")
+      t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Data, stepping and readouts
+  ;; ---------------------------------------------------------------------------
+
+  ;; 30-bit avalanche mix (xorshift-multiply rounds, products stay within 60 bits).
+  (def- mix30 ((h i64)) -> i64
+    (let* ((a (fxand (fx* (fxxor h (fxshr h 15)) 739982445) 1073741823))
+           (b (fxand (fx* (fxxor a (fxshr a 12)) 695872825) 1073741823)))
+      (fxxor b (fxshr b 15))))
+
+  ;; Deterministic synthetic token of (seed, step, sample b, position s) in [0, v).
+  (def- tok ((seed i64) (step i64) (b i64) (s-pos i64) (v i64)) -> i64
+    (let* ((h0 (mix30 (fxand (fx+ (fx* seed 12345) (fx* step 3571)) 1073741823)))
+           (h1 (mix30 (fxand (fx+ (fxxor h0 (fx* b 7919)) 1013904223) 1073741823)))
+           (h2 (mix30 (fxand (fx+ (fxxor h1 (fx* s-pos 104729)) 1664525) 1073741823))))
+      (fxmod h2 v)))
+
+  ;; Token rows for samples [b0, b0 + nb) of a step: (cons inputs targets), row-major [nb, s-len].
+  (def- tok-rows ((seed i64) (step i64) (b i64) (b-end i64) (s-pos i64) (s-len i64) (v i64)
+                  (xs (list i64)) (ys (list i64))) -> (pair (list i64) (list i64))
+    (cond
+      ((fx> b b-end) (if (fx< s-pos 0)
+                       (tok-rows seed step (fx- b 1) b-end (fx- s-len 1) s-len v xs ys)
+                       (tok-rows seed step b b-end (fx- s-pos 1) s-len v
+                                 (cons (tok seed step b s-pos v) xs) (cons (tok seed step b (fx+ s-pos 1) v) ys))))
+      (t (cons xs ys))))
+
+  ;; Synthetic batch slice of global samples [b0, b0 + nb) for step (identical on every rank).
+  (def pt-make-tokens ((md PtModel) (opts PtOpts) (step i64) (b0 i64) (nb i64)) -> (pair (list i64) (list i64))
+    (tok-rows (ptopts-seed opts) step (fx+ b0 (fx- nb 1)) (fx- b0 1) (fx- (ptopts-seq opts) 1) (ptopts-seq opts)
+              (ptmodel-vocab md) nil nil))
+
+  ;; Uploads this rank's batch slice for step (DP rank r owns samples [r B_local, (r+1) B_local)).
+  (def pt-set-batch! ((e PtEngine) (step i64)) -> any (!io !fs !net !try)
+    (let* ((sess (es e)) (bl (g e "b-local")) (b0 (fx* (get (g e "dist") "dpr") bl))
+           (tk (pt-make-tokens (ptengine-model e) (ptengine-opts e) step b0 bl))
+           (hx (upload-i64-list! sess (car tk))) (hy (upload-i64-list! sess (cdr tk))))
+      (must (cg/cg-copy-into! sess hx (sc e "ids")) "copy ids")
+      (must (cg/cg-copy-into! sess hy (sc e "tgt")) "copy tgt")
+      (must (rt/rt-free sess hx) "free ids")
+      (must (rt/rt-free sess hy) "free tgt")))
+
+  ;; One training step (asynchronous: returns once everything is enqueued).
+  (def pt-step! ((e PtEngine)) -> any (!io !net !try)
+    (run-step! e (g e "micro") (g e "opt") 'full))
+
+  ;; n training steps, then a device sync.
+  (def pt-run-steps! ((e PtEngine) (n i64)) -> any (!io !net !try)
+    (if (fx<= n 0)
+      (must (rt/rt-sync (es e)) "sync steps")
+      (progn (pt-step! e) (pt-run-steps! e (fx- n 1)))))
+
+  ;; One step without DP gradient traffic (timing the compute critical path; numerically not a real step).
+  (def pt-step-compute-only! ((e PtEngine)) -> any (!io !net !try)
+    (run-step! e (g e "micro") (g e "opt") 'compute)
+    (must (rt/rt-sync (es e)) "sync compute-only"))
+
+  ;; Runs only the DP gradient collectives of one step and waits for the comm stream.
+  (def pt-comm-only! ((e PtEngine)) -> any (!io !net !try)
+    (each! (append (g e "micro") (g e "opt"))
+           (lambda (it) (if (eq (car it) 'sync) (run-host-op! e (nth 2 it) 0) nil)))
+    (if (fx> (ptengine-world e) 1) (must (cst/nccl-comm-sync! (es e)) "comm sync") nil)
+    (must (rt/rt-sync (es e)) "sync comm-only"))
+
+  ;; Global mean loss of the last step (collective over all ranks when world > 1).
+  (def pt-read-loss! ((e PtEngine)) -> f64 (!io !fs-ro !net !try)
+    (let ((sess (es e)))
+      (if (fx> (ptengine-world e) 1)
+        (let ((tmp (alloc! sess "f32" 1 "loss tmp")))
+          (must (cg/cg-copy-into! sess (sc e "loss") tmp) "copy loss")
+          (comm-ar! e (get (g e "dist") "world-pg") tmp "mean")
+          (must (cst/nccl-comm-sync! sess) "comm sync loss")
+          (let ((v (must (rt/rt-download-f32 sess tmp) "download loss")))
+            (must (rt/rt-free sess tmp) "free loss tmp")
+            (f32-vec-ref v 0)))
+        (f32-vec-ref (must (rt/rt-download-f32 sess (sc e "loss")) "download loss") 0))))
+
+  ;; f32 master parameters per buffer in local layout (ZeRO-1 shards are all-gathered; collective).
+  (def pt-dump-params! ((e PtEngine)) -> (list f32-vec) (!io !fs-ro !net !try)
+    (let ((sess (es e)))
+      (pt-flush-emb! e)
+      (must (rt/rt-sync sess) "sync dump")
+      (map! (g e "bufs")
+            (lambda (b)
+              (if (fx> (ptbuf-ps b) 0)
+                (let ((tmp (alloc! sess "f32" (ptbuf-n b) "dump tmp")))
+                  (comm-ag! e (get (g e "dist") "world-pg") (ptbuf-ps b) tmp)
+                  (must (cst/nccl-comm-sync! sess) "comm sync dump")
+                  (let ((v (must (rt/rt-download-f32 sess tmp) "download params")))
+                    (must (rt/rt-free sess tmp) "free dump tmp")
+                    v))
+                (must (rt/rt-download-f32 sess (ptbuf-p b)) "download params"))))))
+
+  ;; Runtime INFO value of key as an integer (0 when absent).
+  (def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+    (let ((info (must (rt/rt-info sess) "info")))
+      (if (has info key) (let ((v (s/parse-int-strict (get info key)))) (if (null v) 0 v)) 0)))
+
+  ;; Tracked device bytes: (active slot bytes . pool bytes) after setup (all buffers are static).
+  (def pt-peak-bytes ((e PtEngine)) -> (pair i64 i64) (!io !net !try)
+    (cons (info-int (es e) "active_bytes") (info-int (es e) "pool_bytes")))
+
+  ;; Engine summary map: graphs, local params, rows per micro-batch, strategy.
+  (def pt-engine-info ((e PtEngine)) -> any
+    (map "graphs" (g e "ngraphs") "m" (g e "m") "b-local" (g e "b-local") "tp" (dv e "tp")
+         "dp" (get (g e "dist") "dp") "n-layer" (dv e "n-layer") "n-emb" (dv e "n-emb") "n-head" (dv e "n-head")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Host-side TP slicing of an unsharded layer buffer (parity checks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies an [r, c] block (row strides sld / dld) from src offset so into dst offset do.
+  (def- copy-block ((src f32-vec) (so i64) (sld i64) (dst !f32-vec) (do i64) (dld i64) (r i64) (c i64) (i i64) (j i64))
+    -> !f32-vec
+    (cond
+      ((fx>= i r) dst)
+      ((fx>= j c) (copy-block src so sld dst do dld r c (fx+ i 1) 0))
+      (t (copy-block src so sld (put dst (fx+ do (fx+ (fx* i dld) j)) (f32-vec-ref src (fx+ so (fx+ (fx* i sld) j))))
+                     do dld r c i (fx+ j 1)))))
+
+  ;; Local (TP rank tpr of tp) view of an unsharded layer buffer in the engine's local layout.
+  (def pt-host-local-slice ((md PtModel) (tp i64) (tpr i64) (full f32-vec)) -> f32-vec
+    (let* ((fd (dims md 1)) (ld (dims md tp))
+           (d (get fd "d")) (dh (get fd "dh")) (h (get fd "h")) (kv (get fd "kv")) (ff (get fd "ff"))
+           (hl (get ld "hl")) (kvl (get ld "kvl")) (ffl (get ld "ffl")) (hdl (get ld "hdl"))
+           ((v0 !f32-vec) (f32-vec-make (get ld "n-layer") 0.0))
+           ((v1 !f32-vec) (copy-block full 0 (fx* 2 d) v0 0 (fx* 2 d) 1 (fx* 2 d) 0 0))
+           (fq (get fd "o-qkv")) (lq (get ld "o-qkv"))
+           ((v2 !f32-vec) (copy-block full (fx+ fq (fx* (fx* tpr hdl) d)) d v1 lq d hdl d 0 0))
+           ((v3 !f32-vec) (copy-block full (fx+ fq (fx* (fx+ (fx* h dh) (fx* tpr (fx* kvl dh))) d)) d v2 (fx+ lq (fx* hdl d)) d (fx* kvl dh) d 0 0))
+           ((v4 !f32-vec) (copy-block full (fx+ fq (fx* (fx+ (fx* (fx+ h kv) dh) (fx* tpr (fx* kvl dh))) d)) d
+                           v3 (fx+ lq (fx* (fx+ hdl (fx* kvl dh)) d)) d (fx* kvl dh) d 0 0))
+           ((v5 !f32-vec) (copy-block full (fx+ (get fd "o-o") (fx* tpr hdl)) (fx* h dh) v4 (get ld "o-o") hdl d hdl 0 0))
+           ((v6 !f32-vec) (copy-block full (fx+ (get fd "o-w1") (fx* (fx* tpr ffl) d)) d v5 (get ld "o-w1") d ffl d 0 0))
+           ((v7 !f32-vec) (if (get fd "gpt")
+                 v6
+                 (copy-block full (fx+ (get fd "o-w1") (fx* (fx+ ff (fx* tpr ffl)) d)) d v6 (fx+ (get ld "o-w1") (fx* ffl d)) d ffl d 0 0))))
+      (copy-block full (fx+ (get fd "o-w2") (fx* tpr ffl)) ff v7 (get ld "o-w2") ffl d ffl 0 0)))
+
+  ;; Scratch slot handle by name (diagnostics and tests).
+  (def pt-slot ((e PtEngine) (key str)) -> any (sc e key))
+
+  ;; Activation slot handle of layer l by name (diagnostics and tests).
+  (def pt-act-slot ((e PtEngine) (l i64) (key str)) -> any (get (act e l) key))
+
+  ;; Parameter-buffer slot (field "p" "w" "g" "m" "v") of buffer index i (0 = emb, L + 1 = head).
+  (def pt-buf-slot ((e PtEngine) (i i64) (field str)) -> i64
+    (let ((b (nth i (g e "bufs"))))
+      (cond ((equal field "p") (ptbuf-p b)) ((equal field "w") (ptbuf-w b)) ((equal field "g") (ptbuf-g b))
+            ((equal field "m") (ptbuf-m b)) (t (ptbuf-v b)))))
+
+  ;; Strategy view of a mesh from pt-init-dist! (a 'tp2dp2 mesh also serves 'ddp / 'zero1 runs).
+  (def pt-dist-for ((dist any) (strategy sym)) -> any
+    (if (or (eq strategy 'tp2dp2) (fx<= (get dist "world") 1))
+      dist
+      (put (put (put (put (put (put dist "tp" 1) "tpr" 0) "tp-pg" -1) "dp" (get dist "world"))
+                "dpr" (get dist "rank")) "dp-pg" (get dist "world-pg"))))
+
+  ;; Returns the tracked number of lazy embedding steps since the last flush/rebase (0 if not fast-path).
+  (def pt-emb-hist-steps! ((e PtEngine)) -> i64 (!io !net !try)
+    (if (g e "fast")
+      (int (must (xf/xf-call! (es e) "PT_EMB_HIST_STEPS" (list (str (g e "ehist")))) "emb hist steps"))
+      0))
+
+  ;; Flushes lazily deferred embedding AdamW rows so all V rows are numerically equivalent within fp32 rounding
+  ;; to dense AdamW, and rebases the history epoch so subsequent steps can continue without overflow.
+  (def pt-flush-emb! ((e PtEngine)) -> any (!io !net !try)
+    (if (g e "fast")
+      (let ((be (buf-emb e)) (o (ptengine-opts e)))
+        (must (xf/xf-call! (es e) "PT_EMB_LAZY_FLUSH"
+                           (list (str (ptbuf-p be)) (str (ptbuf-m be)) (str (ptbuf-v be)) (str (ptbuf-w be))
+                                 (str (g e "elast")) (str (g e "tstate")) (str (g e "ehist"))
+                                 (str (dv e "d")) (str (dv e "v"))
+                                 (str (ptopts-beta1 o)) (str (ptopts-beta2 o)) (str (ptopts-eps o))
+                                 (str (g e "ehist-cap"))))
+              "emb lazy flush"))
+      nil))
+
+  ;; Raw little-endian f32 bytes of the master parameters per buffer (local layout; collective under ZeRO-1).
+  (def pt-dump-params-raw! ((e PtEngine)) -> (list str) (!io !fs-ro !net !try)
+    (let ((sess (es e)))
+      (pt-flush-emb! e)
+      (must (rt/rt-sync sess) "sync dump")
+      (map! (g e "bufs")
+            (lambda (b)
+              (if (fx> (ptbuf-ps b) 0)
+                (let ((tmp (alloc! sess "f32" (ptbuf-n b) "dump tmp")))
+                  (comm-ag! e (get (g e "dist") "world-pg") (ptbuf-ps b) tmp)
+                  (must (cst/nccl-comm-sync! sess) "comm sync dump")
+                  (let ((raw (must (rt/rt-download-bytes sess tmp) "download params")))
+                    (must (rt/rt-free sess tmp) "free dump tmp")
+                    raw))
+                (must (rt/rt-download-bytes sess (ptbuf-p b)) "download params"))))))
+
+  ;; Decodes f32 values [i, n) of raw bytes into dst.
+  (def- raw-fill ((raw str) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (raw-fill raw (put dst i (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4)))) (fx+ i 1) n)))
+
+  ;; Raw little-endian f32 bytes as an f32-vec.
+  (def pt-raw->f32 ((raw str)) -> f32-vec
+    (let* ((n (fx/ (len raw) 4)) ((v !f32-vec) (f32-vec-make n 0.0)))
+      (raw-fill raw v 0 n)))
+
+  ;; max |a[i] - b[i]| (NaN anywhere yields +inf); lengths must match.
+  (def- max-diff-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (max-diff-go a b (fx+ i 1) n (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308))))))
+
+  ;; Max absolute elementwise difference of two equally long f32 vectors.
+  (def pt-max-abs-diff ((a f32-vec) (b f32-vec)) -> f64
+    (if (fx= (f32-vec-len a) (f32-vec-len b)) (max-diff-go a b 0 (f32-vec-len a) 0.0) 1e308))
+
+  ;; Little-endian i64 bytes of a list (token files for the PyTorch reference).
+  (def pt-i64-bytes ((xs (list i64))) -> str (i64-bytes-go xs nil))
+
+  ;; Pre-clip global gradient L2 norm of the last step (identical on every rank).
+  (def pt-grad-norm! ((e PtEngine)) -> f64 (!io !fs-ro !net !try)
+    (must (rt/rt-sync (es e)) "sync norm")
+    (if (g e "fast")
+      (f64sqrt (f32-vec-ref (must (rt/rt-download-f32 (es e) (g e "tstate")) "tstate read") 1))
+      (car (must (co/optim-state-read! (es e) (g e "state")) "optim state read"))))
+
+  ;; Live runtime resources of a session (slots graphs events lists groups epoch) as a string map.
+  (def pt-resources ((sess rt/RtSession)) -> any (!io !net !try)
+    (let ((r (must (xf/xf-call! sess "PT_RESOURCES" nil) "resources")))
+      (parse-kv-go (s/split-ws r) (map))))
+
+  ;; Parses key=value tokens.
+  (def- parse-kv-go ((toks (list str)) (acc any)) -> any
+    (if (null toks) acc
+      (let ((i (s/index-of (car toks) "=")))
+        (parse-kv-go (cdr toks) (if (fx< i 0) acc (put acc (sub (car toks) 0 i) (sub (car toks) (fx+ i 1) (len (car toks))))))))))

@@ -1,0 +1,375 @@
+;;; xa_lean_mv.aln -- alien-lean multiple-value boxing pre-pass.
+;;;
+;;; In already macro-expanded top-level code, a `(def f params -> (values i64 .. i64) body)` (n >= 2, one body
+;;; form, no effects) whose tails are `values` or same-arity calls to boxed definitions is
+;;; rewritten to return a generated product struct `XalMvK` with fields `v0 .. v(n-1)`. Each of its uses must be
+;;; either the producer of a `bind` / `mv-let` with exactly n binders (rewritten to a typed `let` of the struct
+;;; and a `let*` of its field accessors) or such a boxed tail call; any other occurrence of the name anywhere in
+;;; the program (a value reference, a binder, quoted data, a call in a non-tail position, a module body) leaves the
+;;; definition untouched, so the existing checker still rejects its multi-value body (fail closed). The runtime
+;;; delivers all n values exactly to such a `bind`, so the struct model observes the same values. Programs that
+;;; already spell a `xal-mv` / `XalMv` name are passed through unchanged. Run first by xal-translate-program-roots.
+;;; Concatenated after xa_lean_pipeline.aln into build/xa_lean_all.aln (Makefile LEAN_MODULES).
+
+;; Lowercased name of a non-nil symbol, or "" for anything else.
+(def- xal-mv-nm (x) -> str
+  (if (and (symbolp x) (not (null x))) (string-downcase (str x)) ""))
+
+;; True when a symbol spells the reserved boxing prefix in any letter case.
+(def- xal-mv-reserved-p (x) -> bool
+  (let ((s (xal-mv-nm x)))
+    (or (xal-str-starts-with-p s "xal-mv") (xal-str-starts-with-p s "xalmv"))))
+
+;; Worklist scan of every atom (quoted data included) for a reserved boxing name.
+(def- xal-mv-any-reserved (stk) -> bool
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xal-mv-any-reserved (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((vecp (car stk)) (xal-mv-any-reserved (append (xal-vec-to-list (car stk)) (cdr stk))))
+    ((xal-mv-reserved-p (car stk)) t)
+    (t (xal-mv-any-reserved (cdr stk)))))
+
+;; Counts every occurrence, in any letter case, of each lowercased symbol name across the whole program.
+(def- xal-mv-count-syms (stk acc)
+  (cond
+    ((null stk) acc)
+    ((pairp (car stk)) (xal-mv-count-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
+    ((vecp (car stk)) (xal-mv-count-syms (append (xal-vec-to-list (car stk)) (cdr stk)) acc))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((k (xal-mv-nm (car stk))))
+       (xal-mv-count-syms (cdr stk) (put acc k (fx+ 1 (get-or acc k 0))))))
+    (t (xal-mv-count-syms (cdr stk) acc))))
+
+;; Component types of a homogeneous fixnum product with at least two slots, or nil.
+(def- xal-mv-ret-types (ty)
+  (if (and (pairp ty) (equal (xal-mv-nm (car ty)) "values") (xal-proper-list-p ty)
+           (fx>= (xal-proper-list-len (cdr ty)) 2) (fx<= (xal-proper-list-len (cdr ty)) 8)
+           (xal-mv-all-i64-p (cdr ty)))
+    (cdr ty)
+    nil))
+
+;; Keep the boxing bridge limited to the fixnum ABI used for limb arithmetic.
+(def- xal-mv-all-i64-p (tys) -> bool
+  (or (null tys) (and (eq (car tys) 'i64) (xal-mv-all-i64-p (cdr tys)))))
+
+;; Do not box before declarations that can change name resolution or produce more code.
+(def- xal-mv-expanded-top-p (forms) -> bool
+  (or (null forms)
+      (and (pairp (car forms)) (or (eq (car (car forms)) 'def) (eq (car (car forms)) 'def-))
+           (xal-mv-expanded-top-p (cdr forms)))))
+
+;; Candidate shape `(def|def- name params -> (values ...) body)`: returns `(name . types)` or nil.
+(def- xal-mv-candidate (f)
+  (if (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 6)
+           (or (eq (car f) 'def) (eq (car f) 'def-))
+           (symbolp (nth 1 f)) (not (null (nth 1 f))) (equal (xal-mv-nm (nth 3 f)) "->"))
+    (let ((tys (xal-mv-ret-types (nth 4 f))))
+      (if (null tys) nil (cons (nth 1 f) tys)))
+    nil))
+
+;; Counts the top-level definitions of each lowercased name.
+(def- xal-mv-def-counts (forms acc)
+  (if (null forms)
+    acc
+    (let ((nm (xal-roots-def-name (car forms))))
+      (xal-mv-def-counts (cdr forms) (if (null nm) acc (xal-mv-hit acc nm))))))
+
+;; Initial candidate map: lowercased name -> component types, for names defined exactly once.
+(def- xal-mv-candidates (forms defs acc)
+  (if (null forms)
+    acc
+    (let ((c (xal-mv-candidate (car forms))))
+      (xal-mv-candidates (cdr forms) defs
+                         (if (and (not (null c)) (fx= (get-or defs (xal-mv-nm (car c)) 0) 1))
+                           (put acc (xal-mv-nm (car c)) (cdr c))
+                           acc)))))
+
+;; Whether symbol x names a member of the candidate map s.
+(def- xal-mv-mem (s x)
+  (and (symbolp x) (not (null x)) (has s (xal-mv-nm x))))
+
+;; Body forms of a let-like form after its header (or nil when malformed).
+(def- xal-mv-tail-of (e skip)
+  (if (and (xal-proper-list-p e) (fx> (xal-proper-list-len e) skip)) (xal-mv-drop skip e) nil))
+
+;; Drops the first n elements of a list.
+(def- xal-mv-drop (n xs)
+  (if (or (fx<= n 0) (not (pairp xs))) xs (xal-mv-drop (fx- n 1) (cdr xs))))
+
+;; Last element of a non-empty list.
+(def- xal-mv-last (xs)
+  (if (pairp (cdr xs)) (xal-mv-last (cdr xs)) (car xs)))
+
+;; True when e, in tail position of a boxed definition with types tys, always yields the n boxed values.
+(def- xal-mv-tail-ok (e s tys)
+  (if (not (and (pairp e) (xal-proper-list-p e)))
+    nil
+    (let ((h (xal-mv-nm (car e))))
+      (cond
+        ((equal h "values") (fx= (xal-proper-list-len (cdr e)) (xal-proper-list-len tys)))
+        ((xal-mv-mem s (car e)) (equal (get s (xal-mv-nm (car e))) tys))
+        ((equal h "if") (and (fx= (xal-proper-list-len e) 4)
+                             (xal-mv-tail-ok (nth 2 e) s tys) (xal-mv-tail-ok (nth 3 e) s tys)))
+        ((equal h "cond") (xal-mv-cond-ok (cdr e) s tys))
+        ((or (equal h "let") (equal h "let*")) (xal-mv-last-ok (xal-mv-tail-of e 2) s tys))
+        ((or (equal h "bind") (equal h "mv-let")) (xal-mv-last-ok (xal-mv-tail-of e 3) s tys))
+        ((equal h "progn") (xal-mv-last-ok (cdr e) s tys))
+        (t nil)))))
+
+;; The last form of a non-empty body is tail-ok.
+(def- xal-mv-last-ok (body s tys)
+  (and (pairp body) (xal-mv-tail-ok (xal-mv-last body) s tys)))
+
+;; Every cond clause has a body whose last form is tail-ok and the final clause is an `else` / `t` default.
+(def- xal-mv-cond-ok (cls s tys)
+  (cond
+    ((not (pairp cls)) nil)
+    ((not (and (pairp (car cls)) (xal-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
+    ((not (xal-mv-last-ok (cdr (car cls)) s tys)) nil)
+    ((null (cdr cls)) (or (eq (car (car cls)) t) (equal (xal-mv-nm (car (car cls))) "else")))
+    (t (xal-mv-cond-ok (cdr cls) s tys))))
+
+;; Adds one recognized use of name x to the counter map.
+(def- xal-mv-hit (acc x)
+  (let ((k (xal-mv-nm x))) (put acc k (fx+ 1 (get-or acc k 0)))))
+
+;; Walks a list of forms in non-tail position.
+(def- xal-mv-walk-all (es s own acc)
+  (if (not (pairp es)) acc (xal-mv-walk-all (cdr es) s own (xal-mv-walk (car es) s own nil acc))))
+
+;; Walks a body: every form but the last in non-tail position, the last with the given tail flag.
+(def- xal-mv-walk-body (es s own tail acc)
+  (cond
+    ((not (pairp es)) acc)
+    ((null (cdr es)) (xal-mv-walk (car es) s own tail acc))
+    (t (xal-mv-walk-body (cdr es) s own tail (xal-mv-walk (car es) s own nil acc)))))
+
+;; Walks the values of a let header in non-tail position.
+(def- xal-mv-walk-binds (bs s own acc)
+  (if (not (pairp bs))
+    acc
+    (xal-mv-walk-binds (cdr bs) s own
+                       (if (and (pairp (car bs)) (pairp (cdr (car bs))))
+                         (xal-mv-walk (cadr (car bs)) s own nil acc)
+                         acc))))
+
+;; Walks cond clauses: tests in non-tail position, clause bodies with the tail flag.
+(def- xal-mv-walk-cond (cls s own tail acc)
+  (if (not (pairp cls))
+    acc
+    (xal-mv-walk-cond (cdr cls) s own tail
+                      (if (pairp (car cls))
+                        (xal-mv-walk-body (cdr (car cls)) s own tail (xal-mv-walk (car (car cls)) s own nil acc))
+                        acc))))
+
+;; Only typed scalar binders are within the fixnum boxing bridge.
+(def- xal-mv-i64-binders-p (bs) -> bool
+  (or (null bs)
+      (let ((b (car bs)))
+        (and (pairp b) (symbolp (car b)) (not (null (car b)))
+             (equal (cdr b) '(i64)) (xal-mv-i64-binders-p (cdr bs))))))
+
+;; A direct bind with an i64 binder for each boxed result, preserving its original annotation.
+(def- xal-mv-boxed-bind-p (e s)
+  (and (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 4)
+       (or (eq (car e) 'bind) (eq (car e) 'mv-let))
+       (xal-proper-list-p (nth 1 e)) (xal-mv-i64-binders-p (nth 1 e))
+       (pairp (nth 2 e)) (xal-proper-list-p (nth 2 e)) (xal-mv-mem s (car (nth 2 e)))
+       (fx= (xal-proper-list-len (nth 1 e)) (xal-proper-list-len (get s (xal-mv-nm (car (nth 2 e))))))))
+
+;; Counts the recognized uses of boxed names in e (own: the types of the enclosing boxed definition, or nil).
+(def- xal-mv-walk (e s own tail acc)
+  (if (not (pairp e))
+    acc
+    (let ((h (car e)))
+      (cond
+        ((eq h 'quote) acc)
+        ((not (xal-proper-list-p e)) (xal-mv-walk-all (list (car e) (cdr e)) s own acc))
+        ((xal-mv-boxed-bind-p e s)
+         (xal-mv-walk-body (xal-mv-drop 3 e) s own tail (xal-mv-walk-all (cdr (nth 2 e)) s own (xal-mv-hit acc (car (nth 2 e))))))
+        ((and (or (eq h 'bind) (eq h 'mv-let)) (fx>= (xal-proper-list-len e) 4))
+         (xal-mv-walk-body (xal-mv-drop 3 e) s own tail (xal-mv-walk (nth 2 e) s own nil acc)))
+        ((and (or (eq h 'let) (eq h 'let*)) (fx>= (xal-proper-list-len e) 3))
+         (xal-mv-walk-body (xal-mv-drop 2 e) s own tail (xal-mv-walk-binds (nth 1 e) s own acc)))
+        ((and (eq h 'if) (fx= (xal-proper-list-len e) 4))
+         (xal-mv-walk (nth 3 e) s own tail (xal-mv-walk (nth 2 e) s own tail (xal-mv-walk (nth 1 e) s own nil acc))))
+        ((eq h 'cond) (xal-mv-walk-cond (cdr e) s own tail acc))
+        ((eq h 'progn) (xal-mv-walk-body (cdr e) s own tail acc))
+        ((and tail (not (null own)) (xal-mv-mem s h) (equal (get s (xal-mv-nm h)) own))
+         (xal-mv-walk-all (cdr e) s own (xal-mv-hit acc h)))
+        ((symbolp h) (xal-mv-walk-all (cdr e) s own acc))
+        (t (xal-mv-walk-all e s own acc))))))
+
+;; Counts recognized uses across all top-level definitions; the walk only enters the body of a definition.
+(def- xal-mv-walk-forms (forms s acc)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (c (xal-mv-candidate f))
+           (own (if (and (not (null c)) (xal-mv-mem s (car c))) (cdr c) nil))
+           (acc2 (if (and (pairp f) (xal-proper-list-p f) (not (null (xal-roots-def-name f))))
+                   (if (null own)
+                     (xal-mv-walk-all (cddr f) s nil acc)
+                     (xal-mv-walk (nth 5 f) s own t acc))
+                   (xal-mv-walk-all (list f) s nil acc))))
+      (xal-mv-walk-forms (cdr forms) s acc2))))
+
+;; Members whose body is tail-ok and whose every occurrence (beyond the defining name) is a recognized use.
+(def- xal-mv-keep (forms s counts hits acc)
+  (if (null forms)
+    acc
+    (let* ((c (xal-mv-candidate (car forms)))
+           (k (if (null c) "" (xal-mv-nm (car c))))
+           (ok (and (not (null c)) (has s k)
+                    (xal-mv-tail-ok (nth 5 (car forms)) s (cdr c))
+                    (fx= (get-or counts k 0) (fx+ 1 (get-or hits k 0))))))
+      (xal-mv-keep (cdr forms) s counts hits (if ok (put acc k (cdr c)) acc)))))
+
+;; Shrinks the candidate set to its greatest fixed point.
+(def- xal-mv-fix (forms s counts)
+  (let ((s2 (xal-mv-keep forms s counts (xal-mv-walk-forms forms s (map)) (map))))
+    (if (fx= (len (map-keys s2)) (len (map-keys s))) s (xal-mv-fix forms s2 counts))))
+
+;; Assigns one struct index per distinct component type list in source order: list of (types . index).
+(def- xal-mv-structs (forms s acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((c (xal-mv-candidate (car forms)))
+           (tys (if (and (not (null c)) (xal-mv-mem s (car c))) (cdr c) nil)))
+      (xal-mv-structs (cdr forms) s
+                      (if (or (null tys) (not (null (xal-mv-assoc tys acc))))
+                        acc
+                        (cons (cons tys (fx+ 1 (len acc))) acc))))))
+
+;; Struct index of a component type list.
+(def- xal-mv-assoc (tys tab)
+  (cond
+    ((null tab) nil)
+    ((equal (car (car tab)) tys) (cdr (car tab)))
+    (t (xal-mv-assoc tys (cdr tab)))))
+
+;; Generated symbols: struct name, constructor, accessor and the depth-indexed temporary.
+(def- xal-mv-sname (k) (sym (cat "XalMv" (str k))))
+(def- xal-mv-make (k) (sym (cat "make-xalmv" (str k))))
+(def- xal-mv-acc (k i) (sym (cat "xalmv" (str k) "-v" (str i))))
+(def- xal-mv-tmp (d) (sym (cat "xal-mv-t" (str d))))
+
+;; `(struct XalMvK (v0 T1) ...)` declarations for the struct table.
+(def- xal-mv-struct-forms (tab acc)
+  (if (null tab)
+    (reverse acc)
+    (xal-mv-struct-forms (cdr tab)
+                         (cons (cons 'struct (cons (xal-mv-sname (cdr (car tab)))
+                                                   (xal-mv-fields (car (car tab)) 0 nil)))
+                               acc))))
+
+;; Field list `(v0 T1) (v1 T2) ...`.
+(def- xal-mv-fields (tys i acc)
+  (if (null tys)
+    (reverse acc)
+    (xal-mv-fields (cdr tys) (fx+ i 1) (cons (list (sym (cat "v" (str i))) (car tys)) acc))))
+
+;; Accessor bindings for the binders of a rewritten bind, keeping each binder's type annotation.
+(def- xal-mv-acc-binds (bs k i tmp acc)
+  (if (null bs)
+    (reverse acc)
+    (xal-mv-acc-binds (cdr bs) k (fx+ i 1) tmp (cons (list (car bs) (list (xal-mv-acc k i) tmp)) acc))))
+
+;; Rewrites a list of forms in non-tail position.
+(def- xal-mv-rw-all (es ctx d)
+  (if (not (pairp es)) es (cons (xal-mv-rw (car es) ctx nil d) (xal-mv-rw-all (cdr es) ctx d))))
+
+;; Rewrites a body: the last form keeps the tail flag.
+(def- xal-mv-rw-body (es ctx tail d)
+  (cond
+    ((not (pairp es)) es)
+    ((null (cdr es)) (list (xal-mv-rw (car es) ctx tail d)))
+    (t (cons (xal-mv-rw (car es) ctx nil d) (xal-mv-rw-body (cdr es) ctx tail d)))))
+
+;; Rewrites the values of a let header.
+(def- xal-mv-rw-binds (bs ctx d)
+  (if (not (pairp bs))
+    bs
+    (cons (if (and (pairp (car bs)) (pairp (cdr (car bs))))
+            (list (car (car bs)) (xal-mv-rw (cadr (car bs)) ctx nil d))
+            (car bs))
+          (xal-mv-rw-binds (cdr bs) ctx d))))
+
+;; Rewrites cond clauses.
+(def- xal-mv-rw-cond (cls ctx tail d)
+  (if (not (pairp cls))
+    cls
+    (cons (if (pairp (car cls))
+            (cons (xal-mv-rw (car (car cls)) ctx nil d) (xal-mv-rw-body (cdr (car cls)) ctx tail d))
+            (car cls))
+          (xal-mv-rw-cond (cdr cls) ctx tail d))))
+
+;; Rewrites a boxed bind to `(let (((tmp XalMvK) call)) (let* ((b (xalmvK-vi tmp)) ...) body ...))`.
+(def- xal-mv-rw-bind (e ctx tail d)
+  (let* ((s (at ctx 0))
+         (k (xal-mv-assoc (get s (xal-mv-nm (car (nth 2 e)))) (at ctx 1)))
+         (tmp (xal-mv-tmp d))
+         (call (cons (car (nth 2 e)) (xal-mv-rw-all (cdr (nth 2 e)) ctx d))))
+    (list 'let (list (list (list tmp (xal-mv-sname k)) call))
+          (cons 'let* (cons (xal-mv-acc-binds (nth 1 e) k 0 tmp nil)
+                            (xal-mv-rw-body (xal-mv-drop 3 e) ctx tail (fx+ d 1)))))))
+
+;; Rewrites e; ctx is #(boxed-set struct-table own-index-or-nil), tail marks a boxed definition's tail position.
+(def- xal-mv-rw (e ctx tail d)
+  (if (not (and (pairp e) (xal-proper-list-p e)))
+    e
+    (let ((h (car e)))
+      (cond
+        ((eq h 'quote) e)
+        ((xal-mv-boxed-bind-p e (at ctx 0)) (xal-mv-rw-bind e ctx tail d))
+        ((and (or (eq h 'bind) (eq h 'mv-let)) (fx>= (xal-proper-list-len e) 4))
+         (cons h (cons (nth 1 e) (cons (xal-mv-rw (nth 2 e) ctx nil d) (xal-mv-rw-body (xal-mv-drop 3 e) ctx tail d)))))
+        ((and (or (eq h 'let) (eq h 'let*)) (fx>= (xal-proper-list-len e) 3))
+         (cons h (cons (xal-mv-rw-binds (nth 1 e) ctx d) (xal-mv-rw-body (xal-mv-drop 2 e) ctx tail d))))
+        ((and (eq h 'if) (fx= (xal-proper-list-len e) 4))
+         (list 'if (xal-mv-rw (nth 1 e) ctx nil d) (xal-mv-rw (nth 2 e) ctx tail d) (xal-mv-rw (nth 3 e) ctx tail d)))
+        ((eq h 'cond) (cons 'cond (xal-mv-rw-cond (cdr e) ctx tail d)))
+        ((eq h 'progn) (cons 'progn (xal-mv-rw-body (cdr e) ctx tail d)))
+        ((and tail (not (null (at ctx 2))) (equal (xal-mv-nm h) "values"))
+         (cons (xal-mv-make (at ctx 2)) (xal-mv-rw-all (cdr e) ctx d)))
+        ((symbolp h) (cons h (xal-mv-rw-all (cdr e) ctx d)))
+        (t (xal-mv-rw-all e ctx d))))))
+
+;; Rewrites one top-level form: boxed definitions get the struct return type and boxed tails.
+(def- xal-mv-rw-form (f s tab)
+  (let* ((c (xal-mv-candidate f))
+         (k (if (and (not (null c)) (xal-mv-mem s (car c))) (xal-mv-assoc (cdr c) tab) nil)))
+    (cond
+      ((not (null k))
+       (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (xal-mv-sname k) (xal-mv-rw (nth 5 f) (vec s tab k) t 0)))
+      ((and (pairp f) (xal-proper-list-p f) (not (null (xal-roots-def-name f))))
+       (cons (car f) (cons (cadr f) (xal-mv-rw-all (cddr f) (vec s tab nil) 0))))
+      (t f))))
+
+;; Entry point: the boxed program, or forms unchanged when nothing qualifies or a reserved name is spelled.
+(def xal-mv-box-forms (forms)
+  (if (or (not (xal-proper-list-p forms)) (not (xal-mv-expanded-top-p forms))
+          (xal-mv-any-reserved (list forms)))
+    forms
+    (let* ((s0 (xal-mv-candidates forms (xal-mv-def-counts forms (map)) (map)))
+           (s (if (null (map-keys s0)) s0 (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
+      (if (null (map-keys s))
+        forms
+        (let ((tab (xal-mv-structs forms s nil)))
+          (append (xal-mv-struct-forms tab nil) (xal-list-map (lambda (f) (xal-mv-rw-form f s tab)) forms)))))))
+
+;; Check end-to-end lowering and parsing, including a rejected scalar use and a shadowed producer.
+(def xal-st-mv-boxing () -> bool !io
+  (let* ((producer '(def- limb-pair ((x i64)) -> (values i64 i64) (values x (fx+ x 1))))
+         (tailer '(def- limb-copy ((x i64)) -> (values i64 i64) (limb-pair x)))
+         (consumer '(def limb-sum ((x i64)) -> i64 (bind ((a i64) (b i64)) (limb-copy x) (fx+ a b))))
+         (ok (list producer tailer consumer))
+         (scalar (list producer '(def limb-first ((x i64)) -> i64 (limb-pair x))))
+         (shadow (list producer '(def limb-shadow ((limb-pair i64)) -> i64 limb-pair))))
+    (bind (yes code _n _lines) (xal-translate-program-roots ok "BoxedLimbPair" nil nil)
+      (bind (bad _msg _n2 _lines2) (xal-translate-program-roots scalar "UnboxedLimbPair" nil nil)
+        (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
+                         (equal (xal-mv-box-forms shadow) shadow))))
+          (progn
+            (print (cat (if pass "[PASS]" "[FAIL]") " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing"))
+            pass))))))

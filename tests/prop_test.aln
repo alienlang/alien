@@ -1,0 +1,582 @@
+;;; tests/prop_test.aln -- Pure regression suite for lib/prop.aln (run with --caps none --strict-types)
+;;;
+;;; Covers the SplitMix64 reference vectors, uniform draws, every generator's range and edge-case weighting, shrink
+;;; trees (integer, list, pair, bind, filter), UTF-8 helpers, S-expression rendering, the runner (pass, fail,
+;;; discard, gave-up, shrink budget), seed and trial replay, and text reports. The headline check shrinks a
+;;; 30-element list with a pair summing past 100 to a locally minimal 2-element counterexample.
+;;; Prints "PROP_TESTS_PASSED <digest>" when every check holds (digest: SHA-256 prefix of rendered reports and
+;;; samples, equal in every execution mode), otherwise "FAIL: <labels>".
+
+(import prop :as p)
+
+;; Adds label to the failure list unless the check holds.
+(def- check ((label str) (ok-p bool) (fails (list str))) -> (list str)
+  (if ok-p fails (cons label fails)))
+
+;; The first k outputs of the SplitMix64 stream seeded with seed, as hex.
+(def- stream-hex ((r p/PropRng) (k i64) (acc (list str))) -> (list str)
+  (if (fx= k 0)
+    (reverse acc)
+    (stream-hex (p/rng-next r) (fx- k 1) (cons (p/rng-u64-hex r) acc))))
+
+;; True when every draw of rng-below n over k successive states lies in [0, n).
+(def- below-ok ((r p/PropRng) (n i64) (k i64)) -> bool
+  (cond
+    ((fx= k 0) t)
+    ((let ((v (p/rng-below r n))) (and (fx>= v 0) (fx< v n))) (below-ok (p/rng-next r) n (fx- k 1)))
+    (t nil)))
+
+;; True when every draw of rng-range lo hi over k successive states lies in [lo, hi].
+(def- range-ok ((r p/PropRng) (lo i64) (hi i64) (k i64)) -> bool
+  (cond
+    ((fx= k 0) t)
+    ((let ((v (p/rng-range r lo hi))) (and (>= v lo) (<= v hi))) (range-ok (p/rng-next r) lo hi (fx- k 1)))
+    (t nil)))
+
+;; True when every unit draw over k successive states lies in [0, 1).
+(def- unit-ok ((r p/PropRng) (k i64)) -> bool
+  (cond
+    ((fx= k 0) t)
+    ((let ((x (p/rng-unit-f64 r))) (and (not (f64< x 0.0)) (f64< x 1.0))) (unit-ok (p/rng-next r) (fx- k 1)))
+    (t nil)))
+
+;; True when every element satisfies pred.
+(def- (all-p a) ((pred (fn (a) bool)) (xs (list a))) -> bool
+  (cond
+    ((null xs) t)
+    ((funcall pred (car xs)) (all-p pred (cdr xs)))
+    (t nil)))
+
+;; True when some element satisfies pred.
+(def- (any-p a) ((pred (fn (a) bool)) (xs (list a))) -> bool
+  (cond
+    ((null xs) nil)
+    ((funcall pred (car xs)) t)
+    (t (any-p pred (cdr xs)))))
+
+;; True when pred holds on the root and on every node down to depth levels (each node's children forced once).
+(def- (tree-all-p a) ((pred (fn (a) bool)) (tr (p/Rose a)) (depth i64)) -> bool
+  (and (funcall pred (p/rose-val tr))
+       (or (fx<= depth 0) (trees-all-p pred (p/rose-children tr) (fx- depth 1)))))
+
+;; tree-all-p over a list of trees.
+(def- (trees-all-p a) ((pred (fn (a) bool)) (ts (list (p/Rose a))) (depth i64)) -> bool
+  (cond
+    ((null ts) t)
+    ((tree-all-p pred (car ts) depth) (trees-all-p pred (cdr ts) depth))
+    (t nil)))
+
+;; The trees g generates for seeds 0..k-1 at size 30.
+(def- (trees-of a) ((g (p/Gen a)) (k i64) (acc (list (p/Rose a)))) -> (list (p/Rose a))
+  (if (fx= k 0)
+    acc
+    (trees-of g (fx- k 1) (cons (funcall g (p/rng-from-seed (fx* k 7919)) 30) acc))))
+
+;; True when pred holds for the root and every direct shrink of 40 generated trees.
+(def- (gen-trees-ok a) ((g (p/Gen a)) (pred (fn (a) bool))) -> bool
+  (trees-all-p pred (trees-of g 40 nil) 1))
+
+;; True when pred holds on every node, down to shrinks of shrinks, of 8 generated trees.
+(def- (gen-trees-deep-ok a) ((g (p/Gen a)) (pred (fn (a) bool))) -> bool
+  (trees-all-p pred (trees-of g 8 nil) 2))
+
+;; True when x plus some element of ys exceeds 100.
+(def- pair-over ((x i64) (ys (list i64))) -> bool
+  (cond
+    ((null ys) nil)
+    ((fx> (fx+ x (car ys)) 100) t)
+    (t (pair-over x (cdr ys)))))
+
+;; True when some two positions of xs sum past 100.
+(def- has-pair-over-100 ((xs (list i64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((pair-over (car xs) (cdr xs)) t)
+    (t (has-pair-over-100 (cdr xs)))))
+
+;; Sum of a list.
+(def- sum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; The 30-element generator of the headline shrink test.
+(def- pair-gen () -> (p/Gen (list i64))
+  (p/gen-list-n (p/gen-i64-range 0 100) 30))
+
+;; The headline property: no two elements sum past 100.
+(def- pair-prop () -> p/PropCase
+  (p/prop-for-all "no-pair-sums-over-100" (pair-gen) (lambda ((xs (list i64))) -> bool (not (has-pair-over-100 xs)))))
+
+;; The node of tr reached by path (tr itself when the path is empty or invalid).
+(def- (node-at a) ((tr (p/Rose a)) (path (list i64))) -> (p/Rose a)
+  (if (null path)
+    tr
+    (let ((kids (p/rose-children tr)))
+      (if (fx< (car path) (length kids)) (node-at (nth (car path) kids) (cdr path)) tr))))
+
+;; True when s is a non-empty decimal integer with an optional leading minus sign and no leading zeros.
+(def- canonical-int-p ((s str)) -> bool
+  (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+         (d (if neg (sub s 1 (len s)) s)))
+    (and (fx> (len d) 0) (digits-only d 0) (or (fx= (len d) 1) (not (fx= (byte d 0) 48))) (not (and neg (equal d "0"))))))
+
+;; True when s[i..] holds only ASCII digits.
+(def- digits-only ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57))) (digits-only s (fx+ i 1)))
+    (t nil)))
+
+;; True when every byte of s is below 128.
+(def- ascii-p ((s str)) -> bool
+  (ascii-loop s 0))
+
+;; Scans s from i for a byte >= 128.
+(def- ascii-loop ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((fx< (byte s i) 128) (ascii-loop s (fx+ i 1)))
+    (t nil)))
+
+;; True when every byte of s is one of the bytes of alphabet.
+(def- over-alphabet-p ((s str) (alphabet str)) -> bool
+  (alphabet-loop s alphabet 0))
+
+;; Scans s from i for a byte outside alphabet.
+(def- alphabet-loop ((s str) (alphabet str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((fx>= (string-find alphabet (sub s i (fx+ i 1)) 0) 0) (alphabet-loop s alphabet (fx+ i 1)))
+    (t nil)))
+
+;; True when the text parses to exactly one form.
+(def- one-form-p ((text str)) -> bool
+  (let ((r (try-parse-lisp text)))
+    (and (equal (at r 0) 'ok) (fx= (length (at r 1)) 1))))
+
+;; True when every shrink candidate of x is strictly closer to 0.0 and prints no longer than x.
+(def- f64-shrinks-simpler-p ((x f64)) -> bool
+  (all-p (lambda ((c f64)) -> bool
+           (and (f64< (if (f64< c 0.0) (f64- 0.0 c) c) (if (f64< x 0.0) (f64- 0.0 x) x))
+                (fx<= (len (str c)) (len (str x)))))
+         (p/shrink-f64 x)))
+
+;; Greedy shrink of x the way prop-check walks a tree: move to the first candidate for which fails-p holds, until
+;; none does. Returns (final value . candidates tried).
+(def- f64-greedy-shrink ((x f64) (fails-p (fn (f64) bool)) (tried i64)) -> (pair f64 i64)
+  (let ((hit (f64-first-failing (p/shrink-f64 x) fails-p 0)))
+    (if (fx< (car hit) 0)
+      (cons x (fx+ tried (cdr hit)))
+      (f64-greedy-shrink (f64-nth (p/shrink-f64 x) (car hit)) fails-p (fx+ tried (fx+ (car hit) 1))))))
+
+;; Index of the first candidate in cs for which fails-p holds (-1 when none), paired with the count tried.
+(def- f64-first-failing ((cs (list f64)) (fails-p (fn (f64) bool)) (i i64)) -> (pair i64 i64)
+  (cond
+    ((null cs) (cons -1 i))
+    ((funcall fails-p (car cs)) (cons i (fx+ i 1)))
+    (t (f64-first-failing (cdr cs) fails-p (fx+ i 1)))))
+
+;; Element k of xs.
+(def- f64-nth ((xs (list f64)) (k i64)) -> f64
+  (if (fx= k 0) (car xs) (f64-nth (cdr xs) (fx- k 1))))
+
+;; True when x is a nonzero subnormal double.
+(def- subnormal-p ((x f64)) -> bool
+  (and (f64= x x) (not (f64= x 0.0)) (f64< x 2.2250738585072014e-308) (f64> x -2.2250738585072014e-308)))
+
+;; Byte values of s.
+(def- bytes-of ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len s)) (reverse acc) (bytes-of s (fx+ i 1) (cons (byte s i) acc))))
+
+;; String of the given byte values.
+(def- str-of ((bs (list i64))) -> str
+  (bytes-concat (bytes-strs bs nil)))
+
+;; One-byte strings of byte values.
+(def- bytes-strs ((bs (list i64)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (bytes-strs (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; A (n . list-of-n) generator whose list length depends on the first draw.
+(def- dep-gen () -> (p/Gen (pair i64 (list i64)))
+  (p/gen-bind (p/gen-i64-range 0 12)
+              (lambda ((n i64)) -> (p/Gen (pair i64 (list i64)))
+                (p/gen-pair (p/gen-const n) (p/gen-list-range (p/gen-i64-range 0 9) n n)))))
+
+;; Checks of the PRNG layer.
+(def- rng-checks ((fails (list str))) -> (list str)
+  (let ((r0 (p/rng-from-seed 0))
+        (r42 (p/rng-from-seed 42)))
+    (->> fails
+      (check "splitmix64 seed 0 vector"
+        (equal (stream-hex r0 5 nil)
+               (list "e220a8397b1dcdaf" "6e789e6aa1b965f4" "06c45d188009454f" "f88bb8a8724c81ec" "1b39896a51a8749b")))
+      (check "splitmix64 seed 42 vector"
+        (equal (stream-hex r42 3 nil) (list "bdd732262feb6e95" "28efe333b266f103" "47526757130f9f52")))
+      (check "splitmix64 seed -1 is seed 2^64-1"
+        (equal (stream-hex (p/rng-from-seed -1) 2 nil) (list "e4d971771b652c20" "e99ff867dbf682c9")))
+      (check "rng-below stays in range"
+        (and (below-ok r42 1 50) (below-ok r42 2 400) (below-ok r42 3 400) (below-ok r42 7 400) (below-ok r42 1000 400)
+             (below-ok r42 576460752303423491 400) (below-ok r42 1152921504606846975 400)))
+      (check "rng-range covers the whole fixnum span"
+        (and (range-ok r0 -1152921504606846976 1152921504606846975 400) (range-ok r0 -5 5 400)
+             (fx= (p/rng-range r0 5 5) 5) (fx= (p/rng-range r0 7 3) 7)))
+      (check "rng-below hits every residue of a small range"
+        (equal (s-sort-uniq (draws r42 6 300 nil)) (list 0 1 2 3 4 5)))
+      (check "rng-unit-f64 lies in [0, 1)" (unit-ok r0 400))
+      (check "rng-fold children differ and are deterministic"
+        (and (not (equal (p/rng-fold r42 0) (p/rng-fold r42 1)))
+             (equal (p/rng-fold r42 5) (p/rng-fold (p/rng-from-seed 42) 5))
+             (not (equal (p/rng-fold r42 0) r42)))))))
+
+;; k draws of rng-below n.
+(def- draws ((r p/PropRng) (n i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx= k 0) acc (draws (p/rng-next r) n (fx- k 1) (cons (p/rng-below r n) acc))))
+
+;; Sorted distinct elements (insertion sort; small inputs only).
+(def- s-sort-uniq ((xs (list i64))) -> (list i64)
+  (uniq-insert xs nil))
+
+;; Inserts each element of xs into the sorted distinct list acc.
+(def- uniq-insert ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (uniq-insert (cdr xs) (insert-one (car xs) acc nil))))
+
+;; Inserts x into the sorted distinct list ys unless present.
+(def- insert-one ((x i64) (ys (list i64)) (pre (list i64))) -> (list i64)
+  (cond
+    ((null ys) (append (reverse pre) (list x)))
+    ((fx= (car ys) x) (append (reverse pre) ys))
+    ((fx< x (car ys)) (append (reverse pre) (cons x ys)))
+    (t (insert-one x (cdr ys) (cons (car ys) pre)))))
+
+;; Checks of shrink candidates and generators.
+(def- gen-checks ((fails (list str))) -> (list str)
+  (let ((ints (p/gen-sample (p/gen-i64) 3 3000))
+        (f64s (p/gen-sample (p/gen-f64 t) 5 3000))
+        (finite (p/gen-sample (p/gen-f64 nil) 6 2000)))
+    (->> fails
+      (check "shrink-towards halves toward the origin" (equal (p/shrink-towards 100 0) (list 0 50 75 88 94 97 99)))
+      (check "shrink-towards negative values" (equal (p/shrink-towards -7 0) (list 0 -4 -6)))
+      (check "shrink-towards offers the value between odd neighbours"
+        (and (equal (p/shrink-towards 1 -1) (list -1 0)) (equal (p/shrink-towards -1 1) (list 1 0))
+             (equal (p/shrink-towards 3 -3) (list -3 0 2))))
+      (check "shrink-towards stays between origin and value"
+        (and (null (p/shrink-towards 5 5))
+             (all-p (lambda ((c i64)) -> bool (and (>= c -1152921504606846976) (<= c 1152921504606846975)))
+                    (p/shrink-towards 1152921504606846975 -1152921504606846976))
+             (all-p (lambda ((c i64)) -> bool (and (>= c 3) (< c 40))) (p/shrink-towards 40 3))))
+      (check "gen-i64-range bounds every value and shrink"
+        (and (gen-trees-ok (p/gen-i64-range -20 30) (lambda ((x i64)) -> bool (and (>= x -20) (<= x 30))))
+             (gen-trees-ok (p/gen-i64-range 50 40) (lambda ((x i64)) -> bool (and (>= x 40) (<= x 50))))))
+      (check "gen-i64-range shrinks toward the in-range value nearest zero"
+        (and (equal (car (p/shrink-towards 47 40)) 40)
+             (equal (p/rose-val (car (p/rose-children (funcall (p/gen-i64-range 40 50) (p/rng-from-seed 2) 0)))) 40)))
+      (check "gen-i64 hits the boundary values"
+        (all-p (lambda ((e i64)) -> bool (pairp (member e ints)))
+               (list 0 1 -1 2147483648 -2147483648 1152921504606846975 -1152921504606846975 -1152921504606846976)))
+      (check "gen-f64 hits NaN, both infinities, -0.0 and subnormals"
+        (and (any-p (lambda ((x f64)) -> bool (not (f64= x x))) f64s)
+             (any-p (lambda ((x f64)) -> bool (equal (str x) "inf")) f64s)
+             (any-p (lambda ((x f64)) -> bool (equal (str x) "-inf")) f64s)
+             (any-p (lambda ((x f64)) -> bool (equal (str x) "-0.0")) f64s)
+             (any-p subnormal-p f64s)))
+      (check "gen-f64 without non-finite stays finite"
+        (all-p (lambda ((x f64)) -> bool (and (f64= x x) (f64< x (f64 "inf")) (f64> x (f64 "-inf")))) finite))
+      (check "shrink-f64 moves toward 0.0"
+        (and (equal (p/shrink-f64 7.5) (list 0.0 7.0)) (equal (p/shrink-f64 6.0) (list 0.0 3.0))
+             (equal (p/shrink-f64 -2.5) (list 0.0 -2.0)) (null (p/shrink-f64 0.0))
+             (equal (p/shrink-f64 (f64 "inf")) (list 0.0 1.7976931348623157e+308))))
+      (check "shrink-f64 cuts decimal digits, fewest first, then halves only when no longer"
+        (and (equal (p/shrink-f64 1.5454) (list 0.0 1.0 1.5 1.54 1.545 0.7727))
+             (equal (p/shrink-f64 8.988465674311579e+307)
+                    (list 0.0 8.0e+307 8.9e+307 8.98e+307 8.988e+307 8.9884e+307 8.98846e+307 8.988465e+307
+                          8.9884656e+307 8.98846567e+307 8.988465674e+307 8.9884656743e+307 8.98846567431e+307
+                          8.988465674311e+307 8.9884656743115e+307 8.98846567431157e+307))))
+      (check "every shrink-f64 candidate is closer to 0.0 and prints no longer"
+        (all-p f64-shrinks-simpler-p (cons 1.5454460578287166 (cons 5.0e-324 finite))))
+      ;; Opus R27: halving alone walked 1.5454460578287166 down through 1e-300 for the whole 2000-attempt budget and
+      ;; reported 2.726719152528585e-301, a longer counterexample than the one it started from.
+      (check "shrink-f64 reaches a locally simplest counterexample in a few dozen tries"
+        (let ((res (f64-greedy-shrink 1.5454460578287166 (lambda ((v f64)) -> bool (fx>= (len (str v)) 12)) 0)))
+          (and (fx= (len (str (car res))) 12) (fx< (cdr res) 100))))
+      (check "gen-ascii-str is ASCII" (gen-trees-ok (p/gen-ascii-str) ascii-p))
+      (check "gen-utf8-str is valid UTF-8" (gen-trees-ok (p/gen-utf8-str) p/utf8-valid-p))
+      (check "gen-bytes produces invalid UTF-8 too"
+        (any-p (lambda ((s str)) -> bool (not (p/utf8-valid-p s))) (p/gen-sample (p/gen-bytes) 4 200)))
+      (check "gen-str-from stays in its alphabet"
+        (gen-trees-ok (p/gen-str-from "x,y") (lambda ((s str)) -> bool (over-alphabet-p s "x,y"))))
+      (check "gen-sym makes identifier symbols"
+        (all-p (lambda ((y sym)) -> bool (and (symbolp y) (fx> (len (str y)) 0) (fx<= (len (str y)) 12)))
+               (p/gen-sample (p/gen-sym) 8 300)))
+      (check "gen-sexp text parses to one form (also every shrink)" (gen-trees-ok (p/gen-sexp) one-form-p))
+      (check "gen-sexp-tree integers are canonical"
+        (all-p (lambda ((x p/Sexp)) -> bool (match x ((p/SexpInt d) (canonical-int-p d)) (_ t)))
+               (p/gen-sample (p/gen-sexp-tree) 9 2000)))
+      (check "gen-list-range keeps lengths in range while shrinking"
+        (gen-trees-deep-ok (p/gen-list-range (p/gen-i64-range 0 9) 3 6)
+                           (lambda ((xs (list i64))) -> bool (and (>= (length xs) 3) (<= (length xs) 6)))))
+      (check "gen-list-n generates n elements and may shrink below n"
+        (let ((tr (funcall (p/gen-list-n (p/gen-i64-range 1 9) 5) (p/rng-from-seed 1) 0)))
+          (and (fx= (length (p/rose-val tr)) 5) (null (p/rose-val (car (p/rose-children tr)))))))
+      (check "gen-list is sized"
+        (all-p (lambda ((xs (list i64))) -> bool (<= (length xs) 7)) (p/gen-sample (p/gen-resize 7 (p/gen-list (p/gen-i64))) 2 200)))
+      (check "gen-pair shrinks the car, then the cdr"
+        (let ((kids (p/rose-children (funcall (p/gen-pair (fixed-int-gen 4) (fixed-int-gen 3)) (p/rng-from-seed 1) 0))))
+          (equal (pair-vals kids nil) (list (cons 0 3) (cons 2 3) (cons 3 3) (cons 4 0) (cons 4 2)))))
+      (check "gen-bind keeps the dependency through shrinking"
+        (gen-trees-deep-ok (dep-gen) (lambda ((pr (pair i64 (list i64)))) -> bool (fx= (length (cdr pr)) (car pr)))))
+      (check "gen-filter values and shrinks satisfy the predicate"
+        (gen-trees-deep-ok (p/gen-filter (lambda ((x i64)) -> bool (fx= (fxand x 1) 1)) (p/gen-i64-range 0 1000))
+                      (lambda ((x i64)) -> bool (fx= (fxand x 1) 1))))
+      (check "gen-filter gives up with a tree marked not ok"
+        (not (p/rose-ok (funcall (p/gen-filter (lambda ((b bool)) -> bool nil) (p/gen-bool)) (p/rng-from-seed 3) 5))))
+      (check "gen-frequency never picks a zero weight"
+        (all-p (lambda ((x i64)) -> bool (not (fx= x 2)))
+               (p/gen-sample (p/gen-frequency (list (cons 1 (p/gen-const 1)) (cons 0 (p/gen-const 2)) (cons 3 (p/gen-const 3))))
+                             11 300)))
+      (check "gen-elements shrinks toward earlier values"
+        (let ((tr (funcall (p/gen-elements (list 10 20 30)) (p/rng-from-seed 13) 0)))
+          (or (fx= (p/rose-val tr) 10) (equal (p/rose-val (car (p/rose-children tr))) 10))))
+      (check "gen-vec and gen-map build containers"
+        (and (all-p (lambda ((v (vec i64))) -> bool (vecp v)) (p/gen-sample (p/gen-vec (p/gen-i64)) 4 50))
+             (all-p (lambda ((m (map str i64))) -> bool (mapp m)) (p/gen-sample (p/gen-map (p/gen-ascii-str) (p/gen-i64)) 4 50))))
+      (check "gen-no-shrink drops candidates"
+        (null (p/rose-children (funcall (p/gen-no-shrink (p/gen-i64-range 100 200)) (p/rng-from-seed 5) 0))))
+      (check "rose-follow rejects an invalid path"
+        (null (p/rose-follow (p/rose-int 10 0) (list 99)))))))
+
+;; Checks of UTF-8 and S-expression helpers.
+(def- text-checks ((fails (list str))) -> (list str)
+  (->> fails
+    (check "utf8-encode boundaries"
+      (and (equal (bytes-of (p/utf8-encode 128) 0 nil) (list 194 128))
+           (equal (bytes-of (p/utf8-encode 8364) 0 nil) (list 226 130 172))
+           (equal (bytes-of (p/utf8-encode 1114111) 0 nil) (list 244 143 191 191))
+           (equal (bytes-of (p/utf8-encode 55296) 0 nil) (list 239 191 189))))
+    (check "utf8-valid-p rejects overlongs, surrogates, out-of-range and truncated sequences"
+      (and (p/utf8-valid-p "plain") (p/utf8-valid-p (p/utf8-encode 65536))
+           (not (p/utf8-valid-p (str-of (list 192 128)))) (not (p/utf8-valid-p (str-of (list 237 160 128))))
+           (not (p/utf8-valid-p (str-of (list 244 144 128 128)))) (not (p/utf8-valid-p (str-of (list 226 130))))
+           (not (p/utf8-valid-p (str-of (list 128))))))
+    (check "utf8-sanitize escapes invalid bytes (and controls on request)"
+      (and (equal (p/utf8-sanitize (str-of (list 97 255 98)) nil) "a\\xffb")
+           (equal (p/utf8-sanitize "a\nb" t) "a\\x0ab")
+           (equal (p/utf8-sanitize "a\nb" nil) "a\nb")))
+    (check "sexp-render escapes symbols and strings"
+      (equal (p/sexp-render (p/SexpList (list (p/SexpSym "a b") (p/SexpStr "q\"\\") (p/SexpInt "-5") (p/SexpVec nil)
+                                              (p/SexpDot (list (p/SexpSym "x")) (p/SexpSym "nil"))
+                                              (p/SexpQuote (p/SexpF64 1.5)) (p/SexpSym "|"))))
+             "(|a b| \"q\\\"\\\\\" -5 #() (x . |nil|) '1.5 |\\||)"))
+    (check "sexp-render output reads back"
+      (equal (parse-lisp "(|a b| \"q\\\"\" -5 #() (x . |nil|) '1.5)")
+             (parse-lisp (p/sexp-render (p/SexpList (list (p/SexpSym "a b") (p/SexpStr "q\"") (p/SexpInt "-5")
+                                                          (p/SexpVec nil) (p/SexpDot (list (p/SexpSym "x")) (p/SexpSym "nil"))
+                                                          (p/SexpQuote (p/SexpF64 1.5))))))))))
+
+;; A generator that always yields the integer tree of x shrinking toward 0.
+(def- fixed-int-gen ((x i64)) -> (p/Gen i64)
+  (lambda ((_r p/PropRng) (_size i64)) -> (p/Rose i64) (p/rose-int x 0)))
+
+;; Root values of pair trees.
+(def- pair-vals ((ts (list (p/Rose (pair i64 i64)))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null ts) (reverse acc) (pair-vals (cdr ts) (cons (p/rose-val (car ts)) acc))))
+
+;; True when no child of the tree at the end of path still falsifies the headline property (local minimality).
+(def- locally-minimal-p ((rep p/PropReport)) -> bool
+  (let ((node (node-at (funcall (pair-gen) (p/rng-fold (p/rng-from-seed (p/propreport-seed rep)) (p/propreport-trial rep))
+                                (p/propreport-size rep))
+                       (p/propreport-shrink-path rep))))
+    (all-p (lambda ((c (p/Rose (list i64)))) -> bool (not (has-pair-over-100 (p/rose-val c)))) (p/rose-children node))))
+
+;; True when text contains needle.
+(def- has-text ((text str) (needle str)) -> bool
+  (fx>= (string-find text needle 0) 0))
+
+;; Checks of the runner, shrinker, replay and reports.
+(def- run-checks ((fails (list str))) -> (list str)
+  (let* ((cfg (p/prop-config 42 200))
+         (rep (p/prop-check (pair-prop) cfg))
+         (mini (p/prop-replay (pair-gen) rep))
+         (orig (car (parse-lisp (p/propreport-original rep))))
+         (again (p/prop-check (pair-prop) cfg))
+         (replay (p/prop-check (pair-prop) (p/propconfig-with-only-trial cfg (p/propreport-trial rep))))
+         (other (p/prop-check (pair-prop) (p/propconfig-with-seed cfg 43)))
+         (pass (p/prop-check (p/prop-for-all "rev-rev" (p/gen-list (p/gen-i64))
+                                             (lambda ((xs (list i64))) -> bool (equal (reverse (reverse xs)) xs)))
+                             cfg))
+         (half (p/prop-check (p/prop-for-all-verdict "odd-only" (p/gen-i64-range 0 1000)
+                                                     (lambda ((x i64)) -> p/Verdict (if (fx= (fxand x 1) 0) (p/Discard) (p/Pass))))
+                             cfg))
+         (never (p/prop-check (p/prop-for-all "never" (p/gen-filter (lambda ((b bool)) -> bool nil) (p/gen-bool))
+                                              (lambda ((b bool)) -> bool t))
+                              (p/propconfig-with-max-discards cfg 30)))
+         (budget (p/prop-check (p/prop-for-all "sum-small" (p/gen-list-n (p/gen-i64-range 0 1000000) 30)
+                                               (lambda ((xs (list i64))) -> bool (fx< (sum xs 0) 1000)))
+                               (p/propconfig-with-shrink-budget cfg 5)))
+         (eqv (p/prop-check (p/prop-for-all-verdict "sq-nonneg" (p/gen-i64-range -3 3)
+                                                    (lambda ((x i64)) -> p/Verdict (p/verdict-equal "square" (fx* x x) x)))
+                            cfg))
+         (suite (p/prop-check-suite (list (pair-prop) (p/prop-for-all "t" (p/gen-bool) (lambda ((b bool)) -> bool t))) cfg))
+         (text (p/prop-format-report rep))
+         (stext (p/prop-format-suite suite)))
+    (->> fails
+      (check "the pair property fails at some trial" (and (eq (p/propreport-status rep) 'fail) (fx>= (p/propreport-trial rep) 0)))
+      (check "its original counterexample has 30 elements" (fx= (length orig) 30))
+      (check "it shrinks to exactly 2 elements" (and (pairp mini) (fx= (length (car mini)) 2)))
+      (check "the 2 elements sum to exactly 101" (and (pairp mini) (fx= (sum (car mini) 0) 101)))
+      (check "the minimal counterexample is locally minimal" (locally-minimal-p rep))
+      (check "the shown minimal matches the replayed value" (equal (p/propreport-minimal rep) (format-sexp (car mini))))
+      (check "shrink statistics are recorded"
+        (and (fx> (p/propreport-shrink-steps rep) 0) (fx>= (p/propreport-shrink-attempts rep) (p/propreport-shrink-steps rep))
+             (fx= (length (p/propreport-shrink-path rep)) (p/propreport-shrink-steps rep))
+             (not (p/propreport-shrink-exhausted rep)) (equal (p/propreport-error rep) "property returned nil")))
+      (check "the same seed reproduces the exact same report" (equal rep again))
+      (check "replaying only the failing trial reproduces it"
+        (and (equal (p/propreport-original replay) (p/propreport-original rep))
+             (equal (p/propreport-minimal replay) (p/propreport-minimal rep))
+             (equal (p/propreport-shrink-path replay) (p/propreport-shrink-path rep))
+             (fx= (p/propreport-trial replay) (p/propreport-trial rep))))
+      (check "another seed finds another original" (not (equal (p/propreport-original other) (p/propreport-original rep))))
+      (check "a true property passes every trial"
+        (and (p/prop-report-ok-p pass) (fx= (p/propreport-passed pass) 200) (fx= (p/propreport-trial pass) -1)))
+      (check "discards do not count as passes"
+        (and (p/prop-report-ok-p half) (fx= (p/propreport-passed half) 200) (fx> (p/propreport-discarded half) 0)))
+      (check "an unsatisfiable filter gives up at the discard limit"
+        (and (eq (p/propreport-status never) 'gave-up) (fx= (p/propreport-discarded never) 30)))
+      (check "the shrink budget bounds the walk"
+        (and (eq (p/propreport-status budget) 'fail) (fx<= (p/propreport-shrink-attempts budget) 5)
+             (p/propreport-shrink-exhausted budget)))
+      (check "verdict-equal explains a mismatch at a locally minimal value"
+        (and (eq (p/propreport-status eqv) 'fail)
+             (or (and (equal (p/propreport-minimal eqv) "-1") (equal (p/propreport-error eqv) "square: expected 1, got -1"))
+                 (and (equal (p/propreport-minimal eqv) "2") (equal (p/propreport-error eqv) "square: expected 4, got 2")))))
+      (check "verdict-all returns the first failure"
+        (equal (p/verdict-all (list (p/Pass) (p/Fail "b") (p/Fail "c"))) (p/Fail "b")))
+      (check "suite counts and summary"
+        (and (equal (p/prop-suite-counts suite) (vec 1 1 0)) (not (p/prop-suite-ok-p suite))
+             (has-text stext "2 properties: 1 passed, 1 failed, 0 gave up")))
+      (check "text report shows seed, trial, original, minimal and error"
+        (and (has-text text "[FAIL] no-pair-sums-over-100") (has-text text "seed: 42")
+             (has-text text (cat "minimal:  " (p/propreport-minimal rep))) (has-text text "error:    property returned nil")))
+      (check "prop-show-text escapes controls and clips long values"
+        (and (equal (p/prop-show-text "a\tb" 100) "a\\x09b")
+             (has-text (p/prop-show-text (p/utf8-encode 8364) 1) "... (3 bytes)")))
+      (check "prop-show-text treats a negative limit as 0 and stays valid UTF-8"
+        (let ((euros (cat (p/utf8-encode 8364) (p/utf8-encode 8364))))
+          (and (equal (p/prop-show-text euros -1) "... (6 bytes)") (p/utf8-valid-p (p/prop-show-text euros -1))
+               (equal (p/prop-show-text euros -1152921504606846976) "... (6 bytes)")
+               (equal (p/prop-show-text euros 4) (cat (p/utf8-encode 8364) "... (6 bytes)"))))))))
+
+;; A tree whose shrink candidates raise when forced, so a test fails loudly if the shrinker expands it.
+(def- bomb-rose ((x i64)) -> (p/Rose i64)
+  (p/make-rose x t (lambda () -> (p/LSeq (p/Rose i64)) (error "prop_test: shrink candidates were forced"))))
+
+;; A tree with the single candidate child (not forced until the stream is).
+(def- rose-with ((x i64) (child (p/Rose i64))) -> (p/Rose i64)
+  (p/make-rose x t (lambda () -> (p/LSeq (p/Rose i64)) (p/lseq-from-list (list child)))))
+
+;; A generator that always yields the tree tr.
+(def- (fixed-gen a) ((tr (p/Rose a))) -> (p/Gen a)
+  (lambda ((_r p/PropRng) (_size i64)) -> (p/Rose a) tr))
+
+;; Total number of elements of a list of lists.
+(def- total-len ((xss (list (list i64))) (acc i64)) -> i64
+  (if (null xss) acc (total-len (cdr xss) (fx+ acc (length (car xss))))))
+
+;; True when every element of every inner list is 0.
+(def- all-zero-p ((xss (list (list i64)))) -> bool
+  (all-p (lambda ((xs (list i64))) -> bool (all-p (lambda ((x i64)) -> bool (fx= x 0)) xs)) xss))
+
+;; The first value of a one-element replay result, or the fallback.
+(def- (replayed a) ((r (list a)) (fallback a)) -> a
+  (if (pairp r) (car r) fallback))
+
+;; Review regressions: shrink candidates are forced lazily and never past the budget, nested lists shrink cheaply,
+;; frequency weights near 2^60 stay exact, and extreme sizes are clamped.
+(def- lazy-checks ((fails (list str))) -> (list str)
+  (let* ((cfg (p/prop-config 42 100))
+         (never (lambda ((_x i64)) -> bool nil))
+         (b0 (p/prop-check (p/prop-for-all "bomb-root" (fixed-gen (bomb-rose 7)) never) (p/propconfig-with-shrink-budget cfg 0)))
+         (b1 (p/prop-check (p/prop-for-all "bomb-child" (fixed-gen (rose-with 9 (bomb-rose 4))) never)
+                           (p/propconfig-with-shrink-budget cfg 1)))
+         (never-list (lambda ((_xs (list i64))) -> bool nil))
+         (bl (p/prop-check (p/prop-for-all "bomb-elements" (fixed-gen (p/rose-list (list (bomb-rose 1) (bomb-rose 2) (bomb-rose 3))))
+                                           never-list)
+                           cfg))
+         (short (lambda ((xs (list i64))) -> bool (fx< (length xs) 3)))
+         (row (p/rose-list (list (rose-with 9 (p/rose-leaf 1)) (bomb-rose 5) (bomb-rose 5))))
+         (bs5 (p/prop-check (p/prop-for-all "bomb-later-elements" (fixed-gen row) short) (p/propconfig-with-shrink-budget cfg 5)))
+         (bs6 (p/prop-check (p/prop-for-all "bomb-later-elements" (fixed-gen row) short) (p/propconfig-with-shrink-budget cfg 6)))
+         (few (lambda ((xss (list (list i64)))) -> bool (fx< (total-len xss 0) 10)))
+         (g60 (p/gen-list-n (p/gen-list-n (p/gen-i64) 60) 60))
+         (n0 (p/prop-check (p/prop-for-all "nested-60x60" g60 few) (p/propconfig-with-shrink-budget cfg 0)))
+         (gnest (p/gen-list (p/gen-list (p/gen-i64))))
+         (nest (p/prop-check (p/prop-for-all "nested" gnest few) cfg))
+         (nest-min (replayed (p/prop-replay gnest nest) nil))
+         (heavy (p/gen-frequency (list (cons 1152921504606846974 (p/gen-const 1)) (cons 1 (p/gen-const 2)))))
+         (halves (p/gen-frequency (list (cons 576460752303423487 (p/gen-const 1)) (cons 576460752303423488 (p/gen-const 2)))))
+         (halves-sample (p/gen-sample halves 3 200))
+         (big-filter (p/gen-filter (lambda ((x i64)) -> bool (fx< x 0)) (p/gen-sized (lambda ((s i64)) -> (p/Gen i64) (p/gen-const s))))))
+    (->> fails
+      (check "a zero shrink budget never forces candidates"
+        (and (eq (p/propreport-status b0) 'fail) (fx= (p/propreport-shrink-attempts b0) 0)
+             (p/propreport-shrink-exhausted b0) (equal (p/propreport-minimal b0) "7")))
+      (check "a spent budget never forces the candidates of the last failing candidate"
+        (and (equal (p/propreport-minimal b1) "4") (fx= (p/propreport-shrink-steps b1) 1)
+             (fx= (p/propreport-shrink-attempts b1) 1) (p/propreport-shrink-exhausted b1)))
+      (check "chunk removal never forces element candidates"
+        (and (equal (p/propreport-minimal bl) (format-sexp nil)) (fx= (p/propreport-shrink-steps bl) 1)
+             (not (p/propreport-shrink-exhausted bl))))
+      (check "element shrinks expand one position at a time"
+        (and (equal (p/propreport-minimal bs5) "(1 5 5)") (fx= (p/propreport-shrink-attempts bs5) 5)
+             (equal (p/propreport-minimal bs6) "(1 5 5)") (fx= (p/propreport-shrink-attempts bs6) 6)))
+      (check "a 60x60 nested list with budget 0 reports without shrinking"
+        (and (eq (p/propreport-status n0) 'fail) (fx= (p/propreport-shrink-attempts n0) 0) (p/propreport-shrink-exhausted n0)
+             (equal (p/propreport-minimal n0) (p/propreport-original n0))))
+      (check "nested gen-list shrinks to 10 zeros"
+        (and (eq (p/propreport-status nest) 'fail) (fx= (total-len nest-min 0) 10) (all-zero-p nest-min)))
+      (check "gen-frequency weights near 2^60 stay exact"
+        (and (all-p (lambda ((x i64)) -> bool (fx= x 1)) (p/gen-sample heavy 5 200))
+             (pairp (member 1 halves-sample)) (pairp (member 2 halves-sample))))
+      (check "gen-filter clamps sizes near 2^60 instead of wrapping negative"
+        (not (p/rose-ok (funcall big-filter (p/rng-from-seed 1) 1152921504606846975))))
+      (check "gen-i64 and gen-f64 accept extreme sizes"
+        (and (fx= (length (p/gen-sample (p/gen-resize -1152921504606846976 (p/gen-i64)) 2 100)) 100)
+             (fx= (length (p/gen-sample (p/gen-resize 1152921504606846975 (p/gen-i64)) 2 100)) 100)
+             (all-p (lambda ((x f64)) -> bool (f64= x x)) (p/gen-sample (p/gen-resize -1152921504606846976 (p/gen-f64 nil)) 2 100))
+             (all-p (lambda ((x f64)) -> bool (f64= x x)) (p/gen-sample (p/gen-resize 1152921504606846975 (p/gen-f64 nil)) 2 100))))
+      (check "lseq helpers stay lazy and ordered"
+        (and (equal (p/lseq-to-list (p/lseq-append (p/lseq-from-list (list 1 2))
+                                                   (lambda () -> (p/LSeq i64) (p/lseq-from-list (list 3)))))
+                    (list 1 2 3))
+             (equal (p/lseq-to-list (p/lseq-filter (lambda ((x i64)) -> bool (fx= (fxand x 1) 0))
+                                                   (p/lseq-map (lambda ((x i64)) -> i64 (fx* x 3)) (p/lseq-from-list (list 1 2 3 4)))))
+                    (list 6 12))
+             (match (p/lseq-append (p/lseq-from-list (list 5))
+                                   (lambda () -> (p/LSeq i64) (error "prop_test: lseq-append forced its tail early")))
+               ((p/LCons h _tl) (fx= h 5))
+               (_ nil)))))))
+
+;; Rendered outputs folded into the digest, so every execution mode must agree byte for byte.
+(def- digest-text () -> str
+  (let ((cfg (p/prop-config 42 200)))
+    (cat (p/prop-format-report (p/prop-check (pair-prop) cfg))
+         (format-sexp (p/gen-sample (p/gen-i64) 1 50))
+         (format-sexp (p/gen-sample (p/gen-f64 t) 1 50))
+         (format-sexp (p/gen-sample (p/gen-utf8-str) 1 20))
+         (format-sexp (p/gen-sample (p/gen-sexp) 1 20))
+         (format-sexp (p/gen-sample (dep-gen) 1 20)))))
+
+;; Hex of the first 8 digest bytes.
+(def- hex-prefix ((s str) (i i64) (acc (list str))) -> str
+  (if (fx= i 8)
+    (bytes-concat (reverse acc))
+    (let ((b (byte s i))
+          (h "0123456789abcdef"))
+      (hex-prefix s (fx+ i 1)
+        (cons (cat (sub h (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub h (fxand b 15) (fx+ (fxand b 15) 1))) acc)))))
+
+;; Runs every check; returns the pass marker with the output digest, or the failing labels.
+(def main () -> str
+  (let ((fails (->> nil (rng-checks) (gen-checks) (text-checks) (run-checks) (lazy-checks))))
+    (if (null fails)
+      (cat "PROP_TESTS_PASSED " (hex-prefix (sha256 (digest-text)) 0 nil))
+      (cat "FAIL: " (string-join (reverse fails) ", ")))))

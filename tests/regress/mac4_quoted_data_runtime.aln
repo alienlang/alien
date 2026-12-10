@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; data-only quoted symbols stay plain in the macro result and in the run-time value
+(module mm (export m f1 tag)
+  (def f1 (x) (+ x 10))
+  (def tag () 'f1)
+  (defmacro m (x) `(list (get (map 'f1 1 'k 2) 'f1) (map-get (map 'f1 7) 'f1) ',(tag) (quote f1) '(f1))))
+(import mm :as q)
+(def main () (list (q/m 1) (q/tag)))

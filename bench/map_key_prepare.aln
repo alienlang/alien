@@ -1,0 +1,32 @@
+;; Time one AIR map-keys call on two map keys that share a graph of n nodes.
+;;   build/alien --file bench/map_key_prepare.aln --out-elf /tmp/map-key-prepare
+;;   /tmp/map-key-prepare --call bench-deep --args '(8192)'
+;; Add --gc-size 65536 to the second command to use a 64 KiB initial heap.
+;; Each run returns (nanoseconds correct-order) after checking both insertion orders.
+(def make-graph (n tail)
+  (if (fx<= n 0)
+    tail
+    (make-graph (fx- n 1)
+      (if (fx= (fxand n 1) 0) (vec n tail) (cons n tail)))))
+
+(def make-nested-key (id payload)
+  (map-put (map-put (map-put (make-map) 0 id) 1 (cons id payload)) 2 17))
+
+(def is-sorted (keys)
+  (and (pairp keys)
+       (pairp (cdr keys))
+       (null (cdr (cdr keys)))
+       (fx= 0 (map-get (car keys) 0))
+       (fx= 1 (map-get (car (cdr keys)) 0))))
+
+(def bench-deep ((n i64)) (!io)
+  (let* ((graph (make-graph n nil))
+         (a (make-nested-key 0 graph))
+         (b (make-nested-key 1 graph))
+         (m (map-put (map-put (make-map) b 1) a 0))
+         (warm (and (is-sorted (map-keys (map-put (map-put (make-map) a 0) b 1)))
+                    (is-sorted (map-keys m))))
+         (start (sys-time-ns))
+         (keys (map-keys m))
+         (elapsed (- (sys-time-ns) start)))
+    (list elapsed (and warm (is-sorted keys)))))

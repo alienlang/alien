@@ -1,0 +1,434 @@
+;;; xa_air_eval_t21.aln -- Wave-T21 Pillar C six-family vector runtime routines and self-tests
+;;; for alien-air-eval: rt_b_vecx_append, rt_b_vecx_push, rt_b_vecx_sub, rt_b_vecx_take,
+;;; rt_b_vecx_drop, and rt_b_vecx_tail, wired for direct call.rt/tailcall.rt and first-class closures.
+;;; Concatenated in AIR_EVAL_MODULES before xa_air_eval_selftest.aln.
+
+;;; ============================================================================
+;;; Section T21.1: Family Classification, Limits, and In-Place Copy Helpers
+;;; ============================================================================
+
+;; Classifies a dereferenced value into one of the six supported vector families, or nil otherwise.
+(def- xaire-vecx-fam ((v any)) -> (? sym)
+  (cond
+    ((vecp v) 'vec)
+    ((i64-vecp v) 'i64)
+    ((f64-vecp v) 'f64)
+    ((f32-vecp v) 'f32)
+    ((i32-vecp v) 'i32)
+    ((u8-vecp v) 'u8)
+    (t nil)))
+
+;; Returns the element count of a classified vector value.
+(def- xaire-vecx-len ((fam sym) (v any)) -> i64
+  (case fam
+    (vec (vec-len v))
+    (i64 (i64-vec-len v))
+    (f64 (f64-vec-len v))
+    (f32 (f32-vec-len v))
+    (i32 (i32-vec-len v))
+    (else (u8-vec-len v))))
+
+;; Returns the runtime maximum element count enforced for a vector family.
+(def- xaire-vecx-max ((fam sym)) -> i64
+  (case fam
+    ((vec i64 f64) 33554432)
+    ((f32 i32) 134217724)
+    (else 268435456)))
+
+;; Returns a native-style type name for a value (virtual wrapper or host value) in f64 conversion errors.
+(def- xaire-vecx-type-name ((v any) (mem xaae-mem-map)) -> str
+  (let ((vn (xaire-virtual-type-name v mem)))
+    (cond
+      ((not (null vn)) vn)
+      ((null v) "nil")
+      ((eq v t) "bool")
+      ((symbolp v) "symbol")
+      ((stringp v) "string")
+      ((vecp v) "vec")
+      ((i64-vecp v) "i64-vec")
+      ((f64-vecp v) "f64-vec")
+      ((f32-vecp v) "f32-vec")
+      ((i32-vecp v) "i32-vec")
+      ((u8-vecp v) "u8-vec")
+      ((mapp v) "map")
+      ((pairp v) "pair")
+      ((slicep v) "slice")
+      ((pidp v) "pid")
+      ((functionp v) "function")
+      (t "object"))))
+
+;; Tail-recursively copies `cnt` boxed vector slots from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-vec ((dst !vec) (src vec) (s-off i64) (d-off i64) (cnt i64)) -> !vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-vec (vec-set dst d-off (vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Tail-recursively copies `cnt` i64-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-i64 ((dst !i64-vec) (src i64-vec) (s-off i64) (d-off i64) (cnt i64)) -> !i64-vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-i64 (i64-vec-set dst d-off (i64-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Tail-recursively copies `cnt` f64-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-f64 ((dst !f64-vec) (src f64-vec) (s-off i64) (d-off i64) (cnt i64)) -> !f64-vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-f64 (f64-vec-set dst d-off (f64-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Tail-recursively copies `cnt` f32-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-f32 ((dst !f32-vec) (src f32-vec) (s-off i64) (d-off i64) (cnt i64)) -> !f32-vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-f32 (f32-vec-set dst d-off (f32-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Tail-recursively copies `cnt` i32-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-i32 ((dst !i32-vec) (src i32-vec) (s-off i64) (d-off i64) (cnt i64)) -> !i32-vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-i32 (i32-vec-set dst d-off (i32-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Tail-recursively copies `cnt` u8-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
+(def- xaire-vecx-copy-u8 ((dst !u8-vec) (src u8-vec) (s-off i64) (d-off i64) (cnt i64)) -> !u8-vec
+  (if (fx<= cnt 0)
+    dst
+    (xaire-vecx-copy-u8 (u8-vec-set dst d-off (u8-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
+
+;; Allocates a fresh vector of `fam` containing `a[0..na)` followed by `b[0..nb)`.
+(def- xaire-vecx-append-fam ((fam sym) (a any) (b any) (na i64) (nb i64)) -> any
+  (let ((tot (fx+ na nb)))
+    (case fam
+      (vec (xaire-vecx-copy-vec (xaire-vecx-copy-vec (vec-make tot nil) a 0 0 na) b 0 na nb))
+      (i64 (xaire-vecx-copy-i64 (xaire-vecx-copy-i64 (i64-vec-make tot 0) a 0 0 na) b 0 na nb))
+      (f64 (xaire-vecx-copy-f64 (xaire-vecx-copy-f64 (f64-vec-make tot 0.0) a 0 0 na) b 0 na nb))
+      (f32 (xaire-vecx-copy-f32 (xaire-vecx-copy-f32 (f32-vec-make tot 0.0) a 0 0 na) b 0 na nb))
+      (i32 (xaire-vecx-copy-i32 (xaire-vecx-copy-i32 (i32-vec-make tot 0) a 0 0 na) b 0 na nb))
+      (else (xaire-vecx-copy-u8 (xaire-vecx-copy-u8 (u8-vec-make tot 0) a 0 0 na) b 0 na nb)))))
+
+;; Allocates a fresh vector of `fam` containing `v[0..n)` followed by validated element `x`.
+(def- xaire-vecx-push-fam ((fam sym) (v any) (n i64) (x any)) -> any
+  (let ((tot (fx+ n 1)))
+    (case fam
+      (vec (vec-set (xaire-vecx-copy-vec (vec-make tot nil) v 0 0 n) n x))
+      (i64 (i64-vec-set (xaire-vecx-copy-i64 (i64-vec-make tot 0) v 0 0 n) n x))
+      (f64 (f64-vec-set (xaire-vecx-copy-f64 (f64-vec-make tot 0.0) v 0 0 n) n x))
+      (f32 (f32-vec-set (xaire-vecx-copy-f32 (f32-vec-make tot 0.0) v 0 0 n) n x))
+      (i32 (i32-vec-set (xaire-vecx-copy-i32 (i32-vec-make tot 0) v 0 0 n) n x))
+      (else (u8-vec-set (xaire-vecx-copy-u8 (u8-vec-make tot 0) v 0 0 n) n x)))))
+
+;; Allocates a fresh vector of `fam` containing the slice `v[lo..lo+cnt)`.
+(def- xaire-vecx-sub-fam ((fam sym) (v any) (lo i64) (cnt i64)) -> any
+  (case fam
+    (vec (xaire-vecx-copy-vec (vec-make cnt nil) v lo 0 cnt))
+    (i64 (xaire-vecx-copy-i64 (i64-vec-make cnt 0) v lo 0 cnt))
+    (f64 (xaire-vecx-copy-f64 (f64-vec-make cnt 0.0) v lo 0 cnt))
+    (f32 (xaire-vecx-copy-f32 (f32-vec-make cnt 0.0) v lo 0 cnt))
+    (i32 (xaire-vecx-copy-i32 (i32-vec-make cnt 0) v lo 0 cnt))
+    (else (xaire-vecx-copy-u8 (u8-vec-make cnt 0) v lo 0 cnt))))
+
+;;; ============================================================================
+;;; Section T21.2: Element Conversion, Fixnum Index Checks, and Runtime Dispatch
+;;; ============================================================================
+
+;; Validates an element for `vec-push` according to the family's exact `<k>-set` conversion rules.
+(def- xaire-vecx-chk-elem ((fam sym) (raw-x any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map))
+  (if (eq fam 'vec)
+    (values t raw-x)
+    (xaire-ok* ((x (xaire-packed-deref raw-x dgen agen mem)))
+      (case fam
+        (i64
+         (if (and (not (xaire-raw-p x)) (numberp x) (not (f64p x))
+                  (>= x -9223372036854775808) (<= x 9223372036854775807))
+           (values t x)
+           (xaire-trap "type" "Expected integer")))
+        (f64
+         (if (and (not (xaire-raw-p x)) (or (f64p x) (numberp x)))
+           (values t x)
+           (xaire-trap "type" (cat "expected an f64 value, got " (xaire-vecx-type-name x mem)))))
+        (f32
+         (if (and (not (xaire-raw-p x)) (or (f64p x) (numberp x)))
+           (values t x)
+           (xaire-trap "type" "Expected integer")))
+        (i32
+         (cond
+           ((or (xaire-raw-p x) (not (numberp x)) (f64p x))
+            (xaire-trap "type" "Expected integer"))
+           ((or (< x -2147483648) (> x 2147483647))
+            (xaire-trap "type" "i32 element out of range (expected -2147483648..2147483647)"))
+           (t (values t x))))
+        (else
+         (cond
+           ((or (xaire-raw-p x) (not (numberp x)) (f64p x))
+            (xaire-trap "type" "Expected integer"))
+           ((or (< x 0) (> x 255))
+            (xaire-trap "type" "u8 element out of range (expected 0..255)"))
+           (t (values t x))))))))
+
+;; Requires a tagged 61-bit fixnum index for slicing forms, trapping with Runtime type error otherwise.
+(def- xaire-vecx-req-fx ((v any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map))
+  (xaire-ok* ((dv (xaire-packed-deref v dgen agen mem)))
+    (if (and (not (xaire-raw-p dv)) (not (f64p dv)) (xaire-fixnum-p dv))
+      (values t dv)
+      (xaire-trap "type" "Runtime type error"))))
+
+;; Executes `rt_b_vecx_append`: checks arg0 kind, arg1 matching family, and family size limit before copying.
+(def- xaire-rt-vecx-append ((vals xaae-any-list) (st xaae-state))
+  (xaire-with-rt-ctx
+    (xaire-req-arity 2 "rt_b_vecx_append" vals
+      (xaire-ok* ((a (xaire-packed-deref (nth 0 vals) dgen agen mem)))
+        (let ((fa (xaire-vecx-fam a)))
+          (if (null fa)
+            (xaire-trap "type" "Runtime type error")
+            (xaire-ok* ((b (xaire-packed-deref (nth 1 vals) dgen agen mem)))
+              (let ((fb (xaire-vecx-fam b)))
+                (if (not (eq fa fb))
+                  (xaire-trap "type" "Runtime type error")
+                  (let ((na (xaire-vecx-len fa a))
+                        (nb (xaire-vecx-len fa b)))
+                    (if (> (+ na nb) (xaire-vecx-max fa))
+                      (xaire-trap "bounds" "Index out of bounds")
+                      (values t (list (xaire-wrap-arena (xaire-vecx-append-fam fa a b na nb) astk))))))))))))))
+
+;; Executes `rt_b_vecx_push`: checks arg0 kind, element conversion, and family size limit before copying.
+(def- xaire-rt-vecx-push ((vals xaae-any-list) (st xaae-state))
+  (xaire-with-rt-ctx
+    (xaire-req-arity 2 "rt_b_vecx_push" vals
+      (xaire-ok* ((v (xaire-packed-deref (nth 0 vals) dgen agen mem)))
+        (let ((fam (xaire-vecx-fam v)))
+          (if (null fam)
+            (xaire-trap "type" "Runtime type error")
+            (xaire-ok* ((x (xaire-vecx-chk-elem fam (nth 1 vals) dgen agen mem)))
+              (let ((n (xaire-vecx-len fam v)))
+                (if (> (+ n 1) (xaire-vecx-max fam))
+                  (xaire-trap "bounds" "Index out of bounds")
+                  (values t (list (xaire-wrap-arena (xaire-vecx-push-fam fam v n x) astk))))))))))))
+
+;; Executes `rt_b_vecx_sub`: checks arg0 kind, fixnum lo/hi, and 0 <= lo <= hi <= len before copying.
+(def- xaire-rt-vecx-sub ((vals xaae-any-list) (st xaae-state))
+  (xaire-with-rt-ctx
+    (xaire-req-arity 3 "rt_b_vecx_sub" vals
+      (xaire-ok* ((v (xaire-packed-deref (nth 0 vals) dgen agen mem)))
+        (let ((fam (xaire-vecx-fam v)))
+          (if (null fam)
+            (xaire-trap "type" "Runtime type error")
+            (xaire-ok* ((lo (xaire-vecx-req-fx (nth 1 vals) dgen agen mem))
+                        (hi (xaire-vecx-req-fx (nth 2 vals) dgen agen mem)))
+              (let ((n (xaire-vecx-len fam v)))
+                (if (or (< lo 0) (< hi lo) (> hi n))
+                  (xaire-trap "bounds" "Index out of bounds")
+                  (values t (list (xaire-wrap-arena (xaire-vecx-sub-fam fam v lo (fx- hi lo)) astk))))))))))))
+
+;; Executes `rt_b_vecx_take` or `rt_b_vecx_drop`: checks arg0 kind, fixnum k, and 0 <= k <= len before slicing.
+(def- xaire-rt-vecx-take-drop ((is-take bool) (rname str) (vals xaae-any-list) (st xaae-state))
+  (xaire-with-rt-ctx
+    (xaire-req-arity 2 rname vals
+      (xaire-ok* ((v (xaire-packed-deref (nth 0 vals) dgen agen mem)))
+        (let ((fam (xaire-vecx-fam v)))
+          (if (null fam)
+            (xaire-trap "type" "Runtime type error")
+            (xaire-ok* ((k (xaire-vecx-req-fx (nth 1 vals) dgen agen mem)))
+              (let ((n (xaire-vecx-len fam v)))
+                (if (or (< k 0) (> k n))
+                  (xaire-trap "bounds" "Index out of bounds")
+                  (let ((lo (if is-take 0 k))
+                        (cnt (if is-take k (fx- n k))))
+                    (values t (list (xaire-wrap-arena (xaire-vecx-sub-fam fam v lo cnt) astk)))))))))))))
+
+;; Executes `rt_b_vecx_tail`: checks arg0 kind and 1 <= len before returning slice [1, len).
+(def- xaire-rt-vecx-tail ((vals xaae-any-list) (st xaae-state))
+  (xaire-with-rt-ctx
+    (xaire-req-arity 1 "rt_b_vecx_tail" vals
+      (xaire-ok* ((v (xaire-packed-deref (nth 0 vals) dgen agen mem)))
+        (let ((fam (xaire-vecx-fam v)))
+          (if (null fam)
+            (xaire-trap "type" "Runtime type error")
+            (let ((n (xaire-vecx-len fam v)))
+              (if (< n 1)
+                (xaire-trap "bounds" "Index out of bounds")
+                (values t (list (xaire-wrap-arena (xaire-vecx-sub-fam fam v 1 (fx- n 1)) astk)))))))))))
+
+;; Dispatches the six Wave-T21 Pillar C vector runtime labels for direct and first-class calls.
+(def xaire-rt-vecx ((rname str) (vals xaae-any-list) (st xaae-state))
+  (case rname
+    ("rt_b_vecx_append" (xaire-rt-vecx-append vals st))
+    ("rt_b_vecx_push" (xaire-rt-vecx-push vals st))
+    ("rt_b_vecx_sub" (xaire-rt-vecx-sub vals st))
+    ("rt_b_vecx_take" (xaire-rt-vecx-take-drop t rname vals st))
+    ("rt_b_vecx_drop" (xaire-rt-vecx-take-drop nil rname vals st))
+    ("rt_b_vecx_tail" (xaire-rt-vecx-tail vals st))
+    (else (xaire-trap "user" (cat "unknown runtime routine: " rname)))))
+
+;;; ============================================================================
+;;; Section T21.3: AIR-Eval Self-Test Suite (Part 20: Pillar C Six-Family Parity)
+;;; ============================================================================
+
+;; Self-test group 20a: six-family value parity, fresh empty results, tailcall.rt, and first-class closures.
+(def- xaire-tests-20a-values ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m-vec "(air-module m_t21a
+                   (func tail_wrap ((v val)) -> (val)
+                     (block entry ((v val))
+                       (tailcall.rt (sym rt_b_vecx_tail) v)))
+                   (func xa_main () -> (val)
+                     (block entry ()
+                       (= c1 (h.const 1)) (= c2 (h.const 2)) (= c3 (h.const 3)) (= c4 (h.const 4))
+                       (= c0 (h.const 0))
+                       (= va (call.rt (sym rt_b_vec) c1 c2))
+                       (= vb (call.rt (sym rt_b_vec) c3))
+                       (= ap (call.rt (sym rt_b_vecx_append) va vb))
+                       (= pu (call.rt (sym rt_b_vecx_push) ap c4))
+                       (= su (call.rt (sym rt_b_vecx_sub) pu c1 c3))
+                       (= tk (call.rt (sym rt_b_vecx_take) pu c2))
+                       (= dr (call.rt (sym rt_b_vecx_drop) pu c2))
+                       (= tl (call tail_wrap pu))
+                       (= e1 (call.rt (sym rt_b_vecx_sub) va c0 c0))
+                       (= e2 (call.rt (sym rt_b_vecx_sub) va c0 c0))
+                       (= clo_ap (h.clo.new __xa_b_vec-append))
+                       (= ap2 (call.clo clo_ap va vb))
+                       (= clo_pu (h.clo.new vec-push))
+                       (= pu2 (call.clo clo_pu ap2 c4))
+                       (= clo_eq (h.clo.new __xa_b_eq))
+                       (= fresh (call.clo clo_eq e1 e2))
+                       (= r (call.rt (sym rt_b_vec) ap pu su tk dr tl pu2 fresh))
+                       (ret r))))")
+         (m-packed-ok "(air-module m_t21b
+                         (func xa_main () -> (val)
+                           (block entry ()
+                             (= c0 (h.const 0)) (= c1 (h.const 1)) (= c2 (h.const 2))
+                             (= c10 (h.const 10)) (= c20 (h.const 20)) (= c255 (h.const 255))
+                             (= f1 (call.rt (sym rt_b_f64) c1)) (= f2 (call.rt (sym rt_b_f64) c2))
+                             (= i64a (call.rt (sym rt_b_i64_vec_make) c1 c10))
+                             (= i64p (call.rt (sym rt_b_vecx_push) i64a c20))
+                             (= i64t (call.rt (sym rt_b_vecx_tail) i64p))
+                             (= f64a (call.rt (sym rt_b_f64_vec_make) c1 f1))
+                             (= f64b (call.rt (sym rt_b_vecx_append) f64a f64a))
+                             (= f64p (call.rt (sym rt_b_vecx_push) f64b f2))
+                             (= f32a (call.rt (sym rt_b_f32_vec_make) c1 f1))
+                             (= f32p (call.rt (sym rt_b_vecx_push) f32a f2))
+                             (= i32a (call.rt (sym rt_b_i32_vec_make) c1 c10))
+                             (= i32p (call.rt (sym rt_b_vecx_push) i32a c20))
+                             (= u8a (call.rt (sym rt_b_u8_vec_make) c1 c10))
+                             (= u8p (call.rt (sym rt_b_vecx_push) u8a c255))
+                             (= clo_tk (h.clo.new __xa_b_vec-take))
+                             (= u8tk (call.clo clo_tk u8p c1))
+                             (= clo_dr (h.clo.new __xa_b_vec-drop))
+                             (= u8dr (call.clo clo_dr u8p c1))
+                             (= clo_su (h.clo.new __xa_b_vec-sub))
+                             (= i32su (call.clo clo_su i32p c1 c2))
+                             (= clo_tl (h.clo.new __xa_b_vec-tail))
+                             (= f32tl (call.clo clo_tl f32p))
+                             (= i64_v (call.rt (sym rt_b_i64_vec_ref) i64t c0))
+                             (= f64_v (call.rt (sym rt_b_f64_vec_ref) f64p c2))
+                             (= f32_v (call.rt (sym rt_b_f32_vec_ref) f32tl c0))
+                             (= i32_v (call.rt (sym rt_b_i32_vec_ref) i32su c0))
+                             (= u8_0 (call.rt (sym rt_b_u8_vec_ref) u8tk c0))
+                             (= u8_1 (call.rt (sym rt_b_u8_vec_ref) u8dr c0))
+                             (= r (call.rt (sym rt_b_vec) i64_v f64_v f32_v i32_v u8_0 u8_1))
+                             (ret r))))"))
+    (->> acc
+      (xaire-st-check "65a.t21c_vecx_vec_ops_and_fresh" m-vec "xa_main" nil 20000 nil 'done
+        "#(#(1 2 3) #(1 2 3 4) #(2 3) #(1 2) #(3 4) #(2 3 4) #(1 2 3 4) nil)")
+      (xaire-st-check "65b.t21c_vecx_packed_six_families" m-packed-ok "xa_main" nil 20000 nil 'done
+        "#(20 2.0 2.0 20 10 255)"))))
+
+;; Self-test group 20b: exact signed 64-bit i64-vec lane bounds and all five error precedence levels.
+(def- xaire-tests-20b-signed64-and-errors ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m-s64 "(air-module m_t21c
+                   (func th_hi () -> (val)
+                     (block entry ()
+                       (= c0 (h.const 0)) (= iv (call.rt (sym rt_b_i64_vec_make) c0 c0))
+                       (= hi (call.rt (sym rt_b_string_to_number) (str \"9223372036854775808\")))
+                       (= r (call.rt (sym rt_b_vecx_push) iv hi)) (ret r)))
+                   (func th_lo () -> (val)
+                     (block entry ()
+                       (= c0 (h.const 0)) (= iv (call.rt (sym rt_b_i64_vec_make) c0 c0))
+                       (= lo (call.rt (sym rt_b_string_to_number) (str \"-9223372036854775809\")))
+                       (= r (call.rt (sym rt_b_vecx_push) iv lo)) (ret r)))
+                   (func xa_main () -> (val)
+                     (block entry ()
+                       (= c0 (h.const 0)) (= c1 (h.const 1))
+                       (= iv0 (call.rt (sym rt_b_i64_vec_make) c0 c0))
+                       (= mx (call.rt (sym rt_b_string_to_number) (str \"9223372036854775807\")))
+                       (= mn (call.rt (sym rt_b_string_to_number) (str \"-9223372036854775808\")))
+                       (= iv1 (call.rt (sym rt_b_vecx_push) iv0 mx))
+                       (= iv2 (call.rt (sym rt_b_vecx_push) iv1 mn))
+                       (= v0 (call.rt (sym rt_b_i64_vec_ref) iv2 c0))
+                       (= v1 (call.rt (sym rt_b_i64_vec_ref) iv2 c1))
+                       (= c_hi (h.clo.new th_hi)) (= e_hi (call.rt (sym rt_b_xa_try) c_hi))
+                       (= c_lo (h.clo.new th_lo)) (= e_lo (call.rt (sym rt_b_xa_try) c_lo))
+                       (= r (call.rt (sym rt_b_vec) v0 v1 e_hi e_lo))
+                       (ret r))))")
+         (m-prec "(air-module m_t21d
+                    (func th_kind () -> (val)
+                      (block entry () (= c1 (h.const 1)) (= r (call.rt (sym rt_b_vecx_append) c1 c1)) (ret r)))
+                    (func th_fam () -> (val)
+                      (block entry ()
+                        (= c0 (h.const 0))
+                        (= v (call.rt (sym rt_b_vec)))
+                        (= iv (call.rt (sym rt_b_i64_vec_make) c0 c0))
+                        (= r (call.rt (sym rt_b_vecx_append) v iv)) (ret r)))
+                    (func th_sub_prec () -> (val)
+                      (block entry ()
+                        (= c1 (h.const 1)) (= cm1 (h.const -1)) (= s (h.const (str \"bad\")))
+                        (= v (call.rt (sym rt_b_vec) c1))
+                        (= r (call.rt (sym rt_b_vecx_sub) v cm1 s)) (ret r)))
+                    (func th_take_big () -> (val)
+                      (block entry ()
+                        (= c1 (h.const 1)) (= v (call.rt (sym rt_b_vec) c1))
+                        (= big (call.rt (sym rt_b_string_to_number) (str \"1152921504606846976\")))
+                        (= r (call.rt (sym rt_b_vecx_take) v big)) (ret r)))
+                    (func th_oob () -> (val)
+                      (block entry ()
+                        (= c1 (h.const 1)) (= cm1 (h.const -1))
+                        (= v (call.rt (sym rt_b_vec) c1))
+                        (= r (call.rt (sym rt_b_vecx_sub) v cm1 c1)) (ret r)))
+                    (func th_tail_empty () -> (val)
+                      (block entry ()
+                        (= v (call.rt (sym rt_b_vec)))
+                        (= r (call.rt (sym rt_b_vecx_tail) v)) (ret r)))
+                    (func th_u8_rng () -> (val)
+                      (block entry ()
+                        (= c0 (h.const 0)) (= c256 (h.const 256))
+                        (= v (call.rt (sym rt_b_u8_vec_make) c0 c0))
+                        (= r (call.rt (sym rt_b_vecx_push) v c256)) (ret r)))
+                    (func th_i32_rng () -> (val)
+                      (block entry ()
+                        (= c0 (h.const 0))
+                        (= big (call.rt (sym rt_b_string_to_number) (str \"2147483648\")))
+                        (= v (call.rt (sym rt_b_i32_vec_make) c0 c0))
+                        (= r (call.rt (sym rt_b_vecx_push) v big)) (ret r)))
+                    (func th_f64_conv () -> (val)
+                      (block entry ()
+                        (= c0 (h.const 0)) (= f0 (call.rt (sym rt_b_f64) c0))
+                        (= v (call.rt (sym rt_b_f64_vec_make) c0 f0))
+                        (= s (h.const (str \"no\")))
+                        (= r (call.rt (sym rt_b_vecx_push) v s)) (ret r)))
+                    (func th_f32_conv () -> (val)
+                      (block entry ()
+                        (= c0 (h.const 0)) (= f0 (call.rt (sym rt_b_f64) c0))
+                        (= v (call.rt (sym rt_b_f32_vec_make) c0 f0))
+                        (= s (h.const (str \"no\")))
+                        (= r (call.rt (sym rt_b_vecx_push) v s)) (ret r)))
+                    (func xa_main () -> (val)
+                      (block entry ()
+                        (= t0 (h.clo.new th_kind)) (= r0 (call.rt (sym rt_b_xa_try) t0))
+                        (= t1 (h.clo.new th_fam)) (= r1 (call.rt (sym rt_b_xa_try) t1))
+                        (= t2 (h.clo.new th_sub_prec)) (= r2 (call.rt (sym rt_b_xa_try) t2))
+                        (= t3 (h.clo.new th_take_big)) (= r3 (call.rt (sym rt_b_xa_try) t3))
+                        (= t4 (h.clo.new th_oob)) (= r4 (call.rt (sym rt_b_xa_try) t4))
+                        (= t5 (h.clo.new th_tail_empty)) (= r5 (call.rt (sym rt_b_xa_try) t5))
+                        (= t6 (h.clo.new th_u8_rng)) (= r6 (call.rt (sym rt_b_xa_try) t6))
+                        (= t7 (h.clo.new th_i32_rng)) (= r7 (call.rt (sym rt_b_xa_try) t7))
+                        (= t8 (h.clo.new th_f64_conv)) (= r8 (call.rt (sym rt_b_xa_try) t8))
+                        (= t9 (h.clo.new th_f32_conv)) (= r9 (call.rt (sym rt_b_xa_try) t9))
+                        (= out (call.rt (sym rt_b_vec) r0 r1 r2 r3 r4 r5 r6 r7 r8 r9))
+                        (ret out))))"))
+    (->> acc
+      (xaire-st-check "65c.t21c_vecx_signed64_exact" m-s64 "xa_main" nil 20000 nil 'done
+        "#(9223372036854775807 -9223372036854775808 #(err \"Expected integer\") #(err \"Expected integer\"))")
+      (xaire-st-check "65d.t21c_vecx_error_precedence" m-prec "xa_main" nil 30000 nil 'done
+        "#(#(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Runtime type error\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"u8 element out of range (expected 0..255)\") #(err \"i32 element out of range (expected -2147483648..2147483647)\") #(err \"expected an f64 value, got string\") #(err \"Expected integer\"))"))))
+
+;; Runs the Wave-T21 Pillar C AIR-eval self-test group (part 20).
+(def xaire-tests-20-t21 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (->> acc
+    (xaire-tests-20a-values)
+    (xaire-tests-20b-signed64-and-errors)))

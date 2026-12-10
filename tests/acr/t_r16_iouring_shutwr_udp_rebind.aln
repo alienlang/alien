@@ -1,0 +1,305 @@
+;;; tests/acr/t_r16_iouring_shutwr_udp_rebind.aln -- Regressions for Neon d30c73bc on the ACR reactor and futures:
+;;;   a) HIGH-1: a client sends a request, half-closes (SHUT_WR) and pauses 250 ms while the server's 16 MiB write
+;;;      is blocked. EPOLLRDHUP must not wake the POLLOUT-only writer: each wake rearmed OUT into the same sticky
+;;;      EOF edge, spinning at 100% CPU on POLL_ADD + ASYNC_CANCEL SQEs until the client resumed reading.
+;;;   b) HIGH-2: 20 rounds of bind(0), a 5 ms recv timeout, close, then an immediate rebind of the same port in
+;;;      one actor slice. Close must submit the queued ASYNC_CANCEL before close(2), or the multishot poll keeps
+;;;      the socket (and its port) alive and every rebind fails with EADDRINUSE.
+;;;   c) HIGH-3: forcing 400 fresh futures must not add mappings. AArch64 future blocks are 16 KiB slab nodes, and
+;;;      the free paths restored a 4096 size, unmapping a quarter node per future (one orphan VMA each).
+;;;   d) Neon 791c79aa HIGH-1: with one worker stuck in long native calls, 16 fresh TCP pairs must still be served.
+;;;      Submission is owner-only, so peers must sample a stalled owner's ring waiters in every inline mode, not only
+;;;      under DEFER_TASKRUN (cooperative rings left a quarter of the reads to time out). Needs ALIEN_ACR_WORKERS >= 2.
+;;; The native runner runs O1/O2 with ALIEN_ACR_IO_URING=1, an O2 cooperative-ring tier (ALIEN_ACR_IO_URING_DEFER=0),
+;;; and an O2 epoll tier with ALIEN_ACR_IO_URING=0; with io_uring requested on a kernel that supports inline
+;;; multishot, the ring backend is required.
+;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t_r16_iouring_shutwr_udp_rebind.aln --bin <out>
+
+(import acr_net :as net)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t_r16_iouring_shutwr_udp_rebind FAIL: " label))))
+
+;; Sleeps ms milliseconds inside the current actor without consuming messages.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Index of the first NUL byte at or after i in s, or n when none remains.
+(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 0))
+    i
+    (env-nul-at s (fx+ i 1) n)))
+
+;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
+(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((e (env-nul-at env i n)))
+      (if (string-eq-at env i pfx)
+        (sub env (fx+ i (len pfx)) e)
+        (env-scan env pfx (fx+ e 1) n)))))
+
+;; Value of environment variable name, or nil when unset or /proc is unavailable.
+(def- env-get ((name str)) -> (? str) !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    nil
+    (let ((env (read-file "/proc/self/environ")))
+      (env-scan env (cat name "=") 0 (len env)))))
+
+;; Local test hook rewritten by the ACR pass to the socket transfer op dispatcher (op 5 counters, op 6 SHUT_WR).
+(def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
+  (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (len spec)) nil))
+
+;; Read a multishot test counter: 0 ring shards, 1 POLL_ADDs, 5 kernel multishot support.
+(def- uring-stat ((which i64)) -> i64 !io
+  (let ((r (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0)))
+    (if (null r) 0 r)))
+
+;; Half-close owned TCP handle fd for writing, keeping it readable. Returns 0, or nil on failure.
+(def- half-close ((fd i64)) -> (? i64) !io
+  (__acr_rt_tcp_write fd (vec 6 "" 0 0 "") 0))
+
+;; Index just past the last ')' of a /proc/self/stat line (the comm field may contain spaces).
+(def- stat-body ((s str) (i i64) (best i64)) -> i64
+  (if (fx>= i (len s)) best (stat-body s (fx+ i 1) (if (fx= (byte s i) 41) (fx+ i 1) best))))
+
+;; Index of the first space at or after i in s, or the end of s.
+(def- skip-field ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (skip-field s (fx+ i 1))))
+
+;; Decimal digits of s starting at i, accumulated onto acc.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57))
+    acc
+    (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Decimal value of the k-th space-separated field at or after i, or 0 past the end.
+(def- stat-field ((s str) (i i64) (k i64)) -> i64
+  (cond
+    ((fx>= i (len s)) 0)
+    ((fx= (byte s i) 32) (stat-field s (fx+ i 1) k))
+    ((fx= k 0) (parse-dec s i 0))
+    (t (stat-field s (skip-field s i) (fx- k 1)))))
+
+;; Process CPU time in clock ticks (utime + stime, fields 14 and 15 of /proc/self/stat; 0 when unavailable).
+(def- cpu-ticks () -> i64 !fs-ro
+  (if (null (sys-stat "/proc/self/stat"))
+    0
+    (let* ((s (read-file "/proc/self/stat"))
+           (p (stat-body s 0 0)))
+      (if (fx= p 0) 0 (fx+ (stat-field s p 11) (stat-field s p 12))))))
+
+;; Concatenate s with itself k times.
+(def- dbl ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; List of n copies of x prepended onto acc.
+(def- copies ((x str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (copies x (fx- n 1) (cons x acc))))
+
+;; Payload of n 64 KiB chunks.
+(def- payload ((n i64)) -> str
+  (bytes-concat (copies (dbl "0123456789abcdef" 12) n nil)))
+
+;; Read fd to EOF, returning the byte count, or -1 on a timeout or error.
+(def- drain ((fd i64) (got i64)) -> i64 !io
+  (let ((chunk (net/acr-tcp-read fd 1048576 10000)))
+    (cond
+      ((null chunk) -1)
+      ((fx= (len chunk) 0) got)
+      (t (drain fd (fx+ got (len chunk)))))))
+
+;; Server: accept one client, read its request, write the whole payload, then report bytes and write time.
+(def- shutwr-server ((lfd i64) (data str) (parent pid)) (!io !actors)
+  (let* ((cfd (net/acr-tcp-accept lfd 10000))
+         (_a (assert-ok "shutwr-accept" (not (null cfd))))
+         (req (net/acr-tcp-read cfd 64 10000))
+         (_r (assert-ok "shutwr-request" (and (not (null req)) (fx> (len req) 0))))
+         (t0 (net/acr-monotonic-ns))
+         (nw (net/acr-tcp-write cfd data 30000))
+         (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+    (net/acr-tcp-close cfd)
+    (send parent (list 'shutwr-srv (if (null nw) -1 nw) ms))))
+
+;; Client: send a request, half-close, pause 250 ms while the server write is blocked, then drain to EOF.
+;; Reports the CPU ticks and ring POLL_ADDs the whole process spent during the pause, and the bytes read.
+(def- shutwr-client ((port i64) (parent pid)) (!io !actors !fs-ro)
+  (let* ((fd (net/acr-tcp-connect "127.0.0.1" port 5000))
+         (_c (assert-ok "shutwr-connect" (not (null fd))))
+         (_w (assert-ok "shutwr-send" (not (null (net/acr-tcp-write fd "GET /big\n" 5000)))))
+         (_h (assert-ok "shutwr-half-close" (not (null (half-close fd)))))
+         (t0 (cpu-ticks))
+         (a0 (uring-stat 1))
+         (_n (nap 250))
+         (t1 (cpu-ticks))
+         (a1 (uring-stat 1))
+         (got (drain fd 0)))
+    (net/acr-tcp-close fd)
+    (send parent (list 'shutwr-cli (fx- t1 t0) (fx- a1 a0) got))))
+
+;; Fail the test after a 30 s receive timeout.
+(def- timed-out ((label str)) -> (list i64)
+  (error (cat "t_r16_iouring_shutwr_udp_rebind FAIL: " label " timed out")))
+
+;; Phase a: returns (pause-ticks pause-adds write-ms).
+(def- run-shutwr ((ring bool)) -> (list i64) (!io !actors !fs-ro)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (_l (assert-ok "shutwr-listen" (pairp lp)))
+         (lfd (car lp))
+         (me (self))
+         (n (fx* 16 1048576))
+         (_s (spawn shutwr-server (list lfd (payload 256) me)))
+         (_c (spawn shutwr-client (list (cdr lp) me)))
+         (srv (recv-match ((list 'shutwr-srv nw ms) (list nw ms)) ((:after 30000) (timed-out "shutwr server"))))
+         (cli (recv-match ((list 'shutwr-cli tk ad got) (list tk ad got)) ((:after 30000) (timed-out "shutwr client"))))
+         (ticks (nth 0 cli))
+         (adds (nth 1 cli))
+         (ms (nth 1 srv)))
+    (net/acr-tcp-close lfd)
+    (assert-ok (cat "shutwr-server-wrote-all nw=" (str (nth 0 srv))) (fx= (nth 0 srv) n))
+    (assert-ok (cat "shutwr-client-read-all got=" (str (nth 2 cli))) (fx= (nth 2 cli) n))
+    ;; The scenario only tests anything if the write stayed blocked through the client's pause.
+    (assert-ok (cat "shutwr-write-blocked-during-pause ms=" (str ms)) (fx>= ms 150))
+    (assert-ok (cat "shutwr-no-sqe-storm adds=" (str adds) " ticks=" (str ticks)) (or (not ring) (fx< adds 64)))
+    (assert-ok (cat "shutwr-no-cpu-spin ticks=" (str ticks) " adds=" (str adds)) (fx<= ticks 12))
+    (list ticks adds ms)))
+
+;; Phase b: bind, poll 5 ms, close and rebind the same port n times in one slice; returns the successes.
+(def- rebind-rounds ((i i64) (n i64) (ok i64)) -> i64 !io
+  (if (fx>= i n)
+    ok
+    (let ((b (net/acr-udp-bind "127.0.0.1" 0)))
+      (if (null b)
+        (rebind-rounds (fx+ i 1) n ok)
+        (let* ((fd (car b))
+               (_r (net/acr-udp-recv-from fd 64 5))
+               (_c (net/acr-udp-close fd))
+               (b2 (net/acr-udp-bind "127.0.0.1" (cdr b))))
+          (if (null b2)
+            (rebind-rounds (fx+ i 1) n ok)
+            (progn
+              (net/acr-udp-close (car b2))
+              (rebind-rounds (fx+ i 1) n (fx+ ok 1)))))))))
+
+;; Run the rebind rounds in a fresh actor and report the success count to parent.
+(def- rebind-actor ((parent pid)) (!io !actors)
+  (send parent (list 'rebind (rebind-rounds 0 20 0))))
+
+;; Count the newline bytes of s[i..n).
+(def- count-nl ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (count-nl s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; Number of mappings listed in /proc/self/maps.
+(def- vmas () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/maps")))
+    (count-nl s 0 (len s) 0)))
+
+;; Force one fresh future per index in [i, n), summing their values.
+(def- spin-futures ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (spin-futures (fx+ i 1) n (fx+ acc (force (future (fx+ i 1)))))))
+
+;; Phase c: warm up 200 futures, then return the mappings added by the next 400.
+(def- run-future-vmas () -> i64 !fs-ro
+  (let* ((a (spin-futures 0 200 0))
+         (v1 (vmas))
+         (b (spin-futures 200 600 0))
+         (v2 (vmas)))
+    (assert-ok "future-sum" (fx= (fx+ a b) 180300))
+    (fx- v2 v1)))
+
+;; Monotonic microseconds.
+(def- now-us () -> i64 !io
+  (fx/ (net/acr-monotonic-ns) 1000))
+
+;; Stay in long native sha256 calls until the deadline, so this worker stops polling its shard.
+(def- hash-until ((data str) (until i64) (last str)) -> str !io
+  (if (fx>= (now-us) until) last (hash-until data until (sha256 data))))
+
+;; Hog one worker for ms milliseconds of native hashing, reporting start and end to parent.
+(def- stall-hog ((parent pid) (ms i64)) (!io !actors)
+  (let ((data (dbl "stallhog" 22)))
+    (send parent 'hog-ready)
+    (hash-until data (fx+ (now-us) (fx* ms 1000)) "")
+    (send parent 'hog-done)))
+
+;; Server half of one pair: accept, read with a 1500 ms timeout, echo, and report 1 on success.
+(def- stall-server ((lfd i64) (parent pid)) (!io !actors)
+  (let ((cfd (net/acr-tcp-accept lfd 5000)))
+    (if (null cfd)
+      (send parent (list 'stall-pair 0))
+      (let* ((r (net/acr-tcp-read cfd 64 1500))
+             (ok (and (not (null r)) (fx> (len r) 0))))
+        (if ok (net/acr-tcp-write cfd r 1500) nil)
+        (net/acr-tcp-close cfd)
+        (send parent (list 'stall-pair (if ok 1 0)))))))
+
+;; Client half: connect, pause 200 ms so the server parks first, then write and read the echo.
+(def- stall-client ((port i64)) (!io !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 5000)))
+    (if (null fd)
+      nil
+      (progn
+        (nap 200)
+        (net/acr-tcp-write fd "ping" 1500)
+        (net/acr-tcp-read fd 64 1500)
+        (net/acr-tcp-close fd)))))
+
+;; Start n pairs, each on its own ephemeral listener.
+(def- start-stall-pairs ((n i64) (parent pid)) (!io !actors)
+  (if (fx<= n 0)
+    nil
+    (let ((lp (net/acr-tcp-listen 0)))
+      (assert-ok "stall-listen" (pairp lp))
+      (spawn stall-server (list (car lp) parent))
+      (spawn stall-client (list (cdr lp)))
+      (start-stall-pairs (fx- n 1) parent))))
+
+;; Sum the results of n pairs.
+(def- collect-stall ((n i64) (ok i64)) -> i64 !actors
+  (if (fx<= n 0)
+    ok
+    (recv-match
+      ((list 'stall-pair v) (collect-stall (fx- n 1) (fx+ ok v)))
+      ((:after 10000) ok))))
+
+;; Phase d: serve 16 fresh pairs while one worker hashes for 2.5 s; returns the pairs served.
+(def- run-stalled-owner () -> i64 (!io !actors)
+  (let* ((me (self))
+         (_h (spawn stall-hog (list me 2500)))
+         (_r (recv-match ('hog-ready t) ((:after 10000) (error "t_r16_iouring_shutwr_udp_rebind FAIL: hog start"))))
+         (_p (start-stall-pairs 16 me))
+         (ok (collect-stall 16 0)))
+    (recv-match ('hog-done t) ((:after 30000) (error "t_r16_iouring_shutwr_udp_rebind FAIL: hog end")))
+    (assert-ok (cat "stalled-owner pairs ok=" (str ok) "/16") (fx= ok 16))
+    ok))
+
+;; Worker count from ALIEN_ACR_WORKERS, or 0 when unset or malformed.
+(def- env-workers () -> i64 !fs-ro
+  (let ((v (env-get "ALIEN_ACR_WORKERS")))
+    (if (or (null v) (fx= (len v) 0)) 0 (parse-dec v 0 0))))
+
+;; Run all four phases and print one PASS line naming the backend that served them.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (let* ((requested (equal (env-get "ALIEN_ACR_IO_URING") "1"))
+         (kernel-multi (fx> (uring-stat 5) 0))
+         (shut (run-shutwr (and requested kernel-multi)))
+         (multi (uring-stat 0))
+         (_req (assert-ok "inline multishot backend required" (or (not requested) (not kernel-multi) (fx> multi 0))))
+         (_ra (spawn rebind-actor (list (self))))
+         (rb (car (recv-match ((list 'rebind ok) (list ok)) ((:after 30000) (timed-out "udp rebind")))))
+         (_rb (assert-ok (cat "udp-rebind ok=" (str rb) "/20") (fx= rb 20)))
+         (dv (run-future-vmas))
+         (_dv (assert-ok (cat "future-vma-leak delta=" (str dv)) (fx<= dv 4)))
+         (stall (if (fx>= (env-workers) 2) (cat (str (run-stalled-owner)) "/16") "skip(W<2)"))
+         (backend (cond ((fx> multi 0) "uring-multishot") (requested "epoll-fallback") (t "epoll"))))
+    (print (cat "PASS t_r16_iouring_shutwr_udp_rebind: backend=" backend
+                " shutwr_pause_ticks=" (str (nth 0 shut))
+                " shutwr_pause_adds=" (str (nth 1 shut))
+                " shutwr_write_ms=" (str (nth 2 shut))
+                " udp_rebind=" (str rb) "/20"
+                " future_vma_delta=" (str dv)
+                " stalled_owner=" stall))
+    0))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: every constant index is out of bounds on a length-0 vector.
+(def bad ((v (vec i64 0))) -> i64 (vec-ref v 0))
+
+(def main () -> i64 0)

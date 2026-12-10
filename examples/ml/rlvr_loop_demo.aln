@@ -1,0 +1,533 @@
+#!/usr/bin/env alien-run
+;;; examples/ml/rlvr_loop_demo.aln -- Single-Binary Closed-Loop Online RLVR / GRPO Demo
+;;;
+;;; Showcases Alien's unique train <-> serve synergy: prefill once, fork rollouts via
+;;; Copy-on-Write KV paging, score completions with a pure deterministic verifier,
+;;; compute GRPO group-relative advantages with differentiable Schulman k3 KL against
+;;; the frozen base policy pi_ref (adapter=nil), backprop strictly into LoRA adapters,
+;;; and publish the updated adapter live with zero serialization (weight_sync_bytes=0).
+;;;
+;;; Run from repo root (the alien-run shebang calls xa-cli-main):
+;;;   build/alien-run examples/ml/rlvr_loop_demo.aln
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/rlvr_loop_demo.aln --run xa-cli-main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.lora :as lora)
+(import ml.hf_llama :as llama)
+(import ml.sampling :as samp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and list helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy, raising an error with label otherwise.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERT FAILED: " label))))
+
+;; Unwraps an ok result pair or raises an error with label.
+(def- assert-ok ((label str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERT FAILED (" label "): " (format-sexp res)))))
+
+;; Returns t iff r is an ok result pair.
+(def- ok-p ((r any)) -> bool
+  (and (pairp r) (eq (car r) 'ok)))
+
+;; Returns absolute value of f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Counts elements in a list.
+(def- list-len ((xs (list any))) -> i64
+  (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
+
+;; Returns all but the last element of a list (or nil if length <= 1).
+(def- butlast-ids ((xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) nil)
+    (t (cons (car xs) (butlast-ids (cdr xs))))))
+
+;; Computes mean of a list of f64 values.
+(def- list-mean ((xs (list f64)) (sum f64) (cnt i64)) -> f64
+  (if (null xs)
+    (if (fx= cnt 0) 0.0 (f64/ sum (f64 cnt)))
+    (list-mean (cdr xs) (f64+ sum (car xs)) (fx+ cnt 1))))
+
+;; Computes standard deviation of a list of f64 values given its mean.
+(def- list-std ((xs (list f64)) (mean-val f64) (sum-sq f64) (cnt i64)) -> f64
+  (if (null xs)
+    (if (fx<= cnt 1) 0.0 (f64sqrt (f64/ sum-sq (f64 cnt))))
+    (let ((d (f64- (car xs) mean-val)))
+      (list-std (cdr xs) mean-val (f64+ sum-sq (f64* d d)) (fx+ cnt 1)))))
+
+;; Returns a list of 0.0 matching the length of xs.
+(def- make-zero-list ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (make-zero-list (cdr xs) (cons 0.0 acc))))
+
+;; Normalizes rewards into GRPO advantages using mean and standard deviation.
+(def- norm-advantages ((xs (list f64)) (mu f64) (sigma f64) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc)
+    (norm-advantages (cdr xs) mu sigma
+      (cons (f64/ (f64- (car xs) mu) (f64+ sigma 1.0e-8)) acc))))
+
+;; Computes GRPO group-relative advantages. Returns all zeros (no learning signal: the update is skipped) when the
+;; group std is below 1e-8 or the mean or std is NaN/+-Inf. A NaN or +-Inf reward always makes the mean non-finite
+;; (and an overflowing finite spread the std), so a poisoned reward can never become a NaN advantage or gradient.
+(def- grpo-advantages ((rewards (list f64))) -> (list f64)
+  (let* ((mu (list-mean rewards 0.0 0))
+         (sigma (list-std rewards mu 0.0 0)))
+    (if (or (not (num/f64-finite-p mu)) (not (num/f64-finite-p sigma)) (f64< sigma 1.0e-8))
+      (make-zero-list rewards nil)
+      (norm-advantages rewards mu sigma nil))))
+
+;; Returns t iff any f64 in xs is NaN or +-Inf.
+(def- any-nonfinite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (num/f64-finite-p (car xs))) t)
+    (t (any-nonfinite-p (cdr xs)))))
+
+;; Returns t iff the advantages carry no usable learning signal, so grpo-update skips backward: every advantage is
+;; finite with magnitude < 1e-10, or any advantage is NaN/+-Inf (a poisoned group is skipped, never applied).
+(def- all-zero-advs-p ((advs (list f64))) -> bool
+  (cond
+    ((null advs) t)
+    ((not (num/f64-finite-p (car advs))) t)
+    ((not (f64< (abs-f64 (car advs)) 1.0e-10)) (any-nonfinite-p (cdr advs)))
+    (t (all-zero-advs-p (cdr advs)))))
+
+;; Formats f64 to 3 decimal places. Non-finite values print as "nan"/"inf"/"-inf", and magnitudes of 1e15 or more
+;; (where the integer part would leave the exact f64 range and f64->int raises past 2^61) print through str.
+(def- format-f64-3 ((x f64)) -> str
+  (if (or (not (num/f64-finite-p x)) (not (f64< (abs-f64 x) 1.0e15)))
+    (str x)
+    (let* ((sign (if (f64< x 0.0) "-" ""))
+           (ax (abs-f64 x))
+           (int-part (f64->int (num/f64-trunc ax)))
+           (frac (f64- ax (f64 int-part)))
+           (frac-k (f64->int (num/f64-trunc (f64+ (f64* frac 1000.0) 0.5))))
+           (carry (if (fx>= frac-k 1000) 1 0))
+           (ip2 (fx+ int-part carry))
+           (fk2 (if (fx>= frac-k 1000) (fx- frac-k 1000) frac-k))
+           (fs (str fk2))
+           (pad (cond ((fx< fk2 10) "00") ((fx< fk2 100) "0") (t ""))))
+      (cat (if (and (fx= ip2 0) (fx= fk2 0)) "" sign) (str ip2) "." pad fs))))
+
+;; ---------------------------------------------------------------------------
+;; Model configuration: Compact Llama (d=16, heads=2, kv=2, hd=8, ff=32, L=1, V=16)
+;; ---------------------------------------------------------------------------
+
+;; Builds a compact Llama InferModelConfig for the RLVR demo.
+(def- make-rlvr-cfg () -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 1 2 2 16 8 32 16 64 1.0e-5 10000.0 0 (list 15) nil))
+
+;; Returns the matching LlamaConfig for llama-init-params and llama-forward.
+(def- make-rlvr-llama-cfg () -> llama/LlamaConfig
+  (llama/make-llamaconfig 16 16 32 1 2 2 64 1.0e-5 10000.0 nil))
+
+;; Initializes deterministic base weights via llama-init-params.
+(def- init-base-params ((seed i64)) -> (map str ten/Tensor)
+  (llama/llama-init-params (make-rlvr-llama-cfg) seed))
+
+;; Builds LoRA config targeting all 7 Llama linear projections.
+(def- make-rlvr-lora-cfg () -> lora/LoraConfig
+  (lora/make-loraconfig 4 4.0
+    (list ".self_attn.q_proj.weight"
+          ".self_attn.k_proj.weight"
+          ".self_attn.v_proj.weight"
+          ".self_attn.o_proj.weight"
+          ".mlp.gate_proj.weight"
+          ".mlp.up_proj.weight"
+          ".mlp.down_proj.weight")))
+
+;; ---------------------------------------------------------------------------
+;; Pure Verifier: deterministic shaped reward on generated token sequences
+;; ---------------------------------------------------------------------------
+
+;; Counts how many generated tokens are even (divisible by 2).
+(def- count-even-tokens ((gen-ids (list i64)) (hits i64)) -> i64
+  (if (null gen-ids) hits
+    (count-even-tokens (cdr gen-ids)
+      (if (fx= (fxmod (car gen-ids) 2) 0) (fx+ hits 1) hits))))
+
+;; Pure verifier: shaped partial-credit reward in {0.0, 0.25, 0.5, 1.0}
+;; based on the fraction of even token IDs in the completion.
+(def- verify-completion ((gen-ids (list i64))) -> f64
+  (let* ((n (list-len gen-ids))
+         (hits (count-even-tokens gen-ids 0))
+         (ratio (if (fx= n 0) 0.0 (f64/ (f64 hits) (f64 n)))))
+    (cond
+      ((not (f64< ratio 0.75)) 1.0)
+      ((not (f64< ratio 0.50)) 0.5)
+      ((not (f64< ratio 0.25)) 0.25)
+      (t 0.0))))
+
+;; Scores all rollout results with the pure verifier.
+(def- score-rollouts ((results (list eng/RolloutResult)) (acc (list f64))) -> (list f64)
+  (if (null results) (reverse acc)
+    (let ((r (verify-completion (eng/rolloutresult-gen-ids (car results)))))
+      (score-rollouts (cdr results) (cons r acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Differentiable GRPO + Schulman k3 KL objective helpers
+;; ---------------------------------------------------------------------------
+
+;; Builds one row of a one-hot vector of length vocab with 1.0 at target-id.
+(def- one-hot-row ((v i64) (vocab i64) (target-id i64) (acc (list f64))) -> (list f64)
+  (if (fx>= v vocab) (reverse acc)
+    (one-hot-row (fx+ v 1) vocab target-id
+      (cons (if (fx= v target-id) 1.0 0.0) acc))))
+
+;; Flattens one-hot rows for each target token ID into a single f64 list.
+(def- build-one-hot-flat ((tids (list i64)) (vocab i64) (acc (list f64))) -> (list f64)
+  (if (null tids) acc
+    (let ((row (one-hot-row 0 vocab (car tids) nil)))
+      (build-one-hot-flat (cdr tids) vocab (append acc row)))))
+
+;; Builds a [n-toks, vocab] f32 one-hot mask tensor for gathering target token log-probs.
+(def- make-target-one-hot ((target-ids (list i64)) (vocab i64)) -> ten/Tensor
+  (let ((n-toks (list-len target-ids)))
+    (ten/tensor-from-f32-list (list n-toks vocab) (build-one-hot-flat target-ids vocab nil))))
+
+;; Computes aligned per-token log-probabilities [n-toks] for target-ids given model params.
+;; Slices positions [n-input - n-toks, n-input) so logit t predicts target-ids[t].
+(def- teacher-forced-log-probs-tensor ((llama-cfg llama/LlamaConfig)
+                                       (params (map str ten/Tensor))
+                                       (input-ids (list i64))
+                                       (target-oh ten/Tensor)
+                                       (n-toks i64)
+                                       (vocab i64)) -> ten/Tensor
+  (let* ((n-input (list-len input-ids))
+         (ids-t (ten/tensor-from-i32-list (list 1 n-input) input-ids))
+         (logits (llama/llama-forward llama-cfg params ids-t))
+         (sliced (ten/t-slice logits 1 (fx- n-input n-toks) n-input))
+         (flat-logits (ten/t-reshape sliced (list n-toks vocab)))
+         (log-sm (ops/t-log-softmax flat-logits -1)))
+    (ops/t-sum (ops/t-mul log-sm target-oh) -1 nil)))
+
+;; Precomputes frozen reference policy (pi_ref = base model, adapter=nil) log-probs per trajectory.
+(def- compute-ref-log-probs ((llama-cfg llama/LlamaConfig)
+                             (base-params (map str ten/Tensor))
+                             (results (list eng/RolloutResult))
+                             (vocab i64)
+                             (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (null results) (reverse acc)
+    (let* ((rr (car results))
+           (prompt (eng/rolloutresult-prompt-ids rr))
+           (gen (eng/rolloutresult-gen-ids rr))
+           (n-toks (list-len gen)))
+      (if (fx<= n-toks 0)
+        (compute-ref-log-probs llama-cfg base-params (cdr results) vocab
+          (cons (ten/tensor-zeros (list 1) 'f32) acc))
+        (let* ((input-ids (append prompt (butlast-ids gen)))
+               (target-oh (make-target-one-hot gen vocab))
+               (ref-lp (ten/ml-eval-pure
+                         (teacher-forced-log-probs-tensor llama-cfg base-params
+                           input-ids target-oh n-toks vocab))))
+          (compute-ref-log-probs llama-cfg base-params (cdr results) vocab
+            (cons ref-lp acc)))))))
+
+;; Computes differentiable Schulman k3 KL tensor: exp(clamp(log_ref - log_theta, -20, 20)) - delta - 1.
+(def- schulman-k3-kl-tensor ((log-ref ten/Tensor) (log-theta ten/Tensor) (n-toks i64)) -> ten/Tensor
+  (let* ((lo (ten/tensor-full (list n-toks) 'f32 -20.0))
+         (hi (ten/tensor-full (list n-toks) 'f32 20.0))
+         (ones (ten/tensor-full (list n-toks) 'f32 1.0))
+         (raw-delta (ops/t-sub log-ref log-theta))
+         (delta (ops/t-min (ops/t-max raw-delta lo) hi)))
+    (ops/t-sub (ops/t-sub (ops/t-exp delta) delta) ones)))
+
+;; Adds scaled gradient map (scale * g) into acc map across matching keys.
+(def- accum-grad-keys ((ks (list str)) (acc (map str ten/Tensor))
+                       (g (map str ten/Tensor)) (scale f64)) -> (map str ten/Tensor)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (gk (ops/t-mul (ten/tensor-scalar-f32 scale) (get g k)))
+           (summed (ten/ml-eval-pure (if (has acc k) (ops/t-add (get acc k) gk) gk))))
+      (accum-grad-keys (cdr ks) (put acc k summed) g scale))))
+
+;; Microbatched gradient accumulation over all G trajectories with GRPO + Schulman k3 KL.
+;; Returns (acc-grads mean-kl-sum valid-count).
+(def- accum-grpo-grads ((llama-cfg llama/LlamaConfig)
+                        (base-params (map str ten/Tensor))
+                        (adapter-params (map str ten/Tensor))
+                        (lora-cfg lora/LoraConfig)
+                        (results (list eng/RolloutResult))
+                        (advs (list f64))
+                        (ref-lps (list ten/Tensor))
+                        (beta f64) (vocab i64) (inv-g f64)
+                        (acc-grads (map str ten/Tensor))
+                        (kl-sum f64) (cnt i64)) -> (list any)
+  (if (null results)
+    (list acc-grads kl-sum cnt)
+    (let* ((rr (car results))
+           (adv-i (car advs))
+           (ref-lp (car ref-lps))
+           (prompt (eng/rolloutresult-prompt-ids rr))
+           (gen (eng/rolloutresult-gen-ids rr))
+           (n-toks (list-len gen)))
+      (if (fx<= n-toks 0)
+        (accum-grpo-grads llama-cfg base-params adapter-params lora-cfg
+          (cdr results) (cdr advs) (cdr ref-lps) beta vocab inv-g acc-grads kl-sum cnt)
+        (let* ((input-ids (append prompt (butlast-ids gen)))
+               (target-oh (make-target-one-hot gen vocab))
+               ;; Compute current trajectory mean KL for telemetry
+               (eff-cur (lora/lora-apply-params base-params adapter-params lora-cfg))
+               (lp-cur (teacher-forced-log-probs-tensor llama-cfg eff-cur
+                         input-ids target-oh n-toks vocab))
+               (kl-val (car (ten/tensor-to-list
+                              (ten/ml-eval-pure
+                                (ops/t-mean (schulman-k3-kl-tensor ref-lp lp-cur n-toks) nil nil)))))
+               ;; Differentiable GRPO loss: -(A_i * mean(log_p_theta)) + beta * mean(k3_kl)
+               (grads-i (ag/grad
+                          (lambda (adapters)
+                            (let* ((eff (lora/lora-apply-params base-params adapters lora-cfg))
+                                   (lp-th (teacher-forced-log-probs-tensor llama-cfg eff
+                                            input-ids target-oh n-toks vocab))
+                                   (kl-t (schulman-k3-kl-tensor ref-lp lp-th n-toks))
+                                   (pg-loss (ops/t-mul (ten/tensor-scalar-f32 (f64- 0.0 adv-i))
+                                              (ops/t-mean lp-th nil nil)))
+                                   (kl-loss (ops/t-mul (ten/tensor-scalar-f32 beta)
+                                              (ops/t-mean kl-t nil nil))))
+                              (ops/t-add pg-loss kl-loss)))
+                          adapter-params))
+               (acc2 (accum-grad-keys (map-keys adapter-params) acc-grads grads-i inv-g)))
+          (accum-grpo-grads llama-cfg base-params adapter-params lora-cfg
+            (cdr results) (cdr advs) (cdr ref-lps) beta vocab inv-g
+            acc2 (f64+ kl-sum kl-val) (fx+ cnt 1)))))))
+
+;; Runs one complete GRPO parameter update across all G trajectories.
+;; Skips backward cleanly when all advantages are zero (degenerate std == 0 group).
+(def- grpo-update ((llama-cfg llama/LlamaConfig)
+                   (base-params (map str ten/Tensor))
+                   (adapter-params (map str ten/Tensor))
+                   (lora-cfg lora/LoraConfig)
+                   (opt-state optim/AdamState)
+                   (results (list eng/RolloutResult))
+                   (advs (list f64))
+                   (ref-lps (list ten/Tensor))
+                   (beta f64) (lr f64) (vocab i64)) -> (list any)
+  (if (all-zero-advs-p advs)
+    (list adapter-params opt-state 0.0)
+    (let* ((g-cnt (list-len results))
+           (inv-g (f64/ 1.0 (f64 (if (fx> g-cnt 0) g-cnt 1))))
+           (ares (accum-grpo-grads llama-cfg base-params adapter-params lora-cfg
+                   results advs ref-lps beta vocab inv-g (map) 0.0 0))
+           (avg-grads (car ares))
+           (kl-sum (car (cdr ares)))
+           (valid-cnt (car (cdr (cdr ares))))
+           (mean-kl (if (fx> valid-cnt 0) (f64/ kl-sum (f64 valid-cnt)) 0.0)))
+      (if (fx<= valid-cnt 0)
+        (list adapter-params opt-state 0.0)
+        (let* ((clipped (optim/clip-grad-norm avg-grads 5.0))
+               (step-res (optim/adamw-step adapter-params (car clipped) opt-state
+                           lr 0.9 0.999 1.0e-8 0.0))
+               (new-adapter (car step-res))
+               (new-opt (cdr step-res)))
+          (list new-adapter new-opt mean-kl))))))
+
+;; ---------------------------------------------------------------------------
+;; Core RLVR step, loop, and greedy evaluation
+;; ---------------------------------------------------------------------------
+
+;; Runs one online RLVR step: fork rollouts, verify, GRPO+k3 update, zero-ser publish.
+(def- rlvr-step! ((engine eng/InferEngine)
+                  (adapter-id str)
+                  (base-params (map str ten/Tensor))
+                  (adapter-params (map str ten/Tensor))
+                  (lora-cfg lora/LoraConfig)
+                  (llama-cfg llama/LlamaConfig)
+                  (opt-state optim/AdamState)
+                  (prompt-ids (list i64))
+                  (step-idx i64)
+                  (beta f64)
+                  (lr f64)) -> (list any) (!io !fs !net !try)
+  (let* ((seed (fx+ 42 (fx* step-idx 1000)))
+         (scfg (samp/make-samplingconfig 0.9 0 1.0 0.0 1.0 0.0 0.0 seed (list 15) nil))
+         (rfork (eng/infer-fork-rollouts! engine prompt-ids 4 adapter-id scfg 8)))
+    (assert-true (cat "step " (str step-idx) " fork ok") (ok-p rfork))
+    (let* ((fork-res (cdr rfork))
+           (eng2 (car fork-res))
+           (results (cdr fork-res))
+           (r0 (car results))
+           (shared (eng/rolloutresult-fork-shared-tokens r0))
+           (served-aver (eng/rolloutresult-adapter-ver r0))
+           (_cs (assert-true (cat "step " (str step-idx) " fork_shared > 0") (fx> shared 0)))
+           (_ca (assert-true (cat "step " (str step-idx) " served adapter_ver matches step")
+                  (fx= served-aver step-idx)))
+           (rewards (score-rollouts results nil))
+           (mean-r (list-mean rewards 0.0 0))
+           (advs (grpo-advantages rewards))
+           (ref-lps (compute-ref-log-probs llama-cfg base-params results 16 nil))
+           (upd (grpo-update llama-cfg base-params adapter-params lora-cfg
+                  opt-state results advs ref-lps beta lr 16))
+           (new-adapter (car upd))
+           (new-opt (car (cdr upd)))
+           (mean-kl (car (cdr (cdr upd))))
+           ;; Zero-serialization live publish: updates in-memory adapter snapshot directly
+           (rpub (eng/infer-publish-lora! eng2 adapter-id lora-cfg new-adapter t)))
+      (assert-true (cat "step " (str step-idx) " publish ok") (ok-p rpub))
+      (let ((eng3 (cdr rpub)))
+        (print (cat "  step=" (str step-idx)
+                    " adapter_ver=" (str served-aver)
+                    " mean_reward=" (format-f64-3 mean-r)
+                    " mean_k3_kl=" (format-f64-3 mean-kl)
+                    " fork_shared=" (str shared)
+                    " weight_sync_bytes=0"))
+        (list eng3 new-adapter new-opt mean-r)))))
+
+;; Runs the closed-loop RLVR loop for num-steps iterations.
+(def- rlvr-loop! ((engine eng/InferEngine)
+                  (adapter-id str)
+                  (base-params (map str ten/Tensor))
+                  (adapter-params (map str ten/Tensor))
+                  (lora-cfg lora/LoraConfig)
+                  (llama-cfg llama/LlamaConfig)
+                  (opt-state optim/AdamState)
+                  (prompt-ids (list i64))
+                  (step i64) (num-steps i64)
+                  (beta f64) (lr f64)) -> (list any) (!io !fs !net !try)
+  (if (fx> step num-steps)
+    (list engine adapter-params)
+    (let* ((res (rlvr-step! engine adapter-id base-params adapter-params lora-cfg llama-cfg
+                  opt-state prompt-ids step beta lr))
+           (eng2 (car res))
+           (new-adapter (car (cdr res)))
+           (new-opt (car (cdr (cdr res)))))
+      (rlvr-loop! eng2 adapter-id base-params new-adapter lora-cfg llama-cfg new-opt
+        prompt-ids (fx+ step 1) num-steps beta lr))))
+
+;; Evaluates mean verifier reward using greedy decoding on held-out eval prompts.
+(def- evaluate-reward! ((engine eng/InferEngine) (adapter-id str)
+                        (prompts (list (list i64)))) -> (list any) (!io !fs !net !try)
+  (let* ((scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 0 (list 15) nil))
+         (rgen (eng/infer-generate-batch! engine prompts adapter-id scfg nil 8)))
+    (assert-true "eval generate ok" (ok-p rgen))
+    (let* ((gen-res (cdr rgen))
+           (eng2 (car gen-res))
+           (results (cdr gen-res))
+           (rewards (score-rollouts results nil))
+           (mean-r (list-mean rewards 0.0 0)))
+      (list eng2 mean-r))))
+
+;; Compiles the native C11 alien-ml-rt daemon binary.
+(def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gcc-bin (sh/sys-which "gcc"))
+         (b-path (sh/path-join tmpdir "rt_daemon")))
+    (if (null gcc-bin) (error "gcc not found")
+      (let ((rc (sh/exec-cmd
+                  (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                        "-Wall" "-Wextra" "-Werror"
+                        "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") "")))
+        (if (fx= (at rc 0) 0) b-path
+          (error (cat "gcc build failed: " (at rc 2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Returns the usage text for the demo script.
+(def- demo-usage () -> str
+  (cat "Usage: build/alien-run examples/ml/rlvr_loop_demo.aln [--help]\n"
+       "  Runs 12 closed-loop RLVR / GRPO steps on a compact Llama; exits 0 only if the reward gain\n"
+       "  reaches +0.20 and every runtime handle is released."))
+
+;; Drops the runtime's own flags (--call fn, --args sexp, --gc-size n, --bench n, --gc-stats, --profile),
+;; which `build/alien --run xa-cli-main` forwards in argv after applying them; args after `--` are kept verbatim.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args)))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Script entry: rejects any argument except --help (exit 2), then runs the demo. A bare `main`
+;; would never run under the alien-run shebang.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil)))
+    (cond
+      ((null args) (run-demo!))
+      ((and (null (cdr args)) (or (equal (car args) "--help") (equal (car args) "-h")))
+       (print (demo-usage))
+       0)
+      (t
+       (print-err (cat "rlvr_loop_demo: unknown argument: " (car args)))
+       (print-err (demo-usage))
+       2))))
+
+;; Runs the complete single-binary closed-loop online RLVR / GRPO demonstration.
+(def- run-demo! () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "rlvr-demo"))
+         (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
+    (print "=== Closed-Loop Online RLVR / GRPO Demo ===")
+    (let ((run-res
+            (xa-try
+              (lambda ()
+                (let* ((b-native (build-daemon! tmpdir))
+                       (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
+                       (inner-res
+                         (xa-try
+                           (lambda ()
+                             (let* ((cfg (make-rlvr-cfg))
+                                    (base-params (init-base-params 42))
+                                    (lora-cfg (make-rlvr-lora-cfg))
+                                    (adapter-params (lora/lora-init-adapters base-params lora-cfg 7))
+                                    (adapter-id "rlvr")
+                                    (rinit (eng/infer-engine-init-live! sess cfg base-params 'none 64 4 t)))
+                               (assert-true "engine init ok" (ok-p rinit))
+                               (let* ((engine (cdr rinit))
+                                      (rpub (eng/infer-publish-lora! engine adapter-id lora-cfg adapter-params t)))
+                                 (assert-true "initial lora publish ok" (ok-p rpub))
+                                 (let* ((engine2 (cdr rpub))
+                                        (prompts (list (list 1 2 3) (list 4 5 6) (list 7 8 9) (list 1 4 7)))
+                                        (base-eval (evaluate-reward! engine2 adapter-id prompts))
+                                        (engine3 (car base-eval))
+                                        (baseline-reward (car (cdr base-eval)))
+                                        (_bp (print (cat "Baseline mean_reward=" (format-f64-3 baseline-reward))))
+                                        (train-prompt (list 1 2 3 4))
+                                        (llama-cfg (make-rlvr-llama-cfg))
+                                        (opt-state (optim/adamw-init adapter-params))
+                                        (loop-res (rlvr-loop! engine3 adapter-id base-params adapter-params
+                                                    lora-cfg llama-cfg opt-state train-prompt
+                                                    1 12 0.02 0.15))
+                                        (final-engine (car loop-res))
+                                        (post-eval (evaluate-reward! final-engine adapter-id prompts))
+                                        (final-engine2 (car post-eval))
+                                        (post-reward (car (cdr post-eval)))
+                                        (_pp (print (cat "Post-RLVR mean_reward=" (format-f64-3 post-reward))))
+                                        (gain (f64- post-reward baseline-reward))
+                                        (_pg (print (cat "Reward gain=" (format-f64-3 gain)
+                                                        " (threshold >= +0.20, in-memory publish, 0 disk sync)")))
+                                        (_td2 (assert-ok "teardown" (eng/infer-engine-teardown! final-engine2)))
+                                        (info (assert-ok "rt-info" (rt/rt-info sess)))
+                                        (ah (map-get-or info "active_handles" "99")))
+                                   (assert-true "active_handles == 0" (equal ah "0"))
+                                   (assert-true "reward gain >= 0.20" (not (f64< gain 0.20)))
+                                   0))))))
+                       (_st (rt/rt-stop sess)))
+                  (if (and (vecp inner-res) (eq (at inner-res 0) 'ok))
+                    (at inner-res 1)
+                    (error (format-sexp inner-res))))))))
+      (sh/rm-rf tmpdir)
+      (let ((rc (if (and (vecp run-res) (eq (at run-res 0) 'ok)) (at run-res 1) 1)))
+        (if (not (and (vecp run-res) (eq (at run-res 0) 'ok)))
+          (print (cat "ERROR: " (format-sexp run-res)))
+          nil)
+        (if (fx= rc 0)
+          (progn (print "RLVR_LOOP_DEMO_PASSED") 0)
+          (progn (print "RLVR_LOOP_DEMO_FAILED") 1))))))

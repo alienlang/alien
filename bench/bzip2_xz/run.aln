@@ -1,0 +1,160 @@
+#!/usr/bin/env alien-run
+;;; Run from repo root: bench/bzip2_xz/run.aln SCRATCH CPU [ROUNDS].
+;;; All arms use file I/O and process startup, are pinned to one CPU, and rotate order each round.
+(import sh :as sh)
+(import str :as s)
+(import bench :as bench)
+(import compress_bytes :as b)
+(import crypto :as crypto)
+(import result :as res)
+
+;; An arm runs one format and operation with an argv already pointing at scratch files.
+(struct Arm (name str) (codec str) (op str) (argv (list str)))
+
+;; The experiment uses the same input files, hash and output destination across every implementation.
+(struct Trial (pin str) (cpu str) (target str) (plain str) (bz str) (xz str) (sha str))
+
+;; Records interleaved wall-clock samples and the last verified size of each output.
+(struct CodecMeasurements (times (map str (list i64))) (sizes (map str i64)))
+
+;; Keeps tool redirection outside the codec, with paths passed positionally and never interpolated.
+(def- tool-file ((argv (list str)) (out str)) -> (list str)
+  (append (list "/bin/sh" "-c" "out=$1; shift; exec \"$@\" > \"$out\"" "sh" out) argv))
+
+;; Selects actual bzip2 or xz CLI arguments (one thread and CRC64 for XZ).
+(def- tool-arm ((name str) (codec str) (op str) (tool str) (plain str) (compressed str) (out str)) -> Arm
+  (make-arm name codec op (tool-file
+    (if (equal op "dec") (list tool "-dc" compressed)
+      (if (equal codec "bzip2") (list tool "-9c" plain) (list tool "-0c" "--threads=1" "--check=crc64" plain))) out)))
+
+;; The optional Python baseline uses the standard-library C extension at matching CLI presets.
+(def- py-code () -> str
+  (cat "import bz2,lzma,pathlib,sys\n"
+       "kind,op,src,dst=sys.argv[1:]\n"
+       "data=pathlib.Path(src).read_bytes()\n"
+       "if op=='dec': out=(bz2 if kind=='bzip2' else lzma).decompress(data)\n"
+       "else: out=bz2.compress(data,9) if kind=='bzip2' else lzma.compress(data,preset=0)\n"
+       "pathlib.Path(dst).write_bytes(out)\n"))
+
+;; Builds the encode and decode arms for one codec, using exactly the same decoder input.
+(def- arms ((codec str) (plain str) (compressed str) (out str) (alien str) (tool str) (py (? str))) -> (list Arm)
+  (let* ((encode (str (list codec "enc" plain out))) (decode (str (list codec "dec" compressed out)))
+         (common (list (make-arm "Alien" codec "enc" (list alien "--call" "main" "--args" encode))
+                       (tool-arm "CLI" codec "enc" tool plain compressed out)
+                       (make-arm "Alien" codec "dec" (list alien "--call" "main" "--args" decode))
+                       (tool-arm "CLI" codec "dec" tool plain compressed out))))
+    (if (null py) common
+      (append common (list (make-arm "Python" codec "enc" (list py "-c" (py-code) codec "enc" plain out))
+                           (make-arm "Python" codec "dec" (list py "-c" (py-code) codec "dec" compressed out)))))))
+
+;; Uses a distinct key for every tool, operation, and format.
+(def- key ((a Arm)) -> str (cat (arm-codec a) " | " (arm-name a) " | " (arm-op a)))
+
+;; Encoding is verified with an independent CLI decode; decoding is verified directly.
+(def- verify? ((a Arm) (t Trial) (out str)) -> bool (!fs-ro !exec)
+  (if (equal (arm-op a) "dec") (equal (sha256 out) (trial-sha t))
+    (let* ((tool (if (equal (arm-codec a) "bzip2") (trial-bz t) (trial-xz t)))
+           (r (sh/exec-timeout 20 nil (list tool "-dc") out)))
+      (and (fx= (at r 0) 0) (equal (sha256 (at r 1)) (trial-sha t))))))
+
+;; Times only the pinned file-to-file command; verification and logging happen outside the sample.
+(def- sample ((a Arm) (t Trial) (d CodecMeasurements)) -> (res/Result CodecMeasurements str) (!fs-ro !exec !io)
+  (let* ((argv (append (list (trial-pin t) "-c" (trial-cpu t)) (arm-argv a)))
+         (start (sys-time-ns)) (r (sh/exec-timeout 90 nil argv "")) (elapsed (fx- (sys-time-ns) start))
+         (name (key a)))
+    (if (or (not (fx= (at r 0) 0)) (and (equal (arm-name a) "Alien") (not (s/contains (at r 1) "BENCH_WORK_OK"))))
+      (res/Err (cat name ": " (at r 1) (at r 2)))
+      (let ((out (read-file (trial-target t))))
+        (if (not (verify? a t out)) (res/Err (cat name ": SHA-256 mismatch"))
+          (res/Ok (make-codecmeasurements (put (codecmeasurements-times d) name (cons elapsed (map-get-or (codecmeasurements-times d) name nil)))
+                             (put (codecmeasurements-sizes d) name (len out)))))))))
+
+;; Interleaves all arms rather than running one language in an isolated time window.
+(def- round ((xs (list Arm)) (t Trial) (d CodecMeasurements)) -> (res/Result CodecMeasurements str) (!io !fs-ro !exec)
+  (if (null xs) (res/Ok d)
+    (match (sample (car xs) t d)
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (round (cdr xs) t next)))))
+
+;; Rotates the first arm each round, preventing a fixed warmup or load advantage.
+(def- rounds ((xs (list Arm)) (t Trial) (n i64) (d CodecMeasurements)) -> (res/Result CodecMeasurements str) (!io !fs-ro !exec)
+  (if (fx= n 0) (res/Ok d)
+    (match (round xs t d)
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (rounds (append (cdr xs) (list (car xs))) t (fx- n 1) next)))))
+
+;; Prints median microseconds, throughput in payload MiB/s and the verified output byte count.
+(def- print-table ((xs (list Arm)) (d CodecMeasurements)) -> bool !io
+  (if (null xs) t
+    (let* ((a (car xs)) (k (key a)) (ns (bench/median-i64 (get (codecmeasurements-times d) k)))
+           (mbps (fx/ 2000000000 ns)))
+      (print (cat "| " k " | " (str (fx/ ns 1000)) " | " (str mbps) " | " (str (get (codecmeasurements-sizes d) k)) " |"))
+      (print-table (cdr xs) d))))
+
+;; Logs host load to identify results from a noisy time window.
+(def- uptime ((exe str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list exe) "")))
+    (if (fx= (at r 0) 0) (progn (print (s/trim (at r 1))) t) nil)))
+
+;; A CPU-only, stdlib-only Go baseline is compiled once outside all measured samples.
+(def- go-arm ((dir str) (in str) (out str)) -> (list Arm) (!io !fs-ro !exec)
+  (let ((go (sh/which "go")) (bin (sh/path-join dir "go-bzip2")))
+    (if (null go) (progn (print "[SKIP] Go Bzip2 decode: go not found") nil)
+      (let ((r (sh/exec-in-dir (sh/cwd) (list (cons "GOCACHE" (sh/path-join dir "go-cache")) (cons "GOMAXPROCS" "6"))
+                           (list go "build" "-o" bin "bench/bzip2_xz/bzip2_decode.go") "")))
+        (if (fx= (at r 0) 0) (list (make-arm "Go stdlib" "bzip2" "dec" (list bin in out)))
+          (progn (print (cat "[FAIL] Go build: " (at r 2))) nil))))))
+
+;; Finds a plain Python process and checks its optional codec modules before timing it.
+(def- python () -> (? str) (!fs-ro !exec)
+  (let* ((p (sh/getenv "ALIEN_PYTHON_BIN"))
+         (exe (cond ((and (stringp p) (sh/exec-p p)) p) ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3") (t (sh/which "python3")))))
+    (if (and (stringp exe) (fx= (at (sh/exec-cmd (list exe "-c" "import bz2,lzma") "") 0) 0)) exe nil)))
+
+;; Runs untimed reference generation and ensures a failed subprocess never masquerades as a sample.
+(def- setup ((argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 90 nil argv "")))
+    (if (fx= (at r 0) 0) t (progn (print (cat "[FAIL] setup: " (at r 1) (at r 2))) nil))))
+
+;; Prepares the exact 2 MiB source corpus and both reference inputs, then measures the interleaved runs.
+(def- run ((dir str) (cpu str) (n i64) (pin str) (up str) (bz str) (xz str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((worker (sh/path-join dir "alien-codec")) (src (sh/path-join dir "source")) (out (sh/path-join dir "output"))
+         (bzref (cat src ".bz2")) (xzref (cat src ".xz"))
+         (data (b/repeat-pattern (read-file "src/xa_air_rt_w1_data.aln") 2097152))
+         (digest (sha256 data)) (py (python)))
+    (if (null py) (print "[SKIP] Python benchmarks: Python with bz2 and lzma not found") nil)
+    (if (not (and (setup (list pin "-c" cpu "/usr/bin/true"))
+                  (bytes-write-file data src 384)
+                  (setup (list (sh/abs-path "build/alien") "-O2" "--strict-types" "--caps" "fs,fs-ro" "--lib-dir" "lib"
+                               "--file" "bench/bzip2_xz/worker.aln" "--bin" worker))
+                  (setup (arm-argv (tool-arm "CLI" "bzip2" "enc" bz src bzref bzref)))
+                  (setup (arm-argv (tool-arm "CLI" "xz" "enc" xz src xzref xzref))))) 1
+      (let* ((go (go-arm dir bzref out))
+             (all (append (arms "bzip2" src bzref out worker bz py) (append go (arms "xz" src xzref out worker xz py))))
+             (t (make-trial pin cpu out src bz xz digest)))
+        (print "Go stdlib provides Bzip2 decode only; it has no XZ or Bzip2 encode arm.")
+        (print (cat "2 MiB input SHA-256: " (crypto/hex-encode digest) "; CPU " cpu "; " (str n) " rounds"))
+        (uptime up)
+        (match (rounds all t n (make-codecmeasurements (map) (map)))
+          ((res/Err e) (progn (print (cat "[FAIL] " e)) 1))
+          ((res/Ok measured)
+           (uptime up)
+           (print "| Format | Implementation | Operation | Median us | MiB/s | Output bytes |")
+           (print "|---|---|---|---:|---:|---:|")
+           (print-table all measured)
+           (if (and (null go) (not (null (sh/which "go")))) 1 0)))))))
+
+;; Uses only an explicit scratch directory and a caller-selected allowed CPU.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (bz (sh/which "bzip2")) (xz (sh/which "xz"))
+         (pin (sh/which "taskset")) (up (sh/which "uptime")))
+    (cond ((or (fx< (len args) 2) (fx> (len args) 3)) (progn (print "usage: run.aln SCRATCH CPU [ROUNDS]") 2))
+          ((null bz) (progn (print "[SKIP] Bzip2/XZ benchmark: bzip2 not found") 0))
+          ((null xz) (progn (print "[SKIP] Bzip2/XZ benchmark: xz not found") 0))
+          ((null pin) (progn (print "[SKIP] Bzip2/XZ benchmark: taskset not found") 0))
+          ((null up) (progn (print "[SKIP] Bzip2/XZ benchmark: uptime not found") 0))
+          (t (let* ((dir (sh/abs-path (car args))) (cpu (nth 1 args))
+                    (n (if (fx= (len args) 3) (s/parse-int-strict (nth 2 args)) 7)))
+               (if (and (numberp n) (fx>= n 1) (fx<= n 31) (sh/dir-p dir) (s/digits-p cpu))
+                 (run dir cpu n pin up bz xz)
+                 (progn (print "[FAIL] invalid scratch directory, CPU, or round count") 2)))))))

@@ -1,0 +1,858 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/mt-swarm.aln
+;;; Section 8: Persistent Multi-Target Perf & Debugging Swarm Coordinator.
+;;; Commands: start [--interval <sec>] [--analyst] | status | report | stop | run-once [--analyst] | selftest
+;;; State root: $MT_SWARM_STATE, else $XDG_RUNTIME_DIR/alien-mt-swarm, else ${TMPDIR:-/tmp}/alien-mt-swarm-<uid>.
+;;; The root must be a real directory (no symlink) owned by the caller with mode 0700, or every command aborts.
+;;; The LLM analyst is off unless --analyst is given; it is NOT read-sandboxed (see design doc section 8).
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as sj)
+
+;; Seconds a child job may run before its scope (or timeout process group) is killed (MT_SWARM_JOB_TIMEOUT may lower it).
+(def job-timeout-sec () -> i64 !exec
+  (let ((v (int (env-or "MT_SWARM_JOB_TIMEOUT" "300"))))
+    (if (and (numberp v) (fx> v 0) (fx<= v 300)) v 300)))
+
+;; Maximum number of frozen repro bundles and kept failed-run scratch dirs.
+(def repro-ring-max () -> i64 50)
+
+;; Return the effective numeric uid as a string via `id -u` (empty when unavailable).
+(def current-uid () -> str !exec
+  (let ((r (sh/exec-cmd (list "id" "-u") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Return $name when set and non-empty, else fallback.
+(def env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (or (null v) (equal v "")) fallback v)))
+
+;; Per-user swarm state root: MT_SWARM_STATE, else $XDG_RUNTIME_DIR/alien-mt-swarm, else ${TMPDIR:-/tmp}/alien-mt-swarm-<uid>.
+(def swarm-state-root ((uid str)) -> str !exec
+  (let ((ov (env-or "MT_SWARM_STATE" ""))
+        (xdg (env-or "XDG_RUNTIME_DIR" "")))
+    (cond
+      ((not (equal ov "")) ov)
+      ((not (equal xdg "")) (cat xdg "/alien-mt-swarm"))
+      (t (cat (env-or "TMPDIR" "/tmp") "/alien-mt-swarm-" uid)))))
+
+;; lstat dir (stat without -L never follows symlinks) and return (uid mode type) words, or nil.
+(def lstat-words ((p str)) -> any !exec
+  (let ((r (sh/exec-cmd (list "stat" "-c" "%u %a %F" "--" p) "")))
+    (if (fx= (at r 0) 0) (s/split-ws (s/trim (at r 1))) nil)))
+
+;; Create root if missing (mode 0700) and require a real directory owned by uid; tightens the mode of an own dir to 0700.
+(def ensure-private-root ((root str) (uid str)) -> bool (!fs !exec)
+  (if (null (lstat-words root))
+    (progn
+      (sh/mkdir-p (sh/dirname root))
+      (sh/exec-cmd (list "mkdir" "-m" "700" "--" root) ""))
+    nil)
+  (let ((w0 (lstat-words root)))
+    (if (and (pairp w0) (fx>= (length w0) 3) (equal (nth 0 w0) uid)
+             (equal (string-join (cdr (cdr w0)) " ") "directory")
+             (not (equal (nth 1 w0) "700")))
+      (sh/exec-cmd (list "chmod" "700" "--" root) "")
+      nil)
+    (let ((w (lstat-words root)))
+      (and (pairp w) (fx>= (length w) 3)
+           (equal (nth 0 w) uid)
+           (equal (nth 1 w) "700")
+           (equal (string-join (cdr (cdr w)) " ") "directory")))))
+
+;; Validate the root and create the state subdirectories; prints a [FAIL] line and returns nil when the root is unsafe.
+(def ensure-state-dirs ((root str) (uid str)) -> bool (!io !fs !exec)
+  (if (not (ensure-private-root root uid))
+    (progn
+      (print-err (cat "[FAIL] mt-swarm state root " root " is not a real mode-0700 directory owned by uid " uid "; refusing to use it"))
+      nil)
+    (progn
+      (sh/mkdir-p (cat root "/repros"))
+      (sh/mkdir-p (cat root "/perf_findings"))
+      (sh/mkdir-p (cat root "/debug_reports"))
+      (sh/mkdir-p (cat root "/empty-home"))
+      (sh/mkdir-p (cat root "/scratch/fuzz"))
+      (sh/mkdir-p (cat root "/scratch/perf"))
+      (sh/mkdir-p (cat root "/tmp"))
+      t)))
+
+;; Resolve default repository checkout path from ALIEN_REPO, ALIEN_SCRIPT_PATH (<repo>/tools/scripts/mt-swarm.aln), or cwd.
+(def resolve-repo-dir () -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_REPO")))
+    (if (and (not (null env-r)) (not (equal env-r "")))
+      env-r
+      (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+        (if (and (not (null sp)) (not (equal sp "")))
+          (let* ((d1 (sh/dirname sp))
+                 (d2 (sh/dirname d1))
+                 (d3 (sh/dirname d2)))
+            (if (sh/file-p (cat d3 "/Makefile")) d3 (let ((c (sh/cwd))) (if (null c) "." c))))
+          (let ((c (sh/cwd))) (if (null c) "." c)))))))
+
+;; Scan backwards for last ')' (byte 41) in /proc/<pid>/stat.
+(def rfind-rparen ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at s i) 41) i)
+    (t (rfind-rparen s (fx- i 1)))))
+
+;; Fields of /proc/<who>/stat after the comm field (0 state, 1 ppid, 2 pgrp, 3 session, 19 starttime), or nil.
+(def proc-stat-fields ((who str)) -> any (!fs-ro !try)
+  (let ((raw (sh/read-file-or (cat "/proc/" who "/stat") "")))
+    (if (equal raw "")
+      nil
+      (let ((rp (rfind-rparen raw (fx- (len raw) 1))))
+        (if (fx< rp 0)
+          nil
+          (let ((parts (s/split-ws (s/trim (sub raw (fx+ rp 1) (len raw))))))
+            (if (fx> (length parts) 19) parts nil)))))))
+
+;; Read process start ticks (field 22) from /proc/<pid>/stat, or "" if unavailable.
+(def proc-start-ticks ((pid i64)) -> str (!fs-ro !try)
+  (let ((f (proc-stat-fields (str pid))))
+    (if (null f) "" (nth 19 f))))
+
+;; Current kernel boot id, so a lock written before a reboot can never match a live process.
+(def boot-id () -> str (!fs-ro !try)
+  (s/trim (sh/read-file-or "/proc/sys/kernel/random/boot_id" "")))
+
+;; True iff /proc/<pid>/cmdline is this script's daemon (argv has an mt-swarm.aln path followed by `_daemon`).
+(def daemon-cmdline-p ((pid i64)) -> bool (!fs-ro !try)
+  (let ((raw (sh/read-file-or (cat "/proc/" (str pid) "/cmdline") "")))
+    (script-then-daemon-p (s/split-char raw 0))))
+
+;; True iff some argv word ends in mt-swarm.aln and the next word is exactly `_daemon`.
+(def script-then-daemon-p ((ws (list str))) -> bool
+  (cond
+    ((or (null ws) (null (cdr ws))) nil)
+    ((and (s/ends-with (car ws) "mt-swarm.aln") (equal (car (cdr ws)) "_daemon")) t)
+    (t (script-then-daemon-p (cdr ws)))))
+
+;; True iff pid is a live session/group leader (pgrp == pid) with the given start ticks.
+(def group-leader-p ((pid i64) (ticks str)) -> bool (!fs-ro !try)
+  (let ((f (proc-stat-fields (str pid))))
+    (and (not (null f))
+         (equal (nth 2 f) (str pid))
+         (equal (nth 19 f) ticks))))
+
+;; Read lockfile JSON map, or nil if missing/invalid.
+(def read-lock ((root str)) -> any (!fs-ro !try)
+  (let ((raw (sh/read-file-or (cat root "/swarm.lock") "")))
+    (if (equal raw "")
+      nil
+      (let ((dec (sj/decode raw)))
+        (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+          (cdr dec)
+          nil)))))
+
+;; True iff a decoded lock names a live mt-swarm daemon: same boot, pid == pgid == /proc pgrp, start ticks, cmdline.
+(def lock-live-p ((lk any)) -> bool (!fs-ro !try)
+  (if (not (mapp lk))
+    nil
+    (let ((pid (get-or lk "pid" nil))
+          (pgid (get-or lk "pgid" nil))
+          (ticks (get-or lk "start_ticks" nil))
+          (boot (get-or lk "boot_id" nil)))
+      (and (numberp pid) (numberp pgid) (stringp ticks) (stringp boot)
+           (fx> pid 1) (fx= pid pgid)
+           (not (equal ticks "")) (equal boot (boot-id))
+           (group-leader-p pid ticks)
+           (daemon-cmdline-p pid)))))
+
+;; Return true iff the lockfile names a verified live daemon.
+(def swarm-alive-p ((root str)) -> bool (!fs-ro !try)
+  (lock-live-p (read-lock root)))
+
+;; JSON text of a lock entry for a daemon group leader.
+(def lock-json ((pid i64) (ticks str)) -> str (!fs-ro !try)
+  (cat (sj/encode (map-from-pairs
+                    (list (cons "pid" pid) (cons "pgid" pid) (cons "start_ticks" ticks) (cons "boot_id" (boot-id)))))
+       "\n"))
+
+;; Atomically create swarm.lock (write a private temp file, then `ln`, which fails if the lock exists); true on success.
+(def try-create-lock ((root str) (pid i64) (ticks str)) -> bool (!fs-ro !fs !exec !try)
+  (let ((tmp (cat root "/swarm.lock." (str pid) ".tmp")))
+    (sh/rm-rf tmp)
+    (sh/write-atomic tmp (lock-json pid ticks) 384)
+    (let ((ok (sh/hardlink tmp (cat root "/swarm.lock"))))
+      (sh/rm-rf tmp)
+      ok)))
+
+;; Daemon-side lock acquisition: create the lock naming this group leader, replacing a stale one once; nil if another live daemon owns it.
+(def acquire-lock ((root str) (pid i64) (ticks str) (tries i64)) -> bool (!fs-ro !fs !exec !try)
+  (cond
+    ((try-create-lock root pid ticks) t)
+    ((fx<= tries 0) nil)
+    ((swarm-alive-p root) nil)
+    (t (progn
+         (sh/rm-rf (cat root "/swarm.lock"))
+         (acquire-lock root pid ticks (fx- tries 1))))))
+
+;; True iff the lock still names this daemon (pid and start ticks), so a superseded daemon exits on its own.
+(def lock-names-me-p ((root str) (pid i64) (ticks str)) -> bool (!fs-ro !try)
+  (let ((lk (read-lock root)))
+    (and (mapp lk)
+         (equal (get-or lk "pid" nil) pid)
+         (equal (get-or lk "start_ticks" nil) ticks))))
+
+;; Wall-clock seconds since the epoch via `date +%s` (sys-time-ns is monotonic and restarts at boot), or 0.
+(def wall-sec () -> i64 !exec
+  (let* ((r (sh/exec-cmd (list "date" "+%s") ""))
+         (v (int (s/trim (at r 1)))))
+    (if (and (fx= (at r 0) 0) (numberp v)) v 0)))
+
+;; Append a timestamped line to <root>/daemon.log directly (alien-run captures script stdout until exit).
+(def log-line ((root str) (msg str)) -> bool (!io !fs !exec)
+  (append-file (cat root "/daemon.log") (cat (str (wall-sec)) " " msg "\n"))
+  t)
+
+;; Write status.json atomically.
+(def write-status ((root str) (state str) (repo str) (iter i64) (last-perf str) (last-debug str) (note str)) -> bool (!io !fs !try)
+  (let ((m (map-from-pairs
+             (list (cons "state" state)
+                   (cons "repo" repo)
+                   (cons "iteration" iter)
+                   (cons "updated_ns" (sys-time-ns))
+                   (cons "last_perf" last-perf)
+                   (cons "last_debug" last-debug)
+                   (cons "note" note)))))
+    (sh/write-atomic (cat root "/status.json") (cat (sj/encode m) "\n") 384)
+    t))
+
+;; True iff `systemd-run --user --scope` with MemoryMax/RuntimeMaxSec works here (MT_SWARM_NO_SCOPE=1 forces the fallback).
+(def scope-available-p () -> bool (!fs-ro !exec)
+  (and (not (equal (env-or "MT_SWARM_NO_SCOPE" "") "1"))
+       (not (null (sh/which "systemd-run")))
+       (fx= (at (sh/exec-cmd (list "systemd-run" "--user" "--scope" "-q" "-p" "MemoryMax=16G" "-p" "RuntimeMaxSec=10" "--" "true") "") 0) 0)))
+
+;; Argv prefix that caps a job: a transient systemd scope (16 GiB, no swap, RuntimeMaxSec) whose whole cgroup dies on
+;; timeout, or else `timeout` (own process group, signalled as a group, pid recorded in job.pid) plus prlimit --as.
+(def cap-prefix ((root str) (use-scope bool) (limit i64)) -> (list str) (!fs-ro !exec)
+  (let ((secs (str limit)))
+    (if use-scope
+      (list "systemd-run" "--user" "--scope" "-q" "-p" "MemoryMax=16G" "-p" "MemorySwapMax=0"
+            "-p" (cat "RuntimeMaxSec=" secs) "--")
+      (let* ((tmo (sh/which "timeout"))
+             (prl (sh/which "prlimit"))
+             (p1 (list "sh" "-c" "printf '%s\\n' \"$$\" >\"$1\"; shift; exec \"$@\"" "_" (cat root "/job.pid")))
+             (p2 (if (null tmo) p1 (append p1 (list tmo "-k" "10" secs))))
+             (p3 (if (null prl) p2 (append p2 (list prl "--as=17179869184" "--")))))
+        p3))))
+
+;; Execute argv under the job cap with extra environment pairs.
+(def exec-capped ((root str) (use-scope bool) (argv (list str)) (env-pairs any)) -> any (!io !fs-ro !exec)
+  (let ((cmd (append (cap-prefix root use-scope (job-timeout-sec)) argv)))
+    (if (null env-pairs)
+      (sh/exec-cmd cmd "")
+      (sh/exec-env env-pairs cmd ""))))
+
+;; Read cooldown map from <root>/cooldown.json (maps "sig:<s>" / "lane:<l>" -> last_ts_sec).
+(def read-cooldown ((root str)) -> any (!fs-ro !try)
+  (let ((raw (sh/read-file-or (cat root "/cooldown.json") "")))
+    (if (equal raw "")
+      (make-map)
+      (let ((dec (sj/decode raw)))
+        (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+          (cdr dec)
+          (make-map))))))
+
+;; Keep only entries newer than max-age seconds (sig dedup window) whose ts >= floor-ts (the size cap).
+(def cooldown-filter ((cd any) (keys (list str)) (now-sec i64) (max-age i64) (floor-ts i64) (acc any)) -> any
+  (if (null keys)
+    acc
+    (let ((v (get cd (car keys))))
+      (cooldown-filter cd (cdr keys) now-sec max-age floor-ts
+                       (if (and (numberp v) (fx< (fx- now-sec v) max-age) (fx>= v floor-ts)) (put acc (car keys) v) acc)))))
+
+;; Collect timestamp values of a map for the size cap.
+(def cooldown-ts ((cd any) (keys (list str)) (acc any)) -> any
+  (if (null keys)
+    acc
+    (let ((v (get cd (car keys)))) (cooldown-ts cd (cdr keys) (if (numberp v) (cons v acc) acc)))))
+
+;; Expire cooldown entries older than 24 h and cap the map at the 200 newest entries.
+(def prune-cooldown ((cd any) (now-sec i64)) -> any
+  (let* ((keys (map-keys cd))
+         (ts (s/sort-i64s (cooldown-ts cd keys nil)))
+         (n (length ts))
+         (floor-ts (if (fx> n 200) (nth (fx- n 200) ts) 0)))
+    (cooldown-filter cd keys now-sec 86400 floor-ts (make-map))))
+
+;; Check whether an analyst may run for (lane, sig): sig not seen in the last 24 h and 10-minute (600 s) lane cooldown.
+(def can-spawn-analyst-p ((root str) (lane str) (sig str) (now-sec i64)) -> bool (!fs-ro !try)
+  (let* ((cd (prune-cooldown (read-cooldown root) now-sec))
+         (seen-sig (has cd (cat "sig:" sig)))
+         (last-lane (get-or cd (cat "lane:" lane) 0)))
+    (and (not seen-sig)
+         (fx>= (fx- now-sec last-lane) 600))))
+
+;; Record analyst dispatch timestamp and signature in cooldown.json (expired entries dropped).
+(def mark-analyst-spawned ((root str) (lane str) (sig str) (now-sec i64)) -> bool (!fs-ro !fs !try)
+  (let* ((cd0 (prune-cooldown (read-cooldown root) now-sec))
+         (cd1 (put cd0 (cat "sig:" sig) now-sec))
+         (cd2 (put cd1 (cat "lane:" lane) now-sec)))
+    (sh/write-atomic (cat root "/cooldown.json") (cat (sj/encode cd2) "\n") 384)
+    t))
+
+;; List directory entry names (newest first by mtime) whose names start with pfx; argv only, no shell globbing.
+(def list-newest ((dir str) (pfx str)) -> (list str) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "ls" "-1t" "--" dir) "")))
+    (if (fx= (at r 0) 0) (filter-prefix (s/split-lines (at r 1)) pfx nil) nil)))
+
+;; Keep names starting with pfx, preserving order.
+(def filter-prefix ((xs (list str)) (pfx str) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (not (equal (car xs) "")) (s/starts-with (car xs) pfx)) (filter-prefix (cdr xs) pfx (cons (car xs) acc)))
+    (t (filter-prefix (cdr xs) pfx acc))))
+
+;; Delete entries past index max-keep under dir and return how many were removed.
+(def drop-after ((names (list str)) (i i64) (max-keep i64) (dir str) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((null names) n)
+    ((fx< i max-keep) (drop-after (cdr names) (fx+ i 1) max-keep dir n))
+    (t (progn
+         (sh/rm-rf (cat dir "/" (car names)))
+         (drop-after (cdr names) (fx+ i 1) max-keep dir (fx+ n 1))))))
+
+;; Bound disk use: repro ring (50), kept failed-run scratch dirs (5 per lane), perf history (2000 lines), daemon.log (8 MiB).
+(def prune-disk ((root str)) -> bool (!fs-ro !fs !exec !try)
+  (drop-after (list-newest (cat root "/repros") "seed_") 0 (repro-ring-max) (cat root "/repros") 0)
+  (drop-after (list-newest (cat root "/scratch/fuzz") "alien-mt-fuzz-") 0 5 (cat root "/scratch/fuzz") 0)
+  (drop-after (list-newest (cat root "/scratch/perf") "alien-mt-perf-") 0 5 (cat root "/scratch/perf") 0)
+  (drop-after (list-newest (cat root "/tmp") "") 0 20 (cat root "/tmp") 0)
+  (let* ((hp (cat root "/perf_history.jsonl"))
+         (lines (s/split-lines (s/trim (sh/read-file-or hp "")))))
+    (if (fx> (length lines) 2000)
+      (sh/write-atomic hp (cat (string-join (drop-n lines (fx- (length lines) 2000)) "\n") "\n") 384)
+      nil))
+  (let ((lp (cat root "/daemon.log")))
+    (if (and (sh/file-p lp) (fx> (sh/file-size lp) 8388608))
+      (sh/exec-cmd (list "truncate" "-s" "0" "--" lp) "")
+      nil))
+  t)
+
+;; Short environment whitelist for the analyst: proxy settings only when already set (pi needs network to its provider).
+(def analyst-env-args ((empty-home str)) -> (list str) !exec
+  (let* ((base (list "env" "-i"
+                     "PATH=/usr/local/bin:/usr/bin:/bin"
+                     (cat "HOME=" empty-home)
+                     "LANG=C.UTF-8" "TERM=dumb"
+                     "GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_NOSYSTEM=1" "GIT_TERMINAL_PROMPT=0"))
+         (hp (env-or "HTTPS_PROXY" ""))
+         (hp2 (env-or "HTTP_PROXY" ""))
+         (np (env-or "NO_PROXY" ""))
+         (b1 (if (equal hp "") base (append base (list (cat "HTTPS_PROXY=" hp)))))
+         (b2 (if (equal hp2 "") b1 (append b1 (list (cat "HTTP_PROXY=" hp2))))))
+    (if (equal np "") b2 (append b2 (list (cat "NO_PROXY=" np))))))
+
+;; Spawn an opt-in read-only Neon analyst (pi tools read,grep,find; env -i whitelist; capped) in a deleted-after scratch
+;; clone. pi's read tools take absolute paths, so the analyst can read any file the user can; nothing is sandboxed for reads.
+(def spawn-analyst ((root str) (repo str) (use-scope bool) (lane str) (id str) (prompt str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((out-dir (if (equal lane "perf") (cat root "/perf_findings") (cat root "/debug_reports")))
+         (out-file (cat out-dir "/" id ".md"))
+         (pi-bin (sh/which "pi"))
+         (clone-dir (cat root "/scratch-clone"))
+         (empty-home (cat root "/empty-home")))
+    (if (null pi-bin)
+      (progn
+        (write-file out-file (cat "# Analyst Skipped (" id ")\n\n[SKIP] pi not found\n"))
+        out-file)
+      (progn
+        (sh/rm-rf clone-dir)
+        (let ((cl (sh/exec-cmd (list "git" "clone" "-q" "--local" "--no-hardlinks" "--" repo clone-dir) "")))
+          (if (not (fx= (at cl 0) 0))
+            (progn
+              (write-file out-file (cat "# Analyst Clone Failed (" id ")\n\n" (at cl 2) "\n"))
+              out-file)
+            (progn
+              (sh/exec-cmd (list "git" "-C" clone-dir "remote" "remove" "origin") "")
+              (let* ((argv (append (cap-prefix root use-scope (job-timeout-sec))
+                                   (append (analyst-env-args empty-home)
+                                           (list pi-bin "--no-session" "--print"
+                                                 "--model" "google/gemini-4-neon"
+                                                 "--tools" "read,grep,find"
+                                                 prompt))))
+                     (res (sh/exec-in-dir clone-dir nil argv "")))
+                (sh/rm-rf clone-dir)
+                (write-file out-file
+                  (cat "# Neon Analyst Report (" lane " / " id ")\n\n"
+                       "Exit code: " (str (at res 0)) "\n\n"
+                       (at res 1) "\n"))
+                out-file))))))))
+
+;; Extract a nested numeric metric from a decoded perf JSON map, returning -1 if absent.
+(def perf-metric ((m any) (k1 str) (k2 str)) -> i64
+  (cond
+    ((not (mapp m)) -1)
+    ((equal k2 "")
+     (if (has m k1) (let ((v (get m k1))) (if (numberp v) v -1)) -1))
+    ((has m k1)
+     (let ((sub-m (get m k1)))
+       (if (and (mapp sub-m) (has sub-m k2))
+         (let ((v (get sub-m k2))) (if (numberp v) v -1))
+         -1)))
+    (t -1)))
+
+;; Watched metrics as (name key1 key2 noise-floor); a regression must exceed both 10% and the absolute floor.
+(def watched-metrics () -> any
+  (list (list "exact_md_us_per_doc" "exact_md_us_per_doc" "" 5)
+        (list "ffi_0arg_ns" "ffi_ns_per_call" "0arg" 20)
+        (list "ffi_6gpr_ns" "ffi_ns_per_call" "6gpr" 20)
+        (list "ffi_8fpr_ns" "ffi_ns_per_call" "8fpr" 20)
+        (list "ffi_12gpr_spill_ns" "ffi_ns_per_call" "12gpr_spill" 20)
+        (list "ffi_callback_1arg_ns" "ffi_ns_per_call" "callback_1arg" 20)
+        (list "ffi_callback_16arg_ns" "ffi_ns_per_call" "callback_16arg" 20)
+        (list "ffi_reentrant_ns" "ffi_ns_per_call" "reentrant" 30)))
+
+;; Decode history lines into maps, dropping malformed lines and records whose status is "fail".
+(def decode-history ((lines (list str)) (acc any)) -> any (!try)
+  (if (null lines)
+    (reverse acc)
+    (let ((d (sj/decode (car lines))))
+      (if (and (pairp d) (eq (car d) 'ok) (mapp (cdr d)) (not (equal (get-or (cdr d) "status" "ok") "fail")))
+        (decode-history (cdr lines) (cons (cdr d) acc))
+        (decode-history (cdr lines) acc)))))
+
+;; Values of one metric across records, skipping missing (-1) samples.
+(def metric-values ((recs any) (k1 str) (k2 str) (acc any)) -> any
+  (if (null recs)
+    acc
+    (let ((v (perf-metric (car recs) k1 k2)))
+      (metric-values (cdr recs) k1 k2 (if (fx>= v 0) (cons v acc) acc)))))
+
+;; Median of a list of integers, or -1 when empty.
+(def median-or ((xs any)) -> i64
+  (let ((m (s/median-i64 xs))) (if (numberp m) m -1)))
+
+;; Compare the median of the last 3 good runs against the median of up to 10 runs before them (needs >= 5 baseline
+;; runs); returns the first regressed metric as a stable signature with its numbers, or "".
+(def check-metrics ((ms any) (cur any) (base any)) -> (pair str str)
+  (if (null ms)
+    (cons "" "")
+    (let* ((m (car ms))
+           (cv (median-or (metric-values cur (nth 1 m) (nth 2 m) nil)))
+           (bv (median-or (metric-values base (nth 1 m) (nth 2 m) nil)))
+           (floor (nth 3 m)))
+      (if (and (fx> bv 0) (fx> cv 0) (fx> (fx* cv 100) (fx* bv 110)) (fx> (fx- cv bv) floor))
+        (cons (cat "perf:" (nth 0 m)) (cat (nth 0 m) " median " (str bv) " -> " (str cv)))
+        (check-metrics (cdr ms) cur base)))))
+
+;; Rolling-baseline regression check over perf_history.jsonl; returns (signature . description) or ("" . "").
+(def check-perf-regression ((hist-path str)) -> (pair str str) (!fs-ro !try)
+  (let* ((recs (decode-history (s/split-lines (s/trim (sh/read-file-or hist-path ""))) nil))
+         (n (length recs)))
+    (if (fx< n 8)
+      (cons "" "")
+      (let* ((cur (drop-n recs (fx- n 3)))
+             (b-start (if (fx> (fx- n 13) 0) (fx- n 13) 0))
+             (base (take-n (drop-n recs b-start) (fx- (fx- n 3) b-start) nil)))
+        (check-metrics (watched-metrics) cur base)))))
+
+;; Drop the first k elements of xs.
+(def drop-n ((xs any) (k i64)) -> any
+  (if (or (null xs) (fx<= k 0)) xs (drop-n (cdr xs) (fx- k 1))))
+
+;; First k elements of xs.
+(def take-n ((xs any) (k i64) (acc any)) -> any
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Extract a line starting with prefix from text, returning suffix or "".
+(def extract-prefixed-line ((lines (list str)) (pfx str)) -> str
+  (if (null lines)
+    ""
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln pfx)
+        (sub ln (len pfx) (len ln))
+        (extract-prefixed-line (cdr lines) pfx)))))
+
+;; Last n bytes of s (failure context for analyst prompts).
+(def tail-bytes ((s str) (n i64)) -> str
+  (if (fx> (len s) n) (sub s (fx- (len s) n) (len s)) s))
+
+;; Run one complete cycle of both lanes (perf + debug) and return (perf-status . debug-status).
+(def run-one-cycle ((root str) (repo str) (iter i64) (enable-analyst bool) (use-scope bool)) -> (pair str str) (!io !fs-ro !fs !exec !try)
+  (let* ((alien-run (cat repo "/build/alien-run"))
+         (perf-script (cat repo "/tests/multi_target/mt_perf_bench.aln"))
+         (fuzz-script (cat repo "/tests/multi_target/mt_fuzz_oracle.aln"))
+         (hist-path (cat root "/perf_history.jsonl"))
+         (repro-dir (cat root "/repros"))
+         (now-sec (wall-sec))
+         (env-ps (list (cons "ALIEN_REPO" repo)
+                       (cons "TMPDIR" (cat root "/tmp"))
+                       (cons "MT_FUZZ_SCRATCH" (cat root "/scratch/fuzz"))
+                       (cons "MT_PERF_SCRATCH" (cat root "/scratch/perf"))))
+         ;; Lane 1: Perf benchmark (median of 3 reps per record).
+         (p-res (exec-capped root use-scope (list alien-run perf-script "--out" hist-path) env-ps))
+         (p-rc (at p-res 0))
+         (reg (if (fx= p-rc 0) (check-perf-regression hist-path) (cons "perf:bench_fail" (tail-bytes (at p-res 2) 2000))))
+         (p-stat (cond
+                   ((not (fx= p-rc 0)) (cat "error(rc=" (str p-rc) ")"))
+                   ((not (equal (car reg) "")) (cat "alert(" (cdr reg) ")"))
+                   (t "ok"))))
+    (if (and enable-analyst (not (equal (car reg) "")) (can-spawn-analyst-p root "perf" (car reg) now-sec))
+      (progn
+        (mark-analyst-spawned root "perf" (car reg) now-sec)
+        (spawn-analyst root repo use-scope "perf" (cat "perf_" (str now-sec))
+          (cat "Multi-target perf lane alert " (car reg) ": " (cdr reg)
+               ". Inspect the multi-target code in this checkout and give a read-only diagnosis of likely causes.")))
+      nil)
+    ;; Lane 2: Debug & differential fuzz oracle.
+    (let* ((seed (fx+ (fx* iter 997) (fxmod now-sec 100000)))
+           (d-res (exec-capped root use-scope (list alien-run fuzz-script "--seed" (str seed) "--iters" "3" "--repro-dir" repro-dir) env-ps))
+           (d-rc (at d-res 0))
+           (_pr (prune-disk root))
+           (d-stat (if (fx= d-rc 0) "ok" (cat "fail(rc=" (str d-rc) ")"))))
+      (if (and enable-analyst (not (fx= d-rc 0)))
+        (let* ((sig0 (extract-prefixed-line (s/split-lines (at d-res 2)) "FAILURE_SIG="))
+               (sig (if (equal sig0 "") (cat "fuzz:rc=" (str d-rc)) (cat "fuzz:" sig0))))
+          (if (can-spawn-analyst-p root "debug" sig now-sec)
+            (progn
+              (mark-analyst-spawned root "debug" sig now-sec)
+              (spawn-analyst root repo use-scope "debug" (cat "debug_" (str now-sec))
+                (cat "Multi-target fuzz/oracle failure " sig " (seed " (str seed) "). Oracle output tail:\n"
+                     (tail-bytes (cat (at d-res 1) (at d-res 2)) 3000)
+                     "\nInspect the multi-target compiler/FFI code in this checkout and give a read-only root-cause analysis.")))
+            nil))
+        nil)
+      (write-status root "running" repo iter p-stat d-stat "cycle complete")
+      (cons p-stat d-stat))))
+
+;; Daemon loop: runs cycles every interval-sec seconds and exits as soon as the lock no longer names this daemon.
+(def daemon-loop ((root str) (repo str) (interval-sec i64) (iter i64) (analyst bool) (use-scope bool) (me i64) (ticks str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (lock-names-me-p root me ticks))
+    (progn (log-line root (cat "[mt-swarm] lock no longer names pid " (str me) "; exiting")) 0)
+    (let ((res (run-one-cycle root repo iter analyst use-scope)))
+      (log-line root (cat "[mt-swarm] iter=" (str iter) " perf=" (car res) " debug=" (cdr res)))
+      (sh/exec-cmd (list "sleep" (str interval-sec)) "")
+      (daemon-loop root repo interval-sec (fx+ iter 1) analyst use-scope me ticks))))
+
+;; Daemon entry: verify this process group is our own session led by an `mt-swarm.aln _daemon` process, take the lock
+;; atomically for that leader, then loop.
+(def daemon-main ((root str) (repo str) (interval-sec i64) (analyst bool)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((self (proc-stat-fields "self"))
+         (pg (if (null self) 0 (let ((v (int (nth 2 self)))) (if (numberp v) v 0))))
+         (sid (if (null self) "" (nth 3 self)))
+         (ticks (proc-start-ticks pg)))
+    (cond
+      ((or (fx<= pg 1) (not (equal sid (str pg))) (equal ticks "") (not (daemon-cmdline-p pg)))
+       (progn (print-err "[FAIL] _daemon must be started by `mt-swarm.aln start` (own session, mt-swarm daemon leader)") 1))
+      ((not (acquire-lock root pg ticks 1))
+       (progn (log-line root (cat "[mt-swarm] another live daemon owns " root "/swarm.lock; exiting")) 0))
+      (t
+       (let ((use-scope (scope-available-p)))
+         (log-line root (cat "[mt-swarm] daemon pid=" (str pg) " analyst=" (if analyst "on" "off")
+                     " cap=" (if use-scope "systemd-run scope" "timeout+prlimit")))
+         (daemon-loop root repo interval-sec 1 analyst use-scope pg ticks))))))
+
+;; Poll up to polls x 250 ms until the lock names a verified live daemon; returns its pid or 0.
+(def wait-lock-loop ((root str) (polls i64)) -> i64 (!fs-ro !exec !try)
+  (let ((lk (read-lock root)))
+    (cond
+      ((lock-live-p lk) (get lk "pid"))
+      ((fx<= polls 0) 0)
+      (t (progn (sh/exec-cmd (list "sleep" "0.25") "") (wait-lock-loop root (fx- polls 1)))))))
+
+;; Handle `start`: launch a detached daemon (setsid, argv only) that takes the lock itself; reports the lock owner.
+(def cmd-start ((root str) (repo str) (interval-sec i64) (analyst bool)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (swarm-alive-p root)
+    (let ((lk (read-lock root)))
+      (print (cat "mt-swarm already running: pid=" (str (get lk "pid")) " pgid=" (str (get lk "pgid"))))
+      0)
+    (let* ((alien-run (cat repo "/build/alien-run"))
+           (self-script (cat repo "/tools/scripts/mt-swarm.aln"))
+           (log-file (cat root "/daemon.log"))
+           (dargv (append (list alien-run self-script "_daemon" (str interval-sec)) (if analyst (list "--analyst") nil)))
+           (res (sh/exec-env (list (cons "ALIEN_REPO" repo) (cons "MT_SWARM_STATE" root))
+                             (append (list "sh" "-c" "log=$1; shift; setsid \"$@\" >>\"$log\" 2>&1 </dev/null & echo $!" "_" log-file) dargv)
+                             ""))
+           (pid0 (int (s/trim (at res 1))))
+           (pid (if (numberp pid0) pid0 0)))
+      (if (fx<= pid 0)
+        (progn (print-err (cat "[FAIL] failed to launch daemon: " (at res 2))) 1)
+        (let ((owner (wait-lock-loop root 240)))
+          (cond
+            ((fx= owner 0)
+             (progn (print-err (cat "[FAIL] daemon pid=" (str pid) " did not take the lock; see " log-file)) 1))
+            ((not (fx= owner pid))
+             (progn (print (cat "mt-swarm already running: pid=" (str owner) " (new daemon " (str pid) " exits on its own)")) 0))
+            (t
+             (progn
+               (write-status root "running" repo 0 "pending" "pending" (if analyst "started (analyst on)" "started (analyst off)"))
+               (print (cat "mt-swarm started: pid=" (str pid) " pgid=" (str pid) " analyst=" (if analyst "on" "off") " state=" root))
+               0))))))))
+
+;; True iff any process is still in process group pgid (`kill -0 -- -pgid`).
+(def group-exists-p ((pgid i64)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "kill" "-0" "--" (cat "-" (str pgid))) "") 0) 0))
+
+;; Wait up to polls x 250 ms for process group pgid to disappear.
+(def wait-group-gone ((pgid i64) (polls i64)) -> bool !exec
+  (cond
+    ((not (group-exists-p pgid)) t)
+    ((fx<= polls 0) nil)
+    (t (progn (sh/exec-cmd (list "sleep" "0.25") "") (wait-group-gone pgid (fx- polls 1))))))
+
+;; Kill the fallback-mode job group from job.pid only if it is still a `timeout` group leader (pgrp == pid).
+(def kill-job-group ((root str)) -> bool (!fs-ro !exec !try)
+  (let* ((raw (s/trim (sh/read-file-or (cat root "/job.pid") "")))
+         (pid0 (int raw))
+         (pid (if (numberp pid0) pid0 0))
+         (f (if (fx> pid 1) (proc-stat-fields (str pid)) nil))
+         (cmd (if (fx> pid 1) (sh/read-file-or (cat "/proc/" (str pid) "/cmdline") "") "")))
+    (if (and (not (null f)) (equal (nth 2 f) (str pid)) (s/contains cmd "timeout"))
+      (progn
+        (sh/exec-cmd (list "kill" "-TERM" "--" (cat "-" (str pid))) "")
+        (if (wait-group-gone pid 20) nil (sh/exec-cmd (list "kill" "-KILL" "--" (cat "-" (str pid))) ""))
+        t)
+      nil)))
+
+;; Handle `stop`: signal the daemon group only after re-verifying the lock (boot id, pgid == pid, start ticks,
+;; cmdline); TERM, then KILL after 5 s; the lock is removed only once the group is gone.
+(def cmd-stop ((root str) (repo str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((lk (read-lock root)))
+    (if (not (lock-live-p lk))
+      (progn
+        (if (null lk) nil (print (cat "mt-swarm: removing stale lock (it does not name a live mt-swarm daemon): " (sj/encode lk))))
+        (sh/rm-rf (cat root "/swarm.lock"))
+        (write-status root "stopped" repo 0 "stopped" "stopped" "not running")
+        (print "mt-swarm is already stopped.")
+        0)
+      (let ((pgid (get lk "pid")))
+        (sh/exec-cmd (list "kill" "-TERM" "--" (cat "-" (str pgid))) "")
+        (if (wait-group-gone pgid 20)
+          nil
+          (progn
+            (sh/exec-cmd (list "kill" "-KILL" "--" (cat "-" (str pgid))) "")
+            (wait-group-gone pgid 8)))
+        (kill-job-group root)
+        (if (group-exists-p pgid)
+          (progn
+            (print-err (cat "[FAIL] mt-swarm process group " (str pgid) " survived SIGKILL; lock kept"))
+            1)
+          (progn
+            (sh/rm-rf (cat root "/swarm.lock"))
+            (write-status root "stopped" repo 0 "stopped" "stopped" (cat "stopped pid=" (str pgid)))
+            (print (cat "mt-swarm stopped: pid=" (str pgid) " pgid=" (str pgid)))
+            0))))))
+
+;; Handle `status`: display verified lock liveness and status.json.
+(def cmd-status ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((lk (read-lock root))
+         (st (sh/read-file-or (cat root "/status.json") "{}")))
+    (if (lock-live-p lk)
+      (print (cat "STATE: RUNNING pid=" (str (get lk "pid")) " pgid=" (str (get lk "pgid")) " ticks=" (get lk "start_ticks")))
+      (print "STATE: STOPPED"))
+    (print (cat "STATUS_JSON: " (s/trim st)))
+    0))
+
+;; Handle `report`: summarize perf_history.jsonl, repro count, and analyst reports.
+(def cmd-report ((root str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((hist (sh/read-file-or (cat root "/perf_history.jsonl") ""))
+         (hlines (if (equal (s/trim hist) "") nil (s/split-lines (s/trim hist)))))
+    (print "=== mt-swarm Report ===")
+    (print (cat "  State root    : " root))
+    (print (cat "  Alive         : " (if (swarm-alive-p root) "yes" "no")))
+    (print (cat "  Perf runs     : " (str (length hlines))))
+    (print (cat "  Repro bundles : " (str (length (list-newest (cat root "/repros") "seed_"))) " / " (str (repro-ring-max))))
+    (print (cat "  Perf findings : " (str (length (list-newest (cat root "/perf_findings") "")))))
+    (print (cat "  Debug reports : " (str (length (list-newest (cat root "/debug_reports") "")))))
+    (if (pairp hlines)
+      (print (cat "  Latest perf   : " (nth (fx- (length hlines) 1) hlines)))
+      nil)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; selftest: regression checks for the R3 review findings (run in a private temp root, leaves nothing running).
+;; ---------------------------------------------------------------------------
+
+;; Print one [PASS]/[FAIL] line and return 1 on failure, 0 on pass.
+(def st-check ((name str) (ok bool)) -> i64 !io
+  (print (cat (if ok "  [PASS] " "  [FAIL] ") name))
+  (if ok 0 1))
+
+;; Build a fake perf history record whose ffi 0arg metric is v.
+(def st-rec ((v i64)) -> any
+  (map-from-pairs (list (cons "ffi_ns_per_call" (map-from-pairs (list (cons "0arg" v)))))))
+
+;; Count processes whose full command line matches the extended regex pat.
+(def st-count-procs ((pat str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list "pgrep" "-c" "-f" "--" pat) ""))
+         (v (int (s/trim (at r 1)))))
+    (if (numberp v) v 0)))
+
+;; Poll up to polls x 250 ms until exactly want processes match pat; returns the last count.
+(def st-wait-count ((pat str) (want i64) (polls i64)) -> i64 !exec
+  (let ((n (st-count-procs pat)))
+    (if (or (fx= n want) (fx<= polls 0))
+      n
+      (progn (sh/exec-cmd (list "sleep" "0.25") "") (st-wait-count pat want (fx- polls 1))))))
+
+;; Start a detached `setsid sleep <secs>` victim and return its pid (0 on failure).
+(def st-spawn-victim ((secs str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list "sh" "-c" "setsid sleep \"$1\" </dev/null >/dev/null 2>&1 & echo $!" "_" secs) ""))
+         (v (int (s/trim (at r 1)))))
+    (if (numberp v) v 0)))
+
+;; Pure checks: cmdline matcher, stable signatures with median and noise floor, cooldown expiry and cap.
+(def st-pure () -> i64 !io
+  (let* ((base (list (st-rec 60) (st-rec 64) (st-rec 70) (st-rec 66) (st-rec 62) (st-rec 65) (st-rec 63) (st-rec 67) (st-rec 61) (st-rec 68)))
+         (ms (list (list "ffi_0arg_ns" "ffi_ns_per_call" "0arg" 20)))
+         (spike (check-metrics ms (list (st-rec 60) (st-rec 400) (st-rec 66)) base))
+         (small (check-metrics ms (list (st-rec 80) (st-rec 80) (st-rec 80)) base))
+         (real (check-metrics ms (list (st-rec 100) (st-rec 101) (st-rec 99)) base))
+         (now 1800000000)
+         (cd0 (map-from-pairs (list (cons "sig:old" (fx- now 90000)) (cons "sig:new" (fx- now 10)) (cons "lane:perf" (fx- now 100)))))
+         (cd1 (prune-cooldown cd0 now)))
+    (+ (st-check "cmdline matcher accepts `<path>/mt-swarm.aln _daemon N`"
+                   (script-then-daemon-p (list "/x/alien-run" "/r/tools/scripts/mt-swarm.aln" "_daemon" "3")))
+         (st-check "cmdline matcher rejects unrelated processes and `mt-swarm.aln stop`"
+                   (and (not (script-then-daemon-p (list "sleep" "1001")))
+                        (not (script-then-daemon-p (list "alien-run" "/r/mt-swarm.aln" "stop" "_daemon")))))
+         (st-check "single-sample spike (median of last 3) does not alert" (equal (car spike) ""))
+         (st-check "23% but under the 20 ns noise floor does not alert" (equal (car small) ""))
+         (st-check "sustained 54% regression alerts with a stable number-free signature" (equal (car real) "perf:ffi_0arg_ns"))
+         (st-check "cooldown expires signatures older than 24 h and keeps recent ones"
+                   (and (not (has cd1 "sig:old")) (has cd1 "sig:new") (has cd1 "lane:perf"))))))
+
+;; Root and lock checks: symlinked root refused; forged lock naming an unrelated live process is not signalled.
+(def st-lock ((tmp str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((victim-dir (cat tmp "/victimdir"))
+         (link (cat tmp "/link-root"))
+         (_m (sh/mkdir-p victim-dir))
+         (_l (sh/exec-cmd (list "ln" "-s" "--" victim-dir link) ""))
+         (f1 (st-check "symlinked state root is refused" (not (ensure-private-root link uid))))
+         (root (cat tmp "/root-forged"))
+         (_r (ensure-state-dirs root uid))
+         (v (st-spawn-victim "3147"))
+         (_s (sh/exec-cmd (list "sleep" "0.3") ""))
+         (vt (proc-start-ticks v))
+         (_w (sh/write-atomic (cat root "/swarm.lock")
+               (cat (sj/encode (map-from-pairs (list (cons "pid" v) (cons "pgid" v) (cons "start_ticks" vt) (cons "boot_id" (boot-id))))) "\n")
+               384))
+         (_st (cmd-stop root "/nonexistent"))
+         (alive (fx= (at (sh/exec-cmd (list "kill" "-0" (str v)) "") 0) 0))
+         (_k (sh/exec-cmd (list "kill" "-KILL" (str v)) ""))
+         (f2 (st-check "stop does not signal an unrelated process group named by a forged lock" (and (fx> v 0) alive)))
+         (f3 (st-check "the forged lock is discarded as stale" (not (sh/exists-p (cat root "/swarm.lock")))))
+         (bad (cat tmp "/root-badboot"))
+         (_r2 (ensure-state-dirs bad uid))
+         (f4 (st-check "a lock from another boot never counts as live"
+                       (not (lock-live-p (map-from-pairs (list (cons "pid" 1) (cons "pgid" 1) (cons "start_ticks" "1") (cons "boot_id" "x"))))))))
+    (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+
+;; Job cap checks: a job whose grandchildren hang is killed as a whole group at the deadline, in both cap modes.
+(def st-caps ((tmp str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((root (cat tmp "/root-caps"))
+         (_r (ensure-state-dirs root uid))
+         (argv (list "sh" "-c" "sleep 3148 & sleep 3149 & wait"))
+         (r1 (sh/exec-cmd (append (cap-prefix root nil 2) argv) ""))
+         (_s1 (sh/exec-cmd (list "sleep" "0.5") ""))
+         (f1 (st-check (cat "timeout fallback kills hung grandchildren (rc=" (str (at r1 0)) ")")
+                       (and (not (fx= (at r1 0) 0)) (fx= (st-count-procs "^sleep 314[89]$") 0))))
+         (scope (scope-available-p))
+         (f2 (if scope
+               (let* ((r2 (sh/exec-cmd (append (cap-prefix root t 2) argv) ""))
+                      (_s2 (sh/exec-cmd (list "sleep" "0.5") "")))
+                 (st-check (cat "systemd-run scope kills hung grandchildren (rc=" (str (at r2 0)) ")")
+                           (and (not (fx= (at r2 0) 0)) (fx= (st-count-procs "^sleep 314[89]$") 0))))
+               (progn (print "  [SKIP] systemd-run scope cap: systemd-run --user --scope unavailable") 0))))
+    (sh/exec-cmd (list "pkill" "-f" "^sleep 314[89]$") "")
+    (fx+ f1 f2)))
+
+;; Race check: two concurrent starts leave exactly one daemon, and stop leaves no member of its group behind.
+(def st-race ((tmp str) (uid str) (repo str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((fake (cat tmp "/fake repo"))
+         (root (cat tmp "/root race"))
+         (_d (progn
+               (sh/mkdir-p (cat fake "/build"))
+               (sh/mkdir-p (cat fake "/tools/scripts"))
+               (sh/mkdir-p (cat fake "/tests/multi_target"))
+               (sh/exec-cmd (list "ln" "-s" "--" (cat repo "/build/alien-run") (cat fake "/build/alien-run")) "")
+               (sh/exec-cmd (list "ln" "-s" "--" (cat repo "/tools/scripts/mt-swarm.aln") (cat fake "/tools/scripts/mt-swarm.aln")) "")
+               (write-file (cat fake "/tests/multi_target/mt_perf_bench.aln")
+                 (cat "(import sh :as sh)\n;; Hung job for the mt-swarm selftest.\n"
+                      "(def xa-cli-main () -> i64 (!io !exec) (sh/exec-cmd (list \"sleep\" \"3146\") \"\") 0)\n"))
+               (sh/cp-file (cat fake "/tests/multi_target/mt_perf_bench.aln") (cat fake "/tests/multi_target/mt_fuzz_oracle.aln"))))
+         (_r (ensure-state-dirs root uid))
+         (env (list (cons "MT_SWARM_STATE" root) (cons "ALIEN_REPO" fake) (cons "PATH" (cat repo "/build:/usr/local/bin:/usr/bin:/bin"))))
+         (st-argv (list (cat fake "/build/alien-run") (cat fake "/tools/scripts/mt-swarm.aln") "start" "--interval" "3600"))
+         (_go (sh/exec-env env (append (list "sh" "-c" "\"$@\" >/dev/null 2>&1 & \"$@\" >/dev/null 2>&1 & wait" "_") st-argv) ""))
+         (_s (sh/exec-cmd (list "sleep" "3") ""))
+         (pat (cat "mt-swarm\\.aln _daemon 3600"))
+         (n-d (st-wait-count pat 1 80))
+         (lk (read-lock root))
+         (f1 (st-check (cat "two concurrent starts leave exactly one daemon (found " (str n-d) ")")
+                       (and (fx= n-d 1) (lock-live-p lk))))
+         (pg (if (mapp lk) (get-or lk "pid" 0) 0))
+         (stop-rc (sh/exec-env env (list (cat fake "/build/alien-run") (cat fake "/tools/scripts/mt-swarm.aln") "stop") ""))
+         (_s2 (sh/exec-cmd (list "sleep" "0.5") ""))
+         (f2 (st-check (cat "stop removes the whole group incl. hung jobs (rc=" (str (at stop-rc 0)) ")")
+                       (and (fx= (at stop-rc 0) 0) (fx> pg 1) (not (group-exists-p pg))
+                            (fx= (st-count-procs pat) 0) (fx= (st-count-procs "^sleep 3146$") 0)
+                            (not (sh/exists-p (cat root "/swarm.lock")))))))
+    (fx+ f1 f2)))
+
+;; Handle `selftest`: run all regression checks in a private temp dir and return non-zero on any failure.
+(def cmd-selftest ((repo str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir (cat "alien-mt-swarm-selftest-" uid))))
+    (if (null tmp)
+      (progn (print-err "[FAIL] selftest: cannot create temp dir") 1)
+      (let* ((_h (print "=== mt-swarm selftest ==="))
+             (f (fx+ (st-pure) (fx+ (st-lock tmp uid) (fx+ (st-caps tmp uid) (st-race tmp uid repo))))))
+        (sh/rm-rf tmp)
+        (print (cat "=== mt-swarm selftest: " (if (fx= f 0) "PASS" (cat "FAIL (" (str f) ")")) " ==="))
+        (if (fx= f 0) 0 1)))))
+
+;; Parse --interval <sec> from CLI arguments.
+(def parse-interval ((args (list str)) (def-val i64)) -> i64
+  (cond
+    ((null args) def-val)
+    ((and (equal (car args) "--interval") (pairp (cdr args)))
+     (let ((v (int (car (cdr args)))))
+       (if (and (numberp v) (fx> v 0)) v def-val)))
+    (t (parse-interval (cdr args) def-val))))
+
+;; True iff flag appears in args.
+(def has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Main CLI entrypoint for tools/scripts/mt-swarm.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (cmd (if (pairp args) (car args) "status"))
+         (rest (if (pairp args) (cdr args) nil))
+         (uid (current-uid))
+         (root (swarm-state-root uid))
+         (repo (resolve-repo-dir))
+         (analyst (has-flag-p rest "--analyst")))
+    (cond
+      ((not (or (equal cmd "start") (equal cmd "stop") (equal cmd "status") (equal cmd "report")
+                (equal cmd "run-once") (equal cmd "_daemon") (equal cmd "selftest")))
+       (progn
+         (print "Usage: mt-swarm.aln start [--interval <sec>] [--analyst] | status | report | stop | run-once [--analyst] | selftest")
+         1))
+      ((equal uid "") (progn (print-err "[FAIL] cannot determine uid") 1))
+      ((equal cmd "selftest") (cmd-selftest repo uid))
+      ((not (ensure-state-dirs root uid)) 1)
+      ((equal cmd "start")
+       (cmd-start root repo (parse-interval rest 60) analyst))
+      ((equal cmd "stop")
+       (cmd-stop root repo))
+      ((equal cmd "status")
+       (cmd-status root))
+      ((equal cmd "report")
+       (cmd-report root))
+      ((equal cmd "run-once")
+       (let ((res (run-one-cycle root repo 1 analyst (scope-available-p))))
+         (write-status root "stopped" repo 1 (car res) (cdr res) "run-once complete")
+         (print (cat "run-once complete: perf=" (car res) " debug=" (cdr res)))
+         (if (and (not (s/starts-with (car res) "error")) (equal (cdr res) "ok")) 0 1)))
+      (t
+       (let* ((iv0 (if (pairp rest) (int (car rest)) 60))
+              (iv (if (and (numberp iv0) (fx> iv0 0)) iv0 60)))
+         (daemon-main root repo iv analyst))))))

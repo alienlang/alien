@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; R16: a `!T` call result bound to a unique name cannot also flow into a second name.
+(def- f ((m !strbuf) (b i64)) -> !strbuf (strbuf-push-byte! m b))
+(def main ()
+  (let* (((a !strbuf) (f (strbuf-new 4) 65))
+         (b a))
+    (list (strbuf-to-str (strbuf-push-byte! a 66)) (strbuf-to-str b))))

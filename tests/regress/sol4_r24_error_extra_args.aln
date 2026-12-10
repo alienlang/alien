@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; (error ...) carries every argument into a caught message, as the uncaught diagnostic always printed them: xa-try
+;; returns "bad 2" on every backend (native code kept only "bad"), first-class error / apply / funcall join the same
+;; way, and an argument-free (error) or (apply error nil) traps "error" (alien-eval said "", native "Sandbox runtime error").
+(def- boom ((x i64)) -> i64 (if (> x 0) (error "bad" x 'y) x))
+(def main () (!try)
+  (list (xa-try (lambda () (error "bad" 2)))
+        (xa-try (lambda () (boom 3)))
+        (xa-try (lambda () (error 'sym 1.5 "s" '(1 "q"))))
+        (xa-try (lambda () (error 42)))
+        (xa-try (lambda () (error)))
+        (xa-try (lambda () (apply error nil)))
+        (xa-try (lambda () (apply error (list "ap" 1 2))))
+        (xa-try (lambda () (funcall error "fc" 3)))))

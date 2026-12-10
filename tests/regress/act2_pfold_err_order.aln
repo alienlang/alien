@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; pfold error order is the sequential order of the documented tree (fold chunk 0, fold chunk 1, combine, fold chunk 2, combine, ...) in every mode and core count:
+;; the combiner fails at chunk 3 (total > 100000) long before the last chunks are folded, so the error text is cmb100128, not cmb100657.
+(def mk ((i i64) (n i64) (acc list)) (if (>= i n) (apply vec (reverse acc)) (mk (+ i 1) n (cons i acc))))
+(def main () (pfold (lambda (x) x) (lambda (a b) (if (> a 100000) (error (cat "cmb" (str a))) (+ a b))) 0 (mk 0 4000 nil)))

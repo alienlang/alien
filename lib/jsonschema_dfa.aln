@@ -1,0 +1,428 @@
+;;; lib/jsonschema_dfa.aln -- Byte-level DFA for simple ECMA-262 patterns in jsonschema
+;;;
+;;; 100% pure (`--caps none --strict-types`). Most schema patterns are sequences of ASCII literals and ASCII classes
+;;; with quantifiers (identifiers, codes, dates, e-mail shapes), optionally anchored with ^ and $. pattern-compile
+;;; validates every pattern through the ECMA-262 translation of jsonschema_format; when the pattern is such a
+;;; sequence of at most 56 automaton positions it also builds a DFA by subset construction over the position automaton
+;;; (at most 254 states within the caller's budget of table bytes, 256 per state; bytes of equal class membership share
+;;; columns during construction, so the work stays proportional to the table built), and pat-search then costs one
+;;; table lookup per input byte. Bytes of non-ASCII code points never match an ASCII position, so the byte automaton
+;;; agrees with code-point matching. Every other pattern keeps the linear-time regex program.
+
+(module jsonschema_dfa
+  (export Pat PRe PDfa pattern-compile pat-search pat-dfa?)
+  (import result :as res)
+  (import regex :as rx)
+  (import jsonschema_format :as fmt)
+
+  ;; A compiled byte DFA: start state, whether `$` anchors the end, the row-major transition table with 256 entries
+  ;; per state (one byte each, 255 is the dead state) and one accept flag byte per state.
+  (struct Dfa (start i64) (anch-end bool) (trans str) (acc str))
+
+  ;; A compiled pattern: the regex program, or the DFA when the pattern is a simple sequence.
+  (data Pat
+    (PRe (re rx/Regex))
+    (PDfa (d Dfa)))
+
+  ;; One parsed item: a 128-byte membership string (byte 1 = member), and its repetition bounds (max -1 = unbounded).
+  (struct Item (cls str) (lo i64) (hi i64))
+
+  ;; Most automaton positions (bit 0 is the start; fixnums hold 61 bits).
+  (def- max-pos () -> i64 56)
+
+  ;; Most DFA states (byte 255 is reserved for the dead state).
+  (def- max-states () -> i64 254)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Entry points
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles an ECMA-262 pattern, preferring a DFA of at most budget table bytes: (pattern . bytes used). Err only for
+  ;; patterns the ECMA translation rejects.
+  (def pattern-compile ((src str) (budget i64)) -> (res/Result (pair Pat i64) str)
+    (match (fmt/ecma-to-regex src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok re)
+       (let ((d (if (fx> budget 0) (build src budget) nil)))
+         (if (null d) (res/Ok (cons (PRe re) 0)) (res/Ok (cons (PDfa d) (len (dfa-trans d)))))))))
+
+  ;; True when the pattern matches somewhere in s (ECMA-262 search semantics).
+  (def pat-search ((p Pat) (s str)) -> bool
+    (match p
+      ((PRe re) (rx/regex-match-p re s))
+      ((PDfa d) (if (dfa-anch-end d)
+                  (run-end (dfa-trans d) (dfa-acc d) s 0 (len s) (dfa-start d))
+                  (run-any (dfa-trans d) (dfa-acc d) s 0 (len s) (dfa-start d))))))
+
+  ;; True when the pattern compiled to a DFA (exposed for tests).
+  (def pat-dfa? ((p Pat)) -> bool
+    (match p
+      ((PDfa _) t)
+      (_ nil)))
+
+  ;; Runs a `$`-anchored DFA over s[i, n) from state st: accepts when the state at the end accepts.
+  (def- run-end ((trans str) (acc str) (s str) (i i64) (n i64) (st i64)) -> bool
+    (cond
+      ((fx= st 255) nil)
+      ((fx>= i n) (fx= (byte acc st) 1))
+      (t (run-end trans acc s (fx+ i 1) n (byte trans (fxor (fxshl st 8) (byte s i)))))))
+
+  ;; Runs an unanchored-end DFA over s[i, n): accepts at the first accepting state.
+  (def- run-any ((trans str) (acc str) (s str) (i i64) (n i64) (st i64)) -> bool
+    (cond
+      ((fx= st 255) nil)
+      ((fx= (byte acc st) 1) t)
+      ((fx>= i n) nil)
+      (t (run-any trans acc s (fx+ i 1) n (byte trans (fxor (fxshl st 8) (byte s i)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parsing the simple subset
+  ;; ---------------------------------------------------------------------------
+
+  ;; The DFA for src within budget table bytes, or nil when src is outside the simple subset or too large.
+  (def- build ((src str) (budget i64)) -> (? Dfa)
+    (let* ((n (len src))
+           (a0 (and (fx> n 0) (fx= (byte src 0) 94)))
+           (a1 (and (fx> n (if a0 1 0)) (fx= (byte src (fx- n 1)) 36) (not (escaped-at? src (fx- n 1)))))
+           (items (parse-items src (if a0 1 0) (if a1 (fx- n 1) n) nil)))
+      (if (null items)
+        nil
+        (let ((ps (expand (car items) nil 0)))
+          (if (null ps) nil (subset ps (not a0) a1 budget))))))
+
+  ;; True when the byte at j is preceded by an odd number of backslashes.
+  (def- escaped-at? ((s str) (j i64)) -> bool
+    (fx= (fxand (backslashes s (fx- j 1) 0) 1) 1))
+
+  ;; Backslashes ending at j.
+  (def- backslashes ((s str) (j i64) (k i64)) -> i64
+    (if (and (fx>= j 0) (fx= (byte s j) 92)) (backslashes s (fx- j 1) (fx+ k 1)) k))
+
+  ;; Items of s[i, n) wrapped in a one-element list, or nil when unsupported.
+  (def- parse-items ((s str) (i i64) (n i64) (acc (list Item))) -> (? (list (list Item)))
+    (if (fx>= i n)
+      (list (reverse acc))
+      (let ((a (atom s i n)))
+        (if (null a)
+          nil
+          (let ((q (quant s (cdr a) n)))
+            (if (null q)
+              nil
+              (parse-items s (at q 2) n (cons (make-item (car a) (at q 0) (at q 1)) acc))))))))
+
+  ;; The atom at i: (membership . next index), or nil.
+  (def- atom ((s str) (i i64) (n i64)) -> (? (pair str i64))
+    (let ((b (byte s i)))
+      (cond
+        ((fx>= b 128) nil)
+        ((fx= b 92) (escape s (fx+ i 1) n nil))
+        ((fx= b 91) (klass s (fx+ i 1) n))
+        ((special? b) nil)
+        (t (cons (one b) (fx+ i 1))))))
+
+  ;; Metacharacters that cannot start a simple atom.
+  (def- special? ((b i64)) -> bool
+    (case b
+      ((36 40 41 42 43 46 63 93 94 123 124 125) t)
+      (else nil)))
+
+  ;; ECMA-262 syntax characters (plus /) that may be escaped as literals.
+  (def- syntax-char? ((b i64)) -> bool
+    (case b
+      ((36 40 41 42 43 46 47 63 91 92 93 94 123 124 125) t)
+      (else nil)))
+
+  ;; The escape after a backslash at i: (membership . next index), or nil (in-class rules when in-class).
+  (def- escape ((s str) (i i64) (n i64) (in-class bool)) -> (? (pair str i64))
+    (if (fx>= i n)
+      nil
+      (let ((e (byte s i)))
+        (cond
+          ((fx= e 100) (cons (span 48 57 (blank)) (fx+ i 1)))
+          ((fx= e 119) (cons (word) (fx+ i 1)))
+          ((fx= e 116) (cons (one 9) (fx+ i 1)))
+          ((fx= e 110) (cons (one 10) (fx+ i 1)))
+          ((fx= e 118) (cons (one 11) (fx+ i 1)))
+          ((fx= e 102) (cons (one 12) (fx+ i 1)))
+          ((fx= e 114) (cons (one 13) (fx+ i 1)))
+          ((and in-class (fx= e 98)) (cons (one 8) (fx+ i 1)))
+          ((and in-class (fx= e 45)) (cons (one 45) (fx+ i 1)))
+          ((fx= e 120) (hex-escape s (fx+ i 1) n 2))
+          ((fx= e 117) (hex-escape s (fx+ i 1) n 4))
+          ((syntax-char? e) (cons (one e) (fx+ i 1)))
+          (t nil)))))
+
+  ;; \xHH or \uHHHH with an ASCII value.
+  (def- hex-escape ((s str) (i i64) (n i64) (k i64)) -> (? (pair str i64))
+    (if (fx> (fx+ i k) n)
+      nil
+      (let ((v (hex-val s i (fx+ i k) 0)))
+        (if (or (fx< v 0) (fx>= v 128)) nil (cons (one v) (fx+ i k))))))
+
+  ;; Hex value of s[i, j), or -1.
+  (def- hex-val ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j)
+      acc
+      (let* ((b (byte s i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1))))
+        (if (fx< d 0) -1 (hex-val s (fx+ i 1) j (fx+ (fx* acc 16) d))))))
+
+  ;; A positive ASCII class body from i (after the bracket): (membership . next index), or nil.
+  (def- klass ((s str) (i i64) (n i64)) -> (? (pair str i64))
+    (if (or (fx>= i n) (fx= (byte s i) 94) (fx= (byte s i) 93))
+      nil
+      (klass-loop s i n (blank))))
+
+  ;; Accumulates class members until the closing bracket.
+  (def- klass-loop ((s str) (i i64) (n i64) (acc str)) -> (? (pair str i64))
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 93) (cons acc (fx+ i 1)))
+      (t
+       (let ((m (class-atom s i n)))
+         (cond
+           ((null m) nil)
+           ((and (fx< (fx+ (cdr m) 1) n) (fx= (byte s (cdr m)) 45) (not (fx= (byte s (fx+ (cdr m) 1)) 93)))
+            (let ((hi (class-atom s (fx+ (cdr m) 1) n))
+                  (lo-b (single (car m))))
+              (if (or (null hi) (fx< lo-b 0) (fx< (single (car hi)) lo-b))
+                nil
+                (klass-loop s (cdr hi) n (span lo-b (single (car hi)) acc)))))
+           (t (klass-loop s (cdr m) n (union acc (car m)))))))))
+
+  ;; One class member: a literal byte or an escape.
+  (def- class-atom ((s str) (i i64) (n i64)) -> (? (pair str i64))
+    (let ((b (byte s i)))
+      (cond
+        ((fx>= b 128) nil)
+        ((fx= b 92) (escape s (fx+ i 1) n t))
+        ((fx= b 91) nil)
+        (t (cons (one b) (fx+ i 1))))))
+
+  ;; The quantifier at i: (vec lo hi next), or nil for a malformed brace quantifier.
+  (def- quant ((s str) (i i64) (n i64)) -> (? (vec i64))
+    (if (fx>= i n)
+      (vec 1 1 i)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 63) (vec 0 1 (lazy s (fx+ i 1) n)))
+          ((fx= b 42) (vec 0 -1 (lazy s (fx+ i 1) n)))
+          ((fx= b 43) (vec 1 -1 (lazy s (fx+ i 1) n)))
+          ((fx= b 123) (brace s (fx+ i 1) n))
+          (t (vec 1 1 i))))))
+
+  ;; Skips a lazy marker (search semantics ignore laziness).
+  (def- lazy ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 63)) (fx+ i 1) i))
+
+  ;; {n}, {n,} or {n,m} after the brace at i-1.
+  (def- brace ((s str) (i i64) (n i64)) -> (? (vec i64))
+    (let ((a (digits s i n 0 0)))
+      (cond
+        ((or (null a) (fx>= (cdr a) n)) nil)
+        ((fx= (byte s (cdr a)) 125) (vec (car a) (car a) (lazy s (fx+ (cdr a) 1) n)))
+        ((not (fx= (byte s (cdr a)) 44)) nil)
+        ((and (fx< (fx+ (cdr a) 1) n) (fx= (byte s (fx+ (cdr a) 1)) 125)) (vec (car a) -1 (lazy s (fx+ (cdr a) 2) n)))
+        (t
+         (let ((b (digits s (fx+ (cdr a) 1) n 0 0)))
+           (if (or (null b) (fx>= (cdr b) n) (not (fx= (byte s (cdr b)) 125)) (fx< (car b) (car a)))
+             nil
+             (vec (car a) (car b) (lazy s (fx+ (cdr b) 1) n))))))))
+
+  ;; Decimal digits at i (at most 4): (value . next index), or nil when there are none.
+  (def- digits ((s str) (i i64) (n i64) (acc i64) (k i64)) -> (? (pair i64 i64))
+    (cond
+      ((and (fx< i n) (fx< k 4) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) (fx+ k 1)))
+      ((or (fx= k 0) (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))) nil)
+      (t (cons acc i))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Membership strings
+  ;; ---------------------------------------------------------------------------
+
+  ;; The empty 128-byte membership.
+  (def- blank () -> str
+    (strbuf-to-str (fill (strbuf-new 128) 128 0)))
+
+  ;; Pushes k copies of byte b.
+  (def- fill ((out !strbuf) (k i64) (b i64)) -> !strbuf
+    (if (fx<= k 0) out (fill (strbuf-push-byte! out b) (fx- k 1) b)))
+
+  ;; Membership of the single byte b.
+  (def- one ((b i64)) -> str
+    (span b b (blank)))
+
+  ;; acc plus bytes lo..hi.
+  (def- span ((lo i64) (hi i64) (acc str)) -> str
+    (strbuf-to-str (span-loop acc 0 lo hi (strbuf-new 128))))
+
+  ;; Copies acc, setting lo..hi.
+  (def- span-loop ((acc str) (i i64) (lo i64) (hi i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i 128)
+      out
+      (span-loop acc (fx+ i 1) lo hi (strbuf-push-byte! out (if (and (fx>= i lo) (fx<= i hi)) 1 (byte acc i))))))
+
+  ;; Union of two memberships.
+  (def- union ((a str) (b str)) -> str
+    (strbuf-to-str (union-loop a b 0 (strbuf-new 128))))
+
+  ;; Copies a OR b.
+  (def- union-loop ((a str) (b str) (i i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i 128) out (union-loop a b (fx+ i 1) (strbuf-push-byte! out (fxor (byte a i) (byte b i))))))
+
+  ;; \w: ASCII letters, digits and underscore.
+  (def- word () -> str
+    (span 95 95 (span 48 57 (span 97 122 (span 65 90 (blank))))))
+
+  ;; The only member of a single-byte membership, or -1.
+  (def- single ((m str)) -> i64
+    (single-loop m 0 -1))
+
+  ;; Scans for exactly one member.
+  (def- single-loop ((m str) (i i64) (found i64)) -> i64
+    (cond
+      ((fx>= i 128) found)
+      ((fx= (byte m i) 0) (single-loop m (fx+ i 1) found))
+      ((fx>= found 0) -1)
+      (t (single-loop m (fx+ i 1) i))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Position automaton and subset construction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Positions (cls, optional, loops) from items, positions 1..k in order; nil when over max-pos.
+  (def- expand ((items (list Item)) (acc (list (vec str))) (k i64)) -> (? (vec (vec str)))
+    (if (null items)
+      (apply vec (reverse acc))
+      (let* ((it (car items))
+             (lo (item-lo it))
+             (hi (item-hi it))
+             (copies (if (fx< hi 0) (if (fx= lo 0) 1 lo) hi)))
+        (if (fx> (fx+ k copies) (max-pos))
+          nil
+          (expand (cdr items) (copies-of (item-cls it) lo hi 0 copies acc) (fx+ k copies))))))
+
+  ;; Copies j..copies-1 of one item: (vec cls flags) with flags "o" optional and/or "l" looping.
+  (def- copies-of ((cls str) (lo i64) (hi i64) (j i64) (copies i64) (acc (list (vec str)))) -> (list (vec str))
+    (if (fx>= j copies)
+      acc
+      (let* ((opt (fx>= j lo))
+             (loop (and (fx< hi 0) (fx= j (fx- copies 1)))))
+        (copies-of cls lo hi (fx+ j 1) copies (cons (vec cls (cat (if opt "o" "") (if loop "l" ""))) acc)))))
+
+  ;; True when position p (1-based) is optional.
+  (def- opt? ((ps (vec (vec str))) (p i64)) -> bool
+    (fx>= (string-find (at (at ps (fx- p 1)) 1) "o" 0) 0))
+
+  ;; True when position p loops on itself.
+  (def- loop? ((ps (vec (vec str))) (p i64)) -> bool
+    (fx>= (string-find (at (at ps (fx- p 1)) 1) "l" 0) 0))
+
+  ;; Positions reachable from q onward by skipping optional positions.
+  (def- chain ((ps (vec (vec str))) (q i64) (k i64)) -> i64
+    (cond
+      ((fx> q k) 0)
+      ((opt? ps q) (fxor (fxshl 1 q) (chain ps (fx+ q 1) k)))
+      (t (fxshl 1 q))))
+
+  ;; Successor mask of every position 0..k.
+  (def- nexts ((ps (vec (vec str))) (p i64) (k i64) (acc (list i64))) -> (vec i64)
+    (if (fx> p k)
+      (apply vec (reverse acc))
+      (nexts ps (fx+ p 1) k (cons (fxor (if (and (fx> p 0) (loop? ps p)) (fxshl 1 p) 0) (chain ps (fx+ p 1) k)) acc))))
+
+  ;; Mask of final positions: every later position is optional.
+  (def- finals ((ps (vec (vec str))) (p i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx< p 0) acc)
+      ((or (fx= p k) (and (opt? ps (fx+ p 1)) (fx= (fxand acc (fxshl 1 (fx+ p 1))) (fxshl 1 (fx+ p 1)))))
+       (finals ps (fx- p 1) k (fxor acc (fxshl 1 p))))
+      (t (finals ps (fx- p 1) k acc))))
+
+  ;; Signature (mask of positions containing byte b) for every ASCII byte.
+  (def- sigs ((ps (vec (vec str))) (b i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= b 128)
+      (apply vec (reverse acc))
+      (sigs ps (fx+ b 1) (cons (sig-of ps b 1 (len ps) 0) acc))))
+
+  ;; Positions 1..k whose class contains b.
+  (def- sig-of ((ps (vec (vec str))) (b i64) (p i64) (k i64) (acc i64)) -> i64
+    (if (fx> p k)
+      acc
+      (sig-of ps b (fx+ p 1) k (if (fx= (byte (at (at ps (fx- p 1)) 0) b) 1) (fxor acc (fxshl 1 p)) acc))))
+
+  ;; Builds the DFA from positions ps; restart re-enters the start at every byte (no ^), anch-end requires $.
+  (def- subset ((ps (vec (vec str))) (restart bool) (anch-end bool) (budget i64)) -> (? Dfa)
+    (let* ((k (len ps))
+           (nx (nexts ps 0 k nil))
+           (fin (finals ps k k 0))
+           (sg (sigs ps 0 nil))
+           (colmap (columns sg 0 (map) nil))
+           (cols-of (car colmap))
+           (col-sigs (cdr colmap)))
+      (bind ((states (map i64 i64)) (rows (list str)) (ok bool)) (explore nx col-sigs restart (map 0 1) (map 1 0) 0 nil (fxshr budget 8))
+        (if (not ok)
+          nil
+          (make-dfa 0 anch-end (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) (strbuf-new (fx* 256 (length rows))))
+                    (acc-flags states fin 0 (strbuf-new (len states))))))))
+
+  ;; Expands rows of per-column entries to 256 entries per state through the byte-to-column map.
+  (def- widen ((rows (list str)) (cols str) (out !strbuf)) -> str
+    (if (null rows) (strbuf-to-str out) (widen (cdr rows) cols (widen-row (car rows) cols 0 out))))
+
+  ;; Appends one state's 256 entries.
+  (def- widen-row ((row str) (cols str) (b i64) (out !strbuf)) -> !strbuf
+    (if (fx>= b 256) out (widen-row row cols (fx+ b 1) (strbuf-push-byte! out (byte row (byte cols b))))))
+
+  ;; Distinct signatures in first-seen order (signature 0 always present for non-ASCII bytes): (sig->col . sigs).
+  (def- columns ((sg (vec i64)) (b i64) (m (map i64 i64)) (acc (list i64))) -> (pair (map i64 i64) (vec i64))
+    (cond
+      ((fx< b 128)
+       (let ((s (at sg b)))
+         (if (has m s) (columns sg (fx+ b 1) m acc) (columns sg (fx+ b 1) (put m s (length acc)) (cons s acc)))))
+      ((has m 0) (cons m (apply vec (reverse acc))))
+      (t (cons (put m 0 (length acc)) (apply vec (reverse (cons 0 acc)))))))
+
+  ;; The 256-byte byte-to-column map.
+  (def- byte-cols ((sg (vec i64)) (m (map i64 i64)) (b i64) (out !strbuf)) -> str
+    (if (fx>= b 256)
+      (strbuf-to-str out)
+      (byte-cols sg m (fx+ b 1) (strbuf-push-byte! out (get m (if (fx< b 128) (at sg b) 0))))))
+
+  ;; Breadth-first subset construction over states (index to mask) and idx (mask to index): (values states rows ok),
+  ;; a row being one byte per column; ok is nil once there are more than max-states (or cap) states.
+  (def- explore ((nx (vec i64)) (cs (vec i64)) (restart bool) (states (map i64 i64)) (idx (map i64 i64)) (i i64)
+                 (rows (list str)) (cap i64)) -> (values (map i64 i64) (list str) bool)
+    (cond
+      ((or (fx> (len states) (max-states)) (fx> (len states) cap)) (values states rows nil))
+      ((fx>= i (len states)) (values states rows t))
+      (t
+       (bind ((st2 (map i64 i64)) (idx2 (map i64 i64)) (row str))
+             (row-of nx cs restart (succ nx (get states i) 0 0) 0 states idx (strbuf-new (len cs)))
+         (explore nx cs restart st2 idx2 (fx+ i 1) (cons row rows) cap)))))
+
+  ;; Union of the successor masks of every position in s.
+  (def- succ ((nx (vec i64)) (s i64) (p i64) (acc i64)) -> i64
+    (cond
+      ((fx>= p (len nx)) acc)
+      ((fx= (fxand s (fxshl 1 p)) 0) (succ nx s (fx+ p 1) acc))
+      (t (succ nx s (fx+ p 1) (fxor acc (at nx p))))))
+
+  ;; The transitions of one state over every column, adding new states as they appear.
+  (def- row-of ((nx (vec i64)) (cs (vec i64)) (restart bool) (nmask i64) (c i64) (states (map i64 i64)) (idx (map i64 i64))
+                (out !strbuf)) -> (values (map i64 i64) (map i64 i64) str)
+    (if (fx>= c (len cs))
+      (values states idx (strbuf-to-str out))
+      (let ((t2 (fxor (fxand nmask (at cs c)) (if restart 1 0))))
+        (cond
+          ((fx= t2 0) (row-of nx cs restart nmask (fx+ c 1) states idx (strbuf-push-byte! out 255)))
+          ((has idx t2) (row-of nx cs restart nmask (fx+ c 1) states idx (strbuf-push-byte! out (fxand (get idx t2) 255))))
+          (t (row-of nx cs restart nmask (fx+ c 1) (put states (len states) t2) (put idx t2 (len states))
+                     (strbuf-push-byte! out (fxand (len states) 255))))))))
+
+  ;; One accept flag byte per state.
+  (def- acc-flags ((states (map i64 i64)) (fin i64) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len states))
+      (strbuf-to-str out)
+      (acc-flags states fin (fx+ i 1) (strbuf-push-byte! out (if (fx= (fxand (get states i) fin) 0) 0 1))))))

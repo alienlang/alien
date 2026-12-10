@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C3: the escape hatch: a literal checked against a declared closed-union element type keeps every
+;; element's claim, so a pure callback goes in.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+;; A pure increment.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; Calls the function element with a pure callback, adding the integer elements.
+(def- run ((xs (list (or i64 (fn ((fn (i64) i64 !pure)) i64)))) (acc i64)) -> i64
+  (if (null xs) acc (let ((x (car xs))) (run (cdr xs) (if (integerp x) (+ acc x) (+ acc (funcall x inc)))))))
+
+;; Binds the literal at the declared type.
+(def main () -> i64 (let (((xs (list (or i64 (fn ((fn (i64) i64 !pure)) i64)))) (list 1 pure-g))) (run xs 0)))

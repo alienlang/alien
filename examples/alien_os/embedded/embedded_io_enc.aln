@@ -1,0 +1,183 @@
+;;; examples/alien_os/embedded/embedded_io_enc.aln -- T1-Enc (embedded-io-enc) pure --caps none target
+;;;
+;;; Imports strictly within `allowed-t1-enc` and satisfies `required-t1-enc` (`result`, `os_sys`,
+;;; `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`,
+;;; `os_fs_crypto`, `crypto_safe`), with zero `os_access_cert`, `os_fs_query`, `os_fs_sync`,
+;;; `os_fs_service`, `os_fs_compat`, UI, net, or `!actors`.
+;;; Exercises boot policy validation (`os_access_profiles`) and a 128 KiB simulated NOR fixed-ring
+;;; store (4 KiB chunks) through:
+;;;   validate-profile -> crypto-init-store -> crypto-create-space -> crypto-put -> crypto-read ->
+;;;   crypto-compact -> cold crypto-mount -> OsDriver encrypted trap read + revoke + drain.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_access :as acc)
+(import os_access_profiles :as prof)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+(import os_fs_crypto :as fsc)
+(import crypto_safe :as cs)
+
+;; Tail-recursively append `n` deterministic bytes starting from `seed` into `!strbuf`.
+(def- fill-bytes-loop ((b !strbuf) (i i64) (n i64) (seed i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str b)
+    (fill-bytes-loop (strbuf-push-byte! b (fxmod (fx+ seed i) 251)) (fx+ i 1) n seed)))
+
+;; Build a deterministic `n`-byte binary string without external helpers.
+(def- embedded-bytes ((n i64) (seed i64)) -> str
+  (fill-bytes-loop (strbuf-new n) 0 n seed))
+
+;; Validate the canonical T1 AlienPic boot policy and an encrypted SpacePolicy via `os_access_profiles`.
+(def- check-t1-enc-boot-profile () -> i64
+  (let* ((spaces (prof/os-prof-alienpic-spaces-t1))
+         (grants (prof/os-prof-alienpic-grants))
+         (rv (prof/os-prof-validate-profile spaces grants nil))
+         (sp (prof/make-spacepolicy 1 "vault" 3 (acc/CLS-SPACE-PRIVATE) t nil 65536 32768 64 2048))
+         (rs (prof/os-prof-validate-spaces (list sp))))
+    (cond
+      ((not (fx= (prof/OS-BOOT-CHUNK-SIZE-T1) 4096)) 2)
+      ((res/err-p rv) 3)
+      ((res/err-p rs) 4)
+      ((not (prof/spacepolicy-encrypted sp)) 5)
+      (t 0))))
+
+;; Format a 128 KiB T1-Enc NOR store, create an encrypted Space, put+read plaintext, and compact.
+(def- run-enc-create-put-read ((be FsBackend) (kek cs/GcmSiv256Key)) -> (res/Result (vec any) i64)
+  (let ((ri (fsc/os-fs-crypto-init-store be (os-fs-make-sim-media 131072) (FS-TIER-T1)
+                                         (embedded-bytes 16 17) "t1-enc-boot-1" kek)))
+    (if (res/err-p ri)
+      (res/Err 6)
+      (let* ((st0 (os-fs-register-domain (os-fs-register-domain (car (res/ok-val ri)) 1 "kernel" nil)
+                                         3 "sensor" nil))
+             (cc0 (cdr (res/ok-val ri)))
+             (r-sp (fsc/os-fs-crypto-create-space st0 cc0 1 "vault" 3 (acc/CLS-SPACE-PRIVATE)
+                                                  65536 32768 64 4 2048 4096 (embedded-bytes 32 97))))
+        (if (not (os-fs-outcome-ok-p (car r-sp)))
+          (res/Err 7)
+          (let* ((sid (fsoutcome-val (car r-sp)))
+                 (rmc (os-fs-mint-root-cap (fsoutcome-store (car r-sp)) sid)))
+            (if (res/err-p rmc)
+              (res/Err 8)
+              (let* ((st1 (car (res/ok-val rmc)))
+                     (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                     (r-put (fsc/os-fs-crypto-put st1 (cdr r-sp) slot 3 100 sid (acc/TYPE-TEXT)
+                                                  (acc/CLS-SPACE-PRIVATE) (acc/SINK-LOCAL) 0
+                                                  "secret.cfg" (list "cfg") (map) "secret=cal-42;mode=enc")))
+                (if (not (os-fs-outcome-ok-p (car r-put)))
+                  (res/Err 9)
+                  (let* ((oid (fsoutcome-val (car r-put)))
+                         (rr (fsc/os-fs-crypto-read (fsoutcome-store (car r-put)) (cdr r-put)
+                                                    slot 3 110 sid oid)))
+                    (if (or (res/err-p (cdr rr))
+                            (not (equal (res/ok-val (cdr rr)) "secret=cal-42;mode=enc")))
+                      (res/Err 10)
+                      (let ((r-cp (fsc/os-fs-crypto-compact (car rr) (cdr r-put))))
+                        (if (not (os-fs-outcome-ok-p (car r-cp)))
+                          (res/Err 11)
+                          (res/Ok (vec (fsoutcome-store (car r-cp)) (cdr r-cp) sid oid)))))))))))))))
+
+;; Minimal pure T1-Enc OsDriver trap servicing `sys/svc-fs-read` through `os-fs-crypto-read`.
+(def- t1-enc-driver-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (let* ((st (at kst 0))
+         (cc (at kst 1))
+         (c-rem (at kst 2))
+         (sid (at kst 3))
+         (dom (os-fs-get-domain st 3)))
+    (cond
+      ((or (not (fx= (sys/principal-boot-id p) (fsstore-boot-id st)))
+           (not (equal (sys/principal-dom p) "sensor"))
+           (null dom))
+       (sys/os-fail kst "ERR_PRINCIPAL" "principal mismatch"))
+      ((not (fx= (sys/principal-gen p) (acc/domainstate-gen dom)))
+       (sys/os-fail kst "ERR_STALE" "stale principal generation"))
+      ((equal op "fs_read")
+       (if (or (not (fx= (len args) 2)) (not (stringp (at args 0))) (not (stringp (at args 1)))
+               (not (equal (at args 0) "fs:1")))
+         (sys/os-fail kst "ERR_ARG" "fs_read requires slot fs:1 and path")
+         (let* ((lbl (at args 1))
+                (sp (os-fs-get-space st sid)))
+           (if (null sp)
+             (sys/os-fail kst "ERR_RIGHTS" "access denied")
+             (let ((lkey (os-fs-label-key 3 lbl)))
+               (if (not (has (spacestate-labels sp) lkey))
+                 (sys/os-fail kst "ERR_RIGHTS" "access denied")
+                 (let ((rr (fsc/os-fs-crypto-read st cc c-rem 3 220 sid (get (spacestate-labels sp) lkey))))
+                   (if (res/ok-p (cdr rr))
+                     (sys/os-ok (vec (car rr) cc c-rem sid) (res/ok-val (cdr rr)))
+                     (sys/os-fail (vec (car rr) cc c-rem sid) "ERR_RIGHTS" "access denied")))))))))
+      (t (sys/os-fail kst "ERR_NOSYS" op)))))
+
+;; Minimal pure T1-Enc OsDriver effect drain returning an empty effect vector.
+(def- t1-enc-driver-drain ((kst any)) -> (vec any)
+  (vec kst (vec)))
+
+;; Exercise `sys/svc-fs-read`, stale principal rejection, cap revocation uniformity, `ERR_NOSYS`, and `os-drain`.
+(def- verify-t1-enc-driver ((st FsStore) (cc fsc/CryptoContext) (c-rem i64) (sid i64)) -> i64
+  (let* ((bid (fsstore-boot-id st))
+         (drv (sys/make-osdriver "t1-enc-fs" bid t1-enc-driver-trap t1-enc-driver-drain))
+         (p (sys/make-principal bid "sensor" 1))
+         (p-stale (sys/make-principal bid "sensor" 99))
+         (r1 (sys/svc-fs-read drv (vec st cc c-rem sid) p "fs:1" "secret.cfg"))
+         (r-st (sys/svc-fs-read drv (at r1 0) p-stale "fs:1" "secret.cfg"))
+         (o-rev (os-fs-cap-revoke-slot (at (at r-st 0) 0) c-rem 3 221 c-rem))
+         (st-rev (if (res/ok-p o-rev) (res/ok-val o-rev) (at (at r-st 0) 0)))
+         (kst-rev (vec st-rev cc c-rem sid))
+         (r-rev-ex (sys/svc-fs-read drv kst-rev p "fs:1" "secret.cfg"))
+         (r-rev-no (sys/svc-fs-read drv kst-rev p "fs:1" "missing.cfg"))
+         (r2 (sys/os-trap drv (at r-st 0) p "unknown_op" (vec)))
+         (dr (sys/os-drain drv (at r2 0))))
+    (cond
+      ((or (null (at r1 1)) (not (equal (at r1 2) "secret=cal-42;mode=enc"))) 16)
+      ((or (not (null (at r-st 1))) (not (equal (sys/os-err-code (at r-st 2)) "ERR_STALE"))) 17)
+      ((not (res/ok-p o-rev)) 18)
+      ((or (not (null (at r-rev-ex 1))) (not (null (at r-rev-no 1)))
+           (not (equal (sys/os-err-code (at r-rev-ex 2)) "ERR_RIGHTS"))
+           (not (equal (sys/os-err-code (at r-rev-no 2)) "ERR_RIGHTS"))
+           (not (equal (at r-rev-ex 2) (at r-rev-no 2)))) 19)
+      ((or (not (null (at r2 1))) (not (equal (sys/os-err-code (at r2 2)) "ERR_NOSYS"))) 20)
+      ((not (fx= (len (at dr 1)) 0)) 21)
+      (t 0))))
+
+;; Cold-remount the encrypted NOR store via `os-fs-crypto-mount`, verify plaintext readback, and run OsDriver checks.
+(def- verify-enc-cold-remount ((be FsBackend) (st-pre FsStore) (kek cs/GcmSiv256Key)
+                               (sid i64) (oid i64)) -> i64
+  (let* ((prev-boot (fsstore-boot-id st-pre))
+         (rm (fsc/os-fs-crypto-mount be (fsstore-media st-pre) (FS-TIER-T1) prev-boot "t1-enc-boot-2"
+                                     kek (fsstore-domains st-pre) nil nil nil 4096)))
+    (if (res/err-p rm)
+      12
+      (let ((st1 (car (res/ok-val rm)))
+            (cc1 (cdr (res/ok-val rm))))
+        (if (not (fx> (fsstore-boot-id st1) prev-boot))
+          13
+          (let ((rmc (os-fs-mint-root-cap st1 sid)))
+            (if (res/err-p rmc)
+              14
+              (let* ((st2 (car (res/ok-val rmc)))
+                     (c-rem (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                     (rr (fsc/os-fs-crypto-read st2 cc1 c-rem 3 200 sid oid)))
+                (if (or (res/err-p (cdr rr))
+                        (not (equal (res/ok-val (cdr rr)) "secret=cal-42;mode=enc")))
+                  15
+                  (verify-t1-enc-driver (car rr) cc1 c-rem sid))))))))))
+
+;; Pure --caps none entry point; returns 0 iff the full T1-Enc NOR encrypted lifecycle passes.
+(def xa-cli-main () -> i64
+  (if (not (sys/os-ctr-p 4096))
+    1
+    (let ((ep (check-t1-enc-boot-profile)))
+      (if (not (fx= ep 0))
+        ep
+        (let ((rk (cs/gcm-siv256-key (embedded-bytes 32 33))))
+          (if (res/err-p rk)
+            22
+            (let* ((kek (res/ok-val rk))
+                   (be (os-fs-make-nor-backend 4096 16 131072 t))
+                   (r1 (run-enc-create-put-read be kek)))
+              (if (res/err-p r1)
+                (res/err-err r1)
+                (let ((v (res/ok-val r1)))
+                  (verify-enc-cold-remount be (at v 0) kek (at v 2) (at v 3)))))))))))

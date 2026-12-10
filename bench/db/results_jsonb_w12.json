@@ -1,0 +1,10 @@
+{
+  "documents": 10000,
+  "probes_per_sample": 10000,
+  "runs_median": 5,
+  "sqlite_version": "3.54.1",
+  "nested_ns_per_probe": {"gin": 734, "sqlite_covering_expression_index": 508, "sqlite_index_plus_json_tree": 1636},
+  "array_ns_per_probe": {"gin": 1349, "sqlite_index_plus_json_tree": 3150},
+  "composite_ns_per_probe": {"gin_multi_expr_from_jsonb": 341, "gin_multi_expr_prepared_key_lower_bound": 44, "sqlite_covering_expression_index": 508},
+  "composite_methodology": "All probes match city, role and active. The JSONB arm encodes keys per lookup. The prepared-key lower bound excludes tuple encoding and returns a stored posting. SQLite binds each prebuilt city key with fixed role and active predicates, steps the statement, reads its row and resets it. Arm order rotates by round."
+}

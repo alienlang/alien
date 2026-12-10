@@ -1,0 +1,307 @@
+;;; tests/touch/test_r57_touch_parity_regress.aln -- BugSwarm Round 57 (Opus-3) touch/C core admission parity.
+;;;
+;;; am_layout.c lay_build_roots passes each root to lay_fill at depth 1 and lay_fill rejects depth > AM_MAX_TREE_DEPTH
+;;; (256) as INVALID; the Android, iOS and Web reconcilers enforce the same 256-level cap on every patch.
+;;; R57-1: the pure Alien layout and validate-layout-node counted the root as depth 0, so a 257-level view mounted
+;;;        and emitted a FULL_RESET every host rejects, and a deeper view failed with AM_ERR_STACK (-6), not INVALID.
+;;; R57-2: lay_build_roots checks the screen count first, fills the main tree (aggregate NATIVE_CONFIG OOM), then
+;;;        checks each screen entry (id, kind, title: INVALID; repeated id: DUP-KEY) before filling that screen.
+;;;        validate-profile-all charged every tree's NATIVE_CONFIG bytes before any entry check, so 9 screens
+;;;        (MR100 LOW-1, direct reconcile-trees-profile), or a bad or repeated earlier entry followed by a later
+;;;        screen that crosses 64 KiB, returned AM_ERR_OOM (-7) where the C core returns INVALID or DUP-KEY.
+;;; R57-3: am_rt_mk_vnode rejects a VNode (INVALID) with children on a non-container kind (LAZY_LIST included),
+;;;        a repeated prop id or nonzero-handler event kind, more than 64 props or 16 bindings, a style field out
+;;;        of vn_parse_style's ranges, or a LAZY_LIST/SCROLL_VIEW jump with a negative target or a sequence
+;;;        outside u32. The pure Alien engine checked none of these, so such views mounted (or a too-wide size
+;;;        failed in the flex solver with AM_ERR_OVERFLOW) where the C core rejects them at construction.
+;;; R57-4: decode-ambp-profile, the Alien mirror of am_ambp_next_op_profile, accepted REMOVE/MOVE/INSERT_CHILD with
+;;;        one node twice, a zero id or an index >= AM_MAX_CHILDREN, zero node ids on the other node ops, and
+;;;        LIST_WINDOW ops whose total, item height, window, content height, origin, restore offset or scroll
+;;;        generation C rejects; it returned OVERFLOW for a bad SET_FRAME and FRAME_LIMIT for more than 65,536
+;;;        ops, and read ops before rejecting a count the buffer cannot hold (C: INVALID for all of these);
+;;;        decode-ammr likewise returned MEASURE_LIMIT and OVERFLOW where am_ammr_parse_header and
+;;;        measures_validate return INVALID.
+;;; The expected codes were measured on the C core (am_turn_view_and_pipeline under AM_PROFILE_UI_V1, and
+;;; am_ambp_parse_header plus am_ambp_next_op_profile for the AMBP vectors).
+;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
+
+(import touch.app :as app)
+(import touch.codec :as cod)
+(import touch.dsl :as d)
+(import touch.layout :as lay)
+(import touch.proto_ids :as p)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
+(import result :as res)
+
+;; Raises a labelled failure unless got equals want.
+(def- check ((got i64) (want i64) (label str)) -> i64
+  (if (= got want) 0 (error (cat "FAIL R57: " label ": got " (str got) ", want " (str want)))))
+
+;; Fixed 100x50 pt node style.
+(def- st () -> ui/Style (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+
+;; An AppSpec rendering root plus screens with an empty-BOX row renderer; events never change the state.
+(def- spec ((root ui/VNode) (screens (list ui/PresentEntry))) -> (app/AppSpec i64)
+  (app/make-appspec
+    (lambda () -> i64 0)
+    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64) (res/Ok (cons s nil)))
+    (lambda ((s i64)) -> ui/ViewTree (ui/make-view-tree (res/Some root) screens))
+    (res/Some (lambda ((s i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64) (res/Ok (ui/v-box 0 (st) nil))))
+    (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+
+;; Mount status under AM_PROFILE_UI_V1 with one 400x600 pt viewport, or 0 when the turn staged a patch.
+(def- mount-rc ((root ui/VNode) (screens (list ui/PresentEntry))) -> i64
+  (match (app/app-init-profile (p/AM-PROFILE-UI-V1) (spec root screens))
+    ((res/Err e) e)
+    ((res/Ok rt)
+     (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+              (cod/make-amevpacket 0 0 0 (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 32 6400 9600 0 0 1 ""))))
+       ((res/Err e) e)
+       ((res/Ok b) (match (app/app-step rt b) ((res/Err e) e) ((res/Ok _) 0)))))))
+
+;; A chain of d nested BOX nodes (keys 1001..1000+d), outermost first.
+(def- chain ((d i64)) -> ui/VNode (wrap (- d 1) (ui/v-box (+ 1000 d) (st) nil)))
+
+;; Wraps cur in BOX nodes keyed 1000+i down to 1001.
+(def- wrap ((i i64) (cur ui/VNode)) -> ui/VNode
+  (if (< i 1) cur (wrap (- i 1) (ui/v-box (+ 1000 i) (st) (list cur)))))
+
+;; A VSTACK (key) of n AM_VIEW_NATIVE leaves, each with an 8,192 B NATIVE_CONFIG.
+(def- natives ((key i64) (n i64)) -> ui/VNode
+  (ui/v-vstack key (st) (native-leaves key n nil)))
+
+;; n native leaves keyed key*100+1..key*100+n.
+(def- native-leaves ((key i64) (n i64) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (= n 0) acc
+    (native-leaves key (- n 1) (cons (d/ui-native (+ (* key 100) n) (st) "map.view" (xs 8192)) acc))))
+
+;; An n-byte string of 'x', built by doubling.
+(def- xs ((n i64)) -> str
+  (cond ((= n 0) "") ((= n 1) "x")
+        (t (let ((h (xs (/ n 2)))) (if (= (- n (* 2 (/ n 2))) 0) (cat h h) (cat h (cat h "x")))))))
+
+;; One presentation entry titled "t".
+(def- scr ((sid i64) (pk i64) (root ui/VNode)) -> ui/PresentEntry (ui/make-present-entry sid root pk "t"))
+
+;; An AM_PROFILE_UI_V1 layout context at scale 2x (AM_VIEW_NATIVE needs UI_V1) with no row renderer.
+(def- ui-ctx () -> lay/LayoutCtx
+  (lay/make-layoutctx 32 nil lay/default-measure-text (res/None) nil nil (p/AM-PROFILE-UI-V1)))
+
+;; Lays out one root at scale 2x in a 400x600 pt viewport, or raises.
+(def- lay1 ((vn ui/VNode)) -> lay/LayoutNode
+  (match (lay/layout-tree vn 6400 9600 (ui-ctx))
+    ((res/Ok ln) ln)
+    ((res/Err e) (error (cat "FAIL R57: layout Err " (str e))))))
+
+;; Status of laying out vn directly.
+(def- layout-rc ((vn ui/VNode)) -> i64
+  (match (lay/layout-tree vn 6400 9600 (ui-ctx)) ((res/Ok _) 0) ((res/Err e) e)))
+
+;; Status of a direct FULL_RESET reconcile-trees-profile call under AM_PROFILE_UI_V1.
+(def- direct-rc ((root lay/LayoutNode) (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> i64
+  (match (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) (rec/empty-tree-snapshot) (res/Some root) pres t 1 1 nil)
+    ((res/Ok _) 0) ((res/Err e) e)))
+
+;; k laid-out NAV screens (ids 10..9+k), each holding one 8 KiB native.
+(def- big-screens ((k i64) (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (list (tuple i64 lay/LayoutNode i64 str))
+  (if (= k 0) acc (big-screens (- k 1) (cons (vec (+ 9 k) (lay1 (natives (+ 19 k) 1)) (p/AM-PRES-NAV) "t") acc))))
+
+;; R57-1: 256 levels mount, 257 and 258 are INVALID in layout and in the direct reconcile path.
+(def- depth-checks () -> i64
+  (let* ((deep256 (lay1 (chain 256)))
+         (lnode (lambda ((kids (list lay/LayoutNode))) -> lay/LayoutNode
+                  (lay/make-layoutnode (ui/v-box 999 (st) nil) (lay/make-frame 0 0 1600 800) kids (res/None) (res/None)))))
+    (progn
+      (check (mount-rc (chain 256) nil) 0 "a 256-level view mounts")
+      (check (mount-rc (chain 257) nil) (p/AM-ERR-INVALID) "a 257-level view is INVALID (lay_fill depth > 256)")
+      (check (mount-rc (chain 258) nil) (p/AM-ERR-INVALID) "a 258-level view is INVALID, not AM_ERR_STACK")
+      (check (layout-rc (chain 257)) (p/AM-ERR-INVALID) "layout-tree rejects 257 levels")
+      (check (mount-rc (ui/v-vstack 1 (st) (list (box-at 2) (scr-tree 257))) (list (scr 10 1 (chain 256))))
+             (p/AM-ERR-INVALID) "a 257-level main subtree is INVALID with a 256-level screen")
+      (check (mount-rc (ui/v-box 1 (st) nil) (list (scr 10 1 (chain 257)))) (p/AM-ERR-INVALID)
+             "a 257-level screen is INVALID")
+      (check (direct-rc deep256 nil) 0 "direct reconcile of 256 levels")
+      (check (direct-rc (funcall lnode (list deep256)) nil) (p/AM-ERR-INVALID) "direct reconcile of 257 levels")
+      (check (direct-rc (ui-box-ln) (list (vec 10 (funcall lnode (list deep256)) (p/AM-PRES-NAV) "t")))
+             (p/AM-ERR-INVALID) "direct reconcile of a 257-level screen")
+      0)))
+
+;; A small BOX leaf.
+(def- box-at ((k i64)) -> ui/VNode (ui/v-box k (st) nil))
+
+;; A chain of d levels hanging below one VSTACK level, so the subtree root sits at depth 2.
+(def- scr-tree ((d i64)) -> ui/VNode (chain (- d 1)))
+
+;; A laid-out BOX main root.
+(def- ui-box-ln () -> lay/LayoutNode (lay1 (ui/v-box 1 (st) nil)))
+
+;; R57-2: entry checks and the aggregate NATIVE_CONFIG OOM follow lay_build_roots order.
+(def- order-checks () -> i64
+  (progn
+    (check (direct-rc (ui-box-ln) (big-screens 9 nil)) (p/AM-ERR-INVALID)
+           "MR100 LOW-1: 9 screens x 8 KiB natives is INVALID before the aggregate OOM (direct)")
+    (check (mount-rc (box-at 1) (map-scr 9)) (p/AM-ERR-INVALID) "9 screens x 8 KiB natives via app-step")
+    (check (mount-rc (natives 1 9) (list (scr 10 0 (box-at 2)))) (p/AM-ERR-OOM)
+           "a main-tree overflow precedes a bad screen kind")
+    (check (mount-rc (box-at 1) (list (scr 10 0 (box-at 2)) (scr 11 (p/AM-PRES-NAV) (natives 3 9))))
+           (p/AM-ERR-INVALID) "a bad screen-0 kind precedes a screen-1 overflow")
+    (check (mount-rc (box-at 1) (list (scr 10 (p/AM-PRES-NAV) (box-at 2)) (scr 10 (p/AM-PRES-NAV) (natives 3 9))))
+           (p/AM-ERR-DUP-KEY) "a repeated screen id precedes that screen's overflow")
+    (check (mount-rc (box-at 1) (list (scr 4294967296 (p/AM-PRES-NAV) (box-at 2)) (scr 11 (p/AM-PRES-NAV) (natives 3 9))))
+           (p/AM-ERR-INVALID) "a screen id above 2^32-1 precedes a later overflow")
+    (check (mount-rc (box-at 1) (list (scr 10 (p/AM-PRES-NAV) (natives 2 9)) (scr 10 (p/AM-PRES-NAV) (box-at 3))))
+           (p/AM-ERR-OOM) "a screen-0 overflow precedes a later repeated id")
+    (check (mount-rc (ui/v-vstack 1 (st) (list (chain 257) (natives 5 9))) nil) (p/AM-ERR-INVALID)
+           "a 257-level subtree before an overflow in the main tree")
+    0))
+
+;; k NAV screens (ids 10..9+k), each holding one 8 KiB native.
+(def- map-scr ((k i64)) -> (list ui/PresentEntry)
+  (map-scr-loop k nil))
+
+;; Accumulates map-scr entries in stack order.
+(def- map-scr-loop ((k i64) (acc (list ui/PresentEntry))) -> (list ui/PresentEntry)
+  (if (= k 0) acc (map-scr-loop (- k 1) (cons (scr (+ 9 k) (p/AM-PRES-NAV) (natives (+ 19 k) 1)) acc))))
+
+;; A style with one field overridden: field 0..16 names w h min-w min-h max-w max-h grow shrink basis gap
+;; pad-top pad-right pad-bot pad-left align-items justify align-self, starting from a fixed 100x50 pt box.
+(def- sty ((field i64) (v i64)) -> ui/Style
+  (let ((f (lambda ((i i64) (dflt i64)) -> i64 (if (= i field) v dflt))))
+    (ui/make-style (funcall f 0 1600) (funcall f 1 800) (funcall f 2 0) (funcall f 3 0)
+                   (funcall f 4 (p/AM-Q4-COORD-MAX)) (funcall f 5 (p/AM-Q4-COORD-MAX))
+                   (funcall f 6 0) (funcall f 7 1) (funcall f 8 -1) (funcall f 9 0) (funcall f 10 0)
+                   (funcall f 11 0) (funcall f 12 0) (funcall f 13 0) (funcall f 14 0) (funcall f 15 0)
+                   (funcall f 16 255))))
+
+;; Mount status of a VSTACK holding one node of kind with the given parts.
+(def- node-rc ((kind i64) (style ui/Style) (p32 (list ui/PropI32)) (pstr (list ui/PropStr)) (bs (list ui/EventBind))
+               (kids (list ui/VNode)) (spec (res/Option ui/LazySpec)) (sc (res/Option ui/ScrollSpec))) -> i64
+  (mount-rc (ui/v-vstack 1 (st) (list (ui/make-vnode kind 2 style p32 pstr bs kids spec sc))) nil))
+
+;; Mount status of a BOX with one style field set to v.
+(def- style-rc ((field i64) (v i64)) -> i64
+  (node-rc (p/AM-VIEW-BOX) (sty field v) nil nil nil nil (res/None) (res/None)))
+
+;; A LAZY_LIST spec (list 7, 10 rows of 4 pt, overscan 2+4) with the given jump.
+(def- lz ((target i64) (sq i64)) -> (res/Option ui/LazySpec) (res/Some (ui/make-lazyspec 7 10 64 2 4 target sq)))
+
+;; R57-3: am_rt_mk_vnode shape rules (each case has exactly one fault; inv = AM_ERR_INVALID).
+(def- shape-checks () -> i64
+  (let ((inv (p/AM-ERR-INVALID)) (txt (p/AM-VIEW-TEXT)) (btn (p/AM-VIEW-BUTTON)) (box (box-at 3)) (none (res/None)))
+    (progn
+      (check (node-rc txt (st) (list (ui/make-propi32 3 200) (ui/make-propi32 3 300)) nil nil nil none none) inv
+             "a repeated scalar prop id")
+      (check (node-rc txt (st) nil (list (ui/make-propstr 100 "a") (ui/make-propstr 100 "b")) nil nil none none) inv
+             "a repeated string prop id")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 2 5) (ui/make-eventbind 2 6)) nil none none) inv
+             "a repeated bound event kind")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 2 5) (ui/make-eventbind 2 0)) nil none none) 0
+             "a handler-0 binding does not count as a repeat")
+      (check (node-rc txt (st) (list (ui/make-propi32 4 500) (ui/make-propi32 3 300)) nil nil nil none none) 0
+             "distinct scalar props out of id order")
+      (check (node-rc txt (st) (list (ui/make-propi32 3 300) (ui/make-propi32 4 500) (ui/make-propi32 3 200)) nil nil
+                      nil none none)
+             inv "a scalar prop id repeated out of order")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 3 7) (ui/make-eventbind 2 5) (ui/make-eventbind 3 0))
+                      nil none none)
+             0 "out-of-order bindings whose repeat has handler 0")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 3 7) (ui/make-eventbind 2 5) (ui/make-eventbind 3 8))
+                      nil none none)
+             inv "an event kind repeated out of order")
+      (check (node-rc txt (st) nil nil nil (list box) none none) inv "children on a TEXT leaf")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil (list box) (lz 0 0) none) inv
+             "explicit children on a LAZY_LIST")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz 5 3) none) 0 "a valid LAZY_LIST jump")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz -1 0) none) inv "a negative LAZY_LIST jump target")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz 0 4294967296) none) inv
+             "a LAZY_LIST jump sequence above 2^32-1")
+      (check (node-rc (p/AM-VIEW-SCROLL-VIEW) (st) nil nil nil nil none (res/Some (ui/make-scrollspec -1 0))) inv
+             "a negative SCROLL_VIEW jump target")
+      (check (node-rc (p/AM-VIEW-SCROLL-VIEW) (st) nil nil nil nil none (res/Some (ui/make-scrollspec 0 4294967296)))
+             inv "a SCROLL_VIEW jump sequence above 2^32-1")
+      (check (style-rc 0 -2) inv "width -2")
+      (check (style-rc 0 536870912) inv "width 2^29 (was AM_ERR_OVERFLOW)")
+      (check (style-rc 2 -1) inv "min width -1")
+      (check (style-rc 8 -2) inv "flex basis -2")
+      (check (style-rc 9 -1) inv "gap -1")
+      (check (style-rc 10 -1) inv "top padding -1")
+      (check (style-rc 13 536870912) inv "left padding 2^29")
+      (check (style-rc 14 4) inv "align-items 4")
+      (check (style-rc 15 6) inv "justify 6")
+      (check (style-rc 16 4) inv "align-self 4")
+      (check (style-rc 16 255) 0 "align-self 255 (auto)")
+      (check (style-rc 16 -1) 0 "align-self -1 (this engine's other auto spelling)")
+      (check (node-rc btn (st) nil nil (taps 17) nil none none) inv "17 bindings, 16 of them handler 0")
+      (check (node-rc btn (st) nil nil (taps 16) nil none none) 0 "16 bindings, 15 of them handler 0")
+      0)))
+
+;; A TAP binding to handler 5 followed by n-1 LONG_PRESS bindings to handler 0.
+(def- taps ((n i64)) -> (list ui/EventBind)
+  (cons (ui/make-eventbind (p/AM-EV-TAP) 5) (zero-binds (- n 1) nil)))
+
+;; n LONG_PRESS bindings to handler 0.
+(def- zero-binds ((n i64) (acc (list ui/EventBind))) -> (list ui/EventBind)
+  (if (<= n 0) acc (zero-binds (- n 1) (cons (ui/make-eventbind (p/AM-EV-LONG-PRESS) 0) acc))))
+
+;; Value of one hex digit.
+(def- hexval ((c i64)) -> i64 (if (<= c 57) (- c 48) (- c 87)))
+
+;; Bytes of an even-length lowercase hex string.
+(def- unhex ((h str)) -> str (unhex-loop h 0 nil))
+
+;; Accumulates unhex bytes from offset i.
+(def- unhex-loop ((h str) (i i64) (acc (list str))) -> str
+  (if (>= i (len h)) (bytes-concat (reverse acc))
+    (unhex-loop h (+ i 2) (cons (bytes-byte (+ (* 16 (hexval (byte h i))) (hexval (byte h (+ i 1))))) acc))))
+
+;; Status of decode-ambp-profile under LEGACY_V1 on hex AMBP bytes (0 when it decodes).
+(def- dec-rc ((h str)) -> i64
+  (match (cod/decode-ambp-profile (p/AM-PROFILE-LEGACY-V1) (unhex h)) ((res/Ok _) 0) ((res/Err e) e)))
+
+;; R57-4: AMBP decode statuses equal am_ambp_parse_header + am_ambp_next_op_profile on the same bytes.
+(def- decode-checks () -> i64
+  (let ((inv (p/AM-ERR-INVALID)) (hd "414d4250010000000100000001000000") (lw "0d0500000009000000"))
+    (progn
+      (check (dec-rc (cat hd "01000000040500000005000000")) inv "REMOVE_CHILD of a node from itself")
+      (check (dec-rc (cat hd "0100000006010000000200000000000100")) inv "MOVE_CHILD index 65536")
+      (check (dec-rc (cat hd "01000000060100000002000000ffff0000")) 0 "MOVE_CHILD index 65535")
+      (check (dec-rc (cat hd "0100000007010000000000000000000000")) inv "INSERT_CHILD of node 0")
+      (check (dec-rc (cat hd "010000000500000000")) inv "DESTROY node 0")
+      (check (dec-rc (cat hd "010000000800000000010005000000")) inv "SET_PROP_I32 on node 0")
+      (check (dec-rc (cat hd "01000000090000000064000100ff")) (p/AM-ERR-UTF8) "a bad UTF-8 string precedes node 0")
+      (check (dec-rc (cat hd "010000000c010000000000000000000000000000200a000000")) inv "SET_FRAME width 2^29 (not OVERFLOW)")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c00000000000090010000000000009c010000000000000300000007000000"))
+             0 "a valid LIST_WINDOW")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000419c00000000000090010000000000009c010000000000000300000007000000"))
+             inv "LIST_WINDOW content height other than total * item height")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c0000000000009001000000000000419c0000000000000300000007000000"))
+             inv "LIST_WINDOW restore offset past the content height")
+      (check (dec-rc (cat hd "01000000" lw "0f0000000a00000014000000280000005802000000000000900100000000000000000000000000000300000007000000"))
+             inv "LIST_WINDOW end past total")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c00000000000090010000000000009c0100000000000000ffffff07000000"))
+             inv "LIST_WINDOW scroll generation at AM_ROLLOVER_LIMIT")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a000000140000000f000000983a000000000000960000000000000000000000000000000300000007000000"))
+             inv "LIST_WINDOW item height 15")
+      (check (dec-rc (cat hd "010000000d0000000009000000e80300000a0000001400000028000000409c00000000000090010000000000009c010000000000000300000007000000"))
+             inv "LIST_WINDOW on node 0")
+      (check (dec-rc (cat hd "01000100")) inv "65,537 ops (not FRAME_LIMIT)")
+      (check (dec-rc (cat hd "09000000090100000064000100ff")) inv "an op count the buffer cannot hold precedes a bad op")
+      (check (ammr-rc "01020000") inv "an AMMR batch of 513 (not MEASURE_LIMIT)")
+      (check (ammr-rc "0100000001000000ffffffff00000000") inv "an AMMR width of -1 (not OVERFLOW)")
+      (check (ammr-rc "010000000100000040010000a0000000") 0 "a valid AMMR answer")
+      0)))
+
+;; Status of decode-ammr on an AMMR header (round 0, token 0, env gen 1) followed by the hex count and records.
+(def- ammr-rc ((tail str)) -> i64
+  (match (cod/decode-ammr (unhex (cat "414d4d52010000000000000000000000" "01000000" tail))) ((res/Ok _) 0) ((res/Err e) e)))
+
+;; Entry point.
+(def main () -> i64 !io
+  (progn
+    (depth-checks)
+    (order-checks)
+    (shape-checks)
+    (decode-checks)
+    (print "[PASS] R57 layout depth cap, lay_build_roots order, am_rt_mk_vnode shape and AMBP reader parity ALL_TESTS_PASSED")
+    0))

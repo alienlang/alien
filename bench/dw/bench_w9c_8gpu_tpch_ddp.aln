@@ -1,0 +1,160 @@
+;;; bench/dw/bench_w9c_8gpu_tpch_ddp.aln -- Wave 9C 8x NVIDIA A100 TPC-H SF100 (600M Rows!) & Zero-Copy DDP MLP Suite
+;;; Exercises ALL 6 new Wave 9C statically-verified PTX kernels (k17..k22, 22/22 total) live on 8x A100 silicon:
+;;;   1. K17 Bit-Packed i32 Decompressor (16M packed values -> HBM2e i32)
+;;;   2. K21 SEMI/ANTI Bitset Filter + K18 Late-Materialization f64 Gather (60M rows)
+;;;   3. 8x A100 600,000,000-row (SF100) Multi-Table TPC-H Suite:
+;;;      - Q6 (Filter + Dot Product), Q1 (6-Bucket Direct2 Agg),
+;;;      - K19 3-Table Star-Join + Grouped SUM (Q3/Q5/Q10 pattern),
+;;;      - K20 Join + Conditional CASE Ratio (Q8/Q14 pattern)
+;;;   4. Zero-Copy 8x A100 VRAM Feature-Store Normalization (K22) -> Synchronous 8-GPU DDP ReLU MLP Training (K16)!
+
+(import result :as res)
+(import ml.runtime :as rt)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_multi :as gm)
+(import dw.gpu_plan :as gp)
+
+(def- fill-packed4 ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (fill-packed4 (fx+ i 1) n (i32-vec-set out i 305419896)))) ;; nibbles 8,7,6,5,4,3,2,1
+
+(def- fill-dim-flag ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (fill-dim-flag (fx+ i 1) n (i32-vec-set out i (if (fx< (fxmod i 5) 1) 1 0)))))
+
+(def- fill-ht-a ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (fill-ht-a (fx+ i 1) n (i32-vec-set out i (if (fx< (fxmod i 4) 1) 1 -1)))))
+
+(def- fill-ht-b ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (fill-ht-b (fx+ i 1) n (i32-vec-set out i (fxmod i 3)))))
+
+(def- fill-bs ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (fill-bs (fx+ i 1) n (i32-vec-set out i 1431655765)))) ;; 0x55555555 = 50% hit bitset
+
+(def- make-norm-stats () -> f32-vec
+  (let* ((v (f32-vec-make 8 0.0))
+         (v (f32-vec-set v 0 25.0)) (v (f32-vec-set v 1 0.07))
+         (v (f32-vec-set v 2 10000.0)) (v (f32-vec-set v 3 0.0001))
+         (v (f32-vec-set v 4 0.05)) (v (f32-vec-set v 5 30.0))
+         (v (f32-vec-set v 6 0.04)) (v (f32-vec-set v 7 35.0)))
+    v))
+
+(def- make-init-mlp () -> f32-vec
+  (let* ((v (f32-vec-make 25 0.1))
+         (v (f32-vec-set v 0 0.25)) (v (f32-vec-set v 1 0.35))
+         (v (f32-vec-set v 5 0.20)) (v (f32-vec-set v 10 0.15))
+         (v (f32-vec-set v 15 0.25)) (v (f32-vec-set v 20 0.40))
+         (v (f32-vec-set v 21 0.35)) (v (f32-vec-set v 22 0.30))
+         (v (f32-vec-set v 23 0.25)) (v (f32-vec-set v 24 0.50)))
+    v))
+
+(def- sum-f64v ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+  (if (fx>= i n) a (sum-f64v v (fx+ i 1) n (f64+ a (f64-vec-ref v i)))))
+(def- sum-i64v ((v i64-vec) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (sum-i64v v (fx+ i 1) n (fx+ a (i64-vec-ref v i)))))
+
+(def- after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+(def- mk-devs ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+  (if (fx>= i n) acc (mk-devs (fx+ i 1) n (pvec-push acc i))))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (after-dd (sys-argv)))
+         (rt-bin (if (not (null args)) (car args) "/tmp/alien-gpu-rt"))
+         (ngpu (if (and (not (null args)) (not (null (cdr args)))) (int (car (cdr args))) 8)))
+    (match (gm/dw-mgpu-open rt-bin "cuda" (mk-devs 0 ngpu (pvec-empty)) 1024)
+      ((res/Err e) (print "MGPU_OPEN_ERR=" e) 1)
+      ((res/Ok cl)
+       (let* ((ctx0 (pvec-ref (gm/dwmultigpucluster-ctxs cl) 0))
+              (sess0 (ge/dwgpuctx-sess ctx0)))
+         (match (gp/dw-gpu-w9-open ctx0)
+           ((res/Err e) (print "W9_OPEN_ERR=" e) (gm/dw-mgpu-close cl) 1)
+           ((res/Ok wctx0)
+            ;; 1. K17 Bit-Packed i32 Decompressor (16,000,000 4-bit values = 2M packed i32 words -> 64 MB HBM2e!)
+            (let* ((pk (fill-packed4 0 2000000 (i32-vec-make 2000000 0)))
+                   (rpk (rt/rt-upload-i32 sess0 pk)))
+              (if (eq (car rpk) 'ok)
+                (let* ((hpk (int (cdr rpk)))
+                       (t0 (sys-time-ns))
+                       (ru (gp/dw-gpu-w9-bitunpack-i32 wctx0 hpk 16000000 4 100))
+                       (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+                  (match ru
+                    ((res/Ok ho)
+                     (print "W9C_GPU|K17_BITUNPACK_16M|ms=" ms "|gb_s=" (f64/ 0.064 (f64/ ms 1000.0)))
+                     (rt/rt-free sess0 ho))
+                    ((res/Err e) (print "K17_ERR=" e)))
+                  (rt/rt-free sess0 hpk))))
+
+            ;; 2. Synthesize 600,000,000-row TPC-H SF100 across 8x A100 GPUs (75M rows/GPU)!
+            (let ((t-syn0 (sys-time-ns)))
+              (match (gm/dw-mgpu-synth-shards cl 600000000)
+                ((res/Err e) (print "SYNTH_600M_ERR=" e) (gm/dw-mgpu-close cl) 1)
+                ((res/Ok shards)
+                 (let* ((syn-ms (f64/ (f64 (fx- (sys-time-ns) t-syn0)) 1000000.0))
+                        (sf0 (pvec-ref shards 0)))
+                   (print "W9C_GPU|SF100_600M_SYNTH_8GPU|ms=" syn-ms "|ngpu=" ngpu)
+
+                   ;; 2a. Single-GPU K21 SEMI Bitset Filter + K18 Late-Materialization f64 Gather on 75M rows!
+                   (let* ((bsw (fill-bs 0 6250 (i32-vec-make 6250 0)))
+                          (t0 (sys-time-ns))
+                          (r21 (gp/dw-gpu-w9-semi-anti-filter wctx0 (ge/dwgpucol-handle (gm/dwmultigpushard-fk sf0)) bsw 75000000 200000 40000000 nil))
+                          (t1 (sys-time-ns)))
+                     (match r21
+                       ((res/Err e) (print "K21_ERR=" e))
+                       ((res/Ok pr)
+                        (let* ((cnt (car pr)) (hidx (cdr pr))
+                               (keep (if (fx> cnt 40000000) 40000000 cnt))
+                               (t2 (sys-time-ns))
+                               (r18 (gp/dw-gpu-w9-gather-f64 wctx0 (ge/dwgpucol-handle (gm/dwmultigpushard-ep sf0)) hidx keep 75000000))
+                               (t3 (sys-time-ns)))
+                          (print "W9C_GPU|K21_SEMI_75M|ms=" (f64/ (f64 (fx- t1 t0)) 1000000.0) "|hits=" cnt)
+                          (match r18
+                            ((res/Ok hg)
+                             (print "W9C_GPU|K18_GATHER_F64|ms=" (f64/ (f64 (fx- t3 t2)) 1000000.0) "|n=" keep)
+                             (rt/rt-free sess0 hg))
+                            ((res/Err e) (print "K18_ERR=" e)))
+                          (rt/rt-free sess0 hidx)))))
+
+                   ;; 2b. 8x A100 600M-Row TPC-H SF100 Q6 & Q1!
+                   (let* ((tq6 (sys-time-ns)) (rq6 (gm/dw-mgpu-q6-exec shards 730 1095 24 0.05 0.07))
+                          (msq6 (f64/ (f64 (fx- (sys-time-ns) tq6)) 1000000.0))
+                          (tq1 (sys-time-ns)) (rq1 (gm/dw-mgpu-q1-exec shards 2400))
+                          (msq1 (f64/ (f64 (fx- (sys-time-ns) tq1)) 1000000.0)))
+                     (match rq6 ((res/Ok rev) (print "W9C_GPU|8GPU_SF100_600M_Q6|ms=" msq6 "|rev=" rev)) ((res/Err e) (print "Q6_ERR=" e)))
+                     (match rq1 ((res/Ok pr) (print "W9C_GPU|8GPU_SF100_600M_Q1|ms=" msq1 "|rows=" (sum-i64v (car pr) 0 6 0) "|rev=" (sum-f64v (cdr pr) 0 6 0.0))) ((res/Err e) (print "Q1_ERR=" e))))
+
+                   ;; Preload Wave 9C PTX kernels once across all 8 GPUs (warm query measurement!)
+                   (match (gp/dw-mgpu-w9-open cl)
+                     ((res/Err e) (print "W9_ALL_ERR=" e))
+                     ((res/Ok wctxs)
+                      ;; 2c. 8x A100 600M-Row TPC-H SF100 K19 3-Table Star-Join + Grouped SUM (Q3/Q5/Q10)!
+                      (let* ((hta (fill-ht-a 0 200000 (i32-vec-make 200000 0)))
+                             (htb (fill-ht-b 0 3 (i32-vec-make 3 0)))
+                             (tj0 (sys-time-ns))
+                             (rj (gp/dw-mgpu-tpch-star-join-w9 wctxs shards hta htb 730 1825 3))
+                             (msj (f64/ (f64 (fx- (sys-time-ns) tj0)) 1000000.0)))
+                        (match rj
+                          ((res/Ok pr) (print "W9C_GPU|8GPU_SF100_600M_K19_STAR3_JOIN|ms=" msj "|hits=" (sum-i64v (cdr pr) 0 3 0) "|rev=" (sum-f64v (car pr) 0 3 0.0)))
+                          ((res/Err e) (print "K19_ERR=" e))))
+
+                      ;; 2d. 8x A100 600M-Row TPC-H SF100 K20 Join + Conditional CASE Ratio (Q8/Q14)!
+                      (let* ((dfl (fill-dim-flag 0 200000 (i32-vec-make 200000 0)))
+                             (tc0 (sys-time-ns))
+                             (rc (gp/dw-mgpu-tpch-case-ratio-w9 wctxs shards dfl 1340 1370))
+                             (msc (f64/ (f64 (fx- (sys-time-ns) tc0)) 1000000.0)))
+                        (match rc
+                          ((res/Ok pr) (print "W9C_GPU|8GPU_SF100_600M_K20_CASE_Q14|ms=" msc "|pct=" (f64/ (f64* 100.0 (car pr)) (cdr pr))))
+                          ((res/Err e) (print "K20_ERR=" e))))
+
+                      ;; 2e. 8x A100 Zero-Copy VRAM Feature-Store Normalization (K22) -> 8-GPU Synchronous DDP ReLU MLP (K16)!
+                      (let* ((stf (make-norm-stats)) (ip (make-init-mlp))
+                             (td0 (sys-time-ns))
+                             (rd (gp/dw-mgpu-ddp-mlp-train-w9 wctxs shards stf ip 1500 8000000 12 0.08))
+                             (msd (f64/ (f64 (fx- (sys-time-ns) td0)) 1000000.0)))
+                        (match rd
+                          ((res/Ok o) (print "W9C_GPU|8GPU_VRAM_NORM_DDP_MLP|ms=" msd "|rows=" (gp/dwddptrainout-rows o) "|mse0=" (gp/dwddptrainout-mse0 o) "|mse12=" (gp/dwddptrainout-mse-end o)))
+                          ((res/Err e) (print "DDP_ERR=" e))))))
+
+                   (gm/dw-mgpu-free-shards shards)
+                   (gm/dw-mgpu-close cl)
+                   0)))))))))))

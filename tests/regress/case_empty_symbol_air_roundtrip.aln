@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; An empty symbol is a normal case key, including after the symbol PHF misses.
+(def dispatch (key)
+  (case key
+    (|| 'empty)
+    (a 'a)
+    (b 'b)
+    (c 'c)
+    (d 'd)
+    ((|nil|) 'symbol-nil)
+    ((nil) 'nil-value)
+    ((t) 'true)
+    ((-1 0) 'low)
+    (1 'one)
+    (2 'two)
+    (3 'three)
+    (else 'miss)))
+
+;; Cover literal, runtime-interned, and nonmatching names as well as the other tag partitions.
+(def main ()
+  (list (dispatch '||) (dispatch (sym "")) (dispatch 'd) (dispatch 'e) (dispatch (sym "nil"))
+        (dispatch nil) (dispatch t) (dispatch -1) (dispatch 2) (dispatch 4)))

@@ -1,0 +1,172 @@
+#!/usr/bin/env alien-run
+;;; Head-to-head pinned, interleaved, SHA-256-verified HTML5 benchmark: full parse of a ~2 MiB document, 200
+;;; querySelectorAll queries and allowlist sanitize + serialize, Alien -O2 against C -O3, Go, Node V8 and Python 3.
+;;; Usage: ./bench/html5/run.aln <scratch-dir> [cpu] [rounds]
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
+
+;; Resolves an external executable, preferring unwrapped system node/python3 binaries over telemetry wrappers.
+(def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((path (sh/getenv env)))
+    (cond ((and (stringp path) (fx> (len path) 0)) (if (sh/exec-p path) path nil))
+          ((and (equal name "python3") (sh/exec-p "/usr/bin/python3")) "/usr/bin/python3")
+          ((and (equal name "node") (sh/exec-p "/usr/bin/node")) "/usr/bin/node")
+          (t (sh/which name)))))
+
+;; Executes a benchmark command, aborting on failure so partial unverified data is never reported.
+(def- step ((dir (? str)) (env (list (pair str (? str)))) (argv (list str))) -> str !exec
+  (let ((r (if (null dir) (sh/exec-in-dir "." env argv "") (sh/exec-in-dir dir env argv ""))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat "benchmark command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Holds all resolved arm binaries and system measurement utilities.
+(struct Tools (alien str) (c str) (go str) (node str) (python str) (taskset str) (sha str) (uptime str))
+
+;; Maps an arm label, workload, and mode to its exact argument vector.
+(def- arm-argv ((t0 Tools) (arm str) (dir str) (wl str) (mode str)) -> (list str)
+  (cond
+    ((equal arm "alien") (list (tools-alien t0) "--call" "main" "--args" (str (list dir wl mode))))
+    ((equal arm "c") (list (tools-c t0) dir wl mode))
+    ((equal arm "go") (list (tools-go t0) dir wl mode))
+    ((equal arm "node") (list (tools-node t0) "bench/html5/baseline.cjs" dir wl mode))
+    (t (list (tools-python t0) "bench/html5/baseline.py" dir wl mode))))
+
+;; Runs one arm pinned to cpu with taskset and returns its trimmed stdout.
+(def- run-arm ((t0 Tools) (arm str) (dir str) (cpu str) (wl str) (mode str)) -> str !exec
+  (step nil nil (append (list (tools-taskset t0) "-c" cpu) (arm-argv t0 arm dir wl mode))))
+
+;; Computes the 64-hex-char SHA-256 digest of a file using sha256sum.
+(def- file-sha ((t0 Tools) (path str)) -> str !exec
+  (sub (step nil nil (list (tools-sha t0) path)) 0 64))
+
+;; Parses a positive decimal millisecond reading from an arm's stdout (stripping optional Lisp quotes).
+(def- parse-ms ((line str)) -> f64
+  (let* ((v (car (parse-lisp line)))
+         (txt (if (stringp v) (str v) line))
+         (num (car (parse-lisp txt))))
+    (if (and (f64p num) (f64> num 0.0)) num (error (cat "invalid ms: " line)))))
+
+;; Rotates arm order by one position between rounds to cancel warmup/cache bias.
+(def- rotate ((xs (list str))) -> (list str)
+  (if (null xs) nil (append (cdr xs) (list (car xs)))))
+
+;; Verifies one workload: every arm must write a byte-identical output file (equal SHA-256 digests).
+(def- verify-wl ((t0 Tools) (arms (list str)) (dir str) (cpu str) (wl str) (want str)) -> str !exec
+  (if (null arms) want
+    (let* ((a (car arms)) (_ (run-arm t0 a dir cpu wl "verify"))
+           (got (file-sha t0 (sh/path-join dir (cat a "-" wl ".out")))))
+      (if (or (equal want "") (equal want got))
+        (verify-wl t0 (cdr arms) dir cpu wl got)
+        (error (cat "SHA-256 mismatch on " wl " for " a ": " got " vs " want))))))
+
+;; Runs the ASan+UBSan(+LSan) C binary across every workload in verify mode.
+(def- run-c-san ((san-bin str) (dir str) (wls (list str))) -> bool !exec
+  (if (null wls) t
+    (progn
+      (step nil (list (cons "ASAN_OPTIONS" "detect_leaks=1")) (list san-bin dir (car wls) "verify"))
+      (run-c-san san-bin dir (cdr wls)))))
+
+;; Map from "<wl>:<arm>" to list of per-round millisecond timings.
+(type Samples (map str (list f64)))
+
+;; Collects one round of timings for a workload across its arms.
+(def- sample-wl ((t0 Tools) (dir str) (cpu str) (wl str) (arms (list str)) (round i64) (out Samples)) -> Samples (!io !exec)
+  (if (null arms) out
+    (let* ((a (car arms)) (k (cat wl ":" a))
+           (ms (parse-ms (run-arm t0 a dir cpu wl "time"))))
+      (print (cat "round " (str round) " " wl " " a " " (str ms) " ms"))
+      (sample-wl t0 dir cpu wl (cdr arms) round (put out k (cons ms (get-or out k nil)))))))
+
+;; Executes n interleaved rounds across the three workloads, rotating arm order each round.
+(def- run-rounds ((t0 Tools) (dir str) (cpu str) (r i64) (total i64) (arms (list str)) (out Samples)) -> Samples (!io !exec)
+  (if (fx> r total) out
+    (->> out
+      (sample-wl t0 dir cpu "parse" arms r)
+      (sample-wl t0 dir cpu "query" arms r)
+      (sample-wl t0 dir cpu "sanitize" arms r)
+      (run-rounds t0 dir cpu (fx+ r 1) total (rotate arms)))))
+
+;; Formats one table cell: median ms (1 decimal) or "-" when the arm has no samples.
+(def- cell ((out Samples) (wl str) (arm str)) -> str
+  (let ((xs (get-or out (cat wl ":" arm) nil)))
+    (if (null xs) "-" (stat/fmt-f64-1 (stat/median-f64 xs)))))
+
+;; Prints one Markdown summary row with median ms across all five arms.
+(def- print-row ((out Samples) (label str) (wl str)) -> bool !io
+  (print (cat "| " label " | " (cell out wl "alien") " | " (cell out wl "c") " | "
+              (cell out wl "go") " | " (cell out wl "node") " | " (cell out wl "python") " |"))
+  t)
+
+;; Runs SHA-256 verification, interleaved pinned timing rounds, and prints the Markdown table.
+(def- measure ((t0 Tools) (dir str) (cpu str) (nrounds i64)) -> i64 (!io !exec)
+  (let* ((arms (list "alien" "c" "go" "node" "python"))
+         (start (step nil nil (list (tools-uptime t0))))
+         (h-parse (verify-wl t0 arms dir cpu "parse" ""))
+         (h-query (verify-wl t0 arms dir cpu "query" ""))
+         (h-san (verify-wl t0 arms dir cpu "sanitize" "")))
+    (print (cat "Start: " start))
+    (print (cat "CPU affinity: " cpu " (rounds=" (str nrounds) ")"))
+    (print (cat "SHA-256 parse (DOM serialization):     " h-parse))
+    (print (cat "SHA-256 query (200 selector results):  " h-query))
+    (print (cat "SHA-256 sanitize (allowlist output):   " h-san))
+    (let ((out (run-rounds t0 dir cpu 1 nrounds arms (map))))
+      (print "")
+      (print "| Workload | Alien -O2 (ms) | C -O3 (ms) | Go (ms) | Node V8 (ms) | Python 3 (ms) |")
+      (print "| --- | ---: | ---: | ---: | ---: | ---: |")
+      (print-row out "Parse (2 MiB HTML5 document)" "parse")
+      (print-row out "200 querySelectorAll queries" "query")
+      (print-row out "Allowlist sanitize + serialize" "sanitize")
+      (print (cat "End: " (step nil nil (list (tools-uptime t0)))))
+      0)))
+
+;; Builds all arms, generates the fixtures, runs the C sanitizer verification, then benchmarks.
+(def- build-and-run ((dir str) (cpu str) (nrounds i64) (alien str) (gcc str) (go str) (node str)
+                     (python str) (taskset str) (sha str) (uptime str)) -> i64 (!io !fs !exec)
+  (let* ((aa (sh/path-join dir "alien-arm"))
+         (cc (sh/path-join dir "c-arm"))
+         (cc-san (sh/path-join dir "c-arm-san"))
+         (gg (sh/path-join dir "go-arm"))
+         (go-env (list (cons "GOCACHE" (sh/path-join dir "gocache")) (cons "GOPATH" (sh/path-join dir "gopath"))))
+         (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+    (step nil nil (list "/bin/mkdir" "-p" dir))
+    (step nil nil (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
+                        "--file" "bench/html5/alien_arm.aln" "--bin" aa))
+    (print (cat "Fixtures: " (step nil nil (list aa "--call" "main" "--args" (str (list dir "gen" "gen"))))))
+    (if (eq (car san) 'ok)
+      (progn
+        (step nil nil (list (cdr san) "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                            "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"
+                            "-Wall" "-Wextra" "-Werror" "bench/html5/baseline.c" "-o" cc-san))
+        (run-c-san cc-san dir (list "parse" "query" "sanitize"))
+        (print (cat "[PASS] C baseline ASan+UBSan+LSan clean (" (cdr san) ", 3/3 workloads)")))
+      (print (cat "[SKIP] C baseline ASan+UBSan+LSan: " (cdr san))))
+    (step nil nil (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/html5/baseline.c" "-o" cc))
+    (step nil go-env (list go "build" "-o" gg "bench/html5/baseline.go"))
+    (measure (make-tools aa cc gg node python taskset sha uptime) dir cpu nrounds)))
+
+;; Parses CLI arguments (<scratch-dir> [cpu] [rounds]) and validates all required benchmark tools.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (pairp args) (car args) nil))
+         (cpu (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0"))
+         (rstr (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (car (cdr (cdr args))) "5"))
+         (nrounds0 (s/parse-uint rstr))
+         (nrounds (if (and (not (null nrounds0)) (fx> nrounds0 0)) nrounds0 5))
+         (ov (sh/getenv "ALIEN_BIN"))
+         (alien (if (and (stringp ov) (fx> (len ov) 0)) ov "build/alien"))
+         (gcc (lookup "CC" "gcc"))
+         (go (lookup "ALIEN_GO_BIN" "go"))
+         (node (lookup "ALIEN_NODE_BIN" "node"))
+         (python (lookup "ALIEN_PYTHON_BIN" "python3"))
+         (taskset (sh/which "taskset"))
+         (sha (sh/which "sha256sum"))
+         (uptime (sh/which "uptime")))
+    (cond
+      ((null dir)
+       (progn (print-err "usage: ./bench/html5/run.aln <scratch-dir> [cpu] [rounds]") 2))
+      ((or (not (sh/exec-p alien)) (null gcc) (null go) (null node) (null python)
+           (null taskset) (null sha) (null uptime))
+       (progn (print "[SKIP] html5 bench: missing required tool (alien/gcc/go/node/python3/taskset/sha256sum/uptime)") 0))
+      (t (build-and-run dir cpu nrounds alien gcc go node python taskset sha uptime)))))

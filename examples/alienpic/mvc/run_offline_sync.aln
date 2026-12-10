@@ -1,0 +1,263 @@
+;;; examples/alienpic/mvc/run_offline_sync.aln -- Offline-First 3-Device AlienPic
+;;; Sync Demo on Opt-In Lightweight AlienDB (db.store + touch.offline_sync).
+;;;
+;;; Demonstrates the full mobile offline lifecycle:
+;;;   1. iPhone 17 Pro, Android 15, and Web PWA hydrate at seq=0.
+;;;   2. iPhone goes OFFLINE, queues 3 durable mutations (like, comment, follow)
+;;;      into local lightweight AlienDB outbox (touch_outbox), and performs a
+;;;      FULL COLD APP RESTART (JSON export -> destroy engine -> fresh hydrate).
+;;;   3. Meanwhile online Android 15 posts live mutations (seq=1..2) synced to Web PWA.
+;;;   4. iPhone RECONNECTS, replays missed seq=1..2 from StreamBroker, drains all 3
+;;;      offline outbox ops (plus a duplicate retry verifying 100% idempotency),
+;;;      and converges all 3 devices + authoritative server to identical state (seq=5).
+;;;
+;;; Build & run:
+;;;   ./build/alien --acr --strict-types -O2 --lib-dir lib \
+;;;     --file examples/alienpic/mvc/run_offline_sync.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import mvc.core :as core)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
+(import mvc.sync :as sy)
+(import web.html :as html)
+(import touch.offline_sync :as off)
+(import alienpic_schema :as aps)
+(import alienpic_store :as apdb)
+
+(data DevMsg
+  (DMsg (cid i64) (ev ms/StreamSubEvent)))
+
+(struct OfflineDevice
+  (cid i64)
+  (name str)
+  (eng st/DbEngine)
+  (cur sy/SyncCursor))
+
+(def- sub-actor ((cid i64) (parent (pid DevMsg))) -> bool !actors
+  (recv-match
+    ((ms/SubOp op)
+     (send parent (DMsg cid (ms/SubOp op)))
+     (sub-actor cid parent))
+    ((ms/SubResync mn)
+     (send parent (DMsg cid (ms/SubResync mn)))
+     (sub-actor cid parent))
+    ((ms/SubRevoked) t)
+    ((ms/SubStop) t)
+    ((:after 10000) t)))
+
+(def- attach-sub ((brk ms/StreamBroker) (cid i64) (tok str) (uid i64) (sid str)
+                  (after-seq i64)) -> i64 (!io !actors !try)
+  (let* (((me (pid DevMsg)) (self))
+         (pid (spawn (lambda () -> bool (sub-actor cid me)) nil)))
+    (match (ms/stream-grant-make tok uid 1 sid (aps/AP-SYNC-CHANNEL) after-seq 100 60)
+      ((res/Err e) (error e))
+      ((res/Ok g)
+       (let ((_m (ms/stream-grant-mint brk g 100)))
+         (match (ms/stream-attach brk (ms/make-streamattachreq tok uid 1 sid (aps/AP-SYNC-CHANNEL) 100) pid)
+           ((res/Err e) (error e))
+           ((res/Ok id) id)))))))
+
+(def- unesc-span ((s str)) -> str
+  (let* ((n (len s))
+         (inner (if (and (>= n 13) (equal (sub s 0 6) "<span>") (equal (sub s (- n 7) n) "</span>"))
+                  (sub s 6 (- n 7))
+                  s)))
+    (unesc-loop inner 0 (len inner) (strbuf-new (len inner)))))
+
+(def- unesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((>= i n) (strbuf-to-str sb))
+    ((and (<= (+ i 6) n) (equal (sub s i (+ i 6)) "&quot;"))
+     (unesc-loop s (+ i 6) n (strbuf-push-byte! sb 34)))
+    ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&amp;"))
+     (unesc-loop s (+ i 5) n (strbuf-push-byte! sb 38)))
+    ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&lt;"))
+     (unesc-loop s (+ i 4) n (strbuf-push-byte! sb 60)))
+    ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&gt;"))
+     (unesc-loop s (+ i 4) n (strbuf-push-byte! sb 62)))
+    (t (unesc-loop s (+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+
+(def- publish-delta ((brk ms/StreamBroker) (d sy/SyncDelta)) -> bool (!io !actors !try)
+  (let* ((sse (match (sy/sync-delta->sse d) ((res/Ok s) s) ((res/Err e) (error e))))
+         (frag (match (html/safehtml-to-fragment
+                        (html/html-sb-finish
+                          (html/html-sb-close
+                            (html/html-sb-text
+                              (html/html-sb-open (html/html-builder-new) 'span) sse))))
+                 ((res/Ok f) f)
+                 ((res/Err e) (error e))))
+         (op (match (mt/stream-op-make (aps/AP-SYNC-CHANNEL) (sy/syncdelta-seq d)
+                      (mt/StreamUpdate) (cat "u-photo-" (str (sy/syncdelta-pk d))) frag)
+               ((res/Ok o) o)
+               ((res/Err e) (error e)))))
+    (ms/stream-publish brk op)))
+
+(def- exec-eng ((eng st/DbEngine) (f (fn (st/DbTxn) (res/Result st/DbTxn dbt/DbErr)))) -> st/DbEngine !try
+  (match (st/db-exec-txn eng
+           (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (match (f tx) ((res/Err e) (res/Err e)) ((res/Ok t1) (res/Ok (cons t1 t))))))
+    ((res/Err e) (error (dbt/db-err-msg e)))
+    ((res/Ok tup) (at tup 0))))
+
+(def- mk-offline-eng ((snap st/DbSnap)) -> st/DbEngine !try
+  (exec-eng (st/make-dbengine snap nil 0 (map) 1 nil 100000)
+    (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+      (off/offline-init-tables tx (aps/AP-SYNC-CHANNEL) 0))))
+
+(def- ingest-sse ((d OfflineDevice) (sse str)) -> OfflineDevice !try
+  (let* ((ev (sy/sync-parse-sse-frame sse))
+         (adv (sy/sync-cursor-advance (offlinedevice-cur d) ev))
+         (cur1 (car adv)))
+    (if (not (cdr adv))
+      (make-offlinedevice (offlinedevice-cid d) (offlinedevice-name d) (offlinedevice-eng d) cur1)
+      (match ev
+        ((sy/SyncWireDelta sd)
+         (let ((eng1 (exec-eng (offlinedevice-eng d)
+                       (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+                         (match (apdb/ap-apply-sync-delta tx sd)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok t1)
+                            (match (off/offline-advance-cursor t1 (sy/syncdelta-seq sd))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok pr) (res/Ok (car pr))))))))))
+           (make-offlinedevice (offlinedevice-cid d) (offlinedevice-name d) eng1 cur1)))
+        (_ (make-offlinedevice (offlinedevice-cid d) (offlinedevice-name d) (offlinedevice-eng d) cur1))))))
+
+(def- drain-dev ((d OfflineDevice) (n i64)) -> OfflineDevice (!actors !try)
+  (if (<= n 0)
+    d
+    (let ((sse (recv-match
+                 ((DMsg i ev) :when (= i (offlinedevice-cid d))
+                  (match ev
+                    ((ms/SubOp op)
+                     (let ((fr (mt/streamop-frag op)))
+                       (if (null fr) "" (unesc-span (html/safehtml-fragment-bytes fr)))))
+                    (_ "")))
+                 ((:after 2000) "TIMEOUT"))))
+      (drain-dev (ingest-sse d sse) (- n 1)))))
+
+(def- srv-apply-op ((srv st/DbEngine) (brk ms/StreamBroker) (op off/OutboxOp)
+                    (seq i64) (cm-pk i64)) -> (pair st/DbEngine bool) (!io !actors !try)
+  (let ((k (off/outboxop-kind op))
+        (uid (off/outboxop-user-id op))
+        (tid (off/outboxop-target-id op))
+        (oid (off/outboxop-op-id op)))
+    (match (st/db-exec-txn srv
+             (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn apdb/ApMutOut) dbt/DbErr)
+               (let ((res-m
+                       (cond
+                         ((equal k "like")
+                          (apdb/ap-mutate-like tx uid 'member tid (> (off/outboxop-value op) 0)
+                            1 oid seq 1 1700002000))
+                         ((equal k "comment")
+                          (apdb/ap-mutate-comment tx uid 'member tid cm-pk
+                            (core/rawparams-from-pairs (list (cons "body" (off/outboxop-body op))))
+                            oid seq 1 1700002001))
+                         (t
+                          (apdb/ap-mutate-follow tx uid 'member tid (> (off/outboxop-value op) 0)
+                            oid seq 1 1700002002)))))
+                 (match res-m
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok mo) (res/Ok (cons (apdb/apmutout-tx mo) mo)))))))
+      ((res/Err e) (error (dbt/db-err-msg e)))
+      ((res/Ok tup)
+       (let* ((srv1 (at tup 0))
+              (mo (at tup 1))
+              (d (apdb/apmutout-delta mo))
+              (_pub (if (and (not (null d)) (not (apdb/apmutout-replayed mo)))
+                      (publish-delta brk d)
+                      nil)))
+         (cons srv1 (apdb/apmutout-replayed mo)))))))
+
+(def- flush-outbox-loop ((srv st/DbEngine) (brk ms/StreamBroker) (dev-eng st/DbEngine)
+                         (ops (list off/OutboxOp)) (seq i64) (cm-pk i64))
+    -> (pair st/DbEngine st/DbEngine) (!io !actors !try)
+  (if (null ops)
+    (cons srv dev-eng)
+    (let* ((op (car ops))
+           (r (srv-apply-op srv brk op seq cm-pk))
+           (eng1 (exec-eng dev-eng
+                   (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+                     (off/offline-mark-acked tx (off/outboxop-op-id op))))))
+      (flush-outbox-loop (car r) brk eng1 (cdr ops) (+ seq 1) (+ cm-pk 1)))))
+
+(def- check-snap ((snap st/DbSnap) (p1-likes i64) (p2-likes i64)
+                  (p1-cms i64) (p2-cms i64) (fol0 bool)) -> bool
+  (let ((ph1 (apdb/ap-get-photo snap 1))
+        (ph2 (apdb/ap-get-photo snap 2)))
+    (and (not (null ph1)) (not (null ph2))
+         (= (aps/photo-likes-count ph1) p1-likes)
+         (= (aps/photo-likes-count ph2) p2-likes)
+         (= (len (apdb/ap-list-comments snap 1 10)) p1-cms)
+         (= (len (apdb/ap-list-comments snap 2 10)) p2-cms)
+         (equal (apdb/ap-is-following snap 0 1) fol0))))
+
+(def main () -> i64 (!io !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (snap0 (match (apdb/ap-init-snap "alienpic-offline")
+                  ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (srv0 (st/make-dbengine snap0 nil 0 (map) 1 nil 100000))
+         (brk (ms/stream-broker-start 32 128))
+         ;; Online peers: Android 15 (cid=2) + Web PWA (cid=3).
+         (_s2 (attach-sub brk 2 "tok-and-2222222222222222" 2 "sid-and" 0))
+         (_s3 (attach-sub brk 3 "tok-web-3333333333333333" 3 "sid-web" 0))
+         (cur0 (match (sy/sync-cursor-init (aps/AP-SYNC-CHANNEL) 1 0) ((res/Ok c) c) ((res/Err e) (error e))))
+         (and0 (make-offlinedevice 2 "Android 15" (mk-offline-eng snap0) cur0))
+         (web0 (make-offlinedevice 3 "Web PWA" (mk-offline-eng snap0) cur0))
+         ;; 1. iPhone 17 Pro boots OFFLINE (not attached yet) and queues 3 mutations into local AlienDB.
+         (ios-eng0 (mk-offline-eng snap0))
+         (ios-eng1 (exec-eng ios-eng0
+                     (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+                       (match (off/offline-enqueue-op tx "ios-17" "like" 1 1 1 "" "")
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok r1)
+                          (match (off/offline-enqueue-op (car r1) "ios-17" "comment" 1 1 0 "Offline sunset!" "")
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok r2)
+                             (match (off/offline-enqueue-op (car r2) "ios-17" "follow" 0 1 1 "" "")
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok r3) (res/Ok (car r3)))))))))))
+         ;; 2. COLD APP RESTART on iPhone while still offline (JSON export -> fresh engine -> hydrate!).
+         (saved-json (off/offline-export-json (st/dbengine-snap ios-eng1)))
+         (ios-eng2 (exec-eng (mk-offline-eng snap0)
+                     (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+                       (off/offline-hydrate-json tx saved-json))))
+         (pending-after-restart (off/offline-pending-ops (st/dbengine-snap ios-eng2)))
+         ;; 3. While iPhone is offline, Android 15 posts seq=1 (like photo 2) & seq=2 (comment photo 2).
+         (op-and1 (off/make-outboxop 1 "and-15:1:like:2" "like" 2 2 1 "" nil))
+         (op-and2 (off/make-outboxop 2 "and-15:2:comment:2" "comment" 2 2 0 "Live from Android 15!" nil))
+         (r-a1 (srv-apply-op srv0 brk op-and1 1 601))
+         (r-a2 (srv-apply-op (car r-a1) brk op-and2 2 602))
+         (and1 (drain-dev and0 2))
+         (web1 (drain-dev web0 2))
+         ;; 4. iPhone RECONNECTS at after-seq=0 -> replays seq=1..2 from StreamBroker ring.
+         (_s1 (attach-sub brk 1 "tok-ios-1111111111111111" 1 "sid-ios" 0))
+         (ios-pre (make-offlinedevice 1 "iPhone 17 Pro" ios-eng2 cur0))
+         (ios-replayed (drain-dev ios-pre 2))
+         ;; 5. iPhone flushes its 3 durable offline outbox ops (seq=3..5), PLUS duplicate retry of op #1!
+         (flushed (flush-outbox-loop (car r-a2) brk (offlinedevice-eng ios-replayed) pending-after-restart 3 701))
+         (dup-retry (srv-apply-op (car flushed) brk (car pending-after-restart) 6 799))
+         (ios-synced (drain-dev (make-offlinedevice 1 "iPhone 17 Pro" (cdr flushed) (offlinedevice-cur ios-replayed)) 3))
+         (and-final (drain-dev and1 3))
+         (web-final (drain-dev web1 3))
+         (_stop (ms/stream-broker-stop brk))
+         (dt-us (/ (- (sys-time-ns) t0) 1000))
+         (left-pending (len (off/offline-pending-ops (st/dbengine-snap (offlinedevice-eng ios-synced)))))
+         (ok (and (= (len pending-after-restart) 3)
+                  (cdr dup-retry) ; duplicate op #1 MUST report replayed=true!
+                  (= left-pending 0)
+                  (check-snap (st/dbengine-snap (car dup-retry)) 11 14 1 1 t)
+                  (check-snap (st/dbengine-snap (offlinedevice-eng ios-synced)) 11 14 1 1 t)
+                  (check-snap (st/dbengine-snap (offlinedevice-eng and-final)) 11 14 1 1 t)
+                  (check-snap (st/dbengine-snap (offlinedevice-eng web-final)) 11 14 1 1 t)
+                  (= (sy/synccursor-last-seq (offlinedevice-cur ios-synced)) 5)
+                  (= (sy/synccursor-last-seq (offlinedevice-cur and-final)) 5)
+                  (= (sy/synccursor-last-seq (offlinedevice-cur web-final)) 5))))
+    (if ok
+      (progn
+        (print (cat "[PASS] alienpic/mvc/run_offline_sync: offline 3-op outbox + cold restart + duplicate retry + 3-device convergence (seq=5) in " (str dt-us) " us"))
+        0)
+      (progn (print-err "[FAIL] alienpic/mvc/run_offline_sync convergence check failed") 1))))

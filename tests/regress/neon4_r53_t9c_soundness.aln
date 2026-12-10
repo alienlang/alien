@@ -1,0 +1,581 @@
+;; regress: modes=o1,noa64
+;; Regression for Round 53/55 (Neon-Rev4) T9C trait soundness fixes in alien-lean and alien-verify:
+;; 1. alien-lean: closes all 16 caller-TV bypasses across if/cond/case/match/and/or/when, bind/mv-let,
+;;    direct lambdas, at/nth/cdr, unknown-typed operands to fx=/</cat/plain/struct/data ops, concrete
+;;    non-receiver trait/generic parameters, and -> b 0; accepts bare nil at bool receiver and (list any).
+;; 2. alien-verify: closes concrete non-receiver trait/generic params, plain-def calls, typed let/bind
+;;    relabeling, fx< on caller TVs, incompatible generic returns (incl. -> b 0), while accepting (h (if c x 0)).
+
+;; Shared prefix: Ord on i64/bool/str and Sh on i64 only.
+(def- pre () -> str
+  (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) "
+       "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) "
+       "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0))) "
+       "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 0)) "
+       "(trait (Sh b) (shw ((x b)) -> i64)) "
+       "(impl (Sh i64) (def shw ((x i64)) -> i64 1)) "))
+
+;; Compiler-rejected programs that both alien-lean and alien-verify must refuse.
+(def- both-negs () -> (list str)
+  (list
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx= (car (list x)) 0) t)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (cat (car (list x)) \"a\") \"a\")) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (< (car (list x)) 1) t)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h (car (list x))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box (car (list x)))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Box (v i64)) (def (bad (b Sh)) ((x b) (bx Box)) -> i64 (cmp (Box-v (Box-with-v bx (car (list x)))) 0)) (def top ((bx Box)) -> i64 (bad 5 bx))")
+    (cat (pre) "(trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64)) (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k)) (def (bad (b Sh)) ((x b)) -> i64 (cmp2 1 x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (gk (a Ord)) ((x a) (k i64)) -> i64 (cmp x x)) (def (bad (b Sh)) ((x b)) -> i64 (gk 1 x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) x)) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 x) (def top () -> i64 (bad 5))")
+    ;; Round 55 (Opus R54 MED-1): branching returns, wrapped calls, typed bind/mv-let, direct lambda, -> b 0, fx<.
+    (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (if c x 0)) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (cond (c x) (t 0))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> i64 (case k (1 x) (else 0))) (def top () -> i64 (bad 5 1))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (and t x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (or nil x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (if c (progn x) 0)) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 ((lambda ((v i64)) v) x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (bind ((u i64) (w i64)) (values x x) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (mv-let ((u i64) (w i64)) (values x x) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (or nil x))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (bind (u) (values x) (h u))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (data (Opt a) (Som (v a)) (Non)) (def (bad (b Sh)) ((x b)) -> i64 (match (Som x) ((Som y) (h y)) (Non 0))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (at (vec x) 0))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (nth 0 (list x)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (cdr (cons 1 x)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b 0) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (if (fx< x 1) 1 0)) (def top () -> i64 (bad 5))")
+    ;; Round 57 (Opus R56 MED-1): wrapped concrete returns at TV return and module-qualified callees.
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (progn 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (fx+ 0 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> (list b) (list 0)) (def top () -> i64 (len (bad 5)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> (? b) 7) (def top () -> i64 (if (null (bad 5)) 0 1))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> b (if c x 0)) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(module mm (export h) (def h ((v i64)) -> i64 v)) (import mm) (def (bad (b Sh)) ((x b)) -> i64 (progn (mm/h x) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(module mm (export h) (def h ((v i64)) -> i64 v)) (import mm :as q) (def (bad (b Sh)) ((x b)) -> i64 (progn (q/h x) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(module mm (export Pt make-Pt Pt-x) (struct Pt (x i64))) (import mm) (def (bad (b Sh)) ((x b)) -> i64 (progn (mm/make-Pt x) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(trait (Ord3 a) (cmp3 ((x a) (k (list any))) -> i64)) (impl (Ord3 i64) (def cmp3 ((x i64) (k (list any))) -> i64 0)) (def (bad (b Sh)) ((x b)) -> i64 (cmp3 1 (list x))) (def top () -> i64 (bad 5))")))
+
+;; Well-typed controls that both alien-lean and alien-verify must accept.
+(def- both-poss () -> (list str)
+  (list
+    (cat (pre) "(def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil)) (def top ((w (list i64))) -> i64 (good w))")
+    (cat (pre) "(def (good (b Ord)) ((x b)) -> i64 (let (((u b) x)) (cmp u u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64)) (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k)) (def (good (b Sh)) ((x b) (k i64)) -> i64 (cmp2 1 k)) (def top () -> i64 (good 5 3))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool)) -> i64 (h (if c x 0))) (def top () -> i64 (good 5 t))")
+    ;; Round 57 (Opus R56 LOW-1): gradual-join controls across cond, case, and nested if.
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool)) -> i64 (h (cond (c x) (t 0)))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (k i64)) -> i64 (h (case k (1 x) (else 0)))) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool) (d bool)) -> i64 (h (if c x (if d x 0)))) (def top () -> i64 (good 5 t t))")))
+
+;; Well-typed controls that alien-lean must accept (Opus R54 MED-1, R56 LOW-1).
+(def- lean-poss () -> (list str)
+  (list
+    (cat (pre) "(def (gk (a Ord)) ((x a) (k (list any))) -> i64 (cmp x x)) (def (good (b Sh)) ((x b)) -> i64 (gk 1 (list x))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h (get (put (map) \"k\" x) \"k\"))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h (or x 0))) (def top () -> i64 (good 5))")
+    ;; Lean keeps h's i64 guard (nil yields err, no typed companion); native verify rightly rejects this branch.
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool)) -> i64 (h (if c x nil))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (ap (lambda () x))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (m (map str any))) -> i64 (h (get (put m \"k\" x) \"k\"))) (def top ((m (map str any))) -> i64 (good 5 m))")
+    ;; R60 controls (MED-1/MED-3): gradual vec/list joins, truthiness narrowing, and function type aliases.
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (x b)) -> b (if o o x)) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(type Th (fn () any)) (def ap ((f Th)) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (ap (lambda () x))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (ap (if c (vec x) nil))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hl ((v (list any))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (hl (if c (list x) nil))) (def top () -> i64 (good 5 t))")))
+
+;; R58 negatives: structural dynamic compatibility, concrete return evidence and concrete numeric/index slots.
+(def- r58-negs () -> (list str)
+  (list
+    ;; Invalid shape fits neither a dynamic container slot nor a callback's concrete parameter.
+    (cat (pre) "(def h ((f (fn (i64) any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (h x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((f (fn (i64) any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (h (lambda ((v b)) v))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v (list any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (h x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v (vec (fn () any)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (h (vec x))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Box (f (fn () any))) (def (bad (b Sh)) ((x b)) -> i64 (progn (make-Box x) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(module mm (export h) (def h ((f (fn () any))) -> i64 0)) (import mm) (def (bad (b Sh)) ((x b)) -> i64 (mm/h x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> (list any) x) (def top () -> i64 (len (bad 5)))")
+    (cat (pre) "(def h ((v (list any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (h (let ((y x)) y))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (bind ((g (fn () any)) (w i64)) (values x 1) w)) (def top () -> i64 (bad 5))")
+    ;; Concretely instantiated calls and their projected components cannot produce a caller TV.
+    (cat (pre) "(def (idc (a Sh)) ((y a)) -> a y) (def (bad (b Sh)) ((x b)) -> b (idc 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (idu a) ((y a)) -> a y) (def (bad (b Sh)) ((x b)) -> b (let ((u (idu 0))) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def (bad (b Sh)) ((x b)) -> (Opt b) (Som 0)) (def top () -> i64 (match (bad 5) ((Som y) 1) (Non 0)))")
+    (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def (bad (b Sh)) ((x b) (o (Opt i64))) -> b (match o ((Som y) y) (Non x))) (def top () -> i64 (bad 5 (Som 1)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (bind (u w) (values x 0) w)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> (list b) (list x 0)) (def top () -> i64 (len (bad 5)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (vec-len (vec x))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (v (vec i64))) -> i64 (progn (vec-ref v x) 0)) (def top ((v (vec i64))) -> i64 (bad 5 v))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (progn (/ x 2) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (progn (mod x 2) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (progn (fx/ x 2) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (progn (fxmod x 2) 0)) (def top () -> i64 (bad 5))")))
+
+;; R58 controls: scalar results, lexical match joins and plain parametric results.
+(def- r58-poss () -> (list str)
+  (list
+    (cat (pre) "(def (good (b Sh)) ((v (vec b))) -> i64 (fx+ (vec-len v) 1)) (def top ((v (vec i64))) -> i64 (good v))")
+    (cat (pre) "(def (good (b Ord)) ((v (vec b))) -> i64 (if (fx> (vec-len v) 0) (cmp (vec-ref v 0) (vec-ref v 0)) 0)) (def top ((v (vec i64))) -> i64 (good v))")
+    (cat (pre) "(def (good (b Sh)) ((xs (list b))) -> bool (fx= (length xs) 0)) (def top ((w (list i64))) -> i64 (if (good w) 1 0))")
+    (cat (pre) "(def (good (b Sh)) ((xs (list b))) -> bool (< (length xs) 3)) (def top () -> i64 (if (good (list 5)) 1 0))")
+    (cat (pre) "(def (good (b Sh)) ((m (map str b))) -> bool (has m \"k\")) (def top ((w (map str i64))) -> i64 (if (good w) 1 0))")
+    (cat (pre) "(def (good (b Sh)) ((x b)) -> bool (stringp x)) (def top () -> i64 (if (good 5) 1 0))")
+    (cat (pre) "(def (good (b Sh)) ((x b)) -> bool (functionp x)) (def top () -> i64 (if (good 5) 1 0))")
+    (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (o (Opt i64))) -> i64 (h (match o ((Som y) x) (Non 0)))) (def top () -> i64 (good 5 (Som 1)))")
+    (cat (pre) "(def (k0 a) ((y a)) -> i64 0) (def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h (k0 x))) (def top () -> i64 (good 5))")))
+
+;; R60 negatives: list/opt nil joins, builtin argument/result/container slots, and non-narrowed nullable returns.
+(def- r60-negs () -> (list str)
+  (list
+    ;; MED-1: (list b) joined with nil or empty list stays (list b), never any.
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (ap (if c (list x) nil))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((xs (list b)) (c bool)) -> i64 (ap (if c xs nil))) (def top ((w (list i64))) -> i64 (bad w t))")
+    (cat (pre) "(def ap ((f (list (fn () any)))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (ap (if c (list x) nil))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(struct S (f (fn () any))) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (progn (make-S (if c (list x) nil)) 0)) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(module mm (export ap) (def ap ((f (fn () any))) -> i64 0)) (import mm) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (mm/ap (if c (list x) nil))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def hli ((v (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hli (if c (list x) nil))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def hli ((v (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hli (if c (list x) (list)))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((xs (list b))) -> i64 (ap (append xs (list)))) (def top ((w (list i64))) -> i64 (bad w))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (ap (append (cons x nil) nil))) (def top () -> i64 (bad 5))")
+    ;; MED-2: builtin arg/result slots, container updates, and or/and/if2/case/match/opt joins.
+    (cat (pre) "(impl (Sh str) (def shw ((x str)) -> i64 2)) (def (bad (b Sh)) ((x b) (a1 i64)) -> i64 (progn (byte x a1) 0)) (def top ((a1 i64)) -> i64 (bad \"s\" a1))")
+    (cat (pre) "(impl (Sh str) (def shw ((x str)) -> i64 2)) (def (bad (b Sh)) ((x b)) -> i64 (progn (string-to-symbol x) 0)) (def top () -> i64 (bad \"s\"))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (a0 (vec i64)) (a2 i64)) -> i64 (progn (vec-get-or a0 x a2) 0)) (def top ((a0 (vec i64)) (a2 i64)) -> i64 (bad 5 a0 a2))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (a0 (pvec i64)) (a2 i64)) -> i64 (progn (pvec-get-or a0 x a2) 0)) (def top ((a0 (pvec i64)) (a2 i64)) -> i64 (bad 5 a0 a2))")
+    (cat (pre) "(def hl ((v (list any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hl (or x x))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hl ((v (list any))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hl (and t x))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hl ((v (list any))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hl (if c x))) (def top () -> i64 (bad 5 t))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (cadr (list 0 0))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (byte \"a\" 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (xs (list b))) -> (list b) (append xs (list 0))) (def top ((w (list i64))) -> i64 (len (bad 5 w)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (m (map str b))) -> (map str b) (put m \"k\" 0)) (def top ((w (map str i64))) -> i64 (map-len (bad 5 w)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (v (vec b))) -> (vec b) (vec-set v 0 0)) (def top ((w (vec i64))) -> i64 (vec-len (bad 5 w)))")
+    (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (bad (b Sh)) ((x b) (m (map str i64)) (c bool)) -> i64 (hm (if c (put m \"k\" x) m))) (def top ((w (map str i64))) -> i64 (bad 5 w t))")
+    (cat (pre) "(def hv ((v (vec i64))) -> i64 0) (def (bad (b Sh)) ((x b) (v (vec i64)) (c bool)) -> i64 (hv (if c (vec-set v 0 x) v))) (def top ((w (vec i64))) -> i64 (bad 5 w t))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((x b) (o (? b)) (c bool)) -> i64 (ap (if c o nil))) (def top () -> i64 (bad 5 1 t))")
+    (cat (pre) "(def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((x b) (k i64)) -> i64 (ap (case k (1 (list x)) (t nil)))) (def top () -> i64 (bad 5 1))")
+    (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def ap ((f (fn () any))) -> i64 0) (def (bad (b Sh)) ((x b) (o (Opt i64))) -> i64 (ap (match o ((Som y) (list x)) (Non nil)))) (def top () -> i64 (bad 5 (Som 1)))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> b (cond (c x))) (def top () -> i64 (bad 5 t))")
+    ;; MED-3 negatives: un-narrowed optional and wrong-branch narrowing must remain rejected.
+    (cat (pre) "(def (bad (b Sh)) ((o (? b)) (x b) (c bool)) -> b (if c x o)) (def top () -> i64 (bad 1 5 t))")
+    (cat (pre) "(def (bad (b Sh)) ((o (? b)) (x b)) -> b (if (null o) o x)) (def top () -> i64 (bad 1 5))")))
+
+;; R60 controls: nullable narrowing variants and type-alias expansion accepted by both tools.
+(def- r60-poss () -> (list str)
+  (list
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (x b)) -> b (if (null o) x o)) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (x b)) -> b (cond ((null o) x) (t o))) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (x b)) -> b (if (not (null o)) o x)) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (xs (list b))) -> (list b) (if (null o) xs (cons o xs))) (def top ((w (list i64))) -> i64 (len (good 1 w)))")
+    (cat (pre) "(def (good (b Sh)) ((o (? b)) (x b)) -> (vec b) (if (null o) (vec x) (vec o))) (def top () -> i64 (vec-len (good 1 5)))")
+    (cat (pre) "(struct (Box a) (v a)) (def (good (b Sh)) ((o (? b)) (x b)) -> (Box b) (if (null o) (make-Box x) (make-Box o))) (def top () -> i64 (Box-v (good 1 5)))")
+    (cat (pre) "(type (L a) (list a)) (def (good (b Sh)) ((x b)) -> (L b) (list x)) (def top () -> i64 (len (good 5)))")
+    (cat (pre) "(type (O a) (? a)) (def (good (b Sh)) ((x b)) -> (O b) nil) (def top () -> i64 (if (null (good 5)) 0 1))")
+    (cat (pre) "(type (Id a) a) (def (good (b Sh)) ((x b)) -> (Id b) x) (def top () -> i64 (good 5))")))
+
+;; R63 negatives: MED-1 fn-valued joins, MED-2 case fallthrough & list-head-or, LOW-1 alias bomb, LOW-2 T12.
+(def- r63-negs () -> (list str)
+  (let ((bomb "(type (D0 a) (pair a a)) (type (D1 a) (D0 (D0 a))) (type (D2 a) (D1 (D1 a))) (type (D3 a) (D2 (D2 a))) (type (D4 a) (D3 (D3 a))) (type (D5 a) (D4 (D4 a))) "))
+    (list
+      ;; MED-1: function-valued joins at concrete (fn ...) slots across forms, arm kinds, and call sites.
+      (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (if c (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def hf ((f (fn (i64) i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (if c (lambda ((y b)) 0) (lambda ((y i64)) 0)))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (let ((g (lambda () x))) (hf (if c g (lambda () 0))))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(struct Sf (f (fn () i64))) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (progn (make-Sf (if c (lambda () x) (lambda () 0))) 0)) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(struct Sf (f (fn () i64))) (def (bad (b Sh)) ((x b) (s Sf) (c bool)) -> i64 (progn (Sf-with-f s (if c (lambda () x) (lambda () 0))) 0)) (def top () -> i64 (bad 5 (make-Sf (lambda () 0)) t))")
+      (cat (pre) "(data Df (MkF (f (fn () i64)))) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (progn (MkF (if c (lambda () x) (lambda () 0))) 0)) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def (gf (a Sh)) ((v a) (f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (gf x (if c (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(type F (fn () i64)) (def hf ((f F)) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (if c (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def hf ((f (fn () (list i64)))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (if c (lambda () (list x)) (lambda () nil)))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> (fn () b) (lambda () (if c x 0))) (def top () -> i64 (progn (bad 5 t) 0))")
+      (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (cond (c (lambda () x)) (t (lambda () 0))))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (k i64)) -> i64 (hf (case k (1 (lambda () x)) (else (lambda () 0))))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (o (Opt i64))) -> i64 (hf (match o ((Som y) (lambda () x)) (Non (lambda () 0))))) (def top () -> i64 (bad 5 (Som 1)))")
+      (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hf (or (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (let (((f (fn (i64) i64)) (if c (lambda ((y b)) 0) (lambda ((y i64)) 0)))) 0)) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(def hf ((f (fn () (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b) (c bool)) -> i64 (hf (if c (lambda () (lambda () x)) (lambda () (lambda () 0))))) (def top () -> i64 (bad 5 t))")
+      (cat (pre) "(type Col (or 'r 'g)) (def hf ((f (fn () i64))) -> i64 0) (def (bad (b Sh)) ((x b) (c Col)) -> i64 (hf (case c (r (lambda () x)) (g (lambda () 0))))) (def top () -> i64 (bad 5 'r))")
+      ;; MED-2: non-exhaustive case at TV-typed returns and list-head-or on bare TV / bad default.
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (case k (1 x))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (let ((z 1)) (case k (1 x)))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (progn 1 (case k (1 x)))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (bind (u) (values 1) (case k (1 x)))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(data (Opt a) (Som (v a)) (Non)) (def (bad (b Sh)) ((x b) (k i64) (o (Opt i64))) -> b (match o ((Som y) (case k (1 x))) (Non x))) (def top () -> i64 (bad 5 1 (Som 1)))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (let (((y b) (case k (1 x)))) y)) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> (vec b) (case k (1 (vec x)))) (def top () -> i64 (vec-len (bad 5 1)))")
+      (cat (pre) "(struct (Bx a) (v a)) (def (bad (b Sh)) ((x b) (k i64)) -> (Bx b) (case k (1 (make-Bx x)))) (def top () -> i64 (Bx-v (bad 5 1)))")
+      "(trait (Sh b) (shw ((x b)) -> i64)) (impl (Sh bool) (def shw ((x bool)) -> i64 1)) (def (bad (b Sh)) ((x b) (k i64)) -> b (case k (1 x))) (def top () -> i64 (if (bad t 1) 1 0))"
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (case k (1 x) (otherwise x))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (k i64)) -> b (case k (1 x) (:else x))) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (progn (list-head-or x 0) 0)) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def (bad (b Sh)) ((xs (list b))) -> b (list-head-or xs 0)) (def top ((w (list i64))) -> i64 (bad w))")
+      ;; LOW-1 alias bomb & LOW-2 / MED-3 boundary negatives.
+      (cat (pre) bomb "(def (bad (b Sh)) ((x b) (y (D5 i64))) -> i64 0) (def top () -> i64 0)")
+      (cat (pre) "(type Pz (i64 b (> b 0))) (def h ((v Pz)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h x)) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (a any)) -> b (if (null a) a x)) (def top () -> i64 (bad 5 1))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool)) -> b (let (((u (or b i64)) (if c x 1))) (if (fixnump u) x u))) (def top () -> i64 (bad 5 t))"))))
+
+;; Builds a 20-step linear parameterized type alias chain for D03 deep-chain testing.
+(def- alias-chain-20 ((i i64) (acc str)) -> str
+  (if (fx> i 20)
+    acc
+    (let ((rhs (if (fx= i 0) "a" (cat "(A" (str (fx- i 1)) " a)"))))
+      (alias-chain-20 (fx+ i 1) (cat acc "(type (A" (str i) " a) " rhs ") ")))))
+
+;; R63 controls accepted by both tools: bound/var fn joins, non-exhaustive list args, narrowing, deep aliases, T12.
+(def- r63-poss () -> (list str)
+  (list
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (let ((g1 (lambda () x)) (g2 (lambda () 0))) (hf (if c g1 g2)))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (let ((f (if c (lambda () x) (lambda () 0)))) (hf f))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> (fn () i64) (let ((f (if c (lambda () x) (lambda () 0)))) f)) (def top () -> i64 (progn (good 5 t) 0))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> (fn () b) (let ((f (if c (lambda () x) (lambda () 0)))) f)) (def top () -> i64 (progn (good 5 t) 0))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> (fn () b) (let ((f (lambda () (if c x 0)))) f)) (def top () -> i64 (progn (good 5 t) 0))")
+    (cat (pre) "(def hv ((v (vec (fn () i64)))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (hv (vec (if c (lambda () x) (lambda () 0))))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> i64 (let ((y (if c x 0))) y)) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (k i64)) -> b (case k (1 x) (else x))) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def hl ((v (list i64))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (hl (cond (c (list x))))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hl ((v (list i64))) -> i64 0) (def (good (b Sh)) ((x b) (k i64)) -> i64 (hl (case k (1 (list x))))) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def (good (b Sh)) ((o (? (? b))) (x b)) -> b (if (null o) x o)) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> b (let (((u (or b str)) (if c x \"s\"))) (if (stringp u) x u))) (def top () -> i64 (good 5 t))")
+    (cat (pre) (alias-chain-20 0 "") "(def (good (b Sh)) ((x b)) -> (A20 b) x) (def top () -> i64 (good 5))")
+    (cat (pre) "(type Pz (i64 b (> b 0))) (def h ((v Pz)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h 1)) (def top () -> i64 (good 5))")
+    (cat (pre) "(type Pz (i64 b (> b 0))) (type Sm (Pz b (< b 100))) (def h ((v Sm)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h 1)) (def top () -> i64 (good 5))")
+    (cat (pre) "(type Col (or 'r 'g)) (def (good (b Sh)) ((x b) (c Col)) -> b (case c (r x) (g x))) (def top () -> i64 (good 5 'r))")
+    (cat (pre) "(def (good (b Sh)) ((xs (list b)) (x b)) -> b (list-head-or xs x)) (def top ((w (list i64))) -> i64 (good w 5))")))
+
+;; R63 controls accepted by alien-lean (gradual map get, or returns, non-exhaustive args, falsy any, nested opt).
+(def- r63-lean-poss () -> (list str)
+  (list
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((m (map str b))) -> i64 (h (get m \"k\"))) (def top ((m (map str i64))) -> i64 (good m))")
+    (cat (pre) "(def (good (b Sh)) ((m (map str b))) -> i64 (get m \"k\")) (def top ((m (map str i64))) -> i64 (good m))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool)) -> i64 (h (cond (c x)))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (k i64)) -> i64 (h (case k (1 x)))) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def (good (b Sh)) ((x b)) -> i64 (or x 0)) (def top () -> i64 (good 5))")
+    (cat (pre) "(def (good (b Sh)) ((x b)) -> b (or x 0)) (def top () -> i64 (good 5))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> i64 (if c (or x 0) 0)) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> b (if c (or x 0) x)) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (a any)) -> b (if a x a)) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def (good (b Sh)) ((o (? (? b))) (x b)) -> b (if o o x)) (def top () -> i64 (good 1 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (let ((g1 (lambda () x)) (g2 (lambda () 0))) (hf (or g1 g2)))) (def top () -> i64 (good 5))")))
+
+;; R65 negatives: Opus R64 HIGH-1 (let-any laundering), MED-1 (mixed fn containers), LOW-1 (call-sub & let-cons bombs).
+(def- r65-negs () -> (list str)
+  (list
+    ;; HIGH-1: bare `any`, aliases of `any`, `(? any)`, and `any`-containing unions in let/let* keep RHS flow type.
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((u any) x)) (h u))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let* (((u any) x)) (h u))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((u (? any)) x)) (h u))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(type AnyT any) (def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((u AnyT) x)) (h u))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (let (((u any) x)) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Si (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (let (((u any) x)) (progn (make-Si u) 0))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> b (let (((u any) 0)) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((u (or i64 any)) x)) (h u))) (def top () -> i64 (bad 5))")
+    ;; MED-1: heterogeneous fn-valued list/vec/reverse/tuple literals at concrete fn-container slots.
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hlf (list (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hlf (list (lambda () 0) (lambda () x)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hvf ((fs (vec (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hvf (vec (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hlf1 ((fs (list (fn (i64) i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hlf1 (list (lambda ((y b)) 0) (lambda ((y i64)) 0)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def htf ((p (tuple (fn () i64) (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (htf (vec (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Sl (fs (list (fn () i64)))) (def (bad (b Sh)) ((x b)) -> i64 (progn (make-Sl (list (lambda () x) (lambda () 0))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hlf (reverse (list (lambda () x) (lambda () 0))))) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (let (((fs (list (fn () i64))) (list (lambda () x) (lambda () 0)))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def hla ((fs (list (fn () any)))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hla (list (lambda () x) (lambda () 0)))) (def top () -> i64 (bad 5))")
+    ;; LOW-1: nested generic call-result substitution and let* cons doubling fail closed within 4096-node budget.
+    (cat (pre) "(def (dup a) ((v a)) -> (pair a a) (cons v v)) (def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup 1)))))))))))))))) (def top () -> i64 0)")
+    (cat (pre) "(def (dup a) ((v a)) -> (pair a a) (cons v v)) (def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup x)))))))))))))))) (def top () -> i64 0)")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let* ((x0 x) (x1 (cons x0 x0)) (x2 (cons x1 x1)) (x3 (cons x2 x2)) (x4 (cons x3 x3)) (x5 (cons x4 x4)) (x6 (cons x5 x5)) (x7 (cons x6 x6)) (x8 (cons x7 x7)) (x9 (cons x8 x8)) (x10 (cons x9 x9)) (x11 (cons x10 x10)) (x12 (cons x11 x11))) (h x12))) (def top () -> i64 0)")))
+
+;; R65 controls accepted by both tools: gradual let-any over joins, nested list/vec widening, H06/H16/H20, N06, J14.
+(def- r65-poss () -> (list str)
+  (list
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (y i64)) -> i64 (let (((u any) y)) (h u))) (def top () -> i64 (good 5 1))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (c bool)) -> i64 (let (((u any) (if c x 0))) (h u))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (hlf (if c (list (lambda () x)) (list (lambda () 0))))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (good (b Sh)) ((x b) (c bool)) -> i64 (hlf (list (lambda () (if c x 0))))) (def top () -> i64 (good 5 t))")
+    (cat (pre) "(def hllf ((fs (list (list (fn () i64))))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hllf (list (list (lambda () x)) (list (lambda () 0))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hlli ((xs (list (list i64)))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hlli (list (list x) (list 0)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hvvi ((xs (vec (vec i64)))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hvvi (vec (vec x) (vec 0)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def (good (b Sh)) ((x b)) -> (list (list i64)) (list (list x) (list 0))) (def top () -> i64 (len (good 5)))")
+    (cat (pre) "(def (good (b Sh)) ((x b) (c bool)) -> i64 (let (((f (fn () i64)) (with-arena (if c (lambda () x) (lambda () 0))))) 0)) (def top () -> i64 (good 5 t))")))
+
+;; R65 controls accepted by alien-lean: G07-G10/G16, L34, A20, H22, H24, E11.
+(def- r65-lean-poss () -> (list str)
+  (list
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (let (((u (list any)) (list x))) (hli u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hvi ((xs (vec i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (let (((u (vec any)) (vec x))) (hvi u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (bind ((u any) (w i64)) (values x 1) (h u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (mv-let ((u any) (w i64)) (values x 1) (h u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 ((lambda ((u any)) (h u)) x)) (def top () -> i64 (good 5))")
+    (cat (pre) "(trait (Ap a) (apf ((x a) (f (fn () i64))) -> i64)) (impl (Ap i64) (def apf ((x i64) (f (fn () i64))) -> i64 0)) (def (good (b Sh) (c2 Ap)) ((x b) (y c2) (c bool)) -> i64 (apf y (if c (lambda () x) (lambda () 0)))) (def top () -> i64 (good 5 1 t))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b) (m (map str (list i64)))) -> i64 (hli (append (get m \"k\") (list x)))) (def top ((m (map str (list i64)))) -> i64 (good 5 m))")
+    (cat (pre) "(def hmf ((m (map str (fn () i64)))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hmf (put (put (map) \"a\" (lambda () x)) \"b\" (lambda () 0)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (car (list (lambda () x) (lambda () 0))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (lambda () -> any x))) (def top () -> i64 (good 5))")))
+
+;; R67 negatives: Opus R66 MED-1 (append fixed-elem retention), MED-2 (tuple/pair projection literals), LOW-1 (deep append).
+(def- r67-negs () -> (list str)
+  (list
+    ;; MED-1: gradual operand after a fixed element never erases element type to `any` (gen_a + gen_a2 + H2/J2).
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (m (map str any))) -> i64 (hli (append (list x) (get m \"k\")))) (def top ((m (map str any))) -> i64 (bad 5 m))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (ys list)) -> i64 (hli (append (list x) ys))) (def top ((ys list)) -> i64 (bad 5 ys))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (m (map str any))) -> i64 (hli (append (list 0) (get m \"k\") (list x)))) (def top ((m (map str any))) -> i64 (bad 5 m))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (ws (list any))) -> i64 (hli (append (list x) ws))) (def top ((ws (list any))) -> i64 (bad 5 ws))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (m (map str any))) -> i64 (hli (append (list x) (list (get m \"k\"))))) (def top ((m (map str any))) -> i64 (bad 5 m))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b) (m (map str any))) -> i64 (h (car (append (list x) (get m \"k\"))))) (def top ((m (map str any))) -> i64 (bad 5 m))")
+    ;; MED-2: container literals mixing caller TV with tuple/pair projections fail closed at all 5 sites.
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> i64 (hli (list x (vec-ref tp 0)))) (def top ((tp (tuple i64 str))) -> i64 (bad 5 tp))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> (list i64) (list x (vec-ref tp 0))) (def top ((tp (tuple i64 str))) -> i64 (len (bad 5 tp)))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (bad (b Sh)) ((x b) (tp (tuple (fn () i64) str))) -> i64 (hlf (list (lambda () x) (vec-ref tp 0)))) (def top ((tp (tuple (fn () i64) str))) -> i64 (bad 5 tp))")
+    (cat (pre) "(def hvi ((xs (vec i64))) -> i64 0) (def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> i64 (hvi (vec x (vec-ref tp 0)))) (def top ((tp (tuple i64 str))) -> i64 (bad 5 tp))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> i64 (hli (list x (at tp 0)))) (def top ((tp (tuple i64 str))) -> i64 (bad 5 tp))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (pr (pair i64 i64))) -> i64 (hli (list x (nth 0 pr)))) (def top ((pr (pair i64 i64))) -> i64 (bad 5 pr))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (pl (pair i64 (list i64)))) -> i64 (hli (list x (nth 1 pl)))) (def top ((pl (pair i64 (list i64)))) -> i64 (bad 5 pl))")
+    (cat (pre) "(def (gc (a Sh)) ((v a) (fs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> i64 (gc x (list x (vec-ref tp 0)))) (def top ((tp (tuple i64 str))) -> i64 (bad 5 tp))")
+    (cat (pre) "(def (bad (b Sh)) ((x b) (tp (tuple i64 str))) -> i64 (let (((fs (vec i64)) (vec x (vec-ref tp 0)))) 0)) (def top ((tp (tuple i64 str))) -> i64 (bad 5 tp))")
+    ;; LOW-1: 28-level nested append finishes in linear time instead of 2^28 re-typing.
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hli (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (list x) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)))) (def top () -> i64 (bad 5))")))
+
+;; R67 controls accepted by both tools: LOW-2 mod gradual return (K2_23).
+(def- r67-poss () -> (list str)
+  (list
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (list x (mod 5 2)))) (def top () -> i64 (good 5))")))
+
+;; R67 controls accepted by alien-lean: LOW-2 het-list projections, bigint, lit-map, lam-(list any), deep append ok, car of het append.
+(def- r67-lean-poss () -> (list str)
+  (list
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (cadr (list (lambda () 0) (lambda () x))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (nth 1 (list (lambda () 0) (lambda () x))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (at (vec (lambda () 0) (lambda () x)) 1))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hlf ((fs (list (fn () i64)))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hlf (cdr (list (lambda () 0) (lambda () x))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (list x 9223372036854775807))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hm ((m (map str any))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hm (put (put (map) \"k\" x) \"j\" 0))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () (list i64)))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hf (lambda () -> (list any) (list x)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (list x (int \"5\")))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def k () 0) (def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (list x (k)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hf ((f (fn () i64))) -> i64 0) (def (good (b Sh)) ((x b) (m (map str any))) -> i64 (hf (car (append (list (lambda () x)) (get m \"k\"))))) (def top ((m (map str any))) -> i64 (good 5 m))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (append (list 1) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)) (list 0)))) (def top () -> i64 (good 5))")))
+
+;; Builds a depth-`k` `(if c ... ...)` expression tree for MED-1 budget fail-closed testing.
+(def- if-tree ((k i64)) -> str
+  (if (fx<= k 0)
+    "0"
+    (let ((sub (if-tree (fx- k 1))))
+      (cat "(if c " sub " " sub ")"))))
+
+;; Builds an `n`-deep `(h (h ... 0))` call chain for LOW-3 whole-audit budget / O(N) performance testing.
+(def- call-chain ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (call-chain (fx- n 1) (cat "(h " acc ")"))))
+
+;; R69 negatives: Opus R68 MED-1 (budget fail-closed let/bind), MED-2 (tuple vec-get-or), MED-3 (lambda-app sinks), LOW-1 (map alias).
+(def- r69-negs () -> (list str)
+  (let* ((t13 (if-tree 13))
+         (pad (cat "(u0 " t13 ") (u1 " t13 ")")))
+    (list
+      ;; MED-1: exhausting let/bind padding fails closed in both tools across return, if, cond, lambda-ret, and bind sites.
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> (fn (i64) i64) (let (" pad " (f (lambda ((z b)) 0))) f)) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> (fn (i64) i64) (if c g (let (" pad " (f (lambda ((z b)) 0))) f))) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> (fn (i64) i64) (cond (c (let (" pad " (f (lambda ((z b)) 0))) f)) (t g))) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> (fn () (fn (i64) i64)) (lambda () (let (" pad " (f (lambda ((z b)) 0))) f))) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> (fn (i64) i64) (bind (p q) (let (" pad ") (values (lambda ((z b)) 0) 1)) p)) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      (cat (pre) "(def (bad (b Sh)) ((x b) (c bool) (g (fn (i64) i64))) -> i64 (bind ((p (fn (i64) i64)) (q i64)) (let (" pad ") (values (lambda ((z b)) 0) 1)) 0)) (def top ((g (fn (i64) i64))) -> i64 (progn (bad 5 t g) 0))")
+      ;; MED-2: tuple vec-get-or checks default against slot and preserves slot type instead of joining to `any`.
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 0 0)))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp -2 \"s\")))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 0 nil)))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def hs ((v str)) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (hs (vec-get-or tp 1 0)))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 1 \"s\")))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 7 x)))) (def top () -> i64 (bad 5))")
+      ;; MED-3: direct lambda application + container sinks (cons, append, put, vec-set, car/nth/list-head-or).
+      (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (hli (cons ((lambda (z) z) x) (list 0)))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def (bad (b Sh)) ((x b)) -> (list i64) (append (list 0) (list ((lambda (z) z) x)))) (def top () -> i64 (len (bad 5)))")
+      (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (bad (b Sh)) ((x b) (m (map str i64))) -> i64 (hm (put m \"k\" ((lambda (z) z) x)))) (def top ((m (map str i64))) -> i64 (bad 5 m))")
+      (cat (pre) "(def hv ((v (vec i64))) -> i64 0) (def (bad (b Sh)) ((x b) (v (vec i64))) -> i64 (hv (vec-set v 0 ((lambda (z) z) x)))) (def top ((v (vec i64))) -> i64 (bad 5 v))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (car (cons ((lambda (z) z) x) (list 0))))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (list-head-or (cons ((lambda (z) z) x) (list 0)) 0))) (def top () -> i64 (bad 5))")
+      ;; LOW-1 (R66 LOW-3): aliases of inferred `(map)` refined by `put` in `let*` or generic call in `progn`.
+      (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (put m \"k\" x))) (hm m))) (def top () -> i64 (bad 5))")
+      (cat (pre) "(def (pk a) ((m (map str a)) (v a)) -> (map str a) (put m \"k\" v)) (def hm ((m (map str i64))) -> i64 0) (def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (pk m x) (hm m)))) (def top () -> i64 (bad 5))"))))
+
+;; R69 controls accepted by both tools: LOW-3 200-deep fixed-return call chain stays linear.
+(def- r69-poss () -> (list str)
+  (list
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 " (call-chain 200 "0") ") (def top () -> i64 (good 5))")))
+
+;; R69 controls accepted by alien-lean: MED-2 valid tuple vec-get-or, LOW-2 data ctors, Box any ret, car/cdr & vec-ref/vec-set het literals.
+(def- r69-lean-poss () -> (list str)
+  (list
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 1 0)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 1 nil)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp 7 0)))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b) (i i64)) -> i64 (let (((tp (tuple b i64)) (vec x 0))) (h (vec-get-or tp i 0)))) (def top () -> i64 (good 5 0))")
+    (cat (pre) "(data (Op a) (Sm a) (Nn)) (def ho ((o (Op any))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (ho (Sm x))) (def top () -> i64 (good 5))")
+    (cat (pre) "(data (Op a) (Sm a) (Nn)) (def ho ((o (Op i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (ho (Sm x))) (def top () -> i64 (good 5))")
+    (cat (pre) "(struct (Box a) (v a)) (def (good (b Sh)) ((x b)) -> (Box any) (make-Box x)) (def top () -> i64 (progn (good 5) 0))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h (car (cdr (list x 0))))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h (vec-ref (vec-set (vec x 0) 1 0) 0))) (def top () -> i64 (good 5))")
+    (cat (pre) "(def hli ((xs (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hli (reverse (cons ((lambda (z) z) x) (list 0))))) (def top () -> i64 (good 5))")))
+
+;; Builds an `n`-deep `(cons i ... nil)` list for LOW-2 single-pass budget testing.
+(def- cons-chain ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (cons-chain (fx- n 1) (cat "(cons " (str n) " " acc ")"))))
+
+;; Builds an `n`-deep `(let ((a_k ...)) a_k)` nest for LOW-2 single-pass budget testing.
+(def- let-chain ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (let-chain (fx- n 1) (cat "(let ((a" (str n) " " acc ")) a" (str n) ")"))))
+
+;; Builds an `n`-deep `(car (list ...))` nest for LOW-2 single-pass budget testing.
+(def- carlist-chain ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (carlist-chain (fx- n 1) (cat "(car (list " acc "))"))))
+
+;; Builds an `n`-deep `(vec-ref (vec ...) 0)` nest for LOW-2 single-pass budget testing.
+(def- vecref-chain ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (vecref-chain (fx- n 1) (cat "(vec-ref (vec " acc ") 0)"))))
+
+;; R71 negatives: Opus R70 MED-1 (unknown put/vec-set/map-merge), MED-2 (unknown *-get-or), MED-3 (functionp), LOW-1 (map alias).
+(def- r71-negs () -> (list str)
+  (let ((fnpre (cat (pre) "(def hf ((f (fn (i64) i64))) -> i64 0) (def hvf ((fs (vec (fn (i64) i64)))) -> i64 0) (def hmf ((m (map str (fn (i64) i64)))) -> i64 0) (def hm ((m (map str i64))) -> i64 0) ")))
+    (list
+      ;; MED-1: unknown inserted values keep container TV types instead of collapsing to nil.
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (b) i64))) (put (map) \"a\" (lambda ((q b)) 0)))) (hmf (put m \"k\" d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (b) i64))) (put (map) \"a\" (lambda ((q b)) 0)))) (hmf (map-put m \"k\" (lambda (q) q))))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((v (vec (fn (b) i64))) (vec (lambda ((q b)) 0)))) (hvf (vec-set v 0 d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((v (vec (fn (b) i64))) (vec (lambda ((q b)) 0)))) (hvf (put v 0 (lambda (q) q))))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> (vec (fn (i64) i64)) (let (((v (vec (fn (b) i64))) (vec (lambda ((q b)) 0)))) (vec-set v 0 d))) (def top () -> i64 (progn (bad 5 0) 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let* ((m (map)) (m2 (put m \"a\" (lambda ((q b)) 0))) (m3 (put m2 \"b\" (lambda (q) q)))) (hmf m3))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (b) i64))) (put (map) \"a\" (lambda ((q b)) 0)))) (hmf (map-merge m (put (map) \"k\" d))))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((v (vec (fn (b) i64))) (vec (lambda ((z b)) 0)))) (let ((f (lambda (q) (hvf (vec-set v 0 q))))) 0))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(data Bx (MkB v)) (def (bad (b Sh)) ((x b) (bx Bx)) -> i64 (match bx ((MkB d) (let (((v (vec (fn (b) i64))) (vec (lambda ((q b)) 0)))) (hvf (vec-set v 0 d)))))) (def top ((bx Bx)) -> i64 (bad 5 bx))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> (vec b) (let (((v (vec i64)) (vec 0))) (vec-set v 0 d))) (def top () -> i64 (progn (bad 5 0) 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((v (vec (fn (b) i64))) (vec (lambda ((q b)) 0)))) (progn (vec-set v 0 (lambda (q) q)) 0))) (def top () -> i64 (bad 5))")
+      ;; MED-2: unknown *-get-or defaults keep slot/element types and reject correlated `(lambda (q) q)`.
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (hf (vec-get-or tp 0 (lambda (q) q))))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (hf (vec-get-or tp 0 d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> (fn (i64) i64) (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (vec-get-or tp 0 (lambda (q) q)))) (def top () -> i64 (progn (bad 5) 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((tp (tuple i64 (fn (b) i64))) (vec 0 (lambda ((q b)) 0)))) (hf (vec-get-or tp -1 d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((v (vec (fn (b) i64))) (vec (lambda ((z b)) 0)))) (let ((f (lambda (q) (hf (vec-get-or v 0 q))))) 0))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (b) i64))) (put (map) \"a\" (lambda ((q b)) 0)))) (hf (get-or m \"k\" d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((l (list (fn (b) i64))) (list (lambda ((q b)) 0)))) (hf (list-head-or l d)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (progn (vec-get-or tp 0 (lambda (q) q)) 0))) (def top () -> i64 (bad 5))")
+      ;; MED-3: alien-lean never folds `functionp` on unguarded container reads, typed lets, or shadowed params.
+      (cat (pre) "(def (g (b Sh)) ((x b) (xs (list i64))) -> i64 (let ((y (car xs))) (if (functionp y) 1 0))) (def top ((xs (list i64))) -> i64 (g 5 xs))")
+      (cat (pre) "(def (g (b Sh)) ((x b) (xs (list i64))) -> i64 (let (((y i64) (car xs))) (if (functionp y) 1 0))) (def top ((xs (list i64))) -> i64 (g 5 xs))")
+      (cat (pre) "(def (g (b Sh)) ((x b) (xs (list i64))) -> i64 (let ((x (car xs))) (if (functionp x) 1 0))) (def top ((xs (list i64))) -> i64 (g 5 xs))")
+      ;; LOW-1: inferred `(map)` alias refinement across nested plain `let`, lambda body, trailing put, and `if` in `let*`.
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (let ((m2 (put m \"k\" x))) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (let ((f (lambda () (put m \"k\" x)))) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (hm m) (put m \"k\" x) 0)) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if t (put m \"k\" x) m))) (hm m))) (def top () -> i64 (bad 5))")
+      ;; Self-red-team extras: tuple vec-set/put slot preservation and inferred-map branch joins.
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (hf (vec-ref (vec-set tp 1 0) 0)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) d) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (hf (vec-ref (put tp 0 d) 0)))) (def top () -> i64 (bad 5 0))")
+      (cat fnpre "(def (bad (b Sh)) ((x b)) -> i64 (let (((tp (tuple (fn (b) i64) i64)) (vec (lambda ((q b)) 0) 0))) (progn (vec-set tp 0 (lambda (q) q)) 0))) (def top () -> i64 (bad 5))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (let* ((m (map)) (m2 (put (map) \"k\" x))) (hm (if c m m2)))) (def top () -> i64 (bad 5 t))")
+      (cat fnpre "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (let* ((m (map)) (m2 (put (map) \"k\" x))) (hm (if c m2 m)))) (def top () -> i64 (bad 5 t))"))))
+
+;; R71 controls accepted by both tools: LOW-2 300-elem cons, 300-deep let, 200-deep vec-ref, and guarded str functionp.
+(def- r71-poss () -> (list str)
+  (list
+    (cat (pre) "(def hl ((v (list i64))) -> i64 0) (def (good (b Sh)) ((x b)) -> i64 (hl " (cons-chain 300 "nil") ")) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h " (let-chain 300 "0") ")) (def top () -> i64 (good 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h " (vecref-chain 200 "0") ")) (def top () -> i64 (good 5))")
+    (cat (pre) "(impl (Sh str) (def shw ((x str)) -> i64 2)) (def (good (b Sh)) ((x b)) -> bool (functionp x)) (def top () -> i64 (if (good \"a\") 1 0))")))
+
+;; R71 controls accepted by alien-lean: LOW-2 carlist_200, LOW-3 append_r/litmap_put2, LOW-1 statement puts, MED-1/2 concrete controls.
+(def- r71-lean-poss () -> (list str)
+  (let ((fnpre (cat (pre) "(def hf ((f (fn (i64) i64))) -> i64 0) (def hlf ((fs (list (fn (i64) i64)))) -> i64 0) (def hvf ((fs (vec (fn (i64) i64)))) -> i64 0) (def hmf ((m (map str (fn (i64) i64)))) -> i64 0) (def hm ((m (map str i64))) -> i64 0) ")))
+    (list
+      (cat (pre) "(def h ((v i64)) -> i64 v) (def (good (b Sh)) ((x b)) -> i64 (h " (carlist-chain 200 "0") ")) (def top () -> i64 (good 5))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((l (list (fn (b) i64))) (list (lambda ((q b)) 0)))) (hlf (append (list d) l)))) (def top () -> i64 (good 5 0))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let* ((m (map)) (m2 (put m \"b\" d)) (m3 (put m2 \"a\" (lambda ((q b)) 0)))) (hmf m3))) (def top () -> i64 (good 5 0))")
+      (cat fnpre "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (put m \"k\" x) (hm m))) (def top () -> i64 (good 5))")
+      (cat fnpre "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (if t (put m \"k\" x) m) (hm m))) (def top () -> i64 (good 5))")
+      (cat fnpre "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (put m \"k\" x) (hm m)))) (def top () -> i64 (good 5))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((v (vec (fn (i64) i64))) (vec (lambda ((q i64)) 0)))) (hvf (vec-set v 0 d)))) (def top () -> i64 (good 5 0))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((tp (tuple (fn (i64) i64) i64)) (vec (lambda ((q i64)) 0) 0))) (hf (vec-get-or tp 0 (lambda (q) q))))) (def top () -> i64 (good 5 0))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (i64) i64))) (put (map) \"a\" (lambda ((q i64)) 0)))) (hmf (put m \"k\" d)))) (def top () -> i64 (good 5 0))")
+      (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (i64) i64))) (put (map) \"a\" (lambda ((q i64)) 0)))) (hf (get-or m \"k\" d)))) (def top () -> i64 (good 5 0))"))))
+
+;; R73 negatives rejected by both tools: Opus R72 MED-1 (parameterized functionp defs/ctors) and LOW-1 (map value-level aliases + statement vec order).
+(def- r73-negs () -> (list str)
+  (let ((mp (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (pk a) ((m (map str a)) (v a)) -> i64 0) (struct (Bx a) (v a)) (data (Op a) (Sm (v a)) (Nn)) ")))
+    (list
+      ;; MED-1: parameterized data constructors and generic defs named `functionp` must never fold to nil.
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def- (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(defun-local (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def (g (b Sh)) ((x b) (n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (g 5 3))")
+      ;; LOW-1: value-level inferred-map aliases across joins, containers, structs, ADTs, literal initializers, and statement vec order.
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m m))) (let (((mb (map str b)) m2)) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m (map)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (or m m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (cond ((null x) m) (t m)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (match (Sm 1) ((Sm y) m) (Nn m)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (let (((mb (map str b)) (vec-ref vv 0))) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (ll (list m))) (progn (pk (car ll) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (progn (pk (vec-get-or vv 0 m) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (bx (make-Bx m))) (progn (pk (Bx-v bx) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (o (Sm m))) (progn (match o ((Sm mm) (pk mm x)) (Nn 0)) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (if (null x) (map) (map)))) (progn (pk m x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (or nil (map)))) (progn (pk m x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (vec (hm m) (put m \"k\" x)) 0))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (let (((v2 (vec (map str b))) vv)) (hm m)))) (def top () -> i64 (bad 5))"))))
+
+;; R73 controls accepted by alien-lean: Opus R72 LOW-2 reversed statement vec/list order, generic idm, self-put, and un-folded functionp models.
+(def- r73-lean-poss () -> (list str)
+  (let ((mp (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (pk a) ((m (map str a)) (v a)) -> i64 0) (def (idm a) ((m (map str a))) -> (map str a) m) ")))
+    (list
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (vec (put m \"k\" x) (hm m)) 0))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (list (put m \"k\" x) (hm m)) 0))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (idm m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (put m \"k\" m) 0))) (def top () -> i64 (good 5))")
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))"))))
+
+;; Trims trailing LF/CR whitespace from a command's stdout without importing `sh`.
+(def- trim-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (trim-nl (sub s 0 (fx- n 1)))
+      s)))
+
+;; Runs alien-lean on one source and returns its exit code.
+(def- run-lean ((stem str) (src str)) -> i64 (!fs !exec)
+  (let* ((p (cat stem ".aln"))
+         (_w (write-file p (cat src "\n")))
+         (r (sys-exec (list "./build/alien-lean" "--file" p "--out" (cat stem ".lean")) "")))
+    (car r)))
+
+;; Runs alien-verify on one source and returns its exit code.
+(def- run-verify ((stem str) (src str)) -> i64 (!fs !exec)
+  (let* ((p (cat stem ".aln"))
+         (_w (write-file p (cat src "\n")))
+         (r (sys-exec (list "./build/alien-verify" "--file" p) "")))
+    (car r)))
+
+;; Counts rejections across a source list for tool runner `want-zero` (nil = expect reject, t = expect pass).
+(def- count-tool ((stem str) (xs (list str)) (use-lean bool) (want-zero bool) (n i64)) -> i64 (!fs !exec)
+  (if (null xs)
+    n
+    (let* ((rc (if use-lean (run-lean stem (car xs)) (run-verify stem (car xs))))
+           (ok (if want-zero (fx= rc 0) (fx= rc 1))))
+      (count-tool stem (cdr xs) use-lean want-zero (if ok (fx+ n 1) n)))))
+
+;; Prints (lean-neg verify-neg total-neg lean-pos verify-pos total-pos lean-any-pos total-lean-any).
+(def main () (!io !fs !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alien-r53-t9c.XXXXXX") ""))
+         (dir (if (fx= (car mk) 0) (trim-nl (cadr mk)) "/tmp"))
+         (stem (cat dir "/case"))
+         (negs (append (both-negs) (r58-negs) (r60-negs) (r63-negs) (r65-negs) (r67-negs) (r69-negs) (r71-negs) (r73-negs)))
+         (poss (append (both-poss) (r58-poss) (r60-poss) (r63-poss) (r65-poss) (r67-poss) (r69-poss) (r71-poss)))
+         (lposs (append (lean-poss) (r63-lean-poss) (r65-lean-poss) (r67-lean-poss) (r69-lean-poss) (r71-lean-poss) (r73-lean-poss)))
+         (ln (count-tool stem negs t nil 0))
+         (vn (count-tool stem negs nil nil 0))
+         (lp (count-tool stem poss t t 0))
+         (vp (count-tool stem poss nil t 0))
+         (lap (count-tool stem lposs t t 0))
+         (_rm (if (fx= (car mk) 0) (sys-exec (list "/bin/rm" "-rf" "--" dir) "") (list 0 "" ""))))
+    (list ln vn (len negs) lp vp (len poss) lap (len lposs))))

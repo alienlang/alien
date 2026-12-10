@@ -1,0 +1,595 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/e2e_multi_target_test.aln -- Wave 2 Live End-to-End Multi-Target Test Suite
+;;; Exercises real `build/alien` across x86-64 Linux (.o/.a/.so/exe live with gcc -O2 -fomit-frame-pointer -pthread),
+;;; AArch64 Linux ELF64 .o, and Apple Silicon Mach-O .o/.a (darwin, ios, ios-sim).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one test check result into a (pass . fail) counter pair and print PASS/FAIL line.
+(def e2e-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Print final pass/fail summary and return 0 on all-pass or 1 on any failure.
+(def e2e-summary ((suite str) (st (pair i64 i64))) -> i64 !io
+  (progn
+    (print (cat "=== " suite ": PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))
+
+;; Run a command returning (rc out err) via sys-exec.
+(def e2e-run ((cmd (list str))) -> (list any) !exec
+  (sys-exec cmd ""))
+
+;; Run a command and assert rc == 0, printing stderr on failure.
+(def e2e-must-ok ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let* ((res (sys-exec cmd ""))
+         (rc (nth 0 res))
+         (out (nth 1 res))
+         (err (nth 2 res)))
+    (if (not (fx= rc 0))
+      (print-err (cat "  [CMD FAIL] " label " rc=" (str rc) "\n  stdout: " out "\n  stderr: " err))
+      nil)
+    res))
+
+;; Check that a file exists and has non-zero size.
+(def e2e-file-nonempty-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx> (nth 0 st) 0))))
+
+;; Return first executable dir/name among dirs, or "".
+(def e2e-find-in-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (e2e-find-in-dirs name (cdr dirs)))))
+
+;; Resolve first available tool from names via PATH then standard LLVM/system directories.
+(def e2e-find-tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names)
+    ""
+    (let* ((w (sh/which (car names)))
+           (hit (if (not (null w)) w
+                  (e2e-find-in-dirs (car names)
+                    (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin"
+                          "/usr/lib/llvm-17/bin" "/usr/local/bin" "/usr/bin")))))
+      (if (fx> (len hit) 0) hit (e2e-find-tool (cdr names))))))
+
+;; Resolve an LLVM binary (unversioned or Debian/Ubuntu -19/-18/-17 suffix), falling back to base name.
+(def e2e-llvm ((base str)) -> str (!fs-ro !exec)
+  (let ((hit (e2e-find-tool (list base (cat base "-19") (cat base "-18") (cat base "-17")))))
+    (if (fx> (len hit) 0) hit base)))
+
+;; Return the Alien library source exercising all FFI types, extern-c, ffi-* buffers, GC stress, reentrancy, and traps.
+(def e2e-rich-lib-src () -> str
+  (cat
+    "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+    "(extern-c c-strlen \"strlen\" ((s c-str)) -> u64)\n"
+    "(extern-c c-reenter \"c_reenter_cb\" ((n i64) (k i64)) -> i64)\n"
+    "(extern-c c-check-gs \"c_check_gs_cb\" ((x i64)) -> i64)\n"
+    "(extern-c c-try-detach \"c_try_detach_cb\" () -> i64)\n"
+    "(extern-c c-long-cstr-cb \"c_long_cstr_cb\" ((s c-str)) -> i64)\n"
+    "\n"
+    "(def f-add-i64 ((a i64) (b i64)) -> i64 (+ a b))\n"
+    "(def f-id-i64 ((a any)) -> any a)\n"
+    "(def f-id-u64 ((a any)) -> any a)\n"
+    "(def f-add-i32 ((a i64) (b i64)) -> i64 (+ a b))\n"
+    "(def f-add-u32 ((a any) (b any)) -> any (+ a b))\n"
+    "(def f-hypot-wrap ((x f64) (y f64)) -> f64 !ffi (c-hypot x y))\n"
+    "(def f-f32-double ((x f64)) -> f64 (f64+ x x))\n"
+    "(def f-bool-not ((b bool)) -> bool (not b))\n"
+    "(def f-mixed8 ((a i64) (x f64) (b i64) (y f64) (c i64) (z f64) (d bool) (w f64)) -> f64\n"
+    "  (let ((base (f64+ (f64+ (f64+ x y) (f64+ z w)) (f64 (+ a (+ b c))))))\n"
+    "    (if d (f64+ base 1000.0) base)))\n"
+    "(def f-cstr-len ((s str)) -> any !ffi (c-strlen s))\n"
+    "(def f-dup-str ((s str) (k int)) -> str (if (<= k 0) s (f-dup-str (cat s s) (- k 1))))\n"
+    "(def f-long-cstr-len () -> any !ffi (c-strlen (f-dup-str \"abcd\" 10)))\n"
+    "(def f-long-cstr-trap () -> i64 !ffi\n"
+    "  (let ((_r (c-long-cstr-cb (f-dup-str \"xyzw\" 10))))\n"
+    "    (error \"trap-after-long-cstr\")))\n"
+    "(def f-void-noop ((x i64)) -> i64 x)\n"
+    "(def f-buf-rw ((p any)) -> any !ffi\n"
+    "  (let* ((v0 (ffi-read-i64 p 0))\n"
+    "         (f0 (ffi-read-f64 p 8))\n"
+    "         (_w1 (ffi-write-i64 p 0 (+ v0 100)))\n"
+    "         (_w2 (ffi-write-f64 p 8 (f64+ f0 2.5))))\n"
+    "    (+ v0 100)))\n"
+    "(def f-cstr-read ((p any)) -> i64 !ffi\n"
+    "  (len (ffi-read-cstr p 256)))\n"
+    "(def f-gc-loop ((n int) (acc any)) -> int\n"
+    "  (if (<= n 0) (length acc) (f-gc-loop (- n 1) (cons (cat \"item-\" (str n)) acc))))\n"
+    "(def f-gc-stress ((n int)) -> int (f-gc-loop n nil))\n"
+    "(def f-reenter-outer ((n int)) -> int !ffi\n"
+    "  (let* ((kept (cons (cat \"outer-\" (str n)) (cons n nil)))\n"
+    "         (inner (c-reenter n 4000)))\n"
+    "    (+ inner (+ (len (car kept)) (car (cdr kept))))))\n"
+    "(def f-check-gs ((x int)) -> int !ffi (c-check-gs x))\n"
+    "(def f-try-detach () -> i64 !ffi (c-try-detach))\n"
+    "(def f-trap-div0 ((x int)) -> int (/ x 0))\n"
+    "(def f-trap-boom ((x int)) -> int (error \"boom-from-alien\"))\n"
+    "(def f-trap-nul () -> any !ffi (c-strlen (cat \"ab\" (cat (bytes-byte 0) \"cd\"))))\n"
+    "\n"
+    "(export-c \"al_add_i64\" f-add-i64 ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"al_dedup_params\" f-add-i64 ((foo-bar i64) (foo_bar i64)) -> i64)\n"
+    "(export-c \"al_id_i64\" f-id-i64 ((a i64)) -> i64)\n"
+    "(export-c \"al_id_u64\" f-id-u64 ((a u64)) -> u64)\n"
+    "(export-c \"al_add_i32\" f-add-i32 ((a i32) (b i32)) -> i32)\n"
+    "(export-c \"al_add_u32\" f-add-u32 ((a u32) (b u32)) -> u32)\n"
+    "(export-c \"al_hypot\" f-hypot-wrap ((x f64) (y f64)) -> f64)\n"
+    "(export-c \"al_f32_double\" f-f32-double ((x f32)) -> f32)\n"
+    "(export-c \"al_bool_not\" f-bool-not ((b bool)) -> bool)\n"
+    "(export-c \"al_mixed8\" f-mixed8 ((a i64) (x f64) (b i64) (y f32) (c i64) (z f64) (d bool) (w f64)) -> f64)\n"
+    "(export-c \"al_cstr_len\" f-cstr-len ((s c-str)) -> u64)\n"
+    "(export-c \"al_long_cstr_len\" f-long-cstr-len () -> u64)\n"
+    "(export-c \"al_long_cstr_trap\" f-long-cstr-trap () -> i64)\n"
+    "(export-c \"al_void_noop\" f-void-noop ((x i64)) -> void)\n"
+    "(export-c \"al_buf_rw\" f-buf-rw ((p c-ptr)) -> i64)\n"
+    "(export-c \"al_cstr_read\" f-cstr-read ((p c-ptr)) -> i64)\n"
+    "(export-c \"al_gc_stress\" f-gc-stress ((n i64)) -> i64)\n"
+    "(export-c \"al_reenter_outer\" f-reenter-outer ((n i64)) -> i64)\n"
+    "(export-c \"al_check_gs\" f-check-gs ((x i64)) -> i64)\n"
+    "(export-c \"al_try_detach\" f-try-detach () -> i64)\n"
+    "(export-c \"al_trap_div0\" f-trap-div0 ((x i64)) -> i64)\n"
+    "(export-c \"al_trap_boom\" f-trap-boom ((x i64)) -> i64)\n"
+    "(export-c \"al_trap_nul\" f-trap-nul () -> u64)\n"))
+
+;; Return the C harness testing types, GC, reentrancy (-O2 -fomit-frame-pointer), host gs:, traps, and 8-thread stress.
+(def e2e-rich-c-harness ((hdr-path str)) -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdbool.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "#include <limits.h>\n"
+    "#include <assert.h>\n"
+    "#include <pthread.h>\n"
+    "#include <unistd.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include \"" hdr-path "\"\n\n"
+    "static uint64_t get_gs_base(void) {\n"
+    "    uint64_t val = 0;\n"
+    "    syscall(SYS_arch_prctl, ARCH_GET_GS, &val);\n"
+    "    return val;\n"
+    "}\n"
+    "static void set_gs_base(uint64_t val) {\n"
+    "    syscall(SYS_arch_prctl, ARCH_SET_GS, val);\n"
+    "}\n\n"
+    "static uint64_t g_expected_gs = 0;\n"
+    "static int g_cb_gs_ok = 0;\n\n"
+    "__attribute__((noinline))\n"
+    "int64_t c_reenter_cb(int64_t n, int64_t k) {\n"
+    "    /* Nested reentrant Alien call that triggers GC! */\n"
+    "    int64_t r = al_gc_stress(k);\n"
+    "    return r + n;\n"
+    "}\n\n"
+    "__attribute__((noinline))\n"
+    "int64_t c_check_gs_cb(int64_t x) {\n"
+    "    if (get_gs_base() == g_expected_gs) g_cb_gs_ok = 1;\n"
+    "    return x + 7;\n"
+    "}\n\n"
+    "__attribute__((noinline))\n"
+    "int64_t c_try_detach_cb(void) {\n"
+    "    /* Must fail with -1 (EBUSY) while ffi-depth > 0 */\n"
+    "    return (int64_t)alien_lib_thread_detach();\n"
+    "}\n\n"
+    "__attribute__((noinline))\n"
+    "int64_t c_long_cstr_cb(const char *s) {\n"
+    "    assert(s != NULL);\n"
+    "    size_t n = strlen(s);\n"
+    "    assert(n == 4096 && s[0] == 'x' && s[4095] == 'w');\n"
+    "    /* Reentrant trap while 4096-byte mmap c-str is live */\n"
+    "    assert(al_trap_boom(1) == 0);\n"
+    "    assert(alien_last_error() != NULL);\n"
+    "    return (int64_t)n;\n"
+    "}\n\n"
+    "typedef double (*mixed8_raw_fn)(int64_t, double, int64_t, float, int64_t, double, uint64_t, double);\n"
+    "typedef bool (*bool_not_raw_fn)(uint64_t);\n\n"
+    "static void *worker_fn(void *arg) {\n"
+    "    int tid = (int)(intptr_t)arg;\n"
+    "    for (int i = 0; i < 20; i++) {\n"
+    "        assert(al_add_i64(tid, i) == tid + i);\n"
+    "        assert(al_gc_stress(300) == 300);\n"
+    "        assert(alien_last_error() == NULL);\n"
+    "    }\n"
+    "    assert(alien_lib_thread_detach() == 0);\n"
+    "    return NULL;\n"
+    "}\n\n"
+    "int main(void) {\n"
+    "    assert(alien_abi_version() == 1);\n"
+    "    assert(alien_lib_init() == 0);\n"
+    "    /* Double alien_lib_init() is idempotent */\n"
+    "    assert(alien_lib_init() == 0);\n"
+    "    /* Detach on unattached thread returns 0 */\n"
+    "    assert(alien_lib_thread_detach() == 0);\n"
+    "    /* 1. Rich scalar & pointer types */\n"
+    "    assert(al_add_i64(19, 23) == 42);\n"
+    "    assert(al_dedup_params(17, 25) == 42);\n"
+    "    assert(al_id_i64(INT64_MAX) == INT64_MAX);\n"
+    "    assert(al_id_i64(INT64_MIN) == INT64_MIN);\n"
+    "    assert(al_id_u64(UINT64_MAX) == UINT64_MAX);\n"
+    "    assert(al_add_i32(-1000, 234) == -766);\n"
+    "    assert(al_add_u32(4000000000U, 100U) == 4000000100U);\n"
+    "    assert(fabs(al_hypot(3.0, 4.0) - 5.0) < 1e-12);\n"
+    "    assert(fabsf(al_f32_double(1.5f) - 3.0f) < 1e-6f);\n"
+    "    assert(al_bool_not(false) == true);\n"
+    "    assert(al_bool_not(true) == false);\n"
+    "    /* 8-param mixed GPR+FPR+bool (>6 args -> gs:[512..]) + dirty upper bits on bool */\n"
+    "    assert(fabs(al_mixed8(10, 1.5, 20, 2.25f, 30, 3.5, false, 4.75) - 72.0) < 1e-12);\n"
+    "    assert(fabs(al_mixed8(10, 1.5, 20, 2.25f, 30, 3.5, true, 4.75) - 1072.0) < 1e-12);\n"
+    "    volatile mixed8_raw_fn raw_m8 = (mixed8_raw_fn)(uintptr_t)al_mixed8;\n"
+    "    assert(fabs(raw_m8(10, 1.5, 20, 2.25f, 30, 3.5, 0x100ULL, 4.75) - 72.0) < 1e-12);\n"
+    "    assert(fabs(raw_m8(10, 1.5, 20, 2.25f, 30, 3.5, 0x101ULL, 4.75) - 1072.0) < 1e-12);\n"
+    "    volatile bool_not_raw_fn raw_bnot = (bool_not_raw_fn)(uintptr_t)al_bool_not;\n"
+    "    assert(raw_bnot(0x100ULL) == true);\n"
+    "    assert(raw_bnot(0x201ULL) == false);\n"
+    "    assert(al_cstr_len(\"hello-alien\") == 11);\n"
+    "    /* Outbound c-str > 1 KiB (4096 B mmap path + cleanup + trap mid-call) */\n"
+    "    assert(al_long_cstr_len() == 4096);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    assert(al_long_cstr_trap() == 0);\n"
+    "    const char *e_lc = alien_last_error();\n"
+    "    assert(e_lc != NULL && strstr(e_lc, \"trap-after-long-cstr\") != NULL);\n"
+    "    assert(al_add_i64(1, 2) == 3 && alien_last_error() == NULL);\n"
+    "    al_void_noop(99);\n"
+    "    struct { int64_t a; double b; } buf = { 55, 1.25 };\n"
+    "    assert(al_buf_rw(&buf) == 155);\n"
+    "    assert(buf.a == 155 && fabs(buf.b - 3.75) < 1e-12);\n"
+    "    assert(al_cstr_read(\"foreign-str\") == 11);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    /* 2. Repeated GC-triggering calls across C boundary */\n"
+    "    for (int i = 0; i < 10; i++) {\n"
+    "        assert(al_gc_stress(2000) == 2000);\n"
+    "    }\n"
+    "    /* 3. Reentrant C -> Alien1 -> C2 (-O2 -fomit-frame-pointer) -> Alien2 (GC) -> C2 -> Alien1 -> C */\n"
+    "    int64_t rr = al_reenter_outer(12);\n"
+    "    /* inner = 4000 + 12 = 4012; len(\"outer-12\") = 8; 4012 + 8 + 12 = 4032 */\n"
+    "    assert(rr == 4032);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    /* 4. Host gs: preservation across Alien call and inside C callback */\n"
+    "    uint64_t orig_gs = get_gs_base();\n"
+    "    uint64_t dummy_gs_area[4] = { 0x1122334455667788ULL, 0, 0, 0 };\n"
+    "    g_expected_gs = (uint64_t)(uintptr_t)&dummy_gs_area[0];\n"
+    "    set_gs_base(g_expected_gs);\n"
+    "    g_cb_gs_ok = 0;\n"
+    "    int64_t gr = al_check_gs(35);\n"
+    "    uint64_t after_gs = get_gs_base();\n"
+    "    set_gs_base(orig_gs);\n"
+    "    assert(gr == 42);\n"
+    "    assert(g_cb_gs_ok == 1);\n"
+    "    assert(after_gs == g_expected_gs);\n"
+    "    /* 5. Fault containment: div0, (error \"boom\"), NULL c-str, interior NUL */\n"
+    "    assert(al_trap_div0(1) == 0);\n"
+    "    assert(alien_last_error() != NULL);\n"
+    "    assert(al_trap_boom(1) == 0);\n"
+    "    const char *e1 = alien_last_error();\n"
+    "    assert(e1 != NULL && strstr(e1, \"boom-from-alien\") != NULL);\n"
+    "    /* Next valid call clears alien_last_error() == NULL */\n"
+    "    assert(al_add_i64(2, 3) == 5);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    assert(al_cstr_len(NULL) == 0);\n"
+    "    const char *e2 = alien_last_error();\n"
+    "    assert(e2 != NULL && strstr(e2, \"null\") != NULL);\n"
+    "    assert(al_trap_nul() == 0);\n"
+    "    const char *e3 = alien_last_error();\n"
+    "    assert(e3 != NULL && strstr(e3, \"NUL\") != NULL);\n"
+    "    assert(al_add_i64(7, 8) == 15);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    /* 6. Lifecycle error paths: detach inside callback (-1), shutdown while attached (-1) */\n"
+    "    assert(al_try_detach() == -1);\n"
+    "    assert(alien_last_error() == NULL);\n"
+    "    assert(alien_lib_shutdown() == -1);\n"
+    "    /* 7. 8-thread concurrent pthread_create stress test */\n"
+    "    pthread_t th[8];\n"
+    "    for (int t = 0; t < 8; t++) assert(pthread_create(&th[t], NULL, worker_fn, (void *)(intptr_t)t) == 0);\n"
+    "    for (int t = 0; t < 8; t++) assert(pthread_join(th[t], NULL) == 0);\n"
+    "    /* Detach main thread (idempotent on second call) & shutdown */\n"
+    "    assert(alien_lib_thread_detach() == 0);\n"
+    "    assert(alien_lib_thread_detach() == 0);\n"
+    "    assert(alien_lib_shutdown() == 0);\n"
+    "    printf(\"ALL_RICH_X64_CHECKS_OK\\n\");\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Return C harness for repeated dlopen/dlclose + 8-thread stress cycles against a shared .so library.
+(def e2e-dlopen-c-harness () -> str
+  (cat
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <assert.h>\n"
+    "#include <dlfcn.h>\n"
+    "#include <pthread.h>\n\n"
+    "typedef int32_t (*fn_i32_v)(void);\n"
+    "typedef int64_t (*fn_add)(int64_t, int64_t);\n"
+    "typedef int64_t (*fn_gc)(int64_t);\n\n"
+    "static fn_add g_add;\n"
+    "static fn_gc g_gc;\n"
+    "static fn_i32_v g_detach;\n\n"
+    "static void *dl_worker(void *arg) {\n"
+    "    int id = (int)(intptr_t)arg;\n"
+    "    for (int i = 0; i < 10; i++) {\n"
+    "        assert(g_add(id, i) == id + i);\n"
+    "        assert(g_gc(200) == 200);\n"
+    "    }\n"
+    "    assert(g_detach() == 0);\n"
+    "    return NULL;\n"
+    "}\n\n"
+    "int main(int argc, char **argv) {\n"
+    "    assert(argc == 2);\n"
+    "    for (int cyc = 0; cyc < 3; cyc++) {\n"
+    "        void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n"
+    "        assert(h != NULL);\n"
+    "        fn_i32_v init = (fn_i32_v)dlsym(h, \"alien_lib_init\");\n"
+    "        fn_i32_v shut = (fn_i32_v)dlsym(h, \"alien_lib_shutdown\");\n"
+    "        g_detach = (fn_i32_v)dlsym(h, \"alien_lib_thread_detach\");\n"
+    "        g_add = (fn_add)dlsym(h, \"al_add_i64\");\n"
+    "        g_gc = (fn_gc)dlsym(h, \"al_gc_stress\");\n"
+    "        assert(init && shut && g_detach && g_add && g_gc);\n"
+    "        assert(init() == 0);\n"
+    "        pthread_t th[8];\n"
+    "        for (int t = 0; t < 8; t++) assert(pthread_create(&th[t], NULL, dl_worker, (void *)(intptr_t)t) == 0);\n"
+    "        for (int t = 0; t < 8; t++) assert(pthread_join(th[t], NULL) == 0);\n"
+    "        assert(shut() == 0);\n"
+    "        assert(dlclose(h) == 0);\n"
+    "    }\n"
+    "    printf(\"DLOPEN_CYCLES_OK\\n\");\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Return C harness linking two independent --lib-prefix .a libraries into one executable.
+(def e2e-dual-lib-c-harness ((h1 str) (h2 str)) -> str
+  (cat
+    "#include <stdio.h>\n"
+    "#include <assert.h>\n"
+    "#include \"" h1 "\"\n"
+    "#include \"" h2 "\"\n\n"
+    "int main(void) {\n"
+    "    assert(lib1_alien_abi_version() == 1);\n"
+    "    assert(lib2_alien_abi_version() == 1);\n"
+    "    assert(lib1_alien_lib_init() == 0);\n"
+    "    assert(lib2_alien_lib_init() == 0);\n"
+    "    assert(lib1_calc(10) == 11);\n"
+    "    assert(lib2_calc(10) == 20);\n"
+    "    assert(lib1_alien_last_error() == NULL);\n"
+    "    assert(lib2_alien_last_error() == NULL);\n"
+    "    assert(lib1_alien_lib_thread_detach() == 0);\n"
+    "    assert(lib2_alien_lib_thread_detach() == 0);\n"
+    "    assert(lib1_alien_lib_shutdown() == 0);\n"
+    "    assert(lib2_alien_lib_shutdown() == 0);\n"
+    "    printf(\"DUAL_LIB_OK\\n\");\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when it is unset or empty.
+(def e2e-user-tmp-dir () -> (? str) !exec
+  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Return this run's scratch directory: $ALIEN_MT_TMPDIR when set, else a fresh time-suffixed directory under /tmp,
+;; so concurrent runs (and other agents) never share or delete each other's artifacts.
+(def e2e-tmp-dir () -> str (!io !exec)
+  (let ((v (e2e-user-tmp-dir)))
+    (if (null v) (cat "/tmp/alien_e2e_mt_" (str (sys-time-ns))) v)))
+
+;; Run all Phase 1 (x86-64 Linux live + AArch64 Linux ELF64 .o) and Phase 2 (Apple Mach-O) E2E tests.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((tmp (e2e-tmp-dir))
+         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
+         (alien "build/alien")
+         (st0 (cons 0 0)))
+    (print "=== Wave 2 Live Multi-Target E2E Verification ===")
+
+    ;; --- 1. Rich x86-64 Linux .o + .h + live C host (-O2 -fomit-frame-pointer -pthread) ---
+    (let* ((rich-aln (cat tmp "/rich.aln"))
+           (rich-o (cat tmp "/rich.o"))
+           (rich-h (cat tmp "/rich.h"))
+           (rich-c (cat tmp "/rich_main.c"))
+           (rich-cpp (cat tmp "/rich_hdr_check.cpp"))
+           (rich-exe (cat tmp "/rich_exe"))
+           (_w1 (write-file rich-aln (e2e-rich-lib-src)))
+           (r-comp (e2e-must-ok "x64-rich-obj"
+                     (list alien "--target" "x86-64-linux" "--out-obj" rich-o "--lib" "--emit-header" rich-h "--file" rich-aln)))
+           (_w2 (write-file rich-c (e2e-rich-c-harness rich-h)))
+           (r-gcc (e2e-must-ok "x64-rich-gcc"
+                    (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
+                          rich-c rich-o "-lm" "-pthread" "-o" rich-exe)))
+           (r-run (e2e-must-ok "x64-rich-run" (list rich-exe)))
+           (_w3 (write-file rich-cpp (cat "#include \"" rich-h "\"\nint main(void) { return 0; }\n")))
+           (r-gxx (e2e-must-ok "x64-hdr-g++"
+                    (list "g++" "-Wall" "-Wextra" "-Werror" "-c" rich-cpp "-o" (cat tmp "/rich_hdr_check.o"))))
+           (rich-hdr-txt (read-file rich-h))
+           ;; --- 1b. Compile & run rich library at -O2 and assert exact parity ---
+           (rich-o2-o (cat tmp "/rich_o2.o"))
+           (rich-o2-exe (cat tmp "/rich_o2_exe"))
+           (r-comp-o2 (e2e-must-ok "x64-rich-obj-o2"
+                        (list alien "--target" "x86-64-linux" "-O2" "--out-obj" rich-o2-o "--lib" "--file" rich-aln)))
+           (r-gcc-o2 (e2e-must-ok "x64-rich-gcc-o2"
+                       (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
+                             rich-c rich-o2-o "-lm" "-pthread" "-o" rich-o2-exe)))
+           (r-run-o2 (e2e-must-ok "x64-rich-run-o2" (list rich-o2-exe)))
+           (st1 (e2e-check st0 "P1-x64-compile-rich-obj" (and (fx= (nth 0 r-comp) 0) (e2e-file-nonempty-p rich-o))))
+           (st2 (e2e-check st1 "P1-x64-header-c99-and-live-run"
+                  (and (fx= (nth 0 r-gcc) 0) (fx= (nth 0 r-run) 0)
+                       (s/contains (nth 1 r-run) "ALL_RICH_X64_CHECKS_OK"))))
+           (st2b (e2e-check st2 "P1-x64-rich-O2-parity"
+                   (and (fx= (nth 0 r-comp-o2) 0) (fx= (nth 0 r-gcc-o2) 0) (fx= (nth 0 r-run-o2) 0)
+                        (s/contains (nth 1 r-run-o2) "ALL_RICH_X64_CHECKS_OK"))))
+           (st2c (e2e-check st2b "RT2-L4-header-param-dedup"
+                   (and (s/contains rich-hdr-txt "foo_bar") (s/contains rich-hdr-txt "foo_bar_1"))))
+           (st3 (e2e-check st2c "P1-x64-header-g++-strict" (fx= (nth 0 r-gxx) 0)))
+           ;; --- 2. Shared .so + dlopen/dlclose 3x cycles with 8 concurrent pthreads ---
+           (so-aln (cat tmp "/dl_lib.aln"))
+           (so-path (cat tmp "/libdl_alien.so"))
+           (dl-c (cat tmp "/dl_main.c"))
+           (dl-exe (cat tmp "/dl_exe"))
+           (_ws (write-file so-aln
+                  (cat "(def f-add ((a i64) (b i64)) -> i64 (+ a b))\n"
+                       "(def f-gc-lp ((n i64) (acc any)) -> i64 (if (<= n 0) (length acc) (f-gc-lp (- n 1) (cons n acc))))\n"
+                       "(def f-gc ((n i64)) -> i64 (f-gc-lp n nil))\n"
+                       "(export-c \"al_add_i64\" f-add ((a i64) (b i64)) -> i64)\n"
+                       "(export-c \"al_gc_stress\" f-gc ((n i64)) -> i64)\n")))
+           (r-so (e2e-must-ok "x64-link-shared"
+                   (list alien "--target" "x86-64-linux" "--link-shared" so-path "--lib" "--file" so-aln)))
+           (_wd (write-file dl-c (e2e-dlopen-c-harness)))
+           (r-dlc (e2e-must-ok "x64-dlopen-gcc"
+                    (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" dl-c "-ldl" "-pthread" "-o" dl-exe)))
+           (r-dlr (e2e-must-ok "x64-dlopen-run" (list dl-exe so-path)))
+           (st4 (e2e-check st3 "P1-x64-so-dlopen-dlclose-8threads"
+                  (and (fx= (nth 0 r-so) 0) (fx= (nth 0 r-dlc) 0) (fx= (nth 0 r-dlr) 0)
+                       (s/contains (nth 1 r-dlr) "DLOPEN_CYCLES_OK"))))
+           ;; --- 3. Dual independent .a libraries (--lib-prefix lib1_ + lib2_) ---
+           (l1-aln (cat tmp "/lib1.aln"))
+           (l2-aln (cat tmp "/lib2.aln"))
+           (l1-a (cat tmp "/lib1.a"))
+           (l2-a (cat tmp "/lib2.a"))
+           (l1-h (cat tmp "/lib1.h"))
+           (l2-h (cat tmp "/lib2.h"))
+           (dual-c (cat tmp "/dual.c"))
+           (dual-exe (cat tmp "/dual_exe"))
+           (_w1 (write-file l1-aln "(def c1 ((x i64)) -> i64 (+ x 1))\n(export-c \"lib1_calc\" c1 ((x i64)) -> i64)\n"))
+           (_w2 (write-file l2-aln "(def c2 ((x i64)) -> i64 (* x 2))\n(export-c \"lib2_calc\" c2 ((x i64)) -> i64)\n"))
+           (r-a1 (e2e-must-ok "x64-lib1-a"
+                   (list alien "--target" "x86-64-linux" "--link-staticlib" l1-a "--lib" "--lib-prefix" "lib1_" "--emit-header" l1-h "--file" l1-aln)))
+           (r-a2 (e2e-must-ok "x64-lib2-a"
+                   (list alien "--target" "x86-64-linux" "--link-staticlib" l2-a "--lib" "--lib-prefix" "lib2_" "--emit-header" l2-h "--file" l2-aln)))
+           (_w3 (write-file dual-c (e2e-dual-lib-c-harness l1-h l2-h)))
+           (r-dc (e2e-must-ok "x64-dual-gcc"
+                   (list "gcc" "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" dual-c l1-a l2-a "-pthread" "-o" dual-exe)))
+           (r-dr (e2e-must-ok "x64-dual-run" (list dual-exe)))
+           (st5 (e2e-check st4 "P1-x64-dual-staticlib-prefix-isolation"
+                  (and (fx= (nth 0 r-a1) 0) (fx= (nth 0 r-a2) 0) (fx= (nth 0 r-dc) 0)
+                       (fx= (nth 0 r-dr) 0) (s/contains (nth 1 r-dr) "DUAL_LIB_OK"))))
+           ;; --- 4. Standalone x86-64-linux --link-exe ---
+           (exe-aln (cat tmp "/standalone.aln"))
+           (exe-bin (cat tmp "/standalone_bin"))
+           (_we (write-file exe-aln
+                  "(def main () -> i64 !io (progn (print \"STANDALONE_X64_OK\") 0))\n"))
+           (r-ex (e2e-must-ok "x64-link-exe"
+                   (list alien "--target" "x86-64-linux" "--link-exe" exe-bin "--file" exe-aln)))
+           (r-exr (e2e-must-ok "x64-link-exe-run" (list exe-bin)))
+           (st6 (e2e-check st5 "P1-x64-standalone-link-exe"
+                  (and (fx= (nth 0 r-ex) 0) (fx= (nth 0 r-exr) 0)
+                       (s/contains (nth 1 r-exr) "STANDALONE_X64_OK"))))
+           ;; --- 5. Negative security checks: --caps none & static --out-elf fail closed on !ffi/extern-c ---
+           (neg-aln (cat tmp "/neg_ffi.aln"))
+           (_wn (write-file neg-aln
+                  "(extern-c c-abs \"abs\" ((x i32)) -> i32)\n(def f ((x i32)) -> i32 !ffi (c-abs x))\n(export-c \"neg_f\" f ((x i32)) -> i32)\n"))
+           (r-ncaps (e2e-run (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/neg1.o") "--lib" "--caps" "none" "--file" neg-aln)))
+           (r-nelf (e2e-run (list alien "--out-elf" (cat tmp "/neg.elf") "--file" neg-aln)))
+           (st7 (e2e-check st6 "P1-neg-caps-none-rejects-ffi" (not (fx= (nth 0 r-ncaps) 0))))
+           (st8 (e2e-check st7 "P1-neg-static-elf-rejects-extern-c" (not (fx= (nth 0 r-nelf) 0))))
+           ;; --- 6. Phase 1 AArch64 Linux ELF64 .o inspection (readelf + llvm-objdump) ---
+           (a64-o (cat tmp "/rich_a64.o"))
+           (r-a64 (e2e-must-ok "a64-linux-obj"
+                    (list alien "--target" "aarch64-linux" "--out-obj" a64-o "--lib" "--file" rich-aln)))
+           (r-re (e2e-must-ok "a64-readelf" (list "readelf" "-a" a64-o)))
+           (r-od (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o)))
+           (re-out (nth 1 r-re))
+           (od-out (nth 1 r-od))
+           (st9 (e2e-check st8 "P1-a64-linux-elf64-obj-valid"
+                  (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0) (fx= (nth 0 r-od) 0)
+                       (s/contains re-out "AArch64")
+                       (s/contains re-out ".note.GNU-stack")
+                       (not (s/contains re-out "TEXTREL"))
+                       (s/contains od-out "R_AARCH64_")
+                       (not (s/contains od-out "<unknown>")))))
+           ;; --- 7. Phase 2 Apple Silicon Mach-O .o & .a (darwin standalone + darwin/ios/ios-sim --lib) ---
+           (ap-main-aln (cat tmp "/apple_main.aln"))
+           (ap-dar-main-o (cat tmp "/apple_darwin_main.o"))
+           (ap-dar-lib-o (cat tmp "/apple_darwin_lib.o"))
+           (ap-dar-h (cat tmp "/apple_darwin.h"))
+           (ap-dar-a (cat tmp "/libapple_darwin.a"))
+           (ap-ios-o (cat tmp "/apple_ios.o"))
+           (ap-sim-o (cat tmp "/apple_iossim.o"))
+           (_wm (write-file ap-main-aln
+                  (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+                       "(def main () -> i64 (!io !ffi)\n"
+                       "  (progn (print (str (c-hypot 3.0 4.0))) 0))\n")))
+           (r-dm (e2e-must-ok "apple-darwin-main"
+                   (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-main-o "--minos" "14.2" "--sdk-version" "14.5" "--file" ap-main-aln)))
+           (r-dl (e2e-must-ok "apple-darwin-lib"
+                   (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-lib-o "--lib" "--emit-header" ap-dar-h "--file" rich-aln)))
+           (r-io (e2e-must-ok "apple-ios-lib"
+                   (list alien "--target" "aarch64-apple-ios" "--out-obj" ap-ios-o "--lib" "--minos" "17.0" "--file" rich-aln)))
+           (r-sm (e2e-must-ok "apple-iossim-lib"
+                   (list alien "--target" "aarch64-apple-ios-sim" "--out-obj" ap-sim-o "--lib" "--minos" "17.2" "--file" rich-aln)))
+           (r-ar (e2e-must-ok "apple-llvm-ar"
+                   (list (e2e-llvm "llvm-ar") "rcs" ap-dar-a ap-dar-lib-o)))
+           (r-nm (e2e-must-ok "apple-llvm-nm"
+                   (list (e2e-llvm "llvm-nm") ap-dar-a)))
+           (r-ro (e2e-must-ok "apple-llvm-readobj"
+                   (list (e2e-llvm "llvm-readobj") "--file-headers" "--sections" "--relocations" "--symbols" "--macho-segment" "--macho-version-min"
+                         ap-dar-main-o ap-dar-lib-o ap-ios-o ap-sim-o)))
+           (r-od1 (e2e-must-ok "apple-objdump-darwin-main" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-main-o)))
+           (r-od2 (e2e-must-ok "apple-objdump-darwin-lib" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-lib-o)))
+           (r-od3 (e2e-must-ok "apple-objdump-ios" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-ios-o)))
+           (ro-out (nth 1 r-ro))
+           (od1-out (nth 1 r-od1))
+           (od2-out (nth 1 r-od2))
+           (od3-out (nth 1 r-od3))
+           (nm-out (nth 1 r-nm))
+           (st10 (e2e-check st9 "P2-apple-darwin-ios-iossim-macho-build"
+                   (and (fx= (nth 0 r-dm) 0) (fx= (nth 0 r-dl) 0)
+                        (fx= (nth 0 r-io) 0) (fx= (nth 0 r-sm) 0)
+                        (e2e-file-nonempty-p ap-dar-h))))
+           (st11 (e2e-check st10 "P2-apple-macho-platforms-and-relocs"
+                   (and (s/contains ro-out "Platform: macos")
+                        (s/contains ro-out "Platform: ios")
+                        (s/contains ro-out "Platform: iossimulator")
+                        (s/contains ro-out "ARM64_RELOC_BRANCH26")
+                        (s/contains ro-out "ARM64_RELOC_PAGE21")
+                        (s/contains ro-out "ARM64_RELOC_PAGEOFF12"))))
+           (st12 (e2e-check st11 "P2-apple-zero-svc-and-zero-unknown-opcodes"
+                   (and (not (s/contains od1-out "\tsvc\t"))
+                        (not (s/contains od2-out "\tsvc\t"))
+                        (not (s/contains od3-out "\tsvc\t"))
+                        (not (s/contains od1-out "<unknown>"))
+                        (not (s/contains od2-out "<unknown>"))
+                        (not (s/contains od3-out "<unknown>")))))
+           (st13 (e2e-check st12 "P2-apple-llvm-ar-and-nm-exports"
+                   (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-nm) 0)
+                        (s/contains nm-out "_al_add_i64")
+                        (s/contains nm-out "_alien_lib_init")
+                        (s/contains nm-out "_alien_abi_version"))))
+           ;; --- 8. Negative Apple iOS tests: !jit and !exec fail closed ---
+           (ios-jit-aln (cat tmp "/ios_jit.aln"))
+           (ios-exec-aln (cat tmp "/ios_exec.aln"))
+           (_wj (write-file ios-jit-aln "(def f () -> any !jit (xa-jit-call nil \"x\" nil))\n(export-c \"bad_j\" f () -> void)\n"))
+           (_wx (write-file ios-exec-aln "(def f () -> any !exec (sys-exec (list \"true\") \"\"))\n(export-c \"bad_x\" f () -> void)\n"))
+           (r-ij (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ij.o") "--lib" "--file" ios-jit-aln)))
+           (r-ix (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ix.o") "--lib" "--file" ios-exec-aln)))
+           (st14 (e2e-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
+           (st15 (e2e-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
+           ;; --- 9. Unit regression checks: RT2-M1 (local x64-plt32 offset) & RT2-M2 (Apple svc fail-closed) ---
+           (unit-src (cat tmp "/rt2_unit.aln"))
+           (unit-bin (cat tmp "/rt2_unit_bin"))
+           (_wu (write-file unit-src
+                  (cat (read-file "src/xa_compiler_all.aln")
+                       "\n(def main () (!io !try)\n"
+                       "  (let* ((local-m (put (map) \"loc_fn\" (xa-obj-mk-sym \"loc_fn\" 'text 64 0 'func)))\n"
+                       "         (r (xa-obj-mk-treloc 8 'x64-plt32 'text \"loc_fn\" 0 12))\n"
+                       "         (bs (reverse (xa-obj-elf-emit-x64-treloc r 128 local-m (map) nil)))\n"
+                       "         (add0 (nth 16 bs))\n"
+                       "         (_ok1 (if (fx= add0 60) t (error (cat \"RT2-M1 bad local plt32 addend: \" (str add0)))))\n"
+                       "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
+                       "         (tr (xa-try (lambda () (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'svc 0)) nil 0 nil nil td nil))))\n"
+                       "         (_ok2 (if (and (eq (at tr 0) 'err) (fx>= (string-find (str (at tr 1)) \"svc\" 0) 0)) t\n"
+                       "                 (error (cat \"RT2-M2 expected Apple svc reject, got: \" (str tr))))))\n"
+                       "    (progn (print \"RT2_UNIT_CHECKS_OK\") 0)))\n")))
+           (r-uc (e2e-must-ok "rt2-unit-compile"
+                   (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src)))
+           (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main")))
+           (st16 (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
+                   (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
+                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK"))))
+           (rc (e2e-summary "e2e_multi_target_test" st16)))
+      ;; Keep the artifacts after a failure (or in a caller-chosen $ALIEN_MT_TMPDIR); drop a passing run's own dir.
+      (if (and (fx= rc 0) (null (e2e-user-tmp-dir)))
+        (sys-exec (list "rm" "-rf" "--" tmp) "")
+        nil)
+      rc)))

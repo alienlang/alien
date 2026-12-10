@@ -1,0 +1,374 @@
+;;; bench/verify/opt_law_obligations.aln -- Generate Lean 4 soundness check obligations for alien-opt builtin laws
+;;; Pure module (--caps none) using Alien's builtin parse-lisp directly on `alien-opt --list-builtin-law-definitions`.
+
+(module opt_law_obligations
+  (import str :as s)
+  (export emit-law-obligations)
+
+  ;; ---- Operator & guard lookup tables ----
+
+  ;; Map an Alien optimizer operator symbol name to its Lean 4 EvalRes semantic evaluator name, or nil if unsupported.
+  (def- lookup-operator (op)
+    (cond
+      ((equal op "+") "evalAdd")
+      ((equal op "-") "evalSub")
+      ((equal op "*") "evalMul")
+      ((equal op "fx+") "evalFxAdd")
+      ((equal op "fx-") "evalFxSub")
+      ((equal op "fx*") "evalFxMul")
+      ((equal op "fxand") "evalFxAnd")
+      ((equal op "fxor") "evalFxOr")
+      ((equal op "fxxor") "evalFxXor")
+      ((equal op "fxshl") "evalFxShl")
+      ((equal op "fxshr") "evalFxShr")
+      ((equal op "if") "evalIf")
+      ((equal op "and") "evalAnd")
+      ((equal op "or") "evalOr")
+      ((equal op "append") "evalAppend")
+      ((equal op "cons") "evalCons")
+      ((equal op "car") "evalCar")
+      ((equal op "cdr") "evalCdr")
+      (t nil)))
+
+  ;; Map an Alien optimizer guard symbol name to its Lean 4 EvalRes predicate name, or nil if unsupported.
+  (def- lookup-guard (kind)
+    (cond
+      ((equal kind "int") "isIntRes")
+      ((equal kind "fix") "isFixRes")
+      ((equal kind "total-int") "isTotalIntRes")
+      ((equal kind "total-fix") "isTotalFixRes")
+      ((equal kind "list") "isListRes")
+      ((equal kind "total") "isTotalRes")
+      (t nil)))
+
+  ;; ---- Validation & list helpers ----
+
+  ;; Return t iff xs is a nil-terminated proper list.
+  (def- proper-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((pairp xs) (proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Test whether a value is a non-nil symbol (guards against nil being accepted as a symbol name).
+  (def- sym-atom-p (x)
+    (and (not (null x)) (symbolp x)))
+
+  ;; Check whether all remaining bytes of a rule name are lowercase ASCII alphanumeric or '-'.
+  (def- valid-rule-name-tail-p (name i n)
+    (if (fx>= i n)
+      t
+      (let ((c (byte name i)))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 45))
+          (valid-rule-name-tail-p name (fx+ i 1) n)
+          nil))))
+
+  ;; Enforce strict rule name grammar ^[a-z][a-z0-9-]*$ before synthesizing Lean theorem identifiers.
+  (def- valid-rule-name-p (name)
+    (and (stringp name)
+         (fx> (len name) 0)
+         (let ((c0 (byte name 0)))
+           (and (fx>= c0 97) (fx<= c0 122)
+                (valid-rule-name-tail-p name 1 (len name))))))
+
+  ;; Build a variable lookup map (var-name -> "v<i>") and ordered binder list matching Python dict insertion semantics.
+  (def- build-var-env-loop (vars idx vmap order-rev line)
+    (if (null vars)
+      (cons vmap (reverse order-rev))
+      (let ((v (car vars)))
+        (if (not (sym-atom-p v))
+          (error (cat "Invalid variable in compiled rule: " line))
+          (let* ((vname (symbol-to-string v))
+                 (lname (cat "v" (str idx)))
+                 (vmap2 (put vmap vname lname))
+                 (ord2 (if (has vmap vname) order-rev (cons vname order-rev))))
+            (build-var-env-loop (cdr vars) (fx+ idx 1) vmap2 ord2 line))))))
+
+  ;; Collect the Lean binder variable names ("v0", "v1", ...) in declaration order from vmap and ordered keys.
+  (def- collect-var-vals (keys vmap acc)
+    (if (null keys)
+      (reverse acc)
+      (collect-var-vals (cdr keys) vmap (cons (get vmap (car keys)) acc))))
+
+  ;; ---- Lean 4 pattern & obligation emission ----
+
+  ;; Translate a proper list of argument patterns into Lean 4 expressions in order.
+  (def- lean-pattern-args (args vmap acc)
+    (if (null args)
+      (reverse acc)
+      (lean-pattern-args (cdr args) vmap (cons (lean-pattern (car args) vmap) acc))))
+
+  ;; Translate a parsed optimizer pattern S-expression into its Lean 4 EvalRes expression.
+  (def- lean-pattern (pat vmap)
+    (if (not (pairp pat))
+      (error (cat "No Lean value-model interpretation for " (format-sexp pat)))
+      (let ((tag (car pat))
+            (rest (cdr pat)))
+        (cond
+          ((eq tag 'pvar)
+           (if (not (sym-atom-p rest))
+             (error (cat "No Lean value-model interpretation for " (format-sexp pat)))
+             (let ((vname (symbol-to-string rest)))
+               (if (not (has vmap vname))
+                 (error (cat "Unknown pattern variable " vname " in " (format-sexp pat)))
+                 (get vmap vname)))))
+          ((eq tag 'plit)
+           (cond
+             ((null rest) "(.ok .nil)")
+             ((eq rest t) "(.ok .tVal)")
+             ((numberp rest) (cat "(.ok (ofInt (" (str rest) ")))"))
+             (t (error (cat "No Lean value-model interpretation for " (format-sexp pat))))))
+          ((eq tag 'papp)
+           (if (not (and (proper-list-p pat) (fx= (length pat) 3) (sym-atom-p (nth 1 pat))))
+             (error (cat "No Lean value-model interpretation for " (format-sexp pat)))
+             (let* ((op-name (symbol-to-string (nth 1 pat)))
+                    (lean-op (lookup-operator op-name))
+                    (args (nth 2 pat)))
+               (if (or (null lean-op) (not (pairp args)) (not (proper-list-p args)))
+                 (error (cat "No Lean value-model interpretation for " (format-sexp pat)))
+                 (let ((rendered (lean-pattern-args args vmap nil)))
+                   (cat "(" lean-op " " (string-join rendered " ") ")"))))))
+          (t (error (cat "No Lean value-model interpretation for " (format-sexp pat))))))))
+
+  ;; Render dotted requirement pairs ((var . guard) ...) into Lean hypothesis binders `(h<i> : <guard> v<j>)`.
+  (def- render-req-binders (reqs idx vmap name acc)
+    (if (null reqs)
+      (reverse acc)
+      (let ((req (car reqs)))
+        (if (not (and (pairp req) (sym-atom-p (car req)) (sym-atom-p (cdr req))))
+          (error (cat "Invalid requirement " (format-sexp req) " in " name))
+          (let* ((vname (symbol-to-string (car req)))
+                 (kname (symbol-to-string (cdr req)))
+                 (guard-fn (lookup-guard kname)))
+            (cond
+              ((null guard-fn)
+               (error (cat "Unknown guard " kname " in " name)))
+              ((not (has vmap vname))
+               (error (cat "Unknown variable " vname " in requirement for " name)))
+              (t
+               (let ((b (cat "(h" (str idx) " : " guard-fn " " (get vmap vname) ")")))
+                 (render-req-binders (cdr reqs) (fx+ idx 1) vmap name (cons b acc))))))))))
+
+  ;; Emit one Lean 4 `example` obligation for a rule direction (forward or symmetric backward).
+  (def- lean-obligation (name vmap var-vals lhs rhs reqs backward-p)
+    (if (and (not (null reqs)) (not (proper-list-p reqs)))
+      (error (cat "Invalid requirement list in " name))
+      (let* ((val-binders (if (null var-vals)
+                            nil
+                            (list (cat "(" (string-join var-vals " ") " : EvalRes)"))))
+             (req-binders (if (null reqs)
+                            nil
+                            (render-req-binders reqs 0 vmap name nil)))
+             (binders (append val-binders req-binders))
+             (theorem (cat "law_" (s/replace-all name "-" "_") "_sound"))
+             (out-lhs (if backward-p rhs lhs))
+             (out-rhs (if backward-p lhs rhs))
+             (orient (if backward-p "  symm\n" "")))
+        (cat "example "
+             (string-join binders " ")
+             " : "
+             out-lhs
+             " = "
+             out-rhs
+             " := by\n"
+             orient
+             "  apply "
+             theorem
+             " <;> assumption\n"))))
+
+  ;; Reject raw-line characters (comments, quotes, pipes, reader macros) that parse-lisp would strip or reinterpret.
+  (def- raw-rule-chars-ok-loop (line i n)
+    (if (fx>= i n)
+      t
+      (let ((c (byte line i)))
+        (if (or (fx= c 59) (fx= c 34) (fx= c 124) (fx= c 39) (fx= c 96) (fx= c 44) (fx= c 35))
+          nil
+          (raw-rule-chars-ok-loop line (fx+ i 1) n)))))
+
+  ;; Test whether byte c is ASCII whitespace for raw rule tokenization.
+  (def- raw-ws-p (c)
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)))
+
+  ;; Scan end of one non-whitespace, non-paren raw token in line[i..n).
+  (def- scan-raw-tok-end (line i n)
+    (if (fx>= i n)
+      n
+      (let ((c (byte line i)))
+        (if (or (raw-ws-p c) (fx= c 40) (fx= c 41))
+          i
+          (scan-raw-tok-end line (fx+ i 1) n)))))
+
+  ;; Tokenize raw rule line into "(", ")", and case-preserved atom strings matching opt_law_obligations.py.
+  (def- raw-tokenize-loop (line i n acc)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((c (byte line i)))
+        (cond
+          ((raw-ws-p c) (raw-tokenize-loop line (fx+ i 1) n acc))
+          ((fx= c 40) (raw-tokenize-loop line (fx+ i 1) n (cons "(" acc)))
+          ((fx= c 41) (raw-tokenize-loop line (fx+ i 1) n (cons ")" acc)))
+          (t
+           (let ((ed (scan-raw-tok-end line (fx+ i 1) n)))
+             (raw-tokenize-loop line ed n (cons (sub line i ed) acc))))))))
+
+  ;; Build a nested list representation from raw tokens using a tag wrapper `(list 'rlist items)` so empty `()` differs from `"nil"`.
+  (def- raw-build-tree-loop (toks stk)
+    (if (null toks)
+      (if (and (pairp stk) (null (cdr stk)) (pairp (car stk)) (null (cdr (car stk))))
+        (car (car stk))
+        nil)
+      (let ((tk (car toks)))
+        (cond
+          ((equal tk "(") (raw-build-tree-loop (cdr toks) (cons nil stk)))
+          ((equal tk ")")
+           (if (or (null stk) (null (cdr stk)))
+             nil
+             (let ((form (cons 'rlist (reverse (car stk)))))
+               (raw-build-tree-loop (cdr toks) (cons (cons form (cadr stk)) (cddr stk))))))
+          (t
+           (raw-build-tree-loop (cdr toks) (cons (cons tk (car stk)) (cdr stk))))))))
+
+  ;; Test whether node is a raw parenthesized list wrapper `(rlist ...)`.
+  (def- rlist-p (x)
+    (and (pairp x) (eq (car x) 'rlist)))
+
+  ;; Collect case-sensitive raw variable names from `r-vars` into a HAMT set, rejecting non-strings or case-folding collisions.
+  (def- raw-collect-vars (xs vset seen-low)
+    (cond
+      ((null xs) vset)
+      ((stringp (car xs))
+       (let* ((v (car xs))
+              (low (string-downcase v)))
+         (if (and (has seen-low low) (not (has vset v)))
+           nil
+           (raw-collect-vars (cdr xs) (put vset v t) (put seen-low low t)))))
+      (t nil)))
+
+  ;; Validate every argument in a raw `(papp op (arg ...))` list against exact case-sensitive grammar.
+  (def- raw-validate-pat-args (args vset)
+    (cond
+      ((null args) t)
+      ((raw-validate-pat (car args) vset) (raw-validate-pat-args (cdr args) vset))
+      (t nil)))
+
+  ;; Validate one raw pattern node for exact case sensitivity and `(plit)` vs `(plit . nil)` distinction.
+  (def- raw-validate-pat (node vset)
+    (if (not (rlist-p node))
+      nil
+      (let* ((xs (cdr node))
+             (k (length xs)))
+        (cond
+          ((and (fx= k 3) (equal (nth 0 xs) "pvar") (equal (nth 1 xs) ".")
+                (stringp (nth 2 xs)) (has vset (nth 2 xs)))
+           t)
+          ((and (fx= k 1) (equal (nth 0 xs) "plit")) t)
+          ((and (fx= k 3) (equal (nth 0 xs) "plit") (equal (nth 1 xs) ".")
+                (stringp (nth 2 xs))
+                (or (equal (nth 2 xs) "t") (not (null (s/parse-int-strict (nth 2 xs))))))
+           t)
+          ((and (fx= k 3) (equal (nth 0 xs) "papp")
+                (stringp (nth 1 xs)) (not (null (lookup-operator (nth 1 xs))))
+                (rlist-p (nth 2 xs)) (pairp (cdr (nth 2 xs))))
+           (raw-validate-pat-args (cdr (nth 2 xs)) vset))
+          (t nil)))))
+
+  ;; Validate raw requirement list items `((var . guard) ...)` case-sensitively.
+  (def- raw-validate-reqs-loop (reqs vset)
+    (if (null reqs)
+      t
+      (let ((item (car reqs)))
+        (if (and (rlist-p item)
+                 (fx= (length (cdr item)) 3)
+                 (stringp (nth 0 (cdr item)))
+                 (has vset (nth 0 (cdr item)))
+                 (equal (nth 1 (cdr item)) ".")
+                 (stringp (nth 2 (cdr item)))
+                 (not (null (lookup-guard (nth 2 (cdr item))))))
+          (raw-validate-reqs-loop (cdr reqs) vset)
+          nil))))
+
+  ;; Validate a raw requirement field (`"nil"` or a list of `(var . guard)` pairs).
+  (def- raw-validate-reqs (node vset)
+    (cond
+      ((equal node "nil") t)
+      ((rlist-p node) (raw-validate-reqs-loop (cdr node) vset))
+      (t nil)))
+
+  ;; Enforce case-sensitive syntax and exact `(plit)` shape on raw line before builtin parse-lisp lowers it.
+  (def- raw-rule-valid-p (line)
+    (if (not (raw-rule-chars-ok-loop line 0 (len line)))
+      nil
+      (let ((tree (raw-build-tree-loop (raw-tokenize-loop line 0 (len line) nil) (list nil))))
+        (if (not (and (rlist-p tree) (fx= (length (cdr tree)) 9)))
+          nil
+          (let* ((xs (cdr tree))
+                 (r-name (nth 0 xs))
+                 (r-bidi (nth 1 xs))
+                 (r-vars (nth 2 xs))
+                 (r-lhs (nth 3 xs))
+                 (r-rhs (nth 4 xs))
+                 (r-fwd (nth 7 xs))
+                 (r-bwd (nth 8 xs)))
+            (if (not (and (stringp r-name)
+                          (valid-rule-name-p r-name)
+                          (stringp r-bidi)
+                          (or (equal r-bidi "nil") (equal r-bidi "t"))))
+              nil
+              (let ((vset (cond
+                            ((equal r-vars "nil") (map))
+                            ((rlist-p r-vars) (raw-collect-vars (cdr r-vars) (map) (map)))
+                            (t nil))))
+                (and (not (null vset))
+                     (raw-validate-pat r-lhs vset)
+                     (raw-validate-pat r-rhs vset)
+                     (raw-validate-reqs r-fwd vset)
+                     (if (equal r-bidi "t") (raw-validate-reqs r-bwd vset) t)))))))))
+
+  ;; Parse one rule definition line with builtin parse-lisp (after case-sensitive raw checks) and emit obligations.
+  (def- emit-rule-line (line acc)
+    (if (not (raw-rule-valid-p line))
+      (error (cat "Invalid compiled rule: " line))
+      (let ((forms (parse-lisp line)))
+        (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (proper-list-p (car forms)) (fx= (length (car forms)) 9)))
+          (error (cat "Invalid compiled rule: " line))
+          (let* ((rule (car forms))
+                 (name-sym (nth 0 rule))
+                 (bidi (nth 1 rule))
+                 (vars (nth 2 rule))
+                 (lhs-pat (nth 3 rule))
+                 (rhs-pat (nth 4 rule))
+                 (fwd-reqs (nth 7 rule))
+                 (bwd-reqs (nth 8 rule)))
+            (if (or (not (sym-atom-p name-sym))
+                    (not (valid-rule-name-p (symbol-to-string name-sym)))
+                    (not (or (null bidi) (eq bidi t)))
+                    (not (proper-list-p vars)))
+              (error (cat "Invalid compiled rule: " line))
+              (let* ((name (symbol-to-string name-sym))
+                     (venv (build-var-env-loop vars 0 (map) nil line))
+                     (vmap (car venv))
+                     (var-vals (collect-var-vals (cdr venv) vmap nil))
+                     (lhs (lean-pattern lhs-pat vmap))
+                     (rhs (lean-pattern rhs-pat vmap))
+                     (acc1 (cons (lean-obligation name vmap var-vals lhs rhs fwd-reqs nil) acc)))
+                (if (eq bidi t)
+                  (cons (lean-obligation name vmap var-vals lhs rhs bwd-reqs t) acc1)
+                  acc1))))))))
+
+  ;; Process every rule definition line in order, accumulating emitted Lean 4 obligations.
+  (def- emit-all-lines (lines acc)
+    (if (null lines)
+      (reverse acc)
+      (emit-all-lines (cdr lines) (emit-rule-line (car lines) acc))))
+
+  ;; Return Lean 4 `example` checks to append to alien_opt_rules.lean from `alien-opt --list-builtin-law-definitions` output.
+  (def emit-law-obligations (definitions)
+    (let* ((lines (s/split-lines definitions))
+           (obligations (emit-all-lines lines nil)))
+      (if (null obligations)
+        (error "The optimizer reported no builtin rules")
+        (cat "\nnamespace AlienOptRules\n\n"
+             (string-join obligations "\n")
+             "\nend AlienOptRules\n")))))

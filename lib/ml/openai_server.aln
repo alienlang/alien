@@ -1,0 +1,1042 @@
+;;; lib/ml/openai_server.aln -- Pure-Alien OpenAI-Compatible HTTP/1.1 + SSE Continuous-Batching Server
+;;;
+;;; Zero-Python production serving frontend and continuous-batching engine actor built over
+;;; lib/acr_http.aln (epoll green-actor HTTP/1.1 + SSE), ml.llama3_scheduler (continuous
+;;; batching, chunked prefill, refcounted radix KV prefix cache, W4A16 CUDA Graphs),
+;;; ml.llama3_tokenizer (Llama-3.1 BPE + incremental UTF-8 streaming), and
+;;; ml.structured_decode (zero-sync GPU JSON-schema constrained decoding).
+;;;
+;;; All heavy tables (128K BPE tokenizer, grammar vocab index, GPU scheduler state) live strictly
+;;; inside the single dedicated engine actor so per-connection HTTP green actors capture only
+;;; scalar metadata (< 64 bytes) with zero heap deep-copy overhead on accept.
+
+(module ml.openai_server
+  (import acr_http :as http)
+  (import str :as s)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import ml.runtime :as rt)
+  (import ml.llama3_serve :as l3)
+  (import ml.llama3_scheduler :as sv)
+  (import ml.llama3_tokenizer :as l3t)
+  (import ml.structured_decode :as sd)
+  (export oai-server-start! oai-server-run-main! oai-server-port oai-server-metrics oai-server-health
+          oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics oai-json-object-regex)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small helpers & option accessors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns option key k from map opts, or default fb when absent.
+  (def- opt ((opts any) (k sym) (fb any)) -> any
+    (if (and (mapp opts) (has opts k)) (get opts k) fb))
+
+  ;; Returns minimum of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Returns maximum of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Returns ceiling division of a by b.
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Space-joins tokens after converting non-strings via str.
+  (def- jn ((xs (list any))) -> str
+    (string-join (jn-go xs nil) " "))
+
+  ;; Tail accumulator converting list items to strings.
+  (def- jn-go ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+  ;; Formats device handle with optional element offset for runtime wire commands.
+  (def- hoff ((h i64) (off i64)) -> str
+    (cond ((fx= h 0) "0") ((fx= off 0) (str h)) (t (cat (str h) "+" (str off)))))
+
+  ;; Returns t iff integer x is present in list xs.
+  (def- in-list-i ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (in-list-i x (cdr xs)))))
+
+  ;; Formats non-negative f64 with 6 decimal digits for Prometheus metrics.
+  (def- fmt-f64-6 ((x f64)) -> str
+    (let* ((sc (int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 1000000.0) 0.5)))
+           (wh (fx/ sc 1000000))
+           (fr (fxmod sc 1000000))
+           (fs (str fr)))
+      (cat (str wh) "." (s/pad-left fs 6 "0"))))
+
+  ;; Returns current Unix timestamp in seconds.
+  (def- now-unix-sec () -> i64 !io
+    (fx/ (sys-time-ns) 1000000000))
+
+  ;; Converts an integer or finite f64 JSON value to f64, returning -999999.0 on invalid type/NaN.
+  (def- json-num->f64 ((v any)) -> f64
+    (cond
+      ((f64p v) (if (f64= v v) v -999999.0))
+      ((numberp v) (f64 v))
+      (t -999999.0)))
+
+  ;; Returns t iff v is an exact integer (not f64).
+  (def- exact-int-p ((v any)) -> bool
+    (and (numberp v) (not (f64p v))))
+
+  ;; Filters empty strings from a list.
+  (def- non-empty-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((fx= (len (car xs)) 0) (non-empty-strs (cdr xs) acc))
+          (t (non-empty-strs (cdr xs) (cons (car xs) acc)))))
+
+  ;; Prepends prefix dir/ to each filename.
+  (def- prefix-paths ((dir str) (fs (list str)) (acc (list str))) -> (list str)
+    (if (null fs) (reverse acc) (prefix-paths dir (cdr fs) (cons (cat dir "/" (car fs)) acc))))
+
+  ;; Lists sorted .safetensors shard paths inside checkpoint directory dir.
+  (def- list-shards ((dir str)) -> (list str) (!fs-ro !exec)
+    (let ((r (sh/exec-in-dir dir nil (list "/bin/sh" "-c" "ls *.safetensors") "")))
+      (if (not (fx= (at r 0) 0))
+        nil
+        (prefix-paths dir (s/sort-strings (non-empty-strs (s/split-lines (at r 1)) nil)) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; OpenAI Request Validation & Error / Response Builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generic flat JSON object regex for response_format {"type": "json_object"} (RFC 8259 ASCII + escapes + UTF-8).
+  (def oai-json-object-regex () -> str
+    (let* ((jch (cat "([\\x20-\\x21\\x23-\\x5b\\x5d-\\x7f]|\\\\[\"\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4}"
+                     "|[\\xc2-\\xdf][\\x80-\\xbf]"
+                     "|\\xe0[\\xa0-\\xbf][\\x80-\\xbf]|[\\xe1-\\xec\\xee-\\xef][\\x80-\\xbf][\\x80-\\xbf]|\\xed[\\x80-\\x9f][\\x80-\\xbf]"
+                     "|\\xf0[\\x90-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|[\\xf1-\\xf3][\\x80-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|\\xf4[\\x80-\\x8f][\\x80-\\xbf][\\x80-\\xbf])"))
+           (kv (cat "\\\"[A-Za-z0-9_]+\\\":(\\\"" jch "*\\\"|-?(0|[1-9][0-9]*)(\\.[0-9]+)?|true|false|null)")))
+      (cat "\\{(|" kv "(," kv ")*)\\}")))
+
+  ;; Builds an OpenAI-formatted JSON error HTTP response.
+  (def- oai-error-resp ((status i64) (etype str) (code str) (msg str)) -> (map sym any)
+    (http/acr-http-json status
+      (j/encode (map "error" (map "message" msg "type" etype "code" code)))))
+
+  ;; Validates chat message role against the supported OpenAI roles.
+  (def- valid-role-p ((r str)) -> bool
+    (or (equal r "system") (equal r "user") (equal r "assistant") (equal r "tool")))
+
+  ;; Validates vector of OpenAI messages and returns (ok . msg-list) or (err . reason).
+  (def- validate-messages ((mv any) (i i64) (n i64) (tbytes i64) (acc (list any))) -> (pair sym any)
+    (cond
+      ((fx> n 256) (cons 'err "messages exceeds 256-message limit"))
+      ((fx> tbytes 262144) (cons 'err "messages exceed 256 KiB total text limit"))
+      ((fx>= i n) (if (null acc) (cons 'err "messages must be non-empty") (cons 'ok (reverse acc))))
+      (t
+       (let ((m (at mv i)))
+         (if (not (mapp m))
+           (cons 'err "each message must be a JSON object")
+           (let ((role (map-get-or m "role" nil))
+                 (content (map-get-or m "content" nil)))
+             (cond
+               ((or (not (stringp role)) (not (valid-role-p role)))
+                (cons 'err "message.role must be one of system, user, assistant, tool"))
+               ((not (stringp content))
+                (cons 'err "message.content must be a string"))
+               ((fx> (fx+ tbytes (len content)) 262144)
+                (cons 'err "messages exceed 256 KiB total text limit"))
+               (t
+                (validate-messages mv (fx+ i 1) n (fx+ tbytes (len content))
+                                   (cons (map "role" role "content" content) acc))))))))))
+
+  ;; Validates optional response_format object: (ok . nil|('json-object key)|('json-schema key schema)) or (err . msg).
+  (def- validate-response-format ((rf any)) -> (pair sym any)
+    (cond
+      ((or (null rf) (j/json-null-p rf)) (cons 'ok nil))
+      ((not (mapp rf)) (cons 'err "response_format must be a JSON object"))
+      (t
+       (let ((rtype (map-get-or rf "type" "")))
+         (cond
+           ((equal rtype "text") (cons 'ok nil))
+           ((equal rtype "json_object") (cons 'ok (list 'json-object "__json_object__")))
+           ((equal rtype "json_schema")
+            (let* ((js (map-get-or rf "json_schema" nil))
+                   (sc (if (mapp js) (map-get-or js "schema" nil) (map-get-or rf "schema" nil))))
+              (if (not (mapp sc))
+                (cons 'err "response_format.json_schema.schema must be a JSON object")
+                (let ((key (j/encode sc)))
+                  (if (fx> (len key) 32768)
+                    (cons 'err "response_format JSON schema exceeds 32 KiB limit")
+                    (cons 'ok (list 'json-schema key sc)))))))
+           (t (cons 'err "response_format.type must be text, json_object, or json_schema")))))))
+
+  ;; Strictly parses and validates a POST /v1/chat/completions JSON body against bounds.
+  (def oai-validate-chat-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
+    (let ((dr (j/decode body)))
+      (if (or (eq (car dr) 'err) (not (mapp (cdr dr))))
+        (cons 'err "request body must be a valid JSON object")
+        (let* ((obj (cdr dr))
+               (mv (map-get-or obj "messages" nil)))
+          (if (not (vecp mv))
+            (cons 'err "field 'messages' is required and must be an array")
+            (let ((mr (validate-messages mv 0 (len mv) 0 nil)))
+              (if (eq (car mr) 'err)
+                mr
+                (validate-chat-params obj (cdr mr) max-ctx default-model))))))))
+
+  ;; Validates numeric, boolean, and structured-output parameters of a chat completion request.
+  (def- validate-chat-params ((obj any) (msgs (list any)) (max-ctx i64) (default-model str)) -> (pair sym any)
+    (let* ((model-v (map-get-or obj "model" default-model))
+           (mt-v
+             (cond
+               ((has obj "max_tokens") (get obj "max_tokens"))
+               ((has obj "max_completion_tokens")
+                (get obj "max_completion_tokens"))
+               (t 128)))
+           (temp-v (map-get-or obj "temperature" 0.0))
+           (topp-v (map-get-or obj "top_p" 1.0))
+           (seed-v (map-get-or obj "seed" 0))
+           (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
+           (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
+           (rf-r (validate-response-format (map-get-or obj "response_format" nil)))
+           (temp (json-num->f64 temp-v))
+           (topp (json-num->f64 topp-v)))
+      (cond
+        ((not (stringp model-v)) (cons 'err "field 'model' must be a string"))
+        ((or (not (exact-int-p mt-v)) (< mt-v 1) (>= mt-v max-ctx))
+         (cons 'err (cat "field 'max_tokens' must be an integer in [1, " (str (fx- max-ctx 1)) "]")))
+        ((or (f64< temp 0.0) (f64> temp 2.0))
+         (cons 'err "field 'temperature' must be a finite number in [0.0, 2.0]"))
+        ((or (f64< topp 0.0) (f64= topp 0.0) (f64> topp 1.0))
+         (cons 'err "field 'top_p' must be a finite number in (0.0, 1.0]"))
+        ((or (not (exact-int-p seed-v)) (< seed-v -2147483647) (> seed-v 2147483647))
+         (cons 'err "field 'seed' must be a 32-bit integer in [-2147483647, 2147483647]"))
+        ((not (j/json-bool-p stream-v)) (cons 'err "field 'stream' must be a boolean"))
+        ((not (j/json-bool-p igeos-v)) (cons 'err "field 'ignore_eos' must be a boolean"))
+        ((eq (car rf-r) 'err) rf-r)
+        (t
+         (cons 'ok (map 'model model-v 'messages msgs 'max-tokens mt-v 'temp temp 'topp topp
+                        'seed (if (fx< seed-v 0) (fx- 0 seed-v) seed-v)
+                        'stream (j/json-true-p stream-v)
+                        'ignore-eos (j/json-true-p igeos-v)
+                        'response-format (cdr rf-r)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic GPU Grammar Pool (Bitmask Slot Allocator + Schema Cache)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs u32 words of an i64-vec into a little-endian binary string in 4096-word chunks.
+  (def- pack-u32-i64v ((v i64-vec)) -> str
+    (pack-u32-chunks v 0 (i64-vec-len v) nil))
+
+  ;; Chunked outer loop for pack-u32-i64v.
+  (def- pack-u32-chunks ((v i64-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((hi (imin n (fx+ i 4096))))
+        (pack-u32-chunks v hi n (cons (pack-u32-span v i hi nil) acc)))))
+
+  ;; Inner span loop encoding u32 words as 4-byte little-endian strings.
+  (def- pack-u32-span ((v i64-vec) (i i64) (hi i64) (acc (list str))) -> str
+    (if (fx>= i hi)
+      (bytes-concat (reverse acc))
+      (pack-u32-span v (fx+ i 1) hi (cons (bytes-u32 (i64-vec-ref v i)) acc))))
+
+  ;; Allocates a fixed-capacity GPU grammar bitmask pool before CUDA Graph engine capture.
+  (def- gpool-new! ((sess rt/RtSession) (v i64) (max-seqs i64) (rmax i64) (cap-states i64)) -> any (!io !net !try)
+    (let* ((words (cdiv v 32))
+           (_p (l3/l3-call! sess "GRAMMAR_PREPARE"))
+           (bm-h (l3/l3-alloc! sess "u32" (fx* cap-states words)))
+           (st-h (l3/l3-alloc! sess "i32" max-seqs))
+           (rm-h (l3/l3-alloc! sess "i32" rmax))
+           (er-h (l3/l3-alloc! sess "i32" 1))
+           (_z0 (l3/l3-call! sess (jn (list "SV_ZERO" bm-h (fx* cap-states words)))))
+           (_z1 (l3/l3-call! sess (jn (list "SV_ZERO" st-h max-seqs))))
+           (_z2 (l3/l3-call! sess (jn (list "SV_ZERO" er-h 1))))
+           (_rm (sv/sv-set-i32! sess rm-h 0 (rep-i -1 rmax)))
+           (gopt (map 'states st-h 'bitmask bm-h 'next 0 'row-map rm-h
+                      'num-states cap-states 'err er-h 'advance nil)))
+      (map 'bitmask bm-h 'states st-h 'row-map rm-h 'err er-h 'cap cap-states
+           'used 0 'v v 'words words 'cache (map) 'neg-cache (map) 'neg-q (cons nil nil) 'gopt gopt
+           'handles (list bm-h st-h rm-h er-h))))
+
+  ;; Evicts the oldest entry from the negative-cache FIFO queue (front . back), returning (list nc1 q1).
+  (def- gpool-neg-evict ((nc any) (q any)) -> (list any)
+    (let* ((f (car q))
+           (b (cdr q))
+           (f1 (if (null f) (reverse b) f))
+           (b1 (if (null f) nil b)))
+      (if (null f1)
+        (list (map) (cons nil nil))
+        (list (map-del nc (car f1)) (cons (cdr f1) b1)))))
+
+  ;; Records a deterministic grammar compile failure in the bounded negative cache (256-entry FIFO eviction).
+  (def- gpool-neg-put ((gp any) (key str) (msg str)) -> any
+    (let* ((nc (map-get-or gp 'neg-cache (map)))
+           (q (map-get-or gp 'neg-q (cons nil nil))))
+      (if (has nc key)
+        (put gp 'neg-cache (put nc key msg))
+        (let* ((ev (if (fx>= (map-len nc) 256) (gpool-neg-evict nc q) (list nc q)))
+               (nc1 (put (nth 0 ev) key msg))
+               (q1 (nth 1 ev)))
+          (put (put gp 'neg-cache nc1) 'neg-q (cons (car q1) (cons key (cdr q1))))))))
+
+  ;; Repeats integer x n times.
+  (def- rep-i ((x i64) (n i64)) -> (list i64) (rep-i-go x n nil))
+
+  ;; Tail accumulator for rep-i.
+  (def- rep-i-go ((x i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-i-go x (fx- n 1) (cons x acc))))
+
+  ;; Frees all GPU handles owned by the grammar pool.
+  (def- gpool-free! ((sess rt/RtSession) (gp any)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (get gp 'handles)))
+
+  ;; Compiles (or fetches cached) response_format schema and uploads its bitmask into the GPU pool.
+  ;; Negative-caches compile failures so repeated bad schemas fail in O(1).
+  ;; Returns (list 'ok entry next-gp) or (list 'err msg next-gp).
+  (def- gpool-get-or-compile! ((sess rt/RtSession) (gp any) (sd-vocab any) (rf any)) -> (list any) (!io !fs !net !try)
+    (let* ((key (nth 1 rf))
+           (hit (map-get-or (get gp 'cache) key nil))
+           (neg (map-get-or (map-get-or gp 'neg-cache (map)) key nil)))
+      (cond
+        ((not (null hit)) (list 'ok hit gp))
+        ((not (null neg)) (list 'err neg gp))
+        (t
+         (let ((dr (if (eq (car rf) 'json-object)
+                     (sd/sd-compile-regex (oai-json-object-regex))
+                     (sd/sd-compile-schema (nth 2 rf)))))
+           (if (eq (car dr) 'err)
+             (let ((msg (cat "grammar compile failed: " (str (cdr dr)))))
+               (list 'err msg (gpool-neg-put gp key msg)))
+             (let* ((idx (sd/sd-index-dfa (cdr dr) sd-vocab))
+                    (ms (get idx 'num-states))
+                    (used (get gp 'used))
+                    (cap (get gp 'cap))
+                    (words (get gp 'words)))
+               (if (fx> (fx+ used ms) cap)
+                 (list 'err "grammar state pool capacity exceeded" gp)
+                 (let* ((bm-raw (pack-u32-i64v (get idx 'bitmask)))
+                        (nelem (fx* ms words))
+                        (ru (rt/rt-upload-bytes sess "u32" nelem bm-raw)))
+                   (if (eq (car ru) 'err)
+                     (list 'err (cat "grammar upload failed: " (str (cdr ru))) gp)
+                     (let* ((th (cdr ru))
+                            (cp-r (xa-try (lambda ()
+                                            (l3/l3-call! sess (jn (list "SV_COPY" (hoff (get gp 'bitmask) (fx* used words)) th nelem)))
+                                            (l3/l3-call! sess "SYNC"))))
+                            (_fr (rt/rt-free sess th)))
+                       (if (not (eq (at cp-r 0) 'ok))
+                         (list 'err (cat "grammar copy failed: " (str (at cp-r 1))) gp)
+                         (let* ((entry (map 'offset used 'num-states ms 'done-state (fx+ used (get idx 'done-state))
+                                            'next (get idx 'next) 'v (get idx 'v)))
+                                (gp1 (put (put gp 'used (fx+ used ms)) 'cache (put (get gp 'cache) key entry))))
+                           (list 'ok entry gp1))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prometheus /metrics Formatter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats live engine metrics snapshot into Prometheus 0.0.4 text exposition format.
+  (def oai-format-metrics ((m any)) -> str
+    (let* ((ttft-cnt (get m 'ttft-cnt))
+           (ttft-sum (f64/ (f64 (get m 'ttft-sum-ns)) 1000000000.0))
+           (ttft-avg (if (fx> ttft-cnt 0) (f64/ ttft-sum (f64 ttft-cnt)) 0.0))
+           (tpot-cnt (get m 'tpot-cnt))
+           (tpot-sum (f64/ (f64 (get m 'tpot-sum-ns)) 1000000000.0))
+           (tpot-avg (if (fx> tpot-cnt 0) (f64/ tpot-sum (f64 tpot-cnt)) 0.0))
+           (nblocks (get m 'kv-total))
+           (nused (fx- nblocks (get m 'kv-free)))
+           (kv-ratio (if (fx> nblocks 0) (f64/ (f64 nused) (f64 nblocks)) 0.0))
+           (ptoks (get m 'tok-prompt))
+           (htoks (get m 'prefix-hit-toks))
+           (hit-ratio (if (fx> ptoks 0) (f64/ (f64 htoks) (f64 ptoks)) 0.0)))
+      (bytes-concat
+        (list
+          "# HELP alien_ttft_seconds Mean time-to-first-token in seconds.\n"
+          "# TYPE alien_ttft_seconds gauge\n"
+          "alien_ttft_seconds " (fmt-f64-6 ttft-avg) "\n"
+          "alien_ttft_seconds_sum " (fmt-f64-6 ttft-sum) "\n"
+          "alien_ttft_seconds_count " (str ttft-cnt) "\n"
+          "# HELP alien_tpot_seconds Mean time-per-output-token (inter-token latency) in seconds.\n"
+          "# TYPE alien_tpot_seconds gauge\n"
+          "alien_tpot_seconds " (fmt-f64-6 tpot-avg) "\n"
+          "alien_tpot_seconds_sum " (fmt-f64-6 tpot-sum) "\n"
+          "alien_tpot_seconds_count " (str tpot-cnt) "\n"
+          "# HELP alien_active_requests Number of currently running requests.\n"
+          "# TYPE alien_active_requests gauge\n"
+          "alien_active_requests " (str (get m 'active)) "\n"
+          "# HELP alien_waiting_requests Number of queued waiting requests.\n"
+          "# TYPE alien_waiting_requests gauge\n"
+          "alien_waiting_requests " (str (get m 'waiting)) "\n"
+          "# HELP alien_kv_cache_usage_ratio Fraction of physical KV cache blocks currently occupied.\n"
+          "# TYPE alien_kv_cache_usage_ratio gauge\n"
+          "alien_kv_cache_usage_ratio " (fmt-f64-6 kv-ratio) "\n"
+          "alien_kv_blocks_used " (str nused) "\n"
+          "alien_kv_blocks_free " (str (get m 'kv-free)) "\n"
+          "alien_kv_blocks_total " (str nblocks) "\n"
+          "# HELP alien_prefix_cache_hits_total Total prompt tokens served directly from the radix KV prefix cache.\n"
+          "# TYPE alien_prefix_cache_hits_total counter\n"
+          "alien_prefix_cache_hits_total " (str htoks) "\n"
+          "alien_prefix_cache_hit_ratio " (fmt-f64-6 hit-ratio) "\n"
+          "# HELP alien_tokens_generated_total Total output tokens generated across all requests.\n"
+          "# TYPE alien_tokens_generated_total counter\n"
+          "alien_tokens_generated_total " (str (get m 'tok-gen)) "\n"
+          "alien_prompt_tokens_total " (str ptoks) "\n"
+          "alien_requests_total " (str (get m 'req-total)) "\n"
+          "alien_requests_aborted_total " (str (get m 'req-aborted)) "\n"
+          "alien_structured_requests_total " (str (get m 'req-structured)) "\n"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Continuous-Batching Engine Actor (Owns Tokenizer, Grammar Vocab & GPU State)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes metrics counter map.
+  (def- init-metrics () -> any
+    (map 'req-total 0 'req-aborted 0 'req-structured 0 'tok-gen 0 'tok-prompt 0
+         'prefix-hit-toks 0 'prefix-hit-reqs 0 'ttft-sum-ns 0 'ttft-cnt 0
+         'tpot-sum-ns 0 'tpot-cnt 0))
+
+  ;; Builds a live metrics snapshot combining engine counters and scheduler KV state.
+  (def- snapshot-metrics ((st any)) -> any
+    (let* ((sc (get st 'sched))
+           (ks (sv/sched-stats sc))
+           (m (get st 'metrics)))
+      (put (put (put (put (put m 'active (length (sv/sched-get sc 'running)))
+                               'waiting (fx+ (length (sv/sched-get sc 'waiting)) (length (sv/sched-get sc 'arrivals))))
+                          'kv-free (nth 0 ks))
+                     'kv-cached (nth 1 ks))
+           'kv-total (nth 3 ks))))
+
+  ;; Aborts request req-id cleanly if present in active clients, releasing KV blocks and batch slot.
+  (def- abort-client ((st any) (req-id i64)) -> any
+    (let* ((clients (get st 'clients))
+           (cl (map-get-or clients req-id nil)))
+      (if (null cl)
+        st
+        (let* ((cpid (get cl 'pid))
+               (sc1 (sv/sched-abort (get st 'sched) req-id))
+               (sc2 (sv/sched-prune-seq sc1 req-id))
+               (m (get st 'metrics))
+               (m1 (put m 'req-aborted (fx+ (get m 'req-aborted) 1))))
+          (put (put (put (put st 'sched sc2) 'clients (map-del clients req-id))
+                    'pid-to-req (map-del (get st 'pid-to-req) cpid))
+               'metrics m1)))))
+
+  ;; Handles a new 'submit message: tokenizes chat messages, compiles optional grammar, submits into scheduler.
+  (def- handle-submit! ((st0 any) (reply-pid pid) (spec any) (tag i64)) -> any (!io !fs !net !actors !try)
+    (let* ((prev-rid (map-get-or (get st0 'pid-to-req) reply-pid -1))
+           (st (if (fx>= prev-rid 0) (abort-client st0 prev-rid) st0))
+           (tok (get st 'tok))
+           (max-ctx (get st 'max-ctx))
+           (prompt (l3t/l3tok-encode-chat tok (get spec 'messages)))
+           (plen (length prompt)))
+      (if (or (fx< plen 1) (fx>= plen max-ctx))
+        (progn
+          (send reply-pid (list 'submit-err tag (cat "prompt length " (str plen) " exceeds context window " (str max-ctx))))
+          st)
+        (let* ((max-new (imin (get spec 'max-tokens) (fx- max-ctx plen)))
+               (rf (get spec 'response-format))
+               (gr-try (if (null rf)
+                         (vec 'ok (list 'ok nil (get st 'gpool)))
+                         (xa-try (lambda () (gpool-get-or-compile! (get st 'sess) (get st 'gpool) (get st 'sd-vocab) rf)))))
+               (gr-res (if (eq (at gr-try 0) 'ok)
+                         (at gr-try 1)
+                         (list 'err (cat "grammar error: " (str (at gr-try 1))) (get st 'gpool)))))
+          (if (eq (car gr-res) 'err)
+            (progn
+              (send reply-pid (list 'submit-err tag (nth 1 gr-res)))
+              (put st 'gpool (nth 2 gr-res)))
+            (let* ((gentry (nth 1 gr-res))
+                   (gp1 (nth 2 gr-res))
+                   (rid (get st 'next-id))
+                   (sc0 (get st 'sched))
+                   (step (sv/sched-get sc0 'step))
+                   (constr (not (null gentry)))
+                   (gstart (if constr (get gentry 'offset) -1))
+                   (igeos (and (not constr) (get spec 'ignore-eos)))
+                   (rq (list rid prompt max-new step (get spec 'temp) (get spec 'topp) (get spec 'seed) -1 constr gstart igeos))
+                   (sc1 (sv/sched-submit sc0 rq))
+                   (now (sys-time-ns))
+                   (cl (map 'pid reply-pid 'gen-sent 0 't-submit now 't-first 0 't-prev now
+                            'plen plen 'gentry gentry 'gstate gstart 'ignore-eos igeos 'utf8 (l3t/l3tok-utf8-new)))
+                   (m0 (get st 'metrics))
+                   (m1 (put (put m0 'req-total (fx+ (get m0 'req-total) 1))
+                            'req-structured (if constr (fx+ (get m0 'req-structured) 1) (get m0 'req-structured)))))
+              (monitor reply-pid)
+              (send reply-pid (list 'submit-ok tag rid))
+              (put (put (put (put (put (put st 'sched sc1) 'gpool gp1) 'next-id (fx+ rid 1))
+                                  'clients (put (get st 'clients) rid cl))
+                        'pid-to-req (put (get st 'pid-to-req) reply-pid rid))
+                   'metrics m1)))))))
+
+  ;; Handles a single control or data message arriving at the engine actor.
+  ;; Returns (cons stop-flag next-st).
+  (def- handle-engine-msg! ((st any) (msg any)) -> (pair bool any) (!io !fs !net !actors !try)
+    (cond
+      ((and (pairp msg) (eq (car msg) 'submit))
+       (cons nil (handle-submit! st (nth 1 msg) (nth 2 msg) (nth 3 msg))))
+      ((and (pairp msg) (eq (car msg) 'abort))
+       (cons nil (abort-client st (nth 1 msg))))
+      ((and (pairp msg) (eq (car msg) 'abort-pid))
+       (let ((rid (map-get-or (get st 'pid-to-req) (nth 1 msg) -1)))
+         (cons nil (if (fx>= rid 0) (abort-client st rid) st))))
+      ((and (pairp msg) (eq (car msg) 'down))
+       (let* ((cpid (nth 1 msg))
+              (rid (map-get-or (get st 'pid-to-req) cpid -1)))
+         (cons nil (if (fx>= rid 0) (abort-client st rid) st))))
+      ((and (pairp msg) (eq (car msg) 'metrics))
+       (send (nth 1 msg) (list 'metrics-ok (snapshot-metrics st)))
+       (cons nil st))
+      ((and (pairp msg) (eq (car msg) 'health))
+       (let ((sn (snapshot-metrics st)))
+         (send (nth 1 msg) (list 'health-ok (get st 'model-id) (get sn 'active) (get sn 'waiting))))
+       (cons nil st))
+      ((and (pairp msg) (eq (car msg) 'leak-check))
+       (let* ((sc (get st 'sched))
+              (lc (sv/sched-leak-check sc))
+              (gerr (xa-try (lambda () (sd/sd-check-err! (get st 'sess) (get (get st 'gpool) 'err)))))
+              (ok (and (nth 0 lc)
+                       (fx= (map-len (get st 'clients)) 0)
+                       (fx= (length (sv/sched-get sc 'rows)) (sv/sv-engine-get (sv/sched-get sc 'e) 'max-seqs))
+                       (eq (at gerr 0) 'ok))))
+         (send (nth 1 msg) (list 'leak-ok ok (nth 1 lc) (nth 2 lc) (nth 3 lc) (map-len (get st 'clients)))))
+       (cons nil st))
+      ((and (pairp msg) (eq (car msg) 'stop))
+       (cons t (put st 'stop-reply (nth 1 msg))))
+      ((and (pairp msg) (eq (car msg) 'stop-main))
+       (cons t (put st 'stop-main t)))
+      (t (cons nil st))))
+
+  ;; Drains all immediately available messages from the engine mailbox without blocking.
+  (def- drain-mailbox! ((st any)) -> (pair bool any) (!io !fs !net !actors !try)
+    (let ((got (recv-timeout 0)))
+      (if (null got)
+        (cons nil st)
+        (let ((r (handle-engine-msg! st (cdr got))))
+          (if (car r) r (drain-mailbox! (cdr r)))))))
+
+  ;; Advances constrained grammar state for token tk: returns (cons next-global-state hit-done-p).
+  (def- advance-grammar-host ((gentry any) (cur-gstate i64) (tk i64)) -> (pair i64 bool)
+    (let* ((off (get gentry 'offset))
+           (v (get gentry 'v))
+           (done-s (get gentry 'done-state))
+           (local-s (fx- cur-gstate off))
+           (ns-local (if (and (fx>= local-s 0) (fx>= tk 0) (fx< tk v))
+                       (i32-vec-ref (get gentry 'next) (fx+ (fx* local-s v) tk))
+                       -1))
+           (ns-glob (if (fx>= ns-local 0) (fx+ off ns-local) done-s)))
+      (cons ns-glob (fx= ns-glob done-s))))
+
+  ;; Emits UTF-8 text chunks, updates grammar states, and retires completed sequences after one GPU step.
+  (def- dispatch-step-outputs! ((st any) (rids (list any)) (now i64)) -> any (!io !net !actors !try)
+    (if (null rids)
+      st
+      (let* ((rid (car rids))
+             (cl (map-get-or (get st 'clients) rid nil)))
+        (if (null cl)
+          (dispatch-step-outputs! st (cdr rids) now)
+          (let* ((sc (get st 'sched))
+                 (sq (map-get-or (sv/sched-get sc 'seqs) rid nil)))
+            (if (null sq)
+              (dispatch-step-outputs! st (cdr rids) now)
+              (dispatch-one-client! st rid cl sq now (cdr rids))))))))
+
+  ;; Processes one client's post-step token emission, UTF-8 boundary buffering, grammar advance, and finish.
+  (def- dispatch-one-client! ((st any) (rid i64) (cl any) (sq any) (now i64) (rest (list any))) -> any
+    (!io !net !actors !try)
+    (let* ((gen (get sq 'gen))
+           (sent (get cl 'gen-sent)))
+      (if (fx<= gen sent)
+        (dispatch-step-outputs! st rest now)
+        (let* ((tk (car (get sq 'out)))
+               (cpid (get cl 'pid))
+               (tok (get st 'tok))
+               (eos-p (and (not (get cl 'ignore-eos)) (in-list-i tk (l3t/l3tok-eos-ids tok))))
+               (gentry (get cl 'gentry))
+               (gr-adv (if (null gentry) (cons -1 nil) (advance-grammar-host gentry (get cl 'gstate) tk)))
+               (next-gs (car gr-adv))
+               (gr-done (cdr gr-adv))
+               (sched-done (eq (get sq 'state) 'done))
+               (finished (or sched-done gr-done eos-p))
+               (raw (if eos-p "" (let ((r0 (l3t/l3tok-decode-id tok tk))) (if (and (get cl 'ignore-eos) (fx= (len r0) 0)) " " r0))))
+               (up (l3t/l3tok-utf8-push (get cl 'utf8) raw))
+               (emit (car up))
+               (pend1 (cdr up))
+               (m0 (get st 'metrics))
+               (m1 (put m0 'tok-gen (fx+ (get m0 'tok-gen) 1)))
+               (m2 (if (fx= gen 1)
+                     (put (put m1 'ttft-sum-ns (fx+ (get m1 'ttft-sum-ns) (fx- now (get cl 't-submit))))
+                          'ttft-cnt (fx+ (get m1 'ttft-cnt) 1))
+                     (put (put m1 'tpot-sum-ns (fx+ (get m1 'tpot-sum-ns) (fx- now (get cl 't-prev))))
+                          'tpot-cnt (fx+ (get m1 'tpot-cnt) 1)))))
+          (if (fx> (len emit) 0) (send cpid (list 'chunk rid emit)) nil)
+          (if finished
+            (let* ((tail (l3t/l3tok-utf8-flush pend1))
+                   (_ft (if (fx> (len tail) 0) (send cpid (list 'chunk rid tail)) nil))
+                   (sc1 (if (eq (get sq 'state) 'running) (sv/sched-finish-seq (get st 'sched) rid now) (get st 'sched)))
+                   (sc2 (sv/sched-prune-seq sc1 rid))
+                   (reason (if (or eos-p gr-done) "stop" "length"))
+                   (plen (get sq 'plen))
+                   (hit (get sq 'hit))
+                   (m3 (put (put (put m2 'tok-prompt (fx+ (get m2 'tok-prompt) plen))
+                                 'prefix-hit-toks (fx+ (get m2 'prefix-hit-toks) hit))
+                            'prefix-hit-reqs (if (fx> hit 0) (fx+ (get m2 'prefix-hit-reqs) 1) (get m2 'prefix-hit-reqs)))))
+              (send cpid (list 'done rid reason plen hit gen))
+              (dispatch-step-outputs!
+                (put (put (put (put st 'sched sc2) 'clients (map-del (get st 'clients) rid))
+                          'pid-to-req (map-del (get st 'pid-to-req) cpid))
+                     'metrics m3)
+                rest now))
+            (let* ((sc1 (if (not (null gentry))
+                          (sv/sched-set-gstate! (get st 'sess) (get st 'sched) rid next-gs)
+                          (get st 'sched)))
+                   (cl1 (put (put (put (put (put cl 'gen-sent gen) 't-prev now)
+                                       't-first (if (fx= gen 1) now (get cl 't-first)))
+                                  'gstate next-gs)
+                             'utf8 pend1)))
+              (dispatch-step-outputs!
+                (put (put (put st 'sched sc1) 'clients (put (get st 'clients) rid cl1)) 'metrics m2)
+                rest now)))))))
+
+  ;; Main continuous-batching engine actor loop: blocks when idle, drains mailbox before every GPU step.
+  (def- engine-actor-loop ((st any)) -> sym (!io !fs !fs-ro !net !exec !actors !try)
+    (let ((pre (if (sv/sched-idle-p (get st 'sched))
+                 (let ((r1 (handle-engine-msg! st (recv))))
+                   (if (car r1) r1 (drain-mailbox! (cdr r1))))
+                 (drain-mailbox! st))))
+      (if (car pre)
+        (let* ((stf (cdr pre))
+               (_hs (if (and (has stf 'http-srv) (not (null (get stf 'http-srv))))
+                      (http/acr-http-stop (get stf 'http-srv))
+                      nil))
+               (sc0 (get stf 'sched))
+               (_lc (if (has stf 'stop-main)
+                      (let* ((lc (sv/sched-leak-check sc0))
+                             (gerr (xa-try (lambda () (sd/sd-check-err! (get stf 'sess) (get (get stf 'gpool) 'err)))))
+                             (ok (and (nth 0 lc)
+                                      (fx= (map-len (get stf 'clients)) 0)
+                                      (fx= (length (sv/sched-get sc0 'rows))
+                                           (sv/sv-engine-get (sv/sched-get sc0 'e) 'max-seqs))
+                                      (eq (at gerr 0) 'ok))))
+                        (print (cat "ALIEN_SERVE_LEAK_CHECK ok=" (if ok "true" "false")
+                                    " free_blocks=" (str (nth 1 lc))
+                                    " cached_nodes=" (str (nth 2 lc))
+                                    " total_blocks=" (str (nth 3 lc))
+                                    " live_clients=" (str (map-len (get stf 'clients))))))
+                      nil))
+               (sc1 (sv/sched-release-all! sc0))
+               (_ef (sv/sv-engine-free! (get stf 'sess) (sv/sched-get sc1 'e)))
+               (_gf (gpool-free! (get stf 'sess) (get stf 'gpool)))
+               (_mf (if (get stf 'own-model) (sv/sv-model-free! (get stf 'sess) (get stf 'model)) nil))
+               (_rs (if (get stf 'own-sess) (rt/rt-stop (get stf 'sess)) nil)))
+          (if (has stf 'stop-reply) (send (get stf 'stop-reply) (list 'engine-stopped (self))) nil)
+          'stopped)
+        (let ((st1 (cdr pre)))
+          (if (sv/sched-idle-p (get st1 'sched))
+            (engine-actor-loop st1)
+            (let* ((sc1 (sv/sched-step! (get st1 'sess) (get st1 'sched)))
+                   (now (sys-time-ns))
+                   (st2 (dispatch-step-outputs! (put st1 'sched sc1) (map-keys (get st1 'clients)) now)))
+              (engine-actor-loop st2)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP/1.1 + SSE Streaming Route Handlers (Zero Heavy Captures!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds an OpenAI non-streaming chat.completion JSON payload.
+  (def- build-completion-json ((cid str) (created i64) (model str) (content str) (reason str)
+                               (ptoks i64) (cached i64) (ctoks i64)) -> str
+    (j/encode
+      (map "id" cid
+           "object" "chat.completion"
+           "created" created
+           "model" model
+           "choices" (vec (map "index" 0
+                               "message" (map "role" "assistant" "content" content)
+                               "finish_reason" reason))
+           "usage" (map "prompt_tokens" ptoks
+                        "completion_tokens" ctoks
+                        "total_tokens" (fx+ ptoks ctoks)
+                        "cached_tokens" cached
+                        "prompt_tokens_details" (map "cached_tokens" cached)))))
+
+  ;; Builds one OpenAI SSE data chunk line for chat.completion.chunk.
+  (def- build-sse-chunk ((cid str) (created i64) (model str) (delta any) (reason any) (usage any)) -> str
+    (let* ((base (map "id" cid
+                      "object" "chat.completion.chunk"
+                      "created" created
+                      "model" model
+                      "choices" (vec (map "index" 0 "delta" delta "finish_reason" reason))))
+           (obj (if (null usage) base (put base "usage" usage))))
+      (cat "data: " (j/encode obj) "\n\n")))
+
+  ;; Receives emitted UTF-8 chunks for a non-streaming request and builds the final JSON response.
+  (def- collect-nonstream ((eng pid) (rid i64) (cid str) (created i64) (model str) (acc (list str)))
+    -> (map sym any) (!io !actors)
+    (recv-match
+      ((list 'chunk r txt) :when (fx= r rid)
+       (collect-nonstream eng rid cid created model (cons txt acc)))
+      ((list 'done r reason ptoks cached ctoks) :when (fx= r rid)
+       (http/acr-http-json 200
+         (build-completion-json cid created model (bytes-concat (reverse acc)) reason ptoks cached ctoks)))
+      ((:after 180000)
+       (send eng (list 'abort rid))
+       (oai-error-resp 504 "server_error" "timeout" "generation timed out"))))
+
+  ;; Streams emitted UTF-8 chunks as real SSE frames with immediate broken-pipe abort cleanup.
+  ;; Wraps an HttpStreamDone into the (map sym any) legacy handler return expected by acr-http-start.
+  (def- stream-done->map ((d http/HttpStreamDone)) -> (map sym any)
+    (map ':streamed (get d ':streamed) ':keep-alive (get d ':keep-alive) ':ok (get d ':ok)))
+
+  (def- stream-sse-loop ((eng pid) (rid i64) (st http/HttpStreamHandle) (cid str) (created i64) (model str)
+                         (first-p bool)) -> (map sym any) (!io !actors)
+    (recv-match
+      ((list 'chunk r emit) :when (fx= r rid)
+       (let* ((delta (if first-p (map "role" "assistant" "content" emit) (map "content" emit)))
+              (ok (http/acr-http-stream-chunk st
+                    (build-sse-chunk cid created model delta (j/json-null) nil))))
+         (if ok
+           (stream-sse-loop eng rid st cid created model nil)
+           (progn
+             (send eng (list 'abort rid))
+             (stream-done->map (http/acr-http-stream-end st))))))
+      ((list 'done r reason ptoks cached ctoks) :when (fx= r rid)
+       (let* ((usage (map "prompt_tokens" ptoks
+                          "completion_tokens" ctoks
+                          "total_tokens" (fx+ ptoks ctoks)
+                          "cached_tokens" cached
+                          "prompt_tokens_details" (map "cached_tokens" cached)))
+              (ok2 (http/acr-http-stream-chunk st
+                     (build-sse-chunk cid created model (map) reason usage)))
+              (_ok3 (if ok2 (http/acr-http-stream-chunk st "data: [DONE]\n\n") nil)))
+         (stream-done->map (http/acr-http-stream-end st))))
+      ((:after 180000)
+       (send eng (list 'abort rid))
+       (stream-done->map (http/acr-http-stream-end st)))))
+
+  ;; Handles POST /v1/chat/completions for both streaming SSE and non-streaming JSON responses.
+  (def- handle-chat-completions ((req http/HttpReq) (eng pid) (max-ctx i64) (model-id str))
+    -> (map sym any) (!io !actors)
+    (let ((vr (oai-validate-chat-req (get req ':body) max-ctx model-id)))
+      (if (eq (car vr) 'err)
+        (oai-error-resp 400 "invalid_request_error" "invalid_request" (str (cdr vr)))
+        (let* ((spec (cdr vr))
+               (me (self))
+               (tag (sys-time-ns)))
+          (send eng (list 'submit me spec tag))
+          (recv-match
+            ((list 'submit-err t0 emsg) :when (fx= t0 tag)
+             (oai-error-resp 400 "invalid_request_error" "invalid_request" emsg))
+            ((list 'submit-ok t0 rid) :when (fx= t0 tag)
+             (let ((cid (cat "chatcmpl-" (str rid)))
+                   (created (now-unix-sec))
+                   (mname (get spec 'model)))
+               (if (not (get spec 'stream))
+                 (collect-nonstream eng rid cid created mname nil)
+                 (let* ((hdrs (map "content-type" "text/event-stream; charset=utf-8"
+                                   "cache-control" "no-cache"
+                                   "x-accel-buffering" "no"))
+                        (st (http/acr-http-stream-start req 200 hdrs)))
+                   (if (get st ':ok)
+                     (stream-sse-loop eng rid st cid created mname t)
+                     (progn
+                       (send eng (list 'abort rid))
+                       (stream-done->map (http/acr-http-stream-end st))))))))
+            ((:after 60000)
+             (send eng (list 'abort-pid me))
+             (oai-error-resp 503 "server_error" "engine_busy" "engine actor did not accept request")))))))
+
+  ;; Handles GET /health by querying the live engine actor.
+  (def- handle-health ((eng pid)) -> (map sym any) (!io !actors)
+    (send eng (list 'health (self)))
+    (recv-match
+      ((list 'health-ok mid act wait)
+       (http/acr-http-json 200
+         (j/encode (map "status" "ok" "ready" (j/json-true) "model" mid
+                        "active_requests" act "waiting_requests" wait))))
+      ((:after 5000)
+       (oai-error-resp 503 "server_error" "unhealthy" "engine health probe timed out"))))
+
+  ;; Handles GET /v1/models returning OpenAI model list metadata.
+  (def- handle-models ((model-id str) (created i64)) -> (map sym any)
+    (http/acr-http-json 200
+      (j/encode (map "object" "list"
+                     "data" (vec (map "id" model-id "object" "model" "created" created "owned_by" "alien"))))))
+
+  ;; Handles GET /metrics returning Prometheus exposition format.
+  (def- handle-metrics ((eng pid)) -> (map sym any) (!io !actors)
+    (send eng (list 'metrics (self)))
+    (recv-match
+      ((list 'metrics-ok m)
+       (http/acr-http-response 200
+         (map "content-type" "text/plain; version=0.0.4; charset=utf-8")
+         (oai-format-metrics m)))
+      ((:after 5000)
+       (oai-error-resp 503 "server_error" "metrics_timeout" "metrics query timed out"))))
+
+  ;; Top-level HTTP route dispatcher for the OpenAI-compatible server.
+  (def- dispatch-http ((req http/HttpReq) (eng pid) (max-ctx i64) (model-id str) (created i64))
+    -> (map sym any) (!io !actors)
+    (let ((method (get req ':method))
+          (path (get req ':path)))
+      (cond
+        ((and (equal method "GET") (equal path "/health")) (handle-health eng))
+        ((and (equal method "GET") (equal path "/v1/models")) (handle-models model-id created))
+        ((and (equal method "GET") (equal path "/metrics")) (handle-metrics eng))
+        ((and (equal method "POST") (equal path "/v1/chat/completions"))
+         (handle-chat-completions req eng max-ctx model-id))
+        ((or (equal path "/health") (equal path "/v1/models")
+             (equal path "/metrics") (equal path "/v1/chat/completions"))
+         (oai-error-resp 405 "invalid_request_error" "method_not_allowed"
+           (cat "method " method " not allowed on " path)))
+        (t
+         (oai-error-resp 404 "invalid_request_error" "not_found"
+           (cat "unknown route: " path))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine Actor Bootstrap & Public Server Lifecycle API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads tokenizer and grammar vocab inside the engine actor heap (zero cross-actor copy).
+  (def- load-tokenizers ((opts any) (vocab-size i64)) -> (pair sym any) !fs-ro
+    (let ((ckpt (opt opts 'ckpt-dir "")))
+      (if (fx> (len ckpt) 0)
+        (let* ((tpath (cat ckpt "/tokenizer.json"))
+               (tr (l3t/l3tok-load-hf tpath)))
+          (if (eq (car tr) 'err)
+            tr
+            (let ((sr (sd/sd-load-vocab-hf tpath)))
+              (if (eq (car sr) 'err)
+                sr
+                (cons 'ok (cons (cdr tr) (cdr sr)))))))
+        (let* ((tok (l3t/l3tok-make-synthetic vocab-size))
+               (sdv (sd/sd-make-vocab (l3t/l3tok-tok-list tok) (l3t/l3tok-eos-ids tok))))
+          (cons 'ok (cons tok sdv))))))
+
+  ;; Engine actor entrypoint: initializes GPU model, tokenizer, grammar pool, CUDA Graphs, and notifies parent.
+  (def- engine-actor-boot! ((parent pid) (opts any)) -> sym (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((ckpt (opt opts 'ckpt-dir ""))
+           (has-sess (and (mapp opts) (has opts 'sess)))
+           (sess-r (if has-sess
+                     (cons 'ok (get opts 'sess))
+                     (rt/rt-start (opt opts 'rt-bin "build/alien-ml-rt") (opt opts 'device "cuda")))))
+      (if (eq (car sess-r) 'err)
+        (progn (send parent (list 'boot-err (str (cdr sess-r)))) 'err)
+        (let* ((sess (cdr sess-r))
+               (own-sess (not has-sess))
+               (has-model (and (mapp opts) (has opts 'model)))
+               (md-r (if has-model
+                       (cons 'ok (get opts 'model))
+                       (let* ((cfg (sv/sv-config-hf (cat ckpt "/config.json")))
+                              (shs (list-shards ckpt)))
+                         (if (null shs)
+                           (cons 'err (cat "no .safetensors shards found in " ckpt))
+                           (sv/sv-load! sess cfg shs))))))
+          (if (eq (car md-r) 'err)
+            (progn (if own-sess (rt/rt-stop sess) nil) (send parent (list 'boot-err (str (cdr md-r)))) 'err)
+            (engine-actor-boot-part2! parent opts sess own-sess (cdr md-r) (not has-model)))))))
+
+  ;; Second half of engine actor boot: builds local tokenizers, GPU grammar pool, CUDA-Graph engine, and loops.
+  (def- engine-actor-boot-part2! ((parent pid) (opts any) (sess rt/RtSession) (own-sess bool) (md any) (own-model bool))
+    -> sym (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((cfg (sv/sv-model-cfg md))
+           (v (sv/sv-config-get cfg 'vocab))
+           (toks-r (load-tokenizers opts v)))
+      (if (eq (car toks-r) 'err)
+        (progn
+          (if own-model (sv/sv-model-free! sess md) nil)
+          (if own-sess (rt/rt-stop sess) nil)
+          (send parent (list 'boot-err (str (cdr toks-r))))
+          'err)
+        (let* ((tok (car (cdr toks-r)))
+               (sd-vocab (cdr (cdr toks-r)))
+               (max-seqs (opt opts 'max-seqs 64))
+               (max-ctx (opt opts 'max-ctx 4096))
+               (tmax (opt opts 'tmax 512))
+               (rmax (opt opts 'rmax max-seqs))
+               (nblocks (opt opts 'nblocks 4096))
+               (chunk (opt opts 'chunk tmax))
+               (kv-dtype (opt opts 'kv-dtype 'bf16))
+               (gcap (opt opts 'grammar-cap 512))
+               (graphs (opt opts 'graphs t))
+               (model-id (opt opts 'model-name "Llama-3.1-8B-Instruct"))
+               (prefix-on (opt opts 'prefix-cache t))
+               (_tc (xa-try (lambda () (l3/l3-call! sess "SV_W4_MODE tc"))))
+               (gp (gpool-new! sess v max-seqs rmax gcap))
+               (eopts (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax 'rmax rmax
+                           'nblocks nblocks 'kv-dtype kv-dtype 'stochastic t
+                           'graphs graphs 'grammar (get gp 'gopt) 'dense (opt opts 'dense-prefill nil)
+                           'dense-min (opt opts 'dense-min 96)))
+               (er (sv/sv-engine-new! sess md eopts)))
+          (if (eq (car er) 'err)
+            (progn
+              (gpool-free! sess gp)
+              (if own-model (sv/sv-model-free! sess md) nil)
+              (if own-sess (rt/rt-stop sess) nil)
+              (send parent (list 'boot-err (str (cdr er))))
+              'err)
+            (let* ((sched (sv/sched-new (cdr er) (map 'budget tmax 'chunk chunk 'prefix-cache prefix-on
+                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil
+                                                      'prefill-first (opt opts 'prefill-first 0))))
+                   (init-st (map 'sess sess 'own-sess own-sess 'model md 'own-model own-model
+                                 'sched sched 'gpool gp 'tok tok 'sd-vocab sd-vocab
+                                 'max-ctx max-ctx 'model-id model-id 'next-id 1
+                                 'clients (map) 'pid-to-req (map) 'metrics (init-metrics))))
+              (send parent (list 'boot-ok max-ctx model-id))
+              (engine-actor-loop init-st)))))))
+
+  ;; Starts a production Pure-Alien OpenAI-compatible HTTP/SSE server bound to 127.0.0.1:port by default.
+  ;; Supports either 'ckpt-dir (real HF Llama-3.1 checkpoint) or pre-loaded 'sess/'model (synthetic/custom).
+  (def oai-server-start! ((opts any)) -> (pair sym any) (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((me (self))
+           (eng-pid (spawn (lambda () (engine-actor-boot! me opts)) nil)))
+      (monitor eng-pid)
+      (recv-match
+        ((list 'boot-err msg) (cons 'err msg))
+        ((list 'down p reason) :when (equal p eng-pid)
+         (cons 'err (cat "engine actor crashed during boot: " (format-sexp reason))))
+        ((list 'boot-ok max-ctx model-id)
+         (let* ((created (now-unix-sec))
+                (port-req (opt opts 'port 0))
+                (bind-all (opt opts 'bind-all nil))
+                (bind-port (if (and bind-all (fx> port-req 0)) (fx- 0 port-req) port-req))
+                (hopts (map ':max-header-bytes (opt opts 'max-header-bytes 65536)
+                            ':max-body-bytes (opt opts 'max-body-bytes 2097152)
+                            ':read-timeout-ms (opt opts 'read-timeout-ms 30000)
+                            ':write-timeout-ms (opt opts 'write-timeout-ms 30000)
+                            ':max-keep-alive-requests (opt opts 'max-keep-alive-requests 1000)))
+                (srv (http/acr-http-start bind-port
+                       (lambda ((req http/HttpReq)) -> (map sym any)
+                         (dispatch-http req eng-pid max-ctx model-id created))
+                       hopts)))
+           (if (null srv)
+             (progn
+               (send eng-pid (list 'stop me))
+               (recv-match ((list 'engine-stopped p) :when (equal p eng-pid) 'ok) ((:after 10000) 'timeout))
+               (cons 'err (cat "failed to bind HTTP server on port " (str port-req))))
+             (cons 'ok (map 'http srv 'port (http/acr-http-port srv) 'engine eng-pid 'model-id model-id)))))
+        ((:after 120000)
+         (cons 'err "engine boot timed out")))))
+
+  ;; Background watcher polling stop-file every 100ms and signaling 'stop-main to the engine actor.
+  (def- stop-file-watcher ((eng pid) (stop-file str)) -> sym (!io !fs-ro !actors)
+    (let ((_t (recv-timeout 100)))
+      (if (sh/file-p stop-file)
+        (progn (send eng (list 'stop-main)) 'done)
+        (stop-file-watcher eng stop-file))))
+
+  ;; Runs the production server directly on the calling (main) actor heap so 128K BPE/grammar tables
+  ;; never enter a small spawned actor nursery, while lightweight HTTP actors serve all connections.
+  (def oai-server-run-main! ((opts any)) -> (pair sym any) (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((t0 (sys-time-ns))
+           (ckpt (opt opts 'ckpt-dir ""))
+           (sess-r (rt/rt-start (opt opts 'rt-bin "build/alien-ml-rt") (opt opts 'device "cuda"))))
+      (if (eq (car sess-r) 'err)
+        sess-r
+        (let* ((sess (cdr sess-r))
+               (cfg (sv/sv-config-hf (cat ckpt "/config.json")))
+               (shs (list-shards ckpt))
+               (md-r (if (null shs) (cons 'err (cat "no .safetensors shards in " ckpt)) (sv/sv-load! sess cfg shs))))
+          (if (eq (car md-r) 'err)
+            (progn (rt/rt-stop sess) md-r)
+            (run-main-part2! opts sess (cdr md-r) t0))))))
+
+  ;; Second half of oai-server-run-main!: loads tokenizers, captures CUDA Graphs, binds HTTP, and loops.
+  (def- run-main-part2! ((opts any) (sess rt/RtSession) (md any) (t0 i64)) -> (pair sym any)
+    (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((cfg (sv/sv-model-cfg md))
+           (v (sv/sv-config-get cfg 'vocab))
+           (toks-r (load-tokenizers opts v)))
+      (if (eq (car toks-r) 'err)
+        (progn (sv/sv-model-free! sess md) (rt/rt-stop sess) toks-r)
+        (let* ((tok (car (cdr toks-r)))
+               (sd-vocab (cdr (cdr toks-r)))
+               (max-seqs (opt opts 'max-seqs 64))
+               (max-ctx (opt opts 'max-ctx 4096))
+               (tmax (opt opts 'tmax 512))
+               (rmax (opt opts 'rmax max-seqs))
+               (nblocks (opt opts 'nblocks 4096))
+               (chunk (opt opts 'chunk tmax))
+               (kv-dtype (opt opts 'kv-dtype 'bf16))
+               (gcap (opt opts 'grammar-cap 512))
+               (graphs (opt opts 'graphs t))
+               (model-id (opt opts 'model-name "Llama-3.1-8B-Instruct"))
+               (prefix-on (opt opts 'prefix-cache t))
+               (_tc (xa-try (lambda () (l3/l3-call! sess "SV_W4_MODE tc"))))
+               (gp (gpool-new! sess v max-seqs rmax gcap))
+               (eopts (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax 'rmax rmax
+                           'nblocks nblocks 'kv-dtype kv-dtype 'stochastic t
+                           'graphs graphs 'grammar (get gp 'gopt) 'dense (opt opts 'dense-prefill nil)
+                           'dense-min (opt opts 'dense-min 96)))
+               (er (sv/sv-engine-new! sess md eopts)))
+          (if (eq (car er) 'err)
+            (progn (gpool-free! sess gp) (sv/sv-model-free! sess md) (rt/rt-stop sess) er)
+            (let* ((sched (sv/sched-new (cdr er) (map 'budget tmax 'chunk chunk 'prefix-cache prefix-on
+                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil
+                                                      'prefill-first (opt opts 'prefill-first 0))))
+                   (eng-pid (self))
+                   (created (now-unix-sec))
+                   (port-req (opt opts 'port 8080))
+                   (bind-all (opt opts 'bind-all nil))
+                   (bind-port (if (and bind-all (fx> port-req 0)) (fx- 0 port-req) port-req))
+                   (hopts (map ':max-header-bytes (opt opts 'max-header-bytes 65536)
+                               ':max-body-bytes (opt opts 'max-body-bytes 2097152)
+                               ':read-timeout-ms (opt opts 'read-timeout-ms 30000)
+                               ':write-timeout-ms (opt opts 'write-timeout-ms 30000)
+                               ':max-keep-alive-requests (opt opts 'max-keep-alive-requests 1000)))
+                   (srv (http/acr-http-start bind-port
+                          (lambda ((req http/HttpReq)) -> (map sym any)
+                            (dispatch-http req eng-pid max-ctx model-id created))
+                          hopts)))
+              (if (null srv)
+                (progn
+                  (sv/sv-engine-free! sess (cdr er))
+                  (gpool-free! sess gp)
+                  (sv/sv-model-free! sess md)
+                  (rt/rt-stop sess)
+                  (cons 'err (cat "failed to bind HTTP server on port " (str port-req))))
+                (let* ((bport (http/acr-http-port srv))
+                       (boot-ms (s/fmt-f64-1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+                       (ready-file (opt opts 'ready-file ""))
+                       (stop-file (opt opts 'stop-file ""))
+                       (init-st (map 'sess sess 'own-sess t 'model md 'own-model t 'http-srv srv
+                                     'sched sched 'gpool gp 'tok tok 'sd-vocab sd-vocab
+                                     'max-ctx max-ctx 'model-id model-id 'next-id 1
+                                     'clients (map) 'pid-to-req (map) 'metrics (init-metrics))))
+                  (print (cat "ALIEN_SERVE_READY host=" (if bind-all "0.0.0.0" "127.0.0.1")
+                              " port=" (str bport) " model=" model-id " max_seqs=" (str max-seqs)
+                              " nblocks=" (str nblocks) " prefix_cache=" (if prefix-on "on" "off")
+                              " boot_ms=" boot-ms))
+                  (if (fx> (len ready-file) 0) (write-file ready-file (cat (str bport) "\n")) nil)
+                  (if (fx> (len stop-file) 0) (spawn (lambda () (stop-file-watcher eng-pid stop-file)) nil) nil)
+                  (engine-actor-loop init-st)
+                  (cons 'ok t)))))))))
+
+  ;; Returns the bound TCP port of a running OpenAI server handle.
+  (def oai-server-port ((h any)) -> i64 (get h 'port))
+
+  ;; Fetches the current metrics map from a running OpenAI server handle.
+  (def oai-server-metrics ((h any)) -> any (!io !actors)
+    (let ((eng (get h 'engine)))
+      (send eng (list 'metrics (self)))
+      (recv-match
+        ((list 'metrics-ok m) m)
+        ((:after 5000) nil))))
+
+  ;; Fetches the current health tuple from a running OpenAI server handle.
+  (def oai-server-health ((h any)) -> any (!io !actors)
+    (let ((eng (get h 'engine)))
+      (send eng (list 'health (self)))
+      (recv-match
+        ((list 'health-ok mid act wait) (map 'model mid 'active act 'waiting wait))
+        ((:after 5000) nil))))
+
+  ;; Runs an in-server KV block, batch slot, and GPU grammar error leak check (returns (ok free nodes total clients)).
+  (def oai-server-leak-check ((h any)) -> (list any) (!io !actors)
+    (let ((eng (get h 'engine)))
+      (send eng (list 'leak-check (self)))
+      (recv-match
+        ((list 'leak-ok ok nf nn nt nc) (list ok nf nn nt nc))
+        ((:after 10000) (list nil 0 0 0 -1)))))
+
+  ;; Gracefully stops the HTTP listener and shuts down the continuous-batching engine actor.
+  (def oai-server-stop! ((h any)) -> bool (!io !actors)
+    (let ((eng (get h 'engine)))
+      (http/acr-http-stop (get h 'http))
+      (send eng (list 'stop (self)))
+      (recv-match
+        ((list 'engine-stopped p) :when (equal p eng) t)
+        ((:after 15000) nil)))))

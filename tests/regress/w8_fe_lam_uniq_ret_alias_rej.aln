@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Uniqueness annotation ! reached through a type alias in a lambda return type must be rejected.
+(type UVec (!vec i64))
+(def f () -> (fn (i64) (vec i64))
+  (lambda ((x i64)) -> UVec (vec x)))
+(def main () -> i64 (let ((g (f))) (len (g 1))))

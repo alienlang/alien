@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 1: effect arguments of a nominal type are INVARIANT. A pure sink may not be used
+;; where an !io sink is expected, because the effect parameter also occurs contravariantly in its field.
+(struct (Sink !e) (call-it (fn ((list (fn (i64) i64 !e))) i64)))
+
+(def run-pure-cb ((cbs (list (fn (i64) i64 !pure)))) -> i64 (funcall (car cbs) 123))
+
+(def widen ((s (Sink !pure))) -> (Sink !io) s)
+
+(def main () -> i64 (widen (make-Sink run-pure-cb)) 0)

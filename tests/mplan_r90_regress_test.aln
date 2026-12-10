@@ -1,0 +1,157 @@
+;;; Regression pins for short straight hops under a large turning radius (also with headings whole
+;;; revolutions apart or a lateral offset below the unit-radius resolution) and for exact collision
+;;; contacts, including subnormal geometry.
+(import result :as r)
+(import mplan_curves :as c)
+(import mplan_rrt :as p)
+
+;; Keep packed fixtures readable without boxed lists in the solver calls.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; A straight hop of four units along the x axis, at a radius from 1e6 up to 1e18. Start and goal headings
+;; whole revolutions away from zero are heading zero, so replay and samples stay exactly on the axis.
+(def- hop-ok? ((radius f64) (rs bool) (h0 f64) (h1 f64)) -> bool
+  (let* ((a (fv 0.0 0.0 h0)) (b (fv 4.0 0.0 h1))
+         (q (if rs (c/mplan-rs-shortest a b radius) (c/mplan-dubins-shortest a b radius))))
+    (match q
+      ((r/Err _) nil)
+      ((r/Ok cv)
+       (match (c/mplan-curve-data cv)
+         ((r/Err _) nil)
+         ((r/Ok d)
+          (and (equal (at d 0) "LSL") (f64= (at d 3) 4.0)
+               (equal (c/mplan-curve-replay cv) (r/Ok (fv 4.0 0.0 0.0)))
+               (equal (if rs (c/mplan-rs-sample cv 2.0) (c/mplan-dubins-sample cv 2.0)) (r/Ok (fv 2.0 0.0 0.0))))))))))
+
+;; Both planners at four radii; each bit of the result is one pinned query.
+(def- hops ((i i64) (mask i64)) -> i64
+  (if (fx= i 8) mask
+    (let* ((radius (case (fxshr i 1) ((0) 1.0e6) ((1) 1.0e12) ((2) 1.0e15) (else 1.0e18))))
+      (hops (fx+ i 1) (if (hop-ok? radius (fx= (fxand i 1) 1) 0.0 0.0) (fxor mask (fxshl 1 i)) mask)))))
+
+;; Agreement to within 1e-14, for values that round differently along a rotated heading.
+(def- near? ((x f64) (y f64)) -> bool (and (f64< (f64- x y) 1.0e-14) (f64< (f64- y x) 1.0e-14)))
+
+;; From heading 1 four units along it to heading 1 + 2pi: the chord with no turn, ending at heading 1.
+(def- rotated-hop? ((radius f64) (rs bool)) -> bool
+  (let* ((a (fv 0.0 0.0 1.0)) (b (fv 2.161209223472559 3.365883939231586 7.283185307179586))
+         (q (if rs (c/mplan-rs-shortest a b radius) (c/mplan-dubins-shortest a b radius))))
+    (match q
+      ((r/Err _) nil)
+      ((r/Ok cv)
+       (match (c/mplan-curve-data cv)
+         ((r/Err _) nil)
+         ((r/Ok d)
+          (match (c/mplan-curve-replay cv)
+            ((r/Err _) nil)
+            ((r/Ok z)
+             (and (equal (at d 0) "LSL") (f64= (f64-vec-ref (at d 1) 0) 0.0) (f64= (f64-vec-ref (at d 1) 2) 0.0)
+                  (near? (at d 3) 4.0) (near? (f64-vec-ref z 0) 2.161209223472559)
+                  (near? (f64-vec-ref z 1) 3.365883939231586) (f64= (f64-vec-ref z 2) 1.0))))))))))
+
+;; Goal headings 2pi, -2pi and 4pi, a -2pi start to a 2pi goal, then the rotated hop, for both planners at
+;; radii 1e12, 1e15 and 1e18: never an S-curve shorter than the chord or a zero-length path at the start.
+(def- turn-hops ((i i64) (mask i64)) -> i64
+  (if (fx= i 30) mask
+    (let* ((radius (case (fxmod (fxshr i 1) 3) ((0) 1.0e12) ((1) 1.0e15) (else 1.0e18)))
+           (rs (fx= (fxand i 1) 1))
+           (ok (case (fx/ i 6)
+                 ((0) (hop-ok? radius rs 0.0 6.283185307179586))
+                 ((1) (hop-ok? radius rs 0.0 -6.283185307179586))
+                 ((2) (hop-ok? radius rs 0.0 12.566370614359172))
+                 ((3) (hop-ok? radius rs -6.283185307179586 6.283185307179586))
+                 (else (rotated-hop? radius rs)))))
+      (turn-hops (fx+ i 1) (if ok (fxor mask (fxshl 1 i)) mask)))))
+
+;; Reversing straight back four units is the chord for Reeds-Shepp, never a collapsed S-curve.
+(def- reverse-hop? () -> bool
+  (match (c/mplan-rs-shortest (fv 0.0 0.0 0.0) (fv -4.0 0.0 0.0) 1.0e12)
+    ((r/Err _) nil)
+    ((r/Ok cv) (match (c/mplan-curve-data cv)
+      ((r/Err _) nil)
+      ((r/Ok d) (and (f64= (at d 3) 4.0) (equal (c/mplan-curve-replay cv) (r/Ok (fv -4.0 0.0 0.0)))))))))
+
+;; With a unit radius a 4e-12 hop is still the exact chord, not an LSR 2.2e-5 short of it.
+(def- unit-hop? () -> bool
+  (match (c/mplan-dubins-shortest (fv 0.0 0.0 0.0) (fv 4.0e-12 0.0 0.0) 1.0)
+    ((r/Err _) nil)
+    ((r/Ok cv) (match (c/mplan-curve-data cv)
+      ((r/Err _) nil)
+      ((r/Ok d) (and (f64= (at d 3) 4.0e-12) (equal (c/mplan-curve-replay cv) (r/Ok (fv 4.0e-12 0.0 0.0)))))))))
+
+;; A lateral offset of 1e-16 radii rounds away against the left turning circle but not the right one, so the first
+;; straight word is RSR: Dubins word 3 ahead, Reeds-Shepp word 3 (timeflip and reflection) when reversing.
+(def- side-hop? ((radius f64) (rs bool) (x f64)) -> bool
+  (let* ((a (fv 0.0 0.0 0.0)) (b (fv x (f64* 1.0e-16 radius) 0.0))
+         (q (if rs (c/mplan-rs-shortest a b radius) (c/mplan-dubins-shortest a b radius))))
+    (match q
+      ((r/Err _) nil)
+      ((r/Ok cv)
+       (match (c/mplan-curve-data cv)
+         ((r/Err _) nil)
+         ((r/Ok d)
+          (and (equal (at d 0) "RSR") (f64= (f64-vec-ref (at d 1) 0) 0.0) (f64= (f64-vec-ref (at d 1) 2) 0.0)
+               (f64= (at d 3) 4.0) (equal (c/mplan-curve-replay cv) (r/Ok (fv x 0.0 0.0))))))))))
+
+;; Dubins ahead and Reeds-Shepp behind at radii 1e12, 1e15 and 1e18.
+(def- side-hops ((i i64) (mask i64)) -> i64
+  (if (fx= i 6) mask
+    (let* ((radius (case (fxshr i 1) ((0) 1.0e12) ((1) 1.0e15) (else 1.0e18))) (rs (fx= (fxand i 1) 1)))
+      (side-hops (fx+ i 1) (if (side-hop? radius rs (if rs -4.0 4.0)) (fxor mask (fxshl 1 i)) mask)))))
+
+;; One closed obstacle in a large free square; the segment result is nil when blocked.
+(def- clear-with ((o (r/Result p/MplanObstacle str)) (a f64-vec) (b f64-vec)) -> (? sym)
+  (let ((d (len a)))
+    (match o
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (match (p/mplan-space (f64-vec-make d -1.0e6) (f64-vec-make d 1.0e6) (vec x))
+         ((r/Err _) nil)
+         ((r/Ok s) (match (p/mplan-segment-clear s a b) ((r/Ok v) (if v 'clear 'blocked)) ((r/Err _) nil))))))))
+
+;; Point obstacles exactly on the segment, a wall corner, a point box, a tangent ball and a corner pass.
+(def- contacts () -> (vec (? sym))
+  (vec (clear-with (p/mplan-sphere (fv -95000.0 125000.0) 0.0) (fv -80000.0 -40000.0) (fv -100000.0 180000.0))
+       (clear-with (p/mplan-sphere (fv 0.0 353000.0 350000.0) 0.0) (fv 0.0 370000.0 400000.0) (fv 0.0 200000.0 -100000.0))
+       (clear-with (p/mplan-box (fv 0.5 4.0) (fv 1.0 4.0)) (fv -2.915057859864869 -1.1) (fv 31.235520738783816 49.89999999999999))
+       (clear-with (p/mplan-box (fv -11.700000000000001 3.0) (fv -11.700000000000001 3.0))
+                   (fv -6.6000000000000005 -9.0) (fv -21.900000000000002 27.0))
+       (clear-with (p/mplan-sphere (fv 5.0 1.0) 1.0) (fv 0.0 0.0) (fv 10.0 0.0))
+       (clear-with (p/mplan-sphere (fv 5.0 1.0) 0.9999999999999999) (fv 0.0 0.0) (fv 10.0 0.0))
+       (clear-with (p/mplan-box (fv 3.0 -1.0) (fv 5.0 0.3)) (fv 0.0 0.0) (fv 10.0 1.0))))
+
+;; Subnormal lanes, where the 1e-9 slack itself underflows: radius-0 points a third (2D) and four fifths
+;; (3D) of the way along the segment, and balls the segment clears by under one least subnormal (2D, 8D).
+(def- subnormal-contacts () -> (vec (? sym))
+  (vec (clear-with (p/mplan-sphere (fv 1.9e-322 -6.4e-323) 0.0) (fv 1.0e-322 -2.0e-323) (fv 3.66e-322 -1.53e-322))
+       (clear-with (p/mplan-sphere (fv 7.8633e-319 -3.6985e-319 3.18055e-319) 0.0)
+                   (fv -1.695954e-318 -1.08905e-318 1.12433e-318) (fv 1.4069e-318 -1.90047e-319 1.16486e-319))
+       (clear-with (p/mplan-sphere (fv 3.58e-321 -3.64e-321) 2.56e-321) (fv 9.73e-322 -3.14e-321) (fv 3.295e-321 1.55e-321))
+       (clear-with (p/mplan-sphere (fv -7.95e-322 9.67e-321 -1.433e-321 -4.066e-321 1.4343e-320 -9.857e-321 1.301e-320 -7.43e-321)
+                                   1.7683e-320)
+                   (fv 1.25e-321 1.1793e-320 7.105e-321 -3.454e-321 1.08e-320 -1.387e-320 -3.89e-321 -1.1927e-320)
+                   (fv 1.63e-322 1.362e-320 4.35e-322 1.3e-321 9.83e-321 8.93e-321 1.374e-321 4.03e-321))))
+
+;; A shortcut must keep the detour around a point obstacle lying exactly on the direct segment.
+(def- shortcut-detour () -> i64
+  (match (p/mplan-sphere (fv -95000.0 125000.0) 0.0)
+    ((r/Err _) -1)
+    ((r/Ok o)
+     (match (p/mplan-space (fv -200000.0 -200000.0) (fv 0.0 200000.0) (vec o))
+       ((r/Err _) -1)
+       ((r/Ok s)
+        (match (p/mplan-shortcut s (list (fv -80000.0 -40000.0) (fv -70000.0 100000.0) (fv -100000.0 180000.0))
+                 (c/mplan-default-limits))
+          ((r/Err _) -1) ((r/Ok xs) (len xs))))))))
+
+;; Report every pinned family without short circuiting on the first failure.
+(def main () -> str
+  (let* ((m (hops 0 0)) (tm (turn-hops 0 0)) (sm (side-hops 0 0)) (rv (reverse-hop?)) (u (unit-hop?)) (k (contacts))
+         (sub (subnormal-contacts)) (sc (shortcut-detour))
+         (want (vec 'blocked 'blocked 'blocked 'blocked 'blocked 'clear 'clear))
+         (want-sub (vec 'blocked 'blocked 'clear 'clear)))
+    (cat "straight_mask=" (str m) " turn_mask=" (str tm) " side_mask=" (str sm) " reverse=" (str rv) " unit=" (str u)
+      " contacts=" (str k)
+      " subnormal=" (str sub) " shortcut_points=" (str sc)
+      (if (and (fx= m 255) (fx= tm 1073741823) (fx= sm 63) rv u (equal k want) (equal sub want-sub) (fx= sc 3))
+        " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))

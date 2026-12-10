@@ -1,0 +1,624 @@
+;;; tests/db/w13_pager_ceilings_test.aln -- W13 pager ceilings: the bounded write buffer of db.pager
+;;; (pager-open-wb: blind single-row puts and batches WAL-logged at once, applied through the sorted batch path, reads
+;;; answered from the buffer) under interleaved puts, overwrites, deletes, point reads and range scans against an
+;;; in-memory model, its bounded memory (the buffer borrows pool frames, the state never grows), crash and reopen with
+;;; WAL replay of buffered puts, flush markers, a torn WAL tail and an overwrite stream that bypasses the buffer; and the
+;;; streaming sorted-run leaf builder (append runs streamed into leaf tails, append splits) in WAL-logged and no-WAL
+;;; bulk mode (pager-nowal: a crash recovers the last checkpoint, and a crash inside a checkpoint, injected with strace,
+;;; replays its WAL group whole), with pager_mmap reopen checksum parity, db.pager_schema inline rows at the 63 / 64
+;;; / 65 byte inline-overflow boundary and the type-checked fresh-batch fast path.
+;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w13_pager_ceilings_test.aln --run main
+
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.pager_schema :as ps)
+(import db.types :as dbt)
+
+;; Print a failure line for name when ok is false; returns ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
+
+;; The i-th pseudo-random number in 0..n-1 (LCG with xorshift mixing).
+(def- rnd ((i i64) (n i64)) -> i64
+  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+    (fxmod (fxxor h2 (fxshr h2 13)) n)))
+
+;; Create a unique mktemp -d scratch directory, or "" on failure.
+(def- scratch () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_w13.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+
+;; Error register of a pager state.
+(defmacro perr (st) `(i64-vec-ref ,st (pg/pager-ix-err)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Model checks
+;; ---------------------------------------------------------------------------
+
+;; Mismatches between the pager and model m over keys k .. hi - 1 (pager-get each), stored in the scan-n register.
+(def- verify-range ((st !i64-vec) (m (map i64 i64)) (k i64) (hi i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    (i64-vec-set st (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pg/pager-get st k))
+           (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+           (ok (if (has m k) (and found (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (get-or m k -1))) (not found))))
+      (verify-range s1 m (fx+ k 1) hi (if ok bad (fx+ bad 1))))))
+
+;; (count . value sum) of the model keys in lo..hi.
+(def- model-range ((m (map i64 i64)) (k i64) (hi i64) (cnt i64) (sum i64)) -> (pair i64 i64)
+  (cond
+    ((fx> k hi) (cons cnt sum))
+    ((has m k) (model-range m (fx+ k 1) hi (fx+ cnt 1) (fx+ sum (get-or m k 0))))
+    (t (model-range m (fx+ k 1) hi cnt sum))))
+
+;; Mismatches between pager-mmap-get and model m over keys k .. hi - 1, stored in the scan-n register.
+(def- mverify-range ((st !i64-vec) (m (map i64 i64)) (k i64) (hi i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    (i64-vec-set st (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-get st k))
+           (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+           (ok (if (has m k) (and found (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (get-or m k -1))) (not found))))
+      (mverify-range s1 m (fx+ k 1) hi (if ok bad (fx+ bad 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Write buffer: interleaved workload against the model
+;; ---------------------------------------------------------------------------
+
+;; Keys of the interleaved workload.
+(def- wkeys () -> i64 20000)
+
+;; Operation code of step i: i mod 10, except that deletes (7) and scans (9) become point reads (8) in odd blocks.
+(def- wop ((i i64)) -> i64
+  (let ((op (fxmod i 10)))
+    (if (and (fx= (fxmod (fx/ i 5000) 2) 1) (or (fx= op 7) (fx= op 9))) 8 op)))
+
+;; One interleaved step i: puts (60%), overwrites of a recent key (10%), deletes (10%), a point read (10%) or a range
+;; scan of 51 keys (10%), each read checked against the model at once (bad counts mismatches, peak the largest
+;; buffer fill seen); a commit every 500 steps. Every other block of 5,000 steps replaces deletes and scans with point
+;; reads, so the buffer fills to capacity and is applied by its own overflow.
+(def- wb-step ((st !i64-vec) (m (map i64 i64)) (i i64) (n i64) (bad i64) (peak i64)) -> !i64-vec (!io !fs !fs-ro !try)
+  (if (fx>= i n)
+    (i64-vec-set (i64-vec-set (pg/pager-commit st) (pg/pager-ix-scan-n) bad) (pg/pager-ix-val) peak)
+    (let* ((op (wop i))
+           (k (rnd i (wkeys)))
+           (kr (rnd (fx- i 3) (wkeys)))
+           ((s1 !i64-vec)
+            (cond
+              ((fx< op 6) (pg/pager-put st k i))
+              ((fx= op 6) (pg/pager-put st kr (fx+ i 7)))
+              ((fx= op 7) (pg/pager-del st k))
+              (t st)))
+           (m1 (cond ((fx< op 6) (put m k i)) ((fx= op 6) (put m kr (fx+ i 7))) ((fx= op 7) (del m k)) (t m)))
+           ((s2 !i64-vec) (cond ((fx= op 8) (pg/pager-get s1 k)) ((fx= op 9) (pg/pager-scan-range s1 k (fx+ k 50) 1000)) (t s1)))
+           (mr (model-range m1 k (fx+ k 50) 0 0))
+           (ok (cond
+                 ((fx= op 8) (if (has m1 k)
+                               (and (fx= (i64-vec-ref s2 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s2 (pg/pager-ix-val)) (get-or m1 k -1)))
+                               (fx= (i64-vec-ref s2 (pg/pager-ix-found)) 0)))
+                 ((fx= op 9) (and (fx= (i64-vec-ref s2 (pg/pager-ix-scan-n)) (car mr)) (fx= (i64-vec-ref s2 (pg/pager-ix-val)) (cdr mr))))
+                 (t t)))
+           (fill (pg/pager-wb-count s2))
+           ((s3 !i64-vec) (if (fx= (fxmod i 500) 499) (pg/pager-commit s2) s2)))
+      (wb-step s3 m1 (fx+ i 1) n (if ok bad (fx+ bad 1)) (if (fx> fill peak) fill peak)))))
+
+;; Replay the workload's model only (no pager), for the reopen check.
+(def- wb-model ((m (map i64 i64)) (i i64) (n i64)) -> (map i64 i64)
+  (if (fx>= i n)
+    m
+    (let* ((op (wop i)) (k (rnd i (wkeys))) (kr (rnd (fx- i 3) (wkeys))))
+      (wb-model (cond ((fx< op 6) (put m k i)) ((fx= op 6) (put m kr (fx+ i 7))) ((fx= op 7) (del m k)) (t m)) (fx+ i 1) n))))
+
+;; Interleaved puts, overwrites, deletes, gets and scans on a write-buffered 256-frame pager: zero stale reads, the
+;; buffer stays within its capacity and the state never grows past a plain pager's; then crash, reopen plain and with
+;; a buffer, and compare every key with the model.
+(def- wb-interleaved ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 40000)
+         ((p0 !i64-vec) (pg/pager-open (cat dir "/plain") 256 0))
+         (plain-len (i64-vec-len p0))
+         (_pc (pg/pager-close p0))
+         ((s0 !i64-vec) (pg/pager-open-wb (cat dir "/wb") 256 0 4096))
+         (wb-len (i64-vec-len s0))
+         ((s1 !i64-vec) (wb-step s0 (map) 0 n 0 0))
+         (bad (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         (peak (i64-vec-ref s1 (pg/pager-ix-val)))
+         (m (wb-model (map) 0 n))
+         ((s2 !i64-vec) (verify-range s1 m 0 (wkeys) 0))
+         (bad2 (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (e1 (perr s2))
+         (_cc (pg/pager-crash-close s2))
+         ((r0 !i64-vec) (pg/pager-open (cat dir "/wb") 256 0))
+         ((r1 !i64-vec) (verify-range r0 m 0 (wkeys) 0))
+         (bad3 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows3 (i64-vec-ref r1 (pg/pager-ix-rows)))
+         (e3 (perr r1))
+         (_rc (pg/pager-close r1))
+         ((q0 !i64-vec) (pg/pager-open-wb (cat dir "/wb") 256 0 4096))
+         ((q1 !i64-vec) (verify-range q0 m 0 (wkeys) 0))
+         (bad4 (i64-vec-ref q1 (pg/pager-ix-scan-n)))
+         (rc4 (pg/pager-close q1)))
+    (and (chk (cat "wb-interleaved-zero-stale-reads (" (str bad) " bad)") (fx= bad 0))
+         (chk (cat "wb-bounded-fill (peak " (str peak) ")") (and (fx>= peak 2000) (fx<= peak 2048)))
+         (chk "wb-state-no-larger-than-plain-pool" (fx= wb-len plain-len))
+         (chk "wb-final-state-matches-model" (and (fx= bad2 0) (fx= e1 0)))
+         (chk "wb-crash-reopen-zero-lost-writes" (and (fx= bad3 0) (fx= e3 0) (fx= rows3 (len m))))
+         (chk "wb-reopen-with-buffer-matches" (and (fx= bad4 0) (fx= rc4 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Write buffer: WAL replay of buffered puts, flush markers, torn tail
+;; ---------------------------------------------------------------------------
+
+;; Put keys k .. hi - 1 (value k * mul + add) one by one.
+(def- put-run ((st !i64-vec) (k i64) (hi i64) (mul i64) (add i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi) st (put-run (pg/pager-put st k (fx+ (fx* k mul) add)) (fx+ k 1) hi mul add)))
+
+;; Model of put-run.
+(def- put-model ((m (map i64 i64)) (k i64) (hi i64) (mul i64) (add i64)) -> (map i64 i64)
+  (if (fx>= k hi) m (put-model (put m k (fx+ (fx* k mul) add)) (fx+ k 1) hi mul add)))
+
+;; Delete keys k .. hi - 1.
+(def- del-run ((st !i64-vec) (k i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi) st (del-run (pg/pager-del st k) (fx+ k 1) hi)))
+
+;; Model of del-run.
+(def- del-model ((m (map i64 i64)) (k i64) (hi i64)) -> (map i64 i64)
+  (if (fx>= k hi) m (del-model (del m k) (fx+ k 1) hi)))
+
+;; Buffered puts that never reached the tree (only their logical WAL records did) survive a crash: commit with the
+;; buffer full of rows, crash, reopen; then a flush marker sequence (puts, a scan applying them, overwrites, deletes,
+;; more puts) replays exactly.
+(def- wb-replay ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open-wb (cat dir "/rp") 256 0 4096))
+         ((s1 !i64-vec) (pg/pager-commit (put-run s0 0 1500 3 1)))
+         (held (pg/pager-wb-count s1))
+         (_c1 (pg/pager-crash-close s1))
+         (m1 (put-model (map) 0 1500 3 1))
+         ((r0 !i64-vec) (pg/pager-open (cat dir "/rp") 256 0))
+         ((r1 !i64-vec) (verify-range r0 m1 0 2000 0))
+         (bad1 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows1 (i64-vec-ref r1 (pg/pager-ix-rows)))
+         (_r1 (pg/pager-close r1))
+         ((t0 !i64-vec) (pg/pager-open-wb (cat dir "/mk") 256 0 4096))
+         ((t1 !i64-vec) (pg/pager-scan-range (put-run t0 0 1500 1 1) 0 10 100))
+         ((t2 !i64-vec) (del-run (put-run t1 0 750 1 2) 1000 1100))
+         ((t3 !i64-vec) (pg/pager-commit (put-run t2 5000 5100 1 9)))
+         (_c2 (pg/pager-crash-close t3))
+         (m2 (put-model (del-model (put-model (put-model (map) 0 1500 1 1) 0 750 1 2) 1000 1100) 5000 5100 1 9))
+         ((u0 !i64-vec) (pg/pager-open-wb (cat dir "/mk") 256 0 4096))
+         ((u1 !i64-vec) (verify-range u0 m2 0 5200 0))
+         (bad2 (i64-vec-ref u1 (pg/pager-ix-scan-n)))
+         (rows2 (i64-vec-ref u1 (pg/pager-ix-rows)))
+         (rc2 (pg/pager-close u1)))
+    (and (chk (cat "wb-buffer-held-rows-at-crash (" (str held) ")") (fx> held 0))
+         (chk "wb-buffered-puts-replayed-from-wal" (and (fx= bad1 0) (fx= rows1 1500)))
+         (chk "wb-flush-marker-overwrite-delete-replay" (and (fx= bad2 0) (fx= rows2 (len m2)) (fx= rc2 0))))))
+
+;; A torn WAL tail (a partial block appended after the last commit) is truncated: every committed buffered put is
+;; back, the uncommitted tail is not required, and the database opens error-free.
+(def- wb-torn ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/torn"))
+         ((s0 !i64-vec) (pg/pager-open-wb d 256 0 4096))
+         ((s1 !i64-vec) (pg/pager-commit (put-run s0 0 2000 5 3)))
+         ((s2 !i64-vec) (put-run s1 2000 2100 5 3))
+         (_c (pg/pager-crash-close s2))
+         (fd (fd-open (cat d "/pager.wal") 2 420))
+         (sz (fd-size fd))
+         (_w (fd-pwrite fd (cat "APW1" (bytes-u64 99) "torn-tail-garbage-bytes") sz))
+         (_x (fd-close fd))
+         (m (put-model (map) 0 2000 5 3))
+         ((r0 !i64-vec) (pg/pager-open d 256 0))
+         ((r1 !i64-vec) (verify-range r0 m 0 2000 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (e (perr r1))
+         (rc (pg/pager-close r1)))
+    (chk (cat "wb-torn-tail-recovery (" (str bad) " bad, err " (str e) ")") (and (fx= bad 0) (fx= e 0) (fx= rc 0)))))
+
+;; Overwrite i .. n - 1 of random existing keys below nk (value i + 1), checking a point read of another key against
+;; model m after every step (mismatches in the scan-n register); a commit every 1,000.
+(def- ow-run ((st !i64-vec) (m (map i64 i64)) (i i64) (n i64) (nk i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (i64-vec-set (pg/pager-commit st) (pg/pager-ix-scan-n) bad)
+    (let* ((k (rnd i nk)) (q (rnd (fx+ i 99991) nk))
+           (m1 (put m k (fx+ i 1)))
+           ((s1 !i64-vec) (pg/pager-get (pg/pager-put st k (fx+ i 1)) q))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (get-or m1 q -1))))
+           ((s2 !i64-vec) (if (fx= (fxmod i 1000) 999) (pg/pager-commit s1) s1)))
+      (ow-run s2 m1 (fx+ i 1) n nk (if ok bad (fx+ bad 1))))))
+
+;; Model of ow-run.
+(def- ow-model ((m (map i64 i64)) (i i64) (n i64) (nk i64)) -> (map i64 i64)
+  (if (fx>= i n) m (ow-model (put m (rnd i nk) (fx+ i 1)) (fx+ i 1) n nk)))
+
+;; An overwrite stream through the write buffer: once a full buffer turns out to hold mostly existing keys, puts go
+;; straight to the tree (the buffer is empty meanwhile) and come back to it later; every read stays exact, an update
+;; batch takes the direct path, and a crash loses nothing committed.
+(def- wb-overwrites ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/ow"))
+         (m0 (put-model (map) 0 6000 1 0))
+         ((s0 !i64-vec) (pg/pager-commit (pg/pager-wb-flush (put-run (pg/pager-open-wb d 256 0 4096) 0 6000 1 0))))
+         ((s1 !i64-vec) (ow-run s0 m0 0 12000 6000 0))
+         (bad (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         (held (pg/pager-wb-count s1))
+         (ks (seq-keys (i64-vec-make 500 0) 100 0 500))
+         (vs (seq-vals (i64-vec-make 500 0) 100 0 500))
+         ((s2 !i64-vec) (pg/pager-commit (pg/pager-update-batch s1 ks vs)))
+         (ub (and (fx= (i64-vec-ref s2 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s2 (pg/pager-ix-val)) 0)))
+         (_c (pg/pager-crash-close s2))
+         (m (put-model (ow-model m0 0 12000 6000) 100 600 3 7))
+         ((r0 !i64-vec) (pg/pager-open d 256 0))
+         ((r1 !i64-vec) (verify-range r0 m 0 6100 0))
+         (bad2 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref r1 (pg/pager-ix-rows)))
+         (rc (pg/pager-close r1)))
+    (and (chk (cat "wb-overwrite-stream-exact-reads (" (str bad) " bad, buffered " (str held) ")") (fx= bad 0))
+         (chk "wb-update-batch-direct-path" ub)
+         (chk "wb-overwrite-crash-reopen" (and (fx= bad2 0) (fx= rows 6000) (fx= rc 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Streaming sorted-run builder, WAL-logged and no-WAL, with pager_mmap parity
+;; ---------------------------------------------------------------------------
+
+;; Load keys b .. n - 1 (value 3k + 7) as ascending put-batch runs of 10,000, committing each.
+(def- seq-load ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= b n)
+    st
+    (let* ((m (if (fx< (fx- n b) 10000) (fx- n b) 10000))
+           (ks (seq-keys (i64-vec-make m 0) b 0 m))
+           (vs (seq-vals (i64-vec-make m 0) b 0 m)))
+      (seq-load (pg/pager-commit (pg/pager-put-batch st ks vs)) (fx+ b m) n))))
+
+;; Keys b .. b + m - 1.
+(def- seq-keys ((v !i64-vec) (b i64) (i i64) (m i64)) -> !i64-vec
+  (if (fx>= i m) v (seq-keys (i64-vec-set v i (fx+ b i)) b (fx+ i 1) m)))
+
+;; Values 3k + 7 of keys b .. b + m - 1.
+(def- seq-vals ((v !i64-vec) (b i64) (i i64) (m i64)) -> !i64-vec
+  (if (fx>= i m) v (seq-vals (i64-vec-set v i (fx+ (fx* (fx+ b i) 3) 7)) b (fx+ i 1) m)))
+
+;; (count . sum) of a full scan in chunks of 1,000 keys from lo through pager-mmap-scan (pool path when unmapped).
+(def- mscan-all ((st !i64-vec) (lo i64) (hi i64) (cnt i64) (sum i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx> lo hi)
+    (i64-vec-set (i64-vec-set st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st lo (fx+ lo 999) 1000))
+           (c (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+           (s (i64-vec-ref s1 (pg/pager-ix-val))))
+      (mscan-all s1 (fx+ lo 1000) hi (fx+ cnt c) (fx+ sum s)))))
+
+;; Sum of 3k + 7 over k in 0..n-1.
+(def- seq-sum ((n i64)) -> i64 (fx+ (fx* 3 (fx/ (fx* n (fx- n 1)) 2)) (fx* 7 n)))
+
+;; Reopen dir through pager_mmap and return (rows, scan count, scan sum, sampled get mismatches) as a list.
+(def- mm-check ((dir str) (n i64)) -> (list i64) (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (mm/pager-mmap-open dir 1024 0))
+         ((s1 !i64-vec) (mscan-all s0 0 (fx+ n 10) 0 0))
+         (cnt (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         (sum (i64-vec-ref s1 (pg/pager-ix-val)))
+         ((s2 !i64-vec) (mverify-range s1 (put-model (map) 0 2000 3 7) 0 2000 0))
+         (bad (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref s2 (pg/pager-ix-rows)))
+         (_c (mm/pager-mmap-close s2)))
+    (list rows cnt sum bad)))
+
+;; The same 400,000 ascending rows (about 1,600 leaves through a 1,024-frame pool) loaded WAL-logged, in no-WAL mode
+;; and one put at a time agree on rows, scan count and sum and sampled gets after a pager_mmap reopen; a crash inside a
+;; no-WAL session recovers exactly the state of the checkpoint that opened it, including pre-session rows the session
+;; overwrote or deleted.
+(def- builder-parity ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 400000)
+         ((a0 !i64-vec) (pg/pager-open (cat dir "/wal") 1024 0))
+         (ra (pg/pager-close (seq-load a0 0 n)))
+         ((b0 !i64-vec) (pg/pager-open (cat dir "/nowal") 1024 0))
+         ((b1 !i64-vec) (pg/pager-nowal b0 1))
+         (on (i64-vec-ref b1 (pg/pager-ix-found)))
+         ((b2 !i64-vec) (pg/pager-nowal (seq-load b1 0 n) 0))
+         (rb (pg/pager-crash-close b2))
+         ((c0 !i64-vec) (pg/pager-open (cat dir "/single") 1024 0))
+         (rc (pg/pager-close (pg/pager-commit (put-run c0 0 n 3 7))))
+         (ma (mm-check (cat dir "/wal") n))
+         (mb (mm-check (cat dir "/nowal") n))
+         (mc (mm-check (cat dir "/single") n))
+         (want (list n n (seq-sum n) 0)))
+    (and (chk "builder-arms-closed-clean" (and (fx= ra 0) (fx= rb 0) (fx= rc 0) (fx= on 1)))
+         (chk (cat "builder-wal-mmap-parity " (str ma)) (equal ma want))
+         (chk (cat "builder-nowal-mmap-parity " (str mb)) (equal mb want))
+         (chk (cat "builder-single-put-mmap-parity " (str mc)) (equal mc want)))))
+
+;; No-WAL crash semantics: 1,000 WAL-committed rows, then a no-WAL session that loads 300,000 more (evicting new
+;; pages), overwrites keys 0..99 and deletes 100..199, then crashes: the reopened tree is exactly the 1,000 rows.
+(def- nowal-crash ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/crash"))
+         ((s0 !i64-vec) (seq-load (pg/pager-open d 1024 0) 0 1000))
+         ((s1 !i64-vec) (pg/pager-nowal s0 1))
+         ((s2 !i64-vec) (del-run (put-run (seq-load s1 1000 300000) 0 100 1 1) 100 200))
+         (rows-in (i64-vec-ref s2 (pg/pager-ix-rows)))
+         (_c (pg/pager-crash-close s2))
+         (m (put-model (map) 0 1000 3 7))
+         ((r0 !i64-vec) (pg/pager-open d 1024 0))
+         ((r1 !i64-vec) (verify-range r0 m 0 1200 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref r1 (pg/pager-ix-rows)))
+         ((r2 !i64-vec) (pg/pager-scan-range r1 0 400000 100000))
+         (cnt (i64-vec-ref r2 (pg/pager-ix-scan-n)))
+         (e (perr r2))
+         (rc (pg/pager-close r2)))
+    (and (chk (cat "nowal-session-applied-in-memory (" (str rows-in) ")") (fx= rows-in 299900))
+         (chk (cat "nowal-crash-recovers-checkpoint (" (str bad) " bad, rows " (str rows) ", scan " (str cnt) ")")
+              (and (fx= bad 0) (fx= rows 1000) (fx= cnt 1000) (fx= e 0) (fx= rc 0))))))
+
+;; Child (run under strace with the sixth fdatasync failing): a no-WAL session that dirtied pre-session pages (keys
+;; 0..99 overwritten) and loaded 59,000 new rows is switched off; its checkpoint logs the crash-atomic WAL group, then
+;; the data-file sync fails (PG-ERR-IO, no meta write). A crash and a reopen must replay the group whole: every row.
+(def- group-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-nowal (pg/pager-open dir 1024 0) 1))
+         ((s1 !i64-vec) (pg/pager-nowal (seq-load (put-run s0 0 100 1 5) 1000 60000) 0))
+         (e (perr s1))
+         (fnd (i64-vec-ref s1 (pg/pager-ix-found)))
+         (_c (pg/pager-crash-close s1))
+         (m (put-model (put-model (map) 0 1000 3 7) 0 100 1 5))
+         ((r0 !i64-vec) (pg/pager-open dir 1024 0))
+         ((r1 !i64-vec) (verify-range r0 m 0 1000 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         ((r2 !i64-vec) (pg/pager-scan-range r1 1000 60000 100000))
+         (cnt (i64-vec-ref r2 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref r2 (pg/pager-ix-rows)))
+         (rc (pg/pager-close r2)))
+    (if (chk (cat "child: group replayed whole (err " (str e) ", fnd " (str fnd) ", bad " (str bad) ", scan " (str cnt) ", rows " (str rows) ")")
+             (and (fx= e (pg/PG-ERR-IO)) (fx= fnd 0) (fx= bad 0) (fx= cnt 59000) (fx= rows 60000) (fx= rc 0)))
+      (progn (print "w13 child ok") 0)
+      1)))
+
+;; Size of path in bytes, or -1 when it is missing.
+(def- fsize ((path str)) -> i64 (!fs-ro)
+  (let ((st (sys-stat path))) (if (null st) -1 (car st))))
+
+;; Child (run under strace with the fifth fdatasync failing): the same session, but the group's data-file sync fails
+;; before the WAL block is logged: PG-ERR-IO, pager.wal unchanged, and a reopen recovers the pre-session checkpoint.
+(def- sync-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-nowal (pg/pager-open dir 1024 0) 1))
+         (w0 (fsize (cat dir "/pager.wal")))
+         ((s1 !i64-vec) (pg/pager-nowal (seq-load (put-run s0 0 100 1 5) 1000 60000) 0))
+         (e (perr s1))
+         (fnd (i64-vec-ref s1 (pg/pager-ix-found)))
+         (w1 (fsize (cat dir "/pager.wal")))
+         (_c (pg/pager-crash-close s1))
+         ((r0 !i64-vec) (pg/pager-open dir 1024 0))
+         ((r1 !i64-vec) (verify-range r0 (put-model (map) 0 1000 3 7) 0 1000 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         ((r2 !i64-vec) (pg/pager-scan-range r1 0 400000 100000))
+         (cnt (i64-vec-ref r2 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref r2 (pg/pager-ix-rows)))
+         (rc (pg/pager-close r2)))
+    (if (chk (cat "child: group not committed (err " (str e) ", fnd " (str fnd) ", wal " (str w0) "->" (str w1) ", bad " (str bad) ", scan "
+                  (str cnt) ", rows " (str rows) ")")
+             (and (fx= e (pg/PG-ERR-IO)) (fx= fnd 0) (fx= w1 w0) (fx= bad 0) (fx= cnt 1000) (fx= rows 1000) (fx= rc 0)))
+      (progn (print "w13 child ok") 0)
+      1)))
+
+;; Group crash cases: the checkpoint sync fails after the group commits (replayed whole), and the group's own data-file
+;; sync fails before it commits (pre-session checkpoint).
+(def- nowal-group-crash ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (and (group-strace dir "/group" "6" "--w13-child" "nowal-group-crash-replays-whole")
+       (group-strace dir "/gsync" "5" "--w13-sync-child" "nowal-group-sync-eio-not-committed")))
+
+;; Run a child under strace with fdatasync number when failing (1-4: the recovery checkpoint of the open and the
+;; switch-on checkpoint; 5: the group's data-file sync; 6: the checkpoint's sync); [SKIP] without a usable strace.
+(def- group-strace ((dir str) (sub str) (when str) (flag str) (label str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (d (cat dir sub))
+         (rc0 (pg/pager-close (seq-load (pg/pager-open d 1024 0) 0 1000)))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "true") ""))
+                  1)))
+    (if (not (= probe 0))
+      (let ((_ (print (cat "[SKIP] w13 " label ": strace not found or cannot trace")))) t)
+      (let* ((inj (cat "inject=fdatasync:error=EIO:when=" when))
+             (r (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "-e" inj self "--call" "main" "--" flag d) ""))
+             (out (cat (nth 1 r) (nth 2 r))))
+        (chk (cat label ": " out) (and (fx= rc0 0) (= (car r) 0) (fx>= (string-find out "w13 child ok" 0) 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. pager_schema inline rows at the inline / overflow boundary, WAL and no-WAL
+;; ---------------------------------------------------------------------------
+
+;; One str column.
+(def- scols () -> (list ps/PCol) (list (ps/make-pcol "s" 'str)))
+
+;; Text of pk's row: 61, 62 or 63 bytes (encodings of 63, 64 and 65 bytes: the last overflows to heap.dat).
+(def- stext ((pk i64)) -> str
+  (let ((base "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+    (cat (str (fxmod pk 10)) (sub base 0 (fx+ 60 (fxmod pk 3))))))
+
+;; Row with primary key pk.
+(def- srow ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbText (stext pk)))))
+
+;; Rows b .. b + m - 1 consed onto acc, highest first.
+(def- srows ((b i64) (i i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx< i 0) acc (srows b (fx- i 1) (cons (srow (fx+ b i)) acc))))
+
+;; Load rows b .. n - 1 in ascending batches of 1,000, committing each.
+(def- sload ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (or (fx>= b n) (not (fx= (i64-vec-ref st (ps/pschema-ix-err)) 0)))
+    st
+    (let ((m (if (fx< (fx- n b) 1000) (fx- n b) 1000)))
+      (sload (ps/pschema-commit (ps/pschema-put-batch st (apply vec (srows b (fx- m 1) nil)))) (fx+ b m) n))))
+
+;; Rows k .. n - 1 that do not read back equal to srow, counted into bad (stored in the count register).
+(def- scheck ((st !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k n)
+    (i64-vec-set st (ps/pschema-ix-count) bad)
+    (let* (((s1 !i64-vec) (ps/pschema-get st k))
+           (row (ps/pschema-cur-row s1 k)))
+      (scheck s1 (fx+ k 1) n (if (equal row (srow k)) bad (fx+ bad 1))))))
+
+;; Load 30,000 boundary rows (inline 63 / 64 bytes, overflow 65) WAL-logged and in no-WAL mode, reopen both mapped and
+;; compare every row; a no-WAL session over a loaded table that crashes leaves it as it was.
+(def- schema-boundary ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 30000)
+         (da (cat dir "/sw"))
+         (db (cat dir "/sn"))
+         (ra (ps/pschema-close (sload (ps/pschema-open-inline da (scols) 1024 0 t) 0 n)))
+         ((b0 !i64-vec) (ps/pschema-nowal (ps/pschema-open-inline db (scols) 1024 0 t) 1))
+         (on (i64-vec-ref b0 (ps/pschema-ix-found)))
+         (rb (ps/pschema-close (ps/pschema-nowal (sload b0 0 n) 0)))
+         ((a1 !i64-vec) (scheck (ps/pschema-open-inline da (scols) 1024 0 t) 0 n 0))
+         (bad-a (i64-vec-ref a1 (ps/pschema-ix-count)))
+         (_a (ps/pschema-close a1))
+         ((b1 !i64-vec) (scheck (ps/pschema-open-inline db (scols) 1024 0 t) 0 n 0))
+         (bad-b (i64-vec-ref b1 (ps/pschema-ix-count)))
+         ((b2 !i64-vec) (sload (ps/pschema-nowal b1 1) n (fx+ n 5000)))
+         (_x (ps/pschema-crash-close b2))
+         ((b3 !i64-vec) (scheck (ps/pschema-open-inline db (scols) 1024 0 t) 0 n 0))
+         (bad-c (i64-vec-ref b3 (ps/pschema-ix-count)))
+         ((b4 !i64-vec) (ps/pschema-get b3 (fx+ n 10)))
+         (gone (fx= (i64-vec-ref b4 (ps/pschema-ix-found)) 0))
+         (rc (ps/pschema-close b4)))
+    (and (chk "schema-boundary-loads-clean" (and (fx= ra 0) (fx= rb 0) (fx= on 1)))
+         (chk (cat "schema-boundary-wal-rows-equal (" (str bad-a) " bad)") (fx= bad-a 0))
+         (chk (cat "schema-boundary-nowal-rows-equal (" (str bad-b) " bad)") (fx= bad-b 0))
+         (chk (cat "schema-nowal-crash-keeps-table (" (str bad-c) " bad)") (and (fx= bad-c 0) gone (fx= rc 0))))))
+
+;; A fresh ascending inline batch with one value of the wrong type (an i64 in the str column) is rejected whole with
+;; PS-ERR-TYPE by the type-checking encoder of the load fast path: nothing is staged, so a reopen finds no rows.
+(def- schema-type-reject ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/rej"))
+         (bad (put (put (vec-make 10 (srow 0)) 3 (dbt/make-dbrow 3 (vec (dbt/DbInt 7)))) 0 (srow 0)))
+         ((s0 !i64-vec) (ps/pschema-put-batch (ps/pschema-open-inline d (scols) 1024 0 t) (fill-rows bad 1 10)))
+         (e (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-crash-close s0))
+         ((r0 !i64-vec) (ps/pschema-get (ps/pschema-open-inline d (scols) 1024 0 t) 5))
+         (gone (and (fx= (i64-vec-ref r0 (ps/pschema-ix-found)) 0) (fx= (i64-vec-ref r0 (ps/pschema-ix-err)) 0)))
+         (rc (ps/pschema-close r0)))
+    (chk (cat "schema-fresh-batch-type-mismatch-rejected (err " (str e) ")") (and (fx= e (ps/PS-ERR-TYPE)) gone (fx= rc 0)))))
+
+;; Rows i .. n - 1 of v replaced by srow, except the deliberately bad row 3.
+(def- fill-rows ((v (vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
+  (if (fx>= i n) v (fill-rows (if (fx= i 3) v (put v i (srow i))) (fx+ i 1) n)))
+
+;; ---------------------------------------------------------------------------
+;; 6. Crafted mins record bounds, stage-scan EIO fail-closed, and capacity edge cases
+;; ---------------------------------------------------------------------------
+
+;; Build a valid CRC32C-framed APW1 WAL block containing one mins (type 17) record of sz=5 words claiming cnt=1 pair.
+(def- bad-mins-wal ((lsn i64) (pid i64)) -> str
+  (let* ((rec (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 40)
+                               (fx+ 17 (fx* 5 256))) lsn) pid) 1) 0)))
+         (hdr (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 24) 827806785) lsn) 5)))
+         (crc (crc32c-str (crc32c-str 0 hdr 0 24) rec 0 (len rec))))
+    (cat hdr (bytes-u64 crc) rec)))
+
+;; A crafted or truncated mins WAL record whose sz disagrees with cnt must fail closed with PG-ERR-WAL, never raise OOB.
+(def- mins-short-reject ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/minsoob"))
+         (_rc (pg/pager-close (pg/pager-open d 64 0)))
+         (wfd (fd-open (cat d "/pager.wal") 2 420))
+         (_w (fd-pwrite wfd (bad-mins-wal 1 2) 0))
+         (_c (fd-close wfd))
+         (r (xa-try (lambda ()
+                      (let* (((st !i64-vec) (pg/pager-open d 64 0))
+                             (e (perr st))
+                             (_x (pg/pager-crash-close st)))
+                        e)))))
+    (chk (cat "mins-short-reject " (str r)) (and (eq (at r 0) 'ok) (fx= (at r 1) (pg/PG-ERR-WAL))))))
+
+;; Exact write-buffer capacity boundaries (S-1, duplicate at S-1, S flush, S+1) plus extreme 61-bit fixnum keys.
+(def- wb-cap-bounds ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/wbcap"))
+         (fmin -1152921504606846976)
+         (fmax 1152921504606846975)
+         ((s0 !i64-vec) (put-run (pg/pager-open-wb d 64 0 1024) 0 511 1 1000))
+         (c1 (pg/pager-wb-count s0))
+         ((s1 !i64-vec) (put-run s0 0 64 1 2000))
+         (c2 (pg/pager-wb-count s1))
+         ((s2 !i64-vec) (pg/pager-put s1 511 1511))
+         (c3 (pg/pager-wb-count s2))
+         ((s3 !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-put (pg/pager-put (pg/pager-put s2 512 1512) fmin 77) fmax 88) fmin 99)))
+         (_cc (pg/pager-crash-close s3))
+         ((r0 !i64-vec) (pg/pager-open d 64 0))
+         (m (put-model (put-model (map) 0 513 1 1000) 0 64 1 2000))
+         ((r1 !i64-vec) (verify-range r0 m 0 513 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         ((r2 !i64-vec) (pg/pager-get r1 fmin))
+         (ok-min (and (fx= (i64-vec-ref r2 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref r2 (pg/pager-ix-val)) 99)))
+         ((r3 !i64-vec) (pg/pager-get r2 fmax))
+         (ok-max (and (fx= (i64-vec-ref r3 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref r3 (pg/pager-ix-val)) 88)))
+         (rows (i64-vec-ref r3 (pg/pager-ix-rows)))
+         (rc (pg/pager-close r3)))
+    (chk (cat "wb-cap-bounds c=" (str c1) "/" (str c2) "/" (str c3) " bad=" (str bad) " rows=" (str rows))
+         (and (fx= c1 511) (fx= c2 511) (fx= c3 0) (fx= bad 0) ok-min ok-max (fx= rows 515) (fx= rc 0)))))
+
+;; Child (run under strace failing pread64 #5 during stage-scan): recovery must return PG-ERR-IO without truncating WAL.
+(def- stage-eio-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((r0 !i64-vec) (pg/pager-open dir 64 0))
+         (e (perr r0))
+         (_c (pg/pager-crash-close r0)))
+    (if (chk (cat "child: stage-scan EIO fails closed (err " (str e) ")") (fx= e (pg/PG-ERR-IO)))
+      (progn (print "w13 child ok") 0)
+      1)))
+
+;; Transient EIO during recovery's stage-scan must fail closed with PG-ERR-IO so a clean reopen keeps all buffered puts.
+(def- wb-stage-scan-eio ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (d (cat dir "/stgeio"))
+         ((s0 !i64-vec) (pg/pager-commit (put-run (pg/pager-open-wb d 64 0 512) 0 200 7 3)))
+         (_cc (pg/pager-crash-close s0))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "true") ""))
+                  1)))
+    (if (not (= probe 0))
+      (let ((_ (print "[SKIP] w13 wb-stage-scan-eio: strace not found or cannot trace"))) t)
+      (let* ((r (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "-e" "inject=pread64:error=EIO:when=5"
+                                self "--call" "main" "--" "--w13-stage-eio" d) ""))
+             (out (cat (nth 1 r) (nth 2 r)))
+             ((q0 !i64-vec) (pg/pager-open d 64 0))
+             ((q1 !i64-vec) (verify-range q0 (put-model (map) 0 200 7 3) 0 200 0))
+             (bad (i64-vec-ref q1 (pg/pager-ix-scan-n)))
+             (rows (i64-vec-ref q1 (pg/pager-ix-rows)))
+             (eq0 (perr q1))
+             (rc (pg/pager-close q1)))
+        (chk (cat "wb-stage-scan-eio-no-loss (rc " (str (car r)) ", bad " (str bad) ", rows " (str rows) "): " out)
+             (and (= (car r) 0) (fx>= (string-find out "w13 child ok" 0) 0) (fx= bad 0) (fx= rows 200) (fx= eq0 0)
+                  (fx= rc 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Driver
+;; ---------------------------------------------------------------------------
+
+;; Run every case in a fresh scratch directory (removed afterwards) and report; --w13-child / --w13-sync-child / --w13-stage-eio run a strace child.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((d (arg-after (sys-argv) "--w13-child"))
+        (ds (arg-after (sys-argv) "--w13-sync-child"))
+        (de (arg-after (sys-argv) "--w13-stage-eio")))
+    (cond
+      ((fx> (len d) 0) (group-child d))
+      ((fx> (len ds) 0) (sync-child ds))
+      ((fx> (len de) 0) (stage-eio-child de))
+      (t (run-all)))))
+
+;; The argument after key in args, or "" when key is absent or last.
+(def- arg-after ((args (list str)) (key str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) "")
+    ((equal (car args) key) (car (cdr args)))
+    (t (arg-after (cdr args) key))))
+
+;; Every case of the test (the parent process).
+(def- run-all () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (scratch))
+         (ok (if (fx= (len dir) 0)
+               (chk "mktemp" nil)
+               (let* ((a (wb-interleaved dir))
+                      (b (wb-replay dir))
+                      (c (and (wb-torn dir) (wb-overwrites dir)))
+                      (d (builder-parity dir))
+                      (e (and (nowal-crash dir) (nowal-group-crash dir)))
+                      (f (and (schema-boundary dir) (schema-type-reject dir)))
+                      (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir))))
+                 (and a b c d e f g))))
+         (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
+    (if ok
+      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary"))) 0)
+      (error "w13_pager_ceilings_test failed"))))

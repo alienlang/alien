@@ -1,0 +1,113 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 match binders, Lean side: `alien --verify` must carry a matched ADT variant's declared field invariant
+;; (refined alias, inline refinement, closed symbol union) onto its `match` binders, for monomorphic, nested,
+;; generic and module-declared ADTs, while still rejecting a false claim, a plain field, another variant's field,
+;; an untyped scrutinee and a shadowed binder. Deterministic whether Lean 4 is installed: only the exact missing-Lean
+;; CLI error is normalized for positive cases.
+
+;; Shared refined alias used by most programs below.
+(def- ml-port () -> str "(type Port (i64 p (and (>= p 1) (<= p 65535))))")
+
+;; Positive programs whose obligations depend on a match binder's field invariant.
+(def- ml-pos () -> (list str)
+  (list
+    (cat "(type Verb (or 'get 'post)) (data Res (Err (v Verb)))"
+         " (def verb-code ((v Verb)) -> i64 (case v ((get) 1) ((post) 2)))"
+         " (def rc ((r Res)) -> i64 (match r ((Err v) (verb-code v))))")
+    (cat (ml-port) " (data Ep (Ok (port Port)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))")
+    (cat "(data Iv (R (lo i64) (hi (i64 h (>= h 0)))))"
+         " (def ivm ((v Iv)) -> i64 (ensures (>= result 0)) (match v ((R a b) b)))")
+    (cat (ml-port) " (data Span (Range (lo Port) (hi Port)))"
+         " (def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((Range lo hi) lo)))")
+    (cat (ml-port) " (data Span (Range (lo Port) (hi Port))) (data W (Wrap (s Span)))"
+         " (def np ((w W)) -> i64 (ensures (>= result 1)) (match w ((Wrap (Range _ p)) p)))")
+    (cat (ml-port) " (data (Result a e) (Ok (val a)) (Err (err e)))"
+         " (def g ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Ok v) v) ((Err _) 1)))")
+    (cat "(module m (export Port Ep Ok No) (type Port (i64 p (and (>= p 1) (<= p 65535))))"
+         " (data Ep (Ok (port Port)) (No)))"
+         " (module n (import m) (export outside)"
+         " (def outside ((e m/Ep)) -> i64 (ensures (>= result 1)) (match e ((m/Ok p) p) (_ 1))))")))
+
+;; Negative programs that must fail closed: a false bound, a plain field, another variant's same-named field, an
+;; `any` scrutinee, a shadowed binder, a generic instantiation with no refinement, a top-level call building an
+;; invalid payload (C1), a forged invalid ADT from a typed, untyped or effectful function (C2), and the merge-review
+;; triggers: a type parameter shadowing a refined alias, generic constructors outside the typed model, refined
+;; struct makers and updaters and refined-parameter calls at top level, and an untyped raw `vec-set`.
+(def- ml-negs () -> (list str)
+  (list
+    (cat (ml-port) " (data (Result a e) (Ok (val a)) (Err (err e)))"
+         " (def g ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Ok v) v) ((Err _) 1)))"
+         " (g (Ok (- 0 5)))")
+    (cat (ml-port) " (data Ep (Tcp (port Port)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1))) (pl (Tcp (- 0 5)))")
+    (cat (ml-port) " (data Ep (Tcp (port Port)) (No)) (def forge () -> Ep (let ((e (Tcp (- 0 5)))) e))")
+    (cat (ml-port) " (data Ep (Tcp (port Port)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))"
+         " (def- forge () (Tcp (- 0 5))) (def use () -> i64 (ensures (>= result 1)) (pl (forge)))")
+    (cat (ml-port) " (data (Result a e) (Ok (val a)) (Err (err e))) (struct S (r (Result Port str)))"
+         " (def- mk () (make-S (Ok (- 0 5))))")
+    "(type a (i64 p (>= p 100))) (data (G a) (Mk (v a))) (def use ((g (G i64))) -> i64 (ensures (>= result 100)) (match g ((Mk v) v)))"
+    "(type a (or 'get 'post)) (data (G a) (Mk (v a))) (def use ((g (G sym))) -> i64 (ensures (<= result 2)) (match g ((Mk v) (case v ((get) 1) ((post) 2) (else 99)))))"
+    (cat (ml-port) " (data (Result a e) (Good (val a)) (Bad (err e)))"
+         " (def mkbad () -> (Result Port str) (let ((v (vec (- 0 5)))) (Good (vec-ref v 0))))"
+         " (def take-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))")
+    (cat (ml-port) " (data (Result a e) (Good (val a)) (Bad (err e))) (def (wrap a) ((x a)) -> (Result a str) (Good x))"
+         " (def mkbad () -> (Result Port str) (wrap (- 0 5)))"
+         " (def take-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))")
+    (cat (ml-port) " (data (Result a e) (Good (val a)) (Bad (err e))) (def- forge () (Good (- 0 5)))"
+         " (def take-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))")
+    (cat (ml-port) " (data (Result a e) (Good (val a)) (Bad (err e)))"
+         " (def take-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))"
+         " (Good (- 0 5))")
+    (cat (ml-port) " (struct Box (port Port)) (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b))"
+         " (get-p (make-Box (- 0 5)))")
+    (cat (ml-port) " (struct Box (port Port)) (def ok-box () -> Box (make-Box 80))"
+         " (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b)) (get-p (Box-with-port (ok-box) (- 0 5)))")
+    (cat (ml-port) " (def pl ((p Port)) -> i64 (ensures (>= result 1)) p) (pl (- 0 5))")
+    (cat (ml-port) " (data Ep (Tcp (port Port)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1))) (def- tamper (e) (vec-set e 1 (- 0 5)))")
+    (cat (ml-port) " (data (Result a e) (Ok (val a)) (Err (err e)))"
+         " (def pick ((v (vec (Result Port str)))) -> (Result Port str) (vec-ref v 0))")
+    (cat (ml-port) " (data Ep (Ok (port Port)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 99999)) (match e ((Ok p) p) ((No) 1)))")
+    (cat "(data Ep (Ok (port i64)) (No))"
+         " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))")
+    (cat (ml-port) " (data D (A (x Port)) (B (x i64)))"
+         " (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((B x) x) ((A x) x)))")
+    (cat (ml-port) " (data Ep (Ok (port Port)) (No))"
+         " (def f ((e any)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) (_ 1)))")
+    (cat (ml-port) " (data Ep (Ok (port Port)) (No))"
+         " (def f ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (let ((p (- 0 5))) p)) ((No) 1)))")
+    (cat (ml-port) " (data (Result a e) (Ok (val a)) (Err (err e)))"
+         " (def g ((r (Result i64 str))) -> i64 (ensures (>= result 1)) (match r ((Ok v) v) ((Err _) 1)))")))
+
+;; Recognizes only the exact `alien --verify` error reported when Lean 4 is not installed on the host.
+(def- ml-missing-lean-p ((rc i64) (out str)) -> bool
+  (and (fx= rc 1)
+       (fx< (string-find out "[VERIFIED" 0) 0)
+       (fx>= (string-find out "Lean 4 binary not found on PATH or $HOME/.local/lean4/bin/lean" 0) 0)))
+
+;; Runs `alien --verify` on each program and counts how many satisfy `want-ok` (positive vs rejected negative).
+(def- ml-count ((p str) (xs (list str)) (want-ok bool) (n i64)) -> i64 (!fs !exec)
+  (if (null xs)
+    n
+    (let* ((_w (write-file p (cat (car xs) "\n")))
+           (r (sys-exec (list "./build/alien" "--lib-dir" "lib" "--verify" "--file" p) ""))
+           (rc (car r))
+           (out (cat (cadr r) (nth 2 r)))
+           (hit (if want-ok
+                  (or (and (fx= rc 0) (fx>= (string-find out "[VERIFIED]" 0) 0))
+                      (ml-missing-lean-p rc out))
+                  (and (not (fx= rc 0)) (fx< (string-find out "[VERIFIED" 0) 0)))))
+      (ml-count p (cdr xs) want-ok (if hit (fx+ n 1) n)))))
+
+;; Prints ((pos-ok pos-total) (neg-rejected neg-total)).
+(def main () (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_t14_match_lean_" (str (sys-time-ns)) ".aln"))
+         (pos (ml-pos))
+         (negs (ml-negs))
+         (pok (ml-count p pos t 0))
+         (nrej (ml-count p negs nil 0))
+         (_u (sys-unlink p)))
+    (list (list pok (len pos)) (list nrej (len negs)))))

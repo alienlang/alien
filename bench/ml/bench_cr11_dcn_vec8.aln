@@ -1,0 +1,304 @@
+;;; bench/ml/bench_cr11_dcn_vec8.aln -- CR11-W4 A100 benchmark: fused DCN cross & dual-u64 split-row/vec8.
+;;;
+;;; Measures CUDA Graph device time (us per op, ABBA median) and effective HBM bandwidth (GB/s):
+;;;   1. DCN Cross-Net Forward & Backward on [2048, 4096] (1-layer us & 16-layer stack ms): unfused vs fused.
+;;;   2. DCN Backward coverage across unbiased, f32, and bf16 cols % 4 == 2 paths (8-warp 2D row tiling).
+;;;   3. Dual-u64 (128-bit/thread) coalesced vec8 EW chains & deterministic 2D split-row reductions.
+
+(import ml.runtime :as rt)
+(import ml.cuda_dcn_fused :as dcn)
+(import ml.cuda_split_row_vec8 :as v8)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr11_dcn_vec8: " label))))
+
+;; Unwraps (ok . v) or raises.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr11_dcn_vec8 " label ": " (format-sexp r)))))
+
+;; Frees a list of handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Sends one raw V1 line and returns the OK payload.
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+;; Sends a list of raw V1 lines once.
+(def- raw-seq! ((sess rt/RtSession) (lines (list str))) -> bool (!io !net !try)
+  (if (null lines) t (let ((_r (raw! sess (car lines)))) (raw-seq! sess (cdr lines)))))
+
+;; Sends a list of raw V1 lines k times.
+(def- raw-seq-rep! ((sess rt/RtSession) (lines (list str)) (k i64)) -> bool (!io !net !try)
+  (if (fx<= k 0) t (let ((_r (raw-seq! sess lines))) (raw-seq-rep! sess lines (fx- k 1)))))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Formats non-negative f64 to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Device time (us per op) of a sequence of launch lines captured k times in a CUDA Graph.
+(def- graph-us ((sess rt/RtSession) (lines (list str)) (k i64) (iters i64)) -> f64 (!io !net !try)
+  (let* ((_w (raw-seq! sess lines))
+         (_b (raw! sess "CGRAPH_BEGIN"))
+         (_l (raw-seq-rep! sess lines k))
+         (gid (s/trim (raw! sess "CGRAPH_END")))
+         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (ms (get (ok "INFO" (rt/rt-info sess)) "last_batch_ms")))
+    (raw! sess (cat "CGRAPH_FREE " gid))
+    (check "last_batch_ms" (and (stringp ms) (fx> (len ms) 0)))
+    (f64/ (f64* (f64 ms) 1000.0) (f64 k))))
+
+;; ABBA rounds of two launch sequences; returns (median-a . median-b).
+(def- abba ((sess rt/RtSession) (la (list str)) (lb (list str)) (k i64) (iters i64) (n i64)
+            (xa (list f64)) (xb (list f64))) -> (pair f64 f64) (!io !net !try)
+  (if (fx<= n 0) (cons (median xa) (median xb))
+    (let* ((a1 (graph-us sess la k iters)) (b1 (graph-us sess lb k iters))
+           (b2 (graph-us sess lb k iters)) (a2 (graph-us sess la k iters)))
+      (abba sess la lb k iters (fx- n 1) (cons a1 (cons a2 xa)) (cons b1 (cons b2 xb))))))
+
+;; Loads a verified GirKernel unchecked.
+(def- kload! ((sess rt/RtSession) (label str) (vr (pair sym any))) -> i64 (!io !fs !net !try)
+  (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label vr) nil))))
+
+;; Resolves the daemon binary via ALIEN_ML_RT_BIN or rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; ---------------------------------------------------------------------------
+;; Unfused baseline kernels (16-bit u32-word & f32) for apples-to-apples comparison
+;; ---------------------------------------------------------------------------
+
+;; Unfused bias_add kernel AST for bf16/f16 (u32 words): out = y + bias[c].
+(def- unfused-bias-add-ast ((dt sym)) -> any
+  (let* ((w0 (if (eq dt 'bf16) '(bf16-u32-to-f32 yw) '(f16-u32-to-f32 yw)))
+         (w1 (if (eq dt 'bf16) '(bf16-u32-to-f32 (shr yw (cast u32 16))) '(f16-u32-to-f32 (shr yw (cast u32 16)))))
+         (b0 (if (eq dt 'bf16) '(bf16-u32-to-f32 bw) '(f16-u32-to-f32 bw)))
+         (b1 (if (eq dt 'bf16) '(bf16-u32-to-f32 (shr bw (cast u32 16))) '(f16-u32-to-f32 (shr bw (cast u32 16)))))
+         (n0 (if (eq dt 'bf16) `(f32-to-bf16-u32 (+ ,w0 ,b0)) `(f32-to-f16-u32 (+ ,w0 ,b0))))
+         (n1 (if (eq dt 'bf16) `(f32-to-bf16-u32 (+ ,w1 ,b1)) `(f32-to-f16-u32 (+ ,w1 ,b1)))))
+    `(def-kernel ,(sym (cat "unfused_bias_add_" (str dt)))
+       ((y (slice u32 global)) (bias (slice u32 global)) (out (slice u32 global mut)) (rows i32) (cols i32))
+       (:block (256 1 1))
+       (let* ((hw i64 (shr (cast i64 cols) 1))
+              (total i64 (* (cast i64 rows) hw))
+              (wi i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< wi total)
+           (let* ((yw u32 (at y wi)) (bw u32 (at bias (cast i64 (% (cast i32 wi) (cast i32 hw))))))
+             (put! out wi (bit-or ,n0 (shl ,n1 (cast u32 16))))))))))
+
+;; Unfused binary op (add or mul) kernel AST for bf16/f16 (u32 words).
+(def- unfused-bin-ast ((dt sym) (op sym)) -> any
+  (let* ((a0 (if (eq dt 'bf16) '(bf16-u32-to-f32 aw) '(f16-u32-to-f32 aw)))
+         (a1 (if (eq dt 'bf16) '(bf16-u32-to-f32 (shr aw (cast u32 16))) '(f16-u32-to-f32 (shr aw (cast u32 16)))))
+         (b0 (if (eq dt 'bf16) '(bf16-u32-to-f32 bw) '(f16-u32-to-f32 bw)))
+         (b1 (if (eq dt 'bf16) '(bf16-u32-to-f32 (shr bw (cast u32 16))) '(f16-u32-to-f32 (shr bw (cast u32 16)))))
+         (e0 (list op a0 b0)) (e1 (list op a1 b1))
+         (n0 (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e0) `(f32-to-f16-u32 ,e0)))
+         (n1 (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e1) `(f32-to-f16-u32 ,e1))))
+    `(def-kernel ,(sym (cat "unfused_" (if (eq op '+) "add_" "mul_") (str dt)))
+       ((a (slice u32 global)) (b (slice u32 global)) (out (slice u32 global mut)) (n i64))
+       (:block (256 1 1))
+       (let* ((nw i64 (shr n 1))
+              (wi i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< wi nw)
+           (let* ((aw u32 (at a wi)) (bw u32 (at b wi)))
+             (put! out wi (bit-or ,n0 (shl ,n1 (cast u32 16))))))))))
+
+;; Benchmarks DCN Cross Forward & Backward on [rows, cols] (16-layer stack) for bf16/f16.
+(def- bench-dcn! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (k i64) (iters i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((n (fx* rows cols)) (ty (str dt))
+         (splits (dcn/dcn-bwd-splits rows cols)) (tr (dcn/dcn-bwd-tile-rows rows splits))
+         (hx0 (ok "FILL" (rt/rt-fill sess ty n 0.5))) (hy (ok "FILL" (rt/rt-fill sess ty n 0.25)))
+         (hb (ok "FILL" (rt/rt-fill sess ty cols 0.1))) (hx (ok "FILL" (rt/rt-fill sess ty n 0.75)))
+         (ho (ok "FILL" (rt/rt-fill sess ty n 0.0))) (ht1 (ok "FILL" (rt/rt-fill sess ty n 0.0)))
+         (ht2 (ok "FILL" (rt/rt-fill sess ty n 0.0))) (hdbp (ok "FILL" (rt/rt-fill sess "f32" (fx* splits cols) 0.0)))
+         (hdb (ok "FILL" (rt/rt-fill sess "f32" cols 0.0)))
+         (kba (kload! sess "ub" (dcn/dcn-kernel-verified (unfused-bias-add-ast dt))))
+         (kmul (kload! sess "um" (dcn/dcn-kernel-verified (unfused-bin-ast dt '*))))
+         (kadd (kload! sess "ua" (dcn/dcn-kernel-verified (unfused-bin-ast dt '+))))
+         (kfwd (kload! sess "df" (dcn/dcn-kernel-verified (dcn/dcn-cross-fwd-ast dt t 'none cols))))
+         (kbwd (kload! sess "db" (dcn/dcn-kernel-verified (dcn/dcn-cross-bwd-ast dt t nil nil cols))))
+         (kfin (kload! sess "dfn" (dcn/dcn-kernel-verified (dcn/dcn-cross-bwd-dbias-final-ast 'f32))))
+         (kcs1 (kload! sess "cs1" (v8/vec8-kernel-verified (v8/split-row-col-sum-stage1-ast dt cols))))
+         (kcs2 (kload! sess "cs2" (v8/vec8-kernel-verified (v8/split-row-col-sum-stage2-ast 'f32))))
+         (ug (list (fx/ (fx+ (fx/ n 2) 255) 256) 1 1))
+         (ub '(256 1 1))
+         (lu-fwd (list (fru/fmt-cuda-launch kba ug ub (list (cat "r:" ty ":" (str hy)) (cat "r:" ty ":" (str hb))
+                                                            (cat "w:" ty ":" (str ht1)) (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))))
+                       (fru/fmt-cuda-launch kmul ug ub (list (cat "r:" ty ":" (str hx0)) (cat "r:" ty ":" (str ht1))
+                                                             (cat "w:" ty ":" (str ht2)) (cat "s:i64:" (str n))))
+                       (fru/fmt-cuda-launch kadd ug ub (list (cat "r:" ty ":" (str ht2)) (cat "r:" ty ":" (str hx))
+                                                             (cat "w:" ty ":" (str ho)) (cat "s:i64:" (str n))))))
+         (lf-fwd (list (fru/fmt-cuda-launch kfwd (dcn/dcn-cross-fwd-grid dt rows cols) (dcn/dcn-cross-fwd-block)
+                                            (list (cat "r:" ty ":" (str hx0)) (cat "r:" ty ":" (str hy))
+                                                  (cat "r:" ty ":" (str hb)) (cat "r:" ty ":" (str hx))
+                                                  (cat "w:" ty ":" (str ho)) (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))))))
+         (lu-bwd (list (fru/fmt-cuda-launch kmul ug ub (list (cat "r:" ty ":" (str ho)) (cat "r:" ty ":" (str hx0))
+                                                             (cat "w:" ty ":" (str ht1)) (cat "s:i64:" (str n))))
+                       (fru/fmt-cuda-launch kba ug ub (list (cat "r:" ty ":" (str hy)) (cat "r:" ty ":" (str hb))
+                                                            (cat "w:" ty ":" (str ht2)) (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))))
+                       (fru/fmt-cuda-launch kmul ug ub (list (cat "r:" ty ":" (str ho)) (cat "r:" ty ":" (str ht2))
+                                                             (cat "w:" ty ":" (str hx)) (cat "s:i64:" (str n))))
+                       (fru/fmt-cuda-launch kcs1 (v8/split-row-col-sum-stage1-grid dt rows cols) (v8/split-row-col-sum-stage1-block dt cols)
+                                            (list (cat "r:" ty ":" (str ht1)) (cat "w:f32:" (str hdbp))
+                                                  (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)) (cat "s:i32:" (str tr))))
+                       (fru/fmt-cuda-launch kcs2 (v8/split-row-col-sum-stage2-grid 'f32 cols) (v8/split-row-col-sum-stage2-block)
+                                            (list (cat "r:f32:" (str hdbp)) (cat "w:f32:" (str hdb))
+                                                  (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (lf-bwd (list (fru/fmt-cuda-launch kbwd (dcn/dcn-cross-bwd-grid dt t rows cols) (dcn/dcn-cross-bwd-block dt cols)
+                                            (list (cat "r:" ty ":" (str ho)) (cat "r:" ty ":" (str hx0))
+                                                  (cat "r:" ty ":" (str hy)) (cat "r:" ty ":" (str hb))
+                                                  (cat "w:" ty ":" (str ht1)) (cat "w:" ty ":" (str ht2))
+                                                  (cat "w:f32:" (str hdbp)) (cat "s:i32:" (str rows))
+                                                  (cat "s:i32:" (str cols)) (cat "s:i32:" (str tr))))
+                       (fru/fmt-cuda-launch kfin (dcn/dcn-cross-bwd-dbias-final-grid 'f32 cols) (dcn/dcn-cross-bwd-dbias-final-block)
+                                            (list (cat "r:f32:" (str hdbp)) (cat "w:f32:" (str hdb))
+                                                  (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (rf (abba sess lu-fwd lf-fwd k iters 2 nil nil))
+         (rb (abba sess lu-bwd lf-bwd k iters 2 nil nil))
+         ;; Fwd traffic: 3 reads (x0,y,x) + 1 write (out) = 4 * 2B * n = 8 * n bytes
+         (fwd-gbs (f64/ (f64* 8.0 (f64 n)) (f64* (cdr rf) 1000.0)))
+         ;; Bwd traffic: 3 reads (do,x0,y) + 2 writes (dy,dx0) = 5 * 2B * n = 10 * n bytes
+         (bwd-gbs (f64/ (f64* 10.0 (f64 n)) (f64* (cdr rb) 1000.0))))
+    (free-all! sess (list hx0 hy hb hx ho ht1 ht2 hdbp hdb))
+    (print (cat "  DCN-FWD " ty " " (str rows) "x" (str cols) ": unfused=" (f2 (car rf)) " us  fused=" (f2 (cdr rf))
+                " us  speedup=" (f2 (f64/ (car rf) (cdr rf))) "x  16L=" (f2 (f64/ (f64* 16.0 (cdr rf)) 1000.0))
+                " ms (vs " (f2 (f64/ (f64* 16.0 (car rf)) 1000.0)) " ms)  HBM=" (f2 fwd-gbs) " GB/s"))
+    (print (cat "  DCN-BWD " ty " " (str rows) "x" (str cols) ": unfused=" (f2 (car rb)) " us  fused=" (f2 (cdr rb))
+                " us  speedup=" (f2 (f64/ (car rb) (cdr rb))) "x  16L=" (f2 (f64/ (f64* 16.0 (cdr rb)) 1000.0))
+                " ms (vs " (f2 (f64/ (f64* 16.0 (car rb)) 1000.0)) " ms)  HBM=" (f2 bwd-gbs) " GB/s"))
+    t))
+
+;; Benchmarks 128-bit vec8 EW chains & deterministic 2D split-row reductions on [rows, cols].
+(def- bench-vec8-split! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (k i64) (iters i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((n (fx* rows cols)) (ty (str dt))
+         (splits (v8/split-row-num-splits rows cols)) (tr (v8/split-row-tile-rows rows splits))
+         (ha (ok "FILL" (rt/rt-fill sess ty n 0.5))) (hb (ok "FILL" (rt/rt-fill sess ty n 0.25)))
+         (hc (ok "FILL" (rt/rt-fill sess ty n 0.75))) (hbi (ok "FILL" (rt/rt-fill sess ty cols 0.1)))
+         (ho (ok "FILL" (rt/rt-fill sess ty n 0.0)))
+         (hmu (ok "FILL" (rt/rt-fill sess "f32" rows 0.1))) (hrs (ok "FILL" (rt/rt-fill sess "f32" rows 1.0)))
+         (hp1 (ok "FILL" (rt/rt-fill sess "f32" (fx* splits cols) 0.0)))
+         (hp2 (ok "FILL" (rt/rt-fill sess "f32" (fx* splits cols) 0.0)))
+         (ho1 (ok "FILL" (rt/rt-fill sess "f32" cols 0.0))) (ho2 (ok "FILL" (rt/rt-fill sess "f32" cols 0.0)))
+         (kams (kload! sess "ams" (v8/vec8-kernel-verified (v8/vec8-add-mul-silu-ast dt n))))
+         (kbar (kload! sess "bar" (v8/vec8-kernel-verified (v8/vec8-bias-act-res-ast dt 'silu cols))))
+         (kcs1 (kload! sess "cs1" (v8/vec8-kernel-verified (v8/split-row-col-sum-stage1-ast dt cols))))
+         (kcs2 (kload! sess "cs2" (v8/vec8-kernel-verified (v8/split-row-col-sum-stage2-ast 'f32))))
+         (kln1 (kload! sess "ln1" (v8/vec8-kernel-verified (v8/split-row-ln-dw-db-stage1-ast dt cols))))
+         (kln2 (kload! sess "ln2" (v8/vec8-kernel-verified (v8/split-row-ln-dw-db-stage2-ast 'f32))))
+         (l-ams (list (fru/fmt-cuda-launch kams (v8/vec8-add-mul-silu-grid dt n) (v8/vec8-add-mul-silu-block)
+                                           (list (cat "r:" ty ":" (str ha)) (cat "r:" ty ":" (str hb))
+                                                 (cat "r:" ty ":" (str hc)) (cat "w:" ty ":" (str ho))
+                                                 (cat "s:i64:" (str n))))))
+         (l-bar (list (fru/fmt-cuda-launch kbar (v8/vec8-bias-act-res-grid dt rows cols) (v8/vec8-bias-act-res-block)
+                                           (list (cat "r:" ty ":" (str ha)) (cat "r:" ty ":" (str hbi))
+                                                 (cat "r:" ty ":" (str hc)) (cat "w:" ty ":" (str ho))
+                                                 (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))))))
+         (l-cs (list (fru/fmt-cuda-launch kcs1 (v8/split-row-col-sum-stage1-grid dt rows cols) (v8/split-row-col-sum-stage1-block dt cols)
+                                          (list (cat "r:" ty ":" (str ha)) (cat "w:f32:" (str hp1))
+                                                (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)) (cat "s:i32:" (str tr))))
+                     (fru/fmt-cuda-launch kcs2 (v8/split-row-col-sum-stage2-grid 'f32 cols) (v8/split-row-col-sum-stage2-block)
+                                          (list (cat "r:f32:" (str hp1)) (cat "w:f32:" (str ho1))
+                                                (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (l-ln (list (fru/fmt-cuda-launch kln1 (v8/split-row-ln-dw-db-stage1-grid dt rows cols) (v8/split-row-ln-dw-db-stage1-block dt cols)
+                                          (list (cat "r:" ty ":" (str ha)) (cat "r:" ty ":" (str hb))
+                                                (cat "r:f32:" (str hmu)) (cat "r:f32:" (str hrs))
+                                                (cat "w:f32:" (str hp1)) (cat "w:f32:" (str hp2))
+                                                (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)) (cat "s:i32:" (str tr))))
+                     (fru/fmt-cuda-launch kln2 (v8/split-row-ln-dw-db-stage2-grid 'f32 cols) (v8/split-row-ln-dw-db-stage2-block)
+                                          (list (cat "r:f32:" (str hp1)) (cat "r:f32:" (str hp2))
+                                                (cat "w:f32:" (str ho1)) (cat "w:f32:" (str ho2))
+                                                (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (t-ams (graph-us sess l-ams k iters))
+         (t-bar (graph-us sess l-bar k iters))
+         (t-cs (graph-us sess l-cs k iters))
+         (t-ln (graph-us sess l-ln k iters))
+         ;; Traffic: ams = 4*2B*n, bar = 3*2B*n, col-sum = 1*2B*n, ln-dw-db = 2*2B*n
+         (g-ams (f64/ (f64* 8.0 (f64 n)) (f64* t-ams 1000.0)))
+         (g-bar (f64/ (f64* 6.0 (f64 n)) (f64* t-bar 1000.0)))
+         (g-cs (f64/ (f64* 2.0 (f64 n)) (f64* t-cs 1000.0)))
+         (g-ln (f64/ (f64* 4.0 (f64 n)) (f64* t-ln 1000.0))))
+    (free-all! sess (list ha hb hc hbi ho hmu hrs hp1 hp2 ho1 ho2))
+    (print (cat "  VEC8-AMS  " ty " " (str rows) "x" (str cols) ": " (f2 t-ams) " us  HBM=" (f2 g-ams) " GB/s"))
+    (print (cat "  VEC8-BAR  " ty " " (str rows) "x" (str cols) ": " (f2 t-bar) " us  HBM=" (f2 g-bar) " GB/s"))
+    (print (cat "  COL-SUM   " ty " " (str rows) "x" (str cols) ": " (f2 t-cs) " us  HBM=" (f2 g-cs) " GB/s"))
+    (print (cat "  LN-DW-DB  " ty " " (str rows) "x" (str cols) ": " (f2 t-ln) " us  HBM=" (f2 g-ln) " GB/s"))
+    t))
+
+;; Benchmarks fused DCN backward (biased vs unbiased) for any (dt, rows, cols) and reports HBM GB/s.
+(def- bench-dcn-bwd-variant! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (k i64) (iters i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((n (fx* rows cols)) (ty (str dt)) (eb (if (eq dt 'f32) 4.0 2.0))
+         (splits (dcn/dcn-bwd-splits rows cols)) (tr (dcn/dcn-bwd-tile-rows rows splits))
+         (hdo (ok "FILL" (rt/rt-fill sess ty n 0.5))) (hx0 (ok "FILL" (rt/rt-fill sess ty n 0.25)))
+         (hy (ok "FILL" (rt/rt-fill sess ty n 0.75))) (hb (ok "FILL" (rt/rt-fill sess ty cols 0.1)))
+         (hdy (ok "FILL" (rt/rt-fill sess ty n 0.0))) (hdx0 (ok "FILL" (rt/rt-fill sess ty n 0.0)))
+         (hdbp (ok "FILL" (rt/rt-fill sess "f32" (fx* splits cols) 0.0)))
+         (hdb (ok "FILL" (rt/rt-fill sess "f32" cols 0.0)))
+         (kb-b (kload! sess "dbb" (dcn/dcn-kernel-verified (dcn/dcn-cross-bwd-ast dt t nil nil cols))))
+         (kb-nb (kload! sess "dbnb" (dcn/dcn-kernel-verified (dcn/dcn-cross-bwd-ast dt nil nil nil cols))))
+         (kfin (kload! sess "dbf" (dcn/dcn-kernel-verified (dcn/dcn-cross-bwd-dbias-final-ast 'f32))))
+         (lb-b (list (fru/fmt-cuda-launch kb-b (dcn/dcn-cross-bwd-grid dt t rows cols) (dcn/dcn-cross-bwd-block dt cols)
+                                          (list (cat "r:" ty ":" (str hdo)) (cat "r:" ty ":" (str hx0))
+                                                (cat "r:" ty ":" (str hy)) (cat "r:" ty ":" (str hb))
+                                                (cat "w:" ty ":" (str hdy)) (cat "w:" ty ":" (str hdx0))
+                                                (cat "w:f32:" (str hdbp)) (cat "s:i32:" (str rows))
+                                                (cat "s:i32:" (str cols)) (cat "s:i32:" (str tr))))
+                     (fru/fmt-cuda-launch kfin (dcn/dcn-cross-bwd-dbias-final-grid 'f32 cols) (dcn/dcn-cross-bwd-dbias-final-block)
+                                          (list (cat "r:f32:" (str hdbp)) (cat "w:f32:" (str hdb))
+                                                (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (lb-nb (list (fru/fmt-cuda-launch kb-nb (dcn/dcn-cross-bwd-grid dt nil rows cols) (dcn/dcn-cross-bwd-block dt cols)
+                                           (list (cat "r:" ty ":" (str hdo)) (cat "r:" ty ":" (str hx0))
+                                                 (cat "r:" ty ":" (str hy)) (cat "w:" ty ":" (str hdy))
+                                                 (cat "w:" ty ":" (str hdx0)) (cat "s:i32:" (str rows))
+                                                 (cat "s:i32:" (str cols))))))
+         (tb (graph-us sess lb-b k iters))
+         (tnb (graph-us sess lb-nb k iters))
+         ;; Traffic: 3 reads (do,x0,y) + 2 writes (dy,dx0) = 5 * eb * n bytes
+         (gb-b (f64/ (f64* (f64* 5.0 eb) (f64 n)) (f64* tb 1000.0)))
+         (gb-nb (f64/ (f64* (f64* 5.0 eb) (f64 n)) (f64* tnb 1000.0))))
+    (free-all! sess (list hdo hx0 hy hb hdy hdx0 hdbp hdb))
+    (print (cat "  DCN-BWD-B  " ty " " (str rows) "x" (str cols) ": " (f2 tb) " us  HBM=" (f2 gb-b) " GB/s"))
+    (print (cat "  DCN-BWD-NB " ty " " (str rows) "x" (str cols) ": " (f2 tnb) " us  HBM=" (f2 gb-nb) " GB/s"))
+    t))
+
+;; Benchmark entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (resolve-daemon!))
+         (sr (rt/rt-start bin "cuda")))
+    (if (not (and (pairp sr) (eq (car sr) 'ok)))
+      (progn (print (cat "[SKIP] bench_cr11_dcn_vec8: CUDA daemon unavailable: " (format-sexp sr))) 0)
+      (let ((sess (cdr sr)))
+        (print "=== CR11-W4 A100 Benchmark: Fused DCN Cross & Dual-u64 Split-Row / Vec8 ===")
+        (bench-dcn! sess 'bf16 2048 4096 16 10)
+        (bench-dcn! sess 'f16 2048 4096 16 10)
+        (bench-dcn-bwd-variant! sess 'bf16 65536 384 16 10)
+        (bench-dcn-bwd-variant! sess 'bf16 65536 258 16 10)
+        (bench-dcn-bwd-variant! sess 'bf16 2048 4096 16 10)
+        (bench-dcn-bwd-variant! sess 'f32 65536 384 8 8)
+        (bench-vec8-split! sess 'bf16 65536 384 16 10)
+        (bench-vec8-split! sess 'f16 65536 384 16 10)
+        (bench-vec8-split! sess 'bf16 2048 4096 16 10)
+        (bench-vec8-split! sess 'f16 2048 4096 16 10)
+        (rt/rt-stop sess)
+        (print "BENCH_CR11_DCN_VEC8_DONE")
+        0))))

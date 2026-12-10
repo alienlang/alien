@@ -1,0 +1,1077 @@
+;;; lib/ml/rt_ffi_gpu.aln -- Unified dual-transport GPU runtime client for Alien-ML.
+;;;
+;;; Provides direct zero-IPC in-process C FFI wrappers over libalien_ml_rt.so
+;;; (alien_ml_ffi_gpu_create, alien_ml_ffi_exec_cmd, alien_ml_ffi_cgraph_*,
+;;; alien_ml_ffi_cuda_sync, alien_ml_ffi_upload_direct, alien_ml_ffi_upload_multi*,
+;;; alien_ml_ffi_download_multi, alien_ml_ffi_ext_multi) alongside a unified
+;;; GpuTransport facade that transparently switches between in-process zero-IPC FFI
+;;; and subprocess daemon mode (POSIX SHM SPSC / AF_UNIX via ml.runtime).
+;;;
+;;; Link programs using FFI mode with:
+;;;   build/alien --lib-dir lib --file app.aln --link-exe app \
+;;;     --link-lib alien_ml_rt --link-dir ext/ml/build
+;;;   LD_LIBRARY_PATH=ext/ml/build ./app
+
+(module ml.rt_ffi_gpu
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (export FfiGpuCtx ffigpuctx-p ffigpuctx-st ffigpuctx-backend ffigpuctx-device-id ffigpuctx-is-cuda
+          ffi-gpu-open ffi-gpu-close ffi-gpu-is-cuda ffi-gpu-stats ffi-gpu-active-handles
+          ffi-gpu-raw-cmd ffi-gpu-cmd ffi-gpu-sync!
+          ffi-gpu-event-create! ffi-gpu-event-record! ffi-gpu-stream-wait-event!
+          ffi-gpu-event-sync! ffi-gpu-event-free! ffi-gpu-nccl-allreduce-async! ffi-gpu-nccl-comm-sync!
+          ffi-gpu-cgraph-begin! ffi-gpu-cgraph-end! ffi-gpu-cgraph-launch!
+          ffi-gpu-cgraph-launch-ex! ffi-gpu-cgraph-free!
+          ffi-gpu-upload-new! ffi-gpu-upload-raw! ffi-gpu-download-raw! ffi-gpu-free!
+          ffi-gpu-upload-multi! ffi-gpu-upload-multi-into! ffi-gpu-download-multi!
+          ffi-gpu-ext-multi! ffi-gpu-plan-run!
+          ffi-plan-flag-async ffi-plan-flag-cg-patch ffi-plan-flag-reuse-outs
+          ffi-gpu-plan-run-handles! ffi-gpu-plan-run-repeat!
+          ffi-gpu-pinned-alloc ffi-gpu-pinned-free ffi-gpu-plan-sync-io!
+          GpuTransport gputransport-p gputransport-mode gputransport-ffi-ctx gputransport-daemon-sess
+          gpu-transport-is-ffi
+          gpu-transport-open-ffi gpu-transport-wrap-daemon
+          gpu-transport-cmd! gpu-transport-sync!
+          gpu-transport-cgraph-begin! gpu-transport-cgraph-end!
+          gpu-transport-cgraph-launch! gpu-transport-cgraph-launch-ex!
+          gpu-transport-cgraph-free!
+          gpu-transport-upload-new! gpu-transport-upload-raw!
+          gpu-transport-download-raw! gpu-transport-free!
+          gpu-transport-ext-multi! gpu-transport-plan-run!
+          gpu-transport-close!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; C ABI imports (ext/ml/rt_ffi_api.h)
+  ;; ---------------------------------------------------------------------------
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c c-session-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+  (extern-c c-gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+  (extern-c c-gpu-is-cuda "alien_ml_ffi_gpu_is_cuda" ((st c-ptr)) -> i32)
+  (extern-c c-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c c-exec-cmd "alien_ml_ffi_exec_cmd"
+            ((st c-ptr) (cmd c-ptr) (cmd-len u64) (resp c-ptr) (resp-cap u64)) -> i64)
+  (extern-c c-cuda-sync "alien_ml_ffi_cuda_sync" ((st c-ptr)) -> i32)
+  (extern-c c-cgraph-begin "alien_ml_ffi_cgraph_begin" ((st c-ptr)) -> i32)
+  (extern-c c-cgraph-end "alien_ml_ffi_cgraph_end" ((st c-ptr) (out-gid c-ptr)) -> i32)
+  (extern-c c-cgraph-launch-fast "alien_ml_ffi_cgraph_launch_fast" ((st c-ptr) (gid i32)) -> i32)
+  (extern-c c-cgraph-launch-ex "alien_ml_ffi_cgraph_launch_ex"
+            ((st c-ptr) (gid i32) (do-sync i32) (repeat i32)) -> i32)
+  (extern-c c-cgraph-free "alien_ml_ffi_cgraph_free" ((st c-ptr) (gid i32)) -> i32)
+  (extern-c c-upload "alien_ml_ffi_upload"
+            ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+  (extern-c c-upload-direct "alien_ml_ffi_upload_direct"
+            ((st c-ptr) (h i64) (src c-ptr) (nbytes u64)) -> i32)
+  (extern-c c-download "alien_ml_ffi_download"
+            ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+  (extern-c c-upload-multi "alien_ml_ffi_upload_multi"
+            ((st c-ptr) (cnt i32) (dtypes c-ptr) (ptrs c-ptr) (numels c-ptr) (out-hs c-ptr)) -> i32)
+  (extern-c c-upload-multi-into "alien_ml_ffi_upload_multi_into"
+            ((st c-ptr) (cnt i32) (hs c-ptr) (ptrs c-ptr) (nbytes c-ptr)) -> i32)
+  (extern-c c-download-multi "alien_ml_ffi_download_multi"
+            ((st c-ptr) (cnt i32) (hs c-ptr) (dsts c-ptr) (caps c-ptr) (out-nb c-ptr)) -> i32)
+  (extern-c c-ext-multi "alien_ml_ffi_ext_multi"
+            ((st c-ptr) (cmds c-ptr) (cmds-len u64) (out-cnt c-ptr)) -> i32)
+  (extern-c c-plan-run "alien_ml_ffi_plan_run"
+            ((st c-ptr) (pid i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
+             (outs c-ptr) (out-cap i32) (n-out c-ptr)) -> i32)
+  (extern-c c-plan-run-handles "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (pid i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32)
+             (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-plan-run-repeat "alien_ml_ffi_plan_run_repeat"
+            ((st c-ptr) (pid i32) (n-steps i32) (ins-tab c-ptr) (n-in i32) (per-step i32)
+             (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-pinned-alloc "alien_ml_ffi_pinned_alloc" ((st c-ptr) (nbytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-pinned-free "alien_ml_ffi_pinned_free" ((st c-ptr) (ptr c-ptr)) -> i32)
+  (extern-c c-plan-sync-io "alien_ml_ffi_plan_sync_io"
+            ((st c-ptr) (pid i32) (in-hs c-ptr) (in-ptrs c-ptr) (in-nbs c-ptr) (n-in i32)
+             (out-hs c-ptr) (out-ptrs c-ptr) (out-caps c-ptr) (out-nbs c-ptr)
+             (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-free-h "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+  (extern-c c-stats "alien_ml_ffi_stats" ((st c-ptr) (hs c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+  (extern-c c-scratch-cas "alien_ml_ffi_scratch_cas" ((word c-ptr) (expected u32) (desired u32)) -> u32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Context and transport structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-context in-process GPU FFI session with CAS-gated reusable C scratch buffers.
+  (struct FfiGpuCtx
+    (st i64)
+    (sid i64)
+    (gate i64)
+    (cmd i64)
+    (cmd-cap i64)
+    (resp i64)
+    (resp-cap i64)
+    (cell i64)
+    (data i64)
+    (data-cap i64)
+    (hbuf i64)
+    (backend str)
+    (device-id i64)
+    (is-cuda bool))
+
+  ;; Dual-transport GPU handle dispatching to either in-process FFI ('ffi) or daemon ('daemon).
+  (struct GpuTransport
+    (mode sym)
+    (ffi-ctx any)
+    (daemon-sess any))
+
+  ;; Scratch buffer sizing constants.
+  (def- cmd-cap-bytes () -> i64 1048576)
+
+  (def- resp-cap-bytes () -> i64 4194304)
+
+  (def- data-cap-bytes () -> i64 4194304)
+
+  ;; Matches the C plan I/O and batched transfer capacities.
+  (def- hbuf-slots () -> i64 4096)
+
+  ;; Handle count failure uses the same limit as scratch allocation and the C ABI.
+  (def- hbuf-limit-error ((ctx str)) -> (pair sym any)
+    (cons 'err (cat ctx ": handle count exceeds " (str (hbuf-slots)))))
+
+  (def- cell-bytes () -> i64 256)
+
+  (def- cell-inline-off () -> i64 64)
+
+  (def- cell-inline-cap () -> i64 192)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps a V1 dtype name to its RT_FFI dtype code, or -1 when unknown.
+  (def- dtype-code ((dt str)) -> i64
+    (cond
+      ((equal dt "f32") 0)
+      ((equal dt "f64") 1)
+      ((equal dt "i32") 2)
+      ((equal dt "u32") 3)
+      ((equal dt "i64") 4)
+      ((equal dt "u64") 5)
+      ((equal dt "bool") 6)
+      ((equal dt "f16") 7)
+      ((equal dt "bf16") 8)
+      ((equal dt "u8") 9)
+      (t -1)))
+
+  ;; Element byte width of an RT_FFI dtype code.
+  (def- dtype-bytes ((code i64)) -> i64
+    (cond
+      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
+      ((or (fx= code 6) (fx= code 9)) 1)
+      ((or (fx= code 7) (fx= code 8)) 2)
+      (t 4)))
+
+  ;; True when s contains NUL, LF, or CR framing bytes.
+  (def- has-ctl-p ((s str)) -> bool
+    (or (fx>= (string-find s "\n" 0) 0)
+        (fx>= (string-find s "\r" 0) 0)
+        (fx>= (string-find s (bytes-byte 0) 0) 0)))
+
+  ;; Clamps a signed 64-bit integer to C int32_t range so FFI marshalling never raises.
+  (def- clamp-i32 ((v i64)) -> i64
+    (cond
+      ((fx< v -2147483648) -2147483648)
+      ((fx> v 2147483647) 2147483647)
+      (t v)))
+
+  ;; Joins an i64 list with spaces for wire-protocol formatting.
+  (def- join-i64-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) " ")
+      (join-i64-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Formats a space-separated count + handles suffix ("<n> h0 h1 ...").
+  (def- fmt-handle-list ((xs (list i64))) -> str
+    (if (null xs) "0" (cat (str (length xs)) " " (join-i64-loop xs nil))))
+
+  ;; Parses whitespace-separated positive integer handles from a reply payload.
+  (def- parse-i64-tokens ((toks (list str)) (ctx str) (acc (list i64))) -> (pair sym any)
+    (if (null toks)
+      (cons 'ok (reverse acc))
+      (let ((v (s/parse-int-strict (s/trim (car toks)))))
+        (if (null v)
+          (cons 'err (cat ctx ": expected integer, got '" (car toks) "'"))
+          (parse-i64-tokens (cdr toks) ctx (cons v acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FFI error reporting and scratch CAS gate
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads this thread's last error message from libalien_ml_rt.so.
+  (def- last-error () -> str !ffi
+    (let ((m (ffi-read-cstr (c-last-error) 4096)))
+      (if (null m) "" m)))
+
+  ;; Formats a failed C status code into (err . msg).
+  (def- ffi-err ((ctx str) (rc i64)) -> (pair sym any) !ffi
+    (cons 'err (cat ctx ": rt_ffi status " (str rc) " " (last-error))))
+
+  ;; Frees every non-zero raw C pointer in ps.
+  (def- free-all ((ps (list i64))) -> bool !ffi
+    (if (null ps)
+      t
+      (progn
+        (if (fx= (car ps) 0) nil (c-free (car ps)))
+        (free-all (cdr ps)))))
+
+  ;; True when ctx is no longer the live context for its session id.
+  (def- dead-p ((ctx FfiGpuCtx)) -> bool !ffi
+    (not (fx= (c-session-id (ffigpuctx-st ctx)) (ffigpuctx-sid ctx))))
+
+  ;; Standard error returned when a closed FfiGpuCtx is used.
+  (def- dead-err ((where str)) -> (pair sym any)
+    (cons 'err (cat where ": ERR_CLOSED session was closed")))
+
+  ;; Claims the reusable scratch buffers (state 0 -> 1); returns nil when contended or retired.
+  (def- claim-scratch ((ctx FfiGpuCtx)) -> bool !ffi
+    (fx= (c-scratch-cas (ffigpuctx-gate ctx) 0 1) 0))
+
+  ;; Frees the reusable scratch buffers (never the gate word itself).
+  (def- free-scratch ((ctx FfiGpuCtx)) -> bool !ffi
+    (free-all (list (ffigpuctx-cmd ctx) (ffigpuctx-resp ctx) (ffigpuctx-cell ctx)
+                    (ffigpuctx-data ctx) (ffigpuctx-hbuf ctx))))
+
+  ;; Releases claimed scratch, freeing it if close retired it while in flight.
+  (def- release-scratch ((ctx FfiGpuCtx)) -> bool !ffi
+    (if (fx= (c-scratch-cas (ffigpuctx-gate ctx) 1 0) 1)
+      t
+      (progn
+        (free-scratch ctx)
+        (c-scratch-cas (ffigpuctx-gate ctx) 2 3)
+        t)))
+
+  ;; Retires scratch on close: frees now if idle (0 -> 3), else hands off to active owner (1 -> 2).
+  (def- retire-scratch ((ctx FfiGpuCtx)) -> bool !ffi
+    (let ((old (c-scratch-cas (ffigpuctx-gate ctx) 0 3)))
+      (cond
+        ((fx= old 0) (free-scratch ctx))
+        ((fx= old 1)
+         (if (fx= (c-scratch-cas (ffigpuctx-gate ctx) 1 2) 1) t (retire-scratch ctx)))
+        (t nil))))
+
+  ;; Acquires the session out-parameter cell when idle, else a private 256-byte malloc.
+  (def- open-cell ((ctx FfiGpuCtx)) -> (pair bool i64) !ffi
+    (if (claim-scratch ctx)
+      (cons t (ffigpuctx-cell ctx))
+      (cons nil (c-malloc (cell-bytes)))))
+
+  ;; Releases a cell acquired with open-cell.
+  (def- close-cell ((ctx FfiGpuCtx) (oc (pair bool i64))) -> bool !ffi
+    (cond
+      ((car oc) (release-scratch ctx))
+      ((fx= (cdr oc) 0) nil)
+      (t (progn (c-free (cdr oc)) t))))
+
+  ;; Selects a buffer of at least n bytes: shared data scratch, private cell inline slice, or fresh malloc.
+  (def- bulk-for ((ctx FfiGpuCtx) (oc (pair bool i64)) (n i64)) -> (pair i64 bool) !ffi
+    (cond
+      ((and (car oc) (fx<= n (ffigpuctx-data-cap ctx))) (cons (ffigpuctx-data ctx) nil))
+      ((and (not (car oc)) (fx<= n (cell-inline-cap))) (cons (fx+ (cdr oc) (cell-inline-off)) nil))
+      (t (cons (c-malloc (if (fx< n 1) 1 n)) t))))
+
+  ;; Default buffer capacity for the first download attempt.
+  (def- bulk-cap ((ctx FfiGpuCtx) (oc (pair bool i64))) -> i64
+    (if (car oc) (ffigpuctx-data-cap ctx) (cell-inline-cap)))
+
+  ;; Frees a temporary bulk buffer when bulk-for allocated one.
+  (def- bulk-done ((b (pair i64 bool))) -> bool !ffi
+    (if (and (cdr b) (not (fx= (car b) 0))) (progn (c-free (car b)) t) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lifecycle and status
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opens an independent per-context in-process GPU/CPU runtime (device-id < 0 uses default/env).
+  (def ffi-gpu-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
+    (if (has-ctl-p backend)
+      (cons 'err "ffi-gpu-open: ERR_INVALID_ARG control byte in backend")
+      (let ((st (c-gpu-create backend (clamp-i32 device-id) (clamp-i32 (if (fx< threads 0) 0 threads)))))
+        (if (fx= st 0)
+          (cons 'err (cat "ffi-gpu-open: " (last-error)))
+          (let* ((gate (c-malloc 64))
+                 (cmd (c-malloc (cmd-cap-bytes)))
+                 (resp (c-malloc (resp-cap-bytes)))
+                 (cell (c-malloc (cell-bytes)))
+                 (data (c-malloc (data-cap-bytes)))
+                 (hbuf (c-malloc (fx* 24 (hbuf-slots)))))
+            (if (or (fx= gate 0) (fx= cmd 0) (fx= resp 0) (fx= cell 0) (fx= data 0) (fx= hbuf 0))
+              (progn
+                (free-all (list gate cmd resp cell data hbuf))
+                (c-destroy st)
+                (cons 'err "ffi-gpu-open: scratch allocation failed"))
+              (let* ((_g (ffi-write-i64 gate 0 0))
+                     (sid (c-session-id st))
+                     (is-cu (fx= (c-gpu-is-cuda st) 1)))
+                (cons 'ok
+                      (make-ffigpuctx st sid gate cmd (cmd-cap-bytes) resp (resp-cap-bytes) cell data
+                                      (data-cap-bytes) hbuf backend device-id is-cu)))))))))
+
+  ;; Destroys the in-process runtime context, releasing all GPU modules, tensors, graphs, and scratch.
+  (def ffi-gpu-close ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-close")
+      (let ((rc (c-destroy (ffigpuctx-st ctx))))
+        (if (fx= rc 0)
+          (progn (retire-scratch ctx) (cons 'ok 0))
+          (ffi-err "ffi-gpu-close" rc)))))
+
+  ;; Returns t when CUDA is active on ctx, nil otherwise.
+  (def ffi-gpu-is-cuda ((ctx FfiGpuCtx)) -> bool !ffi
+    (and (not (dead-p ctx)) (fx= (c-gpu-is-cuda (ffigpuctx-st ctx)) 1)))
+
+  ;; Reads (ok . (list active_handles active_bytes active_blobs)) directly from RtState.
+  (def ffi-gpu-stats ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-stats")
+      (let* ((oc (open-cell ctx))
+             (cell (cdr oc))
+             (res (if (fx= cell 0)
+                    (cons 'err "ffi-gpu-stats: buffer allocation failed")
+                    (let ((rc (c-stats (ffigpuctx-st ctx) cell (fx+ cell 8) (fx+ cell 16))))
+                      (if (fx= rc 0)
+                        (cons 'ok (list (ffi-read-i64 cell 0) (ffi-read-i64 cell 8) (ffi-read-i64 cell 16)))
+                        (ffi-err "ffi-gpu-stats" rc))))))
+        (close-cell ctx oc)
+        res)))
+
+  ;; Returns the live handle count, or -1 if ctx is closed.
+  (def ffi-gpu-active-handles ((ctx FfiGpuCtx)) -> i64 !ffi
+    (let ((r (ffi-gpu-stats ctx)))
+      (if (eq (car r) 'ok) (car (cdr r)) -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-IPC raw command dispatch and CUDA sync
+  ;; ---------------------------------------------------------------------------
+
+  ;; Executes one raw command (either bare "VERB ..." or full "V1 <id> VERB ...") via alien_ml_ffi_exec_cmd.
+  (def ffi-gpu-raw-cmd ((ctx FfiGpuCtx) (line str)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-raw-cmd")
+      (let* ((n (len line))
+             (oc (open-cell ctx))
+             (own (car oc))
+             (cell (cdr oc))
+             (cap (resp-cap-bytes))
+             (resp (cond ((fx= cell 0) 0) (own (ffigpuctx-resp ctx)) (t (c-malloc cap))))
+             (big (or (not own) (fx> n (ffigpuctx-cmd-cap ctx))))
+             (buf (cond ((fx= resp 0) 0) (big (c-malloc (if (fx= n 0) 1 n))) (t (ffigpuctx-cmd ctx))))
+             (res (if (fx= buf 0)
+                    (cons 'err "ffi-gpu-raw-cmd: buffer allocation failed")
+                    (exec-cmd-into ctx line n buf resp cap))))
+        (if (and big (not (fx= buf 0))) (c-free buf) nil)
+        (if (and (not own) (not (fx= resp 0))) (c-free resp) nil)
+        (close-cell ctx oc)
+        res)))
+
+  ;; Copies line into buf, invokes alien_ml_ffi_exec_cmd, and strips a trailing LF.
+  (def- exec-cmd-into ((ctx FfiGpuCtx) (line str) (n i64) (buf i64) (resp i64) (cap i64)) -> (pair sym any) !ffi
+    (let* ((_w (if (fx> n 0) (ffi-write-bytes buf n line) 0))
+           (rlen (c-exec-cmd (ffigpuctx-st ctx) buf n resp cap)))
+      (cond
+        ((fx< rlen 0) (ffi-err "ffi-gpu-raw-cmd" rlen))
+        ((fx> rlen cap) (cons 'err "ffi-gpu-raw-cmd: response length exceeds buffer"))
+        (t
+         (let ((m (if (and (fx> rlen 0) (fx= (ffi-read-u8 resp (fx- rlen 1)) 10)) (fx- rlen 1) rlen)))
+           (cons 'ok (if (fx= m 0) "" (ffi-read-str resp m))))))))
+
+  ;; Sends a bare command ("PING", "TBE_FWD ...", "FLASH_ATTN_FWD ...") and unwraps "OK 1 <payload>".
+  (def ffi-gpu-cmd ((ctx FfiGpuCtx) (cmd str)) -> (pair sym any) !ffi
+    (if (has-ctl-p cmd)
+      (cons 'err "ffi-gpu-cmd: invalid control character in command")
+      (let ((rr (ffi-gpu-raw-cmd ctx cmd)))
+        (if (eq (car rr) 'err)
+          rr
+          (let* ((resp (cdr rr))
+                 (n (len resp)))
+            (cond
+              ((string-eq-at resp 0 "OK 1")
+               (cond
+                 ((fx= n 4) (cons 'ok ""))
+                 ((fx= (byte resp 4) 32) (cons 'ok (sub resp 5 n)))
+                 (t (cons 'err (cat "ffi-gpu-cmd: unexpected OK header: " resp)))))
+              ((string-eq-at resp 0 "ERR ") (cons 'err resp))
+              (t (cons 'err (cat "ffi-gpu-cmd: unexpected response: " resp)))))))))
+
+  ;; Creates a timing-disabled dependency event and returns its session-local ID.
+  (def ffi-gpu-event-create! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (let ((r (ffi-gpu-cmd ctx "EVENT_CREATE 2")))
+      (if (eq (car r) 'err)
+        r
+        (let ((id (s/parse-int-strict (cdr r))))
+          (if (and (fixnump id) (fx> id 0))
+            (cons 'ok id)
+            (cons 'err "ffi-gpu-event-create!: invalid event ID"))))))
+
+  ;; Marks a gradient ready on sid (-2 active compute, 0 default, -1 communication).
+  (def ffi-gpu-event-record! ((ctx FfiGpuCtx) (eid i64) (sid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_RECORD " (str eid) " " (str sid))))
+
+  ;; Orders subsequent stream work after a collective without blocking the host.
+  (def ffi-gpu-stream-wait-event! ((ctx FfiGpuCtx) (sid i64) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "STREAM_WAIT_EVENT " (str sid) " " (str eid))))
+
+  ;; Waits on the host for one event rather than synchronizing all streams.
+  (def ffi-gpu-event-sync! ((ctx FfiGpuCtx) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_SYNC " (str eid))))
+
+  ;; Releases a session-local event once all needed dependencies have been submitted.
+  (def ffi-gpu-event-free! ((ctx FfiGpuCtx) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_FREE " (str eid))))
+
+  ;; Enqueues an in-place or out-of-place reduction on the dedicated NCCL stream.
+  ;; Start each rank in a separate process and use DIST_INIT via ffi-gpu-cmd first.
+  ;; Submit buckets in the same order on every rank. Record ready before submitting a bucket;
+  ;; wait on done before reading or freeing it. Zero event IDs omit the respective dependency.
+  (def ffi-gpu-nccl-allreduce-async! ((ctx FfiGpuCtx) (pg i64) (src i64) (dst i64)
+                                      (op str) (ready i64) (done i64)) -> (pair sym any) !ffi
+    (if (or (equal op "sum") (equal op "mean") (equal op "avg")
+            (equal op "min") (equal op "max") (equal op "prod"))
+      (ffi-gpu-cmd ctx (string-join (list "NCCL_ALLREDUCE_ASYNC" (str pg) (str src) (str dst)
+                                         op (str ready) (str done)) " "))
+      (cons 'err "ffi-gpu-nccl-allreduce-async!: invalid reduction op")))
+
+  ;; Drains pending communication when an event dependency is not sufficient.
+  (def ffi-gpu-nccl-comm-sync! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx "NCCL_COMM_SYNC"))
+
+  ;; Synchronizes CUDA streams directly via alien_ml_ffi_cuda_sync (zero string framing).
+  (def ffi-gpu-sync! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-sync!")
+      (let ((rc (c-cuda-sync (ffigpuctx-st ctx))))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-sync!" rc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct CUDA Graph fast paths (zero string parsing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Begins CUDA Graph stream capture via alien_ml_ffi_cgraph_begin.
+  (def ffi-gpu-cgraph-begin! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-cgraph-begin!")
+      (let ((rc (c-cgraph-begin (ffigpuctx-st ctx))))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-cgraph-begin!" rc)))))
+
+  ;; Ends CUDA Graph capture and returns (ok . graph-id) via alien_ml_ffi_cgraph_end.
+  (def ffi-gpu-cgraph-end! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-cgraph-end!")
+      (let* ((oc (open-cell ctx))
+             (cell (cdr oc))
+             (res (if (fx= cell 0)
+                    (cons 'err "ffi-gpu-cgraph-end!: buffer allocation failed")
+                    (let* ((_z (ffi-write-i64 cell 0 0))
+                           (rc (c-cgraph-end (ffigpuctx-st ctx) cell)))
+                      (if (fx= rc 0)
+                        (cons 'ok (fxand (ffi-read-i64 cell 0) 4294967295))
+                        (ffi-err "ffi-gpu-cgraph-end!" rc))))))
+        (close-cell ctx oc)
+        res)))
+
+  ;; Launches a captured CUDA Graph asynchronously with minimal host overhead (alien_ml_ffi_cgraph_launch_fast).
+  (def ffi-gpu-cgraph-launch! ((ctx FfiGpuCtx) (gid i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-cgraph-launch!"))
+      ((or (fx<= gid 0) (fx> gid 2147483647)) (cons 'err "ffi-gpu-cgraph-launch!: invalid graph id"))
+      (t
+       (let ((rc (c-cgraph-launch-fast (ffigpuctx-st ctx) gid)))
+         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-cgraph-launch!" rc))))))
+
+  ;; Launches a captured CUDA Graph repeat times with optional stream sync (alien_ml_ffi_cgraph_launch_ex).
+  (def ffi-gpu-cgraph-launch-ex! ((ctx FfiGpuCtx) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-cgraph-launch-ex!"))
+      ((or (fx<= gid 0) (fx> gid 2147483647) (fx<= repeat 0) (fx> repeat 2147483647))
+       (cons 'err "ffi-gpu-cgraph-launch-ex!: invalid graph id or repeat"))
+      (t
+       (let ((rc (c-cgraph-launch-ex (ffigpuctx-st ctx) gid (if do-sync 1 0) repeat)))
+         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-cgraph-launch-ex!" rc))))))
+
+  ;; Destroys a captured CUDA Graph executable via alien_ml_ffi_cgraph_free.
+  (def ffi-gpu-cgraph-free! ((ctx FfiGpuCtx) (gid i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-cgraph-free!"))
+      ((or (fx<= gid 0) (fx> gid 2147483647)) (cons 'err "ffi-gpu-cgraph-free!: invalid graph id"))
+      (t
+       (let ((rc (c-cgraph-free (ffigpuctx-st ctx) gid)))
+         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-cgraph-free!" rc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct single & batched multi-tensor transfers, EXT_MULTI, and PLAN_RUN
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates and uploads a new tensor from raw little-endian bytes, returning (ok . handle).
+  (def ffi-gpu-upload-new! ((ctx FfiGpuCtx) (dtype str) (numel i64) (raw str)) -> (pair sym any) !ffi
+    (let ((code (dtype-code dtype)))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-upload-new!"))
+        ((fx< code 0) (cons 'err (cat "ffi-gpu-upload-new!: unknown dtype " dtype)))
+        ((or (fx< numel 0)
+             (not (fx= (fxmod (len raw) (dtype-bytes code)) 0))
+             (not (fx= (fx/ (len raw) (dtype-bytes code)) numel)))
+         (cons 'err "ffi-gpu-upload-new!: byte length mismatch"))
+        (t
+         (let* ((n (len raw))
+                (oc (open-cell ctx))
+                (cell (cdr oc))
+                (b (if (fx= cell 0) (cons 0 nil) (bulk-for ctx oc n)))
+                (res (if (fx= (car b) 0)
+                       (cons 'err "ffi-gpu-upload-new!: buffer allocation failed")
+                       (let* ((_w (if (fx> n 0) (ffi-write-bytes (car b) n raw) 0))
+                              (rc (c-upload (ffigpuctx-st ctx) code (car b) numel cell)))
+                         (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "ffi-gpu-upload-new!" rc))))))
+           (bulk-done b)
+           (close-cell ctx oc)
+           res)))))
+
+  ;; Overwrites existing tensor h in place via alien_ml_ffi_upload_direct (zero handle allocation).
+  (def ffi-gpu-upload-raw! ((ctx FfiGpuCtx) (h i64) (raw str)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-upload-raw!")
+      (let* ((n (len raw))
+             (oc (open-cell ctx))
+             (cell (cdr oc))
+             (b (if (fx= cell 0) (cons 0 nil) (bulk-for ctx oc n)))
+             (res (if (fx= (car b) 0)
+                    (cons 'err "ffi-gpu-upload-raw!: buffer allocation failed")
+                    (let* ((_w (if (fx> n 0) (ffi-write-bytes (car b) n raw) 0))
+                           (rc (c-upload-direct (ffigpuctx-st ctx) h (car b) n)))
+                      (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-upload-raw!" rc))))))
+        (bulk-done b)
+        (close-cell ctx oc)
+        res)))
+
+  ;; Downloads tensor h as a binary-safe string via alien_ml_ffi_download.
+  (def ffi-gpu-download-raw! ((ctx FfiGpuCtx) (h i64)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-download-raw!")
+      (let* ((oc (open-cell ctx))
+             (cell (cdr oc))
+             (res (if (fx= cell 0)
+                    (cons 'err "ffi-gpu-download-raw!: buffer allocation failed")
+                    (download-into ctx h cell (car (bulk-for ctx oc 0)) (bulk-cap ctx oc)))))
+        (close-cell ctx oc)
+        res)))
+
+  ;; Helper for ffi-gpu-download-raw! retrying once with an exact malloc when larger than scratch.
+  (def- download-into ((ctx FfiGpuCtx) (h i64) (cell i64) (buf i64) (cap i64)) -> (pair sym any) !ffi
+    (let* ((st (ffigpuctx-st ctx))
+           (rc (c-download st h buf cap cell))
+           (n (ffi-read-i64 cell 0)))
+      (cond
+        ((and (fx= rc 0) (fx>= n 0) (fx<= n cap)) (cons 'ok (if (fx= n 0) "" (ffi-read-str buf n))))
+        ((and (fx= rc -4) (fx> n cap))
+         (let ((tmp (c-malloc n)))
+           (if (fx= tmp 0)
+             (cons 'err "ffi-gpu-download-raw!: buffer allocation failed")
+             (let* ((rc2 (c-download st h tmp n cell))
+                    (n2 (ffi-read-i64 cell 0))
+                    (r2 (if (and (fx= rc2 0) (fx>= n2 0) (fx<= n2 n))
+                          (cons 'ok (if (fx= n2 0) "" (ffi-read-str tmp n2)))
+                          (ffi-err "ffi-gpu-download-raw!" rc2))))
+               (c-free tmp)
+               r2))))
+        (t (ffi-err "ffi-gpu-download-raw!" rc)))))
+
+  ;; Frees tensor handle h directly via alien_ml_ffi_free.
+  (def ffi-gpu-free! ((ctx FfiGpuCtx) (h i64)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-free!")
+      (let ((rc (c-free-h (ffigpuctx-st ctx) h)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-free!" rc)))))
+
+  ;; Sums byte sizes of (dtype numel raw) items and checks dtype/size validity; returns -1 on error.
+  (def- multi-new-total ((items (list (list any))) (acc i64)) -> i64
+    (if (null items)
+      acc
+      (let* ((it (car items))
+             (code (dtype-code (car it)))
+             (numel (nth 1 it))
+             (raw (nth 2 it))
+             (n (len raw)))
+        (if (or (fx< code 0) (fx< numel 0)
+                (not (fx= (fxmod n (dtype-bytes code)) 0))
+                (not (fx= (fx/ n (dtype-bytes code)) numel)))
+          -1
+          (multi-new-total (cdr items) (fx+ acc n))))))
+
+  ;; Populates parallel C arrays for alien_ml_ffi_upload_multi.
+  (def- multi-new-fill ((items (list (list any))) (i i64) (dts i64) (ptrs i64) (nums i64) (buf i64) (off i64)) -> i64 !ffi
+    (if (null items)
+      off
+      (let* ((it (car items))
+             (code (dtype-code (car it)))
+             (numel (nth 1 it))
+             (raw (nth 2 it))
+             (n (len raw))
+             (dst (fx+ buf off))
+             (_d (ffi-write-bytes (fx+ dts (fx* i 4)) 4 (bytes-u32 code)))
+             (_p (ffi-write-i64 ptrs (fx* i 8) dst))
+             (_u (ffi-write-i64 nums (fx* i 8) numel))
+             (_b (if (fx> n 0) (ffi-write-bytes dst n raw) 0)))
+        (multi-new-fill (cdr items) (fx+ i 1) dts ptrs nums buf (fx+ off n)))))
+
+  ;; Reads count i64 handles from C array p in forward order.
+  (def- read-u64-arr ((p i64) (i i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx< i 0) acc (read-u64-arr p (fx- i 1) (cons (ffi-read-i64 p (fx* i 8)) acc))))
+
+  ;; Batched multi-tensor upload of (list (list dtype numel raw) ...) via alien_ml_ffi_upload_multi.
+  (def ffi-gpu-upload-multi! ((ctx FfiGpuCtx) (items (list (list any)))) -> (pair sym any) !ffi
+    (let ((cnt (length items)))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-upload-multi!"))
+        ((fx= cnt 0) (cons 'ok nil))
+        ((fx> cnt (hbuf-slots)) (hbuf-limit-error "ffi-gpu-upload-multi!"))
+        (t
+         (let ((tot (multi-new-total items 0)))
+           (if (fx< tot 0)
+             (cons 'err "ffi-gpu-upload-multi!: invalid dtype or byte size mismatch")
+             (let* ((meta (c-malloc (fx* cnt 32)))
+                    (payload (c-malloc (if (fx< tot 1) 1 tot)))
+                    (res (if (or (fx= meta 0) (fx= payload 0))
+                           (cons 'err "ffi-gpu-upload-multi!: buffer allocation failed")
+                           (let* ((dts meta)
+                                  (ptrs (fx+ meta (fx* cnt 8)))
+                                  (nums (fx+ meta (fx* cnt 16)))
+                                  (outs (fx+ meta (fx* cnt 24)))
+                                  (_f (multi-new-fill items 0 dts ptrs nums payload 0))
+                                  (rc (c-upload-multi (ffigpuctx-st ctx) cnt dts ptrs nums outs)))
+                             (if (fx= rc 0)
+                               (cons 'ok (read-u64-arr outs (fx- cnt 1) nil))
+                               (ffi-err "ffi-gpu-upload-multi!" rc))))))
+               (free-all (list meta payload))
+               res)))))))
+
+  ;; Sums byte lengths of (handle . raw) pairs for upload_multi_into.
+  (def- multi-into-total ((items (list (pair i64 str))) (acc i64)) -> i64
+    (if (null items) acc (multi-into-total (cdr items) (fx+ acc (len (cdr (car items)))))))
+
+  ;; Populates parallel C arrays for alien_ml_ffi_upload_multi_into.
+  (def- multi-into-fill ((items (list (pair i64 str))) (i i64) (hs i64) (ptrs i64) (nbs i64) (buf i64) (off i64)) -> i64 !ffi
+    (if (null items)
+      off
+      (let* ((it (car items))
+             (h (car it))
+             (raw (cdr it))
+             (n (len raw))
+             (dst (fx+ buf off))
+             (_h (ffi-write-i64 hs (fx* i 8) h))
+             (_p (ffi-write-i64 ptrs (fx* i 8) dst))
+             (_n (ffi-write-i64 nbs (fx* i 8) n))
+             (_b (if (fx> n 0) (ffi-write-bytes dst n raw) 0)))
+        (multi-into-fill (cdr items) (fx+ i 1) hs ptrs nbs buf (fx+ off n)))))
+
+  ;; Batched in-place upload of (list (handle . raw) ...) via alien_ml_ffi_upload_multi_into.
+  (def ffi-gpu-upload-multi-into! ((ctx FfiGpuCtx) (items (list (pair i64 str)))) -> (pair sym any) !ffi
+    (let ((cnt (length items)))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-upload-multi-into!"))
+        ((fx= cnt 0) (cons 'ok t))
+        ((fx> cnt (hbuf-slots)) (hbuf-limit-error "ffi-gpu-upload-multi-into!"))
+        (t
+         (let* ((tot (multi-into-total items 0))
+                (meta (c-malloc (fx* cnt 24)))
+                (payload (c-malloc (if (fx< tot 1) 1 tot)))
+                (res (if (or (fx= meta 0) (fx= payload 0))
+                       (cons 'err "ffi-gpu-upload-multi-into!: buffer allocation failed")
+                       (let* ((hs meta)
+                              (ptrs (fx+ meta (fx* cnt 8)))
+                              (nbs (fx+ meta (fx* cnt 16)))
+                              (_f (multi-into-fill items 0 hs ptrs nbs payload 0))
+                              (rc (c-upload-multi-into (ffigpuctx-st ctx) cnt hs ptrs nbs)))
+                         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-upload-multi-into!" rc))))))
+           (free-all (list meta payload))
+           res)))))
+
+  ;; Batched download of multiple handles (one sync + N DtoH transfers) returning (ok . (list str)).
+  (def ffi-gpu-download-multi! ((ctx FfiGpuCtx) (hs (list i64))) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-download-multi!")
+      (let ((sr (ffi-gpu-sync! ctx)))
+        (if (eq (car sr) 'err) sr (download-multi-loop ctx hs nil)))))
+
+  ;; Tail loop collecting raw downloads after one shared CUDA sync.
+  (def- download-multi-loop ((ctx FfiGpuCtx) (hs (list i64)) (acc (list str))) -> (pair sym any) !ffi
+    (if (null hs)
+      (cons 'ok (reverse acc))
+      (let ((r (ffi-gpu-download-raw! ctx (car hs))))
+        (if (eq (car r) 'err) r (download-multi-loop ctx (cdr hs) (cons (cdr r) acc))))))
+
+  ;; Runs ';'-separated extension verbs in one FFI call via alien_ml_ffi_ext_multi, returning (ok . count).
+  (def ffi-gpu-ext-multi! ((ctx FfiGpuCtx) (cmds str)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-ext-multi!"))
+      ((has-ctl-p cmds) (cons 'err "ffi-gpu-ext-multi!: control byte in cmds"))
+      (t
+       (let* ((n (len cmds))
+              (oc (open-cell ctx))
+              (own (car oc))
+              (cell (cdr oc))
+              (big (or (not own) (fx> n (ffigpuctx-cmd-cap ctx))))
+              (buf (cond ((fx= cell 0) 0) (big (c-malloc (if (fx= n 0) 1 n))) (t (ffigpuctx-cmd ctx))))
+              (res (if (fx= buf 0)
+                     (cons 'err "ffi-gpu-ext-multi!: buffer allocation failed")
+                     (let* ((_w (if (fx> n 0) (ffi-write-bytes buf n cmds) 0))
+                            (_z (ffi-write-i64 cell 0 0))
+                            (rc (c-ext-multi (ffigpuctx-st ctx) buf n cell)))
+                       (if (fx= rc 0)
+                         (cons 'ok (fxand (ffi-read-i64 cell 0) 4294967295))
+                         (ffi-err "ffi-gpu-ext-multi!" rc))))))
+         (if (and big (not (fx= buf 0))) (c-free buf) nil)
+         (close-cell ctx oc)
+         res))))
+
+  ;; Writes an i64 handle list into C array p.
+  (def- write-u64-arr ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn
+        (ffi-write-i64 p (fx* i 8) (car xs))
+        (write-u64-arr p (cdr xs) (fx+ i 1)))))
+
+  ;; Runs compiled plan plan-id directly via alien_ml_ffi_plan_run, returning (ok . (list out-handles)).
+  (def ffi-gpu-plan-run! ((ctx FfiGpuCtx) (plan-id i64) (ins (list i64)) (don (list i64)) (max-outs i64))
+    -> (pair sym any) !ffi
+    (let ((ni (length ins))
+          (nd (length don))
+          (ocap (if (fx< max-outs 1) 1 max-outs)))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-plan-run!"))
+        ((or (fx> ni (hbuf-slots)) (fx> nd (hbuf-slots)) (fx> ocap (hbuf-slots)))
+         (hbuf-limit-error "ffi-gpu-plan-run!"))
+        (t
+         (let* ((oc (open-cell ctx))
+                (own (car oc))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) (own (ffigpuctx-hbuf ctx)) (t (c-malloc (fx* 24 (hbuf-slots))))))
+                (res (if (fx= hb 0)
+                       (cons 'err "ffi-gpu-plan-run!: buffer allocation failed")
+                       (let* ((in-p hb)
+                              (don-p (fx+ hb (fx* 8 (hbuf-slots))))
+                              (out-p (fx+ hb (fx* 16 (hbuf-slots))))
+                              (_wi (write-u64-arr in-p ins 0))
+                              (_wd (write-u64-arr don-p don 0))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-plan-run (ffigpuctx-st ctx) plan-id in-p ni don-p nd out-p ocap cell)))
+                         (if (fx= rc 0)
+                           (let ((nout (fxand (ffi-read-i64 cell 0) 4294967295)))
+                             (cons 'ok (read-u64-arr out-p (fx- nout 1) nil)))
+                           (ffi-err "ffi-gpu-plan-run!" rc))))))
+           (if (and (not own) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell ctx oc)
+           res)))))
+
+  ;; Zeroes i64 slots [i..n) in a C u64 array so stale handles from prior calls cannot leak in.
+  (def- zero-u64-arr ((p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-i64 p (fx* 8 i) 0) (zero-u64-arr p (fx+ i 1) n))))
+
+  ;; Plan execution flag: skip trailing CUDA stream sync on CUDA Graph replay.
+  (def ffi-plan-flag-async () -> i64 1)
+
+  ;; Plan execution flag: enable zero-copy CUDA Graph pointer patching.
+  (def ffi-plan-flag-cg-patch () -> i64 2)
+
+  ;; Plan execution flag: write outputs into caller-provided pre-allocated handles.
+  (def ffi-plan-flag-reuse-outs () -> i64 4)
+
+  ;; Runs compiled plan plan-id via alien_ml_ffi_plan_run_handles (zero ASCII, optional CG_PATCH / REUSE_OUTS).
+  (def ffi-gpu-plan-run-handles! ((ctx FfiGpuCtx) (plan-id i64) (ins (list i64)) (reuse-outs (list i64))
+                                  (max-outs i64) (flags i64)) -> (pair sym any) !ffi
+    (let* ((ni (length ins))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-plan-run-handles!"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-run-handles!: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-run-handles!: invalid flags"))
+        ((or (fx> ni (hbuf-slots)) (fx> ocap (hbuf-slots)))
+         (hbuf-limit-error "ffi-gpu-plan-run-handles!"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "ffi-gpu-plan-run-handles!: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell ctx))
+                (own (car oc))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) (own (ffigpuctx-hbuf ctx)) (t (c-malloc (fx* 24 (hbuf-slots))))))
+                (res (if (fx= hb 0)
+                       (cons 'err "ffi-gpu-plan-run-handles!: buffer allocation failed")
+                       (let* ((in-p hb)
+                              (out-p (fx+ hb (fx* 16 (hbuf-slots))))
+                              (_wi (write-u64-arr in-p ins 0))
+                              (_wo (if (not (null reuse-outs)) (write-u64-arr out-p reuse-outs 0) 0))
+                              (_zo (zero-u64-arr out-p nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-plan-run-handles (ffigpuctx-st ctx) plan-id in-p ni out-p ocap cell flags)))
+                         (if (fx= rc 0)
+                           (let ((nout (fxand (ffi-read-i64 cell 0) 4294967295)))
+                             (cons 'ok (read-u64-arr out-p (fx- nout 1) nil)))
+                           (ffi-err "ffi-gpu-plan-run-handles!" rc))))))
+           (if (and (not own) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell ctx oc)
+           res)))))
+
+  ;; Runs compiled plan plan-id n-steps times asynchronously on GPU via alien_ml_ffi_plan_run_repeat.
+  (def ffi-gpu-plan-run-repeat! ((ctx FfiGpuCtx) (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64)
+                                 (per-step bool) (reuse-outs (list i64)) (max-outs i64) (flags i64))
+    -> (pair sym any) !ffi
+    (let* ((ntab (length ins-table))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-plan-run-repeat!"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0) (fx> n-steps 1000000))
+         (cons 'err "ffi-gpu-plan-run-repeat!: invalid plan id or n-steps"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-run-repeat!: invalid flags"))
+        ((or (fx< n-in 0) (fx> n-in (hbuf-slots)) (fx> ocap (hbuf-slots)))
+         (cons 'err "ffi-gpu-plan-run-repeat!: handle count out of range"))
+        ((not (fx= ntab (if per-step (fx* n-steps n-in) n-in)))
+         (cons 'err "ffi-gpu-plan-run-repeat!: ins-table length mismatch"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "ffi-gpu-plan-run-repeat!: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell ctx))
+                (own (car oc))
+                (cell (cdr oc))
+                (big-in (or (not own) (fx> ntab (hbuf-slots))))
+                (in-p (cond ((fx= cell 0) 0)
+                            ((fx= ntab 0) 0)
+                            (big-in (c-malloc (fx* 8 ntab)))
+                            (t (ffigpuctx-hbuf ctx))))
+                (out-p (cond ((fx= cell 0) 0)
+                             (own (fx+ (ffigpuctx-hbuf ctx) (fx* 16 (hbuf-slots))))
+                             (t (c-malloc (fx* 8 ocap)))))
+                (res (if (or (fx= cell 0) (fx= out-p 0) (and (fx> ntab 0) (fx= in-p 0)))
+                       (cons 'err "ffi-gpu-plan-run-repeat!: buffer allocation failed")
+                       (let* ((_wi (if (fx> ntab 0) (write-u64-arr in-p ins-table 0) 0))
+                              (_wo (if (not (null reuse-outs)) (write-u64-arr out-p reuse-outs 0) 0))
+                              (_zo (zero-u64-arr out-p nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-plan-run-repeat (ffigpuctx-st ctx) plan-id n-steps in-p n-in
+                                                     (if per-step 1 0) out-p ocap cell flags)))
+                         (if (fx= rc 0)
+                           (let ((nout (fxand (ffi-read-i64 cell 0) 4294967295)))
+                             (cons 'ok (read-u64-arr out-p (fx- nout 1) nil)))
+                           (ffi-err "ffi-gpu-plan-run-repeat!" rc))))))
+           (if (and big-in (not (fx= in-p 0))) (c-free in-p) nil)
+           (if (and (not own) (not (fx= out-p 0))) (c-free out-p) nil)
+           (close-cell ctx oc)
+           res)))))
+
+  ;; Allocates page-locked host memory via alien_ml_ffi_pinned_alloc, returning (ok . ptr-i64).
+  (def ffi-gpu-pinned-alloc ((ctx FfiGpuCtx) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-pinned-alloc"))
+      ((fx<= nbytes 0) (cons 'err "ffi-gpu-pinned-alloc: nbytes must be positive"))
+      (t
+       (let* ((oc (open-cell ctx))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "ffi-gpu-pinned-alloc: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-pinned-alloc (ffigpuctx-st ctx) nbytes cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "ffi-gpu-pinned-alloc" rc))))))
+         (close-cell ctx oc)
+         res))))
+
+  ;; Frees a page-locked host buffer returned by ffi-gpu-pinned-alloc.
+  (def ffi-gpu-pinned-free ((ctx FfiGpuCtx) (ptr i64)) -> (pair sym any) !ffi
+    (if (dead-p ctx)
+      (dead-err "ffi-gpu-pinned-free")
+      (let ((rc (c-pinned-free (ffigpuctx-st ctx) ptr)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-pinned-free" rc)))))
+
+  ;; Single-call pinned async H2D -> plan launch -> pinned async D2H -> single sync via alien_ml_ffi_plan_sync_io.
+  (def ffi-gpu-plan-sync-io! ((ctx FfiGpuCtx) (plan-id i64) (in-hs (list i64)) (in-ptrs (list i64))
+                              (in-nbs (list i64)) (out-hs (list i64)) (out-ptrs (list i64)) (out-caps (list i64))
+                              (max-outs i64) (flags i64)) -> (pair sym any) !ffi
+    (let* ((ni (length in-hs))
+           (nr (length out-hs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (no
+             (cond
+               ((fx> nr max-outs) nr)
+               ((fx< max-outs 1) 1)
+               (t max-outs))))
+      (cond
+        ((dead-p ctx) (dead-err "ffi-gpu-plan-sync-io!"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-sync-io!: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-sync-io!: invalid flags"))
+        ((or (fx> ni (hbuf-slots)) (fx> no (hbuf-slots)))
+         (hbuf-limit-error "ffi-gpu-plan-sync-io!"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "ffi-gpu-plan-sync-io!: REUSE_OUTS requires at least max-outs reuse handles"))
+        ((or (and (not (null in-ptrs)) (not (fx= (length in-ptrs) ni)))
+             (and (not (null in-nbs)) (not (fx= (length in-nbs) ni)))
+             (and (not (null out-ptrs)) (not (fx= (length out-ptrs) no)))
+             (and (not (null out-caps)) (not (fx= (length out-caps) no))))
+         (cons 'err "ffi-gpu-plan-sync-io!: parallel array length mismatch"))
+        (t
+         (let* ((oc (open-cell ctx))
+                (cell (cdr oc))
+                (meta-words (fx+ (fx+ (fx* 3 ni) (fx* 4 no)) 1))
+                (meta (c-malloc (fx* 8 meta-words)))
+                (res (if (or (fx= cell 0) (fx= meta 0))
+                       (cons 'err "ffi-gpu-plan-sync-io!: buffer allocation failed")
+                       (plan-sync-io-call ctx plan-id in-hs in-ptrs in-nbs ni out-hs out-ptrs out-caps no
+                                          flags meta meta-words cell))))
+           (if (not (fx= meta 0)) (c-free meta) nil)
+           (close-cell ctx oc)
+           res)))))
+
+  ;; Packs arrays into zero-initialized meta and invokes alien_ml_ffi_plan_sync_io, returning (ok . (out-handles . out-nbytes)).
+  (def- plan-sync-io-call ((ctx FfiGpuCtx) (plan-id i64) (in-hs (list i64)) (in-ptrs (list i64))
+                           (in-nbs (list i64)) (ni i64) (out-hs (list i64)) (out-ptrs (list i64))
+                           (out-caps (list i64)) (no i64) (flags i64) (meta i64) (meta-words i64) (cell i64))
+    -> (pair sym any) !ffi
+    (let* ((_zm (zero-u64-arr meta 0 meta-words))
+           (ih-p meta)
+           (ip-p (fx+ ih-p (fx* 8 ni)))
+           (inb-p (fx+ ip-p (fx* 8 ni)))
+           (oh-p (fx+ inb-p (fx* 8 ni)))
+           (op-p (fx+ oh-p (fx* 8 no)))
+           (oc-p (fx+ op-p (fx* 8 no)))
+           (onb-p (fx+ oc-p (fx* 8 no)))
+           (_a (if (fx> ni 0) (write-u64-arr ih-p in-hs 0) 0))
+           (_b (if (not (null in-ptrs)) (write-u64-arr ip-p in-ptrs 0) 0))
+           (_c (if (not (null in-nbs)) (write-u64-arr inb-p in-nbs 0) 0))
+           (_d (if (not (null out-hs)) (write-u64-arr oh-p out-hs 0) 0))
+           (_e (if (not (null out-ptrs)) (write-u64-arr op-p out-ptrs 0) 0))
+           (_f (if (not (null out-caps)) (write-u64-arr oc-p out-caps 0) 0))
+           (_z (ffi-write-i64 cell 0 0))
+           (rc (c-plan-sync-io (ffigpuctx-st ctx) plan-id (if (fx> ni 0) ih-p 0)
+                               (if (null in-ptrs) 0 ip-p) (if (null in-nbs) 0 inb-p) ni
+                               oh-p (if (null out-ptrs) 0 op-p) (if (null out-caps) 0 oc-p) onb-p
+                               no cell flags)))
+      (if (fx= rc 0)
+        (let ((nout (fxand (ffi-read-i64 cell 0) 4294967295)))
+          (cons 'ok (cons (read-u64-arr oh-p (fx- nout 1) nil) (read-u64-arr onb-p (fx- nout 1) nil))))
+        (ffi-err "ffi-gpu-plan-sync-io!" rc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unified Dual-Transport Facade ('ffi in-process vs 'daemon POSIX SHM SPSC)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when tr uses the in-process zero-IPC FFI transport.
+  (def gpu-transport-is-ffi ((tr GpuTransport)) -> bool
+    (eq (gputransport-mode tr) 'ffi))
+
+  ;; Opens a GpuTransport backed by in-process zero-IPC libalien_ml_rt.so.
+  (def gpu-transport-open-ffi ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
+    (let ((r (ffi-gpu-open backend device-id threads)))
+      (if (eq (car r) 'err) r (cons 'ok (make-gputransport 'ffi (cdr r) nil)))))
+
+  ;; Wraps an already-started ml.runtime RtSession as a daemon-mode GpuTransport.
+  (def gpu-transport-wrap-daemon ((sess rt/RtSession)) -> GpuTransport
+    (make-gputransport 'daemon nil sess))
+
+  ;; Dispatches a V1 command over whichever transport tr wraps.
+  (def gpu-transport-cmd! ((tr GpuTransport) (cmd str)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cmd (gputransport-ffi-ctx tr) cmd)
+      (rt/rt-rpc (gputransport-daemon-sess tr) cmd)))
+
+  ;; Synchronizes device streams over tr.
+  (def gpu-transport-sync! ((tr GpuTransport)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-sync! (gputransport-ffi-ctx tr))
+      (rt/rt-sync (gputransport-daemon-sess tr))))
+
+  ;; Begins CUDA Graph capture over tr.
+  (def gpu-transport-cgraph-begin! ((tr GpuTransport)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cgraph-begin! (gputransport-ffi-ctx tr))
+      (cg/cg-begin! (gputransport-daemon-sess tr))))
+
+  ;; Ends CUDA Graph capture over tr and returns (ok . graph-id).
+  (def gpu-transport-cgraph-end! ((tr GpuTransport)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cgraph-end! (gputransport-ffi-ctx tr))
+      (cg/cg-end! (gputransport-daemon-sess tr))))
+
+  ;; Launches captured CUDA Graph gid asynchronously (1 replay, no sync) over tr.
+  (def gpu-transport-cgraph-launch! ((tr GpuTransport) (gid i64)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cgraph-launch! (gputransport-ffi-ctx tr) gid)
+      (cg/cg-run! (gputransport-daemon-sess tr) gid nil 1)))
+
+  ;; Launches captured CUDA Graph gid repeat times with optional sync over tr.
+  (def gpu-transport-cgraph-launch-ex! ((tr GpuTransport) (gid i64) (do-sync bool) (repeat i64))
+    -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cgraph-launch-ex! (gputransport-ffi-ctx tr) gid do-sync repeat)
+      (cg/cg-run! (gputransport-daemon-sess tr) gid do-sync repeat)))
+
+  ;; Frees captured CUDA Graph gid over tr.
+  (def gpu-transport-cgraph-free! ((tr GpuTransport) (gid i64)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-cgraph-free! (gputransport-ffi-ctx tr) gid)
+      (cg/cg-free! (gputransport-daemon-sess tr) gid)))
+
+  ;; Uploads a new tensor of (dtype, numel) from raw bytes over tr.
+  (def gpu-transport-upload-new! ((tr GpuTransport) (dtype str) (numel i64) (raw str))
+    -> (pair sym any) (!io !fs !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-upload-new! (gputransport-ffi-ctx tr) dtype numel raw)
+      (rt/rt-upload-bytes (gputransport-daemon-sess tr) dtype numel raw)))
+
+  ;; Overwrites existing tensor h in place over tr (direct FFI write or daemon upload + COPY_INTO).
+  (def gpu-transport-upload-raw! ((tr GpuTransport) (h i64) (dtype str) (numel i64) (raw str))
+    -> (pair sym any) (!io !fs !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-upload-raw! (gputransport-ffi-ctx tr) h raw)
+      (let ((sess (gputransport-daemon-sess tr))
+            (ru (rt/rt-upload-bytes (gputransport-daemon-sess tr) dtype numel raw)))
+        (if (eq (car ru) 'err)
+          ru
+          (let* ((tmp (cdr ru))
+                 (rc (cg/cg-copy-into! sess tmp h)))
+            (rt/rt-free sess tmp)
+            rc)))))
+
+  ;; Downloads tensor h raw bytes over tr.
+  (def gpu-transport-download-raw! ((tr GpuTransport) (h i64)) -> (pair sym any) (!io !fs !fs-ro !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-download-raw! (gputransport-ffi-ctx tr) h)
+      (rt/rt-download-bytes (gputransport-daemon-sess tr) h)))
+
+  ;; Frees tensor handle h over tr.
+  (def gpu-transport-free! ((tr GpuTransport) (h i64)) -> (pair sym any) (!io !fs !fs-ro !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-free! (gputransport-ffi-ctx tr) h)
+      (rt/rt-free (gputransport-daemon-sess tr) h)))
+
+  ;; Runs ';'-separated extension verbs over tr, returning (ok . count).
+  (def gpu-transport-ext-multi! ((tr GpuTransport) (cmds str)) -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-ext-multi! (gputransport-ffi-ctx tr) cmds)
+      (let ((r (rt/rt-rpc (gputransport-daemon-sess tr) (cat "EXT_MULTI " cmds))))
+        (if (eq (car r) 'err)
+          r
+          (let ((v (s/parse-int-strict (s/trim (cdr r)))))
+            (if (null v) (cons 'err (cat "EXT_MULTI: bad count " (cdr r))) (cons 'ok v)))))))
+
+  ;; Runs compiled plan plan-id over tr, returning (ok . (list out-handles)).
+  (def gpu-transport-plan-run! ((tr GpuTransport) (plan-id i64) (ins (list i64)) (don (list i64)) (max-outs i64))
+    -> (pair sym any) (!io !net !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-plan-run! (gputransport-ffi-ctx tr) plan-id ins don max-outs)
+      (let ((r (rt/rt-rpc (gputransport-daemon-sess tr)
+                          (cat "PLAN_RUN " (str plan-id) " " (fmt-handle-list ins) " " (fmt-handle-list don)))))
+        (if (eq (car r) 'err) r (parse-i64-tokens (s/split-ws (cdr r)) "PLAN_RUN" nil)))))
+
+  ;; Closes tr, tearing down the in-process FFI context or stopping the daemon.
+  (def gpu-transport-close! ((tr GpuTransport)) -> (pair sym any) (!io !fs !fs-ro !net !exec !try !ffi)
+    (if (gpu-transport-is-ffi tr)
+      (ffi-gpu-close (gputransport-ffi-ctx tr))
+      (rt/rt-stop (gputransport-daemon-sess tr)))))

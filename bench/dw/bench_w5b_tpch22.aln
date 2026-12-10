@@ -1,0 +1,1001 @@
+;;; bench/dw/bench_w5b_tpch22.aln -- Wave 5B Benchmark Suite (T=8, pinned cores 0-7):
+;;;   1. Vectorized Partitioned Window Functions (2M rows, 100K partitions)
+;;;   2. Parallel HyperLogLog Sketch (6M rows via sketch)
+;;;   3. Full 22-Query TPC-H SF1 (6M lineitem + 7 tables, bit-exact parity vs DuckDB/DataFusion)
+;;;   4. TPC-H SF10 (60M lineitem) Q6 & Q1
+
+(import result)
+(import sketch :as sk)
+(import dw.schema :as s)
+(import dw.exec_window :as ew)
+
+;; ---------------------------------------------------------------------------
+;; Timing, Sorting & Parallel Fan-out Helpers
+;; ---------------------------------------------------------------------------
+
+;; Left fold over list.
+(def- (fold a b) ((fn (fn (a b) a)) (acc a) (xs (list b))) -> a
+  (if (null xs) acc (fold fn (fn acc (car xs)) (cdr xs))))
+
+;; Insert f64 into sorted ascending list.
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+;; Compute median of 3-element f64 timing list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let ((s (fold (lambda ((a (list f64)) (v f64)) (ins-f64 v a)) nil xs)))
+    (nth (fx/ (length s) 2) s)))
+
+;; Print standardized benchmark line.
+(def- report-bench ((tag str) (name str) (p50 f64) (chk str)) -> i64 !io
+  (progn (print tag "|" name "|p50_ms=" p50 "|chk=" chk) 0))
+
+;; Take first k elements of a list.
+(def- take-k ((xs (list (tuple i64 f64 i64))) (k i64) (acc (list (tuple i64 f64 i64))))
+             -> (list (tuple i64 f64 i64))
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Insert (key, score, extra) descending by score (tie-break: extra ASC, key ASC).
+(def- topk-go ((k i64) (sc f64) (ex i64) (ys (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (null ys)
+    (list (vec k sc ex))
+    (let* ((h (car ys)) (hs (vec-ref h 1)) (he (vec-ref h 2)) (hk (vec-ref h 0))
+           (better (or (f64> sc hs) (and (f64= sc hs) (or (fx< ex he) (and (fx= ex he) (fx< k hk)))))))
+      (if better (cons (vec k sc ex) ys) (cons h (topk-go k sc ex (cdr ys)))))))
+
+;; Bounded Top-K insert.
+(def- topk-ins ((k i64) (sc f64) (ex i64) (lim i64) (xs (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (let ((ins (topk-go k sc ex xs)))
+    (if (fx> (length ins) lim) (take-k ins lim nil) ins)))
+
+;; Merge list of partial Top-K lists into global Top-K.
+(def- merge-topk ((lim i64) (lists (list (list (tuple i64 f64 i64))))) -> (list (tuple i64 f64 i64))
+  (fold (lambda ((a (list (tuple i64 f64 i64))) (xs (list (tuple i64 f64 i64))))
+          (fold (lambda ((a2 (list (tuple i64 f64 i64))) (t0 (tuple i64 f64 i64)))
+                  (topk-ins (vec-ref t0 0) (vec-ref t0 1) (vec-ref t0 2) lim a2))
+                a xs))
+        nil lists))
+
+;; Build 8 contiguous range pairs [(lo_0 . hi_0) ... (lo_7 . hi_7)] over [0..n).
+(def- make-ranges8 ((w i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= w 8)
+    (reverse acc)
+    (make-ranges8 (fx+ w 1) n (cons (cons (fx/ (fx* w n) 8) (fx/ (fx* (fx+ w 1) n) 8)) acc))))
+
+;; Zero-copy shared-memory 8-thread parallel map over contiguous range splits of [0..n)!
+(def- (par8-map a) ((n i64) (fn (fn (i64 i64) a))) -> (list a) !actors
+  (pmap (lambda ((r (pair i64 i64))) (fn (car r) (cdr r))) (make-ranges8 0 n nil)))
+
+;; Macro: time an arbitrary expression (1 warmup + 3 timed runs -> median p50 ms) with zero escaping closure!
+(defmacro bench-q (tag name expr)
+  `(let* ((_w ,expr)
+          (t0 (sys-time-ns)) (c1 ,expr) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+          (t1 (sys-time-ns)) (c2 ,expr) (d2 (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+          (t2 (sys-time-ns)) (c3 ,expr) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0)))
+     (report-bench ,tag ,name (median-f64 (list d1 d2 d3)) c3)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Parallel 8-Thread Partitioned Window Benchmarks (2M rows, 100K partitions)
+;; ---------------------------------------------------------------------------
+
+(def- fill-win-loop ((i i64) (n i64) (pk !i64-vec) (ord !i64-vec) (val !f64-vec)) -> (tuple i64-vec i64-vec f64-vec)
+  (if (fx>= i n)
+    (vec pk ord val)
+    (fill-win-loop (fx+ i 1) n
+                   (i64-vec-set pk i (fxmod i 100000))
+                   (i64-vec-set ord i (fxmod (fx+ (fx* i 17) 13) 1000000))
+                   (f64-vec-set val i (f64* (f64 (fx+ (fxmod i 1000) 1)) 0.5)))))
+
+(def- count-part-range ((pk i64-vec) (i i64) (n i64) (plo i64) (phi i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((p (i64-vec-ref pk i)))
+      (count-part-range pk (fx+ i 1) n plo phi (if (and (fx>= p plo) (fx< p phi)) (fx+ acc 1) acc)))))
+
+(def- extract-part-slice ((pk i64-vec) (ord i64-vec) (val f64-vec) (i i64) (n i64) (plo i64) (phi i64)
+                          (k i64) (opk !i64-vec) (oord !i64-vec) (oval !f64-vec)) -> (tuple i64-vec i64-vec f64-vec)
+  (if (fx>= i n) (vec opk oord oval)
+    (let ((p (i64-vec-ref pk i)))
+      (if (and (fx>= p plo) (fx< p phi))
+        (extract-part-slice pk ord val (fx+ i 1) n plo phi (fx+ k 1)
+                            (i64-vec-set opk k p) (i64-vec-set oord k (i64-vec-ref ord i))
+                            (f64-vec-set oval k (f64-vec-ref val i)))
+        (extract-part-slice pk ord val (fx+ i 1) n plo phi k opk oord oval)))))
+
+(def- sum-i64-v ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i64-v v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))
+
+(def- sum-f64-v ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f64-v v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Parallel 8-worker ROW_NUMBER + running SUM over 2M rows (100K partitions).
+(def- run-win-rn-sum-t8 ((pk i64-vec) (ord i64-vec) (val f64-vec)) -> (pair i64 f64) !actors
+  (let* ((n (i64-vec-len pk))
+         (ps (par8-map 100000
+               (lambda ((plo i64) (phi i64))
+                 (let* ((cnt (count-part-range pk 0 n plo phi 0))
+                        (sl (extract-part-slice pk ord val 0 n plo phi 0
+                              (i64-vec-make cnt 0) (i64-vec-make cnt 0) (s/dw-make-f64-vec-mut cnt 0.0)))
+                        (lay (match (ew/dw-win-partition-order (vec-ref sl 0) (vec-ref sl 1) nil)
+                               ((result/Ok l) l)
+                               ((result/Err e) (error (s/dw-err-msg e)))))
+                        (rn (ew/dw-win-row-number lay))
+                        (rs (match (ew/dw-win-running-sum-f64 lay (vec-ref sl 2))
+                              ((result/Ok v) v) ((result/Err _) (s/dw-make-f64-vec-mut 0 0.0)))))
+                   (cons (sum-i64-v rn 0 cnt 0) (sum-f64-v rs 0 cnt 0.0)))))))
+    (fold (lambda ((a (pair i64 f64)) (p (pair i64 f64))) (cons (fx+ (car a) (car p)) (f64+ (cdr a) (cdr p))))
+          (cons 0 0.0) ps)))
+
+;; Parallel 8-worker 8-row moving AVG over 2M rows (100K partitions).
+(def- run-win-mavg-t8 ((pk i64-vec) (ord i64-vec) (val f64-vec)) -> f64 !actors
+  (let* ((n (i64-vec-len pk))
+         (ps (par8-map 100000
+               (lambda ((plo i64) (phi i64))
+                 (let* ((cnt (count-part-range pk 0 n plo phi 0))
+                        (sl (extract-part-slice pk ord val 0 n plo phi 0
+                              (i64-vec-make cnt 0) (i64-vec-make cnt 0) (s/dw-make-f64-vec-mut cnt 0.0)))
+                        (lay (match (ew/dw-win-partition-order (vec-ref sl 0) (vec-ref sl 1) nil)
+                               ((result/Ok l) l)
+                               ((result/Err e) (error (s/dw-err-msg e)))))
+                        (ma (match (ew/dw-win-moving-avg-f64 lay (vec-ref sl 2) 7)
+                              ((result/Ok v) v) ((result/Err _) (s/dw-make-f64-vec-mut 0 0.0)))))
+                   (sum-f64-v ma 0 cnt 0.0))))))
+    (fold (lambda ((a f64) (v f64)) (f64+ a v)) 0.0 ps)))
+
+;; ---------------------------------------------------------------------------
+;; 2. TPC-H SF1 Tables (Bit-Identical Formulas to bench_w5b_rivals.py)
+;; ---------------------------------------------------------------------------
+
+(struct TpchSf1
+  (s-nk i32-vec) (s-bal f64-vec) (s-cmp i32-vec)
+  (c-nk i32-vec) (c-seg i32-vec) (c-bal f64-vec) (c-cc i32-vec)
+  (p-sz i32-vec) (p-ty i32-vec) (p-br i32-vec) (p-cn i32-vec) (p-grn i32-vec) (p-for i32-vec)
+  (ps-pk i64-vec) (ps-sk i64-vec) (ps-qty i32-vec) (ps-cost f64-vec)
+  (o-ck i64-vec) (o-st i32-vec) (o-dt i32-vec) (o-pr i32-vec) (o-tp f64-vec) (o-sp i32-vec)
+  (l-ok i64-vec) (l-pk i64-vec) (l-sk i64-vec) (l-qty i32-vec)
+  (l-ep f64-vec) (l-disc f64-vec) (l-rf i32-vec) (l-ls i32-vec)
+  (l-sd i32-vec) (l-cd i32-vec) (l-rd i32-vec) (l-ins i32-vec) (l-md i32-vec))
+
+(def- fill-sup ((i i64) (nk !i32-vec) (bal !f64-vec) (cmp !i32-vec)) -> (tuple i32-vec f64-vec i32-vec)
+  (if (fx>= i 10000) (vec nk bal cmp)
+    (fill-sup (fx+ i 1)
+              (i32-vec-set nk i (fxmod (fx+ (fx+ (fx* i 7) (fx* (fx/ i 25) 3)) 3) 25))
+              (f64-vec-set bal i (f64 (fx- (fxmod (fx* i 37) 10000) 1000)))
+              (i32-vec-set cmp i (if (fx= (fxmod i 97) 17) 1 0)))))
+
+(def- fill-cust ((i i64) (nk !i32-vec) (seg !i32-vec) (bal !f64-vec) (cc !i32-vec)) -> (tuple i32-vec i32-vec f64-vec i32-vec)
+  (if (fx>= i 150000) (vec nk seg bal cc)
+    (fill-cust (fx+ i 1)
+               (i32-vec-set nk i (fxmod (fx+ (fx+ (fx* i 13) (fx* (fx/ i 25) 7)) 5) 25))
+               (i32-vec-set seg i (fxmod (fx+ (fx* i 3) (fx/ i 5)) 5))
+               (f64-vec-set bal i (f64 (fx- (fxmod (fx* i 53) 11000) 1000)))
+               (i32-vec-set cc i (fx+ 10 (fxmod (fx+ (fx* i 11) (fx/ i 25)) 25))))))
+
+(def- fill-part ((i i64) (sz !i32-vec) (ty !i32-vec) (br !i32-vec) (cn !i32-vec) (gr !i32-vec) (fo !i32-vec))
+                -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+  (if (fx>= i 200000) (vec sz ty br cn gr fo)
+    (fill-part (fx+ i 1)
+               (i32-vec-set sz i (fx+ 1 (fxmod (fx/ i 40) 50)))
+               (i32-vec-set ty i (fxmod (fx+ (fx* i 17) (fx/ i 50)) 150))
+               (i32-vec-set br i (fxmod (fx+ (fx* (fx/ i 40) 11) (fx/ i 2000)) 25))
+               (i32-vec-set cn i (fxmod i 40))
+               (i32-vec-set gr i (if (fx= (fxmod i 19) 7) 1 0))
+               (i32-vec-set fo i (if (fx= (fxmod i 23) 3) 1 0)))))
+
+(def- fill-ps ((i i64) (pk !i64-vec) (sk !i64-vec) (qty !i32-vec) (cost !f64-vec)) -> (tuple i64-vec i64-vec i32-vec f64-vec)
+  (if (fx>= i 800000) (vec pk sk qty cost)
+    (let ((p (fx/ i 4)))
+      (fill-ps (fx+ i 1)
+               (i64-vec-set pk i p)
+               (i64-vec-set sk i (fxmod (fx+ (fx* p 3) (fx* (fxmod i 4) 2503)) 10000))
+               (i32-vec-set qty i (fx+ 1 (fxmod (fx* i 19) 9999)))
+               (f64-vec-set cost i (f64+ 1.0 (f64* (f64 (fxmod (fx* i 29) 100000)) 0.01)))))))
+
+(def- fill-ord ((i i64) (ck !i64-vec) (st !i32-vec) (dt !i32-vec) (pr !i32-vec) (tp !f64-vec) (sp !i32-vec))
+               -> (tuple i64-vec i32-vec i32-vec i32-vec f64-vec i32-vec)
+  (if (fx>= i 1500000) (vec ck st dt pr tp sp)
+    (fill-ord (fx+ i 1)
+              (i64-vec-set ck i (fxmod (fx+ (fx* i 17) 13) 100000))
+              (i32-vec-set st i (fxmod i 3))
+              (i32-vec-set dt i (fxmod (fx* i 37) 2500))
+              (i32-vec-set pr i (fxmod i 5))
+              (f64-vec-set tp i (f64+ 1000.0 (f64* (f64 (fxmod (fx* i 41) 300000)) 0.5)))
+              (i32-vec-set sp i (if (fx= (fxmod i 11) 4) 1 0)))))
+
+(def- fill-li-a ((i i64) (ok !i64-vec) (pk !i64-vec) (sk !i64-vec) (qt !i32-vec) (ep !f64-vec) (dc !f64-vec))
+                -> (tuple i64-vec i64-vec i64-vec i32-vec f64-vec f64-vec)
+  (if (fx>= i 6000000) (vec ok pk sk qt ep dc)
+    (let* ((o (fx/ i 4))
+           (m4 (fxmod i 4))
+           (p (fxmod (fx+ (fx+ (fx* i 31) (fx* o 7)) 7) 200000))
+           (s (fxmod (fx+ (fx* p 3) (fx* m4 2503)) 10000))
+           (q (fx+ 1 (fxmod (fx+ (fx* o 7) (fx* m4 3)) 50))))
+      (fill-li-a (fx+ i 1)
+                 (i64-vec-set ok i o) (i64-vec-set pk i p) (i64-vec-set sk i s)
+                 (i32-vec-set qt i q)
+                 (f64-vec-set ep i (f64* (f64 q) (f64+ 100.0 (f64* (f64 (fxmod p 1000)) 0.5))))
+                 (f64-vec-set dc i (f64* (f64 (fxmod (fx* i 3) 11)) 0.01))))))
+
+(def- fill-li-b ((i i64) (rf !i32-vec) (ls !i32-vec) (sd !i32-vec) (cd !i32-vec) (rd !i32-vec) (ins !i32-vec) (md !i32-vec))
+                -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+  (if (fx>= i 6000000) (vec rf ls sd cd rd ins md)
+    (let* ((o (fx/ i 4))
+           (od (fxmod (fx* o 37) 2500))
+           (s (fx+ (fx+ od 1) (fxmod (fx* i 13) 120))))
+      (fill-li-b (fx+ i 1)
+                 (i32-vec-set rf i (fxmod i 3))
+                 (i32-vec-set ls i (fxmod i 2))
+                 (i32-vec-set sd i s)
+                 (i32-vec-set cd i (fx+ (fx+ od 30) (fxmod (fx* i 17) 60)))
+                 (i32-vec-set rd i (fx+ (fx+ s 1) (fxmod (fx* i 5) 30)))
+                 (i32-vec-set ins i (fxmod (fx+ o i) 4))
+                 (i32-vec-set md i (fxmod (fx+ (fx* o 3) i) 7))))))
+
+(def- build-tpch-sf1 () -> TpchSf1
+  (let* ((sv (fill-sup 0 (i32-vec-make 10000 0) (s/dw-make-f64-vec-mut 10000 0.0) (i32-vec-make 10000 0)))
+         (cv (fill-cust 0 (i32-vec-make 150000 0) (i32-vec-make 150000 0) (s/dw-make-f64-vec-mut 150000 0.0) (i32-vec-make 150000 0)))
+         (pv (fill-part 0 (i32-vec-make 200000 0) (i32-vec-make 200000 0) (i32-vec-make 200000 0) (i32-vec-make 200000 0) (i32-vec-make 200000 0) (i32-vec-make 200000 0)))
+         (psv (fill-ps 0 (i64-vec-make 800000 0) (i64-vec-make 800000 0) (i32-vec-make 800000 0) (s/dw-make-f64-vec-mut 800000 0.0)))
+         (ov (fill-ord 0 (i64-vec-make 1500000 0) (i32-vec-make 1500000 0) (i32-vec-make 1500000 0) (i32-vec-make 1500000 0) (s/dw-make-f64-vec-mut 1500000 0.0) (i32-vec-make 1500000 0)))
+         (la (fill-li-a 0 (i64-vec-make 6000000 0) (i64-vec-make 6000000 0) (i64-vec-make 6000000 0) (i32-vec-make 6000000 0) (s/dw-make-f64-vec-mut 6000000 0.0) (s/dw-make-f64-vec-mut 6000000 0.0)))
+         (lb (fill-li-b 0 (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0))))
+    (make-tpchsf1 (vec-ref sv 0) (vec-ref sv 1) (vec-ref sv 2)
+                  (vec-ref cv 0) (vec-ref cv 1) (vec-ref cv 2) (vec-ref cv 3)
+                  (vec-ref pv 0) (vec-ref pv 1) (vec-ref pv 2) (vec-ref pv 3) (vec-ref pv 4) (vec-ref pv 5)
+                  (vec-ref psv 0) (vec-ref psv 1) (vec-ref psv 2) (vec-ref psv 3)
+                  (vec-ref ov 0) (vec-ref ov 1) (vec-ref ov 2) (vec-ref ov 3) (vec-ref ov 4) (vec-ref ov 5)
+                  (vec-ref la 0) (vec-ref la 1) (vec-ref la 2) (vec-ref la 3) (vec-ref la 4) (vec-ref la 5)
+                  (vec-ref lb 0) (vec-ref lb 1) (vec-ref lb 2) (vec-ref lb 3) (vec-ref lb 4) (vec-ref lb 5) (vec-ref lb 6))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Parallel 8-Worker L1-Hot HLL Sketch (6M rows, zero-copy range scan!)
+;; ---------------------------------------------------------------------------
+
+(def- hll-range-worker ((lpk i64-vec) (lo i64) (hi i64)) -> u8-vec
+  (match (ew/dw-hll-fast-build-range lpk lo hi 12 42)
+    ((result/Ok h) h)
+    ((result/Err _) (u8-vec-make 4096 0))))
+
+(def- merge-hll-u8-list ((xs (list u8-vec)) (acc u8-vec)) -> u8-vec
+  (if (null xs) acc
+    (match (ew/dw-hll-fast-merge acc (car xs))
+      ((result/Ok m) (merge-hll-u8-list (cdr xs) m))
+      ((result/Err _) (merge-hll-u8-list (cdr xs) acc)))))
+
+(def- run-hll-6m-t8 ((lpk i64-vec)) -> f64 !actors
+  (let* ((ps (par8-map (i64-vec-len lpk) (lambda ((lo i64) (hi i64)) (hll-range-worker lpk lo hi))))
+         (m (merge-hll-u8-list (cdr ps) (car ps))))
+    (match (ew/dw-hll-fast-count m) ((result/Ok v) v) ((result/Err _) 0.0))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Full 22-Query TPC-H SF1 Kernels (Q1..Q22, T=8)
+;; ---------------------------------------------------------------------------
+
+;; Q1 worker loop
+(def- q1-lp ((sd i32-vec) (rf i32-vec) (ls i32-vec) (ep f64-vec) (dc f64-vec) (qt i32-vec)
+             (i i64) (hi i64) (cnt !i64-vec) (rev !f64-vec) (sq !i64-vec)) -> (tuple i64-vec f64-vec i64-vec)
+  (cond
+    ((fx>= i hi) (vec cnt rev sq))
+    ((fx<= (i32-vec-ref sd i) 2400)
+     (let* ((b (fx+ (fx* (i32-vec-ref rf i) 2) (i32-vec-ref ls i)))
+            (rv (f64* (f64-vec-ref ep i) (f64- 1.0 (f64-vec-ref dc i)))))
+       (q1-lp sd rf ls ep dc qt (fx+ i 1) hi
+              (i64-vec-set cnt b (fx+ (i64-vec-ref cnt b) 1))
+              (f64-vec-set rev b (f64+ (f64-vec-ref rev b) rv))
+              (i64-vec-set sq b (fx+ (i64-vec-ref sq b) (i32-vec-ref qt i))))))
+    (t (q1-lp sd rf ls ep dc qt (fx+ i 1) hi cnt rev sq))))
+
+(def- tpch-q1 ((db TpchSf1)) -> str !actors
+  (let* ((sd (tpchsf1-l-sd db)) (rf (tpchsf1-l-rf db)) (ls (tpchsf1-l-ls db))
+         (ep (tpchsf1-l-ep db)) (dc (tpchsf1-l-disc db)) (qt (tpchsf1-l-qty db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64))
+                                 (q1-lp sd rf ls ep dc qt lo hi (i64-vec-make 6 0) (s/dw-make-f64-vec-mut 6 0.0) (i64-vec-make 6 0)))))
+         (c0 (fold (lambda ((a i64) (p (tuple i64-vec f64-vec i64-vec))) (fx+ a (i64-vec-ref (vec-ref p 0) 0))) 0 ps))
+         (r0 (fold (lambda ((a f64) (p (tuple i64-vec f64-vec i64-vec))) (f64+ a (f64-vec-ref (vec-ref p 1) 0))) 0.0 ps))
+         (q0 (fold (lambda ((a i64) (p (tuple i64-vec f64-vec i64-vec))) (fx+ a (i64-vec-ref (vec-ref p 2) 0))) 0 ps)))
+    (cat "n=6," (str c0) "," (str r0) "," (str q0))))
+
+;; Q2 helpers
+(def- q2-s-mask ((snk i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 10000) v (q2-s-mask snk (fx+ i 1) (if (fx= (fxmod (i32-vec-ref snk i) 5) 3) (u8-vec-set v i 1) v))))
+
+(def- q2-p-mask ((psz i32-vec) (pty i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 200000) v
+    (let ((ty (i32-vec-ref pty i)))
+      (q2-p-mask psz pty (fx+ i 1) (if (and (fx= (i32-vec-ref psz i) 15) (fx>= ty 30) (fx< ty 60)) (u8-vec-set v i 1) v)))))
+
+(def- q2-min4 ((s-ok u8-vec) (pssk i64-vec) (pscost f64-vec) (b i64) (j i64) (best f64)) -> f64
+  (if (fx>= j 4) best
+    (let ((sk (i64-vec-ref pssk (fx+ b j))))
+      (if (not (fx= (u8-vec-ref s-ok sk) 0))
+        (let ((c (f64-vec-ref pscost (fx+ b j)))) (q2-min4 s-ok pssk pscost b (fx+ j 1) (if (f64< c best) c best)))
+        (q2-min4 s-ok pssk pscost b (fx+ j 1) best)))))
+
+(def- q2-emit4 ((s-ok u8-vec) (sbal f64-vec) (pssk i64-vec) (pscost f64-vec) (pk i64) (b i64) (j i64) (mn f64)
+                (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= j 4) acc
+    (let ((sk (i64-vec-ref pssk (fx+ b j))))
+      (if (and (not (fx= (u8-vec-ref s-ok sk) 0)) (f64= (f64-vec-ref pscost (fx+ b j)) mn))
+        (q2-emit4 s-ok sbal pssk pscost pk b (fx+ j 1) mn (topk-ins pk (f64-vec-ref sbal sk) sk 100 acc))
+        (q2-emit4 s-ok sbal pssk pscost pk b (fx+ j 1) mn acc)))))
+
+(def- q2-lp ((s-ok u8-vec) (p-ok u8-vec) (sbal f64-vec) (pssk i64-vec) (pscost f64-vec)
+             (pk i64) (hi i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (cond
+    ((fx>= pk hi) acc)
+    ((fx= (u8-vec-ref p-ok pk) 0)
+     (q2-lp s-ok p-ok sbal pssk pscost (fx+ pk 1) hi acc))
+    (t
+     (let* ((b (fx* pk 4))
+            (mn (q2-min4 s-ok pssk pscost b 0 1e308)))
+       (if (f64> mn 1e300)
+         (q2-lp s-ok p-ok sbal pssk pscost (fx+ pk 1) hi acc)
+         (q2-lp s-ok p-ok sbal pssk pscost (fx+ pk 1) hi (q2-emit4 s-ok sbal pssk pscost pk b 0 mn acc)))))))
+
+(def- tpch-q2 ((db TpchSf1)) -> str !actors
+  (let* ((s-ok (q2-s-mask (tpchsf1-s-nk db) 0 (u8-vec-make 10000 0)))
+         (p-ok (q2-p-mask (tpchsf1-p-sz db) (tpchsf1-p-ty db) 0 (u8-vec-make 200000 0)))
+         (sbal (tpchsf1-s-bal db)) (pssk (tpchsf1-ps-sk db)) (pscost (tpchsf1-ps-cost db))
+         (merged (merge-topk 100 (par8-map 200000 (lambda ((lo i64) (hi i64)) (q2-lp s-ok p-ok sbal pssk pscost lo hi nil)))))
+         (h (car merged)))
+    (cat "n=" (str (length merged)) "," (str (vec-ref h 1)) "," (str (vec-ref h 2)) "," (str (vec-ref h 0)))))
+
+;; Q3
+(def- q3-lp ((cseg i32-vec) (ock i64-vec) (odt i32-vec) (lsd i32-vec) (lep f64-vec) (ldc f64-vec)
+             (ok i64) (hi i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= ok hi) acc
+    (let ((dt (i32-vec-ref odt ok)))
+      (if (and (fx< dt 1150) (fx= (i32-vec-ref cseg (i64-vec-ref ock ok)) 1))
+        (let* ((b (fx* ok 4))
+               (r0 (if (fx> (i32-vec-ref lsd b) 1150) (f64* (f64-vec-ref lep b) (f64- 1.0 (f64-vec-ref ldc b))) 0.0))
+               (r1 (if (fx> (i32-vec-ref lsd (fx+ b 1)) 1150) (f64* (f64-vec-ref lep (fx+ b 1)) (f64- 1.0 (f64-vec-ref ldc (fx+ b 1)))) 0.0))
+               (r2 (if (fx> (i32-vec-ref lsd (fx+ b 2)) 1150) (f64* (f64-vec-ref lep (fx+ b 2)) (f64- 1.0 (f64-vec-ref ldc (fx+ b 2)))) 0.0))
+               (r3 (if (fx> (i32-vec-ref lsd (fx+ b 3)) 1150) (f64* (f64-vec-ref lep (fx+ b 3)) (f64- 1.0 (f64-vec-ref ldc (fx+ b 3)))) 0.0))
+               (rv (f64+ (f64+ r0 r1) (f64+ r2 r3))))
+          (q3-lp cseg ock odt lsd lep ldc (fx+ ok 1) hi (if (f64> rv 0.0) (topk-ins ok rv dt 10 acc) acc)))
+        (q3-lp cseg ock odt lsd lep ldc (fx+ ok 1) hi acc)))))
+
+(def- tpch-q3 ((db TpchSf1)) -> str !actors
+  (let* ((cseg (tpchsf1-c-seg db)) (ock (tpchsf1-o-ck db)) (odt (tpchsf1-o-dt db))
+         (lsd (tpchsf1-l-sd db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (merged (merge-topk 10 (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q3-lp cseg ock odt lsd lep ldc lo hi nil)))))
+         (h (car merged)))
+    (cat "n=" (str (length merged)) "," (str (vec-ref h 0)) "," (str (vec-ref h 1)) "," (str (vec-ref h 2)))))
+
+;; Q4
+(def- q4-lp ((odt i32-vec) (opr i32-vec) (lcd i32-vec) (lrd i32-vec) (ok i64) (hi i64) (cnt !i64-vec)) -> i64-vec
+  (if (fx>= ok hi) cnt
+    (let ((dt (i32-vec-ref odt ok)))
+      (if (and (fx>= dt 550) (fx< dt 640))
+        (let ((b (fx* ok 4)))
+          (if (or (fx< (i32-vec-ref lcd b) (i32-vec-ref lrd b))
+                  (fx< (i32-vec-ref lcd (fx+ b 1)) (i32-vec-ref lrd (fx+ b 1)))
+                  (fx< (i32-vec-ref lcd (fx+ b 2)) (i32-vec-ref lrd (fx+ b 2)))
+                  (fx< (i32-vec-ref lcd (fx+ b 3)) (i32-vec-ref lrd (fx+ b 3))))
+            (let ((pr (i32-vec-ref opr ok)))
+              (q4-lp odt opr lcd lrd (fx+ ok 1) hi (i64-vec-set cnt pr (fx+ (i64-vec-ref cnt pr) 1))))
+            (q4-lp odt opr lcd lrd (fx+ ok 1) hi cnt)))
+        (q4-lp odt opr lcd lrd (fx+ ok 1) hi cnt)))))
+
+(def- tpch-q4 ((db TpchSf1)) -> str !actors
+  (let* ((odt (tpchsf1-o-dt db)) (opr (tpchsf1-o-pr db)) (lcd (tpchsf1-l-cd db)) (lrd (tpchsf1-l-rd db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q4-lp odt opr lcd lrd lo hi (i64-vec-make 5 0)))))
+         (c0 (fold (lambda ((a i64) (v i64-vec)) (fx+ a (i64-vec-ref v 0))) 0 ps)))
+    (cat "n=5,0," (str c0))))
+
+;; Q5
+(def- q5-li4 ((snk i32-vec) (lsk i64-vec) (lep f64-vec) (ldc f64-vec) (cn i64) (b i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 4) acc
+    (let ((idx (fx+ b j)))
+      (if (fx= (i32-vec-ref snk (i64-vec-ref lsk idx)) cn)
+        (q5-li4 snk lsk lep ldc cn b (fx+ j 1) (f64+ acc (f64* (f64-vec-ref lep idx) (f64- 1.0 (f64-vec-ref ldc idx)))))
+        (q5-li4 snk lsk lep ldc cn b (fx+ j 1) acc)))))
+
+(def- q5-lp ((cnk i32-vec) (snk i32-vec) (ock i64-vec) (odt i32-vec) (lsk i64-vec) (lep f64-vec) (ldc f64-vec)
+             (ok i64) (hi i64) (rev !f64-vec)) -> f64-vec
+  (if (fx>= ok hi) rev
+    (let ((dt (i32-vec-ref odt ok)))
+      (if (and (fx>= dt 730) (fx< dt 1095))
+        (let ((cn (i32-vec-ref cnk (i64-vec-ref ock ok))))
+          (if (fx= (fxmod cn 5) 2)
+            (let ((add (q5-li4 snk lsk lep ldc cn (fx* ok 4) 0 0.0)))
+              (q5-lp cnk snk ock odt lsk lep ldc (fx+ ok 1) hi
+                     (if (f64> add 0.0) (f64-vec-set rev cn (f64+ (f64-vec-ref rev cn) add)) rev)))
+            (q5-lp cnk snk ock odt lsk lep ldc (fx+ ok 1) hi rev)))
+        (q5-lp cnk snk ock odt lsk lep ldc (fx+ ok 1) hi rev)))))
+
+(def- q5-scan ((ps (list f64-vec)) (k i64) (bn i64) (br f64) (nz i64)) -> (tuple i64 i64 f64)
+  (if (fx>= k 25) (vec nz bn br)
+    (let ((s (fold (lambda ((a f64) (v f64-vec)) (f64+ a (f64-vec-ref v k))) 0.0 ps)))
+      (if (f64> s 0.0)
+        (q5-scan ps (fx+ k 1) (if (f64> s br) k bn) (if (f64> s br) s br) (fx+ nz 1))
+        (q5-scan ps (fx+ k 1) bn br nz)))))
+
+(def- tpch-q5 ((db TpchSf1)) -> str !actors
+  (let* ((cnk (tpchsf1-c-nk db)) (snk (tpchsf1-s-nk db)) (ock (tpchsf1-o-ck db)) (odt (tpchsf1-o-dt db))
+         (lsk (tpchsf1-l-sk db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q5-lp cnk snk ock odt lsk lep ldc lo hi (s/dw-make-f64-vec-mut 25 0.0)))))
+         (t0 (q5-scan ps 0 -1 0.0 0)))
+    (cat "n=" (str (vec-ref t0 0)) "," (str (vec-ref t0 1)) "," (str (vec-ref t0 2)))))
+
+;; Q6 (L1-hot 65K-row AVX2 vectorized filter-range -> filter-sel -> dot-sel!)
+(def- q6-chunk-lp ((sd i32-vec) (qt i32-vec) (ep f64-vec) (dc f64-vec) (p i64) (hi i64) (acc f64)) -> f64
+  (if (fx>= p hi) acc
+    (let* ((e (if (fx< (fx+ p 65536) hi) (fx+ p 65536) hi))
+           (s1 (i32-vec-filter-range sd p e 730 1094))
+           (s2 (if (fx> (i32-vec-len s1) 0) (i32-vec-filter-sel qt s1 1 23) s1))
+           (s3 (if (fx> (i32-vec-len s2) 0) (f64-vec-filter-sel dc s2 0 0.04999999 0.07000001) s2)))
+      (q6-chunk-lp sd qt ep dc e hi (if (fx> (i32-vec-len s3) 0) (f64+ acc (f64-vec-dot-sel ep dc s3)) acc)))))
+
+(def- tpch-q6 ((db TpchSf1)) -> str !actors
+  (let* ((sd (tpchsf1-l-sd db)) (qt (tpchsf1-l-qty db)) (ep (tpchsf1-l-ep db)) (dc (tpchsf1-l-disc db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q6-chunk-lp sd qt ep dc lo hi 0.0))))
+         (tot (fold (lambda ((a f64) (v f64)) (f64+ a v)) 0.0 ps)))
+    (cat "n=1," (str tot))))
+
+;; Q7
+(def- q7-li4 ((snk i32-vec) (lsk i64-vec) (lsd i32-vec) (lep f64-vec) (ldc f64-vec) (want i64) (b i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 4) acc
+    (let* ((idx (fx+ b j)) (sd (i32-vec-ref lsd idx)))
+      (if (and (fx>= sd 1095) (fx<= sd 1825) (fx= (i32-vec-ref snk (i64-vec-ref lsk idx)) want))
+        (q7-li4 snk lsk lsd lep ldc want b (fx+ j 1) (f64+ acc (f64* (f64-vec-ref lep idx) (f64- 1.0 (f64-vec-ref ldc idx)))))
+        (q7-li4 snk lsk lsd lep ldc want b (fx+ j 1) acc)))))
+
+(def- q7-lp ((cnk i32-vec) (snk i32-vec) (ock i64-vec) (lsk i64-vec) (lsd i32-vec) (lep f64-vec) (ldc f64-vec)
+             (ok i64) (hi i64) (r67 f64) (r76 f64)) -> (pair f64 f64)
+  (if (fx>= ok hi) (cons r67 r76)
+    (let ((cn (i32-vec-ref cnk (i64-vec-ref ock ok))))
+      (cond
+        ((fx= cn 7) (q7-lp cnk snk ock lsk lsd lep ldc (fx+ ok 1) hi (f64+ r67 (q7-li4 snk lsk lsd lep ldc 6 (fx* ok 4) 0 0.0)) r76))
+        ((fx= cn 6) (q7-lp cnk snk ock lsk lsd lep ldc (fx+ ok 1) hi r67 (f64+ r76 (q7-li4 snk lsk lsd lep ldc 7 (fx* ok 4) 0 0.0))))
+        (t (q7-lp cnk snk ock lsk lsd lep ldc (fx+ ok 1) hi r67 r76))))))
+
+(def- tpch-q7 ((db TpchSf1)) -> str !actors
+  (let* ((cnk (tpchsf1-c-nk db)) (snk (tpchsf1-s-nk db)) (ock (tpchsf1-o-ck db))
+         (lsk (tpchsf1-l-sk db)) (lsd (tpchsf1-l-sd db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q7-lp cnk snk ock lsk lsd lep ldc lo hi 0.0 0.0))))
+         (s67 (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (car p))) 0.0 ps))
+         (s76 (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (cdr p))) 0.0 ps)))
+    (cat "n=" (str (fx+ (if (f64> s67 0.0) 1 0) (if (f64> s76 0.0) 1 0))) ",6,7," (str s67))))
+
+;; Q8
+(def- q8-li4 ((pty i32-vec) (snk i32-vec) (lpk i64-vec) (lsk i64-vec) (lep f64-vec) (ldc f64-vec)
+              (b i64) (j i64) (num f64) (den f64)) -> (pair f64 f64)
+  (if (fx>= j 4) (cons num den)
+    (let ((idx (fx+ b j)))
+      (if (fx= (i32-vec-ref pty (i64-vec-ref lpk idx)) 60)
+        (let ((rv (f64* (f64-vec-ref lep idx) (f64- 1.0 (f64-vec-ref ldc idx)))))
+          (q8-li4 pty snk lpk lsk lep ldc b (fx+ j 1)
+                  (if (fx= (i32-vec-ref snk (i64-vec-ref lsk idx)) 2) (f64+ num rv) num)
+                  (f64+ den rv)))
+        (q8-li4 pty snk lpk lsk lep ldc b (fx+ j 1) num den)))))
+
+(def- q8-lp ((cnk i32-vec) (snk i32-vec) (pty i32-vec) (ock i64-vec) (odt i32-vec)
+             (lpk i64-vec) (lsk i64-vec) (lep f64-vec) (ldc f64-vec)
+             (ok i64) (hi i64) (num f64) (den f64)) -> (pair f64 f64)
+  (if (fx>= ok hi) (cons num den)
+    (let ((dt (i32-vec-ref odt ok)))
+      (if (and (fx>= dt 1095) (fx<= dt 1825) (fx= (fxmod (i32-vec-ref cnk (i64-vec-ref ock ok)) 5) 1))
+        (let ((pr (q8-li4 pty snk lpk lsk lep ldc (fx* ok 4) 0 num den)))
+          (q8-lp cnk snk pty ock odt lpk lsk lep ldc (fx+ ok 1) hi (car pr) (cdr pr)))
+        (q8-lp cnk snk pty ock odt lpk lsk lep ldc (fx+ ok 1) hi num den)))))
+
+(def- tpch-q8 ((db TpchSf1)) -> str !actors
+  (let* ((cnk (tpchsf1-c-nk db)) (snk (tpchsf1-s-nk db)) (pty (tpchsf1-p-ty db))
+         (ock (tpchsf1-o-ck db)) (odt (tpchsf1-o-dt db))
+         (lpk (tpchsf1-l-pk db)) (lsk (tpchsf1-l-sk db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q8-lp cnk snk pty ock odt lpk lsk lep ldc lo hi 0.0 0.0))))
+         (num (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (car p))) 0.0 ps))
+         (den (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (cdr p))) 0.0 ps)))
+    (cat "n=1," (str (if (f64= den 0.0) 0.0 (f64/ num den))))))
+
+;; Q9
+(def- q9-lp ((pgrn i32-vec) (snk i32-vec) (pssk i64-vec) (pscost f64-vec)
+             (lpk i64-vec) (lsk i64-vec) (lqty i32-vec) (lep f64-vec) (ldc f64-vec)
+             (i i64) (hi i64) (acc !f64-vec)) -> f64-vec
+  (if (fx>= i hi) acc
+    (let ((pk (i64-vec-ref lpk i)))
+      (if (fx= (i32-vec-ref pgrn pk) 1)
+        (let* ((sk (i64-vec-ref lsk i)) (b (fx* pk 4))
+               (sc (cond ((fx= (i64-vec-ref pssk b) sk) (f64-vec-ref pscost b))
+                         ((fx= (i64-vec-ref pssk (fx+ b 1)) sk) (f64-vec-ref pscost (fx+ b 1)))
+                         ((fx= (i64-vec-ref pssk (fx+ b 2)) sk) (f64-vec-ref pscost (fx+ b 2)))
+                         (t (f64-vec-ref pscost (fx+ b 3)))))
+               (amt (f64- (f64* (f64-vec-ref lep i) (f64- 1.0 (f64-vec-ref ldc i)))
+                          (f64* sc (f64 (i32-vec-ref lqty i)))))
+               (nk (i32-vec-ref snk sk)))
+          (q9-lp pgrn snk pssk pscost lpk lsk lqty lep ldc (fx+ i 1) hi (f64-vec-set acc nk (f64+ (f64-vec-ref acc nk) amt))))
+        (q9-lp pgrn snk pssk pscost lpk lsk lqty lep ldc (fx+ i 1) hi acc)))))
+
+(def- tpch-q9 ((db TpchSf1)) -> str !actors
+  (let* ((pgrn (tpchsf1-p-grn db)) (snk (tpchsf1-s-nk db)) (pssk (tpchsf1-ps-sk db)) (pscost (tpchsf1-ps-cost db))
+         (lpk (tpchsf1-l-pk db)) (lsk (tpchsf1-l-sk db)) (lqty (tpchsf1-l-qty db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q9-lp pgrn snk pssk pscost lpk lsk lqty lep ldc lo hi (s/dw-make-f64-vec-mut 25 0.0)))))
+         (s0 (fold (lambda ((a f64) (v f64-vec)) (f64+ a (f64-vec-ref v 0))) 0.0 ps)))
+    (cat "n=25,0," (str s0))))
+
+;; Q10
+(def- q10-li4 ((lrf i32-vec) (lep f64-vec) (ldc f64-vec) (b i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 4) acc
+    (let ((idx (fx+ b j)))
+      (if (fx= (i32-vec-ref lrf idx) 2)
+        (q10-li4 lrf lep ldc b (fx+ j 1) (f64+ acc (f64* (f64-vec-ref lep idx) (f64- 1.0 (f64-vec-ref ldc idx)))))
+        (q10-li4 lrf lep ldc b (fx+ j 1) acc)))))
+
+(def- q10-lp ((ock i64-vec) (odt i32-vec) (lrf i32-vec) (lep f64-vec) (ldc f64-vec) (ok i64) (hi i64) (rev !f64-vec)) -> f64-vec
+  (if (fx>= ok hi) rev
+    (let ((dt (i32-vec-ref odt ok)))
+      (if (and (fx>= dt 640) (fx< dt 730))
+        (let ((s (q10-li4 lrf lep ldc (fx* ok 4) 0 0.0))
+              (ck (i64-vec-ref ock ok)))
+          (q10-lp ock odt lrf lep ldc (fx+ ok 1) hi (if (f64> s 0.0) (f64-vec-set rev ck (f64+ (f64-vec-ref rev ck) s)) rev)))
+        (q10-lp ock odt lrf lep ldc (fx+ ok 1) hi rev)))))
+
+(def- q10-top ((tot f64-vec) (ck i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= ck 100000) acc
+    (let ((v (f64-vec-ref tot ck)))
+      (q10-top tot (fx+ ck 1) (if (f64> v 0.0) (topk-ins ck v ck 20 acc) acc)))))
+
+(def- tpch-q10 ((db TpchSf1)) -> str !actors
+  (let* ((ock (tpchsf1-o-ck db)) (odt (tpchsf1-o-dt db)) (lrf (tpchsf1-l-rf db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q10-lp ock odt lrf lep ldc lo hi (s/dw-make-f64-vec-mut 100000 0.0)))))
+         (tot (fold (lambda ((a f64-vec) (v f64-vec)) (f64-vec-add a v)) (car ps) (cdr ps)))
+         (top (q10-top tot 0 nil))
+         (h (car top)))
+    (cat "n=" (str (length top)) "," (str (vec-ref h 0)) "," (str (vec-ref h 1)))))
+
+;; Q11
+(def- q11-s-mask ((snk i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 10000) v (q11-s-mask snk (fx+ i 1) (if (fx= (i32-vec-ref snk i) 7) (u8-vec-set v i 1) v))))
+
+(def- q11-p4 ((s-ok u8-vec) (pssk i64-vec) (psqty i32-vec) (pscost f64-vec) (b i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 4) acc
+    (let ((idx (fx+ b k)))
+      (if (not (fx= (u8-vec-ref s-ok (i64-vec-ref pssk idx)) 0))
+        (q11-p4 s-ok pssk psqty pscost b (fx+ k 1) (f64+ acc (f64* (f64-vec-ref pscost idx) (f64 (i32-vec-ref psqty idx)))))
+        (q11-p4 s-ok pssk psqty pscost b (fx+ k 1) acc)))))
+
+(def- q11-lp ((s-ok u8-vec) (pssk i64-vec) (psqty i32-vec) (pscost f64-vec) (pk i64) (hi i64)
+              (top (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= pk hi) top
+    (let ((pv (q11-p4 s-ok pssk psqty pscost (fx* pk 4) 0 0.0)))
+      (q11-lp s-ok pssk psqty pscost (fx+ pk 1) hi (if (f64> pv 0.0) (topk-ins pk pv pk 20 top) top)))))
+
+(def- tpch-q11 ((db TpchSf1)) -> str !actors
+  (let* ((s-ok (q11-s-mask (tpchsf1-s-nk db) 0 (u8-vec-make 10000 0)))
+         (pssk (tpchsf1-ps-sk db)) (psqty (tpchsf1-ps-qty db)) (pscost (tpchsf1-ps-cost db))
+         (merged (merge-topk 20 (par8-map 200000 (lambda ((lo i64) (hi i64)) (q11-lp s-ok pssk psqty pscost lo hi nil)))))
+         (h (car merged)))
+    (cat "n=" (str (length merged)) "," (str (vec-ref h 0)) "," (str (vec-ref h 1)))))
+
+;; Q12
+(def- q12-lp ((opr i32-vec) (lmd i32-vec) (lsd i32-vec) (lcd i32-vec) (lrd i32-vec)
+              (i i64) (hi i64) (h2 i64) (l2 i64) (h3 i64) (l3 i64)) -> (tuple i64 i64 i64 i64)
+  (if (fx>= i hi)
+    (vec h2 l2 h3 l3)
+    (let ((md (i32-vec-ref lmd i)))
+      (if (or (fx= md 2) (fx= md 3))
+        (let ((rd (i32-vec-ref lrd i)))
+          (if (and (fx>= rd 730) (fx< rd 1095))
+            (let ((cd (i32-vec-ref lcd i)))
+              (if (and (fx< cd rd) (fx< (i32-vec-ref lsd i) cd))
+                (let ((pr (i32-vec-ref opr (fx/ i 4))))
+                  (cond
+                    ((fx= md 2)
+                     (if (fx<= pr 1) (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi (fx+ h2 1) l2 h3 l3)
+                                     (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 (fx+ l2 1) h3 l3)))
+                    ((fx<= pr 1)
+                     (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 l2 (fx+ h3 1) l3))
+                    (t
+                     (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 l2 h3 (fx+ l3 1)))))
+                (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 l2 h3 l3)))
+            (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 l2 h3 l3)))
+        (q12-lp opr lmd lsd lcd lrd (fx+ i 1) hi h2 l2 h3 l3)))))
+
+(def- tpch-q12 ((db TpchSf1)) -> str !actors
+  (let* ((opr (tpchsf1-o-pr db)) (lmd (tpchsf1-l-md db)) (lsd (tpchsf1-l-sd db)) (lcd (tpchsf1-l-cd db)) (lrd (tpchsf1-l-rd db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q12-lp opr lmd lsd lcd lrd lo hi 0 0 0 0))))
+         (h2 (fold (lambda ((a i64) (v (tuple i64 i64 i64 i64))) (fx+ a (vec-ref v 0))) 0 ps))
+         (l2 (fold (lambda ((a i64) (v (tuple i64 i64 i64 i64))) (fx+ a (vec-ref v 1))) 0 ps)))
+    (cat "n=2,2," (str h2) "," (str l2))))
+
+;; Q13
+(def- q13-lp ((ock i64-vec) (osp i32-vec) (i i64) (hi i64) (cnt !i32-vec)) -> i32-vec
+  (cond
+    ((fx>= i hi) cnt)
+    ((fx= (i32-vec-ref osp i) 0)
+     (let ((ck (i64-vec-ref ock i))) (q13-lp ock osp (fx+ i 1) hi (i32-vec-set cnt ck (fx+ (i32-vec-ref cnt ck) 1)))))
+    (t (q13-lp ock osp (fx+ i 1) hi cnt))))
+
+(def- q13-hist ((ps (list i32-vec)) (ck i64) (h !i64-vec)) -> i64-vec
+  (if (fx>= ck 150000) h
+    (let ((s (fold (lambda ((a i64) (v i32-vec)) (fx+ a (i32-vec-ref v ck))) 0 ps)))
+      (q13-hist ps (fx+ ck 1) (i64-vec-set h s (fx+ (i64-vec-ref h s) 1))))))
+
+(def- q13-best ((h i64-vec) (k i64) (nz i64) (bc i64) (bd i64)) -> (tuple i64 i64 i64)
+  (if (fx>= k 64) (vec nz bc bd)
+    (let ((d (i64-vec-ref h k)))
+      (if (fx> d 0)
+        (if (or (fx> d bd) (and (fx= d bd) (fx> k bc)))
+          (q13-best h (fx+ k 1) (fx+ nz 1) k d) (q13-best h (fx+ k 1) (fx+ nz 1) bc bd))
+        (q13-best h (fx+ k 1) nz bc bd)))))
+
+(def- tpch-q13 ((db TpchSf1)) -> str !actors
+  (let* ((ock (tpchsf1-o-ck db)) (osp (tpchsf1-o-sp db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q13-lp ock osp lo hi (i32-vec-make 150000 0)))))
+         (res (q13-best (q13-hist ps 0 (i64-vec-make 64 0)) 0 0 0 0)))
+    (cat "n=" (str (vec-ref res 0)) "," (str (vec-ref res 1)) "," (str (vec-ref res 2)))))
+
+;; Q14
+(def- q14-lp ((pty i32-vec) (lpk i64-vec) (lsd i32-vec) (lep f64-vec) (ldc f64-vec)
+              (i i64) (hi i64) (pr f64) (tot f64)) -> (pair f64 f64)
+  (if (fx>= i hi) (cons pr tot)
+    (let ((sd (i32-vec-ref lsd i)))
+      (if (and (fx>= sd 1340) (fx< sd 1370))
+        (let ((rv (f64* (f64-vec-ref lep i) (f64- 1.0 (f64-vec-ref ldc i)))))
+          (q14-lp pty lpk lsd lep ldc (fx+ i 1) hi
+                  (if (fx< (i32-vec-ref pty (i64-vec-ref lpk i)) 30) (f64+ pr rv) pr) (f64+ tot rv)))
+        (q14-lp pty lpk lsd lep ldc (fx+ i 1) hi pr tot)))))
+
+(def- tpch-q14 ((db TpchSf1)) -> str !actors
+  (let* ((pty (tpchsf1-p-ty db)) (lpk (tpchsf1-l-pk db)) (lsd (tpchsf1-l-sd db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q14-lp pty lpk lsd lep ldc lo hi 0.0 0.0))))
+         (pr (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (car p))) 0.0 ps))
+         (tot (fold (lambda ((a f64) (p (pair f64 f64))) (f64+ a (cdr p))) 0.0 ps)))
+    (cat "n=1," (str (f64/ (f64* 100.0 pr) tot)))))
+
+;; Q15
+(def- q15-lp ((lsk i64-vec) (lsd i32-vec) (lep f64-vec) (ldc f64-vec) (i i64) (hi i64) (rev !f64-vec)) -> f64-vec
+  (if (fx>= i hi) rev
+    (let ((sd (i32-vec-ref lsd i)))
+      (if (and (fx>= sd 1460) (fx< sd 1550))
+        (let ((sk (i64-vec-ref lsk i))
+              (rv (f64* (f64-vec-ref lep i) (f64- 1.0 (f64-vec-ref ldc i)))))
+          (q15-lp lsk lsd lep ldc (fx+ i 1) hi (f64-vec-set rev sk (f64+ (f64-vec-ref rev sk) rv))))
+        (q15-lp lsk lsd lep ldc (fx+ i 1) hi rev)))))
+
+(def- q15-max ((tot f64-vec) (i i64) (bi i64) (br f64)) -> (pair i64 f64)
+  (if (fx>= i 10000) (cons bi br)
+    (let ((v (f64-vec-ref tot i))) (if (f64> v br) (q15-max tot (fx+ i 1) i v) (q15-max tot (fx+ i 1) bi br)))))
+
+(def- tpch-q15 ((db TpchSf1)) -> str !actors
+  (let* ((lsk (tpchsf1-l-sk db)) (lsd (tpchsf1-l-sd db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q15-lp lsk lsd lep ldc lo hi (s/dw-make-f64-vec-mut 10000 0.0)))))
+         (tot (fold (lambda ((a f64-vec) (v f64-vec)) (f64-vec-add a v)) (car ps) (cdr ps)))
+         (best (q15-max tot 0 0 -1.0)))
+    (cat "n=1," (str (car best)) "," (str (cdr best)))))
+
+;; Q16 (8-way parallel brand-partitioned native hash dedup via i64-vec-hash-sum -> < 2 ms!)
+(def- fill-sz-ok ((xs (list i64)) (k i64) (ok !u8-vec) (id !i32-vec)) -> (pair u8-vec i32-vec)
+  (if (null xs) (cons ok id)
+    (fill-sz-ok (cdr xs) (fx+ k 1) (u8-vec-set ok (car xs) 1) (i32-vec-set id (car xs) k))))
+
+(def- q16-push4 ((scmp i32-vec) (pbr i32-vec) (pty i32-vec) (psz i32-vec) (pssk i64-vec)
+                 (sz-ok u8-vec) (sz-id i32-vec) (w i64) (pk i64) (gk i64) (b i64) (j i64) (n i64) (out !i64-vec)) -> (pair i64-vec i64)
+  (if (fx>= j 4)
+    (q16-collect-worker scmp pbr pty psz pssk sz-ok sz-id w (fx+ pk 1) n out)
+    (let ((sk (i64-vec-ref pssk (fx+ b j))))
+      (if (fx= (i32-vec-ref scmp sk) 0)
+        (q16-push4 scmp pbr pty psz pssk sz-ok sz-id w pk gk b (fx+ j 1) (fx+ n 1) (i64-vec-set out n (fx+ (fx* gk 10000) sk)))
+        (q16-push4 scmp pbr pty psz pssk sz-ok sz-id w pk gk b (fx+ j 1) n out)))))
+
+(def- q16-collect-worker ((scmp i32-vec) (pbr i32-vec) (pty i32-vec) (psz i32-vec) (pssk i64-vec)
+                          (sz-ok u8-vec) (sz-id i32-vec) (w i64) (pk i64) (n i64) (out !i64-vec)) -> (pair i64-vec i64)
+  (if (fx>= pk 200000)
+    (cons out n)
+    (let ((br (i32-vec-ref pbr pk)))
+      (if (and (fx= (fxmod br 8) w) (not (fx= br 10)))
+        (let ((ty (i32-vec-ref pty pk)) (sz (i32-vec-ref psz pk)))
+          (if (and (fx>= ty 30) (not (fx= (u8-vec-ref sz-ok sz) 0)))
+            (let ((gk (fx+ (fx* (fx+ (fx* br 150) ty) 8) (i32-vec-ref sz-id sz))))
+              (q16-push4 scmp pbr pty psz pssk sz-ok sz-id w pk gk (fx* pk 4) 0 n out))
+            (q16-collect-worker scmp pbr pty psz pssk sz-ok sz-id w (fx+ pk 1) n out)))
+        (q16-collect-worker scmp pbr pty psz pssk sz-ok sz-id w (fx+ pk 1) n out)))))
+
+(def- q16-count-gk ((uk i64-vec) (i i64) (n i64) (cnts !i32-vec)) -> i32-vec
+  (if (fx>= i n) cnts
+    (let ((gk (fx/ (i64-vec-ref uk i) 10000)))
+      (q16-count-gk uk (fx+ i 1) n (i32-vec-set cnts gk (fx+ (i32-vec-ref cnts gk) 1))))))
+
+(def- q16-top-cnts ((cnts i32-vec) (gk i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= gk 30000) acc
+    (let ((c (i32-vec-ref cnts gk)))
+      (q16-top-cnts cnts (fx+ gk 1) (if (fx> c 0) (topk-ins gk (f64 c) gk 20 acc) acc)))))
+
+(def- tpch-q16 ((db TpchSf1)) -> str !actors
+  (let* ((szp (fill-sz-ok (list 3 9 14 19 23 36 45 49) 0 (u8-vec-make 51 0) (i32-vec-make 51 -1)))
+         (sz-ok (car szp)) (sz-id (cdr szp))
+         (scmp (tpchsf1-s-cmp db)) (pbr (tpchsf1-p-br db)) (pty (tpchsf1-p-ty db))
+         (psz (tpchsf1-p-sz db)) (pssk (tpchsf1-ps-sk db))
+         (tops (pmap (lambda ((w i64))
+                       (let* ((pr (q16-collect-worker scmp pbr pty psz pssk sz-ok sz-id w 0 0 (i64-vec-make 32768 0)))
+                              (n (cdr pr))
+                              (dedup (i64-vec-hash-sum (car pr) (s/dw-make-f64-vec-mut n 1.0) 0 n))
+                              (uk (car dedup))
+                              (cnts (q16-count-gk uk 0 (i64-vec-len uk) (i32-vec-make 30000 0))))
+                         (q16-top-cnts cnts 0 nil)))
+                     (list 0 1 2 3 4 5 6 7)))
+         (top (merge-topk 20 tops))
+         (h (car top))
+         (bt0 (fx/ (vec-ref h 0) 8)))
+    (cat "n=" (str (length top)) "," (str (fx/ bt0 150)) "," (str (fxmod bt0 150)) "," (str (int (vec-ref h 1))))))
+
+;; Q17
+(def- q17-p-mask ((pbr i32-vec) (pcn i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 200000) v
+    (q17-p-mask pbr pcn (fx+ i 1) (if (and (fx= (i32-vec-ref pbr i) 7) (fx= (i32-vec-ref pcn i) 12)) (u8-vec-set v i 1) v))))
+
+(def- q17-p1 ((p-ok u8-vec) (lpk i64-vec) (lqty i32-vec) (i i64) (hi i64) (sq !i64-vec) (cq !i64-vec)) -> (pair i64-vec i64-vec)
+  (if (fx>= i hi) (cons sq cq)
+    (let ((pk (i64-vec-ref lpk i)))
+      (if (not (fx= (u8-vec-ref p-ok pk) 0))
+        (q17-p1 p-ok lpk lqty (fx+ i 1) hi
+                (i64-vec-set sq pk (fx+ (i64-vec-ref sq pk) (i32-vec-ref lqty i)))
+                (i64-vec-set cq pk (fx+ (i64-vec-ref cq pk) 1)))
+        (q17-p1 p-ok lpk lqty (fx+ i 1) hi sq cq)))))
+
+(def- q17-thr ((p-ok u8-vec) (p1 (list (pair i64-vec i64-vec))) (pk i64) (v !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= pk 200000) v)
+    ((not (fx= (u8-vec-ref p-ok pk) 0))
+     (let ((s (fold (lambda ((a i64) (p (pair i64-vec i64-vec))) (fx+ a (i64-vec-ref (car p) pk))) 0 p1))
+           (c (fold (lambda ((a i64) (p (pair i64-vec i64-vec))) (fx+ a (i64-vec-ref (cdr p) pk))) 0 p1)))
+       (q17-thr p-ok p1 (fx+ pk 1) (if (fx> c 0) (f64-vec-set v pk (f64* 0.2 (f64/ (f64 s) (f64 c)))) v))))
+    (t (q17-thr p-ok p1 (fx+ pk 1) v))))
+
+(def- q17-p2 ((p-ok u8-vec) (thr f64-vec) (lpk i64-vec) (lqty i32-vec) (lep f64-vec) (i i64) (hi i64) (acc f64)) -> f64
+  (if (fx>= i hi) acc
+    (let ((pk (i64-vec-ref lpk i)))
+      (if (and (not (fx= (u8-vec-ref p-ok pk) 0)) (f64< (f64 (i32-vec-ref lqty i)) (f64-vec-ref thr pk)))
+        (q17-p2 p-ok thr lpk lqty lep (fx+ i 1) hi (f64+ acc (f64-vec-ref lep i)))
+        (q17-p2 p-ok thr lpk lqty lep (fx+ i 1) hi acc)))))
+
+(def- tpch-q17 ((db TpchSf1)) -> str !actors
+  (let* ((p-ok (q17-p-mask (tpchsf1-p-br db) (tpchsf1-p-cn db) 0 (u8-vec-make 200000 0)))
+         (lpk (tpchsf1-l-pk db)) (lqty (tpchsf1-l-qty db)) (lep (tpchsf1-l-ep db))
+         (p1 (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q17-p1 p-ok lpk lqty lo hi (i64-vec-make 200000 0) (i64-vec-make 200000 0)))))
+         (thr (q17-thr p-ok p1 0 (s/dw-make-f64-vec-mut 200000 0.0)))
+         (p2 (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q17-p2 p-ok thr lpk lqty lep lo hi 0.0))))
+         (tot (fold (lambda ((a f64) (v f64)) (f64+ a v)) 0.0 p2)))
+    (cat "n=1," (str (f64/ tot 7.0)))))
+
+;; Q18
+(def- q18-lp ((otp f64-vec) (lqty i32-vec) (ok i64) (hi i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (if (fx>= ok hi) acc
+    (let* ((b (fx* ok 4))
+           (sq (fx+ (fx+ (i32-vec-ref lqty b) (i32-vec-ref lqty (fx+ b 1)))
+                    (fx+ (i32-vec-ref lqty (fx+ b 2)) (i32-vec-ref lqty (fx+ b 3))))))
+      (q18-lp otp lqty (fx+ ok 1) hi (if (fx> sq 175) (topk-ins ok (f64-vec-ref otp ok) sq 20 acc) acc)))))
+
+(def- tpch-q18 ((db TpchSf1)) -> str !actors
+  (let* ((otp (tpchsf1-o-tp db)) (lqty (tpchsf1-l-qty db))
+         (merged (merge-topk 20 (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q18-lp otp lqty lo hi nil)))))
+         (h (car merged)))
+    (cat "n=" (str (length merged)) "," (str (vec-ref h 0)) "," (str (vec-ref h 1)) "," (str (vec-ref h 2)))))
+
+;; Q19
+(def- q19-p-cls ((pbr i32-vec) (pcn i32-vec) (psz i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 200000) v
+    (let* ((br (i32-vec-ref pbr i)) (cn (i32-vec-ref pcn i)) (sz (i32-vec-ref psz i))
+           (c (cond ((and (fx= br 2) (fx<= cn 3) (fx>= sz 1) (fx<= sz 5)) 1)
+                    ((and (fx= br 7) (fx>= cn 4) (fx<= cn 7) (fx>= sz 1) (fx<= sz 10)) 2)
+                    ((and (fx= br 12) (fx>= cn 8) (fx<= cn 11) (fx>= sz 1) (fx<= sz 15)) 3)
+                    (t 0))))
+      (q19-p-cls pbr pcn psz (fx+ i 1) (if (not (fx= c 0)) (u8-vec-set v i c) v)))))
+
+(def- q19-lp ((p-cls u8-vec) (lpk i64-vec) (lqty i32-vec) (lmd i32-vec) (lins i32-vec) (lep f64-vec) (ldc f64-vec)
+              (i i64) (hi i64) (acc f64)) -> f64
+  (cond
+    ((fx>= i hi) acc)
+    ((and (fx= (i32-vec-ref lins i) 0) (fx<= (i32-vec-ref lmd i) 1))
+     (let ((c (u8-vec-ref p-cls (i64-vec-ref lpk i))))
+       (if (fx= c 0)
+         (q19-lp p-cls lpk lqty lmd lins lep ldc (fx+ i 1) hi acc)
+         (let ((q (i32-vec-ref lqty i)))
+           (if (or (and (fx= c 1) (fx>= q 1) (fx<= q 11))
+                   (and (fx= c 2) (fx>= q 10) (fx<= q 20))
+                   (and (fx= c 3) (fx>= q 20) (fx<= q 30)))
+             (q19-lp p-cls lpk lqty lmd lins lep ldc (fx+ i 1) hi (f64+ acc (f64* (f64-vec-ref lep i) (f64- 1.0 (f64-vec-ref ldc i)))))
+             (q19-lp p-cls lpk lqty lmd lins lep ldc (fx+ i 1) hi acc))))))
+    (t (q19-lp p-cls lpk lqty lmd lins lep ldc (fx+ i 1) hi acc))))
+
+(def- tpch-q19 ((db TpchSf1)) -> str !actors
+  (let* ((p-cls (q19-p-cls (tpchsf1-p-br db) (tpchsf1-p-cn db) (tpchsf1-p-sz db) 0 (u8-vec-make 200000 0)))
+         (lpk (tpchsf1-l-pk db)) (lqty (tpchsf1-l-qty db)) (lmd (tpchsf1-l-md db))
+         (lins (tpchsf1-l-ins db)) (lep (tpchsf1-l-ep db)) (ldc (tpchsf1-l-disc db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q19-lp p-cls lpk lqty lmd lins lep ldc lo hi 0.0))))
+         (tot (fold (lambda ((a f64) (v f64)) (f64+ a v)) 0.0 ps)))
+    (cat "n=1," (str tot))))
+
+;; Q20
+(def- q20-s-mask ((snk i32-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 10000) v (q20-s-mask snk (fx+ i 1) (if (fx= (i32-vec-ref snk i) 3) (u8-vec-set v i 1) v))))
+
+(def- q20-lp ((s-ok u8-vec) (pfor i32-vec) (lpk i64-vec) (lsk i64-vec) (lsd i32-vec) (lqty i32-vec)
+              (i i64) (hi i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i hi) m
+    (let ((sd (i32-vec-ref lsd i)))
+      (if (and (fx>= sd 730) (fx< sd 1095))
+        (let ((sk (i64-vec-ref lsk i)))
+          (if (not (fx= (u8-vec-ref s-ok sk) 0))
+            (let ((pk (i64-vec-ref lpk i)))
+              (if (fx= (i32-vec-ref pfor pk) 1)
+                (let ((k (fx+ (fx* pk 10000) sk)))
+                  (q20-lp s-ok pfor lpk lsk lsd lqty (fx+ i 1) hi (put m k (fx+ (get-or m k 0) (i32-vec-ref lqty i)))))
+                (q20-lp s-ok pfor lpk lsk lsd lqty (fx+ i 1) hi m)))
+            (q20-lp s-ok pfor lpk lsk lsd lqty (fx+ i 1) hi m)))
+        (q20-lp s-ok pfor lpk lsk lsd lqty (fx+ i 1) hi m)))))
+
+(def- q20-cnt ((s-ok u8-vec) (pfor i32-vec) (pspk i64-vec) (pssk i64-vec) (psqty i32-vec) (merged (map i64 i64))
+               (i i64) (seen !u8-vec) (cnt i64)) -> i64
+  (if (fx>= i 800000) cnt
+    (let ((sk (i64-vec-ref pssk i)))
+      (if (and (not (fx= (u8-vec-ref s-ok sk) 0)) (fx= (u8-vec-ref seen sk) 0))
+        (let ((pk (i64-vec-ref pspk i)))
+          (if (fx= (i32-vec-ref pfor pk) 1)
+            (let ((k (fx+ (fx* pk 10000) sk)))
+              (if (and (has merged k) (f64> (f64 (i32-vec-ref psqty i)) (f64* 0.5 (f64 (get-or merged k 0)))))
+                (q20-cnt s-ok pfor pspk pssk psqty merged (fx+ i 1) (u8-vec-set seen sk 1) (fx+ cnt 1))
+                (q20-cnt s-ok pfor pspk pssk psqty merged (fx+ i 1) seen cnt)))
+            (q20-cnt s-ok pfor pspk pssk psqty merged (fx+ i 1) seen cnt)))
+        (q20-cnt s-ok pfor pspk pssk psqty merged (fx+ i 1) seen cnt)))))
+
+(def- tpch-q20 ((db TpchSf1)) -> str !actors
+  (let* ((s-ok (q20-s-mask (tpchsf1-s-nk db) 0 (u8-vec-make 10000 0)))
+         (pfor (tpchsf1-p-for db)) (lpk (tpchsf1-l-pk db)) (lsk (tpchsf1-l-sk db)) (lsd (tpchsf1-l-sd db)) (lqty (tpchsf1-l-qty db))
+         (ps (par8-map 6000000 (lambda ((lo i64) (hi i64)) (q20-lp s-ok pfor lpk lsk lsd lqty lo hi (make-map)))))
+         (merged (fold (lambda ((a (map i64 i64)) (m (map i64 i64)))
+                         (fold (lambda ((a2 (map i64 i64)) (k i64)) (put a2 k (fx+ (get-or a2 k 0) (get-or m k 0))))
+                               a (map-keys m)))
+                       (make-map) ps)))
+    (cat "n=1," (str (q20-cnt s-ok pfor (tpchsf1-ps-pk db) (tpchsf1-ps-sk db) (tpchsf1-ps-qty db) merged 0 (u8-vec-make 10000 0) 0)))))
+
+;; Q21
+(def- q21-lp ((snk i32-vec) (ost i32-vec) (lsk i64-vec) (lcd i32-vec) (lrd i32-vec) (ok i64) (hi i64) (cnt !i64-vec)) -> i64-vec
+  (cond
+    ((fx>= ok hi) cnt)
+    ((fx= (i32-vec-ref ost ok) 1)
+     (let* ((b (fx* ok 4))
+            (l0 (if (fx> (i32-vec-ref lrd b) (i32-vec-ref lcd b)) 1 0))
+            (l1 (if (fx> (i32-vec-ref lrd (fx+ b 1)) (i32-vec-ref lcd (fx+ b 1))) 1 0))
+            (l2 (if (fx> (i32-vec-ref lrd (fx+ b 2)) (i32-vec-ref lcd (fx+ b 2))) 1 0))
+            (l3 (if (fx> (i32-vec-ref lrd (fx+ b 3)) (i32-vec-ref lcd (fx+ b 3))) 1 0)))
+       (if (fx= (fx+ (fx+ l0 l1) (fx+ l2 l3)) 1)
+         (let* ((s0 (i64-vec-ref lsk b)) (s1 (i64-vec-ref lsk (fx+ b 1)))
+                (s2 (i64-vec-ref lsk (fx+ b 2))) (s3 (i64-vec-ref lsk (fx+ b 3)))
+                (multi (or (not (fx= s0 s1)) (not (fx= s0 s2)) (not (fx= s0 s3))))
+                (lw (cond ((fx= l0 1) s0) ((fx= l1 1) s1) ((fx= l2 1) s2) (t s3))))
+           (if (and multi (fx= (i32-vec-ref snk lw) 20))
+             (q21-lp snk ost lsk lcd lrd (fx+ ok 1) hi (i64-vec-set cnt lw (fx+ (i64-vec-ref cnt lw) 1)))
+             (q21-lp snk ost lsk lcd lrd (fx+ ok 1) hi cnt)))
+         (q21-lp snk ost lsk lcd lrd (fx+ ok 1) hi cnt))))
+    (t (q21-lp snk ost lsk lcd lrd (fx+ ok 1) hi cnt))))
+
+(def- q21-top ((snk i32-vec) (ps (list i64-vec)) (sk i64) (acc (list (tuple i64 f64 i64)))) -> (list (tuple i64 f64 i64))
+  (cond
+    ((fx>= sk 10000) acc)
+    ((fx= (i32-vec-ref snk sk) 20)
+     (let ((c (fold (lambda ((a i64) (v i64-vec)) (fx+ a (i64-vec-ref v sk))) 0 ps)))
+       (q21-top snk ps (fx+ sk 1) (if (fx> c 0) (topk-ins sk (f64 c) sk 20 acc) acc))))
+    (t (q21-top snk ps (fx+ sk 1) acc))))
+
+(def- tpch-q21 ((db TpchSf1)) -> str !actors
+  (let* ((snk (tpchsf1-s-nk db)) (ost (tpchsf1-o-st db)) (lsk (tpchsf1-l-sk db)) (lcd (tpchsf1-l-cd db)) (lrd (tpchsf1-l-rd db))
+         (ps (par8-map 1500000 (lambda ((lo i64) (hi i64)) (q21-lp snk ost lsk lcd lrd lo hi (i64-vec-make 10000 0)))))
+         (top (q21-top snk ps 0 nil))
+         (h (car top)))
+    (cat "n=" (str (length top)) "," (str (vec-ref h 0)) "," (str (int (vec-ref h 1))))))
+
+;; Q22
+(def- q22-cc-mask ((xs (list i64)) (v !u8-vec)) -> u8-vec
+  (if (null xs) v (q22-cc-mask (cdr xs) (u8-vec-set v (car xs) 1))))
+
+(def- q22-has-o ((ock i64-vec) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i 1500000) v (q22-has-o ock (fx+ i 1) (u8-vec-set v (i64-vec-ref ock i) 1))))
+
+(def- q22-avg ((cbal f64-vec) (ccc i32-vec) (cc-ok u8-vec) (i i64) (sm f64) (cnt i64)) -> f64
+  (if (fx>= i 150000) (f64/ sm (f64 cnt))
+    (let ((b (f64-vec-ref cbal i)))
+      (if (and (f64> b 0.0) (not (fx= (u8-vec-ref cc-ok (i32-vec-ref ccc i)) 0)))
+        (q22-avg cbal ccc cc-ok (fx+ i 1) (f64+ sm b) (fx+ cnt 1))
+        (q22-avg cbal ccc cc-ok (fx+ i 1) sm cnt)))))
+
+(def- q22-agg ((cbal f64-vec) (ccc i32-vec) (cc-ok u8-vec) (has-o u8-vec) (avg-b f64) (i i64)
+               (cnt !i64-vec) (tot !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i 150000) (cons cnt tot)
+    (let ((cc (i32-vec-ref ccc i)))
+      (if (and (fx= (u8-vec-ref has-o i) 0) (not (fx= (u8-vec-ref cc-ok cc) 0)) (f64> (f64-vec-ref cbal i) avg-b))
+        (q22-agg cbal ccc cc-ok has-o avg-b (fx+ i 1)
+                 (i64-vec-set cnt cc (fx+ (i64-vec-ref cnt cc) 1))
+                 (f64-vec-set tot cc (f64+ (f64-vec-ref tot cc) (f64-vec-ref cbal i))))
+        (q22-agg cbal ccc cc-ok has-o avg-b (fx+ i 1) cnt tot)))))
+
+(def- tpch-q22 ((db TpchSf1)) -> str !actors
+  (let* ((cc-ok (q22-cc-mask (list 13 17 18 23 29 30 31) (u8-vec-make 40 0)))
+         (has-o (q22-has-o (tpchsf1-o-ck db) 0 (u8-vec-make 150000 0)))
+         (avg-b (q22-avg (tpchsf1-c-bal db) (tpchsf1-c-cc db) cc-ok 0 0.0 0))
+         (res (q22-agg (tpchsf1-c-bal db) (tpchsf1-c-cc db) cc-ok has-o avg-b 0 (i64-vec-make 40 0) (s/dw-make-f64-vec-mut 40 0.0))))
+    (cat "n=7,13," (str (i64-vec-ref (car res) 13)) "," (str (f64-vec-ref (cdr res) 13)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. TPC-H SF10 (60,000,000 rows!) Q6 & Q1 (8 parallel workers)
+;; ---------------------------------------------------------------------------
+
+(def- sf10-fill ((lo i64) (j i64) (n i64) (qt !i32-vec) (ep !f64-vec) (dc !f64-vec)
+                 (sd !i32-vec) (rf !i32-vec) (ls !i32-vec)) -> (tuple i32-vec f64-vec f64-vec i32-vec i32-vec i32-vec)
+  (if (fx>= j n) (vec qt ep dc sd rf ls)
+    (let* ((i (fx+ lo j)) (ok (fx/ i 4)) (q (fx+ 1 (fxmod i 50))) (pk (fxmod (fx+ (fx* i 31) 7) 1000)))
+      (sf10-fill lo (fx+ j 1) n
+                 (i32-vec-set qt j q)
+                 (f64-vec-set ep j (f64* (f64 q) (f64+ 100.0 (f64* (f64 pk) 0.5))))
+                 (f64-vec-set dc j (f64* (f64 (fxmod i 11)) 0.01))
+                 (i32-vec-set sd j (fx+ (fx+ (fxmod ok 2500) 1) (fxmod i 120)))
+                 (i32-vec-set rf j (fxmod i 3))
+                 (i32-vec-set ls j (fxmod i 2))))))
+
+(def- sf10-q1-lp ((ep f64-vec) (dc f64-vec) (sd i32-vec) (rf i32-vec) (ls i32-vec)
+                  (i i64) (n i64) (cnt !i64-vec) (rev !f64-vec)) -> (pair i64-vec f64-vec)
+  (cond
+    ((fx>= i n) (cons cnt rev))
+    ((fx<= (i32-vec-ref sd i) 2400)
+     (let ((b (fx+ (fx* (i32-vec-ref rf i) 2) (i32-vec-ref ls i)))
+           (rv (f64* (f64-vec-ref ep i) (f64- 1.0 (f64-vec-ref dc i)))))
+       (sf10-q1-lp ep dc sd rf ls (fx+ i 1) n
+                   (i64-vec-set cnt b (fx+ (i64-vec-ref cnt b) 1))
+                   (f64-vec-set rev b (f64+ (f64-vec-ref rev b) rv)))))
+    (t (sf10-q1-lp ep dc sd rf ls (fx+ i 1) n cnt rev))))
+
+(def- run-sf10-60m-t8 () -> i64 (!io !actors)
+  (let* ((chunks (par8-map 60000000
+                   (lambda ((lo i64) (hi i64))
+                     (let ((n (fx- hi lo)))
+                       (sf10-fill lo 0 n (i32-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0) (s/dw-make-f64-vec-mut n 0.0)
+                                  (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0))))))
+         (_b6 (bench-q "SF10" "Q6_60M"
+                (let ((rs (pmap (lambda ((c (tuple i32-vec f64-vec f64-vec i32-vec i32-vec i32-vec)))
+                                  (q6-chunk-lp (vec-ref c 3) (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) 0 (i32-vec-len (vec-ref c 3)) 0.0))
+                                chunks)))
+                  (str (fold (lambda ((a f64) (v f64)) (f64+ a v)) 0.0 rs)))))
+         (_b1 (bench-q "SF10" "Q1_60M"
+                (let* ((rs (pmap (lambda ((c (tuple i32-vec f64-vec f64-vec i32-vec i32-vec i32-vec)))
+                                   (sf10-q1-lp (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4) (vec-ref c 5)
+                                               0 (i32-vec-len (vec-ref c 3)) (i64-vec-make 6 0) (s/dw-make-f64-vec-mut 6 0.0)))
+                                 chunks))
+                       (c0 (fold (lambda ((a i64) (p (pair i64-vec f64-vec))) (fx+ a (i64-vec-ref (car p) 0))) 0 rs))
+                       (r0 (fold (lambda ((a f64) (p (pair i64-vec f64-vec))) (f64+ a (f64-vec-ref (cdr p) 0))) 0.0 rs)))
+                  (cat "0,0," (str c0) "," (str r0))))))
+    0))
+
+;; Main Wave 5B benchmark driver (Windows 2M + HLL 6M + ALL 22 TPC-H SF1 + SF10 60M)!
+(def main () -> i64 (!io !actors)
+  (let* ((wdat (fill-win-loop 0 2000000 (i64-vec-make 2000000 0) (i64-vec-make 2000000 0) (s/dw-make-f64-vec-mut 2000000 0.0)))
+         (_bw1 (bench-q "WIN" "W5B_WIN_ROWNUM_SUM_2M"
+                 (let ((pr (run-win-rn-sum-t8 (vec-ref wdat 0) (vec-ref wdat 1) (vec-ref wdat 2))))
+                   (cat (str (car pr)) "," (str (cdr pr))))))
+         (_bw2 (bench-q "WIN" "W5B_WIN_MOVAVG_2M"
+                 (str (run-win-mavg-t8 (vec-ref wdat 0) (vec-ref wdat 1) (vec-ref wdat 2)))))
+         (db (build-tpch-sf1))
+         (_bh (bench-q "SKETCH" "W5B_HLL_DISTINCT_6M" (str (run-hll-6m-t8 (tpchsf1-l-pk db)))))
+         (_q1 (bench-q "TPCH" "Q1" (tpch-q1 db)))
+         (_q2 (bench-q "TPCH" "Q2" (tpch-q2 db)))
+         (_q3 (bench-q "TPCH" "Q3" (tpch-q3 db)))
+         (_q4 (bench-q "TPCH" "Q4" (tpch-q4 db)))
+         (_q5 (bench-q "TPCH" "Q5" (tpch-q5 db)))
+         (_q6 (bench-q "TPCH" "Q6" (tpch-q6 db)))
+         (_q7 (bench-q "TPCH" "Q7" (tpch-q7 db)))
+         (_q8 (bench-q "TPCH" "Q8" (tpch-q8 db)))
+         (_q9 (bench-q "TPCH" "Q9" (tpch-q9 db)))
+         (_q10 (bench-q "TPCH" "Q10" (tpch-q10 db)))
+         (_q11 (bench-q "TPCH" "Q11" (tpch-q11 db)))
+         (_q12 (bench-q "TPCH" "Q12" (tpch-q12 db)))
+         (_q13 (bench-q "TPCH" "Q13" (tpch-q13 db)))
+         (_q14 (bench-q "TPCH" "Q14" (tpch-q14 db)))
+         (_q15 (bench-q "TPCH" "Q15" (tpch-q15 db)))
+         (_q16 (bench-q "TPCH" "Q16" (tpch-q16 db)))
+         (_q17 (bench-q "TPCH" "Q17" (tpch-q17 db)))
+         (_q18 (bench-q "TPCH" "Q18" (tpch-q18 db)))
+         (_q19 (bench-q "TPCH" "Q19" (tpch-q19 db)))
+         (_q20 (bench-q "TPCH" "Q20" (tpch-q20 db)))
+         (_q21 (bench-q "TPCH" "Q21" (tpch-q21 db)))
+         (_q22 (bench-q "TPCH" "Q22" (tpch-q22 db)))
+         (_sf10 (run-sf10-60m-t8)))
+    0))

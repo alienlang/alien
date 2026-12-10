@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln -- BugSwarm Rounds 75/77 (Opus-Rev2) sanitizer-compiler regression.
+;;;
+;;; ed588b22 replaced the hard-coded internal clang path of the ML sanitizer gates with ALIEN_ML_SAN_CC, then clang
+;;; on PATH, but used whichever it found without checking that its sanitizer runtime links. A clang without
+;;; compiler-rt (the system clang on many hosts) or a stale ALIEN_ML_SAN_CC turned gates that used to [SKIP], fall
+;;; back to a plain build, or pass with the old clang into hard failures: m12_bh10 gate 5 ("'sanitizer/asan_interface.h'
+;;; file not found"), m10_infer_perf gate 9b, the m9_q4_bitident_r14 clang builds, the m8_bug_swarm_r1 [6/6] runtime
+;;; suites, the m10_shm_ipc TSan ring stress, m10_ml_pool_stress gates 2 and 3, the m9_c11cuda_r13 ASan/TSan daemons
+;;; and m7_mixed_prec gate M7-2b. ml.runtime_build san-cc-for now probes each candidate (compile, link and run
+;;; with the gate's own flags) and those gates report [SKIP] or build plainly when no candidate works.
+;;;
+;;; R77 (review of R75): san-cc-for reused one fixed probe binary path and never removed it, so a second call in the
+;;; same tmpdir ran the first call's binary for a candidate that exited 0 without writing one (and selected it), and
+;;; every call left san_cc_probe{,.c} behind; an empty tmpdir wrote both into the CWD and always returned ""; a bare
+;;; ALIEN_ML_SAN_CC name on PATH was ignored.
+;;;
+;;; Checks: a broken ALIEN_ML_SAN_CC is never selected; a working ALIEN_ML_SAN_CC is preferred over PATH clang;
+;;; m12_bh10_cuda_plan_cublaslt_test.aln passes with a broken ALIEN_ML_SAN_CC (it failed gate 5 before the fix); a
+;;; candidate that writes no probe binary is never selected, even by a second call after a working one; no
+;;; san_cc_probe file outlives a call; an empty or missing tmpdir never touches the CWD and still finds a working
+;;; compiler; and a bare ALIEN_ML_SAN_CC name resolves through PATH.
+;;; Run from the repo root (needs /bin/sh, cc and gcc):
+;;;   build/alien-run --lib-dir lib tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Raises a tagged failure unless ok holds.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "R75 sanitizer-cc: " label))))
+
+;; Writes an owner-only executable /bin/sh script and returns its path.
+(def- write-script! ((dir str) (name str) (body str)) -> str (!fs !exec)
+  (let* ((path (sh/path-join dir name))
+         (_w (write-file path (cat "#!/bin/sh\n" body)))
+         (ch (sh/exec-cmd (list "chmod" "700" path) "")))
+    (if (= (at ch 0) 0) path (error (cat "chmod failed for " path)))))
+
+;; /bin/sh body of a compiler wrapper that drops the sanitizer flags and runs cc, so it works wherever cc does.
+(def- plain-cc-body () -> str
+  (cat "for a do\n  shift\n  case \"$a\" in -fsanitize=*|-fno-sanitize-recover=*) ;;\n"
+       "    *) set -- \"$@\" \"$a\" ;;\n  esac\ndone\nexec cc \"$@\"\n"))
+
+;; Value of the "key=" line of child output lines, or "?" when the child printed none.
+(def- field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "?")
+    ((s/starts-with (car lines) (cat key "=")) (sub (car lines) (+ (len key) 1) (len (car lines))))
+    (t (field (cdr lines) key))))
+
+;; Runs this file's child mode with env-pairs from directory cwd (absolute paths under the repo root, so any cwd
+;; works) and returns its stdout lines.
+(def- child-run ((root str) (cwd str) (env (list (pair str str))) (mode str)) -> (list str) !exec
+  (let ((r (sh/exec-in-dir cwd env
+                           (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                 (sh/path-join root "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln") "--" mode)
+                           "")))
+    (if (= (at r 0) 0) (s/split-lines (at r 1)) (error (cat "child " mode " failed: " (at r 2))))))
+
+;; Runs the probe mode with ALIEN_ML_SAN_CC set to cc and returns the compiler it selected.
+(def- child-probe ((root str) (dir str) (cc str)) -> str !exec
+  (field (child-run root dir (list (cons "ALIEN_ML_SAN_CC" cc)) "probe") "cc"))
+
+;; The san_cc_probe* names among directory entries es, in order.
+(def- probe-names ((es (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null es) (reverse acc))
+    ((s/starts-with (car es) "san_cc_probe") (probe-names (cdr es) (cons (car es) acc)))
+    (t (probe-names (cdr es) acc))))
+
+;; Comma-separated san_cc_probe* entries of dir, or "clean" when there are none.
+(def- leftovers ((dir str)) -> str !fs-ro
+  (let ((left (probe-names (sys-readdir dir) nil)))
+    (if (null left) "clean" (string-join left ","))))
+
+;; Probe mode: prints the ASan+UBSan compiler san-cc-for selects in a private scratch directory.
+(def- probe-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tmp (sh/mktemp-dir "r75-san-probe"))
+         (cc (rb/san-cc-for (list "-fsanitize=address,undefined") tmp)))
+    (sh/rm-rf tmp)
+    (print (cat "cc=" cc))
+    0))
+
+;; Probe mode: an ASan+UBSan then a TSan san-cc-for call in one private scratch directory, printing each selected
+;; compiler and the san_cc_probe files left after each call.
+(def- probe-twice-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tmp (sh/mktemp-dir "r77-san-twice"))
+         (cc1 (rb/san-cc-for (list "-fsanitize=address,undefined") tmp))
+         (left1 (leftovers tmp))
+         (cc2 (rb/san-cc-for (list "-fsanitize=thread") tmp))
+         (left2 (leftovers tmp)))
+    (sh/rm-rf tmp)
+    (print (cat "cc1=" cc1 "\nleft1=" left1 "\ncc2=" cc2 "\nleft2=" left2))
+    0))
+
+;; Probe mode: san-cc-for with an empty and with a missing tmpdir, printing the selected compilers and the
+;; san_cc_probe files left in the current directory.
+(def- probe-cwd-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc-empty (rb/san-cc-for (list "-fsanitize=address,undefined") ""))
+         (cc-missing (rb/san-cc-for (list "-fsanitize=address,undefined") "no-such-dir/sub")))
+    (print (cat "cc-empty=" cc-empty "\ncc-missing=" cc-missing "\nleft=" (leftovers ".")))
+    0))
+
+;; A broken candidate is skipped and a working one (a wrapper that drops sanitizer flags) wins over PATH clang.
+(def- test-selection! ((root str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((broken (write-script! dir "broken-cc" "exit 1\n"))
+         (wrapper (write-script! dir "plain-cc" (plain-cc-body))))
+    (check "a broken ALIEN_ML_SAN_CC is never selected" (not (equal (child-probe root dir broken) broken)))
+    (if (null (sh/which "cc"))
+      (print "[SKIP] R75 working ALIEN_ML_SAN_CC preference: cc not found")
+      (check "a working ALIEN_ML_SAN_CC is preferred" (equal (child-probe root dir wrapper) wrapper)))
+    (print "  [OK] san-cc-for probes candidates: broken ALIEN_ML_SAN_CC skipped, working one preferred")
+    t))
+
+;; R77: a candidate that exits 0 without writing the probe binary is never selected, not even by a second call in the
+;; same tmpdir after a call that built a working probe binary there, and no san_cc_probe file outlives a call.
+(def- test-two-calls! ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((noop (write-script! dir "noop-cc" "exit 0\n"))
+         (half (write-script! dir "noop-tsan-cc"
+                 (cat "for a do case \"$a\" in -fsanitize=thread) exit 0 ;; esac; done\n" (plain-cc-body))))
+         (n (child-run root dir (list (cons "ALIEN_ML_SAN_CC" noop)) "probe-twice"))
+         (h (child-run root dir (list (cons "ALIEN_ML_SAN_CC" half)) "probe-twice")))
+    (check "a no-op ALIEN_ML_SAN_CC is never selected by the first call" (not (equal (field n "cc1") noop)))
+    (check "a no-op ALIEN_ML_SAN_CC is never selected by the second call" (not (equal (field n "cc2") noop)))
+    (check "a second call never selects a candidate that wrote no probe binary" (not (equal (field h "cc2") half)))
+    (check "no san_cc_probe file is left after either call"
+           (and (equal (field n "left1") "clean") (equal (field n "left2") "clean")
+                (equal (field h "left1") "clean") (equal (field h "left2") "clean")))
+    (if (null (sh/which "cc"))
+      (print "[SKIP] R77 two-call stale-binary trigger (first call selects the wrapper): cc not found")
+      (check "the first call selects the half-working wrapper (the stale-binary precondition)" (equal (field h "cc1") half)))
+    (print "  [OK] san-cc-for never reuses a stale probe binary and leaves no san_cc_probe file behind")
+    t))
+
+;; R77: an empty or missing tmpdir probes in a private directory (never the CWD) and still selects a working
+;; ALIEN_ML_SAN_CC, and a bare ALIEN_ML_SAN_CC name resolves through PATH like a command.
+(def- test-tmpdir-and-bare-name! ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((wrapper (write-script! dir "plain-cc" (plain-cc-body)))
+         (cwd (sh/path-join dir "cwd"))
+         (_mk (sh/mkdir-p cwd))
+         (c (child-run root cwd (list (cons "ALIEN_ML_SAN_CC" wrapper)) "probe-cwd"))
+         (bare (write-script! dir "r77-bare-cc" (plain-cc-body)))
+         (path (cat dir ":" (sh/getenv-or "PATH" "/usr/bin:/bin")))
+         (b (child-run root dir (list (cons "ALIEN_ML_SAN_CC" "r77-bare-cc") (cons "PATH" path)) "probe")))
+    (check "an empty or missing tmpdir leaves no san_cc_probe file in the CWD" (equal (field c "left") "clean"))
+    (if (null (sh/which "cc"))
+      (print "[SKIP] R77 empty/missing tmpdir selection and bare ALIEN_ML_SAN_CC: cc not found")
+      (progn
+        (check "an empty tmpdir still selects a working ALIEN_ML_SAN_CC" (equal (field c "cc-empty") wrapper))
+        (check "a missing tmpdir still selects a working ALIEN_ML_SAN_CC" (equal (field c "cc-missing") wrapper))
+        (check "a bare ALIEN_ML_SAN_CC name resolves through PATH" (equal (field b "cc") bare))))
+    (print "  [OK] san-cc-for: empty/missing tmpdir probes privately (CWD untouched); bare ALIEN_ML_SAN_CC uses PATH")
+    t))
+
+;; m12_bh10 gate 5 falls back instead of failing when ALIEN_ML_SAN_CC names a compiler that cannot build sanitizers.
+(def- test-m12-fallback! ((dir str)) -> bool (!io !fs !exec)
+  (let* ((broken (sh/path-join dir "broken-cc"))
+         (r (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" broken))
+                         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m12_bh10_cuda_plan_cublaslt_test.aln")
+                         "")))
+    (check (cat "m12_bh10 with a broken ALIEN_ML_SAN_CC: " (at r 1) (at r 2))
+           (and (= (at r 0) 0) (s/contains (at r 1) "M12_BH10_CUDA_PLAN_PASSED")))
+    (print "  [OK] m12_bh10 passes with a broken ALIEN_ML_SAN_CC (sanitizer build skipped or probed clang used)")
+    t))
+
+;; Runs every check in a private scratch directory, or one probe mode for child runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((argv (sys-argv)))
+    (cond
+      ((not (null (member "probe-twice" argv))) (probe-twice-main))
+      ((not (null (member "probe-cwd" argv))) (probe-cwd-main))
+      ((not (null (member "probe" argv))) (probe-main))
+      (t
+       (let* ((root (let ((c (sh/cwd))) (if (null c) (error "cannot read the current directory (run from the repo root)") c)))
+              (dir (sh/mktemp-dir "r75-san-cc"))
+              (res (xa-try (lambda ()
+                             (test-selection! root dir)
+                             (test-two-calls! root dir)
+                             (test-tmpdir-and-bare-name! root dir)
+                             (test-m12-fallback! dir)))))
+         (sh/rm-rf dir)
+         (if (eq (at res 0) 'ok)
+           (progn (print "M13_BUG_SWARM_OPUS_REV2_R75_PASSED") 0)
+           (error (cat "M13_BUG_SWARM_OPUS_REV2_R75 FAILED: " (str (at res 1))))))))))

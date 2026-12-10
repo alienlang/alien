@@ -1,0 +1,359 @@
+#!/usr/bin/env alien-run
+;;; Strict ten-step, all-logit TP=4 parity against the independent TP=1 PyTorch oracle.
+;;; Invariants: whole-step distributed graph capture is unavailable on this runtime, so requested
+;;; automatic mode 1 explicitly falls back to per-layer CUDA compute graphs with checked eager NCCL
+;;; (INFO llama3_mode="layer", llama3_mode_reason="distributed_graph_unavailable", 8 graphs on the
+;;; 4-layer scaled fixture). Mode 1 fallback, explicit mode 2 per-layer graphs, and mode 0 eager
+;;; must agree bit-for-bit on every rank, all four ranks must agree bit-for-bit, each rank must match
+;;; the TP=1 PyTorch oracle (tests/ml/m11_llama3_ref_pt.py: identical tokens, max |logit diff| < 5e-3),
+;;; batch-4 distinct prompts must match their B=1 references, mismatched TP inputs must fail closed
+;;; with ERR_DIST_SCHEDULE_MISMATCH, and runtime handles/blobs/graphs must return to zero.
+;;; Run on a 4-GPU CUDA host (under GPU lock):
+;;;   build/alien --lib-dir lib --file tests/ml/m11_llama3_70b_tp4_test.aln --out-elf /path/to/m11
+;;;   /path/to/m11 --call main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+
+;; Turns a failed operation into a test failure with its label and daemon response.
+(def- must ((label str) (result (pair sym any))) -> any
+  (if (eq (car result) 'ok) (cdr result) (error (cat label " failed. " (str (cdr result))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error label)))
+
+;; Reads a flag value with a default for the parent and its re-executed ranks.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond
+    ((null args) fallback)
+    ((equal (car args) key)
+     (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+    (t (opt (cdr args) key fallback))))
+
+;; Validates integral configuration values before bootstrapping NCCL.
+(def- require-int ((label str) (value str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict value)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi))
+      n
+      (error (cat "invalid " label " " value)))))
+
+;; Formats every BF16 value as a round-trippable decimal in vocabulary order.
+(def- logits-columns ((xs f32-vec) (i i64) (columns (list str))) -> (list str)
+  (if (fx< i 0)
+    columns
+    (logits-columns xs (fx- i 1) (cons (str (f32-vec-ref xs i)) columns))))
+
+;; Collects the sampled token and every logit at each of ten autoregressive steps.
+(def- trace ((sess rt/RtSession) (graphs i64) (step i64) (rows (list str)))
+  -> str (!io !fs-ro !net !try)
+  (if (fx= step 10)
+    (cat (string-join (reverse rows) "\n") "\n")
+    (let* ((stats (must "decode" (l3/l3-run! sess 1)))
+           (token (nth 4 stats))
+           (handle (must "logits handle" (l3/l3-logits! sess)))
+           (logits (must "download logits" (rt/rt-download-bf16 sess handle))))
+      (check "unexpected rank graph count" (fx= (nth 3 stats) graphs))
+      (check "unexpected vocabulary extent" (fx= (f32-vec-len logits) 1024))
+      (trace sess graphs (fx+ step 1)
+        (cons (string-join (cons (str step) (cons (str token) (logits-columns logits 1023 nil))) "\t")
+              rows)))))
+
+;; Inspects runtime counters after model and process-group cleanup.
+(def- check-no-leaks ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let ((info (must "runtime info" (rt/rt-info sess))))
+    (check "Llama TP model remained open" (eq (car (l3/l3-info! sess)) 'err))
+    (check "runtime leaked handles" (equal (get-or info "active_handles" "") "0"))
+    (check "runtime leaked blobs" (equal (get-or info "active_blobs" "") "0"))
+    (check "runtime leaked ordinary CUDA graphs" (equal (get-or info "live_graphs" "") "0"))))
+
+;; Opens a fresh scaled fixture in graph mode `mode` with space for the final mismatch probe.
+(def- open-fixture ((sess rt/RtSession) (pg i64) (mode i64)) -> any (!io !net !try)
+  (must "open scaled model" (l3/l3-open-mode! sess pg "scaled" 1 11 mode "fixture"))
+  (must "initial token" (l3/l3-reset! sess 0 (list 1))))
+
+;; Reads an INFO string field.
+(def- info-str ((sess rt/RtSession) (key str)) -> str (!io !net !try)
+  (get-or (must "runtime info" (rt/rt-info sess)) key ""))
+
+;; Resolves the runtime daemon from --runtime, ALIEN_ML_RT_BIN, ALIEN_ML_RT, or the source-keyed builder.
+(def- resolve-rt-bin ((explicit str)) -> str (!fs !fs-ro !exec)
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN"))
+        (env-rt (sh/getenv "ALIEN_ML_RT")))
+    (cond
+      ((fx> (len explicit) 0) explicit)
+      ((and (stringp env-bin) (fx> (len env-bin) 0)) env-bin)
+      ((and (stringp env-rt) (fx> (len env-rt) 0)) env-rt)
+      (t (must "build daemon" (rt/rt-build-daemon "." nil))))))
+
+;; Formats row `base / 1024` of a [batch, 1024] logits download in vocabulary order.
+(def- row-columns ((xs f32-vec) (base i64) (i i64) (columns (list str))) -> (list str)
+  (if (fx< i 0)
+    columns
+    (row-columns xs base (fx- i 1) (cons (str (f32-vec-ref xs (fx+ base i))) columns))))
+
+;; Runs ten single-step decodes of a batch-4 model; returns (stats . logits) per step, oldest first.
+(def- batch-steps ((sess rt/RtSession) (step i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+  (if (fx= step 10)
+    (reverse acc)
+    (let* ((stats (must "batch-4 decode" (l3/l3-run! sess 1)))
+           (handle (must "batch-4 logits handle" (l3/l3-logits! sess)))
+           (logits (must "batch-4 logits" (rt/rt-download-bf16 sess handle))))
+      (check "unexpected batch-4 logits extent" (fx= (f32-vec-len logits) 4096))
+      (check "batch-4 run did not return four tokens" (fx= (length stats) 8))
+      (batch-steps sess (fx+ step 1) (cons (cons stats logits) acc)))))
+
+;; Formats row r of a batch-4 run as a trace ("step, token, 1024 logits" per line, like `trace`).
+(def- batch-row-trace ((steps (list any)) (r i64) (step i64) (rows (list str))) -> str
+  (if (null steps)
+    (cat (string-join (reverse rows) "\n") "\n")
+    (let* ((stats (car (car steps)))
+           (logits (cdr (car steps))))
+      (batch-row-trace (cdr steps) r (fx+ step 1)
+        (cons (string-join (cons (str step) (cons (str (nth (fx+ 4 r) stats)) (row-columns logits (fx* r 1024) 1023 nil)))
+                           "\t")
+              rows)))))
+
+;; True iff none of the compute override knobs is set (default plan uses L3, fused QKV/GU, and fast norm).
+(def- default-compute-knobs-p () -> bool (!io !exec)
+  (and (equal (sh/getenv-or "ALIEN_ML_LLAMA3_GEMM" "") "") (equal (sh/getenv-or "ALIEN_ML_LLAMA3_FUSE" "") "")
+       (equal (sh/getenv-or "ALIEN_ML_LLAMA3_FAST_NORM" "") "") (equal (sh/getenv-or "ALIEN_ML_LLAMA3_L3_SPLITS" "") "")))
+
+;; Collects a B=1 per-layer graph trace of the scaled fixture from `token` as a batch-4 per-row reference.
+(def- b1-trace ((sess rt/RtSession) (pg i64) (token i64) (graphs i64)) -> str (!io !fs-ro !net !try)
+  (must "open B=1 reference model" (l3/l3-open-mode! sess pg "scaled" 1 11 1 "fixture"))
+  (must "B=1 reference token" (l3/l3-reset! sess 0 (list token)))
+  (let ((t (trace sess graphs 0 nil)))
+    (must "close B=1 reference model" (l3/l3-close! sess))
+    (check-no-leaks sess)
+    t))
+
+;; Exercises a batch of four distinct prompts (first tokens 1, 2, 3, 1) through the batched decode path
+;; (L3 W4A16 GEMM, fused QKV + strided RoPE + row split, fused gate|up + strided SwiGLU, fused residual
+;; RMSNorm, and paged attention). Rows 0 and 3 must be bit-identical, rows 1/2 must differ from row 0,
+;; and the coordinator checks rows 0/3 against the oracle and rows 1/2 against B=1 traces.
+(def- exercise-batch4 ((sess rt/RtSession) (pg i64) (rank i64) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (check "could not emit B=1 token-2 reference"
+    (sh/write-atomic (sh/path-join dir (cat "b1t2-rank-" (str rank) ".tsv")) (b1-trace sess pg 2 8) 384))
+  (check "could not emit B=1 token-3 reference"
+    (sh/write-atomic (sh/path-join dir (cat "b1t3-rank-" (str rank) ".tsv")) (b1-trace sess pg 3 8) 384))
+  (must "open batch-4 scaled model" (l3/l3-open-mode! sess pg "scaled" 4 11 1 "fixture"))
+  (check "batch-4 fallback mode mismatch" (equal (info-str sess "llama3_mode") "layer"))
+  (check "batch-4 fallback reason mismatch" (equal (info-str sess "llama3_mode_reason") "distributed_graph_unavailable"))
+  (must "batch-4 initial tokens" (l3/l3-reset! sess 0 (list 1 2 3 1)))
+  (let ((plan (info-str sess "llama3_gemm")))
+    (print-err (cat "RANK " (str rank) " batch-4 llama3_gemm=" plan))
+    (check (cat "batch-4 model did not take the default L3 / fused / fast-norm path: " plan)
+      (or (not (default-compute-knobs-p)) (and (s/starts-with plan "l3:") (s/contains plan "|fuse=qkv+gu|norm=fast")))))
+  (let ((steps (batch-steps sess 0 nil)))
+    (check "batch-4 rows 0 and 3 (same prompt) are not bit-identical"
+      (equal (batch-row-trace steps 0 0 nil) (batch-row-trace steps 3 0 nil)))
+    (check "batch-4 rows 1 / 2 equal row 0 although their prompts differ"
+      (and (not (equal (batch-row-trace steps 0 0 nil) (batch-row-trace steps 1 0 nil)))
+           (not (equal (batch-row-trace steps 0 0 nil) (batch-row-trace steps 2 0 nil)))))
+    (check "could not emit batch-4 traces"
+      (and (sh/write-atomic (sh/path-join dir (cat "b4-rank-" (str rank) "-row-0.tsv")) (batch-row-trace steps 0 0 nil) 384)
+           (sh/write-atomic (sh/path-join dir (cat "b4-rank-" (str rank) "-row-1.tsv")) (batch-row-trace steps 1 0 nil) 384)
+           (sh/write-atomic (sh/path-join dir (cat "b4-rank-" (str rank) "-row-2.tsv")) (batch-row-trace steps 2 0 nil) 384)
+           (sh/write-atomic (sh/path-join dir (cat "b4-rank-" (str rank) "-row-3.tsv")) (batch-row-trace steps 3 0 nil) 384))))
+  (must "close batch-4 model" (l3/l3-close! sess))
+  (check-no-leaks sess))
+
+;; Checks mode 1 fallback (per-layer graphs with unavailable whole-step reason), explicit mode 2 per-layer
+;; graphs, mode 0 eager, multi-step replay, optional checkpoint load, batch-4, and mismatch rejection.
+(def- exercise-rank ((sess rt/RtSession) (pg i64) (rank i64) (dir str) (checkpoint str))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (open-fixture sess pg 1)
+  (if (fx= rank 0)
+    (check "one rank can reject a duplicate init without entering a collective"
+      (eq (car (l3/l3-open! sess pg "scaled" 1 1 t "")) 'err))
+    nil)
+  (let* ((mode (info-str sess "llama3_mode"))
+         (reason (info-str sess "llama3_mode_reason"))
+         (_m (check (cat "expected layer fallback for mode 1, got " mode) (equal mode "layer")))
+         (_r (check (cat "expected distributed_graph_unavailable reason, got " reason)
+                    (equal reason "distributed_graph_unavailable")))
+         (graph-trace (trace sess 8 0 nil)))
+    (print-err (cat "RANK " (str rank) " mode=" mode " reason=" reason
+                    " (whole-step distributed graph unavailable; per-layer graphs with checked NCCL active)"))
+    ;; One 10-step LLAMA3_RUN must reproduce step 9 of the ten 1-step runs bit for bit (token and all logits).
+    (must "reset for the 10-step run" (l3/l3-reset! sess 0 (list 1)))
+    (let* ((stats (must "10-step decode" (l3/l3-run! sess 10)))
+           (handle (must "10-step logits handle" (l3/l3-logits! sess)))
+           (logits (must "10-step logits" (rt/rt-download-bf16 sess handle)))
+           (row (string-join (cons "9" (cons (str (nth 4 stats)) (logits-columns logits 1023 nil))) "\t")))
+      (check "one 10-step LLAMA3_RUN differs from step 9 of ten 1-step runs" (s/contains graph-trace (cat "\n" row "\n"))))
+    (check "could not emit rank trace"
+      (sh/write-atomic (sh/path-join dir (cat "rank-" (str rank) ".tsv")) graph-trace 384))
+    (must "close graph model" (l3/l3-close! sess))
+    (check-no-leaks sess)
+    (if (equal checkpoint "")
+      nil
+      (progn
+        (must "open scaled checkpoint" (l3/l3-open! sess pg "scaled" 1 2 t checkpoint))
+        (must "checkpoint reset" (l3/l3-reset! sess 0 (list 1)))
+        (must "checkpoint first token" (l3/l3-run! sess 1))
+        (must "checkpoint prompt continuation" (l3/l3-input! sess (list 2)))
+        (must "checkpoint second token" (l3/l3-run! sess 1))
+        (must "close checkpoint" (l3/l3-close! sess))
+        (check-no-leaks sess)))
+    (exercise-batch4 sess pg rank dir)
+    (open-fixture sess pg 2)
+    (check "forced per-layer graph mode" (equal (info-str sess "llama3_mode") "layer"))
+    (check "forced per-layer graph reason" (equal (info-str sess "llama3_mode_reason") "layer_graphs_requested"))
+    (let ((layer-trace (trace sess 8 0 nil)))
+      (check "mode 1 fallback and explicit mode 2 per-layer graphs differ" (equal graph-trace layer-trace))
+      (must "close per-layer graph model" (l3/l3-close! sess))
+      (check-no-leaks sess)
+      (open-fixture sess pg 0)
+      (check "eager mode" (equal (info-str sess "llama3_mode") "eager"))
+      (check "eager mode reason" (equal (info-str sess "llama3_mode_reason") "eager"))
+      (let ((eager-trace (trace sess 0 0 nil)))
+        (check "per-layer graphs and eager differ (same NCCL sums: must be bit-identical)" (equal layer-trace eager-trace))
+        (check "could not emit eager trace"
+          (sh/write-atomic (sh/path-join dir (cat "eager-rank-" (str rank) ".tsv")) eager-trace 384))))
+    (must "set rank-specific input" (l3/l3-input! sess (list (if (fx= rank 1) 257 1))))
+    (let* ((r (l3/l3-run! sess 1))
+           (detail (str (cdr r)))
+           (mismatch (s/contains detail "ERR_DIST_SCHEDULE_MISMATCH")))
+      ;; The first peer to detect divergence aborts the communicator. A slower peer may see the abort first.
+      (check (cat "mismatched TP input was not rejected on rank " (str rank) " " (str r))
+        (and (eq (car r) 'err)
+             (or mismatch (and (s/contains detail "ERR_DIST_NCCL")
+                               (s/contains detail "NCCL preflight hit an NCCL async error")))))
+      mismatch)))
+
+;; Owns one daemon per rank. Native SHM requires calls from the main thread
+;; outside xa-try. The daemon also exits if an assertion terminates its parent.
+(def- rank-main ((rank i64) (port i64) (dir str) (runtime str) (checkpoint str))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device runtime "cuda" rank)))
+         (pg (must "init NCCL" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port
+                                                (cat "llama3_tp4_parity_" (str port)) 20000))))
+    (must "enable SHM" (rt/rt-enable-fast-ipc! sess))
+    (let ((mismatch (exercise-rank sess pg rank dir checkpoint)))
+      (must "close eager model" (l3/l3-close! sess))
+      (must "destroy NCCL group" (rt/rt-dist-destroy sess pg))
+      (check-no-leaks sess)
+      (check "daemon shutdown failed" (fx= (must "stop CUDA daemon" (rt/rt-stop sess)) 0))
+      (print (cat "RANK " (str rank) " TP4 SHM graph/eager parity PASS, handles=0 blobs=0"
+                  (if mismatch " TP4_INPUT_MISMATCH_CONFIRMED" "")))
+      0)))
+
+;; Starts four worker processes before waiting for any NCCL rank.
+(def- spawn-ranks ((self str) (port i64) (dir str) (runtime str) (checkpoint str) (rank i64)
+                   (workers (list i64))) -> (list i64) !exec
+  (if (fx= rank 4)
+    (reverse workers)
+    (let ((worker (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                    "--dir" dir "--runtime" runtime "--checkpoint-prefix" checkpoint))))
+      (spawn-ranks self port dir runtime checkpoint (fx+ rank 1) (cons worker workers)))))
+
+;; Reaps every worker before reporting any worker failure.
+(def- wait-ranks ((workers (list i64)) (outputs (list any))) -> (list any) !exec
+  (if (null workers)
+    (reverse outputs)
+    (let* ((p (car workers))
+           (msg (proc-read-line p))
+           (rc (proc-wait p)))
+      (wait-ranks (cdr workers) (cons (cons rc msg) outputs)))))
+
+;; Requires a successful process and emits its explicit validation result.
+(def- checked-process ((label str) (result any)) -> bool !io
+  (check (cat label " failed.\n" (at result 1) (at result 2)) (fx= (at result 0) 0))
+  (print (at result 1))
+  t)
+
+;; Runs the helper's full-logit comparison (identical tokens, max |diff| < 5e-3) and requires its PASS line.
+(def- oracle-compare ((python str) (helper str) (label str) (ref str) (file str)) -> bool (!io !fs-ro !exec !try)
+  (let ((comparison (sh/exec-cmd (list python helper "--compare" ref file) "")))
+    (print (cat "== " label))
+    (checked-process label comparison)
+    (check (cat "missing explicit PASS: " label) (s/contains (at comparison 1) "LLAMA3_TP4_PYTORCH_PARITY PASS"))))
+
+;; Validates every rank against the independent oracle and checks rank consensus.
+(def- compare-ranks ((python str) (helper str) (dir str) (ref str) (outputs (list any)) (rank i64))
+  -> bool (!io !fs-ro !exec !try)
+  (if (null outputs)
+    t
+    (let* ((res (car outputs))
+           (file (sh/path-join dir (cat "rank-" (str rank) ".tsv")))
+           (eager (sh/path-join dir (cat "eager-rank-" (str rank) ".tsv")))
+           (rank0 (sh/path-join dir "rank-0.tsv")))
+      (check (cat "rank " (str rank) " failed") (and (fx= (car res) 0) (stringp (cdr res))
+                                                     (s/contains (cdr res) "handles=0 blobs=0")))
+      (print (cdr res))
+      (check "ranks disagreed on logits or sampling" (or (fx= rank 0) (sh/files-equal-p rank0 file)))
+      (check "ranks disagreed on eager logits or sampling"
+        (or (fx= rank 0) (sh/files-equal-p (sh/path-join dir "eager-rank-0.tsv") eager)))
+      (oracle-compare python helper (cat "PyTorch vs graph rank " (str rank)) ref file)
+      (oracle-compare python helper (cat "PyTorch vs eager rank " (str rank)) ref eager)
+      ;; Same bound between the two Alien paths: identical tokens, max |logit diff| < 5e-3.
+      (oracle-compare python helper (cat "eager vs graph rank " (str rank)) eager file)
+      ;; Batch-4: ranks agree bit for bit on every row, and rank 0 matches the oracle and B=1 references.
+      (check "ranks disagreed on batch-4 rows"
+        (or (fx= rank 0)
+            (and (sh/files-equal-p (sh/path-join dir "b4-rank-0-row-0.tsv") (sh/path-join dir (cat "b4-rank-" (str rank) "-row-0.tsv")))
+                 (sh/files-equal-p (sh/path-join dir "b4-rank-0-row-1.tsv") (sh/path-join dir (cat "b4-rank-" (str rank) "-row-1.tsv")))
+                 (sh/files-equal-p (sh/path-join dir "b4-rank-0-row-2.tsv") (sh/path-join dir (cat "b4-rank-" (str rank) "-row-2.tsv")))
+                 (sh/files-equal-p (sh/path-join dir "b4-rank-0-row-3.tsv") (sh/path-join dir (cat "b4-rank-" (str rank) "-row-3.tsv"))))))
+      (if (fx= rank 0)
+        (progn
+          (oracle-compare python helper "PyTorch vs batch-4 row 0 (token 1)" ref (sh/path-join dir "b4-rank-0-row-0.tsv"))
+          (oracle-compare python helper "PyTorch vs batch-4 row 3 (token 1)" ref (sh/path-join dir "b4-rank-0-row-3.tsv"))
+          (oracle-compare python helper "B=1 token-2 trace vs batch-4 row 1" (sh/path-join dir "b1t2-rank-0.tsv")
+                          (sh/path-join dir "b4-rank-0-row-1.tsv"))
+          (oracle-compare python helper "B=1 token-3 trace vs batch-4 row 2" (sh/path-join dir "b1t3-rank-0.tsv")
+                          (sh/path-join dir "b4-rank-0-row-2.tsv")))
+        t)
+      (compare-ranks python helper dir ref (cdr outputs) (fx+ rank 1)))))
+
+;; Resolves an explicit Python path or finds its executable through the system tool lookup.
+(def- resolve-python () -> str (!fs-ro !exec)
+  (let* ((name (sh/getenv-or "PYTHON3" "python3"))
+         (python (if (s/contains name "/") (if (sh/exec-p name) name nil) (sh/which name))))
+    (if (stringp python) python (error (cat "PyTorch interpreter missing " name)))))
+
+;; Requires an actual schedule mismatch, not merely independent NCCL transport errors on every peer.
+(def- mismatch-confirmed? ((outputs (list any))) -> bool
+  (if (null outputs)
+    nil
+    (let ((text (cdr (car outputs))))
+      (or (and (stringp text) (s/contains text "TP4_INPUT_MISMATCH_CONFIRMED"))
+          (mismatch-confirmed? (cdr outputs))))))
+
+;; Runs the one-GPU oracle before any four-rank work on the shared GPUs.
+(def- coordinator ((self str) (port i64) (dir str) (runtime str) (checkpoint str))
+  -> i64 (!io !fs-ro !exec !try)
+  (let* ((python (resolve-python))
+         (helper "tests/ml/m11_llama3_ref_pt.py")
+         (ref (sh/path-join dir "reference.tsv")))
+    (check (cat "PyTorch reference helper missing " helper) (sh/file-p helper))
+    (check (cat "Alien runtime missing " runtime) (sh/exec-p runtime))
+    (checked-process "PyTorch TP=1 reference" (sh/exec-cmd (list python helper "--reference" ref) ""))
+    (let ((outputs (wait-ranks (spawn-ranks self port dir runtime checkpoint 0 nil) nil)))
+      (check "no rank detected the input mismatch before the NCCL abort" (mismatch-confirmed? outputs))
+      (compare-ranks python helper dir ref outputs 0))
+    (print "M11_LLAMA3_70B_TP4_PASS")
+    0))
+
+;; Uses the same compiled program for the coordinator and the four NCCL ranks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (dir (opt args "--dir" ""))
+         (explicit-rt (opt args "--runtime" ""))
+         (checkpoint (opt args "--checkpoint-prefix" ""))
+         (port (require-int "NCCL port" (opt args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 20000))))
+                 1024 65535)))
+    (if (equal rank "")
+      (let ((runtime (resolve-rt-bin explicit-rt)))
+        (sh/with-temp-dir "llama3-tp4-parity"
+          (lambda (scratch) (coordinator (car (sys-argv)) port scratch runtime checkpoint))))
+      (rank-main (require-int "GPU rank" rank 0 3) port dir (resolve-rt-bin explicit-rt) checkpoint))))
+
+;; Exposes the same test when deliberately using the script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

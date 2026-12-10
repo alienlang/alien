@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 (Neon R60 MED-1): a refinement on a trait method, required or default, inline or through a refined alias,
+;; becomes a `requires` / `ensures` clause the trait carries onto every impl, whose signature is compared with the base
+;; types. Every compiled build rejected an impl typed `i64` against `(y (i64 p (> p 0)))` (or an impl restating the
+;; refinement), a default method's refined parameter failed "requires typed parameters", and alien-eval accepted and
+;; silently dropped all of them. The `--check-contracts` traps are covered by `opus2_r61_ref_live`.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a)
+  (mk ((x a) (y (i64 p (> p 0)))) -> (i64 r (> r 0)))
+  (ev ((x a) (y Even)) -> Even)
+  (def twice ((x a) (y Even)) -> Even (+ y (* 2 (mk x 1)))))
+(impl (C i64)
+  (def mk ((x i64) (y i64)) -> i64 (+ x y))
+  (def ev ((self i64) (n i64)) -> i64 n))
+(impl (C str)
+  (def mk ((x str) (y (i64 p (> p 0)))) -> (i64 r (> r 0)) y)
+  (def ev ((x str) (y Even)) -> Even y)
+  (def twice ((x str) (z i64)) -> i64 (* z 10)))
+(def main () -> (list i64) (list (mk 1 2) (ev 1 4) (twice 2 4) (mk "s" 3) (ev "s" 6) (twice "s" 8)))

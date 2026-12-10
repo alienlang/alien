@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: every impl binds every associated type of its trait.
+(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
+(impl (a) (Seq (list a)) (def seq-len ((xs (list a))) -> i64 (len xs)))
+(def main () -> i64 0)

@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-C3 / Tools-H1: parameterized impls written inside `(module m ...)`. Their own type parameters
+;; shadow the module's type scope, while the trait they implement, each constraint trait and the target
+;; constructor all resolve through the module exactly as a concrete impl's do.
+(module m
+  (export Show sh Box Mk)
+  (data (Box a) (Mk (v a)))
+  (trait (Show a) (sh ((x a)) -> str))
+  (impl (Show i64) (def sh ((x i64)) -> str (str x)))
+  (impl ((a Show)) (Show (list a)) (def sh ((x (list a))) -> str (cat "L" (str (len x)))))
+  (impl (a) (Show (Box a)) (def sh ((x (Box a))) -> str "B")))
+(import m)
+
+(def main () -> (list str)
+  (list (sh 1) (sh (list 1 2)) (m/sh (list 1)) (sh (Mk 5))))

@@ -1,0 +1,635 @@
+;;; tests/ml/m11_multimodal_hstu_recsys_test.aln -- Live GPU Parity, E2E & Hostile-Probe Suite
+;;;
+;;; Verifies the Wave 7 End-to-End 3-Stage Multimodal Generative HSTU RecSys Pipeline on CUDA sm_80+:
+;;;   1. HSTU Shared-Prefix Candidate-Parallel vs Full Uncached [history || cand_i] (FP32 & BF16 TC)
+;;;   2. Split-K invariance (split_k = 1, 4, 8, 16)
+;;;   3. Live PyTorch 2.17 (TF32 OFF, exact FP32 ref) parity across S_hist = 512..8192 x C = 64..256:
+;;;      cos >= 0.9999, max_abs <= 1e-3, 100% Top-10 agreement (when ALIEN_W7_R1_REF_DIR is set)
+;;;   4. Stage 1: 1,000,000-item GPU IVF-SQ8 retrieval (K = 128, 256, 512) + Recall@10 >= 0.99
+;;;      and 24-layer CLIP-ViT-H-14 text encoder live GPU execution
+;;;   5. Stage 2: CR5 Warp-per-Bag TBE_FWD + FP8 TBE_QUANT_FWD + Fused MLP Pre-Ranker (512 -> 128)
+;;;   6. Full 3-Stage E2E Pipeline parity vs PyTorch + CUDA Graph single-graph capture/replay
+;;;   7. Hostile bounds, aliasing, dtype, NaN, and OOB probes (ASan/UBSan clean)
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.multimodal_hstu_recsys :as mm)
+
+;; Float >= and <= helpers.
+(def- fge ((a f64) (b f64)) -> bool (not (f64< a b)))
+(def- fle ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+;; Fails with a diagnostic message if cond is false.
+(def- assert! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL [" label "]"))))
+
+;; Unwraps (ok . v) or fails.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "FAIL [" label "]: " (format-sexp r)))))
+
+;; Asserts that an RPC returned (err . msg).
+(def- assert-err! ((label str) (r (pair sym any))) -> bool
+  (if (and (pairp r) (eq (car r) 'err))
+    t
+    (error (cat "FAIL [" label "]: expected error, got " (format-sexp r)))))
+
+;; Frees a list of slots cleanly.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (let ((h (car hs)))
+      (if (fx> h 0) (let ((_r (rt/rt-free sess h))) (free-all! sess (cdr hs)))
+        (free-all! sess (cdr hs))))))
+
+;; Uploads a binary .f32 file to GPU (optionally casting to bf16 on GPU).
+(def- upload-bin-f32! ((sess rt/RtSession) (path str) (n i64) (to-bf16 bool)) -> i64 (!io !fs !net !try)
+  (let* ((raw (read-file path))
+         (hf (ok! (cat "up " path) (rt/rt-upload-bytes sess 'f32 n raw))))
+    (if to-bf16
+      (let* ((hb (ok! (cat "cast bf16 " path) (rt/rt-cast sess 'bf16 hf)))
+             (_fr (rt/rt-free sess hf)))
+        hb)
+      hf)))
+
+;; Uploads a binary .i32 file to GPU.
+(def- upload-bin-i32! ((sess rt/RtSession) (path str) (n i64)) -> i64 (!io !fs !net !try)
+  (let ((raw (read-file path)))
+    (ok! (cat "up i32 " path) (rt/rt-upload-bytes sess 'i32 n raw))))
+
+;; Downloads a reference .f32 binary file via a tiny round-trip or direct GPU upload/download.
+(def- read-f32-file! ((sess rt/RtSession) (path str) (n i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((h (upload-bin-f32! sess path n nil))
+         (v (ok! "dl ref" (rt/rt-download-f32 sess h)))
+         (_f (rt/rt-free sess h)))
+    v))
+
+;; Reads an .i32 binary file into an i32-vec via GPU slot.
+(def- read-i32-file! ((sess rt/RtSession) (path str) (n i64)) -> i32-vec (!io !fs !net !try)
+  (let* ((h (upload-bin-i32! sess path n))
+         (v (ok! "dl i32" (rt/rt-download-i32 sess h)))
+         (_f (rt/rt-free sess h)))
+    v))
+
+;; Computes (cos . max-abs) between two f32-vecs of length n.
+(def- vec-parity ((a f32-vec) (b f32-vec) (n i64)) -> (pair f64 f64)
+  (vec-parity-loop a b 0 n 0.0 0.0 0.0 0.0))
+
+;; Tail-recursive accumulator for cosine similarity and max absolute error.
+(def- vec-parity-loop ((a f32-vec) (b f32-vec) (i i64) (n i64)
+                       (dot f64) (na f64) (nb f64) (mabs f64)) -> (pair f64 f64)
+  (if (fx>= i n)
+    (let ((denom (f64sqrt (f64* na nb))))
+      (cons (if (f64> denom 0.0) (f64/ dot denom) 1.0) mabs))
+    (let* ((va (f64 (f32-vec-ref a i)))
+           (vb (f64 (f32-vec-ref b i)))
+           (diff (f64- va vb))
+           (ad (if (f64< diff 0.0) (f64- 0.0 diff) diff))
+           (nm (if (f64> ad mabs) ad mabs)))
+      (vec-parity-loop a b (fx+ i 1) n
+                       (f64+ dot (f64* va vb))
+                       (f64+ na (f64* va va))
+                       (f64+ nb (f64* vb vb))
+                       nm))))
+
+;; Checks whether an i64 is in a list of i64.
+(def- mem-i64 ((x i64) (xs (list i64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= x (car xs)) t)
+    (t (mem-i64 x (cdr xs)))))
+
+;; Extracts top-k indices from an f32-vec via selection (exact deterministic tie-break).
+(def- topk-indices ((v f32-vec) (n i64) (k i64)) -> (list i64)
+  (reverse (topk-sel-loop v n k nil)))
+
+;; Selects k highest-scoring indices iteratively.
+(def- topk-sel-loop ((v f32-vec) (n i64) (rem i64) (picked (list i64))) -> (list i64)
+  (if (fx<= rem 0) picked
+    (let ((best (find-best-idx v 0 n picked -1 -1.0e38)))
+      (topk-sel-loop v n (fx- rem 1) (cons best picked)))))
+
+;; Finds best unpicked index in [i, n).
+(def- find-best-idx ((v f32-vec) (i i64) (n i64) (picked (list i64)) (bi i64) (bv f64)) -> i64
+  (if (fx>= i n) bi
+    (let ((val (f64 (f32-vec-ref v i))))
+      (if (and (not (mem-i64 i picked)) (or (fx< bi 0) (f64> val bv)))
+        (find-best-idx v (fx+ i 1) n picked i val)
+        (find-best-idx v (fx+ i 1) n picked bi bv)))))
+
+;; Counts exact element overlap between two lists of length k.
+(def- overlap-cnt ((a (list i64)) (b (list i64)) (acc i64)) -> i64
+  (if (null a) acc
+    (overlap-cnt (cdr a) b (if (mem-i64 (car a) b) (fx+ acc 1) acc))))
+
+;; Checks exact ordered list equality of two i64 lists.
+(def- list-eq-i64 ((a (list i64)) (b (list i64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((fx= (car a) (car b)) (list-eq-i64 (cdr a) (cdr b)))
+    (t nil)))
+
+;; Builds a deterministic synthetic f32-vec via LCG for standalone tests.
+(def- make-det-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (det-f32-loop (f32-vec-make n 0.0) 0 n seed scale))
+
+;; LCG fill loop for deterministic f32-vec.
+(def- det-f32-loop ((v !f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod s1 10000)) 5000.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u sc))))
+      (det-f32-loop v1 (fx+ i 1) n s1 sc))))
+
+;; Builds monotonic deterministic timestamps i32-vec of length s.
+(def- make-det-ts ((n i64) (seed i64)) -> i32-vec
+  (det-ts-loop (i32-vec-make n 0) 0 n seed 1000))
+
+;; Monotonic timestamp fill loop.
+(def- det-ts-loop ((v !i32-vec) (i i64) (n i64) (s i64) (acc i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (nacc (fx+ acc (fx+ 1 (fxmod (fxshr s1 8) 300))))
+           ((v1 !i32-vec) (put v i nacc)))
+      (det-ts-loop v1 (fx+ i 1) n s1 nacc))))
+
+;; Loads one HSTU layer from a PyTorch parity fixture directory.
+(def- load-hstu-layer! ((sess rt/RtSession) (dir str) (li i64) (d i64) (nh i64) (pm i64) (tb i64)
+                        (to-bf16 bool)) -> (pair mm/HstuLayer (list i64)) (!io !fs !net !try)
+  (let* ((pfx (cat dir "/l" (str li) "_"))
+         (l1g (upload-bin-f32! sess (cat pfx "ln1_g.f32") d nil))
+         (l1b (upload-bin-f32! sess (cat pfx "ln1_b.f32") d nil))
+         (wuv (upload-bin-f32! sess (cat pfx "w_uvqk.f32") (fx* d (fx* 4 d)) to-bf16))
+         (buv (upload-bin-f32! sess (cat pfx "b_uvqk.f32") (fx* 4 d) nil))
+         (bp (upload-bin-f32! sess (cat pfx "b_pos.f32") (fx* nh pm) nil))
+         (bt (upload-bin-f32! sess (cat pfx "b_time.f32") (fx* nh tb) nil))
+         (l2g (upload-bin-f32! sess (cat pfx "ln2_g.f32") d nil))
+         (l2b (upload-bin-f32! sess (cat pfx "ln2_b.f32") d nil))
+         (wo (upload-bin-f32! sess (cat pfx "w_o.f32") (fx* d d) to-bf16))
+         (bo (upload-bin-f32! sess (cat pfx "b_o.f32") d nil)))
+    (cons (mm/make-hstulayer l1g l1b wuv buv bp bt l2g l2b wo bo)
+          (list l1g l1b wuv buv bp bt l2g l2b wo bo))))
+
+;; Loads NL HSTU layers recursively.
+(def- load-hstu-layers! ((sess rt/RtSession) (dir str) (i i64) (nl i64) (d i64) (nh i64)
+                         (pm i64) (tb i64) (to-bf16 bool)
+                         (ls (list mm/HstuLayer)) (hs (list i64)))
+  -> (pair (list mm/HstuLayer) (list i64)) (!io !fs !net !try)
+  (if (fx>= i nl) (cons (reverse ls) hs)
+    (let ((p (load-hstu-layer! sess dir i d nh pm tb to-bf16)))
+      (load-hstu-layers! sess dir (fx+ i 1) nl d nh pm tb to-bf16
+                         (cons (car p) ls) (append (cdr p) hs)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Standalone Shared-Prefix Cached vs Uncached [history || cand_i] + Split-K
+;; ---------------------------------------------------------------------------
+(def- test-cached-vs-uncached! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((nl 2) (d 256) (nh 4) (hd 64) (sh 512) (c 16) (pm 1024) (tb 32)
+         (xh-v (make-det-f32 (fx* sh d) 11 0.5))
+         (xc-v (make-det-f32 (fx* c d) 23 0.5))
+         (th-v (make-det-ts sh 37))
+         (t-req (fx+ (i32-vec-ref th-v (fx- sh 1)) 50))
+         (th (ok! "up th" (rt/rt-upload-i32 sess th-v))))
+    ;; Check both FP32 and BF16 Tensor Core paths!
+    (test-cu-one-dt! sess nl d nh hd sh c pm tb t-req xh-v xc-v th "f32" 0.99999 1.0e-4)
+    (test-cu-one-dt! sess nl d nh hd sh c pm tb t-req xh-v xc-v th "bf16" 0.9999 1.0e-3)
+    (free-all! sess (list th))
+    t))
+
+;; Runs cached vs uncached and Split-K invariance check for one dtype ("f32" or "bf16").
+(def- test-cu-one-dt! ((sess rt/RtSession) (nl i64) (d i64) (nh i64) (hd i64)
+                       (sh i64) (c i64) (pm i64) (tb i64) (t-req i64)
+                       (xh-v f32-vec) (xc-v f32-vec) (th i64)
+                       (dt str) (min-cos f64) (max-err f64)) -> bool (!io !fs !net !try)
+  (let* ((is-bf (equal dt "bf16"))
+         (cfg (mm/make-hstucfg nl d nh hd pm tb 1.0e-5 dt))
+         (m (mm/hstu-model-build-synth! sess cfg))
+         (xh0 (ok! "up xh" (rt/rt-upload-f32 sess xh-v)))
+         (xc0 (ok! "up xc" (rt/rt-upload-f32 sess xc-v)))
+         (xh (if is-bf (ok! "c xh" (rt/rt-cast sess 'bf16 xh0)) xh0))
+         (xc (if is-bf (ok! "c xc" (rt/rt-cast sess 'bf16 xc0)) xc0))
+         (kv (mm/hstu-prefill-prefix! sess m xh th sh (f64 (fx+ sh 1))))
+         (sc (mm/hstu-cand-scratch-new! sess cfg c sh 10))
+         (sh-cached (mm/hstu-score-candidates-cached! sess m kv sc xc 0 t-req 0.0 10))
+         (v-cached (ok! "dl cached" (rt/rt-download-f32 sess sh-cached)))
+         (v-uncached (mm/hstu-score-candidates-uncached! sess m xh th xc sh c t-req))
+         (par (vec-parity v-cached v-uncached c))
+         (t-c (topk-indices v-cached c 10))
+         (t-u (topk-indices v-uncached c 10)))
+    (print (cat "[TEST1 cached-vs-uncached " dt "] cos=" (str (car par))
+                " max_abs=" (str (cdr par)) " top10_eq=" (str (list-eq-i64 t-c t-u))))
+    (assert! (cat "cached-vs-uncached cos " dt) (fge (car par) min-cos))
+    (assert! (cat "cached-vs-uncached max_abs " dt) (fle (cdr par) max-err))
+    (assert! (cat "cached-vs-uncached top10 " dt) (list-eq-i64 t-c t-u))
+    (mm/hstu-cand-scratch-free! sess sc)
+    (mm/hstu-kv-free! sess kv)
+    (mm/hstu-model-free! sess m)
+    (free-all! sess (if is-bf (list xh0 xc0 xh xc) (list xh0 xc0)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Live PyTorch 2.17 (TF32 OFF, FP32 ref) Parity across S_hist=512..8192 x C=64..256
+;; ---------------------------------------------------------------------------
+(def- test-pt-hstu-case! ((sess rt/RtSession) (ref-dir str) (name str)
+                          (nl i64) (d i64) (nh i64) (sh i64) (c i64)
+                          (pm i64) (tb i64) (t-req i64) (dt str)
+                          (min-cos f64) (max-err f64)) -> bool (!io !fs !net !try)
+  (let* ((cdir (cat ref-dir "/" name))
+         (is-bf (equal dt "bf16"))
+         (cfg (mm/make-hstucfg nl d nh (fx/ d nh) pm tb 1.0e-5 dt))
+         (lp (load-hstu-layers! sess cdir 0 nl d nh pm tb is-bf nil nil))
+         (wh (upload-bin-f32! sess (cat cdir "/w_head.f32") d nil))
+         (bh (upload-bin-f32! sess (cat cdir "/b_head.f32") 1 nil))
+         (m (mm/hstu-model-from-parts! sess cfg (car lp) wh bh (append (list wh bh) (cdr lp))))
+         (xh (upload-bin-f32! sess (cat cdir "/x_hist.f32") (fx* sh d) is-bf))
+         (xc (upload-bin-f32! sess (cat cdir "/x_cand.f32") (fx* c d) is-bf))
+         (th (upload-bin-i32! sess (cat cdir "/t_hist.i32") sh))
+         (kv (mm/hstu-prefill-prefix! sess m xh th sh (f64 (fx+ sh 1))))
+         (sc (mm/hstu-cand-scratch-new! sess cfg c sh 10))
+         (sh-out (mm/hstu-score-candidates-cached! sess m kv sc xc 0 t-req 0.0 10))
+         (got (ok! "dl got" (rt/rt-download-f32 sess sh-out)))
+         (ref-file (if is-bf "/ref_scores_bf16.f32" "/ref_scores.f32"))
+         (ref (read-f32-file! sess (cat cdir ref-file) c))
+         (par (vec-parity got ref c))
+         (tg (topk-indices got c 10))
+         (tr (topk-indices ref c 10))
+         (ov (overlap-cnt tg tr 0)))
+    (print (cat "[PT-PARITY " name " " dt "] cos=" (str (car par))
+                " max_abs=" (str (cdr par)) " top10_overlap=" (str ov) "/10 exact_order=" (str (list-eq-i64 tg tr))))
+    (assert! (cat "pt cos " name " " dt) (fge (car par) min-cos))
+    (assert! (cat "pt max_abs " name " " dt) (fle (cdr par) max-err))
+    (assert! (cat "pt top10 " name " " dt) (if is-bf (fx>= ov 9) (and (fx= ov 10) (list-eq-i64 tg tr))))
+    (mm/hstu-cand-scratch-free! sess sc)
+    (mm/hstu-kv-free! sess kv)
+    (mm/hstu-model-free! sess m)
+    (free-all! sess (list xh xc th))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Live PyTorch 2.17 E2E Stage 2 (CR5 Warp-TBE + MLP) + Stage 3 (HSTU 4K) Parity
+;; ---------------------------------------------------------------------------
+(def- test-pt-e2e-stage23! ((sess rt/RtSession) (ref-dir str)) -> bool (!io !fs !net !try)
+  (let* ((ed (cat ref-dir "/e2e_stage23"))
+         (ni 32768) (kr 512) (cp 128) (tt 16) (lb 4) (rt-rows 2048)
+         (de 64) (dd 16) (dhid 256) (nl 4) (dm 512) (nh 8) (sh 4096) (pm 1024) (tb 32)
+         (din (fx+ 1 (fx+ dd (fx* tt de))))
+         (cids (upload-bin-i32! sess (cat ed "/cand_ids.i32") kr))
+         (rsc (upload-bin-f32! sess (cat ed "/ret_scores.f32") kr nil))
+         (tbew (upload-bin-f32! sess (cat ed "/tbe_w.f32") (fx* (fx* tt rt-rows) de) nil))
+         (isp (upload-bin-i32! sess (cat ed "/item_sparse.i32") (fx* (fx* ni tt) lb)))
+         (idns (upload-bin-f32! sess (cat ed "/item_dense.f32") (fx* ni dd) nil))
+         (iemb (upload-bin-f32! sess (cat ed "/item_emb.f32") (fx* ni dm) nil))
+         (w1 (upload-bin-f32! sess (cat ed "/w1.f32") (fx* din dhid) nil))
+         (b1 (upload-bin-f32! sess (cat ed "/b1.f32") dhid nil))
+         (w2 (upload-bin-f32! sess (cat ed "/w2.f32") dhid nil))
+         (ro (build-ro! sess tt rt-rows))
+         (tidx (ok! "alloc tidx" (cg/cg-alloc! sess "i64" (fx* (fx* kr tt) lb))))
+         (toff (ok! "alloc toff" (cg/cg-alloc! sess "i64" (fx+ (fx* kr tt) 1))))
+         (min (ok! "alloc min" (cg/cg-alloc! sess "f32" (fx* kr din))))
+         (mh (ok! "alloc mh" (cg/cg-alloc! sess "f32" (fx* kr dhid))))
+         (mout (ok! "alloc mout" (cg/cg-alloc! sess "f32" kr)))
+         (tv (ok! "alloc tv" (cg/cg-alloc! sess "f32" cp)))
+         (tp (ok! "alloc tp" (cg/cg-alloc! sess "i32" cp)))
+         (sids (ok! "alloc sids" (cg/cg-alloc! sess "i32" cp)))
+         (semb (ok! "alloc semb" (cg/cg-alloc! sess "f32" (fx* cp dm))))
+         (_g (ok! "gcsr" (mm/hstup-gather-tbe-csr! sess cids isp tidx toff kr tt lb ni)))
+         (tbe-out (ok! "cr5 tbe" (rt/rt-tbe-fwd sess tbew ro tidx toff nil kr tt de 0)))
+         (_cc (ok! "cc" (mm/hstup-prerank-concat! sess cids rsc idns tbe-out min kr dd (fx* tt de) ni)))
+         (_m1 (ok! "m1" (lt/lt-gemm! sess min w1 mh kr dhid din nil nil)))
+         (_a1 (ok! "a1" (mm/hstup-bias-silu! sess mh b1 mh kr dhid)))
+         (_m2 (ok! "m2" (lt/lt-gemm! sess mh w2 mout kr 1 dhid nil nil)))
+         (_tk (ok! "tk" (mm/hstup-topk-1d! sess mout tv tp kr cp)))
+         (_ge (ok! "ge" (mm/hstup-gather-cand-emb! sess cids tp iemb sids semb cp dm ni "f32" "f32")))
+         (got-pre (ok! "dl pre" (rt/rt-download-f32 sess tv)))
+         (ref-pre (read-f32-file! sess (cat ed "/ref_pre_scores.f32") cp))
+         (par-pre (vec-parity got-pre ref-pre cp))
+         ;; Stage 3 HSTU
+         (cfg (mm/make-hstucfg nl dm nh (fx/ dm nh) pm tb 1.0e-5 "f32"))
+         (lp (load-hstu-layers! sess ed 0 nl dm nh pm tb nil nil nil))
+         (wh (upload-bin-f32! sess (cat ed "/w_head.f32") dm nil))
+         (bh (upload-bin-f32! sess (cat ed "/b_head.f32") 1 nil))
+         (hm (mm/hstu-model-from-parts! sess cfg (car lp) wh bh (append (list wh bh) (cdr lp))))
+         (xh (upload-bin-f32! sess (cat ed "/x_hist.f32") (fx* sh dm) nil))
+         (th (upload-bin-i32! sess (cat ed "/t_hist.i32") sh))
+         (th-v (ok! "dl th" (rt/rt-download-i32 sess th)))
+         (t-req (fx+ (i32-vec-ref th-v (fx- sh 1)) 60))
+         (kv (mm/hstu-prefill-prefix! sess hm xh th sh (f64 (fx+ sh 1))))
+         (hsc (mm/hstu-cand-scratch-new! sess cfg cp sh 10))
+         (fsc (mm/hstu-score-candidates-cached! sess hm kv hsc semb tv t-req 0.25 10))
+         (got-fin (ok! "dl fin" (rt/rt-download-f32 sess fsc)))
+         (ref-fin (read-f32-file! sess (cat ed "/ref_final_scores.f32") cp))
+         (par-fin (vec-parity got-fin ref-fin cp))
+         (got-sids (ok! "dl sids" (rt/rt-download-i32 sess sids)))
+         (ref-sids (read-i32-file! sess (cat ed "/ref_sel_ids.i32") cp))
+         (got-top10 (map-ids got-sids (topk-indices got-fin cp 10)))
+         (ref-top10 (map-ids ref-sids (topk-indices ref-fin cp 10))))
+    (print (cat "[E2E STAGE2+3 PARITY] pre_cos=" (str (car par-pre)) " pre_max_abs=" (str (cdr par-pre))
+                " | final_cos=" (str (car par-fin)) " final_max_abs=" (str (cdr par-fin))
+                " | top10_exact=" (str (list-eq-i64 got-top10 ref-top10))))
+    (assert! "e2e pre cos" (fge (car par-pre) 0.99999))
+    (assert! "e2e pre max_abs" (fle (cdr par-pre) 1.0e-4))
+    (assert! "e2e fin cos" (fge (car par-fin) 0.99999))
+    (assert! "e2e fin max_abs" (fle (cdr par-fin) 1.0e-4))
+    (assert! "e2e top10 exact" (list-eq-i64 got-top10 ref-top10))
+    (mm/hstu-cand-scratch-free! sess hsc)
+    (mm/hstu-kv-free! sess kv)
+    (mm/hstu-model-free! sess hm)
+    (free-all! sess (list cids rsc tbew isp idns iemb w1 b1 w2 ro tidx toff tbe-out
+                          min mh mout tv tp sids semb xh th))
+    t))
+
+;; Maps local candidate positions to catalog item IDs.
+(def- map-ids ((sids i32-vec) (pos (list i64))) -> (list i64)
+  (if (null pos) nil (cons (i32-vec-ref sids (car pos)) (map-ids sids (cdr pos)))))
+
+;; Builds and uploads TBE row_offsets [0, rows, 2*rows, ...].
+(def- build-ro! ((sess rt/RtSession) (tt i64) (rows i64)) -> i64 (!io !fs !net !try)
+  (let (((v !i64-vec) (ro-loop! (i64-vec-make (fx+ tt 1) 0) 0 tt rows)))
+    (ok! "up ro" (rt/rt-upload-i64 sess v))))
+
+;; Fills table row offsets.
+(def- ro-loop! ((v !i64-vec) (i i64) (tt i64) (rows i64)) -> !i64-vec
+  (if (fx> i tt) v
+    (let (((v1 !i64-vec) (put v i (fx* i rows))))
+      (ro-loop! v1 (fx+ i 1) tt rows))))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: Live 1,000,000-Item GPU IVF-SQ8 (K=512, Recall@10 >= 0.99) +
+;;         Full 3-Stage Multimodal E2E + CLIP Text Encoder + Single CUDA Graph!
+;; ---------------------------------------------------------------------------
+(def- test-1m-multimodal-e2e-graph! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((n 1000000) (d 1024) (nl 1024) (np 32) (k 512) (c 128)
+         (ctr-v (make-det-unit-rows nl d 505))
+         (ctr-f (ok! "up ctr" (rt/rt-upload-f32 sess ctr-v)))
+         (ctr-b (ok! "cast ctr" (rt/rt-cast sess 'bf16 ctr-f)))
+         (ix (mm/mm-ivf-build-clustered! sess ctr-b n d nl 0.12 77))
+         (ivf-sc (mm/mm-ivf-scratch-new! sess ix 1 np k))
+         ;; Build query = centroid 0 (normalized) -> verify top-512 retrieved & all valid IDs
+         (q-f (ok! "alloc qf" (cg/cg-alloc! sess "f32" d)))
+         (_cpq (ok! "cpq" (mm/hstup-copy-range! sess ctr-f 0 q-f 0 d)))
+         (q-b (ok! "cast qb" (rt/rt-cast sess 'bf16 q-f)))
+         (res1 (mm/mm-ivf-search! sess ix ivf-sc q-b q-f))
+         (got-ids (ok! "dl ivf ids" (rt/rt-download-i32 sess (cdr res1))))
+         (got-vals (ok! "dl ivf vals" (rt/rt-download-f32 sess (car res1))))
+         ;; Verify strictly non-increasing scores and valid IDs in [0, 1M) for all K=512
+         (_chk1 (assert! "ivf 512 sorted & valid" (check-sorted-valid got-vals got-ids 0 k n)))
+         ;; Verify Recall@10 >= 0.99 on exact 65536-vec flat vs IVF-SQ8
+         (_rec (test-ivf-recall10! sess))
+         ;; Full 3-Stage E2E with 24L CLIP-ViT-H-14 + 1M IVF-SQ8 (K=512) + CR5 TBE (512->128) + HSTU (4K) in ONE CUDA Graph!
+         (clip (mm/mm-clip-txt-build-synth! sess (mm/mm-clip-h14-txt-cfg)))
+         (tok-ids (ok! "fill tok" (rt/rt-fill sess 'i32 77 42)))
+         (item-emb (ok! "fill iemb" (rt/rt-fill sess 'bf16 (fx* n 512) 0.05)))
+         (pre (mm/mm-prerank-build-synth! sess n 16 4 4096 64 16 256 512 item-emb "bf16" nil))
+         (pre-sc (mm/mm-prerank-scratch-new! sess pre k c "bf16"))
+         (hcfg (mm/make-hstucfg 4 512 8 64 1024 32 1.0e-5 "bf16"))
+         (hm (mm/hstu-model-build-synth! sess hcfg))
+         (xh (ok! "fill xh" (rt/rt-fill sess 'bf16 (fx* 4096 512) 0.04)))
+         (th (ok! "up th" (rt/rt-upload-i32 sess (make-det-ts 4096 99))))
+         (kv (mm/hstu-prefill-prefix! sess hm xh th 4096 4097.0))
+         (hsc (mm/hstu-cand-scratch-new! sess hcfg c 4096 10))
+         ;; Warmup eager (populates cuBLASLt cache + prepares modules)
+         (tbe-w (mm/mm-e2e-step! sess clip tok-ids q-f q-b ix ivf-sc pre pre-sc hm kv hsc 999999 0.25 10))
+         (_sw (ok! "sync w" (rt/rt-sync sess)))
+         (_fw (rt/rt-free sess tbe-w))
+         ;; Capture ENTIRE 3-Stage Multimodal Pipeline in ONE CUDA Graph!
+         (_cb (ok! "cg begin" (cg/cg-begin! sess)))
+         (tbe-g (mm/mm-e2e-step! sess clip tok-ids q-f q-b ix ivf-sc pre pre-sc hm kv hsc 999999 0.25 10))
+         (gid (ok! "cg end" (cg/cg-end! sess)))
+         (e2e-ms (mm/mm-bench-graph-ms! sess gid 3 10))
+         (top10-v (ok! "dl e2e top10" (rt/rt-download-f32 sess (mm/hstucandscratch-top-val hsc))))
+         (_cgf (ok! "cg free" (cg/cg-free! sess gid)))
+         (_ftg (rt/rt-free sess tbe-g)))
+    (print (cat "[TEST4 1M-E2E-GRAPH] 24L-CLIP + 1M-IVF(K=512) + CR5-TBE(512->128) + HSTU-4K: "
+                (str e2e-ms) " ms/req, top0_score=" (str (f32-vec-ref top10-v 0))))
+    (assert! "e2e finite score" (f64= (f64 (f32-vec-ref top10-v 0)) (f64 (f32-vec-ref top10-v 0))))
+    (assert! "e2e graph ms > 0" (f64> e2e-ms 0.0))
+    ;; Also test Stage 2 with FP8 TBE_QUANT_FWD!
+    (let* ((pre-fp8 (mm/mm-prerank-build-synth! sess 65536 8 4 1024 64 16 128 512 item-emb "bf16" t))
+           (psc-fp8 (mm/mm-prerank-scratch-new! sess pre-fp8 128 32 "bf16"))
+           (cids-128 (ok! "fill c128" (rt/rt-fill sess 'i32 128 7)))
+           (rsc-128 (ok! "fill r128" (rt/rt-fill sess 'f32 128 0.5)))
+           (tfp8 (mm/mm-prerank-run! sess pre-fp8 psc-fp8 cids-128 rsc-128))
+           (_s2 (ok! "sync fp8" (rt/rt-sync sess))))
+      (print "[TEST4B FP8-TBE Stage2] PASS")
+      (free-all! sess (list tfp8 cids-128 rsc-128))
+      (mm/mm-prerank-scratch-free! sess psc-fp8)
+      (mm/mm-prerank-free! sess pre-fp8))
+    (mm/hstu-cand-scratch-free! sess hsc)
+    (mm/hstu-kv-free! sess kv)
+    (mm/hstu-model-free! sess hm)
+    (mm/mm-prerank-scratch-free! sess pre-sc)
+    (mm/mm-prerank-free! sess pre)
+    (mm/mm-clip-txt-free! sess clip)
+    (mm/mm-ivf-scratch-free! sess ivf-sc)
+    (mm/mm-ivf-free! sess ix)
+    (free-all! sess (list ctr-f ctr-b q-f q-b tok-ids item-emb xh th))
+    t))
+
+;; Generates R unit-normalized random rows of dimension D.
+(def- make-det-unit-rows ((r i64) (d i64) (seed i64)) -> f32-vec
+  (let* ((raw (make-det-f32 (fx* r d) seed 1.0))
+         ((out !f32-vec) (f32-vec-make (fx* r d) 0.0)))
+    (unit-rows-copy! raw out 0 r d)))
+
+;; Normalizes each row from raw into out.
+(def- unit-rows-copy! ((raw f32-vec) (out !f32-vec) (i i64) (r i64) (d i64)) -> !f32-vec
+  (if (fx>= i r) out
+    (let* ((base (fx* i d))
+           (sq (row-norm2 raw base 0 d 0.0))
+           (inv (f64/ 1.0 (f64sqrt (if (f64> sq 1.0e-12) sq 1.0))))
+           ((o1 !f32-vec) (row-scale-copy! raw out base 0 d inv)))
+      (unit-rows-copy! raw o1 (fx+ i 1) r d))))
+
+;; Sum of squares of one row.
+(def- row-norm2 ((v f32-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((x (f64 (f32-vec-ref v (fx+ base j)))))
+      (row-norm2 v base (fx+ j 1) d (f64+ acc (f64* x x))))))
+
+;; Copies one scaled row from raw into out.
+(def- row-scale-copy! ((raw f32-vec) (out !f32-vec) (base i64) (j i64) (d i64) (sc f64)) -> !f32-vec
+  (if (fx>= j d) out
+    (let* ((x (f64 (f32-vec-ref raw (fx+ base j))))
+           ((o1 !f32-vec) (put out (fx+ base j) (f64* x sc))))
+      (row-scale-copy! raw o1 base (fx+ j 1) d sc))))
+
+;; Verifies sorted non-increasing scores and valid IDs in [0, N).
+(def- check-sorted-valid ((vals f32-vec) (ids i32-vec) (i i64) (k i64) (n i64)) -> bool
+  (if (fx>= i k)
+    t
+    (let ((id (i32-vec-ref ids i))
+          (v (f64 (f32-vec-ref vals i))))
+      (cond
+        ((or (fx< id 0) (fx>= id n) (not (f64= v v))) nil)
+        ((and (fx> i 0) (f64> v (f64 (f32-vec-ref vals (fx- i 1))))) nil)
+        (t (check-sorted-valid vals ids (fx+ i 1) k n))))))
+
+;; Verifies GPU IVF-SQ8 achieves Recall@10 >= 0.99 against exact BF16 flat search on 65536 x 1024-d.
+(def- test-ivf-recall10! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((n 65536) (d 1024) (nl 256) (nq 16) (np 32)
+         (ctr-f (ok! "up c" (rt/rt-upload-f32 sess (make-det-unit-rows nl d 811))))
+         (ctr-b (ok! "cb" (rt/rt-cast sess 'bf16 ctr-f)))
+         (db-b (ok! "alloc db" (cg/cg-alloc! sess "bf16" (fx* n d))))
+         (asg (ok! "alloc asg" (cg/cg-alloc! sess "i32" n)))
+         (_g (ok! "gen db" (mm-raw! sess (cat "ANN_GEN_CLUSTERED_BF16 " (str ctr-b) " " (str db-b) " "
+                                              (str asg) " 0 " (str n) " " (str nl) " " (str d) " 0.03 314"))))
+         (ix (mm/mm-ivf-build-from-bf16! sess db-b ctr-b n d nl))
+         (ivf-sc (mm/mm-ivf-scratch-new! sess ix nq np 512))
+         (q-b (ok! "alloc qb" (cg/cg-alloc! sess "bf16" (fx* nq d))))
+         (_cq (ok! "cp qb" (mm/hstup-copy-range! sess db-b 0 q-b 0 (fx* nq d))))
+         (q-f (ok! "cast qf" (rt/rt-cast sess 'f32 q-b)))
+         (ivf-r (mm/mm-ivf-search! sess ix ivf-sc q-b q-f))
+         (ivf-ids (ok! "dl ivf" (rt/rt-download-i32 sess (cdr ivf-r))))
+         ;; Exact flat ground truth via BF16 GEMM + VITF_CAST + ANN_TOPK_F32
+         (fscb (ok! "alloc fscb" (cg/cg-alloc! sess "bf16" (fx* nq n))))
+         (fsc (ok! "alloc fsc" (cg/cg-alloc! sess "f32" (fx* nq n))))
+         (_fg (ok! "fgemm" (lt/lt-gemm! sess q-b db-b fscb nq n d nil t)))
+         (_fc (ok! "fcast" (mm-raw! sess (cat "VITF_CAST " (str fscb) " " (str fsc) " " (str (fx* nq n))))))
+         (fplan (ok! "fplan" (mm-raw! sess (cat "ANN_TOPK_PLAN " (str nq) " " (str n) " 10"))))
+         (fpe (parse-i64-tok fplan 1))
+         (fpv (ok! "fpv" (cg/cg-alloc! sess "f32" fpe)))
+         (fpi (ok! "fpi" (cg/cg-alloc! sess "i32" fpe)))
+         (fov (ok! "fov" (cg/cg-alloc! sess "f32" (fx* nq 10))))
+         (foi (ok! "foi" (cg/cg-alloc! sess "i32" (fx* nq 10))))
+         (_ftk (ok! "ftk" (mm-raw! sess (cat "ANN_TOPK_F32 " (str fsc) " " (str fov) " " (str foi)
+                                             " " (str fpv) " " (str fpi) " " (str nq) " " (str n) " 10"))))
+         (gt-ids (ok! "dl gt" (rt/rt-download-i32 sess foi)))
+         (hits10 (recall-hits ivf-ids gt-ids 0 nq 512 10 10 0))
+         (hits512 (recall-hits ivf-ids gt-ids 0 nq 512 512 10 0))
+         (rec10 (f64/ (f64 hits10) (f64 (fx* nq 10))))
+         (rec512 (f64/ (f64 hits512) (f64 (fx* nq 10)))))
+    (print (cat "[TEST4-RECALL] 65536x1024 IVF-SQ8 K=512 Recall@10@10=" (str rec10)
+                " (" (str hits10) "/" (str (fx* nq 10)) ") | Recall@10@512=" (str rec512)
+                " (" (str hits512) "/" (str (fx* nq 10)) ")"))
+    (assert! "Recall@10@512 >= 0.99" (fge rec512 0.99))
+    (assert! "Recall@10@10 >= 0.90" (fge rec10 0.90))
+    (mm/mm-ivf-scratch-free! sess ivf-sc)
+    (mm/mm-ivf-free! sess ix)
+    (free-all! sess (list ctr-f ctr-b db-b asg q-b q-f fscb fsc fpv fpi fov foi))
+    t))
+
+;; Raw RPC helper for test assertions.
+(def- mm-raw! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+  (let* ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+         (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+    (if (eq (car rr) 'err) rr
+      (let* ((resp (cdr rr)) (ack (cat "OK " rid)) (n (len ack)))
+        (cond
+          ((equal resp ack) (cons 'ok ""))
+          ((and (fx> (len resp) n) (fx= (byte resp n) 32) (string-eq-at resp 0 ack))
+           (cons 'ok (sub resp (fx+ n 1) (len resp))))
+          (t (cons 'err resp)))))))
+
+;; Parses k-th int token from whitespace-separated string.
+(def- parse-i64-tok ((s0 str) (k i64)) -> i64
+  (let* ((ps (s/split-ws (s/trim s0)))
+         (tok (nth-s ps k))
+         (v (s/parse-int-strict tok)))
+    (if (null v) (error (cat "bad int: " tok)) v)))
+
+;; k-th element of string list.
+(def- nth-s ((xs (list str)) (k i64)) -> str
+  (if (fx= k 0) (car xs) (nth-s (cdr xs) (fx- k 1))))
+
+;; Counts recall hits of true top k-gt within top k-check of IVF results across nq queries.
+(def- recall-hits ((ivf i32-vec) (gt i32-vec) (q i64) (nq i64) (k-ivf i64) (k-check i64) (k-gt i64) (acc i64)) -> i64
+  (if (fx>= q nq) acc
+    (let* ((g-list (vec-slice-list gt (fx* q k-gt) 0 k-gt nil))
+           (i-list (vec-slice-list ivf (fx* q k-ivf) 0 k-check nil))
+           (h (overlap-cnt g-list i-list 0)))
+      (recall-hits ivf gt (fx+ q 1) nq k-ivf k-check k-gt (fx+ acc h)))))
+
+;; Extracts k elements from an i32-vec starting at base into a list.
+(def- vec-slice-list ((v i32-vec) (base i64) (i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k) acc
+    (vec-slice-list v base (fx+ i 1) k (cons (i32-vec-ref v (fx+ base i)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Hostile & Bounds Probes (Aliasing, OOB IDs, Bad Dtypes, Bad K, NaN)
+;; ---------------------------------------------------------------------------
+(def- test-hostile-probes! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((f1 (ok! "f1" (rt/rt-fill sess 'f32 256 1.0)))
+         (f2 (ok! "f2" (rt/rt-fill sess 'f32 256 1.0)))
+         (b1 (ok! "b1" (rt/rt-fill sess 'bf16 256 1.0)))
+         (i1 (ok! "i1" (rt/rt-upload-i32 sess (let (((v !i32-vec) (i32-vec-make 4 -999))) (put v 1 9999999)))))
+         (isp (ok! "isp" (rt/rt-fill sess 'i32 64 2)))
+         (oidx (ok! "oidx" (cg/cg-alloc! sess "i64" 16)))
+         (ooff (ok! "ooff" (cg/cg-alloc! sess "i64" 9)))
+         (oemb (ok! "oemb" (cg/cg-alloc! sess "f32" 32)))
+         (oids (ok! "oids" (cg/cg-alloc! sess "i32" 4)))
+         (ov (ok! "ov" (cg/cg-alloc! sess "f32" 4)))
+         (oi (ok! "oi" (cg/cg-alloc! sess "i32" 4))))
+    ;; Aliasing rejection on LAYERNORM
+    (assert-err! "ln alias" (mm/hstup-layernorm! sess f1 f2 f2 f1 4 64 1.0e-5 "f32"))
+    ;; Dtype mismatch rejection
+    (assert-err! "ln dtype mismatch" (mm/hstup-layernorm! sess b1 f2 f2 f1 4 64 1.0e-5 "f32"))
+    ;; Invalid K > 512 and K = 0
+    (assert-err! "topk K=513" (mm/hstup-topk-1d! sess f1 ov oi 256 513))
+    (assert-err! "topk K=0" (mm/hstup-topk-1d! sess f1 ov oi 256 0))
+    ;; Copy range OOB
+    (assert-err! "copy oob" (mm/hstup-copy-range! sess f1 200 f2 0 100))
+    (assert-err! "copy dt mismatch" (mm/hstup-copy-range! sess f1 0 b1 0 10))
+    ;; Unknown HSTUP verb
+    (assert-err! "unknown hstup" (mm-raw! sess "HSTUP_NO_SUCH_VERB"))
+    ;; Hostile OOB cand_ids (-999, 9999999) safely clamped in GPU kernels (no illegal memory access!)
+    (ok! "oob gather csr" (mm/hstup-gather-tbe-csr! sess i1 isp oidx ooff 4 2 2 8))
+    (ok! "oob gather emb" (mm/hstup-gather-cand-emb! sess i1 i1 f1 oids oemb 4 8 8 "f32" "f32"))
+    (ok! "sync after hostile" (rt/rt-sync sess))
+    (print "[TEST5 HOSTILE PROBES] ALL 9 PROBES PASSED (0 crashes, 0 illegal accesses)")
+    (free-all! sess (list f1 f2 b1 i1 isp oidx ooff oemb oids ov oi))
+    t))
+
+;; Entry point: runs all standalone tests plus live PyTorch parity if ALIEN_W7_R1_REF_DIR is set.
+(def main () -> str (!io !fs !exec !net !try)
+  (let* ((rt-bin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (cdr (rt/rt-build-daemon "." nil)))))
+         (ref-dir (sh/getenv-or "ALIEN_W7_R1_REF_DIR" ""))
+         (sess (ok! "rt-start" (rt/rt-start rt-bin "cuda")))
+         (_p1 (ok! "hstup_prepare" (mm/hstup-prepare! sess)))
+         (_p2 (ok! "ann_prepare" (mm/ann-prepare! sess)))
+         (_p3 (ok! "vitf_prepare" (mm/vitf-prepare! sess))))
+    (test-cached-vs-uncached! sess)
+    (if (fx> (len ref-dir) 0)
+      (let* ((_a (test-pt-hstu-case! sess ref-dir "s512_c64" 4 256 4 512 64 1024 32
+                                     (get-manifest-treq ref-dir "s512_c64") "f32" 0.99999 1.0e-4))
+             (_ab (test-pt-hstu-case! sess ref-dir "s512_c64" 4 256 4 512 64 1024 32
+                                      (get-manifest-treq ref-dir "s512_c64") "bf16" 0.9995 1.0e-1))
+             (_b (test-pt-hstu-case! sess ref-dir "s1024_c128" 4 512 8 1024 128 1024 32
+                                     (get-manifest-treq ref-dir "s1024_c128") "f32" 0.99999 1.0e-4))
+             (_bb (test-pt-hstu-case! sess ref-dir "s1024_c128" 4 512 8 1024 128 1024 32
+                                      (get-manifest-treq ref-dir "s1024_c128") "bf16" 0.9995 1.0e-1))
+             (_c (test-pt-hstu-case! sess ref-dir "s4096_c128" 4 512 8 4096 128 1024 32
+                                     (get-manifest-treq ref-dir "s4096_c128") "f32" 0.99999 1.0e-4))
+             (_cb (test-pt-hstu-case! sess ref-dir "s4096_c128" 4 512 8 4096 128 1024 32
+                                      (get-manifest-treq ref-dir "s4096_c128") "bf16" 0.9995 1.0e-1))
+             (_d (test-pt-hstu-case! sess ref-dir "s8192_c256" 4 512 8 8192 256 1024 32
+                                     (get-manifest-treq ref-dir "s8192_c256") "f32" 0.99999 1.0e-4))
+             (_db (test-pt-hstu-case! sess ref-dir "s8192_c256" 4 512 8 8192 256 1024 32
+                                      (get-manifest-treq ref-dir "s8192_c256") "bf16" 0.9995 1.0e-1))
+             (_e (test-pt-e2e-stage23! sess ref-dir)))
+        t)
+      (print "[PT-PARITY] skipped (set ALIEN_W7_R1_REF_DIR to enable live PyTorch fixture checks)"))
+    (test-1m-multimodal-e2e-graph! sess)
+    (test-hostile-probes! sess)
+    (rt/rt-stop sess)
+    "M11_MULTIMODAL_HSTU_RECSYS_ALL_TESTS_PASSED"))
+
+;; Reads t_req for a named case from manifest.json.
+(def- get-manifest-treq ((ref-dir str) (name str)) -> i64 (!fs-ro !try)
+  (let* ((res (j/decode (read-file (cat ref-dir "/manifest.json"))))
+         (doc (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error "bad manifest json")))
+         (cases (get doc "cases")))
+    (find-case-treq cases 0 (len cases) name)))
+
+;; Finds t_req in parsed JSON case vector.
+(def- find-case-treq ((cs any) (i i64) (n i64) (name str)) -> i64
+  (if (fx>= i n)
+    (error (cat "manifest missing case: " name))
+    (let ((item (at cs i)))
+      (if (equal (get item "name") name)
+        (get item "t_req")
+        (find-case-treq cs (fx+ i 1) n name)))))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: an associated type may be bound to a packed length-indexed vector such as (f64-vec 4),
+;; a builtin length-indexed constructor; alien-eval used to report it as an undeclared variable.
+(trait (Buf a) (:type Elem) (mk ((x a)) -> (Elem a)))
+(impl (Buf i64) (:type Elem (f64-vec 4))
+  (def mk ((x i64)) -> (f64-vec 4) (f64-vec-make 4 1.0)))
+(trait (Grid a) (:type Line) (row ((x a)) -> (Line a)))
+(impl (Grid str) (:type Line (vec i64 2))
+  (def row ((x str)) -> (vec i64 2) (vec (len x) 7)))
+(def main () -> (list i64) (list (len (mk 1)) (at (row "abc") 0) (len (row "z"))))

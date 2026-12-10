@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H9: `num` may not be taken as a parameterized impl's type parameter.
+(trait (Show a) (sh ((x a)) -> str))
+(impl (Show i64) (def sh ((x i64)) -> str (str x)))
+(impl ((num Show)) (Show (list num)) (def sh ((x (list num))) -> str "L"))
+(def main () -> str (sh (list 1 2)))

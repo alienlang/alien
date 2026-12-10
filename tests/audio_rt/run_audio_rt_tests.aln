@@ -1,0 +1,776 @@
+#!/usr/bin/env alien-run
+;;; tests/audio_rt/run_audio_rt_tests.aln -- runner for the audio_rt suites and Lean gate (docs/ALIEN-AUDIO-DSP-DESIGN.md)
+;;; Usage: build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln [--jobs N] [--filter SUBSTR]
+;;;          [--fast | --full] [--lean-only] [--require-lean]
+;;; Suites: the manifest below lists every tests/audio_rt/*_test.aln (an unlisted or missing suite fails the run).
+;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
+;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
+;;; Lean gate (section 6.4): the model must follow the source rules, declare every required theorem, and match the
+;;; frozen statement contract AdspContract.txt, and AdspCertificates.lean must equal its audio_rt.cert rendering byte
+;;; for byte (weakened, deleted, redefined, and comment-hidden model copies must be rejected); with `lean` (exact 4.36.0;
+;;; --require-lean fails closed without it) `run_verify.aln --verify-acr-file` must accept a private snapshot of the
+;;; compared bytes with every theorem audited, and reject an injected `sorry`, a dropped axiom report, and a broken
+;;; proof (a Lean error, exit 1) for exactly those reasons.
+
+(import cli :as cli)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+
+(type art-env (list (pair str str)))
+(type art-job (tuple str (list str) (? art-env) str i64))
+(type art-result (tuple str i64 str str i64))
+
+;; Pure suites run with --caps none --strict-types -O2; effect suites invoke host toolchains.
+(def- pure-suites () -> (list str)
+  (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
+        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
+        "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
+        "xfade_feedback_test.aln" "a64_enc_test.aln" "a64_test.aln" "a64_audit_test.aln" "spectral_test.aln"
+        "vad_test.aln" "ns_test.aln" "voice2_test.aln" "opt_p21_test.aln"))
+
+;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
+(def- effect-suites () -> (list str)
+  (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
+        "bench_parity_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
+        "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
+        "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"))
+
+;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
+(def- suites () -> (list str) (append (pure-suites) (effect-suites)))
+
+;; Declare CLI options for the audio_rt test runner.
+(def- art-options ()
+  (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16, the sh/run-parallel pool limit)")
+        (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
+        (list "fast" 'flag nil nil "Fast tier (default; every current suite is fast)")
+        (list "full" 'flag nil nil "Full tier (adds long-running suites as they land)")
+        (list "lean-only" 'flag nil nil "Run only the Lean gate")
+        (list "require-lean" 'flag nil nil "Fail when lean is missing instead of skipping the Lean proofs")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate the Alien checkout root from a candidate directory.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "tests/audio_rt/run_audio_rt_tests.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; The *_test.aln names in a directory listing that are not in the manifest.
+(def- unlisted ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((and (s/ends-with (car names) "_test.aln") (null (member (car names) (suites))))
+         (unlisted (cdr names) (cons (car names) acc)))
+        (t (unlisted (cdr names) acc))))
+
+;; The manifest entries that do not exist.
+(def- missing ((root str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond ((null names) (reverse acc))
+        ((sh/file-p (sh/path-join root (cat "tests/audio_rt/" (car names)))) (missing root (cdr names) acc))
+        (t (missing root (cdr names) (cons (car names) acc)))))
+
+;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
+(def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
+  (let* ((dir (sh/path-join tmp (str idx)))
+         (eff (not (null (member name (effect-suites)))))
+         (base-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
+                         (sh/path-join root (cat "tests/audio_rt/" name)) "--run" "main" "-O2"))
+         (cmd (if eff base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
+         (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
+                    (cons "ALIEN_AUDIO_RT_ROOT" root))))
+    (if (not (sh/mkdir-p dir)) nil (vec name cmd env dir 300))))
+
+;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
+(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (idx i64) (names (list str)) (acc (list art-job)))
+    -> (? (list art-job)) (!fs !fs-ro)
+  (if (null names)
+    (reverse acc)
+    (let ((job (make-job root tmp path-env home idx (car names))))
+      (if (null job) nil (build-jobs root tmp path-env home (fx+ idx 1) (cdr names) (cons job acc))))))
+
+;; Return the last non-empty trimmed line of the lines, or "".
+(def- last-nonempty-line ((lines (list str)) (last str)) -> str
+  (if (null lines)
+    last
+    (let ((tline (s/trim (car lines))))
+      (last-nonempty-line (cdr lines) (if (equal tline "") last tline)))))
+
+;; Why a suite failed (exit status, [FAIL] lines, or a `main` result other than 0), or "" when it passed.
+(def- check-output ((rc i64) (out str) (err str)) -> str
+  (let* ((fail-lines (tk/fail-lines (cat out "\n" err)))
+         (last (last-nonempty-line (s/split-lines out) "")))
+    (cond
+      ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
+      ((not (fx= rc 0)) (cat "exit " (str rc)))
+      ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
+      ((not (equal last "0")) (cat "main returned " (if (equal last "") "nothing" last)))
+      (t ""))))
+
+;; Print every child skip line (each starts with its [SKIP] tag) with the suite it came from.
+(def- print-skips ((name str) (skips (list str))) -> i64 !io
+  (if (null skips)
+    0
+    (progn (print (cat "  " (car skips) " (tests/audio_rt/" name ")")) (print-skips name (cdr skips)))))
+
+;; Report suite results in order; returns #(passed failed skipped-checks).
+(def- report ((results (list art-result)) (pass i64) (fail i64) (skips i64)) -> (vec i64) !io
+  (if (null results)
+    (vec pass fail skips)
+    (let* ((r (car results))
+           (text (cat (at r 2) "\n" (at r 3)))
+           (why (if (tk/has-skip-suite text) "skipped the whole suite" (check-output (at r 1) (at r 2) (at r 3))))
+           (skip-lines (tk/skip-scan text)))
+      (if (equal why "")
+        (progn
+          (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/audio_rt/" (at r 0) " (" (str (at r 4)) " ms)"))
+          (print-skips (at r 0) skip-lines)
+          (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
+        (progn
+          (print (cat "[FAIL] tests/audio_rt/" (at r 0) " (" why ", " (str (at r 4)) " ms)"))
+          (print (s/rstrip-nl text))
+          (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
+
+;; Keep the manifest entries whose name contains filt.
+(def- select ((names (list str)) (filt str) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((or (equal filt "") (s/contains (car names) filt)) (select (cdr names) filt (cons (car names) acc)))
+        (t (select (cdr names) filt acc))))
+
+;; Run the selected suites in parallel; returns #(passed failed skipped-checks).
+(def- run-suites ((root str) (jobs i64) (filt str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "alien-audio-rt"
+    (lambda ((tmp-dir str)) -> (vec i64)
+      (let* ((tmp (if (s/starts-with tmp-dir "/") tmp-dir (sh/path-join (sh/cwd) tmp-dir)))
+             (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+             (home (or (sh/getenv "HOME") ""))
+             (names (select (suites) filt nil))
+             (job-list (if (null names) nil (build-jobs root tmp path-env home 0 names nil))))
+        (cond
+          ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
+          ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))
+          (t (report (sh/run-parallel jobs job-list) 0 0 0)))))))
+
+;; True iff Lean --version output declares exactly version 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Run run_verify.aln --verify-acr-file on path; returns (exit-code combined-output).
+(def- verify-file ((root str) (lean-bin str) (path str)) -> (list str) (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/run_verify.aln") "--verify-acr-file" path
+                              "--lean" lean-bin)
+                        "")))
+    (list (str (at r 0)) (cat (at r 1) (at r 2)))))
+
+;; Write text to dir/fname and verify it; returns (exit-code combined-output).
+(def- verify-copy-as ((root str) (lean-bin str) (dir str) (fname str) (text str)) -> (list str) (!io !fs !exec)
+  (let ((p (sh/path-join dir fname)))
+    (progn (write-file p text) (verify-file root lean-bin p))))
+
+;; Write text to dir/AdspCertificates.lean and verify it; returns (exit-code combined-output).
+(def- verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !exec)
+  (verify-copy-as root lean-bin dir "AdspCertificates.lean" text))
+
+;; Print a gate failure and return nil.
+(def- gate-fail ((msg str)) -> bool !io
+  (progn (print-err (cat "[FAIL] verify-audio-rt: " msg)) nil))
+
+;; Replace the first occurrence of old in text with new; "" when old does not occur (a setup failure).
+(def- replace-once ((text str) (old str) (new str)) -> str
+  (let ((i (string-find text old 0)))
+    (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+;; True when a model copy is rejected by the model checks: a source-rule violation, a missing required theorem,
+;; or a statement contract mismatch.
+(def- model-rejected-p ((model str) (contract str)) -> bool
+  (or (not (null (cert/cert-source-violations model))) (not (null (cert/cert-missing-required model)))
+      (not (equal (cert/cert-spec model) contract))))
+
+;; The static half of the gate: the model and every kernel section follow the source rules, the model declares
+;; every required theorem and matches the frozen statement contract, and the committed certificate equals the
+;; rendering byte for byte. Weakened, deleted, and redefined copies of the model must be rejected.
+(def- gate-fresh ((model (? str)) (committed (? str)) (contract (? str))) -> bool !io
+  (cond
+    ((null model) (gate-fail (cat "cannot read " (cert/cert-model-path))))
+    ((null committed) (gate-fail (cat "cannot read " (cert/cert-file-path))))
+    ((null contract) (gate-fail (cat "cannot read " (cert/cert-contract-path))))
+    ((not (null (cert/cert-source-violations model)))
+     (gate-fail (cat "AdspModel.lean.in breaks a source rule: " (car (cert/cert-source-violations model)))))
+    ((not (null (sections-violations (cert/cert-kernel-sections) nil)))
+     (gate-fail (cat "a kernel section breaks a source rule: " (car (sections-violations (cert/cert-kernel-sections) nil)))))
+    ((not (null (cert/cert-missing-required model)))
+     (gate-fail (cat "AdspModel.lean.in lacks required theorem " (car (cert/cert-missing-required model)))))
+    ((not (null (cert/cert-missing-kernel-required committed)))
+     (gate-fail (cat "AdspCertificates.lean lacks required kernel theorem " (car (cert/cert-missing-kernel-required committed)))))
+    ((not (equal (cert/cert-spec model) contract))
+     (gate-fail (cat "the model's statements or definitions differ from " (cert/cert-contract-path)
+                     "; review the change and update the contract with gen_certs.aln --print-contract")))
+    ((not (equal committed (cert/cert-render model (cert/cert-kernel-sections))))
+     (gate-fail "AdspCertificates.lean is stale or hand-edited: run bench/verify/audio_rt/gen_certs.aln --write"))
+    (t (gate-negatives model contract))))
+
+;; The source-rule violations of every kernel section.
+(def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
+  (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
+
+;; The contract-faking copy of the model: ring_protocol weakened to `True` and declared after the last tactic of
+;; contents_release on the same line, with its frozen statement kept inside a `/--/` doc comment that Lean never
+;; closes there, so only a scan that misreads both sees the original theorem ("" when an anchor is missing).
+(def- doc-fake-copy ((model str)) -> str
+  (let* ((weak (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                             "  congr 2\n  omega theorem ring_protocol : True := trivial\n\n/-- The protocol state"))
+         (i (string-find weak "/-- `ring_protocol`:" 0))
+         (j (string-find weak "theorem ring_protocol {α : Type} :" 0))
+         (e (if (fx< j 0) -1 (string-find weak ":= by\n" j)))
+         (k (string-find weak "theorem occ_refines " 0)))
+    (if (or (equal weak "") (fx< i 0) (fx< j i) (fx< e j) (fx< k e))
+      ""
+      (cat (sub weak 0 i) "/--/\n" (sub weak j (fx+ e 6)) "  trivial -/\n" (sub weak k (len weak))))))
+
+;; Model-level negatives: a weakened statement (one also inside a record update), a deleted required theorem, a
+;; redefined definition, a theorem hidden behind a comment, Init-only breaches with a tab and behind a comment, an
+;; indented `variable`, a string literal that hides a comment marker, a definition declared after a tactic on the
+;; same line (it would shadow `min` in later statements), a weakened theorem behind a `/--/` copy of its statement
+;; (`doc-fake-copy`), a `/-/- -/` comment-desync hidden `def`, char/comment/operator/numeral token-gluing bypasses
+;; (`'a'def`, `'a'/- -/def`, `!sorry`, `1def`), glued comment openers (`//-` hiding `instance hiddenInst`, `<--`
+;; hiding `sorry`), an Init-only `assert_not_exists` command, and a one-byte edit must each be rejected or seen as
+;; stale.
+(def- gate-negatives ((model str) (contract str)) -> bool !io
+  (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
+         (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
+                               "contents { r with mem := r.mem } = contents r"))
+         (gone (replace-once model "theorem drain_exact " "theorem drain_exact_gone "))
+         (redef (replace-once model "  | p, F, [] => p = F\n" "  | _, _, [] => True\n"))
+         (hidden (replace-once model "theorem split_invariant " "/- the original -/ theorem split_invariant "))
+         (tabimp (cat "import\tStd\n" model))
+         (cmtimp (cat "/- a note -/ import Std\n" model))
+         (varhide (replace-once model "namespace AdspCertificates\n" "namespace AdspCertificates\n  variable (hFalse : False)\n"))
+         (strhide (replace-once model "theorem split_invariant "
+                                "theorem pad : True := by\n  let _x := \"/-\"\n  trivial\n-- -/\ntheorem split_invariant "))
+         (midshadow (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                  "  congr 2\n  omega def min (a b : Nat) : Nat := a\n\n/-- The protocol state"))
+         (docfake (doc-fake-copy model))
+         (opdesync (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                 "  congr 2\n  omega\n\n/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n\n/-- The protocol state"))
+         (chardef (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
+         (charcmt (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
+         (bangsorry (replace-once model "  exact bmod_of_inR x h\n" "  have _ : Bool := !sorry\n  exact bmod_of_inR x h\n"))
+         (numdef (replace-once model "  exact bmod_of_inR x h\n"
+                               "  exact (fun (_ : Nat) => bmod_of_inR x h) 1def hidden_num_def (n : Nat) : Nat := n\n"))
+         (initcmd (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact bmod_of_inR x h assert_not_exists NonExistentFoo\n"))
+         (subhide (replace-once model "  exact bmod_of_inR x h\n"
+                                "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+         (bindhide (replace-once model "  exact bmod_of_inR x h\n"
+                                 "  exact bmod_of_inR x h <-- sorry\n")))
+    (cond
+      ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden "") (equal varhide "")
+           (equal strhide "") (equal midshadow "") (equal docfake "") (equal opdesync "") (equal chardef "")
+           (equal charcmt "") (equal bangsorry "") (equal numdef "") (equal initcmd "") (equal subhide "")
+           (equal bindhide ""))
+       (gate-fail "negative test setup: a mutation target is missing from the model"))
+      ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
+      ((not (model-rejected-p recupd contract)) (gate-fail "a weakened writes_invisible statement was accepted"))
+      ((not (model-rejected-p gone contract)) (gate-fail "a deleted drain_exact theorem was accepted"))
+      ((not (model-rejected-p redef contract)) (gate-fail "a redefined Covers was accepted"))
+      ((not (model-rejected-p hidden contract)) (gate-fail "a theorem behind a comment was accepted"))
+      ((not (model-rejected-p tabimp contract)) (gate-fail "a tab-separated import was accepted"))
+      ((not (model-rejected-p cmtimp contract)) (gate-fail "an import behind a comment was accepted"))
+      ((not (model-rejected-p varhide contract)) (gate-fail "an indented variable was accepted"))
+      ((not (model-rejected-p strhide contract)) (gate-fail "a string literal hiding a comment marker was accepted"))
+      ((not (model-rejected-p midshadow contract)) (gate-fail "a definition declared after a tactic on the same line was accepted"))
+      ((not (model-rejected-p docfake contract)) (gate-fail "a weakened ring_protocol behind a /--/ copy of its statement was accepted"))
+      ((not (model-rejected-p opdesync contract)) (gate-fail "a def behind /-/- -/ comment opener desync was accepted"))
+      ((not (model-rejected-p chardef contract)) (gate-fail "a def glued to a char literal ('a'def) was accepted"))
+      ((not (model-rejected-p charcmt contract)) (gate-fail "a def separated from a char literal by a block comment ('a'/- -/def) was accepted"))
+      ((not (model-rejected-p bangsorry contract)) (gate-fail "an operator-prefixed !sorry was accepted"))
+      ((not (model-rejected-p numdef contract)) (gate-fail "a def glued to a numeral (1def) was accepted"))
+      ((not (model-rejected-p initcmd contract)) (gate-fail "an Init command (assert_not_exists) was accepted"))
+      ((not (model-rejected-p subhide contract)) (gate-fail "a glued //- opener hiding instance hiddenInst was accepted"))
+      ((not (model-rejected-p bindhide contract)) (gate-fail "a glued <-- opener hiding sorry was accepted"))
+      ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
+       (gate-fail "the freshness check cannot see a one-byte model edit"))
+      (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
+                            " required theorems present, statement contract unchanged; 20 model negatives rejected"))
+                t)))))
+
+;; True when run_verify rejected a copy of fname for the expected reason.
+(def- rejected-file-for ((r (list str)) (fname str) (why str)) -> bool
+  (and (not (equal (at r 0) "0")) (s/contains (at r 1) (cat "[REJECT] " fname ": ")) (s/contains (at r 1) why)))
+
+;; True when run_verify rejected a copy of AdspCertificates.lean for the expected reason.
+(def- rejected-for ((r (list str)) (why str)) -> bool
+  (rejected-file-for r "AdspCertificates.lean" why))
+
+;; True when text reports `lean exited 1` exactly (a Lean error), not another exit status such as a timeout.
+(def- lean-exit1-p ((text str) (from i64)) -> bool
+  (let ((i (string-find text "lean exited 1" from)))
+    (cond ((fx< i 0) nil)
+          ((or (fx>= (fx+ i 13) (len text)) (not (and (fx>= (byte text (fx+ i 13)) 48) (fx<= (byte text (fx+ i 13)) 57)))) t)
+          (t (lean-exit1-p text (fx+ i 1))))))
+
+;; The Lean half of the gate, on a private snapshot of the bytes the freshness check compared: run_verify accepts
+;; it with every theorem audited, and rejects an injected sorry, a dropped axiom report, and a broken proof for
+;; exactly those reasons.
+(def- gate-lean ((root str) (lean-bin str) (committed-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_gate"))
+        (committed (if (null committed-opt) "" committed-opt)))
+    (if (null tdir)
+      (gate-fail "cannot create a temporary directory")
+      (let* ((n (len (cert/cert-theorem-names committed)))
+             (ok-line (cat "[OK] AdspCertificates.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+             (r0 (verify-copy root lean-bin tdir committed))
+             (sorry-copy (replace-once committed "  split <;> omega\n" "  sorry\n"))
+             (drop-copy (replace-once committed "#print axioms AdspCertificates.ring_fifo\n" ""))
+             (broken-copy (replace-once committed "  split <;> omega\n" "  rfl\n"))
+             (r1 (verify-copy root lean-bin tdir sorry-copy))
+             (r2 (verify-copy root lean-bin tdir drop-copy))
+             (r3 (verify-copy root lean-bin tdir broken-copy))
+             (_ (sh/rm-rf tdir)))
+        (cond
+          ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line))) (gate-fail (cat "run_verify rejected:\n" (at r0 1))))
+          ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+           (gate-fail "negative test setup: a mutation target is missing from the certificate"))
+          ((not (rejected-for r1 "forbidden token(s) [sorry]")) (gate-fail "an injected sorry was not rejected as such"))
+          ((not (rejected-for r2 "without a '#print axioms' command: AdspCertificates.ring_fifo"))
+           (gate-fail "a dropped axiom report was not rejected as such"))
+          ((not (and (rejected-for r3 "lean exited") (lean-exit1-p (at r3 1) 0) (not (s/contains (at r3 1) "timed out"))))
+           (gate-fail "a broken proof was not rejected by a Lean error"))
+          (t (progn (print (cat "[OK] verify-audio-rt: " (str n) " theorems verified on a private snapshot; an injected "
+                                "sorry, a dropped axiom report and a broken proof are rejected for those reasons"))
+                    t)))))))
+
+;; Run gen_certs.aln --check, the developer path to the same freshness check; true when it exits 0.
+(def- gen-check-ok ((root str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/audio_rt/gen_certs.aln") "--check")
+                        "")))
+    (if (fx= (at r 0) 0) t (gate-fail (cat "gen_certs.aln --check failed:\n" (at r 1) (at r 2))))))
+
+;; Read a repository file, or nil when it does not exist.
+(def- read-opt ((root str) (rel str)) -> (? str) !fs-ro
+  (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil)))
+
+;; Verify bench/verify/audio_rt/AdspHelpers.lean on a private snapshot with negative tests (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-helpers-lean ((root str) (lean-bin str) (helpers-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_helpers_gate"))
+        (helpers (if (null helpers-opt) "" helpers-opt)))
+    (cond
+      ((null helpers-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspHelpers.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspHelpers"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names helpers)))
+              (ok-line (cat "[OK] AdspHelpers.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" helpers))
+              (sorry-copy (replace-once helpers "  cases xs <;> rfl\n" "  sorry\n"))
+              (drop-copy (replace-once helpers "#print axioms AdspHelpers.voice_alloc_unique\n" ""))
+              (broken-copy (replace-once helpers "  cases xs <;> rfl\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspHelpers.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspHelpers.lean"))
+           ((not (rejected-file-for r1 "AdspHelpers.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspHelpers.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspHelpers.lean" "without a '#print axioms' command: AdspHelpers.voice_alloc_unique"))
+            (gate-fail "AdspHelpers.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspHelpers.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspHelpers.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspHelpers.lean " (str n)
+                                 " theorems verified on a private snapshot (voice_alloc_unique + voice_alloc_bounded); "
+                                 "negative controls rejected"))
+                     t))))))))
+
+;; Extract lib/audio_rt/voice_alloc.aln via alien --expand-macros + alien-lean --roots; returns text or nil.
+(def- extract-voice-alloc ((root str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_va_ext")))
+    (if (null tdir)
+      nil
+      (let* ((exp-p (sh/path-join tdir "voice_alloc.expanded.aln"))
+             (lean-p (sh/path-join tdir "voice_alloc.lean"))
+             (roots (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,"
+                         "audio_rt.voice_alloc/va-age-elapsed,audio_rt.voice_alloc/va-find-note,"
+                         "audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+                         "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,"
+                         "audio_rt.voice_alloc/va-set-age,audio_rt.voice_alloc/va-alloc-steps"))
+             (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros"
+                                    "--file" (sh/path-join root "lib/audio_rt/voice_alloc.aln")
+                                    "--lib-dir" (sh/path-join root "lib") "--out" exp-p)
+                              ""))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp-p
+                                      "--roots" roots "--module" "AdspHelpers" "--import-prelude"
+                                      "--out" lean-p)
+                                "")
+                   (vec 1 "" "")))
+             (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-p)) (read-file lean-p) nil))
+             (_ (sh/rm-rf tdir)))
+        txt))))
+
+;; True when a mutated helpers copy is rejected by source/extraction checks or the frozen helpers contract.
+(def- helpers-rejected-p ((htext str) (extracted str) (hcontract str)) -> bool
+  (or (not (null (cert/cert-helpers-violations htext extracted)))
+      (not (equal (cert/cert-helpers-spec htext) hcontract))))
+
+;; Static freshness, source-rule, contract, and 7 negative controls on the exact AdspHelpers.lean snapshot.
+(def- gate-helpers-fresh ((helpers (? str)) (hcontract (? str)) (extracted (? str))) -> bool !io
+  (cond
+    ((null helpers) (gate-fail (cat "cannot read " (cert/cert-helpers-file-path))))
+    ((null hcontract) (gate-fail (cat "cannot read " (cert/cert-helpers-contract-path))))
+    ((null extracted) (gate-fail "failed to extract lib/audio_rt/voice_alloc.aln via alien-lean"))
+    ((not (null (cert/cert-helpers-violations helpers extracted)))
+     (gate-fail (cat "AdspHelpers.lean breaks a source/extraction rule: "
+                     (car (cert/cert-helpers-violations helpers extracted)))))
+    ((not (equal (cert/cert-helpers-spec helpers) hcontract))
+     (gate-fail (cat "AdspHelpers.lean statements or definitions differ from "
+                     (cert/cert-helpers-contract-path))))
+    (t
+     (let* ((edit-ext (replace-once helpers "def audio_rt_voice_alloc_va_word32_int"
+                                    "def audio_rt_voice_alloc_va_word32_int_edit"))
+            (weak-uniq (replace-once helpers "UniqueActive notes' := by" "True := by"))
+            (weak-bnd (replace-once helpers "0 ≤ steps ∧ steps ≤ 3 * n) := by" "True) := by"))
+            (redef-ua (replace-once helpers "0 ≤ xs[i]! → xs[i]! = xs[j]! → i = j" "True"))
+            (decoy (replace-once helpers "theorem voice_alloc_unique "
+                                 "-- theorem voice_alloc_unique \ntheorem voice_alloc_unique_renamed "))
+            (extra-imp (replace-once helpers "\nnamespace AdspHelpers\n\nopen AlienPrelude"
+                                     "\nimport Std\nnamespace AdspHelpers\n\nopen AlienPrelude"))
+            (bad-var (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                   "variable [AValModel]\nvariable (hFalse : False)\n\n/-- Explicit"))
+            (bad-cont (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                    "variable [AValModel]\n  (hFalse : False)\n\n/-- Explicit")))
+       (cond
+         ((or (equal edit-ext "") (equal weak-uniq "") (equal weak-bnd "") (equal redef-ua "")
+              (equal decoy "") (equal extra-imp "") (equal bad-var "") (equal bad-cont ""))
+          (gate-fail "helpers negative test setup: a mutation target is missing from AdspHelpers.lean"))
+         ((not (helpers-rejected-p edit-ext extracted hcontract))
+          (gate-fail "a 1-byte edit inside the extracted voice_alloc region was accepted"))
+         ((not (helpers-rejected-p weak-uniq extracted hcontract))
+          (gate-fail "a weakened voice_alloc_unique statement was accepted"))
+         ((not (helpers-rejected-p weak-bnd extracted hcontract))
+          (gate-fail "a weakened voice_alloc_bounded statement was accepted"))
+         ((not (helpers-rejected-p redef-ua extracted hcontract))
+          (gate-fail "a redefined UniqueActive definition was accepted"))
+         ((not (helpers-rejected-p decoy extracted hcontract))
+          (gate-fail "a comment decoy for voice_alloc_unique was accepted"))
+         ((not (helpers-rejected-p extra-imp extracted hcontract))
+          (gate-fail "an extra import Std in AdspHelpers.lean was accepted"))
+         ((not (helpers-rejected-p bad-var extracted hcontract))
+          (gate-fail "an injected variable (hFalse : False) in AdspHelpers.lean was accepted"))
+         ((not (helpers-rejected-p bad-cont extracted hcontract))
+          (gate-fail "a binder continuing the allowlisted variable line in AdspHelpers.lean was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-helpers-file-path)
+                               " extracted region and statement contract are fresh; 8 helper negatives rejected"))
+                   t)))))))
+
+;; Build n repeated `SSet "y" (XFBin FAdd (XVar "y") (XF32 0))` statements onto acc for deep straight-line cert testing.
+(def- deep-add-stmts ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0)
+    acc
+    (deep-add-stmts (fx- n 1)
+      (cons (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "y") (ir/XF32 0))) acc))))
+
+;; Emit one validated certificate section or return "" on error.
+(def- emit-gate-sec ((p sc/Program)) -> str
+  (match (ce/cert-for-program p) ((res/Ok s) s) (_ "")))
+
+;; Verify freshly emitted standalone Lean certificates for zero-step, SIf branching, and 150-statement straight-line
+;; kernels directly through Lean 4.36.0 (`:= by decide +kernel` step-cost regression gate).
+(def- gate-emit-lean ((root str) (lean-bin str) (model-opt (? str))) -> bool (!io !fs !exec !try)
+  (let* ((k-zero (ir/make-kernel "zero_st_gate" 32 1 1 (list 48000) 4 8 4 nil 16384 nil nil))
+         (p-zero (sc/program-build k-zero 0 nil nil nil nil nil (list (sc/WireIn 0)) nil nil nil))
+         (k-br (ir/make-kernel "br_k_gate" 32 1 1 (list 48000) 4 4 2 nil 65536
+                 (list (ir/make-region "arr" (ir/EF32) 4 16 (ir/KState) "n0"))
+                 (list (ir/make-step "n0" (ir/SKFrame) 1 1
+                         (list (ir/SLet "y" (ir/TF32) (ir/XF32 0))
+                               (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
+                                 (list (ir/SSet "y" (ir/XLoad (ir/TF32) "arr" (ir/IConst 0))))
+                                 (list (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "arr" (ir/IConst 1))))))
+                               (ir/SOut 0 (ir/XVar "y")))))))
+         (p-br (sc/program-build k-br 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (d-body (cons (ir/SLet "y" (ir/TF32) (ir/XIn 0))
+                       (deep-add-stmts 148 (list (ir/SOut 0 (ir/XVar "y"))))))
+         (k-deep (ir/make-kernel "deep150_gate" 32 1 1 (list 48000) 4 4 2 nil 131072 nil
+                   (list (ir/make-step "n0" (ir/SKFrame) 1 1 d-body))))
+         (p-deep (sc/program-build k-deep 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (s0 (emit-gate-sec p-zero))
+         (s1 (emit-gate-sec p-br))
+         (s2 (emit-gate-sec p-deep))
+         (tdir (sh/mktemp-dir "audio_rt_emit_gate")))
+    (cond
+      ((null model-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspModel.lean.in for emitted-cert gate"))
+      ((or (equal s0 "") (equal s1 "") (equal s2 ""))
+       (progn (if (not (null tdir)) (sh/rm-rf tdir) nil)
+              (gate-fail "failed to emit zero-step, SIf, or deep-150 certificate section")))
+      ((null tdir) (gate-fail "cannot create a temporary directory for emitted-cert gate"))
+      (t
+       (let* ((doc (cert/cert-render model-opt (list s0 s1 s2)))
+              (n (len (cert/cert-theorem-names doc)))
+              (ok-line (cat "[OK] AdspEmitGate.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspEmitGate.lean" doc))
+              (_ (sh/rm-rf tdir)))
+         (if (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line))
+           (progn (print (cat "[OK] verify-audio-rt: emitted zero-step, SIf, and 150-stmt straight-line certificates "
+                              "verified directly by Lean 4.36.0 (" (str n) " theorems)"))
+                  t)
+           (gate-fail (cat "emitted zero-step/SIf/deep-150 certificate failed Lean verification:\n" (at r0 1)))))))))
+
+;; Expected `#print axioms AdspWave345.<name>` lines in order.
+(def- w345-axioms-lines ((names (list str)) (acc str)) -> str
+  (if (null names)
+    acc
+    (w345-axioms-lines (cdr names) (cat acc "#print axioms AdspWave345." (car names) "\n"))))
+
+;; True when a copy of AdspWave345.lean violates its static rules, axiom tail, or frozen statement contract.
+(def- wave345-rejected-p ((w345 str) (contract str)) -> bool
+  (let* ((body-end (string-find w345 "\n-- Axiom audit:" 0))
+         (body (if (fx< body-end 0) "" (sub w345 0 body-end)))
+         (tail (if (fx< body-end 0) "" (sub w345 (fx+ body-end 1) (len w345))))
+         (names (cert/cert-theorem-names body))
+         (want-tail (w345-axioms-lines names "-- Axiom audit: one report for every public theorem above.\n"))
+         (norm (replace-once (replace-once body "namespace AdspWave345\n" "namespace AdspCertificates\n")
+                             "end AdspWave345" "end AdspCertificates")))
+    (or (fx< body-end 0)
+        (s/starts-with w345 "import ")
+        (s/contains w345 "\nimport ")
+        (not (s/contains body "namespace AdspWave345\n"))
+        (not (s/contains body "end AdspWave345"))
+        (equal norm "")
+        (not (null (cert/cert-source-violations norm)))
+        (not (fx= (len names) 27))
+        (not (equal tail want-tail))
+        (not (equal (cert/cert-spec body) contract)))))
+
+;; Static source-rule, frozen-contract, axiom-block, and 4 negative controls on AdspWave345.lean.
+(def- gate-wave345-fresh ((w345 (? str)) (wcontract (? str))) -> bool !io
+  (cond
+    ((null w345) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345.lean"))
+    ((null wcontract) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345Contract.txt"))
+    ((wave345-rejected-p w345 wcontract)
+     (gate-fail "AdspWave345.lean breaks a source rule, axiom-block check, or frozen AdspWave345Contract.txt"))
+    (t
+     (let* ((weak (replace-once w345 "aecDtNext rawCnt capOk farAct dtRaw divP ≤ 24 := by" "True := by"))
+            (gone (replace-once w345 "theorem fifo_trace_preserves_inv " "theorem fifo_trace_preserves_inv_gone "))
+            (redef (replace-once w345 "  let c0 := Nat.min rawCnt 24\n" "  let c0 := 0\n"))
+            (imp0 (cat "import Std\n" w345)))
+       (cond
+         ((or (equal weak "") (equal gone "") (equal redef ""))
+          (gate-fail "wave345 negative test setup: a mutation target is missing from AdspWave345.lean"))
+         ((not (wave345-rejected-p weak wcontract))
+          (gate-fail "AdspWave345.lean: a weakened aec_dt_cnt_bounded statement was accepted"))
+         ((not (wave345-rejected-p gone wcontract))
+          (gate-fail "AdspWave345.lean: a renamed fifo_trace_preserves_inv theorem was accepted"))
+         ((not (wave345-rejected-p redef wcontract))
+          (gate-fail "AdspWave345.lean: a redefined aecDtNext model was accepted"))
+         ((not (wave345-rejected-p imp0 wcontract))
+          (gate-fail "AdspWave345.lean: a line-1 import Std was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspWave345.lean "
+                               "source rules, axiom block, and frozen AdspWave345Contract.txt are fresh; 4 negatives rejected"))
+                   t)))))))
+
+;; Verify bench/verify/audio_rt/AdspWave345.lean on a private snapshot with negative controls (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-wave345-lean ((root str) (lean-bin str) (w345-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_w345_gate"))
+        (w345 (if (null w345-opt) "" w345-opt)))
+    (cond
+      ((null w345-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspWave345"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names w345)))
+              (ok-line (cat "[OK] AdspWave345.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspWave345.lean" w345))
+              (sorry-copy (replace-once w345 "  unfold clearBit setBit; omega\n" "  sorry\n"))
+              (drop-copy (replace-once w345 "#print axioms AdspWave345.clearBit_setBit\n" ""))
+              (broken-copy (replace-once w345 "  unfold clearBit setBit; omega\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspWave345.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspWave345.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspWave345.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspWave345.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspWave345.lean"))
+           ((not (rejected-file-for r1 "AdspWave345.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspWave345.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspWave345.lean" "without a '#print axioms' command: AdspWave345.clearBit_setBit"))
+            (gate-fail "AdspWave345.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspWave345.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspWave345.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspWave345.lean " (str n)
+                                 " theorems verified on a private snapshot; negative controls rejected"))
+                     t))))))))
+
+;; Expected `#print axioms AdspPhase2.<name>` lines in order.
+(def- p2-axioms-lines ((names (list str)) (acc str)) -> str
+  (if (null names)
+    acc
+    (p2-axioms-lines (cdr names) (cat acc "#print axioms AdspPhase2." (car names) "\n"))))
+
+;; True when a copy of AdspPhase2.lean violates its static rules, axiom tail, or frozen statement contract.
+(def- phase2-rejected-p ((p2 str) (contract str)) -> bool
+  (let* ((body-end (string-find p2 "\n-- Axiom audit:" 0))
+         (body (if (fx< body-end 0) "" (sub p2 0 body-end)))
+         (tail (if (fx< body-end 0) "" (sub p2 (fx+ body-end 1) (len p2))))
+         (names (cert/cert-theorem-names body))
+         (want-tail (p2-axioms-lines names "-- Axiom audit: one report for every public theorem above.\n"))
+         (norm (replace-once (replace-once body "namespace AdspPhase2\n" "namespace AdspCertificates\n")
+                             "end AdspPhase2" "end AdspCertificates")))
+    (or (fx< body-end 0)
+        (s/starts-with p2 "import ")
+        (s/contains p2 "\nimport ")
+        (not (s/contains body "namespace AdspPhase2\n"))
+        (not (s/contains body "end AdspPhase2"))
+        (equal norm "")
+        (not (null (cert/cert-source-violations norm)))
+        (not (fx= (len names) 23))
+        (not (equal tail want-tail))
+        (not (equal (cert/cert-spec body) contract)))))
+
+;; Static source-rule, frozen-contract, axiom-block, and 4 negative controls on AdspPhase2.lean.
+(def- gate-phase2-fresh ((p2 (? str)) (pcontract (? str))) -> bool !io
+  (cond
+    ((null p2) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2.lean"))
+    ((null pcontract) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2Contract.txt"))
+    ((phase2-rejected-p p2 pcontract)
+     (gate-fail "AdspPhase2.lean breaks a source rule, axiom-block check, or frozen AdspPhase2Contract.txt"))
+    (t
+     (let* ((weak (replace-once p2 "pvDryRun hops pos ≤ 1024 := by" "True := by"))
+            (gone (replace-once p2 "theorem x64_mxcsr_canonical :" "theorem x64_mxcsr_canonical_gone :"))
+            (redef (replace-once p2 "def x64FrameAligned (raw : Nat) : Nat := ((raw + 15) / 16) * 16"
+                                    "def x64FrameAligned (raw : Nat) : Nat := 0"))
+            (imp0 (cat "import Std\n" p2)))
+       (cond
+         ((or (equal weak "") (equal gone "") (equal redef ""))
+          (gate-fail "phase2 negative test setup: a mutation target is missing from AdspPhase2.lean"))
+         ((not (phase2-rejected-p weak pcontract))
+          (gate-fail "AdspPhase2.lean: a weakened pv_dry_trace_bounded statement was accepted"))
+         ((not (phase2-rejected-p gone pcontract))
+          (gate-fail "AdspPhase2.lean: a renamed x64_mxcsr_canonical theorem was accepted"))
+         ((not (phase2-rejected-p redef pcontract))
+          (gate-fail "AdspPhase2.lean: a redefined x64FrameAligned model was accepted"))
+         ((not (phase2-rejected-p imp0 pcontract))
+          (gate-fail "AdspPhase2.lean: a line-1 import Std was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspPhase2.lean "
+                               "source rules, axiom block, and frozen AdspPhase2Contract.txt are fresh; 4 negatives rejected"))
+                   t)))))))
+
+;; Verify bench/verify/audio_rt/AdspPhase2.lean on a private snapshot with negative controls (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-phase2-lean ((root str) (lean-bin str) (p2-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_p2_gate"))
+        (p2 (if (null p2-opt) "" p2-opt)))
+    (cond
+      ((null p2-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspPhase2"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names p2)))
+              (ok-line (cat "[OK] AdspPhase2.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" p2))
+              (sorry-copy (replace-once p2 "  Nat.mul_comm G B\n" "  sorry\n"))
+              (drop-copy (replace-once p2 "#print axioms AdspPhase2.sfor_interchange_work_eq\n" ""))
+              (broken-copy (replace-once p2 "  Nat.mul_comm G B\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspPhase2.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspPhase2.lean"))
+           ((not (rejected-file-for r1 "AdspPhase2.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspPhase2.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspPhase2.lean" "without a '#print axioms' command: AdspPhase2.sfor_interchange_work_eq"))
+            (gate-fail "AdspPhase2.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspPhase2.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspPhase2.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspPhase2.lean " (str n)
+                                 " theorems verified on a private snapshot; negative controls rejected"))
+                     t))))))))
+
+;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
+(def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((model (read-opt root (cert/cert-model-path)))
+        (committed (read-opt root (cert/cert-file-path)))
+        (contract (read-opt root (cert/cert-contract-path)))
+        (helpers (read-opt root (cert/cert-helpers-file-path)))
+        (hcontract (read-opt root (cert/cert-helpers-contract-path)))
+        (w345 (read-opt root "bench/verify/audio_rt/AdspWave345.lean"))
+        (wcontract (read-opt root "bench/verify/audio_rt/AdspWave345Contract.txt"))
+        (p2 (read-opt root "bench/verify/audio_rt/AdspPhase2.lean"))
+        (pcontract (read-opt root "bench/verify/audio_rt/AdspPhase2Contract.txt"))
+        (extracted (extract-voice-alloc root)))
+    (if (not (and (gate-fresh model committed contract)
+                  (gate-helpers-fresh helpers hcontract extracted)
+                  (gate-wave345-fresh w345 wcontract)
+                  (gate-phase2-fresh p2 pcontract)
+                  (gen-check-ok root)))
+      -1
+      (let ((lean-bin (sh/find-lean)))
+        (cond
+          ((null lean-bin)
+           (if require-lean
+             (progn (print-err "[FAIL] verify-audio-rt: lean not found (--require-lean)") -1)
+             (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
+          ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
+           (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
+          ((and (gate-lean root lean-bin committed)
+                (gate-helpers-lean root lean-bin helpers)
+                (gate-wave345-lean root lean-bin w345)
+                (gate-phase2-lean root lean-bin p2)
+                (gate-emit-lean root lean-bin model)) 1)
+          (t -1))))))
+
+;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
+(def- run-all ((root str) (jobs i64) (filt str) (lean-only bool) (require-lean bool)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((orphans (unlisted (sys-readdir (sh/path-join root "tests/audio_rt")) nil))
+         (gone (missing root (suites) nil)))
+    (cond
+      ((not (null orphans)) (progn (print-err (cat "[FAIL] audio_rt: suite not in the manifest: " (car orphans))) 1))
+      ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest suite is missing: " (car gone))) 1))
+      (t
+       (let* ((start (sys-time-ns))
+              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt)))
+              (lg (run-gate root require-lean))
+              (skips (fx+ (at tally 2) (if (fx= lg 0) 1 0)))
+              (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0))))
+         (print (cat "audio_rt summary: " (str (at tally 0)) " suites passed, " (str (at tally 1)) " failed, Lean gate "
+                     (cond ((fx> lg 0) "PASSED") ((fx= lg 0) "SKIPPED") (t "FAILED"))
+                     (if (and (fx= fails 0) (fx> skips 0)) (cat ", PASSED-WITH-SKIPS (" (str skips) " skipped checks are NOT verified)") "")
+                     " (" (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms)"))
+         (if (fx= fails 0) 0 1))))))
+
+;; CLI entrypoint for the audio_rt test runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (art-options))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (jobs (get opts "jobs"))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help") (print (cli/format-usage "run_audio_rt_tests.aln" "audio_rt suites and Lean gate" specs)) 0)
+          ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err "[FAIL] --jobs must be 1..16") 2))
+          ((null root) (progn (print-err "[FAIL] audio_rt: run from the Alien checkout") 1))
+          (t (run-all root jobs (get opts "filter") (get opts "lean-only") (get opts "require-lean"))))))))

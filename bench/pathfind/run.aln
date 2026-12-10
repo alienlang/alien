@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; bench/pathfind/run.aln -- Pinned, interleaved 5-language spatial pathfinding & road-routing benchmark.
+;;; Compares Alien -O2 vs C -O3 -march=native (ASan+UBSan+LSan verified), Go, Node V8, and Python 3 on:
+;;;   (1) 512x512 room/pillar obstacle grid: 200 8-way strict A* queries AND 200 Jump Point Search (JPS) queries
+;;;   (2) 50,000-node / 199,100-edge directed planar road grid: 200 Bidirectional Dijkstra queries AND 2,000 CH queries
+;;; Usage: PATH="$PWD/build:$PATH" ./bench/pathfind/run.aln [--cpu N] [--rounds 3]
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Benchmark arm prefix ending immediately before the workload name and fixture scratch directory.
+(struct Arm (name str) (argv (list str)))
+
+;; Runs a command and fails closed on nonzero status, returning trimmed stdout.
+(def- checked ((argv (list str)) (label str)) -> str !exec
+  (let ((run (sh/exec-cmd argv "")))
+    (if (fx= (at run 0) 0) (s/trim (at run 1))
+      (error (cat label " exited " (str (at run 0)) ": " (at run 2) (at run 1))))))
+
+;; Checks required host tools, printing [SKIP] lines for any missing optional tool.
+(def- available ((tools (list str))) -> bool (!io !fs-ro !exec)
+  (if (null tools) t
+    (let* ((name (car tools))
+           (p (if (fx= (byte name 0) 47) (sh/exec-p name) (not (null (sh/which name)))))
+           (present (if p t (progn (print (cat "[SKIP] pathfind benchmark: " name " not found")) nil)))
+           (rest (available (cdr tools))))
+      (and present rest))))
+
+;; Sanitizer instrumentation flags shared between compiler probe and C sanitizer gate build.
+(def- sanitizer-flags () -> (list str)
+  (list "-fsanitize=address,undefined,leak" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer" "-no-pie"))
+
+;; Builds Alien -O2, C -O3 -march=native, Go, Node, Python, and C-sanitizers arms inside tmp.
+(def- build-arms ((root str) (src str) (tmp str) (san-cc str)) -> (list Arm) !exec
+  (let* ((alien (cat tmp "/alien")) (c (cat tmp "/c")) (go (cat tmp "/go")) (san (cat tmp "/c-san"))
+         (_a (checked (list (cat root "/build/alien") "-O2" "--strict-types" "--caps" "io,fs-ro,fs" "--lib-dir" (cat root "/lib")
+                        "--file" (cat src "/driver.aln") "--bin" alien) "Alien build"))
+         (_c (checked (list "/usr/bin/gcc" "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+                        (cat src "/baseline.c") "-o" c "-lm") "C build"))
+         (_g (checked (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOPROXY=off" "GO111MODULE=off" "GOFLAGS=" "CGO_ENABLED=0" "GOMAXPROCS=4"
+                        "/usr/bin/go" "build" "-p" "4" "-o" go (cat src "/baseline.go")) "Go build"))
+         (_s (checked (append (list san-cc "-std=c11" "-O1" "-g")
+                        (append (sanitizer-flags) (list (cat src "/baseline.c") "-o" san "-lm"))) "C sanitizer build")))
+    (list (make-arm "Alien" (list alien "--call" "xa-cli-main" "--"))
+          (make-arm "C" (list c))
+          (make-arm "Go" (list "/usr/bin/env" "GOMAXPROCS=1" go))
+          (make-arm "Node" (list "/usr/bin/node" (cat src "/baseline.js")))
+          (make-arm "Python" (list "/usr/bin/python3" "-I" (cat src "/baseline.py")))
+          (make-arm "C-sanitizers" (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=2048"
+                                     "UBSAN_OPTIONS=halt_on_error=1" san)))))
+
+;; Prints host toolchain versions outside all timed regions.
+(def- versions () -> i64 (!io !exec)
+  (progn
+    (print (car (s/split-lines (checked (list "/usr/bin/gcc" "--version") "gcc version"))))
+    (print (checked (list "/usr/bin/go" "version") "Go version"))
+    (print (cat "Node " (checked (list "/usr/bin/node" "--version") "Node version")))
+    (print (checked (list "/usr/bin/python3" "--version") "Python version")) 0))
+
+;; Extracts key=value from prepare output line.
+(def- parse-kv ((out str) (key str)) -> str
+  (let* ((needle (cat key "="))
+         (idx (s/index-of out needle)))
+    (if (fx< idx 0) (error (cat "missing " needle " in prepare output: " out))
+      (let* ((rest (sub out (fx+ idx (len needle)) (len out)))
+             (sp (s/index-of rest " ")))
+        (if (fx< sp 0) rest (sub rest 0 sp))))))
+
+;; Runs one pinned sample, verifying exact distance checksum parity and returning elapsed ns.
+(def- sample ((a Arm) (work str) (pin str) (tmp str) (hash str)) -> i64 !exec
+  (let* ((label (cat (arm-name a) " " work))
+         (out (checked (append (list "taskset" "-c" pin "timeout" "-k" "2" "240")
+                         (append (arm-argv a) (list work tmp))) label))
+         (parts (s/split-char out 32)))
+    (if (and (fx= (len parts) 2) (equal (car parts) hash))
+      (let ((ns (s/parse-pos-int (cadr parts))))
+        (if (and (fixnump ns) (fx> ns 0)) ns (error (cat label ": bad timing: " out))))
+      (error (cat label ": expected checksum " hash ", got " out)))))
+
+;; Inserts timing into ascending sorted list for deterministic median selection.
+(def- insert-time ((n i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= n (car xs))) (cons n xs) (cons (car xs) (insert-time n (cdr xs)))))
+
+;; Runs one rotated round across all 5 arms sequentially pinned to cpu.
+(def- run-round ((arms (list Arm)) (offset i64) (i i64) (work str) (cpu str) (tmp str) (hash str)
+                 (out (map str (list i64)))) -> (map str (list i64)) (!io !exec)
+  (if (fx= i (len arms)) out
+    (let* ((a (nth (fxmod (fx+ offset i) (len arms)) arms)) (name (arm-name a))
+           (ns (sample a work cpu tmp hash)))
+      (print (cat "sample " work " " name " " (str (fx+ offset 1)) " " (str ns) " " hash))
+      (run-round arms offset (fx+ i 1) work cpu tmp hash (put out name (insert-time ns (get-or out name nil)))))))
+
+;; Executes n interleaved rounds for one workload.
+(def- rounds ((arms (list Arm)) (i i64) (n i64) (work str) (cpu str) (tmp str) (hash str)
+              (out (map str (list i64)))) -> (map str (list i64)) (!io !exec)
+  (if (fx= i n) out
+    (rounds arms (fx+ i 1) n work cpu tmp hash (run-round arms i 0 work cpu tmp hash out))))
+
+;; Reports median, min, and max kernel duration in nanoseconds per arm.
+(def- summarize ((arms (list Arm)) (work str) (hash str) (out (map str (list i64)))) -> i64 !io
+  (if (null arms) 0
+    (let* ((name (arm-name (car arms))) (v (get-or out name nil)) (n (len v)))
+      (print (cat "median_ns " work " " name " " (str (nth (fxshr n 1) v)) " " (str (car v))
+               " " (str (nth (fx- n 1) v)) " " hash))
+      (summarize (cdr arms) work hash out))))
+
+;; Verifies C ASan+UBSan+LSan cleanliness first, then times all 5 arms on each workload.
+(def- workloads ((todo (list (pair str str))) (arms (list Arm)) (san Arm) (cpu str) (tmp str) (n i64)) -> i64 (!io !exec)
+  (if (null todo) 0
+    (let* ((w (car (car todo))) (hash (cdr (car todo))) (_ns (sample san w cpu tmp hash)))
+      (print (cat "[PASS] " w " C ASan+UBSan+LSan; checksum " hash))
+      (summarize arms w hash (rounds arms 0 n w cpu tmp hash (map)))
+      (workloads (cdr todo) arms san cpu tmp n))))
+
+;; Generates fixtures, verifies exact A*==JPS and Bidir==CH checksums, and runs all 4 workloads.
+(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (san-cc str)) -> i64 (!io !exec)
+  (let* ((all (build-arms root src tmp san-cc)) (arm (car all)) (san (nth 5 all))
+         (timed (list arm (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all)))
+         (prep (checked (append (arm-argv arm) (list "prepare" tmp)) "fixture generation"))
+         (gh (parse-kv prep "grid_hash"))
+         (rbh (parse-kv prep "road_bidir_hash"))
+         (rch (parse-kv prep "road_ch_hash")))
+    (print prep)
+    (versions)
+    (print (cat "CPU=" cpu " rounds=" (str n)))
+    (print (cat "uptime before: " (checked (list "uptime") "uptime")))
+    (workloads (list (cons "grid_astar" gh) (cons "grid_jps" gh)
+                 (cons "road_bidir" rbh) (cons "road_ch" rch)) timed san cpu tmp n)
+    (print (cat "uptime after: " (checked (list "uptime") "uptime")))
+    (print "ALL_BENCHMARKS_PASSED") 0))
+
+;; Parses optional --cpu N (default 0) and --rounds R (odd 3..11, default 3).
+(def- parse ((xs (list str)) (cpu str) (n i64)) -> (pair str i64)
+  (cond
+    ((null xs) (cons (if (equal cpu "") "0" cpu) n))
+    ((null (cdr xs)) (error "missing option value"))
+    ((equal (car xs) "--cpu")
+     (let* ((value (cadr xs)) (i (int value)))
+       (if (and (fixnump i) (fx>= i 0) (equal (str i) value)) (parse (cddr xs) value n) (error "invalid CPU"))))
+    ((equal (car xs) "--rounds")
+     (let ((i (s/parse-pos-int (cadr xs))))
+       (if (and (fixnump i) (fx>= i 3) (fx<= i 11) (fx= (fxand i 1) 1)) (parse (cddr xs) cpu i)
+         (error "rounds must be odd and between 3 and 11"))))
+    (t (error (cat "unknown option " (car xs))))))
+
+;; Preflights required tools and executes the pinned 5-language benchmark inside a private scratch dir.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((cfg (parse (cdr (sys-argv)) "" 3))
+         (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname src))))
+    (if (not (available (list (cat root "/build/alien") "/usr/bin/gcc" "/usr/bin/go" "/usr/bin/node" "/usr/bin/python3"
+                          "taskset" "timeout" "uptime" "mktemp" "chmod" "rm"))) 77
+      (let* ((p (sp/probe-sanitizer-flags (sanitizer-flags) nil))
+             (cc (if (eq (car p) 'ok) (cdr p) (sh/which "clang.par"))))
+        (if (not (stringp cc)) (progn (print (cat "[SKIP] C sanitizer build: " (cdr p))) 77)
+          (let ((tmp (sh/mktemp-dir "alien-pathfind-bench")))
+            (if (not (stringp tmp)) (error "failed to make private scratch directory")
+              (let ((rc (perform root src tmp (car cfg) (cdr cfg) cc))) (sh/rm-rf tmp) rc))))))))

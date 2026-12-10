@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R1-1 / Sol-2: multi-value return-val inside with-arena must preserve v1..v7 (fixnums & heap objects) across rt_arena_unwind_to.
+(def toss3 ()
+  (return-val (values 10 20 30)))
+
+(def arena-outer ()
+  (with-arena
+    (bind (a b c) (catch-return (toss3) (values 0 0 0))
+      (list a b c))))
+
+(def inner-ret8 ()
+  (with-arena
+    (return-val (values 10 20 30 40 50 60 70 80))))
+
+(def prod-dyn (n)
+  (if (= n 1) (values 11) (values 11 22 33 44 55)))
+
+(def toss-dyn (f n)
+  (with-arena
+    (return-val (funcall f n))))
+
+(def mk-garbage (n acc)
+  (if (<= n 0) (len acc) (mk-garbage (- n 1) (cons n acc))))
+
+(def toss-heap (k)
+  (with-arena
+    (let* ((p0 (cons k (+ k 1)))
+           (s1 (cat "h1-" (number-to-string k)))
+           (v2 (vec k (+ k 2) (+ k 3)))
+           (p3 (list k (+ k 4)))
+           (s4 (cat "h4-" (number-to-string (+ k 5))))
+           (v5 (vec (+ k 6) (+ k 7)))
+           (p6 (cons (+ k 8) (+ k 9)))
+           (s7 (cat "h7-" (number-to-string (+ k 10))))
+           (_g (mk-garbage 200 nil)))
+      (return-val (values p0 s1 v2 p3 s4 v5 p6 s7)))))
+
+(def arena-heap-loop (i acc)
+  (if (<= i 0)
+    acc
+    (let ((one
+            (with-arena
+              (mv-let (a b c d e f g h) (catch-return (toss-heap i))
+                (let ((_gc (mk-garbage 300 nil)))
+                  (list (car a) (cdr a) b (vec-ref c 1) (cadr d) e (vec-ref f 0) (cdr g) h))))))
+      (arena-heap-loop (- i 1) one))))
+
+(def main ()
+  (list
+    (arena-outer)
+    (mv-let (a b c d e f g h) (catch-return (inner-ret8))
+      (list a b c d e f g h))
+    (mv-let (a b c d e) (catch-return (toss-dyn prod-dyn 5))
+      (list a b c d e))
+    (mv-let (a b c) (catch-return (toss-dyn prod-dyn 1))
+      (list a b c))
+    (arena-heap-loop 25 nil)))

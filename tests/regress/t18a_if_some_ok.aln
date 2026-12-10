@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: if-some on a nullable value.
+(def g ((a (? str))) -> i64 (if-some (s a) (len s) 0))
+(def main () (list (g "ab") (g nil)))

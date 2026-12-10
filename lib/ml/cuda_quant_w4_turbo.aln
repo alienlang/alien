@@ -1,0 +1,37 @@
+;;; CUDA INT4 weight packing and mixed-precision GEMV into preallocated buffers.
+;;; GEMV supports M from 1 to 8 and group sizes 32, 64, 128. The output, bias,
+;;; and residual share the f16, bf16, or f32 dtype of the activations.
+;;; Keep all referenced handles live through graph replay. Free the graph before freeing its buffers.
+
+(module ml.cuda_quant_w4_turbo
+  (import ml.runtime :as rt)
+  (export w4t-packed-numel w4t-pack! w4t-gemv!)
+
+  ;; Returns the U32 destination capacity for positive weight dimensions accepted by W4T_PACK (0 otherwise).
+  (def w4t-packed-numel ((n i64) (k i64)) -> i64
+    (if (or (fx<= n 0) (fx<= k 0))
+      0
+      (fx* 256 (fx* (fx/ (fx+ n 15) 16) (fx/ (fx+ k 127) 128)))))
+
+  ;; Accepts only the acknowledgement for this request and propagates transport or daemon errors.
+  (def- w4t-rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (reply (rt/rt-raw-rpc sess (cat "V1 " id " " cmd))))
+      (cond
+        ((eq (car reply) 'err) reply)
+        ((equal (cdr reply) (cat "OK " id)) (cons 'ok ""))
+        (t (cons 'err (cdr reply))))))
+
+  ;; Packs rows of unsigned INT4 codes, low nibble first with ceil(K/8) U32 words per row.
+  ;; Writes into a distinct U32 destination sized by w4t-packed-numel.
+  (def w4t-pack! ((sess rt/RtSession) (src i64) (dst i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
+    (w4t-rpc! sess (string-join (list "W4T_PACK" (str src) (str dst) (str n) (str k)) " ")))
+
+  ;; Writes M-by-N output from M-by-K activations, with FP32 [N, ceil(K/group)] scales and zeros.
+  ;; A zero handle selects zero point 8. Bias [N] and residual [M,N] also use 0 to omit them.
+  (def w4t-gemv! ((sess rt/RtSession) (x i64) (packed i64) (scales i64) (zeros i64)
+                 (bias i64) (residual i64) (out i64) (m i64) (n i64) (k i64) (group i64))
+    -> (pair sym any) (!io !net !try)
+    (w4t-rpc! sess (string-join (list "W4T_GEMV" (str x) (str packed) (str scales) (str zeros)
+                                     (str bias) (str residual) (str out)
+                                     (str m) (str n) (str k) (str group)) " "))))

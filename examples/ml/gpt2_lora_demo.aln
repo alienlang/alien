@@ -1,0 +1,354 @@
+;;; examples/ml/gpt2_lora_demo.aln -- End-to-end BPE, HuggingFace GPT-2, KV-cache, and LoRA demo
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/gpt2_lora_demo.aln --run main
+;;; Render the Python review view to stdout:
+;;;   build/alien-render --lang py --file examples/ml/gpt2_lora_demo.aln
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.bpe :as bpe)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.lora :as lora)
+
+;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+;; Asserts that cond-val is truthy, raising an error with name otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED: " name))))
+
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str) (default-val str)) -> str
+  (cond
+    ((null args) default-val)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag default-val))))
+
+;; Returns the first n elements of xs.
+(def list-take (n xs)
+  (if (or (fx<= n 0) (null xs))
+    nil
+    (cons (car xs) (list-take (fx- n 1) (cdr xs)))))
+
+;; Drops the first n elements of xs and returns the remainder.
+(def list-drop (n xs)
+  (if (or (fx<= n 0) (null xs))
+    xs
+    (list-drop (fx- n 1) (cdr xs))))
+
+;; Collects values from map m in the exact order of key list ks.
+(def map-vals-by-keys (m ks)
+  (if (null ks)
+    nil
+    (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
+
+;; Builds a string-keyed map from parallel key list ks and value list vs.
+(def map-from-keys-vals-loop (ks vs acc)
+  (if (null ks)
+    acc
+    (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Builds a map from key list ks and value list vs.
+(def map-from-keys-vals (ks vs)
+  (map-from-keys-vals-loop ks vs (make-map)))
+
+;; Computes the maximum absolute elementwise difference between two equal-length f64 lists.
+(def max-abs-diff-loop (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) (error "max-abs-diff: length mismatch"))
+    (t
+     (let ((d (num/f64-abs (f64- (car xs) (car ys)))))
+       (max-abs-diff-loop (cdr xs) (cdr ys) (if (f64> d acc) d acc))))))
+
+;; Computes the maximum absolute difference between two pure or lazy Tensors.
+(def tensor-max-abs-diff (a b)
+  (let* ((_sh (assert-true "tensor-max-abs-diff shape match"
+                           (equal (ten/tensor-shape a) (ten/tensor-shape b))))
+         (va (ten/tensor-to-list a))
+         (vb (ten/tensor-to-list b)))
+    (max-abs-diff-loop va vb 0.0)))
+
+;; Verifies two parameter maps have identical keys, shapes, dtypes, and bit-exact values.
+(def verify-params-exact (label expected actual ks)
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (_has (assert-true (cat label ": missing key " k) (has actual k)))
+           (t1 (get expected k))
+           (t2 (get actual k))
+           (_sh (assert-true (cat label ": shape " k)
+                             (equal (ten/tensor-shape t1) (ten/tensor-shape t2))))
+           (_dt (assert-true (cat label ": dtype " k)
+                             (equal (ten/tensor-dtype t1) (ten/tensor-dtype t2))))
+           (_vs (assert-true (cat label ": values " k)
+                             (equal (ten/tensor-to-list t1) (ten/tensor-to-list t2)))))
+      (verify-params-exact label expected actual (cdr ks)))))
+
+;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
+(def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((rt-t (assert-ok "ml-upload-tensor!" (xrt/ml-upload-tensor! sess (car ts)))))
+      (cons rt-t (upload-list! sess (cdr ts))))))
+
+;; Uploads a string-keyed map of Tensors to sess preserving keys ks.
+(def upload-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (map-from-keys-vals ks (upload-list! sess (map-vals-by-keys m ks))))
+
+;; Downloads a list of rt-backed Tensors to host f32 Tensors.
+(def download-host-f32-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let* ((t (car ts))
+           (vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess t)))
+           (ht (ten/tensor-from-f32-list (ten/tensor-shape t) vals)))
+      (cons ht (download-host-f32-list! sess (cdr ts))))))
+
+;; Downloads a map of rt-backed f32 Tensors to host Tensors preserving keys ks.
+(def download-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (map-from-keys-vals ks (download-host-f32-list! sess (map-vals-by-keys m ks))))
+
+;; Frees every rt-backed Tensor in list ts on sess.
+(def free-tensor-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (let* ((t (car ts))
+           (_f (if (ten/tensor-is-rt-p t)
+                 (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t)))
+                 t)))
+      (free-tensor-list! sess (cdr ts)))))
+
+;; Queries active_handles from the runtime daemon as i64.
+(def get-active-handles! (sess) (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (s (get info "active_handles")))
+    (strx/parse-int-strict s)))
+
+;; Verifies KV-cached decode steps match full-sequence gpt2-forward logits within tol.
+(def verify-kv-decode-loop (cfg params full-logits rem-tokens pos cache tol max-err)
+  (if (null rem-tokens)
+    max-err
+    (let* ((tok (car rem-tokens))
+           (step-res (gpt2/gpt2-decode-step cfg params tok cache))
+           (step-logits (ten/ml-eval-pure (car step-res)))
+           (next-cache (gpt2/gpt2-kvcache-eval-pure (cdr step-res)))
+           (ref-slice (ten/t-slice full-logits 1 pos (fx+ pos 1)))
+           (err (tensor-max-abs-diff step-logits ref-slice))
+           (_chk (assert-true (cat "kv-cache parity at pos " (str pos))
+                              (num/f64-le err tol)))
+           (next-max (if (f64> err max-err) err max-err)))
+      (verify-kv-decode-loop cfg params full-logits (cdr rem-tokens) (fx+ pos 1)
+                             next-cache tol next-max))))
+
+;; Runs one LoRA-only AdamW training step via ag/value-and-grad and whole-graph ml-run!.
+(def lora-train-step! (sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids)
+  (!io !fs !fs-ro !net !try)
+  (let* ((vg (ag/value-and-grad
+               (lambda (ad)
+                 (let ((eff (lora/lora-apply-params rt-base ad lora-cfg)))
+                   (gpt2/gpt2-loss cfg eff x-ids y-ids -100)))
+               adapters))
+         (loss-expr (car vg))
+         (grads (cdr vg))
+         (upd (opt/adamw-step adapters grads opt-state 0.05 0.9 0.999 1e-8 0.0))
+         (new-ad (car upd))
+         (new-opt (cdr upd))
+         (n (length ad-ks))
+         (out-exprs (cons loss-expr
+                          (append (map-vals-by-keys new-ad ad-ks)
+                                  (append (map-vals-by-keys (opt/adamstate-m new-opt) ad-ks)
+                                          (map-vals-by-keys (opt/adamstate-v new-opt) ad-ks)))))
+         (donate-ts (append (map-vals-by-keys adapters ad-ks)
+                            (append (map-vals-by-keys (opt/adamstate-m opt-state) ad-ks)
+                                    (map-vals-by-keys (opt/adamstate-v opt-state) ad-ks))))
+         (realized (assert-ok "ml-run! lora step" (xrt/ml-run! sess out-exprs donate-ts)))
+         (loss-t (car realized))
+         (rest1 (cdr realized))
+         (ad-ts (list-take n rest1))
+         (rest2 (list-drop n rest1))
+         (m-ts (list-take n rest2))
+         (v-ts (list-drop n rest2))
+         (loss-val (car (assert-ok "dl loss" (xrt/ml-to-host-list! sess loss-t))))
+         (_fl (assert-ok "free loss" (rt/rt-free sess (ten/tensor-rt-handle loss-t))))
+         (ad1 (map-from-keys-vals ad-ks ad-ts))
+         (opt1 (opt/make-adamstate (opt/adamstate-step new-opt)
+                                   (map-from-keys-vals ad-ks m-ts)
+                                   (map-from-keys-vals ad-ks v-ts))))
+    (list loss-val ad1 opt1)))
+
+;; Runs total-steps LoRA fine-tuning steps, returning (loss-first loss-last final-adapters final-opt).
+(def lora-train-loop! (sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids
+                       step total-steps loss-first loss-last)
+  (!io !fs !fs-ro !net !try)
+  (if (fx> step total-steps)
+    (list loss-first loss-last adapters opt-state)
+    (let* ((res (lora-train-step! sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids))
+           (lv (nth 0 res))
+           (ad1 (nth 1 res))
+           (o1 (nth 2 res))
+           (lf (if (fx= step 1) lv loss-first))
+           (_log (print (cat "  lora step " (str step) "/" (str total-steps) " loss=" (str lv)))))
+      (lora-train-loop! sess cfg lora-cfg rt-base ad-ks ad1 o1 x-ids y-ids
+                        (fx+ step 1) total-steps lf lv))))
+
+;; Runs the full BPE + HuggingFace GPT-2 + KV-cache + LoRA fine-tuning and merge verification.
+(def run-demo! (sess tmpdir backend) (!io !fs !fs-ro !net !try)
+  (let* ((corpus (cat "alien builds pure tensors and fast transformers. "
+                      "alien trains lora adapters on gpt2 weights. "
+                      "pure tensors and fast transformers run everywhere. "
+                      "lora adapters keep base gpt2 weights frozen."))
+         (_p1 (print "1. Training byte-level BPE tokenizer..."))
+         (tok (bpe/bpe-train corpus 32))
+         (vocab-sz (bpe/bpe-vocab-size tok))
+         (enc-corpus (bpe/bpe-encode tok corpus))
+         (dec-corpus (bpe/bpe-decode tok enc-corpus))
+         (_bpe1 (assert-true "bpe lossless corpus round-trip" (equal dec-corpus corpus)))
+         (_bpe2 (assert-true "bpe compresses corpus" (fx< (length enc-corpus) (len corpus))))
+         (utf8-sample (cat "GPT-2 LoRA: 100% pure! " (bytes-byte 195) (bytes-byte 169)
+                           " " (bytes-byte 226) (bytes-byte 156) (bytes-byte 147)))
+         (_bpe3 (assert-true "bpe lossless utf8 round-trip"
+                             (equal (bpe/bpe-decode tok (bpe/bpe-encode tok utf8-sample))
+                                    utf8-sample)))
+         (_bpe4 (assert-true "bpe lossless empty round-trip"
+                             (equal (bpe/bpe-decode tok (bpe/bpe-encode tok "")) "")))
+         (_p1d (print (cat "   vocab_size=" (str vocab-sz)
+                           " corpus_bytes=" (str (len corpus))
+                           " -> bpe_tokens=" (str (length enc-corpus)))))
+
+         (_p2 (print "2. Initializing HuggingFace GPT-2 and testing .safetensors save/load..."))
+         (cfg (gpt2/make-gpt2config vocab-sz 32 32 2 4 1e-5 t))
+         (cfg-linear (gpt2/make-gpt2config vocab-sz 32 32 2 4 1e-5 nil))
+         (base-params (gpt2/gpt2-init-params cfg 42))
+         (base-ks (strx/sort-strings (map-keys base-params)))
+         (ckpt-path (cat tmpdir "/gpt2_base.safetensors"))
+         (_sv (assert-ok "gpt2-save-hf-safetensors"
+                         (gpt2/gpt2-save-hf-safetensors ckpt-path base-params cfg)))
+         (reloaded-params (assert-ok "gpt2-load-hf-safetensors"
+                                     (gpt2/gpt2-load-hf-safetensors ckpt-path cfg)))
+         (_chk-re (verify-params-exact "safetensors reload" base-params reloaded-params base-ks))
+         (linear-params (assert-ok "gpt2-load-hf-safetensors (linear layout)"
+                                   (gpt2/gpt2-load-hf-safetensors ckpt-path cfg-linear)))
+
+         (_p3 (print "3. Verifying KV-cache parity and running autoregressive generation..."))
+         (seq-tokens (list-take 9 enc-corpus))
+         (prompt-tokens (list-take 5 seq-tokens))
+         (cont-tokens (list-drop 5 seq-tokens))
+         (full-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg reloaded-params seq-tokens)))
+         (linear-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg-linear linear-params seq-tokens)))
+         (layout-diff (tensor-max-abs-diff full-logits linear-logits))
+         (_chk-lay (assert-true "conv1d vs linear layout logits <= 1e-5"
+                                (num/f64-le layout-diff 1e-5)))
+         (pre-res (gpt2/gpt2-prefill cfg reloaded-params prompt-tokens))
+         (pre-logits (ten/ml-eval-pure (car pre-res)))
+         (pre-cache (gpt2/gpt2-kvcache-eval-pure (cdr pre-res)))
+         (pre-ref (ten/t-slice full-logits 1 0 5))
+         (pre-err (tensor-max-abs-diff pre-logits pre-ref))
+         (_chk-pre (assert-true "prefill logits match full forward <= 1e-5"
+                                (num/f64-le pre-err 1e-5)))
+         (decode-err (verify-kv-decode-loop cfg reloaded-params full-logits cont-tokens
+                                            5 pre-cache 1e-5 pre-err))
+         (gen-ids (gpt2/gpt2-generate cfg reloaded-params prompt-tokens 6))
+         (_chk-gen (assert-true "generated length == prompt + 6"
+                                (fx= (length gen-ids) (fx+ (length prompt-tokens) 6))))
+         (gen-text (bpe/bpe-decode tok gen-ids))
+         (_p3d (print (cat "   kv_cache_max_diff=" (str decode-err)
+                           " generated_len=" (str (length gen-ids))
+                           " decoded_bytes=" (str (len gen-text)))))
+
+         (_p4 (print (cat "4. Injecting LoRA (r=4) and fine-tuning for 10 AdamW steps (backend="
+                          backend ")...")))
+         (lora-cfg (lora/make-loraconfig 4 8.0 (list "attn.c_attn.weight" "attn.c_proj.weight")))
+         (init-adapters (lora/lora-init-adapters reloaded-params lora-cfg 1337))
+         (ad-ks (strx/sort-strings (map-keys init-adapters)))
+         (base-cnt (lora/lora-base-param-count reloaded-params))
+         (lora-cnt (lora/lora-param-count init-adapters))
+         (_chk-eff (assert-true "lora params << base params" (fx< lora-cnt base-cnt)))
+         (_p4c (print (cat "   base_params=" (str base-cnt)
+                           " lora_params=" (str lora-cnt))))
+         (init-lora-params (lora/lora-apply-params reloaded-params init-adapters lora-cfg))
+         (init-lora-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg init-lora-params seq-tokens)))
+         (zero-pert-err (tensor-max-abs-diff full-logits init-lora-logits))
+         (_chk-zp (assert-true "exact zero-perturbation at LoRA init"
+                               (f64= zero-pert-err 0.0)))
+
+         (train-x-list (list-take 12 enc-corpus))
+         (train-y-list (list-take 12 (cdr enc-corpus)))
+         (x-host (ten/tensor-from-i64-list (list 1 12) train-x-list))
+         (y-host (ten/tensor-from-i64-list (list 1 12) train-y-list))
+         (rt-base (upload-param-map! sess reloaded-params base-ks))
+         (rt-ad (upload-param-map! sess init-adapters ad-ks))
+         (init-opt (opt/adamw-init init-adapters))
+         (rt-m (upload-param-map! sess (opt/adamstate-m init-opt) ad-ks))
+         (rt-v (upload-param-map! sess (opt/adamstate-v init-opt) ad-ks))
+         (rt-opt (opt/make-adamstate 0 rt-m rt-v))
+         (rt-x (assert-ok "upload x-ids" (xrt/ml-upload-tensor! sess x-host)))
+         (rt-y (assert-ok "upload y-ids" (xrt/ml-upload-tensor! sess y-host)))
+         (tres (lora-train-loop! sess cfg lora-cfg rt-base ad-ks rt-ad rt-opt rt-x rt-y
+                                 1 10 0.0 0.0))
+         (loss-1 (nth 0 tres))
+         (loss-10 (nth 1 tres))
+         (final-rt-ad (nth 2 tres))
+         (final-rt-opt (nth 3 tres))
+         (_chk-loss (assert-true "loss drops strictly (loss_10 < loss_1)"
+                                 (f64< loss-10 loss-1)))
+         (after-base-host (download-param-map! sess rt-base base-ks))
+         (_chk-frz (verify-params-exact "base weights frozen bit-identical"
+                                        reloaded-params after-base-host base-ks))
+         (trained-adapters (download-param-map! sess final-rt-ad ad-ks))
+         (_fb (free-tensor-list! sess (map-vals-by-keys rt-base base-ks)))
+         (_fa (free-tensor-list! sess (map-vals-by-keys final-rt-ad ad-ks)))
+         (_fm (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-m final-rt-opt) ad-ks)))
+         (_fv (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-v final-rt-opt) ad-ks)))
+         (_fx (free-tensor-list! sess (list rt-x rt-y)))
+         (active (get-active-handles! sess))
+         (_chk-ah (assert-true "active_handles == 0" (fx= active 0)))
+
+         (_p5 (print "5. Merging LoRA weights into base and verifying zero-overhead parity..."))
+         (eff-trained (lora/lora-apply-params reloaded-params trained-adapters lora-cfg))
+         (lora-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg eff-trained seq-tokens)))
+         (merged-params (lora/lora-merge-into-base reloaded-params trained-adapters lora-cfg))
+         (merged-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg merged-params seq-tokens)))
+         (merge-err (tensor-max-abs-diff merged-logits lora-logits))
+         (_chk-mrg (assert-true "merged_logits == lora_logits <= 1e-5"
+                                (num/f64-le merge-err 1e-5)))
+         (merged-path (cat tmpdir "/gpt2_lora_merged.safetensors"))
+         (_sv2 (assert-ok "save merged safetensors"
+                          (gpt2/gpt2-save-hf-safetensors merged-path merged-params cfg)))
+         (reloaded-merged (assert-ok "reload merged safetensors"
+                                     (gpt2/gpt2-load-hf-safetensors merged-path cfg)))
+         (_chk-mre (verify-params-exact "merged safetensors reload"
+                                        merged-params reloaded-merged base-ks)))
+    (print (cat "   merge_max_diff=" (str merge-err)
+                " loss_1=" (str loss-1) " -> loss_10=" (str loss-10)))
+    t))
+
+;; Entry point for the GPT-2 BPE + KV-cache + LoRA fine-tuning demo.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (backend (cli-get args "--backend" "cpu"))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "rt-start" (rt/rt-start rt-bin backend)))
+         (tmpdir (sh/mktemp-dir "gpt2-lora-demo"))
+         (tr (xa-try (lambda () (run-demo! sess tmpdir backend))))
+         (_rm (sh/rm-rf tmpdir))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "GPT2_LORA_DEMO_OK")
+        0)
+      (error (cat "GPT2 LORA DEMO FAILED: " (str (at tr 1)))))))

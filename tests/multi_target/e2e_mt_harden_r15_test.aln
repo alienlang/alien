@@ -1,0 +1,1354 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/e2e_mt_harden_r15_test.aln -- Multi-target --lib/.o C-ABI FFI hardening regressions (r15)
+;;; Live x86-64 Linux C hosts (gcc -O2 -pthread) for C1 (runtime threads are real pthreads: per-thread TLS, errno and
+;;; malloc tcache; concurrent host threads each own an actor mailbox; actor C calls see the host gs:; a standalone
+;;; --out-obj swaps in a host-set gs: through wrgsbase and arch_prctl across register and >6-GPR stack-arg calls plus
+;;; ffi-callback/export-c re-entry, and skips the swap when the host never set one), H1
+;;; (alien_lib_shutdown joins library threads across dlopen/dlclose cycles; a failed alien_lib_init stops the threads
+;;; its init code started before releasing anything they use), H3 (BigInt runtime roots, standalone export-c
+;;; defines rt_lib_enter, no unresolved internal symbols), H4 (catch-return in .o objects), M2 (1023-byte error clamp),
+;;; M3 (catch records survive nested C->Alien callbacks), M4 (re-entrant init fails closed, never deadlocks), M5
+;;; (ARCH_GET_GS), M6 (bool returns use the low byte), M7 (c-str scratch arena; buffers released when an xa-try catches
+;;; a trap mid-marshaling and at actor exit), M11 (target-denied builtins are refused even when passed as values to
+;;; callees that never invoke them), plus H2 symbol and --lib-prefix rejects and compile-only AArch64 ELF64 / Mach-O
+;;; checks.
+;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/e2e_mt_harden_r15_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check result into a (pass . fail) counter pair and print its PASS/FAIL line.
+(def h-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Print a SKIP line for a check that needs a missing optional tool and leave the counters unchanged.
+(def h-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+
+;; Print the final summary and return 0 when every check passed, else 1.
+(def h-summary ((st (pair i64 i64))) -> i64 !io
+  (progn
+    (print (cat "=== e2e_mt_harden_r15_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))
+
+;; Run a command and return (rc stdout stderr), printing the output when rc is non-zero.
+(def h-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let* ((res (sys-exec cmd ""))
+         (rc (nth 0 res)))
+    (if (not (fx= rc 0))
+      (print-err (cat "  [CMD rc=" (str rc) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; Test whether a command result exited 0 and printed marker on stdout.
+(def h-ok-marker-p ((res (list any)) (marker str)) -> bool
+  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
+
+;; Test whether a command result failed and mentioned needle on stdout or stderr.
+(def h-fail-with-p ((res (list any)) (needle str)) -> bool
+  (and (not (fx= (nth 0 res) 0))
+       (or (s/contains (nth 1 res) needle) (s/contains (nth 2 res) needle))))
+
+;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when it is unset or empty.
+(def h-user-tmp-dir () -> (? str) !exec
+  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Count the non-overlapping occurrences of needle in hay from position pos.
+(def h-count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (h-count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Build a byte string from a list of byte values.
+(def h-bytes ((bs (list i64)) (acc str)) -> str
+  (if (null bs) acc (h-bytes (cdr bs) (cat acc (bytes-byte (car bs))))))
+
+;; Shared C prologue: lifecycle prototypes plus a /proc/self/task thread counter and a /proc/self/maps line counter.
+(def h-c-prologue () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include <unistd.h>\n"
+    "#include <dirent.h>\n"
+    "#include <time.h>\n"
+    "int32_t alien_lib_init(void);\n"
+    "int32_t alien_lib_shutdown(void);\n"
+    "int32_t alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "static int count_threads(void) {\n"
+    "  int n = 0; DIR *d = opendir(\"/proc/self/task\"); struct dirent *e;\n"
+    "  if (!d) return -1;\n"
+    "  while ((e = readdir(d))) if (e->d_name[0] != '.') n++;\n"
+    "  closedir(d); return n;\n"
+    "}\n"
+    "/* pthread_join wakes on mm_release() before kernel release_task() unhashes /proc/self/task/<tid>. */\n"
+    "static __attribute__((unused)) int wait_threads(int want) {\n"
+    "  int n = count_threads();\n"
+    "  for (int i = 0; i < 200 && n != want; i++) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); n = count_threads(); }\n"
+    "  return n;\n"
+    "}\n"
+    "static int count_maps(void) {\n"
+    "  FILE *f = fopen(\"/proc/self/maps\", \"r\"); int n = 0, c;\n"
+    "  if (!f) return -1;\n"
+    "  while ((c = fgetc(f)) != EOF) if (c == '\\n') n++;\n"
+    "  fclose(f); return n;\n"
+    "}\n"
+    "static const char *err_or_dash(void) { const char *e = alien_last_error(); return e ? e : \"-\"; }\n"
+    "#define CHECK(c) do { if (!(c)) { printf(\"CHECK FAILED line %d: %s (last error: %s)\\n\", __LINE__, #c, err_or_dash()); return 1; } } while (0)\n"))
+
+;; C1: eight actors hammer glibc malloc/free through extern-c and compare pthread_self() with the host thread.
+(def h-c1-src () -> str
+  (cat
+    "(extern-c c-malloc \"malloc\" ((n u64)) -> c-ptr)\n"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)\n"
+    "(extern-c c-self \"pthread_self\" () -> u64)\n"
+    "(def churn ((n i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (<= n 0)\n"
+    "    acc\n"
+    "    (let* ((p (c-malloc (+ 16 (mod n 200))))\n"
+    "           (_w (ffi-write-i64 p 0 n))\n"
+    "           (v (ffi-read-i64 p 0))\n"
+    "           (_f (c-free p)))\n"
+    "      (churn (- n 1) (+ acc (if (= v n) 1 0))))))\n"
+    "(def worker ((parent any) (k i64) (host any)) (!actors !ffi)\n"
+    "  (send parent (+ (churn k 0) (if (= (c-self) host) 0 1000000000))))\n"
+    "(def collect ((n i64) (acc i64)) -> i64 (!actors)\n"
+    "  (if (<= n 0) acc (collect (- n 1) (+ acc (recv)))))\n"
+    "(def spawn-n ((n i64) (me any) (k i64) (host any)) -> i64 (!actors !ffi)\n"
+    "  (if (<= n 0) 0 (progn (spawn worker (list me k host)) (spawn-n (- n 1) me k host))))\n"
+    "(def run-actors ((k i64)) -> i64 (!actors !ffi)\n"
+    "  (let ((me (self)))\n"
+    "    (progn (spawn-n 8 me k (c-self)) (collect 8 0))))\n"
+    "(export-c \"run_actors\" run-actors ((k i64)) -> i64)\n"))
+
+;; C1 host: ten rounds of eight concurrent malloc/free actors; each actor must run on its own pthread.
+(def h-c1-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t run_actors(int64_t);\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  for (int r = 0; r < 10; r++) CHECK(run_actors(20000) == 8LL * 1000000000 + 8 * 20000);\n"
+    "  printf(\"C1_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; H1: a pmap-vec pool and actors inside a dlopen'd shared library.
+(def h-h1-src () -> str
+  (cat
+    "(def mk-list ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))\n"
+    "(def sum-vec ((v any) (i i64) (acc i64)) -> i64 (if (>= i (len v)) acc (sum-vec v (+ i 1) (+ acc (at v i)))))\n"
+    "(def par-sum ((n i64)) -> i64\n"
+    "  (let ((v (pmap-vec (lambda (x) (* x x)) (apply vec (mk-list n nil)))))\n"
+    "    (sum-vec v 0 0)))\n"
+    "(export-c \"par_sum\" par-sum ((n i64)) -> i64)\n"
+    "(def worker ((parent any) (k i64)) (!actors) (send parent (* k 2)))\n"
+    "(def run-actors ((k i64)) -> i64 (!actors)\n"
+    "  (let ((me (self)))\n"
+    "    (progn\n"
+    "      (spawn worker (list me k)) (spawn worker (list me (+ k 1))) (spawn worker (list me (+ k 2)))\n"
+    "      (+ (recv) (+ (recv) (recv))))))\n"
+    "(export-c \"run_actors\" run-actors ((k i64)) -> i64)\n"
+    "(def park ((parent any)) (!actors) (send parent (recv)))\n"
+    "(def start-parked ((n i64)) -> i64 (!actors)\n"
+    "  (if (<= n 0) 0 (progn (spawn park (list (self))) (start-parked (- n 1)))))\n"
+    "(export-c \"start_parked\" start-parked ((n i64)) -> i64)\n"))
+
+;; H1 host: three dlopen -> pool + actors (+ actors parked in recv) -> detach -> shutdown -> dlclose cycles, with
+;; the thread count back at its baseline after every shutdown and a shut-down library refusing to re-initialize.
+(def h-h1-c () -> str
+  (cat
+    (h-c-prologue)
+    "#include <dlfcn.h>\n"
+    "typedef int32_t (*fi)(void); typedef int64_t (*fl)(int64_t);\n"
+    "int main(int argc, char **argv) {\n"
+    "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+    "  int base = count_threads();\n"
+    "  for (int cyc = 0; cyc < 3; cyc++) {\n"
+    "    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n"
+    "    if (!h) { printf(\"dlopen failed: %s\\n\", dlerror()); return 1; }\n"
+    "    fi init = (fi)dlsym(h, \"alien_lib_init\"), shut = (fi)dlsym(h, \"alien_lib_shutdown\");\n"
+    "    fi det = (fi)dlsym(h, \"alien_lib_thread_detach\");\n"
+    "    fl ps = (fl)dlsym(h, \"par_sum\"), ra = (fl)dlsym(h, \"run_actors\"), sp = (fl)dlsym(h, \"start_parked\");\n"
+    "    if (!init || !shut || !det || !ps || !ra || !sp) { printf(\"dlsym failed\\n\"); return 1; }\n"
+    "    if (init() != 0) { printf(\"init failed\\n\"); return 1; }\n"
+    "    if (ps(1000) != 333833500) { printf(\"par_sum wrong\\n\"); return 1; }\n"
+    "    if (ra(10) != 66) { printf(\"actors wrong\\n\"); return 1; }\n"
+    "    if (sp(4) != 0) { printf(\"parked actors failed\\n\"); return 1; }\n"
+    "    if (count_threads() <= base) { printf(\"no runtime threads?\\n\"); return 1; }\n"
+    "    if (shut() != -1) { printf(\"shutdown must refuse while this thread is attached\\n\"); return 1; }\n"
+    "    if (det() != 0) { printf(\"detach failed\\n\"); return 1; }\n"
+    "    if (shut() != 0) { printf(\"shutdown failed: %s\\n\", ((const char *(*)(void))dlsym(h, \"alien_last_error\"))()); return 1; }\n"
+    "    int nt = wait_threads(base);\n"
+    "    if (nt != base) { printf(\"leaked threads: %d (base %d)\\n\", nt, base); return 1; }\n"
+    "    if (init() != -1) { printf(\"re-init after shutdown must fail\\n\"); return 1; }\n"
+    "    if (dlclose(h) != 0) { printf(\"dlclose failed\\n\"); return 1; }\n"
+    "    printf(\"cycle %d ok\\n\", cyc);\n"
+    "  }\n"
+    "  printf(\"H1_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; H4: catch-return with a non-local return-val (raised in a recursive callee, so it unwinds through the catch
+;; record and the numeric block label of the handler) and a local return-val, exported from a .o.
+(def h-h4-src () -> str
+  (cat
+    "(def seek ((x i64) (k i64)) -> i64 (if (> x 3) 0 (if (= x k) (return-val (* x 10)) (seek (+ x 1) k))))\n"
+    "(def find-first ((k i64)) -> i64 (catch-return (progn (seek 1 k) -1)))\n"
+    "(export-c \"cr_find\" find-first ((k i64)) -> i64)\n"
+    "(def f2 ((k i64)) -> i64 (catch-return (progn (if (> k 3) (return-val 100) 0) 7)))\n"
+    "(export-c \"cr_f2\" f2 ((k i64)) -> i64)\n"))
+
+;; H4 host: both catch-return shapes return the right values 10000 times.
+(def h-h4-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t cr_find(int64_t); int64_t cr_f2(int64_t);\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  for (int i = 0; i < 10000; i++) {\n"
+    "    CHECK(cr_find(2) == 20); CHECK(cr_find(9) == -1); CHECK(cr_f2(5) == 100); CHECK(cr_f2(1) == 7);\n"
+    "  }\n"
+    "  printf(\"H4_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; M3: catch-return frames on both sides of nested C->Alien callbacks (one level and 40 levels deep); every
+;; return-val is raised in the recursive callee `esc`, so it unwinds through the catch records.
+(def h-m3-src () -> str
+  (cat
+    "(extern-c c-cb \"c_cb\" ((n i64)) -> i64)\n"
+    "(extern-c c-rec \"c_rec\" ((n i64)) -> i64)\n"
+    "(def esc ((v i64) (n i64)) -> i64 (if (<= n 0) (return-val v) (esc v (- n 1))))\n"
+    "(def inner ((k i64)) -> i64 (catch-return (progn (esc (* k 3) 2) -1)))\n"
+    "(export-c \"al_inner\" inner ((k i64)) -> i64)\n"
+    "(def outer ((k i64)) -> i64 !ffi\n"
+    "  (catch-return (let ((v (c-cb k))) (progn (esc (+ v 1000) 2) -1))))\n"
+    "(export-c \"al_outer\" outer ((k i64)) -> i64)\n"
+    "(def rec ((k i64)) -> i64 !ffi\n"
+    "  (catch-return (let ((v (if (> k 0) (c-rec (- k 1)) 0))) (progn (esc (+ v 1) 2) -1))))\n"
+    "(export-c \"al_rec\" rec ((k i64)) -> i64)\n"))
+
+;; M3 host: the outer frame's non-local return-val must still find its own record after the callbacks returned.
+(def h-m3-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_inner(int64_t); int64_t al_outer(int64_t); int64_t al_rec(int64_t);\n"
+    "int64_t c_cb(int64_t n) { return al_inner(n); }\n"
+    "int64_t c_rec(int64_t n) { return al_rec(n); }\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  for (int i = 0; i < 2000; i++) { CHECK(al_outer(5) == 1015); CHECK(al_inner(4) == 12); }\n"
+    "  for (int i = 0; i < 50; i++) CHECK(al_rec(40) == 41);\n"
+    "  printf(\"M3_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; M4: top-level initialization calls C, which re-enters an export while alien_lib_init is still running.
+(def h-m4-src () -> str
+  (cat
+    "(extern-c c-init-cb \"c_init_cb\" () -> i64)\n"
+    "(def get-k () -> i64 42)\n"
+    "(export-c \"al_k\" get-k () -> i64)\n"
+    "(def probe () -> i64 !ffi (c-init-cb))\n"
+    "(probe)\n"))
+
+;; M4 host: the re-entrant export fails closed (sentinel + re-entrant error) instead of deadlocking, and init succeeds.
+(def h-m4-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_k(void);\n"
+    "static int64_t g_reent = -1; static int g_msg = 0, g_calls = 0;\n"
+    "int64_t c_init_cb(void) {\n"
+    "  g_calls++;\n"
+    "  g_reent = al_k();\n"
+    "  const char *e = alien_last_error();\n"
+    "  g_msg = (e && strstr(e, \"re-entrant\")) ? 1 : 0;\n"
+    "  return 7;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  alarm(20);\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  CHECK(g_calls == 1);\n"
+    "  CHECK(g_reent == 0);\n"
+    "  CHECK(g_msg == 1);\n"
+    "  CHECK(al_k() == 42);\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  printf(\"M4_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; M2: an error message far longer than the 1 KiB per-thread error buffer.
+(def h-m2-src () -> str
+  (cat
+    "(def dup ((s str) (k i64)) -> str (if (<= k 0) s (dup (cat s s) (- k 1))))\n"
+    "(def boom ((k i64)) -> i64 (error (dup \"abcdefgh\" k)))\n"
+    "(export-c \"al_boom\" boom ((k i64)) -> i64)\n"
+    "(def ok1 ((x i64)) -> i64 (+ x 1))\n"
+    "(export-c \"al_ok\" ok1 ((x i64)) -> i64)\n"
+    "(def esc ((v i64) (n i64)) -> i64 (if (<= n 0) (return-val v) (esc v (- n 1))))\n"
+    "(def deep ((k i64)) -> i64 (catch-return (progn (esc (+ k 3) 3) -1)))\n"
+    "(export-c \"al_deep\" deep ((k i64)) -> i64)\n"))
+
+;; M2 host: the copied message is clamped to 1023 bytes and the TC state behind the buffer stays intact.
+(def h-m2-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_boom(int64_t); int64_t al_ok(int64_t); int64_t al_deep(int64_t);\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  for (int i = 0; i < 200; i++) {\n"
+    "    CHECK(al_boom(9) == 0);\n"
+    "    const char *e = alien_last_error();\n"
+    "    CHECK(e != NULL && strlen(e) == 1023 && strstr(e, \"abcdefgh\") != NULL);\n"
+    "    CHECK(al_deep(i) == i + 3);\n"
+    "    CHECK(al_ok(i) == i + 1);\n"
+    "    CHECK(alien_last_error() == NULL);\n"
+    "    CHECK(al_boom(1) == 0);\n"
+    "    e = alien_last_error();\n"
+    "    CHECK(e != NULL && strlen(e) < 1023 && strstr(e, \"abcdefghabcdefgh\") != NULL);\n"
+    "  }\n"
+    "  printf(\"M2_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; M6: C bool returns whose upper register bits are garbage.
+(def h-m6-src () -> str
+  (cat
+    "(extern-c c-dirty-false \"c_dirty_false\" () -> bool)\n"
+    "(extern-c c-dirty-true \"c_dirty_true\" () -> bool)\n"
+    "(def chk () -> i64 !ffi (+ (if (c-dirty-false) 1 0) (if (c-dirty-true) 10 0)))\n"
+    "(export-c \"al_chk\" chk () -> i64)\n"))
+
+;; M6 host: hand-written returns with al = 0 / 1 and nonzero upper bits (the ABI only defines the low byte).
+(def h-m6-c () -> str
+  (cat
+    (h-c-prologue)
+    "__asm__(\".text\\n.globl c_dirty_false\\n.type c_dirty_false,@function\\nc_dirty_false:\\n movl $0x100, %eax\\n ret\\n\"\n"
+    "        \".globl c_dirty_true\\n.type c_dirty_true,@function\\nc_dirty_true:\\n movl $0x1ff01, %eax\\n ret\\n\");\n"
+    "int64_t al_chk(void);\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  CHECK(al_chk() == 10);\n"
+    "  printf(\"M6_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; M7: c-str marshaling through the per-thread scratch arena (sizes around the 1 KiB cutoff, two c-str arguments,
+;; re-entrant callbacks while a c-str is live, interior-NUL traps with an earlier argument already marshaled).
+(def h-m7-src () -> str
+  (cat
+    "(extern-c c-strlen \"strlen\" ((s c-str)) -> u64)\n"
+    "(extern-c c-strcmp \"strcmp\" ((a c-str) (b c-str)) -> i32)\n"
+    "(extern-c c-cstr-cb \"c_cstr_cb\" ((s c-str)) -> i64)\n"
+    "(def dup ((s str) (k i64)) -> str (if (<= k 0) s (dup (cat s s) (- k 1))))\n"
+    "(def mk ((n i64)) -> str (sub (dup \"z\" 13) 0 n))\n"
+    "(def len-of ((n i64)) -> i64 !ffi (c-strlen (mk n)))\n"
+    "(export-c \"al_len_of\" len-of ((n i64)) -> i64)\n"
+    "(def loop-strlen ((s str) (n i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (<= n 0) acc (loop-strlen s (- n 1) (+ acc (c-strlen s)))))\n"
+    "(def bench ((n i64)) -> i64 !ffi (loop-strlen \"hello-alien-ffi-benchmark-string\" n 0))\n"
+    "(export-c \"al_bench\" bench ((n i64)) -> i64)\n"
+    "(def cmp2 ((k i64)) -> i64 !ffi\n"
+    "  (+ (if (= (c-strcmp \"abc\" \"abc\") 0) 1 0) (if (< (c-strcmp (mk k) (mk (+ k 1))) 0) 10 0)))\n"
+    "(export-c \"al_cmp2\" cmp2 ((k i64)) -> i64)\n"
+    "(def nul-str () -> str (cat \"a\" (cat (bytes-byte 0) \"b\")))\n"
+    "(def cmp-trap ((k i64)) -> i64 !ffi (c-strcmp (mk k) (nul-str)))\n"
+    "(export-c \"al_cmp_trap\" cmp-trap ((k i64)) -> i64)\n"
+    "(def nested ((n i64)) -> i64 !ffi (+ (c-cstr-cb (mk n)) (c-strlen \"outer-live-string\")))\n"
+    "(export-c \"al_nested\" nested ((n i64)) -> i64)\n"))
+
+;; M7 host: exact lengths, LIFO re-entry, no mapping growth across 20000 trapping calls, and the hot-path cost.
+(def h-m7-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_len_of(int64_t); int64_t al_bench(int64_t); int64_t al_cmp2(int64_t);\n"
+    "int64_t al_cmp_trap(int64_t); int64_t al_nested(int64_t);\n"
+    "static double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }\n"
+    "int64_t c_cstr_cb(const char *s) {\n"
+    "  size_t n = strlen(s);\n"
+    "  if (al_len_of(16) != 16) return -1000000;\n"
+    "  if (al_cmp2(700) != 11) return -2000000;\n"
+    "  return (int64_t)n;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  int64_t sizes[] = {0, 1, 15, 16, 1022, 1023, 1024, 1025, 2047, 4096, 8000};\n"
+    "  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) CHECK(al_len_of(sizes[i]) == sizes[i]);\n"
+    "  CHECK(al_cmp2(100) == 11); CHECK(al_cmp2(1023) == 11); CHECK(al_cmp2(1500) == 11);\n"
+    "  CHECK(al_nested(1000) == 1000 + 17); CHECK(al_nested(1023) == 1023 + 17); CHECK(al_nested(3000) == 3000 + 17);\n"
+    "  CHECK(al_cmp_trap(10) == 0);\n"
+    "  CHECK(strstr(err_or_dash(), \"interior NUL\") != NULL);\n"
+    "  for (int i = 0; i < 2000; i++) CHECK(al_cmp_trap(i % 1500) == 0);\n"
+    "  int maps0 = count_maps();\n"
+    "  for (int i = 0; i < 20000; i++) CHECK(al_cmp_trap(i % 1500) == 0);\n"
+    "  int maps1 = count_maps();\n"
+    "  CHECK(maps1 <= maps0 + 2);\n"
+    "  for (int i = 0; i < 2000; i++) CHECK(al_len_of(i % 1100) == i % 1100);\n"
+    "  int64_t n = 200000; double best = 1e30;\n"
+    "  CHECK(al_bench(1000) == 32000);\n"
+    "  for (int r = 0; r < 5; r++) {\n"
+    "    double t0 = now_ns(); int64_t v = al_bench(n); double t1 = now_ns();\n"
+    "    CHECK(v == n * 32);\n"
+    "    if (t1 - t0 < best) best = t1 - t0;\n"
+    "  }\n"
+    "  printf(\"cstr_ns_per_call=%.1f\\n\", best / n);\n"
+    "  CHECK(best / n < 1500.0);\n"
+    "  printf(\"M7_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; H3: a BigInt literal (decoded at init by rt_cstr_to_num) inside a --lib object.
+(def h-h3-src () -> str
+  (cat
+    "(def big-digits ((x i64)) -> i64 (len (str (* 123456789012345678901234567890 x))))\n"
+    "(export-c \"al_big\" big-digits ((x i64)) -> i64)\n"))
+
+;; H3 host: the BigInt constant survives init and arithmetic on it works.
+(def h-h3-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_big(int64_t);\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  CHECK(al_big(1) == 30); CHECK(al_big(10) == 31); CHECK(al_big(-1) == 31);\n"
+    "  printf(\"H3_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; C1 multi-host: actors and a pmap-vec pool driven by several host pthreads at once (each host thread owns its own
+;; implicit actor), plus a late reply that arrives after its host thread detached.
+(def h-mh-src () -> str
+  (cat
+    "(def mk-list ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))\n"
+    "(def sum-vec ((v any) (i i64) (acc i64)) -> i64 (if (>= i (len v)) acc (sum-vec v (+ i 1) (+ acc (at v i)))))\n"
+    "(def par-sq ((n i64)) -> i64 (sum-vec (pmap-vec (lambda (x) (* x x)) (apply vec (mk-list n nil))) 0 0))\n"
+    "(def echo ((parent any) (v i64)) (!actors) (send parent v))\n"
+    "(def gather ((n i64) (acc i64)) -> i64 (!actors) (if (<= n 0) acc (gather (- n 1) (+ acc (recv)))))\n"
+    "(def host-round ((k i64)) -> i64 (!actors)\n"
+    "  (let ((me (self))\n"
+    "        (b (* k 1000)))\n"
+    "    (progn\n"
+    "      (spawn echo (list me b)) (spawn echo (list me (+ b 1)))\n"
+    "      (spawn echo (list me (+ b 2))) (spawn echo (list me (+ b 3)))\n"
+    "      (+ (gather 4 0) (par-sq 64)))))\n"
+    "(export-c \"host_round\" host-round ((k i64)) -> i64)\n"
+    "(def late-sender ((parent any)) (!actors) (progn (recv-timeout 30) (send parent 7)))\n"
+    "(def fire-late () -> i64 (!actors) (progn (spawn late-sender (list (self))) 0))\n"
+    "(export-c \"fire_late\" fire-late () -> i64)\n"))
+
+;; C1 multi-host host: 4 pthreads x 150 rounds with distinct payloads (a shared mailbox would mix them up or hang),
+;; each ending with a late reply in flight and alien_lib_thread_detach; then shutdown joins everything.
+(def h-mh-c () -> str
+  (cat
+    (h-c-prologue)
+    "#include <pthread.h>\n"
+    "int64_t host_round(int64_t); int64_t fire_late(void);\n"
+    "static int g_fail = 0;\n"
+    "static void *host_worker(void *arg) {\n"
+    "  int64_t k = (int64_t)(intptr_t)arg;\n"
+    "  for (int i = 0; i < 150; i++) {\n"
+    "    if (host_round(k) != 4000 * k + 6 + 89440) { __atomic_add_fetch(&g_fail, 1, __ATOMIC_SEQ_CST); break; }\n"
+    "  }\n"
+    "  if (fire_late() != 0) __atomic_add_fetch(&g_fail, 1, __ATOMIC_SEQ_CST);\n"
+    "  if (alien_lib_thread_detach() != 0) __atomic_add_fetch(&g_fail, 1, __ATOMIC_SEQ_CST);\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  alarm(90);\n"
+    "  int base = count_threads();\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  pthread_t th[4];\n"
+    "  for (int i = 0; i < 4; i++) CHECK(pthread_create(&th[i], NULL, host_worker, (void *)(intptr_t)(i + 1)) == 0);\n"
+    "  for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);\n"
+    "  CHECK(g_fail == 0);\n"
+    "  struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL);\n"
+    "  CHECK(host_round(9) == 4000 * 9 + 6 + 89440);\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  CHECK(host_round(11) == 4000 * 11 + 6 + 89440);\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  CHECK(alien_lib_shutdown() == 0);\n"
+    "  CHECK(wait_threads(base) == base);\n"
+    "  printf(\"MH_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Host gs propagation: extern-c calls made by the host thread and by an actor thread report their gs: base.
+(def h-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(def gs-child ((parent any)) (!actors !ffi) (send parent (c-get-gs)))\n"
+    "(def actor-gs () -> any (!actors !ffi) (progn (spawn gs-child (list (self))) (recv)))\n"
+    "(export-c \"al_actor_gs\" actor-gs () -> u64)\n"
+    "(def host-gs () -> any !ffi (c-get-gs))\n"
+    "(export-c \"al_host_gs\" host-gs () -> u64)\n"))
+
+;; Host gs host: with gs: set to a marker address, C code called from an actor sees that marker (the host thread's gs:,
+;; propagated through pthread_create), never the creator's Alien TC.
+(def h-gs-c () -> str
+  (cat
+    (h-c-prologue)
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "static uint64_t get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"
+    "uint64_t c_get_gs(void) { return get_gs(); }\n"
+    "uint64_t al_actor_gs(void); uint64_t al_host_gs(void);\n"
+    "static char g_marker[64];\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  uint64_t marker = (uint64_t)(uintptr_t)g_marker;\n"
+    "  syscall(SYS_arch_prctl, ARCH_SET_GS, marker);\n"
+    "  uint64_t h = al_host_gs(), a = al_actor_gs(), a2 = al_actor_gs(), after = get_gs();\n"
+    "  syscall(SYS_arch_prctl, ARCH_SET_GS, 0UL);\n"
+    "  printf(\"marker=%llx host=%llx actor=%llx after=%llx\\n\", (unsigned long long)marker, (unsigned long long)h,\n"
+    "         (unsigned long long)a, (unsigned long long)after);\n"
+    "  CHECK(h == marker); CHECK(a == marker); CHECK(a2 == marker); CHECK(after == marker);\n"
+    "  printf(\"GS_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; c-str buffers marshaled before a trap that an xa-try catches (interior NUL in the second argument), measured within
+;; the same call (the export trampoline releases leftovers when it returns) on the host thread and inside an actor:
+;; the scratch-arena hot path timed with a C clock, and VmRSS read through a C callback.
+(def h-tr-src () -> str
+  (cat
+    "(extern-c c-strcmp \"strcmp\" ((a c-str) (b c-str)) -> i32)\n"
+    "(extern-c c-strlen \"strlen\" ((s c-str)) -> u64)\n"
+    "(extern-c c-now-ns \"c_now_ns\" () -> i64)\n"
+    "(extern-c c-rss-kb \"c_rss_kb\" () -> i64)\n"
+    "(def dup ((s str) (k i64)) -> str (if (<= k 0) s (dup (cat s s) (- k 1))))\n"
+    "(def mk ((n i64)) -> str (sub (dup \"z\" 17) 0 n))\n"
+    "(def nul-str () -> str (cat \"a\" (cat (bytes-byte 0) \"b\")))\n"
+    "(def trap-loop ((s str) (n i64) (acc i64)) -> i64 (!ffi !try)\n"
+    "  (if (<= n 0)\n"
+    "    acc\n"
+    "    (let ((r (xa-try (lambda () (c-strcmp s (nul-str))))))\n"
+    "      (trap-loop s (- n 1) (+ acc (if (eq (at r 0) 'err) 1 0))))))\n"
+    "(def try-traps ((n i64) (k i64)) -> i64 (!ffi !try) (trap-loop (mk k) n 0))\n"
+    "(def loop-strlen ((s str) (n i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (<= n 0) acc (loop-strlen s (- n 1) (+ acc (c-strlen s)))))\n"
+    "(def bench-ns ((m i64)) -> i64 !ffi\n"
+    "  (let* ((t0 (c-now-ns))\n"
+    "         (v (loop-strlen \"hello-alien-ffi-benchmark-string\" m 0))\n"
+    "         (t1 (c-now-ns)))\n"
+    "    (if (= v (* m 32)) (- t1 t0) -1)))\n"
+    "(def trap-bench ((n i64) (k i64) (m i64)) -> i64 (!ffi !try)\n"
+    "  (let* ((c (try-traps n k))\n"
+    "         (ns (bench-ns m)))\n"
+    "    (if (= c n) ns -1)))\n"
+    "(export-c \"al_trap_bench\" trap-bench ((n i64) (k i64) (m i64)) -> i64)\n"
+    "(def trap-rss ((n i64) (k i64)) -> i64 (!ffi !try)\n"
+    "  (let* ((r0 (c-rss-kb))\n"
+    "         (c (try-traps n k))\n"
+    "         (r1 (c-rss-kb)))\n"
+    "    (if (= c n) (- r1 r0) 1000000000)))\n"
+    "(export-c \"al_trap_rss\" trap-rss ((n i64) (k i64)) -> i64)\n"
+    "(def bench-child ((parent any) (n i64) (k i64) (m i64)) (!actors !ffi !try) (send parent (trap-bench n k m)))\n"
+    "(def actor-trap-bench ((n i64) (k i64) (m i64)) -> i64 (!actors !ffi !try)\n"
+    "  (progn (spawn bench-child (list (self) n k m)) (recv)))\n"
+    "(export-c \"al_actor_trap_bench\" actor-trap-bench ((n i64) (k i64) (m i64)) -> i64)\n"
+    "(def rss-child ((parent any) (n i64) (k i64)) (!actors !ffi !try) (send parent (trap-rss n k)))\n"
+    "(def actor-trap-rss ((n i64) (k i64)) -> i64 (!actors !ffi !try)\n"
+    "  (progn (spawn rss-child (list (self) n k)) (recv)))\n"
+    "(export-c \"al_actor_trap_rss\" actor-trap-rss ((n i64) (k i64)) -> i64)\n"))
+
+;; xa-try host: after 500 caught traps on 1000-byte c-strs (two leaked arena nodes would fill the 2 KiB arena) the
+;; arena still serves c-str calls in < 100 ns, and 500 caught traps on a 64 KiB c-str leave VmRSS flat (no leaked
+;; mapping), on the host thread, inside actors, and across actor exits.
+(def h-tr-c () -> str
+  (cat
+    (h-c-prologue)
+    "int64_t al_trap_bench(int64_t, int64_t, int64_t); int64_t al_trap_rss(int64_t, int64_t);\n"
+    "int64_t al_actor_trap_bench(int64_t, int64_t, int64_t); int64_t al_actor_trap_rss(int64_t, int64_t);\n"
+    "int64_t c_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }\n"
+    "int64_t c_rss_kb(void) {\n"
+    "  FILE *f = fopen(\"/proc/self/status\", \"r\"); char line[256]; long v = -1;\n"
+    "  if (!f) return -1;\n"
+    "  while (fgets(line, sizeof line, f)) if (!strncmp(line, \"VmRSS:\", 6)) { v = atol(line + 6); break; }\n"
+    "  fclose(f); return v;\n"
+    "}\n"
+    "typedef int64_t (*bench_fn)(int64_t, int64_t, int64_t);\n"
+    "static double best_ns(bench_fn f) {\n"
+    "  double best = 1e30;\n"
+    "  for (int r = 0; r < 5; r++) { int64_t t = f(500, 1000, 200000); if (t <= 0) return 1e30; if ((double)t / 200000 < best) best = (double)t / 200000; }\n"
+    "  return best;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  double host_ns = best_ns(al_trap_bench), actor_ns = best_ns(al_actor_trap_bench);\n"
+    "  CHECK(al_trap_rss(20, 65536) < 1000000000);\n"
+    "  int64_t host_rss = al_trap_rss(500, 65536), actor_rss = al_actor_trap_rss(500, 65536);\n"
+    "  int64_t r0 = c_rss_kb();\n"
+    "  for (int r = 0; r < 4; r++) CHECK(al_actor_trap_rss(500, 65536) < 1000000000);\n"
+    "  int64_t exit_rss = c_rss_kb() - r0;\n"
+    "  printf(\"host_ns=%.1f actor_ns=%.1f host_rss_kb=%lld actor_rss_kb=%lld after_4_actor_exits_kb=%lld\\n\", host_ns, actor_ns,\n"
+    "         (long long)host_rss, (long long)actor_rss, (long long)exit_rss);\n"
+    "  CHECK(host_ns < 100.0);\n"
+    "  CHECK(actor_ns < 100.0);\n"
+    "  CHECK(host_rss < 8192);\n"
+    "  CHECK(actor_rss < 8192);\n"
+    "  CHECK(exit_rss < 8192);\n"
+    "  printf(\"TRY_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Failed library init after user top-level code started runtime threads: actors parked in recv, then a trap.
+(def h-ib-actor-src () -> str
+  (cat
+    "(def park ((parent any)) (!actors) (send parent (recv)))\n"
+    "(def boot () -> i64 (!actors)\n"
+    "  (progn\n"
+    "    (spawn park (list (self))) (spawn park (list (self))) (spawn park (list (self)))\n"
+    "    (error \"boom-in-init\")))\n"
+    "(def f ((x i64)) -> i64 (+ x 1))\n"
+    "(export-c \"ib_f\" f ((x i64)) -> i64)\n"
+    "(boot)\n"))
+
+;; Failed library init with the work-steal pool running: a pmap-vec warms the pool, then a pmap-vec worker traps.
+(def h-ib-pool-src () -> str
+  (cat
+    "(def mk-list ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))\n"
+    "(def sum-vec ((v any) (i i64) (acc i64)) -> i64 (if (>= i (len v)) acc (sum-vec v (+ i 1) (+ acc (at v i)))))\n"
+    "(def warm () -> i64 (sum-vec (pmap-vec (lambda (x) (* x x)) (apply vec (mk-list 1000 nil))) 0 0))\n"
+    "(def boot () -> i64\n"
+    "  (if (> (warm) 0)\n"
+    "    (sum-vec (pmap-vec (lambda (x) (if (= x 777) (error \"boom-in-pool\") (* x x))) (apply vec (mk-list 1000 nil))) 0 0)\n"
+    "    0))\n"
+    "(def f ((x i64)) -> i64 (+ x 1))\n"
+    "(export-c \"ib_f\" f ((x i64)) -> i64)\n"
+    "(boot)\n"))
+
+;; Init code that succeeds after starting actors and the pool; the host makes its pthread_key_create fail.
+(def h-ib-key-src () -> str
+  (cat
+    "(def park ((parent any)) (!actors) (send parent (recv)))\n"
+    "(def mk-list ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))\n"
+    "(def sum-vec ((v any) (i i64) (acc i64)) -> i64 (if (>= i (len v)) acc (sum-vec v (+ i 1) (+ acc (at v i)))))\n"
+    "(def boot () -> i64 (!actors)\n"
+    "  (progn\n"
+    "    (spawn park (list (self))) (spawn park (list (self)))\n"
+    "    (sum-vec (pmap-vec (lambda (x) (* x x)) (apply vec (mk-list 1000 nil))) 0 0)))\n"
+    "(def f ((x i64)) -> i64 (+ x 1))\n"
+    "(export-c \"ib_f\" f ((x i64)) -> i64)\n"
+    "(boot)\n"))
+
+;; Failed init that leaves an actor spinning forever, so the rollback's thread stop times out.
+(def h-ib-stuck-src () -> str
+  (cat
+    "(def spin ((n i64)) -> i64 (if (< n 0) n (spin (+ n 1))))\n"
+    "(def stuck ((parent any)) (!actors) (send parent (spin 0)))\n"
+    "(def boot () -> i64 (!actors) (progn (spawn stuck (list (self))) (error \"boom-stuck\")))\n"
+    "(def f ((x i64)) -> i64 (+ x 1))\n"
+    "(export-c \"ib_f\" f ((x i64)) -> i64)\n"
+    "(boot)\n"))
+
+;; Failed-init host: for each library (actor trap, pool trap, exhausted pthread keys) x 3 dlopen cycles, init fails
+;; with its error, every runtime thread the failed init started is already joined, exports fail closed, shutdown
+;; returns 0 and dlclose leaves no thread; the key-exhaustion library then initializes and shuts down cleanly.
+(def h-ib-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include <unistd.h>\n"
+    "#include <dirent.h>\n"
+    "#include <dlfcn.h>\n"
+    "#include <pthread.h>\n"
+    "#include <time.h>\n"
+    "typedef int32_t (*fi)(void); typedef int64_t (*fl)(int64_t); typedef const char *(*fs)(void);\n"
+    "static int count_threads(void) {\n"
+    "  int n = 0; DIR *d = opendir(\"/proc/self/task\"); struct dirent *e;\n"
+    "  if (!d) return -1;\n"
+    "  while ((e = readdir(d))) if (e->d_name[0] != '.') n++;\n"
+    "  closedir(d); return n;\n"
+    "}\n"
+    "/* pthread_join wakes on mm_release() before kernel release_task() unhashes /proc/self/task/<tid>. */\n"
+    "static __attribute__((unused)) int wait_threads(int want) {\n"
+    "  int n = count_threads();\n"
+    "  for (int i = 0; i < 200 && n != want; i++) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); n = count_threads(); }\n"
+    "  return n;\n"
+    "}\n"
+    "static pthread_key_t g_keys[1100]; static int g_nk = 0;\n"
+    "static void exhaust_keys(void) { g_nk = 0; while (g_nk < 1100 && pthread_key_create(&g_keys[g_nk], NULL) == 0) g_nk++; }\n"
+    "static void release_keys(void) { for (int i = 0; i < g_nk; i++) pthread_key_delete(g_keys[i]); g_nk = 0; }\n"
+    "/* dlopen path, expect alien_lib_init() == -1 with `want` in alien_last_error(), every runtime thread the failed init\n"
+    "   started already joined, exports failing closed, shutdown 0 (twice), dlclose 0, and the thread count back at base. */\n"
+    "static int failed_init_case(const char *path, const char *want, int keyfail) {\n"
+    "  int base = count_threads();\n"
+    "  if (keyfail) exhaust_keys();\n"
+    "  void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);\n"
+    "  if (!h) { printf(\"dlopen %s failed: %s\\n\", path, dlerror()); return 1; }\n"
+    "  fi init = (fi)dlsym(h, \"alien_lib_init\"), shut = (fi)dlsym(h, \"alien_lib_shutdown\");\n"
+    "  fs lerr = (fs)dlsym(h, \"alien_last_error\"); fl f = (fl)dlsym(h, \"ib_f\");\n"
+    "  if (!init || !shut || !lerr || !f) { printf(\"dlsym failed\\n\"); return 1; }\n"
+    "  int ir = init();\n"
+    "  if (keyfail) release_keys();\n"
+    "  const char *e = lerr();\n"
+    "  int nt = wait_threads(base);\n"
+    "  printf(\"%s: init=%d err=%s threads=%d base=%d\\n\", path, ir, e ? e : \"(null)\", nt, base);\n"
+    "  if (ir != -1) return 1;\n"
+    "  if (!e || !strstr(e, want)) { printf(\"  missing '%s' in last error\\n\", want); return 1; }\n"
+    "  if (nt != base) { printf(\"  failed init left runtime threads running\\n\"); return 1; }\n"
+    "  if (f(1) != 0) { printf(\"  export after failed init must fail closed\\n\"); return 1; }\n"
+    "  if (init() != -1) { printf(\"  re-init after failure must fail\\n\"); return 1; }\n"
+    "  if (shut() != 0) { printf(\"  shutdown failed\\n\"); return 1; }\n"
+    "  if (shut() != 0) { printf(\"  second shutdown failed\\n\"); return 1; }\n"
+    "  if (dlclose(h) != 0) { printf(\"  dlclose failed\\n\"); return 1; }\n"
+    "  int nt2 = wait_threads(base);\n"
+    "  if (nt2 != base) { printf(\"  threads leaked after dlclose: %d\\n\", nt2); return 1; }\n"
+    "  return 0;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+    "  alarm(120);\n"
+    "  if (argc < 4) return 2;\n"
+    "  for (int cyc = 0; cyc < 3; cyc++) {\n"
+    "    if (failed_init_case(argv[1], \"boom-in-init\", 0)) return 1;\n"
+    "    if (failed_init_case(argv[2], \"boom-in-pool\", 0)) return 1;\n"
+    "    if (failed_init_case(argv[3], \"initialization failed\", 1)) return 1;\n"
+    "  }\n"
+    "  /* The library whose init failed only on pthread_key_create initializes normally once keys are free again. */\n"
+    "  int base = count_threads();\n"
+    "  void *h = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);\n"
+    "  if (!h) return 1;\n"
+    "  fi init = (fi)dlsym(h, \"alien_lib_init\"), shut = (fi)dlsym(h, \"alien_lib_shutdown\"), det = (fi)dlsym(h, \"alien_lib_thread_detach\");\n"
+    "  fl f = (fl)dlsym(h, \"ib_f\");\n"
+    "  if (init() != 0) { printf(\"clean init failed\\n\"); return 1; }\n"
+    "  if (f(41) != 42) { printf(\"export wrong\\n\"); return 1; }\n"
+    "  if (count_threads() <= base) { printf(\"expected parked actors and pool workers\\n\"); return 1; }\n"
+    "  if (det() != 0 || shut() != 0) { printf(\"clean shutdown failed\\n\"); return 1; }\n"
+    "  if (dlclose(h) != 0) { printf(\"clean cycle dlclose failed\\n\"); return 1; }\n"
+    "  int nt3 = wait_threads(base);\n"
+    "  if (nt3 != base) { printf(\"clean cycle leaked threads: %d\\n\", nt3); return 1; }\n"
+    "  printf(\"IB_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Stuck-thread host: init fails after waiting for the rollback's thread stop, the stuck actor keeps running (nothing
+;; it may use was unmapped), exports fail closed and shutdown refuses with -1 instead of tearing the library down.
+(def h-ib-stuck-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include <unistd.h>\n"
+    "#include <dirent.h>\n"
+    "#include <dlfcn.h>\n"
+    "#include <time.h>\n"
+    "typedef int32_t (*fi)(void); typedef int64_t (*fl)(int64_t); typedef const char *(*fs)(void);\n"
+    "static int count_threads(void) {\n"
+    "  int n = 0; DIR *d = opendir(\"/proc/self/task\"); struct dirent *e;\n"
+    "  if (!d) return -1;\n"
+    "  while ((e = readdir(d))) if (e->d_name[0] != '.') n++;\n"
+    "  closedir(d); return n;\n"
+    "}\n"
+    "static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }\n"
+    "int main(int argc, char **argv) {\n"
+    "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+    "  alarm(60);\n"
+    "  int base = count_threads();\n"
+    "  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n"
+    "  if (!h) { printf(\"dlopen failed: %s\\n\", dlerror()); return 1; }\n"
+    "  fi init = (fi)dlsym(h, \"alien_lib_init\"), shut = (fi)dlsym(h, \"alien_lib_shutdown\");\n"
+    "  fs lerr = (fs)dlsym(h, \"alien_last_error\"); fl f = (fl)dlsym(h, \"ib_f\");\n"
+    "  double t0 = now_s(); int ir = init(); double t1 = now_s();\n"
+    "  const char *e = lerr();\n"
+    "  printf(\"init=%d err=%s threads=%d base=%d waited=%.1fs\\n\", ir, e ? e : \"(null)\", count_threads(), base, t1 - t0);\n"
+    "  if (ir != -1 || !e || !strstr(e, \"boom-stuck\")) return 1;\n"
+    "  if (count_threads() != base + 1) { printf(\"expected exactly the stuck actor alive\\n\"); return 1; }\n"
+    "  if (t1 - t0 < 4.0) { printf(\"rollback did not wait for the runtime thread\\n\"); return 1; }\n"
+    "  if (f(1) != 0) { printf(\"export after failed init must fail closed\\n\"); return 1; }\n"
+    "  double t2 = now_s(); int sr = shut(); double t3 = now_s();\n"
+    "  printf(\"shutdown=%d waited=%.1fs\\n\", sr, t3 - t2);\n"
+    "  if (sr != -1) { printf(\"shutdown must refuse while a runtime thread still runs\\n\"); return 1; }\n"
+    "  if (f(1) != 0 || init() != -1) { printf(\"library must stay failed\\n\"); return 1; }\n"
+    "  printf(\"IB_STUCK_OK\\n\");\n"
+    "  _exit(0);\n"
+    "}\n"))
+
+;; Build the failed-init shared libraries and both hosts, then run them; returns the two host run results.
+(def h-ib-run ((alien str) (tmp str)) -> (list any) (!io !fs !exec)
+  (let* ((libs (list (list "ib_actor" (h-ib-actor-src)) (list "ib_pool" (h-ib-pool-src)) (list "ib_key" (h-ib-key-src))
+                     (list "ib_stuck" (h-ib-stuck-src))))
+         (built (h-ib-build-loop libs alien tmp t))
+         (hc (cat tmp "/ib_host.c"))
+         (hx (cat tmp "/ib_host"))
+         (sc (cat tmp "/ib_stuck_host.c"))
+         (sx (cat tmp "/ib_stuck_host"))
+         (_w1 (write-file hc (h-ib-c)))
+         (_w2 (write-file sc (h-ib-stuck-c)))
+         (g1 (h-run "gcc ib_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" hx hc "-ldl" "-pthread")))
+         (g2 (h-run "gcc ib_stuck_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" sx sc "-ldl" "-pthread"))))
+    (if (and built (fx= (nth 0 g1) 0) (fx= (nth 0 g2) 0))
+      (list (h-run "run ib_host" (list "timeout" "120" hx (cat tmp "/libib_actor.so") (cat tmp "/libib_pool.so")
+                                       (cat tmp "/libib_key.so")))
+            (h-run "run ib_stuck_host" (list "timeout" "60" sx (cat tmp "/libib_stuck.so"))))
+      (list (list 1 "" "") (list 1 "" "")))))
+
+;; Link each (name source) pair into tmp/lib<name>.so; t when every link succeeded.
+(def h-ib-build-loop ((libs (list any)) (alien str) (tmp str) (ok bool)) -> bool (!io !fs !exec)
+  (if (null libs)
+    ok
+    (let* ((nm (nth 0 (car libs)))
+           (src (cat tmp "/" nm ".aln"))
+           (_w (write-file src (nth 1 (car libs))))
+           (r (h-run (cat "link-shared " nm)
+                (list alien "--target" "x86-64-linux" "--link-shared" (cat tmp "/lib" nm ".so") "--lib" "--file" src))))
+      (h-ib-build-loop (cdr libs) alien tmp (and ok (fx= (nth 0 r) 0))))))
+
+;; Target-denied builtins passed as values to callees that never invoke them: (label target-flags source diag).
+(def h-deny-cases () -> (list any)
+  (list
+    (list "M11-ios-rejects-jit-via-effect-poly-sink" (list "--target" "aarch64-apple-ios" "--lib")
+          "(def (sink !e) ((f (fn (any any any) any !e))) -> i64 0)\n(def use ((x i64)) -> i64 (sink xa-jit-call))\n(export-c \"alien_use\" use ((x i64)) -> i64)\n"
+          "xa-jit-call requires capability jit")
+    (list "M11-ios-rejects-exec-via-effect-poly-sink" (list "--target" "aarch64-apple-ios" "--lib")
+          "(def (sink !e) ((f (fn ((list str) str) any !e))) -> i64 0)\n(def use ((x i64)) -> i64 (sink sys-exec))\n(export-c \"alien_use\" use ((x i64)) -> i64)\n"
+          "sys-exec requires capability exec")
+    (list "M11-caps-io-rejects-ffi-via-effect-poly-sink" (list "--caps" "io")
+          "(def (sink !e) ((f (fn (any i64) i64 !e))) -> i64 0)\n(def main () -> i64 (sink ffi-read-i64))\n"
+          "ffi-read-i64 requires capability ffi")
+    (list "M11-caps-io-rejects-ffi-via-typed-callback" (list "--caps" "io")
+          "(def drop-cb ((f (fn (any i64) i64 !ffi))) -> i64 0)\n(def main () -> i64 (drop-cb ffi-read-i64))\n"
+          "ffi-read-i64 requires capability ffi")))
+
+;; Compile each denied-builtin case (an --out-obj object when the case has --target, else a static ELF) and record
+;; one check per case: refused with the capability diagnostic, never an assembler error.
+(def h-deny-loop ((cases (list any)) (alien str) (tmp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (src (cat tmp "/deny.aln"))
+           (_w (write-file src (nth 2 c)))
+           (flags (nth 1 c))
+           (obj-p (and (not (null flags)) (equal (car flags) "--target")))
+           (out (if obj-p (list "--out-obj" (cat tmp "/deny.o")) (list "--out-elf" (cat tmp "/deny_elf"))))
+           (res (sys-exec (cons alien (append flags (append out (list "--file" src)))) ""))
+           (ok (and (h-fail-with-p res (nth 3 c)) (not (h-fail-with-p res "Unknown")))))
+      (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " err=" (nth 2 res))))
+      (h-deny-loop (cdr cases) alien tmp (h-check st (nth 0 c) ok)))))
+
+;; --lib-prefix values whose generated lifecycle symbols are reserved: (label prefix).
+(def h-pfx-cases () -> (list any)
+  (list
+    (list "H2-lib-prefix-rt" "rt_")
+    (list "H2-lib-prefix-xa" "xa_")
+    (list "H2-lib-prefix-acr" "acr_")
+    (list "H2-lib-prefix-pthread" "pthread_")
+    (list "H2-lib-prefix-double-underscore" "__x")
+    (list "H2-lib-prefix-underscore-upper" "_A")
+    (list "H2-lib-prefix-leading-underscore" "_lib")))
+
+;; Compile one export with each reserved --lib-prefix and record one check per case (must fail as reserved).
+(def h-pfx-loop ((cases (list any)) (alien str) (src str) (tmp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (res (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx.o") "--lib" "--lib-prefix" (nth 1 c)
+                                "--file" src) ""))
+           (ok (h-fail-with-p res "reserved")))
+      (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " err=" (nth 2 res))))
+      (h-pfx-loop (cdr cases) alien src tmp (h-check st (nth 0 c) ok)))))
+
+;; H2 negative cases: (label source expected-diagnostic-substring), each compiled as an x86-64 --lib object.
+(def h-h2-cases () -> (list any)
+  (let ((f "(def f ((x i64)) -> i64 x)\n"))
+    (list
+      (list "H2-export-malloc" (cat f "(export-c \"malloc\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-free" (cat f "(export-c \"free\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-pthread" (cat f "(export-c \"pthread_getspecific\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-rt-internal" (cat f "(export-c \"rt_alloc_slow\" f ((x i64)) -> i64)\n") "internal runtime namespace")
+      (list "H2-export-xa-internal" (cat f "(export-c \"xa_init_program\" f ((x i64)) -> i64)\n") "internal runtime namespace")
+      (list "H2-export-reserved-underscore" (cat f "(export-c \"__evil\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-leading-underscore" (cat f "(export-c \"_evil\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-runtime-import" (cat f "(export-c \"getauxval\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-duplicate"
+            (cat f "(export-c \"dup_sym\" f ((x i64)) -> i64)\n(export-c \"dup_sym\" f ((x i64)) -> i64)\n") "collides")
+      (list "H2-export-lifecycle" (cat f "(export-c \"alien_lib_init\" f ((x i64)) -> i64)\n") "collides")
+      (list "H2-extern-rt-internal"
+            (cat "(extern-c c-x \"rt_pal_exit\" ((x i64)) -> void)\n"
+                 "(def g ((x i64)) -> i64 !ffi (progn (c-x x) 0))\n(export-c \"okg\" g ((x i64)) -> i64)\n")
+            "internal runtime namespace")
+      (list "H2-extern-acr-internal"
+            (cat "(extern-c c-x \"acr_sched\" ((x i64)) -> i64)\n"
+                 "(def g ((x i64)) -> i64 !ffi (c-x x))\n(export-c \"okg\" g ((x i64)) -> i64)\n")
+            "internal runtime namespace")
+      (list "H2-extern-duplicate-binding"
+            (cat "(extern-c c-a \"labs\" ((x i64)) -> i64)\n(extern-c c-a \"llabs\" ((x i64)) -> i64)\n"
+                 "(def g ((x i64)) -> i64 !ffi (c-a x))\n(export-c \"okg\" g ((x i64)) -> i64)\n")
+            "duplicate extern-c binding")
+      (list "H2-extern-shadows-function"
+            (cat "(def c-a ((x i64)) -> i64 x)\n(extern-c c-a \"labs\" ((x i64)) -> i64)\n"
+                 "(def g ((x i64)) -> i64 !ffi (c-a x))\n(export-c \"okg\" g ((x i64)) -> i64)\n")
+            "collides with a defined function"))))
+
+;; Compile every H2 case and record one check per case (the compile must fail with the expected diagnostic).
+(def h-h2-loop ((cases (list any)) (alien str) (tmp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (src (cat tmp "/" (nth 0 c) ".aln"))
+           (_w (write-file src (nth 1 c)))
+           (res (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/" (nth 0 c) ".o") "--lib" "--file" src) ""))
+           (ok (h-fail-with-p res (nth 2 c))))
+      (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " out=" (nth 1 res) " err=" (nth 2 res))))
+      (h-h2-loop (cdr cases) alien tmp (h-check st (nth 0 c) ok)))))
+
+;; Compile one Alien library source to an object for target tgt (extra flags before --file), returning the result.
+(def h-obj ((alien str) (tgt str) (src-path str) (src str) (obj str) (extra (list str))) -> (list any) (!io !fs !exec)
+  (progn
+    (write-file src-path src)
+    (h-run (cat "compile " src-path " for " tgt)
+      (append (list alien "--target" tgt "--out-obj" obj) (append extra (list "--file" src-path))))))
+
+;; Build an x86-64 --lib object plus its C host with gcc and run the host under `timeout`, returning the run result
+;; (or the first failing step's result).
+(def h-live ((alien str) (tmp str) (name str) (src str) (csrc str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat tmp "/" name ".o"))
+         (cpath (cat tmp "/" name "_host.c"))
+         (exe (cat tmp "/" name "_host"))
+         (r1 (h-obj alien "x86-64-linux" (cat tmp "/" name ".aln") src obj (list "--lib"))))
+    (if (not (fx= (nth 0 r1) 0))
+      r1
+      (let* ((_w (write-file cpath csrc))
+             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
+        (if (not (fx= (nth 0 r2) 0))
+          r2
+          (h-run (cat "run " name) (list "timeout" "120" exe)))))))
+
+;; Standalone --out-obj (non---lib) host gs: preservation across extern-c from main and spawned actors.
+(def h-obj-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(def child ((p any)) (!actors !ffi) (send p (c-get-gs)))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((exp (c-exp-gs))\n"
+    "         (mg (c-get-gs))\n"
+    "         (_s (spawn child (list (self))))\n"
+    "         (ag (recv)))\n"
+    "    (if (and (= mg exp) (= ag exp))\n"
+    "      (progn (print \"OBJ_GS_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_GS_FAIL \" (str exp) \" \" (str mg) \" \" (str ag))) 1))))\n"))
+
+;; C helper setting host %gs in a constructor before standalone Alien main() runs.
+(def h-obj-gs-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "static char g_obj_marker[64];\n"
+    "static uint64_t g_obj_exp = 0;\n"
+    "__attribute__((constructor)) static void set_obj_gs(void) {\n"
+    "  g_obj_exp = (uint64_t)(uintptr_t)g_obj_marker;\n"
+    "  syscall(SYS_arch_prctl, ARCH_SET_GS, g_obj_exp);\n"
+    "}\n"
+    "uint64_t c_exp_gs(void) { return g_obj_exp; }\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"))
+
+;; Standalone --out-obj whose host never sets gs: (the glibc default, TC[70032] == 0): extern-c skips both gs: swaps
+;; (for both register-only call-ext and >6-GPR stack-arg call-ext-td), so C reads a non-zero per-thread Alien TC.
+(def h-obj-gs0-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-add \"c_add\" ((a i64) (b i64)) -> i64)\n"
+    "(extern-c c-sum10 \"c_sum10\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64)\n"
+    "(def- add-loop ((n i64) (acc i64)) -> i64 !ffi (if (fx= n 0) acc (add-loop (fx- n 1) (c-add acc 2))))\n"
+    "(def child ((p any)) (!actors !ffi) (send p (list (c-get-gs) (add-loop 5000 0) (c-sum10 1 2 3 4 5 6 7 8 9 10))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((mg (c-get-gs))\n"
+    "         (ms (add-loop 5000 0))\n"
+    "         (m10 (c-sum10 1 2 3 4 5 6 7 8 9 10))\n"
+    "         (_s (spawn child (list (self))))\n"
+    "         (ar (recv))\n"
+    "         (ag (car ar)))\n"
+    "    (if (and (not (= mg 0)) (not (= ag 0)) (not (= mg ag)) (fx= ms 10000) (fx= m10 55)\n"
+    "             (fx= (cadr ar) 10000) (fx= (nth 2 ar) 55) (= mg (c-get-gs)))\n"
+    "      (progn (print \"OBJ_GS0_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_GS0_FAIL \" (str mg) \" \" (str ag) \" \" (str ms) \" \" (str m10))) 1))))\n"))
+
+;; C helper for h-obj-gs0-src: reads gs: with ARCH_GET_GS and never sets it, plus 10-arg stack-spilled sum.
+(def h-obj-gs0-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"
+    "int64_t c_add(int64_t a, int64_t b) { return a + b; }\n"
+    "int64_t c_sum10(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int64_t i, int64_t j) {\n"
+    "  return a + b + c + d + e + f + g + h + i + j + (c_get_gs() != 0 ? 0 : 100000);\n"
+    "}\n"))
+
+;; Standalone --out-obj with host %gs != 0 exercising ffi-callback, export-c re-entry, nested extern-c inside the
+;; callback, and >6-GPR stack-arg call-ext-td (rev-1-r57 LOW-2).
+(def h-obj-cb-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(extern-c c-drive-cb \"c_drive_cb\" ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64)\n"
+    "(extern-c c-drive10 \"c_drive10\" ((f (c-fn ((x i64)) -> i64)) (a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64)) -> i64)\n"
+    "(def cb-work ((x i64)) -> i64 !ffi\n"
+    "  (let* ((s (cat (str x) (str (fx* x x))))\n"
+    "         (ok (if (= (c-get-gs) (c-exp-gs)) 1 0)))\n"
+    "    (fx+ (fx* ok 100) (fx+ (len s) x))))\n"
+    "(def exp-work ((x i64)) -> i64 !ffi\n"
+    "  (if (= (c-get-gs) (c-exp-gs)) (fx* x 3) -999))\n"
+    "(export-c \"al_sa_exp_gs\" exp-work ((x i64)) -> i64)\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (let* ((r1 (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 7))\n"
+    "         (r2 (c-drive10 (ffi-callback cb-work ((x i64)) -> i64) 1 2 3 4 5 6 7 8 9))\n"
+    "         (gok (= (c-get-gs) (c-exp-gs))))\n"
+    "    (if (and gok (fx= r1 110) (fx= r2 198))\n"
+    "      (progn (print \"OBJ_CB_GS_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_CB_GS_FAIL \" (str r1) \" \" (str r2) \" \" (str gok))) 1))))\n"))
+
+;; C helper for h-obj-cb-gs-src: sets host %gs in a constructor, verifies %gs before and after invoking an Alien
+;; ffi-callback and export-c re-entry (and from a foreign pthread which must fail closed with 0), plus 10-arg call.
+(def h-obj-cb-gs-c () -> str
+  (cat
+    (h-obj-gs-c)
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_exp_gs(int64_t);\n"
+    "static void *foreign_th(void *a) { return (void *)(intptr_t)al_sa_exp_gs((int64_t)(intptr_t)a); }\n"
+    "int64_t c_drive_cb(int64_t (*f)(int64_t), int64_t x) {\n"
+    "  if (c_get_gs() != g_obj_exp) return -1;\n"
+    "  int64_t r = f(x);\n"
+    "  if (c_get_gs() != g_obj_exp) return -2;\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_th, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -3;\n"
+    "  if (c_get_gs() != g_obj_exp) return -4;\n"
+    "  return r;\n"
+    "}\n"
+    "int64_t c_drive10(int64_t (*f)(int64_t), int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t g, int64_t h, int64_t i, int64_t j) {\n"
+    "  if (c_get_gs() != g_obj_exp) return -10;\n"
+    "  int64_t s = a + b + c + d + e + g + h + i + j;\n"
+    "  int64_t r1 = f(12);\n"
+    "  if (c_get_gs() != g_obj_exp) return -11;\n"
+    "  int64_t r2 = al_sa_exp_gs(12);\n"
+    "  if (c_get_gs() != g_obj_exp) return -12;\n"
+    "  return s + r1 + r2;\n"
+    "}\n"))
+
+;; Standalone --out-obj spawned-actor ffi-callback and export-c re-entry plus LOW-3 TC[70032] non-aliasing check
+;; (neon3-rev-r40 MED-1 & LOW-3): works with both host %gs == 0 and host %gs != 0 across wrgsbase and arch_prctl.
+(def h-obj-actor-cb-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(extern-c c-drive-cb \"c_drive_cb\" ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64)\n"
+    "(extern-c c-call-exp \"c_call_exp\" ((x i64)) -> i64)\n"
+    "(def cb-work ((x i64)) -> i64 !ffi\n"
+    "  (let ((eg (c-exp-gs)))\n"
+    "    (if (or (= eg 0) (= (c-get-gs) eg)) (fx+ x 1) -777)))\n"
+    "(def exp-work ((x i64)) -> i64 !ffi\n"
+    "  (let ((eg (c-exp-gs)))\n"
+    "    (if (or (= eg 0) (= (c-get-gs) eg)) (fx* x 3) -888)))\n"
+    "(export-c \"al_sa_actor_exp\" exp-work ((x i64)) -> i64)\n"
+    "(def gs-probe ((p any)) (!actors !ffi) (send p (c-get-gs)))\n"
+    "(def cb-spawn ((x i64)) -> i64 (!actors !ffi)\n"
+    "  (let* ((_s (spawn gs-probe (list (self))))\n"
+    "         (cg (recv))\n"
+    "         (mg (c-get-gs))\n"
+    "         (eg (c-exp-gs)))\n"
+    "    (if (= eg 0)\n"
+    "      (if (and (not (= mg 0)) (not (= cg 0)) (not (= mg cg))) (fx+ x 1) -991)\n"
+    "      (if (and (= mg eg) (= cg eg)) (fx+ x 1) -992))))\n"
+    "(def actor-child ((p any)) (!actors !ffi)\n"
+    "  (let* ((c1 (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 41))\n"
+    "         (e1 (c-call-exp 5)))\n"
+    "    (send p (list c1 e1))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((mc (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 41))\n"
+    "         (me (c-call-exp 5))\n"
+    "         (ms (c-drive-cb (ffi-callback cb-spawn ((x i64)) -> i64) 41))\n"
+    "         (_s (spawn actor-child (list (self))))\n"
+    "         (ar (recv))\n"
+    "         (ac (car ar))\n"
+    "         (ae (cadr ar)))\n"
+    "    (if (and (fx= mc 42) (fx= me 15) (fx= ms 42) (fx= ac 42) (fx= ae 15))\n"
+    "      (progn (print \"OBJ_ACT_CB_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_ACT_CB_FAIL \" (str mc) \" \" (str me) \" \" (str ms) \" \" (str ac) \" \" (str ae))) 1))))\n"))
+
+;; Shared C helper body for h-obj-actor-cb-src: checks host %gs around callback/export-c on both main and actor threads
+;; and verifies that a genuine foreign pthread spawned from C still fails closed with 0 on both export-c and ffi-callback.
+(def h-obj-actor-cb-common-c () -> str
+  (cat
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_actor_exp(int64_t);\n"
+    "struct fp_arg { int64_t (*f)(int64_t); int64_t x; };\n"
+    "static void *foreign_exp(void *a) { return (void *)(intptr_t)al_sa_actor_exp((int64_t)(intptr_t)a); }\n"
+    "static void *foreign_cb(void *a) { struct fp_arg *p = (struct fp_arg *)a; return (void *)(intptr_t)p->f(p->x); }\n"
+    "int64_t c_drive_cb(int64_t (*f)(int64_t), int64_t x) {\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -1;\n"
+    "  int64_t r = f(x);\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -2;\n"
+    "  struct fp_arg fa = { f, x };\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_cb, &fa);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -3;\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -4;\n"
+    "  return r;\n"
+    "}\n"
+    "int64_t c_call_exp(int64_t x) {\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -10;\n"
+    "  int64_t r = al_sa_actor_exp(x);\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -11;\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_exp, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -12;\n"
+    "  return r;\n"
+    "}\n"))
+
+;; C helper for h-obj-actor-cb-src with default host %gs == 0.
+(def h-obj-actor-cb-gs0-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "static uint64_t g_obj_exp = 0;\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"
+    "uint64_t c_exp_gs(void) { return g_obj_exp; }\n"
+    (h-obj-actor-cb-common-c)))
+
+;; C helper for h-obj-actor-cb-src with constructor-set host %gs != 0.
+(def h-obj-actor-cb-gsset-c () -> str
+  (cat (h-obj-gs-c) (h-obj-actor-cb-common-c)))
+
+;; Standalone --out-obj actor with-arena exit and foreign-pthread fail-closed check: verifies TC+70112 arena-epoch
+;; does not collide with the standalone thread-registry next pointer at TC+70096.
+(def h-obj-actor-arena-src () -> str
+  (cat
+    "(extern-c c-tick \"c_tick\" ((x i64)) -> i64)\n"
+    "(extern-c c-foreign \"c_foreign\" ((x i64)) -> i64)\n"
+    "(def exp-work ((x i64)) -> i64 (fx* x 3))\n"
+    "(export-c \"al_sa_arena_exp\" exp-work ((x i64)) -> i64)\n"
+    "(def arena-len ((k i64)) -> i64\n"
+    "  (with-arena (len (strbuf-to-str (strbuf-push-str! (strbuf-new 16) (if (fx> k 0) \"abc\" \"de\"))))))\n"
+    "(def exiting-child ((p any) (k i64)) (!actors !ffi)\n"
+    "  (send p (fx+ (arena-len k) (c-tick k))))\n"
+    "(def parked-child ((p any) (k i64)) (!actors)\n"
+    "  (progn (send p (arena-len k)) (recv) (send p 0)))\n"
+    "(def wait-ms ((n i64)) -> i64 (!ffi) (if (fx<= n 0) 0 (progn (c-tick 0) (wait-ms (fx- n 1)))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((me (self))\n"
+    "         (_e (spawn exiting-child (list me 1)))\n"
+    "         (re (recv))\n"
+    "         (_w (wait-ms 50))\n"
+    "         (a (spawn parked-child (list me 1)))\n"
+    "         (ra (recv))\n"
+    "         (b (spawn parked-child (list me 1)))\n"
+    "         (rb (recv))\n"
+    "         (f (c-foreign 7)))\n"
+    "    (progn (send a 'go) (send b 'go) (recv) (recv)\n"
+    "           (if (and (fx= re 3) (fx= ra 3) (fx= rb 3) (fx= f 0))\n"
+    "             (progn (print \"OBJ_ACT_ARENA_OK\") 0)\n"
+    "             (progn (print (cat \"OBJ_ACT_ARENA_FAIL \" (str re) \" \" (str ra) \" \" (str rb) \" \" (str f))) 1)))))\n"))
+
+;; C helper for h-obj-actor-arena-src: provides sleep tick and foreign pthread calling al_sa_arena_exp.
+(def h-obj-actor-arena-c () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <unistd.h>\n"
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_arena_exp(int64_t);\n"
+    "int64_t c_tick(int64_t x) { if (x == 0) usleep(1000); return 0; }\n"
+    "static void *foreign_exp(void *a) { return (void *)(intptr_t)al_sa_arena_exp((int64_t)(intptr_t)a); }\n"
+    "int64_t c_foreign(int64_t x) {\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_exp, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  return (int64_t)(intptr_t)fr;\n"
+    "}\n"))
+
+;; getauxval interposer appended to a standalone helper: hides HWCAP2_FSGSBASE (AT_HWCAP2 bit 1) so the runtime takes
+;; its arch_prctl gs: path, and prints NOFS_HIT at exit once the runtime asked for AT_HWCAP2.
+(def h-nofsgs-c () -> str
+  (cat
+    "#include <dlfcn.h>\n"
+    "static int g_nofs_hit = 0;\n"
+    "unsigned long getauxval(unsigned long t) {\n"
+    "  static unsigned long (*real)(unsigned long) = 0;\n"
+    "  if (!real) real = (unsigned long (*)(unsigned long))dlsym(RTLD_NEXT, \"getauxval\");\n"
+    "  unsigned long v = real ? real(t) : 0;\n"
+    "  if (t == 26) { v &= ~2UL; g_nofs_hit = 1; }\n"
+    "  return v;\n"
+    "}\n"
+    "__attribute__((destructor)) static void nofs_report(void) {\n"
+    "  if (g_nofs_hit) { ssize_t w = write(1, \"NOFS_HIT\\n\", 9); (void)w; }\n"
+    "}\n"))
+
+;; Build and run a standalone x86-64 --out-obj (non---lib) executable linked with C helper `csrc`.
+(def h-live-standalone ((alien str) (tmp str) (name str) (src str) (csrc str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat tmp "/" name ".o"))
+         (cpath (cat tmp "/" name "_helper.c"))
+         (exe (cat tmp "/" name "_exe"))
+         (r1 (h-obj alien "x86-64-linux" (cat tmp "/" name ".aln") src obj nil)))
+    (if (not (fx= (nth 0 r1) 0))
+      r1
+      (let* ((_w (write-file cpath csrc))
+             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe obj cpath "-lm" "-pthread" "-ldl"))))
+        (if (not (fx= (nth 0 r2) 0))
+          r2
+          (h-run (cat "run " name) (list "timeout" "60" exe)))))))
+
+;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7, plus standalone --out-obj gs:
+;; (host gs: set or never set, register and >6-GPR stack-arg calls, and ffi-callback/export-c re-entry across both
+;; wrgsbase and arch_prctl fallback).
+(def h-live-checks ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((c1a (h-live alien tmp "c1" (h-c1-src) (h-c1-c)))
+         (c1-exe (cat tmp "/c1_host"))
+         (c1b (if (fx= (nth 0 c1a) 0) (h-run "run c1 #2" (list "timeout" "120" c1-exe)) c1a))
+         (c1c (if (fx= (nth 0 c1b) 0) (h-run "run c1 #3" (list "timeout" "120" c1-exe)) c1b))
+         (c1-obj (sh/read-file-or (cat tmp "/c1.o") ""))
+         (st1 (h-check st0 "C1-actors-are-pthreads-malloc-free-3-runs"
+                (and (h-ok-marker-p c1a "C1_OK") (h-ok-marker-p c1b "C1_OK") (h-ok-marker-p c1c "C1_OK"))))
+         (st2 (h-check st1 "C1-obj-imports-pthread_create-and-defines-rt_thr_pthread_start"
+                (and (s/contains c1-obj "pthread_create") (s/contains c1-obj "rt_thr_pthread_start"))))
+         ;; M5: every arch_prctl in the lifecycle/thread trampolines reads GS with ARCH_GET_GS (0x1004), never 0x1003.
+         (get-gs (h-bytes (list 184 158 0 0 0 191 4 16 0 0) ""))
+         (get-fs (h-bytes (list 184 158 0 0 0 191 3 16 0 0) ""))
+         (st3 (h-check st2 "M5-arch_prctl-uses-ARCH_GET_GS"
+                (and (fx>= (h-count-occ c1-obj get-gs 0 0) 2) (fx= (h-count-occ c1-obj get-fs 0 0) 0))))
+         ;; H1: shared library with pool + actors across dlopen/dlclose cycles.
+         (so-src (cat tmp "/h1.aln"))
+         (so (cat tmp "/libh1.so"))
+         (_ws (write-file so-src (h-h1-src)))
+         (rso (h-run "link-shared h1" (list alien "--target" "x86-64-linux" "--link-shared" so "--lib" "--file" so-src)))
+         (h1c (cat tmp "/h1_host.c"))
+         (h1x (cat tmp "/h1_host"))
+         (_wh (write-file h1c (h-h1-c)))
+         (rh1g (if (fx= (nth 0 rso) 0) (h-run "gcc h1" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" h1x h1c "-ldl" "-pthread")) rso))
+         (rh1 (if (fx= (nth 0 rh1g) 0) (h-run "run h1" (list "timeout" "120" h1x so)) rh1g))
+         (st4 (h-check st3 "H1-shutdown-joins-pool-and-actors-3-dlopen-cycles" (h-ok-marker-p rh1 "H1_OK")))
+         (st5 (h-check st4 "H3-bigint-literal-in-lib-object" (h-ok-marker-p (h-live alien tmp "h3" (h-h3-src) (h-h3-c)) "H3_OK")))
+         (st6 (h-check st5 "H4-catch-return-x86-64-object-live" (h-ok-marker-p (h-live alien tmp "h4" (h-h4-src) (h-h4-c)) "H4_OK")))
+         (st7 (h-check st6 "M2-last-error-clamped-to-1023" (h-ok-marker-p (h-live alien tmp "m2" (h-m2-src) (h-m2-c)) "M2_OK")))
+         (st8 (h-check st7 "M3-catch-records-survive-nested-callbacks" (h-ok-marker-p (h-live alien tmp "m3" (h-m3-src) (h-m3-c)) "M3_OK")))
+         (st9 (h-check st8 "M4-reentrant-init-fails-closed-no-deadlock" (h-ok-marker-p (h-live alien tmp "m4" (h-m4-src) (h-m4-c)) "M4_OK")))
+         (st10 (h-check st9 "M6-bool-return-low-byte" (h-ok-marker-p (h-live alien tmp "m6" (h-m6-src) (h-m6-c)) "M6_OK")))
+         (r7 (h-live alien tmp "m7" (h-m7-src) (h-m7-c)))
+         (_p7 (print (cat "  [INFO] M7 " (s/trim (nth 1 r7)))))
+         (st11 (h-check st10 "M7-cstr-scratch-arena-sizes-reentry-traps-perf" (h-ok-marker-p r7 "M7_OK")))
+         (st12 (h-check st11 "C1-4-host-threads-actors-pmap-detach-shutdown"
+                 (h-ok-marker-p (h-live alien tmp "mh" (h-mh-src) (h-mh-c)) "MH_OK")))
+         (rgs (h-live alien tmp "gs" (h-gs-src) (h-gs-c)))
+         (_pg (print (cat "  [INFO] " (s/trim (nth 1 rgs)))))
+         (st13 (h-check st12 "C1-actor-extern-c-sees-host-gs-not-alien-tc" (h-ok-marker-p rgs "GS_OK")))
+         (rtr (h-live alien tmp "tr" (h-tr-src) (h-tr-c)))
+         (_pt (print (cat "  [INFO] " (s/trim (nth 1 rtr)))))
+         (st14 (h-check st13 "M7-xa-try-caught-trap-releases-cstr-host-and-actor" (h-ok-marker-p rtr "TRY_OK")))
+         (rib (h-ib-run alien tmp))
+         (st15 (h-check st14 "H1-failed-init-stops-actors-and-pool-before-teardown-x3-dlopen"
+                 (h-ok-marker-p (nth 0 rib) "IB_OK")))
+         (st16 (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses"
+                 (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK")))
+         (rogs (h-live-standalone alien tmp "obj_gs" (h-obj-gs-src) (h-obj-gs-c)))
+         (st17 (h-check st16 "C1-standalone-out-obj-preserves-host-gs-main-and-actor" (h-ok-marker-p rogs "OBJ_GS_OK")))
+         (rogsn (h-live-standalone alien tmp "obj_gs_nofs" (h-obj-gs-src) (cat (h-obj-gs-c) (h-nofsgs-c))))
+         (st18 (h-check st17 "C1-standalone-out-obj-preserves-host-gs-arch-prctl-fallback"
+                 (and (h-ok-marker-p rogsn "OBJ_GS_OK") (h-ok-marker-p rogsn "NOFS_HIT"))))
+         (rog0 (h-live-standalone alien tmp "obj_gs0" (h-obj-gs0-src) (h-obj-gs0-c)))
+         (st19 (h-check st18 "C1-standalone-out-obj-zero-host-gs-skips-swap-main-and-actor" (h-ok-marker-p rog0 "OBJ_GS0_OK")))
+         (rog0n (h-live-standalone alien tmp "obj_gs0_nofs" (h-obj-gs0-src) (cat (h-obj-gs0-c) (h-nofsgs-c))))
+         (st20 (h-check st19 "C1-standalone-out-obj-zero-host-gs-skips-swap-arch-prctl-fallback"
+                 (and (h-ok-marker-p rog0n "OBJ_GS0_OK") (h-ok-marker-p rog0n "NOFS_HIT"))))
+         (rcb (h-live-standalone alien tmp "obj_cb_gs" (h-obj-cb-gs-src) (h-obj-cb-gs-c)))
+         (st21 (h-check st20 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs"
+                 (h-ok-marker-p rcb "OBJ_CB_GS_OK")))
+         (rcbn (h-live-standalone alien tmp "obj_cb_gs_nofs" (h-obj-cb-gs-src) (cat (h-obj-cb-gs-c) (h-nofsgs-c))))
+         (st22 (h-check st21 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs-arch-prctl"
+                 (and (h-ok-marker-p rcbn "OBJ_CB_GS_OK") (h-ok-marker-p rcbn "NOFS_HIT"))))
+         (rac0 (h-live-standalone alien tmp "obj_act_cb_gs0" (h-obj-actor-cb-src) (h-obj-actor-cb-gs0-c)))
+         (st23 (h-check st22 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0"
+                 (h-ok-marker-p rac0 "OBJ_ACT_CB_OK")))
+         (rac0n (h-live-standalone alien tmp "obj_act_cb_gs0_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gs0-c) (h-nofsgs-c))))
+         (st24 (h-check st23 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0-arch-prctl"
+                 (and (h-ok-marker-p rac0n "OBJ_ACT_CB_OK") (h-ok-marker-p rac0n "NOFS_HIT"))))
+         (racs (h-live-standalone alien tmp "obj_act_cb_gsset" (h-obj-actor-cb-src) (h-obj-actor-cb-gsset-c)))
+         (st25 (h-check st24 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs"
+                 (h-ok-marker-p racs "OBJ_ACT_CB_OK")))
+         (racsn (h-live-standalone alien tmp "obj_act_cb_gsset_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gsset-c) (h-nofsgs-c))))
+         (st26 (h-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
+                 (and (h-ok-marker-p racsn "OBJ_ACT_CB_OK") (h-ok-marker-p racsn "NOFS_HIT"))))
+         (rara (h-live-standalone alien tmp "obj_act_arena" (h-obj-actor-arena-src) (h-obj-actor-arena-c))))
+    (h-check st26 "C1-standalone-out-obj-actor-with-arena-exit-and-foreign-pthread"
+      (h-ok-marker-p rara "OBJ_ACT_ARENA_OK"))))
+
+;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((user-tmp (h-user-tmp-dir))
+         (tmp (if (null user-tmp) (cat "/tmp/alien_mt_harden_r15_" (str (sys-time-ns))) user-tmp))
+         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
+         (alien "build/alien")
+         (st0 (cons 0 0)))
+    (print "=== Multi-target --lib/.o C-ABI FFI hardening (r15) ===")
+    (let* ((st1 (h-h2-loop (h-h2-cases) alien tmp st0))
+           ;; H2 leading underscore also rejected on Apple Mach-O (avoids __foo double-underscore export).
+           (lu-src (cat tmp "/h2_lead_u.aln"))
+           (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
+           (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
+           (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
+           ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
+           (pos-src (cat tmp "/h2_pos.aln"))
+           (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
+           (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
+           (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
+           ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
+           ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
+           (nl-src (cat tmp "/h3_nolib.aln"))
+           (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
+           (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
+           (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
+           ;; M11: functions are pure by default, so calling ffi-alloc-buf without !ffi (or under --caps none) is rejected up front.
+           (sf-src (cat tmp "/m11_static_ffi.aln"))
+           (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi (ffi-alloc-buf x))\n(def main () -> i64 !ffi (f 64))\n"))
+           (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--caps" "none" "--file" sf-src) ""))
+           (st4a (h-check st3 "M11-caps-none-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
+           (pfx-src (cat tmp "/pfx.aln"))
+           (_wpf (write-file pfx-src "(def f ((x i64)) -> i64 x)\n(export-c \"pfx_f\" f ((x i64)) -> i64)\n"))
+           (st4b (h-pfx-loop (h-pfx-cases) alien pfx-src tmp st4a))
+           (rpf (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx_ok.o") "--lib" "--lib-prefix" "mylib_"
+                                "--file" pfx-src) ""))
+           (st4c (h-check st4b "H2-lib-prefix-plain-compiles" (fx= (nth 0 rpf) 0)))
+           (st4 (h-deny-loop (h-deny-cases) alien tmp st4c))
+           ;; H4: catch-return objects for AArch64 Linux (ELF64) and Apple (Mach-O) compile; ELF keeps block symbols.
+           (h4a (h-obj alien "aarch64-linux" (cat tmp "/h4a.aln") (h-h4-src) (cat tmp "/h4_a64.o") (list "--lib")))
+           (h4m (h-obj alien "aarch64-apple-darwin" (cat tmp "/h4m.aln") (h-h4-src) (cat tmp "/h4_macho.o") (list "--lib")))
+           (h4i (h-obj alien "aarch64-apple-ios" (cat tmp "/h4i.aln") (h-h4-src) (cat tmp "/h4_ios.o") (list "--lib")))
+           (st5 (h-check st4 "H4-catch-return-aarch64-linux-object"
+                  (and (fx= (nth 0 h4a) 0) (s/contains (sh/read-file-or (cat tmp "/h4_a64.o") "") ".Lxa_blk_"))))
+           (st6 (h-check st5 "H4-catch-return-macho-darwin-and-ios-objects" (and (fx= (nth 0 h4m) 0) (fx= (nth 0 h4i) 0))))
+           ;; C1 on AArch64 Linux: the actor object starts runtime threads through pthread_create.
+           (c1a (h-obj alien "aarch64-linux" (cat tmp "/c1a.aln") (h-c1-src) (cat tmp "/c1_a64.o") (list "--lib")))
+           (st7 (h-check st6 "C1-aarch64-linux-object-uses-pthread_create"
+                  (and (fx= (nth 0 c1a) 0)
+                       (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "pthread_create")
+                       (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "rt_thr_pthread_start"))))
+           (st8 (if (null (sh/which "gcc"))
+                  (h-skip st7 "live x86-64 C1/H1/H3/H4/M2-M7 checks" "gcc")
+                  (h-live-checks alien tmp st7)))
+           (rc (h-summary st8)))
+      ;; Keep the artifacts after a failure (or in a caller-chosen $ALIEN_MT_TMPDIR); drop a passing run's own dir.
+      (if (and (fx= rc 0) (null user-tmp))
+        (sys-exec (list "rm" "-rf" "--" tmp) "")
+        nil)
+      rc)))

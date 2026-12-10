@@ -1,0 +1,676 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m13_a100_infer_parity_test.aln -- A100 CUDA Inference Parity & Handle-Leak Smoke Test
+;;;
+;;; Verifies end-to-end Llama-3 inference correctness and resource hygiene on NVIDIA CUDA GPUs:
+;;;   1. Clean [SKIP] with exit 0 on CPU-only CI hosts where no CUDA GPU is available.
+;;;   2. Llama-3 Dh=64 (1B head geometry) and Dh=128 (3B/8B head geometry) GQA blocks (FP32 & BF16):
+;;;      - FLASH_ATTN_FWD causal prefill (S=16 and multi-tile S=128) + Paged KV scatter
+;;;      - PAGED_KV_WRITE + PAGED_ATTN_DECODE (B=1 and B=8 with 8 distinct block tables & tokens)
+;;;      - CUDA Graph capture/replay bit-exact parity vs eager execution
+;;;      - Cross-sequence isolation: B=8 seq 0 AND seq 7 each match independent B=1 runs
+;;;   2b. Benchmark wiring regressions (bench_a100_pt_vs_aln_infer.aln):
+;;;      - Native-BSHD FLASH_ATTN_FWD prefill (no Q/K/V/O permutes) == legacy BHSD + O permute, bit-exact
+;;;      - Fused ROPE_PAGED_KV_WRITE (+ f32->bf16 QKV cast) decode == 2x XFORM_ROPE + PAGED_KV_WRITE,
+;;;        including CUDA Graph replay after moving the device RoPE position and slot mapping
+;;;   3. Quantized linear parity on Llama-3 shapes across M=1, M=8, and M=32 (M > 8 GEMM):
+;;;      - W8A16 (QUANT_W8A16_GEMV/GEMM) vs dense BF16
+;;;      - W4A16 (W4T_GEMV turbo vs QUANT_W4A16_GEMV for M<=8; QUANT_W4A16_GEMM for M=32)
+;;;   4. Strict active_handles == 0 verification after every subtest and before teardown.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+
+;; Unwraps an (ok . v) RPC result or aborts the test with diagnostic context.
+(def- must ((ctx str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "M13 FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Fails the test immediately when ok is nil.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) t)
+    (error (cat "M13 CHECK FAILED: " label))))
+
+;; Reads an integer field from daemon INFO, returning -1 if missing.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let* ((m (must "rt-info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or m k "-1"))))
+    (if (null v) -1 v)))
+
+;; Asserts zero leaked device handles after a test phase.
+(def- assert-zero-handles! ((sess rt/RtSession) (phase str)) -> bool (!io !net !try)
+  (let ((ah (info-int! sess "active_handles")))
+    (check (cat phase ": active_handles == 0 (got " (str ah) ")") (fx= ah 0))))
+
+;; Frees a list of non-zero GPU slot handles.
+(def- free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (if (fx> (car hs) 0) (must "rt-free" (rt/rt-free sess (car hs))) nil)
+      (free-list! sess (cdr hs)))))
+
+;; Produces the integer list [start, start + 1, ..., start + count - 1].
+(def- iota-range ((start i64) (count i64) (acc (list i64))) -> (list i64)
+  (if (fx<= count 0)
+    (reverse acc)
+    (iota-range (fx+ start 1) (fx- count 1) (cons start acc))))
+
+;; Repeats an integer x n times into a list.
+(def- repeat-i64 ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 x (fx- n 1) (cons x acc))))
+
+;; Deterministic pseudo-random f32 matrix generator in [base-scale, base+scale] using LCG.
+(def- det-f32-go ((v !f32-vec) (i i64) (n i64) (state i64) (base f64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((st1 (fxand (fx+ (fx* state 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod st1 20001)) 10000.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64+ base (f64* u scale)))))
+      (det-f32-go v1 (fx+ i 1) n st1 base scale))))
+
+;; Uploads a deterministic pseudo-random tensor to GPU in target dtype ("f32" or "bf16").
+(def- upload-det! ((sess rt/RtSession) (n i64) (seed i64) (scale f64) (dt str))
+  -> i64 (!io !fs !net !try)
+  (let* (((v !f32-vec) (f32-vec-make n 0.0))
+         (hf (must "up det f32" (rt/rt-upload-f32 sess (det-f32-go v 0 n seed 0.0 scale)))))
+    (if (equal dt "f32")
+      hf
+      (let ((hb (must "alloc det bf16" (cg/cg-alloc! sess dt n))))
+        (must "cast det" (xf/xf-cast! sess hf hb n))
+        (must "free det tmp" (rt/rt-free sess hf))
+        hb))))
+
+;; Uploads a deterministic positive norm weight vector around 1.0.
+(def- upload-norm! ((sess rt/RtSession) (d i64) (seed i64) (dt str)) -> i64 (!io !fs !net !try)
+  (let* (((v !f32-vec) (f32-vec-make d 1.0))
+         (hf (must "up norm f32" (rt/rt-upload-f32 sess (det-f32-go v 0 d seed 1.0 0.05)))))
+    (if (equal dt "f32")
+      hf
+      (let ((hb (must "alloc norm bf16" (cg/cg-alloc! sess dt d))))
+        (must "cast norm" (xf/xf-cast! sess hf hb d))
+        (must "free norm f32" (rt/rt-free sess hf))
+        hb))))
+
+;; Computes NeoX RoPE inverse frequency theta^(-i/half).
+(def- rope-inv-freq ((i i64) (half i64)) -> f64
+  (mp/exp (f64* (f64- 0.0 (mp/log 500000.0)) (f64/ (f64 i) (f64 half)))))
+
+;; Fills host f32-vec with NeoX RoPE cos or sin table [max-seq, half].
+(def- fill-rope-tab ((vec !f32-vec) (p i64) (max-seq i64) (i i64) (half i64) (is-sin bool)) -> !f32-vec
+  (cond
+    ((fx>= p max-seq) vec)
+    ((fx>= i half) (fill-rope-tab vec (fx+ p 1) max-seq 0 half is-sin))
+    (t
+     (let* ((ang (f64* (f64 p) (rope-inv-freq i half)))
+            (idx (fx+ (fx* p half) i))
+            ((v1 !f32-vec) (put vec idx (if is-sin (mp/sin ang) (mp/cos ang)))))
+       (fill-rope-tab v1 p max-seq (fx+ i 1) half is-sin)))))
+
+;; Downloads an f32 or bf16 slot as host f32-vec.
+(def- dl-f32-vec! ((sess rt/RtSession) (h i64) (dt str) (n i64)) -> f32-vec (!io !fs-ro !net !try)
+  (if (equal dt "f32")
+    (must "dl f32" (rt/rt-download-f32 sess h))
+    (let* ((tmp (must "alloc dl tmp" (cg/cg-alloc! sess "f32" n)))
+           (_c (must "cast dl" (xf/xf-cast! sess h tmp n)))
+           (vec (must "dl cast" (rt/rt-download-f32 sess tmp))))
+      (must "free dl tmp" (rt/rt-free sess tmp))
+      vec)))
+
+;; Computes max |a[aoff+i] - b[boff+i]| over i < n (1e30 on NaN).
+(def- max-abs-off ((a f32-vec) (aoff i64) (b f32-vec) (boff i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((dd (f64- (f32-vec-ref a (fx+ aoff i)) (f32-vec-ref b (fx+ boff i))))
+           (ad (if (f64< dd 0.0) (f64- 0.0 dd) dd)))
+      (if (not (f64= ad ad))
+        1.0e30
+        (max-abs-off a aoff b boff (fx+ i 1) n (if (f64> ad acc) ad acc))))))
+
+;; Returns argmax index of v[off .. off+n).
+(def- argmax-off ((v f32-vec) (off i64) (i i64) (n i64) (best-i i64) (best-v f64)) -> i64
+  (if (fx>= i n)
+    best-i
+    (let ((val (f32-vec-ref v (fx+ off i))))
+      (if (f64> val best-v)
+        (argmax-off v off (fx+ i 1) n i val)
+        (argmax-off v off (fx+ i 1) n best-i best-v)))))
+
+;; Verifies W8A16 and W4A16 (W4T_GEMV turbo for M<=8, QUANT_W4/W8 GEMM for M>8) linear parity.
+(def- test-quant-linear-parity! ((sess rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x-bf16 (upload-det! sess (fx* m k) 101 0.5 "bf16"))
+         (w-bf16 (upload-det! sess (fx* n k) 202 0.05 "bf16"))
+         (y-ref (must "alloc yref" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (_g (must "ref gemm" (xf/xf-gemm! sess x-bf16 w-bf16 y-ref 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         ;; W8A16 pack + GEMV (M<=8) or GEMM (M>8)
+         (w8p (must "alloc w8p" (cg/cg-alloc! sess "u8" (fx* n k))))
+         (w8s (must "alloc w8s" (cg/cg-alloc! sess "f32" n)))
+         (_p8 (must "pack w8" (qnt/quant-pack-w8-into! sess w-bf16 w8p w8s n k)))
+         (y-w8 (must "alloc yw8" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (_r8 (must "run w8" (qnt/quant-linear-w8-into! sess x-bf16 w8p w8s y-w8 m n k 0 0)))
+         ;; W4A16 pack + QUANT_W4A16_GEMV/GEMM (+ W4T_GEMV turbo when M<=8)
+         (groups (fx/ k 128))
+         (w4p (must "alloc w4p" (cg/cg-alloc! sess "u32" (fx* n (fx/ k 8)))))
+         (w4s (must "alloc w4s" (cg/cg-alloc! sess "f32" (fx* n groups))))
+         (w4z (must "alloc w4z" (cg/cg-alloc! sess "f32" (fx* n groups))))
+         (_p4 (must "pack w4" (qnt/quant-pack-w4-into! sess w-bf16 w4p w4s w4z n k 128 t)))
+         (y-w4 (must "alloc yw4" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (_r4 (must "run w4" (qnt/quant-linear-w4-into! sess x-bf16 w4p w4s w4z y-w4 m n k 128 0 0)))
+         (use-turbo (fx<= m 8))
+         (tpack (if use-turbo (must "alloc w4t" (cg/cg-alloc! sess "u32" (w4t/w4t-packed-numel n k))) 0))
+         (y-w4t (if use-turbo (must "alloc yw4t" (cg/cg-alloc! sess "bf16" (fx* m n))) 0)))
+    (if use-turbo
+      (progn
+        (must "pack w4t" (w4t/w4t-pack! sess w4p tpack n k))
+        (must "run w4t" (w4t/w4t-gemv! sess x-bf16 tpack w4s 0 0 0 y-w4t m n k 128)))
+      nil)
+    (must "sync quant" (rt/rt-sync sess))
+    (let* ((v-ref (dl-f32-vec! sess y-ref "f32" (fx* m n)))
+           (v-w8 (dl-f32-vec! sess y-w8 "f32" (fx* m n)))
+           (v-w4 (dl-f32-vec! sess y-w4 "f32" (fx* m n)))
+           (d-w8 (max-abs-off v-ref 0 v-w8 0 0 (fx* m n) 0.0))
+           (d-w4-ref (max-abs-off v-ref 0 v-w4 0 0 (fx* m n) 0.0))
+           (d-w4-turbo (if use-turbo
+                         (max-abs-off v-w4 0 (dl-f32-vec! sess y-w4t "bf16" (fx* m n)) 0 0 (fx* m n) 0.0)
+                         0.0)))
+      (free-list! sess (list x-bf16 w-bf16 y-ref w8p w8s y-w8 w4p w4s w4z y-w4 tpack y-w4t))
+      (check (cat "W8A16 vs BF16 dense M=" (str m) " [" (str n) "x" (str k) "] max_abs=" (f64->str d-w8))
+             (f64< d-w8 0.08))
+      (if use-turbo
+        (check (cat "W4T_GEMV turbo vs QUANT_W4A16 M=" (str m) " [" (str n) "x" (str k) "] max_abs="
+                    (f64->str d-w4-turbo))
+               (f64< d-w4-turbo 0.02))
+        nil)
+      (check (cat "W4A16 vs BF16 dense M=" (str m) " [" (str n) "x" (str k) "] max_abs=" (f64->str d-w4-ref))
+             (f64< d-w4-ref 0.25))
+      (assert-zero-handles! sess (cat "quant-linear M=" (str m))))))
+
+;; Verifies S=128 multi-tile causal FLASH_ATTN_FWD BF16 vs FP32 parity for Dh=64 or Dh=128 GQA.
+(def- test-flash-s128-parity! ((sess rt/RtSession) (label str) (h i64) (hkv i64) (dh i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sl 128)
+         (scale (f64/ 1.0 (f64sqrt (f64 dh))))
+         (qn (fx* (fx* sl h) dh))
+         (kvn (fx* (fx* sl hkv) dh))
+         (qf (upload-det! sess qn 301 0.25 "f32"))
+         (kf (upload-det! sess kvn 302 0.25 "f32"))
+         (vf (upload-det! sess kvn 303 0.25 "f32"))
+         (of (must "alloc of" (cg/cg-alloc! sess "f32" qn)))
+         (lf (must "alloc lf" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (qb (must "alloc qb" (cg/cg-alloc! sess "bf16" qn)))
+         (kb (must "alloc kb" (cg/cg-alloc! sess "bf16" kvn)))
+         (vb (must "alloc vb" (cg/cg-alloc! sess "bf16" kvn)))
+         (ob (must "alloc ob" (cg/cg-alloc! sess "bf16" qn)))
+         (lb (must "alloc lb" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (_c1 (must "cast q" (xf/xf-cast! sess qf qb qn)))
+         (_c2 (must "cast k" (xf/xf-cast! sess kf kb kvn)))
+         (_c3 (must "cast v" (xf/xf-cast! sess vf vb kvn)))
+         (_fa1 (must "fa f32" (fa/flash-attn-fwd! sess qf kf vf of lf 0 1 h hkv sl sl dh scale t)))
+         (_fa2 (must "fa bf16" (fa/flash-attn-fwd! sess qb kb vb ob lb 0 1 h hkv sl sl dh scale t)))
+         (_sy (must "sync fa128" (rt/rt-sync sess)))
+         (v-f32 (dl-f32-vec! sess of "f32" qn))
+         (v-bf16 (dl-f32-vec! sess ob "bf16" qn))
+         (diff (max-abs-off v-f32 0 v-bf16 0 0 qn 0.0)))
+    (free-list! sess (list qf kf vf of lf qb kb vb ob lb))
+    (check (cat label " FLASH_ATTN_FWD S=128 BF16 vs FP32 max_abs=" (f64->str diff)) (f64< diff 0.02))
+    (assert-zero-handles! sess (cat label "-flash-s128"))))
+
+;; Builds 8 distinct token IDs [tok0, tok0+7, tok0+14, ...] mod v.
+(def- distinct-toks ((b i64) (bsz i64) (tok0 i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b bsz)
+    (reverse acc)
+    (distinct-toks (fx+ b 1) bsz tok0 v (cons (fxmod (fx+ tok0 (fx* b 7)) v) acc))))
+
+;; Builds 8 distinct physical write slots [b*mb*16 + sl] for b in 0..bsz-1.
+(def- distinct-slots ((b i64) (bsz i64) (mb i64) (sl i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b bsz)
+    (reverse acc)
+    (distinct-slots (fx+ b 1) bsz mb sl (cons (fx+ (fx* (fx* b mb) 16) sl) acc))))
+
+;; Builds flat distinct block table [0, 1, 2, 3, ..., bsz*mb - 1].
+(def- distinct-block-table ((bsz i64) (mb i64)) -> (list i64)
+  (iota-range 0 (fx* bsz mb) nil))
+
+;; Emits one single-layer B=1 PagedAttention decode step for eager vs CUDA Graph parity testing.
+(def- emit-test-b1-step! ((sess rt/RtSession) (tok-emb i64) (an i64) (wqkv i64) (wo i64) (mn i64)
+                          (wgu i64) (wdown i64) (nw i64) (lm i64) (rcos i64) (rsin i64)
+                          (kpool i64) (vpool i64) (dx1 i64) (dh1 i64) (dqkv1 i64) (dq1 i64)
+                          (dkn1 i64) (dvn1 i64) (datt1 i64) (dt1 i64) (dff1 i64) (dffo1 i64)
+                          (dlg1 i64) (dtok1 i64) (doid1 i64) (dsm1 i64) (dbt1 i64) (dcl1 i64)
+                          (d i64) (h i64) (hkv i64) (dh i64) (ff i64) (v i64) (qw i64)
+                          (sl i64) (mb i64) (scale f64)) -> any (!io !net !try)
+  (must "b1 emb" (xf/xf-embed-fwd-v! sess tok-emb dtok1 nil dx1 1 d 1 1 nil v 0))
+  (must "b1 rms0" (xf/xf-rmsnorm-fwd! sess dx1 an dh1 nil 1 d 0.00001))
+  (must "b1 qkv" (xf/xf-gemm! sess dh1 wqkv dqkv1 1 1 qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "b1 rq" (xf/xf-rope-fwd! sess (list dqkv1 nil nil) (list dq1 nil nil) rcos rsin 1 1 h dh 1 0 qw 0 d nil sl))
+  (must "b1 rkv" (xf/xf-rope-fwd! sess
+                   (list (xf/xf-at dqkv1 (fx* h dh)) (xf/xf-at dqkv1 (fx* (fx+ h hkv) dh)) nil)
+                   (list dkn1 dvn1 nil) rcos rsin 1 1 hkv dh 1 0 qw 0 (fx* hkv dh) nil sl))
+  (must "b1 kvw" (pa/pa-kv-write! sess dkn1 dvn1 kpool vpool dsm1 hkv dh 16))
+  (must "b1 pa" (pa/pa-decode! sess datt1 dq1 kpool vpool dbt1 dcl1 1 h hkv dh 16 mb scale))
+  (must "b1 wo" (xf/xf-gemm! sess datt1 wo dt1 1 1 d d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "b1 res1" (xf/xf-residual-rmsnorm-fwd! sess dt1 dx1 nil mn dx1 dh1 nil 1 d 0.00001))
+  (must "b1 wgu" (xf/xf-gemm! sess dh1 wgu dff1 1 1 (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "b1 swiglu" (xf/xf-swiglu-fwd! sess (xf/xf-at dff1 0) (xf/xf-at dff1 ff) dffo1 1 ff (fx* 2 ff)))
+  (must "b1 wdown" (xf/xf-gemm! sess dffo1 wdown dt1 1 1 d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "b1 res2" (xf/xf-residual-rmsnorm-fwd! sess dt1 dx1 nil nw dx1 dh1 nil 1 d 0.00001))
+  (must "b1 lm" (xf/xf-gemm! sess dh1 lm dlg1 1 1 v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "b1 argmax" (xf/xf-argmax! sess dlg1 doid1 1 v 1 nil 0)))
+
+;; Runs a 1-layer Llama-3 FlashAttention prefill + PagedAttention decode (eager vs CUDAGraph + B=8 vs B=1).
+(def- test-llama-gqa-block! ((sess rt/RtSession) (label str) (d i64) (h i64) (hkv i64) (dh i64)
+                             (ff i64) (v i64) (dt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sl 16)
+         (qw (fx* (fx+ h (fx* 2 hkv)) dh))
+         (scale (f64/ 1.0 (f64sqrt (f64 dh))))
+         (max-seq 64)
+         (half (fx/ dh 2))
+         ;; Weights
+         (tok-emb (upload-det! sess (fx* v d) 11 0.05 dt))
+         (an (upload-norm! sess d 12 dt))
+         (wqkv (upload-det! sess (fx* qw d) 13 0.03 dt))
+         (wo (upload-det! sess (fx* d d) 14 0.03 dt))
+         (mn (upload-norm! sess d 15 dt))
+         (wgu (upload-det! sess (fx* (fx* 2 ff) d) 16 0.03 dt))
+         (wdown (upload-det! sess (fx* d ff) 17 0.03 dt))
+         (nw (upload-norm! sess d 18 dt))
+         (lm (upload-det! sess (fx* v d) 19 0.05 dt))
+         ((cv !f32-vec) (f32-vec-make (fx* max-seq half) 0.0))
+         ((sv !f32-vec) (f32-vec-make (fx* max-seq half) 0.0))
+         (rcos (must "up cos" (rt/rt-upload-f32 sess (fill-rope-tab cv 0 max-seq 0 half nil))))
+         (rsin (must "up sin" (rt/rt-upload-f32 sess (fill-rope-tab sv 0 max-seq 0 half t))))
+         ;; Prefill buffers (S=16)
+         (pids (must "up pids" (rt/rt-upload-i64 sess (i64-vec-from-list (iota-range 1 sl nil)))))
+         (px (must "alloc px" (cg/cg-alloc! sess dt (fx* sl d))))
+         (ph (must "alloc ph" (cg/cg-alloc! sess dt (fx* sl d))))
+         (pqkv (must "alloc pqkv" (cg/cg-alloc! sess dt (fx* sl qw))))
+         (pq-b (must "alloc pqb" (cg/cg-alloc! sess dt (fx* sl d))))
+         (pk-b (must "alloc pkb" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (pv-b (must "alloc pvb" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (po-b (must "alloc pob" (cg/cg-alloc! sess dt (fx* sl d))))
+         (plse (must "alloc plse" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (patt (must "alloc patt" (cg/cg-alloc! sess dt (fx* sl d))))
+         (pt (must "alloc pt" (cg/cg-alloc! sess dt (fx* sl d))))
+         (pff (must "alloc pff" (cg/cg-alloc! sess dt (fx* sl (fx* 2 ff)))))
+         (pffo (must "alloc pffo" (cg/cg-alloc! sess dt (fx* sl ff))))
+         (plg (must "alloc plg" (cg/cg-alloc! sess dt v)))
+         ;; Paged KV pool (8 sequences * 2 blocks = 16 blocks, block_size=16)
+         (mb 2)
+         (bsz 8)
+         (nblocks (fx* bsz mb))
+         (kpool (must "fill kpool" (rt/rt-fill sess dt (fx* (fx* nblocks hkv) (fx* 16 dh)) 0.0)))
+         (vpool (must "fill vpool" (rt/rt-fill sess dt (fx* (fx* nblocks hkv) (fx* 16 dh)) 0.0)))
+         (kn-pre (must "alloc knpre" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (vn-pre (must "alloc vnpre" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (pslots (must "up pslots" (pa/pa-upload-i32! sess (iota-range 0 sl nil)))))
+    ;; Run eager prefill + populate block 0 (seq 0)
+    (must "pre emb" (xf/xf-embed-fwd-v! sess tok-emb pids nil px sl d sl sl nil v 0))
+    (must "pre rms0" (xf/xf-rmsnorm-fwd! sess px an ph nil sl d 0.00001))
+    (must "pre qkv" (xf/xf-gemm! sess ph wqkv pqkv 1 sl qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pre rq" (xf/xf-rope-fwd! sess (list pqkv nil nil) (list pq-b nil nil) rcos rsin 1 sl h dh 1 0 qw 1 d nil 0))
+    (must "pre rkv" (xf/xf-rope-fwd! sess
+                      (list (xf/xf-at pqkv (fx* h dh)) (xf/xf-at pqkv (fx* (fx+ h hkv) dh)) nil)
+                      (list pk-b pv-b nil) rcos rsin 1 sl hkv dh 1 0 qw 1 (fx* hkv dh) nil 0))
+    (must "pre rkv bshd" (xf/xf-rope-fwd! sess
+                           (list (xf/xf-at pqkv (fx* h dh)) (xf/xf-at pqkv (fx* (fx+ h hkv) dh)) nil)
+                           (list kn-pre vn-pre nil) rcos rsin 1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
+    (must "pre kv write" (pa/pa-kv-write! sess kn-pre vn-pre kpool vpool pslots hkv dh 16))
+    (must "pre flash" (fa/flash-attn-fwd! sess pq-b pk-b pv-b po-b plse 0 1 h hkv sl sl dh scale t))
+    (must "pre perm o" (xf/xf-rope-fwd! sess (list po-b nil nil) (list patt nil nil) nil nil 1 sl h dh 0 1 d 0 d nil 0))
+    (must "pre wo" (xf/xf-gemm! sess patt wo pt 1 sl d d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pre res1" (xf/xf-residual-rmsnorm-fwd! sess pt px nil mn px ph nil sl d 0.00001))
+    (must "pre wgu" (xf/xf-gemm! sess ph wgu pff 1 sl (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pre swiglu" (xf/xf-swiglu-fwd! sess (xf/xf-at pff 0) (xf/xf-at pff ff) pffo sl ff (fx* 2 ff)))
+    (must "pre wdown" (xf/xf-gemm! sess pffo wdown pt 1 sl d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pre res2" (xf/xf-residual-rmsnorm-fwd! sess pt px nil nw px ph nil sl d 0.00001))
+    (must "pre lm" (xf/xf-gemm! sess (xf/xf-at ph (fx* (fx- sl 1) d)) lm plg 1 1 v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pre sync" (rt/rt-sync sess))
+    (let* ((pre-eager (dl-f32-vec! sess plg dt v))
+           (tok0 (argmax-off pre-eager 0 1 v 0 (f32-vec-ref pre-eager 0)))
+           ;; Now capture B=1 decode step in a CUDA Graph and compare against eager B=1
+           (dx1 (must "alloc dx1" (cg/cg-alloc! sess dt d)))
+           (dh1 (must "alloc dh1" (cg/cg-alloc! sess dt d)))
+           (dqkv1 (must "alloc dqkv1" (cg/cg-alloc! sess dt qw)))
+           (dq1 (must "alloc dq1" (cg/cg-alloc! sess dt d)))
+           (dkn1 (must "alloc dkn1" (cg/cg-alloc! sess dt (fx* hkv dh))))
+           (dvn1 (must "alloc dvn1" (cg/cg-alloc! sess dt (fx* hkv dh))))
+           (datt1 (must "alloc datt1" (cg/cg-alloc! sess dt d)))
+           (dt1 (must "alloc dt1" (cg/cg-alloc! sess dt d)))
+           (dff1 (must "alloc dff1" (cg/cg-alloc! sess dt (fx* 2 ff))))
+           (dffo1 (must "alloc dffo1" (cg/cg-alloc! sess dt ff)))
+           (dlg1 (must "alloc dlg1" (cg/cg-alloc! sess dt v)))
+           (dtok1 (must "up dtok1" (rt/rt-upload-i64 sess (i64-vec-from-list (list tok0)))))
+           (doid1 (must "alloc doid1" (cg/cg-alloc! sess "i64" 1)))
+           (dsm1 (must "up dsm1" (pa/pa-upload-i32! sess (list sl))))
+           (dbt1 (must "up dbt1" (pa/pa-upload-i32! sess (list 0 1))))
+           (dcl1 (must "up dcl1" (pa/pa-upload-i32! sess (list (fx+ sl 1))))))
+      ;; Eager B=1 decode
+      (emit-test-b1-step! sess tok-emb an wqkv wo mn wgu wdown nw lm rcos rsin kpool vpool
+                          dx1 dh1 dqkv1 dq1 dkn1 dvn1 datt1 dt1 dff1 dffo1 dlg1 dtok1 doid1 dsm1 dbt1 dcl1
+                          d h hkv dh ff v qw sl mb scale)
+      (must "b1 sync" (rt/rt-sync sess))
+      (let* ((dec-eager (dl-f32-vec! sess dlg1 dt v))
+             (top1-eager (i64-vec-ref (must "dl oid eager" (rt/rt-download-i64 sess doid1)) 0))
+             ;; Captured CUDA Graph B=1 decode
+             (_cb (must "cg begin" (cg/cg-begin! sess)))
+             (_ce (emit-test-b1-step! sess tok-emb an wqkv wo mn wgu wdown nw lm rcos rsin kpool vpool
+                                      dx1 dh1 dqkv1 dq1 dkn1 dvn1 datt1 dt1 dff1 dffo1 dlg1 dtok1 doid1 dsm1 dbt1 dcl1
+                                      d h hkv dh ff v qw sl mb scale))
+             (gid (must "cg end" (cg/cg-end! sess)))
+             (_cr (must "cg run" (cg/cg-run! sess gid t 2)))
+             (dec-cg (dl-f32-vec! sess dlg1 dt v))
+             (top1-cg (i64-vec-ref (must "dl oid cg" (rt/rt-download-i64 sess doid1)) 0))
+             (cg-diff (max-abs-off dec-eager 0 dec-cg 0 0 v 0.0))
+             ;; Continuous-batching B=8 with 8 DISTINCT physical block tables and 8 DISTINCT tokens!
+             (tok7 (fxmod (fx+ tok0 49) v))
+             (dx8 (must "alloc dx8" (cg/cg-alloc! sess dt (fx* bsz d))))
+             (dh8 (must "alloc dh8" (cg/cg-alloc! sess dt (fx* bsz d))))
+             (dqkv8 (must "alloc dqkv8" (cg/cg-alloc! sess dt (fx* bsz qw))))
+             (dq8 (must "alloc dq8" (cg/cg-alloc! sess dt (fx* bsz d))))
+             (dkn8 (must "alloc dkn8" (cg/cg-alloc! sess dt (fx* (fx* bsz hkv) dh))))
+             (dvn8 (must "alloc dvn8" (cg/cg-alloc! sess dt (fx* (fx* bsz hkv) dh))))
+             (datt8 (must "alloc datt8" (cg/cg-alloc! sess dt (fx* bsz d))))
+             (dt8 (must "alloc dt8" (cg/cg-alloc! sess dt (fx* bsz d))))
+             (dff8 (must "alloc dff8" (cg/cg-alloc! sess dt (fx* bsz (fx* 2 ff)))))
+             (dffo8 (must "alloc dffo8" (cg/cg-alloc! sess dt (fx* bsz ff))))
+             (dlg8 (must "alloc dlg8" (cg/cg-alloc! sess dt (fx* bsz v))))
+             (dtok8 (must "up dtok8" (rt/rt-upload-i64 sess (i64-vec-from-list (distinct-toks 0 bsz tok0 v nil)))))
+             (dsm8 (must "up dsm8" (pa/pa-upload-i32! sess (distinct-slots 0 bsz mb sl nil))))
+             (dbt8 (must "up dbt8" (pa/pa-upload-i32! sess (distinct-block-table bsz mb))))
+             (dcl8 (must "up dcl8" (pa/pa-upload-i32! sess (repeat-i64 (fx+ sl 1) bsz nil)))))
+        (must "cg free" (cg/cg-free! sess gid))
+        ;; Run B=8 continuous-batching decode across 8 disjoint block tables & distinct tokens
+        (must "b8 emb" (xf/xf-embed-fwd-v! sess tok-emb dtok8 nil dx8 bsz d 1 1 nil v 0))
+        (must "b8 rms0" (xf/xf-rmsnorm-fwd! sess dx8 an dh8 nil bsz d 0.00001))
+        (must "b8 qkv" (xf/xf-gemm! sess dh8 wqkv dqkv8 1 bsz qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "b8 rq" (xf/xf-rope-fwd! sess (list dqkv8 nil nil) (list dq8 nil nil) rcos rsin bsz 1 h dh 1 0 qw 0 d nil sl))
+        (must "b8 rkv" (xf/xf-rope-fwd! sess
+                         (list (xf/xf-at dqkv8 (fx* h dh)) (xf/xf-at dqkv8 (fx* (fx+ h hkv) dh)) nil)
+                         (list dkn8 dvn8 nil) rcos rsin bsz 1 hkv dh 1 0 qw 0 (fx* hkv dh) nil sl))
+        (must "b8 kvw" (pa/pa-kv-write! sess dkn8 dvn8 kpool vpool dsm8 hkv dh 16))
+        (must "b8 pa" (pa/pa-decode! sess datt8 dq8 kpool vpool dbt8 dcl8 bsz h hkv dh 16 mb scale))
+        (must "b8 wo" (xf/xf-gemm! sess datt8 wo dt8 1 bsz d d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "b8 res1" (xf/xf-residual-rmsnorm-fwd! sess dt8 dx8 nil mn dx8 dh8 nil bsz d 0.00001))
+        (must "b8 wgu" (xf/xf-gemm! sess dh8 wgu dff8 1 bsz (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "b8 swiglu" (xf/xf-swiglu-fwd! sess (xf/xf-at dff8 0) (xf/xf-at dff8 ff) dffo8 bsz ff (fx* 2 ff)))
+        (must "b8 wdown" (xf/xf-gemm! sess dffo8 wdown dt8 1 bsz d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "b8 res2" (xf/xf-residual-rmsnorm-fwd! sess dt8 dx8 nil nw dx8 dh8 nil bsz d 0.00001))
+        (must "b8 lm" (xf/xf-gemm! sess dh8 lm dlg8 1 bsz v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "b8 sync" (rt/rt-sync sess))
+        ;; Also run independent B=1 on seq 7's disjoint block table (blocks 14, 15) and token tok7!
+        (let* ((dec-b8 (dl-f32-vec! sess dlg8 dt (fx* bsz v)))
+               (up7 (must "up tok7" (rt/rt-upload-i64 sess (i64-vec-from-list (list tok7)))))
+               (_cp7 (must "cp tok7" (cg/cg-copy-into! sess up7 dtok1)))
+               (_fup7 (must "free up7" (rt/rt-free sess up7)))
+               (_us7 (must "up sm7" (pa/pa-update-i32! sess dsm1 (list (fx+ (fx* (fx* 7 mb) 16) sl)))))
+               (_ub7 (must "up bt7" (pa/pa-update-i32! sess dbt1 (list 14 15))))
+               (_em7 (emit-test-b1-step! sess tok-emb an wqkv wo mn wgu wdown nw lm rcos rsin kpool vpool
+                                         dx1 dh1 dqkv1 dq1 dkn1 dvn1 datt1 dt1 dff1 dffo1 dlg1 dtok1 doid1 dsm1 dbt1 dcl1
+                                         d h hkv dh ff v qw sl mb scale))
+               (_sy7 (must "sync b1 seq7" (rt/rt-sync sess)))
+               (dec-seq7-ref (dl-f32-vec! sess dlg1 dt v))
+               (top1-seq7-ref (argmax-off dec-seq7-ref 0 1 v 0 (f32-vec-ref dec-seq7-ref 0)))
+               (b8-seq0-diff (max-abs-off dec-eager 0 dec-b8 0 0 v 0.0))
+               (b8-seq7-diff (max-abs-off dec-seq7-ref 0 dec-b8 (fx* 7 v) 0 v 0.0))
+               (seq0-vs-seq7 (max-abs-off dec-b8 0 dec-b8 (fx* 7 v) 0 v 0.0))
+               (top1-b8-0 (argmax-off dec-b8 0 1 v 0 (f32-vec-ref dec-b8 0)))
+               (top1-b8-7 (argmax-off dec-b8 (fx* 7 v) 1 v 0 (f32-vec-ref dec-b8 (fx* 7 v))))
+               (btol (if (equal dt "f32") 0.0005 0.02)))
+          (free-list! sess
+            (list tok-emb an wqkv wo mn wgu wdown nw lm rcos rsin
+                  pids px ph pqkv pq-b pk-b pv-b po-b plse patt pt pff pffo plg
+                  kpool vpool kn-pre vn-pre pslots
+                  dx1 dh1 dqkv1 dq1 dkn1 dvn1 datt1 dt1 dff1 dffo1 dlg1 dtok1 doid1 dsm1 dbt1 dcl1
+                  dx8 dh8 dqkv8 dq8 dkn8 dvn8 datt8 dt8 dff8 dffo8 dlg8 dtok8 dsm8 dbt8 dcl8))
+          (check (cat label " CUDA Graph vs eager bit-exact (diff=" (f64->str cg-diff) ")")
+                 (and (f64= cg-diff 0.0) (fx= top1-eager top1-cg)))
+          (check (cat label " PagedAttention B=8 distinct-blocks seq0 vs B=1 (diff=" (f64->str b8-seq0-diff)
+                      " top1=" (str top1-b8-0) ")")
+                 (and (f64< b8-seq0-diff btol) (fx= top1-eager top1-b8-0)))
+          (check (cat label " PagedAttention B=8 distinct-blocks seq7 vs B=1 (diff=" (f64->str b8-seq7-diff)
+                      " seq0_vs_seq7=" (f64->str seq0-vs-seq7) ")")
+                 (and (f64< b8-seq7-diff btol) (fx= top1-seq7-ref top1-b8-7) (f64> seq0-vs-seq7 0.05)))
+          (assert-zero-handles! sess label))))))
+
+;; Uploads RoPE cos/sin tables [max-seq, dh/2] (f32) and returns (cos . sin) handles.
+(def- upload-rope! ((sess rt/RtSession) (max-seq i64) (dh i64)) -> (pair i64 i64) (!io !fs !net !try)
+  (let* ((half (fx/ dh 2))
+         ((cv !f32-vec) (f32-vec-make (fx* max-seq half) 0.0))
+         ((sv !f32-vec) (f32-vec-make (fx* max-seq half) 0.0)))
+    (cons (must "up cos" (rt/rt-upload-f32 sess (fill-rope-tab cv 0 max-seq 0 half nil)))
+          (must "up sin" (rt/rt-upload-f32 sess (fill-rope-tab sv 0 max-seq 0 half t))))))
+
+;; Native-BSHD FlashAttention (GAP-2) exactly as wired in bench_a100_pt_vs_aln_infer.aln.
+(def- flash-bshd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (lse i64)
+                   (h i64) (hkv i64) (sl i64) (dh i64)) -> any (!io !net !try)
+  (must "flash bshd"
+        (rt/rt-rpc sess (cat "FLASH_ATTN_FWD " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                             " 0 1 " (str h) " " (str hkv) " " (str sl) " " (str sl) " " (str dh) " "
+                             (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd"))))
+
+;; Fused ROPE_PAGED_KV_WRITE (GAP-3) exactly as wired in bench_a100_pt_vs_aln_infer.aln.
+(def- rope-paged! ((sess rt/RtSession) (qkv i64) (q i64) (kp i64) (vp i64) (rc (pair i64 i64)) (pos i64)
+                   (slots i64) (bsz i64) (h i64) (hkv i64) (dh i64) (qw i64)) -> any (!io !net !try)
+  (must "rope paged kv write"
+        (rt/rt-rpc sess (cat "ROPE_PAGED_KV_WRITE " (str qkv) " " (str q) " " (str kp) " " (str vp) " "
+                             (str (car rc)) " " (str (cdr rc)) " " (str pos) " " (str slots) " "
+                             (str bsz) " " (str h) " " (str hkv) " " (str dh) " " (str qw) " 16 0"))))
+
+;; Checks the bench's BSHD prefill attention (RoPE into token-major heads + FLASH_ATTN_FWD bshd, no O
+;; permute) against the legacy BHSD path (RoPE into BHSD + FLASH_ATTN_FWD + O permute): bit-exact rows.
+(def- test-bshd-prefill-wiring! ((sess rt/RtSession) (label str) (h i64) (hkv i64) (dh i64) (dt str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sl 48)
+         (qw (fx* (fx+ h (fx* 2 hkv)) dh))
+         (qn (fx* (fx* sl h) dh))
+         (kvn (fx* (fx* sl hkv) dh))
+         (rc (upload-rope! sess 64 dh))
+         (qkv (upload-det! sess (fx* sl qw) 501 0.5 dt))
+         (bufs (map-alloc! sess dt (list qn kvn kvn qn qn qn kvn kvn qn) nil))
+         (lse1 (must "alloc lse1" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (lse2 (must "alloc lse2" (cg/cg-alloc! sess "f32" (fx* sl h))))
+         (q1 (nth-h bufs 0)) (k1 (nth-h bufs 1)) (v1 (nth-h bufs 2)) (o1 (nth-h bufs 3)) (att1 (nth-h bufs 4))
+         (q2 (nth-h bufs 5)) (k2 (nth-h bufs 6)) (v2 (nth-h bufs 7)) (att2 (nth-h bufs 8))
+         (kin (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)))
+    ;; Legacy BHSD path
+    (must "l rq" (xf/xf-rope-fwd! sess (list qkv nil nil) (list q1 nil nil) (car rc) (cdr rc)
+                                  1 sl h dh 1 0 qw 1 (fx* h dh) nil 0))
+    (must "l rkv" (xf/xf-rope-fwd! sess kin (list k1 v1 nil) (car rc) (cdr rc)
+                                   1 sl hkv dh 1 0 qw 1 (fx* hkv dh) nil 0))
+    (must "l fa" (fa/flash-attn-fwd! sess q1 k1 v1 o1 lse1 0 1 h hkv sl sl dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
+    (must "l perm" (xf/xf-rope-fwd! sess (list o1 nil nil) (list att1 nil nil) nil nil
+                                    1 sl h dh 0 1 (fx* h dh) 0 (fx* h dh) nil 0))
+    ;; New native-BSHD path
+    (must "n rq" (xf/xf-rope-fwd! sess (list qkv nil nil) (list q2 nil nil) (car rc) (cdr rc)
+                                  1 sl h dh 1 0 qw 0 (fx* h dh) nil 0))
+    (must "n rkv" (xf/xf-rope-fwd! sess kin (list k2 v2 nil) (car rc) (cdr rc)
+                                   1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
+    (flash-bshd! sess q2 k2 v2 att2 lse2 h hkv sl dh)
+    (must "sync bshd" (rt/rt-sync sess))
+    (let* ((a1 (dl-f32-vec! sess att1 dt qn))
+           (a2 (dl-f32-vec! sess att2 dt qn))
+           (l1 (dl-f32-vec! sess lse1 "f32" (fx* sl h)))
+           (l2 (dl-f32-vec! sess lse2 "f32" (fx* sl h)))
+           (diff (max-abs-off a1 0 a2 0 0 qn 0.0))
+           (ldiff (max-abs-off l1 0 l2 0 0 (fx* sl h) 0.0)))
+      (free-list! sess (append bufs (list lse1 lse2 qkv (car rc) (cdr rc))))
+      (check (cat label " BSHD prefill attn == legacy BHSD+permute (O diff=" (f64->str diff)
+                  " lse diff=" (f64->str ldiff) ")")
+             (and (f64= diff 0.0) (f64= ldiff 0.0)))
+      (assert-zero-handles! sess (cat label "-bshd-prefill")))))
+
+;; Allocates one dt slot per element count, returning the handles in order.
+(def- map-alloc! ((sess rt/RtSession) (dt str) (ns (list i64)) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (null ns)
+    (reverse acc)
+    (map-alloc! sess dt (cdr ns) (cons (must "alloc buf" (cg/cg-alloc! sess dt (car ns))) acc))))
+
+;; Returns the k-th handle of a non-empty list.
+(def- nth-h ((xs (list i64)) (k i64)) -> i64
+  (if (fx<= k 0) (car xs) (nth-h (cdr xs) (fx- k 1))))
+
+;; Legacy decode attention reference: 2x XFORM_ROPE at host pos-off + PAGED_KV_WRITE + PAGED_ATTN_DECODE.
+(def- legacy-decode-attn! ((sess rt/RtSession) (qkv i64) (bufs (list i64)) (rc (pair i64 i64)) (pos i64)
+                           (sm i64) (bt i64) (cl i64) (bsz i64) (h i64) (hkv i64) (dh i64) (mb i64))
+  -> any (!io !net !try)
+  (let ((qw (fx* (fx+ h (fx* 2 hkv)) dh))
+        (q (nth-h bufs 0)) (kn (nth-h bufs 1)) (vn (nth-h bufs 2)) (kp (nth-h bufs 3)) (vp (nth-h bufs 4)))
+    (must "ref rq" (xf/xf-rope-fwd! sess (list qkv nil nil) (list q nil nil) (car rc) (cdr rc)
+                                    bsz 1 h dh 1 0 qw 0 (fx* h dh) nil pos))
+    (must "ref rkv" (xf/xf-rope-fwd! sess
+                      (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
+                      (list kn vn nil) (car rc) (cdr rc) bsz 1 hkv dh 1 0 qw 0 (fx* hkv dh) nil pos))
+    (must "ref kvw" (pa/pa-kv-write! sess kn vn kp vp sm hkv dh 16))
+    (must "ref pa" (pa/pa-decode! sess (nth-h bufs 5) q kp vp bt cl bsz h hkv dh 16 mb
+                                  (f64/ 1.0 (f64sqrt (f64 dh)))))))
+
+;; Bench decode attention wiring: optional f32->cache-dtype QKV cast + ROPE_PAGED_KV_WRITE + PagedAttention.
+(def- fused-decode-attn! ((sess rt/RtSession) (qkv i64) (qa i64) (bufs (list i64)) (rc (pair i64 i64))
+                          (dpos i64) (sm i64) (bt i64) (cl i64) (bsz i64) (h i64) (hkv i64) (dh i64) (mb i64))
+  -> any (!io !net !try)
+  (let ((qw (fx* (fx+ h (fx* 2 hkv)) dh))
+        (q (nth-h bufs 0)) (kp (nth-h bufs 3)) (vp (nth-h bufs 4)))
+    (if (fx> qa 0) (must "fused cast" (xf/xf-cast! sess qkv qa (fx* bsz qw))) nil)
+    (rope-paged! sess (if (fx> qa 0) qa qkv) q kp vp rc dpos sm bsz h hkv dh qw)
+    (must "fused pa" (pa/pa-decode! sess (nth-h bufs 5) q kp vp bt cl bsz h hkv dh 16 mb
+                                    (f64/ 1.0 (f64sqrt (f64 dh)))))))
+
+;; Compares Q, K/V pools and attention output of the reference and fused decode buffers.
+(def- decode-diffs! ((sess rt/RtSession) (ra (list i64)) (fb (list i64)) (dt str) (qn i64) (pn i64))
+  -> (list f64) (!io !fs-ro !net !try)
+  (let ((dq (max-abs-off (dl-f32-vec! sess (nth-h ra 0) dt qn) 0 (dl-f32-vec! sess (nth-h fb 0) dt qn) 0 0 qn 0.0))
+        (dk (max-abs-off (dl-f32-vec! sess (nth-h ra 3) dt pn) 0 (dl-f32-vec! sess (nth-h fb 3) dt pn) 0 0 pn 0.0))
+        (dv (max-abs-off (dl-f32-vec! sess (nth-h ra 4) dt pn) 0 (dl-f32-vec! sess (nth-h fb 4) dt pn) 0 0 pn 0.0))
+        (da (max-abs-off (dl-f32-vec! sess (nth-h ra 5) dt qn) 0 (dl-f32-vec! sess (nth-h fb 5) dt qn) 0 0 qn 0.0)))
+    (list dq dk dv da)))
+
+;; Checks the bench's fused decode attention (cast + ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE, captured in
+;; a CUDA Graph and replayed after moving the device position/slots) against the legacy 3-launch path.
+(def- test-rope-paged-decode-wiring! ((sess rt/RtSession) (label str) (h i64) (hkv i64) (dh i64)
+                                      (src-dt str) (dt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bsz 8) (mb 2) (qw (fx* (fx+ h (fx* 2 hkv)) dh))
+         (qn (fx* (fx* bsz h) dh)) (kvn (fx* (fx* bsz hkv) dh))
+         (pn (fx* (fx* (fx* bsz mb) hkv) (fx* 16 dh)))
+         (rc (upload-rope! sess 64 dh))
+         (qkv (upload-det! sess (fx* bsz qw) 601 0.5 src-dt))
+         (qa (if (equal src-dt dt) 0 (must "alloc qa" (cg/cg-alloc! sess dt (fx* bsz qw)))))
+         (ra (append (map-alloc! sess dt (list qn kvn kvn) nil)
+                     (list (must "fill rk" (rt/rt-fill sess dt pn 0.0)) (must "fill rv" (rt/rt-fill sess dt pn 0.0))
+                           (must "alloc ro" (cg/cg-alloc! sess dt qn)))))
+         (fb (list (must "alloc fq" (cg/cg-alloc! sess dt qn)) 0 0
+                   (must "fill fk" (rt/rt-fill sess dt pn 0.0)) (must "fill fv" (rt/rt-fill sess dt pn 0.0))
+                   (must "alloc fo" (cg/cg-alloc! sess dt qn))))
+         (sm (must "up sm" (pa/pa-upload-i32! sess (distinct-slots 0 bsz mb 5 nil))))
+         (bt (must "up bt" (pa/pa-upload-i32! sess (distinct-block-table bsz mb))))
+         (cl (must "up cl" (pa/pa-upload-i32! sess (repeat-i64 6 bsz nil))))
+         (dpos (must "up pos" (pa/pa-upload-i32! sess (repeat-i64 5 bsz nil))))
+         (_r1 (legacy-decode-attn! sess qkv ra rc 5 sm bt cl bsz h hkv dh mb))
+         (_cb (must "cg begin" (cg/cg-begin! sess)))
+         (_fc (fused-decode-attn! sess qkv qa fb rc dpos sm bt cl bsz h hkv dh mb))
+         (gid (must "cg end" (cg/cg-end! sess)))
+         (_g1 (must "cg run" (cg/cg-run! sess gid t 1)))
+         (d5 (decode-diffs! sess ra fb dt qn pn))
+         ;; Move every sequence to position 17 (second block) and replay the SAME graph.
+         (_us (must "up sm2" (pa/pa-update-i32! sess sm (distinct-slots 0 bsz mb 17 nil))))
+         (_uc (must "up cl2" (pa/pa-update-i32! sess cl (repeat-i64 18 bsz nil))))
+         (_up (must "up pos2" (pa/pa-update-i32! sess dpos (repeat-i64 17 bsz nil))))
+         (_r2 (legacy-decode-attn! sess qkv ra rc 17 sm bt cl bsz h hkv dh mb))
+         (_g2 (must "cg replay" (cg/cg-run! sess gid t 1)))
+         (d17 (decode-diffs! sess ra fb dt qn pn))
+         (tol (cond ((equal src-dt dt) (if (equal dt "f32") 0.00001 0.008)) (t 0.02))))
+    (must "cg free" (cg/cg-free! sess gid))
+    (free-list! sess (append ra (append fb (list qkv qa sm bt cl dpos (car rc) (cdr rc)))))
+    (check (cat label " fused ROPE_PAGED_KV_WRITE decode == legacy (pos5 q/k/v/o=" (f64->str (nth-f d5 0)) "/"
+                (f64->str (nth-f d5 1)) "/" (f64->str (nth-f d5 2)) "/" (f64->str (nth-f d5 3))
+                " graph-replay pos17 q/k/v/o=" (f64->str (nth-f d17 0)) "/" (f64->str (nth-f d17 1)) "/"
+                (f64->str (nth-f d17 2)) "/" (f64->str (nth-f d17 3)) ")")
+           (and (diffs-within d5 tol) (diffs-within d17 tol)
+                (f64= (nth-f d5 2) 0.0) (f64= (nth-f d17 2) 0.0)))
+    (assert-zero-handles! sess (cat label "-rope-paged-decode"))))
+
+;; Returns the k-th element of a non-empty f64 list.
+(def- nth-f ((xs (list f64)) (k i64)) -> f64
+  (if (fx<= k 0) (car xs) (nth-f (cdr xs) (fx- k 1))))
+
+;; True when every element of xs is <= tol.
+(def- diffs-within ((xs (list f64)) (tol f64)) -> bool
+  (cond
+    ((null xs) t)
+    ((f64> (car xs) tol) nil)
+    (t (diffs-within (cdr xs) tol))))
+
+;; Parses --rt flag from argv or falls back to default path.
+(def- cli-opt ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-opt (cdr args) flag dflt))))
+
+;; Resolves the alien-ml-rt daemon binary path, building it if absent; nil only when no C11 compiler exists (a skip),
+;; while a daemon that fails to compile raises instead of passing for a missing optional tool.
+(def- resolve-rt-bin! ((args (list str))) -> (? str) (!fs !fs-ro !exec)
+  (let ((override (cli-opt args "--rt" "")))
+    (if (and (fx> (len override) 0) (sh/exec-p override))
+      override
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (cond
+          ((eq (car br) 'ok) (cdr br))
+          ((eq (car br) 'no-cc) nil)
+          (t (error (cat "m13_a100_infer_parity: alien-ml-rt build failed: " (str (cdr br))))))))))
+
+;; Runs the A100 inference parity and handle-leak smoke suite; without a C11 compiler or a CUDA GPU nothing runs, so it
+;; declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (resolve-rt-bin! args)))
+    (if (null rt-bin)
+      (progn
+        (tk/skip-suite! "m13_a100_infer_parity" "alien-ml-rt not available (no C11 compiler)")
+        0)
+      (let ((sess-r (rt/rt-start-device rt-bin "cuda" 0)))
+        (if (eq (car sess-r) 'err)
+          (progn
+            (tk/skip-suite! "m13_a100_infer_parity" (cat "CUDA GPU not available (" (str (cdr sess-r)) ")"))
+            0)
+          (let* ((sess (cdr sess-r))
+                 (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
+                 (_qw (must "quant warmup" (qnt/quant-warmup! sess))))
+            (print "=== [M13] A100 CUDA Inference Parity & Handle-Leak Smoke Test ===")
+            ;; 1. Llama-3 1B head geometry (Dh=64, GQA 4:1): FP32 + BF16
+            (test-llama-gqa-block! sess "llama3_dh64_f32" 512 8 2 64 1408 512 "f32")
+            (test-llama-gqa-block! sess "llama3_dh64_bf16" 512 8 2 64 1408 512 "bf16")
+            ;; 2. Llama-3 3B/8B head geometry (Dh=128, GQA 4:1): FP32 + BF16
+            (test-llama-gqa-block! sess "llama3_dh128_f32" 1024 8 2 128 2816 512 "f32")
+            (test-llama-gqa-block! sess "llama3_dh128_bf16" 1024 8 2 128 2816 512 "bf16")
+            ;; 3. S=128 multi-tile causal FlashAttention parity (Dh=64 and Dh=128 GQA)
+            (test-flash-s128-parity! sess "llama3_dh64" 8 2 64)
+            (test-flash-s128-parity! sess "llama3_dh128" 8 2 128)
+            ;; 3b. Bench wiring: native-BSHD FlashAttention prefill + fused ROPE_PAGED_KV_WRITE decode
+            (test-bshd-prefill-wiring! sess "llama3_dh64_f32" 8 2 64 "f32")
+            (test-bshd-prefill-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16")
+            (test-bshd-prefill-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16")
+            (test-rope-paged-decode-wiring! sess "llama3_dh64_f32" 8 2 64 "f32" "f32")
+            (test-rope-paged-decode-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16" "bf16")
+            (test-rope-paged-decode-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16" "bf16")
+            (test-rope-paged-decode-wiring! sess "llama3_dh128_f32qkv_bf16kv" 8 2 128 "f32" "bf16")
+            ;; 4. Quantized linear parity: W8A16 + W4A16 for M=1, M=8 (W4T_GEMV) and M=32 (M>8 GEMM)
+            (test-quant-linear-parity! sess 1 2048 2048)
+            (test-quant-linear-parity! sess 8 2048 2048)
+            (test-quant-linear-parity! sess 32 2048 2048)
+            (assert-zero-handles! sess "final-teardown")
+            (rt/rt-stop sess)
+            (print "M13_A100_INFER_PARITY_PASSED")
+            0))))))
+
+;; Exposes main for alien-run and run_ml_tests.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,210 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/exportc_leaf_adt_test.aln -- W2C regression: after the zero-field ADT
+;;; return-guard elision + tailcall-devirt + multi-ret inliner fixes, a pure fixnum decision
+;;; tree that goes through nullary ADT variant constructors (`(Public)` / `(Private)` / `(Unknown)`)
+;;; inlines all the way into its caller. The caller itself still falls back to the general
+;;; trampoline on x86-64 --lib exports: it calls `verdict-p`, which still has cold generic
+;;; numeric comparisons for a dynamically loaded tag. The AIR-L shows:
+;;;   D1 no `call (sym eval-policy)`, `call (sym public)`, `call (sym private)` or
+;;;      `call (sym unknown)` left anywhere in `direct` / `which_direct` (eval-policy and its
+;;;      3 variant-returning tailcall targets fully inlined + constant-folded), and
+;;;   D2 a sibling pure-fixnum decision tree (`which`) DOES get #267's TC-free zero-GC leaf
+;;;      `export-c` fast path, confirming the x86-64 leaf detector still fires end-to-end.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/exportc_leaf_adt_test.aln
+;;; (or [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/exportc_leaf_adt_test.aln).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Report a passing check or fail on the first distinct invariant.
+(def- adt-check ((name str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "[FAIL] " name))))
+
+;; Run a command, returning stdout and failing fast on nonzero exit.
+(def- adt-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; The ADT + decision tree we audit, plus two export-c controls:
+;;   `test_direct`: ADT fast path through eval-policy + variant predicates.
+;;   `which_direct`: identical semantics using a pure fixnum match (no ADT, no verdict-p).
+;;   `ctrl_add1`:   bare arithmetic, known to hit #267's leaf fast path pre-change.
+(def- adt-source () -> str
+  (cat
+    "(data Verdict (Public) (Private) (Unknown))\n"
+    "(def- eval-policy ((n i64)) -> Verdict\n"
+    "  (cond ((fx<= n 0) (Public))\n"
+    "        ((fx< n 10) (Private))\n"
+    "        ((fx= (fx- n (fx* (fx/ n 2) 2)) 0) (Public))\n"
+    "        (t (Unknown))))\n"
+    "(def- direct ((n i64)) -> i64\n"
+    "  (let ((v (eval-policy n)))\n"
+    "    (cond ((verdict-p v)\n"
+    "            (cond ((public-p v) 0) ((private-p v) 1) ((unknown-p v) 2) (t -1)))\n"
+    "          (t -2))))\n"
+    "(def- which ((n i64)) -> i64\n"
+    "  (cond ((fx<= n 0) 0)\n"
+    "        ((fx< n 10) 1)\n"
+    "        ((fx= (fx- n (fx* (fx/ n 2) 2)) 0) 0)\n"
+    "        (t 2)))\n"
+    "(def add1 ((n i64)) -> i64 (fx+ n 1))\n"
+    "(export-c \"test_direct\"  direct  ((n i64)) -> i64)\n"
+    "(export-c \"which_direct\" which   ((n i64)) -> i64)\n"
+    "(export-c \"ctrl_add1\"    add1    ((n i64)) -> i64)\n"))
+
+;; True when `sym`'s body in objdump -d output contains no `call <needle>` (the folded test); nil when `sym` never
+;; appears, so a renamed or missing symbol cannot pass vacuously.
+(def- adt-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
+  (cond
+    ((null rows) in)
+    (in (cond
+          ((s/blank-p (car rows)) t)
+          ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)
+          (t (adt-no-call-needle-p (cdr rows) sym needle t))))
+    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
+     (adt-no-call-needle-p (cdr rows) sym needle t))
+    (t (adt-no-call-needle-p (cdr rows) sym needle nil))))
+
+;; True when the IR for `sym` reaches a `ret` before any `<rt_lib_enter>` (i.e., #267's
+;; TC-free leaf fast path). Scans only the prefix up to the first `ret`.
+(def- adt-leaf-prefix-ok-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
+  (cond
+    ((or (null rows) (fx<= fuel 0)) nil)
+    (in (cond
+          ((s/contains (car rows) "<rt_lib_enter>") nil)
+          ((or (s/contains (car rows) " ret ") (s/contains (car rows) " retq")
+               (s/ends-with (s/trim (car rows)) "ret")
+               (s/ends-with (s/trim (car rows)) "retq")) t)
+          (t (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))))
+    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
+     (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))
+    (t (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) nil))))
+
+;; True when the IR for `sym` DOES enter the general trampoline (`call <rt_lib_enter>`)
+;; near the prologue. Used to assert that `test_direct` still falls back today.
+(def- adt-uses-general-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
+  (cond
+    ((or (null rows) (fx<= fuel 0)) nil)
+    (in (cond
+          ((and (s/contains (car rows) "call") (s/contains (car rows) "<rt_lib_enter>")) t)
+          (t (adt-uses-general-p (cdr rows) sym (fx- fuel 1) t))))
+    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
+     (adt-uses-general-p (cdr rows) sym (fx- fuel 1) t))
+    (t (adt-uses-general-p (cdr rows) sym (fx- fuel 1) nil))))
+
+;; Return source text without any `(export-c ...)` lines (so --emit-air-l accepts the file).
+(def- adt-strip-exports ((text str)) -> str
+  (s/join-nonempty
+    (adt-filter-lines (s/split-lines text) nil)
+    "\n"))
+
+;; Drop lines whose trimmed form starts with `(export-c`.
+(def- adt-filter-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (s/trim (car lines)) "(export-c")
+     (adt-filter-lines (cdr lines) acc))
+    (t (adt-filter-lines (cdr lines) (cons (car lines) acc)))))
+
+;; Scan AIR-L text output for a direct `(call (sym <nm>)` substring.
+(def- adt-airl-has-call-p ((airl str) (nm str)) -> bool
+  (s/contains airl (cat "(call (sym " nm ")")))
+
+;; Entry: build a --lib x86-64 object for both the export-c binary (objdump) and a
+;; sibling non-export-c module (AIR-L) proving the inliner/devirt fully folds the
+;; ADT pipeline before lowering.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-build (sh/getenv "BUILD"))
+         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (dir (sh/mktemp-dir "exportc-leaf-adt"))
+         (src (cat dir "/leaf.aln"))
+         (obj (cat dir "/leaf.o"))
+         (airl-src (cat dir "/airl.aln"))
+         (airl (cat dir "/airl.l")))
+    (adt-check "native alien binary present" (sh/file-p alien))
+    (write-file src (adt-source))
+    (adt-run (list alien "-O2" "--lib" "--out-obj" obj "--file" src))
+    (adt-check "ELF .o emitted" (sh/file-p obj))
+    (let* ((od (sh/which "objdump"))
+           (rows (if (null od) nil (s/split-lines (adt-run (list od "-d" obj))))))
+      (if (null rows)
+        (print "[SKIP] objdump not found")
+        (progn
+          (adt-check "ctrl_add1 hits #267 TC-free leaf fast path"
+            (adt-leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
+          (adt-check "which_direct (pure-fixnum control) hits #267 leaf fast path"
+            (adt-leaf-prefix-ok-p rows "which_direct" 100000 nil))
+          (adt-check "test_direct (ADT path) currently uses the general trampoline"
+            (adt-uses-general-p rows "test_direct" 100000 nil))
+          (adt-check "test_direct body contains no `call <eval-policy>`"
+            (adt-no-call-needle-p rows "test_direct" "<eval-policy>" nil))
+          (adt-check "test_direct body contains no `call <public>` / <private> / <unknown>"
+            (and (adt-no-call-needle-p rows "test_direct" "<public>" nil)
+                 (adt-no-call-needle-p rows "test_direct" "<private>" nil)
+                 (adt-no-call-needle-p rows "test_direct" "<unknown>" nil))))))
+    ;; AIR-L sanity: same module WITHOUT export-c so --emit-air-l is allowed; audit that
+    ;; eval-policy / public / private / unknown fully fold away from `direct`.
+    (write-file airl-src
+      (cat (adt-strip-exports (adt-source))
+        "(def xa-cli-main () -> i64 !io (print (direct 11)) 0)\n"))
+    (adt-run (list alien "-O2" "--emit-air-l" "--out" airl "--file" airl-src))
+    (let ((text (read-file airl)))
+      (adt-check "AIR-L numberp uses tag checks without `call.rt`"
+        (not (s/contains text "(call.rt (sym rt_b_numberp)")))
+      (adt-check "AIR-L direct has no `call (sym eval-policy)`"
+        (not (adt-airl-has-call-p text "eval-policy")))
+      (adt-check "AIR-L direct has no `call (sym public)` / <private> / <unknown>"
+        (and (not (adt-airl-has-call-p text "public"))
+             (not (adt-airl-has-call-p text "private"))
+             (not (adt-airl-has-call-p text "unknown")))))
+    ;; Optional: compile a freestanding C host that times which_direct/ctrl_add1 vs test_direct.
+    (adt-live-bench dir obj)
+    (sh/rm-rf dir)
+    (print "=== W2C export-c leaf ADT fold checks complete ===")
+    0))
+
+;; Freestanding C host: fast which_direct & ctrl_add1 call cycles vs the slow test_direct call.
+(def- adt-live-host () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64;\n"
+    "int alien_lib_init(void);\n"
+    "i64 ctrl_add1(i64), which_direct(i64), test_direct(i64);\n"
+    "static u64 rdtscp(void) { u64 hi, lo; __asm__ volatile(\"rdtscp\" : \"=a\"(lo), \"=d\"(hi) :: \"rcx\"); return (hi<<32)|lo; }\n"
+    "static void sink(long x) { __asm__ volatile(\"\" :: \"r\"(x) : \"memory\"); }\n"
+    "#include <stdio.h>\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  const long N = 200000;\n"
+    "  for (long i=0;i<N;i++) sink(ctrl_add1(i));\n"
+    "  for (long i=0;i<N;i++) sink(which_direct(i));\n"
+    "  for (long i=0;i<N;i++) sink(test_direct(i));\n"
+    "  u64 t0 = rdtscp(); for (long i=0;i<N;i++) sink(ctrl_add1(i)); u64 t1 = rdtscp();\n"
+    "  u64 t2 = rdtscp(); for (long i=0;i<N;i++) sink(which_direct(i)); u64 t3 = rdtscp();\n"
+    "  u64 t4 = rdtscp(); for (long i=0;i<N;i++) sink(test_direct(i)); u64 t5 = rdtscp();\n"
+    "  printf(\"ctrl_add1 cycles/call=%llu\\n\", (unsigned long long)((t1-t0)/N));\n"
+    "  printf(\"which_direct cycles/call=%llu\\n\", (unsigned long long)((t3-t2)/N));\n"
+    "  printf(\"test_direct cycles/call=%llu\\n\", (unsigned long long)((t5-t4)/N));\n"
+    "  return 0;\n}\n"))
+
+;; Build and run the live microbench if gcc is available ([SKIP] otherwise); a host program that fails to compile against
+;; the exported object, or that crashes, fails the suite instead of skipping.
+(def- adt-live-bench (dir obj) (!io !fs !fs-ro !exec !try)
+  (let* ((gcc (sh/which "gcc"))
+         (host (cat dir "/host.c"))
+         (exe (cat dir "/host")))
+    (cond
+      ((null gcc) (print "[SKIP] live microbench: gcc not found") 0)
+      (t (write-file host (adt-live-host))
+         (let ((cc (sys-exec (list gcc "-O2" host obj "-o" exe) "")))
+           (adt-check (cat "live microbench host builds against the exported object" (if (fx= (at cc 0) 0) "" (cat ": " (at cc 2))))
+                      (fx= (at cc 0) 0))
+           (let ((r (sys-exec (list exe) "")))
+             (adt-check (cat "live microbench runs" (if (fx= (at r 0) 0) "" (cat ": rc=" (str (at r 0)) " " (at r 2))))
+                        (fx= (at r 0) 0))
+             (print "[LIVE] microbench:")
+             (print (at r 1))
+             0))))))

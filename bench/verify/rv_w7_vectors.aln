@@ -1,0 +1,700 @@
+;;; bench/verify/rv_w7_vectors.aln -- Pure Wave 7 Lean 4 vector renderer & region checker
+;;; Single source of truth translating `tests/web/w7_vectors.sexp` into the marked generated
+;;; section of `bench/verify/web/AlienWebWave7Safety.lean`. Pure (--caps none), zero I/O.
+
+(module rv_w7_vectors
+  (import str :as s)
+  (export BEGIN-MARKER END-MARKER
+          normalize-lf
+          extract-w7-region
+          render-w7-vectors
+          splice-w7-vectors
+          check-w7-vectors-region)
+
+  ;; Canonical start marker delimiting the generated vector region in AlienWebWave7Safety.lean.
+  (def BEGIN-MARKER () -> str "-- BEGIN GENERATED W7 VECTORS")
+
+  ;; Canonical end marker delimiting the generated vector region in AlienWebWave7Safety.lean.
+  (def END-MARKER () -> str "-- END GENERATED W7 VECTORS")
+
+  ;; Scan txt[pos..n) for "\r\n" pairs and collect chunks with CRLF normalized to LF.
+  (def- normalize-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+    (let ((hit (string-find txt "\r\n" pos)))
+      (if (fx< hit 0)
+        (bytes-concat (reverse (cons (sub txt pos n) acc)))
+        (normalize-lf-loop txt (fx+ hit 2) n (cons "\n" (cons (sub txt pos hit) acc))))))
+
+  ;; Normalize CRLF ("\r\n") line endings to LF ("\n") without altering other bytes.
+  (def normalize-lf ((txt str)) -> str
+    (normalize-lf-loop txt 0 (len txt) nil))
+
+  ;; Return the list of 0-based line indices where a line equals target exactly.
+  (def- find-exact-lines-loop (lines target idx acc)
+    (if (null lines)
+      (reverse acc)
+      (find-exact-lines-loop (cdr lines) target (fx+ idx 1)
+                             (if (equal (car lines) target) (cons idx acc) acc))))
+
+  ;; Collect lines[lo..hi) in order into acc-rev.
+  (def- slice-lines-loop (lines idx lo hi acc)
+    (cond
+      ((or (null lines) (fx>= idx hi)) (reverse acc))
+      ((fx>= idx lo) (slice-lines-loop (cdr lines) (fx+ idx 1) lo hi (cons (car lines) acc)))
+      (t (slice-lines-loop (cdr lines) (fx+ idx 1) lo hi acc))))
+
+  ;; Return t iff every trailing element of lines is an empty string (only trailing newline after END-MARKER).
+  (def- only-empty-lines-p (lines)
+    (cond
+      ((null lines) t)
+      ((fx= (len (car lines)) 0) (only-empty-lines-p (cdr lines)))
+      (t nil)))
+
+  ;; Split a normalized Lean file into #(prefix-with-lf body-with-lf) around the W7 vector markers.
+  ;; Fails closed if either marker is missing, duplicated, out of order, or followed by non-empty lines.
+  (def extract-w7-region ((raw str))
+    (let* ((norm (normalize-lf raw))
+           (lines (s/split-lines norm))
+           (b-idxs (find-exact-lines-loop lines (BEGIN-MARKER) 0 nil))
+           (e-idxs (find-exact-lines-loop lines (END-MARKER) 0 nil)))
+      (cond
+        ((not (fx= (length b-idxs) 1))
+         (cons 'err (cat "expected exactly 1 '" (BEGIN-MARKER) "' marker, found " (str (length b-idxs)))))
+        ((not (fx= (length e-idxs) 1))
+         (cons 'err (cat "expected exactly 1 '" (END-MARKER) "' marker, found " (str (length e-idxs)))))
+        (t
+         (let* ((bi (car b-idxs))
+                (ei (car e-idxs))
+                (after (slice-lines-loop lines 0 (fx+ ei 1) (length lines) nil)))
+           (cond
+             ((fx>= bi ei)
+              (cons 'err "W7 vector markers are out of order (BEGIN must precede END)"))
+             ((not (only-empty-lines-p after))
+              (cons 'err "unexpected content after '-- END GENERATED W7 VECTORS' marker"))
+             ((fx> (length after) 1)
+              (cons 'err "unexpected extra trailing blank line(s) after '-- END GENERATED W7 VECTORS' marker"))
+             (t
+              (let* ((pre-lines (slice-lines-loop lines 0 0 bi nil))
+                     (body-lines (slice-lines-loop lines 0 (fx+ bi 1) ei nil))
+                     (prefix (if (null pre-lines) "" (cat (string-join pre-lines "\n") "\n")))
+                     (body (if (null body-lines) "" (cat (string-join body-lines "\n") "\n"))))
+                (cons 'ok (vec prefix body))))))))))
+
+  ;; ---- Lean 4 literal printers (List Char & List UInt8, never String literals) ----
+
+  ;; Render byte at s[i] as a Lean 4 Char literal for explicit `List Char` emission.
+  (def- lean-char-lit ((s str) (i i64)) -> str
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 39) "'\\''")
+        ((fx= c 92) "'\\\\'")
+        ((fx= c 10) "'\\n'")
+        ((fx= c 13) "'\\r'")
+        ((fx= c 9) "'\\t'")
+        ((and (fx>= c 32) (fx<= c 126)) (cat "'" (sub s i (fx+ i 1)) "'"))
+        (t (cat "(Char.ofNat " (str c) ")")))))
+
+  ;; Collect Lean Char literals for s[i..n).
+  (def- tok-chars-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (tok-chars-loop s (fx+ i 1) n (cons (lean-char-lit s i) acc))))
+
+  ;; Emit an explicit Lean `List Char` token literal (`['a', 'b']`) so `by decide` reduces in kernel.
+  (def- emit-tok ((s str)) -> str
+    (cat "[" (string-join (tok-chars-loop s 0 (len s) nil) ", ") "]"))
+
+  ;; Collect decimal byte values for s[i..n) as Lean `List UInt8` elements.
+  (def- u8-bytes-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (u8-bytes-loop s (fx+ i 1) n (cons (str (byte s i)) acc))))
+
+  ;; Emit an explicit Lean `List UInt8` literal (`[97, 98]`).
+  (def- emit-u8s ((s str)) -> str
+    (cat "[" (string-join (u8-bytes-loop s 0 (len s) nil) ", ") "]"))
+
+  ;; Emit a Lean Bool literal ("true" or "false") from an Alien boolean atom.
+  (def- emit-bool (v) -> str
+    (if v "true" "false"))
+
+  ;; Emit a Lean Int/Nat literal, parenthesizing negative values (`(-1)`).
+  (def- emit-int (v) -> str
+    (if (< v 0) (cat "(" (str v) ")") (str v)))
+
+  ;; Map a list of items with f, propagating the first ('err . msg) or returning ('ok . list-of-str).
+  (def- map-ok-loop (xs f acc)
+    (if (null xs)
+      (cons 'ok (reverse acc))
+      (let ((r (funcall f (car xs))))
+        (if (eq (car r) 'ok)
+          (map-ok-loop (cdr xs) f (cons (cdr r) acc))
+          r))))
+
+  ;; Render a proper list of items with f as a Lean list literal `[a, b]`.
+  (def- emit-list (xs f)
+    (let ((r (map-ok-loop xs f nil)))
+      (if (eq (car r) 'ok)
+        (cons 'ok (cat "[" (string-join (cdr r) ", ") "]"))
+        r)))
+
+  ;; Render a string atom as a Lean `List Char` literal, returning ('ok . str) or ('err . msg).
+  (def- emit-tok-ok (x)
+    (if (stringp x) (cons 'ok (emit-tok x)) (cons 'err "expected string for Tok")))
+
+  ;; Render a string atom as a Lean `List UInt8` literal, returning ('ok . str) or ('err . msg).
+  (def- emit-u8s-ok (x)
+    (if (stringp x) (cons 'ok (emit-u8s x)) (cons 'err "expected string for List UInt8")))
+
+  ;; ---- Domain enum & AST printers ----
+
+  ;; Namespace prefix shortcut for W7-M1 types.
+  (def- ns-w1 () -> str "AlienWebWave7Safety.BreachCompressionSoundness.")
+  ;; Namespace prefix shortcut for W7-M2 types.
+  (def- ns-w2 () -> str "AlienWebWave7Safety.GcraRateLimitSoundness.")
+  ;; Namespace prefix shortcut for W7-M3 types.
+  (def- ns-w3 () -> str "AlienWebWave7Safety.BoundedCacheEvictionSoundness.")
+  ;; Namespace prefix shortcut for W7-M4 types.
+  (def- ns-w4 () -> str "AlienWebWave7Safety.OpenApiSecretExclusionSoundness.")
+  ;; Namespace prefix shortcut for shared VectorHelpers entrypoints.
+  (def- ns-vh () -> str "AlienWebWave7Safety.VectorHelpers.")
+
+  ;; Render W7-M1 Policy symbol (`never`, `public`, `optin`).
+  (def- emit-policy (sym-v)
+    (cond
+      ((eq sym-v 'never) (cons 'ok (cat (ns-w1) "Policy.never")))
+      ((eq sym-v 'public) (cons 'ok (cat (ns-w1) "Policy.publicRoute")))
+      ((eq sym-v 'optin) (cons 'ok (cat (ns-w1) "Policy.explicitNoSecrets")))
+      (t (cons 'err "unknown Policy symbol"))))
+
+  ;; Render W7-M1 Meth symbol (`get`, `head-body`, `head-bodyless`, `other`).
+  (def- emit-meth (sym-v)
+    (cond
+      ((eq sym-v 'get) (cons 'ok (cat (ns-w1) "Meth.mGet")))
+      ((eq sym-v 'head-body) (cons 'ok (cat (ns-w1) "Meth.headWithBody")))
+      ((eq sym-v 'head-bodyless) (cons 'ok (cat (ns-w1) "Meth.headBodyless")))
+      ((eq sym-v 'other) (cons 'ok (cat (ns-w1) "Meth.other")))
+      (t (cons 'err "unknown Meth symbol"))))
+
+  ;; Render W7-M1 Coding symbol (`br`, `zstd`, `gzip`, `deflate`, `identity`).
+  (def- emit-coding (sym-v)
+    (cond
+      ((eq sym-v 'br) (cons 'ok (cat (ns-w1) "Coding.br")))
+      ((eq sym-v 'zstd) (cons 'ok (cat (ns-w1) "Coding.zstd")))
+      ((eq sym-v 'gzip) (cons 'ok (cat (ns-w1) "Coding.gzip")))
+      ((eq sym-v 'deflate) (cons 'ok (cat (ns-w1) "Coding.deflate")))
+      ((eq sym-v 'identity) (cons 'ok (cat (ns-w1) "Coding.identity")))
+      (t (cons 'err "unknown Coding symbol"))))
+
+  ;; Render W7-M1 EtagMode symbol (`weaken`, `variant-hash`).
+  (def- emit-etag-mode (sym-v)
+    (cond
+      ((eq sym-v 'weaken) (cons 'ok (cat (ns-w1) "EtagMode.weaken")))
+      ((eq sym-v 'variant-hash) (cons 'ok (cat (ns-w1) "EtagMode.variantHash")))
+      (t (cons 'err "unknown EtagMode symbol"))))
+
+  ;; Render an Etag `(weak-bool val-str)` as `Etag.mk <bool> <tok>`.
+  (def- emit-etag (form)
+    (if (and (pairp form) (pairp (cdr form)) (stringp (car (cdr form))))
+      (cons 'ok (cat "(" (ns-w1) "Etag.mk " (emit-bool (car form)) " " (emit-tok (car (cdr form))) ")"))
+      (cons 'err "invalid Etag form")))
+
+  ;; Render an IfList (`absent`, `star`, `malformed`, or `(tags (...))`).
+  (def- emit-iflist (form)
+    (cond
+      ((eq form 'absent) (cons 'ok (cat (ns-w1) "IfList.absent")))
+      ((eq form 'star) (cons 'ok (cat (ns-w1) "IfList.star")))
+      ((eq form 'malformed) (cons 'ok (cat (ns-w1) "IfList.malformed")))
+      ((and (pairp form) (eq (car form) 'tags) (pairp (cdr form)))
+       (let ((ts (emit-list (car (cdr form)) (lambda (x) (emit-etag x)))))
+         (if (eq (car ts) 'ok)
+           (cons 'ok (cat "(" (ns-w1) "IfList.tags " (cdr ts) ")"))
+           ts)))
+      (t (cons 'err "unknown IfList form"))))
+
+  ;; Render a CondState (`absent` or `(present none)` or `(present (some etag))`).
+  (def- emit-cond-state (form)
+    (cond
+      ((eq form 'absent) (cons 'ok (cat (ns-w1) "CondState.absent")))
+      ((and (pairp form) (eq (car form) 'present) (pairp (cdr form)))
+       (let ((o (car (cdr form))))
+         (cond
+           ((eq o 'none) (cons 'ok (cat "(" (ns-w1) "CondState.present none)")))
+           ((and (pairp o) (eq (car o) 'some) (pairp (cdr o)))
+            (let ((et (emit-etag (car (cdr o)))))
+              (if (eq (car et) 'ok)
+                (cons 'ok (cat "(" (ns-w1) "CondState.present (some " (cdr et) "))"))
+                et)))
+           (t (cons 'err "invalid CondState.present payload")))))
+      (t (cons 'err "unknown CondState form"))))
+
+  ;; Render a CondOutcome symbol.
+  (def- emit-cond-outcome (sym-v)
+    (cond
+      ((eq sym-v 'proceed) (cons 'ok (cat (ns-w1) "CondOutcome.proceed")))
+      ((eq sym-v 'not-modified) (cons 'ok (cat (ns-w1) "CondOutcome.notModified")))
+      ((eq sym-v 'precondition-failed) (cons 'ok (cat (ns-w1) "CondOutcome.preconditionFailed")))
+      ((eq sym-v 'bad-request) (cons 'ok (cat (ns-w1) "CondOutcome.badRequest")))
+      (t (cons 'err "unknown CondOutcome symbol"))))
+
+  ;; Render a TableIdentity (`seq-pk` or `(caller-pk col)`).
+  (def- emit-table-ident (form)
+    (cond
+      ((eq form 'seq-pk) (cons 'ok (cat (ns-w3) "TableIdentity.seqPk")))
+      ((and (pairp form) (eq (car form) 'caller-pk) (pairp (cdr form)))
+       (cons 'ok (cat "(" (ns-w3) "TableIdentity.callerPk " (str (car (cdr form))) ")")))
+      (t (cons 'err "unknown TableIdentity form"))))
+
+  ;; Render a CondObserved (`absent` or `(row ver none|(some etag))`).
+  (def- emit-cond-obs (form)
+    (cond
+      ((eq form 'absent) (cons 'ok (cat (ns-w3) "CondObserved.absent")))
+      ((and (pairp form) (eq (car form) 'row) (pairp (cdr form)) (pairp (cdr (cdr form))))
+       (let ((ver (car (cdr form)))
+             (otag (car (cdr (cdr form)))))
+         (cond
+           ((eq otag 'none) (cons 'ok (cat "(" (ns-w3) "CondObserved.row " (str ver) " none)")))
+           ((and (pairp otag) (eq (car otag) 'some) (pairp (cdr otag)))
+            (let ((et (emit-etag (car (cdr otag)))))
+              (if (eq (car et) 'ok)
+                (cons 'ok (cat "(" (ns-w3) "CondObserved.row " (str ver) " (some " (cdr et) "))"))
+                et)))
+           (t (cons 'err "invalid CondObserved.row tag")))))
+      (t (cons 'err "unknown CondObserved form"))))
+
+  ;; Render a CondWritePlan (`(reject status)` or `(write pin-none|absent|(row-version v)|(row-tag s))`).
+  (def- emit-write-plan (form)
+    (cond
+      ((and (pairp form) (eq (car form) 'reject) (pairp (cdr form)))
+       (cons 'ok (cat "(" (ns-w3) "CondWritePlan.reject " (str (car (cdr form))) ")")))
+      ((and (pairp form) (eq (car form) 'write) (pairp (cdr form)))
+       (let ((p (car (cdr form))))
+         (cond
+           ((eq p 'pin-none) (cons 'ok (cat "(" (ns-w3) "CondWritePlan.write " (ns-w3) "WritePin.pinNone)")))
+           ((eq p 'absent) (cons 'ok (cat "(" (ns-w3) "CondWritePlan.write " (ns-w3) "WritePin.absent)")))
+           ((and (pairp p) (eq (car p) 'row-version) (pairp (cdr p)))
+            (cons 'ok (cat "(" (ns-w3) "CondWritePlan.write (" (ns-w3) "WritePin.rowVersion " (str (car (cdr p))) "))")))
+           ((and (pairp p) (eq (car p) 'row-tag) (pairp (cdr p)) (stringp (car (cdr p))))
+            (cons 'ok (cat "(" (ns-w3) "CondWritePlan.write (" (ns-w3) "WritePin.rowTag " (emit-tok (car (cdr p))) "))")))
+           (t (cons 'err "unknown WritePin form")))))
+      (t (cons 'err "unknown CondWritePlan form"))))
+
+  ;; Render W7-M3 WriteErrKind symbol.
+  (def- emit-write-err (sym-v)
+    (cond
+      ((eq sym-v 'precond-failed) (cons 'ok (cat (ns-w3) "WriteErrKind.precondFailed")))
+      ((eq sym-v 'conflict) (cons 'ok (cat (ns-w3) "WriteErrKind.conflict")))
+      ((eq sym-v 'not-found) (cons 'ok (cat (ns-w3) "WriteErrKind.notFound")))
+      (t (cons 'err "unknown WriteErrKind symbol"))))
+
+  ;; Render W7-M2 RateKeyMode symbol.
+  (def- emit-rk-mode (sym-v)
+    (cond
+      ((eq sym-v 'principal-first) (cons 'ok (cat (ns-w2) "RateKeyMode.principalFirst")))
+      ((eq sym-v 'network-first) (cons 'ok (cat (ns-w2) "RateKeyMode.networkFirst")))
+      (t (cons 'err "unknown RateKeyMode symbol"))))
+
+  ;; Render W7-M2 RateKeyClass symbol.
+  (def- emit-rk-class (sym-v)
+    (cond
+      ((eq sym-v 'key-principal) (cons 'ok (cat (ns-w2) "RateKeyClass.keyPrincipal")))
+      ((eq sym-v 'key-network) (cons 'ok (cat (ns-w2) "RateKeyClass.keyNetwork")))
+      ((eq sym-v 'key-anonymous) (cons 'ok (cat (ns-w2) "RateKeyClass.keyAnonymous")))
+      (t (cons 'err "unknown RateKeyClass symbol"))))
+
+  ;; Render W7-M4 Vis symbol.
+  (def- emit-vis (sym-v)
+    (cond
+      ((eq sym-v 'pub) (cons 'ok (cat (ns-w4) "Vis.pub")))
+      ((eq sym-v 'priv) (cons 'ok (cat (ns-w4) "Vis.priv")))
+      ((eq sym-v 'secret) (cons 'ok (cat (ns-w4) "Vis.secret")))
+      (t (cons 'err "unknown Vis symbol"))))
+
+  ;; Render one W7-M4 Col `(name vis pc pu)`.
+  (def- emit-col (form)
+    (if (and (pairp form) (fx= (length form) 4) (stringp (nth 0 form)))
+      (let ((vr (emit-vis (nth 1 form))))
+        (if (eq (car vr) 'ok)
+          (cons 'ok (cat "(" (ns-w4) "Col.mk " (emit-tok (nth 0 form)) " " (cdr vr) " "
+                         (emit-bool (nth 2 form)) " " (emit-bool (nth 3 form)) ")"))
+          vr))
+      (cons 'err "invalid Col form")))
+
+  ;; Render one W7-M4 model `(name (col ...))`.
+  (def- emit-model (form)
+    (if (and (pairp form) (fx= (length form) 2) (stringp (nth 0 form)))
+      (let ((cr (emit-list (nth 1 form) (lambda (c) (emit-col c)))))
+        (if (eq (car cr) 'ok)
+          (cons 'ok (cat "(" (emit-tok (nth 0 form)) ", " (cdr cr) ")"))
+          cr))
+      (cons 'err "invalid model form")))
+
+  ;; Render one W7-M4 Schema `(name (field ...) (ref ...))`.
+  (def- emit-schema (form)
+    (if (and (pairp form) (fx= (length form) 3) (stringp (nth 0 form)))
+      (let ((fr (emit-list (nth 1 form) (lambda (x) (emit-tok-ok x))))
+            (rr (emit-list (nth 2 form) (lambda (x) (emit-tok-ok x)))))
+        (cond
+          ((not (eq (car fr) 'ok)) fr)
+          ((not (eq (car rr) 'ok)) rr)
+          (t (cons 'ok (cat "(" (ns-w4) "Schema.mk " (emit-tok (nth 0 form)) " " (cdr fr) " " (cdr rr) ")")))))
+      (cons 'err "invalid Schema form")))
+
+  ;; Render W7-M4 HttpMeth symbol.
+  (def- emit-http-meth (sym-v)
+    (cond
+      ((eq sym-v 'h-get) (cons 'ok (cat (ns-w4) "HttpMeth.hGet")))
+      ((eq sym-v 'h-head) (cons 'ok (cat (ns-w4) "HttpMeth.hHead")))
+      ((eq sym-v 'h-post) (cons 'ok (cat (ns-w4) "HttpMeth.hPost")))
+      ((eq sym-v 'h-put) (cons 'ok (cat (ns-w4) "HttpMeth.hPut")))
+      ((eq sym-v 'h-patch) (cons 'ok (cat (ns-w4) "HttpMeth.hPatch")))
+      ((eq sym-v 'h-delete) (cons 'ok (cat (ns-w4) "HttpMeth.hDelete")))
+      (t (cons 'err "unknown HttpMeth symbol"))))
+
+  ;; Render W7-M4 MvcAuthMode symbol.
+  (def- emit-auth-mode (sym-v)
+    (cond
+      ((eq sym-v 'session) (cons 'ok (cat (ns-w4) "MvcAuthMode.session")))
+      ((eq sym-v 'bearer) (cons 'ok (cat (ns-w4) "MvcAuthMode.bearer")))
+      (t (cons 'err "unknown MvcAuthMode symbol"))))
+
+  ;; Render W7-M4 Option ApiAuthView (`none` or `(some auth-session|auth-bearer|auth-public)`).
+  (def- emit-opt-auth-view (form)
+    (cond
+      ((eq form 'none) (cons 'ok "none"))
+      ((and (pairp form) (eq (car form) 'some) (pairp (cdr form)))
+       (let ((v (car (cdr form))))
+         (cond
+           ((eq v 'auth-session) (cons 'ok (cat "(some " (ns-w4) "ApiAuthView.authSession)")))
+           ((eq v 'auth-bearer) (cons 'ok (cat "(some " (ns-w4) "ApiAuthView.authBearer)")))
+           ((eq v 'auth-public) (cons 'ok (cat "(some " (ns-w4) "ApiAuthView.authPublic)")))
+           (t (cons 'err "unknown ApiAuthView symbol")))))
+      (t (cons 'err "invalid Option ApiAuthView form"))))
+
+  ;; Render W7-M4 OaRespShape.
+  (def- emit-resp-shape (form)
+    (cond
+      ((eq form 'text) (cons 'ok (cat (ns-w4) "OaRespShape.text")))
+      ((eq form 'html) (cons 'ok (cat (ns-w4) "OaRespShape.html")))
+      ((eq form 'shape-none) (cons 'ok (cat (ns-w4) "OaRespShape.shapeNone")))
+      ((and (pairp form) (eq (car form) 'json-object) (pairp (cdr form)) (stringp (car (cdr form))))
+       (cons 'ok (cat "(" (ns-w4) "OaRespShape.jsonObject " (emit-tok (car (cdr form))) ")")))
+      ((and (pairp form) (eq (car form) 'json-array) (pairp (cdr form)) (stringp (car (cdr form))))
+       (cons 'ok (cat "(" (ns-w4) "OaRespShape.jsonArray " (emit-tok (car (cdr form))) ")")))
+      (t (cons 'err "unknown OaRespShape form"))))
+
+  ;; ---- Per-model vector builders (W7-M1..W7-M4) ----
+
+  ;; Render a single W7-M1 vector `(kind args expected)` into an equation string `lhs = rhs`.
+  (def- render-w1-vec (kind args exp)
+    (cond
+      ((eq kind 'w1-eligible)
+       (let ((pol (emit-policy (nth 0 args)))
+             (meth (emit-meth (nth 11 args))))
+         (cond
+           ((not (eq (car pol) 'ok)) pol)
+           ((not (eq (car meth) 'ok)) meth)
+           (t
+            (cons 'ok
+                  (cat (ns-vh) "vEligible " (cdr pol) " " (str (nth 1 args)) " " (str (nth 2 args)) " "
+                       (emit-bool (nth 3 args)) " " (emit-bool (nth 4 args)) " " (emit-bool (nth 5 args)) " "
+                       (emit-bool (nth 6 args)) " " (emit-bool (nth 7 args)) " " (emit-bool (nth 8 args)) " "
+                       (emit-bool (nth 9 args)) " " (emit-bool (nth 10 args)) " " (cdr meth) " "
+                       (emit-bool (nth 12 args)) " " (emit-bool (nth 13 args)) " " (emit-bool (nth 14 args)) " "
+                       (emit-bool (nth 15 args)) " " (str (nth 16 args)) " = " (emit-bool exp)))))))
+      ((eq kind 'w1-prefix-match)
+       (cons 'ok (cat (ns-vh) "vPrefixMatch " (emit-tok (nth 0 args)) " " (emit-tok (nth 1 args))
+                      " = " (emit-bool exp))))
+      ((eq kind 'w1-vary-merge)
+       (let ((a0 (emit-list (nth 0 args) (lambda (x) (emit-tok-ok x))))
+             (a1 (emit-list (nth 1 args) (lambda (x) (emit-tok-ok x))))
+             (ex (emit-list exp (lambda (x) (emit-tok-ok x)))))
+         (cond
+           ((not (eq (car a0) 'ok)) a0)
+           ((not (eq (car a1) 'ok)) a1)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vVaryMerge " (cdr a0) " " (cdr a1) " = " (cdr ex)))))))
+      ((eq kind 'w1-ae-negotiate)
+       (let ((ae (emit-list (nth 0 args)
+                            (lambda (p)
+                              (let ((cr (emit-coding (nth 0 p))))
+                                (if (eq (car cr) 'ok)
+                                  (cons 'ok (cat "(" (cdr cr) ", " (str (nth 1 p)) ")"))
+                                  cr)))))
+             (wq (if (eq (nth 1 args) 'none) "none" (cat "(some " (str (nth 1 (nth 1 args))) ")")))
+             (off (emit-list (nth 2 args) (lambda (c) (emit-coding c))))
+             (ex (emit-coding exp)))
+         (cond
+           ((not (eq (car ae) 'ok)) ae)
+           ((not (eq (car off) 'ok)) off)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vAeNegotiate " (cdr ae) " " wq " " (cdr off) " "
+                             (emit-bool (nth 3 args)) " = " (cdr ex)))))))
+      ((eq kind 'w1-head-select)
+       (let ((pol (emit-policy (nth 0 args)))
+             (meth (emit-meth (nth 2 args)))
+             (im (emit-iflist (nth 4 args)))
+             (inm (emit-iflist (nth 5 args)))
+             (em (emit-etag-mode (nth 8 args))))
+         (cond
+           ((not (eq (car pol) 'ok)) pol)
+           ((not (eq (car meth) 'ok)) meth)
+           ((not (eq (car im) 'ok)) im)
+           ((not (eq (car inm) 'ok)) inm)
+           ((not (eq (car em) 'ok)) em)
+           (t (cons 'ok (cat (ns-vh) "vHeadSelect " (cdr pol) " " (emit-bool (nth 1 args)) " " (cdr meth) " "
+                             (emit-bool (nth 3 args)) " " (cdr im) " " (cdr inm) " "
+                             (emit-bool (nth 6 args)) " " (emit-bool (nth 7 args)) " " (cdr em) " "
+                             (emit-bool (nth 9 args)) " = (" (str (nth 0 exp)) ", "
+                             (emit-bool (nth 1 exp)) ", " (emit-bool (nth 2 exp)) ")"))))))
+      ((eq kind 'w1-req-decode)
+       (let ((ls (emit-list (nth 0 args) (lambda (ln) (emit-list ln (lambda (t0) (emit-tok-ok t0)))))))
+         (if (eq (car ls) 'ok)
+           (cons 'ok (cat (ns-vh) "vReqDecode " (cdr ls) " " (str (nth 1 args)) " "
+                          (str (nth 2 args)) " = " (str exp)))
+           ls)))
+      (t nil)))
+
+  ;; Render a single W7-M2 vector `(kind args expected)` into an equation string `lhs = rhs`.
+  (def- render-w2-vec (kind args exp)
+    (cond
+      ((eq kind 'w2-gcra)
+       (cons 'ok (cat (ns-vh) "vGcra " (emit-int (nth 0 args)) " " (emit-int (nth 1 args)) " "
+                      (emit-int (nth 2 args)) " " (emit-int (nth 3 args)) " " (emit-int (nth 4 args))
+                      " = " (emit-int exp))))
+      ((eq kind 'w2-idle-eq)
+       (cons 'ok (cat (ns-vh) "vIdleEq " (emit-int (nth 0 args)) " " (emit-int (nth 1 args)) " "
+                      (emit-int (nth 2 args)) " " (emit-int (nth 3 args)) " " (emit-int (nth 4 args))
+                      " = " (emit-bool exp))))
+      ((eq kind 'w2-reclaim-other-tenant)
+       (cons 'ok (cat (ns-vh) "vReclaimOtherTenant " (emit-int (nth 0 args))
+                      " = (" (emit-bool (nth 0 exp)) ", " (str (nth 1 exp)) ")")))
+      ((eq kind 'w2-spray-live)
+       (let ((ex (if (eq exp 'none) "none" (cat "(some " (emit-int (nth 1 exp)) ")"))))
+         (cons 'ok (cat (ns-vh) "vSprayPreservesLive " (emit-int (nth 0 args)) " = " ex))))
+      ((eq kind 'w2-shard-dom)
+       (cons 'ok (cat (ns-vh) "vShardDomination " (emit-int (nth 0 args)) " " (emit-int (nth 1 args)) " "
+                      (emit-int (nth 2 args)) " " (emit-int (nth 3 args)) " = " (emit-bool exp))))
+      ((eq kind 'w2-shard-caps)
+       (cons 'ok (cat (ns-vh) "vShardCaps " (str (nth 0 args)) " " (str (nth 1 args)) " " (str (nth 2 args))
+                      " = (" (str (nth 0 exp)) ", " (str (nth 1 exp)) ")")))
+      ((eq kind 'w2-rate-key-distinct)
+       (cons 'ok (cat (ns-vh) "vRateKeyDistinct "
+                      (emit-u8s (nth 0 args)) " " (emit-u8s (nth 1 args)) " " (emit-u8s (nth 2 args)) " "
+                      (emit-u8s (nth 3 args)) " " (emit-u8s (nth 4 args)) " " (emit-u8s (nth 5 args))
+                      " = " (emit-bool exp))))
+      ((eq kind 'w2-empty-peer)
+       (let ((md (emit-rk-mode (nth 0 args)))
+             (ex (emit-rk-class exp)))
+         (cond
+           ((not (eq (car md) 'ok)) md)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vEmptyPeerClass " (cdr md) " " (emit-bool (nth 1 args)) " "
+                             (emit-tok (nth 2 args)) " " (emit-bool (nth 3 args)) " = " (cdr ex)))))))
+      (t nil)))
+
+  ;; Render a single W7-M3 vector `(kind args expected)` into an equation string `lhs = rhs`.
+  (def- render-w3-vec (kind args exp)
+    (cond
+      ((eq kind 'w3-s3fifo-round1)
+       (cons 'ok (cat (ns-vh) "vS3FifoRound1 = (" (str (nth 0 exp)) ", " (str (nth 1 exp)) ", " (str (nth 2 exp)) ")")))
+      ((eq kind 'w3-small-shard-ghost)
+       (cons 'ok (cat (ns-vh) "vSmallShardGhost " (str (nth 0 args)) " " (str (nth 1 args)) " = " (str exp))))
+      ((eq kind 'w3-cache-evict-bounds)
+       (cons 'ok (cat (ns-vh) "vCacheEvictBounds " (str (nth 0 args)) " " (str (nth 1 args))
+                      " = (" (str (nth 0 exp)) ", " (str (nth 1 exp)) ")")))
+      ((eq kind 'w3-ghost-too-big)
+       (cons 'ok (cat (ns-vh) "vGhostTooBig " (str (nth 0 args)) " " (str (nth 1 args)) " = " (str exp))))
+      ((eq kind 'w3-cache-busy-trace)
+       (cons 'ok (cat (ns-vh) "vCacheBusyTrace = " (emit-bool exp))))
+      ((eq kind 'w3-cache-ghost-trim)
+       (cons 'ok (cat (ns-vh) "vCacheGhostTrim = " (emit-bool exp))))
+      ((eq kind 'w3-cache-put-get)
+       (cons 'ok (cat (ns-vh) "vCachePutGet " (str (nth 0 args)) " " (str (nth 1 args)) " "
+                      (emit-int (nth 2 args)) " " (emit-int (nth 3 args)) " = " (str exp))))
+      ((eq kind 'w3-cache-purge-get)
+       (cons 'ok (cat (ns-vh) "vCachePurgeGet " (emit-bool (nth 0 args)) " = " (str exp))))
+      ((eq kind 'w3-key-roundtrip)
+       (cons 'ok (cat (ns-vh) "vCacheKeyRoundtrip " (emit-u8s (nth 0 args)) " "
+                      (emit-u8s (nth 1 args)) " " (emit-u8s (nth 2 args)) " = " (emit-bool exp))))
+      ((eq kind 'w3-key-distinct)
+       (cons 'ok (cat (ns-vh) "vCacheKeyDistinct "
+                      (emit-u8s (nth 0 args)) " " (emit-u8s (nth 1 args)) " " (emit-u8s (nth 2 args)) " "
+                      (emit-u8s (nth 3 args)) " " (emit-u8s (nth 4 args)) " " (emit-u8s (nth 5 args))
+                      " = " (emit-bool exp))))
+      ((eq kind 'w3-key-decode-bad)
+       (cons 'ok (cat (ns-vh) "vCacheKeyDecodeBad " (emit-u8s (nth 0 args)) " = " (emit-bool exp))))
+      ((eq kind 'w3-cond-eval)
+       (let ((m (emit-meth (nth 0 args)))
+             (im (emit-iflist (nth 1 args)))
+             (inm (emit-iflist (nth 2 args)))
+             (st (emit-cond-state (nth 3 args)))
+             (ex (emit-cond-outcome exp)))
+         (cond
+           ((not (eq (car m) 'ok)) m)
+           ((not (eq (car im) 'ok)) im)
+           ((not (eq (car inm) 'ok)) inm)
+           ((not (eq (car st) 'ok)) st)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vCondEval " (cdr m) " " (cdr im) " " (cdr inm) " " (cdr st) " = " (cdr ex)))))))
+      ((eq kind 'w3-write-plan)
+       (let ((id (emit-table-ident (nth 0 args)))
+             (im (emit-iflist (nth 1 args)))
+             (inm (emit-iflist (nth 2 args)))
+             (ob (emit-cond-obs (nth 3 args)))
+             (ex (emit-write-plan exp)))
+         (cond
+           ((not (eq (car id) 'ok)) id)
+           ((not (eq (car im) 'ok)) im)
+           ((not (eq (car inm) 'ok)) inm)
+           ((not (eq (car ob) 'ok)) ob)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vWritePlan " (cdr id) " " (cdr im) " " (cdr inm) " " (cdr ob) " = " (cdr ex)))))))
+      ((eq kind 'w3-write-err-status)
+       (let ((er (emit-write-err (nth 0 args))))
+         (if (eq (car er) 'ok)
+           (cons 'ok (cat (ns-vh) "vWriteErrStatus " (cdr er) " = " (str exp)))
+           er)))
+      (t nil)))
+
+  ;; Render a single W7-M4 vector `(kind args expected)` into an equation string `lhs = rhs`.
+  (def- render-w4-vec (kind args exp)
+    (cond
+      ((eq kind 'w4-secret-excluded)
+       (let ((cs (emit-list (nth 0 args) (lambda (c) (emit-col c)))))
+         (if (eq (car cs) 'ok)
+           (cons 'ok (cat (ns-vh) "vSecretExcluded " (cdr cs) " " (emit-tok (nth 1 args)) " = " (emit-bool exp)))
+           cs)))
+      ((eq kind 'w4-audit-extra)
+       (let ((ms (emit-list (nth 0 args) (lambda (m) (emit-model m))))
+             (ex (emit-list (nth 1 args) (lambda (sc) (emit-schema sc)))))
+         (cond
+           ((not (eq (car ms) 'ok)) ms)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vAuditExtra " (cdr ms) " " (cdr ex) " = " (emit-bool exp)))))))
+      ((eq kind 'w4-resp-ref-audit)
+       (let ((ms (emit-list (nth 0 args) (lambda (m) (emit-model m))))
+             (ex (emit-list (nth 1 args) (lambda (sc) (emit-schema sc))))
+             (rs (emit-list (nth 2 args) (lambda (t0) (emit-tok-ok t0)))))
+         (cond
+           ((not (eq (car ms) 'ok)) ms)
+           ((not (eq (car ex) 'ok)) ex)
+           ((not (eq (car rs) 'ok)) rs)
+           (t (cons 'ok (cat (ns-vh) "vRespRefAudit " (cdr ms) " " (cdr ex) " " (cdr rs) " = " (emit-bool exp)))))))
+      ((eq kind 'w4-schema-names-ok)
+       (let ((ms (emit-list (nth 0 args) (lambda (m) (emit-model m))))
+             (ex (emit-list (nth 1 args) (lambda (sc) (emit-schema sc)))))
+         (cond
+           ((not (eq (car ms) 'ok)) ms)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vSchemaNamesOk " (cdr ms) " " (cdr ex) " = " (emit-bool exp)))))))
+      ((eq kind 'w4-patch-put-op-ids)
+       (cons 'ok (cat (ns-vh) "vPatchPutOpIds " (emit-tok (nth 0 args))
+                      " = (" (emit-tok (nth 0 exp)) ", " (emit-tok (nth 1 exp)) ")")))
+      ((eq kind 'w4-auth-view)
+       (let ((ap (emit-list (nth 1 args) (lambda (x) (emit-tok-ok x))))
+             (hm (emit-http-meth (nth 3 args)))
+             (am (emit-auth-mode (nth 4 args)))
+             (ex (emit-opt-auth-view exp)))
+         (cond
+           ((not (eq (car ap) 'ok)) ap)
+           ((not (eq (car hm) 'ok)) hm)
+           ((not (eq (car am) 'ok)) am)
+           ((not (eq (car ex) 'ok)) ex)
+           (t (cons 'ok (cat (ns-vh) "vAuthView " (emit-bool (nth 0 args)) " " (cdr ap) " "
+                             (emit-tok (nth 2 args)) " " (cdr hm) " " (cdr am) " = " (cdr ex)))))))
+      ((eq kind 'w4-shape-media-ok)
+       (let ((hm (emit-http-meth (nth 1 args)))
+             (sh (emit-resp-shape (nth 4 args))))
+         (cond
+           ((not (eq (car hm) 'ok)) hm)
+           ((not (eq (car sh) 'ok)) sh)
+           (t (cons 'ok (cat (ns-vh) "vShapeMediaOk " (emit-bool (nth 0 args)) " " (cdr hm) " "
+                             (str (nth 2 args)) " " (emit-tok (nth 3 args)) " " (cdr sh) " = " (emit-bool exp)))))))
+      (t nil)))
+
+  ;; Render one `(vec n kind args expected)` form to `theorem vec_<n> : <eq> := by decide`.
+  (def- render-one-vec (form expected-idx)
+    (cond
+      ((not (and (pairp form) (fx= (length form) 5) (eq (nth 0 form) 'vec)))
+       (cons 'err "expected (vec <n> <kind> <args> <expected>)"))
+      ((not (and (numberp (nth 1 form)) (fx= (nth 1 form) expected-idx)))
+       (cons 'err (cat "expected sequential vector id " (str expected-idx))))
+      (t
+       (let* ((n (nth 1 form))
+              (kind (nth 2 form))
+              (args (nth 3 form))
+              (exp (nth 4 form))
+              (r1 (render-w1-vec kind args exp))
+              (r2 (if (null r1) (render-w2-vec kind args exp) r1))
+              (r3 (if (null r2) (render-w3-vec kind args exp) r2))
+              (r4 (if (null r3) (render-w4-vec kind args exp) r3)))
+         (cond
+           ((null r4) (cons 'err (cat "unknown W7 vector kind at vec_" (str n))))
+           ((not (eq (car r4) 'ok)) (cons 'err (cat "vec_" (str n) ": " (cdr r4))))
+           (t (cons 'ok (cat "theorem vec_" (str n) " : " (cdr r4) " := by decide"))))))))
+
+  ;; Render all vector forms in sequence into lines, checking sequential 1..N ids.
+  (def- render-vecs-loop (forms idx acc)
+    (if (null forms)
+      (cons 'ok (cons (fx- idx 1) (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n"))))
+      (let ((r (render-one-vec (car forms) idx)))
+        (if (eq (car r) 'ok)
+          (render-vecs-loop (cdr forms) (fx+ idx 1) (cons (cdr r) acc))
+          r))))
+
+  ;; Parse `w7_vectors.sexp` text and render the exact Lean vector region bytes.
+  ;; Returns ('ok . (count . body-str)) or ('err . msg).
+  (def render-w7-vectors ((sexp-text str))
+    (let ((pr (try-parse-lisp sexp-text)))
+      (cond
+        ((not (eq (at pr 0) 'ok))
+         (cons 'err (cat "failed to parse w7_vectors.sexp: " (at pr 1))))
+        (t
+         (let ((forms (at pr 1)))
+           (cond
+             ((not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'w7-vectors)))
+              (cons 'err "w7_vectors.sexp must contain a single (w7-vectors ...) top-level form"))
+             ((null (cdr (car forms)))
+              (cons 'err "w7_vectors.sexp must declare at least one vector"))
+             (t (render-vecs-loop (cdr (car forms)) 1 nil))))))))
+
+  ;; Replace the generated vector region in lean-text using sexp-text, preserving the pinned prefix.
+  ;; Returns ('ok . (count . new-lean-text)) or ('err . msg).
+  (def splice-w7-vectors ((lean-text str) (sexp-text str))
+    (let ((ex (extract-w7-region lean-text)))
+      (if (not (eq (car ex) 'ok))
+        ex
+        (let ((rd (render-w7-vectors sexp-text)))
+          (if (not (eq (car rd) 'ok))
+            rd
+            (let* ((prefix (at (cdr ex) 0))
+                   (cnt (car (cdr rd)))
+                   (body (cdr (cdr rd)))
+                   (out (cat prefix (BEGIN-MARKER) "\n" body (END-MARKER) "\n")))
+              (cons 'ok (cons cnt out))))))))
+
+  ;; Return t iff any line (after trimming) starts with `#print axioms`.
+  (def- has-print-axioms-loop (lines)
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (s/trim (car lines)) "#print axioms") t)
+      (t (has-print-axioms-loop (cdr lines)))))
+
+  ;; Verify that the generated vector region in lean-text is byte-identical to rendering sexp-text
+  ;; and that no explicit `#print axioms` command appears anywhere in lean-text (§7.1).
+  ;; Returns ('ok . count) or ('err . msg).
+  (def check-w7-vectors-region ((lean-text str) (sexp-text str))
+    (if (has-print-axioms-loop (s/split-lines (normalize-lf lean-text)))
+      (cons 'err "AlienWebWave7Safety.lean must contain zero explicit '#print axioms' commands (synthetic audit only)")
+      (let ((ex (extract-w7-region lean-text)))
+        (if (not (eq (car ex) 'ok))
+          ex
+          (let ((rd (render-w7-vectors sexp-text)))
+            (if (not (eq (car rd) 'ok))
+              rd
+              (let ((got (at (cdr ex) 1))
+                    (want (cdr (cdr rd)))
+                    (cnt (car (cdr rd))))
+                (if (equal got want)
+                  (cons 'ok cnt)
+                  (cons 'err "AlienWebWave7Safety.lean generated vector region differs from tests/web/w7_vectors.sexp (run tools/scripts/gen-w7-vectors.aln)"))))))))))

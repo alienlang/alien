@@ -1,0 +1,162 @@
+;;; lib/browser/limits.aln -- Hierarchical overflow-safe resource budgets and error codes for AlienBrowser
+;;; 100% pure (--caps none --strict-types), zero !dyn. Every budget check delegates scalar arithmetic
+;;; to the formally verified kernels in lib/browser/verify_sec.aln.
+
+(module browser.limits
+  (export CAP-NET-SAME-ORIGIN CAP-NET-ALLOWLIST CAP-IMG-ALLOWLIST CAP-STORAGE CAP-EMBED
+          CAP-CLIPBOARD-W CAP-CLIPBOARD-R CAP-FILE-OPEN CAP-EXTERNAL-NAV
+          CAP-ALL-VALID CAP-PRIV-MASK CAP-GRANT-REVOKE-MASK
+          BrowserLimits make-browserlimits browserlimits-p
+          browserlimits-max-doc-bytes browserlimits-max-response-bytes browserlimits-max-decompress-ratio
+          browserlimits-max-redirects browserlimits-max-depth browserlimits-max-nodes
+          browserlimits-max-styles browserlimits-max-style-depth browserlimits-max-strings
+          browserlimits-max-string-bytes browserlimits-max-viewport-pixels
+          browserlimits-max-image-bytes browserlimits-max-image-pixels
+          browserlimits-max-total-decoded-image-bytes browserlimits-max-data-image-bytes
+          browserlimits-max-font-bytes browserlimits-max-subresources
+          browserlimits-max-glyph-cache-entries browserlimits-max-glyph-cache-bytes
+          browserlimits-max-display-cmds browserlimits-max-inflight-frames-per-tab
+          browserlimits-max-vm-fuel browserlimits-max-vm-work browserlimits-max-tab-cumulative-fuel
+          browserlimits-max-vm-heap-objs browserlimits-max-vm-heap-bytes
+          browserlimits-max-dom-mutations browserlimits-max-pending-timers
+          browserlimits-max-microtasks-per-turn browserlimits-max-selector-work
+          browserlimits-max-embeds browserlimits-max-embed-depth
+          browserlimits-max-reassembly-bytes
+          browser-default-limits browser-clamp-limits
+          SecFinding make-secfinding secfinding-p secfinding-severity secfinding-code secfinding-detail
+          SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL
+          budget-allow-add? budget-pixel-ok? budget-bipc-add)
+
+  (import browser.verify_sec :as vs)
+
+  ;; Browser capability bitmask constants (docs/ALIEN-BROWSER-DESIGN.md §2.3).
+  (def CAP-NET-SAME-ORIGIN () -> i64 1)
+  (def CAP-NET-ALLOWLIST () -> i64 2)
+  (def CAP-IMG-ALLOWLIST () -> i64 4)
+  (def CAP-STORAGE () -> i64 8)
+  (def CAP-EMBED () -> i64 16)
+  (def CAP-CLIPBOARD-W () -> i64 32)
+  (def CAP-CLIPBOARD-R () -> i64 64)
+  (def CAP-FILE-OPEN () -> i64 128)
+  (def CAP-EXTERNAL-NAV () -> i64 256)
+  (def CAP-ALL-VALID () -> i64 511)
+  (def CAP-PRIV-MASK () -> i64 480)
+  (def CAP-GRANT-REVOKE-MASK () -> i64 96)
+
+  ;; Security finding severity levels.
+  (def SEV-INFO () -> i64 0)
+  (def SEV-WARN () -> i64 1)
+  (def SEV-ERROR () -> i64 2)
+  (def SEV-CRITICAL () -> i64 3)
+
+  ;; Structured security diagnostic finding emitted by URL/static/runtime validators.
+  (struct SecFinding
+    (severity i64)
+    (code str)
+    (detail str))
+
+  ;; Hierarchical resource budgets clamped to Alien runtime ceilings (docs/ALIEN-BROWSER-DESIGN.md §4.2).
+  (struct BrowserLimits
+    (max-doc-bytes i64)
+    (max-response-bytes i64)
+    (max-decompress-ratio i64)
+    (max-redirects i64)
+    (max-depth i64)
+    (max-nodes i64)
+    (max-styles i64)
+    (max-style-depth i64)
+    (max-strings i64)
+    (max-string-bytes i64)
+    (max-viewport-pixels i64)
+    (max-image-bytes i64)
+    (max-image-pixels i64)
+    (max-total-decoded-image-bytes i64)
+    (max-data-image-bytes i64)
+    (max-font-bytes i64)
+    (max-subresources i64)
+    (max-glyph-cache-entries i64)
+    (max-glyph-cache-bytes i64)
+    (max-display-cmds i64)
+    (max-inflight-frames-per-tab i64)
+    (max-vm-fuel i64)
+    (max-vm-work i64)
+    (max-tab-cumulative-fuel i64)
+    (max-vm-heap-objs i64)
+    (max-vm-heap-bytes i64)
+    (max-dom-mutations i64)
+    (max-pending-timers i64)
+    (max-microtasks-per-turn i64)
+    (max-selector-work i64)
+    (max-embeds i64)
+    (max-embed-depth i64)
+    (max-reassembly-bytes i64))
+
+  ;; Clamp an integer into [lo, hi].
+  (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((< x lo) lo)
+      ((> x hi) hi)
+      (t x)))
+
+  ;; Default AlienBrowser resource limits from docs/ALIEN-BROWSER-DESIGN.md §4.2.
+  (def browser-default-limits () -> BrowserLimits
+    (make-browserlimits
+      4194304 16777216 50 5 64 50000 2048 8 32768 4194304
+      3686400 8388608 4194304 33554432 524288 4194304 64
+      4096 8388608 100000 8 500000 1000000 20000000
+      16384 8388608 10000 32 256 200000 4 4 67108864))
+
+  ;; Clamp caller-supplied limits against hard repository and runtime ceilings.
+  (def browser-clamp-limits ((l BrowserLimits)) -> BrowserLimits
+    (make-browserlimits
+      (clamp-i64 (browserlimits-max-doc-bytes l) 1024 16777216)
+      (clamp-i64 (browserlimits-max-response-bytes l) 1024 16777216)
+      (clamp-i64 (browserlimits-max-decompress-ratio l) 1 100)
+      (clamp-i64 (browserlimits-max-redirects l) 0 5)
+      (clamp-i64 (browserlimits-max-depth l) 1 128)
+      (clamp-i64 (browserlimits-max-nodes l) 1 100000)
+      (clamp-i64 (browserlimits-max-styles l) 1 4096)
+      (clamp-i64 (browserlimits-max-style-depth l) 1 8)
+      (clamp-i64 (browserlimits-max-strings l) 1 65536)
+      (clamp-i64 (browserlimits-max-string-bytes l) 1024 16777216)
+      (clamp-i64 (browserlimits-max-viewport-pixels l) 1 8294400)
+      (clamp-i64 (browserlimits-max-image-bytes l) 1024 16777216)
+      (clamp-i64 (browserlimits-max-image-pixels l) 1 8294400)
+      (clamp-i64 (browserlimits-max-total-decoded-image-bytes l) 4096 67108864)
+      (clamp-i64 (browserlimits-max-data-image-bytes l) 1024 1048576)
+      (clamp-i64 (browserlimits-max-font-bytes l) 1024 8388608)
+      (clamp-i64 (browserlimits-max-subresources l) 0 128)
+      (clamp-i64 (browserlimits-max-glyph-cache-entries l) 16 8192)
+      (clamp-i64 (browserlimits-max-glyph-cache-bytes l) 4096 16777216)
+      (clamp-i64 (browserlimits-max-display-cmds l) 16 250000)
+      (clamp-i64 (browserlimits-max-inflight-frames-per-tab l) 1 8)
+      (clamp-i64 (browserlimits-max-vm-fuel l) 100 2000000)
+      (clamp-i64 (browserlimits-max-vm-work l) 100 4000000)
+      (clamp-i64 (browserlimits-max-tab-cumulative-fuel l) 1000 50000000)
+      (clamp-i64 (browserlimits-max-vm-heap-objs l) 16 65536)
+      (clamp-i64 (browserlimits-max-vm-heap-bytes l) 4096 16777216)
+      (clamp-i64 (browserlimits-max-dom-mutations l) 1 20000)
+      (clamp-i64 (browserlimits-max-pending-timers l) 0 64)
+      (clamp-i64 (browserlimits-max-microtasks-per-turn l) 0 512)
+      (clamp-i64 (browserlimits-max-selector-work l) 100 1000000)
+      (clamp-i64 (browserlimits-max-embeds l) 0 4)
+      (clamp-i64 (browserlimits-max-embed-depth l) 1 4)
+      (clamp-i64 (browserlimits-max-reassembly-bytes l) 65536 134217728)))
+
+  ;; Verified overflow-safe subtractive resource check.
+  (def budget-allow-add? ((used i64) (need i64) (limit i64)) -> bool
+    (if (or (< used 0) (< need 0) (< limit 0) (> used limit) (> limit 1125899906842623) (> need 1125899906842623))
+      nil
+      (= (vs/sec-budget-check-add used need limit) 1)))
+
+  ;; Verified overflow-safe pixel budget check via checked division.
+  (def budget-pixel-ok? ((w i64) (h i64) (max-px i64)) -> bool
+    (if (or (< max-px 1) (> max-px 8294400) (< w -1000000000) (> w 1000000000) (< h -1000000000) (> h 1000000000))
+      nil
+      (= (vs/sec-pixel-budget-ok w h max-px) 1)))
+
+  ;; Verified BIPC v1 cumulative stream addition returning updated bytes or -1 on reject.
+  (def budget-bipc-add ((acc i64) (chunk-data-len i64) (max-stream i64)) -> i64
+    (if (or (< acc 0) (< chunk-data-len 0) (> chunk-data-len 4056) (< max-stream 0) (> max-stream 16777216) (> acc max-stream))
+      -1
+      (vs/sec-bipc-stream-add acc chunk-data-len max-stream))))

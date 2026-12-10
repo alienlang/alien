@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: a fully annotated, pure program using supertraits, default methods and a
+;; parameterized impl, the shape --strict-types --caps none accepts; every generated helper and every
+;; monomorphized instance carries concrete parameter and return types and needs no capability.
+(trait (Eq a)
+  (eqv ((x a) (y a)) -> bool))
+
+(trait (Ord a) :super (Eq a)
+  (cmp ((x a) (y a)) -> i64)
+  (def le ((x a) (y a)) -> bool (or (eqv x y) (< (cmp x y) 0))))
+
+(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (equal x y)))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(impl ((a Eq)) (Eq (list a))
+  (def eqv ((x (list a)) (y (list a))) -> bool
+    (cond
+      ((and (null x) (null y)) t)
+      ((or (null x) (null y)) nil)
+      ((eqv (car x) (car y)) (eqv (cdr x) (cdr y)))
+      (t nil))))
+
+(impl ((a Ord)) (Ord (list a))
+  (def cmp ((x (list a)) (y (list a))) -> i64
+    (cond
+      ((and (null x) (null y)) 0)
+      ((null x) -1)
+      ((null y) 1)
+      (t (let ((c (cmp (car x) (car y)))) (if (equal c 0) (cmp (cdr x) (cdr y)) c))))))
+
+(def (sorted2 (a Ord)) ((x a) (y a)) -> bool (le x y))
+
+(def main () -> (list bool)
+  (list (sorted2 1 2) (sorted2 (list 1 2) (list 1 3)) (le (list 2) (list 1)) (eqv (list 1) (list 1))))

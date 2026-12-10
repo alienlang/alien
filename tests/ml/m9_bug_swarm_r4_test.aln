@@ -1,0 +1,930 @@
+;;; tests/ml/m9_bug_swarm_r4_test.aln -- Persistent ML Bug Swarm Round 4 adversarial & regression suite
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_bug_swarm_r4_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m9_bug_swarm_r4_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m9_bug_swarm_r4_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.kv_pager :as kp)
+(import ml.sampling :as samp)
+(import ml.spec_decode :as spec)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
+(import ml.simt_sim :as sim)
+(import ml.triton :as tr)
+(import ml.triton_autotune :as ta)
+(import ml.recsys :as rec)
+
+;; ---------------------------------------------------------------------------
+;; Test harness helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert cond-val is truthy, raising a formatted error otherwise.
+(def- assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert structural equality of expected and actual.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Unwrap an ('ok . val) pair or raise an error.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Assert res is ('err . msg) and return msg.
+(def- assert-err ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Assert thunk raises a runtime error caught by xa-try.
+(def- assert-raises! ((name str) (thunk (fn () any))) -> bool !try
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'err))
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected runtime error, got " (format-sexp r))))))
+
+;; Assert two f64 values agree within absolute tolerance tol.
+(def- assert-near ((name str) (expected f64) (actual f64) (tol f64)) -> bool
+  (let ((diff (num/f64-abs (f64- expected actual))))
+    (if (and (num/f64-finite-p actual) (num/f64-le diff tol))
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (str expected)
+                  " got " (str actual) " diff=" (str diff))))))
+
+;; Return the idx-th element of a list (0-based).
+(def- list-nth ((xs (list any)) (idx i64)) -> any
+  (if (fx<= idx 0) (car xs) (list-nth (cdr xs) (fx- idx 1))))
+
+;; Build a default SamplingConfig with given temperature and seed.
+(def- mk-cfg ((temp f64) (seed i64)) -> samp/SamplingConfig
+  (samp/make-samplingconfig temp 0 1.0 0.0 1.0 0.0 0.0 seed nil nil))
+
+;; Sum a list of f64 values.
+(def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+;; Verify all 7 PagedKV invariants on st and return st.
+(def- check-inv! ((tag str) (st kp/KvPagerState)) -> kp/KvPagerState
+  (let ((r (kp/pager-check-invariants st)))
+    (if (eq (car r) 'ok)
+      st
+      (error (cat "INVARIANT VIOLATION after " tag ": " (format-sexp (cdr r)))))))
+
+;; Collect CopyBlockOp source block IDs into a map set.
+(def- collect-copy-srcs ((ops (list kp/CopyBlockOp)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null ops)
+    acc
+    (collect-copy-srcs (cdr ops) (put acc (kp/copyblockop-src-blk (car ops)) t))))
+
+;; Verify CopyBlockOp list obeys dst_set cap src_set == empty, distinct dsts, and valid bounds.
+(def- check-copy-ops ((ops (list kp/CopyBlockOp)) (bsz i64) (nblks i64)
+                      (srcs (map i64 bool)) (seen-dsts (map i64 bool)) (tag str)) -> bool
+  (if (null ops)
+    t
+    (let* ((op (car ops))
+           (s (kp/copyblockop-src-blk op))
+           (d (kp/copyblockop-dst-blk op))
+           (vt (kp/copyblockop-valid-tokens op)))
+      (assert-true (cat tag " src bounds") (and (fx>= s 0) (fx< s nblks)))
+      (assert-true (cat tag " dst bounds") (and (fx>= d 0) (fx< d nblks)))
+      (assert-true (cat tag " src != dst") (not (fx= s d)))
+      (assert-true (cat tag " vt bounds") (and (fx>= vt 0) (fx<= vt bsz)))
+      (assert-true (cat tag " dst distinct") (not (has seen-dsts d)))
+      (assert-true (cat tag " dst not in src_set") (not (has srcs d)))
+      (check-copy-ops (cdr ops) bsz nblks srcs (put seen-dsts d t) tag))))
+
+;; Verify WriteSlotOp list has strictly unique flat slots in bounds.
+(def- check-write-slots ((slots (list kp/WriteSlotOp)) (bsz i64) (nblks i64)
+                         (seen (map i64 bool)) (tag str)) -> bool
+  (if (null slots)
+    t
+    (let* ((sl (car slots))
+           (p (kp/writeslotop-phys-blk sl))
+           (off (kp/writeslotop-slot-off sl))
+           (flat (fx+ (fx* p bsz) off)))
+      (assert-true (cat tag " phys bounds") (and (fx>= p 0) (fx< p nblks)))
+      (assert-true (cat tag " off bounds") (and (fx>= off 0) (fx< off bsz)))
+      (assert-true (cat tag " slot unique") (not (has seen flat)))
+      (check-write-slots (cdr slots) bsz nblks (put seen flat t) tag))))
+
+;; Validate a KvApplyPlan against all Phase-1 safety rules.
+(def- check-plan! ((tag str) (st kp/KvPagerState) (plan kp/KvApplyPlan)) -> bool
+  (let* ((cfg (kp/kvpagerstate-cfg st))
+         (nb (kp/pagedkvconfig-num-blocks cfg))
+         (bsz (kp/pagedkvconfig-block-size cfg))
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (ws (kp/kvapplyplan-write-slots plan)))
+    (check-copy-ops cops bsz nb (collect-copy-srcs cops (map)) (map) tag)
+    (check-write-slots ws bsz nb (map) tag)))
+
+;; Prepare and commit a single sequence write while validating invariants and plan.
+(def- write-one! ((tag str) (st kp/KvPagerState) (sid i64) (toks (list i64))) -> kp/KvPagerState
+  (let* ((pr (assert-ok (cat tag " prep") (kp/pager-prepare-writes st (list (cons sid (length toks))))))
+         (st-p (check-inv! (cat tag " prep-inv") (car pr)))
+         (_cp (check-plan! tag st-p (cdr pr)))
+         (st-c (assert-ok (cat tag " commit") (kp/pager-commit-writes st-p (list (cons sid toks))))))
+    (check-inv! (cat tag " commit-inv") st-c)))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: kv_pager.aln adversarial stress tests
+;; ---------------------------------------------------------------------------
+
+;; Verify kv_pager simultaneous forks+truncations, dup seq_id, truncate 0, OOM rollback, batch dedup, bsz=1, invalidate.
+(def- test-kv-pager-adversarial! () -> bool !io
+  (let* ((ns1 (kp/make-cachenamespace 1 "" 0 'f32))
+         (ns2 (kp/make-cachenamespace 2 "" 0 'f32)))
+    ;; 1a. Duplicate seq_id in alloc-seq & duplicate seq_id in prepare-writes.
+    (let* ((st0 (check-inv! "kp0" (kp/pager-init 16 4 6)))
+           (st1 (check-inv! "kp1" (assert-ok "alloc 1" (kp/pager-alloc-seq st0 1 ns1 (list 10 20 30 40 50 60)))))
+           (_dup-alloc (assert-err "dup alloc seq_id" (kp/pager-alloc-seq st1 1 ns1 (list 1 2))))
+           (st2 (write-one! "w1" st1 1 (list 10 20 30 40 50 60)))
+           (_dup-prep1 (assert-err "dup seq_id in prepare-writes"
+                                   (kp/pager-prepare-writes st2 (list (cons 1 1) (cons 1 1)))))
+           (_dup-prep2 (assert-err "dup seq_id with 0 in prepare-writes"
+                                   (kp/pager-prepare-writes st2 (list (cons 1 0) (cons 1 1)))))
+           ;; Simultaneous forks + truncation into Radix block + new seq in ONE prepare-writes batch!
+           (st3 (check-inv! "fork 2" (assert-ok "fork 2" (kp/pager-fork-seq st2 1 2))))
+           (st4 (check-inv! "fork 3" (assert-ok "fork 3" (kp/pager-fork-seq st3 1 3))))
+           ;; Truncate seq 3 back into Radix block 0 (len 4 -> len 2)!
+           (st5 (check-inv! "trunc 3->2" (assert-ok "trunc 3" (kp/pager-truncate-seq st4 3 2))))
+           (st6 (check-inv! "alloc 4" (assert-ok "alloc 4" (kp/pager-alloc-seq st5 4 ns1 (list 99 98)))))
+           (pr (assert-ok "mixed batch prep"
+                          (kp/pager-prepare-writes st6 (list (cons 1 2) (cons 2 2) (cons 3 2) (cons 4 2)))))
+           (st-p (check-inv! "mixed batch prep inv" (car pr)))
+           (_cp (check-plan! "mixed batch plan" st-p (cdr pr)))
+           (st7 (check-inv! "mixed batch commit"
+                            (assert-ok "mixed batch commit"
+                                       (kp/pager-commit-writes st-p
+                                                               (list (cons 1 (list 70 80))
+                                                                     (cons 2 (list 70 80))
+                                                                     (cons 3 (list 30 40))
+                                                                     (cons 4 (list 99 98)))))))
+           ;; Seq 1 and seq 2 finished the EXACT same full block [50 60 70 80] in ONE batch -> must deduplicate!
+           (b1-1 (nth 1 (kp/pager-seq-block-table st7 1 3)))
+           (b2-1 (nth 1 (kp/pager-seq-block-table st7 2 3)))
+           (_dedup-same-batch (assert-eq "simultaneous batch dedup shares phys block" b1-1 b2-1))
+           ;; Seq 3 rewrote [10 20 30 40] -> must deduplicate back to Radix block 0 of seq 1!
+           (b1-0 (nth 0 (kp/pager-seq-block-table st7 1 3)))
+           (b3-0 (nth 0 (kp/pager-seq-block-table st7 3 3)))
+           (_dedup-trunc (assert-eq "truncated radix rewrite dedups to root block" b1-0 b3-0))
+           ;; Truncate to new_len == 0 from full Radix blocks AND rewrite cleanly!
+           (st8 (check-inv! "trunc 3->0" (assert-ok "trunc 3->0" (kp/pager-truncate-seq st7 3 0))))
+           (_l0 (assert-eq "trunc 0 len == 0" 0 (kp/pager-seq-len st8 3)))
+           (_bt0 (assert-eq "trunc 0 bt all -1" (list -1 -1) (kp/pager-seq-block-table st8 3 2)))
+           (st9 (write-one! "rewrite after trunc 0" st8 3 (list 7 8 9 10)))
+           (_l4 (assert-eq "rewrite after trunc 0 len == 4" 4 (kp/pager-seq-len st9 3))))
+      t)
+
+    ;; 1b. Two sequences finish an identical 2-block chain in ONE pager-commit-writes batch.
+    (let* ((s0 (check-inv! "d0" (kp/pager-init 8 4 4)))
+           (s1 (check-inv! "d1" (assert-ok "da1" (kp/pager-alloc-seq s0 1 ns1 (list 1 2 3 4 5 6 7 8)))))
+           (s2 (check-inv! "d2" (assert-ok "da2" (kp/pager-alloc-seq s1 2 ns1 (list 1 2 3 4 5 6 7 8)))))
+           (pr (assert-ok "dp" (kp/pager-prepare-writes s2 (list (cons 1 8) (cons 2 8)))))
+           (sp (check-inv! "dp-inv" (car pr)))
+           (_cp (check-plan! "dp-plan" sp (cdr pr)))
+           (sc (check-inv! "dc-inv"
+                           (assert-ok "dc" (kp/pager-commit-writes sp
+                                                                   (list (cons 1 (list 1 2 3 4 5 6 7 8))
+                                                                         (cons 2 (list 1 2 3 4 5 6 7 8)))))))
+           (bt1 (kp/pager-seq-block-table sc 1 2))
+           (bt2 (kp/pager-seq-block-table sc 2 2)))
+      (assert-eq "2-block batch dedup shares both phys blocks" bt1 bt2)
+      ;; Only 2 physical blocks should be in use (6 free out of 8).
+      (assert-eq "2-block batch dedup returns 2 dup blocks to free-list"
+                 6 (length (kp/kvpagerstate-free-list sc))))
+
+    ;; 1c. OOM rollback when cascading leaf eviction partially ran (alloc-seq AND prepare-writes).
+    (let* ((o0 (check-inv! "o0" (kp/pager-init 3 4 4)))
+           (o1 (check-inv! "o1" (assert-ok "oa1" (kp/pager-alloc-seq o0 1 ns1 (list 1 2 3 4 5 6 7 8)))))
+           (o2 (write-one! "ow1" o1 1 (list 1 2 3 4 5 6 7 8)))
+           (o3 (check-inv! "o3" (kp/pager-free-seq o2 1)))
+           ;; Hold 1 block pinned by active seq 2; 2 blocks are in Radix chain (E1 -> E2, 0 free).
+           (o4 (check-inv! "o4" (assert-ok "oa2" (kp/pager-alloc-seq o3 2 ns1 (list 9 10 11 12)))))
+           (o5 (write-one! "ow2" o4 2 (list 9 10 11 12)))
+           ;; Radix has 3 entries (E1->E2 unreferenced, E3 pinned by seq 2). Pool has 0 free blocks.
+           ;; Disjoint 12-token prompt needs 3 blocks -> can only evict 2 (E2, E1) -> OOM!
+           (oom1 (kp/pager-alloc-seq o5 3 ns1 (list 50 51 52 53 54 55 56 57 58 59 60 61)))
+           (_e1 (assert-eq "partial cascade alloc OOM" "OOM" (assert-err "oom1" oom1)))
+           ;; Original state o5 still has all 3 Radix entries intact!
+           (_r5 (assert-eq "o5 radix intact after OOM" 3 (len (kp/kvpagerstate-radix-by-id o5))))
+           ;; Also test multi-seq prepare-writes OOM rollback after partial eviction!
+           (o6 (check-inv! "o6" (assert-ok "oa3" (kp/pager-alloc-seq o5 3 ns1 (list 70 71 72 73)))))
+           (o7 (check-inv! "o7" (assert-ok "oa4" (kp/pager-alloc-seq o6 4 ns1 (list 80 81 82 83 84 85 86 87)))))
+           ;; Seq 3 needs 1 block (evicts E2), Seq 4 needs 2 blocks (evicts E1, then OOM on 2nd block!).
+           (oom2 (kp/pager-prepare-writes o7 (list (cons 3 4) (cons 4 8))))
+           (_e2 (assert-eq "prepare-writes partial cascade OOM" "OOM" (assert-err "oom2" oom2)))
+           (_inv7 (check-inv! "o7 intact after prepare OOM" o7)))
+      t)
+
+    ;; 1d. block_size = 1 edge cases.
+    (let* ((b0 (check-inv! "b0" (kp/pager-init 6 1 5)))
+           (b1 (check-inv! "b1" (assert-ok "ba1" (kp/pager-alloc-seq b0 1 ns1 (list 11 22 33)))))
+           (b2 (write-one! "bw1" b1 1 (list 11 22 33)))
+           ;; Prompt len 3 matches at most 2 tokens (leaving >= 1 uncached) when bsz = 1!
+           (b3 (check-inv! "b3" (assert-ok "ba2" (kp/pager-alloc-seq b2 2 ns1 (list 11 22 33)))))
+           (_bm2 (assert-eq "bsz=1 leaves 1 uncached (matched==2)" 2 (kp/pager-seq-len b3 2)))
+           ;; Single-token prompt matches 0 when bsz = 1.
+           (b4 (check-inv! "b4" (assert-ok "ba3" (kp/pager-alloc-seq b3 3 ns1 (list 11)))))
+           (_bm0 (assert-eq "bsz=1 1-tok prompt matched==0" 0 (kp/pager-seq-len b4 3)))
+           (b5 (check-inv! "b5" (assert-ok "btrunc 1" (kp/pager-truncate-seq b4 1 1))))
+           (_bl1 (assert-eq "bsz=1 trunc to 1" 1 (kp/pager-seq-len b5 1)))
+           (b6 (check-inv! "b6" (assert-ok "btrunc 0" (kp/pager-truncate-seq b5 1 0))))
+           (_bl0 (assert-eq "bsz=1 trunc to 0" 0 (kp/pager-seq-len b6 1))))
+      t)
+
+    ;; 1e. pager-invalidate-namespace on non-empty multi-namespace tree with active + truncated sequences.
+    (let* ((n0 (check-inv! "n0" (kp/pager-init 12 2 6)))
+           (n1 (check-inv! "n1" (assert-ok "na1" (kp/pager-alloc-seq n0 1 ns1 (list 1 2 3 4 5 6)))))
+           (n2 (write-one! "nw1" n1 1 (list 1 2 3 4 5 6)))
+           (n3 (check-inv! "n3" (assert-ok "na2" (kp/pager-alloc-seq n2 2 ns1 (list 1 2 7 8)))))
+           (n4 (write-one! "nw2" n3 2 (list 7 8)))
+           (n5 (check-inv! "n5" (assert-ok "na3" (kp/pager-alloc-seq n4 3 ns2 (list 1 2 3 4)))))
+           (n6 (write-one! "nw3" n5 3 (list 1 2 3 4)))
+           ;; Truncate seq 2 into a partial Radix block (len 3) before invalidating ns1!
+           (n7 (check-inv! "n7" (assert-ok "ntrunc2" (kp/pager-truncate-seq n6 2 3))))
+           (n8 (check-inv! "n8 inv ns1"
+                           (kp/pager-invalidate-namespace n7
+                             (lambda ((ns kp/CacheNamespace)) -> bool (equal ns ns1)))))
+           ;; Only ns2's 2 Radix entries should remain!
+           (_r8 (assert-eq "invalidate ns1 keeps ns2 2 radix nodes" 2 (len (kp/kvpagerstate-radix-by-id n8))))
+           ;; Disarmed seq 2 can still write & commit without violating invariants or re-entering Radix!
+           (n9 (write-one! "nw2 after inv" n8 2 (list 99)))
+           (_r9 (assert-eq "disarmed seq 2 does not insert into radix" 2 (len (kp/kvpagerstate-radix-by-id n9))))
+           (n10 (check-inv! "n10 free all" (kp/pager-free-seq (kp/pager-free-seq (kp/pager-free-seq n9 1) 2) 3))))
+      (assert-eq "10 blocks free (2 in ns2 radix)" 10 (length (kp/kvpagerstate-free-list n10))))
+    (print "  [PASS] Section 1: kv_pager adversarial checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: sampling.aln & spec_decode.aln regressions & edge cases
+;; ---------------------------------------------------------------------------
+
+;; Stateful mock model with programmable error injection for spec_decode tests.
+(struct ErrMockState
+  (vocab-size i64)
+  (kv (list i64))
+  (fail-on-step i64)
+  (fail-on-trunc bool)
+  (bad-logits bool)
+  (seq-plan (list i64)))
+
+;; Build one-hot-ish logits peaking strongly at target-tok.
+(def- peak-logits-loop ((v i64) (target i64) (acc (list f64))) -> (list f64)
+  (if (fx< v 0)
+    acc
+    (peak-logits-loop (fx- v 1) target (cons (if (fx= v target) 12.0 -4.0) acc))))
+
+;; Return the idx-th planned token or fallback 0.
+(def- plan-tok-at ((xs (list i64)) (idx i64)) -> i64
+  (cond
+    ((null xs) 0)
+    ((fx<= idx 0) (car xs))
+    (t (plan-tok-at (cdr xs) (fx- idx 1)))))
+
+;; Step callback for ErrMockState supporting programmable step errors and planned greedy sequences.
+(def- err-mock-step-loop ((st ErrMockState) (toks (list i64)) (pos-ids (list i64))
+                          (rows-rev (list (list f64)))) -> (pair sym any)
+  (if (null toks)
+    (cons 'ok (cons st (reverse rows-rev)))
+    (let* ((kv (errmockstate-kv st))
+           (cur-len (len kv))
+           (pos (car pos-ids)))
+      (cond
+        ((fx= (errmockstate-fail-on-step st) pos)
+         (cons 'err (cat "injected step failure at pos " (str pos))))
+        ((not (fx= pos cur-len))
+         (cons 'err (cat "pos mismatch: expected " (str cur-len) " got " (str pos))))
+        (t
+         (let* ((want (plan-tok-at (errmockstate-seq-plan st) pos))
+                (row (peak-logits-loop (fx- (errmockstate-vocab-size st) 1) want nil))
+                (st1 (make-errmockstate (errmockstate-vocab-size st)
+                                        (append kv (list (car toks)))
+                                        (errmockstate-fail-on-step st)
+                                        (errmockstate-fail-on-trunc st)
+                                        (errmockstate-bad-logits st)
+                                        (errmockstate-seq-plan st))))
+           (err-mock-step-loop st1 (cdr toks) (cdr pos-ids) (cons row rows-rev))))))))
+
+;; ModelStepper step-fn for ErrMockState.
+(def- err-mock-step-fn ((st any) (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
+  (if (errmockstate-bad-logits st)
+    (cons 'ok (cons st 12345))
+    (err-mock-step-loop st toks pos-ids nil)))
+
+;; Take first n ints from list.
+(def- take-n-ints ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (take-n-ints (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; ModelStepper trunc-fn for ErrMockState.
+(def- err-mock-trunc-fn ((st any) (new-len i64)) -> (pair sym any)
+  (let* ((kv (errmockstate-kv st))
+         (cur (len kv)))
+    (cond
+      ((errmockstate-fail-on-trunc st)
+       (cons 'err "injected trunc failure"))
+      ((or (fx< new-len 0) (fx> new-len cur))
+       (cons 'err "trunc out of bounds"))
+      (t
+       (cons 'ok (make-errmockstate (errmockstate-vocab-size st)
+                                    (take-n-ints kv new-len nil)
+                                    (errmockstate-fail-on-step st)
+                                    (errmockstate-fail-on-trunc st)
+                                    (errmockstate-bad-logits st)
+                                    (errmockstate-seq-plan st)))))))
+
+;; Verify sampling.aln edge cases, Bug #1 (sample-from-probs), Bug #2 (single-token & cur-key dup JSON keys), and spec_decode.aln Bug #3.
+(def- test-sampling-and-spec-adversarial! () -> bool !io
+  (let ((nan (num/f64-nan))
+        (pinf (num/f64-inf)))
+    ;; 2a. Sampling edge cases: all-equal, vocab_size=1, top_k > vocab_size, top_p=1e-9 / 1.0, min_p=1.0.
+    (let* ((p-eq (assert-ok "all-equal" (samp/sample-probs (list 2.5 2.5 2.5) (mk-cfg 1.0 1) (map) nil)))
+           (_s1 (assert-near "all-equal p0" (f64/ 1.0 3.0) (list-nth p-eq 0) 1e-12))
+           (_s2 (assert-near "all-equal sum" 1.0 (sum-f64 p-eq 0.0) 1e-12))
+           (p-v1-g (assert-ok "v1 greedy" (samp/sample-probs (list -7.5) (mk-cfg 0.0 1) (map) nil)))
+           (p-v1-s (assert-ok "v1 stoch" (samp/sample-probs (list -7.5) (mk-cfg 1.3 1) (map) nil)))
+           (_v1a (assert-eq "v1 greedy onehot" (list 1.0) p-v1-g))
+           (_v1b (assert-eq "v1 stoch onehot" (list 1.0) p-v1-s))
+           (tk-big (samp/make-samplingconfig 1.0 100 1.0 0.0 1.0 0.0 0.0 1 nil nil))
+           (p-tk (assert-ok "top_k > V" (samp/sample-probs (list 0.0 1.0) tk-big (map) nil)))
+           (_tks (assert-near "top_k > V sum" 1.0 (sum-f64 p-tk 0.0) 1e-12))
+           (tp-tiny (samp/make-samplingconfig 1.0 0 1e-9 0.0 1.0 0.0 0.0 1 nil nil))
+           (p-tpt (assert-ok "top_p=1e-9" (samp/sample-probs (list 1.0 5.0 2.0) tp-tiny (map) nil)))
+           (_tpt1 (assert-near "top_p=1e-9 keeps top1" 1.0 (list-nth p-tpt 1) 1e-12))
+           (mp-one (samp/make-samplingconfig 1.0 0 1.0 1.0 1.0 0.0 0.0 1 nil nil))
+           (p-mp1 (assert-ok "min_p=1.0" (samp/sample-probs (list 2.0 5.0 5.0) mp-one (map) nil)))
+           (_mp10 (assert-near "min_p=1.0 drops lower" 0.0 (list-nth p-mp1 0) 1e-12))
+           (_mp11 (assert-near "min_p=1.0 keeps tied top1" 0.5 (list-nth p-mp1 1) 1e-12))
+           (_mp12 (assert-near "min_p=1.0 keeps tied top2" 0.5 (list-nth p-mp1 2) 1e-12)))
+      t)
+
+    ;; 2b. REGRESSION Bug #1: sample-from-probs MUST reject negative / NaN / +Inf EVEN AFTER ncum > u!
+    (assert-err "Bug#1 neg prob after chosen bin" (samp/sample-from-probs (list 0.6 -0.5 0.9) 0.1))
+    (assert-err "Bug#1 NaN prob after chosen bin" (samp/sample-from-probs (list 0.6 nan 0.4) 0.1))
+    (assert-err "Bug#1 +Inf prob after chosen bin" (samp/sample-from-probs (list 0.6 pinf 0.4) 0.1))
+    (assert-err "Bug#1 u == 1.0 rejected" (samp/sample-from-probs (list 0.5 0.5) 1.0))
+    (assert-err "Bug#1 u < 0.0 rejected" (samp/sample-from-probs (list 0.5 0.5) -0.01))
+    (assert-err "Bug#1 u == NaN rejected" (samp/sample-from-probs (list 0.5 0.5) nan))
+
+    ;; 2c. REGRESSION Bug #2: JSON PDA single-token duplicate keys, split cur-key duplicate keys, and valid nested same-key!
+    (let* ((v-dup (list "{\"a\":1,\"a\":2}" "\"a\":1,\"a\":2}" "{" "}" "{\"" "b" "\":1,\"b\":2}" "\":1,\"c\":2}" "{\"a\":{\"a\":1}}" "<eos>"))
+           (eos-id 9)
+           (gs (assert-ok "dup vocab init" (samp/grammar-json-init v-dup eos-id 2 4 8 4)))
+           (m0 (cdr (samp/grammar-valid-mask gs 10))))
+      ;; Token 0 ({"a":1,"a":2}) MUST be masked out at START!
+      (assert-eq "Bug#2a single-token dup at START masked" nil (list-nth m0 0))
+      (assert-eq "Bug#2a { allowed at START" t (list-nth m0 2))
+      ;; Token 8 ({"a":{"a":1}}) uses "a" in outer AND inner object (different scopes) -> MUST be allowed!
+      (assert-eq "Bug#2c nested same-key {\"a\":{\"a\":1}} allowed" t (list-nth m0 8))
+      ;; Advance "{" -> Token 1 ("a":1,"a":2}) MUST be masked out at OBJ_FIRST!
+      (let* ((g-open (assert-ok "adv {" (samp/grammar-advance gs 2)))
+             (m-open (cdr (samp/grammar-valid-mask g-open 10))))
+        (assert-eq "Bug#2a single-token dup at OBJ_FIRST masked" nil (list-nth m-open 1)))
+      ;; Advance "{\" " then "b" (cur-key="b", has-used=nil!) -> Token 6 (":1,"b":2}) MUST be masked, Token 7 allowed!
+      (let* ((g1 (assert-ok "adv {\"" (samp/grammar-advance gs 4)))
+             (g2 (assert-ok "adv b" (samp/grammar-advance g1 5)))
+             (m-b (cdr (samp/grammar-valid-mask g2 10))))
+        (assert-eq "Bug#2b split cur-key dup masked" nil (list-nth m-b 6))
+        (assert-eq "Bug#2b split cur-key distinct key allowed" t (list-nth m-b 7))))
+
+    ;; 2d. JSON PDA edge cases: multi-byte UTF-8, {}, [[]], -0, 0e0, max_depth=1, remaining < min_close.
+    (let* ((v-edge (list "{" "}" "[" "]" "\"" "a" ":" "-0" "0e0" "," "é" "aé" "<eos>"))
+           (eos-id 12)
+           (g3 (assert-ok "edge json d3" (samp/grammar-json-init v-edge eos-id 3 4 4 4)))
+           (g1 (assert-ok "edge json d1" (samp/grammar-json-init v-edge eos-id 1 4 4 4))))
+      ;; Multi-byte UTF-8 tokens ("é"=10, "aé"=11) disallowed even inside string key!
+      (let* ((gk (assert-ok "adv {" (samp/grammar-advance g3 0)))
+             (gk2 (assert-ok "adv \"" (samp/grammar-advance gk 4)))
+             (mk (cdr (samp/grammar-valid-mask gk2 20))))
+        (assert-eq "UTF-8 token é masked" nil (list-nth mk 10))
+        (assert-eq "ASCII+UTF-8 token aé masked" nil (list-nth mk 11))
+        (assert-eq "ASCII token a allowed" t (list-nth mk 5)))
+      ;; Empty object {} -> ACCEPT -> EOS.
+      (let* ((e1 (assert-ok "empty {" (samp/grammar-advance g3 0)))
+             (e2 (assert-ok "empty }" (samp/grammar-advance e1 1))))
+        (assert-true "empty {} accept" (samp/grammar-accept-p e2))
+        (assert-ok "empty {} sjson" (sjson/decode "{}")))
+      ;; Nested empty arrays {"a":[[]]} with max_depth=3.
+      (let* ((a1 (assert-ok "arr1" (samp/grammar-advance g3 0)))
+             (a2 (assert-ok "arr2" (samp/grammar-advance a1 4)))
+             (a3 (assert-ok "arr3" (samp/grammar-advance a2 5)))
+             (a4 (assert-ok "arr4" (samp/grammar-advance a3 4)))
+             (a5 (assert-ok "arr5" (samp/grammar-advance a4 6)))
+             (a6 (assert-ok "arr6" (samp/grammar-advance a5 2)))
+             (a7 (assert-ok "arr7" (samp/grammar-advance a6 2)))
+             (a8 (assert-ok "arr8" (samp/grammar-advance a7 3)))
+             (a9 (assert-ok "arr9" (samp/grammar-advance a8 3)))
+             (a10 (assert-ok "arr10" (samp/grammar-advance a9 1))))
+        (assert-true "nested [[]] accept" (samp/grammar-accept-p a10))
+        (assert-ok "nested [[]] sjson" (sjson/decode "{\"a\":[[]]}")))
+      ;; -0 and 0e0 numbers.
+      (let* ((n1 (assert-ok "num1" (samp/grammar-advance g3 0)))
+             (n2 (assert-ok "num2" (samp/grammar-advance n1 4)))
+             (n3 (assert-ok "num3" (samp/grammar-advance n2 5)))
+             (n4 (assert-ok "num4" (samp/grammar-advance n3 4)))
+             (n5 (assert-ok "num5" (samp/grammar-advance n4 6)))
+             (n6 (assert-ok "num -0" (samp/grammar-advance n5 7)))
+             (n7 (assert-ok "num -0 }" (samp/grammar-advance n6 1)))
+             (m6 (assert-ok "num 0e0" (samp/grammar-advance n5 8)))
+             (m7 (assert-ok "num 0e0 }" (samp/grammar-advance m6 1))))
+        (assert-true "-0 accept" (samp/grammar-accept-p n7))
+        (assert-true "0e0 accept" (samp/grammar-accept-p m7))
+        (assert-ok "-0 sjson" (sjson/decode "{\"a\":-0}"))
+        (assert-ok "0e0 sjson" (sjson/decode "{\"a\":0e0}")))
+      ;; max_depth=1 rejects nested { and [ in VAL state!
+      (let* ((d1 (assert-ok "d1 {" (samp/grammar-advance g1 0)))
+             (d2 (assert-ok "d1 \"" (samp/grammar-advance d1 4)))
+             (d3 (assert-ok "d1 a" (samp/grammar-advance d2 5)))
+             (d4 (assert-ok "d1 \"" (samp/grammar-advance d3 4)))
+             (d5 (assert-ok "d1 :" (samp/grammar-advance d4 6)))
+             (md1 (cdr (samp/grammar-valid-mask d5 20))))
+        (assert-eq "max_depth=1 disallows nested {" nil (list-nth md1 0))
+        (assert-eq "max_depth=1 disallows nested [" nil (list-nth md1 2))
+        (assert-eq "max_depth=1 allows -0" t (list-nth md1 7)))
+      ;; remaining_tokens < min_close returns all-nil mask and sample-probs fails cleanly!
+      (let* ((mc (samp/grammar-min-close g3))
+             (m-short (cdr (samp/grammar-valid-mask g3 (fx- mc 1))))
+             (logits-13 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+        (assert-err "remaining < min_close empty mask"
+                    (samp/sample-probs logits-13 (mk-cfg 1.0 1) (map) m-short))))
+
+    ;; 2e. spec_decode.aln: Bug #3 residual validation, max_new=0, len(prompt)=1, k_draft=1,
+    ;;     stop_strings spanning x_1 + x_2, grammar terminating mid-draft, error propagation!
+    (assert-err "Bug#3 residual NaN in q" (spec/spec-sample-residual (list 0.5 0.5) (list nan 0.5) 0.2))
+    (assert-err "Bug#3 residual neg in q" (spec/spec-sample-residual (list 0.5 0.5) (list -0.5 1.5) 0.2))
+    (assert-err "Bug#3 residual neg in p" (spec/spec-sample-residual (list 0.5 -0.2) (list 0.1 0.1) 0.2))
+    (assert-err "Bug#3 residual +Inf in q" (spec/spec-sample-residual (list 0.5 0.5) (list pinf 0.0) 0.2))
+
+    ;; Stop string "ab" spanning two accepted draft tokens x_1="a" (id 1) + x_2="b" (id 2)!
+    (let* ((v-stop (list "{\"" "a" "b" "\":1}" "}" "<eos>"))
+           (gs-stop (assert-ok "stop gram" (samp/grammar-json-init v-stop 5 2 3 8 4)))
+           (plan (list 0 1 2 3 5))
+           (mk-st (lambda ((fail-step i64) (fail-trunc bool) (bad-l bool)) -> spec/ModelStepper
+                    (spec/make-modelstepper 6 (make-errmockstate 6 nil fail-step fail-trunc bad-l plan)
+                                            err-mock-step-fn err-mock-trunc-fn)))
+           (cfg-stop (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil (list "ab")))
+           (res-stop (assert-ok "stop across x1+x2"
+                                (spec/spec-decode-generate (mk-st -1 nil nil) (mk-st -1 nil nil)
+                                                           (list 0) cfg-stop gs-stop 4 10)))
+           ;; Also test k_draft = 1 with len(prompt)=1 and stop across 2 rounds!
+           (res-k1 (assert-ok "stop k_draft=1 across rounds"
+                              (spec/spec-decode-generate (mk-st -1 nil nil) (mk-st -1 nil nil)
+                                                         (list 0) cfg-stop gs-stop 1 10)))
+           ;; Grammar terminating mid-draft (no stop-strings): emits 0,1,2,3 (reaches ACCEPT on token 3)!
+           (cfg-gram (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 (list 5) nil))
+           (res-gram (assert-ok "grammar mid-draft stop"
+                                (spec/spec-decode-generate (mk-st -1 nil nil) (mk-st -1 nil nil)
+                                                           (list 0) cfg-gram gs-stop 6 10)))
+           ;; max_new = 0 returns empty tokens immediately.
+           (res-z (assert-ok "max_new=0"
+                             (spec/spec-decode-generate (mk-st -1 nil nil) (mk-st -1 nil nil)
+                                                        (list 0) cfg-gram gs-stop 2 0))))
+      (assert-eq "stop across x1+x2 reason" 'stop (spec/specdecoderesult-finish-reason res-stop))
+      (assert-eq "stop across x1+x2 tokens" (list 0 1 2) (spec/specdecoderesult-tokens res-stop))
+      (assert-eq "stop k_draft=1 tokens" (list 0 1 2) (spec/specdecoderesult-tokens res-k1))
+      (assert-eq "grammar mid-draft stop reason" 'stop (spec/specdecoderesult-finish-reason res-gram))
+      (assert-eq "grammar mid-draft stop tokens" (list 0 1 2 3) (spec/specdecoderesult-tokens res-gram))
+      (assert-eq "max_new=0 tokens" nil (spec/specdecoderesult-tokens res-z))
+      ;; Error propagation from draft-step, target-step, trunc-fn, and malformed logits!
+      (assert-err "draft step error"
+                  (spec/spec-decode-generate (mk-st 0 nil nil) (mk-st -1 nil nil) (list 0) cfg-gram nil 2 4))
+      (assert-err "target step error"
+                  (spec/spec-decode-generate (mk-st -1 nil nil) (mk-st 0 nil nil) (list 0) cfg-gram nil 2 4))
+      (assert-err "trunc error"
+                  (spec/spec-decode-generate (mk-st -1 t nil) (mk-st -1 nil nil) (list 0) cfg-gram nil 2 2))
+      (assert-err "malformed non-list logits error"
+                  (spec/spec-decode-generate (mk-st -1 nil t) (mk-st -1 nil nil) (list 0) cfg-gram nil 2 4)))
+    (print "  [PASS] Section 2: sampling & spec_decode regressions and edge cases")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: quant.aln & triton.aln (Q4/Q8/Paged) regressions & edge cases
+;; ---------------------------------------------------------------------------
+
+;; Convert f64 list to f32-vec.
+(def- list->f32-vec-loop ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (list->f32-vec-loop (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Build an f32-vec from a list of f64 values.
+(def- list->f32-vec ((xs (list f64))) -> f32-vec
+  (list->f32-vec-loop xs (f32-vec-make (length xs) 0.0) 0))
+
+;; Build a constant f32-vec of length n.
+(def- const-f32-vec ((n i64) (val f64)) -> f32-vec
+  (f32-vec-make n val))
+
+;; Build a deterministic ramp f64 list of length n.
+(def- ramp-f64-loop ((i i64) (n i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (num/f32-round (f64* (f64 (fx- (fxmod (fx* (fx+ i 3) 7) 11) 5)) scale))))
+      (ramp-f64-loop (fx+ i 1) n scale (cons v acc)))))
+
+;; Build a u32 SimBuf from a list of u32 ints.
+(def- u32-pvec-loop ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (u32-pvec-loop (cdr xs) (pvec-push pv (num/u32-mask (car xs))))))
+
+;; Build a u32 SimBuf.
+(def- buf-u32 ((xs (list i64))) -> sim/SimBuf
+  (sim/make-simbuf -1 'u32 (u32-pvec-loop xs (pvec-empty))))
+
+;; Build an i32 SimBuf from a list of i64 ints.
+(def- i32-pvec-loop ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (i32-pvec-loop (cdr xs) (pvec-push pv (num/u32-to-i32 (car xs))))))
+
+;; Build an i32 SimBuf.
+(def- buf-i32 ((xs (list i64))) -> sim/SimBuf
+  (sim/make-simbuf -1 'i32 (i32-pvec-loop xs (pvec-empty))))
+
+;; Repeat val n times into a list of i64.
+(def- repeat-i64 ((n i64) (val i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 (fx- n 1) val (cons val acc))))
+
+;; Verify ptxas -v compiles ptx-src with 0 errors and 0 spills when ptxas is present, else print [SKIP].
+(def- check-ptxas-optional! ((tmpdir str) (label str) (ptx-src str) (arch sym)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ptxas-bin (let ((e (sh/getenv-or "ALIEN_ML_PTXAS" ""))) (if (fx> (len e) 0) e (let ((w (sh/which "ptxas"))) (if (stringp w) w "/usr/local/cuda/bin/ptxas"))))))
+    (if (not (sh/file-p ptxas-bin))
+      (progn
+        (print (cat "  [SKIP] ptxas " label " " (symbol-to-string arch) ": ptxas not found"))
+        t)
+      (let* ((meas (assert-ok (cat "ptxas " label " " (symbol-to-string arch))
+                              (ta/compile-and-measure-ptxas ptxas-bin nil tmpdir arch label ptx-src)))
+             (ps (nth 0 meas)))
+        (assert-eq (cat label " " (symbol-to-string arch) " 0 spill stores") 0 (ta/ptxasstats-spill-stores ps))
+        (assert-eq (cat label " " (symbol-to-string arch) " 0 spill loads") 0 (ta/ptxasstats-spill-loads ps))
+        t))))
+
+;; Verify quant.aln error-path cleanup and Bug #4 bias validation, plus triton.aln Q4/Q8/Paged edge cases.
+(def- test-quant-and-triton-adversarial! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; 3a. quant.aln tests on live native daemon.
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
+         (sess (assert-ok "start daemon" (rt/rt-start rt-bin "cpu")))
+         (q-res
+          (xa-try
+            (lambda ()
+              (let* ((wh4x32 (assert-ok "up w4x32" (rt/rt-upload-f32 sess (const-f32-vec 128 0.5))))
+                     (wh1x8 (assert-ok "up w1x8" (rt/rt-upload-f32 sess (const-f32-vec 8 0.5))))
+                     (wh-nan (assert-ok "up nan" (rt/rt-upload-f32 sess (list->f32-vec (list 1.0 (num/f64-nan) 2.0 3.0)))))
+                     (wh-i32 (assert-ok "up i32" (rt/rt-upload-i32 sess (i32-vec-make 16 1))))
+                     ;; quantize-weight! error paths (0 leaked handles!)
+                     (_e1 (assert-err "bad scheme" (qnt/quantize-weight! sess 'q2_bad wh4x32 4 32)))
+                     (_e2 (assert-err "n <= 0" (qnt/quantize-weight! sess 'q8_0 wh4x32 0 32)))
+                     (_e3 (assert-err "k <= 0" (qnt/quantize-weight! sess 'q8_0 wh4x32 4 0)))
+                     (_e4 (assert-err "q4_g32 k%32!=0" (qnt/quantize-weight! sess 'q4_g32 wh4x32 4 30)))
+                     (_e5 (assert-err "q4_g64 k%64!=0" (qnt/quantize-weight! sess 'q4_g64 wh4x32 4 32)))
+                     (_e6 (assert-err "q4_g128 k%128!=0" (qnt/quantize-weight! sess 'q4_g128 wh4x32 4 64)))
+                     (_e7 (assert-err "NaN weights" (qnt/quantize-weight! sess 'q8_0 wh-nan 1 4)))
+                     (_e8 (assert-err "i32 weights" (qnt/quantize-weight! sess 'q8_0 wh-i32 4 4)))
+                     (_e9 (assert-err "bad handle" (qnt/quantize-weight! sess 'q8_0 99999 4 32)))
+                     ;; Valid quantized weights for Bug #4 bias validation tests.
+                     (qw4 (assert-ok "qw4" (qnt/quantize-weight! sess 'q8_0 wh4x32 4 32)))
+                     (qw1 (assert-ok "qw1" (qnt/quantize-weight! sess 'q8_0 wh1x8 1 8)))
+                     (x1x32 (assert-ok "x1x32" (rt/rt-upload-f32 sess (const-f32-vec 32 1.0))))
+                     (x2x32 (assert-ok "x2x32" (rt/rt-upload-f32 sess (const-f32-vec 64 1.0))))
+                     (x1x8 (assert-ok "x1x8" (rt/rt-upload-f32 sess (const-f32-vec 8 1.0))))
+                     (b1 (assert-ok "b1" (rt/rt-upload-f32 sess (const-f32-vec 1 2.0))))
+                     (b4 (assert-ok "b4" (rt/rt-upload-f32 sess (list->f32-vec (list 1.0 2.0 3.0 4.0)))))
+                     (b5 (assert-ok "b5" (rt/rt-upload-f32 sess (const-f32-vec 5 2.0))))
+                     (b8 (assert-ok "b8" (rt/rt-upload-f32 sess (const-f32-vec 8 2.0))))
+                     (bi32-4 (assert-ok "bi32-4" (rt/rt-upload-i32 sess (i32-vec-make 4 1))))
+                     ;; REGRESSION Bug #4: negative bias-h, m=1/n=1 len(bias)=5, m=1/n=4 len(bias)=1, m=2/n=4 len(bias)=8, wrong dtype!
+                     (_bneg (assert-err "Bug#4 bias-h < 0" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 -1)))
+                     (_bm1n1 (assert-err "Bug#4 m=1 n=1 len(bias)=5" (qnt/quant-linear! sess 'q8_0 x1x8 1 qw1 b5)))
+                     (_bm1b1 (assert-err "Bug#4 m=1 n=4 len(bias)=1" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 b1)))
+                     (_bm2b8 (assert-err "Bug#4 m=2 n=4 len(bias)=8" (qnt/quant-linear! sess 'q8_0 x2x32 2 qw4 b8)))
+                     (_bm1dt (assert-err "Bug#4 m=1 i32 bias" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 bi32-4)))
+                     (_bm2dt (assert-err "Bug#4 m=2 i32 bias" (qnt/quant-linear! sess 'q8_0 x2x32 2 qw4 bi32-4)))
+                     (_bbad (assert-err "Bug#4 invalid bias handle" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 99999)))
+                     ;; Valid bias-h == 0 and valid bias-h > 0 for m=1 and m=2!
+                     (y0 (assert-ok "bias=0" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 0)))
+                     (y1 (assert-ok "m=1 bias=b4" (qnt/quant-linear! sess 'q8_0 x1x32 1 qw4 b4)))
+                     (y2 (assert-ok "m=2 bias=b4" (qnt/quant-linear! sess 'q8_0 x2x32 2 qw4 b4)))
+                     (v1 (assert-ok "dl y1" (rt/rt-download-f32 sess y1)))
+                     (v2 (assert-ok "dl y2" (rt/rt-download-f32 sess y2))))
+                ;; W=0.5, x=1.0, K=32 -> dot=16.0; + bias [1,2,3,4] -> [17,18,19,20].
+                (assert-near "m=1 bias[0]" 17.0 (f32-vec-ref v1 0) 0.2)
+                (assert-near "m=1 bias[3]" 20.0 (f32-vec-ref v1 3) 0.2)
+                (assert-near "m=2 row1 bias[3]" 20.0 (f32-vec-ref v2 7) 0.2)
+                (assert-ok "free qw4" (qnt/quant-free-weight! sess qw4))
+                (assert-ok "free qw1" (qnt/quant-free-weight! sess qw1))
+                (assert-ok "f1" (rt/rt-free sess wh4x32))
+                (assert-ok "f2" (rt/rt-free sess wh1x8))
+                (assert-ok "f3" (rt/rt-free sess wh-nan))
+                (assert-ok "f4" (rt/rt-free sess wh-i32))
+                (assert-ok "f5" (rt/rt-free sess x1x32))
+                (assert-ok "f6" (rt/rt-free sess x2x32))
+                (assert-ok "f7" (rt/rt-free sess x1x8))
+                (assert-ok "f8" (rt/rt-free sess b1))
+                (assert-ok "f9" (rt/rt-free sess b4))
+                (assert-ok "f10" (rt/rt-free sess b5))
+                (assert-ok "f11" (rt/rt-free sess b8))
+                (assert-ok "f12" (rt/rt-free sess bi32-4))
+                (assert-ok "f13" (rt/rt-free sess y0))
+                (assert-ok "f14" (rt/rt-free sess y1))
+                (assert-ok "f15" (rt/rt-free sess y2))
+                (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
+                  (assert-eq "quant 0 leaked handles" "0" (map-get-or info "active_handles" "-1")))
+                t))))
+         (_stop (assert-ok "stop daemon" (rt/rt-stop sess))))
+    (if (not (and (vecp q-res) (eq (at q-res 0) 'ok)))
+      (error (cat "quant adversarial failed: " (format-sexp q-res)))
+      t))
+
+  ;; 3b. triton.aln Q8/Q4/Paged edge cases + Bug #5 regressions + ptxas sm_80/sm_90 0 spills.
+  (let* (;; tile-q8-gemv with non-multiple-of-block-k K=40 (block-k=32), num-warps=2!
+         (n8 3) (k8 40)
+         (x8 (ramp-f64-loop 0 k8 0.25 nil))
+         (w8 (repeat-i64 (fx* n8 (fx/ k8 4)) 16909060 nil)) ;; bytes 4,3,2,1
+         (s8 (list 0.1 0.2 0.3))
+         (cfg-q8 (tr/make-tileoptconfig 1 1 32 2 2 1 nil t 1))
+         (args-q8 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x8))
+                        (sim/sim-arg-slice 'u32 (buf-u32 w8))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list s8))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make n8 0.0))
+                        (sim/sim-arg-scalar 'i32 n8)
+                        (sim/sim-arg-scalar 'i32 k8)))
+         (eq-q8-80 (assert-ok "q8 K=40 TV sm_80"
+                              (tr/verify-tile-opt-equiv (tr/tile-q8-gemv) cfg-q8 (tr/tile-row-grid n8)
+                                                        args-q8 (list "out") 0.0 'sm_80 2000000)))
+         (eq-q8-90 (assert-ok "q8 K=40 TV sm_90"
+                              (tr/verify-tile-opt-equiv (tr/tile-q8-gemv) cfg-q8 (tr/tile-row-grid n8)
+                                                        args-q8 (list "out") 0.0 'sm_90 2000000)))
+         (_q8-smem (assert-err "q8 SMEM > 48KB rejected"
+                               (tr/compile-tile-kernel (tr/tile-q8-gemv)
+                                                       (tr/make-tileoptconfig 1 1 16384 1 2 1 nil t 1))))
+         ;; tile-q4-gemv with non-multiple-of-block-k K=96 (block-k=64, group-size=32), num-warps=2!
+         (n4 2) (k4 96) (g4 32)
+         (x4 (ramp-f64-loop 0 k4 0.125 nil))
+         (w4 (repeat-i64 (fx* n4 (fx/ k4 8)) 2560916634 nil)) ;; nibbles around 8..10
+         (s4 (ramp-f64-loop 0 (fx* n4 (fx/ k4 g4)) 0.2 nil))
+         (cfg-q4 (tr/make-tileoptconfig 1 1 64 2 2 1 nil t 1))
+         (args-q4 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x4))
+                        (sim/sim-arg-slice 'u32 (buf-u32 w4))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list s4))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make n4 0.0))
+                        (sim/sim-arg-scalar 'i32 n4)
+                        (sim/sim-arg-scalar 'i32 k4)
+                        (sim/sim-arg-scalar 'i32 g4)))
+         (eq-q4-80 (assert-ok "q4 K=96 TV sm_80"
+                              (tr/verify-tile-opt-equiv (tr/tile-q4-gemv) cfg-q4 (tr/tile-row-grid n4)
+                                                        args-q4 (list "out") 0.0 'sm_80 2000000)))
+         (eq-q4-90 (assert-ok "q4 K=96 TV sm_90"
+                              (tr/verify-tile-opt-equiv (tr/tile-q4-gemv) cfg-q4 (tr/tile-row-grid n4)
+                                                        args-q4 (list "out") 0.0 'sm_90 2000000)))
+         (_q4-smem (assert-err "q4 SMEM > 48KB rejected"
+                               (tr/compile-tile-kernel (tr/tile-q4-gemv)
+                                                       (tr/make-tileoptconfig 1 1 16384 1 2 1 nil t 1))))
+         ;; tile-paged-attn-decode: seq_len=1, seq_len=0, n_heads=6 != n_kv_heads=2, non-pow2 head_dim=20,
+         ;; oversized grid.x = n_heads + 2 (Bug #5a), non-zero pre-filled out for seq_len=0 (Bug #5b)!
+         (pb 2) (pnh 6) (pnkv 2) (pbsz 4) (pd 20) (pmaxb 2) (pnb 2)
+         (pscale (num/f32-round (f64/ 1.0 (f64sqrt (f64 pd)))))
+         (pq (ramp-f64-loop 0 (fx* (fx* pb pnh) pd) 0.2 nil))
+         (pk (ramp-f64-loop 0 (fx* (fx* (fx* pnb pnkv) pbsz) pd) 0.15 nil))
+         (pv (ramp-f64-loop 0 (fx* (fx* (fx* pnb pnkv) pbsz) pd) 0.3 nil))
+         (pbt (list 1 -1 0 -1))
+         ;; Batch 0 has seq_len=1, Batch 1 has seq_len=0!
+         (psl (list 1 0))
+         (cfg-pa (tr/make-tileoptconfig 1 1 pd 1 2 1 nil t 1))
+         ;; Launch with grid.x = pnh + 2 (8 > 6) AND pre-filled out=99.0 to test Bug #5a and Bug #5b!
+         (grid-pa-over (list (fx+ pnh 2) pb 1))
+         (args-pa (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pq))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pk))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pv))
+                        (sim/sim-arg-slice 'i32 (buf-i32 pbt))
+                        (sim/sim-arg-slice 'i32 (buf-i32 psl))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* (fx* pb pnh) pd) 99.0))
+                        (sim/sim-arg-scalar 'i32 pnh)
+                        (sim/sim-arg-scalar 'i32 pnkv)
+                        (sim/sim-arg-scalar 'i32 pbsz)
+                        (sim/sim-arg-scalar 'i32 pd)
+                        (sim/sim-arg-scalar 'i32 pmaxb)
+                        (sim/sim-arg-scalar 'f32 pscale)))
+         (eq-pa-80 (assert-ok "paged decode D=20 GQA 6:2 sl=1/0 grid-over TV sm_80"
+                              (tr/verify-tile-opt-equiv (tr/tile-paged-attn-decode) cfg-pa grid-pa-over
+                                                        args-pa (list "out") 0.0 'sm_80 3000000)))
+         (eq-pa-90 (assert-ok "paged decode D=20 GQA 6:2 sl=1/0 grid-over TV sm_90"
+                              (tr/verify-tile-opt-equiv (tr/tile-paged-attn-decode) cfg-pa grid-pa-over
+                                                        args-pa (list "out") 0.0 'sm_90 3000000)))
+         (rep-pa (tr/tileequivresult-report-opt eq-pa-80))
+         (r-pa (assert-ok "pa sim run"
+                          (sim/sim-launch (tr/tileequivresult-k-opt eq-pa-80) grid-pa-over args-pa 3000000)))
+         (out-pa (sim/buf-f32-to-list (get (cadr r-pa) "out")))
+         (_pa-smem (assert-err "paged SMEM > 48KB rejected"
+                               (tr/compile-tile-kernel (tr/tile-paged-attn-decode)
+                                                       (tr/make-tileoptconfig 1 1 4096 1 2 1 nil t 1)))))
+    ;; Verify bank-conflict elimination on non-pow2 head_dim=20 (gcd(20,32)=4 -> pad=1 -> gcd(21,32)=1)!
+    (assert-eq "D=20 bank conflicts before == 4" 4 (tr/tileoptreport-pass2-bank-conflicts-before rep-pa))
+    (assert-eq "D=20 bank conflicts after == 1" 1 (tr/tileoptreport-pass2-bank-conflicts-after rep-pa))
+    ;; Batch 1 (seq_len=0) MUST be deterministically 0.0 (not stale 99.0)!
+    (assert-near "Bug#5b sl=0 zeroed out[b=1,h=0,d=0]" 0.0 (list-nth out-pa (fx* pnh pd)) 1e-12)
+    (assert-near "Bug#5b sl=0 zeroed out[b=1,h=5,d=19]" 0.0 (list-nth out-pa (fx- (fx* (fx* pb pnh) pd) 1)) 1e-12)
+    ;; Batch 0 (seq_len=1, phys=1, kv_h=0, slot=0) MUST equal exact V[phys=1, kv_h=0, slot=0, d]!
+    (let ((v-off (fx* (fx* (fx* 1 pnkv) pbsz) pd)))
+      (assert-near "sl=1 equals exact V[0]" (list-nth pv v-off) (list-nth out-pa 0) 1e-6)
+      (assert-near "sl=1 equals exact V[19]" (list-nth pv (fx+ v-off 19)) (list-nth out-pa 19) 1e-6))
+    ;; PTX sm_80 & sm_90 0 spills checks (plus multi-warp D=20 and D=48 > warp-size check!).
+    (let* ((cfg-pa-2w (tr/make-tileoptconfig 1 1 pd 2 2 1 nil t 1))
+           (eq-pa-2w (assert-ok "paged decode D=20 2-warp TV sm_80"
+                                (tr/verify-tile-opt-equiv (tr/tile-paged-attn-decode) cfg-pa-2w grid-pa-over
+                                                          args-pa (list "out") 0.0 'sm_80 3000000)))
+           (d48 48)
+           (pq48 (ramp-f64-loop 0 (fx* 2 d48) 0.2 nil))
+           (pk48 (ramp-f64-loop 0 (fx* 2 d48) 0.15 nil))
+           (pv48 (ramp-f64-loop 0 (fx* 2 d48) 0.3 nil))
+           (cfg-pa-48 (tr/make-tileoptconfig 1 1 d48 1 2 1 nil t 1))
+           (args-pa-48 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pq48))
+                             (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pk48))
+                             (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list pv48))
+                             (sim/sim-arg-slice 'i32 (buf-i32 (list 0)))
+                             (sim/sim-arg-slice 'i32 (buf-i32 (list 1)))
+                             (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* 2 d48) 0.0))
+                             (sim/sim-arg-scalar 'i32 2)
+                             (sim/sim-arg-scalar 'i32 1)
+                             (sim/sim-arg-scalar 'i32 2)
+                             (sim/sim-arg-scalar 'i32 d48)
+                             (sim/sim-arg-scalar 'i32 1)
+                             (sim/sim-arg-scalar 'f32 (num/f32-round (f64/ 1.0 (f64sqrt (f64 d48)))))))
+           (eq-pa-48 (assert-ok "paged decode D=48 MQA 2:1 TV sm_90"
+                                (tr/verify-tile-opt-equiv (tr/tile-paged-attn-decode) cfg-pa-48 (list 2 1 1)
+                                                          args-pa-48 (list "out") 0.0 'sm_90 3000000)))
+           (rep-48 (tr/tileequivresult-report-opt eq-pa-48)))
+      (assert-eq "D=48 bank conflicts before == 16" 16 (tr/tileoptreport-pass2-bank-conflicts-before rep-48))
+      (assert-eq "D=48 bank conflicts after == 1" 1 (tr/tileoptreport-pass2-bank-conflicts-after rep-48))
+      (check-ptxas-optional! tmpdir "r4_pa_2w_80" (tr/tileequivresult-ptx-opt eq-pa-2w) 'sm_80)
+      (check-ptxas-optional! tmpdir "r4_pa_48_90" (tr/tileequivresult-ptx-opt eq-pa-48) 'sm_90))
+    (check-ptxas-optional! tmpdir "r4_q8_80" (tr/tileequivresult-ptx-opt eq-q8-80) 'sm_80)
+    (check-ptxas-optional! tmpdir "r4_q8_90" (tr/tileequivresult-ptx-opt eq-q8-90) 'sm_90)
+    (check-ptxas-optional! tmpdir "r4_q4_80" (tr/tileequivresult-ptx-opt eq-q4-80) 'sm_80)
+    (check-ptxas-optional! tmpdir "r4_q4_90" (tr/tileequivresult-ptx-opt eq-q4-90) 'sm_90)
+    (check-ptxas-optional! tmpdir "r4_pa_80" (tr/tileequivresult-ptx-opt eq-pa-80) 'sm_80)
+    (check-ptxas-optional! tmpdir "r4_pa_90" (tr/tileequivresult-ptx-opt eq-pa-90) 'sm_90)
+    (print "  [PASS] Section 3: quant & triton Q4/Q8/Paged regressions and edge cases")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: recsys.aln regressions & edge cases
+;; ---------------------------------------------------------------------------
+
+;; Verify EmbeddingBag empty/OOB, BCEWithLogits +/-Inf & 0.0 (Bug #6), RowWiseAdagrad/Adagrad/clamp/l2 (Bug #7).
+(def- test-recsys-adversarial! () -> bool (!io !try)
+  (let ((pinf (num/f64-inf))
+        (ninf (num/f64-ninf))
+        (nan (num/f64-nan)))
+    ;; 4a. EmbeddingBag: all-empty bags (fwd + AD), mixed empty/non-empty bags, OOB negative & >= V indices.
+    (let* ((tbl (ten/tensor-from-f32-list '(3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+           (empty-bag (rec/jagged-bag-from-offsets '(0 0 0) '() nil))
+           (y-esum (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'sum)))
+           (y-emean (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean)))
+           (g-empty (ten/ml-eval-pure
+                      (ag/grad (lambda ((t0 ten/Tensor)) -> ten/Tensor
+                                 (ops/t-sum (rec/embedding-bag-fwd t0 empty-bag 'mean) nil nil))
+                               tbl)))
+           (mix-bag (rec/jagged-bag-from-offsets '(0 0 2 2) '(0 2) nil))
+           (y-mmean (ten/ml-eval-pure (rec/embedding-bag-fwd tbl mix-bag 'mean)))
+           (oob-neg (rec/jagged-bag-from-offsets '(0 1) '(-1) nil))
+           (oob-hi (rec/jagged-bag-from-offsets '(0 1) '(3) nil)))
+      (assert-eq "all-empty sum zeros" (list 0.0 0.0 0.0 0.0) (ten/tensor-to-list y-esum))
+      (assert-eq "all-empty mean zeros" (list 0.0 0.0 0.0 0.0) (ten/tensor-to-list y-emean))
+      (assert-eq "all-empty AD zero grad" (list 0.0 0.0 0.0 0.0 0.0 0.0) (ten/tensor-to-list g-empty))
+      ;; Bag 0 empty -> [0,0], Bag 1 mean([1,2],[5,6]) -> [3,4], Bag 2 empty -> [0,0].
+      (assert-near "mix bag0[0]" 0.0 (list-nth (ten/tensor-to-list y-mmean) 0) 1e-6)
+      (assert-near "mix bag1[0]" 3.0 (list-nth (ten/tensor-to-list y-mmean) 2) 1e-6)
+      (assert-near "mix bag1[1]" 4.0 (list-nth (ten/tensor-to-list y-mmean) 3) 1e-6)
+      (assert-near "mix bag2[1]" 0.0 (list-nth (ten/tensor-to-list y-mmean) 5) 1e-6)
+      (assert-raises! "OOB negative index" (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd tbl oob-neg 'sum))))
+      (assert-raises! "OOB >= V index" (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd tbl oob-hi 'sum)))))
+
+    ;; 4b. REGRESSION Bug #6: BCEWithLogits +/-Inf, 0.0, NaN, extreme finite logits (forward AND reverse AD!).
+    (let* ((x-inf (ten/tensor-from-f64-list '(4) (list pinf ninf pinf ninf)))
+           (y-inf (ten/tensor-from-f64-list '(4) (list 1.0 0.0 0.0 1.0)))
+           (l-inf (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-inf y-inf nil 'none))))
+           (g-inf (ten/tensor-to-list
+                    (ten/ml-eval-pure
+                      (ag/grad (lambda ((x ten/Tensor)) -> ten/Tensor
+                                 (rec/bce-with-logits x y-inf nil 'sum))
+                               x-inf))))
+           (x-zero (ten/tensor-from-f64-list '(3) (list 0.0 0.0 0.0)))
+           (y-zero (ten/tensor-from-f64-list '(3) (list 0.0 1.0 0.3)))
+           (l-zero (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-zero y-zero nil 'none))))
+           (g-zero (ten/tensor-to-list
+                     (ten/ml-eval-pure
+                       (ag/grad (lambda ((x ten/Tensor)) -> ten/Tensor
+                                  (rec/bce-with-logits x y-zero nil 'sum))
+                                x-zero))))
+           (x-ext (ten/tensor-from-f64-list '(2) (list 500.0 -500.0)))
+           (y-ext (ten/tensor-from-f64-list '(2) (list 1.0 0.0)))
+           (l-ext (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-ext y-ext nil 'none))))
+           (x-nan (ten/tensor-from-f64-list '(1) (list nan)))
+           (y-nan (ten/tensor-from-f64-list '(1) (list 1.0)))
+           (l-nan (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-nan y-nan nil 'none)))))
+      ;; Forward on +/-Inf: (+Inf,1)->0, (-Inf,0)->0, (+Inf,0)->+Inf, (-Inf,1)->+Inf!
+      (assert-near "Bug#6 BCE(+Inf, 1.0) == 0.0" 0.0 (list-nth l-inf 0) 1e-12)
+      (assert-near "Bug#6 BCE(-Inf, 0.0) == 0.0" 0.0 (list-nth l-inf 1) 1e-12)
+      (assert-true "Bug#6 BCE(+Inf, 0.0) == +Inf" (f64= (list-nth l-inf 2) pinf))
+      (assert-true "Bug#6 BCE(-Inf, 1.0) == +Inf" (f64= (list-nth l-inf 3) pinf))
+      ;; Backward on +/-Inf: sigmoid(x) - y = [0, 0, 1, -1]!
+      (assert-near "Bug#6 dBCE(+Inf, 1.0) == 0.0" 0.0 (list-nth g-inf 0) 1e-12)
+      (assert-near "Bug#6 dBCE(-Inf, 0.0) == 0.0" 0.0 (list-nth g-inf 1) 1e-12)
+      (assert-near "Bug#6 dBCE(+Inf, 0.0) == 1.0" 1.0 (list-nth g-inf 2) 1e-12)
+      (assert-near "Bug#6 dBCE(-Inf, 1.0) == -1.0" -1.0 (list-nth g-inf 3) 1e-12)
+      ;; Forward and backward at x == 0.0: loss == ln(2), grad == 0.5 - y!
+      (assert-near "BCE(0, 0) == ln(2)" (mp/log 2.0) (list-nth l-zero 0) 1e-12)
+      (assert-near "dBCE(0, 0) == 0.5" 0.5 (list-nth g-zero 0) 1e-12)
+      (assert-near "dBCE(0, 1) == -0.5" -0.5 (list-nth g-zero 1) 1e-12)
+      (assert-near "dBCE(0, 0.3) == 0.2" 0.2 (list-nth g-zero 2) 1e-12)
+      ;; Extreme finite +/-500: exact 0.0!
+      (assert-near "BCE(+500, 1) == 0.0" 0.0 (list-nth l-ext 0) 1e-12)
+      (assert-near "BCE(-500, 0) == 0.0" 0.0 (list-nth l-ext 1) 1e-12)
+      ;; NaN propagates NaN.
+      (assert-true "BCE(NaN, 1) is NaN" (num/f64-nan-p (list-nth l-nan 0)))
+      ;; f32 +/-Inf parity check as well.
+      (let* ((xf32 (ten/tensor-from-f32-list '(2) (list pinf ninf)))
+             (yf32 (ten/tensor-from-f32-list '(2) (list 1.0 0.0)))
+             (lf32 (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits xf32 yf32 nil 'none)))))
+        (assert-near "Bug#6 f32 BCE(+Inf, 1) == 0" 0.0 (list-nth lf32 0) 1e-6)
+        (assert-near "Bug#6 f32 BCE(-Inf, 0) == 0" 0.0 (list-nth lf32 1) 1e-6)))
+
+    ;; 4c. REGRESSION Bug #7: RowWiseAdagrad / Adagrad zero-grad, eps underflow, NaN/Inf, rank-3, t-clamp, l2-normalize.
+    (let* ((p2 (ten/tensor-from-f32-list '(2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+           (g2 (ten/tensor-from-f32-list '(2 3) (list 0.0 0.0 0.0 1.0 -1.0 2.0)))
+           (st0 (rec/rowwise-adagrad-init p2 0.0))
+           (step1 (rec/rowwise-adagrad-step p2 g2 st0 0.1 0.0 0.0 1e-10))
+           (p2-new (ten/tensor-to-list (ten/ml-eval-pure (car step1))))
+           (s2-new (ten/tensor-to-list (ten/ml-eval-pure (rec/adagradstate-sums (cdr step1)))))
+           ;; Rank-3 parameter (2, 2, 2) must work cleanly in RowWiseAdagrad (Bug #7a)!
+           (p3 (ten/tensor-from-f32-list '(2 2 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+           (g3 (ten/tensor-from-f32-list '(2 2 2) (list 0.0 0.0 1.0 1.0 0.0 0.0 2.0 0.0)))
+           (st3 (rec/rowwise-adagrad-init p3 0.0))
+           (step3 (rec/rowwise-adagrad-step p3 g3 st3 0.1 0.0 0.0 1e-8))
+           (p3-new (ten/tensor-to-list (ten/ml-eval-pure (car step3))))
+           ;; f64 with tiny eps=1e-50 and zero-grad succeeds cleanly without NaN!
+           (p64 (ten/tensor-from-f64-list '(2 2) (list 1.0 2.0 3.0 4.0)))
+           (g64 (ten/tensor-from-f64-list '(2 2) (list 0.0 0.0 0.0 0.0)))
+           (st64 (rec/rowwise-adagrad-init p64 0.0))
+           (step64 (rec/rowwise-adagrad-step p64 g64 st64 0.1 0.0 0.0 1e-50))
+           (p64-new (ten/tensor-to-list (ten/ml-eval-pure (car step64)))))
+      ;; Row 0 had zero grad -> exact unchanged values [1.0, 2.0, 3.0] and accumulator 0.0!
+      (assert-near "zero-grad row0[0]" 1.0 (list-nth p2-new 0) 1e-12)
+      (assert-near "zero-grad row0[2]" 3.0 (list-nth p2-new 2) 1e-12)
+      (assert-near "zero-grad acc0 == 0" 0.0 (list-nth s2-new 0) 1e-12)
+      ;; Rank-3 accumulator shape == '(2 2 1) and row (0,0) unchanged!
+      (assert-eq "Bug#7a rank-3 acc shape" '(2 2 1) (ten/tensor-shape (rec/adagradstate-sums st3)))
+      (assert-near "Bug#7a rank-3 zero-grad slice unchanged" 1.0 (list-nth p3-new 0) 1e-12)
+      ;; f64 tiny eps preserves zero-grad row cleanly.
+      (assert-near "f64 tiny eps zero-grad" 1.0 (list-nth p64-new 0) 1e-12)
+      ;; Bug #7b/c/d fail-closed checks:
+      (assert-raises! "Bug#7b rowwise init-acc NaN" (lambda () (rec/rowwise-adagrad-init p2 nan)))
+      (assert-raises! "Bug#7b rowwise init-acc +Inf" (lambda () (rec/rowwise-adagrad-init p2 pinf)))
+      (assert-raises! "Bug#7b adagrad init-acc NaN" (lambda () (rec/adagrad-init p2 nan)))
+      (assert-raises! "Bug#7c rowwise f32 eps underflow"
+                      (lambda () (rec/rowwise-adagrad-step p2 g2 st0 0.1 0.0 0.0 1e-50)))
+      (assert-raises! "Bug#7c adagrad f32 eps underflow"
+                      (lambda () (rec/adagrad-step p2 g2 (rec/adagrad-init p2 0.0) 0.1 0.0 0.0 1e-50)))
+      (assert-raises! "Bug#7c rowwise lr +Inf"
+                      (lambda () (rec/rowwise-adagrad-step p2 g2 st0 pinf 0.0 0.0 1e-8)))
+      (assert-raises! "Bug#7c rowwise eps +Inf"
+                      (lambda () (rec/rowwise-adagrad-step p2 g2 st0 0.1 0.0 0.0 pinf)))
+      (assert-raises! "Bug#7d t-clamp NaN lo" (lambda () (rec/t-clamp p2 nan 1.0)))
+      (assert-raises! "Bug#7d t-clamp NaN hi" (lambda () (rec/t-clamp p2 0.0 nan)))
+      (assert-raises! "Bug#7d l2-normalize f32 eps underflow" (lambda () (rec/l2-normalize p2 1e-50)))
+      (assert-raises! "Bug#7d l2-normalize eps +Inf" (lambda () (rec/l2-normalize p2 pinf))))
+    (print "  [PASS] Section 4: recsys EmbeddingBag, BCEWithLogits, and RowWiseAdagrad regressions")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Execute all Round-4 adversarial and regression checks and print M9_BUG_SWARM_R4_ALL_PASSED.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m9-bug-r4"))
+         (res
+          (xa-try
+            (lambda ()
+              (test-kv-pager-adversarial!)
+              (test-sampling-and-spec-adversarial!)
+              (test-quant-and-triton-adversarial! tmpdir)
+              (test-recsys-adversarial!)
+              0))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn
+        (print "M9_BUG_SWARM_R4_ALL_PASSED")
+        0)
+      (error (cat "M9_BUG_SWARM_R4 FAILED: " (format-sexp res))))))

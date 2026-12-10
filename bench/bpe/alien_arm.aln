@@ -1,0 +1,69 @@
+;;; Native benchmark arm: the same model and raw framed UTF-8 used by all other runtimes.
+(import bpe :as b)
+(import bpe_pretok :as pre)
+(import result :as res)
+
+;; Fails the benchmark if any library operation cannot produce a verified result.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err why) (error why))))
+
+;; Each u32-framed input is a separate document, even if it ends mid-sentence.
+(def- docs ((s str) (i i64) (rows (list str))) -> (vec str)
+  (if (fx= i (len s)) (apply vec (reverse rows))
+    (let* ((start (fx+ i 4)) (end (fx+ start (bytes-u32-at s i))))
+      (docs s end (cons (sub s start end) rows)))))
+
+;; Single-core setup does not use pmap-vec, even under an eight-CPU affinity mask.
+(def- encode-serial ((m b/BpeModel) (v (vec str)) (i i64) (out (list i32-vec))) -> (vec i32-vec)
+  (if (fx= i (len v)) (apply vec (reverse out))
+    (encode-serial m v (fx+ i 1) (cons (ok (b/bpe-encode m (at v i))) out))))
+
+;; Serializes output in canonical little-endian ID order, outside the measured interval.
+(def- write-ids ((v i32-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (len v)) out
+    (write-ids v (fx+ i 1) (strbuf-push-u32! out (i32-vec-ref v i)))))
+
+;; Concatenates the document ID arrays in fixture order without retaining multiple output copies.
+(def- write-rows ((v (vec i32-vec)) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len v)) (strbuf-to-str out)
+    (write-rows v (fx+ i 1) (write-ids (at v i) 0 out))))
+
+;; Reports decimal MB/s from an in-process monotonic timer, rather than dispatch or startup wall time.
+(def- speed ((n i64) (elapsed i64)) -> str
+  (str (f64/ (f64* (f64 n) 1000.0) (f64 elapsed))))
+
+;; Packs a repeating, deterministic one-million-ID decode fixture outside timing.
+(def- repeated ((initial i32-vec) (i i64) (n i64) (v !i32-vec)) -> i32-vec
+  (if (fx= i n) v
+    (repeated initial (fx+ i 1) n (i32-vec-set v i (i32-vec-ref initial (fxmod i (len initial)))))))
+
+;; Benchmarks one million IDs, including allocation and validation but excluding input preparation.
+(def- decode ((m b/BpeModel) (first str) (dir str) (action str)) -> str (!io !fs)
+  (let* ((ids (repeated (ok (b/bpe-encode m first)) 0 1000000 (i32-vec-make 1000000 0)))
+         (start (sys-time-ns)) (text (ok (b/bpe-decode-bytes m ids))) (end (sys-time-ns)))
+    (if (equal action "verify-decode")
+      (if (bytes-write-file text (cat dir "/" "alien-decode-1.ids") 384) "decode verified" (error "decode write failed"))
+      (speed (len text) (fx- end start)))))
+
+;; Trains a new model and confirms the requested vocabulary size outside timing.
+(def- train ((dir str)) -> str (!io !fs-ro)
+  (let* ((text (read-file (cat dir "/" "training.txt"))) (start (sys-time-ns))
+         (m (ok (b/bpe-train text 4096 (pre/Cl100k) (b/bpe-default-limits)))) (end (sys-time-ns))
+         (wire (ok (b/bpe-encode-binary m))))
+    (if (fx= (bytes-u32-at wire 16) 4096) (speed (len text) (fx- end start))
+      (error (cat "training corpus exhausted at vocab " (str (bytes-u32-at wire 16)))))))
+
+;; Loads the model and fixture before entering the encode/decode timer.
+(def main ((dir str) (cores i64) (action str)) -> str (!io !fs-ro !fs)
+  (if (equal action "train") (train dir)
+    (let* ((m (ok (b/bpe-load-tiktoken (read-file (cat dir "/" "cl100k.tiktoken")) (pre/Cl100k) (b/bpe-default-limits))))
+           (rows (docs (read-file (cat dir "/" "corpus.bin")) 0 nil)))
+      (cond ((or (equal action "decode") (equal action "verify-decode")) (decode m (at rows 0) dir action))
+            (t (let* ((_warm (if (fx= cores 8) (ok (b/bpe-encode-batch m (vec "a" "b" "c" "d" "e" "f" "g" "h") (b/Ordinary))) (vec)))
+                      (start (sys-time-ns))
+                      (out (if (fx= cores 1) (encode-serial m rows 0 nil) (ok (b/bpe-encode-batch m rows (b/Ordinary)))))
+                      (end (sys-time-ns)))
+                 (if (equal action "verify")
+                   (if (bytes-write-file (write-rows out 0 (strbuf-new 1048576))
+                         (cat dir "/" (cat "alien-" (str cores) ".ids")) 384) "encode verified" (error "ID write failed"))
+                   (speed 4194304 (fx- end start)))))))))

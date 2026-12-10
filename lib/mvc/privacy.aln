@@ -1,0 +1,292 @@
+;;; lib/mvc/privacy.aln -- Pure Universal AlienMVC Privacy Gate & SyncDelta Guard
+;;; 100% pure (--caps none --strict-types), wasm32-web clean, zero !dyn, zero !actors,
+;;; ZERO dw.* and ZERO ml.* dependencies (strictly Level-2 modularity), Wave R0 compliant.
+
+(module mvc.privacy
+  (export
+    mvc-privacy-require-owner
+    mvc-privacy-load-subject-meta-for-row
+    mvc-privacy-load-subject-meta-for-erasure
+    mvc-privacy-project-row
+    mvc-privacy-audit-sink
+    mvc-privacy-guard-sync-delta)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import mvc.sync :as sy)
+  (import privacy.policy :as pol)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Authoritative Owner & SubjectMeta Loaders (Never Trust Client Payload)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Uniform authenticated-owner guard matching extracted Lean Theorem P1.
+  (def mvc-privacy-require-owner ((viewer pol/ViewerAuth) (owner-id i64)) -> (res/Result bool str)
+    (let ((vid (pol/viewerauth-viewer-id viewer)))
+      (if (and (pol/privacy-valid-id-p vid) (pol/privacy-valid-id-p owner-id) (fx= vid owner-id))
+        (res/Ok t)
+        (res/Err "mvc-privacy: owner authorization required"))))
+
+  ;; Look up whether subject-id is present in table 65510 `_privacy_erased_subjects`.
+  (def- snap-subject-erased-p ((snap st/DbSnap) (subject-id i64)) -> bool
+    (if (not (pol/privacy-valid-id-p subject-id))
+      nil
+      (match (st/db-table-by-id snap 65510)
+        ((res/Err _) nil)
+        ((res/Ok _) (not (null (st/db-pk-range snap 65510 subject-id subject-id 1)))))))
+
+  ;; Extract i64 column from a DbRow (returns default on type/index mismatch).
+  (def- dbrow-i64-or ((r dbt/DbRow) (idx i64) (dft i64)) -> i64
+    (let ((vals (dbt/dbrow-vals r)))
+      (if (or (fx< idx 0) (fx>= idx (len vals)))
+        dft
+        (match (at vals idx) ((dbt/DbInt v) v) (_ dft)))))
+
+  ;; Find a column ordinal by name in a TableSchema (-1 if absent).
+  (def- find-col-idx ((cols (list dbt/ColDef)) (name str) (idx i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (dbt/coldef-name (car cols)) name) idx)
+      (t (find-col-idx (cdr cols) name (fx+ idx 1)))))
+
+  ;; Load (consent_mask . consent_epoch) from owner's authoritative UserAccount row in snap.
+  (def- load-user-consent ((snap st/DbSnap) (user-table-id i64)
+                           (consent-col-idx i64) (epoch-col-idx i64) (owner-id i64)) -> (pair i64 i64)
+    (if (or (fx< user-table-id 0) (not (pol/privacy-valid-id-p owner-id)))
+      (cons 0 0)
+      (match (st/db-table-by-id snap user-table-id)
+        ((res/Err _) (cons 0 0))
+        ((res/Ok _)
+         (let ((rows (st/db-pk-range snap user-table-id owner-id owner-id 1)))
+           (if (null rows)
+             (cons 0 0)
+             (cons (dbrow-i64-or (car rows) consent-col-idx 0)
+                   (dbrow-i64-or (car rows) epoch-col-idx 0))))))))
+
+  ;; Authoritatively load SubjectMeta directly from DB row at (table-id, pk) and user table.
+  ;; NEVER trusts owner-id or consent-mask supplied by a client or delta payload.
+  (def mvc-privacy-load-subject-meta-for-row ((snap st/DbSnap) (table-id i64) (pk i64)
+                                              (owner-field str) (user-table-id i64)
+                                              (consent-col-idx i64) (epoch-col-idx i64))
+      -> (res/Result pol/SubjectMeta str)
+    (match (st/db-table-by-id snap table-id)
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok td)
+       (let ((oidx (find-col-idx (dbt/tableschema-cols (st/tabledata-schema td)) owner-field 0)))
+         (if (fx< oidx 0)
+           (res/Err (cat "mvc-privacy: owner-field '" owner-field "' absent in table schema"))
+           (let ((rows (st/db-pk-range snap table-id pk pk 1)))
+             (if (null rows)
+               (res/Err "mvc-privacy: target row not found in authoritative snapshot")
+               (let ((oid (dbrow-i64-or (car rows) oidx 0)))
+                 (if (not (pol/privacy-valid-id-p oid))
+                   (res/Err "mvc-privacy: invalid owner-id in authoritative row")
+                   (let ((ce (load-user-consent snap user-table-id consent-col-idx epoch-col-idx oid))
+                         (er (snap-subject-erased-p snap oid)))
+                     (res/Ok (pol/make-subjectmeta oid (car ce) (cdr ce) er))))))))))))
+
+  ;; True iff decoded target object el stores exactly the fixnum want under key k: two distinct fallbacks expose a
+  ;; missing key (which never matches) and fixnump rejects floats.
+  (def- (target-field-is-p v) ((el v) (k str) (want i64)) -> bool
+    (let ((a (json/get-int el k 0)) (b (json/get-int el k 1)))
+      (and (fixnump a) (fixnump b) (fx= a b) (fx= a want))))
+
+  ;; Check whether decoded JSON targets array contains exact (table-id, pk), for any fixnum PK (including negative).
+  (def- (targets-vec-has-p v) ((xs (vec v)) (i i64) (n i64) (tid i64) (pk i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((el (at xs i)))
+        (if (and (mapp el)
+                 (target-field-is-p el "t" tid)
+                 (target-field-is-p el "k" pk))
+          t
+          (targets-vec-has-p xs (fx+ i 1) n tid pk)))))
+
+  ;; Authoritatively bind a post-erasure delete (after OLTP row removal) to committed journal
+  ;; intent-id in table 65511 `_privacy_cleanup_journal`.
+  (def mvc-privacy-load-subject-meta-for-erasure ((snap st/DbSnap) (intent-id i64)
+                                                  (table-id i64) (pk i64))
+      -> (res/Result pol/SubjectMeta str)
+    (match (st/db-table-by-id snap 65511)
+      ((res/Err _) (res/Err "mvc-privacy: cleanup journal table 65511 missing"))
+      ((res/Ok _)
+       (let ((rows (st/db-pk-range snap 65511 intent-id intent-id 1)))
+         (if (null rows)
+           (res/Err "mvc-privacy: cleanup journal intent not found")
+           (let* ((r (car rows))
+                  (sid (dbrow-i64-or r 1 0))
+                  (kind (match (at (dbt/dbrow-vals r) 2) ((dbt/DbText s) s) (_ "")))
+                  (ep (dbrow-i64-or r 3 0))
+                  (tjson (match (at (dbt/dbrow-vals r) 5) ((dbt/DbText s) s) (_ "")))
+                  (parsed (json/parse-unique tjson)))
+             (if (and (equal kind "erasure")
+                      (car parsed) (vecp (cdr parsed))
+                      (pol/privacy-valid-id-p sid)
+                      (targets-vec-has-p (cdr parsed) 0 (len (cdr parsed)) table-id pk))
+               (res/Ok (pol/make-subjectmeta sid 0 ep t))
+               (res/Err "mvc-privacy: target (table-id, pk) not authorized by erasure intent"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Row Projection & Preflight Sink Audit
+  ;; ---------------------------------------------------------------------------
+
+  ;; Project an authoritative row-map for interactive UI/API (`PURP-CORE` fixed by sink).
+  ;; Fails closed if subject is erased OR if row-map[policy.owner-field] mismatches SubjectMeta.
+  (def mvc-privacy-project-row ((policy pol/PrivacyPolicy) (viewer pol/ViewerAuth)
+                                (smeta pol/SubjectMeta) (row-map (map str str)))
+      -> (res/Result (map str str) str)
+    (let ((row-oid (pol/privacy-extract-owner-id policy row-map))
+          (meta-oid (pol/subjectmeta-owner-id smeta)))
+      (cond
+        ((pol/subjectmeta-erased smeta)
+         (res/Err "mvc-privacy: subject erased"))
+        ((or (not (pol/privacy-valid-id-p row-oid)) (not (fx= row-oid meta-oid)))
+         (res/Err "mvc-privacy: authoritative owner-field missing or mismatched"))
+        (t
+         (res/Ok (pol/privacy-project-map
+                   policy viewer (pol/PURP-CORE) (pol/subjectmeta-consent-mask smeta) row-map))))))
+
+  ;; Evaluate one field against a normative sink-kind.
+  (def- sink-allows-field-p ((policy pol/PrivacyPolicy) (sink-kind sym) (field str)) -> bool
+    (let ((r (pol/privacy-policy-find-rule policy field)))
+      (if (null r)
+        nil
+        (let ((vis (pol/fieldprivacyrule-vis r))
+              (ap (pol/fieldprivacyrule-purposes r)))
+          (cond
+            ((or (eq sink-kind 'public-view) (eq sink-kind 'public-sync))
+             (pol/privacy-public-sink-allowed-core vis ap 0 (pol/PURP-CORE) 0))
+            ((eq sink-kind 'owner-view)
+             (and (or (fx= vis 0) (fx= vis 1) (fx= vis 2) (fx= vis 3))
+                  (pol/privacy-purpose-ok ap (pol/PURP-CORE))))
+            ((eq sink-kind 'warehouse-cdc)
+             (pol/privacy-shared-export-allowed-core vis ap 0 (pol/PURP-ANALYTICS) 0))
+            ((eq sink-kind 'ml-ranking)
+             (pol/privacy-shared-export-allowed-core vis ap 0 (pol/PURP-ML-RANKING) 0))
+            ((eq sink-kind 'ml-training)
+             (pol/privacy-shared-export-allowed-core vis ap 0 (pol/PURP-ML-TRAINING) 0))
+            ((eq sink-kind 'ai-prompt)
+             (pol/privacy-shared-export-allowed-core vis ap 0 (pol/PURP-AI-ASSIST) 0))
+            ((eq sink-kind 'ai-prompt-owner)
+             (and (or (fx= vis 0) (fx= vis 1) (fx= vis 2) (fx= vis 3))
+                  (pol/privacy-purpose-ok ap (pol/PURP-AI-ASSIST))))
+            (t nil))))))
+
+  ;; Loop checking every declared sink field against policy (returning first offending field).
+  (def- audit-sink-loop ((policy pol/PrivacyPolicy) (sink-kind sym) (fields (list str)))
+      -> (res/Result bool str)
+    (if (null fields)
+      (res/Ok t)
+      (let ((f (car fields)))
+        (if (sink-allows-field-p policy sink-kind f)
+          (audit-sink-loop policy sink-kind (cdr fields))
+          (res/Err (cat "mvc-privacy-audit: field '" f "' in policy '"
+                        (pol/privacypolicy-name policy)
+                        "' is not allowed for sink"))))))
+
+  ;; Startup / compile-time sink audit rejecting views, CDC, ML features, or AI prompts
+  ;; that attempt to read an unauthorized or private field.
+  (def mvc-privacy-audit-sink ((policy pol/PrivacyPolicy) (sink-kind sym) (fields (list str)))
+      -> (res/Result bool str)
+    (if (null fields)
+      (res/Err "mvc-privacy-audit: fields list must be non-empty")
+      (audit-sink-loop policy sink-kind fields)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. SyncDelta Guard: Model-Keyed Parse-Filter-Reserialize + Audience Binding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reject nested objects or arrays in flat SyncDelta payload JSON maps.
+  (def- (validate-flat-json-loop v) ((ks (list str)) (m (map str v))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let ((val (get m (car ks))))
+        (cond
+          ((mapp val) (res/Err (cat "sync-privacy: nested object disallowed at key '" (car ks) "'")))
+          ((vecp val) (res/Err (cat "sync-privacy: nested array disallowed at key '" (car ks) "'")))
+          (t (validate-flat-json-loop (cdr ks) m))))))
+
+  ;; Extract owner-id directly from parsed JSON scalar map (accepts i64 or canonical decimal str).
+  (def- (json-owner-id v) ((m (map str v)) (owner-field str)) -> i64
+    (if (not (has m owner-field))
+      0
+      (let ((val (get m owner-field)))
+        (cond
+          ((fixnump val) (if (pol/privacy-valid-id-p val) val 0))
+          ((stringp val)
+           (let ((p (pol/privacy-parse-canonical-id val)))
+             (if (null p) 0 p)))
+          (t 0)))))
+
+  ;; Filter parsed JSON object keys through the extracted kernel and rebuild a fresh map.
+  (def- (filter-json-obj-loop v) ((ks (list str)) (m (map str v)) (policy pol/PrivacyPolicy)
+                                  (is-public bool) (viewer pol/ViewerAuth) (owner-id i64)
+                                  (consent-mask i64) (acc (map str v))) -> (map str v)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (ok (if is-public
+                   (pol/privacy-can-public-sink policy k (pol/PURP-CORE) consent-mask)
+                   (pol/privacy-can-read-field policy k viewer owner-id (pol/PURP-CORE) consent-mask))))
+        (filter-json-obj-loop
+          (cdr ks) m policy is-public viewer owner-id consent-mask
+          (if ok (put acc k (get m k)) acc)))))
+
+  ;; Rebuild a validated SyncDelta carrying a freshly serialized safe payload-json.
+  (def- delta-with-payload ((d sy/SyncDelta) (payload str)) -> (res/Result sy/SyncDelta str)
+    (sy/sync-delta-make (sy/syncdelta-channel d) (sy/syncdelta-seq d) (sy/syncdelta-db-gen d)
+                        (sy/syncdelta-model d) (sy/syncdelta-op d) (sy/syncdelta-pk d)
+                        (sy/syncdelta-actor-id d) payload))
+
+  ;; Guard a SyncDelta on publish or delivery:
+  ;;   1. Looks up PrivacyPolicy strictly by (syncdelta-model delta) in policy-registry.
+  ;;   2. Rejects unknown channel-audience (must be 'public-channel or 'owner-channel).
+  ;;   3. Independent owner-channel audience gate: viewer == subject-meta.owner-id BEFORE fields.
+  ;;   4. Handles 'delete cleanly (verifying delete authority -> payload-json = "{}").
+  ;;   5. For 'put/'set-state: parses once via parse-unique (rejecting duplicate/unicode keys
+  ;;      and nested containers), checks owner-id == subject-meta.owner-id, filters keys,
+  ;;      and RE-SERIALIZES fresh canonical JSON (never forwarding raw input bytes).
+  (def mvc-privacy-guard-sync-delta ((policy-registry (map str pol/PrivacyPolicy))
+                                     (delta sy/SyncDelta) (channel-audience sym)
+                                     (viewer pol/ViewerAuth) (smeta pol/SubjectMeta)
+                                     (delete-authorized bool))
+      -> (res/Result sy/SyncDelta str)
+    (let ((mdl (sy/syncdelta-model delta))
+          (op (sy/syncdelta-op delta))
+          (vid (pol/viewerauth-viewer-id viewer))
+          (oid (pol/subjectmeta-owner-id smeta)))
+      (cond
+        ((not (or (eq channel-audience 'public-channel) (eq channel-audience 'owner-channel)))
+         (res/Err "sync-privacy: invalid channel-audience"))
+        ((not (has policy-registry mdl))
+         (res/Err (cat "sync-privacy: unknown model '" mdl "' in policy registry")))
+        ((and (eq channel-audience 'owner-channel)
+              (not (and (pol/privacy-valid-id-p vid) (pol/privacy-valid-id-p oid) (fx= vid oid))))
+         (res/Err "sync-privacy: viewer not authorized for owner-channel"))
+        ((eq op 'delete)
+         (if (not delete-authorized)
+           (res/Err "sync-privacy: delete delta lacks authoritative owner or erasure authority")
+           (delta-with-payload delta "{}")))
+        ((pol/subjectmeta-erased smeta)
+         (res/Err "sync-privacy: subject erased; non-delete delta blocked"))
+        (t
+         (let* ((pol (get policy-registry mdl))
+                (parsed (json/parse-unique (sy/syncdelta-payload-json delta))))
+           (if (not (and (car parsed) (mapp (cdr parsed))))
+             (res/Err "sync-privacy: malformed, duplicate-key, or non-object JSON payload")
+             (let ((m (cdr parsed)))
+               (match (validate-flat-json-loop (map-keys m) m)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (let ((poid (json-owner-id m (pol/privacypolicy-owner-field pol))))
+                    (if (or (not (pol/privacy-valid-id-p poid)) (not (fx= poid oid)))
+                      (res/Err "sync-privacy: delta payload owner-field missing or mismatched")
+                      (let* ((is-pub (eq channel-audience 'public-channel))
+                             (kept (filter-json-obj-loop
+                                     (map-keys m) m pol is-pub viewer oid
+                                     (pol/subjectmeta-consent-mask smeta) (map)))
+                             (clean-json (json/stringify kept)))
+                        (delta-with-payload delta clean-json)))))))))))))
+)

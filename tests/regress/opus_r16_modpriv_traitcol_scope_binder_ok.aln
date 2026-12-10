@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 review MEDIUM-2: only a call of a free name can be captured, so a module may name a parameter, a `let` or
+;; `match` binder, or a quoted datum after a top-level trait method and still compile; a module that defines the name
+;; without calling it, or calls it through a qualified alias, is fine too.
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(module mb (export bar twice) (def bar ((x i64)) -> i64 (+ x 100)) (def twice ((x i64)) -> i64 (+ x x)))
+(module mc
+  (export f g h k)
+  (import mb :as b)
+  (def f ((bar i64)) -> i64 (+ bar 1))
+  (def g () -> i64 (let ((bar 5)) (+ bar 2)))
+  (def h () -> i64 (len (str (quote bar))))
+  (def k () -> i64 (b/bar 1)))
+(module md (export p) (def- bar ((x i64)) -> i64 (+ x 10)) (def p () -> i64 7))
+(import mc)
+(import md :as d)
+(def main () -> (list i64) (list (f 1) (g) (h) (k) (d/p) (bar 5)))

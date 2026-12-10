@@ -1,0 +1,331 @@
+;;; tests/scicomp_regress_test.aln -- Regressions from the adversarial review of sparse, ode and interp
+;;;
+;;; Pure (`--strict-types --caps none`). One check per review finding (C1-C3, H1-H7, M1-M6); each reproduces the
+;;; reported input and asserts the corrected outcome, and each one fails (or raises) on the reviewed revision.
+;;; `main` returns "SCICOMP_REGRESS_OK checks=22 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; is also callable on its own with `--call`.
+
+(import result :as res)
+(import sparse :as sp)
+(import ode :as ode)
+(import interp :as ip)
+
+;; Positive infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+
+;; |a - b| <= tol * max(1, |b|).
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (if (f64< a b) (f64- b a) (f64- a b)))
+        (m (if (f64< b 0.0) (f64- 0.0 b) b)))
+    (not (f64> d (f64* tol (if (f64> m 1.0) m 1.0))))))
+
+;; True iff every lane of v is finite.
+(def- all-finite ((v f64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i (f64-vec-len v)) t)
+    ((not (f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0)) nil)
+    (t (all-finite v (fx+ i 1)))))
+
+;; Unwraps a sparse matrix builder result (an unexpected Err becomes the empty 0 x 0 matrix, failing the check).
+(def- mat ((r (res/Result sp/CsrMatrix str))) -> sp/CsrMatrix
+  (match r
+    ((res/Ok m) m)
+    ((res/Err _e) (sp/make-csrmatrix 0 0 (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))))
+
+;; Status of a solver run (-1 for Err).
+(def- solve-status ((r (res/Result sp/SolveResult str))) -> i64
+  (match r ((res/Ok s) (sp/solveresult-status s)) ((res/Err _e) -1)))
+
+;; True iff a solver run converged (status 0) to x with every lane within relative tolerance tol of want.
+(def- solved-to ((r (res/Result sp/SolveResult str)) (want f64) (tol f64)) -> bool
+  (match r
+    ((res/Err _e) nil)
+    ((res/Ok s)
+     (and (fx= (sp/solveresult-status s) 0) (lanes-near (sp/solveresult-x s) want tol 0)))))
+
+;; |a - b| <= tol * |b| (purely relative, for answers of any magnitude).
+(def- near-rel ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (if (f64< a b) (f64- b a) (f64- a b))))
+    (not (f64> d (f64* tol (if (f64< b 0.0) (f64- 0.0 b) b))))))
+
+;; True iff every lane of v is within relative tolerance tol of want.
+(def- lanes-near ((v f64-vec) (want f64) (tol f64) (i i64)) -> bool
+  (cond
+    ((fx>= i (f64-vec-len v)) t)
+    ((not (near-rel (f64-vec-ref v i) want tol)) nil)
+    (t (lanes-near v want tol (fx+ i 1)))))
+
+;; Status of an ODE run (-1 for Err).
+(def- ode-status ((r (res/Result ode/OdeResult str))) -> i64
+  (match r ((res/Ok o) (ode/oderesult-status o)) ((res/Err _e) -1)))
+
+;; True iff an ODE run returned Ok with only finite output states.
+(def- ode-finite ((r (res/Result ode/OdeResult str))) -> bool
+  (match r ((res/Ok o) (all-finite (ode/oderesult-y o) 0)) ((res/Err _e) nil)))
+
+;; C1: an SpMM whose product exceeds the nnz limit returns Err (it raised an index error).
+(def reg-c1 () -> bool
+  (let ((a (mat (sp/csr-from-dense 8192 2 (f64-vec-make 16384 1.0))))
+        (b (mat (sp/csr-from-dense 2 4097 (f64-vec-make 8194 1.0)))))
+    (match (sp/csr-spmm a b)
+      ((res/Ok _m) nil)
+      ((res/Err e) (equal e "sparse: spmm result exceeds nnz limit")))))
+
+;; C2: a NaN residual lane is non-finite arithmetic (status 3) in GMRES and BiCGSTAB, not convergence.
+(def reg-c2 () -> bool
+  (let* ((a (mat (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1 1)) (i64-vec-from-list (list 0 0 1))
+                                   (f64-vec-from-list (list 1.0 1.0e308 -1.0e308)))))
+         (b (f64-vec-from-list (list 2.0 0.0)))
+         (x0 (f64-vec-from-list (list 2.0 2.0)))
+         (o (sp/solve-opts 1.0e-10 0.0 1000 30)))
+    (and (fx= (solve-status (sp/sparse-gmres a b x0 'none o)) 3)
+         (fx= (solve-status (sp/sparse-bicgstab a b x0 'none o)) 3))))
+
+;; C3 (RK45): a state that overflows is never accepted; the run fails instead of reporting success with +Inf.
+(def reg-c3-rk45 () -> bool
+  (let ((r (ode/ode-rk45 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 1.0e308)) 0.0 10.0
+                         (f64-vec-from-list (list 1.0e308)) (f64-vec-make 0 0.0)
+                         (ode/ode-opts-full 1.0e-6 1.0e-9 100 (inf) 1.0 0.0))))
+    (and (not (fx= (ode-status r) 0)) (ode-finite r))))
+
+;; C3 (RODAS3): the same for the stiff integrator.
+(def reg-c3-rodas () -> bool
+  (let ((r (ode/ode-rosenbrock (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 5.0e307)) 0.0 1.0
+                               (f64-vec-from-list (list 1.5e308)) (f64-vec-make 0 0.0)
+                               (ode/ode-opts-full 1.0e-6 1.0e-9 100 (inf) 1.0 0.0))))
+    (and (not (fx= (ode-status r) 0)) (ode-finite r))))
+
+;; C3 (Verlet): an overflowing position stops the run with status 3 and only finite samples.
+(def reg-c3-verlet () -> bool
+  (match (ode/ode-verlet (lambda ((q f64-vec)) -> f64-vec (f64-vec-make 1 0.0))
+                         (f64-vec-from-list (list 1.0e308)) (f64-vec-from-list (list 1.0e308)) 0.0 1.0 5 1)
+    ((res/Err _e) nil)
+    ((res/Ok v) (and (fx= (ode/verletresult-status v) 3) (all-finite (ode/verletresult-q v) 0)
+                     (all-finite (ode/verletresult-v v) 0)))))
+
+;; H1: the norm of a subnormal vector is finite (the reciprocal of its maximum overflowed).
+(def reg-h1 () -> bool
+  (let ((m (mat (sp/csr-from-dense 1 1 (f64-vec-from-list (list 1.0e-310)))))
+        (one (mat (sp/csr-identity 1))))
+    (and (match (sp/csr-norm m 'fro) ((res/Ok v) (f64= v 1.0e-310)) ((res/Err _e) nil))
+         (solved-to (sp/sparse-gmres one (f64-vec-from-list (list 1.0e-310)) (f64-vec-make 0 0.0) 'none
+                                     (sp/solve-opts 1.0e-10 0.0 100 10))
+                    1.0e-310 1.0e-6))))
+
+;; H2: CG, PCG and BiCGSTAB solve systems scaled to 1e-200 and 1e200 (false convergence and status 3 before).
+(def reg-h2 () -> bool
+  (let ((i2 (mat (sp/csr-identity 2)))
+        (o (sp/solve-opts 1.0e-10 0.0 1000 30))
+        (tiny (f64-vec-make 2 1.0e-200))
+        (huge (f64-vec-make 2 1.0e200))
+        (z (f64-vec-make 0 0.0)))
+    (and (solved-to (sp/sparse-cg i2 tiny z o) 1.0e-200 1.0e-9)
+         (solved-to (sp/sparse-cg i2 huge z o) 1.0e200 1.0e-9)
+         (solved-to (sp/sparse-pcg i2 tiny z 'jacobi o) 1.0e-200 1.0e-9)
+         (solved-to (sp/sparse-bicgstab i2 tiny z 'none o) 1.0e-200 1.0e-9)
+         (solved-to (sp/sparse-bicgstab i2 huge z 'none o) 1.0e200 1.0e-9))))
+
+;; H3: atol = 0 with a zero component integrates (0 / 0 in the error norm rejected every step before).
+(def reg-h3 () -> bool
+  (let ((f (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 0.0)))
+        (y0 (f64-vec-from-list (list 0.0)))
+        (o (ode/ode-opts 1.0e-6 0.0)))
+    (and (fx= (ode-status (ode/ode-rk45 f 0.0 1.0 y0 (f64-vec-make 0 0.0) o)) 0)
+         (fx= (ode-status (ode/ode-rosenbrock f 0.0 1.0 y0 (f64-vec-make 0 0.0) o)) 0))))
+
+;; H4: the first step of y' = -1e160 y is about 1e-162, not the whole span (all 100 attempts were rejected, shrinking
+;; from h = 1).
+(def reg-h4 () -> bool
+  (match (ode/ode-rk45 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-scale y -1.0e160)) 0.0 1.0
+                       (f64-vec-from-list (list 1.0)) (f64-vec-make 0 0.0) (ode/ode-opts-full 1.0e-6 1.0e-9 100 (inf) 0.0 0.0))
+    ((res/Err _e) nil)
+    ((res/Ok o) (fx> (ode/oderesult-naccept o) 10))))
+
+;; Linear right-hand side y' = J y for a flat row-major n x n matrix J.
+(def- lin-rhs ((j f64-vec) (n i64)) -> ode/OdeFn
+  (lambda ((tt f64) (y f64-vec)) -> f64-vec (mat-vec j y n (f64-vec-make n 0.0) 0)))
+
+;; out[i] = sum_k J[i, k] y[k] for rows [i, n).
+(def- mat-vec ((j f64-vec) (y f64-vec) (n i64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i n) out (mat-vec j y n (f64-vec-set out i (row-sum j y n i 0 0.0)) (fx+ i 1))))
+
+;; sum_k J[i, k] y[k] from lane k.
+(def- row-sum ((j f64-vec) (y f64-vec) (n i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k n) acc (row-sum j y n i (fx+ k 1) (f64+ acc (f64* (f64-vec-ref j (fx+ (fx* i n) k)) (f64-vec-ref y k))))))
+
+;; Right-hand-side calls of one RODAS3 attempt with J = diag(2, 0, ..., 0) and h = 1 (M = 2 I - J is singular).
+(def- singular-nfev ((n i64)) -> i64
+  (let* ((j (f64-vec-set (f64-vec-make (fx* n n) 0.0) 0 2.0))
+         (r (ode/ode-rosenbrock-jac (lin-rhs j n) (lambda ((tt f64) (y f64-vec)) -> f64-vec j) 0.0 1.0
+                                    (f64-vec-make n 1.0) (f64-vec-make 0 0.0) (ode/ode-opts-full 1.0e-6 1.0e-9 1 (inf) 1.0 0.0))))
+    (match r ((res/Ok o) (ode/oderesult-nfev o)) ((res/Err _e) -1))))
+
+;; H5: the linalg LU path (n >= 5) detects a zero pivot before any stage, like the packed path (n <= 4).
+(def reg-h5 () -> bool
+  (let ((small (singular-nfev 4)))
+    (and (fx> small 0) (fx= (singular-nfev 5) small))))
+
+;; H6: not-a-knot at 1e-160 spacing keeps the exact slope of a line, and a natural spline at 1e155 spacing builds.
+(def reg-h6 () -> bool
+  (and (match (ip/cubic-spline (f64-vec-from-list (list 0.0 1.0e-160 2.0e-160 3.0e-160))
+                               (f64-vec-from-list (list 0.0 1.0e-190 2.0e-190 3.0e-190)) 'not-a-knot)
+         ((res/Err _e) nil)
+         ((res/Ok s) (near (ip/spline-deriv s 1.5e-160 1) 1.0e-30 1.0e-9)))
+       (match (ip/cubic-spline (f64-vec-from-list (list 0.0 1.0e155 2.0e155)) (f64-vec-from-list (list 0.0 1.0 2.0)) 'natural)
+         ((res/Err _e) nil)
+         ((res/Ok s) (near (ip/spline-eval s 0.5e155) 0.5 1.0e-12)))))
+
+;; Bump of height scale and width 1e-9 at 0.5 on [0, 1), then amp sin(w (x - 1)) on [1, 2].
+(def- bump-sin ((scale f64) (amp f64) (w f64)) -> ip/QuadFn
+  (lambda ((x f64)) -> f64
+    (if (f64< x 1.0)
+      (let ((u (f64* (f64- x 0.5) 1.0e9))) (f64* scale (m-exp (f64- 0.0 (f64* u u)))))
+      (f64* amp (m-sin (f64* w (f64- x 1.0)))))))
+
+;; e^x for the test integrands (range-reduced Taylor series; enough for x <= 0).
+(def- m-exp ((x f64)) -> f64
+  (if (f64< x -700.0) 0.0 (exp-sq x 0)))
+
+;; e^x as (e^(x / 2^k))^(2^k) with a 12-term series once |x / 2^k| < 0.5.
+(def- exp-sq ((x f64) (k i64)) -> f64
+  (if (f64> (if (f64< x 0.0) (f64- 0.0 x) x) 0.5)
+    (exp-sq (f64* x 0.5) (fx+ k 1))
+    (square-n (exp-series x 1.0 1.0 1) k)))
+
+;; Taylor terms of e^x.
+(def- exp-series ((x f64) (term f64) (acc f64) (i i64)) -> f64
+  (if (fx> i 18) acc (let ((t2 (f64/ (f64* term x) (f64 i)))) (exp-series x t2 (f64+ acc t2) (fx+ i 1)))))
+
+;; v^(2^k).
+(def- square-n ((v f64) (k i64)) -> f64
+  (if (fx<= k 0) v (square-n (f64* v v) (fx- k 1))))
+
+;; sin x for the test integrands (reduction by 2 pi, then a Taylor series).
+(def- m-sin ((x f64)) -> f64
+  (let* ((tp 6.283185307179586)
+         (r (f64- x (f64* tp (f64 (f64->int (f64/ x tp))))))
+         (r2 (if (f64> r 3.141592653589793) (f64- r tp) r)))
+    (sin-series r2 r2 r2 1)))
+
+;; Taylor terms of sin x.
+(def- sin-series ((x f64) (term f64) (acc f64) (i i64)) -> f64
+  (if (fx> i 13)
+    acc
+    (let ((t2 (f64/ (f64* (f64- 0.0 term) (f64* x x)) (f64 (fx* (fx* 2 i) (fx+ (fx* 2 i) 1))))))
+      (sin-series x t2 (f64+ acc t2) (fx+ i 1)))))
+
+;; H7a: running-error cancellation no longer declares a wrong integral converged.
+(def reg-h7a () -> bool
+  (match (ip/quad (bump-sin 1.0e15 1.0e-3 300.0) 0.0 2.0 1.0e-10 1.0e-10 500)
+    ((res/Err _e) nil)
+    ((res/Ok q) (or (not (fx= (ip/quadresult-status q) 0))
+                    (near (ip/quadresult-value q) 3.4069887309289467e-06 1.0e-9)))))
+
+;; H7a: drift no longer pins the running error above the tolerance until the subinterval cap.
+(def reg-h7b () -> bool
+  (match (ip/quad (bump-sin 1.0e14 1.0e-2 200.0) 0.0 2.0 1.0e-10 1.0e-10 500)
+    ((res/Err _e) nil)
+    ((res/Ok q) (fx= (ip/quadresult-status q) 0))))
+
+;; H7b: midpoints and half-widths of intervals near the f64 limit do not overflow.
+(def reg-h7c () -> bool
+  (and (match (ip/quad (lambda ((x f64)) -> f64 (let ((u (f64* x 1.0e-308))) (f64/ 1.0 (f64+ 1.0 (f64* u u)))))
+                       1.0e308 1.5e308 1.0e-10 1.0e-10 200)
+         ((res/Err _e) nil)
+         ((res/Ok q) (and (fx= (ip/quadresult-status q) 0) (near (ip/quadresult-value q) 1.9739555984988078e307 1.0e-9))))
+       (match (ip/quad (lambda ((x f64)) -> f64 (m-exp (f64- 0.0 (f64* x x)))) -1.0e308 1.0e308 1.0e-10 1.0e-10 200)
+         ((res/Err _e) nil)
+         ((res/Ok q) (and (not (fx= (ip/quadresult-status q) 3)) (all-finite (f64-vec-make 1 (ip/quadresult-value q)) 0))))))
+
+;; H7c: the infinite-range map resolves an integrand living at x ~ 1e12 (0 / 0 at t = 1 gave status 3).
+(def reg-h7d () -> bool
+  (match (ip/quad (lambda ((x f64)) -> f64 (let ((u (f64* x 1.0e-12))) (f64/ 1.0 (f64+ 1.0 (f64* u u))))) 0.0 (inf)
+                  1.0e-10 1.0e-10 500)
+    ((res/Err _e) nil)
+    ((res/Ok q) (and (fx= (ip/quadresult-status q) 0) (near (ip/quadresult-value q) 1570796326794.8965 1.0e-8)))))
+
+;; M1: a COO duplicate sum that overflows is an Err.
+(def reg-m1 () -> bool
+  (match (sp/csr-from-coo 1 1 (i64-vec-from-list (list 0 0)) (i64-vec-from-list (list 0 0))
+                          (f64-vec-from-list (list 1.0e308 1.0e308)))
+    ((res/Ok _m) nil)
+    ((res/Err _e) t)))
+
+;; M2: an out-of-range column index in the second SpMM operand is an Err, not a silently dropped entry.
+(def reg-m2 () -> bool
+  (let ((b (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2 3)) (i32-vec-from-list (list 0 99 2))
+                              (f64-vec-from-list (list 1.0 2.0 3.0)))))
+    (match (sp/csr-spmm (mat (sp/csr-identity 3)) b)
+      ((res/Ok _m) nil)
+      ((res/Err _e) t))))
+
+;; M3: BiCGSTAB on a well-conditioned system of norm 1e35 converges (the absolute omega test broke down).
+(def reg-m3 () -> bool
+  (let ((a (mat (sp/csr-from-dense 2 2 (f64-vec-from-list (list 2.0e35 1.0e35 0.0 2.0e35))))))
+    (solved-to (sp/sparse-bicgstab a (f64-vec-from-list (list 3.0e35 2.0e35)) (f64-vec-make 0 0.0) 'none
+                                   (sp/solve-opts 1.0e-10 0.0 100 10))
+               1.0 1.0e-9)))
+
+;; M4: GMRES Givens norms survive 1e200 and 1e-200 scaling (status 3 and 2 before).
+(def reg-m4 () -> bool
+  (let ((o (sp/solve-opts 1.0e-10 0.0 100 10))
+        (z (f64-vec-make 0 0.0)))
+    (and (solved-to (sp/sparse-gmres (mat (sp/csr-from-dense 1 1 (f64-vec-from-list (list 1.0e200))))
+                                     (f64-vec-from-list (list 1.0e200)) z 'none o)
+                    1.0 1.0e-9)
+         (solved-to (sp/sparse-gmres (mat (sp/csr-from-dense 1 1 (f64-vec-from-list (list 1.0e-200))))
+                                     (f64-vec-from-list (list 1.0e-200)) z 'none o)
+                    1.0 1.0e-9))))
+
+;; M5: a GMRES breakdown after the first Arnoldi step stops with status 2 instead of spinning to maxiter.
+(def reg-m5 () -> bool
+  (let ((a (mat (sp/csr-from-dense 2 2 (f64-vec-from-list (list 0.0 1.0 0.0 0.0))))))
+    (match (sp/sparse-gmres a (f64-vec-from-list (list 0.0 1.0)) (f64-vec-make 0 0.0) 'none (sp/solve-opts 1.0e-10 0.0 500 10))
+      ((res/Err _e) nil)
+      ((res/Ok s) (and (fx= (sp/solveresult-status s) 2) (fx< (sp/solveresult-iterations s) 10))))))
+
+;; M6: max-step below the minimum step stops RK45 with status 2 without exceeding max-step.
+(def reg-m6-rk45 () -> bool
+  (match (ode/ode-rk45 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 1.0)) 1.0e10 (f64+ 1.0e10 1.0)
+                       (f64-vec-from-list (list 0.0)) (f64-vec-make 0 0.0) (ode/ode-opts-full 1.0e-6 1.0e-9 100 1.0e-10 0.0 0.0))
+    ((res/Err _e) nil)
+    ((res/Ok o) (and (fx= (ode/oderesult-status o) 2) (fx= (ode/oderesult-naccept o) 0)))))
+
+;; M6: a finite-difference Jacobian that overflows ends RODAS3 at once (status 3) instead of 300+ refactorizations.
+(def reg-m6-rodas () -> bool
+  (match (ode/ode-rosenbrock (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                               (f64-vec-make 1 (f64* 1.0e305 (m-sin (f64* 1.0e10 (f64-vec-ref y 0))))))
+                             0.0 1.0 (f64-vec-from-list (list 0.0)) (f64-vec-make 0 0.0) (ode/ode-opts 1.0e-6 1.0e-9))
+    ((res/Err _e) nil)
+    ((res/Ok o) (and (fx= (ode/oderesult-status o) 3) (fx< (ode/oderesult-nlu o) 2)))))
+
+;; Prepends name when the check failed.
+(def- tally ((name str) (ok bool) (acc (list str))) -> (list str)
+  (if ok acc (cons name acc)))
+
+;; Runs every regression check, returning the pass markers or the failing check names.
+(def main () -> str
+  (let ((fails (->> nil
+                    (tally "c1" (reg-c1))
+                    (tally "c2" (reg-c2))
+                    (tally "c3-rk45" (reg-c3-rk45))
+                    (tally "c3-rodas" (reg-c3-rodas))
+                    (tally "c3-verlet" (reg-c3-verlet))
+                    (tally "h1" (reg-h1))
+                    (tally "h2" (reg-h2))
+                    (tally "h3" (reg-h3))
+                    (tally "h4" (reg-h4))
+                    (tally "h5" (reg-h5))
+                    (tally "h6" (reg-h6))
+                    (tally "h7a" (reg-h7a))
+                    (tally "h7b" (reg-h7b))
+                    (tally "h7c" (reg-h7c))
+                    (tally "h7d" (reg-h7d))
+                    (tally "m1" (reg-m1))
+                    (tally "m2" (reg-m2))
+                    (tally "m3" (reg-m3))
+                    (tally "m4" (reg-m4))
+                    (tally "m5" (reg-m5))
+                    (tally "m6-rk45" (reg-m6-rk45))
+                    (tally "m6-rodas" (reg-m6-rodas)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=22 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

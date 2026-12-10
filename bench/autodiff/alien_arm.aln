@@ -1,0 +1,118 @@
+;;; Native arm for the reproducible AD and nonlinear least-squares workloads.
+(import autodiff :as ad)
+(import autodiff_rev :as rev)
+(import nlsq :as lm)
+(import ml.math_pure :as math)
+(import result :as res)
+
+;; Converts any unexpected numerical failure into a failed benchmark.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Varies every input deterministically across gradient passes to prevent hoisting.
+(def- point-loop ((i i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let ((v (f64/ (f64 (fx- (fxmod (fx+ (fx* 17 i) (fx* 3 k)) 31) 15)) 32.0)))
+      (point-loop (fx+ i 1) n k (put out i v)))))
+
+;; Quantizes signed coordinates at 1e-5 before mixing them into a portable integer checksum.
+(def- checksum ((v f64-vec) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc
+    (let* ((x (f64* (at v i) 100000.0)) (q (f64->int (f64+ x (if (f64< x 0.0) -0.5 0.5)))))
+      (checksum v (fx+ i 1) (fx+ acc (fx* q (fx+ 1 (fxmod i 17))))))))
+
+;; Records one scalar Rosenbrock + sin chain, sharing nodes for squared intermediates.
+(def- rosen-tape-loop ((t0 rev/Tape) (i i64) (end i64) (one i64) (hundred i64)) -> rev/Tape
+  (if (or (fx= i end) (fx< (rev/ad-tape-last t0) 0)) t0
+    (let* ((a (rev/ad-tape-last t0)) (t1 (rev/ad-tape-mul t0 i i))
+           (t2 (rev/ad-tape-sub t1 (fx+ i 1) (rev/ad-tape-last t1))) (b (rev/ad-tape-last t2))
+           (t3 (rev/ad-tape-mul t2 b b)) (t4 (rev/ad-tape-mul t3 hundred (rev/ad-tape-last t3)))
+           (c (rev/ad-tape-last t4)) (t5 (rev/ad-tape-sub t4 one i)) (d (rev/ad-tape-last t5))
+           (t6 (rev/ad-tape-mul t5 d d)) (t7 (rev/ad-tape-add t6 c (rev/ad-tape-last t6)))
+           (e (rev/ad-tape-last t7)) (t8 (rev/ad-tape-sin t7 i))
+           (t9 (rev/ad-tape-add t8 e (rev/ad-tape-last t8))))
+      (rosen-tape-loop (rev/ad-tape-add t9 a (rev/ad-tape-last t9)) (fx+ i 1) end one hundred))))
+
+;; Seeds the accumulation separately from the independent inputs.
+(def- rosen-tape ((tape rev/Tape) (n i64)) -> rev/Tape
+  (let* ((a (rev/ad-tape-const tape 1.0)) (b (rev/ad-tape-const a 100.0)) (c (rev/ad-tape-const b 0.0)))
+    (rosen-tape-loop c 0 (fx- n 1) n (fx+ n 1))))
+
+;; Computes all thousand input adjoints with one sweep per pass.
+(def- gradients ((k i64) (passes i64) (acc i64) (limits ad/AdLimits)) -> i64
+  (if (fx= k passes) acc
+    (let* ((x (point-loop 0 1000 k (f64-vec-make 1000 0.0))) (g (ok (rev/ad-rev-grad rosen-tape x limits))))
+      (gradients (fx+ k 1) passes (checksum g 0 acc) limits))))
+
+;; Evaluates the same scalar expression on hyper-duals for the 50x50 Hessian.
+(def- rosen-hyper-loop ((x (vec ad/HyperDual)) (i i64) (end i64) (acc ad/HyperDual)
+                       (one ad/HyperDual) (hundred ad/HyperDual)) -> ad/HyperDual
+  (if (fx= i end) acc
+    (let* ((a (at x i)) (b (at x (fx+ i 1))) (r (ad/hyper-sub b (ad/hyper-mul a a)))
+           (q (ad/hyper-sub one a))
+           (v (ad/hyper-add (ad/hyper-mul hundred (ad/hyper-mul r r)) (ad/hyper-mul q q))))
+      (rosen-hyper-loop x (fx+ i 1) end (ad/hyper-add acc (ad/hyper-add v (ad/hyper-sin a))) one hundred))))
+
+;; Runs one mixed seed pair across every term, even when the coefficient is zero.
+(def- rosen-hyper ((x (vec ad/HyperDual))) -> ad/HyperDual
+  (rosen-hyper-loop x 0 (fx- (len x) 1) (ad/make-hyperdual 0.0 0.0 0.0 0.0)
+    (ad/make-hyperdual 1.0 0.0 0.0 0.0) (ad/make-hyperdual 100.0 0.0 0.0 0.0)))
+
+;; The reference point is intentionally different from the first gradient point.
+(def- hessian () -> i64
+  (let ((x (point-loop 0 50 7 (f64-vec-make 50 0.0))))
+    (checksum (ok (ad/ad-hessian rosen-hyper x (ad/ad-limits))) 0 0)))
+
+;; Uses the same parameter sequence and grid in each baseline.
+(def- target ((p f64-vec) (t0 f64) (gaussian bool)) -> f64
+  (let* ((b (at p 1)) (u (f64- t0 b))
+         (z (if gaussian (f64* -1.3 (f64* u u)) (f64* (f64- 0.0 b) t0))))
+    (f64+ (f64* (at p 0) (math/exp z)) (f64+ (at p 2) (f64* (at p 3) t0)))))
+
+;; Precomputes the exact synthetic data outside the solver's callbacks.
+(def- targets ((p f64-vec) (g bool) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 200) out
+    (targets p g (fx+ i 1) (put out i (target p (f64/ (f64 i) 199.0) g)))))
+
+;; Builds one sample residual in dual arithmetic, including the nonlinear center/decay parameter.
+(def- sample ((p (vec ad/Dual)) (t0 f64) (y f64) (g bool)) -> ad/Dual
+  (let* ((t1 (ad/make-dual t0 0.0)) (b (at p 1)) (u (ad/dual-sub t1 b))
+         (z (if g (ad/dual-mul (ad/make-dual -1.3 0.0) (ad/dual-mul u u))
+              (ad/dual-mul (ad/dual-neg b) t1)))
+         (v (ad/dual-add (ad/dual-mul (at p 0) (ad/dual-exp z)) (ad/dual-add (at p 2) (ad/dual-mul (at p 3) t1)))))
+    (ad/dual-sub v (ad/make-dual y 0.0))))
+
+;; Evaluates the 200-point residual vector with affine output writes.
+(def- samples ((p (vec ad/Dual)) (y f64-vec) (g bool) (i i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
+  (if (fx= i 200) out
+    (samples p y g (fx+ i 1) (put out i (sample p (f64/ (f64 i) 199.0) (at y i) g)))))
+
+;; This callback is invalid if the forward-mode selection is not honored.
+(def- unused ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
+  (rev/make-tapeoutputs t0 (i32-vec-make 0 0)))
+
+;; Solves 100 independent alternating exponential and Gaussian fits.
+(def- fit-loop ((k i64) (total i64) (opt lm/NlsqOptions) (acc i64)) -> i64
+  (if (fx= k total) acc
+    (let* ((fk (f64 k)) (g (fx= (fxmod k 2) 1))
+           (p (f64-vec-from-list (list (f64+ 2.0 (f64* 0.002 fk)) (f64+ 0.7 (f64* 0.001 fk))
+                   (f64+ 0.2 (f64* 0.001 fk)) (f64+ -0.1 (f64* 0.0005 fk)))))
+           (y (targets p g 0 (f64-vec-make 200 0.0)))
+           (f (lambda ((x (vec ad/Dual))) -> (vec ad/Dual) (samples x y g 0 (vec-make 200 (ad/make-dual 0.0 0.0)))))
+           (r (ok (lm/nlsq-solve f unused (f64-vec-from-list (list 1.8 0.6 0.35 -0.06)) 200 opt))))
+      (if (not (f64< (lm/nlsqresult-cost r) 1.0e-15)) (error "benchmark fit did not converge")
+        (fit-loop (fx+ k 1) total opt (checksum (lm/nlsqresult-x r) 0 acc))))))
+
+;; Reports wall time inside the selected workload, excluding process startup.
+(def- emit ((name str) (elapsed i64) (ck i64)) -> i64 !io
+  (progn (print (cat name " " (str elapsed) " " (str ck))) 0))
+
+;; Dispatches a single workload for an interleaved, pinned runner.
+(def main () -> i64 !io
+  (let* ((args (cli-args)) (name (if (pairp args) (car args) ""))
+         (start (sys-time-ns))
+         (ck (cond ((equal name "gradient") (gradients 0 500 0 (ad/ad-limits)))
+                   ((equal name "hessian") (hessian))
+                   ((equal name "fit") (fit-loop 0 100 (lm/nlsq-options) 0))
+                   (t (error "unknown autodiff workload")))))
+    (emit name (fx- (sys-time-ns) start) ck)))

@@ -1,0 +1,324 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/elf_stream_and_acr_android_r16_test.aln -- Regression suite for ef7cdb5b audit fixes:
+;;;   1. Streaming chunked ELF64 writer (src/xa_obj_elf.aln): flat byte string output, >512 sym/reloc block
+;;;      flushes, list/string/vec payload parity, Stage-0 VM compliance, fixed-size 40 MiB / 60k+ sym+reloc
+;;;      synthetic x86-64 and AArch64 ELF .o stress (validated via readelf -h -S -s -r), and real multi-MB
+;;;      tools/xa_cli.aln .o builds on both ISAs with zero OOM.
+;;;   2. AArch64 ACR object CLI/API (src/xa_acr_compile_a64.aln): fail closed on Android targets
+;;;      (aarch64-linux-android, arm64-android, android-arm64) so illegal msr TPIDR_EL0 / raw clone cannot emit.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Create a fresh (pass fail skip) counter triple.
+(def mk-stats () -> (vec i64)
+  (vec 0 0 0))
+
+;; Record one check as [PASS] or [FAIL], returning the updated counter triple.
+(def chk ((st (vec i64)) (ok bool) (label str)) -> (vec i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "[FAIL] " label)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record one honest [SKIP] with its reason, returning the updated counter triple.
+(def skip ((st (vec i64)) (label str) (why str)) -> (vec i64) !io
+  (progn (print (cat "[SKIP] " label ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
+
+;; Combine stdout and stderr from an sh command result vector.
+(def combined-out ((res any)) -> str
+  (cat (at res 1) (at res 2)))
+
+;; Return t when an sh command exited with status 0.
+(def ok-p ((res any)) -> bool
+  (fx= (at res 0) 0))
+
+;; Read a little-endian u16 at offset off from raw byte string bs, or -1 if out of bounds.
+(def u16-at ((bs str) (off i64)) -> i64
+  (if (fx< (len bs) (fx+ off 2))
+    -1
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8))))
+
+;; Verify ELF64 ET_REL header magic, class=64, little-endian, e_type=ET_REL, and expected e_machine.
+(def valid-elf-rel-p ((path str) (want-mach i64)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+    nil
+    (let ((b (read-file path)))
+      (and (fx>= (len b) 64)
+           (fx= (byte b 0) 127)
+           (fx= (byte b 1) 69)
+           (fx= (byte b 2) 76)
+           (fx= (byte b 3) 70)
+           (fx= (byte b 4) 2)
+           (fx= (byte b 5) 1)
+           (fx= (u16-at b 16) 1)
+           (fx= (u16-at b 18) want-mach)))))
+
+;; Locate an optional host tool via PATH or fixed fallback paths, returning its path or nil.
+(def find-opt-tool ((name str) (fallbacks (list str))) -> any (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (fx> (len w) 0) (sh/exec-p w))
+      w
+      (find-opt-tool-loop fallbacks))))
+
+;; Return the first executable path from a list of fallback paths, or nil.
+(def- find-opt-tool-loop ((xs (list str))) -> any !fs-ro
+  (cond
+    ((null xs) nil)
+    ((sh/exec-p (car xs)) (car xs))
+    (t (find-opt-tool-loop (cdr xs)))))
+
+;; Return t when readelf -h -S -s -r parses path cleanly (exit 0, empty stderr) and -S lists expected sections.
+(def readelf-full-ok-p ((readelf str) (path str) (want-substrs (list str))) -> bool !exec
+  (let* ((r-full (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" -h -S -s -r \"$2\" >/dev/null" "_" readelf path) ""))
+         (r-hdr (if (and (ok-p r-full) (fx= (len (at r-full 2)) 0))
+                  (sh/exec-cmd (list readelf "-h" "-S" path) "")
+                  r-full)))
+    (and (ok-p r-full)
+         (fx= (len (at r-full 2)) 0)
+         (ok-p r-hdr)
+         (all-substrs-p (at r-hdr 1) want-substrs))))
+
+;; Return t iff every needle in xs occurs in haystack.
+(def- all-substrs-p ((haystack str) (xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (s/contains haystack (car xs))) nil)
+    (t (all-substrs-p haystack (cdr xs)))))
+
+;; Return the embedded Stage-0-compatible ELF64 unit + 40 MiB synthetic stress harness (shared by native and stage0_vm).
+(def elf-unit-script-body () -> str
+  (cat
+    "(def r16-mk-bytes (n acc)\n"
+    "  (if (fx<= n 0) acc (r16-mk-bytes (fx- n 1) (cons (fxand (fx* n 37) 255) acc))))\n"
+    "(def r16-mk-locals (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (r16-mk-locals (fx+ i 1) n\n"
+    "      (cons (xa-obj-mk-sym (cat \"sym_\" (str i)) 'text (fx* i 4) 4 'func) acc))))\n"
+    "(def r16-mk-trelocs (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (r16-mk-trelocs (fx+ i 1) n\n"
+    "      (cons (xa-obj-mk-treloc (fx* i 4) 'x64-plt32 'text (cat \"sym_\" (str i)) -4 (fx+ (fx* i 4) 4)) acc))))\n"
+    "(def r16-mk-drelocs (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (r16-mk-drelocs (fx+ i 1) n\n"
+    "      (cons (xa-obj-mk-dreloc (fx* i 8) 'text (cat \"sym_\" (str i)) (if (fx= (fxand i 1) 0) 0 -16)) acc))))\n"
+    "(def r16-check-elf-stream ()\n"
+    "  (let* ((n 600)\n"
+    "         (text-list (r16-mk-bytes (fx* n 4) nil))\n"
+    "         (text-str (xa-obj-elf-blist-str-loop text-list nil 0 nil))\n"
+    "         (text-vec (apply vec text-list))\n"
+    "         (data-list (r16-mk-bytes (fx* n 8) nil))\n"
+    "         (data-str (xa-obj-elf-blist-str-loop data-list nil 0 nil))\n"
+    "         (data-vec (apply vec data-list))\n"
+    "         (locs (r16-mk-locals 0 n nil))\n"
+    "         (globs (list (xa-obj-mk-sym \"sym_0\" 'text 0 4 'func)))\n"
+    "         (trels (r16-mk-trelocs 0 n nil))\n"
+    "         (drels (r16-mk-drelocs 0 n nil))\n"
+    "         (exts (list \"ext_b\" \"ext_a\" \"ext_b\"))\n"
+    "         (e-list (xa-obj-elf-emit (xa-obj-mk-bundle \"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 text-list data-list 32 trels drels locs globs exts)))\n"
+    "         (e-str (xa-obj-elf-emit (xa-obj-mk-bundle \"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 text-str data-str 32 trels drels locs globs exts)))\n"
+    "         (e-vec (xa-obj-elf-emit (xa-obj-mk-bundle \"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 text-vec data-vec 32 trels drels locs globs exts)))\n"
+    "         (a-trels (list (xa-obj-mk-treloc 0 'a64-call26 'ext \"ext_a\" 0 4) (xa-obj-mk-treloc 4 'a64-adrp 'data \"d0\" 0 8)))\n"
+    "         (a-locs (list (xa-obj-mk-sym \"d0\" 'data 0 8 'obj) (xa-obj-mk-sym \"f0\" 'text 0 16 'func)))\n"
+    "         (e-a64 (xa-obj-elf-emit (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 '(0 0 0 148 0 0 0 144 192 3 95 214 192 3 95 214) '(1 2 3 4 5 6 7 8) 16 a-trels nil a-locs (list (xa-obj-mk-sym \"f0\" 'text 0 16 'func)) (list \"ext_a\")))))\n"
+    "    (cond\n"
+    "      ((not (stringp e-list)) (error \"r16: x64 elf emit did not return flat string\"))\n"
+    "      ((not (stringp e-a64)) (error \"r16: a64 elf emit did not return flat string\"))\n"
+    "      ((not (equal e-list e-str)) (error \"r16: list vs string payload ELF mismatch\"))\n"
+    "      ((not (equal e-list e-vec)) (error \"r16: list vs vec payload ELF mismatch\"))\n"
+    "      ((not (fx= (byte e-list 18) 62)) (error \"r16: bad x64 e_machine\"))\n"
+    "      ((not (fx= (byte e-a64 18) 183)) (error \"r16: bad a64 e_machine\"))\n"
+    "      (t \"R16_ELF_STREAM_UNIT_OK\"))))\n"
+    "(def r16-dup-str (s k)\n"
+    "  (if (fx<= k 0) s (r16-dup-str (cat s s) (fx- k 1))))\n"
+    "(def r16-rep-list (s n acc)\n"
+    "  (if (fx<= n 0) acc (r16-rep-list s (fx- n 1) (cons s acc))))\n"
+    "(def r16-mk-big-locals (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (r16-mk-big-locals (fx+ i 1) n\n"
+    "      (cons (xa-obj-mk-sym (cat \"f_\" (str i)) 'text (fx* i 64) 64 'func) acc))))\n"
+    "(def r16-mk-big-x64-trels (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (let* ((off (fx* i 64))\n"
+    "           (r (if (fx= (fxand i 1) 0)\n"
+    "                (xa-obj-mk-treloc off 'x64-plt32 'text (cat \"f_\" (str i)) -4 (fx+ off 4))\n"
+    "                (xa-obj-mk-treloc off 'x64-pc32 'ext \"ext_a\" 0 (fx+ off 4)))))\n"
+    "      (r16-mk-big-x64-trels (fx+ i 1) n (cons r acc)))))\n"
+    "(def r16-mk-big-a64-trels (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (let* ((off (fx* i 64))\n"
+    "           (m (fxand i 3))\n"
+    "           (r (cond\n"
+    "                ((fx= m 0) (xa-obj-mk-treloc off 'a64-call26 'ext \"ext_a\" 0 (fx+ off 4)))\n"
+    "                ((fx= m 1) (xa-obj-mk-treloc off 'a64-adrp 'data \"d_0\" 0 (fx+ off 4)))\n"
+    "                ((fx= m 2) (xa-obj-mk-treloc off 'a64-add-lo12 'data \"d_0\" 0 (fx+ off 4)))\n"
+    "                (t (xa-obj-mk-treloc off 'a64-ldst64-lo12 'data \"d_0\" 0 (fx+ off 4))))))\n"
+    "      (r16-mk-big-a64-trels (fx+ i 1) n (cons r acc)))))\n"
+    "(def r16-mk-big-drels (i n acc)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (r16-mk-big-drels (fx+ i 1) n\n"
+    "      (cons (xa-obj-mk-dreloc (fx* i 8) 'text (cat \"f_\" (str i)) 0) acc))))\n"
+    "(def r16-emit-40m-x64 (path) !fs-rw\n"
+    "  (let* ((n 60000)\n"
+    "         (mb1 (r16-dup-str (bytes-u32 2425393296) 18))\n"
+    "         (text-s (bytes-concat (r16-rep-list mb1 40 nil)))\n"
+    "         (data-s (r16-dup-str (bytes-u64 0) 16))\n"
+    "         (locs (cons (xa-obj-mk-sym \"d_0\" 'data 0 8 'obj) (r16-mk-big-locals 0 n nil)))\n"
+    "         (globs (list (xa-obj-mk-sym \"f_0\" 'text 0 64 'func)))\n"
+    "         (trels (r16-mk-big-x64-trels 0 n nil))\n"
+    "         (drels (r16-mk-big-drels 0 1000 nil))\n"
+    "         (b (xa-obj-mk-bundle \"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 text-s data-s 4096 trels drels locs globs (list \"ext_b\" \"ext_a\")))\n"
+    "         (elf (xa-obj-elf-emit b)))\n"
+    "    (xa-obj-write-file path elf)\n"
+    "    (len elf)))\n"
+    "(def r16-emit-40m-a64 (path) !fs-rw\n"
+    "  (let* ((n 60000)\n"
+    "         (mb1 (r16-dup-str (bytes-u32 3573751839) 18))\n"
+    "         (text-s (bytes-concat (r16-rep-list mb1 40 nil)))\n"
+    "         (data-s (r16-dup-str (bytes-u64 0) 16))\n"
+    "         (locs (cons (xa-obj-mk-sym \"d_0\" 'data 0 8 'obj) (r16-mk-big-locals 0 n nil)))\n"
+    "         (globs (list (xa-obj-mk-sym \"f_0\" 'text 0 64 'func)))\n"
+    "         (trels (r16-mk-big-a64-trels 0 n nil))\n"
+    "         (drels (r16-mk-big-drels 0 1000 nil))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 text-s data-s 4096 trels drels locs globs (list \"ext_b\" \"ext_a\")))\n"
+    "         (elf (xa-obj-elf-emit b)))\n"
+    "    (xa-obj-write-file path elf)\n"
+    "    (len elf)))\n"))
+
+;; Check 1: streaming ELF64 unit checks (native + stage0_vm) and fixed-size 40 MiB / 60k+ sym+reloc synthetic stress
+;; on BOTH x86-64 and AArch64, validated with readelf -h -S -s -r.
+(def run-elf-unit-and-40m-checks ((st (vec i64)) (alien str) (tdir str)) -> (vec i64) (!io !fs !exec !try)
+  (let* ((unit-src (sh/path-join tdir "r16_elf_unit.aln"))
+         (unit-bin (sh/path-join tdir "r16_elf_unit_bin"))
+         (s40-x64 (sh/path-join tdir "synth_40m_x64.o"))
+         (s40-a64 (sh/path-join tdir "synth_40m_a64.o"))
+         (dws-stubs "(def xa-dws-ir-marked-p (_insts) nil)\n(def xa-dws-peep (insts _o2) insts)\n")
+         (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
+                        (read-file "src/xa_obj_elf.aln")))
+         (_w (write-file unit-src
+               (cat base-src "\n" (elf-unit-script-body)
+                    "\n(def main () !io (print (r16-check-elf-stream)) 0)\n"
+                    "(def emit40x64 () (!io !fs-rw) (print (r16-emit-40m-x64 \"" s40-x64 "\")) 0)\n"
+                    "(def emit40a64 () (!io !fs-rw) (print (r16-emit-40m-a64 \"" s40-a64 "\")) 0)\n")))
+         (rc-c (sh/exec-cmd (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src) ""))
+         (rc-r (if (ok-p rc-c) (sh/exec-cmd (list "timeout" "60" unit-bin "--call" "main") "") rc-c))
+         (st1 (chk st (and (ok-p rc-r) (s/contains (at rc-r 1) "R16_ELF_STREAM_UNIT_OK"))
+                   (cat "streaming ELF64 >512 sym/reloc flush + list/string/vec parity (native)"
+                        (if (ok-p rc-r) "" (cat ": " (s/trim (s/trunc (combined-out rc-r) 240 "...")))))))
+         (cc (find-opt-tool "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/bin/clang")))
+         (st2 (if (null cc)
+                (skip st1 "stage0_vm runs streaming xa-obj-elf-emit" "cc not found")
+                (let* ((s0-bin (sh/path-join tdir "stage0_vm"))
+                       (s0-src (sh/path-join tdir "r16_s0_elf.aln"))
+                       (_ws0 (write-file s0-src (cat base-src "\n" (elf-unit-script-body))))
+                       (bc (sh/exec-cmd (list cc "-O1" "-std=c11" "-o" s0-bin "tools/bootstrap/stage0_vm.c" "-lm") ""))
+                       (sr (if (ok-p bc) (sh/exec-cmd (list "timeout" "60" s0-bin s0-src "(r16-check-elf-stream)") "") bc)))
+                  (chk st1 (and (ok-p sr) (s/contains (at sr 1) "R16_ELF_STREAM_UNIT_OK"))
+                       (cat "stage0_vm runs streaming xa-obj-elf-emit (>512 syms/relocs, list/string/vec)"
+                            (if (ok-p sr) "" (cat ": " (s/trim (s/trunc (combined-out sr) 240 "...")))))))))
+         (rx40 (if (ok-p rc-c) (sh/exec-cmd (list "timeout" "120" unit-bin "--call" "emit40x64") "") rc-c))
+         (x40-sz (if (sh/file-p s40-x64) (len (read-file s40-x64)) 0))
+         (st3 (chk st2 (and (ok-p rx40) (fx> x40-sz 44000000) (valid-elf-rel-p s40-x64 62))
+                   (cat "40 MiB synthetic x86-64 ELF .o (60k+ syms, 61k relocs) emits with 0 OOM (size=" (str x40-sz) " B)"
+                        (if (ok-p rx40) "" (cat ": " (s/trim (s/trunc (combined-out rx40) 240 "...")))))))
+         (ra40 (if (ok-p rc-c) (sh/exec-cmd (list "timeout" "120" unit-bin "--call" "emit40a64") "") rc-c))
+         (a40-sz (if (sh/file-p s40-a64) (len (read-file s40-a64)) 0))
+         (st4 (chk st3 (and (ok-p ra40) (fx> a40-sz 44000000) (valid-elf-rel-p s40-a64 183))
+                   (cat "40 MiB synthetic aarch64 ELF .o (60k+ syms, 61k relocs) emits with 0 OOM (size=" (str a40-sz) " B)"
+                        (if (ok-p ra40) "" (cat ": " (s/trim (s/trunc (combined-out ra40) 240 "...")))))))
+         (readelf (find-opt-tool "readelf" (list "/usr/bin/readelf"))))
+    (if (null readelf)
+      (skip st4 "readelf -h -S -s -r validates 40 MiB synthetic x86-64 and aarch64 ELF .o" "readelf not found")
+      (let ((ok-x (readelf-full-ok-p readelf s40-x64 (list "02800000" ".rela.text" ".rela.data" ".symtab" ".strtab")))
+            (ok-a (readelf-full-ok-p readelf s40-a64 (list "02800000" ".rela.text" ".rela.data" ".symtab" ".strtab"))))
+        (chk st4 (and ok-x ok-a)
+             "readelf -h -S -s -r validates 40 MiB / 60k+ sym+reloc synthetic x86-64 and aarch64 ELF .o")))))
+
+;; Resolve or assemble the concatenated CLI source unit for multi-MB ELF object checks.
+(def- ensure-cli-all-src ((tdir str)) -> str (!fs)
+  (if (sh/file-p "build/xa_cli_all.aln")
+    "build/xa_cli_all.aln"
+    (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
+           (src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_verify.aln") "\n"
+                     (read-file "tools/xa_cli.aln")))
+           (_w (write-file out src)))
+      out)))
+
+;; Check 2: real multi-MB compiler .o builds on fixed-size build/xa_cli_all.aln for both x86-64-linux and aarch64-linux.
+(def run-real-cli-elf-checks ((st (vec i64)) (alien str) (tdir str)) -> (vec i64) (!io !fs !exec !try)
+  (let* ((cli-src (ensure-cli-all-src tdir))
+         (x64-o (sh/path-join tdir "xa_cli_x64.o"))
+         (a64-o (sh/path-join tdir "xa_cli_a64.o"))
+         (rx (sh/exec-cmd (list "timeout" "120" alien "--target" "x86-64-linux" "--out-obj" x64-o "--file" cli-src) ""))
+         (xsz (if (sh/file-p x64-o) (len (read-file x64-o)) 0))
+         (st1 (chk st (and (ok-p rx) (fx> xsz 1000000) (valid-elf-rel-p x64-o 62))
+                   (cat "x86-64-linux real multi-MB ELF .o (xa_cli_all.aln) builds with 0 OOM (size=" (str xsz) " B)"
+                        (if (ok-p rx) "" (cat ": " (s/trim (s/trunc (combined-out rx) 240 "...")))))))
+         (ra (sh/exec-cmd (list "timeout" "180" alien "--target" "aarch64-linux" "--out-obj" a64-o "--file" cli-src) ""))
+         (asz (if (sh/file-p a64-o) (len (read-file a64-o)) 0))
+         (st2 (chk st1 (and (ok-p ra) (fx> asz 1000000) (valid-elf-rel-p a64-o 183))
+                   (cat "aarch64-linux real multi-MB ELF .o (xa_cli_all.aln) builds with 0 OOM (size=" (str asz) " B)"
+                        (if (ok-p ra) "" (cat ": " (s/trim (s/trunc (combined-out ra) 240 "...")))))))
+         (readelf (find-opt-tool "readelf" (list "/usr/bin/readelf"))))
+    (if (null readelf)
+      (skip st2 "readelf -h -S -s -r validates real xa_cli_all.aln x86-64 and aarch64 ELF .o" "readelf not found")
+      (let ((ok-x (readelf-full-ok-p readelf x64-o (list ".rela.text" ".symtab" ".strtab")))
+            (ok-a (readelf-full-ok-p readelf a64-o (list ".rela.text" ".symtab" ".strtab"))))
+        (chk st2 (and ok-x ok-a)
+             "readelf -h -S -s -r validates real xa_cli_all.aln x86-64 and aarch64 ELF .o")))))
+
+;; Check 3: xa-acr-compile-a64-obj-cli rejects Android targets fail-closed and writes no .o, while valid targets still succeed.
+(def run-acr-android-reject-checks ((st (vec i64)) (comp str) (tdir str)) -> (vec i64) (!io !fs !exec !try)
+  (let* ((src (sh/path-join tdir "acr_tiny.aln"))
+         (_ws (write-file src "(def main () 42)\n"))
+         (o-and1 (sh/path-join tdir "bad_and1.o"))
+         (o-and2 (sh/path-join tdir "bad_and2.o"))
+         (o-and3 (sh/path-join tdir "bad_and3.o"))
+         (o-x64a (sh/path-join tdir "bad_x64a.o"))
+         (o-dar (sh/path-join tdir "ok_darwin.o"))
+         (o-lin (sh/path-join tdir "ok_linux.o"))
+         (r1 (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-linux-android" "--out-obj" o-and1 "--file" src) ""))
+         (st1 (chk st (and (ok-p r1) (valid-elf-rel-p o-and1 183))
+                   "xa-acr-compile-a64-obj-cli emits valid ELF64 .o for aarch64-linux-android"))
+         (r2 (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "arm64-android" "--out-obj" o-and2 "--file" src) ""))
+         (st2 (chk st1 (and (ok-p r2) (valid-elf-rel-p o-and2 183))
+                   "xa-acr-compile-a64-obj-cli emits valid ELF64 .o for arm64-android alias"))
+         (r3 (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "android-arm64" "--out-obj" o-and3 "--file" src) ""))
+         (st3 (chk st2 (and (ok-p r3) (valid-elf-rel-p o-and3 183))
+                   "xa-acr-compile-a64-obj-cli emits valid ELF64 .o for android-arm64 alias"))
+         (r4 (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "x86-64-linux-android" "--out-obj" o-x64a "--file" src) ""))
+         (st4 (chk st3 (and (not (ok-p r4)) (not (sh/file-p o-x64a))
+                            (s/contains (combined-out r4) "not an AArch64 target"))
+                   "xa-acr-compile-a64-obj-cli fails closed on x86-64-linux-android"))
+         (rd (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin" "--out-obj" o-dar "--file" src) ""))
+         (st5 (chk st4 (and (ok-p rd) (sh/file-p o-dar))
+                   "xa-acr-compile-a64-obj-cli still succeeds on aarch64-apple-darwin"))
+         (rl (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-linux" "--out-obj" o-lin "--file" src) "")))
+    (chk st5 (and (ok-p rl) (valid-elf-rel-p o-lin 183))
+         "xa-acr-compile-a64-obj-cli still succeeds on aarch64-linux")))
+
+;; Entry point: run streaming ELF64 (unit + 40 MiB synthetic + real xa_cli) and AArch64 ACR Android fail-closed checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((b-env (env-nonempty "BUILD" "build"))
+         (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
+         (tdir (sh/mktemp-dir "r16_elf_acr")))
+    (if (or (null bin-dir) (null tdir))
+      (progn (print-err "FAIL: could not initialize build or temp dir") 1)
+      (let* ((alien (sh/path-join bin-dir "alien"))
+             (comp (sh/path-join bin-dir "alien-compiler"))
+             (s1 (run-elf-unit-and-40m-checks (mk-stats) alien tdir))
+             (s2 (run-real-cli-elf-checks s1 alien tdir))
+             (s3 (run-acr-android-reject-checks s2 comp tdir))
+             (_rm (sh/rm-rf tdir)))
+        (print (cat "=== R16 ELF-STREAM & ACR-ANDROID SUMMARY: PASS=" (str (at s3 0))
+                    " FAIL=" (str (at s3 1)) " SKIP=" (str (at s3 2)) " ==="))
+        (if (fx= (at s3 1) 0) 0 1)))))

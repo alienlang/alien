@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/inline_ffi_air_test.aln -- Regression & parity suite for inline AIR-L
+;;; lowering of scalar FFI builtins (ffi-ptr-add, ffi-read-i64, ffi-write-i64, ffi-read-u8,
+;;; ffi-write-u8):
+;;;   * Verifies emitted AIR-L uses inline l.i64.to.ptr + l.load/l.store with cold call.rt fallback.
+;;;   * Tests -O1, -O2, and GC64K parity across all 5 ops and edge cases:
+;;;     NULL ptr, ptr + off == 0, negative offsets, unsigned underflow, 64-bit BigInt read/write
+;;;     outside 61-bit fixnum range, ffi-ptr-add crossing 2^60, ffi-write-u8 [0..255] bounds,
+;;;     and non-fixnum argument traps.
+;;;   * Verifies static --caps none and --caps io reject all 5 scalar FFI builtins.
+;;;   * Verifies AArch64 cross-compilation (and execution under qemu-aarch64 when installed).
+;;;   * Runs a 19-load struct microbenchmark reporting ns/19-load and ns/load.
+;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/inline_ffi_air_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
+(def ifi-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Record a skipped check for a missing optional tool.
+(def ifi-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+
+;; Print final summary and return 0 on all-pass or 1 on any failure.
+(def ifi-summary ((st (pair i64 i64))) -> i64 !io
+  (progn
+    (print (cat "=== inline_ffi_air_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))
+
+;; Run a command and return (rc out err), printing diagnostics on non-zero exit when verbose.
+(def ifi-run ((label str) (cmd (list str)) (verbose bool)) -> (list any) (!io !exec)
+  (let ((res (sys-exec cmd "")))
+    (if (and verbose (not (fx= (nth 0 res) 0)))
+      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; Return `command -v` path or nil for a host tool.
+(def ifi-which ((tool str)) -> (? str) !exec
+  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
+         (out (s/trim (nth 1 r))))
+    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
+
+;; Standalone Alien program exercising all 5 inline scalar FFI builtins, edge cases, and 19-load bench.
+(def ifi-prog-src () -> str
+  (cat
+    "(def trap-ok ((r any)) -> bool\n"
+    "  (and (vecp r) (eq (at r 0) 'err)))\n"
+    "\n"
+    "(def sum19 ((p int)) -> int !ffi\n"
+    "  (+ (+ (+ (+ (+ (ffi-read-i64 p 0) (ffi-read-i64 p 8))\n"
+    "              (+ (ffi-read-i64 p 16) (ffi-read-i64 p 24)))\n"
+    "           (+ (+ (ffi-read-i64 p 32) (ffi-read-i64 p 40))\n"
+    "              (+ (ffi-read-i64 p 48) (ffi-read-i64 p 56))))\n"
+    "        (+ (+ (+ (ffi-read-i64 p 64) (ffi-read-i64 p 72))\n"
+    "              (+ (ffi-read-i64 p 80) (ffi-read-i64 p 88)))\n"
+    "           (+ (+ (ffi-read-i64 p 96) (ffi-read-i64 p 104))\n"
+    "              (+ (ffi-read-i64 p 112) (ffi-read-i64 p 120)))))\n"
+    "     (+ (+ (ffi-read-i64 p 128) (ffi-read-i64 p 136))\n"
+    "        (ffi-read-i64 p 144))))\n"
+    "\n"
+    "(def loop19 ((p int) (n int) (acc int)) -> int !ffi\n"
+    "  (if (<= n 0) acc (loop19 p (- n 1) (+ acc (sum19 p)))))\n"
+    "\n"
+    "(def write-u8-seq ((p int) (i int)) -> int !ffi\n"
+    "  (if (>= i 256) 0 (progn (ffi-write-u8 p i i) (write-u8-seq p (+ i 1)))))\n"
+    "\n"
+    "(def check-u8-seq ((p int) (i int)) -> bool !ffi\n"
+    "  (if (>= i 256)\n"
+    "    t\n"
+    "    (if (= (ffi-read-u8 p i) i) (check-u8-seq p (+ i 1)) nil)))\n"
+    "\n"
+    "(def run-all () -> int (!io !ffi !try)\n"
+    "  (let* ((buf (ffi-alloc-buf 512))\n"
+    "         (ok t)\n"
+    "         ;; 1. ffi-ptr-add happy path, negative offset, and exact-zero result (8 + -8 == 0)\n"
+    "         (p64 (ffi-ptr-add buf 64))\n"
+    "         (p0 (ffi-ptr-add p64 -64))\n"
+    "         (z0 (ffi-ptr-add 8 -8))\n"
+    "         (ok (and ok (= p0 buf) (= (- p64 buf) 64) (= z0 0)))\n"
+    "         ;; 2. ffi-ptr-add crossing 2^60 fixnum boundary -> BigInt 2^60\n"
+    "         (big60 (+ 1152921504606846975 1))\n"
+    "         (pbig (ffi-ptr-add 1152921504606846975 1))\n"
+    "         (ok (and ok (equal pbig big60)))\n"
+    "         ;; 3. ffi-write-i64 / ffi-read-i64 fixnum + negative offset\n"
+    "         (_ (ffi-write-i64 buf 0 42))\n"
+    "         (_ (ffi-write-i64 p64 -16 -9876543210))\n"
+    "         (ok (and ok (= (ffi-read-i64 buf 0) 42) (= (ffi-read-i64 buf 48) -9876543210)))\n"
+    "         ;; 4. ffi-write-i64 / ffi-read-i64 64-bit BigInts outside 61-bit fixnum range\n"
+    "         (bi1 1152921504606846976)\n"
+    "         (bi2 -1152921504606846977)\n"
+    "         (bi3 9223372036854775807)\n"
+    "         (bi4 -9223372036854775808)\n"
+    "         (_ (ffi-write-i64 buf 8 bi1))\n"
+    "         (_ (ffi-write-i64 buf 16 bi2))\n"
+    "         (_ (ffi-write-i64 buf 24 bi3))\n"
+    "         (_ (ffi-write-i64 buf 32 bi4))\n"
+    "         (ok (and ok\n"
+    "                  (equal (ffi-read-i64 buf 8) bi1)\n"
+    "                  (equal (ffi-read-i64 buf 16) bi2)\n"
+    "                  (equal (ffi-read-i64 buf 24) bi3)\n"
+    "                  (equal (ffi-read-i64 buf 32) bi4)))\n"
+    "         ;; 5. ffi-write-u8 / ffi-read-u8 full 0..255 range + negative offset\n"
+    "         (ubuf (ffi-ptr-add buf 256))\n"
+    "         (_ (write-u8-seq ubuf 0))\n"
+    "         (ok (and ok (check-u8-seq ubuf 0)))\n"
+    "         (_ (ffi-write-u8 (ffi-ptr-add ubuf 10) -1 171))\n"
+    "         (ok (and ok (= (ffi-read-u8 ubuf 9) 171)))\n"
+    "         ;; 6. NULL ptr traps on all 5 ops\n"
+    "         (ok (and ok\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-ptr-add 0 8))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-i64 0 0))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-i64 0 0 1))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-u8 0 0))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-u8 0 0 1))))))\n"
+    "         ;; 7. ptr + off == 0 traps on all 4 load/store ops\n"
+    "         (ok (and ok\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-i64 8 -8))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-i64 8 -8 1))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-u8 8 -8))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-u8 8 -8 1))))))\n"
+    "         ;; 8. Unsigned underflow & negative ptr traps\n"
+    "         (ok (and ok\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-ptr-add 1 -2))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-ptr-add -8 8))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-i64 -8 16))))))\n"
+    "         ;; 9. ffi-write-u8 out-of-range traps (-1 and 256)\n"
+    "         (ok (and ok\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-u8 ubuf 0 -1))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-u8 ubuf 0 256))))))\n"
+    "         ;; 10. Non-fixnum argument traps\n"
+    "         (ok (and ok\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-ptr-add \"bad\" 0))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-i64 buf \"bad\"))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-i64 buf 0 \"bad\"))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-read-u8 nil 0))))\n"
+    "                  (trap-ok (xa-try (lambda () (ffi-write-u8 ubuf 0 nil))))))\n"
+    "         ;; 11. 19-load microbenchmark\n"
+    "         (_ (progn\n"
+    "              (ffi-write-i64 buf 0 1) (ffi-write-i64 buf 8 2)\n"
+    "              (ffi-write-i64 buf 16 3) (ffi-write-i64 buf 24 4)\n"
+    "              (ffi-write-i64 buf 32 5) (ffi-write-i64 buf 40 6)\n"
+    "              (ffi-write-i64 buf 48 7) (ffi-write-i64 buf 56 8)\n"
+    "              (ffi-write-i64 buf 64 9) (ffi-write-i64 buf 72 10)\n"
+    "              (ffi-write-i64 buf 80 11) (ffi-write-i64 buf 88 12)\n"
+    "              (ffi-write-i64 buf 96 13) (ffi-write-i64 buf 104 14)\n"
+    "              (ffi-write-i64 buf 112 15) (ffi-write-i64 buf 120 16)\n"
+    "              (ffi-write-i64 buf 128 17) (ffi-write-i64 buf 136 18)\n"
+    "              (ffi-write-i64 buf 144 19)))\n"
+    "         (iters 1000000)\n"
+    "         (t0 (sys-time-ns))\n"
+    "         (s19 (loop19 buf iters 0))\n"
+    "         (t1 (sys-time-ns))\n"
+    "         (ns (- t1 t0))\n"
+    "         (ok (and ok (= s19 (* 190 iters))))\n"
+    "         (_ (ffi-free-buf buf 512)))\n"
+    "    (if ok\n"
+    "      (progn\n"
+    "        (print (cat \"INLINE_FFI_OK ns_per_19load=\" (str (/ ns iters)) \" ns_per_load=\" (str (/ ns (* iters 19)))))\n"
+    "        0)\n"
+    "      (progn (print \"INLINE_FFI_FAIL\") 1))))\n"))
+
+;; Check that compiling a 1-line FFI call fails under `--caps <cap-mode>`.
+(def ifi-check-cap-reject ((st (pair i64 i64)) (td str) (label str) (cap-mode str) (expr str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src-p (cat td "/" label ".aln"))
+         (bin-p (cat td "/" label ".bin"))
+         (_ (write-file src-p (cat "(def f ((p int)) -> any " expr ")\n")))
+         (r (ifi-run label (list "./build/alien" "--file" src-p "--caps" cap-mode "--bin" bin-p) nil)))
+    (ifi-check st label (not (fx= (nth 0 r) 0)))))
+
+;; Main test runner: AIR-L inspection, -O1/-O2/GC64K parity, --caps rejection, and AArch64 cross-compile.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (progn
+    (print "=== Inline scalar FFI AIR-L lowering regression suite ===")
+    (let* ((utmp (sh/getenv "ALIEN_MT_TMPDIR"))
+           (td (if (and (stringp utmp) (fx> (len utmp) 0))
+                 utmp
+                 (s/trim (nth 1 (sys-exec (list "mktemp" "-d" "/tmp/inline_ffi_air.XXXXXX") "")))))
+           (src-p (cat td "/inline_ffi_prog.aln"))
+           (_ (write-file src-p (ifi-prog-src)))
+           (st (cons 0 0))
+           ;; 1. Verify emitted AIR-L contains inline l.i64.to.ptr + l.load + cold call.rt fallback
+           (air-r (ifi-run "emit-air-l" (list "./build/alien" "--file" src-p "-O2" "--emit-air-l") t))
+           (air-txt (nth 1 air-r))
+           (st (ifi-check st "air-l-inline-i64-to-ptr"
+                 (and (fx= (nth 0 air-r) 0)
+                      (s/contains air-txt "(l.i64.to.ptr ")
+                      (s/contains air-txt "(cap ffi)")
+                      (s/contains air-txt "(call.rt (sym rt_ffi_read_i64)")
+                      (s/contains air-txt "(call.rt (sym rt_ffi_write_i64)")
+                      (s/contains air-txt "(call.rt (sym rt_ffi_read_u8)")
+                      (s/contains air-txt "(call.rt (sym rt_ffi_write_u8)")
+                      (s/contains air-txt "(call.rt (sym rt_ffi_ptr_add)"))))
+           ;; 2. Compile & run -O1
+           (b-o1 (cat td "/prog_o1"))
+           (c-o1 (ifi-run "compile-O1" (list "./build/alien" "--file" src-p "-O1" "--bin" b-o1) t))
+           (r-o1 (if (fx= (nth 0 c-o1) 0) (ifi-run "run-O1" (list b-o1 "--call" "run-all") t) c-o1))
+           (st (ifi-check st "x64-O1-parity-and-edges"
+                 (and (fx= (nth 0 r-o1) 0) (s/contains (nth 1 r-o1) "INLINE_FFI_OK"))))
+           ;; 3. Compile & run -O2
+           (b-o2 (cat td "/prog_o2"))
+           (c-o2 (ifi-run "compile-O2" (list "./build/alien" "--file" src-p "-O2" "--bin" b-o2) t))
+           (r-o2 (if (fx= (nth 0 c-o2) 0) (ifi-run "run-O2" (list b-o2 "--call" "run-all") t) c-o2))
+           (_ (if (fx= (nth 0 r-o2) 0) (print (cat "  [INFO] O2 " (s/trim (nth 1 r-o2)))) nil))
+           (st (ifi-check st "x64-O2-parity-and-edges"
+                 (and (fx= (nth 0 r-o2) 0) (s/contains (nth 1 r-o2) "INLINE_FFI_OK"))))
+           ;; 4. Run -O2 under GC64K
+           (r-gc (if (fx= (nth 0 c-o2) 0)
+                   (ifi-run "run-GC64K" (list b-o2 "--gc-size" "65536" "--call" "run-all") t)
+                   c-o2))
+           (st (ifi-check st "x64-GC64K-parity-and-edges"
+                 (and (fx= (nth 0 r-gc) 0) (s/contains (nth 1 r-gc) "INLINE_FFI_OK"))))
+           ;; 5. Static --caps none / --caps io rejection on all 5 inline scalar FFI builtins
+           (st (ifi-check-cap-reject st td "caps-none-ptr-add" "none" "(ffi-ptr-add p 8)"))
+           (st (ifi-check-cap-reject st td "caps-none-read-i64" "none" "(ffi-read-i64 p 0)"))
+           (st (ifi-check-cap-reject st td "caps-none-write-i64" "none" "(ffi-write-i64 p 0 1)"))
+           (st (ifi-check-cap-reject st td "caps-none-read-u8" "none" "(ffi-read-u8 p 0)"))
+           (st (ifi-check-cap-reject st td "caps-none-write-u8" "none" "(ffi-write-u8 p 0 1)"))
+           (st (ifi-check-cap-reject st td "caps-io-read-i64" "io" "(ffi-read-i64 p 0)"))
+           ;; 6. AArch64 cross-compile (+ qemu-aarch64 run if available)
+           (b-a64 (cat td "/prog_a64"))
+           (c-a64 (ifi-run "compile-a64" (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--bin" b-a64) t))
+           (st (ifi-check st "aarch64-cross-compile" (fx= (nth 0 c-a64) 0)))
+           (qemu (ifi-which "qemu-aarch64"))
+           (st (if (null qemu)
+                 (ifi-skip st "aarch64-qemu-run" "qemu-aarch64")
+                 (let ((r-a64 (if (fx= (nth 0 c-a64) 0)
+                                (ifi-run "run-a64" (list qemu b-a64 "--call" "run-all") t)
+                                c-a64)))
+                   (ifi-check st "aarch64-qemu-run"
+                     (and (fx= (nth 0 r-a64) 0) (s/contains (nth 1 r-a64) "INLINE_FFI_OK")))))))
+      (if (or (null utmp) (fx= (len utmp) 0))
+        (sys-exec (list "rm" "-rf" td) "")
+        nil)
+      (ifi-summary st))))

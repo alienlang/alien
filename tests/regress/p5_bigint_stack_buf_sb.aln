@@ -1,0 +1,103 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; P5 BigInt sandbox fuel & memory metering regression: verifies stack-path and mmap-fallback
+;; BigInt parse/format enforce sandbox fuel and memory limits cleanly without corrupting TLS unwind state.
+
+;; Build an x86-64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Hook used by xa-jit-sandbox to compile a single-helper trampoline for x86-64 or AArch64.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Repeat string s n times onto acc.
+(def rep-str (s n acc)
+  (if (<= n 0) acc (rep-str s (- n 1) (string-append s acc))))
+
+;; Run sandbox fuel & memory limit checks on small stack-path and large mmap-path BigInt parse and format.
+(def main () !jit
+  (let* ((ts-s "1796284546000000000")
+         (ts-n (int ts-s))
+         (b64-s "1234567890123456789012345678901234567890123456789012345678901234")
+         (b64-n (int b64-s))
+         (big400-s (rep-str "1234567890" 40 ""))
+         (big400-n (int big400-s))
+         ;; Sufficient fuel/mem succeeds for small stack-path and large mmap-path parse/format.
+         (r1 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list ts-s) "none" 1048576 1000))
+         (r2 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list ts-n) "none" 1048576 1000))
+         (r3 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list b64-s) "none" 1048576 1000))
+         (r4 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list b64-n) "none" 1048576 1000))
+         (r5 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list big400-s) "none" 1048576 50000))
+         (r6 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list big400-n) "none" 1048576 50000))
+         ;; Tight fuel limit unwinds cleanly on both stack-path (64-digit) and mmap-path (400-digit) without corrupting TLS.
+         (f1 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list b64-s) "none" 1048576 1))
+         (f2 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list b64-n) "none" 1048576 1))
+         (f3 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list big400-s) "none" 1048576 10))
+         (f4 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list big400-n) "none" 1048576 10))
+         ;; Tight memory limit unwinds cleanly on large mmap-path (400-digit) and subsequent small op still works.
+         (m1 (xa-jit-sandbox (list "rt_b_string_to_number" 1) "run" (list big400-s) "none" 64 50000))
+         (m2 (xa-jit-sandbox (list "rt_b_number_to_string" 1) "run" (list big400-n) "none" 64 50000))
+         (after-ok (equal (str (int ts-s)) ts-s)))
+    (list
+      (equal r1 (vec 'ok ts-n))
+      (equal r2 (vec 'ok ts-s))
+      (equal r3 (vec 'ok b64-n))
+      (equal r4 (vec 'ok b64-s))
+      (equal r5 (vec 'ok big400-n))
+      (equal r6 (vec 'ok big400-s))
+      (equal (vec-ref f1 0) 'err)
+      (equal (vec-ref f2 0) 'err)
+      (equal (vec-ref f3 0) 'err)
+      (equal (vec-ref f4 0) 'err)
+      (equal (vec-ref m1 0) 'err)
+      (equal (vec-ref m2 0) 'err)
+      after-ok)))

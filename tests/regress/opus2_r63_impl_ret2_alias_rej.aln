@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 LOW-1): a trait's refined `-> Even` is the base type `i64` plus a carried `ensures`, so the impl's
+;; plain `-> (i64 (> result 0))` signature predicate is a mismatch there as well.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a) (mk ((x a)) -> Even))
+(impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x))
+(def main () -> i64 (mk 4))

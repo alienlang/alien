@@ -1,0 +1,176 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Every scanned object kind survives repeated minor and major Cheney collections: car == cdr diamond chains, vectors
+;; aliasing one pair, HAMT maps, closures over shared cells, structs, raw-f64 structs, ADT trees, BigInts, slices, pvecs
+;; and typed vectors, plus a shared-car chain with a quoted dotted constant wire-encoded into a spawned actor.
+
+(struct pt (a i64) (b any))
+(struct fpt (x f64) (y f64))
+(data (Tree a) (Leaf) (Node (l (Tree a)) (v a) (r (Tree a))))
+
+;; Build n nested pairs whose car and cdr are the same object.
+(def- diamond ((n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (diamond (fx- n 1) (cons acc acc))))
+
+;; Depth of a diamond chain, or a large negative value as soon as one level lost its car/cdr sharing.
+(def- diamond-depth ((x any) (d i64)) -> i64
+  (if (pairp x)
+    (if (eq (car x) (cdr x)) (diamond-depth (car x) (fx+ d 1)) -1000000)
+    d))
+
+;; The list 1..n.
+(def- chain ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (chain (fx- n 1) (cons n acc))))
+
+;; Sum of a fixnum list.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Persistent BST insert.
+(def- tree-insert ((t (Tree i64)) (k i64)) -> (Tree i64)
+  (match t
+    (Leaf (Node (Leaf) k (Leaf)))
+    ((Node l v r) (cond ((fx< k v) (Node (tree-insert l k) v r))
+                        ((fx> k v) (Node l v (tree-insert r k)))
+                        (t t)))))
+
+;; Insert n scrambled keys.
+(def- tree-build ((i i64) (n i64) (t (Tree i64))) -> (Tree i64)
+  (if (fx>= i n) t (tree-build (fx+ i 1) n (tree-insert t (fxmod (fx* i 7919) 100003)))))
+
+;; Sum of the tree's keys.
+(def- tree-sum ((t (Tree i64))) -> i64
+  (match t
+    (Leaf 0)
+    ((Node l v r) (fx+ v (fx+ (tree-sum l) (tree-sum r))))))
+
+;; n! as a BigInt.
+(def- fact ((n i64) (acc any)) -> any
+  (if (fx<= n 1) acc (fact (fx- n 1) (* acc n))))
+
+;; Map from string keys to pairs and vectors.
+(def- mk-map ((i i64) (n i64) (m (map str any))) -> (map str any)
+  (if (fx>= i n)
+    m
+    (mk-map (fx+ i 1) n (put m (cat "k" (str i)) (if (fx= (fxmod i 3) 0) (cons i (str i)) (vec i (fx* i i)))))))
+
+;; Read the map back.
+(def- map-check ((i i64) (n i64) (m (map str any)) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((v (get m (cat "k" (str i)))))
+      (map-check (fx+ i 1)
+        n
+        m
+        (fx+ acc
+          (cond
+            ((pairp v) (car v))
+            ((vecp v) (at v 1))
+            (t -1000000)))))))
+
+;; Closures capturing a shared pair-of-vector cell.
+(def- mk-closures ((i i64) (n i64) (acc (list (fn (i64) i64)))) -> (list (fn (i64) i64))
+  (if (fx>= i n)
+    acc
+    (let* ((cell (cons i (vec i (cat "c" (str i)))))
+           (f (lambda ((x i64)) (fx+ x (fx+ (car cell) (len (at (cdr cell) 1)))))))
+      (mk-closures (fx+ i 1) n (cons f acc)))))
+
+;; Call every closure once.
+(def- call-all ((fs (list (fn (i64) i64))) (acc i64)) -> i64
+  (if (null fs) acc (call-all (cdr fs) (fx+ acc (funcall (car fs) 1)))))
+
+;; Structs whose second field is a pair or a string.
+(def- mk-structs ((i i64) (n i64) (acc (list pt))) -> (list pt)
+  (if (fx>= i n)
+    acc
+    (mk-structs (fx+ i 1) n (cons (make-pt i (if (fx= (fxand i 1) 0) (cons i i) (cat "s" (str i)))) acc))))
+
+;; Fold the structs.
+(def- struct-sum ((xs (list pt)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((p (car xs))
+           (b (pt-b p)))
+      (struct-sum (cdr xs) (fx+ acc (fx+ (pt-a p) (if (pairp b) (car b) (len b))))))))
+
+;; Raw-f64 structs.
+(def- mk-fpts ((i i64) (n i64) (acc (list fpt))) -> (list fpt)
+  (if (fx>= i n) acc (mk-fpts (fx+ i 1) n (cons (make-fpt (f64 i) (f64* (f64 i) 0.5)) acc))))
+
+;; Fold the raw-f64 structs.
+(def- fpt-sum ((xs (list fpt)) (acc f64)) -> f64
+  (if (null xs) acc (fpt-sum (cdr xs) (f64+ acc (f64+ (fpt-x (car xs)) (fpt-y (car xs)))))))
+
+;; Slices into one base string.
+(def- mk-slices ((s str) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) acc (mk-slices s (fx+ i 1) n (cons (slice s (fxmod i 50) (fx+ (fxmod i 50) 10)) acc))))
+
+;; Fold one byte of each slice.
+(def- slice-sum ((xs (list any)) (acc i64)) -> i64
+  (if (null xs) acc (slice-sum (cdr xs) (fx+ acc (byte (slice-to-string (car xs)) 3)))))
+
+;; A pvec of pairs.
+(def- mk-pvec ((i i64) (n i64) (pv any)) -> any
+  (if (fx>= i n) pv (mk-pvec (fx+ i 1) n (pvec-push pv (cons i (fx* 2 i))))))
+
+;; Fold the pvec.
+(def- pvec-sum ((pv any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (pvec-sum pv (fx+ i 1) n (fx+ acc (cdr (pvec-ref pv i))))))
+
+;; Garbage that forces collections, keeping a few survivors.
+(def- churn ((n i64) (keep (list any))) -> i64
+  (if (fx<= n 0)
+    (len keep)
+    (let ((x (vec n (cons n nil) (cat "t" (str (fxmod n 97))))))
+      (churn (fx- n 1) (if (fx= (fxmod n 62500) 0) (cons x keep) keep)))))
+
+;; A cdr chain whose shared car repeats, with every fifth link also holding a vector of it.
+(def- shared-chain ((n i64) (acc any)) -> any
+  (if (fx<= n 0)
+    acc
+    (let ((s (cons n (cat "s" (str n)))))
+      (shared-chain (fx- n 1) (cons s (cons s (if (fx= (fxmod n 5) 0) (cons (vec s n) acc) acc)))))))
+
+;; Walk a chain, summing the fixnum cars of its pair elements and counting other elements.
+(def- walk ((x any) (acc i64)) -> i64
+  (cond
+    ((null x) acc)
+    ((pairp x) (walk (cdr x) (fx+ acc (if (pairp (car x)) (let ((a (car (car x)))) (if (numberp a) a 0)) 1))))
+    (t (fx+ acc 1000000))))
+
+;; Quoted constant with dotted tails and nested vectors.
+(def- konst () '((1 . forever) #(2 3) (4 5 . finished) "str" 6 (7 (8 (9 . nine))) #((10 . 11) (12 13)) . frozen-tail))
+
+;; Actor body: checks the decoded spawn arguments and replies.
+(def- worker ((parent pid) (data any) (k any)) !actors
+  (send parent (list (walk data 0) (equal k (konst)))))
+
+;; One digest over every structure.
+(def- digest ((d any) (c (list i64)) (tr (Tree i64)) (b any) (m (map str any)) (fs (list (fn (i64) i64)))
+              (ss (list pt)) (fp (list fpt)) (sl (list any)) (pv any) (iv any) (fv any)) -> (list any)
+  (list (diamond-depth d 0) (sum-list c 0) (tree-sum tr) (len (str b)) (map-check 0 2000 m 0) (call-all fs 0)
+        (struct-sum ss 0) (fpt-sum fp 0.0) (slice-sum sl 0) (pvec-sum pv 0 3000 0) (i64-vec-sum iv) (f64-vec-sum fv)))
+
+;; Build every structure, digest it, churn and round-trip through an actor, then require an unchanged digest.
+(def main () !actors
+  (let* ((d (diamond 40 'base))
+         (c (chain 30000 nil))
+         (tr (tree-build 0 2000 (Leaf)))
+         (b (fact 300 1))
+         (m (mk-map 0 2000 (map)))
+         (fs (mk-closures 0 2000 nil))
+         (ss (mk-structs 0 2000 nil))
+         (fp (mk-fpts 0 2000 nil))
+         (sl (mk-slices "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" 0 2000 nil))
+         (pv (mk-pvec 0 3000 (pvec-empty)))
+         (iv (i64-vec-from-list (chain 5000 nil)))
+         (fv (f64-vec-from-list (chain 5000 nil)))
+         (r1 (digest d c tr b m fs ss fp sl pv iv fv))
+         (k1 (churn 250000 nil))
+         (data (shared-chain 2000 'tail))
+         (me (self))
+         (_p (spawn worker (list me data (konst))))
+         (reply (recv-timeout 20000))
+         (k2 (churn 250000 nil))
+         (r2 (digest d c tr b m fs ss fp sl pv iv fv)))
+    (list (equal r1 r2) k1 k2 reply (walk data 0) r2)))

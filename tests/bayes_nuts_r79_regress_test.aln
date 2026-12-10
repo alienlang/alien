@@ -1,0 +1,74 @@
+;;; R79 regressions: Stan metric-window schedule and tail ESS for tied or odd-length chains.
+(import bayes_nuts :as n)
+(import result :as r)
+
+;; Keeps the start as the only finite point, so every transition diverges and every window sees zero variance.
+(def- pinned ((q f64-vec)) -> (pair f64 f64-vec)
+  (if (f64= (f64-vec-ref q 0) 0.0) (cons 0.0 (f64-vec-make 1 0.0)) (cons (f64/ 0.0 0.0) (f64-vec-make 1 0.0))))
+
+;; Reads the final inverse mass, which is then exactly the regularizer 0.005/(c+5) of the last window size c.
+(def- final-window? ((warm i64) (c i64)) -> bool
+  (match (n/bayes-nuts-options warm 1 0.2 0.8 4)
+    ((r/Err _) nil)
+    ((r/Ok o)
+     (match (n/bayes-nuts-sample pinned (f64-vec-make 1 0.0) o 7 0 (n/bayes-default-limits))
+       ((r/Err _) nil)
+       ((r/Ok x) (and (= (at x 3) warm) (f64= (f64-vec-ref (at x 1) 0) (f64/ 0.005 (f64 (fx+ c 5))))))))))
+
+;; Stan's last slow window for each warmup (75/25/50 buffers); 160 keeps the documented short-remainder fold.
+(def- windows-ok? () -> bool
+  (and (final-window? 300 100) (final-window? 500 200) (final-window? 900 400) (final-window? 1700 800)
+       (final-window? 1000 500) (final-window? 250 100) (final-window? 200 50) (final-window? 160 35)))
+
+;; Deterministic MINSTD-mixed integers shared with the independent Python oracle.
+(def- mix ((c i64) (t0 i64)) -> i64
+  (let* ((h (fxmod (fx+ (fx+ (fx* t0 7919) (fx* c 104729)) 12345) 1000003))
+         (h (fxmod (fx* h 48271) 2147483647)))
+    (fxmod (fx* h 48271) 2147483647)))
+
+;; Draws in [0, 1) on a 0.001 grid, so ties and boundary quantiles are exact.
+(def- unit ((c i64) (t0 i64)) -> f64 (f64/ (f64 (fxmod (mix c t0) 1000)) 1000.0))
+
+;; Builds one chain from a per-draw rule.
+(def- chain! ((kind i64) (c i64) (t0 i64) (m i64) (out !f64-vec)) -> f64-vec
+  (if (fx= t0 m) out
+    (let* ((u (unit c t0))
+           (v (case kind
+                (0 (if (f64> u 0.85) 0.85 u))
+                (1 (if (fx= t0 10) -5.0 u))
+                (2 (if (fx= (fxmod (mix c t0) 100) 0) 0.0 1.0))
+                (else u))))
+      (chain! kind c (fx+ t0 1) m (f64-vec-set out t0 v)))))
+
+;; Four chains of one kind and length.
+(def- chains ((kind i64) (m i64)) -> (vec f64-vec)
+  (vec (chain! kind 0 0 m (f64-vec-make m 0.0)) (chain! kind 1 0 m (f64-vec-make m 0.0))
+       (chain! kind 2 0 m (f64-vec-make m 0.0)) (chain! kind 3 0 m (f64-vec-make m 0.0))))
+
+;; Relative agreement with the Python oracle, which uses exact rank ties and all-draw type-7 quantiles.
+(def- close? ((x f64) (y f64)) -> bool
+  (let ((d (f64- x y))) (f64< (if (f64< d 0.0) (f64- 0.0 d) d) (f64* 1.0e-9 y))))
+
+;; Compares R-hat, bulk ESS and tail ESS with the oracle triple.
+(def- diag? ((xs (vec f64-vec)) (rh f64) (bulk f64) (tail f64)) -> bool
+  (match (n/bayes-rhat-ess xs (n/bayes-default-limits))
+    ((r/Err _) nil)
+    ((r/Ok d) (and (close? (at d 0) rh) (close? (at d 1) bulk) (close? (at d 2) tail)))))
+
+;; A: 13% of draws tied at the maximum (95% indicator constant); B: odd length whose middle draws hold the
+;; minima; C: 99% ones (both indicators constant); D: odd length whose only split-free minima are middle draws;
+;; E: ordinary data, unchanged by the fix.
+(def- tails-ok? () -> (list bool)
+  (list (diag? (chains 0 200) 1.0030786073619438 481.0838850557523 800.0)
+        (diag? (chains 1 21) 1.0107246103009593 152.24719895935547 46.056018168054486)
+        (diag? (chains 2 100) 1.0015451979342493 424.05752887339287 400.0)
+        (diag? (vec (f64-vec-from-list (list 3.0 4.0 0.5 5.0 6.0)) (f64-vec-from-list (list 3.5 4.5 0.25 5.5 6.5)))
+          1.6402186857086332 4.244279703211585 7.224719895935548)
+        (diag? (chains 3 64) 1.0204103788591707 175.49636386861775 306.3366778149387)))
+
+;; Prints one marker only when all six checks pass.
+(def main () -> str
+  (let ((w (windows-ok?)) (ts (tails-ok?)))
+    (if (and w (car ts) (car (cdr ts)) (car (cddr ts)) (car (cdr (cddr ts))) (car (cddr (cddr ts))))
+      "BAYES_R79_OK checks=6 ALL_TESTS_PASSED"
+      (cat "BAYES_R79_FAIL windows=" (str w) " tails=" (str ts)))))

@@ -1,0 +1,1344 @@
+;;; Bidirectional differential oracle for pdf against pypdf (and fpdf2). The embedded Python program writes a
+;;; reader corpus with fpdf2, pypdf and a raw object writer (classic and stream cross-references, PNG predictors, object
+;;; streams, hybrid files, incremental updates, nested page trees with inherited attributes, rotated pages, /ToUnicode
+;;; CMaps, Type0 fonts, encodings, ASCIIHex/ASCII85/RunLength/LZW/Flate chains, forms, inline images) and dumps every
+;;; file with pypdf in a canonical text form (page count, media boxes, rotation, metadata, extracted text, links,
+;;; image samples, outlines); the Alien reader's dump of each file must match exactly. In the other direction more than
+;;; 30 documents written by pdf_write/pdf_layout must open in pypdf with strict=True and zero warnings, show
+;;; the expected page counts, metadata, text, links, outlines and image pixels, and dump identically to the Alien
+;;; reader (Alien -> Alien round trip). pdf follows pypdf 7's text extraction; with pypdf 6 (the newest release
+;;; for Python 3.9) the corpus leaves out what the two versions extract differently, and the result line names the
+;;; pypdf version. Python comes from ALIEN_PYTHON_BIN, else python3 on PATH; without Python, pypdf, fpdf2 or Pillow the
+;;; test prints [SKIP] lines and PDF_ORACLE_SKIP.
+;;; Usage: build/alien -O2 --lib-dir lib --file tests/pdf_oracle_test.aln --run main
+;;;        (PDF_ORACLE_DIR=<dir> with --run main-dir re-checks a corpus and dump saved by a previous run, without Python)
+(import pdf_obj :as po)
+(import pdf_read :as rd)
+(import pdf_text :as tx)
+(import pdf_write :as pw)
+(import pdf_layout :as pl)
+(import pdf_filter :as pf)
+(import sh :as sh)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Canonical dump (Alien side)
+;; ---------------------------------------------------------------------------
+
+;; Lowercase hexadecimal digit byte.
+(def- hd ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 87)))
+
+;; Writes the lowercase hex of s.
+(def- hex-into ((sb !strbuf) (s str) (i i64)) -> !strbuf
+  (if (fx>= i (len s)) sb (hex-into (strbuf-push-byte! (strbuf-push-byte! sb (hd (fxshr (byte s i) 4))) (hd (fxand (byte s i) 15))) s (fx+ i 1))))
+
+;; Lowercase hex of a byte string.
+(def- hexl ((s str)) -> str (strbuf-to-str (hex-into (strbuf-new (fx* 2 (len s))) s 0)))
+
+;; Python repr of a float (repr's exponent form is "1e-05" / "1e+16").
+(def- py-repr ((x f64)) -> str
+  (let* ((s (f64->str x)) (e (string-find s "e" 0)))
+    (if (fx< e 0) s
+      (let* ((m (sub s 0 e)) (m2 (if (and (fx>= (len m) 2) (string-eq-at m (fx- (len m) 2) ".0")) (sub m 0 (fx- (len m) 2)) m))
+             (sign (byte s (fx+ e 1))) (digits (sub s (fx+ e 2) (len s))))
+        (cat m2 "e" (if (fx= sign 45) "-" "+") (if (fx< (len digits) 2) (cat "0" digits) digits))))))
+
+;; The oracle's number format: integral values below 1e16 as integers, others as Python repr.
+(def- fnum ((x f64)) -> str
+  (if (and (f64< x 1.0e16) (f64> x -1.0e16) (f64= x (f64 (f64->int x)))) (str (f64->int x)) (py-repr x)))
+
+;; Space-separated formatted numbers.
+(def- nums ((v (vec f64))) -> str (string-join (nums-loop v 0 nil) " "))
+
+;; Formats each number.
+(def- nums-loop ((v (vec f64)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len v)) (reverse acc) (nums-loop v (fx+ i 1) (cons (fnum (at v i)) acc))))
+
+;; Metadata lines in the oracle's key order.
+(def- meta-lines ((d rd/Doc)) -> (list str)
+  (meta-loop d (list "Title" "Author" "Subject" "Keywords" "Creator" "Producer" "CreationDate" "ModDate") nil))
+
+;; Collects present Info fields.
+(def- meta-loop ((d rd/Doc) (ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (let ((v (rd/info-field d (car ks)))) (meta-loop d (cdr ks) (if (null v) acc (cons (cat "meta " (car ks) " " (hexl v)) acc))))))
+
+;; Link lines of a page.
+(def- link-lines ((xs (list rd/Annot)) (i i64) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((a (car xs)))
+      (link-lines (cdr xs) i (if (and (equal (rd/annot-subtype a) "Link") (fx> (len (rd/annot-uri a)) 0))
+                               (cons (cat "link " (str i) " " (hexl (rd/annot-uri a)) " " (nums (rd/annot-rect a))) acc) acc)))))
+
+;; Image lines of a page (data with every non-codec filter applied, hashed).
+(def- image-lines ((d rd/Doc) (xs (list rd/Image)) (i i64) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let* ((m (car xs)) (data (match (rd/image-data d m) ((r/Ok b) b) ((r/Err e) (cat "ERR " e)))))
+      (image-lines d (cdr xs) i
+                   (cons (cat "image " (str i) " " (rd/image-name m) " " (str (rd/image-width m)) " " (str (rd/image-height m)) " "
+                              (if (fx= (len (rd/image-cs m)) 0) "-" (rd/image-cs m)) " " (str (rd/image-bpc m)) " "
+                              (if (fx= (len (rd/image-filter m)) 0) "-" (rd/image-filter m)) " " (if (rd/image-smask m) "1" "0") " "
+                              (hexl (sha256 data)))
+                         acc)))))
+
+;; The lines of every page.
+(def- page-lines ((d rd/Doc) (ps (vec rd/Page)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len ps)) acc
+    (let* ((p (at ps i))
+           (head (list (cat "page " (str i) " " (nums (rd/page-media p)) " " (str (rd/page-rotate p)))
+                       (cat "text " (str i) " " (hexl (match (tx/page-text d p) ((r/Ok s) s) ((r/Err e) (cat "ERR " e))))))))
+      (page-lines d ps (fx+ i 1) (append acc head (link-lines (rd/page-annots d ps p) i nil) (image-lines d (rd/page-images d p) i nil))))))
+
+;; Outline lines.
+(def- outline-lines ((xs (list rd/Outline)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((o (car xs)))
+      (outline-lines (cdr xs) (cons (cat "outline " (str (rd/outline-level o)) " " (str (rd/outline-page o)) " " (hexl (rd/outline-title o))) acc)))))
+
+;; The Alien reader's canonical dump of one file (without the oracle-only mode, warnings and pix lines).
+(def- alien-dump ((bytes str)) -> str
+  (match (rd/open bytes)
+    ((r/Err e) (cat "ALIEN-ERROR " e "\n"))
+    ((r/Ok d) (match (rd/pages d)
+                ((r/Err e) (cat "ALIEN-ERROR " e "\n"))
+                ((r/Ok ps) (cat (string-join (append (list (cat "pages " (str (len ps)))) (meta-lines d) (page-lines d ps 0 nil)
+                                                     (outline-lines (rd/outlines d ps) nil))
+                                             "\n")
+                                "\n"))))))
+
+;; ---------------------------------------------------------------------------
+;; Writer corpus
+;; ---------------------------------------------------------------------------
+
+;; One writer case: file name, rendered bytes and lines the pypdf dump must contain ("*" at the end matches a prefix).
+(struct WCase (name str) (bytes (r/Result str str)) (expect (list str)))
+
+;; Expected text line for page i.
+(def- etext ((i i64) (s str)) -> str (cat "text " (str i) " " (hexl s)))
+
+;; Expected metadata line.
+(def- emeta ((k str) (v str)) -> str (cat "meta " k " " (hexl v)))
+
+;; Expected outline line.
+(def- eoutline ((level i64) (page i64) (title str)) -> str (cat "outline " (str level) " " (str page) " " (hexl title)))
+
+;; Repeats s n times.
+(def- rep ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (rep s (fx- n 1)))))
+
+;; A text-only page writer with lines at 72 pt left margin, 16 pt apart.
+(def- lines-page ((xs (list str)) (y f64) (w pw/Writer)) -> pw/Writer
+  (if (null xs) w (lines-page (cdr xs) (f64- y 16.0) (pw/text 72.0 y (car xs) w))))
+
+;; Hello world.
+(def- c-hello () -> WCase
+  (make-wcase "w_hello.pdf" (pw/render (->> (pw/new-writer) (pw/set-info "Title" "Hello") (pw/add-page 612.0 792.0) (pw/set-font "Helvetica" 12.0)
+                                            (pw/text 72.0 720.0 "Hello, PDF!")))
+              (list "pages 1" (etext 0 "Hello, PDF!") (emeta "Title" "Hello") (emeta "Producer" "Alien pdf"))))
+
+;; Standard font names.
+(def- latin-fonts () -> (list str)
+  (list "Helvetica" "Helvetica-Bold" "Helvetica-Oblique" "Helvetica-BoldOblique" "Times-Roman" "Times-Bold" "Times-Italic"
+        "Times-BoldItalic" "Courier" "Courier-Bold" "Courier-Oblique" "Courier-BoldOblique"))
+
+;; One line per Latin font.
+(def- font-lines ((fs (list str)) (y f64) (w pw/Writer)) -> pw/Writer
+  (if (null fs) w (font-lines (cdr fs) (f64- y 20.0) (pw/text 72.0 y (cat (car fs) " sample text 123") (pw/set-font (car fs) 12.0 w)))))
+
+;; All twelve Latin standard fonts.
+(def- c-fonts () -> WCase
+  (make-wcase "w_fonts12.pdf" (pw/render (font-lines (latin-fonts) 740.0 (pw/add-page 612.0 792.0 (pw/new-writer))))
+              (list "pages 1" (etext 0 (string-join (fonts-text (latin-fonts) nil) "\n")))))
+
+;; Expected lines of c-fonts.
+(def- fonts-text ((fs (list str)) (acc (list str))) -> (list str)
+  (if (null fs) (reverse acc) (fonts-text (cdr fs) (cons (cat (car fs) " sample text 123") acc))))
+
+;; Symbol and ZapfDingbats with their built-in encodings.
+(def- c-symbol () -> WCase
+  (make-wcase "w_symbol.pdf"
+              (pw/render (->> (pw/new-writer) (pw/add-page 400.0 300.0) (pw/set-font "Symbol" 14.0) (pw/text 20.0 250.0 "abgdp")
+                              (pw/set-font "ZapfDingbats" 14.0) (pw/text 20.0 220.0 "!\"#n") (pw/set-font "Helvetica" 10.0) (pw/text 20.0 190.0 "latin")))
+              (list "pages 1")))
+
+;; WinAnsi specials and literal-string escapes.
+(def- c-winansi () -> WCase
+  (let ((xs (list "Euro € sign" "Quotes „ok“ ™ œ Ÿ … — ©" "Parens (a) (b) \\ back\\slash ) ( x" "Accents café naïve ß ü")))
+    (make-wcase "w_winansi.pdf" (pw/render (lines-page xs 720.0 (pw/set-font "Times-Roman" 12.0 (pw/add-page 612.0 792.0 (pw/new-writer)))))
+                (list "pages 1" (etext 0 (string-join xs "\n"))))))
+
+;; Default writer with one Letter page open.
+(def- page0 () -> pw/Writer (pw/add-page 612.0 792.0 (pw/new-writer)))
+
+;; Lines a paragraph wraps into (encoded bytes; ASCII text reads back unchanged).
+(def- wrapped ((s str) (st pl/ParaStyle)) -> (list str)
+  (let ((w (pw/set-font (pl/parastyle-font st) (pl/parastyle-size st) (page0))))
+    (pl/wrap-text (pw/writer-font w) (pl/parastyle-size st) (f64- (f64- 612.0 72.0) 72.0) s w)))
+
+;; A long ASCII paragraph.
+(def- lorem () -> str
+  (cat "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna "
+       "aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. "
+       "Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur."))
+
+;; A wrapped paragraph with an alignment; the pypdf text must be exactly the wrapped lines.
+(def- c-wrap ((al sym) (name str)) -> WCase
+  (let* ((st (pl/parastyle-with-align (pl/default-para) al)) (s (cat (lorem) " " (lorem))))
+    (make-wcase name (pw/render (pl/paragraph s st (page0))) (list "pages 1" (etext 0 (string-join (wrapped s st) "\n"))))))
+
+;; Several paragraphs flowing over pages.
+(def- flow ((k i64) (w pw/Writer)) -> pw/Writer
+  (if (fx<= k 0) w (flow (fx- k 1) (pl/paragraph (cat "Paragraph " (str k) ". " (lorem)) (pl/default-para) w))))
+
+;; Multi-page flow.
+(def- c-flow () -> WCase (make-wcase "w_flow.pdf" (pw/render (flow 30 (pw/new-writer))) nil))
+
+;; Headings with outline entries.
+(def- c-headings () -> WCase
+  (make-wcase "w_headings.pdf"
+              (pw/render (->> (pw/new-writer) (pl/heading "Introduction" 1) (pl/paragraph (lorem) (pl/default-para)) (pl/heading "Details" 2)
+                              (pl/paragraph "Short paragraph." (pl/default-para)) (pl/heading "Deep dive" 3) (pl/new-page) (pl/heading "Appendix" 1)))
+              (list "pages 2" (eoutline 0 0 "Introduction") (eoutline 1 0 "Details") (eoutline 2 0 "Deep dive") (eoutline 0 1 "Appendix"))))
+
+;; Table rows.
+(def- rows ((n i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx<= n 0) acc
+    (rows (fx- n 1) (cons (list (cat "Item " (str n)) (str (fx* n 7)) (cat (str (fx* n 3)) ".50") (if (fx= (fxmod n 5) 0) "A longer cell value that wraps onto lines" "ok")) acc))))
+
+;; Table columns.
+(def- cols () -> (list pl/Column)
+  (list (pl/make-column "Name" 120.0 'left) (pl/make-column "Qty" 60.0 'right) (pl/make-column "Price" 80.0 'right)
+        (pl/make-column "Notes" 200.0 'left)))
+
+;; A small table.
+(def- c-table () -> WCase (make-wcase "w_table.pdf" (pw/render (pl/table (cols) (rows 10 nil) (pl/default-table) (page0))) (list "pages 1")))
+
+;; A long table with header repeat and zebra striping.
+(def- c-table-long () -> WCase (make-wcase "w_table_long.pdf" (pw/render (pl/table (cols) (rows 150 nil) (pl/default-table) (page0))) nil))
+
+;; Vector shapes with line styles, clipping and transforms.
+(def- c-shapes () -> WCase
+  (make-wcase "w_shapes.pdf"
+              (pw/render (->> (page0) (pw/set-stroke-rgb 0.8 0.1 0.1) (pw/set-line-width 2.0) (pw/line 50.0 50.0 300.0 80.0)
+                              (pw/set-dash (list 6.0 3.0) 0.0) (pw/rect 50.0 100.0 120.0 60.0 'stroke) (pw/set-dash nil 0.0)
+                              (pw/set-fill-rgb 0.1 0.5 0.9) (pw/rounded-rect 200.0 100.0 150.0 80.0 12.0 'both)
+                              (pw/polygon (list (cons 400.0 100.0) (cons 500.0 180.0) (cons 450.0 60.0)) 'fill)
+                              (pw/set-line-cap 1) (pw/set-line-join 1) (pw/polyline (list (cons 50.0 300.0) (cons 90.0 340.0) (cons 130.0 300.0)))
+                              (pw/ellipse 300.0 400.0 80.0 40.0 'stroke) (pw/circle 450.0 400.0 30.0 'fill)
+                              (pw/bezier 50.0 500.0 100.0 600.0 200.0 400.0 250.0 500.0)
+                              (pw/save-state) (pw/rect-path 300.0 500.0 100.0 100.0) (pw/clip) (pw/circle 350.0 550.0 70.0 'fill) (pw/restore-state)
+                              (pw/save-state) (pw/transform 0.866 0.5 -0.5 0.866 100.0 650.0) (pw/rect 0.0 0.0 80.0 30.0 'stroke) (pw/restore-state)
+                              (pw/set-font "Helvetica" 10.0) (pw/text 50.0 740.0 "Shapes page")))
+              (list "pages 1" (etext 0 "Shapes page"))))
+
+;; Transparency through ExtGState.
+(def- c-opacity () -> WCase
+  (make-wcase "w_opacity.pdf"
+              (pw/render (->> (page0) (pw/set-fill-rgb 1.0 0.0 0.0) (pw/rect 100.0 100.0 200.0 200.0 'fill) (pw/set-opacity 0.5 0.25)
+                              (pw/set-fill-rgb 0.0 0.0 1.0) (pw/rect 200.0 200.0 200.0 200.0 'fill) (pw/set-opacity 1.0 1.0)
+                              (pw/set-opacity 0.5 0.25) (pw/text 100.0 500.0 "Translucent")))
+              (list "pages 1")))
+
+;; Bar chart.
+(def- c-bars () -> WCase
+  (make-wcase "w_bar_chart.pdf" (pw/render (pl/bar-chart 80.0 400.0 400.0 250.0 "Quarterly revenue" (list 12.5 30.0 22.0 47.25 8.0) (list "Q1" "Q2" "Q3" "Q4" "Q5") (page0)))
+              (list "pages 1")))
+
+;; Line chart.
+(def- c-lines () -> WCase
+  (make-wcase "w_line_chart.pdf"
+              (pw/render (pl/line-chart 80.0 400.0 400.0 250.0 "Latency" (list (list 1.0 3.0 2.0 5.0 4.0) (list 2.0 2.5 3.5 1.0 6.0)) (page0)))
+              (list "pages 1")))
+
+;; URI links.
+(def- c-links () -> WCase
+  (make-wcase "w_links.pdf"
+              (pw/render (->> (page0) (pw/text 72.0 700.0 "First link") (pw/link-uri 72.0 695.0 100.0 15.0 "https://example.com/one")
+                              (pw/text 72.0 650.0 "Second (paren) link") (pw/link-uri 72.0 645.0 150.0 15.5 "https://example.com/a(b)?q=1&r=2")))
+              (list "pages 1" (cat "link 0 " (hexl "https://example.com/one") " 72 695 172 710")
+                    (cat "link 0 " (hexl "https://example.com/a(b)?q=1&r=2") " 72 645 222 660.5"))))
+
+;; n bytes from a linear formula (i * a + b mod 256), k interleaved channels per pixel with channel offset c.
+(def- ramp ((n i64) (a i64) (b i64) (sb !strbuf) (i i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (ramp n a b (strbuf-push-byte! sb (fxand (fx+ (fx* i a) b) 255)) (fx+ i 1))))
+
+;; Interleaves color samples (k bytes per pixel) with one alpha byte per pixel.
+(def- interleave ((col str) (alpha str) (k i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len alpha)) (strbuf-to-str sb)
+    (interleave col alpha k (fx+ i 1) (strbuf-push-byte! (strbuf-push-slice! sb col (fx* i k) (fx* (fx+ i 1) k)) (byte alpha i)))))
+
+;; Expected pix line.
+(def- epix ((name str) (mode str) (w i64) (h i64) (px str)) -> str
+  (cat "pix 0 " name " " mode " " (str w) " " (str h) " " (hexl (sha256 px))))
+
+;; A raw image case: comps 3 (RGB) or 1 (gray), optional alpha.
+(def- c-raw-image ((name str) (comps i64) (with-alpha bool)) -> WCase
+  (let* ((iw 5) (ih 3) (n (fx* iw ih)) (col (ramp (fx* n comps) 37 11 (strbuf-new 64) 0)) (alpha (if with-alpha (ramp n 53 7 (strbuf-new 16) 0) ""))
+         (w0 (page0)))
+    (bind ((nm str) (w1 pw/Writer)) (if (fx= comps 3) (pw/image-rgb iw ih col alpha w0) (pw/image-gray iw ih col alpha w0))
+      (make-wcase name (pw/render (pw/draw-image nm 100.0 500.0 150.0 90.0 w1))
+                  (list "pages 1"
+                        (cond ((and (fx= comps 3) with-alpha) (epix nm "RGBA" iw ih (interleave col alpha 3 0 (strbuf-new 64))))
+                              ((fx= comps 3) (epix nm "RGB" iw ih col))
+                              (with-alpha (epix nm "LA" iw ih (interleave col alpha 1 0 (strbuf-new 64))))
+                              (t (epix nm "L" iw ih col))))))))
+
+;; Hex string to bytes.
+(def- unhex ((h str)) -> str (match (pf/asciihex-decode h 1048576) ((r/Ok b) b) ((r/Err _) "")))
+
+;; A JPEG passthrough case.
+(def- c-jpeg ((name str) (hex str) (mode str) (w i64) (h i64)) -> WCase
+  (bind ((nm str) (w1 pw/Writer)) (pw/image-jpeg (unhex hex) (page0))
+    (make-wcase name (pw/render (pw/text 72.0 720.0 "JPEG below" (pw/draw-image nm 72.0 500.0 160.0 80.0 w1)))
+                (list "pages 1" (cat "pix 0 " nm " " mode " " (str w) " " (str h) " *") (cat "image 0 " nm " " (str w) " " (str h) " *")))))
+
+;; Compression variants of one text document.
+(def- c-compress ((name str) (on bool) (level i64)) -> WCase
+  (make-wcase name (pw/render (lines-page (list "Compression variant" (lorem)) 720.0 (pw/set-compress on level (page0))))
+              (list "pages 1" (etext 0 (cat "Compression variant\n" (lorem))))))
+
+;; n pages with a page number line each.
+(def- numbered ((i i64) (n i64) (w pw/Writer)) -> pw/Writer
+  (if (fx>= i n) w (numbered (fx+ i 1) n (pw/text 72.0 720.0 (cat "Page number " (str (fx+ i 1))) (pw/add-page 612.0 792.0 w)))))
+
+;; A 100-page document.
+(def- c-100 () -> WCase
+  (make-wcase "w_100pages.pdf" (pw/render (numbered 0 100 (pw/new-writer)))
+              (list "pages 100" (etext 0 "Page number 1") (etext 49 "Page number 50") (etext 99 "Page number 100"))))
+
+;; Pages of different sizes.
+(def- c-sizes () -> WCase
+  (make-wcase "w_sizes.pdf"
+              (pw/render (->> (pw/new-writer) (pw/add-page 595.28 841.89) (pw/text 50.0 800.0 "A4") (pw/add-page 841.89 595.28) (pw/text 50.0 550.0 "A4 landscape")
+                              (pw/add-page 72.5 100.25) (pw/text 5.0 50.0 "tiny") (pw/add-page 1224.0 792.0) (pw/text 50.0 700.0 "Tabloid")))
+              (list "pages 4" "page 0 0 0 595.28 841.89 0" "page 1 0 0 841.89 595.28 0" "page 2 0 0 72.5 100.25 0" "page 3 0 0 1224 792 0"
+                    (etext 2 "tiny"))))
+
+;; Unicode metadata (UTF-16 with BOM when a character is outside PDFDocEncoding).
+(def- c-meta () -> WCase
+  (make-wcase "w_meta.pdf"
+              (pw/render (->> (pw/new-writer) (pw/set-info "Title" "Snowman ☃ and café") (pw/set-info "Author" "Zoë Ångström")
+                              (pw/set-info "Subject" "Plain ASCII subject") (pw/set-info "Keywords" "pdf, alien, oracle") (pw/set-info "Creator" "pdf_oracle_test")
+                              (pw/set-info "Producer" "Alien pdf (custom)") (pw/set-info "CreationDate" "D:20261205120000Z") (pw/add-page 612.0 792.0) (pw/text 72.0 700.0 "meta")))
+              (list (emeta "Title" "Snowman ☃ and café") (emeta "Author" "Zoë Ångström") (emeta "Subject" "Plain ASCII subject")
+                    (emeta "Keywords" "pdf, alien, oracle") (emeta "Creator" "pdf_oracle_test") (emeta "Producer" "Alien pdf (custom)")
+                    (emeta "CreationDate" "D:20261205120000Z"))))
+
+;; Text strings starting with the bytes of a byte-order mark: U+00FE U+00FF and U+00FF U+00FE read back as UTF-16,
+;; and U+00EF U+00BB U+00BF is the UTF-8 mark of PDF 2.0 that pypdf 7 strips from a PDFDocEncoding string.
+(def- c-bom () -> WCase
+  (let ((title "ï»¿abc") (author "þÿdef") (subject "ÿþghi") (mark "ï»¿Chapter"))
+    (make-wcase "w_bom.pdf"
+                (pw/render (->> (pw/new-writer) (pw/set-info "Title" title) (pw/set-info "Author" author) (pw/set-info "Subject" subject)
+                                (pw/add-page 612.0 792.0) (pw/text 72.0 700.0 "bom") (pw/bookmark mark 0 750.0)))
+                (list (emeta "Title" title) (emeta "Author" author) (emeta "Subject" subject) (eoutline 0 0 mark)))))
+
+;; A writer rendered without pages gets one blank page.
+(def- c-empty () -> WCase (make-wcase "w_empty.pdf" (pw/render (pw/new-writer)) (list "pages 1" (etext 0 ""))))
+
+;; Fonts and sizes mixed on one baseline.
+(def- c-mixed () -> WCase
+  (make-wcase "w_mixed_fonts.pdf"
+              (pw/render (->> (page0) (pw/set-font "Helvetica" 12.0) (pw/text 72.0 700.0 "Normal") (pw/set-font "Helvetica-Bold" 12.0) (pw/text 120.0 700.0 "bold")
+                              (pw/set-font "Times-Italic" 18.0) (pw/text 160.0 700.0 "big") (pw/set-font "Courier" 8.0) (pw/text 200.0 700.0 "mono")
+                              (pw/text 230.0 700.0 "adjacent") (pw/set-font "Helvetica" 12.0) (pw/text 72.0 680.0 "next line")))
+              (list "pages 1")))
+
+;; Runs on one baseline with gaps from touching to wide.
+(def- segs ((xs (list f64)) (i i64) (w pw/Writer)) -> pw/Writer
+  (if (null xs) w (segs (cdr xs) (fx+ i 1) (pw/text (car xs) 700.0 (cat "s" (str i)) w))))
+
+;; Gap-driven space insertion.
+(def- c-segments () -> WCase
+  (make-wcase "w_segments.pdf" (pw/render (segs (list 72.0 85.0 99.5 120.0 121.0 300.0) 0 (page0))) (list "pages 1")))
+
+;; A mixed report: headings, paragraphs, a table, a chart, a JPEG and links.
+(def- c-report ((jpeg str)) -> WCase
+  (bind ((nm str) (w1 pw/Writer)) (pw/image-jpeg (unhex jpeg) (pw/set-info "Title" "Mixed report" (pw/new-writer)))
+    (make-wcase "w_report.pdf"
+                (pw/render (->> w1 (pl/heading "Mixed report" 1) (pl/paragraph (lorem) (pl/default-para)) (pl/table (cols) (rows 12 nil) (pl/default-table))
+                                (pl/heading "Chart" 2) (pl/ensure-space 300.0) (pl/bar-chart 80.0 (f64- (pw/writer-y w1) 280.0) 300.0 200.0 "Bars" (list 3.0 9.0 4.0) (list "a" "b" "c"))
+                                (pl/new-page) (pw/draw-image nm 72.0 600.0 160.0 80.0) (pw/link-uri 72.0 600.0 160.0 80.0 "https://example.com/report")))
+                (list (emeta "Title" "Mixed report") (eoutline 0 0 "Mixed report")))))
+
+;; Words wider than the line are split.
+(def- c-long-words () -> WCase
+  (let ((s (cat "Short " (rep "abcdefghij" 12) " tail " (rep "W" 70))))
+    (make-wcase "w_long_words.pdf" (pw/render (pl/paragraph s (pl/default-para) (page0))) (list "pages 1" (etext 0 (string-join (wrapped s (pl/default-para)) "\n"))))))
+
+;; Hard line breaks and empty lines.
+(def- c-newlines () -> WCase
+  (let ((s "First line\nSecond line\n\nAfter blank"))
+    (make-wcase "w_newlines.pdf" (pw/render (pl/paragraph s (pl/default-para) (page0))) (list "pages 1" (etext 0 "First line\nSecond line\nAfter blank")))))
+
+;; Text under transformations.
+(def- c-transform () -> WCase
+  (make-wcase "w_transform.pdf"
+              (pw/render (->> (page0) (pw/save-state) (pw/transform 2.0 0.0 0.0 2.0 0.0 0.0) (pw/text 36.0 350.0 "Scaled twice") (pw/restore-state)
+                              (pw/save-state) (pw/transform 1.0 0.0 0.0 1.0 100.0 -100.0) (pw/text 72.0 600.0 "Translated") (pw/restore-state)
+                              (pw/text 72.0 400.0 "Plain")))
+              (list "pages 1")))
+
+;; Nested bookmarks with a level jump (clamped to one deeper than the previous item).
+(def- c-outline () -> WCase
+  (make-wcase "w_outline.pdf"
+              (pw/render (->> (pw/new-writer) (pw/add-page 612.0 792.0) (pw/bookmark "Part I" 0 750.0) (pw/bookmark "Chapter 1" 1 700.0)
+                              (pw/bookmark "Section 1.1" 2 650.0) (pw/add-page 612.0 792.0) (pw/bookmark "Chapter 2" 1 750.0) (pw/bookmark "Deep" 5 500.0)
+                              (pw/add-page 612.0 792.0) (pw/bookmark "Part II" 0 750.0)))
+              (list "pages 3" (eoutline 0 0 "Part I") (eoutline 1 0 "Chapter 1") (eoutline 2 0 "Section 1.1") (eoutline 1 1 "Chapter 2")
+                    (eoutline 2 1 "Deep") (eoutline 0 2 "Part II"))))
+
+;; An internal link to another page.
+(def- c-internal () -> WCase
+  (make-wcase "w_internal_link.pdf"
+              (pw/render (->> (page0) (pw/text 72.0 700.0 "Go to page 2") (pw/link-page 72.0 695.0 100.0 15.0 1 792.0) (pw/add-page 612.0 792.0) (pw/text 72.0 700.0 "Target")))
+              (list "pages 2" (etext 1 "Target"))))
+
+;; Every writer case.
+(def- wcases () -> (list WCase)
+  (list (c-hello) (c-fonts) (c-symbol) (c-winansi) (c-wrap 'left "w_wrap_left.pdf") (c-wrap 'center "w_wrap_center.pdf")
+        (c-wrap 'right "w_wrap_right.pdf") (c-wrap 'justify "w_wrap_justify.pdf") (c-flow) (c-headings) (c-table) (c-table-long)
+        (c-shapes) (c-opacity) (c-bars) (c-lines) (c-links) (c-raw-image "w_rgb.pdf" 3 nil) (c-raw-image "w_rgba.pdf" 3 t)
+        (c-raw-image "w_gray.pdf" 1 nil) (c-raw-image "w_gray_alpha.pdf" 1 t) (c-jpeg "w_jpeg_rgb.pdf" (jpeg-rgb) "RGB" 16 8)
+        (c-jpeg "w_jpeg_gray.pdf" (jpeg-gray) "L" 12 12) (c-jpeg "w_jpeg_progressive.pdf" (jpeg-prog) "RGB" 20 10)
+        (c-compress "w_nocompress.pdf" nil 0) (c-compress "w_level1.pdf" t 1) (c-compress "w_level9.pdf" t 9) (c-100) (c-sizes) (c-meta)
+        (c-empty) (c-bom) (c-mixed) (c-segments) (c-report (jpeg-rgb)) (c-long-words) (c-newlines) (c-transform) (c-outline) (c-internal)))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Writes each writer case; returns (path . case) pairs and the names that failed to render.
+(def- write-cases ((dir str) (cs (list WCase)) (acc (list (pair str WCase))) (bad (list str))) -> (values (list (pair str WCase)) (list str)) !fs
+  (if (null cs) (values (reverse acc) (reverse bad))
+    (let ((c (car cs)))
+      (match (wcase-bytes c)
+        ((r/Ok b) (let ((p (cat dir "/" (wcase-name c)))) (bytes-write-file b p 420) (write-cases dir (cdr cs) (cons (cons p c) acc) bad)))
+        ((r/Err e) (write-cases dir (cdr cs) acc (cons (cat (wcase-name c) ": " e) bad)))))))
+
+;; Splits a dump into (path . body) pairs at "=== <path>" lines.
+(def- split-dumps ((out str) (p i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (or (fx>= p (len out)) (not (string-eq-at out p "=== "))) (reverse acc)
+    (let* ((nl (string-find out "\n" p)) (path (sub out (fx+ p 4) (if (fx< nl 0) (len out) nl)))
+           (start (if (fx< nl 0) (len out) (fx+ nl 1))) (next (string-find out "\n=== " (fx- start 1)))
+           (end (if (fx< next 0) (len out) (fx+ next 1))))
+      (split-dumps out end (cons (cons path (sub out start end)) acc)))))
+
+;; Lines of a dump body.
+(def- body-lines ((s str) (p i64) (acc (list str))) -> (list str)
+  (if (fx>= p (len s)) (reverse acc)
+    (let ((nl (string-find s "\n" p))) (if (fx< nl 0) (reverse (cons (sub s p (len s)) acc)) (body-lines s (fx+ nl 1) (cons (sub s p nl) acc))))))
+
+;; True when a line belongs only to the pypdf side (mode, warnings and pix lines).
+(def- oracle-only? ((ln str)) -> bool (or (string-eq-at ln 0 "mode ") (string-eq-at ln 0 "warnings ") (string-eq-at ln 0 "pix ")))
+
+;; The comparable part of a pypdf dump body.
+(def- comparable ((body str)) -> str
+  (let ((xs (keep-lines (body-lines body 0 nil) nil))) (if (null xs) "" (cat (string-join xs "\n") "\n"))))
+
+;; Drops oracle-only lines.
+(def- keep-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((oracle-only? (car xs)) (keep-lines (cdr xs) acc)) (t (keep-lines (cdr xs) (cons (car xs) acc)))))
+
+;; True when an expected line (with an optional trailing "*" prefix wildcard) occurs in the lines.
+(def- has-line? ((xs (list str)) (e str)) -> bool
+  (let ((pre (if (and (fx> (len e) 0) (fx= (byte e (fx- (len e) 1)) 42)) (sub e 0 (fx- (len e) 1)) "")))
+    (cond ((null xs) nil)
+          ((if (fx> (len pre) 0) (string-eq-at (car xs) 0 pre) (equal (car xs) e)) t)
+          (t (has-line? (cdr xs) e)))))
+
+;; Expected lines missing from a dump.
+(def- missing ((xs (list str)) (es (list str)) (acc (list str))) -> (list str)
+  (cond ((null es) (reverse acc)) ((has-line? xs (car es)) (missing xs (cdr es) acc)) (t (missing xs (cdr es) (cons (car es) acc)))))
+
+;; Tally of the comparison: files, matches, notes on problems.
+(struct Tally (files i64) (ok i64) (notes (list str)))
+
+;; Compares pypdf dumps with Alien dumps; for writer files also checks strict mode, zero warnings and expectations.
+(def- compare ((xs (list (pair str str))) (cases (list (pair str WCase))) (t0 Tally)) -> Tally !fs-ro
+  (if (null xs) t0
+    (let* ((path (car (car xs))) (body (cdr (car xs))) (ours (alien-dump (read-file path))) (theirs (comparable body))
+           (lines (body-lines body 0 nil)) (c (assoc path cases))
+           (probs (append (if (equal ours theirs) nil (list (cat "dump mismatch " path)))
+                          (if (null c) nil
+                            (append (if (has-line? lines "mode strict") nil (list (cat "pypdf strict failed " path)))
+                                    (if (has-line? lines "warnings 0") nil (list (cat "pypdf warnings " path)))
+                                    (map-missing path (missing lines (wcase-expect (cdr c)) nil) nil))))))
+      (compare (cdr xs) cases (make-tally (fx+ (tally-files t0) 1) (if (null probs) (fx+ (tally-ok t0) 1) (tally-ok t0)) (append (tally-notes t0) probs))))))
+
+;; Formats missing-expectation notes.
+(def- map-missing ((path str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-missing path (cdr xs) (cons (cat "expected " (if (fx> (len (car xs)) 120) (sub (car xs) 0 120) (car xs)) " in " path) acc))))
+
+;; Prints notes (at most 40).
+(def- print-notes ((xs (list str)) (k i64)) -> bool !io
+  (if (or (null xs) (fx>= k 40)) t (progn (print (cat "  " (car xs))) (print-notes (cdr xs) (fx+ k 1)))))
+
+;; Nonempty stdout lines.
+(def- out-lines ((s str)) -> (list str) (keep-nonempty (body-lines s 0 nil) nil))
+
+;; Drops empty strings.
+(def- keep-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((fx= (len (car xs)) 0) (keep-nonempty (cdr xs) acc)) (t (keep-nonempty (cdr xs) (cons (car xs) acc)))))
+
+;; Runs the dumper (dump or dumppix) over paths.
+(def- dump-all ((py str) (script str) (mode str) (paths (list str))) -> str !exec
+  (let ((res (sh/exec-cmd (append (list py script mode) paths) ""))) (if (fx= (at res 0) 0) (at res 1) "")))
+
+;; Runs both directions and returns the result line.
+(def- run ((py str) (dir str)) -> str (!io !fs !exec)
+  (let* ((script (cat dir "/oracle.py"))
+         (_w (write-file script (oracle-source)))
+         (gen (sh/exec-cmd (list py script "gen" (cat dir "/corpus")) ""))
+         (rfiles (if (fx= (at gen 0) 0) (out-lines (at gen 1)) nil))
+         (_m (sh/exec-cmd (list "/bin/mkdir" "-p" (cat dir "/written")) "")))
+    (bind ((cases (list (pair str WCase))) (bad (list str)))
+      (write-cases (cat dir "/written") (wcases) nil nil)
+      (let* ((ver (let ((v (sh/exec-cmd (list py script "version") ""))) (if (fx= (at v 0) 0) (car (out-lines (at v 1))) "?")))
+             (rdump (dump-all py script "dump" rfiles))
+             (wdump (dump-all py script "dumppix" (case-paths cases nil)))
+             (_s (write-file (cat dir "/pypdf.dump") rdump))
+             (rt (compare (split-dumps rdump 0 nil) nil (make-tally 0 0 nil)))
+             (wt (compare (split-dumps wdump 0 nil) cases (make-tally 0 0 nil))))
+        (print-notes (append bad (tally-notes rt) (tally-notes wt)) 0)
+        (cat (if (and (null bad) (fx>= (tally-files rt) 30) (fx= (tally-ok rt) (tally-files rt)) (fx>= (tally-files wt) 30)
+                      (fx= (tally-ok wt) (tally-files wt)) (fx= (tally-files wt) (len (wcases))))
+               "PDF_ORACLE_OK" "FAIL: pdf oracle")
+             " reader-corpus=" (str (tally-ok rt)) "/" (str (tally-files rt)) " writer-corpus=" (str (tally-ok wt)) "/" (str (tally-files wt))
+             " (strict, 0 warnings) pypdf=" ver (if (string-eq-at ver 0 "6.") " (pypdf 6: corpus without the pypdf 7 text rules)" ""))))))
+
+;; Paths of the written cases.
+(def- case-paths ((xs (list (pair str WCase))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (case-paths (cdr xs) (cons (car (car xs)) acc))))
+
+;; Python from ALIEN_PYTHON_BIN, else python3 on PATH.
+(def- python-bin () -> (? str) (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_PYTHON_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (sh/which "python3"))))
+
+;; Entry point: skips cleanly without Python, pypdf, fpdf2 or Pillow. PDF_ORACLE_KEEP=<dir> keeps the corpus there.
+(def main () -> str (!io !fs !exec)
+  (let ((py (python-bin)))
+    (cond
+      ((null py) (progn (print "[SKIP] pdf oracle: python3 not found") "PDF_ORACLE_SKIP"))
+      ((not (fx= (at (sh/exec-cmd (list py "-c" "import pypdf, fpdf, PIL") "") 0) 0))
+       (progn (print "[SKIP] pdf oracle: pypdf, fpdf2 or Pillow not importable") "PDF_ORACLE_SKIP"))
+      (t (let* ((keep (sh/getenv "PDF_ORACLE_KEEP")) (dir (if (and (stringp keep) (fx> (len keep) 0)) keep (sh/mktemp-dir "pdf_oracle"))))
+           (if (null dir) "FAIL: pdf oracle: no temporary directory"
+             (let ((res (run py dir))) (if (and (stringp keep) (fx> (len keep) 0)) nil (sh/rm-rf dir)) res)))))))
+
+;; Re-checks a kept corpus (PDF_ORACLE_DIR, from PDF_ORACLE_KEEP) against its saved pypdf dump without Python, for
+;; cross-target runs such as AArch64 under qemu-aarch64.
+(def main-dir () -> str (!io !fs-ro !exec)
+  (let ((dir (sh/getenv "PDF_ORACLE_DIR")))
+    (if (or (null dir) (fx= (len dir) 0)) "FAIL: PDF_ORACLE_DIR not set"
+      (let ((t0 (compare (split-dumps (read-file (cat dir "/pypdf.dump")) 0 nil) nil (make-tally 0 0 nil))))
+        (print-notes (tally-notes t0) 0)
+        (cat (if (and (fx>= (tally-files t0) 30) (fx= (tally-ok t0) (tally-files t0))) "PDF_ORACLE_DIR_OK" "FAIL: pdf oracle dir")
+             " reader-corpus=" (str (tally-ok t0)) "/" (str (tally-files t0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures: small JPEG files generated with Pillow (synthetic gradients)
+;; ---------------------------------------------------------------------------
+
+;; A 16x8 baseline (SOF0) RGB JPEG, as hex.
+(def- jpeg-rgb () -> str "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f2d302d283025282928ffdb0043010707070a080a130a0a13281a161a2828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828ffc00011080008001003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00e2f45f86ff0077f73fa577ba2fc37fbbfb9fd28a2bc4a18eaddcf3b8673dc6fbbef1ffd9")
+
+;; A 12x12 baseline grayscale JPEG, as hex.
+(def- jpeg-gray () -> str "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f2d302d283025282928ffc0000b08000c000c01011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00e03e125a7fa9e3d2beb4f0d5a7fc4a62e2be66f8491afee78f4afad3c351aff64c5c57ffd9")
+
+;; A 20x10 progressive (SOF2) RGB JPEG, as hex.
+(def- jpeg-prog () -> str "ffd8ffe000104a46494600010100000100010000ffdb0043000a07070807060a0808080b0a0a0b0e18100e0d0d0e1d15161118231f2524221f2221262b372f26293429212230413134393b3e3e3e252e4449433c48373d3e3bffdb0043010a0b0b0e0d0e1c10101c3b2822283b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3bffc2001108000a001403012200021101031101ffc40017000003010000000000000000000000000000040506ffc400160101010100000000000000000000000000040305ffda000c030100021003100000018efd27ca694684aed7ffc40017100101010100000000000000000000000000020401ffda00080101000105028ca8cae65421c7ffc40017110003010000000000000000000000000000020401ffda0008010301013f019ab732b73fffc4001811000203000000000000000000000000000001020313ffda0008010201013f018dacd59fffc40014100100000000000000000000000000000020ffda0008010100063f025fffc4001a100002030101000000000000000000000000013151611121ffda0008010100013f21c0c0f0811508a845c83fffda000c03010002000300000010a8cfffc40017110100030000000000000000000000000000011121ffda0008010301013f10caa30fffc40014110100000000000000000000000000000010ffda0008010201013f100bffc4001910000203010000000000000000000000000021113191c1ffda0008010100013f10a4d257e4493049308d4c3fffd9")
+
+;; The embedded reference program (corpus generator and canonical dumper), kept in parts of at most 150 lines each.
+(def- oracle-source () -> str (cat (py-part-1) (py-part-2) (py-part-3) (py-part-4) (py-part-5) (py-part-6) (py-part-7)))
+
+;; Part 1 of the reference program.
+(def- py-part-1 () -> str
+  "\"\"\"Reference oracle for pdf: writes a corpus with fpdf2, pypdf and a raw object writer (mode gen DIR), and dumps
+PDFs in the canonical text form of tests/pdf_oracle_test.aln (mode dump FILE...).\"\"\"
+import hashlib, io, logging, os, sys, warnings, zlib, base64
+from fpdf import FPDF
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, NameObject, TextStringObject, ByteStringObject, DictionaryObject, IndirectObject
+import pypdf
+
+NL = chr(10)
+# pdf follows pypdf 7's text extraction. With pypdf 6 installed, the corpus leaves out what the two differ on
+# (positive TJ offsets past the space threshold and the gen_v7 documents).
+PYPDF7 = int(pypdf.__version__.split('.')[0]) >= 7
+
+
+def fnum(x):
+    x = float(x)
+    if x.is_integer() and abs(x) < 1e16:
+        return str(int(x))
+    return repr(x)
+
+
+def hexs(s):
+    if isinstance(s, str):
+        s = s.encode('utf-8', 'surrogatepass')
+    return s.hex()
+
+
+class Raw:
+    \"\"\"Minimal raw PDF writer: objects, then a classic table, an xref stream or both, with optional object streams.\"\"\"
+
+    def __init__(self, version='1.7'):
+        self.version = version
+        self.objs = {}
+
+    def add(self, num, body):
+        self.objs[num] = body
+
+    def stream(self, num, dict_body, data, filters=None):
+        if filters:
+            self.objs[num] = ('stream', dict_body + ' /Filter ' + filters, data)
+        else:
+            self.objs[num] = ('stream', dict_body, data)
+
+    def ser(self, num, body):
+        if isinstance(body, tuple):
+            _, d, data = body
+            head = ('<< ' + d + ' >>') if '/Length' in d else ('<< ' + d + ' /Length %d >>' % len(data))
+            return ('%d 0 obj' % num + NL + head + NL + 'stream' + NL).encode('latin-1') + data + (NL + 'endstream' + NL + 'endobj' + NL).encode('latin-1')
+        return ('%d 0 obj' % num + NL + body + NL + 'endobj' + NL).encode('latin-1')
+
+    def build(self, root=1, info=None, xref='table', objstm=(), predictor=12, prefix=b''):
+        out = bytearray(prefix or ('%PDF-' + self.version + NL + '%').encode('latin-1') + bytes([226, 227, 207, 211]) + NL.encode())
+        offs = {}
+        comp = {}
+        nums = sorted(self.objs)
+        size = max(nums) + 1
+        stm_num = size if objstm else None
+        if objstm:
+            size += 1
+            members = [n for n in nums if n in objstm]
+            head, body = [], b''
+            for i, n in enumerate(members):
+                head.append('%d %d' % (n, len(body)))
+                body += self.objs[n].encode('latin-1') + NL.encode()
+                comp[n] = (stm_num, i)
+            h = (' '.join(head) + NL).encode('latin-1')
+            data = zlib.compress(h + body)
+            self.objs[stm_num] = ('stream', '/Type /ObjStm /N %d /First %d /Filter /FlateDecode' % (len(members), len(h)), data)
+            nums = sorted(self.objs)
+        for n in nums:
+            if n in comp:
+                continue
+            offs[n] = len(out)
+            out += self.ser(n, self.objs[n])
+        trailer = '/Size %d /Root %d 0 R' % (size if xref == 'table' else size + 1, root) + (' /Info %d 0 R' % info if info else '')
+        if xref == 'table':
+            xo = len(out)
+            out += ('xref' + NL + '0 %d' % size + NL + '0000000000 65535 f' + chr(13) + NL).encode()
+            for n in range(1, size):
+                if n in offs:
+                    out += ('%010d 00000 n' % offs[n] + chr(13) + NL).encode()
+                else:
+                    out += ('0000000000 00000 f' + chr(13) + NL).encode()
+            out += ('trailer' + NL + '<< ' + trailer + ' >>' + NL + 'startxref' + NL + '%d' % xo + NL + '%%EOF' + NL).encode()
+            return bytes(out)
+        xnum = size
+        xo = len(out)
+        offs[xnum] = xo
+        rows = []
+        for n in range(0, size + 1):
+            if n in comp:
+                rows.append(bytes([2]) + comp[n][0].to_bytes(3, 'big') + comp[n][1].to_bytes(2, 'big'))
+            elif n in offs:
+                rows.append(bytes([1]) + offs[n].to_bytes(3, 'big') + (0).to_bytes(2, 'big'))
+            else:
+                rows.append(bytes([0]) + (0).to_bytes(3, 'big') + (65535 if n == 0 else 0).to_bytes(2, 'big'))
+        raw = png_encode(rows, predictor) if predictor else b''.join(rows)
+        parms = ' /DecodeParms << /Predictor %d /Columns 6 >>' % predictor if predictor else ''
+        out += self.ser(xnum, ('stream', '/Type /XRef /W [1 3 2] /Index [0 %d] ' % (size + 1) + trailer + ' /Filter /FlateDecode' + parms, zlib.compress(raw)))
+        out += ('startxref' + NL + '%d' % xo + NL + '%%EOF' + NL).encode()
+        return bytes(out)
+
+
+def png_encode(rows, predictor):
+    out = b''
+    prev = bytes(len(rows[0]))
+    ft = predictor - 10
+    for r in rows:
+        if ft == 2:
+            enc = bytes((r[i] - prev[i]) % 256 for i in range(len(r)))
+        elif ft == 1:
+            enc = bytes((r[i] - (r[i - 1] if i else 0)) % 256 for i in range(len(r)))
+        elif ft == 3:
+            enc = bytes((r[i] - (((r[i - 1] if i else 0) + prev[i]) // 2)) % 256 for i in range(len(r)))
+        elif ft == 4:
+            enc = bytes((r[i] - paeth(r[i - 1] if i else 0, prev[i], prev[i - 1] if i else 0)) % 256 for i in range(len(r)))
+        else:
+            enc, ft = r, 0
+        out += bytes([ft]) + enc
+        prev = r
+")
+
+;; Part 2 of the reference program.
+(def- py-part-2 () -> str
+  "    return out
+
+
+def paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+FONT_HELV = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'
+
+
+def page_doc(contents, fonts=None, boxes=None, extra_objs=None, xobjects=None, rotates=None, version='1.7'):
+    \"\"\"A flat document: 1 catalog, 2 pages, 3 resources, fonts from 10, pages from 100, contents from 200.\"\"\"
+    r = Raw(version)
+    fonts = fonts or [FONT_HELV]
+    n = len(contents)
+    kids = ' '.join('%d 0 R' % (100 + i) for i in range(n))
+    r.add(1, '<< /Type /Catalog /Pages 2 0 R >>')
+    r.add(2, '<< /Type /Pages /Kids [%s] /Count %d >>' % (kids, n))
+    fdict = ' '.join('/F%d %d 0 R' % (i + 1, 10 + i) for i in range(len(fonts)))
+    xo = (' /XObject << ' + ' '.join('/%s %d 0 R' % (k, v) for k, v in xobjects) + ' >>') if xobjects else ''
+    r.add(3, '<< /Font << ' + fdict + ' >>' + xo + ' >>')
+    for i, f in enumerate(fonts):
+        r.add(10 + i, f)
+    for i, c in enumerate(contents):
+        box = (boxes[i] if boxes else '[0 0 612 792]')
+        rot = (' /Rotate %d' % rotates[i]) if rotates and rotates[i] else ''
+        r.add(100 + i, '<< /Type /Page /Parent 2 0 R /MediaBox %s /Resources 3 0 R /Contents %d 0 R%s >>' % (box, 200 + i, rot))
+        if isinstance(c, tuple):
+            r.stream(200 + i, '', c[0], c[1])
+        else:
+            r.stream(200 + i, '', c.encode('latin-1'))
+    for num, body in (extra_objs or []):
+        r.objs[num] = body
+    return r
+
+
+TEXT1 = NL.join([
+    'BT /F1 12 Tf 72 720 Td (Hello raw world) Tj ET',
+    'BT /F1 12 Tf 72 700 Td [(Kerned) -120 (text) ' + ('400' if PYPDF7 else '40') + ' (with) -2000 (gaps)] TJ ET',
+    'BT /F1 11 Tf 14 TL 72 680 Td (First) Tj T* (Second via T*) Tj (Third via quote) Tj',
+    \"(Quote op) ' 2 1 (Double quote op) \\\" ET\",
+    'BT /F1 10 Tf 72 600 TD (TD moved) Tj 0 -12 TD (next) Tj ET',
+    'BT /F1 9 Tf 1 0 0 1 300 500 Tm (Matrix) Tj 1 0 0 1 340 500 Tm (same line) Tj 1 0 0 1 300 480 Tm (below) Tj ET',
+    'BT /F1 12 Tf 72 400 Td (Parens \\\\(x\\\\) and \\\\\\\\ backslash \\\\101\\\\102) Tj ET',
+    'BT /F1 12 Tf 72 380 Td <48657820737472696E67> Tj ET',
+])
+
+
+def lzw_encode(data):
+    \"\"\"PDF LZW with EarlyChange 1.\"\"\"
+    tbl = {bytes([i]): i for i in range(256)}
+    nxt, w, out = 258, 9, []
+    bits, nb = 0, 0
+    def emit(code):
+        nonlocal bits, nb
+        bits = (bits << w) | code
+        nb += w
+        while nb >= 8:
+            nb -= 8
+            out.append((bits >> nb) & 255)
+    emit(256)
+    cur = b''
+    for b in data:
+        cand = cur + bytes([b])
+        if cand in tbl:
+            cur = cand
+            continue
+        emit(tbl[cur])
+        tbl[cand] = nxt
+        nxt += 1
+        if nxt + 1 > (1 << w) and w < 12:
+            w += 1
+        if nxt >= 4094:
+            emit(256)
+            tbl = {bytes([i]): i for i in range(256)}
+            nxt, w = 258, 9
+        cur = bytes([b])
+    if cur:
+        emit(tbl[cur])
+    emit(257)
+    if nb:
+        out.append((bits << (8 - nb)) & 255)
+    return bytes(out)
+
+
+def rle_encode(data):
+    out, i = b'', 0
+    while i < len(data):
+        j = i
+        while j < len(data) and j - i < 128 and data[j] == data[i]:
+            j += 1
+        if j - i >= 3:
+            out += bytes([257 - (j - i), data[i]])
+            i = j
+        else:
+            k = min(len(data), i + 128)
+            out += bytes([k - i - 1]) + data[i:k]
+            i = k
+    return out + bytes([128])
+
+
+def gen_raw(d, files):
+    def put(name, data):
+        p = os.path.join(d, name)
+        open(p, 'wb').write(data)
+        files.append(p)
+    put('raw_basic.pdf', page_doc([TEXT1]).build())
+    put('raw_xrefstm_up.pdf', page_doc([TEXT1]).build(xref='stream', predictor=12))
+    put('raw_xrefstm_paeth.pdf', page_doc([TEXT1, 'BT /F1 14 Tf 72 700 Td (Paeth page) Tj ET']).build(xref='stream', predictor=14, objstm=(1, 2, 3, 10, 100, 101)))
+    put('raw_objstm_sub.pdf', page_doc(['BT /F1 12 Tf 50 750 Td (Sub predictor objstm) Tj ET']).build(xref='stream', predictor=11, objstm=(2, 3, 10)))
+    put('raw_objstm_avg.pdf', page_doc(['BT /F1 12 Tf 50 750 Td (Average predictor) Tj ET']).build(xref='stream', predictor=13, objstm=(1, 3, 100)))
+    put('raw_xrefstm_plain.pdf', page_doc(['BT /F1 12 Tf 50 750 Td (No predictor xref stream) Tj ET']).build(xref='stream', predictor=0))
+    gen_hybrid(put)
+    gen_incremental(put)
+    gen_tree(put)
+    gen_rotated(put)
+    gen_fonts(put)
+")
+
+;; Part 3 of the reference program.
+(def- py-part-3 () -> str
+  "    gen_filters(put)
+    gen_forms(put)
+    gen_misc(put)
+    if PYPDF7:
+        gen_v7(put)
+
+
+def gen_v7(put):
+    \"\"\"Documents for the text rules pypdf 7 changed (written only when the installed pypdf is 7 or later).\"\"\"
+    # A move not followed by text (the T* ending a ReportLab text object) does not break the line.
+    pend = NL.join([
+        'BT /F1 12 Tf 14 TL 72 700 Td (First part) Tj T* ET',
+        'BT /F1 12 Tf 160 700 Td (continues) Tj ET',
+        'BT /F1 12 Tf 72 650 Td 0 -30 Td 0 30 Td (Moves) Tj 60 0 Td (merged) Tj ET',
+    ])
+    put('raw_v7_pending.pdf', page_doc([pend]).build())
+    # After a Tf ends a fragment, the word gap is the smaller space of both fonts.
+    tf = NL.join([
+        'BT /F1 24 Tf 72 600 Td (Big) Tj /F1 6 Tf 50 0 Td (small after big) Tj ET',
+        'BT /F1 6 Tf 72 560 Td (tiny) Tj /F1 24 Tf 11 0 Td (Huge) Tj ET',
+    ])
+    put('raw_v7_tfspace.pdf', page_doc([tf]).build())
+    # Character and word spacing and horizontal scaling count in the advance; q/Q saves them.
+    sp = NL.join([
+        'BT /F1 10 Tf 4 Tc 72 500 Td (Wide letters) Tj 60 0 Td (x) Tj ET',
+        'BT /F1 10 Tf 20 Tw 72 480 Td (a b c) Tj 30 0 Td (y) Tj ET',
+        'BT /F1 10 Tf 200 Tz 72 460 Td (Stretched) Tj 50 0 Td (z) Tj ET',
+        'BT /F1 10 Tf q 6 Tc Q 72 440 Td (restored) Tj 45 0 Td (w) Tj ET',
+        \"BT /F1 10 Tf 14 TL 72 434 Td 5 2 (dq spaced) \\\" 50 0 Td (v) Tj ET\",
+    ])
+    put('raw_v7_spacing.pdf', page_doc([sp]).build())
+    # A fragment kept on the line by the baseline span but moved to another baseline is a separate word.
+    bl = NL.join([
+        'BT /F1 10 Tf 72 400 Td (A) Tj ET',
+        'BT /F1 10 Tf 79 394 Td (B) Tj ET',
+        'BT /F1 10 Tf 86 403 Td (C) Tj ET',
+    ])
+    put('raw_v7_baseline.pdf', page_doc([bl]).build())
+    # Only negative TJ offsets are word gaps, offsets count in the advance, and a TJ right after a Tf sees the output.
+    kj = NL.join([
+        'BT /F1 12 Tf 72 300 Td [(Kern) 900 (ing) -900 (gap) -100 (tight)] TJ ET',
+        'BT /F1 12 Tf 72 280 Td (Before) Tj /F1 12 Tf [-900 (after Tf)] TJ ET',
+        'BT /F1 12 Tf 72 260 Td [-900 (leading gap) 5000 (back)] TJ 30 0 Td (next) Tj ET',
+    ])
+    put('raw_v7_kerning.pdf', page_doc([kj]).build())
+
+
+def gen_hybrid(put):
+    r = page_doc(['BT /F1 12 Tf 72 720 Td (Hybrid file text) Tj ET'])
+    stm_src = r.build(xref='stream', predictor=12, objstm=(3, 10))
+    # Re-emit as a classic table whose /XRefStm points at the stream section: objects in the object stream are free
+    # in the table, so only a reader that honours /XRefStm finds them.
+    xs = stm_src.rindex(b'startxref')
+    xoff = int(stm_src[xs + 10:].split()[0])
+    body = stm_src[:xs]
+    offs = {}
+    for n in range(1, 400):
+        k = body.find(('%d 0 obj' % n).encode())
+        if k >= 0 and (k == 0 or body[k - 1:k] == NL.encode()):
+            offs[n] = k
+    size = max(offs) + 1
+    tab = bytearray(('xref' + NL + '0 %d' % size + NL + '0000000000 65535 f' + chr(13) + NL).encode())
+    for n in range(1, size):
+        tab += (('%010d 00000 n' % offs[n]) if n in offs else '0000000000 00000 f').encode() + (chr(13) + NL).encode()
+    to = len(body)
+    out = body + bytes(tab) + ('trailer' + NL + '<< /Size %d /Root 1 0 R /XRefStm %d >>' % (size, xoff) + NL + 'startxref' + NL + '%d' % to + NL + '%%EOF' + NL).encode()
+    put('raw_hybrid.pdf', out)
+
+
+def gen_incremental(put):
+    r = page_doc(['BT /F1 12 Tf 72 720 Td (Original page one) Tj ET', 'BT /F1 12 Tf 72 720 Td (Original page two) Tj ET'])
+    r.add(4, '<< /Title (Before update) /Author (Raw) >>')
+    base = r.build(info=4)
+    sx = base.rindex(b'startxref')
+    prev = int(base[sx + 10:].split()[0])
+    upd = bytearray(base)
+    offs = {}
+    newobjs = [
+        (200, ('stream', '', b'BT /F1 12 Tf 72 720 Td (Updated page one) Tj ET')),
+        (4, '<< /Title (After update) /Author (Raw) /Producer (incremental) >>'),
+        (102, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources 3 0 R /Contents 202 0 R >>'),
+        (202, ('stream', '', b'BT /F1 12 Tf 20 300 Td (Appended page three) Tj ET')),
+        (2, '<< /Type /Pages /Kids [100 0 R 101 0 R 102 0 R] /Count 3 >>'),
+    ]
+    for num, body in newobjs:
+        offs[num] = len(upd)
+        upd += r.ser(num, body)
+    xo = len(upd)
+    upd += ('xref' + NL + '0 1' + NL + '0000000000 65535 f' + chr(13) + NL).encode()
+    for num in sorted(offs):
+        upd += ('%d 1' % num + NL + '%010d 00000 n' % offs[num] + chr(13) + NL).encode()
+    upd += ('trailer' + NL + '<< /Size 203 /Root 1 0 R /Info 4 0 R /Prev %d >>' % prev + NL + 'startxref' + NL + '%d' % xo + NL + '%%EOF' + NL).encode()
+    put('raw_incremental.pdf', bytes(upd))
+    # A second update in xref-stream form on top of the classic chain.
+    sx2 = bytes(upd).rindex(b'startxref')
+    prev2 = int(bytes(upd)[sx2 + 10:].split()[0])
+    up2 = bytearray(upd)
+    o201 = len(up2)
+    up2 += r.ser(201, ('stream', '', b'BT /F1 12 Tf 72 720 Td (Second update page two) Tj ET'))
+    xo2 = len(up2)
+    rows = bytes([1]) + o201.to_bytes(3, 'big') + bytes(2) + bytes([1]) + xo2.to_bytes(3, 'big') + bytes(2)
+    up2 += r.ser(203, ('stream', '/Type /XRef /W [1 3 2] /Index [201 1 203 1] /Size 204 /Root 1 0 R /Info 4 0 R /Prev %d /Filter /FlateDecode' % prev2, zlib.compress(rows)))
+    up2 += ('startxref' + NL + '%d' % xo2 + NL + '%%EOF' + NL).encode()
+    put('raw_incremental_xrefstm.pdf', bytes(up2))
+
+
+def gen_tree(put):
+    r = Raw()
+    r.add(1, '<< /Type /Catalog /Pages 2 0 R >>')
+    r.add(2, '<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 5 /MediaBox [0 0 500 700] /Resources 3 0 R >>')
+    r.add(3, '<< /Font << /F1 10 0 R >> >>')
+    r.add(10, FONT_HELV)
+    r.add(5, '<< /Type /Pages /Parent 2 0 R /Kids [100 0 R 101 0 R] /Count 2 >>')
+    r.add(6, '<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 102 0 R] /Count 3 /MediaBox [0 0 300 300] /Rotate 90 >>')
+    r.add(7, '<< /Type /Pages /Parent 6 0 R /Kids [103 0 R 104 0 R] /Count 2 >>')
+    for i, n in enumerate([100, 101, 103, 104, 102]):
+        extra = ' /MediaBox [10 10 210 310]' if n == 101 else ''
+        r.add(n, '<< /Type /Page /Parent %d 0 R /Contents %d 0 R%s >>' % ({100: 5, 101: 5, 103: 7, 104: 7, 102: 6}[n], n + 100, extra))
+        r.stream(n + 100, '', ('BT /F1 12 Tf 20 50 Td (Tree page obj %d) Tj ET' % n).encode())
+    put('raw_tree.pdf', r.build())
+")
+
+;; Part 4 of the reference program.
+(def- py-part-4 () -> str
+  "
+
+def gen_rotated(put):
+    contents = [
+        'BT /F1 12 Tf 0 1 -1 0 300 100 Tm (Rotated text ninety) Tj 0 1 -1 0 320 100 Tm (next column) Tj ET',
+        'BT /F1 12 Tf -1 0 0 -1 500 700 Tm (Upside down) Tj -1 0 0 -1 500 680 Tm (second) Tj ET',
+        'BT /F1 12 Tf 0 -1 1 0 100 700 Tm (Two seventy) Tj ET',
+        'BT /F1 12 Tf 72 720 Td (Plain on rotated page) Tj ET',
+    ]
+    put('raw_rotated.pdf', page_doc(contents, rotates=[90, 180, 270, 0], boxes=['[0 0 612 792]', '[0 0 792 612]', '[0 0 612 792]', '[0 0 595.28 841.89]']).build())
+
+def gen_fonts(put):
+    diff = '<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /Alpha /Beta 97 /eacute /uni263A] >> >>'
+    cmap = NL.join(['/CIDInit /ProcSet findresource begin', '12 dict begin', 'begincmap',
+                    '/CMapName /Custom def', '1 begincodespacerange', '<00> <FF>', 'endcodespacerange',
+                    '2 beginbfchar', '<41> <0058>', '<42> <00590059>', 'endbfchar',
+                    '1 beginbfrange', '<61> <63> <0430>', 'endbfrange', 'endcmap', 'CMapName currentdict /CMap defineresource pop', 'end', 'end'])
+    t1 = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 20 0 R >>'
+    cmap0 = NL.join(['/CIDInit /ProcSet findresource begin', '12 dict begin', 'begincmap', '/CMapName /Adobe-Identity-UCS def',
+                     '1 begincodespacerange', '<0000> <FFFF>', 'endcodespacerange',
+                     '3 beginbfchar', '<0003> <0020>', '<0024> <0041>', '<0025> <0042>', 'endbfchar',
+                     '2 beginbfrange', '<0044> <0046> <0061>', '<0050> <0052> [<05D0> <05D1> <05D2>]', 'endbfrange', 'endcmap', 'end', 'end'])
+    t0 = '<< /Type /Font /Subtype /Type0 /BaseFont /Custom /Encoding /Identity-H /DescendantFonts [21 0 R] /ToUnicode 22 0 R >>'
+    desc = '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Custom /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 /W [3 [250] 36 37 700 68 [500 520 540]] >>'
+    contents = [
+        'BT /F1 12 Tf 72 720 Td (ABab) Tj ( mixed) Tj ET BT /F2 12 Tf 72 700 Td (ABabc d) Tj ET',
+        'BT /F3 12 Tf 72 720 Td <0024002500030044004500460003002400250003> Tj ET BT /F3 12 Tf 72 690 Td <00500051005200030024> Tj ET',
+        'BT /F4 12 Tf 72 720 Td (Mac \\x8e\\x9a text) Tj ET BT /F5 12 Tf 72 700 Td (Std \\xb1\\xc1 x) Tj ET BT /F6 12 Tf 72 680 Td (abg) Tj ET BT /F7 12 Tf 72 660 Td (\\x21\\x22n) Tj ET',
+    ]
+    fonts = [diff, t1, t0, '<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /MacRomanEncoding >>',
+             '<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>', '<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>',
+             '<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>']
+    r = page_doc(contents, fonts=fonts, extra_objs=[(20, ('stream', '', cmap.encode())), (21, desc), (22, ('stream', '', cmap0.encode()))])
+    put('raw_fonts.pdf', r.build())
+    wfont = '<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 32 /LastChar 40 /Widths [200 300 400 500 600 700 800 900 1000] /Encoding /WinAnsiEncoding >>'
+    put('raw_widths.pdf', page_doc(['BT /F1 10 Tf 72 720 Td (!!) Tj 10 0 Td (##) Tj 30 0 Td (ab) Tj ET BT /F1 10 Tf 72 700 Td [(x) -300 (y) -50 (z)] TJ ET'], fonts=[wfont]).build())
+
+
+def gen_filters(put):
+    t = 'BT /F1 12 Tf 72 720 Td (Filtered %s content) Tj ET'
+    pages = [
+        ((t % 'hex').encode().hex().upper().encode() + b'>', '/ASCIIHexDecode'),
+        (base64.a85encode((t % 'ascii85').encode(), adobe=True)[2:], '/ASCII85Decode'),
+        (base64.a85encode(zlib.compress((t % 'chained').encode()), adobe=True)[2:], '[/ASCII85Decode /FlateDecode]'),
+        (rle_encode((t % 'runlength').encode() + b' ' * 40), '/RunLengthDecode'),
+        (lzw_encode((t % 'lzw').encode() * 3), '/LZWDecode'),
+        (zlib.compress((t % 'flate').encode(), 9), '/FlateDecode'),
+    ]
+    put('raw_filters.pdf', page_doc([(d, f) for d, f in pages]).build())
+    big = NL.join('BT /F1 8 Tf 40 %d Td (Line %d of a long compressed predictor-free page) Tj ET' % (780 - 9 * i, i) for i in range(80))
+    put('raw_long_page.pdf', page_doc([(zlib.compress(big.encode()), '/FlateDecode')]).build(xref='stream', predictor=12))
+
+
+def gen_forms(put):
+    r = page_doc(['BT /F1 12 Tf 72 720 Td (Before form) Tj ET q 1 0 0 1 100 100 cm /Fm1 Do Q BT /F1 12 Tf 72 400 Td (After form) Tj ET /Im9 Do'],
+                 xobjects=[('Fm1', 30), ('Im9', 32)])
+    r.stream(30, '/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Font << /F1 10 0 R >> /XObject << /Fm2 31 0 R >> >>',
+             b'BT /F1 10 Tf 10 200 Td (Inside form one) Tj ET /Fm2 Do')
+    r.stream(31, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 10 0 R >> >>',
+             b'BT /F1 9 Tf 5 50 Td (Nested form two) Tj ET')
+    r.stream(32, '/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8', bytes([0, 64, 128, 255]))
+    put('raw_forms.pdf', r.build())
+
+
+def gen_misc(put):
+    r = page_doc(['BT /F1 12 Tf 72 720 Td (Info strings) Tj ET'])
+    title = (bytes([254, 255]) + '\\u00dcn\\u00efc\\u00f6d\\u00e9 \\u263a Title'.encode('utf-16-be'))
+    r.add(4, '<< /Title <' + title.hex() + '> /Author (Pdf\\\\225Doc) /Subject (Plain subject) /Keywords (a, b) /Creator (raw) /CreationDate (D:20260102030405Z) >>')
+    put('raw_info.pdf', r.build(info=4))
+    cm = 'q 2 0 0 2 0 0 cm BT /F1 6 Tf 36 360 Td (Scaled by cm) Tj ET Q q BT 1.5 0 0 1.5 72 300 Tm /F1 8 Tf (Tm scaled) Tj 120 Tz 2 Tc 3 Tw (more) Tj ET Q BT /F1 12 Tf 72 200 Td (After Q) Tj ET'
+    put('raw_cm.pdf', page_doc([cm]).build())
+    inline = b'BT /F1 12 Tf 72 720 Td (Before inline) Tj ET q 10 0 0 10 72 600 cm BI /W 2 /H 2 /CS /G /BPC 8 ID ' + bytes([0, 64, 128, 255]) + b' EI Q BT /F1 12 Tf 72 500 Td (After inline) Tj ET'
+    put('raw_inline.pdf', page_doc([(inline, None)]).build())
+    r2 = page_doc(['BT /F1 12 Tf 72 720 Td (Indirect length stream) Tj ET'])
+    data = b'BT /F1 12 Tf 72 720 Td (Indirect length stream) Tj ET'
+    r2.objs[200] = ('stream', '/Length 299 0 R', data)
+    r2.add(299, str(len(data)))
+    put('raw_reflen.pdf', append_obj(r2.build(), 300, '(appended)'))
+    ws = b'%PDF-1.4' + bytes([13]) + b'%' + bytes([226, 227, 207, 211]) + bytes([13])
+    r3 = page_doc(['BT' + chr(12) + '/F1 12 Tf % comment here' + chr(13) + '72 720 Td (Odd whitespace) Tj ET'], version='1.4')
+    put('raw_whitespace.pdf', r3.build(prefix=ws))
+
+
+def append_obj(pdf, num, body):
+    sx = pdf.rindex(b'startxref')
+    xo = int(pdf[sx + 10:].split()[0])
+    tail = pdf[xo:]
+    size = int(tail.split(b'/Size')[1].split()[0])
+    root = b'/Root ' + tail.split(b'/Root')[1].split(b'R')[0].strip() + b' R'
+    off = len(pdf)
+    out = pdf + ('%d 0 obj' % num + NL + body + NL + 'endobj' + NL).encode()
+    xo2 = len(out)
+    out += ('xref' + NL + '0 1' + NL + '0000000000 65535 f' + chr(13) + NL + '%d 1' % num + NL + '%010d 00000 n' % off + chr(13) + NL).encode()
+    out += b'trailer' + NL.encode() + b'<< /Size %d ' % max(size, num + 1) + root + b' /Prev %d >>' % xo + NL.encode()
+    out += ('startxref' + NL + '%d' % xo2 + NL + '%%EOF' + NL).encode()
+    return out
+
+LOREM = ('Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore '
+         'magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo.')
+
+
+def fp(**kw):
+    pdf = FPDF(**kw)
+    pdf.core_fonts_encoding = 'windows-1252'
+    return pdf
+
+
+def gen_fpdf(d, files):
+    def out(pdf, name):
+        p = os.path.join(d, name)
+        pdf.output(p)
+        files.append(p)
+    pdf = fp()
+    pdf.add_page()
+    y = 20
+    for fam, st in [('Helvetica', ''), ('Helvetica', 'B'), ('Helvetica', 'I'), ('Helvetica', 'BI'), ('Times', ''), ('Times', 'B'),
+                    ('Times', 'I'), ('Times', 'BI'), ('Courier', ''), ('Courier', 'B'), ('Courier', 'I'), ('Courier', 'BI')]:
+        pdf.set_font(fam, st, 12)
+        pdf.set_xy(15, y)
+        pdf.cell(text='%s %s: The quick brown fox jumps over the lazy dog 0123456789' % (fam, st or 'R'))
+")
+
+;; Part 5 of the reference program.
+(def- py-part-5 () -> str
+  "        y += 9
+    pdf.set_font('Symbol', '', 12)
+    pdf.set_xy(15, y)
+    pdf.cell(text='abgd')
+    pdf.set_font('ZapfDingbats', '', 12)
+    pdf.set_xy(15, y + 9)
+    pdf.cell(text='!\"#n')
+    out(pdf, 'fpdf_fonts.pdf')
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_font('Helvetica', size=11)
+    for al in ['L', 'C', 'R', 'J']:
+        pdf.multi_cell(0, 6, (al + ': ' + LOREM + ' ') * 2, align=al)
+        pdf.ln(4)
+    out(pdf, 'fpdf_multicell.pdf')
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_font('Times', size=10)
+    with pdf.table() as table:
+        for row in [('Name', 'Qty', 'Price'), ('Widget', '3', '9.99'), ('Gadget with a long name', '12', '120.00'), ('Thing', '1', '0.50')]:
+            r = table.row()
+            for c in row:
+                r.cell(c)
+    out(pdf, 'fpdf_table.pdf')
+    pdf = fp()
+    pdf.set_compression(False)
+    pdf.add_page()
+    pdf.set_font('Courier', size=12)
+    pdf.cell(text='Uncompressed (parens) and \\\\ backslash')
+    out(pdf, 'fpdf_nocompress.pdf')
+    gen_fpdf2(out)
+
+
+def gen_fpdf2(out):
+    pdf = fp()
+    pdf.set_title('Links and outline')
+    pdf.set_author('fpdf2 oracle')
+    pdf.set_subject('Subject line')
+    pdf.set_keywords('pdf, oracle')
+    pdf.set_creator('oracle')
+    pdf.set_font('Helvetica', size=12)
+    for i in range(3):
+        pdf.add_page()
+        pdf.start_section('Chapter %d' % (i + 1))
+        pdf.cell(text='Chapter %d body' % (i + 1))
+        pdf.ln(10)
+        pdf.cell(text='Visit example', link='https://example.com/ch%d' % (i + 1))
+        if i == 1:
+            pdf.start_section('Section 2.1', level=1)
+            pdf.ln(10)
+            pdf.cell(text='Subsection text')
+    out(pdf, 'fpdf_links_outline.pdf')
+    from PIL import Image
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_font('Helvetica', size=10)
+    pdf.cell(text='Images below')
+    rgb = Image.new('RGB', (8, 6))
+    rgb.putdata([((x * 30) % 256, (y * 40) % 256, ((x + y) * 20) % 256) for y in range(6) for x in range(8)])
+    rgba = Image.new('RGBA', (5, 5))
+    rgba.putdata([((x * 50) % 256, 100, (y * 50) % 256, (x * y * 10) % 256) for y in range(5) for x in range(5)])
+    gray = Image.new('L', (7, 3))
+    gray.putdata([(x * 36) % 256 for y in range(3) for x in range(7)])
+    jb = io.BytesIO()
+    rgb.resize((16, 12)).save(jb, format='JPEG', quality=90)
+    pdf.image(rgb, x=10, y=20, w=40)
+    pdf.image(rgba, x=60, y=20, w=30)
+    pdf.image(gray, x=100, y=20, w=35)
+    pdf.image(io.BytesIO(jb.getvalue()), x=140, y=20, w=40)
+    out(pdf, 'fpdf_images.pdf')
+    pdf = fp()
+    pdf.set_font('Times', size=11)
+    for i in range(100):
+        pdf.add_page()
+        pdf.cell(text='Page %d of a hundred' % (i + 1))
+        pdf.ln(8)
+        pdf.multi_cell(0, 5, LOREM[: 40 + (i * 7) % 150])
+    out(pdf, 'fpdf_100pages.pdf')
+    pdf = fp()
+    pdf.set_font('Helvetica', size=14)
+    for orient, fmt in [('P', 'A4'), ('L', 'A4'), ('P', 'Letter'), ('L', 'Legal'), ('P', (100, 150))]:
+        pdf.add_page(orientation=orient, format=fmt)
+        pdf.cell(text='Page %s %s' % (orient, fmt))
+    out(pdf, 'fpdf_mixed_sizes.pdf')
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_draw_color(200, 0, 0)
+    pdf.set_fill_color(0, 120, 200)
+    pdf.rect(20, 20, 60, 30, style='DF')
+    pdf.ellipse(100, 20, 50, 30, style='D')
+    pdf.line(20, 80, 180, 90)
+    pdf.set_font('Helvetica', size=12)
+    pdf.text(25, 40, 'Text over shapes')
+    pdf.set_xy(20, 100)
+    pdf.cell(text='Cell after drawing')
+    out(pdf, 'fpdf_shapes.pdf')
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_font('Helvetica', size=12)
+    pdf.cell(text='WinAnsi: \\u20ac \\u201equote\\u201c \\u2122 \\u0153 \\u0178 \\u00e9\\u00e8\\u00ea \\u00df \\u2026 \\u2014 \\u00a9')
+    pdf.ln(10)
+    pdf.cell(text='Latin-1: \\u00c0\\u00c1\\u00c2\\u00c3\\u00c4\\u00c5\\u00c6\\u00c7 \\u00fc\\u00fd\\u00fe\\u00ff')
+    out(pdf, 'fpdf_winansi.pdf')
+    pdf = fp()
+    pdf.add_page()
+    pdf.set_font('Courier', size=9)
+    for i in range(40):
+        pdf.cell(60, 5, 'Col A %d' % i)
+        pdf.cell(60, 5, 'Col B %d' % (i * i))
+        pdf.cell(60, 5, 'Col C', new_x='LMARGIN', new_y='NEXT')
+    out(pdf, 'fpdf_columns.pdf')
+
+
+def gen_pypdf(d, files, src):
+    def save(w, name):
+        p = os.path.join(d, name)
+        with open(p, 'wb') as f:
+            w.write(f)
+        files.append(p)
+    r = PdfReader(src['fpdf_fonts.pdf'])
+")
+
+;; Part 6 of the reference program.
+(def- py-part-6 () -> str
+  "    w = PdfWriter(clone_from=r)
+    w.pages[0].rotate(90)
+    w.add_blank_page(300, 400)
+    save(w, 'pypdf_rotate.pdf')
+    w = PdfWriter(src['fpdf_links_outline.pdf'], incremental=True)
+    w.add_metadata({'/Title': 'Incremental title \\u00e9', '/Producer': 'pypdf incremental'})
+    w.add_blank_page(200, 200)
+    save(w, 'pypdf_incremental.pdf')
+    w = PdfWriter()
+    for name in ['fpdf_multicell.pdf', 'fpdf_table.pdf', 'fpdf_shapes.pdf']:
+        for pg in PdfReader(src[name]).pages:
+            w.add_page(pg)
+    save(w, 'pypdf_merge.pdf')
+    w = PdfWriter(clone_from=src['fpdf_nocompress.pdf'])
+    for pg in w.pages:
+        pg.compress_content_streams()
+    w.compress_identical_objects()
+    save(w, 'pypdf_compress.pdf')
+    w = PdfWriter()
+    for wd, ht in [(612, 792), (595.28, 841.89), (100.5, 200.25)]:
+        w.add_blank_page(wd, ht)
+    w.add_metadata({'/Title': 'Blank \\u2603 pages', '/Author': 'pypdf', '/Subject': 'blank'})
+    save(w, 'pypdf_blank.pdf')
+    w = PdfWriter(clone_from=src['fpdf_winansi.pdf'])
+    w.add_metadata({'/Keywords': 'cloned'})
+    w.pages[0].rotate(180)
+    save(w, 'pypdf_clone_rotate.pdf')
+
+
+def gen(d):
+    os.makedirs(d, exist_ok=True)
+    files = []
+    gen_raw(d, files)
+    gen_fpdf(d, files)
+    src = {os.path.basename(p): p for p in files}
+    gen_pypdf(d, files, src)
+    sys.stdout.write(NL.join(files) + NL)
+
+
+class Collect(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self, logging.WARNING)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def num_list(xs):
+    return ' '.join(fnum(x) for x in xs)
+
+
+def text_value(v):
+    if isinstance(v, TextStringObject):
+        return hexs(str(v))
+    if isinstance(v, ByteStringObject):
+        return hexs('<' + bytes(v).hex().upper() + '>')
+    return None
+
+
+def form_images(res, prefix, seen, out, depth):
+    xo = res.get('/XObject') if res else None
+    if xo is None or depth > 8:
+        return
+    xo = xo.get_object()
+    for name, ref in xo.items():
+        o = ref.get_object()
+        st = o.get('/Subtype')
+        if st == '/Image':
+            cs = o.get('/ColorSpace')
+            cs = cs.get_object() if cs is not None else None
+            if isinstance(cs, ArrayObject):
+                cs = cs[0].get_object() if len(cs) else ''
+            filt = o.get('/Filter')
+            filt = filt.get_object() if filt is not None else None
+            last = filt[-1] if isinstance(filt, ArrayObject) and len(filt) else (filt or '')
+            codec = str(last)[1:] if str(last) in ('/DCTDecode', '/JPXDecode', '/CCITTFaxDecode', '/JBIG2Decode', '/DCT', '/CCF') else ''
+            codec = {'DCT': 'DCTDecode', 'CCF': 'CCITTFaxDecode'}.get(codec, codec)
+            data = o.get_data()
+            out.append('image %s %d %d %s %d %s %d %s' % (prefix + name[1:], int(o.get('/Width', 0)), int(o.get('/Height', 0)), str(cs or '')[1:] or '-',
+                                                     int(o.get('/BitsPerComponent', 8)), codec or '-', 1 if '/SMask' in o else 0, hashlib.sha256(data).hexdigest()))
+        elif st == '/Form':
+            num = ref.idnum if isinstance(ref, IndirectObject) else -1
+            if num < 0 or num not in seen:
+                form_images(o.get('/Resources').get_object() if o.get('/Resources') is not None else None, prefix + name[1:] + '/', seen | {num}, out, depth + 1)
+
+
+def outline_lines(reader, items, level, out):
+    for it in items:
+        if isinstance(it, list):
+            outline_lines(reader, it, level + 1, out)
+        else:
+            try:
+                pg = reader.get_destination_page_number(it)
+            except Exception:
+                pg = -1
+            out.append('outline %d %d %s' % (level, pg if pg is not None else -1, hexs(str(it.title or ''))))
+
+
+def dump_reader(r, pix):
+    out = ['pages %d' % len(r.pages)]
+    info = r.trailer.get('/Info')
+    info = info.get_object() if info is not None else {}
+    for k in ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate', 'ModDate']:
+        v = text_value(info.get('/' + k)) if info else None
+        if v is not None:
+            out.append('meta %s %s' % (k, v))
+    for i, p in enumerate(r.pages):
+        out.append('page %d %s %d' % (i, num_list(p.mediabox), int(p.get('/Rotate', 0) or 0)))
+        out.append('text %d %s' % (i, hexs(p.extract_text())))
+        for a in (p.get('/Annots') or []):
+            a = a.get_object()
+            act = a.get('/A')
+            act = act.get_object() if act is not None else None
+            uri = act.get('/URI') if act is not None else None
+            if a.get('/Subtype') == '/Link' and uri is not None:
+                out.append('link %d %s %s' % (i, hexs(str(uri)), num_list(a.get('/Rect'))))
+        imgs = []
+        res = p.get('/Resources')
+        form_images(res.get_object() if res is not None else None, '', {p.indirect_reference.idnum} if p.indirect_reference else set(), imgs, 0)
+")
+
+;; Part 7 of the reference program.
+(def- py-part-7 () -> str
+  "        out.extend('%s %s' % (s.split(' ', 1)[0], '%d %s' % (i, s.split(' ', 1)[1])) for s in imgs)
+        if pix:
+            for im in p.images:
+                pil = im.image
+                out.append('pix %d %s %s %d %d %s' % (i, im.name.rsplit('.', 1)[0], pil.mode, pil.size[0], pil.size[1], hashlib.sha256(pil.tobytes()).hexdigest()))
+    outline_lines(r, r.outline, 0, out)
+    return out
+
+
+def dump_one(path, pix):
+    col = Collect()
+    lg = logging.getLogger('pypdf')
+    lg.addHandler(col)
+    lg.setLevel(logging.WARNING)
+    with warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter('always')
+        try:
+            body = dump_reader(PdfReader(path, strict=True), pix)
+            mode = 'strict'
+        except Exception as e:
+            try:
+                body = dump_reader(PdfReader(path, strict=False), pix)
+                mode = 'lenient'
+            except Exception as e2:
+                body, mode = [], 'error ' + type(e2).__name__
+    lg.removeHandler(col)
+    return ['=== ' + path, 'mode ' + mode, 'warnings %d' % (len(col.records) + len(ws))] + body
+
+
+def main():
+    if sys.argv[1] == 'version':
+        print(pypdf.__version__)
+        return
+    if sys.argv[1] == 'gen':
+        gen(sys.argv[2])
+        return
+    pix = sys.argv[1] == 'dumppix'
+    lines = []
+    for p in sys.argv[2:]:
+        lines.extend(dump_one(p, pix))
+    sys.stdout.buffer.write((NL.join(lines) + NL).encode('utf-8', 'surrogatepass'))
+
+
+main()
+")

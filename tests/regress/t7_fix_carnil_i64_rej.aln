@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Real non-pair arguments stay static errors after the (car nil) / (cdr nil) fix.
+(def bad ((n i64)) (car n))
+(def main () (bad 42))

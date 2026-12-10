@@ -1,0 +1,55 @@
+;;; lib/acr_quic_pqc.aln -- ML-DSA QUIC server identities and SecretBuf 1-RTT secret vaults for lib/acr_quic.aln
+;;;
+;;; Checked with `--strict-types`. lib/acr_quic.aln keeps its `!ffi`-free API; this adapter adds:
+;;;   1. ML-DSA-44/65/87 (FIPS 204, 0x0904..0x0906) server identities: a self-signed ML-DSA certificate
+;;;      (lib/acr_quic_crypto.aln over lib/x509_pqc.aln) packed into a QuicConfig whose public key is the
+;;;      FIPS 204 key a client pins with quic-client-config. Handshakes then sign CertificateVerify with hedged pure
+;;;      ML-DSA and clients verify it through lib/acr_tls_pqc.aln, under any negotiated suite and key exchange.
+;;;   2. SecretBuf vaults (crypto_secret) for RFC 9001 Section 6 1-RTT traffic secrets of either hash (32-byte
+;;;      SHA-256 or 48-byte TLS_AES_256_GCM_SHA384): quic-ku-vault-next! derives the next key phase into a fresh
+;;;      best-effort mlock'ed buffer and wipes, audits and unmaps the previous phase, and quic-vault-scrub-all!
+;;;      wipes every vault at connection teardown.
+;;;
+;;; Honest scope: the live connection actor keeps its own traffic secrets as GC strings; they become unreachable
+;;; on key update and close but are not wiped. Only the vault pages are guaranteed zeroed.
+
+(module acr_quic_pqc
+  (import acr_quic :as q)
+  (import acr_quic_crypto :as qc)
+  (import crypto_secret :as cs)
+  (export quic-mldsa-server-config quic-new-mldsa-server-config quic-secret-vault quic-ku-vault-next!
+          quic-vault-packet-keys quic-vault-scrub-all!)
+
+  ;; Server QuicConfig for a FIPS 204 ML-DSA-level (44, 65, 87) identity from the 32-byte seed xi, with the
+  ;; quic-server-config defaults (30 s idle, 1 MiB / 256 KiB windows, 100 streams); nil for a bad level or seed.
+  ;; Its quicconfig-pub is the ML-DSA public key clients pin.
+  (def quic-mldsa-server-config ((level i64) (xi str) (alpn str)) -> (? q/QuicConfig)
+    (let ((c (if (fx= (len xi) 32) (qc/quic-mldsa-cert level xi) nil)))
+      (if (null c) nil
+        (q/make-quicconfig (qc/quic-mldsa-id-blob level xi (car c)) (cdr c) alpn 0 30000 1048576 262144 100))))
+
+  ;; quic-mldsa-server-config with a fresh seed from the OS CSPRNG.
+  (def quic-new-mldsa-server-config ((level i64) (alpn str)) -> (? q/QuicConfig) !fs-ro
+    (quic-mldsa-server-config level (cs/csprng-bytes 32) alpn))
+
+  ;; Best-effort mlock'ed SecretBuf holding a copy of a 32-byte (SHA-256) or 48-byte (SHA-384) 1-RTT traffic secret;
+  ;; the caller's str is not wiped.
+  (def quic-secret-vault ((secret str)) -> cs/SecretBuf (!ffi !fs-ro)
+    (if (qc/quic-secret-len-ok secret)
+      (cs/secret-lock! (cs/secret-from-bytes secret))
+      (error "acr_quic_pqc: 1-RTT traffic secret must be 32 or 48 bytes")))
+
+  ;; RFC 9001 Section 6.1 key update of a vaulted secret: the next-phase secret (same length and hash) in a new
+  ;; vault, after the previous phase is wiped, audited and unmapped; only the returned handle stays valid.
+  (def quic-ku-vault-next! ((v cs/SecretBuf)) -> cs/SecretBuf (!ffi !fs-ro)
+    (let* ((nx (quic-secret-vault (cs/secret-with-bytes v (lambda ((b str)) (qc/quic-ku-secret b)))))
+           (_f (cs/secret-free! v)))
+      nx))
+
+  ;; RFC 9001 Section 5.1 packet protection material (key iv hp) of a vaulted secret for cipher.
+  (def quic-vault-packet-keys ((cipher i64) (v cs/SecretBuf)) -> (list str) !ffi
+    (cs/secret-with-bytes v (lambda ((b str)) (qc/quic-packet-keys cipher b))))
+
+  ;; Connection teardown: wipe, audit and unmap every vaulted secret; returns t.
+  (def quic-vault-scrub-all! ((vs (list cs/SecretBuf))) -> bool !ffi
+    (cs/secret-free-all! vs)))

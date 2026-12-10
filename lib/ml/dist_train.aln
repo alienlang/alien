@@ -1,0 +1,243 @@
+;;; Internal to ml.dist. Pure optimizer, DDP bucketing, and tensor-parallel graph helpers.
+
+(module ml.dist_train
+  (import ml.pytree_keys :as keys)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as ag)
+  (import ml.dist_comm :as comm)
+  (export map-vals-by-keys zip-to-map dedupe-sorted-keys
+          zeros-like-param-map skip-output-group shard-adam-bias
+          sharded-opt-step count-valid-loop rebuild-tree-from-leaves
+          ddp-bucket-plan-loop flatten-bucket-grads unflatten-bucket-grads
+          shard-adamw-outputs tp-row-cotangents tp-col-cotangents)
+
+  ;; Collects values from map m in order of ks.
+  (def map-vals-by-keys ((m any) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks)
+      (reverse acc)
+      (map-vals-by-keys m (cdr ks) (cons (map-get-or m (car ks) nil) acc))))
+
+  ;; Builds a map from parallel lists ks and vs.
+  (def zip-to-map ((ks (list str)) (vs (list ten/Tensor)) (acc any)) -> any
+    (if (or (null ks) (null vs))
+      acc
+      (zip-to-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+  ;; Drops adjacent duplicates from sorted DDP keys: a repeated key would be reduced twice and its
+  ;; first result handle overwritten (leaked) when the results are put into the gradient map.
+  (def dedupe-sorted-keys ((ks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) (reverse acc))
+      ((and (not (null acc)) (equal (car ks) (car acc))) (dedupe-sorted-keys (cdr ks) acc))
+      (t (dedupe-sorted-keys (cdr ks) (cons (car ks) acc)))))
+
+  ;; Builds a map of zero tensors matching each parameter in params for keys ks.
+  (def zeros-like-param-map ((params any) (ks (list str)) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (p (map-get-or params k nil)))
+        (zeros-like-param-map params (cdr ks)
+                              (put acc k (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p)))))))
+
+  ;; Skips one output tensor for each parameter key to reach the next result group.
+  (def skip-output-group ((ks (list str)) (vs (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks) vs (skip-output-group (cdr ks) (cdr vs))))
+
+  ;; Keeps the original multiplication order for bias correction; once 1 - acc rounds to 1,
+  ;; later products of nonnegative betas below 1 cannot affect the result.
+  (def- shard-bias-correction ((b f64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx<= n 0) (f64- 1.0 acc))
+      ((f64< acc 5.551115123125783e-17) 1.0)
+      (t (shard-bias-correction b (fx- n 1) (f64* acc b)))))
+
+  ;; Computes the shared bias corrections once, skipping ranks with only empty shards.
+  (def shard-adam-bias ((bias (? (pair f64 f64))) (shard ten/Tensor) (b1 f64) (b2 f64) (step i64)) -> (? (pair f64 f64))
+    (if (and (null bias) (fx> (ten/tensor-numel shard) 0))
+      (cons (shard-bias-correction b1 step 1.0) (shard-bias-correction b2 step 1.0))
+      bias))
+
+  ;; Returns the exact step from a (moment-map moment-map step) state, or nil for malformed state.
+  (def sharded-opt-step ((state any)) -> (? i64)
+    (if (and (pairp state) (pairp (cdr state)) (pairp (cddr state))
+             (null (cdr (cddr state))) (mapp (car state)) (mapp (cadr state)))
+      (let ((step (car (cddr state))))
+        (if (and (numberp step) (not (f64p step))
+                 (>= step -1152921504606846976) (<= step 1152921504606846975))
+          step nil))
+      nil))
+
+  ;; Counts elements in xs not equal to ignore-index.
+  (def count-valid-loop ((xs (list any)) (ignore-index i64) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((v (car xs)))
+        (count-valid-loop (cdr xs) ignore-index
+                          (if (and (numberp v) (fx= v ignore-index))
+                            acc
+                            (fx+ acc 1))))))
+
+  ;; Rebuilds a vector PyTree in index order matching ag/tree-leaves traversal.
+  (def- rebuild-vec-step ((v any) (i i64) (n i64) (leaves (list ten/Tensor))
+                          (acc (list any))) -> (pair any (list ten/Tensor))
+    (if (fx>= i n)
+      (cons (apply vec (reverse acc)) leaves)
+      (let ((r (rebuild-tree-step (at v i) leaves)))
+        (rebuild-vec-step v (fx+ i 1) n (cdr r) (cons (car r) acc)))))
+
+  ;; Rebuilds a map PyTree in canonical pytree-map-entries key order matching ag/tree-leaves.
+  (def- rebuild-map-entries-step ((m any) (entries (list (pair str any))) (leaves (list ten/Tensor))
+                                  (acc any)) -> (pair any (list ten/Tensor))
+    (if (null entries)
+      (cons acc leaves)
+      (let* ((k (cdr (car entries)))
+             (r (rebuild-tree-step (get m k) leaves)))
+        (rebuild-map-entries-step m (cdr entries) (cdr r) (put acc k (car r))))))
+
+  ;; Rebuilds a PyTree structure replacing leaves in canonical order from rt-leaves.
+  (def- rebuild-tree-step ((tree any) (leaves (list ten/Tensor))) -> (pair any (list ten/Tensor))
+    (cond
+      ((ten/tensor-p tree)
+       (cons (car leaves) (cdr leaves)))
+      ((null tree)
+       (cons nil leaves))
+      ((vecp tree)
+       (rebuild-vec-step tree 0 (len tree) leaves nil))
+      ((pairp tree)
+       (let* ((ra (rebuild-tree-step (car tree) leaves))
+              (rb (rebuild-tree-step (cdr tree) (cdr ra))))
+         (cons (cons (car ra) (car rb)) (cdr rb))))
+      ((mapp tree)
+       (rebuild-map-entries-step tree (keys/pytree-map-entries tree) leaves (map)))
+      (t (cons tree leaves))))
+
+  ;; Rebuilds a PyTree from a flat list of replacement leaves.
+  (def rebuild-tree-from-leaves ((tree any) (leaves (list ten/Tensor))) -> any
+    (car (rebuild-tree-step tree leaves)))
+
+  ;; Returns element byte size for a tensor dtype symbol.
+  (def- dtype-elem-bytes ((dt sym)) -> i64
+    (cond
+      ((or (eq dt 'f64) (eq dt 'i64)) 8)
+      ((or (eq dt 'f32) (eq dt 'i32)) 4)
+      ((or (eq dt 'bf16) (eq dt 'f16)) 2)
+      (t 1)))
+
+  ;; Computes byte size of a single parameter gradient tensor in local-grads.
+  (def- grad-key-bytes ((local-grads any) (k str)) -> i64
+    (let ((g (map-get-or local-grads k nil)))
+      (if (null g)
+        4
+        (fx* (ten/tensor-numel g) (dtype-elem-bytes (ten/tensor-dtype g))))))
+
+  ;; Returns dtype symbol of a gradient tensor for key k (defaults to 'f32).
+  (def- grad-key-dtype ((local-grads any) (k str)) -> sym
+    (let ((g (map-get-or local-grads k nil)))
+      (if (null g) 'f32 (ten/tensor-dtype g))))
+
+  ;; Groups sorted parameter keys into contiguous buckets bounded by cap-bytes and matching dtype.
+  (def ddp-bucket-plan-loop ((ks (list str)) (local-grads any) (cap-bytes i64)
+                              (cur-keys (list str)) (cur-bytes i64) (cur-dt sym)
+                              (acc (list (list str)))) -> (list (list str))
+    (if (null ks)
+      (reverse (if (null cur-keys) acc (cons (reverse cur-keys) acc)))
+      (let* ((k (car ks))
+             (kb (grad-key-bytes local-grads k))
+             (kdt (grad-key-dtype local-grads k)))
+        (cond
+          ((null cur-keys)
+           (ddp-bucket-plan-loop (cdr ks) local-grads cap-bytes (list k) kb kdt acc))
+          ((and (eq kdt cur-dt) (fx<= (fx+ cur-bytes kb) cap-bytes))
+           (ddp-bucket-plan-loop (cdr ks) local-grads cap-bytes
+                                 (cons k cur-keys) (fx+ cur-bytes kb) cur-dt acc))
+          (t
+           (ddp-bucket-plan-loop (cdr ks) local-grads cap-bytes
+                                 (list k) kb kdt (cons (reverse cur-keys) acc)))))))
+
+  ;; Flattens all gradient tensors for bucket keys ks into 1D tensors for concatenation.
+  (def flatten-bucket-grads ((ks (list str)) (local-grads any)
+                              (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks)
+      (reverse acc)
+      (let* ((raw-g (map-get-or local-grads (car ks) nil))
+             (g (if (null raw-g) (ten/tensor-zeros '(1) 'f32) raw-g))
+             (flat (ten/t-reshape (ten/t-contiguous g) (list (ten/tensor-numel g)))))
+        (flatten-bucket-grads (cdr ks) local-grads (cons flat acc)))))
+
+  ;; Slices and reshapes a scaled flat bucket tensor back into individual parameter gradient shapes.
+  (def unflatten-bucket-grads ((scaled-flat ten/Tensor) (ks (list str))
+                                (local-grads any) (off i64)
+                                (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks)
+      (reverse acc)
+      (let* ((raw-g (map-get-or local-grads (car ks) nil))
+             (g (if (null raw-g) (ten/tensor-zeros '(1) 'f32) raw-g))
+             (n (ten/tensor-numel g))
+             (sh (ten/tensor-shape g))
+             (sl (ten/t-slice scaled-flat 0 off (fx+ off n)))
+             (reshaped (ten/t-reshape sl sh)))
+        (unflatten-bucket-grads scaled-flat (cdr ks) local-grads (fx+ off n) (cons reshaped acc)))))
+
+  ;; Builds updated parameter and moment graphs for a nonempty optimizer shard.
+  (def shard-adamw-outputs ((p-sh ten/Tensor) (g-sh ten/Tensor) (m-sh ten/Tensor) (v-sh ten/Tensor)
+                             (bias (? (pair f64 f64))) (lr f64) (beta1 f64) (beta2 f64)
+                             (eps f64) (wd f64)) -> (list ten/Tensor)
+    (let* ((dt (ten/tensor-dtype p-sh))
+           (bc1 (car bias))
+           (bc2 (cdr bias))
+           (one-m-b1 (f64- 1.0 beta1))
+           (one-m-b2 (f64- 1.0 beta2))
+           (decay (f64- 1.0 (f64* lr wd)))
+           (new-m (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m-sh)
+                             (ops/t-mul (ten/tensor-full '() dt one-m-b1) g-sh)))
+           ;; Scale before squaring and divide sqrt(v) by sqrt(bc2) to match optim.aln without f32/f16 overflow.
+           (scaled-g (ops/t-mul (ten/tensor-full '() dt one-m-b2) g-sh))
+           (new-v (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v-sh)
+                             (ops/t-mul scaled-g g-sh)))
+           (m-hat (ops/t-div new-m (ten/tensor-full '() dt bc1)))
+           (sqrt-bc2 (ops/t-sqrt (ten/tensor-full '() dt bc2)))
+           (sqrt-v-hat (ops/t-div (ops/t-sqrt new-v) sqrt-bc2))
+           (denom (ops/t-add sqrt-v-hat (ten/tensor-full '() dt eps)))
+           (delta (ops/t-mul (ten/tensor-full '() dt lr) (ops/t-div m-hat denom)))
+           (new-p (ops/t-sub (ops/t-mul p-sh (ten/tensor-full '() dt decay)) delta)))
+      (list new-p new-m new-v)))
+
+  ;; Builds row-linear cotangents in materialization order, with optional replicated bias first.
+  (def tp-row-cotangents ((dy ten/Tensor) (h-sh ten/Tensor) (w2-row ten/Tensor)
+                           (b2-rep (? ten/Tensor))) -> (list ten/Tensor)
+    (let* ((dy-shape (ten/tensor-shape dy))
+           (d-out (comm/nth-i64 dy-shape (fx- (length dy-shape) 1)))
+           (n-rows (if (fx> d-out 0) (fx/ (ten/tensor-numel dy) d-out) 0))
+           (dy-2d (ten/t-reshape dy (list n-rows d-out)))
+           (vg2 (ag/value-and-grad
+                  (lambda ((p any)) -> ten/Tensor
+                    (ops/t-sum (ops/t-mul (ops/t-linear (car p) (cdr p) nil) dy) nil nil))
+                  (cons h-sh w2-row)))
+           (bwd2-list (if (null b2-rep)
+                        (list (car (cdr vg2)) (cdr (cdr vg2)))
+                        (list (ops/t-sum dy-2d 0 nil) (car (cdr vg2)) (cdr (cdr vg2))))))
+      bwd2-list))
+
+  ;; Builds column-linear and SiLU cotangents for the local input, weight, and optional bias.
+  (def tp-col-cotangents ((x ten/Tensor) (w1-col ten/Tensor) (b1-col (? ten/Tensor))
+                           (dh-sh ten/Tensor)) -> (list ten/Tensor)
+    (if (null b1-col)
+      (let* ((vg1 (ag/value-and-grad
+                    (lambda ((p any)) -> ten/Tensor
+                      (let ((h (ops/t-silu (ops/t-linear (car p) (cdr p) nil))))
+                        (ops/t-sum (ops/t-mul h dh-sh) nil nil)))
+                    (cons x w1-col)))
+             (g1 (cdr vg1)))
+        (list (car g1) (cdr g1)))
+      (let* ((vg1 (ag/value-and-grad
+                    (lambda ((p any)) -> ten/Tensor
+                      (let* ((x0 (car p))
+                             (w1 (car (cdr p)))
+                             (b1 (car (cdr (cdr p))))
+                             (h (ops/t-silu (ops/t-linear x0 w1 b1))))
+                        (ops/t-sum (ops/t-mul h dh-sh) nil nil)))
+                    (list x w1-col b1-col)))
+             (g1 (cdr vg1)))
+        (list (car g1) (car (cdr g1)) (car (cdr (cdr g1))))))))

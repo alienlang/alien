@@ -1,0 +1,216 @@
+#!/usr/bin/env alien-run
+;;; Alien -O2 worker for the regex, CSV, template, and datetime cross-language benchmarks.
+
+(import regex :as rx)
+(import csv :as csv)
+(import template :as tpl)
+(import datetime :as dt)
+(import crypto :as crypto)
+(import str :as s)
+(import result :as r)
+
+;; Inline Result unwrap macro so benchmark timing measures library work, not generic wrapper calls.
+(defmacro unwrap (expr)
+  (list 'match expr
+        (list (list 'r/Ok '__ok_v) '__ok_v)
+        (list (list 'r/Err '__err_v) (list 'error (list 'format-sexp '__err_v)))))
+
+;; Accumulate match count and exact span checksums (or full spans in verify mode).
+(def- scan-matches ((ms (list rx/RegexMatch)) (verify bool) (cnt i64) (s-sum i64) (e-sum i64) (out !strbuf)) -> !strbuf
+  (if (null ms)
+    (if verify
+      (strbuf-push-str! out (cat "|" (str cnt) ":" (str s-sum) ":" (str e-sum) "\n"))
+      (strbuf-push-str! out (cat (str cnt) ":" (str s-sum) ":" (str e-sum) "\n")))
+    (let* ((m (car ms))
+           (st (rx/regexmatch-start m))
+           (en (rx/regexmatch-end m))
+           ((o1 !strbuf) (if verify (strbuf-push-str! out (cat (str st) ":" (str en) ";")) out)))
+      (scan-matches (cdr ms) verify (fx+ cnt 1) (fx+ s-sum st) (fx+ e-sum en) o1))))
+
+;; Run one regex pattern find-all across the log buffer and record its spans.
+(def- run-pat ((pat str) (input str) (verify bool) (out !strbuf)) -> !strbuf
+  (let ((re (unwrap (rx/regex-compile pat))))
+    (scan-matches (rx/regex-find-all re input) verify 0 0 0 out)))
+
+;; Scan the 4 MiB server log across 6 realistic patterns (literal, alternation, timestamp, IPv4, UUID, email).
+(def- work-regex-scan ((input str) (verify bool)) -> str
+  (let* (((o0 !strbuf) (strbuf-new (if verify 2097152 1024)))
+         ((o1 !strbuf) (run-pat "X-Trace-Id: [0-9a-f]{16}" input verify o0))
+         ((o2 !strbuf) (run-pat "(GET|POST|PUT|DELETE) /[a-z0-9/_-]+" input verify o1))
+         ((o3 !strbuf) (run-pat "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z" input verify o2))
+         ((o4 !strbuf) (run-pat "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" input verify o3))
+         ((o5 !strbuf) (run-pat "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" input verify o4))
+         ((o6 !strbuf) (run-pat "[a-z0-9._+-]+@[a-z0-9.-]+\\.[a-z]{2,}" input verify o5)))
+    (strbuf-to-str o6)))
+
+;; Accumulate capture-group spans and text summaries from find-all.
+(def- cap-matches ((ms (list rx/RegexMatch)) (verify bool) (cnt i64) (chk i64) (out !strbuf)) -> !strbuf
+  (if (null ms)
+    (strbuf-push-str! out (cat "CAP:" (str cnt) ":" (str chk) "\n"))
+    (let* ((m (car ms))
+           (g1s (rx/regex-group-start m 1)) (g1e (rx/regex-group-end m 1))
+           (g2s (rx/regex-group-start m 2)) (g2e (rx/regex-group-end m 2))
+           (g3s (rx/regex-group-start m 3)) (g3e (rx/regex-group-end m 3))
+           (nchk (fx+ chk (fx+ (fx- g1e g1s) (fx+ (fx* 3 (fx- g2e g2s)) (fx* 7 (fx- g3e g3s))))))
+           ((o1 !strbuf)
+            (if verify
+              (strbuf-push-str! out (cat (str g1s) ":" (str g1e) "," (str g2s) ":" (str g2e) ","
+                                         (str g3s) ":" (str g3e) "\n"))
+              out)))
+      (cap-matches (cdr ms) verify (fx+ cnt 1) nchk o1))))
+
+;; Run capture-group find-all plus capture-referencing replace-all on the 4 MiB server log.
+(def- work-regex-cap ((input str) (verify bool)) -> str
+  (let* ((re-cap (unwrap (rx/regex-compile "(GET|POST|PUT|DELETE) (/[a-z0-9/_-]+) ([0-9]{3})")))
+         (re-rep (unwrap (rx/regex-compile "status=([45][0-9]{2})")))
+         (ms (rx/regex-find-all re-cap input))
+         (replaced (rx/regex-replace-all re-rep input "ALERT[$1]"))
+         ((o0 !strbuf) (cap-matches ms verify 0 0 (strbuf-new (if verify 5242880 65536))))
+         ((o1 !strbuf) (strbuf-push-str! o0 replaced)))
+    (strbuf-to-str o1)))
+
+;; Verify linear-time ReDoS immunity on (a+)+b against both mismatch and match inputs.
+(def- work-regex-redos ((input str)) -> str
+  (let* ((re (unwrap (rx/regex-compile "(a+)+b")))
+         (m0 (rx/regex-match-p re input))
+         (m1 (rx/regex-match-p re (cat input "b"))))
+    (cat (if m0 "1" "0") "\n" (if m1 "1" "0") "\n")))
+
+;; Format sorted histogram entries as key=count lines into out.
+(def- push-hist ((keys (list str)) (h (map str i64)) (out !strbuf)) -> !strbuf
+  (if (null keys)
+    out
+    (let ((k (car keys)))
+      (push-hist (cdr keys) h (strbuf-push-str! out (cat k "=" (str (get-or h k 0)) "\n"))))))
+
+;; Extract exact integer value from CsvNumber.
+(def- num-int ((n csv/CsvNumber)) -> i64
+  (match n ((csv/CsvInteger v) (csv/csvint-value v)) (_ (error "expected integer"))))
+
+;; Extract optional exact integer value from Option CsvNumber.
+(def- opt-num-int ((o (r/Option csv/CsvNumber))) -> i64
+  (match o ((r/Some n) (num-int n)) ((r/None) (error "expected non-empty stats"))))
+
+;; Parse the 10 MiB / 100k-row CSV, aggregate amount stats and region counts, and re-encode directly into one strbuf.
+(def- work-csv ((input str)) -> str
+  (let* ((tbl (unwrap (csv/csv-parse-records input)))
+         (st (unwrap (csv/csv-stats-col tbl "amount")))
+         (hist (unwrap (csv/csv-group-count tbl "region")))
+         (lf-opts (csv/csvopts-with-crlf (csv/default-csv-opts) nil))
+         (keys (s/sort-strings (map-keys hist)))
+         ((o0 !strbuf) (strbuf-new (fx+ (len input) 1024)))
+         ((o1 !strbuf)
+          (strbuf-push-str! o0
+            (cat "COUNT=" (str (csv/csvstats-count st))
+                 " SUM=" (str (num-int (csv/csvstats-sum st)))
+                 " MIN=" (str (opt-num-int (csv/csvstats-min st)))
+                 " MAX=" (str (opt-num-int (csv/csvstats-max st))) "\n")))
+         ((o2 !strbuf) (push-hist keys hist o1)))
+    (unwrap (csv/csv-format-table-finish tbl lf-opts o2))))
+
+;; Parse one TSV report line into a TplVal map for the HTML template benchmark.
+(def- parse-report-line ((s str) (i i64) (eol i64)) -> tpl/TplVal
+  (let* ((t0 (bytes-find-byte-in s i eol 9))
+         (t1 (bytes-find-byte-in s (fx+ t0 1) eol 9))
+         (t2 (bytes-find-byte-in s (fx+ t1 1) eol 9))
+         (t3 (bytes-find-byte-in s (fx+ t2 1) eol 9))
+         (t4 (bytes-find-byte-in s (fx+ t3 1) eol 9))
+         (t5 (bytes-find-byte-in s (fx+ t4 1) eol 9))
+         (active (fx= (byte s (fx+ t2 1)) 49)))
+    (tpl/TMap
+      (map "id" (tpl/TStr (sub s i t0))
+           "name" (tpl/TStr (sub s (fx+ t0 1) t1))
+           "dept" (tpl/TStr (sub s (fx+ t1 1) t2))
+           "active" (tpl/TBool active)
+           "amount" (tpl/TStr (sub s (fx+ t3 1) t4))
+           "note" (tpl/TStr (sub s (fx+ t4 1) t5))
+           "tag" (tpl/TStr (sub s (fx+ t5 1) eol))))))
+
+;; Parse all TSV report lines into a forward-ordered list of TplVal maps.
+(def- parse-report-rows ((s str) (i i64) (n i64) (acc (list tpl/TplVal))) -> (list tpl/TplVal)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (bytes-find-byte s i 10))
+           (eol (if (fx< nl 0) n nl)))
+      (parse-report-rows s (fx+ eol 1) n (cons (parse-report-line s i eol) acc)))))
+
+;; HTML report template exercising loops, conditionals, HTML escaping, and filters.
+(def- report-template () -> str
+  (cat "<!DOCTYPE html>\n<html><head><title>{{title}}</title></head>\n<body><h1>{{title}}</h1><table>\n"
+       "{{#items}}<tr class=\"{{#if active}}ok{{else}}off{{/if}}\"><td>{{id}}</td><td>{{name}}</td>"
+       "<td>{{dept | trim | upper}}</td><td>{{tag | default:GENERAL | lower}}</td>"
+       "<td>{{amount}}</td><td>{{note | truncate:48}}</td></tr>\n"
+       "{{/items}}</table><p>Total: {{count}}</p></body></html>\n"))
+
+;; Compile and render the HTML report template across 2,000 records.
+(def- work-template ((input str)) -> str
+  (let* ((items (parse-report-rows input 0 (len input) nil))
+         (ctx (tpl/TMap (map "title" (tpl/TStr "Quarterly Report <Q4> & Summary")
+                             "count" (tpl/TInt (length items))
+                             "items" (tpl/TList items))))
+         (compiled (unwrap (tpl/tpl-compile (report-template)))))
+    (unwrap (tpl/tpl-render compiled ctx))))
+
+;; Process one RFC 3339 line: zero-copy span parse, date arithmetic, offset conversion, and direct strbuf format.
+(def- process-ts-line ((s str) (i i64) (eol i64) (out !strbuf)) -> !strbuf
+  (let* ((v (unwrap (dt/datetime-parse-span s i eol)))
+         (d1 (unwrap (dt/date-add-days (dt/datetime-date v) 17)))
+         (d2 (unwrap (dt/date-add-months d1 5)))
+         (dow (unwrap (dt/day-of-week d2)))
+         (doy (unwrap (dt/day-of-year d2)))
+         (epoch (unwrap (dt/datetime-to-epoch-secs v)))
+         (v2 (unwrap (dt/epoch-secs-to-datetime (fx+ epoch 3661) -18000)))
+         (l0 (strbuf-len out))
+         ((o1 !strbuf) (dt/datetime-append! out v2))
+         (_ (if (fx= (strbuf-len o1) l0) (error "datetime-append! failed") 0))
+         ((o2 !strbuf) (dt/date-append! (strbuf-push-byte! o1 32) d2))
+         ((o3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! o2 32) dow) 32))
+         ((o4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o3 doy) 10)))
+    o4))
+
+;; Iterate over all 200,000 RFC 3339 lines in input.
+(def- work-datetime-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((nl (bytes-find-byte s i 10))
+           (eol (if (fx< nl 0) n nl)))
+      (if (fx= i eol)
+        (work-datetime-loop s (fx+ eol 1) n out)
+        (work-datetime-loop s (fx+ eol 1) n (process-ts-line s i eol out))))))
+
+;; Parse, transform, and re-format 200,000 RFC 3339 timestamps.
+(def- work-datetime ((input str)) -> str
+  (work-datetime-loop input 0 (len input) (strbuf-new 8800000)))
+
+;; Dispatch one benchmark workload by name.
+(def- execute ((work str) (s str) (verify bool)) -> str
+  (cond
+    ((equal work "regex-scan") (work-regex-scan s verify))
+    ((equal work "regex-cap") (work-regex-cap s verify))
+    ((equal work "regex-redos") (work-regex-redos s))
+    ((equal work "csv") (work-csv s))
+    ((equal work "template") (work-template s))
+    ((equal work "datetime") (work-datetime s))
+    (t (error (cat "unknown workload: " work)))))
+
+;; Sample 64 deterministic bytes across payload so timed runs check integrity cheaply.
+(def- sample ((payload str) (n i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i 64)
+    (strbuf-to-str out)
+    (sample payload n (fx+ i 1)
+      (strbuf-push-byte! out (byte payload (if (fx= n 1) 0 (fx/ (fx* i (fx- n 1)) 63)))))))
+
+;; Run one workload: write complete output in verify mode or print length and 64-byte sample in timed mode.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv)))
+         (work (car args))
+         (input (read-file (cadr args)))
+         (verify-path (nth 2 args))
+         (payload (execute work input (not (null verify-path)))))
+    (if verify-path
+      (write-file verify-path payload)
+      (let ((n (len payload)))
+        (if (fx= n 0)
+          (error "benchmark produced empty payload")
+          (print (cat (str n) ":" (crypto/hex-encode (sample payload n 0 (strbuf-new 64))))))))
+    0))

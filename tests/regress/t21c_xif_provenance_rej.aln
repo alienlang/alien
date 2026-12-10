@@ -1,0 +1,103 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar C Section 7.1 (S3-H4, S4-H2, S5-H1): verifies compiler `xa-xao-chk-ifitems` group-by-group
+;; provenance (`xif-unit`), signature-only producer, two producers in both orders, flat-list rejection, grammar
+;; re-validation, phase-2 `xa-xao-iface-with` pins outside groups, and `alien-link` rejection of stripped `t21`.
+
+;; Runs a command, returning combined stdout + stderr.
+(def- tp-run ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv ""))) (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- tp-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates a private 0700 directory.
+(def- tp-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Absolute path of `./build/alien-compiler`.
+(def- tp-real-cc () -> str !exec
+  (let ((r (sys-exec (list "/bin/pwd") "")))
+    (cat (sub (cadr r) 0 (- (len (cadr r)) 1)) "/build/alien-compiler")))
+
+;; Invokes `xa-compile-xao-air-x64` on `caller.aln` with one `extforms` file.
+(def- tp-compile-ext ((dir str) (tag str) (ext str)) -> str (!fs !exec)
+  (let ((ep (cat dir (cat "/ext_" (cat tag ".aln")))))
+    (progn (write-file ep ext)
+      (tp-run (list "./build/alien-compiler" "--call" "xa-compile-xao-air-x64"
+                "--aln-file-arg" (cat dir "/caller.aln") "--arg" "u0" "--aln-file-arg" ep)))))
+
+;; Invokes phase-2 `xa-xao-iface-with` (or `xa-xao-iface-with-xme`) on `u2.aln` with one `(items)` file.
+(def- tp-iface-with ((dir str) (entry str) (tag str) (ext str)) -> str (!fs !exec)
+  (let ((ep (cat dir (cat "/if_" (cat tag ".aln")))))
+    (progn (write-file ep ext)
+      (tp-run (list "./build/alien-compiler" "--call" entry
+                "--aln-file-arg" (cat dir "/u2.aln") "--aln-file-arg" ep "--raw")))))
+
+;; Wrapper compiler that strips `(__xa_xif_feat "t21")` from emitted XIF1 files.
+(def- tp-strip-wrapper ((real str)) -> str
+  (string-join
+    (list "#!/bin/sh"
+      (cat "real=" real)
+      "out=''; prev=''"
+      "for a in \"$@\"; do"
+      "  if [ \"$prev\" = --out ]; then out=$a; fi"
+      "  prev=$a"
+      "done"
+      "\"$real\" \"$@\"; rc=$?"
+      "if [ -n \"$out\" ] && [ -f \"$out\" ]; then sed -i '/(__xa_xif_feat \"t21\")/d' \"$out\"; fi"
+      "exit $rc"
+      "")
+    "\n"))
+
+;; Runs all compiler and linker provenance, grammar, and phase-2 checks.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21c_xif_prov_" (str (sys-time-ns))))
+         (_md (tp-mkpriv dir))
+         (_wc (write-file (cat dir "/caller.aln") "(def main () -> i64 (len (grow (vec 1 2) (vec 1 2 3))))\n"))
+         (_wu (write-file (cat dir "/u2.aln") "(def (use-vp N) ((v (vplus N))) -> i64 (len v))\n"))
+         (exts "((\"grow\" . 2) (\"grow2\" . 2))\n")
+         (st1 "(xif-sig \"grow\" 2 (def (grow n) ((a (vec i64 n)) (b (vec i64 (+ 1 n)))) -> (vec i64 (+ 1 n)) nil))")
+         (st2 "(xif-sig \"grow2\" 2 (def (grow2 n) ((a (vec i64 n)) (b (vec i64 (+ 1 n)))) -> (vec i64 (+ 1 n)) nil))")
+         (r-sig-ok (tp-compile-ext dir "sig_ok" (cat exts (cat "((xif-unit 0 t)\n " (cat st1 ")\n")))))
+         (r-sig-rej (tp-compile-ext dir "sig_rej" (cat exts (cat "((xif-unit 0 nil)\n " (cat st1 ")\n")))))
+         (r-ab-rej (tp-compile-ext dir "ab_rej" (cat exts (cat "((xif-unit 0 t)\n " (cat st1 (cat "\n (xif-unit 1 nil)\n " (cat st2 ")\n")))))))
+         (r-ba-rej (tp-compile-ext dir "ba_rej" (cat exts (cat "((xif-unit 0 nil)\n " (cat st2 (cat "\n (xif-unit 1 t)\n " (cat st1 ")\n")))))))
+         (r-flat-rej (tp-compile-ext dir "flat_rej" (cat exts (cat "(" (cat st1 ")\n")))))
+         (r-c7 (tp-compile-ext dir "c7" (cat exts "((xif-unit 0 t)\n (xif-sig \"grow\" 2 (def (grow n) ((a (vec i64 n)) (b (vec i64 (* 1048576 (* 2 n))))) -> i64 nil)))\n")))
+         (r-c8 (tp-compile-ext dir "c8" (cat exts "((xif-unit 0 t)\n (xif-sig \"grow\" 2 (def (grow n) ((a (vec i64 n)) (b (vec i64 (/ n 2)))) -> i64 nil)))\n")))
+         (r-c2 (tp-compile-ext dir "c2" (cat exts "((xif-unit 0 t)\n (xif-sig \"grow\" 2 (def (grow m n) ((a (vec i64 m)) (b (vec i64 (* m n)))) -> i64 nil)))\n")))
+         (r-c9 (tp-compile-ext dir "c9" (cat exts "((xif-unit 0 t)\n (xif-sig \"grow\" 2 (def (grow n) ((a (vec i64 n)) (b (record (:v (vec i64 (+ 1 n)))))) -> i64 nil)))\n")))
+         (p2-meta "(xif-meta (__xa_type_meta \"vplus\" 1 (\"n\") (vec i64 (+ 1 n))))")
+         (p2-pin "(xif-meta (__xa_data_base \"d\" 1000))")
+         (r-p2-ok (tp-iface-with dir "xa-xao-iface-with" "p2_ok" (cat "((xif-unit 0 t)\n  " (cat p2-meta (cat "\n  " (cat p2-pin ")\n"))))))
+         (r-p2-rej (tp-iface-with dir "xa-xao-iface-with" "p2_rej" (cat "((xif-unit 0 nil)\n  " (cat p2-meta (cat "\n  " (cat p2-pin ")\n"))))))
+         (r-xme-ok (tp-iface-with dir "xa-xao-iface-with-xme" "xme_ok" (cat "((xif-unit 0 t)\n  " (cat p2-meta (cat "\n  " (cat p2-pin ")\n"))))))
+         (r-xme-rej (tp-iface-with dir "xa-xao-iface-with-xme" "xme_rej" (cat "((xif-unit 0 nil)\n  " (cat p2-meta (cat "\n  " (cat p2-pin ")\n"))))))
+         (pa (cat dir "/la.aln"))
+         (pb (cat dir "/lb.aln"))
+         (_wla (write-file pa "(def (grow n) ((a (vec i64 n)) (b (vec i64 (+ 1 n)))) -> (vec i64 (+ 1 n)) b)\n"))
+         (_wlb (write-file pb "(def main () -> i64 (len (grow (vec 1 2) (vec 1 2 3))))\n"))
+         (man (cat dir "/lman.txt"))
+         (_wlm (write-file man (cat pa (cat "\n" (cat pb "\n")))))
+         (cc (cat dir "/cc_strip.sh"))
+         (_wcc (write-file cc (tp-strip-wrapper (tp-real-cc))))
+         (_cm (sys-exec (list "/bin/chmod" "700" cc) ""))
+         (lc (cat dir "/lcache"))
+         (_mlc (tp-mkpriv lc))
+         (r-link-rej (tp-run (list "./build/alien-link" "--manifest" man "--out-elf" (cat dir "/out.elf") "--compiler" cc "--cache-dir" lc "--workers" "1")))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (list (tp-has r-sig-ok "XAO1 u0")
+          (tp-has r-sig-rej "cross-unit interface of 0 uses Wave-T21 records without the t21 marker")
+          (tp-has r-ab-rej "cross-unit interface of 1 uses Wave-T21 records without the t21 marker")
+          (tp-has r-ba-rej "cross-unit interface of 0 uses Wave-T21 records without the t21 marker")
+          (tp-has r-flat-rej "cross-unit interface of unknown uses Wave-T21 records without the t21 marker")
+          (tp-has r-c7 "exceeds the length budget")
+          (tp-has r-c8 "is not a length operator")
+          (tp-has r-c2 "nonlinear length")
+          (tp-has r-c9 "record field length")
+          (tp-has r-p2-ok "XIF1\n")
+          (tp-has r-p2-rej "cross-unit interface of 0 uses Wave-T21 records without the t21 marker")
+          (tp-has r-xme-ok "XIF1\n")
+          (tp-has r-xme-rej "cross-unit interface of 0 uses Wave-T21 records without the t21 marker")
+          (tp-has r-link-rej "uses Wave-T21 records without the t21 marker"))))

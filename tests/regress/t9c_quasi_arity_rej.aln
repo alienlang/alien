@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: constrained generic arity mismatch inside an unquoted quasiquote hole is rejected in compiler and alien-eval.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+(def go () -> i64 (if nil (car `(,(max-of 1))) 5))
+(def main () -> i64 (go))

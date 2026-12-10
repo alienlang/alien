@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in main: argument to call-any-sym expected (fn (sym) i64), got (fn ('get) i64)

@@ -1,0 +1,14 @@
+;;; jwdiff_compat (reference side): the same contracts through the APIs the reference tree already has.
+(module jwdiff_compat
+  (export xparse-range xfold-count xstringify-lines)
+  (import json :as json)
+  (import jsonl :as jsonl)
+
+  ;; Parses the copied substring s[a..b).
+  (def xparse-range ((s str) (a i64) (b i64)) -> any (json/parse (sub s a b)))
+
+  ;; Collects records with the batch parser.
+  (def xfold-count ((text str)) -> any (jsonl/parse-lines text))
+
+  ;; Writes JSON Lines with the reference encoder.
+  (def xstringify-lines ((vals (list any))) -> str (jsonl/encode-lines vals)))

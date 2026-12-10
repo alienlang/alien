@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-3) guard: the same type-parameter binder in a definition parameter's spec predicate, which
+;; alien-eval's definition checks already rejected.
+(def (f E) ((x (i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)))) -> i64 x)
+(def main () -> i64 (f 5))

@@ -1,0 +1,197 @@
+;;; xa_render_selftest_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) renderer self-tests.
+;;; Verifies Section 8.2 across all 9 target languages + compact verbatim, including Rust derives gated
+;;; by base, Go non-generic conversions + generic `u.Val`, Kotlin `@JvmInline value class`, `->>` mirror,
+;;; disappearance of broken `newtype(...)` calls, and live toolchain checks (`[SKIP]` when a tool is absent).
+
+;; Render Alien source string `src` to `lang` (`compact-src` / `compact-ast` supported).
+(def- xar-t21a-test-render ((src str) (lang str)) -> str
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (error (cat "t21a-test parse error: " (cdr pres)))
+      (let ((forms (cdr pres)))
+        (cond
+          ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
+          ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
+          (t (xar-st-m-rs src forms lang nil)))))))
+
+;; True when every needle in `needles` occurs in `hay`.
+(def- xar-t21a-has-all ((hay str) needles) -> bool
+  (cond
+    ((null needles) t)
+    ((xar-str-contains-p hay (car needles)) (xar-t21a-has-all hay (cdr needles)))
+    (t nil)))
+
+;; True when none of `needles` occurs in `hay`.
+(def- xar-t21a-has-none ((hay str) needles) -> bool
+  (cond
+    ((null needles) t)
+    ((xar-str-contains-p hay (car needles)) nil)
+    (t (xar-t21a-has-none hay (cdr needles)))))
+
+;; Compile and execute a rendered Go program with a custom `main` driver body, reporting `[SKIP]` if `go` is absent.
+(def- xar-t21a-run-go (td (tag str) (src str) (driver str) (want str)) -> bool (!io !fs !exec)
+  (let ((gob (xar-which-cached "go" (cat td "/x"))))
+    (if (equal gob "")
+      (progn (xar-skip "go" (cat tag " go build") (cat td "/x")) t)
+      (let* ((pkg-line "package alien\n")
+             (pos (string-find src pkg-line 0))
+             (hdr (cat "package main\nimport \"fmt\"\nfunc main() { " driver " }\n"))
+             (full (if (fx>= pos 0) (cat (sub src 0 pos) hdr (sub src (fx+ pos (len pkg-line)) (len src))) src))
+             (gp (xar-path-join td (cat tag "_main.go")))
+             (bin (xar-path-join td (cat tag "_bin"))))
+        (write-file gp full)
+        (let ((bres (sys-exec (list gob "build" "-o" bin gp) "")))
+          (xar-safe-unlink gp)
+          (if (not (fx= (car bres) 0))
+            (progn (xar-safe-unlink bin) nil)
+            (let ((rres (sys-exec (list bin) "")))
+              (xar-safe-unlink bin)
+              (and (fx= (car rres) 0) (equal (xar-trim (cadr rres)) want)))))))))
+
+;; Run `tsc --noEmit` on `ts` when `tsc` is installed, reporting `[SKIP]` otherwise.
+(def- xar-t21a-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)
+  (let ((tsc (xar-which-cached "tsc" td)))
+    (if (equal tsc "")
+      (progn (xar-skip "tsc" (cat "t21a " stem " ts") (cat td "/x")) t)
+      (let ((fp (xar-path-join td (cat stem ".ts"))))
+        (write-file fp ts)
+        (let ((r (sys-exec (list tsc "--noEmit" "--strict" "--target" "ES2022" fp) "")))
+          (xar-safe-unlink fp)
+          (fx= (car r) 0))))))
+
+;; Run `swiftc -parse` when `swiftc` is installed, reporting `[SKIP]` otherwise.
+(def- xar-t21a-check-swift (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let ((sw (xar-which-cached "swiftc" td)))
+    (if (equal sw "")
+      (progn (xar-skip "swiftc" (cat "t21a " stem " swift") (cat td "/x")) t)
+      (let ((fp (xar-path-join td (cat stem ".swift"))))
+        (write-file fp code)
+        (let ((r (sys-exec (list sw "-parse" fp) "")))
+          (xar-safe-unlink fp)
+          (fx= (car r) 0))))))
+
+;; Run `kotlinc` when installed, reporting `[SKIP]` otherwise.
+(def- xar-t21a-check-kotlin (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let ((kt (xar-which-cached "kotlinc" td)))
+    (if (equal kt "")
+      (progn (xar-skip "kotlinc" (cat "t21a " stem " kotlin") (cat td "/x")) t)
+      (let ((fp (xar-path-join td (cat stem ".kt")))
+            (jar (xar-path-join td (cat stem ".jar"))))
+        (write-file fp code)
+        (let ((r (sys-exec (list kt fp "-d" jar) "")))
+          (xar-safe-unlink fp)
+          (xar-safe-unlink jar)
+          (fx= (car r) 0))))))
+
+;; Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic
+;; newtypes, plus a `&Scores` borrow of a plain heap newtype.
+(def- xar-t21a-fixture-src () -> str
+  (cat "(newtype UserId i64)\n"
+       "(newtype Price f64 amount)\n"
+       "(newtype Name str)\n"
+       "(newtype Scores (vec i64))\n"
+       "(newtype Buf (!vec i64))\n"
+       "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+       "(newtype (Tagged a) a)\n"
+       "(def add-ids ((a UserId) (b UserId)) -> UserId\n"
+       "  (make-userid (+ (userid-val a) (userid-val b))))\n"
+       "(def bump-price ((p Price)) -> f64\n"
+       "  (f64+ (price-amount p) 1.5))\n"
+       "(def unwrap-tag ((t (Tagged i64))) -> i64\n"
+       "  (tagged-val t))\n"
+       "(def first-score ((s &Scores)) -> i64\n"
+       "  (if (> (vec-len (scores-val s)) 0) 1 0))\n"
+       "(def run-nt () -> i64\n"
+       "  (+ (userid-val (add-ids (make-userid 20) (make-userid 22)))\n"
+       "     (unwrap-tag (make-tagged 0))))\n"))
+
+;; Check exact Section 8.2 text expectations and absence of broken `newtype(` calls across all 9 views.
+(def- xar-t21a-text-ok ((py str) (js str) (ts str) (rs str) (go str) (cpp str) (sw str) (kt str) (erl str)) -> bool
+  (let ((no-broken (list "newtype(" "al_toplevel")))
+    (and
+      (xar-t21a-has-all py
+        (list "from typing import Any, NewType" "UserId = NewType(\"UserId\", int)"
+              "Price = NewType(\"Price\", float)" "UserId("))
+      (xar-t21a-has-none py no-broken)
+      (xar-t21a-has-all js (list "@typedef {bigint} UserId" "@typedef {number} Price"))
+      (xar-t21a-has-none js no-broken)
+      (xar-t21a-has-all ts
+        (list "type UserId = bigint & { readonly __brand: \"UserId\" };"
+              "type Price = number & { readonly __brand: \"Price\" };"
+              "type Tagged<A> = A & { readonly __brand: \"Tagged\" };"
+              "as UserId)" "as bigint)"))
+      (xar-t21a-has-none ts no-broken)
+      (xar-t21a-has-all rs
+        (list "#[repr(transparent)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub struct UserId(pub i64);"
+              "#[repr(transparent)]\n#[derive(Clone, Copy, Debug, PartialEq)]\npub struct Price(pub f64);"
+              "#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq, Eq, Hash)]\npub struct Name(pub String);"
+              "#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Scores(pub Vec<i64>);"
+              "#[repr(transparent)]\n#[derive(Debug)]\npub struct Buf(pub Vec<i64>);"
+              "#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Tagged<A>(pub A);"
+              "pub fn first_score(s: &Scores) -> i64" "UserId(" ".0"))
+      (xar-t21a-has-none rs no-broken)
+      (xar-t21a-has-all go
+        (list "type UserId int64" "type Price float64" "type Tagged[A any] struct{ Val A }"
+              "UserId(" "int64(" ".Val"))
+      (xar-t21a-has-none go no-broken)
+      (xar-t21a-has-all cpp
+        (list "struct UserId { int64_t val; bool operator==(const UserId&) const = default; };"
+              "struct Price { double amount; bool operator==(const Price&) const = default; };"
+              "struct Tagged { A val; bool operator==(const Tagged&) const = default; };"
+              "UserId{" ".val" ".amount"))
+      (xar-t21a-has-none cpp no-broken)
+      (xar-t21a-has-all sw
+        (list "struct UserId: Hashable { var val: Int64 }"
+              "struct Price: Equatable { var amount: Double }"
+              "struct Tagged<A> { var val: A }"
+              "UserId(val: " ".val" ".amount"))
+      (xar-t21a-has-none sw no-broken)
+      (xar-t21a-has-all kt
+        (list "@JvmInline value class UserId(val `val`: Long)"
+              "@JvmInline value class Price(val amount: Double)"
+              "@JvmInline value class Tagged<A>(val `val`: A)"
+              "UserId(" ".`val`" ".amount"))
+      (xar-t21a-has-none kt no-broken)
+      (xar-t21a-has-all erl
+        (list "-opaque userid() :: integer()."
+              "-opaque price() :: float()."
+              "-opaque tagged(A) :: A."))
+      (xar-t21a-has-none erl no-broken))))
+
+;; Run live toolchain compilation/execution checks on all 9 rendered views + compact verbatim + `->>` mirror.
+(def xar-t21a-test-run (td) -> bool (!io !fs !exec !try)
+  (let* ((src (xar-t21a-fixture-src))
+         (py (xar-t21a-test-render src "py"))
+         (js (xar-t21a-test-render src "js"))
+         (ts (xar-t21a-test-render src "ts"))
+         (rs (xar-t21a-test-render src "rust"))
+         (go (xar-t21a-test-render src "go"))
+         (cpp (xar-t21a-test-render src "cpp"))
+         (sw (xar-t21a-test-render src "swift"))
+         (kt (xar-t21a-test-render src "kotlin"))
+         (erl (xar-t21a-test-render src "erl"))
+         (csrc (xar-t21a-test-render src "compact-src"))
+         (cast (xar-t21a-test-render src "compact-ast"))
+         (txt-ok (xar-t21a-text-ok py js ts rs go cpp sw kt erl))
+         (cmp-ok (and (xar-t21a-has-all csrc (list "(newtype UserId i64)" "(make-userid 20)" "(userid-val a)"))
+                      (xar-t21a-has-all cast (list "(newtype userid i64)" "(make-userid 20)" "(userid-val a)"))))
+         (th-ok (xar-thread-bad-head-p "newtype"))
+         (py-ok (xar-st-run-py td "t21a py" py "print(run_nt())" "42"))
+         (js-ok (xar-st-run-js td "t21a js" js "console.log(runNt().toString());" "42"))
+         (ts-ok (xar-t21a-check-tsc td "t21a_nt" ts))
+         (rs-ok (xar-st-run-rust td "t21a_rs" rs
+                  "fn main() { println!(\"{}\", run_nt()); }\n" "42"))
+         (go-ok (xar-t21a-run-go td "t21ant" go "fmt.Println(runNt())" "42"))
+         (cpp-ok (xar-st-run-cpp-one td "t21a_cpp" cpp
+                   "#include <iostream>\nint main() { std::cout << run_nt() << \"\\n\"; return 0; }\n" "42"))
+         (erl-ok (xar-st-run-erl td "t21a erl" erl "alien_mod:run_nt()" "42"))
+         (sw-ok (and (xar-st-sk-balanced-p sw) (xar-t21a-check-swift td "t21a_nt" sw)))
+         (kt-ok (and (xar-st-sk-balanced-p kt) (xar-t21a-check-kotlin td "t21a_nt" kt)))
+         (all-ok (and txt-ok cmp-ok th-ok py-ok js-ok ts-ok rs-ok go-ok cpp-ok erl-ok sw-ok kt-ok)))
+    (xar-st-report "t21a-newtype-all-targets" all-ok
+      (if all-ok
+        "all 9 targets + compact verbatim + Rust derives + Go u.Val + Kotlin value class + live toolchain checks ok"
+        (cat "txt=" (str txt-ok) " cmp=" (str cmp-ok) " th=" (str th-ok)
+             " py=" (str py-ok) " js=" (str js-ok) " ts=" (str ts-ok)
+             " rs=" (str rs-ok) " go=" (str go-ok) " cpp=" (str cpp-ok)
+             " erl=" (str erl-ok) " sw=" (str sw-ok) " kt=" (str kt-ok))))))

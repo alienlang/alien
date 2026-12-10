@@ -1,0 +1,273 @@
+#!/usr/bin/env alien-run
+;;; Regression coverage for build and developer CLI failures, using only private fixtures.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Preserve both diagnostics when a command returns an unexpected result.
+(def- tr-expect (r rc fragment label) !io
+  (let ((text (cat (at r 1) "\n" (at r 2))))
+    (if (and (fx= (at r 0) rc) (s/contains text fragment))
+      0
+      (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) "\n" text)) 1))))
+
+;; Ignore dot entries while checking that the per-run directory was removed.
+(def- tr-only-sentinel-p (entries)
+  (cond
+    ((null entries) t)
+    ((member (car entries) '("." ".." "sentinel")) (tr-only-sentinel-p (cdr entries)))
+    (t nil)))
+
+;; Exercise malformed flags and ensure a caller-owned scratch directory is never removed.
+(def- tr-clauses (root work runner) (!io !fs !exec)
+  (let* ((render (sh/path-join root "tools/scripts/render-src.aln"))
+         (docs (sh/path-join root "tools/scripts/update-bench-docs.aln"))
+         (selftest (sh/path-join root "build/alien-test"))
+         (empty (sh/path-join work "empty cwd"))
+         (parent (sh/path-join work "existing work"))
+         (sentinel (sh/path-join parent "sentinel"))
+         (out (sh/path-join work "unused output"))
+         (cache (sh/path-join work "unused stamps")))
+    (sys-mkdir empty)
+    (sys-mkdir parent)
+    (write-file sentinel "caller data")
+    (let* ((r1 (sh/exec-in-dir empty nil
+                 (list runner render "--out-dir" "--help" "--stamp-dir" cache
+                       "--render-bin" (sh/path-join root "build/alien-render")) ""))
+           (r2 (sh/exec-in-dir empty nil
+                 (list runner render "--render-bin" (sh/path-join root "build/alien-render")
+                       "--out-dir" out "--stamp-dir" cache) ""))
+           (r3 (sh/exec-cmd (list runner docs "--root" root "--check"
+                                 "--verify-results" (sh/path-join work "missing file.json")) ""))
+           (r4 (sh/exec-cmd (list selftest "--regress-dir" "--help") ""))
+           (r5 (sh/exec-cmd (list selftest "--only" "23" "--jobs" "1" "--work-dir" parent
+                                 "--regress-dir" sentinel) ""))
+           (r6 (sh/exec-cmd (list selftest "--phases" "3,1" "--jobs" "1" "--work-dir" parent) ""))
+           (fails (+ (tr-expect r1 1 "missing value for --out-dir" "render rejects swallowed flag")
+                     (tr-expect r2 1 "no renderable sources found" "render fails outside checkout")
+                     (tr-expect r3 1 "verification results not found" "explicit benchmark input is required")
+                     (tr-expect r4 2 "missing value for --regress-dir" "alien-test rejects swallowed flag")
+                     (tr-expect r5 1 "is not a corpus directory" "alien-test diagnoses file as corpus")
+                     (tr-expect r6 0 "SKIPPED-PHASES=0" "phase dependency is ordered"))))
+      (+ fails
+         (if (and (sh/file-p sentinel) (equal (read-file sentinel) "caller data")
+                  (tr-only-sentinel-p (sys-readdir parent))
+                  (null (sys-lstat out)) (null (sys-lstat cache))
+                  (null (sys-lstat (sh/path-join empty "--help"))))
+           0
+           (progn (print-err "[FAIL] invalid render wrote output, or self-test did not preserve/clean scratch") 1))))))
+
+;; Build a tiny disposable checkout to check shell/Makefile failure and quoting paths without compiling.
+(def- tr-build (root work) (!io !exec)
+  (let* ((cmd (string-join
+                (list "set -eu; root=$1; work=$2; cd \"$work\""
+                      "mkdir src tests build 'compiler path'; cp \"$root/Makefile\" ."
+                      "mods=$(sed -n 's/^COMPILER_MODULES := \\$(addprefix src\\/xa_,\\(.*\\))$/\\1/p' Makefile)"
+                      "test -n \"$mods\"; for m in $mods; do printf '; stub\\n' > \"src/xa_$m\"; done"
+                      "if ! command -v make >/dev/null; then echo '[SKIP] tooling Makefile checks: make not found'; exit 0; fi"
+                      "mkdir tools; : > 'compiler path/compiler'"
+                      ;; Let make expand mixed literal/addprefix shard lists and the MVC prerequisites before stubbing them.
+                      "printf '%s\\n\\t%s\\n' 'tooling-fixture-stubs:' '@printf \"%s\\n\" $(sort $(filter tools/%.aln,$(foreach v,$(filter %_MODULES,$(.VARIABLES)),$($(v)))) $(MVC_CLI_SRCS))' > fixture.mk"
+                      "mods=$(env -u MAKEFLAGS -u MFLAGS make -s -f Makefile -f fixture.mk tooling-fixture-stubs)"
+                      "test -n \"$mods\"; for m in $mods; do mkdir -p \"${m%/*}\"; : > \"$m\"; done"
+                      "env -u MAKEFLAGS -u MFLAGS make -n 'COMPILER=compiler path/compiler' build/alien-run > plan"
+                      "grep -F '\"compiler path/compiler\" --call' plan"
+                      "mkdir -p lib; for f in str cli sh testkit; do : > lib/$f.aln; done"
+                      "for f in xa_cli xa_self_test xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests xa_run_tests_lib; do : > tools/$f.aln; done"
+                      "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=0 all render-src > plan"
+                      "test \"$(grep -c '/tools/scripts/render-src.aln' plan)\" = 1"
+                      "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=1 all > plan"
+                      "if grep -q '/tools/scripts/render-src.aln' plan; then exit 1; fi"
+                      "echo 'tooling build fixtures OK'")
+                "\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))
+    (if (fx= (at r 0) 0)
+      (progn
+        (if (s/contains (at r 1) "[SKIP]") (print (s/rstrip-nl (at r 1))) nil)
+        0)
+      (tr-expect r 0 "tooling build fixtures OK" "tooling build fixtures"))))
+
+;; Echo a fixture's [SKIP] lines so a check whose optional tool is missing is reported, never silently dropped.
+(def- tr-print-skips (lines) !io
+  (cond
+    ((null lines) 0)
+    ((s/starts-with (car lines) "[SKIP]") (progn (print (car lines)) (tr-print-skips (cdr lines))))
+    (t (tr-print-skips (cdr lines)))))
+
+;; Verify that inner make runs never touch the caller's derived cache, plus the clean-cache and template cache-key
+;; guards and git-merge-derived.sh edge cases; checks whose make or git is missing print [SKIP].
+(def- tr-derived (root work) (!io !exec)
+  (let* ((cmd (string-join
+                (list "set -eu; root=$1; work=$(cd \"$2\" && pwd -P)"
+                      "d=\"$work/derived\"; mkdir -p \"$d/home\""
+                      "driver=\"$root/tools/scripts/git-merge-derived.sh\""
+                      "fail() { echo \"[FAIL] $1\"; if [ -n \"${2-}\" ] && [ -f \"$2\" ]; then cat \"$2\"; fi; exit 1; }"
+                      "sh -n \"$driver\" || fail \"git-merge-derived.sh has a shell syntax error\""
+                      "marker='alien cache directory created by the Makefile; make clean-cache may delete it'"
+                      "sent=\"$d/sentinel cache\"; mkdir -p \"$sent/templates\""
+                      "printf '%s\\n' \"$marker\" > \"$sent/.alien-cache-marker\"; chmod 644 \"$sent/.alien-cache-marker\""
+                      "printf 'keep\\n' > \"$sent/templates/realentry\""
+                      "snap() { find \"$sent\" -printf '%P %y %m %s %T@\\n' | LC_ALL=C sort; cat \"$sent/templates/realentry\" \"$sent/.alien-cache-marker\"; }"
+                      "before=$(snap)"
+                      ;; Hostile caller environment (what make test, NO_CACHE=1 and the bypass knobs export): every
+                      ;; cache control names the marked sentinel. Each inner command runs through iso, so the sentinel
+                      ;; must come out untouched.
+                      "export DERIVED_CACHE_DIR=\"$sent\" ALIEN_DERIVED_CACHE=\"$sent\" BUILD_CACHE_DIR=\"$sent\" XAO_CACHE_DIR=\"$sent\""
+                      "export NO_CACHE=1 ALIEN_NO_DERIVED_CACHE=1 ALIEN_SCRIPT_NO_CACHE=1"
+                      ;; iso scrubs make's flags, every cache control, and git config discovery from one inner command.
+                      "iso() { env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u MAKELEVEL \\"
+                      "  -u DERIVED_CACHE_DIR -u NO_CACHE -u ALIEN_NO_DERIVED_CACHE -u ALIEN_SCRIPT_NO_CACHE -u ALIEN_DERIVED_CACHE -u BUILD_CACHE_DIR -u XAO_CACHE_DIR \\"
+                      "  -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT \\"
+                      "  HOME=\"$d/home\" XDG_CONFIG_HOME=\"$d/home\" GIT_CONFIG_NOSYSTEM=1 GIT_CEILING_DIRECTORIES=\"$work\" \"$@\"; }"
+                      "if command -v make >/dev/null 2>&1; then"
+                      ;; clean-cache refuses a cache path that is itself a symlink (keeping its target) or lacks the
+                      ;; marker, and removes a marked cache below a symlinked parent, a glob-named one, and one beside
+                      ;; a working tree whose path holds a backslash.
+                      "  cc=\"$d/cc_ws\"; mkdir -p \"$cc\" \"$d/real_cache\" \"$d/real_parent/sub_cache\" \"$d/plain_cache\" \"$d/unmarked_cache\" \"$d/c*\" \"$d/xq\""
+                      "  cp \"$root/Makefile\" \"$cc/Makefile\""
+                      "  for c in \"$d/real_cache\" \"$d/real_parent/sub_cache\" \"$d/plain_cache\" \"$d/c*\" \"$d/xq\"; do printf '%s\\n' \"$marker\" > \"$c/.alien-cache-marker\"; done"
+                      "  ln -s \"$d/real_cache\" \"$d/sym_cache\"; ln -s \"$d/real_parent\" \"$d/sym_parent\""
+                      "  (cd \"$cc\" && iso make -s BUILD_CACHE_DIR=\"$d/sym_cache\" XAO_CACHE_DIR=\"$d/sym_cache/\" DERIVED_CACHE_DIR=\"$d/unmarked_cache\" clean-cache > \"$d/cc1.log\" 2>&1) || fail \"clean-cache with symlinked and unmarked caches failed\" \"$d/cc1.log\""
+                      "  { test -f \"$d/real_cache/.alien-cache-marker\" && test -d \"$d/unmarked_cache\"; } || fail \"clean-cache deleted a symlink target or an unmarked directory\" \"$d/cc1.log\""
+                      "  grep -qF \"refusing '$d/sym_cache'\" \"$d/cc1.log\" || fail \"clean-cache did not refuse the symlinked cache path\" \"$d/cc1.log\""
+                      "  (cd \"$cc\" && iso ALIEN_DERIVED_CACHE=\"$d/sym_parent/sub_cache\" make -s BUILD_CACHE_DIR=\"$d/plain_cache\" XAO_CACHE_DIR=\"$d/c*\" clean-cache > \"$d/cc2.log\" 2>&1) || fail \"clean-cache with marked caches failed\" \"$d/cc2.log\""
+                      "  { test ! -e \"$d/plain_cache\" && test ! -e \"$d/real_parent/sub_cache\" && test ! -e \"$d/c*\" && test -d \"$d/real_parent\" && test -L \"$d/sym_parent\" && test -f \"$cc/Makefile\"; } || fail \"clean-cache kept a marked cache (plain, below a symlinked parent, or glob-named)\" \"$d/cc2.log\""
+                      "  bs=\"$d\"'/x\\q/ws'; mkdir -p \"$bs\"; cp \"$root/Makefile\" \"$bs/Makefile\""
+                      "  (cd \"$bs\" && iso make -s BUILD_CACHE_DIR=\"$d/xq\" XAO_CACHE_DIR=\"$d/missing_xao\" DERIVED_CACHE_DIR=\"$d/missing_der\" clean-cache > \"$d/cc3.log\" 2>&1) || fail \"clean-cache from a backslash path failed\" \"$d/cc3.log\""
+                      "  { test ! -e \"$d/xq\" && test -f \"$bs/Makefile\" && ! grep -q -e 'escape sequence' -e 'working tree' \"$d/cc3.log\"; } || fail \"clean-cache mangled a backslash in the working tree path\" \"$d/cc3.log\""
+                      ;; make templates: repeat runs and stale or other-branch generated regions hit the cache, a
+                      ;; hand-written edit misses, and a malformed marker bypasses it for good, so no partial key can
+                      ;; restore stale shards over a later hand edit.
+                      "  tw=\"$d/tmpl_ws\"; tc=\"$d/tmpl_cache\"; mkdir -p \"$tw/src\" \"$tw/tests\" \"$tw/tools\" \"$tw/lib\" \"$tw/build\""
+                      "  cp \"$root/Makefile\" \"$tw/Makefile\""
+                      "  mods=$(sed -n 's/^COMPILER_MODULES := \\$(addprefix src\\/xa_,\\(.*\\))$/\\1/p' \"$tw/Makefile\"); test -n \"$mods\""
+                      "  for m in $mods; do printf ';; stub %s\\n' \"$m\" > \"$tw/src/xa_$m\"; done"
+                      "  shard() { printf ';; hand %s%s\\n;; BEGIN GENERATED AIR-M4B RUNTIME %s\\n(def xa-air-m4b-tmpl-text-%s () \"%s\")\\n;; END GENERATED AIR-M4B RUNTIME %s\\n;; tail %s\\n' \"$1\" \"$3\" \"$1\" \"$1\" \"$2\" \"$1\" \"$1\" > \"$tw/src/xa_air_rt_x64_tmpl_$1.aln\"; }"
+                      "  for s in core num data sys sb par pal; do shard \"$s\" old \"\"; done"
+                      "  for f in str cli sh testkit; do : > \"$tw/lib/$f.aln\"; done"
+                      "  : > \"$tw/tools/xa_run.aln\"; : > \"$tw/tests/air_m4b_gen_templates.aln\""
+                      "  sed -n 's/^[A-Z0-9_]*_MODULES := \\$(addprefix \\(tools\\/[^,]*\\),\\([^)]*\\))\\(.*\\)$/\\1|\\2|\\3/p' \"$tw/Makefile\" | while IFS='|' read -r pfx items tail; do"
+                      "    [ -n \"$pfx\" ] || continue"
+                      "    mkdir -p \"$tw/${pfx%/*}\""
+                      "    for m in $items; do : > \"$tw/${pfx}${m}\"; done"
+                      "    for t in $tail; do mkdir -p \"$tw/${t%/*}\"; : > \"$tw/$t\"; done"
+                      "  done"
+                      "  : > \"$tw/build/xa_run_all.aln\""
+                      "  printf '#!/bin/sh\\nexit 0\\n' > \"$tw/build/stub-compiler\"; chmod 755 \"$tw/build/stub-compiler\""
+                      "  cp \"$tw/build/stub-compiler\" \"$tw/build/alien\"; cp \"$tw/build/stub-compiler\" \"$tw/build/alien-run\""
+                      "  cat > \"$tw/tests/run_air_m4b_gen_templates.aln\" <<'EOF'"
+                      "#!/bin/sh"
+                      "set -eu"
+                      "cnt=0; [ -f gen_count ] && cnt=$(cat gen_count); echo $((cnt + 1)) > gen_count"
+                      "for s in core num data sys sb par pal; do"
+                      "  f=\"src/xa_air_rt_x64_tmpl_$s.aln\""
+                      "  awk -v s=\"$s\" '$0 == \";; BEGIN GENERATED AIR-M4B RUNTIME \" s { print; print \"(def xa-air-m4b-tmpl-text-\" s \" () \\\"fresh\\\")\"; g = 1; next } $0 == \";; END GENERATED AIR-M4B RUNTIME \" s { print; g = 0; next } !g { print }' \"$f\" > \"$f.new\" && mv -f \"$f.new\" \"$f\""
+                      "done"
+                      "EOF"
+                      "  chmod 755 \"$tw/tests/run_air_m4b_gen_templates.aln\""
+                      "  log=\"\""
+                      "  tmpl() { log=\"$d/tmpl$1.log\"; shift; (cd \"$tw\" && iso \"$@\" > \"$log\" 2>&1) || fail \"make templates failed\" \"$log\"; }"
+                      "  gens() { cat \"$tw/gen_count\" 2>/dev/null || echo 0; }"
+                      "  expect() { [ \"$(gens)\" = \"$1\" ] || fail \"$2: the generator ran $(gens) times, expected $1\" \"$log\"; if [ \"$3\" = hit ]; then grep -q '^\\[CACHE HIT\\]' \"$log\" || fail \"$2: expected a derived cache hit\" \"$log\"; elif grep -q '\\[CACHE HIT\\]' \"$log\"; then fail \"$2: unexpected derived cache hit\" \"$log\"; fi; }"
+                      "  tmpl 1 ALIEN_DERIVED_CACHE=\"$tc\" make -s COMPILER=build/stub-compiler templates"
+                      "  expect 1 \"first run\" miss; grep -q '\"fresh\"' \"$tw/src/xa_air_rt_x64_tmpl_core.aln\" || fail \"first run did not regenerate core\" \"$log\""
+                      "  tmpl 2 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 1 \"repeat run\" hit"
+                      "  shard core other-branch \"\""
+                      "  tmpl 3 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 1 \"other-branch generated region\" hit; grep -q '\"fresh\"' \"$tw/src/xa_air_rt_x64_tmpl_core.aln\" || fail \"cache hit did not restore core\" \"$log\""
+                      "  shard core fresh \" v2\""
+                      "  tmpl 4 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 2 \"hand-written edit\" miss"
+                      "  printf ';; BEGIN GENERATED AIR-M4B RUNTIME core' >> \"$tw/src/xa_air_rt_x64_tmpl_core.aln\""
+                      "  tmpl 5 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 3 \"malformed core marker\" miss; grep -q 'bypassing the shared derived cache' \"$log\" || fail \"malformed core marker did not bypass the cache\" \"$log\""
+                      "  tmpl 6 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 4 \"malformed core marker, repeat run\" miss"
+                      "  shard num fresh \" edited\""
+                      "  tmpl 7 make -s COMPILER=build/stub-compiler DERIVED_CACHE_DIR=\"$tc\" templates"
+                      "  expect 5 \"num edit behind a malformed core\" miss; grep -q '^;; hand num edited$' \"$tw/src/xa_air_rt_x64_tmpl_num.aln\" || fail \"a cache hit reverted a hand-written num edit\" \"$log\""
+                      "else"
+                      "  echo '[SKIP] derived cache Makefile checks: make not found'"
+                      "fi"
+                      ;; git-merge-derived.sh refuses a symlinked %A, resolves a rendered view to theirs, keeps
+                      ;; docs/rendered/README.md a real conflict, and merges only the hand-written text of a shard.
+                      "printf 'secret\\n' > \"$d/secret\"; ln -s \"$d/secret\" \"$d/sym_ours\""
+                      "printf 'base\\n' > \"$d/b\"; printf 'theirs\\n' > \"$d/t\""
+                      "if (cd \"$d\" && iso \"$driver\" \"$d/b\" \"$d/sym_ours\" \"$d/t\" src/xa_compiler_all.aln > \"$d/drv1.log\" 2>&1); then fail \"merge driver accepted a symlinked result path\" \"$d/drv1.log\"; fi"
+                      "test \"$(cat \"$d/secret\")\" = secret || fail \"merge driver wrote through a symlinked result path\" \"$d/drv1.log\""
+                      "printf 'base\\n' > \"$d/pb\"; printf 'ours\\n' > \"$d/po\"; printf 'theirs\\n' > \"$d/pt\""
+                      "(cd \"$d\" && iso \"$driver\" \"$d/pb\" \"$d/po\" \"$d/pt\" docs/rendered/py/src/xa_air.py > \"$d/drv2.log\" 2>&1) || fail \"merge driver failed on a rendered view\" \"$d/drv2.log\""
+                      "test \"$(cat \"$d/po\")\" = theirs || fail \"merge driver did not install theirs for a rendered view\" \"$d/drv2.log\""
+                      "if command -v git >/dev/null 2>&1; then"
+                      "  printf 'h\\nbase\\n' > \"$d/rb\"; printf 'h\\nours\\n' > \"$d/ro\"; printf 'h\\ntheirs\\n' > \"$d/rt\""
+                      "  if (cd \"$d\" && iso \"$driver\" \"$d/rb\" \"$d/ro\" \"$d/rt\" docs/rendered/README.md > \"$d/drv3.log\" 2>&1); then fail \"merge driver auto-resolved the hand-written docs/rendered/README.md\" \"$d/drv3.log\"; fi"
+                      "  grep -q '^<<<<<<< ours$' \"$d/ro\" || fail \"docs/rendered/README.md conflict has no conflict markers\" \"$d/drv3.log\""
+                      "  printf ';; h1\\n;; BEGIN GENERATED AIR-M4B RUNTIME core\\nbase-gen\\n;; END GENERATED AIR-M4B RUNTIME core\\n;; t1\\n' > \"$d/gb\""
+                      "  printf ';; h1-ours\\n;; BEGIN GENERATED AIR-M4B RUNTIME core\\nours-gen\\n;; END GENERATED AIR-M4B RUNTIME core\\n;; t1\\n' > \"$d/go\""
+                      "  printf ';; h1\\n;; BEGIN GENERATED AIR-M4B RUNTIME core\\ntheirs-gen\\n;; END GENERATED AIR-M4B RUNTIME core\\n;; t1-theirs\\n' > \"$d/gt\""
+                      "  (cd \"$d\" && iso \"$driver\" \"$d/gb\" \"$d/go\" \"$d/gt\" src/xa_air_rt_x64_tmpl_core.aln > \"$d/drv4.log\" 2>&1) || fail \"region-aware merge failed\" \"$d/drv4.log\""
+                      "  { grep -q '^;; h1-ours$' \"$d/go\" && grep -q '^theirs-gen$' \"$d/go\" && grep -q '^;; t1-theirs$' \"$d/go\"; } || fail \"region-aware merge lost a hand-written edit or the generated region\" \"$d/drv4.log\""
+                      "  printf ';; h-ours\\n;; BEGIN GENERATED AIR-M4B RUNTIME core\\nours-gen\\n;; END GENERATED AIR-M4B RUNTIME core\\n;; t1\\n' > \"$d/co\""
+                      "  printf ';; h-theirs\\n;; BEGIN GENERATED AIR-M4B RUNTIME core\\ntheirs-gen\\n;; END GENERATED AIR-M4B RUNTIME core\\n;; t1\\n' > \"$d/ct\""
+                      "  if (cd \"$d\" && iso \"$driver\" \"$d/gb\" \"$d/co\" \"$d/ct\" src/xa_air_rt_x64_tmpl_core.aln > \"$d/drv5.log\" 2>&1); then fail \"conflicting hand-written edits merged silently\" \"$d/drv5.log\"; fi"
+                      "  { test \"$(grep -c '^<<<<<<< ours$' \"$d/co\")\" = 1 && grep -q '^theirs-gen$' \"$d/co\" && ! grep -q '^ours-gen$' \"$d/co\"; } || fail \"hand-written conflict markers leaked into the generated region\" \"$d/drv5.log\""
+                      "else"
+                      "  echo '[SKIP] derived merge driver 3-way checks: git not found'"
+                      "fi"
+                      "[ \"$(snap)\" = \"$before\" ] || fail \"the caller's derived cache (sentinel) was modified\""
+                      "echo 'derived cache and merge driver OK'")
+                "\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))
+    (if (fx= (at r 0) 0)
+      (progn (tr-print-skips (s/split-lines (at r 1))) 0)
+      (tr-expect r 0 "derived cache and merge driver OK" "derived cache and merge driver"))))
+
+;; Run split-file.aln --self-test: lossless round-trip, reader-exact chunking (a 128-byte differential fuzz against
+;; parse-lisp), Phase 0 definition keys, fail-closed ratchet re-keying, and the same-line split refusal.
+(def- tr-split-file (root runner) (!io !exec)
+  (tr-expect (sh/exec-cmd (list runner (sh/path-join root "tools/scripts/split-file.aln") "--self-test") "")
+             0 "[PASS] split-file.aln --self-test" "split-file --self-test"))
+
+;; Run Phase 0 on a disposable mirror of the checkout (symlinked src/, lib/, tests/ and Makefile, real tools/
+;; directories of symlinked files): files two or more levels under tools/ (tools/cli included) must meet the size caps
+;; while a symlink loop under tools/ is skipped, a missing tools/size_ratchet.sexp must fail closed while the root has a
+;; Makefile, and a scratch root without one must skip the ratchet cleanly.
+(def- tr-size-lint (root work) (!io !exec)
+  (let* ((cmd (string-join
+                (list "set -eu; root=$1; work=$2; t=\"$work/sizelint\"; log=\"$work/sizelint.log\""
+                      "mkdir -p \"$t/tools/sub/deep\"; for d in src lib tests Makefile; do ln -s \"$root/$d\" \"$t/$d\"; done"
+                      "(cd \"$root/tools\" && find . -type d) | while IFS= read -r d; do mkdir -p \"$t/tools/$d\"; done"
+                      "(cd \"$root/tools\" && find . -type f ! -path ./size_ratchet.sexp) | while IFS= read -r f; do ln -s \"$root/tools/$f\" \"$t/tools/$f\"; done"
+                      "cp \"$root/tools/size_ratchet.sexp\" \"$t/tools/size_ratchet.sexp\"; ln -s .. \"$t/tools/sub/deep/loop\""
+                      "awk 'BEGIN { for (i = 0; i < 3001; i++) print \";; filler\" }' > \"$t/tools/cli/xa_r0_big.aln\""
+                      "awk 'BEGIN { print \"(def xa-r0-deep ()\"; for (i = 0; i < 153; i++) print \"  1\"; print \"  0)\" }' > \"$t/tools/sub/deep/xa_r0_deep.aln\""
+                      "p0() { rc=0; \"$root/build/alien-test\" --only 0 --dir \"$t/src\" --regress-dir \"$root/tests/regress\" --work-dir \"$work\" > \"$log\" 2>&1 || rc=$?; }"
+                      "fail() { echo \"[FAIL] size lint: $1\"; cat \"$log\"; exit 1; }"
+                      "p0; [ \"$rc\" != 0 ] || fail 'over-cap files two levels under tools/ passed'"
+                      "grep -qF 'tools/cli/xa_r0_big.aln: 3001 LOC exceeds the 3000-LOC file cap' \"$log\" || fail 'tools/cli file cap not enforced'"
+                      "grep -qF 'tools/sub/deep/xa_r0_deep.aln:1 top \"xa-r0-deep\": 155 LOC exceeds the 150-LOC fn cap' \"$log\" || fail 'tools/sub/deep fn cap not enforced'"
+                      "rm -f \"$t/tools/cli/xa_r0_big.aln\" \"$t/tools/sub/deep/xa_r0_deep.aln\" \"$t/tools/size_ratchet.sexp\""
+                      "p0; [ \"$rc\" != 0 ] || fail 'a checkout without tools/size_ratchet.sexp passed'"
+                      "grep -qF 'tools/size_ratchet.sexp is missing from a checkout' \"$log\" || fail 'missing ratchet did not fail closed'"
+                      "rm -f \"$t/Makefile\"; p0; [ \"$rc\" = 0 ] || fail 'a scratch root without a Makefile failed'"
+                      "grep -qF 'size ratchet skipped (scratch --dir' \"$log\" || fail 'scratch root did not report the skip'"
+                      "echo 'size lint fixtures OK'")
+                "\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))
+    (tr-expect r 0 "size lint fixtures OK" "size lint fixtures")))
+
+;; Execute fast CLI/build regressions from the checkout, cleaning the private fixtures on completion.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((root (sys-getcwd))
+         (work (sh/mktemp-dir "alien-tooling"))
+         (runner (sh/path-join root "build/alien-run")))
+    (if (null work)
+      (progn (print-err "[FAIL] could not allocate tooling self-test scratch") 1)
+      (let ((fails (+ (tr-clauses root work runner) (+ (tr-build root work) (tr-derived root work))
+                      (+ (tr-split-file root runner) (tr-size-lint root work)))))
+        (cond
+          ((not (sh/rm-rf work))
+           (progn (print-err (cat "[FAIL] could not remove " work)) 1))
+          ((fx= fails 0) (progn (print "tooling CLI/build regressions OK") 0))
+          (t 1))))))

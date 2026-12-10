@@ -1,0 +1,3298 @@
+// [Alien pure view (ts) | 169 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+ * Hot slots:
+ *  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
+ *  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+ * Cold slots:
+ *  0: used-vals      1: used-blks       2: subst           3: cur-src
+ *  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
+ *  8: trap-type (nil or (cons bid src))
+ *  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
+ * 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+ * 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+ */
+export function xaAirH2lMkSt(usedVals: unknown, usedBlks: unknown, subst: unknown): unknown {
+  return [
+    0n,
+    null,
+    null,
+    0n,
+    null,
+    [
+      usedVals,
+      usedBlks,
+      subst,
+      null,
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      null,
+      null,
+      null,
+      new Map()
+    ]
+  ];
+}
+
+/** Read the next SSA value counter for fresh `l_*` AIR-L virtual registers. */
+export function xaAirH2lStVid(st: unknown): unknown {
+  return al_vec_ref(st, 0n);
+}
+
+/** Read the reversed instruction list accumulated in the currently open AIR-L block. */
+export function xaAirH2lStInsts(st: unknown): unknown {
+  return al_vec_ref(st, 1n);
+}
+
+/** Read the reversed list of finalized raw AIR-L basic blocks for the current function. */
+export function xaAirH2lStFblks(st: unknown): unknown {
+  return al_vec_ref(st, 2n);
+}
+
+/** Read the next basic-block counter for fresh `lb_*` AIR-L block labels. */
+export function xaAirH2lStBid(st: unknown): unknown {
+  return al_vec_ref(st, 3n);
+}
+
+/** Read the set of pre-existing SSA value names in the function that fresh `l_*` names must skip. */
+export function xaAirH2lStUvals(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 0n);
+}
+
+/** Read the set of pre-existing basic-block labels in the function that fresh `lb_*` names must skip. */
+export function xaAirH2lStUblks(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 1n);
+}
+
+/**
+ * Read the variable substitution map collapsing eliminated `h.refine`/`h.check` results to their source
+ * SSA values.
+ */
+export function xaAirH2lStSubst(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 2n);
+}
+
+/** Read the source-location metadata attached to the AIR-H instruction currently being lowered. */
+export function xaAirH2lStSrc(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 3n);
+}
+
+/** Read the SSA value-to-kind map used to elide redundant tag checks during H->L lowering. */
+export function xaAirH2lStKmap(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 4n);
+}
+
+/** Read the module data-label-to-kind map used to infer constant kinds from `imm-data` operands. */
+export function xaAirH2lStDkmap(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 5n);
+}
+
+/** Read the per-block map from boxed `val` f64 destinations to their live unboxed `f64` SSA counterparts. */
+export function xaAirH2lStF64map(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 6n);
+}
+
+/** Read the set of f64-producing SSA destinations whose heap box allocation can be elided safely. */
+export function xaAirH2lStElidebox(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 7n);
+}
+
+/** Read the shared per-function trap-block alist `(kind bid . src)`, or `'no-share` inside arena/catch regions. */
+export function xaAirH2lStTraptype(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 8n);
+}
+
+/** Rebuild the hot 6-slot H->L state vector with a replacement cold state vector. */
+export function xaAirH2lStWithCold(st: unknown, ncold: unknown): unknown {
+  return [
+    al_vec_ref(st, 0n),
+    al_vec_ref(st, 1n),
+    al_vec_ref(st, 2n),
+    al_vec_ref(st, 3n),
+    al_vec_ref(st, 4n),
+    ncold
+  ];
+}
+
+/** Advance the hot `l_*` SSA value counter in the H->L state. */
+export function xaAirH2lStSetVid(st: unknown, vid: unknown): unknown {
+  return [
+    vid,
+    al_vec_ref(st, 1n),
+    al_vec_ref(st, 2n),
+    al_vec_ref(st, 3n),
+    al_vec_ref(st, 4n),
+    al_vec_ref(st, 5n)
+  ];
+}
+
+/** Atomically advance the `l_*` SSA value counter and prepend an emitted AIR-L instruction. */
+export function xaAirH2lStSetVidInst(st: unknown, vid: unknown, ins: unknown): unknown {
+  return [
+    vid,
+    cons(ins, al_vec_ref(st, 1n)),
+    al_vec_ref(st, 2n),
+    al_vec_ref(st, 3n),
+    al_vec_ref(st, 4n),
+    al_vec_ref(st, 5n)
+  ];
+}
+
+/** Prepend a lowered AIR-L instruction onto the currently open block's reversed instruction list. */
+export function xaAirH2lStPushInst(st: unknown, ins: unknown): unknown {
+  return vecSet(st, 1n, cons(ins, al_vec_ref(st, 1n)));
+}
+
+/** Update the next `lb_*` basic-block ID counter in the hot H->L state. */
+export function xaAirH2lStSetBid(st: unknown, bid: unknown): unknown {
+  return [
+    al_vec_ref(st, 0n),
+    al_vec_ref(st, 1n),
+    al_vec_ref(st, 2n),
+    bid,
+    al_vec_ref(st, 4n),
+    al_vec_ref(st, 5n)
+  ];
+}
+
+/** Replace the currently open AIR-L block header and instruction list. */
+export function xaAirH2lStSetBlk(st: unknown, bname: unknown, bparams: unknown, binsts: unknown, battrs: unknown): unknown {
+  const hdr = (
+    ((bname === null) && (bparams === null) && (battrs === null))
+      ? null
+      : [bname, bparams, battrs]
+  );
+  return [al_vec_ref(st, 0n), binsts, al_vec_ref(st, 2n), al_vec_ref(st, 3n), hdr, al_vec_ref(st, 5n)];
+}
+
+/** Append a closed raw AIR-L block to the finished list and clear the open block header and instructions. */
+export function xaAirH2lStAddFblk(st: unknown, fblk: unknown): unknown {
+  return [
+    al_vec_ref(st, 0n),
+    null,
+    cons(fblk, al_vec_ref(st, 2n)),
+    al_vec_ref(st, 3n),
+    null,
+    al_vec_ref(st, 5n)
+  ];
+}
+
+/** Set the current source-location tag propagated to all AIR-L instructions emitted for the active H instruction. */
+export function xaAirH2lStSetSrc(st: unknown, src: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  if (al_eq(al_vec_ref(c, 3n), src)) {
+    return st;
+  } else {
+    return xaAirH2lStWithCold(st, vecSet(c, 3n, src));
+  }
+}
+
+/** Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state. */
+export function xaAirH2lStSetKinds(st: unknown, kindMap: unknown, dataMap: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, [
+    al_vec_ref(c, 0n),
+    al_vec_ref(c, 1n),
+    al_vec_ref(c, 2n),
+    al_vec_ref(c, 3n),
+    kindMap,
+    dataMap,
+    al_vec_ref(c, 6n),
+    al_vec_ref(c, 7n),
+    al_vec_ref(c, 8n),
+    al_vec_ref(c, 9n),
+    al_vec_ref(c, 10n),
+    al_vec_ref(c, 11n)
+  ]);
+}
+
+/** Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA). */
+export function xaAirH2lStSetF64map(st: unknown, f64map: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  if (al_eq(al_vec_ref(c, 6n), f64map)) {
+    return st;
+  } else {
+    return xaAirH2lStWithCold(st, vecSet(c, 6n, f64map));
+  }
+}
+
+/** Install the precomputed set of f64 destinations whose heap boxing can be elided. */
+export function xaAirH2lStSetElidebox(st: unknown, elidebox: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 7n, elidebox));
+}
+
+/** Update the shared trap-block registry (or set `'no-share` for functions containing regions). */
+export function xaAirH2lStSetTraptype(st: unknown, tt: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 8n, tt));
+}
+
+/** Read the set of block-local `h.f64.unbox` results. */
+export function xaAirH2lStLocalf(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 10n);
+}
+
+/** Install the set of block-local `h.f64.unbox` results. */
+export function xaAirH2lStSetLocalf(st: unknown, m: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 10n, m));
+}
+
+/** Replace the substitution map (block-local renames are added and dropped around one block). */
+export function xaAirH2lStSetSubst(st: unknown, subst: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  if (al_eq(al_vec_ref(c, 2n), subst)) {
+    return st;
+  } else {
+    return xaAirH2lStWithCold(st, vecSet(c, 2n, subst));
+  }
+}
+
+/** Read the per-function vector shape facts (`xa-air-h2l-vs-analyze`), or nil when disabled. */
+export function xaAirH2lStVs(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 9n);
+}
+
+/** Replace the vector shape facts. */
+export function xaAirH2lStSetVs(st: unknown, vs: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 9n, vs));
+}
+
+/** Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw). */
+export function xaAirH2lStFxw(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 11n);
+}
+
+/**
+ * True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+ * `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+ * R1) from the machine code alone, without the compiler's facts.
+ */
+export function xaAirH2lTag0DefP(ins: unknown, w: unknown): unknown {
+  const ds = xaAirInstDsts(ins);
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  return (
+    pairp(ds)
+      ? (
+        (tail(ds) === null)
+          ? (
+            al_equal(xaAirVDstName(head(ds)), w)
+              ? (
+                al_equal(al_str(xaAirVDstType(head(ds))), "i64")
+                  ? (
+                    pairp(args)
+                      ? (
+                        pairp(tail(args))
+                          ? (() => {
+                            const a0 = head(args);
+                            const a1 = nth(1n, args);
+                            if (al_equal(op, "l.shl")) {
+                              return (
+                                al_eq(xaAirVOpTag(a1), sym("imm-i"))
+                                  ? (
+                                    al_truthy(xaAirLFixnumFits(xaAirVOpArg1(a1)))
+                                      ? al_bool(((xaAirVOpArg1(a1) & 63n) >= 3n))
+                                      : null
+                                  )
+                                  : null
+                              );
+                            } else if ((al_equal(op, "l.and") || al_equal(op, "l.mul"))) {
+                              return (
+                                (al_eq(xaAirVOpTag(a1), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(a1), 8n) === 0n))) ||
+                                (al_eq(xaAirVOpTag(a0), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(a0), 8n) === 0n)))
+                              );
+                            } else {
+                              return null;
+                            }
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+ * just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+ * the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+ */
+export function xaAirH2lNoteFxw(dname: unknown, op: unknown, args: unknown, st: unknown): unknown {
+  if ((al_equal(op, "l.fix.word") &&
+    pairp(args) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    pairp(xaAirH2lStInsts(st)) &&
+    al_truthy(xaAirH2lTag0DefP(head(xaAirH2lStInsts(st)), xaAirVOpArg1(head(args)))))) {
+    const c = al_vec_ref(st, 5n);
+    return xaAirH2lStWithCold(st, vecSet(c, 11n, mapPut(al_vec_ref(c, 11n), dname, true)));
+  } else {
+    return st;
+  }
+}
+
+/**
+ * True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+ * lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+ */
+export function xaAirH2lMulWitnessP(opnd: unknown, fix: unknown, st: unknown): unknown {
+  return (
+    al_bool((!al_truthy(fix))) ||
+    (al_eq(xaAirVOpTag(opnd), sym("var")) && al_bool(xaAirH2lStFxw(st).has(xaAirVOpArg1(opnd))))
+  );
+}
+
+/**
+ * True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+ * tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+ * only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+ * the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+ * product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+ */
+export function xaAirH2lMulUntagBP(aOp: unknown, bOp: unknown, aFix: unknown, bFix: unknown, st: unknown): unknown {
+  return ((!(al_truthy(xaAirH2lMulWitnessP(bOp, bFix, st)))) ? xaAirH2lMulWitnessP(aOp, aFix, st) : null);
+}
+
+/** Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter. */
+export function xaAirLR1wDef(vn: unknown, fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const ve = xaAirVValEntry(vn, xaAirFnValtbl(fn));
+  const b = ((ve === null) ? -1n : nth(3n, ve));
+  const i = ((ve === null) ? -1n : nth(4n, ve));
+  if (((!numberp(b)) || (!numberp(i)) || (b < 0n) || (i < 0n) || (b >= xaAirVNblks(blocks)))) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, b));
+    const d = ((i < xaAirVNinsts(insts)) ? xaAirVInstAt(insts, i) : null);
+    const ds = ((d === null) ? null : xaAirInstDsts(d));
+    if ((pairp(ds) && al_equal(xaAirVDstName(head(ds)), vn))) {
+      return d;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+ * remembered-set slow path is a call) or any AIR-H op.
+ */
+export function xaAirLR1wCallInsP(ins: unknown): unknown {
+  const o = al_str(xaAirInstOp(ins));
+  return al_or(
+    xaAirVAnyCallOpP(o),
+    () => al_or(
+      stringEqAt(o, 0n, "l.alloc"),
+      () => (al_equal(o, "l.store.wb") ? true : stringEqAt(o, 0n, "h."))
+    )
+  );
+}
+
+/** True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p. */
+export function xaAirLR1wCallsP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirLR1wCallInsP(al_vec_ref(insts, i)))) {
+    return true;
+  } else {
+    return xaAirLR1wCallsP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands). */
+export function xaAirLR1wTargets(args: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return acc;
+  } else if (al_eq(xaAirVOpTag(head(args)), sym("blk-ref"))) {
+    return xaAirLR1wTargets(tail(args), cons(xaAirVOpArg1(head(args)), acc));
+  } else if (al_eq(xaAirVOpTag(head(args)), sym("sw-arm"))) {
+    return xaAirLR1wTargets(tail(args), cons(xaAirVOpArg1(nth(2n, head(args))), acc));
+  } else {
+    return xaAirLR1wTargets(tail(args), acc);
+  }
+}
+
+/** xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`. */
+export function xaAirLR1wPredsAdd(ts: unknown, b: unknown, m: unknown): unknown {
+  if ((ts === null)) {
+    return m;
+  } else {
+    const e = (m.get(head(ts)) ?? null);
+    return xaAirLR1wPredsAdd(tail(ts), b, mapPut(m, head(ts), ((e === null) ? cons(1n, b) : cons(al_wrap((head(e) + 1n)), b))));
+  }
+}
+
+/** Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges). */
+export function xaAirLR1wCatchTargets(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirLR1wCatchTargets(insts, al_wrap((i + 1n)), n, (
+      al_equal(al_str(xaAirInstOp(ins)), "h.catch.enter")
+        ? xaAirLR1wTargets(xaAirInstArgs(ins), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+ * edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+ */
+export function xaAirLR1wPreds(blocks: unknown, b: unknown, nb: unknown, m: unknown): unknown {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const tm = xaAirBlkTerm(blk);
+    const insts = xaAirBlkInsts(blk);
+    const ts = ((!(tm === null)) ? xaAirLR1wTargets(xaAirTermArgs(tm), null) : null);
+    return xaAirLR1wPreds(blocks, al_wrap((b + 1n)), nb, xaAirLR1wPredsAdd(xaAirLR1wCatchTargets(insts, 0n, al_len(insts), ts), b, m));
+  }
+}
+
+/**
+ * True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+ * (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+ */
+export function xaAirLR1wLocalP(vn: unknown, b: unknown, j: unknown, fn: unknown, preds: unknown, k: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const ve = xaAirVValEntry(vn, xaAirFnValtbl(fn));
+  const db = ((ve === null) ? -1n : nth(3n, ve));
+  const di = ((ve === null) ? -1n : nth(4n, ve));
+  const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+  const here = (numberp(db) && al_bool((db === b)));
+  if ((!numberp(di))) {
+    return null;
+  } else if (al_truthy(xaAirLR1wCallsP(insts, (al_truthy(here) ? al_wrap((di + 1n)) : 0n), j))) {
+    return null;
+  } else if (al_truthy(here)) {
+    return al_bool((di < j));
+  } else if ((k <= 0n)) {
+    return null;
+  } else {
+    const e = (preds.get(xaAirBlkName(al_vec_ref(blocks, b))) ?? null);
+    return (
+      (!(e === null))
+        ? (
+          (head(e) === 1n)
+            ? (
+              (tail(e) >= 0n)
+                ? xaAirLR1wLocalP(vn, tail(e), al_len(xaAirBlkInsts(al_vec_ref(blocks, tail(e)))), fn, preds, al_wrap((k - 1n)))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+ * whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+ * by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+ * move, spill and reload).
+ */
+export function xaAirLR1wBuiltP(op: unknown, b: unknown, j: unknown, fn: unknown, preds: unknown): unknown {
+  if (al_eq(xaAirVOpTag(op), sym("imm-i"))) {
+    const n = xaAirVOpArg1(op);
+    return (numberp(n) && (al_bool((!f64p(n))) && al_bool((al_mod(n, 8n) === 0n))));
+  } else if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    const d = xaAirLR1wDef(xaAirVOpArg1(op), fn);
+    return (
+      (!(d === null))
+        ? (
+          al_truthy(xaAirH2lTag0DefP(d, xaAirVOpArg1(op)))
+            ? xaAirLR1wLocalP(xaAirVOpArg1(op), b, j, fn, preds, 4n)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+ * backend fuses into a one-operand multiply that carries no fixnum proof.
+ */
+export function xaAirLR1wMulhNextP(insts: unknown, j: unknown): unknown {
+  return (
+    (al_wrap((j + 1n)) < al_len(insts))
+      ? (() => {
+        const nx = al_vec_ref(insts, al_wrap((j + 1n)));
+        return (
+          al_truthy(xaAirLR1wEq2(al_str(xaAirInstOp(nx)), "l.mulh", "l.umulh"))
+            ? al_equal(xaAirInstArgs(nx), xaAirInstArgs(al_vec_ref(insts, j)))
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** True when string `s` equals `a` or `b`. */
+export function xaAirLR1wEq2(s: unknown, a: unknown, b: unknown): unknown {
+  return (al_equal(s, a) || al_equal(s, b));
+}
+
+/**
+ * True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+ * (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+ */
+export function xaAirLR1wMulOkP(insts: unknown, j: unknown, b: unknown, fn: unknown, preds: unknown): unknown {
+  const a = xaAirInstArgs(al_vec_ref(insts, j));
+  return (
+    pairp(a)
+      ? (
+        pairp(tail(a))
+          ? (
+            (!(al_truthy(xaAirLR1wMulhNextP(insts, j))))
+              ? al_or(
+                xaAirLR1wBuiltP(nth(0n, a), b, j, fn, preds),
+                () => xaAirLR1wBuiltP(nth(1n, a), b, j, fn, preds)
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when operand `op` is a var in the tainted set `tm`. */
+export function xaAirLR1wTaintedOpP(op: unknown, tm: unknown): unknown {
+  return (al_eq(xaAirVOpTag(op), sym("var")) && al_bool(tm.has(xaAirVOpArg1(op))));
+}
+
+/** True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p). */
+export function xaAirLR1wAnyTaintedP(args: unknown, tm: unknown): unknown {
+  if ((args === null)) {
+    return null;
+  } else if (al_truthy(xaAirLR1wTaintedOpP(head(args), tm))) {
+    return true;
+  } else {
+    return xaAirLR1wAnyTaintedP(tail(args), tm);
+  }
+}
+
+/**
+ * True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+ * left shift by an immediate 3 or more.
+ */
+export function xaAirLR1wClearsP(ins: unknown): unknown {
+  const op = al_str(xaAirInstOp(ins));
+  const a = xaAirInstArgs(ins);
+  return (
+    pairp(a)
+      ? (
+        pairp(tail(a))
+          ? (() => {
+            const c = nth(1n, a);
+            return (
+              al_eq(xaAirVOpTag(c), sym("imm-i"))
+                ? (
+                  numberp(xaAirVOpArg1(c))
+                    ? (
+                      (!f64p(xaAirVOpArg1(c)))
+                        ? (
+                          (al_equal(op, "l.and") && (al_mod(xaAirVOpArg1(c), 8n) === 0n))
+                            ? true
+                            : (
+                              al_equal(op, "l.shl")
+                                ? (al_truthy(xaAirLFixnumFits(xaAirVOpArg1(c))) ? al_bool(((xaAirVOpArg1(c) & 63n) >= 3n)) : null)
+                                : null
+                            )
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+ * (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+ * operand. A tainted value may be a raw word to alien-ir-verify.
+ */
+export function xaAirLR1wTaintsP(insts: unknown, j: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+  const ins = al_vec_ref(insts, j);
+  const ds = xaAirInstDsts(ins);
+  const op = al_str(xaAirInstOp(ins));
+  return (
+    pairp(ds)
+      ? (
+        al_equal(al_str(xaAirVDstType(head(ds))), "i64")
+          ? (al_truthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) ? al_bool((!(al_truthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))) : (al_truthy(xaAirLR1wClearsP(ins)) ? null : (al_truthy(stringEqAt(op, 0n, "l.")) ? xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm) : null)))
+          : null
+      )
+      : null
+  );
+}
+
+/** Tainted set `tm` after the instructions `insts[j..n)` of block `b`. */
+export function xaAirLR1wTaintInsts(insts: unknown, j: unknown, n: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+  if ((j >= n)) {
+    return tm;
+  } else {
+    return xaAirLR1wTaintInsts(insts, al_wrap((j + 1n)), n, b, fn, preds, (
+      al_truthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm))
+        ? mapPut(tm, xaAirVDstName(head(xaAirInstDsts(al_vec_ref(insts, j)))), true)
+        : tm
+    ));
+  }
+}
+
+/** Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted. */
+export function xaAirLR1wTaintParams(params: unknown, vals: unknown, tm: unknown): unknown {
+  if (((params === null) || (vals === null))) {
+    return tm;
+  } else {
+    return xaAirLR1wTaintParams(tail(params), tail(vals), (
+      (al_equal(al_str(xaAirVParamType(head(params))), "i64") &&
+        al_truthy(xaAirLR1wTaintedOpP(head(vals), tm)))
+        ? mapPut(tm, xaAirVParamName(head(params)), true)
+        : tm
+    ));
+  }
+}
+
+/** Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets). */
+export function xaAirLR1wTaintEdges(args: unknown, fn: unknown, tm: unknown): unknown {
+  if ((args === null)) {
+    return tm;
+  } else {
+    const a = head(args);
+    const br = (al_eq(xaAirVOpTag(a), sym("blk-ref")) ? a : (al_eq(xaAirVOpTag(a), sym("sw-arm")) ? nth(2n, a) : null));
+    const bi = ((br === null) ? null : (xaAirFnBlkidx(fn).get(xaAirVOpArg1(br)) ?? null));
+    return xaAirLR1wTaintEdges(tail(args), fn, (
+      numberp(bi)
+        ? xaAirLR1wTaintParams(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(fn), bi)), nth(2n, br), tm)
+        : tm
+    ));
+  }
+}
+
+/** One pass of the taint analysis over `blocks[b..nb)`. */
+export function xaAirLR1wTaintBlks(blocks: unknown, b: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+  if ((b >= nb)) {
+    return tm;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const tm1 = xaAirLR1wTaintInsts(insts, 0n, al_len(insts), b, fn, preds, tm);
+    const term = xaAirBlkTerm(blk);
+    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, ((!(term === null)) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1));
+  }
+}
+
+/** Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values). */
+export function xaAirLR1wTaintFix(blocks: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+  const tm1 = xaAirLR1wTaintBlks(blocks, 0n, nb, fn, preds, tm);
+  if ((al_len(tm1) === al_len(tm))) {
+    return tm1;
+  } else {
+    return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1);
+  }
+}
+
+/** `attrs` without its `tag0` entries. */
+export function xaAirLR1wDropTag0(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), "tag0"))) {
+    return xaAirLR1wDropTag0(tail(attrs), acc);
+  } else {
+    return xaAirLR1wDropTag0(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
+/** True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`. */
+export function xaAirLR1wStripP(ins: unknown, tm: unknown): unknown {
+  return (
+    al_equal(al_str(xaAirInstOp(ins)), "l.fix.word")
+      ? (
+        al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0"))
+          ? (pairp(xaAirInstArgs(ins)) ? xaAirLR1wTaintedOpP(head(xaAirInstArgs(ins)), tm) : null)
+          : null
+      )
+      : null
+  );
+}
+
+/** Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is. */
+export function xaAirLR1wInsts(insts: unknown, i: unknown, n: unknown, tm: unknown, acc: unknown, chg: unknown): unknown {
+  if ((i >= n)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const ins = al_vec_ref(insts, i);
+    if (al_truthy(xaAirLR1wStripP(ins, tm))) {
+      return xaAirLR1wInsts(insts, al_wrap((i + 1n)), n, tm, cons(
+        xaAirMkInst(
+          xaAirInstDsts(ins),
+          xaAirInstOp(ins),
+          xaAirInstArgs(ins),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirLR1wDropTag0(xaAirInstAttrs(ins), null)
+        ),
+        acc
+      ), true);
+    } else {
+      return xaAirLR1wInsts(insts, al_wrap((i + 1n)), n, tm, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed. */
+export function xaAirLR1wBlks(blocks: unknown, b: unknown, nb: unknown, tm: unknown, acc: unknown, chg: unknown): unknown {
+  if ((b >= nb)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const ni = xaAirLR1wInsts(insts, 0n, al_len(insts), tm, null, null);
+    return xaAirLR1wBlks(blocks, al_wrap((b + 1n)), nb, tm, cons(
+      (
+        (ni === null)
+          ? blk
+          : xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            ni,
+            xaAirBlkTerm(blk),
+            xaAirBlkAttrs(blk)
+          )
+      ),
+      acc
+    ), (al_truthy(chg) ? chg : al_bool((!(ni === null)))));
+  }
+}
+
+/**
+ * GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+ * Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+ * built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+ * shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+ */
+export function xaAirLR1wFn(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blocks);
+  if ((nb === 0n)) {
+    return fn;
+  } else {
+    const preds0 = mapPut(new Map(), xaAirBlkName(al_vec_ref(blocks, 0n)), cons(1n, -1n));
+    const preds = xaAirLR1wPreds(blocks, 0n, nb, preds0);
+    const tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, new Map());
+    const nbs = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(blocks, 0n, nb, tm, null, null));
+    if ((nbs === null)) {
+      return fn;
+    } else {
+      return xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        nbs,
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        xaAirFnAttrs(fn)
+      );
+    }
+  }
+}
+
+/** Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function. */
+export function xaAirH2lFreshVal(st: unknown): unknown {
+  const r = xaAirLFreshValLoop("l_", xaAirH2lStVid(st), xaAirH2lStUvals(st));
+  return cons(head(r), xaAirH2lStSetVid(st, tail(r)));
+}
+
+/** Allocate a fresh `lb_*` basic-block label avoiding all pre-existing block labels in the function. */
+export function xaAirH2lFreshBlk(st: unknown): unknown {
+  const r = xaAirLFreshValLoop("lb_", xaAirH2lStBid(st), xaAirH2lStUblks(st));
+  return cons(head(r), xaAirH2lStSetBid(st, tail(r)));
+}
+
+/** Look up an existing shared trap block entry by trap kind in the function's trap alist. */
+export function xaAirH2lTrapFind(kind: unknown, lst: unknown): unknown {
+  if ((lst === null)) {
+    return null;
+  } else if (al_equal(head(head(lst)), kind)) {
+    return head(lst);
+  } else {
+    return xaAirH2lTrapFind(kind, tail(lst));
+  }
+}
+
+/** Shared per-function trap blocks, one per trap kind (an alist of (kind bid . src)); 'no-share inside regions. */
+export function xaAirH2lEnsureTypeTrapBlk(kind: unknown, src: unknown, st: unknown): unknown {
+  const cur = xaAirH2lStTraptype(st);
+  const ent = (pairp(cur) ? xaAirH2lTrapFind(kind, cur) : null);
+  if (pairp(ent)) {
+    return cons(head(tail(ent)), st);
+  } else if (al_eq(cur, sym("no-share"))) {
+    return xaAirH2lFreshBlk(st);
+  } else {
+    const brt = xaAirH2lFreshBlk(st);
+    const tblk = head(brt);
+    return cons(tblk, xaAirH2lStSetTraptype(tail(brt), cons(cons(kind, cons(tblk, src)), cur)));
+  }
+}
+
+/** Emit a local cold trap block immediately when trap-block sharing is disabled (`'no-share`); no-op when shared. */
+export function xaAirH2lFinishLocalTrapBlk(kind: unknown, tblk: unknown, src: unknown, st: unknown): unknown {
+  if (al_eq(xaAirH2lStTraptype(st), sym("no-share"))) {
+    return xaAirH2lEmitTrapBlk(tblk, kind, src, st);
+  } else {
+    return st;
+  }
+}
+
+/**
+ * Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
+ * Always emitted locally (the value is only in scope here), right after the branch that targets it.
+ */
+export function xaAirH2lEmitTrapBlkVal(bname: unknown, trapKind: unknown, vop: unknown, src: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaAirH2lOpenBlk(bname, null, ["cold"], __th_1);
+  return xaAirH2lCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), trapKind], vop], src, null), __th_2);
+}
+
+/** Open an AIR-L basic block with empty instructions, explicit parameters, and attributes. */
+export function xaAirH2lOpenBlk(bname: unknown, bparams: unknown, battrs: unknown, st: unknown): unknown {
+  return xaAirH2lStSetBlk(st, bname, bparams, null, battrs);
+}
+
+/** Append a pre-constructed AIR-L instruction to the currently open block. */
+export function xaAirH2lEmitInst(ins: unknown, st: unknown): unknown {
+  return xaAirH2lStPushInst(st, ins);
+}
+
+/** Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`. */
+// local
+function xaAirH2lSpecPrintTerm(term: unknown, kmap: unknown): unknown {
+  if (((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "tailcall.rt"))) {
+    const args = xaAirTermArgs(term);
+    if ((pairp(args) &&
+      (xaListLen(args) === 2n) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
+      al_truthy((() => {
+        const cn = al_str(xaAirVOpArg1(nth(0n, args)));
+        return (al_equal(cn, "rt_b_print") || al_equal(cn, "rt_b_print_err"));
+      })()) &&
+      al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kmap, "string")))) {
+      const cn = (
+        al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_b_print")
+          ? "rt_b_print_str"
+          : "rt_b_print_err_str"
+      );
+      return xaAirMkTerm(
+        "tailcall.rt",
+        [[sym("imm-sym"), cn], nth(1n, args)],
+        xaAirTermSrc(term),
+        xaAirTermAttrs(term)
+      );
+    } else {
+      return term;
+    }
+  } else {
+    return term;
+  }
+}
+
+/**
+ * Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+ * carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
+ */
+export function xaAirH2lCloseBlk(term: unknown, st: unknown): unknown {
+  const term_2 = xaAirH2lSpecPrintTerm(term, xaAirH2lStKmap(st));
+  const hdr = al_vec_ref(st, 4n);
+  const insts0 = reverse(xaAirH2lStInsts(st));
+  const battrs = ((hdr === null) ? null : al_vec_ref(hdr, 2n));
+  const f64m = xaAirH2lStF64map(st);
+  const b3P = (
+    (!(f64m === null))
+      ? (
+        (al_len(f64m) > 0n)
+          ? (al_truthy(xaAirVHasAttrP(battrs, "cold")) ? xaAirH2lB3SinkTermP(term_2) : null)
+          : null
+      )
+      : null
+  );
+  const rw = (al_truthy(b3P) ? xaAirH2lB3BoxAtSinkL(insts0, term_2, f64m, st) : [insts0, term_2, st]);
+  const fblk = (
+    (hdr === null)
+      ? [null, null, nth(0n, rw), nth(1n, rw), null]
+      : [al_vec_ref(hdr, 0n), al_vec_ref(hdr, 1n), nth(0n, rw), nth(1n, rw), battrs]
+  );
+  return xaAirH2lStAddFblk(nth(2n, rw), fblk);
+}
+
+/** Emit an AIR-L instruction carrying the current source location and empty fact list. */
+export function xaAirH2lEmit(dsts: unknown, op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
+  return xaAirH2lEmitInst(xaAirMkInst(dsts, op, args, null, xaAirH2lStSrc(st), attrs), st);
+}
+
+/** Emit an AIR-L instruction preserving explicit type/aliasing facts and attributes. */
+export function xaAirH2lEmitFacts(dsts: unknown, op: unknown, args: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+  return xaAirH2lEmitInst(xaAirMkInst(dsts, op, args, facts, xaAirH2lStSrc(st), attrs), st);
+}
+
+/**
+ * Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+ * construction, xa-air-h2l-note-fxw).
+ */
+export function xaAirH2lEmitDst(dname: unknown, ty: unknown, op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
+  return xaAirH2lEmit([[dname, ty]], op, args, attrs, xaAirH2lNoteFxw(dname, op, args, st));
+}
+
+/** Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes. */
+export function xaAirH2lEmitFresh(ty: unknown, op: unknown, args: unknown, st: unknown): unknown {
+  const vr = xaAirLFreshValLoop("l_", xaAirH2lStVid(st), xaAirH2lStUvals(st));
+  const vn = head(vr);
+  const ins = xaAirMkInst([[vn, ty]], op, args, null, xaAirH2lStSrc(st), null);
+  return cons(vn, xaAirH2lStSetVidInst(st, tail(vr), ins));
+}
+
+/** Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with explicit attributes. */
+export function xaAirH2lEmitFreshAttrs(ty: unknown, op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
+  const vr = xaAirLFreshValLoop("l_", xaAirH2lStVid(st), xaAirH2lStUvals(st));
+  const vn = head(vr);
+  const ins = xaAirMkInst([[vn, ty]], op, args, null, xaAirH2lStSrc(st), attrs);
+  return cons(vn, xaAirH2lStSetVidInst(st, tail(vr), ins));
+}
+
+/** Construct an unconditional AIR-L `jump` terminator forwarding SSA variable arguments. */
+export function xaAirH2lJumpTerm(target: unknown, argVars: unknown, src: unknown): unknown {
+  return xaAirMkTerm("jump", [[sym("blk-ref"), target, xaAirLMapVars(argVars, null)]], src, null);
+}
+
+/** Construct a conditional AIR-L `br` terminator forwarding branch arguments to both target blocks. */
+export function xaAirH2lBrTerm(condV: unknown, tBlk: unknown, tArgs: unknown, fBlk: unknown, fArgs: unknown, src: unknown): unknown {
+  return xaAirMkTerm(
+    "br",
+    [
+      [sym("var"), condV],
+      [sym("blk-ref"), tBlk, xaAirLMapVars(tArgs, null)],
+      [sym("blk-ref"), fBlk, xaAirLMapVars(fArgs, null)]
+    ],
+    src,
+    null
+  );
+}
+
+/** Emit a standalone cold basic block terminating immediately with `(trap <kind>)`. */
+export function xaAirH2lEmitTrapBlk(bname: unknown, trapKind: unknown, src: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaAirH2lOpenBlk(bname, null, ["cold"], __th_1);
+  return xaAirH2lCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), trapKind]], src, null), __th_2);
+}
+
+/**
+ * Fact / kind helpers for H->L
+ * Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
+ * payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+ * payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+ */
+export function xaAirH2lBuildDataKinds(data: unknown, acc: unknown): unknown {
+  if ((data === null)) {
+    return acc;
+  } else {
+    const d = head(data);
+    return xaAirH2lBuildDataKinds(tail(data), (
+      (pairp(d) && pairp(tail(d)) && stringp(nth(0n, d)))
+        ? (() => {
+          const k = al_str(nth(1n, d));
+          const plP = pairp(tail(tail(d)));
+          const acc1 = xaSbPut(nth(0n, d), k, acc);
+          if ((al_equal(k, "string") && al_truthy(plP) && stringp(nth(2n, d)) && (al_len(nth(2n, d)) <= 32n))) {
+            return xaSbPut(("$s:" + nth(0n, d)), nth(2n, d), acc1);
+          } else if ((al_equal(k, "f64") && al_truthy(plP) && f64p(nth(2n, d)))) {
+            return xaSbPut(("$f:" + nth(0n, d)), nth(2n, d), acc1);
+          } else {
+            return acc1;
+          }
+        })()
+        : acc
+    ));
+  }
+}
+
+/**
+ * Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+ * fixnum fact `"fix"`, which maps to kind "fix").
+ */
+export function xaAirH2lExtractFactKind(facts: unknown): unknown {
+  if ((facts === null)) {
+    return null;
+  } else {
+    const f = head(facts);
+    if (stringp(f)) {
+      if ((al_equal(f, "fix") || (!(xaAirKindInfo(f) === null)))) {
+        return f;
+      } else {
+        return xaAirH2lExtractFactKind(tail(facts));
+      }
+    } else if ((pairp(f) && al_equal(al_str(head(f)), "kind") && pairp(tail(f)))) {
+      return al_str(nth(1n, f));
+    } else {
+      return xaAirH2lExtractFactKind(tail(facts));
+    }
+  }
+}
+
+/** Check whether a variable operand is recorded as having `target-kind` in the function's kind map. */
+export function xaAirH2lOpIsKindP(origOp: unknown, kindMap: unknown, targetKind: unknown): unknown {
+  return (
+    al_eq(xaAirVOpTag(origOp), sym("var")) &&
+    al_equal(xaSbGetVal(xaAirVOpArg1(origOp), kindMap), targetKind)
+  );
+}
+
+/** Normalize short kind aliases (`str`/`sym`/`clo`/`struct`) before kind-disjointness checks. */
+export function xaAirH2lNormKind(k: unknown): unknown {
+  if (al_equal(k, "str")) {
+    return "string";
+  } else if (al_equal(k, "sym")) {
+    return "symbol";
+  } else if (al_equal(k, "clo")) {
+    return "closure";
+  } else if (al_equal(k, "struct")) {
+    return "vec";
+  } else {
+    return k;
+  }
+}
+
+/** Return the known static kind string of a variable operand from `kind-map` or the verifier fact chain, else nil. */
+export function xaAirH2lOpKnownKind(op: unknown, kindMap: unknown, valtbl: unknown, blocks: unknown): unknown {
+  if ((!(al_eq(xaAirVOpTag(op), sym("var"))))) {
+    return null;
+  } else {
+    const vn = xaAirVOpArg1(op);
+    const km = xaSbGetVal(vn, kindMap);
+    if (stringp(km)) {
+      return km;
+    } else if (((valtbl === null) || (blocks === null))) {
+      return null;
+    } else {
+      const kf = xaAirVChainGetFactLoop(vn, "kind", valtbl, blocks, new Map(), 0n);
+      if ((kf === null)) {
+        return null;
+      } else {
+        return al_str(tail(kf));
+      }
+    }
+  }
+}
+
+/** Test whether a value statically known to have kind `known` (or nil if unknown) can possibly match `target`. */
+export function xaAirH2lKindMayBeP(known: unknown, target: unknown): unknown {
+  if ((known === null)) {
+    return true;
+  } else {
+    const kk = xaAirH2lNormKind(known);
+    const tk = xaAirH2lNormKind(target);
+    if (al_equal(kk, tk)) {
+      return true;
+    } else if (al_equal(tk, "vec")) {
+      return (al_equal(kk, "raw-f64-struct") || al_equal(kk, "raw-i64-struct"));
+    } else if ((al_equal(tk, "raw-f64-struct") || al_equal(tk, "raw-i64-struct"))) {
+      return al_equal(kk, "vec");
+    } else if (al_equal(tk, "pair")) {
+      return al_equal(kk, "list");
+    } else if (al_equal(tk, "nil")) {
+      return al_equal(kk, "list");
+    } else if (al_equal(tk, "list")) {
+      return (al_equal(kk, "pair") || al_equal(kk, "nil"));
+    } else if (al_equal(tk, "number")) {
+      return (al_equal(kk, "fix") || (al_equal(kk, "bigint") || al_equal(kk, "f64")));
+    } else if ((al_equal(tk, "fix") || al_equal(tk, "bigint") || al_equal(tk, "f64"))) {
+      return al_equal(kk, "number");
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Test whether `op` can possibly have runtime kind `target`, avoiding dead tagged loads on conflicting `(kind ...)` facts. */
+export function xaAirH2lOpMayBeKindP(op: unknown, kindMap: unknown, valtbl: unknown, blocks: unknown, target: unknown): unknown {
+  return xaAirH2lKindMayBeP(xaAirH2lOpKnownKind(op, kindMap, valtbl, blocks), target);
+}
+
+/**
+ * True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+ * fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+ */
+export function xaAirH2lAtFixP(rtn: unknown, args: unknown, kindMap: unknown): unknown {
+  return (
+    al_equal(rtn, "rt_b_at")
+      ? (
+        (xaListLen(args) === 3n)
+          ? (
+            al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))
+              ? (() => {
+                const k = xaSbGetVal(xaAirVOpArg1(nth(1n, args)), kindMap);
+                return (
+                  al_equal(k, "i32-vec") ||
+                  (al_equal(k, "u8-vec") || (al_equal(k, "string") || al_equal(k, "str")))
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
+ * payload, or runtime callee.
+ */
+export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kindMap: unknown, dataMap: unknown): unknown {
+  const fk = xaAirH2lExtractFactKind(facts);
+  if ((!(fk === null))) {
+    return fk;
+  } else if (al_equal(op, "h.const")) {
+    if ((args === null)) {
+      return null;
+    } else {
+      const tg = xaAirVOpTag(head(args));
+      if (al_eq(tg, sym("imm-i"))) {
+        return "fix";
+      } else if (al_eq(tg, sym("imm-nil"))) {
+        return "nil";
+      } else if (al_eq(tg, sym("imm-sym"))) {
+        return "symbol";
+      } else if (al_eq(tg, sym("imm-str"))) {
+        return "string";
+      } else if (al_eq(tg, sym("imm-data"))) {
+        return xaSbGetVal(al_str(xaAirVOpArg1(head(args))), dataMap);
+      } else {
+        return null;
+      }
+    }
+  } else if (al_equal(op, "l.fix.word")) {
+    return "fix";
+  } else if (al_truthy(stringEqAt(op, 0n, "l."))) {
+    return null;
+  } else if (al_equal(op, "h.refine")) {
+    const f1 = (pairp(tail(args)) ? xaAirVOpArg1(nth(1n, args)) : null);
+    const rk = ((f1 === null) ? null : xaAirH2lExtractFactKind([f1]));
+    if ((!(rk === null))) {
+      return rk;
+    } else if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
+      return xaSbGetVal(xaAirVOpArg1(head(args)), kindMap);
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "h.check")) {
+    if (pairp(args)) {
+      return al_str(xaAirVOpArg1(head(args)));
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "h.cons")) {
+    return "pair";
+  } else if (al_equal(op, "h.vec.new")) {
+    return "vec";
+  } else if (al_equal(op, "h.f64.box")) {
+    return "f64";
+  } else if ((al_equal(op, "h.map.put") || al_equal(op, "h.map.put.reuse"))) {
+    return "map";
+  } else if (((al_truthy(stringEqAt(op, 0n, "h.fx.")) &&
+      ((!(xaAirH2lFxBinLOp(op) === null)) ||
+        al_equal(op, "h.fx.mul") ||
+        al_equal(op, "h.fx.shl") ||
+        al_equal(op, "h.fx.shr") ||
+        al_equal(op, "h.fx.div") ||
+        al_equal(op, "h.fx.mod"))) ||
+    al_equal(op, "h.vec.len") ||
+    al_equal(op, "h.str.len") ||
+    al_equal(op, "h.str.byte"))) {
+    return "fix";
+  } else if (al_equal(op, "call.rt")) {
+    const rtn = (
+      (pairp(args) && al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(nth(0n, args)))
+        : null
+    );
+    if ((al_equal(rtn, "rt_b_f64_add") ||
+      al_equal(rtn, "rt_b_f64_sub") ||
+      al_equal(rtn, "rt_b_f64_mul") ||
+      al_equal(rtn, "rt_b_f64_div") ||
+      al_equal(rtn, "rt_b_f64_fma") ||
+      al_equal(rtn, "rt_b_f32_fma") ||
+      al_equal(rtn, "rt_b_f64_sqrt") ||
+      al_equal(rtn, "rt_b_f64"))) {
+      return "f64";
+    } else if ((al_equal(rtn, "rt_b_make_map") ||
+      al_equal(rtn, "rt_b_map_put") ||
+      al_equal(rtn, "rt_fbip_map_put") ||
+      al_equal(rtn, "rt_b_map_from_pairs") ||
+      al_equal(rtn, "rt_b_map_merge") ||
+      al_equal(rtn, "rt_b_map_del"))) {
+      return "map";
+    } else if ((al_equal(rtn, "rt_b_sym") ||
+      al_equal(rtn, "rt_b_string_to_symbol") ||
+      al_equal(rtn, "rt_str_range_to_sym"))) {
+      return "symbol";
+    } else if ((al_equal(rtn, "rt_b_f64_to_str") ||
+      al_equal(rtn, "rt_b_str") ||
+      al_equal(rtn, "rt_str_append2") ||
+      al_equal(rtn, "rt_b_string_append") ||
+      al_equal(rtn, "rt_b_number_to_string") ||
+      al_equal(rtn, "rt_b_symbol_to_string") ||
+      al_equal(rtn, "rt_b_mmap_file") ||
+      al_equal(rtn, "rt_b_read_file") ||
+      al_equal(rtn, "rt_b_bytes_concat") ||
+      al_equal(rtn, "rt_b_strbuf_to_str") ||
+      al_equal(rtn, "rt_b_print_str") ||
+      al_equal(rtn, "rt_b_print_err_str"))) {
+      return "string";
+    } else if ((al_equal(rtn, "rt_b_vec") || al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
+      return "vec";
+    } else if ((al_equal(rtn, "rt_b_f64_vec_ref") ||
+      al_equal(rtn, "rt_b_f32_vec_ref") ||
+      al_equal(rtn, "rt_ffi_read_f64") ||
+      al_equal(rtn, "rt_ffi_read_f32") ||
+      al_equal(rtn, "rt_ffi_f64_dot_ptr") ||
+      (al_equal(rtn, "rt_b_at") &&
+        (xaListLen(args) === 3n) &&
+        (al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kindMap, "f64-vec")) ||
+          al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kindMap, "f32-vec")))))) {
+      return "f64";
+    } else if ((al_equal(rtn, "rt_b_i64_vec_make") ||
+      al_equal(rtn, "rt_b_i64_vec_from_list") ||
+      al_equal(rtn, "rt_b_i64_vec_set") ||
+      al_equal(rtn, "rt_fbip_i64_vec_set") ||
+      al_truthy(xaWordNttRtP(rtn)) ||
+      al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_i64_vec") ||
+      al_equal(rtn, "rt_b_i32_vec_hist"))) {
+      return "i64-vec";
+    } else if ((al_equal(rtn, "rt_b_f64_vec_from_list") ||
+      al_equal(rtn, "rt_b_f64_vec_set") ||
+      al_equal(rtn, "rt_fbip_f64_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_f64_vec") ||
+      al_equal(rtn, "rt_b_f64_vec_scatter_add") ||
+      al_equal(rtn, "rt_b_f64_vec_mul_add1"))) {
+      return "f64-vec";
+    } else if ((al_equal(rtn, "rt_b_i32_vec_make") ||
+      al_equal(rtn, "rt_b_i32_vec_from_list") ||
+      al_equal(rtn, "rt_b_i32_vec_set") ||
+      al_equal(rtn, "rt_fbip_i32_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_i32_vec") ||
+      al_equal(rtn, "rt_b_i32_vec_filter_range") ||
+      al_equal(rtn, "rt_b_f64_vec_filter_sel") ||
+      al_equal(rtn, "rt_b_i32_vec_pack_cond") ||
+      al_equal(rtn, "rt_b_i32_vec_filter_sel"))) {
+      return "i32-vec";
+    } else if ((al_equal(rtn, "rt_b_f32_vec_make") ||
+      al_equal(rtn, "rt_b_f32_vec_from_list") ||
+      al_equal(rtn, "rt_b_f32_vec_set") ||
+      al_equal(rtn, "rt_fbip_f32_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_f32_vec"))) {
+      return "f32-vec";
+    } else if ((al_equal(rtn, "rt_b_u8_vec_make") ||
+      al_equal(rtn, "rt_b_u8_vec_from_list") ||
+      al_equal(rtn, "rt_b_u8_vec_set") ||
+      al_equal(rtn, "rt_fbip_u8_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_u8") ||
+      al_equal(rtn, "rt_b_i32_vec_mask_range") ||
+      al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
+      return "u8-vec";
+    } else if (al_equal(rtn, "rt_b_future")) {
+      return "future";
+    } else if ((al_equal(rtn, "rt_b_len") ||
+      al_equal(rtn, "rt_b_length") ||
+      al_equal(rtn, "rt_b_i64_vec_len") ||
+      al_equal(rtn, "rt_b_f64_vec_len") ||
+      al_equal(rtn, "rt_b_i32_vec_len") ||
+      al_equal(rtn, "rt_b_f32_vec_len") ||
+      al_equal(rtn, "rt_b_u8_vec_len") ||
+      al_equal(rtn, "rt_b_i32_vec_ref") ||
+      al_equal(rtn, "rt_b_u8_vec_ref") ||
+      al_equal(rtn, "rt_b_vec_len") ||
+      al_equal(rtn, "rt_b_string_length") ||
+      al_equal(rtn, "rt_b_bytes_skip_ws") ||
+      al_equal(rtn, "rt_b_bytes_scan_atom") ||
+      al_equal(rtn, "rt_b_bytes_find_byte") ||
+      al_truthy(xaWordRtFixP(rtn)) ||
+      al_equal(rtn, "rt_b_bytes_crc32c") ||
+      al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") ||
+      al_equal(rtn, "rt_b_bytes_find_byte_in") ||
+      al_equal(rtn, "rt_b_bytes_find_json_special") ||
+      al_equal(rtn, "rt_b_bytes_find_html_special") ||
+      al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
+      al_equal(rtn, "rt_b_strbuf_len") ||
+      al_truthy(xaAirH2lAtFixP(rtn, args, kindMap)))) {
+      return "fix";
+    } else {
+      return xaWordRtKind(rtn);
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so
+ * collapsing the refinement into that input would strip the justification a guarded header or field read at a
+ * negative offset needs to pass `xa-air-verify-mod` on the AIR-L module. Such a refinement is lowered as a
+ * real AIR-L instruction (both backend kits emit it as a move) instead of being substituted away.
+ */
+export function xaAirH2lRefineNarrowsP(args: unknown, kindMap: unknown): unknown {
+  if (((!pairp(args)) || (!pairp(tail(args))) || (!(al_eq(xaAirVOpTag(head(args)), sym("var")))))) {
+    return null;
+  } else {
+    const f1 = xaAirVOpArg1(nth(1n, args));
+    const rk = ((f1 === null) ? null : xaAirH2lExtractFactKind([f1]));
+    const pk = xaSbGetVal(xaAirVOpArg1(head(args)), kindMap);
+    return (al_bool((!(rk === null))) && (al_bool((!(pk === null))) && al_bool((!(al_equal(rk, pk))))));
+  }
+}
+
+/**
+ * Kind classification for h.is / h.check
+ * Classify an AIR kind name into its low-level representation test: exact word (`nil`), 3-bit low tag,
+ * heap header subtag list, `list`, or `number`.
+ */
+export function xaAirH2lKindSpec(k: unknown): unknown {
+  if (al_equal(k, "nil")) {
+    return cons(sym("word"), 7n);
+  } else if (al_equal(k, "fix")) {
+    return cons(sym("tag"), 0n);
+  } else if (al_equal(k, "pair")) {
+    return cons(sym("tag"), 1n);
+  } else if ((al_equal(k, "string") || al_equal(k, "str"))) {
+    return cons(sym("tag"), 2n);
+  } else if ((al_equal(k, "symbol") || al_equal(k, "sym"))) {
+    return cons(sym("tag"), 3n);
+  } else if ((al_equal(k, "closure") || al_equal(k, "clo"))) {
+    return cons(sym("tag"), 4n);
+  } else if (al_equal(k, "bigint")) {
+    return cons(sym("tag"), 6n);
+  } else if (al_equal(k, "number")) {
+    return cons(sym("number"), null);
+  } else if (al_equal(k, "list")) {
+    return cons(sym("list"), null);
+  } else if (al_equal(k, "cell")) {
+    return cons(sym("subtags"), [40n]);
+  } else if (al_equal(k, "f64-vec")) {
+    return cons(sym("subtags"), [56n]);
+  } else if (al_equal(k, "pid")) {
+    return cons(sym("subtags"), [72n]);
+  } else if (al_equal(k, "f32-vec")) {
+    return cons(sym("subtags"), [88n]);
+  } else if ((al_equal(k, "vec") || al_equal(k, "struct"))) {
+    return cons(sym("subtags"), [104n, 120n, 152n]);
+  } else if (al_equal(k, "raw-f64-struct")) {
+    return cons(sym("subtags"), [120n]);
+  } else if (al_equal(k, "i64-vec")) {
+    return cons(sym("subtags"), [136n]);
+  } else if (al_equal(k, "raw-i64-struct")) {
+    return cons(sym("subtags"), [152n]);
+  } else if (al_equal(k, "map")) {
+    return cons(sym("subtags"), [168n]);
+  } else if (al_equal(k, "future")) {
+    return cons(sym("subtags"), [176n]);
+  } else if (al_equal(k, "i32-vec")) {
+    return cons(sym("subtags"), [184n]);
+  } else if (al_equal(k, "slice")) {
+    return cons(sym("subtags"), [200n]);
+  } else if (al_equal(k, "strbuf")) {
+    return cons(sym("subtags"), [208n]);
+  } else if (al_equal(k, "f64")) {
+    return cons(sym("subtags"), [216n]);
+  } else if (al_equal(k, "hnode")) {
+    return cons(sym("subtags"), [232n]);
+  } else if (al_equal(k, "u8-vec")) {
+    return cons(sym("subtags"), [248n]);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Refine a value on the edge where its 3-bit pointer tag was just proven to be 5, so the header read at `-5`
+ * stays inside the window `xa-air-verify-mod` checks even when the value still carries a disjoint static kind
+ * fact. A union member guard reaches exactly that: `(or f64 str)` tests the `f64` subtag on a value the
+ * compiler already knows is a string. Non-variable operands carry no facts and pass through unchanged.
+ */
+export function xaAirH2lRefineTag5(xOp: unknown, st: unknown): unknown {
+  if ((!(al_eq(xaAirVOpTag(xOp), sym("var"))))) {
+    return cons(xOp, st);
+  } else {
+    const rr = xaAirH2lEmitFresh("val", "h.refine", [xOp, [sym("imm-fact"), ["tag", 5n]]], st);
+    return cons([sym("var"), head(rr)], tail(rr));
+  }
+}
+
+/**
+ * Emit a short-circuiting chain of `l.eq` branches checking an object's masked header subtag against one
+ * or more valid subtag codes.
+ */
+export function xaAirH2lEmitSubtagLoop(subv: unknown, subtags: unknown, jblk: unknown, src: unknown, st: unknown): unknown {
+  const st1 = head(subtags);
+  const rem = tail(subtags);
+  if ((rem === null)) {
+    const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), subv], [sym("imm-i"), st1]], st);
+    const st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
+    return st2;
+  } else {
+    const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), subv], [sym("imm-i"), st1]], st);
+    const brn = xaAirH2lFreshBlk(tail(cr));
+    const nblk = head(brn);
+    const __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), jblk, [head(cr)], nblk, null, src), tail(brn));
+    const __th_2 = xaAirH2lOpenBlk(nblk, null, null, __th_1);
+    return xaAirH2lEmitSubtagLoop(subv, rem, jblk, src, __th_2);
+  }
+}
+
+/**
+ * Choose the destination `b1` SSA variable name for a multi-block `h.is` join block (reusing `dst-opt`
+ * or allocating fresh).
+ */
+export function xaAirH2lEmitIsJoinRes(dstOpt: unknown, st: unknown): unknown {
+  if ((dstOpt === null)) {
+    return xaAirH2lFreshVal(st);
+  } else {
+    return cons(dstOpt, st);
+  }
+}
+
+/** Lower an `h.is` / `h.check` runtime kind test into AIR-L low-tag, word, or tag-5 header subtag comparisons. */
+export function xaAirH2lEmitIs(kind: unknown, xOp: unknown, dstOpt: unknown, st: unknown): unknown {
+  const spec = xaAirH2lKindSpec(kind);
+  const known = xaAirH2lOpKnownKind(xOp, xaAirH2lStKmap(st), null, null);
+  const src = xaAirH2lStSrc(st);
+  if (((spec === null) || (!(al_truthy(xaAirH2lKindMayBeP(known, kind)))))) {
+    if ((dstOpt === null)) {
+      return xaAirH2lEmitFresh("b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 1n]], st);
+    } else {
+      return cons(
+        dstOpt,
+        xaAirH2lEmitDst(dstOpt, "b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 1n]], null, st)
+      );
+    }
+  } else if ((al_eq(head(spec), sym("number")) &&
+    (al_equal(known, "fix") ||
+      al_equal(known, "bigint") ||
+      al_equal(known, "f64") ||
+      al_equal(known, "number")))) {
+    if ((dstOpt === null)) {
+      return xaAirH2lEmitFresh("b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 0n]], st);
+    } else {
+      return cons(
+        dstOpt,
+        xaAirH2lEmitDst(dstOpt, "b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 0n]], null, st)
+      );
+    }
+  } else {
+    const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st);
+    const wv = head(wr);
+    const st1 = tail(wr);
+    if (al_eq(head(spec), sym("word"))) {
+      if ((dstOpt === null)) {
+        return xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), wv], [sym("imm-i"), tail(spec)]], st1);
+      } else {
+        return cons(
+          dstOpt,
+          xaAirH2lEmitDst(dstOpt, "b1", "l.eq", [[sym("var"), wv], [sym("imm-i"), tail(spec)]], null, st1)
+        );
+      }
+    } else if (al_eq(head(spec), sym("tag"))) {
+      const tr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), wv], [sym("imm-i"), 7n]], st1);
+      const tv = head(tr);
+      const st2 = tail(tr);
+      if ((dstOpt === null)) {
+        return xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), tv], [sym("imm-i"), tail(spec)]], st2);
+      } else {
+        return cons(
+          dstOpt,
+          xaAirH2lEmitDst(dstOpt, "b1", "l.eq", [[sym("var"), tv], [sym("imm-i"), tail(spec)]], null, st2)
+        );
+      }
+    } else if (al_eq(head(spec), sym("list"))) {
+      const nr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), wv], [sym("imm-i"), 7n]], st1);
+      const isNil = head(nr);
+      const brp = xaAirH2lFreshBlk(tail(nr));
+      const pblk = head(brp);
+      const brj = xaAirH2lFreshBlk(tail(brp));
+      const jblk = head(brj);
+      const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(isNil, jblk, [isNil], pblk, null, src), tail(brj));
+      const st3 = xaAirH2lOpenBlk(pblk, null, null, st2);
+      const tr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), wv], [sym("imm-i"), 7n]], st3);
+      const pr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 1n]], tail(tr));
+      const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(pr)], src), tail(pr));
+      const rr = xaAirH2lEmitIsJoinRes(dstOpt, st4);
+      const rv = head(rr);
+      return cons(rv, xaAirH2lOpenBlk(jblk, [[rv, "b1", null]], null, tail(rr)));
+    } else if (al_eq(head(spec), sym("subtags"))) {
+      const tr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), wv], [sym("imm-i"), 7n]], st1);
+      const t5r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 5n]], tail(tr));
+      const isT5 = head(t5r);
+      const brh = xaAirH2lFreshBlk(tail(t5r));
+      const hblk = head(brh);
+      const brj = xaAirH2lFreshBlk(tail(brh));
+      const jblk = head(brj);
+      const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(isT5, hblk, null, jblk, [isT5], src), tail(brj));
+      const st3 = xaAirH2lOpenBlk(hblk, null, null, st2);
+      const rfr = xaAirH2lRefineTag5(xOp, st3);
+      const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5n]], tail(rfr));
+      const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
+      const st4 = xaAirH2lEmitSubtagLoop(head(sr), tail(spec), jblk, src, tail(sr));
+      const rr = xaAirH2lEmitIsJoinRes(dstOpt, st4);
+      const rv = head(rr);
+      return cons(rv, xaAirH2lOpenBlk(jblk, [[rv, "b1", null]], null, tail(rr)));
+    } else {
+      const tr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), wv], [sym("imm-i"), 7n]], st1);
+      const tg = head(tr);
+      const fr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), tg], [sym("imm-i"), 0n]], tail(tr));
+      const isFix = head(fr);
+      const brb = xaAirH2lFreshBlk(tail(fr));
+      const bblk = head(brb);
+      const br5 = xaAirH2lFreshBlk(tail(brb));
+      const t5blk = head(br5);
+      const brh = xaAirH2lFreshBlk(tail(br5));
+      const hblk = head(brh);
+      const brj = xaAirH2lFreshBlk(tail(brh));
+      const jblk = head(brj);
+      const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(isFix, jblk, [isFix], bblk, null, src), tail(brj));
+      const st3 = xaAirH2lOpenBlk(bblk, null, null, st2);
+      const bir = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), tg], [sym("imm-i"), 6n]], st3);
+      const st4 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(bir), jblk, [head(bir)], t5blk, null, src), tail(bir));
+      const st5 = xaAirH2lOpenBlk(t5blk, null, null, st4);
+      const t5r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), tg], [sym("imm-i"), 5n]], st5);
+      const st6 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(t5r), hblk, null, jblk, [head(t5r)], src), tail(t5r));
+      const st7 = xaAirH2lOpenBlk(hblk, null, null, st6);
+      const rfr = xaAirH2lRefineTag5(xOp, st7);
+      const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5n]], tail(rfr));
+      const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
+      const f64r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(sr)], [sym("imm-i"), 216n]], tail(sr));
+      const st8 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(f64r)], src), tail(f64r));
+      const rr = xaAirH2lEmitIsJoinRes(dstOpt, st8);
+      const rv = head(rr);
+      return cons(rv, xaAirH2lOpenBlk(jblk, [[rv, "b1", null]], null, tail(rr)));
+    }
+  }
+}
+
+/**
+ * Constant fixnum, known-fixnum, and power-of-2 helpers
+ * Resolve an SSA operand back to its compile-time 61-bit fixnum immediate `(t . n)` if defined by
+ * `h.const`, else nil.
+ */
+export function xaAirH2lConstFixnum(opnd: unknown, valtbl: unknown, blocks: unknown): unknown {
+  if ((!(al_eq(xaAirVOpTag(opnd), sym("var"))))) {
+    return null;
+  } else {
+    const ve = xaAirVValEntry(xaAirVOpArg1(opnd), valtbl);
+    if ((ve === null)) {
+      return null;
+    } else {
+      const defSite = tail(tail(tail(ve)));
+      const defInst = tail(defSite);
+      const op0 = head(tail(defInst));
+      if ((!(al_equal((stringp(op0) ? op0 : al_str(op0)), "h.const")))) {
+        return null;
+      } else {
+        const b = head(defSite);
+        const i = head(defInst);
+        if (((b >= 0n) && (i >= 0n))) {
+          const blk = xaAirVBlkAt(blocks, b);
+          const inst = xaAirVInstAt(xaAirBlkInsts(blk), i);
+          const iargs = xaAirInstArgs(inst);
+          if ((pairp(iargs) && al_eq(xaAirVOpTag(head(iargs)), sym("imm-i")))) {
+            const n = xaAirVOpArg1(head(iargs));
+            if ((numberp(n) && (!f64p(n)) && al_truthy(xaAirLFixnumFits(n)))) {
+              return cons(true, n);
+            } else {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Check whether an operand is statically known to hold a tagged fixnum via immediate, `fix` fact chain,
+ * or `h.const`.
+ */
+export function xaAirH2lOpKnownFixP(opnd: unknown, valtbl: unknown, blocks: unknown): unknown {
+  const tg = xaAirVOpTag(opnd);
+  if (al_eq(tg, sym("imm-i"))) {
+    return xaAirLFixnumFits(xaAirVOpArg1(opnd));
+  } else if (al_eq(tg, sym("var"))) {
+    const vn = xaAirVOpArg1(opnd);
+    return al_or(
+      xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, new Map(), 0n),
+      () => al_bool((!(xaAirH2lConstFixnum(opnd, valtbl, blocks) === null)))
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check whether an SSA operand is directly produced by `h.vec.new` (guaranteeing standard boxed vector
+ * layout, subtag 104).
+ */
+export function xaAirH2lKnownVecNewP(opnd: unknown, valtbl: unknown): unknown {
+  return (
+    al_eq(xaAirVOpTag(opnd), sym("var"))
+      ? (() => {
+        const ve = xaAirVValEntry(xaAirVOpArg1(opnd), valtbl);
+        return (al_bool((!(ve === null))) && al_equal(al_str(nth(5n, ve)), "h.vec.new"));
+      })()
+      : null
+  );
+}
+
+/** Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1. */
+export function xaAirH2lPow2ExpLoop(n: unknown, k: bigint): bigint {
+  if ((k > 59n)) {
+    return -1n;
+  } else if ((n === 1n)) {
+    return k;
+  } else if ((!(al_mod(n, 2n) === 0n))) {
+    return -1n;
+  } else {
+    return xaAirH2lPow2ExpLoop(al_div(n, 2n), al_wrap((k + 1n)));
+  }
+}
+
+/** Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise. */
+export function xaAirH2lPow2Exp(n: unknown): bigint {
+  if (((!numberp(n)) || f64p(n) || (n <= 1n))) {
+    return -1n;
+  } else {
+    return xaAirH2lPow2ExpLoop(n, 0n);
+  }
+}
+
+/** Compute `2^k` iteratively for building power-of-two modulo bitmasks. */
+export function xaAirH2lPow2ValLoop(k: bigint, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaAirH2lPow2ValLoop(al_wrap((k - 1n)), (acc * 2n));
+  }
+}
+
+/** Extract a tagged fixnum operand's 64-bit bit pattern (folded to `n * 8` when constant, or via `l.val.bits`). */
+export function xaAirH2lFxUnbox(opnd: unknown, cnst: unknown, st: unknown): unknown {
+  if ((!(cnst === null))) {
+    return cons([sym("imm-i"), (tail(cnst) * 8n)], st);
+  } else {
+    const r = xaAirH2lEmitFresh("i64", "l.val.bits", [opnd], st);
+    return cons([sym("var"), head(r)], tail(r));
+  }
+}
+
+/** Emit the minimal low-3-bit tag-zero check covering only operands not statically proven to be fixnums. */
+export function xaAirH2lFxTagCond(waOp: unknown, wbOp: unknown, aFix: unknown, bFix: unknown, st: unknown): unknown {
+  if ((al_truthy(aFix) && al_truthy(bFix))) {
+    return cons(null, st);
+  } else if (al_truthy(aFix)) {
+    const andr = xaAirH2lEmitFresh("i64", "l.and", [wbOp, [sym("imm-i"), 7n]], st);
+    const okr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(andr)], [sym("imm-i"), 0n]], tail(andr));
+    return cons(head(okr), tail(okr));
+  } else if (al_truthy(bFix)) {
+    const andr = xaAirH2lEmitFresh("i64", "l.and", [waOp, [sym("imm-i"), 7n]], st);
+    const okr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(andr)], [sym("imm-i"), 0n]], tail(andr));
+    return cons(head(okr), tail(okr));
+  } else {
+    const orr = xaAirH2lEmitFresh("i64", "l.or", [waOp, wbOp], st);
+    const andr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(orr)], [sym("imm-i"), 7n]], tail(orr));
+    const okr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(andr)], [sym("imm-i"), 0n]], tail(andr));
+    return cons(head(okr), tail(okr));
+  }
+}
+
+/**
+ * Fixnum guard + op lowering for h.fx.*
+ * Unbox two `h.fx.*` operands and emit a branch to an `int` type-trap block if either operand lacks a
+ * static fixnum proof.
+ */
+export function xaAirH2lGuardFx2(aOp: unknown, bOp: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  const src = xaAirH2lStSrc(st);
+  const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+  const waOp = head(ar);
+  const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+  const wbOp = head(br);
+  const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
+  const okV = head(cr);
+  const st1 = tail(cr);
+  if ((okV === null)) {
+    return [waOp, wbOp, st1];
+  } else {
+    const bro = xaAirH2lFreshBlk(st1);
+    const oblk = head(bro);
+    const brt = xaAirH2lEnsureTypeTrapBlk("int", src, tail(bro));
+    const tblk = head(brt);
+    const __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, oblk, null, tblk, null, src), tail(brt));
+    const __th_2 = xaAirH2lFinishLocalTrapBlk("int", tblk, src, __th_1);
+    const __th_3 = xaAirH2lOpenBlk(oblk, null, null, __th_2);
+    return [waOp, wbOp, __th_3];
+  }
+}
+
+/**
+ * Map fixnum arithmetic/bitwise AIR-H opcodes whose tagged-word representations operate directly (`add`,
+ * `sub`, `and`, `or`, `xor`) to AIR-L ops.
+ */
+export function xaAirH2lFxBinLOp(op: unknown): unknown {
+  if (al_equal(op, "h.fx.add")) {
+    return "l.add";
+  } else if (al_equal(op, "h.fx.sub")) {
+    return "l.sub";
+  } else if (al_equal(op, "h.fx.and")) {
+    return "l.and";
+  } else if (al_equal(op, "h.fx.or")) {
+    return "l.or";
+  } else if (al_equal(op, "h.fx.xor")) {
+    return "l.xor";
+  } else {
+    return null;
+  }
+}
+
+/** Map fixnum comparison AIR-H opcodes (`h.fx.eq`/`lt`/`le`/`gt`/`ge`) to signed AIR-L integer comparisons. */
+export function xaAirH2lFxCmpLOp(op: unknown): unknown {
+  if (al_equal(op, "h.fx.eq")) {
+    return "l.eq";
+  } else if (al_equal(op, "h.fx.lt")) {
+    return "l.lt";
+  } else if (al_equal(op, "h.fx.le")) {
+    return "l.le";
+  } else if (al_equal(op, "h.fx.gt")) {
+    return "l.gt";
+  } else if (al_equal(op, "h.fx.ge")) {
+    return "l.ge";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Emit strength-reduced floored division (`sar k` + mask `-8`) or modulo (`and (2^k - 1)*8`) on tagged
+ * fixnum words for power-of-two divisors.
+ */
+export function xaAirH2lEmitPow2DivmodBody(isDiv: unknown, waOp: unknown, k: unknown, dstOpt: unknown, attrs: unknown, st: unknown): unknown {
+  const rr = (
+    al_truthy(isDiv)
+      ? (() => {
+        const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), k]], st);
+        return xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(sr)], [sym("imm-i"), -8n]], tail(sr));
+      })()
+      : (() => {
+        const mask = ((xaAirH2lPow2ValLoop(k, 1n) - 1n) * 8n);
+        return xaAirH2lEmitFresh("i64", "l.and", [waOp, [sym("imm-i"), mask]], st);
+      })()
+  );
+  const fattrs = (al_truthy(xaAirVHasAttrP(attrs, "tag0")) ? attrs : cons(["tag0", true], attrs));
+  if ((dstOpt === null)) {
+    return xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(rr)]], fattrs, tail(rr));
+  } else {
+    return xaAirH2lEmitDst(dstOpt, "val", "l.fix.word", [[sym("var"), head(rr)]], fattrs, tail(rr));
+  }
+}
+
+/**
+ * Produce -1 when the truncated remainder must be adjusted for a variable divisor, else 0.
+ * A fixnum remainder cannot be INT64_MIN: xor/sub can select rem or -rem before testing its sign.
+ */
+export function xaAirH2lFloorAdjustMask(rem: unknown, buOp: unknown, st: unknown): unknown {
+  const sign = xaAirH2lEmitFresh("i64", "l.sar", [buOp, [sym("imm-i"), 63n]], st);
+  const sop = [sym("var"), head(sign)];
+  const flip = xaAirH2lEmitFresh("i64", "l.xor", [[sym("var"), rem], sop], tail(sign));
+  const dir = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(flip)], sop], tail(flip));
+  return xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(dir)], [sym("imm-i"), 63n]], tail(dir));
+}
+
+/**
+ * Branch-free floor fix for a constant divisor d != 0: m = (d > 0 ? rem : -rem) >> 63 is -1 iff rem's sign opposes d
+ * (|rem| < |d|, no overflow); the floored result is q + m or rem + (m & d). Returns (i64-var . st).
+ */
+export function xaAirH2lFloorAdjustConst(isDiv: unknown, q: unknown, rem: unknown, d: unknown, st: unknown): unknown {
+  const tr = (
+    (d > 0n)
+      ? cons(rem, st)
+      : xaAirH2lEmitFresh("i64", "l.sub", [[sym("imm-i"), 0n], [sym("var"), rem]], st)
+  );
+  const mr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(tr)], [sym("imm-i"), 63n]], tail(tr));
+  if (al_truthy(isDiv)) {
+    return xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), q], [sym("var"), head(mr)]], tail(mr));
+  } else {
+    const ar = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(mr)], [sym("imm-i"), d]], tail(mr));
+    return xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), rem], [sym("var"), head(ar)]], tail(ar));
+  }
+}
+
+/**
+ * Lower general fixnum floored division or modulo using signed `l.sdiv`/`l.srem` with branchless
+ * sign-mismatch floor adjustment.
+ */
+export function xaAirH2lEmitFlooredDivmodBody(isDiv: unknown, waOp: unknown, wbOp: unknown, aConst: unknown, bConst: unknown, dstOpt: unknown, attrs: unknown, st: unknown): unknown {
+  const aur = (
+    (!(aConst === null))
+      ? cons([sym("imm-i"), tail(aConst)], st)
+      : (() => {
+        const r = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st);
+        return cons([sym("var"), head(r)], tail(r));
+      })()
+  );
+  const auOp = head(aur);
+  const bur = (
+    (!(bConst === null))
+      ? cons([sym("imm-i"), tail(bConst)], tail(aur))
+      : (() => {
+        const r = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], tail(aur));
+        return cons([sym("var"), head(r)], tail(r));
+      })()
+  );
+  const buOp = head(bur);
+  const qrr = (
+    al_truthy(isDiv)
+      ? (() => {
+        const qr = xaAirH2lEmitFresh("i64", "l.sdiv", [auOp, buOp], tail(bur));
+        const qv = head(qr);
+        const pr = xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), qv], buOp], tail(qr));
+        const rr = xaAirH2lEmitFresh("i64", "l.sub", [auOp, [sym("var"), head(pr)]], tail(pr));
+        return [qv, head(rr), tail(rr)];
+      })()
+      : (() => {
+        const rr = xaAirH2lEmitFresh("i64", "l.srem", [auOp, buOp], tail(bur));
+        return [null, head(rr), tail(rr)];
+      })()
+  );
+  const q = nth(0n, qrr);
+  const rem = nth(1n, qrr);
+  const selr = (
+    ((!(bConst === null)) && (!(tail(bConst) === 0n)))
+      ? xaAirH2lFloorAdjustConst(isDiv, q, rem, tail(bConst), nth(2n, qrr))
+      : (() => {
+        const mr = xaAirH2lFloorAdjustMask(rem, buOp, nth(2n, qrr));
+        const mask = [sym("var"), head(mr)];
+        if (al_truthy(isDiv)) {
+          return xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), q], mask], tail(mr));
+        } else {
+          const ar = xaAirH2lEmitFresh("i64", "l.and", [mask, buOp], tail(mr));
+          return xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), rem], [sym("var"), head(ar)]], tail(ar));
+        }
+      })()
+  );
+  const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(selr)], [sym("imm-i"), 3n]], tail(selr));
+  const fattrs = (al_truthy(xaAirVHasAttrP(attrs, "tag0")) ? attrs : cons(["tag0", true], attrs));
+  if ((dstOpt === null)) {
+    return xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(shr)]], fattrs, tail(shr));
+  } else {
+    return xaAirH2lEmitDst(dstOpt, "val", "l.fix.word", [[sym("var"), head(shr)]], fattrs, tail(shr));
+  }
+}
+
+/**
+ * Lower `h.fx.div`/`h.fx.mod` with a zero-divisor `div0` trap check (skipped for non-zero constants) and
+ * power-of-two fast path.
+ */
+export function xaAirH2lEmitFxDivmod(isDiv: unknown, waOp: unknown, wbOp: unknown, aConst: unknown, bConst: unknown, dst: unknown, attrs: unknown, st: unknown): unknown {
+  const src = xaAirH2lStSrc(st);
+  const nb = ((bConst === null) ? null : tail(bConst));
+  const p2k = ((nb === null) ? -1n : xaAirH2lPow2Exp(nb));
+  const isPow2Fast = ((p2k >= 1n) ? (al_truthy(isDiv) ? isDiv : al_bool((p2k <= 28n))) : null);
+  const stBody = (
+    ((!(nb === null)) && (!(nb === 0n)))
+      ? st
+      : (() => {
+        const nzr = xaAirH2lEmitFresh("b1", "l.ne", [wbOp, [sym("imm-i"), 0n]], st);
+        const brd = xaAirH2lFreshBlk(tail(nzr));
+        const dblk = head(brd);
+        const br0 = xaAirH2lFreshBlk(tail(brd));
+        const zblk = head(br0);
+        const __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nzr), dblk, null, zblk, null, src), tail(br0));
+        const __th_2 = xaAirH2lEmitTrapBlk(zblk, "div0", src, __th_1);
+        return xaAirH2lOpenBlk(dblk, null, null, __th_2);
+      })()
+  );
+  if (al_truthy(isPow2Fast)) {
+    return xaAirH2lEmitPow2DivmodBody(isDiv, waOp, p2k, dst, attrs, stBody);
+  } else {
+    return xaAirH2lEmitFlooredDivmodBody(isDiv, waOp, wbOp, aConst, bConst, dst, attrs, stBody);
+  }
+}
+
+/** Split a positive integer into `(s . q)` with `n = 2^s * q` and `q` odd. */
+export function xaAirH2lOddSplit(n: unknown, s: bigint): unknown {
+  if ((al_mod(n, 2n) === 0n)) {
+    return xaAirH2lOddSplit(al_div(n, 2n), al_wrap((s + 1n)));
+  } else {
+    return cons(s, n);
+  }
+}
+
+/**
+ * One Newton step `x * (2 - q*x) mod 2^64` per call (operands kept non-negative), doubling the correct low
+ * bits of the inverse of odd `q`; the seed `q` is right to 3 bits, so 5 steps reach 64.
+ */
+export function xaAirH2lU64InvLoop(q: unknown, x: unknown, k: bigint): unknown {
+  if ((k <= 0n)) {
+    return x;
+  } else {
+    const w = 18446744073709551616n;
+    const qx = al_mod((q * x), w);
+    const f = al_mod(((w + 2n) - qx), w);
+    return xaAirH2lU64InvLoop(q, al_mod((x * f), w), al_wrap((k - 1n)));
+  }
+}
+
+/** The inverse of odd `q` modulo 2^64, in signed i64 form for an `imm-i` operand. */
+export function xaAirH2lU64Inv(q: unknown): unknown {
+  const x = xaAirH2lU64InvLoop(q, q, 5n);
+  if ((x >= 9223372036854775808n)) {
+    return (x - 18446744073709551616n);
+  } else {
+    return x;
+  }
+}
+
+/**
+ * `(x . d)` when operand `m` (unsubstituted, so it still names the dividend's `h.fx.mod`) is the result of
+ * `(h.fx.mod x C)` for a variable dividend `x` (after substitution) and a constant C whose |C| = d has an odd
+ * factor of at least 3 (powers of two keep their cheaper mask lowering), else nil.
+ */
+export function xaAirH2lFxmodDef(mOrig: unknown, mOp: unknown, valtbl: unknown, blocks: unknown, subst: unknown): unknown {
+  if (((!(al_eq(xaAirVOpTag(mOrig), sym("var")))) || (!(al_equal(mOrig, mOp))))) {
+    return null;
+  } else {
+    const ve = xaAirVValEntry(xaAirVOpArg1(mOrig), valtbl);
+    if (((ve === null) ||
+      (!(al_equal(al_str(nth(5n, ve)), "h.fx.mod"))) ||
+      (nth(3n, ve) < 0n) ||
+      (nth(4n, ve) < 0n))) {
+      return null;
+    } else {
+      const iargs = xaAirInstArgs(xaAirVInstAt(xaAirBlkInsts(xaAirVBlkAt(blocks, nth(3n, ve))), nth(4n, ve)));
+      if ((!(pairp(iargs) && pairp(tail(iargs))))) {
+        return null;
+      } else {
+        const c = xaAirH2lConstFixnum(head(tail(iargs)), valtbl, blocks);
+        const cv = ((c === null) ? 0n : tail(c));
+        const d = ((cv < 0n) ? (0n - cv) : cv);
+        const x = head(xaAirH2lSubstOps([head(iargs)], subst));
+        if (((d > 2n) && al_eq(xaAirVOpTag(x), sym("var")) && (tail(xaAirH2lOddSplit(d, 0n)) > 1n))) {
+          return cons(x, d);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * `(x . d)` when an `h.fx.eq` compares a qualifying `(h.fx.mod x C)` result (xa-air-h2l-fxmod-def) with the
+ * constant 0, on either side, else nil.
+ */
+export function xaAirH2lFxEq0Mod(origArgs: unknown, args: unknown, aConst: unknown, bConst: unknown, valtbl: unknown, blocks: unknown, subst: unknown): unknown {
+  if ((!(pairp(args) && pairp(tail(args)) && pairp(origArgs) && pairp(tail(origArgs))))) {
+    return null;
+  } else if (((!(bConst === null)) && (tail(bConst) === 0n) && (aConst === null))) {
+    return xaAirH2lFxmodDef(head(origArgs), head(args), valtbl, blocks, subst);
+  } else if (((!(aConst === null)) && (tail(aConst) === 0n) && (bConst === null))) {
+    return xaAirH2lFxmodDef(head(tail(origArgs)), head(tail(args)), valtbl, blocks, subst);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Lower `(fx= (fxmod x C) 0)` to a multiply divisibility test on the dividend (the `h.fx.mod`, which dominates the
+ * compare, already checked x's fixnum tag; its value goes dead when the compare was its only use). With |C| = d =
+ * 2^s * q, q odd: x' = x + K*d (K*d = ceil(2^60/d)*d) is a non-negative u64 below 2^62 and d | x iff d | x', and
+ * d | x' iff rotr64(x' * q^-1 mod 2^64, s) <=u floor((2^64 - 1) / d).
+ */
+export function xaAirH2lEmitFxDivisible(x: unknown, d: unknown, dst: unknown, st: unknown): unknown {
+  const sq = xaAirH2lOddSplit(d, 0n);
+  const s = head(sq);
+  const kd = (al_div((1152921504606846975n + d), d) * d);
+  const xb = xaAirH2lEmitFresh("i64", "l.val.bits", [x], st);
+  const xu = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(xb)], [sym("imm-i"), 3n]], tail(xb));
+  const xp = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(xu)], [sym("imm-i"), kd]], tail(xu));
+  const pr = xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(xp)], [sym("imm-i"), xaAirH2lU64Inv(tail(sq))]], tail(xp));
+  const rr = (
+    (s === 0n)
+      ? pr
+      : (() => {
+        const lo = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(pr)], [sym("imm-i"), s]], tail(pr));
+        const hi = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(pr)], [sym("imm-i"), al_wrap((64n - s))]], tail(lo));
+        return xaAirH2lEmitFresh("i64", "l.or", [[sym("var"), head(lo)], [sym("var"), head(hi)]], tail(hi));
+      })()
+  );
+  return xaAirH2lEmitDst(dst, "b1", "l.ule", [[sym("var"), head(rr)], [sym("imm-i"), al_div(18446744073709551615n, d)]], null, tail(rr));
+}
+
+/**
+ * Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
+ * integer operations. A product of two variables untags the operand without a visible tag witness
+ * (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
+ */
+export function xaAirH2lEmitFx(op: unknown, aOp: unknown, bOp: unknown, dst: unknown, attrs: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  const gr = xaAirH2lGuardFx2(aOp, bOp, aFix, bFix, aConst, bConst, st);
+  const waOp = nth(0n, gr);
+  const wbOp = nth(1n, gr);
+  const st1 = nth(2n, gr);
+  const binop = xaAirH2lFxBinLOp(op);
+  const cmpop = xaAirH2lFxCmpLOp(op);
+  const t0Attrs = (al_truthy(xaAirVHasAttrP(attrs, "tag0")) ? attrs : cons(["tag0", true], attrs));
+  if ((!(binop === null))) {
+    const rr = xaAirH2lEmitFresh("i64", binop, [waOp, wbOp], st1);
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
+  } else if ((!(cmpop === null))) {
+    return xaAirH2lEmitDst(dst, "b1", cmpop, [waOp, wbOp], attrs, st1);
+  } else if (al_equal(op, "h.fx.mul")) {
+    const rr = (((!(aConst === null)) && al_truthy(xaAirH2lMulUntagP(wbOp, tail(aConst), bFix))) ? (() => {
+      const sr = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("imm-i"), (tail(aConst) * 8n)], [sym("var"), head(sr)]], tail(sr));
+    })() : ((!(aConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [[sym("imm-i"), tail(aConst)], wbOp], st1) : (((!(bConst === null)) && al_truthy(xaAirH2lMulUntagP(waOp, tail(bConst), aFix))) ? (() => {
+      const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(sr)], [sym("imm-i"), (tail(bConst) * 8n)]], tail(sr));
+    })() : ((!(bConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [waOp, [sym("imm-i"), tail(bConst)]], st1) : (() => {
+      const sw = xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st1);
+      const ur = xaAirH2lEmitFresh("i64", "l.sar", [(al_truthy(sw) ? wbOp : waOp), [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(ur)], (al_truthy(sw) ? waOp : wbOp)], tail(ur));
+    })()))));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
+  } else if (al_equal(op, "h.fx.shl")) {
+    const sr = (
+      (!(bConst === null))
+        ? cons([sym("imm-i"), tail(bConst)], st1)
+        : (() => {
+          const r = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], st1);
+          return cons([sym("var"), head(r)], tail(r));
+        })()
+    );
+    const rr = xaAirH2lEmitFresh("i64", "l.shl", [waOp, head(sr)], tail(sr));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
+  } else if (al_equal(op, "h.fx.shr")) {
+    const aur = (
+      (!(aConst === null))
+        ? cons([sym("imm-i"), tail(aConst)], st1)
+        : (() => {
+          const r = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
+          return cons([sym("var"), head(r)], tail(r));
+        })()
+    );
+    const sr = (
+      (!(bConst === null))
+        ? cons([sym("imm-i"), tail(bConst)], tail(aur))
+        : (() => {
+          const r = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], tail(aur));
+          return cons([sym("var"), head(r)], tail(r));
+        })()
+    );
+    const rur = xaAirH2lEmitFresh("i64", "l.sar", [head(aur), head(sr)], tail(sr));
+    const rr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(rur)], [sym("imm-i"), 3n]], tail(rur));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
+  } else {
+    return xaAirH2lEmitFxDivmod(al_equal(op, "h.fx.div"), waOp, wbOp, aConst, bConst, dst, attrs, st1);
+  }
+}
+
+/**
+ * Generic arithmetic (h.add / h.sub / h.mul) and comparisons (h.lt / h.le / h.gt / h.ge / h.num.eq)
+ * Map generic `h.add`/`h.sub`/`h.mul` to `(overflow-l-op runtime-fallback is-mul)` descriptors.
+ */
+export function xaAirH2lGenArithInfo(op: unknown): unknown {
+  if (al_equal(op, "h.add")) {
+    return ["l.add.ovf", "rt_add2", null];
+  } else if (al_equal(op, "h.sub")) {
+    return ["l.sub.ovf", "rt_sub2", null];
+  } else if (al_equal(op, "h.mul")) {
+    return ["l.mul.ovf", "rt_mul2", true];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Like xa-air-h2l-gen-arith-info, but a later step of a direct n-ary fold (`(attr vfold t)`) falls back to the
+ * rt_*2_fold routine, which raises the f64-fold diagnostic when the accumulator is f64 and the operand is not.
+ */
+export function xaAirH2lGenArithInfoAttrs(op: unknown, attrs: unknown): unknown {
+  if ((!(al_truthy(xaAirVHasAttrP(attrs, "vfold"))))) {
+    return xaAirH2lGenArithInfo(op);
+  } else if (al_equal(op, "h.add")) {
+    return ["l.add.ovf", "rt_add2_fold", null];
+  } else if (al_equal(op, "h.sub")) {
+    return ["l.sub.ovf", "rt_sub2_fold", null];
+  } else if (al_equal(op, "h.mul")) {
+    return ["l.mul.ovf", "rt_mul2_fold", true];
+  } else {
+    return null;
+  }
+}
+
+/** Map generic numeric comparisons (`h.lt`/`le`/`gt`/`ge`/`h.num.eq`) to `(l-cmp-op runtime-fallback)` descriptors. */
+export function xaAirH2lGenCmpInfo(op: unknown): unknown {
+  if (al_equal(op, "h.lt")) {
+    return ["l.lt", "rt_b_lt"];
+  } else if (al_equal(op, "h.le")) {
+    return ["l.le", "rt_b_le"];
+  } else if (al_equal(op, "h.gt")) {
+    return ["l.gt", "rt_b_gt"];
+  } else if (al_equal(op, "h.ge")) {
+    return ["l.ge", "rt_b_ge"];
+  } else if (al_equal(op, "h.num.eq")) {
+    return ["l.eq", "rt_b_num_eq"];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+ * tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+ * no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+ * alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+ */
+export function xaAirH2lMulUntagP(wOp: unknown, c: unknown, trusted: unknown): unknown {
+  return (
+    al_truthy(trusted)
+      ? (al_eq(head(wOp), sym("var")) && al_bool((!(al_mod(c, 8n) === 0n))))
+      : null
+  );
+}
+
+/**
+ * Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
+ * path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+ * `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+ * every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+ */
+export function xaAirH2lEmitGenArithBody(ovfOp: unknown, isMul: unknown, waOp: unknown, wbOp: unknown, aConst: unknown, bConst: unknown, trusted: unknown, oblk: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
+  const lr = ((!al_truthy(isMul)) ? [waOp, wbOp, st] : (((!(aConst === null)) && al_truthy(xaAirH2lMulUntagP(wbOp, tail(aConst), trusted))) ? (() => {
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], st);
+    return [[sym("imm-i"), (tail(aConst) * 8n)], [sym("var"), head(sr)], tail(sr)];
+  })() : ((!(aConst === null)) ? [[sym("imm-i"), tail(aConst)], wbOp, st] : (((!(bConst === null)) && al_truthy(xaAirH2lMulUntagP(waOp, tail(bConst), trusted))) ? (() => {
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st);
+    return [[sym("var"), head(sr)], [sym("imm-i"), (tail(bConst) * 8n)], tail(sr)];
+  })() : ((!(bConst === null)) ? [waOp, [sym("imm-i"), tail(bConst)], st] : (() => {
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st);
+    return [[sym("var"), head(sr)], wbOp, tail(sr)];
+  })())))));
+  const lhs = nth(0n, lr);
+  const rhs = nth(1n, lr);
+  const st1 = nth(2n, lr);
+  const rwr = xaAirH2lFreshVal(st1);
+  const rw = head(rwr);
+  const ovfr = xaAirH2lFreshVal(tail(rwr));
+  const ovf = head(ovfr);
+  const __th_1 = xaAirH2lEmit([[rw, "i64"], [ovf, "b1"]], ovfOp, [lhs, rhs], null, tail(ovfr));
+  const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(ovf, sblk, null, oblk, null, src), __th_1);
+  return cons(rw, __th_2);
+}
+
+/**
+ * Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
+ * runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+ * first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
+ */
+export function xaAirH2lEmitGenArith(info: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  const ovfOp = nth(0n, info);
+  const rtLbl = nth(1n, info);
+  const isMul = nth(2n, info);
+  const src = xaAirH2lStSrc(st);
+  const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+  const waOp = head(ar);
+  const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+  const wbOp = head(br);
+  const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
+  const okV = head(cr);
+  const st1 = tail(cr);
+  const bro = xaAirH2lFreshBlk(st1);
+  const oblk = head(bro);
+  const brs = xaAirH2lFreshBlk(tail(bro));
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const st2 = (
+    (okV === null)
+      ? tail(brj)
+      : (() => {
+        const brf = xaAirH2lFreshBlk(tail(brj));
+        const fblk = head(brf);
+        const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brf));
+        return xaAirH2lOpenBlk(fblk, null, null, s0);
+      })()
+  );
+  const sw = (
+    al_truthy(isMul)
+      ? (
+        (aConst === null)
+          ? ((bConst === null) ? xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) : null)
+          : null
+      )
+      : null
+  );
+  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, (al_truthy(sw) ? wbOp : waOp), (al_truthy(sw) ? waOp : wbOp), aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
+  const rw = head(bdr);
+  const st5 = tail(bdr);
+  const st6 = xaAirH2lOpenBlk(oblk, null, null, st5);
+  const fvr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), rw]], [["tag0", true]], st6);
+  const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fvr)], src), tail(fvr));
+  const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], st7);
+  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st8);
+  const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
+  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
+}
+
+/**
+ * Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
+ * fallback for bignums/f64.
+ */
+export function xaAirH2lEmitGenCmp(info: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  const lcmp = nth(0n, info);
+  const rtLbl = nth(1n, info);
+  const src = xaAirH2lStSrc(st);
+  const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+  const waOp = head(ar);
+  const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+  const wbOp = head(br);
+  const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
+  const okV = head(cr);
+  const st1 = tail(cr);
+  if ((okV === null)) {
+    return xaAirH2lEmitDst(dst, "b1", lcmp, [waOp, wbOp], null, st1);
+  } else {
+    const brf = xaAirH2lFreshBlk(st1);
+    const fblk = head(brf);
+    const brs = xaAirH2lFreshBlk(tail(brf));
+    const sblk = head(brs);
+    const brj = xaAirH2lFreshBlk(tail(brs));
+    const jblk = head(brj);
+    const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brj));
+    const st3 = xaAirH2lOpenBlk(fblk, null, null, st2);
+    const fcr = xaAirH2lEmitFresh("b1", lcmp, [waOp, wbOp], st3);
+    const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fcr)], src), tail(fcr));
+    const st5 = xaAirH2lOpenBlk(sblk, null, ["cold"], st4);
+    const srr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st5);
+    const swr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr));
+    const scr = xaAirH2lEmitFresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7n]], tail(swr));
+    const st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(scr)], src), tail(scr));
+    return xaAirH2lOpenBlk(jblk, [[dst, "b1", null]], null, st6);
+  }
+}
+
+/**
+ * Emit the chained fast-path guards (fixnum tags, non-zero divisor, and `INT_MIN / -1` overflow) routing
+ * edge cases to the runtime fallback.
+ */
+export function xaAirH2lEmitGenDivmodGuards(waOp: unknown, wbOp: unknown, aFix: unknown, bFix: unknown, aConst: unknown, nb: unknown, needTag: unknown, needNz: unknown, needOvf: unknown, fblk: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
+  const st1 = (
+    (!al_truthy(needTag))
+      ? st
+      : (() => {
+        const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, st);
+        const okV = head(cr);
+        if ((al_truthy(needNz) || al_truthy(needOvf))) {
+          const br = xaAirH2lFreshBlk(tail(cr));
+          const nxblk = head(br);
+          const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, nxblk, null, sblk, null, src), tail(br));
+          return xaAirH2lOpenBlk(nxblk, null, null, s0);
+        } else {
+          return xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(cr));
+        }
+      })()
+  );
+  const st2 = (
+    (!al_truthy(needNz))
+      ? st1
+      : (() => {
+        const nzr = xaAirH2lEmitFresh("b1", "l.ne", [wbOp, [sym("imm-i"), 0n]], st1);
+        if (al_truthy(needOvf)) {
+          const br = xaAirH2lFreshBlk(tail(nzr));
+          const ovblk = head(br);
+          const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nzr), ovblk, null, sblk, null, src), tail(br));
+          return xaAirH2lOpenBlk(ovblk, null, null, s0);
+        } else {
+          return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nzr), fblk, null, sblk, null, src), tail(nzr));
+        }
+      })()
+  );
+  if ((!al_truthy(needOvf))) {
+    return st2;
+  } else if (((!(nb === null)) && (nb === -1n))) {
+    const nminr = xaAirH2lEmitFresh("b1", "l.ne", [waOp, [sym("imm-i"), -9223372036854775808n]], st2);
+    return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nminr), fblk, null, sblk, null, src), tail(nminr));
+  } else {
+    const ism1r = xaAirH2lEmitFresh("b1", "l.eq", [wbOp, [sym("imm-i"), -8n]], st2);
+    const brm = xaAirH2lFreshBlk(tail(ism1r));
+    const m1blk = head(brm);
+    const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ism1r), m1blk, null, fblk, null, src), tail(brm));
+    const s1 = xaAirH2lOpenBlk(m1blk, null, ["cold"], s0);
+    const nminr = xaAirH2lEmitFresh("b1", "l.ne", [waOp, [sym("imm-i"), -9223372036854775808n]], s1);
+    return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nminr), fblk, null, sblk, null, src), tail(nminr));
+  }
+}
+
+/**
+ * Lower generic `h.div`/`h.mod` using power-of-two or floored fixnum fast paths with cold
+ * `rt_div2`/`rt_mod2` fallback for bignums, zero, or overflow.
+ */
+export function xaAirH2lEmitGenDivmod(isDiv: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  const src = xaAirH2lStSrc(st);
+  const rtLbl = (al_truthy(isDiv) ? "rt_div2" : "rt_mod2");
+  const nb = ((bConst === null) ? null : tail(bConst));
+  const p2k = ((nb === null) ? -1n : xaAirH2lPow2Exp(nb));
+  const isPow2Fast = ((p2k >= 1n) ? (al_truthy(isDiv) ? isDiv : al_bool((p2k <= 28n))) : null);
+  if (((!(nb === null)) && (nb === 0n))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], null, st);
+  } else if (al_truthy(isPow2Fast)) {
+    const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+    const waOp = head(ar);
+    const st1 = tail(ar);
+    if (al_truthy(aFix)) {
+      return xaAirH2lEmitPow2DivmodBody(isDiv, waOp, p2k, dst, null, st1);
+    } else {
+      const andr = xaAirH2lEmitFresh("i64", "l.and", [waOp, [sym("imm-i"), 7n]], st1);
+      const fxr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(andr)], [sym("imm-i"), 0n]], tail(andr));
+      const brf = xaAirH2lFreshBlk(tail(fxr));
+      const fblk = head(brf);
+      const brs = xaAirH2lFreshBlk(tail(brf));
+      const sblk = head(brs);
+      const brj = xaAirH2lFreshBlk(tail(brs));
+      const jblk = head(brj);
+      const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(fxr), fblk, null, sblk, null, src), tail(brj));
+      const st3 = xaAirH2lOpenBlk(fblk, null, null, st2);
+      const rr = xaAirH2lEmitPow2DivmodBody(isDiv, waOp, p2k, null, null, st3);
+      const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(rr)], src), tail(rr));
+      const st5 = xaAirH2lOpenBlk(sblk, null, ["cold"], st4);
+      const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st5);
+      const st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
+      return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st6);
+    }
+  } else {
+    const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+    const waOp = head(ar);
+    const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+    const wbOp = head(br);
+    const st1 = tail(br);
+    const needTag = al_bool((!(al_truthy(aFix) && al_truthy(bFix))));
+    const needNz = al_bool((nb === null));
+    const needOvf = (
+      (al_bool((nb === null)) || al_bool((nb === -1n))) &&
+      (al_bool((aConst === null)) || al_bool((tail(aConst) === -1152921504606846976n)))
+    );
+    if (((!al_truthy(needTag)) && (!al_truthy(needNz)) && (!al_truthy(needOvf)))) {
+      return xaAirH2lEmitFlooredDivmodBody(isDiv, waOp, wbOp, aConst, bConst, dst, null, st1);
+    } else {
+      const brf = xaAirH2lFreshBlk(st1);
+      const fblk = head(brf);
+      const brs = xaAirH2lFreshBlk(tail(brf));
+      const sblk = head(brs);
+      const brj = xaAirH2lFreshBlk(tail(brs));
+      const jblk = head(brj);
+      const st2 = xaAirH2lEmitGenDivmodGuards(waOp, wbOp, aFix, bFix, aConst, nb, needTag, needNz, needOvf, fblk, sblk, src, tail(brj));
+      const st3 = xaAirH2lOpenBlk(fblk, null, null, st2);
+      const rr = xaAirH2lEmitFlooredDivmodBody(isDiv, waOp, wbOp, aConst, bConst, null, null, st3);
+      const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(rr)], src), tail(rr));
+      const st5 = xaAirH2lOpenBlk(sblk, null, ["cold"], st4);
+      const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st5);
+      const st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
+      return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st6);
+    }
+  }
+}
+
+/** True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`). */
+export function xaAirH2lB3SinkTermP(tm: unknown): unknown {
+  const top = al_str(xaAirTermOp(tm));
+  const targs = xaAirTermArgs(tm);
+  if ((al_equal(top, "trap") || al_equal(top, "unreachable"))) {
+    return true;
+  } else if ((al_equal(top, "tailcall.rt") &&
+    pairp(targs) &&
+    al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))) {
+    return xaAirDualB3SinkP(al_str(xaAirVOpArg1(head(targs))));
+  } else {
+    return null;
+  }
+}
+
+/** Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`. */
+export function xaAirH2lB3BoxArgsL(args: unknown, f64map: unknown, st: unknown, pre: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return [pre, reverse(acc), st];
+  } else {
+    const op = head(args);
+    if ((al_eq(xaAirVOpTag(op), sym("var")) && f64map.has(xaAirVOpArg1(op)))) {
+      const rawv = (f64map.get(xaAirVOpArg1(op)) ?? null);
+      const fr = xaAirH2lFreshVal(st);
+      const bnm = head(fr);
+      const bins = xaAirMkInst(
+        [[bnm, "val"]],
+        "call.rt",
+        [[sym("imm-sym"), "rt_f64_box"], [sym("var"), rawv]],
+        null,
+        null,
+        null
+      );
+      return xaAirH2lB3BoxArgsL(tail(args), f64map, tail(fr), cons(bins, pre), cons([sym("var"), bnm], acc));
+    } else {
+      return xaAirH2lB3BoxArgsL(tail(args), f64map, st, pre, cons(op, acc));
+    }
+  }
+}
+
+/** Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks. */
+export function xaAirH2lB3RwInstsL(insts: unknown, f64map: unknown, st: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return cons(reverse(acc), st);
+  } else {
+    const ins = head(insts);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const isSink = (
+      al_equal(op, "call.rt")
+        ? (
+          pairp(args)
+            ? (
+              al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+                ? xaAirDualB3SinkP(al_str(xaAirVOpArg1(head(args))))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((!al_truthy(isSink))) {
+      return xaAirH2lB3RwInstsL(tail(insts), f64map, st, cons(ins, acc));
+    } else {
+      const br = xaAirH2lB3BoxArgsL(tail(args), f64map, st, null, null);
+      const nins = xaAirMkInst(
+        xaAirInstDsts(ins),
+        xaAirInstOp(ins),
+        cons(head(args), nth(1n, br)),
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+      const acc1 = ((nth(0n, br) === null) ? acc : xaAppendFast(nth(0n, br), acc));
+      return xaAirH2lB3RwInstsL(tail(insts), f64map, nth(2n, br), cons(nins, acc1));
+    }
+  }
+}
+
+/** Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block. */
+export function xaAirH2lB3BoxAtSinkL(insts: unknown, tm: unknown, f64map: unknown, st: unknown): unknown {
+  const ir = xaAirH2lB3RwInstsL(insts, f64map, st, null);
+  const top = al_str(xaAirTermOp(tm));
+  const targs = xaAirTermArgs(tm);
+  const isTsink = al_or(
+    (
+      al_equal(top, "tailcall.rt")
+        ? (
+          pairp(targs)
+            ? (
+              al_eq(xaAirVOpTag(head(targs)), sym("imm-sym"))
+                ? xaAirDualB3SinkP(al_str(xaAirVOpArg1(head(targs))))
+                : null
+            )
+            : null
+        )
+        : null
+    ),
+    () => (al_equal(top, "trap") && (pairp(targs) && pairp(tail(targs))))
+  );
+  if ((!al_truthy(isTsink))) {
+    return [head(ir), tm, tail(ir)];
+  } else {
+    const br = xaAirH2lB3BoxArgsL(tail(targs), f64map, tail(ir), null, null);
+    const ntm = xaAirMkTerm(xaAirTermOp(tm), cons(head(targs), nth(1n, br)), xaAirTermSrc(tm), xaAirTermAttrs(tm));
+    const ninsts = ((nth(0n, br) === null) ? head(ir) : xaAppendFast(head(ir), reverse(nth(0n, br))));
+    return [ninsts, ntm, nth(2n, br)];
+  }
+}
+
+/** True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink. */
+export function xaAirH2lB3SinkBlkP(blk: unknown): unknown {
+  return (
+    al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"))
+      ? xaAirH2lB3SinkTermP(xaAirBlkTerm(blk))
+      : null
+  );
+}
+
+/** Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`. */
+export function xaAirH2lB3BoxArgs(args: unknown, f64Set: unknown, uid: unknown, pre: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return [pre, reverse(acc), uid];
+  } else {
+    const op = head(args);
+    if ((al_eq(xaAirVOpTag(op), sym("var")) && f64Set.has(xaAirVOpArg1(op)))) {
+      const bnm = ("__b3_box_" + al_str(uid));
+      const bins = xaAirMkInst([[bnm, "val"]], "h.f64.box", [op], null, null, null);
+      return xaAirH2lB3BoxArgs(tail(args), f64Set, al_wrap((uid + 1n)), cons(bins, pre), cons([sym("var"), bnm], acc));
+    } else {
+      return xaAirH2lB3BoxArgs(tail(args), f64Set, uid, pre, cons(op, acc));
+    }
+  }
+}
+
+/** Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks. */
+export function xaAirH2lB3RwInsts(insts: unknown, i: unknown, n: unknown, f64Set: unknown, uid: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return cons(xaAirListToVec(reverse(acc)), uid);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const isSink = (
+      al_equal(op, "call.rt")
+        ? (
+          pairp(args)
+            ? (
+              al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+                ? xaAirDualB3SinkP(al_str(xaAirVOpArg1(head(args))))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((!al_truthy(isSink))) {
+      return xaAirH2lB3RwInsts(insts, al_wrap((i + 1n)), n, f64Set, uid, cons(ins, acc));
+    } else {
+      const br = xaAirH2lB3BoxArgs(tail(args), f64Set, uid, null, null);
+      const nins = xaAirMkInst(
+        xaAirInstDsts(ins),
+        xaAirInstOp(ins),
+        cons(head(args), nth(1n, br)),
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+      const acc1 = ((nth(0n, br) === null) ? acc : xaAppendFast(nth(0n, br), acc));
+      return xaAirH2lB3RwInsts(insts, al_wrap((i + 1n)), n, f64Set, nth(2n, br), cons(nins, acc1));
+    }
+  }
+}
+
+/** Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry). */
+export function xaAirH2lB3BoxAtSink(blk: unknown, f64Set: unknown): unknown {
+  if ((!al_truthy(xaAirH2lB3SinkBlkP(blk)))) {
+    return blk;
+  } else {
+    const insts = xaAirBlkInsts(blk);
+    const ir = xaAirH2lB3RwInsts(insts, 0n, al_len(insts), f64Set, 0n, null);
+    const tm = xaAirBlkTerm(blk);
+    const top = al_str(xaAirTermOp(tm));
+    const targs = xaAirTermArgs(tm);
+    const isTsink = (
+      al_equal(top, "tailcall.rt")
+        ? (
+          pairp(targs)
+            ? (
+              al_eq(xaAirVOpTag(head(targs)), sym("imm-sym"))
+                ? xaAirDualB3SinkP(al_str(xaAirVOpArg1(head(targs))))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((!al_truthy(isTsink))) {
+      return xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        head(ir),
+        tm,
+        xaAirBlkAttrs(blk)
+      );
+    } else {
+      const br = xaAirH2lB3BoxArgs(tail(targs), f64Set, tail(ir), null, null);
+      const ntm = xaAirMkTerm(xaAirTermOp(tm), cons(head(targs), nth(1n, br)), xaAirTermSrc(tm), xaAirTermAttrs(tm));
+      const ninsts = (
+        (nth(0n, br) === null)
+          ? head(ir)
+          : xaAirListToVec(xaAppendFast(xaAirW13bVecToList(head(ir), 0n, al_len(head(ir)), null), reverse(nth(0n, br))))
+      );
+      return xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, ntm, xaAirBlkAttrs(blk));
+    }
+  }
+}
+
+/** True when `l.load` instruction `d` reads root `r` at an immediate offset. */
+export function xaAirWproofLoadOfP(fi: unknown, d: unknown, r: unknown): unknown {
+  const as = xaAirInstArgs(d);
+  return (
+    al_equal(al_str(xaAirInstOp(d)), "l.load") &&
+    (
+      al_bool((xaListLen(as) === 3n)) &&
+      (
+        al_eq(xaAirVOpTag(nth(2n, as)), sym("imm-i")) &&
+        al_equal(xaAirH2lVsRoot(nth(1n, as), al_vec_ref(fi, 3n)), r)
+      )
+    )
+  );
+}
+
+/**
+ * Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+ * walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+ * reach the site kill-free.
+ */
+export function xaAirWproofGuardAtoms(fi: unknown, lvl: unknown, r: unknown, c: unknown, b: unknown, i: unknown, steps: unknown, acc: unknown): unknown {
+  if (((!numberp(c)) || (c < 0n) || (steps <= 0n))) {
+    return acc;
+  } else {
+    const ps = ((al_vec_ref(fi, 5n)).get(c) ?? null);
+    const p = ((pairp(ps) && (tail(ps) === null)) ? head(ps) : -1n);
+    const term = ((p < 0n) ? null : xaAirBlkTerm(al_vec_ref(al_vec_ref(fi, 1n), p)));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const tr = (
+      ((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br"))
+        ? xaAirWproofEdgeTruth(targs, xaAirBlkName(al_vec_ref(al_vec_ref(fi, 1n), c)))
+        : null
+    );
+    const as = (al_eq(tr, true) ? xaAirWproofCondAtoms(fi, nth(0n, targs), r, true) : null);
+    const ok = (pairp(as) ? xaAirWproofOpsKfP(fi, lvl, [nth(0n, targs)], b, i) : null);
+    const d = ((al_vec_ref(fi, 7n)).get(c) ?? null);
+    return xaAirWproofGuardAtoms(fi, lvl, r, (((c === 0n) || (d === null) || (d === c)) ? -1n : d), b, i, al_wrap((steps - 1n)), (al_truthy(ok) ? xaAirWproofAtomsUnion(acc, as) : acc));
+  }
+}
+
+/**
+ * Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+ * constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+ */
+export function xaAirWproofShapeRaw(fi: unknown, roots: unknown, lvl: unknown, b: unknown, i: unknown, j: unknown, acc: unknown): unknown {
+  if ((roots === null)) {
+    return acc;
+  } else {
+    const r = head(roots);
+    const oa = (stringp(r) ? xaAirWproofObjAtoms(fi, r) : null);
+    const w1 = ((pairp(oa) && al_truthy(xaAirWproofOpsKfP(fi, lvl, [[sym("var"), r]], b, i))) ? oa : null);
+    const as = (stringp(r) ? xaAirWproofGuardAtoms(fi, lvl, r, b, b, i, 64n, w1) : null);
+    return xaAirWproofShapeRaw(fi, tail(roots), lvl, b, i, al_wrap((j + 1n)), (
+      stringp(xaAirWproofAtomTail(as, "w:"))
+        ? cons(cons(j, cons("shape", cons("*", as))), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+ * contains, consed onto `acc`.
+ */
+export function xaAirWproofShapeUp(needs: unknown, have: unknown, acc: unknown): unknown {
+  if ((needs === null)) {
+    return acc;
+  } else if ((al_truthy(xaAirWproofShapeP(tail(head(needs)))) &&
+    al_truthy(xaAirWproofHasAtomsP(head(needs), have)))) {
+    return xaAirWproofShapeUp(tail(needs), have, cons(head(needs), acc));
+  } else {
+    return xaAirWproofShapeUp(tail(needs), have, acc);
+  }
+}
+
+/** True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`. */
+export function xaAirWproofHasAtomsP(nd: unknown, have: unknown): unknown {
+  if ((have === null)) {
+    return null;
+  } else if ((pairp(head(have)) &&
+    al_equal(head(head(have)), head(nd)) &&
+    al_truthy(xaAirWproofShapeP(tail(head(have)))) &&
+    al_truthy(xaAirWproofAtomsSubP(tail(tail(tail(nd))), tail(tail(tail(head(have)))))))) {
+    return true;
+  } else {
+    return xaAirWproofHasAtomsP(nd, tail(have));
+  }
+}
+
+/**
+ * True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+ * whose guards can need a `shape` fact.
+ */
+export function xaAirWproofStructFnP(fn: unknown): unknown {
+  return xaAirWproofStructBlksP(xaAirFnBlocks(fn), 0n);
+}
+
+/** Scan of blocks `b..` for xa-air-wproof-struct-fn-p. */
+export function xaAirWproofStructBlksP(blocks: unknown, b: unknown): unknown {
+  if ((b >= al_len(blocks))) {
+    return null;
+  } else if (al_truthy(xaAirWproofStructInstsP(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n))) {
+    return true;
+  } else {
+    return xaAirWproofStructBlksP(blocks, al_wrap((b + 1n)));
+  }
+}
+
+/** Scan of instructions `i..` for a struct symbol constant. */
+export function xaAirWproofStructInstsP(insts: unknown, i: unknown): unknown {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if (al_truthy((() => {
+    const x = al_vec_ref(insts, i);
+    const a = head(xaAirInstArgs(x));
+    return (
+      al_equal(al_str(xaAirInstOp(x)), "h.const")
+        ? (
+          al_eq(xaAirVOpTag(a), sym("imm-sym"))
+            ? stringEqAt(al_str(xaAirVOpArg1(a)), 0n, "__struct_")
+            : null
+        )
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirWproofStructInstsP(insts, al_wrap((i + 1n)));
+  }
+}
+
+/** Map from each function of `fns` whose struct guards test a parameter to its `shape` needs. */
+export function xaAirWproofNeedsMap(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const ns = (al_truthy(xaAirWproofStructFnP(head(fns))) ? xaAirWproofShapeNeeds(head(fns)) : null);
+    return xaAirWproofNeedsMap(tail(fns), ((ns === null) ? acc : mapPut(acc, xaAirFnName(head(fns)), ns)));
+  }
+}
+
+/**
+ * `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+ * parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+ */
+export function xaAirWproofShapeNeeds(fn: unknown): unknown {
+  return xaAirWproofNeedsPs(xaAirWproofHInfo(fn), xaAirFnParams(fn), 0n, null);
+}
+
+/** Needs of the parameters `ps` (position `j` on). */
+export function xaAirWproofNeedsPs(fi: unknown, ps: unknown, j: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const as = xaAirWproofTestedAtoms(fi, xaAirVParamName(head(ps)), 0n, al_len(al_vec_ref(fi, 1n)), null);
+    const sy = xaAirWproofAtomSym(as);
+    return xaAirWproofNeedsPs(fi, tail(ps), al_wrap((j + 1n)), ((sy === null) ? acc : cons(cons(j, cons("shape", cons(sy, as))), acc)));
+  }
+}
+
+/** Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil. */
+export function xaAirWproofAtomSym(as: unknown): unknown {
+  if ((as === null)) {
+    return null;
+  } else if ((al_truthy(stringEqAt(head(as), 0n, "w:")) && (stringFind(head(as), ":s:__struct_", 0n) >= 0n))) {
+    return al_sub(head(as), al_wrap((stringFind(head(as), ":s:", 0n) + 3n)), al_len(head(as)));
+  } else {
+    return xaAirWproofAtomSym(tail(as));
+  }
+}
+
+/** Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free. */
+export function xaAirWproofTestedAtoms(fi: unknown, r: unknown, c: unknown, nb: unknown, acc: unknown): unknown {
+  if ((c >= nb)) {
+    return acc;
+  } else {
+    const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fi, 1n), c));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const as = (
+      ((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br"))
+        ? xaAirWproofCondAtoms(fi, nth(0n, targs), r, null)
+        : null
+    );
+    return xaAirWproofTestedAtoms(fi, r, al_wrap((c + 1n)), nb, (
+      (pairp(as) && al_truthy(xaAirWproofKfP(fi, new Map(), 0n, -1n, c, -1n)))
+        ? xaAirWproofAtomsUnion(acc, as)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+ * twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+ * folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+ */
+export function xaAirLWorkerDropGuards(fn: unknown): unknown {
+  const efs = (
+    (pairp(fn) && al_eq(head(fn), sym("air-fn")))
+      ? xaAirWproofShapeEfs(xaAirWproofTwinFacts(fn), null)
+      : null
+  );
+  if ((efs === null)) {
+    return fn;
+  } else {
+    const fi = xaAirWproofHInfo(fn);
+    const r = xaAirWproofFoldBlks(fi, xaAirFnParams(fn), efs, 0n, null, null);
+    if ((tail(r) === null)) {
+      return fn;
+    } else {
+      return xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirListToVec(head(r)),
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        xaAirFnAttrs(fn)
+      );
+    }
+  }
+}
+
+/** `shape` facts of the entry list `efs`. */
+export function xaAirWproofShapeEfs(efs: unknown, acc: unknown): unknown {
+  if ((efs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(efs)) && al_truthy(xaAirWproofShapeP(tail(head(efs)))))) {
+    return xaAirWproofShapeEfs(tail(efs), cons(head(efs), acc));
+  } else {
+    return xaAirWproofShapeEfs(tail(efs), acc);
+  }
+}
+
+/** `(blocks . changed)` of blocks `b..` with the certified guard branches folded. */
+export function xaAirWproofFoldBlks(fi: unknown, ps: unknown, efs: unknown, b: unknown, acc: unknown, ch: unknown): unknown {
+  if ((b >= al_len(al_vec_ref(fi, 1n)))) {
+    return cons(reverse(acc), ch);
+  } else {
+    const blk = al_vec_ref(al_vec_ref(fi, 1n), b);
+    const term = xaAirBlkTerm(blk);
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const fold = (
+      (!(term === null))
+        ? (
+          al_equal(al_str(xaAirTermOp(term)), "br")
+            ? (
+              (xaListLen(targs) === 3n)
+                ? (
+                  al_truthy(xaAirWproofFoldP(fi, ps, efs, nth(0n, targs)))
+                    ? xaAirWproofKfP(fi, new Map(), 0n, -1n, b, -1n)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirWproofFoldBlks(fi, ps, efs, al_wrap((b + 1n)), cons(
+      (
+        al_truthy(fold)
+          ? xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            xaAirWproofDropIs(xaAirBlkInsts(blk), nth(0n, targs), al_vec_ref(fi, 1n)),
+            xaAirMkTerm("jump", [nth(1n, targs)], xaAirTermSrc(term), xaAirTermAttrs(term)),
+            xaAirBlkAttrs(blk)
+          )
+          : blk
+      ),
+      acc
+    ), (al_truthy(ch) ? ch : fold));
+  }
+}
+
+/**
+ * Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+ * it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+ */
+export function xaAirWproofDropIs(insts: unknown, cOp: unknown, blocks: unknown): unknown {
+  const c = (al_eq(xaAirVOpTag(cOp), sym("var")) ? xaAirVOpArg1(cOp) : null);
+  const k = ((c === null) ? -1n : xaAirWproofDstIdx(insts, 0n, c));
+  if (((k < 0n) ||
+    (!(al_equal(al_str(xaAirInstOp(al_vec_ref(insts, k))), "h.is"))) ||
+    (xaAirWproofVarUses(blocks, 0n, c, 0n) > 1n))) {
+    return insts;
+  } else {
+    return xaAirListToVec(xaAirWproofVecDrop(insts, k, 0n, null));
+  }
+}
+
+/** Elements of `v` from `i` without index `k`, as a list. */
+export function xaAirWproofVecDrop(v: unknown, k: unknown, i: unknown, acc: unknown): unknown {
+  if ((i >= al_len(v))) {
+    return reverse(acc);
+  } else if ((i === k)) {
+    return xaAirWproofVecDrop(v, k, al_wrap((i + 1n)), acc);
+  } else {
+    return xaAirWproofVecDrop(v, k, al_wrap((i + 1n)), cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/** Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`). */
+export function xaAirWproofVarUses(blocks: unknown, b: unknown, c: unknown, n: unknown): unknown {
+  if ((b >= al_len(blocks))) {
+    return n;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const ts = ((term === null) ? null : xaAirTermArgs(term));
+    return xaAirWproofVarUses(blocks, al_wrap((b + 1n)), c, xaAirWproofTreeUses([ts, xaAirWproofTriplesInsts(xaAirBlkInsts(blk), 0n, null)], c, 100000n, n));
+  }
+}
+
+/** Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`. */
+export function xaAirWproofTreeUses(stk: unknown, c: unknown, k: unknown, n: unknown): unknown {
+  if (((stk === null) || (k <= 0n))) {
+    return n;
+  } else if ((pairp(head(stk)) &&
+    al_eq(head(head(stk)), sym("var")) &&
+    pairp(tail(head(stk))) &&
+    al_equal(nth(1n, head(stk)), c))) {
+    return xaAirWproofTreeUses(tail(stk), c, al_wrap((k - 1n)), al_wrap((n + 1n)));
+  } else if (pairp(head(stk))) {
+    return xaAirWproofTreeUses(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), c, al_wrap((k - 1n)), n);
+  } else {
+    return xaAirWproofTreeUses(tail(stk), c, al_wrap((k - 1n)), n);
+  }
+}
+
+/** True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains. */
+export function xaAirWproofFoldP(fi: unknown, ps: unknown, efs: unknown, cOp: unknown): unknown {
+  if ((efs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const j = head(head(efs));
+    const as = ((j < xaListLen(ps)) ? xaAirWproofCondAtoms(fi, cOp, xaAirVParamName(nth(j, ps)), null) : null);
+    return (pairp(as) ? xaAirWproofAtomsSubP(as, tail(tail(tail(head(efs))))) : null);
+  })())) {
+    return true;
+  } else {
+    return xaAirWproofFoldP(fi, ps, tail(efs), cOp);
+  }
+}
+
+/**
+ * True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+ * (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+ */
+export function xaAirWproofAstScan(stk: unknown, l: unknown, w: unknown, steps: unknown): unknown {
+  if ((al_truthy(l) && al_truthy(w))) {
+    return true;
+  } else if (((stk === null) || (steps <= 0n))) {
+    return null;
+  } else if (pairp(head(stk))) {
+    return xaAirWproofAstScan(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), l, w, al_wrap((steps - 1n)));
+  } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
+    const s = symbolToString(head(stk));
+    return xaAirWproofAstScan(tail(stk), (
+      al_truthy(l)
+        ? l
+        : (al_equal(s, "len") ? true : (al_equal(s, "vec-len") ? true : xaAirWproofEndsP(s, "-vec-len")))
+    ), (al_truthy(w) ? w : (al_equal(s, "=") ? true : xaAirWproofEndsP(s, "-vec-make"))), al_wrap((steps - 1n)));
+  } else {
+    return xaAirWproofAstScan(tail(stk), l, w, al_wrap((steps - 1n)));
+  }
+}
+
+/** True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact. */
+export function xaAirWproofAstMkP(stk: unknown, steps: unknown): unknown {
+  if (((stk === null) || (steps <= 0n))) {
+    return null;
+  } else if (pairp(head(stk))) {
+    return xaAirWproofAstMkP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), al_wrap((steps - 1n)));
+  } else if ((symbolp(head(stk)) &&
+    (!(head(stk) === null)) &&
+    al_truthy(stringEqAt(symbolToString(head(stk)), 0n, "make-")))) {
+    return true;
+  } else {
+    return xaAirWproofAstMkP(tail(stk), al_wrap((steps - 1n)));
+  }
+}
+
+/** True when string `s` ends with `sfx`. */
+export function xaAirWproofEndsP(s: unknown, sfx: unknown): unknown {
+  return ((al_len(s) >= al_len(sfx)) ? stringEqAt(s, al_wrap((al_len(s) - al_len(sfx))), sfx) : null);
+}
+
+/**
+ * True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+ * a `shape` W1 source).
+ */
+export function xaAirWproofAstDefsP(names: unknown, funs: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const h = xaSbGet(head(names), funs);
+    if ((pairp(h) &&
+      pairp(tail(h)) &&
+      (al_truthy(xaAirWproofAstScan([nth(3n, tail(h))], null, null, 200000n)) ||
+        al_truthy(xaAirWproofAstMkP([nth(3n, tail(h))], 200000n))))) {
+      return true;
+    } else {
+      return xaAirWproofAstDefsP(tail(names), funs);
+    }
+  }
+}
+
+/**
+ * Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+ * `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+ * a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+ */
+export function xaAirWproofModuleProposalsP(cmod: unknown): unknown {
+  return (
+    al_truthy(xaCmodO2P(cmod))
+      ? (
+        (!(xaLintblBce(xaCmodLintbl(cmod)) === null))
+          ? true
+          : xaAirWproofAstDefsP(xaCmodXcmfunord(cmod), xaCmodXcmfuns(cmod))
+      )
+      : null
+  );
+}
+
+/** In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies. */
+/** @unique predsM: !map, -> !map */
+export function xaAirOptAddPredsU(b: bigint, succs: unknown, predsM: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((succs === null)) {
+    return predsM;
+  } else {
+    const s = head(succs);
+    return xaAirOptAddPredsU(b, tail(succs), mapPut(predsM, s, cons(b, (predsM.get(s) ?? null))));
+  }
+}
+
+/** In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies. */
+/** @unique inEdgesM: !map, -> !map */
+export function xaAirOptAddInEdgesU(b: bigint, edges: unknown, inEdgesM: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((edges === null)) {
+    return inEdgesM;
+  } else {
+    const e = head(edges);
+    const s = head(e);
+    return xaAirOptAddInEdgesU(b, tail(edges), mapPut(inEdgesM, s, cons(cons(b, tail(e)), (inEdgesM.get(s) ?? null))));
+  }
+}
+
+/**
+ * True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+ * queries `fn-fix-m`).
+ */
+export function xaAirOptHMvCandsP(ks: unknown, candMap: unknown): boolean {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const fn = (candMap.get(head(ks)) ?? null);
+    return (al_bool((!(fn === null))) && pairp(tail(xaAirFnRets(fn))));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptHMvCandsP(tail(ks), candMap);
+  }
+}
+
+/**
+ * Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+ * affect multi-return slot fixpoint results.
+ */
+export function xaAirOptHFilterMvFns(funcs: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(funcs);
+    return xaAirOptHFilterMvFns(tail(funcs), (pairp(tail(xaAirFnRets(fn))) ? cons(fn, acc) : acc));
+  }
+}
+
+/**
+ * Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+ * Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+ */
+// local
+/** @unique idv: !i64-vec, -> !i64-vec */
+function xaAirOptIdomDStep(mode: unknown, rpo: unknown, predsM: unknown, nb: bigint, b: bigint, ps: unknown, cur: bigint, f1: bigint, f2: bigint, idv: bigint[], rnv: unknown): bigint[] {
+  if (al_eq(mode, sym("int"))) {
+    if ((f1 === f2)) {
+      return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, ps, f1, 0n, 0n, idv, rnv);
+    } else if ((al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2))) {
+      return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv);
+    }
+  } else if (al_eq(mode, sym("mrg"))) {
+    if ((ps === null)) {
+      if ((al_vec_ref(idv, b) === cur)) {
+        return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+      } else {
+        return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, i64VecSet(i64VecSet(idv, b, cur), nb, 1n), rnv);
+      }
+    } else {
+      const p = head(ps);
+      if ((al_vec_ref(idv, p) < 0n)) {
+        return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, tail(ps), cur, 0n, 0n, idv, rnv);
+      } else {
+        return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, tail(ps), cur, p, cur, idv, rnv);
+      }
+    }
+  } else if (al_eq(mode, sym("fst"))) {
+    if ((ps === null)) {
+      return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+    } else if ((al_vec_ref(idv, head(ps)) >= 0n)) {
+      return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, tail(ps), head(ps), 0n, 0n, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("fst"), rpo, predsM, nb, b, tail(ps), 0n, 0n, 0n, idv, rnv);
+    }
+  } else if ((rpo === null)) {
+    return idv;
+  } else {
+    const nb0 = head(rpo);
+    if ((nb0 === 0n)) {
+      return xaAirOptIdomDStep(sym("blk"), tail(rpo), predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("fst"), tail(rpo), predsM, nb, nb0, (predsM.get(nb0) ?? null), 0n, 0n, 0n, idv, rnv);
+    }
+  }
+}
+
+/** Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag). */
+// local
+/** @unique idv: !i64-vec, -> !i64-vec */
+function xaAirOptIdomDFix(rpo: unknown, predsM: unknown, nb: bigint, idv: bigint[], rnv: unknown): bigint[] {
+  const v1: bigint[] = xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, i64VecSet(idv, nb, 0n), rnv); // !unique
+  if ((al_vec_ref(v1, nb) === 0n)) {
+    return v1;
+  } else {
+    return xaAirOptIdomDFix(rpo, predsM, nb, v1, rnv);
+  }
+}
+
+/** Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation. */
+// local
+/** @unique m: !map, -> !map */
+function xaAirOptIdomDTomap(rpo: unknown, idv: unknown, m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((rpo === null)) {
+    return m;
+  } else {
+    const b = head(rpo);
+    const d = al_vec_ref(idv, b);
+    return xaAirOptIdomDTomap(tail(rpo), idv, ((d >= 0n) ? mapPut(m, b, d) : m));
+  }
+}
+
+/** Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`. */
+/** @unique -> !map */
+export function xaAirOptIdomDense(rpo: unknown, predsM: unknown, nb: bigint, rnv: unknown): ReadonlyMap<unknown, unknown> {
+  const idv: bigint[] = xaAirOptIdomDFix(rpo, predsM, nb, i64VecSet(new Array(al_idx(al_wrap((nb + 1n)))).fill(-1n), 0n, 0n), rnv); // !unique
+  return xaAirOptIdomDTomap(rpo, idv, new Map());
+}
+

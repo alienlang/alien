@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A parameterized nominal is inexact against any.
+(data (Box a) (Full (v a)) (Empty))
+(def f (v) (match v ((: b (Box i64)) 1) (_ 0)))
+(def main () (f (Empty)))

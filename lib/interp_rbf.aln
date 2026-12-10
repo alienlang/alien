@@ -1,0 +1,541 @@
+;;; Dense, pure scattered-data radial basis interpolation with polynomial side constraints.
+(module interp_rbf
+  (import result :as r)
+  (import interp_spline :as s)
+  (import ml.math_pure :as math)
+  (export InterpRBF interp-rbf interp-rbf-polyharmonic interp-rbf-at interp-rbf-batch)
+
+  ;; Centers are in physical coordinates; only the polynomial basis uses shifted, scaled coordinates.
+  (struct InterpRBF (centers f64-vec) (dim int) (kernel int) (eps f64) (degree int)
+                    (frame f64-vec) (powers u8-vec) (weights f64-vec) (limits s/InterpLimits))
+
+  ;; Reads a raw slot only after a separate shape check.
+  (def- (slot shape field) ((v shape) (i i64)) -> field
+    (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
+
+  ;; Reports nonfinite operands and arithmetic results without raising; inlined at every hot call site.
+  (defmacro finite? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude for pivot selection and row equilibration.
+  (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Uses a precise lane scan when the packed reduction cannot certify finiteness.
+  (def- finite-tail? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (finite? (f64-vec-ref v i)) (finite-tail? v (fx+ i 1) n))))
+
+  ;; Validates every stored coefficient and input coordinate.
+  (def- finite-vec? ((v &f64-vec)) -> bool
+    (or (finite? (f64-vec-sum v)) (finite-tail? v 0 (f64-vec-len v))))
+
+  ;; Positive codes denote polyharmonic order, with SciPy's CPD signs for orders 1 through 5.
+  (def- kernel-code ((k sym)) -> i64
+    (cond ((eq k 'linear) 1) ((eq k 'thin-plate-spline) 2) ((eq k 'cubic) 3) ((eq k 'quintic) 5)
+          ((eq k 'multiquadric) -1) ((eq k 'inverse-multiquadric) -2) ((eq k 'gaussian) -3)
+          ((eq k 'wendland-c2) -4) ((eq k 'inverse-quadratic) -5) (t 0)))
+
+  ;; Conditionally positive definite kernels require a complete polynomial basis of this degree or higher.
+  (def- min-degree ((code i64)) -> i64
+    (cond ((fx> code 0) (fx/ code 2)) ((fx= code -1) 0) (t -1)))
+
+  ;; Counts all monomials up to the requested total degree by the binomial recurrence.
+  (def- choose ((d i64) (k i64) (i i64) (n i64)) -> i64
+    (if (fx> i k) n (choose d k (fx+ i 1) (fx/ (fx* n (fx+ d i)) i))))
+
+  ;; Degree -1 deliberately omits the polynomial block for strictly positive definite kernels.
+  (def- terms ((d i64) (degree i64)) -> i64 (if (fx< degree 0) 0 (choose d degree 1 1)))
+
+  ;; Finds one bounding interval without gathering a separate coordinate column.
+  (def- coordinate-range ((x f64-vec) (d i64) (k i64) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (fx>= k (f64-vec-len x)) (cons lo hi)
+      (let ((v (f64-vec-ref x k)))
+        (coordinate-range x d (fx+ k d) (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))
+
+  ;; Centers each monomial axis at its bounding midpoint, with unit scale on constant axes.
+  (def- polynomial-frame ((x f64-vec) (d i64) (i i64) (f !f64-vec)) -> f64-vec
+    (if (fx= i d) f
+      (let* ((v (f64-vec-ref x i)) (bounds (coordinate-range x d (fx+ i d) v v))
+             (lo (car bounds)) (hi (cdr bounds))
+             (mid (if (f64= lo hi) lo (f64+ (f64* 0.5 lo) (f64* 0.5 hi))))
+             (left (f64- mid lo)) (right (f64- hi mid)) (scale (if (f64> right left) right left)))
+        (polynomial-frame x d (fx+ i 1) (f64-vec-set (f64-vec-set f i mid) (fx+ d i)
+          (if (f64= scale 0.0) 1.0 scale))))))
+
+  ;; A bounded-depth walk emits one row per monomial; subtree sizes determine disjoint output spans.
+  (def- emit-power ((out !u8-vec) (d i64) (axis i64) (free i64) (pos i64) (e i64)) -> !u8-vec
+    (if (or (fx= axis d) (fx> e free)) out
+      (let* ((left (fx- free e)) (next-axis (fx+ axis 1)) (next (fx+ pos (terms (fx- d next-axis) left)))
+             ((buf !u8-vec) (repeat-power out d axis e pos next)))
+        (emit-power (emit-power buf d next-axis left pos 0) d axis free next (fx+ e 1)))))
+
+  ;; Fills one exponent for all descendants of the current monomial prefix.
+  (def- repeat-power ((out !u8-vec) (d i64) (axis i64) (e i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx= i n) out
+      (repeat-power (u8-vec-set out (fx+ (fx* d i) axis) e) d axis e (fx+ i 1) n)))
+
+  ;; Creates the complete basis with constant term first, then lexicographic exponent order.
+  (def- power-table ((d i64) (degree i64) (count i64)) -> u8-vec
+    (let (((out !u8-vec) (u8-vec-make (fx* d count) 0)))
+      (if (fx= count 0) out (emit-power out d 0 degree 0 0))))
+
+  ;; Integer powers are short products; the exponent is bounded by construction or record validation.
+  (def- powi ((x f64) (e i64) (a f64)) -> f64
+    (if (fx= e 0) a (powi x (fx- e 1) (f64* x a))))
+
+  ;; Stable scaled displacement; the fallback only matters when raw subtraction overflowed.
+  (def- delta ((a f64) (b f64) (eps f64)) -> f64
+    (let ((v (f64- a b))) (if (finite? v) (f64* eps v) (f64- (f64* eps a) (f64* eps b)))))
+
+  ;; General fallback handles dimension-independent accumulation and extreme finite displacement scaling.
+  (def- distance-tail ((x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (i i64) (d i64) (ss f64)) -> f64
+    (if (fx= i d) ss
+      (let ((z (delta (f64-vec-ref x (fx+ a i)) (f64-vec-ref y (fx+ b i)) eps)))
+        (distance-tail x a y b eps (fx+ i 1) d (f64+ ss (f64* z z))))))
+
+  ;; Three-dimensional distance has no per-coordinate call or branch; uncommon ranges use the safe fallback.
+  (def- distance2 ((x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (d i64)) -> f64
+    (if (not (fx= d 3)) (distance-tail x a y b eps 0 d 0.0)
+      (let* ((u (f64* eps (f64- (f64-vec-ref x a) (f64-vec-ref y b))))
+             (v (f64* eps (f64- (f64-vec-ref x (fx+ a 1)) (f64-vec-ref y (fx+ b 1)))))
+             (w (f64* eps (f64- (f64-vec-ref x (fx+ a 2)) (f64-vec-ref y (fx+ b 2)))))
+             (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
+        (if (finite? dd) dd (distance-tail x a y b eps 0 d 0.0)))))
+
+  ;; First pass of a scaled Euclidean norm: find the largest absolute component.
+  (def- hypot-max ((x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (i i64) (d i64) (best f64)) -> f64
+    (if (fx= i d) best
+      (let ((v (absf (delta (f64-vec-ref x (fx+ a i)) (f64-vec-ref y (fx+ b i)) eps))))
+        (if (finite? v) (hypot-max x a y b eps (fx+ i 1) d (if (f64> v best) v best)) v))))
+
+  ;; Normalized squares cannot overflow; multiplying by the scale happens after taking the root.
+  (def- hypot-squares ((x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (i i64) (d i64)
+                       (scale f64) (ss f64)) -> f64
+    (if (fx= i d) ss
+      (let ((v (f64/ (delta (f64-vec-ref x (fx+ a i)) (f64-vec-ref y (fx+ b i)) eps) scale)))
+        (hypot-squares x a y b eps (fx+ i 1) d scale (f64+ ss (f64* v v))))))
+
+  ;; On square overflow, evaluate kernels that can still be represented from the unsquared norm.
+  (def- kernel-far ((code i64) (x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (d i64)) -> f64
+    (let* ((scale (hypot-max x a y b eps 0 d 0.0))
+           (radius (if (and (finite? scale) (f64> scale 0.0))
+                     (f64* scale (f64sqrt (hypot-squares x a y b eps 0 d scale 0.0))) scale)))
+      (cond
+        ((not (finite? radius)) (f64/ 0.0 0.0))
+        ((or (fx= code -3) (fx= code -4) (fx= code -5)) 0.0)
+        ((fx= code -2) (f64/ 1.0 radius))
+        ((or (fx= code -1) (fx= code 1)) (f64- 0.0 radius))
+        (t (f64/ 0.0 0.0)))))
+
+  ;; Shared kernel convention for finite squared distances; the cold path is explicit at call sites.
+  (def- kernel ((code i64) (dd f64)) -> f64
+    (cond
+      ((fx= code -1) (f64- 0.0 (f64sqrt (f64+ 1.0 dd))))
+      ((fx= code -2) (f64/ 1.0 (f64sqrt (f64+ 1.0 dd))))
+      ((fx= code -3) (math/exp (f64- 0.0 dd)))
+      ((fx= code -4) (if (not (f64< dd 1.0)) 0.0
+                       (let* ((v (f64sqrt dd)) (a (f64- 1.0 v)) (b (f64* a a)))
+                         (f64* (f64* b b) (f64+ 1.0 (f64* 4.0 v))))))
+      ((fx= code -5) (f64/ 1.0 (f64+ 1.0 dd)))
+      ((f64= dd 0.0) 0.0)
+      ((fx= code 2) (f64* (f64* 0.5 dd) (math/log dd)))
+      ((fx= code 3) (f64* dd (f64sqrt dd)))
+      (t (let* ((h (fx/ code 2)) (odd (fx= (fxand code 1) 1))
+                (sg (if (fx= (fxand h 1) 0) -1.0 1.0))
+                (v (powi dd h sg)))
+           (if odd (f64* v (f64sqrt dd)) (f64* v (f64* 0.5 (math/log dd))))))))
+
+  ;; Zeros are skipped so the constant polynomial never touches a distant normalized coordinate.
+  (def- monomial ((x f64-vec) (off i64) (frame f64-vec) (powers u8-vec) (base i64)
+                  (d i64) (i i64) (prod f64)) -> f64
+    (if (fx= i d) prod
+      (let* ((e (u8-vec-ref powers (fx+ base i)))
+             (v (if (fx= e 0) prod
+                  (powi (f64/ (f64- (f64-vec-ref x (fx+ off i)) (f64-vec-ref frame i))
+                              (f64-vec-ref frame (fx+ d i))) e prod))))
+        (monomial x off frame powers base d (fx+ i 1) v))))
+
+  ;; Fills [Phi + lambda I, P; P^T, 0] and its right-hand side in one row-major slab.
+  (def- system-cell ((x f64-vec) (frame f64-vec) (powers u8-vec) (y f64-vec)
+                     (d i64) (n i64) (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64)) -> f64
+    (cond
+      ((fx= j m) (if (fx< i n) (f64-vec-ref y i) 0.0))
+      ((fx< i n)
+       (if (fx< j n)
+         (let* ((a (fx* i d)) (b (fx* j d)) (dd (distance2 x a x b eps d)))
+           (cond ((fx= i j) (f64+ ridge (kernel code 0.0)))
+                 ((and (f64= ridge 0.0) (f64= dd 0.0)) (f64/ 0.0 0.0))
+                 ((finite? dd) (kernel code dd))
+                 (t (kernel-far code x a x b eps d))))
+         (monomial x (fx* i d) frame powers (fx* (fx- j n) d) d 0 1.0)))
+      ((fx< j n) (monomial x (fx* j d) frame powers (fx* (fx- i n) d) d 0 1.0))
+      (t 0.0)))
+
+  ;; Stops on overflow or duplicate unsmoothed centers before entering the factorization. Cell k is row i,
+  ;; column j of the m + 1 wide slab; the column wraps without a per-cell division.
+  (def- system-matrix ((x f64-vec) (frame f64-vec) (powers u8-vec) (y f64-vec) (d i64) (n i64)
+                       (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64) (k i64) (total i64)
+                       (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= k total) out)
+      ((fx> j m) (system-matrix x frame powers y d n m code eps ridge (fx+ i 1) 0 k total out))
+      (t (let ((v (system-cell x frame powers y d n m code eps ridge i j)))
+           (if (finite? v)
+             (system-matrix x frame powers y d n m code eps ridge i (fx+ j 1) (fx+ k 1) total (f64-vec-set out k v))
+             (f64-vec-make 0 0.0))))))
+
+  ;; Computes the maximum coefficient magnitude, excluding the RHS.
+  (def- row-max ((a &f64-vec) (k i64) (end i64) (best f64)) -> f64
+    (if (fx= k end) best
+      (let ((v (absf (f64-vec-ref a k)))) (row-max a (fx+ k 1) end (if (f64> v best) v best)))))
+
+  ;; Rescales an equation, including its right-hand side, without forming a potentially huge reciprocal.
+  (def- scale-row ((a !f64-vec) (k i64) (end i64) (v f64)) -> !f64-vec
+    (if (fx= k end) a
+      (let ((x (f64/ (f64-vec-ref a k) v)))
+        (scale-row (f64-vec-set a k x) (fx+ k 1) end v))))
+
+  ;; Finds the scale of only the radial block, including the ridge but excluding P and the RHS.
+  (def- radial-max ((a &f64-vec) (i i64) (n i64) (w i64) (best f64)) -> f64
+    (if (fx= i n) best
+      (let ((lo (fx* i w))) (radial-max a (fx+ i 1) n w (row-max a lo (fx+ lo n) best)))))
+
+  ;; Balances the two blocks before row equilibration; P and the target values stay untouched.
+  (def- scale-radial ((a !f64-vec) (i i64) (n i64) (w i64) (scale f64)) -> !f64-vec
+    (if (fx= i n) a
+      (let ((lo (fx* i w))) (scale-radial (scale-row a lo (fx+ lo n) scale) (fx+ i 1) n w scale))))
+
+  ;; Equilibrates the radial and polynomial rows before comparing pivot magnitudes.
+  (def- equilibrate ((a !f64-vec) (i i64) (m i64) (w i64)) -> !f64-vec
+    (if (fx= i m) a
+      (let* ((lo (fx* i w)) (hi (fx+ lo m)) (v (row-max a lo hi 0.0)))
+        (if (f64= v 0.0) (f64-vec-make 0 0.0)
+          (equilibrate (scale-row a lo (fx+ hi 1) v) (fx+ i 1) m w)))))
+
+  ;; Chooses the largest finite pivot in the active column, breaking ties by row order.
+  (def- pivot ((a &f64-vec) (j i64) (w i64) (i i64) (m i64) (best i64) (mag f64)) -> i64
+    (if (fx= i m) (if (and (finite? mag) (f64> mag 1.4210854715202004e-14)) best -1)
+      (let ((v (absf (f64-vec-ref a (fx+ (fx* i w) j)))))
+        (if (f64> v mag) (pivot a j w (fx+ i 1) m i v) (pivot a j w (fx+ i 1) m best mag)))))
+
+  ;; Earlier columns are never read again; swap just the active row segments.
+  (def- swap-row ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx= i end) a
+      (let ((p (f64-vec-ref a i)) (q (f64-vec-ref a j)))
+        (swap-row (f64-vec-set (f64-vec-set a i q) j p) (fx+ i 1) (fx+ j 1) end))))
+
+  ;; Contiguous inner update of one active matrix row and its right-hand side against a private copy of
+  ;; the pivot row segment. One store per step lets the loop vectorizer pair adjacent lanes: the pivot copy
+  ;; never aliases the slab, and each lane reads only the element it writes.
+  (def- eliminate-row ((a !f64-vec) (piv &f64-vec) (base i64) (j i64) (cnt i64) (f f64)) -> !f64-vec
+    (if (fx>= j cnt) a
+      (let ((k (fx+ base j)))
+        (eliminate-row (f64-vec-set a k (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j)))) piv base (fx+ j 1) cnt f))))
+
+  ;; Eliminates rows below one pivot, storing only the upper factor and transformed RHS.
+  (def- eliminate ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
+    (if (fx= i m) a
+      (let* ((base (fx* i w)) (f (f64/ (f64-vec-ref a (fx+ base j)) v)))
+        (eliminate (if (f64= f 0.0) a (eliminate-row a piv (fx+ base (fx+ j 1)) 0 cnt f))
+                   piv j (fx+ i 1) m w cnt v))))
+
+  ;; Copies the active pivot row segment, which no later update of this column reads back from the slab.
+  (def- pivot-copy ((a &f64-vec) (src i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
+
+  ;; Row-pivoted LU handles the indefinite augmented system, unlike Cholesky of its kernel block.
+  ;; One m + 1 lane scratch row holds each pivot segment in turn.
+  (def- factor ((a !f64-vec) (piv !f64-vec) (j i64) (m i64) (w i64)) -> f64-vec
+    (if (fx= j m) a
+      (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
+        (if (fx< row 0) (f64-vec-make 0 0.0)
+          (let* ((k (fx+ b j)) ((u !f64-vec) (if (fx= row j) a (swap-row a k (fx+ (fx* row w) j) (fx+ b w))))
+                 (v (f64-vec-ref u k)) (cnt (fx- (fx- w j) 1))
+                 ((seg !f64-vec) (pivot-copy u (fx+ k 1) 0 cnt piv)))
+            (factor (eliminate u seg j (fx+ j 1) m w cnt v) seg (fx+ j 1) m w))))))
+
+  ;; Reduces the solved part of one upper-triangular equation in a fixed order.
+  (def- back-dot ((u f64-vec) (x &f64-vec) (base i64) (j i64) (m i64) (v f64)) -> f64
+    (if (fx= j m) v
+      (back-dot u x base (fx+ j 1) m (f64- v (f64* (f64-vec-ref u (fx+ base j)) (f64-vec-ref x j))))))
+
+  ;; Recovers radial and polynomial coefficients together and rejects an unrepresentable solution.
+  (def- backsolve ((u f64-vec) (x !f64-vec) (i i64) (m i64)) -> !f64-vec
+    (if (fx< i 0) x
+      (let* ((base (fx* i (fx+ m 1))) (rhs (f64-vec-ref u (fx+ base m)))
+             (v (f64/ (back-dot u x base (fx+ i 1) m rhs) (f64-vec-ref u (fx+ base i)))))
+        (if (finite? v) (backsolve u (f64-vec-set x i v) (fx- i 1) m) (f64-vec-make 0 0.0)))))
+
+  ;; Checks all packed products, including the augmented system's extra RHS column.
+  (def- sizes? ((cap i64) (n i64) (d i64) (p i64)) -> bool
+    (let ((m (fx+ n p)))
+      (and (fx> n 0) (fx<= p n) (fx<= n (fx/ cap d)) (fx<= (fx* 2 d) cap) (fx<= m (fx/ cap (fx+ m 1))))))
+
+  ;; Converts a validated policy from a generic caller without inspecting generated accessors.
+  (def- (as-limits a) ((l a)) -> s/InterpLimits (slot (vec l) 0))
+
+  ;; No system or basis workspace is allocated before shape, numeric and budget checks pass.
+  (def- (fit a) ((x f64-vec) (y f64-vec) (d i64) (code i64) (eps f64) (ridge f64)
+                 (degree i64) (limits a)) -> (r/Result InterpRBF str)
+    (let* ((cap (s/interp-lane-cap limits)) (n (f64-vec-len y)) (p (terms d degree)) (m (fx+ n p)))
+      (if (not (and (sizes? cap n d p) (fx= (f64-vec-len x) (fx* n d)) (finite-vec? x) (finite-vec? y)
+                    (finite? eps) (f64> eps 0.0) (finite? ridge) (not (f64< ridge 0.0))))
+        (r/Err "interp: invalid RBF data, epsilon, smoothing or extent")
+        (let* ((frame (polynomial-frame x d 0 (f64-vec-make (fx* 2 d) 0.0))) (pow (power-table d degree p))
+               (total (fx* m (fx+ m 1)))
+               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 0 0 total (f64-vec-make total 0.0))))
+          (if (fx= (f64-vec-len a) 0) (r/Err "interp: duplicate unsmoothed centers or kernel overflow")
+            (let ((c (solve-system a n p m)))
+              (if (fx= (f64-vec-len c) m)
+                (r/Ok (make-interprbf x d code eps degree frame pow c (as-limits limits)))
+                (r/Err "interp: rank-deficient RBF system or coefficient overflow"))))))))
+
+  ;; Solve [A/s, P; P^T, 0] for [s*w, c], then recover w in physical kernel units.
+  (def- solve-system ((a !f64-vec) (n i64) (p i64) (m i64)) -> f64-vec
+    (let* ((w (fx+ m 1)) (mx (if (fx= p 0) 1.0 (radial-max a 0 n w 0.0)))
+           (scale (if (f64= mx 0.0) 1.0 mx))
+           ((balanced !f64-vec) (if (f64= scale 1.0) a (scale-radial a 0 n w scale)))
+           ((eqs !f64-vec) (equilibrate balanced 0 m w))
+           (u (if (fx= (f64-vec-len eqs) 0) eqs (factor eqs (f64-vec-make w 0.0) 0 m w)))
+           ((c !f64-vec) (if (fx= (f64-vec-len u) 0) (f64-vec-make 0 0.0)
+                           (backsolve u (f64-vec-make m 0.0) (fx- m 1) m)))
+           (weights (if (or (fx= (f64-vec-len c) 0) (f64= scale 1.0)) c (scale-row c 0 n scale))))
+      (if (finite-vec? weights) weights (f64-vec-make 0 0.0))))
+
+  ;; Prevents combinatorial growth or unbounded exponent loops before any size arithmetic.
+  (def- shape? ((d int) (code int) (degree int)) -> bool
+    (and (fixnump d) (fixnump code) (fixnump degree) (fx>= d 1) (fx<= d 16)
+         (fx>= code -5) (fx<= code 12) (not (fx= code 0)) (fx<= degree 8) (fx>= degree (min-degree (fx+ code 0)))))
+
+  ;; Fits a SciPy-convention RBF, or compact Wendland C2 with support radius 1/epsilon.
+  (def (interp-rbf a) ((x f64-vec) (y f64-vec) (dim int) (kernel sym) (eps f64) (ridge f64)
+                       (degree int) (limits a)) -> (r/Result InterpRBF str)
+    (let ((code (kernel-code kernel)))
+      (if (and (fixnump dim) (fixnump degree) (shape? dim code degree))
+        (fit x y (fx+ dim 0) code eps ridge (fx+ degree 0) limits)
+        (r/Err "interp: invalid RBF kernel, dimension or polynomial degree"))))
+
+  ;; Fits r^k for odd k, or r^k log r for even k, with the corresponding CPD sign.
+  (def (interp-rbf-polyharmonic a) ((x f64-vec) (y f64-vec) (dim int) (power int) (eps f64) (ridge f64)
+                                   (degree int) (limits a)) -> (r/Result InterpRBF str)
+    (if (and (fixnump dim) (fixnump power) (fixnump degree) (fx> power 0) (shape? dim power degree))
+      (fit x y (fx+ dim 0) (fx+ power 0) eps ridge (fx+ degree 0) limits)
+      (r/Err "interp: invalid polyharmonic order, dimension or polynomial degree")))
+
+  ;; A forged frame cannot supply a zero or negative divisor.
+  (def- scales? ((f f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (f64> (f64-vec-ref f i) 0.0) (scales? f (fx+ i 1) n))))
+
+  ;; Checks total degree, not just the exponent buffer's length.
+  (def- powers? ((p u8-vec) (d i64) (degree i64) (i i64) (j i64) (sum i64)) -> bool
+    (cond ((fx= i (u8-vec-len p)) t)
+          ((fx= j d) (powers? p d degree i 0 0))
+          (t (let ((next (fx+ sum (u8-vec-ref p i))))
+               (and (fx<= next degree) (powers? p d degree (fx+ i 1) (fx+ j 1) next))))))
+
+  ;; Recomputes shape and packed bounds for deserialized or otherwise forged models.
+  (def- (model-valid? a) ((g a)) -> bool
+    (and (vecp g) (fx= (len g) 10) (eq (slot g 0) '__struct_interp_rbf/interprbf)
+         (let* ((x (slot g 1)) (d (slot g 2)) (code (slot g 3)) (eps (slot g 4)) (degree (slot g 5))
+                (f (slot g 6)) (pow (slot g 7)) (c (slot g 8)) (cap (s/interp-lane-cap (slot g 9))))
+           (and (fixnump d) (fixnump code) (fixnump degree) (shape? d code degree)
+                (f64p eps) (finite? eps) (f64> eps 0.0) (f64-vecp x) (f64-vecp f) (u8-vecp pow) (f64-vecp c)
+                (let ((p (terms d degree)) (n (fx/ (f64-vec-len x) d)))
+                  (and (sizes? cap n d p) (fx= (f64-vec-len x) (fx* n d)) (fx= (f64-vec-len f) (fx* 2 d))
+                       (fx= (u8-vec-len pow) (fx* p d)) (fx= (f64-vec-len c) (fx+ n p))
+                       (finite-vec? x) (finite-vec? f) (finite-vec? c) (scales? f d (fx* 2 d)) (powers? pow d degree 0 0 0)))))))
+
+  ;; A query row is checked even when every coefficient happens to be zero.
+  (def- finite-row? ((q f64-vec) (i i64) (end i64)) -> bool
+    (or (fx= i end) (and (finite? (f64-vec-ref q i)) (finite-row? q (fx+ i 1) end))))
+
+  ;; Applies local kernel weights using physical distances and a fixed summation order.
+  (def- radial-dot ((x f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64)
+                    (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let* ((base (fx* i d)) (dd (distance2 x base q off eps d))
+             (v (if (finite? dd) (kernel k dd) (kernel-far k x base q off eps d))))
+        (radial-dot x q off c d k eps (fx+ i 1) n (f64+ sum (f64* v (f64-vec-ref c i)))))))
+
+  ;; Adds the polynomial tail in the same order as its fitted constraints.
+  (def- polynomial-dot ((q f64-vec) (off i64) (f f64-vec) (p u8-vec) (c f64-vec)
+                         (d i64) (i i64) (j i64) (sum f64)) -> f64
+    (if (fx= j (f64-vec-len c)) sum
+      (let ((v (monomial q off f p (fx* i d) d 0 1.0)))
+        (polynomial-dot q off f p c d (fx+ i 1) (fx+ j 1) (f64+ sum (f64* v (f64-vec-ref c j)))))))
+
+  ;; Squared scaled distance from 3D center row a to a query held in registers, as distance2 computes it.
+  (defmacro dd3 (x a qx qy qz eps)
+    `(let* ((u# (f64* (f64- (f64-vec-ref ,x ,a) ,qx) ,eps))
+            (v# (f64* (f64- (f64-vec-ref ,x (fx+ ,a 1)) ,qy) ,eps))
+            (w# (f64* (f64- (f64-vec-ref ,x (fx+ ,a 2)) ,qz) ,eps)))
+       (f64+ (f64+ (f64* u# u#) (f64* v# v#)) (f64* w# w#))))
+
+  ;; Kernel weight of one 3D center whose fast squared distance overflowed: the scalar fallbacks of radial-dot.
+  (def- far-term ((code i64) (x f64-vec) (a i64) (q f64-vec) (off i64) (eps f64)) -> f64
+    (let ((dd (distance-tail x a q off eps 0 3 0.0)))
+      (if (finite? dd) (kernel code dd) (kernel-far code x a q off eps 3))))
+
+  ;; Cubic radial sum over 3D centers with the kernel inlined; the loop body makes no call.
+  (def- cubic3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
+        (if (finite? dd)
+          (cubic3 x c q off qx qy qz eps (fx+ i 1) n
+                  (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* dd (f64sqrt dd))) (f64-vec-ref c i))))
+          (cubic3-far x c q off qx qy qz eps i n sum)))))
+
+  ;; Adds one overflowed cubic term and resumes the register loop with a tail call.
+  (def- cubic3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                    (i i64) (n i64) (sum f64)) -> f64
+    (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 3 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
+
+  ;; Thin-plate radial sum over 3D centers with the distance inlined around the logarithm call.
+  (def- tps3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+              (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
+        (if (finite? dd)
+          (tps3 x c q off qx qy qz eps (fx+ i 1) n
+                (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* (f64* 0.5 dd) (math/log dd))) (f64-vec-ref c i))))
+          (tps3-far x c q off qx qy qz eps i n sum)))))
+
+  ;; Adds one overflowed thin-plate term and resumes the loop with a tail call.
+  (def- tps3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                  (i i64) (n i64) (sum f64)) -> f64
+    (tps3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 2 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
+
+  ;; Chooses the radial loop once per query; other kernels and dimensions use the general accumulation.
+  (def- radial-sum ((x f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64) (n i64)) -> f64
+    (cond
+      ((not (fx= d 3)) (radial-dot x q off c d k eps 0 n 0.0))
+      ((fx= k 3) (cubic3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
+      ((fx= k 2) (tps3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
+      (t (radial-dot x q off c d k eps 0 n 0.0))))
+
+  ;; Evaluates an already validated model on a contiguous query row.
+  (def- predict ((g InterpRBF) (q f64-vec) (off i64) (d i64) (k i64) (n i64)) -> f64
+    (if (not (finite-row? q off (fx+ off d))) (f64/ 0.0 0.0)
+      (let* ((c (interprbf-weights g)) (sum (radial-sum (interprbf-centers g) q off c d k (interprbf-eps g) n)))
+        (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c d 0 n sum))))
+
+  ;; A single scattered query, with malformed records and nonfinite results reported as Err.
+  (def (interp-rbf-at a) ((g a) (q f64-vec)) -> (r/Result f64 str)
+    (if (model-valid? g)
+      (let ((d (slot g 2)) (k (slot g 3)))
+        (if (and (fixnump d) (fixnump k) (fx= (f64-vec-len q) d))
+          (let ((v (predict (slot (vec g) 0) q 0 d k (fx/ (f64-vec-len (slot g 1)) d))))
+            (if (finite? v) (r/Ok v) (r/Err "interp: nonfinite RBF query or result")))
+          (r/Err "interp: wrong RBF query dimension")))
+      (r/Err "interp: invalid RBF record")))
+
+  ;; Evaluates row-major queries without repeated model validation.
+  (def- predict-rows ((g InterpRBF) (q f64-vec) (d i64) (k i64) (n i64) (i i64) (count i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i count) out
+      (predict-rows g q d k n (fx+ i 1) count (f64-vec-set out i (predict g q (fx* i d) d k n)))))
+
+  ;; Copies one coordinate axis of the packed 3D centers into a contiguous column.
+  (def- column3 ((x f64-vec) (axis i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (column3 x axis (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x (fx+ (fx* i 3) axis))))))
+
+  ;; Squared scaled distances to every center from the axis columns, computed as dd3 computes them; one
+  ;; store per center lets the loop vectorizer pair adjacent centers.
+  (def- dd3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
+                  (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
+            (w (f64* (f64- (f64-vec-ref cz i) qz) eps)))
+        (dd3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))))))
+
+  ;; Cubic kernel r^3 of every center from the axis columns; a zero distance yields +0.0, the kernel's value
+  ;; there, so the vectorized lanes need no branch.
+  (def- cubic3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
+                     (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
+             (w (f64* (f64- (f64-vec-ref cz i) qz) eps)) (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
+        (cubic3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
+
+  ;; Adds the weighted kernel lanes in center order, the summation order of cubic3.
+  (def- weighted-sum ((kv &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum (weighted-sum kv c (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref kv i) (f64-vec-ref c i))))))
+
+  ;; Adds two queries' weighted cubic lanes as two independent chains, each in cubic3's center order, and leaves
+  ;; the radial sums in out[a] and out[a + 1]; the second chain hides the latency of the first.
+  (def- weighted-sum2 ((ka &f64-vec) (kb &f64-vec) (c f64-vec) (i i64) (n i64) (sa f64) (sb f64) (a i64)
+                       (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set out a sa) (fx+ a 1) sb)
+      (let ((ci (f64-vec-ref c i)))
+        (weighted-sum2 ka kb c (fx+ i 1) n (f64+ sa (f64* (f64-vec-ref ka i) ci)) (f64+ sb (f64* (f64-vec-ref kb i) ci))
+                       a out))))
+
+  ;; Adds the weighted thin-plate kernels of finite squared distances in center order, exactly as tps3 does.
+  (def- tps-sum ((dd &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum
+      (let ((v (f64-vec-ref dd i)))
+        (tps-sum dd c (fx+ i 1) n
+          (f64+ sum (f64* (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))) (f64-vec-ref c i)))))))
+
+  ;; Batch rows for the 3D thin-plate (k = 2) and cubic (k = 3) kernels. Each query fills scratch lanes in one
+  ;; vectorizable pass over the axis columns, then accumulates them in the order radial-sum uses; any lane that
+  ;; is not finite (an overflowed distance or cubic) sends that query through radial-sum and its exact fallbacks.
+  ;; Cubic rows go two at a time when both are finite.
+  (def- rows3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+               (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i count) out)
+      ((and (fx= k 3) (fx< (fx+ i 1) count) (finite-row? q (fx* i 3) (fx* (fx+ i 2) 3)))
+       (cubic-pair g q n cx cy cz i count ws ws2 out))
+      (t (row3 g q k n cx cy cz i count ws ws2 out))))
+
+  ;; One query row of rows3.
+  (def- row3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+              (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (let ((off (fx* i 3)))
+      (if (not (finite-row? q off (fx+ off 3)))
+        (rows3 g q k n cx cy cz (fx+ i 1) count ws ws2 (f64-vec-set out i (f64/ 0.0 0.0)))
+        (let* ((qx (f64-vec-ref q off)) (qy (f64-vec-ref q (fx+ off 1))) (qz (f64-vec-ref q (fx+ off 2)))
+               (eps (interprbf-eps g)) (c (interprbf-weights g))
+               ((w !f64-vec) (if (fx= k 3) (cubic3-cols cx cy cz qx qy qz eps 0 n ws)
+                               (dd3-cols cx cy cz qx qy qz eps 0 n ws)))
+               (sum (cond ((not (finite-vec? w)) (radial-sum (interprbf-centers g) q off c 3 k eps n))
+                          ((fx= k 3) (weighted-sum w c 0 n 0.0))
+                          (t (tps-sum w c 0 n 0.0)))))
+          (rows3 g q k n cx cy cz (fx+ i 1) count w ws2
+            (f64-vec-set out i (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c 3 0 n sum)))))))
+
+  ;; Two finite cubic query rows i and i + 1: both scratch rows, then one interleaved accumulation; a row with a
+  ;; non-finite lane hands query i to row3, which takes the exact fallback.
+  (def- cubic-pair ((g InterpRBF) (q f64-vec) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+                    (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((oa (fx* i 3)) (ob (fx+ oa 3)) (eps (interprbf-eps g)) (c (interprbf-weights g))
+           ((wa !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q oa) (f64-vec-ref q (fx+ oa 1)) (f64-vec-ref q (fx+ oa 2))
+                            eps 0 n ws))
+           ((wb !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q ob) (f64-vec-ref q (fx+ ob 1)) (f64-vec-ref q (fx+ ob 2))
+                            eps 0 n ws2)))
+      (if (not (and (finite-vec? wa) (finite-vec? wb)))
+        (row3 g q 3 n cx cy cz i count wa wb out)
+        (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
+               (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
+               ((o2 !f64-vec) (f64-vec-set o1 i (polynomial-dot q oa fr pw c 3 0 n (f64-vec-ref o1 i)))))
+          (rows3 g q 3 n cx cy cz (fx+ i 2) count wa wb
+            (f64-vec-set o2 i1 (polynomial-dot q ob fr pw c 3 0 n (f64-vec-ref o2 i1))))))))
+
+  ;; Chooses the column path for 3D thin-plate and cubic models; its three columns and two scratch rows hold n
+  ;; lanes each, within the lane budget the record already satisfies.
+  (def- batch-rows ((g InterpRBF) (q f64-vec) (d i64) (k i64) (n i64) (count i64)) -> f64-vec
+    (if (and (fx= d 3) (or (fx= k 2) (fx= k 3)))
+      (let ((x (interprbf-centers g)))
+        (rows3 g q k n (column3 x 0 0 n (f64-vec-make n 0.0)) (column3 x 1 0 n (f64-vec-make n 0.0))
+               (column3 x 2 0 n (f64-vec-make n 0.0)) 0 count (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+               (f64-vec-make count 0.0)))
+      (predict-rows g q d k n 0 count (f64-vec-make count 0.0))))
+
+  ;; Returns a packed scalar for each query row; validation is atomic for the entire batch.
+  (def (interp-rbf-batch a) ((g a) (q f64-vec)) -> (r/Result f64-vec str)
+    (if (not (model-valid? g)) (r/Err "interp: invalid RBF record")
+      (let ((d (slot g 2)) (k (slot g 3)) (size (f64-vec-len q)))
+        (if (and (fixnump d) (fixnump k) (fx= (fxmod size d) 0) (fx<= size (s/interp-lane-cap (slot g 9))))
+          (let* ((count (fx/ size d)) (n (fx/ (f64-vec-len (slot g 1)) d))
+                 (out (batch-rows (slot (vec g) 0) q d k n count)))
+            (if (finite-vec? out) (r/Ok out) (r/Err "interp: nonfinite RBF query or result")))
+          (r/Err "interp: invalid RBF query extent"))))))

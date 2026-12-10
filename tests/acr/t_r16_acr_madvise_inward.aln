@@ -1,0 +1,614 @@
+;;; tests/acr/t_r16_acr_madvise_inward.aln -- Regression (audit 6830751f HIGH): every ACR page drop and page move
+;;; stays inside whole kernel pages of its own range at 4, 16 and 64 KiB (and 2 MiB) page sizes. The idle slab-slot
+;;; trim and the linear-send lane drop passed raw 4 KiB (AArch64: 16 KiB) granular ranges to madvise, so a kernel with
+;;; larger pages zeroed live bytes next to them (XNU rounds both ends out, Linux the length up), and an adopted page move
+;;; rounded its length up over the receiver's tail filler. Built with --acr --lib-dir lib. Checks that:
+;;;   1. the runtime sources (module and Wave R5 shards) send every MADV_DONTNEED/MADV_FREE through
+;;;      rt_acr_madvise_pages (lo rounded up, hi down), the slot trim (with the allocator's slot size) and lane drop
+;;;      through rt_acr_madvise_inward, gate both page moves on the kernel page size from rt_acr_pagesz (the only reader
+;;;      and writer of acr_tc_pgsz: probed once on first use, an unknown size cached as -1), and read AT_PAGESZ one auxv
+;;;      entry at a time with an absent entry (65536) kept apart from an explicit invalid value (0);
+;;;   2. an exhaustive model of that rounding over the x86-64 and AArch64 slot and lane geometries, every 4 KiB chunk
+;;;      alignment, stack and nursery size, sender object alignment and receiver placement touches 0 bytes outside
+;;;      the slot, the lanes or the adopted range at every page size (the pre-fix ranges reach neighbors) and is
+;;;      unchanged at 4 KiB;
+;;;   3. live (ALIEN_ACR_POOL_CAP=0 re-exec): keepers with patterned nursery data survive the idle trim of interleaved
+;;;      exited neighbors, and linear sends leave the guard vectors around each moved vector and its lanes intact;
+;;;   4. live (re-exec, Neon 80d90488 MEDIUM-1): native main's linear self-send of a 32 MiB vector before any spawn
+;;;      arrives intact and, on x86-64, moves its pages: the pre-fix runtime read acr_tc_pgsz before anything had
+;;;      probed it and took the mmap + memcpy fallback, which faults in every lane page (8192+ minor faults).
+
+(import acr_linear :as lin)
+
+;; Abort with label unless ok holds.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r16_acr_madvise_inward FAIL: " label))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Runtime source structure
+;; ---------------------------------------------------------------------------
+
+;; Prepend (name . body) for every (routine "name" ...) form inside x to acc.
+(def- routines ((x any) (acc (list any))) -> (list any)
+  (cond
+    ((not (pairp x)) acc)
+    ((and (eq (car x) 'routine) (pairp (cdr x)) (stringp (car (cdr x)))) (cons (cons (car (cdr x)) (cdr (cdr x))) acc))
+    (t (routines-in x acc))))
+
+;; Routines of every element of the (possibly dotted) list xs.
+(def- routines-in ((xs any) (acc (list any))) -> (list any)
+  (if (pairp xs) (routines-in (cdr xs) (routines (car xs) acc)) acc))
+
+;; Prepend every routine name x calls through (call "f" ...), (call-void "f" ...) or (tailcall "f" ...).
+(def- callees ((x any) (acc (list str))) -> (list str)
+  (cond
+    ((not (pairp x)) acc)
+    ((and (or (eq (car x) 'call) (eq (car x) 'call-void) (eq (car x) 'tailcall)) (pairp (cdr x))
+          (stringp (car (cdr x))))
+     (callees-in (cdr (cdr x)) (cons (car (cdr x)) acc)))
+    (t (callees-in x acc))))
+
+;; Callees of every element of the (possibly dotted) list xs.
+(def- callees-in ((xs any) (acc (list str))) -> (list str)
+  (if (pairp xs) (callees-in (cdr xs) (callees (car xs) acc)) acc))
+
+;; True when form occurs (by equal) anywhere inside x.
+(def- has-form ((x any) (form any)) -> bool
+  (cond
+    ((equal x form) t)
+    ((not (pairp x)) nil)
+    (t (or (has-form (car x) form) (has-form (cdr x) form)))))
+
+;; Names of the routines in rs that call f, in source order.
+(def- callers ((rs (list any)) (f str) (acc (list str))) -> (list str)
+  (cond
+    ((null rs) (reverse acc))
+    ((member f (callees (cdr (car rs)) nil)) (callers (cdr rs) f (cons (car (car rs)) acc)))
+    (t (callers (cdr rs) f acc))))
+
+;; First let binding (name type expr) for name inside x, or nil.
+(def- first-binding ((x any) (name sym)) -> any
+  (cond
+    ((not (pairp x)) nil)
+    ((and (eq (car x) name) (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))) x)
+    (t (let ((hd (first-binding (car x) name)))
+         (if (null hd) (first-binding (cdr x) name) hd)))))
+
+;; Body of routine name in rs, or nil.
+(def- body-of ((rs (list any)) (name str)) -> any
+  (let ((hit (assoc name rs)))
+    (if (null hit) nil (cdr hit))))
+
+;; Advice argument of every (sys madvise ...) / (sys-void madvise ...) inside x.
+(def- sys-madvice ((x any) (acc (list any))) -> (list any)
+  (cond
+    ((not (pairp x)) acc)
+    ((and (or (eq (car x) 'sys) (eq (car x) 'sys-void)) (pairp (cdr x)) (eq (car (cdr x)) 'madvise))
+     (cons (nth 4 x) acc))
+    (t (sys-madvice-in x acc))))
+
+;; sys-madvice over every element of xs.
+(def- sys-madvice-in ((xs any) (acc (list any))) -> (list any)
+  (if (pairp xs) (sys-madvice-in (cdr xs) (sys-madvice (car xs) acc)) acc))
+
+;; True when every element of xs is a literal non-discarding advice (not MADV_DONTNEED 4, FREE 8 or REMOVE 9).
+(def- keep-advice-p ((xs (list any))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (numberp (car xs)) (not (member (car xs) (list 4 8 9)))) (keep-advice-p (cdr xs)))
+    (t nil)))
+
+;; Names of the routines in rs whose body contains form, in source order.
+(def- routines-with ((rs (list any)) (form any) (acc (list str))) -> (list str)
+  (cond
+    ((null rs) (reverse acc))
+    ((has-form (cdr (car rs)) form) (routines-with (cdr rs) form (cons (car (car rs)) acc)))
+    (t (routines-with (cdr rs) form acc))))
+
+;; Occurrences of form (by equal) anywhere inside x.
+(def- count-form ((x any) (form any) (acc i64)) -> i64
+  (cond
+    ((equal x form) (fx+ acc 1))
+    ((not (pairp x)) acc)
+    (t (count-form (cdr x) form (count-form (car x) form acc)))))
+
+;; Calls (call | call-void | tailcall "f" ...) of f anywhere inside x.
+(def- count-calls ((x any) (f str) (acc i64)) -> i64
+  (cond
+    ((not (pairp x)) acc)
+    ((and (or (eq (car x) 'call) (eq (car x) 'call-void) (eq (car x) 'tailcall)) (pairp (cdr x))
+          (equal (car (cdr x)) f))
+     (count-calls-in (cdr (cdr x)) f (fx+ acc 1)))
+    (t (count-calls-in x f acc))))
+
+;; count-calls over every element of the (possibly dotted) list xs.
+(def- count-calls-in ((xs any) (f str) (acc i64)) -> i64
+  (if (pairp xs) (count-calls-in (cdr xs) f (count-calls (car xs) f acc)) acc))
+
+;; True when the routines in rs named ns hold every call of f in the whole runtime source, so no other routine and no
+;; Wave R5 body fragment (a quoted let* spliced into a split routine) calls it.
+(def- only-callers-p ((whole any) (rs (list any)) (f str) (ns (list str))) -> bool
+  (and (equal (callers rs f nil) ns)
+       (fx= (count-calls whole f 0) (count-calls-of rs f ns 0))))
+
+;; Calls of f inside the bodies of the routines in rs named ns.
+(def- count-calls-of ((rs (list any)) (f str) (ns (list str)) (acc i64)) -> i64
+  (if (null ns) acc (count-calls-of rs f (cdr ns) (count-calls (body-of rs (car ns)) f acc))))
+
+;; The ACR runtime module and its Wave R5 shards (src/xa_acr_runtime_split.sexp).
+(def- runtime-files () -> (list str)
+  (list "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln" "src/xa_acr_runtime_sched.aln"))
+
+;; Top-level forms of every runtime source that exists, in file order.
+(def- runtime-forms ((fs (list str)) (acc (list any))) -> (list any) !fs-ro
+  (cond
+    ((null fs) acc)
+    ((null (sys-stat (car fs))) (runtime-forms (cdr fs) acc))
+    (t (runtime-forms (cdr fs) (append acc (parse-lisp (read-file (car fs))))))))
+
+;; Phase 1: parse the ACR runtime sources and check the madvise / mremap call graph and argument shapes.
+(def- phase1-source () -> bool (!io !fs-ro)
+  (let* ((whole (runtime-forms (runtime-files) nil))
+         (rs (reverse (routines-in whole nil)))
+         (pages (body-of rs "rt_acr_madvise_pages"))
+         (inward (body-of rs "rt_acr_madvise_inward"))
+         (reclaim (body-of rs "rt_acr_slab_reclaim_idle"))
+         (detach (body-of rs "rt_acr_mv_detach"))
+         (adopt (body-of rs "rt_acr_mv_adopt"))
+         (getter (body-of rs "rt_acr_pagesz"))
+         (auxv (body-of rs "rt_acr_auxv_pagesz")))
+    (assert-ok (cat "runtime routines parsed (" (str (len rs)) ")") (fx> (len rs) 100))
+    (assert-ok (cat "the raw madvise wrapper's only caller is rt_acr_madvise_pages, got " (str (callers rs "rt_acr_madvise" nil)))
+      (only-callers-p whole rs "rt_acr_madvise" (list "rt_acr_madvise_pages")))
+    (assert-ok (cat "rt_acr_madvise_pages callers " (str (callers rs "rt_acr_madvise_pages" nil)))
+      (only-callers-p whole rs "rt_acr_madvise_pages" (list "rt_acr_madvise_inward" "rt_acr_tc_drop_cold_pages")))
+    (assert-ok "rt_acr_madvise_pages rounds lo up and hi down, skips an empty range and returns the madvise status"
+      (and (has-form pages '(and (+ lo (- pg 1)) (- 0 pg))) (has-form pages '(and hi (- 0 pg)))
+           (has-form pages '(if (u>= a b) (ret 0))) (has-form pages '(ret (call "rt_acr_madvise" a (- b a) 4)))))
+    (assert-ok "old-gen slab pool page drops fail closed" (old-pool-zero-ok-p rs))
+    (assert-ok "rt_acr_madvise_inward rounds at the kernel page size (16 KiB on Apple, else rt_acr_pagesz)"
+      (and (has-form inward '(ret (call "rt_acr_madvise_pages" lo hi pg))) (has-form inward '(apple (set! pg 16384)))
+           (has-form inward '(portable (set! pg (call "rt_acr_pagesz"))))))
+    ;; MEDIUM-1: a reader of acr_tc_pgsz other than the getter could see 0 before any probe and skip a page move.
+    (assert-ok (cat "acr_tc_pgsz is read and written only by rt_acr_pagesz, got "
+                    (str (routines-with rs '(sym-addr "acr_tc_pgsz") nil)))
+      (and (equal (routines-with rs '(sym-addr "acr_tc_pgsz") nil) (list "rt_acr_pagesz"))
+           (fx= (count-form whole '(sym-addr "acr_tc_pgsz") 0) (count-form getter '(sym-addr "acr_tc_pgsz") 0))))
+    (assert-ok "rt_acr_pagesz probes only while unprobed (0), caches an unknown size as -1 and returns it as 0"
+      (and (has-form getter '(pg i64 (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0)))
+           (has-form getter '(set! pg (call "rt_acr_probe_pagesz")))
+           (has-form getter '(store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 (if (== pg 0) -1 pg)))
+           (has-form getter '(ret (if (< pg 0) 0 pg)))))
+    ;; LOW-1: an absent AT_PAGESZ (65536) must stay apart from an explicit invalid 0 (0), at any auxv length.
+    (assert-ok "rt_acr_auxv_pagesz streams one 16-byte auxv entry per read; only an absent AT_PAGESZ yields 65536"
+      (and (has-form auxv '(pg i64 65536)) (has-form auxv '(sys read afd (+ (ptr->i64 ent) got) (- 16 got)))
+           (has-form auxv '(if (== at 6) (set! pg (load i64 ent 8))))
+           (has-form auxv '(if (and (!= at 0) (!= at 6)) (set! got 0)))
+           (not (has-form auxv '(if (== pg 0) (ret 65536))))))
+    (assert-ok "idle slab trim drops [s0..s0+slot_sz) inward (both trim steps) with the allocator's slot size"
+      (let ((sz (first-binding reclaim 'slot_sz)))
+        (and (has-form reclaim '(call-void "rt_acr_madvise_inward" s0 (+ s0 slot_sz)))
+             (not (null sz)) (has-form (body-of rs "rt_acr_alloc_actor_region") sz))))
+    (assert-ok "linear-send copy fallback drops the lanes [a..b) inward"
+      (has-form detach '(call-void "rt_acr_madvise_inward" a b)))
+    (assert-ok (cat "every page move is page-size gated: mremap callers " (str (callers rs "rt_acr_sys_mremap" nil)))
+      (and (only-callers-p whole rs "rt_acr_sys_mremap" (list "rt_acr_mv_detach" "rt_acr_mv_adopt"))
+           (has-form detach '(== (call "rt_acr_pagesz") 4096))
+           (has-form adopt '(psz i64 (call "rt_acr_pagesz")))
+           (has-form adopt '(!= (and (or dst len) (- psz 1)) 0))))
+    (assert-ok (cat "raw (sys madvise ...) calls pass only non-discarding advice, got " (str (sys-madvice-in whole nil)))
+      (let ((adv (sys-madvice-in whole nil)))
+        (and (fx>= (len adv) 1) (keep-advice-p adv))))
+    t))
+
+;; Neon R1 F1/F2: the old-gen slab pool trusts a page drop to zero a slab only off Apple (compile-time; MADV_FREE may
+;; keep the bytes) and only on status 0, and rt_acr_old_zero zeroes the dropped range by hand when the drop fails.
+(def- old-pool-zero-ok-p ((rs (list any))) -> bool
+  (let ((dnz (body-of rs "rt_acr_old_dn_zero"))
+        (oz (body-of rs "rt_acr_old_zero")))
+    (and (has-form dnz '(apple (ret 0)))
+         (has-form dnz '(rc i64 (call "rt_acr_madvise_inward" p (+ p pg))))
+         (has-form dnz '(and (== rc 0) (== (load i64 (i64->ptr p) 0) 0)))
+         (has-form oz '(if (!= (call "rt_acr_madvise_inward" (+ p pg) (+ p (and (+ zlen (- pg 1)) (- 0 pg)))) 0)
+                         (memset (i64->ptr (+ p pg)) (trunc i8 0) (- zlen pg))))
+         (not (has-form oz '(call-void "rt_acr_madvise_inward" (+ p pg) (+ p (and (+ zlen (- pg 1)) (- 0 pg)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Exhaustive rounding model
+;; ---------------------------------------------------------------------------
+
+;; Round x up / down to a power-of-two pg.
+(def- up ((x i64) (pg i64)) -> i64 (fxand (fx+ x (fx- pg 1)) (fx- 0 pg)))
+(def- dn ((x i64) (pg i64)) -> i64 (fxand x (fx- 0 pg)))
+
+;; Bytes outside [lo..hi) a raw madvise(lo, hi - lo) discards: XNU rounds both ends out; Linux rejects an unaligned
+;; start (0) and rounds the length up.
+(def- raw-outside ((lo i64) (hi i64) (pg i64) (xnu bool)) -> i64
+  (cond
+    (xnu (fx+ (fx- lo (dn lo pg)) (fx- (up hi pg) hi)))
+    ((not (fx= (dn lo pg) lo)) 0)
+    (t (fx- (up (fx- hi lo) pg) (fx- hi lo)))))
+
+;; Fixed drop [up(lo)..dn(hi)) (rt_acr_madvise_pages) keeps to whole pages inside [lo..hi) and loses under 2 pages.
+(def- inward-ok-p ((lo i64) (hi i64) (pg i64)) -> bool
+  (let ((a (up lo pg))
+        (b (dn hi pg)))
+    (or (fx>= a b)
+        (and (fx>= a lo) (fx<= b hi) (fx= (dn a pg) a) (fx= (dn b pg) b) (fx< (fx- (fx- hi lo) (fx- b a)) (fx* 2 pg))))))
+
+;; Model counters: #(cases fixed-violations pre-fix-xnu-hits pre-fix-linux-hits 4k-mismatches).
+(type Tal (vec i64))
+
+;; Add one case to t: ok is the fixed check, x and l the pre-fix outside bytes, same the 4 KiB identity.
+(def- tal ((t0 Tal) (ok bool) (x i64) (l i64) (same bool)) -> Tal
+  (vec (fx+ (at t0 0) 1) (if ok (at t0 1) (fx+ (at t0 1) 1)) (if (fx> x 0) (fx+ (at t0 2) 1) (at t0 2))
+       (if (fx> l 0) (fx+ (at t0 3) 1) (at t0 3)) (if same (at t0 4) (fx+ (at t0 4) 1))))
+
+;; One slot [s0..s0+sz) at page size pg.
+(def- slot-case ((t0 Tal) (s0 i64) (sz i64) (pg i64)) -> Tal
+  (let ((hi (fx+ s0 sz)))
+    (tal t0 (inward-ok-p s0 hi pg) (raw-outside s0 hi pg t) (raw-outside s0 hi pg nil)
+      (or (not (fx= pg 4096)) (and (fx= (up s0 pg) s0) (fx= (dn hi pg) hi))))))
+
+;; Slots j..255 of a 256-slot chunk at base.
+(def- slot-chunk ((t0 Tal) (base i64) (sz i64) (pg i64) (j i64)) -> Tal
+  (if (fx= j 256) t0 (slot-chunk (slot-case t0 (fx+ base (fx* j sz)) sz pg) base sz pg (fx+ j 1))))
+
+;; Chunk bases at every 4 KiB alignment off..pg-4096 of a pg-aligned origin.
+(def- slot-bases ((t0 Tal) (off i64) (sz i64) (pg i64)) -> Tal
+  (if (fx>= off pg) t0 (slot-bases (slot-chunk t0 (fx+ 68719476736 off) sz pg 0) (fx+ off 4096) sz pg)))
+
+;; Slot size of ALIEN_ACR_STACK_KB stk, largest frame mf and ALIEN_ACR_NURSERY_KB nur (rt_acr_ensure_sched) at slot
+;; granularity g: x86-64 (4096) rounds each part to 4 KiB and pads 12 KiB, AArch64 (16384) to 16 KiB and pads 16 KiB.
+(def- slot-size ((stk i64) (mf i64) (nur i64) (g i64)) -> i64
+  (fx+ (fx+ (fx+ (up (fx* stk 1024) g) (fx+ (if (fx= g 16384) 278528 266240) (up mf g))) (up (fx* nur 1024) g))
+       (if (fx= g 16384) 16384 12288)))
+
+;; Every (stack, frame, nursery) configuration of cfgs at granularity g and page size pg.
+(def- slot-cfgs ((t0 Tal) (cfgs (list (list i64))) (g i64) (pg i64)) -> Tal
+  (if (null cfgs)
+    t0
+    (let ((c (car cfgs)))
+      (slot-cfgs (slot-bases t0 0 (slot-size (nth 0 c) (nth 1 c) (nth 2 c) g) pg) (cdr cfgs) g pg))))
+
+;; One sender object of totb bytes at obj: the lanes [a..b) between the copied head and tail bytes (g-granular).
+(def- lane-case ((t0 Tal) (obj i64) (totb i64) (g i64) (pg i64)) -> Tal
+  (let ((a (up (fx+ obj 16) g))
+        (b (dn (fx+ obj totb) g)))
+    (tal t0 (and (inward-ok-p a b pg) (fx>= (up a pg) (fx+ obj 16)) (fx<= (dn b pg) (fx+ obj totb)))
+      (raw-outside a b pg t) (raw-outside a b pg nil) (or (not (fx= pg 4096)) (and (fx= (up a pg) a) (fx= (dn b pg) b))))))
+
+;; Objects at every 8-byte alignment off..lim of a pg-aligned origin, for each size in sizes.
+(def- lane-objs ((t0 Tal) (off i64) (lim i64) (sizes (list i64)) (g i64) (pg i64)) -> Tal
+  (if (fx>= off lim)
+    t0
+    (lane-objs (lane-sizes t0 (fx+ 68719476736 off) sizes g pg) (fx+ off 8) lim sizes g pg)))
+
+;; lane-case for each size.
+(def- lane-sizes ((t0 Tal) (obj i64) (sizes (list i64)) (g i64) (pg i64)) -> Tal
+  (if (null sizes) t0 (lane-sizes (lane-case t0 obj (car sizes) g pg) obj (cdr sizes) g pg)))
+
+;; One adoption at kernel page size psz and lane granularity g: token pages tp, h head and tl tail bytes, len lane bytes,
+;; old-gen bump p. The fixed gate moves only when dst and len are whole pages, so the move never reaches the tail filler
+;; at q2+totb; the pre-fix move (dst page aligned) maps up(len) bytes and reaches it when up(len) - len > tl.
+(def- adopt-case ((t0 Tal) (tp i64) (h i64) (len0 i64) (tl i64) (p i64) (g i64) (psz i64)) -> Tal
+  (let* ((totb (fx+ (fx+ h len0) tl))
+         (al (if (fx>= totb 4194304) 2097152 g))
+         (q2 (fx+ p (fxand (fx- (fx- tp h) p) (fx- al 1))))
+         (dst (fx+ q2 h))
+         (filler (fx+ q2 totb))
+         (fixed-move (fx= (fxand (fxor dst len0) (fx- psz 1)) 0))
+         (old-move (fx= (fxand dst (fx- psz 1)) 0))
+         (old-reach (if (and old-move (fx> (fx- (up len0 psz) len0) tl)) 1 0)))
+    (tal t0 (and (fx>= dst p) (fx<= (fx+ dst len0) filler) (or (not fixed-move) (fx= (fxand len0 (fx- psz 1)) 0)))
+      0 old-reach (or (not (fx= psz 4096)) (and old-move fixed-move)))))
+
+;; Adoptions over a grid of heads, g-granular lane lengths, tails and bump offsets.
+(def- adopt-grid ((t0 Tal) (g i64) (psz i64) (i i64)) -> Tal
+  (if (fx= i 4096)
+    t0
+    (let ((h (fx+ 16 (fx* 8 (fxmod (fx* i 37) (fx/ g 8)))))
+          (len0 (fx* g (fx+ 15 (fxmod (fx* i 13) 3000))))
+          (tl (fx* 8 (fxmod (fx* i 101) (fx/ g 8))))
+          (p (fx+ 137438953472 (fx* 8 (fxmod (fx* i 7919) 1048576)))))
+      (adopt-grid (adopt-case t0 (fx+ 274877906944 (fx* psz (fxmod i 17))) h len0 tl p g psz) g psz (fx+ i 1)))))
+
+;; Model one page size for the x86-64 (4 KiB) and AArch64 (16 KiB) slot and lane geometry: returns the tallies
+;; (x64-slots x64-lanes x64-adopts a64-slots a64-lanes a64-adopts).
+(def- model-pg ((pg i64)) -> (list Tal)
+  (let* ((cfgs (list (list 64 0 16) (list 256 0 16) (list 256 4096 64) (list 1000 12288 16) (list 2048 0 256)))
+         (z (vec 0 0 0 0 0))
+         (sizes (list 65536 65544 69624 131080 1048592 4194328))
+         (lim (if (fx> pg 65536) 65536 pg)))
+    (list (slot-cfgs z cfgs 4096 pg) (lane-objs z 0 lim sizes 4096 pg) (adopt-grid z 4096 pg 0)
+          (slot-cfgs z cfgs 16384 pg) (lane-objs z 0 lim sizes 16384 pg) (adopt-grid z 16384 pg 0))))
+
+;; Field k of each tally in r.
+(def- fields ((r (list Tal)) (k i64)) -> (list i64)
+  (if (null r) nil (cons (at (car r) k) (fields (cdr r) k))))
+
+;; Sum of the integers in xs.
+(def- total ((xs (list i64))) -> i64
+  (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Phase 2: model 4, 16, 64 KiB and 2 MiB pages over both geometries; prints the case counts.
+(def- phase2-model () -> bool !io
+  (let ((r4 (model-pg 4096)) (r16 (model-pg 16384)) (r64 (model-pg 65536)) (r2m (model-pg 2097152)))
+    (assert-ok (cat "4 KiB: fixed slot / lane / adopt ranges equal the raw ones (x86-64 byte-for-byte unchanged): "
+                    (str (fields r4 4)) " " (str (fields r4 2)) " " (str (fields r4 3)))
+      (fx= 0 (fx+ (total (fields r4 4)) (fx+ (total (fields r4 2)) (total (fields r4 3))))))
+    (assert-ok (cat "fixed rounding touches 0 bytes outside its range at every page size (violations 4K/16K/64K/2M "
+                    (str (list (fields r4 1) (fields r16 1) (fields r64 1) (fields r2m 1))) ")")
+      (fx= 0 (fx+ (fx+ (total (fields r4 1)) (total (fields r16 1))) (fx+ (total (fields r64 1)) (total (fields r2m 1))))))
+    ;; x86-64 geometry at 16 and 64 KiB (x86-64 Android page emulation; AArch64 before its 16 KiB slot layout) and the
+    ;; 16 KiB AArch64 geometry at 64 KiB all reach neighbors with raw ranges.
+    (assert-ok (cat "the model is live: pre-fix ranges reach neighbors (XNU hits 16K=" (str (fields r16 2)) " 64K="
+                    (str (fields r64 2)) ", Linux hits 16K=" (str (fields r16 3)) " 64K=" (str (fields r64 3)) ")")
+      (let ((x16 (fields r16 2)) (l16 (fields r16 3)) (x64 (fields r64 2)) (l64 (fields r64 3)))
+        (and (fx> (nth 0 x16) 0) (fx> (nth 1 x16) 0) (fx> (nth 0 l16) 0) (fx> (nth 1 l16) 0) (fx> (nth 2 l16) 0)
+             (fx> (nth 0 x64) 0) (fx> (nth 1 x64) 0) (fx> (nth 2 l64) 0)
+             (fx> (nth 3 x64) 0) (fx> (nth 4 x64) 0) (fx> (nth 5 l64) 0))))
+    (print (cat "MODEL x64+a64 slot/lane/adopt cases 4K=" (str (total (fields r4 0))) " 16K=" (str (total (fields r16 0)))
+                " 64K=" (str (total (fields r64 0))) " 2M=" (str (total (fields r2m 0)))
+                "; pre-fix neighbor hits XNU 16K=" (str (fields r16 2)) " 64K=" (str (fields r64 2))
+                " Linux 16K=" (str (fields r16 3)) " 64K=" (str (fields r64 3))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Live slot trim and linear send
+;; ---------------------------------------------------------------------------
+
+;; Pattern value for keeper k, vector j, lane i.
+(def- pat ((k i64) (j i64) (i i64)) -> i64 (fx+ (fx* k 1000003) (fx+ (fx* j 1009) i)))
+
+;; Fill lanes i.. of v in place with keeper k's vector j pattern.
+(def- fill ((v !i64-vec) (k i64) (j i64) (i i64)) -> !i64-vec
+  (if (fx= i (len v)) v (fill (i64-vec-set v i (pat k j i)) k j (fx+ i 1))))
+
+;; Build m patterned 15-lane vectors (the head is vector m-1).
+(def- build ((k i64) (j i64) (m i64) (acc (list i64-vec))) -> (list i64-vec)
+  (if (fx= j m) acc (build k (fx+ j 1) m (cons (fill (i64-vec-make 15 0) k j 0) acc))))
+
+;; Lanes of v that differ from the pattern.
+(def- bad-lanes ((v i64-vec) (k i64) (j i64) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc (bad-lanes v k j (fx+ i 1) (if (fx= (at v i) (pat k j i)) acc (fx+ acc 1)))))
+
+;; Bad lanes over xs, whose vectors run from j down to 0.
+(def- bad ((k i64) (j i64) (xs (list i64-vec)) (acc i64)) -> i64
+  (if (null xs) acc (bad k (fx- j 1) (cdr xs) (fx+ acc (bad-lanes (car xs) k j 0 0)))))
+
+;; Keeper: fill its nursery, report ready, park until 'check, then report its bad-lane count.
+(def- keeper ((parent pid) (k i64) (m i64)) -> sym !actors
+  (let ((xs (build k 0 m nil)))
+    (send parent (list 'ready k))
+    (recv-match ('check 'ok))
+    (send parent (list 'bad k (bad k (fx- m 1) xs 0)))
+    'done))
+
+;; Transient: exit at once, freeing its slot next to the keepers.
+(def- transient () -> sym !actors 'done)
+
+;; Park-Miller step.
+(def- nxt ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+;; Spawn n actors, about one keeper in three (70..105 vectors, so some fill their nursery tail), returning keepers.
+(def- spawn-mix ((me pid) (i i64) (n i64) (s i64) (k i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx= i n)
+    acc
+    (let ((s2 (nxt s)))
+      (if (fx= (fxmod (fxshr s2 4) 3) 0)
+        (spawn-mix me (fx+ i 1) n s2 (fx+ k 1) (cons (spawn keeper (list me k (fx+ 70 (fxmod (fxshr s2 9) 36)))) acc))
+        (progn (spawn transient (list)) (spawn-mix me (fx+ i 1) n s2 k acc))))))
+
+;; Await n ready reports.
+(def- await-ready ((n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (recv-match ((list 'ready _k) t)) (await-ready (fx- n 1)))))
+
+;; Let the workers go idle, and so trim the exited slots, for rounds x 40 ms.
+(def- idle ((rounds i64)) -> bool !actors
+  (if (fx<= rounds 0) t (progn (recv-timeout 40) (idle (fx- rounds 1)))))
+
+;; Ask every keeper to recheck.
+(def- check-all ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'check) (check-all (cdr ps)))))
+
+;; Collect n keeper reports as (bad-keepers bad-lanes missing).
+(def- collect ((n i64) (bk i64) (bl i64) (miss i64)) -> (list i64) !actors
+  (if (fx<= n 0)
+    (list bk bl miss)
+    (let ((m (recv-timeout 20000)))
+      (if (null m)
+        (list bk bl (fx+ miss n))
+        (let ((b (nth 2 (cdr m))))
+          (collect (fx- n 1) (if (fx> b 0) (fx+ bk 1) bk) (fx+ bl b) miss))))))
+
+;; Lane i of buffer tag tg.
+(def- lp ((tg i64) (i i64)) -> i64 (fx+ (fx* tg 7919) i))
+
+;; Fill lanes i.. of v in place with tag tg's pattern.
+(def- fillp ((v !i64-vec) (tg i64) (i i64)) -> !i64-vec
+  (if (fx= i (len v)) v (fillp (i64-vec-set v i (lp tg i)) tg (fx+ i 1))))
+
+;; Lanes of v that differ from tag tg's pattern.
+(def- badp ((v i64-vec) (tg i64) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc (badp v tg (fx+ i 1) (if (fx= (at v i) (lp tg i)) acc (fx+ acc 1)))))
+
+;; Receiver: take the moved vectors of rounds r..n-1 and report the total bad lanes.
+(def- sink ((parent pid) (r i64) (n i64) (acc i64)) -> sym !actors
+  (if (fx= r n)
+    (progn (send parent (list 'sink acc)) 'done)
+    (let (((v !i64-vec) (lin/recv-i64-vec 20000)))
+      (sink parent (fx+ r 1) n (fx+ acc (badp v (fx+ 3 (fx* 3 r)) 0 0))))))
+
+;; Sender rounds r..n-1: allocate guard A, moved V and guard B back to back, move V, recheck A and B.
+(def- mv-rounds ((p pid) (r i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx= r n)
+    acc
+    (let* (((a !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 13 r)) 0) (fx+ 2 (fx* 3 r)) 0))
+           ((v !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 37 r)) 0) (fx+ 3 (fx* 3 r)) 0))
+           ((b !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 11 r)) 0) (fx+ 4 (fx* 3 r)) 0)))
+      (send p v)
+      (mv-rounds p (fx+ r 1) n (fx+ acc (fx+ (badp a (fx+ 2 (fx* 3 r)) 0 0) (badp b (fx+ 4 (fx* 3 r)) 0 0)))))))
+
+;; Child mode (--live): print the slot-trim and linear-send integrity counts.
+(def- run-live-mode () -> i64 (!io !actors)
+  (let* ((me (self))
+         (ks (spawn-mix me 0 600 12345 0 nil))
+         (_r (await-ready (len ks)))
+         (_i (idle 5))
+         (_c (check-all ks))
+         (res (collect (len ks) 0 0 0))
+         (p (spawn sink (list me 0 48 0)))
+         (g (mv-rounds p 0 48 0))
+         (s (recv-match ((list 'sink x) x))))
+    (print (cat "LIVE keepers=" (str (len ks)) " bad-keepers=" (str (nth 0 res)) " bad-lanes=" (str (nth 1 res))
+                " missing=" (str (nth 2 res)) " guard-bad=" (str g) " sink-bad=" (str s)))
+    0))
+
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
+  (let ((d (sys-stat dir))
+        (p (cat dir "/" name)))
+    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+;; qemu-aarch64 for an AArch64 child on a host without binfmt_misc: an absolute executable $QEMU_AARCH64 (the a64
+;; runner passes its own), else /usr/local/bin, /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when neither
+;; the file nor its directory is group- or other-writable), else nil.
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64"))
+        (home (env-of "HOME")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+      (t nil))))
+
+;; Re-exec self with extra env bindings and a CLI mode flag, handling qemu-aarch64 transparently: env exits 127 when
+;; exec fails with ENOENT and 126 for a foreign-arch ELF on a host without binfmt_misc (ENOEXEC, then /bin/sh).
+(def- reexec-self ((env-kvs (list str)) (mode-flag str) (tmo-s str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((exe (nth 0 (sys-argv)))
+         (pre (append (list "/usr/bin/timeout" tmo-s "/usr/bin/env") env-kvs))
+         (r0 (sys-exec (append pre (list exe "--" mode-flag)) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+    (if (null q) r0 (sys-exec (append pre (list q exe "--" mode-flag)) ""))))
+
+;; Phase 3: re-exec under ALIEN_ACR_POOL_CAP=0 and require intact keepers, guard vectors and moved lanes.
+(def- phase3-live () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self (list "ALIEN_ACR_POOL_CAP=0") "--live" "170"))
+         (out (nth 1 r)))
+    (assert-ok (cat "live child rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))
+      (and (fx= (nth 0 r) 0) (s-has out "LIVE keepers=")))
+    (assert-ok (cat "0 corrupted keepers, guard vectors or moved lanes: " out)
+      (and (s-has out " bad-keepers=0 bad-lanes=0 missing=0 guard-bad=0 sink-bad=0")))
+    (print (s-trim out))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live pre-spawn linear self-send
+;; ---------------------------------------------------------------------------
+
+;; Index of the start of the k-th space-separated token of s at or after i (len s when there is none).
+(def- tok-at ((s str) (i i64) (k i64)) -> i64
+  (cond
+    ((fx>= i (len s)) i)
+    ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
+    ((fx= k 0) i)
+    (t (tok-at s (tok-end s i) (fx- k 1)))))
+
+;; Index just past the token of s that starts at i.
+(def- tok-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
+
+;; Decimal value of the digits of s starting at i.
+(def- num-at ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57))
+    acc
+    (num-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Minor page faults of this process so far: field 10 of /proc/self/stat (the 8th token after the comm's ") ").
+(def- minflt () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/stat"))
+         (p (string-find st ") " 0)))
+    (if (fx< p 0) -1 (num-at st (tok-at st (fx+ p 2) 7) 0))))
+
+;; Child mode (--presend): before any spawn, native main sends a unique 32 MiB i64-vec to itself and takes it back,
+;; then prints the received lanes, their bad-lane count and the minor faults the send and receive took.
+(def- run-presend-mode () -> i64 (!io !fs-ro !actors)
+  (let* (((v !i64-vec) (fillp (i64-vec-make 4194304 0) 5 0))
+         (f0 (minflt))
+         (_s (send (self) v))
+         ((w !i64-vec) (lin/recv-i64-vec 20000))
+         (f1 (minflt))
+         (n (len w))
+         (b (badp w 5 0 0)))
+    (print (cat "PRESEND lanes=" (str n) " bad=" (str b) " faults=" (str (fx- f1 f0))))
+    0))
+
+;; True when this executable is an x86-64 ELF (e_machine 62), whose linear-send detach moves pages; AArch64 copies.
+(def- x86-64-exe-p () -> bool !fs-ro
+  (let ((img (read-file "/proc/self/exe")))
+    (and (fx> (len img) 20) (fx= (byte img 18) 62) (fx= (byte img 19) 0))))
+
+;; True when the host backs every anonymous mapping with transparent huge pages, so a copy faults per 2 MiB, not 4 KiB.
+(def- thp-always-p () -> bool !fs-ro
+  (let ((p "/sys/kernel/mm/transparent_hugepage/enabled"))
+    (and (not (null (sys-stat p))) (s-has (read-file p) "[always]"))))
+
+;; Phase 4: re-exec, require the pre-spawn self-send to arrive intact and, on x86-64, to move its pages: under 2048
+;; minor faults for the 8192 lane pages a copy would fault in.
+(def- phase4-presend () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self nil "--presend" "60"))
+         (out (nth 1 r))
+         (fi (string-find out "faults=" 0))
+         (faults (if (fx< fi 0) -1 (num-at out (fx+ fi 7) 0))))
+    (assert-ok (cat "presend child rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))
+      (and (fx= (nth 0 r) 0) (s-has out "PRESEND lanes=4194304 bad=0 ") (fx>= faults 0)))
+    (if (and (x86-64-exe-p) (not (thp-always-p)))
+      (assert-ok (cat "pre-spawn linear self-send moves its pages (minor faults < 2048; a copy faults >= 8192): " out)
+        (fx< faults 2048))
+      (print "PRESEND page-move fault check not applicable (AArch64 copies when detaching, or THP is always on)"))
+    (print (s-trim out))
+    t))
+
+;; True when needle occurs in s.
+(def- s-has ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; s without a trailing newline.
+(def- s-trim ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+;; Main test driver (or the --live / --presend child mode).
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+  (let ((args (cli-args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--live")) (run-live-mode))
+      ((and (pairp args) (equal (car args) "--presend")) (run-presend-mode))
+      (t
+       (assert-ok "phase1-source" (phase1-source))
+       (assert-ok "phase2-model" (phase2-model))
+       (assert-ok "phase3-live" (phase3-live))
+       (assert-ok "phase4-presend" (phase4-presend))
+       (print "PASS t_r16_acr_madvise_inward: source=ok model=ok live=ok presend=ok")
+       0))))

@@ -1,0 +1,357 @@
+;;; lib/ml/cluster_migrate_70b.aln -- Live Zero-Downtime Mid-Generation KV-Cache
+;;; Request Migration, Dynamic Load Rebalancing, and DP=2 x TP=4 Speculative Serving
+;;; for 8-GPU Llama-3 70B over alien-ml-rt.
+;;;
+;;; Reuses ml.pd_disagg_70b's 8-GPU DIST_SPLIT mesh (Replica 0 = ranks 0..3 TP=4,
+;;; Replica 1 = ranks 4..7 TP=4, 4 parallel shard-local P2P KV lanes r <-> r+4) and
+;;; adds live request migration with source KV page reclamation, zero-weight-reload
+;;; active-batch resizing, and simultaneous DP=2 x TP=4 1B->70B speculative decoding.
+
+(module ml.cluster_migrate_70b
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.llama3_70b_tp4 :as l3)
+  (import ml.llama3_70b_spec :as sp)
+  (import ml.pd_disagg_70b :as pd)
+  (export mig-send! mig-recv! mig-recv-commit! mig-set-batch! mig-set-step!
+          mig-reclaim! mig-info!
+          mig-hop-transfer! mig-pingpong-decode! mig-pingpong-run! mig-rebalance-split!
+          dp2-spec-open! dp2-spec-close! dp2-spec-generate!
+          mig-blocks-for-tokens mig-should-rebalance mig-plan-rebalance
+          mig-linear-scale-pct mig-itl-speedup mig-pages-balanced-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wire RPC helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sends one V1-framed LLAMA3_MIG_* command and verifies the echoed request id.
+  (def- mig-req! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (ack (cat "OK " id))
+           (line (cat "V1 " id " " (string-join parts " ")))
+           (reply (if (fx<= (len line) 2008) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
+      (if (eq (car reply) 'err)
+        reply
+        (let ((resp (s/rstrip-nl (cdr reply))))
+          (cond
+            ((equal resp ack) (cons 'ok ""))
+            ((s/starts-with resp (cat ack " ")) (cons 'ok (sub resp (fx+ (len ack) 1) (len resp))))
+            (t (cons 'err resp)))))))
+
+  ;; Strictly parses a list of nonnegative integer fields.
+  (def- parse-u64s ((fields (list str)) (acc (list i64))) -> (pair sym any)
+    (if (null fields)
+      (cons 'ok (reverse acc))
+      (let ((v (s/parse-int-strict (car fields))))
+        (if (or (null v) (fx< v 0))
+          (cons 'err (cat "migration RPC returned invalid integer: " (car fields)))
+          (parse-u64s (cdr fields) (cons v acc))))))
+
+  ;; Parses an exact-width integer reply from mig-req!.
+  (def- mig-parse-n ((reply (pair sym any)) (n i64)) -> (pair sym any)
+    (if (eq (car reply) 'err)
+      reply
+      (let ((parts (s/split-ws (cdr reply))))
+        (if (fx= (len parts) n)
+          (parse-u64s parts nil)
+          (cons 'err (cat "migration RPC expected " (str n) " fields, got " (str (len parts))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level Live Migration & Batch-Switch RPC Wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Migrates live KV pages of src-seq (1..n-tokens) plus last-tok to peer over xfer-pg.
+  ;; Mode is "bulk" or "bulk_fp8"; reclaim=true scrubs source pages (zero leaks).
+  ;; Returns (ok . (xfer-us reclaim-us bytes n-blocks wire-kv pages-reclaimed-total)).
+  (def mig-send! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (src-seq i64)
+                  (n-tokens i64) (last-tok i64) (mode str) (reclaim bool)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_SEND" (str xfer-pg) (str peer)
+                                      (str src-seq) (str n-tokens) (str last-tok)
+                                      mode (if reclaim "1" "0"))) 6))
+
+  ;; Receives migrated KV pages into dst-seq from peer over xfer-pg.
+  ;; set-step-mode: 0 = KV only, 1 = KV + step + token, 2 = KV + single-slot token only.
+  ;; Returns (ok . (wall-us bytes n-tokens last-tok wire-kv n-blocks)).
+  (def mig-recv! ((sess rt/RtSession) (xfer-pg i64) (peer i64) (dst-seq i64)
+                  (set-step-mode i64) (mode str)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECV" (str xfer-pg) (str peer)
+                                      (str dst-seq) (str set-step-mode) mode)) 6))
+
+  ;; Commits a pending kvx-recv-async! into any allocated slot dst-seq (< max-batch).
+  ;; Returns (ok . (total-us unpack-us bytes n-tokens last-tok wire-kv)).
+  (def mig-recv-commit! ((sess rt/RtSession) (dst-seq i64) (set-step-mode i64)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECV_COMMIT" (str dst-seq) (str set-step-mode))) 6))
+
+  ;; Collectively resizes the active batch (1..max-batch) on a TP=4 replica without weight reload.
+  ;; Returns (ok . (switch-us new-batch pa-pb)).
+  (def mig-set-batch! ((sess rt/RtSession) (new-batch i64)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_SET_BATCH" (str new-batch))) 3))
+
+  ;; Commits m->step and uploads active batch input tokens after multi-slot migration.
+  ;; Returns (ok . (step batch)).
+  (def mig-set-step! ((sess rt/RtSession) (step i64)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_SET_STEP" (str step))) 2))
+
+  ;; Explicitly scrubs and reclaims n-tokens worth of KV pages for local slot seq.
+  ;; Returns (ok . (reclaim-us n-blocks pages-reclaimed active-pages-sum)).
+  (def mig-reclaim! ((sess rt/RtSession) (seq i64) (n-tokens i64)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_RECLAIM" (str seq) (str n-tokens))) 4))
+
+  ;; Queries live migration telemetry and page-leak accounting counters.
+  ;; Returns (ok . (mig-out mig-in pages-reclaimed active-pages total-bytes total-us batch-switches cur-batch max-batch)).
+  (def mig-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (mig-parse-n (mig-req! sess (list "LLAMA3_MIG_INFO")) 9))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live Single-Hop & Multi-Hop Ping-Pong Mid-Generation Migration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns true when this rank belongs to replica-id (0 = ranks 0..3, 1 = ranks 4..7).
+  (def- on-replica-p ((m pd/PdMesh) (replica-id i64)) -> bool
+    (if (fx= replica-id 0)
+      (eq (pd/pdmesh-role m) 'prefill)
+      (eq (pd/pdmesh-role m) 'decode)))
+
+  ;; Executes one live request migration hop from src-replica to dst-replica on seq 0.
+  ;; Reclaims source KV pages on src-replica (zero leaks) and sets step + last-tok on dst-replica.
+  ;; Returns (ok . (xfer-us reclaim-us bytes n-blocks seq-pos last-tok)).
+  (def mig-hop-transfer! ((sess rt/RtSession) (m pd/PdMesh) (src-replica i64)
+                          (seq-pos i64) (last-tok i64) (send-mode str) (reclaim bool))
+    -> (pair sym any) (!io !net !try)
+    (let ((lane (pd/pdmesh-lane-pg m))
+          (peer (pd/pdmesh-lane-peer m)))
+      (if (on-replica-p m src-replica)
+        (let ((sr (mig-send! sess lane peer 0 seq-pos last-tok send-mode reclaim)))
+          (if (eq (car sr) 'err)
+            sr
+            (let ((v (cdr sr)))
+              (cons 'ok (list (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) seq-pos last-tok)))))
+        (let ((rr (mig-recv! sess lane peer 0 1 "bulk")))
+          (if (eq (car rr) 'err)
+            rr
+            (let ((v (cdr rr)))
+              (cons 'ok (list (nth 0 v) 0 (nth 1 v) (nth 5 v) (nth 2 v) (nth 3 v)))))))))
+
+  ;; Returns the last element of a nonempty i64 list.
+  (def- last-i64 ((xs (list i64)) (fallback i64)) -> i64
+    (cond
+      ((null xs) fallback)
+      ((null (cdr xs)) (car xs))
+      (t (last-i64 (cdr xs) fallback))))
+
+  ;; Runs remaining ping-pong decode segments and live hops, flipping owner (0 <-> 1) per hop.
+  ;; segs is a list of decode step counts (e.g. (list 63 64 64 64) after first-tok for 256 total).
+  ;; Returns (ok . (seg-records . hop-records)) where each seg-record is (seg-idx owner toks)
+  ;; and each hop-record is (hop-idx src-rep xfer-us reclaim-us bytes n-blocks seq-pos).
+  (def- pingpong-loop! ((sess rt/RtSession) (m pd/PdMesh) (owner i64) (seq-pos i64) (last-tok i64)
+                        (segs (list i64)) (seg-idx i64) (send-mode str) (bseq i64)
+                        (seg-acc (list any)) (hop-acc (list any))) -> (pair sym any) (!io !net !try)
+    (if (null segs)
+      (cons 'ok (cons (reverse seg-acc) (reverse hop-acc)))
+      (let* ((steps (car segs))
+             (mine (on-replica-p m owner))
+             (dr (if (and mine (fx> steps 0)) (pd/pd-decode-steps! sess steps) (cons 'ok (cons nil nil)))))
+        (if (eq (car dr) 'err)
+          dr
+          (let* ((toks (cdr (cdr dr)))
+                 (new-pos (fx+ seq-pos steps))
+                 (new-tok (if mine (last-i64 toks last-tok) last-tok))
+                 (seg-acc2 (if mine (cons (list seg-idx owner toks) seg-acc) seg-acc))
+                 (wb (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
+            (cond
+              ((eq (car wb) 'err) wb)
+              ((null (cdr segs))
+               (cons 'ok (cons (reverse seg-acc2) (reverse hop-acc))))
+              (t
+               (let ((hr (mig-hop-transfer! sess m owner new-pos new-tok send-mode t)))
+                 (if (eq (car hr) 'err)
+                   hr
+                   (let* ((hv (cdr hr))
+                          (next-owner (if (fx= owner 0) 1 0))
+                          (hop-rec (list seg-idx owner (nth 0 hv) (nth 1 hv) (nth 2 hv) (nth 3 hv) (nth 4 hv)))
+                          (wb2 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) (fx+ bseq 1))))
+                     (if (eq (car wb2) 'err)
+                       wb2
+                       (pingpong-loop! sess m next-owner (nth 4 hv) (nth 5 hv) (cdr segs)
+                                       (fx+ seg-idx 1) send-mode (fx+ bseq 2)
+                                       seg-acc2 (cons hop-rec hop-acc)))))))))))))
+
+  ;; Runs live mid-generation ping-pong decoding from an already-prefilled prompt on Replica 0.
+  ;; prompt-len is the prefilled context length and first-tok is token 0 on Replica 0 (0 on Replica 1).
+  ;; Avoids holding a world-barrier RPC open during multi-minute 8K prefills.
+  (def mig-pingpong-decode! ((sess rt/RtSession) (m pd/PdMesh) (prompt-len i64) (first-tok i64)
+                             (decode-segs (list i64)) (send-mode str) (reclaim-final bool) (bseq i64))
+    -> (pair sym any) (!io !net !try)
+    (let ((wb0 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
+      (if (eq (car wb0) 'err)
+        wb0
+        (let ((lp (pingpong-loop! sess m 0 prompt-len first-tok decode-segs 0
+                                  send-mode (fx+ bseq 1) nil nil)))
+          (if (eq (car lp) 'err)
+            lp
+            (let* ((n-hops (fx- (len decode-segs) 1))
+                   (final-owner (if (fx= (fxmod n-hops 2) 0) 0 1))
+                   (total-pos (fx+ prompt-len (sum-i64 decode-segs 0)))
+                   (rc (if (and reclaim-final (on-replica-p m final-owner))
+                         (mig-reclaim! sess 0 total-pos)
+                         (cons 'ok nil))))
+              (if (eq (car rc) 'err)
+                rc
+                (cons 'ok (list first-tok (car (cdr lp)) (cdr (cdr lp)) final-owner)))))))))
+
+  ;; Runs live mid-generation ping-pong migration starting from prompt on Replica 0.
+  ;; Prefills prompt on Replica 0 (emitting token 0), then executes decode-segs (e.g. (63 64 64 64)
+  ;; for 256 total tokens across 3 hops R0->R1->R0->R1). Reclaims final owner's KV pages when
+  ;; reclaim-final is true so both replicas finish with 0 active pages.
+  ;; Returns (ok . (first-tok seg-records hop-records final-owner)).
+  (def mig-pingpong-run! ((sess rt/RtSession) (m pd/PdMesh) (prompt (list i64))
+                          (decode-segs (list i64)) (send-mode str) (reclaim-final bool) (bseq i64))
+    -> (pair sym any) (!io !net !try)
+    (let* ((is-r0 (on-replica-p m 0))
+           (pf (if is-r0 (pd/pd-prefill-b1! sess prompt) (cons 'ok (cons 0 0)))))
+      (if (eq (car pf) 'err)
+        pf
+        (mig-pingpong-decode! sess m (len prompt) (cdr (cdr pf)) decode-segs send-mode reclaim-final bseq))))
+
+  ;; Sums an i64 list.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic Load-Rebalancing Orchestrator (e.g. Replica 0 B=16 -> R0 B=8 + R1 B=8)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Migrates a list of (src-slot . dst-slot) pairs sequentially over the 4 parallel P2P lanes,
+  ;; reclaiming each source slot on src-replica and installing each slot's KV + last-tok on dst.
+  ;; Returns (ok . (total-xfer-us total-reclaim-us total-bytes total-blocks)).
+  (def- rebalance-xfer-loop! ((sess rt/RtSession) (m pd/PdMesh) (src-rep i64) (seq-pos i64)
+                              (last-toks (list i64)) (pairs (list (pair i64 i64))) (mode str)
+                              (xus i64) (rus i64) (bytes i64) (blks i64)) -> (pair sym any) (!io !net !try)
+    (if (null pairs)
+      (cons 'ok (list xus rus bytes blks))
+      (let* ((pr (car pairs))
+             (s-slot (car pr))
+             (d-slot (cdr pr))
+             (lane (pd/pdmesh-lane-pg m))
+             (peer (pd/pdmesh-lane-peer m)))
+        (if (on-replica-p m src-rep)
+          (let ((sr (mig-send! sess lane peer s-slot seq-pos (nth s-slot last-toks) mode t)))
+            (if (eq (car sr) 'err)
+              sr
+              (let ((v (cdr sr)))
+                (rebalance-xfer-loop! sess m src-rep seq-pos last-toks (cdr pairs) mode
+                                      (fx+ xus (nth 0 v)) (fx+ rus (nth 1 v))
+                                      (fx+ bytes (nth 2 v)) (fx+ blks (nth 3 v))))))
+          (let ((rr (mig-recv! sess lane peer d-slot 2 "bulk")))
+            (if (eq (car rr) 'err)
+              rr
+              (let ((v (cdr rr)))
+                (rebalance-xfer-loop! sess m src-rep seq-pos last-toks (cdr pairs) mode
+                                      (fx+ xus (nth 0 v)) rus
+                                      (fx+ bytes (nth 1 v)) (fx+ blks (nth 5 v))))))))))
+
+  ;; Live-migrates k active mid-generation streams from overloaded Replica 0 (batch B -> B - k)
+  ;; to idle Replica 1 (batch 0 -> k), reclaiming all migrated KV pages and resizing both
+  ;; replicas' CUDA Graphs in place with zero weight reload.
+  ;; Returns (ok . (xfer-us reclaim-us switch-us bytes blocks)).
+  (def mig-rebalance-split! ((sess rt/RtSession) (m pd/PdMesh) (b-total i64) (k-move i64)
+                             (seq-pos i64) (last-toks (list i64)) (mode str) (bseq i64))
+    -> (pair sym any) (!io !net !try)
+    (let* ((pairs (mig-plan-rebalance b-total 0))
+           (take-p (take-pairs pairs k-move nil))
+           (wb0 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
+      (if (eq (car wb0) 'err)
+        wb0
+        (let ((xr (rebalance-xfer-loop! sess m 0 seq-pos last-toks take-p mode 0 0 0 0)))
+          (if (eq (car xr) 'err)
+            xr
+            (let* ((xv (cdr xr))
+                   (target-b (if (on-replica-p m 0) (fx- b-total k-move) k-move))
+                   (sw (mig-set-batch! sess target-b)))
+              (if (eq (car sw) 'err)
+                sw
+                (let ((st (if (on-replica-p m 1) (mig-set-step! sess seq-pos) (cons 'ok nil))))
+                  (if (eq (car st) 'err)
+                    st
+                    (let ((wb1 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) (fx+ bseq 1))))
+                      (if (eq (car wb1) 'err)
+                        wb1
+                        (cons 'ok (list (nth 0 xv) (nth 1 xv) (nth 0 (cdr sw))
+                                        (nth 2 xv) (nth 3 xv))))))))))))))
+
+  ;; Takes the first n pairs from xs.
+  (def- take-pairs ((xs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-pairs (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DP=2 x TP=4 Simultaneous 1B -> 70B Speculative Serving Cluster Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opens a speculative TP=4 target (spec=k+1) on every rank and a local draft model on each
+  ;; replica's TP rank 0 (world rank 0 on Replica 0, world rank 4 on Replica 1).
+  ;; Returns (ok . draft-or-nil).
+  (def dp2-spec-open! ((sess rt/RtSession) (m pd/PdMesh) (k i64) (cap i64)
+                       (weights str) (draft-dir str) (kv str) (draft-head sym)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((tr (sp/sp-open-target! sess (pd/pdmesh-tp-pg m) (fx+ k 1) cap weights kv)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((and (fx= (pd/pdmesh-tp-rank m) 0) (not (equal draft-dir "none")) (not (equal draft-dir "")))
+         (let ((dr (sp/sp-open-draft! sess draft-dir cap draft-head)))
+           (if (eq (car dr) 'err)
+             (let ((_c (l3/l3-close! sess))) dr)
+             dr)))
+        (t (cons 'ok nil)))))
+
+  ;; Closes a DP=2 speculative replica's draft model (on tp-rank 0) and target model.
+  (def dp2-spec-close! ((sess rt/RtSession) (m pd/PdMesh) (draft any)) -> (pair sym any) (!io !net !try)
+    (if (and (fx= (pd/pdmesh-tp-rank m) 0) (not (null draft)))
+      (sp/sp-close-draft! sess draft)
+      nil)
+    (l3/l3-close! sess))
+
+  ;; Runs greedy lossless speculative generation on this rank's TP=4 replica (ranks 0..3 or 4..7).
+  ;; Returns (ok . (tokens rounds accepted-drafts prefill-us decode-ns verify-us)).
+  (def dp2-spec-generate! ((sess rt/RtSession) (m pd/PdMesh) (k i64) (draft any)
+                           (prompt (list i64)) (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (sp/sp-generate! sess (pd/pdmesh-tp-rank m) (fx+ k 1) draft prompt max-new nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Rebalance Policy, Page Accounting & Cluster Metrics (Zero Effects)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of 16-token KV pages required to hold n-tokens.
+  (def mig-blocks-for-tokens ((n-tokens i64)) -> i64
+    (if (fx<= n-tokens 0) 0 (fx/ (fx+ n-tokens 15) 16)))
+
+  ;; Returns true when replica load skew warrants live migration (|load0 - load1| >= min-delta).
+  (def mig-should-rebalance ((load0 i64) (load1 i64) (min-delta i64)) -> bool
+    (let ((diff (if (fx>= load0 load1) (fx- load0 load1) (fx- load1 load0))))
+      (and (fx> min-delta 0) (fx>= diff min-delta))))
+
+  ;; Builds tail-slot migration pairs (src-slot . dst-slot) to equalize load0 -> load1.
+  ;; Always moves tail slots [load0 - k .. load0 - 1] into [load1 .. load1 + k - 1] so the
+  ;; source replica's remaining slots stay contiguous [0 .. load0 - k - 1] for in-place SET_BATCH.
+  (def mig-plan-rebalance ((load0 i64) (load1 i64)) -> (list (pair i64 i64))
+    (if (fx<= load0 (fx+ load1 1))
+      nil
+      (let ((k (fx/ (fx- load0 load1) 2)))
+        (plan-pairs-go (fx- load0 k) load1 k nil))))
+
+  ;; Accumulates contiguous (src-slot . dst-slot) migration pairs in ascending order.
+  (def- plan-pairs-go ((src i64) (dst i64) (rem i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= rem 0)
+      (reverse acc)
+      (plan-pairs-go (fx+ src 1) (fx+ dst 1) (fx- rem 1) (cons (cons src dst) acc))))
+
+  ;; Linear cluster scaling efficiency in percent for DP=2 (agg / (2 * single) * 100).
+  (def mig-linear-scale-pct ((single-tok-s f64) (agg-tok-s f64)) -> f64
+    (if (not (f64> single-tok-s 0.0)) 0.0 (f64* 100.0 (f64/ agg-tok-s (f64* 2.0 single-tok-s)))))
+
+  ;; Inter-token latency speedup factor (before-us / after-us).
+  (def mig-itl-speedup ((before-us i64) (after-us i64)) -> f64
+    (if (fx<= after-us 0) 0.0 (f64/ (f64 before-us) (f64 after-us))))
+
+  ;; Checks zero-leak KV page accounting across both replicas after completed migrations.
+  (def mig-pages-balanced-p ((active0 i64) (active1 i64) (reclaimed0 i64) (reclaimed1 i64)
+                             (expected-reclaimed i64)) -> bool
+    (and (fx= active0 0) (fx= active1 0) (fx= (fx+ reclaimed0 reclaimed1) expected-reclaimed))))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; N-19: a literal lambda passed through funcall is checked bidirectionally against the callee's (fn (str) str).
+(def take-fn ((f (fn (str) str))) -> str (funcall f "hi"))
+(def main () (funcall take-fn (lambda (x) (+ x 1))))

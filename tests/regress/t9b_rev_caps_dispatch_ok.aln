@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; Merge-review C1: a fully effect-tracked dispatch stays legal even when an effectful closure is built into
+;; an effect-parameterized container. Every step publishes the effect, so no !dyn is required and the C1
+;; rule only bites the untyped dynamic calls that publish nothing.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def (dispatch !e) ((r (Router !e)) (req map)) -> map !e
+  (funcall (car (Router-routes r)) req))
+
+(def (dispatch-let !e) ((r (Router !e)) (req map)) -> map !e
+  (let ((h (car (Router-routes r)))) (funcall h req)))
+
+(def io-fn ((m map)) -> map !io (print "never") m)
+
+(def echo ((m map)) -> map m)
+
+(def main () -> (list i64) !io
+  (list (len (dispatch (make-Router (list echo)) (make-map)))
+        (len (dispatch-let (make-Router (list echo)) (make-map)))
+        (len (Router-routes (make-Router (list io-fn))))))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; <n>-p cannot test a value of static type any (message 11).
+(newtype UserId i64)
+(def- chk (x) -> bool (userid-p x))
+(def main () (chk 1))

@@ -1,0 +1,192 @@
+;;; tests/acr/t28_acr_tls_ca_p256.aln -- Pure-Alien Internet TLS crypto and PKI tests
+
+(import acr_tls :as tls)
+
+;; Abort with a focused test label.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t28 FAIL: " label))))
+
+;; Convert one hexadecimal digit to a nibble.
+(def- hex-digit ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t 0)))
+
+;; Decode a hexadecimal fixture from right to left.
+(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc)
+    (hex-loop s (fx- i 2)
+      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4)
+                          (hex-digit (byte s (fx+ i 1))))) acc))))
+
+;; Decode an even-length hexadecimal fixture.
+(def- hex ((s str)) -> str
+  (hex-loop s (fx- (len s) 2) nil))
+
+;; Flip one signature bit without changing its framing.
+(def- tamper-last ((s str)) -> str
+  (cat (sub s 0 (fx- (len s) 1))
+    (bytes-byte (fxxor (byte s (fx- (len s) 1)) 1))))
+
+;; Require an optional test value.
+(def- (require-value a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "t28 FAIL: " label)) v))
+
+;; Exercise exact, wildcard, SAN precedence, public-suffix and CN fallback rules.
+(def- test-hostnames () -> bool !io
+  (assert-ok "exact SAN" (tls/acr-tls-hostname-match "www.example.com" (list "www.example.com") "wrong" t))
+  (assert-ok "single wildcard" (tls/acr-tls-hostname-match "a.example.com" (list "*.example.com") "wrong" t))
+  (assert-ok "wildcard one label" (not (tls/acr-tls-hostname-match "a.b.example.com" (list "*.example.com") "" t)))
+  (assert-ok "wildcard public suffix" (not (tls/acr-tls-hostname-match "example.com" (list "*.com") "" t)))
+  (assert-ok "CN fallback" (tls/acr-tls-hostname-match "fallback.example" nil "fallback.example" nil))
+  (assert-ok "SAN overrides CN" (not (tls/acr-tls-hostname-match "fallback.example" (list "other.example") "fallback.example" t)))
+  (assert-ok "embedded NUL" (not (tls/acr-tls-hostname-match (cat "www.example.com" (bytes-byte 0))
+                                   (list "www.example.com") "" t)))
+  (print "  hostname matching: PASS") t)
+
+;; Read OpenSSL's ephemeral listening port announcement.
+(def- server-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0) (error "t28 FAIL: OpenSSL readiness timeout")
+    (let ((line (proc-read-line proc)) (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t28 FAIL: OpenSSL exited before binding"))
+        ((fx= (string-find line prefix 0) 0)
+         (int (sub line (len prefix) (len line))))
+        (t (server-port proc (fx- remaining 1)))))))
+
+;; Generate one Root CA and leaf pair for EC, RSA or Ed25519.
+;; Backdates notBefore by 1h on OpenSSL 3.2+ so x509-now-seconds() (floor(btime) + floor(uptime)
+;; without rtc0) never rejects freshly generated test certificates as not yet valid.
+(def- generate-pair ((dir str) (kind str)) -> bool !exec
+  (let* ((keygen (cond
+                   ((equal kind "ec") "openssl ecparam -name prime256v1 -genkey -noout -out")
+                   ((equal kind "rsa") "openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out")
+                   (t "openssl genpkey -algorithm Ed25519 -out")))
+         (cmd (cat "set -e; mkdir -m700 " dir
+                "; " keygen " " dir "/root.key"
+                "; printf 'basicConstraints=critical,CA:TRUE\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > " dir "/root.ext"
+                "; openssl req -new -key " dir "/root.key -out " dir "/root.csr -subj /CN=t28-Root"
+                "; NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || true)"
+                "; NA=$(date -u -d '2 days' +%Y%m%d%H%M%SZ 2>/dev/null || true)"
+                "; if [ -n \"$NB\" ] && [ -n \"$NA\" ] && openssl x509 -help 2>&1 | grep -q -- -not_before; then"
+                "    WIN=\"-not_before $NB -not_after $NA\";"
+                "  else WIN=\"-days 2\"; fi"
+                "; openssl x509 -req -in " dir "/root.csr -signkey " dir "/root.key -out " dir "/root.pem $WIN -sha256 -extfile " dir "/root.ext"
+                "; " keygen " " dir "/leaf.key"
+                "; openssl req -new -key " dir "/leaf.key -out " dir "/leaf.csr -subj /CN=localhost"
+                "; printf 'subjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > " dir "/leaf.ext"
+                "; openssl x509 -req -in " dir "/leaf.csr -CA " dir "/root.pem -CAkey " dir
+                "/root.key -CAcreateserial -out " dir "/leaf.pem $WIN -sha256 -extfile " dir "/leaf.ext")))
+    (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0)))
+
+;; Open a fresh OpenSSL server and test one CA-authenticated handshake.
+(def- connect-server ((dir str) (sni str) (ca str) (chain str)) -> bool (!io !fs-ro !exec)
+  (let* ((args (if (equal chain "")
+                 (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                   "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
+                   "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www")
+                 (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                   "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
+                   "-cert_chain" chain "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"
+                   "-naccept" "1" "-www")))
+         (srv (proc-spawn args)) (port (server-port srv 12))
+         (conn (tls/acr-tls-connect-ca "127.0.0.1" port sni ca)))
+    (if (not (null conn)) (tls/acr-tls-close conn) nil)
+    (proc-wait srv)
+    (not (null conn))))
+
+;; Generate direct ECDSA and RSA-PSS fixtures with OpenSSL, then verify purely in Alien.
+(def- test-public-key-vectors ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((msg "sample")
+         (ec-cmd (cat "set -e; openssl ec -in " dir "/ec/leaf.key -pubout -conv_form uncompressed -outform DER -out "
+                    dir "/ec/pub.der >/dev/null 2>&1; printf sample | openssl dgst -sha256 -sign " dir
+                    "/ec/leaf.key -out " dir "/ec/sig.der"))
+         (rsa-cmd (cat "set -e; openssl rsa -in " dir "/rsa/leaf.key -modulus -noout > " dir
+                     "/rsa/mod.txt; printf sample | openssl dgst -sha256 -sign " dir
+                     "/rsa/leaf.key -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -out " dir "/rsa/pss.sig")))
+    (assert-ok "ECDSA vector generation" (fx= (car (sys-exec (list "/bin/sh" "-c" ec-cmd) "")) 0))
+    (assert-ok "RSA-PSS vector generation" (fx= (car (sys-exec (list "/bin/sh" "-c" rsa-cmd) "")) 0))
+    (let* ((spki (read-file (cat dir "/ec/pub.der"))) (pub (sub spki (fx- (len spki) 65) (len spki)))
+           (sig (read-file (cat dir "/ec/sig.der")))
+           (r-zero (hex "3006020100020101"))
+           (s-n (cat (hex "3026020101022100")
+                  (hex "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")))
+           (off-curve (cat (bytes-byte 4) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)
+                        (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)
+                        (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)))
+           (mod-line (read-file (cat dir "/rsa/mod.txt")))
+           (modulus (hex (sub mod-line 8 (fx- (len mod-line) 1))))
+           (pss (read-file (cat dir "/rsa/pss.sig"))))
+      (assert-ok "ECDSA valid" (tls/ecdsa-p256-verify pub msg sig))
+      (assert-ok "ECDSA tampered" (not (tls/ecdsa-p256-verify pub msg (tamper-last sig))))
+      (assert-ok "ECDSA r=0" (not (tls/ecdsa-p256-verify pub msg r-zero)))
+      (assert-ok "ECDSA s>=n" (not (tls/ecdsa-p256-verify pub msg s-n)))
+      (assert-ok "ECDSA off-curve" (not (tls/ecdsa-p256-verify off-curve msg sig)))
+      (assert-ok "RSA-PSS valid" (tls/rsa-pss-sha256-verify modulus 65537 msg pss))
+      (assert-ok "RSA-PSS tampered" (not (tls/rsa-pss-sha256-verify modulus 65537 msg (tamper-last pss))))
+      (print "  ECDSA-P256 and RSA-PSS vectors: PASS") t)))
+
+;; Build an invalid non-CA intermediate and a leaf signed by it.
+(def- generate-nonca-chain ((dir str) (root-dir str)) -> bool !exec
+  (let ((cmd (cat "set -e; mkdir -m700 " dir
+               "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/int.key"
+               "; openssl req -new -key " dir "/int.key -out " dir "/int.csr -subj /CN=Not-A-CA"
+               "; printf 'basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > " dir "/int.ext"
+               "; openssl x509 -req -in " dir "/int.csr -CA " root-dir "/root.pem -CAkey " root-dir
+               "/root.key -CAcreateserial -out " dir "/int.pem -days 1 -sha256 -extfile " dir "/int.ext"
+               "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/leaf.key"
+               "; openssl req -new -key " dir "/leaf.key -out " dir "/leaf.csr -subj /CN=localhost"
+               "; printf 'subjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\n' > " dir "/leaf.ext"
+               "; openssl x509 -req -in " dir "/leaf.csr -CA " dir "/int.pem -CAkey " dir
+               "/int.key -CAcreateserial -out " dir "/leaf.pem -days 1 -sha256 -extfile " dir "/leaf.ext")))
+    (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0)))
+
+;; Run positive EC/RSA/Ed25519 handshakes and negative PKI cases.
+(def- test-ca-interop ((dir str)) -> bool (!io !fs-ro !exec)
+  (let ((ec (cat dir "/ec")) (rsa (cat dir "/rsa")) (ed (cat dir "/ed")) (bad (cat dir "/bad")))
+    (assert-ok "generate EC chain" (generate-pair ec "ec"))
+    (assert-ok "generate RSA chain" (generate-pair rsa "rsa"))
+    (assert-ok "generate Ed25519 chain" (generate-pair ed "ed"))
+    ;; On OpenSSL < 3.2 (no -not_before), wait 2s once so floor(btime)+floor(uptime) never lags notBefore.
+    (sys-exec (list "/bin/sh" "-c" "openssl x509 -help 2>&1 | grep -q -- -not_before || sleep 2") "")
+    (test-public-key-vectors dir)
+    (assert-ok "ECDSA CA handshake" (connect-server ec "localhost" (cat ec "/root.pem") ""))
+    (assert-ok "RSA CA handshake" (connect-server rsa "localhost" (cat rsa "/root.pem") ""))
+    (assert-ok "Ed25519 CA handshake" (connect-server ed "localhost" (cat ed "/root.pem") ""))
+    (assert-ok "wrong SNI rejected" (not (connect-server ec "wrong.example" (cat ec "/root.pem") "")))
+    (assert-ok "untrusted CA rejected" (not (connect-server ec "localhost" (cat rsa "/root.pem") "")))
+    (assert-ok "generate non-CA intermediate" (generate-nonca-chain bad ec))
+    (assert-ok "non-CA intermediate rejected"
+      (not (connect-server bad "localhost" (cat ec "/root.pem") (cat bad "/int.pem"))))
+    ;; A syntactically valid but already expired copy is generated with a negative validity interval.
+    (let ((expired (sys-exec (list "/bin/sh" "-c"
+                     (cat "set -e; : >" ec "/index.txt; echo 1000 >" ec "/serial; mkdir -p " ec "/newcerts; "
+                       "printf '[ca]\\ndefault_ca=CA_default\\n[CA_default]\\ndatabase=" ec "/index.txt\\nnew_certs_dir=" ec
+                       "/newcerts\\ncertificate=" ec "/root.pem\\nprivate_key=" ec
+                       "/root.key\\nserial=" ec "/serial\\ndefault_md=sha256\\npolicy=policy_any\\nx509_extensions=leaf_ext\\n"
+                       "[policy_any]\\ncommonName=supplied\\n[leaf_ext]\\nsubjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' >"
+                       ec "/ca.cnf; openssl ca -batch -config " ec "/ca.cnf -in " ec "/leaf.csr -out " ec
+                       "/expired.pem -startdate 20000101000000Z -enddate 20010101000000Z")) "")))
+      (if (fx= (car expired) 0)
+        (let ((_save (sys-exec (list "/bin/cp" (cat ec "/leaf.pem") (cat ec "/valid.pem")) ""))
+              (_replace (sys-exec (list "/bin/cp" (cat ec "/expired.pem") (cat ec "/leaf.pem")) "")))
+          (assert-ok "expired certificate rejected" (not (connect-server ec "localhost" (cat ec "/root.pem") "")))
+          (sys-exec (list "/bin/mv" (cat ec "/valid.pem") (cat ec "/leaf.pem")) ""))
+        (error "t28 FAIL: OpenSSL could not generate expired certificate")))
+    (print "  OpenSSL EC/RSA/Ed25519 CA interop and negative PKI: PASS") t))
+
+;; Skip optional external interop cleanly, while pure hostname tests always run.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (test-hostnames)
+  (let ((available (sys-exec (list "/bin/sh" "-c"
+                     "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
+    (if (not (fx= (car available) 0))
+      (print "[SKIP] t28 OpenSSL interop: openssl/timeout/mktemp not found")
+      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-tls-ca.XXXXXXXX") ""))
+             (line (nth 1 mk)) (dir (sub line 0 (fx- (len line) 1))))
+        (assert-ok "private fixture directory" (fx= (car mk) 0))
+        (test-ca-interop dir)
+        (sys-exec (list "/bin/rm" "-rf" dir) ""))))
+  (print "PASS t28_acr_tls_ca_p256") 0)

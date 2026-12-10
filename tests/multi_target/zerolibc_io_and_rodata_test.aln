@@ -1,0 +1,308 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/zerolibc_io_and_rodata_test.aln -- Regression suite for:
+;;;   1. --lib --out-obj with 40+ distinct f64 constants (x86-64, AArch64, Darwin Mach-O)
+;;;   2. Zero-libc --out-elf streaming binary FD I/O + raw mmap buffer builtins on x86-64 & qemu-aarch64
+;;;   3. -O1 == -O2 == GC64K parity and --caps static capability enforcement.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one test assertion into (pass . fail) state and print status line.
+(def- z-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print-err (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Return Alien source containing 42 distinct f64 literals including subnormals and extreme exponents.
+(def- f64-lib-src () -> str
+  (cat
+    "(def test-f64-consts ((x f64)) -> f64\n"
+    (cat
+      "  (let* ((a (f64+ x 0.0))\n"
+      "         (a (f64+ a -0.0))\n"
+      "         (a (f64+ a 1.0))\n"
+      "         (a (f64+ a -1.0))\n"
+      "         (a (f64+ a 2.0))\n"
+      "         (a (f64+ a 4.0))\n"
+      "         (a (f64+ a 16.0))\n"
+      "         (a (f64+ a 256.0))\n"
+      "         (a (f64+ a 65536.0))\n"
+      "         (a (f64+ a 4294967296.0))\n"
+      "         (a (f64+ a 1.8446744073709552e19))\n"
+      "         (a (f64+ a 3.402823669209385e38))\n"
+      "         (a (f64+ a 1.157920892373162e77))\n"
+      "         (a (f64+ a 1.3407807929942597e154))\n"
+      "         (a (f64+ a 0.5))\n"
+      "         (a (f64+ a 0.25))\n"
+      "         (a (f64+ a 0.0625))\n"
+      "         (a (f64+ a 0.00390625))\n"
+      "         (a (f64+ a 1.52587890625e-5))\n"
+      "         (a (f64+ a 2.3283064365386963e-10))\n"
+      "         (a (f64+ a 5.421010862427522e-20))\n"
+      "         (a (f64+ a 2.9387358770557188e-39))\n"
+      "         (a (f64+ a 8.636168555094445e-78))\n"
+      "         (a (f64+ a 7.458340731200207e-155))\n"
+      "         (a (f64+ a 3.141592653589793))\n"
+      "         (a (f64+ a 2.718281828459045))\n"
+      "         (a (f64+ a 1.4142135623730951))\n"
+      "         (a (f64+ a 1.7320508075688772))\n"
+      "         (a (f64+ a 0.6931471805599453))\n"
+      "         (a (f64+ a 2.302585092994046))\n"
+      "         (a (f64+ a 1.0e-308))\n"
+      "         (a (f64+ a 1.0e100))\n"
+      "         (a (f64+ a 2.2250738585072014e-308))\n"
+      "         (a (f64+ a 1.7976931348623157e308))\n"
+      "         (a (f64+ a 4.9e-324))\n"
+      "         (a (f64+ a 123.456))\n"
+      "         (a (f64+ a -987.654))\n"
+      "         (a (f64+ a 0.123456789))\n"
+      "         (a (f64+ a 42.0))\n"
+      "         (a (f64+ a 99.5))\n"
+      "         (a (f64+ a 1001.25))\n"
+      "         (a (f64+ a -0.001)))\n"
+      "    (if (f64= a a) 42.5 0.0)))\n"
+      "(export-c \"test_f64_consts\" test-f64-consts ((x f64)) -> f64)\n")))
+
+;; Return C harness source invoking f64lib_alien_lib_init and test_f64_consts.
+(def- f64-c-main () -> str
+  (cat
+    "#include <stdio.h>\n"
+    "#include <math.h>\n"
+    "extern int f64lib_alien_lib_init(void);\n"
+    "extern double test_f64_consts(double x);\n"
+    "int main(void) {\n"
+    "  int rc = f64lib_alien_lib_init();\n"
+    "  if (rc != 0) { printf(\"INIT_FAIL %d\\n\", rc); return 1; }\n"
+    "  double r = test_f64_consts(1.0);\n"
+    "  if (fabs(r - 42.5) > 1e-12) { printf(\"BAD_VAL %.6f\\n\", r); return 2; }\n"
+    "  printf(\"F64_LIB_OK %.1f\\n\", r);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Return Alien source exercising all 7 zero-libc FD I/O and raw buffer builtins over stdin->stdout.
+(def- pipe-stream-src () -> str
+  (cat
+    "(def- stream-frames ((hdr int) (buf int) (cap i64)) -> i64 (!io !ffi)\n"
+    "  (let ((r (sys-fd-read-exact-ptr 0 hdr 4)))\n"
+    "    (cond\n"
+    "      ((fx= r 0) 0)\n"
+    "      ((fx= r -1) 2)\n"
+    "      ((fx< r 0) 3)\n"
+    "      (t\n"
+    "       (let ((flen (fxand (ffi-read-i64 hdr 0) 4294967295)))\n"
+    "         (if (or (fx< flen 0) (fx> flen cap))\n"
+    "           4\n"
+    "           (let ((r2 (if (fx= flen 0) 0 (sys-fd-read-exact-ptr 0 buf flen))))\n"
+    "             (cond\n"
+    "               ((and (fx> flen 0) (fx= r2 -1)) 2)\n"
+    "               ((and (fx> flen 0) (not (fx= r2 flen))) 2)\n"
+    "               (t\n"
+    "                (if (fx>= flen 8)\n"
+    "                  (let ((w0 (ffi-read-i64 buf 0)))\n"
+    "                    (ffi-write-i64 buf 0 (if (< w0 0) (+ w0 1) (- w0 1)))))\n"
+    "                (let ((w1 (sys-fd-write-ptr 1 hdr 4)))\n"
+    "                  (if (not (fx= w1 4))\n"
+    "                    5\n"
+    "                    (let ((w2 (if (fx= flen 0) 0 (sys-fd-write-ptr 1 buf flen))))\n"
+    "                      (if (not (fx= w2 flen))\n"
+    "                        5\n"
+    "                        (stream-frames hdr buf cap))))))))))))))\n"
+    "(def- run-main () -> i64 (!io !ffi)\n"
+    "  (let* ((cap 2097152)\n"
+    "         (hdr (ffi-alloc-buf 64))\n"
+    "         (buf (ffi-alloc-buf cap))\n"
+    "         (badfd (sys-fd-read-ptr -1 hdr 4))\n"
+    "         (rc (if (fx= badfd -9) (stream-frames hdr buf cap) 9)))\n"
+    "    (ffi-free-buf buf cap)\n"
+    "    (ffi-free-buf hdr 64)\n"
+    "    rc))\n"
+    "(print-err (run-main))\n"))
+
+;; Return Alien source testing sys-fd-read-bytes, sys-fd-write-bytes (both str and u8-vec), and trap guards.
+(def- bytes-io-src () -> str
+  (cat
+    "(def- drain-loop ((acc i64)) -> i64 !io\n"
+    "  (let* ((chunk (sys-fd-read-bytes 0 128))\n"
+    "         (n (u8-vec-len chunk)))\n"
+    "    (if (fx= n 0)\n"
+    "      acc\n"
+    "      (let ((w (sys-fd-write-bytes 1 chunk 0 n)))\n"
+    "        (drain-loop (fx+ acc w))))))\n"
+    "(def- test-all () -> i64 (!io !ffi !try)\n"
+    "  (let* ((w0 (sys-fd-write-bytes 1 \"HDR:\" 0 4))\n"
+    "         (tot (drain-loop 0))\n"
+    "         (e1 (xa-try (lambda () (ffi-alloc-buf 0))))\n"
+    "         (e2 (xa-try (lambda () (ffi-alloc-buf 300000000))))\n"
+    "         (e3 (xa-try (lambda () (ffi-free-buf 0 64))))\n"
+    "         (e4 (xa-try (lambda () (sys-fd-read-ptr 0 0 4))))\n"
+    "         (ok (and (fx= w0 4)\n"
+    "                  (eq (at e1 0) 'err)\n"
+    "                  (eq (at e2 0) 'err)\n"
+    "                  (eq (at e3 0) 'err)\n"
+    "                  (eq (at e4 0) 'err))))\n"
+    "    (if ok tot -1)))\n"
+    "(print-err (test-all))\n"))
+
+;; Run the Python multi-MB chunked pipe harness against `bin` (with optional qemu prefix).
+(def- run-pipe-py ((tmp str) (bin str) (qemu str) (extra-flag str)) -> bool (!io !fs !exec)
+  (let* ((py (cat tmp "/pipe_check.py"))
+         (_w (write-file py
+               (cat
+                 "import os, struct, subprocess, sys, threading\n"
+                 "cmd = [a for a in sys.argv[1:] if a]\n"
+                 "frames = [b'', b'hello', bytes(range(256))*1024, os.urandom(1024*1024), os.urandom(1024*1024 + 17)]\n"
+                 "p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+                 "def w():\n"
+                 "  for f in frames:\n"
+                 "    pkt = struct.pack('<I', len(f)) + f\n"
+                 "    step = 137 if len(f) <= 262144 else 16384\n"
+                 "    for i in range(0, len(pkt), step):\n"
+                 "      p.stdin.write(pkt[i:i+step]); p.stdin.flush()\n"
+                 "  p.stdin.close()\n"
+                 "t = threading.Thread(target=w); t.start()\n"
+                 "out = p.stdout.read(); err = p.stderr.read(); t.join(); rc = p.wait()\n"
+                 "assert rc == 0 and err == b'0\\n', (rc, err)\n"
+                 "pos = 0\n"
+                 "for f in frames:\n"
+                 "  flen, = struct.unpack('<I', out[pos:pos+4]); pos += 4\n"
+                 "  assert flen == len(f)\n"
+                 "  got = out[pos:pos+flen]; pos += flen\n"
+                 "  exp = bytearray(f)\n"
+                 "  if len(exp) >= 8:\n"
+                 "    w0, = struct.unpack('<q', exp[:8])\n"
+                 "    exp[:8] = struct.pack('<q', w0 + 1 if w0 < 0 else w0 - 1)\n"
+                 "  assert got == bytes(exp)\n"
+                 "assert pos == len(out)\n"
+                 "p2 = subprocess.run(cmd, input=b'', capture_output=True)\n"
+                 "assert p2.returncode == 0 and p2.stderr == b'0\\n' and p2.stdout == b''\n"
+                 "p3 = subprocess.run(cmd, input=b'\\x01\\x02', capture_output=True)\n"
+                 "assert p3.returncode == 0 and p3.stderr == b'2\\n'\n"
+                 "p4 = subprocess.run(cmd, input=struct.pack('<I', 100) + b'x'*40, capture_output=True)\n"
+                 "assert p4.returncode == 0 and p4.stderr == b'2\\n'\n")))
+         (args (if (equal qemu "")
+                 (if (equal extra-flag "") (list "/usr/bin/python3" py bin) (list "/usr/bin/python3" py bin "--gc-size" extra-flag))
+                 (list "/usr/bin/python3" py qemu bin)))
+         (r (sys-exec args "")))
+    (fx= (nth 0 r) 0)))
+
+;; Return `t` iff `/usr/bin/python3` exists and is executable (preflight check for the chunked pipe harness).
+(def- has-python3 () -> bool (!io !exec)
+  (let ((r (sys-exec (list "sh" "-c" "test -x /usr/bin/python3") "")))
+    (fx= (nth 0 r) 0)))
+
+;; Find qemu-aarch64 binary path or empty string if absent.
+(def- find-qemu () -> str (!io !exec)
+  (let ((r1 (sys-exec (list "sh" "-c" "test -x /opt/fb-qemu-user/bin/qemu-aarch64 && echo /opt/fb-qemu-user/bin/qemu-aarch64 || command -v qemu-aarch64 || true") "")))
+    (s/trim (nth 1 r1))))
+
+;; Run all regression checks and exit non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((tmp (cat "/tmp/zerolibc_rodata_" (str (sys-time-ns))))
+         (_mk (sys-mkdir tmp))
+         (alien "./build/alien")
+         (qemu (find-qemu))
+         (st (cons 0 0))
+         ;; --- 1. 42-float-constant --lib --out-obj (x86-64, AArch64, Darwin Mach-O) ---
+         (f64-aln (cat tmp "/f64_lib.aln"))
+         (f64-c (cat tmp "/f64_main.c"))
+         (f64-x64-o (cat tmp "/f64_x64.o"))
+         (f64-x64-bin (cat tmp "/f64_x64"))
+         (f64-a64-o (cat tmp "/f64_a64.o"))
+         (f64-mac-o (cat tmp "/f64_mac.o"))
+         (_w1 (write-file f64-aln (f64-lib-src)))
+         (_w2 (write-file f64-c (f64-c-main)))
+         (rx1 (sys-exec (list alien "--file" f64-aln "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-x64-o "-O2") ""))
+         (rx2 (sys-exec (list "gcc" "-O2" f64-c f64-x64-o "-o" f64-x64-bin "-lpthread" "-lm") ""))
+         (rx3 (sys-exec (list f64-x64-bin) ""))
+         (st (z-check st "f64-42-consts-lib-x64-run"
+               (and (fx= (nth 0 rx1) 0) (fx= (nth 0 rx2) 0) (fx= (nth 0 rx3) 0)
+                    (s/contains (nth 1 rx3) "F64_LIB_OK 42.5"))))
+         (ra1 (sys-exec (list alien "--file" f64-aln "--target" "aarch64-linux" "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-a64-o "-O2") ""))
+         (ra2 (sys-exec (list "readelf" "-h" f64-a64-o) ""))
+         (st (z-check st "f64-42-consts-lib-a64-obj"
+               (and (fx= (nth 0 ra1) 0) (fx= (nth 0 ra2) 0) (s/contains (nth 1 ra2) "AArch64"))))
+         (rm1 (sys-exec (list alien "--file" f64-aln "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-mac-o "-O2") ""))
+         (st (z-check st "f64-42-consts-lib-darwin-macho" (fx= (nth 0 rm1) 0)))
+         ;; --- 2. Zero-libc --out-elf pipe streaming (x86-64 -O1/-O2/GC64K + qemu-aarch64) ---
+         (pipe-aln (cat tmp "/pipe_stream.aln"))
+         (pipe-o1 (cat tmp "/pipe_x64_o1"))
+         (pipe-o2 (cat tmp "/pipe_x64_o2"))
+         (pipe-a64 (cat tmp "/pipe_a64_o2"))
+         (_w3 (write-file pipe-aln (pipe-stream-src)))
+         (rp1 (sys-exec (list alien "--file" pipe-aln "--out-elf" pipe-o1 "-O1") ""))
+         (rp2 (sys-exec (list alien "--file" pipe-aln "--out-elf" pipe-o2 "-O2") ""))
+         (rp3 (sys-exec (list alien "--file" pipe-aln "--target" "aarch64-linux" "--out-elf" pipe-a64 "-O2") ""))
+         (have-py (has-python3))
+         (st (if (not have-py)
+               (progn
+                 (print "  [SKIP] zerolibc-pipe-x64-O1: /usr/bin/python3 not found")
+                 (print "  [SKIP] zerolibc-pipe-x64-O2: /usr/bin/python3 not found")
+                 (print "  [SKIP] zerolibc-pipe-x64-GC64K: /usr/bin/python3 not found")
+                 st)
+               (let* ((st (z-check st "zerolibc-pipe-x64-O1" (and (fx= (nth 0 rp1) 0) (run-pipe-py tmp pipe-o1 "" ""))))
+                      (st (z-check st "zerolibc-pipe-x64-O2" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" ""))))
+                      (st (z-check st "zerolibc-pipe-x64-GC64K" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" "65536")))))
+                 st)))
+         (st (cond
+               ((equal qemu "")
+                (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: qemu-aarch64 not found") st))
+               ((not have-py)
+                (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: /usr/bin/python3 not found") st))
+               (t (z-check st "zerolibc-pipe-a64-qemu" (and (fx= (nth 0 rp3) 0) (run-pipe-py tmp pipe-a64 qemu ""))))))
+         ;; --- 3. sys-fd-read-bytes & sys-fd-write-bytes (str + u8-vec) + trap checks ---
+         (bio-aln (cat tmp "/bytes_io.aln"))
+         (bio-x64 (cat tmp "/bytes_io_x64"))
+         (bio-a64 (cat tmp "/bytes_io_a64"))
+         (_w4 (write-file bio-aln (bytes-io-src)))
+         (rb1 (sys-exec (list alien "--file" bio-aln "--out-elf" bio-x64 "-O2") ""))
+         (rb2 (sys-exec (list alien "--file" bio-aln "--target" "aarch64-linux" "--out-elf" bio-a64 "-O2") ""))
+         (rb-x (sys-exec (list bio-x64) "hello-bytes-io-1234567890"))
+         (st (z-check st "sys-fd-bytes-io-x64"
+               (and (fx= (nth 0 rb1) 0) (fx= (nth 0 rb-x) 0)
+                    (equal (nth 1 rb-x) "HDR:hello-bytes-io-1234567890")
+                    (equal (s/trim (nth 2 rb-x)) "25"))))
+         (st (if (equal qemu "")
+               (progn (print "  [SKIP] sys-fd-bytes-io-a64-qemu: qemu-aarch64 not found") st)
+               (let ((rb-a (sys-exec (list qemu bio-a64) "hello-bytes-io-1234567890")))
+                 (z-check st "sys-fd-bytes-io-a64-qemu"
+                   (and (fx= (nth 0 rb2) 0) (fx= (nth 0 rb-a) 0)
+                        (equal (nth 1 rb-a) "HDR:hello-bytes-io-1234567890")
+                        (equal (s/trim (nth 2 rb-a)) "25"))))))
+         ;; --- 3b. First-class funcall references to W4 builtins (xa-air-rt-bclo-table regression) ---
+         (bclo-aln (cat tmp "/bclo_w4.aln"))
+         (bclo-bin (cat tmp "/bclo_w4_bin"))
+         (bclo-a64 (cat tmp "/bclo_w4_a64"))
+         (_wbc (write-file bclo-aln
+                 (cat
+                   "(def- call-alloc ((f (fn (i64) i64)) (n i64)) -> i64 (!ffi !dyn) (funcall f n))\n"
+                   "(def- call-free ((f (fn (i64 i64) any)) (p i64) (n i64)) -> i64 (!ffi !dyn) (funcall f p n) 0)\n"
+                   "(def- call-write ((f (fn (i64 str i64 i64) i64)) (fd i64) (s str)) -> i64 (!io !dyn)\n"
+                   "  (funcall f fd s 0 4))\n"
+                   ;; A first-class sys-fd-write-bytes can reach any fd, so its holder needs `fs-rw` on top of `io`
+                   ;; (only a direct call on a literal stdio fd needs just `io`).
+                   "(def xa-cli-main () -> i64 (!io !fs-rw !ffi !dyn)\n"
+                   "  (let* ((af ffi-alloc-buf)\n"
+                   "         (ff ffi-free-buf)\n"
+                   "         (wf sys-fd-write-bytes)\n"
+                   "         (p (call-alloc af 64))\n"
+                   "         (_w (call-write wf 1 \"BCLO\"))\n"
+                   "         (_f (call-free ff p 64)))\n"
+                   "    0))\n")))
+         (rbc1 (sys-exec (list alien "--file" bclo-aln "--out-elf" bclo-bin "-O2") ""))
+         (rbc2 (sys-exec (list bclo-bin) ""))
+         (st (z-check st "w4-bclo-funcall-x64"
+               (and (fx= (nth 0 rbc1) 0) (fx= (nth 0 rbc2) 0) (equal (nth 1 rbc2) "BCLO"))))
+         (rbc3 (sys-exec (list alien "--file" bclo-aln "--target" "aarch64-linux" "--out-elf" bclo-a64 "-O2") ""))
+         (st (z-check st "w4-bclo-funcall-a64-compile" (fx= (nth 0 rbc3) 0)))
+         ;; --- 4. Static --caps enforcement ---
+         (rc1 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap1") "--caps" "none") ""))
+         (rc2 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap2") "--caps" "io") ""))
+         (rc3 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap3") "--caps" "ffi") ""))
+         (rc4 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap4") "--caps" "io,ffi") ""))
+         (st (z-check st "caps-none-rejects-fd-ptr" (not (fx= (nth 0 rc1) 0))))
+         (st (z-check st "caps-io-rejects-fd-ptr" (not (fx= (nth 0 rc2) 0))))
+         (st (z-check st "caps-ffi-rejects-fd-ptr" (not (fx= (nth 0 rc3) 0))))
+         (st (z-check st "caps-io-ffi-allows-fd-ptr" (fx= (nth 0 rc4) 0)))
+         (_rm (sys-exec (list "rm" "-rf" tmp) "")))
+    (print (cat "zerolibc_io_and_rodata_test: " (str (car st)) " passed, " (str (cdr st)) " failed"))
+    (if (fx= (cdr st) 0) 0 1)))

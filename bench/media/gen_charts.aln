@@ -1,0 +1,1391 @@
+#!/usr/bin/env alien-run
+;;; bench/media/gen_charts.aln -- renders the mobile media benchmark cards and the BENCH:MEDIA block (Section 9.4).
+;;; Usage (from the repository root): bench/media/gen_charts.aln [--check]
+;;; Reads only the checked-in bench/media/results.json (never fetches or re-times) and first validates it: schema
+;;; alien-media-bench/2, exactly the 18 frozen W1 rows in order, every expected arm with a positive median, the
+;;; publication fields, and the oracle evidence. It then writes three Light and Dark width="390" cards of equal height
+;;; (viewBox 386 wide, so the 13.0/13.5/14.5/16.5 px text renders at >= 12.0/12.5/13.4/15.3 px on a 358 px phone
+;;; column; labels and values sit on separate lines, so they cannot collide) under docs/assets/bench/media/, plus the
+;;; generated block between the BENCH:MEDIA markers of docs/benchmarks.md, every caption derived from the results.
+;;; --check regenerates everything in memory and fails on any difference or invalid input.
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; The committed results file.
+(def- results-path () -> str "bench/media/results.json")
+;; The directory of the media cards.
+(def- asset-dir () -> str "docs/assets/bench/media")
+;; The benchmark document that carries the BENCH:MEDIA block.
+(def- doc-path () -> str "docs/benchmarks.md")
+
+;; ------------------------------------------------------------------------------------------------ data
+(def- jget ((m any) (k str)) -> any
+  (if (mapp m) (get m k) nil))
+
+;; The frozen W1 rows with their arms (the same table bench/media/run.aln times).
+(def- expected-rows () -> (list (list str))
+  (list (list "png-decode/photo1080_rgb8" "alien" "libpng" "wuffs") (list "png-decode/photo1080_rgb8_adam7" "alien" "libpng" "wuffs")
+        (list "png-decode/photo12mp_rgb8" "alien" "libpng" "wuffs") (list "png-decode/gray1080_g8" "alien" "libpng" "wuffs")
+        (list "png-decode/sticker1024_rgba8" "alien" "libpng" "wuffs") (list "png-decode/ui840_rgba8" "alien" "libpng" "wuffs")
+        (list "png-decode/ui840_rgb8" "alien" "libpng" "wuffs") (list "png-decode/ui840_pal8" "alien" "libpng" "wuffs")
+        (list "png-encode/photo_1920x1080.rgb" "alien" "libpng") (list "png-encode/sticker_1024x1024.rgba" "alien" "libpng")
+        (list "png-encode/ui_840x630.rgb" "alien" "libpng") (list "png-encode/gray_1920x1080.g8" "alien" "libpng")
+        (list "vp8l-decode/photo1080_ll" "alien" "libwebp") (list "vp8l-decode/sticker1024_ll" "alien" "libwebp")
+        (list "vp8l-decode/ui840_ll" "alien" "libwebp")
+        (list "vp8-decode/photo1080_q75" "alien" "libwebp")
+        (list "vp8l-encode/photo_1920x1080.rgba" "alien" "libwebp-p0" "libwebp-p6")
+        (list "vp8l-encode/sticker_1024x1024.rgba" "alien" "libwebp-p0" "libwebp-p6")
+        (list "vp8l-encode/ui_840x630.rgba" "alien" "libwebp-p0" "libwebp-p6")))
+
+;; "" when the results document is complete, well formed, and consistent, else the first problem.
+(def- validate ((doc any)) -> str !fs-ro
+  (let ((rows (jget doc "rows")) (rounds (jget doc "rounds")) (o (jget doc "oracle")))
+    (cond
+      ((not (equal (jget doc "schema") "alien-media-bench/2")) "schema is not alien-media-bench/2")
+      ((not (vecp rows)) "no rows")
+      ((not (fx= (vec-len rows) 19)) (cat "expected the 19 frozen rows, found " (str (vec-len rows))))
+      ((not (and (fixnump rounds) (fx> rounds 0))) "missing round count")
+      ((not (j/json-bool-p (jget doc "publishable"))) "missing publishable flag")
+      ((not (j/json-bool-p (jget (jget doc "host") "pinned"))) "missing pinning record")
+      ((not (and (stringp (jget (jget doc "source") "commit")) (j/json-bool-p (jget (jget doc "source") "dirty")))) "missing source binding")
+      ((not (equal (j/json-true-p (jget doc "publishable")) (publishable-p doc)))
+       "the publishable flag contradicts the recorded pinning, source, loads, or CVs")
+      ((not (and (vecp (jget o "groups")) (equal (group-ids (jget o "groups") 0 nil) (expected-groups)) (groups-clean (jget o "groups") 0)))
+       "the oracle groups are not exactly the expected eight with their input counts, or one failed")
+      ((not (groups-evidence (jget o "groups") 0)) "an oracle group's records or class tally do not account for its inputs")
+      ((fx> (len (records-bad (jget o "groups") 0 (allowed-classes))) 0) (records-bad (jget o "groups") 0 (allowed-classes)))
+      ((not (equal (fault-names (jget o "fault_tests") 0 nil) (expected-faults))) "the fault tests are not exactly the expected fourteen")
+      ((not (telemetry-ok (jget o "memory_telemetry"))) "the memory telemetry is not one complete record per expected input")
+      ((fx> (len (provenance-missing doc)) 0) (provenance-missing doc))
+      ((fx> (len (rows-bound rows 0)) 0) (rows-bound rows 0))
+      ((fx> (len (fixtures-bound doc)) 0) (fixtures-bound doc))
+      ((not (equal (row-ids (jget doc "report_rows") 0 nil) (expected-report))) "the report-only rows are not the expected inventory")
+      ((not (equal (row-ids (jget doc "reference_rows") 0 nil) (expected-reference))) "the reference rows are not the expected inventory")
+      ((not (phases-ok rows 0)) "a PNG decode row lacks its phase samples and noise terms")
+      ((fx> (len (outputs-bad rows 0 (jget o "encode_output_bytes"))) 0) (outputs-bad rows 0 (jget o "encode_output_bytes")))
+      ((not (and (vecp (jget o "fault_tests")) (fx= (vec-len (jget o "fault_tests")) 14) (all-fault-ok (jget o "fault_tests") 0))) "fault tests are missing")
+      ((not (and (vecp (jget o "memory_telemetry")) (fx> (vec-len (jget o "memory_telemetry")) 0))) "memory telemetry is missing")
+      ((not (and (vecp (jget o "scored_parity")) (fx= (vec-len (jget o "scored_parity")) 38) (parity-complete (jget o "scored_parity") (expected-rows))))
+       "the oracle's scored parity records are missing or not identical")
+      ((fx> (len (validate-extra (jget doc "report_rows") 0 rounds "report")) 0) (validate-extra (jget doc "report_rows") 0 rounds "report"))
+      ((fx> (len (validate-extra (jget doc "reference_rows") 0 rounds "reference")) 0) (validate-extra (jget doc "reference_rows") 0 rounds "reference"))
+      ((fx> (len (validate-w5-camera (jget doc "w5_camera") rounds)) 0) (validate-w5-camera (jget doc "w5_camera") rounds))
+      (t (validate-rows rows 0 (expected-rows) rounds)))))
+
+;; True iff s has exact length n and contains only lowercase hex digits.
+(def- hex-str ((s str) (n i64)) -> bool
+  (and (fx= (len s) n) (hex-str-go s 0 n)))
+
+;; Hex-digit loop for hex-str.
+(def- hex-str-go ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+        (hex-str-go s (fx+ i 1) n)
+        nil))))
+
+;; Validates the Wave 5 camera record (digests, C-path parity, stage & G5 stats recomputed from samples).
+(def- validate-w5-camera ((w5 any) (rounds i64)) -> str
+  (if (not (mapp w5))
+    "missing w5_camera benchmark record"
+    (let* ((st (jget w5 "stages"))
+           (g5 (jget w5 "w5_static_g5"))
+           (eng (jget w5 "wasm32_engines"))
+           (arm-ok (lambda ((a any) (exp-reps i64))
+                     (let ((xs (jget a "samples_ns")) (rm (jget a "round_medians_ns")))
+                       (and (mapp a) (vecp xs) (vecp rm)
+                            (fx= (vec-len xs) (fx* rounds exp-reps))
+                            (fx= (vec-len rm) rounds)
+                            (all-pos xs 0)
+                            (let* ((all (vec-list xs 0 nil))
+                                   (meds (round-meds all exp-reps nil)))
+                              (and (equal meds (vec-list rm 0 nil))
+                                   (equal (jget a "median_ns") (s/median-i64 meds))
+                                   (equal (jget a "samples") (vec-len xs)))))))))
+      (cond
+        ((not (equal (jget w5 "nv21_rgba_c_parity") "identical")) "w5_camera nv21_rgba_c_parity is not identical")
+        ((not (equal (str (jget w5 "nv21_rgba_c_sha256")) "de340d7ecc68fe0f1be20189f2626792f17c21b23192a2c8902cd0db1e9acad6"))
+         "w5_camera nv21_rgba_c_sha256 does not match pinned libyuv C-path digest")
+        ((not (and (mapp st) (mapp g5) (mapp eng))) "w5_camera lacks stages, w5_static_g5, or wasm32_engines")
+        ((not (and (equal (jget g5 "id") "camera/w5_static_1080p_grade_to_720p")
+                   (j/json-true-p (jget g5 "pinned_1core"))
+                   (j/json-true-p (jget g5 "pinned_4core"))
+                   (equal (str (jget g5 "nv21_sha256")) "3a30e1f8803b51c057523bd9df8840a426ee175dc8eaf717d36790a07f7aa337")
+                   (equal (str (jget g5 "lut_sha256")) "60f7913e5a15e1fd1ae09068fc3f4afc086c4f4c0cbf81b718a3b6df92db7e09")
+                   (equal (str (jget g5 "out_sha256")) "0777c96fd03048f7d53f2e8d237d4e678209f789bf45305c6b174d332deb1445")))
+         "w5_camera w5_static_g5 affinity flags or pinned SHA-256 digests are invalid")
+        ((not (and (arm-ok (jget st "nv21-rgba-reused") 15) (arm-ok (jget st "nv21-rgba-fresh") 15)
+                   (arm-ok (jget st "bilinear-720p") 15) (arm-ok (jget st "box-480x270") 15)
+                   (arm-ok (jget st "rgba-gray") 15)
+                   (arm-ok (jget g5 "alien-1core") 3) (arm-ok (jget g5 "alien-4core") 3)))
+         "w5_camera stage or G5 arm statistics do not recompute from samples")
+        ((not (and (equal (str (jget eng "node")) "v24.19.0") (equal (str (jget eng "bun")) "1.3.11")))
+         "w5_camera wasm32_engines does not match pinned node v24.19.0 and bun 1.3.11")
+        (t "")))))
+
+;; True when every frozen row has both an "identical (plain)" and an "identical (sanitized)" oracle parity record.
+(def- parity-complete ((ps (vec any)) (exp (list (list str)))) -> bool
+  (cond ((null exp) t)
+        ((and (has-pair ps (car (car exp)) "identical (plain)" 0) (has-pair ps (car (car exp)) "identical (sanitized)" 0))
+         (parity-complete ps (cdr exp)))
+        (t nil)))
+
+;; True when the vector of [id note] pairs holds exactly [id note] from index i.
+(def- has-pair ((ps (vec any)) (id str) (note str) (i i64)) -> bool
+  (cond ((fx>= i (vec-len ps)) nil)
+        ((let ((x (vec-ref ps i))) (and (vecp x) (fx= (vec-len x) 2) (equal (vec-ref x 0) id) (equal (vec-ref x 1) note))) t)
+        (t (has-pair ps id note (fx+ i 1)))))
+
+;; "" when every report-only or reference row has one load per round and complete arm statistics, else a reason.
+(def- validate-extra ((rs any) (i i64) (rounds i64) (what str)) -> str
+  (cond ((not (vecp rs)) (cat "missing " what " rows"))
+        ((fx>= i (vec-len rs)) "")
+        (t (let* ((r (vec-ref rs i)) (ls (jget r "loads_1min")) (arms (jget r "arms")))
+             (cond ((not (and (vecp ls) (fx= (vec-len ls) rounds))) (cat what " row " (str (jget r "id")) " does not record one load per round"))
+                   ((not (mapp arms)) (cat what " row " (str (jget r "id")) " has no arms"))
+                   ((not (equal (s/sort-strings (map-keys arms)) (s/sort-strings (extra-arms (str (jget r "id")))))) (cat what " row " (str (jget r "id")) " does not have its expected arms"))
+                   ((not (extra-bound r what)) (cat what " row " (str (jget r "id")) " does not carry its own group and input"))
+                   ((fx> (len (validate-arms r (map-keys arms) rounds)) 0) (validate-arms r (map-keys arms) rounds))
+                   (t (validate-extra rs (fx+ i 1) rounds what)))))))
+
+;; The classes a record may carry, with the kind each applies to and its (Alien reference) outcome pair: the base
+;; classes and every class line of the divergence manifest ("class <name> <kind> <alien> <reference> <rule>").
+(def- allowed-classes () -> (list (list str)) !fs-ro
+  (append (list (list "both-accept" "any" "acc" "acc") (list "both-reject" "any" "rej" "rej") (list "both-limit" "any" "rej" "lim"))
+          (class-lines (s/split-lines (read-file "bench/media/divergences.manifest")) nil)))
+
+;; (name kind alien reference) of each class line.
+(def- class-lines ((ls (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond ((null ls) acc)
+        ((s/starts-with (car ls) "class ") (let ((f (s/split-ws (car ls)))) (class-lines (cdr ls) (cons (list (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f)) acc))))
+        (t (class-lines (cdr ls) acc))))
+
+;; The class entry of a name for a kind, or nil.
+(def- class-entry ((cs (list (list str))) (name str) (kind str)) -> any
+  (cond ((null cs) nil)
+        ((and (equal (nth 0 (car cs)) name) (or (equal (nth 1 (car cs)) "any") (equal (nth 1 (car cs)) kind))) (car cs))
+        (t (class-entry (cdr cs) name kind))))
+
+;; The record fields of each kind, as bench/media/classify.aln writes them.
+(def- record-schema ((kind str)) -> (list str)
+  (if (equal kind "png")
+    (list "input_sha256_16" "alien" "libpng_api" "libpng_strict" "libpng_pal_raw" "libpng_end_info" "wuffs" "wuffs_comparison" "class"
+          "alien_error" "libpng_error" "libpng_warnings_total_user_cap_other" "libpng_kept_warnings")
+    (list "input_sha256_16" "alien" "libwebp" "libwebp_cut_at_chunk_end" "class" "alien_error" "libwebp_status")))
+
+;; "" when every group's records follow its kind's schema (field names and record length), carry a 16-hex input digest,
+;; an allowed class consistent with the outcomes (both-accept only where both sides accepted), only both-accept in the
+;; scored and acceptance groups, and in the fixture groups each fixture's manifest class; else the first problem.
+(def- records-bad ((gs (vec any)) (i i64) (classes (list (list str)))) -> str !fs-ro
+  (if (fx>= i (vec-len gs))
+    ""
+    (let* ((g (vec-ref gs i)) (kind (str (jget g "kind"))) (group (str (jget g "group"))) (schema (record-schema kind))
+           (fixes (if (equal group "fixtures") (fixture-rows (s/split-lines (read-file "bench/media/divergences.manifest")) kind (map)) (map)))
+           (bad (cond ((not (equal (vec-list (jget g "record_fields") 0 nil) schema)) "the record fields differ from the schema")
+                      ((not (vecp (jget g "records"))) "the records are missing")
+                      ((not (identities-ok kind group (jget g "records"))) "the records' input digests are not exactly the group's inputs")
+                      ((and (equal group "mutants") (not (fx= (alien-accepts (jget g "records") 0 0) (mutant-accepts kind))))
+                       "the Alien acceptances are not the presubmit suite's ok count")
+                      ((and (equal group "mutants")
+                            (not (equal (hex-of (sha256 (s/join-nonempty (s/sort-strings (outcome-pairs (jget g "records") 0 nil)) "\n")) 0 "") (mutant-outcome-digest kind))))
+                       "the Alien outcomes are not the presubmit suite's per-input outcomes")
+                      ((and (equal kind "png") (not (wuffs-tally-ok (jget g "wuffs") (jget g "records")))) "the Wuffs tally does not count the records' comparisons")
+                      (t (record-loop (jget g "records") 0 kind classes group fixes)))))
+      (if (fx> (len bad) 0) (cat kind "-" group ": " bad) (records-bad gs (fx+ i 1) classes)))))
+
+;; "" when every record of one group is valid, else the first problem.
+(def- record-loop ((recs any) (i i64) (kind str) (classes (list (list str))) (group str) (fixes (map str (list str)))) -> str
+  (if (fx>= i (vec-len recs))
+    ""
+    (let* ((r (vec-ref recs i)) (n (if (equal kind "png") 13 7)) (k (if (equal kind "png") 8 4))
+           (ce (if (and (vecp r) (fx= (vec-len r) n)) (class-entry classes (str (vec-ref r k)) kind) nil)))
+      (cond ((not (and (vecp r) (fx= (vec-len r) n) (all-str r 0))) "a record has the wrong length or a non-string field")
+            ((not (hex16-p (vec-ref r 0))) "a record's input digest is not 16 hexadecimal digits")
+            ((null ce) (cat "a record carries a class that is not declared for " kind ": " (vec-ref r k)))
+            ((not (and (equal (vec-ref r 1) (nth 2 ce)) (equal (vec-ref r 2) (nth 3 ce))))
+             (cat "a " (vec-ref r k) " record's outcomes are not " (nth 2 ce) "/" (nth 3 ce)))
+            ((not (tracks-ok kind r)) "a record has an outcome outside its track's values (a harness outcome is never valid)")
+            ((and (member group (list "scored" "acceptance")) (not (equal (vec-ref r k) "both-accept"))) "a scored or acceptance input is not both-accept")
+            ((and (equal kind "png") (member group (list "scored" "acceptance")) (not (and (equal (vec-ref r 6) "acc") (equal (vec-ref r 7) "compared"))))
+             "a scored or acceptance PNG was not decoded and compared by Wuffs")
+            ((and (equal kind "png") (member group (list "scored" "acceptance"))
+                  (not (and (equal (vec-ref r 3) "acc") (equal (vec-ref r 4) "acc") (equal (vec-ref r 5) "acc"))))
+             "a scored or acceptance PNG was rejected by a libpng track")
+            ((and (equal kind "png") (not (wuffs-label-ok (vec-ref r 2) (vec-ref r 6) (vec-ref r 7)))) "a record's Wuffs comparison contradicts the libpng and Wuffs outcomes")
+            ((and (equal kind "png") (not (warnings-ok (vec-ref r 11) (vec-ref r 12)))) "a record's warning counts do not sum, or its kept warnings contradict them")
+            ((and (equal group "fixtures") (not (equal (fixture-outcomes kind r) (get fixes (vec-ref r 0)))))
+             "a fixture's class or outcomes differ from its manifest row")
+            (t (record-loop recs (fx+ i 1) kind classes group fixes))))))
+
+;; True when a Wuffs comparison label fits the API and Wuffs outcomes: a pixel comparison (or a listed exclusion) only
+;; when both accepted, split when exactly one accepted, and - when neither did.
+(def- wuffs-label-ok ((api str) (wuffs str) (label str)) -> bool
+  (cond ((and (equal api "acc") (equal wuffs "acc")) (member label (list "compared" "excluded-trns" "excluded-layout")))
+        ((or (equal api "acc") (equal wuffs "acc")) (equal label "split"))
+        (t (equal label "-"))))
+
+;; True when the warning counters total,user,cap,other have total = user + cap + other, and kept warnings are listed
+;; exactly when there are warnings.
+(def- warnings-ok ((counts str) (kept str)) -> bool
+  (let ((f (s/split-str counts ",")))
+    (and (fx= (length f) 4)
+         (fx= (s/parse-uint (nth 0 f)) (fx+ (s/parse-uint (nth 1 f)) (fx+ (s/parse-uint (nth 2 f)) (s/parse-uint (nth 3 f)))))
+         (equal (fx= (s/parse-uint (nth 0 f)) 0) (equal kept "-")))))
+
+;; True when every element of v from i is a string.
+(def- all-str ((v (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len v)) t) ((stringp (vec-ref v i)) (all-str v (fx+ i 1))) (t nil)))
+
+;; True when every C track of a record has one of its values: PNG libpng tracks and Wuffs acc/rej/lim, the Wuffs
+;; comparison one of its five labels, and the warning counters four decimal fields; WebP libwebp acc/rej/lim/scap, the
+;; cut track -, acc, or rej, and a decimal status.
+(def- tracks-ok ((kind str) (r (vec any))) -> bool
+  (if (equal kind "png")
+    (and (member (vec-ref r 2) (list "acc" "rej" "lim")) (member (vec-ref r 3) (list "acc" "rej" "lim")) (member (vec-ref r 4) (list "acc" "rej" "lim"))
+         (member (vec-ref r 5) (list "acc" "rej" "lim")) (member (vec-ref r 6) (list "acc" "rej" "lim"))
+         (member (vec-ref r 7) (list "-" "compared" "excluded-trns" "excluded-layout" "split")) (counters-p (vec-ref r 11)))
+    (and (member (vec-ref r 2) (list "acc" "rej" "lim" "scap")) (member (vec-ref r 3) (list "-" "acc" "rej")) (decimal-p (vec-ref r 6) 0))))
+
+;; True when x is four comma-separated decimal fields.
+(def- counters-p ((x str)) -> bool
+  (let ((f (s/split-str x ","))) (and (fx= (length f) 4) (decimal-p (nth 0 f) 0) (decimal-p (nth 1 f) 0) (decimal-p (nth 2 f) 0) (decimal-p (nth 3 f) 0))))
+
+;; True when x is a nonempty run of decimal digits from i.
+(def- decimal-p ((x str) (i i64)) -> bool
+  (cond ((fx= (len x) 0) nil) ((fx>= i (len x)) t) ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (decimal-p x (fx+ i 1))) (t nil)))
+
+;; The class and outcome fields of a record in the manifest's fixture-row order: PNG class, Alien, the four libpng
+;; tracks, and Wuffs; WebP class, Alien, libwebp, and the cut track.
+(def- fixture-outcomes ((kind str) (r (vec any))) -> (list str)
+  (if (equal kind "png")
+    (list (vec-ref r 8) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3) (vec-ref r 4) (vec-ref r 5) (vec-ref r 6))
+    (list (vec-ref r 4) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3))))
+
+;; True when a group's record digests are exactly its inputs: the manifests' fixture, scored, acceptance, and report
+;; digests (each once, no others), or for the mutant groups the frozen digest of the sorted digests of the seeded
+;; presubmit mutants.
+(def- identities-ok ((kind str) (group str) (recs (vec any))) -> bool !fs-ro
+  (let ((got (s/sort-strings (record-digests recs 0 nil))))
+    (if (equal group "mutants")
+      (equal (hex-of (sha256 (s/join-nonempty got "\n")) 0 "") (mutant-set-digest kind))
+      (equal got (s/sort-strings (expected-digests kind group))))))
+
+;; The input digest of every record.
+(def- record-digests ((recs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (vec-len recs)) acc (record-digests recs (fx+ i 1) (cons (str (vec-ref (vec-ref recs i) 0)) acc))))
+
+;; "<16-hex input digest> <Alien outcome>" for every record.
+(def- outcome-pairs ((recs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (vec-len recs)) acc (outcome-pairs recs (fx+ i 1) (cons (cat (str (vec-ref (vec-ref recs i) 0)) " " (str (vec-ref (vec-ref recs i) 1))) acc))))
+
+;; SHA-256 of the newline-joined sorted "<16-hex input digest> <acc|rej>" pairs of a codec's 2,000 presubmit mutants:
+;; Alien's per-input outcomes, which the mutant suites print as outcomes= and the media test runner checks offline.
+(def- mutant-outcome-digest ((kind str)) -> str
+  (if (equal kind "png") "6b5d4db54ab30542a421522096653d0ae7127d9138a2150dd92f73cfe9210471"
+    "6d5514c4fd5e351d4b7fc16291a240031c196623f866d44a1c1930f6106c558a"))
+
+;; The number of records Alien accepted.
+(def- alien-accepts ((recs (vec any)) (i i64) (n i64)) -> i64
+  (if (fx>= i (vec-len recs)) n (alien-accepts recs (fx+ i 1) (if (equal (vec-ref (vec-ref recs i) 1) "acc") (fx+ n 1) n))))
+
+;; Alien's acceptances among the 2,000 presubmit mutants of a codec: the ok= count of the fast-tier suite record
+;; (tests/media/png_mutants_test.aln and vp8l_mutants_test.aln), which the media test runner checks offline.
+(def- mutant-accepts ((kind str)) -> i64
+  (if (equal kind "png") 133 466))
+
+;; True when the Wuffs tally counts exactly the records' comparison labels (every label but -).
+(def- wuffs-tally-ok ((w any) (recs (vec any))) -> bool
+  (let ((got (label-counts recs 0 (map))))
+    (and (mapp w) (equal (s/sort-strings (map-keys w)) (s/sort-strings (map-keys got))) (counts-equal w got (map-keys got)))))
+
+;; Counts of each Wuffs comparison label other than -.
+(def- label-counts ((recs (vec any)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (fx>= i (vec-len recs))
+    acc
+    (let ((l (str (vec-ref (vec-ref recs i) 7))))
+      (label-counts recs (fx+ i 1) (if (equal l "-") acc (put acc l (fx+ 1 (let ((v (get acc l))) (if (fixnump v) v 0)))))))))
+
+;; True when the tally m has the count of got for every key.
+(def- counts-equal ((m any) (got (map str i64)) (ks (list str))) -> bool
+  (cond ((null ks) t) ((equal (jget m (car ks)) (get got (car ks))) (counts-equal m got (cdr ks))) (t nil)))
+
+;; SHA-256 of the newline-joined sorted 16-hex digests of the 2,000 presubmit mutants of a codec. The streams are frozen
+;; by their seeds (tests/media/png_mutants_test.aln, tests/media/vp8l_mutants_test.aln); changing a mutator changes this
+;; value together with the verbatim fixtures.
+(def- mutant-set-digest ((kind str)) -> str
+  (if (equal kind "png") "79d834c0c5dac643b2c8bae6efa219b775e0e9c23b9a120c8fd8cf2b0dd46b43"
+    "65dde20adf2a573ba41167ddad374e07cfbf120c80124ed9c23fc205b58d45e0"))
+
+;; The 16-hex input digests a non-mutant group must hold: the divergence fixtures of its kind, or the scored,
+;; acceptance, or report-only files of fixtures.manifest.
+(def- expected-digests ((kind str) (group str)) -> (list str) !fs-ro
+  (let ((fm (s/split-lines (read-file "bench/media/fixtures.manifest"))))
+    (cond ((equal group "fixtures") (map-keys (fixture-rows (s/split-lines (read-file "bench/media/divergences.manifest")) kind (map))))
+          ((equal group "scored") (manifest-digests fm (scored-files kind (row-bindings) nil) nil))
+          ((equal group "acceptance") (section-digests fm "# The acceptance set" nil nil))
+          ((equal group "report") (section-digests fm "# Report-only" nil nil))
+          (t nil))))
+
+;; The scored decode input files of a kind.
+(def- scored-files ((kind str) (bs (list (list str))) (acc (list str))) -> (list str)
+  (cond ((null bs) acc)
+        ((and (or (equal (nth 1 (car bs)) "png-decode") (equal (nth 1 (car bs)) "vp8l-decode"))
+              (s/ends-with (nth 2 (car bs)) (cat "." (if (equal kind "png") "png" "webp"))))
+         (scored-files kind (cdr bs) (cons (nth 2 (car bs)) acc)))
+        (t (scored-files kind (cdr bs) acc))))
+
+;; The 16-hex digest prefixes of the named files of fixtures.manifest ("sha256  name" lines).
+(def- manifest-digests ((ls (list str)) (names (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((let ((f (s/split-ws (car ls)))) (and (fx= (length f) 2) (member (nth 1 f) names)))
+         (manifest-digests (cdr ls) names (cons (sub (car ls) 0 16) acc)))
+        (t (manifest-digests (cdr ls) names acc))))
+
+;; The 16-hex digest prefixes of the lines of the section that starts with the heading.
+(def- section-digests ((ls (list str)) (heading str) (in bool) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((s/starts-with (car ls) heading) (section-digests (cdr ls) heading t acc))
+        ((s/starts-with (car ls) "#") (section-digests (cdr ls) heading nil acc))
+        ((and in (fx= (length (s/split-ws (car ls))) 2)) (section-digests (cdr ls) heading in (cons (sub (car ls) 0 16) acc)))
+        (t (section-digests (cdr ls) heading in acc))))
+
+;; True when x is 16 lowercase hexadecimal digits.
+(def- hex16-p ((x str)) -> bool
+  (and (fx= (len x) 16) (hex-from x 0)))
+
+;; True when every character of x from i is a lowercase hexadecimal digit.
+(def- hex-from ((x str) (i i64)) -> bool
+  (cond ((fx>= i (len x)) t)
+        ((or (and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (and (fx>= (byte x i) 97) (fx<= (byte x i) 102))) (hex-from x (fx+ i 1)))
+        (t nil)))
+
+;; The first n strings of xs.
+(def- take-strs ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-strs (cdr xs) (fx- n 1)))))
+
+;; xs without its first n strings.
+(def- drop-strs ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-strs (cdr xs) (fx- n 1))))
+
+;; The manifest's fixture rows of one kind, keyed by the first 16 hex digits of each fixture's file digest: the class
+;; and the outcome columns a record carries (PNG Alien, api, strict, pal_raw, end_info, Wuffs; WebP Alien, libwebp,
+;; cut at the padded chunk end).
+(def- fixture-rows ((ls (list str)) (kind str) (acc (map str (list str)))) -> (map str (list str))
+  (cond ((null ls) acc)
+        ((and (s/starts-with (car ls) "fixture ") (s/ends-with (nth 1 (s/split-ws (car ls))) (cat "." kind)))
+         (let ((f (s/split-ws (car ls))))
+           (fixture-rows (cdr ls) kind (put acc (sub (nth (fx- (length f) 1) f) 0 16) (take-strs (drop-strs f 2) (if (equal kind "png") 7 4))))))
+        (t (fixture-rows (cdr ls) kind acc))))
+
+;; True when every group's per-input records and class tally both account for exactly its inputs, and the records'
+;; classes (the field its record_fields names "class") are the tally.
+(def- groups-evidence ((gs (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len gs)) t)
+        ((let* ((g (vec-ref gs i)) (n (jget g "inputs")) (recs (jget g "records")) (cls (jget g "classes"))
+                (k (field-index (jget g "record_fields") "class" 0)))
+           (and (fixnump n) (vecp recs) (fx= (vec-len recs) n) (mapp cls) (fx>= k 0) (fx= (tally-sum cls (map-keys cls) 0) n)
+                (tally-match cls (record-classes recs k 0 (map)) (map-keys cls))))
+         (groups-evidence gs (fx+ i 1)))
+        (t nil)))
+
+;; The index of name in a record_fields vector, or -1.
+(def- field-index ((fs any) (name str) (i i64)) -> i64
+  (cond ((or (not (vecp fs)) (fx>= i (vec-len fs))) -1) ((equal (vec-ref fs i) name) i) (t (field-index fs name (fx+ i 1)))))
+
+;; The sum of a class tally.
+(def- tally-sum ((m any) (ks (list any)) (n i64)) -> i64
+  (if (null ks) n (tally-sum m (cdr ks) (fx+ n (let ((v (jget m (car ks)))) (if (fixnump v) v 1000000000))))))
+
+;; The class tally of a records vector (each record's field k).
+(def- record-classes ((recs (vec any)) (k i64) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (fx>= i (vec-len recs))
+    acc
+    (let* ((r (vec-ref recs i)) (c (if (and (vecp r) (fx> (vec-len r) k)) (str (vec-ref r k)) "?")))
+      (record-classes recs k (fx+ i 1) (put acc c (fx+ 1 (let ((v (get acc c))) (if (fixnump v) v 0))))))))
+
+;; True when two tallies agree on every class of ks (and the record tally has no other class).
+(def- tally-match ((a any) (b (map str i64)) (ks (list any))) -> bool
+  (and (fx= (length ks) (length (map-keys b))) (tally-eq a b ks)))
+
+;; True when a and b agree on each key.
+(def- tally-eq ((a any) (b (map str i64)) (ks (list any))) -> bool
+  (cond ((null ks) t) ((equal (jget a (car ks)) (get b (car ks))) (tally-eq a b (cdr ks))) (t nil)))
+
+;; The second word (the test name) of each FAULT_OK record.
+(def- fault-names ((fs any) (i i64) (acc (list any))) -> (list any)
+  (if (or (not (vecp fs)) (fx>= i (vec-len fs))) (reverse acc)
+    (let ((ws (s/split-ws (str (vec-ref fs i)))))
+      (fault-names fs (fx+ i 1) (cons (if (and (fx>= (length ws) 2) (equal (car ws) "FAULT_OK")) (nth 1 ws) "?") acc)))))
+
+;; The fault tests of Section 9.1, in the order the oracle job runs them.
+(def- expected-faults () -> (list any)
+  (list "precedence" "cap" "cap-normal" "inject" "inject-calloc" "probe-null" "probe-bind" "pngwarn" "pngcap" "pngmixed" "warnheavy" "trnsbound" "asan-abort" "production-scap"))
+
+;; True when the telemetry has one complete record per expected input (Section 7.2 inventory: the 11 scored decode
+;; fixtures, every divergence fixture, 2,000 mutants per codec, every golden vector, 4 acceptance and 18 report-only
+;; inputs, a fragmented-IDAT stream, and the flat-to-strip image).
+(def- telemetry-ok ((ts any)) -> bool !fs-ro
+  (and (vecp ts)
+       (fx= (vec-len ts) (fx+ 11 (fx+ (fixture-total) (fx+ 4000 (fx+ (golden-total) (fx+ 4 (fx+ 18 2)))))))
+       (telemetry-complete ts 0)
+       (equal (s/sort-strings (telemetry-names ts 0 nil)) (s/sort-strings (expected-telemetry)))))
+
+;; The input names of the telemetry records.
+(def- telemetry-names ((ts (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (vec-len ts)) acc (telemetry-names ts (fx+ i 1) (cons (str (jget (vec-ref ts i) "input")) acc))))
+
+;; The input of every telemetry record the oracle job writes: the scored decode inputs, the divergence fixtures, the
+;; 2,000 + 2,000 presubmit mutants, the golden vectors, the acceptance and report-only fixtures, and the two extras.
+(def- expected-telemetry () -> (list str) !fs-ro
+  (let ((fm (s/split-lines (read-file "bench/media/fixtures.manifest"))) (dm (s/split-lines (read-file "bench/media/divergences.manifest"))))
+    (append (prefixed "scored/" (decode-inputs (row-bindings) nil) nil) (prefixed "divergence/" (manifest-fixtures dm nil) nil)
+            (numbered "mutant-png/" ".png" 0 2000 nil) (numbered "mutant-webp/" ".webp" 0 2000 nil)
+            (prefixed "golden/" (golden-files (s/split-lines (read-file "tests/data/media/golden.manifest")) nil) nil)
+            (acceptance-files fm nil) (row-ids-list (expected-report))
+            (list "fragmented-idat/photo1080_small_idat.png" "flat-to-strip/9000x7500_rgba8.png"))))
+
+;; prefix + each name.
+(def- prefixed ((pre str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (prefixed pre (cdr xs) (cons (cat pre (car xs)) acc))))
+
+;; pre + i + suf for i in [i, n).
+(def- numbered ((pre str) (suf str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (numbered pre suf (fx+ i 1) n (cons (cat pre (str i) suf) acc))))
+
+;; The input files of the scored decode rows.
+(def- decode-inputs ((bs (list (list str))) (acc (list str))) -> (list str)
+  (cond ((null bs) acc)
+        ((or (equal (nth 1 (car bs)) "png-decode") (equal (nth 1 (car bs)) "vp8l-decode"))
+         (decode-inputs (cdr bs) (cons (nth 2 (car bs)) acc)))
+        (t (decode-inputs (cdr bs) acc))))
+
+;; The files of the divergence manifest's fixture rows.
+(def- manifest-fixtures ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc) ((s/starts-with (car ls) "fixture ") (manifest-fixtures (cdr ls) (cons (nth 1 (s/split-ws (car ls))) acc))) (t (manifest-fixtures (cdr ls) acc))))
+
+;; The png and webp files of the golden manifest.
+(def- golden-files ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((let ((f (s/split-ws (car ls)))) (and (fx> (length f) 1) (or (equal (car f) "png") (equal (car f) "webp"))))
+         (golden-files (cdr ls) (cons (nth 1 (s/split-ws (car ls))) acc)))
+        (t (golden-files (cdr ls) acc))))
+
+;; The acceptance fixtures of the fixtures manifest.
+(def- acceptance-files ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((let ((f (s/split-ws (car ls)))) (and (fx= (length f) 2) (s/starts-with (nth 1 f) "acceptance/"))) (acceptance-files (cdr ls) (cons (nth 1 (s/split-ws (car ls))) acc)))
+        (t (acceptance-files (cdr ls) acc))))
+
+;; A list of strings from a list of ids.
+(def- row-ids-list ((xs (list any))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (row-ids-list (cdr xs)))))
+
+;; The divergence manifest's fixture rows.
+(def- fixture-total () -> i64 !fs-ro
+  (let ((ls (s/split-lines (read-file "bench/media/divergences.manifest")))) (fx+ (fixture-count ls ".png" 0) (fixture-count ls ".webp" 0))))
+
+;; The golden manifest's vector rows.
+(def- golden-total () -> i64 !fs-ro
+  (golden-rows (s/split-lines (read-file "tests/data/media/golden.manifest")) 0))
+
+;; The png and webp rows of a golden manifest.
+(def- golden-rows ((ls (list str)) (n i64)) -> i64
+  (cond ((null ls) n) ((or (s/starts-with (car ls) "png ") (s/starts-with (car ls) "webp ")) (golden-rows (cdr ls) (fx+ n 1))) (t (golden-rows (cdr ls) n))))
+
+;; True when every telemetry record has its input, an outcome, non-negative counters, and the measurements every
+;; process makes (some allocation and a resident high-water mark for the run and its load-only control).
+(def- telemetry-complete ((ts (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len ts)) t)
+        ((let ((r (vec-ref ts i)))
+           (and (mapp r) (stringp (jget r "input")) (member (jget r "outcome") (list "acc" "rej"))
+                (nonneg r (list "gc_live_bytes" "alloc_bytes" "collections" "vmhwm_kb" "control_vmhwm_kb"))
+                (fx> (jget r "alloc_bytes") 0) (fx> (jget r "vmhwm_kb") 0) (fx> (jget r "control_vmhwm_kb") 0)))
+         (telemetry-complete ts (fx+ i 1)))
+        (t nil)))
+
+;; True when each key of r is a non-negative fixnum.
+(def- nonneg ((r any) (ks (list str))) -> bool
+  (cond ((null ks) t) ((let ((v (jget r (car ks)))) (and (fixnump v) (fx>= v 0))) (nonneg r (cdr ks))) (t nil)))
+
+;; "" when the provenance the claims cite is present (sources with libyuv, toolchain, every arm's settings, the source
+;; trees, the dependency stamps, and the binaries' digests), else the first gap.
+(def- provenance-missing ((doc any)) -> str !fs-ro
+  (let ((srcs (jget doc "sources")) (tc (jget doc "toolchain")) (as (jget doc "arm_settings")) (o (jget doc "oracle")))
+    (cond ((not (and (vecp srcs) (fx= (vec-len srcs) 5))) "results.json lacks its five pinned sources")
+          ((not (and (mapp tc) (stringp (jget tc "cc")) (stringp (jget tc "c_flags")) (stringp (jget tc "alien_flags")))) "results.json lacks the toolchain")
+          ((not (and (mapp as) (all-keys as (list "alien" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6" "libyuv-reused" "libyuv-fresh"))))
+           "results.json lacks an arm's settings")
+          ((and (has-arm-in-rows (jget doc "rows") 0 "alien-p6") (not (and (stringp (jget as "alien-p6")) (fx> (len (str (jget as "alien-p6"))) 0))))
+           "results.json lacks alien-p6 arm settings")
+          ((not (and (stringp (jget (jget doc "source") "lib_tree")) (stringp (jget (jget doc "source") "bench_media_tree")))) "results.json lacks the source trees")
+          ((not (and (mapp (jget o "binding")) (all-strings (jget o "binding") (list "plain_stamp" "san_stamp" "fault_stamp" "libyuv_stamp"))))
+           "results.json lacks the dependency stamps")
+          ((not (and (mapp (jget o "artifacts")) (fx> (length (map-keys (jget o "artifacts"))) 0))) "results.json lacks the binaries' digests")
+          ((not (all-strings tc (list "cc" "c_flags" "alien_flags"))) "results.json's toolchain has a blank field")
+          ((not (all-strings as (list "alien" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6" "libyuv-reused" "libyuv-fresh"))) "results.json has a blank arm setting")
+          ((not (and (all-strings (jget doc "source") (list "commit" "lib_tree" "bench_media_tree")) (hex-from (str (jget (jget doc "source") "commit")) 0)
+                     (fx= (len (str (jget (jget doc "source") "lib_tree"))) 40) (hex-from (str (jget (jget doc "source") "lib_tree")) 0)
+                     (fx= (len (str (jget (jget doc "source") "bench_media_tree"))) 40) (hex-from (str (jget (jget doc "source") "bench_media_tree")) 0)))
+           "results.json's source commit or trees are not hexadecimal object names")
+          ((not (equal (j/encode (jget o "source")) (j/encode (jget doc "source")))) "the oracle job and the timed rows ran from different source trees")
+          ((fx> (len (oracle-scalars o)) 0) (oracle-scalars o))
+          ((not (sources-pinned srcs 0 (pinned-sources))) "results.json's sources are not exactly the pinned sources")
+          ((not (equal (s/sort-strings (map-keys (jget o "artifacts"))) (expected-artifacts))) "results.json's artifact names are not exactly the job's binaries")
+          ((not (all-hex64 (jget o "artifacts") (expected-artifacts))) "an artifact digest is not 64 hexadecimal digits")
+          ((not (fx> (len (jget tc "cc")) 0)) "results.json's toolchain names no compiler")
+          ((not (equal (jget (jget o "binding") "fixtures_manifest") (file-sha "bench/media/fixtures.manifest"))) "the oracle ran against a different fixtures manifest")
+          ((not (equal (jget (jget o "binding") "divergences_manifest") (file-sha "bench/media/divergences.manifest"))) "the oracle ran against a different divergence manifest")
+          (t ""))))
+
+;; "" when the oracle's recorded settings are complete and agree with its stamps, else the first problem: the libwebp
+;; cap equals the cap in the plain and sanitized stamps and covers the in-limit need (1,311,768,576 bytes), the fault
+;; stamp carries the 1 MiB test cap, the utils.c patch digest is 64 hex digits and is the one in every stamp, the
+;; sanitizer compiler and flags are the san stamp's, the process caps add up, and the audit and golden-check results,
+;; the VP8L fixture flags, and the fault-test lines are the job's exact outputs.
+(def- oracle-scalars ((o any)) -> str
+  (let* ((b (jget o "binding")) (cap (jget o "webp_max_allocable_memory")) (patch (jget o "libwebp_utils_patch_sha256"))
+         (pc (jget o "process_caps")) (bound (jget pc "sanitized_bound_mib")))
+    (cond ((not (and (fixnump cap) (fx>= cap 1311768576))) "the recorded libwebp cap is below the largest in-limit need")
+          ((not (and (s/contains (str (jget b "plain_stamp")) (cat " webp-cap=" (str cap) " ")) (s/contains (str (jget b "san_stamp")) (cat " webp-cap=" (str cap) " "))))
+           "the recorded libwebp cap is not the plain and sanitized stamps' cap")
+          ((not (s/contains (str (jget b "fault_stamp")) " webp-cap=1048576 ")) "the fault stamp does not carry the 1 MiB test cap")
+          ((not (and (stringp patch) (fx= (len patch) 64) (hex-from patch 0))) "the utils.c patch digest is not 64 hexadecimal digits")
+          ((not (and (s/contains (str (jget b "plain_stamp")) (cat "utils.c=" patch)) (s/contains (str (jget b "san_stamp")) (cat "utils.c=" patch))
+                     (s/contains (str (jget b "fault_stamp")) (cat "utils.c=" patch))))
+           "a stamp was built from a different utils.c patch")
+          ((not (and (stringp (jget o "sanitizer_cc")) (fx> (len (jget o "sanitizer_cc")) 0)
+                     (s/contains (str (jget b "san_stamp")) (cat "cc=" (s/replace-all (str (jget o "sanitizer_cc")) " " "_") " "))))
+           "the sanitizer compiler is not the san stamp's")
+          ((not (equal (jget o "sanitizer_flags") "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1"))
+           "the sanitizer flags are not the job's")
+          ((not (and (mapp bound) (equal (jget bound "total") (sum-keys bound (list "asan_quarantine" "asan_shadow" "decoder_state" "inputs" "largest_track" "zlib_facts") 0))
+                     (fixnump (jget pc "sanitized_hard_rss_mb")) (fx>= (jget pc "sanitized_hard_rss_mb") (jget bound "total"))
+                     (fixnump (jget pc "timeout_s")) (fx> (jget pc "timeout_s") 0) (fixnump (jget pc "unsanitized_vmem_kib")) (fx> (jget pc "unsanitized_vmem_kib") 0)))
+           "the recorded process caps are incomplete or do not add up")
+          ((not (and (stringp (jget o "allocator_audit")) (s/starts-with (jget o "allocator_audit") "nm audit: only the patched utils.c.o allocates")))
+           "the allocator audit result is missing")
+          ((not (and (equal (jget o "golden_vp8l_labels") "labels verified") (equal (jget o "libyuv_golden") "yuv golden verified")))
+           "a golden check result is missing")
+          ((not (flags-ok (jget o "vp8l_fixture_flags"))) "the VP8L fixture flags are not one complete record per scored VP8L fixture")
+          ((not (equal (vec-list (jget o "fault_tests") 0 nil) (expected-fault-lines))) "the fault-test lines are not the job's exact outputs")
+          (t ""))))
+
+;; The sum of the fixnum values of ks in m (-1 when one is missing).
+(def- sum-keys ((m any) (ks (list str)) (n i64)) -> i64
+  (cond ((null ks) n) ((fixnump (jget m (car ks))) (sum-keys m (cdr ks) (fx+ n (jget m (car ks))))) (t -1)))
+
+;; True when the flags are one record per scored VP8L fixture, in order, each with its counters.
+(def- flags-ok ((fl any)) -> bool
+  (and (vecp fl) (fx= (vec-len fl) 3) (flag-ok (vec-ref fl 0) "photo1080_ll.webp") (flag-ok (vec-ref fl 1) "sticker1024_ll.webp")
+       (flag-ok (vec-ref fl 2) "ui840_ll.webp")))
+
+;; True when one flags record names the fixture and has non-negative counters and a boolean.
+(def- flag-ok ((r any) (name str)) -> bool
+  (and (mapp r) (equal (jget r "fixture") name) (nonneg r (list "color_cache_size" "huffman_groups" "longest_code" "transforms"))
+       (j/json-bool-p (jget r "fast_loop_eligible"))))
+
+;; The exact line each fault test prints, in the job's order (the job fails unless each test prints its line).
+(def- expected-fault-lines () -> (list any)
+  (list "FAULT_OK precedence 6 cases" "FAULT_OK cap outcome=scap refused=1083392 status=1"
+        "FAULT_OK cap-normal fault_512.webp decodes with the normal cap (acc)"
+        "FAULT_OK inject outcome=harness status=1 null_returns=1 cap_refusals=0 hook=WebPSafeMalloc"
+        "FAULT_OK inject-calloc outcome=harness status=1 null_returns=1 cap_refusals=0 hook=WebPSafeCalloc"
+        "FAULT_OK probe-null a NULL at each of the group probe's 28 allocations is flagged as a harness failure"
+        "FAULT_OK probe-bind the diagnostics skip a VP8L chunk after a lossy image chunk and an over-limit VP8L header"
+        "FAULT_OK pngwarn allocation=3 warning=zTXt:_out_of_memory outcome=harness (the decode itself succeeded)"
+        "FAULT_OK pngcap outcome=acc warning=zTXt:_length_exceeds_libpng_limit sha=33464a3b16e36e9846cae9ae7a50d2880bc33c5ab34add3dffc22bfdda9b14df (equal to Alien's decode)"
+        "FAULT_OK pngmixed outcome=rej warning=zTXt:_length_exceeds_libpng_limit error=IDAT:_incorrect_header_check"
+        "FAULT_OK warnheavy gama_warnings=4096 phys_warnings=4096 kept=16 omitted=4080" "FAULT_OK trnsbound limit=2109 rgb8=acc rgb8+tRNS=lim"
+        "FAULT_OK asan-abort an oversized request aborts with AddressSanitizer's allocation-size report, and the oracle job's sanitized-run handler fails the job"
+        "FAULT_OK production-scap the fault-cap oracle's refusal is scratch-limit through the production classifier and fails the scored group"))
+
+;; True when the text contains any of the host path prefixes (scratch, home, and macOS temporary directories).
+(def- host-path-p ((raw str) (ps (list str))) -> bool
+  (cond ((null ps) nil) ((s/contains raw (car ps)) t) (t (host-path-p raw (cdr ps)))))
+
+;; The pinned sources (name url digest), in the job's order; the last is pinned by git commit and by the canonical
+;; SHA-256 of its tracked source files.
+(def- pinned-sources () -> (list (list str))
+  (list (list "zlib 1.3.1" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz" "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c")
+        (list "libpng 1.6.59" "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz" "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5")
+        (list "libwebp 1.6.0" "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz" "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136")
+        (list "Wuffs 0.4.0-alpha.12" "https://raw.githubusercontent.com/google/wuffs/v0.4.0-alpha.12/release/c/wuffs-v0.4.c"
+              "458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d")
+        (list "libyuv (LIBYUV_VERSION 1990)" "https://chromium.googlesource.com/libyuv/libyuv" "71532fdadc99176c54241cc23b54e47d9371104c"
+              "4808a48c2f411464d7704d85c99986239e8ede3ae444aff13ea79a187997cde7")))
+
+;; True when the source records are exactly the pinned sources, in order.
+(def- sources-pinned ((srcs any) (i i64) (pins (list (list str)))) -> bool
+  (cond ((null pins) (and (vecp srcs) (fx= i (vec-len srcs))))
+        ((not (and (vecp srcs) (fx< i (vec-len srcs)))) nil)
+        ((let ((r (vec-ref srcs i)) (p (car pins)))
+           (and (equal (jget r "name") (nth 0 p)) (equal (jget r "url") (nth 1 p))
+                (equal (if (fx< i 4) (jget r "sha256") (jget r "git_commit")) (nth 2 p))
+                (or (fx< i 4) (equal (jget r "tree_sha256") (nth 3 p)))))
+         (sources-pinned srcs (fx+ i 1) (cdr pins)))
+        (t nil)))
+
+;; The binaries whose digests the oracle job records, sorted.
+(def- expected-artifacts () -> (list str)
+  (list "alien_arm" "classify" "fault_asan" "fault_tests" "golden_gen" "media_arms" "media_arms_san" "oracle" "oracle_fault" "oracle_san" "wuffs_arm"
+        "wuffs_arm_san" "yuv_arm"))
+
+;; True when each key of ks maps to 64 lowercase hexadecimal digits.
+(def- all-hex64 ((m any) (ks (list str))) -> bool
+  (cond ((null ks) t) ((let ((v (jget m (car ks)))) (and (stringp v) (fx= (len v) 64) (hex-from v 0))) (all-hex64 m (cdr ks))) (t nil)))
+
+;; The SHA-256 of a file, as lowercase hexadecimal digits.
+(def- file-sha ((path str)) -> str !fs-ro
+  (hex-of (sha256 (read-file path)) 0 ""))
+
+;; Lowercase hexadecimal digits of the bytes of d from i.
+(def- hex-of ((d str) (i i64) (acc str)) -> str
+  (if (fx>= i (len d))
+    acc
+    (hex-of d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1)) (sub "0123456789abcdef" (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))))
+
+;; True when m has every key of ks.
+(def- all-keys ((m any) (ks (list str))) -> bool
+  (cond ((null ks) t) ((stringp (jget m (car ks))) (all-keys m (cdr ks))) (t nil)))
+
+;; True when every key of ks is a nonempty string of m.
+(def- all-strings ((m any) (ks (list str))) -> bool
+  (cond ((null ks) t) ((let ((v (jget m (car ks)))) (and (stringp v) (fx> (len v) 0))) (all-strings m (cdr ks))) (t nil)))
+
+;; The scored rows' frozen (id group input) bindings of bench/media/run.aln.
+(def- row-bindings () -> (list (list str))
+  (list (list "png-decode/photo1080_rgb8" "png-decode" "photo1080_rgb8.png") (list "png-decode/photo1080_rgb8_adam7" "png-decode" "photo1080_rgb8_adam7.png")
+        (list "png-decode/photo12mp_rgb8" "png-decode" "photo12mp_rgb8.png") (list "png-decode/gray1080_g8" "png-decode" "gray1080_g8.png")
+        (list "png-decode/sticker1024_rgba8" "png-decode" "sticker1024_rgba8.png") (list "png-decode/ui840_rgba8" "png-decode" "ui840_rgba8.png")
+        (list "png-decode/ui840_rgb8" "png-decode" "ui840_rgb8.png") (list "png-decode/ui840_pal8" "png-decode" "ui840_pal8.png")
+        (list "png-encode/photo_1920x1080.rgb" "png-encode" "photo_1920x1080.rgb") (list "png-encode/sticker_1024x1024.rgba" "png-encode" "sticker_1024x1024.rgba")
+        (list "png-encode/ui_840x630.rgb" "png-encode" "ui_840x630.rgb") (list "png-encode/gray_1920x1080.g8" "png-encode" "gray_1920x1080.g8")
+        (list "vp8l-decode/photo1080_ll" "vp8l-decode" "photo1080_ll.webp") (list "vp8l-decode/sticker1024_ll" "vp8l-decode" "sticker1024_ll.webp")
+        (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp") (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp")
+        (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba")
+        (list "vp8l-encode/sticker_1024x1024.rgba" "vp8l-encode" "sticker_1024x1024.rgba") (list "vp8l-encode/ui_840x630.rgba" "vp8l-encode" "ui_840x630.rgba")))
+
+;; "" when each scored row has exactly its frozen group and input, else the first mismatch.
+(def- rows-bound ((rows (vec any)) (i i64)) -> str
+  (if (fx>= i (vec-len rows))
+    ""
+    (let ((r (vec-ref rows i)) (b (nth i (row-bindings))))
+      (if (and (equal (jget r "id") (nth 0 b)) (equal (jget r "group") (nth 1 b)) (equal (jget r "input") (nth 2 b)))
+        (rows-bound rows (fx+ i 1))
+        (cat "row " (str (jget r "id")) " is not bound to its frozen group and fixture")))))
+
+;; (kind group inputs) of each oracle group.
+(def- group-ids ((gs (vec any)) (i i64) (acc (list (list any)))) -> (list (list any))
+  (if (fx>= i (vec-len gs)) (reverse acc)
+    (let ((g (vec-ref gs i))) (group-ids gs (fx+ i 1) (cons (list (jget g "kind") (jget g "group") (jget g "inputs")) acc)))))
+
+;; The oracle groups of the W1 job in order, with their input counts (the fixture counts from the divergence manifest).
+(def- expected-groups () -> (list (list any)) !fs-ro
+  (let ((ls (s/split-lines (read-file "bench/media/divergences.manifest"))))
+    (list (list "png" "fixtures" (fixture-count ls ".png" 0)) (list "webp" "fixtures" (fixture-count ls ".webp" 0)) (list "png" "scored" 8)
+          (list "webp" "scored" 3) (list "png" "acceptance" 4) (list "png" "report" 18) (list "png" "mutants" 2000) (list "webp" "mutants" 2000))))
+
+;; The manifest's fixture rows whose file ends with ext.
+(def- fixture-count ((ls (list str)) (ext str) (n i64)) -> i64
+  (cond ((null ls) n)
+        ((and (s/starts-with (car ls) "fixture ") (s/ends-with (nth 1 (s/split-ws (car ls))) ext)) (fixture-count (cdr ls) ext (fx+ n 1)))
+        (t (fixture-count (cdr ls) ext n))))
+
+;; True when every fault-test record is a FAULT_OK line.
+(def- all-fault-ok ((fs (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len fs)) t) ((and (stringp (vec-ref fs i)) (s/starts-with (vec-ref fs i) "FAULT_OK ")) (all-fault-ok fs (fx+ i 1))) (t nil)))
+
+;; "" when results.json's fixture records equal bench/media/fixtures.manifest (name and SHA-256) and every scored row's
+;; input is one of them, else the first problem.
+(def- fixtures-bound ((doc any)) -> str !fs-ro
+  (let* ((fs (jget doc "fixtures")) (want (manifest-pairs (s/split-lines (read-file "bench/media/fixtures.manifest")) nil))
+         (got (fixture-pairs fs 0 nil)))
+    (cond ((not (equal (s/sort-strings got) (s/sort-strings want))) "results.json's fixture digests differ from bench/media/fixtures.manifest")
+          ((not (inputs-listed (jget doc "rows") 0 got)) "a scored row's input is not a pinned fixture")
+          (t ""))))
+
+;; "name sha" strings of a fixtures manifest.
+(def- manifest-pairs ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((or (fx= (len (s/trim (car ls))) 0) (s/starts-with (car ls) "#")) (manifest-pairs (cdr ls) acc))
+        (t (let ((f (s/split-ws (car ls)))) (manifest-pairs (cdr ls) (cons (cat (nth 1 f) " " (nth 0 f)) acc))))))
+
+;; "name sha" strings of results.json's fixture records.
+(def- fixture-pairs ((fs any) (i i64) (acc (list str))) -> (list str)
+  (if (or (not (vecp fs)) (fx>= i (vec-len fs))) acc
+    (fixture-pairs fs (fx+ i 1) (cons (cat (str (jget (vec-ref fs i) "name")) " " (str (jget (vec-ref fs i) "sha256"))) acc))))
+
+;; True when every row's input names a pinned fixture.
+(def- inputs-listed ((rows (vec any)) (i i64) (pairs (list str))) -> bool
+  (cond ((fx>= i (vec-len rows)) t)
+        ((has-name pairs (str (jget (vec-ref rows i) "input"))) (inputs-listed rows (fx+ i 1) pairs))
+        (t nil)))
+
+;; True when some "name sha" string has the given name.
+(def- has-name ((ps (list str)) (nm str)) -> bool
+  (cond ((null ps) nil) ((s/starts-with (car ps) (cat nm " ")) t) (t (has-name (cdr ps) nm))))
+
+;; The arms a report-only or reference row must carry.
+(def- extra-arms ((id str)) -> (list str)
+  (cond ((s/starts-with id "report/") (list "alien" "libpng")) ((s/starts-with id "vp8-decode/") (list "libwebp")) (t (list "libyuv-reused" "libyuv-fresh"))))
+
+;; The ids of a row vector.
+(def- row-ids ((rs any) (i i64) (acc (list any))) -> (list any)
+  (if (or (not (vecp rs)) (fx>= i (vec-len rs))) (reverse acc) (row-ids rs (fx+ i 1) (cons (jget (vec-ref rs i) "id") acc))))
+
+;; The report-only row ids, as bench/media/run.aln times them.
+(def- expected-report () -> (list any) !fs-ro
+  (report-ids (s/split-lines (read-file "bench/media/fixtures.manifest")) nil nil))
+
+;; report/<file> for each manifest line after the report-only heading and before the acceptance heading.
+(def- report-ids ((ls (list str)) (in bool) (acc (list any))) -> (list any)
+  (cond ((null ls) (reverse acc))
+        ((s/starts-with (car ls) "# Report-only") (report-ids (cdr ls) t acc))
+        ((s/starts-with (car ls) "#") (report-ids (cdr ls) nil acc))
+        ((and in (fx> (len (s/trim (car ls))) 0)) (report-ids (cdr ls) in (cons (cat "report/" (nth 1 (s/split-ws (car ls)))) acc)))
+        (t (report-ids (cdr ls) in acc))))
+
+;; The reference row ids, as bench/media/run.aln times them.
+(def- expected-reference () -> (list any)
+  (list "camera/nv21-rgba-1080p" "camera/bilinear-1080p-720p" "camera/box-1080p-480x270" "camera/rgba-gray-1080p"))
+
+;; True when every PNG decode row has positive phase samples and its four phase-noise records.
+(def- phases-ok ((rows (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len rows)) t)
+        ((not (s/starts-with (str (jget (vec-ref rows i) "id")) "png-decode/")) (phases-ok rows (fx+ i 1)))
+        ((let* ((id (str (jget (vec-ref rows i) "id"))) (st (jget (vec-ref rows i) "stages"))
+                (n (cond ((s/starts-with id "png-decode/photo12mp") 3) ((s/starts-with id "png-decode/ui") 21) (t 7))))
+           (and (mapp st) (phase-shape (jget st "total_ns") n) (phase-shape (jget st "inflate_ns") n) (phase-shape (jget st "reconstruct_ns") n)
+                (phase-shape (jget st "crc_whole_file_ns") n) (equal (jget st "composition") "identical")
+                (let ((tt (vec-list (jget st "total_ns") 0 nil)) (ti (vec-list (jget st "inflate_ns") 0 nil)) (tr (vec-list (jget st "reconstruct_ns") 0 nil))
+                      (tc (vec-list (jget st "crc_whole_file_ns") 0 nil)))
+                  (and (equal (jget st "unassigned_median_ns") (fx- (s/median-i64 tt) (fx+ (s/median-i64 ti) (s/median-i64 tr))))
+                       (vecp (jget st "phase_noise")) (fx= (vec-len (jget st "phase_noise")) 4)
+                       (noise-ok (vec-ref (jget st "phase_noise") 0) "total" tt) (noise-ok (vec-ref (jget st "phase_noise") 1) "inflate" ti)
+                       (noise-ok (vec-ref (jget st "phase_noise") 2) "reconstruct" tr) (noise-ok (vec-ref (jget st "phase_noise") 3) "crc_whole_file" tc)))))
+         (phases-ok rows (fx+ i 1)))
+        (t nil)))
+
+;; True when a phase has exactly n positive samples (the row's repetition count).
+(def- phase-shape ((v any) (n i64)) -> bool
+  (and (vecp v) (fx= (vec-len v) n) (all-pos v 0)))
+
+;; True when a phase-noise record is the named phase's median, sample range, and 2%-of-median term of xs.
+(def- noise-ok ((r any) (name str) (xs (list any))) -> bool
+  (and (mapp r) (equal (jget r "phase") name) (equal (jget r "median_ns") (s/median-i64 xs))
+       (equal (jget r "range_ns") (fx- (list-max xs (car xs)) (list-min xs (car xs)))) (equal (jget r "two_percent_ns") (fx/ (fx* (s/median-i64 xs) 2) 100))))
+
+;; The largest of xs, from m.
+(def- list-max ((xs (list any)) (m i64)) -> i64
+  (cond ((null xs) m) ((fx> (car xs) m) (list-max (cdr xs) (car xs))) (t (list-max (cdr xs) m))))
+
+;; The smallest of xs, from m.
+(def- list-min ((xs (list any)) (m i64)) -> i64
+  (cond ((null xs) m) ((fx< (car xs) m) (list-min (cdr xs) (car xs))) (t (list-min (cdr xs) m))))
+
+;; True when every oracle group has inputs and no failures.
+(def- groups-clean ((gs (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len gs)) t)
+        ((let ((g (vec-ref gs i))) (and (fixnump (jget g "inputs")) (fx> (jget g "inputs") 0) (vecp (jget g "failures")) (fx= (vec-len (jget g "failures")) 0)))
+         (groups-clean gs (fx+ i 1)))
+        (t nil)))
+
+;; True iff any row in rows contains arm name k.
+(def- has-arm-in-rows ((rows any) (i i64) (k str)) -> bool
+  (cond
+    ((or (not (vecp rows)) (fx>= i (vec-len rows))) nil)
+    ((let ((arms (jget (vec-ref rows i) "arms"))) (and (mapp arms) (has arms k))) t)
+    (t (has-arm-in-rows rows (fx+ i 1) k))))
+
+;; True iff row arms match expected arms (allowing optional alien-p6 on vp8l-encode/* rows).
+(def- row-arms-match ((id str) (got (list str)) (exp (list str))) -> bool
+  (let ((sg (s/sort-strings got)))
+    (or (equal sg (s/sort-strings exp))
+        (and (s/starts-with id "vp8l-encode/") (equal sg (s/sort-strings (cons "alien-p6" exp)))))))
+
+;; Checks that the results rows are exactly the frozen scored rows, in order, each with both parity records, one load
+;; per round, and complete arm statistics.
+(def- validate-rows ((rows (vec any)) (i i64) (exp (list (list str))) (rounds i64)) -> str
+  (if (null exp)
+    ""
+    (let* ((r (vec-ref rows i)) (par (jget r "parity")) (ls (jget r "loads_1min")))
+      (cond
+        ((not (equal (jget r "id") (car (car exp)))) (cat "row " (str i) " is " (str (jget r "id")) ", expected " (car (car exp))))
+        ((not (and (vecp par) (vec-has par "identical (plain)") (vec-has par "identical (sanitized)"))) (cat (car (car exp)) " lacks plain and sanitized parity"))
+        ((not (and (vecp ls) (fx= (vec-len ls) rounds))) (cat (car (car exp)) " does not record one load per round"))
+        ((not (and (mapp (jget r "arms")) (row-arms-match (car (car exp)) (map-keys (jget r "arms")) (cdr (car exp)))))
+         (cat (car (car exp)) " does not have exactly its expected arms"))
+        (t (let ((bad (validate-arms r (map-keys (jget r "arms")) rounds)))
+             (if (fx> (len bad) 0) bad (validate-rows rows (fx+ i 1) (cdr exp) rounds))))))))
+
+;; "" when every arm's output size is bound to independent evidence, else the first problem: a decode arm's output is
+;; the frozen raster size (width * height * channels * depth / 8), and an encode arm's output is the size of the file
+;; the oracle's parity pass decoded and compared (the job's encode_output_bytes records, identical for the plain and
+;; sanitized passes).
+(def- outputs-bad ((rows (vec any)) (i i64) (enc any)) -> str
+  (if (fx>= i (vec-len rows))
+    ""
+    (let* ((r (vec-ref rows i)) (id (str (jget r "id"))) (arms (jget r "arms"))
+           (want (if (s/ends-with (str (jget r "group")) "-decode") (raster-bytes (frozen-geometry id)) -1))
+           (sizes (if (fx< want 0) (size-record enc id 0) "")))
+      (cond ((and (fx< want 0) (fx= (len sizes) 0)) (cat id ": no parity-checked encoder sizes"))
+            ((not (arm-outputs-ok arms (map-keys arms) want sizes)) (cat id ": an arm's output size is not its parity-checked or frozen size"))
+            (t (outputs-bad rows (fx+ i 1) enc))))))
+
+;; True when each arm's output_bytes is want (decode) or its "arm=bytes" entry of sizes (encode; every arm present).
+(def- arm-outputs-ok ((arms any) (ks (list str)) (want i64) (sizes str)) -> bool
+  (cond ((null ks) (or (fx>= want 0) (fx= (length (s/split-str sizes ",")) (length (map-keys arms)))))
+        ((let ((got (jget (jget arms (car ks)) "output_bytes")))
+           (and (fixnump got) (if (fx>= want 0) (fx= got want) (member (cat (car ks) "=" (str got)) (s/split-str sizes ",")))))
+         (arm-outputs-ok arms (cdr ks) want sizes))
+        (t nil)))
+
+;; The sizes text of a row's encode_output_bytes record, or "".
+(def- size-record ((enc any) (id str) (i i64)) -> str
+  (cond ((not (vecp enc)) "") ((fx>= i (vec-len enc)) "")
+        ((let ((e (vec-ref enc i))) (and (vecp e) (fx= (vec-len e) 2) (equal (vec-ref e 0) id))) (str (vec-ref (vec-ref enc i) 1)))
+        (t (size-record enc id (fx+ i 1)))))
+
+;; The frozen WxHxCHANNELSxDEPTH of a decode row (bench/media/run.aln's scored rows), or "".
+(def- frozen-geometry ((id str)) -> str
+  (let ((g (list (list "png-decode/photo1080_rgb8" "1920x1080x3x8") (list "png-decode/photo1080_rgb8_adam7" "1920x1080x3x8")
+                 (list "png-decode/photo12mp_rgb8" "4032x3024x3x8") (list "png-decode/gray1080_g8" "1920x1080x1x8")
+                 (list "png-decode/sticker1024_rgba8" "1024x1024x4x8") (list "png-decode/ui840_rgba8" "840x630x4x8")
+                 (list "png-decode/ui840_rgb8" "840x630x3x8") (list "png-decode/ui840_pal8" "840x630x3x8")
+                 (list "vp8l-decode/photo1080_ll" "1920x1080x4x8") (list "vp8l-decode/sticker1024_ll" "1024x1024x4x8")
+                 (list "vp8l-decode/ui840_ll" "840x630x4x8") (list "vp8-decode/photo1080_q75" "1920x1080x4x8"))))
+    (lookup-geometry g id)))
+
+;; The geometry of id in the table, or "".
+(def- lookup-geometry ((g (list (list str))) (id str)) -> str
+  (cond ((null g) "") ((equal (nth 0 (car g)) id) (nth 1 (car g))) (t (lookup-geometry (cdr g) id))))
+
+;; The raster bytes of a WxHxCxD geometry (0 for an unknown one, which no output matches).
+(def- raster-bytes ((geo str)) -> i64
+  (let ((f (s/split-str geo "x")))
+    (if (fx= (length f) 4)
+      (fx/ (fx* (fx* (s/parse-uint (nth 0 f)) (s/parse-uint (nth 1 f))) (fx* (s/parse-uint (nth 2 f)) (s/parse-uint (nth 3 f)))) 8)
+      0)))
+
+;; True when the vector holds the string x.
+(def- vec-has ((v (vec any)) (x str)) -> bool
+  (vec-has-from v x 0))
+
+;; True when the vector holds the string x at or after index i.
+(def- vec-has-from ((v (vec any)) (x str) (i i64)) -> bool
+  (cond ((fx>= i (vec-len v)) nil) ((equal (vec-ref v i) x) t) (t (vec-has-from v x (fx+ i 1)))))
+
+;; Checks that a row carries every expected arm whose statistics recompute exactly from its raw samples: the samples
+;; split evenly into the rounds, each round median and the median of the round medians match, the sample and round
+;; ranges match, the CV (population, over every sample) matches to 1e-9, and the output bytes are positive.
+(def- validate-arms ((r any) (arms (list str)) (rounds i64)) -> str
+  (cond
+    ((null arms) "")
+    ((not (let* ((a (jget (jget r "arms") (car arms))) (xs (jget a "samples_ns")) (pr (jget a "samples_per_round")))
+            (and (vecp xs) (fx= (vec-len xs) (fx* rounds (expected-reps r))) (vecp pr) (fx= (vec-len pr) rounds) (all-equal pr 0 (expected-reps r)))))
+     (cat (str (jget r "id")) ": arm " (car arms) " does not have " (str (expected-reps r)) " samples in each round"))
+    ((arm-consistent (jget (jget r "arms") (car arms)) rounds) (validate-arms r (cdr arms) rounds))
+    (t (cat (str (jget r "id")) ": arm " (car arms) " has statistics that do not recompute from its samples"))))
+
+;; True when a report-only or reference row carries the group and input its id names: a report row is group report
+;; with the input after "report/"; a reference row is one of the five fixed (id group input) bindings.
+(def- extra-bound ((r any) (what str)) -> bool
+  (let ((id (str (jget r "id"))) (g (jget r "group")) (f (jget r "input")))
+    (if (equal what "report")
+      (and (equal g "report") (s/starts-with id "report/") (equal f (sub id 7 (len id))))
+      (member (list id (str g) (str f))
+              (list (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp") (list "camera/nv21-rgba-1080p" "camera" "photo_1920x1080.rgb")
+                    (list "camera/bilinear-1080p-720p" "camera" "photo_1920x1080.rgb") (list "camera/box-1080p-480x270" "camera" "photo_1920x1080.rgb")
+                    (list "camera/rgba-gray-1080p" "camera" "photo_1920x1080.rgb"))))))
+
+;; True when every element of v from i equals x.
+(def- all-equal ((v (vec any)) (i i64) (x i64)) -> bool
+  (cond ((fx>= i (vec-len v)) t) ((equal (vec-ref v i) x) (all-equal v (fx+ i 1) x)) (t nil)))
+
+;; The samples per round the runner takes for a row (bench/media/run.aln's group-reps): 15 for the camera rows, 3 for
+;; the 12 MP photo, 21 for the UI and icon inputs, 7 for the other decode and report rows, and 3 otherwise.
+(def- expected-reps ((r any)) -> i64
+  (let ((g (str (jget r "group"))) (f (str (jget r "input"))))
+    (cond ((equal g "camera") 15) ((s/starts-with f "photo12mp") 3) ((or (s/starts-with f "ui") (s/starts-with f "icon")) 21)
+          ((member g (list "png-decode" "vp8l-decode" "report")) 7) (t 3))))
+
+;; True when one arm's recorded statistics equal those recomputed from its samples.
+(def- arm-consistent ((a any) (rounds i64)) -> bool
+  (let ((xs (jget a "samples_ns")) (rm (jget a "round_medians_ns")))
+    (and (mapp a) (vecp xs) (vecp rm) (fx> (vec-len xs) 0) (all-pos xs 0) (fx= (vec-len rm) rounds) (fx= (fxmod (vec-len xs) rounds) 0)
+         (equal (jget a "samples") (vec-len xs)) (fixnump (jget a "output_bytes")) (fx> (jget a "output_bytes") 0)
+         (let* ((all (vec-list xs 0 nil)) (per (fx/ (vec-len xs) rounds)) (meds (round-meds all per nil)))
+           (and (equal meds (vec-list rm 0 nil)) (equal (jget a "median_ns") (s/median-i64 meds))
+                (equal (vec-list (jget a "sample_range_ns") 0 nil) (list (s/min-i64 all) (s/max-i64 all)))
+                (equal (vec-list (jget a "round_median_range_ns") 0 nil) (list (s/min-i64 meds) (s/max-i64 meds)))
+                (let ((cv (jget a "cv"))) (and (or (numberp cv) (f64p cv)) (let ((dv (f64- (f64 cv) (cv-of all)))) (and (not (f64> dv 1.0e-9)) (not (f64< dv -1.0e-9)))))))))))
+
+;; The medians of consecutive groups of per samples.
+(def- round-meds ((xs (list i64)) (per i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (round-meds (drop-n xs per) per (cons (s/median-i64 (take-n xs per nil)) acc))))
+
+;; The first n items of xs.
+(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; xs without its first n items.
+(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; A vector as a list, from index i.
+(def- vec-list ((v any) (i i64) (acc (list any))) -> (list any)
+  (if (or (not (vecp v)) (fx>= i (vec-len v))) (reverse acc) (vec-list v (fx+ i 1) (cons (vec-ref v i) acc))))
+
+;; The coefficient of variation (population) of xs, as bench/media/run.aln records it.
+(def- cv-of ((xs (list i64))) -> f64
+  (let* ((n (f64 (length xs))) (mean (f64/ (f64 (sum-of xs 0)) n)) (var (f64/ (sq-of xs mean 0.0) n)))
+    (if (f64> mean 0.0) (f64/ (f64sqrt var) mean) 0.0)))
+
+;; The sum of xs.
+(def- sum-of ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-of (cdr xs) (fx+ acc (car xs)))))
+
+;; The sum of squared deviations of xs from mean.
+(def- sq-of ((xs (list i64)) (mean f64) (acc f64)) -> f64
+  (if (null xs) acc (sq-of (cdr xs) mean (f64+ acc (let ((d (f64- (f64 (car xs)) mean))) (f64* d d))))))
+
+;; True when every element from i is a positive fixnum.
+(def- all-pos ((v (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (vec-len v)) t) ((and (fixnump (vec-ref v i)) (fx> (vec-ref v i) 0)) (all-pos v (fx+ i 1))) (t nil)))
+
+;; The row record with the given id (validated to exist).
+(def- row ((rows (vec any)) (id str) (i i64)) -> any
+  (cond ((fx>= i (vec-len rows)) nil)
+        ((equal (jget (vec-ref rows i) "id") id) (vec-ref rows i))
+        (t (row rows id (fx+ i 1)))))
+
+;; Median milliseconds and output bytes of one arm of a row.
+(def- ms ((r any) (arm str)) -> f64
+  (f64/ (f64 (jget (jget (jget r "arms") arm) "median_ns")) 1000000.0))
+
+;; The encoded size of one arm of an encode row.
+(def- out-bytes ((r any) (arm str)) -> f64
+  (f64 (jget (jget (jget r "arms") arm) "output_bytes")))
+
+;; One and two decimal places.
+(def- f1 ((x f64)) -> str
+  (let* ((t10 (f64->int (f64+ (f64* x 10.0) 0.5))) (w (fx/ t10 10)) (d (fxmod t10 10)))
+    (cat (str w) "." (str d))))
+
+;; Formats x with two decimals.
+(def- f2 ((x f64)) -> str
+  (let* ((t100 (f64->int (f64+ (f64* x 100.0) 0.5))) (w (fx/ t100 100)) (d (fxmod t100 100)))
+    (cat (str w) "." (if (fx< d 10) "0" "") (str d))))
+
+;; ------------------------------------------------------------------------------------------------ SVG
+(struct Theme (bg str) (stroke str) (title str) (sub str) (track str) (arm1 str) (arm2 str) (arm3 str) (note-bg str)
+  (note-stroke str) (note-fg str))
+
+;; The light theme of the cards.
+(def- light () -> Theme
+  (make-theme "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#475569" "#0284c7" "#f1f5f9" "#cbd5e1" "#334155"))
+
+;; The dark theme of the cards.
+(def- dark () -> Theme
+  (make-theme "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d" "#2dd4bf" "#a5b4c3" "#38bdf8" "#1e293b" "#475569" "#cbd5e1"))
+
+;; The bar color of arm k.
+(def- arm-color ((th Theme) (k i64)) -> str
+  (cond ((fx= k 0) (theme-arm1 th)) ((fx= k 1) (theme-arm2 th)) (t (theme-arm3 th))))
+
+;; Escapes x for SVG text.
+(def- esc ((x str)) -> str
+  (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;"))
+
+;; Legend swatches and names, laid out left to right.
+(def- legend ((th Theme) (names (list str)) (k i64) (x f64) (acc str)) -> str
+  (if (null names)
+    acc
+    (legend th (cdr names) (fx+ k 1) (f64+ x (f64+ 34.0 (text-width (car names) 13.0 t)))
+            (cat acc "  <rect x=\"" (f1 x) "\" y=\"59.0\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\"" (arm-color th k) "\"/>\n"
+                 "  <text x=\"" (f1 (f64+ x 14.0)) "\" y=\"68.0\" font-size=\"13.0\" font-weight=\"" (if (fx= k 0) "700" "600")
+                 "\" fill=\"" (if (fx= k 0) (theme-title th) (theme-sub th)) "\">" (esc (car names)) "</text>\n"))))
+
+;; One card row: a label, the value text, an optional second value line (encode sizes), and the times that size its bars.
+(struct Row (label str) (text (list str)) (text2 (list str)) (vals (list f64)))
+
+;; Height of one row: label and value lines (and the second value line when present), then the bars.
+(def- row-height ((r Row)) -> f64
+  (f64+ (if (null (row-text2 r)) 36.0 54.0) (f64* 9.0 (f64 (length (row-vals r))))))
+
+;; DejaVu Sans advance widths (units of 1/2048 em) of ASCII 32..126, regular and bold: the widest of the required
+;; fallback fonts (Liberation Sans is narrower), from the fonts' hmtx tables.
+(def- dejavu-regular () -> (vec i64)
+  (vec
+   651 821 942 1716 1303 1946 1597 563 799 799 1024 1716 651 739 651 690 1303 1303 1303 1303 1303 1303 1303 1303 1303
+   1303 690 690 1716 1716 1716 1087 2048 1401 1405 1430 1577 1294 1178 1587 1540 604 604 1343 1141 1767 1532 1612
+   1235 1612 1423 1300 1251 1499 1401 2025 1403 1251 1403 799 690 799 1716 1024 1024 1255 1300 1126 1300 1260 721
+   1300 1298 569 569 1186 569 1995 1298 1253 1300 1300 842 1067 803 1298 1212 1675 1212 1212 1075 1303 690 1303 1716))
+
+;; The bold table (font-weight 600 and 700 render bold).
+(def- dejavu-bold () -> (vec i64)
+  (vec
+   713 934 1067 1716 1425 2052 1786 627 936 936 1071 1716 778 850 778 748 1425 1425 1425 1425 1425 1425 1425 1425
+   1425 1425 819 819 1716 1716 1716 1188 2048 1585 1561 1503 1700 1399 1399 1681 1714 762 762 1587 1305 2038 1714
+   1741 1501 1741 1577 1475 1397 1663 1585 2259 1579 1483 1485 936 748 936 1716 1024 1024 1382 1466 1214 1466 1389
+   891 1466 1458 702 702 1362 702 2134 1458 1407 1466 1466 1010 1219 979 1458 1335 1892 1321 1335 1192 1458 748 1458
+   1716))
+
+;; The rendered width of s at font size fs in DejaVu Sans (bold when bold): ASCII from the tables; a multibyte UTF-8
+;; character (the middle dot) counts as 778 units, the bold middle dot, and continuation bytes count nothing.
+(def- text-width ((s str) (fs f64) (bold bool)) -> f64
+  (f64* (f64/ (f64 (units s 0 (if bold (dejavu-bold) (dejavu-regular)) 0)) 2048.0) fs))
+
+;; The advance units of s from byte i.
+(def- units ((s str) (i i64) (tab (vec i64)) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((b (byte s i)))
+      (units s (fx+ i 1) tab
+             (cond ((and (fx>= b 32) (fx<= b 126)) (fx+ acc (vec-ref tab (fx- b 32)))) ((fx>= b 192) (fx+ acc 778)) (t acc))))))
+
+;; The plain text of a values line ("a vs b / c").
+(def- values-text ((texts (list str)) (k i64) (acc str)) -> str
+  (if (null texts) acc (values-text (cdr texts) (fx+ k 1) (cat acc (cond ((fx= k 0) "") ((fx= k 1) " vs ") (t " / ")) (car texts)))))
+
+;; "" when every text of the rows fits inside the card's 354-pixel content width in DejaVu Sans, else the first overflow.
+(def- overflow ((rs (list Row))) -> str
+  (cond ((null rs) "")
+        ((f64> (text-width (row-label (car rs)) 14.5 t) 354.0) (cat "label overflows the card: " (row-label (car rs))))
+        ((f64> (text-width (values-text (row-text (car rs)) 0 "") 14.5 t) 354.0) (cat "value line overflows the card: " (row-label (car rs))))
+        ((f64> (text-width (values-text (row-text2 (car rs)) 0 "") 14.5 t) 354.0) (cat "size line overflows the card: " (row-label (car rs))))
+        (t (overflow (cdr rs)))))
+
+;; The value line: the Alien value bold, then the references.
+(def- values-line ((th Theme) (texts (list str)) (k i64) (acc str)) -> str
+  (if (null texts)
+    acc
+    (values-line th (cdr texts) (fx+ k 1)
+                 (cat acc (cond ((fx= k 0) "") ((fx= k 1) " vs ") (t " / "))
+                      "<tspan font-weight=\"" (if (fx= k 0) "700" "600") "\" fill=\"" (arm-color th k) "\">" (esc (car texts)) "</tspan>"))))
+
+;; The maximum of xs and m.
+(def- max-f64 ((xs (list f64)) (m f64)) -> f64
+  (if (null xs) m (max-f64 (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+
+;; Bars of one row, each scaled to the row's slowest arm (lower is better).
+(def- bars ((th Theme) (vals (list f64)) (mx f64) (k i64) (y f64) (acc str)) -> str
+  (if (null vals)
+    acc
+    (bars th (cdr vals) mx (fx+ k 1) (f64+ y 9.0)
+          (cat acc "  <rect x=\"16.0\" y=\"" (f1 y) "\" width=\"354.0\" height=\"7.0\" rx=\"3\" fill=\"" (theme-track th) "\"/>\n"
+               "  <rect x=\"16.0\" y=\"" (f1 y) "\" width=\"" (f1 (if (f64> mx 0.0) (f64* 354.0 (f64/ (car vals) mx)) 0.0))
+               "\" height=\"7.0\" rx=\"3\" fill=\"" (arm-color th k) "\"/>\n"))))
+
+;; Height of the rows block.
+(def- rows-height ((rs (list Row)) (h f64)) -> f64
+  (if (null rs) h (rows-height (cdr rs) (f64+ h (row-height (car rs))))))
+
+;; Rows from y: the label line, the value line below it, then the bars.
+(def- rows-svg ((th Theme) (rs (list Row)) (y f64) (acc str)) -> str
+  (if (null rs)
+    acc
+    (let* ((r (car rs)) (two (not (null (row-text2 r)))))
+      (rows-svg th (cdr rs) (f64+ y (row-height r))
+                (cat acc "  <text x=\"16.0\" y=\"" (f1 y) "\" font-size=\"14.5\" font-weight=\"700\" fill=\"" (theme-title th) "\">"
+                     (esc (row-label r)) "</text>\n"
+                     "  <text x=\"16.0\" y=\"" (f1 (f64+ y 18.0)) "\" font-size=\"14.5\" font-weight=\"500\" fill=\"" (theme-sub th) "\">"
+                     (values-line th (row-text r) 0 "") "</text>\n"
+                     (if two
+                       (cat "  <text x=\"16.0\" y=\"" (f1 (f64+ y 36.0)) "\" font-size=\"14.5\" font-weight=\"500\" fill=\"" (theme-sub th) "\">"
+                            (values-line th (row-text2 r) 0 "") "</text>\n")
+                       "")
+                     (bars th (row-vals r) (max-f64 (row-vals r) 0.0) 0 (f64+ y (if two 42.5 24.5)) ""))))))
+
+;; The natural height of a card.
+(def- card-height ((rs (list Row))) -> f64
+  (f64+ 98.0 (f64+ 12.0 (f64+ (rows-height rs 0.0) 56.0))))
+
+;; A complete card of height h (at least its natural height).
+(def- card ((th Theme) (title str) (sub1 str) (sub2 str) (names (list str)) (rs (list Row)) (note str) (h f64)) -> str
+  (let ((note-y (f64- h 52.0)))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str (f64->int h)) "\" width=\"390\" height=\"" (str (f64->int h))
+         "\" role=\"img\" aria-label=\"" (esc title) "\">\n"
+         "  <title>" (esc title) "</title>\n"
+         "  <desc>" (esc (cat title ": " sub1 ". " sub2 ". " note)) "</desc>\n"
+         "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (f1 (f64- h 4.0)) "\" rx=\"10\" fill=\"" (theme-bg th) "\" stroke=\""
+         (theme-stroke th) "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-title th) "\">" (esc title) "</text>\n"
+         "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" (theme-sub th) "\">" (esc sub1) "</text>\n"
+         (legend th names 0 16.0 "")
+         "  <text x=\"16.0\" y=\"88.0\" font-size=\"13.5\" fill=\"" (theme-sub th) "\">" (esc sub2) "</text>\n"
+         (rows-svg th rs 110.0 "")
+         "  <rect x=\"16.0\" y=\"" (f1 note-y) "\" width=\"354.0\" height=\"36.0\" rx=\"6\" fill=\"" (theme-note-bg th) "\" stroke=\""
+         (theme-note-stroke th) "\" stroke-width=\"0.9\"/>\n"
+         "  <text x=\"193.0\" y=\"" (f1 (f64+ note-y 23.0)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+         (theme-note-fg th) "\">" (esc note) "</text>\n"
+         "</svg>\n")))
+
+;; ------------------------------------------------------------------------------------------------ cards
+;; Timing rows of a group: label, "a vs b / c" in ms, bar times.
+(def- time-rows ((rows (vec any)) (ids (list (list str))) (acc (list Row))) -> (list Row)
+  (if (null ids)
+    (reverse acc)
+    (let* ((r (row rows (car (car ids)) 0)) (arms (cdr (car ids))) (vals (arm-ms r arms nil)))
+      (time-rows rows (cdr ids) (cons (make-row (short-label (car (car ids))) (fmt-ms vals nil) nil vals) acc)))))
+
+;; The reported milliseconds of each arm of a row.
+(def- arm-ms ((r any) (arms (list str)) (acc (list f64))) -> (list f64)
+  (if (null arms) (reverse acc) (arm-ms r (cdr arms) (cons (ms r (car arms)) acc))))
+
+;; Formats milliseconds for bar labels.
+(def- fmt-ms ((vals (list f64)) (acc (list str))) -> (list str)
+  (if (null vals) (reverse acc) (fmt-ms (cdr vals) (cons (cat (f1 (car vals)) " ms") acc))))
+
+;; "png-decode/photo1080_rgb8" -> "photo1080_rgb8".
+(def- short-label ((id str)) -> str
+  (let ((i (s/index-of id "/"))) (if (fx< i 0) id (sub id (fx+ i 1) (len id)))))
+
+;; VP8L encode rows: the times on the value line and the output sizes on a second line.
+(def- encode-rows ((rows (vec any)) (ids (list (list str))) (acc (list Row))) -> (list Row)
+  (if (null ids)
+    (reverse acc)
+    (let* ((r (row rows (car (car ids)) 0)) (arms (cdr (car ids))) (vals (arm-ms r arms nil)))
+      (encode-rows rows (cdr ids) (cons (make-row (cat "encode " (short-label (car (car ids)))) (fmt-ms vals nil) (size-texts r arms nil) vals) acc)))))
+
+;; The encoded-size labels of an encode row.
+(def- size-texts ((r any) (arms (list str)) (acc (list str))) -> (list str)
+  (if (null arms) (reverse acc)
+    (size-texts r (cdr arms) (cons (cat (f2 (f64/ (out-bytes r (car arms)) 1000000.0)) " MB") acc))))
+
+;; Smallest and largest ratio of arm a over arm b across rows.
+(def- ratio-range ((rows (vec any)) (ids (list str)) (a str) (b str) (lo f64) (hi f64) (use-bytes bool)) -> (pair f64 f64)
+  (if (null ids)
+    (cons lo hi)
+    (let* ((r (row rows (car ids) 0))
+           (q (if use-bytes (f64/ (out-bytes r a) (out-bytes r b)) (f64/ (ms r a) (ms r b)))))
+      (ratio-range rows (cdr ids) a b (if (f64< q lo) q lo) (if (f64> q hi) q hi) use-bytes))))
+
+;; The row ids of xs that start with pfx.
+(def- ids-of ((xs (list (list str))) (pfx str) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((s/starts-with (car (car xs)) pfx) (ids-of (cdr xs) pfx (cons (car (car xs)) acc))) (t (ids-of (cdr xs) pfx acc))))
+
+;; The rows of xs whose id starts with pfx.
+(def- rows-with ((xs (list (list str))) (pfx str) (acc (list (list str)))) -> (list (list str))
+  (cond ((null xs) (reverse acc)) ((s/starts-with (car (car xs)) pfx) (rows-with (cdr xs) pfx (cons (car xs) acc))) (t (rows-with (cdr xs) pfx acc))))
+
+;; The card form of the status (it must fit one card line): "publishable (Section 9.3)" or the failed conditions as
+;; counts, for example "exploratory: load 18/18, CV 12/18".
+(def- card-status ((doc any)) -> str
+  (let* ((rows (jget doc "rows")) (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
+         (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0))
+         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0)))
+    (if (publishable-p doc)
+      "publishable (Section 9.3)"
+      (cat "exploratory: "
+           (s/join-nonempty (list (if pinned "" "unpinned") (if (j/json-true-p (jget (jget doc "source") "dirty")) "dirty tree" "")
+                                  (if (fx> loaded 0) (cat "load " (str loaded) "/19") "") (if (fx> noisy 0) (cat "CV " (str noisy) "/19") ""))
+                            ", ")))))
+
+;; "" when the card's fixed texts fit (title, subtitles, note, and legend, measured like the rows), else the first
+;; overflow.
+(def- card-overflow ((c (list any)) (st str)) -> str
+  (cond ((f64> (text-width (nth 1 c) 16.5 t) 354.0) (cat "title overflows the card: " (nth 1 c)))
+        ((f64> (text-width (nth 2 c) 13.5 nil) 354.0) (cat "subtitle overflows the card: " (nth 2 c)))
+        ((f64> (text-width st 13.5 nil) 354.0) (cat "status overflows the card: " st))
+        ((f64> (text-width (nth 5 c) 13.5 t) 340.0) (cat "note overflows the card: " (nth 5 c)))
+        ((f64> (legend-end (nth 3 c) 16.0) 370.0) (cat "legend overflows the card: " (nth 0 c)))
+        (t "")))
+
+;; The right end of the legend's last text: each entry is a 14-pixel swatch and gap and its text, with 20 pixels between
+;; entries.
+(def- legend-end ((names (list str)) (x f64)) -> f64
+  (cond ((null names) x)
+        ((null (cdr names)) (f64+ x (f64+ 14.0 (text-width (car names) 13.0 t))))
+        (t (legend-end (cdr names) (f64+ x (f64+ 34.0 (text-width (car names) 13.0 t)))))))
+
+;; The Section 9.3 publication rule, derived from the recorded data: verified pinning, a clean source tree, every
+;; round's load below 10% of the CPUs, and every arm's CV below 3%.
+(def- publishable-p ((doc any)) -> bool
+  (let* ((rows (jget doc "rows")) (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0)))
+    (and (j/json-true-p (jget (jget doc "host") "pinned")) (not (j/json-true-p (jget (jget doc "source") "dirty")))
+         (fx= (loaded-rows rows 0 cap 0) 0) (fx= (noisy-rows rows 0 0) 0))))
+
+;; Counts rows with an arm whose CV is at least 3%.
+(def- noisy-rows ((rows (vec any)) (i i64) (n i64)) -> i64
+  (if (fx>= i (vec-len rows))
+    n
+    (noisy-rows rows (fx+ i 1) (if (any-noisy (jget (vec-ref rows i) "arms") (map-keys (jget (vec-ref rows i) "arms"))) (fx+ n 1) n))))
+
+;; True when any arm of ks has a CV of at least 3%.
+(def- any-noisy ((arms any) (ks (list str))) -> bool
+  (cond ((null ks) nil)
+        ((let ((cv (jget (jget arms (car ks)) "cv"))) (and (or (numberp cv) (f64p cv)) (not (f64< (f64 cv) 0.03)))) t)
+        (t (any-noisy arms (cdr ks)))))
+
+;; Counts rows with a round whose load is at or above cap.
+(def- loaded-rows ((rows (vec any)) (i i64) (cap f64) (n i64)) -> i64
+  (if (fx>= i (vec-len rows))
+    n
+    (loaded-rows rows (fx+ i 1) cap (if (load-over (jget (vec-ref rows i) "loads_1min") 0 cap) (fx+ n 1) n))))
+
+;; True when any round load from index i is at or above cap.
+(def- load-over ((ls any) (i i64) (cap f64)) -> bool
+  (cond ((or (not (vecp ls)) (fx>= i (vec-len ls))) nil)
+        ((let ((v (car (parse-lisp (str (vec-ref ls i)))))) (not (and (or (numberp v) (f64p v)) (f64< (f64 v) cap)))) t)
+        (t (load-over ls (fx+ i 1) cap))))
+
+;; Every (path contents) pair the generator owns.
+(def- outputs ((doc any)) -> (list (list str)) !fs-ro
+  (let* ((rows (jget doc "rows"))
+         (st (card-status doc))
+         (exp (expected-rows))
+         (dec (time-rows rows (rows-with exp "png-decode/" nil) nil))
+         (enc (time-rows rows (rows-with exp "png-encode/" nil) nil))
+         (vrows (append (time-rows rows (rows-with exp "vp8l-decode/" nil) nil) (encode-rows rows (rows-with exp "vp8l-encode/" nil) nil)))
+         (dr (ratio-range rows (ids-of exp "png-decode/" nil) "alien" "libpng" 1000000.0 0.0 nil))
+         (er (ratio-range rows (ids-of exp "png-encode/" nil) "alien" "libpng" 1000000.0 0.0 nil))
+         (vr (ratio-range rows (ids-of exp "vp8l-decode/" nil) "alien" "libwebp" 1000000.0 0.0 nil))
+         (vt (ratio-range rows (ids-of exp "vp8l-encode/" nil) "alien" "libwebp-p0" 1000000.0 0.0 nil))
+         (vs (ratio-range rows (ids-of exp "vp8l-encode/" nil) "alien" "libwebp-p0" 1000000.0 0.0 t))
+         (h (max-f64 (list (card-height dec) (card-height enc) (card-height vrows)) 0.0))
+         (_ (let ((o (overflow (append dec (append enc vrows))))) (if (fx> (len o) 0) (error o) nil)))
+         (cards (list (list "media-1" "PNG decode (ms)" "8 scored rows · lower is better" (list "Alien -O2" "libpng 1.6.59" "Wuffs 0.4") dec
+                            (cat "Alien " (f2 (car dr)) "x-" (f2 (cdr dr)) "x the libpng time"))
+                      (list "media-2" "PNG encode (ms)" "level 6, adaptive filters · lower is better" (list "Alien -O2" "libpng 1.6.59") enc
+                            (cat "Alien " (f2 (car er)) "x-" (f2 (cdr er)) "x the libpng time"))
+                      (list "media-3" "Lossless WebP (ms)" "decode; encode, exact = 1 · lower is better" (list "Alien -O2" "libwebp (encode p0)" "p6")
+                            vrows (cat "Alien decode " (f2 (car vr)) "x-" (f2 (cdr vr)) "x the libwebp time")))))
+    (append (card-files (check-cards cards st) st h nil)
+            (list (list (doc-path) (with-block (read-file (doc-path)) (block doc dr er vr vt vs)))))))
+
+;; The cards, after checking that each one's fixed texts fit.
+(def- check-cards ((cards (list (list any))) (st str)) -> (list (list any)) (!try)
+  (progn (check-cards-loop cards st) cards))
+
+;; Fails on the first card whose fixed texts overflow.
+(def- check-cards-loop ((cards (list (list any))) (st str)) -> i64 (!try)
+  (cond ((null cards) 0)
+        ((fx> (len (card-overflow (car cards) st)) 0) (error (card-overflow (car cards) st)))
+        (t (check-cards-loop (cdr cards) st))))
+
+;; Renders the light and dark files of each card.
+(def- card-files ((cards (list (list any))) (st str) (h f64) (acc (list (list str)))) -> (list (list str))
+  (if (null cards)
+    (reverse acc)
+    (let* ((c (car cards)) (base (sh/path-join (asset-dir) (nth 0 c))))
+      (card-files (cdr cards) st h
+                  (cons (list (cat base "-dark.svg") (card (dark) (nth 1 c) (nth 2 c) st (nth 3 c) (nth 4 c) (nth 5 c) h))
+                        (cons (list (cat base "-light.svg") (card (light) (nth 1 c) (nth 2 c) st (nth 3 c) (nth 4 c) (nth 5 c) h)) acc))))))
+
+;; ------------------------------------------------------------------------------------------------ BENCH:MEDIA block
+(def- picture ((name str) (alt str)) -> str
+  (cat "  <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"assets/bench/media/" name "-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"assets/bench/media/"
+       name "-light.svg\"><img src=\"assets/bench/media/" name "-light.svg\" alt=\"" alt "\" width=\"390\"></picture>\n"))
+
+;; Renders the optional Wave 5 camera pipeline and stage summary lines from results.json.
+(def- w5-camera-lines ((doc any)) -> str
+  (let ((w5 (jget doc "w5_camera")))
+    (if (not (mapp w5))
+      ""
+      (let* ((st (jget w5 "stages"))
+             (g5 (jget w5 "w5_static_g5"))
+             (eng (jget w5 "wasm32_engines"))
+             (ms (lambda ((m any)) (f2 (f64/ (f64 (jget m "median_ns")) 1000000.0)))))
+        (cat "- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **"
+             (ms (jget g5 "alien-1core")) " ms** (1 core, serial `media_pipeline`) and **"
+             (ms (jget g5 "alien-4core")) " ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `"
+             (sub (str (jget g5 "out_sha256")) 0 12) "`).\n"
+             "  - 1080p building blocks (1 core, R4 SIMD + pure Alien): `nv21-rgba` **"
+             (ms (jget st "nv21-rgba-reused")) " ms** reused / **"
+             (ms (jget st "nv21-rgba-fresh")) " ms** fresh (`" (str (jget w5 "nv21_rgba_c_parity"))
+             "` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **"
+             (ms (jget st "bilinear-720p")) " ms**, `box-480x270` **"
+             (ms (jget st "box-480x270")) " ms**, `rgba-gray` **"
+             (ms (jget st "rgba-gray")) " ms**.\n"
+             "  - Promoted `wasm32` parity verified on pinned Node `" (str (jget eng "node"))
+             "` and Bun `" (str (jget eng "bun")) "` across all 21 promoted modules + H4 camera demo and 4 cells.\n")))))
+
+;; Renders the BENCH:MEDIA block from the results.
+(def- block ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))) -> str
+  (let ((src (jget doc "source")))
+    (cat "<!-- BENCH:MEDIA:START -->\n<p align=\"center\">\n"
+         (picture "media-1" "Mobile media: PNG decode, Alien vs libpng and Wuffs (ms)")
+         (picture "media-2" "Mobile media: PNG encode, Alien vs libpng (ms)")
+         (picture "media-3" "Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)")
+         "</p>\n\n"
+         "- **Scope:** the frozen 19-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75`).\n"
+         "  - Alien at `-O2`, library tree `" (sub (str (jget src "lib_tree")) 0 12) "`.\n"
+         "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, and libwebp 1.6.0.\n"
+         "  - One " (if (j/json-true-p (jget (jget doc "host") "pinned")) "pinned " "unpinned ") (str (jget (jget doc "host") "cpu_model")) " core, "
+         (str (jget doc "rounds")) " rotated rounds.\n"
+         "  - Every row has identical plain and sanitized parity (bytes and geometry) before timing.\n"
+         "- **PNG decode:** Alien takes **" (f2 (car dr)) "x to " (f2 (cdr dr)) "x** the libpng time across 8 rows.\n"
+         "- **PNG encode:** Alien takes **" (f2 (car er)) "x to " (f2 (cdr er)) "x** the libpng time across 4 rows.\n"
+         "- **Lossless WebP decode:** Alien takes **" (f2 (car vr)) "x to " (f2 (cdr vr)) "x** the libwebp time across 3 rows.\n"
+         "- **Lossy WebP decode (`VP8 `):** Alien takes **"
+         (let ((lr (ratio-range (jget doc "rows") (list "vp8-decode/photo1080_q75") "alien" "libwebp" 1000000.0 0.0 nil))) (f2 (car lr)))
+         "x** the libwebp time on `photo1080_q75` (0-diff YUV + RGBA parity vs SIMD-disabled libwebp 1.6.0).\n"
+         "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
+         "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
+         (w5-camera-lines doc)
+         (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
+           (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
+         "- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).\n"
+         "<!-- BENCH:MEDIA:END -->")))
+
+;; One sub-bullet per failed Section 9.3 condition of an exploratory run.
+(def- status-lines ((doc any)) -> str
+  (let* ((rows (jget doc "rows")) (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
+         (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0))
+         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0)))
+    (cat (if pinned "" "  - CPU pinning was not verified.\n")
+         (if (j/json-true-p (jget (jget doc "source") "dirty")) "  - The source tree was dirty.\n" "")
+         (if (fx> loaded 0) (cat "  - Host load was above 10% in " (str loaded) " of 19 rows.\n") "")
+         (if (fx> noisy 0) (cat "  - The CV was 3% or more in " (str noisy) " of 19 rows.\n") ""))))
+
+;; Replaces the BENCH:MEDIA block of text (which must exist exactly once).
+(def- with-block ((text str) (blk str)) -> str
+  (let ((a (s/index-of text "<!-- BENCH:MEDIA:START -->")) (b (s/index-of text "<!-- BENCH:MEDIA:END -->")))
+    (if (or (fx< a 0) (fx< b a))
+      (error "docs/benchmarks.md has no BENCH:MEDIA block")
+      (cat (sub text 0 a) blk (sub text (fx+ b (len "<!-- BENCH:MEDIA:END -->")) (len text))))))
+
+;; ------------------------------------------------------------------------------------------------ driver
+(def- stale ((outs (list (list str))) (acc (list str))) -> (list str) !fs-ro
+  (if (null outs)
+    (reverse acc)
+    (let ((p (nth 0 (car outs))))
+      (stale (cdr outs) (if (and (sh/file-p p) (equal (read-file p) (nth 1 (car outs)))) acc (cons p acc))))))
+
+;; Writes each generated file.
+(def- write-outs ((outs (list (list str)))) -> i64 !fs
+  (if (null outs) 0 (progn (write-file (nth 0 (car outs)) (nth 1 (car outs))) (write-outs (cdr outs)))))
+
+;; Generates or checks the media cards and the BENCH:MEDIA block; --mutant-sets prints the frozen presubmit mutant
+;; facts the validator binds (the media test runner compares the suites' records with them offline).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (equal (cdr (sys-argv)) (list "--mutant-sets"))
+    (progn (print (cat "MEDIA_MUTANT_SETS png=" (mutant-set-digest "png") "," (str (mutant-accepts "png")) "," (mutant-outcome-digest "png") " webp="
+                       (mutant-set-digest "webp") "," (str (mutant-accepts "webp")) "," (mutant-outcome-digest "webp")))
+           0)
+    (charts-main (cdr (sys-argv)))))
+
+;; The chart modes: generate, --check, or --validate <file>.
+(def- charts-main ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((vpath (if (and (= (length args) 2) (equal (car args) "--validate")) (nth 1 args) ""))
+         (path (if (fx> (len vpath) 0) vpath (results-path)))
+         (raw (read-file path))
+         (r (j/decode raw))
+         (doc (if (eq (car r) 'ok) (cdr r) nil))
+         (bad (cond ((null doc) (cat path " does not parse"))
+                    ((host-path-p raw (list "/tmp/" "/home/" "/Users/" "/var/folders/" "/private/" "/root/")) "results.json records a scratch or home directory path")
+                    (t (validate doc)))))
+    (cond
+      ((fx> (len bad) 0) (progn (print (cat "[FAIL] invalid " path ": " bad)) 1))
+      ((fx> (len vpath) 0) (progn (print "MEDIA_RESULTS_VALID") 0))
+      ((member "--check" args)
+       (let ((st (stale (outputs doc) nil)))
+         (if (null st)
+           (progn (print (cat "MEDIA_CHARTS_OK " (str (length (outputs doc))) " generated files are fresh")) 0)
+           (progn (print (cat "[FAIL] stale media charts (run bench/media/gen_charts.aln): " (s/join-nonempty st " "))) 1))))
+      (t (let ((outs (outputs doc))) (sh/mkdir-p (asset-dir)) (write-outs outs) (print (cat "wrote " (str (length outs)) " files")) 0)))))

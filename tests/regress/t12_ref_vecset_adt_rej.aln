@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6, part 3: the same seal covers ADT values, whose variant tag and field types a raw store
+;; could otherwise contradict.
+(data Tok (Num (n i64)) (Empty))
+(def poison ((o Tok)) -> Tok (vec-set o 1 "NOT-AN-INT"))
+(def main () -> i64 (match (poison (Num 42)) ((Num n) n) (Empty 0)))

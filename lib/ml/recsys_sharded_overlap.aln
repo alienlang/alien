@@ -1,0 +1,719 @@
+;;; lib/ml/recsys_sharded_overlap.aln -- Multi-GPU Sharded RecSys Comm-Compute Overlap Executor
+;;;
+;;; Executes validated 2-stream overlapped (and 1-stream serialized baseline) schedules for
+;;; model-parallel sharded DLRM-V2 across W in {1, 2, 4, ...} GPUs using existing ml.recsys_sharded_4gpu,
+;;; ml.dist_4gpu, and ml.cuda_streams primitives, plus an independent pure FP64 CPU forward reference.
+
+(module ml.recsys_sharded_overlap
+  (import ml.math_pure :as mth)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (import ml.recsys_overlap_sched :as os)
+  (import ml.recsys_sharded_opts :as sopt)
+  (import ml.recsys_sharded_4gpu :as rs4)
+  (export OverlapExecCfg make-overlapexeccfg overlapexeccfg-p
+          overlapexeccfg-dlrm-cfg overlapexeccfg-wire-prec overlapexeccfg-bucket-cap-elems
+          overlapexeccfg-overlapped overlapexeccfg-use-i32-csr overlapexeccfg-use-fused-optim
+          OverlapExec make-overlapexec overlapexec-p
+          overlapexec-sched overlapexec-dlrm overlapexec-rank overlapexec-world-size
+          overlapexec-overlapped
+          OverlapStepStats make-overlapstepstats overlapstepstats-p
+          overlapstepstats-loss overlapstepstats-total-us overlapstepstats-step-us
+          overlapstepstats-steps overlapstepstats-overlapped
+          overlap-exec-cfg-from-dlrm
+          overlap-exec-spec
+          overlap-exec-init!
+          overlap-exec-seed-biases!
+          overlap-exec-step!
+          overlap-exec-read-loss!
+          overlap-exec-train-n!
+          overlap-exec-dump-dense!
+          overlap-exec-dump-dense-grads!
+          overlap-exec-dump-tables!
+          overlap-exec-free!
+          dlrm-cpu-fp64-fwd-loss
+          dlrm-cpu-fp64-step1-ref
+          dlrm-cpu-fp64-step1-grads)
+
+  ;; Configuration for executing a sharded RecSys overlap schedule on W GPUs.
+  (struct OverlapExecCfg
+    (dlrm-cfg rs4/ShardedDlrmCfg)
+    (wire-prec sym)
+    (bucket-cap-elems i64)
+    (overlapped bool)
+    (use-i32-csr bool)
+    (use-fused-optim bool))
+
+  ;; Live handle holding a validated OverlapSchedule and its bound ShardedDlrm runtime state.
+  (struct OverlapExec
+    (sched os/OverlapSchedule)
+    (dlrm rs4/ShardedDlrm)
+    (rank i64)
+    (world-size i64)
+    (overlapped bool))
+
+  ;; Aggregate timing and loss metrics from running N overlapped or serialized training steps.
+  (struct OverlapStepStats
+    (loss f64)
+    (total-us f64)
+    (step-us f64)
+    (steps i64)
+    (overlapped bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Config & Schedule Projection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds an OverlapExecCfg from a ShardedDlrmCfg and overlap/wire options.
+  (def overlap-exec-cfg-from-dlrm ((dlrm-cfg rs4/ShardedDlrmCfg) (wire-prec sym)
+                                   (bucket-cap-elems i64) (overlapped bool)
+                                   (use-i32-csr bool) (use-fused-optim bool)) -> OverlapExecCfg
+    (make-overlapexeccfg dlrm-cfg wire-prec bucket-cap-elems overlapped use-i32-csr use-fused-optim))
+
+  ;; Computes per-layer parameter counts (out*in + out) for an MLP stack.
+  (def- mlp-layer-param-counts ((dims (list i64)) (in-d i64) (acc (list i64))) -> (list i64)
+    (if (null dims)
+      (reverse acc)
+      (let* ((out-d (car dims))
+             (cnt (fx+ (fx* out-d in-d) out-d)))
+        (mlp-layer-param-counts (cdr dims) out-d (cons cnt acc)))))
+
+  ;; Projects an OverlapExecCfg and world-size into a pure OverlapSpec for planning and validation.
+  (def overlap-exec-spec ((cfg OverlapExecCfg) (world-size i64)) -> os/OverlapSpec
+    (let* ((dcfg (overlapexeccfg-dlrm-cfg cfg))
+           (ts (rs4/shardeddlrmcfg-table-sizes dcfg))
+           (emb-dim (rs4/shardeddlrmcfg-emb-dim dcfg))
+           (f-cnt (fx+ 1 (length ts)))
+           (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
+           (over-in (fx+ emb-dim p-cnt))
+           (bot-cnts (mlp-layer-param-counts (rs4/shardeddlrmcfg-dense-dims dcfg)
+                                             (rs4/shardeddlrmcfg-num-dense dcfg) nil))
+           (top-cnts (mlp-layer-param-counts (rs4/shardeddlrmcfg-over-dims dcfg) over-in nil)))
+      (os/make-overlapspec
+        'dlrm-v2
+        world-size
+        (rs4/shardeddlrmcfg-b-global dcfg)
+        ts
+        emb-dim
+        (append bot-cnts top-cnts)
+        (overlapexeccfg-bucket-cap-elems cfg)
+        (overlapexeccfg-wire-prec cfg)
+        (overlapexeccfg-overlapped cfg)
+        (overlapexeccfg-use-fused-optim cfg))))
+
+  ;; Sums total elements covered across a list of GradBuckets.
+  (def- sum-bucket-elems ((bs (list os/GradBucket)) (acc i64)) -> i64
+    (if (null bs) acc (sum-bucket-elems (cdr bs) (fx+ acc (os/gradbucket-numel (car bs))))))
+
+  ;; Verifies an OverlapExec's stored schedule is valid and matches its bound ShardedDlrm runtime state.
+  (def- overlap-exec-check-sched ((ex OverlapExec)) -> str
+    (let* ((sched (overlapexec-sched ex))
+           (dlrm (overlapexec-dlrm ex))
+           (ve (os/overlap-schedule-validate sched)))
+      (if (not (equal ve ""))
+        (cat "overlap-exec: invalid schedule: " ve)
+        (let* ((spec (os/overlapschedule-spec sched))
+               (w (os/overlapspec-world-size spec))
+               (eff-ov (and (os/overlapspec-overlapped spec) (fx> w 1)))
+               (exp-wp (if (rs4/shardeddlrm-comm-bf16 dlrm) 'bf16 'f32))
+               (bs (os/overlapschedule-buckets sched)))
+          (cond
+            ((or (not (fx= w (rs4/shardeddlrm-world-size dlrm)))
+                 (not (fx= w (overlapexec-world-size ex))))
+             "overlap-exec: schedule world-size disagrees with live ShardedDlrm")
+            ((or (not (equal eff-ov (rs4/shardeddlrm-overlap dlrm)))
+                 (not (equal eff-ov (overlapexec-overlapped ex))))
+             "overlap-exec: schedule overlap mode disagrees with live ShardedDlrm")
+            ((not (equal (os/overlapspec-fused-opt spec) (rs4/shardeddlrm-use-fused-optim dlrm)))
+             "overlap-exec: schedule fused-opt mode disagrees with live ShardedDlrm")
+            ((and (fx> w 1) (not (eq (os/overlapspec-wire-prec spec) exp-wp)))
+             "overlap-exec: schedule wire-prec disagrees with live ShardedDlrm")
+            ((and (fx> w 1) (not (fx= (length bs) 1)))
+             "overlap-exec: multi-GPU rs4 executor requires 1 flat dense gradient bucket (bucket-cap-elems >= total dense params)")
+            ((not (fx= (sum-bucket-elems bs 0) (rs4/shardeddlrm-total-dense-params dlrm)))
+             "overlap-exec: schedule dense param count disagrees with live ShardedDlrm")
+            (t ""))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Runtime Lifecycle & Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates the 2-stream schedule first (fail-closed) and initializes the sharded DLRM executor.
+  (def overlap-exec-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                           (cfg OverlapExecCfg)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (cond
+      ((or (fx< rank 0) (fx>= rank world-size))
+       (cons 'err "overlap-exec-init!: rank out of [0, world-size)"))
+      ((and (fx> world-size 1) (fx< pg-id 0))
+       (cons 'err "overlap-exec-init!: pg-id must be >= 0 for world-size > 1"))
+      (t
+       (let* ((spec (overlap-exec-spec cfg world-size))
+              (sr (os/overlap-schedule-build spec (os/default-cost-model))))
+         (if (eq (car sr) 'err)
+           sr
+           (let* ((sched (cdr sr))
+                  (nb (length (os/overlapschedule-buckets sched))))
+             (if (and (fx> world-size 1) (not (fx= nb 1)))
+               (cons 'err "overlap-exec-init!: multi-GPU rs4 executor requires 1 flat dense gradient bucket (bucket-cap-elems >= total dense params)")
+               (let* ((dcfg (overlapexeccfg-dlrm-cfg cfg))
+                      (ov (and (overlapexeccfg-overlapped cfg) (fx> world-size 1)))
+                      (comm-bf16 (and (eq (overlapexeccfg-wire-prec cfg) 'bf16) (fx> world-size 1)))
+                      (opts0 (sopt/sharded-opts-with-i32-csr (sopt/sharded-opts-default)
+                                                             (overlapexeccfg-use-i32-csr cfg)))
+                      (opts (sopt/sharded-opts-with-fused-optim opts0 (overlapexeccfg-use-fused-optim cfg)))
+                      (tr (xa-try
+                            (lambda ()
+                              (rs4/sharded-dlrm-init-v3! sess pg-id rank world-size dcfg
+                                                         t nil ov comm-bf16 opts)))))
+                 (if (eq (at tr 0) 'ok)
+                   (cons 'ok (make-overlapexec sched (at tr 1) rank world-size ov))
+                   (cons 'err (cat "overlap-exec-init!: " (str (at tr 1)))))))))))))
+
+  ;; Deterministic non-zero asymmetric bias matching dlrm-cpu-fp64-step1-ref.
+  (def- ref-layer-bias ((layer-idx i64) (o i64) (is-last-over bool) (use-asym bool)) -> f64
+    (cond
+      ((not use-asym) 0.0)
+      (is-last-over 1.25)
+      (t (f64+ 0.1 (ref-hash-f64 (fx+ 500009 (fx+ (fx* layer-idx 1009) o)) 0.45)))))
+
+  ;; Fills an f32-vec with deterministic asymmetric biases for one Linear layer.
+  (def- make-bias-f32-loop ((layer-idx i64) (is-last-over bool) (o i64) (out-d i64)
+                            (dst !f32-vec)) -> !f32-vec
+    (if (fx>= o out-d)
+      dst
+      (let (((d1 !f32-vec) (put dst o (ref-layer-bias layer-idx o is-last-over t))))
+        (make-bias-f32-loop layer-idx is-last-over (fx+ o 1) out-d d1))))
+
+  ;; Uploads asymmetric biases into a list of LinLayers in-place (zero handle leaks).
+  (def- seed-mlp-biases! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (layer-idx i64)
+                          (is-over bool)) -> bool (!io !fs !net !try)
+    (if (null ls)
+      t
+      (let* ((l (car ls))
+             (out-d (rs4/linlayer-out-d l))
+             (is-last-over (and is-over (null (cdr ls))))
+             (bv (make-bias-f32-loop layer-idx is-last-over 0 out-d (f32-vec-make out-d 0.0)))
+             (up (rt/rt-upload-f32 sess bv)))
+        (if (eq (car up) 'err)
+          (error (str (cdr up)))
+          (let* ((tmp-h (cdr up))
+                 (cp (cg/cg-copy-into! sess tmp-h (rs4/linlayer-b l)))
+                 (_fr (rt/rt-free sess tmp-h)))
+            (if (eq (car cp) 'err)
+              (error (str (cdr cp)))
+              (seed-mlp-biases! sess (cdr ls) (fx+ layer-idx 1) is-over)))))))
+
+  ;; Seeds deterministic non-zero asymmetric biases into dense and over MLPs in-place (0 handle leaks).
+  (def overlap-exec-seed-biases! ((ex OverlapExec)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((dlrm (overlapexec-dlrm ex))
+           (sess (rs4/shardeddlrm-sess dlrm))
+           (dls (rs4/shardeddlrm-dense-ls dlrm))
+           (ols (rs4/shardeddlrm-over-ls dlrm))
+           (tr (xa-try
+                 (lambda ()
+                   (seed-mlp-biases! sess dls 0 nil)
+                   (seed-mlp-biases! sess ols (length dls) t)
+                   (let ((sr (rt/rt-sync sess)))
+                     (if (eq (car sr) 'err) (error (str (cdr sr))) t))))))
+      (if (eq (at tr 0) 'ok) (cons 'ok t) (cons 'err (cat "overlap-exec-seed-biases!: " (str (at tr 1)))))))
+
+  ;; Executes one training step after verifying schedule-to-runtime alignment, returning (ok . next-seq).
+  (def overlap-exec-step! ((ex OverlapExec) (seq i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((ce (overlap-exec-check-sched ex)))
+      (if (not (equal ce ""))
+        (cons 'err ce)
+        (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-train-step! (overlapexec-dlrm ex) seq)))))
+          (if (eq (at tr 0) 'ok)
+            (cons 'ok (at tr 1))
+            (cons 'err (cat "overlap-exec-step!: " (str (at tr 1)))))))))
+
+  ;; Reads the global mean loss across all ranks, returning (ok . (next-seq . loss)).
+  (def overlap-exec-read-loss! ((ex OverlapExec) (seq i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-read-loss! (overlapexec-dlrm ex) seq)))))
+      (if (eq (at tr 0) 'ok)
+        (cons 'ok (at tr 1))
+        (cons 'err (cat "overlap-exec-read-loss!: " (str (at tr 1)))))))
+
+  ;; Runs n training steps in a tail loop, returning next-seq.
+  (def- train-steps-loop! ((dlrm rs4/ShardedDlrm) (seq i64) (rem i64)) -> i64 (!io !fs !net !try)
+    (if (fx<= rem 0)
+      seq
+      (train-steps-loop! dlrm (rs4/sharded-dlrm-train-step! dlrm seq) (fx- rem 1))))
+
+  ;; Executes n-steps training steps after verifying schedule alignment, returning (ok . (next-seq . stats)).
+  (def overlap-exec-train-n! ((ex OverlapExec) (seq i64) (n-steps i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((ce (overlap-exec-check-sched ex)))
+      (cond
+        ((fx<= n-steps 0) (cons 'err "overlap-exec-train-n!: n-steps must be > 0"))
+        ((not (equal ce "")) (cons 'err ce))
+        (t
+         (let* ((dlrm (overlapexec-dlrm ex))
+                (t0 (sys-time-ns))
+                (tr (xa-try (lambda () (train-steps-loop! dlrm seq n-steps)))))
+           (if (not (eq (at tr 0) 'ok))
+             (cons 'err (cat "overlap-exec-train-n!: " (str (at tr 1))))
+             (let* ((t1 (sys-time-ns))
+                    (tot-us (f64/ (f64 (fx- t1 t0)) 1000.0))
+                    (step-us (f64/ tot-us (f64 n-steps)))
+                    (seq1 (at tr 1))
+                    (lr (overlap-exec-read-loss! ex seq1)))
+               (if (eq (car lr) 'err)
+                 lr
+                 (let ((seq2 (car (cdr lr)))
+                       (loss (cdr (cdr lr))))
+                   (cons 'ok (cons seq2 (make-overlapstepstats
+                                          loss tot-us step-us n-steps (overlapexec-overlapped ex)))))))))))))
+
+  ;; Downloads concatenated dense MLP weights for parity verification.
+  (def overlap-exec-dump-dense! ((ex OverlapExec)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-dump-dense-weights! (overlapexec-dlrm ex))))))
+      (if (eq (at tr 0) 'ok) (cons 'ok (at tr 1)) (cons 'err (str (at tr 1))))))
+
+  ;; Copies src f32-vec [0..n) into dst starting at dst-off.
+  (def- copy-f32-into-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64) (dst-off i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f32-vec) (put dst (fx+ dst-off i) (f32-vec-ref src i))))
+        (copy-f32-into-loop src d1 (fx+ i 1) n dst-off))))
+
+  ;; Downloads a tensor handle as f32-vec (converting bf16 when use-bf16 is true).
+  (def- dl-grad-vec! ((sess rt/RtSession) (h i64) (use-bf16 bool)) -> f32-vec (!io !fs-ro !net !try)
+    (let ((r (if use-bf16 (rt/rt-download-bf16 sess h) (rt/rt-download-f32 sess h))))
+      (if (eq (car r) 'err) (error (str (cdr r))) (cdr r))))
+
+  ;; Downloads all dense and over MLP raw pre-Adam synced gradients (dw then db) into a flat f32-vec.
+  (def- dump-grads-loop! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (use-bf16 bool)
+                          (dst !f32-vec) (off i64)) -> !f32-vec (!io !fs-ro !net !try)
+    (if (null ls)
+      dst
+      (let* ((l (car ls))
+             (dwv (dl-grad-vec! sess (rs4/linlayer-dw l) use-bf16))
+             (dbv (dl-grad-vec! sess (rs4/linlayer-db l) use-bf16))
+             (wn (f32-vec-len dwv))
+             (bn (f32-vec-len dbv))
+             ((d1 !f32-vec) (copy-f32-into-loop dwv dst 0 wn off))
+             ((d2 !f32-vec) (copy-f32-into-loop dbv d1 0 bn (fx+ off wn))))
+        (dump-grads-loop! sess (cdr ls) use-bf16 d2 (fx+ off (fx+ wn bn))))))
+
+  ;; Downloads concatenated raw pre-Adam synced dense MLP gradients for scale-sensitive parity verification.
+  (def overlap-exec-dump-dense-grads! ((ex OverlapExec)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((dlrm (overlapexec-dlrm ex))
+           (tr (xa-try
+                 (lambda ()
+                   (let* ((all-ls (append (rs4/shardeddlrm-dense-ls dlrm) (rs4/shardeddlrm-over-ls dlrm)))
+                          ((dst !f32-vec) (f32-vec-make (rs4/shardeddlrm-total-dense-params dlrm) 0.0)))
+                     (dump-grads-loop! (rs4/shardeddlrm-sess dlrm) all-ls
+                                       (rs4/shardeddlrm-use-bf16 dlrm) dst 0))))))
+      (if (eq (at tr 0) 'ok) (cons 'ok (at tr 1)) (cons 'err (str (at tr 1))))))
+
+  ;; Downloads local sharded embedding tables for parity verification.
+  (def overlap-exec-dump-tables! ((ex OverlapExec)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-dump-tables! (overlapexec-dlrm ex))))))
+      (if (eq (at tr 0) 'ok) (cons 'ok (at tr 1)) (cons 'err (str (at tr 1))))))
+
+  ;; Frees all GPU handles owned by the executor.
+  (def overlap-exec-free! ((ex OverlapExec)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((tr (xa-try (lambda () (rs4/sharded-dlrm-free! (overlapexec-dlrm ex))))))
+      (if (eq (at tr 0) 'ok) (cons 'ok t) (cons 'err (str (at tr 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Independent Pure FP64 CPU Forward Reference (matches ShardedDlrmCfg seeding)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic hash -> [-scale, scale] matching ShardedDlrm seeding.
+  (def- ref-hash-f64 ((key i64) (scale f64)) -> f64
+    (let* ((k0 (fxand (fx+ (fx* (fxand key 1073741823) 48271) 13579) 2147483647))
+           (k1 (fxand (fx+ (fx* (fxand k0 1073741823) 16807) 97531) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod k1 20000)) 10000.0) 1.0)))
+      (f64* u scale)))
+
+  ;; Deterministic bag index in [0, rows) matching ShardedDlrm CSR seeding.
+  (def- ref-bag-idx ((t-g i64) (b-g i64) (p i64) (rows i64)) -> i64
+    (let* ((st0 (fxand (fx+ (fx+ (fx* b-g 7919) (fx* t-g 104729)) (fx+ (fx* p 3571) 12345))
+                       1073741823))
+           (st1 (fxand (fx+ (fx* st0 48271) 13579) 2147483647)))
+      (fxmod st1 rows)))
+
+  ;; Computes one dot product W[o, :] . x in FP64 with seeded weight matrix [out-d, in-d].
+  (def- ref-lin-dot ((x f64-vec) (in-d i64) (w-off i64) (seed i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k in-d)
+      acc
+      (let ((w (ref-hash-f64 (fx+ seed (fx+ w-off k)) 0.05)))
+        (ref-lin-dot x in-d w-off seed (fx+ k 1) (f64+ acc (f64* (at x k) w))))))
+
+  ;; Applies one Linear (+ optional ReLU) layer to a single sample vector in FP64.
+  (def- ref-lin-out ((x f64-vec) (in-d i64) (out-d i64) (do-relu bool) (seed i64)
+                     (o i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= o out-d)
+      dst
+      (let* ((v (ref-lin-dot x in-d (fx* o in-d) seed 0 0.0))
+             (a (if (and do-relu (f64< v 0.0)) 0.0 v))
+             ((dst1 !f64-vec) (put dst o a)))
+        (ref-lin-out x in-d out-d do-relu seed (fx+ o 1) dst1))))
+
+  ;; Evaluates a seeded MLP stack on a single sample vector in FP64.
+  (def- ref-mlp-sample ((x f64-vec) (dims (list i64)) (in-d i64) (last-relu bool) (seed i64)) -> f64-vec
+    (if (null dims)
+      x
+      (let* ((out-d (car dims))
+             (do-relu (if (null (cdr dims)) last-relu t))
+             ((buf !f64-vec) (f64-vec-make out-d 0.0))
+             (y (ref-lin-out x in-d out-d do-relu seed 0 buf)))
+        (ref-mlp-sample y (cdr dims) out-d last-relu (fx+ seed 100003)))))
+
+  ;; Builds dense input vector for global sample b-g in FP64.
+  (def- ref-dense-in-loop ((b-g i64) (num-dense i64) (c i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= c num-dense)
+      v
+      (let* ((key (fx+ 77 (fx+ (fx* b-g num-dense) c)))
+             ((v1 !f64-vec) (put v c (ref-hash-f64 key 0.5))))
+        (ref-dense-in-loop b-g num-dense (fx+ c 1) v1))))
+
+  ;; Sums one bag's embedding elements at dimension d across pool indices in FP64.
+  (def- ref-bag-sum-d ((t-g i64) (b-g i64) (rows i64) (pool i64) (d i64) (p i64) (acc f64)) -> f64
+    (if (fx>= p pool)
+      acc
+      (let* ((r (ref-bag-idx t-g b-g p rows))
+             (key (fx+ (fx+ (fx* t-g 100003) (fx* r 997)) (fx+ (fx* d 31) 101))))
+        (ref-bag-sum-d t-g b-g rows pool d (fx+ p 1) (f64+ acc (ref-hash-f64 key 0.05))))))
+
+  ;; Populates all_f[1 + t-g, 0..emb-dim-1] for one table and sample b-g in FP64.
+  (def- ref-fill-emb-d ((all-f !f64-vec) (off i64) (t-g i64) (b-g i64) (rows i64)
+                        (pool i64) (emb-dim i64) (d i64)) -> !f64-vec
+    (if (fx>= d emb-dim)
+      all-f
+      (let (((af1 !f64-vec) (put all-f (fx+ off d) (ref-bag-sum-d t-g b-g rows pool d 0 0.0))))
+        (ref-fill-emb-d af1 off t-g b-g rows pool emb-dim (fx+ d 1)))))
+
+  ;; Populates all_f[1..t-global, :] for sample b-g in FP64.
+  (def- ref-fill-embs ((all-f !f64-vec) (ts (list i64)) (t-g i64) (b-g i64)
+                       (pool i64) (emb-dim i64)) -> !f64-vec
+    (if (null ts)
+      all-f
+      (let* ((off (fx* (fx+ 1 t-g) emb-dim))
+             ((af1 !f64-vec) (ref-fill-emb-d all-f off t-g b-g (car ts) pool emb-dim 0)))
+        (ref-fill-embs af1 (cdr ts) (fx+ t-g 1) b-g pool emb-dim))))
+
+  ;; Copies bottom-MLP output into slot 0 of all_f.
+  (def- ref-copy-dense-slot ((all-f !f64-vec) (d-out f64-vec) (d i64) (emb-dim i64)) -> !f64-vec
+    (if (fx>= d emb-dim)
+      all-f
+      (let (((af1 !f64-vec) (put all-f d (at d-out d))))
+        (ref-copy-dense-slot af1 d-out (fx+ d 1) emb-dim))))
+
+  ;; Dot product of all_f[fi, :] and all_f[fj, :] in FP64.
+  (def- ref-feat-dot ((all-f f64-vec) (fi i64) (fj i64) (emb-dim i64) (d i64) (acc f64)) -> f64
+    (if (fx>= d emb-dim)
+      acc
+      (let ((a (at all-f (fx+ (fx* fi emb-dim) d)))
+            (b (at all-f (fx+ (fx* fj emb-dim) d))))
+        (ref-feat-dot all-f fi fj emb-dim (fx+ d 1) (f64+ acc (f64* a b))))))
+
+  ;; Writes upper-triangular feature dot products for fixed fi and fj in [fi+1..f-cnt).
+  (def- ref-triu-j ((all-f f64-vec) (inter !f64-vec) (fi i64) (fj i64) (f-cnt i64)
+                    (emb-dim i64) (pos i64)) -> !f64-vec
+    (if (fx>= fj f-cnt)
+      inter
+      (let (((in1 !f64-vec) (put inter pos (ref-feat-dot all-f fi fj emb-dim 0 0.0))))
+        (ref-triu-j all-f in1 fi (fx+ fj 1) f-cnt emb-dim (fx+ pos 1)))))
+
+  ;; Writes all upper-triangular feature dot products into inter starting at emb-dim.
+  (def- ref-triu-i ((all-f f64-vec) (inter !f64-vec) (fi i64) (f-cnt i64)
+                    (emb-dim i64) (pos i64)) -> !f64-vec
+    (if (fx>= fi f-cnt)
+      inter
+      (let* ((cnt (fx- (fx- f-cnt fi) 1))
+             ((in1 !f64-vec) (ref-triu-j all-f inter fi (fx+ fi 1) f-cnt emb-dim pos)))
+        (ref-triu-i all-f in1 (fx+ fi 1) f-cnt emb-dim (fx+ pos cnt)))))
+
+  ;; Copies dense output into the prefix of inter.
+  (def- ref-copy-prefix ((inter !f64-vec) (d-out f64-vec) (d i64) (emb-dim i64)) -> !f64-vec
+    (if (fx>= d emb-dim)
+      inter
+      (let (((in1 !f64-vec) (put inter d (at d-out d))))
+        (ref-copy-prefix in1 d-out (fx+ d 1) emb-dim))))
+
+  ;; Numerically stable BCE-with-logits for one sample in FP64.
+  (def- ref-bce-one ((logit f64) (label f64)) -> f64
+    (let* ((az (if (f64< logit 0.0) (f64- 0.0 logit) logit))
+           (mz (if (f64> logit 0.0) logit 0.0)))
+      (f64+ (f64- mz (f64* logit label)) (mth/log (f64+ 1.0 (mth/exp (f64- 0.0 az)))))))
+
+  ;; Accumulates FP64 BCE loss over global samples [b-g .. b-global).
+  (def- ref-samples-loop ((cfg rs4/ShardedDlrmCfg) (b-g i64) (b-global i64) (acc f64)) -> f64
+    (if (fx>= b-g b-global)
+      (f64/ acc (f64 b-global))
+      (let* ((num-dense (rs4/shardeddlrmcfg-num-dense cfg))
+             (emb-dim (rs4/shardeddlrmcfg-emb-dim cfg))
+             (ts (rs4/shardeddlrmcfg-table-sizes cfg))
+             (pool (rs4/shardeddlrmcfg-pool cfg))
+             (f-cnt (fx+ 1 (length ts)))
+             (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
+             (over-in (fx+ emb-dim p-cnt))
+             (x-d (ref-dense-in-loop b-g num-dense 0 (f64-vec-make num-dense 0.0)))
+             (d-out (ref-mlp-sample x-d (rs4/shardeddlrmcfg-dense-dims cfg) num-dense t 200003))
+             ((af0 !f64-vec) (ref-copy-dense-slot (f64-vec-make (fx* f-cnt emb-dim) 0.0) d-out 0 emb-dim))
+             (all-f (ref-fill-embs af0 ts 0 b-g pool emb-dim))
+             ((in0 !f64-vec) (ref-copy-prefix (f64-vec-make over-in 0.0) d-out 0 emb-dim))
+             (inter (ref-triu-i all-f in0 0 f-cnt emb-dim emb-dim))
+             (out (ref-mlp-sample inter (rs4/shardeddlrmcfg-over-dims cfg) over-in nil 900001))
+             (y (if (fx= (fxmod b-g 2) 0) 1.0 0.0)))
+        (ref-samples-loop cfg (fx+ b-g 1) b-global (f64+ acc (ref-bce-one (at out 0) y))))))
+
+  ;; Computes exact unsharded FP64 CPU forward BCE mean loss for a seeded ShardedDlrmCfg.
+  (def dlrm-cpu-fp64-fwd-loss ((cfg rs4/ShardedDlrmCfg)) -> f64
+    (ref-samples-loop cfg 0 (rs4/shardeddlrmcfg-b-global cfg) 0.0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Independent Pure FP64 CPU Forward + 1-Step Backward + Coupled Adam Reference
+  ;; ---------------------------------------------------------------------------
+
+  ;; One FP64 Linear layer state with weights, biases, and gradient accumulators.
+  (struct RefLin
+    (in-d i64)
+    (out-d i64)
+    (do-relu bool)
+    (w f64-vec)
+    (b f64-vec)
+    (dw f64-vec)
+    (db f64-vec))
+
+  ;; Populates a seeded FP64 weight vector [out-d * in-d].
+  (def- ref-fill-w ((n i64) (seed i64) (i i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !f64-vec) (put v i (ref-hash-f64 (fx+ seed i) 0.05))))
+        (ref-fill-w n seed (fx+ i 1) v1))))
+
+  ;; Populates a seeded FP64 bias vector [out-d].
+  (def- ref-fill-b ((layer-idx i64) (is-last-over bool) (use-asym bool) (o i64) (out-d i64)
+                    (v !f64-vec)) -> !f64-vec
+    (if (fx>= o out-d)
+      v
+      (let (((v1 !f64-vec) (put v o (ref-layer-bias layer-idx o is-last-over use-asym))))
+        (ref-fill-b layer-idx is-last-over use-asym (fx+ o 1) out-d v1))))
+
+  ;; Builds initial RefLin layer list matching alloc-mlp! seeding.
+  (def- ref-init-mlp ((dims (list i64)) (in-d i64) (last-relu bool) (seed i64)
+                      (layer-idx i64) (is-over bool) (use-asym bool) (acc (list RefLin))) -> (list RefLin)
+    (if (null dims)
+      (reverse acc)
+      (let* ((out-d (car dims))
+             (is-last (null (cdr dims)))
+             (do-relu (if is-last last-relu t))
+             (wn (fx* out-d in-d))
+             (w (ref-fill-w wn seed 0 (f64-vec-make wn 0.0)))
+             (b (ref-fill-b layer-idx (and is-over is-last) use-asym 0 out-d (f64-vec-make out-d 0.0)))
+             (l (make-reflin in-d out-d do-relu w b (f64-vec-make wn 0.0) (f64-vec-make out-d 0.0))))
+        (ref-init-mlp (cdr dims) out-d last-relu (fx+ seed 100003) (fx+ layer-idx 1) is-over use-asym (cons l acc)))))
+
+  ;; Dot product of row o of W [out-d, in-d] with x [in-d].
+  (def- ref-mat-dot ((w f64-vec) (x f64-vec) (row-off i64) (in-d i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k in-d)
+      acc
+      (ref-mat-dot w x row-off in-d (fx+ k 1) (f64+ acc (f64* (at w (fx+ row-off k)) (at x k))))))
+
+  ;; Forward pass for one RefLin layer on a single sample vector.
+  (def- ref-lin-fwd-loop ((l RefLin) (x f64-vec) (o i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= o (reflin-out-d l))
+      dst
+      (let* ((in-d (reflin-in-d l))
+             (pre (f64+ (ref-mat-dot (reflin-w l) x (fx* o in-d) in-d 0 0.0) (at (reflin-b l) o)))
+             (act (if (and (reflin-do-relu l) (f64< pre 0.0)) 0.0 pre))
+             ((d1 !f64-vec) (put dst o act)))
+        (ref-lin-fwd-loop l x (fx+ o 1) d1))))
+
+  ;; Forward pass for an MLP stack returning (final-out . reversed-(layer . (x . act))).
+  (def- ref-mlp-fwd-save ((ls (list RefLin)) (x f64-vec) (saved (list any))) -> (pair f64-vec (list any))
+    (if (null ls)
+      (cons x saved)
+      (let* ((l (car ls))
+             (y (ref-lin-fwd-loop l x 0 (f64-vec-make (reflin-out-d l) 0.0))))
+        (ref-mlp-fwd-save (cdr ls) y (cons (list l x y) saved)))))
+
+  ;; Accumulates outer product dpre[o] * x[k] into dw[o, k] for fixed o.
+  (def- ref-acc-dw-row ((dw !f64-vec) (x f64-vec) (row-off i64) (in-d i64) (dp f64) (k i64)) -> !f64-vec
+    (if (fx>= k in-d)
+      dw
+      (let* ((idx (fx+ row-off k))
+             ((dw1 !f64-vec) (put dw idx (f64+ (at dw idx) (f64* dp (at x k))))))
+        (ref-acc-dw-row dw1 x row-off in-d dp (fx+ k 1)))))
+
+  ;; Accumulates dpre[o] * W[o, k] into din[k] for fixed o.
+  (def- ref-acc-din-row ((din !f64-vec) (w f64-vec) (row-off i64) (in-d i64) (dp f64) (k i64)) -> !f64-vec
+    (if (fx>= k in-d)
+      din
+      (let (((d1 !f64-vec) (put din k (f64+ (at din k) (f64* dp (at w (fx+ row-off k)))))))
+        (ref-acc-din-row d1 w row-off in-d dp (fx+ k 1)))))
+
+  ;; Backward pass for one RefLin layer returning (list updated-layer din).
+  (def- ref-lin-bwd-loop ((l RefLin) (x f64-vec) (y f64-vec) (dy f64-vec) (o i64)
+                          (dw !f64-vec) (db !f64-vec) (din !f64-vec)) -> (list any)
+    (if (fx>= o (reflin-out-d l))
+      (list (make-reflin (reflin-in-d l) (reflin-out-d l) (reflin-do-relu l)
+                         (reflin-w l) (reflin-b l) dw db)
+            din)
+      (let* ((in-d (reflin-in-d l))
+             (dp (if (and (reflin-do-relu l) (not (f64> (at y o) 0.0))) 0.0 (at dy o)))
+             ((db1 !f64-vec) (put db o (f64+ (at db o) dp)))
+             ((dw1 !f64-vec) (ref-acc-dw-row dw x (fx* o in-d) in-d dp 0))
+             ((din1 !f64-vec) (ref-acc-din-row din (reflin-w l) (fx* o in-d) in-d dp 0)))
+        (ref-lin-bwd-loop l x y dy (fx+ o 1) dw1 db1 din1))))
+
+  ;; Clones an f64-vec into a fresh unique !f64-vec.
+  (def- clone-f64-vec-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f64-vec) (put dst i (at src i))))
+        (clone-f64-vec-loop src d1 (fx+ i 1) n))))
+
+  ;; Backward pass over reversed saved MLP frames, returning (cons updated-layers-in-fwd-order din).
+  (def- ref-mlp-bwd-loop ((saved (list any)) (dy f64-vec) (acc (list RefLin))) -> (pair (list RefLin) f64-vec)
+    (if (null saved)
+      (cons acc dy)
+      (let* ((fr (car saved))
+             (l (at fr 0))
+             (x (at fr 1))
+             (y (at fr 2))
+             ((dw0 !f64-vec) (clone-f64-vec-loop (reflin-dw l) (f64-vec-make (len (reflin-dw l)) 0.0) 0 (len (reflin-dw l))))
+             ((db0 !f64-vec) (clone-f64-vec-loop (reflin-db l) (f64-vec-make (len (reflin-db l)) 0.0) 0 (len (reflin-db l))))
+             (r (ref-lin-bwd-loop l x y dy 0 dw0 db0 (f64-vec-make (reflin-in-d l) 0.0)))
+             (l1 (at r 0))
+             (din (at r 1)))
+        (ref-mlp-bwd-loop (cdr saved) din (cons l1 acc)))))
+
+  ;; Computes interaction backward for dense slot 0: d_inter[d] + sum_{fj=1..F-1} d_inter[D + fj - 1] * all_f[fj, d].
+  (def- ref-interact-bwd-dense-fj ((all-f f64-vec) (d-inter f64-vec) (emb-dim i64) (f-cnt i64)
+                                   (d i64) (fj i64) (acc f64)) -> f64
+    (if (fx>= fj f-cnt)
+      acc
+      (let ((g-p (at d-inter (fx+ emb-dim (fx- fj 1))))
+            (v-f (at all-f (fx+ (fx* fj emb-dim) d))))
+        (ref-interact-bwd-dense-fj all-f d-inter emb-dim f-cnt d (fx+ fj 1) (f64+ acc (f64* g-p v-f))))))
+
+  ;; Fills d_dense [emb-dim] from d_inter and all_f.
+  (def- ref-interact-bwd-dense ((all-f f64-vec) (d-inter f64-vec) (emb-dim i64) (f-cnt i64)
+                                (d i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= d emb-dim)
+      dst
+      (let* ((g0 (at d-inter d))
+             (g-tot (ref-interact-bwd-dense-fj all-f d-inter emb-dim f-cnt d 1 g0))
+             ((d1 !f64-vec) (put dst d g-tot)))
+        (ref-interact-bwd-dense all-f d-inter emb-dim f-cnt (fx+ d 1) d1))))
+
+  ;; Runs forward + backward gradient accumulation across global samples [b-g..b-global) in FP64.
+  (def- ref-fb-samples-loop ((cfg rs4/ShardedDlrmCfg) (bot (list RefLin)) (over (list RefLin))
+                             (b-g i64) (b-global i64) (loss-acc f64)) -> (list any)
+    (if (fx>= b-g b-global)
+      (list (f64/ loss-acc (f64 b-global)) bot over)
+      (let* ((num-dense (rs4/shardeddlrmcfg-num-dense cfg))
+             (emb-dim (rs4/shardeddlrmcfg-emb-dim cfg))
+             (ts (rs4/shardeddlrmcfg-table-sizes cfg))
+             (pool (rs4/shardeddlrmcfg-pool cfg))
+             (f-cnt (fx+ 1 (length ts)))
+             (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
+             (over-in (fx+ emb-dim p-cnt))
+             (x-d (ref-dense-in-loop b-g num-dense 0 (f64-vec-make num-dense 0.0)))
+             (bf-pr (ref-mlp-fwd-save bot x-d nil))
+             (d-out (car bf-pr))
+             (bot-saved (cdr bf-pr))
+             ((af0 !f64-vec) (ref-copy-dense-slot (f64-vec-make (fx* f-cnt emb-dim) 0.0) d-out 0 emb-dim))
+             (all-f (ref-fill-embs af0 ts 0 b-g pool emb-dim))
+             ((in0 !f64-vec) (ref-copy-prefix (f64-vec-make over-in 0.0) d-out 0 emb-dim))
+             (inter (ref-triu-i all-f in0 0 f-cnt emb-dim emb-dim))
+             (of-pr (ref-mlp-fwd-save over inter nil))
+             (out (car of-pr))
+             (over-saved (cdr of-pr))
+             (z (at out 0))
+             (y (if (fx= (fxmod b-g 2) 0) 1.0 0.0))
+             (sig (f64/ 1.0 (f64+ 1.0 (mth/exp (f64- 0.0 z)))))
+             (dz (f64/ (f64- sig y) (f64 b-global)))
+             (ob-pr (ref-mlp-bwd-loop over-saved (f64-vec-make 1 dz) nil))
+             (over1 (car ob-pr))
+             (d-inter (cdr ob-pr))
+             (d-dense (ref-interact-bwd-dense all-f d-inter emb-dim f-cnt 0 (f64-vec-make emb-dim 0.0)))
+             (bb-pr (ref-mlp-bwd-loop bot-saved d-dense nil))
+             (bot1 (car bb-pr)))
+        (ref-fb-samples-loop cfg bot1 over1 (fx+ b-g 1) b-global (f64+ loss-acc (ref-bce-one z y))))))
+
+  ;; Applies 1-step coupled Adam (beta1=0.9, beta2=0.999, eps=1e-8) into dst starting at off.
+  (def- ref-adam1-vec ((p f64-vec) (g-vec f64-vec) (lr f64) (wd f64) (i i64) (n i64)
+                       (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((pv (at p i))
+             (gv (f64+ (at g-vec i) (f64* wd pv)))
+             (m1 (f64* 0.1 gv))
+             (v1 (f64* 0.001 (f64* gv gv)))
+             (m-hat (f64/ m1 0.1))
+             (v-hat (f64/ v1 0.001))
+             (upd (f64- pv (f64/ (f64* lr m-hat) (f64+ (f64sqrt v-hat) 1e-8))))
+             ((d1 !f64-vec) (put dst (fx+ off i) upd)))
+        (ref-adam1-vec p g-vec lr wd (fx+ i 1) n off d1))))
+
+  ;; Packs all 1-step Adam-updated dense layers (W then b) into a flat f64-vec matching dump-dense.
+  (def- ref-pack-adam1-layers ((ls (list RefLin)) (lr f64) (wd f64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (null ls)
+      dst
+      (let* ((l (car ls))
+             (wn (len (reflin-w l)))
+             (bn (len (reflin-b l)))
+             ((d1 !f64-vec) (ref-adam1-vec (reflin-w l) (reflin-dw l) lr wd 0 wn off dst))
+             ((d2 !f64-vec) (ref-adam1-vec (reflin-b l) (reflin-db l) lr wd 0 bn (fx+ off wn) d1)))
+        (ref-pack-adam1-layers (cdr ls) lr wd (fx+ off (fx+ wn bn)) d2))))
+
+  ;; Copies src f64-vec [0..n) into dst starting at off.
+  (def- ref-copy-f64-into ((src f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f64-vec) (put dst (fx+ off i) (at src i))))
+        (ref-copy-f64-into src (fx+ i 1) n off d1))))
+
+  ;; Packs all raw pre-Adam dense layer gradients (dw then db) into a flat f64-vec matching dump-dense-grads.
+  (def- ref-pack-grads-layers ((ls (list RefLin)) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (null ls)
+      dst
+      (let* ((l (car ls))
+             (wn (len (reflin-dw l)))
+             (bn (len (reflin-db l)))
+             ((d1 !f64-vec) (ref-copy-f64-into (reflin-dw l) 0 wn off dst))
+             ((d2 !f64-vec) (ref-copy-f64-into (reflin-db l) 0 bn (fx+ off wn) d1)))
+        (ref-pack-grads-layers (cdr ls) (fx+ off (fx+ wn bn)) d2))))
+
+  ;; Counts total dense params across RefLin layers.
+  (def- ref-count-params ((ls (list RefLin)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let ((l (car ls)))
+        (ref-count-params (cdr ls) (fx+ acc (fx+ (len (reflin-w l)) (len (reflin-b l))))))))
+
+  ;; Runs FP64 CPU forward + backward pass for step 1, returning (cons loss all-layers).
+  (def- ref-step1-fb ((cfg rs4/ShardedDlrmCfg) (use-asym-bias bool)) -> (pair f64 (list RefLin))
+    (let* ((num-dense (rs4/shardeddlrmcfg-num-dense cfg))
+           (emb-dim (rs4/shardeddlrmcfg-emb-dim cfg))
+           (ts (rs4/shardeddlrmcfg-table-sizes cfg))
+           (f-cnt (fx+ 1 (length ts)))
+           (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
+           (over-in (fx+ emb-dim p-cnt))
+           (bot0 (ref-init-mlp (rs4/shardeddlrmcfg-dense-dims cfg) num-dense t 200003 0 nil use-asym-bias nil))
+           (over0 (ref-init-mlp (rs4/shardeddlrmcfg-over-dims cfg) over-in nil 900001 (length bot0) t use-asym-bias nil))
+           (fb (ref-fb-samples-loop cfg bot0 over0 0 (rs4/shardeddlrmcfg-b-global cfg) 0.0)))
+      (cons (at fb 0) (append (at fb 1) (at fb 2)))))
+
+  ;; Computes exact FP64 CPU forward mean BCE loss AND 1-step Adam-updated dense weights.
+  (def dlrm-cpu-fp64-step1-ref ((cfg rs4/ShardedDlrmCfg) (use-asym-bias bool)) -> (pair f64 f64-vec)
+    (let* ((fb (ref-step1-fb cfg use-asym-bias))
+           (loss (car fb))
+           (all-ls (cdr fb))
+           (tot (ref-count-params all-ls 0))
+           (w1 (ref-pack-adam1-layers all-ls (rs4/shardeddlrmcfg-lr-dense cfg)
+                                      (rs4/shardeddlrmcfg-wd-dense cfg) 0 (f64-vec-make tot 0.0))))
+      (cons loss w1)))
+
+  ;; Computes exact FP64 CPU raw pre-Adam dense gradients (dw then db) for step 1.
+  (def dlrm-cpu-fp64-step1-grads ((cfg rs4/ShardedDlrmCfg) (use-asym-bias bool)) -> f64-vec
+    (let* ((fb (ref-step1-fb cfg use-asym-bias))
+           (all-ls (cdr fb))
+           (tot (ref-count-params all-ls 0)))
+      (ref-pack-grads-layers all-ls 0 (f64-vec-make tot 0.0)))))

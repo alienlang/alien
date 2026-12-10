@@ -1,0 +1,424 @@
+#!/usr/bin/env alien-run
+;;; tests/fuzz_opt_parity.aln -- Pure-Alien multi-oracle optimization-parity differential fuzzer.
+;;;
+;;; Generates well-typed random Alien programs across 10 recent feature areas (LICM/remat loops,
+;;; def- closed-world TCO/f64, i64/int/BigInt/f64 narrowing, strbuf/bytes, vec/map FBIP aliasing,
+;;; with-arena GC pressure, module-private traits + blanket impls + defaults, ADT match,
+;;; xa-try/error paths, and first-class closures/multi-value returns) and verifies exact parity
+;;; across -O1, -O2, -O1 GC64K, -O2 GC64K, AArch64 -O2 (qemu-aarch64), alien-eval,
+;;; alien-ir-verify, and alien-air-eval.
+
+(import sh :as sh)
+(import cli :as cli)
+
+;; Ordered list of generated source fragments or output strings.
+(type StrList (list str))
+
+;; Mix a 60-bit seed and stream salt into a pseudo-random fixnum in [0, bound).
+(def- rng-at ((seed i64) (salt i64) (bound i64)) -> i64
+  (let* ((x0 (fxand (fxxor seed (fx* salt 2654435761)) 1152921504606846975))
+         (x1 (fxand (fx* (fxxor x0 (fxshr x0 17)) 668265263) 1152921504606846975))
+         (x2 (fxand (fxxor x1 (fxshr x1 13)) 1152921504606846975)))
+    (if (fx<= bound 1) 0 (fxmod x2 bound))))
+
+;; Return a signed pseudo-random fixnum in [lo, hi] for (seed, salt).
+(def- rng-range ((seed i64) (salt i64) (lo i64) (hi i64)) -> i64
+  (fx+ lo (rng-at seed salt (fx+ (fx- hi lo) 1))))
+
+;; Pick a deterministic pseudo-random edge or normal fixnum for (seed, salt).
+(def- rng-edge-i64 ((seed i64) (salt i64)) -> i64
+  (case (rng-at seed salt 10)
+    (0 0) (1 1) (2 -1) (3 7) (4 -7) (5 255) (6 -255)
+    (7 65535) (8 -65535) (else (rng-range seed (fx+ salt 97) -500 500))))
+
+;; Generate one case for area 0: LICM loops, invariant expressions, and loop-capturing closures.
+(def- gen-licm-loop ((seed i64) (cid i64)) -> str
+  (let ((a (rng-range seed 1 2 19))
+        (b (rng-range seed 2 1 17))
+        (n (rng-range seed 3 8 28))
+        (s (str cid)))
+    (cat
+      "(def- c" s "-l ((i i64) (n i64) (a i64) (b i64) (acc i64) (fs (list (fn (i64) i64)))) -> (list i64)\n"
+      "  (if (fx>= i n)\n"
+      "    (list acc (if (null fs) 0 (funcall (car fs) acc)))\n"
+      "    (let* ((inv1 (fx+ (fx* a 7) (fxmod b 5)))\n"
+      "           (inv2 (fxxor (fxshl a 2) (fx+ b 11)))\n"
+      "           (cl (lambda ((z i64)) -> i64 (fx+ z (fx+ i inv1))))\n"
+      "           (nacc (fx+ acc (fx+ inv1 (fxmod (fx+ inv2 i) 13)))))\n"
+      "      (c" s "-l (fx+ i 1) n a b nacc (if (fx= (fxmod i 5) 0) (cons cl fs) fs)))))\n"
+      "(def- c" s " () (c" s "-l 0 " (str n) " " (str a) " " (str b) " 0 nil))\n")))
+
+;; Generate one case for area 1: def- closed-world mutual TCO and unboxed f64 helpers.
+(def- gen-def-priv-tco ((seed i64) (cid i64)) -> str
+  (let ((n (rng-range seed 1 10 35))
+        (k (rng-range seed 2 1 9))
+        (s (str cid)))
+    (cat
+      "(def- c" s "-f ((x f64) (y f64)) -> f64 (f64+ (f64* x (f64 1.25)) (f64- y (f64 0.5))))\n"
+      "(def- c" s "-ev ((n i64) (a i64) (d f64)) -> (list i64)\n"
+      "  (if (fx<= n 0) (list a (f64->int d)) (c" s "-od (fx- n 1) (fx+ a n) (c" s "-f d (f64 n)))))\n"
+      "(def- c" s "-od ((n i64) (a i64) (d f64)) -> (list i64)\n"
+      "  (if (fx<= n 0) (list a (f64->int d)) (c" s "-ev (fx- n 1) (fx- a (fx* n " (str k) ")) (f64/ d (f64 1.5)))))\n"
+      "(def- c" s " () (c" s "-ev " (str n) " " (str k) " (f64 2.0)))\n")))
+
+;; Generate one case for area 2: i64/int/BigInt/f64 overflow, union narrowing, and lea-sib scale=3.
+(def- gen-num-bigint-f64 ((seed i64) (cid i64)) -> str
+  (let ((x (rng-edge-i64 seed 1))
+        (d (rng-range seed 2 2 15))
+        (sh (rng-range seed 3 0 4))
+        (s (str cid)))
+    (cat
+      "(def- c" s "-nr ((v (or int f64 str))) -> (list any)\n"
+      "  (cond\n"
+      "    ((fixnump v) (list 'fx (fx+ v 1)))\n"
+      "    ((integerp v) (list 'bg (+ v 1)))\n"
+      "    ((f64p v) (list 'fl (f64->int (f64+ v (f64 0.5)))))\n"
+      "    (t (list 'st (len v)))))\n"
+      "(def- c" s " ()\n"
+      "  (let* ((big (+ 1152921504606846975 " (str (fx+ d 3)) "))\n"
+      "         (q1 (fx/ (fxshr " (str x) " " (str sh) ") " (str d) "))\n"
+      "         (q2 (fx/ -1152921504606846975 (if (fx= " (str d) " 0) 3 " (str d) ")))\n"
+      "         (r (fx+ q1 q2)))\n"
+      "    (list r (c" s "-nr r) (c" s "-nr big) (c" s "-nr (f64 " (str d) ".25)) (c" s "-nr \"ok\"))))\n")))
+
+;; Generate one case for area 3: strbuf FBIP/aliasing and bytes-* SIMD/word scanners.
+(def- gen-strbuf-bytes ((seed i64) (cid i64)) -> str
+  (let ((k (rng-range seed 1 1 12))
+        (bhi (rng-range seed 2 128 240))
+        (s (str cid)))
+    (cat
+      "(def- c" s " ()\n"
+      "  (let* ((sb (strbuf-new 8))\n"
+      "         (_1 (strbuf-push-str! sb \"  {a:\"))\n"
+      "         (_2 (strbuf-push-i64! sb " (str k) "))\n"
+      "         (_3 (strbuf-push-byte! sb 34))\n"
+      "         (_4 (strbuf-push-slice! sb \"xyz\\\"w\" 0 4))\n"
+      "         (s0 (strbuf-to-str sb))\n"
+      "         (s1 (cat s0 (bytes-byte " (str bhi) ")))\n"
+      "         (w (bytes-concat (list (bytes-u32 " (str (fx+ k 1000)) ") (bytes-u64 " (str (fx* k 99999)) ")))))\n"
+      "    (list (strbuf-len sb) (bytes-skip-json-ws s0 0 (len s0))\n"
+      "          (bytes-find-json-special s0 0 (len s0))\n"
+      "          (bytes-find-non-ascii s0 0) (bytes-find-non-ascii s1 0)\n"
+      "          (bytes-u32-at w 0) (bytes-u64-at w 4) (bytes-i64-at w 4))))\n")))
+
+;; Generate one case for area 4: vec/map/pvec FBIP updates under live aliasing.
+(def- gen-vec-fbip-alias ((seed i64) (cid i64)) -> str
+  (let ((a (rng-range seed 1 1 50))
+        (b (rng-range seed 2 1 50))
+        (s (str cid)))
+    (cat
+      "(def- c" s " ()\n"
+      "  (let* ((v0 (vec " (str a) " " (str b) " 3 4))\n"
+      "         (v-alias v0)\n"
+      "         (v1 (vec-set v0 1 (fx+ " (str a) " " (str b) ")))\n"
+      "         (m0 (put (put (make-map) \"a\" " (str a) ") \"b\" " (str b) "))\n"
+      "         (m-alias m0)\n"
+      "         (m1 (put m0 \"a\" (fx* " (str a) " 2))))\n"
+      "    (list (vec-ref v-alias 1) (vec-ref v1 1) (get m-alias \"a\") (get m1 \"a\") (map-len m1))))\n")))
+
+;; Generate one case for area 5: nested with-arena escaping primitives, lists, and closures under GC pressure.
+(def- gen-arena-gc ((seed i64) (cid i64)) -> str
+  (let ((n (rng-range seed 1 8 24))
+        (k (rng-range seed 2 1 15))
+        (s (str cid)))
+    (cat
+      "(def- c" s "-mk ((i i64) (acc (list i64))) -> (list i64)\n"
+      "  (if (fx<= i 0) acc (c" s "-mk (fx- i 1) (cons (fx+ i " (str k) ") acc))))\n"
+      "(def- c" s " ()\n"
+      "  (let* ((outer (with-arena\n"
+      "                  (let* ((xs (c" s "-mk " (str n) " nil))\n"
+      "                         (inner (with-arena (len (cat \"ab\" (str (car xs)))))))\n"
+      "                    (list (car xs) (length xs) inner))))\n"
+      "         (keep (c" s "-mk " (str (fx+ n 5)) " nil)))\n"
+      "    (list outer (car keep) (length keep))))\n")))
+
+;; Generate one case for area 6: module-private traits, default methods, and blanket impls on private ADTs.
+(def- gen-traits-mod-priv ((seed i64) (cid i64)) -> str
+  (let ((k (rng-range seed 1 1 30))
+        (m (rng-range seed 2 2 7))
+        (s (str cid)))
+    (cat
+      "(module m" s "\n"
+      "  (export run)\n"
+      "  (def- sec ((x i64)) -> i64 (fx+ (fx* x " (str m) ") " (str k) "))\n"
+      "  (data (W" s " a) (WV" s " (v a)))\n"
+      "  (trait (Tr" s " a)\n"
+      "    (tbase" s " ((x a)) -> i64)\n"
+      "    (def tdef" s " ((x a)) -> i64 (fx+ (sec (tbase" s " x)) 1)))\n"
+      "  (impl (Tr" s " i64) (def tbase" s " ((x i64)) -> i64 x))\n"
+      "  (impl ((a Tr" s ")) (Tr" s " (W" s " a))\n"
+      "    (def tbase" s " ((w (W" s " a))) -> i64 (match w ((WV" s " v) (sec (tbase" s " v))))))\n"
+      "  (def run () -> (list i64) (let ((w (WV" s " " (str k) "))) (list (tbase" s " w) (tdef" s " w)))))\n"
+      "(import m" s " :as m" s ")\n"
+      "(def- c" s " () (m" s "/run))\n")))
+
+;; Generate one case for area 7: recursive generic ADT construction and multi-arm match.
+(def- gen-adt-match ((seed i64) (cid i64)) -> str
+  (let ((a (rng-range seed 1 1 25))
+        (b (rng-range seed 2 1 25))
+        (c (rng-range seed 3 1 25))
+        (s (str cid)))
+    (cat
+      "(data (Nd" s " a) (Lf" s " (v a)) (Br" s " (l (Nd" s " a)) (r (Nd" s " a))))\n"
+      "(def- c" s "-sum ((t0 (Nd" s " i64))) -> i64\n"
+      "  (match t0\n"
+      "    ((Lf" s " v) v)\n"
+      "    ((Br" s " l r) (fx+ (c" s "-sum l) (c" s "-sum r)))))\n"
+      "(def- c" s " () (c" s "-sum (Br" s " (Lf" s " " (str a) ") (Br" s " (Lf" s " " (str b) ") (Lf" s " " (str c) ")))))\n")))
+
+;; Generate one case for area 8: xa-try catching user error, div0, and OOB inside with-arena.
+(def- gen-try-error ((seed i64) (cid i64)) -> str
+  (let ((k (rng-range seed 1 1 40))
+        (s (str cid)))
+    (cat
+      "(def- c" s " () !try\n"
+      "  (let* ((r1 (xa-try (lambda () (with-arena (if (fx> " (str k) " 0) (error \"e" s "\") 1)))))\n"
+      "         (r2 (xa-try (lambda () (fx/ " (str k) " 0))))\n"
+      "         (r3 (xa-try (lambda () (vec-ref (vec 1 2) 99))))\n"
+      "         (r4 (xa-try (lambda () (fx+ " (str k) " 10)))))\n"
+      "    (list (vec-ref r1 0) (vec-ref r2 0) (vec-ref r3 0) r4)))\n")))
+
+;; Generate one case for area 9: first-class builtin closures (integerp, fixnump, bytes-find-non-ascii) and multi-value bind.
+(def- gen-closures-ho ((seed i64) (cid i64)) -> str
+  (let ((k (rng-range seed 1 1 30))
+        (s (str cid)))
+    (cat
+      "(def- c" s "-mv ((x i64)) (values (fx+ x 1) (fx* x 2)))\n"
+      "(def- c" s " ()\n"
+      "  (let ((fi integerp) (ff fixnump) (fn bytes-find-non-ascii)\n"
+      "        (big (+ 1152921504606846975 " (str k) ")))\n"
+      "    (bind (a b) (c" s "-mv " (str k) ")\n"
+      "      (list a b (funcall fi a) (funcall fi big) (funcall ff a) (funcall ff big)\n"
+      "            (funcall fn \"abc\" 0) (funcall fn (cat \"ab\" (bytes-byte 200)) 0)))))\n")))
+
+;; Dispatch generator by area index 0..9 using per-case mixed seed.
+(def- gen-case-for-area ((area i64) (seed i64) (cid i64)) -> str
+  (case area
+    (0 (gen-licm-loop seed cid))
+    (1 (gen-def-priv-tco seed cid))
+    (2 (gen-num-bigint-f64 seed cid))
+    (3 (gen-strbuf-bytes seed cid))
+    (4 (gen-vec-fbip-alias seed cid))
+    (5 (gen-arena-gc seed cid))
+    (6 (gen-traits-mod-priv seed cid))
+    (7 (gen-adt-match seed cid))
+    (8 (gen-try-error seed cid))
+    (else (gen-closures-ho seed cid))))
+
+;; Return the human-readable name for area index 0..9.
+(def- area-name ((area i64)) -> str
+  (case area
+    (0 "licm_loop") (1 "def_priv_tco") (2 "num_bigint_f64")
+    (3 "strbuf_bytes") (4 "vec_fbip_alias") (5 "arena_gc")
+    (6 "traits_mod_priv") (7 "adt_match") (8 "try_error")
+    (else "closures_ho")))
+
+;; Build one batched Alien program combining `count` cases of `area` under `(def main () ...)`.
+(def- build-batch-src ((area i64) (bseed i64) (i i64) (count i64) (defs StrList) (calls StrList)) -> str
+  (if (fx>= i count)
+    (let ((eff (if (fx= area 8) " !try" "")))
+      (cat (bytes-concat (reverse defs))
+           "(def main ()" eff " (list " (string-join (reverse calls) " ") "))\n"))
+    (let ((cseed (fxand (fx+ bseed (fx* (fx+ i 1) 1000003)) 1152921504606846975)))
+      (build-batch-src area bseed (fx+ i 1) count
+        (cons (gen-case-for-area area cseed i) defs)
+        (cons (cat "(c" (str i) ")") calls)))))
+
+;; Run a command with a 60-second timeout and return #(rc stdout stderr).
+(def- run-to ((argv (list (? str)))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (cons "/usr/bin/timeout" (cons "60" argv)) ""))
+
+;; Truncate a diagnostic string to at most n bytes for concise error reporting.
+(def- trunc-s ((s str) (n i64)) -> str
+  (if (fx> (len s) n) (sub s 0 n) s))
+
+;; Require a zero exit code for positive fixtures; classify timeout (124), signal crash, or non-zero exit as [FAIL].
+(def- check-rc-ok ((tag str) (res (tuple i64 str str))) -> (? str)
+  (let ((rc (at res 0))
+        (err (at res 2)))
+    (cond
+      ((fx= rc 0) nil)
+      ((fx= rc 124) (cat "[FAIL] " tag " TIMEOUT (60s) err=" (trunc-s err 200)))
+      ((or (fx< rc 0) (fx>= rc 128))
+       (cat "[FAIL] " tag " SIGNAL CRASH rc=" (str rc) " err=" (trunc-s err 200)))
+      (t (cat "[FAIL] " tag " non-zero exit rc=" (str rc) " err=" (trunc-s err 200))))))
+
+;; Compare one positive oracle output against the rc=0 -O1 baseline; non-zero exits, crashes, and timeouts always fail.
+(def- check-oracle ((tag str) (base-out str) (res (tuple i64 str str))) -> (? str)
+  (let ((rc-err (check-rc-ok tag res)))
+    (if (not (null rc-err))
+      rc-err
+      (let ((out (at res 1)))
+        (if (equal out base-out)
+          nil
+          (cat "[FAIL] " tag " stdout mismatch: got=" (trunc-s out 160) " exp=" (trunc-s base-out 160)))))))
+
+;; Verify an intentional error-parity oracle: must exit non-zero cleanly (never rc=0, timeout, or signal crash) with a diagnostic.
+(def- check-error-oracle ((tag str) (res (tuple i64 str str))) -> (? str)
+  (let ((rc (at res 0))
+        (out (at res 1))
+        (err (at res 2)))
+    (cond
+      ((fx= rc 0) (cat "[FAIL] " tag " unexpectedly exited 0 on error-parity fixture (out=" (trunc-s out 120) ")"))
+      ((fx= rc 124) (cat "[FAIL] " tag " TIMEOUT (60s) on error-parity fixture"))
+      ((or (fx< rc 0) (fx>= rc 128))
+       (cat "[FAIL] " tag " SIGNAL CRASH rc=" (str rc) " on error-parity fixture"))
+      ((and (fx= (len err) 0) (fx= (len out) 0))
+       (cat "[FAIL] " tag " exited rc=" (str rc) " with empty diagnostic on error-parity fixture"))
+      (t nil))))
+
+;; Run a dedicated intentional error-parity fixture across -O1, -O2, GC64K, and alien-eval to verify fail-closed error parity.
+(def- verify-error-parity ((tmp-dir str)) -> (? str) (!fs !exec)
+  (let* ((src-path (cat tmp-dir "/err_parity.aln"))
+         (bin-o1 (cat tmp-dir "/err_o1"))
+         (bin-o2 (cat tmp-dir "/err_o2"))
+         (_w (write-file src-path "(def main () (fx/ 42 0))\n"))
+         (c1 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-path "--out-elf" bin-o1)))
+         (c2 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-o2)))
+         (ec1 (check-rc-ok "err-parity O1 compile" c1))
+         (ec2 (if (null ec1) (check-rc-ok "err-parity O2 compile" c2) ec1)))
+    (if (not (null ec2))
+      ec2
+      (let* ((e1 (check-error-oracle "err-parity O1" (run-to (list bin-o1 "--call" "main"))))
+             (e2 (if (null e1) (check-error-oracle "err-parity O2" (run-to (list bin-o2 "--call" "main"))) e1))
+             (e3 (if (null e2) (check-error-oracle "err-parity O1-GC64K" (run-to (list bin-o1 "--gc-size" "65536" "--call" "main"))) e2))
+             (e4 (if (null e3) (check-error-oracle "err-parity O2-GC64K" (run-to (list bin-o2 "--gc-size" "65536" "--call" "main"))) e3)))
+        (if (null e4)
+          (check-error-oracle "err-parity eval" (run-to (list "build/alien-eval" "--eval-file" src-path "--call" "main")))
+          e4)))))
+
+;; Execute all positive parity oracles on one generated batch file, requiring rc=0 across every oracle and exact stdout agreement.
+(def- verify-batch ((src-path str) (tmp-dir str) (qemu (? str)) (do-irv bool) (do-aireval bool) (area i64)) -> (? str) (!io !fs !exec)
+  (let* ((bin-o1 (cat tmp-dir "/b_o1"))
+         (bin-o2 (cat tmp-dir "/b_o2"))
+         (bin-a64 (cat tmp-dir "/b_a64"))
+         (c1 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-path "--out-elf" bin-o1)))
+         (c2 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-o2)))
+         (ec1 (check-rc-ok "O1 compile" c1))
+         (ec2 (if (null ec1) (check-rc-ok "O2 compile" c2) ec1)))
+    (if (not (null ec2))
+      ec2
+      (let* ((r-o1 (run-to (list bin-o1 "--call" "main")))
+             (eo1 (check-rc-ok "O1" r-o1)))
+        (if (not (null eo1))
+          eo1
+          (let* ((bout (at r-o1 1))
+                 (r-o2 (run-to (list bin-o2 "--call" "main")))
+                 (r-g1 (run-to (list bin-o1 "--gc-size" "65536" "--call" "main")))
+                 (r-g2 (run-to (list bin-o2 "--gc-size" "65536" "--call" "main")))
+                 (r-ev (run-to (list "build/alien-eval" "--eval-file" src-path "--call" "main")))
+                 (e1 (check-oracle "O2" bout r-o2))
+                 (e2 (if (null e1) (check-oracle "O1-GC64K" bout r-g1) e1))
+                 (e3 (if (null e2) (check-oracle "O2-GC64K" bout r-g2) e2))
+                 (e4 (if (null e3) (check-oracle "eval" bout r-ev) e3)))
+            (if (not (null e4))
+              e4
+              (let ((e5 (if (null qemu)
+                          nil
+                          (let* ((ca (run-to (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-a64)))
+                                 (eca (check-rc-ok "A64 compile" ca)))
+                            (if (not (null eca))
+                              eca
+                              (check-oracle "A64-O2" bout (run-to (list qemu bin-a64 "--call" "main"))))))))
+                (if (not (null e5))
+                  e5
+                  (let ((e6 (if (not do-irv)
+                              nil
+                              (check-rc-ok "ir-verify"
+                                (run-to (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--file" src-path))))))
+                    (cond
+                      ((not (null e6)) e6)
+                      ((or (not do-aireval) (fx= area 6)) nil)
+                      (t
+                       (let* ((air-p (cat tmp-dir "/b.airh"))
+                              (em (run-to (list "build/alien-compiler" "--call" "xa-emit-air-text" "--aln-file-arg" src-path "--args" "(\"all\" nil nil)" "--raw")))
+                              (eem (check-rc-ok "emit-air" em)))
+                         (if (not (null eem))
+                           eem
+                           (progn
+                             (write-file air-p (at em 1))
+                             (check-oracle "air-eval" bout
+                               (run-to (list "build/alien-air-eval" "--check-facts" "--file" air-p "--call" "main"))))))))))))))))))
+
+;; Run all batches for one area, returning #(ok-count fail-count irv-count aireval-count).
+(def- run-area-loop ((area i64) (seed i64) (bidx i64) (nbatches i64) (bsz i64)
+                     (irv-every i64) (ae-every i64) (tmp-dir str) (qemu (? str))
+                     (ok-p i64) (fail-p i64) (irv-p i64) (ae-p i64)) -> (tuple i64 i64 i64 i64) (!io !fs !exec)
+  (if (fx>= bidx nbatches)
+    (vec ok-p fail-p irv-p ae-p)
+    (let* ((bseed (fxand (fx+ seed (fx+ (fx* area 100003) (fx* bidx 7919))) 1152921504606846975))
+           (src (build-batch-src area bseed 0 bsz nil nil))
+           (spath (cat tmp-dir "/batch_" (area-name area) "_" (str bidx) ".aln"))
+           (_w (write-file spath src))
+           (do-irv (and (fx> irv-every 0) (fx= (fxmod bidx irv-every) 0)))
+           (do-ae (and (fx> ae-every 0) (fx= (fxmod bidx ae-every) 0)))
+           (err (verify-batch spath tmp-dir qemu do-irv do-ae area)))
+      (if (null err)
+        (run-area-loop area seed (fx+ bidx 1) nbatches bsz irv-every ae-every tmp-dir qemu
+          (fx+ ok-p bsz) fail-p (fx+ irv-p (if do-irv bsz 0)) (fx+ ae-p (if (and do-ae (not (fx= area 6))) bsz 0)))
+        (progn
+          (print-err (cat "DIVERGENCE in " (area-name area) " batch " (str bidx) " (" spath "): " err))
+          (run-area-loop area seed (fx+ bidx 1) nbatches bsz irv-every ae-every tmp-dir qemu
+            ok-p (fx+ fail-p 1) irv-p ae-p))))))
+
+;; Run all 10 feature areas plus the intentional error-parity check and print summary; return exit code 0 or 1.
+(def- run-all-areas ((area i64) (seed i64) (nbatches i64) (bsz i64) (irv-every i64) (ae-every i64)
+                     (tmp-dir str) (qemu (? str)) (tot-ok i64) (tot-fail i64) (tot-irv i64) (tot-ae i64)) -> i64 (!io !fs !exec)
+  (if (fx>= area 10)
+    (let* ((ep-err (verify-error-parity tmp-dir))
+           (all-fail (if (null ep-err) tot-fail (fx+ tot-fail 1))))
+      (progn
+        (if (null ep-err)
+          (print "  error-parity: ok=1 fail=0")
+          (print-err (cat "DIVERGENCE in error-parity: " ep-err)))
+        (print (cat "OPT-PARITY FUZZ SUMMARY: programs=" (str tot-ok) " error_parity=" (if (null ep-err) "1" "0")
+                    " mismatches=" (str all-fail)
+                    " ir-verify=" (str tot-irv) " air-eval=" (str tot-ae)
+                    " aarch64=" (if (null qemu) "SKIP" (str tot-ok))))
+        (if (fx= all-fail 0) 0 1)))
+    (let ((r (run-area-loop area seed 0 nbatches bsz irv-every ae-every tmp-dir qemu 0 0 0 0)))
+      (progn
+        (print (cat "  area " (area-name area) ": ok=" (str (at r 0)) " fail=" (str (at r 1))
+                    " irv=" (str (at r 2)) " air-eval=" (str (at r 3))))
+        (run-all-areas (fx+ area 1) seed nbatches bsz irv-every ae-every tmp-dir qemu
+          (fx+ tot-ok (at r 0)) (fx+ tot-fail (at r 1)) (fx+ tot-irv (at r 2)) (fx+ tot-ae (at r 3)))))))
+
+;; Parse a positive integer CLI option with a fallback default.
+(def- opt-i64 ((opts (map str any)) (key str) (defval i64)) -> i64
+  (let ((raw (get opts key)))
+    (if (null raw)
+      defval
+      (let ((n (string-to-number (str raw))))
+        (if (and (fixnump n) (fx>= n 0)) n defval)))))
+
+;; CLI entrypoint for tests/fuzz_opt_parity.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((specs (list
+                  (list "seed" 'str nil nil "PRNG seed (default 20261205)")
+                  (list "per-area" 'str nil nil "Programs per area across 10 areas (default 200)")
+                  (list "batch" 'str nil nil "Programs per compiled batch module (default 50)")
+                  (list "irv-every" 'str nil nil "Run alien-ir-verify every N batches, 0 to disable (default 2)")
+                  (list "air-eval-every" 'str nil nil "Run alien-air-eval every N batches, 0 to disable (default 4)")
+                  (list "tmp-dir" 'str nil nil "Scratch directory (default mktemp)")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cat "ERROR: " (cdr parsed))) 2)
+      (let ((opts (cdr parsed)))
+        (if (get opts "help")
+          (progn (print (cli/format-usage "fuzz_opt_parity.aln" "Optimization-parity differential fuzzer." specs)) 0)
+          (let* ((seed (opt-i64 opts "seed" 20261205))
+                 (per-area (opt-i64 opts "per-area" 200))
+                 (bsz0 (opt-i64 opts "batch" 50))
+                 (bsz (if (fx< bsz0 1) 1 bsz0))
+                 (nbatches (if (fx< (fx/ per-area bsz) 1) 1 (fx/ per-area bsz)))
+                 (irv-ev (opt-i64 opts "irv-every" 2))
+                 (ae-ev (opt-i64 opts "air-eval-every" 4))
+                 (qemu (sh/find-qemu-aarch64))
+                 (user-tmp (get opts "tmp-dir")))
+            (progn
+              (if (null qemu) (print "[SKIP] aarch64: qemu-aarch64 not found") nil)
+              (if (null user-tmp)
+                (sh/with-temp-dir "xa_optfuzz"
+                  (lambda ((tmp str)) -> i64
+                    (run-all-areas 0 seed nbatches bsz irv-ev ae-ev tmp qemu 0 0 0 0)))
+                (run-all-areas 0 seed nbatches bsz irv-ev ae-ev (str user-tmp) qemu 0 0 0 0)))))))))

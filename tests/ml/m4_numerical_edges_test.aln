@@ -1,0 +1,198 @@
+;;; Functional regressions for numerical edge cases in model layers and optimizers.
+
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.num :as num)
+(import ml.autograd :as ag)
+
+;; Requires a property so failures identify the numerical contract that changed.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ML edge regression: " label))))
+
+;; Compares a value against a finite expectation, rejecting non-finite values.
+(def- close-p ((actual f64) (expected f64) (tol f64)) -> bool
+  (f64< (num/f64-abs (f64- actual expected)) tol))
+
+;; Reads a rank-zero numerical result for comparison.
+(def- scalar ((x ten/Tensor)) -> f64
+  (car (ten/tensor-to-list x)))
+
+;; Verifies non-finite ignored logits do not affect either the loss or its derivatives.
+(def- test-cross-entropy () -> bool
+  (let* ((ninf (num/f64-neg (num/f64-inf)))
+         (logits (ten/tensor-from-f32-list '(2 2) (list ninf ninf 1000.0 999.0)))
+         (targets (ten/tensor-from-i64-list '(2) '(-100 0)))
+         (ignored (ten/tensor-from-i64-list '(2) '(-100 -100)))
+         (valid (ten/tensor-from-i64-list '(2) '(0 0)))
+         (vg (ag/value-and-grad (lambda (x) (ops/t-cross-entropy x targets -100)) logits))
+         (grad (ten/tensor-to-list (cdr vg)))
+         (mixed (ten/tensor-from-f32-list '(2 2) (list ninf 0.0 1000.0 999.0)))
+         (sm (ten/tensor-to-list (ops/t-softmax mixed -1))))
+    (check "ignore -Inf rows in mean loss" (close-p (scalar (car vg)) 0.3132616875 1e-6))
+    (check "ignore -Inf rows in gradient" (and (f64= (at grad 0) 0.0) (f64= (at grad 1) 0.0)))
+    (check "retain valid-row gradients" (and (close-p (at grad 2) -0.2689414214 1e-6)
+                                              (close-p (at grad 3) 0.2689414214 1e-6)))
+    (check "all ignored rows have zero loss" (f64= (scalar (ops/t-cross-entropy logits ignored -100)) 0.0))
+    (check "valid -Inf target still incurs infinite loss"
+      (f64= (scalar (ops/t-cross-entropy mixed valid -100)) (num/f64-inf)))
+    (check "i64 ignore index does not wrap to an i32 target"
+      (close-p (scalar (ops/t-cross-entropy (ten/tensor-from-f32-list '(1 2) '(1.0 0.0))
+                                           (ten/tensor-from-i32-list '(1) '(0)) 4294967296))
+               0.3132616875 1e-6))
+    (check "softmax handles -Inf masks and large finite values"
+      (and (f64= (at sm 0) 0.0) (f64= (at sm 1) 1.0) (close-p (at sm 2) 0.7310585786 1e-6)))))
+
+;; Verifies that clipping uses a wide norm and scales before narrowing gradient values.
+(def- test-clipping () -> bool
+  (let* ((half (ops/t-cast (ten/tensor-from-f32-list '(2) '(300.0 400.0)) 'f16))
+         (large32 (ten/tensor-from-f32-list '(2) '(3e19 4e19)))
+         (large64 (ten/tensor-from-f64-list '(2) '(3e199 4e199)))
+         (small64 (ten/tensor-from-f64-list '(2) '(3e-201 4e-201)))
+         (half-clip (opt/clip-grad-norm half 5.0))
+         (tiny-clip (opt/clip-grad-norm half 1e-5))
+         (large32-clip (opt/clip-grad-norm large32 5.0))
+         (zero-clip (opt/clip-grad-norm (ten/tensor-scalar-f32 0.0) 0.0))
+         (empty (opt/clip-grad-norm nil 5.0))
+         (nan-clip (opt/clip-grad-norm (ten/tensor-scalar-f32 (num/f64-nan)) 5.0))
+         (inf-clip (opt/clip-grad-norm
+                     (ten/tensor-from-f32-list '(2) (list (num/f64-inf) 1.0)) 5.0))
+         (norm-hilo (opt/global-grad-norm (list half small64)))
+         (norm-lohi (opt/global-grad-norm (list small64 half))))
+    (check "f16 norm does not overflow" (f64= (scalar (cdr half-clip)) 500.0))
+    (check "f16 clipped gradients preserve dtype and values"
+      (and (eq (ten/tensor-dtype (car half-clip)) 'f16)
+           (equal (ten/tensor-to-list (car half-clip)) '(3.0 4.0))))
+    (check "f16 clip coefficient is not prematurely rounded to zero"
+      (close-p (car (ten/tensor-to-list (car tiny-clip))) 6e-6 1e-7))
+    (check "f32 large gradients clip to finite nonzero values"
+      (close-p (car (ten/tensor-to-list (car large32-clip))) 3.0 1e-6))
+    (check "f64 scaled L2 does not overflow"
+      (close-p (f64/ (scalar (opt/global-grad-norm large64)) 5e199) 1.0 1e-14))
+    (check "f64 scaled L2 does not underflow"
+      (close-p (f64/ (scalar (opt/global-grad-norm small64)) 5e-201) 1.0 1e-14))
+    (check "mixed gradients preserve widest norm dtype independent of order"
+      (and (eq (ten/tensor-dtype norm-hilo) 'f64) (eq (ten/tensor-dtype norm-lohi) 'f64)
+           (f64= (scalar norm-hilo) (scalar norm-lohi))))
+    (check "zero gradients remain zero" (f64= (scalar (car zero-clip)) 0.0))
+    (check "empty gradients return an empty tree and zero norm"
+      (and (null (car empty)) (f64= (scalar (cdr empty)) 0.0)))
+    (check "NaN norm propagates" (and (num/f64-nan-p (scalar (cdr nan-clip)))
+                                     (num/f64-nan-p (scalar (car nan-clip)))))
+    (check "infinite norm yields zero coefficient"
+      (and (num/f64-inf-p (scalar (cdr inf-clip)))
+           (num/f64-nan-p (at (ten/tensor-to-list (car inf-clip)) 0))
+           (f64= (at (ten/tensor-to-list (car inf-clip)) 1) 0.0)))))
+
+;; Checks that zero-element leaves contribute zero without losing the tree shape or norm dtype.
+(def- test-empty-clipping () -> bool
+  (let* ((empty64 (ten/tensor-from-f64-list '(0) nil))
+         (empty32 (ten/tensor-from-f32-list '(2 0) nil))
+         (nonempty (ten/tensor-from-f64-list '(2) '(3.0 4.0)))
+         (only-norm (opt/global-grad-norm empty64))
+         (only-clip (opt/clip-grad-norm empty64 1.0))
+         (mixed-norm (opt/global-grad-norm (list empty32 nonempty)))
+         (mixed-clip (opt/clip-grad-norm (list empty32 nonempty) 2.5))
+         (clipped-empty (car (car mixed-clip)))
+         (clipped-values (ten/tensor-to-list (nth 1 (car mixed-clip)))))
+    (check "empty f64 leaf has zero f64 norm"
+      (and (eq (ten/tensor-dtype only-norm) 'f64) (f64= (scalar only-norm) 0.0)))
+    (check "clipping a lone empty f64 leaf preserves it"
+      (and (equal (ten/tensor-shape (car only-clip)) '(0))
+           (null (ten/tensor-to-list (car only-clip)))
+           (f64= (scalar (cdr only-clip)) 0.0)))
+    (check "empty f32 leaf does not change mixed f64 norm"
+      (and (eq (ten/tensor-dtype mixed-norm) 'f64) (f64= (scalar mixed-norm) 5.0)))
+    (check "mixed clipping preserves the empty leaf and scales the other leaf"
+      (and (eq (ten/tensor-dtype clipped-empty) 'f32)
+           (equal (ten/tensor-shape clipped-empty) '(2 0))
+           (null (ten/tensor-to-list clipped-empty))
+           (f64= (scalar (cdr mixed-clip)) 5.0)
+           (close-p (at clipped-values 0) 1.5 1e-6)
+           (close-p (at clipped-values 1) 2.0 1e-6)))))
+
+;; Checks optimizer step arithmetic, singleton normalization, and causality with a two-token oracle.
+(def- test-step-and-model () -> bool
+  (let* ((p (ten/tensor-from-f64-list '(1) '(2.0)))
+         (g (ten/tensor-from-f64-list '(1) '(3.0)))
+         (sgd0 (opt/sgd-init p))
+         (adam0 (opt/adamw-init p))
+         (sgd (opt/sgd-step p g sgd0 0.1 0.9 0.2))
+         (a1 (opt/adamw-step p g adam0 0.1 0.9 0.999 1e-8 0.2))
+         (s (opt/make-adamstate 100000 g (ops/t-mul g g)))
+         (a2 (opt/adamw-step p g s 0.1 0.9 0.999 1e-8 0.2))
+         (x (ten/tensor-from-f32-list '(1 1) '(7.0)))
+         (gain (nn/init-rmsnorm 1))
+         (qk (ten/tensor-zeros '(1 1 2 2) 'f32))
+         (v (ten/tensor-from-f32-list '(1 1 2 1) '(2.0 6.0)))
+         (qk1 (ten/tensor-from-f32-list '(1 1 1 2) '(3.0 4.0)))
+         (v1 (ten/tensor-from-f32-list '(1 1 1 1) '(2.0))))
+    (check "SGD and AdamW initialize at step zero with zero buffers"
+      (and (fx= (opt/sgdstate-step sgd0) 0)
+           (fx= (opt/adamstate-step adam0) 0)
+           (equal (ten/tensor-to-list (opt/sgdstate-bufs sgd0)) '(0.0))
+           (equal (ten/tensor-to-list (opt/adamstate-m adam0)) '(0.0))
+           (equal (ten/tensor-to-list (opt/adamstate-v adam0)) '(0.0))))
+    (check "SGD L2 decay is in the momentum gradient" (close-p (scalar (car sgd)) 1.66 1e-12))
+    (check "AdamW first-step bias correction and decoupled decay"
+      (and (fx= (opt/adamstate-step (cdr a1)) 1) (close-p (scalar (car a1)) 1.8600000003333332 1e-12)))
+    (check "AdamW converged bias correction"
+      (and (fx= (opt/adamstate-step (cdr a2)) 100001) (close-p (scalar (car a2)) 1.8600000003333332 1e-12)))
+    (check "singleton LayerNorm yields the bias" (f64= (scalar (nn/layernorm-fwd gain nil 1e-5 x)) 0.0))
+    (check "singleton RMSNorm uses epsilon" (close-p (scalar (nn/rmsnorm-fwd gain 1e-5 x)) 1.0 1e-6))
+    (check "single-token RoPE is identity" (equal (ten/tensor-to-list (ops/t-rope qk1 10000.0)) '(3.0 4.0)))
+    (check "single-token attention selects the sole value"
+      (equal (ten/tensor-to-list (ops/t-causal-sdpa qk1 qk1 v1)) '(2.0)))
+    (check "causal mask excludes future token"
+      (equal (ten/tensor-to-list (ops/t-causal-sdpa qk qk v)) '(2.0 4.0)))))
+
+;; Checks that narrow activation dtypes do not narrow the normalization statistics or epsilon.
+(def- test-narrow-normalization () -> bool
+  (let* ((x (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(300.0)) 'f16))
+         (w (ten/tensor-ones '(1) 'f16))
+         (b (ten/tensor-full '(1) 'f16 2.0))
+         (xl (nn/layernorm-fwd w b 1e-8 x))
+         (xr (nn/rmsnorm-fwd w 1e-8 x))
+         (xb (ten/tensor-full '(1 1) 'bf16 1e20))
+         (br (nn/rmsnorm-fwd (ten/tensor-ones '(1) 'bf16) 1e-8 xb)))
+    (check "f16 constant LayerNorm preserves an epsilon narrower than f16"
+      (and (eq (ten/tensor-dtype xl) 'f16) (f64= (scalar xl) 2.0)))
+    (check "f16 RMSNorm squares in a wide dtype"
+      (and (eq (ten/tensor-dtype xr) 'f16) (f64= (scalar xr) 1.0)))
+    (check "bf16 RMSNorm handles input whose square overflows even f32"
+      (and (eq (ten/tensor-dtype br) 'bf16) (f64= (scalar br) 1.0)))))
+
+;; Verifies a small half-precision gradient still produces a nonzero AdamW variance and normal update.
+(def- test-half-adamw () -> bool
+  (let* ((p (ten/tensor-full nil 'f16 2.0))
+         (g (ten/tensor-scalar-f32 1e-4))
+         (step (opt/adamw-step p g (opt/adamw-init p) 0.1 0.9 0.999 1e-8 0.2))
+         (v (opt/adamstate-v (cdr step))))
+    (check "AdamW retains an f32 second moment for a half parameter"
+      (and (eq (ten/tensor-dtype v) 'f32) (close-p (scalar v) 1e-11 1e-16)))
+    (check "AdamW uses widened variance and decays the half parameter before rounding"
+      (and (eq (ten/tensor-dtype (car step)) 'f16)
+           (close-p (scalar (car step)) 1.860009999 5e-4)))))
+
+;; Checks the hot intrinsic IDs against the uncached hash, including an extension symbol.
+(def- test-op-hash-prefixes ((ops (list sym))) -> bool
+  (if (null ops)
+    t
+    (let* ((op (car ops))
+           (prefix (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") (str op)))
+           (expected (num/hash120-mix-int (num/hash120-mix-int prefix 0) 0)))
+      (check (cat "unchanged tensor op ID: " (str op)) (equal (ten/hash-op-id op nil nil) expected))
+      (test-op-hash-prefixes (cdr ops)))))
+
+;; Runs the pure numerical contracts under the same backends as the other ML tests.
+(def main () -> str
+  (test-op-hash-prefixes '(mul add expand fill cast sub sum div reshape transpose contiguous matmul slice
+                            reduce-max tanh rsqrt exp sqrt gather where bmm concat arange permute gelu silu relu custom-op))
+  (test-cross-entropy)
+  (test-clipping)
+  (test-empty-clipping)
+  (test-step-and-model)
+  (test-narrow-normalization)
+  (test-half-adamw)
+  "ML_NUMERICAL_EDGES_OK")

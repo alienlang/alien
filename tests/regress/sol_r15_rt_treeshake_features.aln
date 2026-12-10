@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k
+
+;; Cross the fixnum boundary at runtime (rather than embedding a BigInt literal).
+(def bump (x) (+ x 1))
+
+;; Force the float error path through the runtime rather than a static type diagnostic.
+(def float-value (x) (f64 x))
+
+;; Exercise address-taken actor entry points and actor-side result transfer.
+(def child (dst) !actors (send dst (list 'actor 42)))
+
+;; Keep a builtin closure, the indirect call path and the catch-return/xa-try landing pads live.
+(def main () (!actors !exec !try)
+  (let* ((src (parse-lisp "(1152921504606846975 bad-float)"))
+         (x (car (car src)))
+         (trap (xa-try (lambda () (float-value (cadr (car src))))))
+         (jobs (pmap-vec bump (vec 40 41)))
+         (_ (spawn child (list (self))))
+         (msg (recv-timeout 5000))
+         (digest (apply sha256 (list "abc")))
+         (exec (sys-exec (list "/bin/echo" "exec") "")))
+    (list (bump x)
+          (at trap 0)
+          (at jobs 1)
+          (catch-return (return-val msg))
+          (len digest)
+          (byte digest 0)
+          (at exec 0)
+          (at exec 1))))

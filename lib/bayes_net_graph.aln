@@ -1,0 +1,162 @@
+;;; Bayesian network validation, Kahn ordering, and directed Bayes-Ball traversal.
+(module bayes_net_graph
+  (import result :as r)
+  (import prob_limits :as p)
+  (export BnNode make-BnNode bnnode-cardinality bnnode-parents BnGraph build
+    graph-limit graph-size graph-card graph-parents graph-table evidence? has-node? valid-node? d-separated?)
+
+  ;; A CPT indexes the child fastest, followed by its parents in supplied order.
+  (struct BnNode (cardinality i64) (parents (list i64)) (cpt f64-vec))
+
+  ;; Contains only validated nodes and their log tables; the constructor stays private.
+  (struct BnGraph (nodes (vec BnNode)) (children (vec (list i64))) (tables (vec f64-vec)) (limit p/ProbLimits))
+
+  ;; The same resource policy governs all queries against the validated graph.
+  (def graph-limit ((g BnGraph)) -> p/ProbLimits (bngraph-limit g))
+  ;; Node IDs are consecutive in graph order.
+  (def graph-size ((g BnGraph)) -> i64 (len (bngraph-nodes g)))
+  ;; Returns the radix for a validated node ID.
+  (def graph-card ((g BnGraph) (i i64)) -> i64 (bnnode-cardinality (at (bngraph-nodes g) i)))
+  ;; Preserves the CPT's supplied parent ordering.
+  (def graph-parents ((g BnGraph) (i i64)) -> (list i64) (bnnode-parents (at (bngraph-nodes g) i)))
+  ;; Gives the validated CPT in log space, including exact zero probabilities.
+  (def graph-table ((g BnGraph) (i i64)) -> f64-vec (at (bngraph-tables g) i))
+
+  ;; Checks numeric IDs before vector lookup.
+  (def valid-node? ((i i64) (n i64)) -> bool (and (fx>= i 0) (fx< i n)))
+
+  ;; Probes a scope by ID without allocating an intermediate set.
+  (def has-node? ((xs (list i64)) (i i64)) -> bool
+    (and (not (null xs)) (or (fx= i (car xs)) (has-node? (cdr xs) i))))
+
+  ;; Checks all cardinalities before using them in mixed-radix size calculations.
+  (def- cards? ((ns (vec BnNode)) (i i64) (n i64) (cap i64)) -> bool
+    (or (fx= i n)
+        (let ((c (bnnode-cardinality (at ns i))))
+          (and (fx> c 0) (fx<= c cap) (cards? ns (fx+ i 1) n cap)))))
+
+  ;; Rejects bad or repeated parents and computes CPT size without overflow.
+  (def- scope-size ((ns (vec BnNode)) (ps (list i64)) (seen (list i64))
+                    (i i64) (n i64) (cells i64) (cap i64)) -> i64
+    (if (null ps) cells
+      (let ((j (car ps)))
+        (if (or (not (valid-node? j n)) (fx= j i) (has-node? seen j)) -1
+          (let ((d (bnnode-cardinality (at ns j))))
+            (if (not (p/fits? d cells cap)) -1
+              (scope-size ns (cdr ps) (cons j seen) i n (fx* cells d) cap)))))))
+
+  ;; Builds inverted edges for linear-time Kahn processing and Bayes-Ball.
+  (def- add-children! ((ps (list i64)) (child i64) (cs (!vec (list i64)))) -> (!vec (list i64))
+    (if (null ps) cs
+      (let* ((j (car ps)) (children (cons child (at cs j))))
+        (add-children! (cdr ps) child (put cs j children)))))
+
+  ;; Collects adjacency only after every parent reference was validated.
+  (def- children! ((ns (vec BnNode)) (i i64) (n i64) (cs (!vec (list i64)))) -> (vec (list i64))
+    (if (fx= i n) cs
+      (children! ns (fx+ i 1) n (add-children! (bnnode-parents (at ns i)) i cs))))
+
+  ;; Seeds the Kahn frontier and indegrees in one pass.
+  (def- degrees! ((ns (vec BnNode)) (i i64) (n i64) (q (list i64)) (d !i32-vec)) -> (pair (list i64) i32-vec)
+    (if (fx= i n) (cons q d)
+      (let ((k (len (bnnode-parents (at ns i)))))
+        (degrees! ns (fx+ i 1) n (if (fx= k 0) (cons i q) q) (i32-vec-set d i k)))))
+
+  ;; Processes a frontier vertex and queues every child whose last parent was removed.
+  (def- kahn-edges! ((cs (vec (list i64))) (xs (list i64)) (q (list i64)) (seen i64) (n i64) (d !i32-vec)) -> bool
+    (if (null xs)
+      (if (null q) (fx= seen n)
+        (kahn-edges! cs (at cs (car q)) (cdr q) (fx+ seen 1) n d))
+      (let* ((v (car xs)) (k (fx- (i32-vec-ref d v) 1)))
+        (kahn-edges! cs (cdr xs) (if (fx= k 0) (cons v q) q) seen n (i32-vec-set d v k)))))
+
+  ;; Copies indegrees into an affine vector for the destructive-looking pure traversal.
+  (def- copy-deg! ((src i32-vec) (i i64) (n i64) (d !i32-vec)) -> !i32-vec
+    (if (fx= i n) d
+      (copy-deg! src (fx+ i 1) n (i32-vec-set d i (i32-vec-ref src i)))))
+
+  ;; Validates CPT shape, nonnegative finite mass, row normalization, and total input cells.
+  (def- tables? ((ns (vec BnNode)) (i i64) (n i64) (left i64)) -> bool
+    (or (fx= i n)
+        (let* ((v (at ns i)) (card (bnnode-cardinality v)) (table (bnnode-cpt v))
+               (size (scope-size ns (bnnode-parents v) nil i n card left)))
+          (and (fx> size 0) (fx<= size left) (fx= size (f64-vec-len table))
+               (p/probability-rows? table card) (tables? ns (fx+ i 1) n (fx- left size))))))
+
+  ;; Converts one already checked table to log domain.
+  (def- table-logs! ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (table-logs! src (fx+ i 1) n (f64-vec-set out i (p/log-prob (f64-vec-ref src i))))))
+
+  ;; Builds a typed table vector after acyclicity and storage have been confirmed.
+  (def- all-logs! ((ns (vec BnNode)) (i i64) (n i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx= i n) out
+      (let* ((src (bnnode-cpt (at ns i))) (length (f64-vec-len src)))
+        (all-logs! ns (fx+ i 1) n (put out i (table-logs! src 0 length (f64-vec-make length 0.0)))))))
+
+  ;; Builds a validated DAG, rejecting cycles rather than attempting approximate inference.
+  (def build ((ns (vec BnNode)) (l p/ProbLimits)) -> (r/Result BnGraph str)
+    (let* ((n (len ns)) (cap (p/problimits-max-cells l)) (work (p/problimits-max-work l))
+           (cells (if (fx< cap work) cap work)))
+      (cond
+        ((or (not (p/limits? l)) (fx= n 0) (not (p/fits? n n cells)))
+         (r/Err "bn: empty graph or size outside limits"))
+        ((or (not (cards? ns 0 n cells)) (not (tables? ns 0 n cells)))
+         (r/Err "bn: invalid nodes, parent scope, or conditional probabilities"))
+        (t (let* (((none (list i64)) nil)
+                  (cs (children! ns 0 n (vec-make n none)))
+                  (d (degrees! ns 0 n nil (i32-vec-make n 0)))
+                  (empty (f64-vec-make 0 0.0)))
+             (if (kahn-edges! cs nil (car d) 0 n (copy-deg! (cdr d) 0 n (i32-vec-make n 0)))
+               (r/Ok (make-BnGraph ns cs (all-logs! ns 0 n (vec-make n empty)) l))
+               (r/Err "bn: directed cycle")))))))
+
+  ;; Validates entries in the evidence vector; -1 denotes a missing observation.
+  (def- evidence-values? ((g BnGraph) (e i32-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((x (i32-vec-ref e i)))
+          (and (fx>= x -1) (fx< x (graph-card g i)) (evidence-values? g e (fx+ i 1) n)))))
+
+  ;; Validates shape before reading evidence entries.
+  (def evidence? ((g BnGraph) (e i32-vec)) -> bool
+    (let ((n (graph-size g))) (and (fx= n (i32-vec-len e)) (evidence-values? g e 0 n))))
+
+  ;; Seeds reverse reachability at every observed node.
+  (def- observed ((e i32-vec) (i i64) (n i64) (out (list i64))) -> (list i64)
+    (if (fx= i n) out
+      (observed e (fx+ i 1) n (if (fx>= (i32-vec-ref e i) 0) (cons i out) out))))
+
+  ;; Finds all ancestors of evidence, including the evidence itself.
+  (def- ancestors! ((g BnGraph) (q (list i64)) (a !i32-vec)) -> i32-vec
+    (if (null q) a
+      (let ((x (car q)))
+        (if (fx= 0 (i32-vec-ref a x))
+          (ancestors! g (append (graph-parents g x) (cdr q)) (i32-vec-set a x 1))
+          (ancestors! g (cdr q) a)))))
+
+  ;; Encodes an arrival direction in the low bit of a queue entry.
+  (def- arrivals ((xs (list i64)) (dir i64) (q (list i64))) -> (list i64)
+    (if (null xs) q (arrivals (cdr xs) dir (cons (fx+ (fx* 2 (car xs)) dir) q))))
+
+  ;; Visits each (node, arrival direction) at most once; colliders open only along ancestors of evidence.
+  (def- ball! ((g BnGraph) (e i32-vec) (anc i32-vec) (to i64) (q (list i64)) (seen !i32-vec)) -> bool
+    (if (null q) t
+      (let* ((idx (car q)) (x (fx/ idx 2)) (from-child (fx= (fxmod idx 2) 0)))
+        (cond
+          ((fx= x to) nil)
+          ((fx= (i32-vec-ref seen idx) 1) (ball! g e anc to (cdr q) seen))
+          (t (let* ((clear (fx< (i32-vec-ref e x) 0))
+                    (up (if from-child clear (fx= (i32-vec-ref anc x) 1)))
+                    (q1 (if clear (arrivals (at (bngraph-children g) x) 1 (cdr q)) (cdr q)))
+                    (q2 (if up (arrivals (graph-parents g x) 0 q1) q1)))
+               (ball! g e anc to q2 (i32-vec-set seen idx 1))))))))
+
+  ;; Checks graphical separation, not accidental independence caused by a parameter choice.
+  (def d-separated? ((g BnGraph) (x i64) (y i64) (e i32-vec)) -> (r/Result bool str)
+    (let ((n (graph-size g)))
+      (if (or (not (evidence? g e)) (not (valid-node? x n)) (not (valid-node? y n))
+              (fx>= (i32-vec-ref e x) 0) (fx>= (i32-vec-ref e y) 0)
+              (not (p/fits? n 2 (p/problimits-max-cells (graph-limit g)))))
+        (r/Err "bn: invalid d-separation endpoints or evidence")
+        (r/Ok (ball! g e (ancestors! g (observed e 0 n nil) (i32-vec-make n 0)) y (list (fx* x 2))
+          (i32-vec-make (fx* n 2) 0)))))))

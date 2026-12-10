@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; N-03: a module may not define a builtin type name; flattening would rebind every importer's i64 annotations to str
+(module a
+  (export i64 f)
+  (type i64 str)
+  (def f ((x i64)) -> i64 (cat x "!")))
+(import a)
+(def g ((n i64)) -> i64 n)
+(def main () (list (f "hi") (g "oops")))

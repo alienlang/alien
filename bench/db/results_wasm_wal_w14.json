@@ -1,0 +1,2104 @@
+{
+  "benchmark": "bench/db/bench_wasm_wal_vs_sqljs.mjs",
+  "node": {
+    "runtime": "node v24.19.0",
+    "sqljs_version": "1.17.0",
+    "wasm_target": "wasm32",
+    "nursery_bytes": 16777216,
+    "runs": 5,
+    "base_rows": 10000,
+    "replay_committed_frames": 1000,
+    "torn_tail_bytes": 27,
+    "filesystem_magic": "0x9123683e",
+    "methodology": {
+      "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+      "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+      "reload": "Read and recover 1000 commits plus repair the torn tail, then verify a weighted balance query. SQLite reads its last atomically published image, opens it, and runs the same query.",
+      "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed."
+    },
+    "persist_100_row_commit": {
+      "alien_ms": 0.769,
+      "sqljs_ms": 4.785,
+      "sqljs_over_alien": 6.221,
+      "bytes": {
+        "wal_delta": 6228,
+        "sqlite_export": 278528
+      },
+      "samples_ms": [
+        [
+          0.769,
+          4.785
+        ],
+        [
+          0.758,
+          4.689
+        ],
+        [
+          0.779,
+          5.884
+        ],
+        [
+          0.738,
+          4.376
+        ],
+        [
+          0.782,
+          5.226
+        ]
+      ]
+    },
+    "persist_1000_row_commit": {
+      "alien_ms": 2.573,
+      "sqljs_ms": 4.794,
+      "sqljs_over_alien": 1.863,
+      "bytes": {
+        "wal_delta": 62028,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          4.363,
+          3.34
+        ],
+        [
+          2.573,
+          5.42
+        ],
+        [
+          4.079,
+          4.416
+        ],
+        [
+          2.265,
+          4.914
+        ],
+        [
+          2.387,
+          4.794
+        ]
+      ]
+    },
+    "reload_and_query": {
+      "alien_ms": 127.995,
+      "sqljs_ms": 2.099,
+      "sqljs_over_alien": 0.016,
+      "bytes": {
+        "wal_with_torn_tail": 710071,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          128.831,
+          2.166
+        ],
+        [
+          127.121,
+          2.558
+        ],
+        [
+          144.81,
+          2.084
+        ],
+        [
+          127.995,
+          1.798
+        ],
+        [
+          127.037,
+          2.099
+        ]
+      ]
+    },
+    "checkpoint": {
+      "alien_ms": 27.179,
+      "sqljs_ms": 3.9,
+      "sqljs_over_alien": 0.143,
+      "bytes": {
+        "wal_checkpoint": 682044,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          28.261,
+          4.802
+        ],
+        [
+          25.999,
+          3.334
+        ],
+        [
+          27.179,
+          3.787
+        ],
+        [
+          26.841,
+          3.9
+        ],
+        [
+          28.025,
+          5.993
+        ]
+      ]
+    }
+  },
+  "bun": {
+    "runtime": "bun 1.3.11",
+    "sqljs_version": "1.17.0",
+    "wasm_target": "wasm32",
+    "nursery_bytes": 16777216,
+    "runs": 5,
+    "base_rows": 10000,
+    "replay_committed_frames": 1000,
+    "torn_tail_bytes": 27,
+    "filesystem_magic": "0x9123683e",
+    "methodology": {
+      "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+      "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+      "reload": "Read and recover 1000 commits plus repair the torn tail, then verify a weighted balance query. SQLite reads its last atomically published image, opens it, and runs the same query.",
+      "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed."
+    },
+    "persist_100_row_commit": {
+      "alien_ms": 0.729,
+      "sqljs_ms": 3.91,
+      "sqljs_over_alien": 5.363,
+      "bytes": {
+        "wal_delta": 6228,
+        "sqlite_export": 278528
+      },
+      "samples_ms": [
+        [
+          0.659,
+          4.027
+        ],
+        [
+          0.602,
+          3.736
+        ],
+        [
+          2.236,
+          3.722
+        ],
+        [
+          0.729,
+          3.91
+        ],
+        [
+          0.744,
+          34.871
+        ]
+      ]
+    },
+    "persist_1000_row_commit": {
+      "alien_ms": 2.376,
+      "sqljs_ms": 3.406,
+      "sqljs_over_alien": 1.433,
+      "bytes": {
+        "wal_delta": 62028,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          2.392,
+          5.899
+        ],
+        [
+          2.254,
+          3.248
+        ],
+        [
+          2.697,
+          6.913
+        ],
+        [
+          2.376,
+          3.406
+        ],
+        [
+          2.021,
+          3.248
+        ]
+      ]
+    },
+    "reload_and_query": {
+      "alien_ms": 152.767,
+      "sqljs_ms": 2.175,
+      "sqljs_over_alien": 0.014,
+      "bytes": {
+        "wal_with_torn_tail": 710071,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          152.767,
+          2.471
+        ],
+        [
+          155.706,
+          2.375
+        ],
+        [
+          147.953,
+          2.167
+        ],
+        [
+          156.217,
+          2.175
+        ],
+        [
+          147.102,
+          2.104
+        ]
+      ]
+    },
+    "checkpoint": {
+      "alien_ms": 28.886,
+      "sqljs_ms": 4.236,
+      "sqljs_over_alien": 0.147,
+      "bytes": {
+        "wal_checkpoint": 682044,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          32.219,
+          3.872
+        ],
+        [
+          28.886,
+          4.091
+        ],
+        [
+          28.204,
+          4.236
+        ],
+        [
+          37.789,
+          5.72
+        ],
+        [
+          27.371,
+          4.781
+        ]
+      ]
+    }
+  },
+  "wave_15_2": {
+    "before_revision": "b2d9e939",
+    "comparison": "Same compiler, host, 16 MiB nursery, and updated nine-sample harness for ADBW v2 before and v3 after. The earlier five-sample runs are retained above.",
+    "notes": "Runs were sequential on the same four-core affinity on a shared host. Sync and publication times vary. Cold reload measures checkpoint-only open, not a query or process startup; SQLite may defer page work until query. The full reload metric includes the 1000 incremental frames, query, and torn-tail repair.",
+    "node": {
+      "before": {
+        "runtime": "node v24.19.0",
+        "sqljs_version": "1.17.0",
+        "wasm_target": "wasm32",
+        "nursery_bytes": 16777216,
+        "runs": 9,
+        "base_rows": 10000,
+        "replay_committed_frames": 1000,
+        "torn_tail_bytes": 27,
+        "filesystem_magic": "0x9123683e",
+        "methodology": {
+          "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+          "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+          "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+          "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+          "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+          "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+        },
+        "persist_100_row_commit": {
+          "alien_ms": 0.687,
+          "sqljs_ms": 4.265,
+          "sqljs_over_alien": 6.213,
+          "bytes": {
+            "wal_delta": 6228,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              0.676,
+              4.265
+            ],
+            [
+              0.597,
+              4.059
+            ],
+            [
+              0.649,
+              3.905
+            ],
+            [
+              0.596,
+              4.193
+            ],
+            [
+              0.721,
+              4.529
+            ],
+            [
+              0.704,
+              4.728
+            ],
+            [
+              0.832,
+              4.131
+            ],
+            [
+              0.73,
+              4.398
+            ],
+            [
+              0.687,
+              4.428
+            ]
+          ]
+        },
+        "persist_1000_row_commit": {
+          "alien_ms": 2.182,
+          "sqljs_ms": 4.55,
+          "sqljs_over_alien": 2.085,
+          "bytes": {
+            "wal_delta": 62028,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              2.234,
+              4.739
+            ],
+            [
+              2.182,
+              4.322
+            ],
+            [
+              2.117,
+              4.575
+            ],
+            [
+              2.17,
+              4.603
+            ],
+            [
+              2.103,
+              4.55
+            ],
+            [
+              1.994,
+              4.313
+            ],
+            [
+              2.217,
+              5.125
+            ],
+            [
+              2.277,
+              4.494
+            ],
+            [
+              3.471,
+              3.692
+            ]
+          ]
+        },
+        "cold_checkpoint_reload": {
+          "alien_ms": 97.85,
+          "sqljs_ms": 0.329,
+          "sqljs_over_alien": 0.003,
+          "bytes": {
+            "wal_checkpoint": 620044,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              99.292,
+              0.357
+            ],
+            [
+              97.745,
+              0.238
+            ],
+            [
+              95.565,
+              0.343
+            ],
+            [
+              93.306,
+              0.272
+            ],
+            [
+              94.079,
+              0.329
+            ],
+            [
+              97.898,
+              0.273
+            ],
+            [
+              97.85,
+              0.33
+            ],
+            [
+              100.659,
+              0.294
+            ],
+            [
+              99.926,
+              0.35
+            ]
+          ]
+        },
+        "reload_and_query": {
+          "alien_ms": 116.243,
+          "sqljs_ms": 1.776,
+          "sqljs_over_alien": 0.015,
+          "bytes": {
+            "wal_with_torn_tail": 710071,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              114.905,
+              2.162
+            ],
+            [
+              114.846,
+              1.689
+            ],
+            [
+              122.217,
+              2.601
+            ],
+            [
+              116.243,
+              1.927
+            ],
+            [
+              109.47,
+              1.776
+            ],
+            [
+              138.445,
+              1.557
+            ],
+            [
+              113.195,
+              1.765
+            ],
+            [
+              128.88,
+              1.684
+            ],
+            [
+              117.66,
+              1.84
+            ]
+          ]
+        },
+        "checkpoint_codec": {
+          "alien_ms": 20.924,
+          "sqljs_ms": 0.749,
+          "sqljs_over_alien": 0.036,
+          "bytes": {
+            "wal_checkpoint": 682044,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              20.295,
+              0.755
+            ],
+            [
+              20.499,
+              0.482
+            ],
+            [
+              23.562,
+              1.001
+            ],
+            [
+              21.579,
+              0.482
+            ],
+            [
+              21.567,
+              0.839
+            ],
+            [
+              19.721,
+              0.504
+            ],
+            [
+              22.668,
+              0.769
+            ],
+            [
+              19.215,
+              0.739
+            ],
+            [
+              20.924,
+              0.749
+            ]
+          ]
+        },
+        "checkpoint": {
+          "alien_ms": 28.262,
+          "sqljs_ms": 4.128,
+          "sqljs_over_alien": 0.146,
+          "bytes": {
+            "wal_checkpoint": 682044,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              25.593,
+              3.342
+            ],
+            [
+              22.982,
+              3.877
+            ],
+            [
+              25.22,
+              4.128
+            ],
+            [
+              22.942,
+              3.48
+            ],
+            [
+              33.656,
+              4.536
+            ],
+            [
+              31.942,
+              4.53
+            ],
+            [
+              28.262,
+              4.463
+            ],
+            [
+              48.953,
+              4.261
+            ],
+            [
+              32.501,
+              4.01
+            ]
+          ]
+        }
+      },
+      "after": {
+        "runtime": "node v24.19.0",
+        "sqljs_version": "1.17.0",
+        "wasm_target": "wasm32",
+        "nursery_bytes": 16777216,
+        "runs": 9,
+        "base_rows": 10000,
+        "replay_committed_frames": 1000,
+        "torn_tail_bytes": 27,
+        "filesystem_magic": "0x9123683e",
+        "methodology": {
+          "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+          "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+          "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+          "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+          "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+          "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+        },
+        "persist_100_row_commit": {
+          "alien_ms": 0.761,
+          "sqljs_ms": 2.986,
+          "sqljs_over_alien": 3.925,
+          "bytes": {
+            "wal_delta": 6228,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              1.473,
+              3.184
+            ],
+            [
+              2.108,
+              7.855
+            ],
+            [
+              0.936,
+              2.7
+            ],
+            [
+              0.761,
+              2.883
+            ],
+            [
+              0.789,
+              2.893
+            ],
+            [
+              0.723,
+              3.002
+            ],
+            [
+              0.742,
+              2.986
+            ],
+            [
+              0.68,
+              2.98
+            ],
+            [
+              0.698,
+              3.148
+            ]
+          ]
+        },
+        "persist_1000_row_commit": {
+          "alien_ms": 2.736,
+          "sqljs_ms": 3.972,
+          "sqljs_over_alien": 1.452,
+          "bytes": {
+            "wal_delta": 62028,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              3.801,
+              3.204
+            ],
+            [
+              2.572,
+              3.619
+            ],
+            [
+              2.49,
+              3.656
+            ],
+            [
+              2.547,
+              5.32
+            ],
+            [
+              2.736,
+              3.768
+            ],
+            [
+              2.501,
+              4.024
+            ],
+            [
+              2.884,
+              7.254
+            ],
+            [
+              2.863,
+              4.292
+            ],
+            [
+              2.954,
+              3.972
+            ]
+          ]
+        },
+        "cold_checkpoint_reload": {
+          "alien_ms": 11.239,
+          "sqljs_ms": 0.295,
+          "sqljs_over_alien": 0.026,
+          "bytes": {
+            "wal_checkpoint": 400064,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              11.55,
+              0.436
+            ],
+            [
+              11.549,
+              0.258
+            ],
+            [
+              11.762,
+              0.419
+            ],
+            [
+              11.458,
+              0.258
+            ],
+            [
+              11.194,
+              0.354
+            ],
+            [
+              11.239,
+              0.295
+            ],
+            [
+              8.378,
+              0.284
+            ],
+            [
+              8.1,
+              0.19
+            ],
+            [
+              8.247,
+              0.341
+            ]
+          ]
+        },
+        "reload_and_query": {
+          "alien_ms": 24.281,
+          "sqljs_ms": 1.805,
+          "sqljs_over_alien": 0.074,
+          "bytes": {
+            "wal_with_torn_tail": 490091,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              21.441,
+              1.805
+            ],
+            [
+              24.281,
+              1.874
+            ],
+            [
+              23.453,
+              1.804
+            ],
+            [
+              21.157,
+              1.695
+            ],
+            [
+              32.271,
+              4.099
+            ],
+            [
+              31.03,
+              2.335
+            ],
+            [
+              29.502,
+              1.765
+            ],
+            [
+              23.151,
+              1.71
+            ],
+            [
+              26.741,
+              2.286
+            ]
+          ]
+        },
+        "checkpoint_codec": {
+          "alien_ms": 6.964,
+          "sqljs_ms": 0.686,
+          "sqljs_over_alien": 0.099,
+          "bytes": {
+            "wal_checkpoint": 440064,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              8.003,
+              2.07
+            ],
+            [
+              6.964,
+              0.473
+            ],
+            [
+              6.376,
+              0.628
+            ],
+            [
+              8.396,
+              0.576
+            ],
+            [
+              7,
+              0.686
+            ],
+            [
+              6.956,
+              0.4
+            ],
+            [
+              7.851,
+              2.026
+            ],
+            [
+              6.724,
+              0.773
+            ],
+            [
+              6.847,
+              0.697
+            ]
+          ]
+        },
+        "checkpoint": {
+          "alien_ms": 10.675,
+          "sqljs_ms": 4.158,
+          "sqljs_over_alien": 0.389,
+          "bytes": {
+            "wal_checkpoint": 440064,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              10.698,
+              4.445
+            ],
+            [
+              10.364,
+              3.825
+            ],
+            [
+              10.272,
+              4.647
+            ],
+            [
+              10.675,
+              3.904
+            ],
+            [
+              10.302,
+              4.398
+            ],
+            [
+              11.376,
+              3.458
+            ],
+            [
+              9.757,
+              4.158
+            ],
+            [
+              11.29,
+              3.207
+            ],
+            [
+              17.458,
+              10.179
+            ]
+          ]
+        }
+      }
+    },
+    "bun": {
+      "before": {
+        "runtime": "bun 1.3.11",
+        "sqljs_version": "1.17.0",
+        "wasm_target": "wasm32",
+        "nursery_bytes": 16777216,
+        "runs": 9,
+        "base_rows": 10000,
+        "replay_committed_frames": 1000,
+        "torn_tail_bytes": 27,
+        "filesystem_magic": "0x9123683e",
+        "methodology": {
+          "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+          "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+          "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+          "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+          "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+          "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+        },
+        "persist_100_row_commit": {
+          "alien_ms": 0.853,
+          "sqljs_ms": 3.682,
+          "sqljs_over_alien": 4.316,
+          "bytes": {
+            "wal_delta": 6228,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              0.679,
+              3.682
+            ],
+            [
+              0.591,
+              6.952
+            ],
+            [
+              0.881,
+              4.154
+            ],
+            [
+              0.714,
+              2.788
+            ],
+            [
+              0.892,
+              3.555
+            ],
+            [
+              0.689,
+              10.132
+            ],
+            [
+              0.853,
+              3.594
+            ],
+            [
+              0.886,
+              3.602
+            ],
+            [
+              0.956,
+              4.196
+            ]
+          ]
+        },
+        "persist_1000_row_commit": {
+          "alien_ms": 2.481,
+          "sqljs_ms": 3.537,
+          "sqljs_over_alien": 1.425,
+          "bytes": {
+            "wal_delta": 62028,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              2.484,
+              3.587
+            ],
+            [
+              2.413,
+              3.537
+            ],
+            [
+              2.481,
+              4.063
+            ],
+            [
+              2.704,
+              3.564
+            ],
+            [
+              2.279,
+              3.442
+            ],
+            [
+              2.687,
+              7.887
+            ],
+            [
+              2.389,
+              3.537
+            ],
+            [
+              2.262,
+              3.005
+            ],
+            [
+              2.831,
+              3.04
+            ]
+          ]
+        },
+        "cold_checkpoint_reload": {
+          "alien_ms": 121.127,
+          "sqljs_ms": 0.467,
+          "sqljs_over_alien": 0.004,
+          "bytes": {
+            "wal_checkpoint": 620044,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              113.085,
+              0.511
+            ],
+            [
+              124.194,
+              0.578
+            ],
+            [
+              108.99,
+              0.458
+            ],
+            [
+              121.127,
+              0.305
+            ],
+            [
+              121.271,
+              0.507
+            ],
+            [
+              124.917,
+              0.346
+            ],
+            [
+              128.51,
+              0.467
+            ],
+            [
+              109.024,
+              0.304
+            ],
+            [
+              117.788,
+              0.561
+            ]
+          ]
+        },
+        "reload_and_query": {
+          "alien_ms": 129.267,
+          "sqljs_ms": 1.975,
+          "sqljs_over_alien": 0.015,
+          "bytes": {
+            "wal_with_torn_tail": 710071,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              138.786,
+              2.006
+            ],
+            [
+              124.292,
+              3.976
+            ],
+            [
+              132.684,
+              2.016
+            ],
+            [
+              124.709,
+              1.934
+            ],
+            [
+              128.204,
+              1.975
+            ],
+            [
+              128.053,
+              3.523
+            ],
+            [
+              129.267,
+              1.948
+            ],
+            [
+              136.629,
+              1.903
+            ],
+            [
+              131.043,
+              1.928
+            ]
+          ]
+        },
+        "checkpoint_codec": {
+          "alien_ms": 24.643,
+          "sqljs_ms": 1.077,
+          "sqljs_over_alien": 0.044,
+          "bytes": {
+            "wal_checkpoint": 682044,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              25.059,
+              1.186
+            ],
+            [
+              25.004,
+              2.989
+            ],
+            [
+              24.153,
+              0.949
+            ],
+            [
+              22.835,
+              2.812
+            ],
+            [
+              28.128,
+              1.416
+            ],
+            [
+              24.538,
+              0.729
+            ],
+            [
+              24.643,
+              1.041
+            ],
+            [
+              25.973,
+              0.946
+            ],
+            [
+              23.337,
+              1.077
+            ]
+          ]
+        },
+        "checkpoint": {
+          "alien_ms": 29.298,
+          "sqljs_ms": 4.506,
+          "sqljs_over_alien": 0.154,
+          "bytes": {
+            "wal_checkpoint": 682044,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              32.16,
+              4.469
+            ],
+            [
+              45.576,
+              7.698
+            ],
+            [
+              29.298,
+              4.642
+            ],
+            [
+              30.23,
+              4.506
+            ],
+            [
+              27.017,
+              3.732
+            ],
+            [
+              27.9,
+              3.855
+            ],
+            [
+              30.611,
+              4.733
+            ],
+            [
+              26.873,
+              8.343
+            ],
+            [
+              27.795,
+              3.895
+            ]
+          ]
+        }
+      },
+      "after": {
+        "runtime": "bun 1.3.11",
+        "sqljs_version": "1.17.0",
+        "wasm_target": "wasm32",
+        "nursery_bytes": 16777216,
+        "runs": 9,
+        "base_rows": 10000,
+        "replay_committed_frames": 1000,
+        "torn_tail_bytes": 27,
+        "filesystem_magic": "0x9123683e",
+        "methodology": {
+          "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+          "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+          "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+          "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+          "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+          "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+        },
+        "persist_100_row_commit": {
+          "alien_ms": 0.784,
+          "sqljs_ms": 3.136,
+          "sqljs_over_alien": 3.997,
+          "bytes": {
+            "wal_delta": 6228,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              0.857,
+              4.055
+            ],
+            [
+              0.842,
+              3.955
+            ],
+            [
+              0.74,
+              3.023
+            ],
+            [
+              0.663,
+              3.136
+            ],
+            [
+              0.695,
+              3.031
+            ],
+            [
+              0.718,
+              3.117
+            ],
+            [
+              0.987,
+              3.889
+            ],
+            [
+              0.802,
+              3.523
+            ],
+            [
+              0.784,
+              2.988
+            ]
+          ]
+        },
+        "persist_1000_row_commit": {
+          "alien_ms": 2.578,
+          "sqljs_ms": 3.706,
+          "sqljs_over_alien": 1.438,
+          "bytes": {
+            "wal_delta": 62028,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              5.356,
+              3.706
+            ],
+            [
+              2.395,
+              7.347
+            ],
+            [
+              2.224,
+              5.104
+            ],
+            [
+              2.548,
+              3.404
+            ],
+            [
+              3.874,
+              3.416
+            ],
+            [
+              2.578,
+              3.435
+            ],
+            [
+              3.154,
+              4.112
+            ],
+            [
+              2.295,
+              3.227
+            ],
+            [
+              2.885,
+              3.782
+            ]
+          ]
+        },
+        "cold_checkpoint_reload": {
+          "alien_ms": 9.175,
+          "sqljs_ms": 0.48,
+          "sqljs_over_alien": 0.052,
+          "bytes": {
+            "wal_checkpoint": 400064,
+            "sqlite_export": 278528
+          },
+          "samples_ms": [
+            [
+              11.657,
+              0.388
+            ],
+            [
+              9.058,
+              0.233
+            ],
+            [
+              9.047,
+              2.34
+            ],
+            [
+              9.175,
+              0.284
+            ],
+            [
+              8.629,
+              2.523
+            ],
+            [
+              8.746,
+              0.249
+            ],
+            [
+              12.45,
+              0.48
+            ],
+            [
+              16.595,
+              3.351
+            ],
+            [
+              12.961,
+              3.106
+            ]
+          ]
+        },
+        "reload_and_query": {
+          "alien_ms": 25.348,
+          "sqljs_ms": 2.137,
+          "sqljs_over_alien": 0.084,
+          "bytes": {
+            "wal_with_torn_tail": 490091,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              27.278,
+              1.976
+            ],
+            [
+              25.808,
+              2.137
+            ],
+            [
+              25.104,
+              2.294
+            ],
+            [
+              24.269,
+              4.478
+            ],
+            [
+              28.111,
+              2.022
+            ],
+            [
+              28.237,
+              4.155
+            ],
+            [
+              25.348,
+              1.932
+            ],
+            [
+              23.342,
+              4.034
+            ],
+            [
+              24.34,
+              1.932
+            ]
+          ]
+        },
+        "checkpoint_codec": {
+          "alien_ms": 8.924,
+          "sqljs_ms": 1.214,
+          "sqljs_over_alien": 0.136,
+          "bytes": {
+            "wal_checkpoint": 440064,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              8.088,
+              0.984
+            ],
+            [
+              8.239,
+              3.312
+            ],
+            [
+              8.924,
+              0.935
+            ],
+            [
+              8.522,
+              3.179
+            ],
+            [
+              12.726,
+              0.923
+            ],
+            [
+              8.583,
+              3.407
+            ],
+            [
+              11.104,
+              1.154
+            ],
+            [
+              10.603,
+              3.648
+            ],
+            [
+              10.204,
+              1.214
+            ]
+          ]
+        },
+        "checkpoint": {
+          "alien_ms": 14.046,
+          "sqljs_ms": 4.473,
+          "sqljs_over_alien": 0.318,
+          "bytes": {
+            "wal_checkpoint": 440064,
+            "sqlite_export": 303104
+          },
+          "samples_ms": [
+            [
+              12.132,
+              3.663
+            ],
+            [
+              13.368,
+              7.785
+            ],
+            [
+              16.572,
+              4.473
+            ],
+            [
+              14.071,
+              3.676
+            ],
+            [
+              14.046,
+              4.492
+            ],
+            [
+              10.946,
+              6.425
+            ],
+            [
+              14.539,
+              4.116
+            ],
+            [
+              10.907,
+              6.432
+            ],
+            [
+              15.67,
+              4.015
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "maturation_m2": {
+    "samples": 9,
+    "nursery_bytes": 16777216,
+    "node": {
+      "runtime": "node v24.19.0",
+      "sqljs_version": "1.17.0",
+      "wasm_target": "wasm32",
+      "nursery_bytes": 16777216,
+      "runs": 9,
+      "base_rows": 10000,
+      "replay_committed_frames": 1000,
+      "torn_tail_bytes": 27,
+      "filesystem_magic": "0x9123683e",
+      "methodology": {
+        "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+        "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+        "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+        "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+        "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+        "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+      },
+      "persist_100_row_commit": {
+        "alien_ms": 0.859,
+        "sqljs_ms": 3.831,
+        "sqljs_over_alien": 4.458,
+        "bytes": {
+          "wal_delta": 6228,
+          "sqlite_export": 278528
+        },
+        "samples_ms": [
+          [
+            0.859,
+            3.33
+          ],
+          [
+            0.86,
+            3.167
+          ],
+          [
+            1.106,
+            5.574
+          ],
+          [
+            0.738,
+            3.957
+          ],
+          [
+            0.797,
+            3.224
+          ],
+          [
+            0.958,
+            5.783
+          ],
+          [
+            0.88,
+            3.175
+          ],
+          [
+            0.716,
+            3.831
+          ],
+          [
+            0.767,
+            7.857
+          ]
+        ]
+      },
+      "persist_1000_row_commit": {
+        "alien_ms": 1.913,
+        "sqljs_ms": 3.711,
+        "sqljs_over_alien": 1.94,
+        "bytes": {
+          "wal_delta": 62028,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            2.624,
+            3.711
+          ],
+          [
+            2.305,
+            5.707
+          ],
+          [
+            2.118,
+            3.673
+          ],
+          [
+            1.953,
+            3.767
+          ],
+          [
+            1.817,
+            3.835
+          ],
+          [
+            1.913,
+            3.652
+          ],
+          [
+            1.828,
+            3.533
+          ],
+          [
+            1.816,
+            3.547
+          ],
+          [
+            1.667,
+            4.119
+          ]
+        ]
+      },
+      "cold_checkpoint_reload": {
+        "alien_ms": 8.955,
+        "sqljs_ms": 0.344,
+        "sqljs_over_alien": 0.038,
+        "bytes": {
+          "wal_checkpoint": 400064,
+          "sqlite_export": 278528
+        },
+        "samples_ms": [
+          [
+            8.226,
+            0.423
+          ],
+          [
+            8.109,
+            0.227
+          ],
+          [
+            11.649,
+            0.344
+          ],
+          [
+            8.955,
+            0.257
+          ],
+          [
+            8.623,
+            0.376
+          ],
+          [
+            8.777,
+            0.255
+          ],
+          [
+            12.538,
+            0.546
+          ],
+          [
+            9.227,
+            0.253
+          ],
+          [
+            9.507,
+            0.379
+          ]
+        ]
+      },
+      "reload_and_query": {
+        "alien_ms": 21.176,
+        "sqljs_ms": 1.809,
+        "sqljs_over_alien": 0.085,
+        "bytes": {
+          "wal_with_torn_tail": 490091,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            22.252,
+            1.809
+          ],
+          [
+            21.334,
+            1.832
+          ],
+          [
+            20.742,
+            3.384
+          ],
+          [
+            20.816,
+            1.808
+          ],
+          [
+            20.383,
+            1.708
+          ],
+          [
+            26.946,
+            1.713
+          ],
+          [
+            21.69,
+            1.855
+          ],
+          [
+            19.999,
+            1.685
+          ],
+          [
+            21.176,
+            3.077
+          ]
+        ]
+      },
+      "checkpoint_codec": {
+        "alien_ms": 7.095,
+        "sqljs_ms": 0.687,
+        "sqljs_over_alien": 0.097,
+        "bytes": {
+          "wal_checkpoint": 440064,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            7.161,
+            0.666
+          ],
+          [
+            7.166,
+            0.801
+          ],
+          [
+            7.095,
+            0.687
+          ],
+          [
+            7.32,
+            0.409
+          ],
+          [
+            7.272,
+            2.212
+          ],
+          [
+            7.079,
+            0.446
+          ],
+          [
+            7.016,
+            0.661
+          ],
+          [
+            7.038,
+            0.912
+          ],
+          [
+            6.992,
+            0.688
+          ]
+        ]
+      },
+      "checkpoint": {
+        "alien_ms": 10.197,
+        "sqljs_ms": 3.55,
+        "sqljs_over_alien": 0.348,
+        "bytes": {
+          "wal_checkpoint": 440064,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            9.707,
+            4.768
+          ],
+          [
+            9.715,
+            3.122
+          ],
+          [
+            10.766,
+            3.566
+          ],
+          [
+            10.197,
+            3.55
+          ],
+          [
+            9.978,
+            3.465
+          ],
+          [
+            10.547,
+            3.22
+          ],
+          [
+            9.791,
+            4.969
+          ],
+          [
+            10.399,
+            3.403
+          ],
+          [
+            10.508,
+            3.63
+          ]
+        ]
+      }
+    },
+    "bun": {
+      "runtime": "bun 1.3.11",
+      "sqljs_version": "1.17.0",
+      "wasm_target": "wasm32",
+      "nursery_bytes": 16777216,
+      "runs": 9,
+      "base_rows": 10000,
+      "replay_committed_frames": 1000,
+      "torn_tail_bytes": 27,
+      "filesystem_magic": "0x9123683e",
+      "methodology": {
+        "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+        "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+        "reload": "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.",
+        "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.",
+        "checkpoint_codec": "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.",
+        "cold_checkpoint_reload": "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query."
+      },
+      "persist_100_row_commit": {
+        "alien_ms": 0.733,
+        "sqljs_ms": 3.238,
+        "sqljs_over_alien": 4.417,
+        "bytes": {
+          "wal_delta": 6228,
+          "sqlite_export": 278528
+        },
+        "samples_ms": [
+          [
+            0.804,
+            4.315
+          ],
+          [
+            0.872,
+            3.585
+          ],
+          [
+            0.789,
+            3.238
+          ],
+          [
+            0.733,
+            3.425
+          ],
+          [
+            0.726,
+            3.134
+          ],
+          [
+            0.724,
+            2.798
+          ],
+          [
+            0.843,
+            3.549
+          ],
+          [
+            0.642,
+            3.139
+          ],
+          [
+            0.683,
+            3.027
+          ]
+        ]
+      },
+      "persist_1000_row_commit": {
+        "alien_ms": 1.912,
+        "sqljs_ms": 3.433,
+        "sqljs_over_alien": 1.796,
+        "bytes": {
+          "wal_delta": 62028,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            2.084,
+            3.485
+          ],
+          [
+            1.912,
+            3.75
+          ],
+          [
+            1.939,
+            3.412
+          ],
+          [
+            1.869,
+            3.333
+          ],
+          [
+            1.787,
+            3.161
+          ],
+          [
+            1.836,
+            3.433
+          ],
+          [
+            1.982,
+            3.484
+          ],
+          [
+            1.658,
+            3.006
+          ],
+          [
+            2.069,
+            3.599
+          ]
+        ]
+      },
+      "cold_checkpoint_reload": {
+        "alien_ms": 8.503,
+        "sqljs_ms": 0.324,
+        "sqljs_over_alien": 0.038,
+        "bytes": {
+          "wal_checkpoint": 400064,
+          "sqlite_export": 278528
+        },
+        "samples_ms": [
+          [
+            8.658,
+            0.324
+          ],
+          [
+            8.395,
+            0.259
+          ],
+          [
+            8.568,
+            0.351
+          ],
+          [
+            8.503,
+            0.26
+          ],
+          [
+            9.482,
+            0.5
+          ],
+          [
+            8.406,
+            0.287
+          ],
+          [
+            8.47,
+            0.347
+          ],
+          [
+            8.481,
+            0.259
+          ],
+          [
+            8.598,
+            0.418
+          ]
+        ]
+      },
+      "reload_and_query": {
+        "alien_ms": 21.989,
+        "sqljs_ms": 1.895,
+        "sqljs_over_alien": 0.086,
+        "bytes": {
+          "wal_with_torn_tail": 490091,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            22.002,
+            1.904
+          ],
+          [
+            22.29,
+            1.855
+          ],
+          [
+            21.746,
+            1.936
+          ],
+          [
+            21.401,
+            1.887
+          ],
+          [
+            22.254,
+            1.895
+          ],
+          [
+            21.989,
+            1.992
+          ],
+          [
+            21.614,
+            1.859
+          ],
+          [
+            22.233,
+            1.782
+          ],
+          [
+            21.943,
+            1.895
+          ]
+        ]
+      },
+      "checkpoint_codec": {
+        "alien_ms": 8.391,
+        "sqljs_ms": 0.792,
+        "sqljs_over_alien": 0.094,
+        "bytes": {
+          "wal_checkpoint": 440064,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            8.486,
+            1.087
+          ],
+          [
+            8.426,
+            0.702
+          ],
+          [
+            8.391,
+            0.949
+          ],
+          [
+            8.181,
+            0.626
+          ],
+          [
+            8.017,
+            0.792
+          ],
+          [
+            8.231,
+            0.567
+          ],
+          [
+            8.499,
+            0.798
+          ],
+          [
+            8.089,
+            0.583
+          ],
+          [
+            8.402,
+            1.024
+          ]
+        ]
+      },
+      "checkpoint": {
+        "alien_ms": 11.101,
+        "sqljs_ms": 3.775,
+        "sqljs_over_alien": 0.34,
+        "bytes": {
+          "wal_checkpoint": 440064,
+          "sqlite_export": 303104
+        },
+        "samples_ms": [
+          [
+            11.306,
+            7.084
+          ],
+          [
+            11.101,
+            3.775
+          ],
+          [
+            11.802,
+            3.971
+          ],
+          [
+            11.15,
+            2214.769
+          ],
+          [
+            10.761,
+            3.377
+          ],
+          [
+            11.058,
+            3.411
+          ],
+          [
+            10.972,
+            3.719
+          ],
+          [
+            10.527,
+            3.365
+          ],
+          [
+            11.994,
+            3.996
+          ]
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,132 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w10b_sbpos_join_fix_test.aln -- W10B join-edge fix-v propagation test:
+;;;   Verifies sb-pos join-edge fixnum propagation across diamond and loop block parameters,
+;;;   and verifies soundness on mixed fixnum/boxed joins and loops.
+;;;   Checks objdump disassembly, alien-ir-verify, x86-64 (O1, O2, GC64K), and AArch64 QEMU.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- w10b-count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (< hit 0)
+      acc
+      (w10b-count-sub hay needle (+ hit (len needle)) (+ acc 1)))))
+
+;; Extract one disassembled function body by symbol label (e.g. "<xfn_1>:").
+(def- w10b-fn-body ((txt str) (lbl str)) -> str
+  (let ((s0 (string-find txt lbl 0)))
+    (if (< s0 0)
+      ""
+      (let ((e0 (string-find txt "\n\n" (+ s0 (len lbl)))))
+        (sub txt s0 (if (< e0 0) (len txt) e0))))))
+
+;; Compile, run, and verify one target lane.
+(def- w10b-lane ((tmp str) (src str) (tgt str) (opt str) (extra (list str))
+                 (prefix (list str))) -> bool (!exec !io !fs-ro)
+  (let* ((tag (if (null extra) "" "_gc64k"))
+         (bin (cat tmp "/w10b_" tgt "_" opt tag))
+         (compile (sh/exec-cmd (append (list "./build/alien" "--file" src opt "--target" tgt "--out-elf" bin) extra) ""))
+         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
+                (sh/exec-cmd (append prefix (list bin)) "")
+                (vec 1 "" "compile-fail")))
+         (ok (and (= (at run 0) 0) (s/contains (at run 1) "ok")))
+         (label (cat tgt "-linux " opt (if (null extra) "" " gc64k"))))
+    (print (cat "[" (if ok "PASS" "FAIL") "] " label))
+    ok))
+
+;; Verify x86-64 -O2 disassembly: fixnum diamond/loop joins eliminate test $0x7,
+;; while mixed fixnum/boxed diamond and loop joins preserve test $0x7.
+(def- w10b-check-disasm ((tmp str) (src str)) -> bool (!exec !io !fs-ro)
+  (let* ((obj (cat tmp "/w10b_join.o"))
+         (c (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--out-obj" obj) ""))
+         (ok-c (= (at c 0) 0)))
+    (if (not ok-c)
+      (progn (print "[FAIL] disasm compile") nil)
+      (let* ((od (sh/exec-cmd (list "objdump" "-d" obj) ""))
+             (txt (at od 1))
+             (b-dia (w10b-fn-body txt "<xfn_1>:"))
+             (b-loop (w10b-fn-body txt "<xfn_2>:"))
+             (b-mix (w10b-fn-body txt "<xfn_3>:"))
+             (b-lmix (w10b-fn-body txt "<xfn_4>:"))
+             (t-dia (w10b-count-sub b-dia "test   $0x7," 0 0))
+             (t-loop (w10b-count-sub b-loop "test   $0x7," 0 0))
+             (t-mix (w10b-count-sub b-mix "test   $0x7," 0 0))
+             (t-lmix (w10b-count-sub b-lmix "test   $0x7," 0 0))
+             (ok (and (= (at od 0) 0)
+                      (> (len b-dia) 0) (> (len b-loop) 0)
+                      (> (len b-mix) 0) (> (len b-lmix) 0)
+                      (= t-dia 0) (= t-loop 0)
+                      (>= t-mix 1) (>= t-lmix 1))))
+        (print (cat "[" (if ok "PASS" "FAIL") "] x86-64 objdump"
+                    " (dia=" (str t-dia) " loop=" (str t-loop)
+                    " mix=" (str t-mix) " lmix=" (str t-lmix) ")"))
+        ok))))
+
+;; Write the live Alien test program exercising diamond/loop fixnum joins and mixed soundness cases.
+(def- w10b-write-test ((path str)) (!io !fs)
+  (write-file path
+    (cat "(def- dia-fix ((c fixnum) (a fixnum) (b fixnum))\n"
+         "  (let ((j (if (fx= c 0) (fx+ a 1) (fx+ b 2))))\n"
+         "    (if (fixnump j) (fx+ j 10) -1)))\n"
+         "(def- loop-fix ((i fixnum) (n fixnum) (acc fixnum))\n"
+         "  (if (fx< i n)\n"
+         "    (let ((next (if (fx= (fxand i 1) 0) (fx+ acc i) (fx+ acc 1))))\n"
+         "      (if (fixnump next)\n"
+         "        (loop-fix (fx+ i 1) n next)\n"
+         "        -1))\n"
+         "    acc))\n"
+         "(def- mix-join ((c fixnum) (a fixnum) u)\n"
+         "  (let ((j (if (fx= c 0) (fx+ a 1) u)))\n"
+         "    (if (fixnump j) (fx+ j 10) 999)))\n"
+         "(def- loop-mix ((i fixnum) (n fixnum) v u (acc fixnum))\n"
+         "  (if (fx< i n)\n"
+         "    (let ((add (if (fixnump v) 1 100)))\n"
+         "      (loop-mix (fx+ i 1) n u u (fx+ acc add)))\n"
+         "    acc))\n"
+         "(def main () (!io)\n"
+         "  (let ((r1 (dia-fix 0 5 7))\n"
+         "        (r2 (dia-fix 1 5 7))\n"
+         "        (r3 (loop-fix 0 10 0))\n"
+         "        (r4 (mix-join 0 5 \"hi\"))\n"
+         "        (r5 (mix-join 1 5 \"hi\"))\n"
+         "        (r6 (loop-mix 0 4 0 \"box\" 0))\n"
+         "        (r7 (loop-mix 0 4 0 42 0)))\n"
+         "    (if (and (= r1 16) (= r2 19) (= r3 25)\n"
+         "             (= r4 16) (= r5 999) (= r6 301) (= r7 4))\n"
+         "      (print \"ok\")\n"
+         "      (print (cat \"FAIL \" (str r1) \" \" (str r2) \" \" (str r3) \" \"\n"
+         "                  (str r4) \" \" (str r5) \" \" (str r6) \" \" (str r7))))))\n"
+         "(main)\n")))
+
+;; Run alien-ir-verify on the generated test source.
+(def- w10b-ir-verify ((src str)) -> bool (!exec !io !fs-ro)
+  (if (sh/exec-p "./build/alien-ir-verify")
+    (let* ((vr (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+           (ok (= (at vr 0) 0)))
+      (print (cat "[" (if ok "PASS" "FAIL") "] alien-ir-verify"))
+      ok)
+    (progn (print "[SKIP] alien-ir-verify: not found") t)))
+
+;; Entry point returning 0 on all-pass or 1 on failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] W10B join-fix test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w10b_join_fix_"))
+           (src (cat tmp "/w10b_join_fix_test.aln"))
+           (qemu (sh/which "qemu-aarch64")))
+      (w10b-write-test src)
+      (let* ((ok-iv (w10b-ir-verify src))
+             (ok-od (w10b-check-disasm tmp src))
+             (ok-o1 (w10b-lane tmp src "x86-64" "-O1" nil nil))
+             (ok-o2 (w10b-lane tmp src "x86-64" "-O2" nil nil))
+             (ok-gc (w10b-lane tmp src "x86-64" "-O2" (list "--gc-size" "65536") nil))
+             (ok-a64 (if (and (stringp qemu) (> (len qemu) 0))
+                       (w10b-lane tmp src "aarch64" "-O2" nil (list qemu))
+                       (progn (print "[SKIP] aarch64-linux: qemu-aarch64 not found") t)))
+             (all-ok (and ok-iv ok-od ok-o1 ok-o2 ok-gc ok-a64)))
+        (sh/rm-rf tmp)
+        (if all-ok
+          (progn (print "W10B sbpos join-fix: all passed") 0)
+          (progn (print "W10B sbpos join-fix: FAILED") 1))))))

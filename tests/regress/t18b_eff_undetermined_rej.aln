@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1 rule 9: every effect parameter of a parameterized impl must be determined by a :where constraint.
+(trait (Show a !e) (shw ((v a)) -> str !e))
+(struct (Box s) (inner s))
+(impl (s !e) (Show (Box s) !e) (def shw ((x (Box s))) -> str !e "box"))
+(def main () -> i64 0)

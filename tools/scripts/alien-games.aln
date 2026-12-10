@@ -1,0 +1,49 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-games.aln -- AlienGames dev & hot-reload CLI.
+;;; Usage:
+;;;   ./tools/scripts/alien-games.aln build [saucer_breaker|livec|site] [--opt O1|O2]
+;;;   ./tools/scripts/alien-games.aln check-reload
+
+(import sh :as sh)
+(import str :as s)
+
+(def- build-wasm ((alien-bin str) (opt-flag str) (entry str) (out-path str)) -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" opt-flag "--lib"
+                              "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                              "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                              "--lib-dir" "lib" "--file" entry "--out-obj" out-path) "")))
+    (if (fx= (at r 0) 0)
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print (cat "[FAIL] " (at r 1) (at r 2))) 1))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cli-args))
+         (cmd (if (null args) "build" (car args)))
+         (target (if (or (null args) (null (cdr args))) "site" (car (cdr args))))
+         (alien-bin (sh/abs-path "build/alien"))
+         (alien-run (sh/abs-path "build/alien-run")))
+    (cond
+      ((equal cmd "build")
+       (progn
+         (sh/mkdir-p "build/games")
+         (cond
+           ((equal target "saucer_breaker")
+            (build-wasm alien-bin "-O1" "examples/games/saucer_breaker/saucer_breaker_wasm.aln" "build/games/saucer_breaker.wasm"))
+           ((equal target "livec")
+            (build-wasm alien-bin "-O2" "examples/games/livec/agmp_livec_wasm.aln" "build/games/alien_games_livec.wasm"))
+           (t
+            (let ((r (sh/exec-cmd (list alien-run "tools/scripts/build-games-site.aln") "")))
+              (print (s/trim (at r 1)))
+              (at r 0))))))
+      ((equal cmd "check-reload")
+       (let ((node-bin (sh/which "node")))
+         (if (or (null node-bin) (fx= (len node-bin) 0))
+           (progn (print "[FAIL] node not found in PATH") 1)
+           (let ((r (sh/exec-cmd (list node-bin "tests/web/games_w2_hotreload_test.mjs") "")))
+             (print (s/trim (at r 1)))
+             (if (not (fx= (at r 0) 0)) (print (at r 2)) 0)
+             (at r 0)))))
+      (t
+       (progn
+         (print "Usage: alien-games.aln [build [saucer_breaker|livec|site] | check-reload]")
+         1)))))

@@ -1,0 +1,51 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: compile-time length-indexed vectors `(vec T N)` and `(f64-vec N)`.
+
+;; A length-indexed vector widens to its unindexed kind.
+(def widen-g ((v (vec i64 4))) -> (vec i64) v)
+
+(def widen-b ((v (vec i64 4))) -> vec v)
+
+(def widen-p ((v (i64-vec 3))) -> i64-vec v)
+
+;; Element covariance keeps the length index.
+(def cov-keep ((v (vec i64 4))) -> (vec (or i64 str) 4) v)
+
+(def cov-drop ((v (vec i64 4))) -> (vec (or i64 str)) v)
+
+;; A vector literal of exactly N elements inhabits `(vec T N)` and the matching tuple.
+(def lit4 () -> (vec i64 4) (vec 1 2 3 4))
+
+(def as-tuple ((v (vec i64 2))) -> (tuple i64 i64) v)
+
+;; `*-make` with a literal length infers the length-indexed type.
+(def mk-i64 () -> (i64-vec 3) (i64-vec-make 3 7))
+
+(def mk-u8 () -> (u8-vec 2) (u8-vec-make 2 9))
+
+;; `*-set` and `vec-set` preserve the declared length in their result type.
+(def set-i64 ((v (i64-vec 3))) -> (i64-vec 3) (i64-vec-set v 0 11))
+
+(def set-vec ((v (vec i64 4))) -> (vec i64 4) (vec-set v 1 42))
+
+;; Lengths and in-bounds indices (including the negative-from-the-end form) type-check.
+(def len-of ((v (i64-vec 3))) -> i64 (i64-vec-len v))
+
+(def last-of ((v (vec i64 4))) -> i64 (vec-ref v -1))
+
+(def first-of ((v (i64-vec 3))) -> i64 (i64-vec-ref v 0))
+
+;; A unique `!`-annotated length-indexed vector is accepted and erases to the same runtime value.
+(def uniq-len ((v (!i64-vec 3))) -> i64 (i64-vec-len v))
+
+(def main () -> (list i64)
+  (list (vec-len (widen-b (vec 1 2 3 4)))
+        (vec-ref (lit4) 3)
+        (vec-ref (set-vec (vec 1 2 3 4)) 1)
+        (last-of (vec 5 6 7 8))
+        (len-of (mk-i64))
+        (first-of (set-i64 (mk-i64)))
+        (i64-vec-ref (mk-i64) 2)
+        (u8-vec-ref (mk-u8) 1)
+        (uniq-len (i64-vec-make 3 0))
+        (vec-len (as-tuple (vec 1 2)))))

@@ -1,0 +1,298 @@
+;;; tests/acr/t_hunt_acr_rt.aln -- Regressions for ACR dirty I/O pool, link propagation and stdin cancellation
+;;; Bugs covered:
+;;;   1. Dirty pool head-of-line deadlock: blocked proc-read-line jobs filled the dirty pool, so the
+;;;      proc-write that would unblock them queued forever (stock OS-thread actors never deadlock here).
+;;;      Covered with 3 readers and at saturation (64 cat children, every proc slot, all parked first).
+;;;   2. unlink raced a linked actor's reaper: once the peer left the actor table (or its reaper had already
+;;;      taken the back-link), unlink returned early and the exit signal still landed afterwards.
+;;;   3. A forced exit never reached an actor blocked in read-line on an idle blocking stdin, so the killed
+;;;      actor (and a supervisor 'stop waiting for it) hung until a line arrived; the same must hold when a
+;;;      competing reader (another actor or an external process) steals the byte poll reported as ready.
+
+(import acr_supervisor :as sup)
+
+;; Block in proc-read-line on h and report the line (or nil) to parent.
+(def- hol-reader ((parent (pid any)) (h i64)) (!exec !actors)
+  (let ((ln (proc-read-line h)))
+    (send parent (list 'line h ln))))
+
+;; Write one line to every handle so each blocked reader can finish, then report to parent.
+(def- hol-writer ((parent (pid any)) (hs (list i64))) (!exec !actors)
+  (if (null hs)
+    (send parent 'wrote)
+    (progn
+      (proc-write (car hs) "x\n")
+      (hol-writer parent (cdr hs)))))
+
+;; Collect k 'line replies (each must carry the echoed "x") within a 5 s budget per reply.
+(def- hol-collect ((k i64) (ok i64)) -> i64 !actors
+  (if (fx<= k 0)
+    ok
+    (let ((r (recv-match
+               ((list 'line _ l) (if (equal l "x") 1 0))
+               ((:after 5000) -1))))
+      (if (fx< r 0) ok (hol-collect (fx- k 1) (fx+ ok r))))))
+
+;; Close and reap every cat child, returning nil unless every child exited with status 0.
+(def- hol-reap ((hs (list i64)) (ok bool)) -> bool !exec
+  (if (null hs)
+    ok
+    (progn
+      (proc-write (car hs) nil)
+      (let ((st (proc-wait (car hs))))
+        (hol-reap (cdr hs) (and ok (equal st 0)))))))
+
+;; Spawn one hol-reader per handle.
+(def- hol-spawn-readers ((parent (pid any)) (hs (list i64))) -> bool (!exec !actors)
+  (if (null hs)
+    t
+    (progn
+      (spawn hol-reader (list parent (car hs)))
+      (hol-spawn-readers parent (cdr hs)))))
+
+;; Spawn k cat children, returning their handles.
+(def- spawn-cats ((k i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx<= k 0)
+    acc
+    (spawn-cats (fx- k 1) (cons (proc-spawn (list "/bin/cat")) acc))))
+
+;; Park one reader per cat child for settle-ms before a separate actor writes to all of them.
+(def- run-dio-hol ((tag str) (k i64) (settle-ms i64)) -> bool (!io !exec !actors)
+  (let* ((me (self))
+         (hs (spawn-cats k nil))
+         (_rs (hol-spawn-readers me hs)))
+    (recv-match ((list 'never-sent) nil) ((:after settle-ms) nil))
+    (spawn hol-writer (list me hs))
+    (let* ((wrote (recv-match ('wrote t) ((:after 10000) nil)))
+           (got (if wrote (hol-collect k 0) 0)))
+      (if (fx= got k)
+        (if (hol-reap hs t)
+          t
+          (progn (print (cat "FAIL " tag ": a cat child exited non-zero")) nil))
+        (progn
+          (print (cat "FAIL " tag ": wrote=" (str wrote) " lines=" (str got) "/" (str k)))
+          nil)))))
+
+;; Linked child that crashes as soon as it is told to.
+(def- crasher () !actors
+  (recv)
+  (error "boom"))
+
+;; Link, release and immediately unlink n crashing children (monitored), consuming only exits already queued.
+(def- unlink-batch ((i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n)
+    0
+    (let ((c (spawn crasher nil)))
+      (monitor c)
+      (sup/link c)
+      (send c 'go)
+      (sup/unlink c)
+      (recv-match ((list 'exit p _) :when (equal p c) nil) ((:after 0) nil))
+      (unlink-batch (fx+ i 1) n))))
+
+;; Wait for k 'down notices, returning how many failed to arrive within 10 s each.
+(def- await-downs ((k i64)) -> i64 !actors
+  (cond
+    ((fx<= k 0) 0)
+    ((recv-match ((list 'down _ _) t) ((:after 10000) nil))
+     (await-downs (fx- k 1)))
+    (t k)))
+
+;; Run waves of 256 churned children until n total, reaping each wave first so live actors stay bounded.
+(def- unlink-churn ((done i64) (n i64)) -> i64 !actors
+  (if (fx>= done n)
+    0
+    (let* ((w (if (fx< (fx- n done) 256) (fx- n done) 256))
+           (_b (unlink-batch 0 w))
+           (missing (await-downs w)))
+      (if (fx> missing 0) missing (unlink-churn (fx+ done w) n)))))
+
+;; Count exit signals that still arrive after their unlink returned.
+(def- count-strays ((acc i64)) -> i64 !actors
+  (let ((m (recv-match ((list 'exit _ _) t) ((:after 300) nil))))
+    (if m (count-strays (fx+ acc 1)) acc)))
+
+;; Bug 2: no exit signal from a link may land after unlink returned (20000 churned links).
+(def- test-unlink-race () -> bool (!io !actors)
+  (let* ((prev (sup/trap-exit t))
+         (missing (unlink-churn 0 20000))
+         (strays (count-strays 0)))
+    (sup/trap-exit prev)
+    (if (and (fx= strays 0) (fx= missing 0))
+      t
+      (progn
+        (print (cat "FAIL unlink_race: stray exits after unlink=" (str strays) " missing downs=" (str missing)))
+        nil))))
+
+;; Child-mode reader blocked on the idle stdin pipe its parent holds open.
+(def- stdin-reader () (!io !actors)
+  (read-line))
+
+;; Child-mode supervised worker that blocks in read-line until killed.
+(def- sup-stdin-reader () -> sym (!io !actors)
+  (read-line)
+  'normal)
+
+;; Child mode: kill a read-line actor and stop a supervisor whose child sits in read-line, then report.
+(def- rl-child-main () -> i64 (!io !actors)
+  (let ((c (spawn stdin-reader nil)))
+    (monitor c)
+    (recv-match ((list 'never-sent) nil) ((:after 200) nil))
+    (sup/exit-actor c 'kill)
+    (let* ((why (recv-match ((list 'down p r) :when (equal p c) r) ((:after 3000) 'timeout)))
+           (s (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'rd sup-stdin-reader)) 3 60))
+           (_rdy (recv-match ((list 'sup-ready p _) :when (equal p s) t) ((:after 3000) nil))))
+      (recv-match ((list 'never-sent) nil) ((:after 200) nil))
+      (send s 'stop)
+      (let ((stopped (recv-match ((list 'sup-stopped p) :when (equal p s) 'ok) ((:after 4000) 'timeout))))
+        (print (cat "RLKILL " (str why) " " (str stopped)))
+        0))))
+
+;; Child-mode racer: read one stdin line and report it with its own pid (a killed racer may still report nil).
+(def- race-reader ((parent (pid any))) (!io !actors)
+  (send parent (list 'got (self) (read-line))))
+
+;; Wait for the 'down notice of p, returning t when it arrives within 3 s.
+(def- await-down-of (p) -> bool !actors
+  (recv-match ((list 'down q _) :when (equal q p) t) ((:after 3000) nil)))
+
+;; One race round: two actors poll stdin, the parent writes one byte, then the loser must still be killable.
+(def- race-round ((me (pid any))) -> bool (!io !actors)
+  (let ((a (spawn race-reader (list me)))
+        (b (spawn race-reader (list me))))
+    (monitor a)
+    (monitor b)
+    (recv-match ((list 'never-sent) nil) ((:after 300) nil))
+    (print "READY")
+    (let ((w (recv-match ((list 'got p _) :when (or (equal p a) (equal p b)) p) ((:after 5000) 'none))))
+      (recv-match ((list 'never-sent) nil) ((:after 300) nil))
+      (cond
+        ((equal w a) (sup/exit-actor b 'kill))
+        ((equal w b) (sup/exit-actor a 'kill))
+        (t (progn (sup/exit-actor a 'kill) (sup/exit-actor b 'kill))))
+      (let* ((da (await-down-of a))
+             (db (await-down-of b)))
+        (and da db (not (eq w 'none)))))))
+
+;; Run k race rounds, counting failures.
+(def- race-rounds ((me (pid any)) (k i64) (bad i64)) -> i64 (!io !actors)
+  (if (fx<= k 0)
+    bad
+    (race-rounds me (fx- k 1) (if (race-round me) bad (fx+ bad 1)))))
+
+;; Child mode: two Alien actors compete for each single stdin byte; report killed losers.
+(def- rl-race-main () -> i64 (!io !actors)
+  (let ((bad (race-rounds (self) 3 0)))
+    (print (cat "RACE " (if (fx= bad 0) "ok" (cat "bad=" (str bad)))))
+    0))
+
+;; One external round: an Alien reader competes with the shell's read for one byte, then must be killable.
+(def- ext-round ((me (pid any))) -> bool (!io !actors)
+  (let ((r (spawn race-reader (list me))))
+    (monitor r)
+    (recv-match ((list 'never-sent) nil) ((:after 300) nil))
+    (print "READY")
+    (let ((won (recv-match ((list 'got p _) :when (equal p r) t) ((:after 1000) nil))))
+      (if (not won) (sup/exit-actor r 'kill))
+      (await-down-of r))))
+
+;; Run k external rounds, counting failures.
+(def- ext-rounds ((me (pid any)) (k i64) (bad i64)) -> i64 (!io !actors)
+  (if (fx<= k 0)
+    bad
+    (ext-rounds me (fx- k 1) (if (ext-round me) bad (fx+ bad 1)))))
+
+;; Child mode: stdin is shared with an external `read` loop in the parent shell; report killed losers.
+(def- rl-ext-main () -> i64 (!io !actors)
+  (let ((bad (ext-rounds (self) 3 0)))
+    (print (cat "EXT " (if (fx= bad 0) "ok" (cat "bad=" (str bad)))))
+    0))
+
+;; Drive a child: answer every READY line with one newline byte and return the first other line (or nil).
+(def- drive-child ((h i64)) -> any !exec
+  (let ((ln (proc-read-line h)))
+    (if (equal ln "READY")
+      (progn (proc-write h "\n") (drive-child h))
+      ln)))
+
+;; Run one child (argv), expecting the exact report line want and exit status 0; returns 'ok or 'fail.
+(def- run-child ((tag str) (argv (list str)) (want str)) -> sym (!io !exec)
+  (let* ((h (proc-spawn argv))
+         (ln (drive-child h))
+         (st (proc-wait h)))
+    (if (and (equal ln want) (equal st 0))
+      'ok
+      (progn
+        (print (cat "FAIL " tag ": line=" (str ln) " status=" (str st)))
+        'fail))))
+
+;; Preflight: return t when path names an existing file, else print a [SKIP] line for check.
+(def- have-exe ((check str) (path str)) -> bool (!io !fs-ro)
+  (if (null (sys-stat path))
+    (progn (print (cat "[SKIP] " check ": " path " not found")) nil)
+    t))
+
+;; Child mode: prove this binary can re-execute itself.
+(def- ping-main () -> i64 !io
+  (print "PONG")
+  0)
+
+;; Preflight self re-exec: 'ok, 'skip (exec impossible: status 126/127 with no output) or 'fail.
+(def- self-exec-probe ((exe str)) -> sym (!io !fs-ro !exec)
+  (if (not (have-exe "stdin read-line kill" exe))
+    'skip
+    (let* ((h (proc-spawn (list exe "ping")))
+           (ln (proc-read-line h))
+           (st (proc-wait h)))
+      (cond
+        ((and (equal ln "PONG") (equal st 0)) 'ok)
+        ((and (null ln) (or (equal st 126) (equal st 127)))
+         (progn (print (cat "[SKIP] stdin read-line kill: cannot re-execute " exe " (status " (str st) ")")) 'skip))
+        (t (progn (print (cat "FAIL self-exec probe: line=" (str ln) " status=" (str st))) 'fail))))))
+
+;; Bug 3: rerun this binary with an idle stdin pipe (kill, supervisor stop, actor race, external race).
+(def- test-read-line-kill () -> sym (!io !fs-ro !exec)
+  (let* ((exe (car (sys-argv)))
+         (probe (self-exec-probe exe)))
+    (if (not (eq probe 'ok))
+      probe
+      (let* ((k (run-child "read_line_kill" (list exe "rl-child") "RLKILL error ok"))
+             (r (run-child "read_line_race" (list exe "rl-race") "RACE ok"))
+             (e (if (have-exe "stdin external race" "/bin/sh")
+                  (run-child "read_line_ext"
+                    (list "/bin/sh" "-c" "\"$0\" \"$1\" <&0 & while read -r x; do :; done; wait" exe "rl-ext")
+                    "EXT ok")
+                  'skip)))
+        (cond
+          ((or (eq k 'fail) (eq r 'fail) (eq e 'fail)) 'fail)
+          ((eq e 'ok) 'ok)
+          (t 'partial))))))
+
+;; Bug 1: three readers, then 64 readers (every proc slot) parked before the writer is queued.
+(def- test-dio-hol () -> sym (!io !fs-ro !exec !actors)
+  (cond
+    ((not (have-exe "dirty pool head-of-line" "/bin/cat")) 'skip)
+    ((and (run-dio-hol "dio_hol" 3 300) (run-dio-hol "dio_hol_sat64" 64 1500))
+     'ok)
+    (t 'fail)))
+
+;; Run every parent-mode regression phase and print one PASS or FAIL line.
+(def- parent-main () -> i64 (!io !fs-ro !exec !actors)
+  (let* ((hol (test-dio-hol))
+         (unl (test-unlink-race))
+         (rlk (test-read-line-kill))
+         (summary (cat "dio_hol=" (str hol) " unlink_race=" (str unl) " read_line_kill=" (str rlk))))
+    (if (and (not (eq hol 'fail)) unl (not (eq rlk 'fail)))
+      (progn (print (cat "PASS t_hunt_acr_rt: " summary)) 0)
+      (progn (print-err (cat "FAIL t_hunt_acr_rt: " summary)) 1))))
+
+;; Entry point: dispatch child modes (ping, rl-child, rl-race, rl-ext) or run the parent regression.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+  (let* ((argv (sys-argv))
+         (mode (if (pairp (cdr argv)) (car (cdr argv)) "")))
+    (cond
+      ((equal mode "ping") (ping-main))
+      ((equal mode "rl-child") (rl-child-main))
+      ((equal mode "rl-race") (rl-race-main))
+      ((equal mode "rl-ext") (rl-ext-main))
+      (t (parent-main)))))

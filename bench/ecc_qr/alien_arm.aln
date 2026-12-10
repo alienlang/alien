@@ -1,0 +1,67 @@
+;;; Native Alien benchmark arm. Corpus I/O and transcript checks run outside the four timings.
+(import result :as r)
+(import reed_solomon :as rs)
+(import qr :as qr)
+(import qr_decode :as qd)
+
+;; Reuses one RS generator across all systematic words of a workload.
+(def- encode-rs ((c rs/RsCodec) (data str) (p i64) (out !strbuf)) -> str
+  (if (fx= p (len data)) (strbuf-to-str out)
+    (let ((next (fx+ p 223)))
+      (match (rs/rs-encode-with c (sub data p next))
+        ((r/Ok w) (encode-rs c data next (strbuf-push-str! out w)))
+        ((r/Err e) (error e))))))
+
+;; Reads independent libfec words with 16 distinct corrupt bytes in every block.
+(def- decode-rs ((c rs/RsCodec) (data str) (none i64-vec) (p i64) (out !strbuf)) -> str
+  (if (fx= p (len data)) (strbuf-to-str out)
+    (let ((next (fx+ p 255)))
+      (match (rs/rs-decode-with c (sub data p next) none)
+        ((r/Ok w) (decode-rs c data none next (strbuf-push-str! out w)))
+        ((r/Err e) (error e))))))
+
+;; Emits the row-major matrix in a fixed mask so independent implementations agree byte for byte.
+(def- encode-qr ((data str) (i i64) (lim qr/QrLimits) (out !strbuf)) -> str
+  (if (fx= i 200) (strbuf-to-str out)
+    (let* ((group (fx/ i 40)) (v (fx+ (fxmod i 40) 1)) (pos (fx* i 7))
+           (e (at (vec 'L 'M 'Q 'H) (fxand (fx+ i group) 3))) (m (fxand (fx+ (fx* i 3) group) 7)))
+      (match (qr/qr-options v e 'byte m lim)
+        ((r/Err e) (error e))
+        ((r/Ok opts)
+         (match (qr/qr-encode-opts (sub data pos (fx+ pos 7)) opts)
+           ((r/Err e) (error e))
+           ((r/Ok c)
+            (let ((v (qr/qrcode-modules c)))
+              (encode-qr data (fx+ i 1) lim (strbuf-push-str! out (bytes-from-tvec v 0 (len v))))))))))))
+
+;; Reads the independent qrcodegen module stream, including QR metadata and RS verification.
+(def- decode-qr ((data str) (i i64) (p i64) (out !strbuf)) -> str
+  (if (fx= i 200) (strbuf-to-str out)
+    (let* ((n (fx+ 21 (fx* (fxmod i 40) 4))) (len (fx* n n)) (next (fx+ p len))
+           (vec (u8-vec-copy-str (u8-vec-make len 0) 0 (sub data p next))))
+      (match (qd/qr-decode-matrix n vec)
+        ((r/Err e) (error e))
+        ((r/Ok b) (decode-qr data (fx+ i 1) next (strbuf-push-str! out b)))))))
+
+;; Runs the four timed operations and writes the exact byte streams after timing has ended.
+(def- timed ((rs-msg str) (rs-noisy str) (qr-msg str) (qr-clean str) (out str) (codec rs/RsCodec)) -> str (!io !fs)
+  (let* ((t0 (sys-time-ns)) (re (encode-rs codec rs-msg 0 (strbuf-new (len rs-noisy))))
+         (t1 (sys-time-ns)) (rd (decode-rs codec rs-noisy (i64-vec-make 0 0) 0 (strbuf-new (len rs-msg))))
+         (t2 (sys-time-ns)) (qe (encode-qr qr-msg 0 (qr/qr-default-limits) (strbuf-new (len qr-clean))))
+         (t3 (sys-time-ns)) (qd (decode-qr qr-clean 0 0 (strbuf-new (len qr-msg)))) (t4 (sys-time-ns)))
+    (progn
+      (write-file (cat out ".rs.enc") re)
+      (write-file (cat out ".rs.dec") rd)
+      (write-file (cat out ".qr.enc") qe)
+      (write-file (cat out ".qr.dec") qd)
+      (cat (str (- t1 t0)) " " (str (- t2 t1)) " " (str (- t3 t2)) " " (str (- t4 t3))))))
+
+;; Reads the corpus once, validating record lengths before traversing any input.
+(def main ((root str) (out str) (blocks str)) -> str (!io !fs)
+  (let* ((n (car (parse-lisp blocks))) (m (read-file (cat root "/rs.msg"))) (w (read-file (cat root "/rs.noisy")))
+         (p (read-file (cat root "/qr.msg"))) (q (read-file (cat root "/qr.clean"))))
+    (if (and (fixnump n) (fx> n 0) (fx<= n 47022) (fx= (len m) (fx* n 223)) (fx= (len w) (fx* n 255))
+             (fx= (len p) 1400) (fx= (len q) 2386600))
+      (match (rs/rs-default-codec 32)
+        ((r/Err e) (error e)) ((r/Ok c) (timed m w p q out c)))
+      (error "eccqr: invalid corpus length"))))

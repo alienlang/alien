@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval review fix 2b (T18B-3): nested (: v vec) inside cons pattern on (list (dyn Show)) is rejected.
+(trait (Show s) (sv ((x s)) -> i64))
+(struct Box (n i64))
+(impl (Show Box)
+  ;; Returns the boxed value.
+  (def sv ((x Box)) -> i64 (Box-n x)))
+
+;; Attempts to unwrap a dyn Show element via a nested cons + vec type pattern.
+(def f ((xs (list (dyn Show)))) -> i64
+  (match xs
+    ((cons (: v vec) _) 1)
+    (_ 0)))
+
+;; Entry point invoking f.
+(def main () -> i64 (f (list (pack-dyn Show (make-Box 7)))))

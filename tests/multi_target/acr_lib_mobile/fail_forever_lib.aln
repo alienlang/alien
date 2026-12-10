@@ -1,0 +1,16 @@
+;;; tests/multi_target/acr_lib_mobile/fail_forever_lib.aln -- --acr --lib fixture behind fail_host.c: top-level init
+;;; code spawns a green actor parked forever and then fails. alien_lib_init returns -1 and every alien_lib_shutdown
+;;; fails closed (-1) with the ACR threads still running, so the host never dlcloses live code.
+
+;; Green actor parked forever on an empty mailbox.
+(def- ff-worker () !actors
+  (recv))
+
+;; Export kept so the library has a user entry point; never reached after the failed init.
+(def ff-ping () -> i64
+  1)
+
+(export-c "ff_ping" ff-ping () -> i64)
+
+(spawn ff-worker nil)
+(error "init failed after spawn")

@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-47 follow-up positive control: joins that keep a negative effect obligation (an optional handler, a union with
+;; a struct whose field owes one) still narrow and call with pure callbacks, and generated struct predicates accept
+;; such values (they only test the tag), for a non-generic and an effect-parameterized struct alike.
+(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))
+
+(struct (Sink !e a) (g (fn (a) i64 !e)))
+
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+(def opaque (x) x)
+
+(def mk-sink () -> (Sink !pure (fn (i64) i64 !pure)) (make-Sink pure-g))
+
+(def main () -> (list i64)
+  (let* ((c (null (opaque 1)))
+         (h (if c nil pure-g))
+         (u (if c "s" (make-Box pure-g)))
+         (a (if h (funcall h (lambda ((x i64)) (+ x 1))) 0))
+         (b (if (Box-p u) (funcall (Box-f u) (lambda ((x i64)) (* x 2))) 0))
+         (d (if (Sink-p (mk-sink)) 1 0))
+         (e (if (functionp (if c 1 pure-g)) 1 0)))
+    (list a b d e)))

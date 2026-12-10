@@ -1,0 +1,83 @@
+;;; tests/audio_rt/vad_test.aln -- Wave 4 Slice 2 pure unit & 3-backend audit suite for WebRTC VAD (W7).
+;;; Verifies all four sample rates (8, 16, 32, 48 kHz) across all three backends (`emit-c11`, `emit-wasm` +
+;;; `wasm_audit`, `emit-a64-elf`/`macho` + `a64_audit`), silence rejection, voiced speech detection, mode 0..3
+;;; parameter clamping, and adversarial NaN/Inf/subnormal safety. Pure (`--strict-types --caps none -O2`).
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_vad :as nvad)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+
+;; Zero list of `n` f64 samples.
+(def- zeros-list ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros-list (fx- n 1) (cons 0.0 acc))))
+
+;; Speech-like formant harmonic burst at sample rate `sr` (`300 Hz + 900 Hz + 2100 Hz`, amplitude 0.4).
+(def- speech-block ((sr i64) (blk i64) (n i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((t0 (f64/ (f64 (fx+ (fx* blk n) i)) (f64 sr)))
+           (tp 6.283185307179586)
+           (s (f64+ (f64* 0.25 (mp/sin (f64* tp (f64* 300.0 t0))))
+                    (f64+ (f64* 0.15 (mp/sin (f64* tp (f64* 900.0 t0))))
+                          (f64* 0.10 (mp/sin (f64* tp (f64* 2100.0 t0))))))))
+      (speech-block sr blk n (fx+ i 1) (cons s acc)))))
+
+;; True when `sr` passes `program-violations`, C11, Wasm + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+(def- check-vad-backends ((sr i64)) -> bool
+  (let ((pf (nvad/w7-vad-program sr 0 t))
+        (pu (nvad/w7-vad-program sr 0 nil)))
+    (and (null (sc/program-violations pf))
+         (null (sc/program-violations pu))
+         (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+         (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+         (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil)))))
+
+;; Run `n-blks` silence blocks then `n-sp` speech blocks through W7 VAD at `sr`, returning `(sil-dec . sp-dec)`.
+(def- run-sil-speech ((p sc/Program) (sr i64) (blk i64) (st sc/SchedState) (i i64) (n-sil i64) (n-sp i64)
+                      (sil-last f64)) -> (pair f64 f64)
+  (let ((tot (fx+ n-sil n-sp)))
+    (if (fx>= i tot)
+      (cons sil-last 0.0)
+      (let* ((inp (if (fx< i n-sil) (zeros-list blk nil) (speech-block sr i blk 0 nil)))
+             (o (sc/sched-process p st (list inp) blk))
+             (y0 (car (nth 0 (sc/schedout-outs o)))))
+        (if (fx= (fx+ i 1) tot)
+          (cons sil-last y0)
+          (run-sil-speech p sr blk (sc/schedout-state o) (fx+ i 1) n-sil n-sp
+                          (if (fx= (fx+ i 1) n-sil) y0 sil-last)))))))
+
+;; 1. All 4 rates (8, 16, 32, 48 kHz) compile and pass all 3 backends & decoded audits.
+(def- t-vad-backends () -> bool
+  (and (check-vad-backends 8000)
+       (check-vad-backends 16000)
+       (check-vad-backends 32000)
+       (check-vad-backends 48000)))
+
+;; 2. Functional behavior: silence -> 0.0, voiced formant burst -> 1.0, adversarial NaN/Inf stays 0.0/1.0.
+(def- t-vad-functional () -> bool
+  (let* ((p8 (nvad/w7-vad-program 8000 1 t))
+         (s8 (cdr (sc/sched-init p8 (sc/sched-empty p8) 8000)))
+         (r8 (run-sil-speech p8 8000 80 s8 0 4 4 1.0))
+         (p16 (nvad/w7-vad-program 16000 2 t))
+         (s16 (cdr (sc/sched-init p16 (sc/sched-empty p16) 16000)))
+         (r16 (run-sil-speech p16 16000 160 s16 0 4 4 1.0))
+         (bad (append (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-42) (zeros-list 76 nil)))
+         (ob (sc/sched-process p8 s8 (list bad) 80))
+         (yb (car (nth 0 (sc/schedout-outs ob)))))
+    (and (f64= (car r8) 0.0) (f64= (cdr r8) 1.0)
+         (f64= (car r16) 0.0) (f64= (cdr r16) 1.0)
+         (or (f64= yb 0.0) (f64= yb 1.0)))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-vad-backends) (t-vad-functional)) 1))

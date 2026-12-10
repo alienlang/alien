@@ -1,0 +1,610 @@
+;;; tests/cas_oracle_test.aln -- Live Python decimal / fractions differential oracle for decimal,
+;;; rational and cas.
+;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/cas_oracle_test.aln --run main [-- N]
+;;;
+;;; Generates deterministic random operations in Alien (every rounding mode, precisions 6, 28, 50, 100 and random
+;;; 1..120, the default and a narrow exponent range, both clamp settings), evaluates them with the pure libraries,
+;;; and compares every result string bit for bit with Python's decimal (libmpdec) and fractions modules run on the
+;;; same case file. An Err must match a raised trap (InvalidOperation, DivisionByZero, Overflow) or a non-finite
+;;; Python result. Prints [SKIP] and CAS_ORACLE_SKIP only when no Python 3 interpreter is found.
+
+(import decimal :as d)
+(import rational :as q)
+(import rational_mat :as qm)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Deterministic generator
+;; ---------------------------------------------------------------------------
+
+;; Next state of a 31-bit LCG (wrapping fixnum multiply keeps the low 31 bits exact).
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; A value in [0, n) from state x (n > 0).
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 8) n))
+
+;; Appends k random decimal digits (the first nonzero when lead) to acc; returns (state . text).
+(def- rand-digits ((x i64) (k i64) (lead bool) (acc str)) -> (pair i64 str)
+  (if (fx<= k 0) (cons x acc)
+    (let* ((x2 (lcg x)) (dg (if lead (fx+ 1 (pick x2 9)) (pick x2 10))))
+      (rand-digits x2 (fx- k 1) nil (cat acc (str dg))))))
+
+;; A coefficient length for precision p: short, near p, a few past p, or long.
+(def- rand-len ((x i64) (p i64)) -> i64
+  (let ((k (pick x 10)))
+    (cond ((fx< k 3) (fx+ 1 (pick (lcg x) 4)))
+          ((fx< k 7) (fx+ 1 (pick (lcg x) p)))
+          ((fx< k 9) (fx+ p (fx+ 1 (pick (lcg x) 6))))
+          (t (fx+ 1 (pick (lcg x) (fx+ (fx* 2 p) 3)))))))
+
+;; A patterned coefficient that stresses rounding: all nines, a one followed by zeros, or a trailing five.
+(def- rand-pattern ((x i64) (k i64)) -> str
+  (let ((kind (pick x 3)))
+    (cond ((fx= kind 0) (s/repeat "9" k))
+          ((fx= kind 1) (cat "1" (s/repeat "0" (fx- k 1))))
+          (t (cat (s/repeat "4" (fx- k 1)) "5")))))
+
+;; A random decimal literal for precision p and exponent spread w: (state . text).
+(def- rand-dec ((x0 i64) (p i64) (w i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0))
+         (k (rand-len x1 p))
+         (x2 (lcg x1))
+         (dg
+           (cond
+             ((fx= (pick x2 8) 0) (cons (lcg x2) (rand-pattern x2 k)))
+             ((fx= (pick x2 13) 0) (cons (lcg x2) "0"))
+             (t (rand-digits x2 k t ""))))
+         (x3 (lcg (car dg)))
+         (sgn (if (fx= (pick x3 3) 0) "-" ""))
+         (x4 (lcg x3))
+         (e (fx- (pick x4 (fx+ (fx* 2 w) 1)) w))
+         (x5 (lcg x4)))
+    (cons x5 (cat sgn (cdr dg) "E" (str (fx- e (fxshr k 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Decimal cases
+;; ---------------------------------------------------------------------------
+
+;; The rounding mode names in Python spelling.
+(def- rounding-names () -> (vec str)
+  #("ROUND_HALF_EVEN" "ROUND_HALF_UP" "ROUND_HALF_DOWN" "ROUND_CEILING" "ROUND_FLOOR" "ROUND_UP" "ROUND_DOWN" "ROUND_05UP"))
+
+;; The decimal operations exercised (arity is implied by the op).
+(def- dec-ops () -> (vec str)
+  #("add" "sub" "mul" "div" "quantize" "rem" "divint" "fma" "compare" "neg" "abs" "plus" "normalize" "parse"
+    "sci" "eng" "plain" "sqrt" "exp" "ln" "log10" "pow" "powint" "powedge" "expedge" "powone" "lnnear" "parsex" "parseexact" "expnear" "pownear"))
+
+;; Bases for the power edge cases: units, near-one values, powers of ten and their negatives.
+(def- edge-bases () -> (vec str)
+  #("-1" "1" "1.000" "-1.0" "1.0000001" "0.9999999" "1.000000000000000000000000000001" "10" "0.1" "-10" "2" "-0.5"
+    "7.5E-3" "123456789" "1E+50" "1E-50" "-3" "1.5" "0.999999999999999999999999999999999999999" "1.00" "-1.00" "100E-2"
+    "10E-1" "1.0000"))
+
+;; Bases and exponents for the |x| == 1 power cases (exponents scaled by the base exponent in the context).
+(def- one-bases () -> (vec str) #("1" "-1" "1.0" "-1.0" "1.00" "-1.00" "100E-2" "1.000000" "10E-1" "-1000E-3"))
+
+;; Exponents for the |x| == 1 power cases.
+(def- one-exps () -> (vec str)
+  #("1E+50" "19" "1" "9" "10" "1E+10" "5E+9" "123456789" "1234" "-2" "-3" "0.5" "2.5" "1.0E+2" "3" "1E+999999" "27" "28" "99" "100"))
+
+;; Literals for create_decimal and Decimal(): underscores, specials with and without valid payloads, spacing.
+(def- edge-literals () -> (vec str)
+  #("1_000" "1__000" "_1" "1_" "1._2" "1e_2" "1e1_0" "nan" "NaN123" "nanfoo" "sNaN12" "snanx" "snan_1" "nan_1" "inf"
+    "Infinity" "-infinity" "infx" " 12.50 " "1_000.000_1" "+.5" "-0e-5" "1e+" "1.2.3" "0x10" "1e999999999999" "--1" "1E-1000026"))
+
+;; Exponents for the power edge cases: huge, tiny, negative, beyond 2^64 and non-integral.
+(def- edge-exps () -> (vec str)
+  #("1E+20" "-1E+20" "123456789012345678901" "18446744073709551617" "99999" "-99999" "1000000" "0.5" "-0.5"
+    "1E+3" "2.0" "3E+1" "-7" "1E-40" "250" "-250" "1.5E+2" "33.333" "4.2E+5" "-2.5E+6"))
+
+;; Arguments for the exp edge cases: near the overflow and underflow thresholds of both exponent ranges.
+(def- edge-exp-args () -> (vec str)
+  #("230.2" "230.3" "-230.2" "-235" "-250" "2302585.09" "2302585.1" "-2302585" "-2302650" "1E+9" "-1E+9"
+    "1E-30" "-1E-30" "1E-100" "-1E-100" "11.5" "-11.5" "229.8" "-227.9" "460" "-460"))
+
+;; A precision drawn from the fixed set 6, 28, 50, 100 or uniformly from 1..120.
+(def- rand-prec ((x i64)) -> i64
+  (let ((k (pick x 6)))
+    (cond ((fx= k 0) 6) ((fx= k 1) 28) ((fx= k 2) 50) ((fx= k 3) 100) (t (fx+ 1 (pick (lcg x) 120))))))
+
+;; One case line op|prec|rounding|emin|emax|clamp|a|b|c with operands suited to op.
+(def- dec-case ((x0 i64) (op str)) -> (pair i64 str)
+  (let* ((x1 (lcg x0))
+         (p
+           (if (or (equal op "exp") (equal op "ln") (equal op "log10") (equal op "pow"))
+             (let ((k (pick x1 4)))
+               (cond
+                 ((fx= k 0) 6)
+                 ((fx= k 1) 28)
+                 ((fx= k 2) 50)
+                 (t 100)))
+             (rand-prec x1)))
+         (x2 (lcg x1))
+         (rn (vec-ref (rounding-names) (pick x2 8)))
+         (x3 (lcg x2))
+         (narrow (fx= (pick x3 6) 0))
+         (emin (if narrow "-99" "-999999"))
+         (emax (if narrow "99" "999999"))
+         (x4 (lcg x3))
+         (clamp (if (fx= (pick x4 10) 0) "1" "0"))
+         (w (cond ((equal op "exp") 3) ((or (equal op "pow") (equal op "powint")) 2) (narrow 120) (t 40)))
+         (a (rand-dec x4 p w))
+         (b (rand-dec (car a) p w))
+         (c (rand-dec (car b) p w))
+         (at0 (cond ((equal op "powedge") (vec-ref (edge-bases) (pick (car c) (vec-len (edge-bases)))))
+                    ((equal op "expedge") (vec-ref (edge-exp-args) (pick (car c) (vec-len (edge-exp-args)))))
+                    ((equal op "powone") (vec-ref (one-bases) (pick (car c) (vec-len (one-bases)))))
+                    ((or (equal op "lnnear") (equal op "pownear")) (near-one (car c) p))
+                    ((equal op "expnear") (near-zero (car c) p))
+                    ((or (equal op "parsex") (equal op "parseexact")) (vec-ref (edge-literals) (pick (car c) (vec-len (edge-literals)))))
+                    (t (cdr a))))
+         (bt (cond ((equal op "quantize") (cat "1E" (str (fx- (pick (car c) 60) 40))))
+                   ((equal op "powint") (str (fx- (pick (car c) 41) 20)))
+                   ((equal op "powedge") (vec-ref (edge-exps) (pick (lcg (car c)) (vec-len (edge-exps)))))
+                   ((equal op "powone") (vec-ref (one-exps) (pick (lcg (car c)) (vec-len (one-exps)))))
+                   ((equal op "pownear") (vec-ref #("0.5" "-0.5" "2.5" "1E-30" "-3.25" "1E+20" "123.456" "1E-100") (pick (lcg (car c)) 8)))
+                   (t (cdr b))))
+         (ee (if (equal op "powone") (vec-ref (vec (cons "-999999" "999999") (cons "0" "0") (cons "0" "5") (cons "-5" "5") (cons "-9" "9") (cons "-99" "1"))
+                                              (pick (lcg (lcg (car c))) 6))
+               (cons emin emax))))
+    (cons (lcg (car c)) (cat op "|" (str p) "|" rn "|" (car ee) "|" (cdr ee) "|" clamp "|" at0 "|" bt "|" (cdr c)))))
+
+;; +-d * 10^-k with k from 4 to 3p + 40: exp near one (the series zone and the Ziv-loop zone).
+(def- near-zero ((x i64) (p i64)) -> str
+  (cat (if (fx= (pick (lcg x) 2) 0) "-" "") (str (fx+ 1 (pick x 99999))) "E-" (str (fx+ 4 (pick (lcg (lcg x)) (fx+ (fx* 3 p) 40))))))
+
+;; 1 + u or 1 - u for u = d * 10^-k with k from 1 to 3p + 40 (the shortcut zone and the Ziv-loop zone around it).
+(def- near-one ((x i64) (p i64)) -> str
+  (let* ((k (fx+ 1 (pick x (fx+ (fx* 3 p) 40)))) (d (fx+ 1 (pick (lcg x) 999))) (ds (str d)) (neg (fx= (pick (lcg (lcg x)) 2) 0))
+         (zs (s/repeat "0" (fx- k 1))))
+    (if neg (cat "0." (s/repeat "9" (fx- k 1)) (str (fx- 1000 d)) "E+0")
+      (cat "1." zs ds))))
+
+;; Builds n case lines cycling through the operations.
+(def- dec-cases ((x i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((cs (dec-case x (vec-ref (dec-ops) (fxmod i (vec-len (dec-ops)))))))
+      (dec-cases (car cs) (fx+ i 1) n (cons (cdr cs) acc)))))
+
+;; The Err class named by an decimal message ("decimal: Overflow: ..." -> "Overflow").
+(def- err-class ((m str)) -> str
+  (cond ((s/contains m "InvalidOperation") "InvalidOperation") ((s/contains m "DivisionByZero") "DivisionByZero")
+        ((s/contains m "Overflow") "Overflow") ((s/contains m "Special") "Special") (t (cat "Other:" m))))
+
+;; Renders a Dec result as the oracle line.
+(def- show ((x (r/Result d/Dec str))) -> str
+  (match x ((r/Ok v) (cat "OK " (d/dec-to-sci v))) ((r/Err e) (cat "ERR " (err-class e)))))
+
+;; Parses an exact operand (the generator only emits valid literals).
+(def- exact ((lit str)) -> d/Dec
+  (match (d/dec-parse-exact (d/dec-limits-default) lit) ((r/Ok v) v) ((r/Err e) (error (cat "bad operand " lit)))))
+
+;; Builds the context of a case line.
+(def- case-ctx ((f (list str))) -> d/DecCtx
+  (let ((rn (match (d/dec-rounding-parse (nth 2 f)) ((r/Ok m) m) ((r/Err e) (error e)))))
+    (match (d/dec-ctx-full (int (nth 1 f)) rn (int (nth 3 f)) (int (nth 4 f)) (int (nth 5 f)) (d/dec-limits-default))
+      ((r/Ok c) c) ((r/Err e) (error e)))))
+
+;; Evaluates one case line with decimal.
+(def- dec-eval ((line str)) -> str
+  (let* ((f (s/split-str line "|")) (op (nth 0 f)) (c (case-ctx f)) (as (nth 6 f)) (bs (nth 7 f)) (cs (nth 8 f)))
+    (cond
+      ((or (equal op "parse") (equal op "parsex")) (show (d/dec-parse c as)))
+      ((equal op "parseexact") (show (d/dec-parse-exact (d/dec-limits-default) as)))
+      ((equal op "sci") (cat "OK " (d/dec-to-sci (exact as))))
+      ((equal op "eng") (cat "OK " (d/dec-to-eng (exact as))))
+      ((equal op "plain") (match (d/dec-to-plain (d/dec-limits-default) (exact as)) ((r/Ok txt) (cat "OK " txt)) ((r/Err e) "ERR limit")))
+      ((equal op "compare") (cat "OK " (str (d/dec-compare (exact as) (exact bs)))))
+      (t (show (dec-eval-op c op (exact as) (exact bs) (exact cs)))))))
+
+;; Dispatches an arithmetic operation.
+(def- dec-eval-op ((c d/DecCtx) (op str) (a d/Dec) (b d/Dec) (x d/Dec)) -> (r/Result d/Dec str)
+  (cond
+    ((equal op "add") (d/dec-add c a b)) ((equal op "sub") (d/dec-sub c a b)) ((equal op "mul") (d/dec-mul c a b))
+    ((equal op "div") (d/dec-div c a b)) ((equal op "quantize") (d/dec-quantize c a b)) ((equal op "rem") (d/dec-rem c a b))
+    ((equal op "divint") (d/dec-div-int c a b)) ((equal op "fma") (d/dec-fma c a b x))
+    ((equal op "neg") (d/dec-neg c a)) ((equal op "abs") (d/dec-abs c a)) ((equal op "plus") (d/dec-plus c a))
+    ((equal op "normalize") (d/dec-normalize c a)) ((equal op "sqrt") (d/dec-sqrt c (d/dec-copy-abs a)))
+    ((equal op "exp") (d/dec-exp c a)) ((equal op "ln") (d/dec-ln c (d/dec-copy-abs a)))
+    ((equal op "log10") (d/dec-log10 c (d/dec-copy-abs a))) ((equal op "pow") (d/dec-pow c (d/dec-copy-abs a) b))
+    ((or (equal op "powint") (equal op "powedge") (equal op "powone")) (d/dec-pow c a b))
+    ((equal op "lnnear") (d/dec-ln c a))
+    ((equal op "expnear") (d/dec-exp c a))
+    ((equal op "pownear") (d/dec-pow c a b))
+    ((equal op "expedge") (d/dec-exp c a))
+    (t (r/Err "unknown op"))))
+
+;; The Python side: evaluates every case line with decimal under the same context.
+(def- dec-py () -> str
+  "import sys, decimal as D
+if hasattr(sys, 'set_int_max_str_digits'): sys.set_int_max_str_digits(0)
+def cls(e):
+    if isinstance(e, D.DivisionByZero): return 'DivisionByZero'
+    if isinstance(e, D.InvalidOperation): return 'InvalidOperation'
+    if isinstance(e, D.Overflow): return 'Overflow'
+    return 'Other:' + type(e).__name__
+out = []
+for line in open(sys.argv[1]):
+    f = line.rstrip('\\n').split('|')
+    op = f[0]
+    c = D.Context(prec=int(f[1]), rounding=getattr(D, f[2]), Emin=int(f[3]), Emax=int(f[4]), clamp=int(f[5]))
+    try:
+        if op in ('parse', 'parsex'):
+            v = c.create_decimal(f[6])
+            if not v.is_finite(): out.append('ERR Special'); continue
+            out.append('OK ' + str(v)); continue
+        if op == 'parseexact':
+            v = D.Decimal(f[6])
+            if not v.is_finite(): out.append('ERR Special'); continue
+            out.append('OK ' + str(v)); continue
+        a, b, x = D.Decimal(f[6]), D.Decimal(f[7]), D.Decimal(f[8])
+        if op == 'parse': v = c.create_decimal(f[6])
+        elif op == 'sci': v = str(a)
+        elif op == 'eng': v = a.to_eng_string()
+        elif op == 'plain': v = format(a, 'f')
+        elif op == 'compare': v = str(int(a.compare(b)))
+        elif op == 'add': v = c.add(a, b)
+        elif op == 'sub': v = c.subtract(a, b)
+        elif op == 'mul': v = c.multiply(a, b)
+        elif op == 'div': v = c.divide(a, b)
+        elif op == 'quantize': v = c.quantize(a, b)
+        elif op == 'rem': v = c.remainder(a, b)
+        elif op == 'divint': v = c.divide_int(a, b)
+        elif op == 'fma': v = c.fma(a, b, x)
+        elif op == 'neg': v = c.minus(a)
+        elif op == 'abs': v = c.abs(a)
+        elif op == 'plus': v = c.plus(a)
+        elif op == 'normalize': v = c.normalize(a)
+        elif op == 'sqrt': v = c.sqrt(a.copy_abs())
+        elif op == 'exp': v = c.exp(a)
+        elif op == 'ln': v = c.ln(a.copy_abs())
+        elif op == 'log10': v = c.log10(a.copy_abs())
+        elif op == 'pow': v = c.power(a.copy_abs(), b)
+        elif op in ('powint', 'powedge', 'powone'): v = c.power(a, b)
+        elif op == 'lnnear': v = c.ln(a)
+        elif op == 'expnear': v = c.exp(a)
+        elif op == 'pownear': v = c.power(a, b)
+        elif op == 'expedge': v = c.exp(a)
+        else: v = 'unknown'
+        if isinstance(v, D.Decimal) and not v.is_finite(): out.append('ERR Special')
+        else: out.append('OK ' + str(v))
+    except D.DecimalException as e:
+        out.append('ERR ' + cls(e))
+sys.stdout.write('\\n'.join(out) + '\\n')
+")
+
+;; ---------------------------------------------------------------------------
+;; Rational cases
+;; ---------------------------------------------------------------------------
+
+;; The rational operations exercised.
+(def- rat-ops () -> (vec str)
+  #("add" "sub" "mul" "div" "limit" "fromf64" "tof64" "parse" "pow" "cmp" "floor" "ceil" "round" "fixed" "solve" "ratf64"
+    "parseexp"))
+
+;; A rational far from 1: +-d / 10^k or +-d * 10^k or +-d / 2^k near the f64 range ends: (state . text).
+(def- extreme-rat ((x0 i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (k (pick x1 6)) (e (fx+ 280 (pick (lcg x1) 820))) (d (str (fx+ 1 (pick (lcg (lcg x1)) 99999))))
+         (sg (if (fx= (pick (lcg (lcg (lcg x1))) 2) 0) "-" "")))
+    (cons (lcg (lcg (lcg (lcg x1))))
+      (cond ((fx= k 0) (cat sg d "/1" (s/repeat "0" e))) ((fx= k 1) (cat sg d (s/repeat "0" (fx- e 280))))
+            ((fx= k 2) (cat sg "1/" (str (pow2-int (fx+ 1060 (pick x1 30)))))) ((fx= k 3) (cat sg (str (pow2-int (fx+ 1015 (pick x1 15)))) "/3"))
+            ((fx= k 4) (cat sg "1/" (str (pow2-int (fx+ 1022 (pick x1 60)))))) (t (cat sg "3/" (str (pow2-int (fx+ 1070 (pick x1 10))))))))))
+
+;; 2^k as an exact integer.
+(def- pow2-int ((k i64)) -> int (if (fx<= k 0) 1 (* 2 (pow2-int (fx- k 1)))))
+
+;; A decimal literal whose exponent has leading zeros or underscores: (state . text).
+(def- zero-exp-lit ((x0 i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (z (pick x1 25)) (e (str (pick (lcg x1) 300))) (sg (vec-ref #("" "-" "+") (pick (lcg (lcg x1)) 3))))
+    (cons (lcg (lcg (lcg x1))) (cat (str (fx+ 1 (pick x1 99))) "e" sg (s/repeat "0" z) e))))
+
+;; A random integer literal of 1..k digits with an optional sign: (state . text).
+(def- rand-int-lit ((x0 i64) (k i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (n (fx+ 1 (pick x1 k))) (dg (rand-digits x1 n t "")) (x2 (lcg (car dg))))
+    (cons x2 (cat (if (fx= (pick x2 3) 0) "-" "") (cdr dg)))))
+
+;; A random fraction literal n/d (d nonzero): (state . text).
+(def- rand-frac ((x0 i64) (k i64)) -> (pair i64 str)
+  (let* ((a (rand-int-lit x0 k)) (x1 (lcg (car a))) (dn (rand-digits x1 (fx+ 1 (pick x1 k)) t "")))
+    (cons (lcg (car dn)) (cat (cdr a) "/" (cdr dn)))))
+
+;; Literal shapes for the parser: fractions, decimals, exponents, underscores, whitespace and invalid forms.
+(def- rand-literal ((x0 i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (k (pick x1 14)) (a (rand-int-lit x1 12)) (b (rand-digits (car a) (fx+ 1 (pick (car a) 6)) t ""))
+         (x2 (lcg (car b))))
+    (cons x2
+      (cond ((fx= k 0) (cat (cdr a) "/" (cdr b))) ((fx= k 1) (cat " " (cdr a) " / " (cdr b) " "))
+            ((fx= k 2) (cat (cdr a) "." (cdr b))) ((fx= k 3) (cat (cdr a) "e-" (str (pick x2 30))))
+            ((fx= k 4) (cat (cdr a) "." (cdr b) "E+" (str (pick x2 20)))) ((fx= k 5) (cat "." (cdr b)))
+            ((fx= k 6) (cat (cdr b) ".")) ((fx= k 7) (cat "1_000_" (cdr b))) ((fx= k 8) (cat (cdr a) "__1"))
+            ((fx= k 9) (cat (cdr a) "/0")) ((fx= k 10) (cat (cdr a) ".5/2")) ((fx= k 11) (cat "\t" (cdr a) "e" (str (pick x2 400)) "  "))
+            ((fx= k 12) "abc") (t (cat "+" (cdr b) "_" (cdr b) "/" (cdr b) "_0"))))))
+
+;; Eight random bytes as hex (an IEEE-754 double pattern): (state . hex).
+(def- rand-f64-hex ((x0 i64) (k i64) (acc str)) -> (pair i64 str)
+  (if (fx= k 0) (cons x0 acc)
+    (let* ((x1 (lcg x0)) (v (pick x1 256)) (h "0123456789abcdef"))
+      (rand-f64-hex x1 (fx- k 1) (cat acc (sub h (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub h (fxand v 15) (fx+ (fxand v 15) 1)))))))
+
+;; A random small square system as rows of integer literals separated by ';' and spaces (n = 1..6), or a Hilbert
+;; marker H<n>.
+(def- rand-system ((x0 i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (n (fx+ 1 (pick x1 6))))
+    (if (fx= (pick x1 4) 0) (cons (lcg x1) (cat "H" (str (fx+ 2 (pick (lcg x1) 9)))))
+      (rand-cells x1 (fx* n (fx+ n 1)) n 0 ""))))
+
+;; Emits k random cells, n + 1 per row.
+(def- rand-cells ((x0 i64) (k i64) (n i64) (i i64) (acc str)) -> (pair i64 str)
+  (if (fx>= i k)
+    (cons x0 acc)
+    (let* ((x1 (lcg x0))
+           (v (fx- (pick x1 19) 9))
+           (sep
+             (cond
+               ((fx= i 0) "")
+               ((fx= (fxmod i (fx+ n 1)) 0) ";")
+               (t " "))))
+      (rand-cells x1 k n (fx+ i 1) (cat acc sep (str v))))))
+
+;; One rational case line op|a|b.
+(def- rat-case ((x0 i64) (op str)) -> (pair i64 str)
+  (let* ((x1 (lcg x0)) (k (fx+ 1 (pick x1 40))) (a (rand-frac x1 k)) (b (rand-frac (car a) k)) (x2 (car b)))
+    (cond
+      ((equal op "limit") (cons (lcg x2) (cat op "|" (cdr a) "|" (str (fx+ 1 (pick x2 (if (fx= (pick (lcg x2) 2) 0) 1000 100000000)))))))
+      ((or (equal op "fromf64") (equal op "tof64")) (let ((h (rand-f64-hex x2 8 ""))) (cons (car h) (cat op "|" (cdr h) "|0"))))
+      ((equal op "parse") (let ((l (rand-literal x2))) (cons (car l) (cat op "|" (cdr l) "|0"))))
+      ((equal op "ratf64") (let ((l (extreme-rat x2))) (cons (car l) (cat op "|" (cdr l) "|0"))))
+      ((equal op "parseexp") (let ((l (zero-exp-lit x2))) (cons (car l) (cat op "|" (cdr l) "|0"))))
+      ((equal op "pow") (cons (lcg x2) (cat op "|" (cdr a) "|" (str (fx- (pick x2 25) 12)))))
+      ((equal op "fixed") (cons (lcg x2) (cat op "|" (cdr a) "|" (str (pick x2 30)))))
+      ((equal op "solve") (let ((sy (rand-system x2))) (cons (car sy) (cat op "|" (cdr sy) "|0"))))
+      (t (cons x2 (cat op "|" (cdr a) "|" (cdr b)))))))
+
+;; Builds n rational case lines cycling through the operations.
+(def- rat-cases ((x i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((cs (rat-case x (vec-ref (rat-ops) (fxmod i (vec-len (rat-ops)))))))
+      (rat-cases (car cs) (fx+ i 1) n (cons (cdr cs) acc)))))
+
+;; The Err class of an rational message.
+(def- rat-err-class ((m str)) -> str
+  (cond ((s/contains m "ZeroDivisionError") "ZeroDivisionError") ((s/contains m "OverflowError") "OverflowError")
+        ((s/contains m "ValueError") "ValueError") (t (cat "Other:" m))))
+
+;; Renders a Rat result.
+(def- rshow ((x (r/Result q/Rat str))) -> str
+  (match x ((r/Ok v) (cat "OK " (q/rat-to-str v))) ((r/Err e) (cat "ERR " (rat-err-class e)))))
+
+;; Parses an operand the generator produced.
+(def- rat-lit ((lit str)) -> q/Rat
+  (match (q/rat-from-str (q/rat-limits-default) lit) ((r/Ok v) v) ((r/Err e) (error (cat "bad rational " lit)))))
+
+;; The value of one hex digit byte.
+(def- hexval ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Decodes a 16-digit little-endian hex string into its f64.
+(def- hex-f64 ((h str)) -> f64
+  (bytes-f64-at (hex-bytes h 0 (strbuf-new 8)) 0))
+
+;; Hex text to bytes.
+(def- hex-bytes ((h str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len h)) (strbuf-to-str sb)
+    (hex-bytes h (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (hexval (byte h i))) (hexval (byte h (fx+ i 1))))))))
+
+;; The little-endian hex of an f64's bits.
+(def- f64-hex ((x f64)) -> str
+  (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))) (bytes-hex b 0 "")))
+
+;; Bytes to lowercase hex.
+(def- bytes-hex ((b str) (i i64) (acc str)) -> str
+  (if (fx>= i (len b)) acc
+    (let ((v (byte b i)) (h "0123456789abcdef"))
+      (bytes-hex b (fx+ i 1) (cat acc (sub h (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub h (fxand v 15) (fx+ (fxand v 15) 1)))))))
+
+;; Parses a system "a b c;d e f" into its augmented rows, or builds H_n with b = H_n * (1, 2, ..., n).
+(def- system-rows ((t0 str)) -> (pair qm/RatMat (list q/Rat))
+  (if (s/starts-with t0 "H")
+    (let* ((n (int (sub t0 1 (len t0)))) (h (match (qm/rat-mat-hilbert (qm/mat-limits-default) n) ((r/Ok m) m) ((r/Err e) (error e))))
+           (xs (iota-rat 1 n nil)) (b (match (qm/rat-mat-vec h xs) ((r/Ok v) v) ((r/Err e) (error e)))))
+      (cons h b))
+    (let* ((rows (map-row-lits (s/split-str t0 ";") nil)) (a (map-drop-last rows nil)) (b (map-last rows nil)))
+      (cons (match (qm/rat-mat-from-rows (qm/mat-limits-default) a) ((r/Ok m) m) ((r/Err e) (error e))) b))))
+
+;; The rationals k .. n.
+(def- iota-rat ((k i64) (n i64) (acc (list q/Rat))) -> (list q/Rat)
+  (if (fx> k n) (reverse acc) (iota-rat (fx+ k 1) n (cons (q/rat-from-int k) acc))))
+
+;; Each ';'-separated row of integer literals as rationals.
+(def- map-row-lits ((rs (list str)) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+  (if (null rs) (reverse acc) (map-row-lits (cdr rs) (cons (map-lits (s/split-str (car rs) " ") nil) acc))))
+
+;; Integer literals as rationals.
+(def- map-lits ((xs (list str)) (acc (list q/Rat))) -> (list q/Rat)
+  (if (null xs) (reverse acc) (map-lits (cdr xs) (cons (q/rat-from-int (int (car xs))) acc))))
+
+;; Every row without its last entry.
+(def- map-drop-last ((rows (list (list q/Rat))) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+  (if (null rows) (reverse acc) (map-drop-last (cdr rows) (cons (reverse (cdr (reverse (car rows)))) acc))))
+
+;; The last entry of every row.
+(def- map-last ((rows (list (list q/Rat))) (acc (list q/Rat))) -> (list q/Rat)
+  (if (null rows) (reverse acc) (map-last (cdr rows) (cons (car (reverse (car rows))) acc))))
+
+;; Joins a rational vector with spaces.
+(def- join-rats ((xs (list q/Rat))) -> str (string-join (map-str xs nil) " "))
+
+;; Rational strings.
+(def- map-str ((xs (list q/Rat)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (q/rat-to-str (car xs)) acc))))
+
+;; Solves the system, checks A x == b exactly in Alien, and renders x.
+(def- solve-case ((t0 str)) -> str
+  (let* ((sy (system-rows t0)) (a (car sy)) (b (cdr sy)))
+    (match (qm/rat-mat-solve (qm/mat-limits-default) a b)
+      ((r/Ok x) (match (qm/rat-mat-vec a x)
+                  ((r/Ok ax) (if (qm/rat-vec-eq ax b) (cat "OK " (join-rats x)) "ERR residual"))
+                  ((r/Err e) "ERR shape")))
+      ((r/Err e) "ERR singular"))))
+
+;; Evaluates one rational case line.
+(def- rat-eval ((line str)) -> str
+  (let* ((f (s/split-str line "|")) (op (nth 0 f)) (as (nth 1 f)) (bs (nth 2 f)) (lim (q/rat-limits-default)))
+    (cond
+      ((or (equal op "parse") (equal op "parseexp")) (rshow (q/rat-from-str lim as)))
+      ((equal op "ratf64") (match (q/rat-to-f64 (rat-lit as)) ((r/Ok y) (cat "OK " (f64-hex y))) ((r/Err e) (cat "ERR " (rat-err-class e)))))
+      ((equal op "fromf64") (rshow (q/rat-from-f64 (hex-f64 as))))
+      ((equal op "tof64") (match (q/rat-from-f64 (hex-f64 as))
+                            ((r/Ok v) (match (q/rat-to-f64 v) ((r/Ok y) (cat "OK " (f64-hex y))) ((r/Err e) (cat "ERR " (rat-err-class e)))))
+                            ((r/Err e) "ERR input")))
+      ((equal op "solve") (solve-case as))
+      (t (rat-eval-op op (rat-lit as) bs lim)))))
+
+;; Dispatches the binary and formatting rational operations.
+(def- rat-eval-op ((op str) (a q/Rat) (bs str) (lim q/RatLimits)) -> str
+  (cond
+    ((equal op "add") (rshow (r/Ok (q/rat-add a (rat-lit bs))))) ((equal op "sub") (rshow (r/Ok (q/rat-sub a (rat-lit bs)))))
+    ((equal op "mul") (rshow (r/Ok (q/rat-mul a (rat-lit bs))))) ((equal op "div") (rshow (q/rat-div a (rat-lit bs))))
+    ((equal op "limit") (rshow (q/rat-limit-denom a (int bs)))) ((equal op "pow") (rshow (q/rat-pow lim a (int bs))))
+    ((equal op "cmp") (cat "OK " (str (q/rat-cmp a (rat-lit bs))))) ((equal op "floor") (cat "OK " (str (q/rat-floor a))))
+    ((equal op "ceil") (cat "OK " (str (q/rat-ceil a)))) ((equal op "round") (cat "OK " (str (q/rat-round a))))
+    ((equal op "fixed") (match (q/rat-to-fixed lim a (int bs)) ((r/Ok txt) (cat "OK " txt)) ((r/Err e) "ERR limit")))
+    (t "ERR unknown")))
+
+;; The Python side for the rational cases (fractions.Fraction and an exact Gauss-Jordan reference).
+(def- rat-py () -> str
+  "import sys, struct, math
+from fractions import Fraction as F
+if hasattr(sys, 'set_int_max_str_digits'): sys.set_int_max_str_digits(0)
+def solve(t):
+    if t.startswith('H'):
+        n = int(t[1:]); A = [[F(1, i + j + 1) for j in range(n)] for i in range(n)]
+        b = [sum(A[i][j] * (j + 1) for j in range(n)) for i in range(n)]
+    else:
+        rows = [[F(int(v)) for v in r.split(' ')] for r in t.split(';')]
+        A = [r[:-1] for r in rows]; b = [r[-1] for r in rows]; n = len(A)
+    M = [A[i][:] + [b[i]] for i in range(n)]
+    for c in range(n):
+        p = next((r for r in range(c, n) if M[r][c] != 0), None)
+        if p is None: return 'ERR singular'
+        M[c], M[p] = M[p], M[c]
+        M[c] = [v / M[c][c] for v in M[c]]
+        for r in range(n):
+            if r != c and M[r][c] != 0:
+                f = M[r][c]; M[r] = [M[r][k] - f * M[c][k] for k in range(n + 1)]
+    return 'OK ' + ' '.join(str(M[i][n]) for i in range(n))
+def cls(e):
+    return type(e).__name__
+out = []
+for line in open(sys.argv[1]):
+    op, a, b = line.rstrip('\\n').split('|')
+    try:
+        if op in ('parse', 'parseexp'): v = str(F(a))
+        elif op == 'ratf64': v = struct.pack('<d', float(F(a))).hex()
+        elif op == 'fromf64': v = str(F(struct.unpack('<d', bytes.fromhex(a))[0]))
+        elif op == 'tof64':
+            x = struct.unpack('<d', bytes.fromhex(a))[0]
+            if math.isinf(x) or math.isnan(x): out.append('ERR input'); continue
+            v = struct.pack('<d', float(F(x))).hex()
+        elif op == 'solve': out.append(solve(a)); continue
+        else:
+            x = F(a)
+            if op == 'add': v = str(x + F(b))
+            elif op == 'sub': v = str(x - F(b))
+            elif op == 'mul': v = str(x * F(b))
+            elif op == 'div': v = str(x / F(b))
+            elif op == 'limit': v = str(x.limit_denominator(int(b)))
+            elif op == 'pow': v = str(x ** int(b))
+            elif op == 'cmp': v = str((x > F(b)) - (x < F(b)))
+            elif op == 'floor': v = str(math.floor(x))
+            elif op == 'ceil': v = str(math.ceil(x))
+            elif op == 'round': v = str(round(x))
+            elif op == 'fixed': v = format(x, '.' + b + 'f')
+            else: v = 'unknown'
+        out.append('OK ' + v)
+    except (ZeroDivisionError, ValueError, OverflowError) as e:
+        out.append('ERR ' + cls(e))
+sys.stdout.write('\\n'.join(out) + '\\n')
+")
+
+;; Evaluates every rational case line.
+(def- rat-eval-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (rat-eval-all (cdr xs) (cons (rat-eval (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Probes candidate interpreters and returns the first that imports decimal and fractions.
+(def- probe-python ((cands (list str))) -> (? str) (!fs-ro !exec)
+  (if (null cands) nil
+    (let ((p (car cands)))
+      (if (and (fx> (len p) 0) (sh/exec-p p))
+        (let ((r1 (sh/exec-cmd (list p "-c" "import decimal, fractions") "")))
+          (if (fx= (at r1 0) 0) p (probe-python (cdr cands))))
+        (probe-python (cdr cands))))))
+
+;; Finds Python 3 (ALIEN_PYTHON_BIN first, then PATH python3 and /usr/bin/python3).
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let* ((env-py (sh/getenv "ALIEN_PYTHON_BIN")) (path-py (sh/which "python3")))
+    (probe-python (append (if (and (stringp env-py) (fx> (len env-py) 0)) (list env-py) nil)
+                          (append (if (and (stringp path-py) (fx> (len path-py) 0)) (list path-py) nil)
+                                  (list "/usr/bin/python3"))))))
+
+;; Compares Alien and Python result lines: (mismatches . first few reports).
+(def- compare-lines ((cases (list str)) (mine (list str)) (theirs (list str)) (bad i64) (rep (list str))) -> (pair i64 (list str))
+  (cond
+    ((or (null cases) (null mine) (null theirs)) (cons bad rep))
+    ((equal (car mine) (car theirs)) (compare-lines (cdr cases) (cdr mine) (cdr theirs) bad rep))
+    (t (compare-lines (cdr cases) (cdr mine) (cdr theirs) (fx+ bad 1)
+         (if (fx< (length rep) 25) (cons (cat (clip (car cases)) "\n   alien:  " (clip (car mine)) "\n   python: " (clip (car theirs))) rep) rep)))))
+
+;; The first 240 bytes of a report field.
+(def- clip ((x str)) -> str (if (fx> (len x) 240) (cat (sub x 0 240) "...") x))
+
+;; Runs one differential section: writes the cases, runs the Python script, compares; returns mismatches.
+(def- run-section ((py str) (td str) (name str) (cases (list str)) (mine (list str)) (script str)) -> i64 (!io !fs !exec)
+  (let* ((cf (sh/path-join td (cat name ".cases"))) (sf (sh/path-join td (cat "oracle_" name ".py")))
+         (_w1 (write-file cf (cat (string-join cases "\n") "\n"))) (_w2 (write-file sf script))
+         (res (sh/exec-cmd (list py sf cf) "")) (theirs (s/split-str (s/rstrip-nl (at res 1)) "\n")))
+    (if (not (fx= (at res 0) 0))
+      (progn (print (cat "[FAIL] " name ": python failed: " (at res 2))) 1000000)
+      (let* ((cmp (compare-lines cases mine theirs 0 nil)) (bad (car cmp)))
+        (map-print (reverse (cdr cmp)))
+        (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") name ": " (str (fx- (length cases) bad)) "/" (str (length cases))
+                    " results identical to Python"))
+        (if (fx= (length theirs) (length cases)) bad (fx+ bad 1))))))
+
+;; Prints each report line.
+(def- map-print ((xs (list str))) -> i64 (!io)
+  (if (null xs) 0 (progn (print (cat "  mismatch: " (car xs))) (map-print (cdr xs)))))
+
+;; Evaluates every decimal case line.
+(def- dec-eval-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (dec-eval-all (cdr xs) (cons (dec-eval (car xs)) acc))))
+
+;; The case count from the command line (default 2,300 decimal operations).
+(def- arg-count () -> i64 (!io)
+  (let ((a (cli-args))) (if (and (pairp a) (fx> (len (car a)) 0)) (int (car a)) 2300)))
+
+;; The generator seed from the command line (second argument; default 20261206).
+(def- arg-seed () -> i64 (!io)
+  (let ((a (cli-args))) (if (and (pairp a) (pairp (cdr a))) (int (cadr a)) 20261206)))
+
+;; Runs the decimal differential oracle (and later sections) or prints [SKIP] without Python.
+(def main () -> str (!io !fs !exec)
+  (let ((py (find-python)))
+    (if (null py) (progn (print "[SKIP] exp_cas_oracle: python3 not found") (print "[SKIP-SUITE] exp_cas_oracle: python3 not found")
+                    "CAS_ORACLE_SKIP")
+      (let ((td (sh/mktemp-dir "cas_oracle")))
+        (if (null td) (error "exp_cas_oracle: failed to create temp dir")
+          (let* ((n (arg-count)) (cases (dec-cases (arg-seed) 0 n nil))
+                 (bad1 (run-section py td "decimal" cases (dec-eval-all cases nil) (dec-py)))
+                 (rcases (rat-cases (fx+ (arg-seed) 1) 0 (fx/ (fx* n 3) 4) nil))
+                 (bad2 (run-section py td "fractions" rcases (rat-eval-all rcases nil) (rat-py)))
+                 (bad (fx+ bad1 bad2))
+                 (_rm (sh/rm-rf td)))
+            (if (fx= bad 0) "CAS_ORACLE_OK ALL_TESTS_PASSED"
+              (error (cat "exp_cas_oracle FAILED: " (str bad) " mismatches")))))))))

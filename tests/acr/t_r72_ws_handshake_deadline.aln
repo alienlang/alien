@@ -1,0 +1,133 @@
+;;; tests/acr/t_r72_ws_handshake_deadline.aln -- one deadline for the plain ws:// HTTP Upgrade head
+;;; Bug: read-http-hdr-block gave every read of the 16 KiB Upgrade head its own read-timeout-ms, so a
+;;; peer trickling one byte per (timeout - epsilon) held a server connection actor and its descriptor
+;;; for up to 16388 timeouts (about 5.7 days at the 30 s default), and a slow server stalled
+;;; acr-ws-connect just as long. The WSS handshake already used one absolute deadline across all reads.
+;;; The plain reader now does too: the whole head must arrive within read-timeout-ms.
+;;;   (a) a request trickled over ~2 s against a 400 ms server deadline is dropped without 101.
+;;;   (b) a prompt request on the same server still upgrades and reaches the handler.
+;;;   (c) a client facing a server that trickles its 101 head over ~2 s gives up near its 400 ms deadline.
+
+(import acr_net :as net)
+(import acr_ws :as ws)
+
+;; Abort with a focused diagnostic if ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r72_ws_handshake_deadline FAIL: " label))))
+
+;; Unwrap an optional value or abort with label.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t_r72_ws_handshake_deadline FAIL (nil): " label)) value))
+
+;; Reports from the helper actors and the server handler to the test driver.
+(data SlowNote
+  (SlowReply (head str) (ms i64))
+  (HandlerRan)
+  (SlowDone))
+
+;; Milliseconds elapsed since start-ns on the monotonic clock.
+(def- ms-since ((start-ns i64)) -> i64 !io
+  (fx/ (fx- (net/acr-monotonic-ns) start-ns) 1000000))
+
+;; The client Upgrade request used by every case.
+(def- upgrade-req ((port i64)) -> str
+  (cat "GET /slow HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n"
+       "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+
+;; Write data in pieces of step bytes with gap-ms pauses, stopping quietly once the peer is gone.
+(def- trickle ((fd i64) (data str) (off i64) (step i64) (gap-ms i64)) -> bool (!io !actors)
+  (if (fx>= off (len data))
+    t
+    (let* ((end (if (fx< (fx+ off step) (len data)) (fx+ off step) (len data)))
+           (nw (net/acr-tcp-write-opt fd (sub data off end) 1000)))
+      (if (null nw)
+        nil
+        (progn
+          (recv-timeout gap-ms)
+          (trickle fd data end step gap-ms))))))
+
+;; Read until EOF, error or a 3 s silence, keeping at most the first 64 bytes.
+(def- read-reply ((fd i64) (acc str)) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
+    (if (or (null chunk) (fx= (len chunk) 0) (fx>= (len acc) 64))
+      acc
+      (read-reply fd (cat acc chunk)))))
+
+;; Raw client actor: trickle the request (or send it at once when step is 0) and report the reply head.
+(def- raw-client ((parent (pid SlowNote)) (port i64) (step i64)) -> bool (!io !actors)
+  (let* ((fd (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (req (upgrade-req port))
+         (start (net/acr-monotonic-ns))
+         (_w (if (fx= step 0)
+               (net/acr-tcp-write-opt fd req 1000)
+               (trickle fd req 0 step 100)))
+         (reply (read-reply fd "")))
+    (net/acr-tcp-close fd)
+    (send parent (SlowReply reply (ms-since start)))
+    t))
+
+;; True iff s starts with the 101 status line.
+(def- switching-p ((s str)) -> bool
+  (and (fx>= (len s) 12) (equal (sub s 0 12) "HTTP/1.1 101")))
+
+;; Run one raw client against the server and return (reply . elapsed-ms).
+(def- client-run ((me (pid SlowNote)) (port i64) (step i64)) -> (pair str i64) (!io !actors)
+  (let ((_c (spawn raw-client (list me port step))))
+    (recv-match
+      ((SlowReply r ms) (cons r ms))
+      ((:after 20000) (cons "timeout" -1)))))
+
+;; One read of the client's request head, or "" when nothing arrived.
+(def- read-request ((fd i64)) -> str !io
+  (let ((r (net/acr-tcp-read-opt fd 4096 5000)))
+    (if (null r) "" r)))
+
+;; Raw server for (c): accept one client, read its request, then trickle the 101 head over ~2 s.
+(def- slow-server ((lfd i64) (parent (pid SlowNote))) -> bool (!io !actors)
+  (let* ((fd (need "slow accept" (net/acr-tcp-accept-opt lfd 10000)))
+         (req (read-request fd))
+         (ki (string-find req "Sec-WebSocket-Key: " 0))
+         (key (if (fx< ki 0) "" (sub req (fx+ ki 19) (string-find req "\r\n" ki))))
+         (resp (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: " (ws/acr-ws-accept-key key) "\r\n\r\n")))
+    (trickle fd resp 0 (fx+ (fx/ (len resp) 20) 1) 100)
+    (recv-timeout 500)
+    (net/acr-tcp-close fd)
+    (send parent (SlowDone))
+    t))
+
+;; (c) acr-ws-connect-opts must give up near its own deadline instead of waiting for the whole trickle.
+(def- client-case ((me (pid SlowNote))) -> bool (!io !fs-ro !actors)
+  (let* ((lp (need "slow listen" (net/acr-tcp-listen-opt 0)))
+         (_s (spawn slow-server (list (car lp) me)))
+         (start (net/acr-monotonic-ns))
+         (conn (ws/acr-ws-connect-opts "127.0.0.1" (cdr lp) "/slow" (ws/make-wsopts 65536 400 5000 100)))
+         (ms (ms-since start)))
+    (print (cat "  trickled 101 head: connect " (if (null conn) "refused" "accepted") " after " (str ms) " ms"))
+    (assert-ok "client refuses a 101 head trickled past its 400 ms deadline" (null conn))
+    (assert-ok "client gives up within 1500 ms" (fx< ms 1500))
+    (recv-match ((SlowDone) t) ((:after 10000) nil))
+    (net/acr-tcp-close (car lp))))
+
+;; Run the server trickle, the prompt control and the client trickle.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (let* (((me (pid SlowNote)) (self))
+         (srv (need "ws server"
+                (ws/acr-ws-serve-opts 0 (lambda ((conn ws/WsConn)) (send me (HandlerRan)) t)
+                  (ws/make-wsopts 65536 400 5000 100))))
+         (port (ws/acr-ws-port srv))
+         (slow (client-run me port 8)))
+    (print (cat "  trickled request: reply " (if (switching-p (car slow)) "101" "none") " after "
+                (str (cdr slow)) " ms"))
+    (assert-ok "server drops a request head trickled past its 400 ms deadline" (not (switching-p (car slow))))
+    (assert-ok "server closes the trickled handshake promptly" (and (fx>= (cdr slow) 0) (fx< (cdr slow) 1500)))
+    (assert-ok "trickled handshake never reached the handler"
+      (null (recv-match ((HandlerRan) t) ((:after 200) nil))))
+    (let ((fast (client-run me port 0)))
+      (assert-ok "a prompt request still upgrades" (switching-p (car fast)))
+      (assert-ok "a prompt request reaches the handler" (recv-match ((HandlerRan) t) ((:after 5000) nil))))
+    (client-case me)
+    (ws/acr-ws-stop srv)
+    (print "PASS t_r72_ws_handshake_deadline: trickled heads dropped at the deadline (server, client), prompt upgrade ok")
+    0))

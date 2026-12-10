@@ -1,0 +1,234 @@
+;;; Zstandard framing, entropy and resource-bound regressions. Runs with --caps none.
+(import zstd :as z)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; Converts a trusted lowercase hex fixture without importing another library package.
+(def- hex-nibble ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Materializes a fixture's bytes in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2) (strbuf-push-byte! out
+                          (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))))
+
+;; Accepts the even-length constant hexadecimal strings used by the tests.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Verifies both the Result tag and the decoded binary bytes.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok got) (if (equal got want) t (error (cat label ": decoded bytes differ"))))
+    ((res/Err msg) (error (cat label ": " msg)))))
+
+;; Requires a clean error, optionally matching an exact diagnostic.
+(def- reject ((label str) (r (res/Result str str)) (msg str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat label ": unexpected success")))
+    ((res/Err got) (if (or (equal msg "") (equal msg got)) t (error (cat label ": " got))))))
+
+;; Runs every strict prefix of a single non-skippable frame through the decoder.
+(def- prefixes ((s str) (i i64)) -> bool
+  (if (fx= i (len s)) t
+    (and (reject "truncated prefix" (z/decompress (sub s 0 i)) "") (prefixes s (fx+ i 1)))))
+
+;; Exercises raw, RLE, concatenation and independent checksum validation.
+(def- frames () -> bool
+  (let* ((raw (hex "28b52ffd2003190000616263"))
+         (rle (hex "28b52ffd200c6300005a"))
+         (empty (hex "28b52ffd240001000099e9d851"))
+         (skip (hex "5f2a4d180300000058595a")))
+    (and (expect "raw" (z/decompress raw) "abc")
+         (expect "RLE" (z/decompress rle) "ZZZZZZZZZZZZ")
+         (expect "empty with checksum" (z/decompress empty) "")
+         (expect "concatenation with metadata" (z/decompress (cat skip raw empty skip rle)) "abcZZZZZZZZZZZZ")
+         (expect "only skippable frame" (z/decompress skip) "")
+         (expect "unused descriptor bit" (z/decompress (hex "28b52ffd300109000078")) "x")
+         (reject "checksum" (z/decompress (cat (sub empty 0 12) (hex "50"))) "zstd: content checksum mismatch")
+         (reject "truncated metadata" (z/decompress (sub skip 0 9)) "")
+         (reject "trailing junk" (z/decompress (cat raw "!")) "")
+         (prefixes empty 0))))
+
+;; Checks direct Huffman weights, treeless reuse, and RLE/repeat sequence tables.
+(def- entropy () -> bool
+  (let* ((header (hex "28b52ffd0000"))
+         (direct (hex "3c000042c00080101500"))
+         (treeless (hex "2d00004340001a00"))
+         (rle (hex "4400000861015401000801"))
+         (repeat (hex "2d0000086201fc01")))
+    (and (expect "direct/treeless" (z/decompress (cat header direct treeless)) (hex "0001000101000100"))
+         (expect "RLE/repeat sequence tables" (z/decompress (cat header rle repeat)) "aaaaaaaaaaaabbbbbbbbbbbb")
+         (reject "no previous Huffman tree" (z/decompress (cat header treeless)) "zstd: invalid Huffman tree")
+         (reject "no previous FSE table" (z/decompress (cat header repeat)) "zstd: invalid literal-length FSE table")
+         (reject "FSE accuracy log" (z/decompress (cat header (hex "2d00000001800f01"))) "zstd: invalid literal-length FSE table")
+         (reject "offset before output start" (z/decompress (cat header (hex "3d000000015400000801"))) "zstd: offset exceeds window or available history")
+         (reject "zero repeat offset" (z/decompress (cat header (hex "3d000000015400010803"))) "zstd: offset exceeds window or available history")
+         (reject "available history outside a 1 KiB window"
+                 (z/decompress (cat header (hex "0220007808000078450000000154000a000404")))
+                 "zstd: offset exceeds window or available history")
+         (reject "invalid reverse marker" (z/decompress (cat header direct (sub treeless 0 6) (hex "0000"))) "zstd: invalid Huffman literals"))))
+
+;; Checks size declarations before allocation, window boundaries, and the aggregate cap across frames.
+(def- limits () -> bool
+  (let ((raw (hex "28b52ffd2003190000616263"))
+        (wide (hex "28b52ffd0088010000"))
+        (overwide (hex "28b52ffd0089010000")))
+    (and (reject "huge unsigned content size" (z/decompress (hex "28b52ffde0ffffffffffffffff"))
+                 "String length limit exceeded (limit 67108864 bytes)")
+         (reject "8 MiB by default" (z/decompress wide) "zstd: window exceeds limit")
+         (expect "128 MiB allowed" (z/decompress-limits wide 0 134217728) "")
+         (reject "absolute maximum window" (z/decompress-limits overwide 0 268435456) "zstd: window exceeds limit")
+         (reject "combined output" (z/decompress-limits (cat raw raw) 5 8388608) "compression: output exceeds limit")
+         (reject "content size too large" (z/decompress (hex "28b52ffd2004190000616263")) "zstd: content size mismatch")
+         (reject "missing dictionary" (z/decompress (hex "28b52ffd213700010000")) "zstd: missing or mismatched dictionary ID"))))
+
+;; Sequence charges accumulate across compressed blocks but reset at frame boundaries.
+(def- sequence-budget () -> bool
+  (let ((wire (hex "28b52ffd000044000008610154010008012d0000086201fc01"))
+        (raw (hex "28b52ffd2003190000616263"))
+        (want "aaaaaaaaaaaabbbbbbbbbbbb"))
+    (and (reject "cumulative sequence limit" (z/decompress-budgets wire "" 24 1024 1) "zstd: frame sequence budget exceeded")
+         (expect "exact sequence allowance" (z/decompress-budgets wire "" 24 1024 2) want)
+         (expect "per-frame sequence allowance" (z/decompress-budgets (cat wire wire) "" 48 1024 2) (cat want want))
+         (expect "raw does not spend sequences" (z/decompress-budgets raw "" 3 1024 0) "abc"))))
+
+;; Depth three with lengths 3, 3, 2, 1 packs pairs into exactly half the prefixes.
+(def- paired-literals () -> bool
+  (let* ((head (hex "28b52ffd00008d010006500b821120090009000900"))
+         (odd-head (hex "28b52ffd0000850100f60f0b821120090009000900"))
+         (stream (hex "ffffffffffffffff01"))
+         (wire (cat head stream stream stream stream (bytes-byte 0)))
+         (odd (cat odd-head stream stream stream (hex "ffffffffffffffff00")))
+         (cut (cat head stream stream stream (hex "ffffffffffffffff0000"))))
+    (and (expect "paired four-stream literals" (z/decompress wire) (b/repeat-byte 3 256))
+         (expect "paired odd last stream" (z/decompress odd) (b/repeat-byte 3 255))
+         (reject "paired final stream needs its own marker" (z/decompress cut) "zstd: invalid Huffman literals")
+         (reject "paired compressed block respects its input margin" (z/decompress (sub wire 0 (fx- (len wire) 1))) ""))))
+
+;; Four fixed two-bit streams force the grouped path without a pair-table hit.
+(def- grouped-literals () -> bool
+  (let* ((regular (hex "28b52ffd00008d0200065013821110110011001100"))
+         (shorter (hex "28b52ffd0000850200f60f13821110110011001100"))
+         (split (hex "28b52ffd00008d0200065013821110100011001100"))
+         (extra-bit (hex "28b52ffd0000850200e60f13821110110011001100"))
+         (full (cat (b/repeat-byte 255 16) (bytes-byte 1)))
+         (odd (cat (b/repeat-byte 255 15) (bytes-byte 127)))
+         (wire (cat regular full full full full (bytes-byte 0)))
+         (partial (cat shorter full full full odd (bytes-byte 0))))
+    (and (expect "grouped exact streams" (z/decompress wire) (b/repeat-byte 3 256))
+         (expect "grouped unequal final lane" (z/decompress partial) (b/repeat-byte 3 255))
+         (reject "grouped first lane cannot borrow from the next lane"
+                 (z/decompress (cat split full full full full (bytes-byte 0))) "zstd: invalid Huffman literals")
+         (reject "grouped final lane must reach its own floor" (z/decompress (cat extra-bit full full full odd (bytes-byte 0)))
+                 "zstd: invalid Huffman literals"))))
+
+;; Four-stream sections of 6 or 9 literals have a zero-symbol 4th stream (only marker byte 0x01 is valid).
+;; Exercises both the compact native-depth path (depth 1) and the 11-bit quad4-tails path (depth 11).
+(def- empty-fourth-stream () -> bool
+  (and (expect "n=6 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040100")) (hex "000101000000"))
+       (reject "n=6 corrupt 4th stream (02)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040200")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (03)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040300")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (80)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506048000")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (ff01)"
+               (z/decompress (hex "28b52ffd00008d00006640038010010001000100050604ff0100")) "zstd: invalid Huffman literals")
+       (expect "n=9 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd000085000096000380100100010001000b0d0f0100")) (hex "000101010001010101"))
+       (reject "n=9 corrupt 4th stream (05)"
+               (z/decompress (hex "28b52ffd000085000096000380100100010001000b0d0f0500")) "zstd: invalid Huffman literals")
+       (expect "n=6 depth=11 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070100")) (hex "000000000000"))
+       (reject "n=6 depth=11 corrupt 4th stream (02)"
+               (z/decompress (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070200")) "zstd: invalid Huffman literals")
+       (reject "n=6 depth=11 corrupt 4th stream (ff01)"
+               (z/decompress (hex "28b52ffd0000b500006680048aba9876543210010001000100070707ff0100")) "zstd: invalid Huffman literals")))
+
+;; Repeats string s k times into a strbuf.
+(def- rep-bytes ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-bytes s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Aggregate multi-frame stream budgets: sequences, empty Huffman blocks, and frame count share caps across frames,
+;; while valid frequently-flushed non-empty blocks are not falsely refused.
+(def- stream-budget () -> bool
+  (let* ((wire (hex "28b52ffd000044000008610154010008012d0000086201fc01"))
+         (skip (cat (hex "502a4d1803000000") "abc"))
+         (want "aaaaaaaaaaaabbbbbbbbbbbb")
+         (empty-blk (hex "3c000002c00080100100"))
+         (empty-last (hex "3d000002c00080100100"))
+         (empty-frame (cat (hex "28b52ffd0000") empty-blk empty-blk empty-last))
+         ;; 100 small flushed 4-byte raw blocks in one frame (previously rejected by per-frame 16 + cap/1024 cap).
+         (flush-blk (cat (hex "200000") "tok\n"))
+         (flush-last (cat (hex "210000") "tok\n"))
+         (flush-frame (cat (hex "28b52ffd0000") (rep-bytes flush-blk 99 (strbuf-new 700)) flush-last))
+         (ok-flush (match (z/decompress-stream-budget flush-frame 4096 1024 1000 64 64)
+                     ((res/Ok s) (equal s (rep-bytes "tok\n" 100 (strbuf-new 400))))
+                     ((res/Err _) nil)))
+         (ok-cat (match (z/decompress-stream-budget (cat wire skip wire) 64 1024 4 8 8)
+                   ((res/Ok s) (equal s (cat want want)))
+                   ((res/Err _) nil)))
+         (rej-seq (match (z/decompress-stream-budget (cat wire wire) 64 1024 3 8 8)
+                    ((res/Err (z/ZstdWorkBudget)) t)
+                    (_ nil)))
+         (rej-empty (match (z/decompress-stream-budget empty-frame 64 1024 10 2 8)
+                      ((res/Err (z/ZstdWorkBudget)) t)
+                      (_ nil)))
+         (rej-frames (match (z/decompress-stream-budget (cat wire wire wire) 128 1024 10 8 2)
+                       ((res/Err (z/ZstdWorkBudget)) t)
+                       (_ nil)))
+         (rej-win (match (z/decompress-stream-budget (cat (hex "28b52ffd00ff010000")) 64 1024 10 8 8)
+                    ((res/Err (z/ZstdUnsupported _)) t)
+                    (_ nil)))
+         ;; Explicit-window frame with both window > window-cap and FCS > cap stays ZstdUnsupported (400).
+         (rej-ew-both (match (z/decompress-stream-budget (cat (hex "28b52ffd80ff00080000010000")) 64 1024 10 8 8)
+                        ((res/Err (z/ZstdUnsupported _)) t)
+                        (_ nil)))
+         ;; Single-segment frame with FCS=2048 (> 64 B cap and > 1024 B window) must report ZstdOutputLimit, not Unsupported.
+         (rej-ss-out (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 64 1024 10 8 8)
+                       ((res/Err (z/ZstdOutputLimit)) t)
+                       (_ nil)))
+         (rej-ss-win (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 4096 1024 10 8 8)
+                       ((res/Err (z/ZstdUnsupported _)) t)
+                       (_ nil)))
+         ;; Exact-cap single-segment stream pins: FCS==cap succeeds (or ZstdUnsupported if > window-cap); FCS==cap+1 -> OutputLimit.
+         (want64 (rep-bytes "a" 64 (strbuf-new 64)))
+         (ok-ss-exact (match (z/decompress-stream-budget (cat (hex "28b52ffd2040010200") want64) 64 1024 10 8 8)
+                        ((res/Ok s) (equal s want64))
+                        ((res/Err _) nil)))
+         (rej-ss-exact-win (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 2048 1024 10 8 8)
+                             ((res/Err (z/ZstdUnsupported _)) t)
+                             (_ nil)))
+         (rej-ss-cap1 (match (z/decompress-stream-budget (cat (hex "28b52ffd2041010000")) 64 1024 10 8 8)
+                        ((res/Err (z/ZstdOutputLimit)) t)
+                        (_ nil)))
+         ;; Exact-cap multi-frame aggregate stream: 48 B fits cap=48, exceeds cap=47.
+         (ok-cat-exact (match (z/decompress-stream-budget (cat wire wire) 48 1024 4 8 8)
+                         ((res/Ok s) (equal s (cat want want)))
+                         ((res/Err _) nil)))
+         (rej-cat-over (match (z/decompress-stream-budget (cat wire wire) 47 1024 4 8 8)
+                         ((res/Err (z/ZstdOutputLimit)) t)
+                         (_ nil))))
+    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win rej-ew-both rej-ss-out rej-ss-win
+         ok-ss-exact rej-ss-exact-win rej-ss-cap1 ok-cat-exact rej-cat-over)))
+
+;; Tests unsigned XXH64 values as well as parsing and history semantics.
+(def main () -> str
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream)
+           (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
+           (= (z/xxh64 "123456789") 10139926970967174787)
+           (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz01234") 1586828906118095159)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz012345") 13775620903542209408)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz0123456") 5731362724551325299))
+    "ALL_TESTS_PASSED zstd" "FAIL zstd"))
+
+;; Invoked with the CLI-produced multiblock literal/FSE fixture and the original bytes.
+(def fixture ((encoded str) (expected str)) -> str
+  (if (expect "zstd CLI entropy fixture" (z/decompress encoded) expected) "ORACLE_FIXTURE_OK" "FAIL zstd fixture"))
+
+;; Has no filesystem capability; callers may pass either a trained or a raw-content dictionary.
+(def dictionary-fixture ((encoded str) (expected str) (dictionary str)) -> str
+  (if (expect "zstd CLI dictionary fixture" (z/decompress-dict encoded dictionary 67108864 8388608) expected)
+    "ORACLE_FIXTURE_OK" "FAIL zstd dictionary"))

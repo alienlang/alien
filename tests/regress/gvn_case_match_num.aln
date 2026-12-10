@@ -1,0 +1,43 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Dispatch and numeric parity: dense/sparse/symbol/string case tables, ADT match with repeated field reads,
+;; bignum sign rules in / and mod, and float formatting.
+
+;; Four-constructor ADT dispatched by match.
+(data shape (circ (r i64)) (sq (s i64)) (tri (a i64) (b i64)) (nul))
+
+;; Two-field struct whose fields are re-read.
+(struct pt (x i64) (y i64))
+
+;; Match over every constructor.
+(def area (s) (match s ((circ r) (* r 3)) ((sq k) (* k k)) ((tri a b) (+ a b)) ((nul) 0)))
+
+;; Mixed-key case with grouped integers, a symbol and a string.
+(def cs (x)
+  (case x
+    ((0 1 2) 'low) ((3) 'three) ((4 5 6 7 8 9 10 11 12 13 14 15 16) 'mid) (alpha 'sym) ("str" 'string)
+    (else 'other)))
+
+;; Dense integer case with a default.
+(def dense (n)
+  (case n (0 'a) (1 'b) (2 'c) (3 'd) (4 'e) (5 'f) (6 'g) (7 'h) (8 'i) (9 'j) (10 'k) (11 'l) (12 'm) (13 'n) (else 'z)))
+
+;; Struct field reads repeated around an addition.
+(def ptsum (p) (let ((a (pt-x p))) (list a (pt-x p) (pt-y p) (+ (pt-x p) (pt-y p)))))
+
+;; Factorial with a bignum accumulator.
+(def fact (n acc) (if (= n 0) acc (fact (- n 1) (* acc n))))
+
+;; Generic arithmetic and comparisons on two numbers.
+(def bigs (a b) (list (+ a b) (- a b) (* a b) (/ a b) (mod a b) (< a b) (= a b) (> a b) (str a)))
+
+;; Float formatting.
+(def fl (x) (list (f64->str x) (str x) (f64< x 0.0)))
+
+;; Entry point.
+(def main ()
+  (list (area (circ 2)) (area (sq 3)) (area (tri 4 5)) (area (nul))
+        (cs 0) (cs 2) (cs 3) (cs 9) (cs 16) (cs 17) (cs -1) (cs 'alpha) (cs "str") (cs 'beta) (cs 1152921504606846975)
+        (dense 0) (dense 13) (dense 14) (dense -1) (dense 7) (ptsum (make-pt 3 4))
+        (fact 30 1) (bigs (fact 25 1) -7) (bigs -123456789012345678901234567890 1000000007)
+        (bigs -1152921504606846977 -1152921504606846976) (bigs 1152921504606846976 2)
+        (fl 1e21) (fl 1e-7) (fl 123456789.123) (fl 5e-324) (fl 1.7976931348623157e308) (fl -0.0) (fl 0.1) (fl 1e16)))

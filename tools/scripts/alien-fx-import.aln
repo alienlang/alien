@@ -1,0 +1,178 @@
+#!/usr/bin/env alien-run
+;;; Compile and preflight a portable FX graph against a live PLAN_RUN daemon.
+;;; From repo root: PATH="$PWD/build:$PATH" ./tools/scripts/alien-fx-import.aln --help
+
+(import cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import ml.fx_import :as fx)
+(import ml.runtime :as rt)
+
+;; Documents opt-in verification and keeps the default compile independent of Python.
+(def- specs () -> (list any)
+  (list (list "out" 'str "o" nil "Output recipe (default: DIR/fx_plan.json)")
+        (list "daemon" 'str nil "build/alien-ml-rt" "Path to the alien-ml-rt executable")
+        (list "backend" 'str nil "cpu" "Daemon backend: cpu or cuda")
+        (list "verify" 'flag nil nil "Check inputs.safetensors against golden.safetensors")
+        (list "bench" 'pos-int nil nil "Warm PLAN_RUN repetitions per timed block")
+        (list "torch-factory" 'str nil nil "Optional trusted module:factory for an ABBA PyTorch CPU comparison")
+        (list "python" 'str nil nil "Python executable (or ALIEN_SERVE_BENCH_PYTHON)")
+        (list "exporter" 'str nil "tools/scripts/export_fx_graph.py" "Path to the PyTorch exporter/bench tool")))
+
+;; Wraps CLI errors without exposing an unchecked plan artifact on failure.
+(def- fail ((msg str)) -> (pair sym any)
+  (cons 'err msg))
+
+;; Preserves the venv's Python symlink; resolving it would bypass the venv's installed packages.
+(def- python-path ((opts (map str any))) -> (? str) (!exec !fs-ro)
+  (let* ((p (get opts "python"))
+         (q (if p p (sh/getenv "ALIEN_SERVE_BENCH_PYTHON")))
+         (r (if q q (sh/which "python3"))))
+    (if (and r (sh/exec-p r)) (sh/abs-path r) nil)))
+
+;; Invokes the trusted user baseline for the same number of warm iterations as one daemon block.
+(def- torch-block ((opts (map str any)) (reps i64)) -> (pair sym any) (!exec !fs-ro)
+  (let ((python (python-path opts)) (script (get opts "exporter")))
+    (cond
+      ((not python) (fail "Python executable not found for --torch-factory"))
+      ((not (sh/file-p script)) (fail "Exporter not found for --torch-factory"))
+      (t (let* ((r (sh/exec-cmd (list python script "bench" (get opts "torch-factory") (str reps)) ""))
+                (ns (s/parse-int-strict (s/trim (at r 1)))))
+           (if (and (fx= (at r 0) 0) ns (> ns 0) (<= ns 1000000000000)) (cons 'ok ns)
+             (fail (cat "PyTorch baseline did not return warm ns/forward: " (at r 2)))))))))
+
+;; Interleaves blocks A=Alien, B=PyTorch as ABBA and retains the two independent measurements per side.
+(def- abba ((schedule (list str)) (live fx/FxLive) (inputs (map str any)) (opts (map str any))
+            (reps i64) (acc (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+  (if (null schedule) (cons 'ok (reverse acc))
+    (let ((r (if (equal (car schedule) "A") (fx/fx-benchmark live inputs reps) (torch-block opts reps))))
+      (if (eq (car r) 'err) r
+        (abba (cdr schedule) live inputs opts reps (cons (cdr r) acc))))))
+
+;; Prints only measured block results; CPU baseline measures forward alone, Alien includes its RPC.
+(def- benchmark ((live fx/FxLive) (inputs (map str any)) (opts (map str any)) (reps i64)) -> (pair sym any)
+                (!io !fs !fs-ro !net !exec !try)
+  (if (get opts "torch-factory")
+    (let ((r (abba (list "A" "B" "B" "A") live inputs opts reps nil)))
+      (if (eq (car r) 'err) r
+        (let* ((v (cdr r)) (a (car v)) (b (cadr v)) (c (nth 2 v)) (d (nth 3 v)))
+          (print (cat "Warm ABBA (ns/iteration, " (str reps) " reps per block): Alien PLAN_RUN RPC " (str a)
+                      ", PyTorch CPU forward " (str b) ", PyTorch CPU forward " (str c)
+                      ", Alien PLAN_RUN RPC " (str d)))
+          (cons 'ok t))))
+    (let ((r (fx/fx-benchmark live inputs reps)))
+      (if (eq (car r) 'err) r
+        (progn (print (cat "Warm PLAN_RUN completion (CUDA includes SYNC RPC): " (str (cdr r)) " ns/iteration (" (str reps) " reps)")) r)))))
+
+;; Uses identical checked input tensors for verification and optional benchmarking.
+(def- exercise ((dir str) (opts (map str any)) (p fx/FxPlan) (live fx/FxLive)) -> (pair sym any)
+               (!io !fs !fs-ro !net !exec !try)
+  (let ((verify (get opts "verify")) (reps (get opts "bench")))
+    (if (not (or verify reps)) (cons 'ok t)
+      (let ((inputs (fx/fx-load-data dir "inputs")))
+        (if (eq (car inputs) 'err) inputs
+          (let ((r (if verify (verify-one dir p live (cdr inputs)) (cons 'ok t))))
+            (if (and reps (eq (car r) 'ok)) (benchmark live (cdr inputs) opts reps) r)))))))
+
+;; Verifies the whole ordered output tuple, failing before benchmark or artifact publication on mismatch.
+(def- verify-one ((dir str) (p fx/FxPlan) (live fx/FxLive) (inputs (map str any))) -> (pair sym any)
+                 (!io !fs !fs-ro !net !try)
+  (let ((gold (fx/fx-load-data dir "golden")))
+    (if (eq (car gold) 'err) gold
+      (let ((r (fx/fx-run live inputs)))
+        (if (eq (car r) 'err) r
+          (let ((v (fx/fx-verify p (cdr r) (cdr gold))))
+            (if (eq (car v) 'ok)
+              (print (cat "Golden parity: PASS (per-output atol=max(1e-4, 1e-5 * max|ref|), rtol=1e-5, "
+                          "relative L2 <= 1e-5, centered Pearson >= 0.99999 when applicable)")))
+            v))))))
+
+;; Exercises the opened plan and always attempts to close it, even after an unexpected failure.
+(def- validate-live ((sess rt/RtSession) (dir str) (opts (map str any)) (p fx/FxPlan)) -> (pair sym any)
+                    (!io !fs !fs-ro !net !exec !try)
+  (let ((opened (fx/fx-open sess p)))
+    (if (eq (car opened) 'err) opened
+      (let* ((live (cdr opened)) (attempt (xa-try (lambda () -> (pair sym any) (exercise dir opts p live))))
+             (closed (fx/fx-close live)) (info (rt/rt-info sess)))
+        (cond ((eq (car closed) 'err) closed)
+              ((eq (car info) 'err) info)
+              ((not (equal (get-or (cdr info) "active_handles" "") "0")) (fail "daemon retained active handles"))
+              ((eq (at attempt 0) 'err) (fail (str (at attempt 1))))
+              (t (at attempt 1)))))))
+
+;; Always stops the daemon and requires a clean process exit before publication.
+(def- validate-daemon ((dir str) (opts (map str any)) (p fx/FxPlan)) -> (pair sym any)
+                      (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (get opts "daemon")) (be (get opts "backend")))
+    (if (not (sh/exec-p bin)) (fail (cat "Daemon not found or not executable: " bin))
+      (let ((r (rt/rt-start (sh/realpath bin) be)))
+        (if (eq (car r) 'err) r
+          (let* ((sess (cdr r)) (v (xa-try (lambda () -> (pair sym any) (validate-live sess dir opts p)))) (z (rt/rt-stop sess)))
+            (cond
+              ((eq (at v 0) 'err) (fail (str (at v 1))))
+              ((eq (car (at v 1)) 'err) (at v 1))
+              ((eq (car z) 'err) z)
+              ((not (equal (cdr z) 0)) (fail (cat "daemon exited with status " (str (cdr z)))))
+              (t (at v 1)))))))))
+
+;; Keeps the implicit recipe path consistent for publication and invalidation.
+(def- default-recipe ((dir str)) -> str
+  (sh/path-join dir "fx_plan.json"))
+
+;; Invalidates only the default recipe in a checked directory; unlink never follows a recipe symlink.
+(def- invalidate-recipe ((dir str)) -> bool (!fs !fs-ro)
+  (let ((root (fx/fx-bundle-dir dir)))
+    (if (null root) t
+      (let ((dst (default-recipe root)))
+        (or (null (sys-lstat dst)) (sys-unlink dst))))))
+
+;; Loads and validates the plan before returning it for publication.
+(def- checked-plan ((dir str) (opts (map str any))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+  (let ((c (fx/fx-load dir)))
+    (if (eq (car c) 'err) c
+      (let ((v (validate-daemon dir opts (cdr c))))
+        (if (eq (car v) 'err) v c)))))
+
+;; Publishes only after validation, invalidating stale defaults on failed verified runs.
+(def- compile-directory ((dir str) (opts (map str any))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((a (xa-try (lambda () -> (pair sym any) (checked-plan dir opts))))
+         (v (if (eq (at a 0) 'err) (fail (str (at a 1))) (at a 1))))
+    (if (eq (car v) 'err)
+      (progn
+        (if (get opts "verify")
+          (let ((r (xa-try (lambda () -> bool (invalidate-recipe dir)))))
+            (if (not (and (eq (at r 0) 'ok) (at r 1)))
+              (print-err (cat "Cannot remove stale plan artifact: " (default-recipe dir))))))
+        v)
+      (let* ((plan (cdr v)) (out (get opts "out")) (dst (if out out (default-recipe dir))))
+        (if (sh/write-atomic dst (fx/fx-artifact plan) 420)
+          (cons 'ok (cat "Wrote " dst " (" (str (len (fx/fx-lines plan))) " ops, active_handles=0)"))
+          (fail (cat "Cannot write plan artifact: " dst)))))))
+
+;; Reports supported modes and the scope of the baseline without implying device parity.
+(def- usage () -> i64 !io
+  (print (cli/format-usage "alien-fx-import.aln [options] DIR" "Compile a static FX graph to PLAN_RUN." (specs)))
+  (print "The recipe uses DIR/weights.safetensors. CUDA accepts only graphs with CUDA-supported daemon ops.")
+  (print "Failed validation with --verify removes the default DIR/fx_plan.json, never a custom --out file.")
+  (print "--torch-factory executes trusted Python code; supply the same CPU model and input shapes as the bundle.")
+  0)
+
+;; Rejects invalid combinations before loading a model or executing external commands.
+(def- valid-options ((opts (map str any))) -> bool
+  (let ((be (get opts "backend")) (reps (get opts "bench")))
+    (and (fx= (len (get opts "_pos")) 1) (or (equal be "cpu") (equal be "cuda"))
+         (or (not reps) (<= reps 100000))
+         (or (not (get opts "torch-factory")) (and reps (equal be "cpu"))))))
+
+;; Returns zero only after the compiled recipe has been successfully published.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((r (cli/parse-args (cdr (sys-argv)) (specs))) (opts (cdr r)))
+    (cond
+      ((eq (car r) 'err) (print-err (str opts)) 2)
+      ((get opts "help") (usage))
+      ((not (valid-options opts)) (print-err "Invalid arguments; see --help") 2)
+      (t (let* ((dir (car (get opts "_pos")))
+                (a (xa-try (lambda () -> (pair sym any) (compile-directory dir opts))))
+                (v (if (eq (at a 0) 'err) (fail (str (at a 1))) (at a 1))))
+           (if (eq (car v) 'err) (progn (print-err (str (cdr v))) 1)
+             (progn (print (cdr v)) 0)))))))

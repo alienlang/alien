@@ -1,0 +1,512 @@
+;;; tests/db/raft_tcp_r55_test.aln -- Deterministic fake-peer regressions for lib/db/acr_raft_tcp.aln
+;;; Run with:
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_r55_test.aln --run main
+;;; One real node process (node 0 of a 3-node config) is driven by crafted peer RPCs and a scripted fake
+;;; follower, so each Raft scenario below is reproduced without timing races:
+;;;   A. ReadIndex: a fresh leader must not serve a linearizable read before an entry of its term commits.
+;;;   B. Client writes: Puts that can never apply (undecodable row, pk mismatch, bad arity) are refused.
+;;;   C. Figure 2: AppendEntries commits and acknowledges only through prev-idx + entry count.
+;;;   D. AppendEntries with gapped entry indices, or whose prev entry is absent (prev_term -1), is rejected.
+;;;   E. A node that cannot persist raft_meta.bin never adopts a higher term or campaigns.
+;;; Each phase runs on its own probed port triple outside the ephemeral range and retries on new ports
+;;; when a bind races another process.
+
+(import result :as res)
+(import acr_net :as net)
+(import db.types :as dbt)
+(import db.acr_raft_tcp :as rtcp)
+
+;; Handle for one spawned child Raft node OS process (proc-spawn handle + OS pid string).
+(struct ChildProc
+  (handle i64)
+  (pid-str str))
+
+;; Scripted fake follower: grants votes above vote-above, drops AppendEntries with round < min-round and
+;; otherwise answers as an honest follower whose log holds log-len entries; while cap >= 0, the next reply
+;; offered more than cap entries stores and acknowledges only cap of them (then the cap clears).
+(struct FakeSt
+  (id i64)
+  (vote-above i64)
+  (min-round i64)
+  (log-len i64)
+  (cap i64))
+
+;; Print a PASS/FAIL line for one named check and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+
+;; Return true if CLI args contain "--node-id", indicating child node mode.
+(def- has-node-id-arg ((args (list str))) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--node-id") t)
+    (t (has-node-id-arg (cdr args)))))
+
+;; Spawn this binary as Raft node nid and wait for its READY banner, returning nil on failure.
+(def- spawn-node ((exe str) (nid i64) (pstr str) (dir str)) -> (? ChildProc) (!io !exec)
+  (let* ((h (proc-spawn (list exe "--call" "main" "--" "--node-id" (str nid) "--ports" pstr "--dir" dir)))
+         (line (proc-read-line h)))
+    (if (and (not (null line)) (fx> (len line) 6) (string-eq-at line 0 "READY "))
+      (make-childproc h (sub line 6 (len line)))
+      (let ((_ (proc-wait h))) nil))))
+
+;; SIGKILL and reap a child node (no-op for nil).
+(def- kill-node ((cp (? ChildProc))) -> bool (!exec !try)
+  (if (null cp)
+    t
+    (let* ((_k (xa-try (lambda () (sys-exec (list "/bin/kill" "-9" (childproc-pid-str cp)) ""))))
+           (_w (xa-try (lambda () (proc-wait (childproc-handle cp))))))
+      t)))
+
+;; Run an external command, ignoring its outcome.
+(def- run-cmd ((argv (list str))) -> bool (!exec !try)
+  (let ((_ (xa-try (lambda () (sys-exec argv ""))))) t))
+
+;; Sleep for ms milliseconds using ACR recv-timeout.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (let ((_ (recv-timeout ms))) t))
+
+;; Parse every unsigned decimal integer in s (e.g. "32768\t60999\n"), in order.
+(def- parse-uints ((s str) (i i64) (cur i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (len s)) (reverse (if (fx>= cur 0) (cons cur acc) acc)))
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57))
+     (parse-uints s (fx+ i 1) (fx+ (fx* (if (fx< cur 0) 0 cur) 10) (fx- (at s i) 48)) acc))
+    (t (parse-uints s (fx+ i 1) -1 (if (fx>= cur 0) (cons cur acc) acc)))))
+
+;; Read the kernel ephemeral (connect/bind 0) port range, defaulting to Linux's 32768..60999 when the
+;; file is missing or malformed (it must hold 0 < lo <= hi <= 65535).
+(def- ephemeral-range () -> (pair i64 i64) (!fs-ro !try)
+  (let* ((rd (xa-try (lambda () (read-file "/proc/sys/net/ipv4/ip_local_port_range"))))
+         (ns (if (and (vecp rd) (eq (vec-ref rd 0) 'ok)) (parse-uints (vec-ref rd 1) 0 -1 nil) nil)))
+    (if (and (fx= (length ns) 2) (fx> (car ns) 0) (fx<= (car ns) (car (cdr ns))) (fx<= (car (cdr ns)) 65535))
+      (cons (car ns) (car (cdr ns)))
+      (cons 32768 60999))))
+
+;; Choose the base-port window outside the ephemeral range: a node port there can never be held by an
+;; outgoing connection's source port on a busy host.
+(def- port-window ((eph (pair i64 i64))) -> (pair i64 i64)
+  (cond
+    ((fx>= (fx- (car eph) 3) 20100) (cons 20000 (fx- (car eph) 3)))
+    ((fx<= (fx+ (cdr eph) 101) 65532) (cons (fx+ (cdr eph) 1) 65532))
+    (t (cons 20000 30000))))
+
+;; Return t when a loopback listener can bind port p right now (released immediately).
+(def- port-free-p ((p i64)) -> bool !io
+  (let ((lp (net/acr-tcp-listen-opt p)))
+    (if (null lp) nil (progn (net/acr-tcp-close (car lp)) t))))
+
+;; Probe pseudo-random bases in win until 3 consecutive ports bind, returning the base or -1.
+(def- probe-port-triple ((win (pair i64 i64)) (seed i64) (k i64)) -> i64 !io
+  (let* ((span (fx- (fx- (cdr win) (car win)) 1))
+         (base (fx+ (car win) (fxmod (fx+ seed (fx* k 7919)) (if (fx> span 0) span 1)))))
+    (cond
+      ((fx>= k 256) -1)
+      ((and (port-free-p base) (port-free-p (fx+ base 1)) (port-free-p (fx+ base 2))) base)
+      (t (probe-port-triple win seed (fx+ k 1))))))
+
+;; Compute the fake follower's reply (nil = drop the request) and its next state.
+(def- fake-reply ((st FakeSt) (rpc rtcp/RaftTcpRpc)) -> (pair FakeSt (? rtcp/RaftTcpRpc))
+  (match rpc
+    ((rtcp/RVReq tm _ _ _) (cons st (rtcp/RVResp tm (fx> tm (fakest-vote-above st)) (fakest-id st))))
+    ((rtcp/AEReq tm _ pidx _ _ rnd es)
+     (cond
+       ((fx< rnd (fakest-min-round st)) (cons st nil))
+       ((fx> pidx (fakest-log-len st)) (cons st (rtcp/AEResp tm nil (fakest-log-len st) (fakest-id st) rnd)))
+       (t (let* ((k (length es))
+                 (cut (and (fx>= (fakest-cap st) 0) (fx> k (fakest-cap st))))
+                 (nl (fx+ pidx (if cut (fakest-cap st) k))))
+            (cons (make-fakest (fakest-id st) (fakest-vote-above st) (fakest-min-round st) nl
+                               (if cut -1 (fakest-cap st)))
+                  (rtcp/AEResp tm t nl (fakest-id st) rnd))))))
+    (_ (cons st nil))))
+
+;; Serve one inbound peer connection with the scripted reply, returning the next fake state.
+(def- fake-serve ((cfd i64) (st FakeSt)) -> FakeSt !io
+  (match (rtcp/raft-tcp-read-frame cfd 1000)
+    ((res/Err _) (progn (net/acr-tcp-close cfd) st))
+    ((res/Ok rpc)
+     (let* ((pr (fake-reply st rpc))
+            (rep (cdr pr))
+            (_w (if (null rep) nil (rtcp/raft-tcp-write-frame cfd rep 1000)))
+            (_c (net/acr-tcp-close cfd)))
+       (car pr)))))
+
+;; Fake follower actor: accept and serve connections sequentially until it receives 'stop, then close
+;; the listener and confirm with 'fake-stopped to parent so no later phase races a lingering fake.
+(def- fake-peer-loop ((lfd i64) (st FakeSt) (parent (pid sym))) -> bool (!io !actors)
+  (if (recv-match ('stop t) ((:after 0) nil))
+    (progn (net/acr-tcp-close lfd) (send parent 'fake-stopped))
+    (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+      (fake-peer-loop lfd (if (null cfd) st (fake-serve cfd st)) parent))))
+
+;; Build a PUT log record for item row (pk, "r<pk>", val) at index idx and term tm.
+(def- put-rec ((tm i64) (idx i64) (pk i64) (val i64)) -> rtcp/RaftLogRec
+  (let ((row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (cat "r" (str pk))) (dbt/DbInt val)))))
+    (match (dbt/enc-dbrow 1 row)
+      ((res/Ok bs) (rtcp/make-raftlogrec tm idx (rtcp/RAFT-OP-PUT) 1 pk bs))
+      ((res/Err _) (rtcp/make-raftlogrec tm idx (rtcp/RAFT-OP-PUT) 1 pk "")))))
+
+;; Build PUT records for indices lo..hi (pk = index, val = index * 10) at term tm.
+(def- put-recs ((tm i64) (lo i64) (hi i64) (acc (list rtcp/RaftLogRec))) -> (list rtcp/RaftLogRec)
+  (if (fx> lo hi) (reverse acc) (put-recs tm (fx+ lo 1) hi (cons (put-rec tm lo lo (fx* lo 10)) acc))))
+
+;; Send one crafted RPC to node port p and return the decoded reply, or nil.
+(def- call ((p i64) (rpc rtcp/RaftTcpRpc)) -> (? rtcp/RaftTcpRpc) !io
+  (match (rtcp/raft-tcp-client-call "127.0.0.1" p rpc 3000)
+    ((res/Ok r) r)
+    ((res/Err _) nil)))
+
+;; Return true when rpc is an AEResp with the given success flag (and match index, when midx >= 0).
+(def- ae-resp-p ((r (? rtcp/RaftTcpRpc)) (ok bool) (midx i64)) -> bool
+  (if (null r)
+    nil
+    (match r
+      ((rtcp/AEResp _ s m _ _) (and (eq s ok) (or (fx< midx 0) (fx= m midx))))
+      (_ nil))))
+
+;; Query node status on port p, or nil.
+(def- status ((p i64)) -> (? rtcp/RaftTcpNodeStatus) !io
+  (match (rtcp/raft-tcp-client-status "127.0.0.1" p 1000)
+    ((res/Ok s) s)
+    ((res/Err _) nil)))
+
+;; Return true when node status s reports commit index cidx and row count rows.
+(def- status-at-p ((s (? rtcp/RaftTcpNodeStatus)) (cidx i64) (rows i64)) -> bool
+  (and (not (null s)) (fx= (rtcp/rafttcpnodestatus-commit-idx s) cidx) (fx= (rtcp/rafttcpnodestatus-row-count s) rows)))
+
+;; Render the commit index and row count of node status s for a check label.
+(def- status-text ((s (? rtcp/RaftTcpNodeStatus))) -> str
+  (if (null s)
+    "commit=? rows=?"
+    (cat "commit=" (str (rtcp/rafttcpnodestatus-commit-idx s)) " rows=" (str (rtcp/rafttcpnodestatus-row-count s)))))
+
+;; Poll port p until it reports role leader with term > min-term, or the deadline passes.
+(def- wait-leader ((p i64) (min-term i64) (dl-ns i64)) -> bool (!io !actors)
+  (let ((s (status p)))
+    (cond
+      ((and (not (null s)) (eq (rtcp/rafttcpnodestatus-role s) 'leader)
+            (fx> (rtcp/rafttcpnodestatus-term s) min-term)) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (let ((_ (sleep-ms 20))) (wait-leader p min-term dl-ns))))))
+
+;; Send a ClientPut with raw row bytes and return the reply status code (-1 on transport error).
+(def- raw-put-status ((p i64) (pk i64) (rb str)) -> i64 !io
+  (match (call p (rtcp/ClientPut 1 pk rb))
+    ((rtcp/ClientResp sc _ _) sc)
+    (_ -1)))
+
+;; Encode a table-1 row with the given values, or "" when encoding fails.
+(def- enc-row ((pk i64) (vals (vec dbt/DbVal))) -> str
+  (match (dbt/enc-dbrow 1 (dbt/make-dbrow pk vals))
+    ((res/Ok bs) bs)
+    ((res/Err _) "")))
+
+;; Linearizable read of pk on port p returning (status . val), val -1 when absent.
+(def- lin-get ((p i64) (pk i64)) -> (pair i64 i64) !io
+  (match (rtcp/raft-tcp-client-get "127.0.0.1" p 1 pk t 3000)
+    ((res/Err _) (cons -1 -1))
+    ((res/Ok pr)
+     (let ((row (cdr pr)))
+       (if (null row)
+         (cons (car pr) -1)
+         (match (at (dbt/dbrow-vals row) 2)
+           ((dbt/DbInt v) (cons (car pr) v))
+           (_ (cons (car pr) -1))))))))
+
+;; Scenarios A and B: node 0 holds 2 entries committed elsewhere and wins term 11 via the fake follower,
+;; whose first ack covers only entry 1, so the read must wait a second round for the term-start no-op to
+;; commit; then node 0 must refuse client Puts that could never apply.
+(def- run-leader-phase ((p0 i64) (pk-stale i64)) -> bool (!io !actors)
+  (let* ((inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (put-recs 10 1 2 nil))))
+         (inj-ok (chk "A0 inject 2 term-10 entries from crashed leader 1" (ae-resp-p inj t 2)))
+         (led (chk "A1 node 0 wins term > 10 with only the lagging fake follower's vote"
+                   (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+         (g (if (and inj-ok led) (lin-get p0 pk-stale) (cons -1 -1)))
+         (a2 (chk (cat "A2 linearizable read waits for the term-start commit (status=" (str (car g))
+                       " val=" (str (cdr g)) ", want 0/" (str (fx* pk-stale 10)) ")")
+                  (and (fx= (car g) (rtcp/RAFT-ST-OK)) (fx= (cdr g) (fx* pk-stale 10)))))
+         (good (enc-row 800 (vec (dbt/DbInt 800) (dbt/DbText "ok") (dbt/DbInt 8000))))
+         (b0 (chk "B0 valid ClientPut commits" (fx= (raw-put-status p0 800 good) (rtcp/RAFT-ST-OK))))
+         (b1 (chk "B1 undecodable row bytes refused with ERR"
+                  (fx= (raw-put-status p0 500 "garbage-row") (rtcp/RAFT-ST-ERR))))
+         (mis (enc-row 600 (vec (dbt/DbInt 600) (dbt/DbText "mis") (dbt/DbInt 6000))))
+         (b2 (chk "B2 row pk 600 sent as pk 601 refused with ERR" (fx= (raw-put-status p0 601 mis) (rtcp/RAFT-ST-ERR))))
+         (b3 (chk "B3 pk-mismatch row was not stored under its own pk" (fx= (car (lin-get p0 600)) (rtcp/RAFT-ST-NOT-FOUND))))
+         (bad (enc-row 700 (vec (dbt/DbInt 700) (dbt/DbText "two-cols"))))
+         (b4 (chk "B4 wrong-arity row refused with ERR" (fx= (raw-put-status p0 700 bad) (rtcp/RAFT-ST-ERR))))
+         (b5 (chk "B5 valid row readable after refusals" (fx= (cdr (lin-get p0 800)) 8000))))
+    (and inj-ok led a2 b0 b1 b2 b3 b4 b5)))
+
+;; Scenarios C and D: a heartbeat whose prev entry matches must not commit the follower's unverified tail,
+;; a batch with an index gap must be rejected, and so must a batch whose prev entry lies past the log end:
+;; term-at's -1 for an absent entry is no match for prev_term -1.
+(def- run-follower-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((c0 (chk "C0 follower accepts 5 entries from term-50 leader"
+                  (ae-resp-p (call p0 (rtcp/AEReq 50 1 0 0 0 0 (put-recs 50 1 5 nil))) t 5)))
+         (hb (call p0 (rtcp/AEReq 1000 2 2 50 5 0 nil)))
+         (c1 (chk "C1 heartbeat (prev=2, leader_commit=5) acknowledges match 2, not the stale tail" (ae-resp-p hb t 2)))
+         (s (status p0))
+         (c2 (chk (cat "C2 commit_idx stays at 2 and only 2 rows apply (" (status-text s) ")") (status-at-p s 2 2)))
+         (gap (call p0 (rtcp/AEReq 2000 2 2 50 2 0 (list (put-rec 2000 9 9 90)))))
+         (d0 (chk "D0 AppendEntries with gapped index 9 after prev 2 is rejected in term 2000"
+                  (and (ae-resp-p gap nil -1) (match gap ((rtcp/AEResp tm _ _ _ _) (fx= tm 2000)) (_ nil)))))
+         (hole (call p0 (rtcp/AEReq 3000 2 8 -1 9 0 (list (put-rec 3000 9 9 90)))))
+         (s2 (status p0))
+         (d2 (chk (cat "D2 AppendEntries(prev=8, prev_term=-1, leader_commit=9) past the 5-entry log is rejected, no hole ("
+                       (status-text s2) ")")
+                  (and (ae-resp-p hole nil -1) (status-at-p s2 2 2)))))
+    (and c0 c1 c2 d0 d2)))
+
+;; Scenario D on a fresh, empty node: AppendEntries naming an absent prev entry with prev_term -1 must be
+;; rejected without advancing commit_idx.
+(def- run-empty-follower-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((far (call p0 (rtcp/AEReq 40 1 999 -1 999 0 nil)))
+         (s0 (status p0)))
+    (chk (cat "D1 empty follower rejects AppendEntries(prev=999, prev_term=-1, leader_commit=999) ("
+              (status-text s0) ")")
+         (and (ae-resp-p far nil -1) (status-at-p s0 0 0)))))
+
+;; Return the term reported by node status s, or -1.
+(def- term-of ((s (? rtcp/RaftTcpNodeStatus))) -> i64
+  (if (null s) -1 (rtcp/rafttcpnodestatus-term s)))
+
+;; Scenario E: once its node dir is unwritable, the node must keep its durable term through election
+;; timeouts and must neither grant nor adopt a higher-term vote request.
+(def- run-durable-term-phase ((p0 i64) (ndir str)) -> bool (!io !fs !exec !try !actors)
+  (let* ((_m (run-cmd (list "/bin/chmod" "555" ndir)))
+         (probe (xa-try (lambda () (write-file (cat ndir "/wprobe") "x")))))
+    (if (and (vecp probe) (eq (vec-ref probe 0) 'ok))
+      (let ((_r (run-cmd (list "/bin/chmod" "755" ndir))))
+        (progn (print "[SKIP] E durable-term checks: chmod 555 does not block writes (running as root)") t))
+      (let* ((t0 (term-of (status p0)))
+             (_s (sleep-ms 900))
+             (t1 (term-of (status p0)))
+             (e0 (chk (cat "E0 unpersistable node keeps durable term across election timeouts (" (str t0)
+                           " -> " (str t1) ")")
+                      (and (fx>= t0 0) (fx= t1 t0))))
+             (rv (call p0 (rtcp/RVReq (fx+ t0 100) 1 0 0)))
+             (t2 (term-of (status p0)))
+             (e1 (chk (cat "E1 higher-term vote refused and not adopted without a durable raft_meta.bin (term "
+                           (str t2) ")")
+                      (and (not (null rv)) (match rv ((rtcp/RVResp _ g _) (not g)) (_ nil)) (fx= t2 t0))))
+             (_r (run-cmd (list "/bin/chmod" "755" ndir))))
+        (and e0 e1)))))
+
+;; Return true when rpc is a SnapResp with the given ok flag (and snap index, when want-sidx >= 0).
+(def- snap-resp-p ((r (? rtcp/RaftTcpRpc)) (ok bool) (want-sidx i64)) -> bool
+  (if (null r)
+    nil
+    (match r
+      ((rtcp/SnapResp _ s idx _ _) (and (eq s ok) (or (fx< want-sidx 0) (fx= idx want-sidx))))
+      (_ nil))))
+
+;; Scenario F: InstallSnapshot safety invariants:
+;;   F1. Stale snapshot (sidx <= commit_idx) must never wipe newer committed rows.
+;;   F2. Snapshot with undecodable row bytes must fail closed without advancing snap_idx/commit_idx.
+;;   F3. Snapshot at index sidx with a conflicting term must discard the follower's trailing minority-fork log
+;;       (Raft Figure 13 Step 7), preventing a later AppendEntries from committing stale fork entries.
+(def- run-snapshot-safety-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((f0 (chk "F0 follower commits 4 term-50 entries"
+                  (and (ae-resp-p (call p0 (rtcp/AEReq 50 1 0 0 4 0 (put-recs 50 1 4 nil))) t 4)
+                       (status-at-p (status p0) 4 4))))
+         (r1 (enc-row 1 (vec (dbt/DbInt 1) (dbt/DbText "r1") (dbt/DbInt 10))))
+         (r2 (enc-row 2 (vec (dbt/DbInt 2) (dbt/DbText "r2") (dbt/DbInt 20))))
+         (stale-rs (list r1 r2))
+         (sr1 (call p0 (rtcp/SnapReq 50 1 2 50 1 (rtcp/raft-tcp-snap-rows-crc stale-rs) stale-rs)))
+         (s1 (status p0))
+         (f1 (chk (cat "F1 stale SnapReq(sidx=2 < commit=4) keeps all 4 committed rows (" (status-text s1) ")")
+                  (and (snap-resp-p sr1 t 4) (status-at-p s1 4 4))))
+         (bad-rs (list "not-a-valid-dbrow"))
+         (sr2 (call p0 (rtcp/SnapReq 50 1 10 50 2 (rtcp/raft-tcp-snap-rows-crc bad-rs) bad-rs)))
+         (s2 (status p0))
+         (f2 (chk (cat "F2 undecodable snapshot row fails closed without advancing commit (" (status-text s2) ")")
+                  (and (snap-resp-p sr2 nil 0) (status-at-p s2 4 4))))
+         (fork-ok (ae-resp-p (call p0 (rtcp/AEReq 50 1 4 50 4 0 (put-recs 50 5 6 nil))) t 6))
+         (r100 (enc-row 100 (vec (dbt/DbInt 100) (dbt/DbText "snap") (dbt/DbInt 1000))))
+         (snap-rs (list r100))
+         (sr3 (call p0 (rtcp/SnapReq 60 2 5 60 3 (rtcp/raft-tcp-snap-rows-crc snap-rs) snap-rs)))
+         (s3 (status p0))
+         (probe (call p0 (rtcp/AEReq 60 2 6 50 6 4 nil)))
+         (s4 (status p0))
+         (f3 (chk (cat "F3 conflicting SnapReq(sidx=5, stm=60) discards stale fork entry 6 (" (status-text s4) ")")
+                  (and fork-ok (snap-resp-p sr3 t 5) (status-at-p s3 5 1)
+                       (ae-resp-p probe nil -1) (status-at-p s4 5 1)))))
+    (and f0 f1 f2 f3)))
+
+;; Append raw bytes to path (used to simulate a torn tail in raft_log.bin).
+(def- append-raw ((path str) (data str)) -> bool !fs
+  (let ((fd (fd-open path 37 420)))
+    (if (fx< fd 0) nil
+      (let* ((w (fd-write-append fd data)) (_ (fd-close fd))) (fx= w (len data))))))
+
+;; Overwrite path with raw bytes (used to simulate a corrupt raft_meta.bin).
+(def- overwrite-raw ((path str) (data str)) -> bool !fs
+  (let ((fd (fd-open path 22 420)))
+    (if (fx< fd 0) nil
+      (let* ((w (fd-pwrite fd data 0)) (_ (fd-close fd))) (fx= w (len data))))))
+
+;; Phase 5 (H2 + M6): torn-tail truncation survives 2 restarts with O_APPEND writes, and corrupt raft_meta.bin fails closed.
+(def- run-recovery-hardening-phase ((exe str) (p0 i64) (pstr str) (dir str) (cp0 ChildProc)) -> bool (!io !fs !exec !try !actors)
+  (let* ((ndir (cat dir "/node_0"))
+         (e1 (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 101 (enc-row 101 (vec (dbt/DbInt 101) (dbt/DbText "k101") (dbt/DbInt 1001)))))
+         (e2 (rtcp/make-raftlogrec 10 2 (rtcp/RAFT-OP-PUT) 1 102 (enc-row 102 (vec (dbt/DbInt 102) (dbt/DbText "k102") (dbt/DbInt 2002)))))
+         (r1 (call p0 (rtcp/AEReq 10 2 0 0 1 1 (list e1))))
+         (s1 (status p0))
+         (_k0 (kill-node cp0))
+         (torn (append-raw (cat ndir "/raft_log.bin") "TORN123"))
+         (cp1 (spawn-node exe 0 pstr dir))
+         (s2 (if (null cp1) nil (status p0)))
+         (r2 (if (null cp1) nil (call p0 (rtcp/AEReq 10 2 1 10 2 1 (list e2)))))
+         (s3 (if (null cp1) nil (status p0)))
+         (_k1 (kill-node cp1))
+         (cp2 (spawn-node exe 0 pstr dir))
+         (s4 (if (null cp2) nil (status p0)))
+         (_k2 (kill-node cp2))
+         (h2-ok (chk (cat "H2 torn-tail truncated before serving; appended entry 2 survives 2 restarts (" (status-text s4) ")")
+                     (and (ae-resp-p r1 t 1) (status-at-p s1 1 1) torn
+                          (not (null cp1)) (status-at-p s2 1 1)
+                          (ae-resp-p r2 t 2) (status-at-p s3 2 2)
+                          (not (null cp2)) (status-at-p s4 2 2))))
+         ;; Truncating raft_log.bin below persisted applied-idx (2) must fail closed on restart.
+         (trunc-log (overwrite-raw (cat ndir "/raft_log.bin") ""))
+         (cp-trunc (spawn-node exe 0 pstr dir))
+         (_kt (kill-node cp-trunc))
+         (trunc-ok (chk "raft_log.bin truncated below applied-idx fails closed on restart"
+                        (and trunc-log (null cp-trunc))))
+         (corrupt (overwrite-raw (cat ndir "/raft_meta.bin") "CORRUPTMET"))
+         (cp3 (spawn-node exe 0 pstr dir))
+         (_k3 (kill-node cp3))
+         (m6-ok (chk "M6 corrupt raft_meta.bin fails closed (node refuses to start)"
+                     (and corrupt (null cp3)))))
+    (and h2-ok trunc-ok m6-ok)))
+
+;; Non-linearizable local read of pk on port p returning status code (-1 on transport error).
+(def- local-get-status ((p i64) (pk i64)) -> i64 !io
+  (match (rtcp/raft-tcp-client-get "127.0.0.1" p 1 pk nil 3000)
+    ((res/Err _) -1)
+    ((res/Ok pr) (car pr))))
+
+;; Phase 6 (M4): when state-machine application hits a bad committed log entry, apply-committed-loop must NOT
+;; advance applied-idx, must reply RAFT-ST-ERR (never OK) to pending client writes, and must preserve the node's
+;; DiskDb handle cleanly without crashing or partially applying later writes.
+(def- run-apply-error-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((bad-rec (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
+         (inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (list bad-rec))))
+         (m0 (chk "M4-0 inject uncommitted corrupt PUT entry at index 1" (ae-resp-p inj t 1)))
+         (m1 (chk "M4-1 node 0 wins election via fake follower"
+                  (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+         (good1 (enc-row 900 (vec (dbt/DbInt 900) (dbt/DbText "r900") (dbt/DbInt 9000))))
+         (rc1 (raw-put-status p0 900 good1))
+         (m2 (chk (cat "M4-2 valid ClientPut fails closed with RAFT-ST-ERR when prior committed entry fails apply (status="
+                       (str rc1) ")")
+                  (fx= rc1 (rtcp/RAFT-ST-ERR))))
+         (st1 (status p0))
+         (m3 (chk (cat "M4-3 commit_idx advanced >= 3 while applied rows stayed 0 (" (status-text st1) ")")
+                  (and (not (null st1)) (fx>= (rtcp/rafttcpnodestatus-commit-idx st1) 3)
+                       (fx= (rtcp/rafttcpnodestatus-row-count st1) 0))))
+         (m4 (chk "M4-4 pk 900 was not applied to local DiskDb state"
+                  (fx= (local-get-status p0 900) (rtcp/RAFT-ST-NOT-FOUND))))
+         (good2 (enc-row 901 (vec (dbt/DbInt 901) (dbt/DbText "r901") (dbt/DbInt 9010))))
+         (rc2 (raw-put-status p0 901 good2))
+         (st2 (status p0))
+         (m5 (chk (cat "M4-5 subsequent ClientPut also fails closed with RAFT-ST-ERR and preserves handle (" (status-text st2) ")")
+                  (and (fx= rc2 (rtcp/RAFT-ST-ERR)) (not (null st2)) (fx= (rtcp/rafttcpnodestatus-row-count st2) 0)))))
+    (and m0 m1 m2 m3 m4 m5)))
+
+;; Phase 7: mid-batch apply error ([valid PUT pk 800 @1, corrupt PUT @2]) must preserve the committed prefix
+;; DiskDb handle (rows=1, local-get(800)=OK) while failing closed on entry 2 and subsequent ClientPut(900).
+(def- run-midbatch-apply-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((good0 (enc-row 800 (vec (dbt/DbInt 800) (dbt/DbText "r800") (dbt/DbInt 8000))))
+         (good-rec (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 800 good0))
+         (bad-rec (rtcp/make-raftlogrec 10 2 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
+         (inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (list good-rec bad-rec))))
+         (mb0 (chk "MB-0 inject [valid PUT pk 800 @1, corrupt PUT @2] uncommitted" (ae-resp-p inj t 2)))
+         (mb1 (chk "MB-1 node 0 wins election via fake follower"
+                   (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+         (good1 (enc-row 900 (vec (dbt/DbInt 900) (dbt/DbText "r900") (dbt/DbInt 9000))))
+         (rc1 (raw-put-status p0 900 good1))
+         (mb2 (chk (cat "MB-2 ClientPut(900) fails closed with RAFT-ST-ERR after mid-batch corrupt @2 (status="
+                        (str rc1) ")")
+                   (fx= rc1 (rtcp/RAFT-ST-ERR))))
+         (st1 (status p0))
+         (mb3 (chk (cat "MB-3 committed prefix @1 preserved in DiskDb handle (" (status-text st1) ")")
+                   (and (not (null st1)) (fx>= (rtcp/rafttcpnodestatus-commit-idx st1) 4)
+                        (fx= (rtcp/rafttcpnodestatus-row-count st1) 1))))
+         (mb4 (chk "MB-4 committed prefix pk 800 is readable via local-get (RAFT-ST-OK)"
+                   (fx= (local-get-status p0 800) (rtcp/RAFT-ST-OK))))
+         (mb5 (chk "MB-5 unapplied tail pk 900 is absent (RAFT-ST-NOT-FOUND)"
+                   (fx= (local-get-status p0 900) (rtcp/RAFT-ST-NOT-FOUND)))))
+    (and mb0 mb1 mb2 mb3 mb4 mb5)))
+
+;; Create a unique temporary directory via mktemp -d, falling back to a PID-tagged path.
+(def- make-temp-dir ((tpl str)) -> str (!io !fs-ro !exec !try)
+  (let ((mk (xa-try (lambda () (sys-exec (list "mktemp" "-d" "-t" tpl) "")))))
+    (if (and (vecp mk) (eq (vec-ref mk 0) 'ok) (fx= (at (vec-ref mk 1) 0) 0) (fx> (len (at (vec-ref mk 1) 1)) 1))
+      (let ((out (at (vec-ref mk 1) 1))) (sub out 0 (fx- (len out) 1)))
+      (let ((pid (xa-try (lambda () (sys-readlink "/proc/self")))))
+        (cat "/tmp/alndb_raft_r55_" (if (and (vecp pid) (eq (vec-ref pid 0) 'ok)) (vec-ref pid 1) "0") "_" (str (fx/ (sys-time-ns) 1000)))))))
+
+;; Run one scenario phase against a fresh node 0 process (plus, for phases 0 and 6, the fake follower on port 2),
+;; always cleaning up and waiting for the fake to close its listener. Returns 0 pass, 1 fail, or 2 when
+;; node 0 or the fake could not bind its port (the caller retries on a new triple).
+(def- with-node ((exe str) (ports (vec i64)) (dir str) (phase i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((pstr (cat (str (vec-ref ports 0)) "," (str (vec-ref ports 1)) "," (str (vec-ref ports 2))))
+         (need-fake (or (fx= phase 0) (fx= phase 6) (fx= phase 7)))
+         (lf (if need-fake (net/acr-tcp-listen-opt (vec-ref ports 2)) nil))
+         (fst (if (fx= phase 0) (make-fakest 2 10 1 0 1) (make-fakest 2 10 0 0 -1)))
+         (fake (if (null lf) nil (spawn fake-peer-loop (list (car lf) fst (self)))))
+         (cp (if (and need-fake (null fake)) nil (spawn-node exe 0 pstr dir)))
+         (rc (cond
+               ((null cp) 2)
+               ((fx= phase 0) (if (run-leader-phase (vec-ref ports 0) 2) 0 1))
+               ((fx= phase 1) (if (run-follower-phase (vec-ref ports 0)) 0 1))
+               ((fx= phase 2) (if (run-empty-follower-phase (vec-ref ports 0)) 0 1))
+               ((fx= phase 3) (if (run-durable-term-phase (vec-ref ports 0) (cat dir "/node_0")) 0 1))
+               ((fx= phase 4) (if (run-snapshot-safety-phase (vec-ref ports 0)) 0 1))
+               ((fx= phase 5) (if (run-recovery-hardening-phase exe (vec-ref ports 0) pstr dir cp) 0 1))
+               ((fx= phase 6) (if (run-apply-error-phase (vec-ref ports 0)) 0 1))
+               (t (if (run-midbatch-apply-phase (vec-ref ports 0)) 0 1))))
+         (_k (if (fx= phase 5) t (kill-node cp)))
+         (_f (if (null fake) nil (progn (send fake 'stop) (recv-match ('fake-stopped t) ((:after 5000) nil)))))
+         (_r (run-cmd (list "/bin/chmod" "-R" "u+w" dir)))
+         (_d (run-cmd (list "/bin/rm" "-rf" dir))))
+    rc))
+
+;; Run one phase on a freshly probed port triple with a fresh data dir, retrying (at most 6 attempts) on
+;; new ports when a bind fails because another process took a port between the probe and the listen.
+(def- run-phase ((exe str) (win (pair i64 i64)) (seed i64) (phase i64) (attempt i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((p0 (if (fx>= attempt 6) -1 (probe-port-triple win (fx+ seed (fx+ (fx* phase 15485863) (fx* attempt 104729))) 0))))
+    (if (fx< p0 0)
+      (chk (cat "phase " (str phase) " found a bindable loopback port triple") nil)
+      (let ((rc (with-node exe (vec p0 (fx+ p0 1) (fx+ p0 2))
+                           (make-temp-dir "alndb-raft-r55.XXXXXXXX") phase)))
+        (if (fx= rc 2)
+          (progn (print (cat "[INFO] phase " (str phase) " could not bind ports " (str p0) ".." (str (fx+ p0 2))
+                             "; retrying on a new triple"))
+                 (run-phase exe win seed phase (fx+ attempt 1)))
+          (fx= rc 0))))))
+
+;; Orchestrate scenarios A..F + H2/M6 recovery hardening + M4 apply-error fail-closed, each on its own port triple.
+(def- run-all () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((exe (sys-readlink "/proc/self/exe"))
+         (seed (fx/ (sys-time-ns) 1000))
+         (win (port-window (ephemeral-range)))
+         (ra (run-phase exe win seed 0 0))
+         (rc (run-phase exe win seed 1 0))
+         (rd (run-phase exe win seed 2 0))
+         (re (run-phase exe win seed 3 0))
+         (rf (run-phase exe win seed 4 0))
+         (rg (run-phase exe win seed 5 0))
+         (rh (run-phase exe win seed 6 0))
+         (ri (run-phase exe win seed 7 0)))
+    (if (and ra rc rd re rf rg rh ri)
+      (progn (print "[PASS] ALL raft_tcp_r55 scenarios passed") 0)
+      (progn (print "[FAIL] raft_tcp_r55 scenarios failed") 1))))
+
+;; Dual-mode entrypoint: runs a child Raft node when --node-id is present, else the scenarios.
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((args (cli-args)))
+    (if (has-node-id-arg args)
+      (rtcp/raft-tcp-node-main args)
+      (run-all))))

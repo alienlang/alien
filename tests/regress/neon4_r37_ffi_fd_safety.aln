@@ -1,0 +1,66 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Neon-4 R37 (`perf/meta-beachhead-gaps-combined` audit):
+;; 1. `ffi-read-f64-vec-into!` preserves immutable value semantics on shared/aliased `f64-vec` while still
+;;    supporting in-place FBIP updates on uniquely owned `!f64-vec`.
+;; 2. All bulk FFI memory operations trap cleanly on 64-bit pointer wraparound (`2^64 - 8`) instead of SIGSEGV.
+;; 3. All 5 `sys-fd-*` builtins reject `fd > INT32_MAX` (`2^32 + 1`) instead of truncating to `fd 1` (stdout).
+
+;; Shared/aliased `f64-vec` must not be mutated in place by `ffi-read-f64-vec-into!`.
+(def test-shared-immut () -> (list f64) !ffi
+  (let* ((buf (ffi-alloc-buf 64))
+         (_w0 (ffi-write-f64 buf 0 99.5))
+         (_w1 (ffi-write-f64 buf 8 88.5))
+         (shared (f64-vec-from-list (list 1.0 2.0)))
+         (alias shared)
+         (updated (ffi-read-f64-vec-into! shared buf 2))
+         ((u !f64-vec) (f64-vec-from-list (list 3.0 4.0)))
+         ((u2 !f64-vec) (ffi-read-f64-vec-into! u buf 2))
+         (_f (ffi-free-buf buf 64)))
+    (list (f64-vec-ref alias 0) (f64-vec-ref alias 1)
+          (f64-vec-ref updated 0) (f64-vec-ref updated 1)
+          (f64-vec-ref u2 0) (f64-vec-ref u2 1))))
+
+;; Checks that a caught error vector carries the pointer-overflow diagnostic.
+(def ovf-ok-p ((r any)) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "FFI: pointer arithmetic overflow\n")))
+
+;; Exercises unsigned 64-bit pointer wraparound across every bulk FFI memory builtin.
+(def test-wrap-all () -> bool (!ffi !try)
+  (let* ((buf (ffi-alloc-buf 64))
+         (hi (- (* 4294967296 4294967296) 8))
+         (u8v (u8-vec-make 16 0))
+         (f64v (f64-vec-from-list (list 1.0 2.0)))
+         (i64v (i64-vec-from-list (list 1 2)))
+         (ok (and (ovf-ok-p (xa-try (lambda () (ffi-memcpy hi buf 16))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-memcpy buf hi 16))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-memset hi 0 16))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-read-bytes hi 16))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-write-bytes hi 16 "0123456789abcdef"))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-write-bytes hi 16 u8v))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-read-str hi 16))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-read-f64-vec hi 2))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-read-f64-vec-into! f64v hi 2))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-write-f64-vec hi 2 f64v))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-read-i64-vec hi 2))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-write-i64-vec hi 2 i64v))))
+                  (ovf-ok-p (xa-try (lambda () (ffi-free-buf hi 16))))))
+         (_f (ffi-free-buf buf 64)))
+    ok))
+
+;; Verifies `fd > INT32_MAX` fails cleanly instead of truncating to 32-bit fd 0/1 (a non-stdio fd needs `!fs`).
+(def test-fd-range () -> (list i64) (!io !fs !ffi !try)
+  (let* ((bad-fd (+ 4294967296 1))
+         (buf (ffi-alloc-buf 64))
+         (_w (ffi-write-bytes buf 64 "NO_HIJACK"))
+         (r1 (sys-fd-read-ptr bad-fd buf 4))
+         (r2 (sys-fd-read-exact-ptr bad-fd buf 4))
+         (r3 (sys-fd-write-ptr bad-fd buf 9))
+         (r4 (xa-try (lambda () (sys-fd-read-bytes bad-fd 4))))
+         (r5 (xa-try (lambda () (sys-fd-write-bytes bad-fd "NO_HIJACK" 0 9))))
+         (_f (ffi-free-buf buf 64)))
+    (list r1 r2 r3
+          (if (eq (at r4 0) 'err) -99 1)
+          (if (eq (at r5 0) 'err) -99 1))))
+
+(def main () -> (list any) (!io !fs !ffi !try)
+  (list (test-shared-immut) (test-wrap-all) (test-fd-range)))

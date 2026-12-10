@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; map-keys (sorted key order) at catch-return depth 1700..1707: the sort-keys function pointer used to live inside the
+;; catch-return record table (overwritten by records in a sandbox -> crash); see tests/rt3_tls_check.aln for the sandbox tiers.
+(def crec ((n i64) m) (if (= n 0) (map-keys m) (catch-return (let ((r (crec (- n 1) m))) r))))
+(def main () !try
+  (list (crec 1700 (map 3 1 1 2 2 3)) (crec 1707 (map 5 1 4 2)) (xa-try (lambda () (crec 1708 (map 2 1 1 2))))))

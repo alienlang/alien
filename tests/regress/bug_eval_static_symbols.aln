@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Keep symbol-to-string on a runtime value, not a compile-time constant.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Unbound |nil| evaluates to nil, but quoting, interning, and shadowing preserve the symbol.
+(def main ()
+  (list (symbol-to-string (box-r 1 |NIL|))
+        (null '|nil|)
+        (eq '|nil| (sym "nil"))
+        (let ((|nil| 7)) (list |nil| nil))))

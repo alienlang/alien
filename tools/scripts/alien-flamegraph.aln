@@ -1,0 +1,359 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-flamegraph.aln -- Zero-dependency Alien profiler front end and SVG flamegraph generator
+;;;
+;;; Thin imperative shell over the pure lib/prof.aln core (parsing, ranking, diffing, SVG rendering):
+;;;   ./tools/scripts/alien-flamegraph.aln --in profile.txt --out flame.svg [--title TEXT]
+;;;   ./tools/scripts/alien-flamegraph.aln --diff before.txt after.txt --out diff.svg
+;;;   ./tools/scripts/alien-flamegraph.aln --run -- bench/mini_alien.aln parse-audit bench/mini_alien.aln
+;;;   ./tools/scripts/alien-flamegraph.aln --check flame.svg
+;;; Inputs are Alien --profile-json/--profile/--trace output, --gc-stats lines, folded stacks or perf script text.
+;;; --save keeps the profile and GC lines of a --run (symbolized folded stacks for --perf) for a later --diff.
+;;; `--in -` reads stdin; alien-run gives the scripts it launches an empty stdin, so pipe into the compiled binary
+;;; (`alien-run --build-only tools/scripts/alien-flamegraph.aln` prints its path). With `--out -` the SVG is the only
+;;; output on stdout: tables, notes and the profiled program's own stdout go to stderr.
+;;; ALIEN_PERF=<path> selects the perf binary for --perf (a missing path falls back to instrumentation).
+;;; Exit codes: 0 success, 1 runtime failure (unreadable or malformed input, failed build or run), 2 usage error.
+
+(import prof :as prof)
+(import sh :as sh)
+(import result :as r)
+
+;; Prints an error line to stderr (and, with --json, an {"ok":false} object on stdout) and returns rc.
+(def- die ((o prof/Opts) (msg str) (rc i64)) -> i64 !io
+  (progn
+    (if (prof/opts-json o) (print (cat "{\"tool\":\"alien-flamegraph\",\"ok\":false,\"error\":" (prof/json-str msg) "}")) nil)
+    (print-err (cat "alien-flamegraph: error: " msg))
+    rc))
+
+;; True when stdout carries the SVG (--out -), so every other output must go to stderr.
+(def- svg-on-stdout ((o prof/Opts)) -> bool
+  (equal (prof/opts-out o) "-"))
+
+;; Prints one report line to stdout, or to stderr when stdout carries the SVG.
+(def- say ((o prof/Opts) (line str)) -> bool !io
+  (progn
+    (if (svg-on-stdout o) (print-err line) (print line))
+    t))
+
+;; Reads stdin to EOF line by line (works for pipes, files and terminals).
+(def- read-stdin ((acc (list str))) -> str !io
+  (let ((line (read-line)))
+    (if (null line) (cat (string-join (reverse acc) "\n") "\n") (read-stdin (cons line acc)))))
+
+;; Reads a regular file (or stdin for "-") as (r/Ok text) or (r/Err message), never raising on I/O errors.
+(def- read-input ((path str)) -> (r/Result str str) (!io !fs-ro !try)
+  (if (equal path "-")
+    (let ((res (xa-try (lambda () -> str (read-stdin nil)))))
+      (if (eq (at res 0) 'ok) (r/Ok (at res 1)) (r/Err (cat "cannot read stdin: " (str (at res 1))))))
+    (let ((txt (sh/read-file-or path nil)))
+      (if (stringp txt) (r/Ok txt) (r/Err (cat "cannot read " path))))))
+
+;; Reads and parses one profile input in format fmt.
+(def- load-profile ((path str) (fmt str)) -> (r/Result prof/Profile str) (!io !fs-ro !try)
+  (match (read-input path)
+    ((r/Err e) (r/Err e))
+    ((r/Ok txt)
+     (let (((tab (vec (pair i64 str))) (vec)))
+       (match (prof/parse-format fmt txt (prof/make-symtab "" tab))
+         ((r/Err e) (r/Err (cat path ": " e)))
+         ((r/Ok p) (r/Ok p)))))))
+
+;; Writes content to path ("-" is stdout) atomically; returns t on success.
+(def- write-output ((path str) (content str)) -> bool (!io !fs !try)
+  (if (equal path "-") (write-stdout content) (sh/write-atomic path content 420)))
+
+;; JSON string value or null for an empty string.
+(def- json-or-null ((s str)) -> str
+  (if (fx= (len s) 0) "null" (prof/json-str s)))
+
+;; Prints the non-empty lines of xs through say.
+(def- print-lines ((o prof/Opts) (xs (list str))) -> bool !io
+  (cond
+    ((null xs) t)
+    ((fx= (len (car xs)) 0) (print-lines o (cdr xs)))
+    (t
+     (progn
+       (say o (car xs))
+       (print-lines o (cdr xs))))))
+
+;; Renders and writes the SVG when out is set; returns "" on success or an error message.
+(def- emit-svg ((out str) (svg str)) -> str (!io !fs !try)
+  (cond
+    ((fx= (len out) 0) "")
+    ((write-output out svg) "")
+    (t (cat "cannot write " out))))
+
+;; "wrote FILE" for a written SVG file ("" for none or stdout).
+(def- wrote-line ((out str)) -> str
+  (if (or (fx= (len out) 0) (equal out "-")) "" (cat "wrote " out)))
+
+;; Prints the human-readable report of one profile (table, GC line, notes, written SVG).
+(def- print-report ((p prof/Profile) (o prof/Opts) (out str)) -> bool !io
+  (print-lines o
+    (append (list (prof/top-table p (prof/opts-top o)) (prof/gc-summary (prof/profile-gc p)))
+      (append (prof/profile-notes p) (list (wrote-line out))))))
+
+;; --in: profile one input.
+(def- run-in ((o prof/Opts)) -> i64 (!io !fs !try)
+  (let ((path (car (prof/opts-inputs o))))
+    (match (load-profile path (prof/opts-fmt o))
+      ((r/Err e) (die o e 1))
+      ((r/Ok p)
+       (let* ((out (prof/opts-out o))
+              (title (if (fx> (len (prof/opts-title o)) 0) (prof/opts-title o) (cat "Alien profile: " path)))
+              (werr (if (fx= (len out) 0)
+                      ""
+                      (emit-svg out (prof/render-svg p title (prof/opts-width o) (prof/opts-js o) (list (cat "input: " path)))))))
+         (cond
+           ((fx> (len werr) 0) (die o werr 1))
+           ((prof/opts-json o)
+            (progn
+              (print (prof/summary-json p (prof/opts-top o) (list (cons "input" (prof/json-str path)) (cons "svg" (json-or-null out)))))
+              0))
+           (t
+            (progn
+              (print-report p o out)
+              0))))))))
+
+;; --diff: compare two inputs; profiles whose weight units differ (cycles, ns, samples) are refused with exit 1
+;; instead of printing meaningless deltas.
+(def- run-diff ((o prof/Opts)) -> i64 (!io !fs !try)
+  (let* ((ins (prof/opts-inputs o))
+         (pa (load-profile (car ins) (prof/opts-fmt o)))
+         (pb (load-profile (car (cdr ins)) (prof/opts-fmt o))))
+    (match pa
+      ((r/Err e) (die o e 1))
+      ((r/Ok a)
+       (match pb
+         ((r/Err e) (die o e 1))
+         ((r/Ok b)
+          (let* ((out (prof/opts-out o))
+                 (norm (prof/opts-normalize o))
+                 (mismatch (prof/diff-mismatch a b))
+                 (title (if (fx> (len (prof/opts-title o)) 0) (prof/opts-title o) (cat "Alien profile diff: " (car ins) " -> " (car (cdr ins)))))
+                 (werr (if (or (fx= (len out) 0) (fx> (len mismatch) 0))
+                         ""
+                         (emit-svg out (prof/render-diff-svg a b title (prof/opts-width o) (prof/opts-js o) norm
+                                         (list (cat "before: " (car ins) " | after: " (car (cdr ins)))))))))
+            (cond
+              ((fx> (len mismatch) 0) (die o (cat (car ins) " -> " (car (cdr ins)) ": " mismatch) 1))
+              ((fx> (len werr) 0) (die o werr 1))
+              ((prof/opts-json o)
+               (progn
+                 (print (prof/diff-json a b (prof/opts-top o) norm (list (cons "svg" (json-or-null out)))))
+                 0))
+              (t
+               (progn
+                 (print-lines o (list (prof/diff-table a b (prof/opts-top o) norm) (wrote-line out)))
+                 0))))))))))
+
+;; --check: XML well-formedness of a file and its count of script carriers (SVG self-test without python or xmllint).
+(def- run-check ((o prof/Opts)) -> i64 (!io !fs-ro !try)
+  (let ((path (car (prof/opts-inputs o))))
+    (match (read-input path)
+      ((r/Err e) (die o e 1))
+      ((r/Ok txt)
+       (match (prof/xml-check txt)
+         ((r/Err e) (die o (cat path ": not well-formed XML: " e) 1))
+         ((r/Ok c)
+          (progn
+            (if (prof/opts-json o)
+              (print (cat "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"file\":" (prof/json-str path) ",\"elements\":" (str (car c)) ",\"scripts\":" (str (cdr c)) "}"))
+              (print (cat "ok: " path " is well-formed XML (" (str (car c)) " elements, " (str (cdr c)) " script elements, event handlers or script URLs)")))
+            0)))))))
+
+;; Non-empty environment value, or nil.
+(def- env ((name str)) -> (? str) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Walks up from dir (at most n levels) to the nearest ancestor holding lib/, or nil, so the
+;; repository root is found no matter how deep the script lives.
+(def- find-root-up ((dir str) (n i64)) -> (? str) !fs-ro
+  (cond
+    ((sh/dir-p (sh/path-join dir "lib")) dir)
+    ((or (fx<= n 0) (equal dir "/") (equal dir "") (equal dir ".")) nil)
+    (t (find-root-up (sh/dirname dir) (fx- n 1)))))
+
+;; Repository root (nearest ancestor of the script holding lib/) from ALIEN_SCRIPT_PATH, or nil.
+(def- repo-root () -> (? str) (!fs-ro !exec)
+  (let ((sp (env "ALIEN_SCRIPT_PATH")))
+    (if (null sp) nil (find-root-up (sh/dirname sp) 8))))
+
+;; True for an executable regular file.
+(def- runnable-p ((p str)) -> bool !fs-ro
+  (and (sh/file-p p) (sh/exec-p p)))
+
+;; The alien CLI: $ALIEN_BIN, <repo>/build/alien, then PATH.
+(def- find-alien ((root (? str))) -> (? str) (!fs-ro !exec)
+  (let* ((e1 (env "ALIEN_BIN"))
+         (c2 (if (null root) nil (sh/path-join root "build/alien"))))
+    (cond
+      ((and (stringp e1) (runnable-p e1)) e1)
+      ((and (stringp c2) (runnable-p c2)) c2)
+      (t (sh/which "alien")))))
+
+;; The perf binary for --perf: $ALIEN_PERF when set (nil when it is not an executable file), else a PATH lookup.
+(def- find-perf () -> (? str) (!fs-ro !exec)
+  (let ((e (env "ALIEN_PERF")))
+    (cond
+      ((null e) (sh/which "perf"))
+      ((runnable-p e) e)
+      (t nil))))
+
+;; Resolves the program to run: a path containing '/' as given, a bare name only through the trusted PATH search
+;; (never the current directory; write ./prog for that).
+(def- resolve-prog ((p str)) -> (? str) (!fs-ro !exec)
+  (if (fx>= (string-find p "/" 0) 0)
+    (if (runnable-p p) p nil)
+    (sh/which p)))
+
+;; Splits program stderr into (profile lines . other lines).
+(def- split-stderr ((lines (list str)) (prof-acc (list str)) (other (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null lines) (cons (reverse prof-acc) (reverse other)))
+    ((prof/profile-line-p (car lines)) (split-stderr (cdr lines) (cons (car lines) prof-acc) other))
+    (t (split-stderr (cdr lines) prof-acc (cons (car lines) other)))))
+
+;; Builds PROG.aln into bin, instrumented with --profile-json unless sampling with perf; returns "" or an error
+;; message (never empty for a failed build).
+(def- build-prog ((alien str) (root (? str)) (src str) (bin str) (perf (? str)) (o prof/Opts)) -> str (!fs-ro !exec)
+  (let* ((lib (if (and (stringp root) (sh/dir-p (sh/path-join root "lib"))) (list "--lib-dir" (sh/path-join root "lib")) nil))
+         (argv (append (list alien) (if (stringp perf) nil (list "--profile-json")) (if (prof/opts-o2 o) (list "-O2") nil)
+                       lib (list "--file" src "--bin" bin)))
+         (res (sh/exec-cmd argv ""))
+         (msg (prof/trim (cat (at res 1) (at res 2)))))
+    (cond
+      ((fx= (at res 0) 0) "")
+      ((fx> (len msg) 0) msg)
+      (t (cat alien " exited with status " (str (at res 0)) " and no output")))))
+
+;; Runs bin under perf record (frame-pointer call graphs, user space only) and returns (rc stdout stderr perf-text).
+(def- run-perf ((perf str) (bin str) (args (list str)) (tmp str)) -> (tuple i64 str str str) (!io !fs-ro !exec)
+  (let* ((data (sh/path-join tmp "perf.data"))
+         (res (sh/exec-env (list (cons "ALIEN_GC_STATS" "1"))
+                (append (list perf "record" "-q" "-F" "1999" "--call-graph" "fp" "-e" "cpu-clock" "--all-user" "-o" data "--" bin) args) ""))
+         (txt (if (sh/file-p data) (sh/exec-cmd (list perf "script" "-i" data) "") (vec 1 "" ""))))
+    (vec (at res 0) (at res 1) (at res 2) (at txt 1))))
+
+;; Symbol table of the profiled binary for perf naming (no entries when it is not an Alien ELF).
+(def- bin-symtab ((bin str)) -> prof/Symtab (!fs-ro !try)
+  (let ((img (sh/read-file-or bin nil))
+        ((e (vec (pair i64 str))) (vec)))
+    (prof/make-symtab bin
+      (if (stringp img)
+        (match (prof/elf-symtab img)
+          ((r/Ok v) v)
+          ((r/Err _x) e))
+        e))))
+
+;; Profiles a built or given binary (sampling with perf when it is set) and prints the report; tmp is a private
+;; scratch directory. A --save file is written before the SVG, so a failed save never leaves a new SVG behind.
+(def- run-profiled ((o prof/Opts) (bin str) (label str) (tmp str) (perf (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (prof/opts-prog o)))
+         (t0 (sys-time-ns))
+         (res (if (stringp perf)
+                (run-perf perf bin args tmp)
+                (let ((x (sh/exec-env (list (cons "ALIEN_PROFILE_JSON" "1") (cons "ALIEN_GC_STATS" "1")) (cons bin args) "")))
+                  (vec (at x 0) (at x 1) (at x 2) ""))))
+         (wall-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (rc (at res 0))
+         (parts (split-stderr (prof/split-lines (at res 2)) nil nil))
+         (prof-text (string-join (car parts) "\n"))
+         (pres (cond
+                 ((and (stringp perf) (fx= (len (prof/trim (at res 3))) 0))
+                  (r/Err "perf recorded no samples (a run this short needs instrumentation: drop --perf)"))
+                 ((stringp perf) (prof/parse-format "perf" (at res 3) (bin-symtab bin)))
+                 (t (let (((e (vec (pair i64 str))) (vec))) (prof/parse-format "profile-json" prof-text (prof/make-symtab "" e)))))))
+    (if (fx> (len (at res 1)) 0)
+      (if (or (prof/opts-json o) (svg-on-stdout o)) (print-err (prof/trim (at res 1))) (write-stdout (at res 1)))
+      nil)
+    (if (null (cdr parts)) nil (print-err (string-join (cdr parts) "\n")))
+    (match pres
+      ((r/Err e)
+       (die o (cat label " exited " (str rc) " after " (str wall-ms) " ms without a usable profile: " e
+                   (if (and (not (stringp perf)) (not (prof/ends-with-aln label))) " (build it with: alien --profile-json --file PROG.aln --bin PROG)" ""))
+         1))
+      ((r/Ok p0)
+       (let* ((p (if (stringp perf) (prof/profile-with-gc p0 (prof/parse-gc-stats prof-text)) p0))
+              (out (if (fx> (len (prof/opts-out o)) 0) (prof/opts-out o) "flame.svg"))
+              (title (if (fx> (len (prof/opts-title o)) 0) (prof/opts-title o) (cat "Alien profile: " label)))
+              (cmd (string-join (prof/opts-prog o) " "))
+              (save (prof/opts-save o))
+              (saved (if (fx= (len save) 0) t (write-output save (if (stringp perf) (prof/folded-text p) (cat prof-text "\n"))))))
+         (if (not saved)
+           (die o (cat "cannot write " save " (the SVG was not written)") 1)
+           (let ((werr (emit-svg out (prof/render-svg p title (prof/opts-width o) (prof/opts-js o)
+                                       (list (cat "command: " cmd " | exit " (str rc) " | wall " (str wall-ms) " ms"))))))
+             (cond
+               ((fx> (len werr) 0) (die o werr 1))
+               ((prof/opts-json o)
+                (progn
+                  (print (prof/summary-json p (prof/opts-top o)
+                           (list (cons "command" (prof/json-str cmd)) (cons "exit_code" (str rc)) (cons "wall_ms" (str wall-ms))
+                                 (cons "svg" (json-or-null out)) (cons "saved" (json-or-null save)))))
+                  0))
+               (t
+                (progn
+                  (say o (cat "== " cmd ": exit " (str rc) ", wall " (str wall-ms) " ms"))
+                  (print-report p o out)
+                  (if (fx> (len save) 0) (say o (cat "saved profile to " save)) nil)
+                  0))))))))))
+
+;; Builds PROG.aln (or resolves a prebuilt instrumented binary) inside tmp and profiles it.
+(def- run-in-tmp ((o prof/Opts) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((prog (car (prof/opts-prog o)))
+         (perf (if (prof/opts-perf o) (find-perf) nil)))
+    (if (and (prof/opts-perf o) (null perf))
+      (print-err "[SKIP] --perf sampler: perf not found; using --profile-json instrumentation")
+      nil)
+    (if (prof/ends-with-aln prog)
+      (let* ((root (repo-root))
+             (alien (find-alien root))
+             (bin (sh/path-join tmp "prof_bin")))
+        (cond
+          ((null alien) (die o "alien CLI not found (set ALIEN_BIN or add build/ to PATH)" 1))
+          ((not (sh/file-p prog)) (die o (cat "no such source file: " prog) 1))
+          (t
+           (let ((berr (build-prog alien root prog bin perf o)))
+             (if (fx> (len berr) 0) (die o (cat "build of " prog " failed:\n" berr) 1) (run-profiled o bin prog tmp perf))))))
+      (let ((bin (resolve-prog prog)))
+        (if (null bin)
+          (die o (cat "program not found or not executable: " prog " (use ./" prog " for a file in the current directory)") 1)
+          (run-profiled o bin prog tmp perf))))))
+
+;; --run: profiles inside a private scratch directory that is always removed, turning any raised I/O error (a
+;; symlink loop, an unsearchable directory) into a clean exit-1 error.
+(def- run-run ((o prof/Opts)) -> i64 (!io !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir "alien-flamegraph")))
+    (if (null tmp)
+      (die o "cannot create a temporary directory" 1)
+      (let* ((res (xa-try (lambda () -> i64 (run-in-tmp o tmp))))
+             (_rm (sh/rm-rf tmp)))
+        (if (eq (at res 0) 'ok) (at res 1) (die o (cat "--run failed: " (prof/trim (str (at res 1)))) 1))))))
+
+;; Dispatches a parsed command line, mapping any raised error to a clean exit-1 error.
+(def- dispatch ((o prof/Opts)) -> i64 (!io !fs !exec !try)
+  (let ((m (prof/opts-mode o)))
+    (if (equal m "help")
+      (progn
+        (print (prof/usage-text))
+        0)
+      (let ((res (xa-try
+                   (lambda () -> i64
+                     (cond
+                       ((equal m "in") (run-in o))
+                       ((equal m "diff") (run-diff o))
+                       ((equal m "check") (run-check o))
+                       (t (run-run o)))))))
+        (if (eq (at res 0) 'ok) (at res 1) (die o (cat "unexpected error: " (prof/trim (str (at res 1)))) 1))))))
+
+;; Entry point: parse options, dispatch the mode, map usage errors to exit status 2.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (match (prof/parse-cli (cdr (sys-argv)))
+    ((r/Err e)
+     (progn
+       (print-err (cat "alien-flamegraph: " e))
+       (print-err "Try --help for usage.")
+       2))
+    ((r/Ok o) (dispatch o))))

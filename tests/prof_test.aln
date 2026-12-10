@@ -1,0 +1,641 @@
+;;; tests/prof_test.aln -- Pure regression suite for lib/prof.aln (run with --caps none --strict-types)
+;;;
+;;; Covers the JSON decoder, every input parser (Alien --profile-json/--profile/--trace/--gc-stats, folded stacks,
+;;; perf script), hotspot and diff reports, XML escaping against symbol names such as <script>&"', the built-in XML
+;;; well-formedness checker, the command-line parser and the BTBL symbolizer on a synthetic ELF64 image.
+;;; Prints "PROF_TESTS_PASSED <digest>" when every check holds (digest: SHA-256 prefix of all rendered output, equal
+;;; in every execution mode), otherwise "FAIL: <labels>".
+
+(import prof :as prof)
+(import result :as r)
+
+;; Adds label to the failure list unless the check holds.
+(def- check ((label str) (ok-p bool) (fails (list str))) -> (list str)
+  (if ok-p fails (cons label fails)))
+
+;; True when needle occurs in s.
+(def- contains-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Number of non-overlapping occurrences of needle in s from i.
+(def- occurrences ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s needle i)))
+    (if (fx< j 0) acc (occurrences s needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; The parsed profile, or nil on error.
+(def- okp ((res (r/Result prof/Profile str))) -> (? prof/Profile)
+  (match res
+    ((r/Ok p) p)
+    ((r/Err _e) nil)))
+
+;; The error message of a failed parse ("" on success).
+(def- errp ((res (r/Result prof/Profile str))) -> str
+  (match res
+    ((r/Ok _p) "")
+    ((r/Err e) e)))
+
+;; An empty symbol table.
+(def- no-syms () -> prof/Symtab
+  (let (((v (vec (pair i64 str))) (vec))) (prof/make-symtab "" v)))
+
+;; Parses text with format auto-detection and no symbol table.
+(def- parse ((text str)) -> (r/Result prof/Profile str)
+  (prof/parse-format "auto" text (no-syms)))
+
+;; (element-count . script-count) of a well-formed document, or (-1 . -1).
+(def- xml-counts ((s str)) -> (pair i64 i64)
+  (match (prof/xml-check s)
+    ((r/Ok p) p)
+    ((r/Err _e) (cons -1 -1))))
+
+;; True when xml-check rejects s.
+(def- xml-bad ((s str)) -> bool
+  (match (prof/xml-check s)
+    ((r/Ok _p) nil)
+    ((r/Err _e) t)))
+
+;; The first row of a profile, or a dummy row.
+(def- row0 ((p (? prof/Profile))) -> prof/Row
+  (if (or (null p) (null (prof/profile-rows p))) (prof/make-row "" -2 -2 -2) (car (prof/profile-rows p))))
+
+;; The row named name, or a dummy row.
+(def- row-named ((rows (list prof/Row)) (name str)) -> prof/Row
+  (cond
+    ((null rows) (prof/make-row "" -2 -2 -2))
+    ((equal (prof/row-name (car rows)) name) (car rows))
+    (t (row-named (cdr rows) name))))
+
+;; Row lookup in an optional profile.
+(def- row-of ((p (? prof/Profile)) (name str)) -> prof/Row
+  (if (null p) (prof/make-row "" -2 -2 -2) (row-named (prof/profile-rows p) name)))
+
+;; Alien --profile-json stderr capture with noise, an adversarial symbol name and a --gc-stats line.
+(def- pj-text () -> str
+  (cat "AUDIT noise on stderr\n"
+       "{\"profile\":[{\"fn\":\"bm-parse-list-rev\",\"calls\":3178,\"cycles\":4083768},"
+       "{\"fn\":\"<script>&\\\"'x\",\"calls\":6,\"cycles\":564},"
+       "{\"fn\":\"ml.autograd/backward\",\"calls\":2,\"cycles\":900},"
+       "{\"fn\":\"xa-air-lower\",\"calls\":1,\"cycles\":1200}]}\n"
+       "GC_COLLECTIONS=3 PEAK_LIVE=4096 ALLOC_BYTES=10909056 MINOR=2 MAJOR=1 WEAK_SWEPT=0\n"))
+
+;; Folded stacks with recursion and a GC frame (100 samples).
+(def- folded-text () -> str
+  "main;parse;lex 30\nmain;parse 10\nmain;eval;eval;eval 40\n# comment\n\nmain;rt_gc_run 20\n")
+
+;; perf script text with a kernel frame, unknown user frames and a blank-line block separator.
+(def- perf-text () -> str
+  (cat "mini 1569698 15568.546448:     200040 cpu-clock: \n"
+       "\tffffffff81000ac2 asm_exc_page_fault+0x22 ([kernel.kallsyms])\n"
+       "\t          41ce01 [unknown] (/tmp/mini)\n"
+       "\t          4778c1 [unknown] (/tmp/mini)\n"
+       "\t          4003c4 [unknown] (/tmp/mini)\n"
+       "\n"
+       "mini 1569698 15568.546647:     200040 cpu-clock: \n"
+       "\t          479bf8 [unknown] (/tmp/mini)\n"
+       "\t          4778c1 [unknown] (/tmp/mini)\n"
+       "\t          4003c4 [unknown] (/tmp/mini)\n"))
+
+;; JSON decoder: escapes, surrogate pairs, number grammar, depth limit and trailing data.
+(def- test-json ((fails (list str))) -> (list str)
+  (let* ((s1 (match (prof/json-decode "\"a\\u00e9\\ud83d\\ude00\\n\\\"\\\\/\"")
+               ((r/Ok v) (match v ((prof/JStr x) x) (_ "?")))
+               ((r/Err e) e)))
+         (s2 (match (prof/json-decode "\"\\ud800x\"") ((r/Ok v) (match v ((prof/JStr x) x) (_ "?"))) ((r/Err e) e)))
+         (big (match (prof/json-decode "12345678901234567890") ((r/Ok v) (match v ((prof/JNum x) x) (_ "?"))) ((r/Err e) e)))
+         (neg (match (prof/json-decode " -42 ") ((r/Ok v) (match v ((prof/JInt x) x) (_ 0))) ((r/Err _e) 0)))
+         (deep (cat (apply cat (rep "[" 100 nil)) (apply cat (rep "]" 100 nil)))))
+    (->> fails
+      (check "json-escapes" (equal s1 (cat "a" (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159)
+                                          (bytes-byte 152) (bytes-byte 128) "\n\"\\/")))
+      (check "json-lone-surrogate" (equal s2 (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189) "x")))
+      (check "json-bigint-kept" (equal big "12345678901234567890"))
+      (check "json-negative" (fx= neg -42))
+      (check "json-deep-rejected" (json-bad deep))
+      (check "json-empty" (json-bad ""))
+      (check "json-leading-zero" (json-bad "01"))
+      (check "json-bad-frac" (json-bad "1."))
+      (check "json-bad-exp" (json-bad "1e"))
+      (check "json-lone-minus" (json-bad "-"))
+      (check "json-trailing" (json-bad "1 2"))
+      (check "json-unterminated" (json-bad "{\"a\":[1,2"))
+      (check "json-raw-control" (json-bad (cat "\"a" (bytes-byte 1) "\"")))
+      (check "json-bad-escape" (json-bad "\"\\x\""))
+      (check "json-obj-ok" (not (json-bad "{\"a\":[1,-2.5e3,true,false,null,{}],\"b\":\"\"}"))))))
+
+;; n copies of s.
+(def- rep ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep s (fx- n 1) (cons s acc))))
+
+;; True when json-decode rejects s.
+(def- json-bad ((s str)) -> bool
+  (match (prof/json-decode s)
+    ((r/Ok _v) nil)
+    ((r/Err _e) t)))
+
+;; --profile-json parsing, GC counters, classification, flat SVG escaping and the JSON summary round trip.
+(def- test-profile-json ((fails (list str))) -> (list str)
+  (let* ((p (okp (parse (pj-text))))
+         (top (row0 p))
+         (adv (row-of p "<script>&\"'x"))
+         (svg (if (null p) "" (prof/render-svg p "t<i>tle & \"q\"" 1200 t nil)))
+         (counts (xml-counts svg))
+         (js (if (null p) "" (prof/summary-json p 10 (list (cons "exit_code" "0")))))
+         (gc (if (null p) nil (prof/profile-gc p))))
+    (->> fails
+      (check "pj-detect" (equal (prof/detect-format (pj-text)) "profile-json"))
+      (check "pj-parsed" (not (null p)))
+      (check "pj-flat" (and (not (null p)) (not (prof/profile-hier p)) (equal (prof/profile-unit p) "cycles")))
+      (check "pj-top-row" (and (equal (prof/row-name top) "bm-parse-list-rev") (fx= (prof/row-total top) 4083768)
+                               (fx= (prof/row-calls top) 3178) (fx= (prof/row-self top) -1)))
+      (check "pj-adversarial-name" (and (fx= (prof/row-calls adv) 6) (fx= (prof/row-total adv) 564)))
+      (check "pj-gc" (equal gc (list (cons "GC_COLLECTIONS" 3) (cons "PEAK_LIVE" 4096) (cons "ALLOC_BYTES" 10909056)
+                                     (cons "MINOR" 2) (cons "MAJOR" 1) (cons "WEAK_SWEPT" 0))))
+      (check "pj-gc-summary" (equal (prof/gc-summary gc)
+                                    "GC: collections=3, peak_live=4.00 KiB, alloc=10.40 MiB, minor=2, major=1, weak_swept=0"))
+      (check "pj-classify" (and (equal (prof/classify "ml.autograd/backward") "ml")
+                                (equal (prof/classify "xa-air-lower") "compiler")
+                                (equal (prof/classify "xa-cli-main") "user") (equal (prof/classify "rt_gc_run") "gc")
+                                (equal (prof/classify "acr_cluster/join") "acr") (equal (prof/classify "foo_[k]") "kernel")
+                                (equal (prof/classify "[alien-rt]") "runtime")))
+      (check "pj-table" (let ((tt (if (null p) "" (prof/top-table p 2))))
+                          (and (contains-p tt "bm-parse-list-rev") (contains-p tt "100.00") (contains-p tt "1,285") (not (contains-p tt "autograd")))))
+      (check "pj-svg-wellformed" (and (fx> (car counts) 10) (fx= (cdr counts) 0)))
+      (check "pj-svg-escaped" (and (contains-p svg "&lt;script&gt;&amp;&quot;&#39;x") (not (contains-p svg "<script>&"))
+                                   (contains-p svg "t&lt;i&gt;tle &amp; &quot;q&quot;")))
+      (check "pj-json" (and (not (json-bad js)) (contains-p js "\"total\":4083768") (contains-p js "\"exit_code\":0")
+                            (contains-p js "\"name\":\"<script>&\\\"'x\"") (contains-p js "\"self\":null"))))))
+
+;; Malformed, empty and wrongly typed inputs return clean errors instead of raising.
+(def- test-errors ((fails (list str))) -> (list str)
+  (->> fails
+    (check "err-empty" (equal (errp (parse "")) "input is empty"))
+    (check "err-blank" (equal (errp (parse " \n\t\n")) "input is empty"))
+    (check "err-truncated" (contains-p (errp (parse "{\"profile\":[{\"fn\":\"a\"")) "malformed profile JSON"))
+    (check "err-empty-profile" (contains-p (errp (parse "{\"profile\":[]}")) "profile is empty"))
+    (check "err-neg-calls" (contains-p (errp (parse "{\"profile\":[{\"fn\":\"a\",\"calls\":-1,\"cycles\":1}]}")) "calls"))
+    (check "err-not-array" (contains-p (errp (parse "{\"profile\":{}}")) "not a JSON array"))
+    (check "err-no-fn" (contains-p (errp (parse "{\"profile\":[{\"calls\":1,\"cycles\":1}]}")) "fn"))
+    (check "err-not-profile" (contains-p (errp (prof/parse-format "profile-json" "{\"nope\":1}" (no-syms))) "no \"profile\""))
+    (check "err-garbage-pj" (contains-p (errp (prof/parse-format "profile-json" "hello" (no-syms))) "no {\"profile\""))
+    (check "err-folded-nocount" (contains-p (errp (parse "main;a")) "line 1"))
+    (check "err-folded-badcount" (contains-p (errp (parse "main;a x")) "line 1"))
+    (check "err-folded-huge" (contains-p (errp (parse "main;a 99999999999999999999")) "line 1"))
+    (check "err-folded-zero" (contains-p (errp (parse "main;a 0\n")) "no samples"))
+    (check "err-profile-text" (contains-p (errp (parse "PROFILE_TOP:\n  at main calls=x cycles=1\n")) "line 2"))
+    (check "err-trace" (contains-p (errp (parse "TRACE {\"fn\":\"a\",\"ns\":\n")) "TRACE"))
+    (check "err-perf-empty" (contains-p (errp (prof/parse-format "perf" "header only\n" (no-syms))) "no perf samples"))
+    (check "err-format" (contains-p (errp (prof/parse-format "xml" "a 1" (no-syms))) "unknown input format"))))
+
+;; --profile text and --trace parsing.
+(def- test-text-trace ((fails (list str))) -> (list str)
+  (let* ((pt (okp (parse "PROFILE_TOP:\n  at main calls=1 cycles=3432\n  at a;b c calls=1 cycles=12\n")))
+         (tr (okp (parse (cat "TRACE {\"fn\":\"leaf\",\"args\":\"(3)\",\"ret\":\"4\",\"ns\":391}\n"
+                              "TRACE {\"fn\":\"leaf\",\"args\":\"(4)\",\"ret\":\"5\",\"ns\":230}\n"
+                              "TRACE {\"fn\":\"mid\",\"args\":\"(3)\",\"ret\":\"9\",\"ns\":10085}\n")))))
+    (->> fails
+      (check "pt-rows" (and (not (null pt)) (equal (prof/profile-src pt) "alien-profile") (fx= (prof/frame-count pt) 2)))
+      (check "pt-spaces" (fx= (prof/row-total (row-of pt "a;b c")) 12))
+      (check "tr-agg" (let ((leaf (row-of tr "leaf"))) (and (fx= (prof/row-calls leaf) 2) (fx= (prof/row-total leaf) 621))))
+      (check "tr-unit" (and (not (null tr)) (equal (prof/profile-unit tr) "ns") (equal (prof/row-name (row0 tr)) "mid"))))))
+
+;; Folded stacks: self/total accounting with recursion, the interactive flamegraph and its escaping.
+(def- test-folded ((fails (list str))) -> (list str)
+  (let* ((p (okp (parse (folded-text))))
+         (svg (if (null p) "" (prof/render-svg p "fold" 1200 t (list "extra footer"))))
+         (svg2 (if (null p) "" (prof/render-svg p "fold" 1200 nil nil)))
+         (adv (okp (parse "main;<script>alert(1)</script>;]]>&x 5\nmain;\"q\" 'a' 3\n")))
+         (asvg (if (null adv) "" (prof/render-svg adv "adv" 900 t nil)))
+         (rt (okp (parse (if (null p) "" (prof/folded-text (prof/profile-with-gc p (list (cons "GC_COLLECTIONS" 2)))))))))
+    (->> fails
+      (check "fold-roundtrip" (and (not (null rt)) (fx= (prof/profile-total rt) 100) (fx= (prof/row-self (row-of rt "eval")) 40)
+                                   (equal (prof/profile-gc rt) (list (cons "GC_COLLECTIONS" 2)))))
+      (check "fold-flat-text-empty" (let ((fp (okp (parse (pj-text))))) (and (not (null fp)) (equal (prof/folded-text fp) ""))))
+      (check "fold-detect" (equal (prof/detect-format (folded-text)) "folded"))
+      (check "fold-hier" (and (not (null p)) (prof/profile-hier p) (fx= (prof/profile-total p) 100)))
+      (check "fold-top-self" (and (equal (prof/row-name (row0 p)) "eval") (fx= (prof/row-self (row0 p)) 40)))
+      (check "fold-recursion-once" (fx= (prof/row-total (row-of p "eval")) 40))
+      (check "fold-main" (and (fx= (prof/row-total (row-of p "main")) 100) (fx= (prof/row-self (row-of p "main")) 0)))
+      (check "fold-gc" (fx= (prof/row-self (row-of p "rt_gc_run")) 20))
+      (check "fold-svg-js" (fx> (car (xml-counts svg)) 20))
+      (check "fold-svg-script" (fx= (cdr (xml-counts svg)) 1))
+      (check "fold-svg-nojs" (fx= (cdr (xml-counts svg2)) 0))
+      (check "fold-svg-frames" (fx= (occurrences svg "<g class=\"fr\">" 0 0) 8))
+      (check "fold-svg-footer" (contains-p svg "extra footer"))
+      (check "fold-table" (let ((tt (if (null p) "" (prof/top-table p 15))))
+                            (and (contains-p tt "40.00") (contains-p tt "eval") (contains-p tt "gc"))))
+      (check "layout-prefix-names" (layout-ok "a-b;b;ab 1\nabc;abc 9\n" (list "<title>a-b&#10;1 samples, 10.00% of total</title>" "<title>abc&#10;9 samples, 90.00% of total</title>"
+                                                                        "<title>abc&#10;9 samples, 90.00% of total; self 9 (90.00%)</title>")))
+      (check "layout-self-left" (layout-ok "a;b 2\na;b;c 3\na;bc 5\n"
+                                  (list "<title>b&#10;5 samples, 50.00% of total; self 2 (20.00%)</title><rect x=\"10.00\""
+                                        "<title>c&#10;3 samples, 30.00% of total; self 3 (30.00%)</title><rect x=\"246.00\""
+                                        "<title>bc&#10;5 samples, 50.00% of total; self 5 (50.00%)</title><rect x=\"600.00\"")))
+      (check "adv-wellformed" (fx= (cdr (xml-counts asvg)) 1))
+      (check "adv-escaped" (and (contains-p asvg "&lt;script&gt;alert(1)&lt;/script&gt;") (contains-p asvg "]]&gt;&amp;x")
+                                (contains-p asvg "&quot;q&quot; &#39;a&#39;") (not (contains-p asvg "<script>alert")))))))
+
+;; True when the no-JS flamegraph of folded text contains every needle (exact tooltip and geometry fragments).
+(def- layout-ok ((text str) (needles (list str))) -> bool
+  (let ((p (okp (parse text))))
+    (and (not (null p)) (all-in (prof/render-svg p "t" 1200 nil nil) needles))))
+
+;; True when every needle occurs in s.
+(def- all-in ((s str) (needles (list str))) -> bool
+  (or (null needles) (and (contains-p s (car needles)) (all-in s (cdr needles)))))
+
+;; Differential profiles: ordering, signs, normalization, JSON and both SVG layouts.
+(def- test-diff ((fails (list str))) -> (list str)
+  (let* ((a (okp (parse "main;a 50\nmain;b 50\n")))
+         (b (okp (parse "main;a 80\nmain;b 20\nmain;c 100\n")))
+         (fa (okp (parse "{\"profile\":[{\"fn\":\"x\",\"calls\":1,\"cycles\":100},{\"fn\":\"y\",\"calls\":1,\"cycles\":10}]}")))
+         (fb (okp (parse "{\"profile\":[{\"fn\":\"x\",\"calls\":1,\"cycles\":50},{\"fn\":\"z\",\"calls\":2,\"cycles\":30}]}"))))
+    (if (or (null a) (null b) (null fa) (null fb))
+      (cons "diff-parse" fails)
+      (let* ((tab (prof/diff-table a b 15 nil))
+             (tabn (prof/diff-table a b 15 t))
+             (js (prof/diff-json a b 15 nil nil))
+             (svg (prof/render-diff-svg a b "diff" 1200 t nil nil))
+             (fsvg (prof/render-diff-svg fa fb "flat diff" 1200 t nil nil))
+             (ftab (prof/diff-table fa fb 15 nil)))
+        (->> fails
+          (check "diff-table-order" (and (contains-p tab "+100") (contains-p tab "new") (contains-p tab "regression") (contains-p tab "speedup")
+                                         (fx< (string-find tab "  c" 0) (string-find tab "-30" 0))))
+          (check "diff-normalized" (and (contains-p tabn "scaled") (contains-p tabn "-80") (contains-p tabn "-20.00%")))
+          (check "diff-json" (and (not (json-bad js)) (contains-p js "\"delta\":-30") (contains-p js "\"change\":\"new\"")))
+          (check "diff-svg" (and (fx= (cdr (xml-counts svg)) 1) (contains-p svg "grew (regression)")))
+          (check "diff-flat-svg" (and (fx> (car (xml-counts fsvg)) 5) (contains-p fsvg "gone") (contains-p fsvg "-50.00%")))
+          (check "diff-flat-table" (and (contains-p ftab "-50") (contains-p ftab "+30") (contains-p ftab "gone"))))))))
+
+;; perf script collapsing with and without a symbol table.
+(def- test-perf ((fails (list str))) -> (list str)
+  (let* ((tab (vec (cons 4653056 "bm-parse") (cons 4685824 "bm-count") (cons 4694016 "")))
+         (p (okp (prof/parse-format "auto" (perf-text) (prof/make-symtab "/tmp/mini" tab))))
+         (q (okp (parse (perf-text)))))
+    (->> fails
+      (check "perf-detect" (equal (prof/detect-format (perf-text)) "perf"))
+      (check "perf-samples" (and (not (null p)) (fx= (prof/profile-total p) 2)))
+      (check "perf-kernel" (and (fx= (prof/row-self (row-of p "asm_exc_page_fault_[k]")) 1)
+                                (equal (prof/classify "asm_exc_page_fault_[k]") "kernel")))
+      (check "perf-symbolized" (and (fx= (prof/row-total (row-of p "bm-parse")) 2) (fx= (prof/row-self (row-of p "bm-count")) 1)
+                                    (fx= (prof/row-total (row-of p "[alien-rt]")) 2)))
+      (check "perf-unsymbolized" (fx= (prof/row-total (row-of q "[unknown]")) 2)))))
+
+;; XML escaping and the well-formedness checker (accepting and rejecting cases).
+(def- test-xml ((fails (list str))) -> (list str)
+  (let ((fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+    (->> fails
+      (check "esc-specials" (equal (prof/xml-escape "<script>&\"'") "&lt;script&gt;&amp;&quot;&#39;"))
+      (check "esc-plain-identity" (equal (prof/xml-escape "bm-parse-list") "bm-parse-list"))
+      (check "esc-control" (equal (prof/xml-escape (cat "a" (bytes-byte 1) "b")) (cat "a" fffd "b")))
+      (check "esc-invalid-utf8" (equal (prof/xml-escape (cat "a" (bytes-byte 255) "b")) (cat "a" fffd "b")))
+      (check "esc-nonchar" (equal (prof/xml-escape (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))) fffd))
+      (check "esc-wellformed" (fx= (car (xml-counts (cat "<a t=\"" (prof/xml-escape (cat "<'\"&" (bytes-byte 2) (bytes-byte 200)))
+                                                           "\">" (prof/xml-escape "]]>") "</a>"))) 1))
+      (check "json-str" (equal (prof/json-str (cat "a\"b\\" (bytes-byte 10))) "\"a\\\"b\\\\\\u000a\""))
+      (check "xml-ok" (equal (xml-counts (cat "<?xml version=\"1.0\"?><!-- c --><a x=\"&amp;\" y='2'><![CDATA[<x>]]>"
+                                              "t&#38;&#x26;<b/><script>1</script></a>"))
+                             (cons 3 1)))
+      (check "xml-mismatch" (xml-bad "<a><b></a></b>"))
+      (check "xml-unquoted" (xml-bad "<a x=1/>"))
+      (check "xml-bad-entity" (xml-bad "<a>&bogus;</a>"))
+      (check "xml-two-roots" (xml-bad "<a/><b/>"))
+      (check "xml-dup-attr" (xml-bad "<a x='1' x='2'/>"))
+      (check "xml-empty" (xml-bad ""))
+      (check "xml-cdata-end" (xml-bad "<a>]]></a>"))
+      (check "xml-control" (xml-bad (cat "<a>" (bytes-byte 1) "</a>")))
+      (check "xml-lt-attr" (xml-bad "<a x=\"<\"/>"))
+      (check "xml-unclosed" (xml-bad "<a><b>")))))
+
+;; Option parsing for every mode, including clean usage errors.
+(def- test-cli ((fails (list str))) -> (list str)
+  (let* ((o1 (cli-ok (list "--in" "p.json" "--out" "f.svg" "--top" "5" "--json" "--title=T")))
+         (o2 (cli-ok (list "--diff" "a" "b" "--normalize" "--no-js" "--width" "800")))
+         (o3 (cli-ok (list "--run" "-O2" "--save" "s.txt" "--" "./bin" "--x"))))
+    (->> fails
+      (check "cli-in" (and (not (null o1)) (equal (prof/opts-mode o1) "in") (equal (prof/opts-inputs o1) (list "p.json"))
+                           (equal (prof/opts-out o1) "f.svg") (fx= (prof/opts-top o1) 5) (prof/opts-json o1)
+                           (equal (prof/opts-title o1) "T") (prof/opts-js o1)))
+      (check "cli-diff" (and (not (null o2)) (equal (prof/opts-inputs o2) (list "a" "b")) (prof/opts-normalize o2)
+                             (not (prof/opts-js o2)) (fx= (prof/opts-width o2) 800)))
+      (check "cli-run" (and (not (null o3)) (equal (prof/opts-mode o3) "run") (prof/opts-o2 o3)
+                            (equal (prof/opts-prog o3) (list "./bin" "--x")) (equal (prof/opts-save o3) "s.txt")))
+      (check "cli-help" (let ((h (cli-ok (list "--in" "x" "-h")))) (and (not (null h)) (equal (prof/opts-mode h) "help"))))
+      (check "cli-none" (cli-bad nil))
+      (check "cli-missing" (cli-bad (list "--in")))
+      (check "cli-top-range" (cli-bad (list "--top" "0" "--in" "x")))
+      (check "cli-width-range" (cli-bad (list "--width" "10" "--in" "x")))
+      (check "cli-two-modes" (cli-bad (list "--in" "a" "--diff" "a" "b")))
+      (check "cli-run-noprog" (cli-bad (list "--run")))
+      (check "cli-run-empty" (cli-bad (list "--run" "--")))
+      (check "cli-unknown" (cli-bad (list "--bogus")))
+      (check "cli-perf-in" (cli-bad (list "--in" "a" "--perf")))
+      (check "cli-dashdash" (cli-bad (list "--in" "a" "--" "x")))
+      (check "cli-diff-one" (cli-bad (list "--diff" "a")))
+      (check "cli-format" (cli-bad (list "--in" "a" "--format" "xml")))
+      (check "cli-usage" (contains-p (prof/usage-text) "--diff BEFORE AFTER")))))
+
+;; Parsed options, or nil.
+(def- cli-ok ((args (list str))) -> (? prof/Opts)
+  (match (prof/parse-cli args)
+    ((r/Ok o) o)
+    ((r/Err _e) nil)))
+
+;; True when parse-cli rejects args.
+(def- cli-bad ((args (list str))) -> bool
+  (match (prof/parse-cli args)
+    ((r/Ok _o) nil)
+    ((r/Err _e) t)))
+
+;; Little-endian u16 bytes.
+(def- le16 ((v i64)) -> str
+  (sub (bytes-u32 v) 0 2))
+
+;; n zero bytes.
+(def- zeros ((n i64)) -> str
+  (apply cat (rep (bytes-byte 0) n nil)))
+
+;; Synthetic 384-byte static ELF64 image at 0x400000 with closures, names, one export and two BTBL records.
+(def- fake-elf () -> str
+  (let ((base 4194304))
+    (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros 9) (le16 2) (le16 62) (bytes-u32 1)
+         (bytes-u64 (+ base 128)) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0) (le16 64) (le16 56) (le16 1) (le16 0)
+         (le16 0) (le16 0)
+         (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base) (bytes-u64 384) (bytes-u64 384)
+         (bytes-u64 4096)
+         (zeros 8) (zeros 64)
+         (bytes-u64 0) (bytes-u64 (+ base 128)) (bytes-u64 0) (bytes-u64 (+ base 160)) (bytes-u64 0) (bytes-u64 (+ base 176))
+         "alpha" (bytes-byte 0) "beta" (bytes-byte 0) "gamma" (bytes-byte 0) (zeros 7)
+         (bytes-u64 (+ base 251)) (bytes-u64 (+ base 224)) (bytes-u64 0)
+         (bytes-u64 0) (bytes-u64 1112817986) (bytes-u64 0)
+         (bytes-u64 (+ base 240)) (bytes-u64 (+ base 192)) (bytes-u64 2)
+         (bytes-u64 (+ base 246)) (bytes-u64 (+ base 208)) (bytes-u64 1)
+         (zeros 24))))
+
+;; BTBL symbolizer on the synthetic image, rejection of non-ELF input, and perf naming through it.
+(def- test-elf ((fails (list str))) -> (list str)
+  (let* ((img (fake-elf))
+         (tab (match (prof/elf-symtab img) ((r/Ok v) v) ((r/Err _e) (no-syms))))
+         (perf (cat "p 1 1.0: 1 cpu-clock:\n\t400082 [unknown] (/x/bin)\n\t4000aa [unknown] (/x/bin)\n"
+                    "\t400010 [unknown] (/x/bin)\n"))
+         (p (okp (prof/parse-format "perf" perf (prof/make-symtab "/x/bin" tab)))))
+    (->> fails
+      (check "elf-size" (fx= (len img) 384))
+      (check "elf-symtab" (equal tab (vec (cons 4194432 "alpha") (cons 4194464 "beta") (cons 4194480 "gamma") (cons 4194688 ""))))
+      (check "elf-not-elf" (match (prof/elf-symtab "hello") ((r/Ok _v) nil) ((r/Err e) (contains-p e "not an ELF"))))
+      (check "elf-no-btbl" (match (prof/elf-symtab (cat (sub img 0 288) (zeros 96))) ((r/Ok _v) nil) ((r/Err e) (contains-p e "BTBL"))))
+      (check "elf-perf-names" (and (fx= (prof/row-self (row-of p "alpha")) 1) (fx= (prof/row-total (row-of p "beta")) 1)
+                                   (fx= (prof/row-total (row-of p "[alien-rt]")) 1))))))
+
+;; img with the little-endian u64 at byte off replaced by v.
+(def- patch-u64 ((img str) (off i64) (v i64)) -> str
+  (cat (sub img 0 off) (bytes-u64 v) (sub img (+ off 8) (len img))))
+
+;; img with the little-endian u16 at byte off replaced by v.
+(def- patch-u16 ((img str) (off i64) (v i64)) -> str
+  (cat (sub img 0 off) (le16 v) (sub img (+ off 2) (len img))))
+
+;; True when elf-symtab returns (rather than raises) on img, with an error or a table.
+(def- elf-total ((img str)) -> bool
+  (match (prof/elf-symtab img)
+    ((r/Ok _v) t)
+    ((r/Err _e) t)))
+
+;; Number of symbol entries elf-symtab finds in img (-1 on error).
+(def- elf-count ((img str)) -> i64
+  (match (prof/elf-symtab img)
+    ((r/Ok v) (vec-len v))
+    ((r/Err _e) -1)))
+
+;; Review round 1, HIGH 1 and MEDIUM 7: counters are capped at 2^59 and sums saturate, formatting never negates the
+;; most negative fixnum, and mul-div stays exact whenever the true quotient fits.
+(def- test-overflow ((fails (list str))) -> (list str)
+  (let* ((cap 576460752303423488)
+         (minfx -1152921504606846976)
+         (two (cat "{\"profile\":[{\"fn\":\"a\",\"calls\":500000000000000000,\"cycles\":500000000000000000}]}\n"
+                   "{\"profile\":[{\"fn\":\"a\",\"calls\":500000000000000000,\"cycles\":500000000000000000}]}\n"
+                   "GC_COLLECTIONS=400000000000000000 PEAK_LIVE=7 ALLOC_BYTES=400000000000000000\n"
+                   "GC_COLLECTIONS=400000000000000000 PEAK_LIVE=9 ALLOC_BYTES=400000000000000000\n"))
+         (p2 (okp (parse two)))
+         (tr (okp (parse (cat "TRACE {\"fn\":\"f\",\"ns\":300000000000000000}\n" "TRACE {\"fn\":\"f\",\"ns\":300000000000000000}\n"
+                              "TRACE {\"fn\":\"f\",\"ns\":300000000000000000}\n")))))
+    (->> fails
+      (check "ovf-json-too-big" (contains-p (errp (parse "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":999999999999999999}]}")) "0..2^59"))
+      (check "ovf-json-calls-too-big" (contains-p (errp (parse "{\"profile\":[{\"fn\":\"a\",\"calls\":600000000000000000,\"cycles\":1}]}")) "0..2^59"))
+      (check "ovf-json-saturates" (and (not (null p2)) (fx= (prof/row-total (row-of p2 "a")) cap) (fx= (prof/row-calls (row-of p2 "a")) cap)))
+      (check "ovf-json-table" (and (not (null p2)) (contains-p (prof/top-table p2 5) "576,460,752,303,423,488")))
+      (check "ovf-json-summary" (and (not (null p2)) (not (json-bad (prof/summary-json p2 5 nil)))))
+      (check "ovf-gc-saturates" (and (not (null p2)) (equal (prof/profile-gc p2) (list (cons "GC_COLLECTIONS" cap) (cons "PEAK_LIVE" 9) (cons "ALLOC_BYTES" cap)))))
+      (check "ovf-gc-too-big-ignored" (equal (prof/parse-gc-stats "GC_COLLECTIONS=999999999999999999 MINOR=2\n") (list (cons "MINOR" 2))))
+      (check "ovf-text-too-big" (contains-p (errp (parse "PROFILE_TOP:\n  at main calls=1 cycles=999999999999999999\n")) "line 2"))
+      (check "ovf-trace-saturates" (and (not (null tr)) (fx= (prof/row-total (row-of tr "f")) cap) (fx= (prof/row-calls (row-of tr "f")) 3)))
+      (check "ovf-trace-too-big" (contains-p (errp (parse "TRACE {\"fn\":\"f\",\"ns\":999999999999999999}\n")) "0..2^59"))
+      (check "ovf-diff-saturated" (and (not (null p2)) (not (json-bad (prof/diff-json p2 p2 5 t nil))) (contains-p (prof/diff-table p2 p2 5 nil) "same")))
+      (check "fmt-min-fixnum" (and (equal (prof/fmt-num minfx) "-1,152,921,504,606,846,976") (equal (prof/fmt-cent minfx) "-11529215046068469.76")
+                                   (equal (prof/fmt-num 1152921504606846975) "1,152,921,504,606,846,975")))
+      (check "fmt-cent-small" (and (equal (prof/fmt-cent 0) "0.00") (equal (prof/fmt-cent 5) "0.05") (equal (prof/fmt-cent -5) "-0.05")
+                                   (equal (prof/fmt-cent 100) "1.00") (equal (prof/fmt-cent -12345) "-123.45")))
+      (check "mul-div-min" (and (fx= (prof/mul-div minfx 1 1) (- 0 cap)) (fx= (prof/mul-div minfx 10000 cap) -10000)))
+      (check "mul-div-exact" (and (fx= (prof/mul-div 2147483648 1073741824 8) 288230376151711744)
+                                  (fx= (prof/mul-div 1000000007 1000000009 7) 142857145142857151)
+                                  (fx= (prof/mul-div 123456789012 987654321098 1000003) 121932265339789866)
+                                  (fx= (prof/mul-div 576460752303423487 576460752303423487 576460752303423487) 576460752303423487)
+                                  (fx= (prof/mul-div 1000000000000000 1998000 1000000000000007) 1997999)
+                                  (fx= (prof/mul-div 576460752303423487 576460752303423486 576460752303423488) 576460752303423485)
+                                  (fx= (prof/mul-div 1099511627775 1099511627775 1099511627776) 1099511627774)))
+      (check "mul-div-saturates" (and (fx= (prof/mul-div 3 576460752303423487 2) cap) (fx= (prof/mul-div 999999999999 999999999999 3) cap)
+                                      (fx= (prof/mul-div 1099511627776 1073741824 15) cap))))))
+
+;; Review round 1, HIGH 2: crafted ELF64 header fields (huge e_phoff, p_offset, p_filesz or p_vaddr, a short
+;; e_phentsize, a header table past the end) never raise.
+(def- test-elf-crafted ((fails (list str))) -> (list str)
+  (let ((img (fake-elf)))
+    (->> fails
+      (check "elf-phoff-max" (and (elf-total (patch-u64 img 32 1152921504606846975)) (fx= (elf-count (patch-u64 img 32 1152921504606846975)) -1)))
+      (check "elf-phoff-wrap" (fx= (elf-count (patch-u64 img 32 1152921504606846970)) -1))
+      (check "elf-phoff-near-end" (fx= (elf-count (patch-u64 img 32 (- (len img) 10))) -1))
+      (check "elf-phoff-u64-max" (fx= (elf-count (patch-u64 img 32 -1)) -1))
+      (check "elf-offset-huge" (fx= (elf-count (patch-u64 img 72 1152921504606846975)) -1))
+      (check "elf-filesz-huge" (fx= (elf-count (patch-u64 img 96 1152921504606846975)) -1))
+      (check "elf-filesz-wrap" (fx= (elf-count (patch-u64 (patch-u64 img 72 8) 96 1152921504606846975)) -1))
+      (check "elf-vaddr-huge" (fx= (elf-count (patch-u64 img 80 1152921504606846900)) -1))
+      (check "elf-phentsize-short" (fx= (elf-count (patch-u16 img 54 8)) -1))
+      (check "elf-phnum-many" (fx= (elf-count (patch-u16 img 56 65535)) 4))
+      (check "elf-truncated" (and (elf-total (sub img 0 100)) (elf-total (sub img 0 63)) (elf-total (sub img 0 300))))
+      (check "elf-still-ok" (fx= (elf-count img) 4)))))
+
+;; Review round 1, MEDIUM 10/11 and the LOW findings: tolerant profile scanning, perf header and DSO handling,
+;; PROFILE_TOP section ends, stricter XML checks, the width clamp and --out - with --json.
+(def- test-review ((fails (list str))) -> (list str)
+  (let* ((real "{\"profile\":[{\"fn\":\"a\",\"calls\":2,\"cycles\":50}]}")
+         (mixed (okp (parse (cat "{\"msg\":\"profile loaded\",\"profile\":1}\n" real "\n{\"profile\":\"bogus\"}\n"))))
+         (pretty (okp (parse (cat "{\n  \"profile\": [\n    {\"fn\":\"p\",\"calls\":1,\"cycles\":5}\n  ]\n}\n"
+                                  "GC_COLLECTIONS=1 PEAK_LIVE=2 ALLOC_BYTES=3 MINOR=0 MAJOR=0 WEAK_SWEPT=0\n"))))
+         (tab (vec (cons 4194432 "alpha") (cons 4194464 "beta") (cons 4194480 "")))
+         (syms (prof/make-symtab "/x/bin" tab))
+         (hdr (okp (prof/parse-format "perf" (cat "   perf 1 [000] 1.0: 1 cpu-clock:\n\t400082 [unknown] (/x/bin)\n\n"
+                                                  "   perf 1 [000] 2.0: 1 cpu-clock:\n\t4000aa [unknown] (/x/bin)\n") syms)))
+         (dso (okp (prof/parse-format "perf" (cat "p 1 1.0: 1 cpu-clock:\n\t400082 [unknown] (/usr/lib/libc.so.6)\n\t400082 [unknown] (/x/bin)\n"
+                                                  "\t400082 [unknown] (/other/dir/bin)\n") syms)))
+         (pt (okp (parse "PROFILE_TOP:\n  at main calls=1 cycles=5\n\nBacktrace:\n  at xa-mod-process-import\n")))
+         (fp (okp (parse (folded-text)))))
+    (->> fails
+      (check "pj-skip-unrelated" (and (not (null mixed)) (fx= (prof/frame-count mixed) 1) (fx= (prof/row-total (row-of mixed "a")) 50)
+                                      (contains-p (string-join (prof/profile-notes mixed) " ") "ignored 2 line(s)")))
+      (check "pj-unrelated-only" (contains-p (errp (parse "{\"profile\":\"bogus\"}\n")) "not a JSON array"))
+      (check "pj-pretty-gc" (and (not (null pretty)) (fx= (prof/row-total (row-of pretty "p")) 5)
+                                 (equal (prof/profile-gc pretty) (list (cons "GC_COLLECTIONS" 1) (cons "PEAK_LIVE" 2) (cons "ALLOC_BYTES" 3)
+                                                                       (cons "MINOR" 0) (cons "MAJOR" 0) (cons "WEAK_SWEPT" 0)))))
+      (check "profile-line-p" (and (prof/profile-line-p real) (prof/profile-line-p "  GC_COLLECTIONS=1 X=2")
+                                   (not (prof/profile-line-p "{\"msg\":\"profile\"}")) (not (prof/profile-line-p "hello"))))
+      (check "perf-indented-header" (and (not (null hdr)) (fx= (prof/profile-total hdr) 2) (fx= (prof/row-self (row-of hdr "alpha")) 1)
+                                         (fx= (prof/row-self (row-of hdr "beta")) 1) (fx= (prof/frame-count hdr) 2)))
+      (check "perf-other-dso" (and (not (null dso)) (fx= (prof/row-total (row-of dso "[unknown]")) 1) (fx= (prof/row-total (row-of dso "alpha")) 1)
+                                   (fx= (prof/frame-count dso) 2)))
+      (check "perf-no-target" (let ((q (okp (prof/parse-format "perf" "p 1 1.0: 1 c:\n\t400082 [unknown] (/x/bin)\n" (prof/make-symtab "" tab)))))
+                                (fx= (prof/row-total (row-of q "[unknown]")) 1)))
+      (check "pt-section-end" (and (not (null pt)) (fx= (prof/frame-count pt) 1) (fx= (prof/row-total (row-of pt "main")) 5)))
+      (check "xml-hex-prefix" (xml-bad "<a>&#x0x20;</a>"))
+      (check "xml-upper-x" (xml-bad "<a>&#X20;</a>"))
+      (check "xml-hex-ok" (fx= (car (xml-counts "<a>&#x20;&#32;</a>")) 1))
+      (check "xml-comment-dashes" (and (xml-bad "<!-- a -- b --><a/>") (xml-bad "<a><!-- x ---></a>") (fx= (car (xml-counts "<a><!----></a>")) 1)))
+      (check "xml-end-tag-space" (and (xml-bad "<a></ a>") (fx= (car (xml-counts "<a></a >")) 1)))
+      (check "xml-prefixed-script" (equal (xml-counts "<svg:svg xmlns:svg=\"u\"><svg:script>1</svg:script><SCRIPT/></svg:svg>") (cons 3 2)))
+      (check "width-clamp" (and (not (null fp)) (let ((sv (prof/render-svg fp "t" 5 nil nil)))
+                                                  (and (fx> (car (xml-counts sv)) 5) (not (contains-p sv "width=\"-")) (contains-p sv "width=\"400\"")))))
+      (check "width-clamp-flat" (let ((q (okp (parse real)))) (and (not (null q)) (not (contains-p (prof/render-svg q "t" -50 nil nil) "=\"-")))))
+      (check "width-clamp-diff" (and (not (null fp)) (not (contains-p (prof/render-diff-svg fp fp "t" 0 nil nil nil) "width=\"-"))))
+      (check "cli-out-dash-json" (cli-bad (list "--in" "x" "--out" "-" "--json"))))))
+
+;; n distinct KEY=1 tokens for a crafted --gc-stats line.
+(def- gc-key-tokens ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ") (gc-key-tokens (fx+ i 1) n (cons (cat "K" (str i) "=1") acc))))
+
+;; n distinct attributes of one start tag.
+(def- attr-tokens ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ") (attr-tokens (fx+ i 1) n (cons (cat "a" (str i) "=\"1\"") acc))))
+
+;; fake-elf with the beta BTBL record's name pointer moved to k appended 'A' bytes ending in a NUL (the PT_LOAD segment
+;; grown to cover them), probing the 4096-byte name limit and the bounded name scan.
+(def- long-name-elf ((k i64)) -> str
+  (let* ((base 4194304)
+         (sz (+ 385 k))
+         (img (patch-u64 (patch-u64 (patch-u64 (fake-elf) 96 sz) 104 sz) 336 (+ base 384))))
+    (cat img (string-join (rep "A" k nil) "") (bytes-byte 0))))
+
+;; Name of the symbol table entry starting at addr in img ("<none>" when absent or on error).
+(def- sym-name-at ((img str) (addr i64)) -> str
+  (match (prof/elf-symtab img)
+    ((r/Ok v) (sym-find v addr 0))
+    ((r/Err _e) "<none>")))
+
+;; Name stored for addr in a symbol vector from index i ("<none>" when absent).
+(def- sym-find ((v (vec (pair i64 str))) (addr i64) (i i64)) -> str
+  (cond
+    ((fx>= i (vec-len v)) "<none>")
+    ((fx= (car (at v i)) addr) (cdr (at v i)))
+    (t (sym-find v addr (fx+ i 1)))))
+
+;; Opus-3 round 24: C1 controls never reach any output, a GC line with 40,000 names neither overflows the stack nor
+;; keeps more than 64 counters, a byte order mark is ignored, frame rectangles nest exactly (so click-to-zoom keeps
+;; every child), diffs refuse mixed weight units, xml-check indexes attribute names, and ELF names keep their limit.
+(def- test-r24 ((fails (list str))) -> (list str)
+  (let* ((csi (cat (bytes-byte 194) (bytes-byte 155)))
+         (osc (cat (bytes-byte 194) (bytes-byte 157)))
+         (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+         (cp (okp (parse (cat "main;a" csi "31mb;x" osc "52 5\nmain;n" nbsp "b 3\n"))))
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (bj (okp (parse (cat bom "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5}]}\n"))))
+         (bf (okp (parse (cat bom "main;a 5\n"))))
+         (gc (prof/parse-gc-stats (cat "GC_COLLECTIONS=1 " (gc-key-tokens 0 40000 nil) " PEAK_LIVE=7\nGC_COLLECTIONS=2\n")))
+         (geo (okp (parse "a 2\nb 3\nb;c 1\nd 1\n")))
+         (gsvg (if (null geo) "" (prof/render-svg geo "t" 1201 nil nil)))
+         (fa (okp (parse "{\"profile\":[{\"fn\":\"x\",\"calls\":1,\"cycles\":100}]}")))
+         (tr (okp (parse "TRACE {\"fn\":\"x\",\"ns\":7}\n")))
+         (fo (okp (parse "main;x 3\n"))))
+    (->> fails
+      (check "r24-c1-rows" (and (not (null cp)) (equal (prof/row-name (row-of cp "a?31mb")) "a?31mb")
+                                (equal (prof/row-name (row-of cp "x?52")) "x?52")
+                                (equal (prof/row-name (row-of cp (cat "n" nbsp "b"))) (cat "n" nbsp "b"))))
+      (check "r24-c1-outputs" (and (not (null cp))
+                                   (let ((all (cat (prof/top-table cp 10) (prof/summary-json cp 10 nil) (prof/render-svg cp "t" 900 t nil)
+                                                   (prof/folded-text cp))))
+                                     (and (not (contains-p all csi)) (not (contains-p all osc)) (contains-p all nbsp)))))
+      (check "r24-gc-cap" (and (fx= (length gc) 64) (equal (car gc) (cons "GC_COLLECTIONS" 3))
+                               (equal (car (car (cdr gc))) "K0") (not (contains-p (prof/gc-summary gc) "peak_live"))))
+      (check "r24-bom-json" (and (not (null bj)) (fx= (prof/frame-count bj) 1) (fx= (prof/row-total (row-of bj "a")) 5)))
+      (check "r24-bom-folded" (and (not (null bf)) (fx= (prof/row-total (row-of bf "main")) 5) (equal (prof/detect-format (cat bom "{\"profile\":[]}")) "profile-json")))
+      (check "r24-bom-xml" (equal (xml-counts (cat bom "<a/>")) (cons 1 0)))
+      (check "r24-zoom-nesting" (and (contains-p gsvg "<rect x=\"347.42\" y=\"80\" width=\"674.86\"")
+                                     (contains-p gsvg "<rect x=\"853.57\" y=\"64\" width=\"168.71\"")))
+      (check "r24-diff-units" (and (not (null fa)) (not (null tr)) (not (null fo)) (equal (prof/diff-mismatch fa fa) "")
+                                   (equal (prof/diff-mismatch fo fo) "") (contains-p (prof/diff-mismatch fa fo) "different weight units")
+                                   (contains-p (prof/diff-mismatch fa tr) "alien-trace in ns")))
+      (check "r24-xml-many-attrs" (and (equal (xml-counts (cat "<a " (attr-tokens 0 3000 nil) "/>")) (cons 1 0))
+                                       (xml-bad (cat "<a " (attr-tokens 0 3000 nil) " a1500=\"2\"/>"))))
+      (check "r24-xml-script-attrs"
+        (and (equal (xml-counts (cat "<svg xmlns:xlink=\"x\" onload=\"f()\"><a xlink:href=\" jav&#x09;ascript:alert(1)\"/>"
+                                     "<set attributeName=\"href\" to=\"&#106;avascript:1\"/><g ONCLICK='y'/>"
+                                     "<a href=\"VBScript:x\"/><script>1</script></svg>"))
+                    (cons 6 6))
+             (equal (xml-counts "<svg><a href=\"#frame\"/><a href=\"https://x/javascript-guide\"/><g class=\"fr\" one-of=\"2\"/></svg>")
+                    (cons 4 0))))
+      (check "r24-elf-name-limit" (and (fx= (len (sym-name-at (long-name-elf 4096) 4194464)) 4096)
+                                       (equal (sym-name-at (long-name-elf 4097) 4194464) "")
+                                       (equal (sym-name-at (long-name-elf 9000) 4194432) "alpha"))))))
+
+;; Integer formatting and overflow-free scaling.
+(def- test-numbers ((fails (list str))) -> (list str)
+  (->> fails
+    (check "fmt-num" (and (equal (prof/fmt-num 0) "0") (equal (prof/fmt-num 1234567) "1,234,567") (equal (prof/fmt-num -1000) "-1,000")
+                          (equal (prof/fmt-num 999) "999")))
+    (check "fmt-cent" (and (equal (prof/fmt-cent 5) "0.05") (equal (prof/fmt-cent -150) "-1.50") (equal (prof/fmt-cent 1234) "12.34")))
+    (check "fmt-bytes" (and (equal (prof/fmt-bytes 10909056) "10.40 MiB") (equal (prof/fmt-bytes 512) "512 B")))
+    (check "mul-div-big" (and (fx= (prof/mul-div 576460752303423487 10000 576460752303423487) 10000)
+                              (fx= (prof/mul-div 1 10000 3) 3333) (fx= (prof/mul-div -5 100 10) -50) (fx= (prof/mul-div 5 100 0) 0)
+                              (fx= (prof/mul-div 50 300000000000000000 100000000000000000) 150)
+                              (fx= (prof/mul-div 1000000000000000 1998000 1000000000000000) 1998000)
+                              (fx= (prof/mul-div 576460752303423487 1998000 576460752303423487) 1998000)
+                              (fx= (prof/mul-div 288230376151711744 576460752303423487 1) 576460752303423488)))
+    (check "parse-uint" (and (fx= (prof/parse-uint "0042") 42) (fx= (prof/parse-uint "") -1) (fx= (prof/parse-uint "1x") -1)
+                             (fx= (prof/parse-uint "1234567890123456789") -1)))
+    (check "split-lines" (equal (prof/split-lines "a\r\nb\n\nc\n") (list "a" "b" "" "c")))))
+
+;; Lowercase hex of the first k bytes of s.
+(def- hex-prefix ((s str) (i i64) (k i64) (acc (list str))) -> str
+  (if (fx>= i k)
+    (string-join (reverse acc) "")
+    (let ((b (byte s i))
+          (d "0123456789abcdef"))
+      (hex-prefix s (fx+ i 1) k (cons (cat (sub d (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub d (fxand b 15) (fx+ (fxand b 15) 1))) acc)))))
+
+;; SHA-256 prefix over every rendered artifact (SVGs, tables, JSON, folded text), so callers can require byte-identical
+;; output across -O1, -O2, GC64K, alien-eval and AArch64.
+(def- render-digest () -> str
+  (let* ((p (okp (parse (folded-text))))
+         (q (okp (parse (pj-text)))))
+    (if (or (null p) (null q))
+      "missing"
+      (hex-prefix (sha256 (cat (prof/render-svg p "fold" 1200 t nil) (prof/render-svg q "pj" 1000 nil nil)
+                               (prof/render-diff-svg p p "d" 900 t t nil) (prof/render-diff-svg q q "fd" 900 nil nil nil)
+                               (prof/top-table p 15) (prof/top-table q 15) (prof/summary-json q 10 nil)
+                               (prof/diff-table q q 5 nil) (prof/diff-json p p 5 t nil) (prof/folded-text p)))
+        0 8 nil))))
+
+;; Runs every group and reports the first failures, or the pass marker followed by the render digest.
+(def main () -> str
+  (let ((fails (->> nil
+                 test-json
+                 test-profile-json
+                 test-errors
+                 test-text-trace
+                 test-folded
+                 test-diff
+                 test-perf
+                 test-xml
+                 test-cli
+                 test-elf
+                 test-numbers
+                 test-overflow
+                 test-elf-crafted
+                 test-review
+                 test-r24)))
+    (if (null fails) (cat "PROF_TESTS_PASSED " (render-digest)) (cat "FAIL: " (string-join (reverse fails) ", ")))))

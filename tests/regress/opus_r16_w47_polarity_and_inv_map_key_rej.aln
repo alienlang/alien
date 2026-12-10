@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 MEDIUM-5 (Opus R16): `xa-gtyp-tvar-walk` inferred the variance of a generic struct's type parameters,
+;; and it pushed a `map` key, a `pair`, a `tuple` and a `future` argument with the enclosing polarity, marking
+;; those parameters COVARIANT. `xa-gtyp-inv-mode-at` holds every one of those positions invariant, so a
+;; `(map A i64)` field must make `A` invariant: widening the key of a live map to `(or i64 str)` would let
+;; lookups compare a key type the map was never built for.
+(struct (KeyBox A) (m (map A i64)))
+
+(def bad ((b (KeyBox i64))) -> (KeyBox (or i64 str)) b)
+
+(def main () -> i64 0)

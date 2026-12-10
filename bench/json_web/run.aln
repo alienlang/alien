@@ -1,0 +1,214 @@
+#!/usr/bin/env alien-run
+;;; Usage: ./bench/json_web/run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS] [WORK,...]
+;;; Cross-language JSON / JSONL / JSON-RPC / SSE / JWT / SemVer / glob benchmark: every arm is verified against the
+;;; pinned full SHA-256 of its output before timing, then all arms run interleaved, pinned to one CPU.
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
+
+(struct Arm (name str) (args (list str)) (version str) (alien bool) (works (list str)))
+(struct Work (name str) (fixture str) (in-hash str) (out-hash str) (sig str))
+(struct Sample (wall i64) (cpu i64) (rss i64) (inproc i64))
+
+;; Every workload in matrix order.
+(def- all-works () -> (list str)
+  (list "json" "sjson" "jsonl" "jsonrpc" "sse" "jwt-hs256" "jwt-eddsa" "semver" "glob"))
+
+;; Reads the pinned fixture and output digests for the selected workloads.
+(def- load-works ((gold any) (names (list str))) -> (list Work)
+  (if (null names) nil
+    (let ((g (json/jget-map gold (car names) nil)))
+      (if (null g) (error (cat "unknown workload " (car names)))
+        (cons (make-work (car names) (json/jget-str g "fixture" "") (json/jget-str g "input_sha256" "")
+                         (json/jget-str g "output_sha256" "") (json/jget-str g "sample" ""))
+              (load-works gold (cdr names)))))))
+
+;; Requires success; the caller decides whether stderr matters.
+(def- checked ((argv (list str)) (label str)) -> (tuple i64 str str) !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) r (error (cat label ": " (at r 2) " " (at r 1))))))
+
+;; Stdout as a trimmed scalar.
+(def- stdout ((r (tuple i64 str str))) -> str (s/trim (at r 1)))
+
+;; Uses an exact path for interpreters so wrappers never sit inside a timed process.
+(def- locate ((tool str)) -> str (!fs-ro !exec)
+  (if (= (byte tool 0) 47)
+    (if (sh/exec-p tool) tool "")
+    (let ((p (sh/which tool))) (if p p ""))))
+
+;; Fails with a skip-style message when a required measurement tool is missing.
+(def- need ((tool str)) -> str (!fs-ro !exec)
+  (let ((p (locate tool)))
+    (if (equal p "") (error (cat "[SKIP] json_web bench: " tool " not found")) p)))
+
+;; First line of a tool banner, with no installation path.
+(def- version ((bin str) (opt str)) -> str !exec
+  (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+
+;; Builds one standard-library comparator; module downloads stay disabled for Go.
+(def- compiled ((name str) (tool str) (src str) (dir str) (works (list str))) -> (list Arm) (!io !fs-ro !exec)
+  (let ((bin (locate tool)) (out (cat dir "/" name)))
+    (if (equal bin "") (progn (print (cat "[SKIP] " name ": " tool " not found")) nil)
+      (let* ((go? (equal name "go"))
+             (argv (cond ((equal name "c") (list bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"))
+                         (go? (list "/usr/bin/env" "GOENV=off" "GOTOOLCHAIN=local" "GOFLAGS=" "GOPROXY=off" "GOSUMDB=off"
+                                    "GO111MODULE=off" "CGO_ENABLED=0" (cat "GOCACHE=" dir "/go-cache") bin "build" "-p" "4"))
+                         (t (list bin "--edition=2021" "-O" "-D" "warnings")))))
+        (checked (append argv (list "-o" out src)) (cat name " build"))
+        (list (make-arm name (list out) (version bin (if go? "version" "--version")) nil works))))))
+
+;; Lists an interpreter arm, or prints an explicit skip when the interpreter is absent.
+(def- interpreted ((name str) (tool str) (args (list str)) (works (list str))) -> (list Arm) (!io !fs-ro !exec)
+  (if (equal (locate tool) "") (progn (print (cat "[SKIP] " name ": " tool " not found")) nil)
+    (list (make-arm name (cons tool args) (version tool "--version") nil works))))
+
+;; Builds the current Alien driver and every comparator, optionally adding a caller-built reference driver.
+(def- arms ((root str) (src str) (dir str) (before str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((alien (need (cat root "/build/alien"))) (native (cat dir "/alien"))
+         (json-only (list "json" "sjson" "jsonl")))
+    (checked (list alien "--lib-dir" (cat root "/lib") "--caps" "io,fs" "-O2" "--file" (cat src "/driver.aln") "--bin" native)
+             "Alien driver build")
+    (append (if (equal before "-") nil
+              (list (make-arm "alien-before" (list (need (sh/abs-path before))) "external -O2" t (all-works))))
+            (list (make-arm "alien" (list native) "-O2" t (all-works)))
+            (compiled "c" "gcc" (cat src "/baseline.c") dir json-only)
+            (compiled "rust" "rustc" (cat src "/baseline.rs") dir json-only)
+            (compiled "go" "go" (cat src "/baseline.go") dir (all-works))
+            (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")) (all-works))
+            (interpreted "python" "/usr/bin/python3" (list "-I" (cat src "/baseline.py"))
+                         (list "json" "sjson" "jsonl" "jsonrpc" "sse" "jwt-hs256" "semver" "glob")))))
+
+;; Leaves timeouts, affinity and environment setup outside the wait4 measurement.
+(def- pinned ((cpu str) (argv (list str)) (alloc bool)) -> (list str)
+  (append (list "/usr/bin/env" "-u" "NODE_OPTIONS" "-u" "ALIEN_PROFILE" "-u" "ALIEN_PROFILE_JSON" "-u" "ALIEN_GC_STATS"
+                "LC_ALL=C" "GOMAXPROCS=1" (if alloc "ALIEN_GC_STATS=1" "ALIEN_GC_STATS=0")
+                "/usr/bin/timeout" "-k" "2" "300" "/usr/bin/taskset" "-c" cpu) argv))
+
+;; Writes the complete output once and requires the pinned full SHA-256 before any timed sample.
+(def- precheck ((a Arm) (w Work) (input str) (path str) (cpu str)) -> bool (!fs-ro !exec)
+  (checked (pinned cpu (append (arm-args a) (list (work-name w) input path)) nil) (cat (arm-name a) "/" (work-name w) " verify"))
+  (if (equal (work-out-hash w) (s/bytes-to-hex (sha256 (read-file path)))) t
+    (error (cat (arm-name a) " output SHA-256 mismatch for " (work-name w)))))
+
+;; One timed process: wall/CPU/RSS from wait4, the sampled output signature and in-process ns from stdout.
+(def- measure ((a Arm) (w Work) (input str) (timer str) (stats str) (cpu str)) -> Sample (!fs-ro !exec)
+  (let* ((cmd (append (list timer stats) (arm-args a) (list (work-name w) input)))
+         (out (s/split-ws (stdout (checked (pinned cpu cmd nil) (cat (arm-name a) "/" (work-name w) " measure")))))
+         (words (s/split-ws (read-file stats)))
+         (wall (s/parse-uint (car words))) (user (s/parse-uint (cadr words)))
+         (sys (s/parse-uint (nth 2 words))) (rss (s/parse-uint (nth 3 words)))
+         (inproc (s/parse-uint (list-head-or (cdr out) ""))))
+    (if (and (= (len words) 4) (= (len out) 2) (equal (car out) (work-sig w)) (numberp wall) (> wall 0)
+             (numberp user) (numberp sys) (numberp rss) (> rss 0) (numberp inproc))
+      (make-sample wall (+ user sys) rss inproc)
+      (error (cat (arm-name a) "/" (work-name w) ": invalid timing or result signature")))))
+
+;; Reads the Alien runtime's cumulative allocation counter in a separate, untimed invocation.
+(def- alloc-bytes ((a Arm) (w Work) (input str) (cpu str)) -> any !exec
+  (if (not (arm-alien a)) nil
+    (let* ((r (checked (pinned cpu (append (arm-args a) (list (work-name w) input)) t) "allocation probe"))
+           (err (at r 2)) (p (string-find err "ALLOC_BYTES=" 0)))
+      (if (fx< p 0) (error "missing ALLOC_BYTES in Alien stderr")
+        (let* ((s0 (fx+ p 12)) (e (string-find err " " s0))
+               (n (s/parse-uint (s/trim (sub err s0 (if (fx< e 0) (len err) e))))))
+          (if (numberp n) n (error "invalid allocation sample")))))))
+
+;; Takes one sample of each eligible arm in a serial round.
+(def- round ((as (list Arm)) (w Work) (input str) (timer str) (stats str) (cpu str) (rows (map str any)))
+           -> (map str any) (!fs-ro !exec)
+  (if (null as) rows
+    (let* ((a (car as)) (key (arm-name a)) (sample (measure a w input timer stats cpu)))
+      (round (cdr as) w input timer stats cpu (put rows key (cons sample (get-or rows key nil)))))))
+
+;; Rotates the starting arm every round.
+(def- rounds ((as (list Arm)) (w Work) (input str) (timer str) (stats str) (cpu str) (n i64) (rows (map str any)))
+            -> (map str any) (!fs-ro !exec)
+  (if (= n 0) rows
+    (rounds (append (cdr as) (list (car as))) w input timer stats cpu (- n 1) (round as w input timer stats cpu rows))))
+
+;; Projects one metric from every sample.
+(def- sample-values ((f (fn (Sample) i64)) (xs (list Sample))) -> (list i64)
+  (if (null xs) nil (cons (funcall f (car xs)) (sample-values f (cdr xs)))))
+
+;; Median of one metric.
+(def- median ((f (fn (Sample) i64)) (xs (list Sample))) -> i64
+  (b/median-i64 (sample-values f xs)))
+
+;; Per-arm medians plus the raw wall and in-process series for noisy-host runs.
+(def- rows ((as (list Arm)) (w Work) (input str) (cpu str) (samples (map str any))) -> (list any) !exec
+  (if (null as) nil
+    (let* ((a (car as)) ((xs (list Sample)) (get samples (arm-name a))))
+      (cons (map "arm" (arm-name a) "version" (arm-version a) "wall_ns" (median sample-wall xs)
+                 "cpu_us" (median sample-cpu xs) "max_rss_kib" (median sample-rss xs) "inproc_ns" (median sample-inproc xs)
+                 "wall_samples_ns" (apply vec (sample-values sample-wall (reverse xs)))
+                 "inproc_samples_ns" (apply vec (sample-values sample-inproc (reverse xs)))
+                 "alloc_bytes" (alloc-bytes a w input cpu))
+            (rows (cdr as) w input cpu samples)))))
+
+;; Arms implementing a workload, in matrix order; the rest are listed as skips.
+(def- eligible ((as (list Arm)) (w str)) -> (list Arm)
+  (cond ((null as) nil)
+        ((member w (arm-works (car as))) (cons (car as) (eligible (cdr as) w)))
+        (t (eligible (cdr as) w))))
+
+;; Full output verification of every eligible arm, finished before any timing.
+(def- verify-all ((as (list Arm)) (w Work) (p str) (input str) (cpu str)) -> bool (!fs-ro !exec)
+  (if (null as) t
+    (and (precheck (car as) w input (cat p "." (arm-name (car as))) cpu) (verify-all (cdr as) w p input cpu))))
+
+;; One median wall time in ms with one decimal.
+(def- ms ((ns i64)) -> str
+  (cat (str (fx/ ns 1000000)) "." (str (fxmod (fx/ ns 100000) 10))))
+
+;; Prints one summary line per arm: process wall, in-process library time and peak RSS.
+(def- report ((w str) (rs (list any))) -> bool !io
+  (if (null rs) t
+    (let ((r (car rs)))
+      (print (cat "  " w " " (s/pad-right (get r "arm") 13 " ") " wall " (s/pad-left (ms (get r "wall_ns")) 8 " ") " ms  in-process "
+                  (s/pad-left (ms (get r "inproc_ns")) 8 " ") " ms  rss " (str (fx/ (get r "max_rss_kib") 1024)) " MiB"))
+      (report w (cdr rs)))))
+
+;; Verifies, then times, one byte-pinned workload.
+(def- one-work ((as0 (list Arm)) (w Work) (dir str) (timer str) (cpu str) (n i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((input (cat dir "/" (work-fixture w))) (target (cat dir "/verify." (work-name w)))
+         (as (eligible as0 (work-name w))))
+    (if (not (equal (work-in-hash w) (s/bytes-to-hex (sha256 (read-file input))))) (error "fixture SHA-256 mismatch") nil)
+    (print (cat "[RUN] " (work-name w) " (" (str (sh/file-size input)) " input bytes, " (str (length as)) " arms)"))
+    (verify-all as w target input cpu)
+    (let* ((samples (rounds as w input timer (cat dir "/stats") cpu n (map)))
+           (rs (rows as w input cpu samples)))
+      (report (work-name w) rs)
+      (map "workload" (work-name w) "input_bytes" (sh/file-size input) "input_sha256" (work-in-hash w)
+           "output_sha256" (work-out-hash w) "arms" (apply vec rs)))))
+
+;; Runs the workloads in order.
+(def- suite ((ws (list Work)) (as (list Arm)) (dir str) (timer str) (cpu str) (n i64)) -> (list any) (!io !fs-ro !exec)
+  (if (null ws) nil (cons (one-work as (car ws) dir timer cpu n) (suite (cdr ws) as dir timer cpu n))))
+
+;; Generates fixtures in a fresh scratch child, verifies and times every arm, and writes results.json there.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv))) (cpu (car args)) (base (cadr args))
+         (before (list-head-or (cddr args) "-")) (n (s/parse-uint (list-head-or (cdr (cddr args)) "9")))
+         (only (list-head-or (cddr (cddr args)) ""))
+         (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src))))
+    (if (not (and (stringp cpu) (numberp (s/parse-uint cpu)) (stringp base) (numberp n) (<= 9 n) (<= n 101)))
+      (error "usage: run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS (9..101)] [WORK,...]") nil)
+    (let* ((runner (need (cat root "/build/alien-run")))
+           (tools (list (need "/usr/bin/env") (need "/usr/bin/timeout") (need "/usr/bin/taskset")))
+           (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/json_web.XXXXXXXX")) "scratch directory")))
+           (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime"))
+           (decoded (json/decode (read-file (cat src "/goldens.json"))))
+           (gold (if (eq (car decoded) 'ok) (cdr decoded) (error "goldens.json is not valid JSON")))
+           (ws (load-works gold (if (equal only "") (all-works) (s/split-char only 44)))))
+      (checked (append (list (nth 2 tools) "-c" cpu) (list (need "true"))) "CPU affinity")
+      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
+      (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation")
+      (let* ((as (arms root src dir before)) (start (stdout (checked (list uptime) "uptime")))
+             (body (suite ws as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
+             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n "workloads" (apply vec body)))
+             (out (cat dir "/results.json")))
+        (write-file out (cat (json/encode-pretty result) "\n"))
+        (print (cat "[OK] Wrote " out))
+        0))))

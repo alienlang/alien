@@ -1,0 +1,2214 @@
+;;; xa_air_eval.aln -- Pure-ALIEN Standalone Reference Interpreter for AIR-H and AIR-L
+;;;
+;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO non-tail self-recursion.
+;;; Disjoint xaire-* namespace + single exported entrypoint (def xa-cli-main () (!io !fs-ro) ...).
+;;; Implements AIR v0.4 (§3-§6, §8, §12): AIR-H, AIR-L, O(1) tail-call frame replacement,
+;;; dynamic cross-function h.catch-ret with MV forwarding, generational h.arena.enter/exit,
+;;; exact 61-bit/64-bit integer arithmetic, IEEE-754 f64/f32/fma/INT64_MIN, atomics, SIMD,
+;;; and --check-facts dynamic fact verification.
+
+;;; ============================================================================
+;;; Type Aliases
+;;; ============================================================================
+
+;; Homogeneous list of strings (formatted tokens, function order, CLI args).
+(type xaae-str-list (list str))
+
+;; Homogeneous list of fixnum integers (0..255 byte lists, kind metadata, unpacked float parts).
+(type xaae-int-list (list i64))
+
+;; Set of exited/dead arena generation ids (`gen -> bool`).
+(type xaae-gen-set (map i64 bool))
+
+;; Map from virtual addresses to fixnum metadata (arena generation ids or allocation byte sizes).
+(type xaae-int-map (map i64 i64))
+
+;; Sparse word-addressed virtual memory and Thread Context slot map (`addr/offset -> word/val`).
+(type xaae-mem-map (map i64 any))
+
+;; String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
+(type xaae-str-map (map str any))
+
+;; Runtime SSA environment mapping string var names and symbol MV-count tags to values.
+(type xaae-env-map (map any any))
+
+;; Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
+(type xaae-arena-stack (list (pair i64 i64)))
+
+;; Explicit tail-recursive formatter stack of `(0 . literal-str)` and `(1 . runtime-val)` entries.
+(type xaae-fmt-stk (list (pair i64 any)))
+
+;; Parser result pair `(t . value)` on success or `(nil . error-msg)` on failure.
+(type xaae-parse-res (pair bool any))
+
+;; Homogeneous list of key-value or element pairs.
+(type (xaae-pair-list a b) (list (pair a b)))
+
+;; Unary predicate function type.
+(type (xaae-pred a) (fn (a) bool))
+
+;; Homogeneous list of arbitrary runtime or AST values.
+(type xaae-any-list (list any))
+
+;; Homogeneous flat vector of arbitrary runtime or AST values.
+(type xaae-any-vec (vec any))
+
+;; Self-test case outcome #(name passed-p got-str expected-str).
+(type xaae-st-result (tuple str bool str str))
+
+;; List of recorded self-test case outcomes.
+(type xaae-st-list (list xaae-st-result))
+
+;;; ============================================================================
+;;; Section 1: Macros, Constants, List/Map Helpers, 61-bit & 64-bit Arithmetic
+;;; ============================================================================
+
+;; Recursively expands `xaire-ok*` bindings into nested `(bind (ok v ...) ...)` short-circuit guards.
+(def- xaire-expand-ok* (bnds body ogs idx)
+  (if (null bnds)
+    (if (null (cdr body)) (car body) (cons 'progn body))
+    (let* ((b (car bnds))
+           (lhs (car b))
+           (expr (cadr b))
+           (ok-sym (sym (cat (str ogs) "_" (str idx))))
+           (rest (xaire-expand-ok* (cdr bnds) body ogs (+ idx 1))))
+      (if (pairp lhs)
+        `(bind ,(cons ok-sym lhs) ,expr
+           (if (null ,ok-sym) (values nil ,(car lhs)) ,rest))
+        `(bind (,ok-sym ,lhs) ,expr
+           (if (null ,ok-sym) (values nil ,lhs) ,rest))))))
+
+;; Threads `(values ok val)` computations sequentially, short-circuiting on `(null ok)` with `(values nil val)`.
+(defmacro xaire-ok* (bindings &rest body)
+  (xaire-expand-ok* bindings body `ok# 0))
+
+;; Expands to the standard interpreter trap multi-value `(values nil (list 'trap kind msg))`.
+(defmacro xaire-trap (kind msg)
+  `(values nil (list 'trap ,kind ,msg)))
+
+;; Guards an exact argument count for runtime routine `rname`, trapping with canonical arity wording on mismatch.
+(defmacro xaire-req-arity (n rname vals &rest body)
+  (let* ((suffix (if (= n 1) " expects 1 arg" (cat " expects " (cat (str n) " args"))))
+         (msg (if (stringp rname) (cat rname suffix) `(cat ,rname ,suffix)))
+         (then-expr (if (null (cdr body)) (car body) (cons 'progn body))))
+    `(if (= (xaire-list-len ,vals) ,n)
+       ,then-expr
+       (values nil (list 'trap "arity" ,msg)))))
+
+;; Guards a minimum argument count for instruction `op`, trapping with canonical arity wording on shortage.
+(defmacro xaire-req-min-arity (n op args &rest body)
+  (let* ((suffix (if (= n 1) " expects 1 arg" (cat " expects " (cat (str n) " args"))))
+         (msg (if (stringp op) (cat op suffix) `(cat ,op ,suffix)))
+         (then-expr (if (null (cdr body)) (car body) (cons 'progn body))))
+    `(if (< (xaire-list-len ,args) ,n)
+       (values nil (list 'trap "arity" ,msg))
+       ,then-expr)))
+
+;; Half-modulus (2^60) used for two's-complement sign folding of 61-bit fixnums.
+(def xaire-fx-half () 1152921504606846976)
+
+;; Full 61-bit wraparound modulus (2^61) for h.fx.* wrapping arithmetic.
+(def xaire-fx-mod () 2305843009213693952)
+
+;; Signed 64-bit minimum (-2^63), also used as the IEEE-754 f64->i64 overflow/NaN sentinel.
+(def xaire-i64-min () -9223372036854775808)
+
+;; Signed 64-bit maximum (2^63 - 1) for AIR-L i64 bounds and overflow checks.
+(def xaire-i64-max () 9223372036854775807)
+
+;; Unsigned 64-bit sign-bit threshold (2^63) for two's-complement wrapping and f64 sign bits.
+(def xaire-i64-half () 9223372036854775808)
+
+;; Full 64-bit modulus (2^64) for AIR-L unsigned wrapping and high-half multiply scaling.
+(def xaire-u64-mod () 18446744073709551616)
+
+;; Full 32-bit modulus (2^32) for splitting 64-bit bitwise ops into fixnum-safe halves.
+(def xaire-u32-mod () 4294967296)
+
+;; Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
+(def xaire-fixnum-p ((v any)) -> bool
+  (and (numberp v) (>= v -1152921504606846976) (<= v 1152921504606846975)))
+
+;; Wraps an arbitrary integer into signed 61-bit two's-complement range for h.fx.* ops.
+(def xaire-fx-wrap (n)
+  (let ((r (mod n (xaire-fx-mod))))
+    (if (>= r (xaire-fx-half)) (- r (xaire-fx-mod)) r)))
+
+;; Host fixnums fit in signed i64. Keep the original modulo path for boxed integers.
+(def xaire-i64-wrap (n)
+  (if (xaire-fixnum-p n)
+    n
+    (let ((r (mod n (xaire-u64-mod))))
+      (if (>= r (xaire-i64-half)) (- r (xaire-u64-mod)) r))))
+
+;; Tail-recursive accumulator for computing 2^k in chunked 16/4/1-bit steps.
+(def xaire-pow2-loop (k acc)
+  (cond
+    ((<= k 0) acc)
+    ((>= k 16) (xaire-pow2-loop (- k 16) (* acc 65536)))
+    ((>= k 4) (xaire-pow2-loop (- k 4) (* acc 16)))
+    (t (xaire-pow2-loop (- k 1) (* acc 2)))))
+
+;; Computes exact integer 2^k (clamping non-positive exponents to 1) for bit-width masks and shifts.
+(def xaire-pow2 (k)
+  (if (<= k 0) 1 (xaire-pow2-loop k 1)))
+
+;; Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
+(def xaire-type-bits ((ty any)) -> i64
+  (cond
+    ((equal ty "i8") 8)
+    ((equal ty "i16") 16)
+    ((equal ty "i32") 32)
+    ((equal ty "i64") 64)
+    ((equal ty "f32") 32)
+    ((equal ty "f64") 64)
+    ((equal ty "ptr") 64)
+    ((equal ty "val") 64)
+    ((equal ty "b1") 1)
+    (t 64)))
+
+;; Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
+(def xaire-type-bytes ((ty any)) -> i64
+  (cond
+    ((stringp ty)
+     (cond
+       ((equal ty "i8") 1)
+       ((equal ty "i16") 2)
+       ((equal ty "i32") 4)
+       ((equal ty "f32") 4)
+       ((equal ty "b1") 1)
+       ((or (equal ty "i64") (equal ty "f64") (equal ty "ptr") (equal ty "val")) 8)
+       (t 8)))
+    ((and (pairp ty) (equal (car ty) 'vec))
+     (* (xaire-type-bytes (nth 1 ty)) (nth 2 ty)))
+    (t 8)))
+
+;; Wraps an integer into signed two's-complement range for an arbitrary AIR integer bit width.
+(def xaire-int-wrap (n w)
+  (if (= w 64)
+    (xaire-i64-wrap n)
+    (let* ((m (xaire-pow2 w))
+           (h (xaire-pow2 (- w 1)))
+           (r (mod n m)))
+      (if (>= r h) (- r m) r))))
+
+;; Masks an integer into unsigned [0, 2^w) range for bitwise, shift, and unsigned AIR-L operations.
+(def xaire-uwrap (n w)
+  (if (= w 64)
+    (mod n (xaire-u64-mod))
+    (mod n (xaire-pow2 w))))
+
+;; Splits 64-bit values into 32-bit halves so bitwise AND/OR/XOR stay within 61-bit host fixnums.
+(def xaire-u64-binop (a b kind)
+  (let* ((ua (xaire-uwrap a 64))
+         (ub (xaire-uwrap b 64))
+         (m (xaire-u32-mod))
+         (alo (mod ua m))
+         (ahi (/ ua m))
+         (blo (mod ub m))
+         (bhi (/ ub m))
+         (rlo
+           (case kind
+             (0 (fxand alo blo))
+             (1 (fxor alo blo))
+             (else (fxxor alo blo))))
+         (rhi
+           (case kind
+             (0 (fxand ahi bhi))
+             (1 (fxor ahi bhi))
+             (else (fxxor ahi bhi)))))
+    (+ (* rhi m) rlo)))
+
+;; Exact 64-bit unsigned bitwise AND implemented via 32-bit fixnum half-words.
+(def xaire-u64-and (a b) (xaire-u64-binop a b 0))
+
+;; Exact 64-bit unsigned bitwise OR implemented via 32-bit fixnum half-words.
+(def xaire-u64-or (a b) (xaire-u64-binop a b 1))
+
+;; Exact 64-bit unsigned bitwise XOR implemented via 32-bit fixnum half-words.
+(def xaire-u64-xor (a b) (xaire-u64-binop a b 2))
+
+;; Computes width-masked bitwise complement by subtracting from 2^w - 1.
+(def xaire-u64-not (a w)
+  (let ((u (xaire-uwrap a w))
+        (m (if (= w 64) (xaire-u64-mod) (xaire-pow2 w))))
+    (- (- m 1) u)))
+
+;; Tail-recursive bit-counting loop over an unsigned integer for l.popcnt.
+(def xaire-popcnt-loop (u acc)
+  (if (<= u 0)
+    acc
+    (xaire-popcnt-loop (/ u 2) (+ acc (mod u 2)))))
+
+;; Counts set bits in a width-masked integer for the AIR-L l.popcnt instruction.
+(def xaire-popcnt (a w)
+  (xaire-popcnt-loop (xaire-uwrap a w) 0))
+
+;; Tail-recursive bit-length counter used by l.clz and dyadic float normalization.
+(def xaire-bitlen-loop (u acc)
+  (if (<= u 0)
+    acc
+    (xaire-bitlen-loop (/ u 2) (+ acc 1))))
+
+;; Counts leading zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.clz.
+(def xaire-clz64 (a)
+  (let ((u (xaire-uwrap a 64)))
+    (if (= u 0) 64 (- 64 (xaire-bitlen-loop u 0)))))
+
+;; Tail-recursive trailing-zero counter that halts at the lowest set bit.
+(def xaire-ctz-loop (u acc)
+  (if (or (<= u 0) (= (mod u 2) 1))
+    acc
+    (xaire-ctz-loop (/ u 2) (+ acc 1))))
+
+;; Counts trailing zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.ctz.
+(def xaire-ctz64 (a)
+  (let ((u (xaire-uwrap a 64)))
+    (if (= u 0) 64 (xaire-ctz-loop u 0))))
+
+;; Tail-recursive byte-reversal loop shifting one octet per step for l.bswap.
+(def xaire-bswap-loop (u nbytes acc)
+  (if (<= nbytes 0)
+    acc
+    (xaire-bswap-loop (/ u 256) (- nbytes 1) (+ (* acc 256) (mod u 256)))))
+
+;; Reverses byte order of a w-bit integer and re-wraps as signed for AIR-L l.bswap.
+(def xaire-bswap (a w)
+  (let ((nb (/ w 8)))
+    (xaire-int-wrap (xaire-bswap-loop (xaire-uwrap a w) nb 0) w)))
+
+;; Performs 32-bit right rotation modulo 32, wrapping signed only when the destination width is i32.
+(def xaire-rotr32 (a k w)
+  (let* ((u (xaire-uwrap a 32))
+         (r (mod k 32))
+         (res
+           (if (= r 0)
+             u
+             (let* ((p (xaire-pow2 r))
+                    (p2 (xaire-pow2 (- 32 r)))
+                    (lo (mod u p))
+                    (hi (/ u p)))
+               (+ (* lo p2) hi)))))
+    (if (= w 32) (xaire-int-wrap res 32) res)))
+
+;; Truncated-toward-zero integer division matching x86-64 IDIV/AIR-L l.sdiv semantics.
+(def xaire-trunc-div (a b)
+  (let* ((neg (not (equal (< a 0) (< b 0))))
+         (aa (if (< a 0) (- 0 a) a))
+         (bb (if (< b 0) (- 0 b) b))
+         (q (/ aa bb)))
+    (if neg (- 0 q) q)))
+
+;; Truncated-toward-zero integer remainder whose sign matches the dividend for AIR-L l.srem.
+(def xaire-trunc-rem (a b)
+  (- a (* (xaire-trunc-div a b) b)))
+
+;; Tail-recursive counter for computing proper-list length without host stack growth.
+(def (xaire-list-len-loop a) ((xs (list a)) (n i64)) -> i64
+  (if (null xs) n (xaire-list-len-loop (cdr xs) (fx+ n 1))))
+
+;; Computes the length of a proper list in O(n) tail-recursively.
+(def (xaire-list-len a) ((xs (list a))) -> i64
+  (xaire-list-len-loop xs 0))
+
+;; Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs).
+(def xaire-proper-list-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs) (xaire-proper-list-p (cdr xs)))
+    (t nil)))
+
+;; Tail-recursively reverses a prefix list onto a tail list.
+(def (xaire-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
+  (if (null rxs)
+    tail
+    (xaire-rev-append (cdr rxs) (cons (car rxs) tail))))
+
+;; Tail-recursive list concatenation built on reverse and xaire-rev-append.
+(def (xaire-append a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xaire-rev-append (reverse xs) ys))
+
+;; Tail-recursive loop rebuilding a list with one indexed element replaced.
+(def (xaire-list-set-loop a) ((xs (list a)) (idx i64) (v a) (i i64) (acc (list a))) -> (list a)
+  (if (null xs)
+    (reverse acc)
+    (xaire-list-set-loop (cdr xs) idx v (+ i 1)
+      (cons (if (= i idx) v (car xs)) acc))))
+
+;; Functional indexed update for struct field lists without mutating host state.
+(def (xaire-list-set a) ((xs (list a)) (idx i64) (v a)) -> (list a)
+  (xaire-list-set-loop xs idx v 0 nil))
+
+;; Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate.
+(def (xaire-list-every a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xaire-list-every pred (cdr xs)))
+    (t nil)))
+
+;; Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order.
+(def (xaire-list-map-loop a b !e) ((f (fn (a) b !e)) (xs (list a)) (acc (list b))) -> (list b) !e
+  (if (null xs)
+    (reverse acc)
+    (xaire-list-map-loop f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Tail-recursive loop interspersing single spaces between string fragments.
+(def xaire-join-sp-loop ((xs xaae-str-list) (acc xaae-str-list)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (let ((nxt (cdr xs)))
+      (if (null nxt)
+        (bytes-concat (reverse (cons (car xs) acc)))
+        (xaire-join-sp-loop nxt (cons " " (cons (car xs) acc)))))))
+
+;; Joins a list of formatted strings with spaces for multi-value and trap output.
+(def xaire-join-sp ((xs xaae-str-list)) -> str
+  (if (null xs) "" (xaire-join-sp-loop xs nil)))
+
+;; Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters.
+(def xaire-hex-val ((cc i64)) -> i64
+  (cond
+    ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
+    ((and (fx>= cc 97) (fx<= cc 102)) (fx- cc 87))
+    ((and (fx>= cc 65) (fx<= cc 70)) (fx- cc 55))
+    (t -1)))
+
+;; Tail-recursive hex accumulator returning nil if any character is non-hexadecimal.
+(def xaire-parse-hex-loop ((s str) (i i64) (n i64) (acc any))
+  (if (fx>= i n)
+    acc
+    (let ((d (xaire-hex-val (char-code-at s i))))
+      (if (fx< d 0)
+        nil
+        (xaire-parse-hex-loop s (fx+ i 1) n (+ (* acc 16) d))))))
+
+;; Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
+(def xaire-parse-hex ((s str))
+  (let ((n (len s)))
+    (if (fx= n 0) nil (xaire-parse-hex-loop s 0 n 0))))
+
+;; Checks that every character in a string slice is an ASCII decimal digit.
+(def xaire-all-digits-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((cc (char-code-at s i)))
+      (if (and (fx>= cc 48) (fx<= cc 57))
+        (xaire-all-digits-p s (fx+ i 1) n)
+        nil))))
+
+;; Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
+(def xaire-parse-int-str ((s str))
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) nil)
+      ((and (fx> n 1) (fx= (char-code-at s 0) 45) (xaire-all-digits-p s 1 n))
+       (int s))
+      ((xaire-all-digits-p s 0 n) (int s))
+      (t nil))))
+
+;; Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string.
+(def xaire-hex-digit-ch ((d i64)) -> str
+  (if (fx< d 10) (bytes-byte (fx+ 48 d)) (bytes-byte (fx+ 87 d))))
+
+;; Tail-recursive unsigned integer to lowercase hex digit accumulator.
+(def xaire-to-hex-loop ((u any) (acc xaae-str-list)) -> str
+  (if (= u 0)
+    (if (null acc) "0" (bytes-concat acc))
+    (xaire-to-hex-loop (/ u 16) (cons (xaire-hex-digit-ch (mod u 16)) acc))))
+
+;; Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
+(def xaire-to-hex ((u any)) -> str
+  (xaire-to-hex-loop (xaire-uwrap u 64) nil))
+
+;; Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
+(def xaire-ident-str ((x any)) -> (? str)
+  (cond
+    ((symbolp x)
+     (let ((s (symbol-to-string x)))
+       (if (fx> (len s) 0) s nil)))
+    ((stringp x)
+     (if (fx> (len x) 0) (string-downcase x) nil))
+    (t nil)))
+
+;; Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
+(def xaire-val-ident-str ((x any)) -> (? str)
+  (let ((s (xaire-ident-str x)))
+    (if (or (null s) (equal s "t")) nil s)))
+
+;; Converts a host list to a host vector, handling the empty-list case cleanly.
+(def (xaire-list-to-vec a) ((xs (list a))) -> (vec a)
+  (if (null xs) (vec) (apply vec xs)))
+
+;; Tail-recursive reverse-index traversal converting a host vector into a list.
+(def (xaire-vec-to-list-loop a) ((v (vec a)) (i i64) (acc (list a))) -> (list a)
+  (if (fx< i 0)
+    acc
+    (xaire-vec-to-list-loop v (fx- i 1) (cons (vec-ref v i) acc))))
+
+;; Materializes a host vector's elements as a list for uniform traversal and formatting.
+(def (xaire-vec-to-list a) ((v (vec a))) -> (list a)
+  (xaire-vec-to-list-loop v (fx- (vec-len v) 1) nil))
+
+;;; ============================================================================
+;;; Section 2: IEEE-754 f64/f32 Bits, INT64_MIN Sentinel, Exact Fused FMA
+;;; ============================================================================
+
+;; Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
+(def xaire-f64-two64 () -> f64 (f64* (f64 4294967296) (f64 4294967296)))
+
+;; Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules.
+(def xaire-f64-neg-zero () -> f64 (f64* (f64 0) (f64 -1)))
+
+;; Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
+(def xaire-f64-nan () -> f64 (f64/ (f64 0) (f64 0)))
+
+;; Constructs IEEE-754 positive infinity (+inf).
+(def xaire-f64-inf () -> f64 (f64 "inf"))
+
+;; Constructs IEEE-754 negative infinity (-inf).
+(def xaire-f64-ninf () -> f64 (f64 "-inf"))
+
+;; Tests IEEE-754 NaN via reflexivity failure (x != x).
+(def xaire-f64-nan-p ((x f64)) -> bool (not (f64= x x)))
+
+;; Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
+(def xaire-f64-neg-zero-p ((x f64)) -> bool
+  (and (f64= x (f64 0)) (f64< (f64/ (f64 1) x) (f64 0))))
+
+;; Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
+(def xaire-f64-ldexp ((x f64) (k i64)) -> f64
+  (cond
+    ((= k 0) x)
+    ((>= k 64) (xaire-f64-ldexp (f64* x (xaire-f64-two64)) (- k 64)))
+    ((>= k 1) (xaire-f64-ldexp (f64* x (f64 2)) (- k 1)))
+    ((<= k -64) (xaire-f64-ldexp (f64/ x (xaire-f64-two64)) (+ k 64)))
+    (t (xaire-f64-ldexp (f64/ x (f64 2)) (+ k 1)))))
+
+;; Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+;; payloads included, as AIR-L `l.bitcast` does on hardware.
+(def xaire-bits-to-f64 ((u64 any)) -> f64
+  (bits->f64 (xaire-uwrap u64 64)))
+
+;; Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+;; callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+(def- xaire-untyped (v) v)
+
+;; Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included).
+(def xaire-f64-to-bits ((x f64))
+  (xaire-untyped (f64->bits x)))
+
+;; Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
+(def xaire-bits32-to-f64 ((u32 any)) -> f64
+  (let* ((u (xaire-uwrap u32 32))
+         (p31 2147483648)
+         (p23 8388608)
+         (sign (/ u p31))
+         (rem1 (mod u p31))
+         (exp (/ rem1 p23))
+         (frac (mod rem1 p23))
+         (mag
+           (cond
+             ((= exp 255) (xaire-f64-inf))
+             ((= exp 0)
+              (if (= frac 0) (f64 0) (xaire-f64-ldexp (f64 frac) -149)))
+             (t
+              (xaire-f64-ldexp (f64 (+ p23 frac)) (- exp 150))))))
+    (cond
+      ((= exp 255)
+       (xaire-bits-to-f64 (+ (* sign 9223372036854775808) 9218868437227405312 (* frac 536870912))))
+      ((= sign 1) (f64* mag (f64 -1)))
+      (t mag))))
+
+;; Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
+(def xaire-f64-to-bits32 ((x f64)) -> i64
+  (cond
+    ((xaire-f64-nan-p x)
+     (let* ((u (xaire-f64-to-bits x))
+            (sign (/ u 9223372036854775808))
+            (payload (/ (mod u 4503599627370496) 536870912)))
+       (+ (* sign 2147483648) 2139095040 (if (= payload 0) 4194304 payload))))
+    ((f64= x (xaire-f64-inf)) 2139095040)
+    ((f64= x (xaire-f64-ninf)) 4286578688)
+    ((f64= x (f64 0)) (if (xaire-f64-neg-zero-p x) 2147483648 0))
+    (t
+     (let* ((u64 (xaire-f64-to-bits x))
+            (p52 4503599627370496)
+            (sign (/ u64 (xaire-i64-half)))
+            (rem1 (mod u64 (xaire-i64-half)))
+            (exp64 (/ rem1 p52))
+            (frac64 (mod rem1 p52))
+            (mant53 (+ p52 frac64))
+            (e64 (- exp64 1075))
+            (sb32 (* sign 2147483648)))
+       (if (<= e64 -203)
+         sb32
+         (let* ((shift (- -126 (+ e64 52)))
+                (total-r (if (> shift 0) (+ 29 shift) 29))
+                (den (xaire-pow2 total-r))
+                (q (/ mant53 den))
+                (rem (mod mant53 den))
+                (half (/ den 2))
+                (up (or (> rem half) (and (= rem half) (= (mod q 2) 1))))
+                (q1 (if up (+ q 1) q)))
+           (if (> shift 0)
+             (if (>= q1 8388608) (+ sb32 8388608) (+ sb32 q1))
+             (let* ((exp32 (+ (- exp64 896) (if (>= q1 16777216) 1 0)))
+                    (q2 (if (>= q1 16777216) (/ q1 2) q1)))
+               (if (>= exp32 255)
+                 (+ sb32 2139095040)
+                 (+ sb32 (+ (* exp32 8388608) (- q2 8388608))))))))))))
+
+;; Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32.
+(def- xaire-f16-subnormal ((frac i64) (exp i64)) -> i64
+  (if (fx< frac 1024)
+    (xaire-f16-subnormal (fxshl frac 1) (fx- exp 1))
+    (fxor (fxshl exp 23) (fxshl (fxand frac 1023) 13))))
+
+;; Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit.
+(def xaire-f16-widen-bits ((bits i64)) -> i64
+  (let* ((sign (fxshl (fxand bits 32768) 16))
+         (exp (fxand (fxshr bits 10) 31))
+         (frac (fxand bits 1023))
+         (mant (fxshl frac 13)))
+    (fxor sign
+      (cond
+        ((fx= exp 0) (if (fx= frac 0) 0 (xaire-f16-subnormal frac 113)))
+        ((fx= exp 31) (fxor 2139095040 (if (fx= frac 0) 0 (fxor mant 4194304))))
+        (t (fxor (fxshl (fx+ exp 112) 23) mant))))))
+
+;; Drop low significand bits without using the host floating-point rounding mode.
+(def- xaire-f16-rne ((mant i64) (shift i64)) -> i64
+  (let* ((q (fxshr mant shift)) (den (fxshl 1 shift))
+         (r (fxand mant (fx- den 1))) (half (fxshr den 1)))
+    (if (or (fx> r half) (and (fx= r half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+
+;; Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN.
+(def xaire-f16-narrow-bits ((bits i64)) -> i64
+  (let* ((sign (fxand (fxshr bits 16) 32768))
+         (exp (fxand (fxshr bits 23) 255))
+         (frac (fxand bits 8388607)))
+    (if (and (fx= exp 255) (not (fx= frac 0)))
+      32256
+      (fxor sign
+        (cond
+          ((fx>= exp 143) 31744)
+          ((fx>= exp 113) (fx+ (fxshl (fx- exp 112) 10) (xaire-f16-rne frac 13)))
+          ((fx>= exp 102) (xaire-f16-rne (fxor frac 8388608) (fx- 126 exp)))
+          (t 0))))))
+
+;; Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
+(def xaire-round-f32 ((x f64)) -> f64
+  (xaire-bits32-to-f64 (xaire-f64-to-bits32 x)))
+
+;; Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
+(def xaire-cvt-f64-to-i64 ((x f64))
+  (let* ((u (xaire-f64-to-bits x))
+         (p52 4503599627370496)
+         (sign (/ u (xaire-i64-half)))
+         (rem1 (mod u (xaire-i64-half)))
+         (exp (/ rem1 p52))
+         (frac (mod rem1 p52)))
+    (cond
+      ((= exp 2047) (xaire-i64-min))
+      ((< exp 1023) 0)
+      (t
+       (let ((ub (- exp 1023)))
+         (if (>= ub 63)
+           (xaire-i64-min)
+           (let* ((m (+ p52 frac))
+                  (mag
+                    (if (>= ub 52)
+                      (* m (xaire-pow2 (- ub 52)))
+                      (/ m (xaire-pow2 (- 52 ub))))))
+             (if (= sign 1) (- 0 mag) mag))))))))
+
+;; Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
+(def xaire-round-dyadic-f64 ((mag any) (exp i64) (sign i64)) -> f64
+  (if (= mag 0)
+    (if (= sign 1) (xaire-f64-neg-zero) (f64 0))
+    (let* ((bl (xaire-bitlen-loop mag 0))
+           (sh (- bl 53))
+           (e-top (+ exp (- bl 1))))
+      (cond
+        ((> e-top 1023)
+         (if (= sign 1) (xaire-f64-ninf) (xaire-f64-inf)))
+        ((< e-top -1075)
+         (if (= sign 1) (xaire-f64-neg-zero) (f64 0)))
+        (t
+         (let* ((sh1 (if (< e-top -1022) (- -1074 exp) sh))
+                (mant
+                  (if (<= sh1 0)
+                    (* mag (xaire-pow2 (- 0 sh1)))
+                    (let* ((d (xaire-pow2 sh1))
+                           (q (/ mag d))
+                           (rem (mod mag d))
+                           (half (/ d 2))
+                           (up (or (> rem half) (and (= rem half) (= (mod q 2) 1)))))
+                      (if up (+ q 1) q))))
+                (exp1 (+ exp sh1))
+                (p52 4503599627370496)
+                (p53 9007199254740992)
+                (norm-mant (if (>= mant p53) (/ mant 2) mant))
+                (norm-exp (if (>= mant p53) (+ exp1 1) exp1))
+                (top-e (+ norm-exp 52)))
+           (cond
+             ((> top-e 1023)
+              (if (= sign 1) (xaire-f64-ninf) (xaire-f64-inf)))
+             ((< norm-mant p52)
+              (xaire-bits-to-f64 (+ (* sign (xaire-i64-half)) norm-mant)))
+             (t
+              (let ((biased (+ top-e 1023)))
+                (xaire-bits-to-f64
+                  (+ (* sign (xaire-i64-half)) (+ (* biased p52) (- norm-mant p52)))))))))))))
+
+;; Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
+(def xaire-round-dyadic-f32 ((mag any) (exp i64) (sign i64)) -> f64
+  (if (= mag 0)
+    (if (= sign 1) (xaire-f64-neg-zero) (f64 0))
+    (let* ((bl (xaire-bitlen-loop mag 0))
+           (sh (- bl 24))
+           (e-top (+ exp (- bl 1))))
+      (cond
+        ((> e-top 127)
+         (if (= sign 1) (xaire-f64-ninf) (xaire-f64-inf)))
+        ((< e-top -150)
+         (if (= sign 1) (xaire-f64-neg-zero) (f64 0)))
+        (t
+         (let* ((sh1 (if (< e-top -126) (- -149 exp) sh))
+                (mant
+                  (if (<= sh1 0)
+                    (* mag (xaire-pow2 (- 0 sh1)))
+                    (let* ((d (xaire-pow2 sh1))
+                           (q (/ mag d))
+                           (rem (mod mag d))
+                           (half (/ d 2))
+                           (up (or (> rem half) (and (= rem half) (= (mod q 2) 1)))))
+                      (if up (+ q 1) q))))
+                (exp1 (+ exp sh1))
+                (p23 8388608)
+                (p24 16777216)
+                (norm-mant (if (>= mant p24) (/ mant 2) mant))
+                (norm-exp (if (>= mant p24) (+ exp1 1) exp1))
+                (top-e (+ norm-exp 23)))
+           (cond
+             ((> top-e 127)
+              (if (= sign 1) (xaire-f64-ninf) (xaire-f64-inf)))
+             ((< norm-mant p23)
+              (xaire-bits32-to-f64 (+ (* sign 2147483648) norm-mant)))
+             (t
+              (let ((biased (+ top-e 127)))
+                (xaire-bits32-to-f64
+                  (+ (* sign 2147483648) (+ (* biased p23) (- norm-mant p23)))))))))))))
+
+;; Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA.
+(def xaire-f64-unpack-fin ((x f64)) -> xaae-int-list
+  (let* ((u (xaire-f64-to-bits x))
+         (p52 4503599627370496)
+         (sign (/ u (xaire-i64-half)))
+         (rem1 (mod u (xaire-i64-half)))
+         (exp (/ rem1 p52))
+         (frac (mod rem1 p52)))
+    (cond
+      ((and (= exp 0) (= frac 0)) (list sign 0 0))
+      ((= exp 0) (list sign frac -1074))
+      (t (list sign (+ p52 frac) (- exp 1075))))))
+
+;; Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload.
+(def- xaire-fma-nan () -> f64 (xaire-bits-to-f64 9221120237041090560))
+
+;; Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
+(def xaire-fma-core ((a f64) (b f64) (c f64) (is-f32 bool)) -> f64
+  (cond
+    ((or (xaire-f64-nan-p a) (xaire-f64-nan-p b) (xaire-f64-nan-p c))
+     (xaire-fma-nan))
+    ((or (f64= a (xaire-f64-inf)) (f64= a (xaire-f64-ninf))
+         (f64= b (xaire-f64-inf)) (f64= b (xaire-f64-ninf)))
+     (if (or (f64= a (f64 0)) (f64= b (f64 0)))
+       (xaire-fma-nan)
+       (let* ((p (f64* a b))
+              (pneg (f64< p (f64 0))))
+         (cond
+           ((and (f64= c (xaire-f64-inf)) pneg) (xaire-fma-nan))
+           ((and (f64= c (xaire-f64-ninf)) (not pneg)) (xaire-fma-nan))
+           (t p)))))
+    ((or (f64= c (xaire-f64-inf)) (f64= c (xaire-f64-ninf))) c)
+    (t
+     (let* ((ua (xaire-f64-unpack-fin a))
+            (ub (xaire-f64-unpack-fin b))
+            (uc (xaire-f64-unpack-fin c))
+            (sa (nth 0 ua))
+            (ma (nth 1 ua))
+            (ea (nth 2 ua))
+            (sb (nth 0 ub))
+            (mb (nth 1 ub))
+            (eb (nth 2 ub))
+            (sc (nth 0 uc))
+            (mc (nth 1 uc))
+            (ec (nth 2 uc))
+            (psign (if (= sa sb) 0 1))
+            (pmag (* ma mb))
+            (pexp (+ ea eb)))
+       (cond
+         ((and (= pmag 0) (= mc 0))
+          (if (and (= psign 1) (= sc 1)) (xaire-f64-neg-zero) (f64 0)))
+         ((= pmag 0) (if is-f32 (xaire-round-f32 c) c))
+         ((= mc 0)
+          (if is-f32
+            (xaire-round-dyadic-f32 pmag pexp psign)
+            (xaire-round-dyadic-f64 pmag pexp psign)))
+         (t
+          (let* ((p-signed (if (= psign 1) (- 0 pmag) pmag))
+                 (c-signed (if (= sc 1) (- 0 mc) mc))
+                 (diff (- pexp ec)))
+            (cond
+              ((> diff 120)
+               (let* ((sh (- diff 120))
+                      (d (xaire-pow2 sh))
+                      (c-hi (xaire-trunc-div c-signed d))
+                      (c-stk
+                        (cond
+                          ((= (mod c-signed d) 0) 0)
+                          ((< c-signed 0) -1)
+                          (t 1)))
+                      (p-sc (* p-signed (xaire-pow2 120)))
+                      (tot (+ p-sc (+ c-hi c-stk)))
+                      (tsign (if (< tot 0) 1 0))
+                      (tmag (if (< tot 0) (- 0 tot) tot)))
+                 (cond
+                   ((= tot 0) (f64 0))
+                   (is-f32 (xaire-round-dyadic-f32 tmag (- pexp 120) tsign))
+                   (t (xaire-round-dyadic-f64 tmag (- pexp 120) tsign)))))
+              ((< diff -120)
+               (let* ((sh (- -120 diff))
+                      (d (xaire-pow2 sh))
+                      (p-hi (xaire-trunc-div p-signed d))
+                      (p-stk
+                        (cond
+                          ((= (mod p-signed d) 0) 0)
+                          ((< p-signed 0) -1)
+                          (t 1)))
+                      (c-sc (* c-signed (xaire-pow2 120)))
+                      (tot (+ c-sc (+ p-hi p-stk)))
+                      (tsign (if (< tot 0) 1 0))
+                      (tmag (if (< tot 0) (- 0 tot) tot)))
+                 (cond
+                   ((= tot 0) (f64 0))
+                   (is-f32 (xaire-round-dyadic-f32 tmag (- ec 120) tsign))
+                   (t (xaire-round-dyadic-f64 tmag (- ec 120) tsign)))))
+              (t
+               (let* ((base-e (if (< pexp ec) pexp ec))
+                      (p-sc (* p-signed (xaire-pow2 (- pexp base-e))))
+                      (c-sc (* c-signed (xaire-pow2 (- ec base-e))))
+                      (tot (+ p-sc c-sc)))
+                 (if (= tot 0)
+                   (f64 0)
+                   (let ((tsign (if (< tot 0) 1 0))
+                         (tmag (if (< tot 0) (- 0 tot) tot)))
+                     (if is-f32
+                       (xaire-round-dyadic-f32 tmag base-e tsign)
+                       (xaire-round-dyadic-f64 tmag base-e tsign))))))))))))))
+
+;; Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma.
+(def xaire-f64-fma ((a f64) (b f64) (c f64)) -> f64 (xaire-fma-core a b c nil))
+
+;; Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
+(def xaire-f32-fma ((a f64) (b f64) (c f64)) -> f64 (xaire-fma-core a b c t))
+
+;; Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs).
+(def xaire-f64-neg-bits ((x f64)) -> f64
+  (let* ((u (xaire-f64-to-bits x))
+         (h (xaire-i64-half)))
+    (xaire-bits-to-f64 (if (>= u h) (- u h) (+ u h)))))
+
+;; Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
+(def xaire-fcmp ((pred str) (a f64) (b f64)) -> bool
+  (let ((ord (and (f64= a a) (f64= b b))))
+    (cond
+      ((or (equal pred "eq") (equal pred "oeq") (equal pred "==")) (and ord (f64= a b)))
+      ((or (equal pred "ne") (equal pred "une") (equal pred "!=")) (or (not ord) (not (f64= a b))))
+      ((equal pred "one") (and ord (not (f64= a b))))
+      ((equal pred "ueq") (or (not ord) (f64= a b)))
+      ((or (equal pred "lt") (equal pred "olt") (equal pred "<")) (and ord (f64< a b)))
+      ((or (equal pred "le") (equal pred "ole") (equal pred "<=")) (and ord (or (f64< a b) (f64= a b))))
+      ((or (equal pred "gt") (equal pred "ogt") (equal pred ">")) (and ord (f64> a b)))
+      ((or (equal pred "ge") (equal pred "oge") (equal pred ">=")) (and ord (or (f64> a b) (f64= a b))))
+      ((equal pred "ult") (or (not ord) (f64< a b)))
+      ((equal pred "ule") (or (not ord) (f64< a b) (f64= a b)))
+      ((equal pred "ugt") (or (not ord) (f64> a b)))
+      ((equal pred "uge") (or (not ord) (f64> a b) (f64= a b)))
+      ((equal pred "ord") ord)
+      ((equal pred "uno") (not ord))
+      (t (and ord (f64= a b))))))
+
+;;; ============================================================================
+;;; Section 3: Runtime Value Representation, Deref/Evacuate, Formatting & Facts
+;;; ============================================================================
+
+;; Wraps a signed 64-bit wrapped integer as a tagged AIR-L raw i64 runtime value.
+(def xaire-mk-i64 (n) (list 'xaire-i64 (xaire-i64-wrap n)))
+
+;; Wraps an integer masked to the signed bit width of an AIR integer type as a raw i64 value.
+(def xaire-mk-int-typed (n ty)
+  (list 'xaire-i64 (xaire-int-wrap n (xaire-type-bits ty))))
+
+;; Wraps an unboxed host f64 as a tagged AIR-L raw float value.
+(def xaire-mk-f64 (x) (list 'xaire-f64 x))
+
+;; Wraps an unsigned 64-bit address as a tagged AIR-L raw pointer value.
+(def xaire-mk-ptr (addr) (list 'xaire-ptr (xaire-uwrap addr 64)))
+
+;; Wraps a boolean condition as a tagged AIR b1 value using pre-allocated singleton pairs.
+(def xaire-mk-b1 (b) (if (null b) '(xaire-b1 nil) '(xaire-b1 t)))
+
+;; Constructs a tagged SIMD vector value pairing its element type name with a list of raw lane values.
+(def xaire-mk-vec (ety elems) (list 'xaire-vec ety elems))
+
+;; Constructs a tagged AIR-L heap reference pairing a 64-bit aligned base address with a 3-bit Alien value tag.
+(def xaire-mk-href (addr tag) (list 'xaire-href (xaire-uwrap addr 64) tag))
+
+;; Constructs a tagged AIR-H closure value holding the target function name and captured environment list.
+(def xaire-mk-clo (fn-name caps) (list 'xaire-clo fn-name caps))
+
+;; Constructs a tagged AIR-H struct value pairing its kind name with an ordered field list.
+(def xaire-mk-struct (kind fields) (list 'xaire-struct kind fields))
+
+;; Wraps an arena-allocated value with its generation id so use-after-free can be detected after arena exit.
+(def xaire-mk-aobj (gen payload) (list 'xaire-aobj gen payload))
+
+;; Checks whether a runtime value is an internal tagged record with a specific symbol head.
+(def xaire-tag-head-p ((v any) (tag sym)) -> bool
+  (and (pairp v) (eq (car v) tag)))
+
+;; Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects.
+(def xaire-raw-p ((v any)) -> bool
+  (and (pairp v)
+       (or (eq (car v) 'xaire-i64)
+           (eq (car v) 'xaire-f64)
+           (eq (car v) 'xaire-ptr)
+           (eq (car v) 'xaire-b1)
+           (eq (car v) 'xaire-vec))))
+
+;; Wraps a closure thunk as an interpreter future value for `rt_b_future`/`rt_b_force`.
+(def xaire-mk-fut (clo)
+  (list 'xaire-fut clo))
+
+;; Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
+(def xaire-special-val-p ((v any)) -> bool
+  (and (pairp v)
+       (or (eq (car v) 'xaire-href)
+           (eq (car v) 'xaire-clo)
+           (eq (car v) 'xaire-fut)
+           (eq (car v) 'xaire-struct)
+           (eq (car v) 'xaire-aobj)
+           (eq (car v) 'xaire-hamt-fallback))))
+
+;; Extracts an integer from raw i64/ptr/b1 or boxed integer values for permissive AIR-L integer consumers.
+(def xaire-unwrap-int (v)
+  (cond
+    ((xaire-tag-head-p v 'xaire-i64) (nth 1 v))
+    ((xaire-tag-head-p v 'xaire-ptr) (nth 1 v))
+    ((xaire-tag-head-p v 'xaire-b1) (if (nth 1 v) 1 0))
+    ((numberp v) v)
+    (t nil)))
+
+;; Extracts an integer only from raw i64 or boxed integer values, rejecting pointers and b1 booleans.
+(def xaire-unwrap-strict-int (v)
+  (cond
+    ((xaire-tag-head-p v 'xaire-i64) (nth 1 v))
+    ((numberp v) v)
+    (t nil)))
+
+;; Extracts a host f64 from either a raw xaire-f64 wrapper or a boxed host f64.
+(def xaire-unwrap-f64 (v)
+  (cond
+    ((xaire-tag-head-p v 'xaire-f64) (nth 1 v))
+    ((f64p v) v)
+    (t nil)))
+
+;; Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
+(def xaire-b1-true-p ((v any)) -> bool
+  (if (pairp v)
+    (let ((h (car v)))
+      (cond
+        ((eq h 'xaire-b1) (not (null (cadr v))))
+        ((eq h 'xaire-i64) (not (= (cadr v) 0)))
+        (t t)))
+    (not (null v))))
+
+;; Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
+(def xaire-deref ((v any) (dead-gens xaae-gen-set)) -> (values bool any)
+  (if (and (pairp v) (eq (car v) 'xaire-aobj))
+    (let ((gen (cadr v))
+          (payload (car (cddr v))))
+      (if (has dead-gens gen)
+        (values nil (list 'trap "arena-use-after-free" (cat "deref of dead arena generation " (str gen))))
+        (xaire-deref payload dead-gens)))
+    (values t v)))
+
+;; Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas.
+(def xaire-wrap-arena ((v any) (arena-stack xaae-arena-stack))
+  (if (null arena-stack)
+    v
+    (xaire-mk-aobj (car (car arena-stack)) v)))
+
+;; Tail-recursive deep check ensuring no nested dead arena objects exist
+;; Prepends a list of values onto the dead-arena traversal worklist.
+(def (xaire-push-all-wl a) ((xs (list a)) (wl (list a))) -> (list a)
+  (if (null xs) wl (xaire-push-all-wl (cdr xs) (cons (car xs) wl))))
+
+;; Pushes all keys and values of a map onto the dead-arena traversal worklist.
+(def (xaire-push-map-wl kt vt) ((ks (list kt)) (m (map kt vt)) (wl xaae-any-list)) -> xaae-any-list
+  (if (null ks)
+    wl
+    (let ((k (car ks)))
+      (xaire-push-map-wl (cdr ks) m (cons k (cons (get m k) wl))))))
+
+;; Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
+(def xaire-check-no-dead-wl ((wl xaae-any-list) (dead-gens xaae-gen-set) (agen xaae-int-map)) -> (values bool any)
+  (if (null wl)
+    (values t nil)
+    (let ((cur (car wl))
+          (rem (cdr wl)))
+      (bind ((ok bool) dv) (xaire-deref cur dead-gens)
+        (cond
+          ((null ok) (values nil dv))
+          ((xaire-tag-head-p dv 'xaire-href)
+           (let* ((addr (nth 1 dv))
+                  (g (get agen addr)))
+             (if (and (numberp g) (has dead-gens g))
+               (values nil (list 'trap "arena-use-after-free" (cat "dead arena href 0x" (xaire-to-hex addr))))
+               (xaire-check-no-dead-wl rem dead-gens agen))))
+          ((xaire-raw-p dv) (xaire-check-no-dead-wl rem dead-gens agen))
+          ((xaire-tag-head-p dv 'xaire-clo)
+           (xaire-check-no-dead-wl (xaire-push-all-wl (nth 2 dv) rem) dead-gens agen))
+          ((xaire-tag-head-p dv 'xaire-fut)
+           (xaire-check-no-dead-wl (cons (nth 1 dv) rem) dead-gens agen))
+          ((xaire-tag-head-p dv 'xaire-struct)
+           (xaire-check-no-dead-wl (xaire-push-all-wl (nth 2 dv) rem) dead-gens agen))
+          ((pairp dv)
+           (xaire-check-no-dead-wl (cons (car dv) (cons (cdr dv) rem)) dead-gens agen))
+          ((vecp dv)
+           (xaire-check-no-dead-wl (xaire-push-all-wl (xaire-vec-to-list dv) rem) dead-gens agen))
+          ((mapp dv)
+           (xaire-check-no-dead-wl (xaire-push-map-wl (map-keys dv) dv rem) dead-gens agen))
+          (t (xaire-check-no-dead-wl rem dead-gens agen)))))))
+
+;; Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
+;; Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
+(def (xaire-push-zip-wl a b) ((xs (list a)) (ys (list b)) (wl (xaae-pair-list a b))) -> (xaae-pair-list a b)
+  (if (or (null xs) (null ys))
+    wl
+    (xaire-push-zip-wl (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) wl))))
+
+;; Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
+(def (xaire-push-map-cmp-wl kt vt) ((ks (list kt)) (m1 (map kt vt)) (m2 (map kt vt)) (wl (xaae-pair-list vt vt))) -> (values bool (xaae-pair-list vt vt))
+  (if (null ks)
+    (values t wl)
+    (let ((k (car ks)))
+      (if (not (has m2 k))
+        (values nil nil)
+        (xaire-push-map-cmp-wl (cdr ks) m1 m2 (cons (cons (get m1 k) (get m2 k)) wl))))))
+
+;; Accumulates 32-bit little-endian unsigned limbs of a tag-6 heap BigInt href from highest to lowest limb.
+(def xaire-href-bigint-mag ((mem xaae-mem-map) (addr any) (i i64) (acc any))
+  (if (< i 0)
+    acc
+    (let ((limb (xaire-read-bytes-le-loop mem (+ addr 24 (* i 4)) 0 4 0)))
+      (xaire-href-bigint-mag mem addr (- i 1) (+ (* acc 4294967296) limb)))))
+
+;; Reconstructs the signed host integer value of a tag-6 heap BigInt href (header kind 48, sign at +8, nlimbs at +16, u32 limbs at +24).
+(def xaire-href-bigint-val ((addr any) (mem xaae-mem-map))
+  (let* ((hk (xaire-href-hdr-kind addr mem))
+         (sign (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64")))
+         (nl (xaire-unwrap-int (xaire-mem-load mem (+ addr 16) "i64"))))
+    (if (and (numberp hk) (= hk 48) (numberp sign) (numberp nl) (>= nl 0) (<= nl 16384))
+      (let ((mag (xaire-href-bigint-mag mem addr (- nl 1) 0)))
+        (if (< sign 0) (- 0 mag) mag))
+      nil)))
+
+;; Reads raw f64 or i64 fields from a kind-120/152 heap struct href (starting at offset 16 up to totb) as host values.
+(def xaire-href-raw-struct-fields ((mem xaae-mem-map) (addr any) (off i64) (totb i64) (is-f64 bool) (acc xaae-any-list)) -> xaae-any-list
+  (if (>= off totb)
+    (reverse acc)
+    (let ((el (if is-f64
+                (xaire-unwrap-f64 (xaire-mem-load mem (+ addr off) "f64"))
+                (xaire-unwrap-int (xaire-mem-load mem (+ addr off) "i64")))))
+      (xaire-href-raw-struct-fields mem addr (+ off 8) totb is-f64 (cons el acc)))))
+
+;; Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
+(def xaire-deref-mem ((v any) (dead-gens xaae-gen-set) (mem xaae-mem-map)) -> (values bool any)
+  (if (not (pairp v))
+    (values t v)
+    (bind ((ok bool) dv) (xaire-deref v dead-gens)
+      (cond
+        ((null ok) (values nil dv))
+        ((and (pairp dv) (eq (car dv) 'xaire-href) (not (null mem)))
+         (let ((addr (cadr dv))
+               (htag (car (cddr dv))))
+           (cond
+             ((= htag 1)
+              (values t (cons (xaire-mem-load mem (+ addr 8) "val") (xaire-mem-load mem (+ addr 16) "val"))))
+             ((= htag 5)
+              (let ((hk (xaire-href-hdr-kind addr mem)))
+                (cond
+                  ((and (numberp hk) (= hk 104))
+                   (let ((vlen (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64"))))
+                     (values t (xaire-list-to-vec (xaire-href-vec-to-list mem addr 0 vlen nil)))))
+                  ((and (numberp hk) (= hk 216))
+                   (values t (xaire-unwrap-f64 (xaire-mem-load mem (+ addr 8) "f64"))))
+                  (t (values t dv)))))
+             ((= htag 6)
+              (let ((iv (xaire-href-bigint-val addr mem)))
+                (if (numberp iv) (values t iv) (values t dv))))
+             (t (values t dv)))))
+        (t (values t dv))))))
+
+;; Walks a cons spine (unwrapping arena wrappers and tag-1 heap hrefs) for top-level result reification.
+(def xaire-reify-mem-collect-spine ((cur any) (mem xaae-mem-map) (rev-acc xaae-any-list))
+  (cond
+    ((xaire-tag-head-p cur 'xaire-aobj)
+     (xaire-reify-mem-collect-spine (nth 2 cur) mem rev-acc))
+    ((null cur) (values (reverse rev-acc) nil))
+    ((and (xaire-tag-head-p cur 'xaire-href) (= (nth 2 cur) 1) (not (null mem)))
+     (let ((addr (nth 1 cur)))
+       (xaire-reify-mem-collect-spine (xaire-mem-load mem (+ addr 16) "val") mem
+         (cons (xaire-mem-load mem (+ addr 8) "val") rev-acc))))
+    ((and (pairp cur) (not (xaire-raw-p cur)) (not (xaire-special-val-p cur)))
+     (xaire-reify-mem-collect-spine (cdr cur) mem (cons (car cur) rev-acc)))
+    (t (values (reverse rev-acc) cur))))
+
+;; Explicit-stack iterative loop materializing AIR-L heap hrefs and arena wrappers at arbitrary nesting depth.
+(def xaire-reify-mem-loop ((mode sym) (v any) (stk xaae-any-list) (mem xaae-mem-map))
+  (cond
+    ((eq mode 'enter)
+     (cond
+       ((xaire-tag-head-p v 'xaire-aobj)
+        (xaire-reify-mem-loop 'enter (nth 2 v) stk mem))
+       ((and (xaire-tag-head-p v 'xaire-href) (not (null mem)))
+        (let ((addr (nth 1 v))
+              (htag (nth 2 v)))
+          (cond
+            ((= htag 1)
+             (bind (elems tail) (xaire-reify-mem-collect-spine v mem nil)
+               (xaire-reify-mem-loop 'enter (car elems)
+                 (cons (list 'list-elems (cdr elems) nil (not (null tail)) tail) stk) mem)))
+            ((= htag 5)
+             (let ((hk (xaire-href-hdr-kind addr mem)))
+               (cond
+                 ((and (numberp hk) (= hk 104))
+                  (let ((vlen (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64"))))
+                    (if (and (numberp vlen) (>= vlen 0))
+                      (let ((items (xaire-href-vec-to-list mem addr 0 vlen nil)))
+                        (if (null items)
+                          (xaire-reify-mem-loop 'ret (vec) stk mem)
+                          (xaire-reify-mem-loop 'enter (car items)
+                            (cons (list 'vec-items (cdr items) nil) stk) mem)))
+                      (xaire-reify-mem-loop 'ret v stk mem))))
+                 ((and (numberp hk) (or (= hk 120) (= hk 152)))
+                  (let ((totb (xaire-href-totb addr mem)))
+                    (if (>= totb 16)
+                      (let ((fs (xaire-href-raw-struct-fields mem addr 16 totb (= hk 120) nil)))
+                        (xaire-reify-mem-loop 'enter (xaire-mem-load mem (+ addr 8) "val")
+                          (cons (list 'raw-struct fs) stk) mem))
+                      (xaire-reify-mem-loop 'ret v stk mem))))
+                 ((and (numberp hk) (= hk 216))
+                  (xaire-reify-mem-loop 'ret (xaire-unwrap-f64 (xaire-mem-load mem (+ addr 8) "f64")) stk mem))
+                 (t (xaire-reify-mem-loop 'ret v stk mem)))))
+            ((= htag 6)
+             (let ((iv (xaire-href-bigint-val addr mem)))
+               (xaire-reify-mem-loop 'ret (if (numberp iv) iv v) stk mem)))
+            (t (xaire-reify-mem-loop 'ret v stk mem)))))
+       ((and (pairp v) (not (xaire-raw-p v)) (not (xaire-special-val-p v)))
+        (bind (elems tail) (xaire-reify-mem-collect-spine v mem nil)
+          (xaire-reify-mem-loop 'enter (car elems)
+            (cons (list 'list-elems (cdr elems) nil (not (null tail)) tail) stk) mem)))
+       ((vecp v)
+        (let ((items (xaire-vec-to-list v)))
+          (if (null items)
+            (xaire-reify-mem-loop 'ret (vec) stk mem)
+            (xaire-reify-mem-loop 'enter (car items)
+              (cons (list 'vec-items (cdr items) nil) stk) mem))))
+       ((mapp v)
+        ;; Walk (key . value) entries, not keys plus lookups: an entry whose key contains NaN cannot be looked up.
+        (let ((kvs (xaire-map-plain-pairs v)))
+          (if (null kvs)
+            (xaire-reify-mem-loop 'ret (map) stk mem)
+            (xaire-reify-mem-loop 'enter (car (car kvs))
+              (cons (list 'map-kvs (cdr kvs) nil 'key (cdr (car kvs)) nil) stk) mem))))
+       (t (xaire-reify-mem-loop 'ret v stk mem))))
+    ((null stk) v)
+    (t
+     (let* ((fr (car stk))
+            (rest (cdr stk))
+            (ftag (car fr)))
+       (cond
+         ((eq ftag 'vec-items)
+          (let ((rem (nth 1 fr))
+                (ndone (cons v (nth 2 fr))))
+            (if (null rem)
+              (xaire-reify-mem-loop 'ret (xaire-list-to-vec (reverse ndone)) rest mem)
+              (xaire-reify-mem-loop 'enter (car rem)
+                (cons (list 'vec-items (cdr rem) ndone) rest) mem))))
+         ((eq ftag 'raw-struct)
+          (xaire-reify-mem-loop 'ret (xaire-list-to-vec (cons v (nth 1 fr))) rest mem))
+         ((eq ftag 'list-elems)
+          (let ((rem (nth 1 fr))
+                (ndone (cons v (nth 2 fr)))
+                (has-tail (nth 3 fr))
+                (raw-tail (nth 4 fr)))
+            (cond
+              ((not (null rem))
+               (xaire-reify-mem-loop 'enter (car rem)
+                 (cons (list 'list-elems (cdr rem) ndone has-tail raw-tail) rest) mem))
+              (has-tail
+               (xaire-reify-mem-loop 'enter raw-tail
+                 (cons (list 'list-tail ndone) rest) mem))
+              (t (xaire-reify-mem-loop 'ret (reverse ndone) rest mem)))))
+         ((eq ftag 'list-tail)
+          (xaire-reify-mem-loop 'ret (xaire-rt-append-prefix (nth 1 fr) v) rest mem))
+         (t
+          ;; 'map-kvs: in phase 'key SLOT holds the entry's pending value (V is the reified key); in phase 'val SLOT
+          ;; holds the reified key (V is the reified value)
+          (let ((rem-kvs (nth 1 fr))
+                (phase (nth 3 fr))
+                (slot (nth 4 fr))
+                (rpairs (nth 5 fr)))
+            (if (eq phase 'key)
+              (xaire-reify-mem-loop 'enter slot
+                (cons (list 'map-kvs rem-kvs nil 'val v rpairs) rest) mem)
+              (let ((np (cons (cons slot v) rpairs)))
+                (if (null rem-kvs)
+                  (xaire-reify-mem-loop 'ret (xaire-map-from-reified np (map)) rest mem)
+                  (xaire-reify-mem-loop 'enter (car (car rem-kvs))
+                    (cons (list 'map-kvs (cdr rem-kvs) nil 'key (cdr (car rem-kvs)) np) rest) mem)))))))))))
+
+;; Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
+;; registry (as xaire-map-put-key does), so displaying the reified map still shows it.
+(def xaire-map-from-reified ((ps (xaae-pair-list any any)) (m xaae-env-map)) -> xaae-env-map
+  (if (null ps)
+    m
+    (let ((k (car (car ps)))
+          (v (cdr (car ps))))
+      (xaire-map-from-reified (cdr ps)
+        (if (equal k k)
+          (put m k v)
+          (put (put m k xaire-mkv-tag) (xaire-nanreg-key) (cons (vec xaire-mkv-tag k v k) (xaire-map-nanreg m))))))))
+
+;; Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
+(def xaire-reify-mem-val ((v any) (mem xaae-mem-map))
+  (xaire-reify-mem-loop 'enter v nil mem))
+
+;; Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+;; internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+;; because host `equal` would compare their addresses, generations, or internal wrapper boxes.
+(def xaire-key-canon-loop ((wl xaae-any-list) (top bool)) -> bool
+  (if (null wl)
+    nil
+    (let ((v (car wl))
+          (rem (cdr wl)))
+      (cond
+        ((xaire-tag-head-p v 'xaire-href) t)
+        ((xaire-tag-head-p v 'xaire-aobj) (if top (xaire-key-canon-loop (cons (nth 2 v) rem) nil) t))
+        ((xaire-tag-head-p v 'xaire-struct) (xaire-key-canon-loop (append (nth 2 v) rem) nil))
+        ((or (xaire-mkv-p v) (xaire-nanreg-key-p v)) t)
+        ((and (pairp v) (not (xaire-raw-p v)) (not (xaire-special-val-p v)))
+         (xaire-key-canon-loop (cons (car v) (cons (cdr v) rem)) nil))
+        ((vecp v) (xaire-key-canon-loop (append (xaire-vec-to-list v) rem) nil))
+        ((mapp v) (xaire-key-canon-loop (xaire-push-map-wl (map-keys v) v rem) nil))
+        (t (xaire-key-canon-loop rem nil))))))
+
+;; Canonical host map key: a key reaching AIR-L heap hrefs (raw structs, pairs, vecs, boxed f64, BigInt) is reified to a
+;; host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
+;; instead of the virtual address of one particular copy; other keys are used as-is.
+(def xaire-map-key (dk (mem xaae-mem-map))
+  (if (and (not (null mem)) (xaire-key-canon-loop (list dk) t)) (xaire-reify-mem-val dk mem) dk))
+
+;; Unforgeable private tag of a map entry stored under a canonical key: #(tag original-key value), or
+;; #(tag original-key value canonical-key) for an entry whose key contains NaN (see xaire-map-put-key).
+(def xaire-mkv-tag (x) x)
+
+;; True when a stored map value is a canonical-key entry box.
+(def xaire-mkv-p (v) -> bool
+  (and (vecp v) (>= (vec-len v) 3) (<= (vec-len v) 4) (eq (at v 0) xaire-mkv-tag)))
+
+;; Stored map value -> program value (unboxing a canonical-key entry).
+(def xaire-mkv-val (v)
+  (if (xaire-mkv-p v) (at v 2) v))
+
+;; Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
+(def xaire-mkv-key (k v)
+  (if (xaire-mkv-p v) (at v 1) k))
+
+;; Host key of a map's NaN-key registry: it holds a private host closure, so no program key is ever equal to it.
+(def xaire-nanreg-key () (vec xaire-mkv-tag 'nanreg))
+
+;; True for the registry key in a host key list.
+(def xaire-nanreg-key-p (k) -> bool
+  (and (vecp k) (= (vec-len k) 2) (eq (at k 0) xaire-mkv-tag)))
+
+;; The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
+(def xaire-map-nanreg ((m xaae-env-map)) -> xaae-any-list
+  (get-or m (xaire-nanreg-key) nil))
+
+;; Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
+;; the value boxed together with the original key object, so map-keys returns what the program put. A key containing
+;; NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
+;; entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
+(def xaire-map-put-key ((m xaae-env-map) k v (mem xaae-mem-map)) -> xaae-env-map
+  (let ((ck (xaire-map-key k mem)))
+    (cond
+      ((not (equal ck ck))
+       (put (put m ck xaire-mkv-tag) (xaire-nanreg-key) (cons (vec xaire-mkv-tag k v ck) (xaire-map-nanreg m))))
+      ((eq ck k) (put m k v))
+      (t (put m ck (vec xaire-mkv-tag k v))))))
+
+;; Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
+(def xaire-map-get-key ((m xaae-env-map) k (mem xaae-mem-map))
+  (xaire-mkv-val (get m (xaire-map-key k mem))))
+
+;; Number of program entries of a host map (the NaN-key registry is not one).
+(def xaire-map-count ((m xaae-env-map)) -> i64
+  (if (has m (xaire-nanreg-key)) (- (map-len m) 1) (map-len m)))
+
+;; Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
+(def xaire-map-merge ((a xaae-env-map) (b xaae-env-map)) -> xaae-env-map
+  (let ((ra (xaire-map-nanreg a))
+        (rb (xaire-map-nanreg b))
+        (m (map-merge a b)))
+    (if (or (null ra) (null rb)) m (put m (xaire-nanreg-key) (append rb ra)))))
+
+;; Element-wise equality of two f64-vec or f32-vec values treating two NaNs as equal.
+(def xaire-fvec-nan-eq-p (a b (i i64) (n i64) (is-f32 bool)) -> bool
+  (if (>= i n)
+    t
+    (let ((x (if is-f32 (f32-vec-ref a i) (f64-vec-ref a i)))
+          (y (if is-f32 (f32-vec-ref b i) (f64-vec-ref b i))))
+      (if (or (and (xaire-f64-nan-p x) (xaire-f64-nan-p y)) (equal x y))
+        (xaire-fvec-nan-eq-p a b (+ i 1) n is-f32)
+        nil))))
+
+;; Structural equality treating two NaNs as equal (worklist of pairs), used to match a NaN host key to its registry box.
+(def xaire-nan-equal-wl ((wl (xaae-pair-list any any))) -> bool
+  (if (null wl)
+    t
+    (let ((a (car (car wl)))
+          (b (cdr (car wl)))
+          (rem (cdr wl)))
+      (cond
+        ((and (f64p a) (f64p b))
+         (if (or (and (xaire-f64-nan-p a) (xaire-f64-nan-p b)) (equal a b)) (xaire-nan-equal-wl rem) nil))
+        ((and (pairp a) (pairp b))
+         (xaire-nan-equal-wl (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem))))
+        ((and (vecp a) (vecp b))
+         (if (= (vec-len a) (vec-len b))
+           (xaire-nan-equal-wl (xaire-push-zip-wl (xaire-vec-to-list a) (xaire-vec-to-list b) rem))
+           nil))
+        ((and (mapp a) (mapp b))
+         (if (= (xaire-map-count a) (xaire-map-count b))
+           (xaire-nan-equal-wl (xaire-push-zip-wl (xaire-map-plain-pairs a) (xaire-map-plain-pairs b) rem))
+           nil))
+        ((and (f64-vecp a) (f64-vecp b))
+         (if (and (= (f64-vec-len a) (f64-vec-len b)) (xaire-fvec-nan-eq-p a b 0 (f64-vec-len a) nil))
+           (xaire-nan-equal-wl rem)
+           nil))
+        ((and (f32-vecp a) (f32-vecp b))
+         (if (and (= (f32-vec-len a) (f32-vec-len b)) (xaire-fvec-nan-eq-p a b 0 (f32-vec-len a) t))
+           (xaire-nan-equal-wl rem)
+           nil))
+        ((equal a b) (xaire-nan-equal-wl rem))
+        (t nil)))))
+
+;; Remove and return the first registry box whose canonical key matches CK up to NaN: (values box rest-of-registry).
+(def xaire-nanreg-take ((reg xaae-any-list) ck (acc xaae-any-list))
+  (cond
+    ((null reg) (values nil (reverse acc)))
+    ((xaire-nan-equal-wl (list (cons (at (car reg) 3) ck))) (values (car reg) (append (reverse acc) (cdr reg))))
+    (t (xaire-nanreg-take (cdr reg) ck (cons (car reg) acc)))))
+
+;; (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
+;; each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
+(def xaire-map-entries-loop ((ks xaae-any-list) (m xaae-env-map) (reg xaae-any-list) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+  (cond
+    ((null ks) (reverse acc))
+    ((xaire-nanreg-key-p (car ks)) (xaire-map-entries-loop (cdr ks) m reg acc))
+    ((equal (car ks) (car ks)) (xaire-map-entries-loop (cdr ks) m reg (cons (cons (car ks) (get m (car ks))) acc)))
+    (t
+     (bind (box reg1) (xaire-nanreg-take reg (car ks) nil)
+       (xaire-map-entries-loop (cdr ks) m reg1 (cons (cons (car ks) box) acc))))))
+
+;; All program entries of a host map as (host-key . stored-value), in key order.
+(def xaire-map-entries ((m xaae-env-map)) -> (xaae-pair-list any any)
+  (xaire-map-entries-loop (map-keys m) m (xaire-map-nanreg m) nil))
+
+;; Original key objects of a host map in its (canonical, native-matching) key order.
+(def xaire-map-orig-keys ((m xaae-env-map)) -> xaae-any-list
+  (xaire-entries-orig-keys (xaire-map-entries m) nil))
+
+;; Original key objects of host-map entries.
+(def xaire-entries-orig-keys ((es (xaae-pair-list any any)) (acc xaae-any-list)) -> xaae-any-list
+  (if (null es)
+    (reverse acc)
+    (xaire-entries-orig-keys (cdr es) (cons (xaire-mkv-key (car (car es)) (cdr (car es))) acc))))
+
+;; True when any stored value of the map is a canonical-key entry box.
+(def xaire-map-has-mkv-p ((ks xaae-any-list) (m xaae-env-map)) -> bool
+  (cond
+    ((null ks) nil)
+    ((xaire-mkv-p (get m (car ks))) t)
+    (t (xaire-map-has-mkv-p (cdr ks) m))))
+
+;; Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
+;; and reification, where the canonical key prints and compares exactly like the original object).
+(def xaire-map-plain ((m xaae-env-map)) -> xaae-env-map
+  (if (and (not (has m (xaire-nanreg-key))) (not (xaire-map-has-mkv-p (map-keys m) m)))
+    m
+    (xaire-plain-from-entries (xaire-map-entries m) (map))))
+
+;; Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
+(def xaire-plain-from-entries ((es (xaae-pair-list any any)) (acc xaae-env-map)) -> xaae-env-map
+  (if (null es)
+    acc
+    (xaire-plain-from-entries (cdr es) (put acc (car (car es)) (xaire-mkv-val (cdr (car es)))))))
+
+;; (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
+(def xaire-map-plain-pairs ((m xaae-env-map)) -> (xaae-pair-list any any)
+  (xaire-entries-plain-pairs (xaire-map-entries m) nil))
+
+;; (host-key . program-value) pairs of host-map entries.
+(def xaire-entries-plain-pairs ((es (xaae-pair-list any any)) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+  (if (null es)
+    (reverse acc)
+    (xaire-entries-plain-pairs (cdr es) (cons (cons (car (car es)) (xaire-mkv-val (cdr (car es)))) acc))))
+
+;; Reifies a list of return values from virtual memory before finalizing interpreter output.
+(def xaire-reify-mem-list ((vals xaae-any-list) (mem xaae-mem-map) (dgen xaae-gen-set) (acc xaae-any-list)) -> xaae-any-list
+  (if (null vals)
+    (reverse acc)
+    (xaire-reify-mem-list (cdr vals) mem dgen
+      (cons (xaire-reify-mem-val (car vals) mem) acc))))
+
+;; Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
+(def xaire-href-raw-payload-eq ((a1 any) (a2 any) (off i64) (totb i64) (is-f64 bool) (mem xaae-mem-map)) -> bool
+  (cond
+    ((>= off totb) t)
+    (is-f64
+     (let ((f1 (xaire-unwrap-f64 (xaire-mem-load mem (+ a1 off) "f64")))
+           (f2 (xaire-unwrap-f64 (xaire-mem-load mem (+ a2 off) "f64"))))
+       (if (and (f64p f1) (f64p f2) (f64= f1 f2))
+         (xaire-href-raw-payload-eq a1 a2 (+ off 8) totb is-f64 mem)
+         nil)))
+    (t
+     (let ((i1 (xaire-unwrap-int (xaire-mem-load mem (+ a1 off) "i64")))
+           (i2 (xaire-unwrap-int (xaire-mem-load mem (+ a2 off) "i64"))))
+       (if (and (numberp i1) (numberp i2) (= i1 i2))
+         (xaire-href-raw-payload-eq a1 a2 (+ off 8) totb is-f64 mem)
+         nil)))))
+
+;; Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist.
+(def xaire-href-vec-push-wl ((a1 any) (a2 any) (i i64) (n i64) (wl (xaae-pair-list any any)) (mem xaae-mem-map)) -> (xaae-pair-list any any)
+  (if (>= i n)
+    wl
+    (let ((e1 (xaire-mem-load mem (+ a1 16 (* i 8)) "val"))
+          (e2 (xaire-mem-load mem (+ a2 16 (* i 8)) "val")))
+      (xaire-href-vec-push-wl a1 a2 (+ i 1) n (cons (cons e1 e2) wl) mem))))
+
+;; Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements.
+(def xaire-href-raw-vs-vec-eq ((a1 any) (v2 xaae-any-vec) (i i64) (k i64) (is-f64 bool) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (if (> i k)
+    (values t t)
+    (bind (ok2 el2) (xaire-deref-mem (vec-ref v2 i) dead-gens mem)
+      (cond
+        ((null ok2) (values nil el2))
+        (is-f64
+         (let ((f1 (xaire-unwrap-f64 (xaire-mem-load mem (+ a1 8 (* i 8)) "f64")))
+               (f2 (xaire-unwrap-f64 el2)))
+           (if (and (f64p f1) (f64p f2) (f64= f1 f2))
+             (xaire-href-raw-vs-vec-eq a1 v2 (+ i 1) k is-f64 dead-gens mem)
+             (values t nil))))
+        (t
+         (let ((i1 (xaire-unwrap-int (xaire-mem-load mem (+ a1 8 (* i 8)) "i64")))
+               (i2 (xaire-unwrap-strict-int el2)))
+           (if (and (numberp i1) (numberp i2) (= i1 i2))
+             (xaire-href-raw-vs-vec-eq a1 v2 (+ i 1) k is-f64 dead-gens mem)
+             (values t nil))))))))
+
+;; Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq.
+(def xaire-deep-equal-wl ((wl (xaae-pair-list any any)) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (if (null wl)
+    (values t t)
+    (let* ((pr (car wl))
+           (rem (cdr wl)))
+      (bind (ok1 dx) (xaire-deref-mem (car pr) dead-gens mem)
+        (if (null ok1)
+          (values nil dx)
+          (bind (ok2 dy) (xaire-deref-mem (cdr pr) dead-gens mem)
+            (cond
+              ((null ok2) (values nil dy))
+              ((and (xaire-tag-head-p dx 'xaire-clo) (xaire-tag-head-p dy 'xaire-clo))
+               (if (eq dx dy) (xaire-deep-equal-wl rem dead-gens mem) (values t nil)))
+              ((or (xaire-tag-head-p dx 'xaire-clo) (xaire-tag-head-p dy 'xaire-clo))
+               (values t nil))
+              ((and (xaire-tag-head-p dx 'xaire-fut) (xaire-tag-head-p dy 'xaire-fut))
+               (if (eq dx dy) (xaire-deep-equal-wl rem dead-gens mem) (values t nil)))
+              ((or (xaire-tag-head-p dx 'xaire-fut) (xaire-tag-head-p dy 'xaire-fut))
+               (values t nil))
+              ((and (xaire-tag-head-p dx 'xaire-href) (xaire-tag-head-p dy 'xaire-href))
+               (cond
+                 ((and (= (nth 1 dx) (nth 1 dy)) (= (nth 2 dx) (nth 2 dy))
+                       (not (and (= (nth 2 dx) 5) (not (null mem))
+                                 (equal (xaire-href-hdr-kind (nth 1 dx) mem) 120))))
+                  (xaire-deep-equal-wl rem dead-gens mem))
+                 ((and (= (nth 2 dx) 5) (= (nth 2 dy) 5) (not (null mem)))
+                  (let* ((a1 (nth 1 dx))
+                         (a2 (nth 1 dy))
+                         (hk1 (xaire-href-hdr-kind a1 mem))
+                         (hk2 (xaire-href-hdr-kind a2 mem))
+                         (tb1 (xaire-href-totb a1 mem))
+                         (tb2 (xaire-href-totb a2 mem)))
+                    (cond
+                      ((and (numberp hk1) (numberp hk2) (= hk1 hk2)
+                            (or (= hk1 120) (= hk1 152))
+                            (= tb1 tb2) (>= tb1 16))
+                       (if (xaire-href-raw-payload-eq a1 a2 16 tb1 (= hk1 120) mem)
+                         (let ((t1 (xaire-mem-load mem (+ a1 8) "val"))
+                               (t2 (xaire-mem-load mem (+ a2 8) "val")))
+                           (xaire-deep-equal-wl (cons (cons t1 t2) rem) dead-gens mem))
+                         (values t nil)))
+                      ((and (numberp hk1) (numberp hk2) (= hk1 104) (= hk2 104))
+                       (let ((n1 (xaire-unwrap-int (xaire-mem-load mem (+ a1 8) "i64")))
+                             (n2 (xaire-unwrap-int (xaire-mem-load mem (+ a2 8) "i64"))))
+                         (if (and (numberp n1) (numberp n2) (= n1 n2))
+                           (xaire-deep-equal-wl (xaire-href-vec-push-wl a1 a2 0 n1 rem mem) dead-gens mem)
+                           (values t nil))))
+                      (t (values t nil)))))
+                 (t (values t nil))))
+              ((and (or (and (xaire-tag-head-p dx 'xaire-href) (= (nth 2 dx) 5) (vecp dy))
+                        (and (xaire-tag-head-p dy 'xaire-href) (= (nth 2 dy) 5) (vecp dx)))
+                    (not (null mem)))
+               (let* ((hv (if (xaire-tag-head-p dx 'xaire-href) dx dy))
+                      (vv (if (xaire-tag-head-p dx 'xaire-href) dy dx))
+                      (a1 (nth 1 hv))
+                      (hk (xaire-href-hdr-kind a1 mem))
+                      (tb (xaire-href-totb a1 mem)))
+                 (if (and (numberp hk) (or (= hk 120) (= hk 152)) (>= tb 16)
+                          (= (vec-len vv) (/ (- tb 8) 8)))
+                   (let ((k (/ (- tb 16) 8)))
+                     (bind (okc eqp) (xaire-href-raw-vs-vec-eq a1 vv 1 k (= hk 120) dead-gens mem)
+                       (cond
+                         ((null okc) (values nil eqp))
+                         ((null eqp) (values t nil))
+                         (t
+                          (let ((t1 (xaire-mem-load mem (+ a1 8) "val")))
+                            (xaire-deep-equal-wl (cons (cons t1 (vec-ref vv 0)) rem) dead-gens mem))))))
+                   (values t nil))))
+              ((and (xaire-tag-head-p dx 'xaire-struct) (xaire-tag-head-p dy 'xaire-struct))
+               (let ((fx (nth 2 dx))
+                     (fy (nth 2 dy)))
+                 (if (and (equal (nth 1 dx) (nth 1 dy)) (= (xaire-list-len fx) (xaire-list-len fy)))
+                   (xaire-deep-equal-wl (xaire-push-zip-wl fx fy rem) dead-gens mem)
+                   (values t nil))))
+              ((and (pairp dx) (not (xaire-raw-p dx)) (not (xaire-special-val-p dx))
+                    (pairp dy) (not (xaire-raw-p dy)) (not (xaire-special-val-p dy)))
+               (xaire-deep-equal-wl (cons (cons (car dx) (car dy)) (cons (cons (cdr dx) (cdr dy)) rem)) dead-gens mem))
+              ((and (vecp dx) (vecp dy))
+               (if (= (vec-len dx) (vec-len dy))
+                 (xaire-deep-equal-wl (xaire-push-zip-wl (xaire-vec-to-list dx) (xaire-vec-to-list dy) rem) dead-gens mem)
+                 (values t nil)))
+              ((and (mapp dx) (mapp dy))
+               (if (not (= (xaire-map-count dx) (xaire-map-count dy)))
+                 (values t nil)
+                 (bind (okm nwl) (xaire-push-map-cmp-wl (map-keys (xaire-map-plain dx)) (xaire-map-plain dx) (xaire-map-plain dy) rem)
+                   (if (null okm) (values t nil) (xaire-deep-equal-wl nwl dead-gens mem)))))
+              ((equal dx dy) (xaire-deep-equal-wl rem dead-gens mem))
+              (t (values t nil)))))))))
+
+;; Computes proper-list length while dereferencing each cons link against dead-arena generations.
+(def xaire-list-len-deref ((xs any) (dead-gens xaae-gen-set) (n i64))
+  (bind (ok dv) (xaire-deref xs dead-gens)
+    (cond
+      ((null ok) (values nil dv))
+      ((null dv) (values t n))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-list-len-deref (cdr dv) dead-gens (fx+ n 1)))
+      (t (values t nil)))))
+
+;; Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length.
+(def xaire-rt-list-length ((xs any) (dead-gens xaae-gen-set) (mem xaae-mem-map) (n i64))
+  (bind (ok dv) (xaire-deref xs dead-gens)
+    (cond
+      ((null ok) (values nil dv))
+      ((and (xaire-tag-head-p dv 'xaire-href) (= (nth 2 dv) 1))
+       (xaire-rt-list-length (xaire-mem-load mem (+ (nth 1 dv) 16) "val") dead-gens mem (fx+ n 1)))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-rt-list-length (cdr dv) dead-gens mem (fx+ n 1)))
+      (t (values t (list n))))))
+
+;; Reverses a list (host pairs or tag-1 hrefs) onto a tail while checking arena liveness; traps on improper lists.
+(def xaire-rev-append-deref ((xs any) (tail xaae-any-list) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref-mem xs dead-gens mem)
+    (cond
+      ((null ok) (values nil dv))
+      ((null dv) (values t tail))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-rev-append-deref (cdr dv) (cons (car dv) tail) dead-gens mem))
+      (t (values nil (list 'trap "type" "h.rev.reuse expects proper list"))))))
+
+;; Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
+(def xaire-record-alloc-gen ((agen xaae-int-map) (base any) (off i64) (limit i64) (gen i64)) -> xaae-int-map
+  (if (>= off limit)
+    agen
+    (xaire-record-alloc-gen (put agen (+ base off) gen) base (+ off 8) limit gen)))
+
+;; Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
+;; evst = (list mem hp agen asize)
+(def xaire-evac-href-step ((src-addr any) (dst-base any) (off i64) (limit i64) (tag i64) (stk xaae-any-list) (dead-gens xaae-gen-set) (outer-gen i64) (evst xaae-any-list))
+  (if (>= off limit)
+    (xaire-evac-finish (xaire-mk-href dst-base tag) stk dead-gens outer-gen evst)
+    (let* ((mem (nth 0 evst))
+           (sw (get mem (+ src-addr off))))
+      (cond
+        ((xaire-tag-head-p sw 'wval)
+         (xaire-evac-push (nth 1 sw)
+           (cons (list 'ev-href-slot src-addr dst-base off limit tag) stk)
+           dead-gens outer-gen evst))
+        ((null sw)
+         (xaire-evac-href-step src-addr dst-base (+ off 8) limit tag stk dead-gens outer-gen evst))
+        (t
+         (let ((nm (put mem (+ dst-base off) sw)))
+           (xaire-evac-href-step src-addr dst-base (+ off 8) limit tag stk dead-gens outer-gen
+             (list nm (nth 1 evst) (nth 2 evst) (nth 3 evst)))))))))
+
+;; Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation.
+(def xaire-evac-finish ((val any) (stk xaae-any-list) (dead-gens xaae-gen-set) (outer-gen i64) (evst xaae-any-list))
+  (if (null stk)
+    (values t (cons val evst))
+    (let* ((fr (car stk))
+           (rem (cdr stk))
+           (tag (nth 0 fr)))
+      (cond
+        ((eq tag 'ev-aobj)
+         (let ((og (nth 1 fr)))
+           (xaire-evac-finish (if (= og 0) val (xaire-mk-aobj og val)) rem dead-gens outer-gen evst)))
+        ((eq tag 'ev-href-slot)
+         (let* ((src-addr (nth 1 fr))
+                (dst-base (nth 2 fr))
+                (off (nth 3 fr))
+                (limit (nth 4 fr))
+                (htag (nth 5 fr))
+                (nm (put (nth 0 evst) (+ dst-base off) (list 'wval val)))
+                (nev (list nm (nth 1 evst) (nth 2 evst) (nth 3 evst))))
+           (xaire-evac-href-step src-addr dst-base (+ off 8) limit htag rem dead-gens outer-gen nev)))
+        ((eq tag 'ev-cons-l)
+         (xaire-evac-push (nth 2 fr) (cons (list 'ev-cons-r (nth 1 fr) val) rem) dead-gens outer-gen evst))
+        ((eq tag 'ev-cons-r)
+         (let ((p (cons (nth 2 fr) val)))
+           (xaire-evac-finish p rem dead-gens outer-gen evst)))
+        ((eq tag 'ev-vec)
+         (let ((done (cons val (nth 2 fr)))
+               (todo (nth 3 fr)))
+           (if (null todo)
+             (xaire-evac-finish (xaire-list-to-vec (reverse done)) rem dead-gens outer-gen evst)
+             (xaire-evac-push (car todo) (cons (list 'ev-vec (nth 1 fr) done (cdr todo)) rem) dead-gens outer-gen evst))))
+        ((eq tag 'ev-struct)
+         (let ((done (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (null todo)
+             (xaire-evac-finish (xaire-mk-struct (nth 2 fr) (reverse done)) rem dead-gens outer-gen evst)
+             (xaire-evac-push (car todo) (cons (list 'ev-struct (nth 1 fr) (nth 2 fr) done (cdr todo)) rem) dead-gens outer-gen evst))))
+        ((eq tag 'ev-clo)
+         (let ((done (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (null todo)
+             (xaire-evac-finish (xaire-mk-clo (nth 2 fr) (reverse done)) rem dead-gens outer-gen evst)
+             (xaire-evac-push (car todo) (cons (list 'ev-clo (nth 1 fr) (nth 2 fr) done (cdr todo)) rem) dead-gens outer-gen evst))))
+        ((eq tag 'ev-fut)
+         (xaire-evac-finish (xaire-mk-fut val) rem dead-gens outer-gen evst))
+        ((eq tag 'ev-map-k)
+         (let ((cur-pair (nth 1 fr)))
+           (xaire-evac-push (cdr cur-pair) (cons (list 'ev-map-v val (nth 2 fr) (nth 3 fr)) rem) dead-gens outer-gen evst)))
+        ((eq tag 'ev-map-v)
+         (let ((done (cons (cons (nth 1 fr) val) (nth 3 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xaire-evac-finish (map-from-pairs (reverse done)) rem dead-gens outer-gen evst)
+             (xaire-evac-push (car (car todo))
+               (cons (list 'ev-map-k (car todo) (cdr todo) done) rem)
+               dead-gens outer-gen evst))))
+        (t (xaire-evac-finish val rem dead-gens outer-gen evst))))))
+
+;; Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting.
+(def (xaire-evac-map-pairs kt vt) ((ks (list kt)) (m (map kt vt)) (acc (xaae-pair-list kt vt))) -> (xaae-pair-list kt vt)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (xaire-evac-map-pairs (cdr ks) m (cons (cons k (get m k)) acc)))))
+
+;; Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
+(def xaire-evac-push ((v any) (stk xaae-any-list) (dead-gens xaae-gen-set) (outer-gen i64) (evst xaae-any-list))
+  (cond
+    ((xaire-tag-head-p v 'xaire-aobj)
+     (let ((gen (nth 1 v))
+           (pl (nth 2 v)))
+       (cond
+         ((has dead-gens gen)
+          (values nil (list 'trap "arena-use-after-free" (cat "evacuate dead arena generation " (str gen)))))
+         ((> gen outer-gen)
+          (xaire-evac-push pl (cons (list 'ev-aobj outer-gen) stk) dead-gens outer-gen evst))
+         (t (xaire-evac-finish v stk dead-gens outer-gen evst)))))
+    ((xaire-raw-p v) (xaire-evac-finish v stk dead-gens outer-gen evst))
+    ((xaire-tag-head-p v 'xaire-href)
+     (let* ((addr (nth 1 v))
+            (htag (nth 2 v))
+            (agen (nth 2 evst))
+            (g (get agen addr)))
+       (cond
+         ((and (numberp g) (has dead-gens g))
+          (values nil (list 'trap "arena-use-after-free" (cat "evacuate dead arena href 0x" (xaire-to-hex addr)))))
+         ((and (numberp g) (> g outer-gen))
+          (let* ((asize (nth 3 evst))
+                 (asz (get-or asize addr 8))
+                 (hp (nth 1 evst))
+                 (nhp (+ hp asz))
+                 (agen1 (if (> outer-gen 0) (xaire-record-alloc-gen agen hp 0 asz outer-gen) agen)))
+            (->> asz
+              (put asize hp)
+              (list (nth 0 evst) nhp agen1)
+              (xaire-evac-href-step addr hp 0 asz htag stk dead-gens outer-gen))))
+         (t (xaire-evac-finish v stk dead-gens outer-gen evst)))))
+    ((xaire-tag-head-p v 'xaire-clo)
+     (let ((caps (nth 2 v)))
+       (if (null caps)
+         (xaire-evac-finish v stk dead-gens outer-gen evst)
+         (xaire-evac-push (car caps) (cons (list 'ev-clo 0 (nth 1 v) nil (cdr caps)) stk) dead-gens outer-gen evst))))
+    ((xaire-tag-head-p v 'xaire-fut)
+     (xaire-evac-push (nth 1 v) (cons (list 'ev-fut) stk) dead-gens outer-gen evst))
+    ((xaire-tag-head-p v 'xaire-struct)
+     (let ((fs (nth 2 v)))
+       (if (null fs)
+         (xaire-evac-finish v stk dead-gens outer-gen evst)
+         (xaire-evac-push (car fs) (cons (list 'ev-struct 0 (nth 1 v) nil (cdr fs)) stk) dead-gens outer-gen evst))))
+    ((pairp v)
+     (xaire-evac-push (car v) (cons (list 'ev-cons-l 0 (cdr v)) stk) dead-gens outer-gen evst))
+    ((vecp v)
+     (let ((xs (xaire-vec-to-list v)))
+       (if (null xs)
+         (xaire-evac-finish v stk dead-gens outer-gen evst)
+         (xaire-evac-push (car xs) (cons (list 'ev-vec 0 nil (cdr xs)) stk) dead-gens outer-gen evst))))
+    ((mapp v)
+     (let ((ks (map-keys v)))
+       (if (null ks)
+         (xaire-evac-finish v stk dead-gens outer-gen evst)
+         (let ((kvs (xaire-evac-map-pairs ks v nil)))
+           (xaire-evac-push (car (car kvs)) (cons (list 'ev-map-k (car kvs) (cdr kvs) nil) stk) dead-gens outer-gen evst)))))
+    (t (xaire-evac-finish v stk dead-gens outer-gen evst))))
+
+;; Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations.
+(def xaire-evacuate-list ((vals xaae-any-list) (dead-gens xaae-gen-set) (outer-gen i64) (evst xaae-any-list) (acc xaae-any-list))
+  (if (null vals)
+    (values t (cons (reverse acc) evst))
+    (bind (ok res) (xaire-evac-push (car vals) nil dead-gens outer-gen evst)
+      (if (null ok)
+        (values nil res)
+        (xaire-evacuate-list (cdr vals) dead-gens outer-gen (cdr res) (cons (car res) acc))))))
+
+;; Canonical formatter (tail-recursive explicit stack)
+;; Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
+(def xaire-fmt-f64 ((x f64)) -> str
+  (cond
+    ((xaire-f64-nan-p x) "nan")
+    ((f64= x (xaire-f64-inf)) "inf")
+    ((f64= x (xaire-f64-ninf)) "-inf")
+    (t (f64->str x))))
+
+;; Joins a list of strings with a separator string using tail-recursive accumulation.
+(def xaire-fmt-list-join ((xs xaae-str-list) (sep str) (acc xaae-str-list)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (let ((nxt (cdr xs)))
+      (if (null nxt)
+        (bytes-concat (reverse (cons (car xs) acc)))
+        (xaire-fmt-list-join nxt sep (cons sep (cons (car xs) acc)))))))
+
+;; Schedules reversed map key:value entries onto the explicit formatter stack.
+(def xaire-push-map-fmt-rev ((rkvs (xaae-pair-list any any)) (stk xaae-fmt-stk)) -> xaae-fmt-stk
+  (if (null rkvs)
+    stk
+    (let* ((kv (car rkvs))
+           (nxt (cdr rkvs))
+           (s1 (cons (cons 1 (car kv)) (cons (cons 0 ":") (cons (cons 1 (cdr kv)) stk)))))
+      (if (null nxt)
+        s1
+        (xaire-push-map-fmt-rev nxt (cons (cons 0 " ") s1))))))
+
+;; Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting.
+(def xaire-fmt-vec-elems ((ety str) (elems xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
+  (if (null elems)
+    (reverse acc)
+    (let ((el (car elems)))
+      (xaire-fmt-vec-elems ety (cdr elems)
+        (cons
+          (cond
+            ((equal ety "f64") (xaire-bits-to-f64 el))
+            ((equal ety "f32") (xaire-bits32-to-f64 el))
+            (t el))
+          acc)))))
+
+;; Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
+(def xaire-fmt-loop ((stk xaae-fmt-stk) (out xaae-str-list)) -> str
+  (if (null stk)
+    (bytes-concat (reverse out))
+    (let* ((top (car stk))
+           (rem (cdr stk))
+           (tag (car top))
+           (item (cdr top)))
+      (cond
+        ((= tag 0) (xaire-fmt-loop rem (cons item out)))
+        ((xaire-tag-head-p item 'xaire-aobj)
+         (xaire-fmt-loop (cons (cons 1 (nth 2 item)) rem) out))
+        ((xaire-tag-head-p item 'xaire-i64)
+         (xaire-fmt-loop rem (cons (str (nth 1 item)) out)))
+        ((xaire-tag-head-p item 'xaire-f64)
+         (xaire-fmt-loop rem (cons (xaire-fmt-f64 (nth 1 item)) out)))
+        ((xaire-tag-head-p item 'xaire-b1)
+         (xaire-fmt-loop rem (cons (if (nth 1 item) "t" "nil") out)))
+        ((xaire-tag-head-p item 'xaire-ptr)
+         (xaire-fmt-loop rem (cons (cat "#<ptr 0x" (cat (xaire-to-hex (nth 1 item)) ">")) out)))
+        ((xaire-tag-head-p item 'xaire-href)
+         (xaire-fmt-loop rem
+           (cons (cat "#<href 0x" (cat (xaire-to-hex (+ (nth 1 item) (nth 2 item))) ">")) out)))
+        ((xaire-tag-head-p item 'xaire-clo)
+         (xaire-fmt-loop rem (cons (cat "#<closure " (cat (nth 1 item) ">")) out)))
+        ((xaire-tag-head-p item 'xaire-fut)
+         (xaire-fmt-loop rem (cons "#<future>" out)))
+        ((xaire-tag-head-p item 'xaire-hamt-fallback)
+         (xaire-fmt-loop rem (cons "#<hamt-fallback>" out)))
+        ((xaire-tag-head-p item 'xaire-struct)
+         (let ((fs (nth 2 item)))
+           (xaire-fmt-loop
+             (xaire-push-sep-items fs (cons (cons 0 ">") rem))
+             (cons (cat "#<struct " (cat (nth 1 item) " ")) out))))
+        ((xaire-tag-head-p item 'xaire-vec)
+         (let ((es (xaire-fmt-vec-elems (nth 1 item) (nth 2 item) nil)))
+           (xaire-fmt-loop
+             (xaire-push-sep-items es (cons (cons 0 ")") rem))
+             (cons "#(" out))))
+        ((pairp item)
+         (let ((col (xaire-collect-pair item nil)))
+           (if (and (null (cdr col)) (xaire-quote-form-rev-p (car col)))
+             (xaire-fmt-loop (cons (cons 1 (car (car col))) rem) (cons "'" out))
+             (xaire-fmt-loop
+               (xaire-push-sep-items (reverse (car col))
+                 (if (null (cdr col))
+                   (cons (cons 0 ")") rem)
+                   (cons (cons 0 " . ") (cons (cons 1 (cdr col)) (cons (cons 0 ")") rem)))))
+               (cons "(" out)))))
+        ((vecp item)
+         (let ((es (xaire-vec-to-list item)))
+           (xaire-fmt-loop
+             (xaire-push-sep-items es (cons (cons 0 ")") rem))
+             (cons "#(" out))))
+        ((mapp item)
+         (let ((ks (map-keys item)))
+           (if (null ks)
+             (xaire-fmt-loop rem (cons "#{}" out))
+             (let ((kvs (xaire-map-plain-pairs item)))
+               (xaire-fmt-loop
+                 (xaire-push-map-fmt-rev (reverse kvs) (cons (cons 0 "}") rem))
+                 (cons "#{" out))))))
+        ((f64p item)
+         (xaire-fmt-loop rem (cons (xaire-fmt-f64 item) out)))
+        (t
+         (xaire-fmt-loop rem (cons (format-sexp item) out)))))))
+
+;; True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`.
+(def xaire-quote-form-rev-p ((ritems xaae-any-list)) -> bool
+  (and (pairp ritems) (pairp (cdr ritems)) (null (cdr (cdr ritems))) (eq (car (cdr ritems)) 'quote)))
+
+;; Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
+(def xaire-collect-pair ((p any) (acc xaae-any-list)) -> (pair xaae-any-list any)
+  (cond
+    ((xaire-tag-head-p p 'xaire-aobj)
+     (xaire-collect-pair (nth 2 p) acc))
+    ((and (pairp p) (not (xaire-raw-p p)) (not (xaire-special-val-p p)))
+     (xaire-collect-pair (cdr p) (cons (car p) acc)))
+    (t (cons acc p))))
+
+;; Pushes reversed items separated by space tokens onto the explicit formatter stack.
+(def xaire-push-sep-items-rev ((ritems xaae-any-list) (stk xaae-fmt-stk)) -> xaae-fmt-stk
+  (if (null ritems)
+    stk
+    (let* ((it (car ritems))
+           (nxt (cdr ritems))
+           (s1 (cons (cons 1 it) stk)))
+      (if (null nxt)
+        s1
+        (xaire-push-sep-items-rev nxt (cons (cons 0 " ") s1))))))
+
+;; Schedules a sequence of values onto the formatter stack in forward order with space separators.
+(def xaire-push-sep-items ((items xaae-any-list) (stk xaae-fmt-stk)) -> xaae-fmt-stk
+  (xaire-push-sep-items-rev (reverse items) stk))
+
+;; Formats any interpreter runtime value into its canonical printable string representation.
+(def xaire-format-val ((v any)) -> str
+  (xaire-fmt-loop (list (cons 1 v)) nil))
+
+;; Kind info: (list kind-num tag)
+(def xaire-kind-info ((name str)) -> xaae-int-list
+  (cond
+    ((equal name "pair")           (list 8   1))
+    ((equal name "string")         (list 16  2))
+    ((equal name "symbol")         (list 24  3))
+    ((equal name "closure")        (list 32  4))
+    ((equal name "cell")           (list 40  5))
+    ((equal name "bigint")         (list 48  6))
+    ((equal name "f64-vec")        (list 56  5))
+    ((equal name "pid")            (list 72  5))
+    ((equal name "f32-vec")        (list 88  5))
+    ((equal name "vec")            (list 104 5))
+    ((equal name "raw-f64-struct") (list 120 5))
+    ((equal name "i64-vec")        (list 136 5))
+    ((equal name "raw-i64-struct") (list 152 5))
+    ((equal name "map")            (list 168 5))
+    ((equal name "future")         (list 176 5))
+    ((equal name "i32-vec")        (list 184 5))
+    ((equal name "slice")          (list 200 5))
+    ((equal name "strbuf")         (list 208 5))
+    ((equal name "f64")            (list 216 5))
+    ((equal name "hnode")          (list 232 5))
+    ((equal name "u8-vec")         (list 248 5))
+    (t nil)))
+
+;; Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
+(def xaire-tc-slot-info ((name str)) -> xaae-any-list
+  (cond
+    ((equal name "base")           (list 0     nil))
+    ((equal name "thread-kind")    (list 8     nil))
+    ((equal name "nursery-start")  (list 16    nil))
+    ((equal name "nursery-end")    (list 24    nil))
+    ((equal name "nursery-size")   (list 32    nil))
+    ((equal name "old-start")      (list 40    nil))
+    ((equal name "old-end")        (list 48    nil))
+    ((equal name "old-bump")       (list 56    nil))
+    ((equal name "old-alt-start")  (list 64    nil))
+    ((equal name "old-alt-end")    (list 72    nil))
+    ((equal name "semi-size")      (list 80    nil))
+    ((equal name "is-major")       (list 96    nil))
+    ((equal name "weak-sym-head")  (list 104   nil))
+    ((equal name "weak-sym-dirty") (list 112   nil))
+    ((equal name "remset-buf")     (list 120   nil))
+    ((equal name "remset-count")   (list 128   nil))
+    ((equal name "remset-cap")     (list 136   nil))
+    ((equal name "gc-minor-cnt")   (list 144   nil))
+    ((equal name "gc-major-cnt")   (list 152   nil))
+    ((equal name "gc-bytes-alloc") (list 160   nil))
+    ((equal name "gc-bytes-live")  (list 168   nil))
+    ((equal name "extra-argc")     (list 200   nil))
+    ((equal name "catch-top")      (list 208   nil))
+    ((equal name "mv-count")       (list 216   nil))
+    ((equal name "mv-marker")      (list 224   nil))
+    ((equal name "mv-roots")       (list 232   t))
+    ((equal name "non-main")       (list 272   nil))
+    ((equal name "jit-roots")      (list 280   t))
+    ((equal name "sandbox")        (list 320   nil))
+    ((equal name "jit-chain")      (list 400   t))
+    ((equal name "equal-depth")    (list 440   nil))
+    ((equal name "fmt-depth")      (list 448   nil))
+    ((equal name "caps-mask")      (list 496   nil))
+    ((equal name "stack-limit")    (list 504   nil))
+    ((equal name "extra-args")     (list 512   t))
+    ((equal name "catch-records")  (list 8704  nil))
+    ((equal name "arena-stack")    (list 63424 nil))
+    ((equal name "sb-stack-limit") (list 65472 nil))
+    ((equal name "root-stash")     (list 65480 t))
+    ((equal name "arena-base")     (list 65488 nil))
+    ((equal name "arena-depth")    (list 65496 nil))
+    ((equal name "arena-epoch")    (list 70112 nil))
+    ((equal name "arena-epoch-gen") (list 70120 nil))
+    ((equal name "arena-epochs")   (list 72192 nil))
+    ((equal name "errbuf")         (list 65536 nil))
+    ((equal name "efw")            (list 66560 nil))
+    ((equal name "ffi-saved-hp")   (list 70016 nil))
+    ((equal name "ffi-saved-hl")   (list 70024 nil))
+    ((equal name "ffi-host-gs")    (list 70032 nil))
+    ((equal name "ffi-depth")      (list 70040 nil))
+    ((equal name "ffi-last-err")   (list 70048 nil))
+    ((equal name "ffi-saved-fp")   (list 70056 nil))
+    ((equal name "ffi-cleanup-top") (list 70064 nil))
+    ((equal name "ffi-tramp-prev") (list 70072 nil))
+    (t nil)))
+
+;; Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
+(def xaire-tc-slot-qwords ((name str)) -> i64
+  (cond
+    ((equal name "mv-roots") 4)
+    ((equal name "extra-args") 1024)
+    ((equal name "jit-roots") 2)
+    ((equal name "sandbox") 10)
+    ((equal name "catch-records") 6836)
+    ((equal name "arena-stack") 256)
+    ((equal name "arena-epochs") 64)
+    ((equal name "errbuf") 128)
+    ((equal name "efw") 8)
+    ((not (null (xaire-tc-slot-info name))) 1)
+    (t 0)))
+
+;; Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks.
+(def xaire-val-tag ((v any) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref v dead-gens)
+    (if (null ok)
+      (values nil dv)
+      (values t
+        (cond
+          ((xaire-raw-p dv) -1)
+          ((xaire-tag-head-p dv 'xaire-href) (nth 2 dv))
+          ((xaire-fixnum-p dv) 0)
+          ((numberp dv) 6)
+          ((null dv) 7)
+          ((stringp dv) 2)
+          ((symbolp dv) 3)
+          ((xaire-tag-head-p dv 'xaire-clo) 4)
+          ((xaire-tag-head-p dv 'xaire-fut) 5)
+          ((xaire-tag-head-p dv 'xaire-struct) 5)
+          ((xaire-tag-head-p dv 'xaire-hamt-fallback) 5)
+          ((pairp dv) 1)
+          ((or (vecp dv) (mapp dv) (f64p dv)
+               (f64-vecp dv) (f32-vecp dv) (i64-vecp dv) (i32-vecp dv)
+               (u8-vecp dv) (slicep dv) (strbufp dv) (pidp dv) (futurep dv))
+           5)
+          (t -1))))))
+
+;; Reads the masked object-kind subtag (bits 3..7) from an AIR-L heap object's header word at its base address.
+(def xaire-href-hdr-kind ((addr any) (mem xaae-mem-map))
+  (let ((w (get mem addr)))
+    (cond
+      ((null w) nil)
+      ((xaire-tag-head-p w 'wraw) (fxand (mod (nth 1 w) 256) 248))
+      ((numberp w) (fxand (mod w 256) 248))
+      (t nil))))
+
+;; Recognizes special guard categories (fix, nil, number, list) alongside heap-header kinds.
+(def xaire-guard-kind-p ((k any)) -> bool
+  (and (stringp k)
+       (or (not (null (xaire-kind-info k)))
+           (equal k "fix")
+           (equal k "nil")
+           (equal k "number")
+           (equal k "list"))))
+
+;; Checks whether a dereferenced value or heap href matches an AIR kind name (fix, nil, number, list, pair, vec, etc.).
+(def xaire-val-is-kind-p ((v any) (kname str) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref v dead-gens)
+    (cond
+      ((null ok) (values nil dv))
+      ((equal kname "fix") (values t (xaire-fixnum-p dv)))
+      ((equal kname "nil") (values t (null dv)))
+      ((equal kname "number")
+       (values t
+         (cond
+           ((xaire-tag-head-p dv 'xaire-href)
+            (let ((tg (nth 2 dv))
+                  (hk (xaire-href-hdr-kind (nth 1 dv) mem)))
+              (or (= tg 6) (and (= tg 5) (numberp hk) (= hk 216)))))
+           (t (or (numberp dv) (f64p dv))))))
+      ((equal kname "list")
+       (values t
+         (cond
+           ((xaire-tag-head-p dv 'xaire-href) (= (nth 2 dv) 1))
+           (t (or (null dv) (and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv))))))))
+      ((xaire-tag-head-p dv 'xaire-href)
+       (let* ((ki (xaire-kind-info kname))
+              (addr (nth 1 dv))
+              (tg (nth 2 dv))
+              (hk (xaire-href-hdr-kind addr mem)))
+         (values t
+           (if (equal kname "vec")
+             (and (= tg 5) (numberp hk) (or (= hk 104) (= hk 120) (= hk 152)))
+             (and (not (null ki))
+                  (= tg (nth 1 ki))
+                  (numberp hk)
+                  (= hk (nth 0 ki)))))))
+      (t
+       (values t
+         (cond
+           ((xaire-raw-p dv) nil)
+           ((equal kname "pair") (and (pairp dv) (not (xaire-special-val-p dv))))
+           ((equal kname "string") (stringp dv))
+           ((equal kname "symbol") (and (not (null dv)) (symbolp dv)))
+           ((equal kname "closure") (xaire-tag-head-p dv 'xaire-clo))
+           ((equal kname "bigint") (and (numberp dv) (not (xaire-fixnum-p dv))))
+           ((equal kname "f64-vec") (f64-vecp dv))
+           ((equal kname "pid") (pidp dv))
+           ((equal kname "f32-vec") (f32-vecp dv))
+           ((equal kname "vec")
+            (or (vecp dv)
+                (and (xaire-tag-head-p dv 'xaire-struct)
+                     (or (equal (nth 1 dv) "vec")
+                         (equal (nth 1 dv) "raw-f64-struct")
+                         (equal (nth 1 dv) "raw-i64-struct")))))
+           ((equal kname "raw-f64-struct")
+            (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "raw-f64-struct")))
+           ((equal kname "i64-vec") (i64-vecp dv))
+           ((equal kname "raw-i64-struct")
+            (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "raw-i64-struct")))
+           ((equal kname "map") (mapp dv))
+           ((equal kname "future") (or (futurep dv) (xaire-tag-head-p dv 'xaire-fut)))
+           ((equal kname "i32-vec") (i32-vecp dv))
+           ((equal kname "slice") (slicep dv))
+           ((equal kname "strbuf") (strbufp dv))
+           ((equal kname "f64") (f64p dv))
+           ((equal kname "u8-vec") (u8-vecp dv))
+           ((equal kname "cell")
+            (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "cell")))
+           ((equal kname "hnode")
+            (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "hnode")))
+           (t nil)))))))
+
+;; Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification.
+(def xaire-val-len ((v any) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref v dead-gens)
+    (cond
+      ((null ok) (values nil dv))
+      ((vecp dv) (values t (vec-len dv)))
+      ((stringp dv) (values t (len dv)))
+      ((mapp dv) (values t (xaire-map-count dv)))
+      ((f64-vecp dv) (values t (f64-vec-len dv)))
+      ((f32-vecp dv) (values t (f32-vec-len dv)))
+      ((i64-vecp dv) (values t (i64-vec-len dv)))
+      ((i32-vecp dv) (values t (i32-vec-len dv)))
+      ((u8-vecp dv) (values t (u8-vec-len dv)))
+      ((slicep dv) (values t (slice-len dv)))
+      ((xaire-tag-head-p dv 'xaire-struct) (values t (xaire-list-len (nth 2 dv))))
+      ((and (xaire-tag-head-p dv 'xaire-href) (not (null mem)))
+       (let ((addr (nth 1 dv))
+             (htag (nth 2 dv)))
+         (cond
+           ((= htag 1)
+            (bind (okl rlen) (xaire-rt-list-length dv dead-gens mem 0)
+              (if (null okl) (values nil rlen) (values t (car rlen)))))
+           ((= htag 5)
+            (let ((hk (xaire-href-hdr-kind addr mem)))
+              (cond
+                ((or (equal hk 104) (equal hk 168) (equal hk 56) (equal hk 88)
+                     (equal hk 136) (equal hk 184) (equal hk 248))
+                 (values t (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64"))))
+                ((or (equal hk 120) (equal hk 152))
+                 (values t (/ (- (xaire-href-totb addr mem) 8) 8)))
+                ((equal hk 200)
+                 (values t (xaire-unwrap-int (xaire-mem-load mem (+ addr 24) "i64"))))
+                (t (values t nil)))))
+           (t (values t nil)))))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-list-len-deref dv dead-gens 0))
+      ((null dv) (values t 0))
+      (t (values t nil)))))
+
+;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
+(def xaire-check-fact ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (bind (ok0 dv) (xaire-deref v dead-gens)
+    (cond
+      ((null ok0) (values nil dv))
+      ((stringp fact)
+       (cond
+         ((equal fact "fix")
+          (if (xaire-fixnum-p dv)
+            (values t nil)
+            (values nil (list 'fact-fail (cat ctx ": expected fix, got " (xaire-format-val v))))))
+         ((equal fact "nonzero")
+          (let ((nv (xaire-unwrap-strict-int dv))
+                (fv (xaire-unwrap-f64 dv)))
+            (cond
+              ((numberp nv)
+               (if (not (= nv 0))
+                 (values t nil)
+                 (values nil (list 'fact-fail (cat ctx ": expected nonzero, got 0")))))
+              ((f64p fv)
+               (if (not (f64= fv (f64 0)))
+                 (values t nil)
+                 (values nil (list 'fact-fail (cat ctx ": expected nonzero f64, got 0.0")))))
+              (t (values nil (list 'fact-fail (cat ctx ": nonzero on non-numeric " (xaire-format-val v))))))))
+         (t (values t nil))))
+      ((pairp fact)
+       (let ((hd (car fact)))
+         (cond
+           ((equal hd "kind")
+            (let ((k (nth 1 fact)))
+              (bind (ok res) (xaire-val-is-kind-p dv k dead-gens mem)
+                (cond
+                  ((null ok) (values nil res))
+                  (res (values t nil))
+                  (t
+                   (values nil (list 'fact-fail (cat ctx ": expected (kind " (cat k (cat "), got " (xaire-format-val v)))))))))))
+           ((equal hd "tag")
+            (let ((tg (nth 1 fact)))
+              (bind (ok actual) (xaire-val-tag dv dead-gens mem)
+                (cond
+                  ((null ok) (values nil actual))
+                  ((= actual tg) (values t nil))
+                  (t
+                   (values nil (list 'fact-fail (cat ctx ": expected (tag " (cat (str tg) (cat "), got tag " (str actual)))))))))))
+           ((equal hd "range")
+            (let ((lo (nth 1 fact))
+                  (hi (nth 2 fact))
+                  (nv (xaire-unwrap-strict-int dv)))
+              (if (and (numberp nv) (>= nv lo) (<= nv hi))
+                (values t nil)
+                (values nil (list 'fact-fail (cat ctx ": expected (range " (cat (str lo) (cat " " (cat (str hi) (cat "), got " (xaire-format-val v)))))))))))
+           ((equal hd "len-of")
+            (let* ((tname (nth 1 fact))
+                   (nv (xaire-unwrap-strict-int dv))
+                   (th (has env tname)))
+              (if (not th)
+                (values nil (list 'fact-fail (cat ctx ": len-of target not in scope: " tname)))
+                (bind (ok tlen) (xaire-val-len (get env tname) dead-gens mem)
+                  (cond
+                    ((null ok) (values nil tlen))
+                    ((and (numberp nv) (numberp tlen) (= nv tlen))
+                     (values t nil))
+                    (t
+                     (values nil (list 'fact-fail (cat ctx ": expected (len-of " (cat tname (cat ")=" (cat (str tlen) (cat ", got " (xaire-format-val v))))))))))))))
+           ((equal hd "len-lin") (xaire-check-len-lin v fact env dead-gens mem ctx))
+           ((equal hd "shape") (xaire-check-shape dv (str (nth 1 fact)) ctx))
+           (t (values t nil)))))
+      (t (values t nil)))))
+
+;; Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+(def xaire-len-lin-rhs ((ts any) (acc any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (if (null ts)
+    (values t acc)
+    (let ((pn (str (nth 1 (car ts)))))
+      (if (not (has env pn))
+        (values nil (list 'fact-fail (cat ctx ": len-lin peer not in scope: " pn)))
+        (bind (ok l) (xaire-val-len (get env pn) dead-gens mem)
+          (cond
+            ((null ok) (values nil l))
+            ((not (numberp l)) (values nil (list 'fact-fail (cat ctx ": len-lin peer " (cat pn " has no length")))))
+            (t (xaire-len-lin-rhs (cdr ts) (+ acc (* (nth 0 (car ts)) l)) env dead-gens mem ctx))))))))
+
+;; Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+(def xaire-check-len-lin ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (bind (ok l) (xaire-val-len v dead-gens mem)
+    (if (null ok)
+      (values nil l)
+      (bind (okr rhs) (xaire-len-lin-rhs (cdr (cdr fact)) (nth 1 fact) env dead-gens mem ctx)
+        (cond
+          ((null okr) (values nil rhs))
+          ((and (numberp l) (= l rhs)) (values t nil))
+          (t (values nil (list 'fact-fail (cat ctx ": expected len-lin length " (cat (str rhs) (cat ", got " (str l))))))))))))
+
+;; Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+(def xaire-check-shape ((dv any) (nm str) (ctx str))
+  (let ((ok (cond
+              ((xaire-tag-head-p dv 'xaire-struct) (equal (str (nth 1 dv)) nm))
+              ((and (vecp dv) (fx> (vec-len dv) 0))
+               (let ((s0 (str (vec-ref dv 0)))) (or (equal s0 nm) (equal s0 (cat "__struct_" nm)))))
+              (t nil))))
+    (if ok (values t nil) (values nil (list 'fact-fail (cat ctx ": expected (shape " (cat nm (cat "), got " (xaire-format-val dv)))))))))
+
+;; Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
+(def xaire-check-facts-list ((v any) (facts xaae-any-list) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (if (null facts)
+    (values t nil)
+    (bind (ok err) (xaire-check-fact v (car facts) env dead-gens mem ctx)
+      (if (null ok)
+        (values nil err)
+        (xaire-check-facts-list v (cdr facts) env dead-gens mem ctx)))))

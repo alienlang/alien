@@ -1,0 +1,51 @@
+;;; lib/game/agst_frame.aln -- Verified AGST v1 snapshot envelope framing & bounds.
+;;;
+;;; Float-free, crypto-free, zero imports, first-order single-return fixnum logic.
+;;; Extracted into Lean 4 (`bench/verify/game/GameExtracted.lean`) and proved in
+;;; `bench/verify/game/GameProofs.lean` (obligations G-P2 and G-P4).
+
+(module game.agst_frame
+  (export agst-header-bytes agst-agov-bytes agst-trailer-bytes agst-max-bytes
+          agst-body-offset agst-expected-bytes agst-valid-header?)
+
+  (def agst-header-bytes () -> i64 68)
+  (def agst-agov-bytes () -> i64 528)
+  (def agst-trailer-bytes () -> i64 4)
+  (def agst-max-bytes () -> i64 262144)
+
+  ;; Byte offset of game body given has-agov flag bit (0 -> 68, 1 -> 596, else -2).
+  (def agst-body-offset ((has-agov i64)) -> i64
+    (cond
+      ((fx= has-agov 0) 68)
+      ((fx= has-agov 1) 596)
+      (t -2)))
+
+  ;; Exact expected total byte length of an AGST v1 frame, -2 on bad alignment/flag, -4 over 256 KiB cap.
+  (def agst-expected-bytes ((has-agov i64) (body-len i64)) -> i64
+    (let ((off (agst-body-offset has-agov)))
+      (cond
+        ((fx< off 0) -2)
+        ((or (fx< body-len 0) (not (fx= (fxand body-len 3) 0))) -2)
+        ((fx> body-len (fx- 262144 (fx+ off 4))) -4)
+        (t (fx+ (fx+ off body-len) 4)))))
+
+  ;; Validates AGST v1 68-byte header invariants prior to CRC32 and body verification.
+  (def agst-valid-header? ((version i64) (flags i64) (accum-us i64) (fixed-dt i64)
+                           (catchup-rem i64) (max-sub i64) (pending-edges i64)
+                           (body-len i64) (total-len i64)) -> bool
+    (let ((has-agov (fxand flags 1)))
+      (and (fx= version 1)
+           (or (fx= flags 0) (fx= flags 1))
+           (fx>= fixed-dt 4167)
+           (fx<= fixed-dt 33333)
+           (fx>= accum-us 0)
+           (fx< accum-us fixed-dt)
+           (fx>= max-sub 1)
+           (fx<= max-sub 4)
+           (fx>= catchup-rem 0)
+           (fx< catchup-rem max-sub)
+           (fx>= pending-edges 0)
+           (fx<= pending-edges 65535)
+           (fx>= body-len 0)
+           (fx= (fxand body-len 3) 0)
+           (fx= total-len (agst-expected-bytes has-agov body-len))))))

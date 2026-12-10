@@ -1,0 +1,51 @@
+
+;; ---------------------------------------------------------------------------
+;; Exported Standalone Entrypoint (xa-cli-main)
+;; ---------------------------------------------------------------------------
+
+;; Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((argv (sys-argv))
+         (argv0 (list-head-or argv ""))
+         (args (if (null argv) nil (cdr argv))))
+    (if (null args)
+      (xar-err "no script given (use --help for usage)" 2)
+      (xar-let-ok-with (e (xar-err e 2))
+        ((opts (xar-parse-args-loop args (xar-default-opts))))
+        (cond
+          ((get-or opts "help" nil) (xar-print-help))
+          ((get-or opts "self-test" nil)
+           (let* ((self-exe (xar-real-self-exe argv0))
+                  (self-dir (if (xar-abs-path-p self-exe) (xar-dirname self-exe) ""))
+                  (mnts (xar-load-mountinfo)))
+             (xar-run-self-test opts self-exe self-dir mnts)))
+          ((and (get-or opts "strict-types" nil) (get-or opts "no-typecheck" nil))
+           (xar-err "--strict-types cannot be combined with --no-typecheck" 2))
+          ((and (get-or opts "build-only" nil) (get-or opts "no-cache" nil))
+           (xar-err "--build-only cannot be combined with --no-cache" 2))
+          ((null (get-or opts "script" nil))
+           (xar-err "missing <script.aln> (use --help for usage)" 2))
+          (t
+           (let ((script-path (get-or opts "script" "")))
+             (cond
+               ((or (fx= (len script-path) 0) (xar-has-bad-ctrl-p script-path))
+                (xar-err "invalid script path" 1))
+               ((not (xar-regular-file-p script-path))
+                (xar-err (cat "script file not found or not a regular file: " script-path) 1))
+               (t
+                (let ((self-dir (xar-real-self-dir argv0))
+                      (proc-env (xar-load-proc-env))
+                      (proc-st (xar-load-proc-status))
+                      (mnts (xar-load-mountinfo)))
+                  (xar-let-ok-with (e (xar-err e 1))
+                    ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") "alien CLI" "--cli" mnts))
+                     (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") "compiler" "--compiler" mnts)))
+                    (let ((repo-root (xar-detect-repo-root self-dir cli)))
+                      (xar-let-ok-with (e (xar-err e 1))
+                        ((lib-dir (xar-resolve-lib-dir (get-or opts "lib-dir" nil) repo-root)))
+                        (let* ((env-no-cache (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1"))
+                               (no-cache (or (get-or opts "no-cache" nil)
+                                             (and env-no-cache (not (get-or opts "build-only" nil))))))
+                          (if no-cache
+                            (xar-run-no-cache opts cli compiler lib-dir)
+                            (xar-run-cached opts cli compiler lib-dir repo-root proc-env proc-st mnts))))))))))))))))

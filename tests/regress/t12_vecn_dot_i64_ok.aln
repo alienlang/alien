@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: symbolic lengths work on the packed `i64-vec` family, not only on `f64-vec`.
+(def (isum N) ((a (i64-vec N)) (b (i64-vec N))) -> i64
+  (fx+ (i64-vec-ref a 0) (i64-vec-ref b 1)))
+(def main () -> i64 (isum (i64-vec-from-list (list 3 4 5)) (i64-vec-from-list (list 6 7 8))))

@@ -1,0 +1,445 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m14_gap1_quant_mma_test.aln -- Tensor-core W8A16/W4A16 GEMM parity and CUDA Graph safety.
+;;; On a CUDA device (sm_80 or newer) this checks:
+;;;   1. QUANT_W8A16 and QUANT_W4A16 (GEMV and GEMM verbs) against an FP64 host reference for
+;;;      M in {1, 4, 8, 13, 16, 32, 37, 64, 128, 131, 512} with N tails, f16 and bf16 activations,
+;;;      bias, a residual aliased with the output, group sizes 32/64/128 and NaN/Inf/overflow rows.
+;;;   2. Llama-3 projection shapes (QKV, O, gate/up, down and a wide lm_head) against the FP32
+;;;      scalar path on bit-identical activation values.
+;;;   3. The batched W4T_GEMV path (2 <= M <= 8) against the single-token W4T kernel.
+;;;   4. CUDA Graph capture and replay of every tensor-core kernel family, and active_handles == 0.
+;;; Without a CUDA device it prints [SKIP] and exits 0. Run from the repository root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap1_quant_mma_test.aln --run main
+
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+
+;; Unwraps an (ok . v) RPC result or fails the test with context.
+(def- must ((ctx str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Asserts a condition with a contextual failure message.
+(def- check ((ctx str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " ctx))))
+
+;; Advances a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fills v[i, n) with uniform values in [-amp, amp) drawn from seed s.
+(def- fill-uniform ((v !f32-vec) (i i64) (n i64) (s i64) (amp f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((s1 (lcg s))
+           (u (f64- (f64* (f64/ (f64 (fxshr s1 7)) 16777216.0) 2.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u amp))))
+      (fill-uniform v1 (fx+ i 1) n s1 amp))))
+
+;; Returns n uniform values in [-amp, amp).
+(def- uniform ((n i64) (seed i64) (amp f64)) -> f32-vec
+  (fill-uniform (f32-vec-make n 0.0) 0 n seed amp))
+
+;; Returns a copy of v with element i replaced, used to plant NaN, Inf and huge activations.
+(def- plant ((v f32-vec) (i i64) (x f64)) -> f32-vec
+  (let* ((n (f32-vec-len v))
+         ((w !f32-vec) (copy-row v (f32-vec-make n 0.0) 0 0 n)))
+    (put w (fxmod i n) x)))
+
+;; Uploads activations in the requested half dtype and returns (handle . exact-values).
+(def- upload-half ((sess rt/RtSession) (f16 bool) (vals f32-vec)) -> (pair i64 f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((h (must "upload x" (if f16 (rt/rt-upload-f16 sess vals) (rt/rt-upload-bf16 sess vals))))
+         (back (must "download x" (if f16 (rt/rt-download-f16 sess h) (rt/rt-download-bf16 sess h)))))
+    (cons h back)))
+
+;; Packed quantized weights plus the host copies needed for the reference.
+(struct QW
+  (w4 bool) (n i64) (k i64) (group i64)
+  (packed i64) (scale i64) (zero i64)
+  (codes str) (scales f32-vec) (zeros f32-vec))
+
+;; Packs random f32 weights [n, k] on the device and downloads the packing.
+(def- pack-weights ((sess rt/RtSession) (w4 bool) (n i64) (k i64) (group i64) (sym bool) (seed i64))
+  -> QW (!io !fs !fs-ro !net !try)
+  (let* ((wh (must "upload w" (rt/rt-upload-f32 sess (uniform (fx* n k) seed 0.05))))
+         (hs (must "pack" (if w4 (qnt/quant-pack-w4! sess wh n k group sym) (qnt/quant-pack-w8! sess wh n k))))
+         (_f (must "free w" (rt/rt-free sess wh)))
+         (packed (car hs))
+         (scale (cadr hs))
+         (zero (if w4 (car (cdr (cdr hs))) 0)))
+    (make-qw w4 n k group packed scale zero
+             (must "dl codes" (rt/rt-download-bytes sess packed))
+             (must "dl scale" (rt/rt-download-f32 sess scale))
+             (if w4 (must "dl zero" (rt/rt-download-f32 sess zero)) (f32-vec-make 1 0.0)))))
+
+;; Frees the device buffers of one packed weight.
+(def- free-weights ((sess rt/RtSession) (q QW)) -> bool (!io !net !try)
+  (must "free packed" (rt/rt-free sess (qw-packed q)))
+  (must "free scale" (rt/rt-free sess (qw-scale q)))
+  (if (qw-w4 q) (must "free zero" (rt/rt-free sess (qw-zero q))) nil)
+  t)
+
+;; Dequantizes weight (row, j) exactly as the QUANT_* contract defines it.
+(def- deq ((q QW) (row i64) (j i64)) -> f64
+  (let ((k (qw-k q)))
+    (if (qw-w4 q)
+      (let* ((e (fx+ (fx* row k) j))
+             (b (byte (qw-codes q) (fxshr e 1)))
+             (code (if (fx= (fxand e 1) 0) (fxand b 15) (fxshr b 4)))
+             (g (fx+ (fx* row (fx/ (fx+ k (fx- (qw-group q) 1)) (qw-group q))) (fx/ j (qw-group q)))))
+        (f64* (f64- (f64 code) (f32-vec-ref (qw-zeros q) g)) (f32-vec-ref (qw-scales q) g)))
+      (let* ((b (byte (qw-codes q) (fx+ (fx* row k) j)))
+             (code (if (fx>= b 128) (fx- b 256) b)))
+        (f64* (f64 code) (f32-vec-ref (qw-scales q) row))))))
+
+;; Accumulates the FP64 dot of activation row m and weight row n with its magnitude.
+(def- ref-dot ((q QW) (x f32-vec) (m i64) (n i64) (j i64) (acc f64) (mag f64)) -> (pair f64 f64)
+  (if (fx>= j (qw-k q))
+    (cons acc mag)
+    (let ((p (f64* (deq q n j) (f32-vec-ref x (fx+ (fx* m (qw-k q)) j)))))
+      (ref-dot q x m n (fx+ j 1) (f64+ acc p) (f64+ mag (fabs p))))))
+
+;; True when got matches ref: identical non-finite class or within 2e-5 of the term magnitude.
+(def- close-p ((got f64) (ref f64) (mag f64)) -> bool
+  (cond
+    ((f64-nan-p ref) (f64-nan-p got))
+    ((f64-inf-p ref) (f64= got ref))
+    (t (and (not (f64-nan-p got)) (not (f64> (fabs (f64- got ref)) (f64+ (f64* 2.0e-5 mag) 1.0e-30)))))))
+
+;; Checks every output y[m, n] against the FP64 reference plus bias and residual.
+(def- check-outputs ((q QW) (x f32-vec) (y f32-vec) (bias f32-vec) (res f32-vec) (m i64) (i i64) (bad i64)) -> i64
+  (let ((n (qw-n q)))
+    (if (fx>= i (fx* m n))
+      bad
+      (let* ((row (fx/ i n))
+             (col (fxmod i n))
+             (d (ref-dot q x row col 0 0.0 0.0))
+             (b (f32-vec-ref bias col))
+             (r (f32-vec-ref res i))
+             (ref (f64+ (f64+ (car d) b) r))
+             (mag (f64+ (cdr d) (f64+ (fabs b) (fabs r)))))
+        (check-outputs q x y bias res m (fx+ i 1)
+                       (if (close-p (f32-vec-ref y i) ref mag) bad (fx+ bad 1)))))))
+
+;; Absolute value.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two values (NaN in b propagates).
+(def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Signals a NaN.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+
+;; True for NaN.
+(def- f64-nan-p ((x f64)) -> bool (not (f64= x x)))
+
+;; True for an infinity.
+(def- f64-inf-p ((x f64)) -> bool (and (f64= x x) (f64> (fabs x) 1.7e308)))
+
+;; Runs QUANT_W*A16 for one activation batch, returning the downloaded f32 output.
+(def- run-linear ((sess rt/RtSession) (q QW) (x i64) (m i64) (bias i64) (res-vals f32-vec) (alias bool))
+  -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((y (if alias
+              (must "upload residual" (rt/rt-upload-f32 sess res-vals))
+              (must "alloc y" (cg/cg-alloc! sess "f32" (fx* m (qw-n q))))))
+         (resid (if alias y 0))
+         (_r (must "quant linear"
+                   (if (qw-w4 q)
+                     (qnt/quant-linear-w4-into! sess x (qw-packed q) (qw-scale q) (qw-zero q) y m (qw-n q) (qw-k q)
+                                                (qw-group q) bias resid)
+                     (qnt/quant-linear-w8-into! sess x (qw-packed q) (qw-scale q) y m (qw-n q) (qw-k q) bias resid))))
+         (out (must "download y" (rt/rt-download-f32 sess y))))
+    (must "free y" (rt/rt-free sess y))
+    out))
+
+;; One exact-reference case: (w4 f16 m n k group sym bias alias special).
+(def- exact-case ((sess rt/RtSession) (w4 bool) (f16 bool) (m i64) (n i64) (k i64) (group i64)
+                  (sym bool) (with-bias bool) (alias bool) (special bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((q (pack-weights sess w4 n k group sym (fx+ 17 (fx+ m n))))
+         (raw (uniform (fx* m k) (fx+ 91 m) 1.0))
+         (x1 (if special (plant (plant (plant raw (fx+ k 3) (nan)) (fx+ (fx* 2 k) 5) (f64/ 1.0 0.0)) 7 3.0e38) raw))
+         (xu (upload-half sess f16 (if (and special f16) (plant x1 7 0.5) x1)))
+         (bias-vals (if with-bias (uniform n 5 0.5) (f32-vec-make n 0.0)))
+         (bias (if with-bias (must "upload bias" (rt/rt-upload-f32 sess bias-vals)) 0))
+         (res-vals (if alias (uniform (fx* m n) 7 0.5) (f32-vec-make (fx* m n) 0.0)))
+         (y (run-linear sess q (car xu) m bias res-vals alias))
+         (bad (check-outputs q (cdr xu) y bias-vals res-vals m 0 0)))
+    (must "free x" (rt/rt-free sess (car xu)))
+    (if with-bias (must "free bias" (rt/rt-free sess bias)) nil)
+    (free-weights sess q)
+    (check (cat (if w4 "W4A16" "W8A16") (if f16 " f16" " bf16") " M=" (str m) " N=" (str n) " K=" (str k)
+                " g=" (str group) " special=" (if special "1" "0") ": " (str bad) " mismatches")
+           (fx= bad 0))))
+
+;; Exact-reference sweep over M tails, dtypes, groups, bias, residual aliasing and specials.
+(def- exact-suite ((sess rt/RtSession) (ms (list i64)) (i i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null ms)
+    i
+    (let* ((m (car ms))
+           (f16 (fx= (fxmod i 3) 1))
+           (group
+             (cond
+               ((fx= (fxmod i 3) 0) 128)
+               ((fx= (fxmod i 3) 1) 32)
+               (t 64)))
+           (n (fx+ 72 (fx* 8 (fxmod i 4))))
+           (k (fx+ 256 (fx* 128 (fxmod i 2)))))
+      (exact-case sess nil f16 m n k group (fx= (fxmod i 2) 0) (fx= (fxmod i 2) 1) (fx= (fxmod i 3) 2) nil)
+      (exact-case sess t f16 m n k group (fx= (fxmod i 2) 0) (fx= (fxmod i 2) 1) (fx= (fxmod i 3) 2) nil)
+      (exact-case sess nil f16 m n k 128 t nil nil t)
+      (exact-case sess t (not f16) m n k 128 t nil nil t)
+      (exact-suite sess (cdr ms) (fx+ i 1)))))
+
+;; Builds a byte string of length n from a 65537-byte random block (period not a multiple of K).
+(def- random-bytes ((n i64) (seed i64)) -> str
+  (sub (grow-bytes (bytes-concat (byte-list 0 65537 seed nil)) n) 0 n))
+
+;; Collects LCG bytes as one-byte strings, in reverse order.
+(def- byte-list ((i i64) (n i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let ((s1 (lcg s)))
+      (byte-list (fx+ i 1) n s1 (cons (bytes-byte (fxand (fxshr s1 11) 255)) acc)))))
+
+;; Doubles s until it holds at least n bytes.
+(def- grow-bytes ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) s (grow-bytes (cat s s) n)))
+
+;; Uploads random packed codes and scales of shape [n, k] for the cross-path check.
+(def- random-qw ((sess rt/RtSession) (w4 bool) (n i64) (k i64)) -> QW (!io !fs !fs-ro !net !try)
+  (let* ((nbytes (if w4 (fx/ (fx* n k) 2) (fx* n k)))
+         (codes (random-bytes nbytes (fx+ n k)))
+         (groups (if w4 (fx/ k 128) 1))
+         (sc (uniform (fx* n groups) 3 0.002))
+         (packed (must "upload codes" (rt/rt-upload-bytes sess (if w4 "i32" "u8") (if w4 (fx/ nbytes 4) nbytes) codes)))
+         (scale (must "upload scale" (rt/rt-upload-f32 sess sc)))
+         (zero (if w4 (must "fill zero" (rt/rt-fill sess "f32" (fx* n groups) 8.0)) 0)))
+    (make-qw w4 n k 128 packed scale zero "" sc (f32-vec-make 1 0.0))))
+
+;; Largest |a - b| and largest |b| over two equally sized vectors.
+(def- max-diff ((a f32-vec) (b f32-vec) (i i64) (d f64) (mx f64)) -> (pair f64 f64)
+  (if (fx>= i (f32-vec-len a))
+    (cons d mx)
+    (max-diff a b (fx+ i 1)
+              (fmax d (fabs (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+              (fmax mx (fabs (f32-vec-ref b i))))))
+
+;; Cross-checks the tensor-core path (bf16 X) against the FP32 scalar path on identical values.
+(def- shape-case ((sess rt/RtSession) (w4 bool) (m i64) (n i64) (k i64) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((q (random-qw sess w4 n k))
+         (xu (upload-half sess nil (uniform (fx* m k) (fx+ m 3) 1.0)))
+         (x32 (must "upload x f32" (rt/rt-upload-f32 sess (cdr xu))))
+         (y-tc (run-linear sess q (car xu) m 0 (f32-vec-make 1 0.0) nil))
+         (y-ref (run-linear sess q x32 m 0 (f32-vec-make 1 0.0) nil))
+         (d (max-diff y-tc y-ref 0 0.0 0.0)))
+    (must "free x" (rt/rt-free sess (car xu)))
+    (must "free x32" (rt/rt-free sess x32))
+    (free-weights sess q)
+    (print (cat "  [PASS] " (if w4 "W4A16 " "W8A16 ") label " M=" (str m) " N=" (str n) " K=" (str k)
+                " max-abs-diff=" (str (car d)) " (max |y| " (str (cdr d)) ")"))
+    (check (cat label " cross-path diff") (f64< (car d) (f64+ (f64* 2.0e-5 (cdr d)) 1.0e-6)))))
+
+;; Llama-3 1B projection shapes plus a wide 128256-row lm_head, over decode and prefill sizes.
+(def- shape-suite ((sess rt/RtSession) (ms (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ms)
+    t
+    (let ((m (car ms)))
+      (shape-case sess nil m 3072 2048 "qkv")
+      (shape-case sess t m 2048 2048 "o")
+      (shape-case sess nil m 16384 2048 "gate_up")
+      (shape-case sess t m 2048 8192 "down")
+      (shape-case sess (fx= m 32) m 128256 256 "lm_head")
+      (shape-suite sess (cdr ms)))))
+
+;; Copies codes into a u32 slot, packs it into the W4T layout and returns the W4T handle.
+(def- w4t-weights ((sess rt/RtSession) (q QW)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((n (qw-n q))
+         (k (qw-k q))
+         (src (must "upload w4t src" (rt/rt-upload-bytes sess "u32" (fx/ (fx* n k) 8) (qw-codes q))))
+         (dst (must "alloc w4t" (cg/cg-alloc! sess "u32" (w4t/w4t-packed-numel n k))))
+         (_p (must "w4t pack" (w4t/w4t-pack! sess src dst n k))))
+    (must "free w4t src" (rt/rt-free sess src))
+    dst))
+
+;; Uploads optional half-precision bias [n] and residual [rows, n] handles (0 when absent).
+(def- w4t-extras ((sess rt/RtSession) (f16 bool) (bias f32-vec) (res f32-vec)) -> (pair i64 i64) (!io !fs !fs-ro !net !try)
+  (if (fx= (f32-vec-len bias) 0)
+    (cons 0 0)
+    (cons (car (upload-half sess f16 bias)) (car (upload-half sess f16 res)))))
+
+;; Runs W4T_GEMV with optional bias/residual and downloads its half-precision output as f32 values.
+(def- run-w4t ((sess rt/RtSession) (q QW) (pw i64) (x i64) (m i64) (f16 bool) (bias f32-vec) (res f32-vec))
+  -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((ex (w4t-extras sess f16 bias res))
+         (y (must "alloc w4t y" (cg/cg-alloc! sess (if f16 "f16" "bf16") (fx* m (qw-n q)))))
+         (_g (must "w4t gemv" (w4t/w4t-gemv! sess x pw (qw-scale q) 0 (car ex) (cdr ex) y m (qw-n q) (qw-k q) 128)))
+         (out (must "dl w4t y" (if f16 (rt/rt-download-f16 sess y) (rt/rt-download-bf16 sess y)))))
+    (must "free w4t y" (rt/rt-free sess y))
+    (if (fx> (car ex) 0) (progn (must "free b" (rt/rt-free sess (car ex))) (must "free r" (rt/rt-free sess (cdr ex)))) nil)
+    out))
+
+;; Counts outputs of token t that differ between the batched and single-token kernels.
+(def- count-diff ((a f32-vec) (b f32-vec) (off i64) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n)
+    bad
+    (let* ((x (f32-vec-ref a (fx+ off i)))
+           (y (f32-vec-ref b i))
+           (same (or (f64= x y) (and (f64-nan-p x) (f64-nan-p y)))))
+      (count-diff a b off (fx+ i 1) n (if same bad (fx+ bad 1))))))
+
+;; Returns elements [off, off + n) of v.
+(def- slice-vec ((v f32-vec) (off i64) (n i64)) -> f32-vec
+  (copy-row v (f32-vec-make n 0.0) off 0 n))
+
+;; Compares batched W4T_GEMV rows with single-token W4T_GEMV calls, token by token.
+(def- w4t-tokens ((sess rt/RtSession) (q QW) (pw i64) (xs f32-vec) (yb f32-vec) (m i64) (t i64) (f16 bool)
+                  (bias f32-vec) (res f32-vec) (bad i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (fx>= t m)
+    bad
+    (let* ((k (qw-k q))
+           (n (qw-n q))
+           (xu (upload-half sess f16 (slice-vec xs (fx* t k) k)))
+           (r1 (if (fx= (f32-vec-len bias) 0) res (slice-vec res (fx* t n) n)))
+           (y1 (run-w4t sess q pw (car xu) 1 f16 bias r1)))
+      (must "free x1" (rt/rt-free sess (car xu)))
+      (w4t-tokens sess q pw xs yb m (fx+ t 1) f16 bias res (count-diff yb y1 (fx* t n) 0 n bad)))))
+
+;; Copies k values starting at off into dst.
+(def- copy-row ((src f32-vec) (dst !f32-vec) (off i64) (i i64) (k i64)) -> !f32-vec
+  (if (fx>= i k) dst (copy-row src (put dst i (f32-vec-ref src (fx+ off i))) off (fx+ i 1) k)))
+
+;; Batched W4T_GEMV parity for one (m, n, k, dtype) case, optionally with bias and residual.
+(def- w4t-case ((sess rt/RtSession) (m i64) (n i64) (k i64) (f16 bool) (extras bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((q (pack-weights sess t n k 128 t (fx+ 5 m)))
+         (pw (w4t-weights sess q))
+         (xu (upload-half sess f16 (uniform (fx* m k) (fx+ 11 m) 1.0)))
+         (bias (if extras (uniform n 13 0.5) (f32-vec-make 0 0.0)))
+         (res (if extras (uniform (fx* m n) 17 0.5) (f32-vec-make 0 0.0)))
+         (yb (run-w4t sess q pw (car xu) m f16 bias res))
+         (bad (w4t-tokens sess q pw (cdr xu) yb m 0 f16 bias res 0)))
+    (must "free x" (rt/rt-free sess (car xu)))
+    (must "free w4t" (rt/rt-free sess pw))
+    (free-weights sess q)
+    (print (cat "  [PASS] W4T_GEMV batched M=" (str m) " N=" (str n) " K=" (str k) (if f16 " f16" " bf16")
+                (if extras " +bias+residual" "") ": bit-identical to the single-token kernel"))
+    (check (cat "W4T batched mismatches: " (str bad)) (fx= bad 0))))
+
+;; Captures one batched W4T_GEMV in a CUDA Graph and checks the replay against the eager result.
+(def- w4t-graph ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((q (pack-weights sess t 1032 1024 128 t 77))
+         (pw (w4t-weights sess q))
+         (xu (upload-half sess nil (uniform (fx* 8 1024) 23 1.0)))
+         (eager (run-w4t sess q pw (car xu) 8 nil (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))
+         (y (must "alloc graph y" (cg/cg-alloc! sess "bf16" (fx* 8 1032))))
+         (_b (must "cgraph begin" (cg/cg-begin! sess)))
+         (_g (must "capture w4t" (w4t/w4t-gemv! sess (car xu) pw (qw-scale q) 0 0 0 y 8 1032 1024 128)))
+         (gid (must "cgraph end" (cg/cg-end! sess)))
+         (_r (must "cgraph run" (cg/cg-run! sess gid t 2)))
+         (got (must "dl graph y" (rt/rt-download-bf16 sess y)))
+         (bad (count-diff eager got 0 0 (f32-vec-len got) 0)))
+    (must "cgraph free" (cg/cg-free! sess gid))
+    (must "free y" (rt/rt-free sess y))
+    (must "free x" (rt/rt-free sess (car xu)))
+    (must "free w4t" (rt/rt-free sess pw))
+    (free-weights sess q)
+    (print "  [PASS] CUDA Graph capture + replay of batched W4T_GEMV: bit-identical")
+    (check (cat "W4T graph replay mismatches: " (str bad)) (fx= bad 0))))
+
+;; One captured linear: packed weights, activations, eager output and graph output slot.
+(struct GCase (q QW) (x i64) (m i64) (eager f32-vec) (y i64))
+
+;; Prepares one graph case and records its eager output.
+(def- gcase ((sess rt/RtSession) (w4 bool) (m i64) (n i64) (k i64)) -> GCase (!io !fs !fs-ro !net !try)
+  (let* ((q (random-qw sess w4 n k))
+         (xu (upload-half sess (fx= (fxmod m 2) 1) (uniform (fx* m k) (fx+ 29 m) 1.0)))
+         (eager (run-linear sess q (car xu) m 0 (f32-vec-make 1 0.0) nil))
+         (y (must "alloc graph y" (cg/cg-alloc! sess "f32" (fx* m n)))))
+    (make-gcase q (car xu) m eager y)))
+
+;; Enqueues one case into the open capture.
+(def- gcase-launch ((sess rt/RtSession) (c GCase)) -> bool (!io !net !try)
+  (let ((q (gcase-q c)))
+    (must "capture linear"
+          (if (qw-w4 q)
+            (qnt/quant-linear-w4-into! sess (gcase-x c) (qw-packed q) (qw-scale q) (qw-zero q) (gcase-y c) (gcase-m c)
+                                       (qw-n q) (qw-k q) 128 0 0)
+            (qnt/quant-linear-w8-into! sess (gcase-x c) (qw-packed q) (qw-scale q) (gcase-y c) (gcase-m c)
+                                       (qw-n q) (qw-k q) 0 0)))
+    t))
+
+;; Verifies a replayed output is bit-identical to the eager one, then frees the case.
+(def- gcase-finish ((sess rt/RtSession) (c GCase)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((got (must "dl graph y" (rt/rt-download-f32 sess (gcase-y c))))
+         (bad (count-diff (gcase-eager c) got 0 0 (f32-vec-len got) 0)))
+    (must "free graph y" (rt/rt-free sess (gcase-y c)))
+    (must "free graph x" (rt/rt-free sess (gcase-x c)))
+    (free-weights sess (gcase-q c))
+    (check (cat "graph replay mismatch M=" (str (gcase-m c)) ": " (str bad)) (fx= bad 0))))
+
+;; Enqueues every case in order.
+(def- gcase-launch-all ((sess rt/RtSession) (cs (list GCase))) -> bool (!io !net !try)
+  (if (null cs) t (progn (gcase-launch sess (car cs)) (gcase-launch-all sess (cdr cs)))))
+
+;; Verifies and frees every case in order.
+(def- gcase-finish-all ((sess rt/RtSession) (cs (list GCase))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t (progn (gcase-finish sess (car cs)) (gcase-finish-all sess (cdr cs)))))
+
+;; Captures one linear per tensor-core kernel family, replays the graph twice and compares.
+(def- graph-suite ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cases (list (gcase sess nil 8 1032 1024) (gcase sess nil 13 1032 1024) (gcase sess nil 32 4104 512)
+                      (gcase sess nil 27 1032 512) (gcase sess nil 64 1032 512) (gcase sess nil 300 6152 512)
+                      (gcase sess nil 260 3080 512) (gcase sess t 8 1032 1024) (gcase sess t 16 1032 1024)
+                      (gcase sess t 32 1032 512) (gcase sess t 96 1032 512) (gcase sess t 300 5128 512)))
+         (_b (must "cgraph begin" (cg/cg-begin! sess)))
+         (_l (gcase-launch-all sess cases))
+         (gid (must "cgraph end" (cg/cg-end! sess)))
+         (_r (must "cgraph run" (cg/cg-run! sess gid t 2))))
+    (gcase-finish-all sess cases)
+    (must "cgraph free" (cg/cg-free! sess gid))
+    (print (cat "  [PASS] CUDA Graph capture + replay of " (str (length cases)) " tensor-core GEMMs: bit-identical"))
+    t))
+
+;; Runs every suite on an open CUDA session.
+(def- run-all ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (must "quant warmup" (qnt/quant-warmup! sess))
+  (exact-suite sess (list 1 4 8 13 16 32 37 64 128 131 512) 0)
+  (print "  [PASS] exact FP64 parity: W8A16/W4A16 x f16/bf16 over M in {1,4,8,13,16,32,37,64,128,131,512}")
+  (shape-suite sess (list 1 8 32 128 512))
+  (w4t-case sess 8 136 512 nil t)
+  (w4t-case sess 7 72 384 t nil)
+  (w4t-case sess 3 2056 4096 nil t)
+  (w4t-case sess 2 40 8192 t t)
+  (w4t-graph sess)
+  (graph-suite sess))
+
+;; Starts ALIEN_ML_RT, or a daemon from rt-build-daemon's source-hash cache, on CUDA device 0. Without a C11 compiler or a
+;; CUDA device nothing runs, so it declares a whole-suite skip (tk/skip-suite!); a daemon that fails to compile fails.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((override (sh/getenv "ALIEN_ML_RT"))
+         (built (if (and (stringp override) (fx> (len override) 0))
+                  (cons 'ok override)
+                  (rt/rt-build-daemon "." nil)))
+         (_b (if (or (eq (car built) 'ok) (eq (car built) 'no-cc))
+               nil
+               (error (cat "m14_gap1_quant_mma: alien-ml-rt build failed: " (str (cdr built))))))
+         (sess-r (if (eq (car built) 'ok) (rt/rt-start-device (cdr built) "cuda" 0) built)))
+    (if (not (eq (car sess-r) 'ok))
+      (progn
+        (tk/skip-suite! "m14_gap1_quant_mma" (cat "no CUDA device or runtime (" (str (cdr sess-r)) ")"))
+        0)
+      (let* ((sess (cdr sess-r))
+             (r (xa-try (lambda () (run-all sess))))
+             (info (must "rt-info" (rt/rt-info sess)))
+             (handles (map-get-or info "active_handles" "?")))
+        (rt/rt-stop sess)
+        (if (not (eq (at r 0) 'ok)) (error (str (at r 1))) nil)
+        (check (cat "active_handles == 0 (got " handles ")") (equal handles "0"))
+        (print "M14_GAP1_QUANT_MMA_PASSED (active_handles=0)")
+        0))))
+
+;; Exposes main to alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

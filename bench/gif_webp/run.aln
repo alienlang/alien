@@ -1,0 +1,217 @@
+#!/usr/bin/env alien-run
+;;; Head-to-head pinned, interleaved, SHA-256-verified benchmark for GIF89a, VP8L WebP, and BMP24/32.
+;;; Usage: ./bench/gif_webp/run.aln <scratch-dir> [cpu] [rounds]
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
+
+;; Resolves an external executable, preferring unwrapped system node/python3 binaries over telemetry wrappers.
+(def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((path (sh/getenv env)))
+    (cond ((and (stringp path) (fx> (len path) 0)) (if (sh/exec-p path) path nil))
+          ((and (equal name "python3") (sh/exec-p "/usr/bin/python3")) "/usr/bin/python3")
+          ((and (equal name "node") (sh/exec-p "/usr/bin/node")) "/usr/bin/node")
+          (t (sh/which name)))))
+
+;; Executes a benchmark command, aborting on failure so partial unverified data is never reported.
+(def- step ((dir (? str)) (env (list (pair str (? str)))) (argv (list str))) -> str !exec
+  (let ((r (if (null dir) (sh/exec-in-dir "." env argv "") (sh/exec-in-dir dir env argv ""))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat "benchmark command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Holds all resolved arm binaries and system measurement utilities.
+(struct Tools (alien str) (c str) (go str) (node str) (python str) (taskset str) (sha str) (uptime str))
+
+;; Maps an arm label, workload, and mode to its exact argument vector.
+(def- arm-argv ((t0 Tools) (arm str) (dir str) (wl str) (mode str)) -> (list str)
+  (cond
+    ((equal arm "alien") (list (tools-alien t0) "--call" "main" "--args" (str (list dir wl mode))))
+    ((equal arm "c") (list (tools-c t0) dir wl mode))
+    ((equal arm "go") (list (tools-go t0) dir wl mode))
+    ((equal arm "node") (list (tools-node t0) "bench/gif_webp/baseline.cjs" dir wl mode))
+    (t (list (tools-python t0) "bench/gif_webp/baseline.py" dir wl mode))))
+
+;; Runs one arm pinned to cpu with taskset and returns its trimmed stdout.
+(def- run-arm ((t0 Tools) (arm str) (dir str) (cpu str) (wl str) (mode str)) -> str !exec
+  (step nil nil (append (list (tools-taskset t0) "-c" cpu) (arm-argv t0 arm dir wl mode))))
+
+;; Computes the 64-hex-char SHA-256 digest of a file using sha256sum.
+(def- file-sha ((t0 Tools) (path str)) -> str !exec
+  (sub (step nil nil (list (tools-sha t0) path)) 0 64))
+
+;; Parses a positive decimal millisecond reading from an arm's stdout (stripping optional Lisp quotes).
+(def- parse-ms ((line str)) -> f64
+  (let* ((v (car (parse-lisp line)))
+         (txt (if (stringp v) (str v) line))
+         (num (car (parse-lisp txt))))
+    (if (and (f64p num) (f64> num 0.0)) num (error (cat "invalid ms: " line)))))
+
+;; Rotates arm order by one position between rounds to cancel warmup/cache bias.
+(def- rotate ((xs (list str))) -> (list str)
+  (if (null xs) nil (append (cdr xs) (list (car xs)))))
+
+;; Verifies decode workloads: every arm must produce the exact same SHA-256 digest.
+(def- verify-decode ((t0 Tools) (arms (list str)) (dir str) (cpu str) (wl str) (want str)) -> str !exec
+  (if (null arms) want
+    (let* ((a (car arms)) (_ (run-arm t0 a dir cpu wl "verify"))
+           (p (sh/path-join dir (cat a "-" wl ".out")))
+           (got (file-sha t0 p)))
+      (if (or (equal want "") (equal want got))
+        (verify-decode t0 (cdr arms) dir cpu wl got)
+        (error (cat "SHA-256 mismatch on " wl " for " a ": " got " vs " want))))))
+
+;; Verifies GIF encoder outputs by decoding every arm's GIF with both Go image/gif and Alien gif.
+(def- verify-gif-enc ((t0 Tools) (arms (list str)) (dir str) (cpu str)) -> str !exec
+  (if (null arms) "ALL_DECODED_BY_GO_AND_ALIEN"
+    (let* ((a (car arms)) (_ (run-arm t0 a dir cpu "gif-enc-512" "verify"))
+           (p (sh/path-join dir (cat a "-gif-enc-512.out"))))
+      (step nil nil (list (tools-go t0) dir "check-gif" p))
+      (step nil nil (list (tools-alien t0) "--call" "main" "--args" (str (list dir "check-gif" p))))
+      (verify-gif-enc t0 (cdr arms) dir cpu))))
+
+;; Verifies VP8L encoder outputs by decoding each back to RGBA8 and checking bit-exact SHA-256 vs raw_512.rgba.
+(def- verify-vp8l-enc ((t0 Tools) (arms (list str)) (dir str) (cpu str) (want str)) -> str !exec
+  (if (null arms) want
+    (let* ((a (car arms)) (_ (run-arm t0 a dir cpu "vp8l-enc-512" "verify"))
+           (p (sh/path-join dir (cat a "-vp8l-enc-512.out")))
+           (_d (step nil nil (list (tools-alien t0) "--call" "main" "--args" (str (list dir "check-vp8l" p)))))
+           (got (file-sha t0 (cat p ".rgba"))))
+      (if (equal got want) (verify-vp8l-enc t0 (cdr arms) dir cpu want)
+        (error (cat "VP8L round-trip SHA-256 mismatch for " a ": " got " vs " want))))))
+
+;; Runs the ASan+UBSan sanitized C binary across every workload in verify mode.
+(def- run-c-asan ((san-bin str) (dir str) (wls (list str))) -> bool !exec
+  (if (null wls) t
+    (progn
+      (step nil nil (list san-bin dir (car wls) "verify"))
+      (run-c-asan san-bin dir (cdr wls)))))
+
+;; Map from "<wl>:<arm>" to list of per-round millisecond timings.
+(type Samples (map str (list f64)))
+
+;; Collects one round of timings for a workload across its supported arms.
+(def- sample-wl ((t0 Tools) (dir str) (cpu str) (wl str) (arms (list str)) (round i64) (out Samples)) -> Samples (!io !exec)
+  (if (null arms) out
+    (let* ((a (car arms)) (k (cat wl ":" a))
+           (ms (parse-ms (run-arm t0 a dir cpu wl "time"))))
+      (print (cat "round " (str round) " " wl " " a " " (str ms) " ms"))
+      (sample-wl t0 dir cpu wl (cdr arms) round (put out k (cons ms (get-or out k nil)))))))
+
+;; Executes n interleaved rounds across all six workloads, rotating arm order each round.
+(def- run-rounds ((t0 Tools) (dir str) (cpu str) (r i64) (total i64) (ios-arms (list str))
+                  (gif-arms (list str)) (vp8l-arms (list str)) (out Samples)) -> Samples (!io !exec)
+  (if (fx> r total)
+    out
+    (->> out
+      (sample-wl t0 dir cpu "gif-dec-ios" ios-arms r)
+      (sample-wl t0 dir cpu "gif-dec-60" gif-arms r)
+      (sample-wl t0 dir cpu "gif-enc-512" gif-arms r)
+      (sample-wl t0 dir cpu "vp8l-enc-512" vp8l-arms r)
+      (sample-wl t0 dir cpu "vp8l-dec-1024" vp8l-arms r)
+      (sample-wl t0 dir cpu "bmp-dec-1024" gif-arms r)
+      (run-rounds t0
+        dir
+        cpu
+        (fx+ r 1)
+        total
+        (rotate ios-arms)
+        (rotate gif-arms)
+        (rotate vp8l-arms)))))
+
+;; Formats one table cell: median ms (1 decimal) or "-" if the arm does not implement the workload.
+(def- cell ((out Samples) (wl str) (arm str)) -> str
+  (let ((xs (get-or out (cat wl ":" arm) nil)))
+    (if (null xs) "-" (stat/fmt-f64-1 (stat/median-f64 xs)))))
+
+;; Prints one Markdown summary row with median ms across all five arms.
+(def- print-row ((out Samples) (label str) (wl str)) -> bool !io
+  (print (cat "| " label " | " (cell out wl "alien") " | " (cell out wl "c") " | "
+              (cell out wl "go") " | " (cell out wl "node") " | " (cell out wl "python") " |"))
+  t)
+
+;; Runs SHA-256 verification, interleaved pinned timing rounds, and prints the Markdown table.
+(def- measure ((t0 Tools) (dir str) (cpu str) (nrounds i64)) -> i64 (!io !exec)
+  (let* ((ios-arms (list "alien" "c" "go" "node"))
+         (gif-arms (list "alien" "c" "go" "node" "python"))
+         (vp8l-arms (list "alien" "c" "node" "python"))
+         (raw512 (file-sha t0 (sh/path-join dir "raw_512.rgba")))
+         (raw1024 (file-sha t0 (sh/path-join dir "raw_1024.rgba")))
+         (start (step nil nil (list (tools-uptime t0))))
+         (h-ios (verify-decode t0 ios-arms dir cpu "gif-dec-ios" ""))
+         (h-60 (verify-decode t0 gif-arms dir cpu "gif-dec-60" ""))
+         (h-ge (verify-gif-enc t0 gif-arms dir cpu))
+         (h-we (verify-vp8l-enc t0 vp8l-arms dir cpu raw512))
+         (h-wd (verify-decode t0 vp8l-arms dir cpu "vp8l-dec-1024" raw1024))
+         (h-bmp (verify-decode t0 gif-arms dir cpu "bmp-dec-1024" "")))
+    (print (cat "Start: " start))
+    (print (cat "CPU affinity: " cpu " (rounds=" (str nrounds) ")"))
+    (print (cat "SHA-256 gif-dec-ios:         " h-ios))
+    (print (cat "SHA-256 gif-dec-60 (60f):    " h-60))
+    (print (cat "Verify  gif-enc-512:         " h-ge))
+    (print (cat "SHA-256 vp8l-enc-512 (rt):   " h-we))
+    (print (cat "SHA-256 vp8l-dec-1024:       " h-wd))
+    (print (cat "SHA-256 bmp-dec-1024:        " h-bmp))
+    (let ((out (run-rounds t0 dir cpu 1 nrounds ios-arms gif-arms vp8l-arms (map))))
+      (print "")
+      (print "| Workload | Alien -O2 (ms) | C -O3 (ms) | Go stdlib (ms) | Node V8 (ms) | Python 3 (ms) |")
+      (print "| --- | ---: | ---: | ---: | ---: | ---: |")
+      (print-row out "GIF decode (repo iOS GIF)" "gif-dec-ios")
+      (print-row out "GIF decode (60f 512x512)" "gif-dec-60")
+      (print-row out "GIF encode (512x512)" "gif-enc-512")
+      (print-row out "VP8L encode (512x512)" "vp8l-enc-512")
+      (print-row out "VP8L decode (1024x1024)" "vp8l-dec-1024")
+      (print-row out "BMP24+32 decode (1024x1024)" "bmp-dec-1024")
+      (print (cat "End: " (step nil nil (list (tools-uptime t0)))))
+      0)))
+
+;; Builds all arms, generates fixtures, runs optional C ASan+UBSan verification, then benchmarks.
+(def- build-and-run ((dir str) (cpu str) (nrounds i64) (alien str) (gcc str) (go str) (node str)
+                     (python str) (taskset str) (sha str) (uptime str)) -> i64 (!io !fs !exec)
+  (let* ((aa (sh/path-join dir "alien-arm"))
+         (cc (sh/path-join dir "c-arm"))
+         (cc-san (sh/path-join dir "c-arm-san"))
+         (gg (sh/path-join dir "go-arm"))
+         (go-env (list (cons "GOCACHE" (sh/path-join dir "gocache")) (cons "GOPATH" (sh/path-join dir "gopath"))))
+         (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+    (step nil nil (list "/bin/mkdir" "-p" dir))
+    (step nil nil (list "/bin/cp" "-f" "docs/assets/touch-iteration-ios.gif" (sh/path-join dir "ios.gif")))
+    (step nil nil (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
+                        "--file" "bench/gif_webp/alien_arm.aln" "--bin" aa))
+    (step nil nil (list aa "--call" "main" "--args" (str (list dir "gen" "gen"))))
+    (if (eq (car san) 'ok)
+      (progn
+        (step nil nil (list (cdr san) "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                            "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"
+                            "-Wall" "-Wextra" "-Werror" "bench/gif_webp/baseline.c" "-o" cc-san))
+        (run-c-asan cc-san dir (list "gif-dec-ios" "gif-dec-60" "gif-enc-512" "vp8l-enc-512" "vp8l-dec-1024" "bmp-dec-1024"))
+        (print (cat "[PASS] C baseline ASan+UBSan clean (" (cdr san) ", 6/6 workloads)")))
+      (print (cat "[SKIP] C baseline ASan+UBSan: " (cdr san))))
+    (step nil nil (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/gif_webp/baseline.c" "-o" cc))
+    (step nil go-env (list go "build" "-o" gg "bench/gif_webp/baseline.go"))
+    (measure (make-tools aa cc gg node python taskset sha uptime) dir cpu nrounds)))
+
+;; Parses CLI arguments (<scratch-dir> [cpu] [rounds]) and validates all required benchmark tools.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (pairp args) (car args) nil))
+         (cpu (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0"))
+         (rstr (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (car (cdr (cdr args))) "5"))
+         (nrounds0 (s/parse-uint rstr))
+         (nrounds (if (and (not (null nrounds0)) (fx> nrounds0 0)) nrounds0 5))
+         (ov (sh/getenv "ALIEN_BIN"))
+         (alien (if (and (stringp ov) (fx> (len ov) 0)) ov "build/alien"))
+         (gcc (lookup "CC" "gcc"))
+         (go (lookup "ALIEN_GO_BIN" "go"))
+         (node (lookup "ALIEN_NODE_BIN" "node"))
+         (python (lookup "ALIEN_PYTHON_BIN" "python3"))
+         (taskset (sh/which "taskset"))
+         (sha (sh/which "sha256sum"))
+         (uptime (sh/which "uptime")))
+    (cond
+      ((null dir)
+       (progn (print-err "usage: ./bench/gif_webp/run.aln <scratch-dir> [cpu] [rounds]") 2))
+      ((or (not (sh/exec-p alien)) (null gcc) (null go) (null node) (null python)
+           (null taskset) (null sha) (null uptime))
+       (progn (print "[SKIP] gif_webp bench: missing required tool (alien/gcc/go/node/python3/taskset/sha256sum/uptime)") 0))
+      (t (build-and-run dir cpu nrounds alien gcc go node python taskset sha uptime)))))

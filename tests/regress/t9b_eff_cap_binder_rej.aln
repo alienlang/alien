@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 1: a concrete capability is not a formal effect parameter binder.
+(struct (Bad !io) (h (fn (i64) i64 !io)))
+
+(def main () -> i64 0)

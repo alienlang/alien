@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T7 types the nil literal as "nil" (the empty list): car/cdr/cadr/cddr of nil, literal or let-bound,
+;; must stay legal in a typed module (the m5a/m4a lists_quotes gate failed with "expected pair/list, got nil").
+(def- keep ((n i64)) -> i64 n)
+
+(def main ()
+  (let ((e nil))
+    (list (car nil) (cdr nil) (cadr nil) (cddr nil) (car e) (cdr e) (keep 3))))

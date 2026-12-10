@@ -1,0 +1,414 @@
+#!/usr/bin/env alien-run
+;;; M13 CR14-W4: Dynamic shared memory (up to 164 KiB opt-in) in KERNEL_LAUNCH
+;;; + Micro 5 Sync alien_ml_ffi_plan_sync_io PCIe & zero-copy CG_PATCH optimization.
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr14_smem_syncio_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts the test with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr14_smem_syncio_test: " label))))
+
+;; Prints every line of captured child output with a prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines)
+    t
+    (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Finds a C compiler on PATH (preferring gcc, then cc, then clang), or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc"))
+        (c (sh/which "cc"))
+        (cl (sh/which "clang")))
+    (cond
+      ((not (null g)) g)
+      ((not (null c)) c)
+      ((not (null cl)) cl)
+      (t ""))))
+
+;; Locates compute-sanitizer on PATH or standard CUDA toolkit path, or "".
+(def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "compute-sanitizer")))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+      ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+      (t ""))))
+
+;; True when CUDA is not explicitly masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-env-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp cvd) (equal cvd "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (let ((req (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+    (and (stringp req) (equal req "1"))))
+
+;; C driver part 1: headers, check helper, timing, RPC helpers, and dynamic-smem PTX kernel.
+(def- c-driver-part1 () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include \"ext/ml/rt_ffi_api.h\""
+      "#include \"ext/ml/rt_dlpack.h\""
+      "static int g_fail = 0;"
+      "static void chk(int ok, const char *msg) {"
+      "  if (!ok) { fprintf(stderr, \"[FAIL] %s (err=%s)\\n\", msg, alien_ml_ffi_last_error()); g_fail++; }"
+      "}"
+      "static uint64_t now_ns(void) {"
+      "  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);"
+      "  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;"
+      "}"
+      "static int cmp_u64(const void *a, const void *b) {"
+      "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;"
+      "  return (x < y) ? -1 : (x > y) ? 1 : 0;"
+      "}"
+      "static int exec_ok(RtFfiState *st, const char *cmd, char *resp, size_t cap) {"
+      "  int64_t n = alien_ml_ffi_exec_cmd(st, cmd, strlen(cmd), resp, cap - 1);"
+      "  if (n <= 0) return 0;"
+      "  resp[n] = '\\0';"
+      "  return strncmp(resp, \"OK \", 3) == 0;"
+      "}"
+      "static int64_t exec_i64(RtFfiState *st, const char *cmd) {"
+      "  char resp[4096];"
+      "  int ok = exec_ok(st, cmd, resp, sizeof(resp));"
+      "  chk(ok, cmd);"
+      "  if (!ok) return -1;"
+      "  return strtoll(resp + 5, NULL, 10);"
+      "}"
+      "/* PTX 7.0 kernel using extern .shared dynamic smem: fills all nwords u32 slots,"
+      " * bar.sync 0, then thread tid sums its strided slice and adds in[tid] -> out[tid]. */"
+      "static const char DYN_SMEM_PTX[] ="
+      "  \".version 7.0\\n.target sm_80\\n.address_size 64\\n\""
+      "  \".extern .shared .align 16 .b8 smem[];\\n\""
+      "  \".visible .entry cr14_dyn_smem_add(\\n\""
+      "  \"  .param .u64 p_in, .param .s64 p_in_n,\\n\""
+      "  \"  .param .u64 p_out, .param .s64 p_out_n,\\n\""
+      "  \"  .param .u32 p_nwords\\n\""
+      "  \") {\\n\""
+      "  \"  .reg .pred %p<2>; .reg .u32 %r<10>; .reg .u64 %rd<10>;\\n\""
+      "  \"  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\\n\""
+      "  \"  ld.param.u32 %r0, [p_nwords];\\n\""
+      "  \"  mov.u32 %r1, %tid.x; mov.u32 %r2, %ntid.x;\\n\""
+      "  \"  mov.u64 %rd2, smem;\\n\""
+      "  \"  mov.u32 %r3, %r1;\\n\""
+      "  \"L_WR:\\n\""
+      "  \"  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_SYNC;\\n\""
+      "  \"  cvt.u64.u32 %rd3, %r3; shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd2, %rd4;\\n\""
+      "  \"  and.b32 %r4, %r3, 255; add.u32 %r4, %r4, 1;\\n\""
+      "  \"  st.shared.u32 [%rd5], %r4;\\n\""
+      "  \"  add.u32 %r3, %r3, %r2; bra L_WR;\\n\""
+      "  \"L_SYNC:\\n\""
+      "  \"  bar.sync 0;\\n\""
+      "  \"  mov.u32 %r5, 0; mov.u32 %r3, %r1;\\n\""
+      "  \"L_RD:\\n\""
+      "  \"  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_OUT;\\n\""
+      "  \"  sub.u32 %r6, %r0, 1; sub.u32 %r6, %r6, %r3;\\n\""
+      "  \"  cvt.u64.u32 %rd3, %r6; shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd2, %rd4;\\n\""
+      "  \"  ld.shared.u32 %r7, [%rd5]; add.u32 %r5, %r5, %r7;\\n\""
+      "  \"  add.u32 %r3, %r3, %r2; bra L_RD;\\n\""
+      "  \"L_OUT:\\n\""
+      "  \"  cvt.u64.u32 %rd6, %r1; shl.b64 %rd7, %rd6, 2;\\n\""
+      "  \"  add.u64 %rd8, %rd0, %rd7; ld.global.u32 %r8, [%rd8];\\n\""
+      "  \"  add.u32 %r9, %r8, %r5;\\n\""
+      "  \"  add.u64 %rd9, %rd1, %rd7; st.global.u32 [%rd9], %r9;\\n\""
+      "  \"  ret;\\n}\\n\";")
+    "\n"))
+
+;; C driver part 2: CPU-only tests (sync_io parity + reject dynamic smem on CPU kernel).
+(def- c-driver-part2 () -> str
+  (string-join
+    (list
+      "static void test_cpu(void) {"
+      "  RtFfiState *st = alien_ml_ffi_create(\"cpu\", 0);"
+      "  chk(st != NULL, \"cpu create\");"
+      "  if (!st) return;"
+      "  float a[16], b[16], out[16];"
+      "  for (int i = 0; i < 16; ++i) { a[i] = (float)(i + 1); b[i] = (float)(i * 2); out[i] = 0.0f; }"
+      "  uint64_t ha = 0, hb = 0;"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_F32, a, 16, &ha) == RT_FFI_OK, \"cpu up a\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_F32, b, 16, &hb) == RT_FFI_OK, \"cpu up b\");"
+      "  int32_t pid = (int32_t)exec_i64(st, \"PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1\");"
+      "  chk(pid > 0, \"cpu plan create\");"
+      "  int64_t in_hs[2] = {(int64_t)ha, (int64_t)hb};"
+      "  const void *in_ptrs[2] = {a, b};"
+      "  uint64_t in_nbs[2] = {sizeof(a), sizeof(b)};"
+      "  int64_t hout = 0; int32_t nout = 0;"
+      "  void *out_ptrs[1] = {out}; uint64_t out_caps[1] = {sizeof(out)}; uint64_t out_nbs[1] = {0};"
+      "  chk(alien_ml_ffi_plan_sync_io(st, pid, in_hs, in_ptrs, in_nbs, 2,"
+      "      &hout, out_ptrs, out_caps, out_nbs, 1, &nout, 0) == RT_FFI_OK, \"cpu sync_io\");"
+      "  chk(nout == 1 && out_nbs[0] == sizeof(out), \"cpu sync_io nout\");"
+      "  for (int i = 0; i < 16; ++i) chk(out[i] == (float)(i + 1 + i * 2), \"cpu sync_io val\");"
+      "  chk(alien_ml_ffi_free(st, (uint64_t)hout) == RT_FFI_OK, \"cpu free out\");"
+      "  /* R167: non-PTX C11 kernel rejects smem>0 with ERR_UNSUPPORTED in eager, BATCH_INLINE, and PLAN_CREATE_INLINE. */"
+      "  char resp[4096], cmd[1024];"
+      "  static const char CPU_KCODE[] ="
+      "    \"int alien_kernel_nparams(void) { return 1; }\\n\""
+      "    \"void alien_kernel_block(uint32_t bx, uint32_t by, uint32_t bz, uint32_t gx, uint32_t gy, uint32_t gz, const AlienArg *args, int32_t nargs, _Atomic uint32_t *err_flag) { (void)bx;(void)by;(void)bz;(void)gx;(void)gy;(void)gz;(void)args;(void)nargs;(void)err_flag; }\\n\";"
+      "  snprintf(cmd, sizeof(cmd), \"BLOB_ALLOC %zu\", sizeof(CPU_KCODE) - 1);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"cpu blob alloc\");"
+      "  unsigned long long bid = 0; char bpath[512] = {0};"
+      "  chk(sscanf(resp + 5, \"%llu %511s\", &bid, bpath) == 2, \"cpu blob parse\");"
+      "  FILE *bf = fopen(bpath, \"wb\"); chk(bf != NULL, \"cpu blob open\");"
+      "  if (bf) { fwrite(CPU_KCODE, 1, sizeof(CPU_KCODE) - 1, bf); fclose(bf); }"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LOAD c11 r167_cpu_k 1 1 1 0 0 %llu\", bid);"
+      "  int64_t ckid = exec_i64(st, cmd);"
+      "  chk(ckid > 0, \"cpu kernel load\");"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:%llu smem=0\", (long long)ckid, (unsigned long long)ha);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"cpu kernel smem=0 ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:%llu smem=64\", (long long)ckid, (unsigned long long)ha);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_UNSUPPORTED\") != NULL, \"cpu eager smem=64 ERR_UNSUPPORTED\");"
+      "  snprintf(cmd, sizeof(cmd), \"BATCH_INLINE DONATE 0;OUTPUTS 0;NOPS 1;KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:h:%llu smem=64\", (long long)ckid, (unsigned long long)ha);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_UNSUPPORTED\") != NULL, \"cpu batch smem=64 ERR_UNSUPPORTED\");"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 0;NOPS 1;KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:p:0 smem=64\", (long long)ckid);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_UNSUPPORTED\") != NULL, \"cpu plan smem=64 ERR_UNSUPPORTED\");"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:%llu smem=-1\", (long long)ckid, (unsigned long long)ha);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_PARSE\") != NULL, \"cpu smem=-1 ERR_PARSE\");"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %lld 1 1 1 1 1 1 0 1 r:f32:%llu smem=4294967296\", (long long)ckid, (unsigned long long)ha);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_PARSE\") != NULL, \"cpu smem=2^32 ERR_PARSE\");"
+      "  chk(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK, \"cpu free in\");"
+      "  alien_ml_ffi_destroy(st);"
+      "  printf(\"[OK] cpu_sync_io\\n\");"
+      "}"
+      "static uint32_t ref_smem_sum(uint32_t tid, uint32_t ntid, uint32_t nwords) {"
+      "  uint32_t acc = 0;"
+      "  for (uint32_t r = tid; r < nwords; r += ntid) {"
+      "    uint32_t idx = (nwords - 1u) - r;"
+      "    acc += (idx & 255u) + 1u;"
+      "  }"
+      "  return acc;"
+      "}")
+    "\n"))
+
+;; C driver part 3: GPU dynamic shared memory test (eager 64K/128K, CUDA-Graph A/B/A 128K, fail-closed >optin).
+(def- c-driver-part3 () -> str
+  (string-join
+    (list
+      "static int load_dyn_ptx(RtFfiState *st) {"
+      "  int32_t kid = 0;"
+      "  int32_t rc = alien_ml_dlpack_load_ptx(st, \"cr14_dyn_smem_add\", 256, 1, 1, 0,"
+      "                                        DYN_SMEM_PTX, (uint64_t)strlen(DYN_SMEM_PTX), &kid);"
+      "  chk(rc == RT_FFI_OK && kid > 0, \"dlpack_load_ptx cr14_dyn_smem_add\");"
+      "  return kid;"
+      "}"
+      "static void test_gpu_smem(RtFfiState *st) {"
+      "  int kid = load_dyn_ptx(st);"
+      "  if (kid <= 0) return;"
+      "  uint32_t in_a[256], in_b[256], out_h[256];"
+      "  for (uint32_t i = 0; i < 256; ++i) { in_a[i] = 1000u + i; in_b[i] = 50000u + i * 3u; }"
+      "  uint64_t hA = 0, hB = 0, hOut = 0;"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_U32, in_a, 256, &hA) == RT_FFI_OK, \"up A\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_U32, in_b, 256, &hB) == RT_FFI_OK, \"up B\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_U32, out_h, 256, &hOut) == RT_FFI_OK, \"up Out\");"
+      "  char cmd[1024], resp[4096];"
+      "  uint64_t dl_n = 0;"
+      "  /* 1. Eager KERNEL_LAUNCH smem=65536 (64 KiB > 48 KiB static cap) */"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 3 r:u32:%llu w:u32:%llu s:u32:16384 smem=65536\","
+      "           kid, (unsigned long long)hA, (unsigned long long)hOut);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"eager smem=65536\");"
+      "  chk(alien_ml_ffi_download(st, hOut, out_h, sizeof(out_h), &dl_n) == RT_FFI_OK, \"dl 64k\");"
+      "  for (uint32_t i = 0; i < 256; ++i) chk(out_h[i] == in_a[i] + ref_smem_sum(i, 256u, 16384u), \"val 64k\");"
+      "  /* 2. Eager KERNEL_LAUNCH smem=131072 (128 KiB > 48 KiB static cap) */"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 3 r:u32:%llu w:u32:%llu s:u32:32768 smem=131072\","
+      "           kid, (unsigned long long)hB, (unsigned long long)hOut);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"eager smem=131072\");"
+      "  chk(alien_ml_ffi_download(st, hOut, out_h, sizeof(out_h), &dl_n) == RT_FFI_OK, \"dl 128k\");"
+      "  for (uint32_t i = 0; i < 256; ++i) chk(out_h[i] == in_b[i] + ref_smem_sum(i, 256u, 32768u), \"val 128k\");"
+      "  /* 3. Fail-closed rejection when smem > device max opt-in (zero poisoning) */"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 3 r:u32:%llu w:u32:%llu s:u32:32768 smem=999999\","
+      "           kid, (unsigned long long)hA, (unsigned long long)hOut);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"ERR_BAD_ARG\") != NULL, \"reject smem=999999\");"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;ALLOC u32 256;KERNEL_LAUNCH %d 1 1 1 256 1 1 0 3 r:u32:p:0 w:u32:r:0 s:u32:32768 smem=999999\", kid);"
+      "  chk(!exec_ok(st, cmd, resp, sizeof(resp)), \"reject plan smem=999999\");"
+      "  /* 4. CUDA-Graph PLAN_RUN with smem=131072 across alternating A/B/A replays */"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;ALLOC u32 256;KERNEL_LAUNCH %d 1 1 1 256 1 1 0 3 r:u32:p:0 w:u32:r:0 s:u32:32768 smem=131072\", kid);"
+      "  int32_t pid = (int32_t)exec_i64(st, cmd);"
+      "  chk(pid > 0, \"plan create smem=131072\");"
+      "  int64_t out_hs[1] = {0}; int32_t nout = 0;"
+      "  int64_t seq[4] = {(int64_t)hA, (int64_t)hB, (int64_t)hA, (int64_t)hB};"
+      "  const uint32_t *exp_in[4] = {in_a, in_b, in_a, in_b};"
+      "  for (int r = 0; r < 4; ++r) {"
+      "    int64_t ih[1] = {seq[r]};"
+      "    chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 1, out_hs, 1, &nout, RT_FFI_PLAN_CG_PATCH) == RT_FFI_OK, \"plan run 128k\");"
+      "    chk(nout == 1, \"plan nout 128k\");"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)out_hs[0], out_h, sizeof(out_h), &dl_n) == RT_FFI_OK, \"dl plan 128k\");"
+      "    for (uint32_t i = 0; i < 256; ++i) chk(out_h[i] == exp_in[r][i] + ref_smem_sum(i, 256u, 32768u), \"plan val 128k\");"
+      "    chk(alien_ml_ffi_free(st, (uint64_t)out_hs[0]) == RT_FFI_OK, \"free plan out 128k\");"
+      "  }"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_INFO %d\", pid);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"cgraph=1\") != NULL && strstr(resp, \"replays=3\") != NULL, \"plan cgraph replay\");"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_FREE %d\", pid); chk(exec_ok(st, cmd, resp, sizeof(resp)), \"plan free 128k\");"
+      "  chk(alien_ml_ffi_free(st, hA) == RT_FFI_OK && alien_ml_ffi_free(st, hB) == RT_FFI_OK && alien_ml_ffi_free(st, hOut) == RT_FFI_OK, \"free smem handles\");"
+      "  printf(\"[OK] gpu_dyn_smem (64K eager, 128K eager, 128K CGraph A/B/A, fail-closed >optin)\\n\");"
+      "}")
+    "\n"))
+
+;; C driver part 4: GPU Micro 5 Sync alien_ml_ffi_plan_sync_io parity, CG_PATCH, 0-leak, and timing test.
+(def- c-driver-part4 () -> str
+  (string-join
+    (list
+      "static void test_gpu_syncio(RtFfiState *st, int quick) {"
+      "  const int B = quick ? 256 : 2048, T = 26, R = quick ? 1024 : 50000, D = 64, L = 20;"
+      "  const size_t n_w = (size_t)T * (size_t)R * (size_t)D;"
+      "  const size_t n_ro = (size_t)T + 1u;"
+      "  const size_t n_off = (size_t)T * (size_t)B + 1u;"
+      "  const size_t n_idx = (size_t)T * (size_t)B * (size_t)L;"
+      "  const size_t out_bytes = (size_t)B * (size_t)T * (size_t)D * sizeof(float);"
+      "  const size_t sz_idx = n_idx * sizeof(int64_t), sz_off = n_off * sizeof(int64_t);"
+      "  float *W = (float *)calloc(n_w, sizeof(float));"
+      "  int64_t *ro = (int64_t *)malloc(n_ro * sizeof(int64_t));"
+      "  int64_t *off = (int64_t *)malloc(n_off * sizeof(int64_t));"
+      "  int64_t *idx = (int64_t *)malloc(n_idx * sizeof(int64_t));"
+      "  for (int t = 0; t <= T; ++t) ro[t] = (int64_t)t * (int64_t)R;"
+      "  for (size_t i = 0; i < n_off; ++i) off[i] = (int64_t)i * (int64_t)L;"
+      "  uint64_t rng = 0x123456789abcdef0ULL;"
+      "  for (size_t i = 0; i < n_idx; ++i) {"
+      "    rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;"
+      "    idx[i] = (int64_t)((rng * 2685821657736338717ULL) % (uint64_t)R);"
+      "  }"
+      "  for (size_t i = 0; i < n_w; i += 97) W[i] = (float)((i % 13) + 1) * 0.125f;"
+      "  uint64_t hW = 0, hRo = 0, hIdx = 0, hOff = 0;"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_F32, W, (int64_t)n_w, &hW) == RT_FFI_OK, \"syncio up W\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_I64, ro, (int64_t)n_ro, &hRo) == RT_FFI_OK, \"syncio up ro\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_I64, idx, (int64_t)n_idx, &hIdx) == RT_FFI_OK, \"syncio up idx\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_I64, off, (int64_t)n_off, &hOff) == RT_FFI_OK, \"syncio up off\");"
+      "  free(W); free(ro);"
+      "  char cmd[512], resp[4096];"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;TBE_FWD h:%llu h:%llu p:0 p:1 none %d %d %d 0\","
+      "           (unsigned long long)hW, (unsigned long long)hRo, B, T, D);"
+      "  int32_t pid = (int32_t)exec_i64(st, cmd);"
+      "  void *pin_idx = NULL, *pin_off = NULL, *pin_out = NULL;"
+      "  chk(alien_ml_ffi_pinned_alloc(st, sz_idx, &pin_idx) == RT_FFI_OK, \"pin idx\");"
+      "  chk(alien_ml_ffi_pinned_alloc(st, sz_off, &pin_off) == RT_FFI_OK, \"pin off\");"
+      "  chk(alien_ml_ffi_pinned_alloc(st, out_bytes, &pin_out) == RT_FFI_OK, \"pin out\");"
+      "  memcpy(pin_idx, idx, sz_idx); memcpy(pin_off, off, sz_off); memset(pin_out, 0, out_bytes);"
+      "  free(idx); free(off);"
+      "  int64_t in_hs[2] = {(int64_t)hIdx, (int64_t)hOff};"
+      "  const void *in_ptrs[2] = {pin_idx, pin_off};"
+      "  uint64_t in_nbs[2] = {sz_idx, sz_off};"
+      "  int64_t hOut = 0; int32_t n_out = 0;"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid, in_hs, 2, &hOut, 1, &n_out, RT_FFI_PLAN_CG_PATCH) == RT_FFI_OK, \"syncio init\");"
+      "  float *ref_out = (float *)malloc(out_bytes);"
+      "  uint64_t dl_n = 0;"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)hOut, ref_out, out_bytes, &dl_n) == RT_FFI_OK, \"syncio ref dl\");"
+      "  void *out_ptrs[1] = {pin_out}; uint64_t out_caps[1] = {out_bytes}; uint64_t out_nbs[1] = {0};"
+      "  const uint32_t fl = RT_FFI_PLAN_CG_PATCH | RT_FFI_PLAN_REUSE_OUTS;"
+      "  int warm = quick ? 2 : 8, iters = quick ? 4 : 40;"
+      "  for (int w = 0; w < warm; ++w) {"
+      "    chk(alien_ml_ffi_plan_sync_io(st, pid, in_hs, in_ptrs, in_nbs, 2,"
+      "        &hOut, out_ptrs, out_caps, out_nbs, 1, &n_out, fl) == RT_FFI_OK, \"syncio warm\");"
+      "  }"
+      "  chk(memcmp(pin_out, ref_out, out_bytes) == 0, \"syncio bit-identical parity\");"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_INFO %d\", pid);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)) && strstr(resp, \"cg_patch_live=1\") != NULL && strstr(resp, \"cg_in_copies=0\") != NULL, \"syncio cg_patch_live\");"
+      "  uint64_t ns[40];"
+      "  for (int i = 0; i < iters; ++i) {"
+      "    uint64_t t0 = now_ns();"
+      "    chk(alien_ml_ffi_plan_sync_io(st, pid, in_hs, in_ptrs, in_nbs, 2,"
+      "        &hOut, out_ptrs, out_caps, out_nbs, 1, &n_out, fl) == RT_FFI_OK, \"syncio iter\");"
+      "    ns[i] = now_ns() - t0;"
+      "  }"
+      "  qsort(ns, (size_t)iters, sizeof(uint64_t), cmp_u64);"
+      "  double med_us = (double)ns[iters / 2] / 1000.0;"
+      "  double d2h_gbps = ((double)out_bytes / 1e9) / (med_us / 1e6);"
+      "  double tot_gbps = ((double)(sz_idx + sz_off + out_bytes) / 1e9) / (med_us / 1e6);"
+      "  printf(\"[OK] gpu_syncio B=%d out=%.2fMB med=%.2fus d2h=%.2fGB/s total=%.2fGB/s bit_identical=1\\n\","
+      "         B, (double)out_bytes / 1e6, med_us, d2h_gbps, tot_gbps);"
+      "  free(ref_out);"
+      "  snprintf(cmd, sizeof(cmd), \"PLAN_FREE %d\", pid); chk(exec_ok(st, cmd, resp, sizeof(resp)), \"syncio plan free\");"
+      "  chk(alien_ml_ffi_pinned_free(st, pin_idx) == RT_FFI_OK, \"free pin idx\");"
+      "  chk(alien_ml_ffi_pinned_free(st, pin_off) == RT_FFI_OK, \"free pin off\");"
+      "  chk(alien_ml_ffi_pinned_free(st, pin_out) == RT_FFI_OK, \"free pin out\");"
+      "  chk(alien_ml_ffi_free(st, (uint64_t)hOut) == RT_FFI_OK, \"free hOut\");"
+      "  chk(alien_ml_ffi_free(st, hW) == RT_FFI_OK && alien_ml_ffi_free(st, hRo) == RT_FFI_OK &&"
+      "      alien_ml_ffi_free(st, hIdx) == RT_FFI_OK && alien_ml_ffi_free(st, hOff) == RT_FFI_OK, \"free syncio handles\");"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  int mode_cpu = (argc > 1 && strcmp(argv[1], \"--cpu\") == 0);"
+      "  int quick = (argc > 1 && strcmp(argv[1], \"--quick\") == 0);"
+      "  if (mode_cpu) { test_cpu(); return g_fail ? 1 : 0; }"
+      "  RtFfiState *st = alien_ml_ffi_gpu_create(\"cuda\", 0, 0);"
+      "  if (!st || alien_ml_ffi_gpu_is_cuda(st) != 1) {"
+      "    if (st) alien_ml_ffi_destroy(st);"
+      "    printf(\"[SKIP] m13_cr14_smem_syncio: CUDA unavailable\\n\");"
+      "    return 2;"
+      "  }"
+      "  test_gpu_smem(st);"
+      "  test_gpu_syncio(st, quick);"
+      "  char resp[4096];"
+      "  chk(exec_ok(st, \"INFO\", resp, sizeof(resp)) && strstr(resp, \"active_handles=0\") != NULL, \"zero handle leaks\");"
+      "  alien_ml_ffi_destroy(st);"
+      "  return g_fail ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; Runs compute-sanitizer memcheck and racecheck on the GPU harness binary when available.
+(def- run-sanitizers ((bin str)) -> bool (!io !fs-ro !exec !try)
+  (let ((cs (find-compute-sanitizer)))
+    (if (equal cs "")
+      (progn (print "[SKIP] m13_cr14_smem_syncio: compute-sanitizer not found") t)
+      (let* ((r1 (sh/exec-cmd (list cs "--tool" "memcheck" "--report-api-errors=no" "--error-exitcode=99" bin "--quick") ""))
+             (_o1 (relay-lines "  [memcheck] " (s/split-lines (at r1 1))))
+             (_e1 (check (cat "compute-sanitizer memcheck failed: " (at r1 2)) (fx= (at r1 0) 0)))
+             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin "--quick") ""))
+             (_o2 (relay-lines "  [racecheck] " (s/split-lines (at r2 1))))
+             (_e2 (check (cat "compute-sanitizer racecheck failed: " (at r2 2)) (fx= (at r2 0) 0))))
+        t))))
+
+;; Compiles and executes the CPU and optional GPU harnesses inside a temporary directory.
+(def- run-suite ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((so "ext/ml/build/libalien_ml_rt.so")
+         (_has-so (check "ext/ml/build/libalien_ml_rt.so missing (run make ml-runtime)" (sh/exists-p so)))
+         (hdr (sh/exec-cmd (list cc "-x" "c" "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                 "ext/ml/rt_common.h") ""))
+         (_hck (check (cat "rt_common.h syntax check failed: " (at hdr 2)) (fx= (at hdr 0) 0)))
+         (src (sh/path-join tmp "cr14_smem_syncio_driver.c"))
+         (bin (sh/path-join tmp "cr14_smem_syncio_driver"))
+         (code (string-join (list (c-driver-part1) (c-driver-part2) (c-driver-part3) (c-driver-part4)) "\n"))
+         (_w (write-file src code))
+         (cwd (sh/cwd))
+         (rpath (cat "-Wl,-rpath," (sh/path-join cwd "ext/ml/build")))
+         (comp (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-I." src
+                                  "-Lext/ml/build" "-lalien_ml_rt" rpath "-o" bin "-lm") ""))
+         (_cck (check (cat "driver compile failed: " (at comp 2)) (fx= (at comp 0) 0)))
+         (rcpu (sh/exec-cmd (list bin "--cpu") ""))
+         (_oc (relay-lines "  " (s/split-lines (at rcpu 1))))
+         (_ckc (check (cat "cpu test failed: " (at rcpu 2)) (fx= (at rcpu 0) 0))))
+    (if (not (cuda-env-enabled-p))
+      (if (cuda-required-p)
+        (check "CUDA required (ALIEN_ML_REQUIRE_CUDA=1) but CUDA_VISIBLE_DEVICES is empty" nil)
+        (progn (print "[SKIP] m13_cr14_smem_syncio: CUDA_VISIBLE_DEVICES is empty") t))
+      (let* ((rgpu (sh/exec-cmd (list bin) ""))
+             (_og (relay-lines "  " (s/split-lines (at rgpu 1))))
+             (ec (at rgpu 0)))
+        (cond
+          ((fx= ec 2)
+           (if (cuda-required-p)
+             (check "CUDA required (ALIEN_ML_REQUIRE_CUDA=1) but CUDA unavailable" nil)
+             t))
+          ((fx= ec 0) (run-sanitizers bin))
+          (t (check (cat "gpu test failed: " (at rgpu 2)) nil)))))))
+
+;; Entrypoint for standalone execution via alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (find-cc)))
+    (if (equal cc "")
+      (progn
+        (print "[SKIP] m13_cr14_smem_syncio: no C compiler found")
+        (print "M13_CR14_SMEM_SYNCIO_PASS")
+        0)
+      (progn
+        (sh/with-temp-dir "m13_cr14_smem_syncio_"
+          (lambda (tmp) (run-suite cc tmp)))
+        (print "M13_CR14_SMEM_SYNCIO_PASS")
+        0))))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 Feature B: on a rigid record the union-typed field is declared, so an unreachable `case` arm is an error.
+(type Req (record (:method (or 'get 'post))))
+(def route ((r Req)) -> i64 (case (get r ':method) ((get) 1) ((post) 2) ((put) 3)))
+(def main () 0)

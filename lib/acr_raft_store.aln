@@ -1,0 +1,999 @@
+;;; lib/acr_raft_store.aln -- Crash-Safe CRC32C-Framed Raft WAL, Metadata & Disk Snapshot Store
+;;; Provides durable on-disk persistence for lib/acr_raft.aln replicas:
+;;;   - Atomic temp-file + fdatasync + rename + fsync-dir persistence for hard state (meta.bin)
+;;;     and compacted snapshots (snap.bin, including snapshot membership voters and KV map).
+;;;   - CRC32C-framed binary write-ahead log (wal.bin) recording hard state, appended log entries,
+;;;     and conflict truncations with fdatasync before returning.
+;;;   - Safe crash replay distinguishing incomplete/corrupted trailing records (safely truncated
+;;;     without losing committed prefix) from corrupted earlier frames (rejected loudly).
+;;;   - Actor-isolated storage coordinator (RaftStoreMsg) so lib/acr_raft.aln core APIs keep their
+;;;     pure !actors effect signature while persistent clusters get full disk durability.
+
+(module acr_raft_store
+  (export
+    WalEntry make-walentry walentry-term walentry-index walentry-tag walentry-key walentry-v1 walentry-v2
+    RaftRecovered make-raftrecovered raftrecovered-term raftrecovered-voted-for raftrecovered-voters
+    raftrecovered-snap-index raftrecovered-snap-term raftrecovered-snap-voters raftrecovered-snap-kv
+    raftrecovered-entries raftrecovered-truncated-tail
+    RaftStoreReply StoreAck StoreRecRes
+    RaftStoreMsg StoreInitNode StoreSaveMeta StoreAppend StoreTruncate StoreSaveSnap
+    StoreCloseNode StoreShutdown
+    voters-init voters-has voters-add voters-rem parse-node-id
+    raft-store-node-dir raft-store-recover-dir raft-store-actor-start)
+  (import result)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Public Data Types & Actor Protocol
+  ;; ---------------------------------------------------------------------------
+
+  ;; One serializable Raft log entry stored in wal.bin.
+  (struct WalEntry
+    (term i64)
+    (index i64)
+    (tag sym)
+    (key str)
+    (v1 str)
+    (v2 str))
+
+  ;; Full persistent state recovered from a replica's on-disk data directory.
+  (struct RaftRecovered
+    (term i64)
+    (voted-for (? i64))
+    (voters (list i64))
+    (snap-index i64)
+    (snap-term i64)
+    (snap-voters (list i64))
+    (snap-kv (map str str))
+    (entries (list WalEntry))
+    (truncated-tail bool))
+
+  ;; Synchronous replies sent by the cluster storage actor back to replicas and router.
+  (data RaftStoreReply
+    (StoreAck (ok bool) (err str))
+    (StoreRecRes (res (Result RaftRecovered str))))
+
+  ;; Commands accepted by the per-cluster durable storage actor.
+  (data RaftStoreMsg
+    (StoreInitNode (node-id i64) (default-voters (list i64)) (reply-to (pid RaftStoreReply)))
+    (StoreSaveMeta (node-id i64) (term i64) (voted-for (? i64)) (voters (list i64))
+      (base-voters (list i64)) (reply-to (pid RaftStoreReply)))
+    (StoreAppend (node-id i64) (entries (list WalEntry)) (reply-to (pid RaftStoreReply)))
+    (StoreTruncate (node-id i64) (keep-index i64) (reply-to (pid RaftStoreReply)))
+    (StoreSaveSnap (node-id i64) (term i64) (voted-for (? i64)) (voters (list i64))
+      (snap-index i64) (snap-term i64) (snap-voters (list i64)) (snap-kv (map str str))
+      (rem-entries (list WalEntry)) (reply-to (pid RaftStoreReply)))
+    (StoreCloseNode (node-id i64) (reply-to (pid RaftStoreReply)))
+    (StoreShutdown (reply-to (pid RaftStoreReply))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1b. Pure Voter-List & Node-ID Helpers (shared with lib/acr_raft.aln)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build initial sorted voter list (i ... n-1).
+  (def- voters-init-loop ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (voters-init-loop (fx+ i 1) n (cons i acc))))
+
+  ;; Build initial voter list (0 1 ... n-1) for n nodes.
+  (def voters-init ((n i64)) -> (list i64) (voters-init-loop 0 n nil))
+
+  ;; True when id is present in voter list vs.
+  (def voters-has ((vs (list i64)) (id i64)) -> bool
+    (cond ((null vs) nil) ((fx= (car vs) id) t) (t (voters-has (cdr vs) id))))
+
+  ;; Insert id into sorted voter list vs without duplicates.
+  (def voters-add ((vs (list i64)) (id i64)) -> (list i64)
+    (cond
+      ((null vs) (list id))
+      ((fx= (car vs) id) vs)
+      ((fx< id (car vs)) (cons id vs))
+      (t (cons (car vs) (voters-add (cdr vs) id)))))
+
+  ;; Remove id from voter list vs.
+  (def voters-rem ((vs (list i64)) (id i64)) -> (list i64)
+    (cond
+      ((null vs) nil)
+      ((fx= (car vs) id) (cdr vs))
+      (t (cons (car vs) (voters-rem (cdr vs) id)))))
+
+  ;; Parse a non-negative decimal node ID string, or -1 if malformed.
+  (def- parse-node-id-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-node-id-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse node ID from config entry key string, returning -1 if invalid.
+  (def parse-node-id ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (parse-node-id-loop s 0 (len s) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Binary Encoding / Decoding Helpers (Big-Endian + CRC32C)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an unsigned 16-bit integer as 2 big-endian bytes.
+  (def- enc-u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
+  (def- enc-u32 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Encode a 64-bit integer as 8 big-endian bytes.
+  (def- enc-i64 ((v i64)) -> str
+    (cat (enc-u32 (fxand (fxshr v 32) 4294967295))
+         (enc-u32 (fxand v 4294967295))))
+
+  ;; Decode an unsigned 16-bit big-endian integer at off.
+  (def- dec-u16 ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Decode an unsigned 32-bit big-endian integer at off.
+  (def- dec-u32 ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 24)
+          (fxor (fxshl (byte s (fx+ off 1)) 16)
+                (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
+
+  ;; Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
+  (def- dec-u60 ((s str) (off i64)) -> i64
+    (let ((hi (dec-u32 s off))
+          (lo (dec-u32 s (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+
+  ;; Encode a length-prefixed (u32) byte string.
+  (def- enc-str ((s str)) -> str
+    (cat (enc-u32 (len s)) s))
+
+  ;; Decode a length-prefixed (u32) byte string at off, returning (cons str next-off) or nil.
+  (def- dec-str ((s str) (off i64) (end i64)) -> (? (pair str i64))
+    (if (fx> (fx+ off 4) end)
+      nil
+      (let* ((n (dec-u32 s off))
+             (s0 (fx+ off 4))
+             (s1 (fx+ s0 n)))
+        (if (or (fx< n 0) (fx> s1 end)) nil (cons (sub s s0 s1) s1)))))
+
+  ;; Encode a list of i64 voter IDs with a leading u32 count.
+  (def- enc-i64-list ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (enc-i64-list (cdr xs) (cons (enc-i64 (car xs)) acc))))
+
+  ;; Encode voter list with count prefix.
+  (def- enc-voters ((vs (list i64))) -> str
+    (cat (enc-u32 (len vs)) (enc-i64-list vs nil)))
+
+  ;; Decode count non-negative 60-bit voter IDs starting at off.
+  (def- dec-voters-loop ((s str) (off i64) (end i64) (rem i64) (acc (list i64)))
+      -> (? (pair (list i64) i64))
+    (cond
+      ((fx= rem 0) (cons (reverse acc) off))
+      ((fx> (fx+ off 8) end) nil)
+      (t
+       (let ((vid (dec-u60 s off)))
+         (if (fx< vid 0) nil (dec-voters-loop s (fx+ off 8) end (fx- rem 1) (cons vid acc)))))))
+
+  ;; Decode a count-prefixed voter list at off.
+  (def- dec-voters ((s str) (off i64) (end i64)) -> (? (pair (list i64) i64))
+    (if (fx> (fx+ off 4) end)
+      nil
+      (let ((cnt (dec-u32 s off)))
+        (if (or (fx< cnt 0) (fx> cnt 4096)) nil (dec-voters-loop s (fx+ off 4) end cnt nil)))))
+
+  ;; Encode a single WalEntry into binary bytes.
+  (def- enc-wal-entry ((e WalEntry)) -> str
+    (let ((ts (str (walentry-tag e))))
+      (cat (enc-i64 (walentry-term e))
+           (enc-i64 (walentry-index e))
+           (enc-u16 (len ts)) ts
+           (enc-str (walentry-key e))
+           (enc-str (walentry-v1 e))
+           (enc-str (walentry-v2 e)))))
+
+  ;; Map serialized tag string back to a canonical Raft command symbol.
+  (def- tag-from-str ((s str)) -> sym
+    (cond
+      ((equal s "put") 'put)
+      ((equal s "del") 'del)
+      ((equal s "cas") 'cas)
+      ((equal s "noop") 'noop)
+      ((equal s "cfg-add") 'cfg-add)
+      ((equal s "cfg-rem") 'cfg-rem)
+      (t (sym s))))
+
+  ;; Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
+  (def- dec-wal-entry ((s str) (off i64) (end i64)) -> (? (pair WalEntry i64))
+    (if (fx> (fx+ off 18) end)
+      nil
+      (let* ((tm (dec-u60 s off))
+             (idx (dec-u60 s (fx+ off 8)))
+             (tlen (dec-u16 s (fx+ off 16)))
+             (t-end (fx+ (fx+ off 18) tlen)))
+        (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end))
+          nil
+          (let ((kr (dec-str s t-end end)))
+            (if (null kr) nil
+              (let ((v1r (dec-str s (cdr kr) end)))
+                (if (null v1r) nil
+                  (let ((v2r (dec-str s (cdr v1r) end)))
+                    (if (null v2r) nil
+                      (cons (make-walentry tm idx (tag-from-str (sub s (fx+ off 18) t-end))
+                              (car kr) (car v1r) (car v2r))
+                            (cdr v2r))))))))))))
+
+  ;; Encode a list of WalEntry records.
+  (def- enc-entries-loop ((es (list WalEntry)) (acc (list str))) -> str
+    (if (null es) (bytes-concat (reverse acc))
+      (enc-entries-loop (cdr es) (cons (enc-wal-entry (car es)) acc))))
+
+  ;; Decode rem WalEntry records starting at off.
+  (def- dec-entries-loop ((s str) (off i64) (end i64) (rem i64) (acc (list WalEntry)))
+      -> (? (pair (list WalEntry) i64))
+    (if (fx= rem 0)
+      (cons (reverse acc) off)
+      (let ((er (dec-wal-entry s off end)))
+        (if (null er) nil (dec-entries-loop s (cdr er) end (fx- rem 1) (cons (car er) acc))))))
+
+  ;; Append a 4-byte big-endian CRC32C checksum over payload.
+  (def- seal-crc ((payload str)) -> str
+    (cat payload (enc-u32 (bytes-crc32c payload 0 (len payload)))))
+
+  ;; Verify trailing 4-byte big-endian CRC32C checksum of blob.
+  (def- verify-crc ((blob str)) -> bool
+    (let ((n (len blob)))
+      (and (fx>= n 4)
+           (fx= (bytes-crc32c blob 0 (fx- n 4)) (dec-u32 blob (fx- n 4))))))
+
+  ;; Initial previous-frame CRC seed for a fresh RWL2 WAL header ("RWL2" as u32).
+  (def- wal-init-crc () -> i64 1381452850)
+
+  ;; Compute chained header-covered CRC32C over domain tag, previous frame CRC, length, and body.
+  (def- wal-body-crc ((prev-crc i64) (len-be str) (body str)) -> i64
+    (let ((buf (cat "RWLF" (enc-u32 prev-crc) len-be body)))
+      (bytes-crc32c buf 0 (len buf))))
+
+  ;; Wrap a WAL record body with [u32 len][u32 chained-crc][body], returning (cons bytes frame-crc).
+  (def- frame-wal-rec ((prev-crc i64) (body str)) -> (pair str i64)
+    (let* ((lbe (enc-u32 (len body)))
+           (crc (wal-body-crc prev-crc lbe body)))
+      (cons (cat lbe (enc-u32 crc) body) crc)))
+
+  ;; Encode hard-state body shared by meta.bin and WAL-META records.
+  (def- enc-meta-body ((term i64) (voted-for (? i64)) (voters (list i64))) -> str
+    (cat (enc-i64 term)
+         (bytes-byte (if (null voted-for) 0 1))
+         (enc-i64 (if (null voted-for) 0 voted-for))
+         (enc-voters voters)))
+
+  ;; Decode hard-state body at [off, end), returning #(term voted-for voters next-off) or nil.
+  (def- dec-meta-body ((s str) (off i64) (end i64)) -> (? (tuple i64 (? i64) (list i64) i64))
+    (if (fx> (fx+ off 17) end)
+      nil
+      (let* ((tm (dec-u60 s off))
+             (hv (byte s (fx+ off 8)))
+             (vf (dec-u60 s (fx+ off 9)))
+             (vr (dec-voters s (fx+ off 17) end)))
+        (if (or (null vr) (fx< tm 0) (fx> hv 1) (and (fx= hv 1) (fx< vf 0))) nil
+          (vec tm (if (fx= hv 1) vf nil) (car vr) (cdr vr))))))
+
+  ;; Encode meta.bin v2 bytes with magic, version 2, hard state, immutable base-voters, and CRC32C trailer.
+  (def- encode-meta-file ((term i64) (voted-for (? i64)) (voters (list i64)) (base-voters (list i64))) -> str
+    (seal-crc (cat "RMT1" (enc-u32 2) (enc-meta-body term voted-for voters) (enc-voters base-voters))))
+
+  ;; Encode KV map entries into binary bytes.
+  (def- enc-kv-loop ((kv (map str str)) (ks (list str)) (acc (list str))) -> str
+    (if (null ks) (bytes-concat (reverse acc))
+      (let ((k (car ks)))
+        (enc-kv-loop kv (cdr ks) (cons (cat (enc-str k) (enc-str (get kv k))) acc)))))
+
+  ;; Decode rem KV pairs starting at off into acc.
+  (def- dec-kv-loop ((s str) (off i64) (end i64) (rem i64) (acc (map str str)))
+      -> (? (pair (map str str) i64))
+    (if (fx= rem 0)
+      (cons acc off)
+      (let ((kr (dec-str s off end)))
+        (if (null kr) nil
+          (let ((vr (dec-str s (cdr kr) end)))
+            (if (null vr) nil
+              (dec-kv-loop s (cdr vr) end (fx- rem 1) (put acc (car kr) (car vr)))))))))
+
+  ;; Encode snap.bin file bytes with magic, snapshot metadata, voters, KV map, and CRC32C trailer.
+  (def- encode-snap-file ((snap-idx i64) (snap-term i64) (snap-voters (list i64))
+                          (kv (map str str))) -> str
+    (let ((ks (map-keys kv)))
+      (seal-crc
+        (cat "RSN1" (enc-i64 snap-idx) (enc-i64 snap-term)
+             (enc-voters snap-voters)
+             (enc-u32 (len ks)) (enc-kv-loop kv ks nil)))))
+
+  ;; Encode WAL header bytes ("RWL2" + u32 version 2) for chained header-covered CRC32C framing.
+  (def- wal-header () -> str (cat "RWL2" (enc-u32 2)))
+
+  ;; Encode a WAL-META (type 1) frame chained from prev-crc, returning (cons bytes frame-crc).
+  (def- encode-wal-meta ((prev-crc i64) (term i64) (voted-for (? i64)) (voters (list i64))) -> (pair str i64)
+    (frame-wal-rec prev-crc (cat (bytes-byte 1) (enc-meta-body term voted-for voters))))
+
+  ;; Encode a WAL-APPEND (type 2) frame chained from prev-crc, returning (cons bytes frame-crc).
+  (def- encode-wal-append ((prev-crc i64) (entries (list WalEntry))) -> (pair str i64)
+    (frame-wal-rec prev-crc (cat (bytes-byte 2) (enc-u32 (len entries)) (enc-entries-loop entries nil))))
+
+  ;; Encode a WAL-TRUNCATE (type 3) frame chained from prev-crc, returning (cons bytes frame-crc).
+  (def- encode-wal-truncate ((prev-crc i64) (keep-index i64)) -> (pair str i64)
+    (frame-wal-rec prev-crc (cat (bytes-byte 3) (enc-i64 keep-index))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Crash-Safe Disk I/O Primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-node storage subdirectory path "<data-dir>/node-<id>".
+  (def raft-store-node-dir ((data-dir str) (node-id i64)) -> str
+    (cat data-dir "/node-" (str node-id)))
+
+  ;; Best-effort create directory path, ignoring EEXIST.
+  (def- ensure-dir ((path str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () -> bool (sys-mkdir path))))) t))
+
+  ;; Write all bytes of data to fd at offset off, looping on short writes.
+  (def- pwrite-all ((fd i64) (data str) (off i64)) -> bool !fs
+    (let ((n (len data)))
+      (if (fx= n 0) t
+        (let ((w (fd-pwrite fd data off)))
+          (cond
+            ((fx<= w 0) nil)
+            ((fx= w n) t)
+            (t (pwrite-all fd (sub data w n) (fx+ off w))))))))
+
+  ;; Append all bytes of data to an O_APPEND fd and fdatasync; on short write or fsync failure,
+  ;; truncate back to the pre-write size so partial bytes never remain mid-WAL.
+  (def- append-sync ((fd i64) (data str)) -> bool !fs
+    (let ((n (len data)))
+      (if (fx= n 0) t
+        (let ((pre-sz (fd-size fd)))
+          (if (fx< pre-sz 0) nil
+            (let ((w (fd-write-append fd data)))
+              (if (and (fx= w n) (fx>= (fd-fdatasync fd) 0))
+                t
+                (progn
+                  (fd-ftruncate fd pre-sz)
+                  (fd-fdatasync fd)
+                  nil))))))))
+
+  ;; Atomically write data to path via temp file -> pwrite -> fdatasync -> rename -> fsync-dir.
+  (def- write-atomic ((dir str) (path str) (data str)) -> (Result bool str) (!fs !try)
+    (let* ((tmp (cat path ".tmp"))
+           (fd (fd-open tmp 86 420)))
+      (if (fx< fd 0)
+        (Err (cat "open failed: " tmp))
+        (let* ((wok (pwrite-all fd data 0))
+               (sok (if wok (fx>= (fd-fdatasync fd) 0) nil))
+               (_ (fd-close fd)))
+          (if (not sok)
+            (Err (cat "write/fsync failed: " tmp))
+            (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
+              (if (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))
+                (if (fx>= (fd-fsync-dir dir) 0)
+                  (Ok t)
+                  (Err (cat "fsync-dir failed: " dir)))
+                (Err (cat "rename failed: " tmp " -> " path)))))))))
+
+  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); EACCES/EIO/etc fail loudly.
+  (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
+    (let ((fd (fd-open path 64 0)))
+      (cond
+        ((fx= fd -2) (Ok nil))
+        ((fx< fd 0) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " path)))
+        (t
+         (fd-close fd)
+         (let ((r (xa-try (lambda () -> str (read-file path)))))
+           (if (and (vecp r) (eq (at r 0) 'ok))
+             (Ok (at r 1))
+             (Err (cat "read failed: " path))))))))
+
+  ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
+  (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
+    (let ((fd (fd-open wal-path 70 420)))
+      (if (fx< fd 0)
+        (Err (cat "open for truncate failed: " wal-path))
+        (let* ((ok1 (if (fx= valid-end 0)
+                      (and (fx>= (fd-ftruncate fd 0) 0) (pwrite-all fd (wal-header) 0))
+                      (fx>= (fd-ftruncate fd valid-end) 0)))
+               (ok2 (and ok1 (fx>= (fd-fdatasync fd) 0)))
+               (_ (fd-close fd)))
+          (if ok2 (Ok t) (Err (cat "truncate/fsync failed: " wal-path)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. WAL, Metadata & Snapshot Replay Engine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Internal mutable replay accumulator threaded through WAL frames.
+  (struct ReplayAcc
+    (term i64)
+    (voted-for (? i64))
+    (voters (list i64))
+    (log (map i64 WalEntry))
+    (last-idx i64))
+
+  ;; Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
+  (def- drop-after-keys ((ks (list i64)) (m (map i64 WalEntry)) (keep i64)) -> (map i64 WalEntry)
+    (if (null ks) m
+      (let ((k (car ks)))
+        (drop-after-keys (cdr ks) (if (fx> k keep) (del m k) m) keep))))
+
+  ;; Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+  (def- drop-after-dense ((m (map i64 WalEntry)) (idx i64) (hi i64)) -> (map i64 WalEntry)
+    (if (fx> idx hi) m
+      (drop-after-dense (if (has m idx) (del m idx) m) (fx+ idx 1) hi)))
+
+  ;; Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+  (def- drop-after ((m (map i64 WalEntry)) (keep i64) (hi i64)) -> (map i64 WalEntry)
+    (cond
+      ((fx<= hi keep) m)
+      ((fx<= (fx- hi keep) (len m)) (drop-after-dense m (fx+ keep 1) hi))
+      (t (drop-after-keys (map-keys m) m keep))))
+
+  ;; Insert WalEntry list into log map, tracking max index.
+  (def- put-entries-loop ((es (list WalEntry)) (m (map i64 WalEntry)) (hi i64))
+      -> (pair (map i64 WalEntry) i64)
+    (if (null es)
+      (cons m hi)
+      (let* ((e (car es))
+             (idx (walentry-index e)))
+        (put-entries-loop (cdr es) (put m idx e) (if (fx> idx hi) idx hi)))))
+
+  ;; Decode and apply one verified WAL record body to acc; returns updated acc or nil on bad payload.
+  (def- apply-wal-body ((acc ReplayAcc) (body str)) -> (? ReplayAcc)
+    (let ((n (len body)))
+      (if (fx< n 1) nil
+        (let ((typ (byte body 0)))
+          (cond
+            ((fx= typ 1)
+             (let ((mr (dec-meta-body body 1 n)))
+               (if (or (null mr) (not (fx= (at mr 3) n))) nil
+                 (make-replayacc (at mr 0) (at mr 1) (at mr 2) (replayacc-log acc) (replayacc-last-idx acc)))))
+            ((fx= typ 2)
+             (if (fx< n 5) nil
+               (let* ((cnt (dec-u32 body 1))
+                      (er (if (fx> cnt 1048576) nil (dec-entries-loop body 5 n cnt nil))))
+                 (if (or (null er) (not (fx= (cdr er) n))) nil
+                   (let ((ins (put-entries-loop (car er) (replayacc-log acc) (replayacc-last-idx acc))))
+                     (replayacc-with-last-idx (replayacc-with-log acc (car ins)) (cdr ins)))))))
+            ((fx= typ 3)
+             (if (not (fx= n 9)) nil
+               (let ((keep (dec-u60 body 1)))
+                 (if (fx< keep 0) nil
+                   (let ((m1 (drop-after (replayacc-log acc) keep (replayacc-last-idx acc))))
+                     (replayacc-with-last-idx (replayacc-with-log acc m1)
+                       (if (fx< keep (replayacc-last-idx acc)) keep (replayacc-last-idx acc))))))))
+            (t nil))))))
+
+  ;; O(1) structural pre-filter checking whether data at pos can begin a valid WAL frame within [pos, n).
+  (def- frame-header-plausible-p ((data str) (pos i64) (n i64)) -> bool
+    (if (fx> (fx+ pos 9) n)
+      nil
+      (let ((b0 (byte data pos))
+            (ty (byte data (fx+ pos 8))))
+        (if (or (fx> b0 2) (fx< ty 1) (fx> ty 3))
+          nil
+          (let* ((rlen (dec-u32 data pos))
+                 (rend (fx+ (fx+ pos 8) rlen)))
+            (cond
+              ((or (fx< rlen 1) (fx> rlen 33554432) (fx> rend n)) nil)
+              ((fx= ty 3) (fx= rlen 9))
+              ((fx= ty 1)
+               (and (fx>= rlen 22)
+                    (fx<= (byte data (fx+ pos 17)) 1)
+                    (let ((vcnt (dec-u32 data (fx+ pos 26))))
+                      (and (fx>= vcnt 0) (fx<= vcnt 4096) (fx= rlen (fx+ 22 (fx* vcnt 8)))))))
+              (t
+               (and (fx>= rlen 5)
+                    (let ((cnt (dec-u32 data (fx+ pos 9))))
+                      (and (fx>= cnt 0) (fx<= cnt 1048576)
+                           (if (fx= cnt 0) (fx= rlen 5) (fx>= rlen (fx+ 5 (fx* cnt 30))))))))))))))
+
+  ;; True when body is a structurally well-formed WAL record payload (type 1, 2, or 3).
+  (def- valid-wal-body-p ((body str)) -> bool
+    (let ((n (len body)))
+      (if (fx< n 1) nil
+        (let ((typ (byte body 0)))
+          (cond
+            ((fx= typ 1)
+             (let ((mr (dec-meta-body body 1 n)))
+               (and (not (null mr)) (fx= (at mr 3) n))))
+            ((fx= typ 2)
+             (if (fx< n 5) nil
+               (let* ((cnt (dec-u32 body 1))
+                      (er (if (fx> cnt 1048576) nil (dec-entries-loop body 5 n cnt nil))))
+                 (and (not (null er)) (fx= (cdr er) n)))))
+            ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 body 1) 0)))
+            (t nil))))))
+
+  ;; Verify a contiguous chain of chained-CRC, structurally valid WAL frames from pos to exact EOF n.
+  ;; Returns (cons status remaining-crc-budget) where status is 'found, 'miss, or 'budget-exhausted.
+  (def- valid-frame-chain-p ((data str) (pos i64) (n i64) (prev-crc i64)
+                              (frames i64) (budget i64)) -> (pair sym i64)
+    (cond
+      ((fx= pos n) (cons (if (fx> frames 0) 'found 'miss) budget))
+      ((not (frame-header-plausible-p data pos n)) (cons 'miss budget))
+      (t
+       (let ((rlen (dec-u32 data pos)))
+         (if (fx< budget rlen)
+           (cons 'budget-exhausted 0)
+           (let* ((bstart (fx+ pos 8))
+                  (rend (fx+ bstart rlen))
+                  (rcrc (dec-u32 data (fx+ pos 4)))
+                  (body (sub data bstart rend))
+                  (budget1 (fx- budget (if (fx> rlen 0) rlen 1))))
+             (if (and (fx= (wal-body-crc prev-crc (sub data pos (fx+ pos 4)) body) rcrc)
+                      (valid-wal-body-p body))
+               (valid-frame-chain-p data rend n rcrc (fx+ frames 1) budget1)
+               (cons 'miss budget1))))))))
+
+  ;; Bounded forward scan for a contiguous chain of chained-CRC WAL frames ending at exact EOF n.
+  (def- has-valid-frame-after-loop ((data str) (pos i64) (n i64) (prev-crc i64)
+                                    (crc-budget i64) (steps-left i64)) -> sym
+    (cond
+      ((fx> (fx+ pos 9) n) 'none)
+      ((or (fx<= steps-left 0) (fx<= crc-budget 0)) 'budget-exhausted)
+      ((not (frame-header-plausible-p data pos n))
+       (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc crc-budget (fx- steps-left 1)))
+      (t
+       (let ((res (valid-frame-chain-p data pos n prev-crc 0 crc-budget)))
+         (cond
+           ((eq (car res) 'found) 'found)
+           ((eq (car res) 'budget-exhausted) 'budget-exhausted)
+           (t (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc (cdr res) (fx- steps-left 1))))))))
+
+  ;; Scan [pos, n - 9] for a contiguous chain of chained-CRC WAL frames ending cleanly at exact EOF n.
+  ;; Budgets scale linearly with file length n (steps=n, crc=n+32 MiB) and fail closed if exhausted.
+  (def- has-valid-frame-after ((data str) (pos i64) (n i64) (prev-crc i64)) -> sym
+    (has-valid-frame-after-loop data pos n prev-crc (fx+ n 33554432) n))
+
+  ;; Classify a bad frame at off as torn tail or mid-WAL corruption, failing closed on scan budget.
+  (def- classify-tail-scan ((data str) (off i64) (n i64) (rcrc i64) (prev-crc i64)
+                            (acc ReplayAcc) (err-msg str))
+      -> (Result (tuple ReplayAcc i64 bool i64) str)
+    (let ((scan (has-valid-frame-after data (fx+ off 1) n rcrc)))
+      (cond
+        ((eq scan 'found) (Err err-msg))
+        ((eq scan 'budget-exhausted) (Err "wal recovery scan budget exhausted"))
+        (t (Ok (vec acc off t prev-crc))))))
+
+  ;; Replay WAL frames from off; returns (Ok #(acc valid-end truncated-p last-crc)) or (Err msg).
+  (def- replay-wal-loop ((data str) (off i64) (n i64) (prev-crc i64) (acc ReplayAcc))
+      -> (Result (tuple ReplayAcc i64 bool i64) str)
+    (cond
+      ((fx= off n) (Ok (vec acc off nil prev-crc)))
+      ;; Incomplete 8-byte frame header at EOF -> torn trailing record.
+      ((fx< (fx- n off) 8) (Ok (vec acc off t prev-crc)))
+      (t
+       (let ((rlen (dec-u32 data off))
+             (rcrc (dec-u32 data (fx+ off 4)))
+             (body-start (fx+ off 8)))
+         (cond
+           ((or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ body-start rlen) n))
+            ;; Only classify as a torn tail when NO valid chained frame follows in the file.
+            (classify-tail-scan data off n rcrc prev-crc acc
+              (cat "corrupted mid-wal frame length at offset " (str off))))
+           (t
+            (let* ((rec-end (fx+ body-start rlen))
+                   (body (sub data body-start rec-end))
+                   (actual (wal-body-crc prev-crc (sub data off (fx+ off 4)) body)))
+              (if (not (fx= actual rcrc))
+                (if (fx= rec-end n)
+                  ;; Final frame has CRC mismatch -> truncate only if no valid chained frame follows.
+                  (classify-tail-scan data off n rcrc prev-crc acc
+                    (cat "corrupted wal frame crc at offset " (str off)))
+                  ;; Earlier frame before subsequent records is corrupted -> reject loudly!
+                  (Err (cat "corrupted wal frame crc at offset " (str off))))
+                (let ((acc1 (apply-wal-body acc body)))
+                  (if (null acc1)
+                    (if (fx= rec-end n)
+                      (classify-tail-scan data off n rcrc prev-crc acc
+                        (cat "corrupted wal record body at offset " (str off)))
+                      (Err (cat "corrupted wal record body at offset " (str off))))
+                    (replay-wal-loop data rec-end n rcrc acc1)))))))))))
+
+  ;; Collect map keys strictly greater than snap-idx.
+  (def- post-snap-keys ((ks (list i64)) (snap-idx i64) (acc (list i64))) -> (list i64)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (post-snap-keys (cdr ks) snap-idx (if (fx> k snap-idx) (cons k acc) acc)))))
+
+  ;; Reverse-append xs onto tail.
+  (def- rev-append-i64s ((xs (list i64)) (tail (list i64))) -> (list i64)
+    (if (null xs) tail (rev-append-i64s (cdr xs) (cons (car xs) tail))))
+
+  ;; Split list xs into two halves (a . b) for O(n log n) merge sort.
+  (def- split-i64s ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs) (cons a b) (split-i64s (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending i64 lists tail-recursively.
+  (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-append-i64s acc b))
+      ((null b) (rev-append-i64s acc a))
+      ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
+      (t (merge-i64s a (cdr b) (cons (car b) acc)))))
+
+  ;; Sort an i64 list in ascending order in O(n log n).
+  (def- sort-i64s ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-i64s xs nil nil)))
+        (merge-i64s (sort-i64s (car sp)) (sort-i64s (cdr sp)) nil))))
+
+  ;; Gather WalEntry records for sorted ascending indices ks.
+  (def- collect-by-keys ((m (map i64 WalEntry)) (ks (list i64)) (acc (list WalEntry))) -> (list WalEntry)
+    (if (null ks) (reverse acc)
+      (collect-by-keys m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+  (def- collect-post-snap-dense ((m (map i64 WalEntry)) (idx i64) (hi i64) (acc (list WalEntry))) -> (list WalEntry)
+    (if (fx> idx hi)
+      (reverse acc)
+      (collect-post-snap-dense m (fx+ idx 1) hi (if (has m idx) (cons (get m idx) acc) acc))))
+
+  ;; Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+  (def- collect-post-snap ((m (map i64 WalEntry)) (snap-idx i64) (hi i64)) -> (list WalEntry)
+    (cond
+      ((or (fx<= hi snap-idx) (fx= (len m) 0)) nil)
+      ((fx<= (fx- hi snap-idx) (fx* 2 (len m))) (collect-post-snap-dense m (fx+ snap-idx 1) hi nil))
+      (t (collect-by-keys m (sort-i64s (post-snap-keys (map-keys m) snap-idx nil)) nil))))
+
+  ;; Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
+  (def- decode-snap-file ((blob str)) -> (Result (tuple i64 i64 (list i64) (map str str)) str)
+    (let ((n (len blob)))
+      (if (or (fx< n 28) (not (equal (sub blob 0 4) "RSN1")) (not (verify-crc blob)))
+        (Err "corrupted snap.bin header or crc")
+        (let* ((end (fx- n 4))
+               (sidx (dec-u60 blob 4))
+               (stm (dec-u60 blob 12))
+               (vr (dec-voters blob 20 end)))
+          (if (or (fx< sidx 0) (fx< stm 0) (null vr) (fx> (fx+ (cdr vr) 4) end))
+            (Err "corrupted snap.bin voters")
+            (let* ((kcnt (dec-u32 blob (cdr vr)))
+                   (kvr (dec-kv-loop blob (fx+ (cdr vr) 4) end kcnt (map))))
+              (if (or (null kvr) (not (fx= (cdr kvr) end)))
+                (Err "corrupted snap.bin kv payload")
+                (Ok (vec sidx stm (car vr) (car kvr))))))))))
+
+  ;; Decode meta.bin bytes (v1 or v2 with immutable base-voters) into #(term voted-for voters base-voters) or Err.
+  (def- decode-meta-file ((blob str)) -> (Result (tuple i64 (? i64) (list i64) (list i64)) str)
+    (let ((n (len blob)))
+      (if (or (fx< n 29) (not (equal (sub blob 0 4) "RMT1")) (not (verify-crc blob)))
+        (Err "corrupted meta.bin header or crc")
+        (let ((ver (dec-u32 blob 4))
+              (end (fx- n 4)))
+          (cond
+            ((fx= ver 1)
+             (let ((mr (dec-meta-body blob 8 end)))
+               (if (or (null mr) (not (fx= (at mr 3) end)))
+                 (Err "corrupted meta.bin body")
+                 (Ok (vec (at mr 0) (at mr 1) (at mr 2) nil)))))
+            ((fx= ver 2)
+             (let ((mr (dec-meta-body blob 8 end)))
+               (if (null mr)
+                 (Err "corrupted meta.bin body")
+                 (let ((br (dec-voters blob (at mr 3) end)))
+                   (if (or (null br) (not (fx= (cdr br) end)))
+                     (Err "corrupted meta.bin base-voters")
+                     (Ok (vec (at mr 0) (at mr 1) (at mr 2) (car br))))))))
+            (t (Err "unsupported meta.bin version")))))))
+
+  ;; Internal recovery helper returning (Ok (cons RaftRecovered last-wal-crc)) or (Err msg).
+  (def- recover-dir-with-crc ((dir str) (default-voters (list i64)))
+      -> (Result (pair RaftRecovered i64) str) (!fs !try)
+    (let ((sr (read-optional-file (cat dir "/snap.bin"))))
+      (match sr
+        ((Err e) (Err e))
+        ((Ok sblob)
+         (let ((snap-res (if (null sblob)
+                           (Ok (vec 0 0 default-voters (map)))
+                           (decode-snap-file sblob))))
+           (match snap-res
+             ((Err e) (Err e))
+             ((Ok sp0)
+              (let ((mr (read-optional-file (cat dir "/meta.bin"))))
+                (match mr
+                  ((Err e) (Err e))
+                  ((Ok mblob)
+                   (let ((meta-res (if (null mblob)
+                                     (Ok (vec 0 nil (at sp0 2) (at sp0 2)))
+                                     (decode-meta-file mblob))))
+                     (match meta-res
+                       ((Err e) (Err e))
+                       ((Ok mp)
+                        (let* ((base-vs (if (and (null sblob) (not (null (at mp 3)))) (at mp 3) (at sp0 2)))
+                               (sp (vec (at sp0 0) (at sp0 1) base-vs (at sp0 3))))
+                          (recover-wal-stage dir sp (vec (at mp 0) (at mp 1) (at mp 2)))))))))))))))))
+
+  ;; Replay snapshot + metadata + WAL from dir, truncating any torn tail and rejecting mid-file corruption.
+  (def raft-store-recover-dir ((dir str) (default-voters (list i64))) -> (Result RaftRecovered str) (!fs !try)
+    (match (recover-dir-with-crc dir default-voters)
+      ((Err e) (Err e))
+      ((Ok pr) (Ok (car pr)))))
+
+  ;; Stage 2 of recovery: replay wal.bin on top of decoded snapshot sp and metadata mp, returning last CRC.
+  (def- recover-wal-stage ((dir str) (sp (tuple i64 i64 (list i64) (map str str)))
+                           (mp (tuple i64 (? i64) (list i64))))
+      -> (Result (pair RaftRecovered i64) str) (!fs !try)
+    (let* ((wal-path (cat dir "/wal.bin"))
+           (wr (read-optional-file wal-path))
+           (acc0 (make-replayacc (at mp 0) (at mp 1) (at mp 2) (map) (at sp 0)))
+           (icrc (wal-init-crc)))
+      (match wr
+        ((Err e) (Err e))
+        ((Ok wblob)
+         (cond
+           ((or (null wblob) (fx= (len wblob) 0))
+            (Ok (cons (make-raftrecovered (at mp 0) (at mp 1) (at mp 2)
+                        (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil nil)
+                      icrc)))
+           ((fx< (len wblob) 8)
+            (match (truncate-wal-file wal-path 0)
+              ((Err e) (Err e))
+              ((Ok _)
+               (Ok (cons (make-raftrecovered (at mp 0) (at mp 1) (at mp 2)
+                           (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil t)
+                         icrc)))))
+           ((or (not (equal (sub wblob 0 4) "RWL2")) (not (fx= (dec-u32 wblob 4) 2)))
+            (Err "corrupted wal.bin magic header"))
+           (t
+            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0)
+              ((Err e) (Err e))
+              ((Ok res)
+               (let* ((acc1 (at res 0))
+                      (valid-end (at res 1))
+                      (trunc-p (at res 2))
+                      (last-crc (at res 3))
+                      (tr-ok (if trunc-p (truncate-wal-file wal-path valid-end) (Ok t))))
+                 (match tr-ok
+                   ((Err e) (Err e))
+                   ((Ok _)
+                    (let ((es (collect-post-snap (replayacc-log acc1) (at sp 0) (replayacc-last-idx acc1))))
+                      (Ok (cons (make-raftrecovered (replayacc-term acc1) (replayacc-voted-for acc1)
+                                  (replayacc-voters acc1) (at sp 0) (at sp 1) (at sp 2) (at sp 3) es trunc-p)
+                                last-crc))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Per-Cluster Durable Storage Actor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-cluster open WAL descriptors and latest chained-CRC per node.
+  (struct StoreHandles
+    (fds (map i64 i64))
+    (crcs (map i64 i64)))
+
+  ;; Open wal.bin in append mode, writing the 8-byte header when creating a new/empty file.
+  (def- open-wal-append ((dir str)) -> i64 !fs
+    (let* ((wpath (cat dir "/wal.bin"))
+           (fd (fd-open wpath 102 420)))
+      (if (fx< fd 0)
+        -1
+        (let ((sz (fd-size fd)))
+          (if (fx= sz 0)
+            (if (and (append-sync fd (wal-header)) (fx>= (fd-fsync-dir dir) 0))
+              fd
+              (progn (fd-close fd) -1))
+            fd)))))
+
+  ;; Close an open WAL fd and drop its cached chain CRC for node-id if present.
+  (def- close-node-handle ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
+    (let ((fds (storehandles-fds h))
+          (crcs (storehandles-crcs h)))
+      (if (has fds node-id)
+        (let ((fd (get fds node-id)))
+          (if (fx>= fd 0) (fd-close fd) 0)
+          (make-storehandles (del fds node-id) (if (has crcs node-id) (del crcs node-id) crcs)))
+        (make-storehandles fds (if (has crcs node-id) (del crcs node-id) crcs)))))
+
+  ;; Close all open WAL fds on shutdown.
+  (def- close-all-fds ((fds (map i64 i64)) (ks (list i64))) -> bool !fs
+    (if (null ks) t
+      (let ((fd (get fds (car ks))))
+        (if (fx>= fd 0) (fd-close fd) 0)
+        (close-all-fds fds (cdr ks)))))
+
+  ;; Handle StoreInitNode: ensure dir, recover/verify disk state, persist initial meta.bin if absent, open WAL fd.
+  (def- handle-init-node ((data-dir str) (h StoreHandles) (node-id i64) (default-voters (list i64))
+                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!fs !actors !try)
+    (ensure-dir data-dir)
+    (let* ((ndir (raft-store-node-dir data-dir node-id))
+           (_ (ensure-dir ndir))
+           (h0 (close-node-handle h node-id)))
+      (match (recover-dir-with-crc ndir default-voters)
+        ((Err e)
+         (send reply-to (StoreRecRes (Err e)))
+         h0)
+        ((Ok pr)
+         (let* ((rec (car pr))
+                (last-crc (cdr pr))
+                (mpath (cat ndir "/meta.bin"))
+                (mexist (read-optional-file mpath))
+                (init-meta-res
+                  (match mexist
+                    ((Err e) (Err e))
+                    ((Ok nil)
+                     (write-atomic ndir mpath
+                       (encode-meta-file (raftrecovered-term rec) (raftrecovered-voted-for rec)
+                         (raftrecovered-voters rec) (raftrecovered-snap-voters rec))))
+                    ((Ok _) (Ok t)))))
+           (match init-meta-res
+             ((Err e)
+              (send reply-to (StoreRecRes (Err e)))
+              h0)
+             ((Ok _)
+              (let ((fd (open-wal-append ndir)))
+                (if (fx< fd 0)
+                  (progn
+                    (send reply-to (StoreRecRes (Err (cat "failed to open wal.bin in " ndir))))
+                    h0)
+                  (progn
+                    (send reply-to (StoreRecRes (Ok rec)))
+                    (make-storehandles
+                      (put (storehandles-fds h0) node-id fd)
+                      (put (storehandles-crcs h0) node-id last-crc))))))))))))
+
+  ;; Handle StoreSaveSnap: atomic snap.bin + atomic meta.bin + atomic compacted wal.bin rewrite.
+  ;; Keeps the old WAL fd and chain CRC intact until the replacement wal.bin is atomically renamed and reopened.
+  (def- handle-save-snap ((data-dir str) (h StoreHandles) (node-id i64) (term i64)
+                          (voted-for (? i64)) (voters (list i64)) (sidx i64) (sterm i64)
+                          (svoters (list i64)) (skv (map str str)) (rem (list WalEntry))
+                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!fs !actors !try)
+    (let* ((ndir (raft-store-node-dir data-dir node-id))
+           (sbytes (encode-snap-file sidx sterm svoters skv)))
+      (match (write-atomic ndir (cat ndir "/snap.bin") sbytes)
+        ((Err e) (send reply-to (StoreAck nil e)) h)
+        ((Ok _)
+         (let ((mbytes (encode-meta-file term voted-for voters svoters)))
+           (match (write-atomic ndir (cat ndir "/meta.bin") mbytes)
+             ((Err e) (send reply-to (StoreAck nil e)) h)
+             ((Ok _)
+              (let* ((mfr (encode-wal-meta (wal-init-crc) term voted-for voters))
+                     (afr (if (null rem) (cons "" (cdr mfr)) (encode-wal-append (cdr mfr) rem)))
+                     (wbytes (cat (wal-header) (car mfr) (car afr)))
+                     (final-crc (cdr afr)))
+                (match (write-atomic ndir (cat ndir "/wal.bin") wbytes)
+                  ((Err e) (send reply-to (StoreAck nil e)) h)
+                  ((Ok _)
+                   (let ((new-fd (open-wal-append ndir)))
+                     (if (fx< new-fd 0)
+                       (let ((h0 (close-node-handle h node-id)))
+                         (send reply-to (StoreAck nil "reopen wal failed"))
+                         h0)
+                       (let ((h0 (close-node-handle h node-id)))
+                         (send reply-to (StoreAck t ""))
+                         (make-storehandles
+                           (put (storehandles-fds h0) node-id new-fd)
+                           (put (storehandles-crcs h0) node-id final-crc)))))))))))))))
+
+  ;; Append one pre-encoded chained WAL frame for nid, updating its chain CRC iff append-sync succeeds.
+  (def- append-chained-frame ((h StoreHandles) (nid i64) (fr (pair str i64))) -> (pair bool StoreHandles) !fs
+    (let* ((fds (storehandles-fds h))
+           (fd (get-or fds nid -1))
+           (ok (if (fx>= fd 0) (append-sync fd (car fr)) nil)))
+      (if ok
+        (cons t (make-storehandles fds (put (storehandles-crcs h) nid (cdr fr))))
+        (cons nil h))))
+
+  ;; Storage actor event loop owning all open WAL descriptors and chain CRCs for one persistent cluster.
+  (def- store-actor-loop ((data-dir str) (h StoreHandles)) -> sym (!fs !actors !try)
+    (recv-match
+      ((StoreInitNode nid dflt reply-to)
+       (store-actor-loop data-dir (handle-init-node data-dir h nid dflt reply-to)))
+      ((StoreSaveMeta nid term vf voters base-voters reply-to)
+       (let* ((ndir (raft-store-node-dir data-dir nid))
+              (prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
+              (res1 (append-chained-frame h nid (encode-wal-meta prev term vf voters)))
+              (ok1 (car res1))
+              (h1 (cdr res1))
+              (ok2 (if ok1
+                     (match (write-atomic ndir (cat ndir "/meta.bin")
+                              (encode-meta-file term vf voters base-voters))
+                       ((Ok _) t) ((Err _) nil))
+                     nil)))
+         (send reply-to (StoreAck ok2 (if ok2 "" "save-meta failed")))
+         (store-actor-loop data-dir h1)))
+      ((StoreAppend nid entries reply-to)
+       (if (null entries)
+         (progn
+           (send reply-to (StoreAck t ""))
+           (store-actor-loop data-dir h))
+         (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
+                (res (append-chained-frame h nid (encode-wal-append prev entries)))
+                (ok (car res)))
+           (send reply-to (StoreAck ok (if ok "" "wal-append failed")))
+           (store-actor-loop data-dir (cdr res)))))
+      ((StoreTruncate nid keep-idx reply-to)
+       (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
+              (res (append-chained-frame h nid (encode-wal-truncate prev keep-idx)))
+              (ok (car res)))
+         (send reply-to (StoreAck ok (if ok "" "wal-truncate failed")))
+         (store-actor-loop data-dir (cdr res))))
+      ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
+       (store-actor-loop data-dir
+         (handle-save-snap data-dir h nid term vf voters sidx sterm svoters skv rem reply-to)))
+      ((StoreCloseNode nid reply-to)
+       (let ((h1 (close-node-handle h nid)))
+         (send reply-to (StoreAck t ""))
+         (store-actor-loop data-dir h1)))
+      ((StoreShutdown reply-to)
+       (close-all-fds (storehandles-fds h) (map-keys (storehandles-fds h)))
+       (send reply-to (StoreAck t ""))
+       'stopped)))
+
+  ;; Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+  (def- dispatch-to-node ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))
+                          (nid i64) (msg RaftStoreMsg)) -> (map i64 (pid RaftStoreMsg)) (!fs !actors !try)
+    (if (has workers nid)
+      (progn
+        (send (get workers nid) msg)
+        workers)
+      (let ((w (spawn store-actor-loop (list data-dir (make-storehandles (map) (map))))))
+        (send w msg)
+        (put workers nid w))))
+
+  ;; Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+  (def- send-shutdown-all ((workers (map i64 (pid RaftStoreMsg))) (keys (list i64))
+                           (pend (map (pid RaftStoreMsg) bool))) -> (map (pid RaftStoreMsg) bool) !actors
+    (if (null keys)
+      pend
+      (let ((w (get workers (car keys))))
+        (monitor w)
+        (send w (StoreShutdown (self)))
+        (send-shutdown-all workers (cdr keys) (put pend w t)))))
+
+  ;; Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+  ;; workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+  ;; per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+  (def- await-shutdown-all ((pend (map (pid RaftStoreMsg) bool)) (total i64) (acks i64) (ok bool)) -> bool !actors
+    (if (fx= (len pend) 0)
+      (and ok (fx= acks total))
+      (recv-match
+        ((StoreAck b _) (await-shutdown-all pend total (fx+ acks 1) (and ok b)))
+        ((list 'down p _) :when (has pend p) (await-shutdown-all (del pend p) total acks ok))
+        ((:after 5000) nil))))
+
+  ;; Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+  ;; independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+  (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!fs !actors !try)
+    (recv-match
+      ((StoreInitNode nid dflt reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreInitNode nid dflt reply-to))))
+      ((StoreSaveMeta nid term vf voters base-voters reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreSaveMeta nid term vf voters base-voters reply-to))))
+      ((StoreAppend nid entries reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
+      ((StoreTruncate nid keep-idx reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
+      ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid
+           (StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to))))
+      ((StoreCloseNode nid reply-to)
+       (if (has workers nid)
+         (progn
+           (send (get workers nid) (StoreCloseNode nid reply-to))
+           (store-dispatch-loop data-dir workers))
+         (progn
+           (send reply-to (StoreAck t ""))
+           (store-dispatch-loop data-dir workers))))
+      ((StoreShutdown reply-to)
+       (spawn (lambda ()
+                (let* ((pend (send-shutdown-all workers (map-keys workers) (make-map)))
+                       (ok (await-shutdown-all pend (len pend) 0 t)))
+                  (send reply-to (StoreAck ok (if ok "" "store worker shutdown failed")))
+                  'stopped))
+         nil)
+       'stopped)))
+
+  ;; Spawn the per-cluster durable storage actor rooted at data-dir.
+  (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!fs !actors !try)
+    (ensure-dir data-dir)
+    (spawn store-dispatch-loop (list data-dir (make-map)))))

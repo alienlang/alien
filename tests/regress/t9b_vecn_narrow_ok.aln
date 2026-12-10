@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: predicate narrowing keeps the length index inside `(? ...)` and `(or ...)`.
+
+;; A nullable length-indexed vector narrows back to its exact length.
+(def opt-len ((v (? (i64-vec 3)))) -> i64
+  (if (i64-vecp v) (i64-vec-ref v 2) -1))
+
+;; A union narrows to the length-indexed member, keeping in-bounds indices legal.
+(def uni-len ((v (or (i64-vec 3) str))) -> i64
+  (if (i64-vecp v) (i64-vec-ref v 2) (string-length v)))
+
+;; `vecp` narrows a boxed length-indexed vector the same way.
+(def uni-vec ((v (or (vec i64 4) str))) -> i64
+  (if (vecp v) (vec-ref v 3) 0))
+
+;; A null test leaves the length index on the non-nil branch.
+(def opt-null ((v (? (vec i64 2)))) -> i64
+  (if (null v) -2 (vec-ref v 1)))
+
+;; Return-type refinement splitting never reads a length as a predicate.
+(def ret-vecn () -> (vec i64 2) (vec 8 9))
+
+(def ret-packed ((v (i64-vec 3))) -> (i64-vec 3) v)
+
+(def main () -> (list i64)
+  (list (opt-len nil)
+        (opt-len (i64-vec-make 3 5))
+        (uni-len (i64-vec-make 3 6))
+        (uni-len "abcd")
+        (uni-vec (vec 1 2 3 4))
+        (uni-vec "zz")
+        (opt-null nil)
+        (opt-null (vec 3 4))
+        (vec-ref (ret-vecn) 0)
+        (i64-vec-ref (ret-packed (i64-vec-make 3 1)) 1)))

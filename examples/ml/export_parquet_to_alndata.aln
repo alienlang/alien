@@ -1,0 +1,721 @@
+#!/usr/bin/env alien-run
+;;; examples/ml/export_parquet_to_alndata.aln -- Parquet -> Alien-ML ALNDATA1 columnar binary shard converter
+;;;
+;;; Converts tabular numeric + variable-length list (jagged CSR) datasets from Apache Parquet
+;;; into zero-copy ALNDATA1 binary shards readable by `ml.data/alndata-open`.
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib examples/ml/export_parquet_to_alndata.aln \
+;;;       --parquet input.parquet --out shard.alndata --dense float_features labels --jagged cat_0 cat_1
+;;;   ./build/alien-run --lib-dir lib examples/ml/export_parquet_to_alndata.aln --demo --out /tmp/demo.alndata
+
+(import result :as r)
+(import parquet :as pq)
+(import parquet_meta :as pqm)
+(import sjson :as sjson)
+(import sh :as sh)
+(import str :as s)
+(import ml.bin_codec :as bc)
+
+;; Maximum ALNDATA1 JSON header byte length (64 MiB), matching `ml.data/alndata-open`.
+(def- max-header-bytes () -> i64 67108864)
+
+;; Parsed CLI arguments for demo or Parquet export mode.
+(struct CliOpts (demo bool) (help bool) (parquet (? str)) (out (? str))
+                (dense (list str)) (jagged (list str)))
+
+;; Packed dense column payload ready for ALNDATA1 serialization.
+(struct DenseCol (name str) (dtype str) (dim i64) (raw str))
+
+;; Packed jagged CSR column payload ready for ALNDATA1 serialization.
+(struct JaggedCol (name str) (values-dtype str) (offsets-raw str) (values-raw str))
+
+;; ---------------------------------------------------------------------------
+;; Pure binary packing and string sorting helpers
+;; ---------------------------------------------------------------------------
+
+;; Encodes a signed 64-bit integer to 8 little-endian bytes, handling full 64-bit BigInts cleanly.
+(def- pack-i64-le ((v int)) -> str
+  (if (fixnump v)
+    (bytes-u64 v)
+    (let ((u (if (< v 0) (+ v 18446744073709551616) v)))
+      (bytes-concat (list (bytes-u32 (mod u 4294967296)) (bytes-u32 (/ u 4294967296)))))))
+
+;; Encodes a signed 32-bit integer to 4 little-endian bytes.
+(def- pack-i32-le ((v int)) -> str
+  (bytes-u32 (if (< v 0) (+ v 4294967296) (mod v 4294967296))))
+
+;; Encodes a single-precision float (from f64) to 4 little-endian IEEE-754 bytes.
+(def- pack-f32-le ((v f64)) -> str
+  (bytes-u32 (bc/f32-to-bits v)))
+
+;; Encodes a double-precision float to 8 little-endian IEEE-754 bytes.
+(def- pack-f64-le ((v f64)) -> str
+  (let ((bits (bc/f64-to-bits v)))
+    (bytes-concat (list (bytes-u32 (car bits)) (bytes-u32 (cdr bits))))))
+
+;; Flushes a 256-word accumulator chunk into the chunk list for O(n) byte concatenation.
+(def- flush-chunk ((words (list str)) (chunks (list str))) -> (list str)
+  (if (null words) chunks (cons (bytes-concat (reverse words)) chunks)))
+
+;; Finalizes accumulated byte chunks into one contiguous byte string.
+(def- finish-chunks ((words (list str)) (chunks (list str))) -> str
+  (bytes-concat (reverse (flush-chunk words chunks))))
+
+;; Compares two strings byte-by-byte starting at index i, returning true when a <= b.
+(def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-le-loop a b (fx+ i 1) na nb))))
+
+;; Inserts s into an ascending lexicographically sorted string list.
+(def- insert-str-sorted ((s str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) (list s))
+    ((str-le-loop s (car xs) 0 (len s) (len (car xs))) (cons s xs))
+    (t (cons (car xs) (insert-str-sorted s (cdr xs))))))
+
+;; Sorts a list of strings in ascending lexicographical order.
+(def- sort-strs ((xs (list str))) -> (list str)
+  (if (null xs) nil (insert-str-sorted (car xs) (sort-strs (cdr xs)))))
+
+;; Deduplicates a list of strings while preserving first-seen order.
+(def- dedup-strs ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((has seen (car xs)) (dedup-strs (cdr xs) seen acc))
+    (t (dedup-strs (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; ALNDATA1 writer (atomic, header-capped, sorted metadata)
+;; ---------------------------------------------------------------------------
+
+;; Packs sorted dense column metadata and payload chunks, returning (next-off meta chunks).
+(def- pack-dense-meta ((cols (map str DenseCol)) (names (list str)) (cur-off i64)
+                       (meta any) (chunks (list str))) -> (list any)
+  (if (null names)
+    (list cur-off meta chunks)
+    (let* ((k (car names))
+           (dc (get cols k))
+           (nb (len (densecol-raw dc)))
+           (entry (put (put (put (put (make-map) "dtype" (densecol-dtype dc))
+                                 "dim" (densecol-dim dc))
+                            "offset" cur-off)
+                       "nbytes" nb)))
+      (pack-dense-meta cols (cdr names) (fx+ cur-off nb)
+                       (put meta k entry) (cons (densecol-raw dc) chunks)))))
+
+;; Packs sorted jagged CSR column metadata and payload chunks, returning (next-off meta chunks).
+(def- pack-jagged-meta ((cols (map str JaggedCol)) (names (list str)) (cur-off i64)
+                        (meta any) (chunks (list str))) -> (list any)
+  (if (null names)
+    (list cur-off meta chunks)
+    (let* ((k (car names))
+           (jc (get cols k))
+           (ob (jaggedcol-offsets-raw jc))
+           (vb (jaggedcol-values-raw jc))
+           (onb (len ob))
+           (vnb (len vb))
+           (o-off cur-off)
+           (v-off (fx+ cur-off onb))
+           (entry (put (put (put (put (put (put (put (make-map)
+                                                     "values_dtype" (jaggedcol-values-dtype jc))
+                                                "offsets_offset" o-off)
+                                           "offsets_nbytes" onb)
+                                      "values_offset" v-off)
+                                 "values_nbytes" vnb)
+                            "weights_offset" -1)
+                       "weights_nbytes" 0)))
+      (pack-jagged-meta cols (cdr names) (fx+ v-off vnb)
+                        (put meta k entry) (cons vb (cons ob chunks))))))
+
+;; Serializes an ALNDATA1 shard to bytes, enforcing the 64 MiB JSON header cap.
+(def- encode-alndata-shard ((num-rows i64) (dense (map str DenseCol))
+                            (jagged (map str JaggedCol))) -> (r/Result str str)
+  (if (fx< num-rows 0)
+    (r/Err (cat "num_rows must be non-negative, got " (str num-rows)))
+    (let* ((dres (pack-dense-meta dense (sort-strs (map-keys dense)) 0 (make-map) nil))
+           (jres (pack-jagged-meta jagged (sort-strs (map-keys jagged)) (at dres 0) (make-map) (at dres 2)))
+           (hdr (put (put (put (make-map) "num_rows" num-rows) "dense" (at dres 1)) "jagged" (at jres 1)))
+           (hdr-str (sjson/encode hdr))
+           (hdr-len (len hdr-str)))
+      (if (fx> hdr-len (max-header-bytes))
+        (r/Err (cat "ALNDATA1 JSON header exceeds limit (" (str hdr-len) " > " (str (max-header-bytes)) ")"))
+        (r/Ok (bytes-concat (cons "ALNDATA1"
+                                  (cons (bytes-u64 hdr-len)
+                                        (cons hdr-str (reverse (at jres 2)))))))))))
+
+;; Atomically writes an ALNDATA1 shard to out-path via sh/write-atomic.
+(def- write-alndata-shard ((out-path str) (num-rows i64) (dense (map str DenseCol))
+                           (jagged (map str JaggedCol))) -> (r/Result str str) (!fs !try)
+  (match (encode-alndata-shard num-rows dense jagged)
+    ((r/Err e) (r/Err e))
+    ((r/Ok payload)
+     (if (sh/write-atomic out-path payload 420)
+       (r/Ok out-path)
+       (r/Err (cat "failed to write ALNDATA1 shard atomically to " out-path))))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic synthetic RecSys demo generator (--demo)
+;; ---------------------------------------------------------------------------
+
+;; Advances a 31-bit MINSTD linear congruential PRNG state deterministically.
+(def- rng-next ((s i64)) -> i64
+  (fxmod (fx* s 48271) 2147483647))
+
+;; Maps a PRNG state to an approximate centered f64 value in [-2.0, 2.0].
+(def- rng-centered ((s i64)) -> f64
+  (f64- (f64/ (f64 (fxmod s 40000)) 10000.0) 2.0))
+
+;; Generates count deterministic f32 values packed as little-endian bytes, returning (bytes . next-state).
+(def- gen-demo-f32 ((i i64) (count i64) (s i64) (words (list str)) (chunks (list str))) -> (pair str i64)
+  (cond
+    ((fx>= i count) (cons (finish-chunks words chunks) s))
+    ((fx= (len words) 256) (gen-demo-f32 i count s nil (flush-chunk words chunks)))
+    (t (let ((s2 (rng-next s)))
+         (gen-demo-f32 (fx+ i 1) count s2 (cons (pack-f32-le (rng-centered s2)) words) chunks)))))
+
+;; Generates count deterministic binary {0.0, 1.0} f32 labels packed as little-endian bytes.
+(def- gen-demo-labels ((i i64) (count i64) (s i64) (words (list str)) (chunks (list str))) -> (pair str i64)
+  (cond
+    ((fx>= i count) (cons (finish-chunks words chunks) s))
+    ((fx= (len words) 256) (gen-demo-labels i count s nil (flush-chunk words chunks)))
+    (t (let* ((s2 (rng-next s))
+              (lbl (if (fx= (fxand s2 1) 1) 1.0 0.0)))
+         (gen-demo-labels (fx+ i 1) count s2 (cons (pack-f32-le lbl) words) chunks)))))
+
+;; Generates k deterministic categorical IDs in [0, 32) for one demo row.
+(def- gen-demo-row-ids ((k i64) (s i64) (vwords (list str)) (vchunks (list str))) -> (list any)
+  (cond
+    ((fx<= k 0) (list s vwords vchunks))
+    ((fx= (len vwords) 256) (gen-demo-row-ids k s nil (flush-chunk vwords vchunks)))
+    (t (let* ((s2 (rng-next s))
+              (cid (fxmod s2 32)))
+         (gen-demo-row-ids (fx- k 1) s2 (cons (pack-i64-le cid) vwords) vchunks)))))
+
+;; Generates deterministic jagged CSR offsets and values for n demo rows (0..3 IDs/row, vocab 32).
+(def- gen-demo-jagged ((row i64) (n i64) (cur-off i64) (s i64)
+                       (owords (list str)) (vwords (list str)) (vchunks (list str))) -> JaggedCol
+  (if (fx>= row n)
+    (make-jaggedcol "cat0" "i64" (finish-chunks owords nil) (finish-chunks vwords vchunks))
+    (let* ((s2 (rng-next s))
+           (k (fxmod s2 4))
+           (res (gen-demo-row-ids k s2 vwords vchunks))
+           (next-off (fx+ cur-off k)))
+      (gen-demo-jagged (fx+ row 1) n next-off (at res 0)
+                       (cons (pack-i64-le next-off) owords) (at res 1) (at res 2)))))
+
+;; Writes the deterministic synthetic RecSys demo ALNDATA1 shard (n=16, dense_x [16x6], labels [16x1], cat0).
+(def- run-demo ((out-path str)) -> (r/Result str str) (!fs !try)
+  (let* ((n 16)
+         (dx-res (gen-demo-f32 0 (fx* n 6) 42 nil nil))
+         (lbl-res (gen-demo-labels 0 n (cdr dx-res) nil nil))
+         (cat0 (gen-demo-jagged 0 n 0 (cdr lbl-res) (list (pack-i64-le 0)) nil nil))
+         (dense (put (put (make-map) "dense_x" (make-densecol "dense_x" "f32" 6 (car dx-res)))
+                     "labels" (make-densecol "labels" "f32" 1 (car lbl-res))))
+         (jagged (put (make-map) "cat0" cat0)))
+    (write-alndata-shard out-path n dense jagged)))
+
+;; ---------------------------------------------------------------------------
+;; Native Parquet -> ALNDATA1 conversion (--parquet)
+;; ---------------------------------------------------------------------------
+
+;; Finds the top-level schema node whose name equals name, or nil.
+(def- find-top-node ((nodes (list pqm/Node)) (name str)) -> (? pqm/Node)
+  (cond
+    ((null nodes) nil)
+    ((equal (pqm/node-name (car nodes)) name) (car nodes))
+    (t (find-top-node (cdr nodes) name))))
+
+;; True when a schema group node carries the Parquet LIST logical or converted annotation.
+(def- list-node-p ((node pqm/Node)) -> bool
+  (or (match (pqm/node-logical node) ((pqm/ListType) t) (_ nil))
+      (fx= (pqm/node-converted node) 3)))
+
+;; Extracts the exact leaf path for a top-level flat column or standard 1-level Parquet LIST column.
+(def- top-node-leaf-path ((node pqm/Node)) -> (? (list str))
+  (let ((nm (pqm/node-name node)))
+    (if (fx>= (pqm/node-physical node) 0)
+      (list nm)
+      (let ((kids (pqm/node-children node)))
+        (if (and (list-node-p node) (not (null kids)) (null (cdr kids)))
+          (let ((mid (car kids)))
+            (cond
+              ((not (fx= (pqm/node-mode mid) 2)) nil)
+              ((fx>= (pqm/node-physical mid) 0) (list nm (pqm/node-name mid)))
+              (t
+               (let ((ekids (pqm/node-children mid)))
+                 (if (and (not (null ekids)) (null (cdr ekids))
+                          (fx>= (pqm/node-physical (car ekids)) 0))
+                   (list nm (pqm/node-name mid) (pqm/node-name (car ekids)))
+                   nil)))))
+          nil)))))
+
+;; Finds the Leaf whose exact path component list equals target, or nil.
+(def- find-leaf-by-path ((ls (vec pqm/Leaf)) (target (list str)) (i i64)) -> (? pqm/Leaf)
+  (cond
+    ((fx>= i (len ls)) nil)
+    ((equal (pqm/leaf-path (at ls i)) target) (at ls i))
+    (t (find-leaf-by-path ls target (fx+ i 1)))))
+
+;; Resolves a top-level column name to its Parquet leaf, accepting only flat or 1-level LIST columns.
+(def- resolve-leaf ((root pqm/Node) (ls (vec pqm/Leaf)) (kind str) (name str)
+                    (pq-path str)) -> (r/Result pqm/Leaf str)
+  (let ((node (find-top-node (pqm/node-children root) name)))
+    (if (null node)
+      (r/Err (cat "Missing " kind " column '" name "' in " pq-path))
+      (let ((path (top-node-leaf-path node)))
+        (if (null path)
+          (r/Err (cat kind " column '" name "' is not a flat or 1-level list column"))
+          (let ((leaf (find-leaf-by-path ls path 0)))
+            (if (null leaf)
+              (r/Err (cat "Missing " kind " column '" name "' in " pq-path))
+              (r/Ok leaf))))))))
+
+;; Resolves a list of requested column names into a name -> Leaf map, rejecting duplicates or missing columns.
+(def- resolve-col-map ((root pqm/Node) (ls (vec pqm/Leaf)) (kind str) (names (list str)) (pq-path str)
+                       (acc (map str pqm/Leaf))) -> (r/Result (map str pqm/Leaf) str)
+  (if (null names)
+    (r/Ok acc)
+    (let ((nm (car names)))
+      (if (has acc nm)
+        (r/Err (cat "Duplicate " kind " column '" nm "'"))
+        (match (resolve-leaf root ls kind nm pq-path)
+          ((r/Err e) (r/Err e))
+          ((r/Ok leaf) (resolve-col-map root ls kind (cdr names) pq-path (put acc nm leaf))))))))
+
+;; Deduplicates leaf path lists by leaf index so pq/read-selected never receives duplicate projection paths.
+(def- unique-leaf-paths ((leaves (list pqm/Leaf)) (seen (map i64 bool))
+                         (acc (list (list str)))) -> (list (list str))
+  (if (null leaves)
+    (reverse acc)
+    (let* ((lf (car leaves))
+           (k (pqm/leaf-index lf)))
+      (if (has seen k)
+        (unique-leaf-paths (cdr leaves) seen acc)
+        (unique-leaf-paths (cdr leaves) (put seen k t) (cons (pqm/leaf-path lf) acc))))))
+
+;; Appends each column in one batch to the leaf-index -> reversed-column-list map.
+(def- index-batch-cols ((cs (vec pq/Column)) (i i64)
+                        (acc (map i64 (list pq/Column)))) -> (map i64 (list pq/Column))
+  (if (fx>= i (len cs))
+    acc
+    (let* ((c (at cs i))
+           (k (pqm/leaf-index (pq/column-leaf c)))
+           (prev (map-get-or acc k nil)))
+      (index-batch-cols cs (fx+ i 1) (put acc k (cons c prev))))))
+
+;; Groups decoded Parquet columns across all row groups by leaf index in row-group order.
+(def- collect-col-chunks ((batches (list pq/Batch))
+                          (acc (map i64 (list pq/Column)))) -> (map i64 (list pq/Column))
+  (if (null batches)
+    (reverse-chunk-lists (map-keys acc) acc (make-map))
+    (collect-col-chunks (cdr batches) (index-batch-cols (pq/batch-columns (car batches)) 0 acc))))
+
+;; Reverses each per-leaf chunk list so chunks appear in original row-group order.
+(def- reverse-chunk-lists ((ks (list i64)) (src (map i64 (list pq/Column)))
+                           (out (map i64 (list pq/Column)))) -> (map i64 (list pq/Column))
+  (if (null ks)
+    out
+    (let ((k (car ks)))
+      (reverse-chunk-lists (cdr ks) src (put out k (reverse (get src k)))))))
+
+;; Returns a human-readable name for a Parquet Logical annotation.
+(def- logical-type-name ((log pqm/Logical)) -> str
+  (match log
+    ((pqm/NoLogical) "NoLogical")
+    ((pqm/Utf8) "Utf8")
+    ((pqm/MapType) "Map")
+    ((pqm/ListType) "List")
+    ((pqm/EnumType) "Enum")
+    ((pqm/Decimal _ _) "Decimal")
+    ((pqm/Date) "Date")
+    ((pqm/Time _ _) "Time")
+    ((pqm/Timestamp _ _) "Timestamp")
+    ((pqm/Integer _ _) "Integer")
+    ((pqm/NullType) "NullType")
+    ((pqm/Json) "Json")
+    ((pqm/Bson) "Bson")
+    ((pqm/Uuid) "Uuid")
+    ((pqm/Float16) "Float16")
+    ((pqm/Interval) "Interval")
+    ((pqm/Variant) "Variant")
+    ((pqm/OtherLogical code) (cat "OtherLogical(" (str code) ")"))))
+
+;; True when a legacy ConvertedType code is absent (-1) or an integer annotation (UINT_8..INT_64: 11..18).
+(def- allowed-converted-p ((conv i64) (allow-int bool)) -> bool
+  (or (fx= conv -1) (and allow-int (fx>= conv 11) (fx<= conv 18))))
+
+;; Validates both LogicalType and ConvertedType annotations on a leaf, rejecting Decimal/Date/Time/Timestamp/etc.
+(def- check-leaf-annotations ((kind str) (name str) (leaf pqm/Leaf) (allow-int bool)) -> (r/Result bool str)
+  (let ((conv (pqm/leaf-converted leaf))
+        (log (pqm/leaf-logical leaf)))
+    (match log
+      ((pqm/NoLogical)
+       (if (allowed-converted-p conv allow-int)
+         (r/Ok t)
+         (r/Err (cat kind " column '" name "' has unsupported Parquet converted_type " (str conv)))))
+      ((pqm/Integer _bits _signed)
+       (cond
+         ((not allow-int) (r/Err (cat kind " column '" name "' has unexpected Integer logical type")))
+         ((not (allowed-converted-p conv t))
+          (r/Err (cat kind " column '" name "' has unsupported Parquet converted_type " (str conv))))
+         (t (r/Ok t))))
+      (_ (r/Err (cat kind " column '" name "' has unsupported Parquet logical type " (logical-type-name log)))))))
+
+;; Returns the target ALNDATA1 dense dtype ("f32" for FLOAT/DOUBLE, "i64" for INT32/INT64), or Err.
+(def- dense-target-dtype ((name str) (leaf pqm/Leaf)) -> (r/Result str str)
+  (let* ((pty (pqm/leaf-type leaf))
+         (is-int (or (fx= pty 1) (fx= pty 2)))
+         (is-flt (or (fx= pty 4) (fx= pty 5))))
+    (match (check-leaf-annotations "Dense" name leaf is-int)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _)
+       (cond
+         (is-flt (r/Ok "f32"))
+         (is-int (r/Ok "i64"))
+         (t (r/Err (cat "Dense column '" name "' has unsupported Parquet physical type " (str pty)))))))))
+
+;; True when leaf carries an unsigned 64-bit integer logical annotation.
+(def- unsigned-64-p ((leaf pqm/Leaf)) -> bool
+  (match (pqm/leaf-logical leaf)
+    ((pqm/Integer bits signed) (and (not signed) (fx= bits 64)))
+    (_ nil)))
+
+;; Adjusts a signed Parquet integer according to its unsigned logical bit width; returns Err if >= 2^63.
+(def- checked-int-val ((name str) (leaf pqm/Leaf) (raw int)) -> (r/Result int str)
+  (match (pqm/leaf-logical leaf)
+    ((pqm/Integer bits signed)
+     (cond
+       ((or signed (>= raw 0)) (r/Ok raw))
+       ((fx= bits 64) (r/Err (cat "Dense column '" name "' contains unsigned value >= 2^63")))
+       ((fx= bits 32) (r/Ok (+ raw 4294967296)))
+       ((fx= bits 16) (r/Ok (+ raw 65536)))
+       ((fx= bits 8) (r/Ok (+ raw 256)))
+       (t (r/Ok raw))))
+    (_ (r/Ok raw))))
+
+;; Packs a single flat scalar column chunk into little-endian bytes, checking for nulls and unsigned overflow.
+(def- pack-flat-chunk ((name str) (dt str) (col pq/Column) (i i64) (n i64)
+                       (words (list str)) (chunks (list str))) -> (r/Result (pair (list str) (list str)) str)
+  (cond
+    ((fx>= i n) (r/Ok (cons words chunks)))
+    ((fx= (len words) 256) (pack-flat-chunk name dt col i n nil (flush-chunk words chunks)))
+    ((equal dt "f32")
+     (pack-flat-chunk name dt col (fx+ i 1) n (cons (pack-f32-le (pq/column-float col i)) words) chunks))
+    ((equal dt "f64")
+     (pack-flat-chunk name dt col (fx+ i 1) n (cons (pack-f64-le (pq/column-float col i)) words) chunks))
+    (t
+     (match (checked-int-val name (pq/column-leaf col) (pq/column-int col i))
+       ((r/Err e) (r/Err e))
+       ((r/Ok iv)
+        (let ((b (if (equal dt "i32") (pack-i32-le iv) (pack-i64-le iv))))
+          (pack-flat-chunk name dt col (fx+ i 1) n (cons b words) chunks)))))))
+
+;; Sums null counts across all row-group chunks of a column.
+(def- total-null-count ((cols (list pq/Column)) (acc i64)) -> i64
+  (if (null cols) acc (total-null-count (cdr cols) (fx+ acc (pq/column-null-count (car cols))))))
+
+;; Packs all row-group chunks of a non-null flat (rep=0) dense column into a DenseCol.
+(def- pack-flat-dense-chunks ((name str) (dt str) (cols (list pq/Column))
+                              (words (list str)) (chunks (list str))) -> (r/Result DenseCol str)
+  (if (null cols)
+    (r/Ok (make-densecol name dt 0 (finish-chunks words chunks)))
+    (let ((col (car cols)))
+      (match (pack-flat-chunk name dt col 0 (pq/column-count col) words chunks)
+        ((r/Err e) (r/Err e))
+        ((r/Ok wc) (pack-flat-dense-chunks name dt (cdr cols) (car wc) (cdr wc)))))))
+
+;; Rejects any nulls across all row groups (reporting the total count), then packs a flat dense column.
+(def- pack-flat-dense ((name str) (dt str) (cols (list pq/Column))) -> (r/Result DenseCol str)
+  (let ((nc (total-null-count cols 0)))
+    (if (fx> nc 0)
+      (r/Err (cat "Dense column '" name "' contains " (str nc) " nulls (fill before export)"))
+      (pack-flat-dense-chunks name dt cols nil nil))))
+
+;; Packs the elements of one 2D dense list row, rejecting nulls and non-matching element types.
+(def- pack-dense-row-items ((name str) (dt str) (leaf pqm/Leaf) (items (list pq/Cell))
+                            (words (list str)) (chunks (list str))) -> (r/Result (pair (list str) (list str)) str)
+  (cond
+    ((null items) (r/Ok (cons words chunks)))
+    ((fx= (len words) 256) (pack-dense-row-items name dt leaf items nil (flush-chunk words chunks)))
+    (t
+     (match (car items)
+       ((pq/Absent) (r/Err (cat "Dense column '" name "' contains null list element (fill before export)")))
+       ((pq/Float fv)
+        (let ((b (if (equal dt "f32") (pack-f32-le fv) (pack-f64-le fv))))
+          (pack-dense-row-items name dt leaf (cdr items) (cons b words) chunks)))
+       ((pq/Int raw)
+        (match (checked-int-val name leaf raw)
+          ((r/Err e) (r/Err e))
+          ((r/Ok iv)
+           (let ((b (if (equal dt "i32") (pack-i32-le iv) (pack-i64-le iv))))
+             (pack-dense-row-items name dt leaf (cdr items) (cons b words) chunks)))))
+       (_ (r/Err (cat "Dense column '" name "' contains unsupported element type")))))))
+
+;; Packs flattened list rows of a 2D dense column, enforcing uniform positive width dim across all rows.
+(def- pack-dense-list-rows ((name str) (dt str) (leaf pqm/Leaf) (rows (list pq/Repeated)) (dim i64)
+                            (words (list str)) (chunks (list str))) -> (r/Result (list any) str)
+  (if (null rows)
+    (r/Ok (list dim words chunks))
+    (match (car rows)
+      ((pq/NullList) (r/Err (cat "Dense column '" name "' contains null list row (fill before export)")))
+      ((pq/Entries items)
+       (let ((k (length items)))
+         (cond
+           ((fx<= k 0) (r/Err (cat "Dense column '" name "': 2D column width must be positive, got 0")))
+           ((and (fx> dim 0) (not (fx= k dim)))
+            (r/Err (cat "Dense column '" name "': inconsistent 2D list widths (" (str dim) " vs " (str k) ")")))
+           (t
+            (match (pack-dense-row-items name dt leaf items words chunks)
+              ((r/Err e) (r/Err e))
+              ((r/Ok wc) (pack-dense-list-rows name dt leaf (cdr rows) k (car wc) (cdr wc)))))))))))
+
+;; Packs all row-group chunks of a 1-level repeated (2D fixed-width) dense column; 0-row lists yield dim=0.
+(def- pack-2d-dense ((name str) (dt str) (leaf pqm/Leaf) (cols (list pq/Column)) (dim i64)
+                     (words (list str)) (chunks (list str))) -> (r/Result DenseCol str)
+  (if (null cols)
+    (r/Ok (make-densecol name dt dim (finish-chunks words chunks)))
+    (match (pq/flatten-list (car cols))
+      ((r/Err e) (r/Err (cat "Dense column '" name "': " e)))
+      ((r/Ok rows)
+       (match (pack-dense-list-rows name dt leaf rows dim words chunks)
+         ((r/Err e) (r/Err e))
+         ((r/Ok st) (pack-2d-dense name dt leaf (cdr cols) (at st 0) (at st 1) (at st 2))))))))
+
+;; Converts all requested dense columns from decoded Parquet chunks into a DenseCol map.
+(def- convert-dense-cols ((names (list str)) (leaf-map (map str pqm/Leaf))
+                          (chunk-map (map i64 (list pq/Column)))
+                          (acc (map str DenseCol))) -> (r/Result (map str DenseCol) str)
+  (if (null names)
+    (r/Ok acc)
+    (let* ((nm (car names))
+           (leaf (get leaf-map nm))
+           (rep (pqm/leaf-rep leaf))
+           (cols (map-get-or chunk-map (pqm/leaf-index leaf) nil)))
+      (match (dense-target-dtype nm leaf)
+        ((r/Err e) (r/Err e))
+        ((r/Ok dt)
+         (let ((res (cond
+                      ((fx= rep 0) (pack-flat-dense nm dt cols))
+                      ((fx= rep 1) (pack-2d-dense nm dt leaf cols 0 nil nil))
+                      (t (r/Err (cat "Dense column '" nm "' has nesting depth > 1"))))))
+           (match res
+             ((r/Err e) (r/Err e))
+             ((r/Ok dc) (convert-dense-cols (cdr names) leaf-map chunk-map (put acc nm dc))))))))))
+
+;; Packs one jagged row's integer elements into little-endian i64 bytes, rejecting nulls or out-of-range values.
+(def- pack-jagged-items ((name str) (leaf pqm/Leaf) (row-idx i64) (items (list pq/Cell)) (cnt i64)
+                         (vwords (list str)) (vchunks (list str))) -> (r/Result (list any) str)
+  (cond
+    ((null items) (r/Ok (list cnt vwords vchunks)))
+    ((fx= (len vwords) 256) (pack-jagged-items name leaf row-idx items cnt nil (flush-chunk vwords vchunks)))
+    (t
+     (match (car items)
+       ((pq/Int raw)
+        (if (and (unsigned-64-p leaf) (< raw 0))
+          (r/Err (cat "Jagged column '" name "' row " (str row-idx) " integer out of int64 range"))
+          (match (checked-int-val name leaf raw)
+            ((r/Err e) (r/Err e))
+            ((r/Ok iv)
+             (if (or (< iv -9223372036854775808) (> iv 9223372036854775807))
+               (r/Err (cat "Jagged column '" name "' row " (str row-idx) " integer out of int64 range"))
+               (pack-jagged-items name leaf row-idx (cdr items) (fx+ cnt 1)
+                                  (cons (pack-i64-le iv) vwords) vchunks))))))
+       (_ (r/Err (cat "Jagged column '" name "' row " (str row-idx) " contains non-integer or null element")))))))
+
+;; Packs flattened list rows of one jagged column chunk into CSR offsets and i64 values.
+(def- pack-jagged-rows ((name str) (leaf pqm/Leaf) (rows (list pq/Repeated)) (row-idx i64) (cur-off i64)
+                        (owords (list str)) (ochunks (list str))
+                        (vwords (list str)) (vchunks (list str))) -> (r/Result (list any) str)
+  (cond
+    ((null rows) (r/Ok (list row-idx cur-off owords ochunks vwords vchunks)))
+    ((fx= (len owords) 256)
+     (pack-jagged-rows name leaf rows row-idx cur-off nil (flush-chunk owords ochunks) vwords vchunks))
+    (t
+     (match (car rows)
+       ((pq/NullList) (r/Err (cat "Jagged column '" name "' has null list at row " (str row-idx))))
+       ((pq/Entries items)
+        (match (pack-jagged-items name leaf row-idx items 0 vwords vchunks)
+          ((r/Err e) (r/Err e))
+          ((r/Ok res)
+           (let ((next-off (fx+ cur-off (at res 0))))
+             (pack-jagged-rows name leaf (cdr rows) (fx+ row-idx 1) next-off
+                               (cons (pack-i64-le next-off) owords) ochunks
+                               (at res 1) (at res 2))))))))))
+
+;; Packs all row-group chunks of a jagged CSR list column.
+(def- pack-jagged-col ((name str) (leaf pqm/Leaf) (cols (list pq/Column)) (row-idx i64) (cur-off i64)
+                       (owords (list str)) (ochunks (list str))
+                       (vwords (list str)) (vchunks (list str))) -> (r/Result JaggedCol str)
+  (if (null cols)
+    (r/Ok (make-jaggedcol name "i64" (finish-chunks owords ochunks) (finish-chunks vwords vchunks)))
+    (match (pq/flatten-list (car cols))
+      ((r/Err e) (r/Err (cat "Jagged column '" name "': " e)))
+      ((r/Ok rows)
+       (match (pack-jagged-rows name leaf rows row-idx cur-off owords ochunks vwords vchunks)
+         ((r/Err e) (r/Err e))
+         ((r/Ok st) (pack-jagged-col name leaf (cdr cols) (at st 0) (at st 1)
+                                     (at st 2) (at st 3) (at st 4) (at st 5))))))))
+
+;; Converts all requested jagged columns from decoded Parquet chunks into a JaggedCol map.
+(def- convert-jagged-cols ((names (list str)) (leaf-map (map str pqm/Leaf))
+                           (chunk-map (map i64 (list pq/Column)))
+                           (acc (map str JaggedCol))) -> (r/Result (map str JaggedCol) str)
+  (if (null names)
+    (r/Ok acc)
+    (let* ((nm (car names))
+           (leaf (get leaf-map nm))
+           (pty (pqm/leaf-type leaf))
+           (cols (map-get-or chunk-map (pqm/leaf-index leaf) nil)))
+      (cond
+        ((not (fx= (pqm/leaf-rep leaf) 1))
+         (r/Err (cat "Jagged column '" nm "' is not a 1-level list column")))
+        (t
+         (match (check-leaf-annotations "Jagged" nm leaf t)
+           ((r/Err e) (r/Err e))
+           ((r/Ok _)
+            (if (not (or (fx= pty 1) (fx= pty 2)))
+              (r/Err (cat "Jagged column '" nm "' has non-integer Parquet physical type " (str pty)))
+              (match (pack-jagged-col nm leaf cols 0 0 (list (pack-i64-le 0)) nil nil nil)
+                ((r/Err e) (r/Err e))
+                ((r/Ok jc) (convert-jagged-cols (cdr names) leaf-map chunk-map (put acc nm jc))))))))))))
+
+;; Extracts all Leaf values from a name -> Leaf map in key order.
+(def- leaf-map-vals ((ks (list str)) (m (map str pqm/Leaf)) (acc (list pqm/Leaf))) -> (list pqm/Leaf)
+  (if (null ks) (reverse acc) (leaf-map-vals (cdr ks) m (cons (get m (car ks)) acc))))
+
+;; Converts an opened Parquet file into dense and jagged maps and writes out-path atomically.
+(def- convert-opened-parquet ((f pqm/File) (pq-path str) (out-path str)
+                              (dense-names (list str)) (jagged-names (list str))) -> (r/Result str str) (!fs !try)
+  (let ((root (pq/schema f))
+        (ls (pq/leaves f)))
+    (match (resolve-col-map root ls "dense" dense-names pq-path (make-map))
+      ((r/Err e) (r/Err e))
+      ((r/Ok d-lmap)
+       (match (resolve-col-map root ls "jagged" jagged-names pq-path (make-map))
+         ((r/Err e) (r/Err e))
+         ((r/Ok j-lmap)
+          (let* ((d-leaves (leaf-map-vals dense-names d-lmap nil))
+                 (j-leaves (leaf-map-vals jagged-names j-lmap nil))
+                 (proj (unique-leaf-paths (append d-leaves j-leaves) (make-map) nil))
+                 (num-rows (pq/row-count f)))
+            (if (null proj)
+              (write-alndata-shard out-path num-rows (make-map) (make-map))
+              (match (pq/read-selected f proj nil)
+                ((r/Err e) (r/Err (cat "Failed reading Parquet columns: " e)))
+                ((r/Ok batches)
+                 (let ((cmap (collect-col-chunks batches (make-map))))
+                   (match (convert-dense-cols dense-names d-lmap cmap (make-map))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok dense-map)
+                      (match (convert-jagged-cols jagged-names j-lmap cmap (make-map))
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok jagged-map)
+                         (write-alndata-shard out-path num-rows dense-map jagged-map))))))))))))))))
+
+;; Reads parquet-path via mmap-file, parses it natively with lib/parquet, and writes an ALNDATA1 shard.
+(def- convert-parquet ((pq-path str) (out-path str)
+                       (dense-names (list str)) (jagged-names (list str))) -> (r/Result str str) (!fs !fs-ro !try)
+  (let ((mr (xa-try (lambda () (mmap-file pq-path)))))
+    (if (not (eq (at mr 0) 'ok))
+      (r/Err (cat "Failed to read Parquet file '" pq-path "': " (s/rstrip-nl (str (at mr 1)))))
+      (match (pq/open (at mr 1))
+        ((r/Err e) (r/Err (cat "Invalid Parquet file '" pq-path "': " e)))
+        ((r/Ok f) (convert-opened-parquet f pq-path out-path dense-names jagged-names))))))
+
+;; ---------------------------------------------------------------------------
+;; CLI argument parsing and entrypoint
+;; ---------------------------------------------------------------------------
+
+;; True when a token starts with '-' and should be treated as a CLI flag.
+(def- flag-token-p ((s str)) -> bool
+  (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+
+;; Collects consecutive non-flag column names into acc, returning (collected-reversed . remaining-argv).
+(def- take-col-names ((argv (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (if (or (null argv) (flag-token-p (car argv)))
+    (cons (reverse acc) argv)
+    (take-col-names (cdr argv) (cons (car argv) acc))))
+
+;; Parses CLI arguments into CliOpts or returns an error message.
+(def- parse-cli-loop ((argv (list str)) (opts CliOpts)) -> (r/Result CliOpts str)
+  (if (null argv)
+    (r/Ok opts)
+    (let ((arg (car argv))
+          (rest (cdr argv)))
+      (cond
+        ((or (equal arg "-h") (equal arg "--help"))
+         (r/Ok (make-cliopts (cliopts-demo opts) t (cliopts-parquet opts) (cliopts-out opts)
+                             (cliopts-dense opts) (cliopts-jagged opts))))
+        ((equal arg "--demo")
+         (parse-cli-loop rest (make-cliopts t (cliopts-help opts) (cliopts-parquet opts) (cliopts-out opts)
+                                            (cliopts-dense opts) (cliopts-jagged opts))))
+        ((equal arg "--parquet")
+         (if (or (null rest) (flag-token-p (car rest)))
+           (r/Err "--parquet requires a file path")
+           (parse-cli-loop (cdr rest) (make-cliopts (cliopts-demo opts) (cliopts-help opts) (car rest)
+                                                    (cliopts-out opts) (cliopts-dense opts) (cliopts-jagged opts)))))
+        ((equal arg "--out")
+         (if (or (null rest) (flag-token-p (car rest)))
+           (r/Err "--out requires a file path")
+           (parse-cli-loop (cdr rest) (make-cliopts (cliopts-demo opts) (cliopts-help opts) (cliopts-parquet opts)
+                                                    (car rest) (cliopts-dense opts) (cliopts-jagged opts)))))
+        ((equal arg "--dense")
+         (let ((tk (take-col-names rest nil)))
+           (parse-cli-loop (cdr tk) (make-cliopts (cliopts-demo opts) (cliopts-help opts) (cliopts-parquet opts)
+                                                  (cliopts-out opts) (append (cliopts-dense opts) (car tk))
+                                                  (cliopts-jagged opts)))))
+        ((equal arg "--jagged")
+         (let ((tk (take-col-names rest nil)))
+           (parse-cli-loop (cdr tk) (make-cliopts (cliopts-demo opts) (cliopts-help opts) (cliopts-parquet opts)
+                                                  (cliopts-out opts) (cliopts-dense opts)
+                                                  (append (cliopts-jagged opts) (car tk))))))
+        (t (r/Err (cat "Unknown or unexpected argument: " arg)))))))
+
+;; Prints CLI usage help to stderr.
+(def- print-usage () -> bool !io
+  (print-err "Usage:")
+  (print-err "  export_parquet_to_alndata.aln --demo --out <path>")
+  (print-err "  export_parquet_to_alndata.aln --parquet <path> --out <path> [--dense col ...] [--jagged col ...]")
+  t)
+
+;; CLI entrypoint: parses options and writes either a synthetic demo shard or a Parquet-converted shard.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (match (parse-cli-loop (cdr (sys-argv)) (make-cliopts nil nil nil nil nil nil))
+    ((r/Err e)
+     (print-err (cat "Error: " e))
+     (print-usage)
+     2)
+    ((r/Ok opts)
+     (let ((out (cliopts-out opts))
+           (pq-path (cliopts-parquet opts)))
+       (cond
+         ((cliopts-help opts)
+          (print-usage)
+          0)
+         ((or (null out) (equal out ""))
+          (print-err "Error: --out <path> is required")
+          (print-usage)
+          2)
+         ((and (cliopts-demo opts) (not (null pq-path)))
+          (print-err "Error: specify either --demo or --parquet, not both")
+          (print-usage)
+          2)
+         ((cliopts-demo opts)
+          (match (run-demo out)
+            ((r/Ok _) 0)
+            ((r/Err e) (print-err (cat "Error: " e)) 1)))
+         ((not (null pq-path))
+          (match (convert-parquet pq-path out
+                                  (dedup-strs (cliopts-dense opts) (make-map) nil)
+                                  (dedup-strs (cliopts-jagged opts) (make-map) nil))
+            ((r/Ok _) 0)
+            ((r/Err e) (print-err (cat "Error: " e)) 1)))
+         (t
+          (print-err "Error: specify --parquet <path> or --demo")
+          (print-usage)
+          2))))))

@@ -1,0 +1,1 @@
+(pos neg pos neg pos neg t t nil t nil nil t "-0.0" "0.0" "nan" (0.0 -0.0 -0.0 0.0 0.0 -0.0) neg pos (eq t pos neg "0.0" "-0.0" t) (eq t neg pos "-0.0" "0.0" t) (ne nil nil nil "nan" "nan" nil) (ne nil nil t "inf" "-inf" t) (eq t pos pos "1.5" "1.5" t))

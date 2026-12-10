@@ -1,0 +1,142 @@
+;;; Live Wave 7 serving and conformance via the legacy loopback MVC listener. Success returns 42.
+(import result :as res)
+(import json :as json)
+(import mvc.app :as app)
+(import mvc.controller :as ctrl)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.openapi :as api)
+(import mvc.router :as routes)
+(import mvc.schema :as schema)
+(import mvc.test_acr :as http)
+(import mvc.types :as mvc)
+(import web.html :as html)
+(import web.openapi :as oa)
+(import web.proxy :as proxy)
+(import web.types :as wt)
+
+;; Serialized from the actual schema, not hand-maintained JSON.
+(schema/defschema Item (:table-id 20) (:pk id i64) (:col title str :permit (create) :expose t)
+  (:col secret-value str :permit () :expose nil :secret t))
+
+;; Abort an assertion without skipping listener/repository cleanup.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Retain the actual error in the fixture diagnostic.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " (str e))))))
+
+;; Use one configured origin for boot and metadata, independent of how the requester spells Host.
+(def- origin () -> str "http://127.0.0.1:8080")
+
+;; Obtain a real anonymous session and its remasked CSRF token before login.
+(def- fixture-home ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (ctrl/render-page ctx (html/html-sb-finish
+    (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
+
+;; The controller seals/rotates this transition; the following request checks the repository epoch.
+(def- fixture-login ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let ((ss (mvc/mvcctx-session ctx)))
+    (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
+      (mvc/make-sessiondata (mvc/sessiondata-sid ss) 77 1 (mvc/sessiondata-abs-exp ss) (mvc/FlashNone) nil) (mvc/FlashNone))))
+
+;; Exercise the generated bare-array serializer on an actual request.
+(def- fixture-index ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (ctrl/render-json 200 (items->json (list (make-item 9 "widget" "never expose this" 1)))))
+
+;; Deliberately return a body; the controller removes it but retains its media on the wire.
+(def- fixture-head ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (ctrl/render-json 200 "{}"))
+
+;; Mount the two document representations with one mode and the trusted deployment facts.
+(def- serve-doc ((ctx mvc/MvcCtx) (mode api/ApiServeMode) (bind str) (docs bool)) -> mvc/MvcResp
+  (let ((s (api/make-mvcapiservecfg mode)) (d (api/make-apideploy t (origin) bind t nil))
+        (caller (api/mvc-openapi-caller ctx)) (cfg (api-cfg)))
+    (mvc/mvc-resp-of (if docs (api/mvc-openapi-docs-resp s d caller cfg "/openapi.json")
+                        (api/mvc-openapi-json-resp s d caller cfg)))))
+
+;; Leave the default policy off even for verified callers.
+(def- fixture-off ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (serve-doc ctx (api/ApiServeOff) "127.0.0.1" nil))
+
+;; Authenticate the JSON document route with dispatch-time identity, not cookie possession alone.
+(def- fixture-spec ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" nil))
+
+;; Authenticate the explorer with the same policy as its local spec link.
+(def- fixture-docs ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" t))
+
+;; In this fixture the legacy listener binds only IPv4 loopback.
+(def- fixture-dev ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "127.0.0.1" t))
+
+;; Same loopback origin but a nonloopback deployment fact must fail closed.
+(def- fixture-wan ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "0.0.0.0" t))
+
+;; A verified caller not on the operator list must not access dev docs.
+(def- fixture-not-operator ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:78")) "127.0.0.1" t))
+
+;; Actual controller routes. Documentation mounting does not alter the route DSL or implicit HEAD handling.
+(routes/defroutes live ((svc app/MvcServices)) (:effects !io !fs-ro !fs !actors !try)
+  (:get "/" (Fixture home) :as home) (:post "/login" (Fixture login) :as login)
+  (:get "/items" (Fixture index) :as items :format :json) (:head "/items" (Fixture head) :as items-head :format :json)
+  (:get "/off.json" (Fixture off) :as off-doc) (:get "/openapi.json" (Fixture spec) :as spec-doc)
+  (:get "/docs" (Fixture docs) :as docs) (:get "/dev-docs" (Fixture dev) :as dev-docs)
+  (:get "/wan-docs" (Fixture wan) :as wan-docs) (:get "/not-operator" (Fixture not-operator) :as not-operator))
+
+;; Derive the tested operations from this live route table, selecting only JSON-default routes.
+(def- api-cfg () -> api/MvcApiCfg
+  (api/make-mvcapicfg "Live MVC" "1" "" nil (origin) nil (live-routes-table)
+    (list (api/api-model (item-api-name) (item-api-fields) (item-api-secret-names))) (list (cons "fixture" (item-api-name)))
+    (list (api/make-apibinding "fixture-head" nil nil (oa/ShapeNone) 200 "" "")) nil nil t nil))
+
+;; Force the configured host when sending to the ephemeral legacy listener.
+(def- get-page ((c http/MvcHttpClient) (p str)) -> http/HttpReply !io
+  (http/http-request c "GET" p (list (cons "Host" "127.0.0.1:8080")) ""))
+
+;; Confirm live app responses use the metadata's actual array and explicit HEAD contracts.
+(def- wire-tests ((c http/MvcHttpClient)) -> bool !io
+  (let* ((cfg (api-cfg)) (s (must "build" (api/mvc-openapi-build cfg))) (o (api/mvc-openapi-emit-opts cfg))
+         (r (get-page c "/items")) (rh (http/http-request c "HEAD" "/items" (list (cons "Host" "127.0.0.1:8080")) "")))
+    (check "wire array matches spec and excludes secrets" (and (http/assert-openapi s o "fixture_index" r)
+      (equal (http/httpreply-body r) "[{\"id\":9,\"title\":\"widget\"}]")))
+    (check "live HEAD retains JSON Content-Type and conforms" (and (equal (oa/oa-media-normalize (or (http/http-header rh "Content-Type") "")) "application/json")
+      (http/assert-openapi s o "fixture_head" rh)))))
+
+;; Test anonymous, verified, disallowed operator, wrong bind and revoked identities over real HTTP.
+(def- serving-tests ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let* ((fresh (http/http-client (app/mvc-app-port h))) (home (get-page fresh "/")) (anon (http/httpreply-client home)))
+    (check "bound origin and auto-created session" (and (equal (app/mvc-app-origin h) (origin))
+      (fx= (http/httpreply-status home) 200) (not (null (http/http-header home "Set-Cookie")))))
+    (check "anonymous cannot read spec or docs" (and (fx= (http/httpreply-status (get-page anon "/openapi.json")) 404)
+      (fx= (http/httpreply-status (get-page anon "/docs")) 404) (fx= (http/httpreply-status (get-page anon "/dev-docs")) 404)))
+    (must "provision user epoch" (mdl/repo-set-user-role! (app/mvc-app-repo h) 77 "none"))
+    (let* ((login (http/http-request anon "POST" "/login"
+                    (list (cons "Host" "127.0.0.1:8080") (cons "Origin" (origin)) (cons "Sec-Fetch-Site" "same-origin")
+                          (cons "Content-Type" "application/x-www-form-urlencoded"))
+                    (cat "u-_csrf=" (http/mvchttpclient-csrf anon))))
+           (verified (http/httpreply-client login)) (spec (get-page verified "/openapi.json")) (docs (get-page verified "/docs")))
+      (check "verified session reads both with no-store" (and (fx= (http/httpreply-status login) 303)
+        (fx= (http/httpreply-status spec) 200) (fx= (http/httpreply-status docs) 200)
+        (equal (http/http-header spec "Cache-Control") "private, no-store")
+        (equal (http/http-header docs "Cache-Control") "private, no-store")))
+      (check "off, operator and listener restrictions" (and (fx= (http/httpreply-status (get-page verified "/off.json")) 404)
+        (fx= (http/httpreply-status (get-page verified "/dev-docs")) 200)
+        (fx= (http/httpreply-status (get-page verified "/wan-docs")) 404)
+        (fx= (http/httpreply-status (get-page verified "/not-operator")) 404)))
+      (wire-tests verified)
+      (must "revoke epoch" (mdl/repo-bump-user-epoch! (app/mvc-app-repo h) 77 "operator"))
+      (check "revoked cookie no longer authorizes documentation" (fx= (http/httpreply-status (get-page verified "/openapi.json")) 404)))))
+
+;; Exercise real boot and shutdown while keeping failure diagnostics and no stale listener.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((cfg (app/make-mvcappcfg 0 (origin) "" (mig/DurableMemory) "" t "fixture" nil 1 1 nil nil nil nil nil
+                 (proxy/trusted-proxy-empty-cfg) nil nil nil))
+         (h (must "boot" (app/mvc-serve cfg (must "routes" (live)) live-dispatch)))
+         (r (xa-try (lambda () -> bool (serving-tests h))))
+         (stopped (http/test-app-stop h 5000)))
+    (check "stopped" stopped)
+    (must "live tests" (res/from-try r))
+    42))

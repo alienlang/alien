@@ -1,0 +1,235 @@
+;;; audio_rt.nodes_dyn -- Wave 2 dynamics and metering node lowerings to ADSP IR
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.3, 9, and 10.1). Pure.
+;;; Lowers all three Wave 2 dynamics nodes into bounded, recurrence-guarded, libc-free ADSP IR step bodies:
+;;; - `lower-comp`: stereo/multi-channel linked lookahead feed-forward compressor with peak-hold lookahead
+;;;   window (`la` frames, covering both incoming and delayed peaks) and true dB-domain gain reduction
+;;;   `gain = (thr / max(thr, env))^(1 - 1/ratio)` computed via IEEE-754 log2/exp2 polynomials (zero libm,
+;;;   zero `Inf/Inf` NaN, exact 1:1 bypass at `ratio = 1.0`, matching `lib/dsp.aln` `dsp-compress`).
+;;; - `lower-limiter`: stereo/multi-channel linked lookahead brickwall peak limiter holding peaks across the
+;;;   full `la`-frame lookahead window so isolated & asymmetric transients receive exact linked stereo gain
+;;;   without premature release, plus a rounding-backstop clamp guaranteeing `|y| <= ceil`.
+;;; - `lower-meter`: stereo/multi-channel peak-hold decay and overflow-free binary64 RMS meter (`chans` -> 2).
+(module audio_rt.nodes_dyn
+  (export lower-comp lower-limiter lower-meter)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+
+  ;; Exact f32 constant expression from an f64 literal.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Fused multiply-add when `fused`, else `(a * b) + c`.
+  (def- mac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32) a b c) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Guarded + denormal-flushed scalar f32 expression.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Guarded + denormal-flushed scalar f64 expression.
+  (def- safe-f64 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF64) (ir/XGuard (ir/TF64) u (ir/XF64 0.0))))
+
+  ;; Replace NaN with `fb` while preserving finite/infinite values for clamping.
+  (def- denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
+    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
+
+  ;; Clamp scalar f32 `x` (with NaN fallback `fb`) to `[lo, hi]`.
+  (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+
+  ;; Load parameter `pid` from `"g_params"`.
+  (def- ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
+
+  ;; Read delayed samples `d0 .. d_{chans-1}` at `la-frames` and write guarded inputs into delay lines.
+  (def- read-write-la ((dls (list str)) (c i64) (la-frames i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null dls) acc
+      (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (ln (car dls)) (dn (cat "d" (str c))))
+        (read-write-la (cdr dls) (fx+ c 1) la-frames
+          (append acc (list (ir/SLet dn f32 (ir/XDelayRead ln (ir/XInt i32 la-frames)))
+                            (ir/SDelayWrite ln (safe-f (ir/XIn c)))))))))
+
+  ;; Compute linked peak `max_{c=0..chans-1} max(|guard(in_c,0)|, |guard(d_c,0)|)` covering both incoming and exiting frames.
+  (def- linked-la-peak ((c i64) (chans i64) (acc ir/Expr)) -> ir/Expr
+    (if (fx>= c chans) acc
+      (let* ((f32 (ir/TF32))
+             (a1 (ir/XFUn (ir/FAbs) f32 (ir/XGuard f32 (ir/XIn c) (kf32 0.0))))
+             (a2 (ir/XFUn (ir/FAbs) f32 (ir/XGuard f32 (ir/XVar (cat "d" (str c))) (kf32 0.0))))
+             (am (ir/XFBin (ir/FPmax) f32 a1 a2))
+             (nxt (if (fx= c 0) am (ir/XFBin (ir/FPmax) f32 acc am))))
+        (linked-la-peak (fx+ c 1) chans nxt))))
+
+  ;; Emit final gain-scaled outputs for delayed channels `d0 .. d_{chans-1}`.
+  (def- emit-la-outs ((c i64) (chans i64) (gain-e ir/Expr) (clamp-ceil (? ir/Expr)) (acc (list ir/Stmt)))
+      -> (list ir/Stmt)
+    (if (fx>= c chans) (reverse acc)
+      (let* ((f32 (ir/TF32))
+             (raw-y (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "d" (str c))) gain-e))
+             (y-e (if-some (ce clamp-ceil)
+                    (ir/XFUn (ir/FFlush) f32
+                      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 raw-y (kf32 0.0))
+                                                         (ir/XFUn (ir/FNeg) f32 ce))
+                                ce))
+                    (safe-f raw-y))))
+        (emit-la-outs (fx+ c 1) chans gain-e clamp-ceil (cons (ir/SOut c y-e) acc)))))
+
+  ;; Pure IEEE-754 `u^e` for `u` in `[1e-30, 1.0]` and `e` in `[0, 1)` (gain floor -240 dB): computes
+  ;; `exp2(e * log2(u))` via exact exponent extraction + `(m-1)/(m+1)` odd log2 series (< 2e-5) + 5th-order
+  ;; exp2 polynomial (< 2e-4 relative, < 0.002 dB), zero libm. Exact 1.0f identity when `e == 0` or `u == 1`.
+  (def- pow-u-e-stmts ((fused bool) (u-e ir/Expr) (e-e ir/Expr)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SLet "pu" f32 (clamp-f u-e 1.0e-30 1.0 1.0))
+        (ir/SLet "ub" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "pu"))))
+        (ir/SLet "uex" f32 (ir/XCvt (ir/CvtS) i32 f32
+                             (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "ub") (ir/XInt i32 23))
+                                       (ir/XInt i32 127))))
+        (ir/SLet "mb" i32 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "ub") (ir/XInt i32 8388607))
+                                    (ir/XInt i32 1065353216)))
+        (ir/SLet "um" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "mb")) (kf32 1.0)))
+        ;; f = (m - 1) / (m + 1) in [0, 1/3); log2(m) = (2/ln 2) * f * (1 + f2*(1/3 + f2*(1/5 + f2/7)))
+        (ir/SLet "lf" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "um") (kf32 1.0))
+                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "um") (kf32 1.0))))
+        (ir/SLet "lf2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "lf") (ir/XVar "lf")))
+        (ir/SLet "lp" f32 (mac fused (ir/XVar "lf2")
+                               (mac fused (ir/XVar "lf2")
+                                    (mac fused (ir/XVar "lf2") (kf32 0.14285714285714285) (kf32 0.2))
+                                    (kf32 0.3333333333333333))
+                               (kf32 1.0)))
+        (ir/SLet "l2u" f32 (mac fused (ir/XFBin (ir/FMul) f32 (kf32 2.8853900817779268) (ir/XVar "lf"))
+                                (ir/XVar "lp") (ir/XVar "uex")))
+        ;; lg = clamp(e * log2(u), -40.0, 0.0)
+        (ir/SLet "lg" f32 (clamp-f (ir/XFBin (ir/FMul) f32 e-e (ir/XVar "l2u")) -40.0 0.0 0.0))
+        (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "lg")))
+        (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+        ;; floor(lg): if lg < trunc(lg) then kt - 1 else kt
+        (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "lg") (ir/XVar "ktf"))
+                            (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1)) (ir/XVar "kt")))
+        (ir/SLet "rf" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "lg") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf"))))
+        ;; 2^rf polynomial on [0, 1)
+        (ir/SLet "e1" f32 (mac fused (ir/XVar "rf") (kf32 1.3333558146428443e-3) (kf32 9.618129107628477e-3)))
+        (ir/SLet "e2" f32 (mac fused (ir/XVar "rf") (ir/XVar "e1") (kf32 5.550410866482158e-2)))
+        (ir/SLet "e3" f32 (mac fused (ir/XVar "rf") (ir/XVar "e2") (kf32 2.402265069591007e-1)))
+        (ir/SLet "e4" f32 (mac fused (ir/XVar "rf") (ir/XVar "e3") (kf32 6.931471805599453e-1)))
+        (ir/SLet "e5" f32 (mac fused (ir/XVar "rf") (ir/XVar "e4") (kf32 1.0)))
+        (ir/SLet "scb" i32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "kf") (ir/XInt i32 127))
+                                     (ir/XInt i32 23)))
+        (ir/SLet "sc" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "scb")) (kf32 1.0)))
+        (ir/SLet "gr_pow" f32 (clamp-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sc") (ir/XVar "e5")) 0.0 1.0 1.0)))))
+
+  ;; Lower `NComp`: stereo/multi-channel linked lookahead dB-domain compressor with peak hold across `la` frames.
+  ;; State `st` holds 2 floats `[env, hold_ctr]`; `dls` holds `chans` lookahead delay lines.
+  (def lower-comp ((fused bool) (st str) (dls (list str)) (chans i64) (la-frames i64)
+                   (thr-p i64) (rat-p i64) (atk-p i64) (rel-p i64) (mk-p i64)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (la-f (kf32 (f64 la-frames)))
+           (io-pre (read-write-la dls 0 la-frames nil))
+           (env-ss (list
+                     (ir/SLet "pk" f32 (linked-la-peak 0 chans (kf32 0.0)))
+                     (ir/SLet "thr" f32 (clamp-f (ld-param thr-p) 0.001 1.0 0.5))
+                     (ir/SLet "rat" f32 (clamp-f (ld-param rat-p) 1.0 100.0 4.0))
+                     (ir/SLet "atk" f32 (clamp-f (ld-param atk-p) 0.0 0.9999 0.9))
+                     (ir/SLet "rel" f32 (clamp-f (ld-param rel-p) 0.0 0.9999 0.995))
+                     (ir/SLet "mk" f32 (clamp-f (ld-param mk-p) 0.1 16.0 1.0))
+                     (ir/SLet "ep" f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ir/XLoad f32 st (ir/IConst 0)) (kf32 0.0)) (kf32 0.0)))
+                     (ir/SLet "hc" f32 (clamp-f (ir/XLoad f32 st (ir/IConst 1)) 0.0 (f64 la-frames) 0.0))
+                     ;; Attack when pk > ep; hold peak for `la` frames before releasing so delayed transient is covered.
+                     (ir/SLet "is_atk" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XVar "ep") (ir/XVar "pk")))
+                     (ir/SLet "is_hld" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 0.5) (ir/XVar "hc")))
+                     (ir/SLet "env_a" f32 (mac fused (ir/XVar "atk") (ir/XVar "ep")
+                                               (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "atk"))
+                                                         (ir/XVar "pk"))))
+                     (ir/SLet "env_r" f32 (mac fused (ir/XVar "rel") (ir/XVar "ep")
+                                               (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "rel"))
+                                                         (ir/XVar "pk"))))
+                     (ir/SLet "env" f32 (safe-f (ir/XSelect f32 (ir/XVar "is_atk") (ir/XVar "env_a")
+                                                  (ir/XSelect f32 (ir/XVar "is_hld") (ir/XVar "ep") (ir/XVar "env_r")))))
+                     (ir/SLet "hcn" f32 (safe-f (ir/XSelect f32 (ir/XVar "is_atk") la-f
+                                                  (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "hc") (kf32 1.0)) (kf32 0.0)))))
+                     (ir/SStore f32 st (ir/IConst 0) (ir/XVar "env"))
+                     (ir/SStore f32 st (ir/IConst 1) (ir/XVar "hcn"))
+                     ;; Overflow-free u = thr / max(thr, env) in (0, 1]; exponent e = 1 - 1/ratio in [0, 1).
+                     (ir/SLet "u" f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar "thr")
+                                        (ir/XFBin (ir/FPmax) f32 (ir/XVar "thr") (ir/XVar "env"))))
+                     (ir/SLet "exp_r" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0)
+                                            (ir/XFBin (ir/FDiv) f32 (kf32 1.0) (ir/XVar "rat"))))))
+           (pow-ss (pow-u-e-stmts fused (ir/XVar "u") (ir/XVar "exp_r")))
+           (g-ss (list
+                   (ir/SLet "gr" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (ir/XVar "env") (ir/XVar "thr"))
+                                       (kf32 1.0)
+                                       (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (ir/XVar "rat") (kf32 1.0))
+                                                   (kf32 1.0) (ir/XVar "gr_pow"))))
+                   (ir/SLet "gain" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "gr") (ir/XVar "mk"))))))
+      (append io-pre (append env-ss (append pow-ss (append g-ss (emit-la-outs 0 chans (ir/XVar "gain") nil nil)))))))
+
+  ;; Lower `NLimiter`: stereo/multi-channel linked lookahead brickwall peak limiter with `la`-frame peak hold.
+  ;; State `st` holds 2 floats `[env, hold_ctr]`; `dls` holds `chans` lookahead delay lines.
+  ;; Peak hold ensures isolated & asymmetric transients receive exact linked stereo gain without premature release.
+  (def lower-limiter ((st str) (dls (list str)) (chans i64) (la-frames i64)
+                      (ceil-p i64) (rel-p i64)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (la-f (kf32 (f64 la-frames)))
+           (io-pre (read-write-la dls 0 la-frames nil))
+           (pre (list
+                  (ir/SLet "pk" f32 (linked-la-peak 0 chans (kf32 0.0)))
+                  (ir/SLet "ce" f32 (clamp-f (ld-param ceil-p) 0.01 1.0 0.95))
+                  (ir/SLet "rel" f32 (clamp-f (ld-param rel-p) 0.0 0.9999 0.995))
+                  (ir/SLet "ep" f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ir/XLoad f32 st (ir/IConst 0)) (kf32 0.0)) (kf32 0.0)))
+                  (ir/SLet "hc" f32 (clamp-f (ir/XLoad f32 st (ir/IConst 1)) 0.0 (f64 la-frames) 0.0))
+                  ;; Rise immediately and reset hold counter when pk >= ep; hold for `la` frames; then release by `rel`.
+                  (ir/SLet "is_rise" (ir/TMask) (ir/XFCmp (ir/FLe) f32 (ir/XVar "ep") (ir/XVar "pk")))
+                  (ir/SLet "is_hld" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 0.5) (ir/XVar "hc")))
+                  (ir/SLet "env" f32
+                    (safe-f (ir/XSelect f32 (ir/XVar "is_rise") (ir/XVar "pk")
+                              (ir/XSelect f32 (ir/XVar "is_hld") (ir/XVar "ep")
+                                          (ir/XFBin (ir/FPmax) f32 (ir/XVar "pk")
+                                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "rel") (ir/XVar "ep")))))))
+                  (ir/SLet "hcn" f32
+                    (safe-f (ir/XSelect f32 (ir/XVar "is_rise") la-f
+                              (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "hc") (kf32 1.0)) (kf32 0.0)))))
+                  (ir/SStore f32 st (ir/IConst 0) (ir/XVar "env"))
+                  (ir/SStore f32 st (ir/IConst 1) (ir/XVar "hcn"))
+                  (ir/SLet "gain" f32
+                    (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ce") (ir/XVar "env"))
+                                (ir/XFBin (ir/FDiv) f32 (ir/XVar "ce") (ir/XVar "env"))
+                                (kf32 1.0))))))
+      (append io-pre (append pre (emit-la-outs 0 chans (ir/XVar "gain") (ir/XVar "ce") nil)))))
+
+  ;; Compute linked peak in binary64 (`max_{c} |guard(in_c, 0)|`) with no artificial 1000 cap.
+  (def- linked-peak-f64 ((c i64) (chans i64) (acc ir/Expr)) -> ir/Expr
+    (if (fx>= c chans) acc
+      (let* ((f32 (ir/TF32)) (f64 (ir/TF64))
+             (ax (ir/XFUn (ir/FAbs) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XGuard f32 (ir/XIn c) (kf32 0.0)))))
+             (nxt (if (fx= c 0) ax (ir/XFBin (ir/FPmax) f64 acc ax))))
+        (linked-peak-f64 (fx+ c 1) chans nxt))))
+
+  ;; Compute sum of squared guarded input samples in binary64 (never overflows for any finite f32 up to FLT_MAX).
+  (def- sum-sq-f64 ((c i64) (chans i64) (acc ir/Expr)) -> ir/Expr
+    (if (fx>= c chans) acc
+      (let* ((f32 (ir/TF32)) (f64 (ir/TF64))
+             (x (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XGuard f32 (ir/XIn c) (kf32 0.0))))
+             (x2 (ir/XFBin (ir/FMul) f64 x x))
+             (nxt (if (fx= c 0) x2 (ir/XFBin (ir/FAdd) f64 acc x2))))
+        (sum-sq-f64 (fx+ c 1) chans nxt))))
+
+  ;; Lower `NMeter`: peak-hold decay & overflow-free binary64 exponential RMS meter (`chans` ins -> 2 f32 outs).
+  ;; State `st` holds 2 binary64 words (`EF64`): `[peak_state, ms_state]`.
+  (def lower-meter ((st str) (chans i64) (dec-p i64)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (f64 (ir/TF64))
+          (inv-c (f64/ 1.0 (f64 chans))))
+      (list
+        (ir/SLet "pk" f64 (linked-peak-f64 0 chans (ir/XF64 0.0)))
+        (ir/SLet "ms_in" f64 (ir/XFBin (ir/FMul) f64 (sum-sq-f64 0 chans (ir/XF64 0.0)) (ir/XF64 inv-c)))
+        (ir/SLet "dc" f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (clamp-f (ld-param dec-p) 0.0 0.9999 0.99)))
+        (ir/SLet "omd" f64 (ir/XFBin (ir/FSub) f64 (ir/XF64 1.0) (ir/XVar "dc")))
+        (ir/SLet "p0" f64 (ir/XFBin (ir/FPmax) f64 (ir/XGuard f64 (ir/XLoad f64 st (ir/IConst 0)) (ir/XF64 0.0)) (ir/XF64 0.0)))
+        (ir/SLet "m0" f64 (ir/XFBin (ir/FPmax) f64 (ir/XGuard f64 (ir/XLoad f64 st (ir/IConst 1)) (ir/XF64 0.0)) (ir/XF64 0.0)))
+        (ir/SLet "p1" f64 (safe-f64 (ir/XFBin (ir/FPmax) f64 (ir/XVar "pk")
+                                              (ir/XFBin (ir/FMul) f64 (ir/XVar "dc") (ir/XVar "p0")))))
+        (ir/SLet "m1" f64 (safe-f64 (ir/XFBin (ir/FPmax) f64 (ir/XF64 0.0)
+                                              (ir/XFBin (ir/FAdd) f64
+                                                (ir/XFBin (ir/FMul) f64 (ir/XVar "dc") (ir/XVar "m0"))
+                                                (ir/XFBin (ir/FMul) f64 (ir/XVar "omd") (ir/XVar "ms_in"))))))
+        (ir/SStore f64 st (ir/IConst 0) (ir/XVar "p1"))
+        (ir/SStore f64 st (ir/IConst 1) (ir/XVar "m1"))
+        (ir/SOut 0 (safe-f (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "p1"))))
+        (ir/SOut 1 (safe-f (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XFUn (ir/FSqrt) f64 (ir/XVar "m1")))))))))

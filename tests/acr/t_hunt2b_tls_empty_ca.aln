@@ -1,0 +1,53 @@
+;;; tests/acr/t_hunt2b_tls_empty_ca.aln -- Empty CA bundle must fail closed, never disable verification
+
+(import acr_tls :as tls)
+
+;; Read OpenSSL's ephemeral listening port announcement.
+(def- server-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0)
+    (error "t_hunt2b_tls_empty_ca FAIL: OpenSSL readiness timeout")
+    (let ((line (proc-read-line proc))
+          (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t_hunt2b_tls_empty_ca FAIL: OpenSSL exited"))
+        ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
+        (t (server-port proc (fx- remaining 1)))))))
+
+;; Run one OpenSSL server and check whether acr-tls-connect-ca accepts or rejects the given CA argument.
+(def- try-ca-connect ((dir str) (ca-arg str)) -> bool (!io !fs-ro !exec)
+  (let* ((args (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                 "-accept" "127.0.0.1:0"
+                 "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
+                 "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www"))
+         (srv (proc-spawn args))
+         (port (server-port srv 12))
+         (conn (tls/acr-tls-connect-ca "127.0.0.1" port "wrong.host.example" ca-arg)))
+    (if (not (null conn)) (tls/acr-tls-close conn) nil)
+    (proc-wait srv)
+    (not (null conn))))
+
+;; Empty CA bundles (inline "" or empty file /dev/null) must fail closed rather than bypassing PKI.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((avail (sys-exec (list "/bin/sh" "-c"
+                  "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
+    (if (not (fx= (car avail) 0))
+      (progn (print "[SKIP] t_hunt2b_tls_empty_ca: openssl/timeout/mktemp not found") 0)
+      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-tls-empty-ca.XXXXXXXX") ""))
+             (line (nth 1 mk))
+             (dir (sub line 0 (fx- (len line) 1)))
+             (gen (cat "set -e; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/leaf.key"
+                    "; openssl req -new -x509 -key " dir "/leaf.key -out " dir "/leaf.pem -days 1 -sha256"
+                    " -subj /CN=localhost -addext subjectAltName=DNS:localhost")))
+        (if (not (fx= (car (sys-exec (list "/bin/sh" "-c" gen) "")) 0))
+          (error "t_hunt2b_tls_empty_ca FAIL: cert gen")
+          nil)
+        (let ((accepted-devnull (try-ca-connect dir "/dev/null")))
+          (sys-exec (list "/bin/rm" "-rf" dir) "")
+          (if accepted-devnull
+            (error "t_hunt2b_tls_empty_ca FAIL: empty CA file /dev/null bypassed verification")
+            nil)
+          (if (not (null (tls/acr-tls-connect-ca "127.0.0.1" 1 "wrong.host.example" "")))
+            (error "t_hunt2b_tls_empty_ca FAIL: empty CA string did not fail closed")
+            nil)
+          (print "PASS t_hunt2b_tls_empty_ca")
+          0)))))

@@ -1,0 +1,661 @@
+;;; xa_opt_t15.aln -- Wave-T15 type-feature support for alien-opt.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): record types, :where headers, associated types, taint and the literal-get law.
+;;; Every new surface form is either understood conservatively (a declared `int`/`num` anywhere a record field or an
+;;; associated type can reach taints the binder) or makes the optimizer keep the whole program verbatim.
+
+;;; ============================================================================
+;;; Names: reserved spellings and the shared parameterized-impl rule
+;;; ============================================================================
+
+;; Wave-T15 reserves every declared name that starts with a space: Alien `|...|` symbols can begin with one, and the
+;; checker's record encoding uses space-led names, so no user declaration may ever spell one.
+(def xao-t15-space-name-p ((s str)) -> bool
+  (and (fx> (len s) 0) (fx= (at s 0) 32)))
+
+;; Keyword symbols (`:where`, `:type`, `:opt`, `:host`) are never type parameters, trait names or type names.
+(def xao-t15-kw-sym-p (x) -> bool
+  (and (xao-non-nil-sym-p x)
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (fx= (at s 0) 58)))))
+
+;; Case-folded name test used for the reserved Wave-T15 heads and keywords.
+(def- xao-t15-sym-is-p (x (name str)) -> bool
+  (and (xao-non-nil-sym-p x) (equal (string-downcase (str x)) name)))
+
+;; Recognize the `record` / `!record` type heads of a structural record type.
+(def xao-t15-rec-head-p (x) -> bool
+  (or (xao-t15-sym-is-p x "record") (xao-t15-sym-is-p x "!record")))
+
+;; Shared Wave-T15 parameterized-impl rule (design 2.2): `(impl X Y ...)` is parameterized iff Y is a proper list whose
+;; head is a symbol that is neither a def-family head nor a keyword, so `(impl (Seq str) (:type Elem i64) ...)` and
+;; `(impl (T i64) (def- ...))` stay concrete while `(impl (a) (Seq (list a)) ...)` is parameterized.
+(def xao-t15-pimpl-shape-p (f) -> bool
+  (and (pairp f) (xao-proper-list-p f) (fx>= (xao-proper-list-len f) 3)
+       (let ((y (nth 2 f)))
+         (and (pairp y) (xao-proper-list-p y) (xao-non-nil-sym-p (car y))
+              (not (xao-defun-head-p (car y)))
+              (not (xao-t15-kw-sym-p (car y)))))))
+
+;; A trait, impl-variable or type-parameter symbol: a trait name that is also not a keyword.
+(def xao-t15-tvar-p (x) -> bool
+  (and (xao-trait-name-p x) (not (xao-t15-kw-sym-p x))))
+
+;; Validate a list of distinct type variables, at least `min` long.
+(def- xao-t15-tvars-ok-p (xs (seen xao-str-set) (n i64) (min i64)) -> bool
+  (cond
+    ((null xs) (fx>= n min))
+    ((not (pairp xs)) nil)
+    ((not (xao-t15-tvar-p (car xs))) nil)
+    (t
+     (let ((low (string-downcase (str (car xs)))))
+       (if (has seen low)
+         nil
+         (xao-t15-tvars-ok-p (cdr xs) (put seen low t) (fx+ n 1) min))))))
+
+;; An impl target position: a non-keyword, non-space-led type name or a symbol-headed type application.
+(def- xao-t15-impl-target-ok-p (ty) -> bool
+  (cond
+    ((xao-non-nil-sym-p ty)
+     (and (not (xao-t15-kw-sym-p ty)) (not (xao-t15-space-name-p (str ty)))))
+    (t (and (xao-impl-type-expr-ok-p ty) (xao-t15-impl-target-ok-p (car ty))
+            (not (xao-t15-rec-head-p (car ty)))))))
+
+;; Validate every impl target position of an N-ary `(Trait T1 ... Tn)` head.
+(def- xao-t15-impl-targets-ok-p (ts (n i64)) -> bool
+  (cond
+    ((null ts) (fx>= n 1))
+    ((not (pairp ts)) nil)
+    ((xao-t18b-eff-arg-p (car ts)) (and (fx>= n 1) (xao-t18b-eff-tail-p ts)))
+    ((xao-t15-impl-target-ok-p (car ts)) (xao-t15-impl-targets-ok-p (cdr ts) (fx+ n 1)))
+    (t nil)))
+
+;; An N-ary impl head `(Trait T1 ... Tn)` with N >= 1 well-formed target positions.
+(def xao-t15-impl-head-ok-p (h) -> bool
+  (and (pairp h) (xao-proper-list-p h) (xao-t15-tvar-p (car h))
+       (xao-t15-impl-targets-ok-p (cdr h) 0)))
+
+;; Validate a parameterized impl's variable declarations: bare `a` or `(a Trait ...)`, pairwise distinct, at least one.
+(def- xao-t15-pimpl-decls-ok-p (ds (seen xao-str-set) (n i64)) -> bool
+  (cond
+    ((null ds) (fx> n 0))
+    ((not (pairp ds)) nil)
+    (t
+     (let* ((d (car ds))
+            (v (if (pairp d) (car d) d)))
+       (if (or (not (xao-t15-tvar-p v))
+               (and (pairp d) (not (xao-fn-hdr-constraint-p d)))
+               (has seen (string-downcase (str v))))
+         nil
+         (xao-t15-pimpl-decls-ok-p (cdr ds) (put seen (string-downcase (str v)) t) (fx+ n 1)))))))
+
+;; Wave-T15 parameterized impl `(impl (tpdecl ...) (Trait P1 ... Pn) member ...)`.
+(def xao-t15-pimpl-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'impl) (xao-t15-pimpl-shape-p f)
+       (or (xao-t15-pimpl-decls-ok-p (cadr f) (map) 0) (xao-fn-hdr-valid-p (cons 'impl (cadr f))))
+       (xao-t15-impl-head-ok-p (nth 2 f))))
+
+;; Wave-T15 concrete impl `(impl (Trait T1 ... Tn) member ...)`, N >= 1, never the parameterized shape.
+(def xao-t15-cimpl-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'impl) (xao-proper-list-p f) (fx>= (xao-proper-list-len f) 2)
+       (not (xao-t15-pimpl-shape-p f))
+       (xao-t15-impl-head-ok-p (cadr f))))
+
+;; One `(:type Name Bound ...)` associated type declaration of a trait body, with a non-reserved member name.
+(def xao-t15-assoc-decl-p (m) -> bool
+  (and (pairp m) (xao-proper-list-p m) (xao-t15-sym-is-p (car m) ":type")
+       (pairp (cdr m)) (xao-t15-tvar-p (cadr m))
+       (xao-t15-tvars-ok-p (cddr m) (map) 0 0)))
+
+;; Every keyword-headed trait body entry must be a well-formed associated type declaration; `:super` options and
+;; method specs are left to the existing member walkers.
+(def- xao-t15-trait-body-ok-p (ms) -> bool
+  (cond
+    ((null ms) t)
+    ((not (pairp ms)) nil)
+    ((xao-trait-super-kw-p (car ms)) (xao-t15-trait-body-ok-p (if (pairp (cdr ms)) (cddr ms) nil)))
+    ((and (pairp (car ms)) (xao-t15-kw-sym-p (car (car ms))))
+     (and (xao-t15-assoc-decl-p (car ms)) (xao-t15-trait-body-ok-p (cdr ms))))
+    (t (xao-t15-trait-body-ok-p (cdr ms)))))
+
+;; Wave-T15 trait declaration `(trait (Name tp1 ... tpN) entry ...)`, N >= 1 distinct type parameters.
+(def xao-t15-trait-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'trait) (xao-proper-list-p f) (fx>= (xao-proper-list-len f) 2)
+       (pairp (cadr f)) (xao-proper-list-p (cadr f))
+       (xao-t15-tvar-p (car (cadr f)))
+       (xao-t18b-trait-params-ok-p (cdr (cadr f)) (map) nil)
+       (xao-t15-trait-body-ok-p (cddr f))))
+
+;;; ============================================================================
+;;; Generic headers: `:where` constraint tails
+;;; ============================================================================
+
+;; Header entries before `:where` (the type, constrained and effect parameters).
+(def xao-t15-hdr-pre ((xs (list any))) -> (list any)
+  (cond
+    ((not (pairp xs)) nil)
+    ((xao-t15-sym-is-p (car xs) ":where") nil)
+    (t (cons (car xs) (xao-t15-hdr-pre (cdr xs))))))
+
+;; Header entries after `:where`, or nil when the header has no `:where` tail.
+(def xao-t15-hdr-where ((xs (list any))) -> (list any)
+  (cond
+    ((not (pairp xs)) nil)
+    ((xao-t15-sym-is-p (car xs) ":where") (if (pairp (cdr xs)) (cdr xs) (list ':where)))
+    (t (xao-t15-hdr-where (cdr xs)))))
+
+;; True when a header tail contains a `:where` marker.
+(def xao-t15-hdr-has-where-p ((xs (list any))) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xao-t15-sym-is-p (car xs) ":where") t)
+    (t (xao-t15-hdr-has-where-p (cdr xs)))))
+
+;; A type argument of a `:where` constraint: a non-keyword, non-space-led symbol or a symbol-headed type form.
+(def- xao-t15-ctype-ok-p (ty) -> bool
+  (cond
+    ((xao-non-nil-sym-p ty)
+     (and (not (xao-t15-kw-sym-p ty)) (not (xao-t15-space-name-p (str ty)))))
+    ((and (pairp ty) (xao-proper-list-p ty) (xao-non-nil-sym-p (car ty)))
+     (not (xao-t15-kw-sym-p (car ty))))
+    (t nil)))
+
+;; Validate every argument of a constraint.
+(def- xao-t15-ctypes-ok-p (ts (n i64)) -> bool
+  (cond
+    ((null ts) (fx>= n 1))
+    ((not (pairp ts)) nil)
+    ((xao-t15-ctype-ok-p (car ts)) (xao-t15-ctypes-ok-p (cdr ts) (fx+ n 1)))
+    (t nil)))
+
+;; Trait or associated type name of a constraint head: a plain name or a module-qualified `M/Name` (design 2.8).
+(def- xao-t15-chead-p (x) -> bool
+  (and (xao-non-nil-sym-p x) (not (eq x t))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (not (fx= (at s 0) 32)) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 33))))))
+
+;; One `:where` constraint: `(Trait T1 ... Tn)` or an equality `(= (Assoc T ...) T)`.
+(def xao-t15-constraint-ok-p (c) -> bool
+  (and (pairp c) (xao-proper-list-p c)
+       (if (xao-t15-sym-is-p (car c) "=")
+         (and (xao-list-len-eq c 3)
+              (pairp (cadr c)) (xao-proper-list-p (cadr c)) (xao-t15-chead-p (car (cadr c)))
+              (xao-t15-ctypes-ok-p (cdr (cadr c)) 0)
+              (xao-t15-ctype-ok-p (nth 2 c)))
+         (and (xao-t15-chead-p (car c)) (xao-t18b-trait-args-ok-p (cdr c) xao-t15-ctype-ok-p nil)))))
+
+;; Validate a non-empty `:where` tail (an empty one, or any non-constraint entry, is rejected).
+(def- xao-t15-constraints-ok-p (cs (n i64)) -> bool
+  (cond
+    ((null cs) (fx> n 0))
+    ((not (pairp cs)) nil)
+    ((xao-t15-constraint-ok-p (car cs)) (xao-t15-constraints-ok-p (cdr cs) (fx+ n 1)))
+    (t nil)))
+
+;; Validate the `:where` part of a header tail: absent, or present with at least one constraint and at least one
+;; header type parameter before it.
+(def xao-t15-hdr-where-ok-p ((xs (list any))) -> bool
+  (if (not (xao-t15-hdr-has-where-p xs))
+    t
+    (and (pairp (xao-t15-hdr-pre xs))
+         (xao-t15-constraints-ok-p (xao-t15-hdr-where xs) 0))))
+
+;;; ============================================================================
+;;; Record types: validation step and int/num taint
+;;; ============================================================================
+
+;; Most record types one annotation may nest before it is rejected (design 4.1).
+(def xao-t15-max-rec-depth () 16)
+
+;; Record nesting depth of a type form, counted through every subform and capped one past the limit.
+(def xao-t15-rec-depth (ty (d i64)) -> i64
+  (cond
+    ((fx> d (xao-t15-max-rec-depth)) d)
+    ((not (pairp ty)) d)
+    (t
+     (let ((d1 (if (xao-t15-rec-head-p (car ty)) (fx+ d 1) d)))
+       (xao-t15-rec-depth-list (cdr ty) d1 d1)))))
+
+;; Maximum nesting depth over a list of subforms.
+(def- xao-t15-rec-depth-list (xs (d i64) (best i64)) -> i64
+  (if (not (pairp xs))
+    best
+    (let ((dx (xao-t15-rec-depth (car xs) d)))
+      (xao-t15-rec-depth-list (cdr xs) d (if (fx> dx best) dx best)))))
+
+;; A record key: a keyword symbol with at least one byte after the colon.
+(def xao-t15-rec-key-p (k) -> bool
+  (and (xao-t15-kw-sym-p k) (fx> (len (str k)) 1)
+       (not (xao-t15-sym-is-p k ":opt"))))
+
+;; Split and validate the entries of `(record field ... [&open [r]])` into the list of field types, or `'bad`.
+;; Keys are distinct after case folding, `&open` comes last with at most one row variable, which must be a header
+;; type parameter in `tpset`.
+(def xao-t15-rec-field-types ((fs (list any)) (seen xao-str-set) tpset (acc (list any)))
+  (cond
+    ((null fs) (reverse acc))
+    ((not (pairp fs)) 'bad)
+    ((xao-t15-sym-is-p (car fs) "&open")
+     (cond
+       ((null (cdr fs)) (reverse acc))
+       ((and (pairp (cdr fs)) (null (cddr fs)) (xao-t15-tvar-p (cadr fs))
+             (not (null tpset)) (has tpset (string-downcase (str (cadr fs)))))
+        (reverse acc))
+       (t 'bad)))
+    (t
+     (let* ((f (car fs))
+            (ok-shape (and (pairp f) (xao-proper-list-p f) (xao-t15-rec-key-p (car f))
+                           (or (and (xao-list-len-eq f 2) (not (xao-t15-kw-sym-p (cadr f))))
+                               (and (xao-list-len-eq f 3) (xao-t15-sym-is-p (cadr f) ":opt")
+                                    (not (xao-t15-kw-sym-p (nth 2 f)))))))
+            (low (if ok-shape (string-downcase (str (car f))) "")))
+       (if (or (not ok-shape) (has seen low))
+         'bad
+         (xao-t15-rec-field-types (cdr fs) (put seen low t) tpset
+           (cons (if (xao-list-len-eq f 2) (cadr f) (nth 2 f)) acc)))))))
+
+;; Validate a record application for xao-type-expr-app-step: returns the field types to push (possibly nil) or
+;; `'bad`. `!record` is a top-level-only uniqueness form, exactly like `!map`.
+(def xao-t15-rec-app-fields (expr intarg tpset)
+  (cond
+    ((and (xao-t15-sym-is-p (car expr) "!record") (not (null intarg))) 'bad)
+    ((fx> (xao-t15-rec-depth expr 0) (xao-t15-max-rec-depth)) 'bad)
+    (t (xao-t15-rec-field-types (cdr expr) (map) tpset nil))))
+
+;; Most type nodes one taint scan visits before it gives up and taints (fail closed).
+(def- xao-t15-taint-budget () 4096)
+
+;; The alias-map key under which a declared associated type name is registered for taint purposes. Space-led keys
+;; can never collide with a declared type (those names are rejected).
+(def xao-t15-assoc-key ((s str)) -> str
+  (cat " assoc:" s))
+
+;; Last `/`-separated segment of a lowercased name, so `m/elem` and an import alias `q/elem` resolve like `elem`.
+(def- xao-t15-name-tail ((s str) (i i64) (start i64)) -> str
+  (cond
+    ((fx>= i (len s)) (sub s start (len s)))
+    ((fx= (at s i) 47) (xao-t15-name-tail s (fx+ i 1) (fx+ i 1)))
+    (t (xao-t15-name-tail s (fx+ i 1) start))))
+
+;; True when a type head or bare type name is a declared associated type, so the type is a projection.
+(def xao-t15-assoc-name-p (x aliases) -> bool
+  (and (xao-non-nil-sym-p x) (not (null aliases))
+       (let ((s (string-downcase (str x))))
+         (or (has aliases (xao-t15-assoc-key s))
+             (has aliases (xao-t15-assoc-key (xao-t15-name-tail s 0 0)))))))
+
+;; Explicit-stack scan over `(type . alias-scope)` pairs. Mode `'taint`: does a type mention `int`/`num` or an
+;; associated type (anywhere, so `(? (Elem c))` and `(list Elem)` count)? Mode `'rec`: does it reach a structural
+;; record? Mode `'assoc`: does it mention an associated type anywhere? Aliases are followed in their defining module's scope and struct/data definitions through their field
+;; specs (so a generic `(Box num)` whose field is `(record (:v a))` is seen). Exhausting the budget answers t, so a
+;; pathological annotation can only block rewrites.
+(def- xao-t15-scan ((stk (list any)) (mode sym) (visiting xao-str-set) (budget i64)) -> bool
+  (cond
+    ((null stk) nil)
+    ((fx<= budget 0) t)
+    (t
+     (let* ((e (car (car stk)))
+            (al (cdr (car stk)))
+            (rem (cdr stk)))
+       (cond
+         ((pairp e)
+          (cond
+            ((and (eq mode 'rec) (xao-t15-rec-head-p (car e))) t)
+            ((and (member mode '(taint assoc)) (xao-t15-assoc-name-p (car e) al)) t)
+            (t (xao-t15-scan (cons (cons (car e) al) (cons (cons (cdr e) al) rem)) mode visiting (fx- budget 1)))))
+         ((xao-non-nil-sym-p e)
+          (let ((s (string-downcase (str e))))
+            (cond
+              ((and (eq mode 'taint) (or (equal s "int") (equal s "integer") (equal s "num") (equal s "number"))) t)
+              ((and (member mode '(taint assoc)) (xao-t15-assoc-name-p e al)) t)
+              ((and (not (null al)) (has al s) (not (has visiting s)))
+               (let* ((entry (get al s))
+                      (eal (if (and (fx> (len entry) 3) (vecp entry) (not (symbolp (at entry 3))) (not (null (at entry 3)))) (at entry 3) al)))
+                 (xao-t15-scan (cons (cons (at entry 2) eal) rem) mode (put visiting s t) (fx- budget 1))))
+              (t (xao-t15-scan rem mode visiting (fx- budget 1))))))
+         (t (xao-t15-scan rem mode visiting (fx- budget 1))))))))
+
+;; Taint scan of a list of types under one alias map (see xao-t15-scan).
+(def- xao-t15-taint-scan ((tys (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
+  (xao-t15-scan (xao-t15-scoped tys aliases nil) 'taint visiting budget))
+
+;; Record-reachability scan of a list of types under one alias map (see xao-t15-scan).
+(def- xao-t15-has-rec-scan ((tys (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
+  (xao-t15-scan (xao-t15-scoped tys aliases nil) 'rec visiting budget))
+
+;; Pair every type with an alias scope.
+(def- xao-t15-scoped (tys al acc)
+  (if (not (pairp tys)) (reverse acc) (xao-t15-scoped (cdr tys) al (cons (cons (car tys) al) acc))))
+
+;; Collect the bound types of a generic alias substitution, so a record body reached through `(Box int)` also sees
+;; the `int` bound to its parameter.
+(def- xao-t15-subst-vals (subst) -> (list any)
+  (if (or (null subst) (not (mapp subst)))
+    nil
+    (xao-t15-subst-vals-loop (map-keys subst) subst nil)))
+
+;; Loop of xao-t15-subst-vals.
+(def- xao-t15-subst-vals-loop (ks subst acc)
+  (if (null ks)
+    acc
+    (xao-t15-subst-vals-loop (cdr ks) subst (cons (get subst (car ks)) acc))))
+
+;; Wave-T15 kind of a declared annotation: `'num` when it is an associated type projection (or a bare associated type
+;; name) or when it reaches a record whose fields may hold an `int`/`num`, else nil. Field reads (`get` of a record)
+;; carry no type of their own in the optimizer, so the whole binder fails closed instead.
+(def xao-t15-decl-kind (ty subst aliases)
+  (cond
+    ((xao-t15-assoc-name-p (if (pairp ty) (car ty) ty) aliases) 'num)
+    ((xao-t15-scan (list (cons ty aliases)) 'assoc (map) (xao-t15-taint-budget)) 'num)
+    ((not (xao-t15-has-rec-scan (list ty) aliases (map) (xao-t15-taint-budget))) nil)
+    ((xao-t15-taint-scan (cons ty (xao-t15-subst-vals subst)) aliases (map) (xao-t15-taint-budget)) 'num)
+    (t nil)))
+
+;;; ============================================================================
+;;; Associated type registration
+;;; ============================================================================
+
+;; Register the associated type names of one trait body (bare and module-qualified) in an alias map.
+(def- xao-t15-reg-assoc-members (ms (mpfx str) aliases)
+  (cond
+    ((not (pairp ms)) aliases)
+    ((xao-t15-assoc-decl-p (car ms))
+     (let* ((s (string-downcase (str (cadr (car ms)))))
+            (a1 (put aliases (xao-t15-assoc-key s) (vec 'alias nil 'num)))
+            (a2 (if (equal mpfx "") a1 (put a1 (xao-t15-assoc-key (cat mpfx "/" s)) (vec 'alias nil 'num)))))
+       (xao-t15-reg-assoc-members (cdr ms) mpfx a2)))
+    (t (xao-t15-reg-assoc-members (cdr ms) mpfx aliases))))
+
+;; Register every associated type declared by any trait of a program, module bodies included, so a projection
+;; anywhere (bare, qualified or imported) is recognized and tainted.
+(def xao-t15-reg-assoc (forms (mpfx str) aliases)
+  (cond
+    ((not (pairp forms)) aliases)
+    (t
+     (let ((f (car forms)))
+       (cond
+         ((and (pairp f) (eq (car f) 'trait) (xao-proper-list-p f))
+          (xao-t15-reg-assoc (cdr forms) mpfx (xao-t15-reg-assoc-members (cddr f) mpfx aliases)))
+         ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (xao-proper-list-p f))
+          (xao-t15-reg-assoc (cdr forms) mpfx
+            (xao-t15-reg-assoc (cddr f) (string-downcase (str (cadr f))) aliases)))
+         (t (xao-t15-reg-assoc (cdr forms) mpfx aliases)))))))
+
+;;; ============================================================================
+;;; Whole-program guard
+;;; ============================================================================
+
+;; A declaration head whose name is space-led (struct, data, type, defstruct).
+(def- xao-t15-space-decl-p (f) -> bool
+  (and (pairp f) (member (car f) '(struct defstruct data type newtype)) (pairp (cdr f))
+       (let ((h (if (pairp (cadr f)) (car (cadr f)) (cadr f))))
+         (and (xao-non-nil-sym-p h) (xao-t15-space-name-p (str h))))))
+
+;; True when a program holds a trait or impl the optimizer cannot read (its method names would then fail to shadow
+;; same-named builtins) or a reserved space-led declaration: the guarded entry keeps such a program verbatim.
+(def xao-t15-unsafe-forms-p (forms) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    (t
+     (let ((f (car forms)))
+       (cond
+         ((not (pairp f)) (xao-t15-unsafe-forms-p (cdr forms)))
+         ((and (eq (car f) 'trait) (not (xao-opt-trait-form-p f))) t)
+         ((and (eq (car f) 'impl) (not (xao-opt-impl-form-p f)) (not (xao-opt-param-impl-form-p f))) t)
+         ((xao-t15-space-decl-p f) t)
+         ((and (eq (car f) 'module) (pairp (cdr f)) (xao-proper-list-p f) (xao-t15-unsafe-forms-p (cddr f))) t)
+         (t (xao-t15-unsafe-forms-p (cdr forms))))))))
+
+;;; ============================================================================
+;;; Literal-get law: (get (map 'k1 v1 ... 'kn vn) 'ki) -> vi
+;;; ============================================================================
+
+;; Builtin names the law relies on; any lexical or top-level shadowing of one disables the law at that point.
+(def xao-t15-litget-names () '(get map-get map make-map map-put put quote))
+
+;; True when any law builtin is shadowed in `shadow`.
+(def- xao-t15-litget-shadowed-p (shadow) -> bool
+  (xao-t15-any-shadowed-p (xao-t15-litget-names) shadow))
+
+;; Loop of xao-t15-litget-shadowed-p.
+(def- xao-t15-any-shadowed-p (ns shadow) -> bool
+  (cond
+    ((null ns) nil)
+    ((has shadow (car ns)) t)
+    (t (xao-t15-any-shadowed-p (cdr ns) shadow))))
+
+;; A literal key: `(quote s)` of a non-nil, non-t symbol; its runtime identity is the case-folded name.
+(def xao-t15-lit-key-p (k) -> bool
+  (and (pairp k) (eq (car k) 'quote) (xao-list-len-eq k 2)
+       (xao-non-nil-sym-p (cadr k)) (not (eq (cadr k) t))))
+
+;; Runtime identity of a literal key: the reader interns symbols case-folded, so `':A` and `':a` are one key.
+(def xao-t15-lit-key-name (k) -> str
+  (string-downcase (str (cadr k))))
+
+;; Flatten a literal map construction into an ordered `((key . value) ...)` list, or `'bad`: `(map 'k v ...)` with
+;; an even argument count, `(make-map)`, `(map)`, and `map-put` / `put` chains over one of those.
+(def xao-t15-litmap-entries (m)
+  (cond
+    ((not (and (pairp m) (xao-proper-list-p m))) 'bad)
+    ((and (member (car m) '(make-map map)) (null (cdr m))) nil)
+    ((eq (car m) 'map) (xao-t15-litmap-pairs (cdr m) nil))
+    ((and (member (car m) '(map-put put)) (xao-list-len-eq m 4) (xao-t15-lit-key-p (nth 2 m)))
+     (let ((base (xao-t15-litmap-entries (cadr m))))
+       (if (eq base 'bad) 'bad (xao-append-fast base (list (cons (nth 2 m) (nth 3 m)))))))
+    (t 'bad)))
+
+;; Pair up the arguments of a `map` literal, every key a literal key.
+(def- xao-t15-litmap-pairs (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp xs) (pairp (cdr xs)) (xao-t15-lit-key-p (car xs)))
+     (xao-t15-litmap-pairs (cddr xs) (cons (cons (car xs) (cadr xs)) acc)))
+    (t 'bad)))
+
+;; True when no two entries share a runtime key.
+(def- xao-t15-keys-distinct-p (es (seen xao-str-set)) -> bool
+  (cond
+    ((null es) t)
+    ((has seen (xao-t15-lit-key-name (car (car es)))) nil)
+    (t (xao-t15-keys-distinct-p (cdr es) (put seen (xao-t15-lit-key-name (car (car es))) t)))))
+
+;; True when every value other than the selected key's is pure and total, so dropping it is unobservable.
+(def- xao-t15-others-droppable-p (es (kn str) shadow int-vars impure-fns) -> bool
+  (cond
+    ((null es) t)
+    ((equal (xao-t15-lit-key-name (car (car es))) kn) (xao-t15-others-droppable-p (cdr es) kn shadow int-vars impure-fns))
+    ((and (xao-pure-expr-sh-p (cdr (car es)) shadow impure-fns)
+          (xao-total-expr-p (cdr (car es)) shadow int-vars))
+     (xao-t15-others-droppable-p (cdr es) kn shadow int-vars impure-fns))
+    (t nil)))
+
+;; Value stored under a runtime key name, or `'absent`.
+(def- xao-t15-entry-for (es (kn str))
+  (cond
+    ((null es) 'absent)
+    ((equal (xao-t15-lit-key-name (car (car es))) kn) (cdr (car es)))
+    (t (xao-t15-entry-for (cdr es) kn))))
+
+;; Rewrite one candidate redex `(get M 'k)` / `(map-get M 'k)`: the selected value when every law condition holds,
+;; else `'none`. Absent keys are never folded.
+(def xao-t15-litget-step (e shadow int-vars impure-fns)
+  (if (not (and (pairp e) (member (car e) '(get map-get)) (xao-list-len-eq e 3)
+                (xao-t15-lit-key-p (nth 2 e)) (not (xao-t15-litget-shadowed-p shadow))))
+    'none
+    (let ((es (xao-t15-litmap-entries (cadr e)))
+          (kn (xao-t15-lit-key-name (nth 2 e))))
+      (cond
+        ((eq es 'bad) 'none)
+        ((not (xao-t15-keys-distinct-p es (map))) 'none)
+        ((eq (xao-t15-entry-for es kn) 'absent) 'none)
+        ((not (xao-t15-others-droppable-p es kn shadow int-vars impure-fns)) 'none)
+        (t (xao-t15-entry-for es kn))))))
+
+;; Binder symbols of a `let`/`let*`/`par-let` binding list.
+(def- xao-t15-let-binders (bs shadow)
+  (cond
+    ((not (pairp bs)) shadow)
+    (t
+     (let ((s (xao-bind-var-sym (car bs))))
+       (xao-t15-let-binders (cdr bs) (if (xao-non-nil-sym-p s) (put shadow s t) shadow))))))
+
+;; Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+;; it shadows a builtin of that name without trusting it as a value.
+(def- xao-t15-pat-syms (p shadow)
+  (xao-t15-add-type-syms (xao-collect-match-pat-vars p nil) shadow))
+
+;; Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+(def- xao-t15-add-type-syms (vs shadow)
+  (if (null vs) shadow (xao-t15-add-type-syms (cdr vs) (put shadow (car vs) 'type))))
+
+;; Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+(def- xao-t15-cls-pat-syms (cls shadow)
+  (if (not (pairp cls))
+    shadow
+    (let ((cl (car cls)))
+      (xao-t15-cls-pat-syms (cdr cls) (if (pairp cl) (xao-t15-pat-syms (car cl) shadow) shadow)))))
+
+;; Names a binding form introduces for its body (let binders, lambda / bind / mv-let parameters, match pattern
+;; symbols), or nil for any other form.
+(def xao-t15-binder-names (e)
+  (cond
+    ((not (and (pairp e) (pairp (cdr e)))) nil)
+    ((member (car e) '(let let* par-let)) (xao-t15-let-names (cadr e) nil))
+    ((member (car e) '(lambda bind mv-let)) (xao-t15-param-names (cadr e) nil))
+    ((eq (car e) 'match) (map-keys (xao-t15-cls-pat-syms (cddr e) (map))))
+    (t nil)))
+
+;; Binder names of a let binding list.
+(def- xao-t15-let-names (bs acc)
+  (if (not (pairp bs)) acc
+    (let ((s (xao-bind-var-sym (car bs)))) (xao-t15-let-names (cdr bs) (if (xao-non-nil-sym-p s) (cons s acc) acc)))))
+
+;; Parameter names of a lambda / bind parameter list (type annotations are not names).
+(def- xao-t15-param-names (ps acc)
+  (if (not (pairp ps)) acc
+    (let ((s (xao-param-sym (car ps)))) (xao-t15-param-names (cdr ps) (if (xao-non-nil-sym-p s) (cons s acc) acc)))))
+
+;; Integer facts in force inside a binding form's body: a rebound name loses its outer i64 fact.
+(def xao-t15-form-iv (e int-vars)
+  (xao-intvars-del-syms (xao-t15-binder-names e) int-vars))
+
+;; Rewrite the forms of a list under one shadow map, returning `(new-list . count)`.
+(def- xao-t15-lg-list (xs shadow int-vars impure-fns)
+  (if (not (pairp xs))
+    (cons xs 0)
+    (let ((a (xao-t15-lg-expr (car xs) shadow int-vars impure-fns))
+          (d (xao-t15-lg-list (cdr xs) shadow int-vars impure-fns)))
+      (cons (if (and (fx= (cdr a) 0) (fx= (cdr d) 0)) xs (cons (car a) (car d)))
+            (fx+ (cdr a) (cdr d))))))
+
+;; Rewrite the bodies of `match` clauses, each under its pattern's binders.
+(def- xao-t15-lg-clauses (cls shadow int-vars impure-fns)
+  (if (not (pairp cls))
+    (cons cls 0)
+    (let* ((cl (car cls))
+           (a (if (and (pairp cl) (xao-proper-list-p cl))
+                (let ((r (xao-t15-lg-list (cdr cl) (xao-t15-pat-syms (car cl) shadow)
+                                          (xao-intvars-del-syms (map-keys (xao-t15-pat-syms (car cl) (map))) int-vars) impure-fns)))
+                  (cons (if (fx= (cdr r) 0) cl (cons (car cl) (car r))) (cdr r)))
+                (cons cl 0)))
+           (d (xao-t15-lg-clauses (cdr cls) shadow int-vars impure-fns)))
+      (cons (if (and (fx= (cdr a) 0) (fx= (cdr d) 0)) cls (cons (car a) (car d)))
+            (fx+ (cdr a) (cdr d))))))
+
+;; Rewrite a binding form whose binders (in `binder-part`) shadow names for the remaining subforms.
+(def- xao-t15-lg-binding (e (nskip i64) sh2 shadow int-vars impure-fns)
+  (let* ((head (xao-t15-take e nskip))
+         (tailf (xao-t15-drop e nskip))
+         (r (xao-t15-lg-list tailf sh2 int-vars impure-fns)))
+    (if (fx= (cdr r) 0) (cons e 0) (cons (xao-append-fast head (car r)) (cdr r)))))
+
+;; First `n` elements of a list.
+(def- xao-t15-take (xs (n i64))
+  (if (or (fx<= n 0) (not (pairp xs))) nil (cons (car xs) (xao-t15-take (cdr xs) (fx- n 1)))))
+
+;; The list after its first `n` elements.
+(def- xao-t15-drop (xs (n i64))
+  (if (or (fx<= n 0) (not (pairp xs))) xs (xao-t15-drop (cdr xs) (fx- n 1))))
+
+;; Rewrite literal-get redexes bottom-up inside one expression, tracking the binders of `let`, `let*`, `par-let`,
+;; `lambda`, `bind`, `mv-let` and `match`; quoted data and the forms the optimizer never enters are left alone.
+;; Returns `(new-expr . count)`.
+(def xao-t15-lg-expr (e shadow int-vars impure-fns)
+  (cond
+    ((not (and (pairp e) (xao-proper-list-p e))) (cons e 0))
+    ((not (symbolp (car e))) (xao-t15-lg-list e shadow int-vars impure-fns))
+    ((eq (car e) 'pack-dyn) (xao-t18b-litget-pack e shadow int-vars impure-fns))
+    ((xao-t15-lg-opaque-head-p (car e)) (cons e 0))
+    ((member (car e) '(let let* par-let))
+     (if (pairp (cdr e)) (xao-t15-lg-binding e 2 (xao-t15-let-binders (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns) (cons e 0)))
+    ((eq (car e) 'lambda)
+     (if (and (pairp (cdr e)) (xao-proper-list-p (cadr e)))
+       (xao-t15-lg-binding e 2 (xao-shadow-add-params (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns)
+       (cons e 0)))
+    ;; The producer of `bind` / `mv-let` is outside its binders' scope: it is left untouched (element 2 stays in the
+    ;; head) and only the body sees the binders.
+    ((member (car e) '(bind mv-let))
+     (if (and (pairp (cdr e)) (pairp (cddr e)) (xao-proper-list-p (cadr e)))
+       (xao-t15-lg-binding e 3 (xao-shadow-add-params (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns)
+       (cons e 0)))
+    ((eq (car e) 'match)
+     (if (pairp (cdr e))
+       (let ((s (xao-t15-lg-expr (cadr e) shadow int-vars impure-fns))
+             (c (xao-t15-lg-clauses (cddr e) shadow int-vars impure-fns)))
+         (if (and (fx= (cdr s) 0) (fx= (cdr c) 0)) (cons e 0)
+           (cons (cons 'match (cons (car s) (car c))) (fx+ (cdr s) (cdr c)))))
+       (cons e 0)))
+    ((has shadow (car e)) (let ((r (xao-t15-lg-list (cdr e) shadow int-vars impure-fns)))
+                            (if (fx= (cdr r) 0) (cons e 0) (cons (cons (car e) (car r)) (cdr r)))))
+    (t
+     (let ((v (xao-t15-litget-step e shadow int-vars impure-fns)))
+       (if (eq v 'none)
+         (let ((r (xao-t15-lg-list (cdr e) shadow int-vars impure-fns)))
+           (if (fx= (cdr r) 0) (cons e 0) (cons (cons (car e) (car r)) (cdr r))))
+         (let ((r (xao-t15-lg-expr v shadow int-vars impure-fns)))
+           (cons (car r) (fx+ (cdr r) 1))))))))
+
+;; Shadow map in force for the subforms of `e`: the outer map extended by every binder `e` introduces when it is a
+;; binding form. The verifier uses it for all subforms; the rewriter never rewrites the subforms outside a binder's
+;; scope (initializers, producers), so a verified rewrite always lies inside the scope this map describes.
+(def xao-t15-form-shadow (e shadow)
+  (cond
+    ((not (and (pairp e) (pairp (cdr e)))) shadow)
+    ((member (car e) '(let let* par-let)) (xao-t15-let-binders (cadr e) shadow))
+    ((member (car e) '(lambda bind mv-let)) (if (xao-proper-list-p (cadr e)) (xao-shadow-add-params (cadr e) shadow) shadow))
+    ((eq (car e) 'match) (xao-t15-cls-pat-syms (cddr e) shadow))
+    (t shadow)))
+
+;; Heads whose subforms the literal-get rewriter never enters.
+(def xao-t15-lg-opaque-head-p (h) -> bool
+  (and (symbolp h)
+       (not (null (member h '(quote quasiquote unquote unquote-splicing ->> module import defvar defmacro recv-match if-some when-some if-match when-match))))))
+
+;; Apply the literal-get law to a def body (a list of forms), returning `(new-body . count)`. The law is disabled
+;; outright when any law builtin is shadowed at the def's scope (a parameter or a top-level definition).
+(def xao-t15-litget-body (body shadow int-vars impure-fns)
+  (if (xao-t15-litget-shadowed-p shadow)
+    (cons body 0)
+    (xao-t15-lg-list body shadow int-vars impure-fns)))
+
+;; Sentinel entry in the builtin-law name map that enables the literal-get law. Its space-led name can never be a
+;; law name (custom law names that start with a space are rejected), and it is added only outside both certifying
+;; paths (`--emit-lean-proof` and `--equiv-orig`).
+(def xao-t15-litget-flag () '| litget|)
+
+;; True when the literal-get law may run for a def: never under the Lean-certificate mode and only when enabled.
+(def xao-t15-litget-on-p ((require-lean-cert bool) bmap) -> bool
+  (and (not require-lean-cert) (not (null bmap)) (has bmap (xao-t15-litget-flag))))
+
+;; One `(:type Name T)` associated type binding of an impl body.
+(def xao-t15-assoc-binding-p (m) -> bool
+  (and (pairp m) (xao-proper-list-p m) (xao-list-len-eq m 3)
+       (xao-t15-sym-is-p (car m) ":type") (xao-t15-tvar-p (cadr m))))
+
+;; Impl members without their associated type bindings, which are declarations rather than calls (so the macro
+;; guard must not read them as top-level macro invocations).
+(def xao-t15-drop-assoc-bindings (ms)
+  (cond
+    ((not (pairp ms)) nil)
+    ((xao-t15-assoc-binding-p (car ms)) (xao-t15-drop-assoc-bindings (cdr ms)))
+    (t (cons (car ms) (xao-t15-drop-assoc-bindings (cdr ms))))))

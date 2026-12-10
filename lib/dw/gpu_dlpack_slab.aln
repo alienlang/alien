@@ -1,0 +1,278 @@
+;;; Pure layout and staging contract for ext/ml/rt_dlpack.h (ABI v1).
+;;; All device buffers are caller-owned. Layout and binding allocate metadata only.
+
+(module dw.gpu_dlpack_slab
+  (import result :as r)
+  (import dw.schema :as s)
+  (import ml.bin_codec :as bc)
+
+  (export DwJaggedSpec make-dwjaggedspec
+          DwSlabSlice dwslabslice-name dwslabslice-offset-bytes dwslabslice-numel
+          dwslabslice-dtype dwslabslice-align-ok
+          DwGpuSlabPlan dwgpuslabplan-total-bytes dwgpuslabplan-slices
+          DwGpuPtrArg dwgpuptrarg-dev-ptr dwgpuptrarg-numel dwgpuptrarg-dtype dwgpuptrarg-flags
+          dw-dlpack-abi-version dw-dlpack-run-async dw-dlpack-dtype-width
+          dw-gpu-slab-plan dw-gpu-slab-bind
+          DwJaggedWeights JaggedUnweighted JaggedF32Weights JaggedF64Weights
+          DwJaggedCol dwjaggedcol-rows dwjaggedcol-nnz
+          DwJaggedSpan dwjaggedspan-values dwjaggedspan-weights dwjaggedspan-start dwjaggedspan-numel
+          DwJaggedBytes dwjaggedbytes-values dwjaggedbytes-lengths dwjaggedbytes-offsets dwjaggedbytes-weights
+          dw-jagged-col dw-jagged-row dw-jagged-truncate dw-jagged-encode)
+
+  ;; One table-major CSR group with B * tables logical rows. Weights use f32 (0), f16 (7), or -1 to omit.
+  (struct DwJaggedSpec (tables int) (nnz int) (values-dtype i64) (lengths-dtype i64)
+    (offsets-dtype i64) (weights-dtype i64))
+
+  ;; A tensor view into one slab. Empty views have zero extent, but still have aligned offsets.
+  (struct DwSlabSlice (name str) (offset-bytes int) (numel int) (dtype i64) (align-ok bool))
+
+  ;; An aligned slot stride and its ordered views: dense first, then each CSR group.
+  (struct DwGpuSlabPlan (total-bytes int) (slices (list DwSlabSlice)))
+
+  ;; Logical C fields, not an Alien object to cast or pass by address as a C struct.
+  (struct DwGpuPtrArg (dev-ptr int) (numel int) (dtype i64) (flags i64))
+
+  ;; Identifies the required C ABI before a caller marshals any pointer arguments.
+  (def dw-dlpack-abi-version () -> i64 1)
+
+  ;; Selects stream-ordered async replay via alien_ml_dlpack_plan_run_ptrs.
+  (def dw-dlpack-run-async () -> i64 1)
+
+  ;; Matches RtDtype and rt_dtype_size; zero denotes an unknown code.
+  (def dw-dlpack-dtype-width ((dtype i64)) -> i64
+    (case dtype
+      ((0 2 3) 4)
+      ((1 4 5) 8)
+      ((6 9) 1)
+      ((7 8) 2)
+      (else 0)))
+
+  ;; Rounds up an exact nonnegative byte count, including zero, to the next aligned boundary.
+  (def- align256 ((n int)) -> int
+    (* (/ (+ n 255) 256) 256))
+
+  ;; Tests the signed integer tensor dtypes accepted by the CSR contract.
+  (def- index-dtype? ((dtype i64)) -> bool
+    (or (= dtype 2) (= dtype 4)))
+
+  ;; Matches DT_F16 in rt_common.h; code 8 is DT_BF16 and is dense-only here.
+  (def- half-weight-dtype? ((dtype i64)) -> bool (= dtype 7))
+
+  ;; Rejects impossible shapes and ABI dtypes before forming CSR tensor sizes.
+  ;; Without per-row sizes, the worst-case length for any row is the entire nnz.
+  (def- valid-spec? ((spec DwJaggedSpec) (rows int)) -> bool
+    (let ((nnz (dwjaggedspec-nnz spec)) (wd (dwjaggedspec-weights-dtype spec)))
+      (and (> (dwjaggedspec-tables spec) 0) (>= rows 0) (>= nnz 0)
+           (or (> rows 0) (= nnz 0))
+           (index-dtype? (dwjaggedspec-values-dtype spec))
+           (index-dtype? (dwjaggedspec-lengths-dtype spec))
+           (index-dtype? (dwjaggedspec-offsets-dtype spec))
+           (or (not (= (dwjaggedspec-offsets-dtype spec) 2)) (<= nnz 2147483647))
+           (or (not (= (dwjaggedspec-lengths-dtype spec) 2)) (<= nnz 2147483647))
+           (or (= wd -1) (= wd 0) (half-weight-dtype? wd)))))
+
+  ;; Appends a view to a reverse-order plan, checking both the C slot ceiling and padded stride.
+  (def- add-slice ((p DwGpuSlabPlan) (limit int) (name str) (n int) (dtype i64))
+    -> (r/Result DwGpuSlabPlan s/DwErr)
+    (let* ((off (align256 (dwgpuslabplan-total-bytes p)))
+           (nbytes (* n (dw-dlpack-dtype-width dtype)))
+           (end (+ off nbytes)))
+      (cond
+        ((or (> n 9223372036854775807) (> nbytes 68719476736))
+         (r/Err (s/DwErrOverflow (cat "GPU slab: tensor exceeds ABI slot limit: " name))))
+        ((> (align256 end) limit)
+         (r/Err (s/DwErrOverflow (cat "GPU slab: double-buffer budget exceeded at " name))))
+        (else (r/Ok (make-dwgpuslabplan end
+                      (cons (make-dwslabslice name off n dtype (= (mod off 256) 0))
+                            (dwgpuslabplan-slices p))))))))
+
+  ;; Adds the optional weight tensor after the required values, lengths and offsets.
+  (def- add-weights ((p DwGpuSlabPlan) (limit int) (prefix str) (spec DwJaggedSpec))
+    -> (r/Result DwGpuSlabPlan s/DwErr)
+    (let ((dtype (dwjaggedspec-weights-dtype spec)))
+      (if (= dtype -1) (r/Ok p)
+        (add-slice p limit (cat prefix "weights") (dwjaggedspec-nnz spec) dtype))))
+
+  ;; Packs the four CSR arrays in their ABI order, stopping on the first failed extent check.
+  (def- add-group ((p DwGpuSlabPlan) (limit int) (prefix str) (rows int) (spec DwJaggedSpec))
+    -> (r/Result DwGpuSlabPlan s/DwErr)
+    (match (add-slice p limit (cat prefix "values") (dwjaggedspec-nnz spec) (dwjaggedspec-values-dtype spec))
+      ((r/Err e) (r/Err e))
+      ((r/Ok v)
+       (match (add-slice v limit (cat prefix "lengths") rows (dwjaggedspec-lengths-dtype spec))
+         ((r/Err e) (r/Err e))
+         ((r/Ok l)
+          (match (add-slice l limit (cat prefix "offsets") (+ rows 1) (dwjaggedspec-offsets-dtype spec))
+            ((r/Err e) (r/Err e))
+            ((r/Ok o) (add-weights o limit prefix spec))))))))
+
+  ;; Folds CSR groups into one plan input array, charging RT_PLAN_MAX_IO and the padded ring stride.
+  (def- pack-groups ((p DwGpuSlabPlan) (limit int) (batch int) (i i64) (slots-left i64)
+                     (groups (list DwJaggedSpec))) -> (r/Result DwGpuSlabPlan s/DwErr)
+    (if (null groups)
+      (r/Ok (make-dwgpuslabplan (align256 (dwgpuslabplan-total-bytes p)) (reverse (dwgpuslabplan-slices p))))
+      (let* ((g (car groups)) (rows (* batch (dwjaggedspec-tables g)))
+             (slots (if (= (dwjaggedspec-weights-dtype g) -1) 3 4)))
+        (cond
+          ((> slots slots-left) (r/Err (s/DwErrOverflow "GPU slab: exceeds 1024 plan input arguments")))
+          ((not (valid-spec? g rows)) (r/Err (s/DwErrInvalidArg (cat "GPU slab: invalid CSR group " (str i)))))
+          (else
+           (match (add-group p limit (cat "jagged." (str i) ".") rows g)
+             ((r/Err e) (r/Err e))
+             ((r/Ok next) (pack-groups next limit batch (+ i 1) (- slots-left slots) (cdr groups)))))))))
+
+  ;; Plans a dense [B,D] tensor and zero or more CSR groups without allocating the device slab.
+  ;; The budget covers two full padded slots. Shape products and offsets use exact integer math.
+  (def dw-gpu-slab-plan ((batch int) (dim int) (dense-dtype i64) (groups (list DwJaggedSpec)) (budget-bytes int))
+    -> (r/Result DwGpuSlabPlan s/DwErr)
+    (cond
+      ((or (< batch 0) (< dim 0) (< budget-bytes 0)
+           (not (or (= dense-dtype 0) (= dense-dtype 1) (= dense-dtype 7) (= dense-dtype 8))))
+       (r/Err (s/DwErrInvalidArg "GPU slab: invalid dense shape, dtype or budget")))
+      ((> budget-bytes 18446744073709551615)
+       (r/Err (s/DwErrOverflow "GPU slab: budget exceeds uint64")))
+      (else
+       (let ((limit (/ budget-bytes 2)))
+         (match (add-slice (make-dwgpuslabplan 0 nil) limit "dense" (* batch dim) dense-dtype)
+           ((r/Err e) (r/Err e))
+           ((r/Ok p) (pack-groups p limit batch 0 1023 groups)))))))
+
+  ;; Rebases the ordered views without moving data; ring addresses are not static graph inputs.
+  (def- bind-slices ((base int) (xs (list DwSlabSlice)) (out (list DwGpuPtrArg))) -> (list DwGpuPtrArg)
+    (if (null xs) (reverse out)
+      (let ((x (car xs)))
+        (bind-slices base (cdr xs)
+          (cons (make-dwgpuptrarg (+ base (dwslabslice-offset-bytes x)) (dwslabslice-numel x)
+                                 (dwslabslice-dtype x) 0) out)))))
+
+  ;; Binds an aligned base for one slot. The caller must own at least total-bytes at that address.
+  (def dw-gpu-slab-bind ((p DwGpuSlabPlan) (base int)) -> (r/Result (list DwGpuPtrArg) s/DwErr)
+    (let ((total (dwgpuslabplan-total-bytes p)))
+      (cond
+        ((or (< base 0) (not (= (mod base 256) 0)) (and (= base 0) (> total 0)))
+         (r/Err (s/DwErrInvalidArg "GPU slab: expected an aligned device base")))
+        ((> (+ base total) 18446744073709551615)
+         (r/Err (s/DwErrOverflow "GPU slab: device address exceeds uint64")))
+        (else (r/Ok (bind-slices base (dwgpuslabplan-slices p) nil))))))
+
+  ;; Host weights have the same cardinality as values, or are absent.
+  (data DwJaggedWeights (JaggedUnweighted) (JaggedF32Weights (lanes f32-vec)) (JaggedF64Weights (lanes f64-vec)))
+
+  ;; Validated CSR storage and its logical prefix. Truncation shares all three backing vectors.
+  (struct DwJaggedCol (offsets i64-vec) (values i64-vec) (weights DwJaggedWeights) (rows i64) (nnz i64))
+
+  ;; A borrowed range in the original values and weights. Index by start plus the row-local index.
+  (struct DwJaggedSpan (values i64-vec) (weights DwJaggedWeights) (start i64) (numel i64))
+
+  ;; Little-endian payloads in CSR slice order, without slab padding. Unweighted is None, not empty Some.
+  (struct DwJaggedBytes (values str) (lengths str) (offsets str) (weights (r/Option str)))
+
+  ;; Checks every offset before it can serve as an index into the value vector.
+  (def- offsets-valid? ((v i64-vec) (i i64) (n i64) (prev int) (nnz i64)) -> bool
+    (if (= i n) (= prev nnz)
+      (let ((next (i64-vec-ref v i)))
+        (and (<= prev next) (<= next nnz) (offsets-valid? v (+ i 1) n next nnz)))))
+
+  ;; Validates weight cardinality without materializing an optional payload.
+  (def- weights-valid? ((w DwJaggedWeights) (nnz i64)) -> bool
+    (match w
+      ((JaggedUnweighted) t)
+      ((JaggedF32Weights v) (= (f32-vec-len v) nnz))
+      ((JaggedF64Weights v) (= (f64-vec-len v) nnz))))
+
+  ;; Validates the leading zero, monotone offsets, terminal nnz and weight cardinality, without copying.
+  (def dw-jagged-col ((offsets i64-vec) (values i64-vec) (weights DwJaggedWeights))
+    -> (r/Result DwJaggedCol s/DwErr)
+    (let ((n (i64-vec-len offsets)) (nnz (i64-vec-len values)))
+      (if (and (> n 0) (= (i64-vec-ref offsets 0) 0) (offsets-valid? offsets 1 n 0 nnz)
+               (weights-valid? weights nnz))
+        (r/Ok (make-dwjaggedcol offsets values weights (- n 1) nnz))
+        (r/Err (s/DwErrInvalidArg "Jagged CSR: invalid offsets or weight count")))))
+
+  ;; Returns a zero-copy view of one row, including an empty span for a zero-length row.
+  (def dw-jagged-row ((col DwJaggedCol) (row int)) -> (r/Option DwJaggedSpan)
+    (if (or (not (fixnump row)) (< row 0) (>= row (dwjaggedcol-rows col))) (r/None)
+      (let* ((v (dwjaggedcol-offsets col)) (start (i64-vec-ref v row))
+             (end (i64-vec-ref v (+ row 1))))
+        (r/Some (make-dwjaggedspan (dwjaggedcol-values col) (dwjaggedcol-weights col) start (- end start))))))
+
+  ;; Keeps exactly a prefix of flattened rows, reusing all backing vectors.
+  (def dw-jagged-truncate ((col DwJaggedCol) (rows int)) -> (r/Result DwJaggedCol s/DwErr)
+    (if (or (not (fixnump rows)) (< rows 0) (> rows (dwjaggedcol-rows col)))
+      (r/Err (s/DwErrInvalidArg "Jagged CSR: invalid prefix row count"))
+      (let ((v (dwjaggedcol-offsets col)))
+        (r/Ok (make-dwjaggedcol v (dwjaggedcol-values col) (dwjaggedcol-weights col) rows
+                               (i64-vec-ref v rows))))))
+
+  ;; Checks narrowing of host indices before allocating staging buffers.
+  (def- fits-i32? ((v i64-vec) (i i64) (n i64)) -> bool
+    (if (= i n) t
+      (let ((x (i64-vec-ref v i)))
+        (and (<= -2147483648 x) (<= x 2147483647) (fits-i32? v (+ i 1) n)))))
+
+  ;; Emits packed i32 values after the narrowing check.
+  (def- encode-i32 ((v i64-vec) (i i64) (n i64) (out !strbuf)) -> str
+    (if (= i n) (strbuf-to-str out)
+      (encode-i32 v (+ i 1) n (strbuf-push-u32! out (i64-vec-ref v i)))))
+
+  ;; Copies a validated integer prefix at the declared wire width.
+  (def- encode-indices ((v i64-vec) (n i64) (dtype i64)) -> str
+    (if (= dtype 4) (bytes-from-tvec v 0 n)
+      (encode-i32 v 0 n (strbuf-new (* n 4)))))
+
+  ;; Emits adjacent offset differences, already bounded by the staging cap on values.
+  (def- encode-lengths ((v i64-vec) (i i64) (n i64) (dtype i64) (out !strbuf)) -> str
+    (if (= i n) (strbuf-to-str out)
+      (let ((width (- (i64-vec-ref v (+ i 1)) (i64-vec-ref v i))))
+        (encode-lengths v (+ i 1) n dtype
+          (if (= dtype 4) (strbuf-push-u64! out width) (strbuf-push-u32! out width))))))
+
+  ;; Packs f64 source weights or f32 source weights requested in f16 representation.
+  (def- encode-weight-lanes ((w DwJaggedWeights) (i i64) (n i64) (dtype i64) (out !strbuf)) -> str
+    (if (= i n) (strbuf-to-str out)
+      (let ((x (match w
+                 ((JaggedF32Weights v) (f32-vec-ref v i))
+                 ((JaggedF64Weights v) (f64-vec-ref v i))
+                 ((JaggedUnweighted) 0.0))))
+        (encode-weight-lanes w (+ i 1) n dtype
+          (if (half-weight-dtype? dtype) (strbuf-push-u16! out (bc/f16-to-bits x))
+            (strbuf-push-u32! out (bc/f32-to-bits x)))))))
+
+  ;; Copies native f32 weights bit for bit where possible; otherwise uses the target IEEE format.
+  (def- encode-weights ((w DwJaggedWeights) (nnz i64) (dtype i64)) -> (r/Option str)
+    (if (= dtype -1) (r/None)
+      (r/Some (match w
+                ((JaggedF32Weights v)
+                 (if (= dtype 0) (bytes-from-tvec v 0 nnz)
+                   (encode-weight-lanes w 0 nnz dtype (strbuf-new (* nnz 2)))))
+                (_ (encode-weight-lanes w 0 nnz dtype (strbuf-new (* nnz (dw-dlpack-dtype-width dtype)))))))))
+
+  ;; Checks the runtime's per-string limit independently of the device budget.
+  (def- staging-fits? ((rows i64) (nnz i64) (vd i64) (ld i64) (od i64) (wd i64)) -> bool
+    (and (<= (* nnz (dw-dlpack-dtype-width vd)) 67108864)
+         (<= (* rows (dw-dlpack-dtype-width ld)) 67108864)
+         (<= (* (+ rows 1) (dw-dlpack-dtype-width od)) 67108864)
+         (<= (* nnz (dw-dlpack-dtype-width wd)) 67108864)))
+
+  ;; Serializes one validated group for H2D. Use the same B and spec as in the slab planner.
+  (def dw-jagged-encode ((col DwJaggedCol) (batch int) (spec DwJaggedSpec))
+    -> (r/Result DwJaggedBytes s/DwErr)
+    (let* ((rows (dwjaggedcol-rows col)) (nnz (dwjaggedcol-nnz col))
+           (offsets (dwjaggedcol-offsets col)) (vals (dwjaggedcol-values col)) (w (dwjaggedcol-weights col))
+           (vd (dwjaggedspec-values-dtype spec)) (ld (dwjaggedspec-lengths-dtype spec))
+           (od (dwjaggedspec-offsets-dtype spec)) (wd (dwjaggedspec-weights-dtype spec)))
+      (cond
+        ((or (< batch 0) (not (= rows (* batch (dwjaggedspec-tables spec))))
+             (not (= nnz (dwjaggedspec-nnz spec))) (not (valid-spec? spec rows))
+             (not (equal (= wd -1) (match w ((JaggedUnweighted) t) (_ nil)))))
+         (r/Err (s/DwErrInvalidArg "Jagged CSR: column does not match slab group")))
+        ((not (staging-fits? rows nnz vd ld od wd))
+         (r/Err (s/DwErrOverflow "Jagged CSR: staging buffer exceeds 64 MiB")))
+        ((and (= vd 2) (not (fits-i32? vals 0 nnz)))
+         (r/Err (s/DwErrOverflow "Jagged CSR: value does not fit i32")))
+        (else
+         (r/Ok (make-dwjaggedbytes
+                 (encode-indices vals nnz vd)
+                 (encode-lengths offsets 0 rows ld (strbuf-new (* rows (dw-dlpack-dtype-width ld))))
+                 (encode-indices offsets (+ rows 1) od)
+                 (encode-weights w nnz wd))))))))

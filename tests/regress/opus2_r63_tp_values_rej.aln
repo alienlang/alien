@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 MED-3): a refinement written in a `(values ...)` return slot whose binder is a type parameter of its scope
+;; is the type application it spells, never a refinement (`xa-ref-spec-kind`); every compiled build reports its
+;; arity, and alien-eval, which checked only a top-level annotation outside a return, accepted it.
+(def (f E) ((x E)) -> (values (i64 E (> E 0)) i64) (values 1 2))
+(def main () -> i64 (bind (a b) (f 3) (+ a b)))

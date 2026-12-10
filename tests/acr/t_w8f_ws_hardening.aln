@@ -1,0 +1,528 @@
+;;; tests/acr/t_w8f_ws_hardening.aln -- Regression tests for ACR WebSocket/WSS hardening bugs
+;;; Covers:
+;;;   1. ws:// Ping-flood timeout bypass in ws-read-message-loop (must enforce shared deadline,
+;;;      return nil promptly without killing the reader actor, and keep the connection usable).
+;;;   2. ws:// Slowloris partial-frame timeout bypass in read-at-least-more (must enforce shared
+;;;      deadline instead of resetting timeout-ms on every 1-byte TCP chunk).
+;;;   3. wss:// 61-bit fixnum overflow in wss-parse-body when max-frame-bytes reaches fixnum max
+;;;      and a crafted 64-bit frame header declares plen = 2^60 - 1 (must return nil cleanly on
+;;;      EOF without wrapping total negative or crashing the reader actor).
+;;;   4. ws:// slow 64,000-byte binary frame crossing 100ms receive deadlines (must preserve partial
+;;;      bytes across timeouts and deliver the complete 64,000-byte message intact).
+;;;   5. ws:// fragmented text message crossing 100ms receive deadlines (must preserve fragment state).
+;;;   6. ws:// non-blocking poll with timeout-ms = 0 (must read already-buffered socket frame).
+;;;   7. ws:// huge timeout-ms = 1000000000000000 (must clamp overflow cleanly without crashing reader).
+;;;   8. ws:// timeout-ms = 0 poll under a continuous Ping flood (must return nil promptly without killing reader).
+;;;   9. ws:// 125-byte Ping flood when peer never reads (must not block recv-timeout on Pong write).
+
+(import acr_net :as net)
+(import acr_ws :as ws)
+(import acr_tls :as tls)
+
+;; Abort with a diagnostic message if ok is nil.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_w8f_ws_hardening FAIL: " label))))
+
+;; Sleep ms milliseconds using an actor timer.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ((:after ms) t)))
+
+;; Extract the Sec-WebSocket-Key header value from a raw HTTP Upgrade request block.
+(def- find-ws-key ((raw str)) -> str
+  (let ((kpos (string-find raw "Sec-WebSocket-Key: " 0)))
+    (if (fx< kpos 0)
+      ""
+      (let* ((vstart (fx+ kpos 19))
+             (vend (string-find raw "\r\n" vstart)))
+        (if (fx< vend 0) "" (sub raw vstart vend))))))
+
+;; Read HTTP Upgrade request bytes from raw TCP fd until "\r\n\r\n".
+(def- read-upgrade-req ((fd i64) (buf str)) -> str !io
+  (if (fx>= (string-find buf "\r\n\r\n" 0) 0)
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 4096 5000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (read-upgrade-req fd (cat buf chunk))))))
+
+;; Build a 101 Switching Protocols response for raw HTTP Upgrade request req.
+(def- make-101-resp ((req str)) -> str
+  (let ((accept (ws/acr-ws-accept-key (find-ws-key req))))
+    (cat "HTTP/1.1 101 Switching Protocols\r\n"
+         "Upgrade: websocket\r\n"
+         "Connection: Upgrade\r\n"
+         "Sec-WebSocket-Accept: " accept "\r\n\r\n")))
+
+;; Send count unmasked server Ping frames spaced delay-ms apart, then one final text frame.
+(def- send-pings-then-text ((fd i64) (rem i64) (delay-ms i64) (done-gate (pid sym))) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    (progn
+      ;; Wait for client to finish the timed-out recv before sending the follow-up text frame.
+      (recv-match
+        ('send-text t)
+        ((:after 5000) nil))
+      ;; Unmasked FIN=1 text frame "after-timeout" (13 bytes)
+      (net/acr-tcp-write-opt fd (cat (bytes-byte 129) (bytes-byte 13) "after-timeout") 5000)
+      t)
+    (progn
+      ;; Unmasked FIN=1 Ping frame with 1-byte payload "p"
+      (net/acr-tcp-write-opt fd (cat (bytes-byte 137) (bytes-byte 1) "p") 5000)
+      (sleep-ms delay-ms)
+      (send-pings-then-text fd (fx- rem 1) delay-ms done-gate))))
+
+;; Test 1: Periodic Pings must NOT reset acr-ws-recv-timeout or kill the reader actor.
+(def- test-ws-ping-timeout-deadline () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "ping-test listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (srv (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let ((req (read-upgrade-req cfd "")))
+                                 (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                 ;; Send 15 Pings spaced 40ms apart (600ms total > 150ms recv timeout).
+                                 (send-pings-then-text cfd 15 40 (self))
+                                 (sleep-ms 100)
+                                 (net/acr-tcp-close cfd)
+                                 t))))
+                         nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/ping-deadline")))
+        (if (null conn)
+          (check "ping-test connect" nil)
+          (let* ((t0 (net/acr-monotonic-ns))
+                 (m1 (ws/acr-ws-recv-timeout conn 150))
+                 (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+            (check "ping-flood recv-timeout returns nil" (null m1))
+            (check (cat "ping-flood recv-timeout honored deadline (elapsed=" (str elapsed-ms) "ms)")
+              (fx< elapsed-ms 500))
+            ;; Reader must still be alive after a clean timeout: ask server for a real text frame.
+            (send srv 'send-text)
+            (let ((m2 (ws/acr-ws-recv-timeout conn 3000)))
+              (check "connection still alive after ping timeout"
+                (and (not (null m2))
+                     (eq (ws/wsmessage-kind m2) 'text)
+                     (equal (ws/wsmessage-data m2) "after-timeout"))))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Drip n bytes of a 20-byte text frame 1 byte every delay-ms to test Slowloris deadline enforcement.
+(def- drip-bytes ((fd i64) (rem i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd "x" 5000)
+      (sleep-ms delay-ms)
+      (drip-bytes fd (fx- rem 1) delay-ms))))
+
+;; Test 2: Slowloris 1-byte-at-a-time partial frame must NOT reset read-at-least-more's timeout.
+(def- test-ws-slowloris-frame-deadline () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "slowloris listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((req (read-upgrade-req cfd "")))
+                                  (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                  ;; Header promises 20-byte text frame; drip 15 bytes at 40ms (600ms total).
+                                  (net/acr-tcp-write-opt cfd (cat (bytes-byte 129) (bytes-byte 20)) 5000)
+                                  (drip-bytes cfd 15 40)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/slowloris")))
+        (if (null conn)
+          (check "slowloris connect" nil)
+          (let* ((t0 (net/acr-monotonic-ns))
+                 (m1 (ws/acr-ws-recv-timeout conn 150))
+                 (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+            (check "slowloris recv-timeout returns nil" (null m1))
+            (check (cat "slowloris recv-timeout honored deadline (elapsed=" (str elapsed-ms) "ms)")
+              (fx< elapsed-ms 500))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Read HTTP Upgrade request over TLS until "\r\n\r\n", returning (cons tls-conn req-str) or nil.
+(def- tls-read-upgrade-req ((tconn tls/TLSConnection) (buf str)) -> (? (pair tls/TLSConnection str)) !io
+  (if (fx>= (string-find buf "\r\n\r\n" 0) 0)
+    (cons tconn buf)
+    (let ((rd (tls/acr-tls-read tconn 5000)))
+      (cond
+        ((null rd) nil)
+        ((eq (cdr rd) 'eof) nil)
+        (t (let (((chunk str) (cdr rd)))
+             (tls-read-upgrade-req (car rd) (cat buf chunk))))))))
+
+;; Test 3: Crafted 64-bit frame with plen = 2^60 - 1 on WSS with max-frame-bytes = 2^60 - 1
+;; must NOT overflow 61-bit fixnum (hlen + plen) or crash the WSS reader actor.
+(def- test-wss-64bit-len-overflow () -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (priv-seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pub) (null lp))
+      (check "wss-overflow setup" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((tc0 (tls/acr-tls-accept-fd cfd cert-der priv-seed 5000)))
+                                  (if (null tc0)
+                                    nil
+                                    (let ((rq (tls-read-upgrade-req tc0 "")))
+                                      (if (null rq)
+                                        (progn (tls/acr-tls-close tc0) nil)
+                                        (let* ((tc1 (car rq))
+                                               (req (cdr rq))
+                                               (tc2 (tls/acr-tls-write tc1 (make-101-resp req))))
+                                          (if (null tc2)
+                                            nil
+                                            (let* ((bad-hdr (cat (bytes-byte 130) (bytes-byte 127)
+                                                                 (bytes-byte 15) (bytes-byte 255)
+                                                                 (bytes-byte 255) (bytes-byte 255)
+                                                                 (bytes-byte 255) (bytes-byte 255)
+                                                                 (bytes-byte 255) (bytes-byte 255)))
+                                                   (tc3 (tls/acr-tls-write tc2 bad-hdr)))
+                                              (if (null tc3) nil (tls/acr-tls-close tc3))
+                                              t))))))))))
+                          nil))
+             (opts (ws/make-wsopts 1152921504606846975 5000 5000 50))
+             (conn (ws/acr-wss-connect-pinned "127.0.0.1" port "/overflow" pub opts)))
+        (if (null conn)
+          (check "wss-overflow connect" nil)
+          (let* ((t0 (net/acr-monotonic-ns))
+                 (m1 (ws/acr-ws-recv-timeout conn 2000))
+                 (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+            ;; On EOF after the truncated 64-bit header, reader must return nil promptly (< 1500ms)
+            ;; rather than crashing and making recv-timeout wait 7000ms for ws-abandon-reader.
+            (check "wss-overflow returns nil on EOF" (null m1))
+            (check (cat "wss-overflow did not crash reader (elapsed=" (str elapsed-ms) "ms)")
+              (fx< elapsed-ms 1500))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Build a deterministic byte string of length n by doubling pattern seed.
+(def- repeat-bytes ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n)
+    (sub seed 0 n)
+    (repeat-bytes (cat seed seed) n)))
+
+;; Send chunk-str count times spaced delay-ms apart over fd.
+(def- send-chunks-paced ((fd i64) (chunk str) (rem i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd chunk 5000)
+      (if (fx> rem 1) (sleep-ms delay-ms) t)
+      (send-chunks-paced fd chunk (fx- rem 1) delay-ms))))
+
+;; Poll acr-ws-recv-timeout up to tries times, returning (cons msg nil-count).
+(def- recv-poll-loop ((conn ws/WsConn) (tmo i64) (tries i64) (nils i64)) -> (pair (? ws/WsMessage) i64) !actors
+  (if (fx<= tries 0)
+    (cons nil nils)
+    (let ((m (ws/acr-ws-recv-timeout conn tmo)))
+      (if (not (null m))
+        (cons m nils)
+        (recv-poll-loop conn tmo (fx- tries 1) (fx+ nils 1))))))
+
+;; Test 4: Slow 64,000-byte binary frame sent in 20 chunks 30ms apart must survive 100ms timeouts.
+(def- test-ws-slow-frame-preserves-bytes () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "slow-frame listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (chunk3200 (repeat-bytes "0123456789abcdef" 3200))
+             (expected (repeat-bytes chunk3200 64000))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((req (read-upgrade-req cfd "")))
+                                  (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                  ;; Unmasked FIN=1 binary frame, 16-bit length = 64000 (0xFA00).
+                                  (net/acr-tcp-write-opt cfd
+                                    (cat (bytes-byte 130) (bytes-byte 126) (bytes-byte 250) (bytes-byte 0)) 5000)
+                                  (send-chunks-paced cfd chunk3200 20 30)
+                                  (sleep-ms 100)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/slow-64k")))
+        (if (null conn)
+          (check "slow-frame connect" nil)
+          (let* ((res (recv-poll-loop conn 100 30 0))
+                 (msg (car res))
+                 (nils (cdr res)))
+            (check "slow-frame crossed at least one 100ms timeout" (fx> nils 0))
+            (check "slow-frame delivered complete 64000-byte binary message"
+              (and (not (null msg))
+                   (eq (ws/wsmessage-kind msg) 'binary)
+                   (fx= (len (ws/wsmessage-data msg)) 64000)
+                   (equal (ws/wsmessage-data msg) expected)))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Test 5: Fragmented text message whose fragments arrive across 100ms timeouts must reassemble intact.
+(def- test-ws-fragmented-across-deadline () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "frag-deadline listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((req (read-upgrade-req cfd "")))
+                                  (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                  ;; Frag 1: FIN=0, opcode=1 (text), "frag-one-" (9 bytes)
+                                  (net/acr-tcp-write-opt cfd (cat (bytes-byte 1) (bytes-byte 9) "frag-one-") 5000)
+                                  (sleep-ms 140)
+                                  ;; Frag 2: FIN=0, opcode=0 (cont), "frag-two-" (9 bytes)
+                                  (net/acr-tcp-write-opt cfd (cat (bytes-byte 0) (bytes-byte 9) "frag-two-") 5000)
+                                  (sleep-ms 140)
+                                  ;; Frag 3: FIN=1, opcode=0 (cont), "frag-three" (10 bytes)
+                                  (net/acr-tcp-write-opt cfd (cat (bytes-byte 128) (bytes-byte 10) "frag-three") 5000)
+                                  (sleep-ms 100)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/frag-deadline")))
+        (if (null conn)
+          (check "frag-deadline connect" nil)
+          (let* ((res (recv-poll-loop conn 100 20 0))
+                 (msg (car res))
+                 (nils (cdr res)))
+            (check "frag-deadline crossed at least one timeout" (fx> nils 0))
+            (check "frag-deadline reassembled full text message"
+              (and (not (null msg))
+                   (eq (ws/wsmessage-kind msg) 'text)
+                   (equal (ws/wsmessage-data msg) "frag-one-frag-two-frag-three")))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Test 6: timeout-ms = 0 performs a non-blocking socket read and returns an already-arrived frame.
+(def- test-ws-zero-timeout-poll () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "zero-tmo listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((req (read-upgrade-req cfd "")))
+                                  (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                  (sleep-ms 100)
+                                  (net/acr-tcp-write-opt cfd (cat (bytes-byte 129) (bytes-byte 5) "hello") 5000)
+                                  (sleep-ms 300)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/zero-tmo")))
+        (if (null conn)
+          (check "zero-tmo connect" nil)
+          (progn
+            ;; First non-blocking poll before frame arrives must return nil promptly without closing.
+            (let ((m0 (ws/acr-ws-recv-timeout conn 0)))
+              (check "zero-tmo before arrival returns nil" (null m0)))
+            (sleep-ms 250)
+            ;; After arrival, non-blocking poll with timeout-ms = 0 must read and return "hello".
+            (let* ((res (recv-poll-loop conn 0 5 0))
+                   (msg (car res)))
+              (check "zero-tmo after arrival returns text frame"
+                (and (not (null msg))
+                     (eq (ws/wsmessage-kind msg) 'text)
+                     (equal (ws/wsmessage-data msg) "hello"))))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Test 7: Very large timeout-ms must clamp cleanly to infinite instead of overflowing wss-deadline.
+(def- test-ws-huge-timeout-no-overflow () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "huge-tmo listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                              (if (null cfd)
+                                nil
+                                (let ((req (read-upgrade-req cfd "")))
+                                  (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                  (sleep-ms 80)
+                                  (net/acr-tcp-write-opt cfd
+                                    (cat (bytes-byte 129) (bytes-byte 15) "huge-timeout-ok") 5000)
+                                  (sleep-ms 100)
+                                  (net/acr-tcp-close cfd)
+                                  t))))
+                          nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/huge-tmo")))
+        (if (null conn)
+          (check "huge-tmo connect" nil)
+          (let ((msg (ws/acr-ws-recv-timeout conn 1000000000000000)))
+            (check "huge-tmo received frame without crashing reader"
+              (and (not (null msg))
+                   (eq (ws/wsmessage-kind msg) 'text)
+                   (equal (ws/wsmessage-data msg) "huge-timeout-ok")))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+;; Flood pre-built Ping batches onto fd without reading until 'stop arrives or rem hits 0.
+;; Uses a long write timeout so a single batch never times out mid-frame and corrupts framing.
+(def- flood-pings-no-read ((fd i64) (batch str) (rem i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (let ((stopped (recv-match
+                     ('stop t)
+                     ((:after 0) nil))))
+      (if stopped
+        t
+        (let ((nw (net/acr-tcp-write-opt fd batch 10000)))
+          (if (null nw)
+            t
+            (flood-pings-no-read fd batch (fx- rem 1))))))))
+
+;; Run rem non-blocking timeout-ms = 0 polls, asserting each returns nil in < 100 ms, and return max ms.
+(def- poll-zero-n ((conn ws/WsConn) (rem i64) (max-ms i64)) -> i64 (!io !actors)
+  (if (fx<= rem 0)
+    max-ms
+    (let* ((t0 (net/acr-monotonic-ns))
+           (m (ws/acr-ws-recv-timeout conn 0))
+           (dt (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+           (best (if (fx> dt max-ms) dt max-ms)))
+      (check "poll-ping returns nil" (null m))
+      (check (cat "poll-ping returned in < 100ms (elapsed=" (str dt) "ms)")
+        (fx< dt 100))
+      (poll-zero-n conn (fx- rem 1) best))))
+
+;; Run rem sequential recv-timeout calls, asserting nil each time, and return the slowest elapsed ms.
+(def- recv-timeout-n ((conn ws/WsConn) (tmo i64) (rem i64) (max-ms i64)) -> i64 (!io !actors)
+  (if (fx<= rem 0)
+    max-ms
+    (let* ((t0 (net/acr-monotonic-ns))
+           (m (ws/acr-ws-recv-timeout conn tmo))
+           (dt (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+           (best (if (fx> dt max-ms) dt max-ms)))
+      (check "pong-backpressure recv-timeout returns nil" (null m))
+      (if (fx>= dt 800)
+        best
+        (recv-timeout-n conn tmo (fx- rem 1) best)))))
+
+;; Drain buffered Pings briefly after signaling 'stop so a blocked server write completes and closes cfd.
+(def- drain-until-stopped ((conn ws/WsConn) (tries i64)) -> bool !actors
+  (let ((done (recv-match
+                ('stopped t)
+                ((:after 0) nil))))
+    (if (or done (fx<= tries 0))
+      done
+      (progn
+        (ws/acr-ws-recv-timeout conn 50)
+        (drain-until-stopped conn (fx- tries 1))))))
+
+;; Test 8: timeout-ms = 0 poll under a continuous Ping flood must return nil in < 100 ms every time.
+(def- test-ws-poll-zero-ping-flood () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "poll-ping listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (ping125 (cat (bytes-byte 137) (bytes-byte 125) (repeat-bytes "p" 125)))
+             (batch (repeat-bytes ping125 (fx* 64 (len ping125))))
+             (srv (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let ((req (read-upgrade-req cfd "")))
+                                 (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                 (flood-pings-no-read cfd batch 100000)
+                                 (net/acr-tcp-write-opt cfd
+                                   (cat (bytes-byte 129) (bytes-byte 16) "poll-after-pings") 5000)
+                                 (recv-match
+                                   ('done t)
+                                   ((:after 10000) nil))
+                                 (net/acr-tcp-close cfd)
+                                 t))))
+                         nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/poll-ping")))
+        (if (null conn)
+          (check "poll-ping connect" nil)
+          (progn
+            (sleep-ms 30)
+            (let ((max-ms (poll-zero-n conn 200 0)))
+              (check (cat "poll-ping slowest poll < 100ms (max=" (str max-ms) "ms)")
+                (fx< max-ms 100))
+              (send srv 'stop)
+              (let* ((res (recv-poll-loop conn 1000 10 0))
+                     (m1 (car res)))
+                (send srv 'done)
+                (check "poll-ping connection still alive after poll"
+                  (and (not (null m1))
+                       (eq (ws/wsmessage-kind m1) 'text)
+                       (equal (ws/wsmessage-data m1) "poll-after-pings"))))
+              (ws/acr-ws-close conn 1000 "")
+              (net/acr-tcp-close lfd)
+              t)))))))
+
+;; Test 9: Peer flooding 125-byte Pings while never reading must not block recv-timeout on Pong writes.
+(def- test-ws-ping-flood-peer-never-reads () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "pong-backpressure listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (client (self))
+             (ping125 (cat (bytes-byte 137) (bytes-byte 125) (repeat-bytes "P" 125)))
+             (batch (repeat-bytes ping125 (fx* 64 (len ping125))))
+             (srv (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let ((req (read-upgrade-req cfd "")))
+                                 (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                 (flood-pings-no-read cfd batch 100000)
+                                 (net/acr-tcp-close cfd)
+                                 (send client 'stopped)
+                                 t))))
+                         nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/pong-backpressure")))
+        (if (null conn)
+          (check "pong-backpressure connect" nil)
+          (let ((max-ms (recv-timeout-n conn 150 50 0)))
+            (send srv 'stop)
+            (check (cat "pong-backpressure slowest call < 800ms (max=" (str max-ms) "ms)")
+              (fx< max-ms 800))
+            (drain-until-stopped conn 20)
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
+(test-ws-ping-timeout-deadline)
+(test-ws-slowloris-frame-deadline)
+(test-wss-64bit-len-overflow)
+(test-ws-slow-frame-preserves-bytes)
+(test-ws-fragmented-across-deadline)
+(test-ws-zero-timeout-poll)
+(test-ws-huge-timeout-no-overflow)
+(test-ws-poll-zero-ping-flood)
+(test-ws-ping-flood-peer-never-reads)
+(print "PASS t_w8f_ws_hardening")

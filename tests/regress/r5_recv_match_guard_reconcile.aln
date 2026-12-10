@@ -1,0 +1,264 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Actor counter helper returning monotonically increasing call indices on RPC.
+(def r5-counter ((n i64)) !actors
+  (recv-match
+    ((cons 'next pid) (send pid (cons 'cnt n)) (r5-counter (+ n 1)))
+    ((cons 'get pid) (send pid (cons 'total n)))
+    ('stop nil)))
+
+;; Performs a synchronous RPC to `cpid` using a nested selective `recv-match`.
+(def r5-ask ((cpid pid)) !actors
+  (send cpid (cons 'next (self)))
+  (recv-match ((cons 'cnt n) n)))
+
+;; Drains all immediately available messages from the current actor mailbox in FIFO order.
+(def r5-drain-loop (acc) !actors
+  (let ((got (recv-timeout 0)))
+    (if (null got)
+      (reverse acc)
+      (r5-drain-loop (cons (cdr got) acc)))))
+
+;; R2-04 Case A: guard skips 1st 'a, then on 2nd 'a runs RPC and pops 1st 'a returning t; 0 'a must remain.
+(def r5-w-dup-true ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r1 (recv-match
+               ('a :when (let ((k (r5-ask cpid)))
+                           (if (= k 0) nil (eq (recv) 'a)))
+                   'matched-arm1)
+               ((:after 500) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send cpid 'stop)
+    (send parent (list 't1 r1 rem))))
+
+;; R2-04 Case B: guard skips 1st 'a, then on 2nd 'a runs RPC and pops 1st 'a returning nil; must timeout with 2 calls.
+(def r5-w-dup-false ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r1 (recv-match
+               ('a :when (let ((k (r5-ask cpid)))
+                           (cond ((= k 0) nil) ((= k 1) (progn (recv) nil)) (t t)))
+                   'matched-on-3rd-bogus)
+               ((:after 100) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send cpid (cons 'get me))
+    (send parent (list 't2 r1 rem (recv-match ((cons 'total n) n))))))
+
+;; Pre-stashed stolen peeked message: consuming 1st 10 via (recv) must not also consume 2nd 10 in q.
+(def r5-w-prestashed-steal ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 10))
+         (_2 (send me 20))
+         (_3 (send me 10))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (got (recv-match
+                (10 :when (= (recv) 10) 'matched-first-10)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send parent (list 't3 got rem))))
+
+;; Stealing peeked message with non-empty skipped prefix and falsy guard must not re-run guards on skipped messages.
+(def r5-w-steal-preserves-sk ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 's0))
+         (_2 (send me 'target))
+         (_3 (send me 'q0))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (res (recv-match
+                ('s0 :when (progn (r5-ask cpid) nil) 'never-s0)
+                ('target :when (progn (recv-match ('target 'ate)) nil) 'never-target)
+                ('q0 'got-q0)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send cpid (cons 'get me))
+    (send parent (list 't4 res rem (recv-match ((cons 'total n) n))))))
+
+;; Rebuilt prefix fallback: consuming q_0 rebuilds mcell, then (recv) pops 1st 'a leaving 2nd 'a; must not duplicate.
+(def r5-w-rebuilt-dup-true ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (_3 (send me 'x))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (res (recv-match
+                ('a :when (let ((k (r5-ask cpid)))
+                            (if (= k 0)
+                              nil
+                              (progn
+                                (recv-match ('x 'ate-x))
+                                (eq (recv) 'a))))
+                    'matched)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send cpid 'stop)
+    (send parent (list 't5 res rem))))
+
+;; Rebuilt prefix fallback with falsy guard and second arm: 2nd 'a is not stolen so arm 2 must match it.
+(def r5-w-rebuilt-multiarm ((parent pid)) !actors
+  (let* ((me (self))
+         (c1 (spawn r5-counter (list 0)))
+         (c2 (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (_3 (send me 'x))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (res (recv-match
+                ('a :when (let ((k (r5-ask c1)))
+                            (cond
+                              ((= k 0) nil)
+                              ((= k 1) (progn (recv-match ('x 'ate-x)) (recv) nil))
+                              (t t)))
+                    'arm1)
+                ('a :when (= (r5-ask c2) 1) 'arm2)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send c1 'stop)
+    (send c2 'stop)
+    (send parent (list 't6 res rem))))
+
+;; Shared tail protection: consuming middle 'b then stealing 1st 'a must preserve trailing q_1 ('a).
+(def r5-w-shared-tail ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 'a))
+         (_2 (send me 'b))
+         (_3 (send me 'a))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (res (recv-match
+                ('a :when (progn
+                            (recv-match ('b 'ate-b))
+                            (eq (recv) 'a))
+                    'matched)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send parent (list 't7 res rem))))
+
+;; FIFO monotonicity when sf is empty and M is stolen while noise + new 'a arrive: noise must be tested next.
+(def r5-w-fifo-mono ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 'a))
+         (res (recv-match
+                ('a :when (progn
+                            (recv)
+                            (send me 'noise)
+                            (send me 'a)
+                            (send me 'go)
+                            (recv-match ('go 'ok))
+                            nil)
+                    'never-a)
+                ('noise 'got-noise)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send parent (list 't8 res rem))))
+
+;; Distinct equal boxed lists and nil messages under guard-time (recv) consumption.
+(def r5-w-equal-and-nil ((parent pid)) !actors
+  (let* ((me (self))
+         (c1 (spawn r5-counter (list 0)))
+         (c2 (spawn r5-counter (list 0)))
+         (c3 (spawn r5-counter (list 0)))
+         (_1 (send me (list 'k 1)))
+         (_2 (send me (list 'k 1)))
+         (r1 (recv-match
+               ((list 'k 1) :when (let ((k (r5-ask c1)))
+                                    (if (= k 0) nil (equal (recv) (list 'k 1))))
+                'eq-matched)
+               ((:after 300) 'timeout)))
+         (rem1 (r5-drain-loop nil))
+         (_3 (send me nil))
+         (_4 (send me nil))
+         (r2 (recv-match
+               (nil :when (let ((k (r5-ask c2)))
+                            (if (= k 0) nil (null (recv))))
+                    'nil-matched)
+               ((:after 300) 'timeout)))
+         (rem2 (r5-drain-loop nil))
+         (_5 (send me nil))
+         (_6 (send me nil))
+         (r3 (recv-match
+               (nil :when (let ((k (r5-ask c3)))
+                            (cond ((= k 0) nil) ((= k 1) (progn (recv) nil)) (t t)))
+                    'nil-bogus)
+               ((:after 100) 'nil-timeout)))
+         (rem3 (r5-drain-loop nil)))
+    (send c1 'stop)
+    (send c2 'stop)
+    (send c3 (cons 'get me))
+    (send parent (list 't9 r1 rem1 r2 rem2 r3 rem3 (recv-match ((cons 'total n) n))))))
+
+;; Nested recv-match inside :when with error unwind after popping 1st 'a must preserve ('b 'a) in FIFO order.
+(def r5-w-nested-unwind ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'b))
+         (_3 (send me 'a))
+         (_4 (send me 'go))
+         (_g (recv-match ('go 'ok)))
+         (caught (xa-try (lambda ()
+                           (recv-match
+                             ('a :when (if (= (r5-ask cpid) 0)
+                                         nil
+                                         (recv-match
+                                           ('b :when (progn (recv) (error "deep-boom")) 'never)
+                                           ((:after 300) 'inner-to)))
+                                 'outer-never)
+                             ((:after 300) 'outer-to)))))
+         (rem (r5-drain-loop nil)))
+    (send cpid 'stop)
+    (send parent (list 't10 (vec-ref caught 0) (vec-ref caught 1) rem))))
+
+;; Nested recv-match :after 0 timeout must preserve incoming stash cons-cell identity for outer guard (recv).
+(def r5-w-after-preserve ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r5-counter (list 0)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (res (recv-match
+                ('a :when (if (= (r5-ask cpid) 0)
+                            nil
+                            (progn
+                              (recv-match ('never-arrives 'no) ((:after 0) nil))
+                              (eq (recv) 'a)))
+                    'matched-after)
+                ((:after 300) 'timeout)))
+         (rem (r5-drain-loop nil)))
+    (send cpid 'stop)
+    (send parent (list 't11 res rem))))
+
+;; Runs all 11 recv-match :when guard reconciliation subtests in isolated actors and collects their results.
+(def main () (!actors !try)
+  (let* ((me (self))
+         (_p1 (spawn r5-w-dup-true (list me)))
+         (r1 (cdr (recv-timeout 5000)))
+         (_p2 (spawn r5-w-dup-false (list me)))
+         (r2 (cdr (recv-timeout 5000)))
+         (_p3 (spawn r5-w-prestashed-steal (list me)))
+         (r3 (cdr (recv-timeout 5000)))
+         (_p4 (spawn r5-w-steal-preserves-sk (list me)))
+         (r4 (cdr (recv-timeout 5000)))
+         (_p5 (spawn r5-w-rebuilt-dup-true (list me)))
+         (r5 (cdr (recv-timeout 5000)))
+         (_p6 (spawn r5-w-rebuilt-multiarm (list me)))
+         (r6 (cdr (recv-timeout 5000)))
+         (_p7 (spawn r5-w-shared-tail (list me)))
+         (r7 (cdr (recv-timeout 5000)))
+         (_p8 (spawn r5-w-fifo-mono (list me)))
+         (r8 (cdr (recv-timeout 5000)))
+         (_p9 (spawn r5-w-equal-and-nil (list me)))
+         (r9 (cdr (recv-timeout 5000)))
+         (_p10 (spawn r5-w-nested-unwind (list me)))
+         (r10 (cdr (recv-timeout 5000)))
+         (_p11 (spawn r5-w-after-preserve (list me)))
+         (r11 (cdr (recv-timeout 5000))))
+    (list r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11)))

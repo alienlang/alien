@@ -1,0 +1,142 @@
+;;; examples/alien_os/os_apps.aln -- Sample AlienOS user-space apps written only against the Tier 1 App API
+;;; (`os`, pure, --caps none). Apps receive injected handles, never kernel state, and run unchanged on
+;;; the AlienOS demo kernel driver, the reference microkernel and the host adapter (docs/ALIEN-OS-API.md).
+
+(module os_apps
+  (export os-app-specs os-app-find os-app-names os-app-cat os-app-pipe os-app-monitor)
+
+  (import str :as s)
+  (import os :as os)
+
+  ;; Pad string `x` on the right with spaces to width `w`.
+  (def- pad-sp ((x str) (w i64)) -> str
+    (if (fx>= (len x) w) x (pad-sp (cat x " ") w)))
+
+  ;; True when a result failed with registry code `code`.
+  (def- denied-p ((r os/OsRes) (code str)) -> bool
+    (and (not (os/osres-ok r)) (equal (os/os-err-code (os/osres-err r)) code)))
+
+  ;; Exit with a missing-grant error.
+  (def- no-grant ((name str)) -> os/OsProg
+    (os/os-exit 1 (cat "ERR_KIND: missing grant " name)))
+
+  ;; app-cat: read a file through an attenuated read-only DirCap, then prove RO write and `..` denial.
+  (def- cat-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((root (os/os-bag-dir ctx "root")) (con (os/os-bag-console ctx "console")) (path (os/os-arg-or ctx 0 "etc/motd")))
+      (cond ((null root) (no-grant "root"))
+            ((null con) (no-grant "console"))
+            (t (os/os-let ((ro (os/os-attenuate-ro root))
+                           (f (os/os-open-at ro path 3))
+                           (txt (os/os-read f))
+                           (_ (os/os-println con (cat "app-cat: " path " (" (str (len txt)) " bytes via read-only DirCap)\n" txt))))
+                 (os/os-try (w (os/os-write f "overwrite attempt"))
+                   (os/os-try (tr (os/os-open-at ro (cat "../" path) 1))
+                     (os/os-let ((_ (os/os-println con (cat "  write via RO handle: " (if (os/osres-ok w) "ALLOWED" (os/osres-err w))
+                                                            "\n  ../ traversal: " (if (os/osres-ok tr) "ALLOWED" (os/osres-err tr))))))
+                       (if (and (denied-p w "ERR_RIGHTS") (denied-p tr "ERR_PATH"))
+                         (os/os-exit 0 "app-cat: RO write and traversal denied")
+                         (os/os-exit 2 "app-cat: PROOF FAILED"))))))))))
+
+  ;; Second half of app-pipe: the worker receives and reads using its own console grant, then main proves its handle is dead.
+  (def- pipe-worker ((wctx os/AppCtx) (con any) (tx any) (f any)) -> os/OsProg
+    (let ((rx (os/os-bag-rx wctx "rx")) (wcon (os/os-bag-console wctx "console")))
+      (cond ((null rx) (no-grant "rx"))
+            ((null wcon) (no-grant "console"))
+            (t (os/os-let ((g (os/os-recv rx)))
+                 (if (null g) (os/os-exit 2 "app-pipe: worker received nothing")
+                   (os/os-let ((txt (os/os-read-frame g))
+                               (_ (os/os-println wcon (cat "  worker[" (os/appctx-role wctx) "] received " (os/framecap-handle g) ": " txt)))
+                               (_ (os/os-switch-role "main")))
+                     (os/os-try (r1 (os/os-read-frame f))
+                       (os/os-try (r2 (os/os-send-move tx f))
+                         (os/os-let ((_ (os/os-println con (cat "  sender re-read " (os/framecap-handle f) ": " (if (os/osres-ok r1) "ALLOWED" (os/osres-err r1))
+                                                                "\n  sender re-send: " (if (os/osres-ok r2) "ALLOWED" (os/osres-err r2))))))
+                           (if (and (denied-p r1 "ERR_MOVED") (denied-p r2 "ERR_MOVED"))
+                             (os/os-exit 0 "app-pipe: use-after-move trapped")
+                             (os/os-exit 2 "app-pipe: PROOF FAILED"))))))))))))
+
+  ;; app-pipe: move a linear frame from the main role to the worker role across domains.
+  (def- pipe-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((tx (os/os-bag-tx ctx "tx")) (con (os/os-bag-console ctx "console")) (text (os/os-arg-or ctx 0 "hello-over-linear-ipc")))
+      (cond ((null tx) (no-grant "tx"))
+            ((null con) (no-grant "console"))
+            (t (os/os-let ((f (os/os-alloc-frame "pipe-msg" text))
+                           (seq (os/os-send-move tx f))
+                           (_ (os/os-println con (cat "app-pipe: moved " (os/framecap-handle f) " to " (os/txcap-dst tx) " (ipc #" (str seq) ")")))
+                           (wctx (os/os-switch-role "worker")))
+                 (pipe-worker wctx con tx f))))))
+
+  ;; Format domain health rows.
+  (def- fmt-rows ((rows (list any)) (acc (list str))) -> str
+    (if (null rows) (string-join (reverse acc) "\n")
+      (let ((d (car rows)))
+        (fmt-rows (cdr rows) (cons (cat "  " (pad-sp (str (get d "name")) 8) " " (str (get d "state"))
+                                        " gen=" (str (get d "gen")) " restarts=" (str (get d "restarts"))) acc)))))
+
+  ;; Convert a vector of rows to a list.
+  (def- rows-list ((v any) (i i64) (acc (list any))) -> (list any)
+    (if (or (not (vecp v)) (fx>= i (len v))) (reverse acc) (rows-list v (fx+ i 1) (cons (at v i) acc))))
+
+  ;; Parse a bounded decimal integer in 1..1000000 without BigInt allocation, returning -1 on error.
+  (def- parse-ticks-loop ((a str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx>= acc 1) acc -1)
+      (let ((d (fx- (byte a i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (let ((next (fx+ (fx* acc 10) d)))
+            (if (fx> next 1000000) -1 (parse-ticks-loop a (fx+ i 1) n next)))))))
+
+  ;; Parse the optional tick argument (1..1000000, default 25 when omitted, -1 when invalid).
+  (def- ticks-arg ((ctx os/AppCtx)) -> i64
+    (let ((xs (os/appctx-args ctx)))
+      (if (null xs) 25
+        (let ((a (car xs)))
+          (if (fx= (len a) 0) -1 (parse-ticks-loop a 0 (len a) 0))))))
+
+  ;; app-monitor: domain lifecycle health, virtual clock and a timer, through ClockCap + InspectCap + ConsoleCap.
+  (def- monitor-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((clock (os/os-bag-clock ctx "clock")) (insp (os/os-bag-inspect ctx "inspect")) (con (os/os-bag-console ctx "console"))
+          (n (ticks-arg ctx)))
+      (cond ((null clock) (no-grant "clock"))
+            ((null insp) (no-grant "inspect"))
+            ((null con) (no-grant "console"))
+            ((fx< n 1) (os/os-exit 1 (cat "ERR_ARG: ticks must be an integer in 1..1000000 (got " (os/os-arg-or ctx 0 "") ")")))
+            (t (os/os-let ((rows (os/os-inspect-domains insp))
+                           (t0 (os/os-now clock))
+                           (tm (os/os-timer clock n))
+                           (due0 (os/os-timer-due clock tm))
+                           (t1 (os/os-advance clock n))
+                           (due1 (os/os-timer-due clock tm))
+                           (_ (os/os-println con (cat "app-monitor: " (str (len rows)) " domains\n"
+                                                      (fmt-rows (rows-list rows 0 nil) nil)
+                                                      "\n  clock " (str t0) " ns -> " (str t1) " ns (+" (str n) " ticks)"
+                                                      "\n  timer due before advance: " (if due0 "yes" "no")
+                                                      ", after: " (if due1 "yes" "no")))))
+                 (if (and (not due0) due1 (fx> t1 t0))
+                   (os/os-exit 0 "app-monitor: healthy")
+                   (os/os-exit 2 "app-monitor: clock or timer inconsistent")))))))
+
+  ;; app-cat spec.
+  (def os-app-cat () -> os/AppSpec
+    (os/make-appspec "app-cat" "[path] read a file via an attenuated RO DirCap; proves RO write and ../ denial" (list "main") cat-main))
+  ;; app-pipe spec.
+  (def os-app-pipe () -> os/AppSpec
+    (os/make-appspec "app-pipe" "[text] linear IPC across domains; proves sender use-after-move ERR_MOVED" (list "main" "worker") pipe-main))
+  ;; app-monitor spec.
+  (def os-app-monitor () -> os/AppSpec
+    (os/make-appspec "app-monitor" "[ticks] domain/generation/clock health probe with a virtual timer" (list "main") monitor-main))
+
+  ;; Registered apps in listing order.
+  (def os-app-specs () -> (list os/AppSpec)
+    (list (os-app-cat) (os-app-pipe) (os-app-monitor)))
+
+  ;; Registered app names.
+  (def os-app-names () -> (list str)
+    (list "app-cat" "app-pipe" "app-monitor"))
+
+  ;; Find an app by name (`app-cat` or `cat`), or nil.
+  (def os-app-find ((name str)) -> (? os/AppSpec)
+    (find-loop (os-app-specs) (if (s/starts-with name "app-") name (cat "app-" name))))
+
+  ;; Search the registry.
+  (def- find-loop ((xs (list os/AppSpec)) (name str)) -> (? os/AppSpec)
+    (cond ((null xs) nil) ((equal (os/appspec-name (car xs)) name) (car xs)) (t (find-loop (cdr xs) name)))))

@@ -1,0 +1,540 @@
+;;; tests/ml/m13_cr10_bf16_pure_fusion_test.aln -- CR10-W2 native 16-bit fused kernels & pure BF16 RecSys graphs.
+;;;
+;;; Gate 1 (pure + ptxas):
+;;;   * ptxas -v certification (0 stack frame, 0 spill stores/loads, 0 warnings on sm_80, sm_86, sm_90, sm_100)
+;;;     for paired-u32 bf16/f16 fused epilogues (bias+relu, bias+silu+res, relu_bwd with bf16 const, strided
+;;;     bf16 transpose view, and multi-output stored kernel);
+;;;   * bf16_lower precision predicates and mtml-pack-params shapes;
+;;;   * standalone t-cast(x, 'bf16) stays unfused (preserves bit-exact native CAST NaN payloads).
+;;; Gate 2 (CPU daemon):
+;;;   * DLRM, MTML (unpacked + packed), and Session Ranker infer + train in 'bf16-pure and 'f16-pure vs 'f32.
+;;; Gate 3 (live CUDA GPU, runs when CUDA daemon is available or ALIEN_ML_CR10_GPU=1):
+;;;   * paired-u32 bf16/f16 fused kernels on even (2, 16, 1024) and odd (1, 3, 17, 129) lengths vs CPU;
+;;;   * bf16 strided transpose (plan-half-view) and bf16 relu backward (where + bf16 scalar const) in PLAN_RUN;
+;;;   * CAST op reduction >= 70% vs unfused per-layer round-trips on MTML;
+;;;   * all 6 full-model cells (DLRM, MTML packed+unpacked, Session x infer+train) via ml-plan-compile! with
+;;;     ALIEN_ML_PLAN_CGRAPH=1 within 3e-2 (infer/loss) and 1e-1 (grads) of FP32 golden, zero leaked handles.
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.bf16_lower :as bl)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.ptx_emit :as pe)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test suite with a descriptive label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR10 bf16-pure-fusion: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR10 " label ": " (format-sexp r)))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Deterministic f64 sequence in [-1.0, 1.0].
+(def- synth-f64s ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64* (f64/ (f64 (fxmod nx 10000)) 5000.0) 1.0) 1.0)))
+      (synth-f64s (fx- n 1) nx (cons v acc)))))
+
+;; Deterministic i64 ids in [0, m).
+(def- synth-ids ((n i64) (m i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (synth-ids (fx- n 1) m nx (cons (fxmod (fxshr nx 5) m) acc)))))
+
+;; Binary labels in {0.0, 1.0}.
+(def- synth-labels ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (synth-labels (fx- n 1) nx (cons (if (fx= 0 (fxand (fxshr nx 9) 1)) 0.0 1.0) acc)))))
+
+;; 0, step, 2*step, ... (n values).
+(def- ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (ramp (fx- n 1) step (cons (fx* (fx- n 1) step) acc))))
+
+;; (sum (a - b)^2 . sum b^2) over two flat f64 lists.
+(def- sums ((a (list f64)) (b (list f64)) (d2 f64) (b2 f64)) -> (pair f64 f64)
+  (if (null a)
+    (cons d2 b2)
+    (let ((d (f64- (car a) (car b))))
+      (sums (cdr a) (cdr b) (f64+ d2 (f64* d d)) (f64+ b2 (f64* (car b) (car b)))))))
+
+;; Normwise relative L2 error across two lists of flat output vectors.
+(def- rel-l2 ((xs (list (list f64))) (ys (list (list f64))) (d2 f64) (b2 f64)) -> f64
+  (cond
+    ((not (fx= (length xs) (length ys))) 1.0e30)
+    ((null xs) (let ((e (f64/ (f64sqrt d2) (let ((n (f64sqrt b2))) (if (f64< n 1.0e-12) 1.0e-12 n)))))
+                 (if (f64= e e) e 1.0e30)))
+    ((not (fx= (length (car xs)) (length (car ys)))) 1.0e30)
+    (t (let ((r (sums (car xs) (car ys) d2 b2))) (rel-l2 (cdr xs) (cdr ys) (car r) (cdr r))))))
+
+;; Values of map m at keys ks.
+(def- at-keys ((m any) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
+
+;; Merges map b at keys ks into a.
+(def- merge-into ((a any) (b any) (ks (list str))) -> any
+  (if (null ks) a (merge-into (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+;; Sub-map of m at keys ks.
+(def- pick ((m any) (ks (list str)) (acc any)) -> any
+  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
+
+;; Uploads host tensors at ks into acc.
+(def- upload! ((sess rt/RtSession) (host any) (ks (list str)) (acc any)) -> any (!io !fs !net !try)
+  (if (null ks)
+    acc
+    (upload! sess host (cdr ks) (put acc (car ks) (ok (car ks) (xr/ml-upload-tensor! sess (get host (car ks))))))))
+
+;; Downloads and frees a list of runtime tensors.
+(def- download-all! ((sess rt/RtSession) (ts (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((v (ok "download" (xr/ml-to-host-list! sess (car ts)))))
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (cons v (download-all! sess (cdr ts))))))
+
+;; Current live daemon handle count from INFO active_handles.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
+    (if (null v) -1 v)))
+
+;; Frees a list of realized runtime tensors.
+(def- free-tensors! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((_f (rt/rt-free sess (ten/tensor-rt-handle (car ts)))))
+      (free-tensors! sess (cdr ts)))))
+
+;; Frees every realized tensor in map m.
+(def- free-map! ((sess rt/RtSession) (m any)) -> bool (!io !net !try)
+  (free-tensors! sess (at-keys m (map-keys m))))
+
+;; True when two flat f64 lists are element-for-element equal.
+(def- exact-eq-f64s ((a (list f64)) (b (list f64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (f64= (car a) (car b))) nil)
+    (t (exact-eq-f64s (cdr a) (cdr b)))))
+
+;; True when two lists of flat f64 output vectors are element-for-element equal.
+(def- exact-eq-vecs ((xs (list (list f64))) (ys (list (list f64)))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((not (exact-eq-f64s (car xs) (car ys))) nil)
+    (t (exact-eq-vecs (cdr xs) (cdr ys)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure planner checks + ptxas -v 0-stack / 0-spill / 0-warning certification
+;; ---------------------------------------------------------------------------
+
+;; Assembles one PTX string for arch via ptxas -v and checks 0 stack / 0 spill / 0 warnings.
+(def- ptxas-cert! ((ptxas str) (label str) (ptx str) (dir str) (arch str) (optional bool)) -> bool (!io !fs !exec !try)
+  (let* ((pp (sh/path-join dir (cat label "_" arch ".ptx")))
+         (cp (sh/path-join dir (cat label "_" arch ".cubin")))
+         (_w (check "write ptx" (sh/write-atomic pp ptx 384)))
+         (r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" pp "-o" cp) ""))
+         (txt (cat (at r 1) (at r 2))))
+    (cond
+      ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " label " " arch ": target not supported")))
+      (t (check (cat "ptxas " label " " arch ": " (at r 2)) (fx= 0 (at r 0)))
+         (check (cat "ptxas warning " label " " arch ": " txt) (not (s/contains txt "arning")))
+         (check (cat "ptxas stack/spill " label " " arch ": " txt)
+                (s/contains txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))))
+    t))
+
+;; Builds GirKernel from FzPlan, lowers to PTX for sm_80, and certifies across sm_80/86/90/100.
+(def- certify-plan! ((ptxas (? str)) (dir str) (label str) (root ten/Tensor) (outs (list ten/Tensor))) -> bool (!io !fs !exec !try)
+  (let* ((ctx (fz/fz-use-counts outs))
+         (plan (fz/fz-plan-group root ctx (map))))
+    (if (null plan)
+      (error (cat "CR10 " label ": expected FzPlan"))
+      (let* ((gir (ok (cat label " build-kernel") (fz/fz-build-kernel plan)))
+             (ptx (ok (cat label " emit-ptx") (pe/emit-ptx gir 'sm_80))))
+        (if (null ptxas)
+          (print (cat "[SKIP] ptxas " label ": ptxas not found"))
+          (let ((_a (ptxas-cert! ptxas label ptx dir "sm_80" nil))
+                (_b (ptxas-cert! ptxas label ptx dir "sm_86" nil))
+                (_c (ptxas-cert! ptxas label ptx dir "sm_90" nil))
+                (_d (ptxas-cert! ptxas label ptx dir "sm_100" t)))
+            (print (cat "[PASS] ptxas " label ": 0 stack, 0 spill, 0 warnings across sm_80/86/90"))))
+        t))))
+
+;; Finds ptxas binary via ALIEN_ML_PTXAS, PTXAS, PATH, or standard CUDA toolkit directories.
+(def- find-ptxas () -> (? str) (!io !fs-ro !exec !try)
+  (let ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+        (env2 (sh/getenv "PTXAS"))
+        (p (sh/which "ptxas")))
+    (cond
+      ((and (stringp env1) (fx> (len env1) 0) (sh/exec-p env1)) env1)
+      ((and (stringp env2) (fx> (len env2) 0) (sh/exec-p env2)) env2)
+      ((not (null p)) p)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t nil))))
+
+;; Gate 1: pure bf16_lower / cuda_fuse_lower checks and ptxas certification of paired-u32 kernels.
+(def- gate1-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (check "prec-ok-p" (and (bl/prec-ok-p 'f32) (bl/prec-ok-p 'bf16) (bl/prec-ok-p 'f16)
+                          (bl/prec-ok-p 'bf16-pure) (bl/prec-ok-p 'f16-pure)
+                          (bl/prec-ok-p 'bf16-legacy) (bl/prec-ok-p 'f16-legacy)
+                          (not (bl/prec-ok-p 'i32))))
+  (check "prec-pure-p" (and (bl/prec-pure-p 'bf16) (bl/prec-pure-p 'bf16-pure) (bl/prec-pure-p 'f16-pure)
+                            (not (bl/prec-pure-p 'f32)) (not (bl/prec-pure-p 'bf16-legacy))))
+  (check "prec-legacy-p" (and (bl/prec-legacy-p 'bf16-legacy) (bl/prec-legacy-p 'f16-legacy)
+                              (not (bl/prec-legacy-p 'bf16))))
+  (check "prec-half-dt" (and (eq (bl/prec-half-dt 'bf16-pure) 'bf16) (eq (bl/prec-half-dt 'f16-pure) 'f16)
+                             (eq (bl/prec-half-dt 'f32) 'f32)))
+  ;; Standalone t-cast(x, 'bf16) must remain unfused so native CAST preserves exact NaN payloads.
+  (let* ((x (ten/tensor-from-f32-list '(8 16) (synth-f64s 128 1 nil)))
+         (c (bl/t-to-bf16 x)))
+    (check "standalone cast unfused" (null (fz/fz-plan-group c (fz/fz-use-counts (list c)) (map)))))
+  ;; mtml-pack-params produces all stacked keys with expected shapes.
+  (let* ((mp (bl/init-mtml 7 8 16 12 8 4 2))
+         (pk (bl/mtml-pack-params mp 4 2)))
+    (check "mtml-pack experts.w shape" (equal (ten/tensor-shape (get pk "experts.w")) '(48 16)))
+    (check "mtml-pack gates.w shape" (equal (ten/tensor-shape (get pk "gates.w")) '(8 16)))
+    (check "mtml-pack towers.0.w shape" (equal (ten/tensor-shape (get pk "towers.0.w")) '(2 8 12)))
+    (check "mtml-pack towers.1.w shape" (equal (ten/tensor-shape (get pk "towers.1.w")) '(2 1 8))))
+  ;; Certify 5 representative paired-u32 16-bit kernels via ptxas -v.
+  (let* ((ptxas (find-ptxas))
+         (xh (bl/t-to-bf16 (ten/tensor-from-f32-list '(16 32) (synth-f64s 512 2 nil))))
+         (b32 (ten/tensor-from-f32-list '(32) (synth-f64s 32 3 nil)))
+         (k-epi (bl/t-to-bf16 (ops/t-relu (ops/t-add (bl/t-to-f32 xh) b32))))
+         (xf16 (bl/t-to-f16 (ten/tensor-from-f32-list '(16 32) (synth-f64s 512 4 nil))))
+         (res (ten/tensor-from-f32-list '(16 32) (synth-f64s 512 5 nil)))
+         (k-f16 (bl/t-to-f16 (ops/t-add (ops/t-silu (ops/t-add (bl/t-to-f32 xf16) b32)) res)))
+         (dy (bl/t-to-bf16 (ten/tensor-from-f32-list '(16 32) (synth-f64s 512 6 nil))))
+         (z0 (ten/tensor-full '(16 32) 'bf16 0.0))
+         (k-bwd (ops/t-where (ops/t-le xh z0) z0 dy))
+         (x3 (bl/t-to-bf16 (ten/tensor-from-f32-list '(4 8 16) (synth-f64s 512 7 nil))))
+         (k-tr (ten/t-transpose x3 0 1))
+         (mid (ops/t-add (bl/t-to-f32 xh) b32))
+         (k-multi (bl/t-to-bf16 (ops/t-relu mid))))
+    (certify-plan! ptxas dir "bf16_bias_relu" k-epi (list k-epi))
+    (certify-plan! ptxas dir "f16_bias_silu_res" k-f16 (list k-f16))
+    (certify-plan! ptxas dir "bf16_relu_bwd" k-bwd (list k-bwd))
+    (certify-plan! ptxas dir "bf16_transpose_view" k-tr (list k-tr))
+    (certify-plan! ptxas dir "bf16_multi_stored" k-multi (list k-multi mid))
+    (if (null ptxas)
+      (print "[SKIP] Gate 1 ptxas certification: ptxas not found (pure checks passed without ptxas)")
+      (print "[PASS] Gate 1: pure checks + ptxas 0-stack/0-spill/0-warning certification")))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: CPU daemon parity (DLRM, MTML unpacked+packed, Session in bf16-pure / f16-pure)
+;; ---------------------------------------------------------------------------
+
+;; Runs outputs through either ml-plan-compile!/ml-plan-run! or ml-run! and downloads them.
+(def- eval-outs! ((sess rt/RtSession) (label str) (ins (list ten/Tensor)) (outs (list ten/Tensor))
+                  (use-plan bool)) -> (list (list f64)) (!io !fs !fs-ro !net !try)
+  (if use-plan
+    (let* ((pl (ok (cat label " plan-compile") (xr/ml-plan-compile! sess ins outs)))
+           (res (download-all! sess (ok (cat label " plan-run") (xr/ml-plan-run! sess pl ins nil)))))
+      (xr/ml-plan-free! sess pl)
+      res)
+    (download-all! sess (ok (cat label " run") (xr/ml-run! sess outs nil)))))
+
+;; Runs infer + train parity check on one session (CPU or CUDA) for a small model graph.
+(def- check-model-parity! ((sess rt/RtSession) (label str) (m any) (pkeys (list str)) (prec sym)
+                           (infer-fn (fn (sym any) (list ten/Tensor)))
+                           (loss-fn (fn (sym any) ten/Tensor))
+                           (use-plan bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (at-keys m (map-keys m)))
+         (i-f32 (eval-outs! sess label ins (funcall infer-fn 'f32 m) use-plan))
+         (i-lp (eval-outs! sess label ins (funcall infer-fn prec m) use-plan))
+         (ie (rel-l2 i-lp i-f32 0.0 0.0))
+         (_ci (check (cat label " infer err=" (str ie)) (f64< ie 3.0e-2)))
+         (vg-f32 (ag/value-and-grad (lambda (q) (funcall loss-fn 'f32 (merge-into m q pkeys))) (pick m pkeys (map))))
+         (vg-lp (ag/value-and-grad (lambda (q) (funcall loss-fn prec (merge-into m q pkeys))) (pick m pkeys (map))))
+         (t-f32 (eval-outs! sess label ins (cons (car vg-f32) (at-keys (cdr vg-f32) pkeys)) use-plan))
+         (t-lp (eval-outs! sess label ins (cons (car vg-lp) (at-keys (cdr vg-lp) pkeys)) use-plan))
+         (le (rel-l2 (list (car t-lp)) (list (car t-f32)) 0.0 0.0))
+         (ge (rel-l2 (cdr t-lp) (cdr t-f32) 0.0 0.0)))
+    (check (cat label " loss err=" (str le) " grad err=" (str ge)) (and (f64< le 3.0e-2) (f64< ge 1.0e-1)))
+    t))
+
+;; Casts every bias tensor (key ending in ".b") in map m to dt, returning a new realized map (caller frees bias handles).
+(def- cast-biases! ((sess rt/RtSession) (m any) (ks (list str)) (dt sym) (acc any) (new-hs (list ten/Tensor)))
+  -> (pair any (list ten/Tensor)) (!io !fs !net !try)
+  (if (null ks)
+    (cons acc new-hs)
+    (let* ((k (car ks))
+           (v (get m k)))
+      (if (s/ends-with k ".b")
+        (let ((vh (car (ok (cat "cast bias " k) (xr/ml-run! sess (list (bl/t-to v dt)) nil)))))
+          (cast-biases! sess m (cdr ks) dt (put acc k vh) (cons vh new-hs)))
+        (cast-biases! sess m (cdr ks) dt (put acc k v) new-hs)))))
+
+;; Verifies 16-bit bias compatibility (M2): prec-linear-keep, prec-mlp-fwd-keep, and mtml-forward accept bf16/f16 biases.
+(def- check-half-biases! ((sess rt/RtSession) (tag str) (m any) (use-plan bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins-f32 (at-keys m (map-keys m)))
+         (ref (eval-outs! sess (cat tag " bias-ref") ins-f32 (bl/mtml-forward 'f32 m 4 2 (get m "a.x")) use-plan))
+         (cb (cast-biases! sess m (map-keys m) 'bf16 (map) nil))
+         (mb (car cb))
+         (bhs (cdr cb))
+         (ins-b (at-keys mb (map-keys mb)))
+         (got (eval-outs! sess (cat tag " bf16-bias") ins-b (bl/mtml-forward 'bf16-pure mb 4 2 (get mb "a.x")) use-plan))
+         (e (rel-l2 got ref 0.0 0.0)))
+    (free-tensors! sess bhs)
+    (check (cat tag " mtml bf16-bias err=" (str e)) (f64< e 3.0e-2))
+    ;; Also check prec-linear-keep directly with f16 bias.
+    (let* ((xh (car (ok "f16 x" (xr/ml-run! sess (list (bl/t-to-f16 (get m "a.x"))) nil))))
+           (wh (car (ok "f16 w" (xr/ml-run! sess (list (bl/t-to-f16 (get m "bottom.0.w"))) nil))))
+           (bh (car (ok "f16 b" (xr/ml-run! sess (list (bl/t-to-f16 (get m "bottom.0.b"))) nil))))
+           (out (eval-outs! sess (cat tag " f16-bias-lin") (list xh wh bh)
+                            (list (bl/t-to-f32 (bl/prec-linear-keep 'f16-pure xh wh bh))) use-plan))
+           (ref-lin (eval-outs! sess (cat tag " f32-bias-lin") (list (get m "a.x") (get m "bottom.0.w") (get m "bottom.0.b"))
+                                (list (ops/t-linear (get m "a.x") (get m "bottom.0.w") (get m "bottom.0.b"))) use-plan))
+           (el (rel-l2 out ref-lin 0.0 0.0)))
+      (free-tensors! sess (list xh wh bh))
+      (check (cat tag " prec-linear-keep f16-bias err=" (str el)) (f64< el 3.0e-2))
+      t)))
+
+;; Runs small DLRM, MTML (unpacked + packed + batched-vs-loop + 16-bit biases), and Session parity checks on sess.
+(def- run-models-gate! ((sess rt/RtSession) (tag str) (use-plan bool)) -> bool (!io !fs !fs-ro !net !try)
+  ;; DLRM
+  (let* ((b 8) (nt 2) (r 16) (d 8)
+         (cfg (rec/make-dlrmcfg 6 d '("t0" "t1") '(1 1) (list 16 d) '(16 8 1) 'sum))
+         (dense (get (rec/init-dlrm cfg '(11 . 12)) "dense"))
+         (host (merge-into (put (put (put (put (put (put (map) "a.w" (ten/tensor-from-f32-list (list (fx* nt r) d) (synth-f64s (fx* (fx* nt r) d) 13 nil)))
+                                                    "a.ro" (ten/tensor-from-i64-list (list (fx+ nt 1)) (ramp (fx+ nt 1) r nil)))
+                                               "a.idx" (ten/tensor-from-i64-list (list (fx* 2 (fx* nt b))) (synth-ids (fx* 2 (fx* nt b)) r 14 nil)))
+                                          "a.bo" (ten/tensor-from-i64-list (list (fx+ 1 (fx* nt b))) (ramp (fx+ 1 (fx* nt b)) 2 nil)))
+                                     "a.x" (ten/tensor-from-f32-list (list b 6) (synth-f64s (fx* b 6) 15 nil)))
+                                "a.y" (ten/tensor-from-f32-list (list b 1) (synth-labels b 16 nil)))
+                           dense (map-keys dense)))
+         (m (upload! sess host (map-keys host) (map))))
+    (check-model-parity! sess (cat tag " dlrm bf16-pure") m (map-keys dense) 'bf16-pure
+                         (lambda (p q) (list (bl/dlrm-forward p cfg q (get q "a.w") (get q "a.ro") (get q "a.idx") (get q "a.bo") (get q "a.x"))))
+                         (lambda (p q) (bl/dlrm-loss p cfg q (get q "a.w") (get q "a.ro") (get q "a.idx") (get q "a.bo") (get q "a.x") (get q "a.y")))
+                         use-plan)
+    (free-map! sess m))
+  ;; MTML (unpacked + packed + f32 batched-vs-loop + 16-bit biases)
+  (let* ((b 8)
+         (mp (bl/init-mtml 21 8 16 12 8 4 2))
+         (host (put (put mp "a.x" (ten/tensor-from-f32-list (list b 8) (synth-f64s (fx* b 8) 22 nil)))
+                    "a.y" (ten/tensor-from-f32-list (list b 2) (synth-labels (fx* b 2) 23 nil))))
+         (m (upload! sess host (map-keys host) (map))))
+    (check-model-parity! sess (cat tag " mtml unpacked bf16-pure") m (map-keys mp) 'bf16-pure
+                         (lambda (p q) (bl/mtml-forward p q 4 2 (get q "a.x")))
+                         (lambda (p q) (bl/mtml-loss p q 4 2 (get q "a.x") (get q "a.y")))
+                         use-plan)
+    (check-model-parity! sess (cat tag " mtml unpacked f16-pure") m (map-keys mp) 'f16-pure
+                         (lambda (p q) (bl/mtml-forward p q 4 2 (get q "a.x")))
+                         (lambda (p q) (bl/mtml-loss p q 4 2 (get q "a.x") (get q "a.y")))
+                         use-plan)
+    ;; f32 batched MMoE vs per-expert loop equivalence (<= 1e-6).
+    (let* ((ins (at-keys m (map-keys m)))
+           (f32-loop (eval-outs! sess (cat tag " mtml f32-loop") ins (bl/mtml-forward 'f32 m 4 2 (get m "a.x")) use-plan))
+           (f32-bat (eval-outs! sess (cat tag " mtml f32-batched") ins (bl/mtml-forward-batched 'f32 m 4 2 (get m "a.x")) use-plan))
+           (be (rel-l2 f32-bat f32-loop 0.0 0.0)))
+      (check (cat tag " mtml f32 batched vs loop err=" (str be)) (f64< be 1.0e-6)))
+    ;; 16-bit bias compatibility check.
+    (check-half-biases! sess tag m use-plan)
+    ;; Packed MTML infer vs unpacked FP32 golden
+    (let* ((pk-lazy (bl/mtml-pack-params m 4 2))
+           (pk-ks (map-keys pk-lazy))
+           (pk-outs (ok "pack realize" (xr/ml-run! sess (at-keys pk-lazy pk-ks) nil)))
+           (mpk (put (zip-into-map pk-ks pk-outs (map)) "a.x" (get m "a.x")))
+           (i-f32 (download-all! sess (ok "mtml f32" (xr/ml-run! sess (bl/mtml-forward 'f32 m 4 2 (get m "a.x")) nil))))
+           (i-pk (download-all! sess (ok "mtml packed" (xr/ml-run! sess (bl/mtml-forward 'bf16-pure mpk 4 2 (get mpk "a.x")) nil))))
+           (pe (rel-l2 i-pk i-f32 0.0 0.0)))
+      (free-tensors! sess pk-outs)
+      (check (cat tag " mtml packed infer err=" (str pe)) (f64< pe 3.0e-2)))
+    (free-map! sess m))
+  ;; Session Ranker
+  (let* ((b 4) (sl 8) (v 32)
+         (sp (bl/init-session 31 v sl 16 4 16))
+         (host (put (put (put sp "a.ids" (ten/tensor-from-i64-list (list b sl) (synth-ids (fx* b sl) v 32 nil)))
+                         "a.u" (ten/tensor-from-f32-list (list b 4) (synth-f64s (fx* b 4) 33 nil)))
+                    "a.y" (ten/tensor-from-f32-list (list b 1) (synth-labels b 34 nil))))
+         (m (upload! sess host (map-keys host) (map))))
+    (check-model-parity! sess (cat tag " session bf16-pure") m (map-keys sp) 'bf16-pure
+                         (lambda (p q) (list (bl/session-forward p q (get q "a.ids") (get q "a.u"))))
+                         (lambda (p q) (bl/session-loss p q (get q "a.ids") (get q "a.u") (get q "a.y")))
+                         use-plan)
+    (free-map! sess m))
+  t)
+
+;; Inserts ks -> xs into acc.
+(def- zip-into-map ((ks (list str)) (xs (list ten/Tensor)) (acc any)) -> any
+  (if (null ks) acc (zip-into-map (cdr ks) (cdr xs) (put acc (car ks) (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Live CUDA paired-u32 odd/even lengths, CAST reduction, and PLAN_RUN CGRAPH
+;; ---------------------------------------------------------------------------
+
+;; Verifies paired-u32 bf16/f16 fused epilogue on length n (even and odd) matches CPU exactly and frees all handles.
+(def- check-fused-len! ((cpu rt/RtSession) (gpu rt/RtSession) (n i64) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (synth-f64s n (fx+ 50 n) nil))
+         (bs (synth-f64s n (fx+ 70 n) nil))
+         (tx (ten/tensor-from-f32-list (list n) xs))
+         (tb (ten/tensor-from-f32-list (list n) bs))
+         (cx (ok "cpu up x" (xr/ml-upload-tensor! cpu tx)))
+         (cb (ok "cpu up b" (xr/ml-upload-tensor! cpu tb)))
+         (gx (ok "gpu up x" (xr/ml-upload-tensor! gpu tx)))
+         (gb (ok "gpu up b" (xr/ml-upload-tensor! gpu tb)))
+         (cxh (car (ok "cpu cast" (xr/ml-run! cpu (list (bl/t-to cx dt)) nil))))
+         (gxh (car (ok "gpu cast" (xr/ml-run! gpu (list (bl/t-to gx dt)) nil))))
+         ;; Fused chain: bf16/f16 -> f32 + bias -> relu -> bf16/f16
+         (co (bl/t-to (ops/t-relu (ops/t-add (bl/t-to-f32 cxh) cb)) dt))
+         (go (bl/t-to (ops/t-relu (ops/t-add (bl/t-to-f32 gxh) gb)) dt))
+         (cv (download-all! cpu (ok "cpu run" (xr/ml-run! cpu (list co) nil))))
+         (pl (ok "gpu plan" (xr/ml-plan-compile! gpu (list gxh gb) (list go))))
+         (gv (download-all! gpu (ok "gpu run" (xr/ml-plan-run! gpu pl (list gxh gb) nil)))))
+    (xr/ml-plan-free! gpu pl)
+    (free-tensors! cpu (list cx cb cxh))
+    (free-tensors! gpu (list gx gb gxh))
+    (check (cat "paired-u32 " (str dt) " n=" (str n) " exact parity") (exact-eq-vecs gv cv))
+    t))
+
+;; Executes bf16 strided transpose (plan-half-view), relu backward (where + bf16 const), row broadcast,
+;; and odd-offset slice on GPU PLAN_RUN vs CPU, asserting exact equality and zero leaked handles.
+(def- check-half-views-and-bwd! ((cpu rt/RtSession) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  ;; 1. bf16 strided transpose (4, 8, 16) -> transpose(0, 1) via plan-half-view
+  (let* ((t3 (ten/tensor-from-f32-list '(4 8 16) (synth-f64s 512 91 nil)))
+         (cx (ok "tr cpu x" (xr/ml-upload-tensor! cpu t3)))
+         (gx (ok "tr gpu x" (xr/ml-upload-tensor! gpu t3)))
+         (cxh (car (ok "tr cpu h" (xr/ml-run! cpu (list (bl/t-to-bf16 cx)) nil))))
+         (gxh (car (ok "tr gpu h" (xr/ml-run! gpu (list (bl/t-to-bf16 gx)) nil))))
+         (cv (download-all! cpu (ok "tr cpu run" (xr/ml-run! cpu (list (ten/t-transpose cxh 0 1)) nil))))
+         (pl (ok "tr gpu plan" (xr/ml-plan-compile! gpu (list gxh) (list (ten/t-transpose gxh 0 1)))))
+         (gv (download-all! gpu (ok "tr gpu run" (xr/ml-plan-run! gpu pl (list gxh) nil)))))
+    (xr/ml-plan-free! gpu pl)
+    (free-tensors! cpu (list cx cxh))
+    (free-tensors! gpu (list gx gxh))
+    (check "bf16 strided transpose PLAN_RUN exact parity" (exact-eq-vecs gv cv)))
+  ;; 2. bf16 relu backward (where + bf16 scalar const)
+  (let* ((tx (ten/tensor-from-f32-list '(7 19) (synth-f64s 133 92 nil)))
+         (tdy (ten/tensor-from-f32-list '(7 19) (synth-f64s 133 93 nil)))
+         (cx (ok "rb cpu x" (xr/ml-upload-tensor! cpu tx)))
+         (cdy (ok "rb cpu dy" (xr/ml-upload-tensor! cpu tdy)))
+         (gx (ok "rb gpu x" (xr/ml-upload-tensor! gpu tx)))
+         (gdy (ok "rb gpu dy" (xr/ml-upload-tensor! gpu tdy)))
+         (cxh (car (ok "rb cpu xh" (xr/ml-run! cpu (list (bl/t-to-bf16 cx)) nil))))
+         (cdyh (car (ok "rb cpu dyh" (xr/ml-run! cpu (list (bl/t-to-bf16 cdy)) nil))))
+         (gxh (car (ok "rb gpu xh" (xr/ml-run! gpu (list (bl/t-to-bf16 gx)) nil))))
+         (gdyh (car (ok "rb gpu dyh" (xr/ml-run! gpu (list (bl/t-to-bf16 gdy)) nil))))
+         (z0 (ten/tensor-full '(7 19) 'bf16 0.0))
+         (cv (download-all! cpu (ok "rb cpu run" (xr/ml-run! cpu (list (ops/t-where (ops/t-le cxh z0) z0 cdyh)) nil))))
+         (pl (ok "rb gpu plan" (xr/ml-plan-compile! gpu (list gxh gdyh) (list (ops/t-where (ops/t-le gxh z0) z0 gdyh)))))
+         (gv (download-all! gpu (ok "rb gpu run" (xr/ml-plan-run! gpu pl (list gxh gdyh) nil)))))
+    (xr/ml-plan-free! gpu pl)
+    (free-tensors! cpu (list cx cdy cxh cdyh))
+    (free-tensors! gpu (list gx gdy gxh gdyh))
+    (check "bf16 relu backward PLAN_RUN exact parity" (exact-eq-vecs gv cv)))
+  ;; 3. bf16 row broadcast (3, 17) + (17) and odd-offset slice x[1:]
+  (let* ((ta (ten/tensor-from-f32-list '(3 17) (synth-f64s 51 94 nil)))
+         (tb (ten/tensor-from-f32-list '(17) (synth-f64s 17 95 nil)))
+         (ca (ok "bc cpu a" (xr/ml-upload-tensor! cpu ta)))
+         (cb (ok "bc cpu b" (xr/ml-upload-tensor! cpu tb)))
+         (ga (ok "bc gpu a" (xr/ml-upload-tensor! gpu ta)))
+         (gb (ok "bc gpu b" (xr/ml-upload-tensor! gpu tb)))
+         (cah (car (ok "bc cpu ah" (xr/ml-run! cpu (list (bl/t-to-bf16 ca)) nil))))
+         (cbh (car (ok "bc cpu bh" (xr/ml-run! cpu (list (bl/t-to-bf16 cb)) nil))))
+         (gah (car (ok "bc gpu ah" (xr/ml-run! gpu (list (bl/t-to-bf16 ga)) nil))))
+         (gbh (car (ok "bc gpu bh" (xr/ml-run! gpu (list (bl/t-to-bf16 gb)) nil))))
+         (co-bc (ops/t-add cah cbh))
+         (go-bc (ops/t-add gah gbh))
+         (co-sl (ops/t-relu (ten/t-slice cbh 0 1 17)))
+         (go-sl (ops/t-relu (ten/t-slice gbh 0 1 17)))
+         (cv (download-all! cpu (ok "bc/sl cpu run" (xr/ml-run! cpu (list co-bc co-sl) nil))))
+         (pl (ok "bc/sl gpu plan" (xr/ml-plan-compile! gpu (list gah gbh) (list go-bc go-sl))))
+         (gv (download-all! gpu (ok "bc/sl gpu run" (xr/ml-plan-run! gpu pl (list gah gbh) nil)))))
+    (xr/ml-plan-free! gpu pl)
+    (free-tensors! cpu (list ca cb cah cbh))
+    (free-tensors! gpu (list ga gb gah gbh))
+    (check "bf16 broadcast + odd-offset slice PLAN_RUN exact parity" (exact-eq-vecs gv cv)))
+  t)
+
+;; Verifies >= 70% CAST op reduction on MTML ('bf16-legacy vs packed 'bf16-pure) in compiled CUDA plans.
+(def- check-cast-reduction! ((gpu rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((b 16)
+         (mp (bl/init-mtml 41 16 32 24 16 8 4))
+         (host (put mp "a.x" (ten/tensor-from-f32-list (list b 16) (synth-f64s (fx* b 16) 42 nil))))
+         (m (upload! gpu host (map-keys host) (map)))
+         (pk-lazy (bl/mtml-pack-params m 8 4))
+         (pk-ks (map-keys pk-lazy))
+         (pk-outs (ok "cast-red pack" (xr/ml-run! gpu (at-keys pk-lazy pk-ks) nil)))
+         (mpk (put (zip-into-map pk-ks pk-outs (map)) "a.x" (get m "a.x")))
+         (pl-leg (ok "cast-red legacy plan" (xr/ml-plan-compile! gpu (at-keys m (map-keys m)) (bl/mtml-forward 'bf16-legacy m 8 4 (get m "a.x")))))
+         (pl-pure (ok "cast-red pure plan" (xr/ml-plan-compile! gpu (at-keys mpk (map-keys mpk)) (bl/mtml-forward 'bf16-pure mpk 8 4 (get mpk "a.x")))))
+         (c-leg (xr/rtplan-n-casts pl-leg))
+         (c-pure (xr/rtplan-n-casts pl-pure))
+         (pct (if (fx> c-leg 0) (fx/ (fx* (fx- c-leg c-pure) 100) c-leg) 0)))
+    (xr/ml-plan-free! gpu pl-leg)
+    (xr/ml-plan-free! gpu pl-pure)
+    (free-tensors! gpu pk-outs)
+    (free-map! gpu m)
+    (check (cat "MTML CAST reduction >= 70% (legacy=" (str c-leg) " pure=" (str c-pure) " red=" (str pct) "%)")
+           (and (fx> c-leg 0) (fx>= (fx* (fx- c-leg c-pure) 100) (fx* c-leg 70))))
+    (print (cat "[PASS] Gate 3 CAST reduction: MTML legacy=" (str c-leg) " -> pure=" (str c-pure) " (" (str pct) "% reduction >= 70%)"))
+    t))
+
+;; Tests paired-u32 fused kernels across even and odd lengths for both bf16 and f16.
+(def- check-lengths-loop! ((cpu rt/RtSession) (gpu rt/RtSession) (ns (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ns)
+    t
+    (let ((_a (check-fused-len! cpu gpu (car ns) 'bf16))
+          (_b (check-fused-len! cpu gpu (car ns) 'f16)))
+      (check-lengths-loop! cpu gpu (cdr ns)))))
+
+;; Writes a launcher wrapper exporting env before executing the daemon binary.
+(def- launcher! ((dir str) (bin str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cr10-test")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Resolves ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr10-test"))
+         (_g1 (gate1-pure! dir))
+         (bin (daemon))
+         (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (l0c (live cpu))
+         (_g2 (run-models-gate! cpu "CPU" nil)))
+    (check (cat "Gate 2 CPU handle leak " (str l0c) " -> " (str (live cpu))) (fx= l0c (live cpu)))
+    (print "[PASS] Gate 2: CPU daemon DLRM / MTML (unpacked+packed+batched-vs-loop+16-bit-bias) / Session parity (0 leaks)")
+    (let ((gpu-r (rt/rt-start (launcher! dir bin "ALIEN_ML_PLAN_CGRAPH=1") "cuda")))
+      (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+        (print "[SKIP] Gate 3 (CUDA GPU): CUDA daemon unavailable")
+        (let* ((gpu (cdr gpu-r))
+               (l0g (live gpu))
+               (_len (check-lengths-loop! cpu gpu '(1 2 3 16 17 129 1024)))
+               (_vb (check-half-views-and-bwd! cpu gpu))
+               (_cr (check-cast-reduction! gpu))
+               (_gm (run-models-gate! gpu "GPU-PLAN" t))
+               (l1c (live cpu))
+               (l1g (live gpu)))
+          (rt/rt-stop gpu)
+          (check (cat "Gate 3 CPU handle leak " (str l0c) " -> " (str l1c)) (fx= l0c l1c))
+          (check (cat "Gate 3 GPU handle leak " (str l0g) " -> " (str l1g)) (fx= l0g l1g))
+          (print "[PASS] Gate 3: CUDA paired-u32 exact odd/even + views/bwd + CAST reduction + PLAN_RUN CGRAPH parity (0 leaks)"))))
+    (rt/rt-stop cpu)
+    (sh/rm-rf dir)
+    (print "M13_CR10_BF16_PURE_FUSION_TEST_PASS")
+    0))

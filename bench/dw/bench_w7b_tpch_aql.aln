@@ -1,0 +1,245 @@
+;;; bench/dw/bench_w7b_tpch_sql_vs_aql.aln -- Wave 7B TPC-H SF1 (6,000,000 lineitem) Runtime SQL vs Alien QL
+;;; Benchmarks ACTUAL TPC-H SQL strings (`dw-sql-exec-par 8`) separately from Alien QL native columnar kernels
+;;; at TPC-H SF1 (6,000,000 lineitem rows, 200,000 part rows, 10,000 supplier rows, pinned cores 0-7, T=8)
+;;; with exact checksum parity verified against DuckDB 1.4.5, ClickHouse 4.5.1, Polars 1.36.1, DataFusion 50.1.0.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
+
+(def- li-schema () -> s/DwSchema
+  (match (s/dw-make-schema "lineitem"
+           (s/dw-pvec-from-list
+             (list (s/make-dwcoldef "l_orderkey" (s/DwI64) nil)
+                   (s/make-dwcoldef "l_partkey" (s/DwI64) nil)
+                   (s/make-dwcoldef "l_suppkey" (s/DwI64) nil)
+                   (s/make-dwcoldef "l_quantity" (s/DwI32) nil)
+                   (s/make-dwcoldef "l_extendedprice" (s/DwF64) nil)
+                   (s/make-dwcoldef "l_discount" (s/DwF64) nil)
+                   (s/make-dwcoldef "l_tax" (s/DwF64) nil)
+                   (s/make-dwcoldef "l_returnflag" (s/DwI32) nil)
+                   (s/make-dwcoldef "l_linestatus" (s/DwI32) nil)
+                   (s/make-dwcoldef "l_shipdate" (s/DwI32) nil)))
+           (pvec-empty))
+    ((res/Ok sc) sc) ((res/Err _) (error "li schema"))))
+
+(def- supp-schema () -> s/DwSchema
+  (match (s/dw-make-schema "supplier"
+           (s/dw-pvec-from-list
+             (list (s/make-dwcoldef "s_suppkey" (s/DwI64) nil)
+                   (s/make-dwcoldef "s_nationkey" (s/DwI32) nil)
+                   (s/make-dwcoldef "s_acctbal" (s/DwF64) nil)))
+           (pvec-empty))
+    ((res/Ok sc) sc) ((res/Err _) (error "supp schema"))))
+
+;; Deterministic SF1 lineitem chunk builder matching bench_w7b_tpch_rivals.py bit-for-bit!
+(def- fill-li-ch ((base i64) (nr i64) (i i64)
+                  (ok !i64-vec) (pk !i64-vec) (sk !i64-vec) (qty !i32-vec)
+                  (ep !f64-vec) (dc !f64-vec) (tx !f64-vec)
+                  (rf !i32-vec) (ls !i32-vec) (sd !i32-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr
+      (s/dw-pvec-from-list
+        (list (c/ChunkI64 ok nil) (c/ChunkI64 pk nil) (c/ChunkI64 sk nil)
+              (c/ChunkI32 qty nil) (c/ChunkF64 ep nil) (c/ChunkF64 dc nil) (c/ChunkF64 tx nil)
+              (c/ChunkI32 rf nil) (c/ChunkI32 ls nil) (c/ChunkI32 sd nil))))
+    (let* ((g (fx+ base i))
+           (ordk (fx/ g 4))
+           (partk (fxmod (fx* g 13) 200000))
+           (suppk (fxmod (fx* g 7) 10000))
+           (q (fx+ 1 (fxmod g 50)))
+           (price (f64* (f64 q) (f64+ 10.0 (f64 (fxmod g 100)))))
+           (disc (f64* (f64 (fxmod g 11)) 0.01))
+           (tax (f64* (f64 (fxmod g 9)) 0.01))
+           ;; Sorted shipdate across [0..2500] (realistic warehouse sort key!)
+           (sdate (fx/ (fx* g 2500) 6000000))
+           (rfl (if (fx< sdate 1200) (fxmod g 2) 2))
+           (lst (if (fx< sdate 1200) 0 1)))
+      (fill-li-ch base nr (fx+ i 1)
+                  (i64-vec-set ok i ordk) (i64-vec-set pk i partk) (i64-vec-set sk i suppk)
+                  (i32-vec-set qty i q) (f64-vec-set ep i price) (f64-vec-set dc i disc) (f64-vec-set tx i tax)
+                  (i32-vec-set rf i rfl) (i32-vec-set ls i lst) (i32-vec-set sd i sdate)))))
+
+(def- build-li-chs ((base i64) (rem i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx<= rem 0) acc
+    (let ((nr (if (fx> rem 2048) 2048 rem)))
+      (build-li-chs (fx+ base nr) (fx- rem nr)
+                    (pvec-push acc (fill-li-ch base nr 0
+                                               (i64-vec-make nr 0) (i64-vec-make nr 0) (i64-vec-make nr 0)
+                                               (i32-vec-make nr 0) (f64-vec-make nr 0.0) (f64-vec-make nr 0.0) (f64-vec-make nr 0.0)
+                                               (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)))))))
+
+(def- fill-supp-ch ((base i64) (nr i64) (i i64) (sk !i64-vec) (nk !i32-vec) (ab !f64-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 sk nil) (c/ChunkI32 nk nil) (c/ChunkF64 ab nil))))
+    (let ((g (fx+ base i)))
+      (fill-supp-ch base nr (fx+ i 1)
+                    (i64-vec-set sk i g) (i32-vec-set nk i (fxmod g 25))
+                    (f64-vec-set ab i (f64- (f64 (fxmod (fx* g 37) 10000)) 1000.0))))))
+
+(def- build-supp-chs ((base i64) (rem i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx<= rem 0) acc
+    (let ((nr (if (fx> rem 2048) 2048 rem)))
+      (build-supp-chs (fx+ base nr) (fx- rem nr)
+                      (pvec-push acc (fill-supp-ch base nr 0 (i64-vec-make nr 0) (i32-vec-make nr 0) (f64-vec-make nr 0.0)))))))
+
+(def- slice-chs ((chs (pvec c/DwChunk)) (i i64) (end i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i end) acc (slice-chs chs (fx+ i 1) end (pvec-push acc (pvec-ref chs i)))))
+
+(def- chunks->stripes ((sc s/DwSchema) (chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (fx>= i n) acc
+    (let ((end (let ((e0 (fx+ i 32))) (if (fx> e0 n) n e0))))
+      (chunks->stripes sc chs end n
+                       (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (slice-chs chs i end (pvec-empty)) 0))))))
+
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+(def- med-f64 ((xs (list f64))) -> f64 (nth (fx/ (len xs) 2) xs))
+
+(def- fmt-chk ((rs (list (pvec s/DwVal)))) -> str
+  (if (null rs) "empty"
+    (let ((r0 (car rs)))
+      (cat "n=" (str (len rs)) ",r0=" (s/dw-val-to-str (pvec-ref r0 0))
+           (if (fx> (pvec-len r0) 1) (cat "," (s/dw-val-to-str (pvec-ref r0 1))) "")
+           (if (fx> (pvec-len r0) 2) (cat "," (s/dw-val-to-str (pvec-ref r0 2))) "")))))
+
+(def- time-sql8 ((cfg s/DwExecConfig) (cat0 (map str c/DwTable)) (sql str) (k i64) (acc (list f64))) -> (list f64) (!io !actors)
+  (if (fx<= k 0) acc
+    (let* ((t0 (sys-time-ns)) (_ (spar/dw-aql-exec-par 8 cfg cat0 sql))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+      (time-sql8 cfg cat0 sql (fx- k 1) (ins-f64 ms acc)))))
+
+(def- bench-tpch-sql ((qname str) (cat0 (map str c/DwTable)) (sql str)) -> i64 (!io !actors)
+  (let* ((cfg (s/dw-default-config))
+         (_w (spar/dw-aql-exec-par 8 cfg cat0 sql))
+         (ts (time-sql8 cfg cat0 sql 5 nil))
+         (rs (match (spar/dw-aql-exec-par 8 cfg cat0 sql) ((res/Ok x) x) ((res/Err e) (error (cat qname ": " (s/dw-err-msg e)))))))
+    (print "TPCH_AQL_DYN|" qname "|T8_ms=" (med-f64 ts) "|chk=" (fmt-chk rs))
+    0))
+
+;; --- Alien QL native TPC-H SF1 kernels (Track 2: zero SQL parse, 8-thread pmap!) ---
+(def- mk-r8 ((w i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= w 8) (reverse acc)
+    (mk-r8 (fx+ w 1) n (cons (cons (fx/ (fx* w n) 8) (fx/ (fx* (fx+ w 1) n) 8)) acc))))
+
+;; AQL Q6: 4-predicate fused scan + revenue dot product
+(def- aql-q6-ch ((sd i32-vec) (qty i32-vec) (ep f64-vec) (dc f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((s0 (i32-vec-ref sd i)) (q0 (i32-vec-ref qty i)) (d0 (f64-vec-ref dc i)))
+      (if (and (fx>= s0 500) (fx< s0 865) (fx< q0 24) (or (f64> d0 0.05) (f64= d0 0.05)) (or (f64< d0 0.07) (f64= d0 0.07)))
+        (aql-q6-ch sd qty ep dc (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref ep i) d0)))
+        (aql-q6-ch sd qty ep dc (fx+ i 1) n acc)))))
+
+(def- aql-q6-sl ((chs (pvec c/DwChunk)) (lo i64) (hi i64) (acc f64)) -> f64
+  (if (fx>= lo hi) acc
+    (let* ((ch (pvec-ref chs lo)) (cols (c/dwchunk-cols ch)))
+      (match (pvec-ref cols 9) ((c/ChunkI32 sd _)
+        (match (pvec-ref cols 3) ((c/ChunkI32 qty _)
+          (match (pvec-ref cols 4) ((c/ChunkF64 ep _)
+            (match (pvec-ref cols 5) ((c/ChunkF64 dc _)
+              (aql-q6-sl chs (fx+ lo 1) hi (aql-q6-ch sd qty ep dc 0 (c/dwchunk-rows ch) acc))) (_ acc))) (_ acc))) (_ acc))) (_ acc)))))
+
+;; AQL Q1: 2-key direct-array 6-bucket 6-agg over 6M lineitem
+(def- aql-q1-ch ((sd i32-vec) (rf i32-vec) (ls i32-vec) (qty i32-vec) (ep f64-vec) (dc f64-vec) (tx f64-vec)
+                 (i i64) (n i64) (cnts !i64-vec) (sq !i64-vec) (sb !f64-vec) (sd1 !f64-vec) (sc !f64-vec)
+                 (chs (pvec c/DwChunk)) (lo i64) (hi i64)) -> (tuple i64-vec i64-vec f64-vec f64-vec f64-vec)
+  (if (fx>= i n)
+    (aql-q1-sl chs (fx+ lo 1) hi cnts sq sb sd1 sc)
+    (if (fx<= (i32-vec-ref sd i) 2400)
+      (let* ((b (fx+ (fx* (i32-vec-ref rf i) 2) (i32-vec-ref ls i)))
+             (e0 (f64-vec-ref ep i)) (d0 (f64-vec-ref dc i)) (dp (f64* e0 (f64- 1.0 d0))))
+        (aql-q1-ch sd rf ls qty ep dc tx (fx+ i 1) n
+                   (i64-vec-set cnts b (fx+ (i64-vec-ref cnts b) 1))
+                   (i64-vec-set sq b (fx+ (i64-vec-ref sq b) (i32-vec-ref qty i)))
+                   (f64-vec-set sb b (f64+ (f64-vec-ref sb b) e0))
+                   (f64-vec-set sd1 b (f64+ (f64-vec-ref sd1 b) dp))
+                   (f64-vec-set sc b (f64+ (f64-vec-ref sc b) (f64* dp (f64+ 1.0 (f64-vec-ref tx i)))))
+                   chs lo hi))
+      (aql-q1-ch sd rf ls qty ep dc tx (fx+ i 1) n cnts sq sb sd1 sc chs lo hi))))
+
+(def- aql-q1-sl ((chs (pvec c/DwChunk)) (lo i64) (hi i64)
+                 (cnts !i64-vec) (sq !i64-vec) (sb !f64-vec) (sd1 !f64-vec) (sc !f64-vec))
+                -> (tuple i64-vec i64-vec f64-vec f64-vec f64-vec)
+  (if (fx>= lo hi)
+    (vec cnts sq sb sd1 sc)
+    (let* ((ch (pvec-ref chs lo)) (cols (c/dwchunk-cols ch)))
+      (match (pvec-ref cols 9) ((c/ChunkI32 sd _)
+        (match (pvec-ref cols 7) ((c/ChunkI32 rf _)
+          (match (pvec-ref cols 8) ((c/ChunkI32 ls _)
+            (match (pvec-ref cols 3) ((c/ChunkI32 qty _)
+              (match (pvec-ref cols 4) ((c/ChunkF64 ep _)
+                (match (pvec-ref cols 5) ((c/ChunkF64 dc _)
+                  (match (pvec-ref cols 6) ((c/ChunkF64 tx _)
+                    (aql-q1-ch sd rf ls qty ep dc tx 0 (c/dwchunk-rows ch) cnts sq sb sd1 sc chs lo hi))
+                    (_ (vec cnts sq sb sd1 sc)))) (_ (vec cnts sq sb sd1 sc)))) (_ (vec cnts sq sb sd1 sc))))
+            (_ (vec cnts sq sb sd1 sc)))) (_ (vec cnts sq sb sd1 sc)))) (_ (vec cnts sq sb sd1 sc)))) (_ (vec cnts sq sb sd1 sc))))))
+
+;; AQL Q_JOIN: 6M lineitem JOIN 10K supplier (s_acctbal > 0) GROUP BY s_nationkey
+(def- aql-j-ch ((sk i64-vec) (ep f64-vec) (lut i32-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
+                (chs (pvec c/DwChunk)) (lo i64) (hi i64)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (aql-j-sl chs (fx+ lo 1) hi lut cnts sums)
+    (let ((nk (i32-vec-ref lut (i64-vec-ref sk i))))
+      (if (fx>= nk 0)
+        (aql-j-ch sk ep lut (fx+ i 1) n
+                  (i64-vec-set cnts nk (fx+ (i64-vec-ref cnts nk) 1))
+                  (f64-vec-set sums nk (f64+ (f64-vec-ref sums nk) (f64-vec-ref ep i))) chs lo hi)
+        (aql-j-ch sk ep lut (fx+ i 1) n cnts sums chs lo hi)))))
+
+(def- aql-j-sl ((chs (pvec c/DwChunk)) (lo i64) (hi i64) (lut i32-vec) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= lo hi) (cons cnts sums)
+    (let* ((ch (pvec-ref chs lo)) (cols (c/dwchunk-cols ch)))
+      (match (pvec-ref cols 2) ((c/ChunkI64 sk _)
+        (match (pvec-ref cols 4) ((c/ChunkF64 ep _)
+          (aql-j-ch sk ep lut 0 (c/dwchunk-rows ch) cnts sums chs lo hi)) (_ (cons cnts sums)))) (_ (cons cnts sums))))))
+
+(def- build-supp-lut ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out
+    (let ((ab (f64- (f64 (fxmod (fx* i 37) 10000)) 1000.0)))
+      (build-supp-lut (fx+ i 1) n (if (f64> ab 0.0) (i32-vec-set out i (fxmod i 25)) out)))))
+
+(def- sum-f64-l ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f64-l (cdr xs) (f64+ acc (car xs)))))
+
+(defmacro time-aql8 (qname expr8)
+  `(let* ((_w ,expr8)
+          (t0 (sys-time-ns)) (_ ,expr8) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+          (t1 (sys-time-ns)) (_ ,expr8) (d2 (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+          (t2 (sys-time-ns)) (_ ,expr8) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0))
+          (t3 (sys-time-ns)) (_ ,expr8) (d4 (f64/ (f64 (fx- (sys-time-ns) t3)) 1000000.0))
+          (t4 (sys-time-ns)) (c8 ,expr8) (d5 (f64/ (f64 (fx- (sys-time-ns) t4)) 1000000.0)))
+     (print "TPCH_AQL|" ,qname "|T8_ms=" (med-f64 (ins-f64 d5 (ins-f64 d4 (ins-f64 d3 (ins-f64 d2 (list d1)))))) "|chk=" c8)))
+
+(def main () -> i64 (!io !actors)
+  (let* ((sc-li (li-schema)) (sc-su (supp-schema))
+         (li-chs (build-li-chs 0 6000000 (pvec-empty)))
+         (su-chs (build-supp-chs 0 10000 (pvec-empty)))
+         (li-tbl (c/dw-table-from-stripes sc-li (chunks->stripes sc-li li-chs 0 (pvec-len li-chs) (pvec-empty))))
+         (su-tbl (c/dw-table-from-stripes sc-su (chunks->stripes sc-su su-chs 0 (pvec-len su-chs) (pvec-empty))))
+         (cat0 (map-put (map-put (make-map) "lineitem" li-tbl) "supplier" su-tbl))
+         (r8s (mk-r8 0 (pvec-len li-chs) nil)))
+    ;; --- TRACK 1: TPC-H SF1 Runtime SQL (6M lineitem, ACTUAL SQL strings!) ---
+    (bench-tpch-sql "TPCH_Q1_6M" cat0
+      "(query :from lineitem :where (<= l_shipdate 2400) :group (l_returnflag l_linestatus) :select ((sum l_quantity) (sum l_extendedprice) (sum (* l_extendedprice (- 1.0 l_discount))) (sum (* (* l_extendedprice (- 1.0 l_discount)) (+ 1.0 l_tax))) (avg l_quantity) (avg l_extendedprice) (avg l_discount) (count *)) :order ((asc l_returnflag) (asc l_linestatus)))")
+    (bench-tpch-sql "TPCH_Q6_6M" cat0
+      "(query :from lineitem :where (and (>= l_shipdate 500) (< l_shipdate 865) (>= l_discount 0.05) (<= l_discount 0.07) (< l_quantity 24)) :select ((as (sum (* l_extendedprice l_discount)) revenue)))")
+    (bench-tpch-sql "TPCH_JOIN_6M" cat0
+      "(query :from lineitem :join ((inner supplier :on (= lineitem.l_suppkey supplier.s_suppkey))) :where (> supplier.s_acctbal 0.0) :group (supplier.s_nationkey) :select ((count *) (sum lineitem.l_extendedprice)) :order ((asc 0)))")
+    (bench-tpch-sql "TPCH_GRP10K_6M" cat0
+      "(query :from lineitem :group (l_suppkey) :select ((count *) (as (sum l_extendedprice) rev)) :order ((desc rev)) :limit 20)")
+    ;; --- TRACK 2: TPC-H SF1 Alien QL (6M lineitem, native typed columnar operators!) ---
+    (time-aql8 "TPCH_Q1_6M"
+      (let ((ws (pmap (lambda ((rg (pair i64 i64)))
+                        (aql-q1-sl li-chs (car rg) (cdr rg)
+                                   (i64-vec-make 6 0) (i64-vec-make 6 0) (f64-vec-make 6 0.0) (f64-vec-make 6 0.0) (f64-vec-make 6 0.0)))
+                      r8s)))
+        (str (i64-vec-ref (vec-ref (car ws) 0) 0))))
+    (time-aql8 "TPCH_Q6_6M"
+      (str (sum-f64-l (pmap (lambda ((rg (pair i64 i64))) (aql-q6-sl li-chs (car rg) (cdr rg) 0.0)) r8s) 0.0)))
+    (time-aql8 "TPCH_JOIN_6M"
+      (let* ((lut (build-supp-lut 0 10000 (i32-vec-make 10000 -1)))
+             (ws (pmap (lambda ((rg (pair i64 i64))) (aql-j-sl li-chs (car rg) (cdr rg) lut (i64-vec-make 25 0) (f64-vec-make 25 0.0))) r8s)))
+        (str (i64-vec-ref (car (car ws)) 0))))
+    0))

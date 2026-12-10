@@ -1,0 +1,1 @@
+COMPILE-ERROR: polymorphic or dynamic effect argument to pure-cb exceeds expected ()

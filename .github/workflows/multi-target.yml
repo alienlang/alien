@@ -1,0 +1,441 @@
+# Multi-target CI for Alien (design: docs/MULTI-TARGET-PHASE2B-3-DESIGN.md section 2.3).
+#
+# Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ because the repository automation token
+# lacks the `workflow` scope; to enable it, copy this file to .github/workflows/multi-target.yml and push it
+# with a token (or a maintainer account) that has the `workflow` scope.
+#
+# Jobs:
+#   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, every executable
+#                  tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, macOS host, and the Wasm /
+#                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts
+#                  (including the Mach-O Stage-1 compiler object stage1_macos.o). Kept fast: no ACR suite here.
+#   linux-acr      independent ubuntu-24.04 job: its own cold `make bootstrap`, then the 431-test x86-64 ACR suite
+#                  (`make test-acr`) and the AArch64 ACR subset under qemu-aarch64 (`make test-acr-a64`). It starts
+#                  with linux-x64 and gates nothing, so an ACR failure never blocks the cross-target jobs.
+#   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
+#                  --lib object into C99 and C++ hosts with the native gcc/g++.
+#   macos-arm64    macos-15: real SDK layout and live Darwin PAL/kqueue and iOS simulator link checks;
+#                  native bootstrap, Mach-O fixed point and verified cached rebuild; SwiftPM XCFramework tests;
+#                  native NEON/SDOT parity and offline Metal shader compilation; `make test-mt` with the real SDK.
+# The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
+# linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
+# and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
+
+name: Multi-Target CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: multi-target-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: Linux x86-64 (bootstrap, full suite, cross-target artifacts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install optional host tools (clang/LLVM, qemu-aarch64, node)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bubblewrap clang llvm qemu-user strace
+          ./tools/scripts/setup-deps.sh --check || true
+          # The Apple / Android suites resolve these through PATH (llvm-nm, llvm-nm-18, /usr/bin, /opt/llvm/bin).
+          command -v qemu-aarch64 && command -v clang && command -v node && node -v
+          command -v llvm-nm || command -v llvm-nm-18
+          ndk=''
+          usable_ndk() {
+            [ -d "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]
+          }
+          for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+            if usable_ndk "$candidate"; then
+              ndk=$candidate
+              break
+            fi
+          done
+          if [ -z "$ndk" ]; then
+            ndk=$(for candidate in /usr/local/lib/android/sdk/ndk/*; do
+              if usable_ndk "$candidate"; then printf '%s\n' "$candidate"; fi
+            done | sort -V | tail -n 1)
+          fi
+          if [ -n "$ndk" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
+            printf 'Android NDK: %s\n' "$ndk"
+          else
+            echo 'Android NDK: not found on the runner image'
+          fi
+
+      - name: Cold bootstrap (README path) and Stage-2 == Stage-3 fixed point
+        run: |
+          make bootstrap
+          make assemble
+          compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
+          make compiler NO_CACHE=1
+          test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
+          make templates-check
+
+      - name: Core gates
+        run: |
+          build/alien-test --only 0 --dir src
+          make air-m2-selftest
+          make examples
+
+      - name: Multi-target suites (every executable tests/multi_target/*_test.aln)
+        run: |
+          export PATH="$PWD/build:$PATH"
+          # Every tool these suites need is installed above, so a [SKIP] in the Apple / Android suites is a
+          # CI failure (ALIEN_NO_SKIP=1 makes them exit non-zero when SKIP > 0).
+          export ALIEN_NO_SKIP=1
+          rc=0
+          for t in tests/multi_target/*_test.aln; do
+            if head -n 1 "$t" | grep -q 'alien-run'; then
+              echo "::group::$t"
+              build/alien-run --lib-dir lib "$t" || rc=1
+              echo "::endgroup::"
+            fi
+          done
+          exit $rc
+
+      - name: NEON/SDOT Linux cross-compile and parity harness
+        run: |
+          set -o pipefail
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          command -v timeout && command -v aarch64-linux-gnu-gcc && command -v qemu-aarch64
+          build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
+          grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
+          grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
+
+      - name: Cross-build AArch64 Linux and Apple artifacts
+        run: |
+          set -eu
+          A=ci-artifacts
+          mkdir -p "$A"
+          cat > "$A/stock.aln" <<'EOF'
+          (def work ((x i64)) -> i64 (+ (* x x) 1))
+          (def xa-cli-main () (!io !fs !exec !actors)
+            (let* ((st (sys-stat "/tmp"))
+                   (ents (sys-readdir "/tmp"))
+                   (sum (par-let ((a (work 6)) (b (work 7))) (+ a b)))
+                   (ex (sys-exec (list "echo" "child") "")))
+              (print (cat "E2E:" (str (not (null st))) ":" (str (> (len ents) 0)) ":" (str sum) ":" (str (nth 0 ex))))
+              0))
+          EOF
+          cat > "$A/acr.aln" <<'EOF'
+          (def ping ((parent any)) !actors
+            (let ((v (recv)))
+              (send parent (+ v 1))))
+          (def xa-cli-main () (!io !actors !net !fs-ro)
+            (let* ((me (self))
+                   (p (spawn ping (list me)))
+                   (srv (unix-listen "/tmp/alien_ci_acr.sock")))
+              (send p 41)
+              (let ((r (recv)))
+                (if (not (null srv)) (unix-close srv) nil)
+                (print (cat "ACR_OK:" (str r)))
+                0)))
+          EOF
+          cat > "$A/lib.aln" <<'EOF'
+          (def fib ((n i64) (a i64) (b i64)) -> i64
+            (if (<= n 0) a (fib (- n 1) b (+ a b))))
+          (def entry ((n i64)) -> i64 (fib n 0 1))
+          (export-c "alien_fib" entry ((n i64)) -> i64)
+          EOF
+          # AArch64 Linux: static ELFs (stock + ACR) and a --lib object with its C header.
+          build/alien --target aarch64-linux --file "$A/stock.aln" --out-elf "$A/a64_stock"
+          build/alien --target aarch64-linux --acr --file "$A/acr.aln" --out-elf "$A/a64_acr"
+          build/alien --target aarch64-linux --lib --file "$A/lib.aln" --out-obj "$A/a64_lib.o" --emit-header "$A/lib.h"
+          # Apple: Darwin PAL executable object, Darwin kqueue ACR object, iOS-simulator library object.
+          build/alien --target aarch64-apple-darwin --file "$A/stock.aln" --out-obj "$A/darwin_stock.o"
+          build/alien --target aarch64-apple-darwin --acr --file "$A/acr.aln" --out-obj "$A/darwin_acr.o"
+          build/alien --target aarch64-apple-ios-sim --lib --file "$A/lib.aln" --out-obj "$A/iossim_lib.o"
+          # Native macOS host bootstrap: the Mach-O Stage-1 compiler object with the --call dispatcher.
+          printf '%s\n' src/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest "$A/compiler.manifest" --out-obj "$A/stage1_macos.o" > /dev/null
+
+      - name: Upload cross-target artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: multi-target-artifacts
+          path: ci-artifacts/
+
+  linux-acr:
+    name: Linux x86-64 ACR suite (x86-64 + AArch64 subset under qemu-aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install optional host tools (same set as linux-x64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace
+          command -v qemu-aarch64
+
+      - name: Cold bootstrap
+        id: boot
+        run: make bootstrap
+
+      - name: ACR suite (x86-64)
+        run: make test-acr
+
+      - name: AArch64 ACR subset under qemu-aarch64
+        # Runs even when the x86-64 suite fails, so both ACR results are reported.
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' }}
+        run: make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)"
+
+  linux-aarch64:
+    name: Linux AArch64 native (static ELF runs, C99/C++ link)
+    runs-on: ubuntu-24.04-arm
+    needs: [linux-x64]
+    timeout-minutes: 30
+    steps:
+      - name: Download cross-target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: multi-target-artifacts
+          path: ci-artifacts/
+
+      - name: Install host C/C++ toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc g++
+
+      - name: Run stock and ACR static ELFs natively
+        run: |
+          set -eu
+          cd ci-artifacts
+          chmod +x a64_stock a64_acr
+          ./a64_stock | tee stock.out
+          grep -q '^E2E:t:t:87:0' stock.out
+          ./a64_acr | tee acr.out
+          grep -q '^ACR_OK:42' acr.out
+
+      - name: Link the --lib object into C99 and C++ hosts
+        run: |
+          set -eu
+          cd ci-artifacts
+          cat > main.c <<'EOF'
+          #include <stdio.h>
+          #include "lib.h"
+          int main(void) {
+            if (alien_lib_init() != 0) return 2;
+            int64_t v = alien_fib(10);
+            if (v != 55) return 1;
+            printf("A64_C99_OK:%lld\n", (long long)v);
+            return 0;
+          }
+          EOF
+          cat > main.cpp <<'EOF'
+          #include <cstdio>
+          #include "lib.h"
+          int main() {
+            if (alien_lib_init() != 0) return 2;
+            return alien_fib(20) == 6765 ? (std::puts("A64_CXX_OK"), 0) : 1;
+          }
+          EOF
+          gcc -std=c99 -O2 -pthread -I. main.c a64_lib.o -o c99_host
+          ./c99_host | grep -q A64_C99_OK
+          g++ -std=c++17 -O2 -pthread -I. main.cpp a64_lib.o -o cxx_host
+          ./cxx_host | grep -q A64_CXX_OK
+
+  macos-arm64:
+    name: macOS arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib, native host build)
+    runs-on: macos-15
+    needs: [linux-x64]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download cross-target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: multi-target-artifacts
+          path: ci-artifacts/
+
+      - name: Real SDK offsetof and constant assertions (stat, dirent, kevent, sigaction, rlimit, signals)
+        run: |
+          set -eu
+          cd ci-artifacts
+          # The same layouts and constants tests/multi_target/phase2b_apple_test.aln checks against mirror
+          # declarations on Linux, here against the real SDK headers.
+          cat > layout.c <<'EOF'
+          #include <stddef.h>
+          #include <sys/stat.h>
+          #include <dirent.h>
+          #include <sys/event.h>
+          #include <signal.h>
+          #include <sys/resource.h>
+          #include <fcntl.h>
+          #include <pthread.h>
+          _Static_assert(sizeof(struct stat) == 144, "stat size");
+          _Static_assert(offsetof(struct stat, st_mode) == 4 && offsetof(struct stat, st_nlink) == 6, "stat mode");
+          _Static_assert(offsetof(struct stat, st_ino) == 8 && offsetof(struct stat, st_uid) == 16, "stat ino");
+          _Static_assert(offsetof(struct stat, st_gid) == 20 && offsetof(struct stat, st_atimespec) == 32, "stat gid");
+          _Static_assert(offsetof(struct stat, st_mtimespec) == 48 && offsetof(struct stat, st_ctimespec) == 64, "stat times");
+          _Static_assert(offsetof(struct stat, st_birthtimespec) == 80 && offsetof(struct stat, st_size) == 96, "stat size off");
+          _Static_assert(offsetof(struct dirent, d_ino) == 0 && offsetof(struct dirent, d_reclen) == 16, "dirent");
+          _Static_assert(offsetof(struct dirent, d_namlen) == 18 && offsetof(struct dirent, d_type) == 20, "dirent 2");
+          _Static_assert(offsetof(struct dirent, d_name) == 21, "dirent name");
+          _Static_assert(sizeof(struct kevent) == 32 && offsetof(struct kevent, filter) == 8, "kevent");
+          _Static_assert(offsetof(struct kevent, flags) == 10 && offsetof(struct kevent, fflags) == 12, "kevent 2");
+          _Static_assert(offsetof(struct kevent, data) == 16 && offsetof(struct kevent, udata) == 24, "kevent 3");
+          _Static_assert(EVFILT_READ == -1 && EVFILT_WRITE == -2 && EVFILT_USER == -10, "filters");
+          _Static_assert(EV_ADD == 1 && EV_DELETE == 2 && EV_ONESHOT == 0x10 && EV_CLEAR == 0x20, "ev flags");
+          _Static_assert(EV_RECEIPT == 0x40 && EV_ERROR == 0x4000 && EV_EOF == 0x8000, "ev flags 2");
+          _Static_assert(NOTE_TRIGGER == 0x01000000, "note trigger");
+          _Static_assert(sizeof(struct sigaction) == 16 && offsetof(struct sigaction, sa_mask) == 8, "sigaction");
+          _Static_assert(offsetof(struct sigaction, sa_flags) == 12, "sigaction flags");
+          _Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, "sa flags");
+          _Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, "sa flags 2");
+          _Static_assert(SIGBUS == 10 && SIGSYS == 12 && SIGURG == 16 && SIGCHLD == 20 && SIGIO == 23, "signals");
+          _Static_assert(SIGUSR1 == 30 && SIGUSR2 == 31, "signals 2");
+          _Static_assert(RLIMIT_NPROC == 7 && RLIMIT_NOFILE == 8 && RLIMIT_MEMLOCK == 6 && RLIMIT_AS == 5, "rlimit");
+          _Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, "at");
+          _Static_assert(PTHREAD_CREATE_DETACHED == 2 && sizeof(pthread_attr_t) <= 64, "pthread attr");
+          int main(void) { return 0; }
+          EOF
+          clang -std=c11 -Wall -Wextra -Werror layout.c -o layout && ./layout
+
+      - name: Link and run the Darwin PAL and kqueue ACR objects with clang/ld64
+        run: |
+          set -eu
+          cd ci-artifacts
+          # zero raw svc in every Apple object
+          for o in darwin_stock.o darwin_acr.o iossim_lib.o; do
+            ! otool -tV "$o" | grep -E '[[:space:]]svc[[:space:]]'
+          done
+          clang -arch arm64 darwin_stock.o -o darwin_stock
+          ./darwin_stock | tee darwin_stock.out
+          grep -q '^E2E:t:t:87:0' darwin_stock.out
+          clang -arch arm64 darwin_acr.o -o darwin_acr
+          ./darwin_acr | tee darwin_acr.out
+          grep -q '^ACR_OK:42' darwin_acr.out
+          nm -u darwin_acr.o | grep -q _kqueue
+          ! nm -u darwin_acr.o | grep -q epoll
+
+      - name: iOS-simulator staticlib link check
+        run: |
+          set -eu
+          cd ci-artifacts
+          libtool -static -o libalien_iossim.a iossim_lib.o
+          ! nm -u libalien_iossim.a | grep -E 'posix_spawn|pthread_jit_write_protect_np|sys_icache_invalidate|_NSGetExecutablePath'
+          cat > host.c <<'EOF'
+          #include <stdint.h>
+          int alien_lib_init(void);
+          int64_t alien_fib(int64_t n);
+          int main(void) { return (alien_lib_init() == 0 && alien_fib(10) == 55) ? 0 : 1; }
+          EOF
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun --sdk iphonesimulator clang -arch arm64 -isysroot "$SDK" -mios-simulator-version-min=15.0 \
+            host.c libalien_iossim.a -o iossim_host
+          file iossim_host | grep -q 'arm64'
+
+      - name: Full native Darwin gate (bootstrap, Mach-O fixed point, render, native tests)
+        run: |
+          set -eu
+          # Bootstrap just once, using the cross-built Stage-1 object instead of the C VM.
+          make -j4 test-darwin-full BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o
+          file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
+          ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
+
+      - name: Build and smoke-test the SDK-free Vulkan adapter alongside native Metal
+        run: |
+          set -euo pipefail
+          make -j2 ml-runtime CC=clang
+          file ext/ml/build/alien-ml-rt | grep -q 'Mach-O 64-bit executable arm64'
+          file ext/ml/build/libalien_ml_rt.so | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'
+          status=0
+          output=$(ext/ml/build/alien-ml-rt --device vulkan:99 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 1
+          printf '%s\n' "$output" | grep -q 'only vulkan:0'
+          if printf '%s\n' "$output" | grep -q '^READY'; then exit 1; fi
+          clang -std=c11 -Wall -Wextra -Werror -I. tests/ml/fixtures/p8_vulkan_ffi_driver.c \
+            -o ext/ml/build/p8-vulkan-ffi-smoke
+          ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
+            "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
+
+      - name: Native macOS compiler cache hit
+        run: |
+          set -eo pipefail
+          # Bootstrap verifies the fixed point with caching disabled; seed the cache once without rebuilding the tools.
+          make compiler NO_CACHE=0
+          compiler_stamp=$(stat -f '%i:%m' build/alien-compiler)
+          make compiler NO_CACHE=0 | tee compiler-cache.txt
+          grep -F '[CACHE HIT] build/alien-compiler' compiler-cache.txt
+          test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
+
+      - name: SwiftPM XCFramework integration (macOS slice)
+        run: |
+          set -o pipefail
+          command -v swift && command -v xcodebuild && command -v libtool
+          export PATH="$PWD/build:$PATH"
+          pkg=build/swift-smoke
+          ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
+            --lib-prefix smoke_ --out "$pkg" --emit-swift-package "$pkg" -O2 | tee swift-package.txt
+          test -f "$pkg/AlienSmoke.xcframework/Info.plist"
+          if grep -F '[SKIP]' swift-package.txt; then exit 1; fi
+          swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
+          grep -F 'Executed 1 test, with 0 failures' swift-test.txt
+
+      - name: Apple Silicon NEON/SDOT parity and Metal shader compile
+        run: |
+          set -o pipefail
+          # The Alien M13 harness also runs Linux-only gcc and cross-compiler stages. Run its
+          # same parity driver natively here and compile its real MSL even on VMs without a GPU.
+          command -v xcrun && command -v xcodebuild
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
+            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I. -Iext/ml \
+            tests/ml/fixtures/m13_neon_parity_driver.c ext/ml/rt_metal_ops.m \
+            -framework Metal -framework Foundation -lm -o build/m13-metal-live
+          build/m13-metal-live | tee m13-macos.txt
+          grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
+          grep -Fx M13_NEON_PARITY_DRIVER_PASSED m13-macos.txt
+          cat > build/m13-emit-msl.c <<'EOF'
+          #include <stdio.h>
+          #include "ext/ml/rt_metal_ops.h"
+          int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }
+          EOF
+          xcrun -sdk macosx clang -I. build/m13-emit-msl.c -o build/m13-emit-msl
+          build/m13-emit-msl > build/m13-kernels.metal
+          xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
+          if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
+            echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
+          fi
+
+      - name: Native build/alien --bin and --acr --bin runs
+        run: |
+          set -eu
+          cd ci-artifacts
+          ../build/alien --file stock.aln --bin native_stock
+          ./native_stock | tee native_stock.out
+          grep -q '^E2E:t:t:87:0' native_stock.out
+          ../build/alien --acr --file acr.aln --bin native_acr
+          ./native_acr | tee native_acr.out
+          grep -q '^ACR_OK:42' native_acr.out
+
+      - name: make test-mt (macOS host checks + Phase 2B --no-skip with the real SDK)
+        run: |
+          set -eu
+          brew list llvm >/dev/null 2>&1 || brew install llvm
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          make test-mt

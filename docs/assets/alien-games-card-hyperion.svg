@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 168" width="360" height="168" role="img" aria-label="Hyperion 3D: True 3D perspective starfighter megastructure trench runner with faceted glowing monoliths, spinning warp gates, thruster ribbons, and 3D laser volleys">
+  <defs>
+    <clipPath id="card-hyperion-clip">
+      <rect x="1" y="1" width="358" height="166" rx="11"/>
+    </clipPath>
+    <linearGradient id="card-hyperion-bg" x1="180" y1="0" x2="180" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#030612"/>
+      <stop offset="38%" stop-color="#091529"/>
+      <stop offset="100%" stop-color="#040b14"/>
+    </linearGradient>
+    <radialGradient id="card-hyperion-vp" cx="180" cy="60" r="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="22%" stop-color="#67e8f9" stop-opacity="0.58"/>
+      <stop offset="56%" stop-color="#14b8a6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0d9488" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="card-hyperion-ribbon-l" x1="168" y1="130" x2="88" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ecfeff" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#22d3ee" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="card-hyperion-ribbon-r" x1="192" y1="130" x2="272" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ecfeff" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#22d3ee" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="card-hyperion-laser" x1="180" y1="112" x2="180" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="55%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#card-hyperion-clip)">
+    <rect x="0" y="0" width="360" height="168" fill="url(#card-hyperion-bg)"/>
+    <!-- Deep upper starfield above trench rim -->
+    <circle cx="38" cy="14" r="1.2" fill="#e0f2fe" opacity="0.7"/>
+    <circle cx="112" cy="12" r="1.1" fill="#67e8f9" opacity="0.65"/>
+    <circle cx="248" cy="14" r="1.2" fill="#a7f3d0" opacity="0.65"/>
+    <circle cx="322" cy="16" r="1.3" fill="#fde68a" opacity="0.7"/>
+    <!-- Vanishing-point horizon energy glow -->
+    <circle cx="180" cy="60" r="66" fill="url(#card-hyperion-vp)"/>
+    <!-- 3D Perspective Trench Floor & Wall Wireframe Rails converging to (180, 60) -->
+    <polygon points="0,168 180,60 360,168" fill="#061824" opacity="0.85"/>
+    <g stroke="#14b8a6" stroke-width="1.1" opacity="0.48">
+      <line x1="180" y1="60" x2="0" y2="168"/>
+      <line x1="180" y1="60" x2="64" y2="168"/>
+      <line x1="180" y1="60" x2="126" y2="168"/>
+      <line x1="180" y1="60" x2="234" y2="168"/>
+      <line x1="180" y1="60" x2="296" y2="168"/>
+      <line x1="180" y1="60" x2="360" y2="168"/>
+    </g>
+    <!-- Foreshortened horizontal trench ribs -->
+    <g stroke="#22d3ee" stroke-width="1" opacity="0.34">
+      <line x1="146" y1="80" x2="214" y2="80"/>
+      <line x1="124" y1="94" x2="236" y2="94"/>
+      <line x1="94" y1="112" x2="266" y2="112"/>
+      <line x1="56" y1="135" x2="304" y2="135"/>
+      <line x1="12" y1="161" x2="348" y2="161"/>
+    </g>
+    <!-- Faceted 3D Megastructure Monoliths lining Left Trench Wall -->
+    <g stroke-linejoin="round">
+      <!-- Distant left monolith -->
+      <polygon points="104,24 128,34 128,90 104,104" fill="#0d2236" stroke="#22d3ee" stroke-width="1.1"/>
+      <polygon points="128,34 142,42 142,82 128,90" fill="#153752" stroke="#67e8f9" stroke-width="1"/>
+      <!-- Mid left monolith -->
+      <polygon points="50,12 88,26 88,114 50,136" fill="#0a1c2e" stroke="#22d3ee" stroke-width="1.3"/>
+      <polygon points="88,26 106,36 106,102 88,114" fill="#12324a" stroke="#67e8f9" stroke-width="1.2"/>
+      <line x1="96" y1="40" x2="96" y2="98" stroke="#34d399" stroke-width="2" opacity="0.85"/>
+      <!-- Foreground left monolith -->
+      <polygon points="-4,0 38,16 38,144 -4,168" fill="#071524" stroke="#22d3ee" stroke-width="1.5"/>
+      <polygon points="38,16 60,28 60,128 38,144" fill="#0f2c42" stroke="#67e8f9" stroke-width="1.4"/>
+      <line x1="48" y1="34" x2="48" y2="124" stroke="#f59e0b" stroke-width="2.4" opacity="0.9"/>
+      <line x1="54" y1="44" x2="54" y2="114" stroke="#22d3ee" stroke-width="1.5" opacity="0.8"/>
+    </g>
+    <!-- Faceted 3D Megastructure Monoliths lining Right Trench Wall -->
+    <g stroke-linejoin="round">
+      <!-- Distant right monolith -->
+      <polygon points="256,24 232,34 232,90 256,104" fill="#0d2236" stroke="#22d3ee" stroke-width="1.1"/>
+      <polygon points="232,34 218,42 218,82 232,90" fill="#153752" stroke="#67e8f9" stroke-width="1"/>
+      <!-- Mid right monolith -->
+      <polygon points="310,12 272,26 272,114 310,136" fill="#0a1c2e" stroke="#22d3ee" stroke-width="1.3"/>
+      <polygon points="272,26 254,36 254,102 272,114" fill="#12324a" stroke="#67e8f9" stroke-width="1.2"/>
+      <line x1="264" y1="40" x2="264" y2="98" stroke="#34d399" stroke-width="2" opacity="0.85"/>
+      <!-- Foreground right monolith -->
+      <polygon points="364,0 322,16 322,144 364,168" fill="#071524" stroke="#22d3ee" stroke-width="1.5"/>
+      <polygon points="322,16 300,28 300,128 322,144" fill="#0f2c42" stroke="#67e8f9" stroke-width="1.4"/>
+      <line x1="312" y1="34" x2="312" y2="124" stroke="#f59e0b" stroke-width="2.4" opacity="0.9"/>
+      <line x1="306" y1="44" x2="306" y2="114" stroke="#22d3ee" stroke-width="1.5" opacity="0.8"/>
+    </g>
+    <!-- Nested Spinning 3D Octagonal Warp Gates down the trench -->
+    <!-- Far gate -->
+    <polygon points="180,44 191,49 196,60 191,71 180,76 169,71 164,60 169,49" fill="none" stroke="#a5f3fc" stroke-width="2" opacity="0.85"/>
+    <!-- Mid spinning warp gate (rotated energy ring + octagonal frame) -->
+    <polygon points="180,22 208,34 220,62 208,90 180,102 152,90 140,62 152,34" fill="none" stroke="#22d3ee" stroke-width="3" opacity="0.32"/>
+    <polygon points="180,22 208,34 220,62 208,90 180,102 152,90 140,62 152,34" fill="none" stroke="#5eead4" stroke-width="1.8"/>
+    <circle cx="180" cy="62" r="32" fill="none" stroke="#67e8f9" stroke-width="2.4" stroke-dasharray="18 10 8 10" opacity="0.88"/>
+    <!-- 3D Perspective Twin Laser Volleys firing toward vanishing gate -->
+    <line x1="154" y1="116" x2="176" y2="64" stroke="#fb7185" stroke-width="4.5" opacity="0.32" stroke-linecap="round"/>
+    <line x1="154" y1="116" x2="176" y2="64" stroke="url(#card-hyperion-laser)" stroke-width="1.9" stroke-linecap="round"/>
+    <line x1="206" y1="116" x2="184" y2="64" stroke="#fb7185" stroke-width="4.5" opacity="0.32" stroke-linecap="round"/>
+    <line x1="206" y1="116" x2="184" y2="64" stroke="url(#card-hyperion-laser)" stroke-width="1.9" stroke-linecap="round"/>
+    <circle cx="180" cy="60" r="5" fill="#ffffff"/>
+    <!-- Sinuous 3D Thruster Ribbons trailing off starfighter -->
+    <path d="M 169 130 C 154 144 128 152 90 168" fill="none" stroke="url(#card-hyperion-ribbon-l)" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 191 130 C 206 144 232 152 270 168" fill="none" stroke="url(#card-hyperion-ribbon-r)" stroke-width="6.5" stroke-linecap="round"/>
+    <!-- Faceted 3D Delta-Wing Starfighter in foreground -->
+    <g stroke-linejoin="round">
+      <!-- Outer Alien (( )) wingtip energy vanes -->
+      <path d="M 136 121 C 128 125 128 133 136 137" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M 224 121 C 232 125 232 133 224 137" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+      <!-- Shaded lower wings -->
+      <polygon points="180,98 140,132 164,132 180,124" fill="#0e4f5c" stroke="#67e8f9" stroke-width="1.5"/>
+      <polygon points="180,98 220,132 196,132 180,124" fill="#0b3a4a" stroke="#67e8f9" stroke-width="1.5"/>
+      <!-- Lit upper dorsal fuselage facets -->
+      <polygon points="180,95 166,128 180,123" fill="#2dd4bf" stroke="#ecfeff" stroke-width="1.3"/>
+      <polygon points="180,95 194,128 180,123" fill="#0d9488" stroke="#ecfeff" stroke-width="1.3"/>
+      <!-- Cockpit & twin thruster cores -->
+      <polygon points="180,104 185,116 180,119 175,116" fill="#ecfeff"/>
+      <circle cx="170" cy="130" r="3.2" fill="#67e8f9"/>
+      <circle cx="190" cy="130" r="3.2" fill="#67e8f9"/>
+    </g>
+  </g>
+  <rect x="1" y="1" width="358" height="166" rx="11" fill="none" stroke="#22d3ee" stroke-opacity="0.42" stroke-width="1.2"/>
+</svg>

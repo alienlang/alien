@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; DF-10: slice-eq rejects non-slice/non-string first arg when second arg is a fused slice (-O2 flip)
+(def main () (slice-eq 42 (slice "hello" 0 3)))

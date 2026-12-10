@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; opus-r105: `ffi-read-u64-be` returns an exact `int` (a BigInt from 2^60 up), so a function returning it must not
+;; get a fixnum return guard: -O2, and every module function, raised "i64 overflow" for wire values >= 2^60.
+(def- rd-be (p off) !ffi (ffi-read-u64-be p off))
+(def rd-be-pub (p off) !ffi (ffi-read-u64-be p off))
+(def- rd-be-sum (p) !ffi (+ (rd-be p 0) (rd-be p 8)))
+
+(def main () (!ffi !try)
+  (let ((buf (ffi-alloc-buf 64)))
+    (ffi-write-u64-be buf 0 18446744073709551615)
+    (ffi-write-u64-be buf 8 1152921504606846976)
+    (ffi-write-u64-be buf 16 1152921504606846975)
+    (ffi-write-u64-be buf 24 9223372036854775808)
+    (let ((r (list (rd-be buf 0) (rd-be-pub buf 8) (rd-be buf 16) (rd-be buf 24) (rd-be-sum buf)
+                   (fixnump (rd-be buf 16)) (fixnump (rd-be buf 8)) (xa-try (lambda () (rd-be-pub buf 0))))))
+      (ffi-free-buf buf 64)
+      r)))

@@ -1,0 +1,44 @@
+;;; Canonical path segments for map entries shared by PyTree traversal and reconstruction.
+
+(module ml.pytree_keys
+  (export pytree-map-entries)
+
+  (type KeyEntry (pair str any))
+  (type KeyBuckets (map str (list any)))
+
+  ;; Groups keys by their legacy type-prefixed label without conflating equal printed forms.
+  (def- key-buckets ((keys (list any)) (buckets KeyBuckets)) -> KeyBuckets
+    (if (null keys)
+      buckets
+      (let* ((key (car keys))
+             (label (cond
+                      ((stringp key) (cat "S:" key))
+                      ((symbolp key) (cat "Y:" (str key)))
+                      ((numberp key) (cat "I:" (str key)))
+                      (t (cat "O:" (format-sexp key)))))
+             (bucket (map-get-or buckets label nil)))
+        (key-buckets (cdr keys) (put buckets label (cons key bucket))))))
+
+  ;; Disambiguates a label collision in canonical map-key order.
+  (def- add-colliding-keys ((keys (list any)) (base str) (ordinal i64) (acc (list KeyEntry))) -> (list KeyEntry)
+    (if (null keys)
+      acc
+      (add-colliding-keys (cdr keys) base (fx+ ordinal 1)
+        (cons (cons (cat base "#" (str ordinal)) (car keys)) acc))))
+
+  ;; Emits length-prefixed key labels in lexicographic order, retaining original map keys.
+  (def- sorted-entries ((labels (list str)) (buckets KeyBuckets) (acc (list KeyEntry))) -> (list KeyEntry)
+    (if (null labels)
+      (reverse acc)
+      (let* ((label (car labels))
+             (base (cat "m" (str (len label)) ":" label))
+             (bucket (get buckets label))
+             (next (if (null (cdr bucket))
+                     (cons (cons base (car bucket)) acc)
+                     (add-colliding-keys (reverse bucket) base 0 acc))))
+        (sorted-entries (cdr labels) buckets next))))
+
+  ;; Returns ordered (path-segment . original-key) entries, preserving paths for non-colliding keys.
+  (def pytree-map-entries ((m map)) -> (list KeyEntry)
+    (let ((buckets (key-buckets (map-keys m) (map))))
+      (sorted-entries (map-keys buckets) buckets nil))))

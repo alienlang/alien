@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; H6: match on ADT with generic field refines variant payload type for valid use.
+(data Event (GotVec (xs (vec str))) (Empty))
+(def ok ((e Event)) -> i64
+  (match e
+    ((GotVec xs) (string-length (vec-ref xs 0)))
+    ((Empty) 0)))
+(def main () (ok (GotVec #("hello"))))

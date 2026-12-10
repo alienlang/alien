@@ -1,0 +1,28 @@
+;; regress: modes=o1,o2,gc64k
+;; unix-write / unix-write-bounded / unix-close over an AF_UNIX stream pair (rt_b_unix_write_bounded and the
+;; unix-write/unix-close pair, ported to Alien-S): delivery, a 300 ms deadline (the argument is in milliseconds) on an 8 MiB write nobody reads, and use after close.
+(def ux-dbl (s n) (if (= n 0) s (ux-dbl (cat s s) (- n 1))))
+
+(def ux-main (path) (!net !fs-rw)
+  (let* ((srv (unix-listen path))
+         (cli (unix-connect path))
+         (acc (unix-accept srv))
+         (w1 (unix-write-bounded cli "hello\n" 2000))
+         (l1 (unix-read-line acc))
+         (w2 (unix-write cli "plain\n"))
+         (l2 (unix-read-line acc))
+         (w3 (unix-write-bounded acc "back-and-forth\n" 1000))
+         (l3 (unix-read-line cli))
+         (big (ux-dbl "0123456789abcdef0123456789abcdef" 18))
+         (w4 (unix-write-bounded cli big 300))    ; the peer never reads: the 300 ms deadline expires after a partial write
+         (c1 (unix-close cli))
+         (c2 (unix-close cli))                    ; already closed
+         (w5 (unix-write-bounded cli "x" 1000))   ; use after close
+         (w6 (unix-write cli "x"))
+         (c3 (unix-close acc))
+         (c4 (unix-close srv)))
+    (sys-unlink path)
+    (list w1 l1 w2 l2 w3 l3 (len big) w4 c1 c2 w5 w6 c3 c4)))
+
+(def main () (!net !fs-rw !io)
+  (ux-main (cat "/tmp/alien_cold_ux_" (str (sys-time-ns)))))

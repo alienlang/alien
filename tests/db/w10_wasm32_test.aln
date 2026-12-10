@@ -1,0 +1,383 @@
+#!/usr/bin/env alien-run
+;;; Live wasm32 E2E test for the full and lite AlienQL embeddings.
+;;; Verify exported operations against independent JS checksums and exercise the
+;;; pure transaction API inside each module on both Node.js and Bun when present.
+
+;; Trim trailing ASCII whitespace (\n, \r, space, tab) from a command output string.
+(def- trim-end ((s str) (n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (let ((b (byte s (fx- n 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))
+        (trim-end s (fx- n 1))
+        (sub s 0 n)))))
+
+;; Trim trailing whitespace from s.
+(def- rtrim ((s str)) -> str
+  (trim-end s (len s)))
+
+;; True when needle occurs as a substring inside hay.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Locate a host executable by checking PATH first and then $HOME/bin/<name>.
+(def- find-tool ((name str)) -> str (!exec)
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || (test -x \"$HOME/bin/" name
+                   "\" && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (r (sys-exec (list "sh" "-c" cmd) "")))
+    (rtrim (at r 1))))
+
+;; Compile a test-only Wasm export that can thread affine state and real snapshots inside Alien.
+(def- txn-src ((module-name str)) -> str
+  (cat "(import " module-name " :as e)\n"
+       "(import db.store :as st)\n(import db.types :as dbt)\n(import result :as r)\n"
+       "(import db.embed_wasm_accounts :as acct)\n(import db.btree :as bt)\n"
+       ";; Match ordered row contents and integer equality results after an overwrite.\n"
+       "(def- accounts-match? ((fast st/DbSnap) (generic st/DbSnap)) -> bool\n"
+       "  (and (equal (st/db-snap-all-rows fast 1) (st/db-snap-all-rows generic 1))\n"
+       "       (equal (st/db-index-eq fast 1 \"idx_code\" (dbt/DbInt 1))\n"
+       "              (st/db-index-eq generic 1 \"idx_code\" (dbt/DbInt 1)))\n"
+       "       (fx= (acct/code-balance (acct/index-tree fast) (acct/account-rows fast) 1 0) 13)))\n"
+       ";; Check a compact ordered build and an unordered/wide build against the general store.\n"
+       "(def- accounts-case? ((rows (vec dbt/DbRow))) -> bool\n"
+       "  (let ((fast (acct/load-integer-rows rows)) (generic (acct/load-account-rows rows))\n"
+       "        (replacement (acct/account-row 7 9 1)))\n"
+       "    (and fast generic\n"
+       "         (match (st/db-snap-put generic 1 replacement)\n"
+       "           ((r/Ok updated) (accounts-match? (acct/update-balance-row fast replacement) updated))\n"
+       "           ((r/Err _) nil)))))\n"
+       ";; Include negative PKs, duplicate secondary keys, sparse codes and duplicate PKs.\n"
+       "(def accounts-check () -> i64\n"
+       "  (let ((a (acct/account-row -3 -3 1)) (b (acct/account-row 0 7 1))\n"
+       "        (c (acct/account-row 7 5 1)) (d (acct/account-row 8 11 8191)))\n"
+       "    (if (and (accounts-case? (vec a b c d))\n"
+       "             (accounts-case? (vec c d a b (acct/account-row 11 17 -9000)))\n"
+       "             (null (acct/load-integer-rows (vec a b c a)))\n"
+       "             (let ((snap (acct/load-integer-rows (vec a))))\n"
+       "               (and snap (null (acct/load-ordered-lanes snap (i64-vec-make 3 0) 0 1))))) 1 0)))\n"
+       "(export-c \"accounts_check\" accounts-check () -> i64)\n"
+       ";; Check direct helper calls against generic upsert, including every key in both indexes.\n"
+       "(def accounts-upsert-check ((case-id i64)) -> i64\n"
+       "  (let* ((rows (vec (acct/account-row 7 5 1) (acct/account-row 8 11 1)))\n"
+       "         (snap (acct/load-integer-rows rows))\n"
+       "         (row (acct/account-row (if (fx= case-id 1) 9 7) 19 2)))\n"
+       "    (if (null snap) 0\n"
+       "      (match (st/db-snap-put snap 1 row)\n"
+       "        ((r/Err _) 0)\n"
+       "        ((r/Ok want)\n"
+       "         (let ((got (if (fx= case-id 0) (acct/insert-integer-row snap row)\n"
+       "                     (acct/update-balance-row snap row)))\n"
+       "               (lo (dbt/DbInt -100)) (hi (dbt/DbInt 100)))\n"
+       "           (if (and (fx= (st/db-snap-count got 1) (st/db-snap-count want 1))\n"
+       "                    (equal (st/db-pk-range got 1 -100 100 -1) (st/db-pk-range want 1 -100 100 -1))\n"
+       "                    (equal (bt/ord-range (acct/index-tree got) lo hi -1)\n"
+       "                           (bt/ord-range (acct/index-tree want) lo hi -1))) 1 0)))))))\n"
+       "(export-c \"accounts_upsert_check\" accounts-upsert-check ((case-id i64)) -> i64)\n"
+       ";; Read only the materialized segment, so a stale or missing cache fails.\n"
+       "(def- cached-sum? ((s st/DbSnap) (sum i64) (count i64)) -> bool\n"
+       "  (match (st/db-table-by-id s 1)\n"
+       "    ((r/Err _) nil)\n"
+       "    ((r/Ok td)\n"
+       "     (let ((seg (get (st/tabledata-col-segs td) 2)))\n"
+       "       (and seg (match (st/db-col-sum-where-ge seg -10)\n"
+       "                  ((r/Ok p) (and (fx= (car p) sum) (fx= (cdr p) count))) ((r/Err _) nil)))))))\n"
+       ";; Verify that commit updates the PK tree, secondary tree, and cached balance column.\n"
+       "(def- check-commit ((s st/DbSnap)) -> bool\n"
+       "  (let ((pks (st/db-pk-range s 1 0 10 -1))\n"
+       "        (indexed (st/db-index-eq s 1 \"idx_code\" (dbt/DbInt 17))))\n"
+       "    (and (fx= (st/db-snap-count s 1) 2)\n"
+       "         (fx= (len pks) 2) (fx= (dbt/dbrow-pk (car pks)) 3) (fx= (dbt/dbrow-pk (cadr pks)) 8)\n"
+       "         (fx= (len indexed) 1) (fx= (dbt/dbrow-pk (car indexed)) 8)\n"
+       "         (cached-sum? s 15 2))))\n"
+       ";; Verify that a second commit rebuilds the cached column and extends the secondary index.\n"
+       "(def- extend? ((s st/DbSnap)) -> bool\n"
+       "  (match (e/alndb-wasm-commit s (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 5 3 77))\n"
+       "    ((r/Err _) nil)\n"
+       "    ((r/Ok next)\n"
+       "     (let ((rows (st/db-index-eq next 1 \"idx_code\" (dbt/DbInt 77))))\n"
+       "       (and (fx= (len rows) 1) (fx= (dbt/dbrow-pk (car rows)) 5) (cached-sum? next 18 3))))))\n"
+       ";; Match duplicate errors without accepting unrelated failures.\n"
+       "(def- conflict? ((x (r/Result st/DbSnap dbt/DbErr))) -> bool\n"
+       "  (match x ((r/Err (dbt/DbErrConflict _)) t) (_ nil)))\n"
+       ";; Check rollback, both bulk-path duplicate cases, and subsequent autocommit.\n"
+       "(def txn-check () -> i64\n"
+       "  (let* ((empty (e/alndb-wasm-open))\n"
+       "         (s0 (e/alndb-wasm-rollback empty (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 8 22 17)))\n"
+       "         (bad (e/alndb-wasm-commit empty\n"
+       "                (e/alndb-wasm-stage-insert (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 8 22 17) 8 33 99)))\n"
+       "         (good (e/alndb-wasm-commit s0\n"
+       "                 (e/alndb-wasm-stage-insert (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 8 22 17) 3 -7 0))))\n"
+       "    (match good\n"
+       "      ((r/Ok s)\n"
+       "       (let* ((fail (e/alndb-wasm-commit s\n"
+       "                     (e/alndb-wasm-stage-insert (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 5 3 77) 3 4 99)))\n"
+       "              (rolled (e/alndb-wasm-rollback s (e/alndb-wasm-stage-insert (e/alndb-wasm-begin) 5 3 77))))\n"
+       "         (if (and (fx= (st/db-snap-count s0 1) 0) (conflict? bad) (conflict? fail)\n"
+       "                  (extend? s) (check-commit s) (check-commit rolled)\n"
+       "                  (match (e/alndb-wasm-put rolled 3 4 99)\n"
+       "                    ((r/Ok next) (and (fx= (st/db-snap-count next 1) 2)\n"
+       "                        (let ((rs (st/db-index-eq next 1 \"idx_code\" (dbt/DbInt 99))))\n"
+       "                          (and (fx= (len rs) 1) (fx= (dbt/dbrow-pk (car rs)) 3))))) ((r/Err _) nil)))\n"
+       "           1 0)))\n"
+       "      ((r/Err _) 0))))\n"
+       "(export-c \"txn_check\" txn-check () -> i64)\n"
+       ";; Fill to the actual capacity so the last step exercises the capped growth path.\n"
+       "(def- fill-stage ((buf !i64-vec) (i i64)) -> !i64-vec\n"
+       "  (if (fx= i 200000) buf (fill-stage (e/alndb-wasm-stage-insert buf i -1 2) (fx+ i 1))))\n"
+       ";; Check malformed buffers and verify that a poisoned staging buffer cannot be reused.\n"
+       "(def- invalid? ((snap st/DbSnap) (buf !i64-vec)) -> bool\n"
+       "  (match (e/alndb-wasm-commit snap buf) ((r/Err (dbt/DbErrConstraint _)) t) (_ nil)))\n"
+       ";; Exercise overflow before decode without building hundreds of thousands of persistent rows.\n"
+       "(def txn-bounds () -> i64\n"
+       "  (let* ((s (e/alndb-wasm-open)) ((buf !i64-vec) (fill-stage (e/alndb-wasm-begin) 0))\n"
+       "         (complete (and (fx= (at buf 0) 200000) (fx= (at buf 599998) 199999)))\n"
+       "         ((poisoned !i64-vec) (e/alndb-wasm-stage-insert buf 200000 -1 2)))\n"
+       "    (if (and complete (invalid? s (i64-vec-make 0 0)) (invalid? s (i64-vec-make 1 1))\n"
+       "             (invalid? s (e/alndb-wasm-stage-insert poisoned 0 0 0)) (fx= (st/db-snap-count s 1) 0)) 1 0)))\n"
+       "(export-c \"txn_bounds\" txn-bounds () -> i64)\n"))
+
+;; Build the inline JS verifier for functionality shared by both profiles and the full-only operations.
+(def- verify-js-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const wasmPath = process.argv[2];\n"
+    "const full = process.argv[3] === 'embed_wasm';\n"
+    "const bytes = fs.readFileSync(wasmPath);\n"
+    "function genBal(id) { return ((id * 7919) + 13) % 100000; }\n"
+    "function genCode(id) { return ((id * 31337) + 7) % 5000; }\n"
+    "function probeKey(i, n) { return (((i % n) * (2654435761 % n)) % n); }\n"
+    "const N = 1000, PK_N = 5000, IDX_N = 1000;\n"
+    "let wantPk = 0n;\n"
+    "for (let i = 0; i < PK_N; i++) wantPk += BigInt(genBal(probeKey(i, N)));\n"
+    "const byCode = new Map();\n"
+    "for (let id = 0; id < N; id++) {\n"
+    "  const c = genCode(id);\n"
+    "  if (!byCode.has(c)) byCode.set(c, []);\n"
+    "  byCode.get(c).push(genBal(id));\n"
+    "}\n"
+    "let wantIdx = 0n;\n"
+    "for (let i = 0; i < IDX_N; i++) {\n"
+    "  const c = genCode(probeKey(i, N));\n"
+    "  for (const b of (byCode.get(c) || [])) wantIdx += BigInt(b);\n"
+    "}\n"
+    "let wantSumGe = 0n;\n"
+    "for (let id = 0; id < N; id++) {\n"
+    "  const b = genBal(id);\n"
+    "  if (b >= 50000) wantSumGe += BigInt(b);\n"
+    "}\n"
+    "let reactBals = new Array(256);\n"
+    "for (let id = 0; id < 256; id++) reactBals[id] = genBal(id);\n"
+    "for (let i = 0; i < 1000; i++) {\n"
+    "  const pk = (i * 37) % 256;\n"
+    "  reactBals[pk] = (i * 7919 + 101) % 100000;\n"
+    "}\n"
+    "let wantReact = 0n;\n"
+    "for (let id = 0; id < 256; id++) if (reactBals[id] >= 50000) wantReact += BigInt(reactBals[id]);\n"
+    "WebAssembly.instantiate(bytes, {}).then(({instance}) => {\n"
+    "  const e = instance.exports;\n"
+    "  const chk = (name, got, want) => {\n"
+    "    if (got !== want) { console.error('FAIL', name, 'got=' + got, 'want=' + want); process.exit(1); }\n"
+    "  };\n"
+    "  chk('ping', e.alndb_wasm_ping(42n), BigInt(genBal(42)));\n"
+    "  chk('build_10k', e.alndb_wasm_build_10k(BigInt(N)), BigInt(N));\n"
+    "  chk('build_10k_single', e.alndb_wasm_build_10k_single(BigInt(N)), BigInt(N));\n"
+    "  chk('build_staged_growth', e.alndb_wasm_build_staged(BigInt(N)), BigInt(N));\n"
+    "  chk('build_staged_bounds', e.alndb_wasm_build_staged(200001n), -1n);\n"
+    "  chk('txn_commit_and_abort', e.txn_check(), 1n);\n"
+    "  chk('txn_buffer_bounds', e.txn_bounds(), 1n);\n"
+    "  chk('integer_index_parity', e.accounts_check(), 1n);\n"
+    "  chk('insert_existing_pk', e.accounts_upsert_check(0n), 1n);\n"
+    "  chk('update_missing_pk', e.accounts_upsert_check(1n), 1n);\n"
+    "  chk('update_changed_code', e.accounts_upsert_check(2n), 1n);\n"
+    "  const packRows = (n) => {\n"
+    "    const sz = n * 16 + 1;\n"
+    "    const ptr = e.alien_wasm_alloc(sz);\n"
+    "    if (!ptr) { console.error('FAIL alien_wasm_alloc'); process.exit(1); }\n"
+    "    const u8 = new Uint8Array(e.memory.buffer, ptr, sz);\n"
+    "    const putU28 = (off, v) => {\n"
+    "      u8[off] = 0x80 | (v & 0x7f);\n"
+    "      u8[off + 1] = 0x80 | ((v >>> 7) & 0x7f);\n"
+    "      u8[off + 2] = 0x80 | ((v >>> 14) & 0x7f);\n"
+    "      u8[off + 3] = 0x80 | ((v >>> 21) & 0x7f);\n"
+    "    };\n"
+    "    for (let id = 0; id < n; id++) {\n"
+    "      const off = id * 16;\n"
+    "      putU28(off, id); putU28(off + 4, genCode(id));\n"
+    "      putU28(off + 8, genBal(id)); putU28(off + 12, id & 3);\n"
+    "    }\n"
+    "    u8[n * 16] = 0;\n"
+    "    return { ptr, sz };\n"
+    "  };\n"
+    "  const maxBuf = packRows(1);\n"
+    "  new Uint8Array(e.memory.buffer, maxBuf.ptr, maxBuf.sz).fill(255, 8, 12);\n"
+    "  chk('max_u28_balance', e.alndb_put_batch(maxBuf.ptr, 1n, 50000n), 268435455n);\n"
+    "  e.alien_wasm_free(maxBuf.ptr, maxBuf.sz);\n"
+    "  const pkBuf = packRows(N);\n"
+    "  chk('put_batch_cnt', e.alndb_put_batch(pkBuf.ptr, BigInt(N), -1n), BigInt(N));\n"
+    "  chk('put_batch_sum', e.alndb_put_batch(pkBuf.ptr, BigInt(N), 50000n), wantSumGe);\n"
+    "  chk('bounds_put_batch', e.alndb_put_batch(pkBuf.ptr, 0n, -1n), -1n);\n"
+    "  const dupBuf = packRows(4);\n"
+    "  const du8 = new Uint8Array(e.memory.buffer, dupBuf.ptr, dupBuf.sz);\n"
+    "  du8[16] = du8[0]; du8[17] = du8[1]; du8[18] = du8[2]; du8[19] = du8[3];\n"
+    "  chk('dup_pk_put_batch', e.alndb_put_batch(dupBuf.ptr, 4n, -1n), -1n);\n"
+    "  e.alien_wasm_free(dupBuf.ptr, dupBuf.sz);\n"
+    "  const unsorted = packRows(4);\n"
+    "  const raw = new Uint8Array(e.memory.buffer, unsorted.ptr, unsorted.sz);\n"
+    "  const first = raw.slice(0, 16);\n"
+    "  raw.copyWithin(0, 48, 64); raw.set(first, 48);\n"
+    "  raw.fill(255, 4, 8);\n"
+    "  chk('wide_unsorted_put_batch', e.alndb_put_batch(unsorted.ptr, 4n, 0n), 47566n);\n"
+    "  e.alien_wasm_free(unsorted.ptr, unsorted.sz);\n"
+    "  e.alien_wasm_free(pkBuf.ptr, pkBuf.sz);\n"
+    "  chk('pk_batch', e.alndb_wasm_pk_batch(BigInt(N), BigInt(PK_N)), wantPk);\n"
+    "  chk('idx_batch', e.alndb_wasm_idx_batch(BigInt(N), BigInt(IDX_N)), wantIdx);\n"
+    "  chk('sum_ge', e.alndb_wasm_sum_ge(BigInt(N), 50000n, 5n), wantSumGe);\n"
+    "  chk('reactive', e.alndb_wasm_reactive_bench(256n, 1000n, 50000n), wantReact);\n"
+    "  chk('bounds_build', e.alndb_wasm_build_10k(0n), -1n);\n"
+    "  chk('bounds_pk', e.alndb_wasm_pk_batch(10n, -1n), -1n);\n"
+    "  chk('bounds_sum', e.alndb_wasm_sum_ge(10n, 0n, 0n), -1n);\n"
+    "  chk('bounds_react', e.alndb_wasm_reactive_bench(0n, 10n, 0n), -1n);\n"
+    "  if (!full) {\n"
+    "    let wantSum50k = 0n;\n"
+    "    for (let id = 0; id < 50000; id++) { const b = genBal(id); if (b >= 50000) wantSum50k += BigInt(b); }\n"
+    "    for (let rep = 0; rep < 20; rep++) {\n"
+    "      chk('repeat_single_' + rep, e.alndb_wasm_build_10k_single(10000n), 10000n);\n"
+    "      if (e.alien_last_error() !== 0) { console.error('FAIL repeat_single err', rep, e.alien_last_error()); process.exit(1); }\n"
+    "    }\n"
+    "    for (let rep = 0; rep < 20; rep++) {\n"
+    "      chk('repeat_sum50k_' + rep, e.alndb_wasm_sum_ge(50000n, 50000n, 1n), wantSum50k);\n"
+    "      if (e.alien_last_error() !== 0) { console.error('FAIL repeat_sum50k err', rep, e.alien_last_error()); process.exit(1); }\n"
+    "    }\n"
+    "    const pages = e.memory.buffer.byteLength / 65536;\n"
+    "    if (pages > 1024) { console.error('FAIL bounded_pages', pages); process.exit(1); }\n"
+    "  }\n"
+    "  let recall = 'not applicable';\n"
+    "  if (full) {\n"
+    "  const hq = e.alndb_wasm_hnsw_query(200n, 32n, 10n, 10n);\n"
+    "  if (hq < 0n) { console.error('FAIL hnsw_query', hq); process.exit(1); }\n"
+    "  recall = e.alndb_wasm_hnsw_recall_bps(200n, 32n, 20n, 10n);\n"
+    "  if (recall < 9500n) { console.error('FAIL hnsw_recall_bps', recall); process.exit(1); }\n"
+    "  const fq = e.alndb_wasm_fts_bench(500n, 20n, 5n);\n"
+    "  if (fq < 0n) { console.error('FAIL fts_bench', fq); process.exit(1); }\n"
+    "  chk('fts_verify', e.alndb_wasm_fts_verify(2000n), 1n);\n"
+    "  chk('bounds_hnsw', e.alndb_wasm_hnsw_query(0n, 32n, 1n, 1n), -1n);\n"
+    "  chk('bounds_fts', e.alndb_wasm_fts_verify(100n), 0n);\n"
+    "  chk('bounds_fts_hi', e.alndb_wasm_fts_verify(50001n), 0n);\n"
+    "  chk('ping_big_no_wrap', e.alndb_wasm_ping(1000000000000000n), 13n);\n"
+    "  chk('hnsw_recall_k_gt_n', e.alndb_wasm_hnsw_recall_bps(5n, 8n, 2n, 10n), 10000n);\n"
+    "  chk('hnsw_nq_upper_cap', e.alndb_wasm_hnsw_recall_bps(5n, 8n, 10001n, 2n), -1n);\n"
+    "  chk('pk_batch_upper_cap', e.alndb_wasm_pk_batch(10n, 1000001n), -1n);\n"
+    "  chk('idx_batch_upper_cap', e.alndb_wasm_idx_batch(10n, 200001n), -1n);\n"
+    "  chk('sum_ge_upper_cap', e.alndb_wasm_sum_ge(10n, 0n, 10001n), -1n);\n"
+    "  chk('reactive_upper_cap', e.alndb_wasm_reactive_bench(10n, 100001n, 0n), -1n);\n"
+    "  }\n"
+    "  console.log('WASM32_VERIFY_OK recall_bps=' + recall + ' bytes=' + bytes.length);\n"
+    "}).catch(err => { console.error(err); process.exit(1); });\n"))
+
+;; Verify the optional raw host ABI separately from the capability-free profiles.
+(def- host-verify-js-src () -> str
+  (cat
+    "const assert = require('node:assert/strict');\n"
+    "const bytes = require('node:fs').readFileSync(process.argv[2]);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "assert.deepEqual(WebAssembly.Module.imports(mod), []);\n"
+    "const e = new WebAssembly.Instance(mod, {}).exports;\n"
+    "const p = e.alien_wasm_alloc(72);\n"
+    "assert.notEqual(p, 0);\n"
+    "const ptr = BigInt(p);\n"
+    "const stage = (i, pk, bal, code) => e.alndb_stage_row(ptr, i, pk, bal, code);\n"
+    "const commit = (n, thresh) => e.alndb_put_staged_batch(ptr, n, thresh);\n"
+    "try {\n"
+    "  assert.equal(stage(1n, 4n, 50001n, 0n), 1n);\n"
+    "  assert.equal(stage(0n, 0n, -9n, 17n), 1n);\n"
+    "  const lanes = new DataView(e.memory.buffer, p, 72);\n"
+    "  const want = [0n, -9n, 17n, 4n, 50001n, 0n];\n"
+    "  assert.equal(stage(2n, 9223372036854775807n, -9223372036854775808n, 7n), 1n);\n"
+    "  want.push(9223372036854775807n, -9223372036854775808n, 7n);\n"
+    "  assert.equal(stage(-1n, 0n, 0n, 0n), -1n);\n"
+    "  assert.equal(stage(200000n, 0n, 0n, 0n), -1n);\n"
+    "  assert.equal(stage(9223372036854775807n, 0n, 0n, 0n), -1n);\n"
+    "  assert.equal(e.alndb_stage_row(ptr + 1n, 0n, 0n, 0n, 0n), -1n);\n"
+    "  assert.equal(e.alndb_stage_row(4294967288n, 0n, 0n, 0n, 0n), -1n);\n"
+    "  for (let i = 0; i < want.length; i++) assert.equal(lanes.getBigInt64(i * 8, true), want[i]);\n"
+    "  assert.equal(commit(0n, -1n), -1n);\n"
+    "  assert.equal(commit(3n, -1n), -1n);\n"
+    "  assert.equal(commit(2n, -1n), 2n);\n"
+    "  assert.equal(commit(2n, 50000n), 50001n);\n"
+    "  assert.equal(stage(1n, 0n, 2n, 3n), 1n);\n"
+    "  assert.equal(commit(2n, -1n), -1n);\n"
+    "  assert.equal(stage(1n, 4n, 2n, 3n), 1n);\n"
+    "  assert.equal(commit(2n, -1n), 2n);\n"
+    "} finally { e.alien_wasm_free(p, 72); }\n"
+    "console.log('WASM32_VERIFY_OK import_free_host_staging');\n"))
+
+;; Run the verification script under one JS runtime binary and return 0 on PASS, 1 on FAIL.
+(def- run-runtime ((label str) (bin str) (profile str) (js-path str) (wasm-path str)) -> i64 (!exec !io)
+  (if (fx= (len bin) 0)
+    (progn
+      (print (cat "[SKIP] " label ": runtime not found"))
+      0)
+    (let* ((r (sys-exec (list bin js-path wasm-path profile) ""))
+           (rc (at r 0))
+           (out (rtrim (at r 1)))
+           (err (rtrim (at r 2))))
+      (if (and (fx= rc 0) (contains-p out "WASM32_VERIFY_OK"))
+        (progn
+          (print (cat "[PASS] " label ": " out))
+          0)
+        (progn
+          (print (cat "[FAIL] " label ": rc=" (str rc) " out=" out " err=" err))
+          1)))))
+
+;; Compile one pure profile with its transaction assertions, then run both JS hosts.
+(def- run-profile ((dir str) (profile str) (js-path str) (node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
+  (let* ((wasm-path (cat dir "/" profile ".wasm"))
+         (src (cat dir "/" profile ".aln"))
+         (_w (write-file src (txn-src (cat "db." profile))))
+         (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
+                             "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                             "--wasm-min-pages" "16" "--wasm-max-pages" "1024"
+                             "--lib-dir" "lib" "--file" src
+                             "--out-obj" wasm-path) "")))
+    (if (not (fx= (at bc 0) 0))
+      (progn (print (cat "[FAIL] " profile " compile failed: " (at bc 1) " " (at bc 2))) 1)
+      (let ((node-fails (run-runtime (cat "Node " profile) node-bin profile js-path wasm-path))
+            (bun-fails (run-runtime (cat "Bun " profile) bun-bin profile js-path wasm-path)))
+        (fx+ node-fails bun-fails)))))
+
+;; Build the FFI-enabled adapter and exercise the raw ABI under both hosts.
+(def- run-host-staging ((dir str) (node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/verify_host.js"))
+         (wasm (cat dir "/embed_wasm_host_rows.wasm"))
+         (_w (write-file src (host-verify-js-src)))
+         (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "ffi" "--strict-types" "-O2"
+                             "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                             "--lib-dir" "lib" "--file" "lib/db/embed_wasm_host_rows.aln"
+                             "--out-obj" wasm) "")))
+    (if (not (fx= (at bc 0) 0))
+      (progn (print (cat "[FAIL] host staging compile: " (at bc 2))) 1)
+      (fx+ (run-runtime "Node host staging" node-bin "host" src wasm)
+           (run-runtime "Bun host staging" bun-bin "host" src wasm)))))
+
+;; Run all Wasm regressions in one disposable directory.
+(def- run-profiles ((node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndb_w10_wasm_XXXXXX") ""))
+         (tdir (rtrim (at mk 1))))
+    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+      (progn (print "[FAIL] mktemp -d failed") 1)
+      (let* ((js-path (cat tdir "/verify.js"))
+             (_w (write-file js-path (verify-js-src)))
+             (full (run-profile tdir "embed_wasm" js-path node-bin bun-bin))
+             (lite (run-profile tdir "embed_lite_wasm" js-path node-bin bun-bin))
+             (host (run-host-staging tdir node-bin bun-bin))
+             (rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+        (if (and (fx= full 0) (fx= lite 0) (fx= host 0) (fx= (at rm 0) 0))
+          (progn (print "W10_WASM32_TEST_OK") 0)
+          1)))))
+
+;; Report a distinct skip when no runtime can exercise the emitted binary.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((node-bin (find-tool "node")) (bun-bin (find-tool "bun")))
+    (if (and (fx= (len node-bin) 0) (fx= (len bun-bin) 0))
+      (progn (print "[SKIP] Wasm32 E2E: Node and Bun not found") 0)
+      (run-profiles node-bin bun-bin))))

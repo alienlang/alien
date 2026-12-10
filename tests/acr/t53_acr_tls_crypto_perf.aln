@@ -1,0 +1,518 @@
+;;; tests/acr/t53_acr_tls_crypto_perf.aln -- TLS record-crypto correctness and throughput for lib/acr_tls.aln
+;;; (a) RFC 8439 ChaCha20 / Poly1305 / AEAD, NIST SP 800-38D AES-128-GCM and FIPS 180-4 SHA-256 vectors
+;;; (b) Edge lengths 0..65536 for both AEADs: round trips plus frozen ciphertext digests recorded from the
+;;;     previous implementation, and 1-bit tamper rejection of the AAD, ciphertext and tag
+;;; (c) In-process 1 MiB AEAD and SHA-256 throughput, then live TLS 1.3 (both suites) and HTTPS loopback
+;;;     throughput, each printed next to the baseline measured before the crypto rewrite
+
+(import acr_tls :as tls)
+(import acr_net :as net)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Abort with a focused test label.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t53 FAIL: " label))))
+
+;; Convert an expected success into a checked, nonnullable test value.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t53 FAIL (nil): " label)) value))
+
+;; Convert one hexadecimal digit to a nibble.
+(def- hex-digit ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t 0)))
+
+;; Decode a hexadecimal fixture from right to left.
+(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc)
+    (hex-loop s (fx- i 2)
+      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
+
+;; Decode an even-length hexadecimal fixture.
+(def- hex ((s str)) -> str
+  (hex-loop s (fx- (len s) 2) nil))
+
+;; Encode bytes as lowercase hexadecimal, last byte first into the accumulator.
+(def- to-hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc)
+    (let ((b (byte s i)))
+      (to-hex-loop s (fx- i 1)
+        (cons (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+              (cons (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)) acc))))))
+
+;; Lowercase hexadecimal encoding for digests and failure messages.
+(def- to-hex ((s str)) -> str (to-hex-loop s (fx- (len s) 1) nil))
+
+;; Assert byte equality, showing both sides in hex on mismatch.
+(def- assert-eq ((label str) (got str) (expected str)) -> bool
+  (if (equal got expected) t
+    (error (cat "t53 FAIL: " label " got=" (to-hex got) " exp=" (to-hex expected)))))
+
+;; Flip the lowest bit of the byte at i.
+(def- flip-at ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Deterministic pseudo-random bytes: a SHA-256 counter stream under seed, trimmed to n bytes.
+(def- prand-loop ((seed str) (n i64) (have i64) (acc (list str))) -> str
+  (if (fx>= have n) (sub (bytes-concat (reverse acc)) 0 n)
+    (prand-loop seed n (fx+ have 32) (cons (sha256 (cat seed (str have))) acc))))
+
+;; n deterministic test bytes derived from seed.
+(def- prand ((seed str) (n i64)) -> str (prand-loop seed n 0 nil))
+
+;; Repeat s count times with one join.
+(def- repeat-str ((s str) (count i64) (acc (list str))) -> str
+  (if (fx<= count 0) (bytes-concat acc) (repeat-str s (fx- count 1) (cons s acc))))
+
+;; Elapsed microseconds since t0 (at least 1, so rates never divide by zero).
+(def- elapsed-us ((t0 i64)) -> i64 !io
+  (let ((d (fx/ (fx- (sys-time-ns) t0) 1000))) (if (fx< d 1) 1 d)))
+
+;; Format bytes per microsecond (MB/s) with one decimal.
+(def- mbps ((bytes i64) (us i64)) -> str
+  (let ((tenths (fx/ (fx* bytes 10) us)))
+    (cat (str (fx/ tenths 10)) "." (str (fxmod tenths 10)) " MB/s")))
+
+;; Print one throughput line beside its pre-rewrite baseline (in tenths of MB/s).
+(def- report ((label str) (bytes i64) (us i64) (before-tenths i64)) -> bool !io
+  (let ((after-tenths (fx/ (fx* bytes 10) us)))
+    (print (cat "  " label ": " (mbps bytes us) " (x86-64 before " (str (fx/ before-tenths 10)) "."
+                (str (fxmod before-tenths 10)) " MB/s, x" (str (fx/ after-tenths (if (fx< before-tenths 1) 1 before-tenths)))
+                "." (str (fxmod (fx/ (fx* after-tenths 10) (if (fx< before-tenths 1) 1 before-tenths)) 10)) ")"))
+    t))
+
+;; ============================================================================
+;; (a) Known-answer vectors
+;; ============================================================================
+
+;; The RFC 8439 sunscreen plaintext shared by the 2.4.2 and 2.8.2 vectors.
+(def- sunscreen () -> str
+  "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+
+;; RFC 8439 2.3.2 block, 2.4.2 encryption, 2.5.2 Poly1305 and 2.8.2 AEAD vectors.
+(def- test-rfc8439 () -> bool !io
+  (print "[RFC 8439 ChaCha20-Poly1305]")
+  (let* ((k (hex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (blk (tls/chacha20-block k 1 (hex "000000090000004a00000000")))
+         (enc (tls/chacha20-encrypt k 1 (hex "000000000000004a00000000") (sunscreen)))
+         (pk (hex "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"))
+         (ak (hex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"))
+         (an (hex "070000004041424344454647")) (aad (hex "50515253c0c1c2c3c4c5c6c7"))
+         (sealed (tls/aead-encrypt ak an aad (sunscreen))))
+    (assert-eq "2.3.2 block" blk
+      (hex (cat "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
+                "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")))
+    (assert-eq "2.4.2 encryption" enc
+      (hex (cat "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+                "f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8"
+                "07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736"
+                "5af90bbf74a35be6b40b8eedf2785e42874d")))
+    (assert-eq "2.4.2 decryption" (tls/chacha20-encrypt k 1 (hex "000000000000004a00000000") enc) (sunscreen))
+    (assert-eq "2.5.2 poly1305" (tls/poly1305-mac pk "Cryptographic Forum Research Group")
+      (hex "a8061dc1305136c6c22b8baf0c0127a9"))
+    (assert-eq "2.8.2 ciphertext" (sub sealed 0 (fx- (len sealed) 16))
+      (hex (cat "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+                "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+                "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+                "3ff4def08e4b7a9de576d26586cec64b6116")))
+    (assert-eq "2.8.2 tag" (sub sealed (fx- (len sealed) 16) (len sealed)) (hex "1ae10b594f09e26a7e902ecbd0600691"))
+    (assert-eq "2.8.2 open" (need "aead open" (tls/aead-decrypt ak an aad sealed)) (sunscreen))
+    (print "  block, stream, poly1305 and AEAD vectors: PASS")
+    t))
+
+;; NIST GCM test cases 1-4 for AES-128 (zero key, multi-block, AAD and a partial final block).
+(def- test-gcm-nist () -> bool !io
+  (print "[NIST SP 800-38D AES-128-GCM]")
+  (let* ((z16 (hex "00000000000000000000000000000000")) (z12 (hex "000000000000000000000000"))
+         (k (hex "feffe9928665731c6d6a8f9467308308")) (iv (hex "cafebabefacedbaddecaf888"))
+         (p (hex (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                      "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")))
+         (c (hex (cat "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+                      "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985")))
+         (aad (hex "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (tc4 (tls/aes128-gcm-encrypt k iv aad (sub p 0 60))))
+    (assert-eq "TC1" (tls/aes128-gcm-encrypt z16 z12 "" "") (hex "58e2fccefa7e3061367f1d57a4e7455a"))
+    (assert-eq "TC2" (tls/aes128-gcm-encrypt z16 z12 "" z16)
+      (hex "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"))
+    (assert-eq "TC3" (tls/aes128-gcm-encrypt k iv "" p) (cat c (hex "4d5c2af327cd64a62cf35abd2ba6fab4")))
+    (assert-eq "TC4" tc4 (cat (sub c 0 60) (hex "5bc94fbc3221a5db94fae95ae7121a47")))
+    (assert-eq "TC4 open" (need "tc4 open" (tls/aes128-gcm-decrypt k iv aad tc4)) (sub p 0 60))
+    (print "  test cases 1-4: PASS")
+    t))
+
+;; FIPS 180-4 / NIST CSRC SHA-256 examples, plus the HKDF-SHA256 RFC 5869 test case 1 PRK and OKM.
+(def- test-sha256 () -> bool !io
+  (print "[FIPS 180-4 SHA-256 / RFC 5869 HKDF]")
+  (assert-eq "sha256 empty" (sha256 "") (hex "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+  (assert-eq "sha256 abc" (sha256 "abc") (hex "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+  (assert-eq "sha256 448-bit" (sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    (hex "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+  (assert-eq "sha256 million a" (sha256 (repeat-str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 25000 nil))
+    (hex "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))
+  (let ((prk (tls/hkdf-extract (hex "000102030405060708090a0b0c") (hex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))))
+    (assert-eq "hkdf prk" prk (hex "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
+    (assert-eq "hkdf okm" (tls/hkdf-expand prk (hex "f0f1f2f3f4f5f6f7f8f9") 42)
+      (hex "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")))
+  (print "  SHA-256 and HKDF vectors: PASS")
+  t)
+
+;; ============================================================================
+;; (b) Edge lengths, frozen digests and tamper rejection
+;; ============================================================================
+
+;; Plaintext lengths around every block, word and record boundary of both ciphers.
+(def- edge-lengths () -> (list i64)
+  (list 0 1 15 16 17 63 64 65 16384 65536))
+
+;; SHA-256 of the ChaCha20-Poly1305 and AES-128-GCM sealed outputs for each edge length, recorded with the
+;; implementation that preceded the rewrite (same deterministic inputs as test-edge-one).
+(def- edge-digests () -> (list str)
+  (list "241a97db158de3a432ae935ba45c81f934cda5e4afbeea1d360c283c67cff612"
+        "ad769fda071a0bc8461d60ba094c2d6038aa15b62313dc7cf2dbabf3cb778bb4"
+        "0d327c9f1e3b98510ade7de3a0df08efb387e1eacc04a2aff7e1320ff0adda07"
+        "7e1203f576d8a19198d2384705f8000e96b113f4bb62e4e5b7b07df930f10b6e"
+        "b93d5236ae8a1364568b9182c279ec264b76a0c6c07d162a970da347101f63aa"
+        "33c1395bf9e941bad14b5f40dab26154740055585b7b1550955b080b49051c9b"
+        "95624c294eaaa829497a9c6de03e306518cb26ed8b8a7190cf25fea79853475c"
+        "ba25d586decb76128afa438d03a841cdf9aa07f9311c1f114f41d4821bf10dbd"
+        "22c726040ba3f4466707acf956ac2ef978cbe36c6031fde4187ff3c88038aa9a"
+        "159b7d7f7d53bbf1c65c73faa1834c0b1b6e508324181723fc3afaac3876a161"))
+
+;; Round-trip, digest-check and tamper-check one length for both AEADs.
+(def- test-edge-one ((n i64) (want str)) -> bool
+  (let* ((k32 (sha256 "t53-key")) (k16 (sub (sha256 "t53-key16") 0 16)) (nonce (sub (sha256 "t53-nonce") 0 12))
+         (aad (cat "t53-aad-" (str n))) (pt (prand "t53-pt" n))
+         (cc (tls/aead-encrypt k32 nonce aad pt)) (gc (tls/aes128-gcm-encrypt k16 nonce aad pt))
+         (label (cat "len " (str n))))
+    (assert-ok (cat label " sealed sizes") (and (fx= (len cc) (fx+ n 16)) (fx= (len gc) (fx+ n 16))))
+    (assert-eq (cat label " frozen digest") (sha256 (cat cc gc)) (hex want))
+    (assert-eq (cat label " chacha open") (need "chacha open" (tls/aead-decrypt k32 nonce aad cc)) pt)
+    (assert-eq (cat label " gcm open") (need "gcm open" (tls/aes128-gcm-decrypt k16 nonce aad gc)) pt)
+    (assert-ok (cat label " chacha aad flip") (null (tls/aead-decrypt k32 nonce (flip-at aad 0) cc)))
+    (assert-ok (cat label " gcm aad flip") (null (tls/aes128-gcm-decrypt k16 nonce (flip-at aad 0) gc)))
+    (assert-ok (cat label " chacha tag flip") (null (tls/aead-decrypt k32 nonce aad (flip-at cc (fx+ n 15)))))
+    (assert-ok (cat label " gcm tag flip") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc (fx+ n 15)))))
+    (assert-ok (cat label " chacha first tag byte") (null (tls/aead-decrypt k32 nonce aad (flip-at cc n))))
+    (assert-ok (cat label " gcm first tag byte") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc n))))
+    (if (fx= n 0) t
+      (and (assert-ok (cat label " chacha ct flip") (null (tls/aead-decrypt k32 nonce aad (flip-at cc (fx- n 1)))))
+           (assert-ok (cat label " gcm ct flip") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc (fx- n 1)))))
+           (assert-ok (cat label " chacha ct first") (null (tls/aead-decrypt k32 nonce aad (flip-at cc 0))))
+           (assert-ok (cat label " gcm ct first") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc 0))))
+           (assert-ok (cat label " gcm truncated") (null (tls/aes128-gcm-decrypt k16 nonce aad (sub gc 1 (len gc)))))
+           (assert-ok (cat label " chacha truncated") (null (tls/aead-decrypt k32 nonce aad (sub cc 1 (len cc)))))))))
+
+;; Walk the edge lengths beside their frozen digests.
+(def- test-edge-loop ((ns (list i64)) (ds (list str))) -> bool
+  (if (or (null ns) (null ds)) t
+    (and (test-edge-one (car ns) (car ds)) (test-edge-loop (cdr ns) (cdr ds)))))
+
+;; Every edge length round-trips, matches the old implementation byte for byte and rejects 1-bit tampering.
+(def- test-edges () -> bool !io
+  (print "[Edge lengths 0..65536]")
+  (test-edge-loop (edge-lengths) (edge-digests))
+  ;; The ChaCha20 stream must equal ChaCha20 blocks for consecutive counters, also mid-stream.
+  (let* ((k (sha256 "t53-stream")) (nonce (sub (sha256 "t53-stream-n") 0 12)) (zeros (prand "t53-zero" 0))
+         (z200 (repeat-str (bytes-byte 0) 200 nil)) (s (tls/chacha20-encrypt k 7 nonce z200)))
+    (assert-eq "stream block 7" (sub s 0 64) (tls/chacha20-block k 7 nonce))
+    (assert-eq "stream block 9" (sub s 128 192) (tls/chacha20-block k 9 nonce))
+    (assert-eq "stream tail" (sub s 192 200) (sub (tls/chacha20-block k 10 nonce) 0 8))
+    (assert-eq "empty stream" (tls/chacha20-encrypt k 7 nonce zeros) ""))
+  (print "  round trips, frozen digests, AAD/ciphertext/tag tamper rejection: PASS")
+  t)
+
+;; ============================================================================
+;; (c) Throughput
+;; ============================================================================
+
+;; Pre-rewrite baselines in tenths of MB/s: this harness under --acr -O2 W=1 on the x86-64 dev host, run against
+;; the previous lib/acr_tls.aln (other hosts and AArch64 builds print their own rates beside these).
+(def- before-chacha-enc () -> i64 133)
+(def- before-chacha-dec () -> i64 124)
+(def- before-gcm-enc () -> i64 65)
+(def- before-gcm-dec () -> i64 66)
+(def- before-sha256 () -> i64 14393)
+(def- before-tls-chacha () -> i64 117)
+(def- before-tls-gcm () -> i64 62)
+(def- before-https () -> i64 58)
+
+;; 1 MiB AEAD encrypt and decrypt for both suites plus SHA-256, in process.
+(def- bench-crypto () -> bool !io
+  (print "[In-process 1 MiB throughput]")
+  (let* ((n 1048576) (pt (prand "t53-bench" n))
+         (k32 (sha256 "t53-bk")) (k16 (sub k32 0 16)) (nonce (sub (sha256 "t53-bn") 0 12)) (aad "t53-bench-aad")
+         (t0 (sys-time-ns)) (cc (tls/aead-encrypt k32 nonce aad pt)) (us-ce (elapsed-us t0))
+         (t1 (sys-time-ns)) (cp (tls/aead-decrypt k32 nonce aad cc)) (us-cd (elapsed-us t1))
+         (t2 (sys-time-ns)) (gc (tls/aes128-gcm-encrypt k16 nonce aad pt)) (us-ge (elapsed-us t2))
+         (t3 (sys-time-ns)) (gp (tls/aes128-gcm-decrypt k16 nonce aad gc)) (us-gd (elapsed-us t3))
+         (t4 (sys-time-ns)) (h (sha256 pt)) (us-sh (elapsed-us t4)))
+    (assert-ok "bench chacha round trip" (equal (need "bench chacha" cp) pt))
+    (assert-ok "bench gcm round trip" (equal (need "bench gcm" gp) pt))
+    (assert-ok "bench sha256 length" (fx= (len h) 32))
+    (report "ChaCha20-Poly1305 encrypt" n us-ce (before-chacha-enc))
+    (report "ChaCha20-Poly1305 decrypt" n us-cd (before-chacha-dec))
+    (report "AES-128-GCM encrypt" n us-ge (before-gcm-enc))
+    (report "AES-128-GCM decrypt" n us-gd (before-gcm-dec))
+    (report "SHA-256" n us-sh (before-sha256))))
+
+;; Read application data until at least want bytes arrived, returning the connection and the byte count.
+(def- tls-drain ((conn tls/TLSConnection) (want i64) (got i64)) -> (? (pair tls/TLSConnection i64)) !io
+  (if (fx>= got want) (cons conn got)
+    (let ((rd (tls/acr-tls-read conn 20000)))
+      (if (or (null rd) (eq (cdr rd) 'eof)) nil
+        (tls-drain (car rd) want (fx+ got (len (cdr rd))))))))
+
+;; Read application data until at least want bytes arrived, concatenating them.
+(def- tls-read-all ((conn tls/TLSConnection) (want i64) (acc str)) -> (? (pair tls/TLSConnection str)) !io
+  (if (fx>= (len acc) want) (cons conn acc)
+    (let ((rd (tls/acr-tls-read conn 20000)))
+      (if (or (null rd) (eq (cdr rd) 'eof)) nil
+        (tls-read-all (car rd) want (cat acc (cdr rd)))))))
+
+;; Send payload over a live TLS 1.3 loopback connection under the named suite and time the transfer
+;; until the server acknowledges every byte (both ends encrypt or decrypt each record once).
+(def- bench-tls-suite ((suite str) (payload str) (before i64)) -> bool (!io !fs-ro !actors)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (der (car cert)) (seed (cdr cert))
+         (pin (need "pin" (tls/acr-tls-cert-pubkey der)))
+         (lr (need "listen" (net/acr-tcp-listen 0))) (lfd (car lr)) (port (cdr lr))
+         (want (len payload)) (parent (self))
+         (srv (spawn (lambda ()
+                (let ((conn (tls/acr-tls-accept-opts lfd der seed (map 'cipher-pref suite 'timeout-ms "20000"))))
+                  (if (null conn) (send parent (list 'srv-done "accept"))
+                    (let ((rd (tls-drain conn want 0)))
+                      (if (null rd) (send parent (list 'srv-done "read"))
+                        (let ((c2 (tls/acr-tls-write (car rd) (cat "ack:" (str (cdr rd))))))
+                          (if (null c2) (send parent (list 'srv-done "write"))
+                            (progn (tls/acr-tls-close c2) (send parent (list 'srv-done "ok"))))))))))
+              nil))
+         (conn (need (cat suite " connect")
+                 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'cipher-pref suite 'timeout-ms "20000"))))
+         (t0 (sys-time-ns))
+         (c2 (need (cat suite " write") (tls/acr-tls-write conn payload)))
+         (ack (need (cat suite " ack") (tls-read-all c2 (fx+ 4 (len (str want))) "")))
+         (us (elapsed-us t0))
+         (srv-res (recv-match ((list 'srv-done r) r) ((:after 30000) "timeout"))))
+    (net/acr-tcp-close lfd)
+    (tls/acr-tls-close (car ack))
+    (assert-ok (cat suite " server") (equal srv-res "ok"))
+    (assert-ok (cat suite " ack") (equal (cdr ack) (cat "ack:" (str want))))
+    (assert-ok (cat suite " negotiated") (fx= (tls/acr-tls-cipher conn) (if (equal suite "aes128gcm") 4865 4867)))
+    (report (cat "TLS 1.3 loopback " (if (equal suite "aes128gcm") "AES-128-GCM" "ChaCha20-Poly1305") " 1 MiB")
+      want us before)))
+
+;; HTTPS handler serving a fixed 256 KiB body.
+(def- (bulk-handler q) ((req (map sym q))) -> (map sym str)
+  (map ':status "200" ':content-type "application/octet-stream"
+       ':body (repeat-str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" 4096 nil)))
+
+;; Fetch the bulk body count times over fresh pinned HTTPS connections, returning the bytes received.
+(def- https-fetch ((port i64) (pin str) (count i64) (got i64)) -> i64 (!io !fs-ro)
+  (if (fx<= count 0) got
+    (let ((body (need "https body" (tls/acr-https-get-pinned "127.0.0.1" port "/bulk" pin))))
+      (assert-ok "https body length" (fx= (len body) 262144))
+      (https-fetch port pin (fx- count 1) (fx+ got (len body))))))
+
+;; Four sequential 256 KiB HTTPS GETs, each a full handshake plus encrypted response.
+(def- bench-https () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (der (car cert))
+         (pin (need "https pin" (tls/acr-tls-cert-pubkey der)))
+         (handle (tls/acr-https-start 0 bulk-handler der (cdr cert)))
+         (port (tls/acr-https-port handle))
+         (t0 (sys-time-ns)) (got (https-fetch port pin 4 0)) (us (elapsed-us t0)))
+    (tls/acr-https-stop handle)
+    (let ((tenths (fx/ 40000000 us)))
+      (print (cat "  HTTPS 4 x 256 KiB GET: " (str (fx/ tenths 10)) "." (str (fxmod tenths 10)) " req/s (x86-64 before 22.0 req/s)")))
+    (report "HTTPS loopback (handshake + 256 KiB body)" got us (before-https))))
+
+;; Live TLS 1.3 throughput for both suites and HTTPS.
+(def- bench-live () -> bool (!io !fs-ro !actors !dyn)
+  (print "[Live TLS 1.3 / HTTPS loopback throughput]")
+  (let ((payload (prand "t53-live" 1048576)))
+    (bench-tls-suite "chacha20" payload (before-tls-chacha))
+    (bench-tls-suite "aes128gcm" payload (before-tls-gcm))
+    (bench-https)))
+
+;; ============================================================================
+;; Main
+;; ============================================================================
+
+;; Flip bit b (0..7) of byte i.
+(def- flip-bit-at ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fxshl 1 b))) (sub s (fx+ i 1) (len s))))
+
+;; Assert that thunk traps under xa-try (used for counter-wraparound and malformed-size rejection).
+(def- assert-err ((label str) (th (fn () str))) -> bool !try
+  (let ((r (xa-try th)))
+    (assert-ok (cat label " must error") (not (eq (at r 0) 'ok)))))
+
+;; Verify all 128 single-bit tag flips on both AEADs reject authentication.
+(def- test-all-tag-bits ((k16 str) (k32 str) (iv str) (aad str) (gc str) (cc str) (base i64) (bit i64)) -> bool
+  (if (fx>= bit 128) t
+    (let ((bi (fx+ base (fxshr bit 3))) (sh (fxand bit 7)))
+      (assert-ok (cat "gcm tag bit " (str bit)) (null (tls/aes128-gcm-decrypt k16 iv aad (flip-bit-at gc bi sh))))
+      (assert-ok (cat "cc tag bit " (str bit)) (null (tls/aead-decrypt k32 iv aad (flip-bit-at cc bi sh))))
+      (test-all-tag-bits k16 k32 iv aad gc cc base (fx+ bit 1)))))
+
+;; Test one non-aligned (aad-len, pt-len) pair across both AEADs (round-trip + AAD/CT tamper).
+(def- test-aead-pair ((k16 str) (k32 str) (iv str) (al i64) (pl i64)) -> bool
+  (let* ((aad (prand (cat "w-aad-" (str al)) al))
+         (pt (prand (cat "w-pt-" (str pl)) pl))
+         (gc (tls/aes128-gcm-encrypt k16 iv aad pt))
+         (cc (tls/aead-encrypt k32 iv aad pt))
+         (lbl (cat "pair " (str al) "x" (str pl))))
+    (assert-eq (cat lbl " gcm") (need "gcm pair" (tls/aes128-gcm-decrypt k16 iv aad gc)) pt)
+    (assert-eq (cat lbl " cc") (need "cc pair" (tls/aead-decrypt k32 iv aad cc)) pt)
+    (if (fx> al 0)
+      (and (assert-ok (cat lbl " gcm aad") (null (tls/aes128-gcm-decrypt k16 iv (flip-at aad (fx- al 1)) gc)))
+           (assert-ok (cat lbl " cc aad") (null (tls/aead-decrypt k32 iv (flip-at aad (fx- al 1)) cc))))
+      t)))
+
+;; Walk the inner PT lengths for one AAD length.
+(def- test-aead-pt-loop ((k16 str) (k32 str) (iv str) (al i64) (pls (list i64))) -> bool
+  (if (null pls) t
+    (and (test-aead-pair k16 k32 iv al (car pls)) (test-aead-pt-loop k16 k32 iv al (cdr pls)))))
+
+;; Walk every (aad-len, pt-len) pair in the non-aligned block-boundary matrix.
+(def- test-aead-matrix ((k16 str) (k32 str) (iv str) (als (list i64)) (pls (list i64))) -> bool
+  (if (null als) t
+    (and (test-aead-pt-loop k16 k32 iv (car als) pls) (test-aead-matrix k16 k32 iv (cdr als) pls))))
+
+;; Verify every Wycheproof low-order X25519 u-coordinate maps to 32 zero bytes under scalar k.
+(def- test-x25519-low-order ((k str) (pts (list str)) (z32 str)) -> bool
+  (if (null pts) t
+    (and (assert-eq "x25519 low-order" (tls/x25519-scalarmult k (hex (car pts))) z32)
+         (test-x25519-low-order k (cdr pts) z32))))
+
+;; Wycheproof / RFC 7748 / RFC 8032 / RFC 8439 / NIST CAVP adversarial crypto edge suite:
+;; Karatsuba GHASH mod-3 masks, non-aligned AAD x PT matrix (0..65 incl. 31/32/33), all 128 tag-bit flips,
+;; padding/boundary confusion, ChaCha20 max-counter wraparound rejection, Poly1305 2^130-5 carry cascade,
+;; X25519 low-order/non-canonical/2^255-19 carry & twist vectors, and Ed25519 S>=L/torsion rejection.
+(def- test-wycheproof-edges () -> bool (!io !try)
+  (print "[Wycheproof / RFC 7748 / RFC 8032 / Counter & Carry Edges]")
+  (let* ((k16 (sub (sha256 "t53-w-k16") 0 16))
+         (k32 (sha256 "t53-w-k32"))
+         (iv (sub (sha256 "t53-w-iv") 0 12))
+         (lens (list 0 1 15 16 17 31 32 33 63 64 65))
+         ;; Karatsuba GHASH mod-3 mask and all-FF vectors (cross-checked against OpenSSL 3.5.9)
+         (km3 (hex "492492499249249224924924ffffffff"))
+         (ivm3 (hex "55555555aaaaaaaa80000001"))
+         (aadm3 (hex "492492499249249224924924ffffffffff"))
+         (ptm3 (hex "9249249249249249ffffffff249249249249249249249249ffffffff2492492480"))
+         (ff16 (repeat-str (bytes-byte 255) 16 nil))
+         (ff12 (repeat-str (bytes-byte 255) 12 nil))
+         (ff31 (repeat-str (bytes-byte 255) 31 nil))
+         (g-pad (tls/aes128-gcm-encrypt k16 iv "a" "b"))
+         (c-pad (tls/aead-encrypt k32 iv "a" "b"))
+         (g-sw (tls/aes128-gcm-encrypt k16 iv "ab" "cd"))
+         (c-sw (tls/aead-encrypt k32 iv "ab" "cd"))
+         (aad19 (prand "t53-tag-aad" 19))
+         (pt37 (prand "t53-tag-pt" 37))
+         (g37 (tls/aes128-gcm-encrypt k16 iv aad19 pt37))
+         (c37 (tls/aead-encrypt k32 iv aad19 pt37))
+         ;; ChaCha20 max-counter 0xFFFFFFFF / 0xFFFFFFFE & wraparound
+         (kcc (hex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (ncc (hex "000000000000004a00000000"))
+         (z64 (repeat-str (bytes-byte 0) 64 nil))
+         (z128 (repeat-str (bytes-byte 0) 128 nil))
+         ;; Poly1305 2^130-5 carry cascade (r = 1, s = 0xff..ff)
+         (pk1 (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 15 nil) ff16))
+         (z48 (repeat-str (bytes-byte 0) 48 nil))
+         ;; X25519 RFC 7748 + 12 Wycheproof low-order points + 2^255-19 carry + twist
+         (alice (hex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+         (apub (hex "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+         (z32 (repeat-str (bytes-byte 0) 32 nil))
+         (u18 (hex "359668d79a67267a57ffef8f0f4a9882a7c0e3122cb1999c5626346383f9f811"))
+         ;; Ed25519 RFC 8032 + malleability & torsion rejection
+         (ed-pub (hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (ed-sig (hex (cat "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                           "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))))
+    (assert-eq "gcm mod-3 mask" (tls/aes128-gcm-encrypt km3 ivm3 aadm3 ptm3)
+      (hex "77fbcf8ff050086489ed7b19a28d533024fbb2a30ee5ca9c608b43f33c737fc5c3bf711380d3aaca26f761b6be67025765"))
+    (assert-eq "gcm all-FF" (tls/aes128-gcm-encrypt ff16 ff12 ff31 ff31)
+      (hex "24dbabc805b581d56aa17e2902c046c9c36cfb7b8b7c6b4c2a9717f6aed2b5cb55c34c69bce6d9b5c19b9f41995edc"))
+    (test-aead-matrix k16 k32 iv lens lens)
+    (test-all-tag-bits k16 k32 iv aad19 g37 c37 37 0)
+    (assert-ok "gcm pad confuse" (null (tls/aes128-gcm-decrypt k16 iv (cat "a" (bytes-byte 0)) g-pad)))
+    (assert-ok "cc pad confuse" (null (tls/aead-decrypt k32 iv (cat "a" (bytes-byte 0)) c-pad)))
+    (assert-ok "gcm boundary swap" (null (tls/aes128-gcm-decrypt k16 iv "abc" (sub g-sw 1 (len g-sw)))))
+    (assert-ok "cc boundary swap" (null (tls/aead-decrypt k32 iv "abc" (sub c-sw 1 (len c-sw)))))
+    (assert-eq "cc max ctr block" (tls/chacha20-block kcc 4294967295 ncc)
+      (hex (cat "6d29da5bd16a472910e8c0bdb47edfc8499c3222cc168d3721747fc2b21266d9"
+                "f15c8339f10f354d16cc9b8e118eb182bf858ce5718fa4e76389ea4eb50a9475")))
+    (assert-eq "cc max ctr stream 64" (tls/chacha20-encrypt kcc 4294967295 ncc z64)
+      (tls/chacha20-block kcc 4294967295 ncc))
+    (assert-eq "cc max-1 ctr stream 128" (tls/chacha20-encrypt kcc 4294967294 ncc z128)
+      (cat (hex (cat "143d2a137837a2a369b90769dd68f5ae394a28786b03f80c2a1e8d3d1ebdf4f0"
+                     "181e597e89f42939e94c717d60b681d34cf82dda79827ab2455b13428e525fd9"))
+           (tls/chacha20-block kcc 4294967295 ncc)))
+    (assert-err "cc ctr wrap 65" (lambda () (tls/chacha20-encrypt kcc 4294967295 ncc (cat z64 "x"))))
+    (assert-err "cc ctr wrap 129" (lambda () (tls/chacha20-encrypt kcc 4294967294 ncc (cat z128 "x"))))
+    (assert-err "cc ctr neg" (lambda () (tls/chacha20-block kcc -1 ncc)))
+    (assert-err "cc ctr 2^32" (lambda () (tls/chacha20-block kcc 4294967296 ncc)))
+    (assert-eq "poly 2^130-6" (tls/poly1305-mac pk1 (cat z48 (hex "faffffffffffffffffffffffffffffff")))
+      (hex "feffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-5" (tls/poly1305-mac pk1 (cat z48 (hex "fbffffffffffffffffffffffffffffff")))
+      (hex "ffffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-4" (tls/poly1305-mac pk1 (cat z48 (hex "fcffffffffffffffffffffffffffffff")))
+      (hex "00000000000000000000000000000000"))
+    (assert-eq "poly 2^130" (tls/poly1305-mac pk1 (cat (repeat-str (bytes-byte 0) 16 nil) z48))
+      (hex "04000000000000000000000000000000"))
+    (assert-eq "poly 2^130+1" (tls/poly1305-mac pk1 (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 15 nil) z48))
+      (hex "05000000000000000000000000000000"))
+    (assert-eq "x25519 rfc7748 6.1" (tls/x25519-base alice) apub)
+    (assert-eq "x25519 u=2^255-1==18"
+      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) u18)
+    (assert-eq "x25519 u=2^256-1==18"
+      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")) u18)
+    (assert-eq "x25519 twist u=2"
+      (tls/x25519-scalarmult alice (cat (bytes-byte 2) (repeat-str (bytes-byte 0) 31 nil)))
+      (hex "e80c0be9d3a1c5d71edd6316e8c9115ca35397cd47109bd38e32864f1adecf4d"))
+    (test-x25519-low-order alice
+      (list "0000000000000000000000000000000000000000000000000000000000000000"
+            "0100000000000000000000000000000000000000000000000000000000000000"
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "0000000000000000000000000000000000000000000000000000000000000080"
+            "0100000000000000000000000000000000000000000000000000000000000080"
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+      z32)
+    (assert-eq "ed25519 rfc8032-1 sign"
+      (tls/ed25519-sign (hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") "") ed-sig)
+    (assert-ok "ed25519 rfc8032-1 verify" (tls/ed25519-verify ed-pub "" ed-sig))
+    ;; Each Ed25519 check below fails if its rule is dropped from lib/acr_tls.aln (rev-3 R41 MED-2 mutants M1..M3).
+    ;; M1: the RFC 8032 test-1 signature with S + L verifies under a verifier without the S < L check.
+    (assert-ok "ed25519 S+L malleability reject"
+      (not (tls/ed25519-verify ed-pub ""
+             (cat (sub ed-sig 0 32) (hex "4c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")))))
+    ;; M2: order-8 key, message "w0" (k = 0 mod 8), R = identity and S = 0 verifies without the small-order checks.
+    (assert-ok "ed25519 small-order forgery reject"
+      (not (tls/ed25519-verify (hex "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a") "w0"
+             (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 63 nil)))))
+    ;; M3: no signature exposes a decoder that reduces y >= p, so the library self-check decodes y = 3 and must
+    ;; reject its non-canonical alias y = p + 3.
+    (assert-ok "ed25519 non-canonical y decode reject" (tls/acr-tls-self-check))
+    (print "  Karatsuba masks, 121-pair AADxPT matrix, 128 tag bits, ctr wrap, Poly1305 2^130-5, X25519 12 low-order/carry, Ed25519: PASS")
+    t))
+
+;; Run all vectors, edge cases and throughput reports.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
+  (test-rfc8439)
+  (test-gcm-nist)
+  (test-sha256)
+  (test-edges)
+  (test-wycheproof-edges)
+  (bench-crypto)
+  (bench-live)
+  (print "PASS t53_acr_tls_crypto_perf")
+  0)

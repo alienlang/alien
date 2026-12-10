@@ -1,0 +1,189 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Packed-put writable flags (src/xa_air_opt_pwf.aln) across post-store branches: every loop below stores into a
+;; unique typed vector and then branches before its back edge (an f64 running maximum, stores in both arms of a
+;; diamond, a store on some trips only, a `case` jump table in front of the store, an early exit, a raise), most of them
+;; with more than six loop-carried values, where the -O2 flag needs the every-trip gate, and one allocating every 7th
+;; trip so that collections move the vector between its stores. The checksums must match on every level and target and
+;; under a 64 KiB heap, where the 32 KiB vectors live in old space from the start; the default-heap runs promote them
+;; by allocating before the loops. Shared, closure-captured, exception-escaped and pre-arena vectors must keep their
+;; copy-on-write results. r16_pwf_post_branch_oldspace_alloc checks the flags and the allocation counts.
+
+;; Table of lanes below m drawn from a linear congruential sequence seeded with s, the scatter pattern of the loops.
+(def- mkidx ((o !i32-vec) (i i64) (m i64) (s i64)) -> !i32-vec
+  (if (fx>= i (len o))
+    o
+    (mkidx (i32-vec-set o i (fxmod s m)) (fx+ i 1) m (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))))
+
+;; Scatter-add with seven more loop-carried values and a running maximum selected after the store.
+(def- wide-fmax ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (mx f64)) -> !f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 0 (f64+ mx (f64+ a (f64+ b (f64+ c d)))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a))
+           ((v2 !f64-vec) (f64-vec-set v k x)))
+      (wide-fmax v2 idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) (if (f64> x mx) x mx)))))
+
+;; Wide loop storing in both arms of the branch (no single store dominates the two back edges).
+(def- wide-arms ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (mx f64)) -> !f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 0 (f64+ mx (f64+ a (f64+ b (f64+ c d)))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a)))
+      (if (f64> x mx)
+        (wide-arms (f64-vec-set v k x) idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) x)
+        (wide-arms (f64-vec-set v k (f64* x 0.5)) idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25)
+          (f64+ d 0.125) mx)))))
+
+;; Wide loop storing only when the lane would pass the running maximum.
+(def- wide-some ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (mx f64)) -> !f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 0 (f64+ mx (f64+ a (f64+ b (f64+ c d)))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a)))
+      (if (f64> x mx)
+        (wide-some (f64-vec-set v k x) idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) x)
+        (wide-some v idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) mx)))))
+
+;; Lane value through a `case` jump table on i mod 6, stored, then a branch on the stored value.
+(def- sw-loop ((v !i32-vec) (i i64) (n i64) (s i64)) -> !i32-vec
+  (if (fx>= i n)
+    (i32-vec-set v 0 s)
+    (let* ((x (case (fxmod i 6)
+                (0 (fx+ i 1))
+                (1 (fx* i 3))
+                (2 (fx- 0 i))
+                (3 (fxand i 255))
+                (4 (fx+ s 7))
+                (t (fxshr i 1))))
+           (y (fxand x 1048575))
+           ((v2 !i32-vec) (i32-vec-set v (fxmod (fx* i 5) (len v)) y)))
+      (sw-loop v2 (fx+ i 1) n (if (fx> y s) (fx- y s) (fx+ s 1))))))
+
+;; The jump-table loop with seven more loop-carried values and min/max branches after the store.
+(def- sw-wide ((v !i64-vec) (i i64) (n i64) (s i64) (lo i64) (hi i64) (p i64) (q i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set v 0 (fx+ s (fx+ lo (fx+ hi (fx+ p q)))))
+    (let* ((x (case (fxand i 7)
+                (0 (fx+ i p))
+                (1 (fx* i 3))
+                (2 (fx- q i))
+                (3 (fxand i 1023))
+                (4 (fx+ s 7))
+                (5 (fx- p q))
+                (t (fxshr i 2))))
+           (k (fxmod (fx* i 3) (len v)))
+           (y (fx+ (i64-vec-ref v k) x))
+           ((v2 !i64-vec) (i64-vec-set v k y)))
+      (sw-wide v2 (fx+ i 1) n (fxand (fx+ s y) 16777215) (if (fx< y lo) y lo) (if (fx> y hi) y hi) (fx+ p 3) (fx- q 1)))))
+
+;; Stores, then leaves early once the stored lane passes lim, recording the trip in lane 1.
+(def- exit-loop ((v !i64-vec) (i i64) (n i64) (acc i64) (lim i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set v 0 acc)
+    (let* ((k (fxmod (fx* i 7) (len v)))
+           (x (fx+ (i64-vec-ref v k) i))
+           ((v2 !i64-vec) (i64-vec-set v k x)))
+      (if (fx> x lim) (i64-vec-set v2 1 i) (exit-loop v2 (fx+ i 1) n (fx+ acc x) lim)))))
+
+;; Byte stores with clamped running minimum and maximum and four more counters after the store.
+(def- u8-mm ((v !u8-vec) (i i64) (n i64) (lo i64) (hi i64) (s i64) (r i64) (w i64)) -> !u8-vec
+  (if (fx>= i n)
+    (u8-vec-set (u8-vec-set v 0 lo) 1 (fxand (fx+ hi (fx+ s (fx+ r w))) 255))
+    (let* ((k (fxmod (fx* i 11) (len v)))
+           (x (fxand (fx+ (u8-vec-ref v k) (fx* i 13)) 255))
+           ((v2 !u8-vec) (u8-vec-set v k x)))
+      (u8-mm v2 (fx+ i 1) n (if (fx< x lo) x lo) (if (fx> x hi) x hi) (fx+ s x) (fxxor r x) (fx+ w 1)))))
+
+;; Wide loop that conses onto a log every 7th trip, so collections run between its stores.
+(def- gc-wide ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (mx f64) (log list)) -> list
+  (if (fx>= i n)
+    (list v (len log) (f64+ mx (f64+ a (f64+ b c))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a))
+           ((v2 !f64-vec) (f64-vec-set v k x)))
+      (if (fx= (fxmod i 7) 0)
+        (gc-wide v2 idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (if (f64> x mx) x mx) (cons (list i x) log))
+        (gc-wide v2 idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (if (f64> x mx) x mx) log)))))
+
+;; Loop over a plain (shared) vector with a post-store select: every store copies, so the caller's vector is unchanged.
+(def- cow-loop ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 1 mx)
+    (let* ((k (fxmod (fx* i 3) (len v)))
+           (x (f64+ (f64-vec-ref v k) 1.25))
+           (v2 (f64-vec-set v k x)))
+      (cow-loop v2 (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+;; Stores into a unique vector and raises from the post-store branch once a lane passes lim.
+(def- raise-loop ((v !f64-vec) (i i64) (n i64) (lim f64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((k (fxmod (fx* i 5) (len v)))
+           (x (f64+ (f64-vec-ref v k) 1.5))
+           ((v2 !f64-vec) (f64-vec-set v k x)))
+      (if (f64> x lim) (error (cat "lane " (str k) " passed " (str lim))) (raise-loop v2 (fx+ i 1) n lim)))))
+
+;; Sum of the lanes i.. of v plus acc, in lane order.
+(def- fsum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len v)) acc (fsum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+
+;; Sum of the lanes i.. of an i32 vector plus acc.
+(def- isum ((v i32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (isum v (fx+ i 1) (fx+ acc (i32-vec-ref v i)))))
+
+;; Sum of the lanes i.. of an i64 vector plus acc.
+(def- lsum ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (lsum v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Sum of the lanes i.. of a byte vector plus acc.
+(def- bsum ((v u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (bsum v (fx+ i 1) (fx+ acc (u8-vec-ref v i)))))
+
+;; A list of n fresh pairs: allocating it collects the nursery, which promotes the vectors made before it.
+(def- churn ((n i64) (acc list)) -> i64
+  (if (fx= n 0) (len acc) (churn (fx- n 1) (cons (list n n) acc))))
+
+;; Fresh 4096-lane (32 KiB) unique vector whose lanes are 0.5 * lane.
+(def- ramp ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i (len v)) v (ramp (f64-vec-set v i (f64* 0.5 (f64 i))) (fx+ i 1))))
+
+;; Checksums of the wide f64 loops, the jump-table and exit loops, the byte loop and the allocating loop, on vectors
+;; made before a churn of the nursery.
+(def- loop-sums ((idx i32-vec)) -> list
+  (let* (((v1 !f64-vec) (ramp (f64-vec-make 4096 0.0) 0))
+         ((v2 !f64-vec) (ramp (f64-vec-make 4096 0.0) 0))
+         ((v3 !f64-vec) (ramp (f64-vec-make 4096 0.0) 0))
+         ((v4 !f64-vec) (ramp (f64-vec-make 4096 0.0) 0))
+         ((w1 !i32-vec) (i32-vec-make 8192 0))
+         ((w2 !i64-vec) (i64-vec-make 4096 0))
+         ((w3 !i64-vec) (i64-vec-make 4096 0))
+         ((w4 !u8-vec) (u8-vec-make 32768 0))
+         (pad (churn 30000 nil))
+         (r1 (wide-fmax v1 idx 0 30000 1.0 2.0 3.0 4.0 0.0))
+         (r2 (wide-arms v2 idx 0 30000 1.0 2.0 3.0 4.0 0.0))
+         (r3 (wide-some v3 idx 0 30000 1.0 2.0 3.0 4.0 0.0))
+         (r4 (sw-loop w1 0 30000 0))
+         (r5 (sw-wide w2 0 30000 0 0 0 5 9))
+         (r6 (exit-loop w3 0 30000 0 400000))
+         (r7 (u8-mm w4 0 30000 255 0 0 0 0))
+         (r8 (gc-wide v4 idx 0 30000 1.0 2.0 3.0 0.0 nil)))
+    (list pad (fsum r1 0 0.0) (fsum r2 0 0.0) (fsum r3 0 0.0) (isum r4 0 0) (lsum r5 0 0) (i64-vec-ref r6 1)
+          (lsum r6 0 0) (bsum r7 0 0) (u8-vec-ref r7 0) (fsum (car r8) 0 0.0) (nth 1 r8) (nth 2 r8))))
+
+;; Copy-on-write checks: a shared vector, a closure-captured vector, an exception-escaped unique copy and a pre-arena
+;; vector handed to the wide loop inside with-arena all leave the original lanes intact.
+(def- cow-sums ((idx i32-vec)) -> list !try
+  (let* ((base (ramp (f64-vec-make 4096 0.0) 0))
+         (seen (lambda ((j i64)) (f64-vec-ref base j)))
+         (c1 (cow-loop base 0 500 0.0))
+         (c2 (wide-fmax (f64-vec-scale base 1.0) idx 0 2000 1.0 2.0 3.0 4.0 0.0))
+         (c3 (xa-try (lambda () (raise-loop (f64-vec-scale base 1.0) 0 100000 2060.0))))
+         ((pre !f64-vec) (ramp (f64-vec-make 4096 0.0) 0))
+         (c4 (with-arena (fsum (wide-fmax pre idx 0 2000 1.0 2.0 3.0 4.0 0.0) 0 0.0))))
+    (list (fsum base 0 0.0) (funcall seen 7) (fsum c1 0 0.0) (f64-vec-ref c1 1) (fsum c2 0 0.0)
+          (vec-ref c3 1) c4 (fsum base 0 0.0))))
+
+;; Entry point: the loop checksums, then the copy-on-write checks.
+(def main () !try
+  (let ((idx (mkidx (i32-vec-make 1024 0) 0 4096 7)))
+    (list (loop-sums idx) (cow-sums idx))))

@@ -1,0 +1,927 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_ui_hw_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
+;;; verification, and targeted per-theorem negative mutation harness for lib/os_ui_hw_sm.aln.
+;;;
+;;; Verifies all 4 R1+R2 stateful security families (P3 scanout & vblank custody, P7 EV-L input
+;;; activation & truncation floor, P6 sensor power-epoch & speaker flush, and Lock-Fence handle
+;;; disjointness & permanent dom=17 confinement) against live lib/os_ui_hw.aln, lib/os_hal_sensor.aln,
+;;; lib/os_media.aln, lib/os_ui_svc.aln, and desktop_wasm MAC handle encoding, plus strict Lean 4.36.0
+;;; checking with 8 targeted negative semantic mutations.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import audio_pcm :as pcm)
+(import os_sys :as y)
+(import os_ui_hw_sm :as sm)
+(import os_ui_hw :as hw)
+(import os_hal_inputd :as inpd)
+(import os_hal_sensor :as sens)
+(import os_media :as med)
+(import os_ui_access :as ui)
+(import os_ui_caps :as caps)
+(import os_ui_profiles :as prof)
+(import os_consent :as con)
+(import os_ui_svc :as uisvc)
+
+;; Record one boolean check result and print a failure message on nil.
+(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
+  (if cond
+    ok
+    (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; Ingest a list of InputRecord items sequentially into a live UiHwInputBridge.
+(def- ingest-all ((b hw/UiHwInputBridge) (recs (list inpd/InputRecord)) (now-us i64)) -> hw/UiHwInputBridge
+  (if (null recs)
+    b
+    (ingest-all (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b (car recs) now-us)) (cdr recs) now-us)))
+
+;; Push n dummy PTR-MOVE REC-EVENT records into a live UiHwInputBridge to trigger 64-entry history eviction.
+(def- push-events-loop ((b hw/UiHwInputBridge) (seq i64) (t-us i64) (rem i64)) -> hw/UiHwInputBridge
+  (if (fx<= rem 0)
+    b
+    (let* ((ev (inpd/make-inputrecord (inpd/REC-EVENT) 7 1 seq 1 1 t-us (fx+ t-us 10) t
+                 (hw/HW-EV-PTR-MOVE) 0 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+           (nb (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b ev (fx+ t-us 100)))))
+      (push-events-loop nb (fx+ seq 1) (fx+ t-us 50) (fx- rem 1)))))
+
+;; Live desktop_wasm.aln host MAC handle formula using handle-even-mask (4503599627370494).
+(def- live-wasm-host-mac ((raw52 i64)) -> i64
+  (let ((h0 (fxor (fxand raw52 4503599627370494) 1)))
+    (if (fx< h0 3) 3 h0)))
+
+;; Live desktop_wasm.aln app MAC handle formula using handle-even-mask (4503599627370494).
+(def- live-wasm-app-mac ((raw52 i64)) -> i64
+  (let ((e0 (fxand raw52 4503599627370494)))
+    (if (fx= e0 0) 2 e0)))
+
+;; Build an unlocked UiKernelState with dom=5 DESKTOP-ROOT cap minted for live ui_surface_derive parity.
+(def- make-unlocked-svc ((now-ms i64)) -> uisvc/UiKernelState
+  (let* ((st0 (res/ok-val (uisvc/os-ui-svc-new 7 (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
+                            nil t t t now-ms)))
+         (lg0 (uisvc/uikernelstate-ledger st0))
+         (sa-lk (res/ok-val (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout lg0) 1 1)))
+         (lg-lk (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+                  (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+                  (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+                  (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+                  (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0)
+                  (con/uiconsentledger-selected-tile lg0) (con/uiconsentledger-tickets lg0)
+                  (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+                  (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0)
+                  (con/uiconsentledger-streaks lg0) (con/uiconsentledger-recent-admits lg0)
+                  (con/uiconsentledger-owner-handles lg0) (con/uiconsentledger-req-handles lg0) sa-lk))
+         (st-lk (uisvc/make-uikernelstate (uisvc/uikernelstate-boot-id st0) (uisvc/uikernelstate-display-epoch st0)
+                  now-ms now-ms now-ms now-ms t (uisvc/uikernelstate-pres-facts st0)
+                  (uisvc/uikernelstate-rows st0) (uisvc/uikernelstate-domains st0)
+                  (uisvc/uikernelstate-egress-epochs st0) (uisvc/uikernelstate-caps st0)
+                  (uisvc/uikernelstate-display st0) (uisvc/uikernelstate-ring st0)
+                  (uisvc/uikernelstate-wm st0) (uisvc/uikernelstate-shell st0) lg-lk
+                  (uisvc/uikernelstate-media st0) (uisvc/uikernelstate-focus st0)
+                  (uisvc/uikernelstate-queues st0) (uisvc/uikernelstate-gestures st0)
+                  (uisvc/uikernelstate-pub-slots st0) (uisvc/uikernelstate-pubs st0)
+                  (uisvc/uikernelstate-pub-ver-seq st0) (uisvc/uikernelstate-reservations st0)
+                  (uisvc/uikernelstate-next-ep-resv st0) (uisvc/uikernelstate-outbound st0)
+                  (uisvc/uikernelstate-preps st0) (uisvc/uikernelstate-tile-jobs st0)
+                  (uisvc/uikernelstate-tile-resident st0) (uisvc/uikernelstate-inspector-grants st0)
+                  (uisvc/uikernelstate-next-id st0) (uisvc/uikernelstate-dom-names st0)
+                  (uisvc/uikernelstate-op-gens st0) (uisvc/uikernelstate-ref-state st0)
+                  (uisvc/uikernelstate-effects st0) 42 nil nil nil nil t (map)))
+         (st-u (res/ok-val (uisvc/os-ui-svc-unlock-commit st-lk t 1 1 10)))
+         (sa-u (con/uiconsentledger-scanout (uisvc/uikernelstate-ledger st-u)))
+         (st-n (res/ok-val (uisvc/os-ui-svc-latch-neutral st-u 10 (con/scanoutauthority-scanout-gen sa-u))))
+         (lv (caps/make-uicaplive 7 1 now-ms 0))
+         (c1 (caps/uicapminted-table
+               (res/ok-val (caps/os-ui-caps-mint (uisvc/uikernelstate-caps st-n)
+                             (get (uisvc/uikernelstate-rows st-n) 5) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0)))))
+    (uisvc/make-uikernelstate (uisvc/uikernelstate-boot-id st-n) (uisvc/uikernelstate-display-epoch st-n)
+      now-ms now-ms now-ms now-ms t (uisvc/uikernelstate-pres-facts st-n)
+      (uisvc/uikernelstate-rows st-n) (uisvc/uikernelstate-domains st-n)
+      (uisvc/uikernelstate-egress-epochs st-n) c1 (uisvc/uikernelstate-display st-n)
+      (uisvc/uikernelstate-ring st-n) (uisvc/uikernelstate-wm st-n) (uisvc/uikernelstate-shell st-n)
+      (uisvc/uikernelstate-ledger st-n) (uisvc/uikernelstate-media st-n) (uisvc/uikernelstate-focus st-n)
+      (uisvc/uikernelstate-queues st-n) (uisvc/uikernelstate-gestures st-n)
+      (uisvc/uikernelstate-pub-slots st-n) (uisvc/uikernelstate-pubs st-n)
+      (uisvc/uikernelstate-pub-ver-seq st-n) (uisvc/uikernelstate-reservations st-n)
+      (uisvc/uikernelstate-next-ep-resv st-n) (uisvc/uikernelstate-outbound st-n)
+      (uisvc/uikernelstate-preps st-n) (uisvc/uikernelstate-tile-jobs st-n)
+      (uisvc/uikernelstate-tile-resident st-n) (uisvc/uikernelstate-inspector-grants st-n)
+      (uisvc/uikernelstate-next-id st-n) (uisvc/uikernelstate-dom-names st-n)
+      (uisvc/uikernelstate-op-gens st-n) (uisvc/uikernelstate-ref-state st-n)
+      (uisvc/uikernelstate-effects st-n) 42 nil nil nil nil t (map))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Zero-Mask Live Runtime Parity against os_ui_hw, os_media & os_ui_svc
+;; ---------------------------------------------------------------------------
+
+;; Family 1 parity: P3 QSTATE enum, scanout custody, vblank-gap reset, keystore barrier, recovery & qgen.
+(def- test-parity-p3 () -> bool !io
+  (let* ((ok t)
+         ;; Exact raw enum parity with live os_ui_hw HW-QSTATE-* constants
+         (ok (chk (and (fx= (hw/HW-QSTATE-RUNNING) (sm/SM-QSTATE-RUNNING))
+                       (fx= (hw/HW-QSTATE-PENDING) (sm/SM-QSTATE-PENDING))
+                       (fx= (hw/HW-QSTATE-QUARANTINED) (sm/SM-QSTATE-QUARANTINED))
+                       (fx= (hw/HW-QSTATE-RECOVERING) (sm/SM-QSTATE-RECOVERING)))
+                  "p3 parity: exact raw QSTATE enum alignment (0..3)" ok))
+         (s0 (hw/os-ui-hw-scanout-new 7 1))
+         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 7 1 1 10 100)))
+         (sn1 (res/ok-val (hw/os-ui-hw-scanout-set-lock s1 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
+         (sn2 (res/ok-val (hw/os-ui-hw-scanout-set-lock sn1 (hw/HW-LOCK-LOCKING))))
+         (sn3 (res/ok-val (hw/os-ui-hw-scanout-submit sn2 5 (hw/HW-FC-LOCK) t 0 0 1005)))
+         (sn4a (res/ok-val (hw/os-ui-hw-scanout-vblank sn3 1 11 101 5 1008)))
+         (fg1 (hw/uihwscanout-fence-gen sn4a))
+         (lfg1 (hw/uihwscanout-lock-frame-latched-gen sn4a))
+         (kbg1 (hw/uihwscanout-keystore-barrier-acked-gen sn4a))
+         (ok (chk (and (fx= lfg1 fg1)
+                       (fx= (sm/os-ui-sm-p3-next-lock-latched-gen 0 (sm/SM-P3-EV-LOCK-LATCH) fg1 fg1) lfg1)
+                       (not (hw/os-ui-hw-scanout-lock-fence-complete-p sn4a))
+                       (fx= (sm/os-ui-sm-p3-can-complete-lock (hw/uihwscanout-lock-state sn4a) fg1 lfg1 kbg1) 0))
+                  "p3 parity: lock latch alone without keystore barrier cannot complete lock" ok))
+         (sn-gap (res/ok-val (hw/os-ui-hw-scanout-vblank sn4a 1 15 102 6 1020)))
+         (ok (chk (and (fx= (hw/uihwscanout-lock-frame-latched-gen sn-gap) 0)
+                       (fx= (sm/os-ui-sm-p3-next-lock-latched-gen lfg1 (sm/SM-P3-EV-NO-EVIDENCE-FAULT) fg1 fg1) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-retire-ack sn-gap 1 (hw/uihwscanout-authority-gen sn2) 5))
+                       (fx= (sm/os-ui-sm-p3-can-release-sub 5 (hw/uihwscanout-last-hw-latched-sub-id sn-gap) 1) 0))
+                  "p3 parity: vblank gap resets latched gen to 0 and pins custody sub" ok))
+         (sn-ks (res/ok-val (hw/os-ui-hw-scanout-ack-keystore-barrier sn-gap 7 fg1)))
+         (sn-f2 (res/ok-val (hw/os-ui-hw-scanout-submit sn-ks 7 (hw/HW-FC-LOCK) t 0 0 1030)))
+         (sn-done (res/ok-val (hw/os-ui-hw-scanout-vblank sn-f2 1 16 103 7 1040)))
+         (ok (chk (and (not (hw/os-ui-hw-scanout-lock-fence-complete-p sn-ks))
+                       (fx= (sm/os-ui-sm-p3-can-complete-lock (hw/uihwscanout-lock-state sn-ks) fg1
+                              (hw/uihwscanout-lock-frame-latched-gen sn-ks)
+                              (hw/uihwscanout-keystore-barrier-acked-gen sn-ks)) 0)
+                       (hw/os-ui-hw-scanout-lock-fence-complete-p sn-done)
+                       (fx= (sm/os-ui-sm-p3-can-complete-lock (hw/HW-LOCK-LOCKING) fg1
+                              (hw/uihwscanout-lock-frame-latched-gen sn-done)
+                              (hw/uihwscanout-keystore-barrier-acked-gen sn-done)) 1)
+                       (res/ok-p (hw/os-ui-hw-scanout-retire-ack sn-done 1 (hw/uihwscanout-authority-gen sn2) 5))
+                       (fx= (sm/os-ui-sm-p3-can-release-sub 5 (hw/uihwscanout-last-hw-latched-sub-id sn-done) 0) 1)
+                       (res/err-p (hw/os-ui-hw-scanout-retire-ack sn-done 1 (hw/uihwscanout-authority-gen sn-ks) 7))
+                       (fx= (sm/os-ui-sm-p3-can-release-sub 7 (hw/uihwscanout-last-hw-latched-sub-id sn-done) 0) 0))
+                  "p3 parity: fresh lock latch + keystore ack & custody release precondition" ok))
+         ;; Quarantine + emergency takeover + RECOVERING (3) raw qstate, token, deadline & checked qgen
+         (sq (hw/os-ui-hw-scanout-quarantine sn-done))
+         (sq1 (res/ok-val (hw/os-ui-hw-scanout-submit sq 20 (hw/HW-FC-EMERGENCY) t 0 0 2000)))
+         (sq2 (res/ok-val (hw/os-ui-hw-scanout-vblank sq1 1 17 104 20 2010)))
+         (sr (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sq2 7 2 (hw/uihwscanout-scanout-gen sq2)
+                           (hw/uihwscanout-fence-gen sq2) 901 0 2020)))
+         (tcls (hw/uihwscanout-recovery-target-class sr))
+         (live-qs (hw/uihwscanout-qstate sr))
+         (dl (hw/uihwscanout-recovery-deadline-ms sr))
+         (ok (chk (and (fx= live-qs (hw/HW-QSTATE-RECOVERING))
+                       (res/err-p (hw/os-ui-hw-scanout-submit sr 21 (hw/HW-FC-NEUTRAL) t 901 0 2030))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls (hw/HW-FC-NEUTRAL) live-qs 901 901 2030 dl) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 999 0 2030))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 999 901 2030 dl) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 (fx+ dl 1)))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 (fx+ dl 1) dl) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 -1))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 -1 -1) 0)
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 -1 dl) 0)
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 2030 -1) 0)
+                       (res/ok-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 2030))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 2030 dl) 1)
+                       (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-RUNNING) 1 1) 2)
+                       (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-PENDING) 1 1) 2)
+                       (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-QUARANTINED) 2 1) 2)
+                       (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-RECOVERING) 2 1) 2)
+                       (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-RUNNING) (sm/SM-MAX-ID) 1) 0))
+                  "p3 parity: raw HW-QSTATE-RECOVERING token/deadline & checked 52-bit qgen" ok)))
+    (if ok (print "[PASS] Gate 1a (P3): live os_ui_hw zero-mask QSTATE/custody/lock/recovery parity OK") nil)
+    ok))
+
+;; Family 2 parity: P7 raw HW-EV-* kinds, quiet-window floor, non-singleton [3000,3050] trim-hist & SAK 0..7.
+(def- test-parity-p7 () -> bool !io
+  (let* ((ok t)
+         ;; Pass LIVE raw HW-EV-* constants directly into sm/os-ui-sm-p7-ev-kind-activating
+         (ok (chk (and (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-KEY-DOWN)) 1)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-KEY-UP)) 0)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-PTR-DOWN)) 1)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-PTR-UP)) 0)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-PTR-MOVE)) 0)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-PTR-WHEEL)) 0)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-TOUCH-DOWN)) 1)
+                       (fx= (sm/os-ui-sm-p7-ev-kind-activating (hw/HW-EV-TOUCH-UP)) 0))
+                  "p7 parity: raw HW-EV-* activating set is exactly {KEY-DOWN=1, PTR-DOWN=3, TOUCH-DOWN=8}" ok))
+         (b0 (hw/os-ui-hw-input-set-lock (hw/os-ui-hw-input-new 7 t 1) (hw/HW-LOCK-UNLOCKED) 1000))
+         (d0 (hw/uihwinputbridge-inputd b0))
+         (ra1 (inpd/inputd-attach d0 1 (inpd/INPUT-CLASS-KBD) t 16 1 2000))
+         (b1 (ingest-all b0 (inpd/inputdres-records ra1) 2500))
+         ;; Non-singleton activating KEY-DOWN interval [3000, 3050]
+         (rep1 (inpd/make-inputreport 1 1 1 28 0 0 0 nil nil 3000 3050 t 0 (list 28) 0 3050))
+         (rs1 (inpd/inputd-submit-report (inpd/inputdres-state ra1) rep1 1 14 1 1 7))
+         (act-seq (inpd/inputrecord-in-seq (car (inpd/inputdres-records rs1))))
+         (b2 (ingest-all b1 (inpd/inputdres-records rs1) 3100))
+         (d2 (inpd/inputd-advance-usb-drain (inpd/inputdres-state rs1) 1 3500))
+         (rwm (inpd/inputd-emit-watermark d2 3500))
+         (b3 (ingest-all b2 (inpd/inputdres-records rwm) 3600))
+         (ls3 (hw/uihwinputbridge-lock-state b3))
+         ;; Valid KEY-DOWN activates; locked state, bad watermark, bad epoch, bad seq, stale auth-gen fail
+         (b3-lk (hw/os-ui-hw-input-set-lock b3 (hw/HW-LOCK-LOCKED) 3650))
+         (ok (chk (and (res/ok-p (hw/os-ui-hw-input-commit-act b3 1 1 act-seq 3000 3050 200 3600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) ls3 3000 3050 200 0 1 1 1 1 1 0 act-seq act-seq) 1)
+                       (res/err-p (hw/os-ui-hw-input-commit-act b3-lk 1 1 act-seq 3000 3050 200 3700))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) (hw/uihwinputbridge-lock-state b3-lk)
+                              3000 3050 200 0 1 1 1 1 1 0 act-seq act-seq) 0)
+                       (res/err-p (hw/os-ui-hw-input-commit-act b3 1 1 act-seq 3000 3550 200 3600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) ls3 3000 3550 200 0 0 1 1 1 1 0 act-seq act-seq) 0)
+                       (res/err-p (hw/os-ui-hw-input-commit-act b3 1 9 act-seq 3000 3050 200 3600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) ls3 3000 3050 200 0 1 1 1 9 1 0 act-seq act-seq) 0)
+                       (res/err-p (hw/os-ui-hw-input-commit-act b3 1 1 (fx+ act-seq 7) 3000 3050 200 3600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) ls3 3000 3050 200 0 1 1 1 1 1 0 (fx+ act-seq 7) act-seq) 0)
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-KEY-DOWN) ls3 3000 3050 200 0 1 1 0 1 1 0 act-seq act-seq) 0))
+                  "p7 parity: KEY-DOWN activation & lock/watermark/epoch/seq/auth-gen rejection" ok))
+         ;; Push exactly 64 PTR-MOVE events starting at t=4000 so [3000,3050] is the newest evicted entry -> floor == 3000 (t-lo, NOT 3050!)
+         (b-ev (push-events-loop b3 (hw/uihwinputbridge-expected-in-seq b3) 4000 64))
+         (fl (hw/uihwinputbridge-hist-trunc-floor-us b-ev))
+         ;; Ingest a PTR-MOVE and a TOUCH-DOWN on a quiet bridge after eviction to verify exact quiet-window floor
+         (b-pm-seq (hw/uihwinputbridge-expected-in-seq b-ev))
+         (pm-rec (inpd/make-inputrecord (inpd/REC-EVENT) 7 1 b-pm-seq 1 1 8000 8010 t
+                   (hw/HW-EV-PTR-MOVE) 0 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b-pm (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b-ev pm-rec 8100)))
+         ;; Ingest TOUCH-DOWN at t-lo=9000, t-hi=9020 (with key 28 released first so no competing held key)
+         (ku-seq (hw/uihwinputbridge-expected-in-seq b-pm))
+         (ku-rec (inpd/make-inputrecord (inpd/REC-EVENT) 7 1 ku-seq 1 1 8500 8510 t
+                   (hw/HW-EV-KEY-UP) 28 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b-ku (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b-pm ku-rec 8600)))
+         (td-seq (hw/uihwinputbridge-expected-in-seq b-ku))
+         (td-rec (inpd/make-inputrecord (inpd/REC-EVENT) 7 1 td-seq 1 1 9000 9020 t
+                   (hw/HW-EV-TOUCH-DOWN) 1 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b-td0 (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b-ku td-rec 9100)))
+         (wm2-seq (hw/uihwinputbridge-expected-in-seq b-td0))
+         (wm2-rec (inpd/make-inputrecord (inpd/REC-WATERMARK) 7 1 wm2-seq 0 0 0 0 nil 0 0 0 0 0 nil
+                    0 0 0 nil 0 nil 0 9500 nil 0 0 1 0 0 0 nil))
+         (b-td (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b-td0 wm2-rec 9600)))
+         (fl-td (hw/uihwinputbridge-hist-trunc-floor-us b-td))
+         (ok (chk (and (fx= fl 3000)
+                       (fx= (sm/os-ui-sm-p7-next-trunc-floor 0 3000) fl)
+                       (fx= (sm/os-ui-sm-p7-next-trunc-floor fl 100) fl)
+                       (res/err-p (hw/os-ui-hw-input-commit-act b-td 1 1 b-pm-seq 8000 8010 50 9600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-PTR-MOVE) ls3 8000 8010 50 fl-td 1 1 1 1 1 0 b-pm-seq b-pm-seq) 0)
+                       ;; Quiet-window check: t-lo=9000 > fl-td (4100), delay=5000 -> win-lo=4000 <= fl-td -> REJECTED!
+                       (res/err-p (hw/os-ui-hw-input-commit-act b-td 1 1 td-seq 9000 9020 5000 9600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-TOUCH-DOWN) ls3 9000 9020 5000 fl-td 1 1 1 1 1 0 td-seq td-seq) 0)
+                       ;; Smaller delay=200 -> win-lo=8800 > fl-td and > 8500 -> TOUCH-DOWN ACCEPTED!
+                       (res/ok-p (hw/os-ui-hw-input-commit-act b-td 1 1 td-seq 9000 9020 200 9600))
+                       (fx= (sm/os-ui-sm-p7-can-activate (hw/HW-EV-TOUCH-DOWN) ls3 9000 9020 200 fl-td 1 1 1 1 1 0 td-seq td-seq) 1))
+                  "p7 parity: non-singleton [3000,3050] floor=3000, quiet-window overlap & TOUCH-DOWN" ok))
+         ;; SAK reclaim parity with raw live HW-SAK-* states 0..7
+         (live-ag (get (hw/uihwinputbridge-att-auth b3) "1:1"))
+         (sk-p (hw/os-ui-hw-sak-handle b3 1 1 10 5000 live-ag 1 t t))
+         (sk-u (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge sk-p) 1 1 11 5100 live-ag 1 nil nil))
+         (sk-m (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge sk-u) 1 1 12 5200 live-ag 1 nil t))
+         (bm (hw/uihwinputstep-bridge sk-m))
+         (ok (chk (and (res/err-p (hw/os-ui-hw-sak-reclaim bm 1 1 10))
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-PENDING)) 1)
+                       (res/err-p (hw/os-ui-hw-sak-reclaim bm 1 1 11))
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-UNCLAIMED)) 1)
+                       (res/ok-p (hw/os-ui-hw-sak-reclaim bm 1 1 12))
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-MENU)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-LOCK)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-MISMATCHED)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-NOOP)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-SHOW-LOCK)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 (hw/HW-SAK-ALREADY-CLAIMED)) 0)
+                       (fx= (sm/os-ui-sm-p7-sak-reclaim-active 1 8) 1))
+                  "p7 parity: raw HW-SAK-* 0..7 reclaim clears only terminal states" ok)))
+    (if ok (print "[PASS] Gate 1b (P7): live os_ui_hw zero-mask EV/quiet-window/trim-hist/SAK parity OK") nil)
+    ok))
+
+;; Family 3 parity: P6 checked 52-bit epoch, broker 0..3 vs HW 0..2 resync, permit/delivery & speaker guards.
+(def- test-parity-p6 () -> bool !io
+  (let* ((mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-HARDWIRED) nil t 1 1 t 1 t)))
+         (hw0 (get (med/uimediabroker-sensors mb0) (med/SENSOR-CAMERA)))
+         (pe0 (med/sensorhwstate-power-epoch hw0))
+         (rpl (res/ok-val (med/os-media-on-power-off-observed mb0 (med/SENSOR-CAMERA) 0 pe0 (med/POWER-LOST-DEADMAN) 1000)))
+         (pe1 (med/uipowerlostnotice-new-epoch rpl))
+         (mb1 (med/uipowerlostnotice-broker rpl))
+         (ok t)
+         ;; Checked 52-bit power-epoch bump & exhaustion
+         (ok (chk (and (fx= pe1 (fx+ pe0 1))
+                       (fx= (sm/os-ui-sm-p6-on-power-loss-epoch pe0) pe1)
+                       (fx= (sm/os-ui-sm-p6-on-power-loss-epoch (sm/SM-MAX-ID)) 0)
+                       (fx= (sm/os-ui-sm-p6-on-power-loss-epoch -1) 0))
+                  "p6 parity: checked 52-bit power-epoch bump and exhaustion fail-closed" ok))
+         ;; Broker os_media resync 0..3 vs HW os_ui_hw PowerStateMsg 0..2
+         (rg0 (med/sensorhwstate-resync-gen hw0))
+         (sb0 (res/ok-val (hw/os-ui-hw-sensor-new 7 1 3 1 1 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT) 1 t t)))
+         (ps-ok2 (sens/make-powerstatemsg 3 7 1 1 1 0 0 1 2))
+         (ps-bad3 (sens/make-powerstatemsg 3 7 1 1 1 0 0 1 3))
+         (st-ps2 (hw/os-ui-hw-sensor-power-state sb0 ps-ok2))
+         (st-ps3 (hw/os-ui-hw-sensor-power-state sb0 ps-bad3))
+         (ok (chk (and (res/err-p (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 1 rg0 0 0 pe0 -1 1000))
+                       (fx= (sm/os-ui-sm-p6-resync-valid-state -1) 0)
+                       (res/err-p (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 1 rg0 0 0 pe0 4 1000))
+                       (fx= (sm/os-ui-sm-p6-resync-valid-state 4) 0)
+                       (res/ok-p (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 1 rg0 0 0 pe0 (med/SENSOR-OFF-REQUESTED) 1000))
+                       (fx= (sm/os-ui-sm-p6-resync-valid-state (med/SENSOR-OFF-REQUESTED)) 1)
+                       (hw/uihwsensorstep-ok st-ps2)
+                       (fx= (sm/os-ui-sm-p6-hw-power-state-valid 2) 1)
+                       (not (hw/uihwsensorstep-ok st-ps3))
+                       (fx= (sm/os-ui-sm-p6-hw-power-state-valid 3) 0)
+                       (fx= (sm/os-ui-sm-p6-hw-power-state-valid -1) 0))
+                  "p6 parity: broker resync 0..3 vs HW PowerStateMsg 0..2" ok))
+         ;; Permit renewal & delivery guards: rev-gen-ok, power-resolved, led-fresh
+         (cw0 (hw/os-ui-hw-claim-new))
+         (sb-unres (hw/uihwsensorstep-bridge st-ps2))
+         (ok (chk (and (res/ok-p (hw/os-ui-hw-claim-renew-permit cw0 1 5000))
+                       (res/err-p (hw/os-ui-hw-claim-renew-permit cw0 99 5000))
+                       (fx= (sm/os-ui-sm-p6-can-renew-permit (hw/HW-QSTATE-RUNNING) 1 1 pe1 pe1 1 1 1 1) 1)
+                       (fx= (sm/os-ui-sm-p6-can-renew-permit (hw/HW-QSTATE-RUNNING) 1 1 pe1 pe1 1 0 1 1) 0)
+                       (not (hw/uihwsensorstep-ok (hw/os-ui-hw-sensor-renew-permit sb-unres 1200 1000 t t t)))
+                       (fx= (sm/os-ui-sm-p6-can-renew-permit (hw/HW-QSTATE-RUNNING) 1 1 pe1 pe1 1 1 0 1) 0)
+                       (not (hw/uihwsensorstep-ok (hw/os-ui-hw-sensor-renew-permit sb0 1200 1000 t nil t)))
+                       (fx= (sm/os-ui-sm-p6-can-renew-permit (hw/HW-QSTATE-RUNNING) 1 1 pe1 pe1 1 1 1 0) 0)
+                       (fx= (sm/os-ui-sm-p6-can-renew-permit (hw/HW-QSTATE-QUARANTINED) 1 1 pe1 pe1 1 1 1 1) 0)
+                       (res/err-p (hw/os-ui-hw-sensor-admit-and-deliver sb-unres 1000 1 t t))
+                       (fx= (sm/os-ui-sm-p6-can-deliver-sample 1 pe1 pe1 1 0) 0)
+                       (fx= (sm/os-ui-sm-p6-can-deliver-sample 1 pe0 pe1 1 1) 0)
+                       (fx= (sm/os-ui-sm-p6-can-deliver-sample 1 pe1 pe1 1 1) 1))
+                  "p6 parity: rev-gen, power-resolved, led-fresh & epoch guards" ok))
+         ;; Speaker enqueue: locked, flushing, framed-ro, spk-quarantined, output-confined, stale-gen
+         (blk (res/ok-val (pcm/pcm-int 48000 1 16 (i64-vec-make 960 0))))
+         (spk-gen (med/uispeakerstate-gen (med/uimediabroker-speaker mb1)))
+         (mb-fl (med/uimediasessionstep-broker (med/os-media-speaker-flush-begin mb1)))
+         (mb-unconf (res/ok-val (med/os-media-broker-new 7 1 (med/LED-HARDWIRED) t t 1 1 t 1 nil)))
+         (ok (chk (and (res/ok-p (med/os-media-speaker-enqueue mb1 6 blk t nil nil nil 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 0 0 0 1 spk-gen spk-gen) 1)
+                       (res/err-p (med/os-media-speaker-enqueue mb1 6 blk t t nil nil 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-LOCKED) 0 0 0 1 spk-gen spk-gen) 0)
+                       (res/err-p (med/os-media-speaker-enqueue mb1 6 blk t nil t nil 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 0 1 0 1 spk-gen spk-gen) 0)
+                       (res/err-p (med/os-media-speaker-enqueue mb1 6 blk t nil nil t 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 0 0 1 1 spk-gen spk-gen) 0)
+                       (res/err-p (med/os-media-speaker-enqueue mb-fl 6 blk t nil nil nil 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 1 0 0 1 spk-gen spk-gen) 0)
+                       (res/err-p (med/os-media-speaker-enqueue mb-unconf 6 blk t nil nil nil 1100))
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 0 0 0 0 spk-gen spk-gen) 0)
+                       (fx= (sm/os-ui-sm-p6-can-enqueue-speaker (hw/HW-LOCK-UNLOCKED) 0 0 0 1 (fx+ spk-gen 1) spk-gen) 0))
+                  "p6 parity: speaker enqueue framed-ro/quarantined/confined/flush/gen guards" ok)))
+    (if ok (print "[PASS] Gate 1c (P6): live os_media + os_ui_hw power-epoch/resync/permit/speaker parity OK") nil)
+    ok))
+
+;; Check exact desktop_wasm MAC handle formula parity on a list of 52-bit sample values.
+(def- check-wasm-mac-parity ((vals (list i64))) -> bool
+  (if (null vals)
+    t
+    (let ((v (car vals)))
+      (and (fx= (sm/os-ui-sm-lf-mac-host-handle v) (live-wasm-host-mac v))
+           (fx= (sm/os-ui-sm-lf-mac-app-handle v) (live-wasm-app-mac v))
+           (not (fx= (sm/os-ui-sm-lf-mac-host-handle v) (sm/os-ui-sm-lf-mac-app-handle v)))
+           (check-wasm-mac-parity (cdr vals))))))
+
+;; Family 4 parity: Lock-Fence confinement (dom=17), stale gen, live 2^40 revoke boundary & desktop_wasm MAC handles.
+(def- test-parity-lf () -> bool !io
+  (let* ((ok t)
+         ;; Permanent confinement of dom=17 + live stale-gen rejection + live 2^40 supervised revoke handle
+         (st0 (make-unlocked-svc 1000))
+         (st-t1 (res/ok-val (uisvc/os-ui-svc-register-supervised-tab st0 5 1 100 0)))
+         (p5-ok (y/make-principal 7 "alien-browser" 1))
+         (p5-stale (y/make-principal 7 "alien-browser" 99))
+         (rc5 (uisvc/os-ui-svc-dispatch st-t1 p5-ok "ui_surface_create" (vec 1 (ui/KIND-WINDOW) 400 300 0)))
+         (st-w5 (car rc5))
+         (sh5 (get (uisvc/uioutcome-payload (cdr rc5)) "surface_handle"))
+         (rd1 (uisvc/os-ui-svc-dispatch st-w5 p5-ok "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 0 5000)))
+         (rev0 (get (uisvc/uioutcome-payload (cdr rd1)) "revoke_handle"))
+         (ok (chk (and (not (uisvc/os-ui-svc-op-allowed-p 17 "ui_result_read"))
+                       (uisvc/os-ui-svc-op-allowed-p 17 "ui_decode_reply")
+                       (uisvc/os-ui-svc-op-allowed-p 6 "ui_result_read")
+                       (res/ok-p (uisvc/os-ui-svc-resolve-principal-dom st-t1 p5-ok))
+                       (res/err-p (uisvc/os-ui-svc-resolve-principal-dom st-t1 p5-stale))
+                       (fx= (sm/os-ui-sm-lf-can-materialize-outcome (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 1 1 17) 0)
+                       (fx= (sm/os-ui-sm-lf-can-materialize-outcome (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 1 0 6) 0)
+                       (fx= (sm/os-ui-sm-lf-can-materialize-outcome (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 1 1 6) 1))
+                  "lf parity: dom=17 confinement and stale caller generation rejection" ok))
+         ;; Exact live 2^40 supervised revoke handle boundary vs ordinary cap handle [1, 2^40 - 1]
+         (ok (chk (and (fx= rev0 (sm/SM-REV-HANDLE-BASE))
+                       (fx= rev0 (sm/os-ui-sm-lf-supervised-rev-handle 0))
+                       (fx= (sm/os-ui-sm-lf-cap-handle-valid rev0) 0)
+                       (fx= (sm/os-ui-sm-lf-cap-handle-valid sh5) 1)
+                       (fx= (sm/os-ui-sm-lf-cap-handle-valid (fx- (sm/SM-REV-HANDLE-BASE) 1)) 1)
+                       (fx= (sm/os-ui-sm-lf-supervised-rev-handle -1) 0)
+                       (fx= (sm/os-ui-sm-lf-supervised-rev-handle (sm/SM-REV-HANDLE-BASE)) 0))
+                  "lf parity: live 2^40 supervised revoke handle disjoint from cap handles" ok))
+         ;; Exact desktop_wasm MAC handle bit-mask & floor-clamp parity across boundary values
+         (ok (chk (check-wasm-mac-parity (list 0 1 2 3 4 5 42 43 4503599627370494 4503599627370495))
+                  "lf parity: exact desktop_wasm host/app MAC handle encoding and disjointness" ok))
+         ;; Preliminary fence gates for receipt burn, materialize & focus request (incl. target-visible)
+         (ok (chk (and (fx= (sm/os-ui-sm-lf-can-burn-receipt (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 1) 1)
+                       (fx= (sm/os-ui-sm-lf-can-burn-receipt (hw/HW-LOCK-LOCKED) (hw/HW-QSTATE-RUNNING) 0 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-burn-receipt (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-QUARANTINED) 0 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-burn-receipt (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 1 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-materialize-outcome (hw/HW-LOCK-LOCKING) (hw/HW-QSTATE-RUNNING) 0 1 1 6) 0)
+                       (fx= (sm/os-ui-sm-lf-can-focus-request (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 1 1) 1)
+                       (fx= (sm/os-ui-sm-lf-can-focus-request (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 0 0 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-focus-request (hw/HW-LOCK-UNLOCKED) (hw/HW-QSTATE-RUNNING) 1 1 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-focus-request (hw/HW-LOCK-LOCKED) (hw/HW-QSTATE-RUNNING) 0 1 1) 0))
+                  "lf parity: lock/quarantine/framed-ro/secure-mode/target-visible fence checks" ok)))
+    (if ok (print "[PASS] Gate 1d (LF): live os_ui_svc confinement, 2^40 revoke & Wasm MAC parity OK") nil)
+    ok))
+
+;; Family 5+6 parity: live os_ui_hw + os_ui_svc hardening (bounds, tick-reset, blank-serial,
+;; att-epochs, monotonic last-loss, stale sub_rev & KIND-SUB dom=100 parent binding).
+(def- test-parity-hardening () -> bool !io
+  (let* ((ok t)
+         ;; P3 submit timestamp bounds, blank-serial positivity/monotonicity, tick-reset-terminal & retry cap
+         (s0 (hw/os-ui-hw-scanout-new 7 1))
+         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 7 1 1 10 100)))
+         (ok (chk (and (res/err-p (hw/os-ui-hw-scanout-submit s1 5 (hw/HW-FC-LOCK) t 0 0 -1))
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 -1 1 1) 0)
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 1000 1 1) 1)
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 (fx+ (sm/SM-MAX-ID) 1) 1 1) 0))
+                  "hardening parity: P3 submit timestamp 52-bit nat bounds" ok))
+         (sq (hw/os-ui-hw-scanout-quarantine s1))
+         (sq-req (res/ok-val (hw/os-ui-hw-scanout-request-blank sq t t 77)))
+         (ok (chk (and (res/err-p (hw/os-ui-hw-scanout-blank sq-req 77 0))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 0 100) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-blank sq-req 77 100))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 100 100) 0)
+                       (res/ok-p (hw/os-ui-hw-scanout-blank sq-req 77 101))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 101 100) 1))
+                  "hardening parity: P3 blank-complete positive monotonic serial" ok))
+         ;; Recovery retry increment + tick-reset-terminal monotonic & 2,000 ms window parity
+         (sq-em (res/ok-val (hw/os-ui-hw-scanout-submit sq 20 (hw/HW-FC-EMERGENCY) t 0 0 2000)))
+         (sq-tk (res/ok-val (hw/os-ui-hw-scanout-vblank sq-em 1 11 101 20 2010)))
+         (sr1 (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sq-tk 7 2 (hw/uihwscanout-scanout-gen sq-tk)
+                            (hw/uihwscanout-fence-gen sq-tk) 901 0 2020)))
+         (sr1-sub (res/ok-val (hw/os-ui-hw-scanout-submit sr1 21 (hw/uihwscanout-recovery-target-class sr1) t 901 0 2030)))
+         (sr1-run (res/ok-val (hw/os-ui-hw-scanout-vblank sr1-sub 1 12 102 21 2040)))
+         (tr-arm (hw/os-ui-hw-scanout-tick-reset-terminal sr1-run 5000 t))
+         (tr-back (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 4000 t))
+         (tr-short (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 6999 t))
+         (tr-clear (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 7000 t))
+         (ok (chk (and (fx= (hw/uihwscanout-recovery-retries sr1-run) 1)
+                       (fx= (sm/os-ui-sm-p3-next-recovery-retries (hw/HW-QSTATE-QUARANTINED) 0 0 1 2020 1) 1)
+                       (fx= (sm/os-ui-sm-p3-next-qstate (hw/HW-QSTATE-QUARANTINED) 0 1 2020 1) (hw/HW-QSTATE-RECOVERING))
+                       (fx= (sm/os-ui-sm-p3-can-begin-recovery (hw/HW-QSTATE-QUARANTINED) 1 3 901 2020) 0)
+                       (fx= (sm/os-ui-sm-p3-next-qstate (hw/HW-QSTATE-QUARANTINED) 3 1 2020 1) (hw/HW-QSTATE-QUARANTINED))
+                       (fx= (hw/uihwscanout-reset-terminal-since-ms tr-arm) 5000)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-since (hw/HW-QSTATE-RUNNING) 0 5000 1) 5000)
+                       (fx= (hw/uihwscanout-recovery-retries tr-back) 1)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 4000 1) 1)
+                       (fx= (hw/uihwscanout-recovery-retries tr-short) 1)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 6999 1) 1)
+                       (fx= (hw/uihwscanout-recovery-retries tr-clear) 0)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 7000 1) 0))
+                  "hardening parity: P3 tick-reset-terminal monotonicity, 2000ms window & retry cap" ok))
+         ;; P7 live att-epochs check & monotonic seq-reset last-loss-us
+         (b0 (hw/os-ui-hw-input-set-lock (hw/os-ui-hw-input-new 7 t 1) (hw/HW-LOCK-UNLOCKED) 1000))
+         (d0 (hw/uihwinputbridge-inputd b0))
+         (ra1 (inpd/inputd-attach d0 1 (inpd/INPUT-CLASS-KBD) t 16 1 2000))
+         (b1 (ingest-all b0 (inpd/inputdres-records ra1) 2500))
+         (br1 (res/ok-val (hw/os-ui-hw-input-seq-reset b1 1 2 5000)))
+         (br2 (res/ok-val (hw/os-ui-hw-input-seq-reset br1 2 3 3000)))
+         (ok (chk (and (fx= (hw/uihwinputbridge-last-loss-us br1) 5000)
+                       (fx= (hw/uihwinputbridge-last-loss-us br2) 5000)
+                       (fx= (sm/os-ui-sm-p7-next-last-loss 0 5000) 5000)
+                       (fx= (sm/os-ui-sm-p7-next-last-loss 5000 3000) 5000)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 1 1 1 3000 3050) 1)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 0 1 1 1 1 3000 3050) 0)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 2 1 1 3000 3050) 0)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 1 1 1 -1 3050) 0))
+                  "hardening parity: P7 att-epochs stale rejection & monotonic seq-reset last-loss-us" ok))
+         ;; LF stale sub_rev guard & KIND-SUB dom=100 c_in_mask=0/1 + dom=11/17 rejection against live os_ui_svc
+         (st0 (make-unlocked-svc 1000))
+         (st-t1 (res/ok-val (uisvc/os-ui-svc-register-supervised-tab st0 5 1 100 0)))
+         (p5 (y/make-principal 7 "alien-browser" 1))
+         (rc5 (uisvc/os-ui-svc-dispatch st-t1 p5 "ui_surface_create" (vec 1 (ui/KIND-WINDOW) 400 300 0)))
+         (st-w5 (car rc5))
+         (sh5 (get (uisvc/uioutcome-payload (cdr rc5)) "surface_handle"))
+         (rd1 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 0 5000)))
+         (rev1 (get (uisvc/uioutcome-payload (cdr rd1)) "revoke_handle"))
+         (rd2 (uisvc/os-ui-svc-dispatch (car rd1) p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 0 5000)))
+         (rev2 (get (uisvc/uioutcome-payload (cdr rd2)) "revoke_handle"))
+         (rd-in1 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 1 5000)))
+         (rd-d11 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 11 (vec 10 10 100 100) 1 0 5000)))
+         (rd-d17 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 17 (vec 10 10 100 100) 1 0 5000)))
+         (rr1 (uisvc/os-ui-svc-dispatch (car rd2) p5 "ui_surface_revoke" (vec rev1)))
+         (gen-after-1 (get (uisvc/uioutcome-payload (cdr rr1)) "tab_gen"))
+         (rr2 (uisvc/os-ui-svc-dispatch (car rr1) p5 "ui_surface_revoke" (vec rev2)))
+         (gen-after-2 (get (uisvc/uioutcome-payload (cdr rr2)) "tab_gen"))
+         (ok (chk (and (fx= gen-after-1 2)
+                       (fx= (sm/os-ui-sm-lf-sub-revoke-next-gen 1 1) 2)
+                       (fx= gen-after-2 2)
+                       (fx= (sm/os-ui-sm-lf-sub-revoke-next-gen 2 1) 2)
+                       (equal (uisvc/uioutcome-status (cdr rd1)) "OK")
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 5 5 1 1 0 1 0 0) 1)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-in1)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 5 5 1 1 0 1 1 1) 0)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-d11)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 11 5 5 1 1 0 0 1 0) 0)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-d17)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 17 5 5 1 1 0 0 1 0) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 6 5 5 1 1 0 0 1 1) 1)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 6 5 5 1 1 0 0 0 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 99 5 5 1 1 0 1 0 0) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 6 5 1 1 0 1 0 0) 0))
+                  "hardening parity: LF stale sub_rev no-bump, subset in-mask & dom=11/17/100 derivation" ok)))
+    (if ok (print "[PASS] Gate 1e (Hardening): live os_ui_hw + os_ui_svc bounds/tick/epoch/sub_rev parity OK") nil)
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Zero-Drift Re-Extraction via build/alien-lean
+;; ---------------------------------------------------------------------------
+
+;; Comma-separated list of all 33 extracted decision/transition roots in lib/os_ui_hw_sm.aln.
+(def- sm-roots () -> str
+  (cat "os_ui_hw_sm/os-ui-sm-p3-can-release-sub,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-complete-lock,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-quarantine-gen,"
+       "os_ui_hw_sm/os-ui-sm-p3-recovery-allowed,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-submit-time,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-blank-complete,"
+       "os_ui_hw_sm/os-ui-sm-p3-tick-reset-retries,"
+       "os_ui_hw_sm/os-ui-sm-p3-tick-reset-since,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-begin-recovery,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-recovery-retries,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-qstate,"
+       "os_ui_hw_sm/os-ui-sm-p7-ev-kind-activating,"
+       "os_ui_hw_sm/os-ui-sm-p7-can-activate,"
+       "os_ui_hw_sm/os-ui-sm-p7-sak-reclaim-active,"
+       "os_ui_hw_sm/os-ui-sm-p7-next-trunc-floor,"
+       "os_ui_hw_sm/os-ui-sm-p7-rec-event-authorized,"
+       "os_ui_hw_sm/os-ui-sm-p7-next-last-loss,"
+       "os_ui_hw_sm/os-ui-sm-p6-on-power-loss-epoch,"
+       "os_ui_hw_sm/os-ui-sm-p6-resync-valid-state,"
+       "os_ui_hw_sm/os-ui-sm-p6-hw-power-state-valid,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-renew-permit,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-deliver-sample,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-enqueue-speaker,"
+       "os_ui_hw_sm/os-ui-sm-lf-supervised-rev-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-cap-handle-valid,"
+       "os_ui_hw_sm/os-ui-sm-lf-mac-host-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-mac-app-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-focus-request,"
+       "os_ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
+
+;; Expand and extract Alien source text src into dir/OsUiHwSmExtracted.lean; returns t on success.
+(def- extract-sm-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir "os_ui_hw_sm.aln"))
+         (expanded (sh/path-join dir "os_ui_hw_sm.expanded.aln"))
+         (out (sh/path-join dir "OsUiHwSmExtracted.lean"))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" (sm-roots)
+                                  "--module" "OsUiHwSmExtracted" "--import-prelude" "--out" out) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Gate 2: re-extract lib/os_ui_hw_sm.aln into a temp dir and assert byte-for-byte parity.
+(def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((src (read-file (sh/path-join root "lib/os_ui_hw_sm.aln")))
+         (checked (read-file (sh/path-join root "bench/verify/os/OsUiHwSmExtracted.lean")))
+         (ed (sh/path-join tdir "drift"))
+         (_ (sh/mkdir-p ed))
+         (ok-ext (extract-sm-into root src ed)))
+    (if (not ok-ext)
+      nil
+      (let* ((fresh (read-file (sh/path-join ed "OsUiHwSmExtracted.lean")))
+             (ok (chk (equal fresh checked)
+                      "OsUiHwSmExtracted.lean matches live build/alien-lean output byte-for-byte" t)))
+        (if ok (print "[PASS] Gate 2: zero-drift build/alien-lean re-extraction matches byte-for-byte") nil)
+        ok))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3 & 4: Lean 4.36.0 Verification, Axiom Audit & 8 Targeted Mutations
+;; ---------------------------------------------------------------------------
+
+;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
+(def- find-lean-bin () -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (s/trim (at r 1))
+      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
+        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
+
+;; True iff lean --version declares exact Lean 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ")
+      (s/contains out "version 4.36.0\n") (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
+(def- first-bad-import ((lines (list str)) (allowed (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((l (s/trim (car lines))))
+      (if (s/starts-with l "import ")
+        (let* ((rest (s/trim (sub l 7 (len l))))
+               (sp (s/index-of rest " "))
+               (mod (if (fx< sp 0) rest (sub rest 0 sp))))
+          (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
+        (first-bad-import (cdr lines) allowed)))))
+
+;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
+(def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
+  (if (null lines)
+    t
+    (let ((l (s/trim (car lines))))
+      (cond
+        (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "/-") (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "--") (no-escape-tokens-p (cdr lines) nil))
+        ((or (s/contains l "sorry") (s/contains l "admit")
+             (s/starts-with l "axiom ") (s/contains l " axiom ")
+             (s/contains l "native_decide"))
+         nil)
+        (t (no-escape-tokens-p (cdr lines) nil))))))
+
+;; All 55 public theorem names required in OsUiHwSmSafety.lean and its #print axioms output.
+(def- required-theorems () -> (list str)
+  (list "p3_release_sub_iff" "p3_custody_required_for_release"
+        "p3_next_lock_latched_gen_resets_on_fault_or_quarantine"
+        "p3_next_lock_latched_gen_latches_exact_fence"
+        "p3_complete_lock_iff" "p3_fault_blocks_lock_completion_until_fresh_latch"
+        "p3_quarantine_gen_bumps_only_on_entry" "p3_quarantine_gen_monotonic_in_range"
+        "p3_recovery_allowed_iff" "p7_ev_kind_activating_iff"
+        "p7_non_activating_kinds_never_activate" "p7_can_activate_iff"
+        "p7_can_activate_requires_lock_watermark_quiet_auth_epoch_seq"
+        "p7_sak_reclaim_terminal_only" "p7_trunc_floor_monotonic"
+        "p7_trunc_floor_two_step_monotonic" "p7_eviction_blocks_pre_floor_activation"
+        "p6_power_loss_epoch_checked_successor" "p6_resync_valid_state_iff"
+        "p6_hw_power_state_valid_iff" "p6_can_renew_permit_iff"
+        "p6_renew_permit_blocked_by_guard_failure" "p6_power_loss_blocks_stale_permit_renewal"
+        "p6_can_deliver_sample_iff" "p6_power_loss_blocks_stale_sample_delivery"
+        "p6_can_enqueue_speaker_iff" "p6_speaker_blocked_when_fenced_flushing_unconfined_or_stale"
+        "lf_supervised_rev_handle_range" "lf_cap_handle_valid_iff"
+        "lf_rev_handle_disjoint_from_cap_handle" "lf_mac_handle_ranges"
+        "lf_host_app_mac_handles_disjoint" "lf_mac_handles_injective_non_clamped"
+        "lf_can_burn_receipt_iff" "lf_can_materialize_outcome_iff"
+        "lf_decode_dom17_never_reads_result"
+        "lf_locked_or_quarantined_never_burns_receipt_or_materializes"
+        "lf_can_focus_request_iff"
+        "lf_secure_mode_or_locked_or_hidden_blocks_focus_request"
+        "p3_can_submit_time_iff" "p3_can_blank_complete_iff"
+        "p3_blank_complete_requires_positive_monotonic_serial"
+        "p3_tick_reset_retries_no_premature_clear"
+        "p3_tick_reset_retries_clears_after_window"
+        "p3_can_begin_recovery_iff"
+        "p7_rec_event_authorized_iff" "p7_rec_event_rejects_stale_att_epoch"
+        "p7_next_last_loss_monotonic"
+        "lf_sub_revoke_stale_gen_no_bump"
+        "lf_can_derive_sub_iff"
+        "lf_derive_sub_requires_parent_binding_and_zero_input"
+        "lf_derive_sub_zero_parent_input_forces_zero_child"
+        "p3_trace_retries_never_decrease_without_reset_window"
+        "p3_trace_exhausted_retries_never_reenters_recovering"
+        "p3_trace_post_fault_never_completes_lock_without_fresh_latch"))
+
+;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
+(def- axiom-tokens-ok-p ((toks (list str))) -> bool
+  (if (null toks)
+    t
+    (let ((tk (s/trim (car toks))))
+      (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
+           (axiom-tokens-ok-p (cdr toks))))))
+
+;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
+(def- only-std-axioms-p ((txt str)) -> bool
+  (let ((i (s/index-of txt "[")))
+    (if (fx< i 0)
+      t
+      (let* ((rest (sub txt (fx+ i 1) (len txt)))
+             (j (s/index-of rest "]")))
+        (if (fx< j 0)
+          nil
+          (and (axiom-tokens-ok-p (s/split-str (sub rest 0 j) ","))
+               (only-std-axioms-p (sub rest (fx+ j 1) (len rest)))))))))
+
+;; True iff every required theorem appears in Lean #print axioms output.
+(def- all-theorems-printed-p ((out str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (and (s/contains out (cat "'OsUiHwSmSafety." (car names) "' depends on axioms:"))
+         (all-theorems-printed-p out (cdr names)))))
+
+;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
+(def- infra-failure-p ((out str)) -> bool
+  (or (s/contains out "unknown module prefix") (s/contains out "object file")
+      (s/contains out "No such file") (s/contains out "does not exist")
+      (s/contains out "unknown package")))
+
+;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
+(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len str0))
+    (if (fx> i 0) acc -1)
+    (let ((b (byte str0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
+        ((fx> i 0) acc)
+        (t -1)))))
+
+;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside OsUiHwSmSafety.lean lines.
+(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons start (if (fx> start 0) ln 0))
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((fx= start 0)
+         (if (or (s/starts-with l (cat "theorem " thm-name " "))
+                 (s/starts-with l (cat "theorem " thm-name "("))
+                 (equal l (cat "theorem " thm-name)))
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln)
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0)))
+        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
+             (s/starts-with l "end OsUiHwSmSafety"))
+         (cons start ln))
+        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start))))))
+
+;; True iff Lean output contains an `: error` diagnostic on OsUiHwSmSafety.lean within [lo, hi).
+(def- error-in-span-p ((lines (list str)) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let* ((l (car lines))
+           (idx (s/index-of l "OsUiHwSmSafety.lean:"))
+           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
+                  (let* ((after (sub l (fx+ idx 20) (len l)))
+                         (err-ln (parse-leading-nat after 0 0)))
+                    (and (fx>= err-ln lo) (fx< err-ln hi)))
+                  nil)))
+      (if hit t (error-in-span-p (cdr lines) lo hi)))))
+
+;; Targeted negative semantic mutations (8 mutations covering all 4 R1+R2 families).
+;; Each entry is (list name old-snippet new-snippet targeted-theorem-name).
+(def- sm-mutations () -> (list (list str))
+  (list
+    (list "P3: drop keystore barrier check in can-complete-lock"
+          "(fx= lock-latched-gen fence-gen)\n             (fx= ks-acked-gen fence-gen)"
+          "(fx= lock-latched-gen fence-gen)\n             t"
+          "p3_complete_lock_iff")
+    (list "P3: keep stale lock-latched-gen on no-evidence fault"
+          "((or (fx= event-kind 1) (fx= event-kind 2)) 0)"
+          "((fx= event-kind 2) 0)"
+          "p3_next_lock_latched_gen_resets_on_fault_or_quarantine")
+    (list "P3: allow recovery in QUARANTINED (2) instead of RECOVERING (3)"
+          "(if (and (fx= qstate 3)\n             (fx> target-class 0)"
+          "(if (and (fx= qstate 2)\n             (fx> target-class 0)"
+          "p3_recovery_allowed_iff")
+    (list "P7: accept live PTR-MOVE (5) as activating edge"
+          "(if (or (fx= ev-kind 1) (fx= ev-kind 3) (fx= ev-kind 8)) 1 0)"
+          "(if (or (fx= ev-kind 1) (fx= ev-kind 3) (fx= ev-kind 5) (fx= ev-kind 8)) 1 0)"
+          "p7_ev_kind_activating_iff")
+    (list "P7: allow non-monotonic trunc-floor regression"
+          "(if (fx> evicted-t-lo cur-floor) evicted-t-lo cur-floor)"
+          "evicted-t-lo"
+          "p7_trunc_floor_monotonic")
+    (list "P6: skip power-epoch increment on power loss"
+          "(fx+ cur-power-epoch 1)"
+          "cur-power-epoch"
+          "p6_power_loss_epoch_checked_successor")
+    (list "LF: drop odd bit in mac-host-handle breaking host/app disjointness"
+          "(t (fx+ (fx* 2 (fx/ raw52 2)) 1))))"
+          "(t (fx* 2 (fx/ raw52 2)))))"
+          "lf_mac_handle_ranges")
+    (list "LF: drop dom=17 ui-decode confinement in can-materialize-outcome"
+          "(fx= gen-match 1)\n             (not (fx= dom-id 17))"
+          "(fx= gen-match 1)\n             t"
+          "lf_decode_dom17_never_reads_result")
+    (list "P3: drop blank-serial strict monotonicity in can-blank-complete"
+          "(fx> blank-serial last-latch-serial))"
+          "(fx>= blank-serial last-latch-serial))"
+          "p3_blank_complete_requires_positive_monotonic_serial")
+    (list "P3: clear retries prematurely before 2000ms in tick-reset-retries"
+          "((fx>= (fx- now-ms since-ms) 2000) 0)\n      (t retries)))"
+          "((fx>= (fx- now-ms since-ms) 1000) 0)\n      (t retries)))"
+          "p3_tick_reset_retries_no_premature_clear")
+    (list "P3-inductive: drop retries < 3 budget cap in next-qstate BEGIN-RECOVERY"
+          "(fx= step-kind 1)\n       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) (fx< retries 3)\n                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))\n         3"
+          "(fx= step-kind 1)\n       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) t\n                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))\n         3"
+          "p3_trace_exhausted_retries_never_reenters_recovering")
+    (list "P7: drop live att-epochs match in rec-event-authorized"
+          "(fx= rec-att-ep live-att-ep)\n             (fx> live-auth-gen 0)"
+          "t\n             (fx> live-auth-gen 0)"
+          "p7_rec_event_rejects_stale_att_epoch")
+    (list "LF: drop stale sub_rev gen match in sub-revoke-next-gen"
+          "(if (and (fx= live-tab-gen revoked-tab-gen)\n             (fx>= live-tab-gen 0)"
+          "(if (and t\n             (fx>= live-tab-gen 0)"
+          "lf_sub_revoke_stale_gen_no_bump")
+    (list "LF: drop c_in_mask == 0 check in can-derive-sub"
+          "(fx= net-recv-ok 0)\n                    (fx= c-in-mask 0))"
+          "(fx= net-recv-ok 0)\n                    t)"
+          "lf_derive_sub_requires_parent_binding_and_zero_input")))
+
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; Run all negative semantic mutations: each must trigger a Lean error inside its targeted theorem span.
+(def- run-mutations-loop ((root str) (src str) (saf-lines (list str)) (muts (list (list str))) (idx i64)
+                          (base-lp str) (lean-bin str) (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null muts)
+    ok
+    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+           (target-thm (car (cdr (cdr (cdr m)))))
+           (span (theorem-line-span saf-lines target-thm 1 0))
+           (lo (car span)) (hi (cdr span))
+           (mdir (sh/path-join tdir (cat "mut-" (str idx))))
+           (_ (sh/mkdir-p mdir))
+           (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
+           (msrc (s/replace-all src old new))
+           (ext-ok (if matched (extract-sm-into root msrc mdir) nil))
+           (lp (cat mdir ":" base-lp))
+           (r-ext (if ext-ok
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" mdir)
+                                       "-o" (sh/path-join mdir "OsUiHwSmExtracted.olean")
+                                       (sh/path-join mdir "OsUiHwSmExtracted.lean")) "")
+                    (vec 1 "" "extract failed")))
+           (r-saf (if (fx= (at r-ext 0) 0)
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
+                                       (sh/path-join root "bench/verify/os/OsUiHwSmSafety.lean")) "")
+                    (vec 0 "" "")))
+           (out (cat (at r-saf 1) (at r-saf 2)))
+           (rejected (and matched ext-ok (fx= (at r-ext 0) 0)
+                          (not (fx= (at r-saf 0) 0))
+                          (not (infra-failure-p out))
+                          (error-in-span-p (s/split-lines out) lo hi)))
+           (ok1 (chk rejected
+                  (cat "mutation " (str idx) " (" name ") rejected at targeted theorem " target-thm
+                       " (L" (str lo) "..L" (str hi) ")") ok)))
+      (if rejected
+        (print (cat "[PASS] Gate 4." (str idx) " mutation rejected at " target-thm
+                    " (L" (str lo) "..L" (str hi) "): " name))
+        nil)
+      (run-mutations-loop root src saf-lines (cdr muts) (fx+ idx 1) base-lp lean-bin tdir ok1))))
+
+;; Run Gate 3 (Lean 4.36.0 proof + allowlist + axioms) and Gate 4 (8 targeted semantic mutations).
+;; Returns 1 on pass, 0 on optional SKIP, -1 on failure.
+(def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (find-lean-bin)))
+    (if (equal lean-bin "")
+      (if req-lean
+        (progn (print-err "[FAIL] --require-lean set but lean not found in PATH") -1)
+        (progn (print "[SKIP] Gate 3+4 (Lean 4.36.0 verification & mutations): lean not found") 0))
+      (let* ((rv (sh/exec-cmd (list lean-bin "--version") ""))
+             (vout (cat (at rv 1) (at rv 2)))
+             (ok t)
+             (ok (chk (and (fx= (at rv 0) 0) (exact-lean-4360-p vout))
+                      (cat "exact Lean 4.36.0 required (got: " (s/trim vout) ")") ok))
+             (ext-raw (read-file (sh/path-join root "bench/verify/os/OsUiHwSmExtracted.lean")))
+             (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiHwSmSafety.lean")))
+             (saf-lines (s/split-lines saf-raw))
+             (bad-ext (first-bad-import (s/split-lines ext-raw) (list "Init" "AlienPrelude")))
+             (bad-saf (first-bad-import saf-lines (list "Init" "AlienPrelude" "OsUiHwSmExtracted")))
+             (ok (chk (and (equal bad-ext "") (equal bad-saf ""))
+                      (cat "strict Init-only import allowlist (bad: '" bad-ext "' / '" bad-saf "')") ok))
+             (ok (chk (no-escape-tokens-p saf-lines nil)
+                      "OsUiHwSmSafety.lean has zero sorry/admit/axiom/native_decide" ok))
+             (odir (sh/path-join tdir "olean"))
+             (_ (sh/mkdir-p odir))
+             (r-pre (sh/exec-cmd (list lean-bin (cat "--root=" (sh/path-join root "bench/verify"))
+                                       "-o" (sh/path-join odir "AlienPrelude.olean")
+                                       (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+             (ok (chk (fx= (at r-pre 0) 0) (cat "compile AlienPrelude.lean: " (at r-pre 2)) ok))
+             (r-ext (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin
+                                       (cat "--root=" (sh/path-join root "bench/verify/os"))
+                                       "-o" (sh/path-join odir "OsUiHwSmExtracted.olean")
+                                       (sh/path-join root "bench/verify/os/OsUiHwSmExtracted.lean")) ""))
+             (ok (chk (fx= (at r-ext 0) 0) (cat "compile OsUiHwSmExtracted.lean: " (at r-ext 2)) ok))
+             (r-saf (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin
+                                       (sh/path-join root "bench/verify/os/OsUiHwSmSafety.lean")) ""))
+             (sout (cat (at r-saf 1) (at r-saf 2)))
+             (ok (chk (fx= (at r-saf 0) 0) (cat "compile OsUiHwSmSafety.lean: " sout) ok))
+             (ok (chk (all-theorems-printed-p sout (required-theorems))
+                      "all 55 public theorems audited by #print axioms" ok))
+             (ok (chk (and (only-std-axioms-p sout)
+                           (not (s/contains sout "sorryAx"))
+                           (not (s/contains sout "ofReduceBool"))
+                           (not (s/contains sout "trustCompiler")))
+                      "all #print axioms entries use only standard Lean axioms (0 sorryAx)" ok)))
+        (if ok
+          (progn
+            (print "[PASS] Gate 3: Lean 4.36.0 verified 55 public theorems (0 sorry, 0 sorryAx, strict imports)")
+            (let* ((src (read-file (sh/path-join root "lib/os_ui_hw_sm.aln")))
+                   (mok (run-mutations-loop root src saf-lines (sm-mutations) 1 odir lean-bin tdir t)))
+              (if mok 1 -1)))
+          -1)))))
+
+;; CLI entry point; supports --require-lean to fail closed when lean is absent.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (tdir (sh/mktemp-dir "os_ui_hw_sm_test"))
+         (ok1 (test-parity-p3))
+         (ok2 (test-parity-p7))
+         (ok3 (test-parity-p6))
+         (ok4 (test-parity-lf))
+         (ok4b (test-parity-hardening))
+         (ok5 (test-zero-drift root tdir))
+         (lg (test-lean-gates root tdir req-lean))
+         (_ (sh/rm-rf tdir)))
+    (if (and ok1 ok2 ok3 ok4 ok4b ok5 (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_ui_hw_sm_test: 5-family live parity, zero-drift, 55 Lean 4.36.0 theorems & 14 targeted mutations OK"
+                 "[PASS] run_os_ui_hw_sm_test: 5-family live parity & zero-drift OK (Lean gate SKIPPED)"))
+        0)
+      1)))

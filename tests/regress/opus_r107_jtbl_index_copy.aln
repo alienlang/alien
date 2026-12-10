@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Jump-table index proof through a copy (alien-ir-verify xav-ubnd-copy-partner). At -O2 the 5-way `case` of an
+;; inlined index helper becomes a jump table whose untagged scrutinee is spilled just before the dispatch, and the
+;; x86-64 peephole forwards that spill into `mov rax, r11` and then compares r11, the copy source, while the table load
+;; indexes with rax: `mov rax, r11; cmp r11, 5; jae default; ...; mov r11, [r11 + rax*8]`. The verifier bounded only
+;; the compared register, so it rejected the dispatch ("index rax not proven in [0, 5)", as in mat_hyper's
+;; tangent assembly). The bound now also covers a same-block copy of the compared register. Out-of-range and negative
+;; indices take the default arm. `alien-ir-verify --self-test` also verifies this file at -O1, M4b and -O2.
+
+;; Voigt axis index i for Voigt component I in {0..5}.
+(def- vi ((idx i64)) -> i64 (case idx ((0) 0) ((1) 1) ((2) 2) ((3) 0) ((4) 1) (t 0)))
+
+;; Voigt axis index j for Voigt component I in {0..5}.
+(def- vj ((idx i64)) -> i64 (case idx ((0) 0) ((1) 1) ((2) 2) ((3) 1) ((4) 2) (t 2)))
+
+;; Symmetric 3x3 entry (i, j) of a 6-lane Voigt slice at off.
+(def- sym-at ((buf &f64-vec) (off i64) (i i64) (j i64)) -> f64
+  (f64-vec-ref buf (fx+ off (if (fx= i j) i (fx- 6 (fx+ i j))))))
+
+;; Assembles a 6x6 tangent into w[40..75] from the Voigt slices of w; many live f64 values spill the case index.
+(def- tan ((w !f64-vec) (i i64) (j i64) (s f64) (tr f64) (kp f64)) -> !f64-vec
+  (cond
+    ((fx= i 6) w)
+    ((fx= j 6) (tan w (fx+ i 1) 0 s tr kp))
+    (t
+     (let* ((ia (vi i)) (ib (vj i)) (kc (vi j)) (ld (vj j))
+            (ci (f64-vec-ref w (fx+ 6 i))) (cj (f64-vec-ref w (fx+ 6 j)))
+            (si (f64-vec-ref w (fx+ 12 i))) (sj (f64-vec-ref w (fx+ 12 j)))
+            (ic (f64* 0.5 (f64+ (f64* (sym-at w 0 ia kc) (sym-at w 0 ib ld))
+                                (f64* (sym-at w 0 ia ld) (sym-at w 0 ib kc)))))
+            (pd (f64+ (f64-vec-ref w (fx+ 20 i)) (f64- (f64* (f64/ s 9.0) (f64* ci cj)) (f64* tr (f64* si sj)))))
+            (cv (f64- (f64* kp (f64* ci cj)) (f64* (f64* kp tr) ic))))
+       (tan (f64-vec-set w (fx+ 40 (fx+ (fx* i 6) j)) (f64+ (f64+ pd cv) ic)) i (fx+ j 1) s tr kp)))))
+
+;; Sum of the lanes of w from k up.
+(def- tsum ((w &f64-vec) (k i64) (acc f64)) -> f64
+  (if (fx= k 76) acc (tsum w (fx+ k 1) (f64+ acc (f64-vec-ref w k)))))
+
+;; w[k] = (k mod 7) + 0.5 for every lane from k up.
+(def- fill ((w !f64-vec) (k i64)) -> !f64-vec
+  (if (fx= k 76) w (fill (f64-vec-set w k (f64+ 0.5 (f64 (fxmod k 7)))) (fx+ k 1))))
+
+;; Both axis indices of components k down to -3, including the default arm.
+(def- picks ((k i64) (acc list)) -> list
+  (if (fx< k -3) acc (picks (fx- k 1) (cons (fx+ (fx* 10 (vi k)) (vj k)) acc))))
+
+;; Tangent checksum and the axis pairs of components -3..8.
+(def main () -> list
+  (let ((w (tan (fill (f64-vec-make 76 0.0) 0) 0 0 1.5 0.25 3.0)))
+    (list (tsum w 0 0.0) (picks 8 nil))))

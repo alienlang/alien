@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: traits declared at top level work inside (module ...) bodies and across (import ...).
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+
+(module m
+  (export go cap)
+  (def go ((n i64)) -> i64 (max-of n 10))
+  (def cap ((n i64)) -> i64 (cmp n 3)))
+
+(import m)
+
+(def main () -> (list i64)
+  (list (m/go 3) (m/go 40) (m/cap 10) (max-of 1 2)))

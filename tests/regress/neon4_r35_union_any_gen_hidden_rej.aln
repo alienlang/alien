@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-4 R38 HIGH-1 generic hidden field: `(BoxWithIo i64)` instantiates its type param with effect-free `i64`
+;; while a second declared field holds `(Router !io)`; `xa-gtyp-eff-opaque-p` must still mark it opaque.
+(struct (Router !e) (routes (list (fn (i64) i64 !e))))
+
+(struct (BoxWithIo a) (x a) (r (Router !io)))
+
+(def launder ((p (pair sym (or (BoxWithIo i64) str)))) -> (pair sym any) p)
+
+(def main () -> i64 0)

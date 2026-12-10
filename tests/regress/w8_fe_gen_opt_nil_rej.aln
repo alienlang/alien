@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Generic (def (f a) ((x (? a))) -> (? a) x) called with nil must not return any.
+(def (id-opt a) ((x (? a))) -> (? a) x)
+(def main () -> i64 (+ (id-opt nil) 1))

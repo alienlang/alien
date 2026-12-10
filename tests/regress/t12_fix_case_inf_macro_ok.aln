@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T12 fix (Opus-2 R55): a macro-generated dispatch table names every opcode it knows plus a catch-all;
+;; applying it to a scrutinee whose INFERRED type is a smaller closed union must still compile.
+(defmacro dispatch (v) `(case ,v ((add) 1) ((sub) 2) ((mul) 3) (t 0)))
+(def f ((c bool)) -> i64 (let ((op (if c 'add 'sub))) (dispatch op)))
+(def h ((c bool)) -> i64 (+ 10 (let ((op (if c 'mul 'add))) (dispatch op))))
+(def main () -> (list i64) (list (f t) (f nil) (h t) (h nil)))

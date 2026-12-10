@@ -1,0 +1,92 @@
+;;; Exercise timer-only wakeups, mixed mailboxes, and PID lifetime through reuse.
+(import acr_supervisor :as supervisor)
+
+;; Fail immediately instead of hiding a mismatch behind a later timeout.
+(def- check ((label str) ok)
+  (if ok t (error (cat "t13_lifecycle: " label))))
+
+;; Park with no message sender to rescue an accidentally indefinite futex wait.
+(def- wait-timers ((n i64)) !actors
+  (if (fx> n 0)
+    (progn
+      (check "timer delivered a message" (null (recv-timeout 1)))
+      (wait-timers (fx- n 1)))
+    nil))
+
+;; Notify the parent only after every short, idle timer fired.
+(def- timer-child ((parent pid)) !actors
+  (wait-timers 96)
+  (send parent 'timers-ok))
+
+;; Queue tagged words and wire payloads independently of the destination actor.
+(def- queue-words ((p pid) (i i64) (n i64)) !actors
+  (if (fx< i n)
+    (progn
+      (send p (if (fx= (mod i 521) 0) (list 'wire i) i))
+      (queue-words p (fx+ i 1) n))
+    nil))
+
+;; Validate queue boundaries, exact order, and message count through GC and preemption.
+(def- drain-words ((i i64) (n i64)) !actors
+  (if (fx< i n)
+    (progn
+      (check "mixed FIFO order" (equal (recv) (if (fx= (mod i 521) 0) (list 'wire i) i)))
+      (drain-words (fx+ i 1) n))
+    nil))
+
+;; Keep a child alive until its parent has installed its monitor.
+(def- waiting-child () !actors
+  (recv))
+
+;; Check that retired PIDs cannot signal or address a recycled descriptor.
+(def- reuse-waves ((old pid) (n i64)) !actors
+  (if (fx> n 0)
+    (let ((p (spawn waiting-child nil)))
+      (check "PID reused" (not (equal old p)))
+      (monitor p)
+      (send old 'ignored)
+      (supervisor/exit-actor old 'kill)
+      (send p 'finish)
+      (let ((r (recv-timeout 5000)))
+        (check "new actor's monitor notice"
+          (and (pairp r) (equal (cdr r) (list 'down p 'normal)))))
+      (reuse-waves p (fx- n 1)))
+    nil))
+
+;; Recover from a failed read after a successful detached, large-buffer transfer.
+(def- read-cleanup ((path str) (payload str)) (!fs !try)
+  (bytes-write-file payload path 384)
+  (check "large bytes roundtrip" (equal (read-file path) payload))
+  (check "unlink" (sys-unlink path))
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (check "missing read returned success" (eq (at r 0) 'err)))
+  (bytes-write-file payload path 384)
+  (check "I/O after error" (equal (read-file path) payload))
+  (check "cleanup unlink" (sys-unlink path)))
+
+;; Build a payload large enough to use mmap-backed dirty I/O buffers.
+(def- grow-contents ((n i64) (s str)) -> str
+  (if (fx= n 0) s (grow-contents (fx- n 1) (cat s s))))
+
+;; Validate four scheduler ownership paths using only local actors and a temporary file.
+(def xa-cli-main () (!io !fs !try !actors)
+  (let ((me (self)))
+    (spawn timer-child (list me))
+    (let ((r (recv-timeout 5000)))
+      (check "timer-only child did not wake" (and (pairp r) (eq (cdr r) 'timers-ok))))
+    (send me nil)
+    (send me t)
+    (queue-words me 0 2100)
+    (check "inline nil" (null (recv)))
+    (check "queued true" (eq (recv) t))
+    (drain-words 0 2100)
+    (check "mailbox drained" (null (recv-timeout 0)))
+    (let ((p (spawn waiting-child nil)))
+      (monitor p)
+      (send p 'finish)
+      (let ((r (recv-timeout 5000)))
+        (check "initial actor monitor" (and (pairp r) (equal (cdr r) (list 'down p 'normal)))))
+      (reuse-waves p 128))
+    (read-cleanup (cat "/tmp/acr-lifecycle-" (str (sys-time-ns))) (grow-contents 11 "ACR transfer\n"))
+    (print "PASS t13_lifecycle")
+    0))

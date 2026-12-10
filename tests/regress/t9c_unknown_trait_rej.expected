@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: unknown trait nope in constraint on type parameter a of f

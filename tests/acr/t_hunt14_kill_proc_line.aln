@@ -1,0 +1,67 @@
+;;; tests/acr/t_hunt14_kill_proc_line.aln -- Forced exit during dirty proc-read-line / proc-write must not crash or hang
+;;; Bug: the kill-cancellation path reaped the child through proc-wait, which stored the child's exit code in the
+;;; job's result word; proc-read-line then read its "line buffer" from address 137 (SIGSEGV of the whole process)
+;;; or leaked it. A killed writer blocked on a pipe that a grandchild still holds must also exit promptly.
+
+(import acr_supervisor :as sup)
+
+;; Stream one unterminated line forever, then block in proc-read-line on it.
+(def- line-victim ((parent pid)) (!exec !actors)
+  (let ((h (proc-spawn (list "/bin/sh" "-c" "while :; do printf aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done"))))
+    (send parent (list 'ready (self) h))
+    (let ((ln (proc-read-line h)))
+      (send parent (list 'line (self) (if (stringp ln) (len ln) -1)))
+      (proc-wait h))))
+
+;; Return s doubled k times (s repeated 2^k times).
+(def- double-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+
+;; Fill the stdin pipe of a child whose grandchild keeps stdin open without reading it (the surviving
+;; grandchild drops the inherited stderr so it never holds the harness pipe).
+(def- write-victim ((parent pid)) (!exec !actors)
+  (let ((h (proc-spawn (list "/bin/sh" "-c" "exec 2>/dev/null; sleep 3; true")))
+        (blob (double-str "w" 18)))
+    (send parent (list 'ready (self) h))
+    (proc-write h blob)
+    (send parent (list 'wrote (self)))
+    (proc-wait h)))
+
+;; Run proc-wait behind xa-try so a killed actor's reaped handle is observable.
+(def- try-wait ((h i64)) (!exec !try)
+  (xa-try (lambda () (proc-wait h))))
+
+;; Kill victim p once it is blocked in dirty I/O and return its exit reason (or a failure symbol).
+(def- kill-victim ((p pid) (settle-ms i64)) -> any (!io !exec !actors !try)
+  (let* ((h (recv-match
+              ((list 'ready who h) :when (equal who p) h)
+              ((:after 5000) nil))))
+    (if (null h)
+      'no-start
+      (progn
+        (monitor p)
+        ;; Let the victim block in its dirty job; a selective wait leaves stray earlier mail queued.
+        (recv-match
+          ((list 'never-sent) nil)
+          ((:after settle-ms) nil))
+        (sup/exit-actor p 'kill)
+        (let ((d (recv-match
+                   ((list 'down who why) :when (equal who p) why)
+                   ((:after 2000) 'timeout))))
+          (cond
+            ((not (eq d 'error)) d)
+            ((eq (at (try-wait h) 0) 'ok) 'leaked-handle)
+            (t 'error)))))))
+
+;; Both kills must end the victim abnormally while this process keeps running.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (let* ((me (self))
+         (r1 (kill-victim (spawn line-victim (list me)) 150))
+         (r2 (kill-victim (spawn write-victim (list me)) 150)))
+    (if (and (eq r1 'error) (eq r2 'error))
+      (progn
+        (print "PASS t_hunt14_kill_proc_line: read_line_kill=ok write_kill=ok process_alive=ok")
+        0)
+      (progn
+        (print-err (cat "FAIL t_hunt14_kill_proc_line: read_line=" (str r1) " write=" (str r2)))
+        1))))

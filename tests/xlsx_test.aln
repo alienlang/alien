@@ -1,0 +1,328 @@
+;;; tests/xlsx_test.aln -- Pure unit, round-trip, and formula engine test suite for xlsx
+;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/xlsx_test.aln --run main
+
+(import xlsx :as xlsx)
+(import xlsx_types :as xt)
+(import xlsx_write :as xw)
+(import xlsx_formula :as xf)
+(import archive :as arc)
+(import result :as r)
+
+;; Print failure message when check fails and return cond-b.
+(def- chk ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " name))))
+
+;; True iff floats a and b agree within eps.
+(def- near? ((a f64) (b f64) (eps f64)) -> bool
+  (xt/xlsx-f64-le? (xt/xlsx-f64-abs (f64- a b)) eps))
+
+;; Test A1 coordinate encoding/decoding, column names, ranges, and boundary rejections.
+(def- test-coords () -> bool
+  (let ((ok1 (and (equal (xlsx/xlsx-col-to-name 1) "A")
+                  (equal (xlsx/xlsx-col-to-name 26) "Z")
+                  (equal (xlsx/xlsx-col-to-name 27) "AA")
+                  (equal (xlsx/xlsx-col-to-name 702) "ZZ")
+                  (equal (xlsx/xlsx-col-to-name 703) "AAA")
+                  (equal (xlsx/xlsx-col-to-name 16384) "XFD")
+                  (equal (xlsx/xlsx-col-to-name 0) "")
+                  (equal (xlsx/xlsx-col-to-name 16385) "")))
+        (ok2 (and (fx= (xlsx/xlsx-name-to-col "A") 1)
+                  (fx= (xlsx/xlsx-name-to-col "z") 26)
+                  (fx= (xlsx/xlsx-name-to-col "AA") 27)
+                  (fx= (xlsx/xlsx-name-to-col "XFD") 16384)
+                  (fx= (xlsx/xlsx-name-to-col "XFE") -1)
+                  (fx= (xlsx/xlsx-name-to-col "AAAA") -1)
+                  (fx= (xlsx/xlsx-name-to-col "") -1)))
+        (ok3 (bind (r1 c1 b1) (xlsx/xlsx-parse-ref "A1")
+               (bind (r2 c2 b2) (xlsx/xlsx-parse-ref "Z99")
+                 (bind (r3 c3 b3) (xlsx/xlsx-parse-ref "AA1")
+                   (bind (r4 c4 b4) (xlsx/xlsx-parse-ref "XFD1048576")
+                     (and b1 (fx= r1 1) (fx= c1 1)
+                          b2 (fx= r2 99) (fx= c2 26)
+                          b3 (fx= r3 1) (fx= c3 27)
+                          b4 (fx= r4 1048576) (fx= c4 16384)))))))
+        (ok4 (bind (_r1 _c1 b1) (xlsx/xlsx-parse-ref "A0")
+               (bind (_r2 _c2 b2) (xlsx/xlsx-parse-ref "A01")
+                 (bind (_r3 _c3 b3) (xlsx/xlsx-parse-ref "XFE1")
+                   (bind (_r4 _c4 b4) (xlsx/xlsx-parse-ref "ZZZ999999999")
+                     (bind (_r5 _c5 b5) (xlsx/xlsx-parse-ref "A1048577")
+                       (and (not b1) (not b2) (not b3) (not b4) (not b5))))))))
+        (ok5 (bind (rf cf bf) (xt/xlsx-parse-formula-ref "$AA$42")
+               (and bf (fx= rf 42) (fx= cf 27)
+                    (equal (xlsx/xlsx-format-ref 1048576 16384) "XFD1048576")))))
+    (and (chk "coords-col-name" ok1) (chk "coords-name-col" ok2)
+         (chk "coords-parse-valid" ok3) (chk "coords-parse-reject" ok4) (chk "coords-formula-ref" ok5))))
+
+;; Test 1900 epoch (including Lotus 1-2-3 1900-02-29 bug), 1904 epoch, datetime fractions, and style date detection.
+(def- test-dates () -> bool
+  (let ((iso (lambda ((ser f64) (d1904 bool)) -> str
+               (match (xlsx/xlsx-serial-to-iso ser d1904) ((r/Ok s) s) ((r/Err e) (cat "ERR:" e)))))
+        (rt (lambda ((y i64) (m i64) (d i64) (hr i64) (mn i64) (sc i64) (d1904 bool)) -> bool
+              (match (xlsx/xlsx-date-to-serial (xt/make-xlsxdate y m d hr mn sc) d1904)
+                ((r/Err _) nil)
+                ((r/Ok ser)
+                 (match (xlsx/xlsx-serial-to-date ser d1904)
+                   ((r/Err _) nil)
+                   ((r/Ok dt)
+                    (and (fx= (xt/xlsxdate-year dt) y) (fx= (xt/xlsxdate-month dt) m) (fx= (xt/xlsxdate-day dt) d)
+                         (fx= (xt/xlsxdate-hour dt) hr) (fx= (xt/xlsxdate-minute dt) mn) (fx= (xt/xlsxdate-second dt) sc)))))))))
+    (and
+      (chk "date-1900-jan1" (equal (iso 1.0 nil) "1900-01-01"))
+      (chk "date-1900-feb28" (equal (iso 59.0 nil) "1900-02-28"))
+      (chk "date-1900-leap-bug" (equal (iso 60.0 nil) "1900-02-29"))
+      (chk "date-1900-mar1" (equal (iso 61.0 nil) "1900-03-01"))
+      (chk "date-2026-dec5" (equal (iso 46361.0 nil) "2026-12-05"))
+      (chk "date-2026-datetime" (equal (iso 46361.6046875 nil) "2026-12-05T14:30:45"))
+      (chk "date-1904-zero" (equal (iso 0.0 t) "1904-01-01"))
+      (chk "date-1904-2026" (equal (iso 44899.0 t) "2026-12-05"))
+      (chk "date-rt-1900" (rt 2026 12 5 14 30 45 nil))
+      (chk "date-rt-1900-bug" (rt 1900 2 29 0 0 0 nil))
+      (chk "date-rt-1904" (rt 2026 12 5 23 59 59 t))
+      (chk "numfmt-builtin-date" (and (xlsx/xlsx-numfmt-is-date? 14 "") (xlsx/xlsx-numfmt-is-date? 22 "")
+                                      (not (xlsx/xlsx-numfmt-is-date? 0 "")) (not (xlsx/xlsx-numfmt-is-date? 4 ""))))
+      (chk "numfmt-custom-date" (and (xlsx/xlsx-numfmt-is-date? 164 "yyyy-mm-dd")
+                                     (xlsx/xlsx-numfmt-is-date? 165 "[hh]:mm:ss")
+                                     (not (xlsx/xlsx-numfmt-is-date? 166 "\"USD \"#,##0.00"))
+                                     (not (xlsx/xlsx-numfmt-is-date? 167 "[Red]#,##0.00\" days\"")))))))
+
+;; Assert that reading cell ref on sheet matches expected XlsxCellVal and optional formula.
+(def- assert-cell ((wb xt/XlsxWorkbook) (sheet str) (ref str) (exp xt/XlsxCellVal) (exp-f (? str))) -> bool
+  (match (xlsx/xlsx-cell wb sheet ref)
+    ((r/Err e) (chk (cat "cell " sheet "!" ref " err: " e) nil))
+    ((r/Ok c)
+     (and (chk (cat "cell-val " sheet "!" ref) (xlsx/xlsx-cell-val-equal? (xt/xlsxcell-val c) exp))
+          (chk (cat "cell-form " sheet "!" ref) (equal (xt/xlsxcell-formula c) exp-f))))))
+
+;; Test full write -> read round-trips across all cell types, shared/inline strings, styles, merges, and 1904 epoch.
+(def- test-roundtrip () -> bool
+  (let* ((s1 (xw/xlsx-make-sheet "Main & Co"
+               (vec (xw/xlsx-styled-cell 1 1 (xt/XStr "Header") nil (xw/xlsx-style-bold))
+                    (xw/xlsx-str-cell 1 2 "  leading & trailing  ")
+                    (xw/xlsx-str-cell 1 3 "UTF-8 🚀 <tag> \"q\" 'a'\nline2")
+                    (xw/xlsx-num-cell 2 1 42.0)
+                    (xw/xlsx-num-cell 2 2 -3.14159265358979)
+                    (xw/xlsx-bool-cell 2 3 t)
+                    (xw/xlsx-bool-cell 2 4 nil)
+                    (xw/xlsx-date-cell 2 5 46361.0)
+                    (xw/xlsx-date-cell 2 6 46361.6046875)
+                    (xw/xlsx-err-cell 2 7 "#DIV/0!")
+                    (xw/xlsx-formula-cell 2 8 "=A2*2" (xt/XNum 84.0))
+                    (xw/xlsx-formula-cell 2 9 "CONCAT(\"hi \",\"there\")" (xt/XStr "hi there"))
+                    (xw/xlsx-str-cell 10 27 "wide-AA10")
+                    (xw/xlsx-str-cell 2 10 "Header"))
+               (list (xt/make-xlsxrange 4 1 5 3) (xt/make-xlsxrange 6 2 6 4))))
+         (s2 (xw/xlsx-make-sheet "Empty" (vec) nil))
+         (wb1 (match (xw/xlsx-make-workbook (list s1 s2)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (raw-sst (match (xw/xlsx-write wb1) ((r/Ok b) b) ((r/Err e) (error e))))
+         (raw-inl (match (xw/xlsx-write-opts wb1 (xw/make-xlsxwriteopts 0 nil)) ((r/Ok b) b) ((r/Err e) (error e))))
+         (wb-r1 (match (xlsx/xlsx-open raw-sst) ((r/Ok w) w) ((r/Err e) (error e))))
+         (wb-r2 (match (xlsx/xlsx-open raw-inl) ((r/Ok w) w) ((r/Err e) (error e)))))
+    (and
+      (chk "rt-sheets" (equal (xlsx/xlsx-sheet-names wb-r1) (list "Main & Co" "Empty")))
+      (assert-cell wb-r1 "Main & Co" "A1" (xt/XStr "Header") nil)
+      (assert-cell wb-r1 "Main & Co" "B1" (xt/XStr "  leading & trailing  ") nil)
+      (assert-cell wb-r1 "Main & Co" "C1" (xt/XStr "UTF-8 🚀 <tag> \"q\" 'a'\nline2") nil)
+      (assert-cell wb-r1 "Main & Co" "A2" (xt/XNum 42.0) nil)
+      (assert-cell wb-r1 "Main & Co" "B2" (xt/XNum -3.14159265358979) nil)
+      (assert-cell wb-r1 "Main & Co" "C2" (xt/XBool t) nil)
+      (assert-cell wb-r1 "Main & Co" "D2" (xt/XBool nil) nil)
+      (assert-cell wb-r1 "Main & Co" "E2" (xt/XDate 46361.0) nil)
+      (assert-cell wb-r1 "Main & Co" "F2" (xt/XDate 46361.6046875) nil)
+      (assert-cell wb-r1 "Main & Co" "G2" (xt/XErr "#DIV/0!") nil)
+      (assert-cell wb-r1 "Main & Co" "H2" (xt/XNum 84.0) "A2*2")
+      (assert-cell wb-r1 "Main & Co" "I2" (xt/XStr "hi there") "CONCAT(\"hi \",\"there\")")
+      (assert-cell wb-r1 "Main & Co" "AA10" (xt/XStr "wide-AA10") nil)
+      (assert-cell wb-r1 "Main & Co" "J2" (xt/XStr "Header") nil)
+      (assert-cell wb-r1 "Main & Co" "Z99" (xt/XEmpty) nil)
+      (assert-cell wb-r2 "Main & Co" "B1" (xt/XStr "  leading & trailing  ") nil)
+      (assert-cell wb-r2 "Main & Co" "C1" (xt/XStr "UTF-8 🚀 <tag> \"q\" 'a'\nline2") nil)
+      (chk "rt-merges"
+        (match (xlsx/xlsx-sheet wb-r1 "Main & Co")
+          ((r/Some sh) (fx= (len (xt/xlsxsheet-merges sh)) 2))
+          ((r/None) nil)))
+      (chk "rt-empty-rows"
+        (match (xlsx/xlsx-sheet-rows wb-r1 "Empty")
+          ((r/Ok rs) (null rs))
+          ((r/Err _) nil))))))
+
+;; Test synthetic OOXML edge cases: rich-text <si><r><t> with <rPh> skipped, omitted r attributes, and ISO t="d".
+(def- test-ooxml-edge-cases () -> bool
+  (let* ((ct (cat "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                  "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                  "<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>"))
+         (rels (cat "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"/xl/workbook.xml\"/></Relationships>"))
+         (wb-xml (cat "<?xml version=\"1.0\"?><x:workbook xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                      "<x:workbookPr date1904=\"true\"/><x:sheets><x:sheet name=\"Edge\" sheetId=\"1\" r:id=\"rId1\"/></x:sheets></x:workbook>"))
+         (wb-rels (cat "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                       "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/worksheets/sheet1.xml\"/>"
+                       "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"))
+         (sst (cat "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                   "<si><r><t xml:space=\"preserve\">Hello </t></r><r><rPr><b/></rPr><t>World</t></r><rPh sb=\"0\" eb=\"1\"><t>PHONETIC</t></rPh></si>"
+                   "</sst>"))
+         (sh (cat "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                  "<row><c t=\"s\"><v>0</v></c><c><v>12.5</v></c><c t=\"d\"><v>2026-12-05</v></c></row>"
+                  "<row><c t=\"inlineStr\"><is><r><t>A</t></r><r><t>B</t></r></is></c></row>"
+                  "</sheetData></worksheet>"))
+         (raw (match (arc/zip-pack
+                       (list (arc/archive-file "[Content_Types].xml" ct)
+                             (arc/archive-file "_rels/.rels" rels)
+                             (arc/archive-file "xl/workbook.xml" wb-xml)
+                             (arc/archive-file "xl/_rels/workbook.xml.rels" wb-rels)
+                             (arc/archive-file "xl/sharedStrings.xml" sst)
+                             (arc/archive-file "xl/worksheets/sheet1.xml" sh)))
+                ((r/Ok b) b) ((r/Err e) (error e))))
+         (wb (match (xlsx/xlsx-open raw) ((r/Ok w) w) ((r/Err e) (error e)))))
+    (and
+      (chk "edge-1904" (xt/xlsxworkbook-date1904 wb))
+      (assert-cell wb "Edge" "A1" (xt/XStr "Hello World") nil)
+      (assert-cell wb "Edge" "B1" (xt/XNum 12.5) nil)
+      (assert-cell wb "Edge" "C1" (xt/XDate 44899.0) nil)
+      (assert-cell wb "Edge" "A2" (xt/XStr "AB") nil))))
+
+;; Assert an ad-hoc formula evaluates to a numeric value within eps.
+(def- assert-fnum ((wb xt/XlsxWorkbook) (sheet str) (form str) (exp f64) (eps f64)) -> bool
+  (match (xf/xlsx-eval-formula wb sheet form)
+    ((r/Err e) (chk (cat "fnum " form " err: " e) nil))
+    ((r/Ok v)
+     (match v
+       ((xt/XNum x) (chk (cat "fnum " form " got=" (xt/xlsx-format-f64 x) " exp=" (xt/xlsx-format-f64 exp)) (near? x exp eps)))
+       (_ (chk (cat "fnum " form " non-num") nil))))))
+
+;; Assert an ad-hoc formula evaluates to exact XlsxCellVal.
+(def- assert-fval ((wb xt/XlsxWorkbook) (sheet str) (form str) (exp xt/XlsxCellVal)) -> bool
+  (match (xf/xlsx-eval-formula wb sheet form)
+    ((r/Err e) (chk (cat "fval " form " err: " e) nil))
+    ((r/Ok v) (chk (cat "fval " form) (xlsx/xlsx-cell-val-equal? v exp)))))
+
+;; Test all 32+ built-in Excel formula functions, operators, precedence, UTF-8 text, and cross-sheet refs.
+(def- test-formula-functions () -> bool
+  (let* ((s1 (xw/xlsx-make-sheet "Data"
+               (vec (xw/xlsx-str-cell 1 1 "Item") (xw/xlsx-str-cell 1 2 "Qty") (xw/xlsx-str-cell 1 3 "Price")
+                    (xw/xlsx-str-cell 2 1 "Apple") (xw/xlsx-num-cell 2 2 10.0) (xw/xlsx-num-cell 2 3 1.5)
+                    (xw/xlsx-str-cell 3 1 "Banana") (xw/xlsx-num-cell 3 2 25.0) (xw/xlsx-num-cell 3 3 0.75)
+                    (xw/xlsx-str-cell 4 1 "Cherry") (xw/xlsx-num-cell 4 2 5.0) (xw/xlsx-num-cell 4 3 4.0)
+                    (xw/xlsx-str-cell 5 1 "Apple") (xw/xlsx-num-cell 5 2 15.0) (xw/xlsx-num-cell 5 3 1.5)
+                    (xw/xlsx-bool-cell 6 1 t) (xw/xlsx-bool-cell 6 2 nil) (xw/xlsx-num-cell 6 3 0.0)
+                    (xw/xlsx-num-cell 7 1 100.0) (xw/xlsx-num-cell 7 2 200.0) (xw/xlsx-num-cell 7 3 300.0))
+               nil))
+         (s2 (xw/xlsx-make-sheet "My Sheet"
+               (vec (xw/xlsx-num-cell 1 1 7.0) (xw/xlsx-num-cell 1 2 3.0))
+               nil))
+         (wb (match (xw/xlsx-make-workbook (list s1 s2)) ((r/Ok w) w) ((r/Err e) (error e)))))
+    (and
+      (assert-fnum wb "Data" "=2+3*4" 14.0 1e-12)
+      (assert-fnum wb "Data" "=(2+3)*4" 20.0 1e-12)
+      (assert-fnum wb "Data" "=-2^2" 4.0 1e-12)
+      (assert-fnum wb "Data" "=0-2^2" -4.0 1e-12)
+      (assert-fnum wb "Data" "=50%+25%" 0.75 1e-12)
+      (assert-fnum wb "Data" "=2^3^2" 64.0 1e-12)
+      (assert-fval wb "Data" "=\"Hi\" & \" \" & \"There\"" (xt/XStr "Hi There"))
+      (assert-fval wb "Data" "=\"abc\"=\"ABC\"" (xt/XBool t))
+      (assert-fval wb "Data" "=10<>20" (xt/XBool t))
+      (assert-fval wb "Data" "=10<=10" (xt/XBool t))
+      (assert-fval wb "Data" "=10>20" (xt/XBool nil))
+      (assert-fnum wb "Data" "='My Sheet'!$A$1 + 'My Sheet'!B1" 10.0 1e-12)
+      (assert-fnum wb "Data" "=SUM(B2:B5)" 55.0 1e-12)
+      (assert-fnum wb "Data" "=AVERAGE(B2:B5)" 13.75 1e-12)
+      (assert-fnum wb "Data" "=MIN(B2:B5)" 5.0 1e-12)
+      (assert-fnum wb "Data" "=MAX(B2:B5)" 25.0 1e-12)
+      (assert-fnum wb "Data" "=COUNT(A1:C5)" 8.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTA(A1:C5)" 15.0 1e-12)
+      (assert-fnum wb "Data" "=IF(C6=0, 99, 10/C6)" 99.0 1e-12)
+      (assert-fnum wb "Data" "=IFERROR(10/0, 42)" 42.0 1e-12)
+      (assert-fval wb "Data" "=AND(A6, TRUE, 5)" (xt/XBool t))
+      (assert-fval wb "Data" "=AND(A6, B6)" (xt/XBool nil))
+      (assert-fval wb "Data" "=OR(B6, A6)" (xt/XBool t))
+      (assert-fval wb "Data" "=NOT(B6)" (xt/XBool t))
+      (assert-fnum wb "Data" "=ABS(-42.5)" 42.5 1e-12)
+      (assert-fnum wb "Data" "=ROUND(2.5, 0)" 3.0 1e-12)
+      (assert-fnum wb "Data" "=ROUND(-2.5, 0)" -3.0 1e-12)
+      (assert-fnum wb "Data" "=ROUND(1234.56, -2)" 1200.0 1e-12)
+      (assert-fnum wb "Data" "=FLOOR(7.9, 2)" 6.0 1e-12)
+      (assert-fnum wb "Data" "=CEILING(7.1, 2)" 8.0 1e-12)
+      (assert-fnum wb "Data" "=SQRT(81)" 9.0 1e-12)
+      (assert-fval wb "Data" "=SQRT(-1)" (xt/XErr "#NUM!"))
+      (assert-fnum wb "Data" "=POWER(2, 0.5)" 1.4142135623730951 1e-12)
+      (assert-fnum wb "Data" "=POWER(9, 1.5)" 27.0 1e-10)
+      (assert-fnum wb "Data" "=MOD(-7, 3)" 2.0 1e-12)
+      (assert-fval wb "Data" "=MOD(5, 0)" (xt/XErr "#DIV/0!"))
+      (assert-fnum wb "Data" "=LEN(\"café🚀\")" 5.0 1e-12)
+      (assert-fval wb "Data" "=LEFT(\"café🚀\", 4)" (xt/XStr "café"))
+      (assert-fval wb "Data" "=RIGHT(\"café🚀\", 2)" (xt/XStr "é🚀"))
+      (assert-fval wb "Data" "=MID(\"café🚀!\", 4, 2)" (xt/XStr "é🚀"))
+      (assert-fval wb "Data" "=LOWER(\"HeLLo\")" (xt/XStr "hello"))
+      (assert-fval wb "Data" "=UPPER(\"HeLLo\")" (xt/XStr "HELLO"))
+      (assert-fval wb "Data" "=TRIM(\"  hello   world  \")" (xt/XStr "hello world"))
+      (assert-fval wb "Data" "=CONCAT(A2, \"-\", B2)" (xt/XStr "Apple-10"))
+      (assert-fnum wb "Data" "=VLOOKUP(\"cherry\", A2:C5, 3, FALSE)" 4.0 1e-12)
+      (assert-fnum wb "Data" "=VLOOKUP(150, A7:C7, 1, TRUE)" 100.0 1e-12)
+      (assert-fnum wb "Data" "=HLOOKUP(\"Price\", A1:C4, 3, FALSE)" 0.75 1e-12)
+      (assert-fnum wb "Data" "=INDEX(A2:C5, 2, 2)" 25.0 1e-12)
+      (assert-fnum wb "Data" "=MATCH(\"Banana\", A2:A5, 0)" 2.0 1e-12)
+      (assert-fnum wb "Data" "=MATCH(250, A7:C7, 1)" 2.0 1e-12)
+      (assert-fnum wb "Data" "=SUMIF(A2:A5, \"apple\", B2:B5)" 25.0 1e-12)
+      (assert-fnum wb "Data" "=SUMIF(B2:B5, \">10\")" 40.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \">=10\")" 3.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(A2:A5, \"<>Apple\")" 2.0 1e-12))))
+
+;; Build a 500-cell dependency chain A1=1, A2=A1+1, ..., A500=A499+1 to verify O(1)-stack topological eval.
+(def- build-chain ((i i64) (n i64) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
+  (if (fx> i n) (apply vec (reverse acc))
+    (let ((c (if (fx= i 1)
+               (xw/xlsx-num-cell 1 1 1.0)
+               (xw/xlsx-formula-cell i 1 (cat "A" (str (fx- i 1)) "+1") (xt/XEmpty)))))
+      (build-chain (fx+ i 1) n (cons c acc)))))
+
+;; Test DAG topological evaluation, 500-node chains, cross-sheet DAGs, and exact Tarjan SCC cycle detection.
+(def- test-formula-dag-and-cycles () -> bool
+  (let* ((chain-sh (xw/xlsx-make-sheet "Chain" (build-chain 1 500 nil) nil))
+         (cyc-sh (xw/xlsx-make-sheet "Cycles"
+                   (vec (xw/xlsx-formula-cell 1 1 "B1+1" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 1 2 "A1+1" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 2 1 "A2" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 3 1 "IFERROR(A1, 777)" (xt/XEmpty))
+                        ;; Overlapping SCC: C4->D4->E4->C4 and D4->F4->E4 where F4 uses IFERROR(E4, 99)
+                        (xw/xlsx-formula-cell 4 3 "D4+1" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 4 4 "E4+F4" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 4 5 "C4+1" (xt/XEmpty))
+                        (xw/xlsx-formula-cell 4 6 "IFERROR(E4, 99)" (xt/XEmpty))
+                        ;; Acyclic cross-sheet summary depending on Chain!A500
+                        (xw/xlsx-formula-cell 5 1 "Chain!A500 * 2" (xt/XEmpty)))
+                   nil))
+         (wb0 (match (xw/xlsx-make-workbook (list chain-sh cyc-sh)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (wb1 (match (xf/xlsx-eval-workbook wb0) ((r/Ok w) w) ((r/Err e) (error e)))))
+    (and
+      (assert-cell wb1 "Chain" "A500" (xt/XNum 500.0) "A499+1")
+      (assert-cell wb1 "Cycles" "A1" (xt/XErr "#REF!") "B1+1")
+      (assert-cell wb1 "Cycles" "B1" (xt/XErr "#REF!") "A1+1")
+      (assert-cell wb1 "Cycles" "A2" (xt/XErr "#REF!") "A2")
+      (assert-cell wb1 "Cycles" "A3" (xt/XNum 777.0) "IFERROR(A1, 777)")
+      (assert-cell wb1 "Cycles" "C4" (xt/XErr "#REF!") "D4+1")
+      (assert-cell wb1 "Cycles" "D4" (xt/XErr "#REF!") "E4+F4")
+      (assert-cell wb1 "Cycles" "E4" (xt/XErr "#REF!") "C4+1")
+      (assert-cell wb1 "Cycles" "F4" (xt/XErr "#REF!") "IFERROR(E4, 99)")
+      (assert-cell wb1 "Cycles" "A5" (xt/XNum 1000.0) "Chain!A500 * 2"))))
+
+;; Test every XlsxLimits gate (max-zip-bytes, max-xml-bytes, max-sheets, max-rows, max-cols, max-sst, max-cells).
+(def- test-limits () -> bool
+  (let* ((s1 (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 "a") (xw/xlsx-str-cell 2 2 "b") (xw/xlsx-num-cell 3 3 9.0)) nil))
+         (s2 (xw/xlsx-make-sheet "S2" (vec (xw/xlsx-num-cell 1 1 1.0)) nil))
+         (wb (match (xw/xlsx-make-workbook (list s1 s2)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (raw (match (xw/xlsx-write wb) ((r/Ok b) b) ((r/Err e) (error e)))))
+    (and
+      (chk "lim-zip" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 100 67108864 256 1000 100 1000 1000 64 1000))))
+      (chk "lim-xml" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 200 256 1000 100 1000 1000 64 1000))))
+      (chk "lim-sheets" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 1 1000 100 1000 1000 64 1000))))
+      (chk "lim-rows" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 256 2 100 1000 1000 64 1000))))
+      (chk "lim-cols" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 256 1000 2 1000 1000 64 1000))))
+      (chk "lim-sst" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 256 1000 100 1 1000 64 1000))))
+      (chk "lim-cells" (r/err-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 256 1000 100 1000 3 64 1000))))
+      (chk "lim-ok" (r/ok-p (xlsx/xlsx-open-with raw (xt/make-xlsxlimits 67108864 67108864 2 3 3 2 4 64 1000)))))))
+
+;; Run all pure xlsx unit, round-trip, formula, DAG/cycle, and limit checks.
+(def main () -> str
+  (if (and (test-coords) (test-dates) (test-roundtrip) (test-ooxml-edge-cases)
+           (test-formula-functions) (test-formula-dag-and-cycles) (test-limits))
+    "ALL_TESTS_PASSED"
+    "FAILED"))

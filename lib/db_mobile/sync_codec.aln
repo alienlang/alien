@@ -1,0 +1,1203 @@
+;;; Pure binary wire codec for `ADMC` v1 sync messages (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.5 & 9.6):
+;;; - Encodes and decodes `SyncReq` and `SyncResp` envelopes with fixed 64-byte header, optional 32-byte
+;;;   responder schema fingerprint on `RespSchemaMismatch`, bounded item lists, canonical CellRow / RowGranRow /
+;;;   DbVal / RegVer / FpSummary / Prefix / LeafEntry wire layouts, and trailing 4-byte CRC32C.
+;;; - Enforces EVERY section 9.6 hard bound symmetrically on BOTH encode (preflight BEFORE `strbuf` allocation)
+;;;   and decode (BEFORE slicing or allocating): <= 3.5 MiB outer frame, <= 10,000 rows, <= 2.5 MiB row wire
+;;;   bytes, <= 4,096 fingerprints/keys/items, <= 256 tables/columns, <= 64 slice keys, depth 0..16, u32 upper
+;;;   bounds (zero truncation), strict UTF-8, finite non--0.0 f64, signed 61-bit i61, and zero trailing bytes.
+;;; - Note on 2.5 MiB row budget parity: `sync_codec` enforces exact ADMC wire row bytes (<= 2,621,440 B),
+;;;   whereas `sync.aln` uses a conservative byte estimator (`>=` exact wire bytes) so every page emitted by
+;;;   `sync-respond` is guaranteed to encode and decode within budget.
+;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
+(module db_mobile.sync_codec
+  (export ADMC-MAGIC ADMC-VERSION ADMC-HEADER-BYTES ADMC-MAX-MSG-BYTES ADMC-MAX-COLS
+    AdmcErr AdmcBadHeader AdmcBadCrc AdmcTruncated AdmcTrailing AdmcBadTag AdmcBadValue
+    AdmcLimitExceeded AdmcBadRow admc-err-msg admc-err-code
+    admc-encode-req admc-decode-req admc-encode-resp admc-decode-resp)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+
+  ;; Four-byte wire magic for ADMC v1 frames.
+  (def ADMC-MAGIC () -> str "ADMC")
+
+  ;; Wire format version (ADMC v1).
+  (def ADMC-VERSION () -> i64 1)
+
+  ;; Fixed ADMC v1 header size in bytes (4 magic + 1 ver + 1 kind + 2 status + 8 gid + 32 fp + 8 pid + 8 seq).
+  (def ADMC-HEADER-BYTES () -> i64 64)
+
+  ;; Hard outer wire frame size cap (3.5 MiB = 3,670,016 B, matching sections 5.5 and 9.6).
+  (def ADMC-MAX-MSG-BYTES () -> i64 3670016)
+
+  ;; Maximum columns per row on the wire (section 6.2/9.6).
+  (def ADMC-MAX-COLS () -> i64 256)
+
+  ;; Maximum unsigned 32-bit wire integer (2^32 - 1).
+  (def- U32-MAX () -> i64 4294967295)
+
+  ;; Typed ADMC v1 codec errors with constant messages and stable integer codes (1..8).
+  (data AdmcErr
+    (AdmcBadHeader)
+    (AdmcBadCrc)
+    (AdmcTruncated)
+    (AdmcTrailing)
+    (AdmcBadTag)
+    (AdmcBadValue)
+    (AdmcLimitExceeded)
+    (AdmcBadRow))
+
+  ;; Constant error text (no value is formatted).
+  (def admc-err-msg ((e AdmcErr)) -> str
+    (match e
+      ((AdmcBadHeader) "admc: invalid header magic, version, kind, or fields")
+      ((AdmcBadCrc) "admc: CRC32C checksum mismatch")
+      ((AdmcTruncated) "admc: truncated message buffer")
+      ((AdmcTrailing) "admc: unexpected trailing bytes")
+      ((AdmcBadTag) "admc: unknown or invalid wire tag")
+      ((AdmcBadValue) "admc: invalid field value, UTF-8, float, or range")
+      ((AdmcLimitExceeded) "admc: message size, row, key, or item limit exceeded")
+      ((AdmcBadRow) "admc: invalid row register structure")))
+
+  ;; Stable integer code (1..8) for an ADMC error.
+  (def admc-err-code ((e AdmcErr)) -> i64
+    (match e
+      ((AdmcBadHeader) 1) ((AdmcBadCrc) 2) ((AdmcTruncated) 3) ((AdmcTrailing) 4)
+      ((AdmcBadTag) 5) ((AdmcBadValue) 6) ((AdmcLimitExceeded) 7) ((AdmcBadRow) 8)))
+
+  ;; Shared preflight / decode budget state: cursor/size offset plus remaining row, row-byte, and fp-key caps.
+  (struct WireBud (off i64) (rem-rows i64) (rem-rbytes i64) (rem-fp i64))
+
+  ;; Advance offset/total-bytes by delta.
+  (def- bud-adv ((b WireBud) (delta i64)) -> WireBud
+    (make-wirebud (fx+ (wirebud-off b) delta) (wirebud-rem-rows b) (wirebud-rem-rbytes b) (wirebud-rem-fp b)))
+
+  ;; Advance offset/total-bytes checking outer wire cap `ADMC-MAX-MSG-BYTES - 4` (for encode preflight).
+  (def- bud-adv-enc ((b WireBud) (delta i64)) -> (? WireBud)
+    (let ((no (fx+ (wirebud-off b) delta)))
+      (if (or (fx< delta 0) (fx> no (fx- (ADMC-MAX-MSG-BYTES) 4)))
+        nil
+        (make-wirebud no (wirebud-rem-rows b) (wirebud-rem-rbytes b) (wirebud-rem-fp b)))))
+
+  ;; Charge `n` fingerprint/key units against `b` (returns nil if exhausted).
+  (def- bud-charge-fp ((b WireBud) (n i64)) -> (? WireBud)
+    (if (or (fx< n 0) (fx> n (wirebud-rem-fp b)))
+      nil
+      (make-wirebud (wirebud-off b) (wirebud-rem-rows b) (wirebud-rem-rbytes b) (fx- (wirebud-rem-fp b) n))))
+
+  ;; Charge 1 row and `rb` row wire bytes against `b` (returns nil if exhausted).
+  (def- bud-charge-row ((b WireBud) (rb i64)) -> (? WireBud)
+    (if (or (fx<= (wirebud-rem-rows b) 0) (fx< rb 0) (fx> rb (wirebud-rem-rbytes b)))
+      nil
+      (make-wirebud (wirebud-off b) (fx- (wirebud-rem-rows b) 1)
+                    (fx- (wirebud-rem-rbytes b) rb) (wirebud-rem-fp b))))
+
+  ;; Charge `fp` units and advance encode offset by `bytes`, returning Result WireBud AdmcErr.
+  (def- bud-enc-fp ((b WireBud) (fp i64) (bytes i64)) -> (res/Result WireBud AdmcErr)
+    (let ((b1 (if (fx= fp 0) b (bud-charge-fp b fp))))
+      (if (null b1)
+        (res/Err (AdmcLimitExceeded))
+        (let ((b2 (bud-adv-enc b1 bytes)))
+          (if (null b2) (res/Err (AdmcLimitExceeded)) (res/Ok b2))))))
+
+  ;; Charge 1 row of `rlen` wire bytes and advance encode offset by `rlen`.
+  (def- bud-enc-row ((b WireBud) (rlen i64)) -> (res/Result WireBud AdmcErr)
+    (let ((b1 (bud-charge-row b rlen)))
+      (if (null b1)
+        (res/Err (AdmcLimitExceeded))
+        (let ((b2 (bud-adv-enc b1 rlen)))
+          (if (null b2) (res/Err (AdmcLimitExceeded)) (res/Ok b2))))))
+
+  ;; Charge `fp` units and advance decode offset by `delta` (returns nil if fp exhausted).
+  (def- bud-dec-fp ((b WireBud) (delta i64) (fp i64)) -> (? WireBud)
+    (bud-charge-fp (bud-adv b delta) fp))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Primitive Range, Integer, Float, Sorting & Header Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff f64 x is finite.
+  (def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; True iff f64 x is negative zero (-0.0).
+  (def- neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (not (= (f64->bits x) 0))))
+
+  ;; True iff exact integer n fits inclusive range `lo..hi` (safe for raw 64-bit struct fields >= 2^60!).
+  (def- int-range-p ((n int) (lo int) (hi int)) -> bool (and (>= n lo) (<= n hi)))
+
+  ;; True iff exact integer n fits signed 61-bit range `DB-I61-MIN..DB-I61-MAX`.
+  (def- i61-valid-p ((n int)) -> bool (int-range-p n (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
+
+  ;; True iff every element of a list of PKs fits signed 61-bit range `DB-I61-MIN..DB-I61-MAX` (tail-rec).
+  (def- all-i61-valid-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((i61-valid-p (car xs)) (all-i61-valid-p (cdr xs)))
+      (t nil)))
+
+  ;; True iff exact integer n fits unsigned 32-bit range `0..2^32-1`.
+  (def- u32-valid-p ((n int)) -> bool (int-range-p n 0 (U32-MAX)))
+
+  ;; True iff exact integer n fits unsigned 60-bit range `0..DB-U60-MAX`.
+  (def- u60-valid-p ((n int)) -> bool (int-range-p n 0 (dbt/DB-U60-MAX)))
+
+  ;; True iff MixedKey halves fit `hi31 in 0..2^31-1` and `lo30 in 0..2^30-1` (exact-int safe for raw i64).
+  (def- mk-valid-p ((mk rg/MixedKey)) -> bool
+    (and (int-range-p (rg/mixedkey-hi31 mk) 0 2147483647)
+         (int-range-p (rg/mixedkey-lo30 mk) 0 1073741823)))
+
+  ;; True iff Prefix has valid depth (0..16), valid exact-int MixedKey, and canonical trailing bits.
+  (def- pref-valid-p ((p ft/Prefix)) -> bool
+    (and (int-range-p (ft/prefix-depth p) 0 16) (mk-valid-p (ft/prefix-key p)) (ft/prefix-valid-p p)))
+
+  ;; True iff RowDigest halves fit `0..DB-U60-MAX` (exact-int safe for raw i64 struct fields).
+  (def- dig-valid-p ((d rg/RowDigest)) -> bool
+    (and (u60-valid-p (rg/rowdigest-hi60 d)) (u60-valid-p (rg/rowdigest-lo60 d))))
+
+  ;; True iff FpSummary has valid u60 count/digest and count==0 implies zero digest (exact-int safe).
+  (def- sum-valid-p ((s ft/FpSummary)) -> bool
+    (let ((dig (ft/fpsummary-xor s)))
+      (and (u60-valid-p (ft/fpsummary-count s)) (dig-valid-p dig)
+           (or (> (ft/fpsummary-count s) 0) (rg/digest-eq dig (rg/rowdigest-zero))))))
+
+  ;; True iff RegVer has valid u60 packed HLC (< ceiling C) and u60 replica id (exact-int safe).
+  (def- regver-valid-p ((v rg/RegVer)) -> bool
+    (and (u60-valid-p (rg/regver-hlc v)) (u60-valid-p (rg/regver-replica v))
+         (match (rg/hlc-unpack (rg/regver-hlc v)) ((res/Ok _) t) ((res/Err _) nil))))
+
+  ;; Prepend rev in reverse onto tail for i64 lists (100% tail-recursive).
+  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two ascending i64 runs (100% tail-recursive).
+  (def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-app-i64 acc b))
+      ((null b) (rev-app-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
+      (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
+
+  ;; Wrap each i64 into a singleton run (100% tail-recursive).
+  (def- i64-to-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null xs) (reverse acc) (i64-to-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge adjacent pairs of ascending i64 runs (100% tail-recursive).
+  (def- i64-merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (i64-merge-pairs (cdr (cdr runs)) (cons (merge-i64-asc (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up O(n log n) ascending sort for i64 lists (100% tail-recursive).
+  (def- sort-i64-runs ((runs (list (list i64)))) -> (list i64)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-i64-runs (i64-merge-pairs runs nil)))))
+
+  ;; Sort i64 list in ascending order in O(n log n).
+  (def- sort-i64-asc ((xs (list i64))) -> (list i64) (sort-i64-runs (i64-to-runs xs nil)))
+
+  ;; Push signed 61-bit i64 in canonical LE 8-byte two's complement into sb.
+  (def- push-i61-le! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx>= n 0)
+      (strbuf-push-u64! sb n)
+      (let ((lo (fxand n 4294967295))
+            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
+        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
+
+  ;; Push unsigned 60-bit integer (0..DB-U60-MAX) in LE 8 bytes into sb.
+  (def- push-u60-le! ((sb !strbuf) (n i64)) -> !strbuf (strbuf-push-u64! sb n))
+
+  ;; Read u16 LE at offset `off` (caller guarantees off + 2 <= end).
+  (def- u16-at ((raw str) (off i64)) -> i64
+    (fxor (char-code-at raw off) (fxshl (char-code-at raw (fx+ off 1)) 8)))
+
+  ;; Read unsigned 60-bit integer (`0..DB-U60-MAX`, top 4 bits == 0) at `off` (caller guarantees off + 8 <= end).
+  (def- read-u60-opt ((raw str) (off i64)) -> (? i64)
+    (let ((lo (bytes-u32-at raw off)) (hi (bytes-u32-at raw (fx+ off 4))))
+      (if (not (fx= (fxshr hi 28) 0)) nil (fxor lo (fxshl hi 32)))))
+
+  ;; Read signed 61-bit integer without BigInt overflow at `off` (caller guarantees off + 8 <= end).
+  (def- read-i61-opt ((raw str) (off i64)) -> (? i64)
+    (let* ((lo (bytes-u32-at raw off))
+           (hi (bytes-u32-at raw (fx+ off 4)))
+           (top (fxshr hi 28)))
+      (cond
+        ((fx= top 0) (fxor lo (fxshl hi 32)))
+        ((fx= top 15) (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))
+        (t nil))))
+
+  ;; Check whether `off + need` fits both `end` (else AdmcTruncated) and `rlim` (else AdmcLimitExceeded).
+  (def- check-row-span ((off i64) (need i64) (end i64) (rlim i64)) -> (? AdmcErr)
+    (let ((no (fx+ off need)))
+      (cond
+        ((or (fx< need 0) (fx> no end)) (AdmcTruncated))
+        ((fx> no rlim) (AdmcLimitExceeded))
+        (t nil))))
+
+  ;; Validate SyncMsgHdr before encoding or after decoding (exact-int safe).
+  (def- valid-hdr-p ((h sy/SyncMsgHdr)) -> bool
+    (and (= (sy/syncmsghdr-version h) (ADMC-VERSION))
+         (int-range-p (sy/syncmsghdr-group-id h) 1 (dbt/DB-U60-MAX))
+         (fx= (len (sy/syncmsghdr-schema-fp h)) 32)
+         (int-range-p (sy/syncmsghdr-pass-id h) 1 (dbt/DB-U60-MAX))
+         (int-range-p (sy/syncmsghdr-req-seq h) 1 (dbt/DB-U60-MAX))))
+
+  ;; Push fixed 64-byte ADMC v1 header into sb.
+  (def- push-hdr! ((sb !strbuf) (kind i64) (status i64) (h sy/SyncMsgHdr)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (ADMC-MAGIC)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (sy/syncmsghdr-version h)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 kind))
+           ((sb4 !strbuf) (strbuf-push-u16! sb3 status))
+           ((sb5 !strbuf) (push-u60-le! sb4 (sy/syncmsghdr-group-id h)))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 (sy/syncmsghdr-schema-fp h)))
+           ((sb7 !strbuf) (push-u60-le! sb6 (sy/syncmsghdr-pass-id h))))
+      (push-u60-le! sb7 (sy/syncmsghdr-req-seq h))))
+
+  ;; Decode and CRC-verify the outer frame and 64-byte ADMC v1 header (`want-kind`: 1=Req, 2=Resp).
+  (def- decode-outer-hdr ((raw str) (want-kind i64)) -> (res/Result (pair (pair sy/SyncMsgHdr i64) i64) AdmcErr)
+    (let ((n (len raw)))
+      (cond
+        ((fx> n (ADMC-MAX-MSG-BYTES)) (res/Err (AdmcLimitExceeded)))
+        ((fx< n (fx+ (ADMC-HEADER-BYTES) 6)) (res/Err (AdmcTruncated)))
+        (t
+         (let* ((body-len (fx- n 4))
+                (want-crc (bytes-u32-at raw body-len))
+                (got-crc (bytes-crc32c raw 0 body-len)))
+           (cond
+             ((not (fx= want-crc got-crc)) (res/Err (AdmcBadCrc)))
+             ((or (not (string-eq-at raw 0 (ADMC-MAGIC)))
+                  (not (fx= (char-code-at raw 4) (ADMC-VERSION)))
+                  (not (fx= (char-code-at raw 5) want-kind)))
+              (res/Err (AdmcBadHeader)))
+             (t
+              (let ((st (u16-at raw 6))
+                    (gid (read-u60-opt raw 8))
+                    (pid (read-u60-opt raw 48))
+                    (seq (read-u60-opt raw 56)))
+                (if (or (null gid) (null pid) (null seq))
+                  (res/Err (AdmcBadHeader))
+                  (let ((hdr (sy/make-syncmsghdr 1 gid (sub raw 16 48) pid seq)))
+                    (if (not (valid-hdr-p hdr))
+                      (res/Err (AdmcBadHeader))
+                      (res/Ok (cons (cons hdr st) body-len)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Primitive Sync Sub-Structures: Prefix, MixedKey, RowDigest, FpSummary, RegVer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Push MixedKey (hi31:u32, lo30:u32) into sb.
+  (def- push-mk! ((sb !strbuf) (mk rg/MixedKey)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! sb (rg/mixedkey-hi31 mk)) (rg/mixedkey-lo30 mk)))
+
+  ;; Decode MixedKey at `off` (caller guarantees off + 8 <= end; nil on invalid range).
+  (def- read-mk-opt ((raw str) (off i64)) -> (? rg/MixedKey)
+    (let ((mk (rg/make-mixedkey (bytes-u32-at raw off) (bytes-u32-at raw (fx+ off 4)))))
+      (if (mk-valid-p mk) mk nil)))
+
+  ;; Push Prefix (depth:u8, key:MixedKey = 9 B) into sb.
+  (def- push-pref! ((sb !strbuf) (p ft/Prefix)) -> !strbuf
+    (push-mk! (strbuf-push-byte! sb (ft/prefix-depth p)) (ft/prefix-key p)))
+
+  ;; Decode Prefix at `off` (caller guarantees off + 9 <= end; nil on invalid depth/key/trailing bits).
+  (def- read-pref-opt ((raw str) (off i64)) -> (? ft/Prefix)
+    (let ((mk (read-mk-opt raw (fx+ off 1))))
+      (if (null mk)
+        nil
+        (let ((p (ft/make-prefix (char-code-at raw off) mk)))
+          (if (ft/prefix-valid-p p) p nil)))))
+
+  ;; Push RowDigest (hi60:u60, lo60:u60 = 16 B) into sb.
+  (def- push-dig! ((sb !strbuf) (d rg/RowDigest)) -> !strbuf
+    (push-u60-le! (push-u60-le! sb (rg/rowdigest-hi60 d)) (rg/rowdigest-lo60 d)))
+
+  ;; Decode RowDigest at `off` (16 B; caller guarantees off + 16 <= end).
+  (def- read-dig-opt ((raw str) (off i64)) -> (? rg/RowDigest)
+    (let ((hi (read-u60-opt raw off)) (lo (read-u60-opt raw (fx+ off 8))))
+      (if (or (null hi) (null lo)) nil (rg/make-rowdigest hi lo))))
+
+  ;; Push FpSummary (count:u60, digest:16 B = 24 B) into sb.
+  (def- push-sum! ((sb !strbuf) (s ft/FpSummary)) -> !strbuf
+    (push-dig! (push-u60-le! sb (ft/fpsummary-count s)) (ft/fpsummary-xor s)))
+
+  ;; Decode FpSummary at `off` (24 B; caller guarantees off + 24 <= end).
+  (def- read-sum-opt ((raw str) (off i64)) -> (? ft/FpSummary)
+    (let ((cnt (read-u60-opt raw off)) (dig (read-dig-opt raw (fx+ off 8))))
+      (if (or (null cnt) (null dig))
+        nil
+        (let ((s (ft/make-fpsummary cnt dig)))
+          (if (sum-valid-p s) s nil)))))
+
+  ;; Push RegVer (hlc-packed:u60, replica:u60 = 16 B) into sb.
+  (def- push-regver! ((sb !strbuf) (v rg/RegVer)) -> !strbuf
+    (push-u60-le! (push-u60-le! sb (rg/regver-hlc v)) (rg/regver-replica v)))
+
+  ;; Decode RegVer at `off` (16 B; caller guarantees off + 16 <= end).
+  (def- read-regver-opt ((raw str) (off i64)) -> (? rg/RegVer)
+    (let ((pk (read-u60-opt raw off)) (rep (read-u60-opt raw (fx+ off 8))))
+      (if (or (null pk) (null rep))
+        nil
+        (match (rg/hlc-unpack pk) ((res/Err _) nil) ((res/Ok _) (rg/make-regver pk rep))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact Pre-Encode Preflight Validators & Cumulative Budget Accounting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate one DbVal and return its exact wire byte length (checking against remaining row bytes `rem`).
+  (def- preflight-dbval ((v dbt/DbVal) (rem i64)) -> (res/Result i64 AdmcErr)
+    (match v
+      ((dbt/DbNull) (if (fx> 1 rem) (res/Err (AdmcLimitExceeded)) (res/Ok 1)))
+      ((dbt/DbBool _) (if (fx> 2 rem) (res/Err (AdmcLimitExceeded)) (res/Ok 2)))
+      ((dbt/DbInt n)
+       (cond
+         ((not (i61-valid-p n)) (res/Err (AdmcBadValue)))
+         ((fx> 9 rem) (res/Err (AdmcLimitExceeded)))
+         (t (res/Ok 9))))
+      ((dbt/DbReal x)
+       (cond
+         ((not (f64-finite-p x)) (res/Err (AdmcBadValue)))
+         ((fx> 9 rem) (res/Err (AdmcLimitExceeded)))
+         (t (res/Ok 9))))
+      ((dbt/DbText s)
+       (let ((sl (len s)))
+         (cond
+           ((or (fx> sl (sy/SYNC-MAX-ROW-BYTES)) (fx> (fx+ 5 sl) rem)) (res/Err (AdmcLimitExceeded)))
+           ((not (dbt/utf8-valid-p s)) (res/Err (AdmcBadValue)))
+           (t (res/Ok (fx+ 5 sl))))))
+      ((dbt/DbBytes s)
+       (let ((sl (len s)))
+         (if (or (fx> sl (sy/SYNC-MAX-ROW-BYTES)) (fx> (fx+ 5 sl) rem))
+           (res/Err (AdmcLimitExceeded))
+           (res/Ok (fx+ 5 sl)))))))
+
+  ;; Preflight all columns of a CellRow, validating cid in `1..U32-MAX`, RegVer, DbVal, and row wire bytes.
+  (def- preflight-cell-cols ((cids (list i64)) (cols (map i64 rg/CellReg)) (used i64) (cap i64))
+      -> (res/Result i64 AdmcErr)
+    (if (null cids)
+      (res/Ok used)
+      (let* ((cid (car cids))
+             (cr (get cols cid)))
+        (cond
+          ((not (int-range-p cid 1 (U32-MAX))) (res/Err (AdmcBadRow)))
+          ((not (regver-valid-p (rg/cellreg-ver cr))) (res/Err (AdmcBadValue)))
+          ((fx> (fx+ used 21) cap) (res/Err (AdmcLimitExceeded)))
+          (t
+           (let ((u1 (fx+ used 21)))
+             (match (rg/cellreg-val cr)
+               ((rg/CellValErased) (preflight-cell-cols (cdr cids) cols u1 cap))
+               ((rg/CellValVal dv)
+                (match (preflight-dbval dv (fx- cap u1))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok dlen) (preflight-cell-cols (cdr cids) cols (fx+ u1 dlen) cap)))))))))))
+
+  ;; Preflight all DbVals of a RowGranRow vector against row byte budget `cap` (tail-rec).
+  (def- preflight-vec-vals ((vs (vec dbt/DbVal)) (i i64) (n i64) (used i64) (cap i64))
+      -> (res/Result i64 AdmcErr)
+    (if (fx>= i n)
+      (res/Ok used)
+      (match (preflight-dbval (vec-ref vs i) (fx- cap used))
+        ((res/Err e) (res/Err e))
+        ((res/Ok dlen) (preflight-vec-vals vs (fx+ i 1) n (fx+ used dlen) cap)))))
+
+  ;; Preflight one SyncRow charging 1 row, exact row wire bytes, and total frame size against `bud`.
+  (def- preflight-syncrow ((r sy/SyncRow) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (if (fx<= (wirebud-rem-rows bud) 0)
+      (res/Err (AdmcLimitExceeded))
+      (let ((cap (wirebud-rem-rbytes bud)))
+        (match r
+          ((sy/SyncRowCell cr)
+           (let* ((cids (map-keys (rg/cellrow-cols cr)))
+                  (nc (len cids)))
+             (cond
+               ((or (not (i61-valid-p (rg/cellrow-pk cr)))
+                    (not (regver-valid-p (rg/livereg-ver (rg/cellrow-live cr)))))
+                (res/Err (AdmcBadValue)))
+               ((or (fx> nc (ADMC-MAX-COLS)) (fx> 28 cap)) (res/Err (AdmcLimitExceeded)))
+               (t
+                (match (preflight-cell-cols cids (rg/cellrow-cols cr) 28 cap)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok rlen) (bud-enc-row bud rlen)))))))
+          ((sy/SyncRowGran rr)
+           (if (or (not (i61-valid-p (rg/rowgranrow-pk rr))) (not (regver-valid-p (rg/rowgranrow-ver rr))))
+             (res/Err (AdmcBadValue))
+             (match (rg/rowgranrow-val rr)
+               ((rg/RowRegDeleted) (bud-enc-row bud 26))
+               ((rg/RowRegAlive vs)
+                (let ((nv (vec-len vs)))
+                  (if (or (fx> nv (ADMC-MAX-COLS)) (fx> 28 cap))
+                    (res/Err (AdmcLimitExceeded))
+                    (match (preflight-vec-vals vs 0 nv 28 cap)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok rlen) (bud-enc-row bud rlen)))))))))))))
+
+  ;; Preflight a list of SyncRows charging cumulative budgets (tail-rec).
+  (def- preflight-syncrows ((rs (list sy/SyncRow)) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (if (null rs)
+      (res/Ok bud)
+      (match (preflight-syncrow (car rs) bud)
+        ((res/Err e) (res/Err e))
+        ((res/Ok b1) (preflight-syncrows (cdr rs) b1)))))
+
+  ;; Preflight one SyncReqItem charging exact bytes & cumulative budgets BEFORE any allocation.
+  (def- preflight-req-item ((it sy/SyncReqItem) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (match it
+      ((sy/ReqRoots) (bud-enc-fp bud 1 1))
+      ((sy/ReqChildren tid pref)
+       (if (or (not (u32-valid-p tid)) (not (pref-valid-p pref))) (res/Err (AdmcBadValue)) (bud-enc-fp bud 1 14)))
+      ((sy/ReqKeys tid pref)
+       (if (or (not (u32-valid-p tid)) (not (pref-valid-p pref))) (res/Err (AdmcBadValue)) (bud-enc-fp bud 1 14)))
+      ((sy/ReqRows tid pref has-a after)
+       (if (or (not (u32-valid-p tid)) (not (pref-valid-p pref)) (and has-a (not (mk-valid-p after))))
+         (res/Err (AdmcBadValue))
+         (bud-enc-fp bud 1 (if has-a 23 15))))
+      ((sy/ReqRowsFor tid pks)
+       (let ((nk (len pks)))
+         (cond
+           ((or (not (u32-valid-p tid)) (not (all-i61-valid-p pks))) (res/Err (AdmcBadValue)))
+           ((or (fx<= nk 0) (fx> nk (sy/SYNC-MAX-SLICE-KEYS))) (res/Err (AdmcLimitExceeded)))
+           (t (bud-enc-fp bud nk (fx+ 7 (fx* nk 8)))))))
+      ((sy/ReqPush tid rs)
+       (let ((nr (len rs)))
+         (cond
+           ((not (u32-valid-p tid)) (res/Err (AdmcBadValue)))
+           ((or (fx<= nr 0) (fx> nr (wirebud-rem-rows bud))) (res/Err (AdmcLimitExceeded)))
+           (t (let ((b1 (bud-adv-enc bud 7)))
+                (if (null b1) (res/Err (AdmcLimitExceeded)) (preflight-syncrows rs b1)))))))))
+
+  ;; Preflight list of SyncReqItems (tail-rec).
+  (def- preflight-req-items ((its (list sy/SyncReqItem)) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (if (null its)
+      (res/Ok bud)
+      (match (preflight-req-item (car its) bud)
+        ((res/Err e) (res/Err e))
+        ((res/Ok b1) (preflight-req-items (cdr its) b1)))))
+
+  ;; Preflight `(tid . FpSummary)` roots list (validating u32 tid and FpSummary, tail-rec).
+  (def- preflight-roots ((rs (list (pair i64 ft/FpSummary)))) -> (? AdmcErr)
+    (if (null rs)
+      nil
+      (let ((e (car rs)))
+        (if (or (not (u32-valid-p (car e))) (not (sum-valid-p (cdr e))))
+          (AdmcBadValue)
+          (preflight-roots (cdr rs))))))
+
+  ;; Preflight FpSummary list (tail-rec).
+  (def- preflight-sums ((ss (list ft/FpSummary))) -> (? AdmcErr)
+    (cond
+      ((null ss) nil)
+      ((not (sum-valid-p (car ss))) (AdmcBadValue))
+      (t (preflight-sums (cdr ss)))))
+
+  ;; Preflight LeafEntry list (validating MixedKey and RowDigest, tail-rec).
+  (def- preflight-leaves ((es (list ft/LeafEntry))) -> (? AdmcErr)
+    (if (null es)
+      nil
+      (let ((e (car es)))
+        (if (or (not (mk-valid-p (ft/leafentry-mk e)))
+                (not (i61-valid-p (ft/leafentry-pk e)))
+                (not (dig-valid-p (ft/leafentry-digest e))))
+          (AdmcBadValue)
+          (preflight-leaves (cdr es))))))
+
+  ;; Preflight SyncRowOrAbsent list charging fp/row/byte budgets (tail-rec).
+  (def- preflight-rows-for ((its (list sy/SyncRowOrAbsent)) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (if (null its)
+      (res/Ok bud)
+      (let ((b0 (bud-charge-fp bud 1)))
+        (if (null b0)
+          (res/Err (AdmcLimitExceeded))
+          (match (car its)
+            ((sy/SyncGotAbsent pk)
+             (if (not (i61-valid-p pk))
+               (res/Err (AdmcBadValue))
+               (let ((b1 (bud-adv-enc b0 9)))
+                 (if (null b1) (res/Err (AdmcLimitExceeded)) (preflight-rows-for (cdr its) b1)))))
+            ((sy/SyncGotRow r)
+             (let ((b1 (bud-adv-enc b0 1)))
+               (if (null b1)
+                 (res/Err (AdmcLimitExceeded))
+                 (match (preflight-syncrow r b1)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok b2) (preflight-rows-for (cdr its) b2)))))))))))
+
+  ;; Preflight one SyncRespItem charging exact bytes & cumulative budgets BEFORE any allocation.
+  (def- preflight-resp-item ((it sy/SyncRespItem) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (match it
+      ((sy/AnsRoots rs)
+       (let ((nr (len rs)) (ve (preflight-roots rs)))
+         (cond
+           ((not (null ve)) (res/Err ve))
+           ((fx> nr (sy/SYNC-MAX-TABLES)) (res/Err (AdmcLimitExceeded)))
+           (t (bud-enc-fp bud nr (fx+ 3 (fx* nr 28)))))))
+      ((sy/AnsChildren tid pref chs)
+       (let ((nc (len chs)) (ve (preflight-sums chs)))
+         (cond
+           ((or (not (u32-valid-p tid)) (not (pref-valid-p pref)) (not (null ve))) (res/Err (AdmcBadValue)))
+           ((fx> nc 16) (res/Err (AdmcLimitExceeded)))
+           (t (bud-enc-fp bud nc (fx+ 15 (fx* nc 24)))))))
+      ((sy/AnsKeys tid pref tm es)
+       (let ((ne (len es)) (ve (preflight-leaves es)))
+         (cond
+           ((or (not (u32-valid-p tid)) (not (pref-valid-p pref)) (not (null ve))
+                (and tm (fx> ne 0))) (res/Err (AdmcBadValue)))
+           ((fx> ne (sy/SYNC-MAX-SLICE-KEYS)) (res/Err (AdmcLimitExceeded)))
+           (t (bud-enc-fp bud ne (fx+ 17 (fx* ne 32)))))))
+      ((sy/AnsRows tid pref rs _)
+       (let ((nr (len rs)))
+         (cond
+           ((or (not (u32-valid-p tid)) (not (pref-valid-p pref))) (res/Err (AdmcBadValue)))
+           ((fx> nr (wirebud-rem-rows bud)) (res/Err (AdmcLimitExceeded)))
+           (t (let ((b1 (bud-adv-enc bud 17)))
+                (if (null b1) (res/Err (AdmcLimitExceeded)) (preflight-syncrows rs b1)))))))
+      ((sy/AnsRowsFor tid rits _)
+       (let ((ni (len rits)))
+         (cond
+           ((not (u32-valid-p tid)) (res/Err (AdmcBadValue)))
+           ((fx> ni (sy/SYNC-MAX-SLICE-KEYS)) (res/Err (AdmcLimitExceeded)))
+           (t (let ((b1 (bud-adv-enc bud 8)))
+                (if (null b1) (res/Err (AdmcLimitExceeded)) (preflight-rows-for rits b1)))))))
+      ((sy/AnsPushOk tid cnt)
+       (cond
+         ((not (u32-valid-p tid)) (res/Err (AdmcBadValue)))
+         ((not (int-range-p cnt 0 (sy/SYNC-MAX-MSG-ROWS))) (res/Err (AdmcLimitExceeded)))
+         (t (bud-enc-fp bud 0 9))))
+      ((sy/AnsRetry kind tid pref)
+       (if (or (not (int-range-p kind 1 5)) (not (u32-valid-p tid)) (not (pref-valid-p pref)))
+         (res/Err (AdmcBadValue))
+         (bud-enc-fp bud 0 15)))))
+
+  ;; Preflight list of SyncRespItems (tail-rec).
+  (def- preflight-resp-items ((its (list sy/SyncRespItem)) (bud WireBud)) -> (res/Result WireBud AdmcErr)
+    (if (null its)
+      (res/Ok bud)
+      (match (preflight-resp-item (car its) bud)
+        ((res/Err e) (res/Err e))
+        ((res/Ok b1) (preflight-resp-items (cdr its) b1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure `!strbuf` Pushers (Called Only After Preflight Guarantees Exact Size!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode one preflighted DbVal into sb (canonicalizing -0.0 -> +0.0).
+  (def- push-dbval! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
+    (match v
+      ((dbt/DbNull) (strbuf-push-byte! sb 0))
+      ((dbt/DbBool b) (strbuf-push-byte! (strbuf-push-byte! sb 1) (if b 1 0)))
+      ((dbt/DbInt n) (push-i61-le! (strbuf-push-byte! sb 2) n))
+      ((dbt/DbReal x) (strbuf-push-f64! (strbuf-push-byte! sb 3) (if (f64= x 0.0) 0.0 x)))
+      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
+      ((dbt/DbBytes s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))))
+
+  ;; Encode sorted CellRow columns `(cid:u32, ver:16B, val-tag:1B, [DbVal])` into sb (tail-rec).
+  (def- push-cell-cols! ((cids (list i64)) (cols (map i64 rg/CellReg)) (sb !strbuf)) -> !strbuf
+    (if (null cids)
+      sb
+      (let* ((cid (car cids))
+             (cr (get cols cid))
+             ((sb1 !strbuf) (push-regver! (strbuf-push-u32! sb cid) (rg/cellreg-ver cr)))
+             ((sb2 !strbuf) (match (rg/cellreg-val cr)
+                              ((rg/CellValErased) (strbuf-push-byte! sb1 0))
+                              ((rg/CellValVal dv) (push-dbval! (strbuf-push-byte! sb1 1) dv)))))
+        (push-cell-cols! (cdr cids) cols sb2))))
+
+  ;; Encode RowGranRow value vector into sb (tail-rec).
+  (def- push-vec-vals! ((vs (vec dbt/DbVal)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (push-vec-vals! vs (fx+ i 1) n (push-dbval! sb (vec-ref vs i)))))
+
+  ;; Encode one preflighted SyncRow (tag 1=SyncRowCell, 2=SyncRowGran) into sb.
+  (def- push-syncrow! ((sb !strbuf) (r sy/SyncRow)) -> !strbuf
+    (match r
+      ((sy/SyncRowCell cr)
+       (let* ((cids (sort-i64-asc (map-keys (rg/cellrow-cols cr))))
+              (nc (len cids))
+              (lv (rg/cellrow-live cr))
+              (st (match (rg/livereg-state lv) ((rg/LiveAlive) 0) ((rg/LiveDeleted) 1)))
+              ((sb1 !strbuf) (push-i61-le! (strbuf-push-byte! sb 1) (rg/cellrow-pk cr)))
+              ((sb2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (push-regver! sb1 (rg/livereg-ver lv)) st) nc)))
+         (push-cell-cols! cids (rg/cellrow-cols cr) sb2)))
+      ((sy/SyncRowGran rr)
+       (let* (((sb1 !strbuf) (push-regver! (push-i61-le! (strbuf-push-byte! sb 2) (rg/rowgranrow-pk rr))
+                                           (rg/rowgranrow-ver rr))))
+         (match (rg/rowgranrow-val rr)
+           ((rg/RowRegDeleted) (strbuf-push-byte! sb1 0))
+           ((rg/RowRegAlive vs)
+            (let ((nv (vec-len vs)))
+              (push-vec-vals! vs 0 nv (strbuf-push-u16! (strbuf-push-byte! sb1 1) nv)))))))))
+
+  ;; Push list of i61 PKs into sb (100% tail-recursive).
+  (def- push-i61-list! ((pks (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null pks) sb (push-i61-list! (cdr pks) (push-i61-le! sb (car pks)))))
+
+  ;; Push list of preflighted SyncRows into sb (100% tail-recursive).
+  (def- push-syncrows! ((rs (list sy/SyncRow)) (sb !strbuf)) -> !strbuf
+    (if (null rs) sb (push-syncrows! (cdr rs) (push-syncrow! sb (car rs)))))
+
+  ;; Encode one preflighted SyncReqItem into sb (tags 1..6).
+  (def- push-req-item! ((sb !strbuf) (it sy/SyncReqItem)) -> !strbuf
+    (match it
+      ((sy/ReqRoots) (strbuf-push-byte! sb 1))
+      ((sy/ReqChildren tid pref) (push-pref! (strbuf-push-u32! (strbuf-push-byte! sb 2) tid) pref))
+      ((sy/ReqKeys tid pref) (push-pref! (strbuf-push-u32! (strbuf-push-byte! sb 3) tid) pref))
+      ((sy/ReqRows tid pref has-a after)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! (push-pref! (strbuf-push-u32! (strbuf-push-byte! sb 4) tid) pref)
+                                                (if has-a 1 0))))
+         (if has-a (push-mk! sb1 after) sb1)))
+      ((sy/ReqRowsFor tid pks)
+       (push-i61-list! pks (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! sb 5) tid) (len pks))))
+      ((sy/ReqPush tid rs)
+       (push-syncrows! rs (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! sb 6) tid) (len rs))))))
+
+  ;; Encode list of preflighted SyncReqItems into sb (100% tail-recursive).
+  (def- push-req-items! ((its (list sy/SyncReqItem)) (sb !strbuf)) -> !strbuf
+    (if (null its) sb (push-req-items! (cdr its) (push-req-item! sb (car its)))))
+
+  ;; Encode a SyncReq into canonical `ADMC` v1 wire bytes with trailing CRC32C (exact preflight before alloc!).
+  (def admc-encode-req ((req sy/SyncReq)) -> (res/Result str AdmcErr)
+    (let* ((h (sy/syncreq-hdr req))
+           (its (sy/syncreq-items req))
+           (ni (len its)))
+      (cond
+        ((not (valid-hdr-p h)) (res/Err (AdmcBadHeader)))
+        ((fx> ni (sy/SYNC-MAX-FP-KEYS)) (res/Err (AdmcLimitExceeded)))
+        (t
+         (let ((b0 (make-wirebud (fx+ (ADMC-HEADER-BYTES) 2)
+                                 (sy/SYNC-MAX-MSG-ROWS) (sy/SYNC-MAX-ROW-BYTES) (sy/SYNC-MAX-FP-KEYS))))
+           (match (preflight-req-items its b0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok bf)
+              (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new (wirebud-off bf)) 1 0 h) ni))
+                     ((sb1 !strbuf) (push-req-items! its sb0))
+                     (body (strbuf-to-str sb1))
+                     (crc (bytes-crc32c body 0 (len body))))
+                (res/Ok (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc))))))))))))
+
+  ;; Encode list of `(tid . FpSummary)` root pairs into sb (100% tail-recursive).
+  (def- push-roots-list! ((rs (list (pair i64 ft/FpSummary))) (sb !strbuf)) -> !strbuf
+    (if (null rs)
+      sb
+      (push-roots-list! (cdr rs) (push-sum! (strbuf-push-u32! sb (car (car rs))) (cdr (car rs))))))
+
+  ;; Encode list of FpSummary values into sb (100% tail-recursive).
+  (def- push-sums-list! ((ss (list ft/FpSummary)) (sb !strbuf)) -> !strbuf
+    (if (null ss) sb (push-sums-list! (cdr ss) (push-sum! sb (car ss)))))
+
+  ;; Encode list of LeafEntry values into sb (100% tail-recursive).
+  (def- push-leaf-entries! ((es (list ft/LeafEntry)) (sb !strbuf)) -> !strbuf
+    (if (null es)
+      sb
+      (let* ((e (car es))
+             ((sb1 !strbuf) (push-dig! (push-i61-le! (push-mk! sb (ft/leafentry-mk e)) (ft/leafentry-pk e))
+                                       (ft/leafentry-digest e))))
+        (push-leaf-entries! (cdr es) sb1))))
+
+  ;; Encode list of preflighted SyncRowOrAbsent items into sb (100% tail-recursive).
+  (def- push-rows-for-items! ((its (list sy/SyncRowOrAbsent)) (sb !strbuf)) -> !strbuf
+    (if (null its)
+      sb
+      (let* (((sb1 !strbuf) (match (car its)
+                              ((sy/SyncGotAbsent pk) (push-i61-le! (strbuf-push-byte! sb 0) pk))
+                              ((sy/SyncGotRow r) (push-syncrow! (strbuf-push-byte! sb 1) r)))))
+        (push-rows-for-items! (cdr its) sb1))))
+
+  ;; Encode one preflighted SyncRespItem into sb (tags 1..7).
+  (def- push-resp-item! ((sb !strbuf) (it sy/SyncRespItem)) -> !strbuf
+    (match it
+      ((sy/AnsRoots rs) (push-roots-list! rs (strbuf-push-u16! (strbuf-push-byte! sb 1) (len rs))))
+      ((sy/AnsChildren tid pref chs)
+       (push-sums-list! chs (strbuf-push-byte! (push-pref!
+                              (strbuf-push-u32! (strbuf-push-byte! sb 2) tid) pref) (len chs))))
+      ((sy/AnsKeys tid pref tm es)
+       (push-leaf-entries! es (strbuf-push-u16!
+         (strbuf-push-byte! (push-pref! (strbuf-push-u32! (strbuf-push-byte! sb 3) tid) pref)
+                            (if tm 1 0)) (len es))))
+      ((sy/AnsRows tid pref rs more)
+       (push-syncrows! rs (strbuf-push-u16!
+         (strbuf-push-byte! (push-pref! (strbuf-push-u32! (strbuf-push-byte! sb 4) tid) pref)
+                            (if more 1 0)) (len rs))))
+      ((sy/AnsRowsFor tid its more)
+       (push-rows-for-items! its (strbuf-push-u16!
+         (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! sb 5) tid) (if more 1 0)) (len its))))
+      ((sy/AnsPushOk tid cnt) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! sb 6) tid) cnt))
+      ((sy/AnsRetry kind tid pref)
+       (push-pref! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! sb 7) kind) tid) pref))))
+
+  ;; Encode list of preflighted SyncRespItems into sb (100% tail-recursive).
+  (def- push-resp-items! ((its (list sy/SyncRespItem)) (sb !strbuf)) -> !strbuf
+    (if (null its) sb (push-resp-items! (cdr its) (push-resp-item! sb (car its)))))
+
+  ;; Encode a SyncResp into canonical `ADMC` v1 wire bytes with trailing CRC32C (exact preflight before alloc!).
+  (def admc-encode-resp ((resp sy/SyncResp)) -> (res/Result str AdmcErr)
+    (let* ((h (sy/syncresp-hdr resp))
+           (st (sy/syncresp-status resp))
+           (sc (sy/sync-resp-status-code st))
+           (its (sy/syncresp-items resp))
+           (ni (len its)))
+      (cond
+        ((not (valid-hdr-p h)) (res/Err (AdmcBadHeader)))
+        ((fx> ni (sy/SYNC-MAX-FP-KEYS)) (res/Err (AdmcLimitExceeded)))
+        ((and (not (fx= sc 0)) (not (null its))) (res/Err (AdmcBadValue)))
+        (t
+         (match st
+           ((sy/RespSchemaMismatch rfp)
+            (if (not (fx= (len rfp) 32))
+              (res/Err (AdmcBadValue))
+              (let* (((sb0 !strbuf) (strbuf-push-u16! (strbuf-push-str! (push-hdr! (strbuf-new 98) 2 sc h) rfp) 0))
+                     (body (strbuf-to-str sb0))
+                     (crc (bytes-crc32c body 0 (len body))))
+                (res/Ok (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc)))))))
+           (_
+            (let ((b0 (make-wirebud (fx+ (ADMC-HEADER-BYTES) 2)
+                                    (sy/SYNC-MAX-MSG-ROWS) (sy/SYNC-MAX-ROW-BYTES) (sy/SYNC-MAX-FP-KEYS))))
+              (match (preflight-resp-items its b0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok bf)
+                 (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new (wirebud-off bf)) 2 sc h) ni))
+                        ((sb1 !strbuf) (push-resp-items! its sb0))
+                        (body (strbuf-to-str sb1))
+                        (crc (bytes-crc32c body 0 (len body))))
+                   (res/Ok (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pre-Allocation Budget-Bounded Row, Request & Response Decoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode one DbVal checking BOTH `end` (truncation) AND `rlim` (row-byte budget) BEFORE slicing!
+  (def- read-dbval ((raw str) (off i64) (end i64) (rlim i64)) -> (res/Result (pair dbt/DbVal i64) AdmcErr)
+    (let ((e0 (check-row-span off 1 end rlim)))
+      (if (not (null e0))
+        (res/Err e0)
+        (let ((tag (char-code-at raw off))
+              (o1 (fx+ off 1)))
+          (cond
+            ((fx= tag 0) (res/Ok (cons (dbt/DbNull) o1)))
+            ((fx= tag 1)
+             (let ((e1 (check-row-span o1 1 end rlim)))
+               (if (not (null e1))
+                 (res/Err e1)
+                 (let ((b (char-code-at raw o1)))
+                   (if (fx> b 1) (res/Err (AdmcBadValue)) (res/Ok (cons (dbt/DbBool (fx= b 1)) (fx+ o1 1))))))))
+            ((fx= tag 2)
+             (let ((e1 (check-row-span o1 8 end rlim)))
+               (if (not (null e1))
+                 (res/Err e1)
+                 (let ((n (read-i61-opt raw o1)))
+                   (if (null n) (res/Err (AdmcBadValue)) (res/Ok (cons (dbt/DbInt n) (fx+ o1 8))))))))
+            ((fx= tag 3)
+             (let ((e1 (check-row-span o1 8 end rlim)))
+               (if (not (null e1))
+                 (res/Err e1)
+                 (let ((x (bytes-f64-at raw o1)))
+                   (if (or (not (f64-finite-p x)) (neg-zero-p x))
+                     (res/Err (AdmcBadValue))
+                     (res/Ok (cons (dbt/DbReal x) (fx+ o1 8))))))))
+            ((or (fx= tag 4) (fx= tag 5))
+             (let ((e1 (check-row-span o1 4 end rlim)))
+               (if (not (null e1))
+                 (res/Err e1)
+                 (let ((slen (bytes-u32-at raw o1))
+                       (sstart (fx+ o1 4)))
+                   (if (fx> slen (sy/SYNC-MAX-ROW-BYTES))
+                     (res/Err (AdmcLimitExceeded))
+                     (let ((e2 (check-row-span sstart slen end rlim)))
+                       (if (not (null e2))
+                         (res/Err e2)
+                         (let ((s (sub raw sstart (fx+ sstart slen))))
+                           (if (fx= tag 4)
+                             (if (dbt/utf8-valid-p s) (res/Ok (cons (dbt/DbText s) (fx+ sstart slen)))
+                               (res/Err (AdmcBadValue)))
+                             (res/Ok (cons (dbt/DbBytes s) (fx+ sstart slen))))))))))))
+            (t (res/Err (AdmcBadTag))))))))
+
+  ;; Decode `rem` CellRow column registers in strictly ascending cid order bounded by `rlim` (tail-rec).
+  (def- read-cell-cols ((raw str) (off i64) (end i64) (rlim i64) (rem i64) (has-p bool) (prev-cid i64)
+                        (acc (map i64 rg/CellReg))) -> (res/Result (pair (map i64 rg/CellReg) i64) AdmcErr)
+    (if (fx<= rem 0)
+      (res/Ok (cons acc off))
+      (let ((e0 (check-row-span off 21 end rlim)))
+        (if (not (null e0))
+          (res/Err e0)
+          (let ((cid (bytes-u32-at raw off))
+                (ver (read-regver-opt raw (fx+ off 4))))
+            (cond
+              ((or (fx<= cid 0) (and has-p (fx<= cid prev-cid))) (res/Err (AdmcBadRow)))
+              ((null ver) (res/Err (AdmcBadValue)))
+              (t
+               (let ((vt (char-code-at raw (fx+ off 20))) (voff (fx+ off 21)))
+                 (cond
+                   ((fx= vt 0)
+                    (read-cell-cols raw voff end rlim (fx- rem 1) t cid
+                                    (put acc cid (rg/make-cellreg ver (rg/CellValErased)))))
+                   ((fx= vt 1)
+                    (match (read-dbval raw voff end rlim)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr)
+                       (read-cell-cols raw (cdr pr) end rlim (fx- rem 1) t cid
+                                       (put acc cid (rg/make-cellreg ver (rg/CellValVal (car pr))))))))
+                   (t (res/Err (AdmcBadTag))))))))))))
+
+  ;; Decode `n` DbVals into an affine `!vec dbt/DbVal` bounded by `rlim` (100% tail-recursive).
+  (def- read-vec-vals ((raw str) (off i64) (end i64) (rlim i64) (i i64) (n i64) (out (!vec dbt/DbVal)))
+      -> (res/Result (pair (vec dbt/DbVal) i64) AdmcErr)
+    (if (fx>= i n)
+      (res/Ok (cons out off))
+      (match (read-dbval raw off end rlim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (read-vec-vals raw (cdr pr) end rlim (fx+ i 1) n (vec-set out i (car pr)))))))
+
+  ;; Charge decoded row span against bud and return SyncRow + updated WireBud.
+  (def- finish-row-bud ((row sy/SyncRow) (bud WireBud) (rlen i64)) -> (res/Result (pair sy/SyncRow WireBud) AdmcErr)
+    (let ((nb (bud-charge-row (bud-adv bud rlen) rlen)))
+      (if (null nb) (res/Err (AdmcLimitExceeded)) (res/Ok (cons row nb)))))
+
+  ;; Decode one SyncRow enforcing row count AND row-byte budget `rlim` BEFORE allocating/slicing!
+  (def- read-syncrow ((raw str) (bud WireBud) (end i64)) -> (res/Result (pair sy/SyncRow WireBud) AdmcErr)
+    (if (fx<= (wirebud-rem-rows bud) 0)
+      (res/Err (AdmcLimitExceeded))
+      (let* ((start (wirebud-off bud))
+             (rlim (let ((rl (fx+ start (wirebud-rem-rbytes bud)))) (if (fx< rl end) rl end)))
+             (e0 (check-row-span start 1 end rlim)))
+        (if (not (null e0))
+          (res/Err e0)
+          (let ((tag (char-code-at raw start)) (o1 (fx+ start 1)))
+            (if (and (not (fx= tag 1)) (not (fx= tag 2)))
+              (res/Err (AdmcBadTag))
+              (let ((e1 (check-row-span start (if (fx= tag 1) 28 26) end rlim)))
+                (if (not (null e1))
+                  (res/Err e1)
+                  (let ((pk (read-i61-opt raw o1))
+                        (ver (read-regver-opt raw (fx+ o1 8)))
+                        (flag (char-code-at raw (fx+ o1 24))))
+                    (cond
+                      ((or (null pk) (null ver) (fx> flag 1)) (res/Err (AdmcBadValue)))
+                      ((fx= tag 1)
+                       (let ((nc (u16-at raw (fx+ o1 25))))
+                         (if (fx> nc (ADMC-MAX-COLS))
+                           (res/Err (AdmcLimitExceeded))
+                           (match (read-cell-cols raw (fx+ o1 27) end rlim nc nil 0 (map))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok cpr)
+                              (finish-row-bud
+                                (sy/SyncRowCell (rg/make-cellrow pk
+                                                  (rg/make-livereg ver (if (fx= flag 1) (rg/LiveDeleted) (rg/LiveAlive)))
+                                                  (car cpr)))
+                                bud (fx- (cdr cpr) start)))))))
+                      ((fx= flag 0)
+                       (finish-row-bud (sy/SyncRowGran (rg/make-rowgranrow pk ver (rg/RowRegDeleted))) bud 26))
+                      (t
+                       (let ((e2 (check-row-span start 28 end rlim)))
+                         (if (not (null e2))
+                           (res/Err e2)
+                           (let ((nv (u16-at raw (fx+ o1 25))))
+                             (if (fx> nv (ADMC-MAX-COLS))
+                               (res/Err (AdmcLimitExceeded))
+                               (let ((e3 (check-row-span (fx+ o1 27) nv end rlim)))
+                                 (if (not (null e3))
+                                   (res/Err e3)
+                                   (match (read-vec-vals raw (fx+ o1 27) end rlim 0 nv (vec-make nv (dbt/DbNull)))
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok vpr)
+                                      (finish-row-bud
+                                        (sy/SyncRowGran (rg/make-rowgranrow pk ver (rg/RowRegAlive (car vpr))))
+                                        bud (fx- (cdr vpr) start)))))))))))))))))))))
+
+  ;; Decode `rem` i61 PKs into a list (100% tail-recursive).
+  (def- read-i61-list ((raw str) (off i64) (end i64) (rem i64) (acc (list i64)))
+      -> (res/Result (pair (list i64) i64) AdmcErr)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 8) end) (res/Err (AdmcTruncated)))
+      (t (let ((pk (read-i61-opt raw off)))
+           (if (null pk) (res/Err (AdmcBadValue)) (read-i61-list raw (fx+ off 8) end (fx- rem 1) (cons pk acc)))))))
+
+  ;; Decode `rem` SyncRows with cumulative budget enforcement (100% tail-recursive).
+  (def- read-syncrows ((raw str) (bud WireBud) (end i64) (rem i64) (acc (list sy/SyncRow)))
+      -> (res/Result (pair (list sy/SyncRow) WireBud) AdmcErr)
+    (if (fx<= rem 0)
+      (res/Ok (cons (reverse acc) bud))
+      (match (read-syncrow raw bud end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (read-syncrows raw (cdr pr) end (fx- rem 1) (cons (car pr) acc))))))
+
+  ;; Decode one SyncReqItem at `bud` (tags 1..6; enforces all section 9.6 caps before allocation).
+  (def- read-req-item ((raw str) (bud WireBud) (end i64)) -> (res/Result (pair sy/SyncReqItem WireBud) AdmcErr)
+    (let ((off (wirebud-off bud)))
+      (if (fx>= off end)
+        (res/Err (AdmcTruncated))
+        (let ((tag (char-code-at raw off))
+              (o1 (fx+ off 1)))
+          (cond
+            ((fx= tag 1)
+             (let ((nb (bud-dec-fp bud 1 1)))
+               (if (null nb) (res/Err (AdmcLimitExceeded)) (res/Ok (cons (sy/ReqRoots) nb)))))
+            ((or (fx= tag 2) (fx= tag 3))
+             (if (fx> (fx+ o1 13) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1)) (pr (read-pref-opt raw (fx+ o1 4))) (nb (bud-dec-fp bud 14 1)))
+                 (cond
+                   ((null pr) (res/Err (AdmcBadValue)))
+                   ((null nb) (res/Err (AdmcLimitExceeded)))
+                   (t (res/Ok (cons (if (fx= tag 2) (sy/ReqChildren tid pr) (sy/ReqKeys tid pr)) nb)))))))
+            ((fx= tag 4)
+             (if (fx> (fx+ o1 14) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1)) (pr (read-pref-opt raw (fx+ o1 4))) (ha (char-code-at raw (fx+ o1 13))))
+                 (cond
+                   ((or (null pr) (fx> ha 1)) (res/Err (AdmcBadValue)))
+                   ((fx= ha 0)
+                    (let ((nb (bud-dec-fp bud 15 1)))
+                      (if (null nb)
+                        (res/Err (AdmcLimitExceeded))
+                        (res/Ok (cons (sy/ReqRows tid pr nil (rg/make-mixedkey 0 0)) nb)))))
+                   ((fx> (fx+ o1 22) end) (res/Err (AdmcTruncated)))
+                   (t
+                    (let ((mk (read-mk-opt raw (fx+ o1 14))) (nb (bud-dec-fp bud 23 1)))
+                      (cond
+                        ((null mk) (res/Err (AdmcBadValue)))
+                        ((null nb) (res/Err (AdmcLimitExceeded)))
+                        (t (res/Ok (cons (sy/ReqRows tid pr t mk) nb))))))))))
+            ((or (fx= tag 5) (fx= tag 6))
+             (if (fx> (fx+ o1 6) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1))
+                     (cnt (u16-at raw (fx+ o1 4))))
+                 (cond
+                   ((fx= tag 5)
+                    (if (or (fx<= cnt 0) (fx> cnt (sy/SYNC-MAX-SLICE-KEYS)))
+                      (res/Err (AdmcLimitExceeded))
+                      (let ((nb0 (bud-dec-fp bud 7 cnt)))
+                        (if (null nb0)
+                          (res/Err (AdmcLimitExceeded))
+                          (match (read-i61-list raw (fx+ o1 6) end cnt nil)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok lpr)
+                             (res/Ok (cons (sy/ReqRowsFor tid (car lpr))
+                                           (bud-adv nb0 (fx- (cdr lpr) (fx+ o1 6)))))))))))
+                   ((or (fx<= cnt 0) (fx> cnt (wirebud-rem-rows bud)))
+                    (res/Err (AdmcLimitExceeded)))
+                   (t
+                    (match (read-syncrows raw (bud-adv bud 7) end cnt nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok rpr) (res/Ok (cons (sy/ReqPush tid (car rpr)) (cdr rpr))))))))))
+            (t (res/Err (AdmcBadTag))))))))
+
+  ;; Decode `rem` SyncReqItems (100% tail-recursive).
+  (def- read-req-items ((raw str) (bud WireBud) (end i64) (rem i64) (acc (list sy/SyncReqItem)))
+      -> (res/Result (pair (list sy/SyncReqItem) WireBud) AdmcErr)
+    (if (fx<= rem 0)
+      (res/Ok (cons (reverse acc) bud))
+      (match (read-req-item raw bud end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (read-req-items raw (cdr pr) end (fx- rem 1) (cons (car pr) acc))))))
+
+  ;; Decode and CRC-verify an `ADMC` v1 request message (zero trailing bytes, zero traps).
+  (def admc-decode-req ((raw str)) -> (res/Result sy/SyncReq AdmcErr)
+    (match (decode-outer-hdr raw 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok opr)
+       (let ((hdr (car (car opr))) (st (cdr (car opr))) (end (cdr opr)))
+         (cond
+           ((not (fx= st 0)) (res/Err (AdmcBadHeader)))
+           ((fx> (fx+ (ADMC-HEADER-BYTES) 2) end) (res/Err (AdmcTruncated)))
+           (t
+            (let ((ni (u16-at raw (ADMC-HEADER-BYTES))))
+              (if (fx> ni (sy/SYNC-MAX-FP-KEYS))
+                (res/Err (AdmcLimitExceeded))
+                (let ((b0 (make-wirebud (fx+ (ADMC-HEADER-BYTES) 2)
+                                        (sy/SYNC-MAX-MSG-ROWS) (sy/SYNC-MAX-ROW-BYTES) (sy/SYNC-MAX-FP-KEYS))))
+                  (match (read-req-items raw b0 end ni nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok rpr)
+                     (if (not (fx= (wirebud-off (cdr rpr)) end))
+                       (res/Err (AdmcTrailing))
+                       (res/Ok (sy/make-syncreq hdr (car rpr)))))))))))))))
+
+  ;; Decode `rem` `(tid . FpSummary)` entries (100% tail-recursive).
+  (def- read-roots-list ((raw str) (off i64) (end i64) (rem i64) (acc (list (pair i64 ft/FpSummary))))
+      -> (res/Result (pair (list (pair i64 ft/FpSummary)) i64) AdmcErr)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 28) end) (res/Err (AdmcTruncated)))
+      (t (let ((tid (bytes-u32-at raw off)) (s (read-sum-opt raw (fx+ off 4))))
+           (if (null s)
+             (res/Err (AdmcBadValue))
+             (read-roots-list raw (fx+ off 28) end (fx- rem 1) (cons (cons tid s) acc)))))))
+
+  ;; Decode `rem` FpSummary entries (100% tail-recursive).
+  (def- read-sums-list ((raw str) (off i64) (end i64) (rem i64) (acc (list ft/FpSummary)))
+      -> (res/Result (pair (list ft/FpSummary) i64) AdmcErr)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 24) end) (res/Err (AdmcTruncated)))
+      (t (let ((s (read-sum-opt raw off)))
+           (if (null s) (res/Err (AdmcBadValue)) (read-sums-list raw (fx+ off 24) end (fx- rem 1) (cons s acc)))))))
+
+  ;; Decode `rem` LeafEntry items (32 B each: 8 B mk + 8 B i61 pk + 16 B digest; tail-rec).
+  (def- read-leaf-entries ((raw str) (off i64) (end i64) (rem i64) (acc (list ft/LeafEntry)))
+      -> (res/Result (pair (list ft/LeafEntry) i64) AdmcErr)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 32) end) (res/Err (AdmcTruncated)))
+      (t (let ((mk (read-mk-opt raw off)) (pk (read-i61-opt raw (fx+ off 8))) (dig (read-dig-opt raw (fx+ off 16))))
+           (if (or (null mk) (null pk) (null dig))
+             (res/Err (AdmcBadValue))
+             (read-leaf-entries raw (fx+ off 32) end (fx- rem 1) (cons (ft/make-leafentry mk pk dig) acc)))))))
+
+  ;; Decode `rem` SyncRowOrAbsent entries charging fp/row budgets (100% tail-recursive).
+  (def- read-rows-for-items ((raw str) (bud WireBud) (end i64) (rem i64) (acc (list sy/SyncRowOrAbsent)))
+      -> (res/Result (pair (list sy/SyncRowOrAbsent) WireBud) AdmcErr)
+    (if (fx<= rem 0)
+      (res/Ok (cons (reverse acc) bud))
+      (let ((off (wirebud-off bud)))
+        (if (fx>= off end)
+          (res/Err (AdmcTruncated))
+          (let ((tag (char-code-at raw off)) (nb0 (bud-dec-fp bud 1 1)))
+            (cond
+              ((and (not (fx= tag 0)) (not (fx= tag 1))) (res/Err (AdmcBadTag)))
+              ((null nb0) (res/Err (AdmcLimitExceeded)))
+              ((fx= tag 0)
+               (if (fx> (fx+ off 9) end)
+                 (res/Err (AdmcTruncated))
+                 (let ((pk (read-i61-opt raw (fx+ off 1))))
+                   (if (null pk)
+                     (res/Err (AdmcBadValue))
+                     (read-rows-for-items raw (bud-adv nb0 8) end (fx- rem 1) (cons (sy/SyncGotAbsent pk) acc))))))
+              (t
+               (match (read-syncrow raw nb0 end)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok rpr)
+                  (read-rows-for-items raw (cdr rpr) end (fx- rem 1) (cons (sy/SyncGotRow (car rpr)) acc)))))))))))
+
+  ;; Decode one SyncRespItem at `bud` (tags 1..7; enforces all section 9.6 caps before allocation).
+  (def- read-resp-item ((raw str) (bud WireBud) (end i64)) -> (res/Result (pair sy/SyncRespItem WireBud) AdmcErr)
+    (let ((off (wirebud-off bud)))
+      (if (fx>= off end)
+        (res/Err (AdmcTruncated))
+        (let ((tag (char-code-at raw off)) (o1 (fx+ off 1)))
+          (cond
+            ((fx= tag 1)
+             (if (fx> (fx+ o1 2) end)
+               (res/Err (AdmcTruncated))
+               (let ((nr (u16-at raw o1)))
+                 (if (fx> nr (sy/SYNC-MAX-TABLES))
+                   (res/Err (AdmcLimitExceeded))
+                   (let ((nb0 (bud-dec-fp bud 3 nr)))
+                     (if (null nb0)
+                       (res/Err (AdmcLimitExceeded))
+                       (match (read-roots-list raw (fx+ o1 2) end nr nil)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok rpr)
+                          (res/Ok (cons (sy/AnsRoots (car rpr)) (bud-adv nb0 (fx- (cdr rpr) (fx+ o1 2)))))))))))))
+            ((fx= tag 2)
+             (if (fx> (fx+ o1 14) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1)) (pr (read-pref-opt raw (fx+ o1 4))) (nc (char-code-at raw (fx+ o1 13))))
+                 (cond
+                   ((null pr) (res/Err (AdmcBadValue)))
+                   ((fx> nc 16) (res/Err (AdmcLimitExceeded)))
+                   (t (let ((nb0 (bud-dec-fp bud 15 nc)))
+                        (if (null nb0)
+                          (res/Err (AdmcLimitExceeded))
+                          (match (read-sums-list raw (fx+ o1 14) end nc nil)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok spr)
+                             (res/Ok (cons (sy/AnsChildren tid pr (car spr))
+                                           (bud-adv nb0 (fx- (cdr spr) (fx+ o1 14))))))))))))))
+            ((or (fx= tag 3) (fx= tag 4))
+             (if (fx> (fx+ o1 16) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1))
+                     (pr (read-pref-opt raw (fx+ o1 4)))
+                     (fl (char-code-at raw (fx+ o1 13)))
+                     (cnt (u16-at raw (fx+ o1 14))))
+                 (cond
+                   ((or (null pr) (fx> fl 1)) (res/Err (AdmcBadValue)))
+                   ((fx= tag 3)
+                    (cond
+                      ((and (fx= fl 1) (fx> cnt 0)) (res/Err (AdmcBadValue)))
+                      ((fx> cnt (sy/SYNC-MAX-SLICE-KEYS)) (res/Err (AdmcLimitExceeded)))
+                      (t (let ((nb0 (bud-dec-fp bud 17 cnt)))
+                           (if (null nb0)
+                             (res/Err (AdmcLimitExceeded))
+                             (match (read-leaf-entries raw (fx+ o1 16) end cnt nil)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok epr)
+                                (res/Ok (cons (sy/AnsKeys tid pr (fx= fl 1) (car epr))
+                                              (bud-adv nb0 (fx- (cdr epr) (fx+ o1 16))))))))))))
+                   ((fx> cnt (wirebud-rem-rows bud)) (res/Err (AdmcLimitExceeded)))
+                   (t (match (read-syncrows raw (bud-adv bud 17) end cnt nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok rpr) (res/Ok (cons (sy/AnsRows tid pr (car rpr) (fx= fl 1)) (cdr rpr))))))))))
+            ((fx= tag 5)
+             (if (fx> (fx+ o1 7) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1)) (fl (char-code-at raw (fx+ o1 4))) (ni (u16-at raw (fx+ o1 5))))
+                 (cond
+                   ((fx> fl 1) (res/Err (AdmcBadValue)))
+                   ((fx> ni (sy/SYNC-MAX-SLICE-KEYS)) (res/Err (AdmcLimitExceeded)))
+                   (t (match (read-rows-for-items raw (bud-adv bud 8) end ni nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok ipr) (res/Ok (cons (sy/AnsRowsFor tid (car ipr) (fx= fl 1)) (cdr ipr))))))))))
+            ((fx= tag 6)
+             (if (fx> (fx+ o1 8) end)
+               (res/Err (AdmcTruncated))
+               (let ((tid (bytes-u32-at raw o1)) (cnt (bytes-u32-at raw (fx+ o1 4))))
+                 (if (fx> cnt (sy/SYNC-MAX-MSG-ROWS))
+                   (res/Err (AdmcLimitExceeded))
+                   (res/Ok (cons (sy/AnsPushOk tid cnt) (bud-adv bud 9)))))))
+            ((fx= tag 7)
+             (if (fx> (fx+ o1 14) end)
+               (res/Err (AdmcTruncated))
+               (let ((k (char-code-at raw o1)) (tid (bytes-u32-at raw (fx+ o1 1))) (pr (read-pref-opt raw (fx+ o1 5))))
+                 (if (or (fx< k 1) (fx> k 5) (null pr))
+                   (res/Err (AdmcBadValue))
+                   (res/Ok (cons (sy/AnsRetry k tid pr) (bud-adv bud 15)))))))
+            (t (res/Err (AdmcBadTag))))))))
+
+  ;; Decode `rem` SyncRespItems (100% tail-recursive).
+  (def- read-resp-items ((raw str) (bud WireBud) (end i64) (rem i64) (acc (list sy/SyncRespItem)))
+      -> (res/Result (pair (list sy/SyncRespItem) WireBud) AdmcErr)
+    (if (fx<= rem 0)
+      (res/Ok (cons (reverse acc) bud))
+      (match (read-resp-item raw bud end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (read-resp-items raw (cdr pr) end (fx- rem 1) (cons (car pr) acc))))))
+
+  ;; Map wire status code (0..9) + optional 32-byte schema fingerprint to SyncRespStatus.
+  (def- code-to-status ((sc i64) (rfp str)) -> (? sy/SyncRespStatus)
+    (cond
+      ((fx= sc 0) (sy/RespOk)) ((fx= sc 1) (sy/RespBusy)) ((fx= sc 2) (sy/RespUnavailable))
+      ((fx= sc 3) (sy/RespNotMember)) ((fx= sc 4) (sy/RespSchemaMismatch rfp))
+      ((fx= sc 5) (sy/RespReadOnly)) ((fx= sc 6) (sy/RespProtocolError))
+      ((fx= sc 7) (sy/RespClockSkew)) ((fx= sc 8) (sy/RespStorageFull))
+      ((fx= sc 9) (sy/RespCapacityExceeded)) (t nil)))
+
+  ;; Decode and CRC-verify an `ADMC` v1 response message (zero trailing bytes, zero traps).
+  (def admc-decode-resp ((raw str)) -> (res/Result sy/SyncResp AdmcErr)
+    (match (decode-outer-hdr raw 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok opr)
+       (let ((hdr (car (car opr))) (sc (cdr (car opr))) (end (cdr opr)))
+         (if (or (fx< sc 0) (fx> sc 9))
+           (res/Err (AdmcBadHeader))
+           (let* ((has-fp (fx= sc 4))
+                  (cnt-off (if has-fp (fx+ (ADMC-HEADER-BYTES) 32) (ADMC-HEADER-BYTES))))
+             (if (fx> (fx+ cnt-off 2) end)
+               (res/Err (AdmcTruncated))
+               (let* ((rfp (if has-fp (sub raw (ADMC-HEADER-BYTES) cnt-off) ""))
+                      (st (code-to-status sc rfp))
+                      (ni (u16-at raw cnt-off)))
+                 (cond
+                   ((null st) (res/Err (AdmcBadHeader)))
+                   ((and (not (fx= sc 0)) (fx> ni 0)) (res/Err (AdmcBadValue)))
+                   ((fx> ni (sy/SYNC-MAX-FP-KEYS)) (res/Err (AdmcLimitExceeded)))
+                   (t
+                    (let ((b0 (make-wirebud (fx+ cnt-off 2) (sy/SYNC-MAX-MSG-ROWS)
+                                            (sy/SYNC-MAX-ROW-BYTES) (sy/SYNC-MAX-FP-KEYS))))
+                      (match (read-resp-items raw b0 end ni nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok rpr)
+                         (if (not (fx= (wirebud-off (cdr rpr)) end))
+                           (res/Err (AdmcTrailing))
+                           (res/Ok (sy/make-syncresp hdr st (car rpr))))))))))))))))))

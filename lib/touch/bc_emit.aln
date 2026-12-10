@@ -1,0 +1,914 @@
+;;; lib/touch/bc_emit.aln -- MIR-Mob to AMBC v1 Bytecode Compiler.
+;;; Emits exact 48-byte aligned header, 12-byte const pool, length-delimited
+;;; UTF-8 string section (with embedded NUL support), function table, 36-opcode
+;;; ISA instructions, AMSD schema descriptor, and trailing SHA-256 matching am_vm.c.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module touch.bc_emit
+  (import touch.proto_ids :as p)
+  (import touch.fe :as fe)
+  (import result :as res)
+  (export BcResult BcOk BcErr bc-ok? bc-err? bc-ok-bytes bc-err-code bc-err-msg
+          BcPools bcpools-const-count bcpools-str-count bc-empty-pools bc-pool-checkpoint
+          BcPoolBytes bcpoolbytes-consts bcpoolbytes-str-offs bcpoolbytes-str-raw
+          bc-empty-pool-bytes bc-pack-pools
+          CompiledFn compiledfn-arity compiledfn-locals compiledfn-code compiledfn-words
+          bc-compile-one-fn-fast bc-compile-functions bc-assemble
+          bc-sha256 bc-emit bc-compile-src)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public result ADT and pure SHA-256 helper
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bytecode emission outcome carrying either AMBC v1 bytes or error code and message.
+  (data BcResult
+    (BcOk (bytes str))
+    (BcErr (code i64) (msg str)))
+
+  ;; Return true iff r is a successful BcOk result.
+  (def bc-ok? ((r BcResult)) -> bool
+    (match r
+      ((BcOk _) t)
+      ((BcErr _ _) nil)))
+
+  ;; Return true iff r is a failed BcErr result.
+  (def bc-err? ((r BcResult)) -> bool
+    (match r
+      ((BcOk _) nil)
+      ((BcErr _ _) t)))
+
+  ;; Extract AMBC v1 byte string from BcOk (returns empty string on BcErr).
+  (def bc-ok-bytes ((r BcResult)) -> str
+    (match r
+      ((BcOk bs) bs)
+      ((BcErr _ _) "")))
+
+  ;; Extract numeric error code from BcErr (returns 0 on BcOk).
+  (def bc-err-code ((r BcResult)) -> i64
+    (match r
+      ((BcOk _) 0)
+      ((BcErr code _) code)))
+
+  ;; Extract diagnostic message from BcErr (returns empty string on BcOk).
+  (def bc-err-msg ((r BcResult)) -> str
+    (match r
+      ((BcOk _) "")
+      ((BcErr _ msg) msg)))
+
+  ;; Compute 32-byte raw SHA-256 digest matching ext/touch/core/am_mem.h am_sha256.
+  (def bc-sha256 ((data str)) -> str
+    (sha256 data))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMBC v1 32-bit instruction encoders (exact match with am_bc_spec.h)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode ABC instruction word: [op:8][a:8][b:8][c:8].
+  (def- enc-abc ((op i64) (a i64) (b i64) (c i64)) -> i64
+    (fxor (fxand op 255)
+          (fxor (fxshl (fxand a 255) 8)
+                (fxor (fxshl (fxand b 255) 16)
+                      (fxshl (fxand c 255) 24)))))
+
+  ;; Encode AD(u16) instruction word: [op:8][a:8][u16:16].
+  (def- enc-ad-u16 ((op i64) (a i64) (u i64)) -> i64
+    (fxor (fxand op 255)
+          (fxor (fxshl (fxand a 255) 8)
+                (fxshl (fxand u 65535) 16))))
+
+  ;; Encode AD(s16) instruction word: [op:8][a:8][s16:16] in two's complement.
+  (def- enc-ad-s16 ((op i64) (a i64) (s i64)) -> i64
+    (let ((u (if (>= s 0) s (+ 65536 s))))
+      (enc-ad-u16 op a u)))
+
+  ;; Encode CALL/TAIL_CALL instruction word: [op:8][dst:6][base:6][fn_idx:12].
+  (def- enc-call ((op i64) (dst i64) (base i64) (fn-idx i64)) -> i64
+    (fxor (fxand op 255)
+          (fxor (fxshl (fxand dst 63) 8)
+                (fxor (fxshl (fxand base 63) 14)
+                      (fxshl (fxand fn-idx 4095) 20)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constant pool and deduplicated length-delimited UTF-8 string table
+  ;; ---------------------------------------------------------------------------
+
+  ;; An unencoded constant appended since the last pool checkpoint.
+  (struct BcConst
+    (kind i64)
+    (payload i64))
+
+  ;; Persistent indices retain first-use ordering; only pending entries need encoding.
+  (struct BcPools
+    (const-map (map i64 i64))
+    (str-map (map str i64))
+    (const-count i64)
+    (str-count i64)
+    (new-consts (list BcConst))
+    (new-strs (list str))
+    (new-raw-len i64))
+
+  ;; Start fresh indices for cold compilation or pool compaction.
+  (def bc-empty-pools () -> BcPools
+    (make-bcpools (map) (map) 0 0 nil nil 0))
+
+  ;; Forget pending entries after their bytes have been saved, without rebuilding indices.
+  (def bc-pool-checkpoint ((pools BcPools)) -> BcPools
+    (make-bcpools (bcpools-const-map pools) (bcpools-str-map pools)
+                  (bcpools-const-count pools) (bcpools-str-count pools) nil nil 0))
+
+  ;; Intern UTF-8 bytes without walking the existing pool; assign dense string indices.
+  (def- intern-str ((pools BcPools) (s str)) -> (pair BcPools i64)
+    (let* ((sm (bcpools-str-map pools))
+           (hit (get-or sm s -1)))
+      (if (>= hit 0)
+        (cons pools hit)
+        (let ((sc (bcpools-str-count pools)))
+          (cons (make-bcpools (bcpools-const-map pools) (put sm s sc)
+                              (bcpools-const-count pools) (+ sc 1)
+                              (bcpools-new-consts pools) (cons s (bcpools-new-strs pools))
+                              (+ (bcpools-new-raw-len pools) (len s)))
+                sc)))))
+
+  ;; Keep kind in the low two bits and the signed I59 payload in the remaining bits.
+  (def- intern-const ((pools BcPools) (kind i64) (payload i64)) -> (pair BcPools i64)
+    (let* ((cm (bcpools-const-map pools))
+           (key (fx+ (fxshl payload 2) kind))
+           (hit (get-or cm key -1)))
+      (if (>= hit 0)
+        (cons pools hit)
+        (let ((cc (bcpools-const-count pools)))
+          (cons (make-bcpools (put cm key cc) (bcpools-str-map pools)
+                              (+ cc 1) (bcpools-str-count pools)
+                              (cons (make-bcconst kind payload) (bcpools-new-consts pools))
+                              (bcpools-new-strs pools) (bcpools-new-raw-len pools))
+                cc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-function bytecode emitter state and register/scope tracking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bind one lexical variable to its VM register.
+  (struct VarSlot
+    (name str)
+    (reg i64))
+
+  ;; Stage branch fixups separately so forward jumps never copy an emitted code prefix.
+  (struct FnEmit
+    (pools BcPools)
+    (words-rev (list i64))
+    (fixups (map i64 i64))
+    (pc i64)
+    (max-reg i64))
+
+  ;; Propagate an emitter failure without publishing partial pools or code.
+  (data EmitRes
+    (EmOk (st FnEmit))
+    (EmErr (code i64) (msg str)))
+
+  ;; Return max of two i64 values.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Update max-reg watermark in FnEmit to cover register r.
+  (def- touch-reg ((st FnEmit) (r i64)) -> FnEmit
+    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (fnemit-fixups st)
+                 (fnemit-pc st) (max2 (fnemit-max-reg st) r)))
+
+  ;; Append one 32-bit instruction word to FnEmit.
+  (def- push-word ((st FnEmit) (w i64)) -> FnEmit
+    (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st)) (fnemit-fixups st)
+                 (+ (fnemit-pc st) 1) (fnemit-max-reg st)))
+
+  ;; Carry new pool indices forward without touching the function's code state.
+  (def- with-pools ((st FnEmit) (pools BcPools)) -> FnEmit
+    (make-fnemit pools (fnemit-words-rev st) (fnemit-fixups st) (fnemit-pc st) (fnemit-max-reg st)))
+
+  ;; Remember a replacement word at its function-relative PC until serialization.
+  (def- patch-word ((st FnEmit) (jpc i64) (w i64)) -> FnEmit
+    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (put (fnemit-fixups st) jpc w)
+                 (fnemit-pc st) (fnemit-max-reg st)))
+
+  ;; Patch branch instruction at jpc to jump to target-pc using target = jpc + 1 + s16.
+  (def- patch-branch ((st FnEmit) (jpc i64) (op i64) (reg i64) (target-pc i64)) -> EmitRes
+    (let ((rel (- target-pc (+ jpc 1))))
+      (if (or (< rel -32768) (> rel 32767))
+        (EmErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
+        (EmOk (patch-word st jpc (enc-ad-s16 op reg rel))))))
+
+  ;; Look up variable name in lexical register scope.
+  (def- lookup-var ((env (list VarSlot)) (name str)) -> i64
+    (cond
+      ((null env) -1)
+      ((equal (varslot-name (car env)) name) (varslot-reg (car env)))
+      (t (lookup-var (cdr env) name))))
+
+  ;; Compute runtime struct type_tag = (type_id << 16) | ctor_id.
+  (def- runtime-struct-tag ((type-idx i64) (ctor-id i64)) -> i64
+    (let ((tid (if (or (= type-idx 32512) (= type-idx 32000))
+                 type-idx
+                 (+ type-idx 1))))
+      (+ (* tid 65536) ctor-id)))
+
+  ;; Emit code loading I_MOB integer v into register dst (LOAD_IMM or LOAD_CONST).
+  ;; Reject synthetic MIR integers outside I_MOB at emit time for parity with AOT.
+  (def- emit-int ((st FnEmit) (dst i64) (v i64)) -> EmitRes
+    (if (not (p/am-i-mob-in-range v))
+      (EmErr (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (str v)))
+      (let ((st1 (touch-reg st dst)))
+        (if (and (>= v -32768) (<= v 32767))
+          (EmOk (push-word st1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v)))
+          (let* ((pr (intern-const (fnemit-pools st1) (p/AM-CONST-I59) v))
+                 (p1 (car pr))
+                 (cidx (cdr pr)))
+            (if (>= cidx 65536)
+              (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
+              (EmOk (push-word (with-pools st1 p1)
+                               (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))))
+
+  ;; Emit code loading UTF-8 string s into register dst via string table + const pool.
+  (def- emit-str ((st FnEmit) (dst i64) (s str)) -> EmitRes
+    (let* ((st1 (touch-reg st dst))
+           (sr (intern-str (fnemit-pools st1) s))
+           (p1 (car sr))
+           (sidx (cdr sr))
+           (cr (intern-const p1 (p/AM-CONST-STR) sidx))
+           (p2 (car cr))
+           (cidx (cdr cr)))
+      (cond
+        ((>= sidx 65536) (EmErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries"))
+        ((>= cidx 65536) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries"))
+        (t
+         (EmOk (push-word (with-pools st1 p2)
+                          (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))
+
+  ;; Emit a sequence of expressions into contiguous registers base, base+1, ...
+  (def- emit-arg-window ((args (list fe/MirExpr)) (st FnEmit) (env (list VarSlot))
+                         (reg i64)) -> EmitRes
+    (if (null args)
+      (EmOk st)
+      (match (emit-expr (car args) st env reg (+ reg 1) nil)
+        ((EmErr c m) (EmErr c m))
+        ((EmOk st1) (emit-arg-window (cdr args) st1 env (+ reg 1))))))
+
+  ;; Emit sequential MELet bindings starting at register top, then emit body.
+  (def- emit-let ((bs (list fe/MirBind)) (body fe/MirExpr) (st FnEmit)
+                  (env (list VarSlot)) (dst i64) (top i64) (in-tail bool)) -> EmitRes
+    (if (null bs)
+      (emit-expr body st env dst top in-tail)
+      (let ((b (car bs)))
+        (match (emit-expr (fe/mirbind-val b) st env top (+ top 1) nil)
+          ((EmErr c m) (EmErr c m))
+          ((EmOk st1)
+           (let ((env1 (cons (make-varslot (fe/mirbind-name b) top) env)))
+             (emit-let (cdr bs) body (touch-reg st1 top) env1 dst (+ top 1) in-tail)))))))
+
+  ;; Emit MEProgn sequence, discarding intermediate values and writing last into dst.
+  (def- emit-progn ((es (list fe/MirExpr)) (st FnEmit) (env (list VarSlot))
+                    (dst i64) (top i64) (in-tail bool)) -> EmitRes
+    (cond
+      ((null es) (EmOk (push-word (touch-reg st dst) (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0))))
+      ((null (cdr es)) (emit-expr (car es) st env dst top in-tail))
+      (t
+       (match (emit-expr (car es) st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1) (emit-progn (cdr es) st1 env dst top in-tail))))))
+
+  ;; Emit short-circuit MEAnd into dst.
+  (def- emit-and ((es (list fe/MirExpr)) (st FnEmit) (env (list VarSlot))
+                  (dst i64) (top i64) (jpcs (list i64))) -> EmitRes
+    (cond
+      ((null es)
+       (let ((st1 (push-word (touch-reg st dst) (enc-abc (p/AM-OP-LOAD-BOOL) dst 1 0))))
+         (patch-all-jmps st1 jpcs (p/AM-OP-JMP-IF-FALSE) dst (fnemit-pc st1))))
+      ((null (cdr es))
+       (match (emit-expr (car es) st env dst top nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1) (patch-all-jmps st1 jpcs (p/AM-OP-JMP-IF-FALSE) dst (fnemit-pc st1)))))
+      (t
+       (match (emit-expr (car es) st env dst top nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (let* ((jpc (fnemit-pc st1))
+                 (st2 (push-word st1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) dst 0))))
+            (emit-and (cdr es) st2 env dst top (cons jpc jpcs))))))))
+
+  ;; Patch a list of deferred branch placeholders to target-pc.
+  (def- patch-all-jmps ((st FnEmit) (jpcs (list i64)) (op i64) (reg i64)
+                        (target-pc i64)) -> EmitRes
+    (if (null jpcs)
+      (EmOk st)
+      (match (patch-branch st (car jpcs) op reg target-pc)
+        ((EmErr c m) (EmErr c m))
+        ((EmOk st1) (patch-all-jmps st1 (cdr jpcs) op reg target-pc)))))
+
+  ;; Emit short-circuit MEOr into dst.
+  (def- emit-or ((es (list fe/MirExpr)) (st FnEmit) (env (list VarSlot))
+                 (dst i64) (top i64) (end-jpcs (list i64))) -> EmitRes
+    (cond
+      ((null es)
+       (let ((st1 (push-word (touch-reg st dst) (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0))))
+         (patch-all-jmps st1 end-jpcs (p/AM-OP-JMP) 0 (fnemit-pc st1))))
+      ((null (cdr es))
+       (match (emit-expr (car es) st env dst top nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1) (patch-all-jmps st1 end-jpcs (p/AM-OP-JMP) 0 (fnemit-pc st1)))))
+      (t
+       (match (emit-expr (car es) st env dst top nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (let* ((j-next (fnemit-pc st1))
+                 (st2 (push-word st1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) dst 0)))
+                 (j-end (fnemit-pc st2))
+                 (st3 (push-word st2 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+            (match (patch-branch st3 j-next (p/AM-OP-JMP-IF-FALSE) dst (fnemit-pc st3))
+              ((EmErr c m) (EmErr c m))
+              ((EmOk st4) (emit-or (cdr es) st4 env dst top (cons j-end end-jpcs))))))))))
+
+  ;; Emit integer key checks for one MECase arm, jumping to body-pc if any key matches.
+  (def- emit-case-key-checks ((ks (list i64)) (sc-reg i64) (tmp i64) (st FnEmit)
+                              (hit-jpcs (list i64))) -> (res/Result (pair FnEmit (list i64)) (pair i64 str))
+    (if (null ks)
+      (res/Ok (cons st hit-jpcs))
+      (match (emit-int st tmp (car ks))
+        ((EmErr c m) (res/Err (cons c m)))
+        ((EmOk st1)
+         (let* ((st2 (push-word (touch-reg st1 (+ tmp 1))
+                                (enc-abc (p/AM-OP-CMP-EQ) (+ tmp 1) sc-reg tmp)))
+                (j-skip (fnemit-pc st2))
+                (st3 (push-word st2 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) (+ tmp 1) 0)))
+                (j-hit (fnemit-pc st3))
+                (st4 (push-word st3 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+           (match (patch-branch st4 j-skip (p/AM-OP-JMP-IF-FALSE) (+ tmp 1) (fnemit-pc st4))
+             ((EmErr c m) (res/Err (cons c m)))
+             ((EmOk st5)
+              (emit-case-key-checks (cdr ks) sc-reg tmp st5 (cons j-hit hit-jpcs)))))))))
+
+  ;; Emit MECase arms sequentially followed by default expression.
+  (def- emit-case-arms ((arms (list fe/MirCaseArm)) (def-e fe/MirExpr) (sc-reg i64)
+                        (st FnEmit) (env (list VarSlot)) (dst i64) (top i64)
+                        (in-tail bool) (end-jpcs (list i64))) -> EmitRes
+    (if (null arms)
+      (match (emit-expr def-e st env dst top in-tail)
+        ((EmErr c m) (EmErr c m))
+        ((EmOk st1) (patch-all-jmps st1 end-jpcs (p/AM-OP-JMP) 0 (fnemit-pc st1))))
+      (let ((arm (car arms)))
+        (match (emit-case-key-checks (fe/mircasearm-keys arm) sc-reg top st nil)
+          ((res/Err ep) (EmErr (car ep) (cdr ep)))
+          ((res/Ok pr)
+           (let* ((st1 (car pr))
+                  (hit-jpcs (cdr pr))
+                  (j-next (fnemit-pc st1))
+                  (st2 (push-word st1 (enc-ad-s16 (p/AM-OP-JMP) 0 0)))
+                  (body-pc (fnemit-pc st2)))
+             (match (patch-all-jmps st2 hit-jpcs (p/AM-OP-JMP) 0 body-pc)
+               ((EmErr c m) (EmErr c m))
+               ((EmOk st3)
+                (match (emit-expr (fe/mircasearm-body arm) st3 env dst top in-tail)
+                  ((EmErr c m) (EmErr c m))
+                  ((EmOk st4)
+                   (let* ((j-end (fnemit-pc st4))
+                          (st5 (push-word st4 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+                     (match (patch-branch st5 j-next (p/AM-OP-JMP) 0 (fnemit-pc st5))
+                       ((EmErr c m) (EmErr c m))
+                       ((EmOk st6)
+                        (emit-case-arms (cdr arms) def-e sc-reg st6 env dst top
+                                        in-tail (cons j-end end-jpcs)))))))))))))))
+
+  ;; Extract pattern fields from struct in sc-reg into fresh local registers.
+  (def- emit-match-binds ((bvs (list str)) (sc-reg i64) (fidx i64) (st FnEmit)
+                          (env (list VarSlot)) (top i64)) -> (pair FnEmit (pair (list VarSlot) i64))
+    (if (null bvs)
+      (cons st (cons env top))
+      (let ((v (car bvs)))
+        (if (equal v "_")
+          (emit-match-binds (cdr bvs) sc-reg (+ fidx 1) st env top)
+          (let ((st1 (push-word (touch-reg st top)
+                                (enc-abc (p/AM-OP-STRUCT-GET) top sc-reg fidx))))
+            (emit-match-binds (cdr bvs) sc-reg (+ fidx 1) st1
+                              (cons (make-varslot v top) env) (+ top 1)))))))
+
+  ;; Emit MEMatch arms over struct/ADT/Event/AmstVal tags, trapping if none match.
+  (def- emit-match-arms ((arms (list fe/MirMatchArm)) (sc-reg i64) (tag-reg i64)
+                         (st FnEmit) (env (list VarSlot)) (dst i64) (top i64)
+                         (in-tail bool) (end-jpcs (list i64))) -> EmitRes
+    (if (null arms)
+      (let ((st1 (push-word st (enc-ad-s16 (p/AM-OP-TRAP) 0 (p/AM-ERR-INVALID)))))
+        (patch-all-jmps st1 end-jpcs (p/AM-OP-JMP) 0 (fnemit-pc st1)))
+      (let* ((arm (car arms))
+             (tidx (fe/mirmatcharm-type-idx arm))
+             (cid (fe/mirmatcharm-ctor-id arm))
+             (bvs (fe/mirmatcharm-bind-vars arm)))
+        (if (< tidx 0)
+          (let ((env1 (if (and (not (null bvs)) (not (equal (car bvs) "_")))
+                        (cons (make-varslot (car bvs) sc-reg) env)
+                        env)))
+            (match (emit-expr (fe/mirmatcharm-body arm) st env1 dst top in-tail)
+              ((EmErr c m) (EmErr c m))
+              ((EmOk st1)
+               (patch-all-jmps st1 end-jpcs (p/AM-OP-JMP) 0 (fnemit-pc st1)))))
+          (let ((exp-tag (runtime-struct-tag tidx cid)))
+            (match (emit-int st top exp-tag)
+              ((EmErr c m) (EmErr c m))
+              ((EmOk st1)
+               (let* ((cmp-reg (+ top 1))
+                      (st2 (push-word (touch-reg st1 cmp-reg)
+                                      (enc-abc (p/AM-OP-CMP-EQ) cmp-reg tag-reg top)))
+                      (j-next (fnemit-pc st2))
+                      (st3 (push-word st2 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) cmp-reg 0)))
+                      (br (emit-match-binds bvs sc-reg 0 st3 env top))
+                      (st4 (car br))
+                      (env1 (car (cdr br)))
+                      (top1 (cdr (cdr br))))
+                 (match (emit-expr (fe/mirmatcharm-body arm) st4 env1 dst top1 in-tail)
+                   ((EmErr c m) (EmErr c m))
+                   ((EmOk st5)
+                    (let* ((j-end (fnemit-pc st5))
+                           (st6 (push-word st5 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+                      (match (patch-branch st6 j-next (p/AM-OP-JMP-IF-FALSE) cmp-reg (fnemit-pc st6))
+                        ((EmErr c m) (EmErr c m))
+                        ((EmOk st7)
+                         (emit-match-arms (cdr arms) sc-reg tag-reg st7 env dst top
+                                          in-tail (cons j-end end-jpcs)))))))))))))))
+
+  ;; Map MIR binary operator string to AMBC opcode (-1 for > and >= which swap operands).
+  (def- binop-opcode ((op str)) -> i64
+    (cond
+      ((equal op "+") (p/AM-OP-ADD))
+      ((equal op "-") (p/AM-OP-SUB))
+      ((equal op "*") (p/AM-OP-MUL))
+      ((equal op "/") (p/AM-OP-DIV))
+      ((equal op "%") (p/AM-OP-MOD))
+      ((equal op "shl") (p/AM-OP-SHL))
+      ((equal op "shr-a") (p/AM-OP-SHR-A))
+      ((equal op "shr-l") (p/AM-OP-SHR-L))
+      ((equal op "bit-and") (p/AM-OP-BIT-AND))
+      ((equal op "bit-or") (p/AM-OP-BIT-OR))
+      ((equal op "bit-xor") (p/AM-OP-BIT-XOR))
+      ((equal op "=") (p/AM-OP-CMP-EQ))
+      ((equal op "<") (p/AM-OP-CMP-LT))
+      ((equal op "<=") (p/AM-OP-CMP-LE))
+      (t -1)))
+
+  ;; Map MIR string op name to AM_OP_STR_OP sub-opcode.
+  (def- strop-subcode ((op str)) -> i64
+    (cond
+      ((equal op "byte-len") (p/AM-STR-BYTE-LEN))
+      ((equal op "codepoints") (p/AM-STR-CODEPOINTS))
+      ((equal op "eq") (p/AM-STR-EQ))
+      ((equal op "cat") (p/AM-STR-CAT))
+      ((equal op "slice") (p/AM-STR-SLICE))
+      ((equal op "from-int") (p/AM-STR-FROM-INT))
+      (t -1)))
+
+  ;; Map MIR primitive name to AM_OP_PRIM sub-opcode.
+  (def- prim-subcode ((op str)) -> i64
+    (cond
+      ((equal op "cons") (p/AM-PRIM-CONS))
+      ((equal op "car") (p/AM-PRIM-CAR))
+      ((equal op "cdr") (p/AM-PRIM-CDR))
+      ((equal op "nilp") (p/AM-PRIM-IS-NIL))
+      ((equal op "vec-push") (p/AM-PRIM-VEC-PUSH))
+      ((equal op "vec-slice") (p/AM-PRIM-VEC-SLICE))
+      ((equal op "make-effect") (p/AM-PRIM-MAKE-EFFECT))
+      ((equal op "mob-clamp") (p/AM-PRIM-MOB-CLAMP))
+      ((equal op "mob-min") (p/AM-PRIM-MOB-MIN))
+      ((equal op "mob-max") (p/AM-PRIM-MOB-MAX))
+      ((equal op "mob-abs") (p/AM-PRIM-MOB-ABS))
+      ((equal op "freeze") (p/AM-PRIM-FREEZE))
+      ((equal op "pairp") (p/AM-PRIM-IS-PAIR))
+      ((equal op "vecp") (p/AM-PRIM-IS-VEC))
+      ((equal op "strp") (p/AM-PRIM-IS-STR))
+      ((equal op "intp") (p/AM-PRIM-IS-INT))
+      ((equal op "structp") (p/AM-PRIM-IS-STRUCT))
+      (t -1)))
+
+  ;; Emit conditional branch, then-arm, else-arm, and patch jump offsets.
+  (def- emit-if ((ce fe/MirExpr) (te fe/MirExpr) (ee fe/MirExpr) (st FnEmit)
+                 (env (list VarSlot)) (dst i64) (top i64) (in-tail bool)) -> EmitRes
+    (match (emit-expr ce st env top (+ top 1) nil)
+      ((EmErr c m) (EmErr c m))
+      ((EmOk st1)
+       (let* ((j-else (fnemit-pc st1))
+              (st2 (push-word (touch-reg st1 top)
+                              (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top 0))))
+         (match (emit-expr te st2 env dst top in-tail)
+           ((EmErr c m) (EmErr c m))
+           ((EmOk st3)
+            (let* ((j-end (fnemit-pc st3))
+                   (st4 (push-word st3 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+              (match (patch-branch st4 j-else (p/AM-OP-JMP-IF-FALSE) top (fnemit-pc st4))
+                ((EmErr c m) (EmErr c m))
+                ((EmOk st5)
+                 (match (emit-expr ee st5 env dst top in-tail)
+                   ((EmErr c m) (EmErr c m))
+                   ((EmOk st6)
+                    (patch-branch st6 j-end (p/AM-OP-JMP) 0 (fnemit-pc st6)))))))))))))
+
+  ;; Emit a binary operator expression, swapping operands for > and >=.
+  (def- emit-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (st FnEmit)
+                    (env (list VarSlot)) (dst i64) (top i64)) -> EmitRes
+    (match (emit-expr lhs st env top (+ top 1) nil)
+      ((EmErr c m) (EmErr c m))
+      ((EmOk st1)
+       (match (emit-expr rhs st1 env (+ top 1) (+ top 2) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st2)
+          (let ((st3 (touch-reg (touch-reg st2 dst) (+ top 1))))
+            (cond
+              ((equal op ">")
+               (EmOk (push-word st3 (enc-abc (p/AM-OP-CMP-LT) dst (+ top 1) top))))
+              ((equal op ">=")
+               (EmOk (push-word st3 (enc-abc (p/AM-OP-CMP-LE) dst (+ top 1) top))))
+              (t
+               (let ((opc (binop-opcode op)))
+                 (if (< opc 0)
+                   (EmErr (p/AM-ERR-VERIFY) (cat "unknown binop: " op))
+                   (EmOk (push-word st3 (enc-abc opc dst top (+ top 1))))))))))))))
+
+  ;; Emit vector and generic AM_OP_PRIM primitive operations.
+  (def- emit-prim ((op str) (args (list fe/MirExpr)) (st FnEmit)
+                   (env (list VarSlot)) (dst i64) (top i64)) -> EmitRes
+    (cond
+      ((equal op "vec")
+       (let ((cnt (len args)))
+         (if (> cnt 63)
+           (EmErr (p/AM-ERR-VERIFY) "vec literal exceeds 63 elements")
+           (match (emit-arg-window args st env top)
+             ((EmErr c m) (EmErr c m))
+             ((EmOk st1)
+              (let ((st2 (if (= cnt 0)
+                           (touch-reg st1 dst)
+                           (touch-reg (touch-reg st1 dst) (+ top (- cnt 1))))))
+                (EmOk (push-word st2 (enc-abc (p/AM-OP-MAKE-VEC) dst top cnt)))))))))
+      ((equal op "vec-len")
+       (match (emit-expr (car args) st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (EmOk (push-word (touch-reg st1 dst) (enc-abc (p/AM-OP-VEC-LEN) dst top 0))))))
+      ((equal op "vec-get")
+       (match (emit-expr (nth 0 args) st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (match (emit-expr (nth 1 args) st1 env (+ top 1) (+ top 2) nil)
+            ((EmErr c m) (EmErr c m))
+            ((EmOk st2)
+             (EmOk (push-word (touch-reg (touch-reg st2 dst) (+ top 1))
+                              (enc-abc (p/AM-OP-VEC-GET) dst top (+ top 1)))))))))
+      ((equal op "vec-set")
+       (match (emit-expr (nth 0 args) st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (match (emit-expr (nth 1 args) st1 env (+ top 1) (+ top 2) nil)
+            ((EmErr c m) (EmErr c m))
+            ((EmOk st2)
+             (match (emit-expr (nth 2 args) st2 env (+ top 2) (+ top 3) nil)
+               ((EmErr c m) (EmErr c m))
+               ((EmOk st3)
+                (EmOk (push-word (touch-reg (touch-reg st3 dst) (+ top 2))
+                                 (enc-abc (p/AM-OP-VEC-SET) dst top (+ top 1)))))))))))
+      (t
+       (let ((pid (prim-subcode op)))
+         (if (< pid 0)
+           (EmErr (p/AM-ERR-VERIFY) (cat "unknown prim: " op))
+           (match (emit-arg-window args st env top)
+             ((EmErr c m) (EmErr c m))
+             ((EmOk st1)
+              (let ((st2 (touch-reg (touch-reg st1 dst) (+ top (- (len args) 1)))))
+                (EmOk (push-word st2 (enc-abc (p/AM-OP-PRIM) dst top pid)))))))))))
+
+  ;; Emit struct or ADT constructor allocation, rejecting host-only Event structs.
+  (def- emit-mk-struct ((tidx i64) (cid i64) (args (list fe/MirExpr)) (st FnEmit)
+                        (env (list VarSlot)) (dst i64) (top i64)) -> EmitRes
+    (let ((tag (runtime-struct-tag tidx cid))
+          (cnt (len args)))
+      (if (= tidx 32000)
+        ;; Event structs are host-created; MAKE_STRUCT would trap at run
+        ;; time, so refuse to emit it, matching fe and aot_c11 (R15 M-2).
+        (EmErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
+        (match (emit-int st top tag)
+          ((EmErr c m) (EmErr c m))
+          ((EmOk st1)
+           (match (emit-arg-window args st1 env (+ top 1))
+             ((EmErr c m) (EmErr c m))
+             ((EmOk st2)
+              (let ((st3 (touch-reg (touch-reg st2 dst) (+ top cnt))))
+                (EmOk (push-word st3 (enc-abc (p/AM-OP-MAKE-STRUCT) dst top cnt)))))))))))
+
+  ;; Emit struct/ADT type or constructor predicate check into register dst.
+  (def- emit-struct-pred ((obj fe/MirExpr) (tidx i64) (cid i64) (st FnEmit)
+                          (env (list VarSlot)) (dst i64) (top i64)) -> EmitRes
+    (match (emit-expr obj st env top (+ top 1) nil)
+      ((EmErr c m) (EmErr c m))
+      ((EmOk st1)
+       (let* ((is-s-reg (+ top 1))
+              (st2 (push-word (touch-reg st1 is-s-reg)
+                              (enc-abc (p/AM-OP-PRIM) is-s-reg top (p/AM-PRIM-IS-STRUCT))))
+              (j-false (fnemit-pc st2))
+              (st3 (push-word st2 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) is-s-reg 0)))
+              (tag-reg (+ top 1))
+              (st4 (push-word st3 (enc-abc (p/AM-OP-STRUCT-GET) tag-reg top 255))))
+         (if (< cid 0)
+           (let ((tid-exp (if (or (= tidx 32512) (= tidx 32000)) tidx (+ tidx 1))))
+             (match (emit-int st4 (+ top 2) 16)
+               ((EmErr c m) (EmErr c m))
+               ((EmOk st5)
+                (let ((st6 (push-word (touch-reg st5 (+ top 2))
+                                      (enc-abc (p/AM-OP-SHR-L) tag-reg tag-reg (+ top 2)))))
+                  (match (emit-int st6 (+ top 2) tid-exp)
+                    ((EmErr c m) (EmErr c m))
+                    ((EmOk st7)
+                     (let* ((st8 (push-word (touch-reg st7 dst)
+                                            (enc-abc (p/AM-OP-CMP-EQ) dst tag-reg (+ top 2))))
+                            (j-end (fnemit-pc st8))
+                            (st9 (push-word st8 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+                       (match (patch-branch st9 j-false (p/AM-OP-JMP-IF-FALSE) is-s-reg (fnemit-pc st9))
+                         ((EmErr c m) (EmErr c m))
+                         ((EmOk st10)
+                          (let ((st11 (push-word st10 (enc-abc (p/AM-OP-LOAD-BOOL) dst 0 0))))
+                            (patch-branch st11 j-end (p/AM-OP-JMP) 0 (fnemit-pc st11))))))))))))
+           (match (emit-int st4 (+ top 2) (runtime-struct-tag tidx cid))
+             ((EmErr c m) (EmErr c m))
+             ((EmOk st5)
+              (let* ((st6 (push-word (touch-reg st5 dst)
+                                     (enc-abc (p/AM-OP-CMP-EQ) dst tag-reg (+ top 2))))
+                     (j-end (fnemit-pc st6))
+                     (st7 (push-word st6 (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
+                (match (patch-branch st7 j-false (p/AM-OP-JMP-IF-FALSE) is-s-reg (fnemit-pc st7))
+                  ((EmErr c m) (EmErr c m))
+                  ((EmOk st8)
+                   (let ((st9 (push-word st8 (enc-abc (p/AM-OP-LOAD-BOOL) dst 0 0))))
+                     (patch-branch st9 j-end (p/AM-OP-JMP) 0 (fnemit-pc st9)))))))))))))
+
+  ;; Emit direct or tail call instruction after populating the argument window.
+  (def- emit-call ((fn-idx i64) (args (list fe/MirExpr)) (is-tail bool) (st FnEmit)
+                   (env (list VarSlot)) (dst i64) (top i64) (in-tail bool)) -> EmitRes
+    (let ((argc (len args)))
+      (match (emit-arg-window args st env top)
+        ((EmErr c m) (EmErr c m))
+        ((EmOk st1)
+         (let ((st2 (if (= argc 0)
+                      (touch-reg st1 dst)
+                      (touch-reg (touch-reg st1 dst) (+ top (- argc 1))))))
+           (if (and in-tail is-tail)
+             (EmOk (push-word st2 (enc-call (p/AM-OP-TAIL-CALL) 0 top fn-idx)))
+             (EmOk (push-word st2 (enc-call (p/AM-OP-CALL) dst top fn-idx)))))))))
+
+  ;; Emit AMBC instructions for a single MirExpr into register dst.
+  (def- emit-expr ((e fe/MirExpr) (st FnEmit) (env (list VarSlot))
+                   (dst i64) (top i64) (in-tail bool)) -> EmitRes
+    (match e
+      ((fe/MENil)
+       (EmOk (push-word (touch-reg st dst) (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0))))
+      ((fe/MEBool v)
+       (EmOk (push-word (touch-reg st dst)
+                        (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0))))
+      ((fe/MEInt v)
+       (emit-int st dst v))
+      ((fe/MEStr s)
+       (emit-str st dst s))
+      ((fe/MEVar nm)
+       (let ((r (lookup-var env nm)))
+         (cond
+           ((< r 0)
+            (EmErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
+           ((= r dst) (EmOk (touch-reg st dst)))
+           (t
+            (EmOk (push-word (touch-reg st dst) (enc-abc (p/AM-OP-MOV) dst r 0)))))))
+      ((fe/MELet bs body)
+       (emit-let bs body st env dst top in-tail))
+      ((fe/MEIf ce te ee)
+       (emit-if ce te ee st env dst top in-tail))
+      ((fe/MECase sc arms def-e)
+       (match (emit-expr sc st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (emit-case-arms arms def-e top (touch-reg st1 top) env dst (+ top 1) in-tail nil))))
+      ((fe/MEMatch sc arms)
+       (match (emit-expr sc st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (let* ((tag-reg (+ top 1))
+                 (st2 (push-word (touch-reg st1 tag-reg)
+                                 (enc-abc (p/AM-OP-STRUCT-GET) tag-reg top 255))))
+            (emit-match-arms arms top tag-reg st2 env dst (+ top 2) in-tail nil)))))
+      ((fe/MEAnd es)
+       (emit-and es st env dst top nil))
+      ((fe/MEOr es)
+       (emit-or es st env dst top nil))
+      ((fe/MENot arg)
+       (match (emit-expr arg st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (EmOk (push-word (touch-reg st1 dst) (enc-abc (p/AM-OP-NOT) dst top 0))))))
+      ((fe/MEProgn es)
+       (emit-progn es st env dst top in-tail))
+      ((fe/MEBinOp op lhs rhs)
+       (emit-binop op lhs rhs st env dst top))
+      ((fe/MEStrOp op args)
+       (let ((subc (strop-subcode op)))
+         (if (< subc 0)
+           (EmErr (p/AM-ERR-VERIFY) (cat "unknown str op: " op))
+           (match (emit-arg-window args st env top)
+             ((EmErr c m) (EmErr c m))
+             ((EmOk st1)
+              (let ((st2 (touch-reg (touch-reg st1 dst) (+ top (- (len args) 1)))))
+                (EmOk (push-word st2 (enc-abc (p/AM-OP-STR-OP) dst top subc)))))))))
+      ((fe/MEPrim op args)
+       (emit-prim op args st env dst top))
+      ((fe/MEMkStruct tidx cid args)
+       (emit-mk-struct tidx cid args st env dst top))
+      ((fe/MEStructGet obj fidx _)
+       (match (emit-expr obj st env top (+ top 1) nil)
+         ((EmErr c m) (EmErr c m))
+         ((EmOk st1)
+          (EmOk (push-word (touch-reg st1 dst) (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx))))))
+      ((fe/MEStructPred obj tidx cid)
+       (emit-struct-pred obj tidx cid st env dst top))
+      ((fe/MEMkVNode kind key props binds children style extra)
+       (let ((vargs (list (fe/MEInt kind) key props binds children style extra)))
+         (match (emit-arg-window vargs st env top)
+           ((EmErr c m) (EmErr c m))
+           ((EmOk st1)
+            (let ((st2 (touch-reg (touch-reg st1 dst) (+ top 6))))
+              (EmOk (push-word st2 (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7))))))))
+      ((fe/MECall _ fn-idx args is-tail _)
+       (emit-call fn-idx args is-tail st env dst top in-tail))
+      ((fe/METrap code)
+       (EmOk (push-word st (enc-ad-s16 (p/AM-OP-TRAP) 0 code))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Function-level compilation and module assembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; A self-contained code chunk; shifting its module offset does not change its words.
+  (struct CompiledFn
+    (arity i64)
+    (locals i64)
+    (code str)
+    (words i64))
+
+  ;; Build initial lexical scope mapping parameter i -> register i.
+  (def- init-param-env ((ps (list fe/MirParam)) (idx i64) (acc (list VarSlot))) -> (list VarSlot)
+    (if (null ps)
+      acc
+      (init-param-env (cdr ps) (+ idx 1)
+                      (cons (make-varslot (fe/mirparam-name (car ps)) idx) acc))))
+
+  ;; Encode resolved words once so both AMBC and AMDP can reuse the same chunk.
+  (def- enc-words ((ws (list i64)) (fixups (map i64 i64)) (pc i64) (sb !strbuf)) -> str
+    (if (null ws)
+      (strbuf-to-str sb)
+      (enc-words (cdr ws) fixups (+ pc 1) (strbuf-push-u32! sb (get-or fixups pc (car ws))))))
+
+  ;; Compile one function without visiting the existing pools or any other functions.
+  (def bc-compile-one-fn-fast ((f fe/MirFn) (pools BcPools)) -> (res/Result (pair CompiledFn BcPools) (pair i64 str))
+    (let* ((ps (fe/mirfn-params f))
+           (arity (len ps))
+           (env (init-param-env ps 0 nil))
+           (st0 (make-fnemit pools nil (map) 0 arity)))
+      (match (emit-expr (fe/mirfn-body f) st0 env arity (+ arity 1) t)
+        ((EmErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
+        ((EmOk st1)
+         (let* ((st2 (push-word (touch-reg st1 arity) (enc-abc (p/AM-OP-RET) arity 0 0)))
+                (locals (+ (fnemit-max-reg st2) 1))
+                (n (fnemit-pc st2)))
+           (if (> locals 64)
+             (res/Err (cons (p/AM-ERR-VERIFY) (cat (fe/mirfn-name f) ": local count exceeds 64")))
+             (let ((code (enc-words (reverse (fnemit-words-rev st2)) (fnemit-fixups st2) 0 (strbuf-new (* n 4)))))
+               (res/Ok (cons (make-compiledfn arity locals code n) (fnemit-pools st2))))))))))
+
+  ;; Compile in source order to maintain the established first-use pool order.
+  (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (acc (pvec CompiledFn))) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
+    (if (null fns)
+      (res/Ok (cons acc pools))
+      (match (bc-compile-one-fn-fast (car fns) pools)
+        ((res/Err ep) (res/Err ep))
+        ((res/Ok pr) (compile-all-fns (cdr fns) (cdr pr) (pvec-push acc (car pr)))))))
+
+  ;; Build a complete function cache and fresh pools from checked MIR.
+  (def bc-compile-functions ((m fe/MirMod)) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
+    (let ((fns (fe/mirmod-fns m)))
+      (if (or (null fns) (> (len fns) 4096))
+        (res/Err (cons (p/AM-ERR-VERIFY) "function count must be in 1..4096"))
+        (compile-all-fns fns (bc-empty-pools) (pvec-empty)))))
+
+  ;; Cache encoded pool sections without the string length prefix or alignment padding.
+  (struct BcPoolBytes
+    (consts str)
+    (str-offs str)
+    (str-raw str))
+
+  ;; Empty encoded pool prefix used by a fresh compile.
+  (def bc-empty-pool-bytes () -> BcPoolBytes
+    (make-bcpoolbytes "" "" ""))
+
+  ;; Append fixed-width constant entries in pool index order.
+  (def- enc-consts ((cs (list BcConst)) (sb !strbuf)) -> str
+    (if (null cs)
+      (strbuf-to-str sb)
+      (let ((c (car cs)))
+        (enc-consts (cdr cs)
+          (strbuf-push-u64! (strbuf-push-u32! sb (bcconst-kind c)) (bcconst-payload c))))))
+
+  ;; Append offsets and payloads separately so existing string indices remain valid.
+  (def- enc-strs ((ss (list str)) (off i64) (tbl !strbuf) (raw !strbuf) (consts str)) -> BcPoolBytes
+    (if (null ss)
+      (make-bcpoolbytes consts (strbuf-to-str tbl) (strbuf-to-str raw))
+      (let* ((s (car ss))
+             (n (len s)))
+        (enc-strs (cdr ss) (+ off n)
+          (strbuf-push-u32! (strbuf-push-u32! tbl off) n)
+          (strbuf-push-str! raw s) consts))))
+
+  ;; Encode only pending entries; reuse unchanged sections by reference.
+  (def bc-pack-pools ((prefix BcPoolBytes) (pools BcPools)) -> BcPoolBytes
+    (let* ((cs (bcpools-new-consts pools))
+           (ss (bcpools-new-strs pools))
+           (old-cs (bcpoolbytes-consts prefix))
+           (old-tbl (bcpoolbytes-str-offs prefix))
+           (old-raw (bcpoolbytes-str-raw prefix))
+           (consts (if (null cs) old-cs
+                     (enc-consts (reverse cs)
+                       (strbuf-push-str! (strbuf-new (* 12 (bcpools-const-count pools))) old-cs)))))
+      (if (null ss)
+        (make-bcpoolbytes consts old-tbl old-raw)
+        (enc-strs (reverse ss) (len old-raw)
+          (strbuf-push-str! (strbuf-new (* 8 (bcpools-str-count pools))) old-tbl)
+          (strbuf-push-str! (strbuf-new (+ (len old-raw) (bcpools-new-raw-len pools))) old-raw)
+          consts))))
+
+  ;; Sum cached code sizes without visiting any instruction body.
+  (def- sum-code-words ((cfs (pvec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (pvec-ref cfs i))))))
+
+  ;; Compute absolute function offsets from cached lengths, partitioning the code exactly.
+  (def- enc-fn-table! ((cfs (pvec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb
+      (let* ((cf (pvec-ref cfs i))
+             (end (fx+ pc (compiledfn-words cf)))
+             ((s1 !strbuf) (strbuf-push-u32! sb pc))
+             ((s2 !strbuf) (strbuf-push-u32! s1 end))
+             ((s3 !strbuf) (strbuf-push-u16! s2 (compiledfn-arity cf))))
+        (enc-fn-table! cfs (fx+ i 1) n end (strbuf-push-u16! s3 (compiledfn-locals cf))))))
+
+  ;; Copy pre-encoded code chunks into the code section in dense function order.
+  (def- enc-code! ((cfs (pvec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb
+      (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (pvec-ref cfs i))))))
+
+  ;; Write the shared 48-byte AMBC header with counts derived from the encoded sections.
+  (def- enc-header! ((m fe/MirMod) (bs BcPoolBytes) (nf i64) (nw i64) (total i64) (sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u32! sb (p/AM-MAGIC-AMBC)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (p/AM-PROTO-VERSION)))
+           ((s3 !strbuf) (strbuf-push-u32! s2 total))
+           ((s4 !strbuf) (strbuf-push-u32! s3 (fe/mirmod-cap-mask m)))
+           ((s5 !strbuf) (strbuf-push-str! s4 (fe/mirmod-schema-hash-bytes m)))
+           ((s6 !strbuf) (strbuf-push-u32! s5 (/ (len (bcpoolbytes-consts bs)) 12)))
+           ((s7 !strbuf) (strbuf-push-u32! s6 (fxshr (len (bcpoolbytes-str-offs bs)) 3)))
+           ((s8 !strbuf) (strbuf-push-u16! s7 nf))
+           ((s9 !strbuf) (strbuf-push-u16! s8 (fe/mirmod-entry-init m)))
+           ((s10 !strbuf) (strbuf-push-u16! s9 (fe/mirmod-entry-update m)))
+           ((s11 !strbuf) (strbuf-push-u16! s10 (fe/mirmod-entry-view m)))
+           ((s12 !strbuf) (strbuf-push-u16! s11 (fe/mirmod-entry-migrate m)))
+           ((s13 !strbuf) (strbuf-push-u16! s12 (fe/mirmod-entry-render-row m))))
+      (strbuf-push-u32! s13 nw)))
+
+  ;; Write up to three BLOB alignment bytes after the raw string data.
+  (def- pad-strs! ((n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= n 0) sb (pad-strs! (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Assemble AMBC from pre-encoded pools and code, then seal the exact bytes with SHA-256.
+  (def bc-assemble ((m fe/MirMod) (bs BcPoolBytes) (cfs (pvec CompiledFn))) -> BcResult
+    (let* ((nf (pvec-len cfs))
+           (nw (sum-code-words cfs 0 nf 0))
+           (raw (bcpoolbytes-str-raw bs))
+           (raw-len (len raw))
+           (pad (fxand (fx- 0 raw-len) 3))
+           (desc (fe/mirmod-schema-desc m))
+           (consts (bcpoolbytes-consts bs))
+           (offs (bcpoolbytes-str-offs bs))
+           (total (+ 88 (len consts) (len offs) raw-len pad (* nf 12) (* nw 4) (len desc))))
+      (cond
+        ((or (< nw 1) (> nw 524288)) (BcErr (p/AM-ERR-VERIFY) "code_words out of range 1..524288"))
+        ((> total 4194304) (BcErr (p/AM-ERR-VERIFY) "AMBC module exceeds 4 MiB"))
+        ((> raw-len 2097152) (BcErr (p/AM-ERR-VERIFY) "AMBC string pool exceeds 2 MiB"))
+        (t
+         (let* (((s1 !strbuf) (strbuf-push-str! (enc-header! m bs nf nw total (strbuf-new (- total 32))) consts))
+                ((s2 !strbuf) (strbuf-push-u32! s1 raw-len))
+                ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 offs) raw))
+                ((s4 !strbuf) (enc-code! cfs 0 nf (enc-fn-table! cfs 0 nf 0 (pad-strs! pad s3))))
+                (pre-hash (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! s4 (len desc)) desc))))
+           (BcOk (cat pre-hash (bc-sha256 pre-hash))))))))
+
+  ;; Compile checked MIR using fresh pools, preserving first-use bytecode layout.
+  (def bc-emit ((m fe/MirMod)) -> BcResult
+    (match (bc-compile-functions m)
+      ((res/Err ep) (BcErr (car ep) (cdr ep)))
+      ((res/Ok pr) (bc-assemble m (bc-pack-pools (bc-empty-pool-bytes) (cdr pr)) (car pr)))))
+
+  ;; Convenience entrypoint compiling Touch Pure Profile source directly to AMBC v1 bytes.
+  (def bc-compile-src ((src str)) -> BcResult
+    (match (fe/fe-compile src)
+      ((fe/FeErr code msg) (BcErr code msg))
+      ((fe/FeOk mir) (bc-emit mir)))))

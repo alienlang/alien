@@ -1,0 +1,256 @@
+;;; lib/browser/aml_sexp.aln -- Pure zero-interning S-expression lexer & AST reader for Alien Markup Language (.aml)
+;;; 100% pure (--caps none --strict-types), zero !dyn. Never calls try-parse-lisp and never interns symbols
+;;; into Alien's global symbol table, preventing hostile-document symbol-table leaks.
+
+(module browser.aml_sexp
+  (export SxVal SxAtom SxStr SxInt SxList
+          sx-parse sx-is-atom? sx-atom-str sx-is-str? sx-str-val sx-is-int? sx-int-val
+          sx-is-list? sx-list-vals)
+
+  (import result :as res)
+  (import unicode :as uc)
+  (import browser.limits :as lim)
+
+  ;; Zero-interning S-expression node ADT: atoms/keywords/colors/units are plain strings (never symbols).
+  (data SxVal
+    (SxAtom (s str))
+    (SxStr (s str))
+    (SxInt (v i64))
+    (SxList (xs (list SxVal))))
+
+  ;; Internal parse step result carrying value, next byte offset, and cumulative atom/node count.
+  (struct ParseStep (val SxVal) (pos i64) (nodes i64))
+
+  ;; Internal list-loop result.
+  (struct ListStep (xs (list SxVal)) (pos i64) (nodes i64))
+
+  ;; Internal string-scan result.
+  (struct StrStep (s str) (pos i64))
+
+  ;; Accessor helpers.
+  (def sx-is-atom? ((v SxVal)) -> bool (match v ((SxAtom _) t) (_ nil)))
+  (def sx-atom-str ((v SxVal)) -> str (match v ((SxAtom s) s) (_ "")))
+  (def sx-is-str? ((v SxVal)) -> bool (match v ((SxStr _) t) (_ nil)))
+  (def sx-str-val ((v SxVal)) -> str (match v ((SxStr s) s) (_ "")))
+  (def sx-is-int? ((v SxVal)) -> bool (match v ((SxInt _) t) (_ nil)))
+  (def sx-int-val ((v SxVal)) -> i64 (match v ((SxInt x) x) (_ 0)))
+  (def sx-is-list? ((v SxVal)) -> bool (match v ((SxList _) t) (_ nil)))
+  (def sx-list-vals ((v SxVal)) -> (list SxVal) (match v ((SxList xs) xs) (_ nil)))
+
+  ;; Check whether a byte is ASCII whitespace.
+  (def- ws-byte? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Check whether a byte terminates an unquoted atom.
+  (def- delim-byte? ((b i64)) -> bool
+    (or (ws-byte? b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+  ;; Scan for NUL bytes (0x00) in input buffer using SIMD `bytes-find-byte`.
+  (def- has-nul? ((s str) (_i i64) (_n i64)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Skip whitespace and ';' line comments.
+  (def- skip-ws-cmt ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((ws-byte? b) (skip-ws-cmt s (fx+ i 1) n))
+          ((fx= b 59) (skip-to-eol s (fx+ i 1) n))
+          (t i)))))
+
+  ;; Skip until newline or EOF.
+  (def- skip-to-eol ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 10) (skip-ws-cmt s (fx+ i 1) n))
+      (t (skip-to-eol s (fx+ i 1) n))))
+
+  ;; Decode a hex digit byte into 0..15, or -1 if invalid.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
+      (t -1)))
+
+  ;; Push a UTF-8 encoded Unicode scalar value into !strbuf.
+  (def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((<= cp 127) (strbuf-push-byte! sb cp))
+      ((<= cp 2047)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+         (strbuf-push-byte! sb1 (fxor 128 (fxand cp 63)))))
+      ((<= cp 65535)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
+      (t
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 12) 63))))
+              ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
+
+  ;; Parse \u{HEX} escape starting at first hex digit after '{'; returns Ok((pair cp next-pos)).
+  (def- parse-u-escape ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= i n)
+      (res/Err "ERR_SYNTAX: unterminated \\u{...} escape")
+      (let ((b (byte s i)))
+        (if (fx= b 125)
+          (if (or (= cnt 0) (> acc 1114111) (= acc 0) (and (>= acc 55296) (<= acc 57343)))
+            (res/Err "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
+            (res/Ok (cons acc (fx+ i 1))))
+          (let ((hv (hex-val b)))
+            (if (or (< hv 0) (>= cnt 6))
+              (res/Err "ERR_SYNTAX: invalid hex digit in \\u{...}")
+              (parse-u-escape s (fx+ i 1) n (+ (* acc 16) hv) (+ cnt 1))))))))
+
+  ;; Scan a double-quoted UTF-8 string literal with bounded max length.
+  (def- read-str-loop ((s str) (i i64) (n i64) (sb !strbuf) (out-len i64) (max-len i64)) -> (res/Result StrStep str)
+    (cond
+      ((fx>= i n) (res/Err "ERR_SYNTAX: unterminated string literal"))
+      ((> out-len max-len) (res/Err "ERR_LIMIT: string literal exceeds limit"))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 34) (res/Ok (make-strstep (strbuf-to-str sb) (fx+ i 1))))
+           ((fx= b 92)
+            (if (fx>= (fx+ i 1) n)
+              (res/Err "ERR_SYNTAX: dangling escape in string")
+              (let ((e (byte s (fx+ i 1))))
+                (cond
+                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) (+ out-len 1) max-len))
+                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) (+ out-len 1) max-len))
+                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) (+ out-len 1) max-len))
+                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) (+ out-len 1) max-len))
+                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) (+ out-len 1) max-len))
+                  ((and (fx= e 117) (< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 123))
+                   (match (parse-u-escape s (fx+ i 3) n 0 0)
+                     ((res/Err err) (res/Err err))
+                     ((res/Ok pr)
+                      (read-str-loop s (cdr pr) n (push-utf8-cp! sb (car pr)) (+ out-len 4) max-len))))
+                  (t (res/Err "ERR_SYNTAX: unsupported string escape"))))))
+           (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) (+ out-len 1) max-len)))))))
+
+  ;; Bounded single-byte scan strictly within `[i, end)` (never scans past closing quote `q`!).
+  (def- find-byte-bounded ((s str) (i i64) (end i64) (ch i64)) -> i64
+    (cond ((fx>= i end) -1) ((fx= (byte s i) ch) i) (t (find-byte-bounded s (fx+ i 1) end ch))))
+
+  ;; Fast zero-strbuf string literal reader: O(n) worst-case even with a trailing backslash in a comment!
+  (def- read-str-fast ((s str) (i i64) (n i64) (max-len i64) (no-bs? bool)) -> (res/Result StrStep str)
+    (let ((q (bytes-find-byte s i 34)))
+      (if (fx< q 0)
+        (res/Err "ERR_SYNTAX: unterminated string literal")
+        (if no-bs?
+          (if (fx> (fx- q i) max-len)
+            (res/Err "ERR_LIMIT: string literal exceeds limit")
+            (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
+          (let ((bs (find-byte-bounded s i q 92)))
+            (if (fx< bs 0)
+              (if (fx> (fx- q i) max-len)
+                (res/Err "ERR_LIMIT: string literal exceeds limit")
+                (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
+              (let ((pre (fx- bs i)))
+                (if (fx> pre max-len)
+                  (res/Err "ERR_LIMIT: string literal exceeds limit")
+                  (let (((sb0 !strbuf) (if (fx> pre 0) (strbuf-push-str! (strbuf-new (fx+ pre 32)) (sub s i bs)) (strbuf-new 32))))
+                    (read-str-loop s bs n sb0 pre max-len))))))))))
+
+  ;; Scan end index of an unquoted atom.
+  (def- scan-atom-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((delim-byte? (byte s i)) i)
+      (t (scan-atom-end s (fx+ i 1) n))))
+
+  ;; Try parsing an atom slice as an exact signed decimal integer inside 59-bit range; returns (pair ok val).
+  (def- try-parse-int-loop ((s str) (i i64) (end i64) (acc i64) (neg bool)) -> (pair bool i64)
+    (if (fx>= i end)
+      (cons t (if neg (- 0 acc) acc))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 48) (fx> b 57)) (cons nil 0))
+          ((> acc 28823037615171174) (cons nil 0))
+          (t
+           (let ((nxt (+ (* acc 10) (fx- b 48))))
+             (if (> nxt 288230376151711743)
+               (cons nil 0)
+               (try-parse-int-loop s (fx+ i 1) end nxt neg))))))))
+
+  ;; Parse atom directly from slice s[i, end) without allocating a substring for integer atoms.
+  (def- parse-atom-slice ((s str) (i i64) (end i64)) -> SxVal
+    (let ((tn (fx- end i)))
+      (if (fx= tn 0)
+        (SxAtom "")
+        (let ((b0 (byte s i)))
+          (cond
+            ((and (fx= b0 45) (fx> tn 1))
+             (let ((r (try-parse-int-loop s (fx+ i 1) end 0 t)))
+               (if (car r) (SxInt (cdr r)) (SxAtom (sub s i end)))))
+            ((and (fx>= b0 48) (fx<= b0 57))
+             (let ((r (try-parse-int-loop s i end 0 nil)))
+               (if (car r) (SxInt (cdr r)) (SxAtom (sub s i end)))))
+            (t (SxAtom (sub s i end))))))))
+
+  ;; Parse a single S-expression form with strict depth and node-count caps.
+  (def- parse-form ((s str) (i0 i64) (n i64) (depth i64) (max-depth i64) (nodes i64) (max-nodes i64) (max-str i64) (no-bs? bool))
+      -> (res/Result ParseStep str)
+    (let ((i (skip-ws-cmt s i0 n)))
+      (cond
+        ((fx>= i n) (res/Err "ERR_SYNTAX: unexpected EOF"))
+        ((fx> depth max-depth) (res/Err "ERR_LIMIT: S-expression depth exceeds max_depth"))
+        ((fx>= nodes max-nodes) (res/Err "ERR_LIMIT: S-expression token/node count exceeds limit"))
+        (t
+         (let ((b (byte s i)))
+           (cond
+             ((fx= b 41) (res/Err "ERR_SYNTAX: unexpected ')'"))
+             ((fx= b 34)
+              (match (read-str-fast s (fx+ i 1) n max-str no-bs?)
+                ((res/Err e) (res/Err e))
+                ((res/Ok st) (res/Ok (make-parsestep (SxStr (strstep-s st)) (strstep-pos st) (fx+ nodes 1))))))
+             ((fx= b 40)
+              (match (parse-list s (fx+ i 1) n (fx+ depth 1) max-depth (fx+ nodes 1) max-nodes max-str no-bs? nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ls) (res/Ok (make-parsestep (SxList (liststep-xs ls)) (liststep-pos ls) (liststep-nodes ls))))))
+             (t
+              (let ((end (scan-atom-end s i n)))
+                (if (fx> (fx- end i) 128)
+                  (res/Err "ERR_LIMIT: atom exceeds 128 bytes")
+                  (res/Ok (make-parsestep (parse-atom-slice s i end) end (fx+ nodes 1))))))))))))
+
+  ;; Parse elements of a parenthesized list until ')'.
+  (def- parse-list ((s str) (i0 i64) (n i64) (depth i64) (max-depth i64) (nodes i64) (max-nodes i64) (max-str i64)
+                    (no-bs? bool) (acc (list SxVal))) -> (res/Result ListStep str)
+    (let ((i (skip-ws-cmt s i0 n)))
+      (cond
+        ((fx>= i n) (res/Err "ERR_SYNTAX: unterminated '('"))
+        ((fx= (byte s i) 41) (res/Ok (make-liststep (reverse acc) (fx+ i 1) nodes)))
+        (t
+         (match (parse-form s i n depth max-depth nodes max-nodes max-str no-bs?)
+           ((res/Err e) (res/Err e))
+           ((res/Ok st)
+            (parse-list s (parsestep-pos st) n depth max-depth (parsestep-nodes st) max-nodes max-str
+                        no-bs? (cons (parsestep-val st) acc))))))))
+
+  ;; Parse a single top-level .aml S-expression with full UTF-8, zero-NUL, zero-trailing-garbage, and budget checks.
+  (def sx-parse ((src str) (limits lim/BrowserLimits)) -> (res/Result SxVal str)
+    (let* ((l (lim/browser-clamp-limits limits))
+           (n (len src))
+           (max-bytes (lim/browserlimits-max-doc-bytes l))
+           (max-depth (lim/browserlimits-max-depth l))
+           (max-toks (fx* (lim/browserlimits-max-nodes l) 16))
+           (max-str (lim/browserlimits-max-string-bytes l)))
+      (cond
+        ((fx= n 0) (res/Err "ERR_SYNTAX: empty document"))
+        ((fx> n max-bytes) (res/Err "ERR_LIMIT: document exceeds max_doc_bytes"))
+        ((has-nul? src 0 n) (res/Err "ERR_SYNTAX: NUL byte rejected"))
+        ((not (uc/utf8-valid? src)) (res/Err "ERR_UTF8: invalid UTF-8 in .aml document"))
+        (t
+         (let ((no-bs? (fx< (bytes-find-byte src 0 92) 0)))
+           (match (parse-form src 0 n 1 max-depth 0 max-toks max-str no-bs?)
+             ((res/Err e) (res/Err e))
+             ((res/Ok st)
+              (let ((tail (skip-ws-cmt src (parsestep-pos st) n)))
+                (if (fx< tail n)
+                  (res/Err "ERR_SYNTAX: trailing tokens after top-level (aml ...) form")
+                  (res/Ok (parsestep-val st))))))))))))

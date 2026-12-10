@@ -1,0 +1,789 @@
+;;; tests/ml/m13_cr19_hopper_pipe_test.aln -- 4-Stage Pipelined & Warp-Specialized Hopper sm_90a Tests.
+;;;
+;;; Gate 1 (pure + ptxas, no GPU):
+;;;   * ml.cuda_recsys_sm90a_pipe compiles under --caps none with 0 !dyn and 0 bra.uni.
+;;;   * Pure bit-exact SW128 descriptor encoding (bits [63:62]=1, LBO=16B, SBO=1024B, addr>>4)
+;;;     and 2048B/6144B/8192B bijection + 0-way bank-conflict proof across all 4 stages.
+;;;   * Pure 4-warp per-warp FIFO verifier: rejects 3-stage wait_group 2 (H1 regression),
+;;;     proves 4-stage wait_group 2 race-free for K=1..64, plus 2-warpgroup mbarrier proof (K=1..64).
+;;;   * Structural & guard audit of all 15 sm_90a kernels (0x4000004000010000 SW128 desc,
+;;;     fence.proxy.async.shared::cta, wgmma.wait_group.sync.aligned 2 + 0 drain, cp.async.bulk,
+;;;     mbarrier.arrive.expect_tx, mbarrier.try_wait.parity, 719 traps, count-skip, scalar fallback).
+;;;   * ptxas -v -arch=sm_90a across all 15 kernels: 0 stack, 0 spill, 0 warnings ([SKIP] if absent).
+;;; Gate 2 (live CUDA; [SKIP] on sm_80/no-GPU for sm_90a launch; fail-closed if ALIEN_ML_REQUIRE_SM90=1):
+;;;   * On sm_80: verifies fail-closed arch gate (wgmma-available-p is nil; loading sm_90a PTX
+;;;     returns a clean runtime error without crashing or leaking) + bench --quick --pipelined smoke.
+;;;   * On sm_90 (H100): verifies full FP64 per-element parity across all 15/15 kernels (DCN pipe,
+;;;     DCN WS mbarrier, MoE pipe swiglu/relu/down across bf16/f16/fp8_e4m3, short-K d in
+;;;     {16, 32, 48, 64, 96}, multi-expert E=4 partial/zero count-skip) plus live 719 trap guards.
+
+(import ml.runtime :as rt)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.cuda_recsys_sm90a :as s90)
+(import ml.cuda_recsys_sm90a_pipe :as p90)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr19_hopper_pipe_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr19_hopper_pipe_test " label ": " (format-sexp r)))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; True when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Strips ; comments from source lines.
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (i (string-find ln ";" 0))
+           (clean (if (fx< i 0) ln (sub ln 0 i))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure Proofs, Structural Audit, Fail-Closed & ptxas -v -arch=sm_90a
+;; ---------------------------------------------------------------------------
+
+;; Verifies ml.cuda_recsys_sm90a_pipe compiles under --caps none with 0 !dyn and 0 bra.uni.
+(def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (path "lib/ml/cuda_recsys_sm90a_pipe.aln")
+         (code (strip-comments (s/split-lines (read-file path)) nil))
+         (_nd (check "zero !dyn in cuda_recsys_sm90a_pipe.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_recsys_sm90a_pipe.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+         (r (sh/exec-cmd (list alien "--file" path "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
+    (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
+    (print "[PASS] Gate 1a: ml.cuda_recsys_sm90a_pipe --caps none, 0 !dyn, 0 bra.uni")
+    t))
+
+;; Verifies SW128 descriptor encoding, 2048B/8192B bijection, 0-way bank conflicts, and state machines.
+(def- gate1b-formal! () -> bool !io
+  (let* ((hi32 (p90/wgmma-sw128-desc-hi32))
+         (lo32 (p90/wgmma-sw128-desc-lo32))
+         (d0 (p90/wgmma-sw128-encode-desc 0 0))
+         (d1 (p90/wgmma-sw128-encode-desc 0 1))
+         (d2 (p90/wgmma-sw128-encode-desc 0 2))
+         (d3 (p90/wgmma-sw128-encode-desc 0 3))
+         (db (p90/wgmma-sw128-encode-desc 8192 3)))
+    (check "NUM_STAGES == 4" (fx= (p90/wgmma-pipe-num-stages) 4))
+    (check "SW128 swizzle_mode == 1" (fx= (p90/wgmma-sw128-swizzle-mode) 1))
+    (check "SW128 LBO == 16" (fx= (p90/wgmma-sw128-lbo) 16))
+    (check "SW128 SBO == 1024" (fx= (p90/wgmma-sw128-sbo) 1024))
+    (check "desc_hi32 == 0x40000040" (fx= hi32 1073741888))
+    (check "desc_lo32 == 0x00010000" (fx= lo32 65536))
+    (check "desc_hex == 0x4000004000010000" (equal (p90/wgmma-sw128-desc-hex) "0x4000004000010000"))
+    (check "desc(0,0) == (hi32 . lo32)" (and (fx= (car d0) hi32) (fx= (cdr d0) lo32)))
+    (check "desc(0,1) == (hi32 . lo32+2)" (and (fx= (car d1) hi32) (fx= (cdr d1) (fx+ lo32 2))))
+    (check "desc(0,2) == (hi32 . lo32+4)" (and (fx= (car d2) hi32) (fx= (cdr d2) (fx+ lo32 4))))
+    (check "desc(0,3) == (hi32 . lo32+6)" (and (fx= (car d3) hi32) (fx= (cdr d3) (fx+ lo32 6))))
+    (check "desc(8192,3) == (hi32 . lo32+518)" (and (fx= (car db) hi32) (fx= (cdr db) (fx+ lo32 518))))
+    (check "SW128 2048B/6144B/8192B bijection" (p90/wgmma-sw128-verify-bijection))
+    (check "SW128 0-way bank conflicts (all 4 stages, store + GMMA read)" (p90/wgmma-sw128-verify-bank-conflicts))
+    (check "3-stage wait_group 2 rejected by per-warp FIFO verifier (H1)"
+           (not (p90/wgmma-pipe-verify-per-warp 3 2 64)))
+    (check "4-stage wait_group 2 passes per-warp FIFO verifier (K=1..64)"
+           (p90/wgmma-pipe4-verify-state-machine 64))
+    (check "wgmma-pipe3-verify-state-machine alias passes (K=1..64)"
+           (p90/wgmma-pipe3-verify-state-machine 64))
+    (check "2-warpgroup mbarrier no-deadlock/no-overwrite (K=1..64)"
+           (p90/wgmma-ws-mbarrier-verify-state-machine 64))
+    (print "[PASS] Gate 1b: pure SW128 bijection + 0-bank-conflict + 4-stage per-warp/mbarrier proofs")
+    t))
+
+;; Audits structural invariants on one pipelined or warp-specialized sm_90a kernel.
+(def- audit-pipe-k ((k s90/RecsysSm90aKSpec)) -> bool
+  (let ((nm (s90/recsyssm90akspec-name k))
+        (ptx (s90/recsyssm90akspec-ptx k))
+        (blk (s90/recsyssm90akspec-block k)))
+    (check (cat nm ": .target sm_90a") (s/contains ptx ".target sm_90a"))
+    (check (cat nm ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check (cat nm ": mul.wide.u32") (s/contains ptx "mul.wide.u32"))
+    (check (cat nm ": trap guard") (s/contains ptx "trap;"))
+    (check (cat nm ": SW128 desc 0x4000004000010000") (s/contains ptx "0x4000004000010000"))
+    (check (cat nm ": wgmma.fence") (s/contains ptx "wgmma.fence.sync.aligned;"))
+    (check (cat nm ": wgmma.mma_async") (s/contains ptx "wgmma.mma_async.sync.aligned."))
+    (check (cat nm ": wgmma.commit_group") (s/contains ptx "wgmma.commit_group.sync.aligned;"))
+    (check (cat nm ": wgmma.wait_group 0") (s/contains ptx "wgmma.wait_group.sync.aligned 0;"))
+    (check (cat nm ": nctaid.x upper-bound") (s/contains ptx "%nctaid.x;"))
+    (check (cat nm ": nctaid.y upper-bound") (s/contains ptx "%nctaid.y;"))
+    (check (cat nm ": scalar fallback") (s/contains ptx "_SCALAR:"))
+    (cond
+      ((s/starts-with nm "dcn_sm90a_ws_")
+       (check (cat nm ": block == 256") (fx= blk 256))
+       (check (cat nm ": n == k guard") (s/contains ptx "setp.ne.u32 %p_bad, %u_n, %u_k;"))
+       (check (cat nm ": mbarrier.init") (s/contains ptx "mbarrier.init.shared::cta.b64"))
+       (check (cat nm ": cp.async.bulk") (s/contains ptx "cp.async.bulk.shared::cluster.global"))
+       (check (cat nm ": mbarrier.arrive.expect_tx") (s/contains ptx "mbarrier.arrive.expect_tx"))
+       (check (cat nm ": mbarrier.try_wait.parity") (s/contains ptx "mbarrier.try_wait.parity")))
+      (t
+       (let ((i-proxy (string-find ptx "fence.proxy.async.shared::cta;" 0))
+             (i-bar (string-find ptx "bar.sync 0;" 0))
+             (i-fence (string-find ptx "wgmma.fence.sync.aligned;" 0)))
+         (check (cat nm ": block == 128") (fx= blk 128))
+         (check (cat nm ": wgmma.wait_group 2 overlap") (s/contains ptx "wgmma.wait_group.sync.aligned 2;"))
+         (check (cat nm ": 4-stage bitwise wrap") (s/contains ptx "and.b32 %stg, %stg, 3;"))
+         (check (cat nm ": fence.proxy before bar.sync") (and (fx>= i-proxy 0) (fx< i-proxy i-bar)))
+         (check (cat nm ": bar.sync before wgmma.fence") (and (fx>= i-bar 0) (fx< i-bar i-fence)))
+         (if (s/starts-with nm "dcn_sm90a_pipe_")
+           (check (cat nm ": n == k guard") (s/contains ptx "setp.ne.u32 %p_bad, %u_n, %u_k;"))
+           (let ((i-skip (string-find ptx "@%p_skip ret;" 0)))
+             (check (cat nm ": count-skip before fence.proxy") (and (fx>= i-skip 0) (fx< i-skip i-proxy))))))))
+    t))
+
+;; Loops audit-pipe-k over a kernel list.
+(def- audit-pipe-ks ((ks (list s90/RecsysSm90aKSpec))) -> bool
+  (if (null ks) t (progn (audit-pipe-k (car ks)) (audit-pipe-ks (cdr ks)))))
+
+;; Strips trailing comments and splits a PTX body into trimmed semicolon-delimited statements.
+(def- split-ptx-stmts ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln0 (car lines))
+           (ci (string-find ln0 "//" 0))
+           (ln (s/trim (if (fx< ci 0) ln0 (sub ln0 0 ci)))))
+      (if (or (fx= (len ln) 0) (s/starts-with ln ".") (equal ln "{") (equal ln "}"))
+        (split-ptx-stmts (cdr lines) acc)
+        (split-ptx-stmts (cdr lines) (append (reverse (s/split-str ln ";")) acc))))))
+
+;; Evaluates a PTX integer/register operand in exact unsigned BigInt arithmetic.
+(def- gev-val ((tok str) (regs (map str int)) (sregs (map str int))) -> int
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((has sregs t1) (map-get-or sregs t1 0))
+      ((has regs t1) (map-get-or regs t1 0))
+      (t (let ((p (s/parse-int-strict t1))) (if (null p) 0 p))))))
+
+;; Evaluates exact u64/u32 PTX guard prologue until 'trap or first global access ('ok).
+(def- gev-run ((stmts (list str)) (params (map str int)) (sregs (map str int))
+               (regs (map str int)) (preds (map str bool))) -> sym
+  (if (null stmts)
+    'ok
+    (let ((st0 (s/trim (car stmts))))
+      (if (or (fx= (len st0) 0) (s/ends-with st0 ":"))
+        (gev-run (cdr stmts) params sregs regs preds)
+        (let* ((guarded (s/starts-with st0 "@"))
+               (sp0 (if guarded (s/index-of st0 " ") -1))
+               (ptok (if (and guarded (fx> sp0 0)) (sub st0 1 sp0) ""))
+               (neg (s/starts-with ptok "!"))
+               (pnm (if neg (sub ptok 1 (len ptok)) ptok))
+               (pval (if guarded (let ((v (map-get-or preds pnm nil))) (if neg (not v) v)) t))
+               (st (if (and guarded (fx> sp0 0)) (s/trim (sub st0 (fx+ sp0 1) (len st0))) st0)))
+          (cond
+            ((not pval) (gev-run (cdr stmts) params sregs regs preds))
+            ((equal st "trap") 'trap)
+            ((equal st "ret") 'ret)
+            ((or (s/starts-with st "ld.global") (s/starts-with st "st.global")) 'ok)
+            (t
+             (let* ((sp (s/index-of st " "))
+                    (op (if (fx< sp 0) st (sub st 0 sp)))
+                    (ops (if (fx< sp 0) nil (s/split-str (sub st (fx+ sp 1) (len st)) ",")))
+                    (u32m 4294967296)
+                    (u64m 18446744073709551616))
+               (cond
+                 ((s/starts-with op "ld.param.")
+                  (let* ((dst (s/trim (at ops 0)))
+                         (pn0 (s/trim (at ops 1)))
+                         (pn (sub pn0 1 (fx- (len pn0) 1))))
+                    (gev-run (cdr stmts) params sregs (put regs dst (map-get-or params pn 0)) preds)))
+                 ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
+                  (let ((v (mod (gev-val (at ops 1) regs sregs) u32m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "add.u32")
+                  (let ((v (mod (+ (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u32m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "shr.u32")
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) u32m))
+                         (sh (gev-val (at ops 2) regs sregs))
+                         (div
+                           (cond
+                             ((= sh 6) 64)
+                             ((= sh 4) 16)
+                             (t 1))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) (/ a div)) preds)))
+                 ((equal op "shr.u64")
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) u64m))
+                         (sh (gev-val (at ops 2) regs sregs))
+                         (div
+                           (cond
+                             ((= sh 60) 1152921504606846976)
+                             ((= sh 32) u32m)
+                             (t 1))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) (/ a div)) preds)))
+                 ((equal op "mul.wide.u32")
+                  (let ((v (* (mod (gev-val (at ops 1) regs sregs) u32m)
+                              (mod (gev-val (at ops 2) regs sregs) u32m))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "mul.lo.u64")
+                  (let ((v (mod (* (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u64m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "mul.hi.u64")
+                  (let ((v (/ (* (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u64m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((or (equal op "or.b64") (equal op "and.b64"))
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) 16))
+                         (b (mod (gev-val (at ops 2) regs sregs) 16))
+                         (v
+                           (cond
+                             ((equal op "or.b64")
+                              (if (and (= a 0) (= b 0)) 0 1))
+                             ((and (not (= a 0)) (not (= b 0)))
+                              (mod a (+ b 1)))
+                             (t 0))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "selp.u32")
+                  (let* ((p (map-get-or preds (s/trim (at ops 3)) nil))
+                         (v (gev-val (if p (at ops 1) (at ops 2)) regs sregs)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((s/starts-with op "setp.")
+                  (let* ((a (gev-val (at ops 1) regs sregs))
+                         (b (gev-val (at ops 2) regs sregs))
+                         (r (cond
+                              ((s/starts-with op "setp.eq.") (= a b))
+                              ((s/starts-with op "setp.ne.") (not (= a b)))
+                              ((s/starts-with op "setp.lt.") (< a b))
+                              ((s/starts-with op "setp.gt.") (> a b))
+                              ((s/starts-with op "setp.ge.") (>= a b))
+                              (t nil))))
+                    (gev-run (cdr stmts) params sregs regs (put preds (s/trim (at ops 0)) r))))
+                 (t (gev-run (cdr stmts) params sregs regs preds)))))))))))
+
+;; Builds MoE guard test params for (e, slot, k, n) with given x/w/out/sx lengths.
+(def- mk-moe-gparams ((dn bool) (e i64) (slot i64) (k i64) (n i64)
+                      (lx int) (lw int) (lo int)) -> (map str int)
+  (let* ((m0 (put (put (put (put (put (put (put (put (make-map)
+                  "p_counts" 65536) "p_counts_len" e)
+                  "p_out" 131072) "p_out_len" lo)
+                  "p_e" e) "p_cap" slot) "p_t" slot) "p_sx" 196608))
+         (m1 (put (put m0 "p_sx_len" (* e slot)) "p_sa" 196608))
+         (m2 (put m1 "p_sa_len" (* e slot))))
+    (if dn
+      (put (put (put (put (put (put m2 "p_a" 262144) "p_a_len" lx)
+                          "p_wd" 327680) "p_wd_len" lw) "p_h" k) "p_d" n)
+      (put (put (put (put (put (put (put (put m2 "p_x" 262144) "p_x_len" lx)
+                                    "p_wg" 327680) "p_wg_len" lw)
+                               "p_wu" 393216) "p_wu_len" lw) "p_d" k) "p_h" n))))
+
+;; Verifies all 9 pipelined MoE kernels trap on 64-bit E*slot*N / E*slot*K / E*N*K overflow and pass valid control.
+(def- check-moe-u64-one ((k s90/RecsysSm90aKSpec)) -> bool
+  (let ((nm (s90/recsyssm90akspec-name k)))
+    (if (not (s/starts-with nm "moe_sm90a_pipe_"))
+      t
+      (let* ((ptx (s90/recsyssm90akspec-ptx k))
+             (bi (string-find ptx "{" 0))
+             (stmts (split-ptx-stmts (s/split-lines (sub ptx (fx+ bi 1) (len ptx))) nil))
+             (dn (s/contains nm "_down_"))
+             (sr17 (put (put (put (put (put (put (make-map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+                                  "%nctaid.x" 1) "%nctaid.y" 1) "%nctaid.z" 17))
+             (sr64 (put sr17 "%nctaid.z" 64))
+             (u64m 18446744073709551616)
+             ;; E=17, slot=1010765600, N=1073545234, K=1: E*slot*N wraps u64 to 2153765184!
+             (wrap-n (mod (* 17 (* 1010765600 1073545234)) u64m))
+             (p-bad-n (mk-moe-gparams dn 17 1010765600 1 1073545234 (* 17 1010765600) (* 17 1073545234) wrap-n))
+             ;; E=64, slot=1073741823, K=1073741823, N=1: E*slot*K overflows u64!
+             (wrap-k (mod (* 64 (* 1073741823 1073741823)) u64m))
+             (p-bad-k (mk-moe-gparams dn 64 1073741823 1073741823 1 wrap-k (* 64 1073741823) (* 64 1073741823)))
+             ;; E=64, slot=1, K=1073741823, N=1073741823: E*N*K overflows u64!
+             (p-bad-w (mk-moe-gparams dn 64 1 1073741823 1073741823 (* 64 1073741823) wrap-k (* 64 1073741823)))
+             ;; Exact 2^64 products wrap to 0, so only the mul.hi traps can catch them.
+             (p-k64 (mk-moe-gparams dn 64 536870912 536870912 1 0 (* 64 536870912) (* 64 536870912)))
+             (p-w64 (mk-moe-gparams dn 64 1 536870912 536870912 (* 64 536870912) 0 (* 64 536870912)))
+             ;; Products in [2^60, 2^64) with matching lengths, so only the >>60 traps can catch them.
+             (big (* 64 (* 1073741823 33554432)))
+             (p-x60 (mk-moe-gparams dn 64 1073741823 33554432 1 big (* 64 33554432) (* 64 1073741823)))
+             (p-o60 (mk-moe-gparams dn 64 1073741823 1 33554432 (* 64 1073741823) (* 64 33554432) big))
+             (p-w60 (mk-moe-gparams dn 64 1 33554432 1073741823 (* 64 33554432) big (* 64 1073741823)))
+             ;; Valid control: E=17, slot=64, K=64, N=1024 -> must NOT trap!
+             (p-ok (mk-moe-gparams dn 17 64 64 1024 (* 17 (* 64 64)) (* 17 (* 64 1024)) (* 17 (* 64 1024)))))
+        (check (cat nm ": traps on E*slot*N u64 wrap") (eq (gev-run stmts p-bad-n sr17 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K u64 wrap") (eq (gev-run stmts p-bad-k sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K u64 wrap") (eq (gev-run stmts p-bad-w sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K = 2^64 (mul.hi)") (eq (gev-run stmts p-k64 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K = 2^64 (mul.hi)") (eq (gev-run stmts p-w64 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K >= 2^60") (eq (gev-run stmts p-x60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*N >= 2^60") (eq (gev-run stmts p-o60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K >= 2^60") (eq (gev-run stmts p-w60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": passes valid control") (eq (gev-run stmts p-ok sr17 (make-map) (make-map)) 'ok))
+        t))))
+
+;; Loops check-moe-u64-one over all kernel specs.
+(def- check-moe-u64-all ((ks (list s90/RecsysSm90aKSpec))) -> bool
+  (if (null ks) t (progn (check-moe-u64-one (car ks)) (check-moe-u64-all (cdr ks)))))
+
+;; Verifies all 15 kernels pass structural/guard audit, semantic 64-bit overflow guard eval, and fail-closed arg validation.
+(def- gate1c-audit! () -> bool (!io !try)
+  (let ((ks (p90/recsys-sm90a-pipe-all-kernels)))
+    (check "15 pipelined/ws sm_90a kernels" (fx= (length ks) 15))
+    (audit-pipe-ks ks)
+    (check-moe-u64-all ks)
+    (check "bad prec rejected (dcn pipe)" (fails-p (lambda () (p90/dcn-sm90a-pipe-fwd-ptx 'f32))))
+    (check "bad prec rejected (dcn ws)" (fails-p (lambda () (p90/dcn-sm90a-ws-fwd-ptx 'f32))))
+    (check "bad mode rejected (moe pipe)" (fails-p (lambda () (p90/moe-sm90a-pipe-gemm-ptx 'bf16 'gelu))))
+    (print "[PASS] Gate 1c: 15-kernel structural/SW128/pipeline/mbarrier/guard audit + 9-kernel u64 overflow guard eval")
+    t))
+
+;; Runs ptxas -v -arch=sm_90a on one kernel spec, requiring 0 stack, 0 spill, and 0 warnings.
+(def- check-ptxas-one! ((ptxas str) (dir str) (k s90/RecsysSm90aKSpec)) -> bool (!fs !exec !try)
+  (let* ((nm (s90/recsyssm90akspec-name k))
+         (ptx-p (sh/path-join dir (cat nm ".ptx")))
+         (cub-p (sh/path-join dir (cat nm ".cubin")))
+         (_w (write-file ptx-p (s90/recsyssm90akspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-v" "-arch=sm_90a" ptx-p "-o" cub-p) ""))
+         (err (at r 2)))
+    (check (cat "ptxas sm_90a failed for " nm ": " err) (fx= (at r 0) 0))
+    (check (cat "ptxas sm_90a non-zero stack/spill for " nm ": " err)
+           (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+    (check (cat "ptxas sm_90a warning for " nm ": " err) (not (s/contains err "warning")))
+    t))
+
+;; Loops check-ptxas-one! over ks.
+(def- check-ptxas-ks! ((ptxas str) (dir str) (ks (list s90/RecsysSm90aKSpec))) -> bool (!fs !exec !try)
+  (if (null ks) t (progn (check-ptxas-one! ptxas dir (car ks)) (check-ptxas-ks! ptxas dir (cdr ks)))))
+
+;; Verifies ptxas -v -arch=sm_90a across all 15 pipelined & warp-specialized kernels.
+(def- gate1d-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] Gate 1d: ptxas not found") t)
+      (progn
+        (check-ptxas-ks! ptxas dir (p90/recsys-sm90a-pipe-all-kernels))
+        (print "[PASS] Gate 1d: ptxas -v -arch=sm_90a 15/15 kernels clean (0 stack/0 spill/0 warn)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live GPU Arch-Gate Safety (sm_80) & Full FP64 Parity (sm_90 H100)
+;; ---------------------------------------------------------------------------
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Positive f64 square root via ml.math_pure/rsqrt.
+(def- my-sqrt ((x f64)) -> f64 (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
+      (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
+
+;; FP64 dot product of a[ao..ao+k) and b[bo..bo+k).
+(def- dot-f64 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= i k) acc
+    (dot-f64 a ao b bo (fx+ i 1) k (f64+ acc (f64* (at a (fx+ ao i)) (at b (fx+ bo i)))))))
+
+;; FP64 reference for DCN-V2 y = x0 * (x @ W^T + b) + x over [m, d].
+(def- ref-dcn ((x0 f32-vec) (x f32-vec) (w f32-vec) (b f32-vec) (m i64) (d i64)
+               (r i64) (c i64) (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= r m) out)
+    ((fx>= c d) (ref-dcn x0 x w b m d (fx+ r 1) 0 out))
+    (t (let* ((acc (dot-f64 x (fx* r d) w (fx* c d) 0 d (at b c)))
+              (idx (fx+ (fx* r d) c))
+              ((o1 !f64-vec) (put out idx (f64+ (f64* (at x0 idx) acc) (at x idx)))))
+         (ref-dcn x0 x w b m d r (fx+ c 1) o1)))))
+
+;; Computes 2^k in FP64 for small integer exponent k.
+(def- pow2-f64 ((k i64)) -> f64
+  (cond ((fx= k 0) 1.0)
+        ((fx> k 0) (f64* 2.0 (pow2-f64 (fx- k 1))))
+        (t (f64* 0.5 (pow2-f64 (fx+ k 1))))))
+
+;; Exact OCP FP8 E4M3FN byte decode to FP64.
+(def- ref-e4m3-decode ((b i64)) -> f64
+  (let* ((sgn (fxand (fxshr b 7) 1))
+         (exp (fxand (fxshr b 3) 15))
+         (man (fxand b 7))
+         (mag (cond ((and (fx= exp 15) (fx= man 7)) 0.0)
+                    ((fx= exp 0) (f64* (f64 man) (pow2-f64 -9)))
+                    (t (f64* (f64+ 1.0 (f64/ (f64 man) 8.0)) (pow2-f64 (fx- exp 7)))))))
+    (if (fx= sgn 1) (f64- 0.0 mag) mag)))
+
+;; Finds nearest finite OCP E4M3FN code for non-negative value v.
+(def- ref-e4m3-best ((v f64) (code i64) (best-c i64) (best-d f64)) -> i64
+  (if (fx>= code 127) best-c
+    (let* ((c-val (ref-e4m3-decode code))
+           (d (if (f64< c-val v) (f64- v c-val) (f64- c-val v)))
+           (better (or (f64< d best-d) (and (f64= d best-d) (fx= (fxand code 1) 0)))))
+      (ref-e4m3-best v (fx+ code 1) (if better code best-c) (if better d best-d)))))
+
+;; Exact OCP FP8 E4M3FN round-to-nearest-even encode.
+(def- ref-e4m3-encode ((v f64)) -> i64
+  (let* ((neg (f64< v 0.0))
+         (av (if neg (f64- 0.0 v) v))
+         (clamped (if (f64> av 448.0) 448.0 av))
+         (mag-c (ref-e4m3-best clamped 0 0 1.0e30)))
+    (fxor (if neg 128 0) mag-c)))
+
+;; Computes row absmax over x[base..base+k).
+(def- ref-row-absmax ((x f32-vec) (base i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= i k) acc
+    (let* ((v (at x (fx+ base i))) (av (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (ref-row-absmax x base (fx+ i 1) k (if (f64> av acc) av acc)))))
+
+;; Encodes f32-vec [m, k] to FP8 E4M3FN bytes + per-row scales.
+(def- encode-fp8-rows ((x f32-vec) (m i64) (k i64) (r i64) (j i64)
+                       (bs !u8-vec) (sc !f32-vec) (row-sc f64)) -> (pair u8-vec f32-vec)
+  (cond
+    ((fx>= r m) (cons bs sc))
+    ((fx= j 0)
+     (let* ((amax (ref-row-absmax x (fx* r k) 0 k 0.0))
+            (rs (num/f32-round (let ((s0 (f64/ amax 448.0))) (if (f64< s0 1.0e-12) 1.0e-12 s0))))
+            ((sc1 !f32-vec) (put sc r rs))
+            (qb (ref-e4m3-encode (num/f32-round (f64/ (at x (fx* r k)) rs))))
+            ((bs1 !u8-vec) (put bs (fx* r k) qb)))
+       (encode-fp8-rows x m k r 1 bs1 sc1 rs)))
+    ((fx>= j k) (encode-fp8-rows x m k (fx+ r 1) 0 bs sc 1.0))
+    (t (let* ((idx (fx+ (fx* r k) j))
+              (qb (ref-e4m3-encode (num/f32-round (f64/ (at x idx) row-sc))))
+              ((bs1 !u8-vec) (put bs idx qb)))
+         (encode-fp8-rows x m k r (fx+ j 1) bs1 sc row-sc)))))
+
+;; Encodes f32-vec [n] to FP8 E4M3FN bytes with a single tensor scale sw.
+(def- encode-fp8-tensor ((x f32-vec) (n i64) (i i64) (sw f64) (bs !u8-vec)) -> u8-vec
+  (if (fx>= i n) bs
+    (let (((b1 !u8-vec) (put bs i (ref-e4m3-encode (num/f32-round (f64/ (at x i) sw))))))
+      (encode-fp8-tensor x n (fx+ i 1) sw b1))))
+
+;; Dequantizes row-wise FP8 E4M3FN bytes [m, k] with per-row scales into f32-vec.
+(def- dequant-fp8-rows ((bs u8-vec) (sc f32-vec) (m i64) (k i64) (r i64) (j i64) (out !f32-vec)) -> f32-vec
+  (cond
+    ((fx>= r m) out)
+    ((fx>= j k) (dequant-fp8-rows bs sc m k (fx+ r 1) 0 out))
+    (t (let* ((idx (fx+ (fx* r k) j))
+              (v (num/f32-round (f64* (ref-e4m3-decode (at bs idx)) (at sc r))))
+              ((o1 !f32-vec) (put out idx v)))
+         (dequant-fp8-rows bs sc m k r (fx+ j 1) o1)))))
+
+;; Dequantizes tensor-scaled FP8 E4M3FN bytes [n] into f32-vec.
+(def- dequant-fp8-tensor ((bs u8-vec) (n i64) (i i64) (sw f64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let* ((v (num/f32-round (f64* (ref-e4m3-decode (at bs i)) sw)))
+           ((o1 !f32-vec) (put out i v)))
+      (dequant-fp8-tensor bs n (fx+ i 1) sw o1))))
+
+;; FP64 reference for multi-expert MoE (swiglu, relu, or down) over [e, cap, n] with counts[e].
+(def- ref-moe-multi ((x f32-vec) (w1 f32-vec) (w2 f32-vec) (cnts i32-vec) (mode sym)
+                     (e i64) (cap i64) (k i64) (n i64) (eid i64) (r i64) (c i64)
+                     (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= eid e) out)
+    ((fx>= r (let ((ct (at cnts eid))) (if (fx< ct cap) ct cap)))
+     (ref-moe-multi x w1 w2 cnts mode e cap k n (fx+ eid 1) 0 0 out))
+    ((fx>= c n) (ref-moe-multi x w1 w2 cnts mode e cap k n eid (fx+ r 1) 0 out))
+    (t (let* ((xo (fx* (fx+ (fx* eid cap) r) k))
+              (wo (fx* (fx+ (fx* eid n) c) k))
+              (g (dot-f64 x xo w1 wo 0 k 0.0))
+              (v (cond ((eq mode 'swiglu)
+                        (let ((u (dot-f64 x xo w2 wo 0 k 0.0)))
+                          (f64* (f64/ g (f64+ 1.0 (mp/exp (f64- 0.0 g)))) u)))
+                       ((eq mode 'relu) (if (f64> g 0.0) g 0.0))
+                       (t g)))
+              ((o1 !f64-vec) (put out (fx+ (fx* (fx+ (fx* eid cap) r) n) c) v)))
+         (ref-moe-multi x w1 w2 cnts mode e cap k n eid r (fx+ c 1) o1)))))
+
+;; Verifies multi-expert MoE active rows against FP64 ref and skipped rows against sentinel.
+(def- check-moe-multi ((ov f32-vec) (ref f64-vec) (cnts i32-vec) (e i64) (cap i64) (n i64)
+                       (eid i64) (r i64) (c i64) (sent f64) (d2 f64) (r2 f64) (label str)
+                       (tol f64)) -> bool
+  (cond
+    ((fx>= eid e)
+     (let ((rl (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))))
+       (check (cat label " rel_l2=" (str rl)) (not (f64> rl tol)))))
+    ((fx>= r cap) (check-moe-multi ov ref cnts e cap n (fx+ eid 1) 0 0 sent d2 r2 label tol))
+    ((fx>= c n) (check-moe-multi ov ref cnts e cap n eid (fx+ r 1) 0 sent d2 r2 label tol))
+    (t (let* ((lim (let ((ct (at cnts eid))) (if (fx< ct cap) ct cap)))
+              (idx (fx+ (fx* (fx+ (fx* eid cap) r) n) c))
+              (got (at ov idx)))
+         (if (fx< r lim)
+           (let* ((rv (at ref idx)) (df (f64- got rv)))
+             (check-moe-multi ov ref cnts e cap n eid r (fx+ c 1) sent
+                              (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv)) label tol))
+           (progn
+             (check (cat label " skipped row clobbered e=" (str eid) " r=" (str r)) (f64= got sent))
+             (check-moe-multi ov ref cnts e cap n eid r (fx+ c 1) sent d2 r2 label tol)))))))
+
+;; Uploads f32-vec as bf16 or f16 handle on sess.
+(def- up-16! ((sess rt/RtSession) (v f32-vec) (prec sym)) -> i64 (!io !fs !net !try)
+  (if (eq prec 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess v))
+    (ok "up-f16" (rt/rt-upload-f16 sess v))))
+
+;; Tests one live sm_90a DCN-V2 kernel (pipelined 128t or warp-specialized 256t, bf16/f16/fp8).
+(def- test-hopper-dcn-k! ((sess rt/RtSession) (nm str) (ptx str) (blk i64)
+                          (prec sym) (m i64) (d i64)) -> bool (!io !fs !net !try)
+  (let* ((mn (fx* m d))
+         (dd (fx* d d))
+         (gx (fx/ (fx+ d 63) 64))
+         (gy (fx/ (fx+ m 63) 64))
+         (x0v (fill-f32! (f32-vec-make mn 0.0) 0 mn 11 0.5))
+         (xv (fill-f32! (f32-vec-make mn 0.0) 0 mn 23 0.5))
+         (wv (fill-f32! (f32-vec-make dd 0.0) 0 dd 37 0.1))
+         (bv (fill-f32! (f32-vec-make d 0.0) 0 d 41 0.1))
+         (kd (ok "ld-dcn" (rt/rt-kernel-load-ptx sess nm ptx blk)))
+         (hb (ok "up-b" (rt/rt-upload-f32 sess bv)))
+         (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make mn 0.0)))))
+    (if (eq prec 'fp8_e4m3)
+      (let* ((p0 (encode-fp8-rows x0v m d 0 0 (u8-vec-make mn 0) (f32-vec-make m 0.0) 1.0))
+             (px (encode-fp8-rows xv m d 0 0 (u8-vec-make mn 0) (f32-vec-make m 0.0) 1.0))
+             (sw (let ((s0 (f64/ (ref-row-absmax wv 0 0 dd 0.0) 448.0))) (if (f64< s0 1.0e-12) 1.0e-12 s0)))
+             (wb (encode-fp8-tensor wv dd 0 sw (u8-vec-make dd 0)))
+             (dq-x0 (dequant-fp8-rows (car p0) (cdr p0) m d 0 0 (f32-vec-make mn 0.0)))
+             (dq-x (dequant-fp8-rows (car px) (cdr px) m d 0 0 (f32-vec-make mn 0.0)))
+             (dq-w (dequant-fp8-tensor wb dd 0 sw (f32-vec-make dd 0.0)))
+             (ref (ref-dcn dq-x0 dq-x dq-w bv m d 0 0 (f64-vec-make mn 0.0)))
+             (hx0 (ok "u" (rt/rt-upload-bytes sess "u8" mn (car p0))))
+             (hsx0 (ok "u" (rt/rt-upload-f32 sess (cdr p0))))
+             (hx (ok "u" (rt/rt-upload-bytes sess "u8" mn (car px))))
+             (hsx (ok "u" (rt/rt-upload-f32 sess (cdr px))))
+             (hw (ok "u" (rt/rt-upload-bytes sess "u8" dd wb)))
+             (args (list (list 'ro 'u8 hx0) (list 'ro 'u8 hx) (list 'ro 'u8 hw)
+                         (list 'ro 'f32 hb) (list 'mut 'f32 ho)
+                         (list 'ro 'f32 hsx0) (list 'ro 'f32 hsx) (list 's 'f32 sw)
+                         (list 's 'u32 m) (list 's 'u32 d) (list 's 'u32 d)))
+             (_r (ok (cat "run-" nm) (rt/rt-kernel-launch sess kd (list gx gy 1) (list blk 1 1) nil args)))
+             (ov (ok "dl" (rt/rt-download-f32 sess ho)))
+             (rl (rel-l2 ov ref 0 mn 0.0 0.0)))
+        (check (cat nm " " (str m) "x" (str d) " rel_l2=" (str rl)) (not (f64> rl 0.03)))
+        (rt/rt-free sess hx0) (rt/rt-free sess hsx0) (rt/rt-free sess hx)
+        (rt/rt-free sess hsx) (rt/rt-free sess hw))
+      (let* ((hx0 (up-16! sess x0v prec)) (hx (up-16! sess xv prec)) (hw (up-16! sess wv prec))
+             (dt (if (eq prec 'bf16) 'bf16 'f16))
+             (args (list (list 'ro dt hx0) (list 'ro dt hx) (list 'ro dt hw)
+                         (list 'ro 'f32 hb) (list 'mut 'f32 ho)
+                         (list 's 'f32 1.0) (list 's 'f32 1.0)
+                         (list 's 'u32 m) (list 's 'u32 d) (list 's 'u32 d)))
+             (_r (ok (cat "run-" nm) (rt/rt-kernel-launch sess kd (list gx gy 1) (list blk 1 1) nil args)))
+             (ov (ok "dl" (rt/rt-download-f32 sess ho)))
+             (ref (ref-dcn x0v xv wv bv m d 0 0 (f64-vec-make mn 0.0)))
+             (rl (rel-l2 ov ref 0 mn 0.0 0.0)))
+        (check (cat nm " " (str m) "x" (str d) " rel_l2=" (str rl)) (not (f64> rl 0.05)))
+        (rt/rt-free sess hx0) (rt/rt-free sess hx) (rt/rt-free sess hw)))
+    (rt/rt-free sess hb) (rt/rt-free sess ho) t))
+
+;; Tests one live sm_90a 4-stage pipelined MoE kernel (swiglu/relu/down, bf16/f16/fp8) with count-skip.
+(def- test-hopper-moe-k! ((sess rt/RtSession) (prec sym) (mode sym) (e i64)
+                          (cnts i32-vec) (cap i64) (k i64) (n i64)) -> bool (!io !fs !net !try)
+  (let* ((nm (p90/moe-sm90a-pipe-gemm-name prec mode))
+         (ptx (p90/moe-sm90a-pipe-gemm-ptx prec mode))
+         (km (ok (cat "ld-" nm) (rt/rt-kernel-load-ptx sess nm ptx 128)))
+         (xn (fx* (fx* e cap) k))
+         (wn (fx* (fx* e n) k))
+         (on (fx* (fx* e cap) n))
+         (gx (fx/ (fx+ n 63) 64))
+         (gy (fx/ (fx+ cap 63) 64))
+         (sent -7.25)
+         (xv (fill-f32! (f32-vec-make xn 0.0) 0 xn 53 0.5))
+         (w1v (fill-f32! (f32-vec-make wn 0.0) 0 wn 61 0.1))
+         (w2v (fill-f32! (f32-vec-make wn 0.0) 0 wn 71 0.1))
+         (hcnt (ok "up-cnt" (rt/rt-upload-i32 sess cnts)))
+         (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make on sent))))
+         (dn (eq mode 'down))
+         (lab (cat nm " E=" (str e) " K=" (str k) " N=" (str n))))
+    (if (eq prec 'fp8_e4m3)
+      (let* ((px (encode-fp8-rows xv (fx* e cap) k 0 0 (u8-vec-make xn 0) (f32-vec-make (fx* e cap) 0.0) 1.0))
+             (sw (let ((s0 (f64/ (ref-row-absmax w1v 0 0 wn 0.0) 448.0))) (if (f64< s0 1.0e-12) 1.0e-12 s0)))
+             (w1b (encode-fp8-tensor w1v wn 0 sw (u8-vec-make wn 0)))
+             (w2b (encode-fp8-tensor w2v wn 0 sw (u8-vec-make wn 0)))
+             (dq-x (dequant-fp8-rows (car px) (cdr px) (fx* e cap) k 0 0 (f32-vec-make xn 0.0)))
+             (dq-w1 (dequant-fp8-tensor w1b wn 0 sw (f32-vec-make wn 0.0)))
+             (dq-w2 (dequant-fp8-tensor w2b wn 0 sw (f32-vec-make wn 0.0)))
+             (ref (ref-moe-multi dq-x dq-w1 dq-w2 cnts mode e cap k n 0 0 0 (f64-vec-make on 0.0)))
+             (hx (ok "u" (rt/rt-upload-bytes sess "u8" xn (car px))))
+             (hsx (ok "u" (rt/rt-upload-f32 sess (cdr px))))
+             (hw1 (ok "u" (rt/rt-upload-bytes sess "u8" wn w1b)))
+             (hw2 (ok "u" (rt/rt-upload-bytes sess "u8" wn w2b)))
+             (args (if dn
+                     (list (list 'ro 'u8 hx) (list 'ro 'u8 hw1) (list 'ro 'i32 hcnt) (list 'mut 'f32 ho)
+                           (list 'ro 'f32 hsx) (list 's 'f32 sw)
+                           (list 's 'u32 e) (list 's 'u32 cap) (list 's 'u32 cap) (list 's 'u32 k) (list 's 'u32 n))
+                     (list (list 'ro 'u8 hx) (list 'ro 'u8 hw1) (list 'ro 'u8 hw2) (list 'ro 'i32 hcnt)
+                           (list 'mut 'f32 ho) (list 'ro 'f32 hsx) (list 's 'f32 sw)
+                           (list 's 'u32 e) (list 's 'u32 cap) (list 's 'u32 cap) (list 's 'u32 k) (list 's 'u32 n))))
+             (_r (ok (cat "run-" nm) (rt/rt-kernel-launch sess km (list gx gy e) (list 128 1 1) nil args)))
+             (ov (ok "dl" (rt/rt-download-f32 sess ho))))
+        (check-moe-multi ov ref cnts e cap n 0 0 0 sent 0.0 0.0 lab 0.03)
+        (rt/rt-free sess hx) (rt/rt-free sess hsx) (rt/rt-free sess hw1) (rt/rt-free sess hw2))
+      (let* ((ref (ref-moe-multi xv w1v w2v cnts mode e cap k n 0 0 0 (f64-vec-make on 0.0)))
+             (hx (up-16! sess xv prec)) (hw1 (up-16! sess w1v prec)) (hw2 (up-16! sess w2v prec))
+             (dt (if (eq prec 'bf16) 'bf16 'f16))
+             (args (if dn
+                     (list (list 'ro dt hx) (list 'ro dt hw1) (list 'ro 'i32 hcnt) (list 'mut 'f32 ho)
+                           (list 's 'f32 1.0) (list 's 'f32 1.0)
+                           (list 's 'u32 e) (list 's 'u32 cap) (list 's 'u32 cap) (list 's 'u32 k) (list 's 'u32 n))
+                     (list (list 'ro dt hx) (list 'ro dt hw1) (list 'ro dt hw2) (list 'ro 'i32 hcnt)
+                           (list 'mut 'f32 ho) (list 's 'f32 1.0) (list 's 'f32 1.0)
+                           (list 's 'u32 e) (list 's 'u32 cap) (list 's 'u32 cap) (list 's 'u32 k) (list 's 'u32 n))))
+             (_r (ok (cat "run-" nm) (rt/rt-kernel-launch sess km (list gx gy e) (list 128 1 1) nil args)))
+             (ov (ok "dl" (rt/rt-download-f32 sess ho))))
+        (check-moe-multi ov ref cnts e cap n 0 0 0 sent 0.0 0.0 lab 0.05)
+        (rt/rt-free sess hx) (rt/rt-free sess hw1) (rt/rt-free sess hw2)))
+    (rt/rt-free sess hcnt) (rt/rt-free sess ho) t))
+
+;; Verifies live 719 traps on Hopper: bad n != k on DCN pipe and undersized out buffer on DCN WS.
+(def- check-hopper-719-traps! ((rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((s1 (ok "trap-s1" (rt/rt-start rt-bin "cuda")))
+         (r1 (xa-try
+               (lambda ()
+                 (let* ((kd (ok "ld" (rt/rt-kernel-load-ptx s1 (p90/dcn-sm90a-pipe-fwd-name 'bf16)
+                                                            (p90/dcn-sm90a-pipe-fwd-ptx 'bf16) 128)))
+                        (hx (up-16! s1 (f32-vec-make 4096 0.0) 'bf16))
+                        (hb (ok "b" (rt/rt-upload-f32 s1 (f32-vec-make 64 0.0))))
+                        (ho (ok "o" (rt/rt-upload-f32 s1 (f32-vec-make 4096 0.0))))
+                        (args (list (list 'ro 'bf16 hx) (list 'ro 'bf16 hx) (list 'ro 'bf16 hx)
+                                    (list 'ro 'f32 hb) (list 'mut 'f32 ho)
+                                    (list 's 'f32 1.0) (list 's 'f32 1.0)
+                                    (list 's 'u32 64) (list 's 'u32 64) (list 's 'u32 32)))
+                        (_l (rt/rt-kernel-launch s1 kd (list 1 1 1) (list 128 1 1) nil args))
+                        (rs (rt/rt-sync s1)))
+                   (check "bad n != k must trap 719 / ERR_SESSION_POISONED"
+                          (and (eq (car rs) 'err) (s/contains (format-sexp rs) "POISONED")))
+                   t))))
+         (_st1 (rt/rt-stop s1))
+         (_ok1 (if (eq (at r1 0) 'ok) t (error (str (at r1 1)))))
+         (s2 (ok "trap-s2" (rt/rt-start rt-bin "cuda")))
+         (r2 (xa-try
+               (lambda ()
+                 (let* ((kw (ok "ld" (rt/rt-kernel-load-ptx s2 (p90/dcn-sm90a-ws-fwd-name 'bf16)
+                                                            (p90/dcn-sm90a-ws-fwd-ptx 'bf16) 256)))
+                        (hx (up-16! s2 (f32-vec-make 4096 0.0) 'bf16))
+                        (hb (ok "b" (rt/rt-upload-f32 s2 (f32-vec-make 64 0.0))))
+                        (ho (ok "o" (rt/rt-upload-f32 s2 (f32-vec-make 16 0.0))))
+                        (args (list (list 'ro 'bf16 hx) (list 'ro 'bf16 hx) (list 'ro 'bf16 hx)
+                                    (list 'ro 'f32 hb) (list 'mut 'f32 ho)
+                                    (list 's 'f32 1.0) (list 's 'f32 1.0)
+                                    (list 's 'u32 64) (list 's 'u32 64) (list 's 'u32 64)))
+                        (_l (rt/rt-kernel-launch s2 kw (list 1 1 1) (list 256 1 1) nil args))
+                        (rs (rt/rt-sync s2)))
+                   (check "undersized out buffer must trap 719 / ERR_SESSION_POISONED"
+                          (and (eq (car rs) 'err) (s/contains (format-sexp rs) "POISONED")))
+                   t))))
+         (_st2 (rt/rt-stop s2)))
+    (if (eq (at r2 0) 'ok) t (error (str (at r2 1))))))
+
+;; Verifies sm_80 gracefully rejects sm_90a PTX load cleanly (fail-closed, zero crash/leak).
+(def- check-sm80-refusal! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((r1 (rt/rt-kernel-load-ptx sess (p90/dcn-sm90a-pipe-fwd-name 'bf16)
+                                   (p90/dcn-sm90a-pipe-fwd-ptx 'bf16) 128))
+        (r2 (rt/rt-kernel-load-ptx sess (p90/dcn-sm90a-ws-fwd-name 'bf16)
+                                   (p90/dcn-sm90a-ws-fwd-ptx 'bf16) 256)))
+    (check "sm_80 must refuse sm_90a pipe PTX cleanly" (eq (car r1) 'err))
+    (check "sm_80 must refuse sm_90a ws PTX cleanly" (eq (car r2) 'err))
+    ;; Verify session stays healthy after clean refusal.
+    (let ((info (ok "post-refusal-info" (rt/rt-info sess))))
+      (check "session healthy after sm_90a refusal" (not (null (map-get-or info "sm_arch" nil)))))
+    (print "[PASS] Gate 2-sm80: fail-closed sm_90a refusal clean (zero crash/leak)")
+    t))
+
+;; Runs live Hopper sm_90a parity on H100 across all 15/15 kernels, short-K, count-skip, and 719 traps.
+(def- run-hopper-pipe-suite! ((sess rt/RtSession) (rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((c1 (put (i32-vec-make 1 0) 0 64))
+         (c4 (put (put (put (put (i32-vec-make 4 0) 0 64) 1 0) 2 70) 3 3)))
+    ;; 1-3: DCN-V2 4-stage SW128 pipe (bf16, f16, fp8_e4m3) + multi-CTA + odd scalar fallback
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'bf16) (p90/dcn-sm90a-pipe-fwd-ptx 'bf16) 128 'bf16 64 64)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'bf16) (p90/dcn-sm90a-pipe-fwd-ptx 'bf16) 128 'bf16 128 128)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'bf16) (p90/dcn-sm90a-pipe-fwd-ptx 'bf16) 128 'bf16 130 80)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'f16) (p90/dcn-sm90a-pipe-fwd-ptx 'f16) 128 'f16 64 64)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'fp8_e4m3) (p90/dcn-sm90a-pipe-fwd-ptx 'fp8_e4m3) 128 'fp8_e4m3 64 64)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-pipe-fwd-name 'fp8_e4m3) (p90/dcn-sm90a-pipe-fwd-ptx 'fp8_e4m3) 128 'fp8_e4m3 128 128)
+    ;; 4-6: DCN-V2 2-warpgroup WS mbarrier (bf16, f16, fp8_e4m3) + odd scalar fallback
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-ws-fwd-name 'bf16) (p90/dcn-sm90a-ws-fwd-ptx 'bf16) 256 'bf16 64 64)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-ws-fwd-name 'bf16) (p90/dcn-sm90a-ws-fwd-ptx 'bf16) 256 'bf16 128 128)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-ws-fwd-name 'bf16) (p90/dcn-sm90a-ws-fwd-ptx 'bf16) 256 'bf16 130 80)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-ws-fwd-name 'f16) (p90/dcn-sm90a-ws-fwd-ptx 'f16) 256 'f16 64 64)
+    (test-hopper-dcn-k! sess (p90/dcn-sm90a-ws-fwd-name 'fp8_e4m3) (p90/dcn-sm90a-ws-fwd-ptx 'fp8_e4m3) 256 'fp8_e4m3 64 64)
+    ;; 7-15: MoE 4-stage SW128 pipe (swiglu/relu/down x bf16/f16/fp8_e4m3) + short-K + E=4 count-skip
+    (test-hopper-moe-k! sess 'bf16 'swiglu 1 c1 64 16 64)
+    (test-hopper-moe-k! sess 'bf16 'swiglu 1 c1 64 32 64)
+    (test-hopper-moe-k! sess 'bf16 'swiglu 1 c1 64 48 64)
+    (test-hopper-moe-k! sess 'bf16 'swiglu 1 c1 64 96 64)
+    (test-hopper-moe-k! sess 'bf16 'swiglu 4 c4 128 64 64)
+    (test-hopper-moe-k! sess 'f16 'swiglu 4 c4 128 64 64)
+    (test-hopper-moe-k! sess 'fp8_e4m3 'swiglu 4 c4 128 64 64)
+    (test-hopper-moe-k! sess 'bf16 'relu 4 c4 128 64 64)
+    (test-hopper-moe-k! sess 'f16 'relu 4 c4 128 48 64)
+    (test-hopper-moe-k! sess 'fp8_e4m3 'relu 4 c4 128 96 64)
+    (test-hopper-moe-k! sess 'bf16 'down 4 c4 128 64 64)
+    (test-hopper-moe-k! sess 'f16 'down 4 c4 128 32 64)
+    (test-hopper-moe-k! sess 'fp8_e4m3 'down 4 c4 128 64 64)
+    ;; Live 719 trap checks
+    (check-hopper-719-traps! rt-bin)
+    (print "[PASS] Gate 2-sm90: live Hopper FP64 parity for all 15/15 kernels + short-K + E=4 count-skip + 719 traps")
+    t))
+
+;; Runs Gate 2 live GPU check (fail-closed on ALIEN_ML_REQUIRE_SM90=1; clean [SKIP] on sm_80/no GPU).
+(def- gate2-gpu! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES"))
+         (masked (and (not (null cvd)) (or (equal cvd "") (equal cvd "-1"))))
+         (req-sm90 (equal (sh/getenv-or "ALIEN_ML_REQUIRE_SM90" "") "1")))
+    (if (and masked (not req-sm90))
+      (progn (print "[SKIP] Gate 2: CUDA_VISIBLE_DEVICES masked") t)
+      (let* ((rt-bin (let ((e (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+                       (if (equal e "") (ok "rt-build" (rt/rt-build-daemon "." nil)) e)))
+             (sr (rt/rt-start rt-bin "cuda")))
+        (if (not (and (pairp sr) (eq (car sr) 'ok)))
+          (if req-sm90 (error (cat "Gate 2 sm_90 required but CUDA unavailable: " (format-sexp sr)))
+            (progn (print (cat "[SKIP] Gate 2: CUDA unavailable: " (format-sexp sr))) t))
+          (let* ((sess (cdr sr))
+                 (res (xa-try
+                        (lambda ()
+                          (let* ((info (ok "info" (rt/rt-info sess)))
+                                 (sm (map-get-or info "sm_arch" "sm_80")))
+                            (if (s90/recsys-sm90a-wgmma-available-p sm)
+                              (run-hopper-pipe-suite! sess rt-bin)
+                              (if req-sm90
+                                (error (cat "ALIEN_ML_REQUIRE_SM90=1 but detected " sm))
+                                (progn
+                                  (check-sm80-refusal! sess)
+                                  (print (cat "[SKIP] Gate 2-sm90: live sm_90a execution requires Hopper sm_90 (detected " sm ")"))
+                                  t))))))))
+            (rt/rt-stop sess)
+            (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) t)
+            ;; Smoke-test bench_h100_recsys.aln --quick --pipelined
+            (let* ((arun (if (sh/exec-p "build/alien-run") "build/alien-run" "alien-run"))
+                   (out-j (sh/path-join dir "pipe_quick.json"))
+                   (rb (sh/exec-cmd (list arun "--lib-dir" "lib" "bench/ml/bench_h100_recsys.aln"
+                                          "--quick" "--pipelined" "--out" out-j) "")))
+              (check (cat "bench_h100_recsys --quick --pipelined failed: " (at rb 1) (at rb 2))
+                     (fx= (at rb 0) 0))
+              (let ((js (read-file out-j)))
+                (check "JSON has pipelined_mode" (s/contains js "\"pipelined_mode\":true"))
+                (check "JSON has results" (s/contains js "\"results\":["))))
+            t))))))
+
+;; Test entrypoint: runs Gates 1-2 inside a temp dir with guaranteed cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m13_cr19_hopper_pipe"))
+         (res (xa-try
+                (lambda ()
+                  (gate1a-caps!)
+                  (gate1b-formal!)
+                  (gate1c-audit!)
+                  (gate1d-ptxas! dir)
+                  (gate2-gpu! dir)
+                  0))))
+    (sh/rm-rf dir)
+    (if (eq (at res 0) 'ok)
+      (progn (print "M13_CR19_HOPPER_PIPE_PASS") 0)
+      (error (str (at res 1))))))

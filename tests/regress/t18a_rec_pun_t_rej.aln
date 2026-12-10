@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 Pillar A: The pun (:t) would bind t.
+(def f (v) (match v ((record (:t)) 1) (_ 0)))
+(def main () (f (map ':t 1)))

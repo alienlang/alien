@@ -1,0 +1,221 @@
+;;; lib/ml/cuda_paged_attn.aln -- PagedAttention decode + paged KV-cache client for LLM serving
+;;;
+;;; Client wrappers for the built-in PTX 7.0 PagedAttention engine (ext/ml/rt_cuda_paged_attn.h):
+;;;   PAGED_KV_WRITE    fused scatter of K_new/V_new [T, H_kv, D] into the physical pools
+;;;                     [num_blocks, H_kv, block_size, D] through slot_mapping[T] (i32, -1 = pad)
+;;;   PAGED_ATTN_DECODE FlashDecoding split-KV paged attention decode (GQA, f32/bf16, D in {64,128},
+;;;                     block_size 16, per-sequence context_lens), CUDA-Graph-capture-safe
+;;;   PAGED_ATTN_PLAN   static launch plan (q-heads per CTA, split-KV partitioning, workspace bytes)
+;;; plus a pure block-table manager (free list, per-sequence block lists, block-table rows,
+;;; slot mappings) used to drive continuous batching.
+
+(module ml.cuda_paged_attn
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export pa-kv-write! pa-decode! pa-decode-pb! pa-plan!
+          pa-upload-i32! pa-update-i32!
+          pa-blocks-needed pa-bm-new pa-bm-free-count pa-bm-alloc pa-bm-release
+          pa-seq-ensure pa-slot pa-slots-onto pa-block-table-flat pa-slot-mapping pa-decode-slots
+          pa-context-lens-next)
+
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "paged-attn rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  (def- strs ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+  (def- parse-ints ((toks (list str))) -> (list any)
+    (if (null toks) nil (cons (s/parse-int-strict (car toks)) (parse-ints (cdr toks)))))
+
+  (def- any-null ((xs (list any))) -> bool
+    (cond ((null xs) nil) ((null (car xs)) t) (t (any-null (cdr xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RPC wrappers (all stream-ordered and CUDA-Graph-capturable after one eager warmup)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scatters the new tokens' K/V rows into the paged pools in one launch; slots < 0 are skipped.
+  (def pa-kv-write! ((sess rt/RtSession) (k-new i64) (v-new i64) (k-cache i64) (v-cache i64)
+                     (slot-mapping i64) (h-kv i64) (d i64) (block-size i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (cons "PAGED_KV_WRITE"
+                                  (strs (list k-new v-new k-cache v-cache slot-mapping h-kv d block-size))) " ")))
+
+  ;; PagedAttention decode with the automatic split-KV plan: out[B, H_q, D] = softmax(scale q K^T) V.
+  (def pa-decode! ((sess rt/RtSession) (out i64) (q i64) (k-cache i64) (v-cache i64)
+                   (block-tables i64) (context-lens i64)
+                   (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (pa-decode-pb! sess out q k-cache v-cache block-tables context-lens b h-q h-kv d block-size max-blocks scale 0))
+
+  ;; Same as pa-decode! with an explicit split-KV partition size in blocks (0 = automatic).
+  (def pa-decode-pb! ((sess rt/RtSession) (out i64) (q i64) (k-cache i64) (v-cache i64)
+                      (block-tables i64) (context-lens i64)
+                      (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64)
+                      (part-blocks i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "PAGED_ATTN_DECODE"
+                                          (strs (list out q k-cache v-cache block-tables context-lens
+                                                      b h-q h-kv d block-size max-blocks)))
+                                    (list (str scale) (str part-blocks))) " ")))
+
+  ;; Returns (ok . (gc nc part-blocks num-parts ws-bytes ctas)) for a static decode shape ("f32" or "bf16").
+  (def pa-plan! ((sess rt/RtSession) (dt str) (b i64) (h-q i64) (h-kv i64) (d i64) (max-blocks i64) (part-blocks i64))
+    -> (pair sym any) (!io !net !try)
+    (if (not (or (equal dt "f32") (equal dt "bf16")))
+      (cons 'err (cat "PAGED_ATTN_PLAN: dtype must be 'f32' or 'bf16', got: " dt))
+      (let ((r (rpc! sess (string-join (cons "PAGED_ATTN_PLAN" (cons dt (strs (list b h-q h-kv d max-blocks part-blocks)))) " "))))
+        (if (eq (car r) 'err)
+          r
+          (let ((vals (parse-ints (s/split-ws (s/trim (cdr r))))))
+            (if (or (not (fx= (length vals) 6)) (any-null vals))
+              (cons 'err (cat "PAGED_ATTN_PLAN: bad payload: " (cdr r)))
+              (cons 'ok vals)))))))
+
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Uploads a list of ints as a fresh i32 device buffer (block tables, context lens, slot mappings).
+  (def pa-upload-i32! ((sess rt/RtSession) (xs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+      (rt/rt-upload-i32 sess (fill-i32 xs v 0))))
+
+  ;; Rewrites an existing i32 buffer in place (stream-ordered D2D copy), keeping its device address
+  ;; stable so captured CUDA Graphs replay against the new values without re-capture.
+  (def pa-update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let ((up (pa-upload-i32! sess xs)))
+      (if (eq (car up) 'err)
+        up
+        (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
+          (rt/rt-free sess (cdr up))
+          cp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure block-table manager (physical block free list + per-sequence block lists)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of block-size pages needed to hold ctx tokens.
+  (def pa-blocks-needed ((ctx i64) (block-size i64)) -> i64
+    (cond
+      ((fx<= block-size 0) (error "pa-blocks-needed: block-size must be positive"))
+      ((fx<= ctx 0) 0)
+      (t (fx/ (fx+ ctx (fx- block-size 1)) block-size))))
+
+  (def- iota-go ((i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (iota-go (fx- i 1) (cons i acc))))
+
+  ;; Fresh free list holding physical blocks 0..num-blocks-1.
+  (def pa-bm-new ((num-blocks i64)) -> (list i64)
+    (iota-go (fx- num-blocks 1) nil))
+
+  ;; Number of free physical blocks.
+  (def pa-bm-free-count ((free (list i64))) -> i64
+    (length free))
+
+  (def- take-go ((free (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx<= n 0) (cons (reverse acc) free) (take-go (cdr free) (fx- n 1) (cons (car free) acc))))
+
+  ;; Takes n blocks: (ok . (taken . rest-free)), or (err . msg) when n < 0 or the pool is exhausted.
+  (def pa-bm-alloc ((free (list i64)) (n i64)) -> (pair sym any)
+    (cond
+      ((fx< n 0) (cons 'err (cat "pa-bm-alloc: block count must be non-negative, got " (str n))))
+      ((fx> n (length free))
+       (cons 'err (cat "paged KV pool exhausted: need " (str n) " blocks, " (str (length free)) " free")))
+      (t (cons 'ok (take-go free n nil)))))
+
+  ;; Returns a finished sequence's blocks to the free list.
+  (def pa-bm-release ((free (list i64)) (blocks (list i64))) -> (list i64)
+    (append blocks free))
+
+  ;; Grows a sequence's block list to cover ctx tokens: (ok . (blocks . free)) or (err . msg).
+  (def pa-seq-ensure ((free (list i64)) (blocks (list i64)) (ctx i64) (block-size i64)) -> (pair sym any)
+    (if (fx<= block-size 0)
+      (cons 'err "pa-seq-ensure: block-size must be positive")
+      (let ((need (fx- (pa-blocks-needed ctx block-size) (length blocks))))
+        (if (fx<= need 0)
+          (cons 'ok (cons blocks free))
+          (let ((r (pa-bm-alloc free need)))
+            (if (eq (car r) 'err)
+              r
+              (cons 'ok (cons (append blocks (car (cdr r))) (cdr (cdr r))))))))))
+
+  ;; Physical slot (block * block-size + offset) of logical token position pos, or -1 (a padding slot
+  ;; the kernel skips) when block-size <= 0 or the sequence has no block for pos yet.
+  (def pa-slot ((blocks (list i64)) (pos i64) (block-size i64)) -> i64
+    (if (or (fx<= block-size 0) (fx< pos 0))
+      -1
+      (let ((bi (fx/ pos block-size)))
+        (if (fx>= bi (length blocks))
+          -1
+          (fx+ (fx* (nth bi blocks) block-size) (fxmod pos block-size))))))
+
+  ;; Conses the pa-slot of every position p..n-1 of one block list onto acc (position n-1 first) in O(n): one walk of the
+  ;; block list instead of a length + nth per position (O(n^2 / block-size) for a long prompt). -1 past the last block.
+  (def pa-slots-onto ((blocks (list i64)) (p i64) (n i64) (block-size i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= p n) acc)
+          ((fx<= block-size 0) (pa-slots-go nil p n 1 acc))
+          ((fx< p 0) (pa-slots-onto blocks (fx+ p 1) n block-size (cons -1 acc)))
+          (t (pa-slots-go (drop-n blocks (fx/ p block-size)) p n block-size acc))))
+  ;; Walk body of pa-slots-onto: bl starts at the block holding position p.
+  (def- pa-slots-go ((bl (list i64)) (p i64) (n i64) (bs i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= p n) acc)
+          ((null bl) (pa-slots-go nil (fx+ p 1) n bs (cons -1 acc)))
+          (t (let ((j (fxmod p bs)))
+               (pa-slots-go (if (fx= j (fx- bs 1)) (cdr bl) bl) (fx+ p 1) n bs (cons (fx+ (fx* (car bl) bs) j) acc))))))
+  ;; xs without its first k elements.
+  (def- drop-n ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  (def- pad-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= n 0) (reverse acc))
+          ((null xs) (pad-go nil (fx- n 1) (cons 0 acc)))
+          (t (pad-go (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  (def- too-long ((seqs (list (list i64))) (max-blocks i64)) -> bool
+    (cond ((null seqs) nil) ((fx> (length (car seqs)) max-blocks) t) (t (too-long (cdr seqs) max-blocks))))
+
+  (def- table-go ((seqs (list (list i64))) (max-blocks i64)) -> (list i64)
+    (if (null seqs) nil (append (pad-go (car seqs) max-blocks nil) (table-go (cdr seqs) max-blocks))))
+
+  ;; Row-major [B, max-blocks] block table (unused entries padded with block 0) as (ok . list), or
+  ;; (err . msg) when max-blocks < 0 or a sequence holds more blocks than a row can address.
+  (def pa-block-table-flat ((seqs (list (list i64))) (max-blocks i64)) -> (pair sym any)
+    (cond
+      ((fx< max-blocks 0) (cons 'err "pa-block-table-flat: max-blocks must be non-negative"))
+      ((too-long seqs max-blocks)
+       (cons 'err (cat "pa-block-table-flat: a sequence needs more than " (str max-blocks) " blocks")))
+      (t (cons 'ok (table-go seqs max-blocks)))))
+
+  ;; Slot mapping for one new token per sequence at the given logical positions (-1 = padding row).
+  (def pa-slot-mapping ((seqs (list (list i64))) (positions (list i64)) (block-size i64)) -> (list i64)
+    (cond
+      ((and (null seqs) (null positions)) nil)
+      ((or (null seqs) (null positions))
+       (error "pa-slot-mapping: seqs and positions must have equal length"))
+      (t (cons (if (fx< (car positions) 0) -1 (pa-slot (car seqs) (car positions) block-size))
+               (pa-slot-mapping (cdr seqs) (cdr positions) block-size)))))
+
+  ;; Slot mapping for a decode step: each sequence appends its next token at position ctx (current length);
+  ;; sequences must already own a block for position ctx (pa-seq-ensure with ctx + 1), else the slot is -1.
+  (def pa-decode-slots ((seqs (list (list i64))) (ctx-lens (list i64)) (block-size i64)) -> (list i64)
+    (pa-slot-mapping seqs ctx-lens block-size))
+
+  ;; Context lengths after a decode step appends one token to every sequence.
+  (def pa-context-lens-next ((ctx-lens (list i64))) -> (list i64)
+    (if (null ctx-lens) nil (cons (fx+ (car ctx-lens) 1) (pa-context-lens-next (cdr ctx-lens))))))

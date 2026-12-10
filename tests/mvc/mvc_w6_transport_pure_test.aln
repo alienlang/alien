@@ -1,0 +1,119 @@
+;;; tests/mvc/mvc_w6_transport_pure_test.aln -- Pure (--caps none) unit suite for Wave 6 Battery 1 transport_core
+;;; Run with:
+;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w6_transport_pure_test.aln --run main
+
+(import result :as res)
+(import web.types :as wt)
+(import mvc.transport_core :as trc)
+
+;; Abort immediately with a clear label on assertion failure.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "mvc_w6_transport_pure_test FAIL: " label))))
+
+;; Build a synthetic WebReq carrying custom headers for forwarding-header detection tests.
+(def- mk-req ((hdrs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/probe" "" "localhost" hdrs #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Verify all timing and pairwise-disjoint nonce slot constants.
+(def- test-constants () -> i64
+  (chk "default-grace" (fx= (trc/MVC-DEFAULT-DRAIN-GRACE-MS) 15000))
+  (chk "max-grace" (fx= (trc/MVC-MAX-DRAIN-GRACE-MS) 300000))
+  (chk "teardown-budget" (fx= (trc/MVC-TEARDOWN-BUDGET-MS) 28000))
+  (chk "h1-max-slot" (fx= (trc/MVC-H1-MAX-NONCE-SLOT) 15999))
+  (chk "unified-slot" (fx= (trc/MVC-UNIFIED-NONCE-SLOT) 65534))
+  (chk "direct-slot" (fx= (trc/MVC-DIRECT-NONCE-SLOT) 65535))
+  (chk "slots-pairwise-disjoint"
+    (and (fx< (trc/MVC-H1-MAX-NONCE-SLOT) (trc/MVC-UNIFIED-NONCE-SLOT))
+         (fx< (trc/MVC-UNIFIED-NONCE-SLOT) (trc/MVC-DIRECT-NONCE-SLOT))))
+  (chk "nonce-seq-limit" (fx= (trc/MVC-NONCE-SEQ-LIMIT) 1099511627776))
+  (chk "nonce-block-size" (fx= (trc/MVC-NONCE-BLOCK-SIZE) 4096))
+  (chk "outcome-graceful" (match (trc/ShutdownGraceful) ((trc/ShutdownGraceful) t) (_ nil)))
+  (chk "outcome-expired" (match (trc/ShutdownDeadlineExpired) ((trc/ShutdownDeadlineExpired) t) (_ nil)))
+  11)
+
+;; Verify drain-grace-ms and ShutdownFlagFile path / poll-ms validation bounds.
+(def- test-grace-and-trigger () -> i64
+  (chk "grace-zero" (res/ok-p (trc/mvc-validate-drain-grace 0)))
+  (chk "grace-default" (res/ok-p (trc/mvc-validate-drain-grace 15000)))
+  (chk "grace-max" (res/ok-p (trc/mvc-validate-drain-grace 300000)))
+  (chk "grace-neg-err" (res/err-p (trc/mvc-validate-drain-grace -1)))
+  (chk "grace-over-err" (res/err-p (trc/mvc-validate-drain-grace 300001)))
+  (chk "trig-none" (res/ok-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownNone))))
+  (chk "trig-valid-flag" (res/ok-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/app/stop.flag" 50))))
+  (chk "trig-empty-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "" 50))))
+  (chk "trig-rel-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "stop.flag" 50))))
+  (chk "trig-dir-slash-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/app/" 50))))
+  (chk "trig-dotdot-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/../etc/flag" 50))))
+  (chk "trig-dot-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/./flag" 50))))
+  (chk "trig-double-slash-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run//flag" 50))))
+  (chk "trig-ctl-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/a\nb" 50))))
+  (chk "trig-poll-low-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/app/stop.flag" 5))))
+  (chk "trig-poll-high-err" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/run/app/stop.flag" 60001))))
+  16)
+
+;; Verify canonical https:// authority validation, single-source port validation, and production port == 0 rejection.
+(def- test-origin-port () -> i64
+  (chk "https-default-443" (res/ok-p (trc/mvc-validate-unified-origin-port "https://board.example.com" 443 443 "0.0.0.0" t nil nil nil)))
+  (chk "https-app-port-0-ok" (res/ok-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443" 0 8443 "0.0.0.0" t nil nil nil)))
+  (chk "https-ipv4-ok" (res/ok-p (trc/mvc-validate-unified-origin-port "https://127.0.0.1:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+  (chk "https-ipv6-ok" (res/ok-p (trc/mvc-validate-unified-origin-port "https://[::1]:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+  (chk "clr-http-ok" (res/ok-p (trc/mvc-validate-unified-origin-port "http://127.0.0.1:8080" 8080 8080 "127.0.0.1" nil nil t nil)))
+  (chk "reject-port-conflict" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443" 8080 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-prod-port-0" (res/err-p (trc/mvc-validate-unified-origin-port "" 0 0 "127.0.0.1" t nil nil nil)))
+  (chk "reject-test-port-0-non-loopback" (res/err-p (trc/mvc-validate-unified-origin-port "" 0 0 "0.0.0.0" t nil nil t)))
+  (chk "reject-test-port-0-nonempty-origin" (res/err-p (trc/mvc-validate-unified-origin-port "https://127.0.0.1:8443" 0 0 "127.0.0.1" t nil nil t)))
+  (chk "accept-test-port-0-loopback-empty" (res/ok-p (trc/mvc-validate-unified-origin-port "" 0 0 "127.0.0.1" t nil nil t)))
+  (chk "reject-http-on-tls" (res/err-p (trc/mvc-validate-unified-origin-port "http://127.0.0.1:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+  (chk "reject-http-on-h3" (res/err-p (trc/mvc-validate-unified-origin-port "http://127.0.0.1:8443" 8443 8443 "127.0.0.1" nil t nil nil)))
+  (chk "reject-userinfo" (res/err-p (trc/mvc-validate-unified-origin-port "https://u:p@board.example.com:8443" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-trailing-slash" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443/" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-path" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443/app" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-query" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443?x=1" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-fragment" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8443#sec" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-port-mismatch" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:8444" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-missing-nondefault-port" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-leading-zero-port" (res/err-p (trc/mvc-validate-unified-origin-port "https://board.example.com:08443" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-uppercase-host" (res/err-p (trc/mvc-validate-unified-origin-port "https://Board.Example.com:8443" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-bad-numeric-host" (res/err-p (trc/mvc-validate-unified-origin-port "https://999.999.999.999:8443" 8443 8443 "0.0.0.0" t nil nil nil)))
+  (chk "reject-bracketed-ipv4" (res/err-p (trc/mvc-validate-unified-origin-port "https://[127.0.0.1]:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+  (chk "reject-tls-and-clr" (res/err-p (trc/mvc-validate-unified-origin-port "https://127.0.0.1:8443" 8443 8443 "127.0.0.1" t nil t nil)))
+  24)
+
+;; Verify unified peer-IP stripping, loopback classification (incl. ::ffff:127.0.0.1), and forwarding headers.
+(def- test-peer-and-forwarding () -> i64
+  (chk "strip-v4-port" (equal (or (trc/mvc-strip-peer-port "127.0.0.1:54321") "") "127.0.0.1"))
+  (chk "strip-v6-port" (equal (or (trc/mvc-strip-peer-port "[::1]:54321") "") "::1"))
+  (chk "strip-v4-bare" (equal (or (trc/mvc-strip-peer-port "203.0.113.5") "") "203.0.113.5"))
+  (chk "strip-v6-bare" (equal (or (trc/mvc-strip-peer-port "::1") "") "::1"))
+  (chk "strip-mapped-v6" (equal (or (trc/mvc-strip-peer-port "[::ffff:127.0.0.1]:443") "") "::ffff:127.0.0.1"))
+  (chk "strip-empty-nil" (null (trc/mvc-strip-peer-port "")))
+  (chk "strip-bad-port-0" (null (trc/mvc-strip-peer-port "127.0.0.1:0")))
+  (chk "strip-bad-port-lead0" (null (trc/mvc-strip-peer-port "127.0.0.1:080")))
+  (chk "strip-bracketed-v4-nil" (null (trc/mvc-strip-peer-port "[127.0.0.1]:80")))
+  (chk "loopback-v4" (trc/mvc-peer-is-loopback-p "127.0.0.1:44321"))
+  (chk "loopback-v4-subnet" (trc/mvc-peer-is-loopback-p "127.42.0.1"))
+  (chk "loopback-v6" (trc/mvc-peer-is-loopback-p "[::1]:8443"))
+  (chk "loopback-mapped" (trc/mvc-peer-is-loopback-p "[::ffff:127.0.0.1]:9000"))
+  (chk "loopback-empty-fail-closed" (not (trc/mvc-peer-is-loopback-p "")))
+  (chk "loopback-private-nil" (not (trc/mvc-peer-is-loopback-p "10.0.0.1:8080")))
+  (chk "loopback-mapped-private-nil" (not (trc/mvc-peer-is-loopback-p "::ffff:10.0.0.1")))
+  (chk "origin-loopback-http-v4" (trc/mvc-origin-is-loopback-http-p "http://127.0.0.1:8080"))
+  (chk "origin-loopback-http-localhost" (trc/mvc-origin-is-loopback-http-p "http://localhost:3000"))
+  (chk "origin-loopback-http-v6" (trc/mvc-origin-is-loopback-http-p "http://[::1]:8080"))
+  (chk "origin-https-not-loopback-http" (not (trc/mvc-origin-is-loopback-http-p "https://127.0.0.1:8443")))
+  (chk "origin-public-not-loopback" (not (trc/mvc-origin-is-loopback-http-p "http://example.com:8080")))
+  (chk "fwd-xff" (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "X-Forwarded-For" "1.2.3.4")))))
+  (chk "fwd-xf-prefix" (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "X-Forwarded-Custom" "1")))))
+  (chk "fwd-forwarded" (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "Forwarded" "for=1.2.3.4")))))
+  (chk "fwd-x-real-ip" (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "X-Real-IP" "1.2.3.4")))))
+  (chk "fwd-via" (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "Via" "1.1 edge")))))
+  (chk "fwd-clean-req" (not (trc/mvc-has-forwarding-headers-p (mk-req (list (cons "Host" "localhost") (cons "Accept" "*/*"))))))
+  27)
+
+;; Entry point returning 42 on full pass (matching tests/mvc/run_mvc_tests.aln convention).
+(def main () -> i64
+  (let* ((n1 (test-constants))
+         (n2 (test-grace-and-trigger))
+         (n3 (test-origin-port))
+         (n4 (test-peer-and-forwarding)))
+    (if (fx= (fx+ n1 (fx+ n2 (fx+ n3 n4))) 78) 42 1)))

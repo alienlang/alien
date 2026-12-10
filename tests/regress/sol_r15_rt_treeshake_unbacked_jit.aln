@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+
+;; A builtin closure is still callable when the immutable export table has no JIT compiler hook.
+;; Both call sites must raise the existing no-compiler error, not fail the native link.
+(def main () (!jit !try)
+  (let* ((forms '((def f () 1)))
+         (direct (xa-try (lambda () (xa-jit-call forms "f" nil))))
+         (indirect (xa-try (lambda () (apply xa-jit-call (list forms "f" nil))))))
+    (list (at direct 0) (at indirect 0)
+          (fx>= (string-find (at direct 1) "JIT compiler is not available" 0) 0)
+          (fx>= (string-find (at indirect 1) "JIT compiler is not available" 0) 0))))

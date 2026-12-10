@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Opus r15 audit M2: well-formed templates pass their abstract check, called or not: uncalled helpers, an effect
+;; polymorphic generic, generic-to-generic calls whose bounds entail the callee's, ADT pattern binders, list
+;; elements and an `!io` method used from an `!io` generic.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(trait (Show a) (shw ((x a)) -> str))
+(trait (Emit a) (emit ((x a)) -> i64 !io))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(impl (Show i64) (def shw ((x i64)) -> str (str x)))
+(impl (Emit i64) (def emit ((x i64)) -> i64 !io x))
+(data (Box a) (BoxOf (v a)))
+
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+(def (show-max (a Ord Show)) ((x a) (y a)) -> str (shw (max-of x y)))
+(def (unused-min (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) y x))
+(def (unbox-cmp (a Ord)) ((b (Box a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))
+(def (head-max (a Ord)) ((xs (list a)) (d a)) -> a (if (null xs) d (max-of (car xs) d)))
+(def (apply-max (a Ord) !e) ((f (fn (a) a !e)) (x a) (y a)) -> a !e (funcall f (max-of x y)))
+(def (loud (a Emit)) ((x a)) -> i64 !io (emit x))
+
+(def bump ((n i64)) -> i64 (+ n 1))
+
+(def main () -> (list any) !io
+  (list (show-max 3 9) (unbox-cmp (BoxOf 7) 2) (head-max (list 4 1) 2) (apply-max bump 3 9) (loud 5)))

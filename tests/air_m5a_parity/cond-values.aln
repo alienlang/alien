@@ -1,0 +1,51 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: cond-values
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: cond chains, truthiness, multi-form bodies, else vs shadowed local t, nested cond, GC churn inside clauses.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Force GC churn across n allocations while preserving kept.
+(def- churn ((n i64) kept)
+  (if (<= n 0)
+    kept
+    (let ((d (cons (vec n (+ n 1)) (str n))))
+      (churn (fx- n 1) kept))))
+
+;; Classify n using nested cond, multi-form bodies, and GC churn.
+(def- grade (n)
+  (cond
+    ((< n 0)
+     (churn 120 "unused")
+     (cond
+       ((< n -10) "deep-neg")
+       (else "neg")))
+    ((= n 0) "zero")
+    ((< n 10)
+     (churn 120 n)
+     (let ((p (cons n "small")))
+       (cat (cdr p) ":" (str (car p)))))
+    ((< n 100) "med")
+    (else "large")))
+
+;; Verify shadowed local t does not act as a catch-all cond clause.
+(def- cond-shadow-t (x)
+  (let ((t (box nil)))
+    (cond
+      (t "shadowed-bad")
+      (x "got-x")
+      (else "hit-else"))))
+
+;; Test cond without an else clause returning nil on fallthrough.
+(def- cond-no-else (x)
+  (cond
+    ((= x 1) "one")
+    ((= x 2) "two")))
+
+(print (grade (box -25)) (grade (box -5)) (grade (box 0)) (grade (box 4)) (grade (box 42)) (grade (box 500)))
+(print (cond-shadow-t (box nil)) (cond-shadow-t (box 0)) (cond-shadow-t (box "ok")))
+(print (cond-no-else (box 1)) (cond-no-else (box 2)) (cond-no-else (box 3)))

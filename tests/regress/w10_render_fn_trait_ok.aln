@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; W10-Render: multi-method trait with function-typed parameter and constrained generic caller.
+(trait (Fold a)
+  (fold1 ((x a) (f (fn (a i64) i64))) -> i64)
+  (fold2 ((x a) (g (fn (i64) i64))) -> i64))
+
+(impl (Fold i64)
+  (def fold1 ((x i64) (f (fn (i64 i64) i64))) -> i64 (f x 1))
+  (def fold2 ((x i64) (g (fn (i64) i64))) -> i64 (g x)))
+
+(def (run-fold (a Fold)) ((x a) (f (fn (a i64) i64)) (g (fn (i64) i64))) -> i64
+  (fx+ (fold1 x f) (fx+ (fold1 x f) (fold2 x g))))
+
+(def main () -> i64
+  (run-fold 5 (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) (lambda ((n i64)) -> i64 (fx* n 2))))

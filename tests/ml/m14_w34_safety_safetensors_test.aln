@@ -1,0 +1,1045 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m14_w34_safety_safetensors_test.aln -- W34 slice 1: path guard, safetensors loader and the Wave 3
+;;; libFuzzer harnesses, checked standalone on the current tree.
+;;;
+;;; Run from the repo root:
+;;;   build/alien-run --lib-dir lib tests/ml/m14_w34_safety_safetensors_test.aln
+;;;
+;;; 1. ext/ml/rt_path_guard.h: a C harness (embedded below, written to a temp dir) compiles the daemon in and checks
+;;;    `..` escapes, symlink escapes, embedded NUL bytes, the root jail (TMPDIR and ALIEN_ML_PATH_ROOTS), reserved and
+;;;    daemon-owned write targets (also a symlink-configured cache dir), atomic 0600 commits, 8 threads committing into
+;;;    the 64-file session table, and 8 racing first safetensors requests sharing one loader state.
+;;;    It is built with strict C11 (-Wall -Wextra -Werror), then again under ASan+UBSan and under TSan.
+;;; 2. ext/ml/rt_safetensors.h + lib/ml/safetensors.aln: the pure-Alien writer builds valid and deliberately
+;;;    malformed files and the C loader (rt_st_open_single_into) must accept exactly the valid ones, with the exact
+;;;    dtype, shape and offsets, and reject bad dtypes, shape/offset mismatches, gaps, overlaps, overflow, truncated or
+;;;    trailing JSON, bad UTF-8 and confinement violations (plain and ASan+UBSan builds). st-encode-raw returns Err,
+;;;    never a raise or an image the loader refuses, for every refused entry set (uint64_t shape prefix overflow before
+;;;    a 0 dim, more than 1048576 tensors, malformed entries, images over the 64 MiB string cap), and st-encoded-size
+;;;    predicts every image length exactly, up to an image of exactly 64 MiB.
+;;; 3. tests/ml/fuzz/*.c: every harness and the mock driver compile with strict C11, and each fuzzer runs a
+;;;    deterministic seeded smoke pass under ASan+UBSan through an embedded libFuzzer-compatible driver (no libFuzzer
+;;;    runtime needed). The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
+;;;    whose element count overflows before a trailing 0 dim) through its real dispatch path and checks every reply.
+;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are probed), and
+;;; M14_W34_FUZZ_RUNS scales the smoke passes. Missing tools print "[SKIP] <check>: <tool> not found" and are counted
+;;; in the summary, never reported as passes.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.safetensors :as st)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m14_w34_safety_safetensors_test: " label))))
+
+;; Prints a PASS/FAIL line and returns 0 on pass, 1 on failure, so callers can sum failures.
+(def- verdict ((ok bool) (label str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label)) (if ok 0 1)))
+
+;; Sums a list of failure counts.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Collects the non-empty compiler paths among xs.
+(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
+    (t (present (cdr xs) acc))))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Returns t when cc links and runs a trivial program with the sanitizer flag.
+(def- san-works-p ((cc str) (flag str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "san_probe.c"))
+         (out (sh/path-join tmp (cat "san_probe" (str (len flag)))))
+         (_w (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-timeout 300 nil (list cc flag src "-o" out) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-timeout 60 nil (list out) "") 0) 0))))
+
+;; Returns the first candidate compiler whose sanitizer runtime links and runs, or "".
+(def- first-san-cc ((cands (list str)) (flag str) (tmp str)) -> str (!fs !fs-ro !exec !try)
+  (cond
+    ((null cands) "")
+    ((san-works-p (car cands) flag tmp) (car cands))
+    (t (first-san-cc (cdr cands) flag tmp))))
+
+;; Strict C11 warning flags shared by every build.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"))
+
+;; ASan+UBSan flags (no recovery, so any report fails the run).
+(def- asan-flags () -> (list str)
+  (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+
+;; One build job #(label argv nil nil timeout) for sh run-parallel.
+(def- job ((label str) (argv (list str))) -> any
+  (vec label argv nil nil 1800))
+
+;; Harness builds: plain strict C11 always, ASan+UBSan and TSan when a capable compiler exists.
+(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str)) -> (list any)
+  (let ((base (append (strict-flags) (list src))))
+    (append (list (job "harness strict C11" (append (cons cc base) (list "-o" (sh/path-join tmp "h_plain") "-ldl" "-lm"))))
+            (append (if (equal san "") nil
+                      (list (job "harness ASan+UBSan" (append (cons san (append (asan-flags) base))
+                                                              (list "-o" (sh/path-join tmp "h_asan") "-ldl" "-lm")))))
+                    (if (equal tsan "") nil
+                      (list (job "harness TSan" (append (cons tsan (cons "-fsanitize=thread" base))
+                                                        (list "-o" (sh/path-join tmp "h_tsan") "-ldl" "-lm")))))))))
+
+;; The fuzz harness stems under tests/ml/fuzz/.
+(def- fuzzers () -> (list str)
+  (list "w3_prof_json_fuzz" "w3_path_guard_fuzz" "w3_num_parse_fuzz" "w3_ipc_line_fuzz" "w5h_stream_tag_fuzz"))
+
+;; Strict C11 compile-only jobs for every fuzz source plus the mock driver extension.
+(def- strict-fuzz-jobs ((cc str) (names (list str)) (tmp str)) -> (list any)
+  (if (null names)
+    nil
+    (cons (job (cat "strict C11 " (car names) ".c")
+               (append (cons cc (strict-flags))
+                       (list "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o")))))
+          (strict-fuzz-jobs cc (cdr names) tmp))))
+
+;; ASan+UBSan link jobs: each fuzzer with the deterministic driver, plus the mock CUDA driver and mock cuBLAS.
+(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str)) -> (list any)
+  (if (null names)
+    (list (job "ASan mock CUDA driver" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-Wall" "-Wextra"
+                                             "-Werror" "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
+                                             "-o" (sh/path-join tmp "libw3cuda.so")))
+          (job "ASan mock cuBLAS" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-w" "-Iext/ml"
+                                        "ext/ml/mock_libcublas.c" "-o" (sh/path-join tmp "libw3cublas.so"))))
+    (cons (job (cat "ASan+UBSan " (car names))
+               (append (cons san (append (asan-flags) (strict-flags)))
+                       (list (cat "tests/ml/fuzz/" (car names) ".c") drv "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")))
+          (san-fuzz-jobs san (cdr names) drv tmp))))
+
+;; Prints one build result and returns its failure count, relaying compiler output on failure.
+(def- build-verdict ((r any)) -> i64 !io
+  (let ((good (fx= (at r 1) 0)))
+    (if good nil (relay-lines "  " (s/split-lines (cat (at r 2) (at r 3)))))
+    (verdict good (cat "build " (str (at r 0))))))
+
+;; Maps build-verdict over run-parallel results.
+(def- build-verdicts ((rs (list any)) (acc (list i64))) -> (list i64) !io
+  (if (null rs) (reverse acc) (build-verdicts (cdr rs) (cons (build-verdict (car rs)) acc))))
+
+;; Sanitizer runtime options: leaks checked and any report aborts.
+(def- san-env () -> (list (pair str str))
+  (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1:halt_on_error=1")
+        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")
+        (cons "TSAN_OPTIONS" "halt_on_error=1:second_deadlock_stack=1")))
+
+;; Runs one harness mode in a fresh sandbox; passes iff it exits 0 with no [FAIL] line. Returns the failure count.
+(def- run-pg ((label str) (exe str) (mode str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sb (sh/path-join tmp (cat "sb_" (cat (sh/basename exe) (cat "_" mode)))))
+         (_m (sh/mkdir-p sb))
+         (r (sh/exec-timeout 600 (san-env) (list exe mode sb) ""))
+         (good (and (fx= (at r 0) 0) (not (s/contains (at r 1) "[FAIL]")) (s/contains (at r 1) "[SUMMARY]"))))
+    (relay-lines "  " (s/split-lines (at r 1)))
+    (if good nil (relay-lines "  [stderr] " (s/split-lines (at r 2))))
+    (verdict good (cat label " " mode " (rc " (cat (str (at r 0)) ")")))))
+
+;; Runs the path-guard and threaded modes on each built harness binary.
+(def- run-pg-all ((exes (list (pair str str))) (tmp str) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null exes)
+    acc
+    (let ((e (car exes)))
+      (run-pg-all (cdr exes) tmp (cons (run-pg (car e) (cdr e) "pg" tmp) (cons (run-pg (car e) (cdr e) "pgmt" tmp) acc))))))
+
+;; Little-endian u64 of a non-negative length, for hand-framed files.
+(def- u64le ((v i64)) -> str
+  (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+;; One tensor member of a hand-written header: "name":{"dtype":..,"shape":..,"data_offsets":..}.
+(def- tj ((name str) (dtype str) (shape str) (offs str)) -> str
+  (cat "\"" name "\":{\"dtype\":\"" dtype "\",\"shape\":" shape ",\"data_offsets\":" offs "}"))
+
+;; Valid entries for the pure writer: f32 matrix, bf16 vector, i64 scalar, a JSON-escaped name, a zero-size tensor.
+(def- valid-entries () -> (list any)
+  (list (list "w" "F32" (list 2 3) (s/repeat "a" 24)) (list "b" "BF16" (list 4) (s/repeat "b" 8))
+        (list "s" "I64" nil (s/repeat "c" 8)) (list "q\"uo\\te" "U8" (list 3) "xyz")
+        (list "z" "F32" (list 0 5) "")))
+
+;; Expected loader listing of valid-entries, in header order.
+(def- valid-listing () -> str
+  "w:F32:2x3:0:24 b:BF16:4:24:32 s:I64:s:32:40 q\"uo\\te:U8:3:40:43 z:F32:0x5:43:43")
+
+;; Malformed images (file name . bytes) that the loader must reject with ERR_INVALID_ARG.
+(def- bad-images () -> (list (pair str str))
+  (let ((w4 (tj "w" "F32" "[1]" "[0,4]")))
+    (list (cons "bad_dtype" (st/st-frame (cat "{" (tj "w" "F31" "[1]" "[0,4]") "}") "aaaa"))
+          (cons "shape_mismatch" (st/st-frame (cat "{" (tj "w" "F32" "[2,3]" "[0,20]") "}") (s/repeat "a" 20)))
+          (cons "gap" (st/st-frame (cat "{" w4 "," (tj "v" "F32" "[1]" "[8,12]") "}") (s/repeat "a" 12)))
+          (cons "overlap" (st/st-frame (cat "{" (tj "w" "F32" "[2]" "[0,8]") "," (tj "v" "F32" "[2]" "[4,12]") "}")
+                                       (s/repeat "a" 12)))
+          (cons "trailing_data" (st/st-frame (cat "{" w4 "}") (s/repeat "a" 8)))
+          (cons "numel_overflow" (st/st-frame (cat "{" (tj "w" "F32" "[4294967296,4294967296,16]" "[0,4]") "}") "aaaa"))
+          (cons "prefix_overflow_zero"
+                (st/st-frame (cat "{" (tj "z" "F32" "[4294967296,4294967296,0]" "[0,0]") "}") ""))
+          (cons "dim_u64_overflow" (st/st-frame (cat "{" (tj "w" "U8" "[18446744073709551617]" "[0,1]") "}") "a"))
+          (cons "beyond_data" (st/st-frame (cat "{" (tj "w" "U8" "[1000]" "[0,1000]") "}") "aaaa"))
+          (cons "reversed_offsets" (st/st-frame (cat "{" (tj "w" "F32" "[1]" "[4,0]") "}") "aaaa"))
+          (cons "three_offsets" (st/st-frame (cat "{" (tj "w" "F32" "[1]" "[0,4,8]") "}") (s/repeat "a" 8)))
+          (cons "truncated_json" (st/st-frame "{\"w\":{\"dtype\":\"F32\"" ""))
+          (cons "trailing_garbage" (st/st-frame (cat "{" w4 "}x") "aaaa"))
+          (cons "duplicate_name" (st/st-frame (cat "{" w4 "," (tj "w" "F32" "[1]" "[4,8]") "}") (s/repeat "a" 8)))
+          (cons "leading_zero" (st/st-frame (cat "{" (tj "w" "F32" "[01]" "[0,4]") "}") "aaaa"))
+          (cons "negative_dim" (st/st-frame (cat "{" (tj "w" "F32" "[-1]" "[0,4]") "}") "aaaa"))
+          (cons "fraction_dim" (st/st-frame (cat "{" (tj "w" "F32" "[1.0]" "[0,4]") "}") "aaaa"))
+          (cons "rank9" (st/st-frame (cat "{" (tj "w" "F32" "[1,1,1,1,1,1,1,1,1]" "[0,4]") "}") "aaaa")))))
+
+;; More malformed images: schema, UTF-8 and framing violations.
+(def- bad-images-2 () -> (list (pair str str))
+  (let ((w4 (tj "w" "F32" "[1]" "[0,4]")))
+    (list (cons "missing_offsets" (st/st-frame "{\"w\":{\"dtype\":\"F32\",\"shape\":[1]}}" "aaaa"))
+          (cons "extra_key" (st/st-frame "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"x\":1}}" "aaaa"))
+          (cons "metadata_not_string" (st/st-frame (cat "{\"__metadata__\":{\"a\":1}," w4 "}") "aaaa"))
+          (cons "bad_utf8_name" (st/st-frame (cat "{" (tj (cat "w" (bytes-byte 255)) "F32" "[1]" "[0,4]") "}") "aaaa"))
+          (cons "control_byte_name" (st/st-frame (cat "{" (tj (cat "w" (bytes-byte 1)) "F32" "[1]" "[0,4]") "}") "aaaa"))
+          (cons "overlong_utf8" (st/st-frame (cat "{" (tj (cat (bytes-byte 192) (bytes-byte 175)) "F32" "[1]" "[0,4]") "}")
+                                             "aaaa"))
+          (cons "lone_surrogate" (st/st-frame (cat "{" (tj "\\ud800" "F32" "[1]" "[0,4]") "}") "aaaa"))
+          (cons "escaped_nul" (st/st-frame (cat "{" (tj "a\\u0000b" "F32" "[1]" "[0,4]") "}") "aaaa"))
+          (cons "top_level_array" (st/st-frame "[]" ""))
+          (cons "hdr_len_beyond_file" (cat (u64le 1000) "{}"))
+          (cons "hdr_len_one" (cat (u64le 1) "{}"))
+          (cons "tiny_file" "abc"))))
+
+;; Valid hand-framed images (file name . expected listing): whitespace, metadata escapes, an empty file.
+(def- good-images () -> (list (pair str (pair str str)))
+  (list (cons "spaced" (cons (st/st-frame (cat "{ " (tj "w" "F32" "[ 1 ]" "[ 0 , 4 ]") " }   ") "aaaa") "w:F32:1:0:4"))
+        (cons "metadata_escapes"
+              (cons (st/st-frame (cat "{\"__metadata__\":{\"k\\u00e9\":\"\\ud83d\\ude00\\n\"}," (tj "w" "U8" "[2]" "[0,2]") "}")
+                                 "ab")
+                    "w:U8:2:0:2"))
+        (cons "metadata_only" (cons (st/st-frame "{\"__metadata__\":{}}" "") ""))
+        (cons "encoded_edges"
+              (cons (str (cdr (st/st-encode-raw (list (list "r8" "U8" (list 1 1 1 1 1 1 1 1) "a")
+                                                      (list (s/repeat "n" 4096) "U8" (list 2) "bc")))))
+                    (cat "r8:U8:1x1x1x1x1x1x1x1:0:1 " (s/repeat "n" 4096) ":U8:2:1:3")))
+        (cons "encoded_zero_dims"
+              (cons (str (cdr (st/st-encode-raw (list (list "a" "F32" (list 0 4294967296 4294967296) "")
+                                                      (list "b" "F32" (list 4294967296 0 4294967296) "")
+                                                      (list "c" "U8" (list 288230376151711744 8 0) "")))))
+                    (cat "a:F32:0x4294967296x4294967296:0:0 b:F32:4294967296x0x4294967296:0:0 "
+                         "c:U8:288230376151711744x8x0:0:0")))
+        (cons "encoded_escapes" (cons (str (cdr (st/st-encode-raw (list (list (esc-name) "U8" (list 3) "xyz")))))
+                                      (cat (esc-name) ":U8:3:0:3")))))
+
+;; A name with every JSON escape class the writer emits (quote, backslash, control bytes) plus DEL and UTF-8.
+(def- esc-name () -> str
+  (cat "q\"" (bytes-byte 1) "\\" (bytes-byte 31) (bytes-byte 127) "e" (bytes-byte 195) (bytes-byte 169)))
+
+;; Entry sets the native loader refuses: st-encode-raw must return Err, never a malformed image (R87).
+(def- bad-encodes () -> (list any)
+  (list (list (list "w" "F32" (list 2147483648 1073741824) ""))
+        (list (list "w" "U8" (list 4294967296 4294967296 16) ""))
+        (list (list "w" "F32" (list -1 -4) (s/repeat "a" 16)))
+        (list (list "w" "U8" (list 1 1 1 1 1 1 1 1 1) "a"))
+        (list (list "w" "U8" (list 1) "a") (list "w" "U8" (list 1) "b"))
+        (list (list "__metadata__" "U8" (list 1) "a"))
+        (list (list (cat "a" (bytes-byte 0) "b") "U8" (list 1) "a"))
+        (list (list (cat "w" (bytes-byte 255)) "U8" (list 1) "a"))
+        (list (list (s/repeat "n" 4097) "U8" (list 1) "a"))
+        (list (list "w" "U8" (list "1") "a"))
+        (list (list "w" "U8" (list 1.0) "a"))
+        (list (list "z" "F32" (list 4294967296 4294967296 0) ""))
+        (list (list "z" "U8" (list 576460752303423488 32 0) ""))
+        (list (list "w" 123 (list 1) "a"))
+        (list 42)))
+
+;; True when st-encode-raw returns Err for every entry set.
+(def- all-err ((sets (list any))) -> bool
+  (or (null sets) (and (eq (car (st/st-encode-raw (car sets))) 'err) (all-err (cdr sets)))))
+
+;; Entry sets st-encode-raw must refuse, each with (a substring of) the reason it reports (R89).
+(def- reason-encodes () -> (list any)
+  (list (cons (list (list "z" "F32" (list 4294967296 4294967296 0) "")) "entry 0: shape element count or byte size")
+        (cons (list (list "z" "F32" (list 10000000000 10000000000 0) "")) "overflows uint64")
+        (cons (list (list "z" "U8" (list 576460752303423488 32 0) "")) "overflows uint64")
+        (cons (list (list "w" "F64" (list 576460752303423488 16) "")) "overflows uint64")
+        (cons (list (list "w" 123 (list 1) "a")) "entry 0: unknown dtype")
+        (cons (list (list "w" nil (list 1) "a")) "entry 0: unknown dtype")
+        (cons (list 42) "entry 0: not a (name dtype shape raw-bytes) list")
+        (cons (list (list "w" "U8" (list 1) "a") (list "v" "U8" (list 1))) "entry 1: not a (name")
+        (cons (list (list "w" "U8" (list 1) "a" "extra")) "entry 0: not a (name")
+        (cons (list (cons "w" "U8")) "entry 0: not a (name")
+        (cons (list (list 7 "U8" (list 1) "a")) "entry 0: name must be")
+        (cons (list (list "w" "U8" (list 1) 5)) "entry 0: raw bytes must be a string")
+        (cons (list (list "w" "U8" 5 "a")) "entry 0: shape must be")
+        (cons (cons (list "w" "U8" (list 1) "a") 5) "entries must be a proper list")
+        (cons (copies (list "w" "U8" (list 1) "a") 1048577 nil) "more than 1048576 tensors")
+        (cons (copies (list "w" "U8" (list 1) "a") 1048576 nil) "entry 1: name must be")
+        (cons (long-names 0 20000 4000 "n" nil) "the image needs 81020040 bytes, over the 67108864-byte string cap")
+        (cons (long-names 0 2800 4096 (bytes-byte 1) nil) "the image needs 68899640 bytes")
+        (cons (two-payloads (s/repeat "x" 41943040)) "the image needs 83886264 bytes")))
+
+;; Two 40 MiB U8 tensors sharing payload p: an image over the 64 MiB string cap made of payload bytes.
+(def- two-payloads ((p str)) -> (list any)
+  (list (list "a" "U8" (list (len p)) p) (list "b" "U8" (list (len p)) p)))
+
+;; n copies of e (a long list built without walking it).
+(def- copies ((e any) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (copies e (fx- n 1) (cons e acc))))
+
+;; Entries i..n-1 of shape [0] named by a 4-letter prefix (unique for n <= 456976) padded with fill to w bytes.
+(def- long-names ((i i64) (n i64) (w i64) (fill str) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (let ((pre (cat (bytes-byte (fx+ 97 (fxmod i 26))) (bytes-byte (fx+ 97 (fxmod (fx/ i 26) 26)))
+                    (bytes-byte (fx+ 97 (fxmod (fx/ i 676) 26))) (bytes-byte (fx+ 97 (fx/ i 17576))))))
+      (long-names (fx+ i 1) n w fill (cons (list (cat pre (s/repeat fill (fx- w 4))) "U8" (list 0) "") acc)))))
+
+;; Number of entry sets whose st-encode-raw result is not an Err carrying the expected reason.
+(def- reason-misses ((xs (list any)) (acc i64)) -> i64 !io
+  (if (null xs)
+    acc
+    (let* ((want (str (cdr (car xs))))
+           (r (st/st-encode-raw (car (car xs))))
+           (ok (and (eq (car r) 'err) (s/contains (str (cdr r)) want))))
+      (if ok nil (print (cat "  expected Err containing \"" want "\", got " (str (car r)) " "
+                             (if (eq (car r) 'err) (str (cdr r)) (cat (str (len (str (cdr r)))) " B")))))
+      (reason-misses (cdr xs) (if ok acc (fx+ acc 1))))))
+
+;; Valid entry sets whose image lengths cover every padding residue, escapes, multi-digit dims and offsets.
+(def- size-sets () -> (list any)
+  (list (valid-entries) nil (list (list "" "U8" nil "a")) (list (list (esc-name) "I16" (list 0 123456789 42) ""))
+        (list (list "r8" "U8" (list 1 1 1 1 1 1 1 1) "a") (list (s/repeat "\\" 4096) "U8" (list 2) "bc"))
+        (pad-set 1 nil) (pad-set 2 nil) (pad-set 3 nil) (pad-set 4 nil) (pad-set 5 nil) (pad-set 6 nil) (pad-set 7 nil)
+        (pad-set 8 nil) (span-set 0 300 nil)))
+
+;; One BF16 entry with a k-byte name (k = 1..8 walks the header length through every residue mod 8).
+(def- pad-set ((k i64) (acc (list any))) -> (list any)
+  (cons (list (s/repeat "p" k) "BF16" (list k) (s/repeat "v" (fx* 2 k))) acc))
+
+;; Entries i..n-1 named by their index with payloads of i mod 37 bytes (offsets of 1 to 5 digits).
+(def- span-set ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (span-set (fx+ i 1) n (cons (list (str i) "U8" (list (fxmod i 37)) (s/repeat "d" (fxmod i 37))) acc))))
+
+;; Number of valid sets whose st-encoded-size differs from the length of the image st-encode-raw builds.
+(def- size-misses ((xs (list any)) (acc i64)) -> i64 !io
+  (if (null xs)
+    acc
+    (let* ((sz (st/st-encoded-size (car xs))) (enc (st/st-encode-raw (car xs)))
+           (ok (and (eq (car sz) 'ok) (eq (car enc) 'ok) (= (cdr sz) (len (str (cdr enc)))))))
+      (if ok nil (print (cat "  st-encoded-size " (str (cdr sz)) " vs image " (str (car enc)) " "
+                             (if (eq (car enc) 'ok) (str (len (str (cdr enc)))) (str (cdr enc))))))
+      (size-misses (cdr xs) (if ok acc (fx+ acc 1))))))
+
+;; Escape-heavy members followed by one n-byte U8 payload: the image length moves 1:1 with n while n keeps 8 digits.
+(def- cap-entries ((n i64)) -> (list any)
+  (list (list (esc-name) "U8" (list 0 123456789) "") (list "big" "U8" (list n) (s/repeat "x" n))))
+
+;; The 64 MiB cap is exact: calibrated on a 10 MB image, an image of exactly 67108864 bytes encodes (and its size
+;; is predicted) while one byte more is an Err that reports 67108865 bytes, never a String length limit raise.
+(def- cap-boundary () -> bool
+  (let* ((l0 (len (str (cdr (st/st-encode-raw (cap-entries 10000000))))))
+         (n (fx+ 10000000 (fx- 67108864 l0)))
+         (at-cap (st/st-encode-raw (cap-entries n)))
+         (ok-at (and (eq (car at-cap) 'ok) (fx= (len (str (cdr at-cap))) 67108864)))
+         (over-set (cap-entries (fx+ n 1)))
+         (over (st/st-encode-raw over-set))
+         (sz-over (st/st-encoded-size over-set)))
+    (and ok-at (eq (car over) 'err) (s/contains (str (cdr over)) "needs 67108865 bytes")
+         (eq (car sz-over) 'ok) (= (cdr sz-over) 67108865))))
+
+;; Pure checks of the Alien writer: dtype sizes, shape specs, token encoding, framing and alignment.
+(def- pure-checks () -> i64 !io
+  (let* ((enc (st/st-encode-raw (valid-entries)))
+         (img (if (eq (car enc) 'ok) (str (cdr enc)) ""))
+         (hlen (if (fx>= (len img) 8) (bytes-u32-at img 0) -1))
+         (bad (st/st-encode-raw (list (list "w" "F32" (list 2 3) "short")))))
+    (total (list (verdict (and (fx= (st/st-dtype-size "F32") 4) (fx= (st/st-dtype-size "BF16") 2)
+                               (fx= (st/st-dtype-size "F8_E4M3") 1) (fx= (st/st-dtype-size "I64") 8)
+                               (fx= (st/st-dtype-size "F31") 0))
+                          "st-dtype-size table")
+                 (verdict (and (equal (st/st-shape-spec (list 2 3)) "2x3") (equal (st/st-shape-spec nil) "s"))
+                          "st-shape-spec")
+                 (verdict (equal (st/st-pct-encode "a b/%:") "a%20b/%25%3A") "st-pct-encode escapes non-token bytes")
+                 (verdict (eq (car bad) 'err) "st-encode-raw rejects a payload that does not match dtype x shape")
+                 (verdict (all-err (bad-encodes))
+                          "st-encode-raw rejects wrapped/negative shapes, rank 9, non-integer dims and loader-refused names")
+                 (verdict (fx= (reason-misses (reason-encodes) 0) 0)
+                          (cat "st-encode-raw returns the reason for uint64 prefix overflow before a 0 dim, malformed "
+                               "entries, more than 1048576 tensors and images over the 64 MiB string cap"))
+                 (verdict (fx= (size-misses (size-sets) 0) 0) "st-encoded-size predicts every image length exactly")
+                 (verdict (cap-boundary) "st-encode-raw builds an image of exactly 64 MiB and refuses one byte more")
+                 (verdict (and (eq (car enc) 'ok) (fx= (fxmod (fx+ 8 hlen) 8) 0) (fx= (len img) (fx+ 8 (fx+ hlen 43)))
+                               (s/starts-with (sub img 8 (len img)) "{\"__metadata__\":{\"format\":\"pt\"}"))
+                          "st-encode-raw frames an 8-byte aligned image"))
+           0)))
+
+;; Writes (name . bytes) images into dir.
+(def- write-images ((dir str) (imgs (list (pair str any)))) -> bool (!fs !try)
+  (if (null imgs)
+    t
+    (let* ((e (car imgs)) (v (cdr e)) (bytes (if (stringp v) v (car v))))
+      (progn (write-file (sh/path-join dir (car e)) bytes) (write-images dir (cdr imgs))))))
+
+;; Parses harness st output into a map from path token to the rest of its line.
+(def- parse-st ((lines (list str)) (m (map str str))) -> (map str str)
+  (if (null lines)
+    m
+    (let* ((ln (car lines)) (sp (s/index-of ln " ")))
+      (parse-st (cdr lines) (if (fx< sp 0) m (put m (sub ln 0 sp) (sub ln (fx+ sp 1) (len ln))))))))
+
+;; Checks every rejected image replies ERR <code>; returns the failure count.
+(def- expect-errs ((m (map str str)) (names (list str)) (code str) (label str) (acc i64)) -> i64 !io
+  (if (null names)
+    acc
+    (let* ((got (get-or m (car names) "<no reply>"))
+           (ok (s/starts-with got (cat "ERR " code))))
+      (expect-errs m (cdr names) code label
+                   (fx+ acc (verdict ok (cat label " rejects " (car names) ": " got)))))))
+
+;; Checks every accepted hand-framed image lists exactly its expected tensors.
+(def- expect-goods ((m (map str str)) (imgs (list (pair str (pair str str)))) (label str) (acc i64)) -> i64 !io
+  (if (null imgs)
+    acc
+    (let* ((nm (car (car imgs))) (want (cdr (cdr (car imgs))))
+           (got (get-or m nm "<no reply>"))
+           (ok (and (s/starts-with got "OK ") (if (equal want "") (s/starts-with got "OK n=0 data=0 ")
+                                                (s/ends-with got (cat " " want))))))
+      (expect-goods m (cdr imgs) label (fx+ acc (verdict ok (cat label " accepts " nm ": " got)))))))
+
+;; Writes every safetensors fixture into the session dir and returns the path tokens to open, in order.
+(def- st-fixtures ((sess str) (ln (? str))) -> (list str) (!fs !fs-ro !exec !try)
+  (let* ((enc (st/st-encode-raw (valid-entries)))
+         (_v (write-file (sh/path-join sess "valid.safetensors") (str (cdr enc))))
+         (_b (write-images sess (append (bad-images) (bad-images-2))))
+         (_g (write-images sess (good-images)))
+         (_l (if (null ln) nil (sh/exec-cmd (list ln "-s" "valid.safetensors" (sh/path-join sess "link.safetensors")) ""))))
+    (append (list "valid.safetensors" (sh/path-join sess "valid.safetensors"))
+            (append (map-car (append (bad-images) (bad-images-2)))
+                    (append (map-car (good-images))
+                            (append (list "../outside.safetensors" "/etc/passwd" "missing.safetensors")
+                                    (if (null ln) nil (list "link.safetensors"))))))))
+
+;; File names of an image list.
+(def- map-car ((xs (list any))) -> (list str)
+  (if (null xs) nil (cons (car (car xs)) (map-car (cdr xs)))))
+
+;; Opens every fixture with one harness build and checks each verdict; returns the failure count.
+(def- run-st ((label str) (exe str) (sess str) (paths (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 600 (san-env) (append (list exe "st" sess) paths) ""))
+         (m (parse-st (s/split-lines (at r 1)) (make-map)))
+         (hdr (fx- (fx- (fx- (len (str (cdr (st/st-encode-raw (valid-entries))))) 8) 43) 0))
+         (want (cat "OK n=5 data=43 hdr=" (str hdr) " " (valid-listing)))
+         (abs (sh/path-join sess "valid.safetensors")))
+    (if (fx= (at r 0) 0) nil (relay-lines "  [stderr] " (s/split-lines (at r 2))))
+    (total (list (verdict (fx= (at r 0) 0) (cat label " exits 0 (rc " (str (at r 0)) ")"))
+                 (verdict (equal (get-or m "valid.safetensors" "") want)
+                          (cat label " loads the Alien-written file exactly: " (get-or m "valid.safetensors" "<no reply>")))
+                 (verdict (equal (get-or m abs "") want) (cat label " loads it by absolute path under an allowed root"))
+                 (expect-errs m (map-car (append (bad-images) (bad-images-2))) "ERR_INVALID_ARG" label 0)
+                 (expect-goods m (good-images) label 0)
+                 (expect-errs m (list "../outside.safetensors" "/etc/passwd") "ERR_INVALID_ARG" label 0)
+                 (expect-errs m (if (has m "link.safetensors") (list "missing.safetensors" "link.safetensors")
+                                  (list "missing.safetensors"))
+                              "ERR_IO" label 0))
+           0)))
+
+;; Smoke-pass run count (M14_W34_FUZZ_RUNS overrides the default 20000).
+(def- fuzz-runs () -> i64 (!fs-ro !exec)
+  (let ((v (s/parse-int-strict (sh/getenv-or "M14_W34_FUZZ_RUNS" "20000"))))
+    (if (or (null v) (fx< v 1)) 20000 v)))
+
+;; Seed inputs (fuzzer . bytes) that steer each harness past its input decoding.
+(def- seeds () -> (list (pair str str))
+  (list (cons "w3_prof_json_fuzz" "{\"a\":[1,2.5e3,\"x\\u00e9\"],\"b\":null}")
+        (cons "w3_prof_json_fuzz" (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))
+        (cons "w3_path_guard_fuzz" "sess/sub/../file")
+        (cons "w3_path_guard_fuzz" "/tmp//./x/../y")
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 0) "18446744073709551616"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 1) "-1.5e308"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 3) "w:2x3"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 4) "nan"))
+        (cons "w3_ipc_line_fuzz" "FILL f32 4 2.0\nFREE @15\nSTATS\n")
+        (cons "w3_ipc_line_fuzz" "PROF_BEGIN\nCOPY @0 @12\nPROF_REPORT\nSAFETENSORS_OPEN %S/../x\n")
+        (cons "w3_ipc_line_fuzz" (wire-script))
+        (cons "w5h_stream_tag_fuzz" (s/repeat (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)) 40))))
+
+;; Writes the seeds for one fuzzer into dir and returns their paths.
+(def- seed-files ((name str) (dir str) (xs (list (pair str str))) (i i64) (acc (list str))) -> (list str) (!fs !try)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car (car xs)) name)
+     (let ((p (sh/path-join dir (cat name "_" (str i)))))
+       (progn (write-file p (cdr (car xs))) (seed-files name dir (cdr xs) (fx+ i 1) (cons p acc)))))
+    (t (seed-files name dir (cdr xs) i acc))))
+
+;; Smoke job for one fuzzer: driver argv (runs, max_len, seeds) and its sandbox and mock-driver environment.
+(def- fuzz-job ((name str) (tmp str) (runs i64)) -> any (!fs !fs-ro !exec !try)
+  (let* ((sb (sh/path-join tmp (cat "fz_" name)))
+         (_m (sh/mkdir-p sb))
+         (ipc (equal name "w3_ipc_line_fuzz"))
+         (n (if ipc (if (fx> (fx/ runs 64) 50) (fx/ runs 64) 50) runs))
+         (maxlen (cond (ipc 2048) ((equal name "w3_num_parse_fuzz") 256) (t 4096)))
+         (env (list (cons "ASAN_OPTIONS" "protect_shadow_gap=0:detect_leaks=0:halt_on_error=1:abort_on_error=1")
+                    (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")
+                    (cons "W3PG_SANDBOX" sb) (cons "W3IPC_SANDBOX" sb)
+                    (cons "W3IPC_POISON_LOG" (sh/path-join sb "poison.log"))
+                    (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "libw3cublas.so")))))
+    (vec name (append (list (sh/path-join tmp name) (str n) (str maxlen)) (seed-files name tmp (seeds) 0 nil))
+         env nil 1800)))
+
+;; Builds the smoke jobs for every fuzzer binary that linked.
+(def- fuzz-jobs ((names (list str)) (tmp str) (runs i64)) -> (list any) (!fs !fs-ro !exec !try)
+  (cond
+    ((null names) nil)
+    ((sh/file-p (sh/path-join tmp (car names))) (cons (fuzz-job (car names) tmp runs) (fuzz-jobs (cdr names) tmp runs)))
+    (t (fuzz-jobs (cdr names) tmp runs))))
+
+;; Prints one smoke result; it passes iff the driver exits 0 after printing DRIVER_OK.
+(def- fuzz-verdict ((r any)) -> i64 !io
+  (let* ((out (str (at r 2)))
+         (good (and (fx= (at r 1) 0) (s/contains out "DRIVER_OK"))))
+    (if good nil (relay-lines "  [stderr] " (s/split-lines (str (at r 3)))))
+    (verdict good (cat "ASan+UBSan smoke " (str (at r 0)) ": " (s/trim out) " (" (str (at r 4)) " ms)"))))
+
+;; Maps fuzz-verdict over run-parallel results.
+(def- fuzz-verdicts ((rs (list any)) (acc (list i64))) -> (list i64) !io
+  (if (null rs) (reverse acc) (fuzz-verdicts (cdr rs) (cons (fuzz-verdict (car rs)) acc))))
+
+;; SAFETENSORS_* wire script for the in-process IPC harness: save two pool tensors, reopen and list them, then
+;; commit a shape whose element count overflows before a trailing 0 dim ($k = first number of the reply k lines back).
+(def- wire-script () -> str
+  (cat "SAFETENSORS_STAT\nSAFETENSORS_SAVE_BEGIN w34.safetensors\nSAFETENSORS_SAVE_ADD $0 w @1\n"
+       "SAFETENSORS_SAVE_ADD $1 b:16x16 @3\nSAFETENSORS_SAVE_COMMIT $2\nSAFETENSORS_OPEN w34.safetensors\n"
+       "SAFETENSORS_INFO $0 b\nSAFETENSORS_LIST $1 0 10\nFILL f32 0 1.0\nSAFETENSORS_SAVE_BEGIN zero.safetensors\n"
+       "SAFETENSORS_SAVE_ADD $0 z:4294967296x4294967296x0 $1\nSAFETENSORS_SAVE_COMMIT $1\n"
+       "SAFETENSORS_OPEN zero.safetensors\n"))
+
+;; Expected (status . substring) of each wire-script reply, in order.
+(def- wire-expect () -> (list (pair str str))
+  (list (cons "OK" "open_files=0 open_writers=0") (cons "OK" "") (cons "OK" "") (cons "OK" "") (cons "OK" "")
+        (cons "OK" " 2 768 ") (cons "OK" " 1 BF16 2 16x16 512 ") (cons "OK" " 0:w:F32:64:256 1:b:BF16:16x16:512")
+        (cons "OK" "") (cons "OK" "") (cons "OK" "")
+        (cons "ERR" "ERR_INVALID_ARG shape of tensor 0 overflows") (cons "ERR" "ERR_IO")))
+
+;; Reply lines ("<< ..." on stderr under W3IPC_DEBUG) of the harness, in order.
+(def- wire-replies ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (car lines) "<< ") (wire-replies (cdr lines) (cons (sub (car lines) 3 (len (car lines))) acc)))
+    (t (wire-replies (cdr lines) acc))))
+
+;; Drops the first k elements of xs (none when k <= 0).
+(def- drop ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) xs (drop (cdr xs) (fx- k 1))))
+
+;; Checks each reply against its expectation; returns the failure count.
+(def- wire-match ((got (list str)) (want (list (pair str str))) (i i64) (acc i64)) -> i64 !io
+  (if (or (null got) (null want))
+    acc
+    (let* ((g (car got)) (w (car want))
+           (ok (and (s/starts-with g (cat (car w) " ")) (s/contains g (cdr w)))))
+      (wire-match (cdr got) (cdr want) (fx+ i 1)
+                  (fx+ acc (verdict ok (cat "IPC SAFETENSORS reply " (str i) ": " g)))))))
+
+;; Drives the SAFETENSORS_* verbs through the ASan+UBSan IPC harness's real dispatch path (they once all failed
+;; with ERR_PARSE: the tokens were passed shifted) and checks every reply.
+(def- wire-check ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((exe (sh/path-join tmp "w3_ipc_line_fuzz"))
+         (seed (sh/path-join tmp "wire_seed"))
+         (sb (sh/path-join tmp "fz_wire"))
+         (_m (sh/mkdir-p sb))
+         (_w (write-file seed (wire-script)))
+         (env (list (cons "ASAN_OPTIONS" "protect_shadow_gap=0:detect_leaks=0:halt_on_error=1:abort_on_error=1")
+                    (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1") (cons "W3IPC_DEBUG" "1")
+                    (cons "W3IPC_SANDBOX" sb) (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "libw3cublas.so"))))
+         (r (sh/exec-timeout 600 env (list exe "0" "0" seed) ""))
+         (got (wire-replies (s/split-lines (at r 2)) nil))
+         (want (wire-expect))
+         (n (length want))
+         (tail (drop got (fx- (length got) n))))
+    (fx+ (verdict (and (fx= (at r 0) 0) (fx= (length tail) n))
+                  (cat "IPC SAFETENSORS script runs (rc " (str (at r 0)) ", " (str (length got)) " replies)"))
+         (wire-match tail want 1 0))))
+
+;; Prints a [SKIP] line when tool is missing and returns the number of skipped checks.
+(def- skip-if ((missing bool) (what str) (tool str) (n i64)) -> i64 !io
+  (if missing (progn (print (cat "[SKIP] " what ": " tool " not found")) n) 0))
+
+;; Keeps the (label . path) candidates whose binary exists, dropping TSan builds unless with-tsan.
+(def- existing ((cands (list (pair str str))) (with-tsan bool) (acc (list (pair str str)))) -> (list (pair str str)) !fs-ro
+  (cond
+    ((null cands) (reverse acc))
+    ((and (sh/file-p (cdr (car cands))) (or with-tsan (not (s/ends-with (cdr (car cands)) "h_tsan"))))
+     (existing (cdr cands) with-tsan (cons (car cands) acc)))
+    (t (existing (cdr cands) with-tsan acc))))
+
+;; Harness binaries that linked, as (label . path).
+(def- built-harnesses ((tmp str) (with-tsan bool)) -> (list (pair str str)) !fs-ro
+  (existing (list (cons "harness strict C11" (sh/path-join tmp "h_plain"))
+                  (cons "harness ASan+UBSan" (sh/path-join tmp "h_asan"))
+                  (cons "harness TSan" (sh/path-join tmp "h_tsan")))
+            with-tsan nil))
+
+;; Runs the safetensors fixtures on each harness build in hs.
+(def- run-st-each ((hs (list (pair str str))) (sess str) (paths (list str)) (acc i64)) -> i64 (!io !fs-ro !exec)
+  (if (null hs)
+    acc
+    (run-st-each (cdr hs) sess paths
+                 (fx+ acc (run-st (cat "safetensors " (car (car hs))) (cdr (car hs)) sess paths)))))
+
+;; Runs the safetensors fixtures on the plain and ASan+UBSan harness builds (TSan adds nothing single-threaded).
+(def- st-all ((tmp str) (ln (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sess (sh/path-join tmp "st_sess"))
+         (_m (sh/mkdir-p sess))
+         (paths (st-fixtures sess ln)))
+    (run-st-each (built-harnesses tmp nil) sess paths 0)))
+
+;; Writes the embedded C sources and builds every harness, fuzzer and mock library in parallel.
+(def- build-all ((cc str) (san str) (tsan str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((hsrc (sh/path-join tmp "m14_w34_harness.c"))
+         (dsrc (sh/path-join tmp "m14_w34_driver.c"))
+         (_h (write-file hsrc (cat (harness-src-1) (harness-src-2) (harness-src-3) (harness-src-4))))
+         (_d (write-file dsrc (driver-src-1)))
+         (jobs (append (harness-jobs cc san tsan hsrc tmp)
+                       (append (strict-fuzz-jobs cc (append (fuzzers) (list "w3_mock_cuda_ext")) tmp)
+                               (if (equal san "") nil (san-fuzz-jobs san (fuzzers) dsrc tmp)))))
+         (rs (sh/run-parallel (if (fx< (sh/nproc) 8) (sh/nproc) 8) jobs)))
+    (total (build-verdicts rs nil) 0)))
+
+;; Builds everything, runs the path-guard, safetensors and fuzz smoke checks, and fails on any failure.
+(def xa-cli-main () -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_root (check "run from the repo root (ext/ml/rt_path_guard.h not found)" (sh/file-p "ext/ml/rt_path_guard.h")))
+         (ccs (present (list (sh/which "gcc") (sh/which "cc") (sh/which "clang")) nil))
+         (cc (if (null ccs) "" (car ccs)))
+         (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc) 0)))
+         (tmp (sh/mktemp-dir "alien-m14-w34"))
+         (cands (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil))
+         (san (first-san-cc cands "-fsanitize=address,undefined" tmp))
+         (tsan (first-san-cc cands "-fsanitize=thread" tmp))
+         (ln (sh/which "ln"))
+         (skips (total (list (skip-if (equal san "") "ASan+UBSan harness, safetensors, fuzz smoke and IPC wire"
+                                      "sanitizer-capable compiler (set ALIEN_ML_SAN_CC)" 9)
+                             (skip-if (equal tsan "") "TSan path-guard harness" "TSan-capable compiler" 2)
+                             (skip-if (null ln) "safetensors symlinked-file rejection" "ln" 1))
+                       0))
+         (pure (pure-checks))
+         (builds (build-all cc san tsan tmp))
+         (pg (total (run-pg-all (built-harnesses tmp t) tmp nil) 0))
+         (stf (st-all tmp ln))
+         (fz (if (equal san "") 0 (total (fuzz-verdicts (sh/run-parallel 5 (fuzz-jobs (fuzzers) tmp (fuzz-runs))) nil) 0)))
+         (wire (if (sh/file-p (sh/path-join tmp "w3_ipc_line_fuzz")) (wire-check tmp) 0))
+         (fails (fx+ pure (fx+ builds (fx+ pg (fx+ stf (fx+ fz wire)))))))
+    (print (cat "[SUMMARY] failures: pure=" (str pure) " builds=" (str builds) " path-guard=" (str pg)
+                " safetensors=" (str stf) " fuzz-smoke=" (str fz) " ipc-wire=" (str wire) ", checks skipped=" (str skips)
+                (if (equal san "") ", SKIP sanitizers" "") " (cc " cc ", san " (if (equal san "") "-" san)
+                ", tsan " (if (equal tsan "") "-" tsan) ")"))
+    (check (cat (str fails) " check(s) failed; artifacts kept in " tmp) (fx= fails 0))
+    (sh/rm-rf tmp)
+    (print (cat "[PASS] m14_w34_safety_safetensors_test"
+                (if (fx> skips 0) (cat " (" (str skips) " check(s) skipped, see [SKIP] lines)") "")))))
+
+;; ---------------------------------------------------------------------------
+;; Embedded C sources (written to the temp dir at run time)
+;; ---------------------------------------------------------------------------
+
+;; C harness source: path-guard cases, threaded commits and safetensors opens (part 1 of 4).
+(def- harness-src-1 () -> str
+  "/* m14_w34 harness: rt_path_guard.h confinement cases and rt_safetensors.h open/parse cases.
+ *   harness pg   <sandbox>          path-guard cases (prints [PASS]/[FAIL] lines)
+ *   harness pgmt <sandbox>          concurrent temp-file commits into the session dir (TSan target)
+ *   harness st   <sessdir> <path>.. one \"<path> OK ...\" or \"<path> ERR <code>\" line per file
+ */
+#define main alien_runtime_main
+#include \"alien_ml_rt.c\"
+#undef main
+#include \"rt_path_guard.h\"
+#include \"rt_safetensors.h\"
+
+static int g_fails;
+static char g_sb[PATH_MAX], g_sess[PATH_MAX];
+static RtState *g_st;
+
+static void report(bool ok, const char *name, const char *detail) {
+    printf(\"[%s] %s%s%s\\n\", ok ? \"PASS\" : \"FAIL\", name, detail[0] ? \": \" : \"\", detail);
+    if (!ok) g_fails++;
+}
+
+static void mk(const char *rel, int kind, const char *target) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof(p), \"%s/%s\", g_sb, rel);
+    if (kind == 0 && mkdir(p, 0700) != 0 && errno != EEXIST) abort();
+    if (kind == 1) {
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) abort();
+        (void)!write(fd, \"x\", 1);
+        close(fd);
+    }
+    if (kind == 2) {
+        unlink(p);
+        if (symlink(target, p) != 0) abort();
+    }
+}
+
+static RtState *new_state(const char *sess) {
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    if (!st) abort();
+    st->dir_fd = open(sess, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (st->dir_fd < 0) abort();
+    snprintf(st->session_dir, sizeof(st->session_dir), \"%s\", sess);
+    if (snprintf(st->cache_dir, sizeof(st->cache_dir), \"%s/mycache\", g_sb) >= (int)sizeof(st->cache_dir)) abort();
+    return st;
+}
+
+static void setup(const char *sb) {
+    if (!realpath(sb, g_sb)) abort();
+    static const char *dirs[] = {\"sess\", \"sess/sub\", \"sess/sub/deep\", \"mycache\", \"alien-ml-cache-7\", \"jail\", \"jail/a\"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); ++i) mk(dirs[i], 0, NULL);
+    char foreign[64];
+    snprintf(foreign, sizeof(foreign), \"alien-ml-%u-99999-zz\", (unsigned)getuid());
+    mk(foreign, 0, NULL);
+    mk(\"sess/file\", 1, NULL);
+    mk(\"sess/rt.sock\", 1, NULL);
+    mk(\"sess/b_1.bin\", 1, NULL);
+    mk(\"sess/link\", 2, \"/etc\");
+    mk(\"sess/uplink\", 2, \"..\");
+    mk(\"sess/flink\", 2, \"/etc/passwd\");
+    mk(\"jail/a/f\", 1, NULL);
+    if (snprintf(g_sess, sizeof(g_sess), \"%s/sess\", g_sb) >= (int)sizeof(g_sess)) abort();
+    g_st = new_state(g_sess);
+}
+
+/* Resolves p and checks the verdict; on success the parent fd must be the directory rel_parent of the sandbox. */
+static void pg_case(const char *name, const char *p, size_t plen, bool wr, bool want_ok, const char *want_code,
+                    const char *rel_parent) {
+    RtPathRef ref;
+    const char *code = NULL, *msg = NULL;
+    bool ok = rt_pg_resolve_n(g_st, p, plen, wr, &ref, &code, &msg);
+    char det[PATH_MAX + 128];
+    snprintf(det, sizeof(det), \"%s -> %s%s%s\", p, ok ? \"ok\" : \"rejected \", ok ? \"\" : code, \"\");
+    bool good = ok == want_ok && (ok || !want_code || strcmp(code, want_code) == 0);
+    if (ok && good && rel_parent) {
+        char exp[PATH_MAX + 64];
+        struct stat a, b;
+        snprintf(exp, sizeof(exp), \"%s/%s\", g_sb, rel_parent);
+        good = fstat(ref.dirfd, &a) == 0 && stat(exp, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    }
+    if (ok) rt_pg_release(&ref);
+    report(good, name, det);
+}
+
+")
+
+;; C harness source: path-guard cases, threaded commits and safetensors opens (part 2 of 4).
+(def- harness-src-2 () -> str
+  "static void pg_abs(const char *name, const char *rel, bool wr, bool want_ok, const char *code, const char *par) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof(p), \"%s/%s\", g_sb, rel);
+    pg_case(name, p, strlen(p), wr, want_ok, code, par);
+}
+
+static void pg_lexical(void) {
+    pg_case(\"valid relative leaf\", \"file\", 4, false, true, NULL, \"sess\");
+    pg_case(\"valid relative subdir\", \"sub/deep/x.bin\", 14, false, true, NULL, \"sess/sub/deep\");
+    pg_case(\"redundant slashes and dots\", \"sub//./deep/x\", 13, false, true, NULL, \"sess/sub/deep\");
+    pg_case(\"dotdot escape\", \"../escape\", 9, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"nested dotdot escape\", \"sub/../../x\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"dotdot leaf\", \"sub/..\", 6, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"dot leaf\", \"sub/.\", 5, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"trailing slash\", \"sub/\", 4, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"empty path\", \"\", 0, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"embedded NUL\", \"file\\0/../../etc/passwd\", 22, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"NUL-free bounded prefix\", \"file\\0junk\", 4, false, true, NULL, \"sess\");
+    pg_abs(\"absolute dotdot\", \"sess/sub/../../x\", false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_abs(\"absolute under /tmp root\", \"jail/a/f\", false, true, NULL, \"jail/a\");
+}
+
+static void pg_jail(void) {
+    pg_case(\"outside every root\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"filesystem root\", \"/\", 1, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"root prefix is not a component\", \"/tmpfoo/x\", 9, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"lexical climb out of /tmp\", \"/tmp/../etc/passwd\", 18, false, false, \"ERR_INVALID_ARG\", NULL);
+    setenv(\"TMPDIR\", \"/\", 1);
+    pg_case(\"TMPDIR=/ grants nothing\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
+    setenv(\"TMPDIR\", \"//.\", 1);
+    pg_case(\"TMPDIR=//. grants nothing\", \"/etc/hosts\", 10, false, false, \"ERR_INVALID_ARG\", NULL);
+    unsetenv(\"TMPDIR\");
+    setenv(\"ALIEN_ML_PATH_ROOTS\", \"etc:relative/dir\", 1);
+    pg_case(\"relative ALIEN_ML_PATH_ROOTS ignored\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
+    setenv(\"ALIEN_ML_PATH_ROOTS\", \"/nonexistent-m14:/etc\", 1);
+    pg_case(\"explicit root grants its subtree\", \"/etc/hosts\", 10, false, true, NULL, NULL);
+    pg_case(\"explicit root is component-bounded\", \"/etcx/hosts\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"explicit root still refuses dotdot\", \"/etc/../usr/x\", 13, false, false, \"ERR_INVALID_ARG\", NULL);
+    unsetenv(\"ALIEN_ML_PATH_ROOTS\");
+}
+
+static void pg_symlinks(void) {
+    pg_case(\"symlinked dir escape\", \"link/passwd\", 11, false, false, \"ERR_IO\", NULL);
+    pg_case(\"symlinked parent escape\", \"uplink/sess/file\", 16, false, false, \"ERR_IO\", NULL);
+    pg_abs(\"absolute symlink escape\", \"sess/link/passwd\", false, false, \"ERR_IO\", NULL);
+    RtPathRef ref;
+    const char *code = NULL, *msg = NULL;
+    bool ok = rt_pg_resolve(g_st, \"flink\", false, &ref, &code, &msg);
+    int fd = ok ? rt_pg_open_read(&ref) : -1;
+    int err = errno;
+    report(ok && fd < 0 && err == ELOOP, \"symlinked leaf is not followed\", \"flink -> open refused (ELOOP)\");
+    if (fd >= 0) close(fd);
+    if (ok) rt_pg_release(&ref);
+}
+
+static void pg_writes(void) {
+    pg_case(\"write reserved rt.sock\", \"rt.sock\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write reserved upload blob\", \"b_1.bin\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write dot-file\", \".lock\", 5, true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_abs(\"write into kernel cache\", \"mycache/k.so\", true, false, \"ERR_INVALID_ARG\", NULL);
+    pg_abs(\"write into foreign cache\", \"alien-ml-cache-7/k.so\", true, false, \"ERR_INVALID_ARG\", NULL);
+    char rel[96];
+    snprintf(rel, sizeof(rel), \"alien-ml-%u-99999-zz/x\", (unsigned)getuid());
+    pg_abs(\"read inside foreign session\", rel, false, false, \"ERR_INVALID_ARG\", NULL);
+    pg_case(\"write valid subdir leaf\", \"sub/out.bin\", 11, true, true, NULL, \"sess/sub\");
+    /* A cache_dir configured through a symlink must still be recognized (by the inode of its target). */
+    mk(\"cachelink\", 2, \"mycache\");
+    char saved[PATH_MAX];
+    memcpy(saved, g_st->cache_dir, sizeof(saved));
+    if (snprintf(g_st->cache_dir, sizeof(g_st->cache_dir), \"%s/cachelink\", g_sb) >= (int)sizeof(g_st->cache_dir)) abort();
+    pg_abs(\"write into symlink-configured kernel cache\", \"mycache/k2.so\", true, false, \"ERR_INVALID_ARG\", NULL);
+    memcpy(g_st->cache_dir, saved, sizeof(saved));
+}
+
+static void pg_commit(void) {
+    RtPathRef ref;
+    const char *code = NULL, *msg = NULL;
+    char tmp[NAME_MAX + 1];
+    bool ok = rt_pg_resolve(g_st, \"sub/out.bin\", true, &ref, &code, &msg);
+    int fd = ok ? rt_pg_create_tmp(&ref, 1, tmp, sizeof(tmp)) : -1;
+    bool wrote = fd >= 0 && write(fd, \"data\", 4) == 4;
+    if (fd >= 0) close(fd);
+    bool committed = wrote && rt_pg_commit_tmp(&ref, tmp, &msg);
+    struct stat sb;
+    bool mode_ok = committed && fstatat(ref.dirfd, \"out.bin\", &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+                   S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0600 && sb.st_size == 4;
+    report(mode_ok, \"atomic commit creates a 0600 regular file\", \"sub/out.bin\");
+    if (ok) rt_pg_release(&ref);
+    ok = rt_pg_resolve(g_st, \"flink\", true, &ref, &code, &msg);
+    fd = ok ? rt_pg_create_tmp(&ref, 2, tmp, sizeof(tmp)) : -1;
+    if (fd >= 0) close(fd);
+    committed = fd >= 0 && rt_pg_commit_tmp(&ref, tmp, &msg);
+    struct stat lb;
+    bool still_link = fstatat(ref.dirfd, \"flink\", &lb, AT_SYMLINK_NOFOLLOW) == 0 &&
+                      S_ISLNK(lb.st_mode) && faccessat(ref.dirfd, tmp, F_OK, 0) != 0;
+    report(ok && fd >= 0 && !committed && still_link, \"commit refuses to replace a symlink\",
+           \"flink kept, temp removed\");
+    if (ok) rt_pg_release(&ref);
+}
+
+")
+
+;; C harness source: path-guard cases, threaded commits and safetensors opens (part 3 of 4).
+(def- harness-src-3 () -> str
+  "static int run_pg(const char *sb) {
+    setup(sb);
+    unsetenv(\"TMPDIR\");
+    unsetenv(\"ALIEN_ML_PATH_ROOTS\");
+    unsetenv(\"ALIEN_ML_ALLOW_UNSAFE_PATHS\");
+    pg_lexical();
+    pg_jail();
+    pg_symlinks();
+    pg_writes();
+    pg_commit();
+    rt_pg_cleanup_session(g_st);
+    close(g_st->dir_fd);
+    free(g_st);
+    printf(\"[SUMMARY] path guard failures=%d\\n\", g_fails);
+    return g_fails ? 1 : 0;
+}
+
+#define MT_THREADS 8
+#define MT_FILES 8
+
+static RtStState *g_mt_states[MT_THREADS];
+
+/* One thread's first safetensors request: fetches (or creates) the session's loader state. */
+static void *st_state_worker(void *arg) {
+    g_mt_states[(long)arg] = rt_st_state(g_st);
+    return NULL;
+}
+
+/* Races MT_THREADS first requests on one session: all must share one state, and teardown must detach it. */
+static void st_state_race(void) {
+    pthread_t th[MT_THREADS];
+    for (long k = 0; k < MT_THREADS; ++k) pthread_create(&th[k], NULL, st_state_worker, (void *)k);
+    for (int k = 0; k < MT_THREADS; ++k) pthread_join(th[k], NULL);
+    bool same = g_mt_states[0] != NULL;
+    for (int k = 1; k < MT_THREADS; ++k) same = same && g_mt_states[k] == g_mt_states[0];
+    report(same, \"concurrent first requests share one safetensors state\", \"\");
+    rt_safetensors_teardown(g_st);
+    report(rt_st_side_get(g_st) == NULL, \"teardown detaches the safetensors state\", \"\");
+}
+
+/* One writer thread: resolves, creates, fills and commits MT_FILES session-scoped files. */
+static void *mt_worker(void *arg) {
+    long k = (long)arg;
+    long good = 0;
+    for (int i = 0; i < MT_FILES; ++i) {
+        char leaf[32], tmp[NAME_MAX + 1];
+        snprintf(leaf, sizeof(leaf), \"t%ld_%d.st\", k, i);
+        RtPathRef ref;
+        const char *code = NULL, *msg = NULL;
+        if (!rt_pg_resolve(g_st, leaf, true, &ref, &code, &msg)) continue;
+        int fd = rt_pg_create_tmp(&ref, (unsigned long long)(k * 1000 + i), tmp, sizeof(tmp));
+        if (fd >= 0) {
+            bool w = write(fd, leaf, strlen(leaf)) == (ssize_t)strlen(leaf);
+            close(fd);
+            if (w && rt_pg_commit_tmp(&ref, tmp, &msg)) good++;
+        }
+        rt_pg_release(&ref);
+    }
+    return (void *)good;
+}
+
+static int run_pgmt(const char *sb) {
+    setup(sb);
+    pthread_t th[MT_THREADS];
+    for (long k = 0; k < MT_THREADS; ++k) pthread_create(&th[k], NULL, mt_worker, (void *)k);
+    long total = 0;
+    for (int k = 0; k < MT_THREADS; ++k) {
+        void *r = NULL;
+        pthread_join(th[k], &r);
+        total += (long)r;
+    }
+    char det[96];
+    snprintf(det, sizeof(det), \"%ld of %d commits\", total, MT_THREADS * MT_FILES);
+    report(total == MT_THREADS * MT_FILES, \"concurrent session commits\", det);
+    RtPathRef ref;
+    const char *code = NULL, *msg = NULL;
+    char tmp[NAME_MAX + 1];
+    bool ok = rt_pg_resolve(g_st, \"overflow.st\", true, &ref, &code, &msg);
+    int fd = ok ? rt_pg_create_tmp(&ref, 99999, tmp, sizeof(tmp)) : -1;
+    if (fd >= 0) close(fd);
+    bool refused = fd >= 0 && !rt_pg_commit_tmp(&ref, tmp, &msg);
+    report(refused, \"65th session file is refused\", refused ? msg : \"accepted\");
+    if (ok) rt_pg_release(&ref);
+    rt_pg_cleanup_session(g_st);
+    st_state_race();
+    struct stat sb2;
+    report(fstatat(g_st->dir_fd, \"t0_0.st\", &sb2, 0) != 0 && errno == ENOENT, \"teardown removes session files\",
+           \"t0_0.st gone\");
+    close(g_st->dir_fd);
+    free(g_st);
+    printf(\"[SUMMARY] path guard threads failures=%d\\n\", g_fails);
+    return g_fails ? 1 : 0;
+}
+
+")
+
+;; C harness source: path-guard cases, threaded commits and safetensors opens (part 4 of 4).
+(def- harness-src-4 () -> str
+  "/* Prints one tensor as name:DTYPE:d0xd1:begin:end. */
+static void st_print_tensor(const RtStTensor *t) {
+    printf(\" %.*s:%s:\", (int)t->name_len, t->name, rt_st_dtypes[t->dtype].name);
+    if (t->rank == 0) printf(\"s\");
+    for (unsigned d = 0; d < t->rank; ++d) printf(\"%s%\" PRIu64, d ? \"x\" : \"\", t->shape[d]);
+    printf(\":%\" PRIu64 \":%\" PRIu64, t->begin, t->end);
+}
+
+static int run_st(const char *sess, int n, char **paths) {
+    if (!realpath(sess, g_sess)) abort();
+    snprintf(g_sb, sizeof(g_sb), \"%s\", g_sess);
+    RtState *st = new_state(g_sess);
+    for (int i = 0; i < n; ++i) {
+        RtStFile f;
+        memset(&f, 0, sizeof(f));
+        char code[64] = {0}, err[512] = {0};
+        if (!rt_st_open_single_into(st, paths[i], &f, code, err, sizeof(err))) {
+            printf(\"%s ERR %s %s\\n\", paths[i], code, err);
+            continue;
+        }
+        printf(\"%s OK n=%u data=%\" PRIu64 \" hdr=%\" PRIu64, paths[i], f.n, f.data_len, f.header_len);
+        for (uint32_t k = 0; k < f.n; ++k) st_print_tensor(&f.tensors[k]);
+        printf(\"\\n\");
+        rt_st_close_file(&f);
+    }
+    close(st->dir_fd);
+    free(st);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc >= 3 && strcmp(argv[1], \"pg\") == 0) return run_pg(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], \"pgmt\") == 0) return run_pgmt(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], \"st\") == 0) return run_st(argv[2], argc - 3, argv + 3);
+    fprintf(stderr, \"usage: harness pg|pgmt <sandbox> | st <sessdir> <path>...\\n\");
+    return 2;
+}
+")
+
+;; Deterministic libFuzzer-compatible driver source (part 1 of 1).
+(def- driver-src-1 () -> str
+  "/* Deterministic libFuzzer-compatible driver: driver <runs> <max_len> [seed-file...]. Runs every seed, then <runs>
+ * xorshift64 inputs (half fresh random bytes, half byte mutations of a seed), and prints DRIVER_OK on success. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+extern int LLVMFuzzerInitialize(int *argc, char ***argv) __attribute__((weak));
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
+
+static uint64_t next_rand(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return g_rng;
+}
+
+static uint8_t *read_seed(const char *path, size_t *n) {
+    FILE *f = fopen(path, \"rb\");
+    if (!f) return NULL;
+    uint8_t *buf = (uint8_t *)malloc(65536);
+    *n = buf ? fread(buf, 1, 65536, f) : 0;
+    fclose(f);
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    long runs = strtol(argv[1], NULL, 10);
+    size_t max_len = (size_t)strtoul(argv[2], NULL, 10);
+    if (LLVMFuzzerInitialize) LLVMFuzzerInitialize(&argc, &argv);
+    int nseeds = argc - 3;
+    uint8_t **seeds = (uint8_t **)calloc((size_t)(nseeds > 0 ? nseeds : 1), sizeof(uint8_t *));
+    size_t *lens = (size_t *)calloc((size_t)(nseeds > 0 ? nseeds : 1), sizeof(size_t));
+    uint8_t *buf = (uint8_t *)malloc(max_len + 65536);
+    if (!seeds || !lens || !buf) return 3;
+    for (int i = 0; i < nseeds; ++i) {
+        seeds[i] = read_seed(argv[3 + i], &lens[i]);
+        if (!seeds[i]) return 4;
+        memcpy(buf, seeds[i], lens[i]);
+        LLVMFuzzerTestOneInput(buf, lens[i]);
+    }
+    for (long r = 0; r < runs; ++r) {
+        size_t n;
+        if (nseeds > 0 && (r & 1)) {
+            int k = (int)(next_rand() % (uint64_t)nseeds);
+            n = lens[k];
+            memcpy(buf, seeds[k], n);
+            for (int m = 0; m < 4 && n > 0; ++m) buf[next_rand() % n] = (uint8_t)next_rand();
+        } else {
+            n = max_len ? (size_t)(next_rand() % (max_len + 1)) : 0;
+            for (size_t i = 0; i < n; ++i) buf[i] = (uint8_t)next_rand();
+        }
+        LLVMFuzzerTestOneInput(buf, n);
+    }
+    printf(\"DRIVER_OK seeds=%d runs=%ld\\n\", nseeds, runs);
+    for (int i = 0; i < nseeds; ++i) free(seeds[i]);
+    free(seeds);
+    free(lens);
+    free(buf);
+    return 0;
+}
+")

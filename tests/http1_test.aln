@@ -1,0 +1,1065 @@
+;;; tests/http1_test.aln -- Pure RFC 9110 / RFC 9112 Sans-I/O HTTP/1.1 conformance and security suite
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
+;;; Covers requests, responses, pipelining, byte-by-byte and chunk-split incremental framing equivalence,
+;;; 45+ HTTP Request Smuggling and CRLF injection vectors, chunked codec round-trips with extensions
+;;; and trailers, structured header helpers, and non-raising resource caps.
+
+(import http1 :as http)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Test tally and assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Executed check count and reversed failure labels.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean assertion into tally tl.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Builds a list of n identical header pairs (name . val) sharing one string allocation.
+(def- rep-hdr ((n i64) (name str) (val str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (rep-hdr (fx- n 1) name val (cons (cons name val) acc))))
+
+;; Returns t when two header pair lists have identical names and values in exact order.
+(def- hdrs-eq? ((a (list (pair str str))) (b (list (pair str str)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((and (equal (car (car a)) (car (car b))) (equal (cdr (car a)) (cdr (car b))))
+     (hdrs-eq? (cdr a) (cdr b)))
+    (t nil)))
+
+;; Returns t when two string lists are element-wise equal.
+(def- strs-eq? ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (strs-eq? (cdr a) (cdr b)))
+    (t nil)))
+
+;; Returns t when two Option i64 values are equal.
+(def- opt-i64-eq? ((a (res/Option i64)) (b (res/Option i64))) -> bool
+  (match a
+    ((res/None) (match b ((res/None) t) ((res/Some _) nil)))
+    ((res/Some va) (match b ((res/None) nil) ((res/Some vb) (fx= va vb))))))
+
+;; Returns t when two Option str values are equal.
+(def- opt-str-eq? ((a (res/Option str)) (b (res/Option str))) -> bool
+  (match a
+    ((res/None) (match b ((res/None) t) ((res/Some _) nil)))
+    ((res/Some va) (match b ((res/None) nil) ((res/Some vb) (equal va vb))))))
+
+;; Asserts http-parse-request returns Err prefixed with "http1: ".
+(def- ck-req-err ((label str) (raw str) (tl Tally)) -> Tally
+  (match (http/http-parse-request raw)
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (prefix: " m ")") (fx= (string-find m "http1: " 0) 0) tl))))
+
+;; Asserts http-parse-response returns Err prefixed with "http1: ".
+(def- ck-resp-err ((label str) (raw str) (tl Tally)) -> Tally
+  (match (http/http-parse-response raw)
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (prefix: " m ")") (fx= (string-find m "http1: " 0) 0) tl))))
+
+;; Asserts http-decode-chunked returns Err prefixed with "http1: ".
+(def- ck-chunk-err ((label str) (raw str) (tl Tally)) -> Tally
+  (match (http/http-decode-chunked raw)
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (prefix: " m ")") (fx= (string-find m "http1: " 0) 0) tl))))
+
+;; Asserts a Result str fails with Err prefixed with "http1: ".
+(def- ck-fmt-err ((label str) (r (res/Result str str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (prefix: " m ")") (fx= (string-find m "http1: " 0) 0) tl))))
+
+;; Asserts http-parse-request completes with exact fields.
+(def- ck-req-ok ((label str) (raw str) (method str) (target str) (ver str)
+                 (body str) (consumed i64) (ka bool) (tl Tally)) -> Tally
+  (match (http/http-parse-request raw)
+    ((res/Err m) (ck (cat label " (Err: " m ")") nil tl))
+    ((res/Ok out)
+     (match out
+       ((http/Incomplete h) (ck (cat label " (Incomplete " (str h) ")") nil tl))
+       ((http/Complete req)
+        (ck label
+            (and (equal (http/httprequest-method req) method)
+                 (equal (http/httprequest-target req) target)
+                 (equal (http/httprequest-version req) ver)
+                 (equal (http/httprequest-body req) body)
+                 (fx= (http/httprequest-consumed-bytes req) consumed)
+                 (if ka (http/httprequest-keep-alive? req) (not (http/httprequest-keep-alive? req))))
+            tl))))))
+
+;; Asserts http-parse-response completes with exact fields.
+(def- ck-resp-ok ((label str) (raw str) (ver str) (status i64) (reason str)
+                  (body str) (consumed i64) (ka bool) (tl Tally)) -> Tally
+  (match (http/http-parse-response raw)
+    ((res/Err m) (ck (cat label " (Err: " m ")") nil tl))
+    ((res/Ok out)
+     (match out
+       ((http/Incomplete h) (ck (cat label " (Incomplete " (str h) ")") nil tl))
+       ((http/Complete resp)
+        (ck label
+            (and (equal (http/httpresponse-version resp) ver)
+                 (fx= (http/httpresponse-status resp) status)
+                 (equal (http/httpresponse-reason resp) reason)
+                 (equal (http/httpresponse-body resp) body)
+                 (fx= (http/httpresponse-consumed-bytes resp) consumed)
+                 (if ka (http/httpresponse-keep-alive? resp) (not (http/httpresponse-keep-alive? resp))))
+            tl))))))
+
+;; Verifies every strict prefix [0 .. k) of raw returns Incomplete for http-parse-request.
+(def- all-req-prefixes-incomplete? ((raw str) (k i64) (n i64)) -> bool
+  (if (fx>= k n)
+    t
+    (match (http/http-parse-request (sub raw 0 k))
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (match out
+         ((http/Complete _) nil)
+         ((http/Incomplete _) (all-req-prefixes-incomplete? raw (fx+ k 1) n)))))))
+
+;; Verifies every strict prefix [0 .. k) of raw returns Incomplete for http-parse-response.
+(def- all-resp-prefixes-incomplete? ((raw str) (k i64) (n i64)) -> bool
+  (if (fx>= k n)
+    t
+    (match (http/http-parse-response (sub raw 0 k))
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (match out
+         ((http/Complete _) nil)
+         ((http/Incomplete _) (all-resp-prefixes-incomplete? raw (fx+ k 1) n)))))))
+
+;; Verifies every strict prefix [0 .. k) of raw returns Incomplete for http-decode-chunked.
+(def- all-chunk-prefixes-incomplete? ((raw str) (k i64) (n i64)) -> bool
+  (if (fx>= k n)
+    t
+    (match (http/http-decode-chunked (sub raw 0 k))
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (match out
+         ((http/Complete _) nil)
+         ((http/Incomplete _) (all-chunk-prefixes-incomplete? raw (fx+ k 1) n)))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Requests, responses, pipelining, and incremental framing equivalence
+;; ---------------------------------------------------------------------------
+
+;; Tests valid RFC 9112 requests, responses, HEAD/304/204/1xx, close-delimited EOF, and keep-alive rules.
+(def- t-requests-and-responses ((tl Tally)) -> Tally
+  (let* ((bin-body (cat (bytes-byte 0) "\r\n" (bytes-byte 255) "ok"))
+         (r-get "GET /hello?a=1&b=2 HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: alien/1\r\n\r\n")
+         (r-post (cat "POST /upload HTTP/1.1\r\nHost: [::1]:443\r\nContent-Length: "
+                      (str (len bin-body)) "\r\n\r\n" bin-body))
+         (r-10 "GET /old HTTP/1.0\r\n\r\n")
+         (r-10-ka "GET /old HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+         (r-11-cl "GET /bye HTTP/1.1\r\nHost: a\r\nConnection: X-Foo, Close\r\n\r\n")
+         (r-opt "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n")
+         (r-conn "CONNECT proxy.example:443 HTTP/1.1\r\nHost: proxy.example:443\r\n\r\n")
+         (r-abs "GET http://example.com/abs HTTP/1.1\r\nHost: example.com\r\n\r\n")
+         (r-dup-cl "POST /dup HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+         (r-csv-cl "POST /csv HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello")
+         (r-empty-hdr "GET /e HTTP/1.1\r\nHost: \r\nX-Empty:\r\nX-Spaces:   \t  \r\n\r\n")
+         (r-te-gzip "POST /gz HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+         (r-te-2hdr "POST /gz2 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: deflate\r\nTransfer-Encoding: CHUNKED\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+         (r-obstext (cat "GET /obs HTTP/1.1\r\nHost: a\r\nX-UTF8: caf" (bytes-byte 195) (bytes-byte 169) "\r\n\r\n"))
+         (s-200 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld")
+         (s-200-norsn "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n")
+         (s-200-emptyrsn "HTTP/1.1 200 \r\nContent-Length: 2\r\n\r\nok")
+         (s-100 "HTTP/1.1 100 Continue\r\n\r\n")
+         (s-204 "HTTP/1.1 204 No Content\r\nETag: \"v1\"\r\n\r\n")
+         (s-304 "HTTP/1.1 304 Not Modified\r\nContent-Length: 99999999\r\n\r\n")
+         (s-close "HTTP/1.1 200 OK\r\nServer: alien\r\n\r\nstream-body")
+         (s-head "HTTP/1.1 200 OK\r\nContent-Length: 104857600\r\n\r\n"))
+    (->> tl
+      (ck-req-ok "GET HTTP/1.1" r-get "GET" "/hello?a=1&b=2" "HTTP/1.1" "" (len r-get) t)
+      (ck-req-ok "POST binary body + IPv6 Host" r-post "POST" "/upload" "HTTP/1.1" bin-body (len r-post) t)
+      (ck-req-ok "HTTP/1.0 no Host close default" r-10 "GET" "/old" "HTTP/1.0" "" (len r-10) nil)
+      (ck-req-ok "HTTP/1.0 Connection keep-alive" r-10-ka "GET" "/old" "HTTP/1.0" "" (len r-10-ka) t)
+      (ck-req-ok "HTTP/1.1 Connection close" r-11-cl "GET" "/bye" "HTTP/1.1" "" (len r-11-cl) nil)
+      (ck-req-ok "OPTIONS asterisk-form" r-opt "OPTIONS" "*" "HTTP/1.1" "" (len r-opt) t)
+      (ck-req-ok "CONNECT authority-form" r-conn "CONNECT" "proxy.example:443" "HTTP/1.1" "" (len r-conn) t)
+      (ck-req-ok "GET absolute-form" r-abs "GET" "http://example.com/abs" "HTTP/1.1" "" (len r-abs) t)
+      (ck-req-ok "identical duplicate CL" r-dup-cl "POST" "/dup" "HTTP/1.1" "hello" (len r-dup-cl) t)
+      (ck-req-ok "identical csv CL" r-csv-cl "POST" "/csv" "HTTP/1.1" "hello" (len r-csv-cl) t)
+      (ck-req-ok "empty Host and empty headers" r-empty-hdr "GET" "/e" "HTTP/1.1" "" (len r-empty-hdr) t)
+      (ck-req-ok "TE gzip, chunked" r-te-gzip "POST" "/gz" "HTTP/1.1" "abc" (len r-te-gzip) t)
+      (ck-req-ok "TE deflate + CHUNKED two headers" r-te-2hdr "POST" "/gz2" "HTTP/1.1" "hi" (len r-te-2hdr) t)
+      (ck-req-ok "obs-text UTF-8 header value" r-obstext "GET" "/obs" "HTTP/1.1" "" (len r-obstext) t)
+      (ck-resp-ok "200 OK CL" s-200 "HTTP/1.1" 200 "OK" "world" (len s-200) t)
+      (ck-resp-ok "200 no reason no space" s-200-norsn "HTTP/1.1" 200 "" "" (len s-200-norsn) t)
+      (ck-resp-ok "200 empty reason with space" s-200-emptyrsn "HTTP/1.1" 200 "" "ok" (len s-200-emptyrsn) t)
+      (ck-resp-ok "100 Continue" s-100 "HTTP/1.1" 100 "Continue" "" (len s-100) t)
+      (ck-resp-ok "204 No Content" s-204 "HTTP/1.1" 204 "No Content" "" (len s-204) t)
+      (ck-resp-ok "304 Not Modified large CL metadata" s-304 "HTTP/1.1" 304 "Not Modified" "" (len s-304) t)
+      (ck "close-delimited streaming yields Incomplete 0"
+        (match (http/http-parse-response s-close)
+          ((res/Ok (http/Incomplete h)) (fx= h 0))
+          (_ nil)))
+      (ck "close-delimited EOF yields Complete keep-alive=nil"
+        (match (http/http-parse-response-eof s-close)
+          ((res/Ok (http/Complete r))
+           (and (equal (http/httpresponse-body r) "stream-body")
+                (fx= (http/httpresponse-consumed-bytes r) (len s-close))
+                (not (http/httpresponse-keep-alive? r))))
+          (_ nil)))
+      (ck "EOF rejects truncated Content-Length response"
+        (match (http/http-parse-response-eof "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      (ck "EOF rejects truncated chunked response"
+        (match (http/http-parse-response-eof "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi")
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      (ck "HEAD response allows 100 MiB CL metadata with empty body"
+        (match (http/http-parse-response-for-head s-head)
+          ((res/Ok (http/Complete r))
+           (and (fx= (http/httpresponse-status r) 200)
+                (equal (http/httpresponse-body r) "")
+                (fx= (http/httpresponse-consumed-bytes r) (len s-head))))
+          (_ nil))))))
+
+;; Tests pipelined requests/responses with exact consumed-bytes and exhaustive byte-by-byte prefix framing.
+(def- t-pipelining-and-incremental ((tl Tally)) -> Tally
+  (let* ((p1 "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n")
+         (p2 "POST /2 HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody")
+         (p3 "POST /3 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=\"a\\\"b\"\r\nhi\r\n0\r\nX-End: ok\r\n\r\n")
+         (p4-partial "GET /4 HTTP/1.1\r\nHost: a\r\n")
+         (pipe (cat p1 p2 p3 p4-partial))
+         (resp-ch "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n3\r\nbar\r\n0\r\nDigest: sha=1\r\n\r\n")
+         (resp-204 "HTTP/1.1 204 No Content\r\n\r\n")
+         (resp-pipe (cat resp-ch resp-204))
+         (ch-raw "4;a=1;b=\"x;y\"\r\nTest\r\n1\r\n!\r\n0;fin\r\nX-Tr: 42\r\n\r\n"))
+    (->> tl
+      ;; Exhaustive byte-by-byte prefix check on requests, responses, and chunked bodies
+      (ck "every prefix of GET returns Incomplete" (all-req-prefixes-incomplete? p1 0 (len p1)))
+      (ck "every prefix of CL POST returns Incomplete" (all-req-prefixes-incomplete? p2 0 (len p2)))
+      (ck "every prefix of chunked POST+trailers returns Incomplete" (all-req-prefixes-incomplete? p3 0 (len p3)))
+      (ck "every prefix of chunked response+trailers returns Incomplete" (all-resp-prefixes-incomplete? resp-ch 0 (len resp-ch)))
+      (ck "every prefix of 204 response returns Incomplete" (all-resp-prefixes-incomplete? resp-204 0 (len resp-204)))
+      (ck "every prefix of raw chunked returns Incomplete" (all-chunk-prefixes-incomplete? ch-raw 0 (len ch-raw)))
+      ;; Exact needed-hint on partial fixed-length body
+      (ck "needed-hint exact on partial CL body"
+        (match (http/http-parse-request (sub p2 0 (fx- (len p2) 3)))
+          ((res/Ok (http/Incomplete h)) (fx= h 3))
+          (_ nil)))
+      ;; Pipelined 3 requests + partial 4th request
+      (ck "pipelined 3 requests + partial tail"
+        (match (http/http-parse-request pipe)
+          ((res/Ok (http/Complete r1))
+           (let* ((c1 (http/httprequest-consumed-bytes r1))
+                  (rem1 (sub pipe c1 (len pipe))))
+             (match (http/http-parse-request rem1)
+               ((res/Ok (http/Complete r2))
+                (let* ((c2 (http/httprequest-consumed-bytes r2))
+                       (rem2 (sub rem1 c2 (len rem1))))
+                  (match (http/http-parse-request rem2)
+                    ((res/Ok (http/Complete r3))
+                     (let* ((c3 (http/httprequest-consumed-bytes r3))
+                            (rem3 (sub rem2 c3 (len rem2))))
+                       (match (http/http-parse-request rem3)
+                         ((res/Ok (http/Incomplete _))
+                          (and (fx= c1 (len p1))
+                               (equal (http/httprequest-target r1) "/1")
+                               (fx= c2 (len p2))
+                               (equal (http/httprequest-body r2) "body")
+                               (fx= c3 (len p3))
+                               (equal (http/httprequest-body r3) "hi")
+                               (hdrs-eq? (http/httprequest-trailers r3) (list (cons "X-End" "ok")))))
+                         (_ nil))))
+                    (_ nil))))
+               (_ nil))))
+          (_ nil)))
+      ;; Pipelined responses
+      (ck "pipelined chunked + 204 response"
+        (match (http/http-parse-response resp-pipe)
+          ((res/Ok (http/Complete s1))
+           (let* ((c1 (http/httpresponse-consumed-bytes s1))
+                  (rem1 (sub resp-pipe c1 (len resp-pipe))))
+             (match (http/http-parse-response rem1)
+               ((res/Ok (http/Complete s2))
+                (and (fx= c1 (len resp-ch))
+                     (equal (http/httpresponse-body s1) "foobar")
+                     (hdrs-eq? (http/httpresponse-trailers s1) (list (cons "Digest" "sha=1")))
+                     (fx= (http/httpresponse-status s2) 204)
+                     (fx= (http/httpresponse-consumed-bytes s2) (len resp-204))))
+               (_ nil))))
+          (_ nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Anti-request-smuggling and CRLF response-splitting vectors (50+ vectors)
+;; ---------------------------------------------------------------------------
+
+;; Tests 50+ HTTP Request Smuggling, TE/CL desync, malformed framing, and CRLF injection vectors.
+(def- t-smuggling-and-crlf ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (vt (bytes-byte 11))
+         (ff (bytes-byte 12))
+         (del (bytes-byte 127))
+         (hi (bytes-byte 200))
+         (h-ok (list (cons "Host" "example.com"))))
+    (->> tl
+      ;; CL.TE / TE.CL conflicts (1..5)
+      (ck-req-err "smuggle 1: CL.TE" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 2: TE.CL" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 3: CL=0 + TE" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (ck-resp-err "smuggle 4: response CL+TE" "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (ck-resp-err "smuggle 5: 304 CL+TE" "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+      ;; TE.TE obfuscation and malformed Transfer-Encoding (6..19)
+      (ck-req-err "smuggle 6: TE xchunked" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 7: TE identity" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n")
+      (ck-req-err "smuggle 8: TE identity, chunked" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 9: TE duplicate chunked csv" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 10: TE duplicate chunked 2 hdrs" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 11: TE chunked not final csv" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 12: TE chunked not final 2 hdrs" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 13: TE gzip without chunked" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n")
+      (ck-req-err "smuggle 14: TE quoted chunked" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 15: TE param chunked;q=1" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 16: TE empty" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n")
+      (ck-req-err "smuggle 17: TE leading comma" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 18: TE on HTTP/1.0 req" "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (ck-resp-err "smuggle 19: TE on HTTP/1.0 resp" "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      ;; Whitespace before colon, obs-fold, bare LF, bare CR (20..30)
+      (ck-req-err "smuggle 20: space before colon TE" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 21: tab before colon TE" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n0\r\n\r\n")
+      (ck-req-err "smuggle 22: space before colon CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhello")
+      (ck-req-err "smuggle 23: obs-fold space" "GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n Transfer-Encoding: chunked\r\n\r\n")
+      (ck-req-err "smuggle 24: obs-fold tab" "GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n\tcontinued\r\n\r\n")
+      (ck-req-err "smuggle 25: bare LF req line" "GET / HTTP/1.1\nHost: a\r\n\r\n")
+      (ck-req-err "smuggle 26: bare LF header line" "GET / HTTP/1.1\r\nHost: a\n\r\n")
+      (ck-req-err "smuggle 27: bare LF terminator" "GET / HTTP/1.1\r\nHost: a\r\n\n")
+      (ck-req-err "smuggle 28: bare CR req line" "GET / HTTP/1.1\rHost: a\r\n\r\n")
+      (ck-req-err "smuggle 29: bare CR in header val" "GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n")
+      (ck-req-err "smuggle 30: leading CRLF" "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+      ;; Content-Length attacks (31..39)
+      (ck-req-err "smuggle 31: duplicate differing CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+      (ck-req-err "smuggle 32: csv differing CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 6\r\n\r\nhello!")
+      (ck-req-err "smuggle 33: negative CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n")
+      (ck-req-err "smuggle 34: plus-signed CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello")
+      (ck-req-err "smuggle 35: non-digit CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5a\r\n\r\nhello")
+      (ck-req-err "smuggle 36: spaced CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 0\r\n\r\n")
+      (ck-req-err "smuggle 37: empty CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \r\n\r\n")
+      (ck-req-err "smuggle 38: overflow CL" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\n")
+      (ck-resp-err "smuggle 39: CL in 204 response" "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+      ;; Host, CTLs, version, and request-line attacks (40..52)
+      (ck-req-err "smuggle 40: missing Host HTTP/1.1" "GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n")
+      (ck-req-err "smuggle 41: duplicate Host" "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+      (ck-req-err "smuggle 42: duplicate identical Host" "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n")
+      (ck-req-err "smuggle 43: Host userinfo @" "GET / HTTP/1.1\r\nHost: evil@good.com\r\n\r\n")
+      (ck-req-err "smuggle 44: Host with path /" "GET / HTTP/1.1\r\nHost: good.com/evil\r\n\r\n")
+      (ck-req-err "smuggle 45: Host port > 65535" "GET / HTTP/1.1\r\nHost: a:70000\r\n\r\n")
+      (ck-req-err "smuggle 46: VT 0x0B in header val" (cat "GET / HTTP/1.1\r\nHost: a\r\nX-V: " vt "1\r\n\r\n"))
+      (ck-req-err "smuggle 47: FF 0x0C in header val" (cat "GET / HTTP/1.1\r\nHost: a\r\nX-V: " ff "1\r\n\r\n"))
+      (ck-req-err "smuggle 48: NUL in header val" (cat "GET / HTTP/1.1\r\nHost: a\r\nX-V: a" nul "b\r\n\r\n"))
+      (ck-req-err "smuggle 49: DEL in header val" (cat "GET / HTTP/1.1\r\nHost: a\r\nX-V: a" del "b\r\n\r\n"))
+      (ck-req-err "smuggle 50: NUL/non-ASCII in target" (cat "GET /a" hi "b HTTP/1.1\r\nHost: a\r\n\r\n"))
+      (ck-req-err "smuggle 51: non-tchar method" "GE@T / HTTP/1.1\r\nHost: a\r\n\r\n")
+      (ck-req-err "smuggle 52: lowercase/HTTP2 version" "GET / http/1.1\r\nHost: a\r\n\r\n")
+      (ck-req-err "smuggle 53: HTTP/2.0 version" "GET / HTTP/2.0\r\nHost: a\r\n\r\n")
+      (ck-resp-err "smuggle 54: TE in 100 response" "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n")
+      (ck-resp-err "smuggle 55: status 999 out of range" "HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n")
+      ;; Chunked codec smuggling vectors (56..68)
+      (ck-chunk-err "smuggle 56: chunk leading space" " 5\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 57: chunk trailing space" "5 \r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 58: chunk plus sign" "+5\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 59: chunk minus sign" "-1\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 60: chunk 0x prefix" "0x5\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 61: chunk >16 hex digits" "00000000000000005\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 62: chunk u64 overflow" "ffffffffffffffff\r\nabc\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 63: chunk bare LF header" "5\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 64: chunk bare LF data end" "5\r\nhello\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 65: chunk missing CRLF data" "5\r\nhelloXX0\r\n\r\n")
+      (ck-chunk-err "smuggle 66: chunk bad ext empty" "5;\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 67: chunk bad ext unclosed quote" "5;a=\"unclosed\r\nhello\r\n0\r\n\r\n")
+      (ck-chunk-err "smuggle 68: forbidden CL in trailer" "0\r\nContent-Length: 5\r\n\r\n")
+      (ck-chunk-err "smuggle 69: forbidden TE in trailer" "0\r\nTransfer-Encoding: chunked\r\n\r\n")
+      (ck-chunk-err "smuggle 70: forbidden Host in trailer" "0\r\nHost: evil.com\r\n\r\n")
+      ;; Serializer CRLF response-splitting & injection vectors (71..82)
+      (ck-fmt-err "crlf 71: CR/LF in header value"
+        (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "Set-Cookie" "a=1\r\nEvil: injected")) ""))
+      (ck-fmt-err "crlf 72: bare LF in header value"
+        (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "X-A" "foo\nbar")) ""))
+      (ck-fmt-err "crlf 73: NUL in header value"
+        (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "X-A" (cat "a" nul "b"))) ""))
+      (ck-fmt-err "crlf 74: CR/LF in reason phrase"
+        (http/http-format-response "HTTP/1.1" 200 "OK\r\nInjected: 1" nil ""))
+      (ck-fmt-err "crlf 75: CR/LF in target"
+        (http/http-format-request "GET" "/a\r\nEvil: 1" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "crlf 76: space in target"
+        (http/http-format-request "GET" "/a HTTP/1.1" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "crlf 77: bad header name space"
+        (http/http-format-request "GET" "/" "HTTP/1.1" (list (cons "Host" "a") (cons "X Bad" "1")) ""))
+      (ck-fmt-err "crlf 78: bad status 99"
+        (http/http-format-response "HTTP/1.1" 99 "Low" nil ""))
+      (ck-fmt-err "crlf 79: bad status 600"
+        (http/http-format-response "HTTP/1.1" 600 "High" nil ""))
+      (ck-fmt-err "crlf 80: format CL mismatch"
+        (http/http-format-request "POST" "/" "HTTP/1.1" (list (cons "Host" "a") (cons "Content-Length" "99")) "hi"))
+      (ck-fmt-err "crlf 81: format CL+TE conflict"
+        (http/http-format-request "POST" "/" "HTTP/1.1"
+          (list (cons "Host" "a") (cons "Content-Length" "2") (cons "Transfer-Encoding" "chunked")) "hi"))
+      (ck-fmt-err "crlf 82: format 204 with non-empty body"
+        (http/http-format-response "HTTP/1.1" 204 "No Content" nil "nope")))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Chunked codec round-trips and canonical serializer round-trips
+;; ---------------------------------------------------------------------------
+
+;; Tests chunked encode/decode round-trips with trailers/binary and canonical request/response format round-trips.
+(def- t-chunked-and-format-roundtrips ((tl Tally)) -> Tally
+  (let* ((bin (cat "Hello\r\n0\r\n\r\n" (bytes-byte 0) (bytes-byte 255) "world!"))
+         (trs (list (cons "X-Digest" "sha256=deadbeef") (cons "Server-Timing" "db;dur=12"))))
+    (->> tl
+      ;; Empty chunked round-trip
+      (ck "chunked empty round-trip"
+        (match (http/http-encode-chunked "" 4)
+          ((res/Err _) nil)
+          ((res/Ok wire)
+           (and (equal wire "0\r\n\r\n")
+                (match (http/http-decode-chunked wire)
+                  ((res/Ok (http/Complete ch))
+                   (and (equal (http/httpchunked-body ch) "")
+                        (null (http/httpchunked-trailers ch))
+                        (fx= (http/httpchunked-chunk-count ch) 0)
+                        (fx= (http/httpchunked-consumed-bytes ch) 5)))
+                  (_ nil))))))
+      ;; Binary payload with 1-byte chunks and trailers
+      (ck "chunked binary 1-byte chunks + trailers round-trip"
+        (match (http/http-encode-chunked-trailers bin 1 trs)
+          ((res/Err _) nil)
+          ((res/Ok wire)
+           (match (http/http-decode-chunked wire)
+             ((res/Ok (http/Complete ch))
+              (and (equal (http/httpchunked-body ch) bin)
+                   (hdrs-eq? (http/httpchunked-trailers ch) trs)
+                   (fx= (http/httpchunked-chunk-count ch) (len bin))
+                   (fx= (http/httpchunked-consumed-bytes ch) (len wire))))
+             (_ nil)))))
+      ;; Chunk-size <= 0 rejected cleanly
+      (ck-fmt-err "chunked encode size=0 rejected" (http/http-encode-chunked "abc" 0))
+      (ck-fmt-err "chunked encode size=-5 rejected" (http/http-encode-chunked "abc" -5))
+      (ck-fmt-err "chunked encode CRLF trailer rejected"
+        (http/http-encode-chunked-trailers "abc" 2 (list (cons "X-T" "a\r\nb"))))
+      ;; Format -> Parse round-trip for POST with auto Content-Length
+      (ck "format-request POST auto CL round-trip"
+        (match (http/http-format-request "POST" "/api/v1" "HTTP/1.1"
+                 (list (cons "Host" "api.local") (cons "Content-Type" "application/octet-stream")) bin)
+          ((res/Err _) nil)
+          ((res/Ok wire)
+           (match (http/http-parse-request wire)
+             ((res/Ok (http/Complete req))
+              (and (equal (http/httprequest-method req) "POST")
+                   (equal (http/httprequest-target req) "/api/v1")
+                   (equal (http/httprequest-body req) bin)
+                   (fx= (http/httprequest-consumed-bytes req) (len wire))
+                   (match (http/http-format-request-obj req)
+                     ((res/Ok wire2) (equal wire wire2))
+                     ((res/Err _) nil))))
+             (_ nil)))))
+      ;; Format -> Parse round-trip for chunked response with trailers via obj
+      (ck "format-response-obj chunked + trailers round-trip"
+        (let ((r0 (http/make-httpresponse "HTTP/1.1" 200 "OK"
+                    (list (cons "Transfer-Encoding" "chunked")) bin trs 0 t)))
+          (match (http/http-format-response-obj r0)
+            ((res/Err _) nil)
+            ((res/Ok wire)
+             (match (http/http-parse-response wire)
+               ((res/Ok (http/Complete r1))
+                (and (fx= (http/httpresponse-status r1) 200)
+                     (equal (http/httpresponse-body r1) bin)
+                     (hdrs-eq? (http/httpresponse-trailers r1) trs)
+                     (fx= (http/httpresponse-consumed-bytes r1) (len wire))))
+               (_ nil))))))
+      ;; Format -> Parse round-trip for 304 with Content-Length metadata
+      (ck "format-response 304 CL metadata round-trip"
+        (match (http/http-format-response "HTTP/1.1" 304 "Not Modified"
+                 (list (cons "Content-Length" "4096")) "")
+          ((res/Err _) nil)
+          ((res/Ok wire)
+           (match (http/http-parse-response wire)
+             ((res/Ok (http/Complete r1))
+              (and (fx= (http/httpresponse-status r1) 304)
+                   (equal (http/httpresponse-body r1) "")
+                   (fx= (http/httpresponse-consumed-bytes r1) (len wire))))
+             (_ nil))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. RFC 9110 / RFC 9111 / RFC 6265 structured header helpers
+;; ---------------------------------------------------------------------------
+
+;; Tests case-insensitive header lookup, cookies, media-type, Cache-Control, and Range helpers.
+(def- t-structured-headers ((tl Tally)) -> Tally
+  (let ((hdrs (list (cons "Content-Type" "text/plain")
+                    (cons "Set-Cookie" "a=1")
+                    (cons "set-cookie" "b=2")
+                    (cons "X-Custom" "val"))))
+    (->> tl
+      ;; http-header-get / http-header-get-all
+      (ck "header-get case-insensitive"
+        (opt-str-eq? (http/http-header-get hdrs "CONTENT-TYPE") (res/Some "text/plain")))
+      (ck "header-get missing"
+        (opt-str-eq? (http/http-header-get hdrs "Authorization") (res/None)))
+      (ck "header-get-all preserves order"
+        (strs-eq? (http/http-header-get-all hdrs "SET-COOKIE") (list "a=1" "b=2")))
+      ;; http-parse-cookies
+      (ck "cookies multi + empty + quoted"
+        (match (http/http-parse-cookies "sid=abc123; theme=\"dark\"; empty=; sid=second")
+          ((res/Ok kvs)
+           (hdrs-eq? kvs (list (cons "sid" "abc123") (cons "theme" "dark")
+                               (cons "empty" "") (cons "sid" "second"))))
+          ((res/Err _) nil)))
+      (ck "cookies empty string -> nil"
+        (match (http/http-parse-cookies "  \t ") ((res/Ok xs) (null xs)) ((res/Err _) nil)))
+      (ck "cookies reject missing ="
+        (match (http/http-parse-cookies "a=1; broken") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "cookies reject space in value"
+        (match (http/http-parse-cookies "a=hello world") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "cookies reject unclosed quote"
+        (match (http/http-parse-cookies "a=\"unclosed") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "cookies reject empty pair"
+        (match (http/http-parse-cookies "a=1;;b=2") ((res/Err _) t) ((res/Ok _) nil)))
+      ;; http-parse-media-type
+      (ck "media-type lowercase + quoted escapes"
+        (match (http/http-parse-media-type "Text/HTML ; Charset=\"UTF-8\"; Boundary=\"a\\\"b\\\\c;d\" ; ")
+          ((res/Ok mt)
+           (and (equal (http/httpmediatype-type mt) "text")
+                (equal (http/httpmediatype-subtype mt) "html")
+                (hdrs-eq? (http/httpmediatype-params mt)
+                          (list (cons "charset" "UTF-8") (cons "boundary" "a\"b\\c;d")))))
+          ((res/Err _) nil)))
+      (ck "media-type reject space around /"
+        (match (http/http-parse-media-type "text / plain") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "media-type reject space around ="
+        (match (http/http-parse-media-type "text/plain; charset = utf-8") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "media-type reject duplicate param"
+        (match (http/http-parse-media-type "text/plain; charset=utf-8; CHARSET=latin1")
+          ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "media-type reject trailing junk after quote"
+        (match (http/http-parse-media-type "text/plain; a=\"b\"junk") ((res/Err _) t) ((res/Ok _) nil)))
+      ;; http-parse-cache-control
+      (ck "cache-control rich directives"
+        (match (http/http-parse-cache-control
+                 "public, max-age=\"3600\", s-maxage=600, no-cache=\"Set-Cookie, ETag\", stale-while-revalidate=30, immutable, x-ext=ok")
+          ((res/Ok cc)
+           (and (http/httpcachecontrol-public? cc)
+                (http/httpcachecontrol-no-cache? cc)
+                (http/httpcachecontrol-immutable? cc)
+                (not (http/httpcachecontrol-no-store? cc))
+                (not (http/httpcachecontrol-private? cc))
+                (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 3600))
+                (opt-i64-eq? (http/httpcachecontrol-s-maxage cc) (res/Some 600))
+                (opt-i64-eq? (http/httpcachecontrol-stale-while-revalidate cc) (res/Some 30))
+                (fx= (len (http/httpcachecontrol-directives cc)) 7)))
+          ((res/Err _) nil)))
+      (ck "cache-control private + no-store + bare max-stale"
+        (match (http/http-parse-cache-control "private, no-store, must-revalidate, max-stale")
+          ((res/Ok cc)
+           (and (http/httpcachecontrol-private? cc)
+                (http/httpcachecontrol-no-store? cc)
+                (http/httpcachecontrol-must-revalidate? cc)
+                (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/None))))
+          ((res/Err _) nil)))
+      (ck "cache-control reject negative max-age"
+        (match (http/http-parse-cache-control "max-age=-1") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "cache-control reject bare max-age"
+        (match (http/http-parse-cache-control "max-age") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "cache-control reject no-store with value"
+        (match (http/http-parse-cache-control "no-store=1") ((res/Err _) t) ((res/Ok _) nil)))
+      ;; RFC 9111 section 1.2.2: an overflowing delta-seconds is 2^31, never an error that drops private/no-store
+      (ck "cache-control overflowing delta-seconds saturate at 2^31 and keep private + no-store"
+        (match (http/http-parse-cache-control
+                 (cat "private, max-age=99999999999999999999999, no-store, s-maxage=1152921504606846976, "
+                      "stale-if-error=00000000000000000000000000004294967296, min-fresh=2147483647, "
+                      "stale-while-revalidate=2147483649"))
+          ((res/Ok cc)
+           (and (http/httpcachecontrol-private? cc)
+                (http/httpcachecontrol-no-store? cc)
+                (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-s-maxage cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-stale-if-error cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 2147483647))
+                (opt-i64-eq? (http/httpcachecontrol-stale-while-revalidate cc) (res/Some 2147483648))
+                (fx= (len (http/httpcachecontrol-directives cc)) 7)))
+          ((res/Err _) nil)))
+      (ck "cache-control saturated max-stale and quoted max-age"
+        (match (http/http-parse-cache-control "max-stale=184467440737095516160, max-age=\"99999999999999999999\"")
+          ((res/Ok cc)
+           (and (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 2147483648))))
+          ((res/Err _) nil)))
+      (ck "cache-control still rejects non-digits after a saturating prefix"
+        (and (match (http/http-parse-cache-control "max-age=99999999999999999999x") ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-cache-control "s-maxage=1a") ((res/Err _) t) ((res/Ok _) nil))))
+      ;; RFC 9111 section 4.2.1: the first occurrence of a repeated directive is used
+      (ck "cache-control repeated delta-seconds keep the first occurrence"
+        (match (http/http-parse-cache-control
+                 "max-age=0, max-age=31536000, s-maxage=5, s-maxage=\"7\", max-stale=3, max-stale=9, min-fresh=1, min-fresh=2")
+          ((res/Ok cc)
+           (and (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 0))
+                (opt-i64-eq? (http/httpcachecontrol-s-maxage cc) (res/Some 5))
+                (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/Some 3))
+                (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 1))
+                (fx= (len (http/httpcachecontrol-directives cc)) 8)))
+          ((res/Err _) nil)))
+      ;; http-parse-byte-range and http-resolve-byte-range
+      (ck "byte-range multi-spec + 64-bit offsets"
+        (match (http/http-parse-byte-range "BYTES=0-499, 500-, -200, 10000000000-20000000000")
+          ((res/Ok rs)
+           (and (fx= (len rs) 4)
+                (match (at rs 0)
+                  ((http/ByteRangeSpan s e) (and (fx= s 0) (fx= e 499)))
+                  (_ nil))
+                (match (at rs 1) ((http/ByteRangeFrom s) (fx= s 500)) (_ nil))
+                (match (at rs 2) ((http/ByteRangeSuffix k) (fx= k 200)) (_ nil))
+                (match (at rs 3)
+                  ((http/ByteRangeSpan s e) (and (fx= s 10000000000) (fx= e 20000000000)))
+                  (_ nil))))
+          ((res/Err _) nil)))
+      (ck "byte-range resolve clamping & unsatisfiable"
+        (and (match (http/http-resolve-byte-range (http/ByteRangeSpan 0 999) 500)
+               ((res/Some p) (and (fx= (car p) 0) (fx= (cdr p) 499)))
+               ((res/None) nil))
+             (match (http/http-resolve-byte-range (http/ByteRangeFrom 500) 500)
+               ((res/None) t)
+               ((res/Some _) nil))
+             (match (http/http-resolve-byte-range (http/ByteRangeSuffix 100) 500)
+               ((res/Some p) (and (fx= (car p) 400) (fx= (cdr p) 499)))
+               ((res/None) nil))
+             (match (http/http-resolve-byte-range (http/ByteRangeSuffix 999) 500)
+               ((res/Some p) (and (fx= (car p) 0) (fx= (cdr p) 499)))
+               ((res/None) nil))
+             (match (http/http-resolve-byte-range (http/ByteRangeSuffix 0) 500)
+               ((res/None) t)
+               ((res/Some _) nil))))
+      (ck "byte-range reject inverted span"
+        (match (http/http-parse-byte-range "bytes=500-100") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "byte-range reject non-bytes unit"
+        (match (http/http-parse-byte-range "items=0-5") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "byte-range reject bare dash"
+        (match (http/http-parse-byte-range "bytes=-") ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "byte-range reject overflow"
+        (match (http/http-parse-byte-range "bytes=0-99999999999999999999999")
+          ((res/Err _) t) ((res/Ok _) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Resource caps, extreme HttpOpts clamping, and 64 MiB serializer guard
+;; ---------------------------------------------------------------------------
+
+;; Tests exact boundaries for every HttpOpts cap, extreme INT64 clamping, and 64 MiB serializer rejection.
+(def- t-caps-and-clamping ((tl Tally)) -> Tally
+  (let* ((base-req "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+         (chunk-req "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (v64k (rep "a" 65536))
+         (hdrs-over-64m (cons (cons "Host" "a") (rep-hdr 1030 "X-Pad" v64k nil)))
+         (trs-over-64m (rep-hdr 1030 "X-Pad" v64k nil))
+         (neg-opts (http/make-httpopts -100 -5 -999 -1 -1))
+         (huge-opts (http/make-httpopts 1152921504606846975 1152921504606846975
+                                        1152921504606846975 1152921504606846975
+                                        1152921504606846975))
+         (min-opts (http/make-httpopts -1152921504606846976 -1152921504606846976
+                                       -1152921504606846976 -1152921504606846976
+                                       -1152921504606846976)))
+    (->> tl
+      ;; Exact max-header-bytes boundary
+      (ck "max-header-bytes exact ok"
+        (match (http/http-parse-request-opts base-req
+                 (http/http-opts-with-max-header-bytes (http/default-http-opts) (len base-req)))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-header-bytes -1 rejected"
+        (match (http/http-parse-request-opts base-req
+                 (http/http-opts-with-max-header-bytes (http/default-http-opts) (fx- (len base-req) 1)))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Exact max-header-bytes on chunked request allows empty 0\r\n\r\n terminator, rejects non-empty trailer
+      (ck "max-header-bytes exact on chunked allows empty terminator"
+        (match (http/http-parse-request-opts (cat chunk-req "0\r\n\r\n")
+                 (http/http-opts-with-max-header-bytes (http/default-http-opts) (len chunk-req)))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-header-bytes exact on chunked rejects trailer"
+        (match (http/http-parse-request-opts (cat chunk-req "0\r\nX: 1\r\n\r\n")
+                 (http/http-opts-with-max-header-bytes (http/default-http-opts) (len chunk-req)))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Exact max-line-bytes boundary (request line is 14 bytes: "GET / HTTP/1.1")
+      (ck "max-line-bytes exact ok"
+        (match (http/http-parse-request-opts base-req
+                 (http/http-opts-with-max-line-bytes (http/default-http-opts) 14))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-line-bytes 13 rejected"
+        (match (http/http-parse-request-opts base-req
+                 (http/http-opts-with-max-line-bytes (http/default-http-opts) 13))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Exact max-headers boundary
+      (ck "max-headers 1 ok"
+        (match (http/http-parse-request-opts base-req
+                 (http/http-opts-with-max-headers (http/default-http-opts) 1))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-headers 1 rejects 2 headers"
+        (match (http/http-parse-request-opts "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n"
+                 (http/http-opts-with-max-headers (http/default-http-opts) 1))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Exact max-body-bytes boundary for CL and chunked
+      (ck "max-body-bytes 5 ok for CL 5"
+        (match (http/http-parse-request-opts "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
+                 (http/http-opts-with-max-body-bytes (http/default-http-opts) 5))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-body-bytes 4 rejects CL 5 even with 0 body bytes"
+        (match (http/http-parse-request-opts "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n"
+                 (http/http-opts-with-max-body-bytes (http/default-http-opts) 4))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      (ck "max-body-bytes 5 ok for chunked 5"
+        (match (http/http-decode-chunked-opts "2\r\nhi\r\n3\r\n123\r\n0\r\n\r\n"
+                 (http/http-opts-with-max-body-bytes (http/default-http-opts) 5))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-body-bytes 4 rejects chunked 5"
+        (match (http/http-decode-chunked-opts "2\r\nhi\r\n3\r\n123\r\n0\r\n\r\n"
+                 (http/http-opts-with-max-body-bytes (http/default-http-opts) 4))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Exact max-chunks boundary
+      (ck "max-chunks 2 ok"
+        (match (http/http-decode-chunked-opts "1\r\na\r\n1\r\nb\r\n0\r\n\r\n"
+                 (http/http-opts-with-max-chunks (http/default-http-opts) 2))
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-chunks 2 rejects 3 chunks"
+        (match (http/http-decode-chunked-opts "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n"
+                 (http/http-opts-with-max-chunks (http/default-http-opts) 2))
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Extreme negative, INT64_MIN, and INT64_MAX opts never raise LispError
+      (ck "negative opts clamped cleanly"
+        (match (http/http-parse-request-opts base-req neg-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "INT64_MIN opts clamped cleanly"
+        (match (http/http-parse-request-opts base-req min-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "INT64_MAX opts clamped cleanly and parses valid req"
+        (match (http/http-parse-request-opts base-req huge-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "max-fixnum status rejected cleanly without LispError"
+        (match (http/http-format-response "HTTP/1.1" 1152921504606846975 "OK" nil "")
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      (ck "min-fixnum status rejected cleanly without LispError"
+        (match (http/http-format-response "HTTP/1.1" -1152921504606846976 "OK" nil "")
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; 64 MiB serializer output pre-check (zero cat/bytes-concat crashes)
+      (ck-fmt-err "format-request rejects > 64 MiB output cleanly"
+        (http/http-format-request "GET" "/" "HTTP/1.1" hdrs-over-64m ""))
+      (ck-fmt-err "format-response rejects > 64 MiB output cleanly"
+        (http/http-format-response "HTTP/1.1" 200 "OK" hdrs-over-64m ""))
+      (ck-fmt-err "encode-chunked-trailers rejects > 64 MiB output cleanly"
+        (http/http-encode-chunked-trailers "" 16 trs-over-64m)))))
+
+;; Feeds n copies of one chunk string into dec, returning (Ok (state . total-decoded-len)) or Err.
+(def- feed-n-chunks ((dec http/HttpChunkDecoder) (piece str) (rem i64)
+                     (acc-len i64)) -> (res/Result (pair http/HttpChunkDecoder i64) str)
+  (if (fx<= rem 0)
+    (res/Ok (cons dec acc-len))
+    (match (http/http-chunk-decoder-feed dec piece)
+      ((res/Err m) (res/Err m))
+      ((res/Ok step)
+       (match step
+         ((http/ChunkMore st data _c)
+          (feed-n-chunks st piece (fx- rem 1) (fx+ acc-len (len data))))
+         ((http/ChunkDone _d _t _c _tb _ch)
+          (res/Err "unexpected early ChunkDone")))))))
+
+;; Feeds raw into dec one byte at a time, collecting emitted output slices until ChunkDone.
+(def- feed-byte-by-byte ((dec http/HttpChunkDecoder) (raw str) (i i64) (n i64)
+                         (parts (list str))) -> (res/Result http/HttpChunked str)
+  (if (fx>= i n)
+    (res/Err "ended without ChunkDone")
+    (match (http/http-chunk-decoder-feed dec (sub raw i (fx+ i 1)))
+      ((res/Err m) (res/Err m))
+      ((res/Ok step)
+       (match step
+         ((http/ChunkMore st data _c)
+          (let ((p2 (if (fx> (len data) 0) (cons data parts) parts)))
+            (feed-byte-by-byte st raw (fx+ i 1) n p2)))
+         ((http/ChunkDone data trailers c _tb ch)
+          (let ((p2 (if (fx> (len data) 0) (cons data parts) parts)))
+            (res/Ok (http/make-httpchunked (bytes-concat (reverse p2)) trailers (fx+ i c) ch)))))))))
+
+;; Tests M1 (64-bit BigInt HttpOpts), M2 (headers-only + O(N) streaming chunk decoder), M3 (chunk-ext flood),
+;; M4 (immediate Err on decidably invalid incomplete prefixes), and LOW (O(1) chunked encode pre-sizing).
+(def- t-audit-regressions ((tl Tally)) -> Tally
+  (let* ((base-req "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+         (base-resp "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+         (big-pos-opts (http/make-httpopts 4611686018427387900 4611686018427387900
+                                           4611686018427387900 4611686018427387900
+                                           4611686018427387900))
+         (big-neg-opts (http/make-httpopts -4611686018427387900 -4611686018427387900
+                                           -4611686018427387900 -4611686018427387900
+                                           -4611686018427387900))
+         (i64-max-opts (http/make-httpopts 9223372036854775807 9223372036854775807
+                                           9223372036854775807 9223372036854775807
+                                           9223372036854775807))
+         (i64-min-opts (http/make-httpopts -9223372036854775808 -9223372036854775808
+                                           -9223372036854775808 -9223372036854775808
+                                           -9223372036854775808))
+         (ext-chunk (cat "1;" (rep "a" 8000) "\r\nX\r\n"))
+         (ext-flood-20 (cat (rep ext-chunk 20) "0\r\n\r\n"))
+         (b1-wire "4;k=\"a\\\"b\"\r\nTest\r\n1\r\n!\r\n0;fin\r\nX-Tr: ok\r\n\r\nTAIL")
+         (body-12m (rep "x" 12000000))
+         (nul (bytes-byte 0))
+         (vt (bytes-byte 11)))
+    (->> tl
+      ;; M1: +-2^62 and +-2^63 BigInt HttpOpts across every *-opts entry point (zero LispError)
+      (ck "M1: +2^62 HttpOpts parse-request-opts ok"
+        (match (http/http-parse-request-opts base-req big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: -2^62 HttpOpts parse-request-opts clean Err"
+        (match (http/http-parse-request-opts base-req big-neg-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "M1: +2^62 HttpOpts parse-request-head-opts ok"
+        (match (http/http-parse-request-head-opts base-req big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: -2^62 HttpOpts parse-request-head-opts clean Err"
+        (match (http/http-parse-request-head-opts base-req big-neg-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "M1: +2^62 HttpOpts parse-response-opts ok"
+        (match (http/http-parse-response-opts base-resp big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: -2^62 HttpOpts parse-response-opts clean Err"
+        (match (http/http-parse-response-opts base-resp big-neg-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "M1: +2^62 HttpOpts parse-response-head-opts ok"
+        (match (http/http-parse-response-head-opts base-resp big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: +2^62 HttpOpts parse-response-eof-opts ok"
+        (match (http/http-parse-response-eof-opts base-resp big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: +2^62 HttpOpts parse-response-for-head-opts ok"
+        (match (http/http-parse-response-for-head-opts "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n" big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: +2^62 HttpOpts decode-chunked-opts ok"
+        (match (http/http-decode-chunked-opts "1\r\na\r\n0\r\n\r\n" big-pos-opts)
+          ((res/Ok (http/Complete _)) t)
+          (_ nil)))
+      (ck "M1: -2^62 HttpOpts decode-chunked-opts clean Err"
+        (match (http/http-decode-chunked-opts "1\r\na\r\n0\r\n\r\n" big-neg-opts) ((res/Err _) t) ((res/Ok _) nil)))
+      (ck "M1: INT64_MAX/INT64_MIN HttpOpts chunk-decoder-new-opts ok/clean"
+        (and (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new-opts i64-max-opts) "1\r\na\r\n0\r\n\r\n")
+               ((res/Ok (http/ChunkDone d _ _ _ _)) (equal d "a"))
+               (_ nil))
+             (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new-opts i64-min-opts) "1\r\na\r\n0\r\n\r\n")
+               ((res/Err _) t)
+               ((res/Ok _) nil))))
+      ;; M2: Headers-only parsers + all 4 HttpBodyFraming variants
+      (ck "M2: parse-request-head BodyChunked + consumed-bytes + from-head decode"
+        (let* ((head-str "POST /stream HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+               (raw (cat head-str "5\r\nhello\r\n0\r\n\r\n")))
+          (match (http/http-parse-request-head raw)
+            ((res/Ok (http/Complete h))
+             (let* ((cb (http/httprequesthead-consumed-bytes h))
+                    (dec (http/http-chunk-decoder-from-head (http/default-http-opts)
+                           (len (http/httprequesthead-headers h)) cb)))
+               (and (equal (http/httprequesthead-method h) "POST")
+                    (http/bodychunked-p (http/httprequesthead-framing h))
+                    (fx= cb (len head-str))
+                    (http/httprequesthead-keep-alive? h)
+                    (match (http/http-chunk-decoder-feed dec (sub raw cb (len raw)))
+                      ((res/Ok (http/ChunkDone d _ _ _ _)) (equal d "hello"))
+                      (_ nil)))))
+            (_ nil))))
+      (ck "M2: parse-request-head BodyFixed + BodyNone"
+        (and (match (http/http-parse-request-head "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\n\r\n")
+               ((res/Ok (http/Complete h))
+                (match (http/httprequesthead-framing h) ((http/BodyFixed n) (fx= n 42)) (_ nil)))
+               (_ nil))
+             (match (http/http-parse-request-head "GET /n HTTP/1.1\r\nHost: a\r\n\r\n")
+               ((res/Ok (http/Complete h)) (http/bodynone-p (http/httprequesthead-framing h)))
+               (_ nil))))
+      (ck "M2: parse-response-head BodyNone/BodyFixed/BodyChunked/BodyCloseDelimited"
+        (and (match (http/http-parse-response-head "HTTP/1.1 304 Not Modified\r\nContent-Length: 999\r\n\r\n")
+               ((res/Ok (http/Complete h)) (http/bodynone-p (http/httpresponsehead-framing h)))
+               (_ nil))
+             (match (http/http-parse-response-head "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n")
+               ((res/Ok (http/Complete h))
+                (match (http/httpresponsehead-framing h) ((http/BodyFixed n) (fx= n 7)) (_ nil)))
+               (_ nil))
+             (match (http/http-parse-response-head "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+               ((res/Ok (http/Complete h)) (http/bodychunked-p (http/httpresponsehead-framing h)))
+               (_ nil))
+             (match (http/http-parse-response-head "HTTP/1.1 200 OK\r\nServer: x\r\n\r\n")
+               ((res/Ok (http/Complete h))
+                (and (http/bodyclosedelimited-p (http/httpresponsehead-framing h))
+                     (not (http/httpresponsehead-keep-alive? h))))
+               (_ nil))))
+      ;; M2: O(N) streaming chunk decoder: 16,384 incremental 1-byte chunks + trailers + pipelined tail
+      (ck "M2: streaming decoder 16,384 incremental 1-byte chunks + pipelined tail"
+        (match (feed-n-chunks (http/http-chunk-decoder-new) "1\r\na\r\n" 16384 0)
+          ((res/Err _) nil)
+          ((res/Ok st-len)
+           (let ((st (car st-len))
+                 (got-len (cdr st-len))
+                 (fin "0\r\nX-End: ok\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n"))
+             (match (http/http-chunk-decoder-feed st fin)
+               ((res/Ok (http/ChunkDone d trs cons-b tot chs))
+                (and (fx= got-len 16384)
+                     (equal d "")
+                     (fx= tot 16384)
+                     (fx= chs 16384)
+                     (fx= cons-b 16)
+                     (hdrs-eq? trs (list (cons "X-End" "ok")))
+                     (equal (sub fin cons-b (len fin)) "GET /next HTTP/1.1\r\nHost: a\r\n\r\n")))
+               (_ nil))))))
+      ;; M2: streaming decoder 1-byte-at-a-time equivalence with extensions + trailers + trailing pipelined bytes
+      (ck "M2: streaming decoder 1-byte-at-a-time exact parity"
+        (match (feed-byte-by-byte (http/http-chunk-decoder-new) b1-wire 0 (len b1-wire) nil)
+          ((res/Ok ch)
+           (and (equal (http/httpchunked-body ch) "Test!")
+                (hdrs-eq? (http/httpchunked-trailers ch) (list (cons "X-Tr" "ok")))
+                (fx= (http/httpchunked-chunk-count ch) 2)
+                (fx= (http/httpchunked-consumed-bytes ch) (fx- (len b1-wire) 4))))
+          ((res/Err _) nil)))
+      ;; M3: chunk-extension flood rejected cleanly against max-header-bytes (CVE-2023-39326 class)
+      (ck-chunk-err "M3: chunk-extension flood rejected by http-decode-chunked" ext-flood-20)
+      (ck "M3: chunk-extension flood rejected incrementally by streaming decoder"
+        (match (feed-n-chunks (http/http-chunk-decoder-new) ext-chunk 20 0)
+          ((res/Err m) (fx= (string-find m "http1: " 0) 0))
+          ((res/Ok _) nil)))
+      (ck "M3: chunk-ext + trailer share remaining max-header-bytes via from-head"
+        (let* ((opts (http/http-opts-with-max-header-bytes (http/default-http-opts) 70))
+               (dec-ok (http/http-chunk-decoder-from-head opts 1 60))
+               (dec-bad (http/http-chunk-decoder-from-head opts 1 60)))
+          (and (match (http/http-chunk-decoder-feed dec-ok "1;ab=1\r\nx\r\n0\r\n\r\n")
+                 ((res/Ok (http/ChunkDone d _ _ _ _)) (equal d "x"))
+                 (_ nil))
+               (match (http/http-chunk-decoder-feed dec-bad "1;abcdef=1234\r\nx\r\n0\r\n\r\n")
+                 ((res/Err _) t)
+                 ((res/Ok _) nil)))))
+      ;; M4: immediate Err (NEVER Incomplete) on decidably invalid incomplete prefixes
+      (ck-req-err "M4: NUL in incomplete request line" (cat "GET /a" nul))
+      (ck-req-err "M4: VT CTL in incomplete request line" (cat "GET /a" vt))
+      (ck-req-err "M4: leading SP in incomplete request line" " GET / HTTP/1.1")
+      (ck-req-err "M4: double SP in incomplete request line" "GET  /")
+      (ck-req-err "M4: HTTP/2 prefix before CRLF" "GET / HTTP/2")
+      (ck-req-err "M4: lowercase http prefix before CRLF" "GET / http")
+      (ck-req-err "M4: lone CR at byte 0 (empty req line)" "\r")
+      (ck-req-err "M4: obs-fold space before CRLF" "GET / HTTP/1.1\r\n Host: a")
+      (ck-req-err "M4: obs-fold tab before CRLF" "GET / HTTP/1.1\r\n\tHost: a")
+      (ck-req-err "M4: space before colon before CRLF" "GET / HTTP/1.1\r\nHost : a")
+      (ck-req-err "M4: NUL in incomplete header" (cat "GET / HTTP/1.1\r\nHost: a" nul))
+      (ck-req-err "M4: missing colon before LF" "GET / HTTP/1.1\r\nNoColon\r")
+      (ck-req-err "M4: TE on HTTP/1.0 before CRLFCRLF" "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n")
+      (ck-req-err "M4: CL > max-body-bytes before CRLFCRLF" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n")
+      (ck-resp-err "M4: HTTP/2 status prefix before CRLF" "HTTP/2")
+      (ck-resp-err "M4: status 9xx prefix before CRLF" "HTTP/1.1 9")
+      (ck-resp-err "M4: non-digit status prefix before CRLF" "HTTP/1.1 20a")
+      (ck-resp-err "M4: CL on 204 before CRLFCRLF" "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n")
+      (ck-resp-err "M4: TE on 204 before CRLFCRLF" "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n")
+      (ck-resp-err "M4: CL on 100 before CRLFCRLF" "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n")
+      (ck-resp-err "M4: TE on HTTP/1.0 resp before CRLFCRLF" "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n")
+      (ck-resp-err "M4: CL > max-body-bytes on resp before CRLFCRLF" "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n")
+      (ck-chunk-err "M4: chunk leading SP before CRLF" " 5")
+      (ck-chunk-err "M4: chunk + sign before CRLF" "+5")
+      (ck-chunk-err "M4: chunk 0x prefix before CRLF" "0x5")
+      (ck-chunk-err "M4: chunk >16 hex digits before CRLF" "00000000000000001")
+      (ck-chunk-err "M4: chunk size > max-body before CRLF" "1000001")
+      (ck-chunk-err "M4: chunk obs-fold trailer before CRLF" "0\r\n X-Fold")
+      (ck-chunk-err "M4: chunk trailer space before colon before CRLF" "0\r\nX-Tr : 1")
+      ;; LOW: O(1) pre-size rejects 12 MiB body at chunk-size 1 without allocating 12M chunks
+      (ck-fmt-err "LOW: encode-chunked 12 MiB chunk-size=1 pre-sized reject"
+        (http/http-encode-chunked body-12m 1)))))
+
+;; Regressions from R59 audit: 304 no-body status rejects trailers (even with TE: chunked), and chunked
+;; message formatting writes headers + chunks + trailers into one exact-size buffer.
+(def- t-r59-regressions ((f Tally)) -> Tally
+  (let* ((te-hdr (list (cons "Transfer-Encoding" "chunked")))
+         (r304-bad (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr ""
+                     (list (cons "Bad\r\nHeader" "val")) 0 t))
+         (r304-tr (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr ""
+                    (list (cons "X-Checksum" "abc")) 0 t))
+         (r304-ok (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr "" nil 0 t))
+         (r200-empty-tr (http/make-httpresponse "HTTP/1.1" 200 "OK" te-hdr ""
+                          (list (cons "X-A" "1") (cons "X-B" "two")) 0 t))
+         (r200-body-tr (http/make-httpresponse "HTTP/1.1" 200 "OK" te-hdr "hello world"
+                         (list (cons "X-Hash" "deadbeef")) 0 t))
+         (req-tr (http/make-httprequest "POST" "/up" "HTTP/1.1"
+                   (list (cons "Host" "example.com") (cons "Transfer-Encoding" "chunked"))
+                   "payload" (list (cons "X-Sig" "ok")) 0 t)))
+    (->> f
+      (ck-fmt-err "R59: 304 rejects malformed/CRLF trailer" (http/http-format-response-obj r304-bad))
+      (ck-fmt-err "R59: 304 rejects valid trailer on no-body status" (http/http-format-response-obj r304-tr))
+      (ck "R59: 304 allows TE: chunked with empty body and nil trailers"
+        (match (http/http-format-response-obj r304-ok)
+          ((res/Ok w) (equal w "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"))
+          ((res/Err _) nil)))
+      (ck "R59: 200 chunked empty body + trailers roundtrip"
+        (match (http/http-format-response-obj r200-empty-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-response w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httpresponse-body p) "")
+                   (hdrs-eq? (http/httpresponse-trailers p) (list (cons "X-A" "1") (cons "X-B" "two")))))
+             (_ nil)))))
+      (ck "R59: 200 chunked body + trailer roundtrip"
+        (match (http/http-format-response-obj r200-body-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-response w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httpresponse-body p) "hello world")
+                   (hdrs-eq? (http/httpresponse-trailers p) (list (cons "X-Hash" "deadbeef")))))
+             (_ nil)))))
+      (ck "R59: POST chunked body + trailer roundtrip"
+        (match (http/http-format-request-obj req-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-request w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httprequest-body p) "payload")
+                   (hdrs-eq? (http/httprequest-trailers p) (list (cons "X-Sig" "ok")))))
+             (_ nil))))))))
+
+;; Formats failure labels separated by newlines for readable test output.
+(def- join-fails ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "\n" (join-fails (cdr xs))))))
+
+;; Runs the complete pure HTTP/1.1 test suite and returns ALL_TESTS_PASSED or raises with failure details.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-requests-and-responses)
+              (t-pipelining-and-incremental)
+              (t-smuggling-and-crlf)
+              (t-chunked-and-format-roundtrips)
+              (t-structured-headers)
+              (t-caps-and-clamping)
+              (t-audit-regressions)
+              (t-r59-regressions))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
+      (error (cat "http1_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
+                  (join-fails (reverse (tally-fails tl))))))))

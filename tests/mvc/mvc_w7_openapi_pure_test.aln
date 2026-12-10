@@ -1,0 +1,323 @@
+;;; Pure Wave 7 OpenAPI derivation, wire contracts and serving policy. Success returns 42.
+(import result :as res)
+(import mvc.changeset :as cs)
+(import mvc.core :as core)
+(import mvc.openapi :as api)
+(import mvc.router :as rt)
+(import mvc.schema :as schema)
+(import mvc.session :as sess)
+(import mvc.transport_core :as trc)
+(import mvc.types :as mvc)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.openapi :as oa)
+(import web.types :as wt)
+
+;; Public, private writable and secret writable columns must have different API visibility.
+(schema/defschema Post
+  (:table-id 25) (:pk id i64 :auto t)
+  (:col title str :permit (create update) :expose t :validate ((required)))
+  (:col private-note str :permit (create update) :expose nil)
+  (:col password-hash str :permit (create update) :expose nil :secret t :validate ((required))))
+
+;; Supply callable actions for the real defroutes macro, without introducing effects.
+(def- posts-index ((deps i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-json 200 "[]")))
+(def- posts-update ((deps i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-json 200 "{}")))
+;; Exercise the actual paired PUT/PATCH resource rows and typed path parameter.
+(rt/defroutes sample ((deps i64)) (:resources "/posts" Posts :only (index update) :format :json))
+
+;; Stop a failed vector with its invariant label.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Preserve builder diagnostics in fixture failures.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Compare the generated sources without a second template or JSON tokenizer.
+(def- contains ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+
+;; Model inventory comes entirely from the expansion.
+(def- models () -> (list api/ApiModel)
+  (list (api/api-model (post-api-name) (post-api-fields) (post-api-secret-names))))
+
+;; Construct a fixture with explicit auth and HTML policy, while preserving route order.
+(def- cfg ((docs (list core/RouteDoc)) (bindings (list api/ApiBinding)) (extras (list oa/OaSchema))
+           (allow (list str)) (include-html bool) (jwt bool) (origin str)) -> api/MvcApiCfg
+  (api/make-mvcapicfg "Wave Seven" "1" "<script>unsafe</script>" nil origin jwt docs (models)
+    (list (cons "posts" (post-api-name))) bindings allow include-html t extras))
+
+;; Add each wire shape not covered by REST inference.
+(def- shape-docs () -> (list core/RouteDoc)
+  (list (core/make-routedoc "GET" "/note" "Note" 'session 'json "note")
+    (core/make-routedoc "GET" "/page" "PageView" 'session 'html "page")
+    (core/make-routedoc "HEAD" "/note" "NoteHead" 'session 'json "note-head")
+    (core/make-routedoc "GET" "/problem" "Problem" 'bearer 'json "problem")
+    (core/make-routedoc "DELETE" "/gone" "Gone" 'bearer 'json "gone")
+    (core/make-routedoc "DELETE" "/reset" "Reset" 'bearer 'json "reset")))
+
+;; Include case, tab/space and parameter variants to exercise shared media normalization.
+(def- shape-bindings () -> (list api/ApiBinding)
+  (list (api/make-apibinding "Note" nil nil (oa/ShapeText) 200 " TEXT/plain ; charset=utf-8" "<script>summary</script>")
+    (api/make-apibinding "PageView" nil nil (oa/ShapeHtml) 200 "Text/HTML; charset=utf-8" "")
+    (api/make-apibinding "NoteHead" nil nil (oa/ShapeNone) 200 "" "")
+    (api/make-apibinding "Problem" nil nil (oa/ShapeJsonObject (post-api-name)) 200 "application/problem+json" "")
+    (api/make-apibinding "Gone" nil nil (oa/ShapeNone) 204 "" "")
+    (api/make-apibinding "Reset" nil nil (oa/ShapeNone) 205 "" "")))
+
+;; Assert the schema and client artifacts share the same shape, cookie and secret contracts.
+(def- artifact-tests ((c api/MvcApiCfg)) -> bool
+  (let* ((spec (must (api/mvc-openapi-build c))) (opts (api/mvc-openapi-emit-opts c))
+         (j (oa/openapi-spec-json-opts spec opts)) (ts (oa/openapi-ts-client-opts spec opts)) (aln (oa/openapi-aln-client-opts spec opts)))
+    (check "secret projection inventory" (and (equal (post-api-secret-names) (list "password-hash"))
+      (fx= (len (post-api-fields)) 3)))
+    (check "secret omitted in all artifacts" (not (or (contains j "password-hash") (contains ts "password-hash") (contains aln "password-hash"))))
+    (check "private absent from response, present in requests" (and
+      (not (contains (sub j (string-find j "\"post\":{\"type\"" 0) (string-find j "\"postCreate\":{\"type\"" 0)) "private-note"))
+      (contains j "\"private-note\":{") (contains j "\"required\":[\"title\"]")))
+    (check "update split before validation" (and (res/ok-p (oa/openapi-validate spec))
+      (contains j "posts_update_patch") (contains j "posts_update_put") (contains j "posts_index")
+      (contains j "\"/posts/{id}\"") (contains j "\"format\":\"int64\"")))
+    (check "bare array is not a wrapper" (and (contains j "\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/post")
+      (equal (posts->json (list (make-post 7 "hello" "private" "secret" 1))) "[{\"id\":7,\"title\":\"hello\"}]")))
+    (check "shape-aware clients and cookie credentials" (and (contains ts "Promise<post[]>") (contains ts "Promise<string>")
+      (contains ts "Promise<void>") (contains ts "credentials: \"same-origin\"") (contains aln "oa/oa-media-json-p")
+      (contains aln "oa/oa-media-normalize") (contains aln "(res/Ok nil)") (not (contains aln "credentials"))))
+    (check "pinned auth and CSRF" (and (contains j "\"in\":\"cookie\",\"name\":\"sid\"")
+      (contains j "\"bearerFormat\":\"JWT\"") (contains j "\"name\":\"x-csrf-token\",\"in\":\"header\",\"required\":true")
+      (contains j "rejected even with matching Origin") (contains j "\"422\":{") (not (contains j "openIdConnect"))))
+    (check "normalization and deterministic bytes" (and (equal j (must (api/mvc-openapi-render "json" c)))
+      (contains j "\"text/html\":{") (contains j "\"application/problem+json\":{")
+      (equal (oa/oa-media-normalize "\tText/HTML ; charset=utf-8") "text/html")
+      (oa/oa-media-json-p "Application/Problem+JSON") (not (oa/oa-media-json-p "application/jsonx"))))))
+
+;; Check the exact normalized wire media and empty-body rule, independently of client tolerance.
+(def- conformance-tests ((c api/MvcApiCfg)) -> bool
+  (let* ((s (must (api/mvc-openapi-build c))) (o (api/mvc-openapi-emit-opts c)))
+    (check "bare array and field conformance" (and
+      (res/ok-p (api/mvc-openapi-conformance s o "posts_index" (wt/resp-json 200 "[{\"id\":1,\"title\":\"demo\"}]")))
+      (res/err-p (api/mvc-openapi-conformance s o "posts_index" (wt/resp-json 200 "{\"items\":[]}")))
+      (res/err-p (api/mvc-openapi-conformance s o "posts_index" (wt/resp-json 200 "[{\"id\":1,\"private-note\":\"x\"}]")))))
+    (check "JSON family not interchangeable in conformance" (and
+      (res/ok-p (api/mvc-openapi-conformance s o "Problem" (wt/resp-bytes 200 " Application/Problem+JSON ; q=1" "{}")))
+      (res/err-p (api/mvc-openapi-conformance s o "Problem" (wt/resp-json 200 "{}")))
+      (res/err-p (api/mvc-openapi-conformance s o "posts_index" (wt/resp-bytes 200 "application/problem+json" "[]")))))
+    (check "text and HTML are distinct" (and
+      (res/ok-p (api/mvc-openapi-conformance s o "Note" (wt/resp-text 200 "hi")))
+      (res/ok-p (api/mvc-openapi-conformance s o "PageView" (wt/resp-bytes 200 "text/html; charset=utf-8" "<p>hi</p>")))
+      (res/err-p (api/mvc-openapi-conformance s o "PageView" (wt/resp-text 200 "hi")))
+      (res/err-p (api/mvc-openapi-conformance s o "Note" (wt/resp-bytes 200 "text/html" "<p>hi</p>")))))
+    (check "HEAD, 204 and 205 may retain Content-Type but must have an empty body" (and
+      (res/ok-p (api/mvc-openapi-conformance s o "NoteHead" (wt/resp-json 200 "")))
+      (res/ok-p (api/mvc-openapi-conformance s o "Gone" (wt/resp-empty 204)))
+      (res/ok-p (api/mvc-openapi-conformance s o "Reset" (wt/resp-text 205 "")))
+      (res/err-p (api/mvc-openapi-conformance s o "Gone" (wt/resp-text 204 "x")))
+      (res/err-p (api/mvc-openapi-conformance s o "unknown" (wt/resp-empty 204)))
+      (res/err-p (api/mvc-openapi-conformance s (oa/oa-emit-default) "Gone" (wt/resp-empty 204)))))))
+
+;; Reject any invalid body contract before an artifact can be emitted.
+(def- invalid-shape ((m str) (status i64) (media str) (shape oa/OaRespShape) (html bool)) -> bool
+  (res/err-p (api/mvc-openapi-build
+    (cfg (list (core/make-routedoc m "/items" "Bad" 'session 'json ""))
+      (list (api/make-apibinding "Bad" nil nil shape status media "")) nil nil html nil "http://localhost"))))
+
+;; Shape validation pins each joint rejection, including the exact bodyless status set.
+(def- shape-rejections () -> bool
+  (check "invalid success contracts" (and
+    (invalid-shape "GET" 200 "text/html" (oa/ShapeText) t)
+    (invalid-shape "GET" 200 "text/plain" (oa/ShapeJsonObject (post-api-name)) nil)
+    (invalid-shape "GET" 200 "text/html" (oa/ShapeHtml) nil)
+    (invalid-shape "GET" 204 "application/json" (oa/ShapeJsonArray (post-api-name)) nil)
+    (invalid-shape "GET" 205 "text/plain" (oa/ShapeText) nil)
+    (invalid-shape "HEAD" 200 "text/plain" (oa/ShapeText) nil)
+    (invalid-shape "GET" 304 "" (oa/ShapeNone) nil)
+    (invalid-shape "GET" 200 "text/plain" (oa/ShapeNone) nil))))
+
+;; One hand-written field is enough to exercise both the name and the graph audit.
+(def- extra ((name str) (field str) (ty oa/OaType)) -> oa/OaSchema
+  (oa/make-oaschema name "" (list (oa/make-oafield field ty nil nil ""))))
+
+;; Check secret-name collisions, response references to request schemas, and strict binding discovery.
+(def- schema-audits () -> bool
+  (let* ((d (list (core/make-routedoc "GET" "/x" "X" 'session 'json "")))
+         (out (list (api/make-apibinding "X" nil nil (oa/ShapeJsonObject "Extra") 200 "application/json" ""))))
+    (check "strict missing binding" (res/err-p (api/mvc-openapi-build (cfg d nil nil nil nil nil "http://localhost"))))
+    (check "two models cannot claim one generated schema" (res/err-p (api/mvc-openapi-build
+      (api/make-mvcapicfg "Demo" "1" "" nil "http://localhost" nil nil
+        (append (models) (list (api/api-model (cat (post-api-name) "Create") nil nil))) nil nil nil nil t nil))))
+    (check "inference cannot expose a request-only schema" (res/err-p (api/mvc-openapi-build
+      (api/make-mvcapicfg "Demo" "1" "" nil "http://localhost" nil (sample-routes-table) (models)
+        (list (cons "posts" (cat (post-api-name) "Create"))) nil nil nil t nil))))
+    (check "case-folded schema collision" (res/err-p (api/mvc-openapi-build
+      (cfg nil nil (list (extra "POST" "ok" (oa/OaString))) nil nil nil "http://localhost"))))
+    (check "extra secret name rejected" (res/err-p (api/mvc-openapi-build
+      (cfg nil nil (list (extra "Extra" "PASSWORD_HASH" (oa/OaString))) nil nil nil "http://localhost"))))
+    (check "transitive request schema leak rejected" (res/err-p (api/mvc-openapi-build
+      (cfg d out (list (extra "Extra" "nested" (oa/OaRef "Other"))
+                  (extra "Other" "nested" (oa/OaRef (cat (post-api-name) "Create")))) nil nil nil "http://localhost"))))
+    (check "direct request schema leak rejected" (res/err-p (api/mvc-openapi-build
+      (cfg d (list (api/make-apibinding "X" nil nil (oa/ShapeJsonObject (cat (post-api-name) "Update")) 200 "application/json" ""))
+        nil nil nil nil "http://localhost"))))))
+
+;; Direct opts emitters use canonical operation IDs, and reject unsafe success contracts.
+(def- emitter-validation () -> bool
+  (let* ((a (oa/make-openapiroute "get" "/a" "dup" "" "" nil nil nil nil nil))
+         (b (oa/make-openapiroute "head" "/b" "dup" "" "" nil nil nil nil nil))
+         (s (oa/make-openapispec "Demo" "1" "" nil nil nil (list a b)))
+         (m (oa/make-oaopmeta "dup" 200 "text/plain" (oa/ShapeText)))
+         (n (oa/make-oaopmeta "dup_2" 205 "" (oa/ShapeNone)))
+         (bad (oa/make-oaopmeta "dup_2" 204 "text/plain" (oa/ShapeText)))
+         (good (oa/make-oaemitopts nil nil nil nil nil (list m n))))
+    (check "direct emit options keyed by normalized operation IDs"
+      (and (res/ok-p (oa/openapi-validate-opts s good))
+        (contains (oa/openapi-spec-json-opts s good) "\"205\":{\"description\":\"Reset Content\"}")))
+    (check "direct emit options reject duplicate and incompatible operations"
+      (and (res/err-p (oa/openapi-validate-opts s (oa/make-oaemitopts nil nil nil nil nil (list m m))))
+           (res/err-p (oa/openapi-validate-opts s (oa/make-oaemitopts nil nil nil nil nil (list m bad))))))))
+
+;; Non-strict mode must not advertise a fabricated empty success for an unbound action.
+(def- nonstrict-tests () -> bool
+  (let* ((d (core/make-routedoc "GET" "/x" "X" 'session 'json ""))
+         (c (api/make-mvcapicfg "Demo" "1" "" nil "http://localhost" nil (list d) nil nil nil nil nil nil nil))
+         (m (api/api-model "Other" (list (core/make-apifieldmeta "value" 'f64 t t t t nil)) nil))
+         (bad (api/make-mvcapicfg "Demo" "1" "" nil "http://localhost" nil nil (list m) nil nil nil nil t nil)))
+    (check "non-strict omits unbound routes" (null (oa/openapispec-routes (must (api/mvc-openapi-build c)))))
+    (check "unknown model field types rejected" (res/err-p (api/mvc-openapi-build bad)))))
+
+;; Same-method repeats are numbered in order and new IDs may not alias another handler.
+(def- operation-id-tests () -> bool
+  (let* ((a (core/make-routedoc "GET" "/a" "Repeat" 'session 'json ""))
+         (b (core/make-routedoc "GET" "/b" "Repeat" 'session 'json ""))
+         (c (core/make-routedoc "GET" "/c" "Repeat_get_2" 'session 'json ""))
+         (first (api/make-apibinding "Repeat" nil nil (oa/ShapeNone) 200 "" ""))
+         (last (api/make-apibinding "Repeat_get_2" nil nil (oa/ShapeNone) 200 "" ""))
+         (good (must (api/mvc-openapi-build (cfg (list a b) (list first) nil nil nil nil "http://localhost"))))
+         (rs (oa/openapispec-routes good)))
+    (check "number same-method declarations and reject generated alias collisions"
+      (and (fx= (len rs) 2) (equal (oa/openapiroute-op-id (car rs)) "Repeat_get")
+           (equal (oa/openapiroute-op-id (cadr rs)) "Repeat_get_2")
+           (res/err-p (api/mvc-openapi-build (cfg (list a b c) (list first last) nil nil nil nil "http://localhost")))))))
+
+;; Fail closed on public unsafe methods, public bearer methods and missing pinned JWT config.
+(def- auth-tests () -> bool
+  (let* ((d (core/make-routedoc "GET" "/x" "X" 'session 'json "")) (u (core/make-routedoc "PUT" "/x" "X" 'session 'json ""))
+         (b (core/make-routedoc "GET" "/x" "X" 'bearer 'json ""))
+         (public (cfg nil nil nil (list "X") nil t "https://example.test"))
+         (unset (cfg nil nil nil nil nil nil "http://localhost")))
+    (check "auth view matrix" (and
+      (match (must (api/mvc-openapi-auth-view public d)) ((api/AuthPublic) t) (_ nil))
+      (match (must (api/mvc-openapi-auth-view unset d)) ((api/AuthSession) t) (_ nil))
+      (res/err-p (api/mvc-openapi-auth-view public u)) (res/err-p (api/mvc-openapi-auth-view public b))
+      (res/err-p (api/mvc-openapi-auth-view unset b))))
+    (check "reject invalid boot inputs" (and
+      (res/err-p (api/mvc-openapi-check-boot unset "" nil)) (res/err-p (api/mvc-openapi-check-boot public "https://example.test" nil))))))
+
+;; Pin cookie name parity with runtime settings without deriving both sides from the origin helper.
+(def- cookie-name-tests () -> bool
+  (let ((http (trc/mvc-session-cookie-name-for-origin "http://localhost"))
+        (https (trc/mvc-session-cookie-name-for-origin "https://example.test")))
+    (check "HTTP cookie name matches the runtime" (and (equal http "sid")
+      (equal http (sess/session-cookie-name (mw/make-cookiecfg "sid" "test" (map) "localhost" nil 3600 "Lax")))))
+    (check "HTTPS cookie name matches the runtime" (and (equal https "__Host-sid")
+      (equal https (sess/session-cookie-name (mw/make-cookiecfg "sid" "test" (map) "example.test" t 3600 "Lax")))))))
+
+;; Exercise the shared access gate and same-origin SafeHtml explorer link.
+(def- serving-tests ((c api/MvcApiCfg)) -> bool
+  (let* ((d (api/make-apideploy t "http://127.0.0.1:8080" "127.0.0.1" t t))
+         (wan (api/make-apideploy t "http://127.0.0.1:8080" "0.0.0.0" t t))
+         (proxy (api/make-apideploy t "http://127.0.0.1:8080" "127.0.0.1" nil t))
+         (guest (api/CallerAnonymous)) (op (api/CallerVerified "uid:7")) (other (api/CallerVerified "uid:8"))
+         (off (api/mvc-openapi-serve-default)) (auth (api/make-mvcapiservecfg (api/ApiServeAuthenticated nil)))
+         (dev (api/make-mvcapiservecfg (api/ApiServeDevLoopback (list "uid:7"))))
+         (public (api/make-mvcapiservecfg (api/ApiServePublic "Example service")))
+         (resp (api/mvc-openapi-docs-resp auth d op c "/openapi.json")))
+    (check "shared off and authenticated gates" (and (fx= (wt/webresp-status (api/mvc-openapi-json-resp off d op c)) 404)
+      (fx= (wt/webresp-status (api/mvc-openapi-docs-resp off d op c "/openapi.json")) 404)
+      (fx= (wt/webresp-status (api/mvc-openapi-json-resp auth d guest c)) 404) (fx= (wt/webresp-status resp) 200)
+      (member (cons "cache-control" "private, no-store") (wt/webresp-headers resp))))
+    (check "loopback bind, operator and proxy gate" (and (fx= (wt/webresp-status (api/mvc-openapi-json-resp dev d op c)) 200)
+      (fx= (wt/webresp-status (api/mvc-openapi-json-resp dev d other c)) 404)
+      (fx= (wt/webresp-status (api/mvc-openapi-json-resp dev proxy op c)) 404)
+      (fx= (wt/webresp-status (api/mvc-openapi-json-resp dev wan op c)) 404)))
+    (check "public-only static bytes and local docs links" (and (res/ok-p (api/mvc-openapi-asset-bytes public d c))
+      (res/err-p (api/mvc-openapi-asset-bytes auth d c)) (oa/oa-local-url-p "/")
+      (not (oa/oa-local-url-p "//example.test/spec")) (not (oa/oa-local-url-p "/\\example.test/spec"))
+      (fx= (wt/webresp-status (api/mvc-openapi-docs-resp public d guest c "https://example.test/spec")) 404)
+      (match (wt/webresp-body resp)
+        ((wt/RespHtml doc) (let ((bytes (html/safehtml-bytes doc)))
+          (and (contains bytes "&lt;script&gt;") (not (contains bytes "<script>")) (contains bytes "/openapi.json"))))
+        (_ nil))))))
+
+;; Validation messages may embed secret input, so replace them instead of just renaming the field.
+(def- redaction-test () -> bool
+  (let* ((cs0 (cs/cs-for-create 'post 0))
+         (cs1 (cs/cs-add-error cs0 "password-hash" "custom" "password-hash is raw-secret"))
+         (cs2 (cs/cs-add-error cs1 "title" "required" "is required")))
+    (check "secret error names and messages redacted"
+      (equal (cs/cs-errors->json-redacted cs2 (post-api-secret-names))
+        "{\"errors\":{\"_redacted\":[\"is invalid\"],\"title\":[\"is required\"]}}"))))
+
+;; Verify extra-statuses validation rejects 2xx/out-of-range codes and sorts+deduplicates valid codes cleanly.
+(def- extra-statuses-tests () -> bool
+  (let* ((d-get (core/make-routedoc "GET" "/items/:id<i64>" "item-show" 'session 'json ""))
+         (d-put (core/make-routedoc "PUT" "/items/:id<i64>" "item-put" 'session 'json ""))
+         (pn (post-api-name))
+         (b-get (api/make-apibinding "item-show" nil nil (oa/ShapeJsonObject pn) 200 "application/json" "Show"))
+         (b-bad (api/apibinding-with-statuses
+                  (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                  (list 201)))
+         (b-ok (api/apibinding-with-statuses
+                 (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                 (list 428 412 428)))
+         (c-bad (cfg (list d-put) (list b-bad) nil nil nil t "http://127.0.0.1:8080"))
+         (c-ok (cfg (list d-get d-put) (list b-get b-ok) nil nil nil t "http://127.0.0.1:8080"))
+         (js (must (api/mvc-openapi-render "json" c-ok)))
+         (put-i (string-find js "\"put\":" 0))
+         (get-s (if (fx> put-i 0) (sub js 0 put-i) ""))
+         (put-s (if (fx> put-i 0) (sub js put-i (len js)) ""))
+         (i412 (string-find put-s "\"412\":" 0))
+         (i428 (string-find put-s "\"428\":" 0))
+         (i428-2 (if (fx>= i428 0) (string-find put-s "\"428\":" (fx+ i428 5)) -1)))
+    (and (check "extra-statuses rejects 2xx code" (res/err-p (api/mvc-openapi-build c-bad)))
+         (check "safe GET automatically emits 304 and 412 without 428"
+           (and (contains get-s "\"304\":") (contains get-s "\"412\":") (not (contains get-s "\"428\":"))))
+         (check "unsafe PUT emits sorted deduplicated 412 and 428 without 304"
+           (and (fx>= i412 0) (fx> i428 i412) (fx< i428-2 0) (not (contains put-s "\"304\":")))))))
+
+;; A3-M8 regression: generated TypeScript and Alien clients reject "." and ".." path parameter segments before fetch.
+(def- dot-segment-path-param-tests ((c api/MvcApiCfg)) -> bool
+  (let* ((spec (must (api/mvc-openapi-build c)))
+         (opts (api/mvc-openapi-emit-opts c))
+         (ts (oa/openapi-ts-client-opts spec opts))
+         (ts-leg (oa/openapi-ts-client spec))
+         (aln (oa/openapi-aln-client-opts spec opts))
+         (col-spec (oa/openapi-add-route (oa/openapi-spec-new "Col" "1" "")
+                     (oa/make-openapiroute "GET" "/items/{id}" "encodePathParam" "" ""
+                       (list (oa/make-oaparam "id" (oa/InPath) (oa/OaString) t "")) nil nil nil nil)))
+         (ts-col (oa/openapi-ts-client col-spec)))
+    (and
+      (check "ts shaped client emits encodePathParam rejecting . and .."
+        (and (contains ts "private encodePathParam(value: unknown): string {")
+             (contains ts "if (s === \".\" || s === \"..\") {")
+             (contains ts "throw new Error(\"Invalid path parameter segment\");")
+             (contains ts "this.encodePathParam(params[\"id\"])")))
+      (check "ts shaped client guards dot segments before fetchImpl"
+        (and (contains ts "if (/(?:^|\\/)(?:\\.|%2e){1,2}(?:\\/|$)/i.test(path)) {")
+             (contains ts "throw new Error(\"Invalid dot segment in request path\");")))
+      (check "ts legacy client also emits encodePathParam and path guard"
+        (and (contains ts-leg "private encodePathParam(value: unknown): string {")
+             (contains ts-leg "this.encodePathParam(params[\"id\"])")
+             (contains ts-leg "throw new Error(\"Invalid dot segment in request path\");")))
+      (check "ts operation named encodePathParam is renamed to avoid collision"
+        (and (not (contains ts-col "async encodePathParam("))
+             (contains ts-col "async encodePathParam_2(")))
+      (check "aln client rejects . and .. via api--path-seg"
+        (and (contains aln "(def- api--path-seg ((s str)) -> str")
+             (contains aln "(if (or (equal s \".\") (equal s \"..\"))")
+             (contains aln "(api--path-seg p-id)"))))))
+
+;; Run native pure vectors with either optimization level.
+(def main () -> i64
+  (let ((c (cfg (append (sample-routes-table) (shape-docs)) (shape-bindings) nil nil t t "http://127.0.0.1:8080")))
+    (artifact-tests c) (conformance-tests c) (shape-rejections) (schema-audits) (emitter-validation) (nonstrict-tests)
+    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test) (extra-statuses-tests)
+    (dot-segment-path-param-tests c)
+    42))

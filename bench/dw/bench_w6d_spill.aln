@@ -1,0 +1,49 @@
+;;; bench/dw/bench_w6d_spill.aln -- Wave 6D Live External Disk-Spilling Grace Hash-Join & K-Way Merge-Sort Benchmark
+;;; Benchmarks out-of-core CRC32C-verified disk-spilling operators over 2,000,000 rows:
+;;;   1. W6D_SPILL_GRACE_JOIN_2M : 2,000,000 Left x 200,000 Right across 16 CRC32C disk partitions
+;;;   2. W6D_SPILL_MERGE_SORT_2M : 2,000,000 unsorted i64 keys across 16 CRC32C sorted disk runs
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.exec_spill :as sp)
+
+;; Fill synthetic deterministic join keys & values.
+(def- fill-l-lp ((i i64) (n i64) (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (cons ks vs)
+    (fill-l-lp (fx+ i 1) n (i64-vec-set ks i (fxmod (fx* i 31) 100000)) (f64-vec-set vs i 1.5))))
+
+;; Fill synthetic deterministic right-side dimension table.
+(def- fill-r-lp ((i i64) (n i64) (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (cons ks vs)
+    (fill-r-lp (fx+ i 1) n (i64-vec-set ks i (fxmod i 100000)) (f64-vec-set vs i 2.0))))
+
+;; Fill 2,000,000 deterministic unsorted i64 keys.
+(def- fill-sort-lp ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (fill-sort-lp (fx+ i 1) n (i64-vec-set v i (fx- (fxmod (fx* (fx+ i 17) 2654435761) 10000000) 5000000)))))
+
+;; Verify ascending sortedness of `v[i..n)`.
+(def- sorted-p ((v i64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= (fx+ i 1) n) t) ((fx> (i64-vec-ref v i) (i64-vec-ref v (fx+ i 1))) nil) (t (sorted-p v (fx+ i 1) n))))
+
+;; Run Wave 6D external spill benchmarks and verify exact parity & sortedness.
+(def main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((nl 2000000) (nr 200000)
+         (lpr (fill-l-lp 0 nl (i64-vec-make nl 0) (f64-vec-make nl 0.0)))
+         (rpr (fill-r-lp 0 nr (i64-vec-make nr 0) (f64-vec-make nr 0.0)))
+         (t0 (sys-time-ns))
+         (gj (match (sp/dw-spill-grace-hash-join-i64-f64 "/tmp" 16 (car lpr) (cdr lpr) (car rpr) (cdr rpr))
+               ((res/Ok p) p) ((res/Err e) (error (s/dw-err-msg e)))))
+         (ms-gj (f64* (f64 (fx- (sys-time-ns) t0)) 1e-6))
+         (sk (fill-sort-lp 0 nl (i64-vec-make nl 0)))
+         (t1 (sys-time-ns))
+         (sv (match (sp/dw-spill-merge-sort-i64 "/tmp" 131072 sk)
+               ((res/Ok v) v) ((res/Err e) (error (s/dw-err-msg e)))))
+         (ms-ms (f64* (f64 (fx- (sys-time-ns) t1)) 1e-6))
+         (ok-s (and (fx= (i64-vec-len sv) nl) (sorted-p sv 0 nl))))
+    (print "BENCH| W6D_SPILL_GRACE_JOIN_2M |ms=" ms-gj "|matches=" (car gj) "|sum=" (cdr gj))
+    (print "BENCH| W6D_SPILL_MERGE_SORT_2M |ms=" ms-ms "|sorted_ok=" ok-s "|min=" (i64-vec-ref sv 0) "|max=" (i64-vec-ref sv (fx- nl 1)))
+    (if (and ok-s (fx= (car gj) 4000000)) 0 1)))

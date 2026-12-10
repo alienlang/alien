@@ -1,0 +1,203 @@
+;;; lib/dw/embed_wasm.aln -- Pure AlienQL (AQL) WebAssembly (wasm32) Embedded Analytical Engine
+;;; 100% pure (--target wasm32 --caps none --strict-types -O2, zero C/libc/SQL-parser dependencies).
+;;; Exposes real AlienDW columnar storage, AlienQL S-expr parser/binder, verified optimizer,
+;;; vectorized physical executor, HyperLogLog sketch, and parameterized SQL renderer to Browser/Node/Bun!
+
+(module dw.embed_wasm
+  (export
+    alndw-wasm-ping
+    alndw-wasm-aql-q6
+    alndw-wasm-aql-q1
+    alndw-wasm-aql-join
+    alndw-wasm-aql-cte-win
+    alndw-wasm-aql-setops
+    alndw-wasm-hll-distinct
+    alndw-wasm-sql-render-len)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.aql :as aql)
+  (import dw.exec_window :as ew)
+  (import dw.sql_render :as sr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Deterministic Columnar Table Builders (matching JS oracle bit-for-bit!)
+  ;; ---------------------------------------------------------------------------
+
+  (def- mk-schema ((nm str) (cols (list s/DwColDef))) -> s/DwSchema
+    (match (s/dw-make-schema nm (s/dw-pvec-from-list cols) (pvec-empty))
+      ((res/Ok sc) sc) ((res/Err _) (s/make-dwschema nm (pvec-empty) (pvec-empty) 0))))
+
+  (def- fill-li-ch ((base i64) (nr i64) (i i64)
+                    (sk !i64-vec) (qty !i32-vec) (ep !f64-vec) (dc !f64-vec)
+                    (rf !i32-vec) (ls !i32-vec) (sd !i32-vec)) -> c/DwChunk
+    (if (fx>= i nr)
+      (c/make-dwchunk nr
+        (s/dw-pvec-from-list
+          (list (c/ChunkI64 sk nil) (c/ChunkI32 qty nil) (c/ChunkF64 ep nil) (c/ChunkF64 dc nil)
+                (c/ChunkI32 rf nil) (c/ChunkI32 ls nil) (c/ChunkI32 sd nil))))
+      (let* ((g (fx+ base i))
+             (q (fx+ 1 (fxmod (fx* g 7) 50)))
+             (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod g 100)))))
+             (d (f64* (f64 (fxmod (fx* g 3) 11)) 0.01)))
+        (fill-li-ch base nr (fx+ i 1)
+                    (i64-vec-set sk i (fxmod g 64))
+                    (i32-vec-set qty i q)
+                    (f64-vec-set ep i e)
+                    (f64-vec-set dc i d)
+                    (i32-vec-set rf i (fxmod g 3))
+                    (i32-vec-set ls i (fxmod g 2))
+                    (i32-vec-set sd i (fxmod (fx* g 37) 2500))))))
+
+  (def- build-li-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= base n) acc
+      (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+        (build-li-chs (fx+ base nr) n
+                      (pvec-push acc (fill-li-ch base nr 0 (i64-vec-make nr 0) (i32-vec-make nr 0)
+                                                 (f64-vec-make nr 0.0) (f64-vec-make nr 0.0)
+                                                 (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)))))))
+
+  (def- build-li-tbl ((n i64)) -> c/DwTable
+    (let* ((sc (mk-schema "li"
+                 (list (s/make-dwcoldef "sk" (s/DwI64) nil)
+                       (s/make-dwcoldef "qty" (s/DwI32) nil)
+                       (s/make-dwcoldef "ep" (s/DwF64) nil)
+                       (s/make-dwcoldef "dc" (s/DwF64) nil)
+                       (s/make-dwcoldef "rf" (s/DwI32) nil)
+                       (s/make-dwcoldef "ls" (s/DwI32) nil)
+                       (s/make-dwcoldef "sd" (s/DwI32) nil))))
+           (chs (build-li-chs 0 n (pvec-empty)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0)))
+      (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))
+
+  (def- fill-dim-ch ((i i64) (n i64) (sk !i64-vec) (reg !i32-vec)) -> c/DwChunk
+    (if (fx>= i n)
+      (c/make-dwchunk n (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 sk nil)) (c/ChunkI32 reg nil)))
+      (fill-dim-ch (fx+ i 1) n (i64-vec-set sk i i) (i32-vec-set reg i (fxmod i 8)))))
+
+  (def- build-dim-tbl ((n i64)) -> c/DwTable
+    (let* ((sc (mk-schema "dim"
+                 (list (s/make-dwcoldef "d_sk" (s/DwI64) nil)
+                       (s/make-dwcoldef "d_reg" (s/DwI32) nil))))
+           (ch (fill-dim-ch 0 n (i64-vec-make n 0) (i32-vec-make n 0)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))
+      (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))
+
+  (def- val->i64-scaled ((v s/DwVal) (scale f64)) -> i64
+    (match v
+      ((s/DwValI64 x) x)
+      ((s/DwValI32 x) x)
+      ((s/DwValF64 f) (f64->int (f64+ (f64* f scale) 0.5)))
+      (_ 0)))
+
+  (def- sum-col-i64 ((rs (list (pvec s/DwVal))) (ci i64) (acc i64)) -> i64
+    (if (null rs) acc
+      (let ((r (car rs)))
+        (sum-col-i64 (cdr rs) ci (fx+ acc (if (fx< ci (pvec-len r)) (val->i64-scaled (pvec-ref r ci) 1.0) 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Exported Pure-AQL WebAssembly Endpoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; 1. Sanity ping (returns x * 7 + 13).
+  (def alndw-wasm-ping ((x i64)) -> i64 (fx+ (fx* x 7) 13))
+  (export-c "alndw_wasm_ping" alndw-wasm-ping ((x i64)) -> i64)
+
+  ;; 2. Live AlienQL TPC-H Q6 over N rows -> returns round(revenue * 100) as exact i64 (or -1 on invalid N).
+  (def alndw-wasm-aql-q6 ((n i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 2000000)) -1
+      (with-arena
+        (let* ((cat0 (map-put (make-map) "li" (build-li-tbl n)))
+               (q "(query :from li :where (and (>= sd 500) (< sd 1200) (>= dc 0.05) (<= dc 0.07) (< qty 24)) :select ((as (sum (* ep dc)) rev)))"))
+          (match (aql/dw-aql-query (s/dw-default-config) cat0 q)
+            ((res/Err _) -2)
+            ((res/Ok qr)
+             (let ((rs (aql/dwaqlresult-rows qr)))
+               (if (null rs) 0 (val->i64-scaled (pvec-ref (car rs) 0) 100.0)))))))))
+  (export-c "alndw_wasm_aql_q6" alndw-wasm-aql-q6 ((n i64)) -> i64)
+
+  ;; 3. Live AlienQL TPC-H Q1 (2-key Direct2 multi-agg) over N rows -> returns total matching count + sum(qty).
+  (def alndw-wasm-aql-q1 ((n i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 2000000)) -1
+      (with-arena
+        (let* ((cat0 (map-put (make-map) "li" (build-li-tbl n)))
+               (q "(query :from li :where (<= sd 2000) :group (rf ls) :select ((count *) (as (sum qty) sq) (as (sum (* ep (- 1.0 dc))) rev)) :order ((asc rf) (asc ls)))"))
+          (match (aql/dw-aql-query (s/dw-default-config) cat0 q)
+            ((res/Err _) -2)
+            ((res/Ok qr)
+             (let ((rs (aql/dwaqlresult-rows qr)))
+               (fx+ (sum-col-i64 rs 2 0) (sum-col-i64 rs 3 0)))))))))
+  (export-c "alndw_wasm_aql_q1" alndw-wasm-aql-q1 ((n i64)) -> i64)
+
+  ;; 4. Live AlienQL Star Hash-Join + Group-By (N facts x 64 dims) -> returns total joined row count.
+  (def alndw-wasm-aql-join ((n i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 2000000)) -1
+      (with-arena
+        (let* ((cat0 (map-put (map-put (make-map) "li" (build-li-tbl n)) "dim" (build-dim-tbl 64)))
+               (q "(query :from li :join ((inner dim :on (= li.sk dim.d_sk))) :where (< d_reg 4) :group (d_reg) :select ((as (count *) c) (as (sum qty) sq)) :order ((asc d_reg)))"))
+          (match (aql/dw-aql-query (s/dw-default-config) cat0 q)
+            ((res/Err _) -2)
+            ((res/Ok qr) (sum-col-i64 (aql/dwaqlresult-rows qr) 1 0)))))))
+  (export-c "alndw_wasm_aql_join" alndw-wasm-aql-join ((n i64)) -> i64)
+
+  ;; 5. Live AlienQL CTE (:with) + :having + :window (row-number + rank) -> returns sum of ranks across qualifying groups.
+  (def alndw-wasm-aql-cte-win ((n i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 2000000)) -1
+      (with-arena
+        (let* ((cat0 (map-put (make-map) "li" (build-li-tbl n)))
+               (q "(with ((g (query :from li :group (sk) :select ((as (sum qty) sq) (as (count *) cnt)) :having (> cnt 0)))) (query :from g :window ((as (row-number :order ((desc sq) (asc sk))) rn)) :order ((asc rn)) :limit 10))"))
+          (match (aql/dw-aql-query (s/dw-default-config) cat0 q)
+            ((res/Err _) -2)
+            ((res/Ok qr) (sum-col-i64 (aql/dwaqlresult-rows qr) 3 0)))))))
+  (export-c "alndw_wasm_aql_cte_win" alndw-wasm-aql-cte-win ((n i64)) -> i64)
+
+  ;; 6. Live AlienQL Set Operations (UNION / INTERSECT / EXCEPT + :distinct) -> returns combined count.
+  (def alndw-wasm-aql-setops ((n i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 100000)) -1
+      (with-arena
+        (let* ((cat0 (map-put (make-map) "li" (build-li-tbl n)))
+               (q1 "(union (query :from li :where (= rf 0) :select (sk)) (query :from li :where (= rf 1) :select (sk)))")
+               (q2 "(intersect (query :from li :where (= rf 0) :select (sk)) (query :from li :where (= ls 0) :select (sk)))")
+               (q3 "(except (query :from li :select (rf) :distinct t) (query :from li :where (= rf 2) :select (rf)))"))
+          (match (aql/dw-aql-query (s/dw-default-config) cat0 q1)
+            ((res/Err _) -2)
+            ((res/Ok r1)
+             (match (aql/dw-aql-query (s/dw-default-config) cat0 q2)
+               ((res/Err _) -3)
+               ((res/Ok r2)
+                (match (aql/dw-aql-query (s/dw-default-config) cat0 q3)
+                  ((res/Err _) -4)
+                  ((res/Ok r3)
+                   (fx+ (length (aql/dwaqlresult-rows r1))
+                        (fx+ (length (aql/dwaqlresult-rows r2)) (length (aql/dwaqlresult-rows r3))))))))))))))
+  (export-c "alndw_wasm_aql_setops" alndw-wasm-aql-setops ((n i64)) -> i64)
+
+  ;; 7. Vectorized HyperLogLog Sketch (p=12) over N keys with D distinct values -> returns rounded estimate.
+  (def- fill-hll-keys ((i i64) (n i64) (d i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (fill-hll-keys (fx+ i 1) n d (i64-vec-set out i (fxmod i d)))))
+
+  (def alndw-wasm-hll-distinct ((n i64) (d i64)) -> i64
+    (if (or (fx<= n 0) (fx> n 2000000) (fx<= d 0)) -1
+      (with-arena
+        (let ((ks (fill-hll-keys 0 n d (i64-vec-make n 0))))
+          (match (ew/dw-hll-fast-build-range ks 0 n 12 42)
+            ((res/Err _) -2)
+            ((res/Ok h)
+             (match (ew/dw-hll-fast-count h)
+               ((res/Err _) -3)
+               ((res/Ok est) (f64->int (f64+ est 0.5))))))))))
+  (export-c "alndw_wasm_hll_distinct" alndw-wasm-hll-distinct ((n i64) (d i64)) -> i64)
+
+  ;; 8. Pure SQL Rendering inside WebAssembly (DuckDB dialect, zero SQL execution!) -> returns SQL byte length.
+  (def alndw-wasm-sql-render-len () -> i64
+    (with-arena
+      (let* ((cat0 (map-put (make-map) "li" (build-li-tbl 10)))
+             (q "(with ((g (query :from li :group (rf ls) :select ((as (sum (* ep (- 1.0 dc))) rev)) :having (> rev 100.0)))) (query :from g :window ((as (row-number :order ((desc rev))) rn)) :order ((asc rn)) :limit 5))"))
+        (match (aql/dw-aql-parse-plan cat0 q)
+          ((res/Err _) -1)
+          ((res/Ok bnd)
+           (match (sr/dw-render-query (sr/DialectDuckDb) cat0 (aql/dwaqlbound-plan bnd))
+             ((res/Err _) -2)
+             ((res/Ok r) (len (sr/renderedsql-sql r)))))))))
+  (export-c "alndw_wasm_sql_render_len" alndw-wasm-sql-render-len () -> i64))

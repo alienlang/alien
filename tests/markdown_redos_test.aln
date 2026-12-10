@@ -1,0 +1,90 @@
+;;; tests/markdown_redos_test.aln -- Wall-clock anti-ReDoS timing guard for lib/markdown.aln
+;;; Run with --strict-types --caps io. Verifies 10,000-byte adversarial Markdown delimiter, bracket,
+;;; backtick, blockquote, link-deactivation, and link-tail payloads finish in strictly linear time (< 20 ms).
+
+(import markdown :as md)
+(import result :as r)
+
+;; Repeats string s n times in O(n * len(s)) using strbuf.
+(def- rep-loop ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-loop (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Returns n copies of s.
+(def- rep ((s str) (n i64)) -> str
+  (rep-loop (strbuf-new (fx* (len s) n)) s n))
+
+;; Measures the fastest of k runs of thunk in nanoseconds, verifying every run returns want.
+(def- best-ns ((f (fn () bool)) (want bool) (k i64) (best i64) (ok bool)) -> (tuple i64 bool) !io
+  (if (fx<= k 0)
+    (vec best ok)
+    (let* ((t0 (sys-time-ns))
+           (v (funcall f))
+           (d (fx- (sys-time-ns) t0)))
+      (best-ns f want (fx- k 1) (if (fx< d best) d best) (and ok (eq v want))))))
+
+;; Times one adversarial case and requires the best of reps runs to stay below limit-us microseconds.
+(def- timed-reps ((label str) (f (fn () bool)) (want bool) (reps i64) (limit-us i64)) -> bool !io
+  (let* ((res (best-ns f want reps 1000000000000000 t))
+         (us (/ (at res 0) 1000))
+         (ok (and (at res 1) (< us limit-us))))
+    (print (cat "[TIME] " label ": " (str us) " us (limit " (str limit-us) " us)"
+                (if (at res 1) "" " WRONG RESULT") (if ok "" " FAIL")))
+    ok))
+
+;; Times one adversarial case with 5 runs against limit-us microseconds.
+(def- timed ((label str) (f (fn () bool)) (want bool) (limit-us i64)) -> bool !io
+  (timed-reps label f want 5 limit-us))
+
+;; True when every element of xs holds.
+(def- all-true ((xs (list bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((car xs) (all-true (cdr xs)))
+    (t nil)))
+
+;; Runs all adversarial linear-time checks and returns "MD_REDOS_OK" when every case passes within budget.
+(def main () -> str !io
+  (let* ((s-stars (cat "x " (rep "*" 10000)))
+         (s-brks (rep "[" 10000))
+         (s-ticks (cat "x " (rep "`" 10000)))
+         (s-bqs (rep ">" 10000))
+         (s-alt-ticks (rep "`a" 5000))
+         (s-nested-brks (cat (rep "[" 5000) (rep "]" 5000)))
+         (s-open-em (rep "*a " 3333))
+         (s-close-em (rep "a* " 3333))
+         (s-mixed-em (rep "*a** " 2000))
+         (s-under (rep "a_" 5000))
+         (s-strike (rep "~~a " 2500))
+         (s-link-deact (cat (rep "[" 5000) (rep "[x](https://a.test)" 250)))
+         (s-tail-bomb (cat (rep "[a](" 2500) ")"))
+         (s-autolink-bomb (cat (rep "<a" 5000) ">"))
+         ;; Opus adversarial review DoS reproducers (HIGH-1, HIGH-2, HIGH-3, MEDIUM)
+         (s-h1-1m (cat "[r]: javascript:" (rep "a" 524288) "\n\n" (rep "[r] " 131072)))
+         (s-h1-116k (cat "[r]: <https://a.test/" (rep "a" 60000) (bytes-byte 1) ">\n\n" (rep "[r] " 14000)))
+         (s-h2-table (cat "|" (rep "a|" 10000) "\n|" (rep "-|" 10000) "\n" (rep "x\n" 20000)))
+         (s-h3-delim (rep "*_" 2396744))
+         (s-m4-bq (cat (rep "> " 63) "a\n" (rep "x\n" 1000000)))
+         (results
+           (list
+             (timed "10000 * literal run" (lambda () -> bool (r/ok-p (md/md-to-html s-stars))) t 20000)
+             (timed "10000 [ unmatched brackets" (lambda () -> bool (r/ok-p (md/md-to-html s-brks))) t 20000)
+             (timed "10000 ` backtick run" (lambda () -> bool (r/ok-p (md/md-to-html s-ticks))) t 20000)
+             (timed "10000 > deep blockquote cap" (lambda () -> bool (r/err-p (md/md-to-html s-bqs))) t 20000)
+             (timed "5000 alternating `a backticks" (lambda () -> bool (r/ok-p (md/md-to-html s-alt-ticks))) t 20000)
+             (timed "5000 nested [[[...]]]" (lambda () -> bool (r/ok-p (md/md-to-html s-nested-brks))) t 20000)
+             (timed "3333 unmatched *a openers" (lambda () -> bool (r/ok-p (md/md-to-html s-open-em))) t 20000)
+             (timed "3333 unmatched a* closers" (lambda () -> bool (r/ok-p (md/md-to-html s-close-em))) t 20000)
+             (timed "2000 *a** Rule-9 interleaving" (lambda () -> bool (r/ok-p (md/md-to-html s-mixed-em))) t 20000)
+             (timed "5000 intraword a_ underscores" (lambda () -> bool (r/ok-p (md/md-to-html s-under))) t 20000)
+             (timed "2500 unmatched ~~a strikes" (lambda () -> bool (r/ok-p (md/md-to-html s-strike))) t 20000)
+             (timed "5000 [ + 250 links (CVE-2023-26485)" (lambda () -> bool (r/ok-p (md/md-to-html s-link-deact))) t 20000)
+             (timed "2500 [a]( inline link tails" (lambda () -> bool (r/ok-p (md/md-to-html s-tail-bomb))) t 20000)
+             (timed "5000 <a autolink scan bomb" (lambda () -> bool (r/ok-p (md/md-to-html s-autolink-bomb))) t 20000)
+             (timed-reps "HIGH-1 1MiB reused bad ref URL" (lambda () -> bool (r/ok-p (md/md-to-html s-h1-1m))) t 3 250000)
+             (timed-reps "HIGH-1 116KB reused ctrl ref URL" (lambda () -> bool (r/ok-p (md/md-to-html s-h1-116k))) t 3 100000)
+             (timed-reps "HIGH-2 80KB 10k-col x 20k-row table bomb" (lambda () -> bool (r/err-p (md/md-to-html s-h2-table))) t 3 50000)
+             (timed-reps "HIGH-3 4.79MB *_ x 2396744 delim cap" (lambda () -> bool (r/err-p (md/md-to-html s-h3-delim))) t 2 300000)
+             (timed-reps "MEDIUM 2MB 63-deep bq x 1M lazy lines" (lambda () -> bool (r/ok-p (md/md-to-html s-m4-bq))) t 2 1500000))))
+    (if (all-true results) "MD_REDOS_OK" "MD_REDOS_FAIL")))

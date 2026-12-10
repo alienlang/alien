@@ -1,0 +1,95 @@
+;;; lib/ml/cuda_interact_bmm.aln -- BMM High-F Interaction & Async AllToAll Client
+;;;
+;;; Wraps the rt_cuda_interact_bmm.h runtime extensions:
+;;;   - INTERACT_BMM_PREPARE: pre-allocates persistent [B, F, F] scratch before graph capture
+;;;   - INTERACT_BMM_{FWD,BWD}{,_BF16} (renamed from DLRM_INTERACT_BMM_* at Wave 3 integration: that name belongs to W3-A2 rt_cuda_recsys_fast.h): explicit BMM-backed interaction for any F >= 2
+;;;   - NCCL_ALLTOALL_ASYNC: non-blocking grouped AllToAll on S11 high-priority comm_stream
+;;;   - SHARDED_UNPACK / SHARDED_PACK_SCALED: single-launch fused f32/bf16 AllToAll pack/unpack
+;;;   - COPY_2D_SLICE_BF16 (scaled): coalesced 2D slice copy with scale in bf16
+
+(module ml.cuda_interact_bmm
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export interact-bmm-prepare!
+          dlrm-interact-bmm-fwd! dlrm-interact-bmm-bwd!
+          dlrm-interact-bmm-fwd-bf16! dlrm-interact-bmm-bwd-bf16!
+          nccl-alltoall-async!
+          sharded-unpack! sharded-pack-scaled!
+          copy-2d-slice-bf16-scaled!)
+
+  ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends a V1 ASCII RPC command to alien-ml-rt and verifies matching response ID.
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "bmm rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  ;; Pre-allocates the persistent [B, F, F] scratch buffer before CUDA Graph capture.
+  (def interact-bmm-prepare! ((sess rt/RtSession) (bytes i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "INTERACT_BMM_PREPARE " (str bytes))))
+
+  ;; Runs explicit BMM-backed FP32 DLRM dot-interaction forward (works for any F >= 2).
+  (def dlrm-interact-bmm-fwd! ((sess rt/RtSession) (all-f i64) (pair-i i64) (pair-j i64) (out i64)
+                               (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "INTERACT_BMM_FWD" (str all-f) (str pair-i) (str pair-j)
+                                  (str out) (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Runs explicit BMM-backed FP32 DLRM dot-interaction backward (works for any F >= 2).
+  (def dlrm-interact-bmm-bwd! ((sess rt/RtSession) (all-f i64) (dout i64) (d-all-f i64)
+                               (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "INTERACT_BMM_BWD" (str all-f) (str dout) (str d-all-f)
+                                  (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Runs explicit BMM-backed BF16 Tensor Core DLRM dot-interaction forward.
+  (def dlrm-interact-bmm-fwd-bf16! ((sess rt/RtSession) (all-f i64) (pair-i i64) (pair-j i64) (out i64)
+                                    (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "INTERACT_BMM_FWD_BF16" (str all-f) (str pair-i) (str pair-j)
+                                  (str out) (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Runs explicit BMM-backed BF16 Tensor Core DLRM dot-interaction backward.
+  (def dlrm-interact-bmm-bwd-bf16! ((sess rt/RtSession) (all-f i64) (dout i64) (d-all-f i64)
+                                    (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "INTERACT_BMM_BWD_BF16" (str all-f) (str dout) (str d-all-f)
+                                  (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Launches non-blocking grouped NCCL AllToAll on S11's dedicated comm_stream.
+  (def nccl-alltoall-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
+                             (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "NCCL_ALLTOALL_ASYNC" (str pg-id) (str in-h) (str out-h)
+                                  (str wait-eid) (str done-eid)) " ")))
+
+  ;; Unpacks [W, B, Tloc, D] pooled embeddings into [B, Ftot, D] at feature offset foff in one launch.
+  (def sharded-unpack! ((sess rt/RtSession) (src i64) (dst i64)
+                        (w i64) (b i64) (t-loc i64) (d i64) (f-tot i64) (f-off i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SHARDED_UNPACK" (str src) (str dst)
+                                  (str w) (str b) (str t-loc) (str d) (str f-tot) (str f-off)) " ")))
+
+  ;; Packs and scales [B, Ftot, D] gradients into [W, B, Tloc, D] for AllToAll in one launch.
+  (def sharded-pack-scaled! ((sess rt/RtSession) (src i64) (dst i64)
+                             (w i64) (b i64) (t-loc i64) (d i64) (f-tot i64) (f-off i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SHARDED_PACK_SCALED" (str src) (str dst)
+                                  (str w) (str b) (str t-loc) (str d) (str f-tot) (str f-off) (str scale)) " ")))
+
+  ;; Copies and scales a 2D BF16 slice with arbitrary flat offsets and row strides.
+  (def copy-2d-slice-bf16-scaled! ((sess rt/RtSession) (src i64) (dst i64)
+                                   (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "COPY_2D_SLICE_BF16" (str src) (str dst) (str b)
+                                  (str ss) (str soff) (str ds) (str doff) (str w) (str scale)) " "))))

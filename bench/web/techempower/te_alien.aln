@@ -1,0 +1,306 @@
+;;; TechEmpower-style HTTP/1.1 over volatile AlienDB storage. Both tables are seeded by one db.store MVCC commit.
+;;; Fortunes are read from that immutable snapshot. World is copied into db.dense tables: the native main thread
+;;; owns the authoritative copy and commits queued update requests as one ordered group, and four replica actors serve
+;;; reads. A committed group is enqueued at every replica before any of its clients is answered, so any read that starts
+;;; after a response sees it.
+(import result :as res)
+(import acr_net :as net)
+(import db.store :as db)
+(import db.types :as dt)
+(import json :as json)
+(import db.dense :as dense)
+(import web.html :as html)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.types :as wt)
+
+;; Connection actors have at most one outstanding World operation; replicas also receive committed batches.
+(data Reply (WorldRow (id i64) (value i64)) (WorldRows (packed str)) (WriteFailed))
+(data Command (WorldRequest (route i64) (n i64) (reply (pid Reply))) (WorldDelta (kv i64-vec)))
+
+;; Both tables use dense, fixed primary keys; column 1 holds the payload.
+(def- schema ((tid i64) (name str) (col str) (kind sym)) -> dt/TableSchema
+  (dt/make-tableschema tid name 1 "id"
+    (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef col kind nil "")) nil 'off))
+
+;; Stage one row without publishing a new snapshot.
+(def- stage ((tx db/DbTxn) (tid i64) (id i64) (value dt/DbVal)) -> (res/Result db/DbTxn dt/DbErr)
+  (db/db-txn-put tx tid (dt/make-dbrow id (vec (dt/DbInt id) value))))
+
+;; Use the same deterministic, nonconstant seed as the other arms.
+(def- seed-world ((tx db/DbTxn) (id i64)) -> db/DbTxn
+  (if (fx> id 10000) tx
+    (match (stage tx 1 id (dt/DbInt (fx+ (fxmod (fx* id 73) 10000) 1)))
+      ((res/Ok next) (seed-world next (fx+ id 1)))
+      ((res/Err _) (error "World seed failed")))))
+
+;; Insert the standard Fortune fixture in primary-key order.
+(def- seed-fortunes ((tx db/DbTxn) (id i64) (messages (list str))) -> db/DbTxn
+  (if (null messages) tx
+    (match (stage tx 2 id (dt/DbText (car messages)))
+      ((res/Ok next) (seed-fortunes next (fx+ id 1) (cdr messages)))
+      ((res/Err _) (error "Fortune seed failed")))))
+
+;; Register both tables and publish all seed rows in one commit.
+(def- seed () -> db/DbEngine
+  (match (db/db-exec-txn (db/db-empty-engine "te-bench-demo-db" 10012)
+           (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+             (match (db/db-txn-create-table tx (schema 1 "World" "randomNumber" 'i64))
+               ((res/Err e) (res/Err e))
+               ((res/Ok w)
+                (match (db/db-txn-create-table w (schema 2 "Fortune" "message" 'text))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok f)
+                   (res/Ok (cons (seed-fortunes (seed-world f 1) 1
+                     (list "fortune: No such file or directory"
+                           "A computer scientist is someone who fixes things that aren't broken."
+                           "After enough decimal points, nobody gives a damn."
+                           "A bad random number generator: 1, 1, 1, 1, 1, 4.33e+67, 1, 1, 1"
+                           "A computer program does what you tell it to do, not what you want it to do."
+                           "Emacs is a nice operating system, but I prefer UNIX. — Tom Christaensen"
+                           "Any program that runs right is obsolete."
+                           "A list is only as strong as its weakest link. — Donald Knuth"
+                           "Feature: A bug with seniority."
+                           "Computers make very fast, very accurate mistakes."
+                           "<script>alert(\"This should not be displayed in a browser alert box.\");</script>"
+                           "フレームワークのベンチマーク")) t))))))))
+    ((res/Ok out) (at out 0))
+    ((res/Err _) (error "Database seed failed"))))
+
+;; Reduce the Park-Miller product modulo 2^31 - 1 without division.
+(def- next-rng ((s i64)) -> i64
+  (let* ((m 2147483647) (p (fx* s 48271)) (r (fx+ (fxand p m) (fxshr p 31))))
+    (if (fx>= r m) (fx- r m) r)))
+
+;; Scale a 31-bit sample into the World key domain.
+(def- world-id ((s i64)) -> i64
+  (fx+ 1 (fxshr (fx* s 10000) 31)))
+
+;; Pack each pair into two u16s for one flat actor reply, not a graph of cons cells.
+(def- pack-row! ((sb !strbuf) (id i64) (value i64)) -> !strbuf
+  (strbuf-push-u32! sb (fxor id (fxshl value 16))))
+
+;; Answer one read on this replica; a batch reads all N samples between two applied commits.
+(def- replica ((st !i64-vec) (rng i64)) -> bool !actors
+  (recv-match
+    ((WorldDelta kv)
+     (let* ((v0 (dense/dense-version st)) ((s1 !i64-vec) (dense/dense-set-batch st 1 kv)))
+       (if (fx= (dense/dense-version s1) (fx+ v0 1)) (replica s1 rng) (error "World replica diverged"))))
+    ((WorldRequest route n reply)
+     (if (fx= route 2)
+       (let* ((s (next-rng rng)) (id (world-id s)))
+         (send reply (WorldRow (dense/dense-ref st id 0) (dense/dense-ref st id 1)))
+         (replica st s))
+       (sample st n rng (strbuf-new (fx* n 4)) reply)))))
+
+;; Read the remaining samples in request order, then reply and wait for the next message.
+(def- sample ((st !i64-vec) (n i64) (rng i64) (sb !strbuf) (reply (pid Reply))) -> bool !actors
+  (if (fx= n 0)
+    (progn (send reply (WorldRows (strbuf-to-str sb))) (replica st rng))
+    (let* ((s (next-rng rng)) (id (world-id s)) ((out !strbuf) (pack-row! sb (dense/dense-ref st id 0) (dense/dense-ref st id 1))))
+      (sample st (fx- n 1) s out reply))))
+
+;; Enqueue one committed batch at every replica before the writer answers its client.
+(def- broadcast ((ps (list (pid Command))) (kv i64-vec)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) (WorldDelta kv)) (broadcast (cdr ps) kv))))
+
+;; Stop draining once a group holds this many rows, so its broadcast batch stays within one pooled 4 KiB message node.
+(def- group-rows () -> i64 160)
+
+;; Fill one request's (key, value) pairs at kv words off.. in sample order, then stage the rest of the group.
+(def- stage-updates ((st !i64-vec) (n i64) (off i64) (rng i64) (kv !i64-vec) (sb !strbuf) (reply (pid Reply))
+                     (qs (list (pair i64 (pid Reply)))) (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (if (fx= n 0)
+    (stage-group st rng kv off qs (cons (cons reply (strbuf-to-str sb)) outs) ps)
+    (let* ((s (next-rng rng)) (id (dense/dense-ref st (world-id s) 0)) (s2 (next-rng s)) (v (world-id s2))
+           ((k1 !i64-vec) (i64-vec-set kv off id)))
+      (stage-updates st (fx- n 1) (fx+ off 2) s2 (i64-vec-set k1 (fx+ off 1) v) (pack-row! sb id v) reply qs outs ps))))
+
+;; Stage every queued request in arrival order into one batch, so a later duplicate key keeps the later value.
+(def- stage-group ((st !i64-vec) (rng i64) (kv !i64-vec) (off i64) (qs (list (pair i64 (pid Reply))))
+                   (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (if (null qs)
+    (commit-group st rng kv (reverse outs) ps)
+    (let ((n (car (car qs))))
+      (stage-updates st n off rng kv (strbuf-new (fx* n 4)) (cdr (car qs)) (cdr qs) outs ps))))
+
+;; Answer every caller of a group in arrival order, each with its own rows or the shared failure.
+(def- reply-all ((outs (list (pair (pid Reply) str))) (ok bool)) -> bool !actors
+  (if (null outs) t
+    (progn (send (car (car outs)) (if ok (WorldRows (cdr (car outs))) (WriteFailed))) (reply-all (cdr outs) ok))))
+
+;; Commit the whole group as one batch, enqueue it once at every replica, and only then answer its callers.
+(def- commit-group ((st !i64-vec) (rng i64) (kv !i64-vec) (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (let* ((v0 (dense/dense-version st)) ((batch i64-vec) kv) ((s1 !i64-vec) (dense/dense-set-batch st 1 batch))
+         (ok (fx= (dense/dense-version s1) (fx+ v0 1))))
+    (if ok (broadcast ps batch) nil)
+    (reply-all outs ok)
+    (writer s1 rng ps)))
+
+;; Take requests already queued behind the first one, up to the group row cap, without waiting on an empty mailbox.
+(def- drain ((st !i64-vec) (rng i64) (ps (list (pid Command))) (qs (list (pair i64 (pid Reply)))) (total i64))
+  -> bool !actors
+  (if (fx>= total (group-rows))
+    (stage-group st rng (i64-vec-make (fx* 2 total) 0) 0 (reverse qs) nil ps)
+    (recv-match
+      ((WorldRequest _ n reply) (drain st rng ps (cons (cons n reply) qs) (fx+ total n)))
+      ((WorldDelta _) (drain st rng ps qs total))
+      ((:after 0) (stage-group st rng (i64-vec-make (fx* 2 total) 0) 0 (reverse qs) nil ps)))))
+
+;; Own the authoritative World table on the unpreempted native main thread; update groups commit here in one order.
+(def- writer ((st !i64-vec) (rng i64) (ps (list (pid Command)))) -> bool !actors
+  (recv-match
+    ((WorldRequest _ n reply) (drain st rng ps (list (cons n reply)) n))
+    ((WorldDelta _) (writer st rng ps))))
+
+;; Load a private copy of the committed World table into this actor, failing closed on a sparse table.
+(def- load-world ((snap db/DbSnap)) -> !i64-vec
+  (let (((st !i64-vec) (dense/dense-from-snap snap 1)))
+    (if (fx= (dense/dense-ncols st) 2) st (error "World table is not dense"))))
+
+;; Compare UTF-8 bytes without locale folding or normalization.
+(def- byte-less ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx= i (len a)) (fx< i (len b)))
+    ((fx= i (len b)) nil)
+    ((fx= (byte a i) (byte b i)) (byte-less a b (fx+ i 1)))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; Insert one Fortune into the sorted request-local list by UTF-8 byte order.
+(def- insert-fortune ((entry (pair i64 str)) (xs (list (pair i64 str))) (before (list (pair i64 str))))
+  -> (list (pair i64 str))
+  (if (or (null xs) (byte-less (cdr entry) (cdr (car xs)) 0))
+    (append (reverse before) (cons entry xs))
+    (insert-fortune entry (cdr xs) (cons (car xs) before))))
+
+;; Fetch all immutable Fortune rows from a committed snapshot and sort on every request.
+(def- sort-fortunes ((rows (list dt/DbRow)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null rows) acc
+    (let* ((row (car rows))
+           (message (match (at (dt/dbrow-vals row) 1) ((dt/DbText s) s) (_ (error "Invalid Fortune row")))))
+      (sort-fortunes (cdr rows) (insert-fortune (cons (dt/dbrow-pk row) message) acc nil)))))
+
+;; All markup is literal. The only untrusted field goes through AlienWeb's text escaper.
+(def- fortune-html! ((rows (list (pair i64 str))) (sb !strbuf)) -> !strbuf
+  (if (null rows) (strbuf-push-str! sb "</table></body></html>")
+    (let* ((row (car rows))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<tr><td>") (car row)))
+           ((s2 !strbuf) (html/strbuf-push-html-text! (strbuf-push-str! s1 "</td><td>") (cdr row))))
+      (fortune-html! (cdr rows) (strbuf-push-str! s2 "</td></tr>")))))
+
+;; Emit one compact World object without temporary numeric strings.
+(def- row-json! ((sb !strbuf) (id i64) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"id\":") id))
+         ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 ",\"randomNumber\":") v)))
+    (strbuf-push-byte! s2 125)))
+
+;; Stream the row array into one allocation sized for the request's row count.
+(def- rows-json! ((sb !strbuf) (rows str) (i i64)) -> !strbuf
+  (let* ((word (bytes-u32-at rows i))
+         ((next !strbuf) (row-json! sb (fxand word 65535) (fxshr word 16)))
+         (j (fx+ i 4)))
+    (if (fx= j (len rows)) (strbuf-push-byte! next 93)
+      (rows-json! (strbuf-push-byte! next 44) rows j))))
+
+;; Treat missing, malformed or non-positive counts in s[i..end) as one and clamp at 500.
+(def- count-loop ((s str) (i i64) (end i64) (n i64)) -> i64
+  (if (fx= i end) (if (fx= n 0) 1 n)
+    (let* ((encoded (and (fx= (byte s i) 37) (fx<= (fx+ i 3) end) (fx= (byte s (fx+ i 1)) 51)))
+           (d (fx- (byte s (if encoded (fx+ i 2) i)) 48)))
+      (if (or (fx< d 0) (fx> d 9)) 1
+        (let ((v (fx+ (fx* n 10) d))) (count-loop s (fx+ i (if encoded 3 1)) end (if (fx> v 500) 500 v)))))))
+
+;; Parse the first queries parameter in place, with the same key matching as wt/req-query-get but no value copy.
+(def- count-scan ((q str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n) 1
+    (let* ((amp (bytes-find-byte q pos 38)) (end (if (fx< amp 0) n amp)) (eq0 (bytes-find-byte q pos 61))
+           (has-eq (and (fx>= eq0 pos) (fx< eq0 end))))
+      (if (and (fx= (fx- (if has-eq eq0 end) pos) 7) (string-eq-at q pos "queries"))
+        (if has-eq (count-loop q (fx+ eq0 1) end 0) 1)
+        (count-scan q (fx+ end 1) n)))))
+
+;; Read the request's queries count straight from its raw query string.
+(def- count-for ((req wt/WebReq)) -> i64
+  (let ((q (wt/webreq-raw-query req))) (count-scan q 0 (len q))))
+
+;; Route IDs distinguish single-row JSON from the two array operations.
+(def- routes () -> wr/Router
+  (match (wr/router-build (list (wr/make-routespec "GET" "/json" 1) (wr/make-routespec "GET" "/db" 2)
+                              (wr/make-routespec "GET" "/queries" 3) (wr/make-routespec "GET" "/fortunes" 4)
+                              (wr/make-routespec "GET" "/updates" 5)))
+    ((res/Ok r) r)
+    ((res/Err e) (error e))))
+
+;; JSON bodies already encoded by the endpoint are passed through unchanged.
+(def- body-response ((headers (list (pair str str))) (body str)) -> wt/WebResp
+  (wt/make-webresp 200 headers nil (wt/RespBytes body) nil))
+
+;; Request one database operation and serialize its result on the HTTP actor.
+(def- world-response ((owner (pid Command)) (route i64) (n i64) (headers (list (pair str str))))
+  -> wt/WebResp !actors
+  (let (((reply (pid Reply)) (self)))
+    (send owner (WorldRequest route n reply))
+    (recv-match
+      ((WorldRow id v) (body-response headers (strbuf-to-str (row-json! (strbuf-new 34) id v))))
+      ((WorldRows rows)
+       (body-response headers (strbuf-to-str (rows-json! (strbuf-push-byte! (strbuf-new (fx+ 1 (fx* n 34))) 91) rows 0))))
+      ((WriteFailed) (wt/resp-text 500 "Update failed")))))
+
+;; Spread reads over the replicas by the low bits of the request's arrival clock.
+(def- pick-replica ((rs (list (pid Command)))) -> (pid Command) !io
+  (nth (fxmod (fxshr (net/acr-monotonic-ns) 4) (len rs)) rs))
+
+;; Dispatch requests while keeping the immutable Fortune snapshot local to the HTTP actor.
+(def- handle ((r wr/Router) (rs (list (pid Command))) (w (pid Command)) (f db/DbSnap) (headers (list (pair str str)))
+              (req wt/WebReq))
+  -> wt/WebResp (!io !actors)
+  (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+    ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+    ((wr/RouteHit m)
+     (let ((route (wr/routematch-id m)))
+       (cond
+         ((fx= route 1) (body-response headers (cat "{\"message\":" (json/quote-str "Hello, World!") "}")))
+         ((fx= route 4)
+          (let* ((rows (sort-fortunes (db/db-snap-all-rows f 2) (list (cons 0 "Additional fortune added at request time."))))
+                 ((sb !strbuf) (strbuf-push-str! (strbuf-new 1200)
+                        "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")))
+            (wt/resp-raw-html-unsafe 200 (strbuf-to-str (fortune-html! rows sb)))))
+         ((fx= route 5) (world-response w route (count-for req) headers))
+         (t (world-response (pick-replica rs) route (if (fx= route 2) 1 (count-for req)) headers)))))))
+
+;; Start replica k far from the others in the Park-Miller cycle; chained seeds would replay shifted copies of one stream.
+(def- replica-seed ((rng i64) (k i64)) -> i64
+  (fx+ 1 (fxmod (fx+ rng (fx* k 536870909)) 2147483646)))
+
+;; Spawn K read replicas, each loading its own copy of the committed World table and seeding its own RNG.
+(def- spawn-replicas ((world db/DbSnap) (k i64) (rng i64) (acc (list (pid Command)))) -> (list (pid Command)) !actors
+  (if (fx= k 0) acc
+    (let (((p (pid Command)) (spawn (lambda () (replica (load-world world) (replica-seed rng k))) nil)))
+      (spawn-replicas world (fx- k 1) rng (cons p acc)))))
+
+;; Keep only one named table in a snapshot that is captured by other actors.
+(def- only-table ((snap db/DbSnap) (drop i64) (name str)) -> db/DbSnap
+  (db/make-dbsnap (db/dbsnap-db-uuid snap) (db/dbsnap-tx-id snap) (db/dbsnap-lsn snap)
+    (del (db/dbsnap-tables snap) drop) (del (db/dbsnap-name-to-id snap) name)))
+
+;; Seed, start four World replicas and four acceptors, then run the World writer on this native main thread.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((snap (db/dbengine-snap (seed)))
+         (fortunes (only-table snap 1 "World"))
+         (world (only-table snap 2 "Fortune"))
+         (rng (fx+ 1 (fxand (net/acr-monotonic-ns) 1073741823)))
+         (ps (spawn-replicas world 4 rng nil))
+         ((w (pid Command)) (self))
+         (r (routes))
+         (headers (list (cons "content-type" "application/json")))
+         (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
+    (match (srv/web-server-start-opts 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (handle r ps w fortunes headers req)) opts)
+      ((res/Err e) (print e) 1)
+      ((res/Ok server)
+       (print (cat "READY " (str (srv/web-server-port server))))
+       (if (writer (load-world world) (next-rng (fx+ rng 104729)) ps) 0 1)))))

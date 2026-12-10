@@ -1,0 +1,140 @@
+;;; tests/ml/m13_bp_bug17_recsys_test.aln -- BP-Bug17 ML/RecSys !dyn capability-isolation regressions:
+;;;   1. ml.trainer: trainer-run! / trainer-train-step! / trainer-eval-loop! / trainer-compile-step! /
+;;;      trainer-get-or-compile-plan! took non-polymorphic callbacks, so any program with escaping effectful
+;;;      closures failed to compile (run-micro-batch! funcall, trainer-run! loss-fn escape), and an effectful
+;;;      loss-fn / grad-hook / step-fn was rejected outright.
+;;;   2. ml.kv_pager: pager-invalidate-namespace and its ns-pred loops (also breaking ml.infer_engine).
+;;;   3. ml.triton_emit: map-list / map-list-loop (also breaking ml.triton and ml.triton_autotune).
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug17_recsys_test.aln --run main
+
+(import sh :as sh)
+(import str :as s)
+(import ml.kv_pager :as kp)
+(import ml.triton_emit :as te)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m13_bp_bug17_recsys_test: " label))))
+
+;; Applies an effectful callback so effectful closures escape and whole-program !dyn isolation applies.
+(def apply-io (f x) (!io !dyn)
+  (funcall f x))
+
+;; Unwraps an (ok . v) result, aborting with label on (err . msg).
+(def- ok-val ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_bp_bug17_recsys_test: " label ": " (str (cdr r))))))
+
+;; Prepares and commits one write of toks for seq sid.
+(def- write-toks ((st kp/KvPagerState) (sid i64) (toks (list i64))) -> kp/KvPagerState
+  (let ((pr (ok-val "prepare" (kp/pager-prepare-writes st (list (cons sid (length toks)))))))
+    (ok-val "commit" (kp/pager-commit-writes (car pr) (list (cons sid toks))))))
+
+;; Two namespaces with committed Radix prefixes: seq 1 in ns1 and seq 2 in ns2.
+(def- pager-two-ns ((ns1 kp/CacheNamespace) (ns2 kp/CacheNamespace)) -> kp/KvPagerState
+  (let* ((s0 (kp/pager-init 12 2 6))
+         (s1 (write-toks (ok-val "alloc 1" (kp/pager-alloc-seq s0 1 ns1 (list 1 2 3 4))) 1 (list 1 2 3 4)))
+         (s2 (ok-val "alloc 2" (kp/pager-alloc-seq s1 2 ns2 (list 5 6 7 8)))))
+    (write-toks s2 2 (list 5 6 7 8))))
+
+;; Bug 2: pager-invalidate-namespace with an effectful predicate matches the pure predicate exactly.
+(def- check-kv-pager-dyn () -> bool (!io !dyn)
+  (let* ((ns1 (kp/make-cachenamespace 1 "" 0 'f32))
+         (ns2 (kp/make-cachenamespace 2 "" 0 'f32))
+         (st (pager-two-ns ns1 ns2))
+         (before (len (kp/kvpagerstate-radix-by-id st)))
+         (pure (kp/pager-invalidate-namespace st (lambda ((ns kp/CacheNamespace)) -> bool (equal ns ns1))))
+         (eff (kp/pager-invalidate-namespace st (lambda ((ns kp/CacheNamespace)) -> bool
+                                                  (progn (print "  [trace] ns-pred") (equal ns ns1)))))
+         (after (len (kp/kvpagerstate-radix-by-id eff))))
+    (check "kv_pager has radix entries in both namespaces" (fx> before 2))
+    (check "effectful ns-pred removes ns1 radix entries" (fx< after before))
+    (check "effectful ns-pred keeps ns2 radix entries" (fx> after 0))
+    (check "effectful and pure ns-pred agree on radix entries"
+           (equal (map-keys (kp/kvpagerstate-radix-by-id eff)) (map-keys (kp/kvpagerstate-radix-by-id pure))))
+    (check "effectful and pure ns-pred agree on free list"
+           (equal (kp/kvpagerstate-free-list eff) (kp/kvpagerstate-free-list pure)))
+    (check "invalidated pager keeps its invariants" (eq (car (kp/pager-check-invariants eff)) 'ok))
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.kv_pager pager-invalidate-namespace !dyn isolation")
+    t))
+
+;; Bug 3: triton_emit map-list runs an effectful closure in list order.
+(def- check-triton-dyn () -> bool (!io !dyn)
+  (let ((ys (te/map-list (lambda (x) (progn (print (cat "  [trace] map-list " (str x))) (fx* x 2))) (list 1 2 3))))
+    (check "triton_emit map-list with effectful closure" (equal ys (list 2 4 6)))
+    (check "triton_emit map-list with pure closure" (equal (te/map-list (lambda (x) (fx+ x 1)) (list 1 2)) (list 2 3)))
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.triton_emit map-list !dyn isolation")
+    t))
+
+;; Source line that makes a probe program !dyn-isolated and prints the probe marker.
+(def- probe-main () -> str
+  (cat "(def apply-io (f x) (!io !dyn) (funcall f x))\n"
+       "(def main () -> i64 (!io !dyn) (apply-io (lambda (m) (print m)) \"BP17_PROBE_OK\") 0)\n"))
+
+;; Probe passing effectful loss-fn / grad-hook / eval-fn / step-fn callbacks through the trainer API.
+(def- trainer-callbacks-src () -> str
+  (cat "(import ml.trainer :as tr)\n"
+       "(def- run-train (sess cfg ocfg params loader) (!io !fs !fs-ro !net !try)\n"
+       "  (tr/trainer-run! sess cfg ocfg params loader nil 0\n"
+       "    (lambda (p b pol) (progn (print \"loss\") (get p \"w\")))\n"
+       "    (lambda (p b pol) (progn (print \"eval\") (get p \"w\")))\n"
+       "    (lambda (st g) (progn (print \"hook\") g)) 1 nil))\n"
+       "(def- run-step (sess cfg ocfg st bs) (!io !fs !fs-ro !net !try)\n"
+       "  (tr/trainer-train-step! sess cfg ocfg st bs (lambda (p b pol) (progn (print \"l\") (get p \"w\"))) nil))\n"
+       "(def- run-eval (sess params ld) (!io !fs !fs-ro !net !try)\n"
+       "  (tr/trainer-eval-loop! sess params nil ld 1 (lambda (p b pol) (progn (print \"e\") (get p \"w\")))))\n"
+       "(def- run-plan (sess st) (!io !fs !net !try)\n"
+       "  (tr/trainer-get-or-compile-plan! sess st \"k\" 1 (lambda (x) (progn (print \"trace\") x)) nil nil))\n"
+       "(def- run-compile (sess) (!io !fs !net !try)\n"
+       "  (tr/trainer-compile-step! sess \"k\" 1 (lambda (x) (progn (print \"trace\") x)) nil nil))\n"
+       (probe-main)))
+
+;; Probe importing module m into a !dyn-isolated program.
+(def- import-src ((m str)) -> str
+  (cat "(import ml." m " :as mm)\n" (probe-main)))
+
+;; Builds one probe compile+run job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+(def- probe-job ((id str) (path str) (extra (list str))) -> any
+  (vec id (append (list "build/alien" "-O1") (append extra (list "--lib-dir" "lib" "--file" path "--run" "main")))
+       nil nil 900))
+
+;; Writes the probe sources into tmp and returns their job specs.
+(def- probe-jobs ((tmp str) (mods (list str)) (acc (list any))) -> (list any) (!fs !try)
+  (if (null mods)
+    (let ((p (sh/path-join tmp "trainer_callbacks.aln")))
+      (sh/write-atomic p (trainer-callbacks-src) 384)
+      (reverse (cons (probe-job "trainer effectful callbacks" p nil) acc)))
+    (let ((p (sh/path-join tmp (cat "import_" (car mods) ".aln"))))
+      (sh/write-atomic p (import-src (car mods)) 384)
+      (probe-jobs tmp (cdr mods) (cons (probe-job (cat "import ml." (car mods) " --no-shake") p
+                                                  (list "--no-shake"))
+                                       acc)))))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Checks every probe result, relaying the stderr of failures; returns the number of failed probes.
+(def- check-probes ((results (list any)) (bad i64)) -> i64 !io
+  (if (null results)
+    bad
+    (let* ((r (car results))
+           (good (and (fx= (at r 1) 0) (s/contains (at r 2) "BP17_PROBE_OK"))))
+      (print (cat (if good "[PASS] probe " "[FAIL] probe ") (at r 0)))
+      (if good nil (relay-lines "  " (s/split-lines (at r 3))))
+      (check-probes (cdr results) (if good bad (fx+ bad 1))))))
+
+;; Runs the in-process checks, then compiles and runs every !dyn-isolated probe in parallel.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
+  (let* ((_kv (check-kv-pager-dyn))
+         (_tr (check-triton-dyn))
+         (_root (check "run from the repo root (build/alien not found)" (sh/file-p "build/alien")))
+         (tmp (sh/mktemp-dir "alien-m13-bp17"))
+         (mods (list "trainer" "kv_pager" "infer_engine" "triton_emit" "triton" "triton_autotune"))
+         (bad (check-probes (sh/run-parallel 7 (probe-jobs tmp mods nil)) 0)))
+    (print (cat "[SUMMARY] probes failed=" (str bad)))
+    (check (cat (str bad) " probe(s) failed; sources kept in " tmp) (fx= bad 0))
+    (sh/rm-rf tmp)
+    (print "M13_BP_BUG17_RECSYS_TEST_OK")
+    0))

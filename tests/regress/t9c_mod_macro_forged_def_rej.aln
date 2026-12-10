@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module privacy: a top-level macro may not forge a qualified `m/` function definition in
+;; either the compiler or alien-eval.
+(module m
+  (export f)
+  (def f () -> i64 1))
+(import m)
+(defmacro evil ()
+  (list 'def (sym "m/hack") '((x i64)) '-> 'i64 'x))
+(evil)
+(def main () -> i64 (f))

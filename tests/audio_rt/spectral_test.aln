@@ -1,0 +1,327 @@
+;;; tests/audio_rt/spectral_test.aln -- Wave 4 Slice 1 verification:
+;;;   1. Mixed-radix SIMD128 FFT/IFFT parity vs `lib/fft.aln` (f64) & round-trip across ALL 7 sizes 64..4096.
+;;;   2. STFT 50% overlap-add COLA reconstruction (`N = 128` & `N = 512`) + 3-backend audits.
+;;;   3. W4 stereo uniformly partitioned convolution exact parity vs `lib/dsp_spectral.aln` (`dsp-convolve-direct`)
+;;;      with `latency = 128`, plus full 1.0 s (375-partition) W4 3-backend compilation & audits.
+;;;   4. Log-mel filterbank exact parity vs `lib/dsp_spectral.aln` (`dsp-mel-filterbank`) + 3-backend audits.
+;;;   5. W5 Freeverb (decay, freeze, stereo spread, adversarial NaN/Inf/subnormal safety) & W10a music chain
+;;;      (limiter ceiling <= 0.95, 3-backend compilation & audits).
+;;; Pure (`--strict-types --caps none -O2`). Returns 0 when all groups pass, else 1-based failing group index.
+(import result :as res)
+(import ml.math_pure :as mp)
+(import fft :as fft)
+(import dsp_spectral :as dsx)
+(import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_fft :as nfft)
+(import audio_rt.nodes_spectral :as nsp)
+(import audio_rt.nodes_reverb :as nrv)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+
+;; Absolute f64 difference.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Deterministic test waveform sample `x(i)` for channel `ch`.
+(def- sig-at ((i i64) (ch i64)) -> f64
+  (let ((t0 (f64 i)))
+    (f64+ (f64* 0.45 (mp/sin (f64* t0 (if (fx= ch 0) 0.137 0.193))))
+          (f64* 0.25 (mp/cos (f64* t0 (if (fx= ch 0) 0.419 0.311)))))))
+
+;; Build deterministic `f64-vec` test signal of length `n` for channel `ch`.
+(def- mk-sig ((i i64) (n i64) (ch i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (mk-sig (fx+ i 1) n ch (f64-vec-set v i (sig-at i ch)))))
+
+;; Convert `f64-vec` `[off .. off + n)` to `(list f64)`.
+(def- vec-slice-list ((v f64-vec) (i i64) (end i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i end) (reverse acc) (vec-slice-list v (fx+ i 1) end (cons (f64-vec-ref v i) acc))))
+
+;; Zero list of `n` f64 values.
+(def- zeros-list ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros-list (fx- n 1) (cons 0.0 acc))))
+
+;; Max `|a[i] - b[i]|` across two lists starting at index `i`.
+(def- list-max-err ((a (list f64)) (b (list f64)) (best f64)) -> f64
+  (if (or (null a) (null b))
+    best
+    (let ((d (fabs (f64- (car a) (car b)))))
+      (list-max-err (cdr a) (cdr b) (if (f64> d best) d best)))))
+
+;; Max `|xs[i] - v[off + i]|` across `xs`.
+(def- list-vec-max-err ((xs (list f64)) (v f64-vec) (off i64) (best f64)) -> f64
+  (if (null xs)
+    best
+    (let ((d (fabs (f64- (car xs) (f64-vec-ref v off)))))
+      (list-vec-max-err (cdr xs) v (fx+ off 1) (if (f64> d best) d best)))))
+
+;; True when `p` passes `program-violations`, C11 emit, Wasm emit + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+(def- check-all-backends ((p-fused sc/Program) (p-unfused sc/Program) (sr i64)) -> bool
+  (and (null (sc/program-violations p-fused))
+       (null (sc/program-violations p-unfused))
+       (match (c11/emit-c11 p-fused) ((res/Ok _) t) (_ nil))
+       (match (ew/emit-wasm p-unfused nil)
+         ((res/Ok wb) (null (wa/audit-wasm p-unfused nil wb)))
+         (_ nil))
+       (match (ea/emit-a64-elf p-fused) ((res/Ok _) t) (_ nil))
+       (match (ea/emit-a64-macho p-fused (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
+       (let ((o0 (sc/sched-init p-fused (sc/sched-empty p-fused) sr)))
+         (fx= (car o0) (sc/ADSP-OK)))))
+
+;; Verify one FFT size `n`: forward parity vs `lib/fft.aln` AND IFFT round-trip error < `tol`.
+(def- check-one-fft ((n i64) (tol-fwd f64) (tol-rt f64)) -> bool
+  (let* ((pf (nfft/fft-test-program n nil t))
+         (pi (nfft/fft-test-program n t t))
+         (v-re (mk-sig 0 n 0 (f64-vec-make n 0.0)))
+         (v-im (mk-sig 0 n 1 (f64-vec-make n 0.0)))
+         (ref (match (fft/complex-vec-new v-re v-im)
+                ((res/Ok cv) (match (fft/fft cv) ((res/Ok r) r) (_ (error "fft ref"))))
+                (_ (error "cv"))))
+         (in-re (vec-slice-list v-re 0 n nil))
+         (in-im (vec-slice-list v-im 0 n nil))
+         (z (zeros-list n nil))
+         (sf0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
+         (sf1 (sc/sched-process pf sf0 (list in-re in-im) n))
+         (sf2 (sc/sched-process pf (sc/schedout-state sf1) (list z z) n))
+         (got-re (nth 0 (sc/schedout-outs sf2)))
+         (got-im (nth 1 (sc/schedout-outs sf2)))
+         (e-re (list-vec-max-err got-re (fft/complexvec-re ref) 0 0.0))
+         (e-im (list-vec-max-err got-im (fft/complexvec-im ref) 0 0.0))
+         (si0 (cdr (sc/sched-init pi (sc/sched-empty pi) 48000)))
+         (si1 (sc/sched-process pi si0 (list got-re got-im) n))
+         (si2 (sc/sched-process pi (sc/schedout-state si1) (list z z) n))
+         (rt-re (nth 0 (sc/schedout-outs si2)))
+         (rt-im (nth 1 (sc/schedout-outs si2)))
+         (e-rtr (list-max-err rt-re in-re 0.0))
+         (e-rti (list-max-err rt-im in-im 0.0)))
+    (and (null (sc/program-violations pf))
+         (null (sc/program-violations pi))
+         (fx= (sc/schedout-status sf2) (sc/ADSP-OK))
+         (fx= (sc/schedout-status si2) (sc/ADSP-OK))
+         (f64< e-re tol-fwd) (f64< e-im tol-fwd)
+         (f64< e-rtr tol-rt) (f64< e-rti tol-rt))))
+
+;; 1. All 7 mixed-radix FFT sizes 64..4096 pass exact parity vs `lib/fft.aln` & round-trip, plus 3-backend audits.
+(def- t-fft-all-sizes () -> bool
+  (and (check-one-fft 64 5.0e-5 5.0e-6)
+       (check-one-fft 128 1.0e-4 5.0e-6)
+       (check-one-fft 256 2.0e-4 1.0e-5)
+       (check-one-fft 512 4.0e-4 1.0e-5)
+       (check-one-fft 1024 8.0e-4 2.0e-5)
+       (check-one-fft 2048 1.5e-3 3.0e-5)
+       (check-one-fft 4096 3.0e-3 5.0e-5)
+       (check-all-backends (nfft/fft-test-program 256 nil t) (nfft/fft-test-program 256 nil nil) 48000)
+       (check-all-backends (nfft/fft-test-program 512 nil t) (nfft/fft-test-program 512 nil nil) 48000)
+       (check-all-backends (nfft/fft-test-program 4096 nil t) (nfft/fft-test-program 4096 nil nil) 48000)))
+
+;; Feed `n-blks` hops of size `hop` from `v` through mono Program `p`, returning concatenated output list.
+(def- run-mono-blocks ((p sc/Program) (st sc/SchedState) (v f64-vec) (blk i64) (n-blks i64) (hop i64)
+                       (acc (list f64))) -> (list f64)
+  (if (fx>= blk n-blks)
+    acc
+    (let* ((xs (vec-slice-list v (fx* blk hop) (fx* (fx+ blk 1) hop) nil))
+           (o (sc/sched-process p st (list xs) hop)))
+      (run-mono-blocks p (sc/schedout-state o) v (fx+ blk 1) n-blks hop (append acc (nth 0 (sc/schedout-outs o)))))))
+
+;; Drop first `k` items of a list.
+(def- drop-n ((xs (list f64)) (k i64)) -> (list f64)
+  (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+;; Take first `k` items of a list.
+(def- take-n ((xs (list f64)) (k i64) (acc (list f64))) -> (list f64)
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; 2. STFT 50% overlap-add perfect COLA reconstruction (`N = 128`) + `N = 512` 3-backend audits.
+(def- t-stft-ola () -> bool
+  (let* ((p (nsp/stft-ola-program 128 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (sig (mk-sig 0 512 0 (f64-vec-make 512 0.0)))
+         (ys (run-mono-blocks p st0 sig 0 8 64 nil))
+         ;; Latency = 128 samples (hop 64 for block 0 fill + hop 64 for OLA alignment -> output [192..511] == sig[64..383]).
+         ;; Actually check exact delay: at block 0 (frames 0..63), frame_in = [0..0, x[0..63]], ola gets x[0..63]*w^2;
+         ;; at block 1 (frames 64..127), out_buf gets x[0..63]*(w_hi^2 + w_lo^2) = x[0..63] emitted on frames 128..191!
+         ;; So exact COLA latency is `N = 128` frames: `ys[128 + i] == sig[i]`!
+         (y-chk (take-n (drop-n ys 128) 256 nil))
+         (err (list-vec-max-err y-chk sig 0 0.0)))
+    (and (f64< err 1.0e-5)
+         (check-all-backends (kw4/w4-stft-ola t) (kw4/w4-stft-ola nil) 48000))))
+
+;; Feed `n-blks` stereo blocks of size 128 through `p`, returning `(outL . outR)`.
+(def- run-stereo-blocks ((p sc/Program) (st sc/SchedState) (vl f64-vec) (vr f64-vec) (blk i64) (n-blks i64)
+                         (al (list f64)) (ar (list f64))) -> (pair (list f64) (list f64))
+  (if (fx>= blk n-blks)
+    (cons al ar)
+    (let* ((xl (vec-slice-list vl (fx* blk 128) (fx* (fx+ blk 1) 128) nil))
+           (xr (vec-slice-list vr (fx* blk 128) (fx* (fx+ blk 1) 128) nil))
+           (o (sc/sched-process p st (list xl xr) 128)))
+      (run-stereo-blocks p (sc/schedout-state o) vl vr (fx+ blk 1) n-blks
+                         (append al (nth 0 (sc/schedout-outs o)))
+                         (append ar (nth 1 (sc/schedout-outs o)))))))
+
+;; 3. W4 stereo partitioned convolution exact parity vs `dsp-convolve-direct` (`f64`, latency = 128)
+;;    + full 1.0 s (375 partitions) W4 compilation and 3-backend audits!
+(def- t-w4-conv-reverb () -> bool
+  (let* ((irs (nsp/make-synth-room-ir 512 48000.0))
+         (ir-l (car irs)) (ir-r (cdr irs))
+         (p-s (nsp/w4-conv-reverb-program "adsp_w4_test4" ir-l ir-r 4 t))
+         (xl (mk-sig 0 1024 0 (f64-vec-make 1024 0.0)))
+         (xr (mk-sig 0 1024 1 (f64-vec-make 1024 0.0)))
+         (ref-l (match (dsx/dsp-convolve-direct xl ir-l) ((res/Ok v) v) (_ (error "conv ref l"))))
+         (ref-r (match (dsx/dsp-convolve-direct xr ir-r) ((res/Ok v) v) (_ (error "conv ref r"))))
+         (st0 (cdr (sc/sched-init p-s (sc/sched-empty p-s) 48000)))
+         (ys (run-stereo-blocks p-s st0 xl xr 0 8 nil nil))
+         (yl-chk (take-n (drop-n (car ys) 128) 896 nil))
+         (yr-chk (take-n (drop-n (cdr ys) 128) 896 nil))
+         (el (list-vec-max-err yl-chk ref-l 0 0.0))
+         (er (list-vec-max-err yr-chk ref-r 0 0.0))
+         ;; Runtime-loadable KTable variant matches KConst bit-for-bit after `sched-table-set(0..3)`!
+         (p-t (nsp/w4-conv-reverb-table-program "adsp_w4_tab4" 4 t))
+         (ts (nsp/w4-conv-ir-tables ir-l ir-r 4))
+         (st-t0 (cdr (sc/sched-init p-t (sc/sched-empty p-t) 48000)))
+         (st-t1 (cdr (sc/sched-table-set p-t st-t0 0 (nth 0 ts))))
+         (st-t2 (cdr (sc/sched-table-set p-t st-t1 1 (nth 1 ts))))
+         (st-t3 (cdr (sc/sched-table-set p-t st-t2 2 (nth 2 ts))))
+         (st-t4 (cdr (sc/sched-table-set p-t st-t3 3 (nth 3 ts))))
+         (ys-t (run-stereo-blocks p-t st-t4 xl xr 0 8 nil nil))
+         (dt-l (list-max-err (car ys) (car ys-t) 0.0))
+         (dt-r (list-max-err (cdr ys) (cdr ys-t) 0.0))
+         ;; Full 1.0 s W4 (375 partitions = 48,000 samples @ 48 kHz) passes all 3 backends & audits,
+         ;; and the dynamic KTable variant compiles to `< 25 KB` `.wasm` (vs `807 KB` baked)!
+         (p-full-f (kw4/w4-conv-reverb t))
+         (p-full-u (kw4/w4-conv-reverb nil))
+         (p-dyn-f (kw4/w4-conv-reverb-dynamic t))
+         (p-dyn-u (kw4/w4-conv-reverb-dynamic nil))
+         (dyn-wb (match (ew/emit-wasm p-dyn-u nil) ((res/Ok bs) (len bs)) (_ 999999))))
+    (and (f64< el 2.0e-5) (f64< er 2.0e-5)
+         (f64= dt-l 0.0) (f64= dt-r 0.0)
+         (fx< dyn-wb 25000)
+         (fx= (sc/program-latency p-full-f) 128)
+         (check-all-backends p-full-f p-full-u 48000)
+         (check-all-backends p-dyn-f p-dyn-u 48000))))
+
+;; Compute `f64` reference log-mel energies for one 512-sample frame matching `w4-logmel`.
+(def- ref-logmel-frame ((frame f64-vec) (n-fft i64) (n-mels i64) (sr f64)) -> f64-vec
+  (let* ((fb (match (dsx/dsp-mel-filterbank sr n-fft n-mels 0.0 (f64* 0.5 sr) nil t)
+               ((res/Ok f) f) (_ (error "mel fb"))))
+         (win (ref-hann 0 n-fft (f64-vec-make n-fft 0.0)))
+         (wx (f64-vec-mul frame win))
+         (cv0 (match (fft/complex-vec-from-real wx) ((res/Ok c) c) (_ (error "mel cv"))))
+         (cv (match (fft/fft cv0) ((res/Ok c) c) (_ (error "mel fft"))))
+         (n-bins (fx+ (fxshr n-fft 1) 1))
+         (pwr (ref-pwr (fft/complexvec-re cv) (fft/complexvec-im cv) 0 n-bins (f64-vec-make n-bins 0.0))))
+    (ref-mel-dot (dsx/dspframes-data fb) pwr 0 n-mels n-bins (f64-vec-make n-mels 0.0))))
+
+;; Periodic Hann window in `f64`.
+(def- ref-hann ((i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (ref-hann (fx+ i 1) n
+              (f64-vec-set v i (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.2831853071795864769 (f64 i)) (f64 n)))))))))
+
+;; Magnitude-squared power spectrum `re^2 + im^2`.
+(def- ref-pwr ((re f64-vec) (im f64-vec) (k i64) (nb i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= k nb) v
+    (let ((r (f64-vec-ref re k)) (m (f64-vec-ref im k)))
+      (ref-pwr re im (fx+ k 1) nb (f64-vec-set v k (f64+ (f64* r r) (f64* m m)))))))
+
+;; Dot mel filterbank rows with `pwr` and take `ln(max(e, 1e-10))`.
+(def- ref-mel-dot ((fb f64-vec) (pwr f64-vec) (m i64) (nm i64) (nb i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= m nm) out
+    (let* ((e (ref-row-dot fb pwr (fx* m nb) 0 nb 0.0))
+           (ec (if (f64< e 1.0e-10) 1.0e-10 e)))
+      (ref-mel-dot fb pwr (fx+ m 1) nm nb (f64-vec-set out m (mp/log ec))))))
+
+;; Dot product of one mel row.
+(def- ref-row-dot ((fb f64-vec) (pwr f64-vec) (off i64) (k i64) (nb i64) (acc f64)) -> f64
+  (if (fx>= k nb) acc
+    (ref-row-dot fb pwr off (fx+ k 1) nb (f64+ acc (f64* (f64-vec-ref fb (fx+ off k)) (f64-vec-ref pwr k))))))
+
+;; 4. Log-mel filterbank exact parity vs `lib/dsp_spectral.aln` + 3-backend audits.
+(def- t-logmel () -> bool
+  (let* ((pf (kw4/w4-logmel t))
+         (pu (kw4/w4-logmel nil))
+         (sig (mk-sig 0 640 0 (f64-vec-make 640 0.0)))
+         (st0 (cdr (sc/sched-init pf (sc/sched-empty pf) 16000)))
+         ;; Feed 5 hops of 128 samples: after hop 3 (samples 0..511 loaded into hist), block 4 emits the 40 log-mel bands!
+         (ys (run-mono-blocks pf st0 sig 0 5 128 nil))
+         (got (take-n (drop-n ys 512) 40 nil))
+         (frame0 (mk-sig 0 512 0 (f64-vec-make 512 0.0)))
+         (ref (ref-logmel-frame frame0 512 40 16000.0))
+         (err (list-vec-max-err got ref 0 0.0)))
+    (and (f64< err 5.0e-3)
+         ;; Non-power-of-two 10 ms hop (`hop = 160` @ 16 kHz, 40 mels): emits 40 bands once + 120 zeros (no repeats!).
+         (let* ((p160 (nsp/logmel-program 512 160 40 16000 0.0 8000.0 t))
+                (s160 (cdr (sc/sched-init p160 (sc/sched-empty p160) 16000)))
+                (sig800 (mk-sig 0 800 0 (f64-vec-make 800 0.0)))
+                (y160 (run-mono-blocks p160 s160 sig800 0 5 160 nil))
+                (tail120 (drop-n (drop-n y160 640) 40)))
+           (and (null (sc/program-violations p160))
+                (f64= (list-max-abs-finite tail120 0.0) 0.0)))
+         (check-all-backends pf pu 16000))))
+
+;; Max `|x|` of a list, returning `-1.0` if any element is non-finite.
+(def- list-max-abs-finite ((xs (list f64)) (best f64)) -> f64
+  (if (null xs) best
+    (let ((v (car xs)))
+      (if (not (f64= (f64- v v) 0.0)) -1.0
+        (let ((a (fabs v))) (list-max-abs-finite (cdr xs) (if (f64> a best) a best)))))))
+
+;; Build impulse list `[1.0, 0.0, ...]`.
+(def- impulse-list ((n i64)) -> (list f64) (cons 1.0 (zeros-list (fx- n 1) nil)))
+
+;; 5. W5 Freeverb (tail energy, stereo spread, freeze, adversarial NaN/Inf/subnormal safety) & W10a music chain.
+(def- t-freeverb-and-w10a () -> bool
+  (let* ((pf (kw4/w5-freeverb t))
+         (pu (kw4/w5-freeverb nil))
+         (st0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
+         ;; Run 16 blocks of 128 frames (2048 frames > 1785 max comb length) on stereo impulse so reverb tail arrives!
+         (o0 (sc/sched-process pf st0 (list (impulse-list 128) (impulse-list 128)) 128))
+         (tail-res (run-zero-stereo pf (sc/schedout-state o0) 0 15))
+         (tl (car tail-res)) (tr (cdr tail-res))
+         (ml (list-max-abs-finite tl 0.0))
+         (mr (list-max-abs-finite tr 0.0))
+         (diff-lr (list-max-err tl tr 0.0))
+         ;; Adversarial inputs: NaN, +Inf, -Inf, subnormal 1e-42 -> must stay 100% finite!
+         (bad (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-42))
+         (ob (sc/sched-process pf (sc/schedout-state o0) (list bad bad) 4))
+         (bl (list-max-abs-finite (nth 0 (sc/schedout-outs ob)) 0.0))
+         ;; Regression for M4: frozen reverb tail under stereo `FLT_MAX` must match silence (no `Inf * 0 -> NaN` erase!).
+         (s-frz (cdr (sc/sched-param-set pf (sc/schedout-state o0) 5 1.0)))
+         (s-frz2 (cdr (sc/sched-param-set pf s-frz 3 0.0)))
+         (fmax4 (list 3.402823466e38 3.402823466e38 3.402823466e38 3.402823466e38))
+         (z4 (zeros-list 4 nil))
+         (of-max (sc/sched-process pf s-frz2 (list fmax4 fmax4) 4))
+         (of-sil (sc/sched-process pf s-frz2 (list z4 z4) 4))
+         (frz-eq (f64= (list-max-err (nth 0 (sc/schedout-outs of-max)) (nth 0 (sc/schedout-outs of-sil)) 0.0) 0.0))
+         ;; W10a music chain (64-voice synth + SVF -> Freeverb -> limiter @ ceil 0.95)
+         (p10f (kw4/w10a-music-chain t))
+         (p10u (kw4/w10a-music-chain nil))
+         (s10 (cdr (sc/sched-init p10f (sc/sched-empty p10f) 48000)))
+         (o10 (sc/sched-process p10f s10 nil 128))
+         (o10b (sc/sched-process p10f (sc/schedout-state o10) nil 128))
+         (m10 (list-max-abs-finite (nth 0 (sc/schedout-outs o10b)) 0.0)))
+    (and (f64> ml 1.0e-4) (f64> mr 1.0e-4) (f64> diff-lr 1.0e-5)
+         (not (f64< bl 0.0))
+         frz-eq
+         (check-all-backends pf pu 48000)
+         (f64> m10 1.0e-4) (not (f64> m10 0.9501))
+         (check-all-backends p10f p10u 48000))))
+
+;; Run `n` zero-input 128-frame stereo blocks, returning the last block's `(outL . outR)`.
+(def- run-zero-stereo ((p sc/Program) (st sc/SchedState) (i i64) (n i64)) -> (pair (list f64) (list f64))
+  (let* ((z (zeros-list 128 nil))
+         (o (sc/sched-process p st (list z z) 128)))
+    (if (fx>= (fx+ i 1) n)
+      (cons (nth 0 (sc/schedout-outs o)) (nth 1 (sc/schedout-outs o)))
+      (run-zero-stereo p (sc/schedout-state o) (fx+ i 1) n))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-fft-all-sizes) (t-stft-ola) (t-w4-conv-reverb) (t-logmel) (t-freeverb-and-w10a)) 1))

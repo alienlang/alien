@@ -1,0 +1,624 @@
+;;; tests/xlsx_oracle_test.aln -- Bit-exact bidirectional differential oracle against Python openpyxl
+;;; Direction A: 28 diverse .xlsx workbooks generated in Python openpyxl -> read in Alien -> exact match.
+;;; Direction B: 22 diverse .xlsx workbooks written in Alien -> opened in openpyxl with warnings=error -> exact match, 0 warnings.
+;;; Python comes from ALIEN_PYTHON_BIN, else python3 on PATH; without openpyxl it prints [SKIP] and XLSX_ORACLE_SKIP.
+;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file tests/xlsx_oracle_test.aln --run main
+
+(import xlsx :as xlsx)
+(import xlsx_types :as xt)
+(import xlsx_write :as xw)
+(import xlsx_formula :as xf)
+(import sh :as sh)
+(import result :as r)
+
+;; Encode lowercase hex digit 0..15.
+(def- hex-ch ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+;; Encode string bytes as lowercase hexadecimal.
+(def- to-hex-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let* ((b (byte s i)) ((o1 !strbuf) (strbuf-push-byte! out (hex-ch (fxshr b 4)))))
+      (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! o1 (hex-ch (fxand b 15)))))))
+
+;; Encode a byte string to lowercase hex.
+(def- to-hex ((s str)) -> str (to-hex-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+
+;; Compare two strings lexicographically by byte value.
+(def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond ((fx>= i na) t) ((fx>= i nb) nil)
+        ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+        (t (str-le-loop a b (fx+ i 1) na nb))))
+
+;; Insert string x into ascending sorted string list xs.
+(def- ins-str ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) (list x))
+        ((str-le-loop x (car xs) 0 (len x) (len (car xs))) (cons x xs))
+        (t (cons (car xs) (ins-str x (cdr xs))))))
+
+;; Insertion-sort a short list of strings in ascending byte order.
+(def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs (cdr xs) (ins-str (car xs) acc))))
+
+;; Resolve python3 binary from ALIEN_PYTHON_BIN or PATH.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let ((env-py (sh/getenv "ALIEN_PYTHON_BIN")))
+    (if (and (stringp env-py) (fx> (len env-py) 0)) env-py (sh/which "python3"))))
+
+;; Format a single cell value into canonical oracle line format matching the Python reference dumper.
+(def- fmt-val-canon ((v xt/XlsxCellVal) (d1904 bool)) -> str
+  (match v
+    ((xt/XEmpty) "EMPTY")
+    ((xt/XNum x)
+     (if (and (xt/xlsx-f64-finite? x) (xt/xlsx-f64-ge? x -9007199254740992.0) (xt/xlsx-f64-le? x 9007199254740992.0)
+              (f64= x (f64 (f64->int x))))
+       (cat "N:" (str (f64->int x)))
+       (cat "N9:" (str (f64->int (xt/xlsx-f64-round-away (f64* x 1000000000.0)))))))
+    ((xt/XStr sv) (cat "S:" (to-hex sv)))
+    ((xt/XBool b) (if b "B:1" "B:0"))
+    ((xt/XDate ser)
+     (match (xt/xlsx-serial-to-iso ser d1904)
+       ((r/Ok iso) (cat "D:" iso))
+       ((r/Err _) (cat "N:" (xt/xlsx-format-f64 ser)))))
+    ((xt/XErr ec) (cat "E:" ec))))
+
+;; Format one sheet's cells and merges into canonical sorted text lines.
+(def- dump-cells-loop ((cells (vec xt/XlsxCell)) (i i64) (n i64) (d1904 bool) (with-val bool) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((c (at cells i))
+           (ref (xt/xlsx-format-ref (xt/xlsxcell-row c) (xt/xlsxcell-col c)))
+           (form (xt/xlsxcell-formula c))
+           (line (if (and (not (null form)) (not with-val))
+                   (cat "C " ref " F:" (to-hex form))
+                   (cat "C " ref " " (fmt-val-canon (xt/xlsxcell-val c) d1904)
+                        (if (null form) "" (cat " F:" (to-hex form)))))))
+      (dump-cells-loop cells (fx+ i 1) n d1904 with-val (cons line acc)))))
+
+;; Format merged ranges into sorted canonical lines.
+(def- dump-merges ((ms (list xt/XlsxRange)) (acc (list str))) -> (list str)
+  (if (null ms) (sort-strs acc nil)
+    (let* ((m (car ms))
+           (ref (cat "M " (xt/xlsx-format-ref (xt/xlsxrange-r1 m) (xt/xlsxrange-c1 m)) ":"
+                     (xt/xlsx-format-ref (xt/xlsxrange-r2 m) (xt/xlsxrange-c2 m)))))
+      (dump-merges (cdr ms) (cons ref acc)))))
+
+;; Dump one workbook into canonical text matching the Python openpyxl canonical dumper.
+(def- dump-sheets-loop ((sheets (vec xt/XlsxSheet)) (i i64) (n i64) (d1904 bool) (with-val bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let* ((sh (at sheets i))
+           (hdr (cat "SH " (to-hex (xt/xlsxsheet-name sh))))
+           (mlines (dump-merges (xt/xlsxsheet-merges sh) nil))
+           (cells (xt/xlsxsheet-cells sh)))
+      (->> acc
+        (cons hdr)
+        (append (reverse mlines))
+        (dump-cells-loop cells 0 (len cells) d1904 with-val)
+        (dump-sheets-loop sheets (fx+ i 1) n d1904 with-val)))))
+
+;; Dump an XlsxWorkbook in canonical oracle text format.
+(def- dump-workbook ((wb xt/XlsxWorkbook) (with-val bool)) -> str
+  (let* ((d1904 (xt/xlsxworkbook-date1904 wb))
+         (hdr (cat "WB d1904=" (if d1904 "1" "0")))
+         (sheets (xt/xlsxworkbook-sheets wb)))
+    (dump-sheets-loop sheets 0 (len sheets) d1904 with-val (list hdr))))
+
+;; ---------------------------------------------------------------------------
+;; Embedded Python openpyxl bidirectional oracle script (split into <= 90 LOC parts)
+;; ---------------------------------------------------------------------------
+
+;; Concatenate all parts of the embedded Python openpyxl oracle script.
+(def- oracle-py-src () -> str
+  (cat (py-part-1) (py-part-2) (py-part-3) (py-part-4)))
+
+;; Part 1: canonical openpyxl dumper (matching dump-workbook bit-for-bit) and shared helpers.
+(def- py-part-1 () -> str
+  "import datetime, math, os, sys, warnings, zipfile
+import openpyxl
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
+import openpyxl.utils.datetime as oxl_dt
+
+def fmt_num(x):
+    if abs(x) <= 9007199254740992 and float(int(x)) == float(x):
+        return 'N:' + str(int(x))
+    s = x * 1000000000.0
+    iv = int(math.floor(s + 0.5)) if s >= 0 else -int(math.floor(-s + 0.5))
+    return 'N9:' + str(iv)
+
+def fmt_val(v, dt_type):
+    if v is None:
+        return 'EMPTY'
+    if dt_type == 'e' or (isinstance(v, str) and v in ('#DIV/0!','#N/A','#VALUE!','#REF!','#NAME?','#NUM!','#NULL!')):
+        return 'E:' + str(v)
+    if isinstance(v, bool):
+        return 'B:1' if v else 'B:0'
+    if isinstance(v, datetime.datetime):
+        if v.hour == 0 and v.minute == 0 and v.second == 0:
+            return 'D:%04d-%02d-%02d' % (v.year, v.month, v.day)
+        return 'D:%04d-%02d-%02dT%02d:%02d:%02d' % (v.year, v.month, v.day, v.hour, v.minute, v.second)
+    if isinstance(v, datetime.date):
+        return 'D:%04d-%02d-%02d' % (v.year, v.month, v.day)
+    if isinstance(v, (int, float)):
+        return fmt_num(v)
+    return 'S:' + str(v).encode('utf-8').hex()
+
+def dump_wb(path, check_cached=False):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        wb = openpyxl.load_workbook(path, data_only=False)
+        wb_v = openpyxl.load_workbook(path, data_only=True) if check_cached else None
+        wb_ro = openpyxl.load_workbook(path, read_only=True)
+        assert wb_ro.sheetnames == wb.sheetnames, 'read_only sheetnames mismatch'
+        wb_ro.close()
+    d1904 = '1' if wb.epoch == oxl_dt.MAC_EPOCH else '0'
+    lines = ['WB d1904=' + d1904]
+    for ws in wb.worksheets:
+        sname = ws.title
+        ws_v = wb_v[sname] if wb_v is not None else None
+        lines.append('SH ' + sname.encode('utf-8').hex())
+        for m in sorted(str(rng) for rng in ws.merged_cells.ranges):
+            lines.append('M ' + m)
+        cells = []
+        for row in ws.iter_rows():
+            for c in row:
+                if c.value is None:
+                    continue
+                cells.append((c.row, c.column, c))
+        cells.sort(key=lambda x: (x[0], x[1]))
+        for _, _, c in cells:
+            if c.data_type == 'f' or (isinstance(c.value, str) and c.value.startswith('=')):
+                ftxt = c.value[1:] if c.value.startswith('=') else c.value
+                if check_cached:
+                    cv = ws_v[c.coordinate]
+                    lines.append('C ' + c.coordinate + ' ' + fmt_val(cv.value, cv.data_type) + ' F:' + ftxt.encode('utf-8').hex())
+                else:
+                    lines.append('C ' + c.coordinate + ' F:' + ftxt.encode('utf-8').hex())
+            else:
+                lines.append('C ' + c.coordinate + ' ' + fmt_val(c.value, c.data_type))
+    return '\\n'.join(lines)
+")
+
+;; Part 2: Direction A generator cases 1..15 (openpyxl -> Alien).
+(def- py-part-2 () -> str
+  "def save_case(out_dir, name, wb):
+    p = os.path.join(out_dir, name + '.xlsx')
+    wb.save(p)
+    open(os.path.join(out_dir, name + '.canon'), 'w', encoding='utf-8').write(dump_wb(p, False))
+
+def gen_part_a(out_dir):
+    # 01 mixed
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Mixed'
+    ws['A1'] = 'Hello'; ws['B1'] = 42; ws['C1'] = -3.14159; ws['D1'] = True; ws['E1'] = False
+    ws['F1'] = datetime.date(2026, 12, 5); ws['G1'] = datetime.datetime(2026, 12, 5, 14, 30, 45)
+    ws['H1'] = '#DIV/0!'; ws['I1'] = '=B1*2'
+    save_case(out_dir, '01_mixed', wb)
+
+    # 02 multi-sheet
+    wb = openpyxl.Workbook(); wb.active.title = 'First'
+    wb.active['A1'] = 10
+    for nm, v in [('Second Sheet', 20), ('Q3_Data', 30), ('Summary', '=First!A1+30'), ('Notes', 'done')]:
+        s = wb.create_sheet(nm); s['A1'] = v
+    save_case(out_dir, '02_multisheet', wb)
+
+    # 03 rich text
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws['A1'] = CellRichText('Hello ', TextBlock(InlineFont(b=True), 'Bold '), TextBlock(InlineFont(i=True), 'World'))
+    ws['A2'] = CellRichText('Part1', TextBlock(InlineFont(b=True), '&Part2'), '<End>')
+    save_case(out_dir, '03_richtext', wb)
+
+    # 04 unicode / emoji
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, txt in enumerate(['café', '日本語テスト', 'שלום עולם', 'مرحبا', '🚀🔥👨‍👩‍👧‍👦', 'Ελληνικά', 'Кириллица'], 1):
+        ws.cell(i, 1, txt)
+    save_case(out_dir, '04_unicode', wb)
+
+    # 05 xml specials
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, txt in enumerate(['<a>&\"\\'\\'\"</a>', 'a & b < c > d', 'line1\\nline2\\tcol', 'close ]]> safe', '&amp;&lt;'], 1):
+        ws.cell(i, 1, txt)
+    save_case(out_dir, '05_xml_specials', wb)
+
+    # 06 whitespace
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, txt in enumerate(['  leading', 'trailing  ', '  both  ', '   ', '\\ttabbed\\t', 'a   b'], 1):
+        ws.cell(i, 1, txt)
+    save_case(out_dir, '06_whitespace', wb)
+
+    # 07 dates 1900
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, d in enumerate([datetime.date(1900,1,1), datetime.date(1900,2,28), datetime.date(1900,3,1),
+                           datetime.date(1970,1,1), datetime.date(2000,2,29), datetime.date(2026,12,5), datetime.date(2099,12,31)], 1):
+        ws.cell(i, 1, d)
+    save_case(out_dir, '07_dates_1900', wb)
+
+    # 08 datetimes
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, d in enumerate([datetime.datetime(2026,1,1,0,0,1), datetime.datetime(2026,6,15,12,0,0),
+                           datetime.datetime(2026,12,5,14,30,45), datetime.datetime(2026,12,31,23,59,59)], 1):
+        ws.cell(i, 1, d)
+    save_case(out_dir, '08_datetimes', wb)
+
+    # 09 1904 epoch
+    wb = openpyxl.Workbook(); wb.epoch = oxl_dt.MAC_EPOCH; ws = wb.active
+    ws['A1'] = datetime.date(1904, 1, 2); ws['A2'] = datetime.date(2026, 12, 5)
+    ws['A3'] = datetime.datetime(2026, 12, 5, 9, 15, 30)
+    save_case(out_dir, '09_epoch_1904', wb)
+
+    # 10 custom numfmt
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws['A1'] = datetime.date(2026, 5, 1); ws['A1'].number_format = 'dd/mm/yyyy'
+    ws['A2'] = 1234.5; ws['A2'].number_format = '\"USD \"#,##0.00'
+    ws['A3'] = 42; ws['A3'].number_format = '#,##0\" days\"'
+    ws['A4'] = -7.25; ws['A4'].number_format = '[Red]0.00'
+    save_case(out_dir, '10_custom_numfmt', wb)
+
+    # 11 numeric edge cases
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, v in enumerate([0, -1, 1, 10**12, -10**12, 0.125, 1e-6, 123456.789, -0.000125], 1):
+        ws.cell(i, 1, v)
+    save_case(out_dir, '11_numbers_edge', wb)
+
+    # 12 all error codes
+    wb = openpyxl.Workbook(); ws = wb.active
+    for i, e in enumerate(['#DIV/0!','#N/A','#VALUE!','#REF!','#NAME?','#NUM!','#NULL!'], 1):
+        ws.cell(i, 1, e)
+    save_case(out_dir, '12_errors', wb)
+
+    # 13 formulas
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Calc'
+    ws['A1'] = 10; ws['A2'] = 20; ws['A3'] = '=SUM(A1:A2)'; ws['A4'] = '=IF(A3>25,\"BIG\",\"SMALL\")'
+    ws['A5'] = '=ROUND(A3/3,2)'; ws['A6'] = '=CONCAT(\"v=\",A3)'
+    save_case(out_dir, '13_formulas', wb)
+
+    # 14 sparse wide coords
+    wb = openpyxl.Workbook(); ws = wb.active
+    for ref, val in [('A1',1),('Z99',2),('AA1',3),('AZ50',4),('BA100',5),('ZZ500','far'),('AAA1000',True)]:
+        ws[ref] = val
+    save_case(out_dir, '14_sparse_wide', wb)
+
+    # 15 wide 100 columns
+    wb = openpyxl.Workbook(); ws = wb.active
+    for c in range(1, 101):
+        ws.cell(1, c, c * 10)
+    save_case(out_dir, '15_wide_cols_100', wb)
+")
+
+;; Part 3: Direction A generator cases 16..28 (including sharedStrings.xml, write_only, financial eval, implicit r).
+(def- py-part-3 () -> str
+  "def gen_part_b(out_dir):
+    # 16 empty sheets
+    wb = openpyxl.Workbook(); wb.active.title = 'Blank1'; wb.create_sheet('Blank2'); s3 = wb.create_sheet('NonEmpty'); s3['B2'] = 7
+    save_case(out_dir, '16_empty_sheet', wb)
+
+    # 17 merges
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws['A1'] = 'Title'; ws.merge_cells('A1:D1'); ws['A3'] = 'Block'; ws.merge_cells('A3:B5'); ws.merge_cells('E2:F2')
+    save_case(out_dir, '17_merges', wb)
+
+    # 18 write_only streaming writer
+    wb = openpyxl.Workbook(write_only=True); ws = wb.create_sheet('Stream')
+    for r in range(1, 51):
+        ws.append([r, 'row-' + str(r % 7), r * 1.25, (r % 2) == 0, datetime.date(2026, 1, 1) + datetime.timedelta(days=r)])
+    save_case(out_dir, '18_write_only', wb)
+
+    # 19 explicit sharedStrings.xml with <t>, rich <r><t>, and <rPh> phonetic runs
+    p19 = os.path.join(out_dir, '19_shared_strings_rich.xlsx')
+    with zipfile.ZipFile(p19, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', '<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>')
+        zf.writestr('_rels/.rels', '<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>')
+        zf.writestr('xl/workbook.xml', '<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"SST\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>')
+        zf.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>')
+        zf.writestr('xl/sharedStrings.xml', '<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"3\" uniqueCount=\"3\"><si><t>Plain</t></si><si><t xml:space=\"preserve\">  Spaces  </t></si><si><r><t xml:space=\"preserve\">Rich </t></r><r><rPr><b/></rPr><t>Text</t></r><rPh sb=\"0\" eb=\"1\"><t>IGNORE</t></rPh></si></sst>')
+        zf.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"s\"><v>2</v></c></row></sheetData></worksheet>')
+    open(os.path.join(out_dir, '19_shared_strings_rich.canon'), 'w', encoding='utf-8').write(dump_wb(p19, False))
+
+    # 20 repeated 500 rows
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Table500'
+    cats = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon']
+    for r in range(1, 501):
+        ws.cell(r, 1, r); ws.cell(r, 2, cats[r % 5]); ws.cell(r, 3, round(r * 0.37, 2))
+        ws.cell(r, 4, (r % 3) == 0); ws.cell(r, 5, datetime.date(2026, 1, 1) + datetime.timedelta(days=r % 300))
+    save_case(out_dir, '20_repeated_500rows', wb)
+
+    # 21 single cell
+    wb = openpyxl.Workbook(); wb.active['A1'] = 'only'
+    save_case(out_dir, '21_single_cell', wb)
+
+    # 22 bool matrix
+    wb = openpyxl.Workbook(); ws = wb.active
+    for r in range(1, 11):
+        for c in range(1, 11):
+            ws.cell(r, c, ((r + c) % 2) == 0)
+    save_case(out_dir, '22_bool_matrix', wb)
+
+    # 23 financial table with formulas
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Ledger'
+    ws.append(['Dept', 'Qty', 'Price', 'Total'])
+    for i in range(1, 21):
+        ws.append(['D' + str(i % 4), i * 3, round(10.5 + i * 0.25, 2), '=B%d*C%d' % (i+1, i+1)])
+    ws['D22'] = '=SUM(D2:D21)'; ws['D23'] = '=AVERAGE(D2:D21)'
+    save_case(out_dir, '23_financial_eval', wb)
+
+    # 24 sparse rows
+    wb = openpyxl.Workbook(); ws = wb.active
+    for r in [1, 5, 100, 2500, 10000]:
+        ws.cell(r, 1, r); ws.cell(r, 3, 'r=' + str(r))
+    save_case(out_dir, '24_sparse_rows', wb)
+
+    # 25 long strings
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws['A1'] = ('Hello & <World> 🚀 ' * 200)
+    ws['A2'] = '  ' + ('xyz123' * 500) + '  '
+    save_case(out_dir, '25_long_strings', wb)
+
+    # 26 styles heavy
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws['A1'] = 'Bold'; ws['A1'].font = openpyxl.styles.Font(bold=True)
+    ws['A2'] = 1234.56; ws['A2'].number_format = '$#,##0.00'
+    ws['A3'] = 0.425; ws['A3'].number_format = '0.00%'
+    ws['A4'] = datetime.date(2026, 7, 4); ws['A4'].number_format = 'yyyy-mm-dd'
+    save_case(out_dir, '26_styles_heavy', wb)
+
+    # 27 special sheet names
+    wb = openpyxl.Workbook(); wb.active.title = 'Q1 & Q2'; wb.active['A1'] = 1
+    for nm in ['Sales (2026)', \"O'Brien\", 'Data_v2']:
+        s = wb.create_sheet(nm); s['A1'] = nm
+    save_case(out_dir, '27_special_sheet_names', wb)
+
+    # 28 implicit omitted r attributes
+    p28 = os.path.join(out_dir, '28_implicit_rc.xlsx')
+    with zipfile.ZipFile(p28, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', '<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>')
+        zf.writestr('_rels/.rels', '<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>')
+        zf.writestr('xl/workbook.xml', '<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Implicit\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>')
+        zf.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>')
+        zf.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row><c><v>10</v></c><c><v>20</v></c><c t=\"b\"><v>1</v></c></row><row><c t=\"inlineStr\"><is><t>ok</t></is></c><c><v>-5.5</v></c></row></sheetData></worksheet>')
+    open(os.path.join(out_dir, '28_implicit_rc.canon'), 'w', encoding='utf-8').write(dump_wb(p28, False))
+
+    # 29 real openpyxl chartsheet + BarChart alongside worksheet (M5)
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Sales'
+    ws['A1'] = 'Item'; ws['B1'] = 'Val'; ws['A2'] = 'X'; ws['B2'] = 100
+    cs = wb.create_chartsheet(title='ChartView')
+    ch = openpyxl.chart.BarChart()
+    ch.add_data(openpyxl.chart.Reference(ws, min_col=2, min_row=1, max_row=2), titles_from_data=True)
+    cs.add_chart(ch)
+    save_case(out_dir, '29_chartsheet', wb)
+")
+
+;; Part 4: CLI entrypoint for gen (Direction A) and verify (Direction B, 0 warnings enforced).
+(def- py-part-4 () -> str
+  "def verify_alien(out_dir):
+    files = sorted(f for f in os.listdir(out_dir) if f.endswith('.xlsx'))
+    assert len(files) >= 20, 'expected >= 20 Alien-written workbooks'
+    for f in files:
+        base = f[:-5]
+        got = dump_wb(os.path.join(out_dir, f), True)
+        exp = open(os.path.join(out_dir, base + '.canon'), 'r', encoding='utf-8').read()
+        if got != exp:
+            sys.stderr.write('MISMATCH on ' + f + '\\nGOT:\\n' + got[:600] + '\\nEXP:\\n' + exp[:600] + '\\n')
+            sys.exit(1)
+    print('PY_VERIFY_OK count=' + str(len(files)))
+
+if __name__ == '__main__':
+    mode, d = sys.argv[1], sys.argv[2]
+    os.makedirs(d, exist_ok=True)
+    if mode == 'gen':
+        gen_part_a(d); gen_part_b(d)
+        cnt = len([f for f in os.listdir(d) if f.endswith('.xlsx')])
+        print('PY_GEN_OK count=' + str(cnt))
+    elif mode == 'verify':
+        verify_alien(d)
+    else:
+        sys.exit(2)
+")
+
+;; ---------------------------------------------------------------------------
+;; Direction A verification: read all 28 openpyxl-generated workbooks in Alien
+;; ---------------------------------------------------------------------------
+
+;; List of all 29 Direction A oracle fixture base names.
+(def- dir-a-names () -> (list str)
+  (list "01_mixed" "02_multisheet" "03_richtext" "04_unicode" "05_xml_specials" "06_whitespace"
+        "07_dates_1900" "08_datetimes" "09_epoch_1904" "10_custom_numfmt" "11_numbers_edge" "12_errors"
+        "13_formulas" "14_sparse_wide" "15_wide_cols_100" "16_empty_sheet" "17_merges" "18_write_only"
+        "19_shared_strings_rich" "20_repeated_500rows" "21_single_cell" "22_bool_matrix" "23_financial_eval"
+        "24_sparse_rows" "25_long_strings" "26_styles_heavy" "27_special_sheet_names" "28_implicit_rc"
+        "29_chartsheet"))
+
+;; Verify one openpyxl-generated workbook in Alien against its canonical .canon dump.
+(def- verify-one-dir-a ((dir str) (name str)) -> bool (!io !fs-ro)
+  (let* ((raw (read-file (sh/path-join dir (cat name ".xlsx"))))
+         (exp (read-file (sh/path-join dir (cat name ".canon")))))
+    (match (xlsx/xlsx-open raw)
+      ((r/Err e) (error (cat "ORACLE DIR-A OPEN FAIL " name ": " e)))
+      ((r/Ok wb)
+       (let ((got (dump-workbook wb nil)))
+         (if (equal got exp) t
+           (error (cat "ORACLE DIR-A MISMATCH " name "\nGOT:\n" (sub got 0 (if (fx< (len got) 500) (len got) 500))
+                       "\nEXP:\n" (sub exp 0 (if (fx< (len exp) 500) (len exp) 500))))))))))
+
+;; Verify all Direction A workbooks plus formula evaluation accuracy on 23_financial_eval.xlsx.
+(def- verify-dir-a-loop ((dir str) (xs (list str))) -> bool (!io !fs-ro)
+  (cond
+    ((null xs)
+     (let* ((raw (read-file (sh/path-join dir "23_financial_eval.xlsx")))
+            (wb (match (xlsx/xlsx-open raw) ((r/Ok w) w) ((r/Err e) (error e))))
+            (ev (match (xf/xlsx-eval-workbook wb) ((r/Ok w) w) ((r/Err e) (error e)))))
+       ;; sum_{i=1..20} (3*i)*(10.5 + 0.25*i) = 3*(10.5*210 + 0.25*2870) = 3*(2205 + 717.5) = 8767.5
+       (match (xlsx/xlsx-cell ev "Ledger" "D22")
+         ((r/Ok c)
+          (match (xt/xlsxcell-val c)
+            ((xt/XNum x) (if (xt/xlsx-f64-le? (xt/xlsx-f64-abs (f64- x 8767.5)) 1e-6) t
+                           (error (cat "ORACLE FINANCIAL SUM MISMATCH: " (xt/xlsx-format-f64 x)))))
+            (_ (error "ORACLE FINANCIAL SUM NON-NUM"))))
+         ((r/Err e) (error e)))))
+    ((verify-one-dir-a dir (car xs)) (verify-dir-a-loop dir (cdr xs)))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Direction B generation: 22 diverse workbooks written by Alien for openpyxl verification
+;; ---------------------------------------------------------------------------
+
+;; Write one Alien workbook + its canonical expected dump into dir using opts.
+(def- emit-dir-b-one ((dir str) (name str) (wb xt/XlsxWorkbook) (opts xw/XlsxWriteOpts)) -> bool !fs
+  (let* ((bytes (match (xw/xlsx-write-opts wb opts) ((r/Ok b) b) ((r/Err e) (error (cat "WRITE FAIL " name ": " e)))))
+         (canon (dump-workbook wb t))
+         (_w1 (bytes-write-file bytes (sh/path-join dir (cat name ".xlsx")) 420))
+         (_w2 (write-file (sh/path-join dir (cat name ".canon")) canon)))
+    t))
+
+;; Build a 100-row numeric/string/date/formula table for Direction B stress fixture.
+(def- build-b-rows ((r i64) (n i64) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
+  (if (fx> r n) (apply vec (reverse acc))
+    (let* ((cat-s (cond ((fx= (fxmod r 3) 0) "Alpha") ((fx= (fxmod r 3) 1) "Beta") (t "Gamma")))
+           (c1 (xw/xlsx-num-cell r 1 (f64 r)))
+           (c2 (xw/xlsx-str-cell r 2 cat-s))
+           (c3 (xw/xlsx-num-cell r 3 (f64* (f64 r) 1.5)))
+           (c4 (xw/xlsx-bool-cell r 4 (fx= (fxmod r 2) 0)))
+           (c5 (xw/xlsx-date-cell r 5 (f64+ 46023.0 (f64 r))))
+           (c6 (xw/xlsx-formula-cell r 6 (cat "A" (str r) "*C" (str r)) (xt/XEmpty))))
+      (build-b-rows (fx+ r 1) n (cons c6 (cons c5 (cons c4 (cons c3 (cons c2 (cons c1 acc))))))))))
+
+;; Build a wide 60-column single-row cell vector (A1..BH1).
+(def- build-b-wide ((c i64) (n i64) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
+  (if (fx> c n) (apply vec (reverse acc))
+    (build-b-wide (fx+ c 1) n (cons (xw/xlsx-num-cell 1 c (f64 (fx* c 7))) acc))))
+
+;; Helper to build a single-sheet workbook or raise on invalid test construction.
+(def- mk-wb ((sheets (list xt/XlsxSheet)) (d1904 bool)) -> xt/XlsxWorkbook
+  (match (xw/xlsx-make-workbook-1904 sheets d1904) ((r/Ok w) w) ((r/Err e) (error e))))
+
+;; Evaluate workbook formulas or raise on test construction error.
+(def- eval-wb ((wb xt/XlsxWorkbook)) -> xt/XlsxWorkbook
+  (match (xf/xlsx-eval-workbook wb) ((r/Ok w) w) ((r/Err e) (error e))))
+
+;; Generate Direction B cases 01..11 (Alien -> openpyxl).
+(def- gen-dir-b-part1 ((dir str)) -> bool !fs
+  (let ((def-o (xw/xlsx-default-write-opts))
+        (inl-o (xw/make-xlsxwriteopts 1 nil))
+        (lvl6-o (xw/make-xlsxwriteopts 6 t))
+        (raw-o (xw/make-xlsxwriteopts 0 t)))
+    (and
+      (emit-dir-b-one dir "b01_basic"
+        (mk-wb (list (xw/xlsx-make-sheet "Basic" (vec (xw/xlsx-str-cell 1 1 "Hello") (xw/xlsx-num-cell 1 2 42.0) (xw/xlsx-bool-cell 1 3 t)) nil)) nil) def-o)
+      (emit-dir-b-one dir "b02_inline_str"
+        (mk-wb (list (xw/xlsx-make-sheet "Inline" (vec (xw/xlsx-str-cell 1 1 "Alpha") (xw/xlsx-str-cell 1 2 "  spaced  ") (xw/xlsx-str-cell 2 1 "Alpha")) nil)) nil) inl-o)
+      (emit-dir-b-one dir "b03_stored_zip"
+        (mk-wb (list (xw/xlsx-make-sheet "Stored" (vec (xw/xlsx-num-cell 1 1 99.0) (xw/xlsx-str-cell 1 2 "zero-deflate")) nil)) nil) raw-o)
+      (emit-dir-b-one dir "b04_level6"
+        (mk-wb (list (xw/xlsx-make-sheet "Lvl6" (vec (xw/xlsx-str-cell 1 1 "compressed") (xw/xlsx-num-cell 2 2 -123.456)) nil)) nil) lvl6-o)
+      (emit-dir-b-one dir "b05_unicode"
+        (mk-wb (list (xw/xlsx-make-sheet "UTF8"
+                       (vec (xw/xlsx-str-cell 1 1 "café 🚀") (xw/xlsx-str-cell 2 1 "日本語")
+                            (xw/xlsx-str-cell 3 1 "שלום") (xw/xlsx-str-cell 4 1 "👨‍👩‍👧‍👦")) nil)) nil) def-o)
+      (emit-dir-b-one dir "b06_xml_specials"
+        (mk-wb (list (xw/xlsx-make-sheet "Esc"
+                       (vec (xw/xlsx-str-cell 1 1 "<tag>&\"'value'\"") (xw/xlsx-str-cell 2 1 "line1\nline2\ttab")
+                            (xw/xlsx-str-cell 3 1 "]]> safe")) nil)) nil) def-o)
+      (emit-dir-b-one dir "b07_whitespace"
+        (mk-wb (list (xw/xlsx-make-sheet "WS"
+                       (vec (xw/xlsx-str-cell 1 1 "  lead") (xw/xlsx-str-cell 2 1 "trail  ")
+                            (xw/xlsx-str-cell 3 1 "   ") (xw/xlsx-str-cell 4 1 "  both  ")) nil)) nil) def-o)
+      (emit-dir-b-one dir "b08_dates_1900"
+        (mk-wb (list (xw/xlsx-make-sheet "Dates"
+                       (vec (xw/xlsx-date-cell 1 1 1.0) (xw/xlsx-date-cell 2 1 59.0) (xw/xlsx-date-cell 3 1 61.0)
+                            (xw/xlsx-date-cell 4 1 46361.0) (xw/xlsx-date-cell 5 1 46361.6046875)) nil)) nil) def-o)
+      (emit-dir-b-one dir "b09_epoch_1904"
+        (mk-wb (list (xw/xlsx-make-sheet "Mac1904"
+                       (vec (xw/xlsx-date-cell 1 1 1.0) (xw/xlsx-date-cell 2 1 44899.0)
+                            (xw/xlsx-date-cell 3 1 44899.5)) nil)) t) def-o)
+      (emit-dir-b-one dir "b10_booleans"
+        (mk-wb (list (xw/xlsx-make-sheet "Bools"
+                       (vec (xw/xlsx-bool-cell 1 1 t) (xw/xlsx-bool-cell 1 2 nil)
+                            (xw/xlsx-bool-cell 2 1 nil) (xw/xlsx-bool-cell 2 2 t)) nil)) nil) def-o)
+      (emit-dir-b-one dir "b11_errors"
+        (mk-wb (list (xw/xlsx-make-sheet "Errs"
+                       (vec (xw/xlsx-err-cell 1 1 "#DIV/0!") (xw/xlsx-err-cell 2 1 "#N/A")
+                            (xw/xlsx-err-cell 3 1 "#VALUE!") (xw/xlsx-err-cell 4 1 "#REF!")
+                            (xw/xlsx-err-cell 5 1 "#NAME?") (xw/xlsx-err-cell 6 1 "#NUM!")
+                            (xw/xlsx-err-cell 7 1 "#NULL!")) nil)) nil) def-o))))
+
+;; Generate Direction B cases 12..22 (Alien -> openpyxl).
+(def- gen-dir-b-part2 ((dir str)) -> bool !fs
+  (let ((def-o (xw/xlsx-default-write-opts)))
+    (and
+      (emit-dir-b-one dir "b12_styles"
+        (mk-wb (list (xw/xlsx-make-sheet "Styles"
+                       (vec (xw/xlsx-styled-cell 1 1 (xt/XStr "BoldHdr") nil (xw/xlsx-style-bold))
+                            (xw/xlsx-styled-cell 2 1 (xt/XNum 1000.0) nil (xw/xlsx-style-int))
+                            (xw/xlsx-styled-cell 3 1 (xt/XNum 12.34) nil (xw/xlsx-style-float))
+                            (xw/xlsx-styled-cell 4 1 (xt/XNum 99.95) nil (xw/xlsx-style-currency))
+                            (xw/xlsx-styled-cell 5 1 (xt/XNum 0.125) nil (xw/xlsx-style-percent))
+                            (xw/xlsx-styled-cell 6 1 (xt/XNum 500.0) nil (xw/xlsx-style-bold-currency))) nil)) nil) def-o)
+      (emit-dir-b-one dir "b13_formulas_eval"
+        (eval-wb (mk-wb (list (xw/xlsx-make-sheet "Calc"
+                                (vec (xw/xlsx-num-cell 1 1 10.0) (xw/xlsx-num-cell 1 2 25.0)
+                                     (xw/xlsx-formula-cell 1 3 "A1+B1" (xt/XEmpty))
+                                     (xw/xlsx-formula-cell 2 1 "IF(C1>30,\"YES\",\"NO\")" (xt/XEmpty))
+                                     (xw/xlsx-formula-cell 2 2 "C1>30" (xt/XEmpty))
+                                     (xw/xlsx-formula-cell 2 3 "ROUND(B1/3,2)" (xt/XEmpty))) nil)) nil)) def-o)
+      (emit-dir-b-one dir "b14_multisheet_dag"
+        (eval-wb (mk-wb (list (xw/xlsx-make-sheet "Inputs" (vec (xw/xlsx-num-cell 1 1 100.0) (xw/xlsx-num-cell 2 1 200.0)) nil)
+                              (xw/xlsx-make-sheet "Q1 & Q2" (vec (xw/xlsx-formula-cell 1 1 "SUM(Inputs!A1:A2)" (xt/XEmpty))) nil)
+                              (xw/xlsx-make-sheet "Report" (vec (xw/xlsx-formula-cell 1 1 "'Q1 & Q2'!A1 * 1.1" (xt/XEmpty))) nil)) nil)) def-o)
+      (emit-dir-b-one dir "b15_merges"
+        (mk-wb (list (xw/xlsx-make-sheet "Merges"
+                       (vec (xw/xlsx-str-cell 1 1 "Banner") (xw/xlsx-num-cell 3 1 7.0))
+                       (list (xt/make-xlsxrange 1 1 1 4) (xt/make-xlsxrange 3 1 5 2)))) nil) def-o)
+      (emit-dir-b-one dir "b16_empty_sheet"
+        (mk-wb (list (xw/xlsx-make-sheet "EmptyA" (vec) nil)
+                     (xw/xlsx-make-sheet "Populated" (vec (xw/xlsx-num-cell 2 2 5.0)) nil)
+                     (xw/xlsx-make-sheet "EmptyB" (vec) nil)) nil) def-o)
+      (emit-dir-b-one dir "b17_sparse_wide"
+        (mk-wb (list (xw/xlsx-make-sheet "Sparse"
+                       (vec (xw/xlsx-num-cell 1 1 1.0) (xw/xlsx-str-cell 10 27 "AA10")
+                            (xw/xlsx-num-cell 50 52 52.0) (xw/xlsx-bool-cell 200 702 t)) nil)) nil) def-o)
+      (emit-dir-b-one dir "b18_wide_60cols"
+        (mk-wb (list (xw/xlsx-make-sheet "Wide60" (build-b-wide 1 60 nil) nil)) nil) def-o)
+      (emit-dir-b-one dir "b19_table_100rows"
+        (eval-wb (mk-wb (list (xw/xlsx-make-sheet "Rows100" (build-b-rows 1 100 nil) nil)) nil)) def-o)
+      (emit-dir-b-one dir "b20_dense_helper"
+        (mk-wb (list (xw/xlsx-make-sheet-from-rows "Dense"
+                       (list (list (xt/XStr "k") (xt/XStr "v"))
+                             (list (xt/XStr "a") (xt/XNum 1.0))
+                             (list (xt/XEmpty) (xt/XBool t))))) nil) def-o)
+      (emit-dir-b-one dir "b21_special_names"
+        (mk-wb (list (xw/xlsx-make-sheet "O'Brien & Co" (vec (xw/xlsx-str-cell 1 1 "ok")) nil)
+                     (xw/xlsx-make-sheet "Sales (2026)" (vec (xw/xlsx-num-cell 1 1 2026.0)) nil)) nil) def-o)
+      (emit-dir-b-one dir "b22_lookup_eval"
+        (eval-wb (mk-wb (list (xw/xlsx-make-sheet "Lookup"
+                                (vec (xw/xlsx-str-cell 1 1 "A") (xw/xlsx-num-cell 1 2 10.0)
+                                     (xw/xlsx-str-cell 2 1 "B") (xw/xlsx-num-cell 2 2 20.0)
+                                     (xw/xlsx-str-cell 3 1 "C") (xw/xlsx-num-cell 3 2 30.0)
+                                     (xw/xlsx-formula-cell 4 1 "VLOOKUP(\"B\",A1:B3,2,FALSE)" (xt/XEmpty))
+                                     (xw/xlsx-formula-cell 4 2 "SUMIF(B1:B3,\">10\")" (xt/XEmpty))
+                                     (xw/xlsx-formula-cell 4 3 "COUNTIF(A1:A3,\"<>A\")" (xt/XEmpty))) nil)) nil)) def-o))))
+
+;; Run bidirectional oracle (28 openpyxl->Alien + 22 Alien->openpyxl, 0 warnings); [SKIP] if openpyxl unavailable.
+(def main () -> str (!io !fs !exec)
+  (let ((py (find-python)))
+    (if (null py)
+      (progn (print "[SKIP] exp_xlsx_oracle: python3 not found") "XLSX_ORACLE_SKIP")
+      (let ((probe (sh/exec-cmd (list py "-c" "import openpyxl") "")))
+        (if (not (fx= (at probe 0) 0))
+          (progn (print "[SKIP] exp_xlsx_oracle: python3 openpyxl not importable") "XLSX_ORACLE_SKIP")
+          (let ((td (sh/mktemp-dir "xlsx_oracle")))
+            (if (null td) (error "failed to create temp dir")
+              (let* ((script (sh/path-join td "oracle.py"))
+                     (dir-a (sh/path-join td "dir_a"))
+                     (dir-b (sh/path-join td "dir_b"))
+                     (_ws (write-file script (oracle-py-src)))
+                     (ga (sh/exec-cmd (list py script "gen" dir-a) ""))
+                     (_ca (if (fx= (at ga 0) 0) t
+                            (progn (sh/rm-rf td) (error (cat "openpyxl gen failed: " (at ga 1) (at ga 2))))))
+                     (_va (verify-dir-a-loop dir-a (dir-a-names)))
+                     (_md (sh/exec-cmd (list "mkdir" "-p" dir-b) ""))
+                     (_gb1 (gen-dir-b-part1 dir-b))
+                     (_gb2 (gen-dir-b-part2 dir-b))
+                     (vb (sh/exec-cmd (list py script "verify" dir-b) ""))
+                     (_rm (sh/rm-rf td)))
+                (if (not (fx= (at vb 0) 0))
+                  (error (cat "openpyxl verify failed: " (at vb 1) (at vb 2)))
+                  (progn
+                    (print (cat "XLSX_ORACLE_OK openpyxl_to_alien=29 alien_to_openpyxl=22 warnings=0"))
+                    "XLSX_ORACLE_OK"))))))))))

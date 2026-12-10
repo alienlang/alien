@@ -1,0 +1,725 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_kvm_test.aln -- End-to-end hardening and functional test suite for the AlienOS K1 /dev/kvm benchmark.
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_kvm_test.aln [--require-kvm] [WORKDIR]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one test verdict line and return pass or fail.
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Print one skipped check with its missing host prerequisite.
+(def- skip ((name str) (why str)) -> sym !io
+  (progn
+    (print (cat "[SKIP] " name ": " why))
+    'skip))
+
+;; Print one host-CPU-feature skipped check that --require-kvm tolerates (a pre-UMIP KVM host).
+(def- skip-host ((name str) (why str)) -> sym !io
+  (progn
+    (print (cat "[SKIP] " name ": " why))
+    'skip-host))
+
+;; Count status symbols equal to want.
+(def- tally ((xs (list sym)) (want sym)) -> i64
+  (cond
+    ((null xs) 0)
+    ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want)))
+    (t (tally (cdr xs) want))))
+
+;; First line of out containing needle, or "".
+(def- line-with ((out str) (needle str)) -> str
+  (line-with-loop (s/split-lines out) needle))
+
+;; Tail-recursive line search helper for line-with.
+(def- line-with-loop ((lines (list str)) (needle str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) needle) (car lines))
+    (t (line-with-loop (cdr lines) needle))))
+
+;; Whitespace-delimited value of key= in line, or "".
+(def- field ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (fx< i 0) ""
+      (let* ((b (fx+ i (len pat)))
+             (e (string-find padded " " b)))
+        (sub padded b (if (fx< e 0) (len padded) e))))))
+
+;; Unsigned integer field key= of line, or -1 when missing or malformed.
+(def- ifield ((line str) (key str)) -> i64
+  (let ((v (s/parse-uint (field line key))))
+    (if (null v) -1 v)))
+
+;; Unsigned 16-bit little-endian integer at off.
+(def- u16-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+
+;; Unsigned 32-bit little-endian integer at off.
+(def- u32-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off)
+       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
+            (fx+ (fxshl (byte buf (fx+ off 2)) 16)
+                 (fxshl (byte buf (fx+ off 3)) 24)))))
+
+;; Unsigned 64-bit little-endian integer at off.
+(def- u64-le ((buf str) (off i64)) -> int
+  (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
+
+;; Replace bytes in buf starting at off without changing its length.
+(def- patch-bytes ((buf str) (off i64) (rep str)) -> str
+  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+;; Apply a list of (offset . replacement-bytes) patches in order.
+(def- patch-all ((buf str) (ps (list pair))) -> str
+  (if (null ps) buf (patch-all (patch-bytes buf (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+;; Byte offset of the want-th program header of type tag, or -1.
+(def- find-phdr ((buf str) (phoff i64) (i i64) (n i64) (tag i64) (want i64)) -> i64
+  (if (fx>= i n) -1
+    (let ((off (fx+ phoff (fx* i 56))))
+      (if (fx= (u32-le buf off) tag)
+        (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
+        (find-phdr buf phoff (fx+ i 1) n tag want)))))
+
+;; File offset of the record of the section named `want` (via bounded section headers), or -1.
+(def- find-section ((buf str) (want str)) -> i64
+  (let* ((shoff (u32-le buf 40)) (shnum (u16-le buf 60)) (shstr (u16-le buf 62)))
+    (if (or (fx= shnum 0) (fx>= shstr shnum) (fx> (fx+ shoff (fx* shnum 64)) (len buf))) -1
+      (find-section-loop buf shoff 0 shnum (u32-le buf (fx+ (fx+ shoff (fx* shstr 64)) 24)) want))))
+
+;; Tail-recursive scan of section headers comparing NUL-terminated names in .shstrtab.
+(def- find-section-loop ((buf str) (shoff i64) (i i64) (n i64) (stroff i64) (want str)) -> i64
+  (if (fx>= i n) -1
+    (let* ((sh (fx+ shoff (fx* i 64)))
+           (name-at (fx+ stroff (u32-le buf sh))))
+      (if (and (fx<= (fx+ name-at (fx+ (len want) 1)) (len buf)) (equal (sub buf name-at (fx+ name-at (len want))) want)
+               (fx= (byte buf (fx+ name-at (len want))) 0))
+        (u32-le buf (fx+ sh 24))
+        (find-section-loop buf shoff (fx+ i 1) n stroff want)))))
+
+;; File offset of the section-name string table (0 when the section headers are absent or out of range).
+(def- shstrtab-off ((buf str)) -> i64
+  (let* ((shoff (u32-le buf 40)) (shnum (u16-le buf 60)) (shstr (u16-le buf 62)))
+    (if (or (fx= shnum 0) (fx>= shstr shnum) (fx> (fx+ shoff (fx* shnum 64)) (len buf))) 0
+      (u32-le buf (fx+ (fx+ shoff (fx* shstr 64)) 24)))))
+
+;; Check whether /dev/kvm exists and can be opened read-write on this host.
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+;; Check whether host /proc/cpuinfo advertises a CPU flag (such as umip).
+(def- host-cpu-flag-p ((flag str)) -> bool !fs-ro
+  (if (not (sh/file-p "/proc/cpuinfo")) nil
+    (let ((ln (line-with (read-file "/proc/cpuinfo") "flags")))
+      (and (fx> (len ln) 0) (not (null (member flag (s/split-ws ln))))))))
+
+;; First CPU of this process's affinity mask (Cpus_allowed_list), as a decimal string; "0" when unknown.
+(def- first-cpu () -> str !fs-ro
+  (let* ((ln (if (sh/file-p "/proc/self/status") (line-with (read-file "/proc/self/status") "Cpus_allowed_list:") ""))
+         (rest (s/trim (sub ln (if (fx< (len ln) 18) (len ln) 18) (len ln))))
+         (stop (first-non-digit rest 0)))
+    (if (fx= stop 0) "0" (sub rest 0 stop))))
+
+;; Index of the first non-decimal byte of s at or after i.
+(def- first-non-digit ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) i (first-non-digit s (fx+ i 1))))
+
+;; Build the gated K1 image and VMM via kvm_build.aln, returning #(ok stdout stderr).
+(def- run-k1-build ((work str)) -> (vec any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 900 nil
+             (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/kvm/kvm_build.aln" work) nil)))
+    (vec (fx= (at r 0) 0) (at r 1) (at r 2))))
+
+;; Run kvm_build.aln --check-mir on a fixture directory with an optional verifier override.
+(def- run-mir-gate ((dir str) (verifier str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 300 nil
+    (append (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/kvm/kvm_build.aln" "--check-mir" dir)
+            (if (fx= (len verifier) 0) nil (list verifier)))
+    nil))
+
+;; Verify both emitted 28-routine MIR dumps directly with build/alien-ir-verify --strict-unpriv.
+(def- check-direct-mir ((work str)) -> (list sym) (!fs-ro !exec !io)
+  (let* ((v "./build/alien-ir-verify")
+         (rx (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--air-file" (cat work "/aos-x64.mir")) ""))
+         (ra (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--air-file" (cat work "/aos-a64.mir")) ""))
+         (ox (s/trim (cat (at rx 1) (at rx 2))))
+         (oa (s/trim (cat (at ra 1) (at ra 2)))))
+    (list
+      (report (and (fx= (at rx 0) 0) (s/contains ox "IR-VERIFY PASS") (s/contains ox " mir_fns=28 "))
+              "x86-64 emitted MIR --strict-unpriv (28/28 K1 routines)" ox)
+      (report (and (fx= (at ra 0) 0) (s/contains oa "IR-VERIFY PASS") (s/contains oa " mir_fns=28 "))
+              "AArch64 emitted MIR --strict-unpriv (28/28 K1 routines)" oa))))
+
+;; Write (or remove, for "") one fixture file.
+(def- put-fixture ((path str) (text str)) -> nil (!fs-ro !fs)
+  (progn
+    (if (fx> (len text) 0) (write-file path text) (if (sys-lstat path) (sys-unlink path)))
+    nil))
+
+;; Write one tampered MIR/wrapper/map/offsets/blob fixture directory for negative MIR-gate testing.
+(def- write-mir-fixture ((work str) (idx i64) (c (list str))) -> str (!fs-ro !fs)
+  (let ((d (cat work "/mir-neg-" (str idx))))
+    (sh/mkdir-p d)
+    (put-fixture (cat d "/aos.S") (nth 0 c))
+    (put-fixture (cat d "/aos.elf.map") (nth 1 c))
+    (put-fixture (cat d "/aos-x64.mir") (nth 2 c))
+    (put-fixture (cat d "/aos-a64.mir") (nth 3 c))
+    (put-fixture (cat d "/offsets.txt") (nth 4 c))
+    (put-fixture (cat d "/aos.elf") (nth 5 c))
+    d))
+
+;; Decimal offset recorded for sym in aos.elf.map, or "".
+(def- map-entry-off ((m str) (sym str)) -> str
+  (let ((parts (s/split-ws (line-with m (cat sym " ")))))
+    (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) "")))
+
+;; One tamper case: (wrapper map x64 a64 offsets blob verifier expected-stderr-substring).
+(def- tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
+  (append (patch-nth base slot text 0) (list "" want)))
+
+;; Copy of xs with element i replaced by v.
+(def- patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
+  (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
+
+;; Build the 17 tampered MIR/wrapper/map/offsets/blob/verifier cases against the real emitted artifacts.
+(def- mir-tamper-cases ((b (list str))) -> (list (list str))
+  (let* ((w (nth 0 b)) (m (nth 1 b)) (x (nth 2 b)) (a (nth 3 b)) (o (nth 4 b)) (blob (nth 5 b))
+         (o0 (map-entry-off m "obj_get_epoch"))
+         (o1 (map-entry-off m "obj_init"))
+         (o1-n (or (s/parse-uint o1) 0))
+         (alias-w (s/replace-all w (cat ".set obj_init, .Lk1_aos_blob + " o1) (cat ".set obj_init, .Lk1_aos_blob + " o0)))
+         (alias-m (s/replace-all m (cat "obj_init " o1) (cat "obj_init " o0)))
+         (swap-m (s/replace-all (s/replace-all m (cat "obj_get_epoch " o0) (cat "obj_get_epoch " o1))
+                                (cat "obj_init " o1) (cat "obj_init " o0)))
+         (drift-m (s/replace-all m (cat "obj_init " o1) (cat "obj_init " (str (fx+ o1-n 4))))))
+    (if (or (equal alias-w w) (equal alias-m m) (fx= (len o0) 0))
+      (list (list w m x a o blob "" "alias-w mutation precondition violated"))
+      (list
+        (tcase b 2 (s/replace-all x "(0 \"xfn_os_alu_check\")" "(0 \"xfn_os_alu_check\")\n(255 0 0)")
+               "K1 x86-64 --strict-unpriv")
+        (tcase b 3 (s/replace-all a "(lbl \"os_alu_check\")" "(lbl \"os_alu_check\")\n(bad_priv_op 0 0)")
+               "K1 AArch64 --strict-unpriv")
+        (tcase b 3 (s/replace-all a "(\"cap_check\" " "(\"cap_checX\" ") "exact 28 K1 routines")
+        (tcase b 2 (s/replace-all x "(\"xfn_cap_check\" " "(\"xfn_cap_checX\" ") "exact 28 K1 routines")
+        (tcase b 2 "" "missing or malformed x86-64 or AArch64 MIR dump")
+        (tcase b 3 (cat a "\n()\n") "missing or malformed x86-64 or AArch64 MIR dump")
+        (list w m x a o blob "/nonexistent/w18-alien-ir-verify" "executable verifier not found")
+        (tcase b 0 (s/replace-all w ".globl obj_init\n" ".globl obj_iniX\n") "wrapper export parity")
+        (tcase b 0 (cat w ".global rogue_leaf\n") "wrapper export parity")
+        (tcase b 0 (s/replace-all w ".set sys_null, .Lk1_aos_blob + " ".set sys_null, .Lk1_aos_blob + 99999999")
+               "wrapper export parity")
+        (tcase b 1 "" "wrapper export parity")
+        (append (list alias-w alias-m x a o blob) (list "" "wrapper export parity"))
+        (tcase b 1 swap-m "wrapper export parity")
+        (tcase b 1 drift-m "wrapper export parity")
+        (tcase b 4 (s/replace-all o "\nend " "\nend 1") "offsets sidecar parity")
+        (tcase b 4 (sub o 0 (len m)) "offsets sidecar parity")
+        (tcase b 5 (sub blob 0 1024) "wrapper export parity")))))
+
+;; Run all tampered MIR cases; "" when every one is rejected with its expected diagnostic.
+(def- run-mir-tamper ((work str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !fs !exec)
+  (if (null cases) ""
+    (let* ((c (car cases))
+           (d (write-mir-fixture work idx c))
+           (r (run-mir-gate d (nth 6 c)))
+           (err (at r 2))
+           (ok (and (fx= (at r 0) 1) (s/contains err "FAIL: MIR gate:") (s/contains err (nth 7 c)))))
+      (if ok (run-mir-tamper work (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " (want \"" (nth 7 c) "\"): rc=" (str (at r 0)) " " (s/trim err))))))
+
+;; Read work/<name> for every name, in order.
+(def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
+  (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
+
+;; Verify the positive MIR gate and the rejection of every tampered MIR/wrapper/map/offsets/verifier case.
+(def- check-mir-gate ((work str) (build-out str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((names (list "/aos.S" "/aos.elf.map" "/aos-x64.mir" "/aos-a64.mir" "/offsets.txt" "/aos.elf"))
+         (base (read-all work names))
+         (pass-ln (line-with build-out "MIR-GATE PASS"))
+         (ctl (run-mir-gate work ""))
+         (cases (mir-tamper-cases base))
+         (n (length cases))
+         (why (if (and (fx= (at ctl 0) 0) (s/contains (at ctl 1) "MIR-GATE PASS"))
+                (run-mir-tamper work cases 0)
+                (cat "positive --check-mir failed: " (at ctl 2)))))
+    (report (and (equal pass-ln "MIR-GATE PASS x64=28/28 a64=28/28 exports=28/28 map=28/28 offsets=ok parity=ok")
+                 (fx= (len why) 0) (fx>= n 12))
+            (cat "K1 MIR gate (28/28 x64 + 28/28 A64 --strict-unpriv, .globl/map/offsets parity, " (str n)
+                 " tamper rejections)")
+            (if (fx= (len why) 0) (cat pass-ln ", " (str n) "/" (str n) " tampered sets rejected") why))))
+
+;; Seed or verify removal of stale regular files in a fixture directory.
+(def- stale-files-p ((dir str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
+  (if (null names) t
+    (let ((p (cat dir "/" (car names))))
+      (and (if seed (progn (write-file p "stale\n") t) (null (sys-lstat p)))
+           (stale-files-p dir (cdr names) seed)))))
+
+;; kvm_build.aln must fail closed on a directory blocker while still removing stale files and dangling symlinks.
+(def- check-stale-cleanup ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((dir (cat work "/stale-check"))
+         (names (list "aos-x64.mir" "aos-a64.mir" "aos.elf" "aos.elf.map" "kvm_os_bench" "kvm_emit"))
+         (blocker (cat dir "/offsets.txt"))
+         (dangling (cat dir "/aos.S")))
+    (cond
+      ((not (and (sh/mkdir-p blocker) (stale-files-p dir names t)))
+       (report nil "kvm_build.aln stale-artifact cleanup" "failed to seed stale fixture"))
+      ((not (fx= (at (sh/exec-timeout 10 nil (list "ln" "-s" "/nonexistent-w18-target" dangling) "") 0) 0))
+       (report nil "kvm_build.aln stale-artifact cleanup" "failed to seed dangling symlink"))
+      (t
+       (let* ((r (sh/exec-timeout 120 nil
+                   (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/kvm/kvm_build.aln" dir) nil))
+              (ok (and (fx= (at r 0) 1) (s/contains (at r 2) "cannot remove stale build output")
+                       (stale-files-p dir names nil) (null (sys-lstat dangling)) (sh/dir-p blocker))))
+         (report ok "kvm_build.aln stale-artifact cleanup (regular files + dangling symlink + blocker)"
+                 (if ok "failed closed with zero surviving stale files" (s/trim (at r 2)))))))))
+
+;; Compile and run kvm_policy_test.c, and prove it refuses to compile under -DNDEBUG.
+(def- check-policy-unit ((work str) (gcc str)) -> (list sym) (!fs-ro !exec !io)
+  (let* ((bin (cat work "/kvm_policy_test"))
+         (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-I" "bench/alien_os/kvm"
+                      "bench/alien_os/kvm/kvm_policy_test.c"))
+         (b (sh/exec-timeout 60 nil (append flags (list "-o" bin)) nil))
+         (r (if (fx= (at b 0) 0) (sh/exec-timeout 20 nil (list bin) nil) (vec 1 "" (at b 2))))
+         (nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-o" (cat bin "-ndebug"))) nil))
+         (nd-ok (and (not (fx= (at nd 0) 0)) (s/contains (at nd 2) "must not be built with NDEBUG"))))
+    (list
+      (report (and (fx= (at r 0) 0) (s/contains (at r 1) "K1-POLICY-UNIT PASS"))
+              "K1 host policy unit tests (kvm_policy_test.c: I/O port, payload bounds, CLI, page math)"
+              (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2))))
+      (report nd-ok "K1 policy unit test refuses -DNDEBUG builds"
+              (if nd-ok "#error under -DNDEBUG" (cat "rc=" (str (at nd 0)) " " (s/trim (at nd 2))))))))
+
+;; Link the emitted aos.S export wrapper with kvm_aos_link_test.c and call the routines through their symbols.
+(def- check-aos-link ((work str) (gcc str)) -> sym (!fs-ro !exec !io)
+  (let* ((src (or (sh/realpath-existing "bench/alien_os/kvm/kvm_aos_link_test.c") ""))
+         (b (sh/exec-in-dir work nil
+              (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie" src "aos.S" "-o" "kvm_aos_link_test")
+              nil))
+         (r (if (fx= (at b 0) 0)
+              (sh/exec-timeout 20 nil (list (cat work "/kvm_aos_link_test") (cat work "/aos.elf.map")) nil)
+              (vec 1 "" (at b 2)))))
+    (report (and (fx= (at r 0) 0) (s/contains (at r 1) "K1-AOS-LINK PASS exports=28/28"))
+            "K1 aos.S export wrapper links and binds 28/28 routines at their map offsets (kvm_aos_link_test.c)"
+            (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Shared VMM invocation context: #(vmm aos-elf offsets cpu).
+(def- vmm-argv ((ctx (vec str)) (opts (list str)) (tail (list str))) -> (list str)
+  (append (cons (at ctx 0) opts) (append (list (at ctx 1) (at ctx 2)) tail)))
+
+;; KVM-only mode argv ending in CPU.
+(def- mode-argv ((ctx (vec str)) (opts (list str))) -> (list str)
+  (vmm-argv ctx opts (list (at ctx 3))))
+
+;; Patch helper relocating one PT_LOAD header to identity address va with file offset off and memsz msz.
+(def- move-seg ((ph i64) (off int) (va int) (fsz int) (msz int)) -> (list pair)
+  (list (cons (fx+ ph 8) (bytes-u64 off)) (cons (fx+ ph 16) (bytes-u64 va))
+        (cons (fx+ ph 24) (bytes-u64 va)) (cons (fx+ ph 32) (bytes-u64 fsz))
+        (cons (fx+ ph 40) (bytes-u64 msz))))
+
+;; 25 malformed program-header cases over the real VMM ELF: #(raw p0 p1 p2 p3 note stack).
+(def- elf-phdr-cases ((raw str) (ph (vec i64))) -> (list pair)
+  (let* ((p0 (at ph 0)) (p1 (at ph 1)) (p2 (at ph 2)) (p3 (at ph 3))
+         (rx-va (u64-le raw (fx+ p1 16)))
+         (rx-end (+ rx-va (u64-le raw (fx+ p1 40))))
+         (wx-va (+ rx-end 16))
+         (r-msz (u64-le raw (fx+ p2 40))))
+    (list
+      (cons (list (cons (fx+ p1 4) (bytes-u32 7))) "W+X PT_LOAD segment")
+      (cons (list (cons (fx+ p1 4) (bytes-u32 1))) "PT_LOAD without PF_R")
+      (cons (list (cons (fx+ p1 4) (bytes-u32 21))) "unsupported p_flags bits")
+      (cons (list (cons (fx+ p2 32) (bytes-u64 (+ r-msz 1)))) "PT_LOAD filesz > memsz")
+      (cons (list (cons (fx+ p2 32) (bytes-u64 0)) (cons (fx+ p2 40) (bytes-u64 0))) "empty PT_LOAD segment")
+      (cons (list (cons (fx+ p1 48) (bytes-u64 16))) "p_align is not a power of two >= 4096")
+      (cons (list (cons (fx+ p1 48) (bytes-u64 6144))) "p_align is not a power of two >= 4096")
+      (cons (list (cons (fx+ p1 8) (bytes-u64 (+ (u64-le raw (fx+ p1 8)) 16)))) "not congruent")
+      (cons (list (cons (fx+ p2 24) (bytes-u64 (+ (u64-le raw (fx+ p2 24)) 4096)))) "not identity-linked")
+      (cons (move-seg p3 0 0 0 4096) "maps guest physical page 0")
+      (cons (move-seg p3 0 20480 0 4096) "reserved low supervisor region")
+      (cons (move-seg p3 0 9437184 0 4096) "reserved Alien-S/user region")
+      (cons (move-seg p3 0 50331648 0 4096) "out of guest RAM")
+      (cons (move-seg p3 0 -4096 0 8192) "out of guest RAM")
+      (cons (list (cons (fx+ p3 40) (bytes-u64 -1))) "out of guest RAM")
+      (cons (list (cons (fx+ p3 8) (bytes-u64 -8)) (cons (fx+ p3 32) (bytes-u64 16))) "phdr file span overflows")
+      (cons (list (cons (fx+ p3 8) (bytes-u64 (+ (len raw) 4096)))) "phdr file span out of bounds")
+      (cons (list (cons p3 (sub raw p2 (fx+ p2 56)))) "unsorted or overlapping")
+      (cons (list (cons p2 (sub raw p3 (fx+ p3 56))) (cons p3 (sub raw p2 (fx+ p2 56)))) "unsorted or overlapping")
+      (cons (append (list (cons (fx+ p2 4) (bytes-u32 6))) (move-seg p2 (mod wx-va 4096) wx-va 0 16))
+            "conflicting W/X share a 4 KiB page")
+      (cons (list (cons 24 (bytes-u64 (u64-le raw (fx+ p3 16))))) "entry point not covered by file-backed executable")
+      (cons (list (cons 24 (bytes-u64 (+ rx-va (u64-le raw (fx+ p1 32)))))) "entry point not covered by file-backed executable")
+      (cons (list (cons (at ph 4) (bytes-u32 7))) "unexpected PT_TLS segment")
+      (cons (list (cons (fx+ (at ph 5) 4) (bytes-u32 7))) "executable PT_GNU_STACK")
+      (cons (list (cons (fx+ p0 32) (bytes-u64 64))) "program headers are not file-backed"))))
+
+;; 15 malformed layout-metadata, parity, ELF-header and truncation cases over the real VMM ELF.
+(def- elf-file-cases ((raw str) (lay i64) (text-off i64) (names-off i64)) -> (list pair)
+  (list
+    (cons (patch-bytes raw lay "X") "invalid guest layout metadata header")
+    (cons (patch-bytes raw (fx+ lay 16) (bytes-u64 4096)) "guest layout constants disagree with this VMM")
+    (cons (patch-bytes raw (fx+ lay 112) (bytes-u64 (+ (u64-le raw (fx+ lay 112)) 16)))
+          "guest layout metadata disagrees with the running VMM")
+    (cons (patch-bytes raw (fx+ lay 144) (bytes-u64 (- (u64-le raw (fx+ lay 144)) 16)))
+          "guest IDT stub table is not 32 x 16 bytes")
+    (cons (patch-bytes raw text-off (bytes-byte (fxxor (byte raw text-off) 1)))
+          "read-only or executable bytes differ from the running VMM image")
+    (cons (patch-bytes raw 60 (sub (bytes-u32 0) 0 2)) "missing or invalid ELF64 section headers for .k1_layout")
+    (cons (patch-bytes raw (fx+ names-off 9) "X") "missing .k1_layout metadata section")
+    (cons (patch-bytes raw 0 (bytes-byte 0)) "invalid ELF64 header")
+    (cons (patch-bytes raw 4 (bytes-byte 1)) "invalid ELF64 header")
+    (cons (patch-bytes raw 5 (bytes-byte 2)) "invalid ELF64 header")
+    (cons (patch-bytes raw 16 (sub (bytes-u32 3) 0 2)) "invalid ELF64 header")
+    (cons (patch-bytes raw 18 (sub (bytes-u32 3) 0 2)) "invalid ELF64 header")
+    (cons (patch-bytes raw 32 (bytes-u64 0)) "program header table out of bounds")
+    (cons (patch-bytes raw 56 (sub (bytes-u32 0) 0 2)) "bad ELF64 program header count")
+    (cons (patch-bytes raw 56 (sub (bytes-u32 65) 0 2)) "bad ELF64 program header count")
+    (cons (sub raw 0 32) "not a regular file of a plausible size")
+    (cons (sub raw 0 4096) "phdr file span out of bounds")))
+
+;; Materialize (patch-list . expected-error) pairs into (image-bytes . expected-error) pairs.
+(def- apply-elf-patches ((raw str) (ps (list pair))) -> (list pair)
+  (if (null ps) nil
+    (cons (cons (patch-all raw (car (car ps))) (cdr (car ps))) (apply-elf-patches raw (cdr ps)))))
+
+;; Run the VMM with --kvm-dev /nonexistent so rc=1 (never 77) proves validation ran before /dev/kvm.
+(def- run-bad-kernel ((ctx (vec str)) (path str) (want str) (tag str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 20 nil
+              (mode-argv ctx (list "--kvm-dev" "/nonexistent/w18-no-kvm" "--kernel" path "--mode" "witness")) nil))
+         (err (at r 2)))
+    (if (and (fx= (at r 0) 1) (s/contains err "cannot load ELF64 guest kernel") (s/contains err want)) ""
+      (cat tag " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim err)))))
+
+;; Write and run every malformed kernel image, stopping at the first unexpected outcome.
+(def- run-bad-elf-cases ((work str) (ctx (vec str)) (cases (list pair)) (idx i64)) -> str (!fs-ro !fs !exec)
+  (if (null cases) ""
+    (let* ((path (cat work "/bad-k1-" (str idx) ".elf"))
+           (_ (write-file path (car (car cases))))
+           (why (run-bad-kernel ctx path (cdr (car cases)) (cat "case " (str idx)))))
+      (if (fx> (len why) 0) why (run-bad-elf-cases work ctx (cdr cases) (fx+ idx 1))))))
+
+;; Path-level cases: FIFO (O_NONBLOCK, no hang), directory, empty file and a missing file.
+(def- run-bad-paths ((work str) (ctx (vec str))) -> (vec any) (!fs-ro !fs !exec)
+  (let* ((fifo (cat work "/bad-k1-fifo.elf")) (empty (cat work "/bad-k1-empty.elf"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat fifo) (sys-unlink fifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk fifo) "") 0) 0)))
+         (_ (write-file empty ""))
+         (cases (append (if made (list (cons fifo "not a regular file")) nil)
+                        (list (cons work "not a regular file") (cons empty "not a regular file of a plausible size")
+                              (cons (cat work "/no-such-kernel.elf") "cannot open kernel ELF image"))))
+         (why (run-bad-path-loop ctx cases)))
+    (if made (sys-unlink fifo))
+    (vec why (length cases) made)))
+
+;; Tail-recursive runner over (path . expected-error) pairs.
+(def- run-bad-path-loop ((ctx (vec str)) (cases (list pair))) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((why (run-bad-kernel ctx (car (car cases)) (cdr (car cases)) (car (car cases)))))
+      (if (fx> (len why) 0) why (run-bad-path-loop ctx (cdr cases))))))
+
+;; Program-header offsets #(p0 p1 p2 p3 note stack) of the four PT_LOADs, the first PT_NOTE and PT_GNU_STACK.
+(def- vmm-phdrs ((raw str)) -> (vec i64)
+  (let ((phoff (u32-le raw 32)) (phnum (u16-le raw 56)))
+    (vec (find-phdr raw phoff 0 phnum 1 0) (find-phdr raw phoff 0 phnum 1 1) (find-phdr raw phoff 0 phnum 1 2)
+         (find-phdr raw phoff 0 phnum 1 3) (find-phdr raw phoff 0 phnum 4 0) (find-phdr raw phoff 0 phnum 1685382481 0))))
+
+;; Every malformed --kernel ELF64 image is rejected with rc=1 before /dev/kvm is opened.
+(def- check-malformed-elfs ((work str) (ctx (vec str))) -> sym (!fs-ro !fs !exec !io)
+  (let* ((raw (read-file (at ctx 0)))
+         (ph (vmm-phdrs raw))
+         (lay (find-section raw ".k1_layout"))
+         (names-off (string-find raw ".k1_layout" (shstrtab-off raw)))
+         (text-off (if (fx>= (at ph 1) 0) (fx+ (u32-le raw (fx+ (at ph 1) 8)) 256) -1))
+         (rx-end (if (fx>= (at ph 1) 0) (+ (u64-le raw (fx+ (at ph 1) 16)) (u64-le raw (fx+ (at ph 1) 40))) 0))
+         (rx-last (- rx-end 1))
+         (wx-va (+ rx-end 16))
+         (same-page (= (- rx-last (mod rx-last 4096)) (- wx-va (mod wx-va 4096)))))
+    (cond
+      ((or (fx< (at ph 0) 0) (fx< (at ph 1) 0) (fx< (at ph 2) 0) (fx< (at ph 3) 0) (fx< (at ph 4) 0) (fx< (at ph 5) 0)
+           (fx< lay 0) (fx< names-off 0))
+       (report nil "kvm_os_bench pre-/dev/kvm ELF64 loader guards" "missing PT_LOAD/PT_NOTE/PT_GNU_STACK or .k1_layout"))
+      ((not same-page)
+       (report nil "kvm_os_bench pre-/dev/kvm ELF64 loader guards"
+               "same-page W^X fixture precondition violated: rx-end+16 crossed a 4 KiB page"))
+      (t
+       (let* ((cases (append (apply-elf-patches raw (elf-phdr-cases raw ph)) (elf-file-cases raw lay text-off names-off)))
+              (why (run-bad-elf-cases work ctx cases 0))
+              (paths (if (fx= (len why) 0) (run-bad-paths work ctx) (vec "" 0 nil)))
+              (why2 (if (fx> (len why) 0) why (at paths 0)))
+              (n (fx+ (length cases) (at paths 1))))
+         (if (and (fx= (len why2) 0) (not (at paths 2))) (skip "kvm_os_bench FIFO kernel rejection" "mkfifo not found"))
+         (report (fx= (len why2) 0) "kvm_os_bench pre-/dev/kvm ELF64 loader guards (--kernel, rc=1 not 77)"
+                 (if (fx= (len why2) 0) (cat (str n) "/" (str n) " malformed kernels rejected before /dev/kvm") why2)))))))
+
+;; Malformed Alien-S images and offsets sidecars are also rejected before /dev/kvm (rc=1 with --kvm-dev missing).
+(def- check-malformed-aos ((work str) (ctx (vec str))) -> sym (!fs-ro !fs !exec !io)
+  (let* ((aos (read-file (at ctx 1)))
+         (off (read-file (at ctx 2)))
+         (lines (s/split-lines off))
+         (swapped (cat (string-join (append (list (cadr lines) (car lines)) (cddr lines)) "\n") "\n"))
+         (cases (list
+                  (list (patch-bytes aos 0 (bytes-byte 0)) off "bad Alien-S image")
+                  (list (patch-bytes aos 68 (bytes-u32 7)) off "bad Alien-S image")
+                  (list (sub aos 0 32) off "bad Alien-S image")
+                  (list aos swapped "malformed, unordered, or incomplete offsets")
+                  (list aos (s/replace-all off "\nend " "\nfin ") "malformed, unordered, or incomplete offsets")
+                  (list aos (s/replace-all off "sys_null " "sys_null -") "malformed, unordered, or incomplete offsets")
+                  (list aos (cat off "extra 99999999\n") "malformed, unordered, or incomplete offsets")))
+         (why (run-bad-aos work ctx cases 0)))
+    (report (fx= (len why) 0) "kvm_os_bench pre-/dev/kvm Alien-S image and offsets guards"
+            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " malformed images/offsets rejected") why))))
+
+;; Tail-recursive runner over (aos-bytes offsets-text expected-error) cases.
+(def- run-bad-aos ((work str) (ctx (vec str)) (cases (list (list str))) (idx i64)) -> str (!fs-ro !fs !exec)
+  (if (null cases) ""
+    (let* ((c (car cases))
+           (ep (cat work "/bad-aos-" (str idx) ".elf"))
+           (op (cat work "/bad-aos-" (str idx) ".off"))
+           (_ (write-file ep (nth 0 c)))
+           (_ (write-file op (nth 1 c)))
+           (r (sh/exec-timeout 20 nil (list (at ctx 0) "--kvm-dev" "/nonexistent/w18-no-kvm" "--mode" "witness"
+                                            ep op (at ctx 3)) nil)))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) (nth 2 c))) (run-bad-aos work ctx (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " (want \"" (nth 2 c) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Malformed, duplicated, option-like or out-of-range CLI argument vectors (each must exit 2 with Usage:).
+(def- bad-cli-cases ((a str) (o str) (cpu str)) -> (list (list str))
+  (list
+    nil (list "--bogus" a o cpu) (list "-x" a o cpu) (list "--mode") (list "--mode" "bogus" a o cpu)
+    (list "--mode" "witness" "--mode" "probe" a o cpu) (list "--kernel") (list "--kernel" "" "--mode" "probe" a o cpu)
+    (list "--kernel" "--kvm-dev" "/dev/kvm" "--mode" "probe" a o cpu)
+    (list "--kernel" a "--kernel" a "--mode" "probe" a o cpu) (list "--kvm-dev")
+    (list "--kvm-dev" "/a" "--kvm-dev" "/b" "--mode" "probe" a o cpu) (list "--no-kvm" "--no-kvm" a o "1" "1000" cpu)
+    (list "--mode" "io_test" a o cpu) (list "--mode" "io_test" "--io-case" "5" a o cpu)
+    (list "--mode" "io_test" "--io-case" "-1" a o cpu) (list "--mode" "io_test" "--io-case" "1x" a o cpu)
+    (list "--mode" "io_test" "--io-case" "99999999999999999999999" a o cpu)
+    (list "--io-case" "0" "--mode" "probe" a o cpu) (list a o "0" "1000" cpu) (list a o "100" "1000" cpu)
+    (list a o "1" "999" cpu) (list a o "1" "50000001" cpu) (list a o "1" "1000" (cat "+" cpu))
+    (list a o "1" "1000" (cat cpu "x")) (list a o "1" "1000" "99999") (list a o " 1" "1000" cpu)
+    (list a o "1" "1000") (list a o "1" "1000" cpu a) (list "--mode" "probe" a o "1000" cpu)
+    (list "--mode" "parity" a o cpu) (list "--mode" "witness" a o cpu "extra") (list "--mode" "probe" a "" cpu)
+    (list "--timeout" "--mode" "probe" a o cpu) (list "--timeout" "0" "--mode" "probe" a o cpu)
+    (list "--timeout" "3601" "--mode" "probe" a o cpu)
+    (list "--timeout" "5" "--timeout" "6" "--mode" "probe" a o cpu)))
+
+;; Check every bad CLI vector exits 2 with "Usage:" on stderr; "" or the first mismatch.
+(def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let* ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil))
+           (ok (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:"))))
+      (if ok (run-bad-cli exe (cdr cases) (fx+ idx 1))
+        (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+;; Strict CLI parsing: every invalid invocation exits 2 with Usage:.
+(def- check-cli-args ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+  (let* ((cases (bad-cli-cases (at ctx 1) (at ctx 2) (at ctx 3)))
+         (why (run-bad-cli (at ctx 0) cases 0)))
+    (report (fx= (len why) 0) "kvm_os_bench strict CLI parsing (exit 2 with Usage:)"
+            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
+
+;; KVM-only modes exit 77 (EXIT_NO_KVM) when /dev/kvm is missing, a directory, a FIFO, not a KVM device, or disabled.
+(def- check-no-kvm-77 ((work str) (ctx (vec str))) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((nk (list "--kvm-dev" "/nonexistent/w18-no-kvm"))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list (mode-argv ctx (append nk (list "--mode" "probe")))
+                        (mode-argv ctx (append nk (list "--mode" "witness")))
+                        (mode-argv ctx (append nk (list "--mode" "nosmap")))
+                        (mode-argv ctx (append nk (list "--mode" "io_test" "--io-case" "0")))
+                        (vmm-argv ctx (append nk (list "--mode" "parity")) (list "1000" (at ctx 3)))
+                        (mode-argv ctx (append nk (list "--kernel" (at ctx 0) "--mode" "witness")))
+                        (mode-argv ctx (list "--kvm-dev" "/dev/null" "--mode" "witness"))
+                        (mode-argv ctx (list "--kvm-dev" work "--mode" "witness"))
+                        (mode-argv ctx (list "--no-kvm" "--mode" "probe")))
+                  (if made (list (mode-argv ctx (list "--kvm-dev" kfifo "--mode" "witness"))) nil)))
+         (why (check-rc77-loop cases 0)))
+    (if made (sys-unlink kfifo))
+    (append
+      (if made nil (list (skip "kvm_os_bench FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report (fx= (len why) 0) "kvm_os_bench EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+                    (if (fx= (len why) 0)
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77")
+                      why))))))
+
+;; Tail-recursive check that each argv returns exit code 77.
+(def- check-rc77-loop ((cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((r (sh/exec-timeout 20 nil (car cases) nil)))
+      (if (fx= (at r 0) 77) (check-rc77-loop (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " " (str (cdr (car cases))) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+;; Bench mode keeps the runner contract without KVM: SKIP the guest arms and still time direct and Linux arms.
+(def- check-bench-no-kvm ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 120 nil (vmm-argv ctx (list "--kvm-dev" "/nonexistent/w18-no-kvm") (list "1" "1000" (at ctx 3))) nil))
+         (out (at r 1))
+         (ok (and (fx= (at r 0) 0) (s/contains out "SKIP /dev/kvm not available") (s/contains out "META kvm 0")
+                  (s/contains out "SAMPLE layer0 null aos_direct ") (not (s/contains out " aos_kvm ")))))
+    (report ok "kvm_os_bench bench mode without /dev/kvm skips guest arms only (runner contract)"
+            (if ok "SKIP + direct/Linux samples, rc=0" (cat "rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Live KVM_EXIT_IO policy: four disallowed guest I/O exits abort the VM; the one modeled write resumes it.
+(def- check-live-io-policy ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+  (let* ((cases (list (cons "0" "access to an unmodeled I/O port") (cons "1" "disallowed I/O access width or count")
+                      (cons "2" "disallowed I/O port direction") (cons "3" "disallowed I/O access width or count")))
+         (why (run-io-cases ctx cases))
+         (ok-run (sh/exec-timeout 20 nil (mode-argv ctx (list "--mode" "io_test" "--io-case" "4")) nil))
+         (ok (and (fx= (len why) 0) (fx= (at ok-run 0) 0)
+                  (equal (s/trim (at ok-run 1)) "io_test ok case=4 port=0xe9 diag=0x4b"))))
+    (report ok "live KVM_EXIT_IO fail-closed port policy (unmodeled port, width, direction; modeled write resumes)"
+            (cond
+              (ok "4/4 disallowed guest I/O exits stopped the VM; case 4 resumed after one modeled byte")
+              ((fx> (len why) 0) why)
+              (t (cat "case 4: rc=" (str (at ok-run 0)) " " (s/trim (cat (at ok-run 1) (at ok-run 2)))))))))
+
+;; Tail-recursive runner for live io_test cases 0..3.
+(def- run-io-cases ((ctx (vec str)) (cases (list pair))) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let* ((c (car cases))
+           (r (sh/exec-timeout 20 nil (mode-argv ctx (list "--mode" "io_test" "--io-case" (car c))) nil)))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) (cdr c)))
+        (run-io-cases ctx (cdr cases))
+        (cat "io-case " (car c) " (want \"" (cdr c) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Live probe, Ring-3 witnesses, 32-vector IDT, SMEP/SMAP, conditional UMIP, CPUID gate, --timeout, and --kernel parity.
+(def- check-live-witnesses ((ctx (vec str))) -> (list sym) (!fs-ro !exec !io)
+  (let* ((rp (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "probe")) nil))
+         (rt (sh/exec-timeout 30 nil (mode-argv ctx (list "--timeout" "60" "--mode" "probe")) nil))
+         (rw (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "witness")) nil))
+         (rk (sh/exec-timeout 30 nil (mode-argv ctx (list "--kernel" (at ctx 0) "--mode" "witness")) nil))
+         (rn (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "nosmap")) nil))
+         (wline (s/trim (at rw 1)))
+         (kline (s/trim (at rk 1)))
+         (host-umip (host-cpu-flag-p "umip"))
+         (base-ok (and (fx= (at rw 0) 0) (s/starts-with wline "witness ok ") (fx= (ifield wline "idt_vectors") 32)
+                       (fx= (ifield wline "dirty_traps") 3) (fx= (ifield wline "flag_leaks") 0)
+                       (fx= (ifield wline "smep") 1) (fx= (ifield wline "smap") 1)
+                       (if host-umip t
+                         (and (fx= (ifield wline "umip") 0) (fx= (ifield wline "umip_gp") 0)
+                              (fx= (ifield wline "umip_vec") 0)))))
+         (umip-ok (and (fx= (at rw 0) 0) (fx= (ifield wline "umip") 1) (fx= (ifield wline "umip_gp") 1)
+                       (fx= (ifield wline "umip_vec") 13)))
+         (nline (s/trim (at rn 1))))
+    (list
+      (report (and (fx= (at rp 0) 0) (equal (s/trim (at rp 1)) "ok"))
+              "live KVM probe (boot through the CPUID gate, SREGS/MSR/IDT attestation)"
+              (if (fx= (at rp 0) 0) "ok" (s/trim (at rp 2))))
+      (report (and (fx= (at rt 0) 0) (equal (s/trim (at rt 1)) "ok"))
+              "live KVM --timeout 60 probe (KVM_SET_SIGNAL_MASK watchdog starts and stops cleanly)"
+              (if (fx= (at rt 0) 0) "ok" (s/trim (at rt 2))))
+      (report base-ok "live KVM Ring-3 AC/DF flag-leak (3/3 traps) + 32-vector IDT + SMEP/SMAP witness"
+              (if base-ok wline (cat "rc=" (str (at rw 0)) " out=" wline " err=" (s/trim (at rw 2)))))
+      (if host-umip
+        (report umip-ok "live KVM Ring-3 UMIP witness (sgdt -> #GP vector=13)"
+                (if umip-ok "umip=1 umip_gp=1 umip_vec=13" (cat "out=" wline " err=" (s/trim (at rw 2)))))
+        (skip-host "live KVM Ring-3 UMIP witness (sgdt -> #GP vector=13)" "host CPU lacks umip flag"))
+      (report (and (fx= (at rn 0) 0) (equal nline "nosmap ok diag=49 idt_activated=0 cr4_smep=0 cr4_smap=0"))
+              "live KVM CPUID gate: masked SMAP halts with diagnostic 49 before lidt (no clac, no triple fault)"
+              (if (fx= (at rn 0) 0) nline (cat "rc=" (str (at rn 0)) " " (s/trim (at rn 2)))))
+      (report (and (fx= (at rk 0) 0) (equal kline wline) base-ok)
+              "live KVM --kernel validated ELF64 boot parity (witness)"
+              (if (and (fx= (at rk 0) 0) (equal kline wline)) kline (cat "rc=" (str (at rk 0)) " " (s/trim (at rk 2))))))))
+
+;; Live parity across all 6 K1 workloads and every Alien-S and C -O3 arm, embedded and --kernel, plus a bench round.
+(def- check-live-parity ((ctx (vec str))) -> (list sym) (!fs-ro !exec !io)
+  (let* ((it (list "20000" (at ctx 3)))
+         (rp (sh/exec-timeout 300 nil (vmm-argv ctx (list "--mode" "parity") it) nil))
+         (rk (sh/exec-timeout 300 nil (vmm-argv ctx (list "--kernel" (at ctx 0) "--mode" "parity") it) nil))
+         (rb (sh/exec-timeout 300 nil (vmm-argv ctx nil (list "1" "1000" (at ctx 3))) nil))
+         (pline (line-with (at rp 1) "parity ok "))
+         (kline (line-with (at rk 1) "parity ok "))
+         (p-ok (and (fx= (at rp 0) 0) (fx= (ifield pline "workloads") 6) (fx>= (ifield pline "kvm_arms") 4)
+                    (fx= (ifield pline "direct_arms") 3) (fx= (ifield pline "trap_probes") 12)
+                    (equal (field pline "fuzz") "5b4d19463b684d1c")))
+         (bout (at rb 1))
+         (b-ok (and (fx= (at rb 0) 0) (s/contains bout "META idt_vectors 32") (s/contains bout "META kvm_protections nxe,wp,smep,smap")
+                    (s/contains bout "SAMPLE layer0 null hw_floor ") (s/contains bout "SAMPLE layer0 cap_mint_check_revoke aos_kvm ")
+                    (s/contains bout "SAMPLE layer0 cap_mint_check_revoke c_kvm ")
+                    (s/contains bout "SAMPLE layer0 cap_mint_check_revoke c_noipa_kvm "))))
+    (list
+      (report p-ok "live KVM K1 functional parity (6/6 workloads, Alien-S + C -O3 KVM/direct arms, 12 trap probes)"
+              (if p-ok pline (cat "rc=" (str (at rp 0)) " " (s/trim (at rp 2)))))
+      (report (and p-ok (fx= (at rk 0) 0) (equal kline pline)) "live KVM --kernel validated ELF64 functional parity"
+              (if (equal kline pline) "identical parity line" (cat "rc=" (str (at rk 0)) " " (s/trim (at rk 2)))))
+      (report b-ok "live KVM bench round (all KVM arms sampled, final SREGS/MSR attestation)"
+              (if b-ok "1 round x 1000 iterations, rc=0" (cat "rc=" (str (at rb 0)) " " (s/trim (at rb 2))))))))
+
+;; Run the host-only checks that need gcc, returning their statuses.
+(def- gcc-checks ((work str)) -> (list sym) (!fs-ro !exec !io)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
+      (append (check-policy-unit work gcc) (list (check-aos-link work gcc))))))
+
+;; Execute the full K1 hardening and functional suite inside work, returning #(all-statuses kvm-statuses).
+(def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)
+  (let* ((bld (run-k1-build work))
+         (ctx (vec (cat work "/kvm_os_bench") (cat work "/aos.elf") (cat work "/offsets.txt") (first-cpu))))
+    (if (not (at bld 0))
+      (vec (list (report nil "K1 KVM build (kvm_build.aln)" (s/trim (cat (at bld 1) (at bld 2))))) nil)
+      (let* ((base (append
+                     (list (report t "K1 KVM build (kvm_build.aln)" "gated aos.elf + map + wrapper + offsets + kvm_os_bench"))
+                     (append (check-direct-mir work)
+                             (append (list (check-mir-gate work (at bld 1)) (check-stale-cleanup work))
+                                     (append (gcc-checks work)
+                                             (append
+                                               (list (check-malformed-elfs work ctx) (check-malformed-aos work ctx)
+                                                     (check-cli-args ctx))
+                                               (append (check-no-kvm-77 work ctx)
+                                                       (list (check-bench-no-kvm ctx)))))))))
+             (kvm (if (kvm-available-p)
+                    (append (list (check-live-io-policy ctx)) (append (check-live-witnesses ctx) (check-live-parity ctx)))
+                    (list (if require-kvm
+                            (report nil "live /dev/kvm witnesses, port policy and K1 parity (--require-kvm)" "/dev/kvm unavailable")
+                            (skip "live /dev/kvm witnesses, port policy and K1 parity" "/dev/kvm unavailable"))))))
+        (vec (append base kvm) kvm)))))
+
+;; Parse optional --require-kvm and optional WORKDIR, returning #(ok require-kvm custom-dir).
+(def- parse-cli-args ((args (list str)) (req-kvm bool) (custom (? str))) -> (vec any)
+  (cond
+    ((null args) (vec t req-kvm custom))
+    ((equal (car args) "--require-kvm")
+     (if req-kvm (vec nil nil nil) (parse-cli-args (cdr args) t custom)))
+    ((s/starts-with (car args) "-") (vec nil nil nil))
+    ((not (null custom)) (vec nil nil nil))
+    (t (parse-cli-args (cdr args) req-kvm (car args)))))
+
+;; Resolve the work directory, run every check, clean up a private temporary directory, and print the summary.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((parsed (parse-cli-args (cdr (sys-argv)) nil nil))
+         (ok-cli (at parsed 0))
+         (req-kvm (at parsed 1))
+         (custom (at parsed 2))
+         (work (if ok-cli (if custom custom (sh/mktemp-dir "alien-os-k1-kvm-test")) nil)))
+    (cond
+      ((or (not ok-cli) (null work))
+       (print-err "usage: run_os_kvm_test.aln [--require-kvm] [WORKDIR]") 2)
+      ((not (and (sh/exec-p "./build/alien-compiler") (sh/exec-p "./build/alien-ir-verify") (sh/exec-p "./build/alien-run")))
+       (print-err "FAIL: missing required build/alien-{compiler,ir-verify,run} binaries") 1)
+      (t
+       (if custom (sh/mkdir-p work))
+       (let* ((abs-w (or (sh/realpath-existing work) work))
+              (res (xa-try (lambda () (run-suite abs-w req-kvm))))
+              (_ (if (null custom) (sh/rm-rf abs-w))))
+         (if (not (eq (at res 0) 'ok))
+           (progn (print-err (cat "FAIL: unhandled exception: " (str (at res 1)))) 1)
+           (let* ((pair-res (at res 1))
+                  (st (at pair-res 0))
+                  (kvm-st (at pair-res 1))
+                  (np (tally st 'pass))
+                  (nf (tally st 'fail))
+                  (ns (fx+ (tally st 'skip) (tally st 'skip-host)))
+                  (ks (tally kvm-st 'skip)))
+             (if (and req-kvm (fx> ks 0))
+               (print-err (cat "FAIL: --require-kvm failed because " (str ks) " KVM check(s) skipped")))
+             (print (cat "K1-KVM-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
+             (if (and (fx= nf 0) (or (not req-kvm) (fx= ks 0))) 0 1))))))))

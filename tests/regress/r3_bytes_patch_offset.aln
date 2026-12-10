@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Bad offset must win over an invalid patch value.
+(def main () (bytes-patch-u32 "abcd" 9 "not an integer"))

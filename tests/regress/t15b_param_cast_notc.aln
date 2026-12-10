@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: the same untyped value through a typed parameter is accepted statically and checked by the
+;; parameter's record predicate at runtime (also under --no-typecheck): mapp, required keys, field types, exactness.
+(def forge (x) x)
+(def f ((r (record (:a i64) (:b :opt str)))) -> i64 (get r ':a))
+(def try1 (v) !try (let ((r (xa-try (lambda () (f (forge v)))))) (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) 'trap)))
+(def main () !try
+  (list (try1 (map ':a 1)) (try1 (map ':a 2 ':b "x")) (try1 (map ':a "1")) (try1 (map ':b "x"))
+        (try1 (map ':a 1 ':c 2)) (try1 (map ':a 1 ':b 3)) (try1 5) (try1 (map ':a 1 ':b nil))))

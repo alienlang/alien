@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; An uncaught out-of-bounds lane of a coalesced window raises the plain bounds error: point 1 of a 5-lane XYZ
+;;; buffer reads lanes 3, 4 and 5, and lane 5 is past the end.
+
+;; Point `i` of an interleaved XYZ buffer, summed with weights that name its lanes.
+(def- pt3 ((v f64-vec) (i i64)) -> f64
+  (let ((j (fx* i 3)))
+    (f64+ (f64-vec-ref v j) (f64+ (f64* 100.0 (f64-vec-ref v (fx+ j 1))) (f64* 10000.0 (f64-vec-ref v (fx+ j 2)))))))
+
+;; Point 0 is in bounds, point 1 runs one lane past the end.
+(def main () -> f64
+  (let ((v (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0))))
+    (f64+ (pt3 v 0) (pt3 v 1))))

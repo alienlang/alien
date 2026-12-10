@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; DF-8: f64-vec-axpy (and FBIP reuse path) exact FMA prefix + unfused tail parity across backends.
+
+(def mk-const-list (n val acc)
+  (if (fx<= n 0) acc (mk-const-list (fx- n 1) val (cons val acc))))
+
+(def mk-const-vec (n val)
+  (f64-vec-from-list (mk-const-list n val nil)))
+
+(def fbip-step (a x y k)
+  (if (fx<= k 0) y (fbip-step a x (f64-vec-axpy a x y) (fx- k 1))))
+
+(def main ()
+  (let* ((p27 (f64+ 1.0 (f64/ 1.0 134217728.0)))
+         (m27 (f64- 1.0 (f64/ 1.0 134217728.0)))
+         (ax3 (f64-vec-axpy p27 (mk-const-vec 3 m27) (mk-const-vec 3 -1.0)))
+         (ax5 (f64-vec-axpy p27 (mk-const-vec 5 m27) (mk-const-vec 5 -1.0)))
+         (axbig (f64-vec-axpy p27 (mk-const-vec 16385 m27) (mk-const-vec 16385 -1.0)))
+         (fb5 (fbip-step p27 (mk-const-vec 5 m27) (mk-const-vec 5 -1.0) 1)))
+    (list
+      (f64->str (f64-vec-ref ax3 0))
+      (f64->str (f64-vec-ref ax5 0))
+      (f64->str (f64-vec-ref ax5 3))
+      (f64->str (f64-vec-ref ax5 4))
+      (f64->str (f64-vec-ref axbig 0))
+      (f64->str (f64-vec-ref axbig 16383))
+      (f64->str (f64-vec-ref axbig 16384))
+      (f64->str (f64-vec-ref fb5 0))
+      (f64->str (f64-vec-ref fb5 3))
+      (f64->str (f64-vec-ref fb5 4)))))

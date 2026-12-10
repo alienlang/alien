@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: every trait method must declare a return type.
+(trait (Ord a) (cmp ((x a) (y a))))
+(def main () -> i64 0)

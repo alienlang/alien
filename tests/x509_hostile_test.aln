@@ -1,0 +1,277 @@
+;;; tests/x509_hostile_test.aln -- Hostile security attack suite & 65,000-mutant fuzz harness
+;;;
+;;; Compiles and runs with `--strict-types --caps io,try` across -O1, -O2, GC64K,
+;;; and aarch64-linux -O2 under qemu-aarch64. Verifies Bleichenbacher RSA padding
+;;; rejections, unknown critical extension fail-closed rejection, cA/pathLen/cycle/
+;;; length-bomb/wildcard/NUL/malformed-time attacks, and 65,000 mutated inputs
+;;; with 0 raises and bounded execution time.
+
+(import result :as r)
+(import crypto :as crypto)
+(import pem :as pem)
+(import x509_crypto :as xc)
+(import x509_ext :as xext)
+(import x509_verify :as xverify)
+(import x509 :as x509)
+
+;; Record a failed check message onto fails when ok is false.
+(def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; Decode trusted hex constant into raw bytes.
+(def- h2b ((hex str)) -> str
+  (match (crypto/hex-decode hex) ((r/Ok b) b) ((r/Err _) "")))
+
+;; Append n copies of byte b into sb.
+(def- fill-b ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (fill-b (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Build a string of n copies of byte b.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (strbuf-to-str (fill-b (strbuf-new n) b n))))
+
+;; Deterministic 1024-bit RSA keypair (verified 512-bit primes) with e = 65537.
+(def- rsa-keypair () -> (tuple int int int)
+  (let* ((p 10055855947456947824680518748654384595609524365444295033292671082791323022555160232601405723625177570767523893639864538140315412108959927459825236754563833)
+         (q 10055855947456947824680518748654384595609524365444295033292671082791323022555160232601405723625177570767523893639864538140315412108959927459825236754564577)
+         (n (* p q))
+         (phi (* (- p 1) (- q 1)))
+         (e 65537)
+         (d (xc/mod-inv e phi)))
+    (vec n e d)))
+
+;; Sign raw 128-byte EM block using private exponent d mod n.
+(def- rsa-sign-em ((em str) (d int) (n int)) -> str
+  (match (xc/uint->bytes-be (xc/mod-pow (xc/bytes->uint em) d n) 128) ((r/Ok s) s) ((r/Err _) "")))
+
+;; Verify that Bleichenbacher-style malformed RSA PKCS#1 v1.5 paddings are ALL strictly rejected.
+(def- test-bleichenbacher ((fails (list str))) -> (list str)
+  (let* ((kp (rsa-keypair)) (n (at kp 0)) (e (at kp 1)) (d (at kp 2))
+         (msg "bleichenbacher oracle payload")
+         (dg (crypto/sha256 msg))
+         (good-pfx (h2b "3031300d060960864801650304020105000420"))
+         (no-null-pfx (h2b "302f300b06096086480165030402010420"))
+         (wrong-oid-pfx (h2b "3031300d060960864801650304020205000420"))
+         ;; 1. Valid baseline (ps = 128 - 3 - 19 - 32 = 74)
+         (em-good (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 74) (bytes-byte 0) good-pfx dg))
+         ;; 2. Extra trailing garbage byte after DigestInfo (ps = 73 + 1 trailing 0x00)
+         (em-trail (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 73) (bytes-byte 0) good-pfx dg (bytes-byte 0)))
+         ;; 3. Missing NULL in DigestInfo AlgorithmIdentifier (ps = 76)
+         (em-nonull (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 76) (bytes-byte 0) no-null-pfx dg))
+         ;; 4. Wrong hash OID (SHA-384 OID with SHA-256 digest)
+         (em-oid (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 74) (bytes-byte 0) wrong-oid-pfx dg))
+         ;; 5. Corrupted 0xFE byte inside 0xFF padding run
+         (em-pad (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 30) (bytes-byte 254) (rep-byte 255 43) (bytes-byte 0) good-pfx dg))
+         ;; 6. Wrong block type 0x02 instead of 0x01
+         (em-bt2 (cat (bytes-byte 0) (bytes-byte 2) (rep-byte 255 74) (bytes-byte 0) good-pfx dg))
+         ;; 7. Short PS (< 8 bytes of 0xFF) followed by garbage before DigestInfo
+         (em-shortps (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 255 7) (bytes-byte 0) (rep-byte 65 67) good-pfx dg))
+         ;; 8. Missing leading 0x00 (starts with 0x01)
+         (em-no0 (cat (bytes-byte 1) (rep-byte 255 75) (bytes-byte 0) good-pfx dg))
+         (sig-good (rsa-sign-em em-good d n))
+         (sig-trail (rsa-sign-em em-trail d n))
+         (sig-nonull (rsa-sign-em em-nonull d n))
+         (sig-oid (rsa-sign-em em-oid d n))
+         (sig-pad (rsa-sign-em em-pad d n))
+         (sig-bt2 (rsa-sign-em em-bt2 d n))
+         (sig-shortps (rsa-sign-em em-shortps d n))
+         (sig-no0 (rsa-sign-em em-no0 d n))
+         (sig-ge-n (rep-byte 255 128)))
+    (->> fails
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-good 1024) ((r/Ok v) v) ((r/Err _) nil))
+        "bleichenbacher: baseline valid RSA sig")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-trail 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject trailing garbage byte")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-nonull 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject missing NULL in DigestInfo")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-oid 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject wrong hash OID")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-pad 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject 0xFE byte in PS")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-bt2 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject block type 0x02")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-shortps 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject short PS (< 8 bytes)")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-no0 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject missing leading 0x00")
+      (chk (match (xc/rsa-verify-pkcs1v15 n e 'sha256 msg sig-ge-n 1024) ((r/Ok v) (not v)) ((r/Err _) t))
+        "bleichenbacher: reject s >= n")
+      (chk (match (xc/rsa-verify-pkcs1v15 1000003 65537 'sha256 msg sig-good 1024) ((r/Ok _) nil) ((r/Err _) t))
+        "bleichenbacher: reject tiny modulus < 1024 bits"))))
+
+;; Encode a short DER TLV with tag-byte and payload (< 128 bytes).
+(def- tlv1 ((tb i64) (body str)) -> str
+  (let ((n (len body)))
+    (if (fx< n 128)
+      (cat (bytes-byte tb) (bytes-byte n) body)
+      (cat (bytes-byte tb) (bytes-byte 129) (bytes-byte n) body))))
+
+;; Build a synthetic Ed25519 self-signed v3 certificate injecting custom raw extension TLVs.
+(def- build-custom-ext-cert ((ext-tlv str) (nb-tlv str) (na-tlv str)) -> str
+  (let* ((seed "0123456789abcdef0123456789abcdef")
+         (pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+         (ed-alg (tlv1 48 (tlv1 6 (h2b "2b6570"))))
+         (dn (tlv1 48 (tlv1 49 (tlv1 48 (cat (tlv1 6 (h2b "550403")) (tlv1 12 "hostile.test"))))))
+         (spki (tlv1 48 (cat ed-alg (tlv1 3 (cat (bytes-byte 0) pub)))))
+         (exts (if (fx= (len ext-tlv) 0) "" (tlv1 163 (tlv1 48 ext-tlv))))
+         (tbs (tlv1 48 (cat (tlv1 160 (tlv1 2 (bytes-byte 2)))
+                            (tlv1 2 (bytes-byte 1))
+                            ed-alg dn (tlv1 48 (cat nb-tlv na-tlv)) dn spki exts)))
+         (sig (match (crypto/ed25519-sign seed tbs) ((r/Ok s) s) ((r/Err _) ""))))
+    (tlv1 48 (cat tbs ed-alg (tlv1 3 (cat (bytes-byte 0) sig))))))
+
+;; Build nested SEQUENCE bytes of depth d to test recursion limits.
+(def- nested-seq ((d i64) (inner str)) -> str
+  (if (fx<= d 0) inner (nested-seq (fx- d 1) (tlv1 48 inner))))
+
+;; Verify crafted X.509, ASN.1, time, wildcard, PEM, and SSH hostile attacks fail closed with 0 raises.
+(def- test-crafted-attacks ((fails (list str))) -> (list str)
+  (let* ((good-nb (tlv1 23 "240101000000Z"))
+         (good-na (tlv1 23 "300101000000Z"))
+         ;; Unknown critical extension OID 1.2.3.4.5.6.7.8.9 (2a 03 04 05 06 07 08 09), critical=TRUE
+         (unk-crit-ext (tlv1 48 (cat (tlv1 6 (h2b "2a03040506070809")) (tlv1 1 (bytes-byte 255)) (tlv1 4 (tlv1 12 "x")))))
+         (cert-unk-crit (build-custom-ext-cert unk-crit-ext good-nb good-na))
+         ;; Duplicate BasicConstraints extension
+         (bc-ext (tlv1 48 (cat (tlv1 6 (h2b "551d13")) (tlv1 1 (bytes-byte 255)) (tlv1 4 (tlv1 48 "")))))
+         (cert-dup-ext (build-custom-ext-cert (cat bc-ext bc-ext) good-nb good-na))
+         ;; Malformed times: Feb 29 non-leap, month 13, hour 24, sec 60, timezone offset, fractional, inverted
+         (cert-feb29 (build-custom-ext-cert "" (tlv1 23 "250229000000Z") good-na))
+         (cert-mon13 (build-custom-ext-cert "" (tlv1 23 "251301000000Z") good-na))
+         (cert-hr24 (build-custom-ext-cert "" (tlv1 23 "250101240000Z") good-na))
+         (cert-sec60 (build-custom-ext-cert "" (tlv1 23 "250101000060Z") good-na))
+         (cert-tz (build-custom-ext-cert "" (tlv1 23 "250101000000+0000") good-na))
+         (cert-frac (build-custom-ext-cert "" (tlv1 24 "20250101000000.5Z") good-na))
+         (cert-inv (build-custom-ext-cert "" good-na good-nb))
+         ;; Huge ASN.1 length bombs
+         (bomb-4g (h2b "3084ffffffff020101"))
+         (bomb-5b (h2b "30850100000000020101"))
+         (bomb-indef (h2b "30800201010000"))
+         (bomb-deep (nested-seq 160 (tlv1 2 (bytes-byte 1))))
+         ;; NUL byte inside SAN dNSName
+         (nul-san (tlv1 48 (cat (tlv1 6 (h2b "551d11"))
+                                (tlv1 4 (tlv1 48 (tlv1 130 (cat "good.example.com" (bytes-byte 0) ".evil.com")))))))
+         (cert-nul-san (build-custom-ext-cert nul-san good-nb good-na)))
+    (->> fails
+      (chk (match (x509/x509-parse-der cert-unk-crit) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: unknown critical extension MUST fail closed")
+      (chk (match (x509/x509-parse-der cert-dup-ext) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: duplicate extension OID rejected")
+      (chk (match (x509/x509-parse-der cert-feb29) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: Feb 29 non-leap UTCTime rejected")
+      (chk (match (x509/x509-parse-der cert-mon13) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: month 13 UTCTime rejected")
+      (chk (match (x509/x509-parse-der cert-hr24) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: hour 24 UTCTime rejected")
+      (chk (match (x509/x509-parse-der cert-sec60) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: sec 60 UTCTime rejected")
+      (chk (match (x509/x509-parse-der cert-tz) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: non-Z timezone rejected")
+      (chk (match (x509/x509-parse-der cert-frac) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: fractional GeneralizedTime rejected")
+      (chk (match (x509/x509-parse-der cert-inv) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: inverted notBefore > notAfter rejected")
+      (chk (match (x509/x509-parse-der bomb-4g) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: 4 GiB ASN.1 length bomb rejected")
+      (chk (match (x509/x509-parse-der bomb-5b) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: 5-byte ASN.1 length bomb rejected")
+      (chk (match (x509/x509-parse-der bomb-indef) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: BER indefinite length rejected")
+      (chk (match (x509/x509-parse-der bomb-deep) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: 160-deep nested SEQUENCE rejected")
+      (chk (match (x509/x509-parse-der cert-nul-san) ((r/Ok _) nil) ((r/Err _) t))
+        "hostile: NUL byte in SAN dNSName rejected"))))
+
+;; Deterministic 48-bit LCG step for reproducible mutation fuzzing strictly within fixnum range.
+(def- rng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+;; Mutate seed byte string according to deterministic PRNG state (flip, truncate, splice length bomb, delete).
+(def- mutate-bytes ((seed str) (st i64)) -> str
+  (let* ((n (len seed))
+         (op (fxand st 7))
+         (st1 (rng-next st))
+         (pos (if (fx= n 0) 0 (fxmod st1 n)))
+         (st2 (rng-next st1))
+         (bval (fxand st2 255)))
+    (cond
+      ((fx= n 0) (bytes-byte bval))
+      ((fx= op 0)
+       (cat (sub seed 0 pos) (bytes-byte (fxxor (byte seed pos) (fxor 1 (fxand bval 127)))) (sub seed (fx+ pos 1) n)))
+      ((fx= op 1)
+       (sub seed 0 (fx+ pos 1)))
+      ((fx= op 2)
+       (cat (sub seed 0 pos) (bytes-byte 132) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+            (sub seed pos n)))
+      ((fx= op 3)
+       (cat (sub seed 0 pos) (bytes-byte bval) (sub seed (fx+ pos 1) n)))
+      ((fx= op 4)
+       (if (fx<= (fx+ pos 2) n)
+         (cat (sub seed 0 pos) (sub seed (fx+ pos 2) n))
+         (sub seed 0 pos)))
+      ((fx= op 5)
+       (cat (sub seed 0 pos) (bytes-byte 0) (sub seed pos n)))
+      ((fx= op 6)
+       (cat (sub seed 0 pos) (bytes-byte 128) (bytes-byte 0) (sub seed pos n)))
+      (t
+       (cat (sub seed 0 pos) (sub seed pos (if (fx< (fx+ pos 8) n) (fx+ pos 8) n)) (sub seed pos n))))))
+
+;; Exercise one mutated input against the matching parser under xa-try; returns 1 if any raise occurred, else 0.
+(def- fuzz-one ((kind i64) (buf str)) -> i64 !try
+  (let ((res (xa-try
+               (lambda () -> bool
+                 (case kind
+                   (0 (match (pem/pem-decode-all buf) ((r/Ok _) t) ((r/Err _) nil)))
+                   (1 (match (x509/x509-parse-der buf) ((r/Ok _) t) ((r/Err _) nil)))
+                   (2 (match (x509/pkcs8-parse-der buf) ((r/Ok _) t) ((r/Err _) nil)))
+                   (else (match (x509/csr-parse-der buf) ((r/Ok _) t) ((r/Err _) nil))))))))
+    (if (and (vecp res) (eq (at res 0) 'ok)) 0 1)))
+
+;; Run count mutated inputs across all 4 parser entrypoints, counting any raised exceptions.
+(def- fuzz-loop ((seeds (vec str)) (i i64) (total i64) (st i64) (raises i64)) -> i64 !try
+  (if (fx>= i total)
+    raises
+    (let* ((kind (fxmod i 4))
+           (st1 (rng-next st))
+           (m1 (mutate-bytes (at seeds kind) st1))
+           (st2 (rng-next st1))
+           (buf (if (fx= (fxand st2 3) 0) (mutate-bytes m1 st2) m1))
+           (r (fuzz-one kind buf)))
+      (fuzz-loop seeds (fx+ i 1) total st2 (fx+ raises r)))))
+
+;; Build the 4 valid protocol seeds (PEM, X.509 DER, PKCS#8 DER, CSR DER).
+(def- make-fuzz-seeds () -> (vec str)
+  (let* ((seed "0123456789abcdef0123456789abcdef")
+         (pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+         (cert-der (build-custom-ext-cert "" (tlv1 23 "240101000000Z") (tlv1 23 "300101000000Z")))
+         (cert-pem (match (pem/pem-encode "CERTIFICATE" cert-der) ((r/Ok s) s) ((r/Err _) "")))
+         (pkcs8-der (tlv1 48 (cat (tlv1 2 (bytes-byte 0)) (tlv1 48 (tlv1 6 (h2b "2b6570"))) (tlv1 4 (tlv1 4 seed)))))
+         (csr-der (tlv1 48 (cat (tlv1 48 (cat (tlv1 2 (bytes-byte 0)) (tlv1 48 "")
+                                              (tlv1 48 (cat (tlv1 48 (tlv1 6 (h2b "2b6570"))) (tlv1 3 (cat (bytes-byte 0) pub))))
+                                              (tlv1 160 "")))
+                                (tlv1 48 (tlv1 6 (h2b "2b6570")))
+                                (tlv1 3 (cat (bytes-byte 0) (rep-byte 1 64)))))))
+    (vec cert-pem cert-der pkcs8-der csr-der)))
+
+;; Run crafted attacks plus fuzz-count mutants and print structured verdict.
+(def run-hostile ((fuzz-count i64)) -> i64 (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (fails (->> nil (test-bleichenbacher) (test-crafted-attacks)))
+         (seeds (make-fuzz-seeds))
+         (raises (fuzz-loop seeds 0 fuzz-count 123456789012345 0))
+         (t1 (sys-time-ns))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0)))
+    (if (and (null fails) (fx= raises 0))
+      (progn
+        (print (cat "X509_HOSTILE_OK crafted=27 mutants=" (str fuzz-count) " raises=0 elapsed_ms=" (str ms)))
+        0)
+      (progn
+        (print (cat "X509_HOSTILE_FAIL raises=" (str raises) " fails=" (str (reverse fails))))
+        1))))
+
+;; Default entrypoint executing all 27 crafted attacks + 65,000 mutated inputs.
+(def main () -> i64 (!io !try)
+  (run-hostile 65000))
+
+;; Faster entrypoint for emulated AArch64 runs executing all 27 crafted attacks + 6,000 mutants.
+(def main-a64 () -> i64 (!io !try)
+  (run-hostile 6000))

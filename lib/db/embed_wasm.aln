@@ -1,0 +1,254 @@
+;;; lib/db/embed_wasm.aln -- Pure AlienQL (AQL) wasm32 embedded database library
+;;; Zero SQL parser; 100% pure (--caps none --strict-types -O2).
+;;; Uses real AlienDB subsystems: db.store (DbSnap, TableSchema, ordered B+Tree
+;;; secondary index, ColSegment), db.vector (HNSW + Flat exact Recall@k),
+;;; db.fts (BM25 full-text search), and incremental reactive views over DbSnap.
+;;; The OLTP, transaction and reactive exports (Alien API and C ABI) come from db.embed_lite_wasm,
+;;; so both profiles share one implementation; this module adds the multimodal exports.
+
+(module db.embed_wasm
+  (export
+    alndb-wasm-ping
+    alndb-wasm-build-10k
+    alndb-wasm-build-10k-single
+    alndb-wasm-build-staged
+    alndb-wasm-open
+    alndb-wasm-begin
+    alndb-wasm-stage-insert
+    alndb-wasm-commit
+    alndb-wasm-rollback
+    alndb-wasm-put
+    alndb-wasm-put-batch
+    alndb-wasm-pk-batch
+    alndb-wasm-idx-batch
+    alndb-wasm-sum-ge
+    alndb-wasm-hnsw-query
+    alndb-wasm-hnsw-recall-bps
+    alndb-wasm-fts-bench
+    alndb-wasm-fts-verify
+    alndb-wasm-reactive-bench)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.embed_lite_wasm :as lw)
+  (import db.vector :as vec)
+  (import db.fts :as fts)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Shared OLTP & Transaction API (C exports are linked from db.embed_lite_wasm)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open an empty snapshot with the accounts table and its ordered index.
+  (def alndb-wasm-open () -> st/DbSnap (lw/alndb-wasm-open))
+
+  ;; Reserve affine staging lanes for one transaction.
+  (def alndb-wasm-begin () -> !i64-vec (lw/alndb-wasm-begin))
+
+  ;; Stage an insert, not an upsert. Overflow poisons the batch; duplicate PKs abort it at commit.
+  (def alndb-wasm-stage-insert ((buf !i64-vec) (pk i64) (bal i64) (code i64)) -> !i64-vec
+    (lw/alndb-wasm-stage-insert buf pk bal code))
+
+  ;; Commit inserts and the balance projection atomically. Any duplicate PK leaves snap unchanged.
+  (def alndb-wasm-commit ((snap st/DbSnap) (buf !i64-vec)) -> (res/Result st/DbSnap dbt/DbErr)
+    (lw/alndb-wasm-commit snap buf))
+
+  ;; Consume the staged writes without changing the committed snapshot.
+  (def alndb-wasm-rollback ((snap st/DbSnap) (buf !i64-vec)) -> st/DbSnap
+    (lw/alndb-wasm-rollback snap buf))
+
+  ;; Autocommit a single upsert, replacing an existing PK unlike an insert-only transaction.
+  (def alndb-wasm-put ((snap st/DbSnap) (pk i64) (bal i64) (code i64)) -> (res/Result st/DbSnap dbt/DbErr)
+    (lw/alndb-wasm-put snap pk bal code))
+
+  ;; Boundary probe returning the deterministic fixture balance for key.
+  (def alndb-wasm-ping ((key i64)) -> i64 (lw/alndb-wasm-ping key))
+
+  ;; Row count of an n_rows fixture snapshot built by the batch loader (-1 on invalid n_rows).
+  (def alndb-wasm-build-10k ((n-rows i64)) -> i64 (lw/alndb-wasm-build-10k n-rows))
+
+  ;; Row count of an n_rows fixture snapshot built by single-row writes (-1 on invalid n_rows).
+  (def alndb-wasm-build-10k-single ((n-rows i64)) -> i64 (lw/alndb-wasm-build-10k-single n-rows))
+
+  ;; Row count after a known-size fixture load plus balance projection (-1 on invalid n).
+  (def alndb-wasm-build-staged ((n i64)) -> i64 (lw/alndb-wasm-build-staged n))
+
+  ;; Packed linear-memory ingest returning the row count or SUM(balance >= thresh), -1 on failure.
+  (def alndb-wasm-put-batch ((buf str) (n-rows i64) (thresh i64)) -> i64
+    (lw/alndb-wasm-put-batch buf n-rows thresh))
+
+  ;; Balance checksum of n_lookups PK point lookups over an n_rows fixture (-1 on invalid args).
+  (def alndb-wasm-pk-batch ((n-rows i64) (n-lookups i64)) -> i64 (lw/alndb-wasm-pk-batch n-rows n-lookups))
+
+  ;; Balance checksum of n_lookups secondary-index lookups over an n_rows fixture (-1 on invalid args).
+  (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64 (lw/alndb-wasm-idx-batch n-rows n-lookups))
+
+  ;; Last of reps filtered ColSegment SUM(balance >= thresh) scans (-1 on invalid args).
+  (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
+    (lw/alndb-wasm-sum-ge n-rows thresh reps))
+
+  ;; Verified incremental reactive sum after n_ticks balance updates (-1 on invalid args or mismatch).
+  (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
+    (lw/alndb-wasm-reactive-bench n-rows n-ticks thresh))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Native Multimodal AQL: HNSW Vector Search + Brute-Force Exact Recall@k
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic 30-bit LCG step for reproducible synthetic vector corpora.
+  (def- lcg-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+
+  ;; Fill one dim-dimensional f32-vec with LCG values in [-1.0, 1.0].
+  (def- gen-f32-lanes ((v !f32-vec) (i i64) (dim i64) (st i64)) -> (pair f32-vec i64)
+    (if (fx>= i dim)
+      (cons v st)
+      (let* ((st1 (lcg-next st))
+             (x (f64- (f64* (f64 (fxmod st1 2001)) 0.001) 1.0)))
+        (gen-f32-lanes (f32-vec-set v i x) (fx+ i 1) dim st1))))
+
+  ;; Generate n deterministic dim-dimensional vectors into a boxed vector of f32-vec.
+  (def- gen-vec-corpus-loop ((out (!vec f32-vec)) (i i64) (n i64) (dim i64) (st i64)) -> (pair (vec f32-vec) i64)
+    (if (fx>= i n)
+      (cons out st)
+      (let ((pr (gen-f32-lanes (f32-vec-make dim 0.0) 0 dim st)))
+        (gen-vec-corpus-loop (vec-set out i (car pr)) (fx+ i 1) n dim (cdr pr)))))
+
+  ;; Build an identity i64-vec [0, 1, ..., n-1] for flat-vec-build exact ground truth.
+  (def- iota-i64-loop ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      v
+      (iota-i64-loop (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Run nq HNSW queries and sum the top-1 neighbor IDs as a deterministic checksum.
+  (def- hnsw-query-loop ((idx vec/HnswIndex) (qs (vec f32-vec)) (i i64) (nq i64) (k i64) (acc i64)) -> i64
+    (if (fx>= i nq)
+      acc
+      (let ((hits (vec/hnsw-search idx (vec-ref qs i) k 64)))
+        (hnsw-query-loop idx qs (fx+ i 1) nq k
+                         (if (null hits) acc (fx+ acc (car (car hits))))))))
+
+  ;; Build HNSW index (M=16, ef_con=100) over n_vecs x dim vectors and run n_queries searches.
+  (def alndb-wasm-hnsw-query ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256)
+            (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
+      -1
+      (with-arena
+        (let* ((cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
+               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
+               (idx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp))))
+          (hnsw-query-loop idx (car qp) 0 n-queries k 0)))))
+
+  (export-c "alndb_wasm_hnsw_query" alndb-wasm-hnsw-query ((n_vecs i64) (dim i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; True when target ID appears in a (id . dist) result list.
+  (def- id-in-hits-p ((id i64) (hits (list (pair i64 f64)))) -> bool
+    (cond
+      ((null hits) nil)
+      ((fx= (car (car hits)) id) t)
+      (t (id-in-hits-p id (cdr hits)))))
+
+  ;; Count how many IDs in approx appear in exact ground-truth results.
+  (def- count-overlap ((approx (list (pair i64 f64))) (exact (list (pair i64 f64))) (acc i64)) -> i64
+    (if (null approx)
+      acc
+      (count-overlap (cdr approx) exact
+                     (if (id-in-hits-p (car (car approx)) exact) (fx+ acc 1) acc))))
+
+  ;; Accumulate exact Recall@k hit count across nq queries comparing HNSW to flat brute-force.
+  (def- hnsw-recall-loop ((hidx vec/HnswIndex) (fidx vec/FlatVecIndex) (qs (vec f32-vec))
+                          (i i64) (nq i64) (k i64) (hits i64)) -> i64
+    (if (fx>= i nq)
+      hits
+      (let* ((q (vec-ref qs i))
+             (approx (vec/hnsw-search hidx q k 64))
+             (exact (vec/flat-vec-search fidx q k)))
+        (hnsw-recall-loop hidx fidx qs (fx+ i 1) nq k (fx+ hits (count-overlap approx exact 0))))))
+
+  ;; Compute exact brute-force Recall@k in basis points (0..10000) for HNSW over n_vecs x dim.
+  (def alndb-wasm-hnsw-recall-bps ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256)
+            (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
+      -1
+      (with-arena
+        (let* ((eff-k (if (fx> k n-vecs) n-vecs k))
+               (cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
+               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
+               (hidx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp)))
+               (ids (iota-i64-loop (i64-vec-make n-vecs 0) 0 n-vecs))
+               (fidx (vec/flat-vec-build (vec/VecDistL2) dim ids (car cp)))
+               (hits (hnsw-recall-loop hidx fidx (car qp) 0 n-queries eff-k 0)))
+          (fx/ (fx* hits 10000) (fx* n-queries eff-k))))))
+
+  (export-c "alndb_wasm_hnsw_recall_bps" alndb-wasm-hnsw-recall-bps
+    ((n_vecs i64) (dim i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Native Multimodal AQL: BM25 Full-Text Search + Ground-Truth Verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic vocabulary for synthetic multi-term FTS documents.
+  (def- fts-vocab () -> (vec str)
+    #("alpha" "beta" "gamma" "delta" "epsilon" "zeta" "eta" "theta"
+      "vector" "btree" "storage" "snapshot" "columnar" "reactive" "pager" "ledger"))
+
+  ;; Build deterministic document text for doc id i with rare sentinel terms on known docs.
+  (def- make-fts-doc ((i i64) (vocab (vec str))) -> str
+    (let* ((nv (len vocab))
+           (w0 (vec-ref vocab (fxmod (fx* i 7) nv)))
+           (w1 (vec-ref vocab (fxmod (fx+ (fx* i 13) 3) nv)))
+           (w2 (vec-ref vocab (fxmod (fx+ (fx* i 29) 5) nv)))
+           (w3 (vec-ref vocab (fxmod (fx+ (fx* i 41) 11) nv)))
+           (rare (cond
+                   ((fx= i 42) " obsidian beacon")
+                   ((fx= i 777) " quartz beacon")
+                   ((fx= i 1337) " sapphire prism")
+                   (t ""))))
+      (cat w0 " " w1 " " w2 " " w3 " doc" (str (fxmod i 64)) rare)))
+
+  ;; Populate a vector of n deterministic documents for fts-build.
+  (def- gen-fts-docs-loop ((out (!vec str)) (vocab (vec str)) (i i64) (n i64)) -> (vec str)
+    (if (fx>= i n)
+      out
+      (gen-fts-docs-loop (vec-set out i (make-fts-doc i vocab)) vocab (fx+ i 1) n)))
+
+  ;; Sum doc IDs returned across nq BM25 queries over an FtsIndex.
+  (def- fts-query-loop ((idx fts/FtsIndex) (vocab (vec str)) (i i64) (nq i64) (k i64) (acc i64)) -> i64
+    (if (fx>= i nq)
+      acc
+      (let* ((nv (len vocab))
+             (q (cat (vec-ref vocab (fxmod (fx* i 5) nv)) " "
+                     (vec-ref vocab (fxmod (fx+ (fx* i 11) 2) nv))))
+             (hits (fts/fts-search-bm25 idx q k)))
+        (fts-query-loop idx vocab (fx+ i 1) nq k
+                        (if (null hits) acc (fx+ acc (car (car hits))))))))
+
+  ;; Build BM25 FtsIndex over n_docs documents and execute n_queries top-k searches.
+  (def alndb-wasm-fts-bench ((n-docs i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-docs 0) (fx> n-docs 50000) (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
+      -1
+      (with-arena
+        (let* ((vocab (fts-vocab))
+               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
+               (idx (fts/fts-build (fts/fts-config-default) docs)))
+          (fts-query-loop idx vocab 0 n-queries k 0)))))
+
+  (export-c "alndb_wasm_fts_bench" alndb-wasm-fts-bench ((n_docs i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; Verify exact BM25 top-1 ground truth on sentinel rare-term queries; returns 1 iff all pass.
+  (def alndb-wasm-fts-verify ((n-docs i64)) -> i64
+    (if (or (fx< n-docs 1400) (fx> n-docs 50000))
+      0
+      (with-arena
+        (let* ((vocab (fts-vocab))
+               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
+               (idx (fts/fts-build (fts/fts-config-default) docs))
+               (h1 (fts/fts-search-bm25 idx "obsidian beacon" 5))
+               (h2 (fts/fts-search-bm25 idx "quartz beacon" 5))
+               (h3 (fts/fts-search-bm25 idx "sapphire prism" 5))
+               (ok1 (and (not (null h1)) (fx= (car (car h1)) 42)))
+               (ok2 (and (not (null h2)) (fx= (car (car h2)) 777)))
+               (ok3 (and (not (null h3)) (fx= (car (car h3)) 1337))))
+          (if (and ok1 ok2 ok3) 1 0)))))
+
+  (export-c "alndb_wasm_fts_verify" alndb-wasm-fts-verify ((n_docs i64)) -> i64))

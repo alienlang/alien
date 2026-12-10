@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-2: a par-let nested inside a pool task runs as an L1 job whose teardown clears rt_pool_l1_job and then waits for
+;; rt_pool_l1_helpers to drain (a Dekker handshake with the helpers' xadd + load); the portable runtime now publishes
+;; the clear with an atomic xchg. Many nested rounds must still produce exact results.
+(def leaf (i j) (+ (* i 10) j))
+(def inner (i)
+  (par-let ((a (leaf i 1)) (b (leaf i 2)) (c (leaf i 3)))
+    (+ a b c)))
+(def outer (k)
+  (par-let ((w (inner k)) (x (inner (+ k 1))) (y (inner (+ k 2))) (z (inner (+ k 3))))
+    (+ w x y z)))
+(def lp (k n acc) (if (>= k n) acc (lp (+ k 1) n (+ acc (outer k)))))
+(def main () (lp 0 400 0))

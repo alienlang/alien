@@ -1,0 +1,1106 @@
+;;; xa_render_erl_forms.aln -- Erlang declarations, runtime helpers and program assembly
+
+;; Render termination `(decreases ...)` measures as indented `% decreases:` comments inside Erlang function bodies.
+(def xar-erl-render-decreases (decs env stbl acc)
+  (if (null decs)
+    (bytes-concat (reverse acc))
+    (bind (es _u) (xar-erl-expr (car decs) env stbl nil 0)
+      (xar-erl-render-decreases (cdr decs) env stbl
+        (cons (cat "    % decreases: " (xar-sanitize-comment es nil) "\n") acc)))))
+
+;; Format parameter type annotations into a comma-separated Erlang `-spec` argument list, defaulting untyped slots to `any()`.
+(def xar-erl-fmt-spec-params (ptypes acc)
+  (if (null ptypes)
+    (string-join (reverse acc) ", ")
+    (xar-erl-fmt-spec-params (cdr ptypes)
+      (cons (if (null (car ptypes)) "any()" (car ptypes)) acc))))
+
+;; Check whether at least one parameter carries a type annotation so `-spec` comments are emitted only when typed.
+(def xar-erl-has-any-type-p (ptypes)
+  (cond
+    ((null ptypes) nil)
+    ((not (null (car ptypes))) t)
+    (t (xar-erl-has-any-type-p (cdr ptypes)))))
+
+;; Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
+(def xar-erl-render-defun (form is-local is-macro env0 stbl doc annotate)
+  (bind (_fn-sym raw-fn tparams0) (xar-split-fn-hdr (cadr form))
+    (bind (tparams-all evars) (xar-partition-tparams tparams0)
+      (let* ((lenvs (xar-t12-len-tparams form tparams-all))
+             (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
+             (params (xar-append-fast (xar-t15-erl-where-params (cadr form)) (car (cddr form))))
+             (rest (cdr (cddr form)))
+             (kw (xar-erl-env-kw env0))
+             (cm (xar-erl-env-curmod env0))
+             (fn-name (xar-erl-flat-fn-name raw-fn cm kw stbl))
+             (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0))))
+             (tpset (xar-t12-tpset-with-lens
+                      (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))) lenvs))
+             (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+             (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
+             (ann (if annotate (xar-erl-annotate-line form) "")))
+        (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
+            (xar-split-defun-parts-ev rest evset)
+          (bind (ret-ty-expr has-rpred rpred)
+              (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
+            (let ((fn-env0 (xar-erl-env-make (map) (map) kw cm (xar-erl-env-aliases env0)
+                             (xar-erl-env-unqual env0) (xar-erl-env-funs env0) (xar-erl-env-vars env0))))
+              (bind (pnames ptypes param-reqs uniq-ps env1)
+                  (xar-erl-bind-params-ex params is-macro fn-env0 stbl-tp nil nil nil nil)
+                (let* ((reqs (xar-append-fast param-reqs reqs0))
+                       (ens (if has-rpred (cons rpred ens0) ens0))
+                       (ret-ty (if has-ret (xar-erl-render-type ret-ty-expr env1 stbl-tp tpset) nil))
+                       (uniq-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr))
+                                   (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr))))
+                                   uniq-ps))
+                       (spec-cmt (if (or has-ret (xar-erl-has-any-type-p ptypes))
+                                   (cat "% -spec " fn-name "(" (xar-erl-fmt-spec-params ptypes nil) ") -> "
+                                        (if has-ret ret-ty "any()") ".\n")
+                                   ""))
+                       (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
+                       (benv (vec (map) (map) kw cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0)))
+                       (req-cmt (cat (if (xar-any-bounds-p bounds)
+                                       (cat "% requires: "
+                                         (xar-sanitize-comment
+                                           (xar-bounds-note-in (xar-pascal-tparams tparams kw nil) bounds benv stbl kw "py" nil) nil)
+                                         "\n")
+                                       "")
+                                  (xar-t15-erl-where-comment (cadr form) env1 stbl-tp)))
+                       (loc-cmt (cond
+                                  (is-macro "% @macro\n")
+                                  (is-local "% local\n")
+                                  (t "")))
+                       (cap-s (cond
+                                (has-cap (xar-fmt-cap-spec cap-spec))
+                                ((not (null evars)) (string-join evars " "))
+                                (t nil)))
+                       (cap-cmt (if (null cap-s) "" (cat "% !caps: " (xar-sanitize-comment cap-s nil) "\n")))
+                       (uniq-cmt (if (null uniq-all) "" (cat "% !unique: " (xar-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
+                       (bor-cmt (xar-t21-bor-comment params pnames "% &borrow: "))
+                       (dec-s (xar-erl-render-decreases decs env1 stbl-tp nil)))
+                  (bind (req-lines u1) (xar-erl-render-asserts reqs "requires" env1 stbl-tp nil)
+                    (let ((env2 (xar-erl-env-with-used env1 u1))
+                          (req-pfx (if (null req-lines) "" (cat (string-join req-lines ",\n") ",\n"))))
+                      (if (null ens)
+                        (bind (bstr _u2) (xar-erl-render-body body env2 stbl-tp t 1)
+                          (cat ann doc loc-cmt cap-cmt uniq-cmt bor-cmt req-cmt spec-cmt
+                               fn-name "(" (string-join pnames ", ") ") ->\n"
+                               dec-s req-pfx "    " bstr ".\n\n"))
+                        (bind (rvar env3) (xar-erl-fresh-tmp "Result" env2)
+                          (bind (bstr u2) (xar-erl-render-body body env3 stbl-tp nil 1)
+                            (let ((ens-env (xar-erl-env-make
+                                             (put (xar-erl-env-rmap env3) "result" rvar)
+                                             u2 kw cm (xar-erl-env-aliases env3) (xar-erl-env-unqual env3)
+                                             (xar-erl-env-funs env3) (xar-erl-env-vars env3))))
+                              (bind (ens-lines _u3) (xar-erl-render-asserts ens "ensures" ens-env stbl-tp nil)
+                                (cat ann doc loc-cmt cap-cmt uniq-cmt bor-cmt req-cmt spec-cmt
+                                     fn-name "(" (string-join pnames ", ") ") ->\n"
+                                     dec-s req-pfx
+                                     "    " rvar " = " bstr ",\n"
+                                     (string-join ens-lines ",\n") ",\n"
+                                     "    " rvar ".\n\n")))))))))))))))))
+
+;; Struct -> -record(name, {f1, f2}). + non-colliding make_/p/getter/with_ helpers
+;; Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
+;; Alien field spellings while record patterns match the mangled Erlang field atoms.
+(def xar-erl-struct-field-pairs (fields kw acc)
+  (if (null fields)
+    (reverse acc)
+    (bind (fsym _ht _ty) (xar-split-typed-item (car fields))
+      (let ((raw (str fsym)))
+        (xar-erl-struct-field-pairs (cdr fields) kw (cons (cons raw (xar-erl-atom-ident raw kw)) acc))))))
+
+;; Extract the mangled Erlang field atom list from `(raw . atom)` struct field pairs.
+(def xar-erl-pair-cdrs (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (xar-erl-pair-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; Build deduplicated Erlang constructor variable names and `field = Var` record initializer pairs from
+;; a struct's field atoms so distinct fields like `a-1` and `a1` never collide in the head pattern.
+(def xar-erl-struct-ctor-args (fatoms used acc-v acc-p)
+  (if (null fatoms)
+    (values (reverse acc-v) (reverse acc-p))
+    (let* ((fa (car fatoms))
+           (base (xar-erl-var-base fa))
+           (vn (if (has used base) (xar-erl-fresh-var-loop base 1 used) base)))
+      (xar-erl-struct-ctor-args (cdr fatoms) (put used vn t)
+        (cons vn acc-v) (cons (cat fa " = " vn) acc-p)))))
+
+;; Emit non-colliding per-field record getter and functional-update (`with_`) helper functions for an
+;; Erlang `-record`, deriving function names from raw Alien field names and threading `seen`.
+(def xar-erl-struct-field-helpers (rname sraw curmod fentries kw stbl seen acc)
+  (if (null fentries)
+    (values (bytes-concat (reverse acc)) seen)
+    (let* ((fraw (car (car fentries)))
+           (fa (cdr (car fentries)))
+           (gfn (xar-erl-flat-fn-name (cat sraw "-" fraw) curmod kw stbl))
+           (wfn (xar-erl-flat-fn-name (cat sraw "-with-" fraw) curmod kw stbl))
+           (gkey (cat "__def_" gfn "/1"))
+           (wkey (cat "__def_" wfn "/2"))
+           (has-g (has seen gkey))
+           (gline (if has-g
+                    ""
+                    (cat gfn "(#" rname "{" fa " = Val}) -> Val.\n")))
+           (seen1 (if has-g seen (put seen gkey t)))
+           (has-w (has seen1 wkey))
+           (wline (if has-w
+                    ""
+                    (cat wfn "(Rec, Val) -> Rec#" rname "{" fa " = Val}.\n")))
+           (seen2 (if has-w seen1 (put seen1 wkey t))))
+      (xar-erl-struct-field-helpers rname sraw curmod (cdr fentries) kw stbl seen2
+        (cons (cat gline wline) acc)))))
+
+;; Render `(struct ...)` / `(defstruct ...)` as an Erlang `-record(...)` declaration plus non-colliding
+;; `make_*`, `*_p`, getter, and updater helpers (giving a field named `p` priority over `s_p/1` as in Alien).
+(def xar-erl-render-struct (form env stbl doc annotate)
+  (bind (_ssym sname-raw tparams0) (xar-split-type-hdr (cadr form))
+    (bind (tparams _evs) (xar-partition-tparams tparams0)
+    (let* ((kw (xar-erl-env-kw env))
+           (cm (xar-erl-env-curmod env))
+           (rname (xar-erl-flat-fn-name sname-raw cm kw stbl))
+           (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env) (xar-erl-env-unqual env))))
+           (tpset (xar-tparam-strs-to-set tparams (map)))
+           (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
+           (fields (xar-struct-fields-ctx form stbl-tp tpset mod-ctx))
+           (fentries (xar-erl-struct-field-pairs fields kw nil))
+           (fatoms (xar-erl-pair-cdrs fentries nil))
+           (ann (if annotate (xar-erl-annotate-line form) ""))
+           (rec-decl (cat ann doc "-record(" rname ", {" (string-join fatoms ", ") "}).\n\n"))
+           (funs (xar-erl-env-funs env))
+           (nfields (xar-proper-list-len fatoms))
+           (mk-fn (xar-erl-flat-fn-name (cat "make-" sname-raw) cm kw stbl))
+           (p-fn (xar-erl-flat-fn-name (cat sname-raw "-p") cm kw stbl))
+           (mk-key (cat "__def_" mk-fn "/" (str nfields)))
+           (p-key (cat "__def_" p-fn "/1")))
+      (bind (vargs fpairs) (xar-erl-struct-ctor-args fatoms (map) nil nil)
+        (let* ((has-mk (has funs mk-key))
+               (mk-line (if has-mk
+                          ""
+                          (cat mk-fn "(" (string-join vargs ", ") ") -> #" rname "{" (string-join fpairs ", ") "}.\n")))
+               (seen1 (if has-mk funs (put funs mk-key t))))
+          (bind (flines seen2) (xar-erl-struct-field-helpers rname sname-raw cm fentries kw stbl seen1 nil)
+            (let* ((has-p (has seen2 p-key))
+                   (p-line (if has-p
+                             ""
+                             (cat p-fn "(X) -> is_record(X, " rname ").\n")))
+                   (seen3 (if has-p seen2 (put seen2 p-key t)))
+                   (hblock (cat mk-line p-line flines)))
+              (values rec-decl (if (fx= (len hblock) 0) "" (cat hblock "\n")) seen3)))))))))
+
+;; Data ADT -> tagged tuple -type comment/spec
+(def xar-erl-data-var-type (v env stbl tpset)
+  (let ((kw (xar-erl-env-kw env)))
+    (if (symbolp v)
+      (cat "{" (xar-erl-adt-tag (str v) kw) "}")
+      (let* ((vraw (str (car v)))
+             (tag (xar-erl-adt-tag vraw kw))
+             (ftys (xar-erl-data-field-types (cdr v) env stbl tpset nil)))
+        (if (null ftys)
+          (cat "{" tag "}")
+          (cat "{" tag ", " (string-join ftys ", ") "}"))))))
+
+;; Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
+(def xar-erl-data-field-types (fields env stbl tpset acc)
+  (if (null fields)
+    (reverse acc)
+    (bind (_fsym has-ty ty) (xar-split-typed-item (car fields))
+      (xar-erl-data-field-types (cdr fields) env stbl tpset
+        (cons (if has-ty (xar-erl-render-type ty env stbl tpset) "any()") acc)))))
+
+;; Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
+(def xar-erl-data-variants-types (vs env stbl tpset acc)
+  (if (null vs)
+    (reverse acc)
+    (xar-erl-data-variants-types (cdr vs) env stbl tpset
+      (cons (xar-erl-data-var-type (car vs) env stbl tpset) acc))))
+
+;; Convert generic type parameter names into Erlang capitalized type variables for `%% -type` comments.
+(def xar-erl-tparams-vars (tps acc)
+  (if (null tps)
+    (reverse acc)
+    (xar-erl-tparams-vars (cdr tps) (cons (xar-erl-tvar-name (car tps)) acc))))
+
+;; Render an algebraic `(data ...)` type as a `%% -type name(Params) :: {tag, ...} | ...` tagged-tuple specification comment.
+(def xar-erl-render-data (form env stbl doc annotate)
+  (bind (_tsym tname-raw tparams0) (xar-split-type-hdr (cadr form))
+    (bind (tparams _evs) (xar-partition-tparams tparams0)
+      (let* ((kw (xar-erl-env-kw env))
+             (cm (xar-erl-env-curmod env))
+             (tatom (xar-erl-flat-fn-name tname-raw cm kw stbl))
+             (tpset (xar-tparam-strs-to-set tparams (map)))
+             (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
+             (tvars (xar-erl-tparams-vars tparams nil))
+             (vstrs (xar-erl-data-variants-types (cddr form) env stbl-tp tpset nil))
+             (ann (if annotate (xar-erl-annotate-line form) ""))
+             (rhs (if (null vstrs) "none()" (string-join vstrs " | "))))
+        (cat ann doc "%% -type " tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n")))))
+
+;; Recognize Alien primitive/container names that translate directly to built-in Erlang Dialyzer types.
+(def xar-erl-prim-type-p (nm)
+  (or (equal nm "i64") (equal nm "int") (equal nm "fixnum") (equal nm "num")
+      (equal nm "f64") (equal nm "float")
+      (equal nm "bool") (equal nm "boolean")
+      (equal nm "str") (equal nm "string") (equal nm "slice")
+      (equal nm "sym") (equal nm "symbol")
+      (equal nm "pid") (equal nm "any") (equal nm "val") (equal nm "t")
+      (equal nm "f64-vec") (equal nm "f32-vec")
+      (equal nm "i64-vec") (equal nm "i32-vec") (equal nm "u8-vec")
+      (equal nm "list") (equal nm "vec") (equal nm "vector") (equal nm "pvec")
+      (equal nm "map") (equal nm "pair") (equal nm "tuple") (equal nm "future")))
+
+;; Return the set of built-in Erlang `name/arity` type keys that must not be redefined by user `-type` attributes.
+(def xar-erl-builtin-type-set ()
+  (xar-list-to-set
+    (list "integer/0" "string/0" "list/0" "list/1" "map/0" "boolean/0"
+          "term/0" "number/0" "node/0" "timeout/0" "byte/0" "char/0"
+          "any/0" "none/0" "tuple/0" "atom/0" "float/0" "binary/0"
+          "bitstring/0" "pid/0" "port/0" "reference/0" "function/0" "fun/0"
+          "iolist/0" "iodata/0" "module/0" "mfa/0" "arity/0" "identifier/0"
+          "no_return/0" "pos_integer/0" "neg_integer/0" "non_neg_integer/0"
+          "nonempty_list/0" "nonempty_list/1" "maybe_improper_list/0"
+          "maybe_improper_list/2" "nonempty_improper_list/2"
+          "nonempty_maybe_improper_list/0" "nonempty_maybe_improper_list/2"
+          "nonempty_string/0" "nonempty_binary/0" "nonempty_bitstring/0"
+          "nil/0" "dynamic/0")))
+
+;; Check whether a list of type parameter names contains duplicate Erlang variable spellings.
+(def xar-erl-tparams-dup-p (tps seen)
+  (if (null tps)
+    nil
+    (let ((v (xar-erl-tvar-name (car tps))))
+      (if (has seen v)
+        t
+        (xar-erl-tparams-dup-p (cdr tps) (put seen v t))))))
+
+;; Check whether a lowercased type parameter occurs anywhere inside a proper list of Alien type expressions.
+(def xar-erl-tvar-used-list-p (tp xs)
+  (cond
+    ((null xs) nil)
+    ((pairp xs)
+     (if (xar-erl-tvar-used-p tp (car xs))
+       t
+       (xar-erl-tvar-used-list-p tp (cdr xs))))
+    (t nil)))
+
+;; Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
+(def xar-erl-tvar-used-p (tp ty)
+  (cond
+    ((xar-t15-record-p ty) (xar-t15-erl-record-tvar-used-p tp ty))
+    ((xar-t18b-dyn-type-p ty) nil)
+    ((symbolp ty)
+     (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (equal nm tp)))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (let ((args (cdr ty)))
+         (cond
+           ((or (equal hn "list") (equal hn "vec") (equal hn "pvec") (equal hn "?"))
+            (and (pairp args) (xar-erl-tvar-used-p tp (car args))))
+           ((xar-str-eq2 hn "map" "pair")
+            (or (and (pairp args) (xar-erl-tvar-used-p tp (car args)))
+                (and (pairp args) (pairp (cdr args)) (xar-erl-tvar-used-p tp (cadr args)))))
+           ((xar-str-eq2 hn "values" "tuple")
+            (and (xar-proper-list-p args) (xar-erl-tvar-used-list-p tp args)))
+           ((equal hn "future") nil)
+           ((xar-str-eq2 hn "fn" "function")
+            (or (and (pairp args) (xar-proper-list-p (car args))
+                     (xar-erl-tvar-used-list-p tp (car args)))
+                (and (pairp args) (pairp (cdr args))
+                     (xar-erl-tvar-used-p tp (cadr args)))))
+           ((equal hn "struct")
+            (and (pairp args) (null (cdr args)) (xar-erl-tvar-used-p tp (car args))))
+           ((equal hn "or")
+            (and (xar-proper-list-p args) (xar-erl-tvar-used-list-p tp args)))
+           ((equal hn "pid") nil)
+           (t
+            (and (xar-proper-list-p args) (xar-erl-tvar-used-list-p tp args)))))))
+    (t nil)))
+
+;; Format generic type parameters for an Erlang `-type` header, mapping bare `_` to `_V` and prefixing `_` on parameters unused in the RHS so `erlc` accepts them.
+(def xar-erl-alias-tparams-vars (tps ty acc)
+  (if (null tps)
+    (reverse acc)
+    (let* ((tp (car tps))
+           (v0 (xar-erl-tvar-name tp))
+           (v (if (or (xar-erl-tvar-used-p tp ty)
+                      (and (fx> (len v0) 0) (fx= (at v0 0) 95)))
+                v0
+                (cat "_" v0))))
+      (xar-erl-alias-tparams-vars (cdr tps) ty (cons v acc)))))
+
+;; Validate that every type expression in a list is safe to emit inside a real Erlang `-type` attribute.
+(def xar-erl-type-safe-list-p (xs env stbl tpset safe-set)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (xar-erl-type-safe-p (car xs) env stbl tpset safe-set)
+       (xar-erl-type-safe-list-p (cdr xs) env stbl tpset safe-set)
+       nil))
+    (t nil)))
+
+;; Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
+(def xar-erl-type-safe-p (ty env stbl tpset safe-set)
+  (cond
+    ((xar-t15-record-p ty) (xar-t15-erl-record-safe-p ty env stbl tpset safe-set))
+    ((xar-t18b-dyn-type-p ty) t)
+    ((xar-t15-projection-trait ty stbl) t)
+    ((symbolp ty)
+     (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
+         (cond
+           ((and (not (null tpset)) (has tpset nm)) t)
+           ((xar-erl-prim-type-p nm) t)
+           (t
+            (bind (tatom is-rem) (xar-erl-resolve-type-atom raw-sym env stbl)
+              (and (not is-rem) (has safe-set (cat tatom "/0")))))))))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (let ((args (cdr ty))
+             (raw-hd (if isb (sub (str (car ty)) 1 (len (str (car ty)))) (str (car ty)))))
+         (cond
+           ((or (equal hn "list") (equal hn "vec") (equal hn "pvec") (equal hn "?"))
+            (if (pairp args) (xar-erl-type-safe-p (car args) env stbl tpset safe-set) t))
+           ((xar-str-eq2 hn "map" "pair")
+            (and (if (pairp args) (xar-erl-type-safe-p (car args) env stbl tpset safe-set) t)
+                 (if (and (pairp args) (pairp (cdr args))) (xar-erl-type-safe-p (cadr args) env stbl tpset safe-set) t)))
+           ((xar-str-eq2 hn "values" "tuple")
+            (and (xar-proper-list-p args) (xar-erl-type-safe-list-p args env stbl tpset safe-set)))
+           ((equal hn "future") t)
+           ((xar-str-eq2 hn "fn" "function")
+            (and (if (and (pairp args) (xar-proper-list-p (car args)))
+                   (xar-erl-type-safe-list-p (car args) env stbl tpset safe-set)
+                   t)
+                 (if (and (pairp args) (pairp (cdr args)))
+                   (xar-erl-type-safe-p (cadr args) env stbl tpset safe-set)
+                   t)))
+           ((equal hn "struct")
+            (if (and (pairp args) (null (cdr args)))
+              (xar-erl-type-safe-p (car args) env stbl tpset safe-set)
+              t))
+           ((equal hn "or")
+            (and (xar-proper-list-p args) (xar-erl-type-safe-list-p args env stbl tpset safe-set)))
+           ((equal hn "pid") t)
+           ((xar-prim-vec-head-p hn) (fx>= (xar-prim-vec-len args) 0))
+           (t
+            (bind (tatom is-rem) (xar-erl-resolve-type-atom raw-hd env stbl)
+              (let* ((vargs (xar-strip-eff-type-args args (string-downcase (str (car ty)))
+                              stbl (xar-env-to-mod-ctx env)))
+                     (n (xar-proper-list-len vargs)))
+                (and (not is-rem)
+                     (fx>= n 0)
+                     (has safe-set (cat tatom "/" (str n)))
+                     (xar-erl-type-safe-list-p vargs env stbl tpset safe-set)))))))))
+    (t t)))
+
+;; Collect all `(type ...)` alias declarations across top-level and module forms, skipping duplicates and built-in Erlang type keys.
+(def xar-erl-collect-type-aliases-loop (forms env stbl pos-pfx idx builtins seen acc)
+  (if (null forms)
+    (values (reverse acc) seen)
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (nidx (fx+ idx 1)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc)
+        (let ((hn (str (car f)))
+              (flen (xar-proper-list-len f)))
+          (cond
+            ((equal hn "import")
+             (xar-erl-collect-type-aliases-loop rem (xar-erl-env-apply-import env f stbl) stbl pos-pfx nidx builtins seen acc))
+            ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
+             (let* ((mlow (string-downcase (str (cadr f))))
+                    (cpfx (if (equal pos-pfx "t:") (cat "m:" (str idx) ":") (cat pos-pfx (str idx) ":")))
+                    (menv (xar-erl-env-with-mod env mlow (map) (map))))
+               (bind (sub-entries seen1)
+                   (xar-erl-collect-type-aliases-loop (cddr f) menv stbl cpfx 0 builtins seen nil)
+                 (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen1
+                   (xar-rev-append sub-entries acc)))))
+            ((and (or (equal hn "type") (equal hn "newtype")) (fx>= flen 3)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (bind (_tsym traw tparams0) (xar-split-type-hdr (cadr f))
+               (bind (tparams _evs) (xar-partition-tparams tparams0)
+                 (let* ((kw (xar-erl-env-kw env))
+                        (cm (xar-erl-env-curmod env))
+                        (tatom (xar-erl-flat-fn-name traw cm kw stbl))
+                        (arity (xar-proper-list-len tparams))
+                        (ta-key (cat tatom "/" (str arity)))
+                        (pos-key (cat pos-pfx (str idx)))
+                        (dup-tp (xar-erl-tparams-dup-p tparams (map)))
+                        (raw-tgt (car (cddr f)))
+                        (tgt (if (equal hn "newtype")
+                               (bind (bc _a) (xar-t21a-unwrap-base raw-tgt stbl (xar-env-to-mod-ctx env)) bc)
+                               raw-tgt)))
+                   (if (or dup-tp (has seen ta-key) (has builtins ta-key))
+                     (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc)
+                     (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins
+                       (put seen ta-key t)
+                       (cons (vec ta-key pos-key tparams tgt env tparams0) acc)))))))
+            (t
+             (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc))))))))
+
+;; Run one filtering pass over collected Erlang type aliases, retaining only those whose RHS is `erlc`-safe under `safe-set`.
+(def xar-erl-filter-safe-once (entries stbl safe-set next-set dropped)
+  (if (null entries)
+    (values next-set dropped)
+    (let* ((e (car entries))
+           (ta-key (at e 0))
+           (tparams (at e 2))
+           (target (at e 3))
+           (eenv (at e 4))
+           (tparams0 (if (fx> (len e) 5) (at e 5) tparams)))
+      (if (not (has safe-set ta-key))
+        (xar-erl-filter-safe-once (cdr entries) stbl safe-set next-set dropped)
+        (let* ((tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0)))
+          (if (xar-erl-type-safe-p target eenv stbl-tp tpset safe-set)
+            (xar-erl-filter-safe-once (cdr entries) stbl safe-set (put next-set ta-key t) dropped)
+            (xar-erl-filter-safe-once (cdr entries) stbl safe-set next-set t)))))))
+
+;; Compute the greatest fixed point of mutually `erlc`-safe Erlang `-type` aliases.
+(def xar-erl-compute-safe-types (entries stbl safe-set)
+  (bind (next-set dropped) (xar-erl-filter-safe-once entries stbl safe-set (map) nil)
+    (if dropped
+      (xar-erl-compute-safe-types entries stbl next-set)
+      next-set)))
+
+;; Extract positional keys and ordered `atom/arity` export entries for all `erlc`-safe Erlang type aliases.
+(def xar-erl-finalize-safe-types (entries safe-set safe-pos exp-acc)
+  (if (null entries)
+    (values safe-pos (reverse exp-acc))
+    (let* ((e (car entries))
+           (ta-key (at e 0))
+           (pos-key (at e 1)))
+      (if (has safe-set ta-key)
+        (xar-erl-finalize-safe-types (cdr entries) safe-set (put safe-pos pos-key t) (cons ta-key exp-acc))
+        (xar-erl-finalize-safe-types (cdr entries) safe-set safe-pos exp-acc)))))
+
+;; Render a `(type Alias Target)` or `(type (Alias tp1 ...) Target)` form as a real Erlang `-type` attribute when `erlc`-safe, or a `%% -type` comment otherwise.
+(def xar-erl-render-type-alias (form env stbl doc annotate pos-key)
+  (bind (_tsym tname-raw tparams0) (xar-split-type-hdr (cadr form))
+    (bind (tparams _evs) (xar-partition-tparams tparams0)
+      (let* ((target-ty (car (cddr form)))
+             (kw (xar-erl-env-kw env))
+             (cm (xar-erl-env-curmod env))
+             (tatom (xar-erl-flat-fn-name tname-raw cm kw stbl))
+             (tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
+             (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
+             (tvars (xar-erl-alias-tparams-vars tparams target-ty nil))
+             (rhs (xar-erl-render-type target-ty env stbl-tp tpset))
+             (ann (if annotate (xar-erl-annotate-line form) ""))
+             ;; Erlang has no block comment, so a refinement alias carries its predicate on its own
+             ;; `%` line above the declaration instead of inline in the type.
+             (note (if (xar-t12-refine-p target-ty stbl (xar-env-to-mod-ctx env))
+                     (cat "% " (xar-t12-refine-note target-ty) "\n")
+                     ""))
+             (spos (if (null stbl) nil (get stbl "__erl_safe_pos")))
+             (pfx (if (and (not (null spos)) (has spos pos-key)) "-type " "%% -type ")))
+        (cat ann doc note pfx tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n")))))
+
+;; Apply (import ...) to Erlang env
+(def xar-erl-env-apply-import (env f stbl)
+  (if (not (and (pairp (cdr f)) (symbolp (cadr f))))
+    env
+    (let ((tm (string-downcase (str (cadr f)))))
+      (bind (has-al alias has-on onlys)
+          (xar-parse-import-opts (cddr f) nil nil nil nil)
+        (let* ((apfx (if has-al (string-downcase (str alias)) tm))
+               (al1 (put (xar-erl-env-aliases env) apfx tm))
+               (uq0 (xar-erl-env-unqual env))
+               (uq1 (cond
+                      ((and has-on (xar-proper-list-p onlys))
+                       (xar-env-add-only uq0 tm onlys))
+                      (has-al uq0)
+                      (t
+                       (let* ((exp-all (if (null stbl) nil (get stbl (cat "__mod_exp_all_" tm))))
+                              (exps (if (null stbl) nil (get stbl (cat "__mod_exps_" tm)))))
+                         (if (and (not exp-all) (not (null exps)))
+                           (xar-env-add-keys uq0 tm (map-keys exps))
+                           (let ((defs (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))
+                             (if (null defs) uq0 (xar-env-add-keys uq0 tm (map-keys defs))))))))))
+          (xar-erl-env-with-mod env (xar-erl-env-curmod env) al1 uq1))))))
+
+;; Top-level walk collecting records, type specs, functions, and stray expressions with positional docblocks and recursive `pos-pfx` keys.
+(def xar-erl-render-forms-loop (forms env stbl docs doc-pfx pos-pfx idx annotate rec-acc type-acc fn-acc top-acc)
+  (if (null forms)
+    (values rec-acc type-acc fn-acc top-acc)
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (nidx (fx+ idx 1)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc fn-acc (cons f top-acc))
+        (let ((hn (str (car f)))
+              (flen (xar-proper-list-len f))
+              (doc (xar-render-docblock-for f docs doc-pfx idx "erl")))
+          (cond
+            ((and (fx>= flen 3)
+                  (or (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                           (xar-fn-hdr-p (cadr f)))
+                      (and (equal hn "defmacro") (symbolp (cadr f)))))
+             (let ((code (xar-erl-render-defun f
+                           (xar-str-eq2 hn "def-" "defun-local")
+                           (equal hn "defmacro")
+                           env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
+            ((and (xar-str-eq2 hn "struct" "defstruct")
+                  (fx>= flen 2)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (bind (rdecl hcode funs2) (xar-erl-render-struct f env stbl doc annotate)
+               (let ((env2 (xar-erl-env-make (xar-erl-env-rmap env) (xar-erl-env-used env)
+                             (xar-erl-env-kw env) (xar-erl-env-curmod env)
+                             (xar-erl-env-aliases env) (xar-erl-env-unqual env)
+                             funs2 (xar-erl-env-vars env))))
+                 (xar-erl-render-forms-loop rem env2 stbl docs doc-pfx pos-pfx nidx annotate
+                   (cons rdecl rec-acc) type-acc
+                   (if (fx= (len hcode) 0) fn-acc (cons hcode fn-acc))
+                   top-acc))))
+            ((and (equal hn "data") (fx>= flen 2)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (let ((tdecl (xar-erl-render-data f env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+            ((and (equal hn "type") (fx>= flen 3)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (let ((tdecl (xar-erl-render-type-alias f env stbl doc annotate (cat pos-pfx (str idx)))))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+            ((xar-t21a-newtype-form-p f)
+             (let ((tdecl (xar-t21a-render-erl-decl f env stbl doc annotate (cat pos-pfx (str idx)))))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+            ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
+             (let* ((raw (str (cadr f)))
+                    (kw (xar-erl-env-kw env))
+                    (cm (xar-erl-env-curmod env))
+                    (vfn (xar-erl-flat-fn-name raw cm kw stbl))
+                    (init (if (fx>= flen 3) (car (cddr f)) nil))
+                    (ann (if annotate (xar-erl-annotate-line f) "")))
+               (bind (istr _u) (xar-erl-expr init env stbl t 1)
+                 (let ((code (cat ann vfn "() ->\n    " istr ".\n\n")))
+                   (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))))
+            ((xar-trait-form-p f)
+             (let ((tdecl (xar-erl-render-trait f env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+            ((xar-impl-form-p f)
+             (let ((code (xar-erl-render-impl f env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
+            ((equal hn "export")
+             (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc fn-acc top-acc))
+            ((equal hn "extern-c")
+             (let ((code (cat doc (xar-render-extern-c f (xar-env-empty-s "erl" stbl) "erl"))))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
+            ((equal hn "export-c")
+             (let ((code (cat doc (xar-render-export-c f (xar-env-empty-s "erl" stbl) "erl"))))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
+            ((equal hn "import")
+             (let ((env2 (xar-erl-env-apply-import env f stbl)))
+               (xar-erl-render-forms-loop rem env2 stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc fn-acc top-acc)))
+            ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
+             (let* ((mraw (str (cadr f)))
+                    (mlow (string-downcase mraw))
+                    (cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") ""))
+                    (pcpfx (if (equal pos-pfx "t:") (cat "m:" (str idx) ":") (cat pos-pfx (str idx) ":")))
+                    (mhdr (cat doc "% module " (xar-sanitize-comment mraw nil) "\n\n"))
+                    (menv (xar-erl-env-with-mod env mlow (map) (map))))
+               (bind (r1 t1 f1 top1)
+                   (xar-erl-render-forms-loop (cddr f) menv stbl docs cpfx pcpfx 0 annotate
+                     rec-acc type-acc (cons mhdr fn-acc) top-acc)
+                 (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate r1 t1 f1 top1))))
+            (t
+             (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc fn-acc (cons f top-acc)))))))))
+
+;; ---- Minimal al_* Erlang runtime helpers (emitted ONLY when referenced) ----
+
+;; Scan rendered Erlang code for referenced `al_*` helpers and close transitive helper dependencies (`al_assert` -> `al_truthy`, `al_f64` -> `al_int`).
+(def xar-erl-helpers-used (body)
+  (let* ((u0 (xar-list-to-set (xar-helpers-used-loop (xar-erl-helper-names) body nil)))
+         (u1 (if (has u0 "al_assert") (put u0 "al_truthy" t) u0))
+         (u2 (if (has u1 "al_f64") (put u1 "al_int" t) u1)))
+    u2))
+
+;; Emit minimal Erlang definitions for only the `al_*` Alien semantics helper functions referenced in the rendered module.
+(def xar-erl-render-helpers (body)
+  (let ((used (xar-erl-helpers-used body)))
+    (if (null (map-keys used))
+      ""
+      (cat
+        "%% Alien semantics helpers\n\n"
+        (xar-cge-m-prelude used
+          ("al_truthy" "al_truthy(nil) -> false;\n"
+                       "al_truthy(false) -> false;\n"
+                       "al_truthy(_) -> true.\n\n")
+          ("al_assert" "al_assert(Cond, Kind) ->\n"
+                       "    case al_truthy(Cond) of\n"
+                       "        true -> ok;\n"
+                       "        false -> erlang:error({contract_failed, Kind})\n"
+                       "    end.\n\n")
+          ("al_div" "al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
+                    "    Q = A div B,\n"
+                    "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n"
+                    "        true -> Q - 1;\n"
+                    "        false -> Q\n"
+                    "    end;\n"
+                    "al_div(A, B) when is_float(A), is_float(B) ->\n"
+                    "    A / B.\n\n")
+          ("al_mod" "al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
+                    "    M = A rem B,\n"
+                    "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n"
+                    "        true -> M + B;\n"
+                    "        false -> M\n"
+                    "    end.\n\n")
+          ("al_wrap" "al_wrap(X) when is_integer(X) ->\n"
+                     "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n")
+          ("al_equal" "al_equal(A, B) -> A =:= B.\n\n")
+          ("al_eq" "al_eq(A, B) -> A =:= B.\n\n")
+          ("al_vec" "al_vec(Xs) -> {al_vec, Xs}.\n\n")
+          ("al_at" "al_at(nil, _) -> nil;\n"
+                   "al_at({al_vec, L}, I) ->\n"
+                   "    Len = length(L),\n"
+                   "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                   "    lists:nth(K + 1, L);\n"
+                   "al_at(L, I) when is_list(L) ->\n"
+                   "    Len = length(L),\n"
+                   "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                   "    lists:nth(K + 1, L).\n\n")
+          ("al_map_get_or" "al_map_get_or(M, K, D) when is_map(M) ->\n"
+                           "    case maps:find(K, M) of\n"
+                           "        {ok, V} -> V;\n"
+                           "        error -> D\n"
+                           "    end;\n"
+                           "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n")
+          ("al_map_fold" "al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->\n"
+                         "    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);\n"
+                         "al_map_fold(_, _, _) -> erlang:error(badarg).\n\n")
+          ("al_vec_get_or" "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n"
+                           "    Len = length(L),\n"
+                           "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                           "    case K >= 0 andalso K < Len of\n"
+                           "        true -> lists:nth(K + 1, L);\n"
+                           "        false -> D\n"
+                           "    end;\n"
+                           "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n")
+          ("al_list_head_or" "al_list_head_or(nil, D) -> D;\n"
+                             "al_list_head_or([], D) -> D;\n"
+                             "al_list_head_or([H | _], _) -> H;\n"
+                             "al_list_head_or(_, _) -> erlang:error(badarg).\n\n")
+          ("al_try_parse_lisp" "al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n"
+                               "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n")
+          ("al_put" "al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n"
+                    "al_put({al_vec, L}, I, V) ->\n"
+                    "    Len = length(L),\n"
+                    "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                    "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n"
+                    "    {al_vec, Prefix ++ [V | Suffix]}.\n\n")
+          ("al_len" "al_len(nil) -> 0;\n"
+                    "al_len({al_vec, L}) -> length(L);\n"
+                    "al_len(M) when is_map(M) -> map_size(M);\n"
+                    "al_len(L) when is_list(L) -> length(L);\n"
+                    "al_len(B) when is_binary(B) -> byte_size(B).\n\n")
+          ("al_sub" "al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n"
+                    "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n")
+          ("al_nth" "al_nth(I, L) when is_list(L), I >= 0 ->\n"
+                    "    case I < length(L) of\n"
+                    "        true -> lists:nth(I + 1, L);\n"
+                    "        false -> nil\n"
+                    "    end;\n"
+                    "al_nth(_, _) -> nil.\n\n")
+          ("al_cons" "al_cons(H, nil) -> [H];\n"
+                     "al_cons(H, T) -> [H | T].\n\n")
+          ("al_car" "al_car([H | _]) -> H;\n"
+                    "al_car(_) -> nil.\n\n")
+          ("al_cdr" "al_cdr([_ | T]) -> T;\n"
+                    "al_cdr(_) -> nil.\n\n")
+          ("al_str" "al_str(X) when is_integer(X) -> integer_to_list(X);\n"
+                    "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n"
+                    "al_str(X) when is_atom(X) -> atom_to_list(X);\n"
+                    "al_str(X) when is_list(X) -> X;\n"
+                    "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n")
+          ("al_int" "al_int(X) when is_integer(X) -> X;\n"
+                    "al_int(X) when is_float(X) -> trunc(X);\n"
+                    "al_int(S) when is_list(S) ->\n"
+                    "    case string:to_integer(string:trim(S, leading)) of\n"
+                    "        {N, _} when is_integer(N) -> N;\n"
+                    "        _ -> 0\n"
+                    "    end.\n\n")
+          ("al_f64" "al_f64(X) when is_float(X) -> X;\n"
+                    "al_f64(X) when is_integer(X) ->\n"
+                    "    try float(X)\n"
+                    "    catch\n"
+                    "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n"
+                    "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n"
+                    "    end;\n"
+                    "al_f64(S) when is_list(S) ->\n"
+                    "    case string:to_float(S) of\n"
+                    "        {F, _} when is_float(F) -> F;\n"
+                    "        _ -> al_f64(al_int(S))\n"
+                    "    end.\n\n")
+          ("al_sym" "al_sym(S) when is_list(S) -> list_to_atom(S);\n"
+                    "al_sym(A) when is_atom(A) -> A.\n\n")
+          ("al_vec_sum" "al_vec_sum({al_vec, L}) -> lists:sum(L);\n"
+                        "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n")
+          ("al_apply" "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n")
+          ("al_future" "al_future(Thunk) ->\n"
+                       "    Ref = make_ref(),\n"
+                       "    Parent = self(),\n"
+                       "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n"
+                       "    {al_future, Ref}.\n\n")
+          ("al_force" "al_force({al_future, Ref}) ->\n"
+                      "    receive {Ref, Val} -> Val end.\n\n")
+          ("al_try" "al_try(Thunk) ->\n"
+                    "    try {al_vec, [ok, Thunk()]}\n"
+                    "    catch _:Reason -> {al_vec, [err, Reason]}\n"
+                    "    end.\n\n")
+          ("al_while" "al_while(Cond, Body) ->\n"
+                      "    case Cond() of\n"
+                      "        true -> Body(), al_while(Cond, Body);\n"
+                      "        false -> nil\n"
+                      "    end.\n\n")
+          ("al_pairp" "al_pairp([_ | _]) -> true;\n"
+                      "al_pairp(_) -> false.\n\n")
+          ("al_null" "al_null(nil) -> true;\n"
+                     "al_null([]) -> true;\n"
+                     "al_null(_) -> false.\n\n")
+          ("al_vecp" "al_vecp({al_vec, _}) -> true;\n"
+                     "al_vecp(_) -> false.\n\n")
+          ("al_futurep" "al_futurep({al_future, _}) -> true;\n"
+                        "al_futurep(_) -> false.\n\n"))))))
+
+;; ---- Erlang program entrypoints ----
+
+;; ---- Wave-T9C traits & impls (Erlang) ----
+
+;; Render the parameter types of a trait method header for an Erlang callback comment.
+(def xar-erl-trait-ptys (params env stbl tpset (acc xar-StrList)) -> str
+  (if (not (pairp params))
+    (string-join (reverse acc) ", ")
+    (bind (_ps has-ty ty) (xar-split-typed-item (car params))
+      (xar-erl-trait-ptys (cdr params) env stbl tpset
+        (cons (if has-ty (xar-erl-render-type ty env stbl tpset) "any()") acc)))))
+
+;; Emit one `-callback` comment per trait method, the Erlang reading of the contract each impl meets.
+(def xar-erl-trait-callbacks (ms env stbl kw tpset (acc xar-StrList)) -> str
+  (if (null ms)
+    (bytes-concat (reverse acc))
+    (bind (mraw params has-ret ret) (xar-trait-method-parts (car ms))
+      (xar-erl-trait-callbacks (cdr ms) env stbl kw tpset
+        (cons (cat "% -callback " (xar-erl-flat-fn-name mraw (xar-erl-env-curmod env) kw stbl)
+                "(" (xar-erl-trait-ptys params env stbl tpset nil) ") -> "
+                (if has-ret (xar-erl-render-type ret env stbl tpset) "any()") ".\n")
+          acc)))))
+
+;; Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+;; since the dispatch itself is resolved before any Erlang code exists.
+(def xar-erl-render-trait (f env stbl doc annotate)
+  (if (xar-t15-trait-p f)
+    (xar-t15-erl-render-trait f env stbl doc annotate)
+    (bind (traw tyvar) (xar-trait-hdr f)
+    (let* ((kw (xar-erl-env-kw env))
+           (cm (xar-erl-env-curmod env))
+           (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (tbase (map-get-or stbl (cat "__trait_pascal_" tkey) (xar-key-base tkey)))
+           (tname (if (and (not (null cm)) (not (xar-erl-is-single-mod-p cm stbl)))
+                    (cat (xar-erl-mod-atom cm kw) "__" tbase)
+                    tbase))
+           (tpset (if (equal tyvar "") nil (xar-tparam-strs-to-set (list tyvar) (map))))
+           (stbl-tp (xar-stbl-with-tpset stbl tpset))
+           (ann (if annotate (xar-erl-annotate-line f) "")))
+      (cat doc ann "% " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
+        (xar-t18b-trait-eff-comment f "% ")
+        (xar-erl-trait-supers-note f tname stbl)
+        (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil)
+        (xar-erl-trait-defaults-note f kw stbl) "\n")))))
+
+;; Comment recording a trait's supertraits: every impl of the trait also implements each of them.
+(def xar-erl-trait-supers-note (f (tname str) stbl) -> str
+  (let ((sups (xar-map-list (xar-trait-super-raws f)
+                (lambda (r) (map-get-or stbl (cat "__trait_pascal_" (string-downcase r)) r)))))
+    (if (null sups)
+      ""
+      (cat "% Supertraits: " (string-join sups ", ") " (every " tname " impl also implements each).\n"))))
+
+;; Comment marking a trait's default methods as optional callbacks and naming the shared default
+;; function an impl that omits one falls back to.
+(def xar-erl-trait-defaults-note (f kw stbl) -> str
+  (let ((ds (xar-trait-defaults f)))
+    (if (null ds)
+      ""
+      (bind (traw _tv) (xar-trait-hdr f)
+        (let* ((tlow (string-downcase traw))
+               (arity (lambda (d) (str (xar-proper-list-len (xar-strip-rest-marker (car (cddr d)) nil)))))
+               (opts (xar-map-list ds (lambda (d) (cat (xar-erl-flat-fn-name (str (cadr d)) nil kw stbl) "/" (funcall arity d)))))
+               (dfl (xar-map-list ds (lambda (d) (cat (xar-erl-flat-fn-name (str (xar-trait-default-ref f (string-downcase (str (cadr d))))) nil kw stbl)
+                                                    "/" (funcall arity d))))))
+          (cat "% -optional_callbacks([" (string-join opts ", ") "]).\n"
+            "% Defaults: an impl omitting a method falls back to " (string-join dfl ", ") ".\n"))))))
+
+;; Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
+;; `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+(def xar-erl-vec-elem-guard ((base str) (vn str) (elem str)) -> str
+  (cond
+    ((equal elem "f64") (cat base ", (element(2, " vn ") =:= [] orelse is_float(hd(element(2, " vn "))))"))
+    ((equal elem "i64") (cat base ", (element(2, " vn ") =:= [] orelse is_integer(hd(element(2, " vn "))))"))
+    ((equal elem "bool")
+     (cat base ", (element(2, " vn ") =:= [] orelse is_boolean(hd(element(2, " vn "))) orelse hd(element(2, " vn ")) =:= nil)"))
+    ((equal elem "str") (cat base ", (element(2, " vn ") =:= [] orelse is_list(hd(element(2, " vn "))))"))
+    (t base)))
+
+;; Resolve a concrete impl type head label (`point`, `color`, `m/color`) to its canonical struct or
+;; ADT key in `stbl` using Erlang's module scope, aliases, and unqualified imports.
+(def xar-erl-impl-resolve-tkey ((tlab str) env stbl)
+  (if (or (null stbl) (fx= (len tlab) 0))
+    nil
+    (let* ((n (len tlab))
+           (sl (xar-last-slash-loop tlab 0 n -1)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (let* ((pfx (string-downcase (sub tlab 0 sl)))
+               (meml (string-downcase (sub tlab (fx+ sl 1) n)))
+               (al (if (null env) nil (xar-erl-env-aliases env)))
+               (tm (if (null al) pfx (get-or al pfx pfx)))
+               (qk (cat tm "/" meml)))
+          (if (or (has stbl (cat "__is_struct_" qk)) (has stbl (cat "__adt_vraws_" qk))) qk nil))
+        (let* ((cm (if (null env) nil (xar-erl-env-curmod env)))
+               (uq (if (null env) nil (xar-erl-env-unqual env)))
+               (tm (if (null uq) nil (get uq tlab)))
+               (ck (if (null cm) nil (cat cm "/" tlab)))
+               (uk (if (null tm) nil (cat tm "/" tlab))))
+          (cond
+            ((and (not (null ck))
+                  (or (has stbl (cat "__is_struct_" ck)) (has stbl (cat "__adt_vraws_" ck))))
+             ck)
+            ((and (not (null uk))
+                  (or (has stbl (cat "__is_struct_" uk)) (has stbl (cat "__adt_vraws_" uk))))
+             uk)
+            ((or (has stbl (cat "__is_struct_" tlab)) (has stbl (cat "__adt_vraws_" tlab))) tlab)
+            (t nil)))))))
+
+;; Build `element(1, X) =:= <tag>` disjuncts for every variant of an Erlang ADT tuple guard.
+(def xar-erl-adt-tag-checks (vraws (vn str) kw acc)
+  (if (not (pairp vraws))
+    (reverse acc)
+    (let ((tag (xar-erl-adt-tag (car vraws) kw)))
+      (xar-erl-adt-tag-checks (cdr vraws) vn kw
+        (cons (cat "element(1, " vn ") =:= " tag) acc)))))
+
+;; Compute the Erlang record atom for a resolved struct key (`point` or `m/point`).
+(def xar-erl-struct-key-atom ((tkey str) kw stbl) -> str
+  (let ((sl (xar-last-slash-loop tkey 0 (len tkey) -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) (len tkey))
+             (xar-mod-has-type-p (sub tkey 0 sl) (sub tkey (fx+ sl 1) (len tkey)) stbl))
+      (xar-erl-flat-fn-name (sub tkey (fx+ sl 1) (len tkey)) (sub tkey 0 sl) kw stbl)
+      (xar-erl-flat-fn-name tkey nil kw stbl))))
+
+;; Erlang guard testing one impl's concrete type (including primitives, nil-inclusive booleans,
+;; non-boolean symbols, structs, ADTs, `{al_vec, L}` vectors, and length-indexed vectors), or `""`
+;; when the type has no cheap guard and becomes the catch-all.
+(def xar-erl-type-guard (ty (vn str) env stbl) -> str
+  (let* ((tlab (xar-ty-head-label ty))
+         (vlen (xar-ty-sized-len ty))
+         (elem (xar-ty-elem-head ty))
+         (kw (if (null env) nil (xar-erl-env-kw env)))
+         (tkey (xar-erl-impl-resolve-tkey tlab env stbl))
+         (vraws (if (null tkey) nil (get stbl (cat "__adt_vraws_" tkey))))
+         (is-struct (and (not (null tkey)) (has stbl (cat "__is_struct_" tkey)))))
+    (cond
+      ((xar-str-eq2 tlab "i64" "int") (cat "is_integer(" vn ")"))
+      ((xar-str-eq2 tlab "num" "number") (cat "is_number(" vn ")"))
+      ((equal tlab "f64") (cat "is_float(" vn ")"))
+      ((equal tlab "bool") (cat "(is_boolean(" vn ") orelse " vn " =:= nil)"))
+      ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn "f64")))
+      ((or (equal tlab "i64-vec") (equal tlab "i32-vec") (equal tlab "u8-vec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn "i64")))
+      ((or (equal tlab "vec") (equal tlab "pvec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn elem)))
+      ((or (equal tlab "str") (equal tlab "list"))
+       (cat "is_list(" vn ")"))
+      ((equal tlab "sym") (cat "is_atom(" vn ") andalso not is_boolean(" vn ") andalso " vn " =/= nil"))
+      ((equal tlab "map") (cat "is_map(" vn ")"))
+      (is-struct
+       (let ((rname (xar-erl-struct-key-atom tkey kw stbl)))
+         (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, element(1, " vn ") =:= " rname)))
+      ((not (null vraws))
+       (let ((chks (xar-erl-adt-tag-checks vraws vn kw nil)))
+         (cond
+           ((null chks) "")
+           ((null (cdr chks))
+            (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, " (car chks)))
+           (t
+            (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, ("
+              (string-join chks " orelse ") ")")))))
+      (t ""))))
+
+;; Split Erlang impl records into those with a guard and those without, resolving each impl's target
+;; type in its own module scope so the unguarded catch-all lands last.
+(def xar-erl-split-guarded (recs (vn str) env stbl acc-g acc-u)
+  (if (null recs)
+    (values (reverse acc-g) (reverse acc-u))
+    (let* ((rec (car recs))
+           (ienv (xar-erl-env-with-mod env (xar-impl-rec-mod rec) (xar-impl-rec-al rec) (xar-impl-rec-uq rec))))
+      (bind (_tr ty) (xar-impl-hdr (xar-impl-rec-form rec))
+        (if (fx= (len (xar-erl-type-guard ty vn ienv stbl)) 0)
+          (xar-erl-split-guarded (cdr recs) vn env stbl acc-g (cons rec acc-u))
+          (xar-erl-split-guarded (cdr recs) vn env stbl (cons rec acc-g) acc-u))))))
+
+;; Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+;; impls it subsumes), then the single catch-all clause.
+(def xar-erl-order-impls (recs (vn str) env stbl)
+  (bind (g u) (xar-erl-split-guarded recs vn env stbl nil nil)
+    (let ((g2 (xar-num-impls-last g
+                (lambda (r) (bind (_tr ty) (xar-impl-hdr (xar-impl-rec-form r)) (xar-ty-head-label ty))))))
+      (if (null u) g2 (xar-append-fast g2 (list (car u)))))))
+
+;; Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
+(def xar-erl-param-vars (params (acc xar-StrList)) -> xar-StrList
+  (if (not (pairp params))
+    (reverse acc)
+    (bind (psym _ht _ty) (xar-split-typed-item (car params))
+      (xar-erl-param-vars (cdr params) (cons (xar-erl-var-base (str psym)) acc)))))
+
+;; Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+;; and helper function in that impl's own module scope.
+(def xar-erl-dispatch-clauses ((nm str) (tkey str) (mlow str) recs (vars xar-StrList) (vn str) env kw stbl (acc xar-StrList)) -> str
+  (if (null recs)
+    (bytes-concat (reverse acc))
+    (let* ((rec (car recs))
+           (f (xar-impl-rec-form rec))
+           (imod (xar-impl-rec-mod rec))
+           (ienv (xar-erl-env-with-mod env imod (xar-impl-rec-al rec) (xar-impl-rec-uq rec))))
+      (bind (_traw ty) (xar-impl-hdr f)
+        (let* ((last (null (cdr recs)))
+               (g (if last "" (xar-erl-type-guard ty vn ienv stbl)))
+               (call (cat (xar-erl-flat-fn-name (cat (xar-impl-base-raw-in tkey imod ty) "-" mlow) imod kw stbl)
+                       "(" (string-join vars ", ") ")"))
+               (head (cat nm "(" (string-join vars ", ") ")"
+                       (if (fx= (len g) 0) "" (cat " when " g))
+                       " ->\n    " call (if last ".\n\n" ";\n"))))
+          (xar-erl-dispatch-clauses nm tkey mlow (cdr recs) vars vn env kw stbl (cons head acc)))))))
+
+;; Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module.
+(def xar-erl-trait-dispatchers (mlows (tkey str) recs env stbl (acc xar-StrList)) -> str
+  (if (null mlows)
+    (bytes-concat (reverse acc))
+    (let* ((mlow (car mlows))
+           (tmod (xar-key-mod tkey))
+           (kw (xar-erl-env-kw env))
+           (defs (xar-filter recs (lambda (r) (xar-impl-has-member-p (xar-impl-rec-form r) mlow)))))
+      (xar-erl-trait-dispatchers (cdr mlows) tkey recs env stbl
+        (if (or (null defs) (null (cdr defs)) (not (xar-trait-owns-method-p tkey mlow stbl)))
+          acc
+          (let ((d (car (xar-filter (xar-impl-members (xar-impl-rec-form (car defs)))
+                          (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
+            (bind (params _hr _rt) (xar-def-sig-parts d)
+              (let* ((vars (xar-erl-param-vars params nil))
+                     (didx (xar-trait-dispatch-idx mlow (xar-trait-form-of tkey stbl)))
+                     (vn (if (or (fx< didx 0) (fx>= didx (xar-proper-list-len vars))) "" (nth didx vars)))
+                     (ordered (if (equal vn "") (list (car defs)) (xar-erl-order-impls defs vn env stbl))))
+                (cons (cat "% " (xar-sanitize-comment
+                                  (cat "Alien resolves trait method " mlow
+                                    " statically; this view dispatches on the implementing argument.") nil) "\n"
+                        (xar-erl-dispatch-clauses (xar-erl-flat-fn-name mlow tmod kw stbl)
+                          tkey mlow ordered vars (if (equal vn "") (if (null vars) "X" (car vars)) vn) env kw stbl nil))
+                  acc)))))))))
+
+;; Render every definition one impl expands to with the ordinary Erlang function renderer.
+(def xar-erl-render-impl-defs (ds env stbl annotate (acc xar-StrList)) -> str
+  (if (null ds)
+    (bytes-concat (reverse acc))
+    (xar-erl-render-impl-defs (cdr ds) env stbl annotate
+      (cons (xar-erl-render-defun (car ds) nil nil env stbl "" (and annotate (not (xar-erl-stub-def-p (car ds) stbl)))) acc))))
+
+;; True when an expanded impl member is a synthesized default stub (named after one of its impl's
+;; inherited defaults), which `--annotate` must not present as user source.
+(def xar-erl-stub-def-p (d stbl) -> bool
+  (let ((nm (string-downcase (xar-impl-member-name d))))
+    (map-get-or (if (null stbl) (map) stbl) (cat "__stub_def_" nm) nil)))
+
+;; Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+;; last impl, the monomorphic forwarders under the trait's declaring module.
+(def xar-erl-render-impl (f env stbl doc annotate)
+  (if (xar-t15-impl-p f env stbl)
+    (let* ((cm (xar-erl-env-curmod env))
+           (tkey (xar-resolve-trait-key-raw (str (xar-t15-impl-trait f)) cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (recs (xar-trait-impl-recs tkey stbl))
+           (ddisp (if (xar-impl-is-last-rec-p f cm recs) (xar-t18b-erl-dyn-dispatchers tkey recs env stbl) "")))
+      (cat (xar-t15-erl-render-impl f env stbl doc annotate) ddisp))
+    (bind (traw ty) (xar-impl-hdr f)
+    (let* ((cm (xar-erl-env-curmod env))
+           (kw (xar-erl-env-kw env))
+           (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (tmod (xar-key-mod tkey))
+           (tbase (map-get-or stbl (cat "__trait_pascal_" tkey) (xar-key-base tkey)))
+           (tname (if (and (not (null tmod)) (not (xar-erl-is-single-mod-p tmod stbl)))
+                    (cat (xar-erl-mod-atom tmod kw) "__" tbase)
+                    tbase))
+           (recs (xar-trait-impl-recs tkey stbl))
+           (impls (xar-trait-impls tkey stbl))
+           (is-last (xar-impl-is-last-rec-p f cm recs))
+           (ann (if annotate (xar-erl-annotate-line f) ""))
+           (mems (xar-impl-renamed-members-in f tkey cm))
+           (fwds (if is-last (xar-trait-forwarder-defs tkey stbl) nil))
+           (fwd-env (xar-erl-env-with-mod env tmod (xar-erl-env-aliases env) (xar-erl-env-unqual env)))
+           (disp (if is-last
+                   (xar-erl-trait-dispatchers
+                     (xar-trait-method-lows (xar-trait-form-of tkey stbl) impls) tkey recs env stbl nil)
+                   ""))
+           (ddisp (if is-last (xar-t18b-erl-dyn-dispatchers tkey recs env stbl) "")))
+      (cat doc ann "% " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"
+        (xar-erl-render-impl-defs mems env stbl annotate nil)
+        (xar-erl-render-impl-defs fwds fwd-env stbl annotate nil)
+        disp ddisp)))))
+
+;; Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+;; single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
+(def xar-render-erl-program-docs (forms0 annotate cases docs)
+  (let ((r (with-arena
+             (bind (forms info) (xar-t11-prepare forms0 "erl")
+             (let* ((stats (xar-prescan-with-cases forms cases))
+                    (df (at stats 0))
+                    (st (at stats 1))
+                    (ef (at stats 2))
+                    (kw (xar-erl-build-mangle forms (at stats 7)))
+                    (smod (xar-erl-single-mod forms))
+                    (stbl0 (put (at stats 7) "__kw_erl" kw))
+                    (stbl (if (null smod) stbl0 (put stbl0 "__erl_single_mod" smod)))
+                    (mod-name (if (null smod) "alien_mod" (xar-erl-mod-atom smod kw)))
+                    (eff (xar-format-effects stats))
+                    (banner (cat "% [Alien pure view (erlang) | "
+                                 (str df) " fns, "
+                                 (str st) " structs | "
+                                 (str ef) " effectful]\n"
+                                 (if (null eff) "" (cat "% effects: " eff "\n")))))
+               (bind (funs vars exps) (xar-erl-collect-funs-loop forms nil (xar-mod-ctx-empty nil) kw stbl (map) (map) nil (map))
+                 (let ((env0 (xar-erl-env-make (map) (map) kw nil (map) (map) funs vars)))
+                   (bind (ta-entries ta-seen) (xar-erl-collect-type-aliases-loop forms env0 stbl "t:" 0 (xar-erl-builtin-type-set) (map) nil)
+                     (let ((safe-keys (xar-erl-compute-safe-types ta-entries stbl ta-seen)))
+                       (bind (safe-pos exp-types) (xar-erl-finalize-safe-types ta-entries safe-keys (map) nil)
+                         (let ((stbl2 (put stbl "__erl_safe_pos" safe-pos)))
+                           (bind (rec-acc type-acc fn-acc top-acc)
+                               (xar-erl-render-forms-loop forms env0 stbl2 docs "t:" "t:" 0 annotate nil nil nil nil)
+                             (let* ((top-exprs (reverse top-acc))
+                                    (top-fn (if (null top-exprs)
+                                              ""
+                                              (bind (tb _u) (xar-erl-render-body top-exprs env0 stbl2 t 1)
+                                                (cat "al_toplevel() ->\n    " tb ".\n\n"))))
+                                    (exps-all (if (null top-exprs) exps (xar-append-fast exps (list "al_toplevel/0"))))
+                                    (exp-type-line (if (null exp-types)
+                                                     ""
+                                                     (cat "-export_type([" (string-join exp-types ", ") "]).\n")))
+                                    (mod-hdr (cat "-module(" mod-name ").\n"
+                                                  (if (null exps-all)
+                                                    "-export([]).\n"
+                                                    (cat "-export([" (string-join exps-all ", ") "]).\n"))
+                                                  exp-type-line "\n"))
+                                    (rec-str (bytes-concat (reverse rec-acc)))
+                                    (type-str (bytes-concat (reverse type-acc)))
+                                    (fn-str (cat (bytes-concat (reverse fn-acc)) top-fn))
+                                    (helper-str (cat (xar-erl-render-helpers fn-str) (xar-t11-erl-num-helpers info) (xar-t21-erl-prelude fn-str)))
+                                    (out (xar-go-fix-utf8 (cat banner mod-hdr rec-str type-str fn-str helper-str))))
+                               (vec out df st ef (xar-count-lines out)))))))))))))))
+    (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
+
+;; Render parsed Alien forms to Erlang without raw-source docblocks.
+(def xar-render-erl-program (forms annotate cases)
+  (xar-render-erl-program-docs forms annotate cases (map)))
+

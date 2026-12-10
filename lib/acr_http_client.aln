@@ -1,0 +1,445 @@
+;;; lib/acr_http_client.aln -- HTTP/1.1 and pinned HTTPS client exchange for lib/acr_http.aln
+;;; Builds validated request wires, reads responses over plain sockets and TLS 1.3 (skipping bounded 1xx interim
+;;; responses), and performs the one-shot requests behind the public acr_http client API.
+;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
+
+(module acr_http_client
+  (export HttpClientResp
+          format-http-request-wire
+          read-http-response-loop
+          read-http-response-cap
+          http-request-impl
+          tls-read-http-response-loop
+          tls-read-http-response-cap
+          https-fetch-pinned-impl
+          https-fetch-dial-impl
+          tls-connect-safe
+          http-ipv4-literal-p
+          http-authority-split
+          HttpRespEx make-httprespex httprespex-p httprespex-status httprespex-version httprespex-header-list
+          httprespex-head-bytes httprespex-body httprespex-keep-alive
+          HttpReadEx make-httpreadex httpreadex-p httpreadex-tag httpreadex-why httpreadex-resp httpreadex-rest
+          httpreadex-src read-http-response-ex tls-read-http-response-ex)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_http_parse)
+
+  ;; Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+  (type HttpClientResp
+    (record (:status i64)
+            (:reason str)
+            (:version str)
+            (:headers (map str (or str (list str))))
+            (:body str)))
+
+  ;; Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+  ;; Suppresses Content-Length when Transfer-Encoding is already supplied.
+  (def (format-http-request-wire k u) ((host str) (port i64) (method str) (req-path str)
+                                        (headers (? (map k u))) (body str) (keep-alive bool)) -> str
+    (let* ((hdrs (if (mapp headers) headers (map)))
+           (req-body (if (stringp body) body ""))
+           (req-line (cat method " " req-path " HTTP/1.1\r\n"))
+           (ft (format-headers-tracked hdrs (map-keys hdrs) (list req-line) nil nil nil nil t nil))
+           (h1 (at ft 0))
+           (has-cl (at ft 1))
+           (has-conn (at ft 2))
+           (has-te (at ft 3))
+           (has-host (at ft 4))
+           (host-hdr (if (and (fx> (len host) 0) (fx>= (bytes-find-byte host 0 58) 0) (not (fx= (byte host 0) 91)))
+                       (cat "[" host "]")
+                       host))
+           (h2 (if has-host
+                 h1
+                 (cons (cat "Host: " host-hdr ":" (str port) "\r\n") h1)))
+           (h3 (if has-conn
+                 h2
+                 (cons (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n") h2)))
+           (h4 (if (or has-cl
+                       has-te
+                       (and (fx= (len req-body) 0)
+                            (or (equal method "GET") (equal method "HEAD"))))
+                 h3
+                 (cons (cat "Content-Length: " (str (len req-body)) "\r\n") h3)))
+           (parts (if (fx> (len req-body) 0)
+                    (cons req-body (cons "\r\n" h4))
+                    (cons "\r\n" h4))))
+      (bytes-concat (reverse parts))))
+
+  ;; read-http-response-cap with the default 16 MiB response body bound.
+  (def read-http-response-loop ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+                               -> (pair (? HttpClientResp) bool) !io
+    (read-http-response-cap fd buf method timeout-ms rem-1xx 16777216))
+
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+  ;; responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response;
+  ;; a body (declared or read) over max-body fails the read.
+  (def read-http-response-cap ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64) (max-body i64))
+                              -> (pair (? HttpClientResp) bool) !io
+    (let ((hr (read-header-block fd buf 65536 timeout-ms 0)))
+      (if (not (eq (at hr 0) 'ok))
+        (cons nil nil)
+        (let* ((hdr-block (at hr 1))
+               (rest0 (at hr 2))
+               (hblen (len hdr-block))
+               (first-crlf (string-find hdr-block "\r\n" 0))
+               (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
+               (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
+               (sl (if (http-head-framing-ok-p hdr-block)
+                     (parse-status-line sline)
+                     (vec 'err "invalid header framing" 0 ""))))
+          (if (not (eq (at sl 0) 'ok))
+            (cons nil nil)
+            (let* ((version (at sl 1))
+                   (status (at sl 2))
+                   (reason (at sl 3))
+                   (headers0 (http-parse-headers hdr-block hdr-start hblen))
+                   (headers (if (null headers0) (map) headers0))
+                   (has-te (has headers "transfer-encoding"))
+                   (te0 (if has-te (get headers "transfer-encoding") ""))
+                   (te (if (stringp te0) te0 ""))
+                   (has-cl (has headers "content-length"))
+                   (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
+                   (upgrade (or (fx= status 101)
+                                (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
+                   (no-body (or upgrade (equal method "HEAD") (fx= status 204) (fx= status 304))))
+              (cond
+                ((null headers0) (cons nil nil))
+                (is-interim
+                 (if (fx<= rem-1xx 0)
+                   (cons nil nil)
+                   (read-http-response-cap fd rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
+                (no-body
+                 ;; Never pool bodyless responses: a forbidden body may arrive after the headers.
+                 (cons (map ':status status ':reason reason ':version version ':headers headers ':body "") nil))
+                ((and has-te has-cl) (cons nil nil))
+                (t
+                 (let* ((cl0 (if has-cl (get headers "content-length") ""))
+                        (cl (if (and has-cl (stringp cl0)) (http-parse-nonneg-int cl0) -1))
+                        (br (cond
+                              (has-te
+                               (if (equal (http-ascii-lower (http-trim-ows te)) "chunked")
+                                 (http-read-chunked fd rest0 max-body timeout-ms)
+                                 (vec 'err "unsupported transfer encoding" "")))
+                              (has-cl
+                               (if (and (fx>= cl 0) (fx<= cl max-body))
+                                 (http-read-exact-body fd rest0 cl timeout-ms)
+                                 (vec 'err "invalid content length" "")))
+                              ((fx> (len rest0) 0)
+                               (read-until-eof-loop fd max-body timeout-ms (len rest0) (list rest0)))
+                              (t (read-until-eof-loop fd max-body timeout-ms 0 nil)))))
+                   (if (not (eq (at br 0) 'ok))
+                     (cons nil nil)
+                     (cons (map ':status status ':reason reason ':version version
+                                ':headers headers ':body (at br 1))
+                           ;; RFC 9112 Section 6.1: an HTTP/1.0 message with Transfer-Encoding has faulty
+                           ;; framing, so its connection is closed after processing and never pooled.
+                           (and (or has-te has-cl) (fx= (len (at br 2)) 0)
+                                (not (and has-te (equal version "HTTP/1.0")))
+                                (http-should-keep-alive-p version headers)))))))))))))
+
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
+  (def- read-http-response ((fd i64) (method str) (timeout-ms i64)) -> (? HttpClientResp) !io
+    (car (read-http-response-loop fd "" method timeout-ms 16)))
+
+  ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
+  (def (http-request-impl k u) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
+                                (timeout-ms i64)) -> (? HttpClientResp) !io
+    (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
+      (if (not (and (stringp method)
+                    (http-token-range-p method 0 (len method))
+                    (wire-atom-p req-path)
+                    (wire-atom-p host)))
+        nil
+        (acr-http-send-request host port method req-path headers body timeout-ms))))
+
+  ;; Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
+  (def- (acr-http-send-request k u) ((host str) (port i64) (method str) (req-path str) (headers (? (map k u)))
+                                     (body str) (timeout-ms i64)) -> (? HttpClientResp) !io
+    (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
+      (if (null fd)
+        nil
+        (let* ((wire (format-http-request-wire host port method req-path headers body nil))
+               (nw (net/acr-tcp-write-opt fd wire timeout-ms)))
+          (if (or (null nw) (not (fx= nw (len wire))))
+            (progn
+              (net/acr-tcp-close fd)
+              nil)
+            (let ((resp (read-http-response fd method timeout-ms)))
+              (net/acr-tcp-close fd)
+              resp))))))
+
+  ;; tls-read-http-response-cap with the default 16 MiB response body bound.
+  (def tls-read-http-response-loop ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+                                   -> (tuple sym (? HttpClientResp) str tls/TLSConnection) !io
+    (tls-read-http-response-cap conn buf method timeout-ms rem-1xx 16777216))
+
+  ;; Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+  ;; (other than 101 Switching Protocols) per RFC 9110/9112; a body over max-body fails the read.
+  ;; Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
+  (def tls-read-http-response-cap ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)
+                                   (max-body i64)) -> (tuple sym (? HttpClientResp) str tls/TLSConnection) !io
+    (match (tls-read-header-block conn buf 65536 timeout-ms 0)
+      ((TlsHdrErr c1 _ _) (vec 'err nil "" c1))
+      ((TlsHdrOk c1 hdr-block rest0)
+       (let* ((hblen (len hdr-block))
+              (first-crlf (string-find hdr-block "\r\n" 0))
+              (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
+              (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
+              (sl (if (http-head-framing-ok-p hdr-block)
+                    (parse-status-line sline)
+                    (vec 'err "invalid header framing" 0 ""))))
+         (if (not (eq (at sl 0) 'ok))
+           (vec 'err nil "" c1)
+           (let* ((version (at sl 1))
+                  (status (at sl 2))
+                  (reason (at sl 3))
+                  (headers0 (http-parse-headers hdr-block hdr-start hblen))
+                  (headers (if (null headers0) (map) headers0))
+                  (has-te (has headers "transfer-encoding"))
+                  (te0 (if has-te (get headers "transfer-encoding") ""))
+                  (te (if (stringp te0) te0 ""))
+                  (has-cl (has headers "content-length"))
+                  (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
+                  (upgrade (or (fx= status 101)
+                               (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
+                  (no-body (or upgrade (equal method "HEAD") (fx= status 204) (fx= status 304))))
+             (cond
+               ((null headers0) (vec 'err nil "" c1))
+               (is-interim
+                (if (fx<= rem-1xx 0)
+                  (vec 'err nil "" c1)
+                  (tls-read-http-response-cap c1 rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
+               (no-body
+                (vec 'ok
+                     (map ':status status ':reason reason ':version version ':headers headers ':body "")
+                     rest0 c1))
+               ((and has-te has-cl) (vec 'err nil "" c1))
+               (has-te
+                (if (not (equal (http-ascii-lower (http-trim-ows te)) "chunked"))
+                  (vec 'err nil "" c1)
+                  (match (tls-read-chunked-loop c1 rest0 max-body timeout-ms 0 nil)
+                    ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufOk c2 body rest1)
+                     (vec 'ok
+                          (map ':status status ':reason reason ':version version ':headers headers ':body body)
+                          rest1 c2)))))
+               (has-cl
+                (let* ((cl0 (get headers "content-length"))
+                       (cl (if (stringp cl0) (http-parse-nonneg-int cl0) -1)))
+                  (if (or (fx< cl 0) (fx> cl max-body))
+                    (vec 'err nil "" c1)
+                    (match (tls-read-exact-body c1 rest0 cl timeout-ms)
+                      ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                      ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                      ((TlsBufOk c2 body rest1)
+                       (vec 'ok
+                            (map ':status status ':reason reason ':version version ':headers headers ':body body)
+                            rest1 c2))))))
+               (t
+                (let ((br (if (fx> (len rest0) 0)
+                            (tls-read-until-eof-loop c1 max-body timeout-ms (len rest0) (list rest0))
+                            (tls-read-until-eof-loop c1 max-body timeout-ms 0 nil))))
+                  (match br
+                    ((TlsBufErr c2 _) (vec 'err nil "" c2))
+                    ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
+                    ((TlsBufOk c2 body rest1)
+                     (vec 'ok
+                          (map ':status status ':reason reason ':version version ':headers headers ':body body)
+                          rest1 c2))))))))))))
+
+  ;; Decimal value of s[i, hi), or -1 when any byte is not an ASCII digit.
+  (def- dec-val ((s str) (i i64) (hi i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i hi) acc)
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) -1)
+      (t (dec-val s (fx+ i 1) hi (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; True when s[lo, hi) is a canonical decimal (1-5 digits, no leading zero) within [min-v, max-v].
+  (def- dec-ok-p ((s str) (lo i64) (hi i64) (min-v i64) (max-v i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (and (fx> n 0) (fx<= n 5) (or (fx= n 1) (not (fx= (byte s lo) 48)))
+           (let ((v (dec-val s lo hi 0)))
+             (and (fx>= v min-v) (fx<= v max-v))))))
+
+  ;; True when ip[i..] completes a canonical IPv4 dotted quad.
+  (def- ipv4-octets-p ((ip str) (i i64) (n i64) (parts i64)) -> bool
+    (let* ((d (bytes-find-byte ip i 46))
+           (e (if (fx< d 0) n d)))
+      (cond
+        ((not (dec-ok-p ip i e 0 255)) nil)
+        ((fx< d 0) (fx= parts 3))
+        (t (and (fx< parts 3) (ipv4-octets-p ip (fx+ d 1) n (fx+ parts 1)))))))
+
+  ;; True when ip is a canonical IPv4 dotted quad (no leading zeros), the only literal ACR TCP and TLS dial verbatim.
+  (def http-ipv4-literal-p ((ip str)) -> bool
+    (and (fx<= (len ip) 15) (ipv4-octets-p ip 0 (len ip) 0)))
+
+  ;; True when every byte of s[i, hi) is an ASCII letter, digit or '.', plus '-'/'_' (reg-name) or ':' (v6).
+  (def- host-chars-p ((s str) (i i64) (hi i64) (v6 bool)) -> bool
+    (if (fx>= i hi) t
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+                 (fx= c 46) (if v6 (fx= c 58) (or (fx= c 45) (fx= c 95))))
+             (host-chars-p s (fx+ i 1) hi v6)))))
+
+  ;; Split a "host[:port]" or "[v6][:port]" authority into (host . port) with brackets stripped and port 0 when
+  ;; absent; host is "" when the authority is invalid (CTL, space, userinfo, path, bad port, or over 262 bytes).
+  (def http-authority-split ((a str)) -> (pair str i64)
+    (let ((n (len a)))
+      (cond
+        ((or (fx= n 0) (fx> n 262)) (cons "" 0))
+        ((fx= (byte a 0) 91)
+         (let ((rb (bytes-find-byte a 0 93)))
+           (cond
+             ((not (and (fx> rb 1) (host-chars-p a 1 rb t))) (cons "" 0))
+             ((fx= (fx+ rb 1) n) (cons (sub a 1 rb) 0))
+             ((and (fx= (byte a (fx+ rb 1)) 58) (dec-ok-p a (fx+ rb 2) n 1 65535))
+              (cons (sub a 1 rb) (dec-val a (fx+ rb 2) n 0)))
+             (t (cons "" 0)))))
+        (t
+         (let ((c (bytes-find-byte a 0 58)))
+           (cond
+             ((fx< c 0) (cons (if (host-chars-p a 0 n nil) a "") 0))
+             ((and (fx> c 0) (host-chars-p a 0 c nil) (dec-ok-p a (fx+ c 1) n 1 65535))
+              (cons (sub a 0 c) (dec-val a (fx+ c 1) n 0)))
+             (t (cons "" 0))))))))
+
+  ;; Write one request on an established TLS connection, read the response and close the connection.
+  (def- (tls-exchange-once k u) ((conn tls/TLSConnection) (host str) (port i64) (method str) (req-path str)
+                                 (headers (? (map k u))) (body str) (timeout-ms i64)) -> (? HttpClientResp) !io
+    (let* ((wire (format-http-request-wire host port method req-path headers body nil))
+           (c2 (tls/acr-tls-write conn wire)))
+      (if (null c2)
+        nil
+        (let ((rr (tls-read-http-response-loop c2 "" method timeout-ms 16)))
+          (tls/acr-tls-close (at rr 3))
+          (if (eq (at rr 0) 'ok) (at rr 1) nil)))))
+
+  ;; True when method and request target are valid for one HTTP/1.1 request line.
+  (def- request-target-ok-p ((method str) (req-path str)) -> bool
+    (and (stringp method) (http-token-range-p method 0 (len method)) (wire-atom-p req-path)))
+
+  ;; Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
+  (def (https-fetch-pinned-impl k u) ((host str) (port i64) (method str) (path str)
+                                      (headers (? (map k u))) (body str) (expected-pub str) (timeout-ms i64))
+                                     -> (? HttpClientResp) (!io !fs-ro)
+    (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
+      (if (not (and (request-target-ok-p method req-path) (wire-atom-p host) (fx= (len expected-pub) 32)))
+        nil
+        (let ((conn (tls/acr-tls-connect-pinned host port expected-pub timeout-ms)))
+          (if (null conn)
+            nil
+            (tls-exchange-once conn host port method req-path headers body timeout-ms))))))
+
+  ;; Fail-closed acr-tls-connect-opts: a CA or client identity load that throws (non-PEM string read as a path,
+  ;; NUL byte, missing or unreadable file) yields nil before any socket is opened instead of unwinding the caller.
+  (def tls-connect-safe ((host str) (port i64) (sni str) (opts (map sym str))) -> (? tls/TLSConnection)
+                        (!io !fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? tls/TLSConnection) (tls/acr-tls-connect-opts host port sni opts)))))
+      (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
+
+  ;; One-shot DNS-rebind-safe HTTPS: dials the canonical IPv4 dial-ip verbatim while sending the non-empty DNS name
+  ;; sni as TLS server name (and as the default Host). tls-opts are acr-tls-connect-opts options that must carry a
+  ;; 32-byte 'pin or a 'ca-pem (checked against sni) and never 'insecure-skip-verify; returns nil (never throws) on
+  ;; bad input before connecting, on an unloadable 'ca-pem or client identity, or on any TLS/HTTP failure.
+  (def (https-fetch-dial-impl k u) ((dial-ip str) (port i64) (sni str) (method str) (path str)
+                                    (headers (? (map k u))) (body str) (tls-opts (map sym str)) (timeout-ms i64))
+                                   -> (? HttpClientResp) (!io !fs-ro !try)
+    (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/"))
+          (pin (get-or tls-opts 'pin "")))
+      (if (not (and (request-target-ok-p method req-path) (http-ipv4-literal-p dial-ip) (fx> port 0) (fx<= port 65535)
+                    (fx> (len sni) 0) (equal (http-authority-split sni) (cons sni 0))
+                    (equal (get-or tls-opts 'insecure-skip-verify "false") "false")
+                    (or (fx= (len pin) 32) (and (equal pin "") (fx> (len (get-or tls-opts 'ca-pem "")) 0)))))
+        nil
+        (let ((conn (tls-connect-safe dial-ip port sni (put tls-opts 'timeout-ms (str timeout-ms)))))
+          (if (null conn)
+            nil
+            (tls-exchange-once conn sni port method req-path headers body timeout-ms))))))
+  ;; ---------------------------------------------------------------------------
+  ;; Typed, deadline-aware response readers (-ex) for acr_http_pool/http-pool-request-pinned-ex
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+  ;; count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+  (struct HttpRespEx (status i64) (version str) (header-list (list (pair str str))) (head-bytes i64) (body str)
+    (keep-alive bool))
+
+  ;; Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+  ;; EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+  (struct HttpReadEx (tag sym) (why str) (resp (? HttpRespEx)) (rest str) (src DlSrc))
+
+  ;; HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+  ;; head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+  (def- ex-fail ((r DlRes) (first bool) (big sym)) -> HttpReadEx
+    (let ((tg (dlres-tag r)))
+      (make-httpreadex (cond ((eq tg 'timeout) 'timeout) ((eq tg 'too-large) big) ((and first (eq tg 'eof)) 'closed)
+                             ((and first (eq tg 'err)) 'reset0)
+                             ((or (eq tg 'err) (eq tg 'err-partial) (eq tg 'eof) (eq tg 'eof-partial)) 'reset)
+                             (t 'protocol))
+        (dlres-data r) nil "" (dlres-src r))))
+
+  ;; Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
+  (def- raw-header-list ((blk str) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx>= i n) (reverse acc)
+      (let* ((e0 (string-find blk "\r\n" i)) (e (if (or (fx< e0 0) (fx> e0 n)) n e0)) (c (bytes-find-byte blk i 58)))
+        (raw-header-list blk (fx+ e 2) n
+          (if (or (fx< c 0) (fx> c e)) acc (cons (cons (sub blk i c) (http-trim-ows (sub blk (fx+ c 1) e))) acc))))))
+
+  ;; One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+  ;; interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+  ;; cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+  (def read-http-response-ex ((s DlSrc) (buf str) (method str) (dl i64) (max-head i64) (max-body i64)) -> HttpReadEx !io
+    (resp-ex-loop s buf method dl max-head max-body 0 0))
+
+  ;; read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection).
+  (def tls-read-http-response-ex ((conn tls/TLSConnection) (buf str) (method str) (dl i64) (max-head i64) (max-body i64))
+      -> HttpReadEx !io
+    (read-http-response-ex (DlTls conn) buf method dl max-head max-body))
+
+  ;; Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed.
+  (def- resp-ex-loop ((s DlSrc) (buf str) (method str) (dl i64) (max-head i64) (max-body i64) (used i64) (n i64))
+      -> HttpReadEx !io
+    (let ((hr (if (fx< (fx- max-head used) 4) (make-dlres 'too-large "head too large" "" s)
+                (read-header-range-dl s buf "\r\n\r\n" (fx- (fx- max-head used) 4) dl))))
+      (if (not (eq (dlres-tag hr) 'ok)) (ex-fail hr (fx= used 0) 'head-too-large)
+        (let* ((blk (dlres-data hr)) (s1 (dlres-src hr)) (fc0 (string-find blk "\r\n" 0)) (fc (if (fx< fc0 0) (len blk) fc0))
+               (hs (if (fx< fc0 0) (len blk) (fx+ fc0 2)))
+               (sl (if (http-head-framing-ok-p blk) (parse-status-line (sub blk 0 fc)) (vec 'err "invalid header framing" 0 "")))
+               (hm (http-parse-headers blk hs (len blk))) (st (at sl 2)))
+          (cond
+            ((or (not (eq (at sl 0) 'ok)) (null hm)) (make-httpreadex 'protocol "malformed response head" nil "" s1))
+            ((fx= st 101) (make-httpreadex 'protocol "switching-protocols" nil "" s1))
+            ((and (fx>= st 100) (fx< st 200))
+             (if (fx>= n 8) (make-httpreadex 'head-too-large "too many interim heads" nil "" s1)
+               (resp-ex-loop s1 (dlres-rest hr) method dl max-head max-body (fx+ used (fx+ (len blk) 4)) (fx+ n 1))))
+            (t (resp-ex-body s1 (dlres-rest hr) method dl max-body (at sl 1) st hm (raw-header-list blk hs (len blk) nil)
+                 (fx+ (len blk) 4))))))))
+
+  ;; Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+  ;; a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+  (def- resp-ex-body ((s DlSrc) (rest str) (method str) (dl i64) (max-body i64) (ver str) (status i64) (hm HttpHeaders)
+                      (hl (list (pair str str))) (hb i64)) -> HttpReadEx !io
+    (let* ((has-te (has hm "transfer-encoding")) (has-cl (has hm "content-length"))
+           (te0 (if has-te (get hm "transfer-encoding") "")) (te (if (stringp te0) te0 ""))
+           (cl0 (if has-cl (get hm "content-length") "")) (cl (if (stringp cl0) (http-parse-nonneg-int cl0) -1))
+           (no-body (or (equal method "HEAD") (fx= status 204) (fx= status 304)
+                        (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
+           (br (cond
+                 (no-body (make-dlres 'ok "" rest s))
+                 ((and has-te has-cl) (make-dlres 'bad "transfer-encoding with content-length" "" s))
+                 (has-te (if (equal (http-ascii-lower (http-trim-ows te)) "chunked") (read-chunked-loop-dl s rest max-body dl 0 nil)
+                           (make-dlres 'bad "unsupported transfer encoding" "" s)))
+                 ((and has-cl (fx< cl 0)) (make-dlres 'bad "invalid content length" "" s))
+                 ((and has-cl (fx> cl max-body)) (make-dlres 'too-large "body too large" "" s))
+                 (has-cl (read-exact-loop-dl s rest cl dl))
+                 (t (read-until-eof-dl s (if (equal rest "") nil (list rest)) (len rest) max-body dl)))))
+      (if (not (eq (dlres-tag br) 'ok)) (ex-fail br nil 'body-too-large)
+        (make-httpreadex 'ok ""
+          (make-httprespex status ver hl hb (dlres-data br)
+            (and (not no-body) (not (equal method "CONNECT")) (or has-te has-cl) (fx= (len (dlres-rest br)) 0)
+                 (not (and has-te (equal ver "HTTP/1.0")))
+                 (match (dlres-src br) ((DlTls c) (fx= (len (tls/acr-tls-read-ahead c)) 0)) (_ t))
+                 (http-should-keep-alive-p ver hm)))
+          (dlres-rest br) (dlres-src br))))))

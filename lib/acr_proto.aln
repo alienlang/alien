@@ -1,0 +1,939 @@
+;;; lib/acr_proto.aln -- Zero-dependency Pure-Alien Protocol Buffers v3 binary wire codec
+;;; and gRPC 5-byte length-prefixed message framing.
+;;; Usage:
+;;;   (import acr_proto :as pb)
+;;;   Compile with: alien --acr --strict-types --lib-dir lib --file app.aln ...
+
+(module acr_proto
+  (export
+    PB-WIRE-VARINT PB-WIRE-I64 PB-WIRE-LEN PB-WIRE-I32
+    PB-MAX-VARINT-BYTES PB-MAX-DEPTH PB-MAX-LEN PB-MAX-FIELDS PB-MAX-FIELD-NUM
+    ProtoU64 make-protou64 protou64-p protou64-hi protou64-lo
+    ProtoVal PbVarint PbFixed64 PbBytes PbFixed32
+    ProtoField make-protofield protofield-p protofield-num protofield-wire-type protofield-val
+    GrpcFrame make-grpcframe grpcframe-p grpcframe-compressed grpcframe-payload
+    proto-i64-to-u64 proto-u64-to-i64
+    proto-encode-varint-u64 proto-decode-varint-u64
+    proto-encode-varint proto-decode-varint
+    proto-zigzag-encode-u64 proto-zigzag-decode-u64
+    proto-encode-sint64 proto-decode-sint64
+    proto-encode-fixed32 proto-decode-fixed32
+    proto-encode-sfixed32 proto-decode-sfixed32
+    proto-encode-fixed64-u64 proto-decode-fixed64-u64
+    proto-encode-fixed64 proto-decode-fixed64
+    proto-encode-tag proto-decode-tag
+    proto-field-varint proto-field-varint-u64 proto-field-sint64 proto-field-bool
+    proto-field-fixed32 proto-field-fixed64 proto-field-fixed64-u64
+    proto-field-bytes proto-field-string proto-field-submsg
+    proto-concat proto-encode-fields
+    proto-encode-packed-varint proto-decode-packed-varint
+    proto-encode-packed-sint64 proto-decode-packed-sint64
+    proto-encode-packed-fixed32 proto-decode-packed-fixed32
+    proto-encode-packed-fixed64 proto-decode-packed-fixed64
+    proto-skip-field proto-decode-message proto-decode-submessage
+    proto-find-field proto-find-all-fields
+    grpc-encode-frame grpc-decode-frame-at grpc-decode-frame grpc-decode-stream)
+
+  (import result)
+
+  ;; ============================================================================
+  ;; 1. Wire Constants and Security Bounds
+  ;; ============================================================================
+
+  ;; Protobuf wire type 0: varint (int32, int64, uint32, uint64, sint32, sint64, bool, enum).
+  (def PB-WIRE-VARINT () -> i64 0)
+
+  ;; Protobuf wire type 1: 64-bit little-endian (fixed64, sfixed64, double).
+  (def PB-WIRE-I64 () -> i64 1)
+
+  ;; Protobuf wire type 2: length-delimited (string, bytes, embedded messages, packed repeated).
+  (def PB-WIRE-LEN () -> i64 2)
+
+  ;; Protobuf wire type 5: 32-bit little-endian (fixed32, sfixed32, float).
+  (def PB-WIRE-I32 () -> i64 5)
+
+  ;; Maximum encoded bytes for a 64-bit unsigned varint (ceil(64/7) = 10).
+  (def PB-MAX-VARINT-BYTES () -> i64 10)
+
+  ;; Maximum nested submessage recursion depth permitted during decoding.
+  (def PB-MAX-DEPTH () -> i64 64)
+
+  ;; Maximum length-delimited payload or gRPC frame payload size (16 MiB).
+  (def PB-MAX-LEN () -> i64 16777216)
+
+  ;; Maximum fields per decoded message, elements per packed field, and frames per gRPC stream.
+  (def PB-MAX-FIELDS () -> i64 1048576)
+
+  ;; Maximum valid Protobuf field number (2^29 - 1).
+  (def PB-MAX-FIELD-NUM () -> i64 536870911)
+
+  ;; ============================================================================
+  ;; 2. Data Types
+  ;; ============================================================================
+
+  ;; Full 64-bit unsigned integer represented as two unsigned 32-bit fixnum halves.
+  (struct ProtoU64 ((hi i64) (lo i64)))
+
+  ;; Decoded Protobuf wire value tagged by wire representation.
+  (data ProtoVal
+    (PbVarint (val ProtoU64))
+    (PbFixed64 (val ProtoU64))
+    (PbBytes (val str))
+    (PbFixed32 (val i64)))
+
+  ;; Single decoded Protobuf field pairing field number, wire type, and wire value.
+  (struct ProtoField ((num i64) (wire-type i64) (val ProtoVal)))
+
+  ;; Decoded gRPC 5-byte length-prefixed frame with compression flag and raw payload.
+  (struct GrpcFrame ((compressed bool) (payload str)))
+
+  ;; ============================================================================
+  ;; 3. 32-bit / 64-bit Bitwise & Conversion Helpers
+  ;; ============================================================================
+
+  ;; Encode byte value b (0..255) as a 1-byte string.
+  (def- byte-str ((b i64)) -> str
+    (bytes-byte b))
+
+  ;; Mask an integer to its unsigned 32-bit representation (0 .. 4294967295).
+  (def- u32 ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes in one allocation via bytes-u32.
+  (def- encode-u32-be ((v i64)) -> str
+    (bytes-u32
+      (fxor (fxand (fxshr v 24) 255)
+        (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+          (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+            (fxshl (fxand v 255) 24))))))
+
+  ;; Decode an unsigned 32-bit big-endian integer starting at pos (caller ensures pos+4 <= len).
+  (def- decode-u32-be ((s str) (pos i64)) -> i64
+    (fxor (fxshl (byte s pos) 24)
+      (fxor (fxshl (byte s (fx+ pos 1)) 16)
+        (fxor (fxshl (byte s (fx+ pos 2)) 8)
+          (byte s (fx+ pos 3))))))
+
+  ;; Decode an unsigned 32-bit little-endian integer starting at pos (caller ensures pos+4 <= len).
+  (def- decode-u32-le ((s str) (pos i64)) -> i64
+    (bytes-u32-at s pos))
+
+  ;; Convert a signed 61-bit Alien i64 into a full 64-bit two's-complement ProtoU64.
+  (def proto-i64-to-u64 ((n i64)) -> ProtoU64
+    (make-protou64 (u32 (fxshr n 32)) (u32 n)))
+
+  ;; Convert a 64-bit two's-complement ProtoU64 into a signed 61-bit Alien i64, failing if out of range.
+  (def proto-u64-to-i64 ((v ProtoU64)) -> (Result i64 str)
+    (let ((hi (u32 (protou64-hi v)))
+          (lo (u32 (protou64-lo v))))
+      (cond
+        ((fx< hi 268435456)
+         (Ok (fxor (fxshl hi 32) lo)))
+        ((fx>= hi 4026531840)
+         (let ((signed-hi (fx- hi 4294967296)))
+           (Ok (fx+ (fxshl signed-hi 32) lo))))
+        (t (Err "varint: value outside signed 61-bit i64 range")))))
+
+  ;; ============================================================================
+  ;; 4. Base-128 Varint and ZigZag Codec
+  ;; ============================================================================
+
+  ;; Encode a non-negative 61-bit integer (> 34359738367) into base-128 varint bytes.
+  (def- encode-varint-pos-loop ((n i64) (acc (list str))) -> str
+    (if (fx< n 128)
+      (bytes-concat (reverse (cons (byte-str n) acc)))
+      (encode-varint-pos-loop (fxshr n 7) (cons (byte-str (fxor (fxand n 127) 128)) acc))))
+
+  ;; Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+  ;; to keep the existing hot path's XOR association and register use.
+  (defmacro varint-word (value first width terminal)
+    (let* ((last (- width 1))
+           (fold (lambda (self i acc)
+                   (if (< i 0) acc
+                     (let* ((shift (* 7 (+ first i)))
+                            (bits (if (= shift 0) value (list 'fxshr value shift)))
+                            (group (if (and terminal (= i last)) bits
+                                     (list 'fxor (list 'fxand bits 127) 128)))
+                            (part (if (= i 0) group (list 'fxshl group (* 8 i)))))
+                       (self self (- i 1) (if (= i last) part (list 'fxor part acc))))))))
+      (fold fold last nil)))
+
+  ;; Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
+  (def- encode-varint-pos ((n i64)) -> str
+    (cond
+      ((fx< n 128) (bytes-byte n))
+      ((fx< n 16384) (sub (bytes-u32 (varint-word n 0 2 t)) 0 2))
+      ((fx< n 2097152) (sub (bytes-u32 (varint-word n 0 3 t)) 0 3))
+      ((fx< n 268435456) (bytes-u32 (varint-word n 0 4 t)))
+      ((fx< n 34359738368) (sub (bytes-u64 (varint-word n 0 5 t)) 0 5))
+      (t (encode-varint-pos-loop n nil))))
+
+  ;; Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
+  (def- encode-varint-neg ((n i64)) -> str
+    (let ((w0 (varint-word n 0 4 nil))
+          (w1 (varint-word n 4 4 nil)))
+      (cat (bytes-u32 w0) (bytes-u32 w1)
+           (bytes-byte (varint-word n 8 1 nil))
+           (bytes-byte 1))))
+
+  ;; Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
+  (def- encode-varint-u64-loop ((hi i64) (lo i64) (acc (list str))) -> str
+    (let* ((chunk (fxand lo 127))
+           (nlo (u32 (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25))))
+           (nhi (fxshr hi 7)))
+      (if (and (fx= nhi 0) (fx= nlo 0))
+        (bytes-concat (reverse (cons (byte-str chunk) acc)))
+        (encode-varint-u64-loop nhi nlo (cons (byte-str (fxor chunk 128)) acc)))))
+
+  ;; Encode a full 64-bit ProtoU64 as a canonical Protobuf base-128 varint (1 to 10 bytes).
+  (def proto-encode-varint-u64 ((v ProtoU64)) -> str
+    (let ((hi (u32 (protou64-hi v)))
+          (lo (u32 (protou64-lo v))))
+      (if (fx= hi 0)
+        (encode-varint-pos lo)
+        (encode-varint-u64-loop hi lo nil))))
+
+  ;; Decode a base-128 varint into ProtoU64, enforcing the 10-byte and 64-bit overflow bounds.
+  (def- decode-varint-u64-loop ((buf str) (n i64) (pos i64) (idx i64) (hi i64) (lo i64))
+      -> (Result (pair ProtoU64 i64) str)
+    (cond
+      ((fx>= pos n) (Err "varint: truncated input"))
+      ((fx>= idx 10) (Err "varint: exceeds 10-byte 64-bit limit"))
+      (t
+       (let* ((b (byte buf pos))
+              (payload (fxand b 127))
+              (cont (fx>= b 128)))
+         (if (and (fx= idx 9) (fx> payload 1))
+           (Err "varint: 10th byte overflows 64-bit unsigned range")
+           (let* ((shift (fx* idx 7))
+                  (new-lo (if (fx< shift 32) (u32 (fxor lo (fxshl payload shift))) lo))
+                  (new-hi (cond
+                            ((fx>= shift 32) (u32 (fxor hi (fxshl payload (fx- shift 32)))))
+                            ((fx> (fx+ shift 7) 32)
+                             (u32 (fxor hi (fxshr payload (fx- 32 shift)))))
+                            (t hi))))
+             (if cont
+               (decode-varint-u64-loop buf n (fx+ pos 1) (fx+ idx 1) new-hi new-lo)
+               (Ok (cons (make-protou64 new-hi new-lo) (fx+ pos 1))))))))))
+
+  ;; Decode a Protobuf base-128 varint starting at pos into (Ok (cons ProtoU64 next-pos)).
+  (def proto-decode-varint-u64 ((buf str) (pos i64)) -> (Result (pair ProtoU64 i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "varint: negative offset"))
+        ((fx>= pos n) (Err "varint: truncated input"))
+        (t
+         (let ((b0 (byte buf pos)))
+           (if (fx< b0 128)
+             (Ok (cons (make-protou64 0 b0) (fx+ pos 1)))
+             (let ((p1 (fx+ pos 1)))
+               (if (fx>= p1 n)
+                 (Err "varint: truncated input")
+                 (let ((b1 (byte buf p1)))
+                   (if (fx< b1 128)
+                     (Ok (cons (make-protou64 0 (fxor (fxand b0 127) (fxshl b1 7))) (fx+ pos 2)))
+                     (decode-varint-u64-loop buf n pos 0 0 0)))))))))))
+
+  ;; Encode a signed 61-bit i64 as a Protobuf varint (negative values use 10-byte two's complement).
+  (def proto-encode-varint ((n i64)) -> str
+    (if (fx>= n 0)
+      (encode-varint-pos n)
+      (encode-varint-neg n)))
+
+  ;; Fast-path varint decoder for 3..8-byte non-negative values (up to 56 bits), falling back to
+  ;; proto-decode-varint-u64 on 9..10-byte varints.
+  (def- decode-varint-i64-loop ((buf str) (n i64) (pos i64) (shift i64) (acc i64) (start i64))
+      -> (Result (pair i64 i64) str)
+    (cond
+      ((fx>= pos n) (Err "varint: truncated input"))
+      ((fx>= shift 56)
+       (match (proto-decode-varint-u64 buf start)
+         ((Err e) (Err e))
+         ((Ok p)
+          (match (proto-u64-to-i64 (car p))
+            ((Err e) (Err e))
+            ((Ok v) (Ok (cons v (cdr p))))))))
+      (t
+       (let* ((b (byte buf pos))
+              (val (fxor acc (fxshl (fxand b 127) shift))))
+         (if (fx< b 128)
+           (Ok (cons val (fx+ pos 1)))
+           (decode-varint-i64-loop buf n (fx+ pos 1) (fx+ shift 7) val start))))))
+
+  ;; Decode a Protobuf varint starting at pos into a signed 61-bit i64.
+  (def proto-decode-varint ((buf str) (pos i64)) -> (Result (pair i64 i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "varint: negative offset"))
+        ((fx>= pos n) (Err "varint: truncated input"))
+        (t
+         (let ((b0 (byte buf pos)))
+           (if (fx< b0 128)
+             (Ok (cons b0 (fx+ pos 1)))
+             (let ((p1 (fx+ pos 1)))
+               (if (fx>= p1 n)
+                 (Err "varint: truncated input")
+                 (let ((b1 (byte buf p1)))
+                   (if (fx< b1 128)
+                     (Ok (cons (fxor (fxand b0 127) (fxshl b1 7)) (fx+ pos 2)))
+                     (decode-varint-i64-loop buf n (fx+ pos 2) 14
+                       (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)) pos)))))))))))
+
+  ;; Apply Protobuf 64-bit ZigZag encoding to a two's-complement signed ProtoU64.
+  (def proto-zigzag-encode-u64 ((v ProtoU64)) -> ProtoU64
+    (let* ((hi (u32 (protou64-hi v)))
+           (lo (u32 (protou64-lo v)))
+           (sign (if (fx>= hi 2147483648) 4294967295 0))
+           (sh-hi (u32 (fxor (fxshl hi 1) (fxshr lo 31))))
+           (sh-lo (u32 (fxshl lo 1))))
+      (make-protou64 (fxxor sh-hi sign) (fxxor sh-lo sign))))
+
+  ;; Reverse Protobuf 64-bit ZigZag encoding back to a two's-complement signed ProtoU64.
+  (def proto-zigzag-decode-u64 ((v ProtoU64)) -> ProtoU64
+    (let* ((hi (u32 (protou64-hi v)))
+           (lo (u32 (protou64-lo v)))
+           (mask (if (fx= (fxand lo 1) 1) 4294967295 0))
+           (ur-hi (fxshr hi 1))
+           (ur-lo (u32 (fxor (fxshr lo 1) (fxshl (fxand hi 1) 31)))))
+      (make-protou64 (fxxor ur-hi mask) (fxxor ur-lo mask))))
+
+  ;; Encode a signed 61-bit integer using Protobuf sint64 ZigZag varint encoding.
+  (def proto-encode-sint64 ((n i64)) -> str
+    (if (and (fx>= n -288230376151711744) (fx< n 288230376151711744))
+      (encode-varint-pos (if (fx< n 0) (fx- (fx* -2 n) 1) (fxshl n 1)))
+      (proto-encode-varint-u64 (proto-zigzag-encode-u64 (proto-i64-to-u64 n)))))
+
+  ;; Decode a Protobuf sint64 ZigZag varint starting at pos into a signed 61-bit i64.
+  (def proto-decode-sint64 ((buf str) (pos i64)) -> (Result (pair i64 i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "varint: negative offset"))
+        ((fx>= pos n) (Err "varint: truncated input"))
+        (t
+         (let ((b0 (byte buf pos)))
+           (if (fx< b0 128)
+             (Ok (cons (if (fx= (fxand b0 1) 1) (fx- 0 (fx+ (fxshr b0 1) 1)) (fxshr b0 1)) (fx+ pos 1)))
+             (match (proto-decode-varint-u64 buf pos)
+               ((Err e) (Err e))
+               ((Ok p)
+                (match (proto-u64-to-i64 (proto-zigzag-decode-u64 (car p)))
+                  ((Err e) (Err e))
+                  ((Ok v) (Ok (cons v (cdr p)))))))))))))
+
+  ;; ============================================================================
+  ;; 5. Fixed32 and Fixed64 Wire Primitives
+  ;; ============================================================================
+
+  ;; Encode the low 32 bits of v as 4 little-endian bytes (Protobuf fixed32).
+  (def proto-encode-fixed32 ((v i64)) -> str
+    (bytes-u32 (u32 v)))
+
+  ;; Return t iff [pos, pos+width) lies inside a buffer of n bytes, written as `pos > n - width`
+  ;; so an extreme pos can never wrap the 61-bit fixnum sum past the bound.
+  (def- span-ok ((pos i64) (width i64) (n i64)) -> bool
+    (and (fx>= pos 0) (fx>= n width) (fx<= pos (fx- n width))))
+
+  ;; Decode an unsigned 32-bit little-endian integer starting at pos.
+  (def proto-decode-fixed32 ((buf str) (pos i64)) -> (Result (pair i64 i64) str)
+    (if (not (span-ok pos 4 (len buf)))
+      (Err "fixed32: truncated input")
+      (Ok (cons (decode-u32-le buf pos) (fx+ pos 4)))))
+
+  ;; Encode a signed 32-bit integer as 4 little-endian bytes (Protobuf sfixed32).
+  (def proto-encode-sfixed32 ((v i64)) -> str
+    (bytes-u32 (u32 v)))
+
+  ;; Decode a signed 32-bit little-endian integer starting at pos.
+  (def proto-decode-sfixed32 ((buf str) (pos i64)) -> (Result (pair i64 i64) str)
+    (match (proto-decode-fixed32 buf pos)
+      ((Err e) (Err e))
+      ((Ok p)
+       (let ((u (car p)))
+         (Ok (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) (cdr p)))))))
+
+  ;; Encode a full 64-bit ProtoU64 as 8 little-endian bytes (Protobuf fixed64).
+  (def proto-encode-fixed64-u64 ((v ProtoU64)) -> str
+    (cat (bytes-u32 (u32 (protou64-lo v)))
+         (bytes-u32 (u32 (protou64-hi v)))))
+
+  ;; Decode 8 little-endian bytes starting at pos into a full 64-bit ProtoU64.
+  (def proto-decode-fixed64-u64 ((buf str) (pos i64)) -> (Result (pair ProtoU64 i64) str)
+    (if (not (span-ok pos 8 (len buf)))
+      (Err "fixed64: truncated input")
+      (let ((lo (decode-u32-le buf pos))
+            (hi (decode-u32-le buf (fx+ pos 4))))
+        (Ok (cons (make-protou64 hi lo) (fx+ pos 8))))))
+
+  ;; Encode a signed 61-bit i64 as 8 little-endian bytes (Protobuf fixed64/sfixed64).
+  (def proto-encode-fixed64 ((v i64)) -> str
+    (bytes-u64 v))
+
+  ;; Decode 8 little-endian bytes starting at pos into a signed 61-bit i64.
+  (def proto-decode-fixed64 ((buf str) (pos i64)) -> (Result (pair i64 i64) str)
+    (match (proto-decode-fixed64-u64 buf pos)
+      ((Err e) (Err e))
+      ((Ok p)
+       (match (proto-u64-to-i64 (car p))
+         ((Err e) (Err e))
+         ((Ok v) (Ok (cons v (cdr p))))))))
+
+  ;; ============================================================================
+  ;; 6. Tags, Field Encoders, and Packed Repeated Fields
+  ;; ============================================================================
+
+  ;; Encode a validated field tag `(field-num << 3) | wire-type` directly without Result wrapping.
+  (def- encode-tag-raw ((field-num i64) (wire-type i64)) -> str
+    (encode-varint-pos (fxor (fxshl field-num 3) wire-type)))
+
+  ;; Encode a Protobuf field tag `(field-num << 3) | wire-type` as a varint, failing closed on a field
+  ;; number outside 1..PB-MAX-FIELD-NUM or a wire type other than 0, 1, 2, or 5 (groups are unsupported).
+  (def proto-encode-tag ((field-num i64) (wire-type i64)) -> (Result str str)
+    (cond
+      ((or (fx< field-num 1) (fx> field-num 536870911))
+       (Err "tag: field number out of valid range 1..536870911"))
+      ((not (or (fx= wire-type 0) (fx= wire-type 1) (fx= wire-type 2) (fx= wire-type 5)))
+       (Err "tag: wire type must be 0, 1, 2, or 5"))
+      (t (Ok (encode-tag-raw field-num wire-type)))))
+
+  ;; Prefix an encoded field value with a validated tag without intermediate Result allocation.
+  (def- tagged ((num i64) (wire-type i64) (payload str)) -> (Result str str)
+    (if (or (fx< num 1) (fx> num 536870911))
+      (Err "tag: field number out of valid range 1..536870911")
+      (Ok (cat (encode-tag-raw num wire-type) payload))))
+
+  ;; Concatenate encoded field parts in order, returning the first error if any part failed.
+  (def- concat-loop ((parts (list (Result str str))) (acc (list str))) -> (Result str str)
+    (if (null parts)
+      (Ok (bytes-concat (reverse acc)))
+      (match (car parts)
+        ((Err e) (Err e))
+        ((Ok s) (concat-loop (cdr parts) (cons s acc))))))
+
+  ;; Join a list of fallible field encodings into one message, failing closed on the first error.
+  (def proto-concat ((parts (list (Result str str)))) -> (Result str str)
+    (concat-loop parts nil))
+
+  ;; Decode a Protobuf field tag starting at pos, validating field number and wire type.
+  (def proto-decode-tag ((buf str) (pos i64)) -> (Result (pair (pair i64 i64) i64) str)
+    (match (proto-decode-varint-u64 buf pos)
+      ((Err e) (Err e))
+      ((Ok p)
+       (let* ((u (car p))
+              (hi (protou64-hi u))
+              (lo (protou64-lo u)))
+         (if (not (fx= hi 0))
+           (Err "tag: field number exceeds 32-bit tag range")
+           (let ((fnum (fxshr lo 3))
+                 (wtype (fxand lo 7)))
+             (cond
+               ((or (fx< fnum 1) (fx> fnum 536870911))
+                (Err "tag: field number out of valid range 1..536870911"))
+               ((or (fx= wtype 3) (fx= wtype 4))
+                (Err "tag: deprecated group wire types 3 and 4 are unsupported"))
+               ((and (not (fx= wtype 0)) (not (fx= wtype 1)) (not (fx= wtype 2)) (not (fx= wtype 5)))
+                (Err "tag: invalid wire type"))
+               (t (Ok (cons (cons fnum wtype) (cdr p)))))))))))
+
+  ;; Encode a varint field (int32/int64/uint32/uint64/enum) with field number num, packing
+  ;; 1-byte tag + 1..3-byte positive varints into a single bytes-u32 write.
+  (def proto-field-varint ((num i64) (n i64)) -> (Result str str)
+    (cond
+      ((or (fx< num 1) (fx> num 536870911))
+       (Err "tag: field number out of valid range 1..536870911"))
+      ((and (fx<= num 15) (fx>= n 0) (fx< n 2097152))
+       (let ((tag (fxshl num 3)))
+         (cond
+           ((fx< n 128) (Ok (sub (bytes-u32 (fxor tag (fxshl n 8))) 0 2)))
+           ((fx< n 16384)
+            (Ok (sub (bytes-u32
+                       (fxor tag
+                         (fxor (fxshl (fxor (fxand n 127) 128) 8)
+                           (fxshl (fxshr n 7) 16))))
+                     0 3)))
+           (t
+            (Ok (bytes-u32
+                  (fxor tag
+                    (fxor (fxshl (fxor (fxand n 127) 128) 8)
+                      (fxor (fxshl (fxor (fxand (fxshr n 7) 127) 128) 16)
+                        (fxshl (fxshr n 14) 24))))))))))
+      (t (Ok (cat (encode-tag-raw num 0) (proto-encode-varint n))))))
+
+  ;; Encode a full 64-bit unsigned varint field with field number num.
+  (def proto-field-varint-u64 ((num i64) (v ProtoU64)) -> (Result str str)
+    (tagged num 0 (proto-encode-varint-u64 v)))
+
+  ;; Encode a ZigZag sint64 field with field number num.
+  (def proto-field-sint64 ((num i64) (n i64)) -> (Result str str)
+    (tagged num 0 (proto-encode-sint64 n)))
+
+  ;; Encode a boolean field with field number num.
+  (def proto-field-bool ((num i64) (b bool)) -> (Result str str)
+    (tagged num 0 (bytes-byte (if b 1 0))))
+
+  ;; Encode a fixed32/sfixed32 field with field number num.
+  (def proto-field-fixed32 ((num i64) (n i64)) -> (Result str str)
+    (tagged num 5 (bytes-u32 (u32 n))))
+
+  ;; Encode a fixed64/sfixed64 field from a 61-bit i64 with field number num.
+  (def proto-field-fixed64 ((num i64) (n i64)) -> (Result str str)
+    (tagged num 1 (bytes-u64 n)))
+
+  ;; Encode a full 64-bit fixed64 field from ProtoU64 with field number num.
+  (def proto-field-fixed64-u64 ((num i64) (v ProtoU64)) -> (Result str str)
+    (tagged num 1 (proto-encode-fixed64-u64 v)))
+
+  ;; Encode a length-delimited bytes field, failing closed above the 16 MiB PB-MAX-LEN decode bound.
+  (def proto-field-bytes ((num i64) (data str)) -> (Result str str)
+    (let ((n (len data)))
+      (cond
+        ((fx> n 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+        ((or (fx< num 1) (fx> num 536870911))
+         (Err "tag: field number out of valid range 1..536870911"))
+        (t (Ok (cat (encode-tag-raw num 2) (encode-varint-pos n) data))))))
+
+  ;; Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+  (def- valid-utf8-loop ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      t
+      (let ((b0 (byte s pos)))
+        (cond
+          ((fx< b0 128) (valid-utf8-loop s (fx+ pos 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ pos 1) n) (utf8-cont-p (byte s (fx+ pos 1))))
+             (valid-utf8-loop s (fx+ pos 2) n)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx>= (fx+ pos 2) n)
+             nil
+             (let ((b1 (byte s (fx+ pos 1)))
+                   (b2 (byte s (fx+ pos 2))))
+               (cond
+                 ((not (utf8-cont-p b2)) nil)
+                 ((fx= b0 224)
+                  (if (and (fx>= b1 160) (fx<= b1 191)) (valid-utf8-loop s (fx+ pos 3) n) nil))
+                 ((fx= b0 237)
+                  (if (and (fx>= b1 128) (fx<= b1 159)) (valid-utf8-loop s (fx+ pos 3) n) nil))
+                 ((utf8-cont-p b1) (valid-utf8-loop s (fx+ pos 3) n))
+                 (t nil)))))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx>= (fx+ pos 3) n)
+             nil
+             (let ((b1 (byte s (fx+ pos 1)))
+                   (b2 (byte s (fx+ pos 2)))
+                   (b3 (byte s (fx+ pos 3))))
+               (cond
+                 ((not (and (utf8-cont-p b2) (utf8-cont-p b3))) nil)
+                 ((fx= b0 240)
+                  (if (and (fx>= b1 144) (fx<= b1 191)) (valid-utf8-loop s (fx+ pos 4) n) nil))
+                 ((fx= b0 244)
+                  (if (and (fx>= b1 128) (fx<= b1 143)) (valid-utf8-loop s (fx+ pos 4) n) nil))
+                 ((utf8-cont-p b1) (valid-utf8-loop s (fx+ pos 4) n))
+                 (t nil)))))
+          (t nil)))))
+
+  ;; Return t iff s is valid RFC 3629 UTF-8.
+  (def- valid-utf8-p ((s str)) -> bool
+    (valid-utf8-loop s 0 (len s)))
+
+  ;; Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
+  (def proto-field-string ((num i64) (s str)) -> (Result str str)
+    (if (not (valid-utf8-p s))
+      (Err "proto: string field contains invalid UTF-8")
+      (proto-field-bytes num s)))
+
+  ;; Encode an embedded length-delimited submessage with field number num.
+  (def proto-field-submsg ((num i64) (msg-bytes str)) -> (Result str str)
+    (proto-field-bytes num msg-bytes))
+
+  ;; Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+  ;; verifying each field number and that wire-type matches the ProtoVal variant.
+  (def- encode-fields-loop ((fs (list ProtoField)) (acc (list str))) -> (Result str str)
+    (if (null fs)
+      (Ok (bytes-concat (reverse acc)))
+      (let* ((f (car fs))
+             (num (protofield-num f))
+             (wt (protofield-wire-type f)))
+        (if (or (fx< num 1) (fx> num 536870911))
+          (Err "tag: field number out of valid range 1..536870911")
+          (match (protofield-val f)
+            ((PbVarint u)
+             (if (fx= wt 0)
+               (encode-fields-loop (cdr fs)
+                 (cons (proto-encode-varint-u64 u) (cons (encode-tag-raw num 0) acc)))
+               (Err "proto: ProtoField wire-type does not match PbVarint")))
+            ((PbFixed64 u)
+             (if (fx= wt 1)
+               (encode-fields-loop (cdr fs)
+                 (cons (proto-encode-fixed64-u64 u) (cons (encode-tag-raw num 1) acc)))
+               (Err "proto: ProtoField wire-type does not match PbFixed64")))
+            ((PbBytes bs)
+             (let ((blen (len bs)))
+               (cond
+                 ((not (fx= wt 2)) (Err "proto: ProtoField wire-type does not match PbBytes"))
+                 ((fx> blen 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+                 (t
+                  (encode-fields-loop (cdr fs)
+                    (cons bs (cons (encode-varint-pos blen) (cons (encode-tag-raw num 2) acc))))))))
+            ((PbFixed32 v)
+             (if (fx= wt 5)
+               (encode-fields-loop (cdr fs)
+                 (cons (bytes-u32 (u32 v)) (cons (encode-tag-raw num 5) acc)))
+               (Err "proto: ProtoField wire-type does not match PbFixed32"))))))))
+
+  ;; Encode a list of ProtoField records into Protobuf binary wire format, failing on an invalid tag.
+  (def proto-encode-fields ((fields (list ProtoField))) -> (Result str str)
+    (encode-fields-loop fields nil))
+
+  ;; Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
+  (def- pack-varints ((xs (list i64)) (cnt i64) (nbytes i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (let* ((chunk (proto-encode-varint (car xs)))
+              (next-bytes (fx+ nbytes (len chunk))))
+         (if (fx> next-bytes 16777216)
+           (Err "proto: length-delimited field exceeds 16 MiB bound")
+           (pack-varints (cdr xs) (fx+ cnt 1) next-bytes (cons chunk acc)))))))
+
+  ;; Emit a packed field encoder body, validating the field number before eliding an empty payload.
+  (defmacro packed-field (num xs payload-expr)
+    `(match (proto-encode-tag ,num 2)
+       ((Err e) (Err e))
+       ((Ok tag)
+        (if (null ,xs)
+          (Ok "")
+          (match ,payload-expr
+            ((Err e) (Err e))
+            ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+
+  ;; Encode a packed repeated varint field with field number num (always validating num).
+  (def proto-encode-packed-varint ((num i64) (xs (list i64))) -> (Result str str)
+    (packed-field num xs (pack-varints xs 0 0 nil)))
+
+  ;; Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
+  (def- unpack-varints ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (let ((b0 (byte data pos)))
+         (if (fx< b0 128)
+           (unpack-varints data n (fx+ pos 1) (fx+ count 1) (cons b0 acc))
+           (let ((p1 (fx+ pos 1)))
+             (if (fx>= p1 n)
+               (Err "varint: truncated input")
+               (let ((b1 (byte data p1)))
+                 (if (fx< b1 128)
+                   (unpack-varints data n (fx+ pos 2) (fx+ count 1)
+                     (cons (fxor (fxand b0 127) (fxshl b1 7)) acc))
+                   (match (proto-decode-varint data pos)
+                     ((Err e) (Err e))
+                     ((Ok p) (unpack-varints data n (cdr p) (fx+ count 1) (cons (car p) acc)))))))))))))
+
+  ;; Decode a packed repeated varint payload into a list of i64 values.
+  (def proto-decode-packed-varint ((data str)) -> (Result (list i64) str)
+    (if (fx> (len data) 16777216)
+      (Err "proto: length-delimited field exceeds 16 MiB bound")
+      (unpack-varints data (len data) 0 0 nil)))
+
+  ;; Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
+  (def- pack-sint64s ((xs (list i64)) (cnt i64) (nbytes i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (let* ((chunk (proto-encode-sint64 (car xs)))
+              (next-bytes (fx+ nbytes (len chunk))))
+         (if (fx> next-bytes 16777216)
+           (Err "proto: length-delimited field exceeds 16 MiB bound")
+           (pack-sint64s (cdr xs) (fx+ cnt 1) next-bytes (cons chunk acc)))))))
+
+  ;; Encode a packed repeated sint64 field with field number num (always validating num).
+  (def proto-encode-packed-sint64 ((num i64) (xs (list i64))) -> (Result str str)
+    (packed-field num xs (pack-sint64s xs 0 0 nil)))
+
+  ;; Decode packed repeated sint64 values from a length-delimited byte slice.
+  (def- unpack-sint64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (match (proto-decode-sint64 data pos)
+         ((Err e) (Err e))
+         ((Ok p) (unpack-sint64s data n (cdr p) (fx+ count 1) (cons (car p) acc)))))))
+
+  ;; Decode a packed repeated sint64 payload into a list of i64 values.
+  (def proto-decode-packed-sint64 ((data str)) -> (Result (list i64) str)
+    (if (fx> (len data) 16777216)
+      (Err "proto: length-delimited field exceeds 16 MiB bound")
+      (unpack-sint64s data (len data) 0 0 nil)))
+
+  ;; Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
+  (def- pack-fixed32s ((xs (list i64)) (cnt i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t (pack-fixed32s (cdr xs) (fx+ cnt 1) (cons (proto-encode-fixed32 (car xs)) acc)))))
+
+  ;; Encode a packed repeated fixed32 field with field number num (always validating num).
+  (def proto-encode-packed-fixed32 ((num i64) (xs (list i64))) -> (Result str str)
+    (packed-field num xs (pack-fixed32s xs 0 nil)))
+
+  ;; Decode packed repeated fixed32 values from a length-delimited byte slice.
+  (def- unpack-fixed32s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (match (proto-decode-fixed32 data pos)
+         ((Err e) (Err e))
+         ((Ok p) (unpack-fixed32s data n (cdr p) (fx+ count 1) (cons (car p) acc)))))))
+
+  ;; Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
+  (def proto-decode-packed-fixed32 ((data str)) -> (Result (list i64) str)
+    (cond
+      ((fx> (len data) 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+      ((not (fx= (fxmod (len data) 4) 0))
+       (Err "packed fixed32: byte length is not a multiple of 4"))
+      (t (unpack-fixed32s data (len data) 0 0 nil))))
+
+  ;; Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
+  (def- pack-fixed64s ((xs (list i64)) (cnt i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t (pack-fixed64s (cdr xs) (fx+ cnt 1) (cons (proto-encode-fixed64 (car xs)) acc)))))
+
+  ;; Encode a packed repeated fixed64 field with field number num (always validating num).
+  (def proto-encode-packed-fixed64 ((num i64) (xs (list i64))) -> (Result str str)
+    (packed-field num xs (pack-fixed64s xs 0 nil)))
+
+  ;; Decode packed repeated fixed64 values from a length-delimited byte slice.
+  (def- unpack-fixed64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (match (proto-decode-fixed64 data pos)
+         ((Err e) (Err e))
+         ((Ok p) (unpack-fixed64s data n (cdr p) (fx+ count 1) (cons (car p) acc)))))))
+
+  ;; Decode a packed repeated fixed64 payload into a list of i64 values.
+  (def proto-decode-packed-fixed64 ((data str)) -> (Result (list i64) str)
+    (cond
+      ((fx> (len data) 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+      ((not (fx= (fxmod (len data) 8) 0))
+       (Err "packed fixed64: byte length is not a multiple of 8"))
+      (t (unpack-fixed64s data (len data) 0 0 nil))))
+
+  ;; ============================================================================
+  ;; 7. Unknown-Field Skipping and Message Decoding
+  ;; ============================================================================
+
+  ;; Skip a single field value starting at pos given its decoded wire-type, returning next offset.
+  ;; Rejects negative or out-of-range offsets for every wire type before any arithmetic.
+  (def proto-skip-field ((buf str) (pos i64) (wire-type i64)) -> (Result i64 str)
+    (let ((n (len buf)))
+      (cond
+        ((or (fx< pos 0) (fx> pos n)) (Err "skip: offset out of range"))
+        ((fx= wire-type 0)
+         (match (proto-decode-varint-u64 buf pos)
+           ((Err e) (Err e))
+           ((Ok p) (Ok (cdr p)))))
+        ((fx= wire-type 1)
+         (if (span-ok pos 8 n) (Ok (fx+ pos 8)) (Err "skip: truncated fixed64")))
+        ((fx= wire-type 2)
+         (match (proto-decode-varint-u64 buf pos)
+           ((Err e) (Err e))
+           ((Ok p)
+            (let* ((u (car p))
+                   (start (cdr p)))
+              (if (or (not (fx= (protou64-hi u) 0)) (fx> (protou64-lo u) 16777216))
+                (Err "skip: length-delimited size exceeds 16 MiB bound")
+                (let ((end (fx+ start (protou64-lo u))))
+                  (if (fx> end n) (Err "skip: truncated length-delimited field") (Ok end))))))))
+        ((fx= wire-type 5)
+         (if (span-ok pos 4 n) (Ok (fx+ pos 4)) (Err "skip: truncated fixed32")))
+        (t (Err "skip: unsupported wire type")))))
+
+  ;; Decode one field value given validated field number and wire type and tail-continue msg loop.
+  (def- decode-field-and-continue ((buf str) (n i64) (pos i64) (fnum i64) (wtype i64)
+                                   (count i64) (acc (list ProtoField)))
+      -> (Result (list ProtoField) str)
+    (cond
+      ((fx= wtype 0)
+       (if (fx>= pos n)
+         (Err "varint: truncated input")
+         (let ((b0 (byte buf pos)))
+           (if (fx< b0 128)
+             (decode-msg-loop buf n (fx+ pos 1) (fx+ count 1)
+               (cons (make-protofield fnum 0 (PbVarint (make-protou64 0 b0))) acc))
+             (let ((p1 (fx+ pos 1)))
+               (if (fx>= p1 n)
+                 (Err "varint: truncated input")
+                 (let ((b1 (byte buf p1)))
+                   (if (fx< b1 128)
+                     (decode-msg-loop buf n (fx+ pos 2) (fx+ count 1)
+                       (cons (make-protofield fnum 0
+                               (PbVarint (make-protou64 0 (fxor (fxand b0 127) (fxshl b1 7)))))
+                             acc))
+                     (match (proto-decode-varint-u64 buf pos)
+                       ((Err e) (Err e))
+                       ((Ok p)
+                        (decode-msg-loop buf n (cdr p) (fx+ count 1)
+                          (cons (make-protofield fnum 0 (PbVarint (car p))) acc))))))))))))
+      ((fx= wtype 1)
+       (if (not (span-ok pos 8 n))
+         (Err "fixed64: truncated input")
+         (let ((lo (bytes-u32-at buf pos))
+               (hi (bytes-u32-at buf (fx+ pos 4))))
+           (decode-msg-loop buf n (fx+ pos 8) (fx+ count 1)
+             (cons (make-protofield fnum 1 (PbFixed64 (make-protou64 hi lo))) acc)))))
+      ((fx= wtype 2)
+       (if (fx>= pos n)
+         (Err "varint: truncated input")
+         (let ((b0 (byte buf pos)))
+           (if (fx< b0 128)
+             (let* ((start (fx+ pos 1))
+                    (end (fx+ start b0)))
+               (if (fx> end n)
+                 (Err "proto: truncated length-delimited field")
+                 (decode-msg-loop buf n end (fx+ count 1)
+                   (cons (make-protofield fnum 2 (PbBytes (sub buf start end))) acc))))
+             (match (proto-decode-varint-u64 buf pos)
+               ((Err e) (Err e))
+               ((Ok p)
+                (let* ((u (car p))
+                       (start (cdr p)))
+                  (if (or (not (fx= (protou64-hi u) 0)) (fx> (protou64-lo u) 16777216))
+                    (Err "proto: length-delimited field exceeds 16 MiB bound")
+                    (let ((end (fx+ start (protou64-lo u))))
+                      (if (fx> end n)
+                        (Err "proto: truncated length-delimited field")
+                        (decode-msg-loop buf n end (fx+ count 1)
+                          (cons (make-protofield fnum 2 (PbBytes (sub buf start end))) acc))))))))))))
+      ((fx= wtype 5)
+       (if (not (span-ok pos 4 n))
+         (Err "fixed32: truncated input")
+         (decode-msg-loop buf n (fx+ pos 4) (fx+ count 1)
+           (cons (make-protofield fnum 5 (PbFixed32 (bytes-u32-at buf pos))) acc))))
+      (t (Err "proto: unsupported wire type"))))
+
+  ;; Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
+  ;; single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+  (def- decode-msg-loop ((buf str) (n i64) (pos i64) (count i64) (acc (list ProtoField)))
+      -> (Result (list ProtoField) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "proto: exceeds maximum field count"))
+      (t
+       (let ((tb (byte buf pos)))
+         (if (fx< tb 128)
+           (let ((fnum (fxshr tb 3))
+                 (wtype (fxand tb 7)))
+             (cond
+               ((fx< fnum 1) (Err "tag: field number out of valid range 1..536870911"))
+               ((or (fx= wtype 3) (fx= wtype 4))
+                (Err "tag: deprecated group wire types 3 and 4 are unsupported"))
+               ((and (not (fx= wtype 0)) (not (fx= wtype 1)) (not (fx= wtype 2)) (not (fx= wtype 5)))
+                (Err "tag: invalid wire type"))
+               (t (decode-field-and-continue buf n (fx+ pos 1) fnum wtype count acc))))
+           (match (proto-decode-tag buf pos)
+             ((Err e) (Err e))
+             ((Ok tp)
+              (decode-field-and-continue buf n (cdr tp) (car (car tp)) (cdr (car tp)) count acc))))))))
+
+  ;; Decode an embedded Protobuf submessage while enforcing the maximum recursion depth.
+  (def proto-decode-submessage ((buf str) (depth i64)) -> (Result (list ProtoField) str)
+    (cond
+      ((fx< depth 0) (Err "proto: negative recursion depth"))
+      ((fx> depth 64) (Err "proto: exceeds maximum nesting depth (64)"))
+      ((fx> (len buf) 16777216) (Err "proto: message exceeds 16 MiB bound"))
+      (t (decode-msg-loop buf (len buf) 0 0 nil))))
+
+  ;; Decode a top-level Protobuf binary message into an ordered list of ProtoField records.
+  (def proto-decode-message ((buf str)) -> (Result (list ProtoField) str)
+    (proto-decode-submessage buf 0))
+
+  ;; Return the last field matching field number num (Proto3 singular last-wins semantics), or nil.
+  (def- find-field-loop ((fields (list ProtoField)) (num i64) (found (? ProtoField))) -> (? ProtoField)
+    (if (null fields)
+      found
+      (let ((f (car fields)))
+        (find-field-loop (cdr fields) num (if (fx= (protofield-num f) num) f found)))))
+
+  ;; Find the last ProtoField with field number num, or nil if absent.
+  (def proto-find-field ((fields (list ProtoField)) (num i64)) -> (? ProtoField)
+    (find-field-loop fields num nil))
+
+  ;; Collect all ProtoFields matching field number num in wire order.
+  (def- find-all-loop ((fields (list ProtoField)) (num i64) (acc (list ProtoField))) -> (list ProtoField)
+    (if (null fields)
+      (reverse acc)
+      (let ((f (car fields)))
+        (find-all-loop (cdr fields) num (if (fx= (protofield-num f) num) (cons f acc) acc)))))
+
+  ;; Return all ProtoFields with field number num in wire order.
+  (def proto-find-all-fields ((fields (list ProtoField)) (num i64)) -> (list ProtoField)
+    (find-all-loop fields num nil))
+
+  ;; ============================================================================
+  ;; 8. gRPC 5-Byte Length-Prefixed Message Framing
+  ;; ============================================================================
+
+  ;; Encode a gRPC 5-byte length-prefixed frame: compressed(1) + big-endian len(4) + payload.
+  (def grpc-encode-frame ((compressed bool) (payload str)) -> (Result str str)
+    (let ((n (len payload)))
+      (if (fx> n 16777216)
+        (Err "grpc: payload exceeds 16 MiB bound")
+        (Ok (cat (bytes-byte (if compressed 1 0)) (encode-u32-be n) payload)))))
+
+  ;; Decode one gRPC 5-byte frame starting at pos, returning (Ok (cons GrpcFrame next-pos)).
+  (def grpc-decode-frame-at ((buf str) (pos i64)) -> (Result (pair GrpcFrame i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "grpc: negative offset"))
+        ((not (span-ok pos 5 n)) (Err "incomplete: gRPC 5-byte header truncated"))
+        (t
+         (let ((cflag (byte buf pos))
+               (plen (decode-u32-be buf (fx+ pos 1))))
+           (cond
+             ((and (not (fx= cflag 0)) (not (fx= cflag 1)))
+              (Err "grpc: invalid compressed flag (must be 0 or 1)"))
+             ((fx> plen 16777216)
+              (Err "grpc: frame length exceeds 16 MiB bound"))
+             ((fx> plen (fx- n (fx+ pos 5)))
+              (Err "incomplete: gRPC payload truncated"))
+             (t
+              (let* ((start (fx+ pos 5))
+                     (end (fx+ start plen)))
+                (Ok (cons (make-grpcframe (fx= cflag 1) (sub buf start end)) end))))))))))
+
+  ;; Decode a single complete gRPC frame from buf, failing if trailing bytes remain.
+  (def grpc-decode-frame ((buf str)) -> (Result GrpcFrame str)
+    (match (grpc-decode-frame-at buf 0)
+      ((Err e) (Err e))
+      ((Ok p)
+       (if (not (fx= (cdr p) (len buf)))
+         (Err "grpc: trailing bytes after frame")
+         (Ok (car p))))))
+
+  ;; Decode a sequence of concatenated gRPC frames from a stream buffer.
+  (def- grpc-decode-stream-loop ((buf str) (n i64) (pos i64) (count i64) (acc (list GrpcFrame)))
+      -> (Result (list GrpcFrame) str)
+    (cond
+      ((fx= pos n) (Ok (reverse acc)))
+      ((fx>= count 1048576) (Err "grpc: exceeds maximum frame count"))
+      (t
+       (match (grpc-decode-frame-at buf pos)
+         ((Err e) (Err e))
+         ((Ok p) (grpc-decode-stream-loop buf n (cdr p) (fx+ count 1) (cons (car p) acc)))))))
+
+  ;; Decode all gRPC 5-byte length-prefixed frames from buf, failing closed on any truncation.
+  (def grpc-decode-stream ((buf str)) -> (Result (list GrpcFrame) str)
+    (grpc-decode-stream-loop buf (len buf) 0 0 nil)))

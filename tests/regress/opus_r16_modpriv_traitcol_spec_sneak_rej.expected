@@ -1,0 +1,1 @@
+COMPILE-ERROR: Module error: symbol secret is not exported by module m

@@ -1,0 +1,38 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-4 R9: the legacy runtime caps only concatenation/format results at 64 MiB ("String length limit exceeded"),
+;; never copies bounded by an existing string. The portable runtime raised "Index out of bounds" for both (string-downcase
+;; always), and its frameless bump fast paths made substring / bytes-patch-u32 / slice-to-string past 64 MiB succeed
+;; only while the nursery happened to have room (differing between calls, nursery sizes and x86-64 vs AArch64).
+
+;; A 64 MiB + 5 byte string of 'a', built outside the 64 MiB concatenation cap.
+(def big-str () !exec
+  (cadr (sys-exec (list "/bin/sh" "-c" "head -c 67108869 /dev/zero | tr '\\000' a") "")))
+
+;; Tag each xa-try result with its outcome and the length of a successful string (or the error text).
+(def probe (f) (!try !dyn)
+  (let ((r (xa-try f)))
+    (if (eq (vec-ref r 0) 'ok)
+      (list 'ok (len (vec-ref r 1)) (byte (vec-ref r 1) 0))
+      (list 'err (vec-ref r 1)))))
+
+;; Probe each copy (expected to succeed past 64 MiB) and each concatenation/format (expected to hit the cap).
+(def main () (!exec !try !dyn)
+  (let* ((s (big-str))
+         (n (len s))
+         (h (sub s 0 33554432)))
+    (list n
+          (probe (lambda () (sub s 1 n)))
+          (probe (lambda () (sub s 0 67108865)))
+          (probe (lambda () (substring s 4 n)))
+          (probe (lambda () (bytes-patch-u32 s 4 66)))
+          (probe (lambda () (slice-to-string (slice s 2 n))))
+          (probe (lambda () (sub s 3 n)))
+          (probe (lambda () (bytes-patch-u32 s 0 67)))
+          (probe (lambda () (string-downcase (bytes-patch-u32 s 8 4276545))))
+          (probe (lambda () (cat (sub s 0 67108863) "x")))
+          (probe (lambda () (cat (sub s 0 67108864) "x")))
+          (probe (lambda () (string-append h h "y")))
+          (probe (lambda () (string-join (list h h "z") "")))
+          (probe (lambda () (string-join (list h h) ",")))
+          (probe (lambda () (bytes-concat (list h h "w"))))
+          (probe (lambda () (format-sexp s))))))

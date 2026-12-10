@@ -1,0 +1,675 @@
+;;; lib/ml/trainer_core.aln -- Pure LR schedulers, gradient accumulation, config, metrics,
+;;; early stopping, deterministic epoch shuffler, and checkpoint manifest serialization.
+;;;
+;;; 100% pure (--caps none). Contains zero runtime I/O, filesystem, or network dependencies.
+
+(module ml.trainer_core
+  (import str :as s)
+  (import sjson :as sjson)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.philox :as ph)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as ag)
+  (import ml.optim :as opt)
+  (export LrScheduleCfg make-lrschedulecfg lrschedulecfg-p
+          lrschedulecfg-kind lrschedulecfg-max-lr lrschedulecfg-min-lr
+          lrschedulecfg-warmup-steps lrschedulecfg-total-steps
+          lrschedulecfg-step-size lrschedulecfg-gamma
+          lrschedulecfg-div-factor lrschedulecfg-final-div-factor
+          lrschedulecfg-pct-start
+          lr-cfg-constant lr-cfg-warmup-cosine lr-cfg-warmup-linear
+          lr-cfg-step-decay lr-cfg-one-cycle
+          lr-schedule-at lr-cfg-validate
+          GradAccumState make-gradaccumstate gradaccumstate-p
+          gradaccumstate-accum-steps gradaccumstate-count gradaccumstate-grads
+          grad-accum-init grad-accum-add grad-accum-ready-p
+          grad-accum-finalize grad-accum-reset
+          TrainerCfg make-trainercfg trainercfg-p
+          trainercfg-total-steps trainercfg-batch-size trainercfg-grad-accum-steps
+          trainercfg-max-grad-norm trainercfg-precision trainercfg-init-loss-scale
+          trainercfg-eval-every trainercfg-ckpt-every trainercfg-log-every
+          trainercfg-prefetch-depth trainercfg-early-stop-patience
+          trainercfg-lr-cfg trainercfg-seed trainercfg-ckpt-dir
+          trainercfg-metrics-log-path
+          trainer-cfg-validate
+          TrainStepMetric make-trainstepmetric trainstepmetric-p
+          trainstepmetric-step trainstepmetric-loss trainstepmetric-grad-norm
+          trainstepmetric-lr trainstepmetric-loss-scale trainstepmetric-skipped-p
+          trainstepmetric-step-ms trainstepmetric-samples-per-sec
+          train-metric-to-json train-metric-from-json
+          EarlyStopState make-earlystopstate earlystopstate-p
+          earlystopstate-patience earlystopstate-min-delta
+          earlystopstate-best-loss earlystopstate-bad-epochs earlystopstate-has-best
+          early-stop-init early-stop-update
+          CkptManifest make-ckptmanifest ckptmanifest-p
+          ckptmanifest-step ckptmanifest-epoch ckptmanifest-shard-idx
+          ckptmanifest-row-cursor ckptmanifest-lr ckptmanifest-loss-scale
+          ckptmanifest-best-eval-loss ckptmanifest-shard-files
+          ckptmanifest-opt-shard-files ckptmanifest-sha256-map
+          ckptmanifest-opt-step ckptmanifest-scaler-good-steps
+          ckptmanifest-format-version ckptmanifest-early-stop-bad-epochs
+          ckpt-manifest-to-json ckpt-manifest-from-json
+          ckpt-shard-filename ckpt-step-dirname
+          shard-param-map deterministic-perm)
+
+  ;; Configuration for learning-rate scheduling across five standard schedules.
+  (struct LrScheduleCfg
+    (kind sym)
+    (max-lr f64)
+    (min-lr f64)
+    (warmup-steps i64)
+    (total-steps i64)
+    (step-size i64)
+    (gamma f64)
+    (div-factor f64)
+    (final-div-factor f64)
+    (pct-start f64))
+
+  ;; Pure state machine accumulating micro-batch gradient PyTrees across steps.
+  (struct GradAccumState
+    (accum-steps i64)
+    (count i64)
+    (grads any))
+
+  ;; Top-level immutable training run configuration.
+  (struct TrainerCfg
+    (total-steps i64)
+    (batch-size i64)
+    (grad-accum-steps i64)
+    (max-grad-norm f64)
+    (precision sym)
+    (init-loss-scale f64)
+    (eval-every i64)
+    (ckpt-every i64)
+    (log-every i64)
+    (prefetch-depth i64)
+    (early-stop-patience i64)
+    (lr-cfg LrScheduleCfg)
+    (seed i64)
+    (ckpt-dir str)
+    (metrics-log-path str))
+
+  ;; Structured per-step telemetry emitted after each optimizer step.
+  (struct TrainStepMetric
+    (step i64)
+    (loss f64)
+    (grad-norm f64)
+    (lr f64)
+    (loss-scale f64)
+    (skipped-p bool)
+    (step-ms f64)
+    (samples-per-sec f64))
+
+  ;; Pure patience tracker monitoring validation loss for early stopping.
+  (struct EarlyStopState
+    (patience i64)
+    (min-delta f64)
+    (best-loss f64)
+    (bad-epochs i64)
+    (has-best bool))
+
+  ;; Deterministic checkpoint manifest tracking training progress, early-stop patience, shards, and SHA-256 digests.
+  (struct CkptManifest
+    (step i64)
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64)
+    (lr f64)
+    (loss-scale f64)
+    (best-eval-loss f64)
+    (shard-files (list str))
+    (opt-shard-files (list str))
+    (sha256-map (map str str))
+    (opt-step i64)
+    (scaler-good-steps i64)
+    (format-version i64)
+    (early-stop-bad-epochs i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns pi in IEEE-754 f64.
+  (def- pi-f64 () -> f64
+    3.141592653589793)
+
+  ;; Returns t iff x is a finite non-negative f64.
+  (def- finite-nonneg-p ((x f64)) -> bool
+    (and (num/f64-finite-p x) (num/f64-ge x 0.0)))
+
+  ;; Returns t iff x is a finite strictly positive f64.
+  (def- finite-pos-p ((x f64)) -> bool
+    (and (num/f64-finite-p x) (f64> x 0.0)))
+
+  ;; Returns t iff v is an exact integer (not f64).
+  (def- exact-int-p ((v any)) -> bool
+    (and (numberp v) (not (f64p v))))
+
+  ;; Returns t iff v is an exact integer within the non-negative 61-bit fixnum range [0, 2^60 - 1].
+  (def- fixnum-nonneg-p ((v any)) -> bool
+    (and (exact-int-p v) (>= v 0) (<= v 1152921504606846975)))
+
+  ;; Converts an exact integer or finite f64 value to f64, or returns nil.
+  (def- as-finite-f64 ((v any)) -> (? f64)
+    (cond
+      ((f64p v) (if (num/f64-finite-p v) v nil))
+      ((exact-int-p v)
+       (let ((fv (f64 v)))
+         (if (num/f64-finite-p fv) fv nil)))
+      (t nil)))
+
+  ;; Encodes an f64 for strict JSON, mapping non-finite values to JSON null.
+  (def- f64-or-null ((x f64)) -> any
+    (if (num/f64-finite-p x) x (sjson/json-null)))
+
+  ;; Converts a list of strings into a flat vector for strict JSON array encoding.
+  (def- str-list-to-vec ((xs (list str))) -> (vec str)
+    (if (null xs) (vec) (apply vec xs)))
+
+  ;; Converts a JSON array vector of strings into (ok . (list str)) or (err . msg).
+  (def- json-vec-to-str-list-loop ((v any) (i i64) (acc (list str))) -> (pair sym any)
+    (if (fx< i 0)
+      (cons 'ok acc)
+      (let ((el (at v i)))
+        (if (stringp el)
+          (json-vec-to-str-list-loop v (fx- i 1) (cons el acc))
+          (cons 'err "trainer_core: expected string element in JSON array")))))
+
+  ;; Validates a JSON array value and converts it to a list of strings.
+  (def- json-vec-to-str-list ((v any) (field str)) -> (pair sym any)
+    (if (not (vecp v))
+      (cons 'err (cat "trainer_core: field " field " must be a JSON array"))
+      (json-vec-to-str-list-loop v (fx- (len v) 1) nil)))
+
+  ;; Validates that every entry in a JSON object map has string keys and string values.
+  (def- validate-str-map-loop ((m any) (ks (list any)) (acc (map str str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (v (get m k)))
+        (if (and (stringp k) (stringp v))
+          (validate-str-map-loop m (cdr ks) (put acc k v))
+          (cons 'err "trainer_core: sha256_map must map string filenames to string digests")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Learning Rate Scheduler Suite
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a constant learning-rate schedule configuration.
+  (def lr-cfg-constant ((lr f64)) -> LrScheduleCfg
+    (make-lrschedulecfg 'constant lr lr 0 1 1 1.0 25.0 10000.0 0.3))
+
+  ;; Builds a linear-warmup plus cosine-annealing LR schedule configuration.
+  (def lr-cfg-warmup-cosine ((max-lr f64) (min-lr f64) (warmup-steps i64) (total-steps i64)) -> LrScheduleCfg
+    (make-lrschedulecfg 'linear-warmup-cosine max-lr min-lr warmup-steps total-steps 1 1.0 25.0 10000.0 0.3))
+
+  ;; Builds a linear-warmup plus linear-decay LR schedule configuration.
+  (def lr-cfg-warmup-linear ((max-lr f64) (min-lr f64) (warmup-steps i64) (total-steps i64)) -> LrScheduleCfg
+    (make-lrschedulecfg 'linear-warmup-linear max-lr min-lr warmup-steps total-steps 1 1.0 25.0 10000.0 0.3))
+
+  ;; Builds a multiplicative step-decay LR schedule: max-lr * gamma^(floor(step / step-size)).
+  (def lr-cfg-step-decay ((max-lr f64) (step-size i64) (gamma f64)) -> LrScheduleCfg
+    (make-lrschedulecfg 'step-decay max-lr 0.0 0 1 step-size gamma 25.0 10000.0 0.3))
+
+  ;; Builds a 3-phase OneCycleLR schedule (warm-up, cosine cool-down, final anneal).
+  (def lr-cfg-one-cycle ((max-lr f64) (total-steps i64) (pct-start f64)
+                         (div-factor f64) (final-div-factor f64)) -> LrScheduleCfg
+    (make-lrschedulecfg 'one-cycle max-lr 0.0 0 total-steps 1 1.0 div-factor final-div-factor pct-start))
+
+  ;; Evaluates linear warmup followed by linear decay from max-lr to min-lr.
+  (def- eval-warmup-linear ((step i64) (warmup-steps i64) (total-steps i64)
+                            (max-lr f64) (min-lr f64)) -> f64
+    (cond
+      ((fx< warmup-steps 0) (error "lr-schedule-at: warmup-steps must be non-negative"))
+      ((fx<= total-steps 0) (error "lr-schedule-at: total-steps must be positive"))
+      ((fx< step 0) 0.0)
+      ((fx>= step total-steps) min-lr)
+      ((and (fx> warmup-steps 0) (fx< step warmup-steps))
+       (f64* max-lr (f64/ (f64 (fx+ step 1)) (f64 warmup-steps))))
+      (t
+       (let ((decay-steps (fx- total-steps warmup-steps)))
+         (if (fx<= decay-steps 0)
+           max-lr
+           (let ((progress (f64/ (f64 (fx- step warmup-steps)) (f64 decay-steps))))
+             (f64- max-lr (f64* progress (f64- max-lr min-lr)))))))))
+
+  ;; Evaluates multiplicative step decay max-lr * gamma^(floor(step / step-size)).
+  (def- eval-step-decay ((step i64) (step-size i64) (max-lr f64) (min-lr f64) (gamma f64)) -> f64
+    (cond
+      ((fx<= step-size 0) (error "lr-schedule-at: step-size must be positive"))
+      ((not (finite-nonneg-p gamma)) (error "lr-schedule-at: gamma must be finite and non-negative"))
+      ((fx< step 0) max-lr)
+      (t
+       (let* ((k (fx/ step step-size))
+              (lr (if (fx= k 0) max-lr (f64* max-lr (mp/pow gamma (f64 k))))))
+         (if (f64< lr min-lr) min-lr lr)))))
+
+  ;; Cosine interpolates smoothly from start-lr down to end-lr over progress in [0.0, 1.0].
+  (def- cosine-interp ((start-lr f64) (end-lr f64) (progress f64)) -> f64
+    (let* ((p (cond ((f64< progress 0.0) 0.0) ((f64> progress 1.0) 1.0) (t progress)))
+           (coeff (f64* 0.5 (f64+ 1.0 (mp/cos (f64* (pi-f64) p))))))
+      (f64+ end-lr (f64* coeff (f64- start-lr end-lr)))))
+
+  ;; Evaluates Smith & Topin 2019 3-phase OneCycleLR (warm-up -> cosine cool-down -> final anneal).
+  (def- eval-one-cycle ((step i64) (total-steps i64) (max-lr f64)
+                        (pct-start f64) (div-factor f64) (final-div-factor f64)) -> f64
+    (cond
+      ((fx<= total-steps 0) (error "lr-schedule-at: total-steps must be positive"))
+      ((or (not (num/f64-finite-p pct-start)) (num/f64-le pct-start 0.0) (num/f64-ge pct-start 1.0))
+       (error "lr-schedule-at: one-cycle pct-start must be in (0.0, 1.0)"))
+      ((not (finite-pos-p div-factor))
+       (error "lr-schedule-at: one-cycle div-factor must be finite and positive"))
+      ((not (finite-pos-p final-div-factor))
+       (error "lr-schedule-at: one-cycle final-div-factor must be finite and positive"))
+      (t
+       (let* ((init-lr (f64/ max-lr div-factor))
+              (final-lr (f64/ init-lr final-div-factor)))
+         (cond
+           ((fx< step 0) init-lr)
+           ((fx>= step total-steps) final-lr)
+           ((fx= total-steps 1) max-lr)
+           ((fx= total-steps 2) (if (fx= step 0) max-lr final-lr))
+           (t
+            (let* ((raw-p1 (f64->int (num/f64-floor (f64* pct-start (f64 total-steps)))))
+                   (p1 (cond
+                         ((fx< raw-p1 1) 1)
+                         ((fx> raw-p1 (fx- total-steps 2)) (fx- total-steps 2))
+                         (t raw-p1)))
+                   (sym-end (fx* 2 p1))
+                   (p2-end (if (fx< sym-end total-steps)
+                             sym-end
+                             (let ((mid (fx/ (fx+ p1 total-steps) 2)))
+                               (if (fx<= mid p1) (fx+ p1 1) mid)))))
+              (cond
+                ((fx< step p1)
+                 (let ((t1 (f64/ (f64 (fx+ step 1)) (f64 p1))))
+                   (f64+ init-lr (f64* t1 (f64- max-lr init-lr)))))
+                ((fx< step p2-end)
+                 (let ((t2 (f64/ (f64 (fx+ (fx- step p1) 1)) (f64 (fx- p2-end p1)))))
+                   (cosine-interp max-lr init-lr t2)))
+                (t
+                 (let ((t3 (f64/ (f64 (fx+ (fx- step p2-end) 1)) (f64 (fx- total-steps p2-end)))))
+                   (cosine-interp init-lr final-lr t3)))))))))))
+
+  ;; Evaluates the configured learning rate schedule at 0-based optimizer step.
+  (def lr-schedule-at ((cfg LrScheduleCfg) (step i64)) -> f64
+    (let ((kind (lrschedulecfg-kind cfg))
+          (max-lr (lrschedulecfg-max-lr cfg))
+          (min-lr (lrschedulecfg-min-lr cfg)))
+      (cond
+        ((not (finite-nonneg-p max-lr))
+         (error "lr-schedule-at: max-lr must be finite and non-negative"))
+        ((not (finite-nonneg-p min-lr))
+         (error "lr-schedule-at: min-lr must be finite and non-negative"))
+        ((eq kind 'constant) max-lr)
+        ((eq kind 'linear-warmup-cosine)
+         (opt/cosine-warmup-lr step (lrschedulecfg-warmup-steps cfg)
+                               (lrschedulecfg-total-steps cfg) max-lr min-lr))
+        ((eq kind 'linear-warmup-linear)
+         (eval-warmup-linear step (lrschedulecfg-warmup-steps cfg)
+                             (lrschedulecfg-total-steps cfg) max-lr min-lr))
+        ((eq kind 'step-decay)
+         (eval-step-decay step (lrschedulecfg-step-size cfg) max-lr min-lr
+                          (lrschedulecfg-gamma cfg)))
+        ((eq kind 'one-cycle)
+         (eval-one-cycle step (lrschedulecfg-total-steps cfg) max-lr
+                         (lrschedulecfg-pct-start cfg) (lrschedulecfg-div-factor cfg)
+                         (lrschedulecfg-final-div-factor cfg)))
+        (t (error (cat "lr-schedule-at: unknown schedule kind: " (str kind)))))))
+
+  ;; Checks every LrScheduleCfg field lr-schedule-at would reject, returning (ok . t) or (err . reason).
+  ;; Lets trainer-cfg-validate fail closed before any device state exists instead of raising mid-run.
+  (def lr-cfg-validate ((cfg LrScheduleCfg)) -> (pair sym any)
+    (let ((kind (lrschedulecfg-kind cfg))
+          (warm (lrschedulecfg-warmup-steps cfg))
+          (total (lrschedulecfg-total-steps cfg))
+          (pct (lrschedulecfg-pct-start cfg)))
+      (cond
+        ((not (finite-nonneg-p (lrschedulecfg-max-lr cfg)))
+         (cons 'err "lr-cfg: max-lr must be finite and non-negative"))
+        ((not (finite-nonneg-p (lrschedulecfg-min-lr cfg)))
+         (cons 'err "lr-cfg: min-lr must be finite and non-negative"))
+        ((eq kind 'constant) (cons 'ok t))
+        ((or (eq kind 'linear-warmup-cosine) (eq kind 'linear-warmup-linear))
+         (cond
+           ((fx< warm 0) (cons 'err "lr-cfg: warmup-steps must be non-negative"))
+           ((fx<= total 0) (cons 'err "lr-cfg: total-steps must be positive"))
+           (t (cons 'ok t))))
+        ((eq kind 'step-decay)
+         (cond
+           ((fx<= (lrschedulecfg-step-size cfg) 0) (cons 'err "lr-cfg: step-size must be positive"))
+           ((not (finite-nonneg-p (lrschedulecfg-gamma cfg)))
+            (cons 'err "lr-cfg: gamma must be finite and non-negative"))
+           (t (cons 'ok t))))
+        ((eq kind 'one-cycle)
+         (cond
+           ((fx<= total 0) (cons 'err "lr-cfg: total-steps must be positive"))
+           ((or (not (num/f64-finite-p pct)) (num/f64-le pct 0.0) (num/f64-ge pct 1.0))
+            (cons 'err "lr-cfg: one-cycle pct-start must be in (0.0, 1.0)"))
+           ((not (finite-pos-p (lrschedulecfg-div-factor cfg)))
+            (cons 'err "lr-cfg: one-cycle div-factor must be finite and positive"))
+           ((not (finite-pos-p (lrschedulecfg-final-div-factor cfg)))
+            (cons 'err "lr-cfg: one-cycle final-div-factor must be finite and positive"))
+           (t (cons 'ok t))))
+        (t (cons 'err (cat "lr-cfg: unknown schedule kind: " (str kind)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Gradient Accumulation State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Widens low-precision half gradients to f32 for drift-free accumulation.
+  (def- widen-accum-leaf ((g ten/Tensor)) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype g)))
+      (if (or (eq dt 'f16) (eq dt 'bf16))
+        (ops/t-cast g 'f32)
+        g)))
+
+  ;; Elementwise sums an accumulated gradient leaf with an incoming micro-batch gradient leaf.
+  (def- add-accum-leaf ((acc ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (let* ((g1 (widen-accum-leaf g))
+           (adt (ten/tensor-dtype acc))
+           (gdt (ten/tensor-dtype g1)))
+      (cond
+        ((not (equal (ten/tensor-shape acc) (ten/tensor-shape g1)))
+         (error "grad-accum-add: gradient leaf shape mismatch"))
+        ((eq adt gdt) (ops/t-add acc g1))
+        ((and (eq adt 'f64) (eq gdt 'f32)) (ops/t-add acc (ops/t-cast g1 'f64)))
+        ((and (eq adt 'f32) (eq gdt 'f64)) (ops/t-add (ops/t-cast acc 'f64) g1))
+        (t (error "grad-accum-add: incompatible gradient leaf dtypes")))))
+
+  ;; Initializes an empty GradAccumState requiring accum-steps micro-batches per step.
+  (def grad-accum-init ((accum-steps i64)) -> GradAccumState
+    (if (fx<= accum-steps 0)
+      (error "grad-accum-init: accum-steps must be positive")
+      (make-gradaccumstate accum-steps 0 nil)))
+
+  ;; Adds one micro-batch gradient PyTree into state using pure elementwise accumulation.
+  (def grad-accum-add ((state GradAccumState) (micro-grads any)) -> GradAccumState
+    (let ((target (gradaccumstate-accum-steps state))
+          (cnt (gradaccumstate-count state))
+          (cur (gradaccumstate-grads state)))
+      (if (fx= cnt 0)
+        (make-gradaccumstate target 1 (ag/tree-map widen-accum-leaf micro-grads))
+        (make-gradaccumstate target (fx+ cnt 1)
+                             (ag/tree-map2 add-accum-leaf cur micro-grads)))))
+
+  ;; Returns t iff state has accumulated at least accum-steps micro-batches.
+  (def grad-accum-ready-p ((state GradAccumState)) -> bool
+    (fx>= (gradaccumstate-count state) (gradaccumstate-accum-steps state)))
+
+  ;; Scales accumulated gradients by 1 / count and resets state to empty, returning (grads . new-state).
+  (def grad-accum-finalize ((state GradAccumState)) -> (pair any GradAccumState)
+    (let ((target (gradaccumstate-accum-steps state))
+          (cnt (gradaccumstate-count state))
+          (cur (gradaccumstate-grads state)))
+      (if (or (fx<= cnt 0) (null cur))
+        (error "grad-accum-finalize: no micro-batch gradients accumulated")
+        (let* ((inv (f64/ 1.0 (f64 cnt)))
+               (avg (if (fx= cnt 1)
+                      cur
+                      (ag/tree-map
+                        (lambda ((g ten/Tensor)) -> ten/Tensor
+                          (let ((dt (ten/tensor-dtype g)))
+                            (ops/t-mul g (ten/tensor-full '() dt inv))))
+                        cur))))
+          (cons avg (make-gradaccumstate target 0 nil))))))
+
+  ;; Resets a GradAccumState to zero count while preserving its configured accum-steps.
+  (def grad-accum-reset ((state GradAccumState)) -> GradAccumState
+    (make-gradaccumstate (gradaccumstate-accum-steps state) 0 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Training Config Validation, Telemetry Metrics, and Early Stopping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates a TrainerCfg (including its LR schedule and early-stop patience), returning (ok . t) or (err . reason).
+  (def trainer-cfg-validate ((cfg TrainerCfg)) -> (pair sym any)
+    (let ((prec (trainercfg-precision cfg))
+          (lrv (lr-cfg-validate (trainercfg-lr-cfg cfg))))
+      (cond
+        ((fx<= (trainercfg-total-steps cfg) 0)
+         (cons 'err "trainer-cfg: total-steps must be positive"))
+        ((fx<= (trainercfg-batch-size cfg) 0)
+         (cons 'err "trainer-cfg: batch-size must be positive"))
+        ((fx<= (trainercfg-grad-accum-steps cfg) 0)
+         (cons 'err "trainer-cfg: grad-accum-steps must be positive"))
+        ((not (num/f64-finite-p (trainercfg-max-grad-norm cfg)))
+         (cons 'err "trainer-cfg: max-grad-norm must be finite"))
+        ((not (or (eq prec 'fp32) (eq prec 'bf16) (eq prec 'fp16)))
+         (cons 'err (cat "trainer-cfg: unsupported precision: " (str prec))))
+        ((not (finite-pos-p (trainercfg-init-loss-scale cfg)))
+         (cons 'err "trainer-cfg: init-loss-scale must be finite and positive"))
+        ((fx< (trainercfg-prefetch-depth cfg) 0)
+         (cons 'err "trainer-cfg: prefetch-depth must be non-negative"))
+        ((fx< (trainercfg-early-stop-patience cfg) 0)
+         (cons 'err "trainer-cfg: early-stop-patience must be non-negative"))
+        ((not (eq (car lrv) 'ok))
+         (cons 'err (cat "trainer-cfg: " (str (cdr lrv)))))
+        (t (cons 'ok t)))))
+
+  ;; Serializes a TrainStepMetric to a compact deterministic JSON object string.
+  (def train-metric-to-json ((m TrainStepMetric)) -> str
+    (let ((obj (put (put (put (put (put (put (put (put (map)
+                                                       "step" (trainstepmetric-step m))
+                                                  "loss" (f64-or-null (trainstepmetric-loss m)))
+                                             "grad_norm" (f64-or-null (trainstepmetric-grad-norm m)))
+                                        "lr" (f64-or-null (trainstepmetric-lr m)))
+                                   "loss_scale" (f64-or-null (trainstepmetric-loss-scale m)))
+                              "skipped" (sjson/json-bool (trainstepmetric-skipped-p m)))
+                         "step_ms" (f64-or-null (trainstepmetric-step-ms m)))
+                    "samples_per_sec" (f64-or-null (trainstepmetric-samples-per-sec m)))))
+      (sjson/encode obj)))
+
+  ;; Parses a single JSONL line into (ok . TrainStepMetric) or (err . reason).
+  (def train-metric-from-json ((line str)) -> (pair sym any)
+    (let ((jr (sjson/decode line)))
+      (if (not (eq (car jr) 'ok))
+        jr
+        (let ((obj (cdr jr)))
+          (if (not (mapp obj))
+            (cons 'err "train-metric-from-json: expected JSON object")
+            (let ((step (get obj "step"))
+                  (loss-raw (get obj "loss"))
+                  (gn-raw (get obj "grad_norm"))
+                  (lr-raw (get obj "lr"))
+                  (ls-raw (get obj "loss_scale"))
+                  (sk-raw (get obj "skipped"))
+                  (ms-raw (get obj "step_ms"))
+                  (sps-raw (get obj "samples_per_sec")))
+              (cond
+                ((not (fixnum-nonneg-p step))
+                 (cons 'err "train-metric-from-json: step must be a non-negative 61-bit integer"))
+                ((not (sjson/json-bool-p sk-raw))
+                 (cons 'err "train-metric-from-json: skipped must be a JSON boolean"))
+                (t
+                 (let ((loss (if (sjson/json-null-p loss-raw) (num/f64-nan) (as-finite-f64 loss-raw)))
+                       (gn (if (sjson/json-null-p gn-raw) (num/f64-nan) (as-finite-f64 gn-raw)))
+                       (lr (as-finite-f64 lr-raw))
+                       (ls (as-finite-f64 ls-raw))
+                       (ms (as-finite-f64 ms-raw))
+                       (sps (as-finite-f64 sps-raw)))
+                   (if (or (null loss) (null gn) (null lr) (null ls) (null ms) (null sps))
+                     (cons 'err "train-metric-from-json: missing or invalid numeric metric field")
+                     (cons 'ok (make-trainstepmetric step loss gn lr ls (sjson/json-true-p sk-raw) ms sps))))))))))))
+
+  ;; Initializes an EarlyStopState with patience epochs and minimum required improvement min-delta.
+  (def early-stop-init ((patience i64) (min-delta f64)) -> EarlyStopState
+    (cond
+      ((fx< patience 0) (error "early-stop-init: patience must be non-negative"))
+      ((not (finite-nonneg-p min-delta))
+       (error "early-stop-init: min-delta must be finite and non-negative"))
+      (t (make-earlystopstate patience min-delta (num/f64-inf) 0 nil))))
+
+  ;; Updates early-stopping state with a new eval-loss, returning (new-state . should-stop-p).
+  (def early-stop-update ((state EarlyStopState) (eval-loss f64)) -> (pair EarlyStopState bool)
+    (let ((pat (earlystopstate-patience state))
+          (md (earlystopstate-min-delta state))
+          (best (earlystopstate-best-loss state))
+          (bad (earlystopstate-bad-epochs state))
+          (has-b (earlystopstate-has-best state)))
+      (cond
+        ((not (num/f64-finite-p eval-loss))
+         (let* ((bad1 (fx+ bad 1))
+                (stop-p (and (fx> pat 0) (fx>= bad1 pat))))
+           (cons (make-earlystopstate pat md best bad1 has-b) stop-p)))
+        ((or (not has-b) (f64< eval-loss (f64- best md)))
+         (cons (make-earlystopstate pat md eval-loss 0 t) nil))
+        (t
+         (let* ((bad1 (fx+ bad 1))
+                (stop-p (and (fx> pat 0) (fx>= bad1 pat))))
+           (cons (make-earlystopstate pat md best bad1 has-b) stop-p))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Checkpoint Manifest Serialization and Sharding Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a zero-padded sharded safetensors filename such as "weights_0000.safetensors".
+  (def ckpt-shard-filename ((prefix str) (idx i64)) -> str
+    (cat prefix "_" (s/pad-left (str idx) 4 "0") ".safetensors"))
+
+  ;; Formats a zero-padded checkpoint step directory name such as "step_00000003".
+  (def ckpt-step-dirname ((step i64)) -> str
+    (cat "step_" (s/pad-left (str step) 8 "0")))
+
+  ;; Serializes a CkptManifest to a deterministic RFC 8259 JSON string.
+  (def ckpt-manifest-to-json ((m CkptManifest)) -> str
+    (let ((obj (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                                                      "format_version" (ckptmanifest-format-version m))
+                                                                                 "step" (ckptmanifest-step m))
+                                                                            "epoch" (ckptmanifest-epoch m))
+                                                                       "shard_idx" (ckptmanifest-shard-idx m))
+                                                                  "row_cursor" (ckptmanifest-row-cursor m))
+                                                             "lr" (f64-or-null (ckptmanifest-lr m)))
+                                                        "loss_scale" (f64-or-null (ckptmanifest-loss-scale m)))
+                                                   "best_eval_loss" (f64-or-null (ckptmanifest-best-eval-loss m)))
+                                              "shard_files" (str-list-to-vec (ckptmanifest-shard-files m)))
+                                         "opt_shard_files" (str-list-to-vec (ckptmanifest-opt-shard-files m)))
+                                    "sha256_map" (ckptmanifest-sha256-map m))
+                               "opt_step" (ckptmanifest-opt-step m))
+                          "scaler_good_steps" (ckptmanifest-scaler-good-steps m))
+                     "early_stop_bad_epochs" (ckptmanifest-early-stop-bad-epochs m))))
+      (sjson/encode obj)))
+
+  ;; Parses a deterministic JSON string into (ok . CkptManifest) or (err . reason).
+  (def ckpt-manifest-from-json ((raw str)) -> (pair sym any)
+    (let ((jr (sjson/decode raw)))
+      (if (not (eq (car jr) 'ok))
+        jr
+        (let ((obj (cdr jr)))
+          (if (not (mapp obj))
+            (cons 'err "ckpt-manifest-from-json: expected JSON object")
+            (let ((fv (get obj "format_version"))
+                  (step (get obj "step"))
+                  (epoch (get obj "epoch"))
+                  (sidx (get obj "shard_idx"))
+                  (rc (get obj "row_cursor"))
+                  (lr-raw (get obj "lr"))
+                  (ls-raw (get obj "loss_scale"))
+                  (bel-raw (get obj "best_eval_loss"))
+                  (sf-raw (get obj "shard_files"))
+                  (osf-raw (if (has obj "opt_shard_files") (get obj "opt_shard_files") (vec)))
+                  (sha-raw (get obj "sha256_map"))
+                  (ost
+                    (cond
+                      ((has obj "opt_step") (get obj "opt_step"))
+                      ((exact-int-p (get obj "step")) (get obj "step"))
+                      (t -1)))
+                  (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0))
+                  (esb (if (has obj "early_stop_bad_epochs") (get obj "early_stop_bad_epochs") 0)))
+              (cond
+                ((not (and (exact-int-p fv) (= fv 1)))
+                 (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version"))
+                ((or (not (fixnum-nonneg-p step))
+                     (not (fixnum-nonneg-p epoch))
+                     (not (fixnum-nonneg-p sidx))
+                     (not (fixnum-nonneg-p rc))
+                     (not (fixnum-nonneg-p ost))
+                     (not (fixnum-nonneg-p sgs))
+                     (not (fixnum-nonneg-p esb)))
+                 (cons 'err "ckpt-manifest-from-json: integer progress fields must be 61-bit non-negative integers"))
+                ((not (mapp sha-raw))
+                 (cons 'err "ckpt-manifest-from-json: sha256_map must be a JSON object"))
+                (t
+                 (let ((lr (as-finite-f64 lr-raw))
+                       (ls (as-finite-f64 ls-raw))
+                       (bel (if (sjson/json-null-p bel-raw) (num/f64-inf) (as-finite-f64 bel-raw))))
+                   (cond
+                     ((or (null lr) (not (finite-nonneg-p lr)) (null ls) (null bel))
+                      (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest"))
+                     ((not (finite-pos-p ls))
+                      (cons 'err "ckpt-manifest-from-json: loss_scale must be positive"))
+                     (t
+                      (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))
+                        (if (not (eq (car sfr) 'ok))
+                          sfr
+                          (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
+                            (if (not (eq (car osfr) 'ok))
+                              osfr
+                              (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
+                                (if (not (eq (car shmr) 'ok))
+                                  shmr
+                                  (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
+                                                               (cdr sfr) (cdr osfr) (cdr shmr)
+                                                               ost sgs fv esb)))))))))))))))))))
+
+  ;; Assigns sorted parameter keys round-robin into a map of bucket index to shard map.
+  (def- shard-assign-loop ((ks (list str)) (params (map str ten/Tensor))
+                           (buckets (map i64 (map str ten/Tensor)))
+                           (idx i64) (k i64)) -> (map i64 (map str ten/Tensor))
+    (if (null ks)
+      buckets
+      (let* ((name (car ks))
+             (bidx (fxmod idx k))
+             (cur (map-get-or buckets bidx (map)))
+             (upd (put cur name (get params name))))
+        (shard-assign-loop (cdr ks) params (put buckets bidx upd) (fx+ idx 1) k))))
+
+  ;; Converts a bucket map into a list of k shard maps in shard index order 0..k-1.
+  (def- buckets-to-shard-list ((buckets (map i64 (map str ten/Tensor))) (i i64)
+                               (acc (list (map str ten/Tensor)))) -> (list (map str ten/Tensor))
+    (if (fx< i 0)
+      acc
+      (buckets-to-shard-list buckets (fx- i 1) (cons (map-get-or buckets i (map)) acc))))
+
+  ;; Deterministically partitions a parameter map into num-shards balanced shard maps by sorted key order.
+  (def shard-param-map ((params (map str ten/Tensor)) (num-shards i64)) -> (list (map str ten/Tensor))
+    (let* ((k (if (fx<= num-shards 1) 1 num-shards))
+           (ks (s/sort-strings (map-keys params)))
+           (filled (shard-assign-loop ks params (map) 0 k)))
+      (buckets-to-shard-list filled (fx- k 1) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Deterministic Seeded Permutation (Philox-4x32-10 Fisher-Yates)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an identity index vector [0, 1, ..., n-1] in place.
+  (def- fill-iota-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !i64-vec) (put v i i)))
+        (fill-iota-loop v1 (fx+ i 1) n))))
+
+  ;; Performs deterministic Fisher-Yates swaps from i = n-1 down to 1 using Philox-4x32-10.
+  (def- fisher-yates-loop ((v !i64-vec) (key (pair i64 i64)) (i i64)) -> !i64-vec
+    (if (fx<= i 0)
+      v
+      (let* ((u (num/u64-from-fixnum i))
+             (blk (ph/philox-4x32-10 (list (num/u64-lo u) (num/u64-hi u) 0 0) key))
+             (r0 (car blk))
+             (j (fxmod r0 (fx+ i 1)))
+             (vi (at v i))
+             (vj (at v j))
+             ((v1 !i64-vec) (put v i vj))
+             ((v2 !i64-vec) (put v1 j vi)))
+        (fisher-yates-loop v2 key (fx- i 1)))))
+
+  ;; Returns a deterministic permutation i64-vec of [0..n-1] keyed by (seed, salt).
+  (def deterministic-perm ((seed i64) (salt i64) (n i64)) -> i64-vec
+    (if (fx<= n 0)
+      (i64-vec-make 0 0)
+      (let* ((key (ph/rng-split (ph/rng-key-from-int seed) salt))
+             ((v0 !i64-vec) (i64-vec-make n 0))
+             ((v1 !i64-vec) (fill-iota-loop v0 0 n)))
+        (fisher-yates-loop v1 key (fx- n 1))))))

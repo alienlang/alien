@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; ADT variant constructors cannot hijack private embedded stdlib twins.
+(data Fake (xa-std-parse-lisp-try (x any)))
+
+;; Valid main ensures the rejected ADT constructor is the sole compile error.
+(def main () 42)

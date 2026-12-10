@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C: static linear-length typing of vec-append, vec-push, vec-sub,
+;; vec-take, vec-drop, and vec-tail across all six families with signature fact entailment.
+(def (v-app M N) ((a (vec i64 M)) (b (vec i64 N))) -> (vec i64 (+ M N)) (vec-append a b))
+(def (f64-app M N) ((a (f64-vec M)) (b (f64-vec N))) -> (f64-vec (+ M N)) (vec-append a b))
+(def (i64-app M N) ((a (i64-vec M)) (b (i64-vec N))) -> (i64-vec (+ M N)) (vec-append a b))
+(def (f32-app M N) ((a (f32-vec M)) (b (f32-vec N))) -> (f32-vec (+ M N)) (vec-append a b))
+(def (i32-app M N) ((a (i32-vec M)) (b (i32-vec N))) -> (i32-vec (+ M N)) (vec-append a b))
+(def (u8-app M N) ((a (u8-vec M)) (b (u8-vec N))) -> (u8-vec (+ M N)) (vec-append a b))
+
+(def (v-push1 N) ((v (vec i64 N)) (x i64)) -> (vec i64 (+ N 1)) (vec-push v x))
+(def (f64-push1 N) ((v (f64-vec N)) (x f64)) -> (f64-vec (+ N 1)) (vec-push v x))
+(def (i64-push1 N) ((v (i64-vec N)) (x i64)) -> (i64-vec (+ N 1)) (vec-push v x))
+(def (f32-push1 N) ((v (f32-vec N)) (x f64)) -> (f32-vec (+ N 1)) (vec-push v x))
+(def (i32-push1 N) ((v (i32-vec N)) (x i64)) -> (i32-vec (+ N 1)) (vec-push v x))
+(def (u8-push1 N) ((v (u8-vec N)) (x i64)) -> (u8-vec (+ N 1)) (vec-push v x))
+
+(def (split-left M N) ((ab (vec i64 (+ M N))) (a (vec i64 M)) (b (vec i64 N))) -> (vec i64 M)
+  (vec-take ab (len a)))
+
+(def (split-right M N) ((ab (vec i64 (+ M N))) (a (vec i64 M)) (b (vec i64 N))) -> (vec i64 N)
+  (vec-drop ab (len a)))
+
+(def (tail-fact N) ((v (vec i64 N))) -> (vec i64 (- N 1))
+  (vec-tail v))
+
+(def (mid-slice M N) ((v (f64-vec (+ M N 2))) (a (f64-vec M)) (b (f64-vec N))) -> (f64-vec N)
+  (vec-sub v (+ (len a) 1) (+ (len a) (len b) 1)))
+
+(def main () -> i64
+  (let* ((v2 (vec 1 2))
+         (v3 (vec 3 4 5))
+         (v5 (v-app v2 v3))
+         (vp (v-push1 v5 6))
+         (vl (split-left v5 v2 v3))
+         (vr (split-right v5 v2 v3))
+         (vt (tail-fact vp))
+         (fa (f64-app (f64-vec-make 2 1.0) (f64-vec-make 3 2.0)))
+         (fp (f64-push1 fa 3.0))
+         (fm (mid-slice (f64-vec-make 7 1.0) (f64-vec-make 2 0.0) (f64-vec-make 3 0.0)))
+         (ia (i64-push1 (i64-app (i64-vec-make 1 1) (i64-vec-make 2 2)) 3))
+         (f3 (f32-push1 (f32-app (f32-vec-make 1 1.0) (f32-vec-make 1 2.0)) 3.0))
+         (i3 (i32-push1 (i32-app (i32-vec-make 1 1) (i32-vec-make 2 2)) 3))
+         (u8 (u8-push1 (u8-app (u8-vec-make 2 1) (u8-vec-make 1 2)) 3))
+         ((c1 (vec i64 5)) vt)
+         ((c2 (f64-vec 6)) fp)
+         ((c3 (f64-vec 3)) fm)
+         ((c4 (i64-vec 4)) ia)
+         ((c5 (f32-vec 3)) f3)
+         ((c6 (i32-vec 4)) i3)
+         ((c7 (u8-vec 4)) u8))
+    (+ (len vl) (+ (len vr) (+ (len c1) (+ (len c2) (+ (len c3) (+ (len c4) (+ (len c5) (+ (len c6) (len c7)))))))))))

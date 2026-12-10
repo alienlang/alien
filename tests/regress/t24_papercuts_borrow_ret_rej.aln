@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: a borrowed plain-base newtype parameter cannot be returned.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(def- keep ((s &Scores)) -> Scores s)
+(def main () (f64-vec-len (scores-val (keep (make-scores (f64-vec-make 2 1.0))))))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus R16 (Neon review 702923da MEDIUM): the same for a `pair` slot.
+(def c3 ((p (pair any i64))) -> (pair (fn ((fn (i64) i64 !pure)) i64 !dyn) i64) p)
+
+(def main () -> i64 0)

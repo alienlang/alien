@@ -1,0 +1,79 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R3-3: all O(N) string/byte builtins must charge proportional sandbox fuel on legacy and portable (x86-64 + AArch64) runtimes
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+(def dbl (n s) (if (<= n 0) s (dbl (- n 1) (cat s s))))
+(def mk-empty (n acc) (if (<= n 0) acc (mk-empty (- n 1) (cons "" acc))))
+
+(def main () !jit
+  (let* ((sa (dbl 17 "a"))
+         (sA (dbl 17 "A"))
+         (sw (dbl 17 " "))
+         (xs (mk-empty 5000 nil)))
+    (list
+      (xa-jit-sandbox (list "rt_b_bytes_scan_atom" 2) "run" (list sa 0) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_bytes_skip_ws" 2) "run" (list sw 0) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_bytes_find_byte" 3) "run" (list sa 0 122) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_string_join" 2) "run" (list xs "") "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_bytes_concat" 1) "run" (list xs) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_string_downcase" 1) "run" (list sa) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_string_downcase" 1) "run" (list sA) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_substring" 3) "run" (list sa 0 131072) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_str_append2" 2) "run" (list sa sa) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_bytes_patch_u32" 3) "run" (list sa 0 42) "none" 8388608 500)
+      ;; Early hits on a 128 KiB string must still succeed on tiny fuel=5 (charge scanned bytes, not total length)
+      (xa-jit-sandbox (list "rt_b_bytes_scan_atom" 2) "run" (list (cat "abc " sa) 0) "none" 8388608 5)
+      (xa-jit-sandbox (list "rt_b_bytes_skip_ws" 2) "run" (list (cat "   x" sw) 0) "none" 8388608 5)
+      (xa-jit-sandbox (list "rt_b_bytes_find_byte" 3) "run" (list (cat "abcZ" sa) 0 90) "none" 8388608 5))))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: a top-level `def` named `funcall` is an ordinary function, so passing the `&rest` function `f` to
+;; it is an escape (it used to compile as a builtin `funcall` of `f`, returning 0 where `alien-eval` returns 99).
+(def funcall (g x) 99)
+
+(def f (a &rest xs) (len xs))
+
+(def main () (funcall f 5))

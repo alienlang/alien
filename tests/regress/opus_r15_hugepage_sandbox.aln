@@ -1,0 +1,59 @@
+;; regress: modes=o1,noa64
+;; Transparent huge-page hints (rt_w1s_thp_hint, MADV_HUGEPAGE) must never reach the Tier-2 seccomp-bpf worker: its
+;; filter kills madvise, so a hint there ends the program with "Isolated sandbox seccomp violation". A >10 MB program
+;; (250000 live cons+vec cells and a 12 MiB u8-vec) runs in xa-jit-sandbox-isolated and xa-jit-sandbox under
+;; build/alien-compiler's JIT, then through the CLI with --safe-jit and --sandbox; every run must return the sum.
+
+;; Sandboxed program as source text: build the live list, add a 12 MiB vector, and sum both.
+(def hps-prog-src ()
+  (string-join
+    (list
+      "(def hp-build (i n acc) (if (>= i n) acc (hp-build (+ i 1) n (cons (vec i (* i 3)) acc))))"
+      "(def hp-sum (xs acc) (if (null xs) acc (hp-sum (cdr xs) (+ acc (+ (vec-ref (car xs) 0) (vec-ref (car xs) 1))))))"
+      "(def main ()"
+      "  (let* ((xs (hp-build 0 250000 nil))"
+      "         (big (u8-vec-make 12582912 7)))"
+      "    (+ (hp-sum xs 0) (u8-vec-ref big 12582911))))")
+    "\n"))
+
+;; JIT driver: the same program as forms, run in the Tier-2 isolated worker and the Tier-1 in-process sandbox.
+(def hps-driver-src ()
+  (string-join
+    (list
+      "(def hp-forms ()"
+      "  '((def hp-build (i n acc) (if (>= i n) acc (hp-build (+ i 1) n (cons (vec i (* i 3)) acc))))"
+      "    (def hp-sum (xs acc) (if (null xs) acc (hp-sum (cdr xs) (+ acc (+ (vec-ref (car xs) 0) (vec-ref (car xs) 1))))))"
+      "    (def main (n)"
+      "      (let* ((xs (hp-build 0 n nil))"
+      "             (big (u8-vec-make 12582912 7)))"
+      "        (+ (hp-sum xs 0) (u8-vec-ref big 12582911))))))"
+      "(def hp-run () !jit"
+      "  (list (xa-jit-sandbox-isolated (hp-forms) \"main\" (list 250000) \"none\" 67108864 100000000 60000)"
+      "        (xa-jit-sandbox (hp-forms) \"main\" (list 250000) \"none\" 67108864 100000000)))")
+    "\n"))
+
+;; Run argv, returning (rc first-output-line).
+(def hps-exec (argv) !exec
+  (let* ((r (sys-exec argv ""))
+         (out (cadr r))
+         (nl (string-find out "\n" 0)))
+    (list (car r) (if (< nl 0) out (sub out 0 nl)))))
+
+;; CLI run of the program file in one sandbox mode, with a 64 MiB heap budget.
+(def hps-cli (prog mode) !exec
+  (hps-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--jit-aln" prog mode
+                  "--max-bytes" "67108864" "--max-steps" "100000000" "--run" "main")))
+
+;; All four sandbox runs; each must return 124999500007 (2n(n-1) + 7 for n = 250000).
+(def main () (!io !fs !exec)
+  (let* ((stamp (str (sys-time-ns)))
+         (drv (cat "/tmp/alien_opus_r15_hps_drv_" stamp ".aln"))
+         (prog (cat "/tmp/alien_opus_r15_hps_prog_" stamp ".aln"))
+         (_w1 (write-file drv (hps-driver-src)))
+         (_w2 (write-file prog (hps-prog-src)))
+         (jit (hps-exec (list "./build/alien-compiler" "--jit-aln" drv "--call" "hp-run")))
+         (safe (hps-cli prog "--safe-jit"))
+         (tier1 (hps-cli prog "--sandbox"))
+         (_u1 (sys-unlink drv))
+         (_u2 (sys-unlink prog)))
+    (list jit safe tier1)))

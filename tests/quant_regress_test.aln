@@ -1,0 +1,255 @@
+;;; Adversarial-review regressions for sobol, pde_fd and quant (review of 18724c6d9): one check per
+;;; reproducer, each asserting the corrected behaviour. On 18724c6d9 every check hangs, raises or returns the wrong
+;;; value; each is also callable on its own (`--call check-<id>`) so that can be shown case by case.
+(import result :as res)
+(import quant :as qt)
+(import quant_mc :as mc)
+(import sobol :as sb)
+(import pde_fd :as pde)
+(import quant_math :as qm)
+
+;; Fails with a labelled message unless ok holds.
+(def- want ((ok bool) (what str)) -> bool
+  (or ok (error (cat "regression: " what))))
+
+;; The Ok value of a scalar result, or a failure naming the Err.
+(def- okv ((r (res/Result f64 str)) (what str)) -> f64
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "regression: " what " returned Err: " e)))))
+
+;; True when the result is an Err.
+(def- err? ((r (res/Result f64 str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; The Ok PDE result, or a failure naming the Err.
+(def- okp ((r (res/Result pde/PdeResult str)) (what str)) -> pde/PdeResult
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "regression: " what " returned Err: " e)))))
+
+;; |x - ref| <= tol (NaN fails).
+(def- near? ((x f64) (ref f64) (tol f64)) -> bool
+  (not (f64> (qm/abs-f (f64- x ref)) tol)))
+
+;; Packed vector from a list.
+(def- fv ((xs (list f64))) -> f64-vec
+  (f64-vec-from-list xs))
+
+;; C1: sobol-gray-bit of a negative index returns at once (0) instead of shifting -1 forever.
+(def check-c1-gray () -> str
+  (progn
+    (want (fx= (sb/sobol-gray-bit -1) 0) "sobol-gray-bit -1")
+    (want (fx= (sb/sobol-gray-bit -1152921504606846976) 0) "sobol-gray-bit min fixnum")
+    (want (fx= (sb/sobol-gray-bit 7) 3) "sobol-gray-bit 7")
+    "c1-gray"))
+
+;; C1: scale2 with an exponent of +/-10^12 (or any fixnum) finishes with the overflowed or underflowed result.
+(def check-c1-scale2 () -> str
+  (progn
+    (want (f64= (qm/scale2 1.0 1000000000000) (qm/inf)) "scale2 1 2^(10^12)")
+    (want (f64= (qm/scale2 1.0 -1000000000000) 0.0) "scale2 1 2^(-10^12)")
+    (want (f64= (qm/scale2 -3.0 1152921504606846975) (f64- 0.0 (qm/inf))) "scale2 -3 2^max")
+    (want (f64= (qm/scale2 5e-324 -1152921504606846976) 0.0) "scale2 subnormal 2^min")
+    (want (f64= (qm/scale2 0.0 1000000000000) 0.0) "scale2 0")
+    (want (f64= (qm/scale2 1.5 10) 1536.0) "scale2 1.5 2^10")
+    (want (f64= (qm/scale2 1.0 1023) 8.98846567431158e+307) "scale2 1 2^1023")
+    (want (f64= (qm/scale2 1.0 -1074) 5e-324) "scale2 1 2^-1074")
+    (want (f64= (qm/scale2 8.98846567431158e+307 -2097) 5e-324) "scale2 2^1023 2^-2097")
+    "c1-scale2"))
+
+;; Direction table of one dimension whose lanes are 2^62: valid packed i64 lanes, but not fixnums.
+(def- big-dirs () -> i64-vec
+  (i64-vec-make 32 (int "4611686018427387904")))
+
+;; C2: sobol-skip-ahead rejects direction integers outside [0, 2^32) instead of raising.
+(def check-c2-skip () -> str
+  (progn
+    (want (match (sb/sobol-skip-ahead (big-dirs) 1 1) ((res/Ok _) nil) ((res/Err _) t)) "skip-ahead with 2^62 lanes")
+    (want (match (sb/sobol-skip-ahead (i64-vec-make 32 -1) 1 3) ((res/Ok _) nil) ((res/Err _) t)) "skip-ahead with -1 lanes")
+    "c2-skip"))
+
+;; C2: sobol-advance returns an invalid state unchanged (2^62 lanes, -2^63 lanes, or one bad lane after a good one).
+(def check-c2-advance () -> str
+  (let* ((big (int "4611686018427387904"))
+         (lo (int "-9223372036854775808"))
+         (good (match (sb/sobol-directions 2) ((res/Ok d) d) ((res/Err e) (error e))))
+         (a (sb/sobol-advance (big-dirs) 1 0 (i64-vec-make 1 big)))
+         (b (sb/sobol-advance good 2 0 (put (i64-vec-make 2 5) 1 lo)))
+         (c (sb/sobol-advance good 2 0 (put (i64-vec-make 2 5) 1 -1))))
+    (want (equal (at a 0) big) "advance with 2^62 directions and state")
+    (want (and (fx= (at b 0) 5) (equal (at b 1) lo)) "advance with a -2^63 state lane")
+    (want (and (fx= (at c 0) 5) (fx= (at c 1) -1)) "advance with a -1 state lane")
+    "c2-advance"))
+
+;; C2: sobol-state-at leaves the state untouched for a table with 2^62 lanes.
+(def check-c2-state () -> str
+  (let ((st (sb/sobol-state-at (big-dirs) 1 1 (i64-vec-make 1 7))))
+    (want (fx= (at st 0) 7) "state-at with 2^62 directions")
+    "c2-state"))
+
+;; Sum of discount factors at k / freq for k = 1..n.
+(def- annuity ((c qt/Curve) (freq f64) (k i64) (n i64) (acc f64)) -> f64
+  (if (fx> k n) acc (annuity c freq (fx+ k 1) n (f64+ acc (okv (qt/curve-discount c (f64/ (f64 k) freq)) "curve-discount")))))
+
+;; Par instrument value rate / freq * annuity + D(T) for maturity tn.
+(def- par-pv ((c qt/Curve) (tn f64) (rate f64) (freq i64)) -> f64
+  (let ((n (qm/trunc-int (f64+ (f64* tn (f64 freq)) 0.5) 0 1000001 0)))
+    (f64+ (f64* (f64/ rate (f64 freq)) (annuity c (f64 freq) 1 n 0.0)) (okv (qt/curve-discount c tn) "curve-discount"))))
+
+;; H1: negative par rates bootstrap to discount factors that reprice every instrument at par (no PV of 10^65).
+(def check-h1-negative-par () -> str
+  (let ((c1 (match (qt/curve-bootstrap (fv (list 1.0 30.0)) (fv (list 0.0 -0.05)) 2) ((res/Ok c) c) ((res/Err e) (error (cat "H1 30y: " e)))))
+        (c2 (match (qt/curve-bootstrap (fv (list 1.0 50.0)) (fv (list 0.0 -0.03)) 1) ((res/Ok c) c) ((res/Err e) (error (cat "H1 50y: " e))))))
+    (want (near? (par-pv c1 1.0 0.0 2) 1.0 1e-10) "30y curve, 1y pillar")
+    (want (near? (par-pv c1 30.0 -0.05 2) 1.0 1e-10) "30y curve at -5% par")
+    (want (near? (par-pv c2 1.0 0.0 1) 1.0 1e-10) "50y curve, 1y pillar")
+    (want (near? (par-pv c2 50.0 -0.03 1) 1.0 1e-10) "50y curve at -3% par")
+    "h1-negative-par"))
+
+;; H2: a barrier already breached at T = 0 is worth 0 knocked out and the payoff knocked in (both closed forms).
+(def check-h2-breached-expiry () -> str
+  (progn
+    (want (f64= (okv (qt/bs-barrier-price 'put 'down-out 80.0 100.0 90.0 0.0 0.05 0.0 0.2) "D/O put") 0.0) "D/O put breached at T=0")
+    (want (f64= (okv (qt/bs-barrier-price 'put 'down-in 80.0 100.0 90.0 0.0 0.05 0.0 0.2) "D/I put") 20.0) "D/I put breached at T=0")
+    (want (f64= (okv (qt/bs-barrier-price 'call 'up-out 120.0 100.0 110.0 0.0 0.05 0.0 0.2) "U/O call") 0.0) "U/O call breached at T=0")
+    (want (f64= (okv (qt/bs-barrier-price 'call 'up-in 120.0 100.0 110.0 0.0 0.05 0.0 0.2) "U/I call") 20.0) "U/I call breached at T=0")
+    "h2-breached-expiry"))
+
+;; H2: the same for the barrier PDE.
+(def check-h2-breached-expiry-pde () -> str
+  (progn
+    (want (f64= (pde/pderesult-price (okp (pde/pde-barrier 'put 'down-out 80.0 100.0 90.0 0.0 0.05 0.0 0.2 100 100) "D/O")) 0.0) "PDE D/O put breached at T=0")
+    (want (f64= (pde/pderesult-price (okp (pde/pde-barrier 'put 'down-in 80.0 100.0 90.0 0.0 0.05 0.0 0.2 100 100) "D/I")) 20.0) "PDE D/I put breached at T=0")
+    "h2-breached-expiry-pde"))
+
+;; H3: 0.5% volatility barriers price (the knock-out is 27 deviations away, so the price equals the vanilla).
+(def check-h3-low-vol () -> str
+  (let ((uo (okv (qt/bs-barrier-price 'call 'up-out 100.0 100.0 120.0 1.0 0.05 0.0 0.005) "U/O call 0.5% vol"))
+        (uv (okv (qt/bs-price 'call 100.0 100.0 1.0 0.05 0.0 0.005) "vanilla call"))
+        (do (okv (qt/bs-barrier-price 'put 'down-out 100.0 100.0 80.0 1.0 -0.05 0.0 0.005) "D/O put 0.5% vol"))
+        (dv (okv (qt/bs-price 'put 100.0 100.0 1.0 -0.05 0.0 0.005) "vanilla put")))
+    (want (near? uo uv (f64* 1e-12 uv)) "U/O call at 0.5% vol equals the vanilla")
+    (want (near? do dv (f64* 1e-12 dv)) "D/O put at 0.5% vol equals the vanilla")
+    "h3-low-vol"))
+
+;; H3: at sigma = 1e-160 the knock-in barriers are never touched by the deterministic path, so both are worth 0.
+(def check-h3-tiny-vol () -> str
+  (progn
+    (want (f64= (okv (qt/bs-barrier-price 'put 'down-in 100.0 50.0 80.0 1.0 0.02 0.05 1e-160) "D/I put") 0.0) "D/I put at 1e-160 vol")
+    (want (f64= (okv (qt/bs-barrier-price 'call 'up-in 100.0 150.0 120.0 1.0 0.05 0.02 1e-160) "U/I call") 0.0) "U/I call at 1e-160 vol")
+    "h3-tiny-vol"))
+
+;; H4: the indefinite correlation matrix [[1,1,0],[1,1,1],[0,1,1]] (eigenvalue 1 - sqrt 2) is rejected.
+(def check-h4-non-psd () -> str
+  (let ((r (qt/qmc-basket 'call (fv (list 0.3333333333333333 0.3333333333333333 0.3333333333333334)) (fv (list 100.0 100.0 100.0))
+             (fv (list 0.25 0.25 0.25)) (fv (list 0.0 0.0 0.0)) (fv (list 1.0 1.0 0.0 1.0 1.0 1.0 0.0 1.0 1.0)) 100.0 1.0 0.05 4096 nil)))
+    (want (match r ((res/Ok _) nil) ((res/Err _) t)) "non-PSD correlation accepted")
+    "h4-non-psd"))
+
+;; H5: a negative rate with a time step that breaks diagonal dominance is an Err, not a price of 0.
+(def check-h5-negative-rate () -> str
+  (progn
+    (want (match (pde/pde-american 'put 100.0 100.0 100.0 -0.05 0.0 0.01 8 1) ((res/Ok _) nil) ((res/Err _) t)) "r < 0 with one 100-year step")
+    "h5-negative-rate"))
+
+;; H6: strong drift out of the grid no longer injects negative boundary values: every price is >= 0.
+(def check-h6-drift () -> str
+  (progn
+    (want (not (f64< (pde/pderesult-price (okp (pde/pde-european 'call 100.0 100.0 5.0 0.0 0.25 0.05 8 10) "c1")) 0.0)) "call q=0.25 T=5")
+    (want (not (f64< (pde/pderesult-price (okp (pde/pde-european 'call 100.0 100.0 10.0 0.0 0.25 0.05 20 20) "c2")) 0.0)) "call q=0.25 T=10")
+    (want (not (f64< (pde/pderesult-price (okp (pde/pde-european 'put 100.0 100.0 10.0 0.25 0.0 0.05 20 20) "p1")) 0.0)) "put r=0.25 T=10")
+    "h6-drift"))
+
+;; P&L -8388608 .. 8388608 in steps of 1 (2^24 + 1 observations).
+(def- ramp ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (ramp (put v i (f64 (fx- i 8388608))) (fx+ i 1) n)))
+
+;; H7: with 2^24 + 1 observations and alpha = 1e-17 the tail holds every observation (VaR = smallest loss, CVaR = mean).
+(def check-h7-tail-count () -> str
+  (match (qt/risk-var-cvar (ramp (f64-vec-make 16777217 0.0) 0 16777217) 1e-17 'historical)
+    ((res/Ok m) (progn (want (f64= (qt/riskmeasure-var m) -8388608.0) "VaR of the full tail")
+                       (want (f64= (qt/riskmeasure-cvar m) 0.0) "CVaR of the full tail")
+                       "h7-tail-count"))
+    ((res/Err e) (error e))))
+
+;; H8: at-the-money implied volatility of tiny prices is P sqrt(2 pi) / S (the linear regime), not 1.39e-16.
+(def check-h8-tiny-iv () -> str
+  (progn
+    (want (near? (okv (qt/bs-implied-vol 'call 100.0 100.0 1.0 0.0 0.0 1e-100) "iv 1e-100") 2.5066282746310002e-102 1e-115) "ATM iv of 1e-100")
+    (want (near? (okv (qt/bs-implied-vol 'call 100.0 100.0 1.0 0.0 0.0 1e-250) "iv 1e-250") 2.5066282746310002e-252 1e-265) "ATM iv of 1e-250")
+    (want (near? (okv (qt/bs-implied-vol 'call 100.0 100.0 1.0 0.0 0.0 1e-300) "iv 1e-300") 2.5066282746310002e-302 1e-315) "ATM iv of 1e-300")
+    "h8-tiny-iv"))
+
+;; H8: bs-price never falls below the forward intrinsic or 0 under cancellation.
+(def check-h8-bounds () -> str
+  (progn
+    (want (not (f64< (okv (qt/bs-price 'call 100.0000062 100.0 1.0 0.0 0.0 1e-8) "itm") (f64- 100.0000062 100.0))) "ITM call below S - K")
+    (want (not (f64< (okv (qt/bs-price 'call 100.0 100.000038 1.0 0.0 0.0 1e-8) "otm") 0.0)) "OTM call below 0")
+    "h8-bounds"))
+
+;; M1: convection-dominated grids stay monotone: no negative put, and a call price and Delta near the analytic ones.
+(def check-m1-peclet () -> str
+  (let ((p (okp (pde/pde-european 'put 100.0 100.0 1.0 0.05 0.0 1e-3 100 100) "put"))
+        (c (okp (pde/pde-european 'call 100.0 100.0 1.0 0.05 0.0 1e-4 100 10) "call"))
+        (bs (okv (qt/bs-price 'call 100.0 100.0 1.0 0.05 0.0 1e-4) "bs")))
+    (want (and (not (f64< (pde/pderesult-price p) 0.0)) (f64< (pde/pderesult-price p) 1e-9)) "put at sigma 1e-3")
+    (want (near? (pde/pderesult-price c) bs 0.02) "call price at sigma 1e-4")
+    (want (near? (pde/pderesult-delta c) 1.0 0.01) "call Delta at sigma 1e-4")
+    "m1-peclet"))
+
+;; M2: extreme but finite P&L gives finite measures (rescaled Welford, overflow-free mean).
+(def check-m2-extreme-pnl () -> str
+  (let ((z 1.6448536269514722) (pz 0.10313564037537128))
+    (match (qt/risk-var-cvar (fv (list -1e160 1e160)) 0.95 'parametric)
+      ((res/Ok m) (progn (want (near? (qt/riskmeasure-var m) (f64* z 1.4142135623730951e160) 1e148) "parametric VaR at 1e160")
+                         (want (near? (qt/riskmeasure-cvar m) (f64* (f64/ pz 0.05) 1.4142135623730951e160) 1e148) "parametric CVaR at 1e160")))
+      ((res/Err e) (error (cat "regression: parametric 1e160: " e))))
+    (match (qt/risk-var-cvar (fv (list -1e300 1e300)) 0.95 'parametric)
+      ((res/Ok m) (want (near? (qt/riskmeasure-var m) (f64* z 1.4142135623730951e300) 1e288) "parametric VaR at 1e300"))
+      ((res/Err e) (error (cat "regression: parametric 1e300: " e))))
+    (match (qt/risk-var-cvar (fv (list -1e308 -1e308)) 0.1 'historical)
+      ((res/Ok m) (want (and (f64= (qt/riskmeasure-var m) 1e308) (f64= (qt/riskmeasure-cvar m) 1e308)) "historical at -1e308"))
+      ((res/Err e) (error (cat "regression: historical -1e308: " e))))
+    "m2-extreme-pnl"))
+
+;; M3: the Richardson-extrapolated lattices never return less than 0 (European) or the intrinsic value (American).
+(def check-m3-richardson () -> str
+  (progn
+    (want (not (f64< (okv (qt/crr-price-bbsr 'call 'american 53.0 100.0 1.0 0.02 0.15 0.2 4) "bbsr am") 0.0)) "BBSR American call")
+    (want (not (f64< (okv (qt/crr-price-bbsr 'call 'european 100.0 180.0 1.0 0.05 0.0 0.1 4) "bbsr eu") 0.0)) "BBSR European call")
+    (want (not (f64< (okv (qt/trinomial-price-sr 'call 'european 100.0 180.0 1.0 0.05 0.0 0.1 4) "tri") 0.0)) "trinomial-SR European call")
+    (want (not (f64< (okv (qt/crr-price-bbsr 'put 'american 50.0 100.0 1.0 0.05 0.0 0.2 5) "bbsr odd") 50.0)) "BBSR American put intrinsic")
+    "m3-richardson"))
+
+;; M4: the Brownian-bridge plan returned by bridge-plan can be inspected through the exported accessors.
+(def check-m4-bridge () -> str
+  (match (mc/bridge-plan 5)
+    ((res/Ok b) (progn (want (and (fx= (mc/bridge-n b) 5) (fx= (len (mc/bridge-ints b)) 15) (fx= (len (mc/bridge-reals b)) 15)) "bridge accessors")
+                       "m4-bridge"))
+    ((res/Err e) (error e))))
+
+;; L1: a pillar of exactly 1,000,000 periods is accepted (the documented limit).
+(def check-l1-periods () -> str
+  (progn
+    (want (match (qt/curve-bootstrap (fv (list 1000000.0)) (fv (list 0.0)) 1) ((res/Ok _) t) ((res/Err _) nil)) "1,000,000 periods")
+    "l1-periods"))
+
+;; L2: the PDE solvers report the payoff slope as Delta at T = 0, as bs-greeks does.
+(def check-l2-expiry-delta () -> str
+  (progn
+    (want (f64= (pde/pderesult-delta (okp (pde/pde-european 'call 120.0 100.0 0.0 0.05 0.0 0.2 100 100) "call")) 1.0) "European call Delta at T=0")
+    (want (f64= (pde/pderesult-delta (okp (pde/pde-american 'put 80.0 100.0 0.0 0.05 0.0 0.2 100 100) "put")) -1.0) "American put Delta at T=0")
+    "l2-expiry-delta"))
+
+;; L3: both discounted legs underflowing to 0 gives a price of 0, not an Err.
+(def check-l3-underflow () -> str
+  (progn
+    (want (f64= (okv (qt/bs-price 'call 100.0 100.0 100.0 10.0 10.0 0.2) "call") 0.0) "call with both legs 0")
+    (want (f64= (okv (qt/bs-price 'put 100.0 100.0 100.0 10.0 10.0 0.2) "put") 0.0) "put with both legs 0")
+    "l3-underflow"))
+
+;; Runs every check (the review's 2 critical, 8 high, 4 medium and 3 low findings).
+(def main () -> str
+  (let ((ids (list (check-c1-gray) (check-c1-scale2) (check-c2-skip) (check-c2-advance) (check-c2-state) (check-h1-negative-par)
+                   (check-h2-breached-expiry) (check-h2-breached-expiry-pde) (check-h3-low-vol) (check-h3-tiny-vol) (check-h4-non-psd)
+                   (check-h5-negative-rate) (check-h6-drift) (check-h7-tail-count) (check-h8-tiny-iv) (check-h8-bounds)
+                   (check-m1-peclet) (check-m2-extreme-pnl) (check-m3-richardson) (check-m4-bridge) (check-l1-periods)
+                   (check-l2-expiry-delta) (check-l3-underflow))))
+    (cat "QUANT_REGRESS_OK checks=" (str (length ids)))))

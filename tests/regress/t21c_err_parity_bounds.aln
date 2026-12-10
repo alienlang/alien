@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: error precedence (4): out-of-bounds and negative slice indices raise Index out of bounds.
+(def err-msg (f) !try (at (xa-try f) 1))
+
+(def main () !try
+  (let ((v (vec 1 2 3))
+        (iv (i64-vec-from-list (list 1 2)))
+        (uv (u8-vec-make 0 0)))
+    (list
+      (err-msg (lambda () (vec-sub v -1 2)))
+      (err-msg (lambda () (vec-sub v 2 1)))
+      (err-msg (lambda () (vec-sub v 0 4)))
+      (err-msg (lambda () (vec-take iv -1)))
+      (err-msg (lambda () (vec-take iv 3)))
+      (err-msg (lambda () (vec-drop iv -1)))
+      (err-msg (lambda () (vec-drop iv 3)))
+      (err-msg (lambda () (vec-tail (vec))))
+      (err-msg (lambda () (vec-tail uv))))))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R2-5: spawn capture copy must handle shared DAGs in O(V+E) time and >256-deep pure structures without failing
+(def deep-list (n acc) (if (<= n 0) acc (deep-list (- n 1) (list acc))))
+(def mk-dag (n node) (if (<= n 0) node (mk-dag (- n 1) (cons node node))))
+(def main () (!actors !try)
+  (let* ((d (deep-list 300 42))
+         (g (mk-dag 32 1))
+         (me (self))
+         (r1 (xa-try (lambda () (progn (spawn (lambda () (send me (pairp d))) nil) (recv)))))
+         (r2 (progn (spawn (lambda () (send me (pairp g))) nil) (recv))))
+    (list r1 r2)))

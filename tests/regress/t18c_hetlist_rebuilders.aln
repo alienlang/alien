@@ -1,0 +1,107 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 C3 self-test: every `(list "h" ...)` construction in `src/xa_comp_types*.aln` sits in a function of the
+;; allowed table below, so a new heterogeneous-type rebuilder cannot silently drop the obligation slot (slot 3) and
+;; reopen the hole; and every rebuilder of an element-less or element-typed `"h"` list named in design Section 7.2
+;; builds its result through `xa-gtyp-mk-h` / `xa-gtyp-strip-het-list`, which carry slot 3. Reads the sources from
+;; the repository root, which is the regress runner's working directory.
+
+;; `(file function)` pairs allowed to construct a `"h"` term directly, each with why it cannot drop an obligation.
+(def- allowed () -> list
+  (list
+    ;; The one constructor of an obligation-carrying `("h" ctor ds obl)` term.
+    (list "src/xa_comp_types.aln" "xa-gtyp-mk-h")
+    ;; Element-typed literal `("h" "list" ds)`: `ds` covers every element (no element was dropped).
+    (list "src/xa_comp_types.aln" "xa-gtyp-mk-het-list")
+    ;; `("h" "vec" slots)` vector literals and their joins keep one type per slot (vectors never drop elements).
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-join-cont")
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-eval-vec-elems")
+    ;; Quoted data holds no function or struct value, so a quoted list owes no obligation.
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-quote-flat-list")
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-quote-join-elem")
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-quote-cont")))
+
+;; `(file function)` rebuilders of design Section 7.2 that must build their `"h"` result through a slot-3 carrier.
+(def- carriers () -> list
+  (list
+    (list "src/xa_comp_types.aln" "xa-gtyp-resolve-cont")
+    (list "src/xa_comp_types.aln" "xa-gtyp-het-list-join")
+    (list "src/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-ev")
+    (list "src/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp-cont")
+    (list "src/xa_comp_types_unify.aln" "xa-gtyp-strip-vec-tp")
+    (list "src/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-ev")
+    (list "src/xa_comp_types_unify.aln" "xa-gtyp-bot-fill-cont")
+    (list "src/xa_comp_types_join.aln" "xa-gtyp-eval-append")))
+
+;; True when `x` (a `(file function)` pair) is in `xs`.
+(def- member-p ((x list) (xs list)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (member-p x (cdr xs)))))
+
+;; Lines of `s` from offset `i`, newest last, without empty lines.
+(def- lines ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (>= i (len s))
+    (reverse acc)
+    (let* ((j (string-find s "\n" i))
+           (e (if (< j 0) (len s) j))
+           (ln (sub s i e)))
+      (lines s (+ e 1) (if (= (len ln) 0) acc (cons ln acc))))))
+
+;; Name of the top-level definition enclosing offset `i` of `src` (the last `\n(def ` or `\n(def- ` header before it).
+(def- enclosing ((src str) (i i64) (k i64) (best i64)) -> str
+  (let ((j (string-find src "\n(def" k)))
+    (if (or (< j 0) (>= j i))
+      (if (< best 0)
+        ""
+        (let* ((s0 (+ best 5))
+               (s1 (if (string-eq-at src s0 "- ") (+ s0 2) (+ s0 1)))
+               (e (string-find src " " s1)))
+          (sub src s1 e)))
+      (enclosing src i (+ j 1) j))))
+
+;; Offending `(file function)` pairs of the `(list "h"` constructions of `src` from offset `i`.
+(def- scan ((file str) (src str) (i i64) (bad list)) -> list
+  (let ((j (string-find src "(list \"h\"" i)))
+    (if (< j 0)
+      bad
+      (let ((pr (list file (enclosing src j 0 -1))))
+        (scan file src (+ j 1) (if (or (member-p pr (allowed)) (member-p pr bad)) bad (cons pr bad)))))))
+
+;; Source text of the top-level definition `fn` in `src`, or "".
+(def- def-text ((src str) (fn str)) -> str
+  (let* ((a (string-find src (cat "\n(def " (cat fn " ")) 0))
+         (b (if (< a 0) (string-find src (cat "\n(def- " (cat fn " ")) 0) a)))
+    (if (< b 0)
+      ""
+      (let ((e (string-find src "\n(def" (+ b 1))))
+        (sub src b (if (< e 0) (len src) e))))))
+
+;; Carrier pairs whose definition is missing or never calls a slot-3 carrier.
+(def- check-carriers ((cs list) (bad list)) -> list !fs
+  (if (null cs)
+    bad
+    (let* ((pr (car cs))
+           (txt (def-text (read-file (car pr)) (nth 1 pr)))
+           (ok (and (> (len txt) 0)
+                    (or (>= (string-find txt "xa-gtyp-mk-h " 0) 0) (>= (string-find txt "xa-gtyp-strip-het-list" 0) 0)))))
+      (check-carriers (cdr cs) (if ok bad (cons pr bad))))))
+
+;; Offending pairs over the files `fs`, with the number of constructions seen.
+(def- scan-files ((fs (list str)) (bad list) (n i64)) -> list !fs
+  (if (null fs)
+    (list bad n)
+    (let ((src (read-file (car fs))))
+      (scan-files (cdr fs) (scan (car fs) src 0 bad) (+ n (count-h src 0 0))))))
+
+;; Number of `(list "h"` constructions in `src` from offset `i`.
+(def- count-h ((src str) (i i64) (n i64)) -> i64
+  (let ((j (string-find src "(list \"h\"" i)))
+    (if (< j 0) n (count-h src (+ j 1) (+ n 1)))))
+
+;; Scans the sources: (files-scanned constructions-seen offending-constructions offending-carriers).
+(def main () -> list (!fs !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "ls src/xa_comp_types*.aln") ""))
+         (fs (lines (nth 1 r) 0 nil))
+         (sr (scan-files fs nil 0)))
+    (list (> (len fs) 3) (> (nth 1 sr) 5) (nth 0 sr) (check-carriers (carriers) nil))))

@@ -1,0 +1,866 @@
+;;; tests/sparse_direct_test.aln -- Exact mathematical oracles & deterministic SHA-256 parity
+;;; for sparse_amd, sparse_direct, and sparse_eigen (--caps none --strict-types).
+
+(import result :as r)
+(import macros)
+(import crypto :as cr)
+(import linalg :as la)
+(import sparse :as sp)
+(import sparse_amd :as amd)
+(import sparse_direct :as sd)
+(import sparse_eigen :as se)
+
+;; Deterministic 32-bit LCG for portable bit-exact test matrices across x86-64 and AArch64.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; Uniform f64 in [-1.0, 1.0] derived from 24-bit LCG output.
+(def- lcg-f64 ((s i64)) -> f64
+  (f64- (f64* (f64 (fxshr s 8)) 1.1920928955078125e-7) 1.0))
+
+;; Unboxed f64 absolute value.
+(def- absf ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Fast Taylor cos(x) accurate to < 1e-15 on [0, pi] for exact analytical Laplacian eigenvalues.
+(def- cos-taylor ((x2 f64) (term f64) (k i64) (acc f64)) -> f64
+  (if (fx> k 26)
+    acc
+    (let* ((d (f64* (f64 (fx- k 1)) (f64 k)))
+           (nt (f64/ (f64- 0.0 (f64* term x2)) d)))
+      (cos-taylor x2 nt (fx+ k 2) (f64+ acc nt)))))
+
+;; Computes cos(x) for x in [0, pi] using half-angle reduction to [0, pi/2] + Taylor series.
+(def- cosf ((x f64)) -> f64
+  (let ((half-pi 1.5707963267948966)
+        (pi 3.141592653589793))
+    (if (f64> x half-pi)
+      (let ((y (f64- pi x))) (f64- 0.0 (cos-taylor (f64* y y) 1.0 2 1.0)))
+      (cos-taylor (f64* x x) 1.0 2 1.0))))
+
+;; Quantizes finite f64 to an integer at 1e9 scale for cross-target bit-exact SHA-256 parity.
+(def- q9 ((x f64)) -> i64
+  (let ((scaled (f64* x 1.0e9)))
+    (amd/sparse-to-i64 (int (if (f64< scaled 0.0) (f64- scaled 0.5) (f64+ scaled 0.5))))))
+
+;; Computes relative residual ||A x - b||_2 / ||b||_2, or 1e99 on error.
+(def- rel-res ((a sp/CsrMatrix) (x f64-vec) (b f64-vec)) -> f64
+  (match (sp/csr-spmv a x)
+    ((r/Err _e) 1.0e99)
+    ((r/Ok ax)
+     (let* ((d (f64-vec-axpy -1.0 b (f64-vec-scale ax 1.0)))
+            (nb (f64sqrt (f64-vec-dot b b)))
+            (nd (f64sqrt (f64-vec-dot d d))))
+       (if (f64= nb 0.0) nd (f64/ nd nb))))))
+
+;; Computes max |V^T V - I|_ij across k vectors.
+(def- ortho-err-j ((vs (vec f64-vec)) (vi f64-vec) (i i64) (j i64) (k i64) (best f64)) -> f64
+  (if (fx>= j k)
+    best
+    (let* ((d (f64-vec-dot vi (vec-ref vs j)))
+           (err (absf (if (fx= i j) (f64- d 1.0) d))))
+      (ortho-err-j vs vi i (fx+ j 1) k (if (f64> err best) err best)))))
+
+;; Computes ||V^T V - I||_inf for a basis of k vectors.
+(def- ortho-err ((vs (vec f64-vec)) (i i64) (k i64) (best f64)) -> f64
+  (if (fx>= i k) best (ortho-err vs (fx+ i 1) k (ortho-err-j vs (vec-ref vs i) i 0 k best))))
+
+;; Computes maximum element of an f64-vec.
+(def- vec-max-f64 ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n) best (let ((x (f64-vec-ref v i))) (vec-max-f64 v (fx+ i 1) n (if (f64> x best) x best)))))
+
+;; Computes matrix half-bandwidth max |i - j| over all stored entries.
+(def- mat-bandwidth-lp ((ap i32-vec) (ai i32-vec) (n i64) (i i64) (k i64) (best i64)) -> i64
+  (cond
+    ((fx>= i n) best)
+    ((fx>= k (i32-vec-ref ap (fx+ i 1))) (mat-bandwidth-lp ap ai n (fx+ i 1) k best))
+    (t
+     (let* ((j (i32-vec-ref ai k))
+            (d (if (fx> i j) (fx- i j) (fx- j i))))
+       (mat-bandwidth-lp ap ai n i (fx+ k 1) (if (fx> d best) d best))))))
+
+;; Computes matrix bandwidth.
+(def- mat-bandwidth ((a sp/CsrMatrix)) -> i64
+  (mat-bandwidth-lp (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) (sp/csrmatrix-nrows a) 0 0 0))
+
+;; Builds deterministic RHS vector of length n with distinct entries.
+(def- make-rhs ((dst !f64-vec) (i i64) (n i64) (salt i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((v (f64+ 1.0 (f64* 0.01 (f64 (fxmod (fx+ (fx* i 37) salt) 193))))))
+      (make-rhs (f64-vec-set dst i v) (fx+ i 1) n salt))))
+
+;; Checks that symbolic column counts cc[0..n) match actual CSC L column lengths lp[j+1] - lp[j] identically.
+(def- col-counts-match-p ((cc i32-vec) (lp i32-vec) (j i64) (n i64)) -> bool
+  (cond
+    ((fx>= j n) t)
+    ((not (fx= (i32-vec-ref cc j) (fx- (i32-vec-ref lp (fx+ j 1)) (i32-vec-ref lp j)))) nil)
+    (t (col-counts-match-p cc lp (fx+ j 1) n))))
+
+;; Checks postorder invariant: every node j with parent[j] >= 0 appears strictly before parent[j].
+(def- postorder-valid-p ((par i32-vec) (inv-post i32-vec) (j i64) (n i64)) -> bool
+  (if (fx>= j n)
+    t
+    (let ((p (i32-vec-ref par j)))
+      (if (and (fx>= p 0) (not (fx< (i32-vec-ref inv-post j) (i32-vec-ref inv-post p))))
+        nil
+        (postorder-valid-p par inv-post (fx+ j 1) n)))))
+
+;; Builds a deterministic random symmetric SPD sparse matrix (diagonally dominant with optional scale imbalance).
+(def- fill-spd-coo ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (diag !f64-vec)
+                    (k i64) (edges i64) (n i64) (s i64) (w i64) (scale-diag bool)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= k edges)
+    (finish-spd-diag rs cs vs diag 0 n w scale-diag)
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+           (u (fxmod (fxshr s1 8) n))
+           (v (fxmod (fxshr s2 8) n)))
+      (if (fx= u v)
+        (fill-spd-coo rs cs vs diag (fx+ k 1) edges n s3 w scale-diag)
+        (let* ((val (f64* 0.5 (lcg-f64 s3)))
+               (av (absf val))
+               (du (f64-vec-ref diag u))
+               (dv (f64-vec-ref diag v))
+               ((d1 !f64-vec) (f64-vec-set (f64-vec-set diag u (f64+ du av)) v (f64+ dv av)))
+               ((r1 !i64-vec) (i64-vec-set (i64-vec-set rs w u) (fx+ w 1) v))
+               ((c1 !i64-vec) (i64-vec-set (i64-vec-set cs w v) (fx+ w 1) u))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs w val) (fx+ w 1) val)))
+          (fill-spd-coo r1 c1 v1 d1 (fx+ k 1) edges n s3 (fx+ w 2) scale-diag))))))
+
+;; Appends strictly positive diagonal entries to complete SPD COO triplets and builds CSR.
+(def- finish-spd-diag ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (diag f64-vec)
+                       (i i64) (n i64) (w i64) (scale-diag bool)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i n)
+    (let* ((rt (copy-i64-pre rs (i64-vec-make w 0) 0 w))
+           (ct (copy-i64-pre cs (i64-vec-make w 0) 0 w))
+           (vt (copy-f64-pre vs (f64-vec-make w 0.0) 0 w)))
+      (sp/csr-from-coo n n rt ct vt))
+    (let* ((boost (if (and scale-diag (fx= (fxmod i 5) 0)) 1000.0 1.5))
+           (dv (f64+ (f64-vec-ref diag i) boost)))
+      (finish-spd-diag (i64-vec-set rs w i) (i64-vec-set cs w i) (f64-vec-set vs w dv)
+                       diag (fx+ i 1) n (fx+ w 1) scale-diag))))
+
+;; Copies first cnt elements of an i64-vec.
+(def- copy-i64-pre ((src i64-vec) (dst !i64-vec) (i i64) (cnt i64)) -> i64-vec
+  (if (fx>= i cnt) dst (copy-i64-pre src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) cnt)))
+
+;; Copies first cnt elements of an f64-vec.
+(def- copy-f64-pre ((src f64-vec) (dst !f64-vec) (i i64) (cnt i64)) -> f64-vec
+  (if (fx>= i cnt) dst (copy-f64-pre src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) cnt)))
+
+;; Builds a deterministic nonsingular non-symmetric sparse matrix, including zero-diagonal permuted cases.
+(def- make-nonsym-mat ((n i64) (edges i64) (seed i64) (zero-diag bool)) -> (r/Result sp/CsrMatrix str)
+  (let* ((cap (fx+ n edges))
+         (shift
+           (if (and zero-diag (fx> n 1))
+             (fx+ 1 (fxmod seed (fx- n 1)))
+             0)))
+    (fill-nonsym-perm (i64-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0) 0 n shift edges seed)))
+
+;; Places dominant entries on a permuted transversal (zero diagonal when shift > 0) then adds random off-entries.
+(def- fill-nonsym-perm ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (i i64) (n i64) (shift i64)
+                        (edges i64) (s i64)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i n)
+    (fill-nonsym-extra rs cs vs 0 edges n shift s i)
+    (let* ((s1 (lcg s))
+           (c (fxmod (fx+ i shift) n))
+           (sgn (if (fx= (fxand s1 1) 0) 1.0 -1.0))
+           (v (f64* sgn (f64+ 8.0 (f64* 2.0 (absf (lcg-f64 s1)))))))
+      (fill-nonsym-perm (i64-vec-set rs i i) (i64-vec-set cs i c) (f64-vec-set vs i v)
+                        (fx+ i 1) n shift edges s1))))
+
+;; Adds off-transversal non-symmetric entries while preserving nonsingularity.
+(def- fill-nonsym-extra ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (k i64) (edges i64) (n i64)
+                         (shift i64) (s i64) (w i64)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= k edges)
+    (let ((rt (copy-i64-pre rs (i64-vec-make w 0) 0 w))
+          (ct (copy-i64-pre cs (i64-vec-make w 0) 0 w))
+          (vt (copy-f64-pre vs (f64-vec-make w 0.0) 0 w)))
+      (sp/csr-from-coo n n rt ct vt))
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+           (r (fxmod (fxshr s1 8) n))
+           (c (fxmod (fxshr s2 8) n))
+           (avoid-diag (and (fx> shift 0) (fx= r c))))
+      (if (or avoid-diag (fx= c (fxmod (fx+ r shift) n)))
+        (fill-nonsym-extra rs cs vs (fx+ k 1) edges n shift s3 w)
+        (let ((v (f64* 0.25 (lcg-f64 s3))))
+          (fill-nonsym-extra (i64-vec-set rs w r) (i64-vec-set cs w c) (f64-vec-set vs w v)
+                             (fx+ k 1) edges n shift s3 (fx+ w 1)))))))
+
+;; Builds a disconnected 3-component symmetric SPD graph (path + small grid + isolated nodes) for RCM/AMD/Cholesky.
+(def- make-disconnected-spd () -> (r/Result sp/CsrMatrix str)
+  (let* ((n 36)
+         ((rs !i64-vec) (i64-vec-make 160 0))
+         ((cs !i64-vec) (i64-vec-make 160 0))
+         ((vs !f64-vec) (f64-vec-make 160 0.0)))
+    (disc-fill-loop rs cs vs 0 n 0)))
+
+;; Populates 3 disconnected components: 0..14 chain, 15..29 3x5 grid, 30..35 isolated vertices.
+(def- disc-fill-loop ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (i i64) (n i64) (w i64)) -> (r/Result sp/CsrMatrix str)
+  (cond
+    ((fx>= i n)
+     (sp/csr-from-coo n n (copy-i64-pre rs (i64-vec-make w 0) 0 w)
+                      (copy-i64-pre cs (i64-vec-make w 0) 0 w) (copy-f64-pre vs (f64-vec-make w 0.0) 0 w)))
+    ((fx< i 14)
+     (let* (((r1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set rs w i) (fx+ w 1) i) (fx+ w 2) (fx+ i 1)))
+            ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cs w i) (fx+ w 1) (fx+ i 1)) (fx+ w 2) i))
+            ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set vs w 4.0) (fx+ w 1) -1.0) (fx+ w 2) -1.0)))
+       (disc-fill-loop r1 c1 v1 (fx+ i 1) n (fx+ w 3))))
+    ((fx= i 14)
+     (disc-fill-loop (i64-vec-set rs w 14) (i64-vec-set cs w 14) (f64-vec-set vs w 4.0) (fx+ i 1) n (fx+ w 1)))
+    ((fx< i 30)
+     (let* ((g (fx- i 15)) (gr (fx/ g 5)) (gc (fxmod g 5))
+            ((r0 !i64-vec) (i64-vec-set rs w i))
+            ((c0 !i64-vec) (i64-vec-set cs w i))
+            ((v0 !f64-vec) (f64-vec-set vs w 5.0))
+            (w1 (fx+ w 1))
+            (has-e (fx< gc 4))
+            ((r1 !i64-vec) (if has-e (i64-vec-set (i64-vec-set r0 w1 i) (fx+ w1 1) (fx+ i 1)) r0))
+            ((c1 !i64-vec) (if has-e (i64-vec-set (i64-vec-set c0 w1 (fx+ i 1)) (fx+ w1 1) i) c0))
+            ((v1 !f64-vec) (if has-e (f64-vec-set (f64-vec-set v0 w1 -1.0) (fx+ w1 1) -1.0) v0))
+            (w2 (if has-e (fx+ w1 2) w1))
+            (has-s (fx< gr 2))
+            ((r2 !i64-vec) (if has-s (i64-vec-set (i64-vec-set r1 w2 i) (fx+ w2 1) (fx+ i 5)) r1))
+            ((c2 !i64-vec) (if has-s (i64-vec-set (i64-vec-set c1 w2 (fx+ i 5)) (fx+ w2 1) i) c1))
+            ((v2 !f64-vec) (if has-s (f64-vec-set (f64-vec-set v1 w2 -1.0) (fx+ w2 1) -1.0) v1))
+            (w3 (if has-s (fx+ w2 2) w2)))
+       (disc-fill-loop r2 c2 v2 (fx+ i 1) n w3)))
+    (t
+     (disc-fill-loop (i64-vec-set rs w i) (i64-vec-set cs w i) (f64-vec-set vs w (f64+ 2.0 (f64 (fx- i 30))))
+                     (fx+ i 1) n (fx+ w 1)))))
+
+;; Builds a 1D Dirichlet Laplacian tridiagonal matrix of size n (2 on diag, -1 on sub/super diag).
+(def- make-1d-lap ((n i64)) -> (r/Result sp/CsrMatrix str)
+  (let ((nnz (fx- (fx* 3 n) 2)))
+    (lap1d-fill (i64-vec-make nnz 0) (i64-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 n 0)))
+
+;; Populates 1D Dirichlet Laplacian COO triplets.
+(def- lap1d-fill ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (i i64) (n i64) (w i64)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i n)
+    (sp/csr-from-coo n n rs cs vs)
+    (let* (((r0 !i64-vec) (i64-vec-set rs w i))
+           ((c0 !i64-vec) (i64-vec-set cs w i))
+           ((v0 !f64-vec) (f64-vec-set vs w 2.0))
+           (w1 (fx+ w 1)))
+      (if (fx< (fx+ i 1) n)
+        (lap1d-fill (i64-vec-set (i64-vec-set r0 w1 i) (fx+ w1 1) (fx+ i 1))
+                    (i64-vec-set (i64-vec-set c0 w1 (fx+ i 1)) (fx+ w1 1) i)
+                    (f64-vec-set (f64-vec-set v0 w1 -1.0) (fx+ w1 1) -1.0)
+                    (fx+ i 1) n (fx+ w1 2))
+        (lap1d-fill r0 c0 v0 (fx+ i 1) n w1)))))
+
+;; Builds a deterministic rectangular sparse matrix m x n with nnz random COO entries.
+(def- make-rect-sparse ((m i64) (n i64) (nnz i64) (seed i64)) -> (r/Result sp/CsrMatrix str)
+  (rect-fill (i64-vec-make nnz 0) (i64-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 nnz m n seed))
+
+;; Populates rectangular COO entries deterministically.
+(def- rect-fill ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (k i64) (nnz i64) (m i64) (n i64) (s i64))
+    -> (r/Result sp/CsrMatrix str)
+  (if (fx>= k nnz)
+    (sp/csr-from-coo m n rs cs vs)
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+           (ri (fxmod (fxshr s1 8) m))
+           (ci (fxmod (fxshr s2 8) n))
+           (vi (lcg-f64 s3)))
+      (rect-fill (i64-vec-set rs k ri) (i64-vec-set cs k ci) (f64-vec-set vs k vi) (fx+ k 1) nnz m n s3))))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 1: 40x40 2D Laplacian AMD vs Natural + RCM + Etree + Postorder
+;; ---------------------------------------------------------------------------
+
+;; Verifies >= 2.5x AMD fill reduction, exact symbolic counts, < 1e-13 residuals, RCM bandwidth reduction, and etree.
+(def- test-amd-laplacian () -> (r/Result str str)
+  (let-result ((a40 (sp/csr-poisson-2d 40 40))
+               (lim (r/Ok (amd/sparse-direct-default-limits)))
+               (p-amd (amd/sparse-amd a40))
+               (pa (amd/sparse-permute-sym a40 p-amd))
+               (cc-amd (amd/sparse-chol-counts pa))
+               (nnz-amd (amd/sparse-chol-nnz pa))
+               (cc-nat (amd/sparse-chol-counts a40))
+               (nnz-nat (amd/sparse-chol-nnz a40))
+               (et-amd (amd/sparse-etree pa))
+               (post-amd (amd/sparse-etree-postorder et-amd))
+               (inv-post (amd/sparse-perm-invert post-amd))
+               (f-amd (sd/sparse-chol-factor-opts a40 'amd lim))
+               (f-nat (sd/sparse-chol-factor-opts a40 'none lim))
+               (b (r/Ok (make-rhs (f64-vec-make 1600 0.0) 0 1600 17)))
+               (x-amd (sd/sparse-chol-solve f-amd b))
+               (x-nat (sd/sparse-chol-solve f-nat b))
+               (disc (make-disconnected-spd))
+               (p-rcm-d (amd/sparse-rcm disc))
+               (p-amd-d (amd/sparse-amd disc))
+               (f-disc (sd/sparse-chol-factor disc))
+               (b-d (r/Ok (make-rhs (f64-vec-make 36 0.0) 0 36 99)))
+               (x-disc (sd/sparse-chol-solve f-disc b-d)))
+    (let* ((ratio (f64/ (f64 nnz-nat) (f64 nnz-amd)))
+           (r-amd (rel-res a40 x-amd b))
+           (r-nat (rel-res a40 x-nat b))
+           (r-disc (rel-res disc x-disc b-d))
+           (diff (f64sqrt (f64-vec-dot (f64-vec-axpy -1.0 x-nat (f64-vec-scale x-amd 1.0))
+                                       (f64-vec-axpy -1.0 x-nat (f64-vec-scale x-amd 1.0)))))
+           (xn (f64sqrt (f64-vec-dot x-nat x-nat)))
+           (la-p (sp/cscmatrix-indptr (sd/sparsecholfactor-l f-amd)))
+           (ln-p (sp/cscmatrix-indptr (sd/sparsecholfactor-l f-nat))))
+      (cond
+        ((not (amd/sparse-perm-valid-p p-amd 1600)) (r/Err "AMD perm invalid"))
+        ((not (postorder-valid-p et-amd inv-post 0 1600)) (r/Err "etree postorder invalid"))
+        ((not (fx= nnz-amd (amd/sparse-to-i64 (sd/sparsecholfactor-nnz-l f-amd)))) (r/Err "AMD symbolic != numeric nnz"))
+        ((not (fx= nnz-nat (amd/sparse-to-i64 (sd/sparsecholfactor-nnz-l f-nat)))) (r/Err "Nat symbolic != numeric nnz"))
+        ((not (col-counts-match-p cc-amd la-p 0 1600)) (r/Err "AMD per-col counts mismatch"))
+        ((not (col-counts-match-p cc-nat ln-p 0 1600)) (r/Err "Nat per-col counts mismatch"))
+        ((f64< ratio 2.5) (r/Err (cat "AMD fill reduction < 2.5x: " (str ratio))))
+        ((or (f64> r-amd 1.0e-13) (f64> r-nat 1.0e-13)) (r/Err "40x40 Cholesky residual >= 1e-13"))
+        ((f64> (f64/ diff xn) 1.0e-12) (r/Err "AMD vs Natural solution mismatch"))
+        ((not (and (amd/sparse-perm-valid-p p-rcm-d 36) (amd/sparse-perm-valid-p p-amd-d 36)))
+         (r/Err "disconnected ordering invalid"))
+        ((f64> r-disc 1.0e-13) (r/Err "disconnected Cholesky residual >= 1e-13"))
+        (t
+         ;; Also check RCM cuts bandwidth on a randomly permuted 15x15 grid!
+         (let-result ((g15 (sp/csr-poisson-2d 15 15))
+                      (shuf (r/Ok (make-shuf-perm (i32-vec-make 225 0) 0 225)))
+                      (g15-shuf (amd/sparse-permute-sym g15 shuf))
+                      (rcm15 (amd/sparse-rcm g15-shuf))
+                      (g15-rcm (amd/sparse-permute-sym g15-shuf rcm15)))
+           (let ((bw-bad (mat-bandwidth g15-shuf)) (bw-rcm (mat-bandwidth g15-rcm)))
+             (if (not (fx< (fx* bw-rcm 3) bw-bad))
+               (r/Err (cat "RCM bandwidth not reduced: " (str bw-bad) " -> " (str bw-rcm)))
+               (r/Ok (cat "amd40=" (str nnz-amd) "/" (str nnz-nat) ":rcm15=" (str bw-rcm)
+                          ":x0=" (str (q9 (f64-vec-ref x-amd 0))) ":" (str (q9 (f64-vec-ref x-amd 777)))))))))))))
+
+;; Builds a deterministic scrambled permutation of [0, n) using coprime stride (137 mod 225).
+(def- make-shuf-perm ((dst !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) dst (make-shuf-perm (i32-vec-set dst i (fxmod (fx* i 137) n)) (fx+ i 1) n)))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 2: 50 Randomized SPD & 50 Non-Symmetric Matrices + Multi-RHS + Rejections
+;; ---------------------------------------------------------------------------
+
+;; Tests 50 randomized SPD sparse matrices across Cholesky ('amd/'rcm/'none), LDL^T, LU, and multi-RHS.
+(def- test-50-spd ((idx i64) (acc i64)) -> (r/Result i64 str)
+  (if (fx>= idx 50)
+    (r/Ok acc)
+    (let* ((n (fx+ 5 (fxmod (fx* idx 7) 40)))
+           (edges (fx+ n (fxmod (fx* idx 29) (fx* 3 n))))
+           (seed (fx+ 1001 (fx* idx 7919)))
+           (ord (cond ((fx= (fxmod idx 3) 0) 'amd) ((fx= (fxmod idx 3) 1) 'rcm) (t 'none)))
+           (lim (amd/sparse-direct-default-limits)))
+      (match (fill-spd-coo (i64-vec-make (fx+ (fx* 2 edges) n) 0) (i64-vec-make (fx+ (fx* 2 edges) n) 0)
+                           (f64-vec-make (fx+ (fx* 2 edges) n) 0.0) (f64-vec-make n 0.0)
+                           0 edges n seed 0 (fx= (fxmod idx 4) 0))
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let* ((b1 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ idx 1)))
+                (b2 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ idx 53)))
+                (bs (vec b1 b2)))
+           (match (let-result ((fc (sd/sparse-chol-factor-opts a ord lim))
+                               (xs (sd/sparse-chol-solve-multi fc bs))
+                               (fl (sd/sparse-ldlt-factor-opts a ord lim))
+                               (xl (sd/sparse-ldlt-solve fl b1))
+                               (fu (sd/sparse-lu-factor-opts a ord 0.1 lim))
+                               (xu (sd/sparse-lu-solve fu b1)))
+                    (let ((rc1 (rel-res a (vec-ref xs 0) b1))
+                          (rc2 (rel-res a (vec-ref xs 1) b2))
+                          (rl (rel-res a xl b1))
+                          (ru (rel-res a xu b1)))
+                      (if (or (f64> rc1 1.0e-12) (f64> rc2 1.0e-12) (f64> rl 1.0e-12) (f64> ru 1.0e-12))
+                        (r/Err (cat "SPD trial " (str idx) " residual too large"))
+                        (r/Ok (fxand (fx+ (fx* acc 131) (q9 (f64-vec-ref (vec-ref xs 0) 0))) 1073741823)))))
+             ((r/Err e) (r/Err e))
+             ((r/Ok nacc) (test-50-spd (fx+ idx 1) nacc)))))))))
+
+;; Tests 50 randomized non-symmetric matrices (half with zero diagonals needing pivoting!) + multi-RHS reuse.
+(def- test-50-nonsym ((idx i64) (acc i64)) -> (r/Result i64 str)
+  (if (fx>= idx 50)
+    (r/Ok acc)
+    (let* ((n (fx+ 5 (fxmod (fx* idx 11) 40)))
+           (edges (fx+ n (fxmod (fx* idx 23) (fx* 3 n))))
+           (seed (fx+ 5003 (fx* idx 6151)))
+           (zero-d (fx= (fxand idx 1) 0))
+           (ord (cond ((fx= (fxmod idx 3) 0) 'amd) ((fx= (fxmod idx 3) 1) 'rcm) (t 'none)))
+           (ptol (if (fx= (fxmod idx 2) 0) 1.0 0.1))
+           (lim (amd/sparse-direct-default-limits)))
+      (match (make-nonsym-mat n edges seed zero-d)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let* ((b1 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ idx 19)))
+                (b2 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ idx 71)))
+                (b3 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ idx 113)))
+                (bs (vec b1 b2 b3)))
+           (match (let-result ((fu (sd/sparse-lu-factor-opts a ord ptol lim))
+                               (xs (sd/sparse-lu-solve-multi fu bs)))
+                    (let ((r0 (rel-res a (vec-ref xs 0) b1))
+                          (r1 (rel-res a (vec-ref xs 1) b2))
+                          (r2 (rel-res a (vec-ref xs 2) b3)))
+                      (if (or (f64> r0 1.0e-12) (f64> r1 1.0e-12) (f64> r2 1.0e-12))
+                        (r/Err (cat "NonSym LU trial " (str idx) " residual too large"))
+                        (r/Ok (fxand (fx+ (fx* acc 131) (q9 (f64-vec-ref (vec-ref xs 0) 0))) 1073741823)))))
+             ((r/Err e) (r/Err e))
+             ((r/Ok nacc) (test-50-nonsym (fx+ idx 1) nacc)))))))))
+
+;; Verifies symmetric indefinite LDL^T, singular & non-SPD rejection, and 0x0 / 1x1 edge cases.
+(def- test-direct-special () -> (r/Result str str)
+  (let-result
+    ((indef (sp/csr-from-dense 4 4 (f64-vec-from-list
+              (list 4.0 1.0 0.0 0.0
+                    1.0 -3.0 0.5 0.0
+                    0.0 0.5 5.0 -1.0
+                    0.0 0.0 -1.0 -2.0))))
+     (sing (sp/csr-from-dense 3 3 (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))))
+     (asym (sp/csr-from-dense 3 3 (f64-vec-from-list (list 4.0 2.0 0.0 0.0 4.0 1.0 0.0 0.0 4.0))))
+     (z0 (sp/csr-identity 0))
+     (z1 (sp/csr-from-dense 1 1 (f64-vec-from-list (list 9.0))))
+     (fl (sd/sparse-ldlt-factor indef))
+     (b4 (r/Ok (f64-vec-from-list (list 1.0 -2.0 3.0 -4.0))))
+     (xl (sd/sparse-ldlt-solve fl b4))
+     (fu (sd/sparse-lu-factor indef))
+     (xu (sd/sparse-lu-solve fu b4))
+     (fc0 (sd/sparse-chol-factor z0))
+     (x0 (sd/sparse-chol-solve fc0 (f64-vec-make 0 0.0)))
+     (fc1 (sd/sparse-chol-factor z1))
+     (x1 (sd/sparse-chol-solve fc1 (f64-vec-from-list (list 18.0)))))
+    (let ((rej-indef-chol (match (sd/sparse-chol-factor indef) ((r/Err _e) t) (_ nil)))
+          (rej-sing-lu (match (sd/sparse-lu-factor sing) ((r/Err _e) t) (_ nil)))
+          (rej-sing-chol (match (sd/sparse-chol-factor sing) ((r/Err _e) t) (_ nil)))
+          (rej-asym-chol (match (sd/sparse-chol-factor asym) ((r/Err _e) t) (_ nil)))
+          (rej-asym-ldlt (match (sd/sparse-ldlt-factor asym) ((r/Err _e) t) (_ nil))))
+      (cond
+        ((not (and rej-indef-chol rej-sing-lu rej-sing-chol rej-asym-chol rej-asym-ldlt))
+         (r/Err "special matrix rejection failed"))
+        ((or (f64> (rel-res indef xl b4) 1.0e-13) (f64> (rel-res indef xu b4) 1.0e-13))
+         (r/Err "indefinite LDL^T/LU residual too large"))
+        ((not (and (fx= (f64-vec-len x0) 0) (f64< (absf (f64- (f64-vec-ref x1 0) 2.0)) 1.0e-14)))
+         (r/Err "0x0 or 1x1 Cholesky failed"))
+        (t (r/Ok (cat "indef=" (str (q9 (f64-vec-ref xl 0))) ":" (str (q9 (f64-vec-ref xl 3))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 3: Exact Analytical Spectra (1D/2D Laplacian), Shift-Invert, Degenerate & Dense-SVD Oracle
+;; ---------------------------------------------------------------------------
+
+;; Inserts one f64 into a sorted ascending f64-vec slice [0..cnt).
+(def- ins-asc ((v !f64-vec) (j i64) (val f64)) -> !f64-vec
+  (if (and (fx>= j 0) (f64> (f64-vec-ref v j) val))
+    (let ((vj (f64-vec-ref v j))) (ins-asc (f64-vec-set v (fx+ j 1) vj) (fx- j 1) val))
+    (f64-vec-set v (fx+ j 1) val)))
+
+;; Generates all sorted ascending analytical eigenvalues of an nx x ny 2D Dirichlet Laplacian.
+(def- lap2d-exact-eigs ((nx i64) (ny i64) (p i64) (q i64) (w i64) (out !f64-vec)) -> f64-vec
+  (cond
+    ((fx> p nx) out)
+    ((fx> q ny) (lap2d-exact-eigs nx ny (fx+ p 1) 1 w out))
+    (t
+     (let* ((pi 3.141592653589793)
+            (lam (f64- 4.0 (f64+ (f64* 2.0 (cosf (f64/ (f64* (f64 p) pi) (f64 (fx+ nx 1)))))
+                                 (f64* 2.0 (cosf (f64/ (f64* (f64 q) pi) (f64 (fx+ ny 1)))))))))
+       (lap2d-exact-eigs nx ny p (fx+ q 1) (fx+ w 1) (ins-asc out (fx- w 1) lam))))))
+
+;; Checks eigenvalues against expected values within abs tol.
+(def- eigs-match-p ((got f64-vec) (want f64-vec) (i i64) (k i64) (tol f64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((f64> (absf (f64- (f64-vec-ref got i) (f64-vec-ref want i))) tol) nil)
+    (t (eigs-match-p got want (fx+ i 1) k tol))))
+
+;; Extracts k values closest to sigma from sorted ascending all-eigs (length n), sorted by |lam - sigma|.
+(def- pick-closest-sigma ((all f64-vec) (used i32-vec) (out !f64-vec) (i i64) (k i64) (n i64) (sigma f64)) -> f64-vec
+  (if (fx>= i k)
+    out
+    (let ((best (find-closest-unused all used 0 n sigma -1 1.0e300)))
+      (pick-closest-sigma all (i32-vec-set used best 1) (f64-vec-set out i (f64-vec-ref all best)) (fx+ i 1) k n sigma))))
+
+;; Finds unused index minimizing |all[j] - sigma|.
+(def- find-closest-unused ((all f64-vec) (used i32-vec) (j i64) (n i64) (sigma f64) (bi i64) (bd f64)) -> i64
+  (cond
+    ((fx>= j n) bi)
+    ((not (fx= (i32-vec-ref used j) 0))
+     (find-closest-unused all used (fx+ j 1) n sigma bi bd))
+    (t
+     (let ((d (absf (f64- (f64-vec-ref all j) sigma))))
+       (if (f64< d bd)
+         (find-closest-unused all used (fx+ j 1) n sigma j d)
+         (find-closest-unused all used (fx+ j 1) n sigma bi bd))))))
+
+;; Reverses last k entries of ascending all[0..n) into desc[0..k).
+(def- take-top-k ((all f64-vec) (dst !f64-vec) (i i64) (k i64) (n i64)) -> f64-vec
+  (if (fx>= i k) dst (take-top-k all (f64-vec-set dst i (f64-vec-ref all (fx- (fx- n 1) i))) (fx+ i 1) k n)))
+
+;; Verifies 1D & 2D Dirichlet Laplacian analytical spectra, shift-invert interior eigs, and repeated eigenvalues.
+(def- test-eigsh-oracles () -> (r/Result str str)
+  (let-result
+    ((a1d (make-1d-lap 30))
+     (e1-la (se/sparse-eigsh a1d 5 'la))
+     (e1-sa (se/sparse-eigsh a1d 5 'sa))
+     (e1-lm (se/sparse-eigsh a1d 5 'lm))
+     (a2d (sp/csr-poisson-2d 12 12))
+     (e2-la (se/sparse-eigsh a2d 6 'la))
+     (e2-sa (se/sparse-eigsh a2d 6 'sa))
+     (e2-si (se/sparse-eigsh-shift-invert a2d 4 3.5 (se/eigen-default-opts) (amd/sparse-direct-default-limits)))
+     ;; Degenerate diagonal with multiplicity-4 repeated eigenvalues [7,7,7,7, 3,3,3,3, -2,-2,-2,-2]
+     (adeg (sp/csr-from-dense 12 12 (f64-vec-from-list
+             (list 7.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 7.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 7.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 3.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 3.0 0.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 3.0 0.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 0.0 3.0 0.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -2.0 0.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -2.0 0.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -2.0 0.0
+                   0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -2.0))))
+     (edeg (se/sparse-eigsh adeg 5 'la)))
+    (let* ((pi 3.141592653589793)
+           (ex1-la (f64-vec-from-list
+                     (list (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 30.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 29.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 28.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 27.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 26.0 pi) 31.0)))))))
+           (ex1-sa (f64-vec-from-list
+                     (list (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 1.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 2.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 3.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 4.0 pi) 31.0))))
+                           (f64- 2.0 (f64* 2.0 (cosf (f64/ (f64* 5.0 pi) 31.0)))))))
+           (all2 (lap2d-exact-eigs 12 12 1 1 0 (f64-vec-make 144 0.0)))
+           (ex2-la (take-top-k all2 (f64-vec-make 6 0.0) 0 6 144))
+           (ex2-sa (copy-f64-pre all2 (f64-vec-make 6 0.0) 0 6))
+           (ex2-si (pick-closest-sigma all2 (i32-vec-make 144 0) (f64-vec-make 4 0.0) 0 4 144 3.5))
+           (ex-deg (f64-vec-from-list (list 7.0 7.0 7.0 7.0 3.0)))
+           ;; Check exact-eigenvalue shift-invert fails cleanly with Err
+           (si-sing-ok (match (se/sparse-eigsh-shift-invert adeg 2 7.0 (se/eigen-default-opts) (amd/sparse-direct-default-limits))
+                         ((r/Err _e) t) (_ nil))))
+      (cond
+        ((not (eigs-match-p (se/sparseeigresult-values e1-la) ex1-la 0 5 1.0e-11)) (r/Err "1D la mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values e1-sa) ex1-sa 0 5 1.0e-11)) (r/Err "1D sa mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values e1-lm) ex1-la 0 5 1.0e-11)) (r/Err "1D lm mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values e2-la) ex2-la 0 6 1.0e-11)) (r/Err "2D la mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values e2-sa) ex2-sa 0 6 1.0e-11)) (r/Err "2D sa mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values e2-si) ex2-si 0 4 1.0e-11)) (r/Err "2D si(3.5) mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values edeg) ex-deg 0 5 1.0e-11)) (r/Err "degenerate eig mismatch"))
+        ((not si-sing-ok) (r/Err "singular shift-invert not rejected"))
+        ((or (f64> (ortho-err (se/sparseeigresult-vectors e2-la) 0 6 0.0) 1.0e-11)
+             (f64> (ortho-err (se/sparseeigresult-vectors e2-sa) 0 6 0.0) 1.0e-11)
+             (f64> (ortho-err (se/sparseeigresult-vectors e2-si) 0 4 0.0) 1.0e-11)
+             (f64> (ortho-err (se/sparseeigresult-vectors edeg) 0 5 0.0) 1.0e-11))
+         (r/Err "eigsh eigenvectors not orthonormal < 1e-11"))
+        ((or (f64> (vec-max-f64 (se/sparseeigresult-residuals e2-la) 0 6 0.0) 1.0e-10)
+             (f64> (vec-max-f64 (se/sparseeigresult-residuals e2-si) 0 4 0.0) 1.0e-10)
+             (f64> (vec-max-f64 (se/sparseeigresult-residuals edeg) 0 5 0.0) 1.0e-11))
+         (r/Err "eigsh residuals too large"))
+        (t (r/Ok (cat "e2la0=" (str (q9 (f64-vec-ref (se/sparseeigresult-values e2-la) 0)))
+                      ":e2si0=" (str (q9 (f64-vec-ref (se/sparseeigresult-values e2-si) 0)))
+                      ":e2sa0=" (str (q9 (f64-vec-ref (se/sparseeigresult-values e2-sa) 0))))))))))
+
+;; Checks sparse-svds against linalg dense SVD on a rectangular matrix a.
+(def- check-svds-vs-dense ((a sp/CsrMatrix) (k i64)) -> (r/Result i64 str)
+  (let-result ((sv (se/sparse-svds a k))
+               (dvec (sp/csr-to-dense a))
+               (dmat (la/mat-new (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols a) dvec))
+               (dsv (la/svd dmat)))
+    (let ((s-got (se/sparsesvdresult-s sv))
+          (s-want (la/svdresult-s dsv))
+          (ou (ortho-err (se/sparsesvdresult-u sv) 0 k 0.0))
+          (ov (ortho-err (se/sparsesvdresult-v sv) 0 k 0.0))
+          (rm (vec-max-f64 (se/sparsesvdresult-residuals sv) 0 k 0.0)))
+      (cond
+        ((not (eigs-match-p s-got s-want 0 k 1.0e-11)) (r/Err "svds singular values mismatch vs dense SVD"))
+        ((or (f64> ou 1.0e-11) (f64> ov 1.0e-11)) (r/Err "svds singular vectors not orthonormal"))
+        ((f64> rm 1.0e-10) (r/Err "svds residual too large"))
+        (t (r/Ok (fx+ (q9 (f64-vec-ref s-got 0)) (q9 (f64-vec-ref s-got (fx- k 1))))))))))
+
+;; Builds a 300x300 SPD arrow/star matrix (node 0 connected to all 299 nodes -> dense row > AMD threshold).
+(def- make-arrow-spd ((n i64)) -> (r/Result sp/CsrMatrix str)
+  (let ((nnz (fx- (fx* 3 n) 2)))
+    (arrow-fill (i64-vec-make nnz 0) (i64-vec-make nnz 0) (f64-vec-make nnz 0.0) 1 n 1)))
+
+;; Populates arrow/star matrix COO entries: A[0,0]=n+10, A[i,i]=4, A[0,i]=A[i,0]=-0.1.
+(def- arrow-fill ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (i i64) (n i64) (w i64)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i n)
+    (sp/csr-from-coo n n (i64-vec-set rs 0 0) (i64-vec-set cs 0 0) (f64-vec-set vs 0 (f64+ (f64 n) 10.0)))
+    (arrow-fill (i64-vec-set (i64-vec-set (i64-vec-set rs w i) (fx+ w 1) 0) (fx+ w 2) i)
+                (i64-vec-set (i64-vec-set (i64-vec-set cs w i) (fx+ w 1) i) (fx+ w 2) 0)
+                (f64-vec-set (f64-vec-set (f64-vec-set vs w 4.0) (fx+ w 1) -0.1) (fx+ w 2) -0.1)
+                (fx+ i 1) n (fx+ w 3))))
+
+;; Builds a rank-3 rectangular sparse matrix (30 x 20) via outer sums of 3 sparse vectors.
+(def- make-rank3-rect () -> (r/Result sp/CsrMatrix str)
+  (let (((d !f64-vec) (f64-vec-make 600 0.0)))
+    (rank3-fill d 0 0)))
+
+;; Populates 30 x 20 rank-3 dense buffer for CSR conversion.
+(def- rank3-fill ((d !f64-vec) (r i64) (c i64)) -> (r/Result sp/CsrMatrix str)
+  (cond
+    ((fx>= r 30) (sp/csr-from-dense 30 20 d))
+    ((fx>= c 20) (rank3-fill d (fx+ r 1) 0))
+    (t
+     (let* ((v0 (if (and (fx< r 10) (fx< c 8)) (f64* (f64 (fx+ r 1)) (f64 (fx+ c 1))) 0.0))
+            (v1 (if (and (fx>= r 8) (fx< r 22) (fx>= c 5) (fx< c 14))
+                  (f64* 0.5 (f64* (f64 (fx- r 7)) (f64 (fx- c 4)))) 0.0))
+            (v2 (if (and (fx>= r 18) (fx>= c 12))
+                  (f64* -0.3 (f64* (f64 (fx- r 17)) (f64 (fx- c 11)))) 0.0)))
+       (rank3-fill (f64-vec-set d (fx+ (fx* r 20) c) (f64+ v0 (f64+ v1 v2))) r (fx+ c 1))))))
+
+;; Verifies sparse-svds across tall, wide, square, rank-deficient, and all-zero matrices vs linalg/svd,
+;; plus dense-row AMD arrow reduction (> 50x fill reduction) and indefinite eigsh ('lm/'la/'sa/'si).
+(def- test-svds-oracles () -> (r/Result str str)
+  (let-result ((atall (make-rect-sparse 40 20 180 31415))
+               (awide (make-rect-sparse 20 40 180 27182))
+               (asq (make-rect-sparse 24 24 140 16180))
+               (arank3 (make-rank3-rect))
+               (azero (sp/csr-from-dense 12 10 (f64-vec-make 120 0.0)))
+               (h1 (check-svds-vs-dense atall 5))
+               (h2 (check-svds-vs-dense awide 5))
+               (h3 (check-svds-vs-dense asq 4))
+               (h4 (check-svds-vs-dense arank3 5))
+               (h5 (check-svds-vs-dense azero 3))
+               (arr (make-arrow-spd 300))
+               (arr-nat (amd/sparse-chol-nnz arr))
+               (f-arr (sd/sparse-chol-factor arr))
+               (b-arr (r/Ok (make-rhs (f64-vec-make 300 0.0) 0 300 7)))
+               (x-arr (sd/sparse-chol-solve f-arr b-arr))
+               (indef-e (sp/csr-from-dense 6 6 (f64-vec-from-list
+                          (list -9.0 0.0 0.0 0.0 0.0 0.0
+                                0.0 -5.0 0.0 0.0 0.0 0.0
+                                0.0 0.0 -1.0 0.0 0.0 0.0
+                                0.0 0.0 0.0 2.0 0.0 0.0
+                                0.0 0.0 0.0 0.0 4.0 0.0
+                                0.0 0.0 0.0 0.0 0.0 8.0))))
+               (elm (se/sparse-eigsh indef-e 3 'lm))
+               (esi (se/sparse-eigsh-shift-invert indef-e 2 0.4 (se/eigen-default-opts) (amd/sparse-direct-default-limits))))
+    (let ((arr-amd (amd/sparse-to-i64 (sd/sparsecholfactor-nnz-l f-arr))))
+      (cond
+        ((not (and (fx> arr-nat 40000) (fx< arr-amd 700))) (r/Err "arrow dense-row AMD fill reduction failed"))
+        ((f64> (rel-res arr x-arr b-arr) 1.0e-13) (r/Err "arrow Cholesky residual too large"))
+        ((not (eigs-match-p (se/sparseeigresult-values elm) (f64-vec-from-list (list -9.0 8.0 -5.0)) 0 3 1.0e-11))
+         (r/Err "indefinite 'lm mismatch"))
+        ((not (eigs-match-p (se/sparseeigresult-values esi) (f64-vec-from-list (list -1.0 2.0)) 0 2 1.0e-11))
+         (r/Err "indefinite 'si mismatch"))
+        (t (r/Ok (cat "svd=" (str h1) ":" (str h2) ":" (str h3) ":" (str h4) ":" (str h5)
+                      ":arr=" (str arr-amd) "/" (str arr-nat))))))))
+
+;; Builds an n-node 1D path-graph (Neumann) Laplacian whose exact smallest eigenvalue is 0.0.
+(def- make-path-laplacian ((n i64)) -> (r/Result sp/CsrMatrix str)
+  (let ((nnz (fx- (fx* 3 n) 2)))
+    (path-lap-fill (i64-vec-make nnz 0) (i64-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 n 0)))
+
+;; Populates tridiagonal Neumann path Laplacian rows [i..n).
+(def- path-lap-fill ((rs !i64-vec) (cs !i64-vec) (vs !f64-vec) (i i64) (n i64) (w i64)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i n)
+    (sp/csr-from-coo n n rs cs vs)
+    (let* ((deg (if (or (fx= i 0) (fx= i (fx- n 1))) 1.0 2.0))
+           ((r1 !i64-vec) (i64-vec-set rs w i))
+           ((c1 !i64-vec) (i64-vec-set cs w i))
+           ((v1 !f64-vec) (f64-vec-set vs w deg))
+           (w1 (fx+ w 1)))
+      (cond
+        ((fx< i (fx- n 1))
+         (let* (((r2 !i64-vec) (i64-vec-set (i64-vec-set r1 w1 i) (fx+ w1 1) (fx+ i 1)))
+                ((c2 !i64-vec) (i64-vec-set (i64-vec-set c1 w1 (fx+ i 1)) (fx+ w1 1) i))
+                ((v2 !f64-vec) (f64-vec-set (f64-vec-set v1 w1 -1.0) (fx+ w1 1) -1.0)))
+           (path-lap-fill r2 c2 v2 (fx+ i 1) n (fx+ w1 2))))
+        (t (path-lap-fill r1 c1 v1 (fx+ i 1) n w1))))))
+
+;; Builds a 20x20 rank-1 symmetric matrix u * u^T (1 nonzero eigenvalue, 19 zero eigenvalues).
+(def- make-rank1-sym ((i i64) (j i64) (d !f64-vec)) -> (r/Result sp/CsrMatrix str)
+  (cond
+    ((fx>= i 20) (sp/csr-from-dense 20 20 d))
+    ((fx>= j 20) (make-rank1-sym (fx+ i 1) 0 d))
+    (t
+     (let ((v (f64* (f64* 0.1 (f64 (fx+ i 1))) (f64* 0.1 (f64 (fx+ j 1))))))
+       (make-rank1-sym i (fx+ j 1) (f64-vec-set d (fx+ (fx* i 20) j) v))))))
+
+;; Builds 40x40 diagonal matrix diag(5.5, 5, 4.5, 4, 3, ..., -27) for near-pole shift-invert k >= 2 test.
+(def- make-m3-diag ((i i64) (rs !i64-vec) (cs !i64-vec) (vs !f64-vec)) -> (r/Result sp/CsrMatrix str)
+  (if (fx>= i 40)
+    (sp/csr-from-coo 40 40 rs cs vs)
+    (let ((v (cond ((fx= i 0) 5.5) ((fx= i 1) 5.0) ((fx= i 2) 4.5) ((fx= i 3) 4.0) (t (f64 (fx- 7 i))))))
+      (make-m3-diag (fx+ i 1) (i64-vec-set rs i i) (i64-vec-set cs i i) (f64-vec-set vs i v)))))
+
+;; Builds an n x n binary non-symmetric CSR from paired index lists for M2 symmetry-guard tests.
+(def- make-nonsym-bin ((n i64) (rs (list i64)) (cs (list i64))) -> (r/Result sp/CsrMatrix str)
+  (sp/csr-from-coo n n (i64-vec-from-list rs) (i64-vec-from-list cs) (f64-vec-make (len rs) 1.0)))
+
+;; Regressions for adversarial review findings H2 (zero/tiny eigenvalues), M1 (one-sided explicit 0.0 in SPD),
+;; M2 (non-symmetric inputs to sparse-amd-sym & sparse-chol-symbolic-sym), M3 (near-pole shift-invert k >= 2),
+;; and LOWs (LU piv-tol=5e-324 with explicit 0.0 diagonal, max-work enforcement in eigsh/svds).
+(def- test-review-regressions () -> (r/Result str str)
+  (let ((dlim (amd/sparse-direct-default-limits))
+        (wlim (amd/make-sparsedirectlimits 1000 10000 10000 10))
+        (eopt (se/eigen-default-opts)))
+    (let-result ((h2-small (sp/csr-from-coo 3 3 (i64-vec-from-list (list 0 0 1 1 2))
+                             (i64-vec-from-list (list 0 1 0 1 2)) (f64-vec-from-list (list 1.0 1.0 1.0 1.0 2.0))))
+                 (eh2-s (se/sparse-eigsh h2-small 1 'sa))
+                 (path100 (make-path-laplacian 100))
+                 (epath (se/sparse-eigsh path100 2 'sa))
+                 (epath-si (se/sparse-eigsh-shift-invert path100 2 -0.1 eopt dlim))
+                 (r1mat (make-rank1-sym 0 0 (f64-vec-make 400 0.0)))
+                 (er1 (se/sparse-eigsh r1mat 2 'sa))
+                 (m1-spd (sp/csr-from-coo 3 3 (i64-vec-from-list (list 0 0 1 1 2 2))
+                           (i64-vec-from-list (list 0 1 0 1 0 2)) (f64-vec-from-list (list 4.0 1.0 1.0 4.0 0.0 4.0))))
+                 (f1-c (sd/sparse-chol-factor m1-spd))
+                 (x1-c (sd/sparse-chol-solve f1-c (f64-vec-from-list (list 5.0 5.0 4.0))))
+                 (f1-l (sd/sparse-ldlt-factor m1-spd))
+                 (x1-l (sd/sparse-ldlt-solve f1-l (f64-vec-from-list (list 5.0 5.0 4.0))))
+                 (m2-4 (make-nonsym-bin 4 (list 0 1 2 3 3) (list 3 2 3 0 1)))
+                 (p2-4 (amd/sparse-amd-sym m2-4 dlim))
+                 (s2-4 (amd/sparse-chol-symbolic-sym m2-4 dlim))
+                 (m2-10 (make-nonsym-bin 10
+                          (list 0 0 1 1 1 1 2 2 3 4 5 6 6 7 8 8 8 8 8 9 9)
+                          (list 1 6 0 2 3 5 4 6 0 6 6 3 9 1 1 3 5 7 9 3 5)))
+                 (p2-10 (amd/sparse-amd-sym m2-10 dlim))
+                 (m2-29 (make-nonsym-bin 29
+                          (list 0 0 3 4 4 6 6 6 7 7 7 8 8 8 9 9 10 10 10 12 12 12 13 13 13 14 14
+                                16 16 16 16 17 18 18 18 19 19 19 20 22 23 23 24 24 25 25 25 26 27 27 27 28 28 28)
+                          (list 27 28 24 7 25 0 12 19 2 8 27 12 14 25 8 27 1 4 28 14 27 28 12 15 28 16 23
+                                9 12 27 28 6 11 12 24 4 8 16 12 12 8 17 0 9 8 13 18 6 10 17 21 18 23 26)))
+                 (p2-29 (amd/sparse-amd-sym m2-29 dlim))
+                 (m3-a (make-m3-diag 0 (i64-vec-make 40 0) (i64-vec-make 40 0) (f64-vec-make 40 0.0)))
+                 (em3 (se/sparse-eigsh-shift-invert m3-a 2 4.0000001 eopt dlim))
+                 (lu-z (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 0 1))
+                         (i64-vec-from-list (list 0 1 0)) (f64-vec-from-list (list 0.0 0.4 0.4))))
+                 (flu-z (sd/sparse-lu-factor-opts lu-z 'none 5.0e-324 dlim))
+                 (xlu-z (sd/sparse-lu-solve flu-z (f64-vec-from-list (list 1.2 0.8)))))
+      (let ((path1-exact (f64- 2.0 (f64* 2.0 (cosf (f64/ 3.141592653589793 100.0)))))
+            (w-eig-err (match (se/sparse-eigsh-opts h2-small 1 'la 0.0 eopt wlim) ((r/Err _e) t) ((r/Ok _x) nil)))
+            (w-svd-err (match (se/sparse-svds-opts h2-small 1 eopt wlim) ((r/Err _e) t) ((r/Ok _x) nil))))
+        (cond
+          ((f64> (absf (f64-vec-ref (se/sparseeigresult-values eh2-s) 0)) 1.0e-12) (r/Err "H2 3x3 zero eig mismatch"))
+          ((not (eigs-match-p (se/sparseeigresult-values epath) (f64-vec-from-list (list 0.0 path1-exact)) 0 2 1.0e-11))
+           (r/Err "H2 path100 'sa mismatch"))
+          ((not (eigs-match-p (se/sparseeigresult-values epath-si) (f64-vec-from-list (list 0.0 path1-exact)) 0 2 1.0e-11))
+           (r/Err "H2 path100 'si mismatch"))
+          ((f64> (absf (f64-vec-ref (se/sparseeigresult-values er1) 0)) 1.0e-12) (r/Err "H2 rank1 zero eig mismatch"))
+          ((f64> (rel-res m1-spd x1-c (f64-vec-from-list (list 5.0 5.0 4.0))) 1.0e-14) (r/Err "M1 Cholesky solve failed"))
+          ((f64> (rel-res m1-spd x1-l (f64-vec-from-list (list 5.0 5.0 4.0))) 1.0e-14) (r/Err "M1 LDL^T solve failed"))
+          ((not (and (amd/sparse-perm-valid-p p2-4 4) (fx= (i32-vec-len (car s2-4)) 4)
+                     (amd/sparse-perm-valid-p p2-10 10) (amd/sparse-perm-valid-p p2-29 29)))
+           (r/Err "M2 sparse-amd-sym non-symmetric guard failed"))
+          ((not (eigs-match-p (se/sparseeigresult-values em3) (f64-vec-from-list (list 4.0 4.5)) 0 2 1.0e-11))
+           (r/Err "M3 near-pole shift-invert k=2 mismatch"))
+          ((f64> (ortho-err (se/sparseeigresult-vectors em3) 0 2 0.0) 1.0e-11)
+           (r/Err "M3 shift-invert orthonormality error"))
+          ((f64> (rel-res lu-z xlu-z (f64-vec-from-list (list 1.2 0.8))) 1.0e-14)
+           (r/Err "LOW LU piv-tol=5e-324 solve failed"))
+          ((not (and w-eig-err w-svd-err)) (r/Err "LOW eigsh/svds max-work limit ignored"))
+          (t (r/Ok (cat "rev=" (str (q9 (f64-vec-ref (se/sparseeigresult-values epath) 1)))
+                        ":" (str (q9 (f64-vec-ref (se/sparseeigresult-values em3) 1)))
+                        ":" (str (q9 (f64-vec-ref xlu-z 0)))
+                        ":" (str (q9 (f64-vec-ref x1-c 0)))))))))))
+
+;; Builds a small subnormal-scaled symmetric diagonal matrix for extreme-scale eigsh/svds regressions.
+(def- make-scaled-diag ((scale f64)) -> (r/Result sp/CsrMatrix str)
+  (sp/csr-from-coo 6 6 (i64-vec-from-list (list 0 1 2 3 4 5))
+    (i64-vec-from-list (list 0 1 2 3 4 5))
+    (f64-vec-from-list (list (f64* 1.0 scale) (f64* 2.0 scale) (f64* 3.0 scale)
+                             (f64* 4.0 scale) (f64* 5.0 scale) (f64* 6.0 scale)))))
+
+;; Verifies subnormal-scaled (1e-310, 1e-320), near-overflow (1e305), and huge shift-invert eigsh/svds.
+(def- test-subnormal-spectral () -> (r/Result str str)
+  (let ((eopt (se/eigen-default-opts)) (dlim (amd/sparse-direct-default-limits)))
+    (let-result ((a-sub (make-scaled-diag 1.0e-310))
+                 (a-deep (make-scaled-diag 1.0e-320))
+                 (a-huge (make-scaled-diag 1.0e305))
+                 (a-sing-huge (sp/csr-from-coo 6 6 (i64-vec-from-list (list 0 1 2 3 4 5))
+                                (i64-vec-from-list (list 0 1 2 3 4 5))
+                                (f64-vec-from-list (list 1.0e300 0.0 2.0e300 3.0e300 4.0e300 5.0e300))))
+                 (p-base (make-path-laplacian 10))
+                 (p-sub (sp/csr-scale p-base 1.0e-310))
+                 (e-sub (se/sparse-eigsh a-sub 2 'la))
+                 (e-deep (se/sparse-eigsh a-deep 2 'la))
+                 (e-huge (se/sparse-eigsh a-huge 2 'la))
+                 (e-lap (se/sparse-eigsh p-sub 2 'la))
+                 (s-sub (se/sparse-svds a-sub 2))
+                 (esi-huge-small (se/sparse-eigsh-shift-invert a-sing-huge 2 1.0e-8 eopt dlim))
+                 (esi-huge-neg (se/sparse-eigsh-shift-invert a-sing-huge 2 -1.0e290 eopt dlim))
+                 (esi-sub (se/sparse-eigsh-shift-invert a-sub 2 1.4e-310 eopt dlim)))
+      (let ((v-sub (f64-vec-ref (se/sparseeigresult-values e-sub) 0))
+            (v-deep (f64-vec-ref (se/sparseeigresult-values e-deep) 0))
+            (v-huge (f64-vec-ref (se/sparseeigresult-values e-huge) 0))
+            (v-lap (f64-vec-ref (se/sparseeigresult-values e-lap) 0))
+            (sv-sub (f64-vec-ref (se/sparsesvdresult-s s-sub) 0))
+            (vs-hs (se/sparseeigresult-values esi-huge-small))
+            (vs-hn (se/sparseeigresult-values esi-huge-neg))
+            (vs-sub (se/sparseeigresult-values esi-sub)))
+        (cond
+          ((f64> (absf (f64- (f64/ v-sub 6.0e-310) 1.0)) 1.0e-11) (r/Err "subnormal 1e-310 eigsh mismatch"))
+          ((f64> (absf (f64- (f64/ v-deep 6.0e-320) 1.0)) 1.0e-3) (r/Err "subnormal 1e-320 eigsh mismatch"))
+          ((f64> (absf (f64- (f64/ v-huge 6.0e305) 1.0)) 1.0e-11) (r/Err "near-overflow 1e305 eigsh mismatch"))
+          ((f64> (absf (f64- (f64/ v-lap (f64* 1.0e-310 (f64+ 2.0 (f64* 2.0 (cosf (f64/ 3.141592653589793 10.0)))))) 1.0)) 1.0e-11)
+           (r/Err "subnormal Laplacian eigsh mismatch"))
+          ((f64> (absf (f64- (f64/ sv-sub 6.0e-310) 1.0)) 1.0e-11) (r/Err "subnormal 1e-310 svds mismatch"))
+          ((or (f64> (absf (f64-vec-ref vs-hs 0)) 1.0e288)
+               (f64> (absf (f64- (f64/ (f64-vec-ref vs-hs 1) 1.0e300) 1.0)) 1.0e-11))
+           (r/Err "huge singular shift-invert sigma=1e-8 mismatch"))
+          ((or (f64> (absf (f64-vec-ref vs-hn 0)) 1.0e288)
+               (f64> (absf (f64- (f64/ (f64-vec-ref vs-hn 1) 1.0e300) 1.0)) 1.0e-11))
+           (r/Err "huge singular shift-invert sigma=-1e290 mismatch"))
+          ((or (f64> (absf (f64- (f64/ (f64-vec-ref vs-sub 0) 1.0e-310) 1.0)) 1.0e-11)
+               (f64> (absf (f64- (f64/ (f64-vec-ref vs-sub 1) 2.0e-310) 1.0)) 1.0e-11))
+           (r/Err "subnormal shift-invert mismatch"))
+          (t (r/Ok (cat "sub=" (str (q9 (f64/ v-sub 1.0e-310))) ":" (str (q9 (f64/ sv-sub 1.0e-310)))))))))))
+
+;; Builds a rotated 8x8 symmetric block-2x2 matrix with smallest eigenvalues (1,2)*scale on trailing coords (6,7)
+;; so standard-basis fallback e_0, e_1 lies in the wrong (7,8)*scale subspace.
+(def- make-rotated-tail-mat ((scale f64)) -> (r/Result sp/CsrMatrix str)
+  (let ((a00 (f64* 0.5 (f64* scale 15.0))) (a01 (f64* -0.5 scale))
+        (b00 (f64* 0.5 (f64* scale 11.0))) (b01 (f64* -0.5 scale))
+        (c00 (f64* 0.5 (f64* scale 7.0)))  (c01 (f64* -0.5 scale))
+        (d00 (f64* 0.5 (f64* scale 3.0)))  (d01 (f64* -0.5 scale)))
+    (sp/csr-from-coo 8 8
+      (i64-vec-from-list (list 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7))
+      (i64-vec-from-list (list 0 1 0 1 2 3 2 3 4 5 4 5 6 7 6 7))
+      (f64-vec-from-list (list a00 a01 a01 a00 b00 b01 b01 b00 c00 c01 c01 c00 d00 d01 d01 d00)))))
+
+;; Verifies scale-safe reortho-vecs in shift-invert polish across 1e14/1e200/1e250 and permuted huge singular spectra.
+(def- test-reortho-scale-conditioning () -> (r/Result str str)
+  (let ((opts8 (se/make-eigenopts 4 20 1.0e-8 42))
+        (eopt (se/eigen-default-opts))
+        (dlim (amd/sparse-direct-default-limits)))
+    (let-result ((a14 (make-rotated-tail-mat 1.0e14))
+                 (a200 (make-rotated-tail-mat 1.0e200))
+                 (a250 (make-rotated-tail-mat 1.0e250))
+                 (a-perm (sp/csr-from-coo 6 6 (i64-vec-from-list (list 0 1 2 3 4 5))
+                           (i64-vec-from-list (list 0 1 2 3 4 5))
+                           (f64-vec-from-list (list 5.0e300 4.0e300 3.0e300 2.0e300 1.0e300 0.0))))
+                 (r14 (se/sparse-eigsh-opts a14 2 'si (f64- 1.0e14 1.0e6) opts8 dlim))
+                 (r200 (se/sparse-eigsh-opts a200 2 'si (f64- 1.0e200 1.0e192) opts8 dlim))
+                 (r250 (se/sparse-eigsh-opts a250 2 'si (f64- 1.0e250 1.0e242) opts8 dlim))
+                 (rp (se/sparse-eigsh-shift-invert a-perm 2 -1.0e290 eopt dlim)))
+      (let ((v14 (se/sparseeigresult-values r14))
+            (v200 (se/sparseeigresult-values r200))
+            (v250 (se/sparseeigresult-values r250))
+            (vp (se/sparseeigresult-values rp)))
+        (cond
+          ((or (f64> (absf (f64- (f64/ (f64-vec-ref v14 0) 1.0e14) 1.0)) 1.0e-9)
+               (f64> (absf (f64- (f64/ (f64-vec-ref v14 1) 2.0e14) 1.0)) 1.0e-9))
+           (r/Err "reortho SI 1e14 tail-coord target mismatch"))
+          ((or (f64> (absf (f64- (f64/ (f64-vec-ref v200 0) 1.0e200) 1.0)) 1.0e-9)
+               (f64> (absf (f64- (f64/ (f64-vec-ref v200 1) 2.0e200) 1.0)) 1.0e-9))
+           (r/Err "reortho SI 1e200 tail-coord target mismatch"))
+          ((or (f64> (absf (f64- (f64/ (f64-vec-ref v250 0) 1.0e250) 1.0)) 1.0e-9)
+               (f64> (absf (f64- (f64/ (f64-vec-ref v250 1) 2.0e250) 1.0)) 1.0e-9))
+           (r/Err "reortho SI 1e250 tail-coord target mismatch"))
+          ((or (f64> (ortho-err (se/sparseeigresult-vectors r200) 0 2 0.0) 1.0e-12)
+               (f64> (ortho-err (se/sparseeigresult-vectors r250) 0 2 0.0) 1.0e-12))
+           (r/Err "reortho SI extreme-scale orthonormality error"))
+          ((or (f64> (absf (f64-vec-ref vp 0)) 1.0e288)
+               (f64> (absf (f64- (f64/ (f64-vec-ref vp 1) 1.0e300) 1.0)) 1.0e-11))
+           (r/Err "reortho permuted huge singular shift-invert mismatch"))
+          (t (r/Ok "reortho-ok")))))))
+
+;; Main test entrypoint: runs all exact oracles and hashes deterministic transcript with SHA-256.
+(def main () -> str
+  (match (let-result ((s1 (test-amd-laplacian))
+                      (s2 (test-50-spd 0 0))
+                      (s3 (test-50-nonsym 0 0))
+                      (s4 (test-direct-special))
+                      (s5 (test-eigsh-oracles))
+                      (s6 (test-svds-oracles))
+                      (s7 (test-review-regressions))
+                      (_s8 (test-subnormal-spectral))
+                      (_s9 (test-reortho-scale-conditioning)))
+           (let* ((transcript (cat s1 "|" (str s2) "|" (str s3) "|" s4 "|" s5 "|" s6 "|" s7))
+                  (digest (cr/sha256-hex transcript)))
+             (r/Ok (cat "SPARSE_DIRECT_OK ALL_TESTS_PASSED SHA256=" digest))))
+    ((r/Ok msg) msg)
+    ((r/Err e) (cat "SPARSE_DIRECT_FAIL: " e))))

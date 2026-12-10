@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Uniqueness annotation ! in a lambda return type must be rejected.
+(def main () -> i64
+  (let ((f (lambda ((x i64)) -> !vec (vec x))))
+    (len (f 1))))

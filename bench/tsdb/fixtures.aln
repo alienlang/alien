@@ -1,0 +1,125 @@
+#!/usr/bin/env alien-run
+;; Deterministic telemetry fixtures for bench/tsdb: one 1,000,000-sample series of mixed realistic telemetry
+;; (samples.bin, its Gorilla chunk chunk.bin and the aggregate range range.txt) and 1,000 labelled counter series
+;; of 1,000 samples each (series.bin, one Gorilla chunk per series, and the query parameters query.txt).
+;; Usage: build/alien-run bench/tsdb/fixtures.aln <dir>   (or a binary built from it: <bin> --call xa-cli-main -- <dir>)
+(import tsdb_gorilla :as g)
+(import result :as r)
+
+;; The next state of the 48-bit linear congruential generator (the java.util.Random constants).
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+
+;; The high 32 bits of a generator state as a uniform draw.
+(def- draw ((s i64)) -> i64
+  (fxshr s 16))
+
+;; The next timestamp gap: 10 s, a few ms of jitter on 1 in 16 scrapes and a missed scrape 1 in 1,024.
+(def- gap ((s i64)) -> i64
+  (let ((u (draw s)))
+    (cond
+      ((fx= (fxand u 1023) 0) 20000)
+      ((fx= (fxand (fxshr u 10) 15) 0) (fx+ 10000 (fx- (fxand (fxshr u 14) 7) 3)))
+      (t 10000))))
+
+;; The next value of segment kind k from the previous value x and draw u. The eight kinds model a typical
+;; scrape mix: a constant (up, config), a rare step function, a small-increment counter, an integer gauge that
+;; moves on one scrape in four, a request counter, a 2-decimal gauge drifting by 0.01 steps, a 1-decimal
+;; utilization gauge and a memory gauge moving in 4 KiB pages.
+(def- next-val ((k i64) (x f64) (u i64)) -> f64
+  (cond
+    ((fx= k 0) x)
+    ((fx= k 1) (if (fx= (fxand u 255) 0) (f64* 0.5 (f64 (fxand (fxshr u 8) 255))) x))
+    ((fx= k 2) (f64+ x (f64 (fxand (fxshr u 3) 3))))
+    ((fx= k 3) (if (fx= (fxand u 3) 0) (f64+ x (f64 (fx- (fxand (fxshr u 2) 7) 3))) x))
+    ((fx= k 4) (if (fx= (fxand u 8191) 0) 0.0 (f64+ x (f64 (fxand (fxshr u 13) 63)))))
+    ((fx= k 5) (if (fx= (fxand u 1) 0) x (f64/ (f64 (fx+ (f64-int (f64* x 100.5)) (fx- (fxand (fxshr u 1) 3) 1))) 100.0)))
+    ((fx= k 6) (if (fx= (fxand u 3) 0) (f64/ (f64 (fx+ 200 (fxand (fxshr u 2) 511))) 10.0) x))
+    (t (if (fx= (fxand u 7) 0) (f64+ x (f64* 4096.0 (f64 (fx- (fxand (fxshr u 3) 15) 7)))) x))))
+
+;; The integer part of a positive f64 below 2^60 (0 otherwise).
+(def- f64-int ((x f64)) -> i64
+  (let ((m (f64->int x))) (if (fixnump m) m 0)))
+
+;; The first value of a segment of kind k.
+(def- seed-val ((k i64) (u i64)) -> f64
+  (cond
+    ((fx= k 5) (f64/ (f64 (fx+ 2000 (fxand u 1023))) 100.0))
+    ((fx= k 7) (f64* 4096.0 (f64 (fx+ 262144 (fxand u 65535)))))
+    (t (f64 (fxand u 1023)))))
+
+;; Appends n mixed telemetry samples (16 bytes each: i64 timestamp, u64 value bits) to sb.
+(def- gen-samples ((i i64) (n i64) (tv i64) (x f64) (s i64) (tab str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (bind ((hi i64) (lo i64) (k i64)) (g/f64-split tab x 1074)
+      (let* ((s1 (lcg s)) (s2 (lcg s1))
+             (kind (fxand (fxshr i 12) 7))
+             (x2 (if (fx= (fxand i 4095) 4095) (seed-val (fxand (fxshr (fx+ i 1) 12) 7) (draw s2)) (next-val kind x (draw s2)))))
+        (gen-samples (fx+ i 1) n (fx+ tv (gap s1)) x2 s2 tab
+                     (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb tv) lo) hi))))))
+
+;; The timestamp column of a samples.bin payload.
+(def- ts-of ((raw str) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (ts-of raw (fx+ i 1) n (i64-vec-set v i (let ((x (bytes-i64-at raw (fxshl i 4)))) (if (fixnump x) x 0))))))
+
+;; The value-bit column of a samples.bin payload.
+(def- bits-of ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (bits-of raw (fx+ i 1) n (strbuf-push-str! sb (sub raw (fx+ (fxshl i 4) 8) (fx+ (fxshl i 4) 16))))))
+
+;; The Gorilla chunk of one series' samples, or "" if encoding fails.
+(def- chunk-of ((ts i64-vec) (bits str)) -> str
+  (match (g/gorilla-encode-bits ts bits (g/default-limits)) ((r/Ok c) c) ((r/Err _) "")))
+
+;; Appends a length-prefixed string.
+(def- push-lstr ((sb !strbuf) (s str)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-u32! sb (len s)) s))
+
+;; Labels of series i: (env host region) values.
+(def- series-labels ((i i64)) -> (list str)
+  (list (if (fx= (fxmod i 3) 2) "staging" "prod")
+        (cat (if (fx= (fxmod (fx/ i 3) 4) 3) "db-" "web-") (str (fx+ 100 (fxmod i 97))) "-" (str i))
+        (case (fxmod i 3) ((0) "us-east-1") ((1) "us-west-2") (else "eu-west-1"))))
+
+;; Builds one counter series of m samples starting at t0 (raw 16-byte records), with rare resets.
+(def- counter-samples ((j i64) (m i64) (tv i64) (x i64) (s i64) (tab str) (sb !strbuf)) -> str
+  (if (fx>= j m) (strbuf-to-str sb)
+    (bind ((hi i64) (lo i64) (k i64)) (g/f64-split tab (f64 x) 1074)
+      (let* ((s1 (lcg s)) (s2 (lcg s1)) (u (draw s2))
+             (x2 (if (fx= (fxmod u 500) 0) (fxand (fxshr u 9) 3) (fx+ x (fxand (fxshr u 9) 31)))))
+        (counter-samples (fx+ j 1) m (fx+ tv (gap s1)) x2 s2 tab
+                         (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb tv) lo) hi))))))
+
+;; Appends series i..n-1 (metric, labels, chunk) to sb.
+(def- gen-series ((i i64) (n i64) (m i64) (t0 i64) (tab str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((raw (counter-samples 0 m (fx+ t0 (fx* i 37)) (fx* i 11) (lcg (fx+ 977 (fx* i 7919))) tab (strbuf-new (fx* m 16))))
+           (chunk (chunk-of (ts-of raw 0 m (i64-vec-make m 0)) (bits-of raw 0 m (strbuf-new (fx* m 8)))))
+           (lb (series-labels i))
+           ((s1 !strbuf) (push-lstr sb (if (fx= (fxmod i 10) 9) "process_cpu_seconds_total" "http_requests_total")))
+           ((s2 !strbuf) (push-lstr (push-lstr (strbuf-push-u32! s1 3) "env") (car lb)))
+           ((s3 !strbuf) (push-lstr (push-lstr s2 "host") (cadr lb)))
+           ((s4 !strbuf) (push-lstr (push-lstr s3 "region") (car (cddr lb)))))
+      (gen-series (fx+ i 1) n m t0 tab (push-lstr s4 chunk)))))
+
+;; The arguments after "--" (a binary run with --call), or nil.
+(def- after-dashes ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dashes (cdr xs)))))
+
+;; Writes every fixture file into the directory named by the first argument.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((dir (let ((a (after-dashes (sys-argv)))) (if (pairp a) (car a) (cadr (sys-argv)))))
+         (n 1000000)
+         (tab (g/pow-table))
+         (t0 1700000000000)
+         (raw (gen-samples 0 n t0 512.0 12345 tab (strbuf-new (fx* n 16))))
+         (ts (ts-of raw 0 n (i64-vec-make n 0)))
+         (chunk (chunk-of ts (bits-of raw 0 n (strbuf-new (fx* n 8))))))
+    (write-file (cat dir "/samples.bin") raw)
+    (write-file (cat dir "/chunk.bin") chunk)
+    (write-file (cat dir "/range.txt") (cat (str (i64-vec-ref ts 100000)) " " (str (i64-vec-ref ts 899999)) "\n"))
+    (write-file (cat dir "/series.bin") (gen-series 0 1000 1000 t0 tab (strbuf-push-u32! (strbuf-new 8388608) 1000)))
+    (write-file (cat dir "/query.txt")
+                (cat (str (fx+ t0 300000)) " " (str (fx+ t0 9990000)) " 60000 300000 60000 prod web-\n"))
+    (print (cat "[OK] fixtures in " dir ": " (str (len chunk)) " chunk bytes for " (str n) " samples"))
+    0))

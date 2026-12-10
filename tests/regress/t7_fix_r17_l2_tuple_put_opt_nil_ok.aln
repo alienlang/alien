@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 L-2 positive: values that strictly fit every tuple slot (nil into (? ...) slots, (vec i64) into (vec i64) slots) keep the tuple type.
+
+;; Clears a variable slot of a nullable tuple with nil while preserving the tuple type.
+(def clr ((t0 (tuple (? i64) (? str))) (i i64)) -> (tuple (? i64) (? str)) (put t0 i nil))
+
+;; Updates a variable slot of a homogeneous (vec i64) tuple with a strictly typed (vec i64).
+(def upd ((t0 (tuple (vec i64) (vec i64))) (i i64) (v (vec i64))) -> (tuple (vec i64) (vec i64)) (put t0 i v))
+
+;; Entry point verifying both strictly typed tuple updates.
+(def main () (list (clr (vec 1 "a") 0) (upd (vec (vec 1) (vec 2)) 1 (vec 9))))

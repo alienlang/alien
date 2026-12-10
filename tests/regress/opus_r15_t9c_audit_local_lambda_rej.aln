@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus audit d425534b: the same capture through a lambda parameter.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+(def main () -> i64
+  (funcall (lambda ((max-of__xat_i64 (fn (i64 i64) i64))) (max-of 3 9)) (lambda ((p i64) (q i64)) -> i64 4242)))

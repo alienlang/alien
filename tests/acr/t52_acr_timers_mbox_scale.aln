@@ -1,0 +1,335 @@
+;;; tests/acr/t52_acr_timers_mbox_scale.aln -- Timer heap, selective recv-match and high-core scale gates
+;;; Gate A: 10,000 actors parked in (recv-timeout 30000) while two green ping-pong actors and a native-main echo
+;;;   loop run 50,000 hops each on the same workers; hop latency must stay near the sleeper-free baseline (the
+;;;   per-worker timer min-heap makes an idle or periodic timer check O(1)), staggered 50/100 ms timers must fire
+;;;   on time, and all 10,000 sleepers must wake on a message (exact O(log N) heap unlink) and exit.
+;;; Gate B: 5,000 unmatched mailbox messages (all of them shaped like the awaited reply, so every :when guard runs)
+;;;   plus 200 tagged replies interleaved with bursts of unmatched traffic; the guarded selective receives must stay
+;;;   linear per receive (no per-guard O(N) stash copy), and the unmatched messages must remain in exact FIFO order.
+;;; Gate C: a high-core spawn/lookup/send/monitor/exit + timer storm (run with ALIEN_ACR_WORKERS=16).
+;;; Run: alien --acr --file tests/acr/t52_acr_timers_mbox_scale.aln --bin /tmp/t52 && ALIEN_ACR_WORKERS=4 /tmp/t52
+
+;; Abort with a labelled failure unless cond-ok holds.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t52 FAIL: " label))))
+
+;; Milliseconds elapsed since t0 (a sys-time-ns stamp).
+(def- ms-since ((t0 i64)) -> i64 !io
+  (/ (- (sys-time-ns) t0) 1000000))
+
+;; Sleeper parked in a 30 s timed receive; reports whether a message (not the timeout) woke it, then exits.
+(def- sleeper ((parent pid)) !actors
+  (let ((r (recv-timeout 30000)))
+    (send parent (if (null r) 'sleeper-timeout 'sleeper-woke))))
+
+;; Spawn n sleepers, returning their pids.
+(def- spawn-sleepers ((parent pid) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= n 0)
+    acc
+    (spawn-sleepers parent (fx- n 1) (cons (spawn sleeper (list parent)) acc))))
+
+;; Send msg to every pid in pids.
+(def- send-all ((pids (list pid)) msg) !actors
+  (if (null pids)
+    t
+    (progn
+      (send (car pids) msg)
+      (send-all (cdr pids) msg))))
+
+;; Receive messages until n copies of tag arrived (others are discarded) or to-ms passes without mail; returns
+;; the count of tag messages seen.
+(def- collect ((n i64) tag (to-ms i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-timeout to-ms)))
+      (cond
+        ((null r) acc)
+        ((equal (cdr r) tag) (collect (fx- n 1) tag to-ms (fx+ acc 1)))
+        (t (collect n tag to-ms acc))))))
+
+;; Pong side of a green ping-pong pair: echo hops back until 'stop.
+(def- ponger () !actors
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      nil
+      (progn
+        (send (car m) (cdr m))
+        (ponger)))))
+
+;; Ping side: run hops round trips against pong, then report the elapsed ms to parent.
+(def- pinger ((parent pid) (pong pid) (hops i64)) (!io !actors)
+  (let ((me (self))
+        (t0 (sys-time-ns)))
+    (letrec-loop me pong hops)
+    (send pong 'stop)
+    (send parent (list 'pp-done (ms-since t0)))))
+
+;; Tail-recursive ping loop body.
+(def- letrec-loop ((me pid) (pong pid) (i i64)) !actors
+  (if (fx<= i 0)
+    t
+    (progn
+      (send pong (cons me i))
+      (recv)
+      (letrec-loop me pong (fx- i 1)))))
+
+;; Echo server for native-main round trips: replies to (from . n) with (echo n) until 'stop.
+(def- echo () !actors
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      nil
+      (progn
+        (send (car m) (list 'echo (cdr m)))
+        (echo)))))
+
+;; Native main <-> green echo round trips (each hop leaves the echo's worker idle, the old O(N) scan trigger).
+(def- main-echo-loop ((me pid) (e pid) (i i64)) !actors
+  (if (fx<= i 0)
+    t
+    (progn
+      (send e (cons me i))
+      (recv-match ((list 'echo x) x))
+      (main-echo-loop me e (fx- i 1)))))
+
+;; Run one green ping-pong pair plus a main<->echo loop of hops each; returns (pair-ms main-ms).
+(def- run-hops ((me pid) (hops i64)) (!io !actors)
+  (let* ((pong (spawn ponger nil))
+         (_p (spawn pinger (list me pong hops)))
+         (e (spawn echo nil))
+         (t0 (sys-time-ns))
+         (_m (main-echo-loop me e hops))
+         (main-ms (ms-since t0))
+         (_s (send e 'stop))
+         (r (recv-match ((list 'pp-done ms) ms) ((:after 60000) -1))))
+    (list r main-ms)))
+
+;; Timed actor: sleeps in recv-timeout for ms and reports its measured elapsed ms.
+(def- timed ((parent pid) (ms i64)) (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (r (recv-timeout ms)))
+    (send parent (list 'timed ms (ms-since t0) (null r)))))
+
+;; Spawn n timed actors of ms each.
+(def- spawn-timed ((parent pid) (n i64) (ms i64)) (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn timed (list parent ms))
+      (spawn-timed parent (fx- n 1) ms))))
+
+;; Collect n timed reports, checking each fired by timeout no earlier than its period and within slack ms after;
+;; returns the worst lateness in ms.
+(def- check-timed ((n i64) (slack i64) (worst i64)) -> i64 !actors
+  (if (fx<= n 0)
+    worst
+    (let ((r (recv-match ((list 'timed ms el to) (list ms el to)) ((:after 10000) nil))))
+      (assert-ok "timed report arrived" r)
+      (let ((ms (nth 0 r))
+            (el (nth 1 r)))
+        (assert-ok "timer fired by timeout" (nth 2 r))
+        (assert-ok (cat "timer not early (" (str el) " < " (str ms) ")") (fx>= el ms))
+        (assert-ok (cat "timer on time (" (str el) " ms for " (str ms) ")") (fx<= el (fx+ ms slack)))
+        (check-timed (fx- n 1) slack (if (fx> (fx- el ms) worst) (fx- el ms) worst))))))
+
+;; Timer collector: starts 100 x 50 ms and 100 x 100 ms timed actors on its own worker and reports the worst
+;; lateness to parent (an assertion failure here crashes the collector, so parent sees no report).
+(def- timer-collector ((parent pid) (slack i64)) (!io !actors)
+  (let ((me (self)))
+    (spawn-timed me 100 50)
+    (spawn-timed me 100 100)
+    (send parent (list 'timers-ok (check-timed 200 slack 0)))))
+
+;; Gate A: timer scale.
+(def- gate-timers ((me pid)) (!io !actors)
+  (let* ((hops 50000)
+         (base (run-hops me hops))
+         (sleepers (spawn-sleepers me 10000 nil))
+         ;; Give every sleeper time to start and park on its 30 s deadline.
+         (_w (recv-timeout 300))
+         (_tc (spawn timer-collector (list me 400)))
+         (loaded (run-hops me hops))
+         (worst (recv-match ((list 'timers-ok w) w) ((:after 30000) -1)))
+         (_stop (send-all sleepers 'wake))
+         (woke (collect 10000 'sleeper-woke 20000 0))
+         (bp (nth 0 base))
+         (bm (nth 1 base))
+         (lp (nth 0 loaded))
+         (lm (nth 1 loaded)))
+    (print (cat "gate A: pair " (str bp) " -> " (str lp) " ms, main-echo " (str bm) " -> " (str lm)
+             " ms (50000 hops, 10000 sleepers), worst timer lateness " (str worst) " ms, woke " (str woke)))
+    (assert-ok "ping-pong completed" (and (fx>= bp 0) (fx>= lp 0)))
+    (assert-ok "staggered 50/100 ms timers fired on time" (fx>= worst 0))
+    ;; Under 10,000 sleepers (above acr_tc_cache=1024), pair parks detach TCs instead of taking direct handoff;
+    ;; anchor against max(bp, bm) so the non-handoff baseline stays fair under QEMU while catching O(N) timer scans.
+    (let ((ref (if (fx> bm bp) bm bp)))
+      (assert-ok (cat "pair latency kept (" (str lp) " vs " (str bp) " ms, ref " (str ref) " ms)")
+        (fx<= lp (fx+ (fx* ref 3) 500))))
+    (assert-ok (cat "main-echo latency kept (" (str lm) " vs " (str bm) " ms)") (fx<= lm (fx+ (fx* bm 3) 500)))
+    (assert-ok "all 10000 sleepers woken by message" (fx= woke 10000))))
+
+;; Send n structurally-matching but unwanted replies (ref -1) tagged with sequence numbers from seq.
+(def- send-noise ((to pid) (seq i64) (n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    seq
+    (progn
+      (send to (list 'reply -1 seq))
+      (send-noise to (fx+ seq 1) (fx- n 1)))))
+
+;; Producer: n rounds of a noise burst followed by the round's tagged reply; reports the final noise seq.
+(def- producer ((to pid) (rounds i64) (burst i64) (seq i64) (k i64)) !actors
+  (if (fx>= k rounds)
+    (send to (list 'produced seq))
+    (let ((s2 (send-noise to seq burst)))
+      (send to (list 'reply k (fx* k 7)))
+      (producer to rounds burst s2 (fx+ k 1)))))
+
+;; Selectively receive the tagged reply for each round k (guard on the ref) in order.
+(def- sel-loop ((k i64) (rounds i64)) !actors
+  (if (fx>= k rounds)
+    t
+    (let ((v (recv-match ((list 'reply r v) :when (= r k) v) ((:after 20000) 'timeout))))
+      (assert-ok (cat "selective reply " (str k)) (equal v (fx* k 7)))
+      (sel-loop (fx+ k 1) rounds))))
+
+;; Drain every remaining (reply -1 seq) message, checking seq runs 0, 1, 2, ... in exact FIFO order.
+(def- drain-fifo ((want i64)) -> i64 !actors
+  (let ((r (recv-timeout 0)))
+    (cond
+      ((null r) want)
+      ((and (pairp (cdr r)) (eq (car (cdr r)) 'reply))
+       (assert-ok (cat "FIFO order at " (str want)) (equal (nth 2 (cdr r)) want))
+       (drain-fifo (fx+ want 1)))
+      (t (drain-fifo want)))))
+
+;; Unguarded variant: wait for each (tag k v) past non-matching traffic (one scan of the stash per receive).
+(def- tag-loop ((k i64) (rounds i64)) !actors
+  (if (fx>= k rounds)
+    t
+    (let ((v (recv-match ((list 'tag k2 v) v) ((:after 20000) 'timeout))))
+      (assert-ok (cat "unguarded reply " (str k)) (equal v k))
+      (tag-loop (fx+ k 1) rounds))))
+
+;; Send n non-matching (noise seq) messages.
+(def- send-plain ((to pid) (seq i64) (n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    seq
+    (progn
+      (send to (list 'noise seq))
+      (send-plain to (fx+ seq 1) (fx- n 1)))))
+
+;; Producer for the unguarded variant.
+(def- tag-producer ((to pid) (rounds i64) (seq i64) (k i64)) !actors
+  (if (fx>= k rounds)
+    t
+    (let ((s2 (send-plain to seq 10)))
+      (send to (list 'tag k k))
+      (tag-producer to rounds s2 (fx+ k 1)))))
+
+;; Drain the remaining (noise seq) messages in FIFO order.
+(def- drain-plain ((want i64)) -> i64 !actors
+  (let ((r (recv-timeout 0)))
+    (cond
+      ((null r) want)
+      (t
+       (assert-ok (cat "plain FIFO order at " (str want)) (equal (nth 1 (cdr r)) want))
+       (drain-plain (fx+ want 1))))))
+
+;; Guard that itself receives: the nested recv must see the skipped messages first (stock semantics).
+(def- nested-pick () !actors
+  (let ((r (recv-timeout 0)))
+    (if (null r) -1 (nth 1 (cdr r)))))
+
+;; Gate B: selective receive scale and FIFO order.
+(def- gate-mbox ((me pid)) (!io !actors)
+  (let* ((s0 (send-noise me 0 5000))
+         (rounds 200)
+         (_p (spawn producer (list me rounds 10 s0 0)))
+         (t0 (sys-time-ns))
+         (_s (sel-loop 0 rounds))
+         (sel-ms (ms-since t0))
+         (fin (recv-match ((list 'produced s) s) ((:after 20000) -1)))
+         (left (drain-fifo 0))
+         (p0 (send-plain me 0 5000))
+         (_tp (spawn tag-producer (list me rounds p0 0)))
+         (t1 (sys-time-ns))
+         (_t (tag-loop 0 rounds))
+         (tag-ms (ms-since t1))
+         (left2 (drain-plain 0)))
+    (print (cat "gate B: 200 guarded selective receives over 5000+2000 unmatched in " (str sel-ms)
+             " ms; unguarded " (str tag-ms) " ms; FIFO " (str left) "/" (str left2)))
+    (assert-ok "all unmatched replies kept in FIFO order" (and (fx= fin 7000) (fx= left 7000)))
+    (assert-ok "all unmatched noise kept in FIFO order" (fx= left2 7000))
+    (assert-ok (cat "guarded selective receive stays linear (" (str sel-ms) " ms)") (fx< sel-ms 3000))
+    (assert-ok (cat "unguarded selective receive stays linear (" (str tag-ms) " ms)") (fx< tag-ms 3000))
+    ;; Nested receive inside a guard sees the full mailbox view in arrival order (skipped messages first).
+    (send me (list 'n 1))
+    (send me (list 'n 2))
+    (send me (list 'want 3))
+    (let ((got (recv-match ((list 'want x) :when (= (nested-pick) 1) x) ((:after 1000) 'timeout)))
+          (rest (recv-timeout 0)))
+      (assert-ok "guard nested recv consumed the first skipped message" (equal got 3))
+      (assert-ok "remaining message after nested guard recv" (equal (cdr rest) (list 'n 2)))
+      (assert-ok "mailbox empty after nested guard check" (null (recv-timeout 0))))))
+
+;; Storm worker: monitors a random earlier peer, pings it, waits briefly on a timer, and exits.
+(def- storm-worker ((parent pid) (peer pid) (i i64)) !actors
+  (monitor peer)
+  (send peer (list 'hello i))
+  (recv-timeout (fx+ 1 (fxand i 7)))
+  (send parent 'storm-done))
+
+;; Spawner: spawns n storm workers chained to their predecessor, then reports.
+(def- storm-spawner ((parent pid) (prev pid) (n i64)) !actors
+  (if (fx<= n 0)
+    (send parent 'spawner-done)
+    (let ((p (spawn storm-worker (list parent prev n))))
+      (storm-spawner parent p (fx- n 1)))))
+
+;; Start k storm spawners of n workers each.
+(def- start-spawners ((me pid) (k i64) (n i64)) !actors
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn storm-spawner (list me me n))
+      (start-spawners me (fx- k 1) n))))
+
+;; Count spawner-done and storm-done reports until n arrived in total (or 30 s pass without mail), ignoring the
+;; hello and down messages main receives as the head of every chain.
+(def- collect-storm ((n i64) (sp i64) (dn i64)) !actors
+  (if (fx<= n 0)
+    (list sp dn)
+    (let ((r (recv-timeout 30000)))
+      (cond
+        ((null r) (list sp dn))
+        ((eq (cdr r) 'spawner-done) (collect-storm (fx- n 1) (fx+ sp 1) dn))
+        ((eq (cdr r) 'storm-done) (collect-storm (fx- n 1) sp (fx+ dn 1)))
+        (t (collect-storm n sp dn))))))
+
+;; Gate C: concurrent spawn/lookup/send/monitor/exit + timer storm from 16 spawners.
+(def- gate-storm ((me pid)) (!io !actors)
+  (let* ((k 16)
+         (n 500)
+         (t0 (sys-time-ns))
+         (_s (start-spawners me k n))
+         (counts (collect-storm (fx+ k (fx* k n)) 0 0))
+         (spawners (nth 0 counts))
+         (done (nth 1 counts)))
+    ;; Drain hello / down messages addressed to main from first-in-chain workers.
+    (drain-any)
+    (print (cat "gate C: " (str done) " storm actors from " (str spawners) " spawners in " (str (ms-since t0)) " ms"))
+    (assert-ok "all spawners finished" (fx= spawners k))
+    (assert-ok "all storm actors finished" (fx= done (fx* k n)))))
+
+;; Discard everything left in the mailbox.
+(def- drain-any () !actors
+  (if (null (recv-timeout 50)) t (drain-any)))
+
+;; Entry point running gates A, B and C.
+(def xa-cli-main () (!io !actors)
+  (let ((me (self)))
+    (gate-mbox me)
+    (gate-timers me)
+    (gate-storm me)
+    (print "PASS t52_acr_timers_mbox_scale")))

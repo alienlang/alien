@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-13 review: the private library entry points lib/result.aln calls exist in every mode, alien-eval included.
+(def main ()
+  (let ((pv (pvec-push (pvec-empty) 9)))
+    (list (xa-pvec-len pv) (xa-pvec-ref pv 0) (xa-pvec-ok-p pv) (xa-pvec-ok-p (vec 1))
+          (vec-ref (xa-std-parse-lisp-try "(1 2)") 0))))

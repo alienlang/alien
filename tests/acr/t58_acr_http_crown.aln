@@ -1,0 +1,609 @@
+;;; tests/acr/t58_acr_http_crown.aln -- Regression suite for the keep-alive reactor fast paths
+;;; Exercises:
+;;;   1. Drain tokens: a short read followed by data plus FIN, or by a late second segment, from green actors and
+;;;      native main (EOF and data must arrive at once, never after the read timeout)
+;;;   2. Relative read timeouts resolved by the home shard: never early, bounded late, also under a busy worker
+;;;   3. Datagram handles never skip a receive after a short read (two queued datagrams both arrive)
+;;;   4. The per-connection response wire cache: identical keep-alive requests whose handler changes status or body
+;;;      every time must each get their own framing
+;;;   5. Multi-acceptor servers (shared listener and :reuseport t SO_REUSEPORT groups): port 0 ephemeral bind,
+;;;      concurrent keep-alive clients, RFC 9112 edge cases on every listener, and a clean stop that kills every
+;;;      acceptor, the supervisor and reaper, closes live connections, frees the port and leaks no descriptor
+;;;   6. acr-http-stop racing a flood of fresh TCP connects (shared listener and SO_REUSEPORT): every accepted socket
+;;;      is served or closed, so the process descriptor count returns to its baseline after each of 24 rounds
+;;; Run: alien --acr --lib-dir lib --file tests/acr/t58_acr_http_crown.aln --bin /tmp/t58 && /tmp/t58
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_tls :as tls)
+(import acr_supervisor :as sup)
+
+;; Abort with a clear label when cond-ok is false.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t58 FAIL: " label))))
+
+;; Milliseconds elapsed since monotonic start-ns.
+(def- elapsed-ms (start-ns) !io
+  (/ (- (sys-time-ns) start-ns) 1000000))
+
+;; Server side of one EOF round: accept, write a short reply, optionally pause, then close.
+(def- eof-server (lfd pause-ms) (!io !actors)
+  (let ((c (net/acr-tcp-accept lfd 5000)))
+    (assert-ok "eof-accept" (not (null c)))
+    (net/acr-tcp-write c "reply" 2000)
+    (if (> pause-ms 0) (recv-timeout pause-ms) nil)
+    (net/acr-tcp-close c)
+    'ok))
+
+;; Read until EOF, failing if any read times out; returns the concatenated payload.
+(def- read-to-eof (fd acc) !io
+  (let ((rd (net/acr-tcp-read fd 4096 3000)))
+    (assert-ok "read-to-eof timed out (lost FIN edge)" (not (null rd)))
+    (if (= (len rd) 0)
+      acc
+      (read-to-eof fd (cat acc rd)))))
+
+;; One client round against a fresh server actor: the reply then EOF must arrive well before the timeout.
+(def- eof-round (lfd port pause-ms) (!io !actors)
+  (spawn (lambda () (eof-server lfd pause-ms)) nil)
+  (let* ((fd (net/acr-tcp-connect "127.0.0.1" port 3000))
+         (t0 (sys-time-ns))
+         (got (read-to-eof fd "")))
+    (net/acr-tcp-close fd)
+    (assert-ok "eof-payload" (equal got "reply"))
+    (assert-ok "eof-latency" (< (elapsed-ms t0) 1500))
+    t))
+
+;; Run n EOF rounds, alternating an immediate close with a short pause before the FIN.
+(def- eof-rounds (lfd port n) (!io !actors)
+  (if (<= n 0)
+    t
+    (progn
+      (eof-round lfd port (if (= (mod n 3) 0) 2 0))
+      (eof-rounds lfd port (- n 1)))))
+
+;; Server of the split round: two segments 40 ms apart (the first after 20 ms), then FIN.
+(def- split-server (lfd) (!io !actors)
+  (let ((c (net/acr-tcp-accept lfd 5000)))
+    (recv-timeout 20)
+    (net/acr-tcp-write c "first" 2000)
+    (recv-timeout 40)
+    (net/acr-tcp-write c "second" 2000)
+    (recv-timeout 5)
+    (net/acr-tcp-close c)
+    'ok))
+
+;; A short read followed by a late segment must return that segment, not nil (no stale deadline after a token).
+;; Odd rounds register the socket with a read that times out, then let the first segment arrive (its edge is
+;; cached with no waiter) before reading, so the next blocking read returns from its park at once and must then
+;; wait out the second segment under its full timeout.
+(def- split-rounds (lfd port n) (!io !actors)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda () (split-server lfd)) nil)
+      (let* ((fd (net/acr-tcp-connect "127.0.0.1" port 3000))
+             (_reg (if (= (mod n 2) 1) (assert-ok "split-early-read" (null (net/acr-tcp-read fd 1 5))) nil))
+             (_nap (if (= (mod n 2) 1) (recv-timeout 40) nil))
+             (got (read-to-eof fd "")))
+        (net/acr-tcp-close fd)
+        (assert-ok "split-payload" (equal got "firstsecond")))
+      (split-rounds lfd port (- n 1)))))
+
+;; Poll fd with zero-timeout reads until data arrives (or deadline-ns passes), so the data is usually taken
+;; before the poller that sleeps on fd's shard has dispatched its edge.
+(def- spin-read (fd deadline-ns) !io
+  (let ((rd (net/acr-tcp-read fd 4096 0)))
+    (cond
+      ((and (not (null rd)) (> (len rd) 0)) rd)
+      ((> (sys-time-ns) deadline-ns) "")
+      (t (spin-read fd deadline-ns)))))
+
+;; Busy-wait without yielding until deadline-ns.
+(def- spin-until (deadline-ns) !io
+  (if (> (sys-time-ns) deadline-ns) t (spin-until deadline-ns)))
+
+;; Register the socket with a read that times out, take the first segment ahead of its edge dispatch, let that dispatch land (moving the readiness epoch past the
+;; drain token), then block for the second segment: the read must keep its full timeout, not return nil.
+(def- race-rounds (lfd port n) (!io !actors)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda () (split-server lfd)) nil)
+      (let* ((fd (net/acr-tcp-connect "127.0.0.1" port 3000))
+             (_reg (assert-ok "race-early-read" (null (net/acr-tcp-read fd 1 5))))
+             (first (spin-read fd (+ (sys-time-ns) 2000000000)))
+             (_spin (spin-until (+ (sys-time-ns) 2000000)))
+             (rest (read-to-eof fd "")))
+        (net/acr-tcp-close fd)
+        (assert-ok "race-payload" (equal (cat first rest) "firstsecond")))
+      (race-rounds lfd port (- n 1)))))
+
+;; Green-actor client running eof-rounds and split-rounds, reporting back to parent.
+(def- green-client (parent lfd port) (!io !actors)
+  (eof-rounds lfd port 60)
+  (split-rounds lfd port 6)
+  (send parent 'green-done))
+
+;; Busy actor spinning on pure work for ms milliseconds so its worker is saturated.
+(def- busy-loop (deadline-ns acc) !io
+  (if (> (sys-time-ns) deadline-ns)
+    acc
+    (busy-loop deadline-ns (+ acc 1))))
+
+;; Idle reader: a read with a 150 ms timeout on a silent socket, reporting the elapsed time.
+(def- timeout-reader (parent fd) (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (rd (net/acr-tcp-read fd 64 150)))
+    (send parent (list 'timed (null rd) (elapsed-ms t0)))))
+
+;; Relative timeouts must never fire early and must not overshoot by much, idle or behind a busy actor.
+(def- check-timeouts (lfd port) (!io !actors)
+  (let* ((holder (spawn (lambda () (let ((c (net/acr-tcp-accept lfd 5000))) (recv-timeout 2000) (net/acr-tcp-close c))) nil))
+         (fd (net/acr-tcp-connect "127.0.0.1" port 3000))
+         (me (self)))
+    (assert-ok "timeout-connect" (not (null fd)))
+    ;; Native main.
+    (let* ((t0 (sys-time-ns))
+           (rd (net/acr-tcp-read fd 64 150))
+           (ms (elapsed-ms t0)))
+      (assert-ok "native timeout returned data" (null rd))
+      (assert-ok "native timeout early" (>= ms 149))
+      (assert-ok "native timeout late" (< ms 1200)))
+    ;; Green actor, idle.
+    (spawn (lambda () (timeout-reader me fd)) nil)
+    (let ((m (cdr (recv-timeout 3000))))
+      (assert-ok "green timeout reply" (pairp m))
+      (assert-ok "green timeout returned data" (nth 1 m))
+      (assert-ok "green timeout early" (>= (nth 2 m) 149))
+      (assert-ok "green timeout late" (< (nth 2 m) 1200)))
+    ;; Green actor behind busy actors on every worker.
+    (spawn (lambda () (busy-loop (+ (sys-time-ns) 400000000) 0)) nil)
+    (spawn (lambda () (busy-loop (+ (sys-time-ns) 400000000) 0)) nil)
+    (spawn (lambda () (busy-loop (+ (sys-time-ns) 400000000) 0)) nil)
+    (spawn (lambda () (busy-loop (+ (sys-time-ns) 400000000) 0)) nil)
+    (spawn (lambda () (timeout-reader me fd)) nil)
+    (let ((m (cdr (recv-timeout 3000))))
+      (assert-ok "busy timeout reply" (pairp m))
+      (assert-ok "busy timeout returned data" (nth 1 m))
+      (assert-ok "busy timeout early" (>= (nth 2 m) 149))
+      (assert-ok "busy timeout late" (< (nth 2 m) 1500)))
+    (net/acr-tcp-close fd)
+    t))
+
+;; Two datagrams queued before the first receive must both be delivered without waiting for the timeout.
+(def- check-datagrams () (!io !actors)
+  (let* ((a (net/acr-udp-bind "127.0.0.1" 0))
+         (tx (net/acr-udp-bind "127.0.0.1" 0)))
+    (assert-ok "udp-bind" (and (pairp a) (pairp tx)))
+    (net/acr-udp-send-to (car tx) "127.0.0.1" (cdr a) "d1" 500)
+    (net/acr-udp-send-to (car tx) "127.0.0.1" (cdr a) "d2" 500)
+    (recv-timeout 20)
+    (let* ((t0 (sys-time-ns))
+           (r1 (net/acr-udp-recv-from (car a) 64 2000))
+           (r2 (net/acr-udp-recv-from (car a) 64 2000)))
+      (assert-ok "udp-first" (and (pairp r1) (equal (car r1) "d1")))
+      (assert-ok "udp-second" (and (pairp r2) (equal (car r2) "d2")))
+      (assert-ok "udp-latency" (< (elapsed-ms t0) 1000)))
+    (net/acr-udp-close (car a))
+    (net/acr-udp-close (car tx))
+    t))
+
+;; Counter actor handing out 0, 1, 2, ... so a pure handler can vary its response per request.
+(def- counter-loop (n) !actors
+  (let ((m (recv)))
+    (send m n)
+    (counter-loop (+ n 1))))
+
+;; Fetch the next counter value.
+(def- next-count (counter) !actors
+  (send counter (self))
+  (recv))
+
+;; Read one framed response (headers plus content-length body) from fd, returning (status-line body rest).
+(def- read-response (fd buf) !io
+  (if (< (string-find buf "\r\n\r\n" 0) 0)
+    (let ((chunk (net/acr-tcp-read fd 4096 3000)))
+      (assert-ok "response-chunk" (and (not (null chunk)) (> (len chunk) 0)))
+      (read-response fd (cat buf chunk)))
+    (let* ((sep (string-find buf "\r\n\r\n" 0))
+           (hdrs (sub buf 0 sep))
+           (ci (string-find hdrs "content-length: " 0))
+           (eol (string-find hdrs "\r\n" ci))
+           (cl (int (sub hdrs (+ ci 16) (if (< eol 0) (len hdrs) eol))))
+           (have (sub buf (+ sep 4) (len buf))))
+      (if (< (len have) cl)
+        (let ((chunk (net/acr-tcp-read fd 4096 3000)))
+          (assert-ok "body-chunk" (and (not (null chunk)) (> (len chunk) 0)))
+          (read-response fd (cat buf chunk)))
+        (list (sub hdrs 0 (string-find hdrs "\r\n" 0)) (sub have 0 cl) (sub have cl (len have)))))))
+
+;; Send the same request wire k times on one keep-alive connection, checking each response against expect-fn.
+(def- ka-loop (fd wire buf i k expect-fn) (!io !dyn)
+  (if (>= i k)
+    t
+    (progn
+      (net/acr-tcp-write fd wire 2000)
+      (let ((r (read-response fd buf)))
+        (assert-ok (cat "wire-cache response " (str i)) (funcall expect-fn i (nth 0 r) (nth 1 r)))
+        (ka-loop fd wire (nth 2 r) (+ i 1) k expect-fn)))))
+
+;; Identical keep-alive requests must never reuse framing across a status or body change.
+(def- check-wire-cache () (!io !actors !dyn)
+  (let* ((counter (spawn (lambda () (counter-loop 0)) nil))
+         (flip (lambda (req) (if (= (mod (next-count counter) 2) 0)
+                               (http/acr-http-text 200 "same")
+                               (http/acr-http-text 404 "same"))))
+         (fresh (lambda (req) (http/acr-http-text 200 (cat "n=" (str (next-count counter))))))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/flip" flip) (list "GET" "/fresh" fresh)))
+                (map)))
+         (port (http/acr-http-port srv))
+         (fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (assert-ok "wire-cache connect" (not (null fd)))
+    (ka-loop fd "GET /flip HTTP/1.1\r\nHost: x\r\n\r\n" "" 0 12
+      (lambda (i line body)
+        (and (equal body "same")
+             (equal line (if (= (mod i 2) 0) "HTTP/1.1 200 OK" "HTTP/1.1 404 Not Found")))))
+    (ka-loop fd "GET /fresh HTTP/1.1\r\nHost: x\r\n\r\n" "" 0 12
+      (lambda (i line body)
+        (and (equal line "HTTP/1.1 200 OK") (equal body (cat "n=" (str (+ i 12)))))))
+    (net/acr-tcp-close fd)
+    (http/acr-http-stop srv)
+    t))
+
+;; Number of open file descriptors in this process.
+(def- open-fd-count () !fs-ro
+  (len (sys-readdir "/proc/self/fd")))
+
+;; Wait for a 'down of pid within ms, returning t when it arrived (a dead pid reports at once).
+(def- await-down (pid ms) (!io !actors)
+  (monitor pid)
+  (recv-match
+    ((list 'down p _) :when (equal p pid) t)
+    ((:after ms) nil)))
+
+;; Wait for every pid in pids to be down.
+(def- all-down (pids) (!io !actors)
+  (if (null pids) t (and (await-down (car pids) 3000) (all-down (cdr pids)))))
+
+;; Pids of a supervisor child summary ((id pid) ...).
+(def- summary-pids (items)
+  (if (null items) nil (cons (car (cdr (car items))) (summary-pids (cdr items)))))
+
+;; True when no element of xs repeats.
+(def- distinct-p (xs)
+  (or (null xs) (and (not (member (car xs) (cdr xs))) (distinct-p (cdr xs)))))
+
+;; s repeated n times.
+(def- repeat-str (s n)
+  (if (<= n 0) "" (cat s (repeat-str s (- n 1)))))
+
+;; Child pids reported by the server's supervisor.
+(def- acceptor-pids (srv) (!io !actors)
+  (send (get srv ':sup) (list 'which-children (self)))
+  (summary-pids (recv-match
+                  ((list 'children items) items)
+                  ((:after 3000) nil))))
+
+;; Send wire on a fresh connection and return everything the server writes before closing it.
+(def- exchange-to-eof (port wire) (!io !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (assert-ok "exchange connect" (not (null fd)))
+    (net/acr-tcp-write fd wire 2000)
+    (let ((got (read-to-eof fd "")))
+      (net/acr-tcp-close fd)
+      got)))
+
+;; Status line of a raw response wire.
+(def- status-of (wire)
+  (let ((eol (string-find wire "\r\n" 0)))
+    (if (< eol 0) wire (sub wire 0 eol))))
+
+;; Count of occurrences of needle in hay from i.
+(def- count-of (hay needle i acc)
+  (let ((j (string-find hay needle i)))
+    (if (< j 0) acc (count-of hay needle (+ j (len needle)) (+ acc 1)))))
+
+;; One keep-alive client: k sequential GETs on one connection, each answered 200 with the shared body.
+(def- ka-client (parent port k) (!io !actors !dyn)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (if (null fd)
+      (send parent 'client-failed)
+      (progn
+        (ka-loop fd "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" "" 0 k
+          (lambda (i line body) (and (equal line "HTTP/1.1 200 OK") (equal body "mx"))))
+        (net/acr-tcp-close fd)
+        (send parent 'client-done)))))
+
+;; Spawn n keep-alive clients of k requests each, all reporting to parent.
+(def- spawn-clients (parent port n k) (!io !actors !dyn)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda () (ka-client parent port k)) nil)
+      (spawn-clients parent port (- n 1) k))))
+
+;; Collect n client completion messages, failing on any failure or timeout.
+(def- await-clients (n) (!io !actors)
+  (if (<= n 0)
+    t
+    (let ((m (recv-timeout 20000)))
+      (assert-ok "multi client finished" (and (pairp m) (eq (cdr m) 'client-done)))
+      (await-clients (- n 1)))))
+
+;; RFC 9112 framing must hold on every acceptor: each check opens its own connection, so the kernel spreads
+;; them over the whole SO_REUSEPORT group.
+(def- check-rfc-edges (port rounds) (!io !actors)
+  (if (<= rounds 0)
+    t
+    (let ((pipe (exchange-to-eof port (cat "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n"
+                                           "HEAD /mx HTTP/1.1\r\nHost: x\r\n\r\n"
+                                           "GET /mx HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "pipelined three responses" (= (count-of pipe "HTTP/1.1 200 OK\r\n" 0 0) 3))
+      (assert-ok "pipelined HEAD omits body" (= (count-of pipe "\r\n\r\nmx" 0 0) 2))
+      (assert-ok "pipelined close honoured" (>= (string-find pipe "connection: close\r\n" 0) 0))
+      (assert-ok "missing Host is 400"
+        (equal (status-of (exchange-to-eof port "GET /mx HTTP/1.1\r\n\r\n")) "HTTP/1.1 400 Bad Request"))
+      (assert-ok "TE plus CL is 400"
+        (equal (status-of (exchange-to-eof port (cat "POST /mx HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                                                     "Content-Length: 3\r\n\r\nabc")))
+               "HTTP/1.1 400 Bad Request"))
+      (assert-ok "bare LF header is 400"
+        (equal (status-of (exchange-to-eof port "GET /mx HTTP/1.1\r\nHost: x\nX: y\r\n\r\n")) "HTTP/1.1 400 Bad Request"))
+      (assert-ok "oversized head is 431"
+        (equal (status-of (exchange-to-eof port (cat "GET /mx HTTP/1.1\r\nHost: x\r\nX: " (repeat-str "a" 2048) "\r\n\r\n")))
+               "HTTP/1.1 431 Request Header Fields Too Large"))
+      (let ((h10 (exchange-to-eof port "GET /mx HTTP/1.0\r\n\r\n")))
+        (assert-ok "HTTP/1.0 served then closed"
+          (and (equal (status-of h10) "HTTP/1.1 200 OK") (>= (string-find h10 "connection: close\r\n" 0) 0))))
+      (check-rfc-edges port (- rounds 1)))))
+
+;; A server with n acceptors (SO_REUSEPORT group when reuseport) on an ephemeral port: concurrent keep-alive
+;; clients, RFC edge cases, the keep-alive cap, then a stop that leaves no actor, listener or descriptor behind.
+(def- check-multi-acceptor (n reuseport) (!io !actors !dyn !fs-ro)
+  (let* ((fds0 (open-fd-count))
+         (calls (spawn (lambda () (counter-loop 0)) nil))
+         (handler (lambda (req) (progn (next-count calls) (http/acr-http-text 200 "mx"))))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "*" "/mx" handler)))
+                (map ':acceptors n ':reuseport reuseport ':max-keep-alive-requests 50 ':max-header-bytes 1024)))
+         (_up (assert-ok "multi start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (lfds (if (and (mapp srv) (has srv ':listeners)) (get srv ':listeners) nil))
+         (accs (acceptor-pids srv))
+         (me (self)))
+    (assert-ok "multi ephemeral port" (and (> port 0) (< port 65536)))
+    (assert-ok "multi listener count" (= (len lfds) (if reuseport n 1)))
+    (assert-ok "multi listeners distinct" (distinct-p lfds))
+    (assert-ok "multi acceptor count" (= (len accs) n))
+    (assert-ok "multi port held exclusively" (null (net/acr-tcp-listen-opt port)))
+    (assert-ok "multi no foreign reuseport join" (or reuseport (null (net/acr-tcp-listen-reuseport-opt port))))
+    ;; 24 concurrent clients of 30 requests each: every request runs the handler.
+    (spawn-clients me port 24 30)
+    (await-clients 24)
+    (assert-ok "handler ran on every request" (= (next-count calls) 720))
+    (check-rfc-edges port 3)
+    ;; The keep-alive cap closes the connection after its 50th response.
+    (let ((capped (exchange-to-eof port (repeat-str "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 60))))
+      (assert-ok "keep-alive cap response count" (= (count-of capped "HTTP/1.1 200 OK\r\n" 0 0) 50))
+      (assert-ok "keep-alive cap closes last" (= (count-of capped "connection: close\r\n" 0 0) 1)))
+    ;; Stop with an idle keep-alive connection open: the server must close it and every actor must exit.
+    (let ((idle (net/acr-tcp-connect "127.0.0.1" port 3000)))
+      (assert-ok "idle connect" (not (null idle)))
+      (net/acr-tcp-write idle "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 2000)
+      (assert-ok "idle first response" (equal (nth 1 (read-response idle "")) "mx"))
+      (assert-ok "multi stop" (http/acr-http-stop srv))
+      (let ((rd (net/acr-tcp-read idle 64 3000)))
+        (assert-ok "stop closes live connection" (and (not (null rd)) (= (len rd) 0))))
+      (net/acr-tcp-close idle))
+    (assert-ok "acceptors exited" (all-down accs))
+    (assert-ok "supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
+    (assert-ok "stopped server refuses" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+    ;; An exclusive bind succeeds only once every listener of the group is closed.
+    (let ((again (net/acr-tcp-listen port)))
+      (assert-ok "port released" (not (null again)))
+      (net/acr-tcp-close (car again)))
+    (sup/exit-actor calls (quote kill))
+    (assert-ok "counter exited" (await-down calls 3000))
+    (assert-ok "no descriptor leak" (<= (open-fd-count) fds0))
+    t))
+
+;; Stop-race flood client: connect and close back to back (sending a request on every third connection) until a
+;; connect fails because the stopped server refuses, or deadline-ns passes; then report the connection count.
+;; Its first attempt also reports 'flood-up, so the stop never precedes the flood.
+(def- flood-client (parent port deadline-ns n) (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 500)))
+    (if (= n 0) (send parent (list 'flood-up)) nil)
+    (if (or (null fd) (> (sys-time-ns) deadline-ns))
+      (progn
+        (if (null fd) nil (net/acr-tcp-close fd))
+        (send parent (list 'flood-done n)))
+      (progn
+        (if (= (mod n 3) 0) (net/acr-tcp-write fd "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 500) nil)
+        (net/acr-tcp-close fd)
+        (flood-client parent port deadline-ns (+ n 1))))))
+
+;; Collect k flood-done reports, returning the total number of connections made.
+(def- await-floods (k acc) (!io !actors)
+  (if (<= k 0)
+    acc
+    (recv-match
+      ((list 'flood-done n) (await-floods (- k 1) (+ acc n)))
+      ((:after 15000) (assert-ok "stop-race flood client finished" nil)))))
+
+;; Wait until k flood clients have each made their first connection attempt.
+(def- await-flood-up (k) (!io !actors)
+  (if (<= k 0)
+    t
+    (recv-match
+      ((list 'flood-up) (await-flood-up (- k 1)))
+      ((:after 15000) (assert-ok "stop-race flood client connected" nil)))))
+
+;; Sleep ms milliseconds without consuming any queued message.
+(def- nap-ms (ms) (!io !actors)
+  (recv-match
+    ((list 'never-sent-nap-marker) t)
+    ((:after ms) t)))
+
+;; One stop race: 6 flood clients hammer a 4-acceptor server, which is stopped delay-ms after every client has
+;; connected, while connects keep landing in its accept queues. Every actor of the server must exit and no descriptor may outlive the round.
+(def- stop-race-round (delay-ms reuseport) (!io !actors !dyn !fs-ro)
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/mx" (lambda (req) (http/acr-http-text 200 "mx")))))
+                (map ':acceptors 4 ':reuseport reuseport)))
+         (_up (assert-ok "stop-race start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (accs (acceptor-pids srv))
+         (me (self))
+         (deadline (+ (sys-time-ns) 5000000000)))
+    (assert-ok "stop-race acceptor count" (= (len accs) 4))
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (await-flood-up 6)
+    (nap-ms delay-ms)
+    (assert-ok "stop-race stop" (http/acr-http-stop srv))
+    (let ((made (await-floods 6 0)))
+      (assert-ok "stop-race flood connected" (> made 0)))
+    (assert-ok "stop-race acceptors exited" (all-down accs))
+    (assert-ok "stop-race supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
+    (let ((fds1 (open-fd-count)))
+      (assert-ok (cat "stop-race descriptor leak: " (str fds0) " -> " (str fds1)) (<= fds1 fds0)))
+    t))
+
+;; Run stop races with stop delays cycling over 1..8 ms, alternating shared-listener and SO_REUSEPORT servers.
+(def- stop-race-rounds (n) (!io !actors !dyn !fs-ro)
+  (if (<= n 0)
+    t
+    (progn
+      (stop-race-round (+ 1 (mod n 8)) (= (mod n 2) 0))
+      (stop-race-rounds (- n 1)))))
+
+;; Assert no stale stop-protocol notices remain in the caller's mailbox after acr-http-stop returns.
+(def- assert-no-stale-stop-msgs (label) (!io !actors)
+  (let ((stale (recv-match
+                 ((list 'reaper-drained _) 'reaper-drained)
+                 ((list 'sup-stopped _) 'sup-stopped)
+                 ((list 'reaper-stopped _) 'reaper-stopped)
+                 ((list 'down _ _) 'down)
+                 ((:after 0) nil))))
+    (assert-ok (cat label ": stale stop notice " (str stale)) (null stale))))
+
+;; Spawn n concurrent stoppers on srv and wait for all n to complete with zero stale notices.
+(def- spawn-stoppers (srv me n) (!io !actors !dyn)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda ()
+               (assert-ok "peer stop ok" (http/acr-http-stop srv))
+               (assert-no-stale-stop-msgs "peer stop")
+               (send me (list 'peer-stop-done)))
+             nil)
+      (spawn-stoppers srv me (- n 1)))))
+
+;; Collect n peer-stop-done completions within timeout-ms.
+(def- await-stoppers (n timeout-ms) (!io !actors)
+  (if (<= n 0)
+    t
+    (progn
+      (assert-ok "concurrent stopper finished"
+        (recv-match
+          ((list 'peer-stop-done) t)
+          ((:after timeout-ms) nil)))
+      (await-stoppers (- n 1) timeout-ms))))
+
+;; Concurrent and sequential double acr-http-stop (HTTP and HTTPS) must complete promptly (no 10s-15s hang),
+;; leave zero stale mailbox messages, and leak zero descriptors.
+(def- check-double-stop () (!io !actors !dyn !fs-ro)
+  ;; 1. HTTP sequential double stop
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+                (map ':acceptors 2)))
+         (_up (assert-ok "seq double-stop start" (mapp srv))))
+    (assert-ok "seq double-stop first" (http/acr-http-stop srv))
+    (assert-no-stale-stop-msgs "seq double-stop first")
+    (let ((t0 (sys-time-ns)))
+      (assert-ok "seq double-stop second" (http/acr-http-stop srv))
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "seq double-stop fast (" (str ms) " ms)") (< ms 250))))
+    (assert-no-stale-stop-msgs "seq double-stop second")
+    (assert-ok "seq double-stop no fd leak" (<= (open-fd-count) fds0)))
+  ;; 2. HTTP 8-way concurrent stop under active connect flood
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+                (map ':acceptors 4)))
+         (_up (assert-ok "conc double-stop start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (me (self))
+         (dl (+ (sys-time-ns) 5000000000)))
+    (spawn (lambda () (flood-client me port dl 0)) nil)
+    (spawn (lambda () (flood-client me port dl 0)) nil)
+    (await-flood-up 2)
+    (nap-ms 2)
+    (let ((t0 (sys-time-ns)))
+      (spawn-stoppers srv me 7)
+      (assert-ok "conc double-stop self" (http/acr-http-stop srv))
+      (await-stoppers 7 2000)
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "conc 8-way double-stop fast (" (str ms) " ms)") (< ms 1000))))
+    (assert-no-stale-stop-msgs "conc double-stop self")
+    (assert-ok "conc double-stop flood connected" (> (await-floods 2 0) 0))
+    (assert-ok "conc double-stop no fd leak" (<= (open-fd-count) fds0)))
+  ;; 3. HTTPS sequential double stop and 4-way concurrent stop
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (routes (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+         (fds0 (open-fd-count))
+         (srv1 (http/acr-https-serve-routes 0 routes (car cp) (cdr cp)))
+         (_u1 (assert-ok "https seq double-stop start" (mapp srv1))))
+    (assert-ok "https seq double-stop first" (http/acr-http-stop srv1))
+    (assert-no-stale-stop-msgs "https seq double-stop first")
+    (let ((t0 (sys-time-ns)))
+      (assert-ok "https seq double-stop second" (http/acr-http-stop srv1))
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "https seq double-stop fast (" (str ms) " ms)") (< ms 250))))
+    (assert-no-stale-stop-msgs "https seq double-stop second")
+    (assert-ok "https seq double-stop no fd leak" (<= (open-fd-count) fds0))
+    (let* ((fds1 (open-fd-count))
+           (srv2 (http/acr-https-serve-routes 0 routes (car cp) (cdr cp)))
+           (_u2 (assert-ok "https conc stop start" (mapp srv2)))
+           (me (self))
+           (t0 (sys-time-ns)))
+      (spawn-stoppers srv2 me 3)
+      (assert-ok "https conc stop self" (http/acr-http-stop srv2))
+      (await-stoppers 3 2000)
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "https conc 4-way stop fast (" (str ms) " ms)") (< ms 1000)))
+      (assert-no-stale-stop-msgs "https conc stop self")
+      (assert-ok "https conc stop no fd leak" (<= (open-fd-count) fds1))
+      t)))
+
+;; Run every regression phase.
+(def xa-cli-main () (!io !actors !dyn !fs-ro)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (port (cdr lp))
+         (me (self)))
+    (assert-ok "listen" (not (null lfd)))
+    (eof-rounds lfd port 60)
+    (split-rounds lfd port 6)
+    (race-rounds lfd port 12)
+    (spawn (lambda () (green-client me lfd port)) nil)
+    (let ((gm (recv-timeout 60000)))
+      (assert-ok "green client done" (and (pairp gm) (eq (cdr gm) 'green-done))))
+    (check-timeouts lfd port)
+    (check-datagrams)
+    (check-wire-cache)
+    (check-multi-acceptor 4 t)
+    (check-multi-acceptor 4 nil)
+    (check-multi-acceptor 1 t)
+    (stop-race-rounds 24)
+    (check-double-stop)
+    (net/acr-tcp-close lfd)
+    (print "PASS t58_acr_http_crown")
+    0))

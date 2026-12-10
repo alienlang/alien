@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B: outer !i64-vec and !vec read-borrowed inside par-let stay owned and update in place after the join.
+
+;; Reads an outer !i64-vec across parallel branches, then updates index 0 in place.
+(def- stats-i64 ((v !i64-vec)) -> !i64-vec
+  (let ((s (par-let ((a (i64-vec-sum v)) (n (i64-vec-len v))) (fx+ a n))))
+    (i64-vec-set v 0 s)))
+
+;; Reads an outer !vec across parallel branches, then updates index 1 in place.
+(def- stats-vec ((v (!vec i64))) -> (!vec i64)
+  (let ((s (par-let ((x (vec-ref v 0)) (y (vec-ref v 2))) (fx+ x y))))
+    (vec-set v 1 s)))
+
+;; Runs both par-let borrow helpers and returns post-join updated elements.
+(def main ()
+  (let* (((v !i64-vec) (i64-vec-from-list '(10 20 30 40)))
+         ((w !i64-vec) (stats-i64 v))
+         ((u (!vec i64)) (vec 3 5 7))
+         ((u2 (!vec i64)) (stats-vec u)))
+    (list (i64-vec-ref w 0) (i64-vec-sum w) (vec-ref u2 1) (len u2))))

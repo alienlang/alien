@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 MEDIUM-5 (Opus R16): a `future` argument is invariant (a future is also written through, so its
+;; payload type admits exactly one type), so `(FutBox i64)` may not widen to `(FutBox (or i64 str))`.
+(struct (FutBox A) (f (future A)))
+
+(def bad ((b (FutBox i64))) -> (FutBox (or i64 str)) b)
+
+(def main () -> i64 0)

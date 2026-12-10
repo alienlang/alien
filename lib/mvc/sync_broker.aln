@@ -1,0 +1,537 @@
+;;; lib/mvc/sync_broker.aln -- Additive ACR pub/sub broker for authenticated mvc-delta-v1 sync streams.
+;;; Serializes per-channel (broker-gen, broker-seq, 256-delta ring, subscribers), generation-qualified
+;;; single-use SyncAttachGrant (supporting cookie sid and Bearer "jwt:" + jti principal keys), Cases A-D
+;;; attach replay+registration, periodic auth-expiry disconnection, generation-first lost-publish watermark
+;;; sweeps (failing closed on db-gen < broker-gen), and synchronous revocation fencing.
+;;; Compile with: --acr --strict-types --lib-dir lib. Zero edits to lib/mvc/stream.aln.
+
+(module mvc.sync_broker
+  (export
+    SYNC-BROKER-RING-CAP
+    SyncSubEvent SyncSubDelta SyncSubResync SyncSubRevoked SyncSubStop
+    SyncAttachGrant syncattachgrant-p syncattachgrant-id syncattachgrant-uid
+    syncattachgrant-auth-epoch syncattachgrant-principal-key syncattachgrant-channel
+    syncattachgrant-after-gen syncattachgrant-after-seq syncattachgrant-auth-exp-unix
+    syncattachgrant-grant-exp-unix sync-grant-make
+    SyncAttachReq make-syncattachreq syncattachreq-p syncattachreq-grant-id syncattachreq-uid
+    syncattachreq-auth-epoch syncattachreq-principal-key syncattachreq-channel syncattachreq-now-unix
+    SyncBrokerInfo syncbrokerinfo-p syncbrokerinfo-gen syncbrokerinfo-seq
+    syncbrokerinfo-ring-oldest syncbrokerinfo-ring-newest syncbrokerinfo-chan-subs
+    syncbrokerinfo-total-subs syncbrokerinfo-grants
+    SyncBrokerCmd SyncBrokerReply SyncBroker
+    sync-broker-start sync-grant-mint sync-attach sync-detach sync-publish
+    sync-broker-sweep-watermark sync-broker-revoke sync-broker-expire-subs
+    sync-broker-info sync-broker-stop)
+
+  (import result :as res)
+  (import mvc.sync :as sy)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, Grants, Requests & Broker ADTs
+  ;; ---------------------------------------------------------------------------
+
+  (def SYNC-BROKER-RING-CAP () -> i64 256)
+
+  ;; Typed event delivered by SyncBroker to one subscribed connection actor.
+  (data SyncSubEvent
+    (SyncSubDelta (delta sy/SyncDelta))
+    (SyncSubResync (channel str) (min-gen i64) (min-seq i64))
+    (SyncSubRevoked (reason str))
+    (SyncSubStop))
+
+  ;; Generation-qualified single-use attach ticket (cookie sid OR Bearer "jwt:" + jti principal key).
+  (struct SyncAttachGrant
+    (id str)
+    (uid i64)
+    (auth-epoch i64)
+    (principal-key str)
+    (channel str)
+    (after-gen i64)
+    (after-seq i64)
+    (auth-exp-unix i64)
+    (grant-exp-unix i64))
+
+  ;; Live attach request presented by a connection after verifying its live cookie/JWT credential.
+  (struct SyncAttachReq
+    (grant-id str)
+    (uid i64)
+    (auth-epoch i64)
+    (principal-key str)
+    (channel str)
+    (now-unix i64))
+
+  ;; Snapshot of one channel's broker state.
+  (struct SyncBrokerInfo
+    (gen i64)
+    (seq i64)
+    (ring-oldest i64)
+    (ring-newest i64)
+    (chan-subs i64)
+    (total-subs i64)
+    (grants i64))
+
+  (def- key-safe-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 95) (fx= b 58) (fx= b 46))
+          (key-safe-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Smart constructor for SyncAttachGrant (principal-key is sid or "jwt:" + jti).
+  (def sync-grant-make ((id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str)
+                        (after-gen i64) (after-seq i64) (auth-exp-unix i64) (grant-exp-unix i64))
+      -> (res/Result SyncAttachGrant str)
+    (cond
+      ((or (fx< (len id) 16) (fx> (len id) 128) (not (key-safe-p id 0 (len id))))
+       (res/Err "sync-grant: invalid id"))
+      ((or (fx<= uid 0) (fx< auth-epoch 0)) (res/Err "sync-grant: uid must be >= 1 and epoch >= 0"))
+      ((or (fx< (len principal-key) 1) (fx> (len principal-key) 256)
+           (not (key-safe-p principal-key 0 (len principal-key))))
+       (res/Err "sync-grant: invalid principal-key"))
+      ((not (sy/sync-channel-valid-p channel)) (res/Err "sync-grant: invalid channel"))
+      ((or (fx< after-gen 0) (fx> after-gen (sy/SYNC-MAX-SEQ))
+           (fx< after-seq 0) (fx> after-seq (sy/SYNC-MAX-SEQ)))
+       (res/Err "sync-grant: after-gen or after-seq out of bounds"))
+      ((or (fx<= auth-exp-unix 0) (fx<= grant-exp-unix 0))
+       (res/Err "sync-grant: expiry must be positive"))
+      (t (res/Ok (make-syncattachgrant id uid auth-epoch principal-key channel
+                   after-gen after-seq auth-exp-unix grant-exp-unix)))))
+
+  (struct SyncSub
+    (id i64)
+    (uid i64)
+    (epoch i64)
+    (pkey str)
+    (auth-exp i64)
+    (last-sent i64)
+    (gap bool)
+    (pid (pid SyncSubEvent)))
+
+  (struct SyncChanSt
+    (gen i64)
+    (seq i64)
+    (ring (map i64 sy/SyncDelta))
+    (oldest i64)
+    (newest i64)
+    (subs (map i64 SyncSub)))
+
+  (struct SyncBrkSt
+    (chans (map str SyncChanSt))
+    (sub-chan (map i64 str))
+    (grants (map str SyncAttachGrant))
+    (led-ep (map i64 i64))
+    (led-pk (map str i64))
+    (total i64)
+    (next-id i64)
+    (max-global i64))
+
+  (data SyncBrokerCmd
+    (SBGrant (ref i64) (grant SyncAttachGrant) (now-u i64) (reply (pid SyncBrokerReply)))
+    (SBAttach (ref i64) (req SyncAttachReq) (spid (pid SyncSubEvent)) (reply (pid SyncBrokerReply)))
+    (SBDetach (sub-id i64))
+    (SBPublish (delta sy/SyncDelta) (now-u i64))
+    (SBSweep (ref i64) (channel str) (db-gen i64) (db-seq i64) (reply (pid SyncBrokerReply)))
+    (SBRevoke (ref i64) (uid i64) (min-epoch i64) (rev-pkey (? str)) (abs-exp i64) (reply (pid SyncBrokerReply)))
+    (SBExpire (now-u i64))
+    (SBQuery (ref i64) (channel str) (reply (pid SyncBrokerReply)))
+    (SBStop))
+
+  (data SyncBrokerReply
+    (SBRepBool (ref i64) (ok bool))
+    (SBRepAttach (ref i64) (v (res/Result i64 str)))
+    (SBRepSweep (ref i64) (v (res/Result bool str)))
+    (SBRepInfo (ref i64) (v SyncBrokerInfo))
+    (SBRevokeAck (ref i64)))
+
+  (type SyncBroker (pid SyncBrokerCmd))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Internal Channel, Ring & Subscriber Helpers
+  ;; ---------------------------------------------------------------------------
+
+  (def- chan-new ((gen i64)) -> SyncChanSt
+    (make-syncchanst gen 0 (map) 1 0 (map)))
+
+  (def- chan-get ((st SyncBrkSt) (ch str)) -> SyncChanSt
+    (let ((c (get (syncbrkst-chans st) ch)))
+      (if (null c) (chan-new 1) c)))
+
+  (def- chan-put ((st SyncBrkSt) (ch str) (c SyncChanSt)) -> SyncBrkSt
+    (syncbrkst-with-chans st (put (syncbrkst-chans st) ch c)))
+
+  (def- revoked-p ((st SyncBrkSt) (uid i64) (ep i64) (pkey str)) -> bool
+    (or (fx< ep (get-or (syncbrkst-led-ep st) uid 0))
+        (has (syncbrkst-led-pk st) pkey)))
+
+  (def- safe-send ((p (pid SyncSubEvent)) (ev SyncSubEvent)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p ev) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  (def- remove-sub ((st SyncBrkSt) (id i64)) -> SyncBrkSt
+    (let ((ch (get (syncbrkst-sub-chan st) id)))
+      (if (null ch)
+        st
+        (let* ((c (chan-get st ch))
+               (c1 (syncchanst-with-subs c (del (syncchanst-subs c) id)))
+               (st1 (chan-put st ch c1))
+               (st2 (syncbrkst-with-sub-chan st1 (del (syncbrkst-sub-chan st1) id))))
+          (syncbrkst-with-total st2 (if (fx> (syncbrkst-total st2) 0) (fx- (syncbrkst-total st2) 1) 0))))))
+
+  (def- remove-subs-loop ((st SyncBrkSt) (ids (list i64))) -> SyncBrkSt
+    (if (null ids) st (remove-subs-loop (remove-sub st (car ids)) (cdr ids))))
+
+  ;; Append contiguous delta to channel ring, evicting oldest entries beyond SYNC-BROKER-RING-CAP.
+  (def- ring-push ((c SyncChanSt) (d sy/SyncDelta)) -> SyncChanSt
+    (let* ((seq (sy/syncdelta-seq d))
+           (r0 (put (syncchanst-ring c) seq d))
+           (old0 (if (fx> (syncchanst-oldest c) (syncchanst-newest c)) seq (syncchanst-oldest c)))
+           (need-evict (fx> (fx+ (fx- seq old0) 1) (SYNC-BROKER-RING-CAP)))
+           (r1 (if need-evict (del r0 old0) r0))
+           (old1 (if need-evict (fx+ old0 1) old0)))
+      (make-syncchanst (syncchanst-gen c) seq r1 old1 seq (syncchanst-subs c))))
+
+  ;; True iff ring covers EVERY sequence in [lo .. hi] contiguously.
+  (def- ring-covers-loop ((ring (map i64 sy/SyncDelta)) (cur i64) (hi i64)) -> bool
+    (cond
+      ((fx> cur hi) t)
+      ((not (has ring cur)) nil)
+      (t (ring-covers-loop ring (fx+ cur 1) hi))))
+
+  (def- ring-covers-p ((c SyncChanSt) (lo i64) (hi i64)) -> bool
+    (and (fx<= lo hi)
+         (fx<= (syncchanst-oldest c) (syncchanst-newest c))
+         (fx>= lo (syncchanst-oldest c))
+         (fx= (syncchanst-newest c) hi)
+         (ring-covers-loop (syncchanst-ring c) lo hi)))
+
+  ;; Replay exact ring range [cur .. hi] to spid in order.
+  (def- replay-ring-loop ((ring (map i64 sy/SyncDelta)) (cur i64) (hi i64)
+                          (spid (pid SyncSubEvent))) -> bool (!actors !try)
+    (if (fx> cur hi)
+      t
+      (let ((d (get ring cur)))
+        (if (or (null d) (not (safe-send spid (SyncSubDelta d))))
+          nil
+          (replay-ring-loop ring (fx+ cur 1) hi spid)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Serialized Attach (Cases A-D), Publish, Generation-First Sweep & Revoke
+  ;; ---------------------------------------------------------------------------
+
+  (def- register-sub ((st SyncBrkSt) (ch str) (c SyncChanSt) (g SyncAttachGrant)
+                      (last-sent i64) (gap bool) (spid (pid SyncSubEvent)))
+      -> (pair SyncBrkSt i64)
+    (let* ((sid (syncbrkst-next-id st))
+           (sub (make-syncsub sid (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
+                  (syncattachgrant-principal-key g) (syncattachgrant-auth-exp-unix g)
+                  last-sent gap spid))
+           (c1 (syncchanst-with-subs c (put (syncchanst-subs c) sid sub)))
+           (st1 (chan-put st ch c1))
+           (st2 (syncbrkst-with-sub-chan st1 (put (syncbrkst-sub-chan st1) sid ch)))
+           (st3 (syncbrkst-with-total st2 (fx+ (syncbrkst-total st2) 1))))
+      (cons (syncbrkst-with-next-id st3 (fx+ sid 1)) sid)))
+
+  ;; Serialized attach handling generation mismatch + exact Cases A/B/C/D in one mailbox turn.
+  (def- handle-attach ((st SyncBrkSt) (req SyncAttachReq) (spid (pid SyncSubEvent)))
+      -> (pair SyncBrkSt (res/Result i64 str)) (!actors !try)
+    (let ((g (get (syncbrkst-grants st) (syncattachreq-grant-id req))))
+      (cond
+        ((null g) (cons st (res/Err "sync-attach: unknown or already-used grant")))
+        (t
+         (let ((st0 (syncbrkst-with-grants st (del (syncbrkst-grants st) (syncattachreq-grant-id req))))
+               (now (syncattachreq-now-unix req)))
+           (cond
+             ((fx> now (syncattachgrant-grant-exp-unix g))
+              (cons st0 (res/Err "sync-attach: grant expired")))
+             ((fx>= now (syncattachgrant-auth-exp-unix g))
+              (cons st0 (res/Err "sync-attach: credential expired")))
+             ((or (not (fx= (syncattachreq-uid req) (syncattachgrant-uid g)))
+                  (not (fx= (syncattachreq-auth-epoch req) (syncattachgrant-auth-epoch g)))
+                  (not (equal (syncattachreq-principal-key req) (syncattachgrant-principal-key g)))
+                  (not (equal (syncattachreq-channel req) (syncattachgrant-channel g))))
+              (cons st0 (res/Err "sync-attach: live credential or channel mismatch")))
+             ((revoked-p st0 (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
+                (syncattachgrant-principal-key g))
+              (cons st0 (res/Err "sync-attach: principal or session revoked")))
+             ((fx>= (syncbrkst-total st0) (syncbrkst-max-global st0))
+              (cons st0 (res/Err "sync-attach: global subscriber cap reached")))
+             (t
+              (let* ((ch (syncattachgrant-channel g))
+                     (c (chan-get st0 ch))
+                     (bg (syncchanst-gen c)) (bs (syncchanst-seq c))
+                     (ag (syncattachgrant-after-gen g)) (as (syncattachgrant-after-seq g)))
+                (cond
+                  ;; Generation mismatch -> immediate mvc-resync-v1 + gap-pending.
+                  ((not (fx= ag bg))
+                   (if (safe-send spid (SyncSubResync ch bg bs))
+                     (let ((rr (register-sub st0 ch c g as t spid)))
+                       (cons (car rr) (res/Ok (cdr rr))))
+                     (cons st0 (res/Err "sync-attach: subscriber closed during resync"))))
+                  ;; Case A (after-seq == broker-seq) & Case B (after-seq > broker-seq).
+                  ((fx>= as bs)
+                   (let ((rr (register-sub st0 ch c g as nil spid)))
+                     (cons (car rr) (res/Ok (cdr rr)))))
+                  ;; Case C (after-seq < broker-seq AND ring covers [after-seq + 1 .. broker-seq]).
+                  ((ring-covers-p c (fx+ as 1) bs)
+                   (if (replay-ring-loop (syncchanst-ring c) (fx+ as 1) bs spid)
+                     (let ((rr (register-sub st0 ch c g bs nil spid)))
+                       (cons (car rr) (res/Ok (cdr rr))))
+                     (cons st0 (res/Err "sync-attach: subscriber closed during replay"))))
+                  ;; Case D (exact complement of Case C) -> mvc-resync-v1 + gap-pending.
+                  (t
+                   (if (safe-send spid (SyncSubResync ch bg bs))
+                     (let ((rr (register-sub st0 ch c g as t spid)))
+                       (cons (car rr) (res/Ok (cdr rr))))
+                     (cons st0 (res/Err "sync-attach: subscriber closed during Case-D resync")))))))))))))
+
+  ;; Fan out one delta to channel subscribers, dropping expired/dead subscribers cleanly.
+  (def- fanout-delta ((ids (list i64)) (subs (map i64 SyncSub)) (d sy/SyncDelta) (now i64)
+                      (dead (list i64))) -> (pair (map i64 SyncSub) (list i64)) (!actors !try)
+    (if (null ids)
+      (cons subs dead)
+      (let* ((id (car ids)) (sub (get subs id)) (seq (sy/syncdelta-seq d)))
+        (cond
+          ((null sub) (fanout-delta (cdr ids) subs d now dead))
+          ((fx>= now (syncsub-auth-exp sub))
+           (let ((_ (safe-send (syncsub-pid sub) (SyncSubRevoked "expired"))))
+             (fanout-delta (cdr ids) subs d now (cons id dead))))
+          ((syncsub-gap sub) (fanout-delta (cdr ids) subs d now dead))
+          ((fx<= seq (syncsub-last-sent sub)) (fanout-delta (cdr ids) subs d now dead))
+          ((fx= seq (fx+ (syncsub-last-sent sub) 1))
+           (if (safe-send (syncsub-pid sub) (SyncSubDelta d))
+             (fanout-delta (cdr ids) (put subs id (syncsub-with-last-sent sub seq)) d now dead)
+             (fanout-delta (cdr ids) subs d now (cons id dead))))
+          (t
+           (let ((_ (safe-send (syncsub-pid sub)
+                      (SyncSubResync (sy/syncdelta-channel d) (sy/syncdelta-db-gen d) seq))))
+             (fanout-delta (cdr ids) (put subs id (syncsub-with-gap sub t)) d now dead)))))))
+
+  ;; Mark lagging subscribers gap-pending and emit mvc-resync-v1(db-gen, db-seq).
+  (def- fanout-resync ((ids (list i64)) (subs (map i64 SyncSub)) (ch str) (dg i64) (ds i64)
+                       (force-all bool) (dead (list i64))) -> (pair (map i64 SyncSub) (list i64)) (!actors !try)
+    (if (null ids)
+      (cons subs dead)
+      (let* ((id (car ids))
+             (sub (get subs id)))
+        (cond
+          ((or (null sub) (and (not force-all) (fx>= (syncsub-last-sent sub) ds)))
+           (fanout-resync (cdr ids) subs ch dg ds force-all dead))
+          ((safe-send (syncsub-pid sub) (SyncSubResync ch dg ds))
+           (fanout-resync (cdr ids) (put subs id (syncsub-with-gap sub t)) ch dg ds force-all dead))
+          (t (fanout-resync (cdr ids) subs ch dg ds force-all (cons id dead)))))))
+
+  ;; Handle published SyncDelta on channel (ignoring duplicates; re-anchoring on gen advance or gap).
+  (def- handle-publish ((st SyncBrkSt) (d sy/SyncDelta) (now i64)) -> SyncBrkSt (!actors !try)
+    (let* ((ch (sy/syncdelta-channel d))
+           (c (chan-get st ch))
+           (bg (syncchanst-gen c)) (bs (syncchanst-seq c))
+           (dg (sy/syncdelta-db-gen d)) (ds (sy/syncdelta-seq d)))
+      (cond
+        ((fx< dg bg) st)
+        ((fx> dg bg)
+         (let* ((c1 (make-syncchanst dg ds (put (map) ds d) ds ds (syncchanst-subs c)))
+                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) ch dg ds t nil))
+                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
+           (remove-subs-loop st1 (cdr fo))))
+        ((fx<= ds bs) st)
+        ((fx= ds (fx+ bs 1))
+         (let* ((c1 (ring-push c d))
+                (fo (fanout-delta (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) d now nil))
+                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
+           (remove-subs-loop st1 (cdr fo))))
+        (t
+         ;; Sequence gap: clear stale ring, re-anchor at (dg, ds), notify lagging subscribers.
+         (let* ((c1 (make-syncchanst dg ds (put (map) ds d) ds ds (syncchanst-subs c)))
+                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) ch dg ds nil nil))
+                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
+           (remove-subs-loop st1 (cdr fo)))))))
+
+  ;; Generation-first lost-publish watermark sweep (db-gen < broker-gen fails closed; clears stale ring on jump).
+  (def- handle-sweep ((st SyncBrkSt) (ch str) (dg i64) (ds i64))
+      -> (pair SyncBrkSt (res/Result bool str)) (!actors !try)
+    (let* ((c (chan-get st ch)) (bg (syncchanst-gen c)) (bs (syncchanst-seq c)))
+      (cond
+        ((fx< dg bg) (cons st (res/Err "sync-sweep: db-gen regression refused fail-closed")))
+        ((or (fx> dg bg) (and (fx= dg bg) (fx> ds bs)))
+         (let* ((c1 (make-syncchanst dg ds (map) 1 0 (syncchanst-subs c)))
+                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1)
+                      ch dg ds (fx> dg bg) nil))
+                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
+           (cons (remove-subs-loop st1 (cdr fo)) (res/Ok t))))
+        (t (cons st (res/Ok nil))))))
+
+  ;; Disconnect matching subscribers across all channels during synchronous revocation or expiry sweep.
+  (def- collect-revoked-chan ((ids (list i64)) (subs (map i64 SyncSub)) (uid i64) (min-ep i64)
+                              (rev-pk (? str)) (now i64) (reason str) (acc (list i64)))
+      -> (list i64) (!actors !try)
+    (if (null ids)
+      acc
+      (let* ((id (car ids)) (sub (get subs id)))
+        (if (null sub)
+          (collect-revoked-chan (cdr ids) subs uid min-ep rev-pk now reason acc)
+          (let ((hit (if (fx> now 0)
+                       (fx>= now (syncsub-auth-exp sub))
+                       (or (and (fx> uid 0) (fx= (syncsub-uid sub) uid) (fx< (syncsub-epoch sub) min-ep))
+                           (and (not (null rev-pk)) (equal (syncsub-pkey sub) rev-pk))))))
+            (if hit
+              (let ((_ (safe-send (syncsub-pid sub) (SyncSubRevoked reason))))
+                (collect-revoked-chan (cdr ids) subs uid min-ep rev-pk now reason (cons id acc)))
+              (collect-revoked-chan (cdr ids) subs uid min-ep rev-pk now reason acc)))))))
+
+  (def- collect-revoked-all ((chs (list str)) (st SyncBrkSt) (uid i64) (min-ep i64)
+                             (rev-pk (? str)) (now i64) (reason str) (acc (list i64)))
+      -> (list i64) (!actors !try)
+    (if (null chs)
+      acc
+      (let* ((c (chan-get st (car chs)))
+             (acc1 (collect-revoked-chan (map-keys (syncchanst-subs c)) (syncchanst-subs c)
+                     uid min-ep rev-pk now reason acc)))
+        (collect-revoked-all (cdr chs) st uid min-ep rev-pk now reason acc1))))
+
+  (def- stop-all-subs ((chs (list str)) (st SyncBrkSt)) -> bool (!actors !try)
+    (if (null chs)
+      t
+      (let* ((c (chan-get st (car chs)))
+             (subs (syncchanst-subs c))
+             (_ (stop-chan-subs (map-keys subs) subs)))
+        (stop-all-subs (cdr chs) st))))
+
+  (def- stop-chan-subs ((ids (list i64)) (subs (map i64 SyncSub))) -> bool (!actors !try)
+    (if (null ids)
+      t
+      (let ((sub (get subs (car ids))))
+        (if (not (null sub)) (let ((_ (safe-send (syncsub-pid sub) (SyncSubStop)))) t) t)
+        (stop-chan-subs (cdr ids) subs))))
+
+  ;; Evict expired attach grants before minting or during periodic sweeps.
+  (def- prune-grants-loop ((ks (list str)) (gs (map str SyncAttachGrant)) (now i64)) -> (map str SyncAttachGrant)
+    (if (null ks)
+      gs
+      (let* ((k (car ks)) (g (get gs k)))
+        (if (or (null g) (fx< (syncattachgrant-grant-exp-unix g) now))
+          (prune-grants-loop (cdr ks) (del gs k) now)
+          (prune-grants-loop (cdr ks) gs now)))))
+
+  ;; Evict expired principal-key revocations whose abs-exp has passed.
+  (def- prune-ledpk-loop ((ks (list str)) (m (map str i64)) (now i64)) -> (map str i64)
+    (if (null ks)
+      m
+      (let* ((k (car ks)) (exp (get-or m k 0)))
+        (if (and (fx> exp 0) (fx< exp now))
+          (prune-ledpk-loop (cdr ks) (del m k) now)
+          (prune-ledpk-loop (cdr ks) m now)))))
+
+  ;; Main serialized SyncBroker mailbox loop.
+  (def- broker-loop ((st SyncBrkSt)) -> bool (!actors !try)
+    (let ((cmd (recv)))
+      (match cmd
+        ((SBStop) (stop-all-subs (map-keys (syncbrkst-chans st)) st))
+        ((SBGrant ref g now reply)
+         (let* ((gs0 (prune-grants-loop (map-keys (syncbrkst-grants st)) (syncbrkst-grants st) now))
+                (st0 (syncbrkst-with-grants st gs0))
+                (gid (syncattachgrant-id g))
+                (ok (and (not (has gs0 gid))
+                         (fx< (len (map-keys gs0)) 1024)
+                         (not (revoked-p st0 (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
+                                (syncattachgrant-principal-key g)))
+                         (fx< now (syncattachgrant-auth-exp-unix g))
+                         (fx<= now (syncattachgrant-grant-exp-unix g))))
+                (st1 (if ok (syncbrkst-with-grants st0 (put gs0 gid g)) st0)))
+           (send reply (SBRepBool ref ok))
+           (broker-loop st1)))
+        ((SBAttach ref req spid reply)
+         (let ((ar (handle-attach st req spid)))
+           (send reply (SBRepAttach ref (cdr ar)))
+           (broker-loop (car ar))))
+        ((SBDetach sub-id) (broker-loop (remove-sub st sub-id)))
+        ((SBPublish d now) (broker-loop (handle-publish st d now)))
+        ((SBSweep ref ch dg ds reply)
+         (let ((sr (handle-sweep st ch dg ds)))
+           (send reply (SBRepSweep ref (cdr sr)))
+           (broker-loop (car sr))))
+        ((SBRevoke ref uid min-ep rev-pk abs-exp reply)
+         (let* ((ep0 (get-or (syncbrkst-led-ep st) uid 0))
+                (st1 (if (and (fx> uid 0) (fx> min-ep ep0))
+                       (syncbrkst-with-led-ep st (put (syncbrkst-led-ep st) uid min-ep))
+                       st))
+                (st2 (if (null rev-pk) st1
+                       (syncbrkst-with-led-pk st1 (put (syncbrkst-led-pk st1) rev-pk abs-exp))))
+                (dead (collect-revoked-all (map-keys (syncbrkst-chans st2)) st2 uid min-ep rev-pk 0 "revoked" nil))
+                (st3 (remove-subs-loop st2 dead)))
+           (send reply (SBRevokeAck ref))
+           (broker-loop st3)))
+        ((SBExpire now)
+         (let* ((gs1 (prune-grants-loop (map-keys (syncbrkst-grants st)) (syncbrkst-grants st) now))
+                (lp1 (prune-ledpk-loop (map-keys (syncbrkst-led-pk st)) (syncbrkst-led-pk st) now))
+                (st0 (syncbrkst-with-led-pk (syncbrkst-with-grants st gs1) lp1))
+                (dead (collect-revoked-all (map-keys (syncbrkst-chans st0)) st0 0 0 nil now "expired" nil)))
+           (broker-loop (remove-subs-loop st0 dead))))
+        ((SBQuery ref ch reply)
+         (let ((c (chan-get st ch)))
+           (send reply (SBRepInfo ref
+                         (make-syncbrokerinfo (syncchanst-gen c) (syncchanst-seq c)
+                           (syncchanst-oldest c) (syncchanst-newest c)
+                           (len (map-keys (syncchanst-subs c))) (syncbrkst-total st)
+                           (len (map-keys (syncbrkst-grants st))))))
+           (broker-loop st))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Public Client API (Tagged recv-match Replies)
+  ;; ---------------------------------------------------------------------------
+
+  (def- broker-main ((limit i64)) -> bool (!actors !try)
+    (broker-loop (make-syncbrkst (map) (map) (map) (map) (map) 0 1 limit)))
+
+  (def sync-broker-start ((max-global i64)) -> SyncBroker (!actors !try)
+    (spawn broker-main (list (if (fx> max-global 0) max-global 256))))
+
+  (def sync-grant-mint ((b SyncBroker) (g SyncAttachGrant) (now-unix i64)) -> bool !actors
+    (let ((ref (fx+ (fx* now-unix 1009) (len (syncattachgrant-id g)))))
+      (send b (SBGrant ref g now-unix (self)))
+      (recv-match
+        ((SBRepBool r ok) :when (fx= r ref) ok))))
+
+  (def sync-attach ((b SyncBroker) (req SyncAttachReq) (spid (pid SyncSubEvent)))
+      -> (res/Result i64 str) !actors
+    (let ((ref (fx+ (fx* (syncattachreq-now-unix req) 1013) (len (syncattachreq-grant-id req)))))
+      (send b (SBAttach ref req spid (self)))
+      (recv-match
+        ((SBRepAttach r v) :when (fx= r ref) v))))
+
+  (def sync-detach ((b SyncBroker) (sub-id i64)) -> bool !actors
+    (send b (SBDetach sub-id))
+    t)
+
+  (def sync-publish ((b SyncBroker) (d sy/SyncDelta) (now-unix i64)) -> bool !actors
+    (send b (SBPublish d now-unix))
+    t)
+
+  (def sync-broker-sweep-watermark ((b SyncBroker) (channel str) (db-gen i64) (db-seq i64))
+      -> (res/Result bool str) !actors
+    (let ((ref (fx+ (fx* db-gen 1019) db-seq)))
+      (send b (SBSweep ref channel db-gen db-seq (self)))
+      (recv-match
+        ((SBRepSweep r v) :when (fx= r ref) v))))
+
+  (def sync-broker-revoke ((b SyncBroker) (uid i64) (min-epoch i64) (rev-pkey (? str)) (abs-exp i64))
+      -> bool !actors
+    (let ((ref (fx+ (fx* (fx+ uid 1) 1021) min-epoch)))
+      (send b (SBRevoke ref uid min-epoch rev-pkey abs-exp (self)))
+      (recv-match
+        ((SBRevokeAck r) :when (fx= r ref) t))))
+
+  (def sync-broker-expire-subs ((b SyncBroker) (now-unix i64)) -> bool !actors
+    (send b (SBExpire now-unix))
+    t)
+
+  (def sync-broker-info ((b SyncBroker) (channel str)) -> SyncBrokerInfo !actors
+    (let ((ref (fx+ 7919 (len channel))))
+      (send b (SBQuery ref channel (self)))
+      (recv-match
+        ((SBRepInfo r info) :when (fx= r ref) info))))
+
+  (def sync-broker-stop ((b SyncBroker)) -> bool !actors
+    (send b (SBStop))
+    t))

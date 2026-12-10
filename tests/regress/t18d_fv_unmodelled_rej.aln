@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18D, as integrated with the Wave-T12 capture check: the free-variable scan models the binders of `match`,
+;; `bind`, `mv-let`, `case` and `recv-match` patterns, so a predicate whose `match` arm reads a name its pattern does not
+;; bind fails closed with that name (in both tools), and `for` or any other binding form the scan does not model has all
+;; of its arguments scanned as expressions.
+(type M (i64 p (match p (1 t) (_ (= p y)))))
+(def main () -> i64 0)

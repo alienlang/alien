@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 LOW-1, soundness: refining the `num` member of a nullable union on a failed `f64p` keeps `nil`, so
+;; the local is `(? (or int str))` there and may not be returned as the non-nullable `(or int str)`.
+(def (id a) ((v a)) -> a v)
+
+(def bad ((x (? (or num str)))) -> (or int str) (if (f64p x) 0 x))
+
+(def main () -> i64 0)

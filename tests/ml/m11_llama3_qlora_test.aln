@@ -1,0 +1,310 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_llama3_qlora_test.aln -- End-to-end Llama-3 W4A16 QLoRA regression & live test
+;;;
+;;; Unconditional synthetic regression tests (no checkpoint required):
+;;;   1. 2-layer Llama-3.1 QLoRA fwd+bwd (dX, dA, dB) & 5-step AdamW parity vs PyTorch 2.17 (TF32 off)
+;;;   2. 5-step monotone loss decrease (eager & CUDA-Graph captured parity) + grad-norm clipping
+;;;   3. Chunked LM head cross-entropy exactness (unmasked and -100 prompt-masked targets)
+;;;   4. Safetensors adapter save -> zero -> hot-reload exact byte match + live KV-cached generation
+;;;   5. Strict zero-leak check (active_handles=0, active_blobs=0, live_graphs=0)
+;;;
+;;; Optional live 32-layer real checkpoint proof:
+;;;   --ckpt-dir <path> [--steps N] [--rt <alien-ml-rt>] [--require-gpu]
+;;;
+;;; Prints M11_LLAMA3_QLORA_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_qlora :as ql)
+
+;; Raises a labelled error when a result pair is not (ok . val).
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" label "]: " (str (cdr r))))))
+
+;; Raises unless cond is true; prints a PASS marker otherwise.
+(def- check! ((label str) (cond bool)) -> bool !io
+  (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
+
+;; Returns the CLI option value after flag, or fallback.
+(def- arg-or ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) fallback)
+    ((equal (car args) flag) (cadr args))
+    (t (arg-or (cdr args) flag fallback))))
+
+;; True when flag appears anywhere in args.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Decodes little-endian i32 bytes from a binary fixture file into a list of i64.
+(def- read-i32-list ((path str) (n i64)) -> (list i64) (!io !fs-ro)
+  (let ((raw (read-file path)))
+    (if (fx= (len raw) (fx* n 4))
+      (decode-i32-go raw 0 n nil)
+      (error (cat "bad i32 length in " path)))))
+
+;; Tail-recursive little-endian i32 decoder.
+(def- decode-i32-go ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((o (fx* i 4))
+           (u (fxor (fxor (byte raw o) (fxshl (byte raw (fx+ o 1)) 8))
+                    (fxor (fxshl (byte raw (fx+ o 2)) 16) (fxshl (byte raw (fx+ o 3)) 24)))))
+      (decode-i32-go raw (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+;; Dumps raw GPU bytes of slot h to path.
+(def- dump-slot! ((sess rt/RtSession) (h i64) (path str)) -> bool (!io !fs !net !try)
+  (write-file path (must (cat "dl " path) (rt/rt-download-bytes sess h)))
+  t)
+
+;; Dumps dA/dB or updated A/B for every projection in one layer.
+(def- dump-layer-projs! ((sess rt/RtSession) (dir str) (l i64) (ps (list ql/QloraProj)) (grads bool))
+  -> bool (!io !fs !net !try)
+  (if (null ps)
+    t
+    (let* ((p (car ps))
+           (pname (ql/qloraproj-name p))
+           (tag-a (if grads "alien_da_l" "alien_pa_l"))
+           (tag-b (if grads "alien_db_l" "alien_pb_l")))
+      (dump-slot! sess (if grads (ql/qloraproj-da p) (ql/qloraproj-a p)) (cat dir "/" tag-a (str l) "." pname ".f32"))
+      (dump-slot! sess (if grads (ql/qloraproj-db p) (ql/qloraproj-b p)) (cat dir "/" tag-b (str l) "." pname ".f32"))
+      (dump-layer-projs! sess dir l (cdr ps) grads))))
+
+;; Dumps gradients or params across all layers.
+(def- dump-all-projs! ((sess rt/RtSession) (dir str) (ls (list ql/QloraLayer)) (grads bool)) -> bool (!io !fs !net !try)
+  (if (null ls)
+    t
+    (let ((ly (car ls)))
+      (dump-layer-projs! sess dir (ql/qloralayer-idx ly) (ql/qloralayer-projs ly) grads)
+      (dump-all-projs! sess dir (cdr ls) grads))))
+
+;; Runs n training steps and collects scalar losses.
+(def- run-steps! ((sess rt/RtSession) (tr ql/QloraTrainer) (n i64) (lr f64) (acc (list f64)))
+  -> (list f64) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((st (must "qlora step" (ql/qlora-step! sess tr lr))))
+      (run-steps! sess tr (fx- n 1) lr (cons (car st) acc)))))
+
+;; Formats a list of f64 as newline-delimited text.
+(def- f64-lines ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "\n") (f64-lines (cdr xs) (cons (str (car xs)) acc))))
+
+;; Returns t when every consecutive pair strictly decreases.
+(def- monotone-dec-p ((xs (list f64))) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) t)
+    ((f64< (cadr xs) (car xs)) (monotone-dec-p (cdr xs)))
+    (t nil)))
+
+;; Builds a deterministic token sequence of length n modulo vocab.
+(def- synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
+
+;; Builds targets matching synth-tokens shifted by 1, masking prefix positions < mask-before with -100.
+(def- synth-targets ((i i64) (n i64) (v i64) (seed i64) (mask-before i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((tok (if (fx< i mask-before) -100 (fxmod (fx+ (fx* (fx+ i 1) 37) seed) v))))
+      (synth-targets (fx+ i 1) n v seed mask-before (cons tok acc)))))
+
+;; Resolves the PyTorch reference Python interpreter or nil when absent.
+(def- find-torch-python () -> (? str) !exec
+  (let* ((env-py (sh/getenv "PYTHON3"))
+         (cand (if (and (stringp env-py) (fx> (len env-py) 0)) env-py "/tmp/torch_python")))
+    (if (fx= (at (sh/exec-cmd (list "/usr/bin/test" "-x" cand) "") 0) 0) cand nil)))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: 2-layer Llama-3.1 QLoRA gradient & 5-step AdamW parity vs PyTorch 2.17
+;; ---------------------------------------------------------------------------
+
+;; Runs PyTorch 2.17 prepare + Alien 2L fwd/bwd + 5-step AdamW + PyTorch verify.
+(def- test-pytorch-parity! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((py (find-torch-python)))
+    (if (null py)
+      (progn (print "[SKIP] 2-layer PyTorch 2.17 QLoRA parity: PyTorch interpreter not found") t)
+      (let* ((dir (cat tmpdir "/pt_parity"))
+             (prep (sh/exec-cmd (list py "tests/ml/m11_llama3_qlora_ref.py" "prepare" dir) "")))
+        (check! "pytorch parity prepare" (fx= (at prep 0) 0))
+        (let* ((cfg (l3/make-l3config 2 256 4 2 64 512 512 500000.0 0.00001))
+               (rs (l3/l3-rope-scaling-31))
+               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.0005 0.9 0.999 0.00000001 0.01 1.0 64))
+               (toks (read-i32-list (cat dir "/tokens.i32") 64))
+               (tgts (read-i32-list (cat dir "/targets.i32") 64))
+               ;; Pass A: exact step-0 gradients (dX, dA, dB) before any optimizer update.
+               (m0 (must "load fix m0" (ql/qlora-load-fixture! sess cfg rs qcfg dir)))
+               (tr0 (must "trainer m0" (ql/qlora-trainer-new! sess m0 2 32 nil)))
+               (tr0b (ql/qlora-set-batch! sess tr0 toks tgts))
+               (loss0 (must "fwd-bwd m0" (ql/qlora-fwd-bwd-only! sess tr0b))))
+          (write-file (cat dir "/alien_loss0.txt") (str loss0))
+          (dump-slot! sess (get (ql/qloratrainer-buf tr0b) "dx") (cat dir "/alien_dx.bf16"))
+          (dump-all-projs! sess dir (ql/qloramodel-layers m0) t)
+          (ql/qlora-trainer-free! sess tr0b)
+          (ql/qlora-model-free! sess m0)
+          ;; Pass B: 5-step AdamW + clip_grad_norm_(1.0) under captured CUDA graphs.
+          (let* ((m1 (must "load fix m1" (ql/qlora-load-fixture! sess cfg rs qcfg dir)))
+                 (tr1 (must "trainer m1" (ql/qlora-trainer-new! sess m1 2 32 t)))
+                 (tr1b (ql/qlora-set-batch! sess tr1 toks tgts))
+                 (losses (run-steps! sess tr1b 5 0.0005 nil)))
+            (write-file (cat dir "/alien_losses.txt") (f64-lines losses nil))
+            (dump-all-projs! sess dir (ql/qloramodel-layers m1) nil)
+            (ql/qlora-trainer-free! sess tr1b)
+            (ql/qlora-model-free! sess m1)
+            (ql/qlora-check-clean! sess)
+            (let ((ver (sh/exec-cmd (list py "tests/ml/m11_llama3_qlora_ref.py" "verify" dir) "")))
+              (print (s/rstrip-nl (at ver 1)))
+              (if (fx> (len (at ver 2)) 0) (print-err (s/rstrip-nl (at ver 2))) nil)
+              (check! "2-layer QLoRA dX/dA/dB + 5-step AdamW parity vs PyTorch 2.17"
+                      (and (fx= (at ver 0) 0) (s/contains (at ver 1) "QLORA_2L_PYTORCH_PARITY_PASSED"))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Monotone convergence, graph parity, chunked LM head, save/reload & gen
+;; ---------------------------------------------------------------------------
+
+;; Downloads every trainable A and B tensor as a flat list of raw byte strings.
+(def- snapshot-adapters! ((sess rt/RtSession) (ls (list ql/QloraLayer)) (acc (list str)))
+  -> (list str) (!io !fs-ro !net !try)
+  (if (null ls)
+    (reverse acc)
+    (snapshot-adapters! sess (cdr ls) (snapshot-layer! sess (ql/qloralayer-projs (car ls)) acc))))
+
+;; Accumulates raw A/B bytes for one layer's trainable projections.
+(def- snapshot-layer! ((sess rt/RtSession) (ps (list ql/QloraProj)) (acc (list str)))
+  -> (list str) (!io !fs-ro !net !try)
+  (if (null ps)
+    acc
+    (let ((p (car ps)))
+      (if (ql/qloraproj-trainable p)
+        (let ((ba (must "dl A" (rt/rt-download-bytes sess (ql/qloraproj-a p))))
+              (bb (must "dl B" (rt/rt-download-bytes sess (ql/qloraproj-b p)))))
+          (snapshot-layer! sess (cdr ps) (cons bb (cons ba acc))))
+        (snapshot-layer! sess (cdr ps) acc)))))
+
+;; Verifies synthetic convergence, chunked LM exactness, safetensors save/reload, generation, and 0 leaks.
+(def- test-synthetic-e2e! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (l3/make-l3config 2 256 4 2 64 512 512 500000.0 0.00001))
+         (rs (l3/l3-rope-scaling-31))
+         (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.003 0.9 0.999 0.00000001 0.01 1.0 64))
+         (toks (synth-tokens 0 64 512 13 nil))
+         (tgts (synth-targets 0 64 512 13 0 nil))
+         (mtgt (synth-targets 0 64 512 13 24 nil))
+         ;; 2a. Train 6 steps with CUDA graphs and verify monotone loss drop.
+         (m (must "init synth" (ql/qlora-init-synthetic! sess cfg rs qcfg 777)))
+         (tr (must "trainer graph" (ql/qlora-trainer-new! sess m 2 32 t)))
+         (tr1 (ql/qlora-set-batch! sess tr toks tgts))
+         (losses (run-steps! sess tr1 6 0.003 nil)))
+    (print (cat "  synthetic 6-step losses: " (f64-lines losses nil)))
+    (check! "synthetic 2L QLoRA monotone loss decrease (6 steps)" (monotone-dec-p losses))
+    ;; 2b. Save trained adapter, zero B (revert to base), hot-reload -> verify exact match!
+    (let* ((l-full (must "eval full" (ql/qlora-fwd-bwd-only! sess tr1)))
+           (apath (cat tmpdir "/synth_adapter.safetensors"))
+           (saved-bytes (must "save adapter" (ql/qlora-save-adapter! sess m apath)))
+           (snap-before (snapshot-adapters! sess (ql/qloramodel-layers m) nil))
+           (gen-trained (must "gen trained" (ql/qlora-generate! sess m (list 1 2 3 4 5 6 7 8) 12 nil))))
+      (check! (cat "safetensors adapter saved (" (str saved-bytes) " B)") (fx> saved-bytes 4096))
+      ;; Zero B -> verify output changes back to base; then hot-reload -> exact match!
+      (must "zero adapter" (ql/qlora-zero-adapter! sess m))
+      (let* ((l-zero (must "eval zeroed" (ql/qlora-fwd-bwd-only! sess tr1)))
+             (_reload (must "reload adapter" (ql/qlora-load-adapter! sess m apath)))
+             (snap-after (snapshot-adapters! sess (ql/qloramodel-layers m) nil))
+             (l-reloaded (must "eval reloaded" (ql/qlora-fwd-bwd-only! sess tr1)))
+             (gen-reloaded (must "gen reloaded" (ql/qlora-generate! sess m (list 1 2 3 4 5 6 7 8) 12 nil))))
+        (check! "zeroed adapter reverts loss to base" (f64> l-zero (f64+ l-full 0.05)))
+        (check! "safetensors hot-reload bit-exact A/B tensors" (equal snap-before snap-after))
+        (check! "safetensors hot-reload exact loss match" (f64< (num/f64-abs (f64- l-reloaded l-full)) 0.00001))
+        (check! "safetensors hot-reload exact KV-cached generation match" (equal gen-trained gen-reloaded)))
+      ;; 2c. Verify chunked LM head (chunk=16 vs chunk=64) on both unmasked and masked targets.
+      (let* ((trm1 (ql/qlora-set-batch-masked! sess tr1 toks mtgt))
+             (lm-full (must "eval masked full" (ql/qlora-fwd-bwd-only! sess trm1)))
+             (qcfg-ch (ql/make-qloraconfig 16 2.0 128 t 0.003 0.9 0.999 0.00000001 0.01 1.0 16))
+             (m-ch (ql/qloramodel-cfg m)))
+        (ql/qlora-trainer-free! sess trm1)
+        (ql/qlora-model-free! sess m)
+        (let* ((m2 (must "init synth2" (ql/qlora-init-synthetic! sess m-ch rs qcfg-ch 777)))
+               (_ld2 (must "load adapter into m2" (ql/qlora-load-adapter! sess m2 apath)))
+               (trc (must "trainer chunked" (ql/qlora-trainer-new! sess m2 2 32 nil)))
+               (trc1 (ql/qlora-set-batch! sess trc toks tgts))
+               (lc-full (must "eval chunked unmasked" (ql/qlora-fwd-bwd-only! sess trc1)))
+               (trcm (ql/qlora-set-batch-masked! sess trc1 toks mtgt))
+               (lc-mask (must "eval chunked masked" (ql/qlora-fwd-bwd-only! sess trcm))))
+          (check! "chunked LM head (16 vs 64) unmasked loss parity"
+                  (f64< (num/f64-abs (f64- lc-full l-full)) 0.001))
+          (check! "chunked LM head (16 vs 64) prompt-masked (-100) loss parity"
+                  (f64< (num/f64-abs (f64- lc-mask lm-full)) 0.001))
+          (ql/qlora-trainer-free! sess trcm)
+          (ql/qlora-model-free! sess m2)
+          (ql/qlora-check-clean! sess))))))
+
+;; ---------------------------------------------------------------------------
+;; Optional Test 3: Live 32-layer Llama-3.1-8B-Instruct checkpoint smoke proof
+;; ---------------------------------------------------------------------------
+
+;; Loads a real 32-layer Llama-3.1-8B checkpoint, trains for steps, saves/reloads adapter, checks 0 leaks.
+(def- test-live-ckpt! ((sess rt/RtSession) (ckpt-dir str) (steps i64) (tmpdir str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qcfg (ql/make-qloraconfig 16 2.0 128 t 0.0005 0.9 0.999 0.00000001 0.01 1.0 1024))
+         (m (must "load real 8B ckpt" (ql/qlora-load-dir! sess ckpt-dir qcfg 2026)))
+         (tr (must "trainer 8B" (ql/qlora-trainer-new! sess m 1 64 t)))
+         (toks (synth-tokens 0 64 128000 1000 nil))
+         (tgts (synth-targets 0 64 128000 1000 0 nil))
+         (tr1 (ql/qlora-set-batch! sess tr toks tgts))
+         (losses (run-steps! sess tr1 steps 0.0005 nil))
+         (apath (cat tmpdir "/live_8b_adapter.safetensors"))
+         (saved (must "save 8B adapter" (ql/qlora-save-adapter! sess m apath)))
+         (l-last (must "eval 8B trained" (ql/qlora-fwd-bwd-only! sess tr1)))
+         (_z (must "zero 8B" (ql/qlora-zero-adapter! sess m)))
+         (_rl (must "reload 8B" (ql/qlora-load-adapter! sess m apath)))
+         (l-after (must "eval 8B reloaded" (ql/qlora-fwd-bwd-only! sess tr1))))
+    (print (cat "  real 32L Llama-3.1-8B loaded in " (str (ql/qloramodel-load-ms m))
+                " ms, weight_bytes=" (str (ql/qloramodel-weight-bytes m))
+                ", trainable_params=" (str (ql/qloramodel-trainable-params m))))
+    (print (cat "  real 32L losses: first=" (str (car losses)) " last=" (str (nth (fx- steps 1) losses))))
+    (check! "real 32L Llama-3.1-8B QLoRA loss decreased"
+            (f64< (nth (fx- steps 1) losses) (car losses)))
+    (check! "real 32L safetensors adapter saved & hot-reloaded cleanly"
+            (and (fx> saved 100000000) (f64< (num/f64-abs (f64- l-after l-last)) 0.0001)))
+    (ql/qlora-trainer-free! sess tr1)
+    (ql/qlora-model-free! sess m)
+    (ql/qlora-check-clean! sess)))
+
+;; CLI entrypoint: runs unconditional synthetic suite plus optional --ckpt-dir live 32L proof.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (sys-argv))
+         (rtbin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (ckpt-dir (arg-or args "--ckpt-dir" ""))
+         (steps-s (arg-or args "--steps" "5"))
+         (steps (or (s/parse-int-strict steps-s) 5))
+         (req-gpu (has-flag args "--require-gpu"))
+         (started (rt/rt-start-device rtbin "cuda" 0)))
+    (if (eq (car started) 'err)
+      (if req-gpu
+        (error (cat "CUDA required but unavailable: " (str (cdr started))))
+        (progn (print "[SKIP] m11_llama3_qlora_test: CUDA unavailable") 0))
+      (let* ((sess (cdr started))
+             (tmpdir (sh/mktemp-dir "m11_qlora"))
+             (res (xa-try (lambda ()
+                            (test-pytorch-parity! sess tmpdir)
+                            (test-synthetic-e2e! sess tmpdir)
+                            (if (fx> (len ckpt-dir) 0)
+                              (test-live-ckpt! sess ckpt-dir steps tmpdir)
+                              nil)
+                            (ql/qlora-check-clean! sess)))))
+        (sh/rm-rf tmpdir)
+        (rt/rt-stop sess)
+        (if (eq (at res 0) 'ok)
+          (progn (print "M11_LLAMA3_QLORA_PASSED") 0)
+          (error (str (at res 1))))))))
+
+;; Shebang runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

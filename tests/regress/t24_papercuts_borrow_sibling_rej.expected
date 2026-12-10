@@ -1,0 +1,1 @@
+COMPILE-ERROR: Uniqueness error: cannot consume borrowed unique variable w in sibling argument

@@ -1,0 +1,609 @@
+;;; Deterministic concurrency simulation and schedule reduction, with an opt-in live ACR proxy.
+;;; Pure simulation has no host dependencies. Live routing requires --acr and !actors/!io.
+(module acr_chaos
+  (export
+    ChaosRng chaosrng-hi chaosrng-lo chaos-rng-splitmix chaos-rng-new chaos-rng-next64 chaos-rng-next chaos-rng-range chaos-rng-prob chaos-rng-chance
+    SimTimer SimClock simtimer-fire-ms simtimer-seq simtimer-node simtimer-tag simtimer-payload simclock-next-seq
+    sim-clock-new sim-clock-now sim-clock-pending sim-clock-schedule sim-clock-schedule-at sim-clock-pop sim-clock-advance chaos-clock-cancel
+    FaultConfig SimEvent TraceEntry SimTrace SimWorld CheckResult
+    simevent-deliver-ms simevent-seq simevent-kind simevent-src simevent-dst simevent-payload
+    traceentry-step traceentry-virtual-ms traceentry-kind traceentry-src traceentry-dst traceentry-payload
+    checkresult-ok checkresult-seed checkresult-step checkresult-trace checkresult-detail
+    fault-config-default fault-config-make sim-world-new sim-world-now sim-world-step-count sim-world-pending
+    sim-world-trace sim-world-set-skew sim-world-node-time sim-world-send sim-world-schedule-timer sim-world-step
+    chaos-partition chaos-partition-oneway chaos-heal chaos-heal-oneway chaos-heal-all chaos-is-partitioned
+    chaos-crash chaos-restart chaos-is-crashed sim-trace-equal sim-trace-format chaos-check-seeds
+    FaultOp FaultSchedule ShrinkResult make-FaultOp faultop-at-step faultop-kind faultop-a faultop-b faultop-param
+    shrinkresult-reproduced shrinkresult-orig-len shrinkresult-min-len shrinkresult-evals shrinkresult-schedule
+    chaos-apply-fault chaos-schedule-step chaos-shrink
+    ChaosEnvelope make-ChaosEnvelope ChaosNodePid ChaosProxyStats ChaosProxyAck ChaosProxyStatsReply ChaosProxyReply ChaosProxyMsg ChaosProxyPid
+    chaosenvelope-from chaosenvelope-to chaosenvelope-payload
+    chaosproxystats-delivered chaosproxystats-dropped chaosproxystats-partitioned chaosproxystats-delayed chaosproxystats-dropped-dead
+    chaos-proxy-start chaos-proxy-register chaos-proxy-send chaos-proxy-partition chaos-proxy-partition-oneway chaos-proxy-heal chaos-proxy-heal-oneway chaos-proxy-stats chaos-proxy-stop)
+
+  ;; SplitMix64 state uses two unsigned 32-bit limbs, avoiding raw-i64 struct range guards.
+  (struct ChaosRng (hi i64) (lo i64))
+
+  ;; XOR two unsigned 64-bit words, keeping each limb fixnum-safe.
+  (def- xor64 ((a ChaosRng) (b ChaosRng)) -> ChaosRng
+    (make-ChaosRng (fxxor (chaosrng-hi a) (chaosrng-hi b)) (fxxor (chaosrng-lo a) (chaosrng-lo b))))
+
+  ;; Logical right shift by 1..31 bits across the unsigned limb boundary.
+  (def- shr64 ((a ChaosRng) (n i64)) -> ChaosRng
+    (make-ChaosRng (fxshr (chaosrng-hi a) n)
+      (fxor (fxshr (chaosrng-lo a) n) (fxand (fxshl (chaosrng-hi a) (fx- 32 n)) 4294967295))))
+
+  ;; Multiply modulo 2^64 using 16-bit schoolbook limbs; intermediates fit in 34 bits.
+  (def- mul64 ((a ChaosRng) (b ChaosRng)) -> ChaosRng
+    (let* ((a0 (fxand (chaosrng-lo a) 65535)) (a1 (fxshr (chaosrng-lo a) 16))
+           (a2 (fxand (chaosrng-hi a) 65535)) (a3 (fxshr (chaosrng-hi a) 16))
+           (b0 (fxand (chaosrng-lo b) 65535)) (b1 (fxshr (chaosrng-lo b) 16))
+           (b2 (fxand (chaosrng-hi b) 65535)) (b3 (fxshr (chaosrng-hi b) 16))
+           (c0 (+ (* a0 b0))) (c1 (+ (* a1 b0) (* a0 b1) (fxshr c0 16)))
+           (c2 (+ (* a2 b0) (* a1 b1) (* a0 b2) (fxshr c1 16)))
+           (c3 (+ (* a3 b0) (* a2 b1) (* a1 b2) (* a0 b3) (fxshr c2 16))))
+      (make-ChaosRng (fxor (fxand c2 65535) (fxshl (fxand c3 65535) 16))
+        (fxor (fxand c0 65535) (fxshl (fxand c1 65535) 16)))))
+
+  ;; Standard SplitMix64 avalanche with the published multipliers and logical shifts.
+  (def- mix64 ((z ChaosRng)) -> ChaosRng
+    (let* ((a (mul64 (xor64 z (shr64 z 30)) (make-ChaosRng 3210233709 484763065)))
+           (b (mul64 (xor64 a (shr64 a 27)) (make-ChaosRng 2496678331 321982955))))
+      (xor64 b (shr64 b 31))))
+
+  ;; Preserve signed seed bits, sign-extending negative guarded Alien i64 seeds into 64-bit state.
+  (def chaos-rng-new ((seed i64)) -> ChaosRng
+    (make-ChaosRng (fxand (fxshr seed 32) 4294967295) (fxand seed 4294967295)))
+
+  ;; Add the SplitMix64 Weyl increment with explicit carry and modulo-32-bit limb masking.
+  (def- advance64 ((rng ChaosRng)) -> ChaosRng
+    (let ((lo (+ (chaosrng-lo rng) 2135587861)))
+      (make-ChaosRng (fxand (+ (chaosrng-hi rng) 2654435769 (fxshr lo 32)) 4294967295) (fxand lo 4294967295))))
+
+  ;; Expose the exact first standard unsigned SplitMix64 output as (hi, lo) limbs.
+  (def chaos-rng-splitmix ((seed i64)) -> ChaosRng
+    (mix64 (advance64 (chaos-rng-new seed))))
+
+  ;; Return the exact unsigned 64-bit output limbs plus next state, without losing low output bits.
+  (def chaos-rng-next64 ((rng ChaosRng)) -> (pair ChaosRng ChaosRng)
+    (let ((s (advance64 rng))) (cons (mix64 s) s)))
+
+  ;; Advance the full 64-bit stream; return its top 60 bits as a guarded fixnum sample plus next state.
+  (def chaos-rng-next ((rng ChaosRng)) -> (pair i64 ChaosRng)
+    (let* ((p (chaos-rng-next64 rng)) (out (car p)))
+      (cons (fxor (fxshl (chaosrng-hi out) 28) (fxshr (chaosrng-lo out) 4)) (cdr p))))
+
+  ;; Reject the short modulo tail so bounded fixnum samples are unbiased.
+  (def- range-loop ((rng ChaosRng) (lo i64) (span i64) (limit i64)) -> (pair i64 ChaosRng)
+    (let ((p (chaos-rng-next rng)))
+      (if (<= (car p) limit)
+        (cons (+ lo (mod (car p) span)) (cdr p))
+        (range-loop (cdr p) lo span limit))))
+
+  ;; Sample inclusive fixnum bounds; spans exceeding the guarded fixnum maximum fail explicitly.
+  (def chaos-rng-range ((rng ChaosRng) (lo i64) (hi i64)) -> (pair i64 ChaosRng)
+    (if (<= hi lo)
+      (cons lo rng)
+      (let ((span (+ (- hi lo) 1)))
+        (if (> span 1152921504606846975)
+          (error "chaos-rng-range: span exceeds fixnum maximum")
+          (range-loop rng lo span (- (* (/ 1152921504606846976 span) span) 1))))))
+
+  ;; Sample a clamped percent probability; endpoints consume no randomness.
+  (def chaos-rng-prob ((rng ChaosRng) (pct i64)) -> (pair bool ChaosRng)
+    (cond ((<= pct 0) (cons nil rng))
+          ((>= pct 100) (cons t rng))
+          (t (let ((p (chaos-rng-range rng 0 99))) (cons (< (car p) pct) (cdr p))))))
+
+  ;; Sample a clamped per-thousand probability; endpoints consume no randomness.
+  (def chaos-rng-chance ((rng ChaosRng) (permille i64)) -> (pair bool ChaosRng)
+    (cond ((<= permille 0) (cons nil rng))
+          ((>= permille 1000) (cons t rng))
+          (t (let ((p (chaos-rng-range rng 0 999))) (cons (< (car p) permille) (cdr p))))))
+
+  ;; Stable priority timer entry; seq breaks equal-deadline ties in insertion order.
+  (struct SimTimer (fire-ms i64) (seq i64) (node str) (tag sym) (payload str))
+  ;; Immutable monotonic time and sorted timer queue, advancing directly to the next deadline.
+  (struct SimClock (now-ms i64) (next-seq i64) (queue (list SimTimer)))
+
+  ;; Restore a scanned reverse prefix without non-tail recursion.
+  (def- (rev-append a) ((pre (list a)) (xs (list a))) -> (list a)
+    (if (null pre) xs (rev-append (cdr pre) (cons (car pre) xs))))
+
+  ;; Stable priority insertion keeps all timer deadlines ordered.
+  (def- timer-insert ((item SimTimer) (q (list SimTimer)) (acc (list SimTimer))) -> (list SimTimer)
+    (cond ((null q) (rev-append acc (list item)))
+          ((< (simtimer-fire-ms item) (simtimer-fire-ms (car q))) (rev-append acc (cons item q)))
+          (t (timer-insert item (cdr q) (cons (car q) acc)))))
+
+  ;; Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+  (def- sat-add-nonneg ((a i64) (b i64)) -> i64
+    (if (fx> b (fx- 1152921504606846975 a)) 1152921504606846975 (fx+ a b)))
+
+  ;; Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+  (def- sat-add-signed ((a i64) (b i64)) -> i64
+    (if (fx>= b 0) (sat-add-nonneg a b) (fx+ a b)))
+
+  ;; Start at a nonnegative virtual millisecond timestamp.
+  (def sim-clock-new ((start i64)) -> SimClock
+    (make-SimClock (if (< start 0) 0 start) 0 nil))
+  ;; Expose the monotonic timestamp, not wall time.
+  (def sim-clock-now ((clk SimClock)) -> i64 (simclock-now-ms clk))
+  ;; Count queued timers, including deadlines already passed by explicit advance.
+  (def sim-clock-pending ((clk SimClock)) -> i64 (len (simclock-queue clk)))
+  ;; Clamp past deadlines to now and preserve FIFO order for ties.
+  (def sim-clock-schedule-at ((clk SimClock) (at-ms i64) (node str) (tag sym) (payload str)) -> SimClock
+    (let* ((now (simclock-now-ms clk)) (fire (if (< at-ms now) now at-ms)) (seq (simclock-next-seq clk)))
+      (make-SimClock now (+ seq 1) (timer-insert (make-SimTimer fire seq node tag payload) (simclock-queue clk) nil))))
+  ;; Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
+  (def sim-clock-schedule ((clk SimClock) (delay i64) (node str) (tag sym) (payload str)) -> SimClock
+    (sim-clock-schedule-at clk (sat-add-nonneg (sim-clock-now clk) (if (< delay 0) 0 delay)) node tag payload))
+  ;; Pop one timer and jump to its deadline; empty queues return nil without changing time.
+  (def sim-clock-pop ((clk SimClock)) -> (pair (? SimTimer) SimClock)
+    (let ((q (simclock-queue clk)))
+      (if (null q) (cons nil clk)
+        (let ((fire (simtimer-fire-ms (car q))) (now (sim-clock-now clk)))
+          (cons (car q) (make-SimClock (if (> fire now) fire now) (simclock-next-seq clk) (cdr q)))))))
+  ;; Tail-recursively remove all timers matching seq while preserving deadline order.
+  (def- timer-remove-seq ((seq i64) (q (list SimTimer)) (acc (list SimTimer))) -> (list SimTimer)
+    (cond ((null q) (reverse acc))
+          ((= (simtimer-seq (car q)) seq) (timer-remove-seq seq (cdr q) acc))
+          (t (timer-remove-seq seq (cdr q) (cons (car q) acc)))))
+  ;; Cancel exactly the timer identity returned by simtimer-seq; unknown identities leave the clock unchanged.
+  (def chaos-clock-cancel ((clk SimClock) (seq i64)) -> SimClock
+    (make-SimClock (simclock-now-ms clk) (simclock-next-seq clk)
+      (timer-remove-seq seq (simclock-queue clk) nil)))
+  ;; Advance monotonically without discarding overdue timers, saturating at i64 max.
+  (def sim-clock-advance ((clk SimClock) (delta i64)) -> SimClock
+    (make-SimClock (sat-add-nonneg (sim-clock-now clk) (if (< delta 0) 0 delta))
+      (simclock-next-seq clk) (simclock-queue clk)))
+
+  ;; Percent probabilities and inclusive latency bounds; reorder adds extra latency.
+  (struct FaultConfig (drop-pct i64) (dup-pct i64) (min-delay-ms i64) (max-delay-ms i64) (reorder-pct i64))
+  ;; Virtual event identity survives delays and determines FIFO ties.
+  (struct SimEvent (deliver-ms i64) (seq i64) (kind sym) (src str) (dst str) (payload str))
+  ;; Dispatches preserve exact application payload bytes; fault records serialize their control arguments.
+  (struct TraceEntry (step i64) (virtual-ms i64) (kind sym) (src str) (dst str) (payload str))
+  ;; Chronological public trace, stored reversed inside worlds for O(1) recording.
+  (type SimTrace (list TraceEntry))
+  ;; Persistent complete simulator state. No map iteration or host entropy influences dispatch.
+  (struct SimWorld (now-ms i64) (step i64) (next-seq i64) (rng ChaosRng) (cfg FaultConfig)
+    (queue (list SimEvent)) (partitions (map str bool)) (crashed (map str bool))
+    (clock-skew (map str i64)) (trace-rev SimTrace))
+  ;; Exact first failure, or ok with sentinel seed -1 when every checked run passes.
+  (struct CheckResult (ok bool) (seed i64) (step i64) (trace SimTrace) (detail str))
+
+  ;; Length framing avoids link collisions when node names themselves contain arrows or delimiters.
+  (def- link-key ((a str) (b str)) -> str (cat (str (len a)) ":" a b))
+  ;; Clamp percent parameters at their public boundary.
+  (def- pct ((x i64)) -> i64 (cond ((< x 0) 0) ((> x 100) 100) (t x)))
+  ;; Fault-free fixed one-millisecond transport.
+  (def fault-config-default () -> FaultConfig (make-FaultConfig 0 0 1 1 0))
+  ;; Canonicalize public probabilities and negative/reversed latency bounds.
+  (def fault-config-make ((drop i64) (dup i64) (min-ms i64) (max-ms i64) (reorder i64)) -> FaultConfig
+    (let ((lo (if (< min-ms 0) 0 min-ms)))
+      (make-FaultConfig (pct drop) (pct dup) lo (if (< max-ms lo) lo max-ms) (pct reorder))))
+  ;; Seed a fresh persistent network without external entropy.
+  (def sim-world-new ((seed i64) (cfg FaultConfig)) -> SimWorld
+    (make-SimWorld 0 0 0 (chaos-rng-new seed) cfg nil (make-map) (make-map) (make-map) nil))
+  ;; Expose global virtual time, unaffected by node skew.
+  (def sim-world-now ((w SimWorld)) -> i64 (simworld-now-ms w))
+  ;; Count dispatched queue entries, including blocked arrivals.
+  (def sim-world-step-count ((w SimWorld)) -> i64 (simworld-step w))
+  ;; Count queued messages and timers.
+  (def sim-world-pending ((w SimWorld)) -> i64 (len (simworld-queue w)))
+  ;; Return chronological immutable records.
+  (def sim-world-trace ((w SimWorld)) -> SimTrace (reverse (simworld-trace-rev w)))
+  ;; Copy a named world with only the specified (:field expression) overrides.
+  (defmacro chaos-world-with (w &rest changes)
+    (let ((field (lambda (key keep)
+                   (let ((change (assoc key changes)))
+                     (if change (car (cdr change)) keep)))))
+      (list 'make-simworld
+        (field ':now-ms (list 'simworld-now-ms w))
+        (field ':step (list 'simworld-step w))
+        (field ':next-seq (list 'simworld-next-seq w))
+        (field ':rng (list 'simworld-rng w))
+        (field ':cfg (list 'simworld-cfg w))
+        (field ':queue (list 'simworld-queue w))
+        (field ':partitions (list 'simworld-partitions w))
+        (field ':crashed (list 'simworld-crashed w))
+        (field ':clock-skew (list 'simworld-clock-skew w))
+        (field ':trace-rev (list 'simworld-trace-rev w)))))
+
+  ;; Record control faults and dispatches without advancing the dispatch step.
+  (def- record ((w SimWorld) (kind sym) (a str) (b str) (payload str)) -> SimWorld
+    (chaos-world-with w
+      (:trace-rev (cons (make-TraceEntry (simworld-step w) (simworld-now-ms w) kind a b payload)
+                           (simworld-trace-rev w)))))
+  ;; Replace network partitions while retaining every other world component.
+  (def- set-parts ((w SimWorld) (parts (map str bool))) -> SimWorld
+    (chaos-world-with w (:partitions parts)))
+  ;; Set and trace local skew; it never changes the global scheduler's monotonic ordering.
+  (def sim-world-set-skew ((w SimWorld) (node str) (skew i64)) -> SimWorld
+    (record (chaos-world-with w (:clock-skew (put (simworld-clock-skew w) node skew)))
+      'skew node node (str skew)))
+  ;; Local perceived time may be negative; positive overflow saturates at i64 max.
+  (def sim-world-node-time ((w SimWorld) (node str)) -> i64
+    (sat-add-signed (sim-world-now w) (get-or (simworld-clock-skew w) node 0)))
+  ;; Block a directed link, without blocking reverse traffic.
+  (def chaos-partition-oneway ((w SimWorld) (a str) (b str)) -> SimWorld
+    (record (set-parts w (put (simworld-partitions w) (link-key a b) t)) 'partition-oneway a b ""))
+  ;; Block both directed links atomically.
+  (def chaos-partition ((w SimWorld) (a str) (b str)) -> SimWorld
+    (record (set-parts w (put (put (simworld-partitions w) (link-key a b) t) (link-key b a) t)) 'partition a b ""))
+  ;; Heal only the selected direction, retaining reverse-link isolation.
+  (def chaos-heal-oneway ((w SimWorld) (a str) (b str)) -> SimWorld
+    (record (set-parts w (del (simworld-partitions w) (link-key a b))) 'heal-oneway a b ""))
+  ;; Heal both directed links without affecting unrelated partitions.
+  (def chaos-heal ((w SimWorld) (a str) (b str)) -> SimWorld
+    (record (set-parts w (del (del (simworld-partitions w) (link-key a b)) (link-key b a))) 'heal a b ""))
+  ;; Heal every link explicitly, recording the transition.
+  (def chaos-heal-all ((w SimWorld)) -> SimWorld (record (set-parts w (make-map)) 'heal-all "" "" ""))
+  ;; Query a directed partition using a collision-free key.
+  (def chaos-is-partitioned ((w SimWorld) (a str) (b str)) -> bool
+    (get-or (simworld-partitions w) (link-key a b) nil))
+  ;; Tail-recursively purge all pending timers destined for a crashed node.
+  (def- purge-node-timers ((node str) (q (list SimEvent)) (acc (list SimEvent))) -> (list SimEvent)
+    (cond ((null q) (reverse acc))
+          ((and (eq (simevent-kind (car q)) 'timer) (equal (simevent-dst (car q)) node))
+           (purge-node-timers node (cdr q) acc))
+          (t (purge-node-timers node (cdr q) (cons (car q) acc)))))
+  ;; Purge volatile timers on crash and queue lifecycle notifications for the workload callback.
+  (def- node-status ((w SimWorld) (node str) (down bool)) -> SimWorld
+    (let* ((q (if down (purge-node-timers node (simworld-queue w) nil) (simworld-queue w)))
+           (seq (simworld-next-seq w)) (kind (if down 'crash 'restart)))
+      (record (chaos-world-with w
+                (:next-seq (+ seq 1))
+                (:queue (event-insert (make-SimEvent (sim-world-now w) seq kind node node "") q nil))
+                (:crashed (put (simworld-crashed w) node down)))
+        kind node node "")))
+  ;; Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics.
+  (def chaos-crash ((w SimWorld) (node str)) -> SimWorld (node-status w node t))
+  ;; Restart notifies the workload to initialize fresh volatile state, without resurrecting old timers.
+  (def chaos-restart ((w SimWorld) (node str)) -> SimWorld (node-status w node nil))
+  ;; Query virtual liveness.
+  (def chaos-is-crashed ((w SimWorld) (node str)) -> bool (get-or (simworld-crashed w) node nil))
+  ;; Compare priority by deadline and immutable event sequence.
+  (def- event-before ((a SimEvent) (b SimEvent)) -> bool
+    (or (< (simevent-deliver-ms a) (simevent-deliver-ms b))
+        (and (= (simevent-deliver-ms a) (simevent-deliver-ms b)) (< (simevent-seq a) (simevent-seq b)))))
+  ;; Stable sorted insertion supports jitter, duplicates, and explicit queue delay faults.
+  (def- event-insert ((ev SimEvent) (q (list SimEvent)) (acc (list SimEvent))) -> (list SimEvent)
+    (cond ((null q) (rev-append acc (list ev)))
+          ((event-before ev (car q)) (rev-append acc (cons ev q)))
+          (t (event-insert ev (cdr q) (cons (car q) acc)))))
+  ;; Replace queue, RNG, and next sequence together after scheduling.
+  (def- set-queue ((w SimWorld) (q (list SimEvent)) (rng ChaosRng) (seq i64)) -> SimWorld
+    (chaos-world-with w (:next-seq seq) (:rng rng) (:queue q)))
+  ;; Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+  ;; clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
+  (def- sample-delay ((rng ChaosRng) (cfg FaultConfig)) -> (pair i64 ChaosRng)
+    (let* ((lo (faultconfig-min-delay-ms cfg))
+           (hi0 (faultconfig-max-delay-ms cfg))
+           (hi (if (fx>= (fx- hi0 lo) 1152921504606846975) (fx- hi0 1) hi0))
+           (p (chaos-rng-range rng lo hi))
+           (r (chaos-rng-prob (cdr p) (faultconfig-reorder-pct cfg))))
+      (if (car r)
+        (let* ((span (fx+ (fx- hi lo) 1))
+               (extra-hi (if (fx> span 288230376151711743) 1152921504606846975 (fx* span 4)))
+               (extra (chaos-rng-range (cdr r) span extra-hi)))
+          (cons (sat-add-nonneg (car p) (car extra)) (cdr extra)))
+        (cons (car p) (cdr r)))))
+  ;; Queue a transport message or timer with a clamped deadline and a fresh sequence number.
+  (def- enqueue-event ((w SimWorld) (kind sym) (a str) (b str) (payload str) (delay i64) (rng ChaosRng)) -> SimWorld
+    (let* ((seq (simworld-next-seq w))
+           (due (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)))
+           (ev (make-SimEvent due seq kind a b payload)))
+      (set-queue w (event-insert ev (simworld-queue w) nil) rng (+ seq 1))))
+  ;; Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
+  (def sim-world-send ((w SimWorld) (a str) (b str) (payload str)) -> SimWorld
+    (if (or (chaos-is-crashed w a) (chaos-is-crashed w b) (chaos-is-partitioned w a b))
+      (record w 'drop a b payload)
+      (let* ((cfg (simworld-cfg w)) (drop (chaos-rng-prob (simworld-rng w) (faultconfig-drop-pct cfg))))
+        (if (car drop)
+          (record (set-queue w (simworld-queue w) (cdr drop) (simworld-next-seq w)) 'drop a b payload)
+          (let* ((delay (sample-delay (cdr drop) cfg)) (dup (chaos-rng-prob (cdr delay) (faultconfig-dup-pct cfg)))
+                 (w1 (enqueue-event w 'msg a b payload (car delay) (cdr dup))))
+            (if (car dup)
+              (let ((d2 (sample-delay (cdr dup) cfg)))
+                (record (enqueue-event w1 'msg a b payload (car d2) (cdr d2)) 'dup a b payload))
+              w1))))))
+  ;; Node timers bypass partitions; attempts to schedule while crashed are dropped immediately.
+  (def sim-world-schedule-timer ((w SimWorld) (delay i64) (node str) (payload str)) -> SimWorld
+    (if (chaos-is-crashed w node)
+      (record w 'drop node node payload)
+      (enqueue-event w 'timer node node payload delay (simworld-rng w))))
+  ;; Dispatch exactly one queue entry. nil means empty OR blocked; callers inspect pending count to continue.
+  (def sim-world-step ((w SimWorld)) -> (pair (? SimEvent) SimWorld)
+    (let ((q (simworld-queue w)))
+      (if (null q) (cons nil w)
+        (let* ((ev (car q)) (at-ms (simevent-deliver-ms ev)) (now (sim-world-now w))
+               (w1 (chaos-world-with w (:now-ms (if (> at-ms now) at-ms now))
+                     (:step (+ (simworld-step w) 1)) (:queue (cdr q))))
+               (blocked (and (not (or (eq (simevent-kind ev) 'crash) (eq (simevent-kind ev) 'restart)))
+                 (or (chaos-is-crashed w (simevent-dst ev))
+                   (and (eq (simevent-kind ev) 'msg) (chaos-is-partitioned w (simevent-src ev) (simevent-dst ev)))))))
+          (cons (if blocked nil ev) (record w1 (if blocked 'drop (simevent-kind ev))
+            (simevent-src ev) (simevent-dst ev) (simevent-payload ev)))))))
+  ;; Compare all record fields, including payload bytes and fault transitions.
+  (def sim-trace-equal ((a SimTrace) (b SimTrace)) -> bool (equal a b))
+  ;; Canonical S-expression serialization is unambiguous even for newlines, arrows, and quotes in payloads.
+  (def sim-trace-format ((tr SimTrace)) -> str (str tr))
+
+  ;; Check initial state and every dispatch, bounding dropped arrivals as well as delivered events.
+  (def- (run-seed s) ((seed i64) (rem i64) (state s) (w SimWorld)
+    (step-fn (fn (SimEvent s SimWorld) (pair s SimWorld))) (inv (fn (s SimWorld) (? str)))) -> (? CheckResult)
+    (let ((err (inv state w)))
+      (cond ((not (null err)) (make-CheckResult nil seed (simworld-step w) (sim-world-trace w) err))
+            ((or (<= rem 0) (= (sim-world-pending w) 0)) nil)
+            (t (let* ((p (sim-world-step w)) (ev (car p)) (w1 (cdr p)))
+              (if (null ev) (run-seed seed (- rem 1) state w1 step-fn inv)
+                (let ((res (step-fn ev state w1))) (run-seed seed (- rem 1) (car res) (cdr res) step-fn inv))))))))
+  ;; Stop at the first failing seed and retain its exact diagnostic and trace.
+  (def- (seeds-loop s) ((seed i64) (n i64) (steps i64) (cfg FaultConfig)
+    (init (fn (i64 SimWorld) (pair s SimWorld))) (step-fn (fn (SimEvent s SimWorld) (pair s SimWorld)))
+    (inv (fn (s SimWorld) (? str)))) -> CheckResult
+    (if (<= n 0) (make-CheckResult t -1 0 nil "")
+      (let* ((p (init seed (sim-world-new seed cfg))) (fail (run-seed seed steps (car p) (cdr p) step-fn inv))
+             (next-seed (if (fx= seed 1152921504606846975) -1152921504606846976 (fx+ seed 1))))
+        (if (null fail) (seeds-loop next-seed (- n 1) steps cfg init step-fn inv) fail))))
+  ;; Workload transitions and invariant are pure callbacks; nil diagnostic means invariant holds.
+  (def (chaos-check-seeds s) ((seed i64) (n i64) (steps i64) (cfg FaultConfig)
+    (init (fn (i64 SimWorld) (pair s SimWorld))) (step-fn (fn (SimEvent s SimWorld) (pair s SimWorld)))
+    (inv (fn (s SimWorld) (? str)))) -> CheckResult
+    (seeds-loop seed n steps cfg init step-fn inv))
+
+  ;; Faults apply before dispatch at-step; delay/drop select queued messages by directed link.
+  (struct FaultOp (at-step i64) (kind sym) (a str) (b str) (param i64))
+  ;; Replay schedules use nonnegative nondecreasing dispatch indexes, not stable event identities.
+  (type FaultSchedule (list FaultOp))
+  ;; Shrinker result reports reproduction and predicate evaluations, never claiming global minimality.
+  (struct ShrinkResult (reproduced bool) (orig-len i64) (min-len i64) (evals i64) (schedule FaultSchedule))
+  ;; Rebuild a sorted event queue after delaying or dropping every queued message on a directed link.
+  (def- fault-queue ((q (list SimEvent)) (op FaultOp) (out (list SimEvent))) -> (list SimEvent)
+    (if (null q) out
+      (let* ((ev (car q)) (hit (and (eq (simevent-kind ev) 'msg) (equal (simevent-src ev) (faultop-a op))
+                                   (equal (simevent-dst ev) (faultop-b op)))))
+        (cond ((and hit (eq (faultop-kind op) 'drop)) (fault-queue (cdr q) op out))
+              ((and hit (eq (faultop-kind op) 'delay))
+                (let ((d (faultop-param op)))
+                  (fault-queue (cdr q) op (event-insert (make-SimEvent (sat-add-nonneg (simevent-deliver-ms ev) (if (< d 0) 0 d))
+                    (simevent-seq ev) (simevent-kind ev) (simevent-src ev) (simevent-dst ev) (simevent-payload ev)) out nil))))
+              (t (fault-queue (cdr q) op (event-insert ev out nil)))))))
+  ;; Apply one explicit injection now; schedule timing belongs to chaos-schedule-step, not this primitive.
+  (def chaos-apply-fault ((w SimWorld) (op FaultOp)) -> SimWorld
+    (let ((k (faultop-kind op)) (a (faultop-a op)) (b (faultop-b op)) (p (faultop-param op)))
+      (cond ((eq k 'partition) (chaos-partition w a b))
+            ((eq k 'partition-oneway) (chaos-partition-oneway w a b))
+            ((eq k 'heal-oneway) (chaos-heal-oneway w a b))
+            ((eq k 'heal) (chaos-heal w a b)) ((eq k 'heal-all) (chaos-heal-all w))
+            ((eq k 'crash) (chaos-crash w a)) ((eq k 'restart) (chaos-restart w a))
+            ((eq k 'skew) (sim-world-set-skew w a p))
+            ((eq k 'inject) (record (sim-world-schedule-timer w p a b) 'inject a a (str (list p b))))
+            ((or (eq k 'drop) (eq k 'delay))
+              (record (set-queue w (fault-queue (simworld-queue w) op nil) (simworld-rng w) (simworld-next-seq w)) k a b (str p)))
+            (t (error (cat "chaos-apply-fault: unknown kind " (str k)))))))
+  ;; Reject malformed ordering rather than silently re-timing a fault hidden behind a later index.
+  (def- validate-schedule ((sched FaultSchedule) (previous i64)) -> bool
+    (if (null sched) t
+      (let ((at-step (faultop-at-step (car sched))))
+        (if (< at-step previous) (error "chaos schedule: indexes must be nonnegative and nondecreasing")
+          (validate-schedule (cdr sched) at-step)))))
+  ;; Apply the validated due prefix, preserving order for equal dispatch indexes.
+  (def- apply-due ((w SimWorld) (sched FaultSchedule)) -> (pair FaultSchedule SimWorld)
+    (if (or (null sched) (> (faultop-at-step (car sched)) (simworld-step w))) (cons sched w)
+      (apply-due (chaos-apply-fault w (car sched)) (cdr sched))))
+  ;; Apply all due faults without dispatching; retained indexes refer to the reduced run's dispatch count.
+  (def chaos-schedule-step ((w SimWorld) (sched FaultSchedule)) -> (pair FaultSchedule SimWorld)
+    (validate-schedule sched 0)
+    (apply-due w sched))
+  ;; Remove a contiguous list interval without changing retained fault dispatch indexes.
+  (def- remove-range ((xs FaultSchedule) (lo i64) (hi i64) (idx i64) (acc FaultSchedule)) -> FaultSchedule
+    (if (null xs) (reverse acc)
+      (remove-range (cdr xs) lo hi (+ idx 1) (if (and (>= idx lo) (< idx hi)) acc (cons (car xs) acc)))))
+  ;; Extract a contiguous chunk for the subset phase of ddmin.
+  (def- take-range ((xs FaultSchedule) (lo i64) (hi i64) (idx i64) (acc FaultSchedule)) -> FaultSchedule
+    (if (or (null xs) (>= idx hi)) (reverse acc)
+      (take-range (cdr xs) lo hi (+ idx 1) (if (>= idx lo) (cons (car xs) acc) acc))))
+  ;; Test subsets then complements; nil is only a miss because empty failure is checked before ddmin.
+  (def- try-chunks ((xs FaultSchedule) (n i64) (idx i64) (subset bool) (evals i64)
+    (pred (fn (FaultSchedule) bool))) -> (pair (? FaultSchedule) i64)
+    (if (>= idx n) (cons nil evals)
+      (let* ((total (len xs)) (lo (/ (* total idx) n)) (hi (/ (* total (+ idx 1)) n))
+             (cand (if subset (take-range xs lo hi 0 nil) (remove-range xs lo hi 0 nil))))
+        (if (pred cand) (cons cand (+ evals 1)) (try-chunks xs n (+ idx 1) subset (+ evals 1) pred)))))
+  ;; Refine binary partitions until every single deletion is tested on the final failing sequence.
+  (def- ddmin ((xs FaultSchedule) (n i64) (orig i64) (evals i64) (pred (fn (FaultSchedule) bool))) -> ShrinkResult
+    (let ((total (len xs)))
+      (if (<= total 1) (make-ShrinkResult t orig total evals xs)
+        (let* ((gran (if (> n total) total n)) (sub (try-chunks xs gran 0 t evals pred)))
+          (if (not (null (car sub))) (ddmin (car sub) 2 orig (cdr sub) pred)
+            (let ((comp (if (= gran 2) (cons nil (cdr sub)) (try-chunks xs gran 0 nil (cdr sub) pred))))
+              (cond ((not (null (car comp))) (ddmin (car comp) (if (> gran 2) (- gran 1) 2) orig (cdr comp) pred))
+                    ((< gran total) (ddmin xs (* gran 2) orig (cdr comp) pred))
+                    (t (make-ShrinkResult t orig total (cdr comp) xs)))))))))
+  ;; The pure predicate must identify the SAME violation, not just any failure. Result is 1-minimal.
+  (def chaos-shrink ((sched FaultSchedule) (pred (fn (FaultSchedule) bool))) -> ShrinkResult
+    (validate-schedule sched 0)
+    (let ((orig (len sched)))
+      (cond ((not (pred sched)) (make-ShrinkResult nil orig orig 1 sched))
+            ((null sched) (make-ShrinkResult t 0 0 1 nil))
+            ((pred nil) (make-ShrinkResult t orig 0 2 nil))
+            (t (ddmin sched 2 orig 2 pred)))))
+
+  ;; Routed application envelope shared by all registered actors.
+  (struct ChaosEnvelope (from str) (to str) (payload str))
+  ;; Wave-T9A typed target mailbox, never an erased pid.
+  (type ChaosNodePid (pid ChaosEnvelope))
+  ;; Live routing counters count attempted delivery, drops, partition blocks, delayed sends, and dead targets.
+  (struct ChaosProxyStats (delivered i64) (dropped i64) (partitioned i64) (delayed i64) (dropped-dead i64))
+  ;; Correlated control acknowledgement carrying the caller's request ref and status tag.
+  (struct ChaosProxyAck (ref i64) (status sym))
+  ;; Correlated stats response carrying the caller's request ref and counter snapshot.
+  (struct ChaosProxyStatsReply (ref i64) (stats ChaosProxyStats))
+  ;; Control response mailbox is separate from the target application mailbox.
+  (type ChaosProxyReply (or ChaosProxyAck ChaosProxyStatsReply))
+  ;; Typed live proxy protocol; serialized controls form barriers for earlier sends from the same caller.
+  (data ChaosProxyMsg
+    (ProxyRegister (name str) (target ChaosNodePid) (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxySend (from str) (to str) (payload str))
+    (ProxyPartition (a str) (b str) (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxyPartitionOneway (a str) (b str) (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxyHeal (a str) (b str) (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxyHealOneway (a str) (b str) (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxyStats (ref i64) (reply-to (pid ChaosProxyReply)))
+    (ProxyStop (ref i64) (reply-to (pid ChaosProxyReply))))
+  ;; Typed proxy actor mailbox.
+  (type ChaosProxyPid (pid ChaosProxyMsg))
+  ;; Pending live envelope priority; wall deadlines are not a deterministic replay guarantee.
+  (struct ProxyPending (due-ms i64) (seq i64) (from str) (to str) (payload str))
+  ;; Isolate host time at the live adapter boundary.
+  (def- wall-ms () -> i64 !io (/ (sys-time-ns) 1000000))
+  ;; Mint a monotonic positive fixnum correlation token for synchronous proxy controls.
+  (def- fresh-ref () -> i64 !io
+    (let ((v (fxand (sys-time-ns) 1152921504606846975)))
+      (if (fx= v 0) 1 v)))
+  ;; Stable deadline insertion for seeded delays.
+  (def- pending-insert ((ev ProxyPending) (q (list ProxyPending)) (acc (list ProxyPending))) -> (list ProxyPending)
+    (cond ((null q) (rev-append acc (list ev)))
+          ((< (proxypending-due-ms ev) (proxypending-due-ms (car q))) (rev-append acc (cons ev q)))
+          (t (pending-insert ev (cdr q) (cons (car q) acc)))))
+  ;; Evict every node alias pointing to a dead pid and mark those names as dead.
+  (def- (evict-dead-keys m) ((ks (list str)) (dead-pid (pid m)) (nodes (map str ChaosNodePid)) (dead (map str bool)))
+    -> (pair (map str ChaosNodePid) (map str bool))
+    (if (null ks) (cons nodes dead)
+      (let ((k (car ks)))
+        (if (equal (get nodes k) dead-pid)
+          (evict-dead-keys (cdr ks) dead-pid (del nodes k) (put dead k t))
+          (evict-dead-keys (cdr ks) dead-pid nodes dead)))))
+  ;; Non-blockingly process all queued monitor DOWN notices before routing or flushing messages.
+  (def- drain-downs ((nodes (map str ChaosNodePid)) (dead (map str bool)))
+    -> (pair (map str ChaosNodePid) (map str bool)) !actors
+    (recv-match
+      ((list 'down p _reason) :when (pidp p)
+        (let ((next (evict-dead-keys (map-keys nodes) p nodes dead)))
+          (drain-downs (car next) (cdr next))))
+      ((list ':DOWN _ref p _reason) :when (pidp p)
+        (let ((next (evict-dead-keys (map-keys nodes) p nodes dead)))
+          (drain-downs (car next) (cdr next))))
+      ((:after 0) (cons nodes dead))))
+  ;; Attempt delivery only to live, unpartitioned targets; dead targets increment dropped-dead.
+  (def- deliver ((nodes (map str ChaosNodePid)) (dead (map str bool)) (parts (map str bool)) (st ChaosProxyStats)
+    (a str) (b str) (payload str)) -> ChaosProxyStats (!actors !try)
+    (let ((d (chaosproxystats-delivered st)) (dr (chaosproxystats-dropped st))
+          (p (chaosproxystats-partitioned st)) (dl (chaosproxystats-delayed st))
+          (dd (chaosproxystats-dropped-dead st)))
+      (cond ((get-or parts (link-key a b) nil) (make-ChaosProxyStats d dr (+ p 1) dl dd))
+            ((not (has nodes b))
+              (if (get-or dead b nil)
+                (make-ChaosProxyStats d dr p dl (+ dd 1))
+                (make-ChaosProxyStats d (+ dr 1) p dl dd)))
+            (t (let ((res (xa-try (lambda () (send (get nodes b) (make-ChaosEnvelope a b payload))))))
+              (if (eq (at res 0) 'ok)
+                (make-ChaosProxyStats (+ d 1) dr p dl dd)
+                (make-ChaosProxyStats d dr p dl (+ dd 1))))))))
+  ;; Flush due envelopes before receiving the next control, rechecking partitions and liveness on arrival.
+  (def- flush ((now i64) (q (list ProxyPending)) (nodes (map str ChaosNodePid)) (dead (map str bool))
+    (parts (map str bool)) (st ChaosProxyStats)) -> (pair (list ProxyPending) ChaosProxyStats) (!actors !try)
+    (if (or (null q) (> (proxypending-due-ms (car q)) now)) (cons q st)
+      (let ((ev (car q)))
+        (flush now (cdr q) nodes dead parts
+          (deliver nodes dead parts st (proxypending-from ev) (proxypending-to ev) (proxypending-payload ev))))))
+  ;; Tail-position recv-match loop routes deterministic decisions; live wall-time interleavings are not replayable.
+  (def- proxy-loop ((rng ChaosRng) (cfg FaultConfig) (nodes (map str ChaosNodePid)) (dead (map str bool))
+    (parts (map str bool)) (q (list ProxyPending)) (seq i64) (stats ChaosProxyStats)) -> sym (!io !actors !try)
+    (let* ((drained (drain-downs nodes dead)) (live-nodes (car drained)) (dead-nodes (cdr drained))
+           (now (wall-ms)) (f (flush now q live-nodes dead-nodes parts stats)) (pending (car f)) (st (cdr f))
+           (wait (if (null pending) 5000 (let ((d (- (proxypending-due-ms (car pending)) now))) (cond ((<= d 0) 1) ((> d 5000) 5000) (t d))))))
+      (recv-match
+        ((list 'down p _reason) :when (pidp p)
+          (let ((next (evict-dead-keys (map-keys live-nodes) p live-nodes dead-nodes)))
+            (proxy-loop rng cfg (car next) (cdr next) parts pending seq st)))
+        ((list ':DOWN _ref p _reason) :when (pidp p)
+          (let ((next (evict-dead-keys (map-keys live-nodes) p live-nodes dead-nodes)))
+            (proxy-loop rng cfg (car next) (cdr next) parts pending seq st)))
+        ((ProxyRegister name target ref reply)
+          (if (and (has live-nodes name) (equal (get live-nodes name) target)) nil (monitor target))
+          (let ((next (drain-downs (put live-nodes name target) (del dead-nodes name))))
+            (send reply (make-ChaosProxyAck ref 'ok))
+            (proxy-loop rng cfg (car next) (cdr next) parts pending seq st)))
+        ((ProxyPartition a b ref reply)
+          (send reply (make-ChaosProxyAck ref 'ok))
+          (proxy-loop rng cfg live-nodes dead-nodes (put (put parts (link-key a b) t) (link-key b a) t) pending seq st))
+        ((ProxyPartitionOneway a b ref reply)
+          (send reply (make-ChaosProxyAck ref 'ok))
+          (proxy-loop rng cfg live-nodes dead-nodes (put parts (link-key a b) t) pending seq st))
+        ((ProxyHeal a b ref reply)
+          (send reply (make-ChaosProxyAck ref 'ok))
+          (proxy-loop rng cfg live-nodes dead-nodes (del (del parts (link-key a b)) (link-key b a)) pending seq st))
+        ((ProxyHealOneway a b ref reply)
+          (send reply (make-ChaosProxyAck ref 'ok))
+          (proxy-loop rng cfg live-nodes dead-nodes (del parts (link-key a b)) pending seq st))
+        ((ProxyStats ref reply)
+          (send reply (make-ChaosProxyStatsReply ref st))
+          (proxy-loop rng cfg live-nodes dead-nodes parts pending seq st))
+        ((ProxyStop ref reply) (send reply (make-ChaosProxyAck ref 'stopped)) 'stopped)
+        ((ProxySend a b payload)
+          (cond ((get-or parts (link-key a b) nil)
+                  (proxy-loop rng cfg live-nodes dead-nodes parts pending seq
+                    (make-ChaosProxyStats (chaosproxystats-delivered st) (chaosproxystats-dropped st)
+                      (+ (chaosproxystats-partitioned st) 1) (chaosproxystats-delayed st) (chaosproxystats-dropped-dead st))))
+                (t (let ((dr (chaos-rng-prob rng (faultconfig-drop-pct cfg))))
+                  (if (car dr)
+                    (proxy-loop (cdr dr) cfg live-nodes dead-nodes parts pending seq
+                      (make-ChaosProxyStats (chaosproxystats-delivered st) (+ (chaosproxystats-dropped st) 1)
+                        (chaosproxystats-partitioned st) (chaosproxystats-delayed st) (chaosproxystats-dropped-dead st)))
+                    (let ((delay (sample-delay (cdr dr) cfg)))
+                      (if (<= (car delay) 0)
+                        (proxy-loop (cdr delay) cfg live-nodes dead-nodes parts pending seq
+                          (deliver live-nodes dead-nodes parts st a b payload))
+                        (proxy-loop (cdr delay) cfg live-nodes dead-nodes parts
+                          (pending-insert (make-ProxyPending (sat-add-nonneg (wall-ms) (car delay)) seq a b payload) pending nil) (+ seq 1)
+                          (make-ChaosProxyStats (chaosproxystats-delivered st) (chaosproxystats-dropped st)
+                            (chaosproxystats-partitioned st) (+ (chaosproxystats-delayed st) 1)
+                            (chaosproxystats-dropped-dead st))))))))))
+        ((:after wait) (proxy-loop rng cfg live-nodes dead-nodes parts pending seq st)))))
+  ;; Spawn a typed live green-actor proxy. Duplicate probability is simulator-only in this adapter.
+  (def chaos-proxy-start ((seed i64) (cfg FaultConfig)) -> ChaosProxyPid (!io !actors !try)
+    (spawn (lambda () (proxy-loop (chaos-rng-new seed) cfg (make-map) (make-map) (make-map) nil 0
+      (make-ChaosProxyStats 0 0 0 0 0))) nil))
+  ;; Await a correlated control acknowledgement matching both the minted ref and expected status tag.
+  (def- await-ack ((ref i64) (expected sym)) -> bool !actors
+    (recv-match
+      ((ChaosProxyAck r status) :when (and (fx= r ref) (eq status expected)) t)
+      ((:after 5000) nil)))
+  ;; Send a live proxy control command and await its correlated status acknowledgement.
+  (defmacro chaos-proxy-ack-call (proxy command status &rest args)
+    (list 'let (list (list 'ref# (list 'fresh-ref)))
+      (list 'send proxy (cons command (append args '(ref# (self)))))
+      (list 'await-ack 'ref# status)))
+
+  ;; Register or replace a typed target; correlates the reply with a fresh monotonic ref.
+  (def chaos-proxy-register ((proxy ChaosProxyPid) (name str) (target ChaosNodePid)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyRegister 'ok name target))
+  ;; Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt.
+  (def chaos-proxy-send ((proxy ChaosProxyPid) (a str) (b str) (payload str)) -> bool !actors
+    (send proxy (ProxySend a b payload)) t)
+  ;; Acknowledge installation of a bidirectional live partition using a correlated ref.
+  (def chaos-proxy-partition ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyPartition 'ok a b))
+  ;; Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref.
+  (def chaos-proxy-partition-oneway ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyPartitionOneway 'ok a b))
+  ;; Acknowledge healing both directed live links using a correlated ref.
+  (def chaos-proxy-heal ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyHeal 'ok a b))
+  ;; Acknowledge healing a single directed live link (a -> b only) using a correlated ref.
+  (def chaos-proxy-heal-oneway ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyHealOneway 'ok a b))
+  ;; Read current counters via correlated ref; negative counters signal a control timeout.
+  (def chaos-proxy-stats ((proxy ChaosProxyPid)) -> ChaosProxyStats (!io !actors)
+    (let ((ref (fresh-ref)))
+      (send proxy (ProxyStats ref (self)))
+      (recv-match
+        ((ChaosProxyStatsReply r st) :when (fx= r ref) st)
+        ((:after 5000) (make-ChaosProxyStats -1 -1 -1 -1 -1)))))
+  ;; Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref.
+  (def chaos-proxy-stop ((proxy ChaosProxyPid)) -> bool (!io !actors)
+    (chaos-proxy-ack-call proxy ProxyStop 'stopped)))

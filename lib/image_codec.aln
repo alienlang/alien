@@ -1,0 +1,114 @@
+;;; Shared resource limits and bounded raster helpers for the native image codecs.
+
+(module image_codec
+  (export CodecLimits codec-limits codec-limits-webp codec-default-limits codeclimits-max-width codeclimits-max-height codeclimits-max-pixels
+          codeclimits-max-input codeclimits-max-bytes codeclimits-max-frames codeclimits-max-blocks
+          raster-bytes codec-image-limits u16le u32le signed32 push-u16le push-u32le rgba8 put-rgba u8-string)
+
+  (import result :as res)
+  (import image :as img)
+
+  ;; Hard limits keep all individual buffers below Alien's vector and string ceilings.
+  (struct CodecLimits
+    (max-width i64)
+    (max-height i64)
+    (max-pixels i64)
+    (max-bytes i64)
+    (max-input i64)
+    (max-frames i64)
+    (max-blocks i64))
+
+  ;; Clamps caller-supplied limits, including negative values, to supported bounds.
+  (def- clamp ((n i64) (hi i64)) -> i64
+    (cond ((fx< n 0) 0) ((fx> n hi) hi) (t n)))
+
+  ;; Defines budgets for a raster, encoded string, animation frame count, and stream structure.
+  (def codec-limits ((w i64) (h i64) (pixels i64) (bytes i64) (input i64) (frames i64) (blocks i64)) -> CodecLimits
+    (make-codeclimits (clamp w 65535) (clamp h 65535) (clamp pixels 8388608) (clamp bytes 33554432)
+                      (clamp input 67108864) (clamp frames 4096) (clamp blocks 1048576)))
+
+  ;; Additive WebP-only limit constructor allowing explicit opt-in up to 16 Mi pixels / 64 MiB RGBA8
+  ;; without widening codec-limits or codec-default-limits for GIF, BMP, media_decode, or browser callers.
+  (def codec-limits-webp ((w i64) (h i64) (pixels i64) (bytes i64) (input i64) (frames i64) (blocks i64)) -> CodecLimits
+    (make-codeclimits (clamp w 65535) (clamp h 65535) (clamp pixels 16777216) (clamp bytes 67108864)
+                      (clamp input 67108864) (clamp frames 4096) (clamp blocks 1048576)))
+
+  ;; Defaults bound one decoded RGBA raster to 32 MiB and one encoded string to 64 MiB.
+  (def codec-default-limits () -> CodecLimits
+    (codec-limits 16384 16384 8388608 33554432 67108864 2048 524288))
+
+  ;; Checks the RGBA raster before multiplying or allocating; -1 denotes a limit failure.
+  (def raster-bytes ((w i64) (h i64) (lim CodecLimits)) -> i64
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w (codeclimits-max-width lim)) (fx> h (codeclimits-max-height lim))
+            (fx> w (fx/ (codeclimits-max-pixels lim) h)) (fx> w (fx/ (fxshr (codeclimits-max-bytes lim) 2) h)))
+      -1
+      (fx* (fx* w h) 4)))
+
+  ;; Projects codec limits onto the shared Netpbm decoder's raster checks.
+  (def codec-image-limits ((lim CodecLimits)) -> img/ImageLimits
+    (img/image-limits (codeclimits-max-width lim) (codeclimits-max-height lim)
+                      (codeclimits-max-pixels lim) (codeclimits-max-bytes lim)))
+
+  ;; Reads a little-endian word from a caller-validated two-byte span.
+  (def u16le ((s str) (p i64)) -> i64
+    (bytes-u16-at s p))
+
+  ;; Reads a little-endian dword from a caller-validated four-byte span.
+  (def u32le ((s str) (p i64)) -> i64
+    (bytes-u32-at s p))
+
+  ;; Sign-extends a BMP dword without relying on a platform conversion.
+  (def signed32 ((v i64)) -> i64
+    (if (fx>= v 2147483648) (fx- v 4294967296) v))
+
+  ;; Writes the low two bytes in little-endian wire order.
+  (def push-u16le ((out !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u16! out v))
+
+  ;; Writes the low four bytes in little-endian wire order.
+  (def push-u32le ((out !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! out v))
+
+  ;; Writes a straight-alpha RGBA pixel packed low-to-high into a checked span.
+  (def put-rgba ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out p (fxand v 255))
+                                       (fx+ p 1) (fxand (fxshr v 8) 255))
+                           (fx+ p 2) (fxand (fxshr v 16) 255))
+                (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; Copies validated row-aligned chunks into one contiguous buffer within the checked byte budget.
+  (def- flatten-chunks ((chunks (vec u8-vec)) (i i64) (n i64) (off i64) (total i64) (out !u8-vec)) -> (res/Result u8-vec str)
+    (if (fx= i n)
+      (if (fx= off total) (res/Ok out) (res/Err "image codec: chunked raster size mismatch"))
+      (let* ((ch (at chunks i)) (cn (u8-vec-len ch)))
+        (if (fx> cn (fx- total off))
+          (res/Err "image codec: chunked raster exceeds limits")
+          (flatten-chunks chunks (fx+ i 1) n (fx+ off cn) total
+                          (u8-vec-copy-str out off (bytes-from-tvec ch 0 cn)))))))
+
+  ;; Ensures an 8-bit RGBA image has contiguous storage within the validated byte budget.
+  (def- ensure-contiguous ((im img/Image) (total i64)) -> (res/Result img/Image str)
+    (if (not (img/image-chunked-p im))
+      (if (fx= (u8-vec-len (img/image-bytes im)) total)
+        (res/Ok im)
+        (res/Err "image codec: raster byte length mismatch"))
+      (let ((chunks (img/image-chunks im)))
+        (match (flatten-chunks chunks 0 (len chunks) 0 total (u8-vec-make total 0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok flat) (img/image-make (img/image-width im) (img/image-height im) 4 8 flat))))))
+
+  ;; Validates the raster budget before converting encoder input to contiguous RGBA8.
+  (def rgba8 ((image img/Image) (limits CodecLimits)) -> (res/Result img/Image str)
+    (let ((total (raster-bytes (img/image-width image) (img/image-height image) limits)))
+      (if (fx< total 0)
+        (res/Err "image codec: raster exceeds limits")
+        (match (img/image-to-8bit image)
+          ((res/Err e) (res/Err e))
+          ((res/Ok eight)
+           (match (img/image-to-rgba eight)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rgba) (ensure-contiguous rgba total))))))))
+
+  ;; Converts a bounded raster to a binary string via the typed-vector bulk copy.
+  (def u8-string ((src u8-vec)) -> str
+    (bytes-from-tvec src 0 (u8-vec-len src))))

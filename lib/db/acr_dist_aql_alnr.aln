@@ -1,0 +1,575 @@
+;;; lib/db/acr_dist_aql_alnr.aln -- Opt-in multi-shard distributed AlienQL (AQL) over live ALNR shard processes.
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ... (nothing imports this module implicitly; no core
+;;; or lite module may import it).
+;;; Typed AQL queries over the KV table (id, val, ver) of an db.acr_dist_alnr cluster, executed as pushdown on
+;;; every primary shard in parallel (one shard client actor per replica, each owning a keep-alive connection: plain
+;;; TCP or an mTLS session through db.acr_alnr_client) and merged at the coordinator:
+;;;   dist-aql-scan  filtered range scan (SCAN_FILTER pushdown, cursor-paginated) merged in pk order
+;;;   dist-aql-agg   COUNT(*), COUNT, SUM, MIN, MAX, AVG with optional GROUP BY integer bucket; shards return only
+;;;                  per-group partials, never raw rows
+;;;   dist-aql-topk  ORDER BY keys LIMIT k: shard-local top-k then a coordinator k-way merge (pk breaks ties)
+;;;   dist-aql-rrf   several ranked retrievals in ONE round per shard, fused by Reciprocal Rank Fusion 1 / (k + rank)
+;;; dist-aql-round, dist-aql-broadcast and dist-aql-paged expose the parallel rounds and the cursor-paginated pk-merge to
+;;; the opt-in db.acr_dist_aql_join and db.acr_dist_stream modules.
+;;; Every result is exactly the single-node answer (dist-aql-oracle-*) over the union of the shards' rows. The
+;;; routing view is rebuilt from HEALTH through the same connections, and a round refused because a shard is
+;;; migrating (7), no longer primary (8) or unreachable is retried after a refresh.
+;;; mTLS: dist-aql-tls-new makes a self-signed Ed25519 server identity and a client PSK, dist-aql-tls-write stores
+;;; it (mode 0600) as <cluster base>/mtls.cfg before launch, and shard processes started through dist-aql-node-main
+;;; then serve an extra keep-alive mTLS front end (TLS 1.3, pinned key, per-connection PSK proof identical to
+;;; db.acr_alnr_client) that relays frames to the node over loopback. Its port is the 4th READY field.
+(module db.acr_dist_aql_alnr
+  (export
+    DaqTls make-daqtls daqtls-pin daqtls-peer daqtls-secret dist-aql-tls-new dist-aql-tls-write
+    dist-aql-node-main
+    DaqEp make-daqep daqep-port daqep-tport dist-aql-endpoints
+    DaqSess daqsess-shards daqsess-rounds daqsess-requests
+    dist-aql-open dist-aql-close dist-aql-refresh
+    dist-aql-scan dist-aql-agg dist-aql-topk dist-aql-rrf daqsess-n dist-aql-round dist-aql-broadcast dist-aql-paged
+    dist-aql-oracle-scan dist-aql-oracle-agg dist-aql-oracle-topk dist-aql-oracle-rrf)
+
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import crypto :as crypto)
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.aql :as aq)
+  (import db.acr_alnr_srv :as rpc)
+  (import db.acr_alnr_client :as cli)
+  (import db.acr_dist_alnr :as da)
+  (import db.acr_dist_alnr_node :as dn)
+  (import db.acr_dist_aql_push :as pq)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. mTLS Identity & Shard-Side Front End
+  ;; ---------------------------------------------------------------------------
+
+  ;; mTLS material: server certificate and seed (shard side), pinned key, client peer id and 32-byte PSK.
+  (struct DaqTls (cert str) (seed str) (pin str) (peer str) (secret str))
+
+  ;; Fresh self-signed Ed25519 identity plus a random client PSK for peer "aql".
+  (def dist-aql-tls-new () -> DaqTls !fs-ro
+    (let* ((c (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car c))))
+      (make-daqtls (car c) (cdr c) (if (null pin) "" pin) "aql" (sys-random-bytes 32))))
+
+  ;; Store the shard-side mTLS configuration as base/mtls.cfg (hex lines: cert, seed, peer, PSK). The file is created
+  ;; empty and narrowed to mode 0600 before any secret is written into it (a new base directory is created 0700).
+  (def dist-aql-tls-write ((base str) (c DaqTls)) -> bool (!fs !exec)
+    (let* ((_m (sys-exec (list "mkdir" "-p" "-m" "700" base) "")) (path (cat base "/mtls.cfg")) (_e (write-file path ""))
+           (rc (sys-exec (list "chmod" "600" path) ""))
+           (body (cat (crypto/hex-encode (daqtls-cert c)) "\n" (crypto/hex-encode (daqtls-seed c)) "\n" (daqtls-peer c) "\n"
+                   (crypto/hex-encode (daqtls-secret c)) "\n"))
+           (_w (if (fx= (at rc 0) 0) (write-file path body) (error "dist-aql: chmod of mtls.cfg failed"))))
+      (fx= (at rc 0) 0)))
+
+  ;; Cap one TLS application message (the ALNR frame limit plus envelope headroom).
+  (def- msg-limit () -> i64 4194304)
+
+  ;; Remaining milliseconds until a monotonic deadline (0 once it passed).
+  (def- remaining ((deadline i64)) -> i64 !io
+    (let ((ns (fx- deadline (net/acr-monotonic-ns)))) (if (fx<= ns 0) 0 (fx+ 1 (fx/ ns 1000000)))))
+
+  ;; Close the TLS handle and report failure.
+  (def- tls-drop ((c tls/TLSConnection)) -> (? (pair tls/TLSConnection str)) !io (let ((_ (tls/acr-tls-close c))) nil))
+
+  ;; Gather exactly one u32-length-prefixed TLS message (trailing bytes are rejected); every failure closes the handle.
+  (def- read-loop ((c tls/TLSConnection) (deadline i64) (prefix str) (want i64) (have i64) (chunks (list str)))
+      -> (? (pair tls/TLSConnection str)) !io
+    (cond
+      ((and (fx>= want 0) (fx> have want)) (tls-drop c))
+      ((and (fx>= want 0) (fx= have want)) (cons c (bytes-concat (reverse chunks))))
+      (t (let ((ms (remaining deadline)))
+           (if (fx= ms 0) (tls-drop c)
+             (let ((r (tls/acr-tls-read c ms)))
+               (cond
+                 ((null r) nil)
+                 ((not (stringp (cdr r))) (tls-drop (car r)))
+                 (t (let ((b (cdr r)))
+                      (if (fx>= want 0) (read-loop (car r) deadline "" want (fx+ have (len b)) (cons b chunks))
+                        (let ((s (cat prefix b)))
+                          (cond ((fx< (len s) 4) (read-loop (car r) deadline s -1 0 nil))
+                                ((fx> (bytes-u32-at s 0) (msg-limit)) (tls-drop (car r)))
+                                (t (read-loop (car r) deadline "" (bytes-u32-at s 0) (fx- (len s) 4) (list (sub s 4 (len s)))))))))))))))))
+
+  ;; Read one TLS message within ms.
+  (def- read-msg ((c tls/TLSConnection) (ms i64)) -> (? (pair tls/TLSConnection str)) !io
+    (read-loop c (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)) "" -1 0 nil))
+
+  ;; Write one length-prefixed TLS message.
+  (def- write-msg ((c tls/TLSConnection) (payload str)) -> (? tls/TLSConnection) !io
+    (tls/acr-tls-write c (cat (bytes-u32 (len payload)) payload)))
+
+  ;; Authenticated payload of the first message (proof || u8 peer length || peer || payload) under the configured
+  ;; peer PSK, bound to the challenge and the pinned key exactly like db.acr_alnr_client; unknown peers pay the
+  ;; same MAC and comparison and never authenticate.
+  (def- authenticate ((cfg DaqTls) (nonce str) (req str)) -> (? str)
+    (if (fx< (len req) 34) nil
+      (let ((end (fx+ 33 (byte req 32))))
+        (if (or (fx= end 33) (fx> end (len req))) nil
+          (let* ((known (equal (sub req 33 end) (daqtls-peer cfg))) (key (if known (daqtls-secret cfg) nonce))
+                 (mac (crypto/hmac-sha256 key (cat "AlienDB node RPC v2" nonce (crypto/sha256 (daqtls-pin cfg)) (sub req 32 (len req))))))
+            (if (and (crypto/ct-eq (sub req 0 32) mac) known) (sub req end (len req)) nil))))))
+
+  ;; True for a complete, well-formed ALNR request frame.
+  (def- frame-ok ((f str)) -> bool
+    (and (fx>= (len f) 13) (string-eq-at f 0 "ALDB") (fx= (bytes-u32-at f 4) (fx- (len f) 13)) (fx<= (fx- (len f) 13) (rpc/alnr-frame-limit))))
+
+  ;; Relay one frame to the node over the backend session; nil when the backend broke. An unwritten frame answers
+  ;; with an empty message (not executed, the client reconnects and retries), a lost reply closes the session.
+  (def- relay ((c tls/TLSConnection) (bfd i64) (f str)) -> (? tls/TLSConnection) !io
+    (let ((n (net/acr-tcp-write-opt bfd f 5000)))
+      (if (or (null n) (not (fx= n (len f)))) (let ((w (write-msg c ""))) (if (null w) nil (let ((_ (tls/acr-tls-close w))) nil)))
+        (let ((r (rpc/alnr-read-frame bfd 30000)))
+          (if (null r) (let ((_ (tls/acr-tls-close c))) nil) (write-msg c r))))))
+
+  ;; Keep-alive loop: one ALNR frame per TLS message, relayed in order, until EOF, idle timeout or a bad frame.
+  (def- keep-loop ((c tls/TLSConnection) (bfd i64)) -> bool !io
+    (let ((r (read-msg c 120000)))
+      (cond ((null r) nil)
+            ((not (frame-ok (cdr r))) (tls/acr-tls-close (car r)))
+            (t (let ((w (relay (car r) bfd (cdr r)))) (if (null w) nil (keep-loop w bfd)))))))
+
+  ;; One accepted TLS session: handshake, fresh challenge, PSK proof, then keep-alive or one-shot relay to the node
+  ;; port through a private loopback session that is always closed afterwards.
+  (def- session ((fd i64) (cfg DaqTls) (port i64)) -> bool (!io !fs-ro)
+    (let* ((nonce (sys-random-bytes 32)) (c (if (fx= (len nonce) 32) (tls/acr-tls-accept-fd fd (daqtls-cert cfg) (daqtls-seed cfg) 10000) (let ((_ (net/acr-tcp-close fd))) nil))))
+      (if (null c) nil
+        (let* ((w (write-msg c nonce)) (r (if (null w) nil (read-msg w 10000))))
+          (if (null r) (let ((_ (if (null w) t (tls/acr-tls-close w)))) nil)
+            (let* ((payload (authenticate cfg nonce (cdr r))) (bfd (if (null payload) nil (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+              (cond ((or (null payload) (null bfd)) (tls/acr-tls-close (car r)))
+                    ((equal payload "KEEP")
+                     (let* ((ok (write-msg (car r) "OK")) (_d (if (null ok) nil (keep-loop ok bfd)))) (net/acr-tcp-close bfd)))
+                    ((frame-ok payload)
+                     (let* ((w2 (relay (car r) bfd payload)) (_c (if (null w2) t (tls/acr-tls-close w2)))) (net/acr-tcp-close bfd)))
+                    (t (let ((_ (net/acr-tcp-close bfd))) (tls/acr-tls-close (car r)))))))))))
+
+  ;; Session completion report of a front-end worker.
+  (data FMsg (FDone (id i64)))
+
+  ;; Front-end accept loop (at most 256 live sessions); each session worker reports completion with its id.
+  (def- front-loop ((lfd i64) (cfg DaqTls) (port i64) (live i64) (id i64)) -> i64 (!io !fs-ro !actors !try)
+    (recv-match
+      ((FDone _) (front-loop lfd cfg port (fx- live 1) id))
+      ((:after 0)
+       (let ((fd (net/acr-tcp-accept-opt lfd 50)))
+         (cond ((null fd) (front-loop lfd cfg port live id))
+               ((fx>= live 256) (let ((_ (net/acr-tcp-close fd))) (front-loop lfd cfg port live id)))
+               (t (let ((_ (spawn (lambda ((x i64) (cf DaqTls) (pt i64) (l (pid FMsg)) (n i64)) -> i64
+                                    (let* ((_r (xa-try (lambda () (session x cf pt)))) (_d (send l (FDone n)))) 0))
+                             (list fd cfg port (self) id))))
+                    (front-loop lfd cfg port (fx+ live 1) (fx+ id 1)))))))))
+
+  ;; Parent directory of a node data directory ("." when it has none).
+  (def- parent-dir ((dir str)) -> str (parent-at dir (fx- (len dir) 1)))
+
+  ;; Scan back from i for the last '/'.
+  (def- parent-at ((dir str) (i i64)) -> str
+    (cond ((fx< i 0) ".") ((fx= (byte dir i) 47) (sub dir 0 i)) (t (parent-at dir (fx- i 1)))))
+
+  ;; Hex-decode or raise.
+  (def- unhex ((h str)) -> str (match (crypto/hex-decode h) ((res/Ok b) b) ((res/Err e) (error e))))
+
+  ;; Lines of s (without the newline bytes).
+  (def- split-lines ((s str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len s)) (reverse acc)
+      (let ((j (string-find s "\n" i))) (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-lines s (fx+ j 1) (cons (sub s i j) acc))))))
+
+  ;; Start the mTLS front end when <parent of dir>/mtls.cfg exists; returns the extra READY field (" <port>"), or "".
+  (def- tls-hook ((dir str) (port i64)) -> str (!fs !fs-ro !try !actors !io)
+    (let ((path (cat (parent-dir dir) "/mtls.cfg")))
+      (if (null (sys-lstat path)) ""
+        (let* ((ls (split-lines (read-file path) 0 nil))
+               (cfg (if (fx< (len ls) 4) (error "mtls.cfg: short") (make-daqtls (unhex (nth 0 ls)) (unhex (nth 1 ls)) "" (nth 2 ls) (unhex (nth 3 ls)))))
+               (pin (tls/acr-tls-cert-pubkey (daqtls-cert cfg))) (lp (net/acr-tcp-listen-opt 0)))
+          (if (or (null pin) (null lp)) (error "mTLS front end failed to start")
+            (let* ((c2 (make-daqtls (daqtls-cert cfg) (daqtls-seed cfg) pin (daqtls-peer cfg) (daqtls-secret cfg)))
+                   (_ (spawn (lambda ((l i64) (cf DaqTls) (pt i64)) -> i64 (front-loop l cf pt 0 1)) (list (car lp) c2 port))))
+              (cat " " (str (cdr lp)))))))))
+
+  ;; Shard node entry for clusters that may serve mTLS: db.acr_dist_alnr_node/dan-node-run with the front-end
+  ;; hook (route "--dan-node" children here instead of dan-node-main).
+  (def dist-aql-node-main ((args (list str))) -> i64 (!fs !fs-ro !try !actors !io)
+    (dn/dan-node-run args (lambda ((dir str) (port i64)) -> str (tls-hook dir port))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Sessions, Shard Client Actors & Scatter-Gather Rounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; One replica endpoint: plaintext port and mTLS front-end port (0 when none).
+  (struct DaqEp (port i64) (tport i64))
+
+  ;; Endpoints of every live replica of a cluster.
+  (def dist-aql-endpoints ((cl da/DanCluster)) -> (list DaqEp) (eps-of (da/dancluster-procs cl) nil))
+
+  ;; Endpoints of procs in order.
+  (def- eps-of ((ps (list da/DanProc)) (acc (list DaqEp))) -> (list DaqEp)
+    (if (null ps) (reverse acc) (eps-of (cdr ps) (cons (make-daqep (da/danproc-port (car ps)) (da/danproc-tport (car ps))) acc))))
+
+  ;; Shard client actor protocol: a request batch, its replies (nil when the connection failed), stop and ack.
+  (data DMsg
+    (DReq (who (pid DMsg)) (tag i64) (reqs (list (pair i64 str))))
+    (DRep (tag i64) (idx i64) (rs (? (list str))))
+    (DStop (who (pid DMsg)) (tag i64))
+    (DAck (tag i64) (hs i64)))
+
+  ;; Session: shard client actors by endpoint index, the active primaries as (index, lo, hi) sorted by lo, a request
+  ;; tag counter, and the completed rounds and shard requests (for benchmarks).
+  (struct DaqSess (workers (map i64 (pid DMsg))) (n i64) (prims (list (tuple i64 i64 i64))) (tag i64) (rounds i64) (requests i64))
+
+  ;; Number of active primary shards in the routing view.
+  (def daqsess-shards ((s DaqSess)) -> i64 (len (daqsess-prims s)))
+
+  ;; Run requests in order on the pool; nil once any reply is missing.
+  (def- run-reqs ((p cli/AlnrPool) (reqs (list (pair i64 str))) (acc (list str))) -> (pair cli/AlnrPool (? (list str))) (!io !fs-ro)
+    (if (null reqs) (cons p (reverse acc))
+      (let* ((r (cli/alnr-pool-call p 0 (car (car reqs)) 7 (cdr (car reqs)))) (x (cdr r)))
+        (if (null x) (cons (car r) nil) (run-reqs (car r) (cdr reqs) (cons x acc))))))
+
+  ;; Shard client actor: owns one keep-alive pool slot (reconnecting on demand) and answers request batches; after 10
+  ;; idle minutes it closes the connection (the next batch reconnects) so an abandoned session holds no descriptor.
+  (def- worker-loop ((p cli/AlnrPool) (idx i64)) -> i64 (!io !fs-ro !actors)
+    (recv-match
+      ((DReq who tag reqs) (let* ((r (run-reqs p reqs nil)) (_ (send who (DRep tag idx (cdr r))))) (worker-loop (car r) idx)))
+      ((DStop who tag) (let* ((q (cli/alnr-pool-close p)) (_ (send who (DAck tag (nth 0 (cli/alnr-pool-stats q)))))) 0))
+      ((:after 600000) (worker-loop (cli/alnr-pool-close p) idx))))
+
+  ;; Pool configuration of an endpoint (mTLS when tls is given; an endpoint without a front end fails closed).
+  (def- ep-cfg ((e DaqEp) (tls (? DaqTls))) -> cli/AlnrPoolCfg
+    (cond ((null tls) (cli/alnr-pool-plain-cfg "127.0.0.1" (daqep-port e)))
+          ((fx= (daqep-tport e) 0) (error "dist-aql: endpoint has no mTLS front end"))
+          (t (cli/alnr-pool-mtls-cfg "127.0.0.1" (daqep-tport e) (daqtls-pin tls) (daqtls-peer tls) (daqtls-secret tls)))))
+
+  ;; Spawn one shard client actor per endpoint.
+  (def- spawn-workers ((eps (list DaqEp)) (tls (? DaqTls)) (i i64) (acc (map i64 (pid DMsg)))) -> (map i64 (pid DMsg)) (!actors !io !fs-ro)
+    (if (null eps) acc
+      (let ((w (spawn (lambda ((cfg cli/AlnrPoolCfg) (n i64)) -> i64 (worker-loop (cli/alnr-pool-open cfg 1) n)) (list (ep-cfg (car eps) tls) i))))
+        (spawn-workers (cdr eps) tls (fx+ i 1) (put acc i w)))))
+
+  ;; Open a session over the replica endpoints (plaintext when tls is nil, else keep-alive mTLS) and discover the
+  ;; primaries.
+  (def dist-aql-open ((eps (list DaqEp)) (tls (? DaqTls))) -> DaqSess (!actors !io !fs-ro)
+    (dist-aql-refresh (make-daqsess (spawn-workers eps tls 0 (map)) (len eps) nil (net/acr-monotonic-ns) 0 0)))
+
+  ;; Stop every shard client actor (closing its connection); returns the TLS handshakes they performed.
+  (def dist-aql-close ((s DaqSess)) -> i64 (!actors !io)
+    (stop-all (daqsess-workers s) 0 (daqsess-n s) 0))
+
+  ;; Stop workers i..n-1, summing their handshake counts.
+  (def- stop-all ((ws (map i64 (pid DMsg))) (i i64) (n i64) (hs i64)) -> i64 (!actors !io)
+    (if (fx>= i n) hs
+      (let* ((tag (fx- 0 (fx+ 1 i))) (_ (send (get ws i) (DStop (self) tag))))
+        (stop-all ws (fx+ i 1) n (recv-match ((DAck t2 h) :when (fx= t2 tag) (fx+ hs h)) ((:after 15000) hs))))))
+
+  ;; Send one request batch per (index . requests) entry, all before reading any reply.
+  (def- post-all ((s DaqSess) (tag i64) (jobs (list (pair i64 (list (pair i64 str)))))) -> bool !actors
+    (if (null jobs) t (let ((_ (send (get (daqsess-workers s) (car (car jobs))) (DReq (self) tag (cdr (car jobs)))))) (post-all s tag (cdr jobs)))))
+
+  ;; Collect n replies of round tag into index -> replies (a failed or timed out shard maps to nil).
+  (def- collect-reps ((tag i64) (n i64) (acc (map i64 (? (list str))))) -> (map i64 (? (list str))) !actors
+    (if (fx<= n 0) acc
+      (recv-match ((DRep t2 idx rs) :when (fx= t2 tag) (collect-reps tag (fx- n 1) (put acc idx rs))) ((:after 60000) acc))))
+
+  ;; Copy of s after a round of n shard requests (advancing the tag).
+  (def- bump ((s DaqSess) (n i64)) -> DaqSess
+    (make-daqsess (daqsess-workers s) (daqsess-n s) (daqsess-prims s) (fx+ (daqsess-tag s) 1) (fx+ (daqsess-rounds s) 1) (fx+ (daqsess-requests s) n)))
+
+  ;; Requests of all jobs.
+  (def- job-reqs ((jobs (list (pair i64 (list (pair i64 str))))) (n i64)) -> i64 (if (null jobs) n (job-reqs (cdr jobs) (fx+ n (len (cdr (car jobs)))))))
+
+  ;; One parallel round: every job's batch goes out before any reply is read; replies come back per index.
+  (def- fan-round ((s DaqSess) (jobs (list (pair i64 (list (pair i64 str)))))) -> (pair DaqSess (map i64 (? (list str)))) !actors
+    (let* ((tag (daqsess-tag s)) (_ (post-all s tag jobs))) (cons (bump s (job-reqs jobs 0)) (collect-reps tag (len jobs) (map)))))
+
+  ;; Decode one HEALTH reply into (primary, lo, hi), or nil.
+  (def- health-of ((r (? (list str)))) -> (? (tuple bool i64 i64))
+    (if (or (null r) (null (car r))) nil
+      (let ((h (car r)))
+        (if (and (fx= (len h) 74) (fx= (byte h 0) 0)) (vec (fx= (byte h 1) 1) (dn/dan-rd-i61 h 10) (dn/dan-rd-i61 h 18)) nil))))
+
+  ;; Active primaries (index, lo, hi) of HEALTH replies for indexes i..n-1, newest first.
+  (def- prims-of ((m (map i64 (? (list str)))) (i i64) (n i64) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (if (fx>= i n) acc
+      (let ((h (health-of (get-or m i nil))))
+        (prims-of m (fx+ i 1) n (if (and (not (null h)) (at h 0) (fx<= (at h 1) (at h 2))) (cons (vec i (at h 1) (at h 2)) acc) acc)))))
+
+  ;; Insert p into prims sorted by lo.
+  (def- ins-prim ((p (tuple i64 i64 i64)) (ps (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (cond ((null ps) (list p)) ((fx< (at p 1) (at (car ps) 1)) (cons p ps)) (t (cons (car ps) (ins-prim p (cdr ps))))))
+
+  ;; Prims sorted by lo.
+  (def- sort-prims ((ps (list (tuple i64 i64 i64))) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (if (null ps) acc (sort-prims (cdr ps) (ins-prim (car ps) acc))))
+
+  ;; HEALTH jobs for indexes i..n-1.
+  (def- health-jobs ((i i64) (n i64) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
+    (if (fx>= i n) (reverse acc) (health-jobs (fx+ i 1) n (cons (cons i (list (cons 56 ""))) acc))))
+
+  ;; Rebuild the routing view from every replica's HEALTH (over the session's own plain or mTLS connections).
+  (def dist-aql-refresh ((s DaqSess)) -> DaqSess !actors
+    (let* ((r (fan-round s (health-jobs 0 (daqsess-n s) nil))) (s1 (car r)))
+      (make-daqsess (daqsess-workers s1) (daqsess-n s1) (sort-prims (prims-of (cdr r) 0 (daqsess-n s1) nil) nil) (daqsess-tag s1)
+        (daqsess-rounds s1) (daqsess-requests s1))))
+
+  ;; One raw parallel round: each (endpoint index . request batch) job goes to that endpoint's shard client actor
+  ;; before any reply is read; replies come back per index (nil when the connection failed or timed out).
+  (def dist-aql-round ((s DaqSess) (jobs (list (pair i64 (list (pair i64 str)))))) -> (pair DaqSess (map i64 (? (list str)))) !actors
+    (fan-round s jobs))
+
+  ;; The same request batch on every active primary in parallel, retried after a refresh like the built-in queries;
+  ;; each primary's replies in routing (lo) order, or nil.
+  (def dist-aql-broadcast ((s DaqSess) (reqs (list (pair i64 str)))) -> (pair DaqSess (? (list (list str)))) !actors
+    (fan s reqs 50))
+
+  ;; Short pause before a retried round (never consumes the caller's mailbox).
+  (def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+  ;; Replies of jobs in order when every shard answered every request with status 0.
+  (def- all-ok ((m (map i64 (? (list str)))) (jobs (list (pair i64 (list (pair i64 str))))) (acc (list (list str)))) -> (? (list (list str)))
+    (if (null jobs) (reverse acc)
+      (let ((rs (get-or m (car (car jobs)) nil)))
+        (if (or (null rs) (not (statuses-ok rs))) nil (all-ok m (cdr jobs) (cons rs acc))))))
+
+  ;; True when every reply starts with status 0.
+  (def- statuses-ok ((rs (list str))) -> bool (or (null rs) (and (fx> (len (car rs)) 0) (fx= (byte (car rs) 0) 0) (statuses-ok (cdr rs)))))
+
+  ;; True when some reply carries status 2 (malformed request) or 5 (reply too large): retrying cannot help.
+  (def- malformed ((m (map i64 (? (list str)))) (ks (list i64))) -> bool
+    (and (not (null ks))
+         (or (let ((rs (get-or m (car ks) nil))) (and (not (null rs)) (has-2 rs))) (malformed m (cdr ks)))))
+
+  ;; True when a reply has status 2 or 5.
+  (def- has-2 ((rs (list str))) -> bool (and (not (null rs)) (or (and (fx> (len (car rs)) 0) (or (fx= (byte (car rs) 0) 2) (fx= (byte (car rs) 0) 5))) (has-2 (cdr rs)))))
+
+  ;; Jobs giving every active primary the same request batch.
+  (def- bcast ((ps (list (tuple i64 i64 i64))) (reqs (list (pair i64 str))) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
+    (if (null ps) (reverse acc) (bcast (cdr ps) reqs (cons (cons (at (car ps) 0) reqs) acc))))
+
+  ;; Broadcast reqs to every active primary in parallel; retried after a refresh while a shard is migrating, not
+  ;; primary or unreachable. Returns each primary's replies in routing order, or nil (malformed request or no luck).
+  (def- fan ((s DaqSess) (reqs (list (pair i64 str))) (tries i64)) -> (pair DaqSess (? (list (list str)))) !actors
+    (let* ((jobs (bcast (daqsess-prims s) reqs nil)) (r (fan-round s jobs)) (ok (all-ok (cdr r) jobs nil)))
+      (cond ((and (not (null ok)) (not (null jobs))) (cons (car r) ok))
+            ((or (fx<= tries 0) (malformed (cdr r) (map-keys (cdr r)))) (cons (car r) nil))
+            (t (let ((_ (nap 5))) (fan (dist-aql-refresh (car r)) reqs (fx- tries 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Distributed Queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Index of the list whose head sorts first under ks (lists non-empty at the returned index), or -1.
+  (def- min-head ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (i i64) (best i64) (bv (? (vec dbt/DbVal)))) -> i64
+    (cond ((null ls) best)
+          ((null (car ls)) (min-head (cdr ls) ks (fx+ i 1) best bv))
+          ((or (null bv) (fx< (aq/aql-rows-cmp (car (car ls)) bv ks) 0)) (min-head (cdr ls) ks (fx+ i 1) i (car (car ls))))
+          (t (min-head (cdr ls) ks (fx+ i 1) best bv))))
+
+  ;; ls with list i advanced past its head.
+  (def- pop-at ((ls (list (list (vec dbt/DbVal)))) (i i64) (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+    (cond ((null ls) (reverse acc)) ((fx= i 0) (append (reverse acc) (cons (cdr (car ls)) (cdr ls)))) (t (pop-at (cdr ls) (fx- i 1) (cons (car ls) acc)))))
+
+  ;; K-way merge of lists each sorted by ks into the first limit rows (limit < 0: all).
+  (def- kmerge ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (limit i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (let ((i (if (fx= limit 0) -1 (min-head ls ks 0 -1 nil))))
+      (if (fx< i 0) (reverse acc) (kmerge (pop-at ls i nil) ks (fx- limit 1) (cons (car (nth i ls)) acc)))))
+
+  ;; Per-shard scan state: endpoint index, next cursor (-1 once exhausted) and rows so far (newest first).
+  (struct ScanSt (idx i64) (cur i64) (rows (list (vec dbt/DbVal))))
+
+  ;; Fresh scan states for every primary; a negative lo starts at cursor 0 (a negative cursor means exhausted).
+  (def- scan-states ((ps (list (tuple i64 i64 i64))) (lo i64) (acc (list ScanSt))) -> (list ScanSt)
+    (if (null ps) (reverse acc) (scan-states (cdr ps) lo (cons (make-scanst (at (car ps) 0) (if (fx< lo 0) 0 lo) nil) acc))))
+
+  ;; True when a shard must page further for a scan wanting limit rows.
+  (def- wants ((st ScanSt) (limit i64)) -> bool (and (fx>= (scanst-cur st) 0) (or (fx< limit 0) (fx< (len (scanst-rows st)) limit))))
+
+  ;; Page request builder: (cursor, most rows, rows already held whose pk is the cursor) -> (opcode . body) of one row
+  ;; page request; only a join page that stopped inside a probe row's matches leaves held rows at its cursor.
+  (type PageReq (fn (i64 i64 i64) (pair i64 str)))
+
+  ;; Leading rows of rs (newest first) whose first column is the integer pk.
+  (def- held-at ((rs (list (vec dbt/DbVal))) (pk i64) (n i64)) -> i64
+    (if (and (not (null rs)) (match (vec-get-or (car rs) 0 (dbt/DbNull)) ((dbt/DbInt x) (fx= x pk)) (_ nil))) (held-at (cdr rs) pk (fx+ n 1)) n))
+
+  ;; Page jobs for the shards still wanting rows.
+  (def- page-jobs ((sts (list ScanSt)) (limit i64) (mk PageReq) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
+    (if (null sts) (reverse acc)
+      (let* ((st (car sts)) (left (if (fx< limit 0) (pq/daq-scan-limit) (fx- limit (len (scanst-rows st)))))
+             (n (if (fx> left (pq/daq-scan-limit)) (pq/daq-scan-limit) left)))
+        (page-jobs (cdr sts) limit mk
+          (if (wants st limit) (cons (cons (scanst-idx st) (list (funcall mk (scanst-cur st) n (held-at (scanst-rows st) (scanst-cur st) 0)))) acc) acc)))))
+
+  ;; Apply one round of page replies; nil when any page failed.
+  (def- apply-pages ((sts (list ScanSt)) (m (map i64 (? (list str)))) (limit i64) (acc (list ScanSt))) -> (? (list ScanSt))
+    (if (null sts) (reverse acc)
+      (let ((st (car sts)))
+        (if (not (wants st limit)) (apply-pages (cdr sts) m limit (cons st acc))
+          (let* ((rs (get-or m (scanst-idx st) nil)) (d (if (null rs) nil (pq/daq-dec-rows (car rs)))))
+            (if (null d) nil
+              (apply-pages (cdr sts) m limit
+                (cons (make-scanst (scanst-idx st) (if (car d) (car (cdr d)) -1) (rev-onto (cdr (cdr d)) (scanst-rows st))) acc))))))))
+
+  ;; Prepend xs reversed onto acc.
+  (def- rev-onto ((xs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Outcome of paging every shard: the finished states, a failure worth retrying on a refreshed view, or a page a
+  ;; shard refused as malformed (2) or too large (5), which no retry can change.
+  (data Paged (PDone (sts (list ScanSt))) (PRetry) (PRefused))
+
+  ;; Page every shard until it is exhausted or holds limit rows.
+  (def- scan-pages ((s DaqSess) (sts (list ScanSt)) (limit i64) (mk PageReq)) -> (pair DaqSess Paged) !actors
+    (let ((jobs (page-jobs sts limit mk nil)))
+      (if (null jobs) (cons s (if (null sts) (PRetry) (PDone sts)))
+        (let* ((r (fan-round s jobs)) (ok (all-ok (cdr r) jobs nil)) (next (if (null ok) nil (apply-pages sts (cdr r) limit nil))))
+          (cond ((not (null next)) (scan-pages (car r) next limit mk))
+                ((malformed (cdr r) (map-keys (cdr r))) (cons (car r) (PRefused)))
+                (t (cons (car r) (PRetry))))))))
+
+  ;; Rows (oldest first) of every shard state.
+  (def- state-rows ((sts (list ScanSt)) (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+    (if (null sts) (reverse acc) (state-rows (cdr sts) (cons (reverse (scanst-rows (car sts))) acc))))
+
+  ;; SELECT * FROM kv WHERE id BETWEEN lo AND hi AND p ORDER BY id LIMIT limit (limit < 0: every row): parallel
+  ;; per-shard predicate pushdown in cursor pages (each shard sends at most limit rows) and a k-way pk merge. A
+  ;; failed page round restarts the scan on a refreshed view (up to 50 times); nil when it never completes.
+  (def dist-aql-scan ((s DaqSess) (lo i64) (hi i64) (p aq/AqlPred) (limit i64)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (scan-try s lo limit (lambda ((c i64) (n i64) (_h i64)) -> (pair i64 str) (cons 65 (pq/daq-scan-body c hi n p))) 50))
+
+  ;; Generic cursor-paginated pushdown from pk lo: mk builds each shard's page request (any opcode answering a row
+  ;; page), pages run in parallel rounds until every shard is exhausted or holds limit rows (limit < 0: all), and the
+  ;; rows are k-way merged by their first column (pk); restarted on a refreshed view like dist-aql-scan, nil on failure
+  ;; (at once when a shard refused a page as malformed or too large).
+  (def dist-aql-paged ((s DaqSess) (lo i64) (limit i64) (mk PageReq)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (scan-try s lo limit mk 50))
+
+  ;; One paged attempt, restarted after a refresh while tries remain (a refused page ends the query).
+  (def- scan-try ((s DaqSess) (lo i64) (limit i64) (mk PageReq) (tries i64)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (let ((r (scan-pages s (scan-states (daqsess-prims s) lo nil) limit mk)))
+      (match (cdr r)
+        ((PDone sts) (cons (car r) (kmerge (state-rows sts nil) (list (cons 0 nil)) limit nil)))
+        ((PRefused) (cons (car r) nil))
+        ((PRetry) (if (fx<= tries 0) (cons (car r) nil) (let ((_ (nap 5))) (scan-try (dist-aql-refresh (car r)) lo limit mk (fx- tries 1))))))))
+
+  ;; Fold partials into key string -> merged partial.
+  (def- merge-parts ((ps (list pq/DaqPart)) (m (map str pq/DaqPart))) -> (map str pq/DaqPart)
+    (if (null ps) m
+      (let* ((k (aq/aql-row-key (vec (pq/daqpart-key (car ps))) (list 0))) (cur (get-or m k nil)))
+        (merge-parts (cdr ps) (put m k (if (null cur) (car ps) (pq/daq-part-merge cur (car ps))))))))
+
+  ;; Partials of every AGG reply (raising on a malformed reply).
+  (def- all-parts ((rss (list (list str))) (acc (list pq/DaqPart))) -> (list pq/DaqPart)
+    (if (null rss) acc (all-parts (cdr rss) (append (pq/daq-dec-parts (car (car rss))) acc))))
+
+  ;; Output rows of merged partials sorted by group key (one row, empty aggregate included, when ungrouped).
+  (def- agg-rows ((m (map str pq/DaqPart)) (grouped bool)) -> (list (vec dbt/DbVal))
+    (let ((rows (part-rows m (map-keys m) grouped nil)))
+      (cond (grouped (aq/aql-order-by rows (list (cons 0 nil))))
+            ((null rows) (list (pq/daq-part-row (pq/make-daqpart (dbt/DbNull) 0 0 (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)) nil)))
+            (t rows))))
+
+  ;; Rows of the partials under keys ks.
+  (def- part-rows ((m (map str pq/DaqPart)) (ks (list str)) (grouped bool) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ks) acc (part-rows m (cdr ks) grouped (cons (pq/daq-part-row (get m (car ks)) grouped) acc))))
+
+  ;; SELECT [bucket,] COUNT(*), COUNT(acol), SUM(acol), MIN(acol), MAX(acol), AVG(acol) FROM kv WHERE id BETWEEN lo
+  ;; AND hi AND p [GROUP BY floor(gcol / width)] (gcol < 0: no grouping): shards return mergeable partials only. Rows
+  ;; match db.aql aql-agg-group (grouped, sorted by bucket) and aql-agg (ungrouped). nil when a shard failed.
+  (def dist-aql-agg ((s DaqSess) (lo i64) (hi i64) (acol i64) (gcol i64) (width i64) (p aq/AqlPred))
+      -> (pair DaqSess (? (list (vec dbt/DbVal)))) (!actors !try)
+    (let ((r (fan s (list (cons 66 (pq/daq-agg-body lo hi acol gcol width p))) 50)))
+      (if (null (cdr r)) (cons (car r) nil)
+        (match (res/from-try (xa-try (lambda () -> (list (vec dbt/DbVal)) (agg-rows (merge-parts (all-parts (cdr r) nil) (map)) (fx>= gcol 0)))))
+          ((res/Ok rows) (cons (car r) rows))
+          ((res/Err _) (cons (car r) nil))))))
+
+  ;; Decoded row lists of the i-th reply of every shard; nil when any is malformed.
+  (def- nth-rows ((rss (list (list str))) (i i64) (acc (list (list (vec dbt/DbVal))))) -> (? (list (list (vec dbt/DbVal))))
+    (if (null rss) (reverse acc)
+      (let ((d (pq/daq-dec-rows (nth i (car rss))))) (if (null d) nil (nth-rows (cdr rss) i (cons (cdr (cdr d)) acc))))))
+
+  ;; Sort keys with the pk tie-break every shard applies.
+  (def- with-pk ((keys (list (pair i64 bool)))) -> (list (pair i64 bool)) (append keys (list (cons 0 nil))))
+
+  ;; SELECT * FROM kv WHERE id BETWEEN lo AND hi AND p ORDER BY keys, id LIMIT k: shard-local top k, then a k-way
+  ;; merge at the coordinator (exactly the global sort + LIMIT k). nil when a shard failed.
+  (def dist-aql-topk ((s DaqSess) (lo i64) (hi i64) (keys (list (pair i64 bool))) (k i64) (p aq/AqlPred))
+      -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (let ((r (fan s (list (cons 67 (pq/daq-topk-body lo hi k keys p))) 50)))
+      (if (null (cdr r)) (cons (car r) nil)
+        (let ((ls (nth-rows (cdr r) 0 nil))) (cons (car r) (if (null ls) nil (kmerge ls (with-pk keys) k nil)))))))
+
+  ;; TOPK requests of every ranking.
+  (def- rank-reqs ((lo i64) (hi i64) (ranks (list (list (pair i64 bool)))) (depth i64) (p aq/AqlPred) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ranks) (reverse acc) (rank-reqs lo hi (cdr ranks) depth p (cons (cons 67 (pq/daq-topk-body lo hi depth (car ranks) p)) acc))))
+
+  ;; (pk . 0.0) ranked list of rows (RRF uses ranks only).
+  (def- ranked ((rows (list (vec dbt/DbVal))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null rows) (reverse acc) (ranked (cdr rows) (cons (cons (match (at (car rows) 0) ((dbt/DbInt n) n) (_ 0)) 0.0) acc))))
+
+  ;; Global ranked lists of every ranking i.. from the shards' per-ranking replies; nil when one is malformed.
+  (def- fuse-lists ((rss (list (list str))) (ranks (list (list (pair i64 bool)))) (i i64) (depth i64) (acc (list (list (pair i64 f64)))))
+      -> (? (list (list (pair i64 f64))))
+    (if (null ranks) (reverse acc)
+      (let ((ls (nth-rows rss i nil)))
+        (if (null ls) nil (fuse-lists rss (cdr ranks) (fx+ i 1) depth (cons (ranked (kmerge ls (with-pk (car ranks)) depth nil) nil) acc))))))
+
+  ;; Hybrid ranked retrieval: every ranking (ORDER BY keys, id over rows with id in [lo, hi] matching p) is pushed to
+  ;; every shard in ONE round (depth rows each), merged globally per ranking, then fused by Reciprocal Rank Fusion
+  ;; (score sum of 1 / (rrf-k + rank)) into the top k (score descending, pk ascending). nil when a shard failed.
+  (def dist-aql-rrf ((s DaqSess) (lo i64) (hi i64) (ranks (list (list (pair i64 bool)))) (depth i64) (p aq/AqlPred) (k i64) (rrf-k f64))
+      -> (pair DaqSess (? (list (pair i64 f64)))) !actors
+    (let ((r (fan s (rank-reqs lo hi ranks depth p nil) 50)))
+      (if (null (cdr r)) (cons (car r) nil)
+        (let ((ls (fuse-lists (cdr r) ranks 0 depth nil))) (cons (car r) (if (null ls) nil (aq/aql-rrf ls k rrf-k)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Single-Node Reference (oracle) over the Union of the Shards' Rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rows with id in [lo, hi] satisfying p, in input order.
+  (def- matching ((rows (list (vec dbt/DbVal))) (lo i64) (hi i64) (p aq/AqlPred)) -> (list (vec dbt/DbVal))
+    (aq/aql-filter rows (aq/AqlAnd (aq/AqlBetween 0 (dbt/DbInt lo) (dbt/DbInt hi)) p)))
+
+  ;; Single-node scan: filter, ORDER BY id, LIMIT.
+  (def dist-aql-oracle-scan ((rows (list (vec dbt/DbVal))) (lo i64) (hi i64) (p aq/AqlPred) (limit i64)) -> (list (vec dbt/DbVal))
+    (aq/aql-limit (aq/aql-order-by (matching rows lo hi p) (list (cons 0 nil))) 0 limit))
+
+  ;; rows with the bucket of column gcol appended as a new last column.
+  (def- with-bucket ((rows (list (vec dbt/DbVal))) (gcol i64) (width i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows) (reverse acc)
+      (let ((r (car rows)))
+        (with-bucket (cdr rows) gcol width (cons (apply vec (append (vec-to-list r) (list (pq/daq-bucket (vec-get-or r gcol (dbt/DbNull)) width)))) acc)))))
+
+  ;; Elements of a row vector.
+  (def- vec-to-list ((v (vec dbt/DbVal))) -> (list dbt/DbVal) (vtl v (fx- (len v) 1) nil))
+
+  ;; Elements v[0..i] onto acc.
+  (def- vtl ((v (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal) (if (fx< i 0) acc (vtl v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Single-node aggregate through db.aql aql-agg-group (grouped) or aql-agg (ungrouped); nil on an error.
+  (def dist-aql-oracle-agg ((rows (list (vec dbt/DbVal))) (lo i64) (hi i64) (acol i64) (gcol i64) (width i64) (p aq/AqlPred))
+      -> (? (list (vec dbt/DbVal)))
+    (let ((ms (matching rows lo hi p)))
+      (if (fx>= gcol 0)
+        (match (aq/aql-agg-group (with-bucket ms gcol width nil) (list (if (null ms) 0 (len (car ms)))) acol) ((res/Ok out) out) ((res/Err _) nil))
+        (match (aq/aql-agg ms acol)
+          ((res/Err _) nil)
+          ((res/Ok a) (match (aq/aql-agg-sum a)
+                        ((res/Err _) nil)
+                        ((res/Ok sm) (match (aq/aql-agg-avg a)
+                                       ((res/Err _) nil)
+                                       ((res/Ok av) (list (vec (dbt/DbInt (aq/aqlagg-rows a)) (dbt/DbInt (aq/aqlagg-count a)) sm (aq/aqlagg-min a) (aq/aqlagg-max a) av)))))))))))
+
+  ;; Single-node top k: filter, ORDER BY keys, id, LIMIT k.
+  (def dist-aql-oracle-topk ((rows (list (vec dbt/DbVal))) (lo i64) (hi i64) (keys (list (pair i64 bool))) (k i64) (p aq/AqlPred)) -> (list (vec dbt/DbVal))
+    (aq/aql-top-k (matching rows lo hi p) (with-pk keys) k))
+
+  ;; Ranked lists of every ranking over the single node.
+  (def- oracle-lists ((ms (list (vec dbt/DbVal))) (ranks (list (list (pair i64 bool)))) (depth i64) (acc (list (list (pair i64 f64))))) -> (list (list (pair i64 f64)))
+    (if (null ranks) (reverse acc) (oracle-lists ms (cdr ranks) depth (cons (ranked (aq/aql-top-k ms (with-pk (car ranks)) depth) nil) acc))))
+
+  ;; Single-node RRF over the same rankings.
+  (def dist-aql-oracle-rrf ((rows (list (vec dbt/DbVal))) (lo i64) (hi i64) (ranks (list (list (pair i64 bool)))) (depth i64) (p aq/AqlPred) (k i64) (rrf-k f64))
+      -> (list (pair i64 f64))
+    (aq/aql-rrf (oracle-lists (matching rows lo hi p) ranks depth nil) k rrf-k)))

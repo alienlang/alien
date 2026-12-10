@@ -1,0 +1,567 @@
+#!/usr/bin/env alien-run
+;;; Deterministic state-machine property checks for the browser demo's pure kernel and shell.
+
+(import json :as json)
+(import str :as s)
+(import os_kernel :as k)
+(import os_shell :as shell)
+(import os_snapshot :as wire)
+
+;; Fail with the seed and command needed to replay the failing transition.
+(def- need ((ok bool) (tag str) (why str)) -> bool
+  (if ok t (error (cat "AlienOS property: " why " [" tag "]"))))
+
+;; Match a diagnostic prefix without treating arbitrary payload text as a result code.
+(def- starts-p ((s str) (prefix str)) -> bool
+  (fx= (string-find s prefix 0) 0))
+
+;; Park-Miller PRNG. The product fits a fixnum and the seed never becomes zero.
+(def- next-seed ((seed i64)) -> i64 (fxmod (fx* seed 48271) 2147483647))
+
+;; Independently follow the delegation tree to determine if every ancestor is active.
+(def- slot-live-p ((caps (map str any)) (id str)) -> bool
+  (let* ((c (get-or caps id nil)) (parent (if (mapp c) (get-or c "parent" "") "")))
+    (and (mapp c) (json/json-true-p (get c "active"))
+         (or (equal parent "") (slot-live-p caps parent)))))
+
+;; Model access as the conjunction of ancestry, epoch, and rights.
+(def- may-use-p ((st (map str any)) (id str) (mask i64)) -> bool
+  (let* ((caps (get st "caps")) (c (get-or caps id nil)))
+    (and (mapp c) (slot-live-p caps id)
+         (let ((obj (get (get st "objects") (get c "obj_id"))))
+           (and (json/json-true-p (get obj "active")) (fx= (get obj "epoch") (get c "obj_epoch"))
+                (fx= (fxand (get c "rights") mask) mask))))))
+
+;; Check every capability, including zero-rights and stale slots; compare child rights to their parent.
+(def- check-caps ((st (map str any)) (caps (map str any)) (ids (list str)) (batch (map str bool)) (tag str)) -> bool
+  (if (null ids) t
+    (let* ((id (car ids)) (c (get caps id)) (rights (get c "rights")) (parent (get-or c "parent" "")))
+      (need (or (equal parent "") (fx= rights (fxand rights (get (get caps parent) "rights")))) tag "rights grew")
+      (need (equal (at (k/os-cap-check st id rights) 0) (may-use-p st id rights)) tag "slot validity")
+      (need (not (at (k/os-cap-check st id 256) 0)) tag "out-of-mask permission")
+      (need (equal (get batch id) (may-use-p st id 0)) tag "batched slot validity")
+      (check-caps st caps (cdr ids) batch tag))))
+
+;; Count the owned and reclaimed states against the independently expected ID range.
+(def- check-frames ((doms (map str any)) (frames (map str any)) (i i64) (total i64) (live i64) (retired i64) (tag str)) -> bool
+  (if (fx= i total)
+    (need (fx= (fx+ live retired) total) tag "physical frame inventory count")
+    (let* ((id (cat "f" (str i))) (f (get-or frames id nil)))
+      (need (and (mapp f) (equal (get f "id") id)) tag "missing or duplicate physical ID")
+      (if (equal (get f "state") "reclaimed")
+        (progn
+          (need (and (equal (get f "owner") "kernel") (equal (get f "data") "")) tag "reclaimed frame not cleared")
+          (check-frames doms frames (fx+ i 1) total live (fx+ retired 1) tag))
+        (let* ((owner (get f "owner")) (d (get-or doms owner nil)))
+          (need (and (mapp d) (equal (get d "status") "running")) tag "live frame owner not running")
+          (check-frames doms frames (fx+ i 1) total (fx+ live 1) retired tag))))))
+
+;; Check each newly produced snapshot against the wire schema as well as the model invariants.
+(def- checked ((st (map str any)) (total i64) (tag str)) -> (map str any)
+  (need (wire/os-valid-snapshot-p st) tag "kernel produced an invalid wire snapshot")
+  (need (and (fx= total (get st "next_frame")) (fx= total (map-len (get st "frames")))) tag "physical inventory size")
+  (check-frames (get st "domains") (get st "frames") 0 total 0 0 tag)
+  (let ((caps (get st "caps")) (batch (k/os-cap-validities st)))
+    (check-caps st caps (map-keys caps) batch tag)
+    (need (fx<= (max-depth caps (map-keys caps) 0) 8) tag "delegation chain deeper than 8"))
+  (need (no-controls-vec-p (get st "audit") 0) tag "audit line carries a control byte")
+  (need (labels-clean-p (get st "frames") (map-keys (get st "frames"))) tag "frame label carries a control byte")
+  st)
+
+;; Independent model of delegation depth: follow parents with no budget (kernel states are acyclic).
+(def- slot-depth ((caps (map str any)) (id str)) -> i64
+  (let ((p (get-or (get caps id) "parent" "")))
+    (if (equal p "") 0 (fx+ 1 (slot-depth caps p)))))
+
+;; Largest delegation depth over `ids`.
+(def- max-depth ((caps (map str any)) (ids (list str)) (best i64)) -> i64
+  (if (null ids) best
+    (max-depth caps (cdr ids) (let ((d (slot-depth caps (car ids)))) (if (fx> d best) d best)))))
+
+;; Independent byte check: no C0 control, DEL or 0xC2-prefixed C1 control anywhere in `s` from byte `i`.
+(def- no-controls-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((b (byte s i)))
+        (and (fx>= b 32) (not (fx= b 127))
+             (not (and (fx= b 194) (fx< (fx+ i 1) (len s)) (fx< (byte s (fx+ i 1)) 160)))
+             (no-controls-p s (fx+ i 1))))))
+
+;; Every audit line from index `i` is control-free.
+(def- no-controls-vec-p ((xs (vec any)) (i i64)) -> bool
+  (or (fx= i (len xs)) (and (no-controls-p (at xs i) 0) (no-controls-vec-p xs (fx+ i 1)))))
+
+;; Every frame label is control-free.
+(def- labels-clean-p ((frames (map str any)) (ids (list str))) -> bool
+  (or (null ids) (and (no-controls-p (get (get frames (car ids)) "label") 0) (labels-clean-p frames (cdr ids)))))
+
+;; Apply a shell command with an independently specified frame count delta.
+(def- step ((st (map str any)) (cmd str) (delta i64) (prefix str) (tag str)) -> (map str any)
+  (let ((r (shell/os-exec-cmd st cmd)))
+    (need (starts-p (at r 1) prefix) tag "unexpected shell result")
+    (checked (at r 0) (fx+ (get st "next_frame") delta) tag)))
+
+;; Assert that a successful transfer has one new owner and immediately unmaps the sender.
+(def- checked-move ((st (map str any)) (src str) (dst str) (id str) (tag str)) -> (map str any)
+  (let* ((next (step st (cat "ipc-send " src " " dst " " id) 0 "IPC MOVE" tag))
+         (frames (get next "frames")) (after (get frames id))
+         (before (get (get st "frames") id)))
+    (need (and (equal (get after "owner") dst) (equal (get after "data") (get before "data"))
+               (fx= (get after "moves") (fx+ (get before "moves") 1))
+               (fx= (get next "next_ipc") (fx+ (get st "next_ipc") 1))) tag "nonlinear move")
+    (need (starts-p (at (k/os-frame-read next src id) 1) "TRAP ERR_MOVED") tag "sender still mapped")
+    (need (starts-p (at (k/os-frame-read next dst id) 1) "READ OK") tag "receiver is not mapped")
+    next))
+
+;; Exercise the fixed first-hop sender while the other two domains legally pass the same frame back and forth.
+(def- repeated-moves ((st (map str any)) (n i64) (cnt i64)) -> (vec any)
+  (if (fx= n 0) (vec st cnt)
+    (let* ((src (if (fx= (fxmod n 2) 0) "ramfs" "nic"))
+           (dst (if (equal src "ramfs") "nic" "ramfs"))
+           (after (checked-move st src dst "f2" (cat "hop " (str n)))))
+      (need (starts-p (at (k/os-frame-read after "shell" "f2") 1) "TRAP ERR_MOVED") "multi-hop" "earliest tombstone lost")
+      (repeated-moves after (fx- n 1) (fx+ cnt 1)))))
+
+;; Run one fixed transition and increment the executed-transition counter.
+(def- ft-step ((st (map str any)) (cnt i64) (cmd str) (delta i64) (prefix str) (tag str)) -> (vec any)
+  (vec (step st cmd delta prefix tag) (fx+ cnt 1)))
+
+;; Run one checked frame move and increment the executed-transition counter.
+(def- ft-move ((st (map str any)) (cnt i64) (src str) (dst str) (id str) (tag str)) -> (vec any)
+  (vec (checked-move st src dst id tag) (fx+ cnt 1)))
+
+;; Cover the critical transition outcomes even if random command ordering has already revoked their prerequisites.
+;; Returns the dynamically counted total of fixed transitions executed.
+(def- fixed-transitions () -> i64
+  (let* ((st (checked (k/os-boot) 8 "boot"))
+         (r0 (ft-step st 0 "ipc-send sandbox shell f4" 0 "IPC DENIED" "SEND"))
+         (r1 (ft-step (at r0 0) (at r0 1) "ipc-send shell sandbox f2" 0 "IPC DENIED" "RECV"))
+         (r2 (ft-step (at r1 0) (at r1 1) "ipc-send shell shell f2" 0 "ERR_SELF_SEND" "self-send"))
+         (s2 (at r2 0))
+         (rf (ft-move s2 (at r2 1) "shell" "ramfs" "f2" "first move"))
+         (rm (repeated-moves (at rf 0) 24 (at rf 1)))
+         (rg1 (ft-step (at rm 0) (at rm 1) "grant c3 ramfs 56" 0 "GRANT OK" "parent"))
+         (rg2 (ft-step (at rg1 0) (at rg1 1) "grant c8 shell 255" 0 "GRANT OK" "child"))
+         (rg3 (ft-step (at rg2 0) (at rg2 1) "grant c9 sandbox 16" 0 "GRANT OK" "grandchild"))
+         (rg4 (ft-step (at rg3 0) (at rg3 1) "grant c3 sandbox 16" 0 "GRANT OK" "sibling"))
+         (g4 (at rg4 0))
+         (rrev (ft-step g4 (at rg4 1) "revoke-slot c8" 0 "REVOKE-SLOT" "slot revoke"))
+         (revoked (at rrev 0))
+         (rcr (ft-step revoked (at rrev 1) "crash nic" 1 "CRASH+RECOVERY OK" "crash caps"))
+         (crashed (at rcr 0))
+         (rrec (ft-step crashed (at rcr 1) "crash ramfs" 1 "CRASH+RECOVERY OK" "crash frames"))
+         (reclaimed (at rrec 0))
+         (rep (ft-step revoked (at rrec 1) "revoke-obj o2" 0 "REVOKE-OBJ" "epoch revoke"))
+         (epoch (at rep 0))
+         (runt (ft-step st (at rep 1) "grant c1 sandbox 33" 0 "GRANT OK" "live delegation"))
+         (rdel (ft-step (at runt 0) (at runt 1) "grant c8 ramfs 1" 0 "GRANT OK" "cross-domain child"))
+         (delegated (at rdel 0))
+         (rcs (ft-step delegated (at rdel 1) "crash sandbox" 1 "CRASH+RECOVERY OK" "crash delegate"))
+         (child-stale (at rcs 0))
+         (rds1 (ft-step st (at rcs 1) "grant c7 shell 8" 0 "GRANT OK" "dup send cap"))
+         (rds2 (ft-step (at rds1 0) (at rds1 1) "grant c7 sandbox 16" 0 "GRANT OK" "dup recv cap"))
+         (rdok (ft-move (at rds2 0) (at rds2 1) "shell" "sandbox" "f2" "dup send cap move"))
+         (dup-ok (at rdok 0))
+         (rbp (ft-step st (at rdok 1) "write /etc/../tmp/p shell x" 0 "ERR_PATH" "ramfs canonical write"))
+         (bad-path (at rbp 0))
+         (rbs (ft-step st (at rbp 1) "write /etc shell oops" 0 "ERR_EXIST" "ramfs dir conflict"))
+         (bad-shape (at rbs 0))
+         (ruam (ft-step epoch (at rbs 1) "uam-demo" 0 "UAM-DEMO FAILED (step 2" "uam-demo fail rollback"))
+         (uam-fail (at ruam 0)))
+    (need (and (equal bad-path st) (equal bad-shape st) (equal uam-fail epoch))
+          "hardened rejections" "rejected RamFS or uam-demo transition mutated state")
+    (need (equal (get (get (get dup-ok "frames") "f2") "owner") "sandbox") "dup send" "duplicate SEND cap broke IPC")
+    (need (and (may-use-p g4 "c10" 16) (may-use-p revoked "c11" 16)
+               (not (may-use-p revoked "c10" 16))) "slot revoke" "descendant or sibling invalidation")
+    (need (and (not (may-use-p crashed "c11" 16)) (not (may-use-p crashed "c7" 8))
+               (may-use-p crashed "c1" 1)) "crash slots" "incorrect crash revocation scope")
+    (need (and (equal (get (get crashed "frames") "f0") (get (get revoked "frames") "f0"))
+               (starts-p (at (k/os-frame-read crashed "nic" "f8") 1) "READ OK")) "crash" "fresh or unrelated frame lost")
+    (need (and (may-use-p revoked "c7" 8) (not (may-use-p epoch "c7" 8))) "epoch" "stale object epoch accepted")
+    (need (and (may-use-p delegated "c9" 1) (not (may-use-p child-stale "c9" 1)) (may-use-p child-stale "c1" 1))
+      "crash delegate" "slot ancestry changed the wrong authority")
+    (need (starts-p (at (k/os-frame-read reclaimed "ramfs" "f2") 1) "TRAP ERR_MOVED") "reclaim" "dead mapping is live")
+    (need (starts-p (at (k/os-frame-read reclaimed "kernel" "f2") 1) "TRAP ERR_PERM") "reclaim" "kernel custody mapped")
+    (need (equal (get s2 "frames") (get st "frames")) "denied moves" "a denied move changed ownership")
+    ;; Capstone V2 vertical slice transitions + overlong argument + quota boundary
+    (let* ((rcb (ft-step st (at ruam 1) "capstone-boot" 0 "CAPSTONE V2 BOOT OK" "capstone boot"))
+           (rcc1 (ft-step (at rcb 0) (at rcb 1) "cap consent sunset 100" 0 "ERR_PERM" "capstone short quiet"))
+           (rcc2 (ft-step (at rcc1 0) (at rcc1 1) "cap consent sunset 450" 0 "AOSD1 CONSENT OK" "capstone consent sunset"))
+           (rce1 (ft-step (at rcc2 0) (at rcc2 1) (cat "cap export h1 10.42.0.1 " (s/repeat "X" 300)) 0 "ERR_ZONE" "capstone overlong caller"))
+           (rce2 (ft-step (at rce1 0) (at rce1 1) "cap export h1 10.42.0.1 alien-pic" 0 "AOSN1 EXPORT OK" "capstone export sunset"))
+           (rce3 (ft-step (at rce2 0) (at rce2 1) "cap export h1 10.42.0.1 alien-pic" 0 "ERR_STALE" "capstone replay"))
+           (rcs0 (ft-step (at rce3 0) (at rce3 1) "cap status" 0 "Capstone V2 Status:" "capstone status"))
+           ;; Capstone V2.1 vertical slice: vTPM S0..S6, KeystoreCap, 4-step AOSKBLK1 CoW, NEG-11 & NEG-12
+           (rvb (ft-step (at rcs0 0) (at rcs0 1) "cap vtpm-boot" 0 "CAPSTONE V2.1 vTPM BOOT OK" "capstone v21 vtpm-boot"))
+           (rkd (ft-step (at rvb 0) (at rvb 1) "cap ks-mint alien-pic" 0 "ERR_PERM (AOS_EPERM)" "capstone v21 wrong-domain mint"))
+           (rkm (ft-step (at rkd 0) (at rkd 1) "cap ks-mint" 0 "KEYSTORECAP MINT OK" "capstone v21 ks-mint"))
+           (rks (ft-step (at rkm 0) (at rkm 1) "cap ks-seal export.log" 0 "AOSKBLK1 SEAL OK" "capstone v21 ks-seal"))
+           (rkms (ft-step (at rks 0) (at rks 1) "cap ks-mint" 0 "ERR_STATE (AOS_EAOSK_STALE)" "capstone v21 mint while sealed"))
+           (rkcm (ft-step (at rkms 0) (at rkms 1) "cap ks-commit wrong.log" 0 "ERR_ARG (AOS_EAOSK_STALE)" "capstone v21 commit payload mismatch"))
+           (rkc (ft-step (at rkcm 0) (at rkcm 1) "cap ks-commit export.log" 0 "AOSKBLK1 COMMIT OK" "capstone v21 ks-commit"))
+           (rvb2 (ft-step (at rkc 0) (at rkc 1) "cap vtpm-boot" 0 "ERR_STATE (AOS_EAOSK_STALE)" "capstone v21 vtpm-boot no rollback"))
+           (rrst (ft-step (at rvb2 0) (at rvb2 1) "reset" 0 "AlienOS rebooted to clean initial state (TPM NV preserved:" "capstone v21 reset preserves NV"))
+           (_ (need (fx= (get (get (get (at rrst 0) "capstone") "v21") "fresh_gen") 2)
+                    "v21 nv monotonic reset" "fresh_gen rolled back across reset"))
+           (rbt2 (ft-step (at rrst 0) (at rrst 1) "cap boot" 0 "CAPSTONE V2 BOOT OK" "capstone v21 cap boot preserves NV"))
+           (_ (need (fx= (get (get (get (at rbt2 0) "capstone") "v21") "fresh_gen") 2)
+                    "v21 nv monotonic" "fresh_gen rolled back across vtpm-boot/boot"))
+           (rnr (ft-step (at rbt2 0) (at rbt2 1) "cap neg-rollback 1" 0 "ERR_STALE (AOS_EAOSK_STALE" "capstone v21 neg-rollback"))
+           (rnro (ft-step (at rnr 0) (at rnr 1) "cap neg-rollback 1000001" 0 "ERR_ARG: neg-rollback gen out of range (0..1000000)" "capstone v21 neg-rollback oor"))
+           (rnu (ft-step (at rnro 0) (at rnro 1) "cap neg-unseal init" 0 "ERR_SEALED (AOS_EKEY_SEALED" "capstone v21 neg-unseal"))
+           (rcs1 (ft-step (at rnu 0) (at rnu 1) "cap status" 0 "Capstone V2 Status:" "capstone v21 status"))
+           ;; Hostile V2.1 snapshot mutations must fail os-valid-snapshot-p
+           (v21-st (at rcs1 0))
+           (v21-cur (get (get v21-st "capstone") "v21"))
+           (with-v21 (lambda (m) (put v21-st "capstone" (put (get v21-st "capstone") "v21" m))))
+           (_ (need (not (wire/os-valid-snapshot-p (with-v21 (put v21-cur "pcr12_closed" 0)))) "v21 bad pcr" "S6 with pcr12_closed=0 accepted"))
+           (_ (need (not (wire/os-valid-snapshot-p (with-v21 (put v21-cur "write_ctr" 1)))) "v21 bad wctr" "rewound write_ctr accepted"))
+           (_ (need (not (wire/os-valid-snapshot-p (with-v21 (put v21-cur "write_ctr" 502)))) "v21 idle wctr" "inflated IDLE write_ctr accepted"))
+           (_ (need (not (wire/os-valid-snapshot-p (with-v21 (put (put (put v21-cur "fresh_gen" 5) "write_ctr" 7) "sealed_blocks" (vec)))))
+                    "v21 missing blks" "fresh_gen=5 with empty sealed_blocks accepted"))
+           (_ (need (not (wire/os-valid-snapshot-p (with-v21 (put v21-cur "sealed_blocks" (vec "AOSKBLK1 gen=2 wctr=3 4096B AES-256-GCM-SIV root=sha256:00000000.. (pwned)")))))
+                    "v21 forged blk" "forged root tag in sealed_blocks accepted"))
+           ;; Quota boundary: next_h == 1000 must refuse consent cleanly with ERR_QUOTA
+           (cs-full (put (get (at rcs1 0) "capstone") "next_h" 1000))
+           (st-full (put (at rcs1 0) "capstone" cs-full))
+           (r-quota (shell/os-exec-cmd st-full "cap consent sunset 450")))
+      (need (starts-p (at r-quota 1) "ERR_QUOTA:") "capstone quota" "next_h >= 1000 must fail ERR_QUOTA")
+      (at rcs1 1))))
+
+;; Check new slot provenance and the exact bitwise intersection against the pre-transition parent.
+(def- checked-grant ((st (map str any)) (parent str) (owner str) (mask i64) (tag str)) -> (map str any)
+  (let* ((usable (may-use-p st parent 32))
+         (too-deep (and usable (fx>= (slot-depth (get st "caps") parent) 8)))
+         (allowed (and usable (not too-deep)))
+         (i (get st "next_cap"))
+         (after (step st (cat "grant " parent " " owner " " (str mask)) 0
+                  (cond (too-deep "ERR_LIMIT: delegation depth 8") (allowed "GRANT OK") (t "GRANT DENIED")) tag)))
+    (need (or (not too-deep) (equal after st)) tag "depth-limited grant changed state")
+    (if allowed
+      (let ((old (get (get st "caps") parent)) (child (get (get after "caps") (cat "c" (str i)))))
+        (need (and (fx= (get after "next_cap") (fx+ i 1)) (equal (get child "parent") parent)
+                   (equal (get child "owner") owner) (fx= (get child "rights") (fxand (get old "rights") mask)))
+          tag "grant changed lineage or rights"))
+      (need (equal (get after "caps") (get st "caps")) tag "denied grant changed the slot table"))
+    after))
+
+;; Choose documented shell commands at seeded offsets from the live tables.
+(def- random-step ((st (map str any)) (seed i64)) -> (map str any)
+  (let* ((op (fxmod seed 20)) (tag (cat "seed=" (str seed) " op=" (str op)))
+         (pick (next-seed seed)) (dom (at #("shell" "nic" "ramfs" "uart" "sandbox") (fxmod pick 5)))
+         (cid (cat "c" (str (fx+ (fxmod pick (fx- (get st "next_cap") 1)) 1))))
+         (fid (cat "f" (str (fxmod pick (get st "next_frame")))))
+         (oid (cat "o" (str (fx+ (fxmod pick 4) 1)))))
+    (cond
+      ((fx= op 0) (step st "ps" 0 "DOMAINS" tag))
+      ((fx= op 1) (step st (cat "alloc " dom " seeded payload") 1 "ALLOC" tag))
+      ((fx= op 2) (step st (cat "crash " dom) 1 "CRASH+RECOVERY OK" tag))
+      ((fx= op 3) (step st (cat "revoke-slot " cid) 0 "REVOKE-SLOT" tag))
+      ((fx= op 4) (step st (cat "revoke-obj " oid) 0 "REVOKE-OBJ" tag))
+      ((fx= op 5) (step st (cat "tick " (str pick)) 0 "tick=" tag))
+      ((fx= op 6) (step st (cat "read-frame " dom " " fid) 0 "" tag))
+      ((fx= op 7) (step st "ipc" 0 "IPC RING LOG" tag))
+      ((fx= op 8) (step st "audit" 0 "KERNEL AUDIT LOG" tag))
+      ((fx= op 9) (step st "ipc-send shell shell f2" 0 "ERR_SELF_SEND" tag))
+      ((fx= op 10) (step st "status" 0 "AlienOS tick=" tag))
+      ((fx= op 11) (step st "cat /etc/motd sandbox" 0 "" tag))
+      ((fx= op 12) (step st "write /tmp/check shell sample" 0 "" tag))
+      ((fx= op 13) (step st (cat "check-cap " cid " 16") 0 "CAP CHECK" tag))
+      ((fx= op 14) (checked-grant st cid dom (fxmod pick 256) tag))
+      ((fx= op 16) (deep-burst st dom pick 10 tag))
+      ((fx= op 17) (injected-step st pick tag))
+      ((fx= op 18) (label-step st dom pick tag))
+      ((fx= op 19) (hostile-snapshot-step st pick tag))
+      (t
+       (if (and (may-use-p st "c7" 8) (may-use-p st "c4" 16)
+                (equal (get (get (get st "frames") "f2") "owner") "shell"))
+         (checked-move st "shell" "ramfs" "f2" tag)
+         (step st "frames" 0 "PHYSICAL" tag))))))
+
+;; Grant from the newest slot `n` times so seeded chains run into the depth-8 limit (GRANT bit kept in every mask).
+(def- deep-burst ((st (map str any)) (dom str) (pick i64) (n i64) (tag str)) -> (map str any)
+  (if (fx= n 0) st
+    (deep-burst (checked-grant st (cat "c" (str (fx- (get st "next_cap") 1))) dom (fxor 32 (fxmod pick 256)) tag)
+                dom (next-seed pick) (fx- n 1) tag)))
+
+;; Unsafe byte sequences: C0, DEL, C1, ANSI CSI, U+061C, LRM, U+2028, LRO..RLO and LRI/PDI (all must be refused).
+(def- unsafe-seqs () -> (vec str)
+  (vec (bytes-byte 0) (bytes-byte 7) (cat (bytes-byte 27) "[2J") (bytes-byte 127) (cat (bytes-byte 194) (bytes-byte 133))
+       (cat (bytes-byte 216) (bytes-byte 156)) (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142))
+       (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)) (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 173))
+       (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)) (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166))
+       (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 169)) (bytes-byte 255)))
+
+;; Splice one unsafe sequence at a seeded offset of a real command: rejected, unchanged, and effect-free.
+(def- injected-step ((st (map str any)) (pick i64) (tag str)) -> (map str any)
+  (let* ((cmds #("write /tmp/n shell hello" "grant c1 sandbox 3" "crash nic" "alloc shell lbl data" "cat /etc/motd" "reset"))
+         (cmd (at cmds (fxmod pick 6))) (bad (at (unsafe-seqs) (fxmod (fx/ pick 7) 13)))
+         (cut (fxmod (fx/ pick 91) (fx+ (len cmd) 1)))
+         (r (shell/os-exec-cmd-fx st (cat (sub cmd 0 cut) bad (sub cmd cut (len cmd))))))
+    (need (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st) (fx= (len (at r 2)) 0)) tag "injected control accepted")
+    st))
+
+;; Allocate with a seeded label that is either display-safe (accepted) or carries an unsafe sequence (refused).
+(def- label-step ((st (map str any)) (dom str) (pick i64) (tag str)) -> (map str any)
+  (if (fx= (fxmod pick 3) 0)
+    (step st (cat "alloc " dom " lbl-" (at #("x" "é" "€" "𝄞") (fxmod (fx/ pick 3) 4)) " seeded") 1 "ALLOC" tag)
+    (let ((r (k/os-frame-alloc st dom (cat "l" (at (unsafe-seqs) (fxmod (fx/ pick 3) 13))) "x")))
+      (need (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st)) tag "unsafe label accepted")
+      st)))
+
+;; Apply one seeded corruption that no kernel transition can produce; the wire validator must refuse every one.
+(def- hostile-snapshot-step ((st (map str any)) (pick i64) (tag str)) -> (map str any)
+  (let* ((n (fx- (get st "next_cap") 1)) (cid (cat "c" (str (fx+ (fxmod (fx/ pick 11) n) 1))))
+         (fid (cat "f" (str (fxmod (fx/ pick 13) (get st "next_frame")))))
+         (c (get (get st "caps") cid)) (ep (get (get (get st "objects") (get c "obj_id")) "epoch"))
+         (bad (case (fxmod pick 10)
+                (0 (change-field st "caps" cid "rights" 256))
+                (1 (change-field st "caps" cid "parent" cid))
+                (2 (change-field st "frames" fid "label" (cat "x" (at (unsafe-seqs) (fxmod (fx/ pick 17) 13)))))
+                (3 (put st "audit" (vec (cat "[t=1] forged" (at (unsafe-seqs) (fxmod (fx/ pick 19) 13)) "[t=1] BOOT: line"))))
+                (4 (put st "next_cap" (fx+ n 2)))
+                (5 (change-field st "objects" "o1" "epoch" 0))
+                (6 (change-field st "caps" cid "obj_epoch" (fx+ ep 1)))
+                (7 (put st "fs" (put (get st "fs") "/etc/motd/x" "nested")))
+                (8 (change-field st "domains" "nic" "restarts" -1))
+                (else (deepest-plus-one st)))))
+    (need (not (wire/os-valid-snapshot-p bad)) tag "hostile snapshot mutation accepted")
+    st))
+
+;; Hang a new slot under the deepest existing one; at depth 8 the chain is too deep, below it the slot
+;; still breaks `next_cap` accounting, so the result is never a valid snapshot.
+(def- deepest-plus-one ((st (map str any))) -> (map str any)
+  (let* ((caps (get st "caps")) (ids (map-keys caps)) (p (deepest-id caps ids (car ids) -1))
+         (id (cat "c" (str (get st "next_cap"))))
+         (c (put (put (put (get caps p) "id" id) "parent" p) "rights" 0)))
+    (put (put st "caps" (put caps id (put (put c "active" (json/json-true)) "slot_epoch" 1)))
+         "next_cap" (if (fx>= (slot-depth caps p) 8) (fx+ (get st "next_cap") 1) (get st "next_cap")))))
+
+;; Slot ID with the greatest depth.
+(def- deepest-id ((caps (map str any)) (ids (list str)) (best str) (bd i64)) -> str
+  (if (null ids) best
+    (let ((d (slot-depth caps (car ids))))
+      (if (fx> d bd) (deepest-id caps (cdr ids) (car ids) d) (deepest-id caps (cdr ids) best bd)))))
+
+;; Count one executed hostile op (16..19) and whether a deep burst reached the depth-8 limit.
+(def- bump-stats ((stats (map str i64)) (op i64) (after (map str any))) -> (map str i64)
+  (let* ((k (cat "op" (str op))) (s1 (put stats k (fx+ (get-or stats k 0) 1)))
+         (caps (get after "caps")))
+    (if (and (fx= op 16) (fx= (max-depth caps (map-keys caps) 0) 8)) (put s1 "depth8" (fx+ (get-or s1 "depth8" 0) 1)) s1)))
+
+;; Reboot each 64-step campaign so early revocations cannot starve all later successful operations.
+(def- campaign ((st (map str any)) (seed i64) (remaining i64) (stats (map str i64))) -> (vec any)
+  (if (fx= remaining 0) (vec seed stats)
+    (let ((next (random-step st seed)) (op (fxmod seed 20)))
+      (campaign next (next-seed seed) (fx- remaining 1) (if (fx>= op 16) (bump-stats stats op next) stats)))))
+
+;; Carry the deterministic PRNG across campaigns instead of repeating the same sequence after boot.
+(def- campaigns ((n i64) (seed i64) (stats (map str i64))) -> (vec any)
+  (if (fx= n 0) (vec seed stats)
+    (let ((r (campaign (checked (k/os-boot) 8 "campaign boot") seed 64 stats)))
+      (campaigns (fx- n 1) (at r 0) (at r 1)))))
+
+;; Verify complete JSON preserves the snapshot and incomplete JSON fails parsing.
+(def- check-json-roundtrip ((st (map str any)) (tag str)) -> bool
+  (let* ((raw (json/stringify st))
+         (pr (json/parse-unique raw)))
+    (need (not (car (json/parse-unique (sub raw 0 (fx- (len raw) 1))))) tag "truncated JSON snapshot accepted")
+    (need (and (car pr) (wire/os-valid-snapshot-p (cdr pr)) (equal (cdr pr) st)) tag "JSON snapshot round-trip mismatch")))
+
+;; Verify monotonic tick saturation and structural snapshot consistency rejections.
+(def- snapshot-roundtrip-checks () -> bool
+  (let* ((boot (k/os-boot))
+         (_ (check-json-roundtrip boot "boot round-trip"))
+         ;; Tick saturation near and at the 10^12 wire counter limit
+         (near-max (put boot "tick" 999999000001))
+         (_ (need (wire/os-valid-snapshot-p near-max) "tick near max" "valid near-max tick rejected"))
+         (r-near (shell/os-exec-cmd near-max "tick 1"))
+         (_ (need (fx= (get (at r-near 0) "tick") 999999000002) "tick near max" "tick jumped early"))
+         (_ (check-json-roundtrip (at r-near 0) "near-max tick round-trip"))
+         (at-max (put boot "tick" 1000000000000))
+         (r-max (shell/os-exec-cmd at-max "tick 1"))
+         (_ (need (fx= (get (at r-max 0) "tick") 1000000000000) "tick at max" "tick moved backwards"))
+         (_ (check-json-roundtrip (at r-max 0) "at-max tick round-trip"))
+         ;; Reject tampered immutable domain metadata
+         (bad-sup (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "supervisor" "shell"))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-sup)) "bad-sup" "tampered supervisor accepted"))
+         (bad-heap (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "heap_kb" 999))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-heap)) "bad-heap" "tampered heap_kb accepted"))
+         (bad-role (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "role" "service"))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-role)) "bad-role" "tampered role accepted"))
+         ;; Reject reclaimed frames claiming protected domain crash
+         (bad-reclaim-fr (put (put (put (put (put (get (get boot "frames") "f0") "state" "reclaimed") "prev_owner" "kernel")
+                                        "tombstones" #("kernel")) "owner" "kernel") "data" ""))
+         (bad-reclaim (put boot "frames" (put (get boot "frames") "f0" bad-reclaim-fr)))
+         (_ (need (not (wire/os-valid-snapshot-p bad-reclaim)) "bad-reclaim" "reclaimed kernel frame accepted"))
+         ;; Build a valid 2-hop move state and verify round-trip, then break sum(moves) and IPC chain
+         (m1 (checked-move boot "shell" "ramfs" "f2" "rt move 1"))
+         (m2 (checked-move m1 "ramfs" "nic" "f2" "rt move 2"))
+         (_ (check-json-roundtrip m2 "2-hop round-trip"))
+         (m2-crash (step m2 "crash nic" 1 "CRASH+RECOVERY OK" "rt crash"))
+         (_ (check-json-roundtrip m2-crash "reclaimed round-trip"))
+         ;; Break frame moves vs next_ipc - 1 sum
+         (bad-sum (put m1 "frames" (put (get m1 "frames") "f2" (put (get (get m1 "frames") "f2") "moves" 3))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-sum)) "bad-sum" "moves sum mismatch accepted"))
+         ;; Break per-frame IPC transfer chain (seq 1 dst != seq 2 src)
+         (ipc2 (get m2 "ipc"))
+         (bad-e0 (put (at ipc2 0) "dst" "uart"))
+         (bad-chain (put m2 "ipc" (vec bad-e0 (at ipc2 1))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-chain)) "bad-chain" "discontinuous IPC chain accepted"))
+         ;; Break terminal IPC src vs frame prev_owner while keeping chain continuity and tombstones valid
+         (bad-e0b (put (put (at ipc2 0) "src" "ramfs") "dst" "shell"))
+         (bad-e1 (put (at ipc2 1) "src" "shell"))
+         (bad-src (put m2 "ipc" (vec bad-e0b bad-e1))))
+    (need (not (wire/os-valid-snapshot-p bad-src)) "bad-src" "last IPC src mismatch with prev_owner accepted")))
+
+;; Replace one nested snapshot field without changing any unrelated fields.
+(def- change-field ((st (map str any)) (table str) (row str) (field str) (value any)) -> (map str any)
+  (let ((rows (get st table)))
+    (put st table (put rows row (put (get rows row) field value)))))
+
+;; Build a bounded synthetic file map for exact per-file, total and count limits.
+(def- sample-fs ((n i64) (body str) (acc (map str any))) -> (map str any)
+  (if (fx= n 0) acc
+    (sample-fs (fx- n 1) body (put acc (cat "/sample/f" (str n)) body))))
+
+;; Cover both sides of quotas and the path rules, including order-independent prefix conflicts.
+(def- check-snapshot-fs ((st (map str any))) -> bool
+  (let* ((chunk (s/repeat "x" 65536)) (count-max (sample-fs 256 "" (map))) (total-max (sample-fs 8 chunk (map))))
+    (need (wire/os-valid-snapshot-p (put st "fs" count-max)) "fs count" "exact limit rejected")
+    (need (wire/os-valid-snapshot-p (put st "fs" total-max)) "fs total" "exact limit rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (put count-max "/extra" "")))) "fs count" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (put total-max "/extra" "x")))) "fs total" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p" (cat chunk "x"))))) "fs file" "over limit accepted")
+    (need (wire/os-valid-snapshot-p (put st "fs" (map "/p" "x" "/p2/leaf" "x"))) "fs prefix" "valid sibling rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p" "x" "/p/leaf" "x")))) "fs shape" "file ancestor accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p/leaf" "x" "/p" "x")))) "fs shape" "reverse file ancestor accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p/../p" "x")))) "fs path" "dot traversal accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/" "x")))) "fs root" "root entry accepted")))
+
+;; Splice a duplicate `"o1"` object key on the JSON wire: plain parse accepts it, `parse-unique` rejects it.
+(def- check-dup-obj-wire ((st (map str any))) -> bool
+  (let* ((raw (json/stringify st))
+         (needle "\"objects\":{")
+         (pos (string-find raw needle 0))
+         (_ (need (fx>= pos 0) "dup object wire" "objects key missing from JSON"))
+         (ins (fx+ pos (len needle)))
+         (o1-json (json/stringify (get (get st "objects") "o1")))
+         (dup-json (cat (sub raw 0 ins) "\"o1\":" o1-json "," (sub raw ins (len raw))))
+         (plain (json/parse dup-json)))
+    (need (and (car plain) (wire/os-valid-snapshot-p (cdr plain))) "dup object wire"
+          "spliced JSON must remain valid under non-unique parse")
+    (need (not (car (json/parse-unique dup-json))) "dup object wire"
+          "duplicate object ID accepted on JSON wire")))
+
+;; Verify post-revoke and post-crash snapshots replay cleanly across JSON round-trips (normal and 10^12 retirement).
+(def- check-post-event-replays ((st (map str any)) (grant (map str any))) -> bool
+  (let* ((rev-obj (at (k/os-cap-revoke-obj grant "o1") 0))
+         (ret-obj (at (k/os-cap-revoke-obj (change-field grant "objects" "o1" "epoch" 1000000000000) "o1") 0))
+         (rev-slot (at (k/os-cap-revoke-slot grant "c8") 0))
+         (crashed (at (k/os-crash-domain st "nic") 0))
+         (crashed-ret (at (k/os-crash-domain (change-field st "objects" "o2" "epoch" 1000000000000) "nic") 0))
+         (replay-cr (shell/os-exec-cmd crashed "status"))
+         (replay-ret (shell/os-exec-cmd crashed-ret "status")))
+    (check-json-roundtrip rev-obj "post-revoke-obj round-trip")
+    (check-json-roundtrip ret-obj "post-retire-obj round-trip")
+    (check-json-roundtrip rev-slot "post-revoke-slot round-trip")
+    (check-json-roundtrip crashed "post-crash round-trip")
+    (check-json-roundtrip crashed-ret "post-crash-retire round-trip")
+    (need (not (at (k/os-cap-check rev-obj "c8" 1) 0)) "replay" "stale slot regained rights")
+    (need (not (at (k/os-cap-check ret-obj "c8" 1) 0)) "replay" "retired object slot regained rights")
+    (need (not (at (k/os-cap-check rev-slot "c8" 1) 0)) "replay" "revoked slot regained rights")
+    (need (and (starts-p (at replay-cr 1) "AlienOS tick=") (not (at (k/os-cap-check crashed "c7" 8) 0)))
+          "replay" "post-crash snapshot failed replay or left o2 cap live")
+    (need (and (starts-p (at replay-ret 1) "AlienOS tick=")
+               (not (json/json-true-p (get (get (get crashed-ret "objects") "o2") "active")))
+               (fx= (get (get (get crashed-ret "objects") "o2") "epoch") 1000000000000)
+               (not (at (k/os-cap-check crashed-ret "c7" 8) 0)))
+          "replay" "post-crash retired object snapshot failed replay")))
+
+;; Fixed negative schema mutations complement the seeded sequences of genuine transitions.
+(def- check-snapshot-fields () -> bool
+  (let* ((st (k/os-boot))
+         (grant (at (k/os-cap-derive st "c1" "sandbox" 33) 0))
+         (grant2 (at (k/os-cap-derive grant "c8" "ramfs" 33) 0))
+         (cyc2 (change-field grant2 "caps" "c8" "parent" "c9"))
+         (dup-extra (put st "objects" (put (get st "objects") "o5" (get (get st "objects") "o1"))))
+         (extra-self (put st "objects" (put (get st "objects") "o5" (put (get (get st "objects") "o1") "id" "o5")))))
+    (check-dup-obj-wire st)
+    (check-post-event-replays st grant)
+    (need (equal (get (get (get grant2 "caps") "c9") "parent") "c8") "parent" "derived cap ID fixture drifted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "id" -1))) "pid" "negative PID accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "id" 7))) "pid" "out-of-range PID accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "domains" "nic" "restarts" 1000000000000)) "restarts" "max restart rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "restarts" 1000000000001))) "restarts" "over-max restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "kernel" "restarts" 1))) "restarts" "kernel restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "init" "restarts" 1))) "restarts" "init restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "objects" "o2" "id" "o1"))) "object ID" "object key/id mismatch accepted")
+    (need (not (wire/os-valid-snapshot-p dup-extra)) "object ID" "extra duplicate object entry accepted")
+    (need (not (wire/os-valid-snapshot-p extra-self)) "object ID" "extra self-consistent object entry accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "obj_id" "o9"))) "object ref" "dangling reference accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "obj_epoch" 2))) "epoch" "future epoch accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "slot_epoch" 0))) "epoch" "zero slot epoch accepted")
+    (need (wire/os-valid-snapshot-p grant2) "parent" "valid 2-hop grant rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field grant "caps" "c8" "parent" "c8"))) "parent" "self parent accepted")
+    (need (not (wire/os-valid-snapshot-p cyc2)) "parent" "2-hop cyclic delegation c8->c9->c8 accepted")
+    (need (and (not (at (k/os-cap-check cyc2 "c8" 1) 0)) (not (at (k/os-cap-check cyc2 "c9" 1) 0)))
+          "parent" "kernel cap-check accepted 2-hop cycle")
+    (need (not (wire/os-valid-snapshot-p (change-field st "objects" "o1" "active" (json/json-false)))) "epoch" "premature retirement accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "frames" "f2" "data" (s/repeat "x" 4096))) "frame bytes" "exact limit rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "data" (s/repeat "x" 4097)))) "frame bytes" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" ""))) "frame label" "empty label accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" (s/repeat "L" 64))) "frame label" "exact label limit rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" (s/repeat "L" 65)))) "frame label" "over-limit label accepted")
+    (need (wire/os-valid-snapshot-p (put st "audit" (vec (s/repeat "x" 256)))) "audit bytes" "exact audit limit rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "audit" (vec (s/repeat "x" 257))))) "audit bytes" "over limit accepted")
+    (check-snapshot-fs st)))
+
+;; UTF-8 continuation count implied by a lead byte, or -1 for a stray continuation or invalid byte.
+(def- utf8-tail ((b i64)) -> i64
+  (cond ((fx< b 128) 0) ((fx< b 192) -1) ((fx< b 224) 1) ((fx< b 240) 2) ((fx< b 248) 3) (t -1)))
+
+;; True when `n` bytes starting at `i` are all UTF-8 continuation bytes.
+(def- utf8-conts-p ((s str) (i i64) (n i64)) -> bool
+  (or (fx= n 0) (and (fx= (fxand (byte s i) 192) 128) (utf8-conts-p s (fx+ i 1) (fx- n 1)))))
+
+;; True when `s` from byte `i` is well-formed UTF-8 that never ends inside a multibyte sequence.
+(def- utf8-ok-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((k (utf8-tail (byte s i))))
+        (and (fx>= k 0) (fx< (fx+ i k) (len s)) (utf8-conts-p s (fx+ i 1) k)
+             (utf8-ok-p s (fx+ (fx+ i 1) k))))))
+
+;; `n` copies of `x` appended to `acc`.
+(def- repeat-str ((x str) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (repeat-str x (fx- n 1) (cat acc x))))
+
+;; Denied grants audit their untrusted slot argument: with 1- to 4-byte characters at every byte alignment of the
+;; 256-byte cut, each truncated line stays within 256 bytes, well-formed UTF-8, and a valid wire snapshot.
+(def- audit-utf8-checks ((st (map str any)) (chars (list str)) (pad i64) (n i64)) -> i64
+  (cond ((null chars) n)
+        ((fx= pad 4) (audit-utf8-checks st (cdr chars) 0 n))
+        (t (let* ((cid (cat (repeat-str "a" pad "") (repeat-str (car chars) 120 "")))
+                  (tag (cat "utf8 audit width=" (str (len (car chars))) " pad=" (str pad)))
+                  (r (step st (cat "grant " cid " sandbox 1") 0 "GRANT DENIED" tag))
+                  (au (get r "audit")) (line (at au (fx- (len au) 1))))
+             (need (and (fx<= (len line) 256) (fx>= (len line) 253) (utf8-ok-p line 0)) tag "audit line split a UTF-8 sequence")
+             (need (equal (get r "caps") (get st "caps")) tag "denied grant changed the slot table")
+             (audit-utf8-checks st chars (fx+ pad 1) (fx+ n 1))))))
+
+;; Run the pure properties and print seed and transition totals for reproducibility.
+(def xa-cli-main () -> i64 !io
+  (let ((nfixed (fixed-transitions)))
+    (snapshot-roundtrip-checks)
+    (check-snapshot-fields)
+    (let* ((r (campaigns 64 234217 (map))) (last (at r 0)) (stats (at r 1))
+           (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0))
+           (n-of (lambda (k) (str (get-or stats k 0)))))
+      (need (and (fx> (get-or stats "depth8" 0) 0) (fx> (get-or stats "op17" 0) 0) (fx> (get-or stats "op18" 0) 0)
+                 (fx> (get-or stats "op19" 0) 0))
+            "coverage" "seeded campaigns never reached a hostile op or the depth-8 limit")
+      (print (cat "[PASS] AlienOS properties: 4096 seeded commands (" (n-of "op16") " deep-grant bursts, "
+                  (n-of "depth8") " at the depth-8 limit; " (n-of "op17") " control/bidi injections; "
+                  (n-of "op18") " label probes; " (n-of "op19") " hostile snapshot mutations), " (str nfixed)
+                  " fixed transitions (24 ring-wrap hops), "
+                  "snapshot/RamFS schema & post-crash/post-revoke replay checks, "
+                  (str nu) " multibyte audit truncations; seed=234217 final=" (str last)))))
+  0)

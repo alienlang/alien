@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: ADT variant fields take the same refinements, and the generated variant constructors and
+;; accessors keep their ordinary behaviour on valid data.
+(type NonNeg (i64 n (>= n 0)))
+(data Bounds (Range (lo NonNeg) (hi (i64 h (>= h 0)))) (Empty))
+(def span ((b Bounds)) -> i64 (match b ((Range lo hi) (- hi lo)) (Empty 0)))
+(def main () -> (list i64) (list (span (Range 2 9)) (span (Empty)) (range-lo (Range 3 4))))

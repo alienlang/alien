@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: a return-only trait parameter is fixed by the type of a typed let binder.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(def main () -> (list str)
+  (let* (((s str) (convert 42))
+         ((n i64) (convert "8")))
+    (list s (number-to-string (* n 2)))))

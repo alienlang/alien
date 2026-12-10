@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC2: joining a negative-claim record with an open record keeps their closed union (the
+;; join would otherwise drop :cb into the open tail), so widening the join to map is rejected.
+(def to-map ((m map)) -> map m)
+(def f ((b bool)
+         (r1 (record (:a i64) (:cb (fn ((fn (i64) i64 !pure)) i64))))
+         (r2 (record (:a i64) &open))) -> map
+  (to-map (if b r1 r2)))
+(def main () -> map
+  (f t
+     (map ':a 1 ':cb (lambda ((g (fn (i64) i64 !pure))) -> i64 (funcall g 41)))
+     (map ':a 2)))

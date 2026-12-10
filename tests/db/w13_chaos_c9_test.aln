@@ -1,0 +1,868 @@
+;;; tests/db/w13_chaos_c9_test.aln -- AlienDB Wave 13 Cycle 9 Property, Differential & Chaos Swarm
+;;; Runs 3,000 genuine 1-to-1 randomized trials across 5 swarms (--acr --strict-types -O2):
+;;;   Swarm 1 (600 trials): pager_wb, pager_nowal bulk ingest + fdatasync checkpoint, pager_mmap error fencing.
+;;;   Swarm 2 (600 trials): embed_wasm_wal native (400) + real wasm32 --lib embed_lite_wasm + embed_wasm_wal via Node (200).
+;;;   Swarm 3 (600 trials): dw_htap_delta live Zero-ETL HTAP vs full rebuild oracle + compaction + ADBW WAL.
+;;;   Swarm 4 (600 trials): live 4-shard TCP/mTLS distributed AQL (scan/agg/topk/rrf) + pipelined ROLE/PUT fence.
+;;;   Swarm 5 (600 trials): live rf=3 rolling membership (REMOVE/ADD_REPLICA, OP_SNAP_CHUNK rejoin, kill -9, promote).
+
+(import result :as res)
+(import acr_net :as net)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.aql :as aq)
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.embed_wasm_wal :as wwal)
+(import db.dw_htap_delta :as hd)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.aql :as dwa)
+(import db.acr_alnr_srv :as rpc)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+(import db.acr_dist_aql_alnr :as daq)
+
+;; ---------------------------------------------------------------------------
+;; Shared Deterministic PRNG, Tally & Timing Helpers
+;; ---------------------------------------------------------------------------
+
+;; Deterministic 30-bit fixnum-safe LCG step for reproducible chaos trials.
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Uniform non-negative integer in [0, m) derived from RNG state s.
+(def- rng-mod ((s i64) (m i64)) -> i64
+  (fxmod (fxshr s 4) m))
+
+;; Sleep the calling actor for ms milliseconds without consuming queued messages.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Track exact 1-to-1 pass and fail counts across a swarm.
+(struct Tally (pass i64) (fail i64))
+
+;; Record a single trial outcome into Tally, printing diagnostics only on failure.
+(def- tally-add ((t0 Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (make-tally (fx+ (tally-pass t0) 1) (tally-fail t0))
+    (progn
+      (print (cat "  [FAIL] " label))
+      (make-tally (tally-pass t0) (fx+ (tally-fail t0) 1)))))
+
+;; Combine two tallies into a running total.
+(def- tally-sum ((a Tally) (b Tally)) -> Tally
+  (make-tally (fx+ (tally-pass a) (tally-pass b)) (fx+ (tally-fail a) (tally-fail b))))
+
+;; Unwrap a Result with string error or abort with context.
+(def- (must-str a) ((r (res/Result a str)) (ctx str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat ctx ": " e)))))
+
+;; Unwrap a Result with DbErr or abort with context.
+(def- (must-db a) ((r (res/Result a dbt/DbErr)) (ctx str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat ctx ": " (dbt/db-err-msg e))))))
+
+;; Unwrap a Result with DwErr or abort with context.
+(def- (must-dw a) ((r (res/Result a dws/DwErr)) (ctx str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat ctx ": " (dws/dw-err-msg e))))))
+
+;; Unwrap an optional value or abort with context.
+(def- (must-some a) ((x (? a)) (ctx str)) -> a
+  (if (null x) (error (cat ctx ": nil")) x))
+
+;; Flip one byte at index i in s without changing string length.
+(def- flip-byte ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Elapsed milliseconds since monotonic start timestamp t0.
+(def- elapsed-ms ((t0 i64)) -> i64 !io
+  (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+
+;; ---------------------------------------------------------------------------
+;; Swarm 1 (600 trials): pager_wb, pager_nowal & pager_mmap Error Fencing
+;; ---------------------------------------------------------------------------
+
+;; Compute exact reference (count . value-sum) over keys in [lo, hi] from map m.
+(def- s1-model-range ((m (map i64 i64)) (k i64) (hi i64) (cnt i64) (sum i64)) -> (pair i64 i64)
+  (cond
+    ((fx> k hi) (cons cnt sum))
+    ((has m k) (s1-model-range m (fx+ k 1) hi (fx+ cnt 1) (fx+ sum (get-or m k 0))))
+    (t (s1-model-range m (fx+ k 1) hi cnt sum))))
+
+;; Run rem interleaved randomized pager-open-wb steps, commit and close at base case (1 trial per step).
+(def- s1-wb-loop ((st !i64-vec) (m (map i64 i64)) (rng i64) (rem i64) (tal Tally))
+    -> (tuple (map i64 i64) i64 Tally) (!fs !fs-ro !io !try)
+  (if (fx<= rem 0)
+    (let ((_c (pg/pager-close (pg/pager-commit st))))
+      (vec m rng tal))
+    (let* ((r1 (rng-next rng)) (op (rng-mod r1 20))
+           (r2 (rng-next r1)) (k (rng-mod r2 512))
+           (r3 (rng-next r2)) (v (fx- (rng-mod r3 200001) 100000)))
+      (cond
+        ((fx< op 12)
+         (let* (((s1 !i64-vec) (pg/pager-put st k v))
+                (ok (fx= (i64-vec-ref s1 (pg/pager-ix-err)) 0)))
+           (s1-wb-loop s1 (put m k v) r3 (fx- rem 1) (tally-add tal ok "s1-wb-put"))))
+        ((fx< op 14)
+         (let* (((s1 !i64-vec) (pg/pager-del st k))
+                (ok (fx= (i64-vec-ref s1 (pg/pager-ix-err)) 0)))
+           (s1-wb-loop s1 (del m k) r3 (fx- rem 1) (tally-add tal ok "s1-wb-del"))))
+        ((fx< op 17)
+         (let* (((s1 !i64-vec) (pg/pager-get st k))
+                (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+                (gv (i64-vec-ref s1 (pg/pager-ix-val)))
+                (ok (if (has m k) (and found (fx= gv (get-or m k -1))) (not found))))
+           (s1-wb-loop s1 m r3 (fx- rem 1) (tally-add tal ok "s1-wb-get"))))
+        ((fx< op 19)
+         (let* ((lo (rng-mod r2 450)) (hi (fx+ lo 45))
+                ((s1 !i64-vec) (pg/pager-scan-range st lo hi 100))
+                (want (s1-model-range m lo hi 0 0))
+                (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-scan-n)) (car want))
+                         (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (cdr want)))))
+           (s1-wb-loop s1 m r3 (fx- rem 1) (tally-add tal ok "s1-wb-scan"))))
+        (t
+         (let* (((s1 !i64-vec) (pg/pager-wb-flush st))
+                (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-err)) 0)
+                         (fx= (pg/pager-wb-count s1) 0))))
+           (s1-wb-loop s1 m r3 (fx- rem 1) (tally-add tal ok "s1-wb-flush"))))))))
+
+;; Verify rem randomized range scans after reopen, then close pager handle (1 trial per check).
+(def- s1-reopen-scans ((st !i64-vec) (m (map i64 i64)) (rng i64) (rem i64) (use-mmap bool) (tal Tally))
+    -> (pair i64 Tally) (!fs !fs-ro !io !try)
+  (if (fx<= rem 0)
+    (let ((_c (if use-mmap (mm/pager-mmap-close st) (pg/pager-close st))))
+      (cons rng tal))
+    (let* ((r1 (rng-next rng)) (lo (rng-mod r1 440)) (hi (fx+ lo 60))
+           ((s1 !i64-vec) (if use-mmap (mm/pager-mmap-scan st lo hi 128) (pg/pager-scan-range st lo hi 128)))
+           (want (s1-model-range m lo hi 0 0))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-scan-n)) (car want))
+                    (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (cdr want)))))
+      (s1-reopen-scans s1 m r1 (fx- rem 1) use-mmap (tally-add tal ok "s1-reopen-scan")))))
+
+;; Verify rem randomized point lookups after reopen, then chain into scan-n range scans (1 trial each).
+(def- s1-reopen-gets ((st !i64-vec) (m (map i64 i64)) (rng i64) (rem i64) (scan-n i64) (use-mmap bool) (tal Tally))
+    -> (pair i64 Tally) (!fs !fs-ro !io !try)
+  (if (fx<= rem 0)
+    (s1-reopen-scans st m rng scan-n use-mmap tal)
+    (let* ((r1 (rng-next rng)) (k (rng-mod r1 512))
+           ((s1 !i64-vec) (if use-mmap (mm/pager-mmap-get st k) (pg/pager-get st k)))
+           (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+           (gv (i64-vec-ref s1 (pg/pager-ix-val)))
+           (ok (if (has m k) (and found (fx= gv (get-or m k -1))) (not found))))
+      (s1-reopen-gets s1 m r1 (fx- rem 1) scan-n use-mmap (tally-add tal ok "s1-reopen-get")))))
+
+;; Run rem randomized puts/gets under pager-nowal mode, then checkpoint, disable nowal, and close (1 trial each).
+(def- s1-nowal-loop ((st !i64-vec) (m (map i64 i64)) (rng i64) (rem i64) (tal Tally))
+    -> (tuple (map i64 i64) i64 Tally) (!fs !fs-ro !io !try)
+  (if (fx<= rem 0)
+    (let ((_c (pg/pager-close (pg/pager-nowal (pg/pager-checkpoint st) 0))))
+      (vec m rng tal))
+    (let* ((r1 (rng-next rng)) (k (rng-mod r1 512))
+           (r2 (rng-next r1)) (v (fx- (rng-mod r2 100001) 50000))
+           ((s1 !i64-vec) (pg/pager-put st k v))
+           ((s2 !i64-vec) (pg/pager-get s1 k))
+           (ok (and (fx= (i64-vec-ref s2 (pg/pager-ix-err)) 0)
+                    (fx= (i64-vec-ref s2 (pg/pager-ix-found)) 1)
+                    (fx= (i64-vec-ref s2 (pg/pager-ix-val)) v))))
+      (s1-nowal-loop s2 (put m k v) r2 (fx- rem 1) (tally-add tal ok "s1-nowal-put-get")))))
+
+;; Insert keys i..n-1 into the write buffer without flushing.
+(def- s1-fill-wb ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) st (s1-fill-wb (pg/pager-put st (fx+ 1000 i) (fx+ 77 i)) (fx+ i 1) n)))
+
+;; Verify pager-mmap-get returns found=0 for all n buffered keys while err != 0, then close cleanly (1 trial each).
+(def- s1-fence-checks ((st !i64-vec) (i i64) (n i64) (tal Tally)) -> Tally (!fs !fs-ro !io !try)
+  (if (fx>= i n)
+    (let ((_c (mm/pager-mmap-close (i64-vec-set st (pg/pager-ix-err) 0)))) tal)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-get st (fx+ 1000 i)))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 0)
+                    (not (fx= (i64-vec-ref s1 (pg/pager-ix-err)) 0)))))
+      (s1-fence-checks s1 (fx+ i 1) n (tally-add tal ok "s1-mmap-err-fence")))))
+
+;; Execute Swarm 1 (600 trials): 450 pager-open-wb + 100 pager-nowal + 50 pager-mmap-get error fence.
+(def- run-swarm1 ((base str)) -> Tally (!fs !fs-ro !io !try)
+  (let* ((d1 (cat base "/s1_wb")) (d2 (cat base "/s1_nowal")) (d3 (cat base "/s1_fence"))
+         (wb (s1-wb-loop (pg/pager-open-wb d1 128 0 64) (map) 13001 400 (make-tally 0 0)))
+         (r1 (s1-reopen-gets (pg/pager-open-wb d1 128 0 64) (at wb 0) (at wb 1) 30 20 nil (at wb 2)))
+         ((n0 !i64-vec) (pg/pager-nowal (pg/pager-open d2 512 0) 1))
+         (t1 (tally-add (cdr r1) (fx= (i64-vec-ref n0 (pg/pager-ix-found)) 1) "s1-nowal-on"))
+         (nw (s1-nowal-loop n0 (map) (car r1) 60 t1))
+         (r2 (s1-reopen-gets (mm/pager-mmap-open d2 512 0) (at nw 0) (at nw 1) 25 14 t (at nw 2)))
+         ((f0 !i64-vec) (mm/pager-mmap-attach (pg/pager-open-wb d3 128 0 64)))
+         ((f1 !i64-vec) (i64-vec-set (s1-fill-wb f0 0 50) (pg/pager-ix-err) 1)))
+    (s1-fence-checks f1 0 50 (cdr r2))))
+
+;; ---------------------------------------------------------------------------
+;; Swarm 2 (600 trials): embed_wasm_wal Native (400) + Real wasm32 via Node (200)
+;; ---------------------------------------------------------------------------
+
+;; Build a 2-table schema template for Swarm 2 WAL trials (table 7 indexed, table 8 plain).
+(def- s2-template () -> st/DbSnap
+  (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "")
+                     (dbt/make-coldef "flag" 'bool nil "")
+                     (dbt/make-coldef "real" 'f64 nil "")
+                     (dbt/make-coldef "text" 'str nil "")
+                     (dbt/make-coldef "bytes" 'bytes nil "")))
+         (s7 (dbt/make-tableschema 7 "t7" 3 "id" cols (list (dbt/make-indexdef "idx_t" "text" t)) 'wal))
+         (s8 (dbt/make-tableschema 8 "t8" 9 "id" cols nil 'wal))
+         (d1 (must-db (st/db-create-table (st/db-empty-snap "0123456789abcdef") s7) "s2-t7")))
+    (must-db (st/db-create-table d1 s8) "s2-t8")))
+
+;; Construct a deterministic multi-type row from pk and rng seed.
+(def- s2-row ((pk i64) (seed i64)) -> dbt/DbRow
+  (let ((tag (cat "v" (str (rng-mod seed 16)))))
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBool (fx= (fxand seed 1) 0))
+                            (dbt/DbReal (f64/ (f64 (rng-mod seed 200)) 4.0))
+                            (dbt/DbText tag)
+                            (dbt/DbBytes (cat (bytes-byte 0) (bytes-byte (fxand seed 255))))))))
+
+;; Stamp a DbSnap with lsn/tx-id for exact equality comparison with wasm-wal-replay.
+(def- s2-stamp ((snap st/DbSnap) (lsn i64)) -> st/DbSnap
+  (st/make-dbsnap (st/dbsnap-db-uuid snap) lsn lsn (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap)))
+
+;; Check whether wasm-wal-replay returns an Err with non-empty message.
+(def- s2-replay-err? ((tmpl st/DbSnap) (gen i64) (raw str)) -> bool
+  (match (wwal/wasm-wal-replay tmpl 42 gen raw) ((res/Err e) (fx> (len e) 0)) (_ nil)))
+
+;; Check whether wasm-wal-replay returns exact rows on both tables, exact LSN, and exact byte offset.
+(def- s2-replay-eq? ((tmpl st/DbSnap) (gen i64) (raw str) (want st/DbSnap) (lsn i64) (off i64)) -> bool
+  (match (wwal/wasm-wal-replay tmpl 42 gen raw)
+    ((res/Err _) nil)
+    ((res/Ok got)
+     (let ((s (at got 0)))
+       (and (equal (st/db-snap-all-rows s 7) (st/db-snap-all-rows want 7))
+            (equal (st/db-snap-all-rows s 8) (st/db-snap-all-rows want 8))
+            (fx= (st/dbsnap-lsn s) lsn) (fx= (at got 1) lsn) (fx= (at got 2) off))))))
+
+;; Append rem randomized WAL frames (put/del/batch) and verify replay parity on each (1 trial each).
+(def- s2-frame-loop ((tmpl st/DbSnap) (gen i64) (raw str) (oracle st/DbSnap) (lsn i64)
+                     (rng i64) (rem i64) (tal Tally))
+    -> (tuple str st/DbSnap i64 i64 Tally) !io
+  (if (fx<= rem 0)
+    (vec raw oracle lsn rng tal)
+    (let* ((r1 (rng-next rng)) (op (rng-mod r1 3))
+           (r2 (rng-next r1)) (pk (fx+ 1 (rng-mod r2 32)))
+           (r3 (rng-next r2)) (tid (if (fx= (fxand r3 1) 0) 7 8))
+           (nlsn (fx+ lsn 1)))
+      (cond
+        ((fx= op 0)
+         (let* ((rw (s2-row pk r3))
+                (fr (must-str (wwal/wasm-wal-append-put tmpl nlsn tid rw) "s2-put"))
+                (ora2 (must-db (st/db-snap-put oracle tid rw) "s2-ora-put"))
+                (raw2 (cat raw fr))
+                (ok (s2-replay-eq? tmpl gen raw2 ora2 nlsn (len raw2))))
+           (s2-frame-loop tmpl gen raw2 ora2 nlsn r3 (fx- rem 1) (tally-add tal ok "s2-nat-put"))))
+        ((fx= op 1)
+         (let* ((fr (must-str (wwal/wasm-wal-append-del tmpl nlsn tid pk) "s2-del"))
+                (ora2 (must-db (st/db-snap-del oracle tid pk) "s2-ora-del"))
+                (raw2 (cat raw fr))
+                (ok (s2-replay-eq? tmpl gen raw2 ora2 nlsn (len raw2))))
+           (s2-frame-loop tmpl gen raw2 ora2 nlsn r3 (fx- rem 1) (tally-add tal ok "s2-nat-del"))))
+        (t
+         (let* ((pk2 (fx+ 1 (rng-mod (rng-next r3) 32))) (rw1 (s2-row pk r3)) (rw2 (s2-row pk2 r2))
+                (fr (must-str (wwal/wasm-wal-append-batch tmpl nlsn
+                                (list (wwal/WalPut 7 rw1) (wwal/WalPut 8 rw2) (wwal/WalDel 7 pk2))) "s2-bat"))
+                (o1 (must-db (st/db-snap-put oracle 7 rw1) "s2-b1"))
+                (o2 (must-db (st/db-snap-put o1 8 rw2) "s2-b2"))
+                (ora2 (must-db (st/db-snap-del o2 7 pk2) "s2-b3"))
+                (raw2 (cat raw fr))
+                (ok (s2-replay-eq? tmpl gen raw2 ora2 nlsn (len raw2))))
+           (s2-frame-loop tmpl gen raw2 ora2 nlsn r3 (fx- rem 1) (tally-add tal ok "s2-nat-batch"))))))))
+
+;; Run one 20-trial native WAL episode: init, 12 frames, 2 torn-tail cuts, 2 bit-flips, 1 gap LSN, 2 ckpt+tail.
+(def- s2-native-episode ((tmpl st/DbSnap) (gen i64) (rng i64) (tal Tally)) -> (pair i64 Tally) !io
+  (let* ((base (must-str (wwal/wasm-wal-init tmpl 42 gen) "s2-init"))
+         (t1 (tally-add tal (s2-replay-eq? tmpl gen base tmpl 0 (len base)) "s2-nat-init"))
+         (fl (s2-frame-loop tmpl gen base tmpl 0 rng 12 t1))
+         (raw (at fl 0)) (ora (at fl 1)) (lsn (at fl 2)) (r1 (at fl 3))
+         (ext (must-str (wwal/wasm-wal-append-put tmpl (fx+ lsn 1) 7 (s2-row 99 r1)) "s2-ext"))
+         (c1 (fx+ 1 (rng-mod r1 (fx- (len ext) 1))))
+         (c2 (fx+ 1 (rng-mod (rng-next r1) (fx- (len ext) 1))))
+         (t2 (tally-add (at fl 4) (s2-replay-eq? tmpl gen (cat raw (sub ext 0 c1)) ora lsn (len raw)) "s2-torn1"))
+         (t3 (tally-add t2 (s2-replay-eq? tmpl gen (cat raw (sub ext 0 c2)) ora lsn (len raw)) "s2-torn2"))
+         (f1 (rng-mod (rng-next (rng-next r1)) (len ext)))
+         (f2 (rng-mod (rng-next (rng-next (rng-next r1))) (len ext)))
+         (t4 (tally-add t3 (s2-replay-err? tmpl gen (cat raw (flip-byte ext f1))) "s2-flip1"))
+         (t5 (tally-add t4 (s2-replay-err? tmpl gen (cat raw (flip-byte ext f2))) "s2-flip2"))
+         (gap (must-str (wwal/wasm-wal-append-put tmpl (fx+ lsn 2) 7 (s2-row 77 r1)) "s2-gap"))
+         (t6 (tally-add t5 (s2-replay-err? tmpl gen (cat raw gap)) "s2-lsn-gap"))
+         (ck (must-str (wwal/wasm-wal-checkpoint (s2-stamp ora lsn) 42 (fx+ gen 1)) "s2-ckpt"))
+         (t7 (tally-add t6 (s2-replay-eq? tmpl (fx+ gen 1) ck ora lsn (len ck)) "s2-ckpt-base"))
+         (rw-post (s2-row 88 r1))
+         (fp (must-str (wwal/wasm-wal-append-put tmpl (fx+ lsn 1) 8 rw-post) "s2-post"))
+         (ora-post (must-db (st/db-snap-put ora 8 rw-post) "s2-ora-post"))
+         (raw-post (cat ck fp))
+         (t8 (tally-add t7 (s2-replay-eq? tmpl (fx+ gen 1) raw-post ora-post (fx+ lsn 1) (len raw-post)) "s2-ckpt-tail")))
+    (cons (rng-next (rng-next r1)) t8)))
+
+;; Run n native WAL episodes (20 trials each).
+(def- s2-native-loop ((tmpl st/DbSnap) (i i64) (n i64) (rng i64) (tal Tally)) -> Tally !io
+  (if (fx>= i n) tal
+    (let ((ep (s2-native-episode tmpl (fx+ 10 (fx* i 2)) rng tal)))
+      (s2-native-loop tmpl (fx+ i 1) n (car ep) (cdr ep)))))
+
+;; Source code of the wasm32 --lib chaos driver testing real embed_lite_wasm + embed_wasm_wal.
+(def- s2-wasm-driver-src () -> str
+  (cat
+    "(import result :as r)\n"
+    "(import db.types :as d)\n"
+    "(import db.store :as st)\n"
+    "(import db.embed_lite_wasm :as lw)\n"
+    "(import db.embed_wasm_wal :as wwal)\n"
+    "(import db.embed_wasm_accounts :as acc)\n"
+    "(def- stamp ((s st/DbSnap) (lsn i64)) -> st/DbSnap\n"
+    "  (st/make-dbsnap (st/dbsnap-db-uuid s) lsn lsn (st/dbsnap-tables s) (st/dbsnap-name-to-id s)))\n"
+    "(def- flip ((s str) (i i64)) -> str\n"
+    "  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))\n"
+    "(def- sum-code ((rows (map i64 d/DbRow)) (ks (list i64)) (code i64) (tot i64)) -> i64\n"
+    "  (if (null ks) tot\n"
+    "    (let* ((rw (get rows (car ks))) (c (match (at (d/dbrow-vals rw) 1) ((d/DbInt x) x) (_ -1))))\n"
+    "      (sum-code rows (cdr ks) code (if (fx= c code) (fx+ tot (acc/row-balance rw)) tot)))))\n"
+    "(def- ok-snap ((res (r/Result st/DbSnap d/DbErr)) (fb st/DbSnap)) -> st/DbSnap\n"
+    "  (match res ((r/Ok s) s) ((r/Err _) fb)))\n"
+    "(def- ok-str ((res (r/Result str str))) -> str\n"
+    "  (match res ((r/Ok s) s) ((r/Err _) \"\")))\n"
+    "(def w13-c9-lite-wal-trial ((seed i64)) -> i64\n"
+    "  (let* ((t0 (lw/alndb-wasm-open))\n"
+    "         (k1 (fx+ 1 (fxmod seed 17))) (k2 (fx+ 18 (fxmod seed 17))) (k3 (fx+ 35 (fxmod seed 17)))\n"
+    "         (c1 (fxmod seed 7)) (c2 (fxmod (fx+ seed 3) 7))\n"
+    "         (b1 (fx+ 10 (fxmod seed 97))) (b2 (fx+ 50 (fxmod seed 43)))\n"
+    "         (s1 (ok-snap (lw/alndb-wasm-commit t0\n"
+    "                        (lw/alndb-wasm-stage-insert (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) k1 b1 c1) k2 b2 c2)) t0))\n"
+    "         (s2 (lw/alndb-wasm-rollback s1 (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) k3 999 c1)))\n"
+    "         (dup-err (match (lw/alndb-wasm-commit s2 (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) k1 777 c1))\n"
+    "                    ((r/Err _) t) (_ nil)))\n"
+    "         (s3 (ok-snap (lw/alndb-wasm-put s2 k1 (fx+ b1 11) c1) s2))\n"
+    "         (s4 (ok-snap (lw/alndb-wasm-put s3 k2 99 c2) s3))\n"
+    "         (ib (ok-str (wwal/wasm-wal-init t0 9 seed)))\n"
+    "         (f1 (ok-str (wwal/wasm-wal-append-batch t0 1\n"
+    "                       (list (wwal/WalPut 1 (acc/account-row k1 b1 c1)) (wwal/WalPut 1 (acc/account-row k2 b2 c2))))))\n"
+    "         (f2 (ok-str (wwal/wasm-wal-append-put t0 2 1 (acc/account-row k1 (fx+ b1 11) c1))))\n"
+    "         (f3 (ok-str (wwal/wasm-wal-append-put t0 3 1 (acc/account-row k2 99 c2))))\n"
+    "         (raw (cat ib f1 f2 f3))\n"
+    "         (ok1 (match (wwal/wasm-wal-replay t0 9 seed raw)\n"
+    "                ((r/Ok v) (and (fx= (at v 1) 3) (fx= (at v 2) (len raw))\n"
+    "                               (equal (st/db-snap-all-rows (at v 0) 1) (st/db-snap-all-rows s4 1))))\n"
+    "                (_ nil)))\n"
+    "         (ck (ok-str (wwal/wasm-wal-checkpoint (stamp s4 3) 9 (fx+ seed 1))))\n"
+    "         (f4 (ok-str (wwal/wasm-wal-append-batch t0 4\n"
+    "                       (list (wwal/WalPut 1 (acc/account-row k3 77 c1)) (wwal/WalDel 1 k1)))))\n"
+    "         (raw2 (cat ck f4))\n"
+    "         (ok2 (match (wwal/wasm-wal-replay t0 9 (fx+ seed 1) raw2)\n"
+    "                ((r/Ok v) (and (fx= (at v 1) 4) (fx= (at v 2) (len raw2)) (fx= (st/db-snap-count (at v 0) 1) 2)))\n"
+    "                (_ nil)))\n"
+    "         (cut (cat ck (sub f4 0 (fx+ 1 (fxmod seed (fx- (len f4) 1))))))\n"
+    "         (ok3 (match (wwal/wasm-wal-replay t0 9 (fx+ seed 1) cut)\n"
+    "                ((r/Ok v) (and (fx= (at v 1) 3) (fx= (at v 2) (len ck))\n"
+    "                               (equal (st/db-snap-all-rows (at v 0) 1) (st/db-snap-all-rows s4 1))))\n"
+    "                (_ nil)))\n"
+    "         (bad (cat ck (flip f4 (fxmod seed (len f4)))))\n"
+    "         (ok4 (match (wwal/wasm-wal-replay t0 9 (fx+ seed 1) bad) ((r/Err _) t) (_ nil))))\n"
+    "    (if (and dup-err (fx= (st/db-snap-count s2 1) 2) ok1 ok2 ok3 ok4) 1 0)))\n"
+    "(def w13-c9-lite-idx-trial ((seed i64)) -> i64\n"
+    "  (let* ((t0 (lw/alndb-wasm-open))\n"
+    "         (c1 (fxmod seed 7)) (c2 (fxmod (fx+ seed 3) 7)) (b1 (fx+ 10 (fxmod seed 97)))\n"
+    "         ((b0 !i64-vec) (lw/alndb-wasm-stage-insert\n"
+    "               (lw/alndb-wasm-stage-insert\n"
+    "                 (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) 1 b1 c1) 2 50 c1) 3 80 c2))\n"
+    "         (s1 (ok-snap (lw/alndb-wasm-commit t0 b0) t0))\n"
+    "         (s2 (lw/alndb-wasm-rollback s1 (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) 4 999 c2)))\n"
+    "         (s3 (ok-snap (lw/alndb-wasm-commit s2 (lw/alndb-wasm-stage-insert (lw/alndb-wasm-begin) 4 65 c2)) s2))\n"
+    "         (s4 (ok-snap (lw/alndb-wasm-put s3 1 (fx+ b1 11) c2) s3))\n"
+    "         (ck (ok-str (wwal/wasm-wal-checkpoint (stamp s4 1) 11 seed)))\n"
+    "         (bad-ok (match (wwal/wasm-wal-replay t0 11 seed (flip ck (fxmod seed (len ck)))) ((r/Err _) t) (_ nil)))\n"
+    "         (rep-ok (match (wwal/wasm-wal-replay t0 11 seed ck)\n"
+    "                   ((r/Ok v)\n"
+    "                    (let* ((rs (at v 0)) (r4 (acc/account-rows s4)) (r5 (acc/account-rows rs))\n"
+    "                           (k4 (map-keys r4)) (k5 (map-keys r5)))\n"
+    "                      (and (fx= (st/db-snap-count s2 1) 3) (fx= (st/db-snap-count rs 1) 4)\n"
+    "                           (equal (st/db-snap-all-rows rs 1) (st/db-snap-all-rows s4 1))\n"
+    "                           (fx= (acc/code-balance (acc/index-tree s4) r4 c1 0) (sum-code r4 k4 c1 0))\n"
+    "                           (fx= (acc/code-balance (acc/index-tree s4) r4 c2 0) (sum-code r4 k4 c2 0))\n"
+    "                           (fx= (acc/code-balance (acc/index-tree rs) r5 c1 0) (sum-code r5 k5 c1 0))\n"
+    "                           (fx= (acc/code-balance (acc/index-tree rs) r5 c2 0) (sum-code r5 k5 c2 0)))))\n"
+    "                   (_ nil))))\n"
+    "    (if (and bad-ok rep-ok) 1 0)))\n"
+    "(export-c \"w13_c9_lite_wal_trial\" w13-c9-lite-wal-trial ((seed i64)) -> i64)\n"
+    "(export-c \"w13_c9_lite_idx_trial\" w13-c9-lite-idx-trial ((seed i64)) -> i64)\n"))
+
+;; Node.js runner that asserts zero Wasm imports and executes 200 real wasm32 trials.
+(def- s2-node-runner-src () -> str
+  (cat
+    "'use strict';\n"
+    "const fs = require('node:fs');\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+    "if (WebAssembly.Module.imports(mod).length !== 0) process.exit(2);\n"
+    "const e = new WebAssembly.Instance(mod, {}).exports;\n"
+    "for (let i = 1; i <= 100; i++) console.log(String(e.w13_c9_lite_wal_trial(BigInt(i * 131 + 7))));\n"
+    "for (let i = 1; i <= 100; i++) console.log(String(e.w13_c9_lite_idx_trial(BigInt(i * 197 + 11))));\n"))
+
+;; Parse n newline-delimited 1/0 results from Node stdout and tally each 1-to-1.
+(def- s2-parse-node-out ((out str) (pos i64) (idx i64) (n i64) (tal Tally)) -> Tally !io
+  (if (fx>= idx n) tal
+    (let* ((nl (string-find out "\n" pos))
+           (line (if (fx>= nl 0) (sub out pos nl) (sub out pos (len out))))
+           (ok (equal line "1")))
+      (s2-parse-node-out out (if (fx>= nl 0) (fx+ nl 1) (len out)) (fx+ idx 1) n
+        (tally-add tal ok (cat "s2-wasm32-" (str idx)))))))
+
+;; Compile and execute the 200 real wasm32 --lib trials under /usr/local/bin/node.
+(def- s2-run-wasm32 ((base str) (tal Tally)) -> Tally (!fs !io !exec)
+  (let* ((dir (cat base "/s2_wasm"))
+         (_m (sys-exec (list "mkdir" "-p" dir) ""))
+         (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (cjs (cat dir "/run.cjs"))
+         (_w1 (write-file aln (s2-wasm-driver-src)))
+         (_w2 (write-file cjs (s2-node-runner-src)))
+         (c (sys-exec (list "build/alien" "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib"
+                            "--target" "wasm32" "--file" aln "--lib" "--out-obj" wasm) "")))
+    (if (not (fx= (at c 0) 0))
+      (error (cat "s2 wasm32 compile failed: " (at c 2)))
+      (let ((nr (sys-exec (list "/usr/local/bin/node" cjs wasm) "")))
+        (if (not (fx= (at nr 0) 0))
+          (error (cat "s2 node wasm32 exec failed: " (at nr 2)))
+          (s2-parse-node-out (at nr 1) 0 0 200 tal))))))
+
+;; Execute Swarm 2 (600 trials): 400 native embed_wasm_wal + 200 real wasm32 via Node.
+(def- run-swarm2 ((base str)) -> Tally (!fs !io !exec)
+  (let ((t1 (s2-native-loop (s2-template) 0 20 23007 (make-tally 0 0))))
+    (s2-run-wasm32 base t1)))
+
+;; ---------------------------------------------------------------------------
+;; Swarm 3 (600 trials): dw_htap_delta Live Zero-ETL HTAP
+;; ---------------------------------------------------------------------------
+
+;; Orders schema for Swarm 3 with DwStrDict region, integer part, nullable amount, and real score.
+(def- s3-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "orders" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "region" 'text nil "")
+          (dbt/make-coldef "part" 'i64 nil "")
+          (dbt/make-coldef "amount" 'i64 t "")
+          (dbt/make-coldef "score" 'f64 nil ""))
+    nil 'full))
+
+;; Deterministic region label from integer index.
+(def- s3-region ((i i64)) -> str
+  (let ((m (fxmod (if (fx< i 0) (fx- 0 i) i) 4)))
+    (cond ((fx= m 0) "us-east") ((fx= m 1) "us-west") ((fx= m 2) "eu-central") (t "ap-south"))))
+
+;; Build one deterministic order row from pk and rng state.
+(def- s3-row ((pk i64) (rng i64)) -> dbt/DbRow
+  (let ((amt (if (fx= (rng-mod rng 11) 0) (dbt/DbNull) (dbt/DbInt (fx+ 5 (rng-mod rng 400)))))
+        (sc (f64/ (f64 (rng-mod (rng-next rng) 120)) 4.0)))
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (s3-region rng)) (dbt/DbInt (rng-mod rng 6)) amt (dbt/DbReal sc)))))
+
+;; Populate n base rows into a vector.
+(def- s3-base-rows ((i i64) (n i64) (rng i64) (out (!vec dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx>= i n) out
+    (let ((r1 (rng-next rng))) (s3-base-rows (fx+ i 1) n r1 (put out i (s3-row (fx+ 1 i) r1))))))
+
+;; Run an AQL query directly on a DwTable.
+(def- s3-aql-on ((tbl dwc/DwTable) (sql str)) -> (list (pvec dws/DwVal))
+  (dwa/dwaqlresult-rows (must-dw (dwa/dw-aql-query (dws/dw-default-config) (put (map) "orders" tbl) sql) "s3-aql")))
+
+;; Check live HtapDeltaSession parity (row count, watermark, global agg + GROUP BY region) vs full rebuild.
+(def- s3-parity? ((sess hd/HtapDeltaSession)) -> bool
+  (let* ((snap (hd/htap-delta-snap sess)) (sc (s3-schema))
+         (rebuilt (must-dw (hd/htap-delta-rebuild-baseline snap sc t) "s3-rebuild"))
+         (qg "(query :from orders :select ((count *) (sum amount) (min amount) (max amount)))")
+         (qr "(query :from orders :group (region) :select (region (count *) (sum amount) (min amount) (max amount)) :order ((asc region)))")
+         (ag (dwa/dwaqlresult-rows (must-dw (hd/htap-delta-query-aql sess qg) "s3-qg")))
+         (ar (dwa/dwaqlresult-rows (must-dw (hd/htap-delta-query-aql sess qr) "s3-qr"))))
+    (and (fx= (hd/htap-delta-total-rows sess) (st/db-snap-count snap 1))
+         (fx= (hd/htap-delta-watermark sess) (st/dbsnap-lsn snap))
+         (equal ag (s3-aql-on rebuilt qg))
+         (equal ar (s3-aql-on rebuilt qr)))))
+
+;; Build a small randomized TxnOp batch exercising inserts, upserts, deletes, and intra-batch collapse.
+(def- s3-rand-ops ((rng i64)) -> (pair (list st/TxnOp) i64)
+  (let* ((r1 (rng-next rng)) (k1 (fx+ 1 (rng-mod r1 220)))
+         (r2 (rng-next r1)) (k2 (fx+ 1 (rng-mod r2 220)))
+         (r3 (rng-next r2)) (k3 (fx+ 1 (rng-mod r3 220)))
+         (r4 (rng-next r3)) (mode (rng-mod r4 4)))
+    (cons
+      (cond
+        ((fx= mode 0) (list (st/TxnPut 1 k1 (s3-row k1 r1)) (st/TxnPut 1 k2 (s3-row k2 r2)) (st/TxnDel 1 k3)))
+        ((fx= mode 1) (list (st/TxnDel 1 k1) (st/TxnPut 1 k1 (s3-row k1 r2))))
+        ((fx= mode 2) (list (st/TxnPut 1 k1 (s3-row k1 r1)) (st/TxnDel 1 k1) (st/TxnPut 1 k2 (s3-row k2 r3))))
+        (t (list (st/TxnPut 1 k1 (s3-row k1 r1)) (st/TxnPut 1 k1 (s3-row k1 r3)))))
+      r4)))
+
+;; Run rem randomized HTAP micro-batch trials, interleaving compaction every 7 steps (420 batch + 60 compact = 480).
+(def- s3-batch-loop ((sess hd/HtapDeltaSession) (i i64) (n i64) (rng i64) (tal Tally))
+    -> (tuple hd/HtapDeltaSession i64 Tally) !io
+  (if (fx>= i n)
+    (vec sess rng tal)
+    (let* ((op-r (s3-rand-ops rng)) (tx (fx+ (hd/htap-delta-tx-id sess) 1))
+           (lsn (fx+ (hd/htap-delta-watermark sess) 1))
+           (s1 (must-dw (hd/htap-delta-apply-batch sess tx lsn (car op-r)) "s3-batch"))
+           (t1 (tally-add tal (s3-parity? s1) "s3-batch-parity")))
+      (if (fx= (fxmod (fx+ i 1) 7) 0)
+        (let* ((s2 (hd/htap-delta-compact s1))
+               (ok (and (fx= (hd/htap-delta-stripe-count s2) 0) (s3-parity? s2))))
+          (s3-batch-loop s2 (fx+ i 1) n (cdr op-r) (tally-add t1 ok "s3-compact-parity")))
+        (s3-batch-loop s1 (fx+ i 1) n (cdr op-r) t1)))))
+
+;; Run rem stale/duplicate (tx-id, lsn) rejection trials (1 trial each).
+(def- s3-fence-loop ((sess hd/HtapDeltaSession) (i i64) (n i64) (rng i64) (tal Tally)) -> (pair i64 Tally) !io
+  (if (fx>= i n)
+    (cons rng tal)
+    (let* ((r1 (rng-next rng)) (wm (hd/htap-delta-watermark sess)) (tx (hd/htap-delta-tx-id sess))
+           (bad-tx (if (fx= (fxand r1 1) 0) tx (fx+ tx 1)))
+           (bad-lsn (if (fx= (fxand r1 1) 0) (fx+ wm 1) wm))
+           (ops (list (st/TxnPut 1 999 (s3-row 999 r1))))
+           (ok (match (hd/htap-delta-apply-batch sess bad-tx bad-lsn ops) ((res/Err _) t) (_ nil))))
+      (s3-fence-loop sess (fx+ i 1) n r1 (tally-add tal ok "s3-stale-fence")))))
+
+;; Pure adapter bridging db.wal/wal-replay into htap-delta-apply-wal.
+(def- s3-wal-adapter ((base st/DbSnap) (epoch i64) (bytes str))
+    -> (res/Result (tuple st/DbSnap i64 i64 bool) dbt/DbErr)
+  (match (wal/wal-replay base epoch bytes)
+    ((res/Err e) (res/Err e))
+    ((res/Ok rec)
+     (res/Ok (vec (wal/walrecovery-snap rec) (wal/walrecovery-last-valid-off rec)
+                  (wal/walrecovery-truncated-bytes rec) (wal/walrecovery-needs-rollover rec))))))
+
+;; Run rem real ADBW WAL replay trials: valid (30), torn-tail truncated (15), corrupted mid-frame (15).
+(def- s3-wal-loop ((sess hd/HtapDeltaSession) (hdr str) (i i64) (n i64) (rng i64) (tal Tally)) -> Tally !io
+  (if (fx>= i n) tal
+    (let* ((op-r (s3-rand-ops rng)) (snap (hd/htap-delta-snap sess))
+           (tx (fx+ (hd/htap-delta-tx-id sess) 1))
+           (lsn (fx+ (hd/htap-delta-watermark sess) 1))
+           (enc (must-db (wal/wal-encode-txn snap lsn tx (car op-r)) "s3-wal-enc"))
+           (bytes (cat hdr enc)))
+      (cond
+        ((fx< i 30)
+         (let* ((wr (must-dw (hd/htap-delta-apply-wal sess 1 bytes s3-wal-adapter) "s3-wal-ok"))
+                (s1 (hd/htapwalresult-session wr))
+                (ok (and (fx= (hd/htapwalresult-truncated-bytes wr) 0) (s3-parity? s1))))
+           (s3-wal-loop s1 hdr (fx+ i 1) n (cdr op-r) (tally-add tal ok "s3-wal-valid"))))
+        ((fx< i 45)
+         (let* ((cut-len (fx+ (len hdr) (fx+ 1 (rng-mod (cdr op-r) (fx- (len enc) 1)))))
+                (wr (must-dw (hd/htap-delta-apply-wal sess 1 (sub bytes 0 cut-len) s3-wal-adapter) "s3-wal-torn"))
+                (ok (and (fx> (hd/htapwalresult-truncated-bytes wr) 0)
+                         (fx= (hd/htap-delta-watermark (hd/htapwalresult-session wr)) (hd/htap-delta-watermark sess)))))
+           (s3-wal-loop sess hdr (fx+ i 1) n (cdr op-r) (tally-add tal ok "s3-wal-torn"))))
+        (t
+         (let* ((pos (fx+ (len hdr) (rng-mod (cdr op-r) (len enc))))
+                (bad (flip-byte bytes pos))
+                (ok (match (hd/htap-delta-apply-wal sess 1 bad s3-wal-adapter) ((res/Err _) t) (_ nil))))
+           (s3-wal-loop sess hdr (fx+ i 1) n (cdr op-r) (tally-add tal ok "s3-wal-corrupt"))))))))
+
+;; Execute Swarm 3 (600 trials): 420 batches + 60 compactions + 60 stale-LSN fences + 60 ADBW WAL trials.
+(def- run-swarm3 () -> Tally !io
+  (let* ((sc (s3-schema))
+         (s0 (must-db (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc) "s3-create"))
+         (s1 (must-db (st/db-snap-bulk-put-rows s0 1 (s3-base-rows 0 128 33001 (vec-make 128 (s3-row 1 1)))) "s3-bulk"))
+         (sess0 (must-dw (hd/htap-delta-open s1 sc 10) "s3-open"))
+         (hdr (must-db (wal/wal-header-encode (st/dbsnap-db-uuid s1) 1) "s3-hdr"))
+         (b (s3-batch-loop sess0 0 420 33019 (make-tally 0 0)))
+         (f (s3-fence-loop (at b 0) 0 60 (at b 1) (at b 2))))
+    (s3-wal-loop (at b 0) hdr 0 60 (car f) (cdr f))))
+
+;; ---------------------------------------------------------------------------
+;; Swarm 4 (600 trials): Live 4-Shard TCP/mTLS Distributed AQL + Role Fence
+;; ---------------------------------------------------------------------------
+
+;; Upper key bound for Swarms 4 and 5.
+(def- KMAX () -> i64 1048575)
+
+;; Load n deterministic rows into the 4-shard cluster and return reference map key -> (val . ver).
+(def- s4-load ((s da/DanSess) (i i64) (n i64) (m (map i64 (pair i64 i64))))
+    -> (pair da/DanSess (map i64 (pair i64 i64))) (!io !actors)
+  (if (fx>= i n) (cons s m)
+    (let* ((k (fx+ 11 (fx* i 1021)))
+           (v (fx- (fxmod (fx* i 7919) 8009) 4000))
+           (p (da/dist-alnr-put s k v)))
+      (if (fx= (cdr p) 0) (s4-load (car p) (fx+ i 1) n (put m k (cons v 1))) (error "s4-load put failed")))))
+
+;; Convert reference map into sorted (id, val, ver) row list for single-node AQL oracle.
+(def- s4-ref-loop ((m (map i64 (pair i64 i64))) (ks (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null ks) acc
+    (let ((e (get m (car ks))))
+      (s4-ref-loop m (cdr ks) (cons (vec (dbt/DbInt (car ks)) (dbt/DbInt (car e)) (dbt/DbInt (cdr e))) acc)))))
+
+;; Sorted oracle rows of map m.
+(def- s4-ref-rows ((m (map i64 (pair i64 i64)))) -> (list (vec dbt/DbVal))
+  (aq/aql-order-by (s4-ref-loop m (map-keys m) nil) (list (cons 0 nil))))
+
+;; Pick a randomized AQL predicate from rng state.
+(def- s4-rand-pred ((rng i64)) -> aq/AqlPred
+  (let ((k (rng-mod rng 5)) (t1 (fx- (rng-mod (rng-next rng) 6000) 3000)))
+    (cond
+      ((fx= k 0) (aq/AqlTrue))
+      ((fx= k 1) (aq/AqlBetween 1 (dbt/DbInt t1) (dbt/DbInt (fx+ t1 2500))))
+      ((fx= k 2) (aq/AqlLt 1 (dbt/DbInt t1)))
+      ((fx= k 3) (aq/AqlGe 1 (dbt/DbInt t1)))
+      (t (aq/AqlOr (aq/AqlLt 1 (dbt/DbInt -2500)) (aq/AqlGt 1 (dbt/DbInt 2500)))))))
+
+;; Run rem randomized dist-aql-scan trials (including negative lo clamp) alternating tcp/mtls (1 trial each).
+(def- s4-scan-loop ((sp daq/DaqSess) (st daq/DaqSess) (rows (list (vec dbt/DbVal)))
+                    (i i64) (n i64) (rng i64) (tal Tally))
+    -> (tuple daq/DaqSess daq/DaqSess i64 Tally) (!io !actors)
+  (if (fx>= i n) (vec sp st rng tal)
+    (let* ((r1 (rng-next rng)) (lo (if (fx= (fxmod i 3) 0) (fx- 0 (fx+ 1 (rng-mod r1 5000))) (rng-mod r1 500000)))
+           (r2 (rng-next r1)) (hi (fx+ (if (fx< lo 0) 0 lo) (fx+ 50000 (rng-mod r2 500000))))
+           (r3 (rng-next r2)) (lim (if (fx= (fxmod i 5) 0) -1 (fx+ 5 (rng-mod r3 40))))
+           (p (s4-rand-pred r3)) (want (daq/dist-aql-oracle-scan rows lo hi p lim)))
+      (if (fx= (fxand i 1) 0)
+        (let* ((q (daq/dist-aql-scan sp lo hi p lim)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-scan-loop (car q) st rows (fx+ i 1) n r3 (tally-add tal ok "s4-scan-tcp")))
+        (let* ((q (daq/dist-aql-scan st lo hi p lim)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-scan-loop sp (car q) rows (fx+ i 1) n r3 (tally-add tal ok "s4-scan-mtls")))))))
+
+;; Run rem randomized dist-aql-agg trials (ungrouped + GROUP BY) alternating tcp/mtls (1 trial each).
+(def- s4-agg-loop ((sp daq/DaqSess) (st daq/DaqSess) (rows (list (vec dbt/DbVal)))
+                   (i i64) (n i64) (rng i64) (tal Tally)) -> (tuple daq/DaqSess daq/DaqSess i64 Tally) (!io !actors !try)
+  (if (fx>= i n)
+    (vec sp st rng tal)
+    (let* ((r1 (rng-next rng))
+           (lo (rng-mod r1 300000))
+           (hi (fx+ lo 400000))
+           (r2 (rng-next r1))
+           (gcol
+             (cond
+               ((fx= (fxmod i 3) 0) -1)
+               ((fx= (fxand r2 1) 0) 1)
+               (t 0)))
+           (w (if (fx= gcol 0) 131072 1000))
+           (p (s4-rand-pred r2))
+           (want (daq/dist-aql-oracle-agg rows lo hi 1 gcol w p)))
+      (if (fx= (fxand i 1) 0)
+        (let* ((q (daq/dist-aql-agg sp lo hi 1 gcol w p)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-agg-loop (car q) st rows (fx+ i 1) n r2 (tally-add tal ok "s4-agg-tcp")))
+        (let* ((q (daq/dist-aql-agg st lo hi 1 gcol w p)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-agg-loop sp (car q) rows (fx+ i 1) n r2 (tally-add tal ok "s4-agg-mtls")))))))
+
+;; Run rem randomized dist-aql-topk trials alternating tcp/mtls (1 trial each).
+(def- s4-topk-loop ((sp daq/DaqSess) (st daq/DaqSess) (rows (list (vec dbt/DbVal)))
+                    (i i64) (n i64) (rng i64) (tal Tally))
+    -> (tuple daq/DaqSess daq/DaqSess i64 Tally) (!io !actors)
+  (if (fx>= i n) (vec sp st rng tal)
+    (let* ((r1 (rng-next rng)) (lo (rng-mod r1 200000)) (hi (fx+ lo 600000))
+           (r2 (rng-next r1)) (k (fx+ 3 (rng-mod r2 25)))
+           (keys (if (fx= (fxand r2 1) 0) (list (cons 1 t)) (list (cons 1 nil))))
+           (p (s4-rand-pred r2)) (want (daq/dist-aql-oracle-topk rows lo hi keys k p)))
+      (if (fx= (fxand i 1) 0)
+        (let* ((q (daq/dist-aql-topk sp lo hi keys k p)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-topk-loop (car q) st rows (fx+ i 1) n r2 (tally-add tal ok "s4-topk-tcp")))
+        (let* ((q (daq/dist-aql-topk st lo hi keys k p)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-topk-loop sp (car q) rows (fx+ i 1) n r2 (tally-add tal ok "s4-topk-mtls")))))))
+
+;; Run rem randomized dist-aql-rrf trials alternating tcp/mtls (1 trial each).
+(def- s4-rrf-loop ((sp daq/DaqSess) (st daq/DaqSess) (rows (list (vec dbt/DbVal)))
+                   (i i64) (n i64) (rng i64) (tal Tally))
+    -> (tuple daq/DaqSess daq/DaqSess i64 Tally) (!io !actors)
+  (if (fx>= i n) (vec sp st rng tal)
+    (let* ((r1 (rng-next rng)) (k (fx+ 5 (rng-mod r1 15))) (depth (fx+ k 10))
+           (ranks (list (list (cons 1 t)) (list (cons 1 nil))))
+           (p (s4-rand-pred r1)) (want (daq/dist-aql-oracle-rrf rows 0 (KMAX) ranks depth p k 60.0)))
+      (if (fx= (fxand i 1) 0)
+        (let* ((q (daq/dist-aql-rrf sp 0 (KMAX) ranks depth p k 60.0)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-rrf-loop (car q) st rows (fx+ i 1) n r1 (tally-add tal ok "s4-rrf-tcp")))
+        (let* ((q (daq/dist-aql-rrf st 0 (KMAX) ranks depth p k 60.0)) (ok (and (not (null (cdr q))) (equal (cdr q) want))))
+          (s4-rrf-loop sp (car q) rows (fx+ i 1) n r1 (tally-add tal ok "s4-rrf-mtls")))))))
+
+;; Read n reply frame status bytes in order from fd (-1 on missing frame).
+(def- s4-frame-statuses ((fd i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0) (reverse acc)
+    (let ((r (rpc/alnr-read-frame fd 5000)))
+      (s4-frame-statuses fd (fx- n 1) (cons (if (or (null r) (fx< (len r) 14)) -1 (byte r 13)) acc)))))
+
+;; Execute one pipelined [OP_ROLE(0), OP_PUT, OP_ROLE(1)] trial against port and assert status-8 fencing.
+(def- s4-demote-put-ok ((port i64) (val i64)) -> bool (!io !try)
+  (let* ((h (must-some (da/dist-alnr-health port) "s4-health")) (k (da/danhealth-lo h)) (seq0 (da/danhealth-seq h))
+         (body (must-db (rpc/alnr-put-body 1 1 (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt val) (dbt/DbInt 0)))) "s4-pbody"))
+         (fr (cat (rpc/alnr-frame 58 1 (cat (bytes-byte 0) (dn/dan-enc-i61s nil)))
+                  (rpc/alnr-frame 3 2 body)
+                  (rpc/alnr-frame 58 3 (cat (bytes-byte 1) (dn/dan-enc-i61s nil)))))
+         (fd (must-some (net/acr-tcp-connect-opt "127.0.0.1" port 2000) "s4-conn"))
+         (_w (net/acr-tcp-write-opt fd fr 5000))
+         (sts (s4-frame-statuses fd 3 nil))
+         (_c (net/acr-tcp-close fd))
+         (h1 (must-some (da/dist-alnr-health port) "s4-health1")))
+    (and (equal sts (list 0 8 0)) (fx= (da/danhealth-seq h1) seq0))))
+
+;; Run n pipelined [OP_ROLE(0), OP_PUT] fencing trials across the cluster's shard ports (1 trial each).
+(def- s4-fence-loop ((ps (list da/DanProc)) (i i64) (n i64) (tal Tally)) -> Tally (!io !try)
+  (if (fx>= i n) tal
+    (let* ((pr (nth (fxmod i (len ps)) ps))
+           (ok (s4-demote-put-ok (da/danproc-port pr) (fx+ 50000 i))))
+      (s4-fence-loop ps (fx+ i 1) n (tally-add tal ok "s4-role-put-fence")))))
+
+;; Execute Swarm 4 (600 trials): 180 scan + 150 agg + 150 topk + 80 rrf + 40 pipelined ROLE/PUT fence.
+(def- run-swarm4 ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
+  (let* ((dir (cat base "/s4")) (tls (daq/dist-aql-tls-new))
+         (_tw (daq/dist-aql-tls-write dir tls))
+         (cl (must-str (da/dist-alnr-launch exe dir 4 0 1 1 nil (KMAX)) "s4-launch"))
+         (eps (daq/dist-aql-endpoints cl))
+         (ld (s4-load (da/dist-alnr-session (da/dancluster-seeds cl) nil 4401) 0 800 (map)))
+         (_c0 (da/dist-alnr-close (car ld))) (rows (s4-ref-rows (cdr ld)))
+         (sp (daq/dist-aql-open eps nil)) (st (daq/dist-aql-open eps tls))
+         (r1 (s4-scan-loop sp st rows 0 180 44009 (make-tally 0 0)))
+         (r2 (s4-agg-loop (at r1 0) (at r1 1) rows 0 150 (at r1 2) (at r1 3)))
+         (r3 (s4-topk-loop (at r2 0) (at r2 1) rows 0 150 (at r2 2) (at r2 3)))
+         (r4 (s4-rrf-loop (at r3 0) (at r3 1) rows 0 80 (at r3 2) (at r3 3)))
+         (_cp (daq/dist-aql-close (at r4 0))) (hs (daq/dist-aql-close (at r4 1)))
+         (t5 (s4-fence-loop (da/dancluster-procs cl) 0 40 (at r4 3)))
+         (sd (da/dist-alnr-shutdown cl)))
+    (if (and (fx= hs 4) (fx= sd 4)) t5 (tally-add t5 nil "s4-mtls-hs-or-shutdown"))))
+
+;; ---------------------------------------------------------------------------
+;; Swarm 5 (600 trials): Live rf=3 Rolling Membership & Snapshot-Stream Rejoin
+;; ---------------------------------------------------------------------------
+
+;; Background writer actor completion message.
+(data W5Msg (W5Done (ok i64)))
+
+;; Write m fast seed keys starting at base to exceed the 4096-entry WAL retention window.
+(def- s5-seed-loop ((s da/DanSess) (base i64) (i i64) (m i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i m) (let ((_ (da/dist-alnr-close s))) ok)
+    (let ((p (da/dist-alnr-put s (fx+ base (fx* 4 i)) (fx+ i 1))))
+      (s5-seed-loop (car p) base (fx+ i 1) m (if (fx= (cdr p) 0) (fx+ ok 1) ok)))))
+
+;; Spawn 4 parallel seed writers (4 x 1100 = 4400 writes) and wait for completion.
+(def- s5-seed-past-wal ((seeds (list i64))) -> bool (!io !actors)
+  (let* ((_1 (spawn (lambda ((sd (list i64)) (p (pid W5Msg))) -> i64 (let ((_ (send p (W5Done (s5-seed-loop (da/dist-alnr-session sd nil 5101) 200000 0 1100 0))))) 0)) (list seeds (self))))
+         (_2 (spawn (lambda ((sd (list i64)) (p (pid W5Msg))) -> i64 (let ((_ (send p (W5Done (s5-seed-loop (da/dist-alnr-session sd nil 5102) 200001 0 1100 0))))) 0)) (list seeds (self))))
+         (_3 (spawn (lambda ((sd (list i64)) (p (pid W5Msg))) -> i64 (let ((_ (send p (W5Done (s5-seed-loop (da/dist-alnr-session sd nil 5103) 200002 0 1100 0))))) 0)) (list seeds (self))))
+         (_4 (spawn (lambda ((sd (list i64)) (p (pid W5Msg))) -> i64 (let ((_ (send p (W5Done (s5-seed-loop (da/dist-alnr-session sd nil 5104) 200003 0 1100 0))))) 0)) (list seeds (self)))))
+    (s5-join-seeds 4 0)))
+
+;; Join n seed writer completions.
+(def- s5-join-seeds ((n i64) (tot i64)) -> bool !actors
+  (if (fx<= n 0) (fx>= tot 4200)
+    (recv-match ((W5Done k) (s5-join-seeds (fx- n 1) (fx+ tot k))) ((:after 120000) nil))))
+
+;; Send raw membership change (op 62 add, 63 remove) with expected epoch to port and return status byte.
+(def- s5-raw-member ((port i64) (op i64) (ep i64) (target i64) (ports (list i64))) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) -1
+      (let* ((r (rpc/alnr-client-call fd op 1 (cat (dn/dan-i61 ep) (bytes-u32 target) (dn/dan-enc-i61s ports))))
+             (_ (net/acr-tcp-close fd)))
+        (if (null r) -1 (byte r 0))))))
+
+;; Find the primary process in a process list.
+(def- s5-primary ((ps (list da/DanProc))) -> da/DanProc
+  (cond ((null ps) (error "s5: no primary")) ((da/danproc-primary (car ps)) (car ps)) (t (s5-primary (cdr ps)))))
+
+;; Run n randomized committed puts into the cluster, recording every acked key->val in m (1 trial each).
+(def- s5-put-loop ((s da/DanSess) (m (map i64 i64)) (base i64) (i i64) (n i64) (rng i64) (tal Tally))
+    -> (tuple da/DanSess (map i64 i64) i64 Tally) (!io !actors)
+  (if (fx>= i n) (vec s m rng tal)
+    (let* ((r1 (rng-next rng)) (k (fx+ base (fx* i 7))) (v (fx+ 1 (rng-mod r1 99991)))
+           (p (da/dist-alnr-put s k v)) (ok (fx= (cdr p) 0)))
+      (s5-put-loop (car p) (if ok (put m k v) m) base (fx+ i 1) n r1 (tally-add tal ok "s5-put")))))
+
+;; Run n randomized stale-epoch or idempotent membership RPC checks (1 trial each).
+(def- s5-member-checks ((port i64) (op i64) (target i64) (ports (list i64)) (want-st i64)
+                        (ep-base i64) (i i64) (n i64) (tal Tally)) -> Tally !io
+  (if (fx>= i n) tal
+    (let ((st (s5-raw-member port op (fx+ ep-base i) target ports)))
+      (s5-member-checks port op target ports want-st ep-base (fx+ i 1) n
+        (tally-add tal (fx= st want-st) "s5-member-rpc")))))
+
+;; Verify n acked keys remain durable with exact values after failover (1 trial each).
+(def- s5-verify-acked ((s da/DanSess) (m (map i64 i64)) (ks (list i64)) (i i64) (n i64) (tal Tally))
+    -> (pair da/DanSess Tally) (!io !actors)
+  (if (or (fx>= i n) (null ks)) (cons s tal)
+    (let* ((k (car ks)) (want (get m k)) (g (da/dist-alnr-get s k)) (v (cdr g))
+           (ok (and (not (null v)) (fx= (car v) want))))
+      (s5-verify-acked (car g) m (cdr ks) (fx+ i 1) n (tally-add tal ok "s5-durable-get")))))
+
+;; Run n post-failover put+get roundtrip trials on the newly promoted leader (1 trial each).
+(def- s5-post-failover ((s da/DanSess) (i i64) (n i64) (rng i64) (tal Tally)) -> (pair da/DanSess Tally) (!io !actors)
+  (if (fx>= i n) (cons s tal)
+    (let* ((r1 (rng-next rng)) (k (fx+ 910000 i)) (v (fx+ 1 (rng-mod r1 50000)))
+           (p (da/dist-alnr-put s k v)) (g (da/dist-alnr-get (car p) k)) (gv (cdr g))
+           (ok (and (fx= (cdr p) 0) (not (null gv)) (fx= (car gv) v))))
+      (s5-post-failover (car g) (fx+ i 1) n r1 (tally-add tal ok "s5-post-put-get")))))
+
+;; Membership churn phase (50 trials): kill r2, stale-epoch/idempotent checks, REMOVE/ADD_REPLICA, OP_SNAP_CHUNK rejoin.
+(def- s5-churn ((cl da/DanCluster) (tal Tally)) -> (tuple da/DanCluster i64 Tally) (!io !actors !try !exec)
+  (let* ((f2 (must-some (da/dist-alnr-proc cl 0 2) "s5-r2")) (k2 (da/dist-alnr-kill9 cl 0 2))
+         (t1 (tally-add tal (fx= (cdr k2) 137) "s5-kill-r2"))
+         (pr (s5-primary (da/dancluster-procs (car k2)))) (pport (da/danproc-port pr))
+         (t2 (s5-member-checks pport 63 (da/danproc-port f2) (list 1 2) 3 5 0 20 t1))
+         (rm (must-str (da/dist-alnr-remove-replica (car k2) 0 (da/danproc-port f2)) "s5-rm"))
+         (m1 (must-some (da/dist-alnr-members pport) "s5-m1"))
+         (t3 (tally-add t2 (and (fx= (cdr rm) 1) (fx= (da/danmembers-rf m1) 2)) "s5-rm-ok"))
+         (t4 (s5-member-checks pport 63 (da/danproc-port f2) (da/danmembers-ports m1) 0 0 0 10 t3))
+         (ad (must-str (da/dist-alnr-add-replica (car rm) 0 3) "s5-add"))
+         (r3 (must-some (da/dist-alnr-proc (car ad) 0 3) "s5-r3")) (r3p (da/danproc-port r3))
+         (t5 (tally-add t4 (fx= (cdr ad) 2) "s5-add-ok"))
+         (m2 (must-some (da/dist-alnr-members pport) "s5-m2"))
+         (t6 (s5-member-checks pport 62 r3p (da/danmembers-ports m2) 0 1 0 15 t5))
+         (nf (da/dist-alnr-wait-followers (car ad) 0 2 60000))
+         (m3 (must-some (da/dist-alnr-members r3p) "s5-m3"))
+         (t7 (tally-add t6 (and (fx= nf 2) (fx>= (da/danmembers-chunks m3) 2) (fx<= (da/danmembers-largest m3) 65536)) "s5-snap-chunks"))
+         (ph (must-some (da/dist-alnr-health pport) "s5-ph")) (nh (must-some (da/dist-alnr-health r3p) "s5-nh"))
+         (t8 (tally-add t7 (and (fx= (da/danmembers-epoch m3) 2) (fx= (da/danhealth-seq nh) (da/danhealth-seq ph))) "s5-rejoin-seq")))
+    (vec (car ad) r3p t8)))
+
+;; Execute Swarm 5 (600 trials): 150 puts + 50 churn/rejoin + 200 post-rejoin puts + 200 leader-kill/durability.
+(def- run-swarm5 ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
+  (let* ((cl (must-str (da/dist-alnr-launch exe (cat base "/s5") 1 0 3 0 nil (KMAX)) "s5-launch"))
+         (_sd (if (s5-seed-past-wal (da/dancluster-seeds cl)) t (error "s5 seed writes failed")))
+         (s0 (da/dist-alnr-session (da/dancluster-seeds cl) nil 5201))
+         (p1 (s5-put-loop s0 (map) 10000 0 150 55001 (make-tally 0 0)))
+         (_c0 (da/dist-alnr-close (at p1 0)))
+         (ch (s5-churn cl (at p1 3))) (cl2 (at ch 0)) (r3p (at ch 1))
+         (s1 (da/dist-alnr-session (da/dancluster-seeds cl2) nil 5202))
+         (p2 (s5-put-loop s1 (at p1 1) 50000 0 200 (at p1 2) (at ch 2)))
+         (_c1 (da/dist-alnr-close (at p2 0)))
+         (kl (da/dist-alnr-kill9 cl2 0 0)) (t1 (tally-add (at p2 3) (fx= (cdr kl) 137) "s5-kill-leader"))
+         (pr (must-str (da/dist-alnr-promote (car kl) 0) "s5-promote"))
+         (t2 (tally-add t1 (fx= (cdr pr) 1) "s5-promote-ok"))
+         (np (s5-primary (da/dancluster-procs (car pr))))
+         (m4 (must-some (da/dist-alnr-members (da/danproc-port np)) "s5-m4"))
+         (t3 (tally-add t2 (and (fx= (da/danmembers-rf m4) 3) (fx> r3p 0)) "s5-new-leader-rf3"))
+         (s2 (da/dist-alnr-session (da/dancluster-seeds (car pr)) nil 5203))
+         (va (s5-verify-acked s2 (at p2 1) (map-keys (at p2 1)) 0 150 t3))
+         (pf (s5-post-failover (car va) 0 46 (at p2 2) (cdr va)))
+         (_c2 (da/dist-alnr-close (car pf)))
+         (sd (da/dist-alnr-shutdown (car pr))))
+    (tally-add (cdr pf) (fx= sd 2) "s5-shutdown")))
+
+;; ---------------------------------------------------------------------------
+;; Suite Driver & Clean Teardown
+;; ---------------------------------------------------------------------------
+
+;; Run all 5 chaos swarms and print per-swarm timings; returns combined Tally.
+(def- run-all-swarms ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
+  (let* ((a0 (net/acr-monotonic-ns)) (s1 (run-swarm1 base))
+         (_1 (print (cat "[SWARM 1] pager_wb/nowal/mmap: " (str (tally-pass s1)) "/600 PASS (" (str (elapsed-ms a0)) " ms)")))
+         (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base))
+         (_2 (print (cat "[SWARM 2] embed_wasm_wal native+wasm32: " (str (tally-pass s2)) "/600 PASS (" (str (elapsed-ms a1)) " ms)")))
+         (a2 (net/acr-monotonic-ns)) (s3 (run-swarm3))
+         (_3 (print (cat "[SWARM 3] dw_htap_delta Zero-ETL HTAP: " (str (tally-pass s3)) "/600 PASS (" (str (elapsed-ms a2)) " ms)")))
+         (a3 (net/acr-monotonic-ns)) (s4 (run-swarm4 exe base))
+         (_4 (print (cat "[SWARM 4] dist AQL TCP/mTLS + ROLE fence: " (str (tally-pass s4)) "/600 PASS (" (str (elapsed-ms a3)) " ms)")))
+         (a4 (net/acr-monotonic-ns)) (s5 (run-swarm5 exe base))
+         (_5 (print (cat "[SWARM 5] rolling membership + snap rejoin: " (str (tally-pass s5)) "/600 PASS (" (str (elapsed-ms a4)) " ms)"))))
+    (tally-sum (tally-sum (tally-sum (tally-sum s1 s2) s3) s4) s5)))
+
+;; Own the scratch directory, guarantee pkill + rm -rf cleanup, and report final summary.
+(def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w13-c9.XXXXXXXX") "")) ((out str) (at mk 1)))
+    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
+      (error "mktemp -d failed")
+      (let* ((base (sub out 0 (fx- (len out) 1)))
+             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
+             (_n (nap 200))
+             (left (da/dist-alnr-lingering base))
+             (rm (sys-exec (list "rm" "-rf" "--" base) "")))
+        (match r
+          ((res/Err e) (error e))
+          ((res/Ok tot)
+           (let* ((p (tally-pass tot)) (f (tally-fail tot)) (total (fx+ p f))
+                  (clean (and (fx= left 0) (fx= (at rm 0) 0) (null (sys-lstat base)))))
+             (print (cat "[SUMMARY] " (str p) "/" (str total) " PASS, " (str f) " failures (lingering=" (str left) ")"))
+             (if (and (fx= p 3000) (fx= f 0) clean) 0 1))))))))
+
+;; Share one binary between the chaos suite driver and spawned --dan-node shard processes.
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((args (cli-args)))
+    (if (da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)) (run-suite))))

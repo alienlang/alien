@@ -1,0 +1,365 @@
+#!/usr/bin/env alien-run
+;; Cross-language benchmark runner for sql, jsonpath, graphql, and diff.
+(import bench :as bench)
+(import crypto :as crypto)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+(struct Arm (name str) (argv (list str)) (works (list str)) (missing str) (version str) (kind i64))
+(struct Options (against str) (out str) (only str) (reps i64) (cpu str))
+(struct Sample (wall-ns i64) (cpu-us i64) (rss-kib i64))
+(struct GcInfo (alloc-bytes i64) (peak-live i64) (gc-count i64))
+
+;; Stable workload order for deterministic interleaved benchmarking.
+(def- all-workloads () -> (list str)
+  (list "sql" "jsonpath" "graphql" "diff-5pct" "diff-20pct"))
+
+;; True when every comma-separated workload name is known.
+(def- known-works-p ((names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((member (car names) (all-workloads)) (known-works-p (cdr names)))
+    (t nil)))
+
+;; Parses command-line options (--against, --out, --only, --reps, --cpu).
+(def- parse-opts ((args (list str)) (o Options)) -> Options
+  (cond
+    ((null args) o)
+    ((null (cdr args)) (error "missing option value"))
+    ((equal (car args) "--against")
+     (parse-opts (cddr args) (make-options (cadr args) (options-out o) (options-only o) (options-reps o) (options-cpu o))))
+    ((equal (car args) "--out")
+     (parse-opts (cddr args) (make-options (options-against o) (cadr args) (options-only o) (options-reps o) (options-cpu o))))
+    ((and (equal (car args) "--only") (known-works-p (s/split-char (cadr args) 44)))
+     (parse-opts (cddr args) (make-options (options-against o) (options-out o) (cadr args) (options-reps o) (options-cpu o))))
+    ((equal (car args) "--reps")
+     (let ((r (s/parse-pos-int (cadr args))))
+       (if (and (numberp r) (fx>= r 1) (fx<= r 101))
+         (parse-opts (cddr args) (make-options (options-against o) (options-out o) (options-only o) r (options-cpu o)))
+         (error "--reps requires an integer from 1 to 101"))))
+    ((equal (car args) "--cpu")
+     (parse-opts (cddr args) (make-options (options-against o) (options-out o) (options-only o) (options-reps o) (cadr args))))
+    (t (error (cat "invalid option: " (car args))))))
+
+;; Runs a command and raises on non-zero exit.
+(def- checked ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat label " failed (" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
+
+;; Locates a tool by absolute path or PATH lookup.
+(def- locate ((tool str)) -> str (!fs-ro !exec)
+  (if (and (fx> (len tool) 0) (fx= (byte tool 0) 47))
+    (if (sh/exec-p tool) tool "")
+    (let ((p (sh/which tool))) (if (stringp p) p ""))))
+
+;; First line of a tool's version probe.
+(def- probe-version ((bin str) (args (list str))) -> str !exec
+  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+
+;; Builds the Linux wait4 timing adapter.
+(def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
+  (let ((cc (locate "cc")) (out (cat dir "/timer")))
+    (if (equal cc "")
+      (error "cc is required to build timer.c")
+      (progn
+        (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build")
+        out))))
+
+;; Builds a C comparator with optional extra flags.
+(def- c-arm ((name str) (works (list str)) (src-file str) (extra (list str)) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((cc (locate "cc")) (out (cat dir "/" name)))
+    (if (equal cc "")
+      (make-arm name nil works "cc not found" "" 0)
+      (progn
+        (checked (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out src-file) extra) (cat name " build"))
+        (make-arm name (list out) works "" (probe-version cc (list "--version")) 0)))))
+
+;; Builds a Go stdlib comparator with network downloads disabled.
+(def- go-arm ((name str) (works (list str)) (src-file str) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((go (locate "go")) (out (cat dir "/" name)))
+    (if (equal go "")
+      (make-arm name nil works "go not found" "" 0)
+      (progn
+        (checked (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOFLAGS=" "GOPROXY=off" "GO111MODULE=off"
+                       "CGO_ENABLED=0" go "build" "-o" out src-file) (cat name " build"))
+        (make-arm name (list out) works "" (probe-version go (list "version")) 0)))))
+
+;; Registers an interpreted comparator (Node or Python).
+(def- interp-arm ((name str) (bin str) (flags (list str)) (works (list str)) (src-file str)) -> Arm (!fs-ro !exec)
+  (if (equal (locate bin) "")
+    (make-arm name nil works (cat bin " not found") "" 0)
+    (make-arm name (append (list bin) flags (list src-file)) works "" (probe-version bin (list "--version")) 0)))
+
+;; Registers GNU diff arm (kind 2 = writes unified diff to stdout, allows exit code 1).
+(def- gnu-diff-arm () -> Arm (!fs-ro !exec)
+  (let ((bin (locate "/usr/bin/diff")))
+    (if (equal bin "")
+      (make-arm "gnu-diff" nil (list "diff-5pct" "diff-20pct") "/usr/bin/diff not found" "" 2)
+      (make-arm "gnu-diff" (list bin "-u" "--label" "a" "--label" "b")
+                (list "diff-5pct" "diff-20pct") "" (probe-version bin (list "--version")) 2))))
+
+;; Builds the Alien driver and all comparison arms.
+(def- build-arms ((src str) (dir str) (runner str) (against str)) -> (pair str (list Arm)) (!fs-ro !exec)
+  (let* ((native (checked (list runner "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
+         (main-arm (make-arm "alien" (list native) (all-workloads) "" "-O2" 1))
+         (has-sqlite3 (sh/file-p "/usr/include/sqlite3.h"))
+         (sql-c (if has-sqlite3
+                  (c-arm "c-sqlite3" (list "sql") (cat src "/bench_sql.c") (list "-lsqlite3") dir)
+                  (make-arm "c-sqlite3" nil (list "sql") "libsqlite3 headers not found" "" 0)))
+         (others (list sql-c
+                       (interp-arm "python-sqlite3" "/usr/bin/python3" (list "-I") (list "sql") (cat src "/bench_sql.py"))
+                       (interp-arm "node-jp" "/usr/bin/node" nil (list "jsonpath") (cat src "/bench_jsonpath.js"))
+                       (go-arm "go-jp" (list "jsonpath") (cat src "/bench_jsonpath.go") dir)
+                       (interp-arm "python-jp" "/usr/bin/python3" (list "-I") (list "jsonpath") (cat src "/bench_jsonpath.py"))
+                       (interp-arm "node-gql" "/usr/bin/node" nil (list "graphql") (cat src "/bench_graphql.js"))
+                       (go-arm "go-gql" (list "graphql") (cat src "/bench_graphql.go") dir)
+                       (interp-arm "python-gql" "/usr/bin/python3" (list "-I") (list "graphql") (cat src "/bench_graphql.py"))
+                       (c-arm "c-myers" (list "diff-5pct" "diff-20pct") (cat src "/bench_diff.c") nil dir)
+                       (gnu-diff-arm)
+                       (interp-arm "python-difflib" "/usr/bin/python3" (list "-I") (list "diff-5pct" "diff-20pct") (cat src "/bench_diff.py"))))
+         (all (cond
+                ((equal against "") (cons main-arm others))
+                ((sh/exec-p against)
+                 (cons (make-arm "alien-before" (list (sh/abs-path against)) (all-workloads) "" "before -O2" 1)
+                       (cons main-arm others)))
+                (t (error "--against must name an executable driver")))))
+    (cons native all)))
+
+;; Builds the command prefix with clean locale, optional CPU pinning, and timeout.
+(def- wrap-env ((cpu str) (argv (list str))) -> (list str)
+  (let ((base (append (list "/usr/bin/env" "-u" "NODE_OPTIONS" "LC_ALL=C" "GOMAXPROCS=1"
+                            "/usr/bin/timeout" "-k" "2" "180") argv)))
+    (if (equal cpu "") base (append (list "/usr/bin/taskset" "-c" cpu) base))))
+
+;; Builds the invocation arguments for arm a on workload w.
+(def- arm-cmd ((a Arm) (w str) (dir str) (verify-path str)) -> (list str)
+  (cond
+    ((fx= (arm-kind a) 2)
+     (let ((tag (if (equal w "diff-5pct") "diff5" "diff20")))
+       (append (arm-argv a) (list (cat dir "/" tag "_old.txt") (cat dir "/" tag "_new.txt")))))
+    ((equal verify-path "") (append (arm-argv a) (list w dir)))
+    (t (append (arm-argv a) (list w dir verify-path)))))
+
+;; Computes the 64-byte sample signature matching driver.aln.
+(def- sample-bytes ((payload str) (n i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i 64)
+    (strbuf-to-str out)
+    (sample-bytes payload n (fx+ i 1) (strbuf-push-byte! out (byte payload (fx/ (fx* i (fx- n 1)) 63))))))
+
+;; Computes len:hex64 signature of a file payload.
+(def- file-sig ((path str)) -> str !fs-ro
+  (let* ((data (read-file path)) (n (len data)))
+    (if (fx= n 0)
+      (error (cat "empty output file: " path))
+      (cat (str n) ":" (crypto/hex-encode (sample-bytes data n 0 (strbuf-new 64)))))))
+
+;; True when workload w requires exact byte-for-byte SHA-256 equality for arm a against Alien.
+(def- exact-match-arm-p ((w str) (name str)) -> bool
+  (if (or (equal w "diff-5pct") (equal w "diff-20pct"))
+    (or (equal name "alien") (equal name "alien-before") (equal name "c-myers"))
+    t))
+
+;; Runs one arm's precheck, returning (values sha256 sample-sig).
+(def- precheck-arm ((a Arm) (w str) (dir str) (timer str) (driver str) (cpu str) (ref-sha str)) -> (values str str) (!fs-ro !exec)
+  (let* ((vpath (cat dir "/" w "." (arm-name a) ".out"))
+         (stats (cat dir "/precheck.stats"))
+         (cmd (if (fx= (arm-kind a) 2)
+                (wrap-env cpu (append (list timer "--allow-rc1" "--stdout" vpath stats) (arm-cmd a w dir "")))
+                (wrap-env cpu (arm-cmd a w dir vpath))))
+         (_ (checked cmd (cat (arm-name a) "/" w " verification")))
+         (digest (s/bytes-to-hex (sha256 (read-file vpath))))
+         (sig (file-sig vpath)))
+    (if (and (not (equal ref-sha "")) (exact-match-arm-p w (arm-name a)) (not (equal digest ref-sha)))
+      (error (cat (arm-name a) "/" w " SHA-256 mismatch: got " digest " expected " ref-sha))
+      nil)
+    (if (and (or (equal w "diff-5pct") (equal w "diff-20pct")) (not (exact-match-arm-p w (arm-name a))))
+      (let ((tag (if (equal w "diff-5pct") "diff5" "diff20")))
+        (checked (list driver "verify-patch" (cat dir "/" tag "_old.txt") (cat dir "/" tag "_new.txt") vpath)
+                 (cat (arm-name a) "/" w " patch apply check")))
+      nil)
+    (values digest sig)))
+
+;; Extracts integer value after key= from --gc-stats stderr output, or -1.
+(def- parse-gc-field ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((st (fx+ p (len key)))
+             (en (scan-digits txt st (len txt))))
+        (if (fx= en st) -1 (int (sub txt st en)))))))
+
+;; Scans decimal digits starting at i.
+(def- scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (scan-digits s (fx+ i 1) n) i))
+
+;; Runs one untimed ALIEN_GC_STATS=1 pass on an Alien arm to record ALLOC_BYTES and PEAK_LIVE.
+(def- probe-gc ((a Arm) (w str) (dir str) (cpu str)) -> GcInfo !exec
+  (if (not (fx= (arm-kind a) 1))
+    (make-gcinfo -1 -1 -1)
+    (let* ((cmd (wrap-env cpu (append (list "/usr/bin/env" "ALIEN_GC_STATS=1") (arm-argv a) (list w dir))))
+           (r (sh/exec-cmd cmd "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat (arm-name a) "/" w " ALIEN_GC_STATS failed: " (at r 2)))
+        (let ((txt (cat (at r 1) "\n" (at r 2))))
+          (make-gcinfo (parse-gc-field txt "ALLOC_BYTES=")
+                       (parse-gc-field txt "PEAK_LIVE=")
+                       (parse-gc-field txt "GC_COLLECTIONS=")))))))
+
+;; Takes one timed sample via timer.c and validates the output signature.
+(def- measure-one ((a Arm) (w str) (dir str) (stats str) (expected-sig str) (timer str) (cpu str)) -> Sample (!fs-ro !exec)
+  (let* ((gnu (fx= (arm-kind a) 2))
+         (out-tmp (cat dir "/gnu.timed.out"))
+         (targs (if gnu (list timer "--allow-rc1" "--stdout" out-tmp stats) (list timer stats)))
+         (cmd (wrap-env cpu (append targs (arm-cmd a w dir ""))))
+         (stdout (checked cmd (cat (arm-name a) "/" w " sample")))
+         (got-sig (if gnu (file-sig out-tmp) (s/trim stdout)))
+         (fields (s/split-ws (read-file stats)))
+         (wall (s/parse-uint (car fields)))
+         (usr (s/parse-uint (cadr fields)))
+         (sys (s/parse-uint (nth 2 fields)))
+         (rss (s/parse-uint (nth 3 fields))))
+    (if (and (fx= (len fields) 4) (equal got-sig expected-sig)
+             (numberp wall) (fx> wall 0) (numberp usr) (numberp sys) (numberp rss) (fx> rss 0))
+      (make-sample wall (fx+ usr sys) rss)
+      (error (cat (arm-name a) "/" w " invalid timing or signature: got=" got-sig " want=" expected-sig)))))
+
+;; Runs one round over arms in order.
+(def- run-round ((as (list Arm)) (w str) (dir str) (stats str) (sigs (map str str)) (timer str) (cpu str)
+                 (acc (map str any))) -> (map str any) (!fs-ro !exec)
+  (if (null as)
+    acc
+    (let* ((a (car as))
+           (k (arm-name a))
+           (s0 (measure-one a w dir stats (get sigs k) timer cpu)))
+      (run-round (cdr as) w dir stats sigs timer cpu (put acc k (cons s0 (get-or acc k nil)))))))
+
+;; Runs left interleaved rounds, rotating the starting arm each round.
+(def- run-rounds ((as (list Arm)) (w str) (dir str) (stats str) (sigs (map str str)) (timer str) (cpu str)
+                  (left i64) (acc (map str any))) -> (map str any) (!fs-ro !exec)
+  (if (fx<= left 0)
+    acc
+    (run-rounds (append (cdr as) (list (car as))) w dir stats sigs timer cpu (fx- left 1)
+                (run-round as w dir stats sigs timer cpu acc))))
+
+;; Extracts a scalar field from samples for median computation.
+(def- sample-vals ((f (fn (Sample) i64)) (xs (list Sample)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sample-vals f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Formats nanoseconds as milliseconds with 2 decimal places.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Formats bytes as MiB with 2 decimal places, or "-".
+(def- fmt-mib ((b i64)) -> str
+  (if (fx< b 0)
+    "-"
+    (let* ((hun (fx/ (fx* b 100) 1048576))
+           (whole (fx/ hun 100))
+           (frac (fxmod hun 100)))
+      (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+;; Builds the JSON result map for one arm and prints a summary line.
+(def- summarize-arm ((a Arm) (samples (list Sample)) (gc GcInfo) (sha str)) -> (map str any) !io
+  (let* ((wall (bench/median-i64 (sample-vals sample-wall-ns samples nil)))
+         (cpu (bench/median-i64 (sample-vals sample-cpu-us samples nil)))
+         (rss (bench/median-i64 (sample-vals sample-rss-kib samples nil)))
+         (ab (gcinfo-alloc-bytes gc))
+         (pl (gcinfo-peak-live gc)))
+    (print (cat "  " (s/pad-right (arm-name a) 16 " ")
+                " wall=" (s/pad-left (fmt-ms wall) 8 " ") " ms"
+                "  cpu=" (s/pad-left (fmt-ms (fx* cpu 1000)) 8 " ") " ms"
+                "  rss=" (s/pad-left (str rss) 7 " ") " KiB"
+                "  alloc=" (s/pad-left (fmt-mib ab) 7 " ") " MiB"))
+    (map "arm" (arm-name a) "version" (arm-version a) "runs" (len samples)
+         "wall_ns" wall "cpu_us" cpu "max_rss_kib" rss
+         "alloc_bytes" ab "peak_live_bytes" pl "gc_count" (gcinfo-gc-count gc)
+         "output_sha256" sha)))
+
+;; Summarizes all eligible arms in matrix order.
+(def- summarize-arms ((as (list Arm)) (timings (map str any)) (gcs (map str GcInfo)) (shas (map str str))) -> (list any) !io
+  (if (null as)
+    nil
+    (let* ((a (car as)) (k (arm-name a)))
+      (cons (summarize-arm a (get timings k) (get gcs k) (get shas k))
+            (summarize-arms (cdr as) timings gcs shas)))))
+
+;; Filters and prechecks arms for workload w.
+(def- select-arms ((as (list Arm)) (w str) (dir str) (timer str) (driver str) (cpu str) (ref-sha str)
+                   (elig (list Arm)) (skips (list any)) (sigs (map str str)) (shas (map str str)) (gcs (map str GcInfo)))
+                  -> (values (list Arm) (list any) (map str str) (map str str) (map str GcInfo) str) (!io !fs-ro !exec)
+  (if (null as)
+    (values (reverse elig) (reverse skips) sigs shas gcs ref-sha)
+    (let ((a (car as)))
+      (cond
+        ((not (member w (arm-works a)))
+         (select-arms (cdr as) w dir timer driver cpu ref-sha elig skips sigs shas gcs))
+        ((not (equal (arm-missing a) ""))
+         (progn
+           (print (cat "  [SKIP] " w "/" (arm-name a) ": " (arm-missing a)))
+           (select-arms (cdr as) w dir timer driver cpu ref-sha elig
+                        (cons (map "arm" (arm-name a) "reason" (arm-missing a)) skips) sigs shas gcs)))
+        (t
+         (bind (sha sig) (precheck-arm a w dir timer driver cpu ref-sha)
+           (let* ((new-ref (if (and (equal ref-sha "") (exact-match-arm-p w (arm-name a))) sha ref-sha))
+                  (gc (probe-gc a w dir cpu)))
+             (select-arms (cdr as) w dir timer driver cpu new-ref (cons a elig) skips
+                          (put sigs (arm-name a) sig) (put shas (arm-name a) sha) (put gcs (arm-name a) gc)))))))))
+
+;; Runs prechecks, GC stats, and interleaved timing rounds for one workload.
+(def- run-workload ((w str) (as (list Arm)) (dir str) (timer str) (driver str) (cpu str) (reps i64)) -> (map str any) (!io !fs-ro !exec)
+  (progn
+    (print (cat "[RUN] " w))
+    (bind (elig skips sigs shas gcs ref-sha) (select-arms as w dir timer driver cpu "" nil nil (map) (map) (map))
+      (let* ((timings (run-rounds elig w dir (cat dir "/timing.stats") sigs timer cpu reps (map)))
+             (rows (summarize-arms elig timings gcs shas)))
+        (map "workload" w "ref_sha256" ref-sha "skips" (apply vec skips) "arms" (apply vec rows))))))
+
+;; Reads a field value from /proc lines without recording hostnames or user paths.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "unknown")
+    ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+    (t (proc-field (cdr lines) key))))
+
+;; Runs all selected workloads in sequence.
+(def- run-all ((ws (list str)) (as (list Arm)) (dir str) (timer str) (driver str) (cpu str) (reps i64)
+               (acc (list any))) -> (list any) (!io !fs-ro !exec)
+  (if (null ws)
+    (reverse acc)
+    (run-all (cdr ws) as dir timer driver cpu reps
+             (cons (run-workload (car ws) as dir timer driver cpu reps) acc))))
+
+;; Orchestrates fixture generation, builds, verification, timing, and atomic JSON output.
+(def- run-suite ((o Options) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((timer (build-timer src dir))
+         (built (build-arms src dir runner (options-against o)))
+         (driver (car built))
+         (as (cdr built))
+         (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
+         (_ (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation"))
+         (cpu-model (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name"))
+         (affinity (proc-field (s/split-lines (read-file "/proc/self/status")) "Cpus_allowed_list:"))
+         (up-start (checked (list (locate "uptime")) "uptime"))
+         (rows (run-all ws as dir timer driver (options-cpu o) (options-reps o) nil))
+         (up-end (checked (list (locate "uptime")) "uptime"))
+         (results (map "schema" 1 "timing_method" "wait4" "cpu" cpu-model
+                       "cpu_affinity" (if (equal (options-cpu o) "") affinity (options-cpu o))
+                       "uptime_start" up-start "uptime_end" up-end
+                       "reps" (options-reps o) "workloads" (apply vec rows))))
+    (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
+      (error "could not write results.json")
+      (progn (print (cat "[OK] Wrote " (options-out o))) 0))))
+
+;; CLI entrypoint locating the repository and running the benchmark suite in a temp scratch directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname src)))
+         (runner (cat root "/build/alien-run"))
+         (o (parse-opts (cdr (sys-argv)) (make-options "" (cat src "/results.json") "" 7 ""))))
+    (sh/with-temp-dir "alien-bench-query" (lambda (dir) (run-suite o src runner dir)))))

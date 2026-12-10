@@ -1,0 +1,14 @@
+;; regress:
+;; An actor whose closure captures a structure larger than its nursery (portable runtime: the capture buffer becomes
+;; its old space) survives a major GC followed by minor GCs: the thread's staged-nursery slot (old-alt) no longer
+;; aliases the old space, which a major GC unmaps and a later GC then unmapped again or adopted as the nursery
+;; (segfault on air-m4b / aarch64). The pool's stealing scratch heap had the same alias.
+(def iota ((i i64) acc) (if (= i 0) acc (iota (- i 1) (cons i acc))))
+(def sum (xs (a i64)) (if (null xs) a (sum (cdr xs) (+ a (car xs)))))
+(def churn ((k i64) (acc i64)) (if (= k 0) acc (churn (- k 1) (+ acc (sum (iota 20000 nil) 0)))))
+(def worker (me big) (!actors) (send me (list (sum big 0) (churn 150 0) (sum big 0))))
+(def main () (!actors)
+  (let* ((me (self))
+         (big (iota 200000 nil))
+         (_p (spawn (lambda () (worker me big)) nil)))
+    (recv-timeout 60000)))

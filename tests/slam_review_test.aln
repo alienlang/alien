@@ -1,0 +1,262 @@
+;;; Regression oracles for angular sigma charts, ESS bounds and scale-invariant damping.
+(import ml.math_pure :as m)
+(import slam :as s)
+(import result :as r)
+
+;; Checks a numeric result without accepting a non-finite value or an unexpected error.
+(def- close? ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))
+
+;; Rejects out-of-chart headings through the model's typed length contract.
+(def- canonical-model ((x f64-vec)) -> f64-vec
+  (let ((a (at x 0)))
+    (if (and (f64> a -3.141592653589793) (not (f64> a 3.141592653589793))) x (f64-vec-make 0 0.0))))
+
+;; Both prediction and observation must present the central sigma point in the principal chart.
+(def- sigma-case ((o s/SlamLimits) (a f64)) -> bool
+  (let* ((cov (f64-vec-make 1 0.01)) (x (s/make-ukfstate (f64-vec-make 1 a) cov))
+         (p (s/make-merweparams 0.7 2.0 0.0)) (target (s/se2-wrap-angle a)))
+    (and (match (s/ukf-predict o x p canonical-model cov 0)
+           ((r/Err _) nil)
+           ((r/Ok y) (close? (s/se2-wrap-angle (f64- (at (s/ukfstate-mean y) 0) target)) 0.0 1.0e-12)))
+         (match (s/ukf-update o x p canonical-model (f64-vec-make 1 target) cov 0 0)
+           ((r/Err _) nil)
+           ((r/Ok y) (close? (at (s/innovation-residual (s/ukfupdate-innovation y)) 0) 0.0 1.0e-12))))))
+
+;; Exercises both sides of the branch cut and a heading large enough to lose small perturbations before wrapping.
+(def- canonical-sigma ((o s/SlamLimits)) -> bool
+  (and (sigma-case o 4.0) (sigma-case o -3.141592653589793) (sigma-case o 1.0e16)))
+
+;; Uniform mass attains N, while single-point mass attains 1 in both public diagnostics.
+(def- ess-case ((o s/SlamLimits) (st s/PfState) (expected f64)) -> bool
+  (and (match (s/pf-ess o st) ((r/Err _) nil) ((r/Ok x) (f64= x expected)))
+       (match (s/pf-stats o st) ((r/Err _) nil) ((r/Ok x) (f64= (s/pfstats-ess x) expected)))))
+
+;; Uniform 1/10000 weights expose quotient roundoff above the physical upper bound.
+(def- ess-range ((o s/SlamLimits)) -> bool
+  (let* ((x (f64-vec-make 10000 1.0)) (uniform (s/make-pfstate x 1 x 0))
+         (sparse (s/make-pfstate x 1 (f64-vec-set (f64-vec-make 10000 0.0) 7 1.0) 0)))
+    (and (ess-case o uniform 10000.0) (ess-case o sparse 1.0))))
+
+;; Tiny but well-conditioned information must be damped relative to its positive diagonal.
+(def- scaled-graph ((o s/SlamLimits)) -> bool
+  (let* ((w 1.0e-100) (info (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w)))
+         (pin (s/make-se2pose 0.0 0.0 0.0)) (goal (s/make-se2pose 1.0 0.0 0.0))
+         (xs (vec pin (s/make-se2pose 2.0 0.0 0.0))) (es (vec (s/make-se2edge 0 1 goal info))))
+    (match (s/slam-graph-optimize o xs es (s/make-graphopts 10 20 1.0e-4 0.0 1.0e-12))
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let* ((ys (s/slamresult-poses x)) (after (at ys 1)) (costs (s/slamresult-chi2-history x)))
+         (and (equal (at ys 0) pin) (close? (s/se2pose-x after) 1.0 1.0e-10)
+              (not (null (cdr costs))) (f64< (cadr costs) (car costs))))))))
+
+;; Even a position-only metric must not admit a pose with an invalid orientation.
+(def- finite-heading ((o s/SlamLimits)) -> bool
+  (let ((a (s/make-se2pose 0.0 0.0 0.0)) (b (s/make-se2pose 0.0 0.0 (f64/ 1.0 0.0))))
+    (match (s/slam-position-rmse o (vec a) (vec b)) ((r/Err _) t) ((r/Ok _) nil))))
+
+;; A constant observation has no dependence on the state.
+(def- observe-zero ((_x f64-vec)) -> f64-vec (f64-vec-make 1 0.0))
+
+;; A valid squared norm remains finite even when forming S^-1 v would overflow.
+(def- whitened-innovation ((o s/SlamLimits)) -> bool
+  (let* ((z 1.0e-7) (tiny 1.0e-320) (one (f64-vec-make 1 1.0)) (zero (f64-vec-make 1 0.0))
+         (x (s/make-ekfstate zero one)) (want (f64/ (f64* z z) tiny)))
+    (match (s/ekf-update o x observe-zero zero (f64-vec-make 1 z) (f64-vec-make 1 tiny) -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok v) (close? (f64/ (s/innovation-mahalanobis2 (s/ekfupdate-innovation v)) want) 1.0 1.0e-12)))))
+
+;; Checks graph optimization across extreme information matrix scales from 1e-300 to 1e+300.
+(def- extreme-graph-one ((o s/SlamLimits) (w f64)) -> bool
+  (let* ((info (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w)))
+         (pin (s/make-se2pose 0.0 0.0 0.0)) (goal (s/make-se2pose 1.0 0.0 0.0))
+         (xs (vec pin (s/make-se2pose 2.0 0.5 0.3))) (es (vec (s/make-se2edge 0 1 goal info))))
+    (match (s/slam-graph-optimize o xs es (s/make-graphopts 20 50 1.0e-4 0.0 1.0e-12))
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let ((after (at (s/slamresult-poses x) 1)))
+         (and (close? (s/se2pose-x after) 1.0 1.0e-10)
+              (close? (s/se2pose-y after) 0.0 1.0e-10)
+              (close? (s/se2pose-theta after) 0.0 1.0e-10)))))))
+
+;; Checks wild heterogeneous information chains do not diverge poses via weak-block underflow.
+(def- extreme-graph-het ((o s/SlamLimits)) -> bool
+  (let* ((mk (lambda ((w f64)) -> f64-vec (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w))))
+         (m1 (s/make-se2pose 1.0 0.0 0.0))
+         (xs (vec (s/make-se2pose 0.0 0.0 0.0) (s/make-se2pose 0.8 0.15 -0.1)
+                  (s/make-se2pose 2.2 0.15 -0.2) (s/make-se2pose 2.8 0.15 -0.3)))
+         (es (vec (s/make-se2edge 0 1 m1 (mk 1.0)) (s/make-se2edge 1 2 m1 (mk 1.0e-160))
+                  (s/make-se2edge 2 3 m1 (mk 1.0e200)))))
+    (match (s/slam-graph-optimize o xs es (s/make-graphopts 50 200 1.0e-4 0.0 1.0e-12))
+      ((r/Err _) nil)
+      ((r/Ok r)
+       (let* ((ps (s/slamresult-poses r)) (p1 (at ps 1)) (p2 (at ps 2)) (p3 (at ps 3)))
+         (and (close? (s/se2pose-x p1) 1.0 1.0) (close? (s/se2pose-y p1) 0.0 1.0)
+              (close? (s/se2pose-x p2) 2.0 2.0) (close? (s/se2pose-x p3) 3.0 2.0)))))))
+
+;; Checks RMSE scaling at 1e200, 1e-200, and 1e-160 without overflow, underflow, or subnormal loss.
+(def- extreme-rmse ((o s/SlamLimits) (d f64)) -> bool
+  (let ((a (vec (s/make-se2pose 0.0 0.0 0.0))) (b (vec (s/make-se2pose d 0.0 0.0))))
+    (match (s/slam-position-rmse o a b)
+      ((r/Err _) nil)
+      ((r/Ok v) (close? (f64/ v d) 1.0 1.0e-14)))))
+
+;; Checks particle covariance on overflowing dx*dy and on 620-decade extreme weight spreads.
+(def- extreme-pf-cov ((o s/SlamLimits)) -> bool
+  (let* ((st1 (s/make-pfstate (f64-vec-from-list (list 0.0 0.0 2.0e154 -2.0e154)) 2
+                (f64-vec-from-list (list 1.0 1.0e-20)) 0))
+         (st2 (s/make-pfstate (f64-vec-from-list (list 0.0 -1.0e300)) 1
+                (f64-vec-from-list (list 1.0e300 1.0e-320)) 0))
+         (ok1 (match (s/pf-stats o st1)
+                ((r/Err _) nil)
+                ((r/Ok ps)
+                 (let ((c (s/pfstats-cov ps)))
+                   (and (close? (f64/ (at c 0) 4.0e288) 1.0 1.0e-12)
+                        (close? (f64/ (at c 1) -4.0e288) 1.0 1.0e-12)
+                        (f64= (at c 1) (at c 2)))))))
+         (ok2 (match (s/pf-stats o st2)
+                ((r/Err _) nil)
+                ((r/Ok ps)
+                 (let ((want-var (f64* 1.0e-320 1.0e300)))
+                   (and (close? (f64/ (at (s/pfstats-mean ps) 0) -1.0e-320) 1.0 1.0e-3)
+                        (close? (f64/ (at (s/pfstats-cov ps) 0) want-var) 1.0 1.0e-12)))))))
+    (and ok1 ok2)))
+
+;; Checks RTS Joseph fallback when Ps << Pm in 1D and 2D while still rejecting invalid Pm < F P F^T.
+(def- extreme-rts ((o s/SlamLimits)) -> bool
+  (let* ((f0 (s/make-ekfstate (f64-vec-make 1 0.0) (f64-vec-make 1 1.0)))
+         (f1 (s/make-ekfstate (f64-vec-make 1 1.0) (f64-vec-make 1 1.0e-18)))
+         (lk1 (s/make-rtslink (s/make-ekfstate (f64-vec-make 1 0.0) (f64-vec-make 1 1.0)) (f64-vec-make 1 1.0)))
+         (bad (s/make-rtslink (s/make-ekfstate (f64-vec-make 1 0.0) (f64-vec-make 1 0.5)) (f64-vec-make 1 1.0)))
+         (p2 (f64-vec-from-list (list 1.0 0.5 0.5 1.0)))
+         (ft2 (f64-vec-from-list (list 1.0 0.3 0.0 1.0)))
+         (pm2 (f64-vec-from-list (list 1.39 0.8 0.8 1.0)))
+         (ps2 (f64-vec-from-list (list 1.0e-18 0.0 0.0 1.0e-18)))
+         (z2 (f64-vec-make 2 0.0))
+         (ok1 (match (s/rts-smooth o (vec f0 f1) (vec lk1) -1)
+                ((r/Err _) nil)
+                ((r/Ok xs) (close? (f64/ (at (s/ekfstate-cov (car xs)) 0) 1.0e-18) 1.0 1.0e-12))))
+         (ok2 (match (s/rts-smooth o (vec (s/make-ekfstate z2 p2) (s/make-ekfstate z2 ps2))
+                       (vec (s/make-rtslink (s/make-ekfstate z2 pm2) ft2)) -1)
+                ((r/Err _) nil)
+                ((r/Ok xs) (close? (f64/ (at (s/ekfstate-cov (car xs)) 3) 1.0e-18) 1.0 1.0e-12))))
+         (rej (match (s/rts-smooth o (vec f0 f1) (vec bad) -1)
+                ((r/Err _) t) ((r/Ok _) nil))))
+    (and ok1 ok2 rej)))
+
+;; Checks wild 6-pose chains with 360-460 decade spreads stay bounded under the rowwise backward-error and activity guard.
+(def- extreme-graph-chain-guard ((o s/SlamLimits)) -> bool
+  (let* ((mk (lambda ((w f64)) -> f64-vec (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w))))
+         (m1 (s/make-se2pose 1.0 0.0 0.0))
+         (ok-chain
+           (lambda ((xs (vec s/Se2Pose)) (es (vec s/Se2Edge))) -> bool
+             (match (s/slam-graph-optimize o xs es (s/make-graphopts 50 200 1.0e-4 0.0 1.0e-12))
+               ((r/Err _) nil)
+               ((r/Ok r)
+                (let ((ps (s/slamresult-poses r)))
+                  (and (close? (s/se2pose-x (at ps 1)) 1.0 1.0) (close? (s/se2pose-x (at ps 2)) 2.0 1.0)
+                       (close? (s/se2pose-x (at ps 3)) 3.0 1.0) (close? (s/se2pose-x (at ps 4)) 4.0 1.0)
+                       (close? (s/se2pose-x (at ps 5)) 5.0 1.0)))))))
+         (xs1 (vec (s/make-se2pose 0.0 0.0 0.0) (s/make-se2pose 1.246503 0.294238 0.173512)
+                   (s/make-se2pose 1.837675 0.265417 -0.080678) (s/make-se2pose 3.220598 -0.106872 -0.169416)
+                   (s/make-se2pose 3.854625 0.11456 0.287736) (s/make-se2pose 5.012572 -0.235682 0.110831)))
+         (es1 (vec (s/make-se2edge 0 1 m1 (mk 1.0e160)) (s/make-se2edge 1 2 m1 (mk 1.0e-300))
+                   (s/make-se2edge 2 3 m1 (mk 1.0e100)) (s/make-se2edge 3 4 m1 (mk 1.0e-40))
+                   (s/make-se2edge 4 5 m1 (mk 1.0e-40))))
+         (xs2 (vec (s/make-se2pose 0.0 0.0 0.0) (s/make-se2pose 1.263349 -0.080378 0.125639)
+                   (s/make-se2pose 1.756642 -0.041449 0.103304) (s/make-se2pose 2.864871 -0.076062 0.15568)
+                   (s/make-se2pose 3.826621 0.2534 -0.215478) (s/make-se2pose 4.833783 0.068637 -0.161957)))
+         (es2 (vec (s/make-se2edge 0 1 m1 (mk 1.0)) (s/make-se2edge 1 2 m1 (mk 1.0e200))
+                   (s/make-se2edge 2 3 m1 (mk 1.0e-160)) (s/make-se2edge 3 4 m1 (mk 1.0e40))
+                   (s/make-se2edge 4 5 m1 (mk 1.0e200)))))
+    (and (ok-chain xs1 es1) (ok-chain xs2 es2))))
+
+;; Builds an n-pose circular ground-truth trajectory shifted so pose 0 sits at the origin.
+(def- loop-truth-fill ((n i64) (radius f64) (i i64) (out (!vec s/Se2Pose))) -> (vec s/Se2Pose)
+  (if (fx>= i n) out
+    (let* ((a (f64* 6.283185307179586 (f64/ (f64 i) (f64 n))))
+           (p (s/make-se2pose (f64- (f64* radius (m/cos a)) radius) (f64* radius (m/sin a))
+                (s/se2-wrap-angle (f64+ a 1.5707963267948966)))))
+      (loop-truth-fill n radius (fx+ i 1) (put out i p)))))
+
+;; Rotates poses past the split index rigidly by phi around the split pose to form a zero-gradient initial guess.
+(def- loop-guess-fill ((ts (vec s/Se2Pose)) (split i64) (phi f64) (c f64) (sn f64) (i i64) (out (!vec s/Se2Pose))) -> (vec s/Se2Pose)
+  (if (fx>= i (len ts)) out
+    (let ((p (at ts i)))
+      (if (fx<= i split)
+        (loop-guess-fill ts split phi c sn (fx+ i 1) (put out i p))
+        (let* ((piv (at ts split)) (dx (f64- (s/se2pose-x p) (s/se2pose-x piv))) (dy (f64- (s/se2pose-y p) (s/se2pose-y piv)))
+               (q (s/make-se2pose (f64+ (s/se2pose-x piv) (f64- (f64* c dx) (f64* sn dy)))
+                    (f64+ (s/se2pose-y piv) (f64+ (f64* sn dx) (f64* c dy)))
+                    (s/se2-wrap-angle (f64+ (s/se2pose-theta p) phi)))))
+          (loop-guess-fill ts split phi c sn (fx+ i 1) (put out i q)))))))
+
+;; Builds exact cyclic odometry and loop-closure edges with uniform diagonal information w*I.
+(def- loop-edges-fill ((ts (vec s/Se2Pose)) (info f64-vec) (i i64) (out (!vec s/Se2Edge))) -> (r/Result (vec s/Se2Edge) str)
+  (if (fx>= i (len ts)) (r/Ok out)
+    (let* ((n (len ts)) (j (if (fx= (fx+ i 1) n) 0 (fx+ i 1))))
+      (match (s/se2-relative (at ts i) (at ts j))
+        ((r/Err e) (r/Err e))
+        ((r/Ok z) (loop-edges-fill ts info (fx+ i 1) (put out i (s/make-se2edge i j z info))))))))
+
+;; Computes the largest coordinate or wrapped-heading error across all poses in a loop trajectory.
+(def- loop-max-err ((ps (vec s/Se2Pose)) (ts (vec s/Se2Pose)) (i i64) (best f64)) -> f64
+  (if (fx>= i (len ts)) best
+    (let* ((a (at ps i)) (b (at ts i))
+           (dx (f64- (s/se2pose-x a) (s/se2pose-x b))) (ax (if (f64< dx 0.0) (f64- 0.0 dx) dx))
+           (dy (f64- (s/se2pose-y a) (s/se2pose-y b))) (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+           (dt (s/se2-wrap-angle (f64- (s/se2pose-theta a) (s/se2pose-theta b))))
+           (at0 (if (f64< dt 0.0) (f64- 0.0 dt) dt))
+           (m0 (if (f64> ax ay) ax ay)) (m1 (if (f64> m0 at0) m0 at0)))
+      (loop-max-err ps ts (fx+ i 1) (if (f64> m1 best) m1 best)))))
+
+;; Checks a rigid-tail extreme-Omega loop against both pose-error and unit-weight chi2 ceilings.
+(def- rigid-loop-ok? ((o s/SlamLimits) (n i64) (split i64) (w f64) (opts s/GraphOpts) (err-cap f64) (chi2-cap f64)) -> bool
+  (let* ((z0 (s/make-se2pose 0.0 0.0 0.0)) (ts (loop-truth-fill n 100.0 0 (vec-make n z0)))
+         (xs (loop-guess-fill ts split 1.0 (m/cos 1.0) (m/sin 1.0) 0 (vec-make n z0)))
+         (info (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w)))
+         (unit (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))))
+    (match (loop-edges-fill ts info 0 (vec-make n (s/make-se2edge 0 1 z0 info)))
+      ((r/Err _) nil)
+      ((r/Ok es)
+       (match (loop-edges-fill ts unit 0 (vec-make n (s/make-se2edge 0 1 z0 unit)))
+         ((r/Err _) nil)
+         ((r/Ok ues)
+          (match (s/slam-graph-optimize o xs es opts)
+            ((r/Err _) nil)
+            ((r/Ok res)
+             (let ((ps (s/slamresult-poses res)))
+               (match (s/slam-graph-chi2 o ps ues)
+                 ((r/Err _) nil)
+                 ((r/Ok c2)
+                  (and (not (f64> (loop-max-err ps ts 0 0.0) err-cap))
+                       (not (f64> c2 chi2-cap))))))))))))))
+
+;; Checks a 12-pose rigid-tail loop at Omega=1e120 with loose pcg-rtol=1e-6 converges cleanly instead of stalling.
+(def- extreme-graph-inexact-loop ((o s/SlamLimits)) -> bool
+  (and (rigid-loop-ok? o 12 3 1.0e120 (s/make-graphopts 10 200 1.0e-4 0.0 1.0e-6) 1.0e-11 1.0e-22)
+       (rigid-loop-ok? o 12 3 1.0e120 (s/make-graphopts 50 200 1.0e-4 0.0 1.0e-6) 1.0e-14 1.0e-28)))
+
+;; Checks 400-pose rigid-tail loops under default options at Omega=1e120 and 1e200 reach low chi2 without stalling.
+(def- extreme-graph-default-loop ((o s/SlamLimits)) -> bool
+  (and (rigid-loop-ok? o 400 200 1.0e120 (s/slam-graph-default-options) 5.0 2.5e-5)
+       (rigid-loop-ok? o 400 200 1.0e200 (s/slam-graph-default-options) 5.0 2.5e-5)))
+
+;; Verifies extreme-scale graph PCG, RMSE, PF covariance, and RTS smoothing regressions.
+(def- scale-regressions ((o s/SlamLimits)) -> bool
+  (and (extreme-graph-one o 1.0e-160) (extreme-graph-one o 1.0e-200) (extreme-graph-one o 1.0e-300)
+       (extreme-graph-one o 1.0e200) (extreme-graph-one o 1.0e300) (extreme-graph-het o)
+       (extreme-graph-chain-guard o) (extreme-graph-inexact-loop o) (extreme-graph-default-loop o)
+       (extreme-rmse o 1.0e200) (extreme-rmse o 1.0e-200) (extreme-rmse o 1.0e-160)
+       (extreme-pf-cov o) (extreme-rts o)))
+
+;; Reports each failing case independently to distinguish the original failure modes.
+(def- result-label ((pass bool)) -> str (if pass "PASS" "FAIL"))
+
+;; Runs every regression before raising if any numerical contract was violated.
+(def main () -> str
+  (let* ((o (s/slam-default-limits)) (h1 (canonical-sigma o)) (m2 (ess-range o)) (m3 (scaled-graph o))
+         (rmse (finite-heading o)) (whiten (whitened-innovation o)) (sc (scale-regressions o))
+         (summary (cat "H1=" (result-label h1) " M2=" (result-label m2) " M3=" (result-label m3)
+                       " RMSE=" (result-label rmse) " WHITEN=" (result-label whiten) " SCALE=" (result-label sc))))
+    (if (and h1 m2 m3 rmse whiten sc) (cat "SLAM_REVIEW_OK " summary) (error (cat "SLAM_REVIEW_FAIL " summary)))))

@@ -1,0 +1,97 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Bugs #2 and #5 regression: subtag-exact struct predicates, match patterns, flow narrowing, and pvec return guards.
+(struct Rf2 (x f64) (y f64))
+(struct Ri2 (a i64) (b i64))
+(struct Ri4 (a i64) (b i64) (c i64) (d i64))
+(struct Box2 (a i64) (b str))
+
+;; Dynamic identity helper preventing static folding of forged vectors.
+(def dyn-id ((x any)) -> any x)
+
+;; Captures ok-value vs err tag for parity comparison.
+(def ok-err ((th (fn () any))) -> any !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))
+
+;; Flow-sensitively narrowed Rf2 predicate guard; must never trap on forged plain vectors.
+(def safe-rf-x ((v any)) -> f64
+  (if (Rf2-p v) (Rf2-x v) -99.0))
+
+;; Flow-sensitively narrowed Ri2 predicate guard; must never trap on forged plain vectors.
+(def safe-ri-a ((v any)) -> i64
+  (if (Ri2-p v) (Ri2-a v) -99))
+
+;; Pattern match over raw f64 struct; forged plain vectors must fall through to wildcard.
+(def match-rf ((v any)) -> f64
+  (match v
+    ((Rf2 x y) (f64+ x y))
+    (_ -1.0)))
+
+;; Pattern match over raw i64 struct; forged plain vectors must fall through to wildcard.
+(def match-ri ((v any)) -> i64
+  (match v
+    ((Ri2 a b) (+ a b))
+    (_ -1)))
+
+;; Pattern match over boxed struct; genuine raw structs must not match.
+(def match-box ((v any)) -> i64
+  (match v
+    ((Box2 a _) a)
+    (_ -1)))
+
+;; Return-typed pvec helper checking plain subtag-104 rejection of raw structs and forged vecs.
+(def ret-pvec ((x any)) -> (pvec i64)
+  (dyn-id x))
+
+;; Verifies subtag-exact struct predicates, match narrowing, vec-set widening, and pvec return guards. Every
+;; `vec-set` goes through `dyn-id`: Wave-T12 seals writes into a statically typed struct or ADT value.
+(def main () -> any !try
+  (let* ((rf (make-Rf2 1.5 2.5))
+         (ri (make-Ri2 10 20))
+         (r4 (make-Ri4 1 2 3 4))
+         (bx (make-Box2 7 "ok"))
+         (forge-rf-ok (dyn-id (vec '__struct_rf2 1.5 2.5)))
+         (forge-rf-bad (dyn-id (vec '__struct_rf2 "oops" 2.5)))
+         (forge-ri-ok (dyn-id (vec '__struct_ri2 10 20)))
+         (forge-ri-bad (dyn-id (vec '__struct_ri2 "oops" 20)))
+         (widened-rf (vec-set (dyn-id rf) 1 "w"))
+         (widened-ri (vec-set (dyn-id ri) 1 "w"))
+         (kept-rf (vec-set (dyn-id rf) 1 9.5))
+         (kept-ri (vec-set (dyn-id ri) 1 30))
+         (pv (pvec-push (pvec-empty) 42))
+         (forge-pv (dyn-id (vec '__pvec 0 5 nil (vec 1 2)))))
+    (list
+      ;; Predicates accept real raw/boxed structs and reject forged plain vectors.
+      (Rf2-p rf)
+      (Rf2-p kept-rf)
+      (Rf2-p forge-rf-ok)
+      (Rf2-p forge-rf-bad)
+      (Rf2-p widened-rf)
+      (Ri2-p ri)
+      (Ri2-p kept-ri)
+      (Ri2-p forge-ri-ok)
+      (Ri2-p forge-ri-bad)
+      (Ri2-p widened-ri)
+      (Box2-p bx)
+      (Box2-p rf)
+      (Box2-p ri)
+      ;; Narrowed helpers never crash on forged plain vectors.
+      (ok-err (lambda () (safe-rf-x rf)))
+      (ok-err (lambda () (safe-rf-x forge-rf-ok)))
+      (ok-err (lambda () (safe-rf-x forge-rf-bad)))
+      (ok-err (lambda () (safe-ri-a ri)))
+      (ok-err (lambda () (safe-ri-a forge-ri-ok)))
+      (ok-err (lambda () (safe-ri-a forge-ri-bad)))
+      ;; Match patterns reject forged plain vectors and match genuine structs.
+      (match-rf rf)
+      (match-rf forge-rf-ok)
+      (match-rf forge-rf-bad)
+      (match-ri ri)
+      (match-ri forge-ri-ok)
+      (match-ri forge-ri-bad)
+      (match-box bx)
+      (match-box rf)
+      ;; pvec return guard accepts genuine pvec and rejects 4-field raw struct and forged pvec.
+      (ok-err (lambda () (pvec-len (ret-pvec pv))))
+      (ok-err (lambda () (ret-pvec r4)))
+      (ok-err (lambda () (ret-pvec forge-pv))))))

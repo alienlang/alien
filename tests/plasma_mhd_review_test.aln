@@ -1,0 +1,140 @@
+;;; Follow-up numerical witnesses. Each expected value comes from an independent limit or dielectric.
+(import result :as r)
+(import plasma_orbit :as o)
+(import plasma_disp :as d)
+
+;; Build a packed state or field without repeating the construction syntax.
+(defmacro fv (&rest x) `(f64-vec-from-list (list ,@x)))
+
+;; Read the fixed positions of a successfully validated packed result.
+(defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+;; Absolute difference with an ordered comparison, so NaN cannot pass.
+(def- near? ((actual f64) (expected f64) (tol f64)) -> bool
+  (let ((e (f64- actual expected))) (and (f64< e tol) (f64< (f64- 0.0 e) tol))))
+
+;; Z'(z) = 1/z^2 + O(1/z^4); both components remain representable below the real axis.
+(def- lower-tail? () -> bool
+  (match (d/plasma-z-deriv 100000000.0 -1.0)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (near? (lane v 0) 1.0e-16 3.0e-31) (near? (lane v 1) 2.0e-24 8.0e-39)))))
+
+;; A SciPy two-Maxwellian root, solved in omega/(k*omega_pi) units to avoid an ill-scaled reference.
+(def- ion? () -> bool
+  (match (d/plasma-landau-ion-acoustic 0.001 0.02 0.0005446170215)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (near? (lane v 0) 0.001030574318731608 4.0e-16)
+                 (near? (lane v 1) -1.4576633520346472e-5 1.0e-17)))))
+
+;; A neutral particle's momentum is unchanged, even when E/c is not representable.
+(def- neutral? () -> bool
+  (match (o/plasma-particle 1.0 0.0 1.0e-300)
+    ((r/Err _) nil)
+    ((r/Ok p)
+     (let ((s (fv 0.0 0.0 0.0 1.0 0.0 0.0)) (eb (fv 1.0e300 0.0 0.0 0.0 0.0 0.0)))
+       (match (o/plasma-vay-push s eb p 1.0)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64= (lane v 3) 1.0) (f64= (lane v 4) 0.0) (f64= (lane v 5) 0.0))))))))
+
+;; Without magnetism the northward momentum increment is exactly q E dt / mc.
+(def- electric? ((p o/PlasmaParticle)) -> bool
+  (match (o/plasma-vay-push (fv 0.0 0.0 0.0 1.0e80 0.0 0.0) (fv 0.0 1.0e80 0.0 0.0 0.0 0.0) p 1.0)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (f64= (lane v 3) 1.0e80) (f64= (lane v 4) 1.0e80) (f64= (lane v 5) 0.0)))))
+
+;; A field and momentum along the same axis exercise the implicit solve but have no magnetic acceleration.
+(def- parallel-vay? ((p o/PlasmaParticle) (u f64) (b f64)) -> bool
+  (match (o/plasma-vay-push (fv 0.0 0.0 0.0 0.0 0.0 u) (fv 0.0 0.0 u 0.0 0.0 b) p 1.0)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (f64= (lane v 3) 0.0) (f64= (lane v 4) 0.0)
+                 (near? (f64/ (lane v 5) u) 2.0 2.0e-15)))))
+
+;; The Cayley angle tends to pi: the perpendicular velocity flips with the first-order transverse correction.
+(def- large-boris? ((p o/PlasmaParticle)) -> bool
+  (match (o/plasma-boris-push (fv 0.0 0.0 0.0 1.0e20 0.0 0.0) (fv 0.0 0.0 0.0 0.0 0.0 2.0e150) p 1.0)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (near? (f64/ (lane v 3) 1.0e20) -1.0 4.0e-16)
+                 (near? (f64/ (lane v 4) 1.0e-130) -2.0 8.0e-16)))))
+
+;; Oblique strong-field Vay pushes against a 200-digit evaluation of Vay's map (E = x, u = (1, -0.5, 0.2)).
+;; Its v cross B kick is orthogonal to tau, so u'.tau must not be formed from the kicked momentum: that dot
+;; cancelled ~|tau| digits and returned |u| near 50 at |B| = 1e18 and garbage on the scaled branches.
+(def- strong-vay? ((p o/PlasmaParticle) (bm f64) (ux f64) (uy f64) (uz f64)) -> bool
+  (let ((eb (fv 1.0 0.0 0.0 (f64* 0.3 bm) (f64* 0.5 bm) (f64* 0.8 bm))))
+    (match (o/plasma-vay-push (fv 0.0 0.0 0.0 1.0 -0.5 0.2) eb p 1.0)
+      ((r/Err _) nil)
+      ((r/Ok v) (and (near? (lane v 3) ux 2.0e-15) (near? (lane v 4) uy 2.0e-15) (near? (lane v 5) uz 2.0e-15))))))
+
+;; The equal-components case rounds to 1 + one ULP in beta squared without the subluminal guard.
+(def- subluminal? ((p o/PlasmaParticle)) -> bool
+  (match (o/plasma-vay-velocity (fv 0.0 0.0 0.0 1.0e12 1.0e12 1.0e12) p)
+    ((r/Err _) nil)
+    ((r/Ok v)
+     (let ((x (lane v 3)) (y (lane v 4)) (z (lane v 5)))
+       (and (f64< (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)) 1.0)
+            (near? x 0.5773502691896258 3.0e-15) (f64= x y) (f64= y z))))))
+
+;; The 75-digit real moment-series root with its first-order resonant imaginary correction is sufficient here:
+;; the missing quadratic correction is O(gamma^2), negligible even compared with a minimum subnormal.
+(def- weak-root? ((k f64) (x f64) (y f64) (tol f64)) -> bool
+  (match (d/plasma-landau-langmuir k)
+    ((r/Err _) nil)
+    ((r/Ok v) (and (near? (lane v 0) x 2.0e-14) (near? (f64/ (lane v 1) y) 1.0 tol)))))
+
+;; High-gamma + strong-B Vay pushes must avoid |v x tau|^2 - |tau|^2 cancellation in both push and trace.
+(def- hi-gamma-vay? ((p o/PlasmaParticle) (u f64) (b f64) (ux f64)) -> bool
+  (let ((s (fv 0.0 0.0 0.0 u 0.0 0.0)) (eb (fv 0.0 0.0 1.0 0.0 0.0 b)))
+    (match (o/plasma-vay-push s eb p 1.0)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (match (o/plasma-vay-trace s (lambda ((x f64) (y f64) (z f64)) -> f64-vec eb) p 1.0 1 (o/plasma-default-limits))
+         ((r/Err _) nil)
+         ((r/Ok tr)
+          (and (near? (f64/ (lane v 3) ux) 1.0 1.0e-14) (f64= (lane v 5) 1.0)
+               (f64= (lane v 3) (lane tr 9)) (f64= (lane v 4) (lane tr 10)) (f64= (lane v 5) (lane tr 11)))))))))
+
+;; Oblique high-gamma Vay pushes must drop the zero u.(v x tau) term and share one v.tau projection.
+(def- oblique-vay? ((p o/PlasmaParticle) (s f64-vec) (eb f64-vec) (ux f64) (uy f64) (uz f64)) -> bool
+  (match (o/plasma-vay-push s eb p 1.0)
+    ((r/Err _) nil)
+    ((r/Ok v)
+     (match (o/plasma-vay-trace s (lambda ((x f64) (y f64) (z f64)) -> f64-vec eb) p 1.0 1 (o/plasma-default-limits))
+       ((r/Err _) nil)
+       ((r/Ok tr)
+        (and (near? (f64/ (lane v 3) ux) 1.0 1.0e-14) (near? (f64/ (lane v 4) uy) 1.0 1.0e-14)
+             (near? (f64/ (lane v 5) uz) 1.0 1.0e-14)
+             (f64= (lane v 3) (lane tr 9)) (f64= (lane v 4) (lane tr 10)) (f64= (lane v 5) (lane tr 11))))))))
+
+;; Show every individual witness on red and green; no early exit can conceal a failure behind another.
+(def main () -> str
+  (match (o/plasma-particle 1.0 1.0 1.0)
+    ((r/Err e) e)
+    ((r/Ok p)
+     (let* ((a (lower-tail?)) (b (ion?)) (c (neutral?)) (e (electric? p))
+            (f (parallel-vay? p 1.0e80 1.0e80)) (g (parallel-vay? p 1.0 1.0e200))
+            (h (large-boris? p)) (i (subluminal? p))
+            (j (weak-root? 0.03 1.0013515254970236 -2.7436791069062654e-238 2.0e-10))
+            (k (weak-root? 0.026 1.0010148596838282 -4.743016e-318 0.005))
+            (l (and (strong-vay? p 1.0e8 -0.8735531932507983 0.9283141280037975 0.3848861174666759)
+                    (strong-vay? p 1.0e18 -0.8735531727752988 0.9283142178858264 0.3848860536120956)
+                    (strong-vay? p 1.0e75 -0.8735531727752989 0.9283142178858264 0.3848860536120955)))
+            (m (and (hi-gamma-vay? p 1.0e6 1.0e50 -1414213.562373095)
+                    (hi-gamma-vay? p 1.0e8 1.0e20 -141421353.40888268)
+                    (hi-gamma-vay? p 1.0e8 1.0e50 -141421356.23730952)
+                    (hi-gamma-vay? p 1.0e8 1.0e150 -141421356.23730952)))
+            (n (and (oblique-vay? p (fv 0.0 0.0 0.0 6.0e13 8.0e13 0.0) (fv 0.0 0.0 1.0 0.0 0.0 2.0e28)
+                      -71352426900161.19 -95136569200219.25 1.0)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 -2.13916e14 4.77508e14 0.0)
+                      (fv 0.0 0.0 0.62758 0.0 0.0 8.0407e29)
+                      239105756845424.34 -533737129245797.62 0.62758)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 6.10259e14 6.91411e13 -5.19682e14)
+                      (fv -1.37 0.87 -0.26 -6.8e145 -1.36e146 -9.8e145)
+                      -610375510157689.38 -69374120315365.67 519514088302169.5)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 1.8e15 2.4e15 0.0) (fv 0.0 0.0 1.0 0.0 0.0 1.0e60)
+                      -2545584412271571.0 -3394112549695428.0 1.0)))
+            (result (cat "tail=" (str a) " ion=" (str b) " neutral=" (str c) " electric=" (str e)
+                      " scaled-u=" (str f) " scaled-B=" (str g) " cayley=" (str h) " subluminal=" (str i)
+                      " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l)
+                      " hi-gamma-vay=" (str m) " oblique-vay=" (str n))))
+       (if (and a b c e f g h i j k l m n) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
+         (cat "PLASMA_REVIEW_FAIL " result))))))

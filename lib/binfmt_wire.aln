@@ -1,0 +1,551 @@
+;;; lib/binfmt_wire.aln -- Shared pure binary readers, BinfmtLimits, StrPool, LEB128, and sorting for binfmt
+;;;
+;;; Macro-free, 100% pure (`--caps none --strict-types`) internal wire foundation shared by elf, macho,
+;;; pe, dwarf_line, and binfmt. Every reader validates extents before access, interns repeated strings
+;;; under a cumulative byte budget, and never raises.
+
+(module binfmt_wire
+  (import result :as r)
+  (export BinfmtLimits make-binfmtlimits binfmtlimits-p
+          binfmtlimits-max-phdrs binfmtlimits-max-shdrs binfmtlimits-max-syms binfmtlimits-max-relas
+          binfmtlimits-max-cmds binfmtlimits-max-line-rows binfmtlimits-max-str-len binfmtlimits-max-imports
+          binfmtlimits-max-str-bytes binfmtlimits-max-work
+          binfmt-default-limits binfmt-limits
+          binfmtlimits-with-max-phdrs binfmtlimits-with-max-shdrs binfmtlimits-with-max-syms
+          binfmtlimits-with-max-relas binfmtlimits-with-max-cmds binfmtlimits-with-max-line-rows
+          binfmtlimits-with-max-str-len binfmtlimits-with-max-imports
+          binfmtlimits-with-max-str-bytes binfmtlimits-with-max-work
+          StrPool make-strpool strpool-p strpool-cache strpool-rem-bytes
+          strpool-new strpool-reset-cache strpool-charge
+          strpool-read-cstr strpool-read-cstr-file strpool-read-cstr-at
+          fits? table-fits? align-up
+          u16-at u32-at i32-at u64-at i64-at u64-fit-at u64-from-limbs i64-from-limbs
+          find-nul-bounded read-cstr read-cstr-at read-fixed-cstr
+          read-uleb128 read-uleb128-u32 read-sleb128
+          bytes-to-hex int-to-hex format-uuid
+          list-to-vec sort-list)
+
+  ;; ---------------------------------------------------------------------------
+  ;; BinfmtLimits: strict resource caps enforced before allocation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resource limits enforced before allocating tables across ELF, Mach-O, PE/COFF, and DWARF parsers.
+  (struct BinfmtLimits
+    (max-phdrs i64)
+    (max-shdrs i64)
+    (max-syms i64)
+    (max-relas i64)
+    (max-cmds i64)
+    (max-line-rows i64)
+    (max-str-len i64)
+    (max-imports i64)
+    (max-str-bytes i64)
+    (max-work i64))
+
+  ;; Clamp any exact integer (BigInt included) into [0, hi] without raising; non-integers map to 0.
+  (def- (clamp-cap a) ((x a) (hi i64)) -> i64
+    (if (and (numberp x) (not (f64p x)))
+      (let ((v (f64 x)))
+        (cond
+          ((f64> v (f64 hi)) hi)
+          ((f64> v 0.0) (f64->int v))
+          (t 0)))
+      0))
+
+  ;; Default security limits: 1024 phdrs, 65536 shdrs, 524288 syms/relas, 4096 cmds, 2M line rows,
+  ;; 16 KiB single string, 65536 imports, 16 MiB total decoded string bytes, and 4M header work units.
+  (def binfmt-default-limits () -> BinfmtLimits
+    (make-binfmtlimits 1024 65536 524288 524288 4096 2097152 16384 65536 16777216 4000000))
+
+  ;; Construct BinfmtLimits with each field safely clamped to its hard ceiling (default 16 MiB string bytes, 4M work).
+  (def (binfmt-limits a b c d e f g h)
+       ((max-phdrs a) (max-shdrs b) (max-syms c) (max-relas d)
+        (max-cmds e) (max-line-rows f) (max-str-len g) (max-imports h)) -> BinfmtLimits
+    (make-binfmtlimits
+      (clamp-cap max-phdrs 65536)
+      (clamp-cap max-shdrs 262144)
+      (clamp-cap max-syms 4194304)
+      (clamp-cap max-relas 4194304)
+      (clamp-cap max-cmds 65536)
+      (clamp-cap max-line-rows 16777216)
+      (clamp-cap max-str-len 1048576)
+      (clamp-cap max-imports 1048576)
+      16777216
+      4000000))
+
+  ;; Return a copy of lim with max-phdrs updated and clamped.
+  (def (binfmtlimits-with-max-phdrs a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (binfmtlimits-with-max-phdrs-raw lim (clamp-cap v 65536)))
+
+  ;; Internal setter for max-phdrs.
+  (def- binfmtlimits-with-max-phdrs-raw ((lim BinfmtLimits) (v i64)) -> BinfmtLimits
+    (make-binfmtlimits v (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-shdrs updated and clamped.
+  (def (binfmtlimits-with-max-shdrs a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (clamp-cap v 262144) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-syms updated and clamped.
+  (def (binfmtlimits-with-max-syms a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (clamp-cap v 4194304)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-relas updated and clamped.
+  (def (binfmtlimits-with-max-relas a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (clamp-cap v 4194304) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-cmds updated and clamped.
+  (def (binfmtlimits-with-max-cmds a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (clamp-cap v 65536) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-line-rows updated and clamped.
+  (def (binfmtlimits-with-max-line-rows a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (clamp-cap v 16777216)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-str-len updated and clamped.
+  (def (binfmtlimits-with-max-str-len a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (clamp-cap v 1048576) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-imports updated and clamped.
+  (def (binfmtlimits-with-max-imports a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (clamp-cap v 1048576)
+      (binfmtlimits-max-str-bytes lim) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-str-bytes updated and clamped (hard ceiling 256 MiB).
+  (def (binfmtlimits-with-max-str-bytes a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (clamp-cap v 268435456) (binfmtlimits-max-work lim)))
+
+  ;; Return a copy of lim with max-work updated and clamped (hard ceiling 32M units).
+  (def (binfmtlimits-with-max-work a) ((lim BinfmtLimits) (v a)) -> BinfmtLimits
+    (make-binfmtlimits (binfmtlimits-max-phdrs lim) (binfmtlimits-max-shdrs lim) (binfmtlimits-max-syms lim)
+      (binfmtlimits-max-relas lim) (binfmtlimits-max-cmds lim) (binfmtlimits-max-line-rows lim)
+      (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
+      (binfmtlimits-max-str-bytes lim) (clamp-cap v 33554432)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Overflow-safe extent and table bounds helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when [start, start + size) lies within [0, end] without fixnum addition overflow.
+  (def fits? ((start i64) (size i64) (end i64)) -> bool
+    (and (fx>= start 0) (fx>= size 0) (fx<= start end) (fx<= size (fx- end start))))
+
+  ;; True when count records of entsize bytes starting at off fit within [0, end] without multiplication overflow.
+  (def table-fits? ((off i64) (count i64) (entsize i64) (end i64)) -> bool
+    (cond
+      ((or (fx< off 0) (fx< count 0) (fx<= entsize 0) (fx> off end)) nil)
+      ((fx= count 0) t)
+      (t (fx<= count (fx/ (fx- end off) entsize)))))
+
+  ;; Round non-negative n up to a multiple of positive power-of-two a, or -1 if it would exceed cap.
+  (def align-up ((n i64) (a i64) (cap i64)) -> i64
+    (if (or (fx< n 0) (fx<= a 0) (fx> n cap))
+      -1
+      (let ((rem (fxand n (fx- a 1))))
+        (if (fx= rem 0)
+          n
+          (let ((pad (fx- a rem)))
+            (if (fx> pad (fx- cap n)) -1 (fx+ n pad)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Endianness-aware unaligned word readers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unsigned 16-bit integer at off (caller has verified fits? off 2 len).
+  (def u16-at ((s str) (off i64) (be bool)) -> i64
+    (if be (bytes-u16be-at s off) (bytes-u16-at s off)))
+
+  ;; Unsigned 32-bit integer at off (caller has verified fits? off 4 len).
+  (def u32-at ((s str) (off i64) (be bool)) -> i64
+    (if be (bytes-u32be-at s off) (bytes-u32-at s off)))
+
+  ;; Signed 32-bit integer at off as a fixnum in [-2^31, 2^31 - 1].
+  (def i32-at ((s str) (off i64) (be bool)) -> i64
+    (let ((v (u32-at s off be)))
+      (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+  ;; Combine unsigned 32-bit low and high limbs into an exact unsigned 64-bit integer (fixnum below 2^60).
+  (def u64-from-limbs ((lo i64) (hi i64)) -> int
+    (if (fx< hi 268435456)
+      (fxor (fxshl hi 32) lo)
+      (+ (* hi 4294967296) lo)))
+
+  ;; Combine two's-complement 32-bit low and high limbs into an exact signed 64-bit integer (fixnum inside [-2^60, 2^60)).
+  (def i64-from-limbs ((lo i64) (hi i64)) -> int
+    (cond
+      ((fx< hi 268435456) (fxor (fxshl hi 32) lo))
+      ((fx>= hi 4026531840) (fx+ (fxshl (fx- hi 4294967296) 32) lo))
+      ((fx< hi 2147483648) (+ (* hi 4294967296) lo))
+      (t (- (+ (* hi 4294967296) lo) 18446744073709551616))))
+
+  ;; Exact unsigned 64-bit integer at off (caller has verified fits? off 8 len).
+  (def u64-at ((s str) (off i64) (be bool)) -> int
+    (if be
+      (u64-from-limbs (bytes-u32be-at s (fx+ off 4)) (bytes-u32be-at s off))
+      (u64-from-limbs (bytes-u32-at s off) (bytes-u32-at s (fx+ off 4)))))
+
+  ;; Exact signed 64-bit integer at off (caller has verified fits? off 8 len).
+  (def i64-at ((s str) (off i64) (be bool)) -> int
+    (if be
+      (i64-from-limbs (bytes-u32be-at s (fx+ off 4)) (bytes-u32be-at s off))
+      (i64-from-limbs (bytes-u32-at s off) (bytes-u32-at s (fx+ off 4)))))
+
+  ;; Unsigned 64-bit integer at off when it fits a non-negative 60-bit fixnum (for file offsets/sizes), else -1.
+  (def u64-fit-at ((s str) (off i64) (be bool)) -> i64
+    (let ((lo (if be (bytes-u32be-at s (fx+ off 4)) (bytes-u32-at s off)))
+          (hi (if be (bytes-u32be-at s off) (bytes-u32-at s (fx+ off 4)))))
+      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast 7-byte SWAR bounded NUL-terminated string readers & interned StrPool
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte-by-byte fallback for the tail of a NUL search within [p, end).
+  (def- find-nul-byte ((s str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx>= p end) -1)
+      ((fx= (byte s p) 0) p)
+      (t (find-nul-byte s (fx+ p 1) end))))
+
+  ;; 7-byte SWAR zero-byte scan via bytes-u56-at within [p, end).
+  (def- find-nul-swar ((s str) (p i64) (end i64)) -> i64
+    (if (fx> (fx- end p) 6)
+      (let* ((w (bytes-u56-at s p))
+             (m (fxand (fxand (fx- w 282578800148737) (fxxor w -1)) 36170086419038336)))
+        (if (fx= m 0)
+          (find-nul-swar s (fx+ p 7) end)
+          (find-nul-byte s p (fx+ p 7))))
+      (find-nul-byte s p end)))
+
+  ;; Index of the first NUL byte in s[start..min(limit, len(s))), or -1 if absent.
+  (def find-nul-bounded ((s str) (start i64) (limit i64)) -> i64
+    (let* ((n (len s))
+           (end (if (fx> limit n) n limit)))
+      (if (or (fx< start 0) (fx>= start end))
+        -1
+        (find-nul-swar s start end))))
+
+  ;; Per-table offset->string interning cache paired with a cumulative decoded-byte budget.
+  (struct StrPool (cache (map i64 str)) (rem-bytes i64))
+
+  ;; Create a fresh StrPool with an empty cache and max-bytes materialization budget.
+  (def strpool-new ((max-bytes i64)) -> StrPool
+    (make-strpool (map) (if (fx< max-bytes 0) 0 max-bytes)))
+
+  ;; Clear the offset cache when moving to a different string table while preserving remaining byte budget.
+  (def strpool-reset-cache ((pool StrPool)) -> StrPool
+    (make-strpool (map) (strpool-rem-bytes pool)))
+
+  ;; Deduct nbytes from pool's remaining materialization budget before allocating a derived string or buffer.
+  (def strpool-charge ((pool StrPool) (nbytes i64)) -> (r/Result StrPool str)
+    (cond
+      ((fx<= nbytes 0) (r/Ok pool))
+      ((fx> nbytes (strpool-rem-bytes pool)) (r/Err "binfmt: decoded string bytes exceed limit"))
+      (t (r/Ok (make-strpool (strpool-cache pool) (fx- (strpool-rem-bytes pool) nbytes))))))
+
+  ;; Read and intern a NUL-terminated string at tbl-off + str-off within [tbl-off, tbl-end), charging budget on misses.
+  (def strpool-read-cstr ((pool StrPool) (s str) (tbl-off i64) (tbl-end i64) (str-off i64) (max-len i64))
+    -> (r/Result (pair str StrPool) str)
+    (if (or (fx< tbl-off 0) (fx< tbl-end tbl-off) (fx> tbl-end (len s))
+            (fx< str-off 0) (fx>= str-off (fx- tbl-end tbl-off)))
+      (r/Err "binfmt: string table offset out of bounds")
+      (let ((start (fx+ tbl-off str-off)))
+        (if (fx= (byte s start) 0)
+          (r/Ok (cons "" pool))
+          (let ((hit (get (strpool-cache pool) str-off)))
+            (if (not (null hit))
+              (r/Ok (cons hit pool))
+              (let* ((room (fx- tbl-end start))
+                     (lim (if (fx> room (fx+ max-len 1)) (fx+ start (fx+ max-len 1)) tbl-end))
+                     (nul (find-nul-bounded s start lim)))
+                (if (fx< nul 0)
+                  (r/Err "binfmt: unterminated or oversized string table entry")
+                  (let ((slen (fx- nul start))
+                        (rem (strpool-rem-bytes pool)))
+                    (if (fx> slen rem)
+                      (r/Err "binfmt: decoded string bytes exceed limit")
+                      (let ((st (sub s start nul)))
+                        (r/Ok (cons st (make-strpool (put (strpool-cache pool) str-off st) (fx- rem slen)))))))))))))))
+
+  ;; Read and intern a NUL-terminated string keyed by absolute file offset off within [off, end).
+  (def strpool-read-cstr-file ((pool StrPool) (s str) (off i64) (end i64) (max-len i64)) -> (r/Result (pair str StrPool) str)
+    (cond
+      ((or (fx< off 0) (fx>= off end) (fx> end (len s)))
+       (r/Err "binfmt: string offset out of bounds"))
+      ((fx= (byte s off) 0) (r/Ok (cons "" pool)))
+      (t
+       (let ((hit (get (strpool-cache pool) off)))
+         (if (not (null hit))
+           (r/Ok (cons hit pool))
+           (let* ((room (fx- end off))
+                  (lim (if (fx> room (fx+ max-len 1)) (fx+ off (fx+ max-len 1)) end))
+                  (nul (find-nul-bounded s off lim)))
+             (if (fx< nul 0)
+               (r/Err "binfmt: unterminated or oversized c-string")
+               (let ((slen (fx- nul off))
+                     (rem (strpool-rem-bytes pool)))
+                 (if (fx> slen rem)
+                   (r/Err "binfmt: decoded string bytes exceed limit")
+                   (let ((st (sub s off nul)))
+                     (r/Ok (cons st (make-strpool (put (strpool-cache pool) off st) (fx- rem slen))))))))))))))
+
+  ;; Read an inline NUL-terminated string at off within [off, end), charging pool's budget and returning #(str next pool).
+  (def strpool-read-cstr-at ((pool StrPool) (s str) (off i64) (end i64) (max-len i64)) -> (r/Result (tuple str i64 StrPool) str)
+    (cond
+      ((or (fx< off 0) (fx>= off end) (fx> end (len s)))
+       (r/Err "binfmt: string offset out of bounds"))
+      ((fx= (byte s off) 0) (r/Ok (vec "" (fx+ off 1) pool)))
+      (t
+       (let* ((room (fx- end off))
+              (lim (if (fx> room (fx+ max-len 1)) (fx+ off (fx+ max-len 1)) end))
+              (nul (find-nul-bounded s off lim)))
+         (if (fx< nul 0)
+           (r/Err "binfmt: unterminated or oversized c-string")
+           (let ((slen (fx- nul off))
+                 (rem (strpool-rem-bytes pool)))
+             (if (fx> slen rem)
+               (r/Err "binfmt: decoded string bytes exceed limit")
+               (r/Ok (vec (sub s off nul) (fx+ nul 1) (make-strpool (strpool-cache pool) (fx- rem slen)))))))))))
+
+  ;; Read a NUL-terminated string at tbl-off + str-off within [tbl-off, tbl-end), bounded to max-len bytes.
+  (def read-cstr ((s str) (tbl-off i64) (tbl-end i64) (str-off i64) (max-len i64)) -> (r/Result str str)
+    (if (or (fx< tbl-off 0) (fx< tbl-end tbl-off) (fx> tbl-end (len s))
+            (fx< str-off 0) (fx>= str-off (fx- tbl-end tbl-off)))
+      (r/Err "binfmt: string table offset out of bounds")
+      (let* ((start (fx+ tbl-off str-off))
+             (room (fx- tbl-end start))
+             (lim (if (fx> room (fx+ max-len 1)) (fx+ start (fx+ max-len 1)) tbl-end))
+             (nul (find-nul-bounded s start lim)))
+        (if (fx< nul 0)
+          (r/Err "binfmt: unterminated or oversized string table entry")
+          (r/Ok (sub s start nul))))))
+
+  ;; Read a NUL-terminated string starting at off within [off, end), returning (string . next-off-after-nul).
+  (def read-cstr-at ((s str) (off i64) (end i64) (max-len i64)) -> (r/Result (pair str i64) str)
+    (if (or (fx< off 0) (fx>= off end) (fx> end (len s)))
+      (r/Err "binfmt: string offset out of bounds")
+      (let* ((room (fx- end off))
+             (lim (if (fx> room (fx+ max-len 1)) (fx+ off (fx+ max-len 1)) end))
+             (nul (find-nul-bounded s off lim)))
+        (if (fx< nul 0)
+          (r/Err "binfmt: unterminated or oversized c-string")
+          (r/Ok (cons (sub s off nul) (fx+ nul 1)))))))
+
+  ;; Read a fixed-width NUL-padded ASCII/byte field of width bytes at off, stopping at the first NUL.
+  (def read-fixed-cstr ((s str) (off i64) (width i64)) -> str
+    (if (not (fits? off width (len s)))
+      ""
+      (let* ((end (fx+ off width))
+             (nul (find-nul-bounded s off end)))
+        (sub s off (if (fx< nul 0) end nul)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checked ULEB128 and SLEB128 decoders (bounded to 64-bit, zero raises)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulate ULEB128 into two unsigned 32-bit limbs with strict shift and overflow bounds.
+  (def- uleb-loop ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (r/Result (pair int i64) str)
+    (if (fx>= p end)
+      (r/Err "binfmt: truncated uleb128")
+      (let* ((b (byte s p))
+             (d (fxand b 127))
+             (np (fx+ p 1)))
+        (cond
+          ((fx> shift 63) (r/Err "binfmt: uleb128 exceeds 64 bits"))
+          ((and (fx= shift 63) (fx> b 1)) (r/Err "binfmt: uleb128 overflows u64"))
+          (t
+           (let* ((l (if (fx< shift 32) (fxor lo (fxand (fxshl d shift) 4294967295)) lo))
+                  (h (cond
+                       ((fx< shift 25) hi)
+                       ((fx< shift 32) (fxor hi (fxshr d (fx- 32 shift))))
+                       (t (fxor hi (fxand (fxshl d (fx- shift 32)) 4294967295))))))
+             (if (fx< b 128)
+               (r/Ok (cons (u64-from-limbs l h) np))
+               (uleb-loop s np end (fx+ shift 7) l h))))))))
+
+  ;; Decode an unsigned 64-bit LEB128 integer at off within [off, end), returning (value . next-off).
+  (def read-uleb128 ((s str) (off i64) (end i64)) -> (r/Result (pair int i64) str)
+    (if (or (fx< off 0) (fx> end (len s)) (fx>= off end))
+      (r/Err "binfmt: truncated uleb128")
+      (uleb-loop s off end 0 0 0)))
+
+  ;; Decode an unsigned 32-bit LEB128 integer at off within [off, end), rejecting values >= 2^32.
+  (def read-uleb128-u32 ((s str) (off i64) (end i64)) -> (r/Result (pair i64 i64) str)
+    (match (read-uleb128 s off end)
+      ((r/Err e) (r/Err e))
+      ((r/Ok pr)
+       (let ((v (car pr)))
+         (if (or (not (fixnump v)) (fx> v 4294967295))
+           (r/Err "binfmt: uleb128 exceeds u32")
+           (r/Ok (cons v (cdr pr))))))))
+
+  ;; Accumulate SLEB128 into two 32-bit limbs with exact 64-bit sign extension and overflow bounds.
+  (def- sleb-loop ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (r/Result (pair int i64) str)
+    (if (fx>= p end)
+      (r/Err "binfmt: truncated sleb128")
+      (let* ((b (byte s p))
+             (d (fxand b 127))
+             (np (fx+ p 1)))
+        (cond
+          ((fx> shift 63) (r/Err "binfmt: sleb128 exceeds 64 bits"))
+          ((and (fx= shift 63) (not (or (fx= b 0) (fx= b 127))))
+           (r/Err "binfmt: sleb128 overflows i64"))
+          (t
+           (let* ((l (if (fx< shift 32) (fxor lo (fxand (fxshl d shift) 4294967295)) lo))
+                  (h (cond
+                       ((fx< shift 25) hi)
+                       ((fx< shift 32) (fxor hi (fxshr d (fx- 32 shift))))
+                       (t (fxor hi (fxand (fxshl d (fx- shift 32)) 4294967295))))))
+             (if (fx>= b 128)
+               (sleb-loop s np end (fx+ shift 7) l h)
+               (let* ((nsh (fx+ shift 7))
+                      (neg (not (fx= (fxand b 64) 0)))
+                      (l2 (if (and neg (fx< nsh 32))
+                            (fxor l (fxand (fxshl 4294967295 nsh) 4294967295))
+                            l))
+                      (h2 (cond
+                            ((not neg) h)
+                            ((fx< nsh 32) 4294967295)
+                            ((fx< nsh 64) (fxor h (fxand (fxshl 4294967295 (fx- nsh 32)) 4294967295)))
+                            (t h))))
+                 (r/Ok (cons (i64-from-limbs l2 h2) np))))))))))
+
+  ;; Decode a signed 64-bit LEB128 integer at off within [off, end), returning (value . next-off).
+  (def read-sleb128 ((s str) (off i64) (end i64)) -> (r/Result (pair int i64) str)
+    (if (or (fx< off 0) (fx> end (len s)) (fx>= off end))
+      (r/Err "binfmt: truncated sleb128")
+      (sleb-loop s off end 0 0 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hex and UUID formatters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the ASCII byte for lowercase hex nibble d (0..15).
+  (def- hex-digit ((d i64)) -> i64
+    (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+  ;; Append lowercase hex bytes of s[i..end) to sb.
+  (def- hex-bytes-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-digit (fxshr b 4)))))
+        (hex-bytes-loop s (fx+ i 1) end (strbuf-push-byte! sb1 (hex-digit (fxand b 15)))))))
+
+  ;; Encode n bytes of s starting at off as lowercase hexadecimal.
+  (def bytes-to-hex ((s str) (off i64) (n i64)) -> str
+    (if (or (fx<= n 0) (not (fits? off n (len s))))
+      ""
+      (strbuf-to-str (hex-bytes-loop s off (fx+ off n) (strbuf-new (fx* n 2))))))
+
+  ;; Accumulate lowercase hex digits for a non-negative fixnum.
+  (def- hex-fx-loop ((n i64) (min-d i64) (acc (list i64))) -> (list i64)
+    (if (and (fx= n 0) (fx<= min-d 0))
+      acc
+      (hex-fx-loop (fxshr n 4) (fx- min-d 1) (cons (hex-digit (fxand n 15)) acc))))
+
+  ;; Accumulate lowercase hex digits for an arbitrary non-negative exact integer.
+  (def- hex-big-loop ((n int) (min-d i64) (acc (list i64))) -> (list i64)
+    (if (and (= n 0) (fx<= min-d 0))
+      acc
+      (hex-big-loop (/ n 16) (fx- min-d 1) (cons (hex-digit (int (mod n 16))) acc))))
+
+  ;; Push a list of ASCII bytes into sb.
+  (def- push-byte-list ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-byte-list (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Format an exact integer as lowercase hexadecimal padded to at least min-digits characters (no 0x prefix).
+  (def int-to-hex ((v int) (min-digits i64)) -> str
+    (let* ((md (if (fx< min-digits 1) 1 min-digits))
+           (neg (< v 0))
+           (av (if neg (- 0 v) v))
+           (digs (if (fixnump av)
+                   (hex-fx-loop (int av) md nil)
+                   (hex-big-loop av md nil)))
+           ((sb0 !strbuf) (strbuf-new (fx+ (length digs) (if neg 1 0))))
+           ((sb1 !strbuf) (if neg (strbuf-push-byte! sb0 45) sb0)))
+      (strbuf-to-str (push-byte-list digs sb1))))
+
+  ;; Format 16 bytes at off as canonical lowercase UUID xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.
+  (def format-uuid ((s str) (off i64)) -> str
+    (if (not (fits? off 16 (len s)))
+      ""
+      (cat (bytes-to-hex s off 4) "-"
+           (bytes-to-hex s (fx+ off 4) 2) "-"
+           (bytes-to-hex s (fx+ off 6) 2) "-"
+           (bytes-to-hex s (fx+ off 8) 2) "-"
+           (bytes-to-hex s (fx+ off 10) 6))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generic list->vec conversion and O(N log N) natural-run bottom-up merge sort
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a proper list to a flat vector in one allocation.
+  (def (list-to-vec a) ((xs (list a))) -> (vec a)
+    (apply vec xs))
+
+  ;; Merge two ascending lists under comparator le (<=) in O(|a| + |b|) tail-recursively.
+  (def- (merge-runs a !e) ((xs (list a)) (ys (list a)) (le (fn (a a) bool !e)) (acc (list a))) -> (list a) !e
+    (cond
+      ((null xs) (rev-append acc ys))
+      ((null ys) (rev-append acc xs))
+      ((funcall le (car xs) (car ys))
+       (merge-runs (cdr xs) ys le (cons (car xs) acc)))
+      (t (merge-runs xs (cdr ys) le (cons (car ys) acc)))))
+
+  ;; Prepend elements of reversed prefix acc onto tail.
+  (def- (rev-append a) ((acc (list a)) (tail (list a))) -> (list a)
+    (if (null acc) tail (rev-append (cdr acc) (cons (car acc) tail))))
+
+  ;; Split xs into maximal ascending runs (so already-sorted inputs yield 1 run in O(N)).
+  (def- (split-runs a !e) ((xs (list a)) (le (fn (a a) bool !e)) (cur (list a)) (runs (list (list a))))
+      -> (list (list a)) !e
+    (cond
+      ((null xs) (if (null cur) runs (cons (reverse cur) runs)))
+      ((null cur) (split-runs (cdr xs) le (list (car xs)) runs))
+      ((funcall le (car cur) (car xs))
+       (split-runs (cdr xs) le (cons (car xs) cur) runs))
+      (t (split-runs (cdr xs) le (list (car xs)) (cons (reverse cur) runs)))))
+
+  ;; Pairwise merge one pass over a list of sorted runs.
+  (def- (merge-pass a !e) ((runs (list (list a))) (le (fn (a a) bool !e)) (acc (list (list a)))) -> (list (list a)) !e
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass (cdr (cdr runs)) le (cons (merge-runs (car runs) (car (cdr runs)) le nil) acc)))))
+
+  ;; Repeatedly merge passes until a single sorted list remains, preserving left-to-right stability.
+  (def- (merge-all a !e) ((runs (list (list a))) (le (fn (a a) bool !e))) -> (list a) !e
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all (reverse (merge-pass runs le nil)) le))))
+
+  ;; Stable O(N log N) (O(N) on sorted input) natural-run bottom-up merge sort on lists.
+  (def (sort-list a !e) ((xs (list a)) (le (fn (a a) bool !e))) -> (list a) !e
+    (merge-all (reverse (split-runs xs le nil nil)) le)))

@@ -1,0 +1,118 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; T9B merge review H1: the AIR length CSE and exact-length folding must never drop a runtime kind check, so a
+;; length read of one kind never stands in for (nor folds) a read that still has to verify a different kind.
+;; Every case below is compiled/evaluator trap parity, plus the proven-kind folding and BCE that must survive.
+
+;; Opaque string source: hides the kind from the typechecker and from constant folding.
+(def lk-str ((n i64)) -> any (if (fx> n 0) "hello" "worlds"))
+
+;; Opaque 4-byte string source for the exact-length (`len == 4`) folding cases.
+(def lk-str4 ((n i64)) -> any (if (fx> n 0) "abcd" "wxyz"))
+
+;; Opaque plain-vector source: a flat `vec` of four elements with its kind hidden.
+(def lk-vec4 ((n i64)) -> any (if (fx> n 0) (vec 1 2 3 4) (vec 5 6 7 8)))
+
+;; Opaque list source, used where a non-vector sequence must reach a typed vector routine.
+(def lk-list ((n i64)) -> any (if (fx> n 0) (list 1 2 3) (list 4 5 6)))
+
+;; Opaque `f64-vec` source of four elements.
+(def lk-f64v ((n i64)) -> any (f64-vec-from-list (if (fx> n 0) (list 1.0 2.0 3.0 4.0) (list 5.0 6.0 7.0 8.0))))
+
+;; Opaque `i64-vec` source of four elements.
+(def lk-i64v ((n i64)) -> any (i64-vec-make 4 (fx+ n 6)))
+
+;; Repro 1: generic `len` then `f64-vec-len` on the same value.
+(def lk-gen-f64 ((x any)) -> i64 (+ (len x) (f64-vec-len x)))
+
+;; Repro 2: generic `len` then `i64-vec-len` on the same value.
+(def lk-gen-i64 ((x any)) -> i64 (+ (len x) (i64-vec-len x)))
+
+;; Repro 4a: generic `len` then `f32-vec-len` on the same value.
+(def lk-gen-f32 ((x any)) -> i64 (+ (len x) (f32-vec-len x)))
+
+;; Repro 4b: generic `len` then `i32-vec-len` on the same value.
+(def lk-gen-i32 ((x any)) -> i64 (+ (len x) (i32-vec-len x)))
+
+;; Repro 4c: generic `len` then `u8-vec-len` on the same value.
+(def lk-gen-u8 ((x any)) -> i64 (+ (len x) (u8-vec-len x)))
+
+;; Repro 4d: generic `len` then plain `vec-len` on the same value.
+(def lk-gen-vec ((x any)) -> i64 (+ (len x) (vec-len x)))
+
+;; Repro 4e: one typed length then a different typed length (`f64-vec` value, `i64-vec` read).
+(def lk-f64-i64 ((x any)) -> i64 (+ (f64-vec-len x) (i64-vec-len x)))
+
+;; Repro 4f: one typed length then a different typed length (`i64-vec` value, `f32-vec` read).
+(def lk-i64-f32 ((x any)) -> i64 (+ (i64-vec-len x) (f32-vec-len x)))
+
+;; Repro 4g: plain `vec-len` then a typed length on the same value.
+(def lk-vec-u8 ((x any)) -> i64 (+ (vec-len x) (u8-vec-len x)))
+
+;; Repro 3: an exact `len == 4` edge must not fold a later `f64-vec-len` (which would drop its kind check).
+(def lk-fold-gen-f64 ((x any)) -> i64 (if (= (len x) 4) (f64-vec-len x) 0))
+
+;; Repro 3 variant: an exact `vec-len == 4` edge must not fold a later typed length of another kind.
+(def lk-fold-vec-i64 ((x any)) -> i64 (if (= (vec-len x) 4) (i64-vec-len x) 0))
+
+;; Repro 3 variant: an exact typed-length edge must not fold a different typed family's length.
+(def lk-fold-f64-i32 ((x any)) -> i64 (if (= (f64-vec-len x) 4) (i32-vec-len x) 0))
+
+;; Repro 3 variant: an exact `len == 4` edge resolves a negative index, but the read keeps its own kind check.
+(def lk-fold-gen-neg ((x any)) -> any (if (= (len x) 4) (f64-vec-ref x -1) 0))
+
+;; Preserved: two reads of the same kind still share one length.
+(def lk-same-kind ((x any)) -> i64 (+ (f64-vec-len x) (f64-vec-len x)))
+
+;; Preserved: an exact typed-length edge still folds the same family's later length and the generic `len`.
+(def lk-same-fold ((x any)) -> i64 (if (= (i64-vec-len x) 4) (+ (i64-vec-len x) (len x)) 0))
+
+;; Preserved: a typed length still supplies the generic `len` of the same value (its kind is already proven).
+(def lk-typed-gen ((x any)) -> i64 (+ (i64-vec-len x) (len x)))
+
+;; Preserved: a length-indexed `(i64-vec 4)` parameter keeps feeding constant-index bounds-check elimination.
+(def lk-bce-param ((v (i64-vec 4))) -> i64 (+ (at v 0) (at v 3)))
+
+;; Preserved: an exact `i64-vec-len == 4` edge keeps proving constant indices of that value in bounds.
+(def lk-bce-edge ((x any)) -> i64 (if (= (i64-vec-len x) 4) (+ (at x 1) (at x 3)) 0))
+
+;; Preserved: a locally built `h.vec.new` folds both its lengths and resolves a negative index.
+(def lk-vec-new ((n i64)) -> i64
+  (let ((v (vec n 2 3)))
+    (+ (len v) (vec-len v) (vec-ref v -1))))
+
+;; Classify one `xa-try` outcome: the value on success, else a short tag naming the kind check that trapped.
+(def lk-tag ((e any)) -> any
+  (if (not (and (vecp e) (eq (at e 0) 'err)))
+    (at e 1)
+    (let ((m (str (at e 1))))
+      (cond
+        ((fx>= (string-find m "expects an f64-vec" 0) 0) 'f64v-trap)
+        ((fx>= (string-find m "expects an i64-vec" 0) 0) 'i64v-trap)
+        ((fx>= (string-find m "expects an f32-vec" 0) 0) 'f32v-trap)
+        ((fx>= (string-find m "expects an i32-vec" 0) 0) 'i32v-trap)
+        ((fx>= (string-find m "expects a u8-vec" 0) 0) 'u8v-trap)
+        ((fx>= (string-find m "Index out of bounds" 0) 0) 'bounds-trap)
+        (t 'other-trap)))))
+
+;; Report the kind-check outcome of every cross-kind repro followed by the preserved proven-kind results.
+(def main () (!io !try)
+  (print (list (lk-tag (xa-try (lambda () (lk-gen-f64 (lk-str 1)))))
+               (lk-tag (xa-try (lambda () (lk-gen-i64 (lk-list 1)))))
+               (lk-tag (xa-try (lambda () (lk-gen-f32 (lk-str 1)))))
+               (lk-tag (xa-try (lambda () (lk-gen-i32 (lk-str 1)))))
+               (lk-tag (xa-try (lambda () (lk-gen-u8 (lk-str 1)))))
+               (lk-tag (xa-try (lambda () (lk-gen-vec (lk-str 1)))))
+               (lk-tag (xa-try (lambda () (lk-f64-i64 (lk-f64v 1)))))
+               (lk-tag (xa-try (lambda () (lk-i64-f32 (lk-i64v 1)))))
+               (lk-tag (xa-try (lambda () (lk-vec-u8 (lk-vec4 1)))))
+               (lk-tag (xa-try (lambda () (lk-fold-gen-f64 (lk-str4 1)))))
+               (lk-tag (xa-try (lambda () (lk-fold-vec-i64 (lk-vec4 1)))))
+               (lk-tag (xa-try (lambda () (lk-fold-f64-i32 (lk-f64v 1)))))
+               (lk-tag (xa-try (lambda () (lk-fold-gen-neg (lk-str4 1)))))
+               (lk-same-kind (lk-f64v 1))
+               (lk-same-fold (lk-i64v 1))
+               (lk-typed-gen (lk-i64v 1))
+               (lk-bce-param (i64-vec-make 4 5))
+               (lk-bce-edge (lk-i64v 1))
+               (lk-vec-new 1)))
+  0)

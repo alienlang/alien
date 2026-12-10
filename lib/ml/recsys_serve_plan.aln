@@ -1,0 +1,570 @@
+;;; lib/ml/recsys_serve_plan.aln -- Pure fused-engine PLAN spec emitters for DLRM (FP32/BF16/INT8/INT4)
+;;; and the shared ranker plan-line builders.
+;;;
+;;; Internal macro-free helper sub-module of ml.recsys_serve (not a public API; import ml.recsys_serve).
+;;; 100% pure (--caps none) with zero dynamic closure effects.
+
+(module ml.recsys_serve_plan
+  (import str :as strx)
+  (import ml.bin_codec :as bc)
+  (import ml.recsys :as rec)
+  (export plan-emit plan-concat2-reduce index-param-refs compile-dlrm-plan-spec-impl pref f32-hex-token
+          plan-linear-epi plan-mlp-epi-loop quant-dense-names compile-dlrm-engine-plan-spec-impl col-slice-line
+          plan-row-softmax plan-dcn-cross legalize-plan lg-subst const-refs rev-onto member-str hstu-jagged-plan
+          parse-dense-serving-config dense-serving-shapes dense-serving-plan
+          parse-hstu-jagged-cfg hstu-jagged-shapes check-shapes-exact)
+
+  ;; Bounds externally supplied dense-serving dimensions before plan arithmetic.
+  (def- dimension? ((x any) (max-size i64)) -> bool
+    (and (numberp x) (not (f64p x)) (>= x 1) (<= x max-size)))
+
+  ;; Validate bounded MLP hidden widths and append the scalar result layer.
+  (def- dense-widths ((v (vec any)) (i i64) (tail (list i64))) -> (? (list i64))
+    (cond ((fx< i 0) tail)
+          ((dimension? (at v i) 4096) (dense-widths v (fx- i 1) (cons (at v i) tail)))
+          (t nil)))
+
+  ;; Returns (ok . #(input-width hidden+output-widths candidates top-k stage2-top-k)); the last three fields
+  ;; are ESR-only. stage2_topk (default 1, at most top_k) is the number of reranked scores served per row.
+  (def parse-dense-serving-config ((arch sym) (m any)) -> (pair sym any)
+    (let* ((nd (if (mapp m) (map-get-or m "num_dense_features" nil) nil)))
+      (cond
+        ((not (dimension? nd 65536)) (cons 'err "dense serving: invalid num_dense_features"))
+        ((eq arch 'mlp)
+         (let* ((v (map-get-or m "hidden_dims" (vec)))
+                (layers (if (and (vecp v) (fx<= (len v) 16)) (dense-widths v (fx- (len v) 1) (list 1)) nil)))
+           (if (null layers) (cons 'err "mlp: invalid hidden_dims") (cons 'ok (vec nd layers 0 0)))))
+        (t (let ((n (map-get-or m "num_candidates" nil)) (k (map-get-or m "top_k" nil))
+                 (k2 (map-get-or m "stage2_topk" 1)))
+             (cond
+               ((not (and (dimension? n 65536) (dimension? k 1024) (fx<= k n)))
+                (cons 'err "esr_2stage: invalid candidate or shortlist size"))
+               ((not (and (dimension? k2 1024) (fx<= k2 k))) (cons 'err "esr_2stage: stage2_topk must be in [1, top_k]"))
+               (t (cons 'ok (vec nd nil n k k2)))))))))
+
+  ;; Shapes follow PyTorch Linear's [out, in] convention, including every bias.
+  (def- dense-mlp-shapes ((widths (list i64)) (nd i64) (i i64) (acc (map str (list i64)))) -> (map str (list i64))
+    (if (null widths) acc
+      (let ((p (cat "dense.head." (str i))) (w (car widths)))
+        (dense-mlp-shapes (cdr widths) w (fx+ i 1) (put (put acc (cat p ".w") (list w nd)) (cat p ".b") (list w))))))
+
+  ;; Fixed-shape checkpoint contract for both dense-only architectures.
+  (def dense-serving-shapes ((arch sym) (cfg (vec any))) -> (map str (list i64))
+    (if (eq arch 'mlp) (dense-mlp-shapes (at cfg 1) (at cfg 0) 0 (map))
+      (map "dense.retrieve.w" (list (at cfg 2) (at cfg 0))
+           "dense.rerank.w" (list (at cfg 3) (at cfg 3)) "dense.rerank.b" (list (at cfg 3)))))
+
+  ;; Preserve TOPK_F32's deterministic tie order while keeping index scratch inside the graph.
+  (def- plan-topk ((v (pair str (pair i64 (list str)))) (b i64) (n i64) (k i64)) -> (pair str (pair i64 (list str)))
+    (let ((ix (plan-emit (cdr v) (cat "ALLOC i64 " (str (fx* b k))))))
+      (plan-emit (cdr ix) (cat "TOPK_F32 " (car v) " " (str b) " " (str n) " " (str k) " " (car ix)))))
+
+  ;; Retrieve a shortlist with TOPK_F32, rescore its K positions jointly, and return the k2 best reranked
+  ;; logits per row, descending. Eligible CUDA buckets use the daemon's CR7 GEMM and two-pass TOPK kernels.
+  (def- shortlist-plan ((ws (map str str)) (nd i64) (n i64) (k i64) (k2 i64) (b i64)) -> (pair str (pair i64 (list str)))
+    (let* ((r (plan-emit (cons 0 nil) (cat "GEMM p:0 " (get ws "retrieve.w") " " (str b) " " (str n) " " (str nd) " 0 1")))
+           (top (plan-topk r b n k))
+           (ranked (plan-linear-epi (cdr top) "none" (car top) (get ws "rerank.w") (get ws "rerank.b") "none" b k k)))
+      (plan-topk ranked b k k2)))
+
+  ;; Return (output register . ops), using the same fused epilogues as the embedding rankers.
+  (def dense-serving-plan ((arch sym) (cfg (vec any)) (ws (map str str)) (b i64)) -> (pair i64 (list str))
+    (let ((p (if (eq arch 'mlp) (plan-mlp-epi-loop ws "head" 0 (at cfg 0) (at cfg 1) b nil "p:0" (cons 0 nil))
+               (shortlist-plan ws (at cfg 0) (at cfg 2) (at cfg 3) (at cfg 4) b))))
+      (cons (fx- (car (cdr p)) 1) (reverse (cdr (cdr p))))))
+
+  ;; Appends one op line to (next-reg . rev-ops), returning (reg-ref . (next-reg+1 . rev-ops')).
+  (def plan-emit ((st (pair i64 (list str))) (line str)) -> (pair str (pair i64 (list str)))
+    (let ((r (car st)))
+      (cons (cat "r:" (str r)) (cons (fx+ r 1) (cons line (cdr st))))))
+
+  ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree pass.
+  (def- plan-concat2-pass ((items (list (pair str i64))) (rows i64)
+                           (st (pair i64 (list str)))
+                           (acc (list (pair str i64)))) -> (pair (list (pair str i64)) (pair i64 (list str)))
+    (cond
+      ((null items) (cons (reverse acc) st))
+      ((null (cdr items)) (cons (reverse (cons (car items) acc)) st))
+      (t
+       (let* ((a (car items))
+              (b (cadr items))
+              (em (plan-emit st (cat "CONCAT2 " (car a) " " (car b) " " (str rows) " "
+                                     (str (cdr a)) " " (str (cdr b))))))
+         (plan-concat2-pass (cddr items) rows (cdr em)
+                            (cons (cons (car em) (fx+ (cdr a) (cdr b))) acc))))))
+
+  ;; Reduces a non-empty list of (ref . cols) items into one ref via a balanced CONCAT2 tree.
+  (def plan-concat2-reduce ((items (list (pair str i64))) (rows i64)
+                             (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null (cdr items))
+      (cons (car (car items)) st)
+      (let ((p (plan-concat2-pass items rows st nil)))
+        (plan-concat2-reduce (car p) rows (cdr p)))))
+
+  ;; Maps parameter keys in ks to their plan input refs "p:<idx>" starting at idx.
+  (def index-param-refs ((ks (list str)) (idx i64) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (index-param-refs (cdr ks) (fx+ idx 1) (put acc (car ks) (cat "p:" (str idx))))))
+
+  ;; Emits MLP layers (GEMM + optional broadcast bias add + optional ReLU) into plan state st.
+  (def- plan-emit-mlp-loop ((pref-map (map str str)) (prefix str) (idx i64)
+                            (in-dim i64) (layers (list i64)) (b i64)
+                            (final-relu-p bool) (x-ref str)
+                            (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (wk (cat prefix "." (str idx) ".w"))
+             (bk (cat prefix "." (str idx) ".b"))
+             (w-ref (get pref-map wk))
+             (em-mm (plan-emit st (cat "GEMM " x-ref " " w-ref " " (str b) " "
+                                       (str out-dim) " " (str in-dim) " 0 1")))
+             (mm-ref (car em-mm))
+             (st1 (cdr em-mm))
+             (b-res (if (has pref-map bk)
+                      (let ((b-ref (get pref-map bk)))
+                        (if (fx= b 1)
+                          (plan-emit st1 (cat "EW_BINARY add " mm-ref " " b-ref))
+                          (let* ((em-bc (plan-emit st1
+                                          (cat "COPY_STRIDED " b-ref " 2 0 "
+                                               (str b) "," (str out-dim) " 0,1 "
+                                               (str (fx* b out-dim)) " 0 "
+                                               (str out-dim) ",1")))
+                                 (bc-ref (car em-bc)))
+                            (plan-emit (cdr em-bc) (cat "EW_BINARY add " mm-ref " " bc-ref)))))
+                      (cons mm-ref st1)))
+             (y-ref (car b-res))
+             (st2 (cdr b-res))
+             (a-res (if (or (not last-p) final-relu-p)
+                      (plan-emit st2 (cat "EW_UNARY relu " y-ref))
+                      (cons y-ref st2))))
+        (plan-emit-mlp-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) b
+                            final-relu-p (car a-res) (cdr a-res)))))
+
+  ;; Builds (ref . d) items for sparse embedding plan inputs p:1 .. p:f-cnt.
+  (def- plan-sparse-items ((i i64) (f-cnt i64) (d i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx> i f-cnt)
+      (reverse acc)
+      (plan-sparse-items (fx+ i 1) f-cnt d (cons (cons (cat "p:" (str i)) d) acc))))
+
+  ;; Compiles DLRM dense + interaction + over-arch into a daemon PLAN_CREATE_INLINE spec: (n-inputs out-reg op-lines).
+  (def compile-dlrm-plan-spec-impl ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+           (m (fx+ 1 f-cnt))
+           (m2 (fx* m m))
+           (t-cnt (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2))
+           (triu-ref (cat "p:" (str (fx+ 1 f-cnt))))
+           (pref-map (index-param-refs dense-ks (fx+ 2 f-cnt) (map)))
+           (n-inputs (fx+ (fx+ 2 f-cnt) (len dense-ks)))
+           (st0 (cons 0 nil))
+           ;; 1. Bottom dense MLP (all layers ReLU) -> dense_emb [B, D]
+           (r-dn (plan-emit-mlp-loop pref-map "dense_arch" 0 nd
+                                     (rec/dlrmcfg-dense-arch-layers cfg) bucket-b t "p:0" st0))
+           (dn-ref (car r-dn))
+           (st1 (cdr r-dn))
+           ;; 2. Stack [dense_emb, sp_0..sp_{F-1}] -> combined [B, M, D] via balanced CONCAT2 tree
+           (stack-items (cons (cons dn-ref d) (plan-sparse-items 1 f-cnt d nil)))
+           (r-comb (plan-concat2-reduce stack-items bucket-b st1))
+           (comb-ref (car r-comb))
+           (st2 (cdr r-comb))
+           ;; 3. Pairwise dot interactions: BMM(combined, combined^T) -> dots [B, M, M]
+           (em-bmm (plan-emit st2 (cat "BMM " comb-ref " " comb-ref " "
+                                       (str bucket-b) " " (str m) " " (str m) " " (str d) " 0 1")))
+           (dots-ref (car em-bmm))
+           (st3 (cdr em-bmm))
+           ;; 4. Upper-triangular gather via triu_idx [T] -> picked [B, T]
+           (r-pick (if (fx= bucket-b 1)
+                     (plan-emit st3 (cat "GATHER " dots-ref " " triu-ref " " (str m2) " 1"))
+                     (let* ((em-t1 (plan-emit st3
+                                     (cat "COPY_STRIDED " dots-ref " 2 0 "
+                                          (str m2) "," (str bucket-b) " 1," (str m2) " "
+                                          (str (fx* bucket-b m2)) " 0 " (str bucket-b) ",1")))
+                            (em-g (plan-emit (cdr em-t1)
+                                    (cat "GATHER " (car em-t1) " " triu-ref " " (str m2) " " (str bucket-b))))
+                            (em-t2 (plan-emit (cdr em-g)
+                                     (cat "COPY_STRIDED " (car em-g) " 2 0 "
+                                          (str bucket-b) "," (str t-cnt) " 1," (str bucket-b) " "
+                                          (str (fx* bucket-b t-cnt)) " 0 " (str t-cnt) ",1"))))
+                       em-t2)))
+           (pick-ref (car r-pick))
+           (st4 (cdr r-pick))
+           ;; 5. Concat dense_emb [B, D] and picked [B, T] -> inter [B, D + T]
+           (em-int (plan-emit st4 (cat "CONCAT2 " dn-ref " " pick-ref " "
+                                       (str bucket-b) " " (str d) " " (str t-cnt))))
+           (int-ref (car em-int))
+           (st5 (cdr em-int))
+           ;; 6. Over-arch MLP (final layer linear logits [B, 1])
+           (r-out (plan-emit-mlp-loop pref-map "over_arch" 0 (fx+ d t-cnt)
+                                      (rec/dlrmcfg-over-arch-layers cfg) bucket-b nil int-ref st5))
+           (final-reg (fx- (car (cdr r-out)) 1))
+           (ops (reverse (cdr (cdr r-out)))))
+      (list n-inputs final-reg ops)))
+
+  ;; Returns the plan ref bound to parameter name k, or raises when the loader omitted it.
+  (def pref ((pref-map (map str str)) (k str)) -> str
+    (if (has pref-map k)
+      (get pref-map k)
+      (error (cat "plan compiler: missing resident parameter " k))))
+
+  ;; Returns the optional plan ref bound to k, or "none" for an absent (optional) bias.
+  (def- pref-opt ((pref-map (map str str)) (k str)) -> str
+    (if (has pref-map k) (get pref-map k) "none"))
+
+  ;; Formats an f64 epsilon as the exact f32 hex scalar token the daemon plan parser expects.
+  (def f32-hex-token ((v f64)) -> str
+    (let ((bits (bc/f32-to-bits v)))
+      (cat "0x" (hex8-loop bits 7 ""))))
+
+  ;; Renders the low 32 bits of v as 8 lowercase hex digits, most significant nibble first.
+  (def- hex8-loop ((v i64) (i i64) (acc str)) -> str
+    (if (fx< i 0)
+      acc
+      (hex8-loop v (fx- i 1)
+                 (cat acc (string-ref "0123456789abcdef" (fxand (fxshr v (fx* i 4)) 15))))))
+
+  ;; Emits one fused f32 linear layer y = act(x @ W^T + b) as a single GEMM_EPI (W stored [out, in]).
+  (def plan-linear-epi ((st (pair i64 (list str))) (act str) (x-ref str) (w-ref str) (b-ref str)
+                         (res-ref str) (rows i64) (out-dim i64) (in-dim i64)) -> (pair str (pair i64 (list str)))
+    (plan-emit st (cat "GEMM_EPI " act " " x-ref " " w-ref " " b-ref " " res-ref " "
+                       (str rows) " " (str out-dim) " " (str in-dim) " 0 1")))
+
+  ;; Emits the K=0 GEMM_EPI epilogue y = act(bias + res) that fuses bias broadcast and activation after a
+  ;; non-f32 GEMM (BF16 GEMM, QGEMM); returns y-ref unchanged when there is neither a bias nor an activation.
+  (def- plan-bias-act-epi ((st (pair i64 (list str))) (act str) (y-ref str) (b-ref str)
+                           (rows i64) (out-dim i64)) -> (pair str (pair i64 (list str)))
+    (if (and (equal act "none") (equal b-ref "none"))
+      (cons y-ref st)
+      (plan-emit st (cat "GEMM_EPI " act " " y-ref " " y-ref " " b-ref " " y-ref " "
+                         (str rows) " " (str out-dim) " 0 0 0"))))
+
+  ;; Emits an FP32 MLP where every layer is one fused GEMM_EPI (ReLU on hidden layers, optional on the last).
+  (def plan-mlp-epi-loop ((pref-map (map str str)) (prefix str) (idx i64) (in-dim i64)
+                           (layers (list i64)) (rows i64) (final-relu-p bool) (x-ref str)
+                           (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (act (if (or (not last-p) final-relu-p) "relu" "none"))
+             (base (cat prefix "." (str idx)))
+             (em (plan-linear-epi st act x-ref (pref pref-map (cat base ".w"))
+                                  (pref-opt pref-map (cat base ".b")) "none" rows out-dim in-dim)))
+        (plan-mlp-epi-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) rows final-relu-p
+                           (car em) (cdr em)))))
+
+  ;; Emits a BF16 MLP: CAST bf16 -> native BF16 GEMM against bf16 weights -> CAST f32 -> fused bias/act epilogue.
+  (def- plan-mlp-bf16-loop ((pref-map (map str str)) (prefix str) (idx i64) (in-dim i64)
+                            (layers (list i64)) (rows i64) (final-relu-p bool) (x-ref str)
+                            (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (act (if (or (not last-p) final-relu-p) "relu" "none"))
+             (base (cat prefix "." (str idx)))
+             (em-c (plan-emit st (cat "CAST bf16 " x-ref)))
+             (em-g (plan-emit (cdr em-c) (cat "GEMM " (car em-c) " " (pref pref-map (cat base ".w")) " "
+                                              (str rows) " " (str out-dim) " " (str in-dim) " 0 1")))
+             (em-f (plan-emit (cdr em-g) (cat "CAST f32 " (car em-g))))
+             (em-e (plan-bias-act-epi (cdr em-f) act (car em-f) (pref-opt pref-map (cat base ".b"))
+                                      rows out-dim)))
+        (plan-mlp-bf16-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) rows final-relu-p
+                            (car em-e) (cdr em-e)))))
+
+  ;; Emits an INT8 MLP: POP_QGEMM (q8_vnni) against packed q8_0 weights followed by the fused bias/act epilogue.
+  (def- plan-mlp-quant-loop ((pref-map (map str str)) (prefix str) (idx i64) (in-dim i64)
+                             (layers (list i64)) (rows i64) (final-relu-p bool) (qgemm-mode str)
+                             (x-ref str) (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (act (if (or (not last-p) final-relu-p) "relu" "none"))
+             (base (cat prefix "." (str idx)))
+             (em-q (plan-emit st (cat "QGEMM " qgemm-mode " " x-ref " "
+                                      (pref pref-map (cat base ".w.q")) " "
+                                      (pref pref-map (cat base ".w.s")) " "
+                                      (str rows) " " (str out-dim) " " (str in-dim))))
+             (em-e (plan-bias-act-epi (cdr em-q) act (car em-q) (pref-opt pref-map (cat base ".b"))
+                                      rows out-dim)))
+        (plan-mlp-quant-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) rows final-relu-p
+                             qgemm-mode (car em-e) (cdr em-e)))))
+
+  ;; Dispatches one DLRM MLP to the engine-specific emitter ('fused FP32, 'bf16, or 'int8/'int4 QGEMM).
+  (def- plan-mlp-engine ((engine sym) (pref-map (map str str)) (prefix str) (in-dim i64)
+                         (layers (list i64)) (rows i64) (final-relu-p bool) (x-ref str)
+                         (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (cond
+      ((eq engine 'bf16) (plan-mlp-bf16-loop pref-map prefix 0 in-dim layers rows final-relu-p x-ref st))
+      ((or (eq engine 'int8) (eq engine 'int4))
+       (plan-mlp-quant-loop pref-map prefix 0 in-dim layers rows final-relu-p "q8_vnni" x-ref st))
+      (t (plan-mlp-epi-loop pref-map prefix 0 in-dim layers rows final-relu-p x-ref st))))
+
+  ;; Expands dense keys so every weight ".w" becomes its packed pair (".w.q" ".w.s") and biases stay single.
+  (def quant-dense-names ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (strx/ends-with k ".w")
+          (quant-dense-names (cdr ks) (cons (cat k ".s") (cons (cat k ".q") acc)))
+          (quant-dense-names (cdr ks) (cons k acc))))))
+
+  ;; Compiles the whole DLRM forward into ONE plan for any v2.5 CPU engine ('fused FP32, 'bf16, 'int8, 'int4):
+  ;;   TBE_FWD (FP32/BF16 table) or TBE_QUANT_FWD (row-wise INT8/INT4) -> [B, T, D]
+  ;;   bottom MLP (GEMM_EPI | BF16 GEMM | QGEMM + fused epilogue) -> [B, D]
+  ;;   INTERACT_DOT_FWD -> [B, D + T(T+1)/2]   (replaces CONCAT2 + BMM + COPY_STRIDED + GATHER + CONCAT2)
+  ;;   top MLP -> logits [B, 1]
+  ;; Inputs: p:0 dense [B, nd] f32, p:1 TBE indices, p:2 TBE bag offsets [T*B+1], p:3.. resident names.
+  ;; Returns (n-inputs out-reg op-lines).
+  (def compile-dlrm-engine-plan-spec-impl ((cfg rec/DlrmCfg) (engine sym) (resident (list str))
+                                      (bucket-b i64)) -> (list any)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+           (mode-code (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0))
+           (p-cnt (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2))
+           (pref-map (index-param-refs resident 3 (map)))
+           (n-inputs (fx+ 3 (len resident)))
+           (quant-p (or (eq engine 'int8) (eq engine 'int4)))
+           (tbe-line (if quant-p
+                       (cat "TBE_QUANT_FWD " (pref pref-map "tbe.q") " " (pref pref-map "tbe.p") " "
+                            (pref pref-map "tbe.row_offs") " p:1 p:2 none " (str bucket-b) " "
+                            (str f-cnt) " " (str d) " " (if (eq engine 'int4) "4" "8") " " (str mode-code))
+                       (cat "TBE_FWD " (pref pref-map "tbe.w") " " (pref pref-map "tbe.row_offs")
+                            " p:1 p:2 none " (str bucket-b) " " (str f-cnt) " " (str d) " " (str mode-code))))
+           (em-tbe (plan-emit (cons 0 nil) tbe-line))
+           (r-dn (plan-mlp-engine engine pref-map "dense_arch" nd (rec/dlrmcfg-dense-arch-layers cfg)
+                                  bucket-b t "p:0" (cdr em-tbe)))
+           (em-int (plan-emit (cdr r-dn) (cat "INTERACT_DOT_FWD " (car r-dn) " " (car em-tbe) " "
+                                              (str bucket-b) " " (str f-cnt) " " (str d))))
+           (r-out (plan-mlp-engine engine pref-map "over_arch" (fx+ d p-cnt) (rec/dlrmcfg-over-arch-layers cfg)
+                                   bucket-b nil (car em-int) (cdr em-int)))
+           (final-reg (fx- (car (cdr r-out)) 1)))
+      (list n-inputs final-reg (reverse (cdr (cdr r-out))))))
+
+  ;; Formats a COPY_STRIDED line broadcasting a per-row vector [rows] across cols columns.
+  (def- row-bcast-line ((r str) (rows i64) (cols i64)) -> str
+    (cat "COPY_STRIDED " r " 2 0 " (str rows) "," (str cols) " 1,0 "
+         (str (fx* rows cols)) " 0 " (str cols) ",1"))
+
+  ;; Formats a COPY_STRIDED line copying the column slice [off, off+w) of a row-major [rows, stride] matrix.
+  (def col-slice-line ((src str) (off i64) (rows i64) (w i64) (stride i64)) -> str
+    (cat "COPY_STRIDED " src " 2 " (str off) " " (str rows) "," (str w) " "
+         (str stride) ",1 " (str (fx* rows w)) " 0 " (str w) ",1"))
+
+  ;; Emits a numerically stable row softmax of x [rows, cols] (max-subtract, exp, sum, divide).
+  (def plan-row-softmax ((st (pair i64 (list str))) (x-ref str) (rows i64) (cols i64))
+    -> (pair str (pair i64 (list str)))
+    (let* ((em-m (plan-emit st (cat "REDUCE_AXIS max " x-ref " " (str rows) " " (str cols) " 1")))
+           (em-mb (plan-emit (cdr em-m) (row-bcast-line (car em-m) rows cols)))
+           (em-z (plan-emit (cdr em-mb) (cat "EW_BINARY sub " x-ref " " (car em-mb))))
+           (em-e (plan-emit (cdr em-z) (cat "EW_UNARY exp " (car em-z))))
+           (em-s (plan-emit (cdr em-e) (cat "REDUCE_AXIS sum " (car em-e) " " (str rows) " " (str cols) " 1")))
+           (em-sb (plan-emit (cdr em-s) (row-bcast-line (car em-s) rows cols))))
+      (plan-emit (cdr em-sb) (cat "EW_BINARY div " (car em-e) " " (car em-sb)))))
+
+  ;; Emits DCNv2 cross layers l..n-1: x_{l+1} = x0 * (x_l @ W + b) + x_l.
+  (def plan-dcn-cross ((pref-map (map str str)) (l i64) (n i64) (x0 str) (xl str) (in-dim i64) (rows i64)
+                        (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (fx>= l n)
+      (cons xl st)
+      (let* ((p (cat "cross." (str l)))
+             (em-lin (plan-emit st (cat "GEMM_EPI none " xl " " (pref pref-map (cat p ".w")) " "
+                                        (pref pref-map (cat p ".b")) " none " (str rows) " "
+                                        (str in-dim) " " (str in-dim) " 0 0")))
+             (em-mul (plan-emit (cdr em-lin) (cat "EW_BINARY mul " x0 " " (car em-lin))))
+             (em-add (plan-emit (cdr em-mul) (cat "EW_BINARY add " (car em-mul) " " xl))))
+        (plan-dcn-cross pref-map (fx+ l 1) n x0 (car em-add) in-dim rows (cdr em-add)))))
+  ;; ---------------------------------------------------------------------------
+  ;; Plan legalization for the CUDA executor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Legalizes a v2.5 plan spec (n-inputs out-reg op-lines) for the fixed-shape GPU engine. refmap maps request
+  ;; refs (p:2 -> p:1 for the fused CSR) and resident refs (p:k -> h:handle); quant is nil or (q-ref qp-ref bits).
+  ;; Returns (out-reg . lines) whose constant refs are "@ONES<n>" / "@INV<n>" placeholders (see resolve-consts).
+  (def legalize-plan ((lines (list str)) (out-reg i64) (refmap (map str str)) (quant (? (list any))))
+    -> (pair i64 (list str))
+    (let ((r (lg-loop lines 0 refmap quant nil 0)))
+      (cons (str-reg (get (car r) (cat "r:" (str out-reg)))) (reverse (cdr r)))))
+
+  ;; Parses the register number of an "r:N" ref.
+  (def- str-reg ((ref str)) -> i64
+    (if-some (v (strx/parse-int-strict (sub ref 2 (len ref)))) v -1))
+
+  ;; Rewrites lines one by one, recording old-register -> new-register refs; returns (refmap . reversed-lines).
+  (def- lg-loop ((lines (list str)) (old i64) (refmap (map str str)) (quant (? (list any)))
+                 (acc (list str)) (n-out i64)) -> (pair (map str str) (list str))
+    (if (null lines)
+      (cons refmap acc)
+      (let* ((toks (lg-subst (strx/split-ws (car lines)) refmap))
+             (new (lg-rewrite toks n-out quant))
+             (n2 (fx+ n-out (len new)))
+             (rm2 (put refmap (cat "r:" (str old)) (cat "r:" (str (fx- n2 1))))))
+        (lg-loop (cdr lines) (fx+ old 1) rm2 quant (rev-onto new acc) n2))))
+
+  ;; Prepends xs reversed onto acc.
+  (def rev-onto ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Substitutes mapped refs in a token list.
+  (def lg-subst ((toks (list str)) (refmap (map str str))) -> (list str)
+    (if (null toks) nil (cons (map-get-or refmap (car toks) (car toks)) (lg-subst (cdr toks) refmap))))
+
+  ;; Rewrites one substituted op (registers of new ops start at n-out) into CUDA-capable lines.
+  (def- lg-rewrite ((toks (list str)) (n-out i64) (quant (? (list any)))) -> (list str)
+    (let ((v (car toks)))
+      (cond
+        ((and (equal v "TBE_FWD") (not (null quant)))
+         (list (string-join (append (list "TBE_QUANT_FWD" (nth 0 quant) (nth 1 quant))
+                                    (append (take-n (cdr (cdr toks)) 7) (list (nth 2 quant) (nth 9 toks))))
+                            " ")))
+        ((equal v "CONCAT2") (lg-concat2 toks n-out))
+        ((and (equal v "REDUCE_AXIS") (equal (nth 5 toks) "1") (equal (nth 1 toks) "max"))
+         (lg-rowmax (nth 2 toks) (strx/parse-int-strict (nth 3 toks)) (strx/parse-int-strict (nth 4 toks)) n-out nil))
+        ((and (equal v "REDUCE_AXIS") (equal (nth 5 toks) "1") (member-str (nth 1 toks) (list "sum" "mean")))
+         (list (cat "GEMM_EPI none " (nth 2 toks) " @" (if (equal (nth 1 toks) "sum") "ONES" "INV") (nth 4 toks)
+                    " none none " (nth 3 toks) " 1 " (nth 4 toks) " 0 1")))
+        ((and (equal v "COPY_STRIDED") (equal (nth 2 toks) "2") (equal (nth 5 toks) "1,0")) (lg-bcast toks))
+        (t (list (string-join toks " "))))))
+
+  ;; First n elements of xs.
+  (def- take-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+  ;; CONCAT2 a b rows ac bc -> strided copy of a into columns [0, ac), of b into [ac, ac + bc), then add.
+  (def- lg-concat2 ((toks (list str)) (n-out i64)) -> (list str)
+    (let* ((rows (nth 3 toks)) (ac (nth 4 toks)) (bc (nth 5 toks))
+           (w (fx+ (strx/parse-int-strict ac) (strx/parse-int-strict bc)))
+           (total (str (fx* (strx/parse-int-strict rows) w))))
+      (list (cat "COPY_STRIDED " (nth 1 toks) " 2 0 " rows "," ac " " ac ",1 " total " 0 " (str w) ",1")
+            (cat "COPY_STRIDED " (nth 2 toks) " 2 0 " rows "," bc " " bc ",1 " total " " ac " " (str w) ",1")
+            (cat "EW_BINARY add r:" (str n-out) " r:" (str (fx+ n-out 1))))))
+
+  ;; Exact row max of x [rows, w] from CUDA plan ops (new registers from n): each round keeps the elementwise f32
+  ;; EW_BINARY max (an ordered compare/select that never rounds, overflows or cancels; NaN propagates) of the
+  ;; overlapping column halves [0, h) and [w - h, w), h = ceil(w / 2) (max is idempotent); w = 1 is a copy.
+  (def- lg-rowmax ((x str) (rows i64) (w i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((and (fx<= w 1) (null acc)) (list (cat "GEMM_EPI none " x " @ONES1 none none " (str rows) " 1 1 0 0")))
+      ((fx<= w 1) (reverse acc))
+      (t (let* ((h (fx/ (fx+ w 1) 2))
+                (r (lambda ((k i64)) -> str (cat "r:" (str (fx+ n k)))))
+                (sl (lambda ((off i64)) -> str
+                      (cat "COPY_STRIDED " x " 2 " (str off) " " (str rows) "," (str h) " " (str w) ",1 " (str (fx* rows h))
+                           " 0 " (str h) ",1"))))
+           (lg-rowmax (r 2) rows h (fx+ n 3)
+                      (rev-onto (list (sl 0) (sl (fx- w h)) (cat "EW_BINARY max " (r 0) " " (r 1))) acc))))))
+
+  ;; Row broadcast COPY_STRIDED x 2 0 rows,cols 1,0 ... -> K = 1 GEMM x [rows, 1] @ ones [cols, 1]^T.
+  (def- lg-bcast ((toks (list str))) -> (list str)
+    (let* ((sh (strx/split-char (nth 4 toks) ","))
+           (rows (car sh)) (cols (car (cdr sh))))
+      (list (cat "GEMM_EPI none " (nth 1 toks) " @ONES" cols " none none " rows " " cols " 1 0 1"))))
+
+  ;; Collects the distinct "@..." constant placeholders of lines.
+  (def const-refs ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) acc (const-refs (cdr lines) (const-toks (strx/split-ws (car lines)) acc))))
+
+  ;; Adds the new "@..." tokens of toks to acc.
+  (def- const-toks ((toks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null toks) acc)
+      ((and (strx/starts-with (car toks) "@") (not (member-str (car toks) acc))) (const-toks (cdr toks) (cons (car toks) acc)))
+      (t (const-toks (cdr toks) acc))))
+
+  ;; Returns t iff s is in xs (equal: strings and integers).
+  (def member-str ((s any) (xs (list any))) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (member-str s (cdr xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jagged HSTU plan (CUDA-graph safe: TBE token lookup, causal SiLU attention, residual GEMMs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one line and returns (lines' . "r:<reg>").
+  (def- emit ((lines (list str)) (line str)) -> (pair (list str) str)
+    (cons (cons line lines) (cat "r:" (str (len lines)))))
+
+  ;; Builds the hstu_jagged plan for bucket sequences: p:0 token CSR, p:1 sequence offsets [2B + 1]. ws maps
+  ;; weight names to h: refs. Output: per-token logits [B * s, 1]. Returns (out-reg . lines).
+  (def hstu-jagged-plan ((ws (map str str)) (dm i64) (h i64) (d i64) (nl i64) (s i64) (bucket i64))
+    -> (pair i64 (list str))
+    (let* ((lc (fx* bucket s))
+           (e0 (emit nil (cat "TBE_FWD " (get ws "tbe.w") " " (get ws "tbe.row_offs") " p:0 p:0 none "
+                              (str lc) " 1 " (str dm) " 0")))
+           (r (hstu-layers ws dm h d s lc (fx* 2 bucket) 0 nl (car e0) (cdr e0)))
+           (o (emit (car r) (cat "GEMM_EPI none " (cdr r) " " (get ws "head.w") " " (get ws "head.b") " none "
+                                 (str lc) " 1 " (str dm) " 0 0"))))
+      (cons (fx- (len (car o)) 1) (reverse (car o)))))
+
+  ;; Emits HSTU layers [l, nl): q/k/v/u projections, HSTU_ATTN_FWD, U gating and the residual projection.
+  (def- hstu-layers ((ws (map str str)) (dm i64) (h i64) (d i64) (s i64) (lc i64) (nseq i64) (l i64) (nl i64)
+                     (lines (list str)) (x str)) -> (pair (list str) str)
+    (if (fx>= l nl)
+      (cons lines x)
+      (let* ((hd (fx* h d))
+             (p (cat "hstu." (str l) "."))
+             (proj (lambda ((ls (list str)) (k str)) -> (pair (list str) str)
+                     (emit ls (cat "GEMM_EPI none " x " " (get ws (cat p k)) " none none " (str lc) " " (str hd) " "
+                                   (str dm) " 0 0"))))
+             (q (proj lines "wq"))
+             (k (proj (car q) "wk"))
+             (v (proj (car k) "wv"))
+             (u (proj (car v) "wu"))
+             (a (emit (car u) (cat "HSTU_ATTN_FWD " (cdr q) " " (cdr k) " " (cdr v) " p:1 none " (str nseq) " " (str lc)
+                                   " " (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1")))
+             (g (emit (car a) (cat "EW_BINARY mul " (cdr a) " " (cdr u))))
+             (y (emit (car g) (cat "GEMM_EPI none " (cdr g) " " (get ws (cat p "wo")) " none " x " " (str lc) " "
+                                   (str dm) " " (str hd) " 0 0"))))
+        (hstu-layers ws dm h d s lc nseq (fx+ l 1) nl (car y) (cdr y)))))
+
+  ;; Exact 1 / sqrt(d) token for the supported head dims (powers of 4).
+  (def- hstu-scale ((d i64)) -> str
+    (cond ((fx= d 16) "0.25") ((fx= d 64) "0.125") ((fx= d 256) "0.0625") ((fx= d 4) "0.5") (t "1.0")))
+  ;; Parses an hstu_jagged config map into (ok . #(vocab dm heads head-dim layers max-seq nd)) or (err . msg).
+  (def parse-hstu-jagged-cfg ((m any)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "hstu_jagged: config must be an object")
+      (let* ((g (lambda ((k str) (lo i64) (hi i64) (dflt i64)) -> i64
+                  (let ((v (map-get-or m k dflt)))
+                    (if (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)) v -1))))
+             (vals (list (g "item_vocab" 1 100000000 -1) (g "d_model" 1 4096 -1) (g "num_heads" 1 64 -1)
+                         (g "head_dim" 4 256 -1) (g "num_layers" 1 16 -1) (g "max_seq_len" 2 4096 -1)
+                         (g "num_dense_features" 1 65536 1))))
+        (cond
+          ((member-str -1 vals) (cons 'err "hstu_jagged: config fields out of range"))
+          ((not (member-str (nth 3 vals) (list 4 16 64 256))) (cons 'err "hstu_jagged: head_dim must be 4, 16, 64 or 256"))
+          ((fx> (fx* (nth 0 vals) (nth 1 vals)) 268435456) (cons 'err "hstu_jagged: item table too large"))
+          (t (cons 'ok (apply vec vals)))))))
+
+  ;; Expected tensor shapes of an hstu_jagged bundle.
+  (def hstu-jagged-shapes ((hc (vec any))) -> (map str (list i64))
+    (let* ((dm (at hc 1)) (hd (fx* (at hc 2) (at hc 3)))
+           (m0 (put (put (put (map) "sparse.item" (list (at hc 0) dm)) "dense.head.w" (list dm 1)) "dense.head.b" (list 1))))
+      (hstu-shape-layers m0 dm hd 0 (at hc 4))))
+
+  ;; Adds the per-layer projection shapes of layers [l, nl).
+  (def- hstu-shape-layers ((m (map str (list i64))) (dm i64) (hd i64) (l i64) (nl i64)) -> (map str (list i64))
+    (if (fx>= l nl)
+      m
+      (let ((p (cat "dense.hstu." (str l) ".")))
+        (hstu-shape-layers (put (put (put (put (put m (cat p "wq") (list dm hd)) (cat p "wk") (list dm hd))
+                                          (cat p "wv") (list dm hd)) (cat p "wu") (list dm hd)) (cat p "wo") (list hd dm))
+                           dm hd (fx+ l 1) nl))))
+
+  ;; Checks a shape map equals the expected one exactly (no missing, extra or mismatched tensors).
+  (def check-shapes-exact ((want (map str (list i64))) (got (map str (list i64)))) -> (pair sym any)
+    (cond
+      ((not (fx= (len (map-keys want)) (len (map-keys got)))) (cons 'err "serving: unexpected or missing tensors"))
+      (t (check-shapes-loop (map-keys want) want got))))
+
+  ;; Tail loop of check-shapes-exact.
+  (def- check-shapes-loop ((ks (list str)) (want (map str (list i64))) (got (map str (list i64)))) -> (pair sym any)
+    (cond
+      ((null ks) (cons 'ok t))
+      ((not (equal (map-get-or got (car ks) nil) (get want (car ks))))
+       (cons 'err (cat "serving: missing or mis-shaped tensor " (car ks))))
+      (t (check-shapes-loop (cdr ks) want got)))))

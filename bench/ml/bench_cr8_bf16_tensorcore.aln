@@ -1,0 +1,441 @@
+;;; bench/ml/bench_cr8_bf16_tensorcore.aln -- CR8-W3 A100 benchmark: native bf16 RecSys kernels vs the f32 path.
+;;;
+;;; One CUDA daemon (ALIEN_ML_HSTU_TC=1, the default) holds f32 and bf16 copies of the same data; a second one with
+;;; ALIEN_ML_HSTU_TC=0 gives the CR6 bf16 HSTU kernels as a reference column. Every round measures f32 then bf16
+;;; (then bf16 again, then f32: ABBA), medians over rounds are reported. Component metrics are CUDA Graph replay
+;;; times per step (CUDA events inside the daemon, CGRAPH_RUN over ALIEN_BENCH_ITERS replays):
+;;;   tbe_fwd / tbe_bwd      TBE_FWD and in-place TBE_BWD_ADAGRAD, B 2048, 8 tables x 500k rows (2 GB f32 / 1 GB bf16, device-filled), D 128, 20 ids per bag
+;;;   hstu_fwd / _bwd / _train  HSTU_ATTN_FWD / BWD, B 256, S 128, H 4, D 64, causal (f32 CR6 vs bf16 Tensor Cores)
+;;;   gemm_epi               LT_GEMM relu_bias (and bf16 silu_bias), M 32768, K 256, N 1024
+;;;   layernorm              warp LayerNorm forward, 32768 x 256 (f32 CR6 kernel vs the 16-bit kernel)
+;;; and the Flagship-shaped stack (B 256 sequences of 128 tokens, D 256 = 4 heads x 64, MLP 256 -> 1024 -> 256) as
+;;; compiled plans captured into one CUDA Graph each: infer (TBE + HSTU + LayerNorm + MLP) and train (+ HSTU backward
+;;; and the RowWiseAdagrad TBE update), timed per PLAN_RUN step (median wall time, one RPC included).
+;;;
+;;; Run from the repo root on a CUDA host inside your exclusive GPU allocation:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr8_bf16_tensorcore.aln --bin /tmp/b && /tmp/b --call main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon, else rt-build-daemon), ALIEN_BENCH_ROUNDS (default 3), ALIEN_BENCH_ITERS
+;;;      (graph replays per measurement, default 20), ALIEN_BENCH_PARTS (comma list of tbe, hstu, gemm, ln, stack;
+;;;      default all), ALIEN_BENCH_OUT (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr8_bf16_tensorcore: " label))))
+
+;; Unwraps (ok . v) or raises with the daemon error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr8_bf16_tensorcore " label ": " (format-sexp r)))))
+
+;; Positive integer environment setting or the default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt))))) (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; i64-vec of n values f(i) = (i * step) or LCG ids below m (step 0).
+(def- ivec ((n i64) (step i64) (m i64)) -> i64-vec
+  (ivec-fill! (i64-vec-make n 0) 0 n step m (lcg 5)))
+
+;; Tail loop of ivec.
+(def- ivec-fill! ((v !i64-vec) (i i64) (n i64) (step i64) (m i64) (x i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let (((v1 !i64-vec) (put v i (if (fx> step 0) (fx* i step) (fxmod (fxshr x 5) m)))))
+      (ivec-fill! v1 (fx+ i 1) n step m (lcg x)))))
+
+;; Uploads values as dt (f32 or bf16).
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt)) (if (eq dt 'bf16) (rt/rt-upload-bf16 sess v) (rt/rt-upload-f32 sess v))))
+
+;; A zero-filled dt buffer of n elements (device-side fill: no host staging).
+(def- zeros! ((sess rt/RtSession) (dt sym) (n i64)) -> i64 (!io !net !try)
+  (ok "FILL" (rt/rt-fill sess (str dt) n 0.0)))
+
+;; Frees handles, ignoring negative placeholders.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (cond ((null hs) t) ((fx< (car hs) 0) (free-all! sess (cdr hs)))
+        (t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs))))))
+
+;; Sends one raw V1 line and returns the payload of its "OK 7 <payload>" reply; any other reply fails.
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Non-negative f64 with 2 decimals.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Prints one metric row (f32, bf16 and the optional reference column) and returns its JSON fragment.
+(def- report ((part str) (metric str) (a f64) (b f64) (ref f64)) -> str !io
+  (let ((sp (if (f64> b 0.0) (f64/ a b) 0.0)))
+    (print (cat "  " part "  " metric "  f32 " (f2 a) " us  bf16 " (f2 b) " us  speedup " (f2 sp) "x"
+                (if (f64> ref 0.0) (cat "  (bf16 CR6 kernels " (f2 ref) " us)") "")))
+    (cat "{\"part\":\"" part "\",\"metric\":\"" metric "\",\"f32_us\":" (f2 a) ",\"bf16_us\":" (f2 b) ",\"speedup\":" (f2 sp)
+         (if (f64> ref 0.0) (cat ",\"bf16_cr6_us\":" (f2 ref)) "") "}")))
+
+;; ---------------------------------------------------------------------------
+;; CUDA Graph timing of one component step
+;; ---------------------------------------------------------------------------
+
+;; One component case: its step kind and the handles / dims the step reads.
+(struct Cs (kind sym) (dt sym) (sess rt/RtSession) (hs (list i64)) (dims (list i64)))
+
+;; Issues one step of a case (eager or inside a capture); returns the handles it allocated.
+(def- step! ((c Cs)) -> (list i64) (!io !net !try)
+  (let ((k (cs-kind c)) (h (cs-hs c)) (d (cs-dims c)) (sess (cs-sess c)))
+    (cond
+      ((eq k 'tbe-fwd) (list (ok "TBE_FWD" (rt/rt-tbe-fwd sess (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) nil (nth 0 d) (nth 1 d) (nth 2 d) 0))))
+      ((eq k 'tbe-bwd)
+       (let ((r (ok "TBE_BWD" (rt/rt-tbe-bwd-adagrad sess (nth 0 h) (nth 4 h) (nth 5 h) (nth 1 h) (nth 2 h) (nth 3 h) nil
+                                                     (nth 0 d) (nth 1 d) (nth 2 d) 0.01 1.0e-8 0.0 0 t))))
+         nil))
+      ((eq k 'hstu-fwd) (list (hstu-fwd! c)))
+      ((eq k 'hstu-bwd) (list (hstu-bwd! c)))
+      (t (list (hstu-fwd! c) (hstu-bwd! c))))))
+
+;; HSTU_ATTN_FWD of an HSTU case (handles q k v offs, dims B total_L H D S).
+(def- hstu-fwd! ((c Cs)) -> i64 (!io !net !try)
+  (let ((h (cs-hs c)) (d (cs-dims c)))
+    (ok "HSTU_ATTN_FWD" (rt/rt-hstu-attn-fwd (cs-sess c) (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) nil (nth 0 d) (nth 1 d)
+                                            (nth 2 d) (nth 3 d) (nth 4 d) 0 0.125 0 t))))
+
+;; HSTU_ATTN_BWD of an HSTU case (dO is handle 4).
+(def- hstu-bwd! ((c Cs)) -> i64 (!io !net !try)
+  (let ((h (cs-hs c)) (d (cs-dims c)))
+    (ok "HSTU_ATTN_BWD" (rt/rt-hstu-attn-bwd (cs-sess c) (nth 4 h) (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) nil (nth 0 d)
+                                            (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) 0 0.125 0 t))))
+
+;; CUDA Graph replay time (us per step) of a case: one eager step (module loads, cuBLAS / workspace warm-up), then
+;; capture one step and replay it iters times.
+(def- graph-us ((c Cs) (iters i64)) -> f64 (!io !net !try)
+  (let* ((sess (cs-sess c))
+         (_e (free-all! sess (step! c)))
+         (_b (raw! sess "CGRAPH_BEGIN"))
+         (hs (step! c))
+         (gid (s/trim (raw! sess "CGRAPH_END")))
+         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (ms (get (ok "INFO" (rt/rt-info sess)) "last_batch_ms")))
+    (raw! sess (cat "CGRAPH_FREE " gid))
+    (free-all! sess hs)
+    (check "last_batch_ms" (and (stringp ms) (fx> (len ms) 0)))
+    (f64* (f64 ms) 1000.0)))
+
+;; CUDA Graph replay time (us per step) of a raw line sequence (LT_GEMM / KERNEL_LAUNCH on preallocated buffers).
+(def- raw-us ((sess rt/RtSession) (lines (list str)) (iters i64)) -> f64 (!io !net !try)
+  (let* ((_w (raw-all! sess lines))
+         (_b (raw! sess "CGRAPH_BEGIN"))
+         (_l (raw-all! sess lines))
+         (gid (s/trim (raw! sess "CGRAPH_END")))
+         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (ms (get (ok "INFO" (rt/rt-info sess)) "last_batch_ms")))
+    (raw! sess (cat "CGRAPH_FREE " gid))
+    (check "last_batch_ms" (and (stringp ms) (fx> (len ms) 0)))
+    (f64* (f64 ms) 1000.0)))
+
+;; Sends every raw line in order.
+(def- raw-all! ((sess rt/RtSession) (lines (list str))) -> bool (!io !net !try)
+  (if (null lines) t (let ((_r (raw! sess (car lines)))) (raw-all! sess (cdr lines)))))
+
+;; ABBA rounds of two cases (plus an optional reference case measured once per round): medians (a b ref).
+(def- abba ((a Cs) (b Cs) (r Cs) (use-r bool) (iters i64) (k i64) (sa (list f64)) (sb (list f64)) (sr (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= k 0) (list (median sa) (median sb) (if use-r (median sr) 0.0))
+    (let* ((m1 (graph-us a iters)) (m2 (graph-us b iters)) (m3 (graph-us b iters)) (m4 (graph-us a iters))
+           (m5 (if use-r (graph-us r iters) 0.0)))
+      (abba a b r use-r iters (fx- k 1) (cons m1 (cons m4 sa)) (cons m2 (cons m3 sb)) (cons m5 sr)))))
+
+;; ABBA rounds of two raw line sequences: medians (a b).
+(def- abba-raw ((sa rt/RtSession) (la (list str)) (lb (list str)) (iters i64) (k i64) (xa (list f64)) (xb (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= k 0) (list (median xa) (median xb) 0.0)
+    (let* ((m1 (raw-us sa la iters)) (m2 (raw-us sa lb iters)) (m3 (raw-us sa lb iters)) (m4 (raw-us sa la iters)))
+      (abba-raw sa la lb iters (fx- k 1) (cons m1 (cons m4 xa)) (cons m2 (cons m3 xb))))))
+
+;; ---------------------------------------------------------------------------
+;; Parts
+;; ---------------------------------------------------------------------------
+
+;; TBE B = 2048: 8 tables x 100k rows, D = 128, 20 ids per bag; f32 vs bf16 tables (fast kernels on both).
+(def- tbe-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((b 2048) (nt 8) (rows 500000) (d 128) (bag 20) (l (fx* (fx* b nt) bag))
+         (ro (ok "ro" (rt/rt-upload-i64 sess (ivec (fx+ nt 1) rows 0)))) (bo (ok "bo" (rt/rt-upload-i64 sess (ivec (fx+ (fx* b nt) 1) bag 0))))
+         (idx (ok "idx" (rt/rt-upload-i64 sess (ivec l 0 rows))))
+         (w32 (ok "FILL" (rt/rt-fill sess "f32" (fx* (fx* nt rows) d) 0.03125)))
+         (w16 (ok "FILL" (rt/rt-fill sess "bf16" (fx* (fx* nt rows) d) 0.03125)))
+         (acc32 (zeros! sess 'f32 (fx* nt rows))) (acc16 (zeros! sess 'f32 (fx* nt rows)))
+         (dout (ok "dout" (rt/rt-upload-f32 sess (rnd 2 (fx* (fx* b nt) d) 1.0))))
+         (dims (list b nt d))
+         (mk (lambda (k w acc dt) (make-cs k dt sess (list w ro idx bo acc dout) dims)))
+         (f (abba (funcall mk 'tbe-fwd w32 acc32 'f32) (funcall mk 'tbe-fwd w16 acc16 'bf16) (funcall mk 'tbe-fwd w16 acc16 'bf16) nil iters rounds nil nil nil))
+         (g (abba (funcall mk 'tbe-bwd w32 acc32 'f32) (funcall mk 'tbe-bwd w16 acc16 'bf16) (funcall mk 'tbe-bwd w16 acc16 'bf16) nil iters rounds nil nil nil)))
+    (free-all! sess (list ro bo idx w32 w16 acc32 acc16 dout))
+    (print (cat "tbe: B=" (str b) " tables=" (str nt) " rows=" (str rows) " D=" (str d) " ids/bag=" (str bag)))
+    (list (report "tbe" "fwd  " (car f) (cadr f) 0.0) (report "tbe" "bwd  " (car g) (cadr g) 0.0))))
+
+;; One HSTU dtype copy on one daemon: (q k v offs dO).
+(def- hstu-up! ((sess rt/RtSession) (dt sym) (o i64-vec) (x1 f32-vec) (x2 f32-vec)) -> (list i64) (!io !fs !net !try)
+  (list (up! sess dt x1) (up! sess dt x2) (up! sess dt x2) (ok "offs" (rt/rt-upload-i64 sess o)) (up! sess dt x1)))
+
+;; ABBA of one HSTU step kind: f32, bf16 (Tensor Cores) and the bf16 CR6 reference daemon.
+(def- hstu-abba ((k sym) (sess rt/RtSession) (cr6 rt/RtSession) (h32 (list i64)) (h16 (list i64)) (hr (list i64))
+                 (dims (list i64)) (rounds i64) (iters i64)) -> (list f64) (!io !net !try)
+  (abba (make-cs k 'f32 sess h32 dims) (make-cs k 'bf16 sess h16 dims) (make-cs k 'bf16 cr6 hr dims) t iters rounds nil nil nil))
+
+;; HSTU B = 256, S = 128, H = 4, D = 64, causal: f32 (CR6 fast kernels) vs bf16 Tensor Cores, bf16 CR6 reference.
+(def- hstu-part ((sess rt/RtSession) (cr6 rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((b 256) (sl 128) (h 4) (d 64) (o (ivec (fx+ b 1) sl 0)) (tl (fx* b sl)) (n (fx* tl (fx* h d)))
+         (x1 (rnd 3 n 0.6)) (x2 (rnd 4 n 1.0))
+         (h32 (hstu-up! sess 'f32 o x1 x2)) (h16 (hstu-up! sess 'bf16 o x1 x2)) (hr (hstu-up! cr6 'bf16 o x1 x2))
+         (dims (list b tl h d sl))
+         (_w (list (graph-us (make-cs 'hstu-train 'f32 sess h32 dims) iters) (graph-us (make-cs 'hstu-train 'bf16 sess h16 dims) iters)
+                   (graph-us (make-cs 'hstu-train 'bf16 cr6 hr dims) iters)))
+         (f (hstu-abba 'hstu-fwd sess cr6 h32 h16 hr dims rounds iters)) (g (hstu-abba 'hstu-bwd sess cr6 h32 h16 hr dims rounds iters))
+         (tr (hstu-abba 'hstu-train sess cr6 h32 h16 hr dims rounds iters)))
+    (free-all! sess (append h32 h16))
+    (free-all! cr6 hr)
+    (print (cat "hstu: B=" (str b) " S=" (str sl) " H=" (str h) " D=" (str d) " causal, total_L=" (str tl)))
+    (list (report "hstu" "fwd  " (car f) (cadr f) (nth 2 f)) (report "hstu" "bwd  " (car g) (cadr g) (nth 2 g))
+          (report "hstu" "train" (car tr) (cadr tr) (nth 2 tr)))))
+
+;; An LT_GEMM line (row-major D[M,N] = A[M,K] B[K,N] + epilogue).
+(def- lt-line ((ep str) (a i64) (b i64) (d i64) (m i64) (n i64) (k i64) (bias i64)) -> str
+  (string-join (list "LT_GEMM" ep (str a) (str b) (str d) (str m) (str n) (str k) "0" "0" (str bias) "0") " "))
+
+;; GEMM_EPI M = 32768, K = 256, N = 1024: f32 relu_bias vs bf16 relu_bias, then bf16 silu_bias (Lt bias + SiLU).
+(def- gemm-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((m 32768) (k 256) (n 1024) (av (rnd 5 (fx* m k) 1.0)) (bv (rnd 6 (fx* k n) 0.1)) (cv (rnd 7 n 0.5))
+         (a32 (up! sess 'f32 av)) (b32 (up! sess 'f32 bv)) (c32 (up! sess 'f32 cv)) (d32 (zeros! sess 'f32 (fx* m n)))
+         (a16 (up! sess 'bf16 av)) (b16 (up! sess 'bf16 bv)) (c16 (up! sess 'bf16 cv)) (d16 (zeros! sess 'bf16 (fx* m n)))
+         (r (abba-raw sess (list (lt-line "relu_bias" a32 b32 d32 m n k c32)) (list (lt-line "relu_bias" a16 b16 d16 m n k c16)) iters rounds nil nil))
+         (q (abba-raw sess (list (lt-line "silu_bias" a32 b32 d32 m n k c32)) (list (lt-line "silu_bias" a16 b16 d16 m n k c16)) iters rounds nil nil))
+         (z (abba-raw sess (list (lt-line "bias" a32 b32 d32 m n k c32)) (list (lt-line "bias" a16 b16 d16 m n k c16)) iters rounds nil nil)))
+    (free-all! sess (list a32 b32 c32 d32 a16 b16 c16 d16))
+    (print (cat "gemm_epi: M=" (str m) " K=" (str k) " N=" (str n) " (cuBLASLt, f32 compute)"))
+    (list (report "gemm_epi" "relu_bias" (car r) (cadr r) 0.0) (report "gemm_epi" "bias" (car z) (cadr z) 0.0)
+          (report "gemm_epi" "silu_bias" (car q) (cadr q) 0.0))))
+
+;; A direct KERNEL_LAUNCH line of the warp LayerNorm forward (x, w, b, y handles of dtype dt).
+(def- ln-line ((kid i64) (dt sym) (x i64) (w i64) (b i64) (y i64) (rows i64) (cols i64)) -> str
+  (let* ((ty (str dt)) (rpb (lw/ln-warp-fwd-rows-per-block-dt dt rows cols)))
+    (fru/fmt-cuda-launch kid (list (fx/ (fx+ rows (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                         (list (cat "r:" ty ":" (str x)) (cat "r:" ty ":" (str w)) (cat "r:" ty ":" (str b)) (cat "w:" ty ":" (str y))
+                               (cat "s:i32:" (str cols)) (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 1.0e-5)))
+                               (cat "s:i32:" (str rows)) (cat "s:i32:" (str rpb)) (cat "s:i32:" (str (lw/ln-warp-fwd-lanes-dt dt cols)))))))
+
+;; Loads a verified kernel unchecked; returns its id.
+(def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
+  (let ((pk (ok (cat label " parse") (fe/parse-kernel ast))))
+    (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (gv/verify-kernel pk)) nil)))))
+
+;; LayerNorm 32768 x 256 (biased): the CR6 f32 warp kernel vs the 16-bit kernel.
+(def- ln-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((rows 32768) (cols 256) (xv (rnd 8 (fx* rows cols) 3.0)) (wv (rnd 9 cols 1.0)) (bv (rnd 10 cols 0.5))
+         (k32 (kload! sess "ln f32" (lw/ln-warp-fwd-ast t))) (k16 (kload! sess "ln bf16" (lw/ln-warp-fwd-ast-dt t 'bf16)))
+         (x32 (up! sess 'f32 xv)) (w32 (up! sess 'f32 wv)) (b32 (up! sess 'f32 bv)) (y32 (zeros! sess 'f32 (fx* rows cols)))
+         (x16 (up! sess 'bf16 xv)) (w16 (up! sess 'bf16 wv)) (b16 (up! sess 'bf16 bv)) (y16 (zeros! sess 'bf16 (fx* rows cols)))
+         (r (abba-raw sess (list (ln-line k32 'f32 x32 w32 b32 y32 rows cols)) (list (ln-line k16 'bf16 x16 w16 b16 y16 rows cols))
+                      iters rounds nil nil)))
+    (free-all! sess (list x32 w32 b32 y32 x16 w16 b16 y16))
+    (print (cat "layernorm: " (str rows) " x " (str cols) " with bias (f32: f64 stats, bf16: f32 warp stats)"))
+    (list (report "layernorm" "fwd  " (car r) (cadr r) 0.0))))
+
+;; ---------------------------------------------------------------------------
+;; Flagship-shaped stack (compiled plans, one CUDA Graph each)
+;; ---------------------------------------------------------------------------
+
+;; Stage kernels of the stack: f32 -> bf16 cast (copy for f32) and bias + SiLU (as in m13_cr8_bf16_tensorcore_test).
+(def- cast-ast ((dt sym)) -> any
+  (if (eq dt 'f32)
+    '(def-kernel cr8_copy_f32 ((x (slice f32 global)) (y (slice f32 global mut)) (n i64))
+       (:block (256 1 1))
+       (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))) (if (< i n) (put! y i (at x i)))))
+    '(def-kernel cr8_cast_f32_bf16 ((x (slice f32 global)) (y (slice u32 global mut)) (n i64))
+       (:block (256 1 1))
+       (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< i n)
+           (put! y i (bit-or (f32-to-bf16-u32 (at x (* i 2))) (shl (f32-to-bf16-u32 (at x (+ (* i 2) 1))) (cast u32 16)))))))))
+
+;; SiLU of an f32 value (2^x approximation).
+(def- silu-expr ((v any)) -> any
+  `(/ ,v (+ 1.0 (exp2-approx (* (- 0.0 ,v) 1.4426950408889634)))))
+
+;; y = SiLU(x + b[column]) over [M, F] (bf16: packed words).
+(def- bias-silu-ast ((dt sym)) -> any
+  (if (eq dt 'f32)
+    `(def-kernel cr8_bias_silu_f32 ((x (slice f32 global)) (b (slice f32 global)) (y (slice f32 global mut)) (n i64) (fw i64))
+       (:block (256 1 1))
+       (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< i n) (let ((a f32 (+ (at x i) (at b (% i fw))))) (put! y i ,(silu-expr 'a))))))
+    `(def-kernel cr8_bias_silu_bf16 ((x (slice u32 global)) (b (slice u32 global)) (y (slice u32 global mut)) (n i64) (fw i64))
+       (:block (256 1 1))
+       (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< i n)
+           (let* ((xw u32 (at x i)) (bw u32 (at b (% i fw)))
+                  (a f32 (+ (bf16-u32-to-f32 xw) (bf16-u32-to-f32 bw)))
+                  (c f32 (+ (bf16-u32-to-f32 (shr xw (cast u32 16))) (bf16-u32-to-f32 (shr bw (cast u32 16))))))
+             (put! y i (bit-or (f32-to-bf16-u32 ,(silu-expr 'a)) (shl (f32-to-bf16-u32 ,(silu-expr 'c)) (cast u32 16))))))))))
+
+;; Stack dims: B sequences of T tokens (one bag each), D = 4 heads x 64, MLP width F, table rows R, 8 ids per bag.
+(def- sk-b () -> i64 256)
+(def- sk-t () -> i64 128)
+(def- sk-n () -> i64 32768)
+(def- sk-d () -> i64 256)
+(def- sk-f () -> i64 1024)
+(def- sk-r () -> i64 50000)
+
+;; One stack's resident handles and kernels.
+(struct Sk (dt sym) (w i64) (acc i64) (ro i64) (lnw i64) (lnb i64) (w1 i64) (b1 i64) (w2 i64) (kc i64) (kl i64) (ks i64))
+
+;; Uploads one stack in dt.
+(def- sk-up! ((sess rt/RtSession) (dt sym)) -> Sk (!io !fs !fs-ro !net !try)
+  (make-sk dt (up! sess dt (rnd 61 (fx* (sk-r) (sk-d)) 0.8)) (ok "acc" (rt/rt-upload-f32 sess (f32-vec-make (sk-r) 0.0)))
+           (ok "ro" (rt/rt-upload-i64 sess (ivec 2 (sk-r) 0))) (up! sess dt (rnd 62 (sk-d) 1.0)) (up! sess dt (rnd 63 (sk-d) 0.2))
+           (up! sess dt (rnd 64 (fx* (sk-d) (sk-f)) 0.06)) (up! sess dt (rnd 65 (sk-f) 0.3))
+           (up! sess dt (rnd 66 (fx* (sk-f) (sk-d)) 0.03))
+           (kload! sess "cast" (cast-ast dt)) (kload! sess "ln" (lw/ln-warp-fwd-ast-dt t dt)) (kload! sess "act" (bias-silu-ast dt))))
+
+;; Elements (f32) or words (bf16) of an n-element stage buffer.
+(def- units ((k Sk) (n i64)) -> i64
+  (if (eq (sk-dt k) 'f32) n (fx/ n 2)))
+
+;; Forward plan lines (register = line, output r:9): TBE_FWD, cast, HSTU_ATTN_FWD, LayerNorm, GEMM, bias + SiLU, GEMM.
+(def- sk-fwd-lines ((k Sk)) -> (list str)
+  (let* ((ty (str (sk-dt k))) (n (sk-n)) (d (sk-d)) (nd (fx* n d)) (nf (fx* n (sk-f)))
+         (rpb (lw/ln-warp-fwd-rows-per-block-dt (sk-dt k) n d)) (uc (units k nd)) (uf (units k nf)) (hh (lambda (h) (cat "h:" (str h)))))
+    (list (cat "TBE_FWD " (funcall hh (sk-w k)) " " (funcall hh (sk-ro k)) " p:0 p:1 none " (str n) " 1 " (str d) " 0")
+          (cat "FILL " ty " " (str nd) " 0.0")
+          (fru/fmt-cuda-launch (sk-kc k) (list (fx/ (fx+ uc 255) 256) 1 1) '(256 1 1)
+                               (list "r:f32:r:0" (cat "w:" ty ":r:1") (cat "s:i64:" (str uc))))
+          (cat "HSTU_ATTN_FWD r:1 r:1 r:1 p:2 none " (str (sk-b)) " " (str n) " 4 64 " (str (sk-t)) " 0 0.125 0 1")
+          (cat "FILL " ty " " (str nd) " 0.0")
+          (fru/fmt-cuda-launch (sk-kl k) (list (fx/ (fx+ n (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                               (list (cat "r:" ty ":r:3") (cat "r:" ty ":" (funcall hh (sk-lnw k))) (cat "r:" ty ":" (funcall hh (sk-lnb k)))
+                                     (cat "w:" ty ":r:4") (cat "s:i32:" (str d)) (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 1.0e-5)))
+                                     (cat "s:i32:" (str n)) (cat "s:i32:" (str rpb)) (cat "s:i32:" (str (lw/ln-warp-fwd-lanes-dt (sk-dt k) d)))))
+          (cat "GEMM r:4 " (funcall hh (sk-w1 k)) " " (str n) " " (str (sk-f)) " " (str d) " 0 0")
+          (cat "FILL " ty " " (str nf) " 0.0")
+          (fru/fmt-cuda-launch (sk-ks k) (list (fx/ (fx+ uf 255) 256) 1 1) '(256 1 1)
+                               (list (cat "r:" ty ":r:6") (cat "r:" ty ":" (funcall hh (sk-b1 k))) (cat "w:" ty ":r:7")
+                                     (cat "s:i64:" (str uf)) (cat "s:i64:" (str (units k (sk-f))))))
+          (cat "GEMM r:7 " (funcall hh (sk-w2 k)) " " (str n) " " (str d) " " (str (sk-f)) " 0 0"))))
+
+;; Train lines: the forward, HSTU_ATTN_BWD (p:3 upstream gradient), dQ + dK + dV and the in-place TBE update (r:16).
+(def- sk-train-lines ((k Sk)) -> (list str)
+  (let* ((nd (fx* (sk-n) (sk-d))) (sn (str nd)))
+    (append (sk-fwd-lines k)
+            (list (cat "HSTU_ATTN_BWD p:3 r:1 r:1 r:1 p:2 none " (str (sk-b)) " " (str (sk-n)) " 4 64 " (str (sk-t)) " 0 0.125 0 1")
+                  (cat "COPY_STRIDED r:10 1 0 " sn " 1 " sn " 0 1") (cat "COPY_STRIDED r:10 1 " sn " " sn " 1 " sn " 0 1")
+                  (cat "COPY_STRIDED r:10 1 " (str (fx* 2 nd)) " " sn " 1 " sn " 0 1")
+                  "EW_BINARY add r:11 r:12" "EW_BINARY add r:14 r:13"
+                  (cat "TBE_BWD_ADAGRAD h:" (str (sk-w k)) " h:" (str (sk-acc k)) " r:15 h:" (str (sk-ro k))
+                       " p:0 p:1 none " (str (sk-n)) " 1 " (str (sk-d)) " 0.01 1e-8 0.0 0 1")))))
+
+;; Median wall time (us) of n PLAN_RUN steps (each returns after its graph replay); outputs are freed.
+(def- plan-us ((sess rt/RtSession) (plan i64) (ins (list i64)) (n i64) (acc (list f64))) -> f64 (!io !net !try)
+  (if (fx<= n 0) (median acc)
+    (let* ((t0 (sys-time-ns)) (outs (ok "PLAN_RUN" (rt/rt-plan-run sess plan ins nil))) (t1 (sys-time-ns)))
+      (free-all! sess outs)
+      (plan-us sess plan ins (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1000.0) acc)))))
+
+;; The stack part: f32 vs bf16 inference and train steps (plans captured as one CUDA Graph each).
+(def- stack-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((k32 (sk-up! sess 'f32)) (k16 (sk-up! sess 'bf16))
+         (idx (ok "ids" (rt/rt-upload-i64 sess (ivec (fx* 8 (sk-n)) 0 (sk-r))))) (bo (ok "bags" (rt/rt-upload-i64 sess (ivec (fx+ (sk-n) 1) 8 0))))
+         (so (ok "seqs" (rt/rt-upload-i64 sess (ivec (fx+ (sk-b) 1) (sk-t) 0))))
+         (do32 (up! sess 'f32 (rnd 72 (fx* (sk-n) (sk-d)) 0.5))) (do16 (up! sess 'bf16 (rnd 72 (fx* (sk-n) (sk-d)) 0.5)))
+         (pi32 (ok "plan" (rt/rt-plan-create sess 3 '(9) (sk-fwd-lines k32)))) (pi16 (ok "plan" (rt/rt-plan-create sess 3 '(9) (sk-fwd-lines k16))))
+         (pt32 (ok "plan" (rt/rt-plan-create sess 4 '(9 16) (sk-train-lines k32)))) (pt16 (ok "plan" (rt/rt-plan-create sess 4 '(9 16) (sk-train-lines k16))))
+         (in3 (list idx bo so)) (n (fx* rounds iters))
+         (_w (list (plan-us sess pi32 in3 3 nil) (plan-us sess pi16 in3 3 nil) (plan-us sess pt32 (list idx bo so do32) 3 nil)
+                   (plan-us sess pt16 (list idx bo so do16) 3 nil)))
+         (i32 (plan-us sess pi32 in3 n nil)) (i16 (plan-us sess pi16 in3 n nil))
+         (t32 (plan-us sess pt32 (list idx bo so do32) n nil)) (t16 (plan-us sess pt16 (list idx bo so do16) n nil)))
+    (map-plans-free! sess (list pi32 pi16 pt32 pt16))
+    (free-all! sess (list idx bo so do32 do16 (sk-w k32) (sk-acc k32) (sk-ro k32) (sk-lnw k32) (sk-lnb k32) (sk-w1 k32) (sk-b1 k32)
+                          (sk-w2 k32) (sk-w k16) (sk-acc k16) (sk-ro k16) (sk-lnw k16) (sk-lnb k16) (sk-w1 k16) (sk-b1 k16) (sk-w2 k16)))
+    (print (cat "stack: B=" (str (sk-b)) " x T=" (str (sk-t)) " tokens, D=" (str (sk-d)) " (4 x 64), MLP " (str (sk-d)) "->"
+                (str (sk-f)) "->" (str (sk-d)) ", table " (str (sk-r)) " x " (str (sk-d)) ", one CUDA Graph per plan"))
+    (list (report "flagship" "infer" i32 i16 0.0) (report "flagship" "train" t32 t16 0.0))))
+
+;; Frees plans.
+(def- map-plans-free! ((sess rt/RtSession) (ps (list i64))) -> bool (!io !net !try)
+  (if (null ps) t (let ((_f (ok "PLAN_FREE" (rt/rt-plan-free sess (car ps))))) (map-plans-free! sess (cdr ps)))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; True when name (trimmed entries) appears in names.
+(def- listed ((name str) (names (list str))) -> bool
+  (cond ((null names) nil) ((equal name (s/trim (car names))) t) (t (listed name (cdr names)))))
+
+;; Runs the selected parts.
+(def- run-parts ((sess rt/RtSession) (cr6 rt/RtSession) (parts (list str)) (rounds i64) (iters i64)) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (append (if (listed "tbe" parts) (tbe-part sess rounds iters) nil)
+          (append (if (listed "hstu" parts) (hstu-part sess cr6 rounds iters) nil)
+                  (append (if (listed "gemm" parts) (gemm-part sess rounds iters) nil)
+                          (append (if (listed "ln" parts) (ln-part sess rounds iters) nil)
+                                  (if (listed "stack" parts) (stack-part sess rounds iters) nil))))))
+
+;; Launcher exporting the variant's environment before exec'ing the daemon.
+(def- launcher! ((dir str) (bin str) (name str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check "write launcher" (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Starts the daemons, runs the parts and writes the optional JSON.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (daemon))
+         (dir (sh/mktemp-dir "alien-cr8-bench"))
+         (parts (s/split-str (sh/getenv-or "ALIEN_BENCH_PARTS" "tbe,hstu,gemm,ln,stack") ","))
+         (sess (ok "cuda daemon" (rt/rt-start (launcher! dir bin "cuda-tc" "ALIEN_ML_HSTU_TC=1 ALIEN_ML_PLAN_CGRAPH=1") "cuda")))
+         (cr6 (ok "cr6 daemon" (rt/rt-start (launcher! dir bin "cuda-cr6" "ALIEN_ML_HSTU_TC=0") "cuda")))
+         (r (xa-try (lambda ()
+                      (print (cat "bench_cr8_bf16_tensorcore: f32 vs native bf16, GPU " (get (ok "INFO" (rt/rt-info sess)) "device_name")))
+                      (run-parts sess cr6 parts (env-int "ALIEN_BENCH_ROUNDS" 3) (env-int "ALIEN_BENCH_ITERS" 20))))))
+    (rt/rt-stop sess)
+    (rt/rt-stop cr6)
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (let ((out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+      (if (equal out "") t
+        (sh/write-atomic out (cat "{\"bench\":\"cr8_bf16_tensorcore\",\"results\":[" (string-join (at r 1) ",") "]}\n") 420)))
+    (print "BENCH_CR8_BF16_TENSORCORE_DONE")
+    0))

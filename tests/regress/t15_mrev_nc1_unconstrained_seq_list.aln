@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge review NC1: an unconstrained parameterized impl over (list a) dispatches from an unconstrained generic.
+(trait (Seq c)
+  (:type Elem)
+  (seq-len ((xs c)) -> i64))
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  (def seq-len ((xs (list a))) -> i64 (len xs)))
+(def (f a) ((xs (list a))) -> i64 (seq-len xs))
+(def main () -> i64 (f (list 1 2 3)))

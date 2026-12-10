@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C3 review: pmap-vec over a vector whose slot owes an obligation is rejected.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "ESCAPED!") (+ x 1))
+
+;; A pure increment the worker passes.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; Maps over the vector of lists.
+(def main () -> any (!io !dyn !actors) (pmap-vec (lambda (l) (funcall (cadr l) inc)) (vec (list 1 2) (list 1 pure-g))))

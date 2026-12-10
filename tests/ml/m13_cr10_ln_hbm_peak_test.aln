@@ -1,0 +1,486 @@
+;;; tests/ml/m13_cr10_ln_hbm_peak_test.aln -- CR10-W3 multi-row u64-word BF16/FP16 warp LayerNorm verification.
+;;;
+;;; Certifies:
+;;;   1. Pure generator invariants: the f32 forward AST is the CR6 AST (fingerprinted), the 16-bit width predicate
+;;;      is unchanged, ln-warp-fwd-ast-for routes 16-bit cols % 4 = 0 to a CR10 u64-word class kernel and every
+;;;      other width to the CR9 u32-word kernel with the CR9 rows-per-block and lanes, rows-per-block is >= 1, the
+;;;      module compiles under --caps none, every 16-bit kernel (the all-class kernel and one kernel per width
+;;;      class) verifies, and ptxas reports 0 stack / 0 spill / 0 warnings on sm_80, sm_86, sm_90, sm_100.
+;;;   2. Live CUDA (skipped without a CUDA daemon): ln-warp-inv-sqrt is bit-identical to div.rn(1, sqrt.rn(v)) for
+;;;      every non-negative f32 v; bf16 / f16, biased and unbiased, even D = 2..4098 through ln-warp-fwd-ast-for
+;;;      (every register class exact and guarded, wide rows, D % 4 = 2 on CR9), row counts off every step, forced
+;;;      rows-per-block of 1, 3 and 5, NaN / Inf rows, f16 values near 1e4, bf16 large-mean tiny-spread rows and
+;;;      constant rows: <= 1 ULP vs the CR6 f32 kernel rounded to the 16-bit type, y bytes past the tensor untouched
+;;;      and bit-identical CUDA Graph replay; the CR10 kernels touch no memory for odd D or
+;;;      D % 4 = 2 (1 x 524289 once overran y by 3 MiB and poisoned the session); and no handle leaks.
+
+(import ml.runtime :as rt)
+(import ml.cuda_ln_warp :as lw)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.graph :as gr)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a diagnostic message.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr10_ln_hbm_peak_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr10_ln_hbm_peak_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Value of element i (row i / d) for data pattern kind: 0 uniform (-scale, scale), 1 NaN at pos, 2 +Inf at pos,
+;; 3 large mean (scale * 300) with unit spread, 4 constant rows (scale) every third row.
+(def- cell ((kind i64) (i i64) (d i64) (x i64) (scale f64) (pos i64)) -> f64
+  (let ((u (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))))
+    (cond ((and (fx= kind 1) (fx= i pos)) (f64/ 0.0 0.0))
+          ((and (fx= kind 2) (fx= i pos)) (f64/ 1.0 0.0))
+          ((fx= kind 3) (f64+ (f64* scale 300.0) (f64/ u scale)))
+          ((and (fx= kind 4) (fx= (fxmod (fx/ i d) 3) 0)) scale)
+          (t u))))
+
+;; Builds an f32-vec of n values of data pattern kind.
+(def- rnd ((seed i64) (n i64) (d i64) (scale f64) (kind i64) (pos i64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n d (lcg (fx+ seed 13)) scale kind pos))
+
+;; Tail loop for rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (d i64) (x i64) (scale f64) (kind i64) (pos i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (cell kind i d x scale pos))))
+      (rnd-fill! v1 (fx+ i 1) n d (lcg x) scale kind pos))))
+
+;; Polynomial fingerprint of a string (base 131, mod 1e9 + 7).
+(def- fp ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h
+    (fp txt (fx+ i 1) (fxmod (fx+ (fx* h 131) (byte txt i)) 1000000007))))
+
+;; Uploads an f32-vec as dt (f32, bf16, or f16).
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
+            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
+            (t (rt/rt-upload-f32 sess v)))))
+
+;; Downloads a dt handle widened to f32.
+(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok (cat "download " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+            ((eq dt 'f16) (rt/rt-download-f16 sess h))
+            (t (rt/rt-download-f32 sess h)))))
+
+;; Frees a list of handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Reads an integer counter field from daemon INFO.
+(def- info-int ((sess rt/RtSession) (field str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) field))))
+    (if (null v) -1 v)))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: pure generator invariants and ptxas certification
+;; ---------------------------------------------------------------------------
+
+;; True when the forward dispatch for (rows, cols) is consistent: a positive rows-per-block, the CR10 u64-word
+;; kernel exactly for 16-bit cols % 4 = 0, and the CR9 rows-per-block and lanes everywhere else.
+(def- rpb-ok ((dt sym) (rows i64) (cols i64)) -> bool
+  (let ((rpb (lw/ln-warp-fwd-rows-per-block-dt dt rows cols)) (u64 (lw/ln-warp-fwd-u64-p dt cols)))
+    (and (fx>= rpb 1) (eq u64 (fx= (fxmod cols 4) 0))
+         (or u64 (and (fx= rpb (lw/ln-cr9-fwd-rows-per-block-dt dt rows cols))
+                      (fx= (lw/ln-warp-fwd-lanes-dt dt cols) (lw/ln-warp-fwd-lanes cols)))))))
+
+;; Checks rpb-ok over cols 1..n for a few row counts.
+(def- rpb-sweep ((dt sym) (c i64) (n i64)) -> bool
+  (if (fx> c n) t
+    (and (check (cat "rows-per-block contract " (str dt) " cols=" (str c))
+                (and (rpb-ok dt 1 c) (rpb-ok dt 37 c) (rpb-ok dt 4099 c) (rpb-ok dt 32768 c) (rpb-ok dt 1000003 c)))
+         (rpb-sweep dt (fx+ c 1) n))))
+
+;; Certifies one PTX file on arch: n entries with 0 stack / 0 spill and 0 warnings.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (opt bool) (what str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2)))
+         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+    (cond
+      ((and opt (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " arch ": not supported")))
+      (t (check (cat "ptxas " what " " arch ": " (at r 2)) (fx= 0 (at r 0)))
+         (check (cat what " " arch ": warning: " txt) (not (s/contains txt "arning")))
+         (check (cat what " " arch ": expected " (str n) " zero-spill entries, got " (str zeros)) (fx= n zeros))
+         (print (cat "[PASS] ptxas " arch " " what ": 0 stack/spill, 0 warnings"))))
+    t))
+
+;; Certifies one kernel AST with ptxas across sm_80, sm_86, sm_90 and sm_100.
+(def- cert-ks! ((ptxas str) (dir str) (ks (list any))) -> bool (!io !fs !exec !try)
+  (if (null ks) t
+    (let* ((item (car ks))
+           (gk (ok (car item) (lw/ln-kernel-verified (cdr item))))
+           (ptx (ok (cat "emit " (car item)) (pe/emit-ptx (ir/gir-with-checked gk nil) 'sm_80)))
+           (p (sh/path-join dir (cat (car item) ".ptx"))))
+      (sh/write-atomic p ptx 384)
+      (and (ptxas-arch! ptxas p dir "sm_80" 1 nil (car item))
+           (ptxas-arch! ptxas p dir "sm_86" 1 nil (car item))
+           (ptxas-arch! ptxas p dir "sm_90" 1 nil (car item))
+           (ptxas-arch! ptxas p dir "sm_100" 1 t (car item))
+           (cert-ks! ptxas dir (cdr ks))))))
+
+;; One width of every CR10 class (guarded and exact register classes, then long rows).
+(def- class-widths () -> (list i64)
+  '(16 32 48 64 96 128 192 256 384 512 640 768 832 960 1024 2048))
+
+;; The four all-class CR10 16-bit kernels, then the class kernels of bf16 biased and f16 unbiased.
+(def- cr10-ks () -> (list any)
+  (append (list (cons "ln_bf16" (lw/ln-warp-fwd-ast-dt nil 'bf16)) (cons "ln_bf16_bias" (lw/ln-warp-fwd-ast-dt t 'bf16))
+                (cons "ln_f16" (lw/ln-warp-fwd-ast-dt nil 'f16)) (cons "ln_f16_bias" (lw/ln-warp-fwd-ast-dt t 'f16)))
+          (class-ks t 'bf16 (class-widths)) (class-ks nil 'f16 (class-widths))))
+
+;; (label . ast) of the ln-warp-fwd-ast-for kernel of each width.
+(def- class-ks ((biased bool) (dt sym) (ds (list i64))) -> (list any)
+  (if (null ds) nil
+    (cons (cons (cat "ln_" (str dt) (if biased "_bias_" "_") (str (car ds))) (lw/ln-warp-fwd-ast-for biased dt (car ds)))
+          (class-ks biased dt (cdr ds)))))
+
+;; Distinct kernel names (def-kernel heads) of the class kernels of ds.
+(def- class-names ((ds (list i64)) (acc (list str))) -> (list str)
+  (if (null ds) acc
+    (let ((nm (str (cadr (lw/ln-warp-fwd-ast-for t 'bf16 (car ds))))))
+      (class-names (cdr ds) (if (member-str nm acc) acc (cons nm acc))))))
+
+;; True when s is in xs.
+(def- member-str ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
+
+;; Source of a probe that compiles exp.ml.cuda_ln_warp under --caps none (zero effects, zero !dyn closures).
+(def- caps-probe-src () -> str
+  (cat "(import ml.cuda_ln_warp :as lw)\n"
+       "(def main () -> str\n"
+       "  (let* ((a (lw/ln-warp-fwd-ast-dt t 'bf16)) (b (lw/ln-warp-fwd-ast-for nil 'f16 192)) (c (lw/ln-cr9-fwd-ast-dt t 'bf16))\n"
+       "         (r (lw/ln-warp-fwd-rows-per-block-dt 'bf16 32768 256)) (l (lw/ln-warp-fwd-lanes-dt 'f16 130)))\n"
+       "    (if (and (pairp a) (pairp b) (pairp c) (fx= r 4) (fx= l 32)) \"CR10_LN_CAPS_NONE_OK\" (error \"probe\"))))\n"))
+
+;; Compiles and runs the --caps none probe with build/alien ([SKIP] when build/alien is absent).
+(def- caps-none! ((dir str)) -> bool (!io !fs !exec !try)
+  (if (not (sh/exec-p "build/alien"))
+    (progn (print "[SKIP] --caps none probe: build/alien not found") t)
+    (let* ((src (sh/path-join dir "caps_probe.aln"))
+           (_w (check "write caps probe" (sh/write-atomic src (caps-probe-src) 384)))
+           (r (sh/exec-cmd (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
+      (check (cat "--caps none probe: " (at r 1) (at r 2)) (and (fx= 0 (at r 0)) (s/contains (at r 1) "CR10_LN_CAPS_NONE_OK")))
+      (print "[PASS] exp.ml.cuda_ln_warp compiles and runs under --caps none (0 !dyn)")
+      t)))
+
+;; Gate 1: pure invariants, verification and ptxas certification ([SKIP] without ptxas).
+(def- gate-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (check "f32 LayerNorm AST must stay the CR6 AST"
+         (and (equal (lw/ln-warp-fwd-ast-dt t 'f32) (lw/ln-warp-fwd-ast t))
+              (equal (lw/ln-warp-fwd-ast-dt nil 'f32) (lw/ln-warp-fwd-ast nil))))
+  (check (cat "f32 LayerNorm AST fingerprint changed: " (str (fp (format-sexp (lw/ln-warp-fwd-ast t)) 0 7)))
+         (and (fx= (fp (format-sexp (lw/ln-warp-fwd-ast t)) 0 7) 880370205)
+              (fx= (fp (format-sexp (lw/ln-warp-fwd-ast nil)) 0 7) 746869638)))
+  (check "16-bit LayerNorm width predicate"
+         (and (lw/ln-warp-dt-ok-p 'bf16 64) (lw/ln-warp-dt-ok-p 'f16 130) (not (lw/ln-warp-dt-ok-p 'f16 63))
+              (lw/ln-warp-dt-ok-p 'f32 63)))
+  (check "f32 rows-per-block is the CR6 rule"
+         (and (fx= (lw/ln-warp-fwd-rows-per-block-dt 'f32 32768 256) (lw/ln-warp-fwd-rows-per-block 32768 256))
+              (fx= (lw/ln-warp-fwd-rows-per-block-dt 'f32 65536 64) (lw/ln-warp-fwd-rows-per-block 65536 64))))
+  (rpb-sweep 'bf16 1 4100)
+  (rpb-sweep 'f16 1 300)
+  (check "every class width maps to its own CR10 class kernel" (fx= (length (class-names (class-widths) nil)) 16))
+  (check "D % 4 != 0 takes the CR9 kernel"
+         (and (equal (lw/ln-warp-fwd-ast-for t 'bf16 130) (lw/ln-cr9-fwd-ast-dt t 'bf16))
+              (equal (lw/ln-warp-fwd-ast-for nil 'f16 1026) (lw/ln-cr9-fwd-ast-dt nil 'f16))
+              (equal (lw/ln-warp-fwd-ast-for t 'f32 256) (lw/ln-warp-fwd-ast t))))
+  (check "layernorm-launch-spec-dt matches layernorm-ast-dt width contract (rejects 16-bit cols % 4 = 2)"
+         (let ((mk (lambda ((dt sym) (cols i64)) -> any
+                     (let* ((nx (gr/make-mlnode 0 0 0 'input 'input dt (list 16 cols) (list cols 1) 0 nil nil nil))
+                            (nw (gr/make-mlnode 1 0 0 'input 'input dt (list cols) '(1) 0 nil nil nil))
+                            (nl (gr/make-mlnode 2 0 0 'op 'layer-norm dt (list 16 cols) (list cols 1) 0 '(0 1) '(1.0e-5) nil)))
+                       (cr/layernorm-launch-spec-dt nl (vec nx nw nl))))))
+           (and (not (null (mk 'bf16 64)))
+                (null (mk 'bf16 130))
+                (null (mk 'bf16 63))
+                (not (null (mk 'f16 128)))
+                (null (mk 'f16 1026))
+                (not (null (mk 'f32 63))))))
+  (print "[PASS] generator invariants: f32 AST fingerprint, width predicate, dispatch and rows-per-block contract")
+  (caps-none! dir)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (let ((_v (forms-ok (cr10-ks))))
+        (print "[SKIP] ptxas certification: ptxas not found")
+        t)
+      (cert-ks! ptxas dir (cr10-ks)))))
+
+;; Verifies every kernel AST of the list (used when ptxas is absent).
+(def- forms-ok ((ks (list any))) -> bool
+  (if (null ks) t (let ((_k (ok (car (car ks)) (lw/ln-kernel-verified (cdr (car ks)))))) (forms-ok (cdr ks)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: live CUDA accuracy, tail preservation and CUDA Graph replay
+;; ---------------------------------------------------------------------------
+
+;; Loads a verified LayerNorm kernel unchecked onto the GPU daemon.
+(def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
+  (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (lw/ln-kernel-verified ast)) nil))))
+
+;; Formats an f64 launch scalar bit-exactly.
+(def- f64-tok ((v f64)) -> str
+  (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 v))))
+
+;; LayerNorm plan lines: y = FILL of n * d + extra elements set to 7.0, then one launch over n rows with rpb rows
+;; per block (rpb <= 0 takes ln-warp-fwd-rows-per-block-dt).
+(def- ln-lines ((kid i64) (dt sym) (n i64) (d i64) (biased bool) (rpb0 i64) (extra i64)) -> (list str)
+  (let* ((rpb (if (fx> rpb0 0) rpb0 (lw/ln-warp-fwd-rows-per-block-dt dt n d))) (ty (str dt)))
+    (list (cat "FILL " ty " " (str (fx+ (fx* n d) extra)) " 7.0")
+          (fru/fmt-cuda-launch kid (list (fx/ (fx+ n (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                               (append (list (cat "r:" ty ":p:0") (cat "r:" ty ":p:1"))
+                                       (append (if biased (list (cat "r:" ty ":p:2")) nil)
+                                               (list (cat "w:" ty ":r:0") (cat "s:i32:" (str d)) (f64-tok 1.0e-5)
+                                                     (cat "s:i32:" (str n)) (cat "s:i32:" (str rpb))
+                                                     (cat "s:i32:" (str (lw/ln-warp-fwd-lanes-dt dt d))))))))))
+
+;; Runs a LayerNorm plan twice (checking bit-identical CUDA Graph replay) and returns y's raw bytes.
+(def- ln-run-bytes! ((gpu rt/RtSession) (kid i64) (dt sym) (n i64) (d i64) (biased bool) (rpb i64) (extra i64)
+                     (ins (list i64))) -> str (!io !fs !fs-ro !net !try)
+  (let* ((plan (ok "PLAN_CREATE" (rt/rt-plan-create gpu (length ins) '(0) (ln-lines kid dt n d biased rpb extra))))
+         (o1 (ok "PLAN_RUN" (rt/rt-plan-run gpu plan ins nil)))
+         (o2 (ok "PLAN_RUN" (rt/rt-plan-run gpu plan ins nil)))
+         (b1 (ok "y1" (rt/rt-download-bytes gpu (car o1))))
+         (b2 (ok "y2" (rt/rt-download-bytes gpu (car o2)))))
+    (free-all! gpu (append o1 o2))
+    (ok "PLAN_FREE" (rt/rt-plan-free gpu plan))
+    (check (cat "LN " (str dt) " " (str n) "x" (str d) " replay not bit-identical") (equal b1 b2))
+    b1))
+
+;; Maps a 16-bit bf16/f16 bit pattern to a signed monotonic integer order for exact ULP distance.
+(def- u16-ord ((u i64)) -> i64
+  (if (fx>= u 32768) (fx- 0 (fxand u 32767)) u))
+
+;; True when u is a NaN bit pattern for dt (bf16 or f16).
+(def- u16-nan-p ((dt sym) (u i64)) -> bool
+  (let ((mag (fxand u 32767)))
+    (if (eq dt 'bf16) (fx> mag 32640) (fx> mag 31744))))
+
+;; Little-endian 16-bit element i of raw bytes.
+(def- u16-at ((b str) (i i64)) -> i64
+  (fxor (byte b (fx* i 2)) (fxshl (byte b (fx+ (fx* i 2) 1)) 8)))
+
+;; 2^e as an exact f64.
+(def- pow2 ((e i64) (acc f64)) -> f64
+  (cond ((fx= e 0) acc) ((fx> e 0) (pow2 (fx- e 1) (f64* acc 2.0))) (t (pow2 (fx+ e 1) (f64* acc 0.5)))))
+
+;; Decodes a finite bf16 / f16 bit pattern to f64.
+(def- u16-val ((dt sym) (u i64)) -> f64
+  (let* ((mb (if (eq dt 'bf16) 7 10)) (bias (if (eq dt 'bf16) 127 15))
+         (ex (fxand (fxshr u mb) (if (eq dt 'bf16) 255 31))) (m (fxand u (fx- (fxshl 1 mb) 1)))
+         (mag (if (fx= ex 0) (f64* (f64 m) (pow2 (fx- (fx- 1 bias) mb) 1.0))
+                (f64* (f64 (fx+ m (fxshl 1 mb))) (pow2 (fx- (fx- ex bias) mb) 1.0)))))
+    (if (fx>= u 32768) (f64- 0.0 mag) mag)))
+
+;; Absolute value of f64.
+(def- abs-f ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Diff tally: differing elements, max ULP distance over outputs with |ref| >= 1/64, and near-zero outputs
+;; (|ref| < 1/64, where f32 statistics' ~1e-7 absolute error spans several 16-bit ULPs) off by more than 1 ULP
+;; but within 2^-15 absolute.
+(struct Tally (cnt i64) (mx i64) (nz i64))
+
+;; Tallies [i, n) of ours (a) against the reference (b); a NaN mismatch or a near-zero miss past 2^-15 is fatal.
+(def- ulp-diff ((dt sym) (a str) (b str) (i i64) (n i64) (tl Tally)) -> Tally
+  (if (fx>= i n) tl
+    (let* ((ua (u16-at a i)) (ub (u16-at b i)) (na (u16-nan-p dt ua)) (nb (u16-nan-p dt ub)))
+      (cond
+        ((and na nb) (ulp-diff dt a b (fx+ i 1) n tl))
+        ((or na nb) (make-tally (fx+ (tally-cnt tl) 1) 999999 (tally-nz tl)))
+        ((fx= ua ub) (ulp-diff dt a b (fx+ i 1) n tl))
+        (t (let* ((dd (fx- (u16-ord ua) (u16-ord ub))) (ad (if (fx< dd 0) (fx- 0 dd) dd))
+                  (rv (u16-val dt ub)) (near (and (fx> ad 1) (f64< (abs-f rv) 0.015625))))
+             (cond
+               ((and near (not (f64> (abs-f (f64- (u16-val dt ua) rv)) 3.0517578125e-05)))
+                (ulp-diff dt a b (fx+ i 1) n (make-tally (fx+ (tally-cnt tl) 1) (tally-mx tl) (fx+ (tally-nz tl) 1))))
+               (t (ulp-diff dt a b (fx+ i 1) n
+                            (make-tally (fx+ (tally-cnt tl) 1) (if (fx> ad (tally-mx tl)) ad (tally-mx tl)) (tally-nz tl)))))))))))
+
+;; True when every 16-bit element in [i, n) of b equals pattern u.
+(def- all-eq ((b str) (i i64) (n i64) (u i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((fx= (u16-at b i) u) (all-eq b (fx+ i 1) n u))
+        (t nil)))
+
+;; One LayerNorm case: dt, n x d, bias, data kind and scale, forced rows-per-block (0 default).
+(struct LnCase (dt sym) (n i64) (d i64) (biased bool) (kind i64) (scale f64) (rpb i64))
+
+;; Runs one case on kernel k16 (ln-warp-fwd-ast-for) against the CR6 f32 kernels k32s (unbiased, biased): <= 1 ULP
+;; vs CR6 f32 rounded to dt (<= 0.1% of elements differ), y tail untouched, replay exact.
+(def- ln-case! ((gpu rt/RtSession) (k16 i64) (k32s (list i64)) (c LnCase)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dt (lncase-dt c)) (n (lncase-n c)) (d (lncase-d c)) (biased (lncase-biased c)) (nd (fx* n d))
+         (k32 (nth (if biased 1 0) k32s))
+         (hx (up! gpu dt (rnd (fx+ d 51) nd d (lncase-scale c) (lncase-kind c) (fx+ d 3))))
+         (hw (up! gpu dt (rnd 52 d d 1.5 0 -1))) (hb (up! gpu dt (rnd 53 d d 0.5 0 -1)))
+         (gx (up! gpu 'f32 (down! gpu dt hx))) (gw (up! gpu 'f32 (down! gpu dt hw))) (gb (up! gpu 'f32 (down! gpu dt hb)))
+         (b16 (ln-run-bytes! gpu k16 dt n d biased (lncase-rpb c) 5 (if biased (list hx hw hb) (list hx hw))))
+         (p32 (ok "PLAN_CREATE f32" (rt/rt-plan-create gpu (if biased 3 2) '(0) (ln-lines k32 'f32 n d biased 0 0))))
+         (o32 (ok "PLAN_RUN f32" (rt/rt-plan-run gpu p32 (if biased (list gx gw gb) (list gx gw)) nil)))
+         (h32 (up! gpu dt (down! gpu 'f32 (car o32))))
+         (want (ok "want" (rt/rt-download-bytes gpu h32)))
+         (h7 (up! gpu dt (f32-vec-make 1 7.0)))
+         (seven (u16-at (ok "seven" (rt/rt-download-bytes gpu h7)) 0))
+         (dd (ulp-diff dt b16 want 0 nd (make-tally 0 0 0)))
+         (lab (cat "LN " (str dt) (if biased " bias " " ") (str n) "x" (str d) " kind=" (str (lncase-kind c))
+                   (if (fx> (lncase-rpb c) 0) (cat " rpb=" (str (lncase-rpb c))) ""))))
+    (free-all! gpu (append o32 (list hx hw hb gx gw gb h32 h7)))
+    (ok "PLAN_FREE f32" (rt/rt-plan-free gpu p32))
+    (check (cat lab ": max_ulp=" (str (tally-mx dd)) " > 1 (" (str (tally-cnt dd)) " diffs)") (fx<= (tally-mx dd) 1))
+    (check (cat lab ": too many diffs " (str (tally-cnt dd)) "/" (str nd)) (fx<= (fx* 1000 (tally-cnt dd)) (fx+ nd 999)))
+    (if (fx> (tally-nz dd) 0) (print (cat "  [NOTE] " lab ": " (str (tally-nz dd)) " near-zero outputs within 2^-15 absolute")) nil)
+    (check (cat lab ": y bytes past the tensor changed") (all-eq b16 nd (fx+ nd 5) seven))
+    t))
+
+;; Runs every case on its ln-warp-fwd-ast-for kernel (loaded once per kernel name into the cache kc).
+(def- run-cases! ((gpu rt/RtSession) (k32s (list i64)) (cs (list LnCase)) (kc (map str i64)) (done i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (if (null cs) done
+    (let* ((c (car cs)) (ast (lw/ln-warp-fwd-ast-for (lncase-biased c) (lncase-dt c) (lncase-d c)))
+           (nm (str (cadr ast))) (hit (get-or kc nm -1)) (kid (if (fx>= hit 0) hit (kload! gpu nm ast)))
+           (_c (ln-case! gpu kid k32s c)))
+      (run-cases! gpu k32s (cdr cs) (put kc nm kid) (fx+ done 1)))))
+
+;; The live case matrix: every width class, both dtypes, bias and no bias, adversarial data and block cuts.
+(def- cases () -> (list LnCase)
+  (append
+    (forms-case 'bf16 37 t 0 3.0 0 '(2 4 6 14 16 30 32 34 62 64 96 128 130 254 256 300 510 512 514 640 768 832 960 1024 1028
+                                     2048 4096 4098))
+    (forms-case 'f16 37 nil 0 3.0 0 '(2 6 16 32 34 48 64 96 128 130 192 256 384 512 1024 2052 4096))
+    (forms-case 'bf16 101 nil 0 3.0 0 '(4 8 20 60 64 68 96 124 128 132 192 252 256 260 320 384 508 512 516 640 764 768 772
+                                        832 892 896 900 960 1020 1024 1536))
+    (forms-case 'f16 101 t 0 3.0 0 '(4 8 20 60 64 68 96 124 128 132 192 252 256 260 320 384 508 512 516 640 764 768 772 832
+                                     892 896 900 960 1020 1024 4098))
+    (forms-case 'bf16 5 t 0 3.0 3 '(2 8 96 130 640 4098))
+    (forms-case 'f16 11 t 0 3.0 5 '(6 16 130 192 256 900))
+    (forms-case 'bf16 9 t 0 3.0 1 '(2 4 96 130 256 768))
+    (forms-case 'bf16 40 t 1 3.0 0 '(8 64 96 130 256 512 640 1024 2048))
+    (forms-case 'f16 40 nil 2 3.0 0 '(8 64 300 256 832 1024 4096))
+    (forms-case 'f16 64 t 0 10000.0 0 '(64 256 1000 1024 4096))
+    (forms-case 'bf16 64 t 3 1.0 0 '(64 96 256 512 640 1024 2048 130))
+    (forms-case 'bf16 33 t 4 3.0 0 '(2 8 64 128 256 512 768 1024 2048 130))
+    (list (make-lncase 'bf16 32768 256 t 0 3.0 0) (make-lncase 'f16 32768 256 t 0 3.0 0) (make-lncase 'bf16 4096 1024 nil 0 3.0 0)
+          (make-lncase 'f16 1000 512 nil 0 3.0 0) (make-lncase 'bf16 1 4096 t 0 3.0 0) (make-lncase 'f16 1 2 t 0 3.0 0)
+          (make-lncase 'bf16 1024 256 t 0 3.0 0) (make-lncase 'bf16 4096 96 t 0 3.0 0) (make-lncase 'f16 2048 384 t 0 3.0 0)
+          (make-lncase 'bf16 3 130 t 0 3.0 2) (make-lncase 'bf16 7 320 t 0 3.0 1) (make-lncase 'f16 13 192 nil 0 3.0 3)
+          (make-lncase 'bf16 1 524288 t 0 3.0 0) (make-lncase 'f16 1 65538 nil 0 3.0 0) (make-lncase 'bf16 3 262148 t 0 3.0 0))))
+
+;; One case per width of ds with the other fields fixed.
+(def- forms-case ((dt sym) (n i64) (biased bool) (kind i64) (scale f64) (rpb i64) (ds (list i64))) -> (list LnCase)
+  (if (null ds) nil (cons (make-lncase dt n (car ds) biased kind scale rpb) (forms-case dt n biased kind scale rpb (cdr ds)))))
+
+;; Launches the all-class CR10 kernel kid (dt, biased) on n x d with y pre-filled with 7.0 and checks that it touched
+;; no byte of y (odd d and d % 4 = 2 are outside its whole-word contract).
+(def- closed-case! ((gpu rt/RtSession) (kid i64) (dt sym) (biased bool) (n i64) (d i64) (seven i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((nd (fx* n d)) (hx (up! gpu dt (rnd (fx+ d 7) nd d 3.0 0 -1))) (hw (up! gpu dt (rnd 8 d d 1.5 0 -1)))
+         (hb (up! gpu dt (rnd 9 d d 0.5 0 -1)))
+         (b (ln-run-bytes! gpu kid dt n d biased 4 5 (if biased (list hx hw hb) (list hx hw)))))
+    (free-all! gpu (list hx hw hb))
+    (check (cat "CR10 " (str dt) " " (str n) "x" (str d) ": wrote y outside its contract") (all-eq b 0 (fx+ nd 5) seven))))
+
+;; The fail-closed gate: odd and d % 4 = 2 widths on the all-class kernels, incl. the 1 x 524289 overrun case.
+(def- closed-gate! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((kb (kload! gpu "bf16 bias" (lw/ln-warp-fwd-ast-dt t 'bf16))) (kh (kload! gpu "f16" (lw/ln-warp-fwd-ast-dt nil 'f16)))
+         (h7 (up! gpu 'bf16 (f32-vec-make 1 7.0))) (s7 (u16-at (ok "seven" (rt/rt-download-bytes gpu h7)) 0))
+         (h8 (up! gpu 'f16 (f32-vec-make 1 7.0))) (s8 (u16-at (ok "seven" (rt/rt-download-bytes gpu h8)) 0)))
+    (free-all! gpu (list h7 h8))
+    (and (closed-case! gpu kb 'bf16 t 1 524289 s7) (closed-case! gpu kb 'bf16 t 37 513 s7) (closed-case! gpu kb 'bf16 t 7 1 s7)
+         (closed-case! gpu kb 'bf16 t 5 130 s7) (closed-case! gpu kh 'f16 nil 3 4097 s8) (closed-case! gpu kh 'f16 nil 101 1026 s8)
+         (print "[PASS] CR10 kernels touch no memory for odd D and D % 4 = 2 (incl. 1 x 524289)"))))
+
+;; Exhaustive check of ln-warp-inv-sqrt: thread i covers binade i >> 23 (0..253 normal 2^-126..2^127, 254 subnormals
+;; and +0, 255 +inf at mantissa 0) and mantissa i & (2^23 - 1); cnt[0] counts mismatches against the IEEE
+;; (/ 1.0 (sqrt v)), cnt[1] the blocks that ran, cnt[2..3] the last mismatch.
+(def- inv-sqrt-ast () -> any
+  `(def-kernel cr10_inv_sqrt_exhaustive ((cnt (slice i32 global mut)))
+     (:block (256 1 1))
+     (let* ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+            (bn i64 (shr i 23)) (m i64 (bit-and i 8388607))
+            (frac f32 (* (cast f32 (if (< bn 254) (+ m 8388608) m)) 1.1920928955078125e-07))
+            (p2 f32 (bf16-u32-to-f32 (cast u32 (shl (if (< bn 254) (+ bn 1) (cast i64 1)) 7))))
+            (v f32 (if (< bn 255) (* frac p2) (* (bf16-u32-to-f32 (cast u32 32512)) 2.0))))
+       (if (= (tid-x) 0) (atomic-add cnt 1 1))
+       (if (or (< bn 255) (= m 0))
+         (let ((ref f32 (/ 1.0 (sqrt v))) (got f32 ,(lw/ln-warp-inv-sqrt 'v)))
+           (if (not (= ref got))
+             (progn (atomic-add cnt 0 1) (put! cnt 2 (cast i32 bn)) (put! cnt 3 (cast i32 m)))))))))
+
+;; Runs the exhaustive ln-warp-inv-sqrt check (2^31 threads) and requires zero mismatches.
+(def- inv-sqrt-gate! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((kid (kload! gpu "inv-sqrt" (inv-sqrt-ast)))
+         (plan (ok "PLAN_CREATE inv-sqrt"
+                   (rt/rt-plan-create gpu 0 '(0) (list "FILL i32 4 0" (fru/fmt-cuda-launch kid '(8388608 1 1) '(256 1 1) '("w:i32:r:0"))))))
+         (o (ok "PLAN_RUN inv-sqrt" (rt/rt-plan-run gpu plan nil nil)))
+         (c (ok "download inv-sqrt" (rt/rt-download-i32 gpu (car o)))))
+    (free-all! gpu o)
+    (ok "PLAN_FREE inv-sqrt" (rt/rt-plan-free gpu plan))
+    (check (cat "inv-sqrt: " (str (i32-vec-ref c 1)) " of 8388608 blocks ran") (fx= (i32-vec-ref c 1) 8388608))
+    (check (cat "inv-sqrt: " (str (i32-vec-ref c 0)) " mismatches vs div.rn(1, sqrt.rn(v)), e.g. binade "
+                (str (i32-vec-ref c 2)) " mantissa " (str (i32-vec-ref c 3)))
+           (fx= (i32-vec-ref c 0) 0))
+    (print "[PASS] ln-warp-inv-sqrt bit-identical to div.rn(1, sqrt.rn(v)) for every non-negative f32 v (2^31 + 1 values)")
+    t))
+
+;; Gate 2: inverse square root, fail-closed widths, then the case matrix on ln-warp-fwd-ast-for kernels.
+(def- gate-gpu! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_i (inv-sqrt-gate! gpu))
+         (_z (closed-gate! gpu))
+         (k32s (list (kload! gpu "f32" (lw/ln-warp-fwd-ast nil)) (kload! gpu "f32 bias" (lw/ln-warp-fwd-ast t))))
+         (done (run-cases! gpu k32s (cases) (map) 0)))
+    (print (cat "[PASS] live CUDA: " (str done) " LayerNorm cases <= 1 ULP vs CR6 f32, y tail untouched, graph replay bit-identical"))
+    t))
+
+;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr10-ln"))
+         (_p (gate-pure! dir))
+         (bin (resolve-daemon!))
+         (sess-r (rt/rt-start bin "cuda")))
+    (if (and (pairp sess-r) (eq (car sess-r) 'ok))
+      (let* ((gpu (cdr sess-r))
+             (base-h (info-int gpu "active_handles"))
+             (_g (gate-gpu! gpu))
+             (end-h (info-int gpu "active_handles")))
+        (rt/rt-stop gpu)
+        (sh/rm-rf dir)
+        (check (cat "handle leak: " (str base-h) " -> " (str end-h)) (fx= base-h end-h))
+        (print "M13_CR10_LN_HBM_PEAK_PASSED")
+        0)
+      (progn
+        (sh/rm-rf dir)
+        (print (cat "[SKIP] live CUDA gates: CUDA daemon unavailable: " (format-sexp sess-r)))
+        (print "M13_CR10_LN_HBM_PEAK_PASSED")
+        0))))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

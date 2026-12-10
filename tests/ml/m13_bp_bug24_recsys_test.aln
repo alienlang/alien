@@ -1,0 +1,185 @@
+;;; tests/ml/m13_bp_bug24_recsys_test.aln -- BP-Bug24 ML/RecSys regressions (each gate fails on pre-fix code):
+;;;   1. lib/ml/recsys_serve_recommend.aln: ranked-before-p violated strict weak ordering on NaN scores,
+;;;      forming an intransitive cycle and ranking NaN candidates ahead of finite scores.
+;;;   2. ext/ml/rt_cpu_fused_verbs.h: CPU_ADAMW_M / CPU_ADAMW_V divided max_norm / (norm + 1e-6) even when
+;;;      max_norm is +Inf, turning (+Inf)/(+Inf) into NaN instead of coef=1.0 (optim.aln contract).
+;;;   3. lib/ml/recsys_quant_overarch.aln: roc-auc-f64 looped forever on NaN scores because consume-tie-group
+;;;      consumed 0 items when (f64= NaN NaN) was false.
+;;;   4. ext/ml/rt_safetensors.h + ext/ml/rt_gemm.h: SAFETENSORS_LOAD_INTO crashed with SIGSEGV on read-only
+;;;      TBE_MMAP_OPEN slots and failed to invalidate live CPU_WPACK entries when overwriting a CPU weight slot.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_bp_bug24_recsys_test.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.recsys_serve_recommend :as rec)
+(import ml.recsys_quant_overarch :as rq)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import str :as s)
+
+;; Prints one line to stdout.
+(def- say ((msg str)) -> any !io
+  (print (cat msg "\n")))
+
+;; Raises with the failing invariant message.
+(def- check ((good bool) (msg str)) -> bool
+  (if good t (error (cat "ASSERT FAILED: " msg))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- legacy ((x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+;; Sends one V1 RPC command and returns its payload string.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+  (str (legacy (rt/rt-rpc sess cmd))))
+
+;; Parses a strict integer string or raises.
+(def- parse-i64! ((v str)) -> i64
+  (let ((n (s/parse-int-strict (s/trim v))))
+    (if (null n) (error (cat "expected integer, got: " v)) n)))
+
+;; Checks approximate equality for finite f64 values.
+(def- near-p ((a f64) (b f64) (tol f64)) -> bool
+  (and (num/f64-finite-p a) (num/f64-finite-p b) (f64< (num/f64-abs (f64- a b)) tol)))
+
+;; Builds a repeated little-endian f32 byte string of n copies of val.
+(def- make-f32-fill-bytes ((n i64) (val f64)) -> str
+  (let* ((word (bytes-u32 (bc/f32-to-bits val)))
+         ((sb !strbuf) (strbuf-new (fx* n 4))))
+    (strbuf-to-str (push-repeat-str sb word n))))
+
+;; Appends chunk n times to sb.
+(def- push-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (push-repeat-str s1 chunk (fx- n 1)))))
+
+;; Extracts candidate IDs from rank-loop output entries (score id ann idx).
+(def- ranked-ids ((xs (list (list any))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (ranked-ids (cdr xs) (cons (nth 1 (car xs)) acc))))
+
+;; Gate 1: verifies rank-loop orders finite scores descending and places NaN scores last by retrieval index.
+(def- test-gate1-rank-nan () -> bool !io
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (r1 (rec/rank-loop (list 10 20 30 40) (list 0.9 0.8 0.7 0.6) (list 1.0 nan-v 2.0 nan-v)))
+         (ids1 (ranked-ids r1 nil))
+         (r2 (rec/rank-loop (list 10 20 30 40) (list 0.9 0.8 0.7 0.6) (list nan-v 100.0 -5.0 0.0)))
+         (ids2 (ranked-ids r2 nil))
+         (r3 (rec/rank-loop (list 1 2 3) (list 0.5 0.4 0.3) (list nan-v nan-v nan-v)))
+         (ids3 (ranked-ids r3 nil)))
+    (check (equal ids1 (list 30 10 20 40)) (cat "gate1 cycle order mismatch: " (str ids1)))
+    (check (equal ids2 (list 20 40 30 10)) (cat "gate1 leading-nan order mismatch: " (str ids2)))
+    (check (equal ids3 (list 1 2 3)) (cat "gate1 all-nan tie order mismatch: " (str ids3)))
+    (say "  [ok] gate 1: recsys_serve_recommend rank-loop NaN total ordering")
+    t))
+
+;; Gate 2: verifies CPU_ADAMW_M / CPU_ADAMW_V with max_norm=+Inf and norm=+Inf uses coef=1.0 (no NaN).
+(def- test-gate2-adamw-inf-max-norm ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m-h (legacy (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))))
+         (g-h (legacy (rt/rt-upload-f32 sess (f32-vec-from-list (list 0.5 -0.5 1.0 -1.0)))))
+         (inf-norm-h (legacy (rt/rt-upload-bytes sess "f64" 1 (cat (bytes-u32 0) (bytes-u32 2146435072)))))
+         (nan-norm-h (legacy (rt/rt-upload-bytes sess "f64" 1 (cat (bytes-u32 0) (bytes-u32 2146959360)))))
+         (rm-str (rpc! sess (cat "CPU_ADAMW_M " (str m-h) " " (str g-h) " " (str inf-norm-h) " inf 0.9")))
+         (rv-str (rpc! sess (cat "CPU_ADAMW_V " (str m-h) " " (str g-h) " " (str inf-norm-h) " inf 0.999")))
+         (rm-h (parse-i64! rm-str))
+         (rv-h (parse-i64! rv-str))
+         (m-out (legacy (rt/rt-download-f32 sess rm-h)))
+         (v-out (legacy (rt/rt-download-f32 sess rv-h)))
+         (rm-fin-str (rpc! sess (cat "CPU_ADAMW_M " (str m-h) " " (str g-h) " " (str inf-norm-h) " 2.0 0.9")))
+         (rm-fin-h (parse-i64! rm-fin-str))
+         (m-fin-out (legacy (rt/rt-download-f32 sess rm-fin-h)))
+         (rm-nan-str (rpc! sess (cat "CPU_ADAMW_M " (str m-h) " " (str g-h) " " (str nan-norm-h) " 2.0 0.9")))
+         (rm-nan-h (parse-i64! rm-nan-str))
+         (m-nan-out (legacy (rt/rt-download-f32 sess rm-nan-h))))
+    (check (near-p (f32-vec-ref m-out 0) 0.95 1e-5) (cat "gate2 M[0] mismatch: " (str (f32-vec-ref m-out 0))))
+    (check (near-p (f32-vec-ref m-out 1) 1.75 1e-5) (cat "gate2 M[1] mismatch: " (str (f32-vec-ref m-out 1))))
+    (check (near-p (f32-vec-ref m-out 2) 2.80 1e-5) (cat "gate2 M[2] mismatch: " (str (f32-vec-ref m-out 2))))
+    (check (near-p (f32-vec-ref m-out 3) 3.50 1e-5) (cat "gate2 M[3] mismatch: " (str (f32-vec-ref m-out 3))))
+    (check (near-p (f32-vec-ref v-out 0) 0.99925 1e-5) (cat "gate2 V[0] mismatch: " (str (f32-vec-ref v-out 0))))
+    (check (near-p (f32-vec-ref v-out 1) 1.99825 1e-5) (cat "gate2 V[1] mismatch: " (str (f32-vec-ref v-out 1))))
+    (check (near-p (f32-vec-ref m-fin-out 0) 0.9 1e-5)
+           (cat "gate2 finite max_norm on Inf norm mismatch: " (str (f32-vec-ref m-fin-out 0))))
+    (check (num/f64-nan-p (f32-vec-ref m-nan-out 0))
+           (cat "gate2 finite max_norm on NaN norm should stay NaN: " (str (f32-vec-ref m-nan-out 0))))
+    (rt/rt-free sess m-h)
+    (rt/rt-free sess g-h)
+    (rt/rt-free sess inf-norm-h)
+    (rt/rt-free sess nan-norm-h)
+    (rt/rt-free sess rm-h)
+    (rt/rt-free sess rv-h)
+    (rt/rt-free sess rm-fin-h)
+    (rt/rt-free sess rm-nan-h)
+    (say "  [ok] gate 2: CPU_ADAMW_M / CPU_ADAMW_V +Inf max_norm parity with optim.aln")
+    t))
+
+;; Gate 3: verifies roc-auc-f64 terminates cleanly on NaN scores/labels instead of hanging forever.
+(def- test-gate3-roc-auc-nan () -> bool !io
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (a-nan (rq/roc-auc-f64 (list 0.1 nan-v 0.9) (list 0.0 1.0 1.0)))
+         (a-lbl-nan (rq/roc-auc-f64 (list 0.1 0.9) (list 0.0 nan-v)))
+         (a-ok (rq/roc-auc-f64 (list 0.1 0.4 0.35 0.8) (list 0.0 0.0 1.0 1.0))))
+    (check (near-p a-nan 0.0 1e-12) (cat "gate3 NaN score should return 0.0, got: " (str a-nan)))
+    (check (near-p a-lbl-nan 0.0 1e-12) (cat "gate3 NaN label should return 0.0, got: " (str a-lbl-nan)))
+    (check (near-p a-ok 0.75 1e-12) (cat "gate3 valid ROC-AUC mismatch: " (str a-ok)))
+    (say "  [ok] gate 3: recsys_quant_overarch roc-auc-f64 NaN non-hang guard")
+    t))
+
+;; Gate 4: verifies SAFETENSORS_LOAD_INTO rejects read-only mmap slots and invalidates CPU_WPACK cache.
+(def- test-gate4-safetensors-load-into ((sess rt/RtSession) (tmp-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((raw-twos (make-f32-fill-bytes 1024 2.0))
+         (raw-ones (make-f32-fill-bytes 1024 1.0))
+         (st-path (sh/path-join tmp-dir "w.safetensors"))
+         (mm-path (sh/path-join tmp-dir "ro.bin"))
+         (_w1 (legacy (st/st-write-raw! st-path (list (list "w" "F32" (list 32 32) raw-twos)))))
+         (_w2 (check (sh/write-atomic mm-path raw-ones 384) "write ro.bin"))
+         (opened (legacy (st/st-open! sess st-path)))
+         (fid (nth 0 opened))
+         ;; 4a: read-only mmap slot must be rejected cleanly without crashing the daemon.
+         (mm-h (parse-i64! (rpc! sess (cat "TBE_MMAP_OPEN " mm-path " f32 1024 0"))))
+         (bad-res (st/st-load-into! sess fid "w" mm-h 0))
+         (_chk-err (check (eq (car bad-res) 'err) "gate4a SAFETENSORS_LOAD_INTO must reject read-only mmap slot"))
+         (_chk-alive (check (eq (car (rt/rt-info sess)) 'ok) "gate4a daemon must stay alive after rejected LOAD_INTO"))
+         ;; 4b: overwriting a CPU_WPACK-registered weight slot must invalidate stale packed weights.
+         (w-h (legacy (rt/rt-upload-bytes sess "f32" 1024 raw-ones)))
+         (x-h (legacy (rt/rt-upload-bytes sess "f32" 512 (make-f32-fill-bytes 512 1.0))))
+         (wp-res (rt/rt-rpc sess (cat "CPU_WPACK f32 " (str w-h) " 0 32 32")))
+         (wp-h (if (eq (car wp-res) 'ok) (parse-i64! (str (cdr wp-res))) 0))
+         (g1-h (parse-i64! (rpc! sess (cat "GEMM " (str x-h) " " (str w-h) " 16 32 32 0 1"))))
+         (y1 (legacy (rt/rt-download-f32 sess g1-h)))
+         (_c1 (check (near-p (f32-vec-ref y1 0) 32.0 1e-4) (cat "gate4b initial GEMM mismatch: " (str (f32-vec-ref y1 0)))))
+         (_li (legacy (st/st-load-into! sess fid "w" w-h 0)))
+         (g2-h (parse-i64! (rpc! sess (cat "GEMM " (str x-h) " " (str w-h) " 16 32 32 0 1"))))
+         (y2 (legacy (rt/rt-download-f32 sess g2-h))))
+    (check (near-p (f32-vec-ref y2 0) 64.0 1e-4)
+           (cat "gate4b GEMM after SAFETENSORS_LOAD_INTO returned stale packed weights: " (str (f32-vec-ref y2 0))))
+    (rt/rt-free sess g1-h)
+    (rt/rt-free sess g2-h)
+    (if (fx> wp-h 0) (rt/rt-free sess wp-h) (cons 'ok nil))
+    (rt/rt-free sess w-h)
+    (rt/rt-free sess x-h)
+    (rt/rt-free sess mm-h)
+    (st/st-close! sess fid)
+    (say "  [ok] gate 4: SAFETENSORS_LOAD_INTO mmap rejection & CPU_WPACK cache invalidation")
+    t))
+
+;; Test entrypoint running all four BP-Bug24 regression gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (say "Running m13_bp_bug24_recsys_test...")
+  (let* ((only (sh/getenv-or "BP_BUG24_GATE" ""))
+         (run-all (fx= (len only) 0)))
+    (if (or run-all (equal only "1")) (test-gate1-rank-nan) t)
+    (if (or run-all (equal only "3")) (test-gate3-roc-auc-nan) t)
+    (if (or run-all (equal only "2") (equal only "4"))
+      (let* ((rt-bin0 (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+             ((rt-bin str) (if (fx> (len rt-bin0) 0) rt-bin0 (legacy (rt/rt-build-daemon "." nil))))
+             (tmp-dir (sh/mktemp-dir "alien-bp-bug24"))
+             (sess (legacy (rt/rt-start rt-bin "cpu"))))
+        (if (or run-all (equal only "2")) (test-gate2-adamw-inf-max-norm sess) t)
+        (if (or run-all (equal only "4")) (test-gate4-safetensors-load-into sess tmp-dir) t)
+        (rt/rt-stop sess)
+        (sh/rm-rf tmp-dir)
+        t)
+      t)
+    (say "[PASS] m13_bp_bug24_recsys_test")
+    0))

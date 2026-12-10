@@ -1,0 +1,744 @@
+;;; lib/ml/recsys_serve_bundle.aln -- Pure DLRM/MMoE/DCNv2/HSTU bundle config parsing, safetensors
+;;; decoding and weight-shape validation.
+;;;
+;;; Internal macro-free helper sub-module of ml.recsys_serve (not a public API; import ml.recsys_serve).
+;;; 100% pure (--caps none) with zero dynamic closure effects.
+
+(module ml.recsys_serve_bundle
+  (import str :as strx)
+  (import sjson :as sjson)
+  (import ml.tensor :as ten)
+  (import ml.recsys :as rec)
+  (import ml.recsys_serve_util)
+  (import ml.recsys_serve_codec)
+  (export parse-dlrm-config-map-impl check-key-prefixes-loop validate-dlrm-bundle-weights-impl
+          decode-infer-bundle-bytes-impl check-sparse-shapes-loop validate-dlrm-raw-shapes-impl
+          decode-safetensors-raw-shard-impl parse-bundle-manifest-meta-impl decode-infer-bundle-raw-impl
+          dlrm-param-memory-bytes-impl cfg-pos-int cfg-layer-list parse-emb-fields resolve-model-type
+          placeholder-dlrm-config-map check-linear-shape check-exact-shape check-mlp-req-loop finish-shape-check
+          emb-ranker-in-dim check-dcn-cross)
+
+  ;; Converts a JSON array of bounded positive integers [1, hi] into (ok . (list i64)) or (err . msg).
+  (def- parse-pos-i64-vec-loop ((v (vec any)) (i i64) (n i64) (hi i64) (field str)
+                                (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (int-in-range-p el 1 hi)
+          (parse-pos-i64-vec-loop v (fx+ i 1) n hi field (cons el acc))
+          (cons 'err (cat field "[" (str i) "]: expected integer in [1, " (str hi) "]"))))))
+
+  ;; Validates that every embedding table's element count V * D fits within 268435456 elements.
+  (def- check-table-sizes-cap-loop ((ts (list i64)) (d i64) (idx i64)) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok t)
+      (let ((v (car ts)))
+        (if (fx> v (fx/ 268435456 d))
+          (cons 'err (cat "table_sizes[" (str idx) "]: table element count exceeds limit"))
+          (check-table-sizes-cap-loop (cdr ts) d (fx+ idx 1))))))
+
+  ;; Validates uniqueness of table names in a list.
+  (def- unique-names-p ((xs (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null xs) t)
+      ((has seen (car xs)) nil)
+      (t (unique-names-p (cdr xs) (put seen (car xs) t)))))
+
+  ;; Parses and validates a manifest.json "config" map into (ok . DlrmCfg) or (err . msg).
+  (def parse-dlrm-config-map-impl ((m any)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "bundle manifest 'config' must be a JSON object")
+      (let ((nd (map-get-or m "num_dense_features" nil))
+            (d (map-get-or m "embedding_dim" nil))
+            (tn-v (map-get-or m "table_names" nil))
+            (ts-v (map-get-or m "table_sizes" nil))
+            (dl-v (map-get-or m "dense_arch_layers" nil))
+            (ol-v (map-get-or m "over_arch_layers" nil))
+            (pm-s (if (has m "pooling_mode") (get m "pooling_mode") "sum")))
+        (cond
+          ((not (int-in-range-p nd 1 65536))
+           (cons 'err "config 'num_dense_features' must be a positive integer"))
+          ((not (int-in-range-p d 1 65536))
+           (cons 'err "config 'embedding_dim' must be a positive integer"))
+          ((or (not (vecp tn-v)) (fx= (len tn-v) 0) (fx> (len tn-v) 256))
+           (cons 'err "config 'table_names' must be a JSON array of 1..256 names"))
+          ((or (not (vecp ts-v)) (not (fx= (len ts-v) (len tn-v))))
+           (cons 'err "config 'table_sizes' must match 'table_names' length"))
+          ((or (not (vecp dl-v)) (fx= (len dl-v) 0) (fx> (len dl-v) 64))
+           (cons 'err "config 'dense_arch_layers' must be a JSON array of 1..64 widths"))
+          ((or (not (vecp ol-v)) (fx= (len ol-v) 0) (fx> (len ol-v) 64))
+           (cons 'err "config 'over_arch_layers' must be a JSON array of 1..64 widths"))
+          ((not (or (equal pm-s "sum") (equal pm-s "mean")))
+           (cons 'err "config 'pooling_mode' must be 'sum' or 'mean'"))
+          (t
+           (let ((rtn (parse-str-vec-loop tn-v 0 (len tn-v) "table_names" nil)))
+             (if (eq (car rtn) 'err)
+               rtn
+               (let ((rts (parse-pos-i64-vec-loop ts-v 0 (len ts-v) 100000000 "table_sizes" nil)))
+                 (if (eq (car rts) 'err)
+                   rts
+                   (let ((rdl (parse-pos-i64-vec-loop dl-v 0 (len dl-v) 65536 "dense_arch_layers" nil)))
+                     (if (eq (car rdl) 'err)
+                       rdl
+                       (let ((rol (parse-pos-i64-vec-loop ol-v 0 (len ol-v) 65536 "over_arch_layers" nil)))
+                         (if (eq (car rol) 'err)
+                           rol
+                           (let* ((tn (cdr rtn))
+                                  (ts (cdr rts))
+                                  (dl (cdr rdl))
+                                  (ol (cdr rol))
+                                  (rtcap (check-table-sizes-cap-loop ts d 0)))
+                             (cond
+                               ((eq (car rtcap) 'err) rtcap)
+                               ((not (unique-names-p tn (map)))
+                                (cons 'err "config 'table_names' contains duplicate names"))
+                               ((not (fx= (last-i64 dl) d))
+                                (cons 'err "config final 'dense_arch_layers' width must equal embedding_dim"))
+                               ((not (fx= (last-i64 ol) 1))
+                                (cons 'err "config final 'over_arch_layers' width must equal 1 for scalar logits"))
+                               (t
+                                (cons 'ok
+                                      (rec/make-dlrmcfg nd d tn ts dl ol
+                                                        (if (equal pm-s "mean") 'mean 'sum)))))))))))))))))))
+
+  ;; Validates that every expected sparse embedding table tensor exists with f32 dtype and shape (V, D),
+  ;; accumulating all expected keys into seen.
+  (def- check-sparse-weights-loop ((flat (map str ten/Tensor)) (names (list str)) (sizes (list i64))
+                                   (d i64) (seen (map str bool))) -> (pair sym any)
+    (if (null names)
+      (cons 'ok seen)
+      (let* ((k (cat "sparse." (car names)))
+             (t-val (map-get-or flat k nil))
+             (exp-sh (list (car sizes) d)))
+        (cond
+          ((null t-val) (cons 'err (cat "bundle missing sparse weight: " k)))
+          ((not (eq (ten/tensor-dtype t-val) 'f32))
+           (cons 'err (cat "bundle sparse weight must be f32: " k)))
+          ((not (equal (ten/tensor-shape t-val) exp-sh))
+           (cons 'err (cat "bundle sparse weight shape mismatch for " k)))
+          (t (check-sparse-weights-loop flat (cdr names) (cdr sizes) d (put seen k t)))))))
+
+  ;; Validates that every expected MLP weight/bias tensor exists with f32 dtype and exact layer shapes,
+  ;; accumulating all expected keys into seen.
+  (def- check-mlp-weights-loop ((flat (map str ten/Tensor)) (prefix str) (idx i64)
+                                (in-dim i64) (layers (list i64)) (seen (map str bool))) -> (pair sym any)
+    (if (null layers)
+      (cons 'ok seen)
+      (let* ((out-dim (car layers))
+             (wk (cat "dense." prefix "." (str idx) ".w"))
+             (bk (cat "dense." prefix "." (str idx) ".b"))
+             (wt (map-get-or flat wk nil))
+             (bt (map-get-or flat bk nil)))
+        (cond
+          ((null wt) (cons 'err (cat "bundle missing dense weight: " wk)))
+          ((not (eq (ten/tensor-dtype wt) 'f32))
+           (cons 'err (cat "bundle dense weight must be f32: " wk)))
+          ((not (equal (ten/tensor-shape wt) (list out-dim in-dim)))
+           (cons 'err (cat "bundle dense weight shape mismatch for " wk)))
+          ((and (not (null bt)) (not (eq (ten/tensor-dtype bt) 'f32)))
+           (cons 'err (cat "bundle dense bias must be f32: " bk)))
+          ((and (not (null bt)) (not (equal (ten/tensor-shape bt) (list out-dim))))
+           (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
+          (t
+           (let ((seen1 (if (null bt) (put seen wk t) (put (put seen wk t) bk t))))
+             (check-mlp-weights-loop flat prefix (fx+ idx 1) out-dim (cdr layers) seen1)))))))
+
+  ;; Validates that every key in ks belongs to the exact expected parameter set.
+  (def- check-no-extra-keys-loop ((ks (list str)) (expected (map str bool))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (has expected k)
+          (check-no-extra-keys-loop (cdr ks) expected)
+          (cons 'err (cat "bundle contains unexpected weight key: " k))))))
+
+  ;; Validates that all flat safetensors keys use valid sparse./dense. prefixes.
+  (def check-key-prefixes-loop ((ks (list str))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let* ((k (car ks))
+             (n (len k)))
+        (if (or (and (fx> n 7) (equal (sub k 0 7) "sparse."))
+                (and (fx> n 6) (equal (sub k 0 6) "dense.")))
+          (check-key-prefixes-loop (cdr ks))
+          (cons 'err (cat "bundle contains unexpected weight key prefix: " k))))))
+
+  ;; Validates all flat bundle weights against DlrmCfg and returns (ok . unflattened-tree) or (err . msg).
+  (def validate-dlrm-bundle-weights-impl ((cfg rec/DlrmCfg) (flat-weights (map str ten/Tensor))) -> (pair sym any)
+    (let* ((ks (map-keys flat-weights))
+           (rk (check-key-prefixes-loop ks)))
+      (if (eq (car rk) 'err)
+        rk
+        (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+               (d (rec/dlrmcfg-embedding-dim cfg))
+               (tn (rec/dlrmcfg-table-names cfg))
+               (ts (rec/dlrmcfg-table-sizes cfg))
+               (f-cnt (len tn))
+               (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+               (rs (check-sparse-weights-loop flat-weights tn ts d (map))))
+          (if (eq (car rs) 'err)
+            rs
+            (let ((rd (check-mlp-weights-loop flat-weights "dense_arch" 0 nd
+                                              (rec/dlrmcfg-dense-arch-layers cfg) (cdr rs))))
+              (if (eq (car rd) 'err)
+                rd
+                (let ((ro (check-mlp-weights-loop flat-weights "over_arch" 0 over-in
+                                                  (rec/dlrmcfg-over-arch-layers cfg) (cdr rd))))
+                  (if (eq (car ro) 'err)
+                    ro
+                    (let ((re (check-no-extra-keys-loop ks (cdr ro))))
+                      (if (eq (car re) 'err)
+                        re
+                        (cons 'ok (rec/unflatten-param-tree flat-weights)))))))))))))
+
+  ;; Reads an unsigned 64-bit little-endian integer from bytes[0..8), rejecting values > 64 MiB.
+  (def- read-u64-le-bounded ((bs str)) -> (pair sym any)
+    (if (fx< (len bs) 8)
+      (cons 'err "safetensors: truncated 8-byte header length")
+      (let* ((b0 (byte bs 0))
+             (b1 (byte bs 1))
+             (b2 (byte bs 2))
+             (b3 (byte bs 3))
+             (b4 (byte bs 4))
+             (b5 (byte bs 5))
+             (b6 (byte bs 6))
+             (b7 (byte bs 7)))
+        (if (or (not (fx= b4 0)) (not (fx= b5 0)) (not (fx= b6 0)) (not (fx= b7 0)))
+          (cons 'err "safetensors: header length exceeds 64 MiB limit")
+          (let ((hlen (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+            (if (fx> hlen 67108864)
+              (cons 'err "safetensors: header length exceeds 64 MiB limit")
+              (cons 'ok hlen)))))))
+
+  ;; Validates that every value inside a safetensors __metadata__ object is a string.
+  (def- validate-st-metadata-loop ((ks (list str)) (m (map str any))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (stringp (get m k))
+          (validate-st-metadata-loop (cdr ks) m)
+          (cons 'err (cat "safetensors: __metadata__ value must be string for key " k))))))
+
+  ;; Parses and overflow-checks a safetensors shape array (rank <= 8), returning (ok . (shape . numel)).
+  (def- parse-st-shape-loop ((v (vec any)) (i i64) (n i64) (pos-prod i64) (has-zero bool)
+                             (acc (list i64))) -> (pair sym any)
+    (cond
+      ((fx> n 8) (cons 'err "safetensors: tensor rank exceeds 8"))
+      ((fx>= i n) (cons 'ok (cons (reverse acc) (if has-zero 0 pos-prod))))
+      (t
+       (let ((el (at v i)))
+         (cond
+           ((not (int-in-range-p el 0 1125899906842623))
+            (cons 'err "safetensors: invalid shape dimension"))
+           ((fx= el 0)
+            (parse-st-shape-loop v (fx+ i 1) n pos-prod t (cons 0 acc)))
+           ((fx> pos-prod (fx/ 1125899906842623 el))
+            (cons 'err "safetensors: shape product overflow"))
+           (t
+            (parse-st-shape-loop v (fx+ i 1) n (fx* pos-prod el) has-zero (cons el acc))))))))
+
+  ;; Compares two (s0 . s1) byte intervals in ascending start/end order.
+  (def- interval-le-p ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+    (if (fx= (car a) (car b))
+      (fx<= (cdr a) (cdr b))
+      (fx< (car a) (car b))))
+
+  ;; Prepends elements of acc onto tail in reversed order.
+  (def- rev-prepend-intervals ((acc (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null acc) tail (rev-prepend-intervals (cdr acc) (cons (car acc) tail))))
+
+  ;; Merges two sorted lists of byte intervals.
+  (def- merge-intervals ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                         (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (rev-prepend-intervals acc b))
+      ((null b) (rev-prepend-intervals acc a))
+      ((interval-le-p (car a) (car b)) (merge-intervals (cdr a) b (cons (car a) acc)))
+      (t (merge-intervals a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits a list of byte intervals into alternating halves for merge sort.
+  (def- split-intervals ((xs (list (pair i64 i64))) (a (list (pair i64 i64)))
+                         (b (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-intervals (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts tensor byte intervals ascending by (start, end).
+  (def- sort-intervals ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-intervals xs nil nil)))
+        (merge-intervals (sort-intervals (car h)) (sort-intervals (cdr h)) nil))))
+
+  ;; Verifies sorted tensor byte intervals are disjoint and cover exact [0, data-len).
+  (def- check-intervals-cover ((xs (list (pair i64 i64))) (cursor i64) (data-len i64)) -> (pair sym any)
+    (if (null xs)
+      (if (fx= cursor data-len)
+        (cons 'ok t)
+        (cons 'err "safetensors: trailing unreferenced bytes in data section"))
+      (let ((s0 (car (car xs)))
+            (s1 (cdr (car xs))))
+        (cond
+          ((fx< s0 cursor) (cons 'err "safetensors: overlapping tensor data_offsets"))
+          ((fx> s0 cursor) (cons 'err "safetensors: gap between tensor data_offsets"))
+          (t (check-intervals-cover (cdr xs) s1 data-len))))))
+
+  ;; Checks the exponent bits without allocating boxed floats for streamed weight shards.
+  (def- raw-f32-finite-loop ((raw str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (and (not (and (fx= (fxand (byte raw (fx+ i 2)) 128) 128)
+                       (fx= (fxand (byte raw (fx+ i 3)) 127) 127)))
+             (raw-f32-finite-loop raw (fx+ i 4) n))))
+
+  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors-or-shapes raw-bytes intervals).
+  (def- decode-st-entries-loop ((hdr (map str any)) (ks (list str)) (w-bytes str)
+                                (data-base i64) (data-len i64) (raw-only bool)
+                                (t-acc (map str any))
+                                (r-acc (map str str))
+                                (iv-acc (list (pair i64 i64)))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok (list t-acc r-acc iv-acc))
+      (let ((k (car ks)))
+        (if (equal k "__metadata__")
+          (let ((mv (get hdr k)))
+            (if (not (mapp mv))
+              (cons 'err "safetensors: __metadata__ must be a JSON object")
+              (let ((rm (validate-st-metadata-loop (map-keys mv) mv)))
+                (if (eq (car rm) 'err)
+                  rm
+                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len raw-only t-acc r-acc iv-acc)))))
+          (let ((entry (get hdr k)))
+            (if (not (mapp entry))
+              (cons 'err (cat "safetensors: entry must be an object: " k))
+              (let ((dt (map-get-or entry "dtype" ""))
+                    (sh-v (map-get-or entry "shape" nil))
+                    (offs (map-get-or entry "data_offsets" nil)))
+                (cond
+                  ((fx= (len k) 0)
+                   (cons 'err "safetensors: tensor name cannot be empty"))
+                  ((not (equal dt "F32"))
+                   (cons 'err (cat "safetensors: unsupported dtype (expected F32) for " k ": " (str dt))))
+                  ((not (vecp sh-v))
+                   (cons 'err (cat "safetensors: missing shape array for " k)))
+                  ((or (not (vecp offs)) (not (fx= (len offs) 2)))
+                   (cons 'err (cat "safetensors: invalid data_offsets for " k)))
+                  (t
+                   (let ((rsh (parse-st-shape-loop sh-v 0 (len sh-v) 1 nil nil))
+                         (s0 (at offs 0))
+                         (s1 (at offs 1)))
+                     (cond
+                       ((eq (car rsh) 'err) rsh)
+                       ((or (not (exact-int-p s0)) (not (exact-int-p s1)) (< s0 0) (< s1 s0))
+                        (cons 'err (cat "safetensors: invalid byte offsets for " k)))
+                       ((> s1 data-len)
+                        (cons 'err (cat "safetensors: byte offsets exceed file size for " k)))
+                       (t
+                        (let* ((sh (car (cdr rsh)))
+                               (numel (cdr (cdr rsh)))
+                               (nbytes (fx- s1 s0)))
+                          (cond
+                            ((fx> numel (fx/ 1125899906842623 4))
+                             (cons 'err (cat "safetensors: byte size overflow for " k)))
+                            ((not (fx= nbytes (fx* numel 4)))
+                             (cons 'err (cat "safetensors: byte size mismatch for " k)))
+                            (t
+                             (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
+                                    (rvals (if raw-only
+                                             (if (raw-f32-finite-loop slice 0 nbytes)
+                                               (cons 'ok nil)
+                                               (cons 'err (cat "safetensors: non-finite float weight in " k)))
+                                             (unpack-f32-list-checked slice (fx- numel 1) k nil))))
+                               (if (eq (car rvals) 'err)
+                                 rvals
+                                 (let ((t-val (if raw-only sh (ten/tensor-from-f32-list sh (cdr rvals)))))
+                                   (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len raw-only
+                                                           (put t-acc k t-val)
+                                                           (put r-acc k slice)
+                                                           (cons (cons s0 s1) iv-acc))))))))))))))))))))
+
+  ;; Purely verifies SHA-256 manifest.json + decodes weights.safetensors bytes into (ok . (ver cfg tree raw-bytes)).
+  (def decode-infer-bundle-bytes-impl ((manifest-str str) (weights-bytes str)) -> (pair sym any)
+    (let ((jr (sjson/decode manifest-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+        (let ((manifest (cdr jr)))
+          (if (not (mapp manifest))
+            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+            (let* ((fmt (map-get-or manifest "format" ""))
+                   (arch (map-get-or manifest "arch" ""))
+                   (ver (map-get-or manifest "version" nil))
+                   (exp-sha (map-get-or manifest "weights_sha256" ""))
+                   (cfg-raw (map-get-or manifest "config" nil)))
+              (cond
+                ((not (equal fmt "alien-infer-v1"))
+                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                ((not (equal arch "DLRM"))
+                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                ((not (int-in-range-p ver 0 1152921504606846975))
+                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
+                ((not (stringp exp-sha))
+                 (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'"))
+                ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))
+                 (cons 'err "load-infer-bundle: weights.safetensors SHA-256 mismatch"))
+                (t
+                 (let ((rhl (read-u64-le-bounded weights-bytes)))
+                   (if (eq (car rhl) 'err)
+                     rhl
+                     (let* ((hlen (cdr rhl))
+                            (total-len (len weights-bytes))
+                            (data-base (fx+ 8 hlen))
+                            (data-len (fx- total-len data-base)))
+                       (if (or (fx<= hlen 0) (fx> data-base total-len))
+                         (cons 'err "safetensors: header length out of bounds")
+                         (let ((hjr (sjson/decode (sub weights-bytes 8 data-base))))
+                           (if (eq (car hjr) 'err)
+                             (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
+                             (let ((hdr (cdr hjr)))
+                               (if (not (mapp hdr))
+                                 (cons 'err "safetensors: header must be a JSON object")
+                                 (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
+                                                                   data-base data-len nil (map) (map) nil)))
+                                   (if (eq (car rd) 'err)
+                                     rd
+                                     (let* ((res-l (cdr rd))
+                                            (flat-w (nth 0 res-l))
+                                            (raw-m (nth 1 res-l))
+                                            (ivs (nth 2 res-l))
+                                            (rcov (check-intervals-cover (sort-intervals ivs) 0 data-len)))
+                                       (if (eq (car rcov) 'err)
+                                         rcov
+                                         (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
+                                           (if (eq (car rcfg) 'err)
+                                             rcfg
+                                             (let* ((cfg (cdr rcfg))
+                                                    (rw (validate-dlrm-bundle-weights-impl cfg flat-w)))
+                                               (if (eq (car rw) 'err)
+                                                 rw
+                                                 (cons 'ok (list ver cfg (cdr rw) raw-m))))))))))))))))))))))))))
+
+  ;; Validates sparse table shapes in a raw shape map against DlrmCfg.
+  (def check-sparse-shapes-loop ((shapes (map str (list i64))) (names (list str))
+                                  (sizes (list i64)) (d i64) (seen (map str bool))) -> (pair sym any)
+    (if (null names)
+      (cons 'ok seen)
+      (let* ((k (cat "sparse." (car names)))
+             (sh (map-get-or shapes k nil))
+             (exp-sh (list (car sizes) d)))
+        (cond
+          ((null sh) (cons 'err (cat "bundle missing sparse weight: " k)))
+          ((not (equal sh exp-sh)) (cons 'err (cat "bundle sparse weight shape mismatch for " k)))
+          (t (check-sparse-shapes-loop shapes (cdr names) (cdr sizes) d (put seen k t)))))))
+
+  ;; Validates MLP weight and optional bias shapes in a raw shape map against DlrmCfg.
+  (def- check-mlp-shapes-loop ((shapes (map str (list i64))) (prefix str) (idx i64)
+                               (in-dim i64) (layers (list i64)) (seen (map str bool))) -> (pair sym any)
+    (if (null layers)
+      (cons 'ok seen)
+      (let* ((out-dim (car layers))
+             (wk (cat "dense." prefix "." (str idx) ".w"))
+             (bk (cat "dense." prefix "." (str idx) ".b"))
+             (wsh (map-get-or shapes wk nil))
+             (bsh (map-get-or shapes bk nil)))
+        (cond
+          ((null wsh) (cons 'err (cat "bundle missing dense weight: " wk)))
+          ((not (equal wsh (list out-dim in-dim)))
+           (cons 'err (cat "bundle dense weight shape mismatch for " wk)))
+          ((and (not (null bsh)) (not (equal bsh (list out-dim))))
+           (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
+          (t (check-mlp-shapes-loop shapes prefix (fx+ idx 1) out-dim (cdr layers)
+                                     (if (null bsh) (put seen wk t) (put (put seen wk t) bk t))))))))
+
+  ;; Extracts sorted unprefixed dense parameter keys ("dense_arch.0.w", etc.) from flat shape keys.
+  (def- extract-dense-ks-loop ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (and (fx> (len k) 6) (equal (sub k 0 6) "dense."))
+          (extract-dense-ks-loop (cdr ks) (cons (sub k 6 (len k)) acc))
+          (extract-dense-ks-loop (cdr ks) acc)))))
+
+  ;; Validates all flat tensor shapes against DlrmCfg without unpacking tensor values, returning (ok . dense-ks).
+  (def validate-dlrm-raw-shapes-impl ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any)
+    (let ((rk (check-key-prefixes-loop (map-keys shapes))))
+      (if (eq (car rk) 'err)
+        rk
+        (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+               (d (rec/dlrmcfg-embedding-dim cfg))
+               (tn (rec/dlrmcfg-table-names cfg))
+               (ts (rec/dlrmcfg-table-sizes cfg))
+               (f-cnt (len tn))
+               (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+               (rs (check-sparse-shapes-loop shapes tn ts d (map))))
+          (if (eq (car rs) 'err)
+            rs
+            (let ((rd (check-mlp-shapes-loop shapes "dense_arch" 0 nd (rec/dlrmcfg-dense-arch-layers cfg) (cdr rs))))
+              (if (eq (car rd) 'err)
+                rd
+                (let ((ro (check-mlp-shapes-loop shapes "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg) (cdr rd))))
+                  (if (eq (car ro) 'err)
+                    ro
+                    (let ((re (check-no-extra-keys-loop (map-keys shapes) (cdr ro))))
+                      (if (eq (car re) 'err) re
+                        (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))))))))))
+
+  ;; Validates one safetensors shard's SHA-256 and extracts (shapes-map . raw-bytes-map) without unpacking floats.
+  (def decode-safetensors-raw-shard-impl ((shard-bytes str) (exp-sha str)) -> (pair sym any)
+    (if (not (equal (strx/bytes-to-hex (sha256 shard-bytes)) exp-sha))
+      (cons 'err "load-infer-bundle: weights shard SHA-256 mismatch")
+      (let ((rhl (read-u64-le-bounded shard-bytes)))
+        (if (eq (car rhl) 'err)
+          rhl
+          (let* ((hlen (cdr rhl))
+                 (total-len (len shard-bytes))
+                 (data-base (fx+ 8 hlen)))
+            (if (or (fx<= hlen 0) (fx> data-base total-len))
+              (cons 'err "safetensors: header length out of bounds")
+              (let ((hjr (sjson/decode (sub shard-bytes 8 data-base))))
+                (if (eq (car hjr) 'err)
+                  (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
+                  (let ((hdr (cdr hjr)))
+                    (if (not (mapp hdr))
+                      (cons 'err "safetensors: header must be a JSON object")
+                      (let* ((dn (fx- total-len data-base))
+                             (rd (decode-st-entries-loop hdr (map-keys hdr) shard-bytes
+                                                         data-base dn t (map) (map) nil)))
+                        (if (eq (car rd) 'err)
+                          rd
+                          (let* ((res (cdr rd))
+                                 (cover (check-intervals-cover (sort-intervals (nth 2 res)) 0 dn)))
+                            (if (eq (car cover) 'err) cover
+                              (cons 'ok (cons (nth 0 res) (nth 1 res)))))))))))))))))
+
+  ;; Parses manifest.json shards array into (ok . (list (file . sha256))) rejecting unsafe path characters.
+  (def- parse-shards-vec-loop ((v (vec any)) (i i64) (n i64)
+                               (acc (list (pair str str)))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (not (mapp el))
+          (cons 'err "load-infer-bundle: weights_shards entry must be an object")
+          (let ((fn (map-get-or el "file" nil))
+                (sh (map-get-or el "sha256" nil)))
+            (cond
+              ((or (not (stringp fn)) (fx= (len fn) 0))
+               (cons 'err "load-infer-bundle: shard missing non-empty 'file'"))
+              ((or (fx>= (strx/index-of fn "/") 0) (fx>= (strx/index-of fn "..") 0)
+                   (not (no-ctl-bytes-loop fn 0 (len fn))))
+               (cons 'err (cat "load-infer-bundle: unsafe shard filename: " fn)))
+              ((or (not (stringp sh)) (fx= (len sh) 0))
+               (cons 'err "load-infer-bundle: shard missing 'sha256'"))
+              (t (parse-shards-vec-loop v (fx+ i 1) n (cons (cons fn sh) acc)))))))))
+
+  ;; Parses manifest.json metadata for single-file or sharded bundles, returning (ok . (ver cfg shards-list)).
+  (def parse-bundle-manifest-meta-impl ((manifest-str str)) -> (pair sym any)
+    (let ((jr (sjson/decode manifest-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+        (let ((manifest (cdr jr)))
+          (if (not (mapp manifest))
+            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+            (let* ((fmt (map-get-or manifest "format" ""))
+                   (arch (map-get-or manifest "arch" ""))
+                   (ver (map-get-or manifest "version" nil))
+                   (cfg-raw (map-get-or manifest "config" nil)))
+              (cond
+                ((not (or (equal fmt "alien-infer-v1") (equal fmt "alien-infer-v1-sharded")))
+                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                ((not (equal arch "DLRM"))
+                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                ((not (int-in-range-p ver 0 1152921504606846975))
+                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
+                ((or (and (equal fmt "alien-infer-v1") (has manifest "weights_shards"))
+                     (and (equal fmt "alien-infer-v1-sharded") (has manifest "weights_sha256")))
+                 (cons 'err "load-infer-bundle: weight fields do not match manifest format"))
+                (t
+                 (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
+                   (if (eq (car rcfg) 'err)
+                     rcfg
+                     (let ((shards-v (map-get-or manifest "weights_shards" nil)))
+                       (if (equal fmt "alien-infer-v1-sharded")
+                         (if (or (not (vecp shards-v)) (fx= (len shards-v) 0) (fx> (len shards-v) 4096))
+                           (cons 'err "load-infer-bundle: 'weights_shards' must be a non-empty array")
+                           (let ((rs (parse-shards-vec-loop shards-v 0 (len shards-v) nil)))
+                             (if (eq (car rs) 'err)
+                               rs
+                               (cons 'ok (list ver (cdr rcfg) (cdr rs))))))
+                         (let ((exp-sha (map-get-or manifest "weights_sha256" "")))
+                           (if (or (not (stringp exp-sha)) (fx= (len exp-sha) 0))
+                             (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'")
+                             (cons 'ok (list ver (cdr rcfg) (list (cons "weights.safetensors" exp-sha))))))))))))))))))
+
+  ;; Zero-unpack SHA-256 verification and validation for single-file DLRM bundles.
+  ;; Returns (ok . (list ver cfg dense-ks shapes-map raw-bytes-map)).
+  (def decode-infer-bundle-raw-impl ((manifest-str str) (weights-bytes str)) -> (pair sym any)
+    (let ((rm (parse-bundle-manifest-meta-impl manifest-str)))
+      (if (eq (car rm) 'err)
+        rm
+        (let* ((meta (cdr rm))
+               (ver (nth 0 meta))
+               (cfg (nth 1 meta))
+               (shards (nth 2 meta)))
+          (if (not (fx= (len shards) 1))
+            (cons 'err "decode-infer-bundle-raw: expected single-file bundle")
+            (let ((rd (decode-safetensors-raw-shard-impl weights-bytes (cdr (car shards)))))
+              (if (eq (car rd) 'err)
+                rd
+                (let* ((shapes (car (cdr rd)))
+                       (raw-m (cdr (cdr rd)))
+                       (rv (validate-dlrm-raw-shapes-impl cfg shapes)))
+                  (if (eq (car rv) 'err)
+                    rv
+                    (cons 'ok (list ver cfg (cdr rv) shapes raw-m)))))))))))
+
+  ;; Sums element counts across a list of i64 sizes.
+  (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64-list (cdr xs) (+ acc (car xs)))))
+
+  ;; Computes MLP parameter bytes (fp32-bytes . active-bytes) for one MLP layer sequence under a weight mode
+  ;; ('fp32, 'bf16 halves weights, 'q8 packs weights to 1 byte + a per-row f32 scale); biases stay f32.
+  (def- mlp-mem-bytes-loop ((in-dim i64) (layers (list i64)) (wmode sym)
+                            (fp-acc i64) (q-acc i64)) -> (pair i64 i64)
+    (if (null layers)
+      (cons fp-acc q-acc)
+      (let* ((out-dim (car layers))
+             (w-fp (* (* out-dim in-dim) 4))
+             (b-fp (* out-dim 4))
+             (w-q (cond
+                    ((eq wmode 'q8) (+ (* out-dim in-dim) (* out-dim 4)))
+                    ((eq wmode 'bf16) (* (* out-dim in-dim) 2))
+                    (t w-fp))))
+        (mlp-mem-bytes-loop out-dim (cdr layers) wmode
+                            (+ fp-acc (+ w-fp b-fp))
+                            (+ q-acc (+ w-q b-fp))))))
+
+  ;; Computes an analytical estimate of (fp32-param-bytes . active-param-bytes) for a DLRM config under an engine
+  ;; ('none/'fused/'legacy-fp32 FP32, 'bf16, 'int8, 'int4).
+  (def dlrm-param-memory-bytes-impl ((cfg rec/DlrmCfg) (quant-mode sym)) -> (pair i64 i64)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (ts (rec/dlrmcfg-table-sizes cfg))
+           (f-cnt (len ts))
+           (total-rows (sum-i64-list ts 0))
+           (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+           (emb-fp (* (* total-rows d) 4))
+           (emb-act (cond
+                      ((eq quant-mode 'int8) (+ (* total-rows d) (* total-rows 8)))
+                      ((eq quant-mode 'int4) (+ (* total-rows (fx/ (fx+ d 1) 2)) (* total-rows 8)))
+                      ((eq quant-mode 'bf16) (* (* total-rows d) 2))
+                      (t emb-fp)))
+           (wmode (cond
+                    ((or (eq quant-mode 'int8) (eq quant-mode 'int4)) 'q8)
+                    ((eq quant-mode 'bf16) 'bf16)
+                    (t 'fp32)))
+           (dn-m (mlp-mem-bytes-loop nd (rec/dlrmcfg-dense-arch-layers cfg) wmode 0 0))
+           (ov-m (mlp-mem-bytes-loop over-in (rec/dlrmcfg-over-arch-layers cfg) wmode 0 0)))
+      (cons (+ emb-fp (+ (car dn-m) (car ov-m)))
+            (+ emb-act (+ (cdr dn-m) (cdr ov-m))))))
+
+  ;; Reads a required positive fixnum field (<= hi) from a config map.
+  (def cfg-pos-int ((m map) (k str) (hi i64)) -> (pair sym any)
+    (let ((v (map-get-or m k nil)))
+      (if (int-in-range-p v 1 hi)
+        (cons 'ok v)
+        (cons 'err (cat "config '" k "' must be an integer in [1, " (str hi) "]")))))
+
+  ;; Reads a required JSON array of positive layer sizes (each <= 65536, 1..16 entries) from a config map.
+  (def cfg-layer-list ((m map) (k str) (allow-empty bool)) -> (pair sym any)
+    (let ((v (map-get-or m k nil)))
+      (cond
+        ((not (vecp v)) (cons 'err (cat "config '" k "' must be an array")))
+        ((and (fx= (len v) 0) (not allow-empty)) (cons 'err (cat "config '" k "' must be non-empty")))
+        ((fx> (len v) 16) (cons 'err (cat "config '" k "' has too many layers")))
+        (t (parse-pos-i64-vec-loop v 0 (len v) 65536 k nil)))))
+
+  ;; Parses the shared embedding fields (dense count, D, table names/sizes, pooling) of a non-DLRM ranker.
+  (def parse-emb-fields ((m map)) -> (pair sym any)
+    (let ((base (parse-dlrm-config-map-impl
+                  (put (put m "dense_arch_layers" (list-to-vec (list (map-get-or m "embedding_dim" 1))))
+                       "over_arch_layers" (list-to-vec (list 1))))))
+      (if (eq (car base) 'err)
+        base
+        (let ((c (cdr base)))
+          (cons 'ok (list (rec/dlrmcfg-num-dense-features c) (rec/dlrmcfg-embedding-dim c)
+                          (rec/dlrmcfg-table-names c) (rec/dlrmcfg-table-sizes c)
+                          (rec/dlrmcfg-pooling-mode c)))))))
+
+  ;; Maps a manifest model_type / arch pair to a model symbol, or nil when unsupported or contradictory.
+  (def resolve-model-type ((mt any) (arch any)) -> (? sym)
+    (let ((from-arch (cond
+                       ((equal arch "DLRM") 'dlrm)
+                       ((equal arch "MMOE") 'mmoe)
+                       ((equal arch "DCNV2") 'dcnv2)
+                       ((equal arch "HSTU") 'hstu)
+                       (t nil)))
+          (from-mt (cond
+                     ((null mt) nil)
+                     ((equal mt "dlrm") 'dlrm)
+                     ((equal mt "mmoe") 'mmoe)
+                     ((equal mt "dcnv2") 'dcnv2)
+                     ((equal mt "hstu") 'hstu)
+                     (t 'bad))))
+      (cond
+        ((eq from-mt 'bad) nil)
+        ((null from-mt) from-arch)
+        ((null from-arch) from-mt)
+        ((eq from-mt from-arch) from-mt)
+        (t nil))))
+
+  ;; Returns a minimal valid DLRM config map so non-DLRM manifests reuse the shared format/version/shard checks.
+  (def placeholder-dlrm-config-map () -> (map str any)
+    (put (put (put (put (put (put (put (make-map) "num_dense_features" 1) "embedding_dim" 1)
+                             "table_names" (list-to-vec (list "t"))) "table_sizes" (list-to-vec (list 1)))
+                   "dense_arch_layers" (list-to-vec (list 1))) "over_arch_layers" (list-to-vec (list 1)))
+         "pooling_mode" "sum"))
+
+  ;; Checks a required weight [out, in] and bias [out] pair (bias optional when bias-opt-p) in a shape map.
+  (def check-linear-shape ((shapes (map str (list i64))) (base str) (out-dim i64) (in-dim i64)
+                            (bias-opt-p bool) (seen (map str bool))) -> (pair sym any)
+    (let* ((wk (cat "dense." base ".w"))
+           (bk (cat "dense." base ".b"))
+           (wsh (map-get-or shapes wk nil))
+           (bsh (map-get-or shapes bk nil)))
+      (cond
+        ((null wsh) (cons 'err (cat "bundle missing dense weight: " wk)))
+        ((not (equal wsh (list out-dim in-dim))) (cons 'err (cat "bundle dense weight shape mismatch for " wk)))
+        ((and (null bsh) (not bias-opt-p)) (cons 'err (cat "bundle missing dense bias: " bk)))
+        ((and (not (null bsh)) (not (equal bsh (list out-dim))))
+         (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
+        (t (cons 'ok (if (null bsh) (put seen wk t) (put (put seen wk t) bk t)))))))
+
+  ;; Checks one exact-shape tensor key.
+  (def check-exact-shape ((shapes (map str (list i64))) (k str) (exp (list i64))
+                           (seen (map str bool))) -> (pair sym any)
+    (let ((sh (map-get-or shapes k nil)))
+      (cond
+        ((null sh) (cons 'err (cat "bundle missing weight: " k)))
+        ((not (equal sh exp)) (cons 'err (cat "bundle weight shape mismatch for " k)))
+        (t (cons 'ok (put seen k t))))))
+
+  ;; Checks an MLP of layers under prefix with required biases, returning (ok . (seen . out-dim)).
+  (def check-mlp-req-loop ((shapes (map str (list i64))) (prefix str) (idx i64) (in-dim i64)
+                            (layers (list i64)) (seen (map str bool))) -> (pair sym any)
+    (if (null layers)
+      (cons 'ok (cons seen in-dim))
+      (let ((r (check-linear-shape shapes (cat prefix "." (str idx)) (car layers) in-dim nil seen)))
+        (if (eq (car r) 'err)
+          r
+          (check-mlp-req-loop shapes prefix (fx+ idx 1) (car layers) (cdr layers) (cdr r))))))
+
+  ;; Finishes a model shape validation: no unexpected keys, then (ok . sorted dense keys without "dense.").
+  (def finish-shape-check ((shapes (map str (list i64))) (seen (map str bool))) -> (pair sym any)
+    (let ((re (check-no-extra-keys-loop (map-keys shapes) seen)))
+      (if (eq (car re) 'err) re (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))
+
+  ;; Returns the [dense ; pooled sparse] input width of an embedding ranker.
+  (def emb-ranker-in-dim ((nd i64) (d i64) (names (list str))) -> i64
+    (fx+ nd (fx* d (len names))))
+
+  ;; Checks DCNv2 cross layers l..n-1 (W [in, in] applied as x @ W, bias [in]).
+  (def check-dcn-cross ((shapes (map str (list i64))) (l i64) (n i64) (in-dim i64)
+                         (seen (map str bool))) -> (pair sym any)
+    (if (fx>= l n)
+      (cons 'ok seen)
+      (let* ((p (cat "dense.cross." (str l)))
+             (r1 (check-exact-shape shapes (cat p ".w") (list in-dim in-dim) seen))
+             (r2 (if (eq (car r1) 'err) r1 (check-exact-shape shapes (cat p ".b") (list in-dim) (cdr r1)))))
+        (if (eq (car r2) 'err) r2 (check-dcn-cross shapes (fx+ l 1) n in-dim (cdr r2)))))))

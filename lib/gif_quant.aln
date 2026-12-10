@@ -1,0 +1,136 @@
+;;; Deterministic GIF color quantization in RGB444 buckets, with optional error diffusion.
+
+(module gif_quant
+  (export Quant quant-palette quant-indices quant-transparent quantize)
+
+  ;; A fixed-size palette (possibly padded) and a byte per source pixel.
+  (struct Quant (palette i64-vec) (indices u8-vec) (transparent bool))
+
+  ;; Converts a checked RGBA byte position to a packed RGB key.
+  (def- rgb-at ((s u8-vec) (p i64)) -> i64
+    (fxor (u8-vec-ref s p) (fxor (fxshl (u8-vec-ref s (fx+ p 1)) 8) (fxshl (u8-vec-ref s (fx+ p 2)) 16))))
+
+  ;; Indexes the 4096-bin RGB444 histogram.
+  (def- bucket ((rgb i64)) -> i64
+    (fxor (fxand (fxshr rgb 4) 15) (fxor (fxand (fxshr rgb 8) 240) (fxand (fxshr rgb 12) 3840))))
+
+  ;; Counts opaque samples by bucket using inline 32-bit loads, retaining the first exact RGB as its representative.
+  (def- histogram ((raw str) (i i64) (n i64) (hist !i64-vec)) -> !i64-vec
+    (if (fx= i n) hist
+      (let ((px (bytes-u32-at raw i)))
+        (if (fx< (fxshr px 24) 128)
+          (histogram raw (fx+ i 4) n (i64-vec-set hist 4096 1))
+          (let* ((rgb (fxand px 16777215)) (k (bucket rgb)) (old (i64-vec-ref hist k)))
+            (histogram raw (fx+ i 4) n (i64-vec-set hist k (fx+ 16777216 (if (fx= old 0) rgb old)))))))))
+
+  ;; Compacts occupied histogram buckets into a dense prefix before running palette selection.
+  (def- compact-select ((hist !i64-vec) (i i64) (m i64) (first i64)) -> i64-vec
+    (if (fx= i 4096) (select hist m (i64-vec-make 256 0) first)
+      (let ((v (i64-vec-ref hist i)))
+        (if (fx= v 0) (compact-select hist (fx+ i 1) m first)
+          (compact-select (i64-vec-set hist m v) (fx+ i 1) (fx+ m 1) first)))))
+
+  ;; Finds the most-populated remaining bucket by count (RGB and ascending bin break ties).
+  (def- popular ((hist !i64-vec) (m i64) (pal !i64-vec) (count i64) (i i64) (best i64) (v i64)) -> i64-vec
+    (if (fx= i m)
+      (if (fx= v 0) (pad-palette pal count)
+        (select (i64-vec-set hist best 0) m (i64-vec-set pal count (fxand v 16777215)) (fx+ count 1)))
+      (let ((x (i64-vec-ref hist i)))
+        (if (fx> x v) (popular hist m pal count (fx+ i 1) i x) (popular hist m pal count (fx+ i 1) best v)))))
+
+  ;; Duplicates a real opaque entry to pad unused palette entries without introducing colors.
+  (def- pad-palette ((pal !i64-vec) (n i64)) -> i64-vec
+    (cond ((or (fx= n 0) (fx= n 256)) pal)
+          (t (pad-palette (i64-vec-set pal n (i64-vec-ref pal (fx- n 1))) (fx+ n 1)))))
+
+  ;; Fills the palette from the most popular bins, reserving slot zero if transparency occurs.
+  (def- select ((hist !i64-vec) (m i64) (pal !i64-vec) (count i64)) -> i64-vec
+    (if (fx= count 256) pal (popular hist m pal count 0 0 0)))
+
+  ;; Measures squared distance in RGB for the palette lookup.
+  (def- d2 ((a i64) (b i64)) -> i64
+    (let ((dr (fx- (fxand a 255) (fxand b 255)))
+          (dg (fx- (fxand (fxshr a 8) 255) (fxand (fxshr b 8) 255)))
+          (db (fx- (fxshr a 16) (fxshr b 16))))
+      (fx+ (fx* dr dr) (fx+ (fx* dg dg) (fx* db db)))))
+
+  ;; Picks the nearest available palette entry for a non-represented bin.
+  (def- nearest ((pal i64-vec) (rgb i64) (i i64) (best i64) (dist i64)) -> i64
+    (if (fx= i 256) best
+      (let ((d (d2 rgb (i64-vec-ref pal i))))
+        (cond ((fx= d 0) i)
+              ((fx< d dist) (nearest pal rgb (fx+ i 1) i d))
+              (t (nearest pal rgb (fx+ i 1) best dist))))))
+
+  ;; Stores the nearest palette index to each bin center.
+  (def- nearest-table ((pal i64-vec) (first i64) (i i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx= i 4096) tab
+      (let ((rgb (fx+ 526344 (fxor (fxshl (fxand i 15) 4) (fxor (fxshl (fxand i 240) 8) (fxshl (fxand i 3840) 12))))))
+        (nearest-table pal first (fx+ i 1) (u8-vec-set tab i (nearest pal rgb first first 200000))))))
+
+  ;; Ensures a represented bin maps to its exact representative, overriding approximate center matches.
+  (def- representatives ((pal i64-vec) (i i64) (first i64) (tab !u8-vec)) -> u8-vec
+    (if (fx< i first) tab
+      (representatives pal (fx- i 1) first (u8-vec-set tab (bucket (i64-vec-ref pal i)) i))))
+
+  ;; Maps each source sample directly through the palette LUT using inline 32-bit loads.
+  (def- direct ((raw str) (tab u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i n) out
+      (let* ((px (bytes-u32-at raw (fxshl i 2)))
+             (idx (if (fx< (fxshr px 24) 128) 0 (u8-vec-ref tab (bucket (fxand px 16777215))))))
+        (direct raw tab (fx+ i 1) n (u8-vec-set out i idx)))))
+
+  ;; Adds three signed error lanes packed in 17 bits each without cross-lane carries.
+  (def- err-add ((a i64) (b i64)) -> i64
+    (let* ((middle (fxshl 131071 17)) (ends (fxor 131071 (fxshl 131071 34))))
+      (fxor (fxand (fx+ (fxand a ends) (fxand b ends)) ends)
+            (fxand (fx+ (fxand a middle) (fxand b middle)) middle))))
+
+  ;; Signs one error lane and converts its fixed-point value back to sample units.
+  (def- add-error ((v i64) (e i64)) -> i64
+    (let* ((a (fxand e 131071)) (b (if (fx>= a 65536) (fx- a 131072) a)) (x (fx+ v (fx/ b 16))))
+      (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x))))
+
+  ;; Applies pending error to three channels, saturating at the RGB byte boundaries.
+  (def- correct ((rgb i64) (e i64)) -> i64
+    (fxor (add-error (fxand rgb 255) e)
+          (fxor (fxshl (add-error (fxand (fxshr rgb 8) 255) (fxshr e 17)) 8)
+                (fxshl (add-error (fxshr rgb 16) (fxshr e 34)) 16))))
+
+  ;; Packs the weighted RGB residual for one of the four Floyd-Steinberg neighbors.
+  (def- residual ((rgb i64) (chosen i64) (weight i64)) -> i64
+    (let ((r (fx* weight (fx- (fxand rgb 255) (fxand chosen 255))))
+          (g (fx* weight (fx- (fxand (fxshr rgb 8) 255) (fxand (fxshr chosen 8) 255))))
+          (b (fx* weight (fx- (fxshr rgb 16) (fxshr chosen 16)))))
+      (fxor (fxand r 131071) (fxor (fxshl (fxand g 131071) 17) (fxshl (fxand b 131071) 34)))))
+
+  ;; Accumulates one weighted residual in the padded error rows.
+  (def- spread ((row !i64-vec) (i i64) (rgb i64) (chosen i64) (weight i64)) -> !i64-vec
+    (i64-vec-set row i (err-add (i64-vec-ref row i) (residual rgb chosen weight))))
+
+  ;; Diffuses across the current and next row, swapping the two padded buffers at each row boundary.
+  (def- dither ((s u8-vec) (pal i64-vec) (tab u8-vec) (i i64) (n i64) (x i64) (w i64)
+                (row !i64-vec) (next !i64-vec) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx= i n) out)
+      ((fx> x w) (dither s pal tab i n 1 w (i64-vec-set next 0 0) (i64-vec-set row (fx+ w 1) 0) out))
+      (t (let ((p (fxshl i 2)))
+           (if (fx< (u8-vec-ref s (fx+ p 3)) 128)
+             (dither s pal tab (fx+ i 1) n (fx+ x 1) w (i64-vec-set row x 0) next (u8-vec-set out i 0))
+             (let* ((rgb (correct (rgb-at s p) (i64-vec-ref row x)))
+                    (idx (u8-vec-ref tab (bucket rgb))) (chosen (i64-vec-ref pal idx))
+                    ((row1 !i64-vec) (spread (i64-vec-set row x 0) (fx+ x 1) rgb chosen 7))
+                    ((next1 !i64-vec) (spread (spread (spread next (fx- x 1) rgb chosen 3) x rgb chosen 5) (fx+ x 1) rgb chosen 1)))
+               (dither s pal tab (fx+ i 1) n (fx+ x 1) w row1 next1 (u8-vec-set out i idx))))))))
+
+  ;; Quantizes an already validated contiguous RGBA8 raster to 256 colors, reserving index zero for alpha < 128.
+  (def quantize ((s u8-vec) (w i64) (diffuse bool)) -> Quant
+    (let* ((bytes (u8-vec-len s)) (n (fxshr bytes 2))
+           (raw (bytes-from-tvec s 0 bytes))
+           ((hist !i64-vec) (histogram raw 0 bytes (i64-vec-make 4097 0)))
+           (trans (fx= (i64-vec-ref hist 4096) 1)) (first (if trans 1 0))
+           (pal (compact-select hist 0 0 first))
+           (tab (representatives pal 255 first (nearest-table pal first 0 (u8-vec-make 4096 0))))
+           (idx (if diffuse (dither s pal tab 0 n 1 w (i64-vec-make (fx+ w 2) 0) (i64-vec-make (fx+ w 2) 0) (u8-vec-make n 0))
+                  (direct raw tab 0 n (u8-vec-make n 0)))))
+      (make-quant pal idx trans))))

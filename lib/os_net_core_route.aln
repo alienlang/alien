@@ -1,0 +1,556 @@
+;;; lib/os_net_core_route.aln -- Pure family-neutral S3/S4 route, effective-zone & DNS cache shard.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_net_core_state,
+;;; os_net_core_ifc, and result (ZERO os_net_core_pipe, ZERO os_net_ipv6, ZERO os_sys).
+;;; Holds DnsSourceTicket, DnsCacheEntry, RouteChoice, S3SpecResult, DNS cache operations over
+;;; (map str DnsCacheEntry), pipe-effective-zone-v4, scan-ifcs-eff-loop, backend-aware
+;;; os-net-effective-zone-v6(ip6, is-native, ifcs), IPv4/IPv6 native route selection, and eff-mtu.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 1.2, 4.1, 4.2, 9.4.
+
+(module os_net_core_route
+  (export
+    ;; Cache constants
+    ROUTE-DNS-CACHE-MAX-PER-DOM ROUTE-DNS-CACHE-MAX-TTL-MS
+    ;; Route & DNS cache structs (moved out of os_net_core_pipe, zero NetPipeState dependency)
+    DnsSourceTicket make-dnssourceticket dnssourceticket-p
+    dnssourceticket-resolver-id dnssourceticket-record-gen
+    dnssourceticket-ifc-id dnssourceticket-ifc-epoch
+    DnsCacheEntry make-dnscacheentry dnscacheentry-p
+    dnscacheentry-key dnscacheentry-dom-key dnscacheentry-resolver-id
+    dnscacheentry-ifc-id dnscacheentry-ifc-epoch dnscacheentry-qname
+    dnscacheentry-qtype dnscacheentry-addrs dnscacheentry-expires-ms
+    dnscacheentry-last-used-ms dnscacheentry-ticket
+    RouteChoice make-routechoice routechoice-p
+    routechoice-ifc-id routechoice-ifc-epoch routechoice-next-hop
+    routechoice-src-addr routechoice-peer-addr routechoice-eff-zone
+    S3SpecResult make-s3specresult s3specresult-p
+    s3specresult-ok s3specresult-code s3specresult-route s3specresult-ticket
+    s3specresult-from-cache s3specresult-cache-expires-ms
+    ;; DNS cache & route/S3/redirect helpers over pure broker & interface maps
+    route-dns-cache-key route-dns-cache-put route-dns-cache-get route-dns-cache-drop-ifc
+    route-init-ifcs route-source-ticket-valid-p route-resolve-ifc-id-epoch
+    route-s3-speculative route-s4-candidate-ports
+    route-redirect-convert-method route-find-location
+    ;; IPv4 & IPv6 effective-zone classifiers, on-link checks, eff-mtu & native route selection
+    scan-ifcs-eff-loop pipe-effective-zone-v4
+    os-net-ipv6-on-link-p os-net-ipv6-subnet-anycast-p
+    os-net-effective-zone-v6 os-net-route-eff-mtu
+    os-net-effective-zone-addr os-net-check-all-addrs-ok-p os-net-route-valid-p
+    os-net-select-native-route-v4 os-net-select-native-route-v6)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_core_state :as cs)
+  (import os_net_core_ifc :as ifc)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Moved Route / DNS Cache Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum DNS cache entries per domain generation (LRU, Section 5.3).
+  (def ROUTE-DNS-CACHE-MAX-PER-DOM () -> i64 64)
+
+  ;; Maximum DNS cache TTL in milliseconds (300 s, Section 5.3).
+  (def ROUTE-DNS-CACHE-MAX-TTL-MS () -> i64 300000)
+
+  ;; Immutable resolver answer source ticket checked at S3 and S4 (Section 5.3).
+  (struct DnsSourceTicket (resolver-id i64) (record-gen i64) (ifc-id i64) (ifc-epoch i64))
+
+  ;; Per-domain-generation LRU DNS cache entry (Section 5.3).
+  (struct DnsCacheEntry
+    (key str) (dom-key str) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+    (qname str) (qtype i64) (addrs (list str)) (expires-ms i64) (last-used-ms i64)
+    (ticket DnsSourceTicket))
+
+  ;; Selected route and effective zone computed at S3 and re-checked at S4 (Section 5.4).
+  (struct RouteChoice
+    (ifc-id i64) (ifc-epoch i64) (next-hop str) (src-addr str) (peer-addr str) (eff-zone i64))
+
+  ;; Output of S3 speculative classification and route selection (Sections 4.3, 5.4).
+  (struct S3SpecResult
+    (ok bool) (code str) (route (? RouteChoice)) (ticket (? DnsSourceTicket))
+    (from-cache bool) (cache-expires-ms i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. DNS Cache Operations Strictly Over (map str DnsCacheEntry)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Canonical DNS cache key: (resolver_id, ifc_id, ifc_epoch, dom_id, dom_gen, qname, qtype).
+  (def route-dns-cache-key ((resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+                            (dom-id i64) (dom-gen i64) (qname str) (qtype i64)) -> str
+    (cat (str resolver-id) ":" (str ifc-id) ":" (str ifc-epoch) ":"
+         (str dom-id) ":" (str dom-gen) ":" qname ":" (str qtype)))
+
+  ;; Count cache entries owned by dom-key and return (count . lru-key) for minimum last-used-ms.
+  (def- dns-cache-dom-lru-loop ((ks (list str)) (cm (map str DnsCacheEntry)) (dk str)
+                                (cnt i64) (lru-k str) (lru-ts i64)) -> (pair i64 str)
+    (if (null ks)
+      (cons cnt lru-k)
+      (let* ((k (car ks)) (e (get cm k)))
+        (if (not (equal (dnscacheentry-dom-key e) dk))
+          (dns-cache-dom-lru-loop (cdr ks) cm dk cnt lru-k lru-ts)
+          (let ((ts (dnscacheentry-last-used-ms e)))
+            (if (or (equal lru-k "") (fx< ts lru-ts))
+              (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) k ts)
+              (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) lru-k lru-ts)))))))
+
+  ;; Insert a validated DNS answer into the per-domain-gen LRU cache map (max 64, TTL <= 300 s).
+  (def route-dns-cache-put ((cm0 (map str DnsCacheEntry)) (now-ms i64)
+                            (dom-id i64) (dom-gen i64) (resolver-id i64)
+                            (ifc-id i64) (ifc-epoch i64) (qname str) (qtype i64)
+                            (addrs (list str)) (ttl-sec i64)
+                            (ticket DnsSourceTicket)) -> (map str DnsCacheEntry)
+    (if (or (fx<= ttl-sec 0) (null addrs))
+      cm0
+      (let* ((capped-sec (if (fx> ttl-sec 300) 300 ttl-sec))
+             (ttl-ms (fx* capped-sec 1000))
+             (dk (cs/net-dom-gen-key dom-id dom-gen))
+             (key (route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
+             (cm1 (if (has cm0 key)
+                    cm0
+                    (let ((lru (dns-cache-dom-lru-loop (map-keys cm0) cm0 dk 0 "" 0)))
+                      (if (and (fx>= (car lru) (ROUTE-DNS-CACHE-MAX-PER-DOM))
+                               (not (equal (cdr lru) "")))
+                        (del cm0 (cdr lru))
+                        cm0))))
+             (ent (make-dnscacheentry key dk resolver-id ifc-id ifc-epoch qname qtype addrs
+                                      (fx+ now-ms ttl-ms) now-ms ticket)))
+        (put cm1 key ent))))
+
+  ;; Look up a non-expired DNS cache entry in cm; evicts expired entries and updates LRU timestamp.
+  (def route-dns-cache-get ((cm (map str DnsCacheEntry)) (now-ms i64)
+                            (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+                            (dom-id i64) (dom-gen i64) (qname str) (qtype i64))
+    -> (pair (map str DnsCacheEntry) (? DnsCacheEntry))
+    (let ((key (route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype)))
+      (if (not (has cm key))
+        (cons cm nil)
+        (let ((e (get cm key)))
+          (if (fx>= now-ms (dnscacheentry-expires-ms e))
+            (cons (del cm key) nil)
+            (let ((e2 (make-dnscacheentry
+                        (dnscacheentry-key e) (dnscacheentry-dom-key e)
+                        (dnscacheentry-resolver-id e) (dnscacheentry-ifc-id e)
+                        (dnscacheentry-ifc-epoch e) (dnscacheentry-qname e)
+                        (dnscacheentry-qtype e) (dnscacheentry-addrs e)
+                        (dnscacheentry-expires-ms e) now-ms (dnscacheentry-ticket e))))
+              (cons (put cm key e2) e2)))))))
+
+  ;; Filter out DNS cache entries learned through ifc-id on interface reset.
+  (def- dns-drop-ifc-loop ((ks (list str)) (cm (map str DnsCacheEntry))
+                            (ifc-id i64)) -> (map str DnsCacheEntry)
+    (if (null ks)
+      cm
+      (let* ((k (car ks)) (e (get cm k)))
+        (if (fx= (dnscacheentry-ifc-id e) ifc-id)
+          (dns-drop-ifc-loop (cdr ks) (del cm k) ifc-id)
+          (dns-drop-ifc-loop (cdr ks) cm ifc-id)))))
+
+  ;; Drop every DNS cache entry learned through ifc-id from cache map cm.
+  (def route-dns-cache-drop-ifc ((cm (map str DnsCacheEntry)) (ifc-id i64)) -> (map str DnsCacheEntry)
+    (dns-drop-ifc-loop (map-keys cm) cm ifc-id))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. IPv4 Effective-Zone Classification (Moved Out of os_net_core_pipe)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan certified native interfaces for own-address, network/broadcast deny, and on-link membership.
+  ;; Fails closed (denied = t) if any interface row has a malformed IP or prefix outside 1..32.
+  (def scan-ifcs-eff-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                           (addr str) (on-link bool)) -> (pair bool bool)
+    (if (null ks)
+      (cons nil on-link)
+      (let* ((is (get imap (car ks)))
+             (own (cs/netinterfacestate-addr is))
+             (plen (cs/netinterfacestate-prefix-len is)))
+        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
+          (cons t on-link)
+          (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
+                 (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
+            (if (or (equal addr own) is-nb)
+              (cons t on-link)
+              (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx))))))))
+
+  ;; Compute Section 5.4 effective IPv4 zone for one 4-byte address (native interface-aware or raw host).
+  (def pipe-effective-zone-v4 ((addr str) (is-native bool) (ks (list i64))
+                               (imap (map i64 cs/NetInterfaceState))) -> i64
+    (if (not (fx= (len addr) 4))
+      0
+      (let ((z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
+        (if (not is-native)
+          z
+          (let* ((scan (scan-ifcs-eff-loop ks imap addr nil))
+                 (denied (car scan))
+                 (on-link (cdr scan)))
+            (cond
+              (denied 0)
+              ((or (fx= z 0) (fx= z 1)) z)
+              (on-link 2)
+              ((fx= z 2) 0)
+              (t z)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. IPv6 Effective-Zone Classification & Family-Neutral Native Route Selection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read big-endian 16-bit hextet idx (0..7) from a 16-byte raw IPv6 string.
+  (def- v6-hextet ((b str) (idx i64)) -> i64
+    (let ((o (fxshl idx 1)))
+      (fxor (fxshl (byte b o) 8) (byte b (fx+ o 1)))))
+
+  ;; True iff 16-byte raw IPv6 address is IPv4-mapped ::ffff:0:0/96.
+  (def- v6-is-mapped-p ((b str)) -> bool
+    (and (fx= (len b) 16) (fx= (byte b 0) 0) (fx= (byte b 1) 0)
+         (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0)
+         (fx= (v6-hextet b 3) 0) (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 65535)))
+
+  ;; True iff 16-byte raw IPv6 address is NAT64 well-known prefix 64:ff9b::/96 (denied in v2).
+  (def- v6-is-nat64-p ((b str)) -> bool
+    (and (fx= (len b) 16) (fx= (byte b 0) 0) (fx= (byte b 1) 100)
+         (fx= (v6-hextet b 1) 65435) (fx= (v6-hextet b 2) 0)
+         (fx= (v6-hextet b 3) 0) (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0)))
+
+  ;; True iff 16-byte IPv6 address is all-zeros (::) or multicast (ff00::/8).
+  (def- v6-unspec-or-mcast-p ((b str)) -> bool
+    (let ((b0 (byte b 0)))
+      (or (fx= b0 255)
+          (and (fx= b0 0) (fx= (byte b 1) 0)
+               (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0) (fx= (v6-hextet b 3) 0)
+               (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0) (fx= (v6-hextet b 6) 0) (fx= (v6-hextet b 7) 0)))))
+
+  ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
+  (def- v6-prefix-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
+    (cond
+      ((fx<= rem 0) t)
+      ((fx>= rem 8)
+       (and (fx= (byte a i) (byte b i)) (v6-prefix-eq-loop a b (fx+ i 1) (fx- rem 8))))
+      (t
+       (let ((mask (fxand 255 (fxshl 255 (fx- 8 rem)))))
+         (fx= (fxand (byte a i) mask) (fxand (byte b i) mask))))))
+
+  ;; True iff all host bits after rem-pfx in 16-byte address b are zero (subnet-router anycast).
+  (def- v6-host-zero-loop ((b str) (i i64) (rem-pfx i64)) -> bool
+    (cond
+      ((fx>= i 16) t)
+      ((fx>= rem-pfx 8) (v6-host-zero-loop b (fx+ i 1) (fx- rem-pfx 8)))
+      ((fx<= rem-pfx 0) (and (fx= (byte b i) 0) (v6-host-zero-loop b (fx+ i 1) 0)))
+      (t
+       (let ((hmask (fx- (fxshl 1 (fx- 8 rem-pfx)) 1)))
+         (and (fx= (fxand (byte b i) hmask) 0) (v6-host-zero-loop b (fx+ i 1) 0))))))
+
+  ;; True iff 16-byte IPv6 target lies in prefix (own, plen) with plen in 1..128.
+  (def os-net-ipv6-on-link-p ((target str) (own str) (plen i64)) -> bool
+    (and (fx= (len target) 16) (fx= (len own) 16) (fx>= plen 1) (fx<= plen 128)
+         (v6-prefix-eq-loop target own 0 plen)))
+
+  ;; True iff 16-byte IPv6 target has all-zero host bits for prefix plen (subnet-router anycast).
+  (def os-net-ipv6-subnet-anycast-p ((target str) (plen i64)) -> bool
+    (and (fx= (len target) 16) (fx>= plen 1) (fx< plen 128)
+         (v6-host-zero-loop target 0 plen)))
+
+  ;; Scan certified native interfaces for IPv6 own/link-local/anycast deny and on-link membership.
+  ;; Skips has_v6 = 0 rows; fails closed (denied = t) if any has_v6 = 1 row is malformed.
+  (def- scan-ifcs-eff-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                               (ip6 str) (on-link bool)) -> (pair bool bool)
+    (if (null ks)
+      (cons nil on-link)
+      (let ((is (get imap (car ks))))
+        (if (not (cs/netinterfacestate-has-v6 is))
+          (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 on-link)
+          (let ((own6 (cs/netinterfacestate-ipv6 is))
+                (ll6 (cs/netinterfacestate-link-local-ipv6 is))
+                (plen (cs/netinterfacestate-v6-prefix-len is)))
+            (if (or (not (fx= (len own6) 16)) (not (fx= (len ll6) 16))
+                    (fx< plen 8) (fx> plen 126))
+              (cons t on-link)
+              (let* ((same-pfx (os-net-ipv6-on-link-p ip6 own6 plen))
+                     (is-anycast (and same-pfx (os-net-ipv6-subnet-anycast-p ip6 plen)))
+                     (is-own (or (equal ip6 own6) (and (fx= (len ll6) 16) (equal ip6 ll6)))))
+                (if (or is-own is-anycast)
+                  (cons t on-link)
+                  (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 (or on-link same-pfx))))))))))
+
+  ;; Backend-aware IPv6 effective-zone classifier mirroring pipe-effective-zone-v4 verbatim (v2 Section 4.1):
+  ;; Step 0 normalizes ::ffff:0:0/96 to IPv4 and denies NAT64 64:ff9b::/96; non-native returns raw
+  ;; os-net-zone-v6; native scans certified has_v6=1 interfaces preserving raw DENY/LOOPBACK first,
+  ;; reclassifying on-link GUAs to ZONE-LAN (2), denying off-link ULA (0), and preserving PUBLIC (3).
+  (def os-net-effective-zone-v6 ((ip6 str) (is-native bool)
+                                 (ifcs (map i64 cs/NetInterfaceState))) -> i64
+    (if (not (fx= (len ip6) 16))
+      0
+      (let ((b0 (byte ip6 0)))
+        (cond
+          ((and (fx= b0 0) (v6-is-mapped-p ip6))
+           (let ((v4 (sub ip6 12 16)))
+             (pipe-effective-zone-v4 v4 is-native (if is-native (map-keys ifcs) nil) ifcs)))
+          ((and (fx= b0 0) (v6-is-nat64-p ip6)) 0)
+          (t
+           (let ((z (acc/os-net-zone-v6 (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2)
+                                        (v6-hextet ip6 3) (v6-hextet ip6 4) (v6-hextet ip6 5)
+                                        (v6-hextet ip6 6) (v6-hextet ip6 7))))
+             (if (not is-native)
+               z
+               (let* ((scan (scan-ifcs-eff-v6-loop (map-keys ifcs) ifcs ip6 nil))
+                      (denied (car scan))
+                      (on-link (cdr scan)))
+                 (cond
+                   (denied 0)
+                   ((or (fx= z 0) (fx= z 1)) z)
+                   (on-link 2)
+                   ((fx= z 2) 0)
+                   (t z))))))))))
+
+  ;; Derive effective route MTU bound into TcpConn: 1,280 B for off-link IPv6, else min(ifc-mtu, 1500).
+  (def os-net-route-eff-mtu ((family i64) (is-on-link bool) (ifc-mtu i64)) -> i64
+    (cond
+      ((and (fx= family 6) (not is-on-link)) 1280)
+      ((fx< ifc-mtu 1500) ifc-mtu)
+      (t 1500)))
+
+  ;; Longest-prefix native IPv4 on-link route selection loop (ties: lowest ifc_id).
+  (def- select-native-v4-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                               (addr str) (best-id i64) (best-plen i64)
+                               (best-ep i64) (best-src str)) -> (? RouteChoice)
+    (if (null ks)
+      (if (fx<= best-id 0) nil (make-routechoice best-id best-ep addr best-src addr 2))
+      (let* ((k (car ks))
+             (is (get imap k))
+             (plen (cs/netinterfacestate-prefix-len is))
+             (ip (cs/netinterfacestate-addr is))
+             (on-link (and (cs/netinterfacestate-ifc-up is)
+                           (ifc/net-ipv4-on-link-p addr ip plen)
+                           (not (ifc/net-ipv4-network-or-bcast-p addr ip plen))
+                           (not (equal addr ip)))))
+        (if (and on-link (or (fx> plen best-plen) (and (fx= plen best-plen) (fx< k best-id))))
+          (select-native-v4-loop (cdr ks) imap addr k plen (cs/netinterfacestate-ifc-epoch is) ip)
+          (select-native-v4-loop (cdr ks) imap addr best-id best-plen best-ep best-src)))))
+
+  ;; Deterministic native IPv4 on-link route selection (ties: lowest ifc_id, Section 5.4).
+  (def os-net-select-native-route-v4 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                      (addr str)) -> (? RouteChoice)
+    (select-native-v4-loop ks imap addr 0 -1 0 ""))
+
+  ;; Longest-prefix native IPv6 route selection loop: prefers on-link match, else off-link gateway for PUBLIC.
+  (def- select-native-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                               (ip6 str) (eff-z i64) (best-id i64) (best-plen i64)
+                               (best-ep i64) (best-nh str) (best-src str)
+                               (best-z i64)) -> (? RouteChoice)
+    (if (null ks)
+      (if (fx<= best-id 0) nil (make-routechoice best-id best-ep best-nh best-src ip6 best-z))
+      (let* ((k (car ks))
+             (is (get imap k))
+             (has6 (and (cs/netinterfacestate-ifc-up is) (cs/netinterfacestate-has-v6 is)))
+             (own6 (cs/netinterfacestate-ipv6 is))
+             (gw6 (cs/netinterfacestate-gateway-ipv6 is))
+             (plen (cs/netinterfacestate-v6-prefix-len is)))
+        (cond
+          ((not has6)
+           (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z))
+          ((and (fx= eff-z 2) (os-net-ipv6-on-link-p ip6 own6 plen)
+                (not (os-net-ipv6-subnet-anycast-p ip6 plen)) (not (equal ip6 own6)))
+           (if (or (fx> plen best-plen) (and (fx= plen best-plen) (fx< k best-id)))
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z k plen (cs/netinterfacestate-ifc-epoch is)
+                                    ip6 own6 2)
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
+          ((and (fx= eff-z 3) (fx= (len gw6) 16) (not (v6-unspec-or-mcast-p gw6)))
+           (if (or (fx<= best-id 0) (fx< k best-id))
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z k 0 (cs/netinterfacestate-ifc-epoch is)
+                                    gw6 own6 3)
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
+          (t (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z))))))
+
+  ;; Compute family-neutral effective zone for a 4-byte IPv4 or 16-byte IPv6 address.
+  (def os-net-effective-zone-addr ((ab str) (is-native bool) (ks (list i64))
+                                   (imap (map i64 cs/NetInterfaceState))) -> i64
+    (cond
+      ((fx= (len ab) 4) (pipe-effective-zone-v4 ab is-native ks imap))
+      ((fx= (len ab) 16) (os-net-effective-zone-v6 ab is-native imap))
+      (t 0)))
+
+  ;; Enforce Section 5.4 / v2 Section 4.2 strict all-answers zone & sink-ceiling rule over IPv4/IPv6.
+  (def os-net-check-all-addrs-ok-p ((addrs (list str)) (is-native bool) (ks (list i64))
+                                    (imap (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                    (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> bool
+    (if (null addrs)
+      t
+      (let* ((ab (car addrs))
+             (z (os-net-effective-zone-addr ab is-native ks imap))
+             (zs (acc/os-net-zone-sink z)))
+        (and (or (fx= (len ab) 4) (fx= (len ab) 16))
+             (acc/os-net-zone-ok z cap-zones untrusted lo-dev)
+             (fx> zs 0) (fx= (fxand cap-sinks zs) zs)
+             (os-net-check-all-addrs-ok-p (cdr addrs) is-native ks imap cap-zones cap-sinks untrusted lo-dev)))))
+
+  ;; Re-validate a speculative RouteChoice against current interface state at S4 (Section 5.4).
+  (def os-net-route-valid-p ((ifcs (map i64 cs/NetInterfaceState)) (route RouteChoice)
+                             (is-native bool)) -> bool
+    (let ((iid (routechoice-ifc-id route)) (iep (routechoice-ifc-epoch route))
+          (peer (routechoice-peer-addr route)))
+      (cond
+        ((not is-native)
+         (or (fx<= iid 0)
+             (and (has ifcs iid) (cs/netinterfacestate-ifc-up (get ifcs iid))
+                  (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))))
+        ((or (fx<= iid 0) (not (has ifcs iid)) (not (cs/netinterfacestate-ifc-up (get ifcs iid)))
+             (not (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))
+             (not (or (fx= (len peer) 4) (fx= (len peer) 16)))
+             (and (fx= (len peer) 4) (fx= (byte peer 0) 127)))
+         nil)
+        (t
+         (let ((rt2 (if (fx= (len peer) 16)
+                      (os-net-select-native-route-v6 (map-keys ifcs) ifcs peer)
+                      (os-net-select-native-route-v4 (map-keys ifcs) ifcs peer))))
+           (and (not (null rt2)) (fx= (routechoice-ifc-id rt2) iid)
+                (fx= (routechoice-ifc-epoch rt2) iep)
+                (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
+                (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
+
+  ;; Deterministic native IPv6 route selection: rejects unnormalized IPv4-mapped ::ffff:0:0/96,
+  ;; else selects on-link (ZONE-LAN 2) or certified non-zero gateway_ipv6 (ZONE-PUBLIC 3).
+  (def os-net-select-native-route-v6 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                      (ip6 str)) -> (? RouteChoice)
+    (let ((eff-z (os-net-effective-zone-v6 ip6 t imap)))
+      (if (and (or (fx= eff-z 2) (fx= eff-z 3))
+               (not (and (fx= (byte ip6 0) 0) (v6-is-mapped-p ip6))))
+        (select-native-v6-loop ks imap ip6 eff-z 0 -1 0 "" "" eff-z)
+        nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. S3 Speculative Route, Ticket, Interface & Redirect-Header Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert bool to 0/1 integer for os_net_access bitmask checks.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Seed TupleTable and IfcLifecycle maps for every interface in broker state.
+  (def route-init-ifcs ((ks (list i64)) (imap (map i64 cs/NetInterfaceState)) (hw-hal bool)
+                        (ttm (map i64 ifc/TupleTable)) (im (map i64 ifc/IfcLifecycle)))
+    -> (pair (map i64 ifc/TupleTable) (map i64 ifc/IfcLifecycle))
+    (if (null ks)
+      (cons ttm im)
+      (let* ((k (car ks))
+             (is (get imap k)))
+        (route-init-ifcs
+          (cdr ks) imap hw-hal
+          (put ttm k (ifc/net-tuple-table-new k))
+          (put im k (ifc/net-ifc-lifecycle-new k (cs/netinterfacestate-ifc-epoch is) hw-hal))))))
+
+  ;; True iff an immutable DnsSourceTicket is still valid under current broker state (Section 5.3).
+  (def route-source-ticket-valid-p ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
+                                    (tkt DnsSourceTicket)) -> bool
+    (if is-quar
+      nil
+      (let* ((iid (dnssourceticket-ifc-id tkt))
+             (iep (dnssourceticket-ifc-epoch tkt))
+             (ifcs (cs/netbrokerstate-ifcs st)))
+        (if (fx= iid 0)
+          (and (not is-native) (fx= iep 1)
+               (or (not (has ifcs 0))
+                   (and (cs/netinterfacestate-ifc-up (get ifcs 0))
+                        (fx= (cs/netinterfacestate-ifc-epoch (get ifcs 0)) 1))))
+          (and (has ifcs iid)
+               (cs/netinterfacestate-ifc-up (get ifcs iid))
+               (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))))))
+
+  ;; Find the lowest ifc-id whose NetInterfaceState is currently up, or (0 . 0) when none is up.
+  (def- pick-up-ifc-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
+                          (best-id i64) (best-ep i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons best-id best-ep)
+      (let* ((k (car ks)) (is (get ifcs k)))
+        (if (and (cs/netinterfacestate-ifc-up is) (or (fx= best-id 0) (fx< k best-id)))
+          (pick-up-ifc-loop (cdr ks) ifcs k (cs/netinterfacestate-ifc-epoch is))
+          (pick-up-ifc-loop (cdr ks) ifcs best-id best-ep)))))
+
+  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host; lowest UP ifc on native).
+  (def route-resolve-ifc-id-epoch ((ifcs (map i64 cs/NetInterfaceState))
+                                   (is-host-or-wasm bool)) -> (pair i64 i64)
+    (if is-host-or-wasm
+      (cons 0 1)
+      (let* ((ks (map-keys ifcs))
+             (up (pick-up-ifc-loop ks ifcs 0 0)))
+        (if (or (fx> (car up) 0) (null ks))
+          up
+          (cons (car ks) (cs/netinterfacestate-ifc-epoch (get ifcs (car ks))))))))
+
+  ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
+  (def route-s3-speculative ((st cs/NetBrokerState) (is-native bool) (op-id i64) (addrs (list str))
+                             (ticket (? DnsSourceTicket)) (from-cache bool)
+                             (cache-expires-ms i64)) -> S3SpecResult
+    (cond
+      ((or (null addrs) (not (has (cs/netbrokerstate-ops st) op-id)))
+       (make-s3specresult nil "ERR_ENOENT" nil ticket from-cache cache-expires-ms))
+      (t
+       (let* ((op (get (cs/netbrokerstate-ops st) op-id))
+              (sid (cs/oprecord-slot-id op)))
+         (if (not (has (cs/netbrokerstate-slots st) sid))
+           (make-s3specresult nil "ERR_REVOKED" nil ticket from-cache cache-expires-ms)
+           (let* ((slot (get (cs/netbrokerstate-slots st) sid))
+                  (p (get (cs/netbrokerstate-principals st) (cs/oprecord-owner-dom op)))
+                  (imap (cs/netbrokerstate-ifcs st))
+                  (iks (if is-native (map-keys imap) nil))
+                  (cap-zones (cs/netcaprecord-zone-mask slot))
+                  (cap-sinks (cs/netcaprecord-sink-mask slot))
+                  (untr (b01 (cs/netprincipal-untrusted p)))
+                  (lo-dev (cs/netbrokerstate-allow-loopback st)))
+             (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
+                     (not (os-net-check-all-addrs-ok-p addrs is-native iks imap
+                                                       cap-zones cap-sinks untr lo-dev)))
+               (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
+               (let* ((first-ip (car addrs))
+                      (eff-z (os-net-effective-zone-addr first-ip is-native iks imap)))
+                 (cond
+                   ((not is-native)
+                    (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
+                                       ticket from-cache cache-expires-ms))
+                   ((and (fx= (len first-ip) 4) (fx= (byte first-ip 0) 127))
+                    (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                   (t
+                    (let ((rt-opt (if (fx= (len first-ip) 16)
+                                    (os-net-select-native-route-v6 iks imap first-ip)
+                                    (os-net-select-native-route-v4 iks imap first-ip))))
+                      (if (null rt-opt)
+                        (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                        (make-s3specresult
+                          t ""
+                          (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                            (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                            first-ip eff-z)
+                          ticket from-cache cache-expires-ms)))))))))))))
+
+  ;; Generate 16 deterministic ephemeral UDP candidate ports in [49152..65535] (Sections 4.6, 6.7).
+  (def route-s4-candidate-ports ((i i64) (seed i64) (acc-rev (list i64))) -> (list i64)
+    (if (fx>= i (ifc/TUPLE-MAX-DRAWS))
+      (reverse acc-rev)
+      (let ((p (fx+ (ifc/TUPLE-PORT-MIN) (fxand (fx+ seed (fx* i 251)) 16383))))
+        (route-s4-candidate-ports (fx+ i 1) seed (cons p acc-rev)))))
+
+  ;; RFC 9110 method/body conversion for 301/302/303/307/308 redirects (Section 6.4).
+  (def route-redirect-convert-method ((status i64) (method str) (body str)) -> (pair str str)
+    (cond
+      ((and (or (fx= status 301) (fx= status 302)) (equal method "POST")) (cons "GET" ""))
+      ((and (fx= status 303) (not (equal method "HEAD"))) (cons "GET" ""))
+      ((fx= status 303) (cons "HEAD" ""))
+      (t (cons method body))))
+
+  ;; Case-insensitive ASCII comparison of a against lowercase literal b.
+  (def- ascii-lower-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((ca (byte a i))
+             (la (if (and (fx>= ca 65) (fx<= ca 90)) (fx+ ca 32) ca)))
+        (and (fx= la (byte b i)) (ascii-lower-eq-loop a b (fx+ i 1) n)))))
+
+  ;; Count Location headers in hs and return (count . first-value) (Section 6.4 requires count == 1).
+  (def- find-location-loop ((hs (list (pair str str))) (cnt i64) (val str)) -> (pair i64 str)
+    (if (null hs)
+      (cons cnt val)
+      (let ((h (car hs)))
+        (if (and (fx= (len (car h)) 8) (ascii-lower-eq-loop (car h) "location" 0 8))
+          (find-location-loop (cdr hs) (fx+ cnt 1) (if (fx= cnt 0) (cdr h) val))
+          (find-location-loop (cdr hs) cnt val)))))
+
+  ;; Find Location header in hs, returning (count . value) (Section 6.4 requires count == 1).
+  (def route-find-location ((hs (list (pair str str)))) -> (pair i64 str)
+    (find-location-loop hs 0 "")))

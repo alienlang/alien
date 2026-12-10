@@ -1,0 +1,361 @@
+;;; tests/ml/m13_cr5_tbe_warp_test.aln -- CR5-W3 warp-per-bag CUDA TBE_FWD and sort-based TBE_BWD_ADAGRAD.
+;;;
+;;; Gate 1 (cc + ptxas): the fast kernels of ext/ml/rt_cuda_tbe_fast.h assemble with 0 spill bytes on sm_80,
+;;;   sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is missing; sm_100 [SKIP]s on a ptxas without it).
+;;; Gate 2 (live CUDA, opt-in with ALIEN_ML_TBE_WARP_GPU=1 inside an exclusive GPU allocation): a CPU daemon and a
+;;;   CUDA daemon with ALIEN_ML_TBE_FAST=2 (an eligible call fails instead of falling back) run the same data:
+;;;   D in {4, 16, 32, 64, 128, 256, 19}, SUM / MEAN, with and without per-sample weights, i64 and i32 offsets,
+;;;   empty bags, duplicate ids inside a bag and a hot row. Eligible shapes (D % 4 == 0, D <= 256) must be
+;;;   bit-identical to the CPU for TBE_FWD and for three in-place TBE_BWD_ADAGRAD steps (the fast backward sums
+;;;   each row in index order like the CPU); D = 19 takes the scalar kernels and must stay within 1e-6. A
+;;;   captured plan (TBE_FWD + TBE_BWD_ADAGRAD on resident tables) must record exactly one CUDA Graph, replay it
+;;;   at least 10 times and track the CPU plan bit for bit. Both daemons end with their starting handle count.
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr5_tbe_warp_test.aln --run main
+;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
+
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the gate with its assertion label.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "CR5 TBE warp: " label))))
+
+;; Unwraps a daemon result (ok . v) or raises with the protocol error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR5 TBE warp " label ": " (format-sexp r)))))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale), or in [0, scale) when pos is true.
+(def- rnd ((seed i64) (n i64) (scale f64) (pos bool)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (rnd-fill! v 0 n (lcg (fx+ seed 7)) scale pos)))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64) (pos bool)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((u (f64/ (f64 x) 2147483647.0))
+           ((v1 !f32-vec) (put v i (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0))))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale pos))))
+
+;; i64-vec from a list.
+(def- iv ((xs (list i64))) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+    (iv-fill! v 0 xs)))
+
+;; Tail loop of iv.
+(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; i32-vec from a list.
+(def- iv32 ((xs (list i64))) -> i32-vec
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+    (iv32-fill! v 0 xs)))
+
+;; Tail loop of iv32.
+(def- iv32-fill! ((v !i32-vec) (i i64) (xs (list i64))) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (iv32-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; One bag's local row ids: every bag repeats its first id (duplicate) and table 1 sends half of its lookups
+;; (all of them when hot) to row 5, a hot row shared by many bags.
+(def- bag-ids ((t i64) (hot bool) (rows i64) (x i64) (n i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx= n 0) (reverse acc))
+    ((and (fx= t 1) (or hot (fx= (fxand x 1) 0))) (bag-ids t hot rows (lcg x) (fx- n 1) (cons 5 acc)))
+    ((and (not (null acc)) (fx= n 1)) (bag-ids t hot rows (lcg x) 0 (cons (car (reverse acc)) acc)))
+    (t (bag-ids t hot rows (lcg x) (fx- n 1) (cons (fxmod (fxshr x 4) rows) acc)))))
+
+;; Lookups of every bag tb = t * B + b in table-major order: (offsets . ids), lengths 0..8, every third empty.
+(def- csr ((nt i64) (b i64) (rows i64) (hot bool) (tb i64) (x i64) (offs (list i64)) (ids (list i64)))
+  -> (pair (list i64) (list i64))
+  (if (fx>= tb (fx* nt b))
+    (cons (reverse offs) ids)
+    (let* ((n (if (fx= (fxmod tb 3) 2) 0 (fx+ 1 (fxmod (fxshr x 8) 8))))
+           (bag (bag-ids (fx/ tb b) hot rows (lcg (fx+ x tb)) n nil))
+           (ids2 (append ids bag)))
+      (csr nt b rows hot (fx+ tb 1) (lcg x) (cons (length ids2) offs) ids2))))
+
+;; Problem shape and host data shared by both daemons.
+(struct Prob (nt i64) (rows i64) (b i64) (d i64) (offs (list i64)) (ids (list i64)))
+
+;; Builds the CSR for 3 tables of 61 rows with b bags per table (hot: every table-1 lookup hits row 5).
+(def- prob ((d i64) (seed i64) (b i64) (hot bool)) -> Prob
+  (let ((c (csr 3 b 61 hot 0 (lcg seed) (list 0) nil)))
+    (make-prob 3 61 b d (car c) (cdr c))))
+
+;; Handles of one daemon's copy of a problem.
+(struct Dev (sess rt/RtSession) (w i64) (acc i64) (ro i64) (bo i64) (idx i64) (bo32 i64) (idx32 i64) (psw i64) (dout i64))
+
+;; Uploads a problem (tables seeded by D) to one daemon.
+(def- upload! ((sess rt/RtSession) (p Prob)) -> Dev (!io !fs !net !try)
+  (let* ((nt (prob-nt p)) (rows (prob-rows p)) (d (prob-d p)) (l (length (prob-ids p)))
+         (ro (iv (list 0 rows (fx* 2 rows) (fx* 3 rows)))))
+    (make-dev sess
+              (ok "upload w" (rt/rt-upload-f32 sess (rnd (fx+ d 11) (fx* (fx* nt rows) d) 0.5 nil)))
+              (ok "upload acc" (rt/rt-upload-f32 sess (rnd (fx+ d 12) (fx* nt rows) 0.01 t)))
+              (ok "upload ro" (rt/rt-upload-i64 sess ro))
+              (ok "upload bo" (rt/rt-upload-i64 sess (iv (prob-offs p))))
+              (ok "upload idx" (rt/rt-upload-i64 sess (iv (prob-ids p))))
+              (ok "upload bo32" (rt/rt-upload-i32 sess (iv32 (prob-offs p))))
+              (ok "upload idx32" (rt/rt-upload-i32 sess (iv32 (prob-ids p))))
+              (ok "upload psw" (rt/rt-upload-f32 sess (rnd (fx+ d 13) (if (fx> l 0) l 1) 2.0 t)))
+              (ok "upload dout" (rt/rt-upload-f32 sess (rnd (fx+ d 14) (fx* (fx* (prob-b p) nt) d) 1.0 nil))))))
+
+;; Frees handles, ignoring stale ones.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Frees every handle of a Dev.
+(def- free-dev! ((v Dev)) -> bool (!io !net !try)
+  (free-all! (dev-sess v) (list (dev-w v) (dev-acc v) (dev-ro v) (dev-bo v) (dev-idx v) (dev-bo32 v) (dev-idx32 v)
+                                (dev-psw v) (dev-dout v))))
+
+;; max_i |a - b| / (1 + |b|); length mismatches and NaN differences count as 1e30.
+(def- max-rel ((a f32-vec) (b f32-vec) (i i64) (best f64)) -> f64
+  (cond
+    ((not (fx= (f32-vec-len a) (f32-vec-len b))) 1.0e30)
+    ((fx>= i (f32-vec-len a)) best)
+    (t (let* ((x (f64 (f32-vec-ref a i))) (y (f64 (f32-vec-ref b i)))
+              (e (f64- x y)) (ae (if (f64< e 0.0) (f64- 0.0 e) e))
+              (d (f64/ ae (f64+ 1.0 (if (f64< y 0.0) (f64- 0.0 y) y))))
+              (d2 (if (f64= d d) d 1.0e30)))
+         (max-rel a b (fx+ i 1) (if (f64> d2 best) d2 best))))))
+
+;; Compares one CPU / CUDA handle pair: bit-identical bytes when exact, otherwise within 1e-6.
+(def- same! ((label str) (cpu Dev) (gpu Dev) (hc i64) (hg i64) (exact bool)) -> bool (!io !fs-ro !net !try)
+  (let* ((bc (ok (cat label " cpu bytes") (rt/rt-download-bytes (dev-sess cpu) hc)))
+         (bg (ok (cat label " cuda bytes") (rt/rt-download-bytes (dev-sess gpu) hg)))
+         (err (max-rel (ok "cuda f32" (rt/rt-download-f32 (dev-sess gpu) hg))
+                       (ok "cpu f32" (rt/rt-download-f32 (dev-sess cpu) hc)) 0 0.0))
+         (bit (equal bc bg)))
+    (check (cat label ": max rel err " (str err)) (not (f64> err 1.0e-6)))
+    (check (cat label ": expected bit-identical results") (or bit (not exact)))
+    bit))
+
+;; True when the fast kernels take this embedding width.
+(def- eligible ((d i64)) -> bool
+  (and (fx= (fxmod d 4) 0) (fx<= d 256)))
+
+;; One TBE_FWD call on one daemon; returns the output handle.
+(def- fwd-run! ((label str) (p Prob) (v Dev) (mode i64) (wtd bool) (narrow bool)) -> i64 (!io !net !try)
+  (ok label (rt/rt-tbe-fwd (dev-sess v) (dev-w v) (dev-ro v) (if narrow (dev-idx32 v) (dev-idx v))
+                           (if narrow (dev-bo32 v) (dev-bo v)) (if wtd (dev-psw v) nil) (prob-b p) (prob-nt p) (prob-d p)
+                           mode)))
+
+;; TBE_FWD on both daemons for one (mode, psw, index width) case.
+(def- fwd-case! ((p Prob) (cpu Dev) (gpu Dev) (mode i64) (wtd bool) (narrow bool)) -> bool (!io !fs-ro !net !try)
+  (let* ((label (cat "TBE_FWD D=" (str (prob-d p)) " mode=" (str mode) (if wtd " psw" "") (if narrow " i32" "")))
+         (hc (fwd-run! label p cpu mode wtd narrow))
+         (hg (fwd-run! label p gpu mode wtd narrow))
+         (bit (same! label cpu gpu hc hg (eligible (prob-d p)))))
+    (free-all! (dev-sess cpu) (list hc))
+    (free-all! (dev-sess gpu) (list hg))
+    bit))
+
+;; n in-place TBE_BWD_ADAGRAD steps on one daemon.
+(def- bwd-steps! ((label str) (p Prob) (v Dev) (mode i64) (wtd bool) (wd f64) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (let ((_r (ok label (rt/rt-tbe-bwd-adagrad (dev-sess v) (dev-w v) (dev-acc v) (dev-dout v) (dev-ro v) (dev-idx v)
+                                              (dev-bo v) (if wtd (dev-psw v) nil) (prob-b p) (prob-nt p) (prob-d p)
+                                              0.05 1.0e-8 wd mode t))))
+      (bwd-steps! label p v mode wtd wd (fx- n 1)))))
+
+;; Three in-place TBE_BWD_ADAGRAD steps on both daemons, then table and accumulator parity.
+(def- bwd-case! ((p Prob) (cpu Dev) (gpu Dev) (mode i64) (wtd bool) (wd f64)) -> bool (!io !fs-ro !net !try)
+  (let* ((label (cat "TBE_BWD_ADAGRAD D=" (str (prob-d p)) " mode=" (str mode) (if wtd " psw" "") " wd=" (str wd)))
+         (_c (bwd-steps! label p cpu mode wtd wd 3))
+         (_g (bwd-steps! label p gpu mode wtd wd 3))
+         (ex (eligible (prob-d p)))
+         (bw (same! (cat label " table") cpu gpu (dev-w cpu) (dev-w gpu) ex))
+         (ba (same! (cat label " accumulator") cpu gpu (dev-acc cpu) (dev-acc gpu) ex)))
+    (and bw ba)))
+
+;; All forward and backward cases of one embedding width.
+(def- width! ((cpu rt/RtSession) (gpu rt/RtSession) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (prob d (fx+ d 101) 9 nil))
+         (c (upload! cpu p))
+         (g (upload! gpu p))
+         (f (list (fwd-case! p c g 0 nil nil) (fwd-case! p c g 1 nil t) (fwd-case! p c g 0 t t) (fwd-case! p c g 1 t nil)))
+         (b (bwd-case! p c g (fxmod d 2) (fx= (fxmod d 3) 1) (if (fx= (fxmod d 8) 0) 0.01 0.0))))
+    (free-dev! c)
+    (free-dev! g)
+    (print (cat "[PASS] D=" (str d) ": TBE_FWD x4 " (if (eligible d) "bit-identical" "<= 1e-6 (scalar path)")
+                ", 3-step TBE_BWD_ADAGRAD " (if b "bit-identical" "<= 1e-6")))
+    (and (not (member nil f)) b)))
+
+;; Hot-row case: 90 bags per table, every table-1 lookup on row 5 (a run of several hundred positions, handled by
+;; the long-run kernel), MEAN with per-sample weights and weight decay; still bit-identical.
+(def- hot! ((cpu rt/RtSession) (gpu rt/RtSession) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (prob d (fx+ d 303) 90 t))
+         (c (upload! cpu p))
+         (g (upload! gpu p))
+         (run (fx- (nth 180 (prob-offs p)) (nth 90 (prob-offs p))))
+         (f (fwd-case! p c g 1 t nil))
+         (b (bwd-case! p c g 1 t 0.01)))
+    (free-dev! c)
+    (free-dev! g)
+    (check (cat "hot-row run of " (str run) " must reach the long-run kernel") (fx>= run 128))
+    (check (cat "hot-row D=" (str d) " must be bit-identical") (and f b))
+    (print (cat "[PASS] hot row D=" (str d) ": " (str (length (prob-ids p))) " lookups, row run of " (str run)
+                " positions, TBE_FWD + 3-step TBE_BWD_ADAGRAD bit-identical"))
+    t))
+
+;; Reads integer key=value from a PLAN_INFO payload, or -1.
+(def- field ((payload str) (key str)) -> i64
+  (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
+    (if (fx< i 0) -1
+      (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
+             (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
+        (if (null v) -1 v)))))
+
+;; Live handles of a daemon (leak checks).
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
+
+;; Captured train-step plan on resident tables: TBE_FWD then in-place TBE_BWD_ADAGRAD; inputs dout, idx, offsets.
+(def- plan! ((v Dev) (p Prob)) -> i64 (!io !fs !net !try)
+  (let* ((dims (cat (str (prob-b p)) " " (str (prob-nt p)) " " (str (prob-d p))))
+         (ops (list (cat "TBE_FWD h:" (str (dev-w v)) " h:" (str (dev-ro v)) " p:1 p:2 none " dims " 1")
+                    (cat "TBE_BWD_ADAGRAD h:" (str (dev-w v)) " h:" (str (dev-acc v)) " p:0 h:" (str (dev-ro v))
+                         " p:1 p:2 none " dims " 0.05 1e-8 0.0 0 1"))))
+    (ok "PLAN_CREATE" (rt/rt-plan-create (dev-sess v) 3 (list 0 1) ops))))
+
+;; Runs both plans n times, checking forward outputs and active-row counts every step.
+(def- replay! ((cpu Dev) (gpu Dev) (pc i64) (pg i64) (k i64) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= k n) t
+    (let* ((oc (ok "cpu PLAN_RUN" (rt/rt-plan-run (dev-sess cpu) pc (list (dev-dout cpu) (dev-idx cpu) (dev-bo cpu)) nil)))
+           (og (ok "cuda PLAN_RUN" (rt/rt-plan-run (dev-sess gpu) pg (list (dev-dout gpu) (dev-idx gpu) (dev-bo gpu)) nil)))
+           (_f (same! (cat "plan step " (str k) " TBE_FWD") cpu gpu (car oc) (car og) t))
+           (nc (i64-vec-ref (ok "cpu count" (rt/rt-download-i64 (dev-sess cpu) (cadr oc))) 0))
+           (ng (i64-vec-ref (ok "cuda count" (rt/rt-download-i64 (dev-sess gpu) (cadr og))) 0)))
+      (check (cat "plan step " (str k) " active rows cpu " (str nc) " cuda " (str ng)) (fx= nc ng))
+      (free-all! (dev-sess cpu) oc)
+      (free-all! (dev-sess gpu) og)
+      (replay! cpu gpu pc pg (fx+ k 1) n))))
+
+;; CUDA Graph gate: one capture, >= 10 replays, bit-identical tables after 12 steps.
+(def- graph! ((cpu rt/RtSession) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (prob 64 7 9 nil))
+         (c (upload! cpu p))
+         (g (upload! gpu p))
+         (pc (plan! c p))
+         (pg (plan! g p))
+         (_r (replay! c g pc pg 0 12))
+         (info (ok "PLAN_INFO" (rt/rt-plan-info gpu pg))))
+    (check (cat "CUDA Graph capture / replay counts: " info)
+           (and (fx= (field info "captures") 1) (fx>= (field info "replays") 10)))
+    (same! "plan table after 12 steps" c g (dev-w c) (dev-w g) t)
+    (same! "plan accumulator after 12 steps" c g (dev-acc c) (dev-acc g) t)
+    (ok "cpu PLAN_FREE" (rt/rt-plan-free cpu pc))
+    (ok "cuda PLAN_FREE" (rt/rt-plan-free gpu pg))
+    (free-dev! c)
+    (free-dev! g)
+    (print (cat "[PASS] captured TBE train plan: " info ", bit-identical to the CPU plan over 12 steps"))
+    t))
+
+;; Runs width! for each embedding width.
+(def- widths! ((cpu rt/RtSession) (gpu rt/RtSession) (ds (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ds) t (let ((_w (width! cpu gpu (car ds)))) (widths! cpu gpu (cdr ds)))))
+
+;; Every width, then the graph gate, with leak checks on both daemons.
+(def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((l0c (live cpu))
+         (l0g (live gpu))
+         (_w (widths! cpu gpu (list 4 16 32 64 128 256 19)))
+         (_h (list (hot! cpu gpu 64) (hot! cpu gpu 20) (hot! cpu gpu 256)))
+         (_g (graph! cpu gpu)))
+    (check (cat "CPU handle leak " (str l0c) " -> " (str (live cpu))) (fx= l0c (live cpu)))
+    (check (cat "CUDA handle leak " (str l0g) " -> " (str (live gpu))) (fx= l0g (live gpu)))
+    (print (cat "[PASS] zero leaked handles (cpu " (str l0c) ", cuda " (str l0g) ")"))
+    t))
+
+;; Writes the CUDA launcher: strict fast TBE kernels and plan auto-capture for this daemon only.
+(def- launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-daemon")))
+    (check "write CUDA launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_TBE_FAST=2 ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Starts both daemons, runs the live suite and stops them even when a check fails.
+(def- live! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (check "live CUDA cannot allow a mock" (not (equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1")))
+  (let* ((cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (gpu (ok "cuda daemon" (rt/rt-start (launcher! dir bin) "cuda")))
+         (r (xa-try (lambda ()
+                      (check (cat "backend " (rt/rtsession-backend gpu)) (equal (rt/rtsession-backend gpu) "cuda"))
+                      (live-suite! cpu gpu)))))
+    (rt/rt-stop cpu)
+    (rt/rt-stop gpu)
+    (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Assembles the fast PTX for one target: every entry must report 0 spill bytes. An optional target [SKIP]s
+;; only when this ptxas does not know it.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (optional bool)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2))))
+    (cond
+      ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
+      (t (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0)))
+         (check (cat arch ": expected " (str n) " zero-spill entries, got "
+                     (str (count-sub txt "0 bytes spill stores, 0 bytes spill loads" 0 0)))
+                (fx= n (count-sub txt "0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (print (cat "[PASS] ptxas " arch ": " (str n) " fast TBE entries, 0 bytes spill stores / loads"))))
+    t))
+
+;; Gate 1: extracts RT_CUDA_TBE_FAST_PTX_SRC with a libc-only C program and certifies it on four targets.
+(def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cc (sh/which "cc"))
+         (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
+    (if (or (null cc) (null ptxas))
+      (print "[SKIP] fast TBE ptxas 0-spill gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
+      (let* ((src (sh/path-join dir "tbe_fast_ptx.c"))
+             (bin (sh/path-join dir "tbe_fast_ptx"))
+             (ptx (sh/path-join dir "tbe_fast.ptx"))
+             (_w (sh/write-atomic src (cat "#include <stdio.h>\n#include \"rt_cuda_tbe_fast.h\"\n"
+                                           "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
+                                           "  fputs(RT_CUDA_TBE_FAST_PTX_SRC, stdout); return 0; }\n") 384))
+             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Werror" "-Iext/ml" src "-o" bin) ""))
+             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
+             (r (sh/exec-cmd (list bin) ""))
+             (_o (sh/write-atomic ptx (at r 1) 384))
+             (n (count-sub (at r 1) ".visible .entry" 0 0)))
+        (check (cat "fast TBE PTX has 12 entries, got " (str n)) (fx= n 12))
+        (ptxas-arch! ptxas ptx dir "sm_80" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_86" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_90" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_100" n t)))
+    t))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Runs both gates with scratch cleanup even on a failing assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr5-tbe"))
+         (r (xa-try (lambda ()
+                      (ptx-gate! dir)
+                      (if (equal (sh/getenv-or "ALIEN_ML_TBE_WARP_GPU" "0") "1")
+                        (live! (daemon) dir)
+                        (print "[SKIP] live CUDA TBE parity: set ALIEN_ML_TBE_WARP_GPU=1 within an exclusive GPU allocation"))))))
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "M13_CR5_TBE_WARP_PASSED")
+    0))

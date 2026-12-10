@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Tokens that are NOT float literals stay what they were (symbols / integers); symbols whose name looks like a float
+;; print as |name| so parse-lisp(format-sexp x) == x still holds.
+(def fl-kind (x) (if (f64p x) 'f (if (symbolp x) 's (if (null x) 'n 'i))))
+(def fl-kinds (xs acc) (if (null xs) (reverse acc) (fl-kinds (cdr xs) (cons (fl-kind (car xs)) acc))))
+(def fl-rt (x) (equal (car (parse-lisp (format-sexp x))) x))
+(def main () !io
+  (let ((r (parse-lisp "a.b 1/2 . .. 0x1f 1e e5 1. .5 1.2.3 - + 1e+ 1.5e 1.e5 -.5 +.5 -1e 12 -12 |1.5| |1e5| 1.5 1e5")))
+    (print (list (fl-kinds r nil)
+                 (equal (nth 4 r) (sym "0x1f"))
+                 (list (str (list (sym "1.5") (sym "-0.0") (sym "1e5") (sym "2E-3") (sym "+1.25") (sym "1.") (sym ".5") (sym "1e") (sym "a.b")))
+                       (str (list 1.5 -0.0 1e5)))
+                 (fl-rt (list (sym "1.5") (sym "1e5") (sym "-0.0") 1.5 (sym "a.b") (sym "1."))))))
+  (print (format-sexp (parse-lisp "(a.b 1.5 '1.5 '(1e5 x) |1.5|)"))))

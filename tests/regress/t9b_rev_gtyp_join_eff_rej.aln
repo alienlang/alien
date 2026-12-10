@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9B review C4: joining two nominal types that differ only in their invariant effect argument must
+;; be rejected, never collapsed to gradual any (which would let an !io router pass as a pure one).
+(struct (Router !e) (routes (list (fn (i64) i64 !e))))
+
+(def coerce ((c bool) (rp (Router !pure)) (rio (Router !io))) -> (Router !pure)
+  (let ((x (if c rp rio))) x))
+
+(def main () -> i64 0)

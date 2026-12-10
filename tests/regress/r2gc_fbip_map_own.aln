@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-10: in-place FBIP map-put mutates only HAMT nodes and leaf pairs allocated after the unique map handle (through a
+;; handle in the mutable nursery), so maps that share structure with it stay intact; unique chains, an -O2 linear
+;; self-TCO loop fed a fresh (map) and GC64K moves still update correctly.
+(def- build ((m !map) (i i64) (n i64)) -> !map
+  (if (>= i n) m (build (map-put m (mod i 37) i) (+ i 1) n)))
+(def- build2 ((m !map) (i i64) (n i64)) -> !map
+  (if (>= i n) m (build2 (map-put m (str (mod i 900)) (* i 2)) (+ i 1) n)))
+(def lp (m i n) (if (>= i n) m (lp (map-put m (mod i 101) i) (+ i 1) n)))
+(def- fill ((i i64) (n i64) (m map)) -> map (if (>= i n) m (fill (+ i 1) n (map-put m (mod i 211) (* i 3)))))
+(def sum-vals (m ks acc) (if (null ks) acc (sum-vals m (cdr ks) (+ acc (map-get m (car ks))))))
+(def main ()
+  (let* ((m1 (build (map) 0 5000))
+         (s1 (sum-vals m1 (map-keys m1) 0))
+         (m2 (build2 (map) 0 30000))
+         (s2 (sum-vals m2 (map-keys m2) 0))
+         (base (map-put (map-put (map) 1 'a) 2 'b))
+         (m3 (lp base 0 1000))
+         (m4 (lp (map-put base 3 'c) 0 50))
+         (m5 (map-put (map-put base 1 'z) 77 'q))
+         (m6 (fill 0 40000 (map))))
+    (list s1 s2 (map-get base 1) (map-get base 2) (map-len base) (map-len m3)
+          (sum-vals m3 (map-keys m3) 0) (map-len m4) (map-get m4 3) (map-get m5 1) (map-get base 77)
+          (map-len m6) (sum-vals m6 (map-keys m6) 0))))

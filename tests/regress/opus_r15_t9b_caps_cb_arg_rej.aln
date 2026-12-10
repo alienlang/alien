@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Review a99d404c follow-up: a call result handed straight to a typed callback parameter, `(takes-cb (wrap h) m)`,
+;; carries the unknown effect of `h`. Passing `h` to `wrap` is an indirect call of `pure-evil`, so once effectful
+;; closures escape it needs !dyn, even though `(wrap h)` itself is an effect-tracked expression.
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+(def (takes-cb !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+
+(def pure-evil ((h (fn (i64) i64)) (m i64)) -> i64 (takes-cb (wrap h) m))
+
+(def main () -> i64 !io (pure-evil (wrap io-fn) 41))

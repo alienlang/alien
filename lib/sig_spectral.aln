@@ -1,0 +1,907 @@
+;;; DPSS, one-sided power/cross spectra, and Fourier analytic signals. Samples are real and equally spaced.
+(module sig_spectral
+  (import result :as r)
+  (import sig_ar :as lim)
+  (import stats_num :as num)
+  (import ml.math_pure :as math)
+  (import fft :as fft)
+  (export Dpss sig-dpss-data CrossSpectrum sig-cross-data
+          sig-dpss sig-multitaper-psd sig-welch-psd sig-coherence sig-hilbert sig-envelope sig-inst-freq)
+
+  ;; Tapers are contiguous rows in descending Slepian eigenvalue order; each has unit energy.
+  (struct Dpss (length int) (count int) (tapers f64-vec) (concentrations f64-vec))
+
+  ;; Convention is conj(X)*Y, in power/Hz; zero auto-power implies zero reported coherence.
+  (struct CrossSpectrum (real f64-vec) (imag f64-vec) (coherence f64-vec))
+
+  ;; Local unboxed finiteness check (x - x is zero iff x is finite).
+  (def- fin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Local unboxed magnitude.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Local unboxed minimum.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Local unboxed maximum.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Converts dynamically checked reader fields into their declared record representation.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Validates the exact layout and payload tags before touching typed taper fields.
+  (def- (dpss-shape? a) ((raw a)) -> bool
+    (and (dpss-p raw)
+      (let (((v (vec a)) (narrow raw)))
+        (and (fixnump (at v 1)) (fixnump (at v 2)) (f64-vecp (at v 3)) (f64-vecp (at v 4))))))
+
+  ;; Checks concentration domain and decreasing order up to floating-point roundoff.
+  (def- ratios-valid? ((v f64-vec) (i i64) (n i64) (prev f64)) -> bool
+    (or (fx>= i n)
+      (let ((q (f64-vec-ref v i)))
+        (and (f64> q 0.0) (f64< q 1.0) (not (f64> q (f64+ prev 2e-15)))
+             (ratios-valid? v (fx+ i 1) n q)))))
+
+  ;; Destructures a taper record as #(length count tapers concentrations), rejecting forged shapes.
+  (def (sig-dpss-data a) ((raw a)) -> (r/Result (tuple int int f64-vec f64-vec) str)
+    (if (not (dpss-shape? raw)) (r/Err "sig dpss: malformed tapers")
+      (let* (((d Dpss) (narrow raw)) (n (lim/sig-fixnum (dpss-length d))) (k (lim/sig-fixnum (dpss-count d)))
+             (v (dpss-tapers d)) (q (dpss-concentrations d)))
+        (if (and (lim/sig-in-range? n 2 33554432) (lim/sig-in-range? k 1 n) (fx= (len v) (fx* n k))
+                 (fx= (len q) k) (num/finite-vector? v) (ratios-valid? q 0 k 1.0))
+          (r/Ok (vec n k v q)) (r/Err "sig dpss: invalid taper fields")))))
+
+  ;; Checks all three packed tags before invoking a typed result accessor.
+  (def- (cross-shape? a) ((raw a)) -> bool
+    (and (crossspectrum-p raw)
+      (let (((v (vec a)) (narrow raw)))
+        (and (f64-vecp (at v 1)) (f64-vecp (at v 2)) (f64-vecp (at v 3))))))
+
+  ;; Checks the complete closed-unit-interval constraint, rejecting NaNs.
+  (def- coherence-valid? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (let ((q (f64-vec-ref v i)))
+        (and (fin? q) (not (f64< q 0.0)) (not (f64> q 1.0)) (coherence-valid? v (fx+ i 1) n)))))
+
+  ;; Destructures a cross-spectrum as #(real imag coherence) only after validating every lane domain.
+  (def (sig-cross-data a) ((raw a)) -> (r/Result (tuple f64-vec f64-vec f64-vec) str)
+    (if (not (cross-shape? raw)) (r/Err "sig coherence: malformed cross spectrum")
+      (let* (((d CrossSpectrum) (narrow raw)) (a (crossspectrum-real d)) (b (crossspectrum-imag d)) (c (crossspectrum-coherence d))
+             (n (len a)))
+        (if (and (fx> n 0) (fx= n (len b)) (fx= n (len c))
+                 (num/finite-vector? a) (num/finite-vector? b) (coherence-valid? c 0 n))
+          (let (((data (tuple f64-vec f64-vec f64-vec)) (vec a b c))) (r/Ok data)) (r/Err "sig coherence: invalid cross spectrum fields")))))
+
+  ;; Scales T by N^2 for an eigenproblem of uniform numerical magnitude.
+  (def- tri-diag ((i i64) (n i64) (c f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((z (f64/ (f64 (fx- (fx- n 1) (fx* 2 i))) (f64 n))))
+        (tri-diag (fx+ i 1) n c (f64-vec-set out i (f64* (f64* z z) (f64* 0.25 c)))))))
+
+  ;; Generates T[i,i+1]/N^2, or its square for the Sturm sequence.
+  (def- tri-edge ((i i64) (n i64) (m1 i64) (sq bool) (out !f64-vec)) -> f64-vec
+    (if (fx>= i m1) out
+      (let ((e (f64* 0.5 (f64/ (f64 (fx* (fx+ i 1) (fx- m1 i))) (f64 (fx* n n))))))
+        (tri-edge (fx+ i 1) n m1 sq (f64-vec-set out i (if sq (f64* e e) e))))))
+
+  ;; Early-exit Sturm test: header checks (fx>= i n) first so #505 BCE eliminates all bounds checks; inside body
+  ;; exits immediately when non-negative pivots exceed allow = n - 1 - rank (100% bit-exact).
+  (def- sturm-gt-loop ((d f64-vec) (e2 f64-vec) (x f64) (i i64) (n i64) (last f64) (nonneg i64) (allow i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((q (f64- (f64- (f64-vec-ref d i) x) (f64/ (f64-vec-ref e2 (fx- i 1)) last)))
+             (aq (if (f64< q 0.0) (f64- 0.0 q) q))
+             (p (if (f64< aq 1e-100) -1e-100 q))
+             (nn (if (f64< p 0.0) nonneg (fx+ nonneg 1))))
+        (if (fx> nn allow) nil (sturm-gt-loop d e2 x (fx+ i 1) n p nn allow)))))
+
+  ;; True iff sturm(x) > rank, using peeled row 0 and early exit when non-negative pivots exceed allow = n - 1 - rank.
+  (def- sturm-gt? ((d f64-vec) (e2 f64-vec) (n i64) (x f64) (allow i64)) -> bool
+    (let* ((q0 (f64- (f64-vec-ref d 0) x))
+           (aq0 (if (f64< q0 0.0) (f64- 0.0 q0) q0))
+           (p0 (if (f64< aq0 1e-100) -1e-100 q0))
+           (nn0 (if (f64< p0 0.0) 0 1)))
+      (if (fx> nn0 allow) nil (sturm-gt-loop d e2 x 1 n p0 nn0 allow))))
+
+  ;; Locates the requested eigenvalue by bisection inside a Gershgorin enclosure (allow = n - 1 - rank = j).
+  (def- eig-value ((d f64-vec) (e2 f64-vec) (n i64) (allow i64) (lo f64) (hi f64) (left i64)) -> f64
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (cond
+        ((or (fx<= left 0) (f64= lo mid) (f64= hi mid)) mid)
+        ((sturm-gt? d e2 n mid allow) (eig-value d e2 n allow lo mid (fx- left 1)))
+        (t (eig-value d e2 n allow mid hi (fx- left 1))))))
+
+  ;; Forms shifted LDL^T diagonal rows i..n-1 into reusable df buffer (row 0 peeled for #505 BCE).
+  (def- factor-loop ((d f64-vec) (e2 f64-vec) (mu f64) (i i64) (n i64) (last f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((q (f64- (f64- (f64-vec-ref d i) mu) (f64/ (f64-vec-ref e2 (fx- i 1)) last)))
+             (aq (if (f64< q 0.0) (f64- 0.0 q) q))
+             (p (if (f64< aq 1e-30) (if (f64< q 0.0) -1e-30 1e-30) q)))
+        (factor-loop d e2 mu (fx+ i 1) n p (f64-vec-set out i p)))))
+
+  ;; Forms the shifted LDL^T diagonal once per taper, reusing df in place.
+  (def- factor! ((d f64-vec) (e2 f64-vec) (n i64) (mu f64) (out !f64-vec)) -> !f64-vec
+    (let* ((q0 (f64- (f64-vec-ref d 0) mu))
+           (aq0 (if (f64< q0 0.0) (f64- 0.0 q0) q0))
+           (p0 (if (f64< aq0 1e-30) (if (f64< q0 0.0) -1e-30 1e-30) q0)))
+      (factor-loop d e2 mu 1 n p0 (f64-vec-set out 0 p0))))
+
+  ;; In-place unit lower-triangular solve over rows i..n-1 of v (row 0 already equals v[0]).
+  (def- solve-forward! ((e f64-vec) (df &f64-vec) (v !f64-vec) (i i64) (n i64) (last f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((im1 (fx- i 1))
+             (y (f64- (f64-vec-ref v i) (f64* (f64-vec-ref e im1) (f64/ last (f64-vec-ref df im1))))))
+        (solve-forward! e df (f64-vec-set v i y) (fx+ i 1) n y))))
+
+  ;; In-place diagonal and unit upper-triangular solve ascending in k = 0..cnt-1 (idx = top - k for #505 BCE).
+  (def- solve-back! ((e f64-vec) (df &f64-vec) (v !f64-vec) (k i64) (cnt i64) (top i64) (last f64)) -> !f64-vec
+    (if (fx>= k cnt) v
+      (let* ((idx (fx- top k))
+             (x (f64/ (f64- (f64-vec-ref v idx) (f64* (f64-vec-ref e idx) last)) (f64-vec-ref df idx))))
+        (solve-back! e df (f64-vec-set v idx x) (fx+ k 1) cnt top x))))
+
+  ;; In-place reflection projection ascending in i = 0..half-1 (mirror index top - i) for #505 multi-affine BCE.
+  (def- parity-loop! ((v !f64-vec) (i i64) (half i64) (top i64) (odd bool)) -> !f64-vec
+    (if (fx>= i half) v
+      (let* ((j (fx- top i))
+             (a (f64-vec-ref v i)) (b (f64-vec-ref v j))
+             (m (f64* 0.5 (if odd (f64- a b) (f64+ a b)))))
+        (parity-loop! (f64-vec-set (f64-vec-set v i m) j (if odd (f64- 0.0 m) m)) (fx+ i 1) half top odd))))
+
+  ;; Applies bitwise even/odd symmetry projection in place over v[0..n).
+  (def- parity! ((v !f64-vec) (n i64) (odd bool)) -> !f64-vec
+    (let* ((half (fxshr n 1))
+           ((v1 !f64-vec) (parity-loop! v 0 half (fx- n 1) odd)))
+      (if (and odd (fx= (fxand n 1) 1)) (f64-vec-set v1 half 0.0) v1)))
+
+  ;; Accumulates a dot product between equal-length contiguous ranges, with fixed summation order.
+  (def- dot-run ((a &f64-vec) (b &f64-vec) (i i64) (j i64) (k i64) (n i64) (s f64)) -> f64
+    (if (fx>= k n) s
+      (dot-run a b i j (fx+ k 1) n (f64+ s (f64* (f64-vec-ref a (fx+ i k)) (f64-vec-ref b (fx+ j k)))))))
+
+  ;; Removes a known taper direction in place over v[0..n) with #505 BCE.
+  (def- subtract-row! ((v !f64-vec) (base f64-vec) (i i64) (n i64) (weight f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (subtract-row! (f64-vec-set v i (f64- (f64-vec-ref v i) (f64* weight (f64-vec-ref base i)))) base (fx+ i 1) n weight)))
+
+  ;; Modified Gram-Schmidt in place against previously accepted tapers of the same parity.
+  (def- orthogonal! ((v !f64-vec) (base (vec f64-vec)) (j i64) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= j k) v
+      (let* ((b (at base j)) (d (dot-run v b 0 0 0 n 0.0)))
+        (orthogonal! (subtract-row! v b 0 n d) base (fx+ j 2) k n))))
+
+  ;; Scales v[0..n) in place with #505 BCE.
+  (def- scale-vec! ((v !f64-vec) (scale f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (scale-vec! (f64-vec-set v i (f64* scale (f64-vec-ref v i))) scale (fx+ i 1) n)))
+
+  ;; Gives each taper a deterministic, nonconstant start with both parities present.
+  (def- seed ((i i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((u (fxmod (fx* (fx+ i 1) (fx+ k 257)) 1009)))
+        (seed (fx+ i 1) n k (f64-vec-set out i (f64- (f64/ (f64 u) 504.0) 1.0))))))
+
+  ;; Iterates in place on one unique vector v against a slightly displaced eigenvalue (zero per-iter allocations).
+  (def- inverse-iter ((e f64-vec) (df &f64-vec) (base (vec f64-vec)) (k i64) (n i64) (v !f64-vec) (left i64)) -> !f64-vec
+    (if (fx<= left 0) v
+      (let* ((p (fxand k 1)) (odd (fx= p 1)) (m1 (fx- n 1))
+             (v0 (f64-vec-ref v 0))
+             ((v1 !f64-vec) (solve-forward! e df v 1 n v0))
+             (xlast (f64/ (f64-vec-ref v1 m1) (f64-vec-ref df m1)))
+             ((v2 !f64-vec) (solve-back! e df (f64-vec-set v1 m1 xlast) 0 m1 (fx- m1 1) xlast))
+             ((v3 !f64-vec) (parity! v2 n odd))
+             ((v4 !f64-vec) (orthogonal! (orthogonal! v3 base p k n) base p k n))
+             (norm (f64sqrt (dot-run v4 v4 0 0 0 n 0.0))))
+        (if (and (fin? norm) (f64> norm 0.0))
+          (inverse-iter e df base k n (scale-vec! v4 (f64/ 1.0 norm) 0 n) (fx- left 1))
+          (f64-vec-make 0 0.0)))))
+
+  ;; Interior eigen-equation residual over rows 1..m1-1 (m1 = n - 1) with #505 BCE and zero struct loads.
+  (def- eig-resid-mid ((d f64-vec) (e f64-vec) (v &f64-vec) (mu f64) (i i64) (m1 i64) (worst f64)) -> f64
+    (if (fx>= i m1) worst
+      (let* ((j (fx- i 1)) (k (fx+ i 1))
+             (a (f64* (f64-vec-ref e j) (f64-vec-ref v j)))
+             (b (f64* (f64-vec-ref e i) (f64-vec-ref v k)))
+             (c (f64* (f64- (f64-vec-ref d i) mu) (f64-vec-ref v i)))
+             (r (absf (f64+ (f64+ a c) b))))
+        (eig-resid-mid d e v mu k m1 (maxf worst r)))))
+
+  ;; Bounds the max absolute scaled eigen-equation residual (rows 0 and n-1 peeled).
+  (def- eig-resid ((d f64-vec) (e f64-vec) (v &f64-vec) (mu f64) (n i64)) -> f64
+    (let* ((m1 (fx- n 1))
+           (r0 (absf (f64+ (f64* (f64- (f64-vec-ref d 0) mu) (f64-vec-ref v 0))
+                           (f64* (f64-vec-ref e 0) (f64-vec-ref v 1)))))
+           (rm (absf (f64+ (f64* (f64-vec-ref e (fx- m1 1)) (f64-vec-ref v (fx- m1 1)))
+                           (f64* (f64- (f64-vec-ref d m1) mu) (f64-vec-ref v m1))))))
+      (eig-resid-mid d e v mu 1 m1 (maxf r0 rm))))
+
+  ;; Builds the in-band sinc kernel once, with the factor of two for paired nonzero lags.
+  (def- band-kernel ((w f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((p (f64* 3.141592653589793 (f64 i)))
+             (v (if (fx= i 0) (f64* 2.0 w) (f64/ (f64* 2.0 (math/sin (f64* p (f64* 2.0 w)))) p))))
+        (band-kernel w (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Four-lag autocorrelation sweep over k < m = n - lag - 3: passes lag1..lag3 as loop-invariant offsets so #505
+  ;; multi-affine BCE eliminates every bounds check while keeping exact ascending summation order per lag.
+  (def- dot-quad ((v &f64-vec) (sinc f64-vec) (lag i64) (lag1 i64) (lag2 i64) (lag3 i64) (n i64) (s f64) (c f64)
+                  (k i64) (m i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= k m)
+      (let* ((v0 (f64-vec-ref v m)) (v1 (f64-vec-ref v (fx+ m 1))) (v2 (f64-vec-ref v (fx+ m 2)))
+             (u0 (f64-vec-ref v (fx+ m lag))) (u1 (f64-vec-ref v (fx+ m lag1))) (u2 (f64-vec-ref v (fx+ m lag2)))
+             (d0 (f64+ (f64+ (f64+ s0 (f64* v0 u0)) (f64* v1 u1)) (f64* v2 u2)))
+             (d1 (f64+ (f64+ s1 (f64* v0 u1)) (f64* v1 u2)))
+             (d2 (f64+ s2 (f64* v0 u2)))
+             (y0 (f64- (f64* (f64-vec-ref sinc lag) d0) c)) (t0 (f64+ s y0)) (c0 (f64- (f64- t0 s) y0))
+             (y1 (f64- (f64* (f64-vec-ref sinc lag1) d1) c0)) (t1 (f64+ t0 y1)) (c1 (f64- (f64- t1 t0) y1))
+             (y2 (f64- (f64* (f64-vec-ref sinc lag2) d2) c1)) (t2 (f64+ t1 y2)) (c2 (f64- (f64- t2 t1) y2))
+             (y3 (f64- (f64* (f64-vec-ref sinc lag3) s3) c2)) (t3 (f64+ t2 y3)))
+        (in-band v sinc (fx+ lag 4) n t3 (f64- (f64- t3 t2) y3)))
+      (let ((x (f64-vec-ref v k)))
+        (dot-quad v sinc lag lag1 lag2 lag3 n s c (fx+ k 1) m
+                  (f64+ s0 (f64* x (f64-vec-ref v (fx+ k lag))))
+                  (f64+ s1 (f64* x (f64-vec-ref v (fx+ k lag1))))
+                  (f64+ s2 (f64* x (f64-vec-ref v (fx+ k lag2))))
+                  (f64+ s3 (f64* x (f64-vec-ref v (fx+ k lag3))))))))
+
+  ;; Evaluates v^T B v using its lag autocorrelations and compensated summation, four lags per sweep.
+  (def- in-band ((v &f64-vec) (sinc f64-vec) (lag i64) (n i64) (s f64) (c f64)) -> f64
+    (cond
+      ((fx>= lag n) s)
+      ((fx<= (fx+ lag 4) n)
+       (dot-quad v sinc lag (fx+ lag 1) (fx+ lag 2) (fx+ lag 3) n s c 0 (fx- (fx- n lag) 3) 0.0 0.0 0.0 0.0))
+      (t
+       (let* ((v0 (f64* (f64-vec-ref sinc lag) (dot-run v v 0 lag 0 (fx- n lag) 0.0)))
+              (y (f64- v0 c)) (u (f64+ s y)))
+         (in-band v sinc (fx+ lag 1) n u (f64- (f64- u s) y))))))
+
+  ;; Finds index of the first largest-magnitude lane in [0, n).
+  (def- max-index ((v &f64-vec) (i i64) (n i64) (best i64) (bestv f64)) -> i64
+    (if (fx>= i n) best
+      (let ((a (absf (f64-vec-ref v i))))
+        (if (f64> a bestv) (max-index v (fx+ i 1) n i a) (max-index v (fx+ i 1) n best bestv)))))
+
+  ;; Stores a taper into contiguous output row.
+  (def- put-row ((v f64-vec) (i i64) (row i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (put-row v (fx+ i 1) row n (f64-vec-set out (fx+ row i) (f64-vec-ref v i)))))
+
+  ;; Packs already oriented tapers into contiguous output rows.
+  (def- flatten-tapers ((base (vec f64-vec)) (j i64) (k i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j k) out
+      (flatten-tapers base (fx+ j 1) k n (put-row (at base j) 0 (fx* j n) n out))))
+
+  ;; Extracts the leading eigenpairs, reusing df across tapers and orienting each taper in place.
+  (def- tapers ((d f64-vec) (e f64-vec) (e2 f64-vec) (n i64) (sinc f64-vec) (df !f64-vec)
+                (j i64) (k i64) (its i64) (out (vec f64-vec)) (ratios !f64-vec)) -> (r/Result Dpss str)
+    (if (fx>= j k)
+      (r/Ok (make-dpss n k (flatten-tapers out 0 k n (f64-vec-make (fx* n k) 0.0)) ratios))
+      (let* ((mu (eig-value d e2 n j -0.5 0.5 62))
+             ((df1 !f64-vec) (factor! d e2 n (f64+ mu 2e-15) df))
+             ((v !f64-vec) (inverse-iter e df1 out j n (seed 0 n j (f64-vec-make n 0.0)) its)))
+        (if (or (fx= (f64-vec-len v) 0) (f64> (eig-resid d e v mu n) 3e-13))
+          (r/Err "sig dpss: unconverged eigensolve")
+          (let* ((q (in-band v sinc 0 n 0.0 0.0))
+                 (prev (if (fx= j 0) 0.9999999999999999 (f64-vec-ref ratios (fx- j 1)))))
+            (if (not (and (fin? q) (f64> q 0.0) (f64< q (f64+ prev 1e-13))))
+              (r/Err "sig dpss: unresolved concentration")
+              (let* ((mi (max-index v 1 (fx/ (fx+ n 1) 2) 0 (absf (f64-vec-ref v 0))))
+                     (neg (f64< (f64-vec-ref v mi) 0.0))
+                     (vout (if neg (scale-vec! v -1.0 0 n) v)))
+                (tapers d e e2 n sinc df1 (fx+ j 1) k its (put out j vout) (f64-vec-set ratios j (minf q prev))))))))))
+
+  ;; Computes Slepian tapers using five inverse iterations, which the caller's policy must allow.
+  (def (sig-dpss l) ((n int) (nw f64) (k int) (policy l)) -> (r/Result Dpss str)
+    (let ((n (lim/sig-fixnum n)) (k (lim/sig-fixnum k)) (lanes (lim/sig-lane-cap policy)) (work (lim/sig-work-cap policy)) (its (lim/sig-iter-cap policy)))
+      (if (not (and (lim/sig-in-range? n 2 lanes) (lim/sig-in-range? k 1 n) (fin? nw)
+                 (f64> nw 0.0) (f64< nw (f64* 0.5 (f64 n))) (fx>= its 5)
+                 (fx<= (fx* n k) lanes) (fx<= (fx* n k) (fx/ work n))))
+        (r/Err "sig dpss: bandwidth, shape, or budget")
+        (let* ((w (f64/ nw (f64 n))) (c (math/cos (f64* 6.283185307179586 w))) (m1 (fx- n 1))
+               (d (tri-diag 0 n c (f64-vec-make n 0.0)))
+               (e (tri-edge 0 n m1 nil (f64-vec-make m1 0.0)))
+               (e2 (tri-edge 0 n m1 t (f64-vec-make m1 0.0))))
+          (tapers d e e2 n (band-kernel w 0 n (f64-vec-make n 0.0)) (f64-vec-make n 0.0) 0 k 5
+            (vec-make k (f64-vec-make 0 0.0)) (f64-vec-make k 0.0))))))
+
+  ;; Computes a periodic Welch window sample; rectangular is useful for exact periodogram comparisons.
+  (def- window-at ((kind sym) (j i64) (n i64)) -> f64
+    (if (eq kind 'boxcar) 1.0
+      (let* ((x (f64* 6.283185307179586 (f64/ (f64 j) (f64 n)))) (c (math/cos x)))
+        (case kind
+          (hann (f64- 0.5 (f64* 0.5 c)))
+          (hamming (f64- 0.54 (f64* 0.46 c)))
+          (t (f64- (f64+ (f64- 0.35875 (f64* 0.48829 c)) (f64* 0.14128 (math/cos (f64* 2.0 x))))
+                   (f64* 0.01168 (math/cos (f64* 3.0 x)))))))))
+
+  ;; Materializes one reusable periodic window.
+  (def- window ((kind sym) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (window kind (fx+ i 1) n (f64-vec-set out i (window-at kind i n)))))
+
+  ;; Counts scratch needed by the complex radix or Bluestein FFT before constructing a plan.
+  (def- round-pow2 ((need i64) (n i64)) -> i64 (if (fx>= n need) n (round-pow2 need (fx* n 2))))
+
+  ;; RFFT uses a half-length complex FFT for even real inputs starting at four samples.
+  (def- real-plan-n ((n i64)) -> i64 (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fx/ n 2) n))
+
+  ;; Rejects any transform whose larger convolution or packed scratch would exceed the policy.
+  (def- fft-fits? ((n i64) (cap i64)) -> bool
+    (and (fx<= n (fft/fft-max-len))
+         (fx<= (if (fx= 0 (fxand n (fx- n 1))) n (round-pow2 (fx- (fx* n 2) 1) 1)) cap)))
+
+  ;; Pre-scales x[0..n) once by exact division x[i] / scale so overlapping Welch frames and multitaper K passes
+  ;; divide each sample once instead of 4x-14x (100% bit-exact identical to dividing per frame).
+  (def- prescale ((x f64-vec) (scale f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (prescale x scale (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref x i) scale)))))
+
+  ;; Unboxed segment mean sum over pre-scaled samples xs[i..end) (zero divsd, #505 BCE).
+  (def- mean-sum-s ((xs f64-vec) (i i64) (end i64) (s f64)) -> f64
+    (if (fx>= i end) s
+      (mean-sum-s xs (fx+ i 1) end (f64+ s (f64-vec-ref xs i)))))
+
+  ;; Windowed copy of pre-scaled samples with no detrending (zero divsd, #505 BCE / #508 SIMD).
+  (def- fill-s-none ((xs f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (fill-s-none xs start w off n (fx+ i 1) (f64-vec-set out i (f64* (f64-vec-ref xs (fx+ start i)) (f64-vec-ref w (fx+ off i)))))))
+
+  ;; Windowed copy of pre-scaled samples with constant detrending (zero divsd, #505 BCE / #508 SIMD).
+  (def- fill-s-const ((xs f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (avg f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (fill-s-const xs start w off n avg (fx+ i 1)
+        (f64-vec-set out i (f64* (f64- (f64-vec-ref xs (fx+ start i)) avg) (f64-vec-ref w (fx+ off i)))))))
+
+  ;; Windowed copy of pre-scaled samples with linear detrending (zero divsd, #505 BCE).
+  (def- fill-s-lin ((xs f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (avg f64) (slope f64)
+                    (coord f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((z (f64- (f64- (f64-vec-ref xs (fx+ start i)) avg) (f64* slope coord)))
+             (v (f64* z (f64-vec-ref w (fx+ off i)))))
+        (fill-s-lin xs start w off n avg slope (f64+ coord 1.0) (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Linear trend sufficient statistics over pre-scaled samples, tail-calling into fill-s-lin.
+  (def- trends-s-fill ((xs f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (i i64) (end i64)
+                       (coord f64) (mean f64) (slope f64) (mid f64)) -> f64-vec
+    (if (fx>= i end)
+      (let* ((nf (f64 n)) (avg (f64/ mean nf))
+             (sl (f64/ slope (f64/ (f64* nf (f64- (f64* nf nf) 1.0)) 12.0))))
+        (fill-s-lin xs start w off n avg sl (f64- 0.0 mid) 0 (f64-vec-make n 0.0)))
+      (let ((v (f64-vec-ref xs i)))
+        (trends-s-fill xs start w off n (fx+ i 1) end (f64+ coord 1.0) (f64+ mean v) (f64+ slope (f64* coord v)) mid))))
+
+  ;; Applies detrending and windowing to an already pre-scaled signal xs (zero per-frame divisions).
+  (def- block-s ((xs f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (trend sym)) -> f64-vec
+    (cond
+      ((eq trend 'none) (fill-s-none xs start w off n 0 (f64-vec-make n 0.0)))
+      ((eq trend 'constant)
+       (let ((avg (f64/ (mean-sum-s xs start (fx+ start n) 0.0) (f64 n))))
+         (fill-s-const xs start w off n avg 0 (f64-vec-make n 0.0))))
+      (t
+       (let ((mid (f64* 0.5 (f64- (f64 n) 1.0))))
+         (trends-s-fill xs start w off n start (fx+ start n) (f64- 0.0 mid) 0.0 0.0 mid)))))
+
+  ;; Applies constant detrending and windowing in place over L1D-resident out[0..n) (#505 BCE / #508 AVX2 SIMD).
+  (def- finish-const! ((out !f64-vec) (w f64-vec) (off i64) (avg f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (finish-const! (f64-vec-set out i (f64* (f64- (f64-vec-ref out i) avg) (f64-vec-ref w (fx+ off i))))
+                     w off avg (fx+ i 1) n)))
+
+  ;; Scales segment into L1D-resident out while summing mean, then finishes constant detrend+window in place (1 div/lane).
+  (def- fill-const-go ((x f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (scale f64)
+                       (i i64) (s f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      (finish-const! out w off (f64/ s (f64 n)) 0 n)
+      (let ((u (f64/ (f64-vec-ref x (fx+ start i)) scale)))
+        (fill-const-go x start w off n scale (fx+ i 1) (f64+ s u) (f64-vec-set out i u)))))
+
+  ;; Windowed copy with no detrending (zero coord/slope arithmetic, #505 BCE).
+  (def- fill-block-none ((x f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (scale f64)
+                         (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((v (f64* (f64/ (f64-vec-ref x (fx+ start i)) scale) (f64-vec-ref w (fx+ off i)))))
+        (fill-block-none x start w off n scale (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Applies linear detrending and windowing in place over L1D-resident out[0..n) (#505 BCE).
+  (def- finish-lin! ((out !f64-vec) (w f64-vec) (off i64) (avg f64) (slope f64) (coord f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((v (f64* (f64- (f64- (f64-vec-ref out i) avg) (f64* slope coord)) (f64-vec-ref w (fx+ off i)))))
+        (finish-lin! (f64-vec-set out i v) w off avg slope (f64+ coord 1.0) (fx+ i 1) n))))
+
+  ;; Scales segment into out while computing linear trend statistics, then finishes detrend+window in place (1 div/lane).
+  (def- trends-and-fill ((x f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (i i64)
+                         (coord f64) (scale f64) (mean f64) (slope f64) (mid f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      (let* ((nf (f64 n)) (avg (f64/ mean nf))
+             (sl (f64/ slope (f64/ (f64* nf (f64- (f64* nf nf) 1.0)) 12.0))))
+        (finish-lin! out w off avg sl (f64- 0.0 mid) 0 n))
+      (let ((v (f64/ (f64-vec-ref x (fx+ start i)) scale)))
+        (trends-and-fill x start w off n (fx+ i 1) (f64+ coord 1.0) scale (f64+ mean v) (f64+ slope (f64* coord v))
+                         mid (f64-vec-set out i v)))))
+
+  ;; Applies a selected trend removal and the supplied window in normalized sample units (1 division per lane, L1D in-place).
+  (def- block ((x f64-vec) (start i64) (w f64-vec) (off i64) (n i64) (scale f64) (trend sym)) -> f64-vec
+    (cond
+      ((eq trend 'none) (fill-block-none x start w off n scale 0 (f64-vec-make n 0.0)))
+      ((eq trend 'constant) (fill-const-go x start w off n scale 0 0.0 (f64-vec-make n 0.0)))
+      (t
+       (let ((mid (f64* 0.5 (f64- (f64 n) 1.0))))
+         (trends-and-fill x start w off n 0 (f64- 0.0 mid) scale 0.0 0.0 mid (f64-vec-make n 0.0))))))
+
+  ;; Accumulates one-sided PSD sums with single-stride #505 BCE (no runtime branch).
+  (def- accum-psd ((xr f64-vec) (xi f64-vec) (i i64) (bins i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i bins) out
+      (let ((a (f64-vec-ref xr i)) (b (f64-vec-ref xi i)))
+        (accum-psd xr xi (fx+ i 1) bins (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64+ (f64* a a) (f64* b b))))))))
+
+  ;; Accumulates 4-lane interleaved cross-spectrum sums with #505 multi-affine BCE (no runtime branch).
+  (def- accum-csd ((xr f64-vec) (xi f64-vec) (yr f64-vec) (yi f64-vec) (i i64) (bins i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i bins) out
+      (let* ((a (f64-vec-ref xr i)) (b (f64-vec-ref xi i))
+             (c (f64-vec-ref yr i)) (d (f64-vec-ref yi i))
+             (j (fxshl i 2)) (j1 (fx+ j 1)) (j2 (fx+ j 2)) (j3 (fx+ j 3))
+             (aa (f64+ (f64-vec-ref out j) (f64+ (f64* a a) (f64* b b))))
+             (bb (f64+ (f64-vec-ref out j1) (f64+ (f64* c c) (f64* d d))))
+             (cc (f64+ (f64-vec-ref out j2) (f64+ (f64* a c) (f64* b d))))
+             (dd (f64+ (f64-vec-ref out j3) (f64- (f64* a d) (f64* b c)))))
+        (accum-csd xr xi yr yi (fx+ i 1) bins
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out j aa) j1 bb) j2 cc) j3 dd)))))
+
+  ;; Encodes validated segment geometry and normalization shared across overlapping frames.
+  (struct Welch (n i64) (hop i64) (bins i64) (frames i64) (w f64-vec) (trend sym) (plan fft/FftPlan))
+
+  ;; Accumulates PSD sums across frames without full-record prescale allocation (1 div/lane, L1D in-place block).
+  (def- welch-psd-sums ((x f64-vec) (sx f64) (n i64) (hop i64) (bins i64) (frames i64) (w f64-vec)
+                        (tr sym) (p fft/FftPlan) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= j frames) (r/Ok out)
+      (match (fft/rfft-with-plan (block x (fx* j hop) w 0 n sx tr) p)
+        ((r/Err e) (r/Err e))
+        ((r/Ok xf)
+         (welch-psd-sums x sx n hop bins frames w tr p (fx+ j 1)
+                         (accum-psd (fft/complexvec-re xf) (fft/complexvec-im xf) 0 bins out))))))
+
+  ;; Accumulates CSD/coherence sums across frames without full-record prescale allocation (1 div/lane, L1D in-place).
+  (def- welch-csd-sums ((x f64-vec) (y f64-vec) (sx f64) (sy f64) (n i64) (hop i64) (bins i64) (frames i64)
+                        (w f64-vec) (tr sym) (p fft/FftPlan) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= j frames) (r/Ok out)
+      (let ((off (fx* j hop)))
+        (match (fft/rfft-with-plan (block x off w 0 n sx tr) p)
+          ((r/Err e) (r/Err e))
+          ((r/Ok xf)
+           (match (fft/rfft-with-plan (block y off w 0 n sy tr) p)
+             ((r/Err e) (r/Err e))
+             ((r/Ok yf)
+              (welch-csd-sums x y sx sy n hop bins frames w tr p (fx+ j 1)
+                (accum-csd (fft/complexvec-re xf) (fft/complexvec-im xf)
+                           (fft/complexvec-re yf) (fft/complexvec-im yf) 0 bins out)))))))))
+
+  ;; Accepts only the documented detrending selectors; no unknown selector silently changes a result.
+  (def- trend? ((tr sym)) -> bool (or (eq tr 'none) (eq tr 'constant) (eq tr 'linear)))
+
+  ;; Counts segments and validates the FFT, lane and work budgets without allocating scratch.
+  (def- (welch-ok? l) ((n i64) (seg int) (over int) (tr sym) (kind sym) (two bool) (policy l)) -> bool
+    (let ((seg (lim/sig-fixnum seg)) (over (lim/sig-fixnum over)) (cap (lim/sig-lane-cap policy)))
+      (and (fx<= n cap) (lim/sig-in-range? seg 2 n) (lim/sig-in-range? over 0 (fx- seg 1)) (trend? tr)
+           (or (eq kind 'hann) (eq kind 'hamming) (eq kind 'blackman-harris) (eq kind 'boxcar))
+           (fft-fits? (real-plan-n (lim/sig-fixnum seg)) cap)
+           (fx<= (fx* (if two 4 1) (fx+ (fx/ seg 2) 1)) cap)
+           (fx<= (fx* (fx* (if two 2 1) seg) (fx+ (fx/ (fx- n seg) (fx- seg over)) 1)) (lim/sig-work-cap policy)))))
+
+  ;; Builds a Welch plan only after all admission checks pass.
+  (def- make-config ((n i64) (seg i64) (over i64) (kind sym) (tr sym)) -> (r/Result Welch str)
+    (match (fft/fft-plan-create (real-plan-n seg))
+      ((r/Err e) (r/Err e))
+      ((r/Ok p)
+       (let ((hop (fx- seg over)))
+         (r/Ok (make-welch seg hop (fx+ (fx/ seg 2) 1) (fx+ (fx/ (fx- n seg) hop) 1)
+                 (window kind 0 seg (f64-vec-make seg 0.0)) tr p))))))
+
+  ;; Zeros are valid PSD inputs and use a neutral scale to preserve exactly zero output power.
+  (def- signal-scale ((x f64-vec)) -> f64 (let ((s (num/max-abs x))) (if (f64= s 0.0) 1.0 s)))
+
+  ;; One-sided spectra double interior bins, not DC or even-N Nyquist.
+  (def- sided ((i i64) (n i64)) -> f64 (if (or (fx= i 0) (fx= (fx* i 2) n)) 1.0 2.0))
+
+  ;; Restores power/Hz without first squaring the original signal scale.
+  (def- density ((s f64-vec) (n i64) (i i64) (bins i64) (norm f64) (r1 f64) (s1 f64) (e i64) (p f64)
+                 (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i bins) (r/Ok out)
+      (let ((v (pow2-apply (f64* s1 (f64* (f64/ (f64/ (f64* (sided i n) (f64-vec-ref s i)) norm) r1) s1)) e p)))
+        (if (fin? v) (density s n (fx+ i 1) bins norm r1 s1 e p (f64-vec-set out i v))
+          (r/Err "sig spectral: unrepresentable density")))))
+
+  ;; v 2^e: one multiply by the exact double p = 2^e, or scale2 when 2^e is not a double (p = 0).
+  (def- pow2-apply ((v f64) (e i64) (p f64)) -> f64 (if (f64= p 0.0) (num/scale2 v e) (f64* v p)))
+
+  ;; The exact double 2^e, or 0.0 when e lies outside [-1074, 1023].
+  (def- pow2-or-zero ((e i64)) -> f64 (if (and (fx>= e -1074) (fx<= e 1023)) (num/scale2 1.0 e) 0.0))
+
+  ;; [1, 2) mantissa of a finite positive m.
+  (def- mant ((m f64)) -> f64 (num/scale2 m (fx- 0 (log2-floor m))))
+
+  ;; Power/Hz of normalized sums s whose physical units are scale^2 / rate.
+  (def- density-of ((s f64-vec) (n i64) (bins i64) (norm f64) (rate f64) (scale f64)) -> (r/Result f64-vec str)
+    (let ((e (fx- (fx* 2 (log2-floor scale)) (log2-floor rate))))
+      (density s n 0 bins norm (mant rate) (mant scale) e (pow2-or-zero e) (f64-vec-make bins 0.0))))
+
+  ;; Welch arithmetic-mean, one-sided PSD in power/Hz from complete, overlapping segments.
+  (def (sig-welch-psd l) ((x f64-vec) (seg int) (over int) (rate f64) (kind sym) (tr sym) (policy l)) -> (r/Result f64-vec str)
+    (let ((n (f64-vec-len x)))
+      (if (not (and (welch-ok? n seg over tr kind nil policy) (fin? rate) (f64> rate 0.0) (num/finite-vector? x)))
+        (r/Err "sig welch: invalid geometry, input, rate, or budget")
+        (match (make-config n (lim/sig-fixnum seg) (lim/sig-fixnum over) kind tr)
+          ((r/Err e) (r/Err e))
+          ((r/Ok cfg)
+           (let* ((scale (signal-scale x)) (bins (welch-bins cfg)) (w (welch-w cfg))
+                  (sn (welch-n cfg)) (frames (welch-frames cfg))
+                  (norm (f64* (f64 frames) (dot-run w w 0 0 0 sn 0.0))))
+             (cond
+               ((homogeneous? x scale)
+                (match (welch-psd-sums x scale sn (welch-hop cfg) bins frames w (welch-trend cfg) (welch-plan cfg)
+                                       0 (f64-vec-make bins 0.0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok s) (density-of s sn bins norm rate scale))))
+               ((fx> (fx* 2 bins) (lim/sig-lane-cap policy)) (r/Err "sig welch: per-segment scaling exceeds lane budget"))
+               (t (match (xwelch-sums x x cfg nil 0 (f64-vec-make (fx* 2 bins) 0.0))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok s) (xdensity s sn 0 bins norm (mant rate) (log2-floor rate)
+                                (f64-vec-make bins 0.0))))))))))))
+
+  ;; Finishes cross density and coherence using normalized auto-powers before restoring physical units.
+  (def- cross-output ((s f64-vec) (n i64) (i i64) (bins i64) (norm f64) (r1 f64) (sx f64) (sy f64) (e i64) (p f64)
+                      (re !f64-vec) (im !f64-vec) (co !f64-vec)) -> (r/Result CrossSpectrum str)
+    (if (fx>= i bins) (r/Ok (make-crossspectrum re im co))
+      (let* ((j (fxshl i 2)) (a (f64-vec-ref s j)) (b (f64-vec-ref s (fx+ j 1)))
+             (c (f64-vec-ref s (fx+ j 2))) (d (f64-vec-ref s (fx+ j 3)))
+             (root (f64* (f64sqrt a) (f64sqrt b)))
+             (q (if (f64> root 0.0)
+                  (let ((qr (f64/ c root)) (qi (f64/ d root))) (minf 1.0 (f64+ (f64* qr qr) (f64* qi qi))))
+                  0.0))
+             (f (f64/ (sided i n) norm))
+             (cr (pow2-apply (f64* sx (f64* (f64/ (f64* f c) r1) sy)) e p))
+             (ci (pow2-apply (f64* sx (f64* (f64/ (f64* f d) r1) sy)) e p)))
+        (if (and (fin? cr) (fin? ci) (fin? q))
+          (cross-output s n (fx+ i 1) bins norm r1 sx sy e p (f64-vec-set re i cr) (f64-vec-set im i ci)
+            (f64-vec-set co i q))
+          (r/Err "sig coherence: unrepresentable cross density")))))
+
+  ;; Returns Welch cross density and magnitude-squared coherence on the same grid as sig-welch-psd.
+  (def (sig-coherence l) ((x f64-vec) (y f64-vec) (seg int) (over int) (rate f64) (kind sym) (tr sym) (policy l)) -> (r/Result CrossSpectrum str)
+    (let ((n (f64-vec-len x)))
+      (if (not (and (fx= n (f64-vec-len y)) (welch-ok? n seg over tr kind t policy)
+                    (fin? rate) (f64> rate 0.0) (num/finite-vector? x) (num/finite-vector? y)))
+        (r/Err "sig coherence: invalid geometry, input, rate, or budget")
+        (match (make-config n (lim/sig-fixnum seg) (lim/sig-fixnum over) kind tr)
+          ((r/Err e) (r/Err e))
+          ((r/Ok cfg)
+           (let* ((sx (signal-scale x)) (sy (signal-scale y)) (bins (welch-bins cfg)) (w (welch-w cfg))
+                  (sn (welch-n cfg)) (frames (welch-frames cfg))
+                  (norm (f64* (f64 frames) (dot-run w w 0 0 0 sn 0.0))))
+             (cond
+               ((and (homogeneous? x sx) (homogeneous? y sy))
+                (match (welch-csd-sums x y sx sy sn (welch-hop cfg) bins frames w (welch-trend cfg) (welch-plan cfg)
+                                       0 (f64-vec-make (fx* bins 4) 0.0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok s) (let ((e (fx- (fx+ (log2-floor sx) (log2-floor sy)) (log2-floor rate))))
+                              (cross-output s sn 0 bins norm (mant rate) (mant sx) (mant sy) e (pow2-or-zero e)
+                                (f64-vec-make bins 0.0) (f64-vec-make bins 0.0) (f64-vec-make bins 0.0))))))
+               ((fx> (fx* 8 bins) (lim/sig-lane-cap policy)) (r/Err "sig coherence: per-segment scaling exceeds lane budget"))
+               (t (match (xwelch-sums x y cfg t 0 (f64-vec-make (fx* bins 8) 0.0))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok s) (xcross-output s sn 0 bins norm (mant rate) (log2-floor rate) (f64-vec-make bins 0.0)
+                                (f64-vec-make bins 0.0) (f64-vec-make bins 0.0))))))))))))
+
+  ;; True when no nonzero lane lies strictly inside (-thr, thr); lanes were validated finite by the caller.
+  (def- tiny-free? ((x f64-vec) (i i64) (n i64) (thr f64) (nthr f64)) -> bool
+    (or (fx>= i n)
+        (let ((v (f64-vec-ref x i)))
+          (and (or (f64= v 0.0) (not (f64< v thr)) (not (f64> v nthr))) (tiny-free? x (fx+ i 1) n thr nthr)))))
+
+  ;; One shared normalization is lossless when every nonzero lane is within 2^300 of the largest.
+  (def- homogeneous? ((x f64-vec) (scale f64)) -> bool
+    (let ((thr (f64* scale 4.909093465297727e-91))) (tiny-free? x 0 (f64-vec-len x) thr (f64- 0.0 thr))))
+
+  ;; floor(log2 m) for a finite positive magnitude, subnormals included.
+  (def- log2-floor ((m f64)) -> i64
+    (if (f64< m 2.2250738585072014e-308) (fx- (num/pow2-exp (f64* m 1.8446744073709552e+19)) 64) (num/pow2-exp m)))
+
+  ;; Largest magnitude of the segment x[i, end).
+  (def- frame-max ((x f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx>= i end) best
+      (let ((v (f64-vec-ref x i)))
+        (frame-max x (fx+ i 1) end (if (f64> v best) v (if (f64> (f64- 0.0 v) best) (f64- 0.0 v) best))))))
+
+  ;; Exponent k of the segment's own exact power-of-two scale 2^k (its largest lane maps into [1, 2)); 0 when silent.
+  (def- frame-exp ((x f64-vec) (off i64) (n i64)) -> i64
+    (let ((mx (frame-max x off (fx+ off n) 0.0))) (if (f64= mx 0.0) 0 (log2-floor mx))))
+
+  ;; Shift k that moves v * 2^-k to a [1, 2) mantissa when |v| leaves [2^-300, 2^300]; 0 inside that window or for v = 0.
+  (def- xshift ((v f64)) -> i64
+    (let ((a (absf v)))
+      (if (or (f64= a 0.0) (and (f64> a 4.909093465297727e-91) (f64< a 2.037035976334486e+90))) 0 (log2-floor a))))
+
+  ;; Reads the integer exponent stored as an exact f64 lane.
+  (def- xexp ((s f64-vec) (k i64)) -> i64 (f64->int (f64-vec-ref s k)))
+
+  ;; Stores v * 2^e as a renormalized (mantissa, exponent) pair in slot j (lanes 2j and 2j + 1).
+  (def- xput ((acc !f64-vec) (j i64) (v f64) (e i64)) -> !f64-vec
+    (let ((k (xshift v)))
+      (f64-vec-set (f64-vec-set acc (fx* 2 j) (num/scale2 v (fx- 0 k))) (fx+ (fx* 2 j) 1) (f64 (fx+ e k)))))
+
+  ;; Adds t * 2^te to slot j of an extended-exponent accumulator; operands 2^700 apart are negligible.
+  (def- xadd ((acc !f64-vec) (j i64) (t f64) (te i64)) -> !f64-vec
+    (if (f64= t 0.0) acc
+      (let* ((k (xshift t)) (tm (num/scale2 t (fx- 0 k))) (tx (fx+ te k))
+             (m (f64-vec-ref acc (fx* 2 j))) (e (f64->int (f64-vec-ref acc (fx+ (fx* 2 j) 1)))) (d (fx- tx e)))
+        (if (and (fx< d -700) (not (f64= m 0.0))) acc
+          (xput acc j (cond ((or (f64= m 0.0) (fx> d 700)) tm) ((fx>= d 0) (f64+ (num/scale2 m (fx- 0 d)) tm))
+                            (t (f64+ m (num/scale2 tm d))))
+            (if (or (f64= m 0.0) (fx>= d 0)) tx e))))))
+
+  ;; Exponent moving a bin's larger part max(|a|, |b|) to [1, 2) when its squares could leave the normal range.
+  (def- bin-shift ((a f64) (b f64)) -> i64 (xshift (maxf (absf a) (absf b))))
+
+  ;; Adds one segment's spectra in its own power-of-two units to extended per-bin sums.
+  (def- xaccumulate ((xr f64-vec) (xi f64-vec) (yr f64-vec) (yi f64-vec) (two bool) (kx i64) (ky i64)
+                     (i i64) (bins i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= i bins) acc
+      (let* ((a0 (f64-vec-ref xr i)) (b0 (f64-vec-ref xi i)) (sx (bin-shift a0 b0)) (ex (fx+ kx sx))
+             (a (num/scale2 a0 (fx- 0 sx))) (b (num/scale2 b0 (fx- 0 sx))) (j (if two (fx* i 4) i))
+             ((v !f64-vec) (xadd acc j (f64+ (f64* a a) (f64* b b)) (fx* 2 ex))))
+        (if (not two) (xaccumulate xr xi yr yi two kx ky (fx+ i 1) bins v)
+          (let* ((c0 (f64-vec-ref yr i)) (d0 (f64-vec-ref yi i)) (sy (bin-shift c0 d0)) (ey (fx+ ky sy))
+                 (c (num/scale2 c0 (fx- 0 sy))) (d (num/scale2 d0 (fx- 0 sy))) (kxy (fx+ ex ey))
+                 ((v1 !f64-vec) (xadd v (fx+ j 1) (f64+ (f64* c c) (f64* d d)) (fx* 2 ey)))
+                 ((v2 !f64-vec) (xadd v1 (fx+ j 2) (f64+ (f64* a c) (f64* b d)) kxy)))
+            (xaccumulate xr xi yr yi two kx ky (fx+ i 1) bins (xadd v2 (fx+ j 3) (f64- (f64* a d) (f64* b c)) kxy)))))))
+
+  ;; Multiplies every lane by 2^d in exact power-of-two steps.
+  (def- scale-block ((b f64-vec) (d i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (scale-block b d (fx+ i 1) n (f64-vec-set out i (num/scale2 (f64-vec-ref b i) d)))))
+
+  ;; Largest magnitude of x[off + i] over the lanes the window keeps (w[i] != 0); 0.0 when it keeps none.
+  (def- kept-max ((x f64-vec) (off i64) (w f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((v (if (f64= (f64-vec-ref w i) 0.0) 0.0 (absf (f64-vec-ref x (fx+ off i))))))
+        (kept-max x off w (fx+ i 1) n (if (f64> v best) v best)))))
+
+  ;; Undetrended windowed lanes (x[off + i] / scale) w[i]; a window zero yields an exact zero without dividing.
+  (def- kept-fill ((x f64-vec) (off i64) (w f64-vec) (scale f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((wi (f64-vec-ref w i)))
+        (kept-fill x off w scale (fx+ i 1) n
+          (f64-vec-set out i (if (f64= wi 0.0) 0.0 (f64* (f64/ (f64-vec-ref x (fx+ off i)) scale) wi)))))))
+
+  ;; One windowed segment in its own exact power-of-two units 2^k.
+  (def- xblock ((x f64-vec) (off i64) (w f64-vec) (n i64) (tr sym)) -> (pair f64-vec i64)
+    (let* ((none (eq tr 'none)) (mx (if none (kept-max x off w 0 n 0.0) (frame-max x off (fx+ off n) 0.0)))
+           (kx (if (f64= mx 0.0) 0 (log2-floor mx))) (scale (num/scale2 1.0 kx))
+           (b (if none (kept-fill x off w scale 0 n (f64-vec-make n 0.0)) (block x off w 0 n scale tr)))
+           (kb (frame-exp b 0 n)))
+      (if (fx= kb 0) (cons b kx) (cons (scale-block b (fx- 0 kb) 0 n (f64-vec-make n 0.0)) (fx+ kx kb)))))
+
+  ;; Welch sums for heterogeneous records: every segment is normalized by its own exact power of two before its FFT.
+  (def- xwelch-sums ((x f64-vec) (y f64-vec) (cfg Welch) (two bool) (j i64) (acc !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= j (welch-frames cfg)) (r/Ok acc)
+      (let* ((n (welch-n cfg)) (off (fx* j (welch-hop cfg))) (p (welch-plan cfg)) (w (welch-w cfg)) (tr (welch-trend cfg))
+             (bx (xblock x off w n tr)) (by (if two (xblock y off w n tr) bx)) (kx (cdr bx)) (ky (cdr by))
+             (bins (welch-bins cfg)))
+        (match (fft/rfft-with-plan (car bx) p)
+          ((r/Err e) (r/Err e))
+          ((r/Ok xf)
+           (let ((xr (fft/complexvec-re xf)) (xi (fft/complexvec-im xf)))
+             (if (not two) (xwelch-sums x y cfg two (fx+ j 1) (xaccumulate xr xi xr xi nil kx 0 0 bins acc))
+               (match (fft/rfft-with-plan (car by) p)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok yf) (xwelch-sums x y cfg two (fx+ j 1)
+                              (xaccumulate xr xi (fft/complexvec-re yf) (fft/complexvec-im yf) t kx ky 0 bins acc)))))))))))
+
+  ;; Converts extended per-bin power sums to power/Hz with rate exponent kr folded into scale2.
+  (def- xdensity ((s f64-vec) (n i64) (i i64) (bins i64) (norm f64) (r1 f64) (kr i64) (out !f64-vec))
+      -> (r/Result f64-vec str)
+    (if (fx>= i bins) (r/Ok out)
+      (let ((v (num/scale2 (f64/ (f64/ (f64* (sided i n) (f64-vec-ref s (fx* 2 i))) norm) r1)
+                 (fx- (xexp s (fx+ (fx* 2 i) 1)) kr))))
+        (if (fin? v) (xdensity s n (fx+ i 1) bins norm r1 kr (f64-vec-set out i v))
+          (r/Err "sig spectral: unrepresentable density")))))
+
+  ;; One squared cross part over the auto-power product, (c^2 / (a b)) 2^(2 ec - ea - eb), on [1, 2) mantissas.
+  (def- xratio ((s f64-vec) (j i64) (k i64)) -> f64
+    (let ((c (f64-vec-ref s k)))
+      (if (f64= c 0.0) 0.0
+        (let* ((a (f64-vec-ref s j)) (b (f64-vec-ref s (fx+ j 2)))
+               (ka (log2-floor a)) (kb (log2-floor b)) (kc (log2-floor (absf c)))
+               (a1 (num/scale2 a (fx- 0 ka))) (b1 (num/scale2 b (fx- 0 kb))) (c1 (num/scale2 c (fx- 0 kc)))
+               (ex (fx- (fx* 2 (fx+ kc (xexp s (fx+ k 1)))) (fx+ (fx+ ka (xexp s (fx+ j 1))) (fx+ kb (xexp s (fx+ j 3)))))))
+          (num/scale2 (f64/ (f64* c1 c1) (f64* a1 b1)) ex)))))
+
+  ;; Coherence |Sxy|^2 / (Sxx Syy) of one bin's extended sums at lane j; zero auto-power reports zero coherence.
+  (def- xcoherence ((s f64-vec) (j i64)) -> f64
+    (if (or (not (f64> (f64-vec-ref s j) 0.0)) (not (f64> (f64-vec-ref s (fx+ j 2)) 0.0))) 0.0
+      (minf 1.0 (f64+ (xratio s j (fx+ j 4)) (xratio s j (fx+ j 6))))))
+
+  ;; Cross density and coherence from extended A/B/C/D sums (8 lanes per bin) of the per-segment path.
+  (def- xcross-output ((s f64-vec) (n i64) (i i64) (bins i64) (norm f64) (r1 f64) (kr i64)
+                       (re !f64-vec) (im !f64-vec) (co !f64-vec)) -> (r/Result CrossSpectrum str)
+    (if (fx>= i bins) (r/Ok (make-crossspectrum re im co))
+      (let* ((j (fx* i 8)) (f (f64/ (sided i n) norm))
+             (cr (num/scale2 (f64/ (f64* f (f64-vec-ref s (fx+ j 4))) r1) (fx- (xexp s (fx+ j 5)) kr)))
+             (ci (num/scale2 (f64/ (f64* f (f64-vec-ref s (fx+ j 6))) r1) (fx- (xexp s (fx+ j 7)) kr)))
+             (q (xcoherence s j)))
+        (if (and (fin? cr) (fin? ci) (fin? q))
+          (xcross-output s n (fx+ i 1) bins norm r1 kr (f64-vec-set re i cr) (f64-vec-set im i ci) (f64-vec-set co i q))
+          (r/Err "sig coherence: unrepresentable cross density")))))
+
+  ;; Accumulates equal-weight, unit-energy tapered periodograms from pre-scaled signal xs (zero per-taper divisions).
+  (def- multi-sums ((xs f64-vec) (tapers f64-vec) (n i64) (k i64) (plan fft/FftPlan)
+                    (tr sym) (j i64) (bins i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= j k) (r/Ok out)
+      (match (fft/rfft-with-plan (block-s xs 0 tapers (fx* j n) n tr) plan)
+        ((r/Err e) (r/Err e))
+        ((r/Ok z) (multi-sums xs tapers n k plan tr (fx+ j 1) bins
+                    (accum-psd (fft/complexvec-re z) (fft/complexvec-im z) 0 bins out))))))
+
+  ;; Nonadaptive Thomson estimate: the arithmetic mean of the first K DPSS periodograms.
+  (def (sig-multitaper-psd l) ((x f64-vec) (nw f64) (k int) (rate f64) (tr sym) (policy l)) -> (r/Result f64-vec str)
+    (let* ((n (f64-vec-len x)) (pn (real-plan-n n)) (bins (fx+ (fx/ n 2) 1)) (cap (lim/sig-lane-cap policy)))
+      (if (not (and (fx>= n 2) (fx<= n cap) (fft-fits? pn cap) (trend? tr) (fin? rate) (f64> rate 0.0)
+                 (num/finite-vector? x))) (r/Err "sig multitaper: invalid input, rate, or FFT budget")
+        (match (sig-dpss n nw k policy)
+          ((r/Err e) (r/Err e))
+          ((r/Ok ds)
+           (match (fft/fft-plan-create pn)
+             ((r/Err e) (r/Err e))
+             ((r/Ok plan)
+              (let* ((scale (signal-scale x)) (kf (lim/sig-fixnum k))
+                     (xs (prescale x scale 0 n (f64-vec-make n 0.0))))
+                (match (multi-sums xs (dpss-tapers ds) n kf plan tr 0 bins (f64-vec-make bins 0.0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok s) (density-of s n bins (f64 kf) rate scale)))))))))))
+
+  ;; Marple mask leaves DC and even Nyquist alone and suppresses strictly negative frequencies (odd/small n fallback).
+  (def- analytic-mask ((v f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((twice (fx* i 2)) (z (f64-vec-ref v i))
+             (v0 (cond ((or (fx= i 0) (fx= twice n)) z) ((fx< twice n) (f64* 2.0 z)) (t 0.0))))
+        (analytic-mask v (fx+ i 1) n (f64-vec-set out i v0)))))
+
+  ;; Builds Hilbert half-spectrum Y[k] = -i * X[k] = (Im(X[k]), -Re(X[k])) for 1 <= k < half (0 at DC and Nyquist).
+  (def- hilbert-spec ((ur f64-vec) (ui f64-vec) (hre !f64-vec) (him !f64-vec) (i i64) (half i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= i half) (cons hre him)
+      (hilbert-spec ur ui (f64-vec-set hre i (f64-vec-ref ui i)) (f64-vec-set him i (f64- 0.0 (f64-vec-ref ur i)))
+                    (fx+ i 1) half)))
+
+  ;; Analytic signal of s*x for exact power of two s: even n >= 4 shares one half-size n/2 plan for rfft + irfft
+  ;; (exact real part xs, 2x smaller FFTs, 1 plan instead of 2); odd/tiny n shares one n-point plan.
+  (def- (analytic l) ((x f64-vec) (policy l)) -> (r/Result (pair fft/ComplexVec f64) str)
+    (let ((n (f64-vec-len x)) (cap (lim/sig-lane-cap policy)))
+      (if (not (and (fx> n 0) (fx<= n cap) (fft-fits? n cap) (fx<= n (lim/sig-work-cap policy)) (num/finite-vector? x)))
+        (r/Err "sig hilbert: invalid input or FFT budget")
+        (let* ((s (num/unit-scale (num/max-abs x)))
+               (xs (if (f64= s 1.0) x (f64-vec-scale x s))))
+          (if (and (fx>= n 4) (fx= (fxand n 1) 0))
+            (let ((half (fxshr n 1)))
+              (match (fft/fft-plan-create half)
+                ((r/Err e) (r/Err e))
+                ((r/Ok plan)
+                 (match (fft/rfft-with-plan xs plan)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok u)
+                    (let* ((bins (fx+ half 1))
+                           (hs (hilbert-spec (fft/complexvec-re u) (fft/complexvec-im u)
+                                 (f64-vec-make bins 0.0) (f64-vec-make bins 0.0) 1 half)))
+                      (match (fft/complex-vec-new (car hs) (cdr hs))
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok hcv)
+                         (match (fft/irfft-with-plan hcv n plan)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok im)
+                            (match (fft/complex-vec-new xs im)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok cv) (r/Ok (cons cv s))))))))))))))
+            (match (fft/fft-plan-create n)
+              ((r/Err e) (r/Err e))
+              ((r/Ok plan)
+               (match (fft/complex-vec-from-real xs)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok in-cv)
+                  (match (fft/fft-with-plan in-cv plan)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok u)
+                     (match (fft/complex-vec-new (analytic-mask (fft/complexvec-re u) 0 n (f64-vec-make n 0.0))
+                              (analytic-mask (fft/complexvec-im u) 0 n (f64-vec-make n 0.0)))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok z) (match (fft/ifft-with-plan z plan) ((r/Err e) (r/Err e)) ((r/Ok a) (r/Ok (cons a s)))))))))))))))))
+
+  ;; Returns the periodic discrete-time analytic signal. No time-domain padding or edge extrapolation is used.
+  (def (sig-hilbert l) ((x f64-vec) (policy l)) -> (r/Result fft/ComplexVec str)
+    (match (analytic x policy)
+      ((r/Err e) (r/Err e))
+      ((r/Ok zs)
+       (let ((z (car zs)) (inv (f64/ 1.0 (cdr zs))))
+         (if (f64= inv 1.0) (r/Ok z)
+           (let ((re (f64-vec-scale (fft/complexvec-re z) inv)) (im (f64-vec-scale (fft/complexvec-im z) inv)))
+             (if (and (num/finite-vector? re) (num/finite-vector? im)) (fft/complex-vec-new re im)
+               (r/Err "sig hilbert: overflow"))))))))
+
+  ;; Overflow- and underflow-safe Euclidean norm with division-free fast path in normal range (1e-150, 1e150).
+  (def- fast-hypot ((dx f64) (dy f64)) -> f64
+    (let* ((ax (absf dx)) (ay (absf dy))
+           (mx (if (f64> ax ay) ax ay))
+           (mn (if (f64> ax ay) ay ax)))
+      (cond
+        ((and (f64> mx 1.0e-150) (f64< mx 1.0e150)) (f64sqrt (f64+ (f64* dx dx) (f64* dy dy))))
+        ((or (not (fin? ax)) (not (fin? ay))) 0.0)
+        ((f64= mn 0.0) (f64+ mx 0.0))
+        (t (let ((r (f64/ mn mx))) (f64* mx (f64sqrt (f64+ 1.0 (f64* r r)))))))))
+
+  ;; Computes the envelope with a non-overflowing Euclidean norm and #505 BCE.
+  (def- envelope ((re f64-vec) (im f64-vec) (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let ((a (fast-hypot (f64-vec-ref re i) (f64-vec-ref im i))))
+        (if (fin? a) (envelope re im (fx+ i 1) n (f64-vec-set out i a)) (r/Err "sig envelope: overflow")))))
+
+  ;; Envelope of an exactly prescaled analytic signal, undoing the power of two only on each final magnitude.
+  (def- envelope-scaled ((re f64-vec) (im f64-vec) (inv f64) (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let ((a (f64* inv (fast-hypot (f64-vec-ref re i) (f64-vec-ref im i)))))
+        (if (fin? a) (envelope-scaled re im inv (fx+ i 1) n (f64-vec-set out i a)) (r/Err "sig envelope: overflow")))))
+
+  ;; Returns the envelope (magnitude of the periodic analytic signal).
+  (def (sig-envelope l) ((x f64-vec) (policy l)) -> (r/Result f64-vec str)
+    (match (analytic x policy)
+      ((r/Err e) (r/Err e))
+      ((r/Ok zs) (let ((z (car zs)) (n (f64-vec-len x)))
+                   (if (f64= (cdr zs) 1.0) (envelope (fft/complexvec-re z) (fft/complexvec-im z) 0 n (f64-vec-make n 0.0))
+                     (envelope-scaled (fft/complexvec-re z) (fft/complexvec-im z) (f64/ 1.0 (cdr zs)) 0 n
+                       (f64-vec-make n 0.0)))))))
+
+  ;; Unrolled odd atan Horner series (1 - x^2*(1/3 - x^2*(1/5 - ... - x^2/43))) for |x| <= sqrt(2)-1: zero divsd.
+  (def- atan-poly ((x2 f64)) -> f64
+    (f64- 1.0 (f64* x2 (f64- (f64/ 1.0 3.0) (f64* x2 (f64- (f64/ 1.0 5.0) (f64* x2
+      (f64- (f64/ 1.0 7.0) (f64* x2 (f64- (f64/ 1.0 9.0) (f64* x2 (f64- (f64/ 1.0 11.0) (f64* x2
+      (f64- (f64/ 1.0 13.0) (f64* x2 (f64- (f64/ 1.0 15.0) (f64* x2 (f64- (f64/ 1.0 17.0) (f64* x2
+      (f64- (f64/ 1.0 19.0) (f64* x2 (f64- (f64/ 1.0 21.0) (f64* x2 (f64- (f64/ 1.0 23.0) (f64* x2
+      (f64- (f64/ 1.0 25.0) (f64* x2 (f64- (f64/ 1.0 27.0) (f64* x2 (f64- (f64/ 1.0 29.0) (f64* x2
+      (f64- (f64/ 1.0 31.0) (f64* x2 (f64- (f64/ 1.0 33.0) (f64* x2 (f64- (f64/ 1.0 35.0) (f64* x2
+      (f64- (f64/ 1.0 37.0) (f64* x2 (f64- (f64/ 1.0 39.0) (f64* x2 (f64- (f64/ 1.0 41.0)
+      (f64* x2 (f64/ 1.0 43.0))))))))))))))))))))))))))))))))))))))))))))
+
+  ;; Maps |y/x| into [0,1] and uses an octant reduction for full-precision phases.
+  (def- phase ((y f64) (x f64)) -> f64
+    (let* ((ax (absf x)) (ay (absf y)))
+      (if (and (f64= ax 0.0) (f64= ay 0.0)) 0.0
+        (let* ((swap (f64> ay ax)) (q (if swap (f64/ ax ay) (f64/ ay ax)))
+               (reduce (f64> q 0.41421356237309503)) (z (if reduce (f64/ (f64- q 1.0) (f64+ q 1.0)) q))
+               (a (f64+ (if reduce 0.7853981633974483 0.0) (f64* z (atan-poly (f64* z z)))))
+               (b (if swap (f64- 1.5707963267948966 a) a))
+               (c (if (f64< x 0.0) (f64- 3.141592653589793 b) b)))
+          (if (f64< y 0.0) (f64- 0.0 c) c)))))
+
+  ;; Principal phase difference in (-pi,pi], equivalent to adjacent unwrapped phase increments when unaliased.
+  (def- phase-diff ((a f64) (b f64)) -> f64
+    (let ((d (f64- b a)))
+      (cond ((f64> d 3.141592653589793) (f64- d 6.283185307179586))
+            ((not (f64> d -3.141592653589793)) (f64+ d 6.283185307179586)) (t d))))
+
+  ;; Writes N-1 frequencies in Hz for i = 1..n-1 (sample 0 peeled for #505 BCE).
+  (def- frequencies ((re f64-vec) (im f64-vec) (rate f64) (i i64) (n i64) (last f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let ((a (f64-vec-ref re i)) (b (f64-vec-ref im i)))
+        (if (and (f64= a 0.0) (f64= b 0.0))
+          (r/Err "sig inst freq: undefined phase at zero amplitude")
+          (let* ((p (phase b a))
+                 (f (f64* rate (f64/ (phase-diff last p) 6.283185307179586))))
+            (if (fin? f)
+              (frequencies re im rate (fx+ i 1) n p (f64-vec-set out (fx- i 1) f))
+              (r/Err "sig inst freq: overflow")))))))
+
+  ;; Returns finite adjacent-sample phase increments scaled to Hz on the principal frequency interval.
+  (def (sig-inst-freq l) ((x f64-vec) (rate f64) (policy l)) -> (r/Result f64-vec str)
+    (let ((n (f64-vec-len x)))
+      (if (not (and (fx>= n 2) (fin? rate) (f64> rate 0.0))) (r/Err "sig inst freq: invalid rate or interval")
+        (match (analytic x policy)
+          ((r/Err e) (r/Err e))
+          ((r/Ok zs)
+           (let* ((z (car zs)) (re (fft/complexvec-re z)) (im (fft/complexvec-im z))
+                  (a0 (f64-vec-ref re 0)) (b0 (f64-vec-ref im 0)))
+             (if (and (f64= a0 0.0) (f64= b0 0.0))
+               (r/Err "sig inst freq: undefined phase at zero amplitude")
+               (frequencies re im rate 1 n (phase b0 a0) (f64-vec-make (fx- n 1) 0.0))))))))))

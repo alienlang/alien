@@ -1,0 +1,38 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-1 R9: pins the c688636 rt_div2/rt_mod2 unsigned fast paths (non-negative fixnum dividend over a positive
+;; fixnum divisor, plus the power-of-two mask for mod) against the signed, BigInt, f64 and error fallbacks.
+
+;; Opaque identity so the compiler cannot constant-fold the operands.
+(def- hide ((x any)) -> any x)
+
+;; Classifies a thunk result as (ok value) or (err message).
+(def- e (f) (!try)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err) (list 'err (at r 1)) (list 'ok (at r 1)))))
+
+;; Builds the (quotient remainder) row of dividend a over every divisor in ys.
+(def- row (a ys acc)
+  (if (null ys)
+    (reverse acc)
+    (row a (cdr ys) (cons (list (/ a (car ys)) (mod a (car ys))) acc))))
+
+;; Builds one row per dividend in xs.
+(def- tbl (xs ys acc)
+  (if (null xs)
+    (reverse acc)
+    (tbl (cdr xs) ys (cons (row (car xs) ys nil) acc))))
+
+;; Typed i64 variant that reaches the same runtime entry points from typed code.
+(def- tdm ((a i64) (b i64)) (list (/ a b) (mod a b)))
+
+;; Run all fast-path checks.
+(def main () (!try)
+  (let ((xs (hide (list 0 1 2 3 7 8 9 15 16 17 -1 -2 -7 -8 -9 1152921504606846975 -1152921504606846976
+                    1152921504606846976 -1152921504606846977 99999999999999999999999)))
+        (ys (hide (list 1 2 3 4 7 8 16 1024 1023 -1 -2 -3 -8 1152921504606846975 -1152921504606846976
+                    1152921504606846976))))
+    (list (tbl xs ys nil)
+          (tdm (hide 1000) (hide 64)) (tdm (hide 1000) (hide 7)) (tdm (hide -1000) (hide 64)) (tdm (hide 1000) (hide -64))
+          (e (lambda () (/ (hide 5) (hide 0)))) (e (lambda () (mod (hide 5) (hide 0))))
+          (e (lambda () (/ (hide 0) (hide 0)))) (e (lambda () (mod (hide 8) (hide 'x))))
+          (e (lambda () (/ (hide 7.5) (hide 2.5)))) (e (lambda () (/ (hide 7) (hide 2.0)))))))

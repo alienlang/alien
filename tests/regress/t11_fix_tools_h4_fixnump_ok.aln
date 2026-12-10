@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Tools-H4: `fixnump` is a real builtin. It is pure, takes one argument, returns `bool` and lowers
+;; inline to the single-op `h.is fix` tag test on x86-64 and on AArch64 alike, so it answers `t` only for a
+;; 61-bit tagged fixnum and narrows `int` down to `i64`. Before this it was known to the type checker alone
+;; and every call failed with `Unbound variable: fixnump`.
+(def to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 1) 0))
+(def wide () -> int (* 1208925819614629174706176 1000000))
+(def kinds ((x any)) -> bool (fixnump x))
+
+(def main () -> (list any)
+  (list (to-i64 42) (to-i64 (wide))
+        (kinds 1) (kinds (wide)) (kinds 1.5) (kinds "s") (kinds nil)))

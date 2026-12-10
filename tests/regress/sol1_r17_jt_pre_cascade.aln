@@ -1,0 +1,168 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-1 R17: differential pins for e377d5d's AIR-H GVN jump threading (fixnum-compare complements, single-pred
+;; parameter lifting) and edge PRE (`__pre_` split blocks for str.byte/str.len/vec.len/car/cdr): 2-, 5- and 50-stage
+;; cascades of fix-proven joins, PRE joins whose MISS path raises exactly where the original join read did, and reads
+;; next to calls, allocations, arenas and FBIP updates that must never be hoisted or reused.
+
+;; Opaque identity so the compiler cannot see the argument types.
+(def- hide ((x any)) -> any x)
+
+;; Classifies a thunk result as (ok value) or (err message).
+(def- e (f) (!try)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err) (list 'err (at r 1)) (list 'ok (at r 1)))))
+
+;; 2-stage: the `and` failure edge decides the next compare (lifting + PRE of the byte read).
+(def- skip1 (s i0)
+  (let* ((n (string-length s))
+         (i (fx+ i0 1))
+         (j (if (and (fx< i n) (fx= (char-code-at s i) 59)) (fx+ i 1) i)))
+    (if (fx>= j n) -1 (char-code-at s j))))
+
+;; Two chained skips feeding a guarded read.
+(def- skip2 (s i0)
+  (let* ((n (string-length s))
+         (i (fx+ i0 1))
+         (j (if (and (fx< i n) (fx= (char-code-at s i) 32)) (fx+ i 1) i))
+         (k (if (and (fx< j n) (fx= (char-code-at s j) 32)) (fx+ j 1) j)))
+    (if (fx>= k n) (list 'end k) (list 'at k (char-code-at s k)))))
+
+;; `or` form: the taken edge proves the complement.
+(def- skip3 (s i0)
+  (let* ((n (string-length s))
+         (i (fx+ i0 1))
+         (j (if (or (fx>= i n) (fx= (char-code-at s i) 10)) i (fx+ i 1))))
+    (if (fx< j n) (char-code-at s j) 'eof)))
+
+;; min/compare joins over string lengths (strict/non-strict complements).
+(def- cmp2 (s t2 u)
+  (let* ((a (string-length s))
+         (b (string-length t2))
+         (c (string-length u))
+         (m
+           (cond
+             ((and (fx< a b) (fx< b c)) b)
+             ((fx< a c) a)
+             (t c))))
+    (cond
+      ((fx> m c) 'gt)
+      ((fx<= m a) (list 'le m))
+      (t (list 'mid m)))))
+
+;; Loop with a threaded skip inside each iteration.
+(def- scan (s i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((j (if (and (fx< i n) (fx= (char-code-at s i) 44)) (fx+ i 1) i)))
+      (if (fx>= j n) (reverse acc) (scan s (fx+ j 1) n (cons (char-code-at s j) acc))))))
+
+;; PRE join over car: one path read `(car x)` already, the other passes `y`; a non-pair `y` raises exactly as before.
+(def- pre-car (x y flag)
+  (let* ((n (string-length flag))
+         (w (if (and (fx> n 0) (eq (car x) 1)) x y)))
+    (if (fx> n 0) (list 'a (car w)) (list 'b (car w)))))
+
+;; PRE join over vec-len/string-length with a call and an allocation on the HIT path before the join.
+(def- pre-len (v s k)
+  (let* ((n (string-length s))
+         (w (if (fx< k n) (let ((m (vec-len v))) (if (fx= m (hide 3)) v (vec 9))) v)))
+    (list (vec-len w) (if (fx< k n) (string-length s) 0) (length (list w w)))))
+
+;; Reads around an FBIP in-place update: the second read must see the update, the first must not.
+(def- fbip-read ((v (!vec i64)) (k i64)) -> (list i64)
+  (let* ((a (if (fx< k (vec-len v)) (vec-ref v k) -1))
+         (v2 (vec-set v 0 77))
+         (b (if (fx< k (vec-len v2)) (vec-ref v2 k) -2)))
+    (list a b (vec-ref v2 0))))
+
+;; Threaded compares inside an arena with an allocation per stage.
+(def- arena-casc (s i0)
+  (with-arena
+    (let* ((n (string-length s))
+           (j (if (and (fx< i0 n) (fx= (char-code-at s i0) 59)) (fx+ i0 1) i0))
+           (l1 (list j n))
+           (k (if (or (fx>= j n) (fx= (char-code-at s j) 59)) j (fx+ j 1))))
+      (list (length l1) (if (fx>= k n) 'end (char-code-at s k))))))
+;; 5-stage cascade of single-pred skip joins (and/or forms) ending in a guarded read.
+(def- casc5 (s i0)
+  (let* ((n (string-length s))
+         (j0 (fxand i0 7))
+         (j1 (if (and (fx< j0 n) (fx= (char-code-at s j0) 32)) (fx+ j0 1) j0))
+         (j2 (if (and (fx< j1 n) (fx= (char-code-at s j1) 44)) (fx+ j1 1) j1))
+         (j3 (if (or (fx>= j2 n) (fx= (char-code-at s j2) 97)) j2 (fx+ j2 1)))
+         (j4 (if (and (fx< j3 n) (fx= (char-code-at s j3) 59)) (fx+ j3 1) j3))
+         (j5 (if (and (fx< j4 n) (fx= (char-code-at s j4) 32)) (fx+ j4 1) j4)))
+    (if (fx>= j5 n) (list 'end j5) (list 'at j5 (char-code-at s j5)))))
+
+;; 50-stage cascade of single-pred skip joins: every stage threads, lifts and PREs the next byte read.
+(def- casc50 (s i0)
+  (let* ((n (string-length s))
+         (j0 (fxand i0 7))
+         (j1 (if (and (fx< j0 n) (fx= (char-code-at s j0) 32)) (fx+ j0 1) j0))
+         (j2 (if (and (fx< j1 n) (fx= (char-code-at s j1) 44)) (fx+ j1 1) j1))
+         (j3 (if (or (fx>= j2 n) (fx= (char-code-at s j2) 97)) j2 (fx+ j2 1)))
+         (j4 (if (and (fx< j3 n) (fx= (char-code-at s j3) 59)) (fx+ j3 1) j3))
+         (j5 (if (and (fx< j4 n) (fx= (char-code-at s j4) 32)) (fx+ j4 1) j4))
+         (j6 (if (or (fx>= j5 n) (fx= (char-code-at s j5) 44)) j5 (fx+ j5 1)))
+         (j7 (if (and (fx< j6 n) (fx= (char-code-at s j6) 97)) (fx+ j6 1) j6))
+         (j8 (if (and (fx< j7 n) (fx= (char-code-at s j7) 59)) (fx+ j7 1) j7))
+         (j9 (if (or (fx>= j8 n) (fx= (char-code-at s j8) 32)) j8 (fx+ j8 1)))
+         (j10 (if (and (fx< j9 n) (fx= (char-code-at s j9) 44)) (fx+ j9 1) j9))
+         (j11 (if (and (fx< j10 n) (fx= (char-code-at s j10) 97)) (fx+ j10 1) j10))
+         (j12 (if (or (fx>= j11 n) (fx= (char-code-at s j11) 59)) j11 (fx+ j11 1)))
+         (j13 (if (and (fx< j12 n) (fx= (char-code-at s j12) 32)) (fx+ j12 1) j12))
+         (j14 (if (and (fx< j13 n) (fx= (char-code-at s j13) 44)) (fx+ j13 1) j13))
+         (j15 (if (or (fx>= j14 n) (fx= (char-code-at s j14) 97)) j14 (fx+ j14 1)))
+         (j16 (if (and (fx< j15 n) (fx= (char-code-at s j15) 59)) (fx+ j15 1) j15))
+         (j17 (if (and (fx< j16 n) (fx= (char-code-at s j16) 32)) (fx+ j16 1) j16))
+         (j18 (if (or (fx>= j17 n) (fx= (char-code-at s j17) 44)) j17 (fx+ j17 1)))
+         (j19 (if (and (fx< j18 n) (fx= (char-code-at s j18) 97)) (fx+ j18 1) j18))
+         (j20 (if (and (fx< j19 n) (fx= (char-code-at s j19) 59)) (fx+ j19 1) j19))
+         (j21 (if (or (fx>= j20 n) (fx= (char-code-at s j20) 32)) j20 (fx+ j20 1)))
+         (j22 (if (and (fx< j21 n) (fx= (char-code-at s j21) 44)) (fx+ j21 1) j21))
+         (j23 (if (and (fx< j22 n) (fx= (char-code-at s j22) 97)) (fx+ j22 1) j22))
+         (j24 (if (or (fx>= j23 n) (fx= (char-code-at s j23) 59)) j23 (fx+ j23 1)))
+         (j25 (if (and (fx< j24 n) (fx= (char-code-at s j24) 32)) (fx+ j24 1) j24))
+         (j26 (if (and (fx< j25 n) (fx= (char-code-at s j25) 44)) (fx+ j25 1) j25))
+         (j27 (if (or (fx>= j26 n) (fx= (char-code-at s j26) 97)) j26 (fx+ j26 1)))
+         (j28 (if (and (fx< j27 n) (fx= (char-code-at s j27) 59)) (fx+ j27 1) j27))
+         (j29 (if (and (fx< j28 n) (fx= (char-code-at s j28) 32)) (fx+ j28 1) j28))
+         (j30 (if (or (fx>= j29 n) (fx= (char-code-at s j29) 44)) j29 (fx+ j29 1)))
+         (j31 (if (and (fx< j30 n) (fx= (char-code-at s j30) 97)) (fx+ j30 1) j30))
+         (j32 (if (and (fx< j31 n) (fx= (char-code-at s j31) 59)) (fx+ j31 1) j31))
+         (j33 (if (or (fx>= j32 n) (fx= (char-code-at s j32) 32)) j32 (fx+ j32 1)))
+         (j34 (if (and (fx< j33 n) (fx= (char-code-at s j33) 44)) (fx+ j33 1) j33))
+         (j35 (if (and (fx< j34 n) (fx= (char-code-at s j34) 97)) (fx+ j34 1) j34))
+         (j36 (if (or (fx>= j35 n) (fx= (char-code-at s j35) 59)) j35 (fx+ j35 1)))
+         (j37 (if (and (fx< j36 n) (fx= (char-code-at s j36) 32)) (fx+ j36 1) j36))
+         (j38 (if (and (fx< j37 n) (fx= (char-code-at s j37) 44)) (fx+ j37 1) j37))
+         (j39 (if (or (fx>= j38 n) (fx= (char-code-at s j38) 97)) j38 (fx+ j38 1)))
+         (j40 (if (and (fx< j39 n) (fx= (char-code-at s j39) 59)) (fx+ j39 1) j39))
+         (j41 (if (and (fx< j40 n) (fx= (char-code-at s j40) 32)) (fx+ j40 1) j40))
+         (j42 (if (or (fx>= j41 n) (fx= (char-code-at s j41) 44)) j41 (fx+ j41 1)))
+         (j43 (if (and (fx< j42 n) (fx= (char-code-at s j42) 97)) (fx+ j42 1) j42))
+         (j44 (if (and (fx< j43 n) (fx= (char-code-at s j43) 59)) (fx+ j43 1) j43))
+         (j45 (if (or (fx>= j44 n) (fx= (char-code-at s j44) 32)) j44 (fx+ j44 1)))
+         (j46 (if (and (fx< j45 n) (fx= (char-code-at s j45) 44)) (fx+ j45 1) j45))
+         (j47 (if (and (fx< j46 n) (fx= (char-code-at s j46) 97)) (fx+ j46 1) j46))
+         (j48 (if (or (fx>= j47 n) (fx= (char-code-at s j47) 59)) j47 (fx+ j47 1)))
+         (j49 (if (and (fx< j48 n) (fx= (char-code-at s j48) 32)) (fx+ j48 1) j48))
+         (j50 (if (and (fx< j49 n) (fx= (char-code-at s j49) 44)) (fx+ j49 1) j49)))
+    (if (fx>= j50 n) (list 'end j50) (list 'at j50 (char-code-at s j50)))))
+
+;; Runs every probe; results must match across -O1, -O2, GC64K, alien-eval and AArch64.
+(def main () !try
+  (list (skip1 "a;b" 0) (skip1 "a;b" -1) (skip1 ";;" -1) (skip1 "x" -1) (skip1 "" -1) (skip1 ";" -1) (skip1 "ab;" 1)
+        (skip2 "  ab" -1) (skip2 " ab" -1) (skip2 "ab" -1) (skip2 "  " -1) (skip2 " " -1) (skip2 "x  y" 0)
+        (skip3 "ab\ncd" 1) (skip3 "ab\ncd" 0) (skip3 "a" -1) (skip3 "" -1) (skip3 "\n\n" -1)
+        (cmp2 "a" "ab" "abc") (cmp2 "abc" "ab" "a") (cmp2 "a" "abc" "ab") (cmp2 "ab" "a" "abc") (cmp2 "aa" "bb" "cc")
+        (scan "a,b,,c" 0 6 nil) (scan ",,," 0 3 nil) (scan "" 0 0 nil)
+        (pre-car (list 1 2) (list 3) "x") (pre-car (list 4 2) (list 3) "x") (pre-car (list 1) (list 5) "")
+        (e (lambda () (pre-car (list 4) (hide 7) "x"))) (e (lambda () (pre-car (list 1) (hide 7) "")))
+        (pre-len (vec 1 2 3) "abc" 1) (pre-len (vec 1 2) "abc" 1) (pre-len (vec) "a" 5)
+        (fbip-read (vec 5 6 7) 0) (fbip-read (vec 5 6 7) 2) (fbip-read (vec 5) 3)
+        (arena-casc ";;x" 0) (arena-casc ";x" 0) (arena-casc "x" 0) (arena-casc "" 0)
+        (casc5 " ,a; " 0) (casc5 "  ,,aa" 1) (casc5 "" 3) (casc5 ";;;;;;;;;;" 7)
+        (casc50 "; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a" 0)
+        (casc50 " ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a; ,a" 1)
+        (casc50 "" 0) (casc50 "abc" 2)))

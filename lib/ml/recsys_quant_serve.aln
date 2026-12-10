@@ -1,0 +1,1118 @@
+;;; lib/ml/recsys_quant_serve.aln -- Pure-Alien End-to-End Quantized DLRM-V2
+;;; Serving Engine (--caps none, 0 !dyn, 0 bra.uni).
+;;;
+;;; Unifies three pure-Alien PTX serving engines into one CUDA-Graph-capturable
+;;; PLAN_CREATE serving pipeline with a single .safetensors v1 bundle format:
+;;;   1. Bottom MLP chain (ml.cuda_quant_mlp): W4A16/W8A16 fused Linear + Bias + ReLU.
+;;;   2. Multi-table quantized TBE lookup (ml.cuda_tbe_quant): INT4/INT8 rowwise
+;;;      dequantizing lookup with 'f32, 'f16, or 'inline qparams (+ [T,B,D]->[B,T,D]
+;;;      COPY_STRIDED when T > 1 and B > 1).
+;;;   3. 16-bit Tensor Core Dot-Interaction + Concat (ml.cuda_dlrm_fused).
+;;;   4. Top MLP chain (ml.cuda_quant_mlp): W4A16/W8A16 hidden ReLU + output logit head.
+
+(module ml.recsys_quant_serve
+  (export QuantDlrmCfg make-quantdlrmcfg quantdlrmcfg-b quantdlrmcfg-t quantdlrmcfg-d
+          quantdlrmcfg-in-dim quantdlrmcfg-bot-dims quantdlrmcfg-top-dims
+          quantdlrmcfg-emb-bits quantdlrmcfg-emb-qp-mode quantdlrmcfg-mlp-bits
+          quantdlrmcfg-act-dt
+          QuantMemoryStats make-quantmemorystats quantmemorystats-fp32-bytes
+          quantmemorystats-fp16-bytes quantmemorystats-quant-bytes
+          quantmemorystats-compression-vs-fp32 quantmemorystats-compression-vs-fp16
+          QuantMlpLayer make-quantmlplayer quantmlplayer-w-q quantmlplayer-qparams
+          quantmlplayer-bias quantmlplayer-bits quantmlplayer-n quantmlplayer-k
+          QuantDlrmModel make-quantdlrmmodel quantdlrmmodel-cfg quantdlrmmodel-table-rows
+          quantdlrmmodel-total-rows quantdlrmmodel-emb-row-bytes quantdlrmmodel-emb-q
+          quantdlrmmodel-emb-qp quantdlrmmodel-bot-layers quantdlrmmodel-top-layers
+          quantdlrmmodel-stats
+          QuantDlrmKSpec make-quantdlrmkspec quantdlrmkspec-name quantdlrmkspec-ptx
+          quantdlrmkspec-threads
+          QuantDlrmPlan make-quantdlrmplan quantdlrmplan-lines quantdlrmplan-out-regs
+          quantdlrmplan-out-names quantdlrmplan-regs quantdlrmplan-input-keys
+          quant-dlrm-inter-dim quant-dlrm-cfg-validate quant-dlrm-cfg-ok-p
+          quant-dlrm-memory-stats quant-dlrm-pack-from-fp32
+          quant-dlrm-safetensors-encode quant-dlrm-safetensors-decode
+          quant-dlrm-serve-kernels-for quant-dlrm-serve-input-keys
+          quant-dlrm-serve-plan-build quant-dlrm-cpu-fp64-ref)
+
+  (import ml.cuda_tbe_quant :as qtbe)
+  (import ml.cuda_quant_mlp :as qmlp)
+  (import ml.cuda_dlrm_fused :as dlrm)
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.recsys_metrics :as rm)
+  (import ml.bin_codec :as bc)
+  (import str :as s)
+
+  ;; End-to-end quantized DLRM-V2 serving configuration.
+  (struct QuantDlrmCfg
+    (b i64) (t i64) (d i64) (in-dim i64)
+    (bot-dims (list i64)) (top-dims (list i64))
+    (emb-bits i64) (emb-qp-mode sym) (mlp-bits i64) (act-dt sym))
+
+  ;; Exact byte footprint and compression ratios relative to FP32 and FP16 baselines.
+  (struct QuantMemoryStats
+    (fp32-bytes i64) (fp16-bytes i64) (quant-bytes i64)
+    (compression-vs-fp32 f64) (compression-vs-fp16 f64))
+
+  ;; Packed quantized dense MLP layer (rowwise affine weights, f32 qparams, f32 bias).
+  (struct QuantMlpLayer
+    (w-q u8-vec) (qparams f32-vec) (bias f32-vec) (bits i64) (n i64) (k i64))
+
+  ;; Complete quantized DLRM-V2 serving model ready for GPU upload or .safetensors export.
+  (struct QuantDlrmModel
+    (cfg QuantDlrmCfg) (table-rows (list i64)) (total-rows i64) (emb-row-bytes i64)
+    (emb-q u8-vec) (emb-qp f32-vec)
+    (bot-layers (list QuantMlpLayer)) (top-layers (list QuantMlpLayer))
+    (stats QuantMemoryStats))
+
+  ;; One PTX kernel module required by a quantized DLRM-V2 serving plan.
+  (struct QuantDlrmKSpec (name str) (ptx str) (threads i64))
+
+  ;; Compiled CUDA-Graph-capturable PLAN_CREATE serving plan.
+  (struct QuantDlrmPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str))
+    (regs (map str i64)) (input-keys (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Configuration Validation & Memory Accounting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Dot-interaction concatenated feature width D + T * (T + 1) / 2.
+  (def quant-dlrm-inter-dim ((nt i64) (d i64)) -> i64
+    (dlrm/dlrm-inter-dim nt d))
+
+  ;; Last element of a non-empty integer list.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; True when every dimension in dims lies in [1, 65536].
+  (def- mlp-dims-ok-p ((dims (list i64))) -> bool
+    (cond
+      ((null dims) t)
+      ((or (fx< (car dims) 1) (fx> (car dims) 65536)) nil)
+      (t (mlp-dims-ok-p (cdr dims)))))
+
+  ;; True when every consecutive layer weight matrix fits in 32-bit index bounds.
+  (def- mlp-u32-ok-p ((prev i64) (dims (list i64))) -> bool
+    (cond
+      ((null dims) t)
+      ((not (dlrm/dlrm-index-ok-p prev (car dims))) nil)
+      (t (mlp-u32-ok-p (car dims) (cdr dims)))))
+
+  ;; Fail-closed validation of QuantDlrmCfg returning (ok . t) or (err . msg).
+  (def quant-dlrm-cfg-validate ((c QuantDlrmCfg)) -> (pair sym any)
+    (let* ((b (quantdlrmcfg-b c))
+           (nt (quantdlrmcfg-t c))
+           (d (quantdlrmcfg-d c))
+           (din (quantdlrmcfg-in-dim c))
+           (bdims (quantdlrmcfg-bot-dims c))
+           (tdims (quantdlrmcfg-top-dims c))
+           (eb (quantdlrmcfg-emb-bits c))
+           (eqp (quantdlrmcfg-emb-qp-mode c))
+           (mb (quantdlrmcfg-mlp-bits c))
+           (adt (quantdlrmcfg-act-dt c))
+           (idim (if (and (fx>= nt 1) (fx>= d 1)) (quant-dlrm-inter-dim nt d) 0)))
+      (cond
+        ((or (fx< b 1) (fx> b 65535))
+         (cons 'err "quant-dlrm-cfg-validate: B must be in [1, 65535]"))
+        ((or (fx< nt 1) (fx> nt 64))
+         (cons 'err "quant-dlrm-cfg-validate: T must be in [1, 64]"))
+        ((or (fx< d 16) (fx> d 512))
+         (cons 'err "quant-dlrm-cfg-validate: D must be in [16, 512]"))
+        ((or (fx< din 1) (fx> din 65536))
+         (cons 'err "quant-dlrm-cfg-validate: in_dim must be in [1, 65536]"))
+        ((or (null bdims) (not (mlp-dims-ok-p bdims)))
+         (cons 'err "quant-dlrm-cfg-validate: bot_dims must be non-empty with dims in [1, 65536]"))
+        ((not (fx= (last-i64 bdims) d))
+         (cons 'err "quant-dlrm-cfg-validate: last(bot_dims) must equal D"))
+        ((or (null tdims) (not (mlp-dims-ok-p tdims)))
+         (cons 'err "quant-dlrm-cfg-validate: top_dims must be non-empty with dims in [1, 65536]"))
+        ((not (qtbe/tbe-quant-bits-ok-p eb))
+         (cons 'err "quant-dlrm-cfg-validate: emb_bits must be 4 or 8"))
+        ((not (qtbe/tbe-quant-qp-mode-ok-p eqp))
+         (cons 'err "quant-dlrm-cfg-validate: emb_qp_mode must be 'f32, 'f16, or 'inline"))
+        ((not (qmlp/quant-mlp-bits-ok-p mb))
+         (cons 'err "quant-dlrm-cfg-validate: mlp_bits must be 4 or 8"))
+        ((not (or (eq adt 'bf16) (eq adt 'f16)))
+         (cons 'err "quant-dlrm-cfg-validate: act_dt must be 'bf16 or 'f16"))
+        ((or (fx> idim 65536)
+             (not (dlrm/dlrm-dot-interact-concat-args-ok-p b nt d idim))
+             (not (mlp-u32-ok-p din bdims))
+             (not (mlp-u32-ok-p idim tdims)))
+         (cons 'err "quant-dlrm-cfg-validate: dimensions exceed 32-bit kernel index bounds"))
+        (t (cons 'ok t)))))
+
+  ;; Boolean convenience wrapper around quant-dlrm-cfg-validate.
+  (def quant-dlrm-cfg-ok-p ((c QuantDlrmCfg)) -> bool
+    (eq (car (quant-dlrm-cfg-validate c)) 'ok))
+
+  ;; Aborts with a clear diagnostic when QuantDlrmCfg is invalid.
+  (def- check-cfg! ((who str) (c QuantDlrmCfg)) -> bool
+    (let ((r (quant-dlrm-cfg-validate c)))
+      (if (eq (car r) 'ok) t (error (cat who ": " (str (cdr r)))))))
+
+  ;; Accumulates (fp32-bytes, fp16-bytes, quant-bytes) across one MLP stack.
+  (def- mlp-mem-go ((prev i64) (dims (list i64)) (bits i64)
+                    (b32 i64) (b16 i64) (bq i64)) -> (list i64)
+    (if (null dims)
+      (list b32 b16 bq)
+      (let* ((n (car dims))
+             (k prev)
+             (rb (qmlp/quant-mlp-row-bytes bits k))
+             (l32 (fx+ (fx* (fx* n k) 4) (fx* n 4)))
+             (l16 (fx+ (fx* (fx* n k) 2) (fx* n 2)))
+             (lq (fx+ (fx* n rb) (fx+ (fx* n 8) (fx* n 2)))))
+        (mlp-mem-go n (cdr dims) bits (fx+ b32 l32) (fx+ b16 l16) (fx+ bq lq)))))
+
+  ;; Computes exact FP32, FP16, and quantized model footprint and compression ratios.
+  (def quant-dlrm-memory-stats ((c QuantDlrmCfg) (total-rows i64)) -> QuantMemoryStats
+    (let* ((_ok (check-cfg! "quant-dlrm-memory-stats" c))
+           (_nr (if (and (fx>= total-rows 1) (fx<= total-rows 2147483647)) t
+                  (error "quant-dlrm-memory-stats: total-rows must be in [1, 2^31-1]")))
+           (d (quantdlrmcfg-d c))
+           (eb (quantdlrmcfg-emb-bits c))
+           (eqp (quantdlrmcfg-emb-qp-mode c))
+           (mb (quantdlrmcfg-mlp-bits c))
+           (e32 (fx* (fx* total-rows d) 4))
+           (e16 (fx* (fx* total-rows d) 2))
+           (eq-bytes
+             (cond
+               ((eq eqp 'inline) (fx* total-rows (qtbe/tbe-quant-inline-row-bytes eb d)))
+               ((eq eqp 'f16) (fx+ (fx* total-rows (qtbe/tbe-quant-row-bytes eb d)) (fx* total-rows 4)))
+               (t (fx+ (fx* total-rows (qtbe/tbe-quant-row-bytes eb d)) (fx* total-rows 8)))))
+           (m1 (mlp-mem-go (quantdlrmcfg-in-dim c) (quantdlrmcfg-bot-dims c) mb e32 e16 eq-bytes))
+           (idim (quant-dlrm-inter-dim (quantdlrmcfg-t c) d))
+           (m2 (mlp-mem-go idim (quantdlrmcfg-top-dims c) mb (at m1 0) (at m1 1) (at m1 2)))
+           (b32 (at m2 0)) (b16 (at m2 1)) (bq (at m2 2)))
+      (make-quantmemorystats b32 b16 bq (f64/ (f64 b32) (f64 bq)) (f64/ (f64 b16) (f64 bq)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. O(N) End-to-End FP32 -> Quantized DLRM-V2 Packer
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when v is finite (neither NaN nor +/-Inf).
+  (def- f64-finite-p ((v f64)) -> bool (f64= (f64- v v) 0.0))
+
+  ;; Validates that all elements of f32-vec v are finite.
+  (def- f32v-finite-p ((v f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f64-finite-p (at v i))) nil)
+      (t (f32v-finite-p v (fx+ i 1) n))))
+
+  ;; Sums positive table-rows and checks count == T and sum <= 2^31-1.
+  (def- sum-table-rows ((rs (list i64)) (cnt i64) (acc i64)) -> (pair sym any)
+    (cond
+      ((null rs) (cons 'ok (cons cnt acc)))
+      ((or (fx<= (car rs) 0) (fx> (car rs) 2147483647))
+       (cons 'err "table_rows entries must be in [1, 2^31-1]"))
+      ((fx> (car rs) (fx- 2147483647 acc))
+       (cons 'err "total_rows exceeds 2^31-1"))
+      (t (sum-table-rows (cdr rs) (fx+ cnt 1) (fx+ acc (car rs))))))
+
+  ;; True when v is finite, |v| <= 65504.0, and survives IEEE-754 f16 rounding finitely.
+  (def- f16-range-ok-p ((v f64)) -> bool
+    (and (f64-finite-p v)
+         (not (f64> v 65504.0))
+         (not (f64< v -65504.0))
+         (f64-finite-p (bc/bits-to-f16 (bc/f16-to-bits v)))))
+
+  ;; Validates that all elements of f32-vec v fit finitely in IEEE-754 f16 (|v| <= 65504.0).
+  (def- f32v-f16-range-p ((v f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f16-range-ok-p (at v i))) nil)
+      (t (f32v-f16-range-p v (fx+ i 1) n))))
+
+  ;; Rounds every element of f32-vec src through IEEE-754 f16 into affine !f32-vec dst, failing closed on overflow.
+  (def- round-f32v-f16! ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let* ((x (at src i))
+             (_ok (if (f16-range-ok-p x) t
+                    (error "quant-dlrm-pack-from-fp32: f16 qparam overflow (|v| > 65504.0 or non-finite)")))
+             (v (bc/bits-to-f16 (bc/f16-to-bits x)))
+             ((d1 !f32-vec) (put dst i v)))
+        (round-f32v-f16! src (fx+ i 1) n d1))))
+
+  ;; Copies raw-rb bytes of row r from src to dst at byte offset dst-base.
+  (def- copy-row-bytes! ((src u8-vec) (src-base i64) (dst-base i64)
+                         (c i64) (raw-rb i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= c raw-rb)
+      dst
+      (let (((d1 !u8-vec) (put dst (fx+ dst-base c) (at src (fx+ src-base c)))))
+        (copy-row-bytes! src src-base dst-base (fx+ c 1) raw-rb d1))))
+
+  ;; Packs quantized embedding rows and inline trailing little-endian f16 (scale, bias), failing closed on overflow.
+  (def- pack-inline-rows! ((qb u8-vec) (qp f32-vec) (r i64) (nrows i64)
+                           (raw-rb i64) (qpoff i64) (inl-rb i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= r nrows)
+      dst
+      (let* ((sb (fx* r raw-rb))
+             (db (fx* r inl-rb))
+             (sc (at qp (fx* r 2)))
+             (bi (at qp (fx+ (fx* r 2) 1)))
+             (_ok (if (and (f16-range-ok-p sc) (f16-range-ok-p bi)) t
+                    (error "quant-dlrm-pack-from-fp32: inline f16 qparam overflow (|v| > 65504.0 or non-finite)")))
+             ((d1 !u8-vec) (copy-row-bytes! qb sb db 0 raw-rb dst))
+             (sc16 (bc/f16-to-bits sc))
+             (bi16 (bc/f16-to-bits bi))
+             (qp-at (fx+ db qpoff))
+             ((d2 !u8-vec) (put d1 qp-at (fxand sc16 255)))
+             ((d3 !u8-vec) (put d2 (fx+ qp-at 1) (fxand (fxshr sc16 8) 255)))
+             ((d4 !u8-vec) (put d3 (fx+ qp-at 2) (fxand bi16 255)))
+             ((d5 !u8-vec) (put d4 (fx+ qp-at 3) (fxand (fxshr bi16 8) 255))))
+        (pack-inline-rows! qb qp (fx+ r 1) nrows raw-rb qpoff inl-rb d5))))
+
+  ;; Quantizes one MLP stack (weights + biases) in O(N) linear time, failing closed on NaN/Inf or f16 bias overflow.
+  (def- pack-mlp-stack ((prev i64) (dims (list i64)) (ws (list f32-vec)) (bs (list f32-vec))
+                        (bits i64) (f16-bias-p bool) (who str) (acc (list QuantMlpLayer))) -> (list QuantMlpLayer)
+    (cond
+      ((null dims)
+       (if (and (null ws) (null bs)) (reverse acc)
+         (error (cat who ": extra weight/bias tensors provided"))))
+      ((or (null ws) (null bs))
+       (error (cat who ": missing weight/bias tensors")))
+      (t
+       (let* ((n (car dims))
+              (k prev)
+              (wv (car ws))
+              (bv (car bs))
+              (_wl (if (fx= (len wv) (fx* n k)) t
+                     (error (cat who ": weight length mismatch"))))
+              (_bl (if (fx= (len bv) n) t
+                     (error (cat who ": bias length mismatch"))))
+              (_bf
+                (cond
+                  (f16-bias-p
+                   (if (f32v-f16-range-p bv 0 n) t
+                     (error (cat who ": bias exceeds f16 range (|b| > 65504.0) or non-finite"))))
+                  ((f32v-finite-p bv 0 n) t)
+                  (t (error (cat who ": non-finite (NaN/Inf) bias")))))
+              (pk (if (fx= bits 4)
+                    (qmlp/quant-mlp-int4-pack-f32 wv n k)
+                    (qmlp/quant-mlp-int8-pack-f32 wv n k)))
+              (ly (make-quantmlplayer (qmlp/quantmlppack-qbytes pk)
+                                      (qmlp/quantmlppack-qparams pk) bv bits n k)))
+         (pack-mlp-stack n (cdr dims) (cdr ws) (cdr bs) bits f16-bias-p who (cons ly acc))))))
+
+  ;; Quantizes an entire FP32 DLRM-V2 model (embeddings + bottom/top MLPs) in O(N) time.
+  (def quant-dlrm-pack-from-fp32 ((cfg QuantDlrmCfg) (table-rows (list i64)) (emb-f32 f32-vec)
+                                  (bot-ws (list f32-vec)) (bot-bs (list f32-vec))
+                                  (top-ws (list f32-vec)) (top-bs (list f32-vec))) -> QuantDlrmModel
+    (let* ((_ok (check-cfg! "quant-dlrm-pack-from-fp32" cfg))
+           (sr (sum-table-rows table-rows 0 0))
+           (_tr (if (and (eq (car sr) 'ok) (fx= (car (cdr sr)) (quantdlrmcfg-t cfg))) t
+                  (error "quant-dlrm-pack-from-fp32: invalid table-rows")))
+           (nrows (cdr (cdr sr)))
+           (d (quantdlrmcfg-d cfg))
+           (eb (quantdlrmcfg-emb-bits cfg))
+           (eqp (quantdlrmcfg-emb-qp-mode cfg))
+           (mb (quantdlrmcfg-mlp-bits cfg))
+           (_el (if (fx= (len emb-f32) (fx* nrows d)) t
+                  (error "quant-dlrm-pack-from-fp32: emb-f32 length mismatch")))
+           (epk (if (fx= eb 4)
+                  (qtbe/tbe-quant-int4-pack-f32 emb-f32 nrows d)
+                  (qtbe/tbe-quant-int8-pack-f32 emb-f32 nrows d)))
+           (raw-rb (qtbe/tbequantpack-row-bytes epk))
+           (raw-qb (qtbe/tbequantpack-qbytes epk))
+           (raw-qp (qtbe/tbequantpack-qparams epk))
+           (inl-rb (qtbe/tbe-quant-inline-row-bytes eb d))
+           (emb-rb (if (eq eqp 'inline) inl-rb raw-rb))
+           (emb-q
+             (if (eq eqp 'inline)
+               (let (((dst !u8-vec) (u8-vec-make (fx* nrows inl-rb) 0)))
+                 (pack-inline-rows! raw-qb raw-qp 0 nrows raw-rb
+                                    (qtbe/tbe-quant-inline-qp-offset eb d) inl-rb dst))
+               raw-qb))
+           (emb-qp
+             (cond
+               ((eq eqp 'inline) (f32-vec-make 0 0.0))
+               ((eq eqp 'f16)
+                (let (((dst !f32-vec) (f32-vec-make (fx* nrows 2) 0.0)))
+                  (round-f32v-f16! raw-qp 0 (fx* nrows 2) dst)))
+               (t raw-qp)))
+           (f16-b (eq (quantdlrmcfg-act-dt cfg) 'f16))
+           (bot-lys (pack-mlp-stack (quantdlrmcfg-in-dim cfg) (quantdlrmcfg-bot-dims cfg)
+                                    bot-ws bot-bs mb f16-b "quant-dlrm-pack-from-fp32/bot" nil))
+           (idim (quant-dlrm-inter-dim (quantdlrmcfg-t cfg) d))
+           (top-lys (pack-mlp-stack idim (quantdlrmcfg-top-dims cfg)
+                                    top-ws top-bs mb f16-b "quant-dlrm-pack-from-fp32/top" nil))
+           (stats (quant-dlrm-memory-stats cfg nrows)))
+      (make-quantdlrmmodel cfg table-rows nrows emb-rb emb-q emb-qp bot-lys top-lys stats)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Single-File .safetensors v1 Serving Bundle Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs an f32-vec as little-endian IEEE-754 f16 bytes into an affine !u8-vec.
+  (def- pack-f16-bytes! ((src f32-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (let* ((bits (bc/f16-to-bits (at src i)))
+             ((d1 !u8-vec) (put dst (fx* i 2) (fxand bits 255)))
+             ((d2 !u8-vec) (put d1 (fx+ (fx* i 2) 1) (fxand (fxshr bits 8) 255))))
+        (pack-f16-bytes! src (fx+ i 1) n d2))))
+
+  ;; Unpacks little-endian IEEE-754 f16 bytes from raw string into an affine !f32-vec.
+  (def- unpack-f16-bytes! ((raw str) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let* ((off (fx* i 2))
+             (bits (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8)))
+             ((d1 !f32-vec) (put dst i (bc/bits-to-f16 bits))))
+        (unpack-f16-bytes! raw (fx+ i 1) n d1))))
+
+  ;; Copies bytes from a raw binary string into an affine !u8-vec.
+  (def- str-to-u8v! ((raw str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !u8-vec) (put dst i (byte raw i))))
+        (str-to-u8v! raw (fx+ i 1) n d1))))
+
+  ;; Joins an integer list into a comma-separated string.
+  (def- csv-i64 ((xs (list i64))) -> str
+    (string-join (csv-i64-strs xs nil) ","))
+
+  ;; Tail helper converting integers to strings.
+  (def- csv-i64-strs ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (csv-i64-strs (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Builds StEntry list for one MLP stack under prefix ("bot" or "top").
+  (def- encode-mlp-entries ((pfx str) (idx i64) (lys (list QuantMlpLayer))
+                            (acc (list rm/StEntry))) -> (list rm/StEntry)
+    (if (null lys)
+      acc
+      (let* ((ly (car lys))
+             (n (quantmlplayer-n ly))
+             (rb (qmlp/quant-mlp-row-bytes (quantmlplayer-bits ly) (quantmlplayer-k ly)))
+             (base (cat pfx "." (str idx)))
+             (ew (rm/make-stentry (cat base ".w_q") "U8" (list n rb)
+                                  (bc/u8-vec-to-bytes (quantmlplayer-w-q ly))))
+             (eqp (rm/make-stentry (cat base ".qp") "F32" (list n 2)
+                                   (rm/st-pack-f32v (quantmlplayer-qparams ly))))
+             (eb (rm/make-stentry (cat base ".b") "F32" (list n)
+                                  (rm/st-pack-f32v (quantmlplayer-bias ly)))))
+        (encode-mlp-entries pfx (fx+ idx 1) (cdr lys) (cons eb (cons eqp (cons ew acc)))))))
+
+  ;; Validates MLP layer counts, dims, bitwidth, vector lengths, and finiteness/f16-bias range.
+  (def- validate-mlp-layers ((pfx str) (idx i64) (prev i64) (dims (list i64))
+                             (lys (list QuantMlpLayer)) (mb i64) (f16-bias-p bool)) -> (pair sym any)
+    (cond
+      ((and (null dims) (null lys)) (cons 'ok t))
+      ((or (null dims) (null lys))
+       (cons 'err (cat "quant-dlrm-safetensors-encode: " pfx " layer count mismatch")))
+      (t
+       (let* ((n (car dims)) (ly (car lys))
+              (rb (qmlp/quant-mlp-row-bytes mb prev))
+              (base (cat pfx "." (str idx))))
+         (cond
+           ((not (and (fx= (quantmlplayer-bits ly) mb)
+                      (fx= (quantmlplayer-n ly) n)
+                      (fx= (quantmlplayer-k ly) prev)))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: layer metadata mismatch at " base)))
+           ((not (fx= (len (quantmlplayer-w-q ly)) (fx* n rb)))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: w_q length mismatch at " base)))
+           ((not (and (fx= (len (quantmlplayer-qparams ly)) (fx* n 2))
+                      (f32v-finite-p (quantmlplayer-qparams ly) 0 (fx* n 2))))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: invalid qparams at " base)))
+           ((not (fx= (len (quantmlplayer-bias ly)) n))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: bias length mismatch at " base)))
+           ((and f16-bias-p (not (f32v-f16-range-p (quantmlplayer-bias ly) 0 n)))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: bias exceeds f16 range at " base)))
+           ((and (not f16-bias-p) (not (f32v-finite-p (quantmlplayer-bias ly) 0 n)))
+            (cons 'err (cat "quant-dlrm-safetensors-encode: non-finite bias at " base)))
+           (t (validate-mlp-layers pfx (fx+ idx 1) n (cdr dims) (cdr lys) mb f16-bias-p)))))))
+
+  ;; Validates QuantDlrmModel structural invariants before safetensors serialization.
+  (def- validate-model-for-encode ((m QuantDlrmModel)) -> (pair sym any)
+    (let* ((c (quantdlrmmodel-cfg m))
+           (vc (quant-dlrm-cfg-validate c)))
+      (if (not (eq (car vc) 'ok))
+        vc
+        (let* ((sr (sum-table-rows (quantdlrmmodel-table-rows m) 0 0))
+               (nrows (quantdlrmmodel-total-rows m))
+               (eb (quantdlrmcfg-emb-bits c)) (d (quantdlrmcfg-d c))
+               (eqp (quantdlrmcfg-emb-qp-mode c))
+               (exp-erb (if (eq eqp 'inline)
+                          (qtbe/tbe-quant-inline-row-bytes eb d)
+                          (qtbe/tbe-quant-row-bytes eb d)))
+               (f16-b (eq (quantdlrmcfg-act-dt c) 'f16)))
+          (cond
+            ((not (and (eq (car sr) 'ok)
+                       (fx= (car (cdr sr)) (quantdlrmcfg-t c))
+                       (fx= (cdr (cdr sr)) nrows)))
+             (cons 'err "quant-dlrm-safetensors-encode: table_rows / total_rows mismatch"))
+            ((not (fx= (quantdlrmmodel-emb-row-bytes m) exp-erb))
+             (cons 'err "quant-dlrm-safetensors-encode: emb_row_bytes mismatch"))
+            ((not (fx= (len (quantdlrmmodel-emb-q m)) (fx* nrows exp-erb)))
+             (cons 'err "quant-dlrm-safetensors-encode: emb_q length mismatch"))
+            ((and (eq eqp 'inline)
+                  (not (and (fx= (len (quantdlrmmodel-emb-qp m)) 0)
+                            (inline-qp-finite-p (quantdlrmmodel-emb-q m) 0 nrows
+                                                (qtbe/tbe-quant-inline-qp-offset eb d) exp-erb))))
+             (cons 'err "quant-dlrm-safetensors-encode: invalid inline emb qparams"))
+            ((and (eq eqp 'f16)
+                  (not (and (fx= (len (quantdlrmmodel-emb-qp m)) (fx* nrows 2))
+                            (f32v-f16-range-p (quantdlrmmodel-emb-qp m) 0 (fx* nrows 2)))))
+             (cons 'err "quant-dlrm-safetensors-encode: invalid or overflowing f16 emb_qp"))
+            ((and (eq eqp 'f32)
+                  (not (and (fx= (len (quantdlrmmodel-emb-qp m)) (fx* nrows 2))
+                            (f32v-finite-p (quantdlrmmodel-emb-qp m) 0 (fx* nrows 2)))))
+             (cons 'err "quant-dlrm-safetensors-encode: invalid f32 emb_qp"))
+            (t
+             (let ((vb (validate-mlp-layers "bot" 0 (quantdlrmcfg-in-dim c) (quantdlrmcfg-bot-dims c)
+                                            (quantdlrmmodel-bot-layers m) (quantdlrmcfg-mlp-bits c) f16-b)))
+               (if (not (eq (car vb) 'ok))
+                 vb
+                 (validate-mlp-layers "top" 0 (quant-dlrm-inter-dim (quantdlrmcfg-t c) d)
+                                      (quantdlrmcfg-top-dims c) (quantdlrmmodel-top-layers m)
+                                      (quantdlrmcfg-mlp-bits c) f16-b)))))))))
+
+  ;; Encodes a QuantDlrmModel into a single .safetensors v1 binary image, returning (ok . str) or (err . msg).
+  (def quant-dlrm-safetensors-encode ((m QuantDlrmModel)) -> (pair sym any)
+    (let ((vm (validate-model-for-encode m)))
+      (if (not (eq (car vm) 'ok))
+        vm
+        (let* ((c (quantdlrmmodel-cfg m))
+               (nrows (quantdlrmmodel-total-rows m))
+               (erb (quantdlrmmodel-emb-row-bytes m))
+               (eqp (quantdlrmcfg-emb-qp-mode c))
+               (e-emb (rm/make-stentry "emb.q" "U8" (list nrows erb)
+                                       (bc/u8-vec-to-bytes (quantdlrmmodel-emb-q m))))
+               (e-base
+                 (cond
+                   ((eq eqp 'inline) (list e-emb))
+                   ((eq eqp 'f16)
+                    (let* (((buf !u8-vec) (u8-vec-make (fx* nrows 4) 0))
+                           (b16 (pack-f16-bytes! (quantdlrmmodel-emb-qp m) 0 (fx* nrows 2) buf)))
+                      (list e-emb (rm/make-stentry "emb.qp" "F16" (list nrows 2) (bc/u8-vec-to-bytes b16)))))
+                   (t
+                    (list e-emb (rm/make-stentry "emb.qp" "F32" (list nrows 2)
+                                                 (rm/st-pack-f32v (quantdlrmmodel-emb-qp m)))))))
+               (e1 (encode-mlp-entries "bot" 0 (quantdlrmmodel-bot-layers m) e-base))
+               (e2 (encode-mlp-entries "top" 0 (quantdlrmmodel-top-layers m) e1))
+               (meta (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                       "format" "alien_quant_dlrm_v1")
+                       "B" (str (quantdlrmcfg-b c)))
+                       "T" (str (quantdlrmcfg-t c)))
+                       "D" (str (quantdlrmcfg-d c)))
+                       "in_dim" (str (quantdlrmcfg-in-dim c)))
+                       "bot_dims" (csv-i64 (quantdlrmcfg-bot-dims c)))
+                       "top_dims" (csv-i64 (quantdlrmcfg-top-dims c)))
+                       "table_rows" (csv-i64 (quantdlrmmodel-table-rows m)))
+                       "emb_bits" (str (quantdlrmcfg-emb-bits c)))
+                       "emb_qp_mode" (str eqp))
+                       "mlp_bits" (str (quantdlrmcfg-mlp-bits c)))
+                       "act_dt" (str (quantdlrmcfg-act-dt c)))))
+          (rm/st-encode e2 meta)))))
+
+  ;; Parses digits of a canonical unsigned decimal integer string in [1, 2^31-1].
+  (def- parse-pos-digits ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok acc)
+      (let ((ch (byte raw i)))
+        (if (or (fx< ch 48) (fx> ch 57))
+          (cons 'err (cat "invalid integer digit in " raw))
+          (let ((d (fx- ch 48)))
+            (if (fx> acc (fx/ (fx- 2147483647 d) 10))
+              (cons 'err (cat "integer overflow in " raw))
+              (parse-pos-digits raw (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parses a strict canonical unsigned decimal integer string in [1, 2^31-1], returning (ok . n) or (err . msg).
+  (def- parse-pos-i64 ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
+    (cond
+      ((fx= n 0) (cons 'err "empty integer field"))
+      ((fx= (byte raw i) 48) (cons 'err (cat "leading zero in integer field " raw)))
+      (t (parse-pos-digits raw i n acc))))
+
+  ;; Parses a non-empty comma-separated list of positive integers.
+  (def- parse-csv-pos ((raw str)) -> (pair sym any)
+    (if (equal raw "")
+      (cons 'err "empty csv integer list")
+      (parse-csv-go (s/split-char raw 44) nil)))
+
+  ;; Tail helper parsing each CSV token.
+  (def- parse-csv-go ((ps (list str)) (acc (list i64))) -> (pair sym any)
+    (if (null ps)
+      (cons 'ok (reverse acc))
+      (let ((r (parse-pos-i64 (car ps) 0 (len (car ps)) 0)))
+        (if (eq (car r) 'ok) (parse-csv-go (cdr ps) (cons (cdr r) acc)) r))))
+
+  ;; Looks up a required metadata string key or returns (err . msg).
+  (def- need-meta ((meta (map str str)) (k str)) -> (pair sym any)
+    (if (has meta k) (cons 'ok (get meta k))
+      (cons 'err (cat "quant-dlrm-safetensors-decode: missing metadata key " k))))
+
+  ;; Parses emb_qp_mode metadata string into 'f32, 'f16, or 'inline.
+  (def- parse-qp-mode ((v str)) -> (pair sym any)
+    (cond
+      ((equal v "f32") (cons 'ok 'f32))
+      ((equal v "f16") (cons 'ok 'f16))
+      ((equal v "inline") (cons 'ok 'inline))
+      (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad emb_qp_mode " v)))))
+
+  ;; Parses act_dt metadata string into 'bf16 or 'f16.
+  (def- parse-act-dt ((v str)) -> (pair sym any)
+    (cond
+      ((equal v "bf16") (cons 'ok 'bf16))
+      ((equal v "f16") (cons 'ok 'f16))
+      (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad act_dt " v)))))
+
+  ;; Parses and validates QuantDlrmCfg and table_rows from decoded metadata.
+  (def- decode-meta ((meta (map str str))) -> (pair sym any)
+    (let ((fmt (need-meta meta "format")))
+      (cond
+        ((not (eq (car fmt) 'ok)) fmt)
+        ((not (equal (cdr fmt) "alien_quant_dlrm_v1"))
+         (cons 'err (cat "quant-dlrm-safetensors-decode: unsupported format " (str (cdr fmt)))))
+        (t (decode-meta-fields meta)))))
+
+  ;; Parses numeric and enum metadata fields after format verification.
+  (def- decode-meta-fields ((meta (map str str))) -> (pair sym any)
+    (let* ((sb (need-meta meta "B")) (st (need-meta meta "T")) (sd (need-meta meta "D"))
+           (si (need-meta meta "in_dim")) (sbd (need-meta meta "bot_dims"))
+           (std (need-meta meta "top_dims")) (strw (need-meta meta "table_rows"))
+           (seb (need-meta meta "emb_bits")) (seqp (need-meta meta "emb_qp_mode"))
+           (smb (need-meta meta "mlp_bits")) (sadt (need-meta meta "act_dt")))
+      (if (not (and (eq (car sb) 'ok) (eq (car st) 'ok) (eq (car sd) 'ok) (eq (car si) 'ok)
+                    (eq (car sbd) 'ok) (eq (car std) 'ok) (eq (car strw) 'ok)
+                    (eq (car seb) 'ok) (eq (car seqp) 'ok) (eq (car smb) 'ok) (eq (car sadt) 'ok)))
+        (cons 'err "quant-dlrm-safetensors-decode: missing required metadata field")
+        (let* ((pb (parse-pos-i64 (cdr sb) 0 (len (cdr sb)) 0))
+               (pt (parse-pos-i64 (cdr st) 0 (len (cdr st)) 0))
+               (pd (parse-pos-i64 (cdr sd) 0 (len (cdr sd)) 0))
+               (pi (parse-pos-i64 (cdr si) 0 (len (cdr si)) 0))
+               (pbd (parse-csv-pos (cdr sbd)))
+               (ptd (parse-csv-pos (cdr std)))
+               (ptr (parse-csv-pos (cdr strw)))
+               (peb (parse-pos-i64 (cdr seb) 0 (len (cdr seb)) 0))
+               (peqp (parse-qp-mode (cdr seqp)))
+               (pmb (parse-pos-i64 (cdr smb) 0 (len (cdr smb)) 0))
+               (padt (parse-act-dt (cdr sadt))))
+          (if (not (and (eq (car pb) 'ok) (eq (car pt) 'ok) (eq (car pd) 'ok) (eq (car pi) 'ok)
+                        (eq (car pbd) 'ok) (eq (car ptd) 'ok) (eq (car ptr) 'ok)
+                        (eq (car peb) 'ok) (eq (car peqp) 'ok) (eq (car pmb) 'ok) (eq (car padt) 'ok)))
+            (cons 'err "quant-dlrm-safetensors-decode: malformed metadata value")
+            (let* ((cfg (make-quantdlrmcfg (cdr pb) (cdr pt) (cdr pd) (cdr pi)
+                                           (cdr pbd) (cdr ptd) (cdr peb) (cdr peqp) (cdr pmb) (cdr padt)))
+                   (vc (quant-dlrm-cfg-validate cfg))
+                   (sr (sum-table-rows (cdr ptr) 0 0)))
+              (cond
+                ((not (eq (car vc) 'ok)) vc)
+                ((not (eq (car sr) 'ok)) sr)
+                ((not (fx= (car (cdr sr)) (quantdlrmcfg-t cfg)))
+                 (cons 'err "quant-dlrm-safetensors-decode: table_rows length != T"))
+                (t (cons 'ok (list cfg (cdr ptr) (cdr (cdr sr))))))))))))
+
+  ;; Fetches tensor `nm` from decoded StFile and checks exact dtype and shape.
+  (def- need-tensor ((ts (map str rm/StTensor)) (nm str) (dt str) (sh (list i64))) -> (pair sym any)
+    (if (not (has ts nm))
+      (cons 'err (cat "quant-dlrm-safetensors-decode: missing tensor " nm))
+      (let ((t0 (get ts nm)))
+        (cond
+          ((not (equal (rm/sttensor-dtype t0) dt))
+           (cons 'err (cat "quant-dlrm-safetensors-decode: bad dtype for " nm)))
+          ((not (equal (rm/sttensor-shape t0) sh))
+           (cons 'err (cat "quant-dlrm-safetensors-decode: bad shape for " nm)))
+          (t (cons 'ok (rm/sttensor-raw t0)))))))
+
+  ;; Decodes an F32 tensor slice into f32-vec and rejects any non-finite (NaN/Inf) element.
+  (def- decode-finite-f32 ((ts (map str rm/StTensor)) (nm str) (sh (list i64))) -> (pair sym any)
+    (let ((tr (need-tensor ts nm "F32" sh)))
+      (if (not (eq (car tr) 'ok))
+        tr
+        (let ((ur (rm/st-unpack-f32v (cdr tr))))
+          (cond
+            ((not (eq (car ur) 'ok)) ur)
+            ((not (f32v-finite-p (cdr ur) 0 (len (cdr ur))))
+             (cons 'err (cat "quant-dlrm-safetensors-decode: non-finite float in " nm)))
+            (t ur))))))
+
+  ;; Decodes a U8 tensor slice into a freshly copied u8-vec.
+  (def- decode-u8v ((ts (map str rm/StTensor)) (nm str) (sh (list i64))) -> (pair sym any)
+    (let ((tr (need-tensor ts nm "U8" sh)))
+      (if (not (eq (car tr) 'ok))
+        tr
+        (let* ((raw (slice-to-string (cdr tr))) (n (len raw))
+               ((buf !u8-vec) (u8-vec-make n 0)))
+          (cons 'ok (str-to-u8v! raw 0 n buf))))))
+
+  ;; Validates that every inline f16 qparam (scale, bias) in emb-q is finite.
+  (def- inline-qp-finite-p ((qb u8-vec) (r i64) (nrows i64) (qpoff i64) (inl-rb i64)) -> bool
+    (if (fx>= r nrows)
+      t
+      (let* ((at0 (fx+ (fx* r inl-rb) qpoff))
+             (sc16 (fxor (at qb at0) (fxshl (at qb (fx+ at0 1)) 8)))
+             (bi16 (fxor (at qb (fx+ at0 2)) (fxshl (at qb (fx+ at0 3)) 8))))
+        (if (and (f64-finite-p (bc/bits-to-f16 sc16)) (f64-finite-p (bc/bits-to-f16 bi16)))
+          (inline-qp-finite-p qb (fx+ r 1) nrows qpoff inl-rb)
+          nil))))
+
+  ;; Decodes one MLP stack from StTensor map with strict dtype, shape, finiteness, and f16-bias range checks.
+  (def- decode-mlp-stack ((ts (map str rm/StTensor)) (pfx str) (idx i64) (prev i64)
+                          (dims (list i64)) (bits i64) (f16-bias-p bool)
+                          (acc (list QuantMlpLayer))) -> (pair sym any)
+    (if (null dims)
+      (cons 'ok (reverse acc))
+      (let* ((n (car dims)) (k prev)
+             (rb (qmlp/quant-mlp-row-bytes bits k))
+             (base (cat pfx "." (str idx)))
+             (rw (decode-u8v ts (cat base ".w_q") (list n rb)))
+             (rqp (decode-finite-f32 ts (cat base ".qp") (list n 2)))
+             (rbi (decode-finite-f32 ts (cat base ".b") (list n))))
+        (cond
+          ((not (eq (car rw) 'ok)) rw)
+          ((not (eq (car rqp) 'ok)) rqp)
+          ((not (eq (car rbi) 'ok)) rbi)
+          ((and f16-bias-p (not (f32v-f16-range-p (cdr rbi) 0 n)))
+           (cons 'err (cat "quant-dlrm-safetensors-decode: bias exceeds f16 range in " base ".b")))
+          (t (decode-mlp-stack ts pfx (fx+ idx 1) n (cdr dims) bits f16-bias-p
+                               (cons (make-quantmlplayer (cdr rw) (cdr rqp) (cdr rbi) bits n k) acc)))))))
+
+  ;; Decodes embedding qparams ('f32, 'f16, or 'inline) and checks finiteness.
+  (def- decode-emb-qp ((ts (map str rm/StTensor)) (eqp sym) (nrows i64)
+                       (eb i64) (d i64) (emb-q u8-vec)) -> (pair sym any)
+    (cond
+      ((eq eqp 'inline)
+       (if (inline-qp-finite-p emb-q 0 nrows (qtbe/tbe-quant-inline-qp-offset eb d)
+                               (qtbe/tbe-quant-inline-row-bytes eb d))
+         (cons 'ok (f32-vec-make 0 0.0))
+         (cons 'err "quant-dlrm-safetensors-decode: non-finite inline f16 qparams")))
+      ((eq eqp 'f16)
+       (let ((tr (need-tensor ts "emb.qp" "F16" (list nrows 2))))
+         (if (not (eq (car tr) 'ok))
+           tr
+           (let* (((buf !f32-vec) (f32-vec-make (fx* nrows 2) 0.0))
+                  (v (unpack-f16-bytes! (slice-to-string (cdr tr)) 0 (fx* nrows 2) buf)))
+             (if (f32v-finite-p v 0 (len v))
+               (cons 'ok v)
+               (cons 'err "quant-dlrm-safetensors-decode: non-finite f16 qparams"))))))
+      (t (decode-finite-f32 ts "emb.qp" (list nrows 2)))))
+
+  ;; Decodes and strictly validates a .safetensors v1 bundle; never throws, always returns (ok/err . val).
+  (def quant-dlrm-safetensors-decode ((img str)) -> (pair sym any)
+    (let ((sr (rm/st-decode img)))
+      (if (not (eq (car sr) 'ok))
+        sr
+        (let* ((sf (cdr sr))
+               (mr0 (decode-meta (rm/stfile-metadata sf))))
+          (if (not (eq (car mr0) 'ok))
+            mr0
+            (let* ((meta-v (cdr mr0))
+                   (cfg (at meta-v 0)) (trows (at meta-v 1)) (nrows (at meta-v 2))
+                   (ts (rm/stfile-tensors sf))
+                   (eqp (quantdlrmcfg-emb-qp-mode cfg))
+                   (eb (quantdlrmcfg-emb-bits cfg))
+                   (d (quantdlrmcfg-d cfg))
+                   (mb (quantdlrmcfg-mlp-bits cfg))
+                   (expected-n (fx+ (if (eq eqp 'inline) 1 2)
+                                    (fx* 3 (fx+ (length (quantdlrmcfg-bot-dims cfg))
+                                                (length (quantdlrmcfg-top-dims cfg))))))
+                   (erb (if (eq eqp 'inline)
+                          (qtbe/tbe-quant-inline-row-bytes eb d)
+                          (qtbe/tbe-quant-row-bytes eb d))))
+              (if (not (fx= (length (rm/stfile-keys sf)) expected-n))
+                (cons 'err "quant-dlrm-safetensors-decode: unexpected tensor count")
+                (let* ((f16-b (eq (quantdlrmcfg-act-dt cfg) 'f16))
+                       (req (decode-u8v ts "emb.q" (list nrows erb)))
+                       (rbot (decode-mlp-stack ts "bot" 0 (quantdlrmcfg-in-dim cfg)
+                                               (quantdlrmcfg-bot-dims cfg) mb f16-b nil))
+                       (rtop (decode-mlp-stack ts "top" 0 (quant-dlrm-inter-dim (quantdlrmcfg-t cfg) d)
+                                               (quantdlrmcfg-top-dims cfg) mb f16-b nil)))
+                  (cond
+                    ((not (eq (car req) 'ok)) req)
+                    ((not (eq (car rbot) 'ok)) rbot)
+                    ((not (eq (car rtop) 'ok)) rtop)
+                    (t
+                     (let ((reqp (decode-emb-qp ts eqp nrows eb d (cdr req))))
+                       (if (not (eq (car reqp) 'ok))
+                         reqp
+                         (cons 'ok (make-quantdlrmmodel cfg trows nrows erb (cdr req) (cdr reqp)
+                                                        (cdr rbot) (cdr rtop)
+                                                        (quant-dlrm-memory-stats cfg nrows)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Fused End-to-End Serving Kernel Catalog & PLAN_CREATE Builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the exact 3 deduplicated PTX kernels required by cfg targeting arch.
+  (def quant-dlrm-serve-kernels-for ((arch str) (cfg QuantDlrmCfg)) -> (list QuantDlrmKSpec)
+    (let* ((_ok (check-cfg! "quant-dlrm-serve-kernels-for" cfg))
+           (b (quantdlrmcfg-b cfg)) (nt (quantdlrmcfg-t cfg)) (d (quantdlrmcfg-d cfg))
+           (adt (quantdlrmcfg-act-dt cfg))
+           (tbe-cfg (qtbe/make-tbequantcfg (quantdlrmcfg-emb-bits cfg) 'f32 'sum nil nt b 1 0 d))
+           (tk (car (qtbe/tbe-quant-fwd-kernels-for-qp arch tbe-cfg (quantdlrmcfg-emb-qp-mode cfg))))
+           (mlp-cfg (qmlp/make-quantmlpcfg (quantdlrmcfg-mlp-bits cfg) adt 'relu t nil
+                                           b (car (quantdlrmcfg-bot-dims cfg)) (quantdlrmcfg-in-dim cfg)))
+           (mk (car (qmlp/quant-mlp-kernels-for arch mlp-cfg)))
+           (iname (dlrm/dlrm-dot-interact-concat-name adt 'f32 adt))
+           (iptx (dlrm/dlrm-dot-interact-concat-ptx adt 'f32 adt)))
+      (list (make-quantdlrmkspec (qtbe/tbequantkspec-name tk) (qtbe/tbequantkspec-ptx tk)
+                                 (qtbe/tbequantkspec-threads tk))
+            (make-quantdlrmkspec (qmlp/quantmlpkspec-name mk) (qmlp/quantmlpkspec-ptx mk)
+                                 (qmlp/quantmlpkspec-threads mk))
+            (make-quantdlrmkspec iname iptx (dlrm/dlrm-dot-interact-concat-threads)))))
+
+  ;; Builds indexed MLP input keys ("<pfx>.<i>.w_q", "<pfx>.<i>.qp", "<pfx>.<i>.b").
+  (def- mlp-keys-go ((pfx str) (idx i64) (dims (list i64))) -> (list str)
+    (if (null dims)
+      nil
+      (let ((base (cat pfx "." (str idx))))
+        (append (list (cat base ".w_q") (cat base ".qp") (cat base ".b"))
+                (mlp-keys-go pfx (fx+ idx 1) (cdr dims))))))
+
+  ;; Ordered input reference keys expected by quant-dlrm-serve-plan-build.
+  (def quant-dlrm-serve-input-keys ((cfg QuantDlrmCfg)) -> (list str)
+    (let* ((_ok (check-cfg! "quant-dlrm-serve-input-keys" cfg))
+           (sparse (if (eq (quantdlrmcfg-emb-qp-mode cfg) 'inline)
+                     (list "emb_q" "indices" "offsets" "table_row_offsets")
+                     (list "emb_q" "emb_qp" "indices" "offsets" "table_row_offsets"))))
+      (append (cons "x" sparse)
+              (mlp-keys-go "bot" 0 (quantdlrmcfg-bot-dims cfg))
+              (mlp-keys-go "top" 0 (quantdlrmcfg-top-dims cfg)))))
+
+  ;; Formats read tensor arg for PLAN_CREATE KLAUNCH.
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+
+  ;; Formats write tensor arg for PLAN_CREATE KLAUNCH.
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  ;; Formats u32 scalar arg for PLAN_CREATE KLAUNCH.
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  ;; Emits a chained quantized MLP stack into Mpe, returning (mpe . final-out-reg).
+  (def- emit-qmlp-stack ((p mr/Mpe) (cfg QuantDlrmCfg) (pfx str) (idx i64) (prev-k i64)
+                         (dims (list i64)) (final-act sym) (rx str) (last-reg i64)
+                         (refs (map str str)) (kids (map str i64))) -> (pair mr/Mpe i64)
+    (if (null dims)
+      (cons p last-reg)
+      (let* ((n (car dims)) (last-p (null (cdr dims)))
+             (act (if last-p final-act 'relu))
+             (b (quantdlrmcfg-b cfg)) (adt (quantdlrmcfg-act-dt cfg))
+             (mb (quantdlrmcfg-mlp-bits cfg))
+             (lc (qmlp/make-quantmlpcfg mb adt act t nil b n prev-k))
+             (base (cat pfx "." (str idx)))
+             (rw (mr/pe-ref-of "quant-dlrm-plan" refs (cat base ".w_q")))
+             (rqp (mr/pe-ref-of "quant-dlrm-plan" refs (cat base ".qp")))
+             (rb (mr/pe-ref-of "quant-dlrm-plan" refs (cat base ".b")))
+             (p1 (mr/pe-alloc p adt (fx* b n) nil))
+             (out-r (mr/pe-last-reg p1))
+             (args (list (rd adt rx) (rd 'u8 rw) (rd 'f32 rqp) (rd adt rb) (rd adt rx)
+                         (wr adt (mr/pe-rref out-r))
+                         (u32a b) (u32a n) (u32a prev-k)
+                         (u32a (qmlp/quant-mlp-act-code act))
+                         (u32a (qmlp/quant-mlp-flags t nil))))
+             (p2 (mr/pe-klaunch "quant-dlrm-plan" p1 kids (qmlp/quant-mlp-kernel-name lc)
+                                (qmlp/quant-mlp-grid adt b n) 128 args)))
+        (emit-qmlp-stack p2 cfg pfx (fx+ idx 1) n (cdr dims) final-act
+                         (mr/pe-rref out-r) out-r refs kids))))
+
+  ;; Emits quantized TBE lookup (+ [T,B,D]->[B,T,D] COPY_STRIDED when T>1 and B>1).
+  (def- emit-qtbe-stage ((p mr/Mpe) (cfg QuantDlrmCfg) (total-rows i64) (total-nnz i64)
+                         (refs (map str str)) (kids (map str i64))) -> (pair mr/Mpe i64)
+    (let* ((b (quantdlrmcfg-b cfg)) (nt (quantdlrmcfg-t cfg)) (d (quantdlrmcfg-d cfg))
+           (eb (quantdlrmcfg-emb-bits cfg)) (eqp (quantdlrmcfg-emb-qp-mode cfg))
+           (rw (mr/pe-ref-of "quant-dlrm-plan" refs "emb_q"))
+           (ri (mr/pe-ref-of "quant-dlrm-plan" refs "indices"))
+           (ro (mr/pe-ref-of "quant-dlrm-plan" refs "offsets"))
+           (rt (mr/pe-ref-of "quant-dlrm-plan" refs "table_row_offsets"))
+           (tot (fx* (fx* nt b) d))
+           (p1 (mr/pe-alloc p 'f32 tot nil))
+           (tbe-r (mr/pe-last-reg p1))
+           (idx-args (list (rd 'i32 ri) (rd 'i32 ro) (rd 'i32 rt)))
+           (base-args (if (eq eqp 'inline)
+                        (cons (rd 'u8 rw) idx-args)
+                        (cons (rd 'u8 rw)
+                              (cons (rd eqp (mr/pe-ref-of "quant-dlrm-plan" refs "emb_qp")) idx-args))))
+           (all-args (append base-args
+                             (list (wr 'f32 (mr/pe-rref tbe-r))
+                                   (u32a nt) (u32a b) (u32a d) (u32a total-rows) (u32a total-nnz))))
+           (p2 (mr/pe-klaunch "quant-dlrm-plan" p1 kids
+                              (qtbe/tbe-quant-fwd-name-for eb 'f32 'sum nil eqp)
+                              (qtbe/tbe-quant-grid eb nt b) 256 all-args)))
+      (if (and (fx> nt 1) (fx> b 1))
+        (let* ((bd (fx* b d)) (td (fx* nt d))
+               (line (cat "COPY_STRIDED " (mr/pe-rref tbe-r) " 3 0 "
+                          (str b) "," (str nt) "," (str d) " "
+                          (str d) "," (str bd) ",1 " (str tot) " 0 "
+                          (str td) "," (str d) ",1"))
+               (p3 (mr/pe-emit p2 line)))
+          (cons p3 (mr/pe-last-reg p3)))
+        (cons p2 tbe-r))))
+
+  ;; Builds ONE CUDA-Graph-capturable PLAN_CREATE serving plan for end-to-end quantized DLRM-V2.
+  (def quant-dlrm-serve-plan-build ((cfg QuantDlrmCfg) (total-rows i64) (total-nnz i64)
+                                    (refs (map str str)) (kids (map str i64))) -> QuantDlrmPlan
+    (let* ((_ok (check-cfg! "quant-dlrm-serve-plan-build" cfg))
+           (_nr (if (and (fx>= total-rows 1) (fx<= total-rows 2147483647)) t
+                  (error "quant-dlrm-serve-plan-build: invalid total-rows")))
+           (_nz (if (and (fx>= total-nnz 0) (fx<= total-nnz 2147483647)) t
+                  (error "quant-dlrm-serve-plan-build: invalid total-nnz")))
+           (b (quantdlrmcfg-b cfg)) (nt (quantdlrmcfg-t cfg)) (d (quantdlrmcfg-d cfg))
+           (adt (quantdlrmcfg-act-dt cfg))
+           (idim (quant-dlrm-inter-dim nt d))
+           (rx (mr/pe-ref-of "quant-dlrm-plan" refs "x"))
+           ;; 1. Bottom MLP chain -> [B, D] in act_dt
+           (bot-pr (emit-qmlp-stack (mr/make-mpe nil 0) cfg "bot" 0 (quantdlrmcfg-in-dim cfg)
+                                    (quantdlrmcfg-bot-dims cfg) 'relu rx -1 refs kids))
+           (p1 (car bot-pr)) (bot-r (cdr bot-pr))
+           ;; 2. Quantized TBE lookup (+ [T,B,D]->[B,T,D] transpose when needed) -> [B, T, D] f32
+           (tbe-pr (emit-qtbe-stage p1 cfg total-rows total-nnz refs kids))
+           (p2 (car tbe-pr)) (embs-r (cdr tbe-pr))
+           ;; 3. 16-bit Tensor Core Dot-Interaction + Concat -> [B, idim] in act_dt
+           (p3 (mr/pe-alloc p2 adt (fx* b idim) nil))
+           (inter-r (mr/pe-last-reg p3))
+           (p4 (mr/pe-klaunch "quant-dlrm-plan" p3 kids
+                              (dlrm/dlrm-dot-interact-concat-name adt 'f32 adt)
+                              (dlrm/dlrm-dot-interact-concat-grid b)
+                              (dlrm/dlrm-dot-interact-concat-threads)
+                              (list (rd adt (mr/pe-rref bot-r))
+                                    (rd 'f32 (mr/pe-rref embs-r))
+                                    (wr adt (mr/pe-rref inter-r))
+                                    (u32a b) (u32a nt) (u32a d) (u32a idim))))
+           ;; 4. Top MLP chain -> [B, last(top_dims)] in act_dt
+           (top-pr (emit-qmlp-stack p4 cfg "top" 0 idim (quantdlrmcfg-top-dims cfg)
+                                    'none (mr/pe-rref inter-r) inter-r refs kids))
+           (p5 (car top-pr)) (out-r (cdr top-pr))
+           (regs (put (put (put (put (map) "bottom" bot-r) "embs" embs-r)
+                           "inter" inter-r) "logits" out-r)))
+      (make-quantdlrmplan (reverse (mr/mpe-rev p5)) (list out-r) (list "logits")
+                          regs (quant-dlrm-serve-input-keys cfg))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Exact CPU FP64 Dequantized-Weight Reference
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads one quantized integer element q in [0, 15] or [0, 255] at (row, col).
+  (def- read-q-elem ((qb u8-vec) (row-base i64) (col i64) (bits i64)) -> f64
+    (if (fx= bits 4)
+      (let ((bv (at qb (fx+ row-base (fxshr col 1)))))
+        (f64 (if (fx= (fxand col 1) 1) (fxand (fxshr bv 4) 15) (fxand bv 15))))
+      (f64 (at qb (fx+ row-base col)))))
+
+  ;; Inner dot product of x[m, 0..k) with dequantized W[j, 0..k) in FP64.
+  (def- mlp-dot-f64 ((x f64-vec) (xb i64) (wq u8-vec) (wb i64) (bits i64)
+                     (sc f64) (zb f64) (c i64) (k i64) (acc f64)) -> f64
+    (if (fx>= c k)
+      acc
+      (let ((w (f64+ (f64* (read-q-elem wq wb c bits) sc) zb)))
+        (mlp-dot-f64 x xb wq wb bits sc zb (fx+ c 1) k (f64+ acc (f64* (at x (fx+ xb c)) w))))))
+
+  ;; Rounds a scalar f64 through the active 16-bit activation dtype ('bf16 or 'f16).
+  (def- round-act-dt ((adt sym) (v f64)) -> f64
+    (if (eq adt 'bf16)
+      (bc/bits-to-bf16 (bc/bf16-to-bits v))
+      (bc/bits-to-f16 (bc/f16-to-bits v))))
+
+  ;; Evaluates one quantized MLP layer in FP64 across [0, B) x [0, N) with bias rounded to act_dt.
+  (def- eval-mlp-layer! ((x f64-vec) (ly QuantMlpLayer) (b i64) (adt sym) (relu-p bool)
+                         (m i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (let ((n (quantmlplayer-n ly)) (k (quantmlplayer-k ly)))
+      (cond
+        ((fx>= m b) out)
+        ((fx>= j n) (eval-mlp-layer! x ly b adt relu-p (fx+ m 1) 0 out))
+        (t
+         (let* ((bits (quantmlplayer-bits ly))
+                (rb (qmlp/quant-mlp-row-bytes bits k))
+                (qp (quantmlplayer-qparams ly))
+                (sc (at qp (fx* j 2)))
+                (zb (at qp (fx+ (fx* j 2) 1)))
+                (bj (round-act-dt adt (at (quantmlplayer-bias ly) j)))
+                (raw (f64+ bj
+                           (mlp-dot-f64 x (fx* m k) (quantmlplayer-w-q ly) (fx* j rb) bits sc zb 0 k 0.0)))
+                (val (if (and relu-p (f64< raw 0.0)) 0.0 raw))
+                ((o1 !f64-vec) (put out (fx+ (fx* m n) j) val)))
+           (eval-mlp-layer! x ly b adt relu-p m (fx+ j 1) o1))))))
+
+  ;; Evaluates a chain of quantized MLP layers in FP64.
+  (def- eval-mlp-chain ((cur f64-vec) (lys (list QuantMlpLayer)) (b i64)
+                        (adt sym) (final-relu bool)) -> f64-vec
+    (if (null lys)
+      cur
+      (let* ((ly (car lys))
+             (relu-p (or (not (null (cdr lys))) final-relu))
+             ((buf !f64-vec) (f64-vec-make (fx* b (quantmlplayer-n ly)) 0.0))
+             (nxt (eval-mlp-layer! cur ly b adt relu-p 0 0 buf)))
+        (eval-mlp-chain nxt (cdr lys) b adt final-relu))))
+
+  ;; Converts f32-vec to f64-vec in-place, failing closed on any non-finite (NaN/Inf) input.
+  (def- f32v-to-f64v! ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let ((v (at src i)))
+        (if (f64= (f64- v v) 0.0)
+          (let (((d1 !f64-vec) (put dst i v)))
+            (f32v-to-f64v! src (fx+ i 1) n d1))
+          (error "quant-dlrm-cpu-fp64-ref: non-finite x-f32")))))
+
+  ;; Reads (scale . bias) for embedding row r from either emb-qp or inline emb-q bytes.
+  (def- read-emb-qp ((m QuantDlrmModel) (r i64)) -> (pair f64 f64)
+    (let ((c (quantdlrmmodel-cfg m)))
+      (if (eq (quantdlrmcfg-emb-qp-mode c) 'inline)
+        (let* ((qb (quantdlrmmodel-emb-q m))
+               (at0 (fx+ (fx* r (quantdlrmmodel-emb-row-bytes m))
+                         (qtbe/tbe-quant-inline-qp-offset (quantdlrmcfg-emb-bits c) (quantdlrmcfg-d c))))
+               (sc16 (fxor (at qb at0) (fxshl (at qb (fx+ at0 1)) 8)))
+               (bi16 (fxor (at qb (fx+ at0 2)) (fxshl (at qb (fx+ at0 3)) 8))))
+          (cons (bc/bits-to-f16 sc16) (bc/bits-to-f16 bi16)))
+        (let ((qp (quantdlrmmodel-emb-qp m)))
+          (cons (at qp (fx* r 2)) (at qp (fx+ (fx* r 2) 1)))))))
+
+  ;; Accumulates one quantized embedding row into embs[dst-base + 0..D).
+  (def- add-emb-row! ((m QuantDlrmModel) (row i64) (dst-base i64) (c i64) (d i64)
+                      (sc f64) (bi f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c d)
+      out
+      (let* ((rb (quantdlrmmodel-emb-row-bytes m))
+             (qv (read-q-elem (quantdlrmmodel-emb-q m) (fx* row rb) c (quantdlrmcfg-emb-bits (quantdlrmmodel-cfg m))))
+             (v (f64+ (f64* qv sc) bi))
+             (idx (fx+ dst-base c))
+             ((o1 !f64-vec) (put out idx (f64+ (at out idx) v))))
+        (add-emb-row! m row dst-base (fx+ c 1) d sc bi o1))))
+
+  ;; Validates that every table_row_offsets[t] fits [0, total_rows - table_rows[t]].
+  (def- check-table-offsets! ((toffs i32-vec) (trows i64-vec) (t0 i64) (nt i64) (nrows i64)) -> bool
+    (if (fx>= t0 nt)
+      t
+      (let ((to (at toffs t0)) (tr (at trows t0)))
+        (if (or (fx< to 0) (fx> to (fx- nrows tr)))
+          (error (cat "quant-dlrm-cpu-fp64-ref: table_row_offsets out of bounds at table " (str t0)))
+          (check-table-offsets! toffs trows (fx+ t0 1) nt nrows)))))
+
+  ;; Pools validated indices [k, en) for bag (b, t) into embs[b, t, 0..D) in FP64.
+  (def- eval-tbe-bag! ((m QuantDlrmModel) (indices i32-vec) (toff i64) (trows-t i64) (k i64) (en i64)
+                       (dst-base i64) (d i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k en)
+      out
+      (let* ((lidx (at indices k))
+             (_ok (if (and (fx>= lidx 0) (fx< lidx trows-t)) t
+                    (error (cat "quant-dlrm-cpu-fp64-ref: index out of table bounds at " (str k)))))
+             (row (fx+ toff lidx))
+             (sb (read-emb-qp m row))
+             ((o1 !f64-vec) (add-emb-row! m row dst-base 0 d (car sb) (cdr sb) out)))
+        (eval-tbe-bag! m indices toff trows-t (fx+ k 1) en dst-base d o1))))
+
+  ;; Evaluates quantized multi-table TBE lookup into [B, T, D] f64-vec with strict offset/index checks.
+  (def- eval-tbe-all! ((m QuantDlrmModel) (indices i32-vec) (offsets i32-vec) (toffs i32-vec)
+                       (trows i64-vec) (nnz i64) (t0 i64) (b0 i64) (out !f64-vec)) -> !f64-vec
+    (let* ((c (quantdlrmmodel-cfg m)) (nt (quantdlrmcfg-t c)) (b (quantdlrmcfg-b c)) (d (quantdlrmcfg-d c)))
+      (cond
+        ((fx>= t0 nt) out)
+        ((fx>= b0 b) (eval-tbe-all! m indices offsets toffs trows nnz (fx+ t0 1) 0 out))
+        (t
+         (let* ((bag (fx+ (fx* t0 b) b0))
+                (st (at offsets bag)) (en (at offsets (fx+ bag 1)))
+                (_ok (if (and (fx>= st 0) (fx>= en st) (fx<= en nnz)) t
+                       (error (cat "quant-dlrm-cpu-fp64-ref: invalid bag offsets at bag " (str bag)))))
+                (dst-base (fx* (fx+ (fx* b0 nt) t0) d))
+                ((o1 !f64-vec) (eval-tbe-bag! m indices (at toffs t0) (at trows t0) st en dst-base d out)))
+           (eval-tbe-all! m indices offsets toffs trows nnz t0 (fx+ b0 1) o1))))))
+
+  ;; Computes FP64 dot product between two vectors at bases a0 and b0 of length d.
+  (def- vec-dot-f64 ((va f64-vec) (a0 i64) (vb f64-vec) (b0 i64) (c i64) (d i64) (acc f64)) -> f64
+    (if (fx>= c d) acc
+      (vec-dot-f64 va a0 vb b0 (fx+ c 1) d (f64+ acc (f64* (at va (fx+ a0 c)) (at vb (fx+ b0 c)))))))
+
+  ;; Copies bot[b0, 0..D) into inter[b0, 0..D).
+  (def- copy-dense-row! ((bot f64-vec) (src i64) (dst i64) (c i64) (d i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c d) out
+      (let (((o1 !f64-vec) (put out (fx+ dst c) (at bot (fx+ src c)))))
+        (copy-dense-row! bot src dst (fx+ c 1) d o1))))
+
+  ;; Fills strictly upper-triangular dot products for batch row b0 into inter[b0, D..D+P).
+  (def- eval-pairs-row! ((bot f64-vec) (embs f64-vec) (b0 i64) (nt i64) (d i64) (idim i64)
+                         (r i64) (c i64) (pidx i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= r nt) out)
+      ((fx> c nt) (eval-pairs-row! bot embs b0 nt d idim (fx+ r 1) (fx+ r 2) pidx out))
+      (t
+       (let* ((ebase (fx* (fx* b0 nt) d))
+              (va (if (fx= r 0) bot embs))
+              (a0 (if (fx= r 0) (fx* b0 d) (fx+ ebase (fx* (fx- r 1) d))))
+              (b-off (fx+ ebase (fx* (fx- c 1) d)))
+              (dot (vec-dot-f64 va a0 embs b-off 0 d 0.0))
+              ((o1 !f64-vec) (put out (fx+ (fx+ (fx* b0 idim) d) pidx) dot)))
+         (eval-pairs-row! bot embs b0 nt d idim r (fx+ c 1) (fx+ pidx 1) o1)))))
+
+  ;; Evaluates dot-interact + concat across all batch rows [0, B).
+  (def- eval-inter-all! ((bot f64-vec) (embs f64-vec) (b0 i64) (b i64) (nt i64) (d i64)
+                         (idim i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= b0 b)
+      out
+      (let* (((o1 !f64-vec) (copy-dense-row! bot (fx* b0 d) (fx* b0 idim) 0 d out))
+             ((o2 !f64-vec) (eval-pairs-row! bot embs b0 nt d idim 0 1 0 o1)))
+        (eval-inter-all! bot embs (fx+ b0 1) b nt d idim o2))))
+
+  ;; O(L) structural check on MLP layer counts, dims, bitwidth, and backing vector lengths.
+  (def- check-mlp-struct! ((who str) (prev i64) (dims (list i64)) (lys (list QuantMlpLayer)) (mb i64)) -> bool
+    (cond
+      ((and (null dims) (null lys)) t)
+      ((or (null dims) (null lys)) (error (cat who ": MLP layer count mismatch")))
+      (t
+       (let* ((n (car dims)) (ly (car lys)) (rb (qmlp/quant-mlp-row-bytes mb prev)))
+         (if (and (fx= (quantmlplayer-bits ly) mb) (fx= (quantmlplayer-n ly) n)
+                  (fx= (quantmlplayer-k ly) prev) (fx= (len (quantmlplayer-w-q ly)) (fx* n rb))
+                  (fx= (len (quantmlplayer-qparams ly)) (fx* n 2)) (fx= (len (quantmlplayer-bias ly)) n))
+           (check-mlp-struct! who n (cdr dims) (cdr lys) mb)
+           (error (cat who ": MLP layer shape/length mismatch")))))))
+
+  ;; O(T + L) structural check on QuantDlrmModel backing buffers before CPU reference evaluation.
+  (def- check-model-struct! ((m QuantDlrmModel) (c QuantDlrmCfg) (nt i64)) -> bool
+    (let* ((nrows (quantdlrmmodel-total-rows m))
+           (eb (quantdlrmcfg-emb-bits c)) (d (quantdlrmcfg-d c))
+           (eqp (quantdlrmcfg-emb-qp-mode c)) (mb (quantdlrmcfg-mlp-bits c))
+           (exp-erb (if (eq eqp 'inline)
+                      (qtbe/tbe-quant-inline-row-bytes eb d)
+                      (qtbe/tbe-quant-row-bytes eb d)))
+           (exp-qpl (if (eq eqp 'inline) 0 (fx* nrows 2))))
+      (cond
+        ((not (fx= (quantdlrmmodel-emb-row-bytes m) exp-erb))
+         (error "quant-dlrm-cpu-fp64-ref: emb_row_bytes mismatch"))
+        ((not (fx= (len (quantdlrmmodel-emb-q m)) (fx* nrows exp-erb)))
+         (error "quant-dlrm-cpu-fp64-ref: emb_q length mismatch"))
+        ((not (fx= (len (quantdlrmmodel-emb-qp m)) exp-qpl))
+         (error "quant-dlrm-cpu-fp64-ref: emb_qp length mismatch"))
+        (t
+         (check-mlp-struct! "quant-dlrm-cpu-fp64-ref/bot" (quantdlrmcfg-in-dim c)
+                            (quantdlrmcfg-bot-dims c) (quantdlrmmodel-bot-layers m) mb)
+         (check-mlp-struct! "quant-dlrm-cpu-fp64-ref/top" (quant-dlrm-inter-dim nt d)
+                            (quantdlrmcfg-top-dims c) (quantdlrmmodel-top-layers m) mb)))))
+
+  ;; Copies positive table-rows into !i64-vec while checking count == nt and sum == nrows.
+  (def- fill-check-trows! ((rs (list i64)) (i i64) (nt i64) (acc i64) (nrows i64) (dst !i64-vec)) -> !i64-vec
+    (cond
+      ((null rs)
+       (if (and (fx= i nt) (fx= acc nrows)) dst
+         (error "quant-dlrm-cpu-fp64-ref: table_rows / total_rows mismatch")))
+      ((or (fx>= i nt) (fx<= (car rs) 0) (fx> (car rs) (fx- 2147483647 acc)))
+       (error "quant-dlrm-cpu-fp64-ref: invalid table_rows"))
+      (t
+       (let (((d1 !i64-vec) (put dst i (car rs))))
+         (fill-check-trows! (cdr rs) (fx+ i 1) nt (fx+ acc (car rs)) nrows d1)))))
+
+  ;; Exact CPU FP64 dequantized-weight reference for end-to-end quantized DLRM-V2 serving.
+  (def quant-dlrm-cpu-fp64-ref ((m QuantDlrmModel) (x-f32 f32-vec) (indices i32-vec)
+                                (offsets i32-vec) (table-row-offsets i32-vec)) -> f64-vec
+    (let* ((c (quantdlrmmodel-cfg m))
+           (_ok (check-cfg! "quant-dlrm-cpu-fp64-ref" c))
+           (b (quantdlrmcfg-b c)) (nt (quantdlrmcfg-t c)) (d (quantdlrmcfg-d c))
+           (din (quantdlrmcfg-in-dim c)) (xn (fx* b din))
+           (nrows (quantdlrmmodel-total-rows m))
+           (_xl (if (fx= (len x-f32) xn) t (error "quant-dlrm-cpu-fp64-ref: x-f32 length mismatch")))
+           (_ol (if (fx= (len offsets) (fx+ (fx* nt b) 1)) t
+                  (error "quant-dlrm-cpu-fp64-ref: offsets length mismatch")))
+           (_tl (if (fx= (len table-row-offsets) nt) t
+                  (error "quant-dlrm-cpu-fp64-ref: table-row-offsets length mismatch")))
+           ((tr0 !i64-vec) (i64-vec-make nt 0))
+           (trows (fill-check-trows! (quantdlrmmodel-table-rows m) 0 nt 0 nrows tr0))
+           (_ms (check-model-struct! m c nt))
+           (_to (check-table-offsets! table-row-offsets trows 0 nt nrows))
+           (idim (quant-dlrm-inter-dim nt d))
+           (adt (quantdlrmcfg-act-dt c))
+           ((x0 !f64-vec) (f64-vec-make xn 0.0))
+           (x64 (f32v-to-f64v! x-f32 0 xn x0))
+           (bot (eval-mlp-chain x64 (quantdlrmmodel-bot-layers m) b adt t))
+           ((e0 !f64-vec) (f64-vec-make (fx* (fx* b nt) d) 0.0))
+           (embs (eval-tbe-all! m indices offsets table-row-offsets trows (len indices) 0 0 e0))
+           ((i0 !f64-vec) (f64-vec-make (fx* b idim) 0.0))
+           (inter (eval-inter-all! bot embs 0 b nt d idim i0)))
+      (eval-mlp-chain inter (quantdlrmmodel-top-layers m) b adt nil))))

@@ -1,0 +1,114 @@
+// [Alien pure view (js) | 1 fns, 0 structs | 1 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
+
+/** Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test. */
+/** @caps (!io !fs !exec !try) @returns {bigint} */
+function xaCliMain() {
+  const argv = sysArgv();
+  const argv0 = al_list_head_or(argv, "");
+  const args = ((argv === null) ? null : tail(argv));
+  if ((args === null)) {
+    return xarErr("no script given (use --help for usage)", 2n);
+  } else {
+    return xarLetOkWith(
+      e(xarErr(e, 2n)),
+      (opts(xarParseArgsLoop(args, xarDefaultOpts())))(),
+      (al_truthy(al_map_get_or(opts, "help", null)) ? xarPrintHelp() : (al_truthy(al_map_get_or(opts, "self-test", null)) ? (() => {
+        const selfExe = xarRealSelfExe(argv0);
+        const selfDir = (al_truthy(xarAbsPathP(selfExe)) ? xarDirname(selfExe) : "");
+        const mnts = xarLoadMountinfo();
+        return xarRunSelfTest(opts, selfExe, selfDir, mnts);
+      })() : ((al_truthy(al_map_get_or(opts, "strict-types", null)) &&
+        al_truthy(al_map_get_or(opts, "no-typecheck", null))) ? xarErr("--strict-types cannot be combined with --no-typecheck", 2n) : ((al_truthy(al_map_get_or(opts, "build-only", null)) &&
+        al_truthy(al_map_get_or(opts, "no-cache", null))) ? xarErr("--build-only cannot be combined with --no-cache", 2n) : ((al_map_get_or(opts, "script", null) === null) ? xarErr("missing <script.aln> (use --help for usage)", 2n) : (() => {
+        const scriptPath = al_map_get_or(opts, "script", "");
+        if (((al_len(scriptPath) === 0n) || al_truthy(xarHasBadCtrlP(scriptPath)))) {
+          return xarErr("invalid script path", 1n);
+        } else if ((!al_truthy(xarRegularFileP(scriptPath)))) {
+          return xarErr(("script file not found or not a regular file: " + scriptPath), 1n);
+        } else {
+          const selfDir = xarRealSelfDir(argv0);
+          const procEnv = xarLoadProcEnv();
+          const procSt = xarLoadProcStatus();
+          const mnts = xarLoadMountinfo();
+          return xarLetOkWith(
+            e(xarErr(e, 1n)),
+            (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], "alien CLI", "--cli", mnts)))(
+              compiler(
+                xarResolveTool(
+                  al_map_get_or(opts, "compiler", null),
+                  selfDir,
+                  ["alien-compiler", "xa_stage2"],
+                  "compiler",
+                  "--compiler",
+                  mnts
+                )
+              )
+            ),
+            (() => {
+              const repoRoot = xarDetectRepoRoot(selfDir, cli);
+              return xarLetOkWith(
+                e(xarErr(e, 1n)),
+                (libDir(xarResolveLibDir(al_map_get_or(opts, "lib-dir", null), repoRoot)))(),
+                (() => {
+                  const envNoCache = al_equal(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1");
+                  const noCache = al_or(
+                    al_map_get_or(opts, "no-cache", null),
+                    () => (
+                      al_truthy(envNoCache)
+                        ? al_bool((!(al_truthy(al_map_get_or(opts, "build-only", null)))))
+                        : null
+                    )
+                  );
+                  if (al_truthy(noCache)) {
+                    return xarRunNoCache(opts, cli, compiler, libDir);
+                  } else {
+                    return xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts);
+                  }
+                })()
+              );
+            })()
+          );
+        }
+      })())))))
+    );
+  }
+}
+

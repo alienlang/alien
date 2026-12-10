@@ -1,0 +1,702 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_ui_proto_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
+;;; verification, and targeted per-theorem negative mutation harness for lib/os_ui_proto_sm.aln.
+;;;
+;;; Verifies Section 3.3 (UI transfer reservation, 1-send token linearity, custody scrubbing,
+;;; outbound non-interference, seqlock bracket & reader accept) and Section 4.2/7.7 (7-lock DAG,
+;;; P8 HAL-to-PermitLock leaf exception, STABLE/UPDATING version words & P8 receipt-burn) against
+;;; live lib/os_consent.aln, lib/os_media.aln, lib/os_ui_hw.aln, lib/os_ui_hw_sm.aln, and
+;;; lib/os_ui_svc.aln, plus strict Lean 4.36.0 checking of 53 public theorems and 16 targeted
+;;; negative semantic mutations.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import audio_pcm :as pcm)
+(import os_input :as inp)
+(import os_ui_proto_sm :as psm)
+(import os_ui_hw_sm :as sm)
+(import os_ui_hw :as hw)
+(import os_consent :as con)
+(import os_media :as med)
+(import os_ui_svc :as uisvc)
+
+;; Record one boolean check result and print a failure message on nil.
+(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
+  (if cond
+    ok
+    (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Live Runtime Unit, Exhaustive Boundary & Cross-Module Parity Checks
+;; ---------------------------------------------------------------------------
+
+;; Gate 1a: Section 3.3 UI transfer reservation, 1-send token linearity, custody & non-interference.
+(def- test-parity-xfer () -> bool !io
+  (let* ((ok t)
+         (mx (psm/PSM-MAX-ID))
+         ;; Per-domain reservation cap: 2 * max(1, max_surfaces) + 2 for 0..64, else 0
+         (ok (chk (and (fx= (psm/os-ui-psm-xfer-resv-cap 0) 4)
+                       (fx= (psm/os-ui-psm-xfer-resv-cap 1) 4)
+                       (fx= (psm/os-ui-psm-xfer-resv-cap 4) 10)
+                       (fx= (psm/os-ui-psm-xfer-resv-cap 64) 130)
+                       (fx= (psm/os-ui-psm-xfer-resv-cap -1) 0)
+                       (fx= (psm/os-ui-psm-xfer-resv-cap 65) 0))
+                  "xfer: resv cap formula & bounds (0..64)" ok))
+         ;; FRAME reservation boundaries (purpose=1): length, cap, envelope window, surface credit
+         (ok (chk (and (fx= (psm/os-ui-psm-xfer-reserve-ok 1 1 4096 4 0 0 0 128 1 0) 1)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 4096 4096 4 9 15 65408 128 1 0) 1)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 0 4096 4 0 0 0 128 1 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 4097 4096 4 0 0 0 128 1 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 1024 4096 4 10 0 0 128 1 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 1024 4096 4 0 16 0 128 1 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 1024 4096 4 0 0 65409 128 1 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 1 1024 4096 4 0 0 0 128 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 3 1024 4096 4 0 0 0 128 1 0) 0))
+                  "xfer: FRAME reservation admission & boundary rejections" ok))
+         ;; AUDIO reservation boundaries (purpose=2): 1..16384, staging <= 65536
+         (ok (chk (and (fx= (psm/os-ui-psm-xfer-reserve-ok 2 1 0 1 0 0 0 0 0 0) 1)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 16384 0 1 3 15 0 65536 0 49152) 1)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 0 0 1 0 0 0 0 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 16385 0 1 0 0 0 0 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 16384 0 1 0 0 0 0 0 49153) 0)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 4096 0 1 4 0 0 0 0 0) 0))
+                  "xfer: AUDIO reservation admission & staging quota rejections" ok))
+         ;; 1-send token linearity, retire-unsent & invalid retire-unsent fail-closed
+         (t1 (psm/os-ui-psm-xfer-next-token 1 2048 2048 0))
+         (t-ret (psm/os-ui-psm-xfer-next-token 1 2048 2048 1))
+         (t-bad2 (psm/os-ui-psm-xfer-next-token 1 2048 2048 2))
+         (t-badn (psm/os-ui-psm-xfer-next-token 1 2048 2048 -1))
+         (ok (chk (and (fx= (psm/os-ui-psm-xfer-detach-ok 1 2048 2048) 1)
+                       (fx= (psm/os-ui-psm-xfer-detach-ok 1 2048 2047) 0)
+                       (fx= (psm/os-ui-psm-xfer-detach-ok 1 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-detach-ok 1 (fx+ mx 1) (fx+ mx 1)) 0)
+                       (fx= t1 2)
+                       (fx= (psm/os-ui-psm-xfer-detach-ok t1 2048 2048) 0)
+                       (fx= t-ret 3)
+                       (fx= (psm/os-ui-psm-xfer-detach-ok t-ret 2048 2048) 0)
+                       (fx= t-bad2 1)
+                       (fx= t-badn 1))
+                  "xfer: 1-send token linearity, permanent detach/retire & invalid retire-unsent fail-closed" ok))
+         ;; Custody FSM transitions & universal scrubbing
+         (ok (chk (and (fx= (psm/os-ui-psm-xfer-next-state 0 0) 1)
+                       (fx= (psm/os-ui-psm-xfer-next-state 1 1) 2)
+                       (fx= (psm/os-ui-psm-xfer-next-state 2 2) 3)
+                       (fx= (psm/os-ui-psm-xfer-next-state 3 3) 4)
+                       (fx= (psm/os-ui-psm-xfer-next-state 1 4) 5)
+                       (fx= (psm/os-ui-psm-xfer-next-state 2 4) 5)
+                       (fx= (psm/os-ui-psm-xfer-next-state 3 4) 5)
+                       (fx= (psm/os-ui-psm-xfer-next-state 4 0) 4)
+                       (fx= (psm/os-ui-psm-xfer-next-state 4 4) 4)
+                       (fx= (psm/os-ui-psm-xfer-next-state 5 0) 5)
+                       (fx= (psm/os-ui-psm-xfer-next-state 5 5) 5))
+                  "xfer: custody FSM progression, universal scrub & absorbing terminals" ok))
+         ;; Per-endpoint outbound share non-interference (aligned with os_ui_svc UI-OUTBOUND-MAX = 8)
+         (ok (chk (and (fx= (uisvc/UI-OUTBOUND-MAX) (psm/PSM-OUTBOUND-SLOTS-MAX))
+                       (fx= (psm/os-ui-psm-xfer-outbound-admit 7 1000 500 2000 0 0) 1)
+                       (fx= (psm/os-ui-psm-xfer-outbound-admit 7 1000 500 2000 99 999999) 1)
+                       (fx= (psm/os-ui-psm-xfer-outbound-admit 8 0 500 2000 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-outbound-admit 0 1501 500 2000 0 0) 0)
+                       (fx= (psm/os-ui-psm-xfer-outbound-admit 0 0 0 2000 0 0) 0))
+                  "xfer: outbound share non-interference & UI-OUTBOUND-MAX parity" ok)))
+    (if ok (print "[PASS] Gate 1a (XFER): Section 3.3 reserve, linearity, scrub & non-interference OK") nil)
+    ok))
+
+;; Gate 1b: Section 3.3 seqlock bracket & reader acceptance checks.
+(def- test-parity-seqlock () -> bool !io
+  (let* ((ok t)
+         (g0 2)
+         (g1 (psm/os-ui-psm-seq-begin-write g0))
+         (g2-ok (psm/os-ui-psm-seq-end-write g1 1))
+         (pub-ok (psm/os-ui-psm-seq-end-published g1 1))
+         (g2-ab (psm/os-ui-psm-seq-end-write g1 0))
+         (pub-ab (psm/os-ui-psm-seq-end-published g1 0))
+         (ok (chk (and (fx= (psm/os-ui-psm-seq-is-even g0) 1)
+                       (fx= g1 3)
+                       (fx= (psm/os-ui-psm-seq-is-even g1) 0)
+                       (fx= (psm/os-ui-psm-seq-begin-write g1) g1)
+                       (fx= g2-ok 4)
+                       (fx= pub-ok 1)
+                       (fx= g2-ab 4)
+                       (fx= pub-ab 0)
+                       (fx= (psm/os-ui-psm-seq-end-write g0 1) g0)
+                       (fx= (psm/os-ui-psm-seq-end-published g0 1) 0))
+                  "seqlock: even->odd->even+2 bracket & commit/abort published flag" ok))
+         (ok (chk (and (fx= (psm/os-ui-psm-seq-reader-accept g2-ok g2-ok pub-ok 10 10 3 3) 1)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g1 g1 1 10 10 3 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g0 g2-ok 1 10 10 3 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g2-ab g2-ab pub-ab 10 10 3 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g2-ok g2-ok 1 11 10 3 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g2-ok g2-ok 1 10 10 4 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept g2-ok g2-ok 1 0 0 3 3) 0)
+                       (fx= (psm/os-ui-psm-seq-reader-accept -2 -2 1 10 10 3 3) 0))
+                  "seqlock: reader rejects odd, torn, unpublished, stale sid/epoch & zero ids" ok)))
+    (if ok (print "[PASS] Gate 1b (SEQLOCK): Section 3.3 bracket & slot-reuse reader checks OK") nil)
+    ok))
+
+;; Gate 1c: Section 4.2/7.7 enum parity, 7-lock DAG + HAL guard, P8 version words & live os_ui_hw parity.
+(def- test-parity-dag-and-burn () -> bool !io
+  (let* ((ok t)
+         ;; Exact enum parity between os_ui_proto_sm and live os_consent / os_ui_hw_sm / os_ui_hw / os_input
+         (ok (chk (and (fx= (psm/PSM-MAX-ID) (sm/SM-MAX-ID))
+                       (fx= (psm/PSM-SESSION-UNLOCKED) (sm/SM-SESSION-UNLOCKED))
+                       (fx= (psm/PSM-SESSION-UNLOCKED) (hw/HW-LOCK-UNLOCKED))
+                       (fx= (psm/PSM-SESSION-UNLOCKED) (inp/SESSION-UNLOCKED))
+                       (fx= (psm/PSM-QSTATE-RUNNING) 0)
+                       (fx= (psm/PSM-QSTATE-RUNNING) (con/QSTATE-RUNNING))
+                       (fx= (psm/PSM-QSTATE-RUNNING) (sm/SM-QSTATE-RUNNING))
+                       (fx= (psm/PSM-QSTATE-RUNNING) (hw/HW-QSTATE-RUNNING))
+                       (fx= (psm/PSM-QSTATE-PENDING) (con/QSTATE-PENDING))
+                       (fx= (psm/PSM-QSTATE-PENDING) (sm/SM-QSTATE-PENDING))
+                       (fx= (psm/PSM-QSTATE-PENDING) (hw/HW-QSTATE-PENDING))
+                       (fx= (psm/PSM-QSTATE-QUARANTINED) (con/QSTATE-QUARANTINED))
+                       (fx= (psm/PSM-QSTATE-QUARANTINED) (sm/SM-QSTATE-QUARANTINED))
+                       (fx= (psm/PSM-QSTATE-QUARANTINED) (hw/HW-QSTATE-QUARANTINED))
+                       (fx= (psm/PSM-QSTATE-RECOVERING) (con/QSTATE-RECOVERING))
+                       (fx= (psm/PSM-QSTATE-RECOVERING) (sm/SM-QSTATE-RECOVERING))
+                       (fx= (psm/PSM-QSTATE-RECOVERING) (hw/HW-QSTATE-RECOVERING)))
+                  "enums: exact PSM-* parity with live con/*, sm/*, hw/* & inp/* constants" ok))
+         ;; 7-lock ranks, strict ascending order, HAL-held block & HAL-to-PermitLock leaf exception
+         (ok (chk (and (fx= (psm/os-ui-psm-dag-rank 1) 1)
+                       (fx= (psm/os-ui-psm-dag-rank 7) 7)
+                       (fx= (psm/os-ui-psm-dag-rank 0) 0)
+                       (fx= (psm/os-ui-psm-dag-rank 8) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 0 0 1) 1)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 3 0 7) 1)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 3 0 3) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 5 0 4) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 7 0 7) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 7 0 1) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 0 1 1) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 0 1 7) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 2 1 5) 0)
+                       (fx= (psm/os-ui-psm-dag-acquire-ok 0 -1 1) 0)
+                       (fx= (psm/os-ui-psm-dag-hal-exception-ok 1 0 7) 1)
+                       (fx= (psm/os-ui-psm-dag-hal-exception-ok 1 0 6) 0)
+                       (fx= (psm/os-ui-psm-dag-hal-exception-ok 1 7 7) 0)
+                       (fx= (psm/os-ui-psm-dag-hal-exception-ok 0 0 7) 0))
+                  "dag: 7-lock strict order, HAL-held block, PermitLock leaf & P8 HAL exception" ok))
+         ;; Live os_ui_hw lock DAG parity: PermitLock is innermost leaf in live os_ui_hw too
+         (stk0 (res/ok-val (hw/os-ui-hw-lock-acquire nil (hw/LOCK-PERMIT) 0)))
+         (ok (chk (res/err-p (hw/os-ui-hw-lock-acquire stk0 (hw/LOCK-DISPLAY-COORD) 0))
+                  "dag live parity: os_ui_hw forbids any lock under PermitLock" ok))
+         ;; Version-word STABLE -> UPDATING -> CRASH_STALL -> RECOVER_PUBLISH & live os_ui_hw P8 parity
+         (v0 2)
+         (v1 (psm/os-ui-psm-ver-next v0 (psm/PSM-VER-EV-BEGIN-UPDATE)))
+         (v1c (psm/os-ui-psm-ver-next v1 (psm/PSM-VER-EV-CRASH-STALL)))
+         (v2 (psm/os-ui-psm-ver-next v1c (psm/PSM-VER-EV-RECOVER-PUBLISH)))
+         (f0 (hw/os-ui-hw-p8-new 42))
+         (f1 (hw/os-ui-hw-p8-begin-update f0))
+         (f2 (res/ok-val (hw/os-ui-hw-p8-publish f1 99)))
+         (ok (chk (and (fx= (psm/os-ui-psm-ver-is-stable v0) 1)
+                       (fx= v1 3)
+                       (fx= (psm/os-ui-psm-ver-is-stable v1) 0)
+                       (fx= v1c 3)
+                       (fx= (psm/os-ui-psm-ver-snapshot-ok v1c v1c) 0)
+                       (fx= v2 4)
+                       (fx= (psm/os-ui-psm-ver-snapshot-ok v2 v2) 1)
+                       (fx= (psm/os-ui-psm-ver-snapshot-ok v0 v2) 0)
+                       (hw/os-ui-hw-p8-burn-check f0 1 42)
+                       (not (hw/os-ui-hw-p8-burn-check f1 1 42))
+                       (not (hw/os-ui-hw-p8-burn-check f2 1 42))
+                       (hw/os-ui-hw-p8-burn-check f2 2 99))
+                  "ver: STABLE/UPDATING/crash/recover & live os_ui_hw P8 field parity" ok))
+         ;; P8 receipt-burn predicate: requires qstate=0 (RUNNING), rejects PENDING(1)/QUARANTINED(2)/RECOVERING(3)
+         (ok (chk (and (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-RUNNING) 4 4) 1)
+                       (fx= (psm/os-ui-psm-burn-allowed 0 1 5 5 2 2 100 200 1 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 0 5 5 2 2 100 200 1 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 6 2 2 100 200 1 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 3 100 200 1 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 201 200 1 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 0 0 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 1 (con/QSTATE-RUNNING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-PENDING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-QUARANTINED) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-RECOVERING) 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 -1 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 4 4 4) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-RUNNING) 3 3) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 100 200 1 0 (con/QSTATE-RUNNING) 4 6) 0)
+                       (fx= (psm/os-ui-psm-burn-next-spent 1 1) 0)
+                       (fx= (psm/os-ui-psm-burn-next-spent 1 0) 1)
+                       (fx= (psm/os-ui-psm-burn-next-spent 0 0) 0))
+                  "burn: P8 receipt-burn predicate, qstate 0/1/2/3, fences, version & permanent spend" ok)))
+    (if ok (print "[PASS] Gate 1c (DAG/VER/BURN): Section 4.2/7.7, enum parity & live os_ui_hw OK") nil)
+    ok))
+
+;; Gate 1d: Live cross-check against split os_consent & os_media facades (real receipt-burn & qstate parity).
+(def- test-parity-consent-media () -> bool !io
+  (let* ((ok t)
+         ;; Live os_consent ScanoutAuthority states: sa0 (locked), sa-n (RUNNING=0), sa-p (PENDING=1),
+         ;; sa-q (QUARANTINED=2), sa-r (RECOVERING=3)
+         (lg0 (res/ok-val (con/os-consent-ledger-new 7 1)))
+         (sa0 (con/uiconsentledger-scanout lg0))
+         (sa-lk (res/ok-val (con/os-consent-latch-lock-frame sa0 1 1)))
+         (sa-u (res/ok-val (con/os-consent-commit-unlock-handoff sa-lk 99)))
+         (sa-n (res/ok-val (con/os-consent-latch-neutral-frame sa-u 99 (con/scanoutauthority-scanout-gen sa-u))))
+         (sa-p (res/ok-val (con/os-consent-elect-quarantine sa-n 55)))
+         (sa-q (res/ok-val (con/os-consent-finish-quarantine sa-p 55 1 (con/TAKEOVER-LATCH) 1 2 3 4 12)))
+         (sa-r (res/ok-val (con/os-consent-begin-recovery sa-q 700 5000)))
+         (qn (con/scanoutauthority-qstate sa-n))
+         (qp (con/scanoutauthority-qstate sa-p))
+         (qq (con/scanoutauthority-qstate sa-q))
+         (qr (con/scanoutauthority-qstate sa-r))
+         (sn (con/scanoutauthority-seq sa-n))
+         (ok (chk (and (con/os-consent-locked-p sa0)
+                       (not (con/os-consent-locked-p sa-n))
+                       (fx= qn 0) (fx= qp 1) (fx= qq 2) (fx= qr 3)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 1 1 1 1 10 100 0 0 qn sn sn) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 1 1 1 1 10 100 1 0 qn sn sn) 1)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 1 1 1 1 10 100 1 0 qp sn sn) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 1 1 1 1 10 100 1 0 qq sn sn) 0)
+                       (fx= (psm/os-ui-psm-burn-allowed 1 1 1 1 1 1 10 100 1 0 qr sn sn) 0))
+                  "consent live parity: real sa-n(0)/sa-p(1)/sa-q(2)/sa-r(3) qstates match psm burn-allowed" ok))
+         ;; Full live os_consent receipt lifecycle: admit -> present -> confirm -> decide -> burn
+         ;; verifying 100% lockstep agreement between con/os-consent-receipt-burn and psm/os-ui-psm-burn-allowed
+         (lg1 (con/os-consent-on-unlock-flush lg0 sa-n 1000))
+         (ad (res/ok-val (con/os-consent-admit-sys lg1 (con/CONSENT-SYSTEM-ACTION) 14 77 "sha-hid-42"
+                                                   (con/SYSTGT-HID) 42 1 0 "" 14 1 1 t 1000 120000)))
+         (lg2 (res/ok-val (con/os-consent-present (con/uiadmitout-ledger ad) 1000000 1 1 1 1 "ov-hid" t)))
+         (q0 (inp/os-input-quiet-new))
+         (e0 (inp/os-input-entry-new 0 1 1))
+         (kev (inp/make-uievent (inp/EV-KEY-DOWN) 1500000 0 0 0 0 13 0 ""))
+         (lg3 (res/ok-val (con/os-consent-confirm lg2 400000 1 1 t t kev 5 5000 q0 e0 t t 1 2 "ov-hid" (vec) t 1500)))
+         (dec (res/ok-val (con/os-consent-decide lg3 t "sha-hid-42" t 14 1 t 1600)))
+         (rcpt (con/uidecideout-receipt dec))
+         (rid (if (null rcpt) 0 (con/uireceipt-receipt-id rcpt)))
+         (lg4 (con/uidecideout-ledger dec))
+         (r-burn-ok (con/os-consent-receipt-burn lg4 rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1700))
+         (lg5 (res/ok-val r-burn-ok))
+         (r-burn-again (con/os-consent-receipt-burn lg5 rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1701))
+         (lg4-q (res/ok-val (con/os-consent-ledger-elect-quarantine lg4 88 1700)))
+         (r-burn-q (con/os-consent-receipt-burn lg4-q rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1700))
+         (lg4-lk (con/os-consent-ledger-enter-locking lg4 1700))
+         (r-burn-lk (con/os-consent-receipt-burn lg4-lk rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1700))
+         (ok (chk (and (not (null rcpt))
+                       (res/ok-p r-burn-ok)
+                       (res/err-p r-burn-again)
+                       (res/err-p r-burn-q)
+                       (res/err-p r-burn-lk))
+                  "consent live parity: con/os-consent-receipt-burn wired lockstep with psm/os-ui-psm-burn-allowed" ok))
+         ;; Live os_media: speaker enqueue blocked when locked/framed_ro/quarantined, allowed when unlocked
+         (mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-NONE) t t 1 1 t 1 t)))
+         (blk (res/ok-val (pcm/pcm-int (med/UI-PCM-RATE) 1 16 (i64-vec-make 960 0))))
+         (r-lk (med/os-media-speaker-enqueue mb0 5 blk nil t nil nil 100))
+         (r-ok (med/os-media-speaker-enqueue mb0 5 blk nil nil nil nil 100))
+         (ok (chk (and (res/err-p r-lk) (res/ok-p r-ok)
+                       (fx= (psm/os-ui-psm-xfer-reserve-ok 2 1920 0 1 0 0 0 0 0 0) 1))
+                  "media live parity: split os_media speaker enqueue & AUDIO reservation alignment" ok)))
+    (if ok (print "[PASS] Gate 1d (CONSENT/MEDIA): split os_consent receipt-burn & os_media live parity OK") nil)
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Zero-Drift Re-Extraction via build/alien-lean
+;; ---------------------------------------------------------------------------
+
+;; Comma-separated list of all 19 extracted decision/transition roots in lib/os_ui_proto_sm.aln.
+(def- psm-roots () -> str
+  (cat "os_ui_proto_sm/os-ui-psm-xfer-resv-cap,"
+       "os_ui_proto_sm/os-ui-psm-xfer-reserve-ok,"
+       "os_ui_proto_sm/os-ui-psm-xfer-detach-ok,"
+       "os_ui_proto_sm/os-ui-psm-xfer-next-token,"
+       "os_ui_proto_sm/os-ui-psm-xfer-next-state,"
+       "os_ui_proto_sm/os-ui-psm-xfer-outbound-admit,"
+       "os_ui_proto_sm/os-ui-psm-seq-is-even,"
+       "os_ui_proto_sm/os-ui-psm-seq-begin-write,"
+       "os_ui_proto_sm/os-ui-psm-seq-end-write,"
+       "os_ui_proto_sm/os-ui-psm-seq-end-published,"
+       "os_ui_proto_sm/os-ui-psm-seq-reader-accept,"
+       "os_ui_proto_sm/os-ui-psm-dag-rank,"
+       "os_ui_proto_sm/os-ui-psm-dag-acquire-ok,"
+       "os_ui_proto_sm/os-ui-psm-dag-hal-exception-ok,"
+       "os_ui_proto_sm/os-ui-psm-ver-is-stable,"
+       "os_ui_proto_sm/os-ui-psm-ver-snapshot-ok,"
+       "os_ui_proto_sm/os-ui-psm-ver-next,"
+       "os_ui_proto_sm/os-ui-psm-burn-allowed,"
+       "os_ui_proto_sm/os-ui-psm-burn-next-spent"))
+
+;; Expand and extract Alien source text src into dir/OsUiProtoSmExtracted.lean; returns t on success.
+(def- extract-psm-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir "os_ui_proto_sm.aln"))
+         (expanded (sh/path-join dir "os_ui_proto_sm.expanded.aln"))
+         (out (sh/path-join dir "OsUiProtoSmExtracted.lean"))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" (psm-roots)
+                                  "--module" "OsUiProtoSmExtracted" "--import-prelude" "--out" out) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Gate 2: re-extract lib/os_ui_proto_sm.aln into a temp dir and assert byte-for-byte parity.
+(def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((src (read-file (sh/path-join root "lib/os_ui_proto_sm.aln")))
+         (checked (read-file (sh/path-join root "bench/verify/os/OsUiProtoSmExtracted.lean")))
+         (ed (sh/path-join tdir "drift"))
+         (_ (sh/mkdir-p ed))
+         (ok-ext (extract-psm-into root src ed)))
+    (if (not ok-ext)
+      nil
+      (let* ((fresh (read-file (sh/path-join ed "OsUiProtoSmExtracted.lean")))
+             (ok (chk (equal fresh checked)
+                      "OsUiProtoSmExtracted.lean matches live build/alien-lean output byte-for-byte" t)))
+        (if ok (print "[PASS] Gate 2: zero-drift build/alien-lean re-extraction matches byte-for-byte") nil)
+        ok))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3 & 4: Lean 4.36.0 Verification, Axiom Audit & 13 Targeted Mutations
+;; ---------------------------------------------------------------------------
+
+;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
+(def- find-lean-bin () -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (s/trim (at r 1))
+      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
+        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
+
+;; True iff lean --version declares exact Lean 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ")
+      (s/contains out "version 4.36.0\n") (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
+(def- first-bad-import ((lines (list str)) (allowed (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((l (s/trim (car lines))))
+      (if (s/starts-with l "import ")
+        (let* ((rest (s/trim (sub l 7 (len l))))
+               (sp (s/index-of rest " "))
+               (mod (if (fx< sp 0) rest (sub rest 0 sp))))
+          (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
+        (first-bad-import (cdr lines) allowed)))))
+
+;; True iff byte b is an ASCII identifier character (alphanumeric or underscore).
+(def- ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+;; True iff line l contains whole identifier token tok starting at or after index i.
+(def- has-ident-at ((l str) (tok str) (i i64)) -> bool
+  (let* ((nl (len l)) (nt (len tok)))
+    (if (fx> (fx+ i nt) nl)
+      nil
+      (let ((pos (s/index-of (sub l i nl) tok)))
+        (if (fx< pos 0)
+          nil
+          (let* ((abs (fx+ i pos))
+                 (end (fx+ abs nt))
+                 (pre-ok (or (fx= abs 0) (not (ident-byte-p (byte l (fx- abs 1))))))
+                 (post-ok (or (fx>= end nl) (not (ident-byte-p (byte l end))))))
+            (if (and pre-ok post-ok) t (has-ident-at l tok (fx+ abs 1)))))))))
+
+;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
+(def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
+  (if (null lines)
+    t
+    (let ((l (s/trim (car lines))))
+      (cond
+        (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "/-") (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "--") (no-escape-tokens-p (cdr lines) nil))
+        ((or (has-ident-at l "sorry" 0) (has-ident-at l "admit" 0)
+             (has-ident-at l "axiom" 0) (has-ident-at l "native_decide" 0))
+         nil)
+        (t (no-escape-tokens-p (cdr lines) nil))))))
+
+;; All 53 public theorem names required in OsUiProtoSmSafety.lean and its #print axioms output.
+(def- required-theorems () -> (list str)
+  (list "xfer_resv_cap_formula" "xfer_reserve_ok_frame_iff" "xfer_reserve_ok_audio_iff"
+        "xfer_reserve_rejects_bad_purpose_or_quota"
+        "xfer_reserve_audio_rejects_oversize_or_staging_overflow"
+        "xfer_reserve_frame_requires_surface_credit"
+        "xfer_detach_ok_iff" "xfer_next_token_detach_iff" "xfer_next_token_single_detach"
+        "xfer_next_token_retired_never_detaches" "xfer_next_state_fail_always_scrubs"
+        "xfer_next_state_terminal_absorbing" "xfer_next_state_in_range"
+        "xfer_outbound_admit_iff" "xfer_outbound_noninterference"
+        "xfer_outbound_rejects_full_slots_or_cap"
+        "seq_is_even_iff" "seq_begin_write_even_to_odd" "seq_end_write_odd_to_even"
+        "seq_end_published_iff" "seq_write_roundtrip_advances_by_two"
+        "seq_reader_accept_iff" "seq_reader_rejects_torn_or_odd"
+        "seq_reader_rejects_unpublished_or_stale_tag"
+        "dag_rank_iff" "dag_rank_bounds" "dag_acquire_ok_iff"
+        "dag_acquire_blocks_when_hal_held" "dag_acquire_strict_order"
+        "dag_permit_is_innermost_leaf" "dag_hal_exception_ok_iff"
+        "dag_hal_exception_blocks_non_permit_and_post_acquire"
+        "ver_is_stable_iff" "ver_snapshot_ok_iff" "ver_next_begin_update_to_updating"
+        "ver_next_publish_or_recover_to_stable" "ver_next_crash_stall_preserves_updating"
+        "ver_next_monotone" "burn_allowed_iff"
+        "burn_blocked_by_fence_or_stale_or_updating" "burn_blocked_by_non_running_qstates"
+        "burn_next_spent_permanent"
+        "xfer_trace_scrub_terminal" "xfer_trace_no_double_detach"
+        "seqlock_trace_monotone_gen" "seqlock_no_torn_or_stale_accept"
+        "seqlock_trace_write_step_advances_gen" "seqlock_trace_pre_post_snapshot_rejects_write"
+        "dag_no_cycle" "dag_hal_trace_no_followup"
+        "ver_trace_updating_blocks_burn" "burn_trace_single_use_and_unlocked"
+        "burn_trace_spent_never_reburns"))
+
+;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
+(def- axiom-tokens-ok-p ((toks (list str))) -> bool
+  (if (null toks)
+    t
+    (let ((tk (s/trim (car toks))))
+      (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
+           (axiom-tokens-ok-p (cdr toks))))))
+
+;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
+(def- only-std-axioms-p ((txt str)) -> bool
+  (let ((i (s/index-of txt "[")))
+    (if (fx< i 0)
+      t
+      (let* ((rest (sub txt (fx+ i 1) (len txt)))
+             (j (s/index-of rest "]")))
+        (if (fx< j 0)
+          nil
+          (and (axiom-tokens-ok-p (s/split-str (sub rest 0 j) ","))
+               (only-std-axioms-p (sub rest (fx+ j 1) (len rest)))))))))
+
+;; True iff every required theorem appears in Lean #print axioms output.
+(def- all-theorems-printed-p ((out str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let ((hdr1 (cat "'OsUiProtoSmSafety." (car names) "' depends on axioms:"))
+          (hdr2 (cat "'OsUiProtoSmSafety." (car names) "' does not depend on any axioms")))
+      (and (or (s/contains out hdr1) (s/contains out hdr2))
+           (all-theorems-printed-p out (cdr names))))))
+
+;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
+(def- infra-failure-p ((out str)) -> bool
+  (or (s/contains out "unknown module prefix") (s/contains out "object file")
+      (s/contains out "No such file") (s/contains out "does not exist")
+      (s/contains out "unknown package")))
+
+;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
+(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len str0))
+    (if (fx> i 0) acc -1)
+    (let ((b (byte str0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
+        ((fx> i 0) acc)
+        (t -1)))))
+
+;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside OsUiProtoSmSafety.lean lines.
+(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons start (if (fx> start 0) ln 0))
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((fx= start 0)
+         (if (or (s/starts-with l (cat "theorem " thm-name " "))
+                 (s/starts-with l (cat "theorem " thm-name "("))
+                 (equal l (cat "theorem " thm-name)))
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln)
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0)))
+        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
+             (s/starts-with l "end OsUiProtoSmSafety"))
+         (cons start ln))
+        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start))))))
+
+;; True iff Lean output contains an `: error` diagnostic on OsUiProtoSmSafety.lean within [lo, hi).
+(def- error-in-span-p ((lines (list str)) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let* ((l (car lines))
+           (idx (s/index-of l "OsUiProtoSmSafety.lean:"))
+           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
+                  (let* ((after (sub l (fx+ idx 23) (len l)))
+                         (err-ln (parse-leading-nat after 0 0)))
+                    (and (fx>= err-ln lo) (fx< err-ln hi)))
+                  nil)))
+      (if hit t (error-in-span-p (cdr lines) lo hi)))))
+
+;; 16 targeted negative semantic mutations covering all Section 3.3 & Section 4.2/7.7 families.
+;; Each entry is (list name old-snippet new-snippet targeted-theorem-name).
+(def- psm-mutations () -> (list (list str))
+  (list
+    (list "XFER: drop surface-credit-free check in reserve-ok (FRAME)"
+          "(fx>= nbytes 1) (fx<= nbytes max-frame-bytes)\n                     (fx= surface-credit-free 1)))"
+          "(fx>= nbytes 1) (fx<= nbytes max-frame-bytes)\n                     t))"
+          "xfer_reserve_ok_frame_iff")
+    (list "XFER: widen AUDIO max length 16384 -> 32768 in reserve-ok"
+          "(and (fx>= nbytes 1) (fx<= nbytes 16384)"
+          "(and (fx>= nbytes 1) (fx<= nbytes 32768)"
+          "xfer_reserve_ok_audio_iff")
+    (list "XFER: drop actual-len == expected-len check in detach-ok"
+          "(fx>= expected-len 1) (fx<= expected-len 4503599627370495)\n             (fx= actual-len expected-len))"
+          "(fx>= expected-len 1) (fx<= expected-len 4503599627370495)\n             t)"
+          "xfer_detach_ok_iff")
+    (list "XFER: drop retire-unsent == 0 check in next-token (allowing invalid retire-unsent to detach)"
+          "((and (fx= retire-unsent 0)\n            (fx= (os-ui-psm-xfer-detach-ok token-state expected-len actual-len) 1))"
+          "((and t\n            (fx= (os-ui-psm-xfer-detach-ok token-state expected-len actual-len) 1))"
+          "xfer_next_token_detach_iff")
+    (list "XFER: return DETACHED failure to IDLE (0) instead of SCRUBBED (5)"
+          "((fx= state 2)\n       (cond\n         ((fx= ev 2) 3)\n         ((fx= ev 4) 5)\n         (t 2)))"
+          "((fx= state 2)\n       (cond\n         ((fx= ev 2) 3)\n         ((fx= ev 4) 0)\n         (t 2)))"
+          "xfer_next_state_fail_always_scrubs")
+    (list "XFER: allow SCRUBBED (5) to reset to IDLE (0) on RECLAIM"
+          "((fx= state 5) 5)"
+          "((fx= state 5) (if (fx= ev 5) 0 5))"
+          "xfer_next_state_terminal_absorbing")
+    (list "XFER: break outbound non-interference by coupling to peer-slots"
+          "(if (and (fx>= out-slots 0) (fx< out-slots 8)"
+          "(if (and (fx>= out-slots 0) (fx< out-slots 8) (fx< peer-slots 8)"
+          "xfer_outbound_noninterference")
+    (list "SEQ: publish on abort (commit == 0) in seq-end-published"
+          "(not (fx= cur-gen (fx* 2 (fx/ cur-gen 2))))\n             (fx= commit 1))"
+          "(not (fx= cur-gen (fx* 2 (fx/ cur-gen 2))))\n             (or (fx= commit 0) (fx= commit 1)))"
+          "seq_end_published_iff")
+    (list "SEQ: drop gen1 == gen2 torn-read guard in seq-reader-accept"
+          "(fx= (os-ui-psm-seq-is-even gen1) 1)\n             (fx= gen1 gen2)"
+          "(fx= (os-ui-psm-seq-is-even gen1) 1)\n             t"
+          "seq_reader_accept_iff")
+    (list "DAG: drop hal-held == 0 guard in dag-acquire-ok (allowing HAL->DisplayCoordinator inversion)"
+          "(if (and (fx= hal-held 0)\n               (fx>= held-max-rank 0) (fx<= held-max-rank 7)"
+          "(if (and t\n               (fx>= held-max-rank 0) (fx<= held-max-rank 7)"
+          "dag_acquire_blocks_when_hal_held")
+    (list "DAG: weaken strict < to <= in dag-acquire-ok (allowing self-cycles)"
+          "(fx> nr 0)\n               (fx< held-max-rank nr))"
+          "(fx> nr 0)\n               (fx<= held-max-rank nr))"
+          "dag_acquire_ok_iff")
+    (list "DAG: allow HAL exception to acquire FocusRecLock (6) instead of only PermitLock (7)"
+          "(fx= (os-ui-psm-dag-rank next-lock) 7))"
+          "(fx>= (os-ui-psm-dag-rank next-lock) 6))"
+          "dag_hal_exception_ok_iff")
+    (list "VER: drop ver-is-stable check in ver-snapshot-ok (accepting UPDATING odd)"
+          "(if (and (fx= (os-ui-psm-ver-is-stable ver-before) 1)\n             (fx= ver-before ver-after))"
+          "(if (and t\n             (fx= ver-before ver-after))"
+          "ver_snapshot_ok_iff")
+    (list "BURN: invert qstate == 0 to qstate == 1 in burn-allowed (allowing PENDING, rejecting RUNNING)"
+          "(fx= framed-ro 0)\n             (fx= qstate 0)"
+          "(fx= framed-ro 0)\n             (fx= qstate 1)"
+          "burn_blocked_by_non_running_qstates")
+    (list "BURN: drop lock-ok == 1 check in burn-allowed (burning while locked)"
+          "(fx<= now-ms deadline-ms)\n             (fx= lock-ok 1)"
+          "(fx<= now-ms deadline-ms)\n             t"
+          "burn_allowed_iff")
+    (list "BURN: fail to mark receipt spent on burn (allowing double burn)"
+          "(if (and (fx= receipt-unused 1) (not (fx= burn-ok 1))) 1 0)"
+          "(if (fx= receipt-unused 1) 1 0)"
+          "burn_next_spent_permanent")))
+
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; Run all 13 negative semantic mutations: each must trigger a Lean error inside its targeted theorem span.
+(def- run-mutations-loop ((root str) (src str) (saf-lines (list str)) (muts (list (list str))) (idx i64)
+                          (base-lp str) (lean-bin str) (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null muts)
+    ok
+    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+           (target-thm (car (cdr (cdr (cdr m)))))
+           (span (theorem-line-span saf-lines target-thm 1 0))
+           (lo (car span)) (hi (cdr span))
+           (mdir (sh/path-join tdir (cat "mut-" (str idx))))
+           (_ (sh/mkdir-p mdir))
+           (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
+           (msrc (s/replace-all src old new))
+           (ext-ok (if matched (extract-psm-into root msrc mdir) nil))
+           (lp (cat mdir ":" base-lp))
+           (r-ext (if ext-ok
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" mdir)
+                                       "-o" (sh/path-join mdir "OsUiProtoSmExtracted.olean")
+                                       (sh/path-join mdir "OsUiProtoSmExtracted.lean")) "")
+                    (vec 1 "" "extract failed")))
+           (r-saf (if (fx= (at r-ext 0) 0)
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
+                                       (sh/path-join root "bench/verify/os/OsUiProtoSmSafety.lean")) "")
+                    (vec 0 "" "")))
+           (out (cat (at r-saf 1) (at r-saf 2)))
+           (rejected (and matched ext-ok (fx= (at r-ext 0) 0)
+                          (not (fx= (at r-saf 0) 0))
+                          (not (infra-failure-p out))
+                          (error-in-span-p (s/split-lines out) lo hi)))
+           (ok1 (chk rejected
+                  (cat "mutation " (str idx) " (" name ") rejected at targeted theorem " target-thm
+                       " (L" (str lo) "..L" (str hi) ")") ok)))
+      (if rejected
+        (print (cat "[PASS] Gate 4." (str idx) " mutation rejected at " target-thm
+                    " (L" (str lo) "..L" (str hi) "): " name))
+        nil)
+      (run-mutations-loop root src saf-lines (cdr muts) (fx+ idx 1) base-lp lean-bin tdir ok1))))
+
+;; Run Gate 3 (Lean 4.36.0 proof + allowlist + axioms) and Gate 4 (13 targeted semantic mutations).
+;; Returns 1 on pass, 0 on optional SKIP, -1 on failure.
+(def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (find-lean-bin)))
+    (if (equal lean-bin "")
+      (if req-lean
+        (progn (print-err "[FAIL] --require-lean set but lean not found in PATH") -1)
+        (progn (print "[SKIP] Gate 3+4 (Lean 4.36.0 verification & mutations): lean not found") 0))
+      (let* ((rv (sh/exec-cmd (list lean-bin "--version") ""))
+             (vout (cat (at rv 1) (at rv 2)))
+             (ok t)
+             (ok (chk (and (fx= (at rv 0) 0) (exact-lean-4360-p vout))
+                      (cat "exact Lean 4.36.0 required (got: " (s/trim vout) ")") ok))
+             (ext-raw (read-file (sh/path-join root "bench/verify/os/OsUiProtoSmExtracted.lean")))
+             (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiProtoSmSafety.lean")))
+             (saf-lines (s/split-lines saf-raw))
+             (bad-ext (first-bad-import (s/split-lines ext-raw) (list "Init" "AlienPrelude")))
+             (bad-saf (first-bad-import saf-lines (list "Init" "AlienPrelude" "OsUiProtoSmExtracted")))
+             (ok (chk (and (equal bad-ext "") (equal bad-saf ""))
+                      (cat "strict Init-only import allowlist (bad: '" bad-ext "' / '" bad-saf "')") ok))
+             (ok (chk (no-escape-tokens-p saf-lines nil)
+                      "OsUiProtoSmSafety.lean has zero sorry/admit/axiom/native_decide" ok))
+             (odir (sh/path-join tdir "olean"))
+             (_ (sh/mkdir-p odir))
+             (r-pre (sh/exec-cmd (list lean-bin (cat "--root=" (sh/path-join root "bench/verify"))
+                                       "-o" (sh/path-join odir "AlienPrelude.olean")
+                                       (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+             (ok (chk (fx= (at r-pre 0) 0) (cat "compile AlienPrelude.lean: " (at r-pre 2)) ok))
+             (r-ext (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin
+                                       (cat "--root=" (sh/path-join root "bench/verify/os"))
+                                       "-o" (sh/path-join odir "OsUiProtoSmExtracted.olean")
+                                       (sh/path-join root "bench/verify/os/OsUiProtoSmExtracted.lean")) ""))
+             (ok (chk (fx= (at r-ext 0) 0) (cat "compile OsUiProtoSmExtracted.lean: " (at r-ext 2)) ok))
+             (r-saf (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin "-DwarningAsError=true"
+                                       (sh/path-join root "bench/verify/os/OsUiProtoSmSafety.lean")) ""))
+             (sout (cat (at r-saf 1) (at r-saf 2)))
+             (ok (chk (fx= (at r-saf 0) 0) (cat "compile OsUiProtoSmSafety.lean: " sout) ok))
+             (ok (chk (all-theorems-printed-p sout (required-theorems))
+                      "all 53 public theorems audited by #print axioms" ok))
+             (ok (chk (and (only-std-axioms-p sout)
+                           (not (s/contains sout "sorryAx"))
+                           (not (s/contains sout "ofReduceBool"))
+                           (not (s/contains sout "trustCompiler")))
+                      "all #print axioms entries use only standard Lean axioms (0 sorryAx)" ok)))
+        (if ok
+          (progn
+            (print "[PASS] Gate 3: Lean 4.36.0 verified 53 public theorems (0 sorry, 0 sorryAx, strict imports)")
+            (let* ((src (read-file (sh/path-join root "lib/os_ui_proto_sm.aln")))
+                   (mok (run-mutations-loop root src saf-lines (psm-mutations) 1 odir lean-bin tdir t)))
+              (if mok 1 -1)))
+          -1)))))
+
+;; CLI entry point; supports --require-lean to fail closed when lean is absent.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (tdir (sh/mktemp-dir "os_ui_proto_sm_test"))
+         (ok1 (test-parity-xfer))
+         (ok2 (test-parity-seqlock))
+         (ok3 (test-parity-dag-and-burn))
+         (ok4 (test-parity-consent-media))
+         (ok5 (test-zero-drift root tdir))
+         (lg (test-lean-gates root tdir req-lean))
+         (_ (sh/rm-rf tdir)))
+    (if (and ok1 ok2 ok3 ok4 ok5 (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_ui_proto_sm_test: 19-root live parity, zero-drift, 53 Lean 4.36.0 theorems & 16 targeted mutations OK"
+                 "[PASS] run_os_ui_proto_sm_test: 19-root live parity & zero-drift OK (Lean gate SKIPPED)"))
+        0)
+      1)))

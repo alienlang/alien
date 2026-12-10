@@ -1,0 +1,414 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_web_bundle.aln -- Unit and fail-closed regression tests
+;;; for lib/touch/web_bundle.aln (pure ES module IIFE bundler).
+
+(import str :as s)
+(import result :as res)
+(import touch.web_bundle :as wb)
+
+;; Assert condition holds or raise a test error.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_web_bundle: " msg))))
+
+;; True when a Result is an Err.
+(def- is-err? ((r (res/Result str str))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; Verify pure str-trim (leading/trailing VT & FF) and space-free named import splitting.
+(def- test-pure-str-helpers () -> bool
+  (let* ((vt (bytes-byte 11))
+         (ff (bytes-byte 12))
+         (lead-src (cat " " vt "\t" ff "// lead-vtff-cmt\n" vt ff " const vtLead = 1;\n"))
+         (lead-out (wb/strip-js-comments lead-src))
+         (trail-src (cat "const vtTrail = 2; " vt ff "\nconst ffOnly = 3;" ff vt " \n"))
+         (trail-out (wb/strip-js-comments trail-src))
+         (tight-out (wb/bundle-core-js-sources
+                      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n"
+                      "import {a,b} from \"./am_web_protocol.mjs\";\nexport const sum = a + b;\n"
+                      "export class TextMeasurer {}\n"
+                      "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                      "" ""
+                      "import {sum} from \"./am_web_codec.mjs\";\nexport class AlienWebHost {}\nexport async function boot() { return sum; }\n")))
+    (need (equal lead-out "const vtLead = 1;\n")
+          "leading VT/FF whitespace trimmed before comments and statements")
+    (need (equal trail-out "const vtTrail = 2;\nconst ffOnly = 3;\n")
+          "trailing VT/FF whitespace trimmed from statements")
+    (need (and (s/contains tight-out "const{a,b}=_p;")
+               (s/contains tight-out "const{sum}=_c;")
+               (s/contains tight-out "return{sum};"))
+          "space-free import {a,b} parsed and rewritten cleanly")
+    t))
+
+;; Verify Wave 24B bundler passes: dead AM alias pruning, intra-module ALL_CAPS const folding
+;; (with destructuring/param shadow rejection and ctrl-paren non-shadowing), and slim internal mangling.
+(def- test-w24b-bundler () -> i64
+  (let* ((proto (cat "export const A = 7;\nexport const B = -3;\n"
+                     "export function aliveFn(x) { return x === 1 ? A : [B, A][x]; }\n"
+                     "export function deadFn(x) { return x + 99; }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\n"
+                     "export const deadAlias = AM.deadFn;\n"
+                     "export function useAlive(v) { return AM.aliveFn(v); }\n"))
+         (meas "export class TextMeasurer {}\n")
+         (nat (cat "export class AlienWebNativeRegistry {}\n"
+                   "export function installStandardServices() {}\n"
+                   "export function scanFlatJson() {}\n"))
+         (gest (cat "const FOO = 11, BAR = -5;\n"
+                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2]; return 0; }\n"))
+         (gest-sh (cat "const FOO = 11;\n"
+                       "export function gestShadow(x) { const [FOO] = x; return FOO; }\n"))
+         (gest-tdz (cat "console.log(LATE);\nconst LATE = 11;\n"
+                        "const mObj = { FOO() { return 1; }, get BAR() { return 2; } };\n"
+                        "export function gestTdz() { return LATE + mObj[\"FOO\"](); }\n"))
+         (gest-mth (cat "const FOO = 11;\n"
+                        "export function gestMth() { return ({ FOO() { return 1; } })[\"FOO\"]() + FOO; }\n"))
+         (gest-upd (cat "const FOO = 11, BAR = 2, BAZ = 3, QUX = 4;\n"
+                        "export function gestUpd() { (FOO) += 1; ((BAR))++; ++(BAZ); QUX ??= 5; return FOO; }\n"))
+         (rec (cat "import { useAlive } from \"./am_web_codec.mjs\";\n"
+                   "import { gestHelper } from \"./am_web_gestures.mjs\";\n"
+                   "const keepProp = (o) => o.keepProp;\n"
+                   "const keepMeth = 1;\n"
+                   "const mObj = { keepMeth() { return 2; }, get keepGet() { return 3; } };\n"
+                   "const keepGet = 4;\n"
+                   "const inTmpl = 1;\n"
+                   "export function keepShort() { return { keepShort }; }\n"
+                   "export function keepUserDestr() { const _p = { keepUserDestr: 9 }; const { keepUserDestr } = _p; return keepUserDestr; }\n"
+                   "export function recWork(v) { return useAlive(v) + gestHelper(v) + keepProp({ keepProp: 1 }) + mObj[\"keepMeth\"]() + keepMeth + keepGet + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr() + `${inTmpl}`; }\n"))
+         (host (cat "import { recWork, keepShort, keepUserDestr } from \"./am_web_reconciler.mjs\";\n"
+                    "export class AlienWebHost { run(v) { return recWork(v) + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr(); } }\n"
+                    "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot() { return new AlienWebHost(); }\n"
+                    "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n"))
+         (slim (wb/bundle-core-js-slim proto codec meas nat gest rec host))
+         (sh-out (wb/bundle-core-js-sources proto codec meas nat gest-sh
+                   "export function R() {}\n"
+                   "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (tdz-out (wb/bundle-core-js-sources proto codec meas nat gest-tdz
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (mth-out (wb/bundle-core-js-sources proto codec meas nat gest-mth
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (upd-out (wb/bundle-core-js-sources proto codec meas nat gest-upd
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n")))
+    (need (and (not (s/contains slim "deadAlias")) (not (s/contains slim "deadFn")))
+          "dead export const alias to AM.deadFn must prune both alias and target proto function")
+    (need (and (not (s/contains slim "FOO")) (not (s/contains slim "BAR"))
+               (s/contains slim "if(x===11)return[11,-5,(-5)**2];"))
+          (cat "intra-module ALL_CAPS consts must fold across if-cond & arrays while parenthesizing (-5)**2: got " slim))
+    (need (and (s/contains sh-out "const FOO=11;") (s/contains sh-out "const[FOO]=x;"))
+          "destructured const [FOO] must disable intra-module bare constant folding")
+    (need (and (s/contains tdz-out "console.log(LATE);const LATE=11;"))
+          (cat "late non-prelude const must stay in place to preserve TDZ: got " tdz-out))
+    (need (and (s/contains mth-out "{FOO(){return 1;}}") (s/contains mth-out "const FOO=11;"))
+          (cat "object method FOO() must not be folded into numeric method 11(): got " mth-out))
+    (need (and (s/contains upd-out "(FOO)+=1;((BAR))++;++(BAZ);QUX??=5;") (s/contains upd-out "const FOO=11,BAR=2,BAZ=3,QUX=4;"))
+          (cat "parenthesized/compound/logical/inc/dec update targets must disable bare constant folding: got " upd-out))
+    (need (and (not (s/contains slim "useAlive")) (not (s/contains slim "gestHelper"))
+               (not (s/contains slim "recWork"))
+               (s/contains slim "export const{AlienWebHost}=_h;")
+               (s/contains slim "export const{TextMeasurer}=_m;")
+               (s/contains slim "o.keepProp")
+               (s/contains slim "function keepShort(){return{keepShort};}")
+               (s/contains slim "const{keepUserDestr}=_p;")
+               (s/contains slim "{keepMeth(){return 2;},get keepGet(){return 3;}}")
+               (s/contains slim "${inTmpl}"))
+          (cat "slim mangler must shorten internal IIFE exports while keeping public exports, user shorthand/destruct, .prop, methods/getters & templates: got " slim))
+    0))
+
+;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
+;; multi-line template literal preservation, and fail-closed validation.
+(def xa-cli-main () -> i64 (!io)
+  (let* ((proto "// protocol constants\nexport const MAGIC = 42;\nexport const NEG = -7;\nexport const UNUSED_CONST = 999;\nexport const X = 1, Y = (a, b) => a + b;\nexport function initHelper() { return MAGIC; }\nexport const INIT_VAL = initHelper();\nexport function usedFn(v) { return v === MAGIC; }\nexport function deadFn() { return UNUSED_CONST; }\n")
+         (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\nexport const check = (v) => AM.usedFn(v) ? (AM.MAGIC - AM.NEG) : 0;\n")
+         (meas "import { AM } from \"./am_web_codec.mjs\";\nexport class TextMeasurer { cap() { return -AM.NEG; } }\n")
+         (nat "export async function dispatchNative() { return 1; }\nexport class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n")
+         (gest "import { count, extra, check } from \"./am_web_codec.mjs\";\nexport const G = count + extra + check(42);\nexport const UNUSED_GEST = 7;\n")
+         (rec "export const R = 1;\n")
+         (host "import { G } from \"./am_web_gestures.mjs\";\nexport class AlienWebHost {}\nexport async function boot() { return G; }\n")
+         (out (wb/bundle-core-js-sources proto codec meas nat gest rec host))
+         ;; Dynamic AM access (including spaced AM ["MAGIC"]), shadowed params, and surviving dot chains stay sound.
+         (dyn-out (wb/bundle-core-js-sources "export const MAGIC = 42;\n"
+                    "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport const v = AM [\"MAGIC\"];\n"
+                    "export class TextMeasurer {}\n"
+                    "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                    "" ""
+                    "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
+         (chain-out (wb/bundle-core-js-sources "export const MAGIC = 42;\nexport const UNUSED = 9;\nexport function echo(MAGIC) { return MAGIC; }\n"
+                      "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport const s = AM.MAGIC.toString();\n"
+                      "export class TextMeasurer {}\n"
+                      "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                      "" ""
+                      "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
+         (dot-keep (wb/bundle-core-js-sources "export const MAGIC = 42;\nexport const UNUSED = 9;\n"
+                     "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport const s = AM.MAGIC.toString();\n"
+                     "export class TextMeasurer {}\n"
+                     "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                     "" ""
+                     "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
+         (local-sh (wb/bundle-core-js-sources "export const MAGIC = 42;\nexport function echo() { let MAGIC = 7; return MAGIC; }\n"
+                     "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport const v = AM.echo();\n"
+                     "export class TextMeasurer {}\n"
+                     "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                     "" ""
+                     "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
+         (eol-am (wb/bundle-core-js-sources "export const MAGIC = 42;\nexport function echo() { return 11; }\n"
+                   "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nconst x = AM\nexport const v = x.echo();\n"
+                   "export class TextMeasurer {}\n"
+                   "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                   "" ""
+                   "export class AlienWebHost {}\nexport async function boot() { return 0; }\n"))
+         (tmpl-src (cat "// lead comment `odd\nconst s = `line1\n  // keep-inside-template\n\nline4`;\n// tail comment\n"))
+         (tmpl-out (wb/strip-js-comments tmpl-src))
+         (min-js (wb/minify-glue-js (cat "/* block */ const re = /^a\\/b$/;\nconst x = a + +b; // tail\nconst y = c + /**/ +d;\nconst f = () => {}\nf();\nfunction g(){ return/*\n*/42; }\nif (true) /[/*]/.test(\"/\");\nif (true) {} /[/*]/.test(\"/\");\nlet r = 0; // cr-cmt" (bytes-byte 13) "r = 1;\nconst z = x < ! --y;\nconst d = tx / 16 + (a + b) / (c + 1);\nconst q = /foo/ in obj;\nconst s = true\n[\"toString\"]();\nclass C {\n  true;\n}\nif (false) new true;\nconst t = `keep  ${a + b}  spaces`;\n")))
+         (canon-meta "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n")
+         (canon-guard "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n")
+         (slim-host (cat "import { G } from \"./am_web_gestures.mjs\";\nexport class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return G;\n}\n" canon-guard))
+         (slim-out (wb/bundle-core-js-slim proto codec meas nat gest rec slim-host))
+         (slim-bad-quote (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\nif (meta('alien-wasm')) boot().catch((e) => console.error(e));\n") t))
+         (slim-bad-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot()\n{\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-trail (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                           (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n} const leaked = 1;\n" canon-guard) t))
+         (slim-bad-unclosed (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n") t))
+         (slim-bad-guard-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                 (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\nif (meta(\"alien-wasm\")) boot().catch((e) => console.error(e)); globalThis.hostReady = true;\n") t))
+         (slim-bad-meta-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                (cat "export class AlienWebHost {}\nconst meta = (n) => n, hostReady = (globalThis.hostReady = true);\nexport async function boot() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-fn-extra (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {} export function extra() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-midclose (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n} export function extra() {\n  return 2;\n}\n" canon-guard) t))
+         (slim-bad-blkcmt (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                            (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  /* { */\n}\nif (true) { /* } */\n  globalThis.hostReady = true;\n}\n" canon-guard) t))
+         (slim-bad-re-after-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                    (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  if (true) {} /[{]x/;\n}\nif (true) {\n  if (true) {} /[}]x/;\n  globalThis.hostReady = true;\n}\n" canon-guard) t))
+         (slim-bad-div-after-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                     (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {} / 2; } if (true) { globalThis.hostReady = 1 / 2; }\n" canon-guard) t))
+         (slim-bad-nl-re-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                 (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  if (true) {}\n  /[}]/;\n}\n" canon-guard) t))
+         (slim-bad-nl-div-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                  (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {}\n  / 2;\n}\n" canon-guard) t))
+         (slim-bad-ff-div-brace (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                                  (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  const x = {}" (bytes-byte 12) "/ 2;\n}\n" canon-guard) t))
+         (slim-bad-u2028-cmt (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                               (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  // comment" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "} if (true) {\n  sideEffect();\n}\n" canon-guard) t))
+         (slim-bad-lead-ff (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                             (cat "export class AlienWebHost {}\n" canon-meta (bytes-byte 12) "export async function boot() {\n  return 1;\n}\n" canon-guard) t))
+         (slim-bad-trail-ff (wb/bundle-core-js-checked-opts proto codec meas nat gest rec
+                              (cat "export class AlienWebHost {}\n" canon-meta "export async function boot() {\n  return 1;\n}\n" canon-guard (bytes-byte 12)) t))
+         (min-css (wb/minify-css "/* comment */\n@supports (width: 1/**/px) { .a { color: #fff; background: url(/img/foo\\)/*keep*/c.svg); width: calc(100% - 8px); } }\n"))
+         (rw-app (wb/rewrite-core-imports "import { AlienWebHost } from \"./am_web_host.mjs\";\nimport { TextMeasurer } from \"./am_web_measure.mjs\";\n"))
+         (bad-imp (wb/bundle-core-js-checked "import foo from \"./other.mjs\";\n" "" "" "" "" "" ""))
+         (bad-alias (wb/bundle-core-js-checked "export const a = 1;\n" "import { a as b } from \"./am_web_protocol.mjs\";\n" "" "" "" "" ""))
+         (bad-missing (wb/bundle-core-js-checked "export const a = 1;\n" "import { nonexistent } from \"./am_web_protocol.mjs\";\n" "" "" "" "" ""))
+         (bad-exp (wb/bundle-core-js-checked "export default 42;\n" "" "" "" "" "" ""))
+         (bad-reexp (wb/bundle-core-js-checked proto codec "" nat gest rec host))
+         (bad-destruct (wb/bundle-core-js-checked "export const { a } = foo;\n" codec meas nat gest rec host)))
+    (need (s/contains out "return{X,Y,INIT_VAL,initHelper,usedFn};") "constant-folded & root-preserving tree-shaken protocol exports")
+    (need (not (s/contains out "UNUSED_CONST")) "folded integer consts dropped from protocol")
+    (need (not (s/contains out "deadFn")) "unreferenced protocol function tree-shaken")
+    (need (s/contains out "v===42") "protocol constant folded inside protocol function")
+    (need (s/contains out "return-(-7)") "negative AM.NEG parenthesized to prevent --7")
+    (need (s/contains out "const AM=_p;") "namespace import rewrite")
+    (need (s/contains out "return{count,extra,check};") "unused AM pruned from codec return & used exports kept")
+    (need (s/contains dyn-out "const MAGIC=42;") "spaced dynamic AM [\"MAGIC\"] keeps constant export intact")
+    (need (s/contains chain-out "function echo(MAGIC){return MAGIC;}") "shadowed param disables bare folding")
+    (need (and (s/contains dot-keep "const MAGIC=42;") (not (s/contains dot-keep "UNUSED")))
+          "surviving AM.MAGIC.toString() retains MAGIC while dropping UNUSED")
+    (need (s/contains out "return{TextMeasurer};") "class export")
+    (need (s/contains out "return{AlienWebNativeRegistry,installStandardServices,scanFlatJson};") "public-only tree-shaken native exports")
+    (need (s/contains out "const{count,extra,check}=_c;") "verified named import rewrite")
+    (need (s/contains out "return{G};") "unused internal export omitted from return")
+    (need (not (s/contains out "// protocol")) "leading comment stripped")
+    (need (s/contains tmpl-out "  // keep-inside-template\n\nline4`;") "multi-line template literal preserved verbatim")
+    (need (not (s/contains tmpl-out "// lead comment")) "outer comment stripped")
+    (need (s/contains local-sh "let MAGIC=7;return MAGIC;") "local let MAGIC disables bare folding cleanly")
+    (need (s/contains eol-am "function echo(){return 11;}") "bare EOL AM disables tree-shaking cleanly")
+    (need (and (s/contains min-js "/^a\\/b$/") (s/contains min-js "a+ +b") (s/contains min-js "c+ +d")
+               (s/contains min-js "()=>{}\nf();") (s/contains min-js "return\n42;")
+               (s/contains min-js "if(true)/[/*]/.test(\"/\");")
+               (s/contains min-js "if(true){}/[/*]/.test(\"/\");") (s/contains min-js "r=1;")
+               (s/contains min-js "d=tx/16+(a+b)/(c+1);") (s/contains min-js "/foo/ in obj;")
+               (s/contains min-js "const s=true\n[\"toString\"]();")
+               (s/contains min-js "class C{true;}")
+               (s/contains min-js "if(false)new true;")
+               (not (s/contains min-js "<!--")) (s/contains min-js "`keep  ${a + b}  spaces`")
+               (not (s/contains min-js "block")) (not (s/contains min-js "tail")))
+          "minify-glue-js preserves ASI after }, /*\\n*/, CR comments, control/block regexes, /foo/ in obj, binary / compaction, boolean syntax contexts, + + & <! spacing")
+    (need (and (s/contains slim-out "export const{AlienWebHost}=_h;")
+               (s/contains slim-out "export const{TextMeasurer}=_m;")
+               (not (s/contains slim-out "async function boot"))
+               (not (s/contains slim-out "alien-wasm")))
+          "bundle-core-js-slim strips legacy boot() tail while preserving AlienWebHost & TextMeasurer")
+    (need (is-err? slim-bad-quote) "slim bundler rejects non-canonical single-quoted auto-boot guard")
+    (need (is-err? slim-bad-brace) "slim bundler rejects newline before boot() opening brace")
+    (need (is-err? slim-bad-trail) "slim bundler rejects trailing code on boot() closing brace line")
+    (need (is-err? slim-bad-unclosed) "slim bundler rejects unclosed boot() block")
+    (need (is-err? slim-bad-guard-extra) "slim bundler rejects trailing statement on auto-boot guard line")
+    (need (is-err? slim-bad-meta-extra) "slim bundler rejects trailing statement on meta line")
+    (need (is-err? slim-bad-fn-extra) "slim bundler rejects extra declaration on boot() header line")
+    (need (is-err? slim-bad-midclose) "slim bundler rejects mid-line close-then-reopen inside boot()")
+    (need (is-err? slim-bad-blkcmt) "slim bundler skips /* { */ block comments and rejects extra code after boot()")
+    (need (is-err? slim-bad-re-after-brace) "slim bundler fails closed on ambiguous regex after }")
+    (need (is-err? slim-bad-div-after-brace) "slim bundler fails closed on ambiguous division after }")
+    (need (is-err? slim-bad-nl-re-brace) "slim bundler fails closed on newline-separated regex after }")
+    (need (is-err? slim-bad-nl-div-brace) "slim bundler fails closed on newline-separated division after }")
+    (need (is-err? slim-bad-ff-div-brace) "slim bundler fails closed on form-feed / non-ASCII whitespace")
+    (need (is-err? slim-bad-u2028-cmt) "slim bundler fails closed on U+2028 line separator inside // comment")
+    (need (is-err? slim-bad-lead-ff) "slim bundler validates raw untrimmed suffix before boot() header")
+    (need (is-err? slim-bad-trail-ff) "slim bundler validates raw untrimmed suffix after auto-boot guard")
+    (need (and (s/contains min-css "width:1 px") (s/contains min-css "url(/img/foo\\)/*keep*/c.svg)")
+               (s/contains min-css "calc(100% - 8px)") (not (s/contains min-css "comment"))
+               (equal (wb/minify-css ":root { --payload: {a;}; }") ":root{--payload:{a;};}\n")
+               (equal (wb/minify-css ".foo\\{ .bar { color: red; }") ".foo\\{ .bar{color:red;}\n"))
+          "minify-css preserves 1/**/px token separation, escaped url(...), calc() spacing, custom-property {a;} & escaped-brace descendant combinator")
+    ;; Wave 23C audit regressions: regex after binary division, U+2028 inside /* */ ASI,
+    ;; nested/destructured param shadow, multiline static import & template-literal import data.
+    (let* ((div-re (wb/minify-glue-js "const ok = 8 / /[//]/.test(\"/\");\n"))
+           (u2028-cmt (wb/minify-glue-js (cat "function f(){return/*" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "*/ 1;}\n")))
+           (destr-proto (cat "export const N = 7;\nexport function f(x = 0 /* ) */, [N] = [2]) { return N; }\n"))
+           (destr-out (wb/bundle-core-js-sources destr-proto
+                        "import * as AM from \"./am_web_protocol.mjs\";\nexport function g() { return AM.f(); }\n"
+                        "export class TextMeasurer {}\n"
+                        "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                        "export function G() {}\n"
+                        "export function R() {}\n"
+                        "export class AlienWebHost {}\nexport async function boot() {}\n"))
+           (rw-data (wb/rewrite-core-imports
+                      (cat "import {\n  AlienWebHost\n} from \"./am_web_host.mjs\";\n"
+                           "import from, { TextMeasurer } from \"./am_web_measure.mjs\";\n"
+                           "import { \"./am_web_host.mjs\" as h1 } from \"./other.mjs\";\n"
+                           "import { \"host\" as h2 } from \"./am_web_host.mjs\";\n"
+                           "const x = 1\rimport { scanFlatJson } from './am_web_native.mjs';\n"
+                           "const z = 3" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)
+                           "import { installStandardServices } from \"./am_web_native.mjs\";\n"
+                           "const z2 = 4" (bytes-byte 226) (bytes-byte 128) (bytes-byte 169)
+                           "import { TextMeasurer as TM2 } from \"./am_web_measure.mjs\";\n"
+                           "let n = 0; n++\nimport \"./am_web_native.mjs\";\n"
+                           "let m = 4; m++\n/ 2; import { AlienWebHost as H4 } from \"./am_web_host.mjs\";\n"
+                           "const q = {}\n/ 2; import { AlienWebHost as H5 } from \"./am_web_host.mjs\";\n"
+                           "if (true) {}\n/[/*]/.test(\"*\");\nimport { AlienWebHost as H6 } from \"./am_web_host.mjs\";\n"
+                           "const o = { k: c ? 1 : 2 };\nlabel: {} /[/*]/.test(\"*\");\nimport { AlienWebHost as H7 } from \"./am_web_host.mjs\";\n"
+                           "const nc = a ?? b; const nc2 = c?.5 : 1;\nouter: {}\n/[/*]/.test(s);\nimport { AlienWebHost as H10 } from \"./am_web_host.mjs\";\n"
+                           "switch (k) { case 1: v = a ?? b; break; case 2: {}\n/[/*]/.test(s); }\n"
+                           "const ar = () => {\n}\n/[\"/*]/.test(s);\nimport { AlienWebHost as H9 } from \"./am_web_host.mjs\";\n"
+                           "const isUrl = s => /^https?:\\/\\//.test(s);\nconst isRe2 = s =>\n/'\\//.test(s);\n"
+                           "const rd = /a/ / 2; const rm = /a/ * 2;\n"
+                           "const qf = function({a}) {} / 2;\nimport { AlienWebHost as H8 } from \"./am_web_host.mjs\";\n"
+                           "const af = async function() {} / 2;\nimport { AlienWebHost as H11 } from \"./am_web_host.mjs\";\nconst af2 = 3 / 4;\n"
+                           "async function afd() {} /[/*]/.test(\"a\");\nimport { AlienWebHost as H12 } from \"./am_web_host.mjs\";\n"
+                           "const u28s = 1;" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "/[//]/.test('a');\nconst u28y = 2;\n"
+                           "const u29s = 1; // cmt" (bytes-byte 226) (bytes-byte 128) (bytes-byte 169) "/[/*]/.test('a');\nconst u29y = 3;\n"
+                           "const ts1 = `a${ /* { */ x }b`;\nimport { AlienWebHost as H13 } from \"./am_web_host.mjs\";\n"
+                           "const ts2 = `a${ // {\n x }b`;\nimport { AlienWebHost as H14 } from \"./am_web_host.mjs\";\n"
+                           "const ts3 = `a${ /}/.source + `x` }b`;\nimport { AlienWebHost as H15 } from \"./am_web_host.mjs\";\n"
+                           "export * as \"ns\" from \"./am_web_host.mjs\";\n"
+                           "export * as \"./am_web_host.mjs\" from \"./other.mjs\";\n"
+                           "export { TextMeasurer as TM3 } from \"./am_web_measure.mjs\";\n"
+                           "export * as nsHost from \"./am_web_host.mjs\";\n"
+                           "export const keepStr = \"./am_web_host.mjs\";\n"
+                           "class C { x;\nimport\n\"./am_web_host.mjs\"() {} }\n"
+                           "// cmt" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)
+                           "import \"./am_web_host.mjs\";\n"
+                           "import" (bytes-byte 194) (bytes-byte 160) "{ AlienWebHost as H3 } from \"./am_web_host.mjs\";\n"
+                           "const y = 2/*\n*/import { AlienWebNativeRegistry } from './am_web_native.mjs';\n"
+                           "const path = \"./am_web_host.mjs\";\n"
+                           "const settings = { import: \"./am_web_host.mjs\" };\n"
+                           "const obj = { import: 0 };\nobj.\nimport\n\"./am_web_host.mjs\";\n"
+                           "const " (bytes-byte 207) (bytes-byte 128) "import = 0;\n"
+                           (bytes-byte 207) (bytes-byte 128) "import\n\"./am_web_host.mjs\";\n"
+                           "const import" (bytes-byte 207) (bytes-byte 128) " = 0;\n"
+                           "import" (bytes-byte 207) (bytes-byte 128) "\n\"./am_web_host.mjs\";\n"
+                           "const tmpl = `\nimport { AlienWebHost } from \"./am_web_host.mjs\";\n`;\n"))))
+      (need (s/contains div-re "const ok=8/ /[//]/.test(\"/\");")
+            (cat "minify-glue-js must keep regex after binary /: got " div-re))
+      (need (s/contains u2028-cmt "return\n1;")
+            (cat "minify-glue-js must treat U+2028 in /* */ as ASI newline: got " u2028-cmt))
+      (need (s/contains destr-out "function f(x=0 ,[N]=[2]){return N;}")
+            (cat "commented/destructured param [N] must disable bare constant folding of N: got " destr-out))
+      (need (and (s/contains rw-data "import{AlienWebHost}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import from,{TextMeasurer} from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{\"./am_web_host.mjs\" as h1}from \"./other.mjs\";")
+                 (s/contains rw-data "import{\"host\" as h2}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{scanFlatJson}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{installStandardServices}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{TextMeasurer as TM2}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "n++\nimport \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "m++\n/2;import{AlienWebHost as H4}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const q={}\n/2;import{AlienWebHost as H5}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "if(true){}\n/[/*]/.test(\"*\");import{AlienWebHost as H6}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const o={k:c?1:2};label:{}/[/*]/.test(\"*\");import{AlienWebHost as H7}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const nc=a??b;const nc2=c?.5:1;outer:{}\n/[/*]/.test(s);import{AlienWebHost as H10}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "switch(k){case 1:v=a??b;break;case 2:{}\n/[/*]/.test(s);}")
+                 (s/contains rw-data "const ar=()=>{}\n/[\"/*]/.test(s);import{AlienWebHost as H9}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const isUrl=s=>/^https?:\\/\\//.test(s);")
+                 (s/contains rw-data "const isRe2=s=>\n/'\\//.test(s);")
+                 (s/contains rw-data "const rd=/a/ /2;const rm=/a/ *2;")
+                 (s/contains rw-data "const qf=function({a}){}/2;import{AlienWebHost as H8}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const af=async function(){}/2;import{AlienWebHost as H11}from \"./alien_touch_web.mjs\";const af2=3/4;")
+                 (s/contains rw-data "async function afd(){}/[/*]/.test(\"a\");import{AlienWebHost as H12}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const u28s=1;/[//]/.test('a');const u28y=2;")
+                 (s/contains rw-data "const u29s=1;/[/*]/.test('a');const u29y=3;")
+                 (s/contains rw-data "const ts1=`a${ /* { */ x }b`;import{AlienWebHost as H13}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const ts2=`a${ // {\n x }b`;import{AlienWebHost as H14}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const ts3=`a${ /}/.source + `x` }b`;import{AlienWebHost as H15}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as \"ns\" from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as \"./am_web_host.mjs\" from \"./other.mjs\";")
+                 (s/contains rw-data "export{TextMeasurer as TM3}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as nsHost from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export const keepStr=\"./am_web_host.mjs\";")
+                 (s/contains rw-data "class C{x;import\n\"./am_web_host.mjs\"(){}}")
+                 (s/contains rw-data "import \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data (cat "import" (bytes-byte 194) (bytes-byte 160) "{AlienWebHost as H3}from \"./alien_touch_web.mjs\";"))
+                 (s/contains rw-data "import{AlienWebNativeRegistry}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const path=\"./am_web_host.mjs\";")
+                 (s/contains rw-data "const settings={import:\"./am_web_host.mjs\"};")
+                 (s/contains rw-data "obj.\nimport\n\"./am_web_host.mjs\";")
+                 (s/contains rw-data (cat (bytes-byte 207) (bytes-byte 128) "import\n\"./am_web_host.mjs\";"))
+                 (s/contains rw-data (cat "import" (bytes-byte 207) (bytes-byte 128) "\n\"./am_web_host.mjs\";"))
+                 (s/contains rw-data "const tmpl=`\nimport { AlienWebHost } from \"./am_web_host.mjs\";\n`;"))
+            (cat "rewrite-core-imports must rewrite static imports (incl. ES2022 string names, from-binding, CR/U+2028/U+2029/NBSP/comment ASI) while preserving data & Unicode idents: got " rw-data)))
+    (need (and (s/contains rw-app "\"./alien_touch_web.mjs\"")
+               (not (s/contains rw-app "am_web_host.mjs"))
+               (not (s/contains rw-app "am_web_measure.mjs")))
+          "core imports rewritten to alien_touch_web.mjs")
+    (need (is-err? bad-imp) "unsupported external import must fail closed")
+    (need (is-err? bad-alias) "aliased named import must fail closed")
+    (need (is-err? bad-missing) "import of missing provider export must fail closed")
+    (need (is-err? bad-exp) "unsupported export default must fail closed")
+    (need (is-err? bad-reexp) "missing top-level bundle re-export must fail closed")
+    (need (is-err? bad-destruct) "unsupported destructuring export const must fail closed")
+    ;; Division after ++/--, line terminators, block comments with newlines and keyword-named properties inside
+    ;; ${...} must not open a regex, and a line break between `as` and an ES2022 string export name keeps the rewrite.
+    (let ((tdv (wb/rewrite-core-imports
+                 (cat "const tp1 = `v${a++ / 2}px`;\nimport { AlienWebHost as T1 } from \"./am_web_host.mjs\";\n"
+                      "const tp1b = `v${a-- / 2}px`;\nimport { AlienWebHost as T1B } from \"./am_web_host.mjs\";\n"
+                      "const tp2 = `v${a\n/ 2}px`;\nimport { AlienWebHost as T2 } from \"./am_web_host.mjs\";\n"
+                      "const tp2b = `v${a // c\n/ 2}px`;\nimport { AlienWebHost as T2B } from \"./am_web_host.mjs\";\n"
+                      "const tp3 = `v${a /* x\ny */ / 2}px`;\nimport { AlienWebHost as T3 } from \"./am_web_host.mjs\";\n"
+                      "const tp4 = `v${o.in / 2}px`;\nimport { AlienWebHost as T4 } from \"./am_web_host.mjs\";\n"
+                      "const tp4b = `v${o.of / 2}px`;\nimport { AlienWebHost as T4B } from \"./am_web_host.mjs\";\n"
+                      "export * as\n\"ns2\" from \"./am_web_host.mjs\";\n"
+                      "export * as" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "\"ns3\" from \"./am_web_host.mjs\";\n"
+                      "const tc5 = `a${ x /* { */ }b`;\nimport { AlienWebHost as T5 } from \"./am_web_host.mjs\";\n"
+                      "const tr6 = `a${ /}/.test(\"`\") }b`;\nimport { AlienWebHost as T6 } from \"./am_web_host.mjs\";\n"))))
+      (need (and (s/contains tdv "{AlienWebHost as T1}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T1B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T2}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T2B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T3}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T4}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T4B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "\"ns2\" from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "\"ns3\" from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T5}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T6}from \"./alien_touch_web.mjs\"")
+                 (not (s/contains tdv "am_web_host.mjs")))
+            (cat "template division and multi-line export-as must keep core imports rewritten: got " tdv)))
+    (test-pure-str-helpers)
+    (test-w24b-bundler)
+    (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
+    0))

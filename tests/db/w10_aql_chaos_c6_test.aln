@@ -1,0 +1,716 @@
+;;; tests/db/w10_aql_chaos_c6_test.aln -- Wave 10 Cycle 6 Pure-AQL Property, Differential & Chaos Fuzz Swarm
+;;; Runs 1,300 deterministic property, differential and chaos trials across three swarms:
+;;;   1. 500 random cidx composite key ordering, NUL-freedom, -0.0 == +0.0 & prefix/range-scan trials.
+;;;   2. 500 random aql relational differential trials (Hash == Sort-Merge == Nested-Loop INNER/LEFT joins,
+;;;      aql-sum-ge, aql-agg-group, window functions, and Materialized View refresh parity).
+;;;   3. 300 random Pager + WAL + FTS + HNSW + JSONB adversarial fuzz inputs (torn WAL frames, corrupt
+;;;      page CRCs, edge-case Unicode/empty/huge JSONB & FTS, malformed HNSW/vector queries).
+;;; Compile & run:
+;;;   build/alien --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.cidx :as cx)
+(import db.aql :as aq)
+(import db.wal :as wal)
+(import db.pager :as pg)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.vector :as vec)
+
+;; ---------------------------------------------------------------------------
+;; 0. Deterministic PRNG & Common Helpers
+;; ---------------------------------------------------------------------------
+
+;; Advance the deterministic LCG PRNG without 61-bit fixnum overflow.
+(def- rng ((s i64)) -> i64
+  (let ((x (fxmod (fx* (if (fx<= s 0) 1 s) 48271) 2147483647)))
+    (if (fx<= x 0) 1 x)))
+
+;; Non-negative bounded draw in [0, m).
+(def- rng-mod ((s i64) (m i64)) -> i64
+  (if (fx<= m 0) 0 (fxmod (if (fx< s 0) (fx- 0 s) s) m)))
+
+;; Lexicographic byte comparison of two binary strings (-1, 0, 1).
+(def- bytes-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) 0)
+    ((fx>= i na) -1)
+    ((fx>= i nb) 1)
+    (t (let ((ca (byte a i)) (cb (byte b i)))
+         (cond
+           ((fx< ca cb) -1)
+           ((fx> ca cb) 1)
+           (t (bytes-cmp-loop a b (fx+ i 1) na nb)))))))
+
+;; Compare two byte strings lexicographically.
+(def- bytes-cmp ((a str) (b str)) -> i64
+  (bytes-cmp-loop a b 0 (len a) (len b)))
+
+;; True when binary string s contains no 0x00 byte.
+(def- no-nul-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (byte s i) 0) nil)
+    (t (no-nul-loop s (fx+ i 1) n))))
+
+;; Check that s is NUL-free.
+(def- no-nul-p ((s str)) -> bool
+  (no-nul-loop s 0 (len s)))
+
+;; Print a failure diagnostic once and return 1 on failure or 0 on pass.
+(def- report-trial ((ok bool) (tag str) (i i64) (seed i64)) -> i64 !io
+  (if ok
+    0
+    (let ((_ (print (cat "[FAIL] " tag " trial=" (str i) " seed=" (str seed))))) 1)))
+
+;; Convert string bytes into a u8-vec.
+(def- str->u8 ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Convert a u8-vec back to a binary string.
+(def- u8->str ((v u8-vec)) -> str
+  (bytes-from-tvec v 0 (u8-vec-len v)))
+
+;; Replace byte i of s with byte value b.
+(def- replace-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxmod b 256)) (sub s (fx+ i 1) (len s))))
+
+;; Flip one deterministic bit in s[lo..hi).
+(def- flip-bit ((s str) (lo i64) (hi i64) (seed i64)) -> str
+  (if (fx<= hi lo)
+    s
+    (let ((i (fx+ lo (rng-mod seed (fx- hi lo)))))
+      (replace-byte s i (fxxor (byte s i) (fxshl 1 (rng-mod (rng seed) 8)))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Swarm 1: 500 Random cidx Composite Key Ordering & Prefix-Range Trials
+;; ---------------------------------------------------------------------------
+
+;; Build a random string that frequently contains embedded 0x00, 0x01 and 0x02 bytes.
+(def- rand-str-loop ((s i64) (rem i64) (acc (list str))) -> str
+  (if (fx<= rem 0)
+    (bytes-concat (reverse acc))
+    (let* ((s1 (rng s))
+           (k (rng-mod s1 10))
+           (b (cond
+                ((fx= k 0) 0)
+                ((fx= k 1) 1)
+                ((fx= k 2) 2)
+                ((fx= k 3) 3)
+                ((fx= k 4) 255)
+                (t (fx+ 97 (rng-mod (rng s1) 6))))))
+      (rand-str-loop s1 (fx- rem 1) (cons (bytes-byte b) acc)))))
+
+;; Generate a random DbVal covering NULL, bool, extreme i64, -0.0/+0.0/NaN/finite f64, and escaped text.
+(def- rand-cidx-val ((s i64)) -> dbt/DbVal
+  (let* ((s1 (rng s))
+         (tag (rng-mod s1 6))
+         (s2 (rng s1)))
+    (case tag
+      ((0) (dbt/DbNull))
+      ((1) (dbt/DbBool (fx= (rng-mod s2 2) 1)))
+      ((2)
+       (case (rng-mod s2 6)
+         ((0) (dbt/DbInt (dbt/DB-I61-MIN)))
+         ((1) (dbt/DbInt (dbt/DB-I61-MAX)))
+         ((2) (dbt/DbInt -1))
+         ((3) (dbt/DbInt 0))
+         ((4) (dbt/DbInt 1))
+         (else (dbt/DbInt (fx- (rng-mod (rng s2) 201) 100)))))
+      ((3)
+       (case (rng-mod s2 7)
+         ((0) (dbt/DbReal -0.0))
+         ((1) (dbt/DbReal 0.0))
+         ((2) (dbt/DbReal (f64/ 0.0 0.0)))
+         ((3) (dbt/DbReal -1.0e20))
+         ((4) (dbt/DbReal 1.0e20))
+         ((5) (dbt/DbReal (f64/ (f64 (fx- (rng-mod (rng s2) 41) 20)) 4.0)))
+         (else (dbt/DbReal -0.25))))
+      ((4) (dbt/DbText (rand-str-loop s2 (rng-mod s2 5) nil)))
+      (else (dbt/DbBytes (rand-str-loop s2 (rng-mod s2 4) nil))))))
+
+;; Generate a 3-column tuple of random DbVals.
+(def- rand-tuple3 ((s i64)) -> (list dbt/DbVal)
+  (let* ((s1 (rng s)) (s2 (rng s1)) (s3 (rng s2)))
+    (list (rand-cidx-val s1) (rand-cidx-val s2) (rand-cidx-val s3))))
+
+;; Compare two DbVal lists lexicographically using aql-val-cmp.
+(def- tuple-cmp ((a (list dbt/DbVal)) (b (list dbt/DbVal))) -> i64
+  (cond
+    ((and (null a) (null b)) 0)
+    ((null a) -1)
+    ((null b) 1)
+    (t (let ((c (aq/aql-val-cmp (car a) (car b))))
+         (if (fx= c 0) (tuple-cmp (cdr a) (cdr b)) c)))))
+
+;; Signum (-1, 0, 1) for integer comparison.
+(def- sgn ((x i64)) -> i64
+  (cond ((fx< x 0) -1) ((fx> x 0) 1) (t 0)))
+
+;; True when two DbVal lists have equal length and aql-val-cmp == 0 pairwise.
+(def- tuple-prefix-eq ((vals (list dbt/DbVal)) (pfx (list dbt/DbVal))) -> bool
+  (cond
+    ((null pfx) t)
+    ((null vals) nil)
+    ((fx= (aq/aql-val-cmp (car vals) (car pfx)) 0) (tuple-prefix-eq (cdr vals) (cdr pfx)))
+    (t nil)))
+
+;; Build n random 3-column DbRows for a composite index trial.
+(def- make-cidx-rows ((i i64) (n i64) (s i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (rng s))
+           (vs (rand-tuple3 s1))
+           (r (dbt/make-dbrow i (vec (dbt/DbInt i) (nth 0 vs) (nth 1 vs) (nth 2 vs)))))
+      (make-cidx-rows (fx+ i 1) n (rng (rng (rng s1))) (cons r acc)))))
+
+;; Brute-force pks matching prefix pfx, sorted by encoded composite key.
+(def- brute-prefix-pks ((rows (list dbt/DbRow)) (pfx (list dbt/DbVal)) (acc (list (pair str i64))))
+    -> (list i64)
+  (if (null rows)
+    (map-pairs-snd (sort-key-pairs acc))
+    (let* ((r (car rows))
+           (vs (cx/cidx-row-vals r (list 1 2 3)))
+           (pk (dbt/dbrow-pk r)))
+      (if (tuple-prefix-eq vs pfx)
+        (brute-prefix-pks (cdr rows) pfx (cons (cons (cx/cidx-encode-key vs pk) pk) acc))
+        (brute-prefix-pks (cdr rows) pfx acc)))))
+
+;; Insertion sort of (encoded-key . pk) pairs by bytes-cmp.
+(def- insert-key-pair ((x (pair str i64)) (xs (list (pair str i64)))) -> (list (pair str i64))
+  (cond
+    ((null xs) (list x))
+    ((fx<= (bytes-cmp (car x) (car (car xs))) 0) (cons x xs))
+    (t (cons (car xs) (insert-key-pair x (cdr xs))))))
+
+;; Sort (encoded-key . pk) list by ascending byte key.
+(def- sort-key-pairs ((xs (list (pair str i64)))) -> (list (pair str i64))
+  (if (null xs) nil (insert-key-pair (car xs) (sort-key-pairs (cdr xs)))))
+
+;; Extract second components of a list of (str . i64) pairs.
+(def- map-pairs-snd ((xs (list (pair str i64)))) -> (list i64)
+  (if (null xs) nil (cons (cdr (car xs)) (map-pairs-snd (cdr xs)))))
+
+;; Run one cidx composite key ordering + prefix-scan trial.
+(def- cidx-one-trial ((seed i64)) -> bool
+  (let* ((t1 (rand-tuple3 seed))
+         (s2 (rng (rng (rng seed))))
+         (t2 (rand-tuple3 s2))
+         (pk1 (rng-mod seed 50))
+         (pk2 (rng-mod s2 50))
+         (k1 (cx/cidx-encode-key t1 pk1))
+         (k2 (cx/cidx-encode-key t2 pk2))
+         (tc (tuple-cmp t1 t2))
+         (sem-c (if (fx= tc 0) (sgn (fx- pk1 pk2)) tc))
+         (enc-c (bytes-cmp k1 k2))
+         (zneg (cx/cidx-enc-one (dbt/DbReal -0.0)))
+         (zpos (cx/cidx-enc-one (dbt/DbReal 0.0)))
+         (rows (make-cidx-rows 0 (fx+ 6 (rng-mod seed 12)) (rng s2) nil))
+         (cx0 (cx/cidx-create "c_fuzz" 1 (list 1 2 3) nil))
+         (cx1 (res/result-unwrap-or (cx/cidx-build cx0 rows) cx0))
+         (pick (nth (rng-mod s2 (len rows)) rows))
+         (pvals (cx/cidx-row-vals pick (list 1 2 3)))
+         (p1 (list (nth 0 pvals)))
+         (p2 (list (nth 0 pvals) (nth 1 pvals)))
+         (got1 (cx/cidx-prefix-scan cx1 p1 -1))
+         (exp1 (brute-prefix-pks rows p1 nil))
+         (got2 (cx/cidx-prefix-scan cx1 p2 -1))
+         (exp2 (brute-prefix-pks rows p2 nil)))
+    (and (fx= enc-c sem-c) (no-nul-p k1) (no-nul-p k2) (equal zneg zpos)
+         (equal got1 exp1) (equal got2 exp2))))
+
+;; Run 500 cidx composite index trials.
+(def- swarm1-cidx ((i i64) (n i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let ((f (report-trial (cidx-one-trial seed) "SWARM1-CIDX" i seed)))
+      (swarm1-cidx (fx+ i 1) n (rng (fx+ seed 13)) (fx+ fails f)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Swarm 2: 500 Random aql Relational Differential Trials
+;; ---------------------------------------------------------------------------
+
+;; Generate a random join key value (small int, NULL, -0.0, +0.0, NaN, or short text).
+(def- rand-join-val ((s i64)) -> dbt/DbVal
+  (let ((k (rng-mod s 10)))
+    (cond
+      ((fx= k 0) (dbt/DbNull))
+      ((fx= k 1) (dbt/DbReal -0.0))
+      ((fx= k 2) (dbt/DbReal 0.0))
+      ((fx= k 3) (dbt/DbReal (f64/ 0.0 0.0)))
+      ((fx< k 7) (dbt/DbInt (rng-mod (rng s) 5)))
+      (t (dbt/DbText (cat "k" (str (rng-mod (rng s) 3))))))))
+
+;; Build n random 3-column AQL rows: [id, key, val].
+(def- rand-aql-rows ((i i64) (n i64) (s i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (rng s))
+           (s2 (rng s1))
+           (r (vec (dbt/DbInt i) (rand-join-val s1) (dbt/DbInt (fx- (rng-mod s2 41) 20)))))
+      (rand-aql-rows (fx+ i 1) n (rng s2) (cons r acc)))))
+
+;; Concatenate two value vectors.
+(def- vec-concat ((a (vec dbt/DbVal)) (b (vec dbt/DbVal))) -> (vec dbt/DbVal)
+  (vec-concat-loop a b 0 (len a) 0 (len b) nil))
+
+;; Accumulator loop for vec-concat.
+(def- vec-concat-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (ia i64) (na i64) (ib i64) (nb i64)
+                       (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+  (cond
+    ((fx< ia na) (vec-concat-loop a b (fx+ ia 1) na ib nb (cons (at a ia) acc)))
+    ((fx< ib nb) (vec-concat-loop a b ia na (fx+ ib 1) nb (cons (at b ib) acc)))
+    (t (apply vec (reverse acc)))))
+
+;; Vector of n NULL DbVals.
+(def- null-vec ((n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+  (if (fx<= n 0) (apply vec acc) (null-vec (fx- n 1) (cons (dbt/DbNull) acc))))
+
+;; Independent reference join-key equality (does not call aql-key-str; NULL and NaN never match, -0.0 == +0.0).
+(def- ref-join-key-eq ((a dbt/DbVal) (b dbt/DbVal)) -> bool
+  (match a
+    (dbt/DbNull nil)
+    ((dbt/DbBool x) (match b ((dbt/DbBool y) (eq x y)) (_ nil)))
+    ((dbt/DbInt x) (match b ((dbt/DbInt y) (fx= x y)) (_ nil)))
+    ((dbt/DbReal x)
+     (if (not (f64= x x))
+       nil
+       (match b ((dbt/DbReal y) (and (f64= y y) (f64= x y))) (_ nil))))
+    ((dbt/DbText x) (match b ((dbt/DbText y) (equal x y)) (_ nil)))
+    ((dbt/DbBytes x) (match b ((dbt/DbBytes y) (equal x y)) (_ nil)))))
+
+;; Reference nested-loop INNER or LEFT join on column 1 using independent key equality.
+(def- ref-nl-join-one ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal))))
+    -> (list (vec dbt/DbVal))
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (if (ref-join-key-eq (at l 1) (at r 1))
+        (ref-nl-join-one l (cdr rs) (cons (vec-concat l r) acc))
+        (ref-nl-join-one l (cdr rs) acc)))))
+
+;; Reference nested-loop join over all left rows.
+(def- ref-nl-join ((left? bool) (ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal))) (rw i64)
+                   (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null ls)
+    acc
+    (let ((ms (ref-nl-join-one (car ls) rs nil)))
+      (if (and left? (null ms))
+        (ref-nl-join left? (cdr ls) rs rw (append acc (list (vec-concat (car ls) (null-vec rw nil)))))
+        (ref-nl-join left? (cdr ls) rs rw (append acc ms))))))
+
+;; Canonicalize a list of rows by sorting on all 6 columns ascending.
+(def- canon-join-rows ((rows (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (aq/aql-order-by rows (list (cons 0 nil) (cons 1 nil) (cons 2 nil) (cons 3 nil) (cons 4 nil) (cons 5 nil))))
+
+;; Value-level row list equality using aql-val-cmp (handles NaN == NaN and -0.0 == +0.0 cleanly).
+(def- rows-eq ((a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((fx= (aq/aql-rows-cmp (car a) (car b) (list (cons 0 nil) (cons 1 nil) (cons 2 nil) (cons 3 nil) (cons 4 nil) (cons 5 nil))) 0)
+     (rows-eq (cdr a) (cdr b)))
+    (t nil)))
+
+;; Brute-force sum and count of integer values >= thresh in column 2.
+(def- brute-sum-ge ((rows (list (vec dbt/DbVal))) (thresh i64) (s i64) (c i64)) -> (pair i64 i64)
+  (if (null rows)
+    (cons s c)
+    (let ((v (match (at (car rows) 2) ((dbt/DbInt n) n) (_ (fx- thresh 1)))))
+      (if (fx>= v thresh)
+        (brute-sum-ge (cdr rows) thresh (fx+ s v) (fx+ c 1))
+        (brute-sum-ge (cdr rows) thresh s c)))))
+
+;; Schema for temporary AQL snapshot table.
+(def- aql-fuzz-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "t" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "grp" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil ""))
+    nil 'full))
+
+;; Populate an integer snapshot table from rows [id, grp, val].
+(def- put-int-rows ((snap st/DbSnap) (i i64) (n i64) (s i64)) -> (pair st/DbSnap (list (vec dbt/DbVal)))
+  (put-int-rows-loop snap i n s nil))
+
+;; Accumulator loop for put-int-rows.
+(def- put-int-rows-loop ((snap st/DbSnap) (i i64) (n i64) (s i64) (acc (list (vec dbt/DbVal))))
+    -> (pair st/DbSnap (list (vec dbt/DbVal)))
+  (if (fx>= i n)
+    (cons snap (reverse acc))
+    (let* ((s1 (rng s))
+           (s2 (rng s1))
+           (g (rng-mod s1 4))
+           (v (fx- (rng-mod s2 51) 25))
+           (rv (vec (dbt/DbInt i) (dbt/DbInt g) (dbt/DbInt v)))
+           (snap2 (res/result-unwrap-or (st/db-snap-put snap 1 (dbt/make-dbrow i rv)) snap)))
+      (put-int-rows-loop snap2 (fx+ i 1) n (rng s2) (cons rv acc)))))
+
+;; Brute-force sum of col 2 for rows matching grp == g.
+(def- brute-grp-sum ((rows (list (vec dbt/DbVal))) (g i64) (s i64) (c i64)) -> (pair i64 i64)
+  (if (null rows)
+    (cons s c)
+    (let* ((r (car rows))
+           (rg (match (at r 1) ((dbt/DbInt x) x) (_ -999)))
+           (rv (match (at r 2) ((dbt/DbInt x) x) (_ 0))))
+      (if (fx= rg g)
+        (brute-grp-sum (cdr rows) g (fx+ s rv) (fx+ c 1))
+        (brute-grp-sum (cdr rows) g s c)))))
+
+;; Verify every group row returned by aql-agg-group matches brute-force count & sum.
+(def- check-group-rows ((grows (list (vec dbt/DbVal))) (all (list (vec dbt/DbVal)))) -> bool
+  (if (null grows)
+    t
+    (let* ((gr (car grows))
+           (g (match (at gr 0) ((dbt/DbInt x) x) (_ -999)))
+           (got-cnt (match (at gr 1) ((dbt/DbInt x) x) (_ -1)))
+           (got-sum (match (at gr 3) ((dbt/DbInt x) x) (_ -999999)))
+           (exp (brute-grp-sum all g 0 0)))
+      (if (and (fx= got-cnt (cdr exp)) (fx= got-sum (car exp)))
+        (check-group-rows (cdr grows) all)
+        nil))))
+
+;; Verify window functions (row-number, rank, running-sum, moving-avg, lag-lead) on a single-partition sorted list.
+(def- check-windows ((rows (list (vec dbt/DbVal)))) -> bool
+  (let* ((ord (list (cons 2 nil) (cons 0 nil)))
+         (sorted (aq/aql-order-by rows ord))
+         (rn (aq/aql-win-row-number sorted nil ord))
+         (rk (aq/aql-win-rank sorted nil ord))
+         (rsum (res/result-unwrap-or (aq/aql-win-running-sum sorted nil ord 2) nil))
+         (mavg (aq/aql-win-moving-avg sorted nil ord 2 3))
+         (lag1 (aq/aql-win-lag-lead sorted nil ord 2 -1 (dbt/DbNull)))
+         (n (len sorted)))
+    (and (fx= (len rn) n) (fx= (len rk) n) (fx= (len rsum) n) (fx= (len mavg) n) (fx= (len lag1) n)
+         (check-win-loop sorted rn rsum lag1 0 0 (dbt/DbNull)))))
+
+;; Element-by-element reference check for row-number, running-sum, and lag-1.
+(def- check-win-loop ((sorted (list (vec dbt/DbVal))) (rn (list (vec dbt/DbVal)))
+                      (rsum (list (vec dbt/DbVal))) (lag1 (list (vec dbt/DbVal)))
+                      (idx i64) (acc-sum i64) (prev dbt/DbVal)) -> bool
+  (if (null sorted)
+    t
+    (let* ((r (car sorted))
+           (v (match (at r 2) ((dbt/DbInt x) x) (_ 0)))
+           (nsum (fx+ acc-sum v))
+           (got-rn (match (at (car rn) 3) ((dbt/DbInt x) x) (_ -1)))
+           (got-rs (match (at (car rsum) 3) ((dbt/DbInt x) x) (_ -999999)))
+           (got-lg (at (car lag1) 3)))
+      (if (and (fx= got-rn (fx+ idx 1)) (fx= got-rs nsum) (fx= (aq/aql-val-cmp got-lg prev) 0))
+        (check-win-loop (cdr sorted) (cdr rn) (cdr rsum) (cdr lag1) (fx+ idx 1) nsum (at r 2))
+        nil))))
+
+;; Verify Materialized View refresh parity after mutating a snapshot.
+(def- check-matview ((snap st/DbSnap) (seed i64)) -> bool
+  (let* ((plan (aq/AqlPFilter (aq/AqlPScan 1) (aq/AqlGe 2 (dbt/DbInt 0))))
+         (reg0 (res/result-unwrap-or (aq/aql-matview-create (map) "mv_pos" snap plan) (map)))
+         (extra (dbt/make-dbrow 999 (vec (dbt/DbInt 999) (dbt/DbInt 1) (dbt/DbInt (fx+ 1 (rng-mod seed 50))))))
+         (snap2 (res/result-unwrap-or (st/db-snap-put snap 1 extra) snap))
+         (reg1 (res/result-unwrap-or (aq/aql-matview-refresh reg0 "mv_pos" snap2) reg0))
+         (mv-rows (res/result-unwrap-or (aq/aql-matview-query reg1 "mv_pos" (aq/AqlTrue)) nil))
+         (fresh (res/result-unwrap-or (aq/aql-run snap2 plan) nil)))
+    (equal (aq/aql-order-by mv-rows (list (cons 0 nil)))
+           (aq/aql-order-by fresh (list (cons 0 nil))))))
+
+;; Run one relational differential trial (joins, sum-ge, group-by, windows, matview).
+(def- aql-one-trial ((seed i64)) -> bool
+  (let* ((nl (rng-mod seed 18))
+         (nr (rng-mod (rng seed) 18))
+         (ls (rand-aql-rows 0 nl (rng seed) nil))
+         (rs (rand-aql-rows 100 nr (rng (rng seed)) nil))
+         (h-in (canon-join-rows (aq/aql-hash-join (aq/AqlInner) ls rs (list 1) (list 1) 3)))
+         (m-in (canon-join-rows (aq/aql-sort-merge-join (aq/AqlInner) ls rs (list 1) (list 1) 3)))
+         (r-in (canon-join-rows (ref-nl-join nil ls rs 3 nil)))
+         (h-lf (canon-join-rows (aq/aql-hash-join (aq/AqlLeft) ls rs (list 1) (list 1) 3)))
+         (m-lf (canon-join-rows (aq/aql-sort-merge-join (aq/AqlLeft) ls rs (list 1) (list 1) 3)))
+         (r-lf (canon-join-rows (ref-nl-join t ls rs 3 nil)))
+         (e0 (st/db-empty-snap "aqlc6fuzz012345"))
+         (s0 (res/result-unwrap-or (st/db-create-table e0 (aql-fuzz-schema)) e0))
+         (built (put-int-rows s0 0 (fx+ 2 (rng-mod seed 16)) (rng (rng (rng seed)))))
+         (snap (car built))
+         (irows (cdr built))
+         (thresh (fx- (rng-mod seed 31) 15))
+         (got-sge (res/result-unwrap-or (aq/aql-sum-ge snap 1 2 thresh) (cons -1 -1)))
+         (exp-sge (brute-sum-ge irows thresh 0 0))
+         (grp-ok (match (aq/aql-agg-group irows (list 1) 2)
+                   ((res/Err _) nil)
+                   ((res/Ok grows) (and (fx> (len grows) 0) (check-group-rows grows irows))))))
+    (and (rows-eq h-in r-in) (rows-eq m-in r-in)
+         (rows-eq h-lf r-lf) (rows-eq m-lf r-lf)
+         (equal got-sge exp-sge)
+         grp-ok
+         (check-windows irows)
+         (check-matview snap seed))))
+
+;; Run 500 AQL relational differential trials.
+(def- swarm2-aql ((i i64) (n i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let ((f (report-trial (aql-one-trial seed) "SWARM2-AQL" i seed)))
+      (swarm2-aql (fx+ i 1) n (rng (fx+ seed 29)) (fx+ fails f)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Swarm 3: 300 Random Pager + WAL + FTS + HNSW + JSONB Adversarial Inputs
+;; ---------------------------------------------------------------------------
+
+;; Two-column (id, val) integer table schema used by the adversarial WAL fuzz trials.
+(def- dist-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "kv" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil ""))
+    nil 'full))
+
+;; Build a kv DbRow.
+(def- kv-row ((k i64) (v i64)) -> dbt/DbRow
+  (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt v))))
+
+;; Extract integer val column from a DbRow (or -999999).
+(def- kv-val ((r dbt/DbRow)) -> i64
+  (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt x) x) (_ -999999)))
+
+;; Check whether a Result is Err.
+(def- (is-err a) ((r (res/Result a dbt/DbErr))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; Return byte length of a file via fd-fstat, or 0 if absent.
+(def- file-size ((path str)) -> i64 !fs
+  (let* ((fd (fd-open path 0 0))
+         (sz (if (fx>= fd 0) (fd-size fd) 0))
+         (_ (if (fx>= fd 0) (fd-close fd) 0)))
+    (if (fx< sz 0) 0 sz)))
+
+;; Overwrite one byte in a file at offset off.
+(def- file-poke ((path str) (off i64) (b i64)) -> i64 !fs
+  (let* ((fd (fd-open path 2 0))
+         (rc (if (fx>= fd 0) (fd-pwrite fd (bytes-byte (fxmod b 256)) off) -1))
+         (_ (if (fx>= fd 0) (fd-close fd) 0)))
+    rc))
+
+;; Truncate a file to n bytes.
+(def- file-trunc ((path str) (n i64)) -> i64 !fs
+  (let* ((fd (fd-open path 2 0))
+         (rc (if (fx>= fd 0) (fd-ftruncate fd n) -1))
+         (_ (if (fx>= fd 0) (fd-close fd) 0)))
+    rc))
+
+;; Encode single-op transactions j..k (1-based) with monotonic lsn=j, tx-id=j and ground-truth val=j*10+7.
+(def- build-wal-txns ((snap st/DbSnap) (j i64) (k i64) (acc (list str))) -> str
+  (if (fx> j k)
+    (bytes-concat (reverse acc))
+    (let* ((op (list (st/TxnPut 1 j (kv-row j (fx+ (fx* j 10) 7)))))
+           (frame (match (wal/wal-encode-txn snap j j op)
+                    ((res/Ok bs) bs)
+                    ((res/Err e) (error (str e))))))
+      (build-wal-txns snap (fx+ j 1) k (cons frame acc)))))
+
+;; Verify that keys j..k are all present in snap with exact ground-truth value j*10+7.
+(def- wal-check-present ((snap st/DbSnap) (j i64) (k i64)) -> bool
+  (if (fx> j k)
+    t
+    (match (st/db-snap-get snap 1 j)
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (if (fx= (kv-val r) (fx+ (fx* j 10) 7))
+         (wal-check-present snap (fx+ j 1) k)
+         nil)))))
+
+;; Verify that keys j..hi are all absent in snap.
+(def- wal-check-absent ((snap st/DbSnap) (j i64) (hi i64)) -> bool
+  (if (fx> j hi)
+    t
+    (match (st/db-snap-get snap 1 j)
+      ((res/Ok _) nil)
+      ((res/Err _) (wal-check-absent snap (fx+ j 1) hi)))))
+
+;; True when snap matches an exact committed prefix 1..m (0 <= m <= k) with keys m+1..k absent.
+(def- wal-matches-prefix-loop ((snap st/DbSnap) (m i64) (k i64)) -> bool
+  (cond
+    ((fx> m k) nil)
+    ((and (wal-check-present snap 1 m) (wal-check-absent snap (fx+ m 1) k)) t)
+    (t (wal-matches-prefix-loop snap (fx+ m 1) k))))
+
+;; 75 ADBW v1 WAL trials: 45 torn-tail prefix recovery trials + 30 corrupt-header / mid-log trials.
+(def- fuzz-wal-loop ((base st/DbSnap) (hdr str) (i i64) (n i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let* ((k (fx+ 2 (rng-mod seed 5)))
+           (prefix (cat hdr (build-wal-txns base 1 k nil)))
+           (ok (cond
+                 ;; Torn-tail trials: append valid txns 1..k plus a truncated partial txn k+1;
+                 ;; must recover Ok with exact committed prefix 1..k and key k+1 absent.
+                 ((fx< i 45)
+                  (let* ((tx-next (build-wal-txns base (fx+ k 1) (fx+ k 1) nil))
+                         (cut (fx+ 1 (rng-mod (rng seed) (fx- (len tx-next) 1))))
+                         (torn-wal (cat prefix (sub tx-next 0 cut))))
+                    (match (wal/wal-replay base 0 torn-wal)
+                      ((res/Err _) nil)
+                      ((res/Ok rec)
+                       (and (fx> (wal/walrecovery-truncated-bytes rec) 0)
+                            (wal-check-present (wal/walrecovery-snap rec) 1 k)
+                            (wal-check-absent (wal/walrecovery-snap rec) (fx+ k 1) (fx+ k 1)))))))
+                 ;; Corrupt-header trials: flip a bit in the 36-byte ADBW header; must fail closed (Err).
+                 ((fx= (fxmod i 2) 0)
+                  (is-err (wal/wal-replay base 0 (flip-bit prefix 0 36 seed))))
+                 ;; Mid-log corruption trials: flip a bit in committed frames; must fail closed (Err)
+                 ;; or recover an exact pre-corruption prefix 1..m (zero silent corruption).
+                 (t
+                  (match (wal/wal-replay base 0 (flip-bit prefix 36 (len prefix) seed))
+                    ((res/Err _) t)
+                    ((res/Ok rec) (wal-matches-prefix-loop (wal/walrecovery-snap rec) 0 (fx- k 1)))))))
+           (f (report-trial ok "SWARM3-WAL" i seed)))
+      (fuzz-wal-loop base hdr (fx+ i 1) n (rng (fx+ seed 19)) (fx+ fails f)))))
+
+;; Populate a small pager DB with keys 0..k-1 (ground truth val(j) = j*3+1).
+(def- pager-fill ((st !i64-vec) (i i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i k)
+    st
+    (pager-fill (pg/pager-put st i (fx+ (fx* i 3) 1)) (fx+ i 1) k)))
+
+;; Verify keys j..n-1 on an open pager and close it; returns 1 on pass, 0 on silent corruption or control error.
+(def- pager-verify-keys ((st !i64-vec) (j i64) (n i64) (allow-err bool)) -> i64 (!fs !fs-ro !try)
+  (if (fx>= j n)
+    (let ((_ (pg/pager-close st))) 1)
+    (let* (((s1 !i64-vec) (pg/pager-get st j))
+           (err (i64-vec-ref s1 (pg/pager-ix-err)))
+           (found (i64-vec-ref s1 (pg/pager-ix-found)))
+           (val (i64-vec-ref s1 (pg/pager-ix-val))))
+      (cond
+        ((not (fx= err 0))
+         (let ((_ (pg/pager-close s1))) (if allow-err 1 0)))
+        ((and (fx= found 1) (fx= val (fx+ (fx* j 3) 1)))
+         (pager-verify-keys s1 (fx+ j 1) n allow-err))
+        (t
+         (let ((_ (pg/pager-close s1))) 0))))))
+
+;; 75 Pager trials: 50 corrupt-payload/header-CRC/truncation trials + 25 intact-reopen control trials.
+(def- fuzz-pager-loop ((work str) (i i64) (n i64) (seed i64) (fails i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (fx>= i n)
+    fails
+    (let* ((dir (cat work "/pg_" (str i)))
+           (db (cat dir "/pager.db"))
+           ((s0 !i64-vec) (pg/pager-open dir 16 0))
+           ((s1 !i64-vec) (pg/pager-commit (pager-fill s0 0 80)))
+           (_ (pg/pager-close s1))
+           (sz (file-size db))
+           (corrupt? (fx< i 50))
+           (_mut (if corrupt?
+                   (let ((mode (fxmod i 3)))
+                     (cond
+                       ((fx= mode 0) (file-poke db (rng-mod seed (if (fx> sz 0) sz 1)) (fx+ 1 (rng-mod (rng seed) 254))))
+                       ((fx= mode 1) (file-trunc db (rng-mod seed (if (fx> sz 16) (fx- sz 16) 1))))
+                       (t (file-poke db (if (fx> sz 4096) (fx+ 4096 (rng-mod seed 2048)) 12) 171))))
+                   0))
+           ((r0 !i64-vec) (pg/pager-open dir 16 0))
+           (open-err (i64-vec-ref r0 (pg/pager-ix-err)))
+           (ok (if (not (fx= open-err 0))
+                 (let ((_c (pg/pager-close r0))) corrupt?)
+                 (fx= (pager-verify-keys r0 0 80 corrupt?) 1)))
+           (f (report-trial ok "SWARM3-PAGER" i seed)))
+      (fuzz-pager-loop work (fx+ i 1) n (rng (fx+ seed 23)) (fx+ fails f)))))
+
+;; 50 adversarial JSONB fuzz trials (malformed text, Unicode/empty, corrupted AJNB binary).
+(def- fuzz-jsonb-loop ((good-bin str) (i i64) (n i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let* ((mode (fxmod i 5))
+           (ok (case mode
+                 ((0) (is-err (jb/jsonb-from-u8-vec (str->u8 (flip-bit good-bin 0 8 seed)))))
+                 ((1) (is-err (jb/jsonb-from-u8-vec (str->u8 (sub good-bin 0 (rng-mod seed (len good-bin)))))))
+                 ((2) (is-err (jb/jsonb-parse (cat "{\"a\":" (str seed)))))
+                 ((3) (match (jb/jsonb-parse "{\"u\":\"hello-utf8\",\"e\":[],\"n\":null}")
+                        ((res/Ok j) (match (jb/jsonb-from-u8-vec (jb/jsonb-to-u8-vec j))
+                                      ((res/Ok _) t) ((res/Err _) nil)))
+                        ((res/Err _) nil)))
+                 (else (is-err (jb/jsonb-parse "")))))
+           (f (report-trial ok "SWARM3-JSONB" i seed)))
+      (fuzz-jsonb-loop good-bin (fx+ i 1) n (rng (fx+ seed 37)) (fx+ fails f)))))
+
+;; 50 adversarial FTS fuzz trials (empty/punctuation/Unicode queries and corrupted AFTS frames).
+(def- fuzz-fts-loop ((idx fts/FtsIndex) (good-bin str) (i i64) (n i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let* ((mode (fxmod i 5))
+           (ok (case mode
+                 ((0) (is-err (fts/fts-decode (str->u8 (flip-bit good-bin 0 (len good-bin) seed)))))
+                 ((1) (is-err (fts/fts-decode (str->u8 (sub good-bin 0 (rng-mod seed (len good-bin)))))))
+                 ((2) (null (fts/fts-search-bm25 idx "" 10)))
+                 ((3) (null (fts/fts-search-bm25 idx "!!! ??? --- ..." 10)))
+                 (else (let ((hits (fts/fts-search-bm25 idx "alien database" (fx+ 1 (rng-mod seed 5)))))
+                         (fx<= (len hits) (fx+ 1 (rng-mod seed 5)))))))
+           (f (report-trial ok "SWARM3-FTS" i seed)))
+      (fuzz-fts-loop idx good-bin (fx+ i 1) n (rng (fx+ seed 43)) (fx+ fails f)))))
+
+;; Build a small 4-dim HNSW index with n deterministic vectors.
+(def- build-hnsw ((idx vec/HnswIndex) (i i64) (n i64) (seed i64)) -> vec/HnswIndex
+  (if (fx>= i n)
+    idx
+    (let* ((s1 (rng seed))
+           (v (f32-vec-from-list (list (f64 (rng-mod s1 10)) (f64 (rng-mod (rng s1) 10))
+                                       (f64 (rng-mod (rng (rng s1)) 10)) 1.0))))
+      (build-hnsw (vec/hnsw-insert idx v) (fx+ i 1) n (rng s1)))))
+
+;; 50 adversarial HNSW / vector trials (empty index, k=0, k > N, zero vector, random search).
+(def- fuzz-hnsw-loop ((idx vec/HnswIndex) (empty vec/HnswIndex) (i i64) (n i64) (seed i64) (fails i64))
+    -> i64 !io
+  (if (fx>= i n)
+    fails
+    (let* ((q (f32-vec-from-list (list (f64 (rng-mod seed 10)) (f64 (rng-mod (rng seed) 10)) 2.0 1.0)))
+           (zero-q (f32-vec-from-list (list 0.0 0.0 0.0 0.0)))
+           (mode (fxmod i 5))
+           (ok (case mode
+                 ((0) (null (vec/hnsw-search empty q 5 16)))
+                 ((1) (null (vec/hnsw-search idx q 0 16)))
+                 ((2) (fx<= (len (vec/hnsw-search idx q 50 32)) (vec/hnsw-count idx)))
+                 ((3) (fx<= (len (vec/hnsw-search idx zero-q 3 16)) 3))
+                 (else (let ((hits (vec/hnsw-search idx q 3 16)))
+                         (and (fx> (len hits) 0) (fx<= (len hits) 3))))))
+           (f (report-trial ok "SWARM3-HNSW" i seed)))
+      (fuzz-hnsw-loop idx empty (fx+ i 1) n (rng (fx+ seed 53)) (fx+ fails f)))))
+
+;; Run all 300 Swarm 3 adversarial fuzz trials inside a unique mktemp -d directory cleaned via rm -rf --.
+(def- swarm3-adversarial () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "w10-aql-chaos-c6.XXXXXX") ""))
+         ((out str) (at r 1)))
+    (if (or (not (fx= (at r 0) 0)) (fx< (len out) 2))
+      (error "mktemp -d failed")
+      (let* ((dir (sub out 0 (fx- (len out) 1)))
+             (attempt (xa-try (lambda () -> i64 (swarm3-body dir))))
+             (removed (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (cond
+          ((or (not (fx= (at removed 0) 0)) (not (null (sys-lstat dir))))
+           (error "scratch cleanup failed"))
+          ((not (eq (at attempt 0) 'ok)) (error (str (at attempt 1))))
+          (t (at attempt 1)))))))
+
+;; Inner body for Swarm 3 executing WAL, Pager, JSONB, FTS, and HNSW fuzz loops.
+(def- swarm3-body ((work str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((uuid "w10walc601234567")
+         (e0 (st/db-empty-snap uuid))
+         (s0 (res/result-unwrap-or (st/db-create-table e0 (dist-schema)) e0))
+         (hdr (match (wal/wal-header-encode uuid 0)
+                ((res/Ok h) h)
+                ((res/Err e) (error (str e)))))
+         (f-wal (fuzz-wal-loop s0 hdr 0 75 4001 0))
+         (f-pg (fuzz-pager-loop work 0 75 5003 0))
+         (j0 (match (jb/jsonb-parse "{\"k\":\"val\",\"nums\":[1,2,3],\"ok\":true}")
+               ((res/Ok j) j) ((res/Err _) (error "jsonb fixture failed"))))
+         (f-jb (fuzz-jsonb-loop (u8->str (jb/jsonb-to-u8-vec j0)) 0 50 6007 0))
+         (ix0 (car (fts/fts-add-doc (fts/fts-new (fts/fts-config-default)) "alien database composite index search")))
+         (ix1 (car (fts/fts-add-doc ix0 "distributed snapshot isolation query engine")))
+         (f-fts (fuzz-fts-loop ix1 (u8->str (fts/fts-encode ix1)) 0 50 7001 0))
+         (h0 (vec/hnsw-new (vec/VecDistL2) 4 8 16))
+         (h1 (build-hnsw h0 0 20 8009))
+         (f-hnsw (fuzz-hnsw-loop h1 h0 0 50 9001 0)))
+    (fx+ f-wal (fx+ f-pg (fx+ f-jb (fx+ f-fts f-hnsw))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all three Cycle 6 chaos & property swarms (1,300 trials total) and exit 0 iff zero failures.
+(def main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((f1 (swarm1-cidx 0 500 101 0))
+         (f2 (swarm2-aql 0 500 211 0))
+         (f3 (swarm3-adversarial))
+         (tot (fx+ f1 (fx+ f2 f3))))
+    (print (cat "W10 Cycle 6 AQL Chaos Swarm: 1300 trials (cidx=500, aql=500, adv=300); failures="
+                (str tot) " [cidx=" (str f1) " aql=" (str f2) " adv=" (str f3) "]"))
+    (if (fx= tot 0) 0 1)))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; DF-5: format-sexp / str print deeply nested lists (no fixed depth cap); atoms, dotted tails and quote forms are unchanged
+(def mk (n x) (if (= n 0) x (mk (- n 1) (list x))))
+(def id (x) x)
+(def main ()
+  (list (length (format-sexp (mk 600 1)))
+        (length (str (mk 20000 1)))
+        (format-sexp (id '(1 (2 "a\n" b) . 4)))
+        (format-sexp (id ''x))
+        (str (id (list 1 (vec 2 (list 3)) (quote (quote y)))))))

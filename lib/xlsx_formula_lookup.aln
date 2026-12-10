@@ -1,0 +1,595 @@
+;;; lib/xlsx_formula_lookup.aln -- Formula evaluation context, Excel coercions/comparisons, and sparse lookup/conditional functions
+;;; Pure `--caps none --strict-types`. Implements EvalCtx with column-major cell indices, bounded cell-visit budgets,
+;;; clamped integer coercions (C1), wildcard matching (*, ?, ~), finite-checked SUMIF (M2), and sparse VLOOKUP/HLOOKUP/INDEX/MATCH/SUMIF/COUNTIF (H5).
+
+(module xlsx_formula_lookup
+  (export EvalCtx make-evalctx evalctx-p
+          evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-map
+          evalctx-formula-vals evalctx-col-sheets evalctx-lim
+          global-cell-key resolve-sheet-idx eval-cell-at cell-live-val range-within-limit?
+          val-to-num val-to-bool val-to-str excel-cmp excel-eq?
+          fn-vlookup fn-hlookup fn-index fn-match fn-sumif fn-countif)
+
+  (import result :as r)
+  (import xlsx_types :as t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Evaluation context, column-indexed lookups, and bounded cell access
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read-only evaluation context carrying workbook, pre-evaluated formula values, column-major indices, and limits.
+  (struct EvalCtx
+    (wb t/XlsxWorkbook)
+    (cur-sheet i64)
+    (sheet-map (map str i64))
+    (formula-map (map i64 i64))
+    (formula-vals (pvec t/XlsxCellVal))
+    (col-sheets (vec (vec t/XlsxCell)))
+    (lim t/XlsxLimits))
+
+  ;; Pack (sheet-idx < 65536, row <= 1048576, col <= 16384) into a 52-bit unique fixnum key.
+  (def global-cell-key ((sidx i64) (row i64) (col i64)) -> i64
+    (fxor (fxshl sidx 36) (t/xlsx-cell-key row col)))
+
+  ;; Resolve an optional sheet name (nil = current sheet) into a 0-based sheet index, or -1 if unknown.
+  (def resolve-sheet-idx ((ctx EvalCtx) (sheet-opt (? str))) -> i64
+    (if (null sheet-opt)
+      (evalctx-cur-sheet ctx)
+      (match (r/map-get-opt (evalctx-sheet-map ctx) (t/xlsx-ascii-lower sheet-opt))
+        ((r/Some idx) idx)
+        ((r/None) -1))))
+
+  ;; Check whether inclusive range [r1..r2, c1..c2] area fits within ctx's max-range-cells without overflow.
+  (def range-within-limit? ((ctx EvalCtx) (r1 i64) (c1 i64) (r2 i64) (c2 i64)) -> bool
+    (let* ((rows (fx+ (fx- r2 r1) 1))
+           (cols (fx+ (fx- c2 c1) 1))
+           (cap (t/xlsxlimits-max-range-cells (evalctx-lim ctx))))
+      (and (fx> rows 0) (fx> cols 0) (fx<= rows cap) (fx<= cols cap)
+           (fx<= rows (fx/ cap cols)))))
+
+  ;; Resolve live evaluated XlsxCellVal for an already-located cell on sheet sidx.
+  (def cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell)) -> t/XlsxCellVal
+    (let ((v (if (null (t/xlsxcell-formula c))
+               (t/xlsxcell-val c)
+               (let ((gk (global-cell-key sidx (t/xlsxcell-row c) (t/xlsxcell-col c))))
+                 (match (r/map-get-opt (evalctx-formula-map ctx) gk)
+                   ((r/Some fid) (pvec-ref (evalctx-formula-vals ctx) fid))
+                   ((r/None) (t/xlsxcell-val c)))))))
+      (match v
+        ((t/XNum x) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
+        ((t/XDate x) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
+        (_ v))))
+
+  ;; Read the evaluated XlsxCellVal at (sidx, row, col), using pre-evaluated formula-vals when present.
+  (def eval-cell-at ((ctx EvalCtx) (sidx i64) (row i64) (col i64)) -> t/XlsxCellVal
+    (let ((sheets (t/xlsxworkbook-sheets (evalctx-wb ctx))))
+      (if (or (fx< sidx 0) (fx>= sidx (len sheets))
+              (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384))
+        (t/XErr "#REF!")
+        (let ((gk (global-cell-key sidx row col)))
+          (match (r/map-get-opt (evalctx-formula-map ctx) gk)
+            ((r/Some fid) (pvec-ref (evalctx-formula-vals ctx) fid))
+            ((r/None)
+             (let ((v (t/xlsxcell-val (t/xlsx-sheet-cell-rc (at sheets sidx) row col))))
+               (match v
+                 ((t/XNum x) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
+                 ((t/XDate x) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
+                 (_ v)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Excel scalar coercions and total comparison ordering
+  ;; ---------------------------------------------------------------------------
+
+  ;; Coerce scalar XlsxCellVal to finite f64 per Excel rules, returning (r/Err "#...") on error or non-numeric text.
+  (def val-to-num ((v t/XlsxCellVal)) -> (r/Result f64 str)
+    (match v
+      ((t/XEmpty) (r/Ok 0.0))
+      ((t/XNum x) (if (t/xlsx-f64-finite? x) (r/Ok x) (r/Err "#NUM!")))
+      ((t/XDate x) (if (t/xlsx-f64-finite? x) (r/Ok x) (r/Err "#NUM!")))
+      ((t/XBool b) (r/Ok (if b 1.0 0.0)))
+      ((t/XStr s)
+       (bind (x ok) (t/xlsx-parse-f64-slice s 0 (len s))
+         (if ok (r/Ok x) (r/Err "#VALUE!"))))
+      ((t/XErr ec) (r/Err ec))))
+
+  ;; Coerce scalar XlsxCellVal to boolean per Excel rules (number != 0 is TRUE; "TRUE"/"FALSE" strings accepted).
+  (def val-to-bool ((v t/XlsxCellVal)) -> (r/Result bool str)
+    (match v
+      ((t/XEmpty) (r/Ok nil))
+      ((t/XBool b) (r/Ok b))
+      ((t/XNum x) (if (t/xlsx-f64-finite? x) (r/Ok (not (f64= x 0.0))) (r/Err "#NUM!")))
+      ((t/XDate x) (if (t/xlsx-f64-finite? x) (r/Ok (not (f64= x 0.0))) (r/Err "#NUM!")))
+      ((t/XStr s)
+       (cond
+         ((t/xlsx-ci-equal? s "TRUE") (r/Ok t))
+         ((t/xlsx-ci-equal? s "FALSE") (r/Ok nil))
+         (t (r/Err "#VALUE!"))))
+      ((t/XErr ec) (r/Err ec))))
+
+  ;; Coerce scalar XlsxCellVal to string per Excel '&' / text function rules.
+  (def val-to-str ((v t/XlsxCellVal)) -> (r/Result str str)
+    (match v
+      ((t/XEmpty) (r/Ok ""))
+      ((t/XStr s) (r/Ok s))
+      ((t/XNum x) (if (t/xlsx-f64-finite? x) (r/Ok (t/xlsx-format-f64 x)) (r/Err "#NUM!")))
+      ((t/XDate x) (if (t/xlsx-f64-finite? x) (r/Ok (t/xlsx-format-f64 x)) (r/Err "#NUM!")))
+      ((t/XBool b) (r/Ok (if b "TRUE" "FALSE")))
+      ((t/XErr ec) (r/Err ec))))
+
+  ;; Fold ASCII byte to lowercase for case-insensitive comparisons and wildcard matching.
+  (def- ascii-lo ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lexicographical ASCII case-insensitive string comparison returning -1, 0, or 1.
+  (def- ci-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) 0)
+      ((fx>= i na) -1)
+      ((fx>= i nb) 1)
+      (t (let ((la (ascii-lo (byte a i))) (lb (ascii-lo (byte b i))))
+           (cond
+             ((fx< la lb) -1)
+             ((fx> la lb) 1)
+             (t (ci-cmp-loop a b (fx+ i 1) na nb)))))))
+
+  ;; Compare two finite numbers returning -1, 0, or 1.
+  (def- f64-cmp ((a f64) (b f64)) -> i64
+    (cond ((f64< a b) -1) ((f64> a b) 1) (t 0)))
+
+  ;; Excel type rank for cross-type comparison: Number/Date=1 < String=2 < Bool=3.
+  (def- val-rank ((v t/XlsxCellVal)) -> i64
+    (match v ((t/XNum _) 1) ((t/XDate _) 1) ((t/XStr _) 2) ((t/XBool _) 3) (_ 0)))
+
+  ;; Compare two non-error values using Excel ordering (Number < String < Bool; Empty coerces to partner's zero).
+  (def excel-cmp ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> (r/Result i64 str)
+    (match a
+      ((t/XErr ec) (r/Err ec))
+      (_ (match b
+           ((t/XErr ec) (r/Err ec))
+           (_ (match a
+                ((t/XEmpty)
+                 (match b
+                   ((t/XEmpty) (r/Ok 0))
+                   ((t/XNum y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp 0.0 y)) (r/Err "#NUM!")))
+                   ((t/XDate y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp 0.0 y)) (r/Err "#NUM!")))
+                   ((t/XStr y) (r/Ok (ci-cmp-loop "" y 0 0 (len y))))
+                   ((t/XBool y) (r/Ok (if y -1 0)))
+                   ((t/XErr ec) (r/Err ec))))
+                ((t/XNum x)
+                 (if (not (t/xlsx-f64-finite? x)) (r/Err "#NUM!")
+                   (match b
+                     ((t/XEmpty) (r/Ok (f64-cmp x 0.0)))
+                     ((t/XNum y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp x y)) (r/Err "#NUM!")))
+                     ((t/XDate y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp x y)) (r/Err "#NUM!")))
+                     (_ (r/Ok (if (fx< 1 (val-rank b)) -1 1))))))
+                ((t/XDate x)
+                 (if (not (t/xlsx-f64-finite? x)) (r/Err "#NUM!")
+                   (match b
+                     ((t/XEmpty) (r/Ok (f64-cmp x 0.0)))
+                     ((t/XNum y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp x y)) (r/Err "#NUM!")))
+                     ((t/XDate y) (if (t/xlsx-f64-finite? y) (r/Ok (f64-cmp x y)) (r/Err "#NUM!")))
+                     (_ (r/Ok (if (fx< 1 (val-rank b)) -1 1))))))
+                ((t/XStr x)
+                 (match b
+                   ((t/XEmpty) (r/Ok (ci-cmp-loop x "" 0 (len x) 0)))
+                   ((t/XStr y) (r/Ok (ci-cmp-loop x y 0 (len x) (len y))))
+                   (_ (r/Ok (if (fx< 2 (val-rank b)) -1 1)))))
+                ((t/XBool x)
+                 (match b
+                   ((t/XEmpty) (r/Ok (if x 1 0)))
+                   ((t/XBool y) (r/Ok (cond ((equal x y) 0) (x 1) (t -1))))
+                   (_ (r/Ok 1))))
+                ((t/XErr ec) (r/Err ec))))))))
+
+  ;; Strict same-type equality used by VLOOKUP/HLOOKUP/MATCH (Empty does not match 0 or "").
+  (def excel-eq? ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> bool
+    (match a
+      ((t/XNum x) (match b ((t/XNum y) (f64= x y)) ((t/XDate y) (f64= x y)) (_ nil)))
+      ((t/XDate x) (match b ((t/XNum y) (f64= x y)) ((t/XDate y) (f64= x y)) (_ nil)))
+      ((t/XStr x) (match b ((t/XStr y) (t/xlsx-ci-equal? x y)) (_ nil)))
+      ((t/XBool x) (match b ((t/XBool y) (equal x y)) (_ nil)))
+      ((t/XEmpty) (t/xempty-p b))
+      (_ nil)))
+
+  ;; True iff a and b belong to the same Excel comparison family (both numeric, both string, or both bool).
+  (def- same-family? ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> bool
+    (let ((ra (val-rank a)) (rb (val-rank b)))
+      (and (fx> ra 0) (fx= ra rb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sparse VLOOKUP, HLOOKUP, INDEX, MATCH (column/row indexed, budget-checked, C1-clamped)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan populated cells in column c1 over rows [r1 .. r2] via column-major col-cells for VLOOKUP.
+  (def- vlookup-sparse ((ctx EvalCtx) (sidx i64) (col-cells (vec t/XlsxCell)) (i i64) (n i64)
+                        (c1 i64) (r2 i64) (ret-col i64) (needle t/XlsxCellVal) (approx bool)
+                        (best-row i64) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (cond
+      ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
+      ((fx>= i n)
+       (values (if (and approx (fx>= best-row 1)) (eval-cell-at ctx sidx best-row ret-col) (t/XErr "#N/A")) vrem))
+      (t (let* ((cell (at col-cells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
+           (if (or (fx> cc c1) (fx> rr r2))
+             (values (if (and approx (fx>= best-row 1)) (eval-cell-at ctx sidx best-row ret-col) (t/XErr "#N/A")) vrem)
+             (let ((cand (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
+               (cond
+                 ((and (not approx) (excel-eq? needle cand))
+                  (values (eval-cell-at ctx sidx rr ret-col) nv))
+                 ((and approx (same-family? needle cand))
+                  (match (excel-cmp cand needle)
+                    ((r/Ok cmp)
+                     (cond
+                       ((fx= cmp 0) (values (eval-cell-at ctx sidx rr ret-col) nv))
+                       ((fx< cmp 0) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx rr nv))
+                       (t (values (if (fx>= best-row 1) (eval-cell-at ctx sidx best-row ret-col) (t/XErr "#N/A")) nv))))
+                    ((r/Err _) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx best-row nv))))
+                 (t (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx best-row nv)))))))))
+
+  ;; Evaluate VLOOKUP(lookup_val, table_range, col_idx [, range_lookup]) with clamped col_idx and sparse column scan.
+  (def fn-vlookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                   (col-val t/XlsxCellVal) (approx-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (match needle
+      ((t/XErr ec) (values (t/XErr ec) vrem))
+      (_ (cond
+           ((fx< sidx 0) (values (t/XErr "#REF!") vrem))
+           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+           (t (match (val-to-num col-val)
+                ((r/Err e) (values (t/XErr e) vrem))
+                ((r/Ok cf)
+                 (match (t/xlsx-f64-to-clamped-i64 cf)
+                   ((r/Err e) (values (t/XErr e) vrem))
+                   ((r/Ok ci)
+                    (match (val-to-bool approx-val)
+                      ((r/Err e) (values (t/XErr e) vrem))
+                      ((r/Ok approx)
+                       (let ((width (fx+ (fx- c2 c1) 1)))
+                         (cond
+                           ((fx< ci 1) (values (t/XErr "#VALUE!") vrem))
+                           ((fx> ci width) (values (t/XErr "#REF!") vrem))
+                           (t (let* ((col-cells (at (evalctx-col-sheets ctx) sidx))
+                                     (st (t/xlsx-col-lower-bound col-cells c1 r1)))
+                                (vlookup-sparse ctx sidx col-cells st (len col-cells) c1 r2
+                                                (fx+ c1 (fx- ci 1)) needle approx -1 vrem))))))))))))))))
+
+  ;; Scan populated cells in row r1 over columns [c1 .. c2] via row-major cells for HLOOKUP.
+  (def- hlookup-sparse ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64)
+                        (r1 i64) (c2 i64) (ret-row i64) (needle t/XlsxCellVal) (approx bool)
+                        (best-col i64) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (cond
+      ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
+      ((fx>= i n)
+       (values (if (and approx (fx>= best-col 1)) (eval-cell-at ctx sidx ret-row best-col) (t/XErr "#N/A")) vrem))
+      (t (let* ((cell (at cells i)) (rr (t/xlsxcell-row cell)) (cc (t/xlsxcell-col cell)))
+           (if (or (fx> rr r1) (fx> cc c2))
+             (values (if (and approx (fx>= best-col 1)) (eval-cell-at ctx sidx ret-row best-col) (t/XErr "#N/A")) vrem)
+             (let ((cand (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
+               (cond
+                 ((and (not approx) (excel-eq? needle cand))
+                  (values (eval-cell-at ctx sidx ret-row cc) nv))
+                 ((and approx (same-family? needle cand))
+                  (match (excel-cmp cand needle)
+                    ((r/Ok cmp)
+                     (cond
+                       ((fx= cmp 0) (values (eval-cell-at ctx sidx ret-row cc) nv))
+                       ((fx< cmp 0) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx cc nv))
+                       (t (values (if (fx>= best-col 1) (eval-cell-at ctx sidx ret-row best-col) (t/XErr "#N/A")) nv))))
+                    ((r/Err _) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx best-col nv))))
+                 (t (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx best-col nv)))))))))
+
+  ;; Evaluate HLOOKUP(lookup_val, table_range, row_idx [, range_lookup]) with clamped row_idx and sparse row scan.
+  (def fn-hlookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                   (row-val t/XlsxCellVal) (approx-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (match needle
+      ((t/XErr ec) (values (t/XErr ec) vrem))
+      (_ (cond
+           ((fx< sidx 0) (values (t/XErr "#REF!") vrem))
+           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+           (t (match (val-to-num row-val)
+                ((r/Err e) (values (t/XErr e) vrem))
+                ((r/Ok rf)
+                 (match (t/xlsx-f64-to-clamped-i64 rf)
+                   ((r/Err e) (values (t/XErr e) vrem))
+                   ((r/Ok ri)
+                    (match (val-to-bool approx-val)
+                      ((r/Err e) (values (t/XErr e) vrem))
+                      ((r/Ok approx)
+                       (let ((height (fx+ (fx- r2 r1) 1)))
+                         (cond
+                           ((fx< ri 1) (values (t/XErr "#VALUE!") vrem))
+                           ((fx> ri height) (values (t/XErr "#REF!") vrem))
+                           (t (let* ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
+                                     (cells (t/xlsxsheet-cells sh))
+                                     (st (t/xlsx-sheet-lower-bound sh r1 c1)))
+                                (hlookup-sparse ctx sidx cells st (len cells) r1 c2
+                                                (fx+ r1 (fx- ri 1)) needle approx -1 vrem))))))))))))))))
+
+  ;; Evaluate INDEX(range, row_num [, col_num]) with clamped integer coercions (never raises on 1E300).
+  (def fn-index ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                 (row-val t/XlsxCellVal) (has-col bool) (col-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (cond
+      ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
+      ((fx< sidx 0) (values (t/XErr "#REF!") vrem))
+      ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+      (t (match (val-to-num row-val)
+           ((r/Err e) (values (t/XErr e) vrem))
+           ((r/Ok rf)
+            (match (t/xlsx-f64-to-clamped-i64 rf)
+              ((r/Err e) (values (t/XErr e) vrem))
+              ((r/Ok ri)
+               (let ((h (fx+ (fx- r2 r1) 1)) (w (fx+ (fx- c2 c1) 1)) (nv (fx- vrem 1)))
+                 (if (not has-col)
+                   (cond
+                     ((and (fx= h 1) (fx>= ri 1) (fx<= ri w)) (values (eval-cell-at ctx sidx r1 (fx+ c1 (fx- ri 1))) nv))
+                     ((and (fx= w 1) (fx>= ri 1) (fx<= ri h)) (values (eval-cell-at ctx sidx (fx+ r1 (fx- ri 1)) c1) nv))
+                     ((and (fx>= ri 1) (fx<= ri h)) (values (eval-cell-at ctx sidx (fx+ r1 (fx- ri 1)) c1) nv))
+                     (t (values (t/XErr "#REF!") nv)))
+                   (match (val-to-num col-val)
+                     ((r/Err e) (values (t/XErr e) nv))
+                     ((r/Ok cf)
+                      (match (t/xlsx-f64-to-clamped-i64 cf)
+                        ((r/Err e) (values (t/XErr e) nv))
+                        ((r/Ok ci)
+                         (if (or (fx< ri 1) (fx> ri h) (fx< ci 1) (fx> ci w))
+                           (values (t/XErr "#REF!") nv)
+                           (values (eval-cell-at ctx sidx (fx+ r1 (fx- ri 1)) (fx+ c1 (fx- ci 1))) nv)))))))))))))))
+
+  ;; Sparse scan of a 1D row or column range for MATCH using row-major or column-major index.
+  (def- match-sparse-loop ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64)
+                           (r1 i64) (c1 i64) (r2 i64) (c2 i64) (is-row bool)
+                           (needle t/XlsxCellVal) (mtype i64) (best i64) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (cond
+      ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
+      ((fx>= i n) (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) vrem))
+      (t (let* ((cell (at cells i)) (rr (t/xlsxcell-row cell)) (cc (t/xlsxcell-col cell)))
+           (if (if is-row (or (fx> rr r1) (fx> cc c2)) (or (fx> cc c1) (fx> rr r2)))
+             (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) vrem)
+             (let ((pos (if is-row (fx+ (fx- cc c1) 1) (fx+ (fx- rr r1) 1)))
+                   (cand (cell-live-val ctx sidx cell))
+                   (nv (fx- vrem 1)))
+               (cond
+                 ((fx= mtype 0)
+                  (if (excel-eq? needle cand)
+                    (values (t/XNum (f64 pos)) nv)
+                    (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv)))
+                 ((same-family? needle cand)
+                  (match (excel-cmp cand needle)
+                    ((r/Ok cmp)
+                     (cond
+                       ((fx= cmp 0) (values (t/XNum (f64 pos)) nv))
+                       ((and (fx> mtype 0) (fx< cmp 0))
+                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype pos nv))
+                       ((and (fx> mtype 0) (fx> cmp 0))
+                        (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) nv))
+                       ((and (fx< mtype 0) (fx> cmp 0))
+                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype pos nv))
+                       (t (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) nv))))
+                    ((r/Err _) (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv))))
+                 (t (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv)))))))))
+
+  ;; Evaluate MATCH(lookup_val, lookup_range [, match_type]) with clamped match_type and sparse 1D scan.
+  (def fn-match ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                 (mtype-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (match needle
+      ((t/XErr ec) (values (t/XErr ec) vrem))
+      (_ (cond
+           ((fx< sidx 0) (values (t/XErr "#REF!") vrem))
+           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+           ((and (not (fx= r1 r2)) (not (fx= c1 c2))) (values (t/XErr "#N/A") vrem))
+           (t (match (val-to-num mtype-val)
+                ((r/Err e) (values (t/XErr e) vrem))
+                ((r/Ok mf)
+                 (match (t/xlsx-f64-to-clamped-i64 mf)
+                   ((r/Err e) (values (t/XErr e) vrem))
+                   ((r/Ok mt)
+                    (let ((is-row (fx= r1 r2)))
+                      (if is-row
+                        (let* ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
+                               (cells (t/xlsxsheet-cells sh))
+                               (st (t/xlsx-sheet-lower-bound sh r1 c1)))
+                          (match-sparse-loop ctx sidx cells st (len cells) r1 c1 r2 c2 t needle mt -1 vrem))
+                        (let* ((ccells (at (evalctx-col-sheets ctx) sidx))
+                               (st (t/xlsx-col-lower-bound ccells c1 r1)))
+                          (match-sparse-loop ctx sidx ccells st (len ccells) r1 c1 r2 c2 nil needle mt -1 vrem)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Criteria matcher with Excel wildcards (*, ?, ~) and sparse SUMIF / COUNTIF
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff pattern string contains Excel wildcard or escape characters (*, ?, ~).
+  (def- has-wildcard? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 42) (fx= b 63) (fx= b 126)) t (has-wildcard? s (fx+ i 1) n)))))
+
+  ;; Advance byte offset by one UTF-8 scalar codepoint in s[i .. n).
+  (def- next-cp ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let* ((b (byte s i))
+             (step (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
+             (nxt (fx+ i step)))
+        (if (fx> nxt n) n nxt))))
+
+  ;; Non-backtracking O(N * M) wildcard matcher supporting '*' (0+ chars), '?' (1 UTF-8 char), and '~' escape (ASCII CI).
+  (def- wc-match-loop ((pat str) (pi i64) (pn i64) (txt str) (ti i64) (tn i64) (star-p i64) (star-t i64)) -> bool
+    (cond
+      ((and (fx>= pi pn) (fx>= ti tn)) t)
+      ((and (fx< pi pn) (fx= (byte pat pi) 42))
+       (wc-match-loop pat (fx+ pi 1) pn txt ti tn (fx+ pi 1) ti))
+      ((and (fx< pi pn) (fx< ti tn) (fx= (byte pat pi) 63))
+       (wc-match-loop pat (fx+ pi 1) pn txt (next-cp txt ti tn) tn star-p star-t))
+      ((and (fx< pi pn) (fx= (byte pat pi) 126) (fx< (fx+ pi 1) pn))
+       (cond
+         ((and (fx< ti tn) (fx= (ascii-lo (byte pat (fx+ pi 1))) (ascii-lo (byte txt ti))))
+          (wc-match-loop pat (fx+ pi 2) pn txt (fx+ ti 1) tn star-p star-t))
+         ((and (fx>= star-p 0) (fx< star-t tn))
+          (let ((nt (next-cp txt star-t tn)))
+            (wc-match-loop pat star-p pn txt nt tn star-p nt)))
+         (t nil)))
+      ((and (fx< pi pn) (fx< ti tn) (fx= (ascii-lo (byte pat pi)) (ascii-lo (byte txt ti))))
+       (wc-match-loop pat (fx+ pi 1) pn txt (fx+ ti 1) tn star-p star-t))
+      ((and (fx>= star-p 0) (fx< star-t tn))
+       (let ((nt (next-cp txt star-t tn)))
+         (wc-match-loop pat star-p pn txt nt tn star-p nt)))
+      (t nil)))
+
+  ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and wildcard flag.
+  (struct CritSpec (op sym) (target t/XlsxCellVal) (wildcard bool))
+
+  ;; Parse criteria string RHS after operator into numeric, boolean, or string target.
+  (def- parse-crit-rhs ((s str)) -> t/XlsxCellVal
+    (if (fx= (len s) 0) (t/XStr "")
+      (bind (x ok) (t/xlsx-parse-f64-slice s 0 (len s))
+        (cond
+          (ok (t/XNum x))
+          ((t/xlsx-ci-equal? s "TRUE") (t/XBool t))
+          ((t/xlsx-ci-equal? s "FALSE") (t/XBool nil))
+          (t (t/XStr s))))))
+
+  ;; Build a CritSpec with automatic wildcard detection for '=' and '<>' string targets.
+  (def- mk-crit ((op sym) (tgt t/XlsxCellVal)) -> CritSpec
+    (let ((wc (and (or (eq op '=) (eq op '<>))
+                   (match tgt ((t/XStr s) (has-wildcard? s 0 (len s))) (_ nil)))))
+      (make-critspec op tgt wc)))
+
+  ;; Parse an Excel SUMIF/COUNTIF criteria value (">10", "<=5", "<>0", "*bar*", "a?c", "a~*b", 42, TRUE).
+  (def- parse-criteria ((crit t/XlsxCellVal)) -> CritSpec
+    (match crit
+      ((t/XStr s)
+       (let ((n (len s)))
+         (cond
+           ((and (fx>= n 2) (string-eq-at s 0 "<>")) (mk-crit '<> (parse-crit-rhs (sub s 2 n))))
+           ((and (fx>= n 2) (string-eq-at s 0 "<=")) (mk-crit '<= (parse-crit-rhs (sub s 2 n))))
+           ((and (fx>= n 2) (string-eq-at s 0 ">=")) (mk-crit '>= (parse-crit-rhs (sub s 2 n))))
+           ((and (fx>= n 1) (fx= (byte s 0) 60)) (mk-crit '< (parse-crit-rhs (sub s 1 n))))
+           ((and (fx>= n 1) (fx= (byte s 0) 62)) (mk-crit '> (parse-crit-rhs (sub s 1 n))))
+           ((and (fx>= n 1) (fx= (byte s 0) 61)) (mk-crit '= (parse-crit-rhs (sub s 1 n))))
+           (t (mk-crit '= (parse-crit-rhs s))))))
+      (_ (make-critspec '= crit nil))))
+
+  ;; Test whether one cell value satisfies a parsed CritSpec (including Excel * / ? / ~ wildcards).
+  (def- crit-matches? ((spec CritSpec) (cell-val t/XlsxCellVal)) -> bool
+    (let ((op (critspec-op spec)) (tgt (critspec-target spec)))
+      (match cell-val
+        ((t/XErr _) nil)
+        (_ (cond
+             ((critspec-wildcard spec)
+              (let ((pat (match tgt ((t/XStr p) p) (_ ""))))
+                (match cell-val
+                  ((t/XStr txt)
+                   (let ((m (wc-match-loop pat 0 (len pat) txt 0 (len txt) -1 -1)))
+                     (if (eq op '=) m (not m))))
+                  (_ (eq op '<>)))))
+             ((eq op '=)
+              (match cell-val
+                ((t/XEmpty) (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)))
+                (_ (excel-eq? cell-val tgt))))
+             ((eq op '<>)
+              (match cell-val
+                ((t/XEmpty) (match tgt ((t/XEmpty) nil) ((t/XStr s) (fx> (len s) 0)) (_ t)))
+                (_ (not (excel-eq? cell-val tgt)))))
+             ((not (same-family? cell-val tgt)) nil)
+             (t (match (excel-cmp cell-val tgt)
+                  ((r/Err _) nil)
+                  ((r/Ok c)
+                   (cond ((eq op '<) (fx< c 0)) ((eq op '<=) (fx<= c 0))
+                         ((eq op '>) (fx> c 0)) (t (fx>= c 0)))))))))))
+
+  ;; Sparse column-major scan of populated cells in criteria range for COUNTIF, returning (values matches pop-cnt vrem).
+  (def- countif-col-loop ((ctx EvalCtx) (sidx i64) (ccells (vec t/XlsxCell)) (i i64) (n i64)
+                          (r1 i64) (c1 i64) (r2 i64) (c2 i64) (spec CritSpec)
+                          (hits i64) (pops i64) (vrem i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx<= vrem 0) (values hits pops -1))
+      ((fx>= i n) (values hits pops vrem))
+      (t (let* ((cell (at ccells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
+           (cond
+             ((fx> cc c2) (values hits pops vrem))
+             ((fx< rr r1)
+              (countif-col-loop ctx sidx ccells (t/xlsx-col-lower-bound ccells cc r1) n r1 c1 r2 c2 spec hits pops vrem))
+             ((fx> rr r2)
+              (countif-col-loop ctx sidx ccells (t/xlsx-col-lower-bound ccells (fx+ cc 1) r1) n r1 c1 r2 c2 spec hits pops vrem))
+             (t (let ((cv (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
+                  (if (t/xempty-p cv)
+                    (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec hits pops nv)
+                    (let ((nh (if (crit-matches? spec cv) (fx+ hits 1) hits)))
+                      (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec nh (fx+ pops 1) nv))))))))))
+
+  ;; Evaluate COUNTIF(criteria_range, criteria) in O(populated cells) with O(1) empty-cell adjustment and visit cap.
+  (def fn-countif ((ctx EvalCtx) (csidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                   (crit t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (match crit
+      ((t/XErr ec) (values (t/XErr ec) vrem))
+      (_ (cond
+           ((fx< csidx 0) (values (t/XErr "#REF!") vrem))
+           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+           (t (let* ((spec (parse-criteria crit))
+                     (ccells (at (evalctx-col-sheets ctx) csidx))
+                     (st (t/xlsx-col-lower-bound ccells c1 r1)))
+                (bind (hits pops nv) (countif-col-loop ctx csidx ccells st (len ccells) r1 c1 r2 c2 spec 0 0 vrem)
+                  (if (fx< nv 0)
+                    (values (t/XErr "#NUM!") -1)
+                    (let* ((area (fx* (fx+ (fx- r2 r1) 1) (fx+ (fx- c2 c1) 1)))
+                           (empty-cnt (if (fx> area pops) (fx- area pops) 0))
+                           (tot (if (crit-matches? spec (t/XEmpty)) (fx+ hits empty-cnt) hits)))
+                      (values (t/XNum (f64 tot)) nv))))))))))
+
+  ;; Sparse scan over populated cells in criteria range (or sum range when crit matches empty) for SUMIF.
+  (def- sumif-col-loop ((ctx EvalCtx) (csidx i64) (ssidx i64) (ccells (vec t/XlsxCell)) (i i64) (n i64)
+                        (r1 i64) (c1 i64) (r2 i64) (c2 i64) (sr1 i64) (sc1 i64) (same-rng bool) (scan-sum bool)
+                        (spec CritSpec) (acc f64) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (cond
+      ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
+      ((fx>= i n) (values (if (t/xlsx-f64-finite? acc) (t/XNum acc) (t/XErr "#NUM!")) vrem))
+      (t (let* ((cell (at ccells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
+           (cond
+             ((fx> cc c2) (values (if (t/xlsx-f64-finite? acc) (t/XNum acc) (t/XErr "#NUM!")) vrem))
+             ((fx< rr r1)
+              (sumif-col-loop ctx csidx ssidx ccells (t/xlsx-col-lower-bound ccells cc r1) n
+                              r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc vrem))
+             ((fx> rr r2)
+              (sumif-col-loop ctx csidx ssidx ccells (t/xlsx-col-lower-bound ccells (fx+ cc 1) r1) n
+                              r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc vrem))
+             (t (let* ((nv (fx- vrem 1))
+                       (cv (if scan-sum
+                             (eval-cell-at ctx csidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))
+                             (cell-live-val ctx csidx cell)))
+                       (hit (crit-matches? spec cv)))
+                  (if (not hit)
+                    (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv)
+                    (let ((sv (cond
+                                (scan-sum (cell-live-val ctx ssidx cell))
+                                (same-rng cv)
+                                (t (eval-cell-at ctx ssidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))))))
+                      (match sv
+                        ((t/XNum x)
+                         (let ((na (f64+ acc x)))
+                           (if (not (t/xlsx-f64-finite? na))
+                             (values (t/XErr "#NUM!") nv)
+                             (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
+                        ((t/XDate x)
+                         (let ((na (f64+ acc x)))
+                           (if (not (t/xlsx-f64-finite? na))
+                             (values (t/XErr "#NUM!") nv)
+                             (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
+                        (_ (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv))))))))))))
+
+  ;; Evaluate SUMIF(criteria_range, criteria [, sum_range]) sparsely with finiteness checking and visit budget.
+  (def fn-sumif ((ctx EvalCtx) (csidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+                 (crit t/XlsxCellVal) (ssidx i64) (sr1 i64) (sc1 i64) (vrem i64)) -> (values t/XlsxCellVal i64)
+    (match crit
+      ((t/XErr ec) (values (t/XErr ec) vrem))
+      (_ (cond
+           ((or (fx< csidx 0) (fx< ssidx 0)) (values (t/XErr "#REF!") vrem))
+           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+           (t (let* ((spec (parse-criteria crit))
+                     (same (and (fx= csidx ssidx) (fx= r1 sr1) (fx= c1 sc1)))
+                     (scan-sum (and (not same) (crit-matches? spec (t/XEmpty)))))
+                (if scan-sum
+                  (let* ((sr2 (fx+ sr1 (fx- r2 r1)))
+                         (sc2 (fx+ sc1 (fx- c2 c1)))
+                         (scells (at (evalctx-col-sheets ctx) ssidx))
+                         (st (t/xlsx-col-lower-bound scells sc1 sr1)))
+                    (sumif-col-loop ctx csidx ssidx scells st (len scells) sr1 sc1 sr2 sc2 r1 c1 nil t spec 0.0 vrem))
+                  (let* ((ccells (at (evalctx-col-sheets ctx) csidx))
+                         (st (t/xlsx-col-lower-bound ccells c1 r1)))
+                    (sumif-col-loop ctx csidx ssidx ccells st (len ccells) r1 c1 r2 c2 sr1 sc1 same nil spec 0.0 vrem))))))))))

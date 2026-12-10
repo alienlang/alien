@@ -1,0 +1,181 @@
+;;; bench/f64_branchy_bench.aln -- branchy scalar f64 microbenchmarks (f64-valued `if` joins, compares, constants)
+;;; Usage: build/alien -O2 --strict-types --file bench/f64_branchy_bench.aln --bin <bin>
+;;;        <bin> --call main -- <minmax|clamp|pip|piecewise|psor> [reps]
+;;; Prints `WORKLOAD <name> MS <ms-per-rep> CHECKSUM <value>`; every compiler and optimization tier must print the
+;;; same checksum.
+
+;; Deterministic 31-bit LCG step (the C library constants; products stay fixnums).
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fills lanes i..n-1 with dyadic values in [-512, 512) from LCG state s (exact in f64 on every target).
+(def- fill-loop ((v !f64-vec) (i i64) (n i64) (s i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let ((s1 (lcg s)))
+      (fill-loop (f64-vec-set v i (f64- (f64* (f64 (fxand (fxshr s1 4) 1048575)) 0.0009765625) 512.0)) (fx+ i 1) n s1))))
+
+;; A fresh zero-filled affine n-lane buffer.
+(def- fresh ((n i64)) -> !f64-vec
+  (f64-vec-make n 0.0))
+
+;; An n-lane deterministic input vector.
+(def- gen ((n i64) (seed i64)) -> f64-vec
+  (fill-loop (fresh n) 0 n seed))
+
+;; Running minimum and maximum through f64-valued `if` joins; returns their difference.
+(def- minmax-loop ((v f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> f64
+  (if (fx>= i n)
+    (f64- hi lo)
+    (let ((x (f64-vec-ref v i)))
+      (minmax-loop v (fx+ i 1) n (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
+
+;; Sum of every lane clamped to [lo, hi] by a let-bound nested f64 `if`.
+(def- clamp-loop ((v f64-vec) (i i64) (n i64) (lo f64) (hi f64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((x (f64-vec-ref v i))
+           (c
+             (cond
+               ((f64< x lo) lo)
+               ((f64> x hi) hi)
+               (t x))))
+      (clamp-loop v (fx+ i 1) n lo hi (f64+ acc c)))))
+
+;; Ray-casting point-in-polygon over the edges (j, i) of polygon (px, py) for point (x, y).
+(def- pip-edges ((px f64-vec) (py f64-vec) (m i64) (i i64) (j i64) (x f64) (y f64) (inside bool)) -> bool
+  (if (fx>= i m)
+    inside
+    (let* ((xi (f64-vec-ref px i))
+           (yi (f64-vec-ref py i))
+           (xj (f64-vec-ref px j))
+           (yj (f64-vec-ref py j))
+           (ylo (if (f64< yi yj) yi yj))
+           (yhi (if (f64< yi yj) yj yi))
+           (cross (and (f64> y ylo) (not (f64> y yhi))
+                       (f64< x (f64+ xi (f64/ (f64* (f64- xj xi) (f64- y yi)) (f64- yj yi)))))))
+      (pip-edges px py m (fx+ i 1) i x y (if cross (not inside) inside)))))
+
+;; Counts the points (lanes 2k, 2k+1 of pts) inside the polygon.
+(def- pip-points ((px f64-vec) (py f64-vec) (m i64) (pts f64-vec) (k i64) (n i64) (cnt i64)) -> i64
+  (if (fx>= k n)
+    cnt
+    (let ((in (pip-edges px py m 0 (fx- m 1) (f64-vec-ref pts (fx* 2 k)) (f64-vec-ref pts (fx+ (fx* 2 k) 1)) nil)))
+      (pip-points px py m pts (fx+ k 1) n (if in (fx+ cnt 1) cnt)))))
+
+;; Vertex lanes i..m-1 of a star polygon on the rational circle parametrization t -> (r(1-t^2), 2rt)/(1+t^2), t in
+;; [-4, 4): radius 300 on even vertices, 120 on odd ones (no transcendental functions, so every target agrees).
+(def- star-loop ((xs !f64-vec) (ys !f64-vec) (i i64) (m i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i m)
+    (cons xs ys)
+    (let* ((tt (f64- (f64* 8.0 (f64/ (f64 i) (f64 m))) 4.0))
+           (q (f64+ 1.0 (f64* tt tt)))
+           (r (if (fx= (fxand i 1) 0) 300.0 120.0))
+           ((xs1 !f64-vec) (f64-vec-set xs i (f64/ (f64* r (f64- 1.0 (f64* tt tt))) q))))
+      (star-loop xs1 (f64-vec-set ys i (f64/ (f64* r (f64* 2.0 tt)) q)) (fx+ i 1) m))))
+
+;; Piecewise smooth map through f64 joins: |x| scaled, a relu kink, and a smoothstep segment.
+(def- piecewise-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((x (f64-vec-ref v i))
+           (ax (if (f64< x 0.0) (f64- 0.0 x) x))
+           (r (if (f64> x 64.0) (f64- x 64.0) 0.0))
+           (t0 (f64/ ax 512.0))
+           (s
+             (cond
+               ((f64< t0 0.25) 0.0)
+               ((f64> t0 0.75) 1.0)
+               (t (f64* (f64* t0 t0) (f64- 3.0 (f64* 2.0 t0)))))))
+      (piecewise-loop v (fx+ i 1) n (f64+ acc (f64+ (f64* 0.5 ax) (f64+ r s)))))))
+
+;; One projected Gauss-Seidel (SOR) sweep over rows i..m-1 of buf (values at [0, m], obstacle at [m+1, 2m+1], right-hand
+;; side at [2m+2, 3m+2]). Row i stores max(obstacle, relaxed value) and row i+1 reads it back, so the max sits on a
+;; recurrence through memory and stays a predicted branch (a select would serialize the sweep).
+(def- psor-sweep ((buf !f64-vec) (m i64) (i i64)) -> !f64-vec
+  (if (fx>= i m)
+    buf
+    (let* ((v (f64-vec-ref buf i))
+           (gs (f64/ (f64+ (f64-vec-ref buf (fx+ (fx+ (fx* 2 m) 2) i))
+                           (f64* 0.25 (f64+ (f64-vec-ref buf (fx- i 1)) (f64-vec-ref buf (fx+ i 1)))))
+                     1.5))
+           (x (f64+ v (f64* 1.2 (f64- gs v))))
+           (ob (f64-vec-ref buf (fx+ (fx+ m 1) i))))
+      (psor-sweep (f64-vec-set buf i (if (f64> ob x) ob x)) m (fx+ i 1)))))
+
+;; Lanes i..m of a put-like grid: obstacle max(100 - s, 0) for s = 200i/m, start values on it, right-hand side 0.999
+;; of it.
+(def- psor-init ((buf !f64-vec) (m i64) (i i64)) -> !f64-vec
+  (if (fx> i m)
+    buf
+    (let* ((s (f64* 200.0 (f64/ (f64 i) (f64 m))))
+           (ob (if (f64> (f64- 100.0 s) 0.0) (f64- 100.0 s) 0.0))
+           ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i ob) (fx+ (fx+ m 1) i) ob)))
+      (psor-init (f64-vec-set b1 (fx+ (fx+ (fx* 2 m) 2) i) (f64* 0.999 ob)) m (fx+ i 1)))))
+
+;; `k` sweeps of the m-row grid; returns the sum of its value lanes.
+(def- psor-run ((buf !f64-vec) (m i64) (k i64)) -> f64
+  (if (fx<= k 0) (psor-sum buf 0 m 0.0) (psor-run (psor-sweep buf m 1) m (fx- k 1))))
+
+;; Sum of lanes i..m of v.
+(def- psor-sum ((v f64-vec) (i i64) (m i64) (acc f64)) -> f64
+  (if (fx> i m) acc (psor-sum v (fx+ i 1) m (f64+ acc (f64-vec-ref v i)))))
+
+;; Times the PSOR workload: a 4,000-row grid swept 100 times per repetition.
+(def- run-psor ((reps i64)) -> i64 !io
+  (let* ((m 4000)
+         (t0 (sys-time-ns))
+         (ck (psor-reps m reps 0.0))
+         (t1 (sys-time-ns)))
+    (emit "psor" (fx- t1 t0) reps ck)))
+
+;; Sums the checksums of `k` fresh PSOR runs.
+(def- psor-reps ((m i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (psor-reps m (fx- k 1) (f64+ acc (psor-run (psor-init (f64-vec-make (fx+ (fx* 3 m) 3) 0.0) m 0) m 100)))))
+
+;; Runs `reps` repetitions of workload `wl` on fresh deterministic inputs and returns its checksum.
+(def- run-reps ((wl str) (v f64-vec) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (let* ((n (f64-vec-len v))
+           (r (cond
+                ((equal wl "minmax") (minmax-loop v 0 n 1.0e300 -1.0e300))
+                ((equal wl "clamp") (clamp-loop v 0 n -100.0 250.0 0.0))
+                (t (piecewise-loop v 0 n 0.0)))))
+      (run-reps wl v (fx- k 1) (f64+ acc r)))))
+
+;; Prints one result line.
+(def- emit ((wl str) (ns i64) (reps i64) (ck f64)) -> i64 !io
+  (print (cat "WORKLOAD " wl " MS " (f64->str (f64/ (f64 ns) (f64* 1000000.0 (f64 reps)))) " CHECKSUM " (f64->str ck)))
+  0)
+
+;; Times the point-in-polygon workload: 64-vertex star, 100k points, `reps` repetitions.
+(def- run-pip ((reps i64)) -> i64 !io
+  (let* ((poly (star-loop (fresh 64) (fresh 64) 0 64))
+         (pts (gen 200000 99))
+         (t0 (sys-time-ns))
+         (cnt (pip-reps (car poly) (cdr poly) pts reps 0))
+         (t1 (sys-time-ns)))
+    (emit "pip" (fx- t1 t0) reps (f64 cnt))))
+
+;; Sums the inside counts of `k` point-in-polygon passes.
+(def- pip-reps ((px f64-vec) (py f64-vec) (pts f64-vec) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (pip-reps px py pts (fx- k 1) (fx+ acc (pip-points px py 64 pts 0 100000 0)))))
+
+;; Entry point: `<workload> [reps]`.
+(def main () -> i64 !io
+  (let* ((args (cli-args))
+         (wl (if (pairp args) (car args) "minmax"))
+         (reps0 (if (and (pairp args) (pairp (cdr args))) (string-to-number (cadr args)) 5))
+         (reps (if (and (fixnump reps0) (fx> reps0 0)) reps0 5)))
+    (cond
+      ((equal wl "pip") (run-pip reps))
+      ((equal wl "psor") (run-psor reps))
+      (t
+       (let* ((v (gen 1000000 7))
+              (t0 (sys-time-ns))
+              (ck (run-reps wl v reps 0.0))
+              (t1 (sys-time-ns)))
+         (emit wl (fx- t1 t0) reps ck))))))

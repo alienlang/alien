@@ -1,0 +1,100 @@
+;;; bench/ml/w4t_parity.aln -- Alien side of the S18 W4T (W4T_PACK[_V2] / W4T_GEMV[_V2]) parity suite.
+;;;
+;;; Interprets an S-expression manifest written by w4t_parity_pt.py (path in $W4T_MANIFEST):
+;;;   ("up"    name dtype numel path)   upload raw little-endian bytes from path into a new slot
+;;;   ("alloc" name dtype numel)        uninitialized slot
+;;;   ("rpc"   id "VERB tok ...")       raw V1 request; "@name" tokens resolve to slot handles
+;;;   ("down"  name path)               download a slot's raw bytes into path
+;;;   ("free"  name)                    free a slot
+;;; Every rpc prints one "RES <id> OK|ERR <msg>" line; every download prints "DOWN <name> OK|ERR".
+;;; The daemon binary comes from $W4T_RT_BIN.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+
+(def must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Flattens newlines so each result stays on one stdout line.
+(def one-line ((x any)) -> str
+  (s/replace-all (s/replace-all (if (stringp x) x (format-sexp x)) "\n" " ") "\r" " "))
+
+;; Resolves "@name" to its slot handle; an unbound name yields a token the runtime rejects.
+(def resolve-tok ((env any) (x str)) -> str
+  (if (s/starts-with x "@")
+    (let ((hit (assoc (sub x 1 (len x)) env)))
+      (if (null hit) (cat "UNBOUND:" x) (str (cdr hit))))
+    x))
+
+(def resolve-line-go ((env any) (xs any) (acc str)) -> str
+  (if (null xs)
+    acc
+    (resolve-line-go env (cdr xs)
+                     (if (equal acc "") (resolve-tok env (car xs)) (cat acc " " (resolve-tok env (car xs)))))))
+
+;; Sends one V1 request and returns (ok . "") on the bare acknowledgement, else (err . reply).
+(def rpc! ((sess rt/RtSession) (id str) (cmd str)) -> (pair sym any) (!io !net !try)
+  (let ((reply (rt/rt-raw-rpc sess (cat "V1 " id " " cmd))))
+    (cond
+      ((eq (car reply) 'err) reply)
+      ((equal (cdr reply) (cat "OK " id)) (cons 'ok ""))
+      (t (cons 'err (cdr reply))))))
+
+;; Executes the manifest forms in order, threading the name -> handle environment.
+(def run-forms ((sess rt/RtSession) (forms any) (env any)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null forms)
+    0
+    (let* ((f (car forms))
+           (op (car f)))
+      (cond
+        ((equal op "up")
+         (let* ((name (nth 1 f))
+                (raw (read-file (nth 4 f)))
+                (h (must (rt/rt-upload-bytes sess (nth 2 f) (nth 3 f) raw) (cat "upload " name))))
+           (run-forms sess (cdr forms) (cons (cons name h) env))))
+        ((equal op "alloc")
+         (let* ((name (nth 1 f))
+                (h (must (cg/cg-alloc! sess (nth 2 f) (nth 3 f)) (cat "alloc " name))))
+           (run-forms sess (cdr forms) (cons (cons name h) env))))
+        ((equal op "rpc")
+         (let* ((id (nth 1 f))
+                (line (resolve-line-go env (s/split-ws (nth 2 f)) ""))
+                (r (xa-try (lambda () (rpc! sess id line)))))
+           (if (eq (at r 0) 'ok)
+             (let ((rr (at r 1)))
+               (print (cat "RES " id (if (eq (car rr) 'ok) " OK " " ERR ") (one-line (cdr rr)))))
+             (print (cat "RES " id " ERR EXC " (one-line (at r 1)))))
+           (run-forms sess (cdr forms) env)))
+        ((equal op "down")
+         (let* ((name (nth 1 f))
+                (hit (assoc name env)))
+           (if (null hit)
+             (print (cat "DOWN " name " ERR unbound"))
+             (let ((rd (rt/rt-download-bytes sess (cdr hit))))
+               (if (eq (car rd) 'ok)
+                 (let ((_w (write-file (nth 2 f) (cdr rd))))
+                   (print (cat "DOWN " name " OK " (str (len (cdr rd))))))
+                 (print (cat "DOWN " name " ERR " (one-line (cdr rd)))))))
+           (run-forms sess (cdr forms) env)))
+        ((equal op "free")
+         (let ((hit (assoc (nth 1 f) env)))
+           (if (null hit) nil (rt/rt-raw-rpc sess (cat "V1 9 FREE " (str (cdr hit)))))
+           (run-forms sess (cdr forms) env)))
+        (t (error (cat "w4t_parity: unknown manifest op " (format-sexp op))))))))
+
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((mpath (sh/getenv "W4T_MANIFEST"))
+         (rt-bin (sh/getenv-or "W4T_RT_BIN" "build/alien-ml-rt")))
+    (if (null mpath)
+      (progn (print "W4T_MANIFEST not set") 2)
+      (let* ((forms (parse-lisp (read-file mpath)))
+             (sess (must (rt/rt-start-device rt-bin "cuda" 0) "start")))
+        (print (cat "START " (str (length forms)) " forms"))
+        (run-forms sess forms nil)
+        (let ((r (rt/rt-sync sess)))
+          (print (cat "SYNC " (if (eq (car r) 'ok) "OK" (cat "ERR " (one-line (cdr r)))))))
+        (rt/rt-stop sess)
+        (print "DONE")
+        0))))

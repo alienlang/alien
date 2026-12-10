@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for opus-o2audit P5: AIR self-tail-calls must enforce declared scalar parameter type guards.
+(def id (x) x)
+(def f ((x vec) y) (if (null y) 99 (f y nil)))
+(def g ((x i64) (n i64)) (if (fx<= n 0) (list x) (g (+ x 1) (fx- n 1))))
+(def h ((s str) (n i64)) (if (fx<= n 0) s (h (id 42) (fx- n 1))))
+(def good ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (good (fx- n 1) (fx+ acc n))))
+
+(def main () !try
+  (list (good 10 0)
+        (xa-try (lambda () (f (vec 1 2) "not-a-vec")))
+        (xa-try (lambda () (g 1152921504606846975 1)))
+        (xa-try (lambda () (h "ok" 1)))))

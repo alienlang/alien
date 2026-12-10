@@ -1,0 +1,22 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: fixnum-arithmetic
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: +, -, *, fx+, fx-, fx* across 0/1/N-ary forms, negative values, large fixnums, boxed and typed i64.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Evaluate quadratic 3x^2 - 5x - 7 using typed i64 fixnum ops.
+(def- poly ((x i64))
+  (fx+ (fx* (fx* x x) 3) (fx- (fx* -5 x) 7)))
+
+(print (+) (+ (box 1)) (+ (box 10) (box 20) (box 30) (box -5)) (*) (* (box 4)) (* (box 2) (box -3) (box 7) (box -1)))
+(print (- (box 0)) (- (box 42)) (- (box -42)) (- (box 100) (box 30) (box 15) (box 5)))
+(print (fx+ (box 1000000) (box -250000)) (fx- (box -1000000) (box 250000)) (fx* (box -12345) (box 6789)))
+(print (+ (box 123456789) (box -987654321))
+       (- (box 1000000) (box 2000000))
+       (* (box -4096) (box 4096)))
+(print (poly (box -10)) (poly (box 0)) (poly (box 1)) (poly (box 17)))

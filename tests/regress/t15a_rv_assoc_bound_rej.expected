@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: associated type elem of impl of trait seq for str is bound to bool, which does not implement its bound show

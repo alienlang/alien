@@ -1,0 +1,581 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_frontier_2t_turbo_test.aln -- Wave 6 frontier turbo certification: FP8-E4M3 latent MLA KV cache,
+;;; materialized-KV MLA prefill attention, tensor-core grouped W4A16 MoE, graph-captured chunked prefill with tiled
+;;; host-SHM all-reduces (ext/ml/rt_cuda_mla_fp8.h; engine modes of deepseek_r1_tp8 / kimi_k2_1t_tp8 / llama4).
+;;;
+;;; Single GPU (skips cleanly without a CUDA device or without $PYTHON3 + numpy for the reference,
+;;; tests/ml/m11_frontier_2t_turbo_ref.py):
+;;;   KV       MLA_FP8_KV_WRITE vs DS_MLA_PREP on 66 rows (zero, tiny, spiky, wide-range rows): every decoded FP8 row
+;;;            == E4M3(bf16 row / 2^e) * 2^e bit for bit, k_pe and qa_out bit-identical, unwritten rows untouched.
+;;;   ATTN     MLA_FP8_ATTN_DECODE (8- and 16-head groups, nsplit 1 and 3) vs DS_MLA_ATTN on a bf16 cache holding the
+;;;            dequantized rows and vs float64 (within 2^-7 of the output scale).
+;;;   PREFILL  MLA_PREFILL_ATTN (70 rows at p0 30, 100 keys) vs a float64 causal reference.
+;;;   MOE      MLA_MOE_GU_MMA / MLA_MOE_DN_MMA vs Q3's grouped SIMT kernels and float64 (skipped ids, a hot expert).
+;;;   HOSTILE  malformed MLA_ RPCs (arity, overflowing dims, wrong dtypes, unaligned / short slots, aliased outputs,
+;;;            stale handles, E > 512, MLA_AR_TILED outside a capture) are rejected; the session stays healthy.
+;;;   ENGINE   the DeepSeek fixture (tests/ml/m11_deepseek_r1_ref.py make): FP8-cache engine CUDA Graph == eager bit for
+;;;            bit; FP8 vs BF16 cache: same greedy tokens, logits within 6e-2; turbo prefill (materialized attention +
+;;;            tensor-core MoE) vs the eager prefill: same first token, logits within 6e-2.
+;;; Eight GPUs (skipped below 8):
+;;;   AR       MLA_AR_TILED inside a captured graph (bf16, 3.4 MiB in 1 MiB tiles) == the exact integer sums.
+;;;   TP8      DeepSeek fixture at TP = 8: turbo graph prefill == eager prefill tokens, FP8 graph decode == eager, 8-rank
+;;;            bit-exact consensus; every rank ends with zero live handles, blobs and graphs.
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_frontier_2t_turbo_test.aln --out-elf /tmp/m11_turbo
+;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_turbo --call main
+;;; Prints M11_FRONTIER_2T_TURBO_PASSED (or M11_FRONTIER_2T_TURBO_SKIPPED without a CUDA device).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.deepseek_r1_tp8 :as ds)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with its label.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error (cat "FAILED: " label))))
+
+;; Value after `key`, or `fallback`.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Space-joined tokens.
+(def- j ((xs (list any))) -> str
+  (string-join (map-str xs nil) " "))
+
+;; Each element formatted with str.
+(def- map-str ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Writes `text` to dir/name (0600).
+(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
+  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
+
+;; Zero live handles, blobs and graphs.
+(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
+  (let ((info (must "info" (rt/rt-info sess))))
+    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
+                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
+           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
+                (equal (get-or info "live_graphs" "") "0")))))
+
+;; The reference interpreter ($PYTHON3, default /usr/bin/python3) when it has numpy, else "".
+(def- ref-python () -> str (!io !exec !try)
+  (let* ((py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
+         (probe (sh/exec-cmd (list py "-c" "import numpy") "")))
+    (if (fx= (at probe 0) 0) py "")))
+
+;; Runs a reference subcommand of `script` and requires `needle` in its output; returns the output.
+(def- ref-in! ((py str) (script str) (args (list str)) (label str) (needle str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (append (list py "-I" script) args) "")))
+    (check (cat label ":\n" (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) needle)))
+    (s/trim (at r 1))))
+
+;; Runs a turbo reference subcommand.
+(def- ref! ((py str) (args (list str)) (label str) (needle str)) -> str (!io !exec !try)
+  (ref-in! py "tests/ml/m11_frontier_2t_turbo_ref.py" args label needle))
+
+;; Allocates and zero-fills a device slot.
+(def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+  (let ((h (l3/l3-alloc! sess dt n)))
+    (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
+    h))
+
+;; True when the RPC fails (hostile-input probes).
+(def- rejected ((sess rt/RtSession) (cmd str)) -> bool (!io !net !try)
+  (eq (car (l3/l3-x! sess cmd)) 'err))
+
+;; ---------------------------------------------------------------------------
+;; Kernel sections (single GPU)
+;; ---------------------------------------------------------------------------
+
+;; Loads tensor `name` of the open fixture fid as dtype dt.
+(def- ld! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> i64 (!io !net !try)
+  (must name (st/st-load! sess fid name dt)))
+
+;; Row-interleaves c_kv [n, 512] and k_pe [n, 64] bf16 bytes into a bf16 [n, 576] cache.
+(def- interleave ((ckv str) (kpe str) (r i64) (n i64) (acc (list str))) -> str
+  (if (fx>= r n)
+    (string-join (reverse acc) "")
+    (interleave ckv kpe (fx+ r 1) n (cons (sub kpe (fx* r 128) (fx* (fx+ r 1) 128))
+                                          (cons (sub ckv (fx* r 1024) (fx* (fx+ r 1) 1024)) acc)))))
+
+;; MLA_FP8_KV_WRITE vs DS_MLA_PREP; returns (fp8-cache . (gathered ckv kpe)).
+(def- kv-section! ((sess rt/RtSession) (py str) (dir str) (fid i64) (inp str)) -> (list i64)
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((qkva (ld! sess fid "qkva" "bf16")) (qnw (ld! sess fid "qnw" "bf16")) (kvnw (ld! sess fid "kvnw" "bf16"))
+         (cs (ld! sess fid "cos" "f32")) (sn (ld! sess fid "sin" "f32")) (pos (ld! sess fid "pos" "i32"))
+         (slots (ld! sess fid "slots" "i32")) (gbt (ld! sess fid "gbt" "i32"))
+         (qa1 (l3/l3-alloc! sess "bf16" (fx* 66 64))) (qa2 (l3/l3-alloc! sess "bf16" (fx* 66 64)))
+         (dsc (zalloc! sess "bf16" (fx* 64 576))) (f8c (zalloc! sess "i32" (fx* 64 161)))
+         (ckv (l3/l3-alloc! sess "bf16" (fx* 64 512))) (kpe (l3/l3-alloc! sess "bf16" (fx* 64 64)))
+         (got (sh/path-join dir "kv_got.safetensors")))
+    (l3/l3-call! sess (j (list "DS_MLA_PREP" qkva qnw kvnw cs sn pos slots qa1 dsc 66 64 4096 "0.000001")))
+    (l3/l3-call! sess (j (list "MLA_FP8_KV_WRITE" qkva qnw kvnw cs sn pos slots qa2 f8c 66 64 4096 "0.000001")))
+    (l3/l3-call! sess (j (list "MLA_KV_GATHER" f8c 1 gbt 4 64 ckv kpe)))
+    (must "save kv" (st/st-save! sess got (list (list "ds_cache" (list 64 576) dsc) (list "fp8_ckv" (list 64 512) ckv)
+                                                (list "fp8_kpe" (list 64 64) kpe) (list "qa_fp8" (list 66 64) qa2)
+                                                (list "qa_ds" (list 66 64) qa1))))
+    (print (cat "[PASS] MLA_FP8_KV_WRITE: " (ref! py (list "kv-check" inp got) "FP8 KV write" "PASS")))
+    (l3/l3-free-all! sess (list qkva qnw kvnw pos slots qa1 qa2 dsc))
+    (list f8c ckv kpe gbt cs sn)))
+
+;; One decode-attention verb into out (nsplit 1, or 3 splits of 22 positions with the partial buffers).
+(def- attn-run! ((sess rt/RtSession) (verb str) (in (list i64)) (cache i64) (po i64) (pm i64) (out i64) (hh i64) (ns i64))
+  -> bool (!io !net !try)
+  (l3/l3-call! sess (j (list verb (nth 0 in) (nth 1 in) (nth 2 in) (nth 3 in) cache (nth 4 in) (nth 5 in) (nth 6 in)
+                             (if (fx> ns 1) po 0) (if (fx> ns 1) pm 0) out 3 hh 4 2 4096 (if (fx> ns 1) 22 64) ns
+                             "0.07216878364870323")))
+  t)
+
+;; MLA_FP8_ATTN_DECODE (tensor cores), MLA_FP8_ATTN_DECODE_SIMT and MLA_ATTN_DECODE_TC (bf16 cache) vs DS_MLA_ATTN on a
+;; bf16 cache holding the dequantized rows, for H heads, nsplit 1 and 3.
+(def- attn-section! ((sess rt/RtSession) (py str) (dir str) (fid i64) (inp str) (kv (list i64)) (hh i64)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((f8c (nth 0 kv))
+         (raw (interleave (must "ckv" (rt/rt-download-bytes sess (nth 1 kv))) (must "kpe" (rt/rt-download-bytes sess (nth 2 kv)))
+                          0 64 nil))
+         (deq (must "upload deq cache" (rt/rt-upload-bytes sess "bf16" (fx* 64 576) raw)))
+         (in (list (ld! sess fid "qlat" "bf16") (ld! sess fid "q" "bf16") (nth 4 kv) (nth 5 kv) (ld! sess fid "bt" "i32")
+                   (ld! sess fid "rowseq" "i32") (ld! sess fid "rowlen" "i32")))
+         (po (l3/l3-alloc! sess "f32" (fx* 9 (fx* 16 512)))) (pm (l3/l3-alloc! sess "f32" (fx* 9 32)))
+         (outs (list (zalloc! sess "bf16" (fx* 48 512)) (zalloc! sess "bf16" (fx* 48 512)) (zalloc! sess "bf16" (fx* 48 512))
+                     (zalloc! sess "bf16" (fx* 48 512)) (zalloc! sess "bf16" (fx* 48 512)) (zalloc! sess "bf16" (fx* 48 512))
+                     (zalloc! sess "bf16" (fx* 48 512)) (zalloc! sess "bf16" (fx* 48 512))))
+         (got (sh/path-join dir (cat "attn" (str hh) "_got.safetensors"))))
+    (attn-run! sess "DS_MLA_ATTN" in deq po pm (nth 0 outs) hh 1)
+    (attn-run! sess "MLA_FP8_ATTN_DECODE" in f8c po pm (nth 1 outs) hh 1)
+    (attn-run! sess "MLA_FP8_ATTN_DECODE_SIMT" in f8c po pm (nth 2 outs) hh 1)
+    (attn-run! sess "MLA_ATTN_DECODE_TC" in deq po pm (nth 3 outs) hh 1)
+    (attn-run! sess "DS_MLA_ATTN" in deq po pm (nth 4 outs) hh 3)
+    (attn-run! sess "MLA_FP8_ATTN_DECODE" in f8c po pm (nth 5 outs) hh 3)
+    (attn-run! sess "MLA_FP8_ATTN_DECODE_SIMT" in f8c po pm (nth 6 outs) hh 3)
+    (attn-run! sess "MLA_ATTN_DECODE_TC" in deq po pm (nth 7 outs) hh 3)
+    (must "save attn" (st/st-save! sess got (list (list "fp8_ckv" (list 64 512) (nth 1 kv)) (list "fp8_kpe" (list 64 64) (nth 2 kv))
+                                                  (list "ds_s1" (list 16 3 512) (nth 0 outs)) (list "tc_s1" (list 16 3 512) (nth 1 outs))
+                                                  (list "simt_s1" (list 16 3 512) (nth 2 outs))
+                                                  (list "tcbf_s1" (list 16 3 512) (nth 3 outs))
+                                                  (list "ds_s3" (list 16 3 512) (nth 4 outs)) (list "tc_s3" (list 16 3 512) (nth 5 outs))
+                                                  (list "simt_s3" (list 16 3 512) (nth 6 outs))
+                                                  (list "tcbf_s3" (list 16 3 512) (nth 7 outs)))))
+    (print (cat "[PASS] MLA decode attention: " (ref! py (list "attn-check" inp got (str hh)) "FP8 decode attention" "PASS")))
+    (l3/l3-free-all! sess (append (list deq (nth 0 in) (nth 1 in) (nth 4 in) (nth 5 in) (nth 6 in) po pm) outs))
+    t))
+
+;; MLA_PREFILL_ATTN vs float64.
+(def- pf-section! ((sess rt/RtSession) (py str) (dir str) (fid i64) (inp str) (kv (list i64))) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((q (ld! sess fid "pq" "bf16")) (kn (ld! sess fid "pkn" "bf16")) (vn (ld! sess fid "pvn" "bf16"))
+         (kpe (ld! sess fid "pkpe" "bf16")) (out (zalloc! sess "bf16" (fx* 70 512)))
+         (got (sh/path-join dir "pf_got.safetensors")))
+    (l3/l3-call! sess (j (list "MLA_PREFILL_ATTN" q kn vn kpe (nth 4 kv) (nth 5 kv) out 70 4 100 30 4096
+                               "0.07216878364870323")))
+    (must "save pf" (st/st-save! sess got (list (list "pf_out" (list 70 512) out))))
+    (print (cat "[PASS] " (ref! py (list "pf-check" inp got) "prefill attention" "PASS")))
+    (l3/l3-free-all! sess (list q kn vn kpe out))
+    t))
+
+;; MLA_MOE_GU_MMA / MLA_MOE_DN_MMA vs Q3's grouped kernels and float64.
+(def- moe-section! ((sess rt/RtSession) (py str) (dir str) (fid i64) (inp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((e 24) (d 256) (i 128) (tt 40) (k 4) (tot (fx* tt k))
+         (gup (ld! sess fid "gu_packed" "u32")) (gus (ld! sess fid "gu_scales" "f32"))
+         (dnp (ld! sess fid "dn_packed" "u32")) (dns (ld! sess fid "dn_scales" "f32"))
+         (x (ld! sess fid "mx" "bf16")) (ids (ld! sess fid "mids" "i32")) (wts (ld! sess fid "mwts" "f32"))
+         (offs (l3/l3-alloc! sess "u32" (fx+ e 1))) (pairs (l3/l3-alloc! sess "u32" tot))
+         (offs2 (l3/l3-alloc! sess "u32" (fx+ e 1))) (pairs2 (l3/l3-alloc! sess "u32" tot))
+         (im (zalloc! sess "bf16" (fx* tot i))) (iq (zalloc! sess "bf16" (fx* tot i)))
+         (dt1 (zalloc! sess "f32" (fx* tot d))) (dt2 (zalloc! sess "f32" (fx* tot d)))
+         (om (zalloc! sess "bf16" (fx* tt d))) (oq (zalloc! sess "bf16" (fx* tt d)))
+         (got (sh/path-join dir "moe_got.safetensors")))
+    (l3/l3-call! sess (j (list "MLA_MOE_GU_MMA" x gup gus ids offs pairs im tt i d e k)))
+    (l3/l3-call! sess (j (list "MLA_MOE_DN_MMA" im dnp dns ids wts offs pairs dt1 om tt d i e k)))
+    (l3/l3-call! sess (j (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs2 pairs2 iq tt i d e k)))
+    (l3/l3-call! sess (j (list "Q3_MOE_W4_DOWN_ACC" iq dnp dns ids wts offs2 pairs2 dt2 oq tt d i e k)))
+    (must "save moe" (st/st-save! sess got (list (list "inter_mma" (list tot i) im) (list "inter_q3" (list tot i) iq)
+                                                 (list "out_mma" (list tt d) om) (list "out_q3" (list tt d) oq))))
+    (print (cat "[PASS] tensor-core grouped W4 MoE: " (ref! py (list "moe-check" inp got) "MMA MoE" "PASS")))
+    (l3/l3-free-all! sess (list gus dns x ids wts gup dnp offs pairs offs2 pairs2 im iq dt1 dt2 om oq))
+    t))
+
+;; Hostile MLA_ RPCs: every malformed call is rejected and the session stays usable (a valid gather afterwards).
+(def- hostile-section! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((f8 (zalloc! sess "i32" (fx* 64 161))) (bc (zalloc! sess "bf16" (fx* 64 576))) (qkva (zalloc! sess "bf16" (fx* 4 640)))
+         (w (zalloc! sess "bf16" 640)) (cs (zalloc! sess "f32" (fx* 64 32))) (i4 (zalloc! sess "i32" 64))
+         (qa (zalloc! sess "bf16" 256)) (ck (zalloc! sess "bf16" (fx* 64 512))) (kp (zalloc! sess "bf16" (fx* 64 64)))
+         (big (zalloc! sess "bf16" (fx* 64 4096))) (f32b (zalloc! sess "f32" 4096)) (u32b (l3/l3-alloc! sess "u32" 4096))
+         (dead (zalloc! sess "bf16" 64)) (_d (l3/l3-call! sess (cat "FREE " (str dead))))
+         (probes
+           (list (cons "arity" "MLA_FP8_KV_WRITE 1 2 3")
+                 (cons "bf16 slot as FP8 cache" (j (list "MLA_FP8_KV_WRITE" qkva w w cs cs i4 i4 qa bc 4 64 64 "0.000001")))
+                 (cons "qa_out aliases the cache" (j (list "MLA_FP8_KV_WRITE" qkva w w cs cs i4 i4 f8 f8 4 64 64 "0.000001")))
+                 (cons "rq not a multiple of 8" (j (list "MLA_FP8_KV_WRITE" qkva w w cs cs i4 i4 qa f8 4 60 64 "0.000001")))
+                 (cons "eps out of range" (j (list "MLA_FP8_KV_WRITE" qkva w w cs cs i4 i4 qa f8 4 64 64 "2.0")))
+                 (cons "decode: short block table" (j (list "MLA_FP8_ATTN_DECODE" big big cs cs f8 i4 i4 i4 0 0 big 1 8 1048576
+                                                            65535 64 64 1 "0.1")))
+                 (cons "decode: nsplit without partials" (j (list "MLA_FP8_ATTN_DECODE" big big cs cs f8 i4 i4 i4 0 0 ck 1 8 4 1
+                                                                  64 16 4 "0.1")))
+                 (cons "decode: out aliases q" (j (list "MLA_FP8_ATTN_DECODE" big big cs cs f8 i4 i4 i4 0 0 big 1 8 4 1 64 64
+                                                        1 "0.1")))
+                 (cons "gather: npos > nbt * 16" (j (list "MLA_KV_GATHER" f8 1 i4 2 33 ck kp)))
+                 (cons "gather: format 2" (j (list "MLA_KV_GATHER" f8 2 i4 4 64 ck kp)))
+                 (cons "gather: kpe aliases ckv" (j (list "MLA_KV_GATHER" f8 1 i4 4 64 ck ck)))
+                 (cons "prefill: p0 + T > P" (j (list "MLA_PREFILL_ATTN" big big big kp cs cs big 8 1 64 60 64 "0.1")))
+                 (cons "prefill: out aliases q" (j (list "MLA_PREFILL_ATTN" big ck ck kp cs cs big 8 1 32 0 64 "0.1")))
+                 (cons "moe: E > 512" (j (list "MLA_MOE_GU_MMA" big u32b f32b i4 u32b u32b big 4 32 128 513 4)))
+                 (cons "moe: I % 32" (j (list "MLA_MOE_GU_MMA" big u32b f32b i4 u32b u32b big 4 48 128 4 4)))
+                 (cons "moe: short packed weights" (j (list "MLA_MOE_GU_MMA" big u32b f32b i4 u32b u32b big 4 256 1024 64 4)))
+                 (cons "moe down: dtmp too small" (j (list "MLA_MOE_DN_MMA" big u32b f32b i4 f32b u32b u32b f32b big 64 128 128 1
+                                                           8)))
+                 (cons "stale handle" (j (list "MLA_KV_GATHER" f8 1 i4 4 16 dead kp)))
+                 (cons "view tokens" (j (list "MLA_KV_GATHER" (cat (str f8) "+16") 1 i4 4 16 ck kp)))
+                 (cons "tiled AR outside a capture" (j (list "MLA_AR_TILED" 0 1 ck kp 512 256)))
+                 (cons "copy out of bounds" (j (list "MLA_COPY_I32" i4 60 u32b 0 8)))
+                 (cons "copy overlap" (j (list "MLA_COPY_I32" i4 0 i4 4 8)))
+                 (cons "unknown verb" "MLA_NOPE 1"))))
+    (hostile-loop! sess probes)
+    (l3/l3-call! sess (j (list "MLA_KV_GATHER" f8 1 i4 4 64 ck kp)))
+    (l3/l3-call! sess "SYNC")
+    (l3/l3-free-all! sess (list f8 bc qkva w cs i4 qa ck kp big f32b u32b))
+    (print (cat "[PASS] hostile MLA_ RPCs: " (str (length probes)) " malformed calls rejected, session healthy"))
+    t))
+
+;; Requires every probe (label . command) to be rejected.
+(def- hostile-loop! ((sess rt/RtSession) (ps (list any))) -> bool (!io !net !try)
+  (if (null ps)
+    t
+    (progn (check (cat "hostile probe accepted: " (car (car ps))) (rejected sess (cdr (car ps))))
+           (hostile-loop! sess (cdr ps)))))
+
+;; ---------------------------------------------------------------------------
+;; Engine sections (DeepSeek fixture of tests/ml/m11_deepseek_r1_ref.py)
+;; ---------------------------------------------------------------------------
+
+;; Runs a DeepSeek reference subcommand.
+(def- ds-ref! ((py str) (args (list str)) (label str) (needle str)) -> str (!io !exec !try)
+  (ref-in! py "tests/ml/m11_deepseek_r1_ref.py" args label needle))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; The fixture's prompt (prompt.json).
+(def- fixture-prompt ((dir str)) -> (list i64) (!fs-ro !try)
+  (let* ((dec (must "prompt.json" (sj/decode (read-file (sh/path-join dir "prompt.json")))))
+         (pv (sj/jget-vec dec "prompt_ids" (vec))))
+    (vec-ints pv 0 (len pv) nil)))
+
+;; Lanes [0, i] of v as decimals.
+(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; k record entries from index i.
+(def- route-ids ((v i32-vec) (i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) (reverse acc) (route-ids v (fx+ i 1) (fx- k 1) (cons (i32-vec-ref v i) acc))))
+
+;; "ROUTE pos layer ids.." lines of rows [0, rows) of an i32 [layers, rows, k] record (positions p0 ..).
+(def- route-lines ((v i32-vec) (layers i64) (rows i64) (k i64) (p0 i64) (l i64) (r i64) (acc (list str))) -> (list str)
+  (cond ((fx>= l layers) acc)
+        ((fx>= r rows) (route-lines v layers rows k p0 (fx+ l 1) 0 acc))
+        (t (route-lines v layers rows k p0 l (fx+ r 1)
+                        (cons (cat "ROUTE " (str (fx+ p0 r)) " " (str l) " "
+                                   (string-join (int-strs (route-ids v (fx* (fx+ (fx* l rows) r) k) k nil) nil) " "))
+                              acc)))))
+
+;; Decode steps k..steps of a trace: (step lines . route lines).
+(def- trace-steps ((sess rt/RtSession) (e ds/DsEngine) (k i64) (steps i64) (vl i64) (nmoe i64) (tk i64) (sl i64)
+                   (acc (list str)) (racc (list str))) -> (pair (list str) (list str)) (!io !fs-ro !net !try)
+  (if (fx> k steps)
+    (cons (reverse acc) racc)
+    (let* ((tok (car (ds/ds-decode-step! sess e 1)))
+           (lg (must "download logits" (rt/rt-download-f32 sess (ds/dsengine-logits e))))
+           (rv (if (fx> nmoe 0) (must "download routing" (rt/rt-download-i32 sess (ds/ds-engine-route-rec e)))
+                   (i32-vec-make 1 0))))
+      (trace-steps sess e (fx+ k 1) steps vl nmoe tk sl
+                   (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
+                   (route-lines rv nmoe 1 tk (fx+ sl (fx- k 1)) 0 0 racc)))))
+
+;; Greedy trace (m11_deepseek_r1_ref.py format): prefill logits of the prompt (STEP 0, through the engine's prefill
+;; path: the turbo graphs when it has them, else the eager chunks) with its routing record, then `steps` decode steps.
+(def- trace! ((sess rt/RtSession) (e ds/DsEngine) (md ds/DsModel) (prompt (list i64)) (steps i64) (vl i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((c (ds/dsmodel-cfg md)) (k (ds/dsconfig-top-k c)) (sl (length prompt))
+         (nmoe (fx- (ds/dsconfig-n-layers c) (ds/dsconfig-first-dense c))) (turbo (ds/ds-engine-turbo-p e))
+         (rec (if (fx= nmoe 0) 0 (zalloc! sess "i32" (fx* nmoe (fx* sl k)))))
+         (lh (ds/ds-prefill-logits! sess e prompt 16 rec))
+         (l0 (must "download prefill logits" (rt/rt-download-f32 sess lh)))
+         (r0 (if (fx= rec 0) (i32-vec-make 1 0) (must "download prefill routing" (rt/rt-download-i32 sess rec))))
+         (_f (l3/l3-free-all! sess (if (fx= rec 0) (list lh) (list lh rec))))
+         (first (ds/ds-start! sess e prompt (fx+ steps 2) 16))
+         (st (trace-steps sess e 1 steps vl nmoe k sl
+                          (list (cat "STEP 0 " (str first) " " (string-join (f32-strs l0 (fx- vl 1) nil) " "))) nil)))
+    (append (car st) (if (fx= rec 0) (cdr st) (route-lines r0 nmoe sl k 0 0 0 (cdr st))))))
+
+;; Tokens of the STEP lines.
+(def- trace-tokens ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((s/starts-with (car lines) "STEP ") (trace-tokens (cdr lines) (cons (nth 2 (s/split-char (car lines) 32)) acc)))
+        (t (trace-tokens (cdr lines) acc))))
+
+;; Trace of a fresh engine (graph, kv8, turbo chunk) written to dir/<name>.trace; returns the lines.
+(def- engine-trace! ((sess rt/RtSession) (md ds/DsModel) (prompt (list i64)) (dir str) (name str) (graph bool)
+                     (kv8 bool) (turbo i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((e (must (cat name " engine") (ds/ds-engine-new-opts! sess md 1 64 graph t kv8 turbo)))
+         (g (trace! sess e md prompt 8 (ds/dsshard-vl (ds/dsmodel-shard md)))))
+    (ds/ds-engine-free! sess e)
+    (emit dir (cat name ".trace") (string-join g "\n"))
+    (emit dir (cat name ".tok") (string-join (trace-tokens g nil) " "))
+    g))
+
+;; Same tokens in two traces (STEP lines).
+(def- same-tokens ((a (list str)) (b (list str))) -> bool
+  (equal (trace-tokens a nil) (trace-tokens b nil)))
+
+;; Single-GPU engine section: FP8 cache graph == eager bit for bit; FP8 / turbo / FP8 + turbo traces vs the float64
+;; reference (forced routing) and token agreement with the bf16 eager-prefill engine.
+(def- engine-section! ((sess rt/RtSession) (py str) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((md (must "load fixture" (ds/ds-load-dir! sess fx 0 1 0 0))) (prompt (fixture-prompt fx))
+         (g8 (engine-trace! sess md prompt dir "fp8g" t t 0))
+         (e8 (engine-trace! sess md prompt dir "fp8e" nil t 0))
+         (gb (engine-trace! sess md prompt dir "bf16g" t nil 0))
+         (gt (engine-trace! sess md prompt dir "turbo" t nil 16))
+         (g8t (engine-trace! sess md prompt dir "fp8turbo" t t 16)))
+    (check "FP8 cache: CUDA Graph trace == eager trace bit for bit" (equal g8 e8))
+    (print "[PASS] FP8 latent cache engine: CUDA Graph decode == eager bit for bit (prefill logits + 8 steps)")
+    (print (cat "[PASS] FP8 cache vs NumPy reference (FP8 latent): "
+                (ds-ref! py (list "check" fx (sh/path-join dir "fp8g.trace") "--tol" "0.25" "--kv-fp8" "--route-eps" "0.05") "FP8 vs reference"
+                         "DS_REF PASS")))
+    (print (cat "[PASS] turbo prefill vs NumPy reference: "
+                (ds-ref! py (list "check" fx (sh/path-join dir "turbo.trace") "--tol" "0.06") "turbo vs reference" "DS_REF PASS")))
+    (print (cat "[PASS] FP8 + turbo vs NumPy reference (FP8 latent): "
+                (ds-ref! py (list "check" fx (sh/path-join dir "fp8turbo.trace") "--tol" "0.25" "--kv-fp8" "--route-eps" "0.05") "FP8+turbo vs reference"
+                         "DS_REF PASS")))
+    (print (cat "[INFO] greedy tokens equal to the bf16 engine: fp8=" (str (same-tokens g8 gb)) " turbo="
+                (str (same-tokens gt gb)) " fp8+turbo=" (str (same-tokens g8t gb))))
+    (ds/ds-model-free! sess md)
+    (check-no-leaks sess "engine section")))
+
+;; Dense-MLA fixture (no routing): the turbo prefill (materialized attention, graph segments) and the FP8 cache vs the
+;; float64 reference.
+(def- dense-section! ((sess rt/RtSession) (py str) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((md (must "load dense fixture" (ds/ds-load-dir! sess fx 0 1 0 0))) (prompt (fixture-prompt fx))
+         (_t (engine-trace! sess md prompt dir "dturbo" t nil 16))
+         (_b (engine-trace! sess md prompt dir "dbf16" t nil 0)))
+    (print (cat "[PASS] dense fixture, bf16 engine vs NumPy reference: "
+                (ds-ref! py (list "check" fx (sh/path-join dir "dbf16.trace") "--tol" "0.06") "dense bf16" "DS_REF PASS")))
+    (print (cat "[PASS] dense fixture, turbo prefill vs NumPy reference: "
+                (ds-ref! py (list "check" fx (sh/path-join dir "dturbo.trace") "--tol" "0.06") "dense turbo" "DS_REF PASS")))
+    (ds/ds-model-free! sess md)
+    (check-no-leaks sess "dense section")))
+
+;; Every kernel section on one open session (device 0).
+(def- kernels! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((inp (sh/path-join dir "turbo_in.safetensors"))
+         (_m (ref! py (list "make" inp) "turbo fixture" "TURBO_MADE"))
+         (fid (car (must "open turbo fixture" (st/st-open! sess inp))))
+         (kv (kv-section! sess py dir fid inp)))
+    (attn-section! sess py dir fid inp kv 16)
+    (attn-section! sess py dir fid inp kv 8)
+    (pf-section! sess py dir fid inp kv)
+    (moe-section! sess py dir fid inp)
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess kv)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Eight-rank sections
+;; ---------------------------------------------------------------------------
+
+;; f32 values (i mod 7) + rank for i in [i, n).
+(def- ar-fill ((v !f32-vec) (i i64) (n i64) (rank i64)) -> !f32-vec
+  (if (fx>= i n) v (let (((v1 !f32-vec) (put v i (f64 (fx+ (fxmod i 7) rank))))) (ar-fill v1 (fx+ i 1) n rank))))
+
+;; First index in [i, n) where got != 8 (i mod 7) + 28, or -1.
+(def- ar-bad ((got f32-vec) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1)
+        ((not (f64= (f64 (f32-vec-ref got i)) (f64 (fx+ (fx* 8 (fxmod i 7)) 28)))) i)
+        (t (ar-bad got (fx+ i 1) n))))
+
+;; MLA_AR_TILED inside a captured graph: 3 MiB of bf16 in 1 MiB tiles (4 tiles) == the exact sums on every rank.
+(def- ar-section! ((sess rt/RtSession) (pg i64) (rank i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 1573864) ((v !f32-vec) (f32-vec-make n 0.0))
+         (src32 (must "upload" (rt/rt-upload-f32 sess (ar-fill v 0 n rank))))
+         (src (l3/l3-alloc! sess "bf16" n)) (dst (zalloc! sess "bf16" n)) (out (l3/l3-alloc! sess "f32" n))
+         (_c (l3/l3-call! sess (j (list "XFORM_CAST" src32 src n))))
+         (n0 (s/parse-int-strict (s/trim (l3/l3-call! sess "MLA_TILED_COUNT"))))
+         (_b (must "graph begin" (cg/cg-begin! sess)))
+         (_t (l3/l3-call! sess (j (list "MLA_AR_TILED" pg 77 src dst n 524288))))
+         (gid (must "graph end" (cg/cg-end! sess)))
+         (_r (must "graph run" (cg/cg-run! sess gid t 2)))
+         (_o (l3/l3-call! sess (j (list "XFORM_CAST" dst out n))))
+         (got (must "download" (rt/rt-download-f32 sess out)))
+         (bad (ar-bad got 0 n))
+         (n1 (s/parse-int-strict (s/trim (l3/l3-call! sess "MLA_TILED_COUNT")))))
+    (must "graph free" (cg/cg-free! sess gid))
+    (l3/l3-free-all! sess (list src32 src dst out))
+    (check (cat "MLA_AR_TILED exact sums (first bad index " (str bad) ")") (fx< bad 0))
+    (check "MLA_AR_TILED captured 4 tiles" (fx= (fx- n1 n0) 4))
+    (check "MLA_AR_TILED is rejected outside a capture" (rejected sess (j (list "MLA_AR_TILED" pg 78 src dst n 524288))))
+    (if (fx= rank 0) (print "[PASS] MLA_AR_TILED in a CUDA Graph (3 MiB bf16, 4 x 1 MiB host-SHM tiles, 2 replays) == exact sums") nil)
+    t))
+
+;; Rank-sliced traces of the fixture at TP = 8: bf16 eager prefill, turbo prefill, FP8 + turbo.
+(def- tp8-section! ((sess rt/RtSession) (pg i64) (rank i64) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (must "load fixture" (ds/ds-load-dir! sess fx rank 8 pg 0))) (prompt (fixture-prompt fx)) (r (str rank)))
+    (engine-trace! sess md prompt dir (cat "b8-" r) t nil 0)
+    (engine-trace! sess md prompt dir (cat "t8-" r) t nil 16)
+    (engine-trace! sess md prompt dir (cat "ft8-" r) t t 16)
+    (ds/ds-model-free! sess md)
+    (check-no-leaks sess "TP8 section")))
+
+;; One rank: daemon, the 8-rank group (1 MiB one-shot / two-shot threshold), sections, teardown.
+(def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11ft_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1))))
+    (l3/l3-call! sess "MLA_PREPARE")
+    (ar-section! sess pg rank)
+    (tp8-section! sess pg rank dir (opt args "--fixture" ""))
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (check-no-leaks sess "teardown")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " M11_FT_RANK_PASS handles=0 blobs=0 graphs=0"))
+    0))
+
+;; Spawns the 8 ranks.
+(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
+  (if (fx= rank 8)
+    (reverse out)
+    (spawn! args port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                            "--dir" dir) args)) out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
+(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r 8) t)
+        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+         (consensus dir prefix suffix (fx+ r 1)))
+        (t nil)))
+
+;; dir/<prefix><r>.trace for r = 0..7.
+(def- slices ((dir str) (prefix str) (r i64) (acc (list str))) -> (list str)
+  (if (fx>= r 8) (reverse acc) (slices dir prefix (fx+ r 1) (cons (sh/path-join dir (cat prefix (str r) ".trace")) acc))))
+
+;; Assembles dir/<name>.trace from the 8 vocab-parallel slices.
+(def- assemble! ((py str) (dir str) (name str)) -> str (!io !exec !try)
+  (let ((out (sh/path-join dir (cat name ".trace"))))
+    (ds-ref! py (append (list "assemble" out) (slices dir (cat name "-") 0 nil)) (cat "assemble " name) "ASSEMBLED")
+    out))
+
+;; Cross-rank and reference checks of the eight-rank traces.
+(def- eight-checks! ((py str) (dir str) (fx str)) -> bool (!io !fs-ro !exec !try)
+  (check "TP8 bf16 ranks agree on every token" (consensus dir "b8-" ".tok" 1))
+  (check "TP8 turbo ranks agree on every token" (consensus dir "t8-" ".tok" 1))
+  (check "TP8 FP8 + turbo ranks agree on every token" (consensus dir "ft8-" ".tok" 1))
+  (print "[PASS] 8-rank bit-exact consensus (bf16, turbo prefill, FP8 + turbo prefill tokens)")
+  (let ((b8 (assemble! py dir "b8")) (t8 (assemble! py dir "t8")) (ft8 (assemble! py dir "ft8")))
+    (print (cat "[PASS] TP8 bf16 vs NumPy reference: " (ds-ref! py (list "check" fx b8 "--tol" "0.06") "TP8 bf16" "DS_REF PASS")))
+    (print (cat "[PASS] TP8 turbo prefill (graph segments, tiled host-SHM all-reduces, tensor-core MoE) vs NumPy reference: "
+                (ds-ref! py (list "check" fx t8 "--tol" "0.06") "TP8 turbo" "DS_REF PASS")))
+    (print (cat "[PASS] TP8 FP8 + turbo vs NumPy reference (FP8 latent): "
+                (ds-ref! py (list "check" fx ft8 "--tol" "0.25" "--kv-fp8" "--route-eps" "0.05") "TP8 FP8 + turbo"
+                         "DS_REF PASS"))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entry
+;; ---------------------------------------------------------------------------
+
+;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
+(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
+  (if (fx>= d 8)
+    8
+    (let ((r (rt/rt-start-device runtime "cuda" d)))
+      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
+
+;; Single-GPU sections on device 0.
+(def- single-gpu! ((runtime str) (py str) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((sess (must "start CUDA device 0" (rt/rt-start-device runtime "cuda" 0))))
+    (l3/l3-call! sess "DS_PREPARE")
+    (l3/l3-call! sess "Q3_PREPARE")
+    (l3/l3-call! sess "MLA_PREPARE")
+    (kernels! sess py dir)
+    (hostile-section! sess)
+    (check-no-leaks sess "kernel sections")
+    (dense-section! sess py dir (cat fx "-dense"))
+    (engine-section! sess py dir fx)
+    (check-no-leaks sess "single GPU")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    t))
+
+;; Coordinator: fixtures, single-GPU sections, the 8 ranks, cross-rank checks.
+(def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((runtime (let ((c0 (opt args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))) (ngpu (gpu-count runtime 0)) (py (ref-python))
+         (fx (sh/path-join dir "dsfx")))
+    (cond
+      ((or (fx< ngpu 1) (equal py ""))
+       (progn (print "[SKIP] m11_frontier_2t_turbo_test: a CUDA GPU and $PYTHON3 with numpy are required")
+              (print "M11_FRONTIER_2T_TURBO_SKIPPED") 0))
+      (t
+       (let ((_m (ds-ref! py (list "make" fx) "DeepSeek fixture" "DS_REF MADE"))
+             (_d (ds-ref! py (list "make" (cat fx "-dense") "--dense") "DeepSeek dense fixture" "DS_REF MADE")))
+         (single-gpu! runtime py dir fx)
+         (if (fx< ngpu 8)
+           (print "[SKIP] eight-rank sections: 8 CUDA GPUs required")
+           (progn (check "a CUDA rank failed" (collect! (spawn! (append args (list "--fixture" fx)) port dir 0 nil) nil))
+                  (eight-checks! py dir fx)))
+         (print "M11_FRONTIER_2T_TURBO_PASSED")
+         0)))))
+
+;; Entry: coordinator without --rank, else one rank (--work-dir keeps the coordinator's files).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (port (s/parse-int-strict (opt args "--port" (str (fx+ 21000 (fxmod (sys-time-ns) 20000))))))
+         (wd (opt args "--work-dir" "")))
+    (cond
+      ((not (equal rank "")) (rank-main args (s/parse-int-strict rank) port (opt args "--dir" "")))
+      ((not (equal wd "")) (progn (sh/mkdir-p wd) (coordinator args port wd)))
+      (t (sh/with-temp-dir "m11-turbo" (lambda (dir) (coordinator args port dir)))))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

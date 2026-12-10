@@ -1,0 +1,790 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/cpu_recsys/bench_bf16_gemm.aln -- Interleaved A/B benchmark & parity suite for
+;;; native AVX-512_BF16 CPU GEMM, BMM, and Flash-HSTU vs origin/main and PyTorch 2.5.1 CPU.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/cpu_recsys/bench_bf16_gemm.aln --run xa-cli-main
+;;; Optional env vars:
+;;;   ALIEN_BENCH_NEW_RT  : path to new alien_ml_rt binary (default ./build/alien_ml_rt)
+;;;   ALIEN_BENCH_OLD_RT  : path to baseline origin/main alien_ml_rt binary
+;;;   ALIEN_BENCH_PY      : path to python with PyTorch 2.5.1
+;;;   ALIEN_BENCH_THREADS : comma-separated thread counts (default "1,8,32")
+;;;   ALIEN_BENCH_REPS    : number of interleaved repetitions after warmup (default 7)
+;;;   ALIEN_BENCH_POOL_CAP : compiled pool cap in BOTH daemons (default 16).
+;;; For a 32-thread comparison, build scratch copies of both trees with only
+;;; RT_POOL_MAX_THREADS changed from 16 to 32, then set ALIEN_BENCH_POOL_CAP=32.
+;;; The default production builds skip 32 threads.
+;;; Alien samples include one PLAN_RUN RPC; PyTorch samples exclude IPC.
+;;; HSTU GFLOP/s counts equivalent causal dot-product work; Torch uses dense
+;;; matmul and rounds its bf16 QK result and autograd gradients before packing.
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Utilities: timing, sorting, percentiles, formatting, wrappers
+;; ---------------------------------------------------------------------------
+
+;; Asserts res is (ok . val) and returns val.
+(def assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "BENCH FAILED in " name ": " (format-sexp res)))))
+
+;; Returns absolute value of x.
+(def f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts int or f64 to f64.
+(def num-to-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Inserts x into sorted ascending list of f64.
+(def- insert-sorted ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Insertion-sorts a short list of f64 in ascending order.
+(def sort-f64 ((xs (list f64))) -> (list f64)
+  (sort-f64-loop xs nil))
+
+;; Tail helper for sort-f64.
+(def- sort-f64-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs)
+    acc
+    (sort-f64-loop (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Computes linear-interpolated percentile p in [0, 1] of sorted ascending list xs.
+(def percentile-sorted ((xs (list f64)) (p f64)) -> f64
+  (let* ((v (f64-vec-from-list xs))
+         (n (len v)))
+    (if (fx<= n 0)
+      0.0
+      (let* ((idx (f64* (f64 (fx- n 1)) p))
+             (lo (int idx))
+             (hi (if (f64> idx (f64 lo)) (fx+ lo 1) lo))
+             (hi-c (if (fx>= hi n) (fx- n 1) hi))
+             (frac (f64- idx (f64 lo)))
+             (vlo (at v lo))
+             (vhi (at v hi-c)))
+        (f64+ (f64* vlo (f64- 1.0 frac)) (f64* vhi frac))))))
+
+;; Computes (median p10 p90) in GFLOP/s from a list of elapsed-ns samples and total flops.
+(def stats-gflops ((ns-list (list i64)) (flops f64)) -> (list f64)
+  (let ((gfs (sort-f64 (ns-to-gflops ns-list flops nil))))
+    (list (percentile-sorted gfs 0.50)
+          (percentile-sorted gfs 0.10)
+          (percentile-sorted gfs 0.90))))
+
+;; Tail helper converting elapsed nanoseconds list to GFLOP/s list.
+(def- ns-to-gflops ((ns-list (list i64)) (flops f64) (acc (list f64))) -> (list f64)
+  (if (null ns-list)
+    acc
+    (let* ((ns (car ns-list))
+           (g (if (fx> ns 0) (f64/ flops (f64 ns)) 0.0)))
+      (ns-to-gflops (cdr ns-list) flops (cons g acc)))))
+
+;; Formats an f64 rounded to 1 decimal place for concise tables.
+(def fmt1 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (scaled (int (f64+ (f64* ax 10.0) 0.5)))
+         (whole (fx/ scaled 10))
+         (frac (fxmod scaled 10)))
+    (cat (if neg "-" "") (str whole) "." (str frac))))
+
+;; Formats (median p10 p90) as "med (p10..p90)".
+(def fmt-stat ((st (list f64))) -> str
+  (cat (fmt1 (car st)) " (" (fmt1 (cadr st)) ".." (fmt1 (car (cddr st))) ")"))
+
+;; Converts a list of any values into a vec (required by sjson/encode for JSON arrays).
+(def list->vec ((xs (list any))) -> (vec any)
+  (apply vec xs))
+
+;; Converts a vec into a list.
+(def vec->list ((v (vec any))) -> (list any)
+  (vec->list-loop v (fx- (len v) 1) nil))
+
+;; Tail helper building list from vec v.
+(def- vec->list-loop ((v (vec any)) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0)
+    acc
+    (vec->list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a list of i64 to an i64-vec.
+(def list->i64v ((xs (list i64))) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make (len xs) 0)))
+    (list->i64v-loop xs v 0)))
+
+;; Tail helper populating affine i64-vec v from list xs.
+(def- list->i64v-loop ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+  (if (null xs)
+    v
+    (let (((v1 !i64-vec) (put v i (car xs))))
+      (list->i64v-loop (cdr xs) v1 (fx+ i 1)))))
+
+;; Generates n deterministic bf16-rounded floats in [-amp, +amp].
+(def det-bf16-list ((n i64) (seed i64) (amp f64)) -> (list f64)
+  (det-bf16-loop 0 n seed amp nil))
+
+;; Tail helper generating n deterministic bf16-rounded floats.
+(def- det-bf16-loop ((i i64) (n i64) (seed i64) (amp f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (u (f64- (f64/ (f64 (fxand s1 65535)) 32768.0) 1.0))
+           (v (bc/bits-to-bf16 (bc/bf16-to-bits (f64* u amp)))))
+      (det-bf16-loop (fx+ i 1) n s1 amp (cons v acc)))))
+
+;; Computes (max-rel . max-abs) between two vector/list sequences for |ref| >= min-mag.
+(def diff-stats ((ref any) (act any) (min-mag f64)) -> (pair f64 f64)
+  (let ((n (len ref)))
+    (if (not (fx= n (len act)))
+      (error "diff-stats: length mismatch")
+      (diff-stats-loop ref act 0 n min-mag 0.0 0.0))))
+
+;; Tail helper for diff-stats.
+(def- diff-stats-loop ((ref any) (act any) (i i64) (n i64) (min-mag f64)
+                       (mrel f64) (mabs f64)) -> (pair f64 f64)
+  (if (fx>= i n)
+    (cons mrel mabs)
+    (let* ((rv (num-to-f64 (at ref i)))
+           (av (num-to-f64 (at act i)))
+           (d (f64-abs (f64- rv av)))
+           (na (if (f64> d mabs) d mabs))
+           (ar (f64-abs rv))
+           (rel (if (not (f64< ar min-mag)) (f64/ d ar) 0.0))
+           (nr (if (f64> rel mrel) rel mrel)))
+      (if (num/f64-finite-p d)
+        (diff-stats-loop ref act (fx+ i 1) n min-mag nr na)
+        (error (cat "Non-finite benchmark parity error at index " (str i)))))))
+
+;; Writes an executable wrapper launching rt-bin with ALIEN_ML_THREADS=nt.
+(def make-thread-wrapper! ((tmpdir str) (tag str) (rt-bin str) (nt i64)) -> str (!io !fs !exec)
+  (let* ((p (sh/path-join tmpdir (cat tag "_t" (str nt) ".sh")))
+         (quoted (cat "'" (strx/replace-all rt-bin "'" "'\"'\"'") "'"))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\nexec " quoted " \"$@\"\n"))
+         (_w (write-file p body))
+         (ch (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
+    (if (fx= (at ch 0) 0)
+      p
+      (error (cat "chmod failed: " (at ch 2))))))
+
+;; Resolves an env var or falls back to default-val.
+(def env-or ((k str) (default-val str)) -> str (!io !fs-ro !exec)
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v default-val)))
+
+;; Repeats string s n times into a list of strings (for batched inner PLAN_RUN ops).
+(def repeat-str ((s str) (n i64)) -> (list str)
+  (repeat-str-loop s n nil))
+
+;; Tail helper for repeat-str.
+(def- repeat-str-loop ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str-loop s (fx- n 1) (cons s acc))))
+
+;; Repeats a 2-op sequence (s1, s2) n times into a list of 2*n strings.
+(def repeat-pair-str ((s1 str) (s2 str) (n i64)) -> (list str)
+  (repeat-pair-loop s1 s2 n nil))
+
+;; Tail helper for repeat-pair-str.
+(def- repeat-pair-loop ((s1 str) (s2 str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    (reverse acc)
+    (repeat-pair-loop s1 s2 (fx- n 1) (cons s2 (cons s1 acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Parity check against origin/main and PyTorch 2.5.1 in the same run
+;; ---------------------------------------------------------------------------
+
+;; Checks GEMM, BMM and Flash-HSTU fwd+bwd against PyTorch and BASE.
+(def run-parity-check! ((s-new rt/RtSession) (s-old rt/RtSession)
+                        (py-bin str) (ref-py str) (nt i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "=== Parity Verification (New Alien BF16 vs Old Alien BF16 vs PyTorch 2.5.1 BF16) ===")
+  (let* ((gm 37)
+         (gn 67)
+         (gk 257)
+         (ga (det-bf16-list (fx* gm gk) 101 0.5))
+         (gb (det-bf16-list (fx* gk gn) 102 0.5))
+         (bm-b 16)
+         (bm-m 32)
+         (bm-n 32)
+         (bm-k 64)
+         (ba (det-bf16-list (fx* bm-b (fx* bm-m bm-k)) 201 0.5))
+         (bb (det-bf16-list (fx* bm-b (fx* bm-k bm-n)) 202 0.5))
+         (hb 2)
+         (hh 2)
+         (hs 32)
+         (hd 32)
+         (hscale (f64/ 1.0 (f64sqrt (f64 hd))))
+         (h-n (fx* (fx* hb hs) (fx* hh hd)))
+         (hq (det-bf16-list h-n 301 0.4))
+         (hk (det-bf16-list h-n 302 0.4))
+         (hv (det-bf16-list h-n 303 0.4))
+         (hdo (det-bf16-list h-n 304 0.4))
+         ;; New & Old Alien BF16 GEMM
+         (nga (assert-ok "p nga" (rt/rt-upload-bf16 s-new ga)))
+         (ngb (assert-ok "p ngb" (rt/rt-upload-bf16 s-new gb)))
+         (ngc (assert-ok "p ngc" (rt/rt-gemm s-new nga ngb gm gn gk nil nil)))
+         (new-g (assert-ok "p dl ng" (rt/rt-download-bf16 s-new ngc)))
+         (oga (assert-ok "p oga" (rt/rt-upload-bf16 s-old ga)))
+         (ogb (assert-ok "p ogb" (rt/rt-upload-bf16 s-old gb)))
+         (ogc (assert-ok "p ogc" (rt/rt-gemm s-old oga ogb gm gn gk nil nil)))
+         (old-g (assert-ok "p dl og" (rt/rt-download-bf16 s-old ogc)))
+         ;; New & Old Alien BF16 BMM
+         (nba (assert-ok "p nba" (rt/rt-upload-bf16 s-new ba)))
+         (nbb (assert-ok "p nbb" (rt/rt-upload-bf16 s-new bb)))
+         (nbc (assert-ok "p nbc" (rt/rt-bmm s-new nba nbb bm-b bm-m bm-n bm-k nil nil)))
+         (new-b (assert-ok "p dl nb" (rt/rt-download-bf16 s-new nbc)))
+         (oba (assert-ok "p oba" (rt/rt-upload-bf16 s-old ba)))
+         (obb (assert-ok "p obb" (rt/rt-upload-bf16 s-old bb)))
+         (obc (assert-ok "p obc" (rt/rt-bmm s-old oba obb bm-b bm-m bm-n bm-k nil nil)))
+         (old-b (assert-ok "p dl ob" (rt/rt-download-bf16 s-old obc)))
+         ;; New Alien BF16 Flash-HSTU fwd+bwd
+         (nhq (assert-ok "p nhq" (rt/rt-upload-bf16 s-new hq)))
+         (nhk (assert-ok "p nhk" (rt/rt-upload-bf16 s-new hk)))
+         (nhv (assert-ok "p nhv" (rt/rt-upload-bf16 s-new hv)))
+         (nhdo (assert-ok "p nhdo" (rt/rt-upload-bf16 s-new hdo)))
+         (nhoff (assert-ok "p nhoff" (rt/rt-upload-i64 s-new (list->i64v (list 0 hs (fx* 2 hs))))))
+         (nho (assert-ok "p nho" (rt/rt-hstu-attn-fwd s-new nhq nhk nhv nhoff nil hb (fx* hb hs) hh hd hs 0 hscale 0 t)))
+         (nhg (assert-ok "p nhg" (rt/rt-hstu-attn-bwd s-new nhdo nhq nhk nhv nhoff nil hb (fx* hb hs) hh hd hs 0 hscale 0 t)))
+         (new-ho (assert-ok "p dl nho" (rt/rt-download-bf16 s-new nho)))
+         (new-hg (assert-ok "p dl nhg" (rt/rt-download-f32 s-new nhg)))
+         ;; Query PyTorch 2.5.1 reference
+         (req-m (put (put (put (put (put (map) "mode" "parity") "threads" nt)
+                               "gemm" (put (put (put (put (put (map) "M" gm) "N" gn) "K" gk) "a" (list->vec ga)) "b" (list->vec gb)))
+                          "bmm" (put (put (put (put (put (put (map) "B" bm-b) "M" bm-m) "N" bm-n) "K" bm-k) "a" (list->vec ba)) "b" (list->vec bb)))
+                     "hstu" (put (put (put (put (put (put (put (put (put (map) "B" hb) "H" hh) "S" hs) "D" hd)
+                                                    "scale" hscale) "q" (list->vec hq)) "k" (list->vec hk)) "v" (list->vec hv)) "do" (list->vec hdo))))
+         (pr (sh/exec-cmd (list py-bin ref-py) (sjson/encode req-m)))
+         (_pok (if (fx= (at pr 0) 0) t (error (cat "PyTorch parity failed: " (at pr 2)))))
+         (pj (assert-ok "decode pt parity" (sjson/decode (at pr 1))))
+         (pt-g (f32-vec-from-list (vec->list (get pj "gemm_out"))))
+         (pt-b (f32-vec-from-list (vec->list (get pj "bmm_out"))))
+         (pt-ho (f32-vec-from-list (vec->list (get pj "hstu_o"))))
+         (pt-dq (f32-vec-from-list (vec->list (get pj "hstu_dq"))))
+         (pt-dk (f32-vec-from-list (vec->list (get pj "hstu_dk"))))
+         (pt-dv (f32-vec-from-list (vec->list (get pj "hstu_dv"))))
+         ;; Split packed new-hg [dQ | dK | dV]
+         (new-dq (slice-f32v new-hg 0 h-n))
+         (new-dk (slice-f32v new-hg h-n h-n))
+         (new-dv (slice-f32v new-hg (fx* 2 h-n) h-n))
+         (dg-old (diff-stats old-g new-g 1.0e-2))
+         (dg-pt (diff-stats pt-g new-g 1.0e-2))
+         (db-old (diff-stats old-b new-b 1.0e-2))
+         (db-pt (diff-stats pt-b new-b 1.0e-2))
+         (dho-pt (diff-stats pt-ho new-ho 1.0e-2))
+         (ddq-pt (diff-stats pt-dq new-dq 1.0e-2))
+         (ddk-pt (diff-stats pt-dk new-dk 1.0e-2))
+         (ddv-pt (diff-stats pt-dv new-dv 1.0e-2))
+         (eo (hstu-oracle-diff pj "o" new-ho))
+         (eq-err (hstu-oracle-diff pj "dq" new-dq))
+         (ek (hstu-oracle-diff pj "dk" new-dk))
+         (ev (hstu-oracle-diff pj "dv" new-dv)))
+    ;; Free handles
+    (assert-ok "f nga" (rt/rt-free s-new nga))
+    (assert-ok "f ngb" (rt/rt-free s-new ngb))
+    (assert-ok "f ngc" (rt/rt-free s-new ngc))
+    (assert-ok "f oga" (rt/rt-free s-old oga))
+    (assert-ok "f ogb" (rt/rt-free s-old ogb))
+    (assert-ok "f ogc" (rt/rt-free s-old ogc))
+    (assert-ok "f nba" (rt/rt-free s-new nba))
+    (assert-ok "f nbb" (rt/rt-free s-new nbb))
+    (assert-ok "f nbc" (rt/rt-free s-new nbc))
+    (assert-ok "f oba" (rt/rt-free s-old oba))
+    (assert-ok "f obb" (rt/rt-free s-old obb))
+    (assert-ok "f obc" (rt/rt-free s-old obc))
+    (assert-ok "f nhq" (rt/rt-free s-new nhq))
+    (assert-ok "f nhk" (rt/rt-free s-new nhk))
+    (assert-ok "f nhv" (rt/rt-free s-new nhv))
+    (assert-ok "f nhdo" (rt/rt-free s-new nhdo))
+    (assert-ok "f nhoff" (rt/rt-free s-new nhoff))
+    (assert-ok "f nho" (rt/rt-free s-new nho))
+    (assert-ok "f nhg" (rt/rt-free s-new nhg))
+    (print (cat "  [PARITY] GEMM 37x67x257: vs old max_rel=" (str (car dg-old))
+                " max_abs=" (str (cdr dg-old))
+                " | vs PyTorch max_rel=" (str (car dg-pt)) " max_abs=" (str (cdr dg-pt))))
+    (print (cat "  [PARITY] BMM B=16 32x32x64: vs old max_rel=" (str (car db-old))
+                " max_abs=" (str (cdr db-old))
+                " | vs PyTorch max_rel=" (str (car db-pt)) " max_abs=" (str (cdr db-pt))))
+    (print (cat "  [PARITY] BF16 Flash-HSTU B=2,H=2,S=32,D=32 vs PyTorch: max_abs O=" (str (cdr dho-pt))
+                " dQ=" (str (cdr ddq-pt)) " dK=" (str (cdr ddk-pt)) " dV=" (str (cdr ddv-pt))))
+    (print (cat "  [PARITY] Rounding-matched PyTorch HSTU oracle max_abs: O=" (str eo)
+                " dQ=" (str eq-err) " dK=" (str ek) " dV=" (str ev)))
+    (if (or (f64> eo 1.0e-4) (f64> eq-err 1.0e-4) (f64> ek 1.0e-4) (f64> ev 1.0e-4)
+            (f64> (car dg-old) 0.0078125) (f64> (car dg-pt) 0.0078125)
+            (f64> (car db-old) 0.0078125) (f64> (car db-pt) 0.0078125)
+            (f64> (cdr dg-old) 1.0e-4) (f64> (cdr dg-pt) 1.0e-4)
+            (f64> (cdr db-old) 1.0e-4) (f64> (cdr db-pt) 1.0e-4)
+            (f64> (cdr dho-pt) 1.0e-2) (f64> (cdr ddq-pt) 1.0e-2)
+            (f64> (cdr ddk-pt) 1.0e-2) (f64> (cdr ddv-pt) 1.0e-2))
+      (error "PARITY CHECK FAILED: tolerance exceeded")
+      t)))
+
+;; Checks f32 dot products with rounding at the same operand boundaries as the daemon.
+(def- hstu-oracle-diff ((pj (map str any)) (key str) (alien f32-vec)) -> f64
+  (let ((reference (f32-vec-from-list (vec->list (get pj (cat "hstu_oracle_" key))))))
+    (cdr (diff-stats reference alien 1.0e-2))))
+
+;; Slices n elements from f32-vec v starting at offset off.
+(def slice-f32v ((v f32-vec) (off i64) (n i64)) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make n 0.0)))
+    (slice-f32v-loop v out off 0 n)))
+
+;; Tail helper for slice-f32v.
+(def- slice-f32v-loop ((v f32-vec) (out !f32-vec) (off i64) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    out
+    (let (((o1 !f32-vec) (put out i (at v (fx+ off i)))))
+      (slice-f32v-loop v o1 off (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Interleaved A/B timing runners
+;; ---------------------------------------------------------------------------
+
+;; Executes one timed PLAN_RUN on sess with inputs ins, freeing output handles, returning ns.
+(def time-plan-once! ((sess rt/RtSession) (pid i64) (ins (list i64))) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (outs (assert-ok "plan run" (rt/rt-plan-run sess pid ins nil)))
+         (t1 (sys-time-ns)))
+    (free-handle-list! sess outs)
+    (fx- t1 t0)))
+
+;; Frees every handle in hs.
+(def- free-handle-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (assert-ok "free out" (rt/rt-free sess (car hs)))
+      (free-handle-list! sess (cdr hs)))))
+
+;; Talks to a persistent PyTorch worker so setup and imports never enter samples.
+(def- pt-request! ((pt i64) (line str)) -> str (!exec)
+  (proc-write pt (cat line "\n"))
+  (let ((reply (proc-read-line pt)))
+    (if (stringp reply) reply (error (cat "PyTorch worker EOF: " line)))))
+
+;; Prepares tensors for a single shape outside the timed region.
+(def- pt-prepare! ((pt i64) (args str)) -> bool (!exec)
+  (if (equal (pt-request! pt args) "OK") t (error "PyTorch worker rejected shape")))
+
+;; Runs one variant per IPC request so PyTorch participates in the same rotation.
+(def- pt-sample! ((pt i64) (pass str) (dtype i64)) -> i64 (!exec)
+  (int (pt-request! pt (cat "sample " pass " " (str dtype)))))
+
+;; Rotates all timings per round, recording them in fixed output-column order.
+(def- sample-rotated! ((s-old rt/RtSession) (p-old (? i64)) (i-old (list i64))
+                       (s-new rt/RtSession) (p-new i64) (i-new (list i64))
+                       (p-f32 i64) (i-f32 (list i64)) (pt i64) (pass str)
+                       (start i64) (i i64) (r i64) (times !i64-vec)) -> i64-vec (!io !fs !fs-ro !net !exec !try)
+  (let ((width (fx- 5 start)))
+    (if (fx= i width)
+      times
+      (let* ((col (fx+ start (fxmod (fx+ i r) width)))
+             (ns (cond
+                   ((fx= col 0) (if (null p-old) (error "Missing BASE plan") (time-plan-once! s-old (int p-old) i-old)))
+                   ((fx= col 1) (time-plan-once! s-new p-new i-new))
+                   ((fx= col 2) (time-plan-once! s-new p-f32 i-f32))
+                   (t (pt-sample! pt pass (fx- col 3)))))
+             ((out !i64-vec) (put times col ns)))
+        (sample-rotated! s-old p-old i-old s-new p-new i-new p-f32 i-f32 pt pass start (fx+ i 1) r out)))))
+
+;; Negative round indices warm all variants without saving their timings.
+(def- bench-rounds! ((s-old rt/RtSession) (p-old (? i64)) (i-old (list i64))
+                     (s-new rt/RtSession) (p-new i64) (i-new (list i64))
+                     (p-f32 i64) (i-f32 (list i64)) (pt i64) (pass str)
+                     (r i64) (reps i64) (samples (list (list i64)))) -> (list (list i64)) (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= r reps)
+    samples
+    (let* ((v (sample-rotated! s-old p-old i-old s-new p-new i-new p-f32 i-f32 pt pass
+                              (if (null p-old) 1 0) 0 (if (fx< r 0) (fx- 0 r) r) (i64-vec-make 5 0)))
+           (row (list (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))))
+      (bench-rounds! s-old p-old i-old s-new p-new i-new p-f32 i-f32 pt pass
+                     (fx+ r 1) reps (if (fx< r 0) samples (cons row samples))))))
+
+;; Transposes sample rounds into per-variant distributions for one result row.
+(def- summarize-rounds ((rounds (list (list i64))) (flops f64) (i i64)) -> (list (list f64))
+  (if (fx= i 5)
+    nil
+    (cons (stats-gflops (nth-samples rounds i nil) flops)
+          (summarize-rounds rounds flops (fx+ i 1)))))
+
+;; Gathers one timing column from a short list of benchmark rounds.
+(def- nth-samples ((rounds (list (list i64))) (i i64) (acc (list i64))) -> (list i64)
+  (if (null rounds)
+    acc
+    (nth-samples (cdr rounds) i (cons (at (car rounds) i) acc))))
+
+;; Checks the full resident GEMM/BMM result against the known constant, outside timing.
+(def- check-constant-plan! ((s rt/RtSession) (pid i64) (ins (list i64))
+                           (count i64) (k i64) (dtype str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h (car (assert-ok "constant PLAN_RUN" (rt/rt-plan-run s pid ins nil))))
+         (e (assert-ok "expected constant" (rt/rt-fill s dtype 1 (f64/ (f64 k) 16.0))))
+         (d (assert-ok "constant subtract" (rt/rt-ew-binary s 'sub h e)))
+         (a (assert-ok "absolute diff" (rt/rt-ew-unary s 'abs d)))
+         (m (assert-ok "max diff" (rt/rt-reduce-axis s 'max a 1 count 1)))
+         (x (assert-ok "download max diff" (if (equal dtype "bf16") (rt/rt-download-bf16 s m) (rt/rt-download-f32 s m)))))
+    (free-handle-list! s (list h e d a m))
+    (if (f64= (at x 0) 0.0) t (error (cat "Timed PLAN_RUN shape: expected exact constant, max error " (str (at x 0)))))))
+
+;; Benchmarks one GEMM shape (M, N, K) across all five variants.
+(def bench-gemm-one! ((s-old rt/RtSession) (s-new rt/RtSession) (pt i64)
+                      (m i64) (n i64) (k i64) (inner i64)
+                      (warmup i64) (reps i64)) -> (list (list f64)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((dims (cat (str m) " " (str n) " " (str k)))
+         (_p (pt-prepare! pt (cat "gemm " dims " " (str inner))))
+         (op-line (cat "GEMM p:0 p:1 " dims " 0 0"))
+         (ops (repeat-str op-line inner))
+         (out-r (list (fx- inner 1)))
+         (oa (assert-ok "fill oa" (rt/rt-fill s-old "bf16" (fx* m k) 0.25)))
+         (ob (assert-ok "fill ob" (rt/rt-fill s-old "bf16" (fx* k n) 0.25)))
+         (na (assert-ok "fill na" (rt/rt-fill s-new "bf16" (fx* m k) 0.25)))
+         (nb (assert-ok "fill nb" (rt/rt-fill s-new "bf16" (fx* k n) 0.25)))
+         (fa (assert-ok "fill fa" (rt/rt-fill s-new "f32" (fx* m k) 0.25)))
+         (fb (assert-ok "fill fb" (rt/rt-fill s-new "f32" (fx* k n) 0.25)))
+         (po (assert-ok "plan o" (rt/rt-plan-create s-old 2 out-r ops)))
+         (pn (assert-ok "plan n" (rt/rt-plan-create s-new 2 out-r ops)))
+         (pf (assert-ok "plan f" (rt/rt-plan-create s-new 2 out-r ops)))
+         (_co (check-constant-plan! s-old po (list oa ob) (fx* m n) k "bf16"))
+         (_cn (check-constant-plan! s-new pn (list na nb) (fx* m n) k "bf16"))
+         (_cf (check-constant-plan! s-new pf (list fa fb) (fx* m n) k "f32"))
+         (res (bench-rounds! s-old po (list oa ob) s-new pn (list na nb) pf (list fa fb)
+                             pt "fwd" (fx- 0 warmup) reps nil))
+         (flops (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64* (f64 k) (f64 inner)))))))
+    (assert-ok "fp o" (rt/rt-plan-free s-old po))
+    (assert-ok "fp n" (rt/rt-plan-free s-new pn))
+    (assert-ok "fp f" (rt/rt-plan-free s-new pf))
+    (assert-ok "f oa" (rt/rt-free s-old oa))
+    (assert-ok "f ob" (rt/rt-free s-old ob))
+    (assert-ok "f na" (rt/rt-free s-new na))
+    (assert-ok "f nb" (rt/rt-free s-new nb))
+    (assert-ok "f fa" (rt/rt-free s-new fa))
+    (assert-ok "f fb" (rt/rt-free s-new fb))
+    (summarize-rounds res flops 0)))
+
+;; Benchmarks one BMM shape (B, M, N, K) interleaved across old-bf16, new-bf16, and f32.
+(def bench-bmm-one! ((s-old rt/RtSession) (s-new rt/RtSession) (pt i64)
+                     (b i64) (m i64) (n i64) (k i64) (inner i64)
+                     (warmup i64) (reps i64)) -> (list (list f64)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((dims (cat (str b) " " (str m) " " (str n) " " (str k)))
+         (_p (pt-prepare! pt (cat "bmm " dims " " (str inner))))
+         (op-line (cat "BMM p:0 p:1 " dims " 0 0"))
+         (ops (repeat-str op-line inner))
+         (out-r (list (fx- inner 1)))
+         (oa (assert-ok "fill oa" (rt/rt-fill s-old "bf16" (fx* b (fx* m k)) 0.25)))
+         (ob (assert-ok "fill ob" (rt/rt-fill s-old "bf16" (fx* b (fx* k n)) 0.25)))
+         (na (assert-ok "fill na" (rt/rt-fill s-new "bf16" (fx* b (fx* m k)) 0.25)))
+         (nb (assert-ok "fill nb" (rt/rt-fill s-new "bf16" (fx* b (fx* k n)) 0.25)))
+         (fa (assert-ok "fill fa" (rt/rt-fill s-new "f32" (fx* b (fx* m k)) 0.25)))
+         (fb (assert-ok "fill fb" (rt/rt-fill s-new "f32" (fx* b (fx* k n)) 0.25)))
+         (po (assert-ok "plan o" (rt/rt-plan-create s-old 2 out-r ops)))
+         (pn (assert-ok "plan n" (rt/rt-plan-create s-new 2 out-r ops)))
+         (pf (assert-ok "plan f" (rt/rt-plan-create s-new 2 out-r ops)))
+         (count (fx* b (fx* m n)))
+         (_co (check-constant-plan! s-old po (list oa ob) count k "bf16"))
+         (_cn (check-constant-plan! s-new pn (list na nb) count k "bf16"))
+         (_cf (check-constant-plan! s-new pf (list fa fb) count k "f32"))
+         (res (bench-rounds! s-old po (list oa ob) s-new pn (list na nb) pf (list fa fb)
+                             pt "fwd" (fx- 0 warmup) reps nil))
+         (flops (f64* 2.0 (f64* (f64 b) (f64* (f64 m) (f64* (f64 n) (f64* (f64 k) (f64 inner))))))))
+    (assert-ok "fp o" (rt/rt-plan-free s-old po))
+    (assert-ok "fp n" (rt/rt-plan-free s-new pn))
+    (assert-ok "fp f" (rt/rt-plan-free s-new pf))
+    (assert-ok "f oa" (rt/rt-free s-old oa))
+    (assert-ok "f ob" (rt/rt-free s-old ob))
+    (assert-ok "f na" (rt/rt-free s-new na))
+    (assert-ok "f nb" (rt/rt-free s-new nb))
+    (assert-ok "f fa" (rt/rt-free s-new fa))
+    (assert-ok "f fb" (rt/rt-free s-new fb))
+    (summarize-rounds res flops 0)))
+
+;; Builds uniform sequence offsets [0, S, 2*S, ..., B*S].
+(def make-uniform-offs ((b i64) (s i64)) -> (list i64)
+  (make-uniform-offs-loop 0 b s nil))
+
+;; Tail helper for make-uniform-offs.
+(def- make-uniform-offs-loop ((i i64) (b i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx> i b)
+    (reverse acc)
+    (make-uniform-offs-loop (fx+ i 1) b s (cons (fx* i s) acc))))
+
+;; Benchmarks one Flash-HSTU shape (B, H, S, D) for both fwd and fwd+bwd in BF16 and F32.
+(def bench-hstu-one! ((s-new rt/RtSession) (pt i64) (b i64) (h i64) (s i64) (d i64)
+                      (inner i64) (warmup i64) (reps i64)) -> (list (list (list f64))) (!io !fs !fs-ro !net !exec !try)
+  (let* ((_p (pt-prepare! pt (cat "hstu " (str b) " " (str h) " " (str s) " " (str d) " " (str inner))))
+         (total-l (fx* b s))
+         (n-qkv (fx* total-l (fx* h d)))
+         (sc (f64/ 1.0 (f64sqrt (f64 d))))
+         (fwd-op (cat "HSTU_ATTN_FWD p:0 p:1 p:2 p:3 none " (str b) " " (str total-l) " "
+                      (str h) " " (str d) " " (str s) " 0 " (str sc) " 0 1"))
+         (bwd-op (cat "HSTU_ATTN_BWD p:4 p:0 p:1 p:2 p:3 none " (str b) " " (str total-l) " "
+                      (str h) " " (str d) " " (str s) " 0 " (str sc) " 0 1"))
+         (fwd-ops (repeat-str fwd-op inner))
+         (fb-ops (repeat-pair-str fwd-op bwd-op inner))
+         (bq (assert-ok "fill bq" (rt/rt-fill s-new "bf16" n-qkv 0.25)))
+         (bk (assert-ok "fill bk" (rt/rt-fill s-new "bf16" n-qkv 0.25)))
+         (bv (assert-ok "fill bv" (rt/rt-fill s-new "bf16" n-qkv 0.25)))
+         (bdo (assert-ok "fill bdo" (rt/rt-fill s-new "bf16" n-qkv 0.25)))
+         (fq (assert-ok "fill fq" (rt/rt-fill s-new "f32" n-qkv 0.25)))
+         (fk (assert-ok "fill fk" (rt/rt-fill s-new "f32" n-qkv 0.25)))
+         (fv (assert-ok "fill fv" (rt/rt-fill s-new "f32" n-qkv 0.25)))
+         (fdo (assert-ok "fill fdo" (rt/rt-fill s-new "f32" n-qkv 0.25)))
+         (hoff (assert-ok "up offs" (rt/rt-upload-i64 s-new (list->i64v (make-uniform-offs b s)))))
+         (pf-b (assert-ok "plan fb" (rt/rt-plan-create s-new 4 (list (fx- inner 1)) fwd-ops)))
+         (pf-f (assert-ok "plan ff" (rt/rt-plan-create s-new 4 (list (fx- inner 1)) fwd-ops)))
+         (pfb-b (assert-ok "plan fbb" (rt/rt-plan-create s-new 5 (list (fx- (fx* 2 inner) 1)) fb-ops)))
+         (pfb-f (assert-ok "plan fbf" (rt/rt-plan-create s-new 5 (list (fx- (fx* 2 inner) 1)) fb-ops)))
+         (ib-fwd (list bq bk bv hoff))
+         (if-fwd (list fq fk fv hoff))
+         (ib-fb (list bq bk bv hoff bdo))
+         (if-fb (list fq fk fv hoff fdo))
+         (rfwd (bench-rounds! s-new nil nil s-new pf-b ib-fwd pf-f if-fwd pt "fwd" (fx- 0 warmup) reps nil))
+         (rfb (bench-rounds! s-new nil nil s-new pfb-b ib-fb pfb-f if-fb pt "fb" (fx- 0 warmup) reps nil))
+         (pairs (f64* 0.5 (f64* (f64 s) (f64 (fx+ s 1)))))
+         (flops-fwd (f64* 4.0 (f64* (f64 b) (f64* (f64 h) (f64* pairs (f64* (f64 d) (f64 inner)))))))
+         (flops-fb (f64* 14.0 (f64* (f64 b) (f64* (f64 h) (f64* pairs (f64* (f64 d) (f64 inner))))))))
+    (assert-ok "fp fb" (rt/rt-plan-free s-new pf-b))
+    (assert-ok "fp ff" (rt/rt-plan-free s-new pf-f))
+    (assert-ok "fp fbb" (rt/rt-plan-free s-new pfb-b))
+    (assert-ok "fp fbf" (rt/rt-plan-free s-new pfb-f))
+    (assert-ok "f bq" (rt/rt-free s-new bq))
+    (assert-ok "f bk" (rt/rt-free s-new bk))
+    (assert-ok "f bv" (rt/rt-free s-new bv))
+    (assert-ok "f bdo" (rt/rt-free s-new bdo))
+    (assert-ok "f fq" (rt/rt-free s-new fq))
+    (assert-ok "f fk" (rt/rt-free s-new fk))
+    (assert-ok "f fv" (rt/rt-free s-new fv))
+    (assert-ok "f fdo" (rt/rt-free s-new fdo))
+    (assert-ok "f hoff" (rt/rt-free s-new hoff))
+    (list (summarize-rounds rfwd flops-fwd 1)
+          (summarize-rounds rfb flops-fb 1))))
+
+;; ---------------------------------------------------------------------------
+;; Suite orchestration across thread counts
+;; ---------------------------------------------------------------------------
+
+;; Computes inner repeat count so each timed PLAN_RUN sample runs long enough for clean timing.
+(def gemm-inner-iters ((m i64) (n i64) (k i64)) -> i64
+  (let ((work (f64* (f64 m) (f64* (f64 n) (f64 k)))))
+    (cond
+      ((f64< work 500000.0) 64)
+      ((f64< work 5000000.0) 16)
+      ((f64< work 50000000.0) 4)
+      (t 1))))
+
+;; Builds the 20-shape GEMM list: M in {1,8,64,256,2048} x (N,K) in {(256,512),(512,512),(1024,1024),(4096,4096)}.
+(def gemm-shape-list () -> (list (list i64))
+  (list '(1 256 512) '(1 512 512) '(1 1024 1024) '(1 4096 4096)
+        '(8 256 512) '(8 512 512) '(8 1024 1024) '(8 4096 4096)
+        '(64 256 512) '(64 512 512) '(64 1024 1024) '(64 4096 4096)
+        '(256 256 512) '(256 512 512) '(256 1024 1024) '(256 4096 4096)
+        '(2048 256 512) '(2048 512 512) '(2048 1024 1024) '(2048 4096 4096)))
+
+;; Builds the BMM benchmark shape list.
+(def bmm-shape-list () -> (list (list i64))
+  (list '(256 32 32 64 4)
+        '(64 256 256 64 1)))
+
+;; Builds the Flash-HSTU benchmark shape list: (B H S D inner).
+(def hstu-shape-list () -> (list (list i64))
+  (list '(4 4 64 32 8)
+        '(4 4 64 64 4)
+        '(4 4 256 32 2)
+        '(4 4 256 64 1)))
+
+;; Prints GEMM results row-by-row for thread count nt.
+(def- run-gemm-rows! ((s-old rt/RtSession) (s-new rt/RtSession) (pt i64)
+                      (shapes (list (list i64)))
+                      (warmup i64) (reps i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null shapes)
+    t
+    (let* ((s (car shapes))
+           (m (car s))
+           (n (cadr s))
+           (k (car (cddr s)))
+           (inn (gemm-inner-iters m n k))
+           (r (bench-gemm-one! s-old s-new pt m n k inn warmup reps))
+           (st-old (car r))
+           (st-new (cadr r))
+           (st-f32 (car (cddr r)))
+           (st-pt-bf (car (cdr (cddr r))))
+           (st-pt-f32 (cadr (cdr (cddr r))))
+           (sp-old (if (f64> (car st-old) 0.0) (f64/ (car st-new) (car st-old)) 0.0))
+           (sp-pt (if (f64> (car st-pt-bf) 0.0) (f64/ (car st-new) (car st-pt-bf)) 0.0)))
+      (print (cat "| " (str m) "x" (str n) "x" (str k) " | "
+                  (fmt-stat st-old) " | " (fmt-stat st-new) " | " (fmt-stat st-f32) " | "
+                  (fmt-stat st-pt-bf) " | " (fmt-stat st-pt-f32) " | "
+                  (fmt1 sp-old) "x | " (fmt1 sp-pt) "x |"))
+      (run-gemm-rows! s-old s-new pt (cdr shapes) warmup reps))))
+
+;; Prints BMM results row-by-row for one configured thread count.
+(def- run-bmm-rows! ((s-old rt/RtSession) (s-new rt/RtSession) (pt i64)
+                     (shapes (list (list i64)))
+                     (warmup i64) (reps i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null shapes)
+    t
+    (let* ((v (list->i64v (car shapes)))
+           (b (at v 0))
+           (m (at v 1))
+           (n (at v 2))
+           (k (at v 3))
+           (inn (at v 4))
+           (r (bench-bmm-one! s-old s-new pt b m n k inn warmup reps))
+           (st-old (car r))
+           (st-new (cadr r))
+           (st-f32 (car (cddr r)))
+           (st-pt-bf (car (cdr (cddr r))))
+           (st-pt-f32 (cadr (cdr (cddr r))))
+           (sp-old (if (f64> (car st-old) 0.0) (f64/ (car st-new) (car st-old)) 0.0))
+           (sp-pt (if (f64> (car st-pt-bf) 0.0) (f64/ (car st-new) (car st-pt-bf)) 0.0)))
+      (print (cat "| B=" (str b) " " (str m) "x" (str n) "x" (str k) " | "
+                  (fmt-stat st-old) " | " (fmt-stat st-new) " | " (fmt-stat st-f32) " | "
+                  (fmt-stat st-pt-bf) " | " (fmt-stat st-pt-f32) " | "
+                  (fmt1 sp-old) "x | " (fmt1 sp-pt) "x |"))
+      (run-bmm-rows! s-old s-new pt (cdr shapes) warmup reps))))
+
+;; Prints Flash-HSTU results for fwd and fwd+bwd for one configured thread count.
+(def- run-hstu-rows! ((s-new rt/RtSession) (pt i64) (shapes (list (list i64)))
+                      (warmup i64) (reps i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null shapes)
+    t
+    (let* ((v (list->i64v (car shapes)))
+           (b (at v 0))
+           (h (at v 1))
+           (s (at v 2))
+           (d (at v 3))
+           (inn (at v 4))
+           (r (bench-hstu-one! s-new pt b h s d inn warmup reps))
+           (fwd (car r))
+           (fb (cadr r))
+           (al-fwd-bf (car fwd))
+           (al-fwd-f32 (cadr fwd))
+           (pt-fwd-bf (car (cddr fwd)))
+           (pt-fwd-f32 (cadr (cddr fwd)))
+           (al-fb-bf (car fb))
+           (al-fb-f32 (cadr fb))
+           (pt-fb-bf (car (cddr fb)))
+           (pt-fb-f32 (cadr (cddr fb)))
+           (tag (cat "B=" (str b) ",H=" (str h) ",S=" (str s) ",D=" (str d)))
+           (sp-f (if (f64> (car pt-fwd-bf) 0.0) (f64/ (car al-fwd-bf) (car pt-fwd-bf)) 0.0))
+           (sp-fb (if (f64> (car pt-fb-bf) 0.0) (f64/ (car al-fb-bf) (car pt-fb-bf)) 0.0)))
+      (print (cat "| " tag " fwd | " (fmt-stat al-fwd-bf) " | " (fmt-stat al-fwd-f32) " | "
+                  (fmt-stat pt-fwd-bf) " | " (fmt-stat pt-fwd-f32) " | " (fmt1 sp-f) "x |"))
+      (print (cat "| " tag " fwd+bwd | " (fmt-stat al-fb-bf) " | " (fmt-stat al-fb-f32) " | "
+                  (fmt-stat pt-fb-bf) " | " (fmt-stat pt-fb-f32) " | " (fmt1 sp-fb) "x |"))
+      (run-hstu-rows! s-new pt (cdr shapes) warmup reps))))
+
+;; Fails closed if an executable silently clamps the requested thread limit.
+(def- check-thread-count! ((sess rt/RtSession) (expected i64) (name str)) -> bool (!io !net !try)
+  (let* ((info (assert-ok "INFO" (rt/rt-info sess)))
+         (found (int (get-or info "cpu_threads" "0"))))
+    (if (fx= found expected) t (error (cat name " configured " (str found) ", expected " (str expected) " threads")))))
+
+;; Runs the full benchmark suite for one configured thread limit.
+(def run-thread-suite! ((tmpdir str) (new-rt str) (old-rt str)
+                        (py-bin str) (ref-py str) (nt i64)
+                        (warmup i64) (reps i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((w-new (make-thread-wrapper! tmpdir "new_rt" new-rt nt))
+         (w-old (make-thread-wrapper! tmpdir "old_rt" old-rt nt))
+         (s-new (assert-ok "start new" (rt/rt-start w-new "cpu")))
+         (s-old (assert-ok "start old" (rt/rt-start w-old "cpu")))
+         (pt (proc-spawn (list py-bin ref-py "--stream" (str nt))))
+         (inner (xa-try
+                  (lambda ()
+                    (check-thread-count! s-new nt "New daemon")
+                    (check-thread-count! s-old nt "BASE daemon")
+                    (run-parity-check! s-new s-old py-bin ref-py nt)
+                    (print "")
+                    (print (cat "### Threads = " (str nt) " (configured upper limit)"))
+                    (print "#### GEMM (GFLOP/s, median (p10..p90))")
+                    (print "| Shape | Old Alien BF16 | New Alien BF16 | Alien F32 | PyTorch BF16 | PyTorch F32 | New/Old | New/PT-BF16 |")
+                    (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+                    (run-gemm-rows! s-old s-new pt (gemm-shape-list) warmup reps)
+                    (print "")
+                    (print "#### BMM (GFLOP/s, median (p10..p90))")
+                    (print "| Shape | Old Alien BF16 | New Alien BF16 | Alien F32 | PyTorch BF16 | PyTorch F32 | New/Old | New/PT-BF16 |")
+                    (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+                    (run-bmm-rows! s-old s-new pt (bmm-shape-list) warmup reps)
+                    (print "")
+                    (print "#### Flash-HSTU Causal (GFLOP/s, median (p10..p90); no BASE bf16 op)")
+                    (print "Alien backward is partitioned over B*H=16 tasks regardless of pool cap.")
+                    (print "| Shape & Pass | New Alien BF16 | Alien F32 | PyTorch BF16 | PyTorch F32 | New/PT-BF16 |")
+                    (print "|---|---:|---:|---:|---:|---:|")
+                    (run-hstu-rows! s-new pt (hstu-shape-list) warmup reps)
+                    t)))
+         (_close (proc-write pt nil))
+         (pt-status (proc-wait pt)))
+    (rt/rt-stop s-new)
+    (rt/rt-stop s-old)
+    (if (and (fx= pt-status 0) (vecp inner) (eq (at inner 0) 'ok))
+      t
+      (error (cat "thread suite failed for nt=" (str nt) ": " (format-sexp inner))))))
+
+;; Parses a comma-separated list of positive integer thread counts.
+(def parse-threads ((s str)) -> (list i64)
+  (parse-threads-loop (strx/split-char s ",") nil))
+
+;; Tail helper for parse-threads.
+(def- parse-threads-loop ((parts (list str)) (acc (list i64))) -> (list i64)
+  (if (null parts)
+    (reverse acc)
+    (let ((t-str (strx/trim (car parts))))
+      (if (fx= (len t-str) 0)
+        (parse-threads-loop (cdr parts) acc)
+        (parse-threads-loop (cdr parts) (cons (int t-str) acc))))))
+
+;; Loops over thread counts running the full suite.
+(def- run-all-threads! ((tmpdir str) (new-rt str) (old-rt str)
+                        (py-bin str) (ref-py str) (nts (list i64))
+                        (warmup i64) (reps i64) (cap i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null nts)
+    t
+    (progn
+      (cond
+        ((fx< (car nts) 1) (error "Thread counts must be positive"))
+        ((fx> (car nts) cap) (print (cat "[SKIP] " (str (car nts)) "-thread comparisons: Alien pool capped at " (str cap))))
+        (t (run-thread-suite! tmpdir new-rt old-rt py-bin ref-py (car nts) warmup reps)))
+      (run-all-threads! tmpdir new-rt old-rt py-bin ref-py (cdr nts) warmup reps cap))))
+
+;; Distinguishes an unsupported request from a suite that measured at least one limit.
+(def- has-supported-thread-count ((nts (list i64)) (cap i64)) -> bool
+  (and (not (null nts))
+       (or (and (fx> (car nts) 0) (fx<= (car nts) cap)) (has-supported-thread-count (cdr nts) cap))))
+
+;; Main benchmark entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "bench-bf16"))
+         (new-rt (env-or "ALIEN_BENCH_NEW_RT" "./build/alien_ml_rt"))
+         (old-rt (env-or "ALIEN_BENCH_OLD_RT" "./build/alien_ml_rt_base"))
+         (py-bin (env-or "ALIEN_BENCH_PY" (or (sh/sys-which "python3") "")))
+         (ref-py "bench/ml/cpu_recsys/bench_bf16_ref_pt.py")
+         (nts (parse-threads (env-or "ALIEN_BENCH_THREADS" "1,8,32")))
+         (reps (int (env-or "ALIEN_BENCH_REPS" "7")))
+         (cap (int (env-or "ALIEN_BENCH_POOL_CAP" "16")))
+         (res (xa-try
+                (lambda ()
+                  (if (or (fx< reps 7) (null nts)) (error "Need >=7 reps and at least one thread count") t)
+                  (if (not (sh/exec-p new-rt)) (error (cat "Build ALIEN_BENCH_NEW_RT first: " new-rt)) t)
+                  (if (not (sh/exec-p old-rt)) (error (cat "Build ALIEN_BENCH_OLD_RT from BASE first: " old-rt)) t)
+                  (if (not (sh/exec-p py-bin)) (error "Set ALIEN_BENCH_PY to a Python with PyTorch installed") t)
+                  (print (cat "=== CPU BF16 Interleaved Benchmark (reps=" (str reps)
+                              ", new=" new-rt ", old=" old-rt ") ==="))
+                  (if (or (fx< cap 1) (fx> cap 32)) (error "ALIEN_BENCH_POOL_CAP must be in 1..32") t)
+                  (run-all-threads! tmpdir new-rt old-rt py-bin ref-py nts 2 reps cap)
+                  (if (not (has-supported-thread-count nts cap)) (error "No supported thread limits requested") t)
+                  (print "BF16_BENCH_ALL_PASSED")
+                  t))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      0
+      (error (cat "BENCH FAILED: " (format-sexp res))))))
+
+;; Script runner entrypoint when invoked via alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,1974 @@
+;;; lib/ml/runtime.aln -- Alien ML native daemon client, session/epoch lifecycle,
+;;; binary blob transfer, kernel compilation/launch, batch execution, and compute wrappers.
+;;;
+;;; Talks to `alien-ml-rt` over a generation-pinned AF_UNIX stream socket using the
+;;; frozen V1 ASCII-line wire protocol. Spawns the daemon directly via `proc-spawn`
+;;; (never through a shell).
+
+(module ml.runtime
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.gpu_ir :as ir)
+  (import ml.cpu_emit :as cpu)
+  (import ml.ptx_emit :as ptx)
+  (import ml.runtime_build :as builder)
+  (export RtSession rtsession-p rtsession-sock rtsession-backend rtsession-dir
+          rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
+          rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
+          rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
+          rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
+          rt-reset-peak rt-sync rt-set-tf32 rt-set-plan-cgraph rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
+          rt-dist-init rt-dist-allreduce rt-dist-allreduce-into rt-dist-allgather rt-dist-allgather-into
+          rt-dist-reducescatter rt-dist-broadcast rt-dist-broadcast-into
+          rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant
+          rt-dist-barrier rt-dist-destroy
+          with-ml-epoch
+          rt-upload-f16 rt-download-f16
+          rt-upload-bf16 rt-download-bf16
+          rt-upload-f32 rt-download-f32
+          rt-upload-f64 rt-download-f64
+          rt-upload-i32 rt-download-i32
+          rt-upload-i64 rt-download-i64
+          rt-upload-bytes rt-download-bytes
+          rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
+          rt-plan-create rt-plan-run rt-plan-free rt-plan-info
+          rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
+          rt-cast rt-copy-strided rt-gemm rt-bmm
+          rt-reduce-axis rt-gather rt-scatter-add
+          rt-epoch-keep! rt-quant-pack-w! rt-quant-pack-s! rt-qgemm!
+          rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!
+          rt-embedding-bag rt-embedding-bag-bwd
+          rt-tbe-fwd rt-tbe-bwd-adagrad rt-tbe-quant-pack rt-tbe-quant-fwd rt-tbe-mmap-open
+          rt-jagged-to-padded rt-padded-to-jagged
+          rt-argsort rt-bucketize rt-unique-consecutive
+          rt-hstu-attn-fwd rt-hstu-attn-bwd)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session struct and pure formatting/parsing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Active daemon session holding process handle, AF_UNIX socket, cached device capabilities,
+  ;; and optional POSIX shared-memory SPSC ring handle/capacity (0 when using AF_UNIX).
+  (struct RtSession
+    (proc i64)
+    (sock i64)
+    (backend str)
+    (dir str)
+    (arch sym)
+    (has-cublas bool)
+    (has-cublas-gemm-ex bool)
+    (has-cpu-fused bool)
+    (shm-handle i64)
+    (shm-cap i64))
+
+  ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
+  (def- next-req-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Converts a symbol or string value to its string representation.
+  (def- sym-or-str ((x any)) -> str
+    (cond
+      ((stringp x) x)
+      ((symbolp x) (symbol-to-string x))
+      (t (str x))))
+
+  ;; Returns the lowercase hexadecimal digit string for a 4-bit nibble in [0, 15].
+  (def- hex-nibble-lo ((v i64)) -> str
+    (string-ref "0123456789abcdef" (fxand v 15)))
+
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
+  (def- u16-to-hex4 ((v i64)) -> str
+    (let ((u (fxand v 65535)))
+      (cat (hex-nibble-lo (fxshr u 12))
+           (hex-nibble-lo (fxshr u 8))
+           (hex-nibble-lo (fxshr u 4))
+           (hex-nibble-lo u))))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
+  (def- u32-to-hex8 ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (cat (hex-nibble-lo (fxshr u 28))
+           (hex-nibble-lo (fxshr u 24))
+           (hex-nibble-lo (fxshr u 20))
+           (hex-nibble-lo (fxshr u 16))
+           (hex-nibble-lo (fxshr u 12))
+           (hex-nibble-lo (fxshr u 8))
+           (hex-nibble-lo (fxshr u 4))
+           (hex-nibble-lo u))))
+
+  ;; Returns t iff s contains NUL (0), LF (10), or CR (13) using native string-find.
+  (def- has-ctl-char-p ((s str)) -> bool
+    (or (fx>= (string-find s "\n" 0) 0)
+        (fx>= (string-find s "\r" 0) 0)
+        (fx>= (string-find s (bytes-byte 0) 0) 0)))
+
+  ;; Returns t iff s contains any ASCII control char (<=32 or 127) or whitespace.
+  (def- has-ws-or-ctl-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((c (byte s i)))
+        (if (or (fx<= c 32) (fx= c 127))
+          t
+          (has-ws-or-ctl-loop s (fx+ i 1) n)))))
+
+  ;; Rejects whitespace and control bytes in single-token wire fields.
+  (def- has-ws-or-ctl-p ((s str)) -> bool
+    (has-ws-or-ctl-loop s 0 (len s)))
+
+  ;; Returns t iff s[i..n) consists solely of ASCII decimal digits '0'..'9'.
+  (def- all-digits-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (all-digits-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t iff s is a valid non-empty base-10 integer token (optional leading '-').
+  (def- valid-int-token-p ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte s 0) 45) (and (fx> n 1) (all-digits-loop s 1 n)))
+        (t (all-digits-loop s 0 n)))))
+
+  ;; Preserves the float's IEEE bits in a fixed-width hex token for the requested wire width.
+  (def- scalar-float-hex ((dt sym) (fv f64)) -> str
+    (cond
+      ((eq dt 'f16) (u16-to-hex4 (bc/f16-to-bits fv)))
+      ((eq dt 'bf16) (u16-to-hex4 (bc/bf16-to-bits fv)))
+      ((eq dt 'f32) (u32-to-hex8 (bc/f32-to-bits fv)))
+      (t
+       (let ((bits (bc/f64-to-bits fv)))
+         (cat (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))))
+
+  ;; Coerces numeric float inputs and rejects nonnumeric values before wire encoding.
+  (def- format-float-scalar ((dt sym) (val any)) -> (pair sym any)
+    (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
+      (if (null fv)
+        (cons 'err (cat "invalid " (symbol-to-string dt) " scalar value: " (str val)))
+        (cons 'ok (cat "0x" (scalar-float-hex dt fv))))))
+
+  ;; Canonicalizes recognized boolean spellings and reports invalid string tokens.
+  (def- format-bool-scalar ((val any)) -> (pair sym any)
+    (cond
+      ((null val) (cons 'ok "0"))
+      ((numberp val) (cons 'ok (if (fx= val 0) "0" "1")))
+      ((not (stringp val)) (cons 'ok "1"))
+      ((or (equal val "0") (equal val "false")) (cons 'ok "0"))
+      ((or (equal val "1") (equal val "true")) (cons 'ok "1"))
+      (t (cons 'err (cat "invalid bool scalar value: " val)))))
+
+  ;; Keeps valid decimal tokens, including values outside the client's fixnum range.
+  (def- format-int-scalar ((dt str) (val any)) -> (pair sym any)
+    (cond
+      ((numberp val) (cons 'ok (str val)))
+      ((and (stringp val) (not (has-ws-or-ctl-p val))
+            (or (not (null (s/parse-int-strict val))) (valid-int-token-p val)))
+       (cons 'ok val))
+      (t (cons 'err (cat "invalid scalar value for " dt ": " (str val))))))
+
+  ;; Selects the V1 wire encoding for scalar kernel arguments and FILL values.
+  (def- format-scalar-val ((dt str) (val any)) -> (pair sym any)
+    (cond
+      ((equal dt "f16") (format-float-scalar 'f16 val))
+      ((equal dt "bf16") (format-float-scalar 'bf16 val))
+      ((equal dt "f32") (format-float-scalar 'f32 val))
+      ((equal dt "f64") (format-float-scalar 'f64 val))
+      ((equal dt "bool") (format-bool-scalar val))
+      (t (format-int-scalar dt val))))
+
+  ;; Formats a prefix and integer list as "<pfx> <count> <x0> <x1> ..." in a single pass.
+  (def- format-prefixed-ints-loop ((xs (list i64)) (n i64) (acc (list str))) -> (pair i64 (list str))
+    (if (null xs)
+      (cons n (reverse acc))
+      (format-prefixed-ints-loop (cdr xs) (fx+ n 1) (cons (str (car xs)) acc))))
+
+  ;; Formats a prefix and integer list for V1 batch headers without redundant length scans.
+  (def- format-prefixed-ints ((pfx str) (xs (list i64))) -> str
+    (if (null xs)
+      (cat pfx " 0")
+      (let ((res (format-prefixed-ints-loop xs 0 nil)))
+        (string-join (cons pfx (cons (str (car res)) (cdr res))) " "))))
+
+  ;; Joins a list of i64 integers into a single string separated by sep.
+  (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Formats a list of i64 values separated by sep.
+  (def- join-ints ((xs (list i64)) (sep str)) -> str
+    (string-join (join-ints-loop xs nil) sep))
+
+  ;; Parses a single strict base-10 i64 token, returning (ok . n) or (err . msg).
+  (def- parse-i64-res ((tok str) (ctx str)) -> (pair sym any)
+    (let ((v (s/parse-int-strict (s/trim tok))))
+      (if (null v)
+        (cons 'err (cat ctx ": expected integer, got '" tok "'"))
+        (cons 'ok v))))
+
+  ;; Parses a list of whitespace-separated integer tokens into (ok . (list i64)) or (err . msg).
+  (def- parse-i64-list-loop ((toks (list str)) (ctx str) (acc (list i64))) -> (pair sym any)
+    (if (null toks)
+      (cons 'ok (reverse acc))
+      (let ((r (parse-i64-res (car toks) ctx)))
+        (if (eq (car r) 'err)
+          r
+          (parse-i64-list-loop (cdr toks) ctx (cons (cdr r) acc))))))
+
+  ;; Parses key=val tokens from INFO payload into a string-to-string map.
+  (def- parse-kv-loop ((toks (list str)) (m (map str str))) -> (map str str)
+    (if (null toks)
+      m
+      (let* ((tok (car toks))
+             (eq-pos (s/index-of tok "=")))
+        (if (fx> eq-pos 0)
+          (parse-kv-loop (cdr toks)
+                         (put m (sub tok 0 eq-pos) (sub tok (fx+ eq-pos 1) (len tok))))
+          (parse-kv-loop (cdr toks) m)))))
+
+  ;; V1 INFO ends with two path fields. Do not treat tokens inside those paths as capabilities.
+  (def- parse-info ((payload str) (session-dir str)) -> (map str str)
+    (let* ((n (len payload))
+           (session-tag " session_dir=")
+           (cache-tag " cache_dir=")
+           (session-pos (string-find payload session-tag 0))
+           (session-start (fx+ session-pos (len session-tag)))
+           (session-end (fx+ session-start (len session-dir)))
+           (known-session (and (fx>= session-pos 0)
+                               (string-eq-at payload session-start session-dir)
+                               (or (fx= session-end n) (string-eq-at payload session-end cache-tag))))
+           (cache-pos (if known-session
+                        (if (fx< session-end n) session-end -1)
+                        (string-find payload cache-tag 0)))
+           (cache-bound (if (fx>= cache-pos 0) cache-pos n))
+           (has-session (and (fx>= session-pos 0) (fx< session-pos cache-bound)))
+           (head-end (if has-session session-pos cache-bound))
+           (m (parse-kv-loop (s/split-ws (sub payload 0 head-end)) (map)))
+           (with-session (if has-session
+                           (put m "session_dir" (sub payload session-start cache-bound))
+                           m)))
+      (if (fx>= cache-pos 0)
+        (put with-session "cache_dir" (sub payload (fx+ cache-pos (len cache-tag)) n))
+        with-session)))
+
+  ;; Converts a bool flag to "1" or "0" for the V1 wire protocol.
+  (def- bool-flag ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte-string <-> u8-vec, i32-vec, i64-vec packing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts a u8-vec into a binary-safe Alien byte string (one exact-size buffer, see bc/u8-vec-to-bytes).
+  (def- u8-vec->bytes ((v u8-vec)) -> str
+    (bc/u8-vec-to-bytes v))
+
+  ;; Copies bytes [i, n) from string raw into affine !u8-vec out.
+  (def- bytes->u8-vec-loop ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let (((out1 !u8-vec) (put out i (byte raw i))))
+        (bytes->u8-vec-loop raw out1 (fx+ i 1) n))))
+
+  ;; Converts a binary-safe Alien byte string into a u8-vec.
+  (def- bytes->u8-vec ((raw str)) -> u8-vec
+    (let* ((n (len raw))
+           ((out !u8-vec) (u8-vec-make n 0)))
+      (bytes->u8-vec-loop raw out 0 n)))
+
+  ;; Writes a 16-bit unsigned word in little-endian order into affine !u8-vec at byte offset off.
+  (def- put-u16-le ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+    (let (((v1 !u8-vec) (put v off (fxand u 255))))
+      (put v1 (fx+ off 1) (fxand (fxshr u 8) 255))))
+
+  ;; Packs f32-vec elements [i, n) as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-f32-vec-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64) (is-bf16 bool)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f32-vec-ref fv i))
+             (bits (if is-bf16 (bc/bf16-to-bits x) (bc/f16-to-bits x)))
+             ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+        (pack-half-f32-vec-loop fv out1 (fx+ i 1) n is-bf16))))
+
+  ;; Packs f64-vec elements [i, n) as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-f64-vec-loop ((fv f64-vec) (out !u8-vec) (i i64) (n i64) (is-bf16 bool)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f64-vec-ref fv i))
+             (bits (if is-bf16 (bc/bf16-to-bits x) (bc/f16-to-bits x)))
+             ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+        (pack-half-f64-vec-loop fv out1 (fx+ i 1) n is-bf16))))
+
+  ;; Packs a list of numeric values as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-list-loop ((xs (list any)) (out !u8-vec) (i i64) (is-bf16 bool)) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok out)
+      (let* ((v (car xs))
+             (fv (cond ((f64p v) v) ((numberp v) (f64 v)) (t nil))))
+        (if (null fv)
+          (cons 'err (cat "rt-upload-half: non-numeric element at index " (str i)))
+          (let* ((bits (if is-bf16 (bc/bf16-to-bits fv) (bc/f16-to-bits fv)))
+                 ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+            (pack-half-list-loop (cdr xs) out1 (fx+ i 1) is-bf16))))))
+
+  ;; Unpacks little-endian 16-bit f16 or bf16 elements from raw into affine !f32-vec out.
+  (def- unpack-half-to-f32-loop ((raw str) (out !f32-vec) (i i64) (n i64) (is-bf16 bool)) -> !f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 2))
+             (lo (byte raw off))
+             (hi (byte raw (fx+ off 1)))
+             (u16 (fxor lo (fxshl hi 8)))
+             (fv (if is-bf16 (bc/bits-to-bf16 u16) (bc/bits-to-f16 u16)))
+             ((out1 !f32-vec) (put out i fv)))
+        (unpack-half-to-f32-loop raw out1 (fx+ i 1) n is-bf16))))
+
+  ;; Packs i32-vec elements [i, n) as little-endian 4-byte chunks into a byte string.
+  (def- pack-i32-loop ((iv i32-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (pack-i32-loop iv (fx+ i 1) n (cons (bytes-u32 (num/i32-to-u32 (i32-vec-ref iv i))) acc))))
+
+  ;; Unpacks little-endian 32-bit signed integers from raw into affine !i32-vec out.
+  (def- unpack-i32-loop ((raw str) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      out
+      (let* ((u (bytes-u32-at raw (fx* i 4)))
+             ((out1 !i32-vec) (put out i (num/u32-to-i32 u))))
+        (unpack-i32-loop raw out1 (fx+ i 1) n))))
+
+  ;; Packs i64-vec elements [i, n) as little-endian 8-byte chunks into a byte string.
+  (def- pack-i64-loop ((iv i64-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((u (num/u64-from-fixnum (i64-vec-ref iv i)))
+             (chunk (cat (bytes-u32 (car u)) (bytes-u32 (cdr u)))))
+        (pack-i64-loop iv (fx+ i 1) n (cons chunk acc)))))
+
+  ;; Unpacks little-endian 64-bit signed integers from raw into affine !i64-vec out.
+  (def- unpack-i64-loop ((raw str) (out !i64-vec) (i i64) (n i64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok out)
+      (let* ((off (fx* i 8))
+             (lo (bytes-u32-at raw off))
+             (hi (bytes-u32-at raw (fx+ off 4)))
+             (opt (num/u64-to-fixnum-opt (cons lo hi))))
+        (if (null opt)
+          (cons 'err (cat "rt-download-i64: element " (str i) " overflows 61-bit fixnum"))
+          (let (((out1 !i64-vec) (put out i (cdr opt))))
+            (unpack-i64-loop raw out1 (fx+ i 1) n))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon build, startup, shutdown, and V1 RPC transport
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds or validates the cached daemon at a binary path or under a repository root: `(ok . path)`, `(err . msg)`
+  ;; for a real build failure, or `(no-cc . msg)` / `(no-sanitizer . reason)` (asan-p) when the host lacks a C11
+  ;; compiler or sanitizer runtimes, which a test reports as [SKIP], never as a pass.
+  (def rt-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (builder/build-daemon out-or-repo asan-p))
+
+  ;; Closes child stdin and reaps a failed daemon process without deadlocking.
+  (def- cleanup-failed-proc ((ph i64)) -> any (!exec !try)
+    (let* ((_cl (xa-try (lambda () (proc-write ph nil))))
+           (_wt (xa-try (lambda () (proc-wait ph)))))
+      nil))
+
+  ;; Counts leading ASCII decimal digits starting at index i in string s.
+  (def- leading-digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (leading-digits-end s (fx+ i 1) n)
+          i))))
+
+  ;; Maps a daemon sm_arch string (e.g. sm_80, sm_90, sm_100) to PTX target symbol ('sm_90 or 'sm_80).
+  (def- parse-sm-arch ((arch-str str)) -> sym
+    (if (not (s/starts-with arch-str "sm_"))
+      'sm_80
+      (let* ((rest (sub arch-str 3 (len arch-str)))
+             (end (leading-digits-end rest 0 (len rest)))
+             (digits (sub rest 0 end))
+             (v (s/parse-int-strict digits)))
+        (if (and (not (null v)) (or (fx>= v 90) (fx= v 9)))
+          'sm_90
+          'sm_80))))
+
+  ;; Takes one startup INFO snapshot so later capability checks never issue RPCs.
+  (def- probe-session-caps ((fd i64) (session-dir str)) -> (list any) (!net !try)
+    (let ((wr (xa-try (lambda () (unix-write-bounded fd "V1 1 INFO\n" 30000)))))
+      (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+        (list 'sm_80 nil nil nil)
+        (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+          (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+            (list 'sm_80 nil nil nil)
+            (let ((resp (s/rstrip-nl (at rd 1))))
+              (if (not (s/starts-with resp "OK 1 "))
+                (list 'sm_80 nil nil nil)
+                (let ((kv (parse-info (sub resp 5 (len resp)) session-dir)))
+                  (list (parse-sm-arch (map-get-or kv "sm_arch" "sm_80"))
+                        (equal (map-get-or kv "cublas" "0") "1")
+                        (equal (map-get-or kv "cublas_gemm_ex" "0") "1")
+                        (equal (map-get-or kv "cpu_fused" "0") "1"))))))))))
+
+  ;; Negotiates SHM_INIT + shm-ring-attach + SHM_ENTER over AF_UNIX, returning (handle . cap) or (0 . 0).
+  (def- try-enable-shm ((fd i64)) -> (pair i64 i64) (!net !try)
+    (let ((wr1 (xa-try (lambda () (unix-write-bounded fd "V1 2 SHM_INIT 4194304\n" 30000)))))
+      (if (or (not (eq (at wr1 0) 'ok)) (null (at wr1 1)))
+        (cons 0 0)
+        (let ((rd1 (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+          (if (or (not (eq (at rd1 0) 'ok)) (null (at rd1 1)))
+            (cons 0 0)
+            (let* ((resp1 (s/rstrip-nl (at rd1 1)))
+                   (parts (s/split-ws resp1)))
+              (if (or (not (fx= (len parts) 5))
+                      (not (equal (nth 0 parts) "OK"))
+                      (not (equal (nth 1 parts) "2"))
+                      (not (equal (nth 2 parts) "SHM")))
+                (cons 0 0)
+                (let* ((shm-path (nth 3 parts))
+                       (att (xa-try (lambda () (shm-ring-attach shm-path)))))
+                  (if (or (not (eq (at att 0) 'ok))
+                          (null (at att 1))
+                          (not (numberp (at att 1)))
+                          (fx<= (at att 1) 0))
+                    (cons 0 0)
+                    (let* ((shm-h (at att 1))
+                           (wr2 (xa-try (lambda () (unix-write-bounded fd "V1 3 SHM_ENTER\n" 30000)))))
+                      (if (or (not (eq (at wr2 0) 'ok)) (null (at wr2 1)))
+                        (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+                          (cons 0 0))
+                        (let ((rd2 (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+                          (if (and (eq (at rd2 0) 'ok)
+                                   (stringp (at rd2 1))
+                                   (equal (s/rstrip-nl (at rd2 1)) "OK 3 SHM_READY"))
+                            (cons shm-h 4194304)
+                            (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+                              (cons 0 0)))))))))))))))
+
+  ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX/SHM.
+  (def- rt-start-args ((rt-bin str) (backend str) (device-id (? i64))) -> (pair sym any) (!net !exec !try)
+    (let* ((argv (if (null device-id)
+                   (list rt-bin "--backend" backend)
+                   (list rt-bin "--backend" backend "--device" (str device-id))))
+           (sp (xa-try (lambda () (proc-spawn argv)))))
+      (if (not (eq (at sp 0) 'ok))
+        (cons 'err (cat "rt-start: proc-spawn failed: " (str (at sp 1))))
+        (let* ((ph (at sp 1))
+               (rl (xa-try (lambda () (proc-read-line ph)))))
+          (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+            (let ((_reap (cleanup-failed-proc ph)))
+              (cons 'err (cat "rt-start: failed to read READY line: "
+                              (if (eq (at rl 0) 'ok) "EOF" (str (at rl 1))))))
+            (let* ((line (s/trim (at rl 1)))
+                   (parts (s/split-ws line)))
+              (if (or (not (fx= (len parts) 4))
+                      (not (equal (car parts) "READY")))
+                (let ((_reap (cleanup-failed-proc ph)))
+                  (cons 'err (if (s/starts-with line "ERR_NO_VULKAN UNAVAILABLE:")
+                               line
+                               (cat "rt-start: malformed READY handshake: " line))))
+                (let* ((sock-path (nth 1 parts))
+                       (sess-dir (nth 2 parts))
+                       (actual-be (nth 3 parts))
+                       (conn (xa-try (lambda () (unix-connect sock-path)))))
+                  (if (or (not (eq (at conn 0) 'ok))
+                          (null (at conn 1))
+                          (not (numberp (at conn 1)))
+                          (fx< (at conn 1) 0))
+                    (let ((_reap (cleanup-failed-proc ph)))
+                      (cons 'err (cat "rt-start: unix-connect failed on " sock-path ": "
+                                      (if (eq (at conn 0) 'ok) "nil" (str (at conn 1))))))
+                    (let* ((fd (at conn 1))
+                           (caps (probe-session-caps fd sess-dir))
+                           (shm-env (sh/getenv "ALIEN_ML_SHM"))
+                           (shm-info (if (equal shm-env "0")
+                                       (cons 0 0)
+                                       (try-enable-shm fd))))
+                      (cons 'ok (make-rtsession ph fd actual-be sess-dir
+                                                (nth 0 caps) (nth 1 caps) (nth 2 caps)
+                                                (nth 3 caps)
+                                                (car shm-info) (cdr shm-info)))))))))))))
+
+  ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
+  (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
+    (if (or (fx< device-id 0) (fx> device-id 2147483647))
+      (cons 'err (cat "rt-start-device: device-id must be in 0..2147483647, got " (str device-id)))
+      (rt-start-args rt-bin backend device-id)))
+
+  ;; Opens a cpu, cuda, metal, vulkan or auto session and reports the actual backend from READY.
+  (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
+    (rt-start-args rt-bin backend nil))
+
+  ;; Exchanges req over the session's SHM ring, returning (ok . response) or (err . msg). A request over the ring
+  ;; capacity is refused without touching the ring. Any other failure (timeout, closed ring, dead daemon, poisoned
+  ;; handle) closes the ring handle first, so the session's SHM transport fails closed for good: a late response can
+  ;; never be returned as the answer to a later RPC, upload (wrong handle) or download (wrong tensor bytes).
+  (def- shm-call ((sess RtSession) (req str) (timeout-ms i64) (ctx str)) -> (pair sym any) (!net !try)
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (fx> (len req) (rtsession-shm-cap sess))
+        (cons 'err (cat ctx ": request exceeds the SHM ring capacity"))
+        (let ((rr (xa-try (lambda () (shm-ring-call shm-h req timeout-ms)))))
+          (if (and (eq (at rr 0) 'ok) (stringp (at rr 1)))
+            (cons 'ok (at rr 1))
+            (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+              (cons 'err (cat ctx ": shm call failed ("
+                              (if (eq (at rr 0) 'ok) "timeout, closed ring or dead daemon" (str (at rr 1)))
+                              "); SHM channel closed"))))))))
+
+  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX with an explicit timeout in ms.
+  (def- rt-raw-rpc-timeout ((sess RtSession) (line str) (timeout-ms i64)) -> (pair sym any) (!net !try)
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (fx> shm-h 0)
+        (let ((rr (shm-call sess line timeout-ms "rt-raw-rpc")))
+          (if (eq (car rr) 'err)
+            rr
+            (cons 'ok (s/rstrip-nl (cdr rr)))))
+        (let* ((n (len line))
+               (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
+               (fd (rtsession-sock sess))
+               (wr (xa-try (lambda () (unix-write-bounded fd wire timeout-ms)))))
+          (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+            (cons 'err (cat "rt-raw-rpc: write failed: "
+                            (if (eq (at wr 0) 'ok) "timeout/closed" (str (at wr 1)))))
+            (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 16777216 timeout-ms)))))
+              (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+                (cons 'err (cat "rt-raw-rpc: read failed: "
+                                (if (eq (at rd 0) 'ok) "EOF/timeout" (str (at rd 1)))))
+                (cons 'ok (s/rstrip-nl (at rd 1))))))))))
+
+  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX and reads one response line.
+  (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
+    (rt-raw-rpc-timeout sess line 60000))
+
+  ;; Compatibility helper for sessions opting into shared-memory RPC (already active via POSIX SHM ring).
+  (def rt-enable-fast-ipc! ((sess RtSession)) -> (pair sym any) (!io !net !fs !try)
+    (if (fx> (rtsession-shm-handle sess) 0)
+      (cons 'ok t)
+      (rt-ping sess)))
+
+  ;; Exchanges one V1 frame via the active SHM ring or socket transport.
+  (def rt-fast-raw-rpc! ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
+    (if (or (fx= (len line) 0) (has-ctl-char-p line))
+      (cons 'err "rt-fast-raw-rpc!: expected one clean V1 line")
+      (rt-raw-rpc sess line)))
+
+  ;; Exchanges a pre-framed clean line and extracts only the payload after matching its ID.
+  (def- rt-rpc-framed ((sess RtSession) (id-str str) (line str)) -> (pair sym any) (!net !try)
+    (let ((rr (rt-raw-rpc sess line)))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((end (fx+ 3 (len id-str)))
+                    (n (len resp)))
+               (cond
+                 ((or (not (string-eq-at resp 3 id-str))
+                      (and (fx< end n) (not (fx= (byte resp end) 32))))
+                  (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str ", got " resp)))
+                 ((fx= end n) (cons 'ok ""))
+                 (t (cons 'ok (sub resp (fx+ end 1) n))))))
+            ((s/starts-with resp "ERR ") (cons 'err resp))
+            (t (cons 'err (cat "rt-rpc: unexpected response: " resp))))))))
+
+  ;; Adds the V1 framing to a command already validated by its caller.
+  (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((id-str (str (next-req-id))))
+      (rt-rpc-framed sess id-str (cat "V1 " id-str " " cmd))))
+
+  ;; Sends a V1 framed command, validates the response prefix and req-id, and returns payload.
+  (def rt-rpc ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (if (has-ctl-char-p cmd)
+      (cons 'err "rt-rpc: invalid control character in command")
+      (rt-rpc-checked sess cmd)))
+
+  ;; Sends an RPC command and parses the single integer handle/value payload.
+  (def rt-rpc-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (parse-i64-res (cdr r) ctx))))
+
+  ;; Sends SHUTDOWN with a bounded timeout (so SIGKILLed daemons reap promptly), closes SHM/socket, and waits.
+  (def rt-stop ((sess RtSession)) -> (pair sym any) (!io !net !exec !try)
+    (let* ((req-id (next-req-id))
+           (_sd (rt-raw-rpc-timeout sess (cat "V1 " (str req-id) " SHUTDOWN") 500))
+           (shm-h (rtsession-shm-handle sess))
+           (_sh (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
+           (_cl (xa-try (lambda () (unix-close (rtsession-sock sess)))))
+           (wt (xa-try (lambda () (proc-wait (rtsession-proc sess))))))
+      (if (eq (at wt 0) 'ok)
+        (cons 'ok (at wt 1))
+        (cons 'err (cat "rt-stop: proc-wait failed: " (str (at wt 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session control verbs and epoch lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sends PING and verifies the daemon responds with PONG.
+  (def rt-ping ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "PING")))
+      (cond
+        ((eq (car r) 'err) r)
+        ((equal (cdr r) "PONG") (cons 'ok "PONG"))
+        (t (cons 'err (cat "rt-ping: unexpected payload: " (cdr r)))))))
+
+  ;; Sends INFO and returns a (map str str) of daemon status key-value pairs.
+  (def rt-info ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "INFO")))
+      (if (eq (car r) 'err)
+        r
+        (cons 'ok (parse-info (cdr r) (rtsession-dir sess))))))
+
+  ;; Returns the cached PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80) with zero RPCs.
+  (def rt-session-arch ((sess RtSession)) -> sym
+    (rtsession-arch sess))
+
+  ;; Returns t iff cuBLAS is active (cublas=1), cached from rt-start with zero RPCs.
+  (def rt-session-has-cublas ((sess RtSession)) -> bool
+    (rtsession-has-cublas sess))
+
+  ;; Returns t iff cublasGemmEx is active (cublas_gemm_ex=1), cached from rt-start with zero RPCs.
+  (def rt-session-has-cublas-gemm-ex ((sess RtSession)) -> bool
+    (rtsession-has-cublas-gemm-ex sess))
+
+  ;; Resets peak_bytes to current active_bytes in the daemon.
+  (def rt-reset-peak ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "RESET_PEAK")))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Sends SYNC to synchronize the active backend stream/workers.
+  (def rt-sync ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "SYNC")))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Selects single-pass FP32 tensor-core math for subsequent eligible CUDA launches.
+  (def rt-set-tf32 ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (if on "SET_TF32 1" "SET_TF32 0"))))
+      (if (eq (car r) 'err) r (cons 'ok on))))
+
+  ;; Enables or disables plan-level CUDA Graph auto-capture for subsequent PLAN_CREATE calls.
+  (def rt-set-plan-cgraph ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (if on "SET_PLAN_CGRAPH 1" "SET_PLAN_CGRAPH 0"))))
+      (if (eq (car r) 'err) r (cons 'ok on))))
+
+  ;; Opts this session into (or out of) fixed-order deterministic RecSys kernels.
+  (def rt-set-deterministic ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (if on "SET_DETERMINISTIC 1" "SET_DETERMINISTIC 0"))))
+      (if (eq (car r) 'err) r (cons 'ok on))))
+
+  ;; Pushes a new lifetime epoch and returns the resulting epoch depth.
+  (def rt-epoch-push ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess "EPOCH_PUSH" "rt-epoch-push"))
+
+  ;; Pops the current epoch, exporting keep-handles to parent, and returns freed count.
+  (def rt-epoch-pop ((sess RtSession) (keep-handles (list i64))) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (format-prefixed-ints "EPOCH_POP" keep-handles) "rt-epoch-pop"))
+
+  ;; Explicitly frees a single device/host buffer handle.
+  (def rt-free ((sess RtSession) (h i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "FREE " (str h)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Runs body-fn inside a pushed epoch, exporting handles on normal return and popping on all paths.
+  (def (with-ml-epoch !e) ((sess RtSession) (body-fn (fn () any !e)) (export-handles-fn (? (fn (any) (list i64) !e)))) -> (pair sym any) (!io !net !try !e)
+    (let ((rpush (rt-epoch-push sess)))
+      (if (eq (car rpush) 'err)
+        rpush
+        (let ((tr (xa-try (lambda () (funcall body-fn)))))
+          (if (eq (at tr 0) 'ok)
+            (let* ((val (at tr 1))
+                   (eh (xa-try (lambda ()
+                                 (if (null export-handles-fn)
+                                   nil
+                                   (funcall export-handles-fn val))))))
+              (if (not (eq (at eh 0) 'ok))
+                (let ((_pop (rt-epoch-pop sess nil)))
+                  (cons 'err (at eh 1)))
+                (let* ((keep-hs (at eh 1))
+                       (rpop (rt-epoch-pop sess keep-hs)))
+                  (if (eq (car rpop) 'err)
+                    (let ((_fallback (if (not (null keep-hs))
+                                       (rt-epoch-pop sess nil)
+                                       nil)))
+                      rpop)
+                    (cons 'ok val)))))
+            (let ((_pop (rt-epoch-pop sess nil)))
+              (cons 'err (at tr 1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Blob allocation and typed host <-> device upload/download
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates a session-private blob of nbytes and writes raw bytes into it, returning (ok . blob-id).
+  (def- alloc-and-write-blob ((sess RtSession) (raw str)) -> (pair sym any) (!io !fs !net !try)
+    (let ((ra (rt-rpc sess (cat "BLOB_ALLOC " (str (len raw))))))
+      (if (eq (car ra) 'err)
+        ra
+        (let* ((payload (cdr ra))
+               (sp (s/index-of payload " ")))
+          (if (fx<= sp 0)
+            (cons 'err (cat "BLOB_ALLOC: malformed response: " payload))
+            (let* ((blob-id (sub payload 0 sp))
+                   (abs-path (sub payload (fx+ sp 1) (len payload)))
+                   (wr (xa-try (lambda () (write-file abs-path raw)))))
+              (if (not (eq (at wr 0) 'ok))
+                (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                  (cons 'err (cat "blob write-file failed: " (str (at wr 1)))))
+                (cons 'ok blob-id))))))))
+
+  ;; Maps a V1 dtype name string to its binary SHM RtDtype code, or -1 if unknown.
+  (def- shm-dtype-code ((dt-s str)) -> i64
+    (cond
+      ((equal dt-s "f32") 0)
+      ((equal dt-s "f64") 1)
+      ((equal dt-s "i32") 2)
+      ((equal dt-s "u32") 3)
+      ((equal dt-s "i64") 4)
+      ((equal dt-s "u64") 5)
+      ((equal dt-s "bool") 6)
+      ((equal dt-s "f16") 7)
+      ((equal dt-s "bf16") 8)
+      ((equal dt-s "u8") 9)
+      (t -1)))
+
+  ;; Encodes a non-negative fixnum as an 8-byte little-endian unsigned integer string.
+  (def- shm-encode-u64-le ((n i64)) -> str
+    (let ((u (num/u64-from-fixnum n)))
+      (cat (bytes-u32 (car u)) (bytes-u32 (cdr u)))))
+
+  ;; Uploads raw bytes via binary zero-copy SHM framing (0x01 header), returning (ok . handle) or (err . msg).
+  (def- rt-upload-bytes-shm ((sess RtSession) (dt-code i64) (numel i64) (raw-str str)) -> (pair sym any) (!net !try)
+    (let* ((hdr (cat (bytes-byte 1) (bytes-byte dt-code) (bytes-byte 0) (bytes-byte 0)
+                     (shm-encode-u64-le numel)))
+           (req (if (fx= (len raw-str) 0) hdr (cat hdr raw-str)))
+           (rr (shm-call sess req 30000 "rt-upload-bytes")))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (s/rstrip-nl (cdr rr))))
+          (cond
+            ((s/starts-with resp "OK ")
+             (parse-i64-res (sub resp 3 (len resp)) "rt-upload-bytes"))
+            ((s/starts-with resp "ERR ")
+             (cons 'err resp))
+            (t
+             (cons 'err (cat "rt-upload-bytes: unexpected shm response: " resp))))))))
+
+  ;; Uploads raw bytes (str or u8-vec) as a typed buffer of numel elements, returning (ok . handle).
+  (def rt-upload-bytes ((sess RtSession) (dtype any) (numel i64) (raw any)) -> (pair sym any) (!io !fs !net !try)
+    (let ((raw-str (cond
+                     ((stringp raw) raw)
+                     ((u8-vecp raw) (u8-vec->bytes raw))
+                     (t nil))))
+      (if (null raw-str)
+        (cons 'err "rt-upload-bytes: expected str or u8-vec")
+        (let* ((rlen (len raw-str))
+               (dt-s (sym-or-str dtype))
+               (shm-h (rtsession-shm-handle sess))
+               (shm-cap (rtsession-shm-cap sess))
+               (dt-code (if (fx> shm-h 0) (shm-dtype-code dt-s) -1)))
+          (cond
+            ((and (fx> shm-h 0)
+                  (fx>= dt-code 0)
+                  (fx>= numel 0)
+                  (fx<= (fx+ 12 rlen) (fx- shm-cap 64)))
+             (rt-upload-bytes-shm sess dt-code numel raw-str))
+            ((fx<= rlen 256)
+             (let ((cmd (if (fx= rlen 0)
+                          (cat "UPLOAD_INLINE " dt-s " " (str numel))
+                          (cat "UPLOAD_INLINE " dt-s " " (str numel) " " (s/bytes-to-hex raw-str)))))
+               (rt-rpc-i64 sess cmd "rt-upload-bytes")))
+            (t
+             (let ((rb (alloc-and-write-blob sess raw-str)))
+               (if (eq (car rb) 'err)
+                 rb
+                 (let* ((blob-id (cdr rb))
+                        (ru (rt-rpc-i64 sess
+                                        (cat "UPLOAD " blob-id " " dt-s " " (str numel))
+                                        "rt-upload-bytes")))
+                   (if (eq (car ru) 'err)
+                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                       ru)
+                     ru))))))))))
+
+  ;; Decodes inline hex bytes and verifies the daemon's declared byte count.
+  (def- decode-inline-download ((payload str)) -> (pair sym any)
+    (let* ((parts (s/split-ws payload))
+           (count (len parts)))
+      (if (or (fx= count 2) (fx= count 3))
+        (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
+          (cond
+            ((eq (car rnb) 'err) rnb)
+            ((fx= count 2)
+             (if (fx= (cdr rnb) 0)
+               (cons 'ok "")
+               (cons 'err "rt-download-bytes: missing inline hex payload")))
+            (t
+             (let ((decoded (s/hex-to-bytes (nth 2 parts))))
+               (if (or (null decoded) (not (fx= (len decoded) (cdr rnb))))
+                 (cons 'err "rt-download-bytes: invalid inline hex payload")
+                 (cons 'ok decoded))))))
+        (cons 'err (cat "rt-download-bytes: malformed INLINE payload: " payload)))))
+
+  ;; Reads the blob before acknowledging it, then checks the result and size.
+  (def- map-download-blob ((sess RtSession) (blob-id str) (abs-path str) (nbytes i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((mm (xa-try (lambda () (read-file abs-path))))
+           (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+      (if (not (eq (at mm 0) 'ok))
+        (cons 'err (cat "rt-download-bytes: read-file failed: " (str (at mm 1))))
+        (let ((data (at mm 1)))
+          (if (not (fx= (len data) nbytes))
+            (cons 'err (cat "rt-download-bytes: size mismatch: expected "
+                            (str nbytes) " got " (str (len data))))
+            (cons 'ok data))))))
+
+  ;; Validates blob metadata and acknowledges even a zero or invalid byte count.
+  (def- decode-blob-download ((sess RtSession) (payload str)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((parts (s/split-ws payload)))
+      (if (not (fx= (len parts) 4))
+        (cons 'err (cat "rt-download-bytes: malformed BLOB payload: " payload))
+        (let* ((blob-id (nth 1 parts))
+               (abs-path (nth 2 parts))
+               (rnb (parse-i64-res (nth 3 parts) "rt-download-bytes")))
+          (if (or (eq (car rnb) 'err) (fx= (cdr rnb) 0))
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+              (if (eq (car rnb) 'err) rnb (cons 'ok "")))
+            (map-download-blob sess blob-id abs-path (cdr rnb)))))))
+
+  ;; Downloads a buffer handle via DOWNLOAD_INLINE (inline hex or blob mmap fallback).
+  (def- rt-download-bytes-rpc ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rd (rt-rpc-checked sess (cat "DOWNLOAD_INLINE " (str h)))))
+      (if (eq (car rd) 'err)
+        rd
+        (let ((payload (cdr rd)))
+          (cond
+            ((s/starts-with payload "INLINE ") (decode-inline-download payload))
+            ((s/starts-with payload "BLOB ") (decode-blob-download sess payload))
+            (t (cons 'err (cat "rt-download-bytes: malformed DOWNLOAD_INLINE payload: " payload))))))))
+
+  ;; Downloads a buffer handle to a binary-safe byte string via SHM binary fast path or DOWNLOAD_INLINE fallback.
+  (def rt-download-bytes ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (and (fx> shm-h 0) (fx>= h 0))
+        (let* ((req (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (shm-encode-u64-le h)))
+               (rr (shm-call sess req 30000 "rt-download-bytes")))
+          (if (eq (car rr) 'err)
+            rr
+            (let* ((resp (cdr rr))
+                   (rlen (len resp)))
+              (cond
+                ((and (fx>= rlen 12) (fx= (byte resp 0) 0))
+                 (let* ((lo (bytes-u32-at resp 4))
+                        (hi (bytes-u32-at resp 8))
+                        (opt (num/u64-to-fixnum-opt (cons lo hi))))
+                   (if (or (null opt) (not (fx= rlen (fx+ 12 (cdr opt)))))
+                     (cons 'err "rt-download-bytes: malformed shm binary payload")
+                     (cons 'ok (if (fx= (cdr opt) 0) "" (sub resp 12 rlen))))))
+                ((and (fx>= rlen 1) (fx= (byte resp 0) 255))
+                 (let ((emsg (sub resp 1 rlen)))
+                   (if (s/starts-with emsg "ERR_TOO_LARGE")
+                     (rt-download-bytes-rpc sess h)
+                     (cons 'err emsg))))
+                (t
+                 (cons 'err "rt-download-bytes: malformed shm binary response"))))))
+        (rt-download-bytes-rpc sess h))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list as little-endian IEEE f16 or bf16 buffer.
+  (def- rt-upload-half ((sess RtSession) (vals any) (dt str) (is-bf16 bool)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((f32-vecp vals)
+       (let* ((n (f32-vec-len vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (packed (pack-half-f32-vec-loop vals buf 0 n is-bf16)))
+         (rt-upload-bytes sess dt n packed)))
+      ((f64-vecp vals)
+       (let* ((n (f64-vec-len vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (packed (pack-half-f64-vec-loop vals buf 0 n is-bf16)))
+         (rt-upload-bytes sess dt n packed)))
+      ((or (null vals) (pairp vals))
+       (let* ((n (length vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (rp (pack-half-list-loop vals buf 0 is-bf16)))
+         (if (eq (car rp) 'err)
+           rp
+           (rt-upload-bytes sess dt n (cdr rp)))))
+      (t (cons 'err (cat "rt-upload-" dt ": expected f32-vec, f64-vec, or list")))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list in little-endian IEEE-754 f16 layout and returns (ok . handle).
+  (def rt-upload-f16 ((sess RtSession) (vals any)) -> (pair sym any) (!io !fs !net !try)
+    (rt-upload-half sess vals "f16" nil))
+
+  ;; Downloads an f16 buffer handle into a lossless f32-vec.
+  (def rt-download-f16 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 2) 0))
+            (cons 'err "rt-download-f16: byte length not divisible by 2")
+            (let* ((n (fx/ (len raw) 2))
+                   ((out !f32-vec) (f32-vec-make n 0.0)))
+              (cons 'ok (unpack-half-to-f32-loop raw out 0 n nil))))))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list in little-endian bfloat16 layout and returns (ok . handle).
+  (def rt-upload-bf16 ((sess RtSession) (vals any)) -> (pair sym any) (!io !fs !net !try)
+    (rt-upload-half sess vals "bf16" t))
+
+  ;; Downloads a bf16 buffer handle into a lossless f32-vec.
+  (def rt-download-bf16 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 2) 0))
+            (cons 'err "rt-download-bf16: byte length not divisible by 2")
+            (let* ((n (fx/ (len raw) 2))
+                   ((out !f32-vec) (f32-vec-make n 0.0)))
+              (cons 'ok (unpack-half-to-f32-loop raw out 0 n t))))))))
+
+  ;; Uploads an f32-vec in little-endian IEEE-754 layout and returns (ok . handle).
+  (def rt-upload-f32 ((sess RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (let ((u8v (bc/pack-f32-vec-le fv)))
+      (rt-upload-bytes sess "f32" (f32-vec-len fv) (u8-vec->bytes u8v))))
+
+  ;; Downloads an f32 buffer handle into an f32-vec.
+  (def rt-download-f32 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 4) 0))
+            (cons 'err "rt-download-f32: byte length not divisible by 4")
+            (cons 'ok (bc/unpack-f32-vec-le (bytes->u8-vec raw))))))))
+
+  ;; Uploads an f64-vec in little-endian IEEE-754 layout and returns (ok . handle).
+  (def rt-upload-f64 ((sess RtSession) (fv f64-vec)) -> (pair sym any) (!io !fs !net !try)
+    (let ((u8v (bc/pack-f64-vec-le fv)))
+      (rt-upload-bytes sess "f64" (f64-vec-len fv) (u8-vec->bytes u8v))))
+
+  ;; Downloads an f64 buffer handle into an f64-vec.
+  (def rt-download-f64 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 8) 0))
+            (cons 'err "rt-download-f64: byte length not divisible by 8")
+            (cons 'ok (bc/unpack-f64-vec-le (bytes->u8-vec raw))))))))
+
+  ;; Uploads an i32-vec in little-endian two's-complement layout and returns (ok . handle).
+  (def rt-upload-i32 ((sess RtSession) (iv i32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n (i32-vec-len iv))
+           (raw (pack-i32-loop iv 0 n nil)))
+      (rt-upload-bytes sess "i32" n raw)))
+
+  ;; Downloads an i32 buffer handle into an i32-vec.
+  (def rt-download-i32 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 4) 0))
+            (cons 'err "rt-download-i32: byte length not divisible by 4")
+            (let* ((n (fx/ (len raw) 4))
+                   ((out !i32-vec) (i32-vec-make n 0)))
+              (cons 'ok (unpack-i32-loop raw out 0 n))))))))
+
+  ;; Uploads an i64-vec in little-endian two's-complement layout and returns (ok . handle).
+  (def rt-upload-i64 ((sess RtSession) (iv i64-vec)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n (i64-vec-len iv))
+           (raw (pack-i64-loop iv 0 n nil)))
+      (rt-upload-bytes sess "i64" n raw)))
+
+  ;; Downloads an i64 buffer handle into an i64-vec.
+  (def rt-download-i64 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 8) 0))
+            (cons 'err "rt-download-i64: byte length not divisible by 8")
+            (let* ((n (fx/ (len raw) 8))
+                   ((out !i64-vec) (i64-vec-make n 0)))
+              (unpack-i64-loop raw out 0 n)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel loading, kernel launching, and batch execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finds the 0-based parameter index matching name in params, or -1 if absent.
+  (def- find-param-idx ((params (list ir/GirParam)) (name str) (idx i64)) -> i64
+    (cond
+      ((null params) -1)
+      ((equal (ir/girparam-name (car params)) name) idx)
+      (t (find-param-idx (cdr params) name (fx+ idx 1)))))
+
+  ;; Encodes GirKernel alias pairs (ro-name . mut-name) as "ro_idx:mut_idx" tokens.
+  (def- encode-aliases-loop ((params (list ir/GirParam))
+                             (aliases (list (pair str str)))
+                             (acc (list str))) -> (pair sym any)
+    (if (null aliases)
+      (cons 'ok (reverse acc))
+      (let* ((pair (car aliases))
+             (ro-idx (find-param-idx params (car pair) 0))
+             (mut-idx (find-param-idx params (cdr pair) 0)))
+        (cond
+          ((fx< ro-idx 0)
+           (cons 'err (cat "rt-kernel-load: unknown alias ro param: " (car pair))))
+          ((fx< mut-idx 0)
+           (cons 'err (cat "rt-kernel-load: unknown alias mut param: " (cdr pair))))
+          (t
+           (encode-aliases-loop params
+                                (cdr aliases)
+                                (cons (cat (str ro-idx) ":" (str mut-idx)) acc)))))))
+
+  ;; Lowers GirKernel to C11 or PTX for target arch and loads it into the daemon.
+  (def rt-kernel-load-arch ((sess RtSession) (k ir/GirKernel) (arch sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((be (rtsession-backend sess))
+           (kind (cond ((equal be "cpu") "c11") ((equal be "cuda") "ptx") (t ""))))
+      (if (equal kind "")
+        (cons 'err (cat "rt-kernel-load: unsupported backend: " be))
+        (let ((emitted (if (equal kind "c11") (cpu/emit-c11 k) (ptx/emit-ptx k arch))))
+          (if (eq (car emitted) 'err)
+            emitted
+            (let ((ral (encode-aliases-loop (ir/girkernel-params k) (ir/girkernel-aliases k) nil)))
+              (if (eq (car ral) 'err)
+                ral
+                (let ((rb (alloc-and-write-blob sess (cdr emitted))))
+                  (if (eq (car rb) 'err)
+                    rb
+                    (let* ((blob-id (cdr rb))
+                           (alias-toks (cdr ral))
+                           (kname (ptx/sanitize-kernel-name (ir/girkernel-name k)))
+                           (head-toks (list "KERNEL_LOAD"
+                                            kind
+                                            kname
+                                            (str (ir/girkernel-bx k))
+                                            (str (ir/girkernel-by k))
+                                            (str (ir/girkernel-bz k))
+                                            (str (ir/gir-smem-bytes k))
+                                            (str (len alias-toks))))
+                           (all-toks (append head-toks (append alias-toks (list blob-id))))
+                           (rk (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-load")))
+                      (if (eq (car rk) 'err)
+                        (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                          rk)
+                        rk)))))))))))
+
+  ;; Loads a raw PTX kernel module (entry name, block bx x 1 x 1) via BLOB_ALLOC + KERNEL_LOAD ptx.
+  (def rt-kernel-load-ptx ((sess RtSession) (name str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rb (alloc-and-write-blob sess ptx)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((bid (cdr rb))
+               (rk (rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "rt-kernel-load-ptx")))
+          (if (eq (car rk) 'err)
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " bid))))
+              rk)
+            rk)))))
+
+  ;; Parses space-separated "name=kid" tokens from KERNEL_LIST into a (map str i64).
+  (def- parse-kernel-list-loop ((toks (list str)) (m (map str i64))) -> (map str i64)
+    (if (null toks)
+      m
+      (let* ((tok (car toks))
+             (eqi (s/index-of tok "=")))
+        (if (fx<= eqi 0)
+          (parse-kernel-list-loop (cdr toks) m)
+          (let* ((kname (sub tok 0 eqi))
+                 (vstr (sub tok (fx+ eqi 1) (len tok)))
+                 (kid (s/parse-int-strict vstr)))
+            (if (null kid)
+              (parse-kernel-list-loop (cdr toks) m)
+              (parse-kernel-list-loop (cdr toks) (put m kname kid))))))))
+
+  ;; Returns the validated KERNEL_LIST payload for callers that need full PTX signatures.
+  (def rt-kernel-list-payload ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (rt-rpc sess "KERNEL_LIST"))
+
+  ;; Queries loaded PTX kernel names -> kid map via a single KERNEL_LIST RPC.
+  (def rt-kernel-list ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-kernel-list-payload sess)))
+      (if (eq (car r) 'err)
+        r
+        (let ((payload (s/trim (cdr r))))
+          (if (equal payload "")
+            (cons 'ok (map))
+            (cons 'ok (parse-kernel-list-loop (s/split-ws payload) (map))))))))
+
+  ;; Lowers GirKernel to C11 or PTX (auto-selecting sm_80/sm_90 from session INFO) and loads it.
+  (def rt-kernel-load ((sess RtSession) (k ir/GirKernel)) -> (pair sym any) (!io !fs !net !try)
+    (let ((arch (if (equal (rtsession-backend sess) "cuda")
+                  (rt-session-arch sess)
+                  'sm_80)))
+      (rt-kernel-load-arch sess k arch)))
+
+  ;; Normalizes a 1-to-3 element dimension list into (ok . (list dx dy dz)) or (err . msg).
+  (def- normalize-dims3 ((dims (list i64)) (label str)) -> (pair sym any)
+    (let ((n (len dims)))
+      (cond
+        ((fx= n 1) (cons 'ok (list (nth 0 dims) 1 1)))
+        ((fx= n 2) (cons 'ok (list (nth 0 dims) (nth 1 dims) 1)))
+        ((fx= n 3) (cons 'ok dims))
+        (t (cons 'err (cat "rt-kernel-launch: " label " must have 1..3 dims, got " (str n)))))))
+
+  ;; Maps a kernel argument kind tag to its V1 single-letter prefix ("s", "r", or "w").
+  (def- arg-kind-prefix ((k any)) -> (pair sym any)
+    (let ((ks (sym-or-str k)))
+      (cond
+        ((or (equal ks "s") (equal ks "scalar")) (cons 'ok "s"))
+        ((or (equal ks "r") (equal ks "ro") (equal ks "slice-ro")) (cons 'ok "r"))
+        ((or (equal ks "w") (equal ks "mut") (equal ks "slice-mut")) (cons 'ok "w"))
+        (t (cons 'err (cat "rt-kernel-launch: invalid arg kind: " ks))))))
+
+  ;; Validates a preformatted argument as one nonempty V1 token.
+  (def- check-launch-token ((arg str)) -> (pair sym any)
+    (if (or (fx= (len arg) 0) (has-ws-or-ctl-p arg))
+      (cons 'err "rt-kernel-launch: invalid whitespace or control character in arg")
+      (cons 'ok arg)))
+
+  ;; Combines a validated dtype with the wire encoding of its scalar or slice value.
+  (def- format-launch-value ((pfx str) (dt str) (val any)) -> (pair sym any)
+    (cond
+      ((equal pfx "s")
+       (let ((rv (format-scalar-val dt val)))
+         (if (eq (car rv) 'err) rv (cons 'ok (cat "s:" dt ":" (cdr rv))))))
+      ((numberp val) (cons 'ok (cat pfx ":" dt ":" (str val))))
+      (t (cons 'err (cat "rt-kernel-launch: slice handle must be integer, got " (str val))))))
+
+  ;; Validates the argument kind and dtype before formatting the supplied value.
+  (def- format-launch-spec ((kind any) (dtype any) (val any)) -> (pair sym any)
+    (let ((rk (arg-kind-prefix kind))
+          (dt (sym-or-str dtype)))
+      (cond
+        ((eq (car rk) 'err) rk)
+        ((or (fx= (len dt) 0) (has-ws-or-ctl-p dt))
+         (cons 'err (cat "rt-kernel-launch: invalid dtype token: " dt)))
+        (t (format-launch-value (cdr rk) dt val)))))
+
+  ;; Formats one kernel launch argument (preformatted str, 3-list, or 3-vec) as a V1 token.
+  (def- format-launch-arg ((arg any)) -> (pair sym any)
+    (cond
+      ((stringp arg) (check-launch-token arg))
+      ((and (pairp arg) (fx= (len arg) 3))
+       (format-launch-spec (nth 0 arg) (nth 1 arg) (nth 2 arg)))
+      ((and (vecp arg) (fx= (len arg) 3))
+       (format-launch-spec (at arg 0) (at arg 1) (at arg 2)))
+      (t
+       (cons 'err (cat "rt-kernel-launch: expected arg spec (kind dtype val) or str, got "
+                       (str arg))))))
+
+  ;; Formats all kernel launch arguments into V1 wire tokens.
+  (def- format-launch-args-loop ((args (list any)) (acc (list str))) -> (pair sym any)
+    (if (null args)
+      (cons 'ok (reverse acc))
+      (let ((r (format-launch-arg (car args))))
+        (if (eq (car r) 'err)
+          r
+          (format-launch-args-loop (cdr args) (cons (cdr r) acc))))))
+
+  ;; Launches a loaded kernel with grid/block dims, checked flag, and arg specs, returning err-flag.
+  (def rt-kernel-launch ((sess RtSession)
+                         (kid i64)
+                         (grid-dims (list i64))
+                         (block-dims (list i64))
+                         (checked-p bool)
+                         (args (list any))) -> (pair sym any) (!io !net !try)
+    (let ((rg (normalize-dims3 grid-dims "grid-dims")))
+      (if (eq (car rg) 'err)
+        rg
+        (let ((rb (normalize-dims3 block-dims "block-dims")))
+          (if (eq (car rb) 'err)
+            rb
+            (let ((ra (format-launch-args-loop args nil)))
+              (if (eq (car ra) 'err)
+                ra
+                (let* ((gd (cdr rg))
+                       (bd (cdr rb))
+                       (arg-toks (cdr ra))
+                       (head-toks (list "KERNEL_LAUNCH"
+                                        (str kid)
+                                        (str (nth 0 gd))
+                                        (str (nth 1 gd))
+                                        (str (nth 2 gd))
+                                        (str (nth 0 bd))
+                                        (str (nth 1 bd))
+                                        (str (nth 2 bd))
+                                        (bool-flag checked-p)
+                                        (str (len arg-toks))))
+                       (all-toks (append head-toks arg-toks)))
+                  (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
+
+  ;; Counts ops, their separator-inclusive byte size and whether any holds a semicolon (one native
+  ;; scan per line). Framing bytes are checked separately: see inline-wire and ops-have-framing-p.
+  (def- scan-op-lines ((ops (list str)) (n i64) (bytes i64) (semi i64)) -> (pair i64 (pair i64 i64))
+    (if (null ops)
+      (cons n (cons bytes semi))
+      (let ((line (car ops)))
+        (scan-op-lines (cdr ops) (fx+ n 1) (fx+ bytes (fx+ (len line) 1))
+                       (if (or (fx= semi 1) (fx>= (bytes-find-byte line 0 59) 0)) 1 0)))))
+
+  ;; True when any op line holds a framing byte (LF, CR or NUL) that would split the request.
+  (def- ops-have-framing-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((has-ctl-char-p (car ops)) t)
+      (t (ops-have-framing-p (cdr ops)))))
+
+  ;; Joins an inline command into one V1 wire line, returning (id-str . wire), or nil when an op
+  ;; line holds a framing byte: the whole wire is scanned natively once instead of per line.
+  (def- inline-wire ((verb str) (first-line str) (rest-lines (list str))) -> (? (pair str str)) !io
+    (let* ((id-str (str (next-req-id)))
+           (wire (string-join (cons (cat "V1 " id-str " " verb " " first-line) rest-lines) ";")))
+      (if (has-ctl-char-p wire) nil (cons id-str wire))))
+
+  ;; Sends a batch inline when it fits (no semicolons, size <= max-inline), else via a blob, and
+  ;; refuses op lines with framing bytes on either path with "<ctx>: invalid control character".
+  (def- rt-ops-rpc ((sess RtSession) (ctx str) (inline-verb str) (blob-verb str) (l1 str) (rest (list str))
+                    (op-lines (list str)) (inline-p bool)) -> (pair sym any) (!io !fs !net !try)
+    (let ((bad (cons 'err (cat ctx ": invalid control character in op line"))))
+      (cond
+        (inline-p
+         (let ((w (inline-wire inline-verb l1 rest)))
+           (if (null w) bad (rt-rpc-framed sess (car w) (cdr w)))))
+        ((ops-have-framing-p op-lines) bad)
+        (t (rt-op-blob-rpc sess blob-verb (cons l1 rest))))))
+
+  ;; Runs a blob-backed command and acknowledges the temporary file on rejected requests.
+  (def- rt-op-blob-rpc ((sess RtSession) (verb str) (lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((rb (alloc-and-write-blob sess (cat (string-join lines "\n") "\n"))))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((blob-id (cdr rb))
+               (rr (rt-rpc-checked sess (cat verb " " blob-id))))
+          (if (eq (car rr) 'err)
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
+            rr)))))
+
+  ;; Parses the space-separated handle list returned by BATCH_RUN or BATCH_INLINE.
+  (def- parse-batch-handles ((rr (pair sym any))) -> (pair sym any)
+    (if (eq (car rr) 'err)
+      rr
+      (let ((payload (s/trim (cdr rr))))
+        (if (equal payload "")
+          (cons 'ok nil)
+          (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil)))))
+
+  ;; Submits a batch of op lines with donated handles and output register indices via BATCH_INLINE or BATCH_RUN.
+  (def rt-batch-run ((sess RtSession)
+                     (donate-hs (list i64))
+                     (out-regs (list i64))
+                     (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((scan (scan-op-lines op-lines 0 0 0))
+           (l1 (format-prefixed-ints "DONATE" donate-hs))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str (car scan))))
+           (rest (cons l2 (cons l3 op-lines)))
+           (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+           (max-inline (if (fx> (rtsession-shm-handle sess) 0)
+                         (let ((avail (fx- (rtsession-shm-cap sess) 256)))
+                           (if (fx< avail 8388608) avail 8388608))
+                         8388608)))
+      (parse-batch-handles
+        (rt-ops-rpc sess "rt-batch-run" "BATCH_INLINE" "BATCH_RUN" l1 rest op-lines
+                    (and (fx= (cddr scan) 0) (fx<= size max-inline))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Built-in compute op wrappers (12 ops)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates a buffer of numel elements of dtype filled with scalar val.
+  (def rt-fill ((sess RtSession) (dtype any) (numel i64) (val any)) -> (pair sym any) (!io !net !try)
+    (let* ((dt (sym-or-str dtype))
+           (rv (format-scalar-val dt val)))
+      (if (eq (car rv) 'err)
+        rv
+        (rt-rpc-i64 sess (cat "FILL " dt " " (str numel) " " (cdr rv)) "rt-fill"))))
+
+  ;; Allocates a 1D range [0, n) of dtype.
+  (def rt-arange ((sess RtSession) (dtype any) (n i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (cat "ARANGE " (sym-or-str dtype) " " (str n)) "rt-arange"))
+
+  ;; Applies a unary elementwise op to input buffer in-h.
+  (def rt-ew-unary ((sess RtSession) (op any) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (cat "EW_UNARY " (sym-or-str op) " " (str in-h)) "rt-ew-unary"))
+
+  ;; Applies a binary elementwise op (supporting len=1 scalar broadcast) to a-h and b-h.
+  (def rt-ew-binary ((sess RtSession) (op any) (a-h i64) (b-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EW_BINARY " (sym-or-str op) " " (str a-h) " " (str b-h))
+                "rt-ew-binary"))
+
+  ;; Applies elementwise ternary where(cond-h, a-h, b-h).
+  (def rt-ew-ternary ((sess RtSession) (cond-h i64) (a-h i64) (b-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EW_TERNARY where " (str cond-h) " " (str a-h) " " (str b-h))
+                "rt-ew-ternary"))
+
+  ;; Casts buffer in-h to dst-dtype.
+  (def rt-cast ((sess RtSession) (dst-dtype any) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (cat "CAST " (sym-or-str dst-dtype) " " (str in-h)) "rt-cast"))
+
+  ;; Copies strided view of in-h into a fresh output buffer of out-numel elements.
+  (def rt-copy-strided ((sess RtSession)
+                        (in-h i64)
+                        (in-off i64)
+                        (shape (list i64))
+                        (in-strides (list i64))
+                        (out-numel i64)
+                        (out-off i64)
+                        (out-strides (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((rank (len shape)))
+      (cond
+        ((fx<= rank 0)
+         (cons 'err "rt-copy-strided: rank must be >= 1"))
+        ((or (not (fx= (len in-strides) rank)) (not (fx= (len out-strides) rank)))
+         (cons 'err "rt-copy-strided: stride lengths must match shape rank"))
+        (t
+         (rt-rpc-i64 sess
+                     (cat "COPY_STRIDED "
+                          (str in-h) " "
+                          (str rank) " "
+                          (str in-off) " "
+                          (join-ints shape ",") " "
+                          (join-ints in-strides ",") " "
+                          (str out-numel) " "
+                          (str out-off) " "
+                          (join-ints out-strides ","))
+                     "rt-copy-strided")))))
+
+  ;; Computes 2D matrix multiplication GEMM(a-h, b-h) with dimensions (M, N, K) and transpose flags.
+  (def rt-gemm ((sess RtSession)
+                (a-h i64)
+                (b-h i64)
+                (m i64)
+                (n i64)
+                (k i64)
+                (trans-a bool)
+                (trans-b bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "GEMM " (str a-h) " " (str b-h) " "
+                     (str m) " " (str n) " " (str k) " "
+                     (bool-flag trans-a) " " (bool-flag trans-b))
+                "rt-gemm"))
+
+  ;; Computes batched 3D matrix multiplication BMM(a-h, b-h) with dimensions (B, M, N, K).
+  (def rt-bmm ((sess RtSession)
+               (a-h i64)
+               (b-h i64)
+               (batch i64)
+               (m i64)
+               (n i64)
+               (k i64)
+               (trans-a bool)
+               (trans-b bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "BMM " (str a-h) " " (str b-h) " "
+                     (str batch) " " (str m) " " (str n) " " (str k) " "
+                     (bool-flag trans-a) " " (bool-flag trans-b))
+                "rt-bmm"))
+
+  ;; Reduces in-h along a single axis (sum or max) given (outer, axis-len, inner) decomposition.
+  (def rt-reduce-axis ((sess RtSession)
+                       (op any)
+                       (in-h i64)
+                       (outer i64)
+                       (axis-len i64)
+                       (inner i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "REDUCE_AXIS " (sym-or-str op) " " (str in-h) " "
+                     (str outer) " " (str axis-len) " " (str inner))
+                "rt-reduce-axis"))
+
+  ;; Gathers rows from table-h (rows x cols) indexed by idx-h.
+  (def rt-gather ((sess RtSession)
+                  (table-h i64)
+                  (idx-h i64)
+                  (rows i64)
+                  (cols i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "GATHER " (str table-h) " " (str idx-h) " " (str rows) " " (str cols))
+                "rt-gather"))
+
+  ;; Scatters and sums rows from src-h into a fresh (rows x cols) buffer indexed by idx-h.
+  (def rt-scatter-add ((sess RtSession)
+                       (rows i64)
+                       (cols i64)
+                       (idx-h i64)
+                       (src-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "SCATTER_ADD " (str rows) " " (str cols) " " (str idx-h) " " (str src-h))
+                "rt-scatter-add"))
+
+  ;; Evaluates fused CSR EmbeddingBag forward on the daemon.
+  (def rt-embedding-bag ((sess RtSession)
+                         (table-h i64)
+                         (vals-h i64)
+                         (offs-h i64)
+                         (w-opt (? i64))
+                         (vocab i64)
+                         (batch i64)
+                         (dim i64)
+                         (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EMBEDDING_BAG " (str table-h) " " (str vals-h) " " (str offs-h) " "
+                     (if (null w-opt) "none" (str w-opt)) " "
+                     (str vocab) " " (str batch) " " (str dim) " " (str mode))
+                "rt-embedding-bag"))
+
+  ;; Evaluates fused CSR EmbeddingBag backward into [vocab, dim] on the daemon.
+  (def rt-embedding-bag-bwd ((sess RtSession)
+                             (grad-h i64)
+                             (vals-h i64)
+                             (offs-h i64)
+                             (w-opt (? i64))
+                             (vocab i64)
+                             (batch i64)
+                             (dim i64)
+                             (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "EMBEDDING_BAG_BWD " (str grad-h) " " (str vals-h) " " (str offs-h) " "
+                     (if (null w-opt) "none" (str w-opt)) " "
+                     (str vocab) " " (str batch) " " (str dim) " " (str mode))
+                "rt-embedding-bag-bwd"))
+
+  ;; Converts jagged CSR [L, D] to padded dense [B, max-len, D].
+  (def rt-jagged-to-padded ((sess RtSession)
+                            (dtype any)
+                            (vals-h i64)
+                            (offs-h i64)
+                            (batch i64)
+                            (max-len i64)
+                            (dim i64)
+                            (pad-val any)) -> (pair sym any) (!io !net !try)
+    (let* ((dt (sym-or-str dtype))
+           (rv (format-scalar-val dt pad-val)))
+      (if (eq (car rv) 'err)
+        rv
+        (rt-rpc-i64 sess
+                    (cat "JAGGED_TO_PADDED " dt " " (str vals-h) " " (str offs-h) " "
+                         (str batch) " " (str max-len) " " (str dim) " " (cdr rv))
+                    "rt-jagged-to-padded"))))
+
+  ;; Converts padded dense [B, max-len, D] back to jagged CSR [L, D].
+  (def rt-padded-to-jagged ((sess RtSession)
+                            (dense-h i64)
+                            (offs-h i64)
+                            (batch i64)
+                            (max-len i64)
+                            (dim i64)
+                            (total-len i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "PADDED_TO_JAGGED " (str dense-h) " " (str offs-h) " "
+                     (str batch) " " (str max-len) " " (str dim) " " (str total-len))
+                "rt-padded-to-jagged"))
+
+  ;; Computes stable argsort along axis [outer, axis-len, inner].
+  (def rt-argsort ((sess RtSession)
+                   (in-h i64)
+                   (outer i64)
+                   (axis-len i64)
+                   (inner i64)
+                   (descending-p bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "ARGSORT " (str in-h) " " (str outer) " " (str axis-len) " "
+                     (str inner) " " (if descending-p "1" "0"))
+                "rt-argsort"))
+
+  ;; Computes binary-search bucket indices against sorted 1D boundaries.
+  (def rt-bucketize ((sess RtSession)
+                     (in-h i64)
+                     (bounds-h i64)
+                     (right-p bool)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "BUCKETIZE " (str in-h) " " (str bounds-h) " " (if right-p "1" "0"))
+                "rt-bucketize"))
+
+  ;; Deduplicates adjacent equal elements of a 1D tensor.
+  (def rt-unique-consecutive ((sess RtSession) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess (cat "UNIQUE_CONSECUTIVE " (str in-h)) "rt-unique-consecutive"))
+
+  ;; Evaluates fused tiled jagged Flash-HSTU forward attention on the daemon.
+  (def rt-hstu-attn-fwd ((sess RtSession)
+                         (q-h i64)
+                         (k-h i64)
+                         (v-h i64)
+                         (offs-h i64)
+                         (bias-opt (? i64))
+                         (batch i64)
+                         (total-l i64)
+                         (heads i64)
+                         (head-dim i64)
+                         (max-s i64)
+                         (bias-h i64)
+                         (scale f64)
+                         (norm-mode i64)
+                         (causal-p bool)) -> (pair sym any) (!io !net !try)
+    (let ((rs (format-scalar-val "f64" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "HSTU_ATTN_FWD " (str q-h) " " (str k-h) " " (str v-h) " " (str offs-h) " "
+                         (if (null bias-opt) "none" (str bias-opt)) " "
+                         (str batch) " " (str total-l) " " (str heads) " " (str head-dim) " "
+                         (str max-s) " " (str bias-h) " " (cdr rs) " "
+                         (str norm-mode) " " (if causal-p "1" "0"))
+                    "rt-hstu-attn-fwd"))))
+
+  ;; Evaluates fused tiled jagged Flash-HSTU backward returning packed [dQ|dK|dV|d_rel_bias].
+  (def rt-hstu-attn-bwd ((sess RtSession)
+                         (dout-h i64)
+                         (q-h i64)
+                         (k-h i64)
+                         (v-h i64)
+                         (offs-h i64)
+                         (bias-opt (? i64))
+                         (batch i64)
+                         (total-l i64)
+                         (heads i64)
+                         (head-dim i64)
+                         (max-s i64)
+                         (bias-h i64)
+                         (scale f64)
+                         (norm-mode i64)
+                         (causal-p bool)) -> (pair sym any) (!io !net !try)
+    (let ((rs (format-scalar-val "f64" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "HSTU_ATTN_BWD " (str dout-h) " " (str q-h) " " (str k-h) " " (str v-h) " "
+                         (str offs-h) " " (if (null bias-opt) "none" (str bias-opt)) " "
+                         (str batch) " " (str total-l) " " (str heads) " " (str head-dim) " "
+                         (str max-s) " " (str bias-h) " " (cdr rs) " "
+                         (str norm-mode) " " (if causal-p "1" "0"))
+                    "rt-hstu-attn-bwd"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon-side compiled plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles an op sequence with p:<idx> inputs once on the daemon and returns (ok . plan-id).
+  (def rt-plan-create ((sess RtSession)
+                       (n-inputs i64)
+                       (out-regs (list i64))
+                       (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((scan (scan-op-lines op-lines 0 0 0))
+           (l1 (cat "INPUTS " (str n-inputs)))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str (car scan))))
+           (rest (cons l2 (cons l3 op-lines)))
+           (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+           (rr (rt-ops-rpc sess "rt-plan-create" "PLAN_CREATE_INLINE" "PLAN_CREATE" l1 rest op-lines
+                           (and (fx= (cddr scan) 0) (fx<= size 2097152)))))
+      (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))
+
+  ;; Executes a precompiled daemon plan in a single compact RPC and returns (ok . (list handle)).
+  (def rt-plan-run ((sess RtSession)
+                    (plan-id i64)
+                    (in-hs (list i64))
+                    (donate-hs (list i64))) -> (pair sym any) (!io !net !try)
+    (let* ((id-str (str (next-req-id)))
+           (ins (format-prefixed-ints-loop in-hs 0 nil))
+           (ds (format-prefixed-ints-loop donate-hs 0 nil))
+           (tail (cons (str (car ds)) (cdr ds)))
+           (tokens (cons "V1" (cons id-str (cons "PLAN_RUN"
+                     (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) tail))))))))
+      (parse-batch-handles (rt-rpc-framed sess id-str (string-join tokens " ")))))
+
+  ;; Releases a daemon-side compiled plan.
+  (def rt-plan-free ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "PLAN_FREE " (str plan-id)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Returns daemon-side PLAN_INFO diagnostic payload string: "ops=N cgraph=0|1 replays=R captures=C".
+  (def rt-plan-info ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc sess (cat "PLAN_INFO " (str plan-id))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Distributed process group and collective RPC wrappers (7 verbs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a distributed process group (pg_id 0..15) over TCP ring or NCCL.
+  (def rt-dist-init ((sess RtSession)
+                     (pg-id i64)
+                     (rank i64)
+                     (world-size i64)
+                     (backend str)
+                     (master-host str)
+                     (master-port i64)
+                     (auth-token str)
+                     (timeout-ms i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_INIT " (str pg-id) " " (str rank) " " (str world-size) " "
+                     backend " " master-host " " (str master-port) " "
+                     auth-token " " (str timeout-ms))
+                "rt-dist-init"))
+
+  ;; Runs an all-reduce collective (op: "sum", "mean", or "max") on handle in-h.
+  (def rt-dist-allreduce ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (op str)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLREDUCE " (str pg-id) " " (str seq-num) " " op " " (str in-h))
+                "rt-dist-allreduce"))
+
+  ;; All-reduce of in-h into pre-allocated out-h (same dtype/numel; in-place allowed).
+  (def rt-dist-allreduce-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (op str)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLREDUCE " (str pg-id) " " (str seq-num) " " op " " (str in-h) " " (str out-h))
+                "rt-dist-allreduce-into"))
+
+  ;; Runs an all-gather collective concatenating per-rank buffers in rank order 0..W-1.
+  (def rt-dist-allgather ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLGATHER " (str pg-id) " " (str seq-num) " " (str in-h))
+                "rt-dist-allgather"))
+
+  ;; All-gather of in-h into pre-allocated out-h (world_size x in numel, same dtype).
+  (def rt-dist-allgather-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLGATHER " (str pg-id) " " (str seq-num) " " (str in-h) " " (str out-h))
+                "rt-dist-allgather-into"))
+
+  ;; Runs a reduce-scatter collective (op: "sum" or "mean") returning rank's chunk.
+  (def rt-dist-reducescatter ((sess RtSession)
+                              (pg-id i64)
+                              (seq-num i64)
+                              (op str)
+                              (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_REDUCESCATTER " (str pg-id) " " (str seq-num) " " op " " (str in-h))
+                "rt-dist-reducescatter"))
+
+  ;; Broadcasts src-rank's buffer to all ranks in the process group.
+  (def rt-dist-broadcast ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (src-rank i64)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
+                     (str src-rank) " " (str in-h))
+                "rt-dist-broadcast"))
+
+  ;; Broadcasts src-rank's buffer into pre-allocated out-h.
+  (def rt-dist-broadcast-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (src-rank i64)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
+                     (str src-rank) " " (str in-h) " " (str out-h))
+                "rt-dist-broadcast-into"))
+
+  ;; Runs an equal-split AllToAll collective across all ranks in the process group.
+  (def rt-dist-all-to-all ((sess RtSession)
+                           (pg-id i64)
+                           (seq-num i64)
+                           (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALL_TO_ALL " (str pg-id) " " (str seq-num) " " (str in-h))
+                "rt-dist-all-to-all"))
+
+  ;; Runs a variable-split AllToAllv collective across all ranks in the process group.
+  (def rt-dist-all-to-all-v ((sess RtSession)
+                             (pg-id i64)
+                             (seq-num i64)
+                             (in-h i64)
+                             (send-splits (list i64))
+                             (recv-splits (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((w (length send-splits)))
+      (if (not (fx= w (length recv-splits)))
+        (cons 'err "rt-dist-all-to-all-v: send-splits and recv-splits length mismatch")
+        (rt-rpc-i64 sess
+                    (cat "DIST_ALL_TO_ALL_V " (str pg-id) " " (str seq-num) " " (str in-h) " "
+                         (str w) " " (join-ints send-splits " ") " " (join-ints recv-splits " "))
+                    "rt-dist-all-to-all-v"))))
+
+  ;; Returns t iff tok contains whitespace or ASCII control bytes unsuitable for V1 wire framing.
+  (def- bad-wire-tok-loop ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx<= (byte tok i) 32) t)
+      ((fx= (byte tok i) 127) t)
+      (t (bad-wire-tok-loop tok (fx+ i 1) n))))
+
+  ;; Runs quantized variable-split AllToAllv (bf16/f16/int8/f32), returning (ok . (cons out-h wire-bytes)).
+  (def rt-dist-all-to-all-v-quant ((sess RtSession)
+                                   (pg-id i64)
+                                   (seq-num i64)
+                                   (in-h i64)
+                                   (quant-dtype str)
+                                   (row-dim i64)
+                                   (send-splits (list i64))
+                                   (recv-splits (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((w (length send-splits)))
+      (cond
+        ((or (fx= (len quant-dtype) 0) (bad-wire-tok-loop quant-dtype 0 (len quant-dtype)))
+         (cons 'err "rt-dist-all-to-all-v-quant: quant-dtype must be a non-empty token without whitespace or control bytes"))
+        ((not (fx= w (length recv-splits)))
+         (cons 'err "rt-dist-all-to-all-v-quant: send-splits and recv-splits length mismatch"))
+        (t
+         (rt-rpc-pair-i64 sess
+                          (cat "DIST_ALLTOALLV_QUANT " (str pg-id) " " (str seq-num) " "
+                               (str in-h) " " quant-dtype " " (str row-dim) " " (str w) " "
+                               (join-ints send-splits " ") " " (join-ints recv-splits " "))
+                          "rt-dist-all-to-all-v-quant")))))
+
+  ;; Executes an explicit ring barrier across all ranks in the process group.
+  (def rt-dist-barrier ((sess RtSession)
+                        (pg-id i64)
+                        (seq-num i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "DIST_BARRIER " (str pg-id) " " (str seq-num)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Destroys a distributed process group and closes its sockets/communicator.
+  (def rt-dist-destroy ((sess RtSession)
+                        (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "DIST_DESTROY " (str pg-id)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; M9 inference verbs: root-epoch pinning, quantization, QGEMM, paged KV pool
+  ;; ---------------------------------------------------------------------------
+
+  ;; Promotes valid live handle h to root epoch 0 so EPOCH_POP never frees it.
+  (def rt-epoch-keep! ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt-rpc sess (cat "EPOCH_KEEP " (str h)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Quantizes f32 weight matrix src-h [n, k] into packed u8 weights for scheme (q8_0 or q4_g*).
+  (def rt-quant-pack-w! ((sess RtSession)
+                         (scheme sym)
+                         (src-h i64)
+                         (n i64)
+                         (k i64)
+                         (group-size i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QUANT_PACK_W " (symbol-to-string scheme) " "
+                     (str src-h) " " (str n) " " (str k) " " (str group-size))
+                "rt-quant-pack-w!"))
+
+  ;; Extracts deterministic f32 quantization scales for f32 weight matrix src-h [n, k].
+  (def rt-quant-pack-s! ((sess RtSession)
+                         (scheme sym)
+                         (src-h i64)
+                         (n i64)
+                         (k i64)
+                         (group-size i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QUANT_PACK_S " (symbol-to-string scheme) " "
+                     (str src-h) " " (str n) " " (str k) " " (str group-size))
+                "rt-quant-pack-s!"))
+
+  ;; Computes quantized matrix multiply C = A @ dequant(QW, S)^T for mode (q8_0, q8_vnni, q4_g*).
+  (def rt-qgemm! ((sess RtSession)
+                  (mode sym)
+                  (a-h i64)
+                  (qw-h i64)
+                  (s-h i64)
+                  (m i64)
+                  (n i64)
+                  (k i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QGEMM " (symbol-to-string mode) " "
+                     (str a-h) " " (str qw-h) " " (str s-h) " "
+                     (str m) " " (str n) " " (str k))
+                "rt-qgemm!"))
+
+  ;; Allocates a zeroed root-epoch KV pool slot [num-blocks, n-kv-heads, block-size, head-dim].
+  (def rt-kv-pool-alloc! ((sess RtSession)
+                          (dtype sym)
+                          (num-blocks i64)
+                          (n-kv-heads i64)
+                          (block-size i64)
+                          (head-dim i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "KV_POOL_ALLOC " (symbol-to-string dtype) " "
+                     (str num-blocks) " " (str n-kv-heads) " "
+                     (str block-size) " " (str head-dim))
+                "rt-kv-pool-alloc!"))
+
+  ;; Atomically applies CoW block copies and ragged token scatter writes to k-pool-h and v-pool-h.
+  (def rt-kv-pool-apply! ((sess RtSession)
+                          (k-pool-h i64)
+                          (v-pool-h i64)
+                          (copy-ops-h i64)
+                          (num-copies i64)
+                          (k-new-h i64)
+                          (v-new-h i64)
+                          (slot-map-h i64)
+                          (num-tokens i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt-rpc sess
+                     (cat "KV_POOL_APPLY "
+                          (str k-pool-h) " " (str v-pool-h) " "
+                          (str copy-ops-h) " " (str num-copies) " "
+                          (str k-new-h) " " (str v-new-h) " "
+                          (str slot-map-h) " " (str num-tokens)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Runs unified ragged GQA FlashAttention-2 online softmax over paged K/V pools.
+  (def rt-paged-attn! ((sess RtSession)
+                       (q-h i64)
+                       (k-pool-h i64)
+                       (v-pool-h i64)
+                       (bt-h i64)
+                       (qlens-h i64)
+                       (seqlens-h i64)
+                       (batch i64)
+                       (n-heads i64)
+                       (n-kv-heads i64)
+                       (max-blocks i64)
+                       (causal-p bool)
+                       (scale f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rs (format-scalar-val "f32" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "PAGED_ATTN "
+                         (str q-h) " " (str k-pool-h) " " (str v-pool-h) " "
+                         (str bt-h) " " (str qlens-h) " " (str seqlens-h) " "
+                         (str batch) " " (str n-heads) " " (str n-kv-heads) " "
+                         (str max-blocks) " " (bool-flag causal-p) " " (cdr rs))
+                    "rt-paged-attn!"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-table batched embeddings (TBE) and row-wise INT8/INT4 quantized TBE
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sends an RPC returning two space-separated handles and returns (ok . (cons h1 h2)).
+  (def rt-rpc-pair-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+    (let ((r (parse-batch-handles (rt-rpc sess cmd))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (length (cdr r)) 2))
+         (cons 'err (cat ctx ": expected 2 handles in response")))
+        (t
+         (cons 'ok (cons (car (cdr r)) (car (cdr (cdr r)))))))))
+
+  ;; Runs fused multi-table batched embedding forward (T tables x B bags -> [B, T, D] f32).
+  (def rt-tbe-fwd ((sess RtSession)
+                   (weights-h i64)
+                   (row-offs-h i64)
+                   (indices-h i64)
+                   (bag-offs-h i64)
+                   (psw-opt (? i64))
+                   (batch i64)
+                   (num-tables i64)
+                   (dim i64)
+                   (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "TBE_FWD " (str weights-h) " " (str row-offs-h) " "
+                     (str indices-h) " " (str bag-offs-h) " "
+                     (if (null psw-opt) "none" (str psw-opt)) " "
+                     (str batch) " " (str num-tables) " " (str dim) " " (str mode))
+                "rt-tbe-fwd"))
+
+  ;; Runs sparse O(nnz) TBE backward + exact RowWiseAdagrad update, returning (ok . (cons w-h acc-h)).
+  (def rt-tbe-bwd-adagrad ((sess RtSession)
+                           (weights-h i64)
+                           (row-acc-h i64)
+                           (dout-h i64)
+                           (row-offs-h i64)
+                           (indices-h i64)
+                           (bag-offs-h i64)
+                           (psw-opt (? i64))
+                           (batch i64)
+                           (num-tables i64)
+                           (dim i64)
+                           (lr f64)
+                           (eps f64)
+                           (wd f64)
+                           (mode i64)
+                           (in-place-p bool)) -> (pair sym any) (!io !net !try)
+    (let* ((rlr (format-scalar-val "f64" lr))
+           (reps (format-scalar-val "f64" eps))
+           (rwd (format-scalar-val "f64" wd)))
+      (cond
+        ((eq (car rlr) 'err) rlr)
+        ((eq (car reps) 'err) reps)
+        ((eq (car rwd) 'err) rwd)
+        (t
+         (rt-rpc-pair-i64 sess
+                          (cat "TBE_BWD_ADAGRAD "
+                               (str weights-h) " " (str row-acc-h) " " (str dout-h) " "
+                               (str row-offs-h) " " (str indices-h) " " (str bag-offs-h) " "
+                               (if (null psw-opt) "none" (str psw-opt)) " "
+                               (str batch) " " (str num-tables) " " (str dim) " "
+                               (cdr rlr) " " (cdr reps) " " (cdr rwd) " "
+                               (str mode) " " (bool-flag in-place-p))
+                          "rt-tbe-bwd-adagrad")))))
+
+  ;; Quantizes f32 [rows, D] table into row-wise affine INT8/INT4, returning (ok . (cons q-data-h q-params-h)).
+  (def rt-tbe-quant-pack ((sess RtSession)
+                          (weights-h i64)
+                          (rows i64)
+                          (dim i64)
+                          (bits i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-pair-i64 sess
+                     (cat "TBE_QUANT_PACK " (str weights-h) " "
+                          (str rows) " " (str dim) " " (str bits))
+                     "rt-tbe-quant-pack"))
+
+  ;; Runs fused in-register INT8/INT4 dequantization + multi-table embedding bag forward -> [B, T, D] f32.
+  (def rt-tbe-quant-fwd ((sess RtSession)
+                         (q-data-h i64)
+                         (q-params-h i64)
+                         (row-offs-h i64)
+                         (indices-h i64)
+                         (bag-offs-h i64)
+                         (psw-opt (? i64))
+                         (batch i64)
+                         (num-tables i64)
+                         (dim i64)
+                         (bits i64)
+                         (mode i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "TBE_QUANT_FWD " (str q-data-h) " " (str q-params-h) " "
+                     (str row-offs-h) " " (str indices-h) " " (str bag-offs-h) " "
+                     (if (null psw-opt) "none" (str psw-opt)) " "
+                     (str batch) " " (str num-tables) " " (str dim) " "
+                     (str bits) " " (str mode))
+                "rt-tbe-quant-fwd"))
+
+  ;; Maps a regular file into an out-of-core RtSlot (f32/bf16/f16/u8) with zero heap copy.
+  ;; Writable maps pre-allocate via posix_fallocate and flush with msync(MS_SYNC) on close.
+  (def rt-tbe-mmap-open ((sess RtSession)
+                         (path str)
+                         (dtype str)
+                         (numel i64)
+                         (writable-p bool)) -> (pair sym any) (!io !net !try)
+    (cond
+      ((or (fx= (len path) 0) (bad-wire-tok-loop path 0 (len path)))
+       (cons 'err "rt-tbe-mmap-open: path must be a non-empty token without whitespace or control bytes"))
+      ((or (fx= (len dtype) 0) (bad-wire-tok-loop dtype 0 (len dtype)))
+       (cons 'err "rt-tbe-mmap-open: dtype must be a non-empty token without whitespace or control bytes"))
+      (t
+       (rt-rpc-i64 sess
+                   (cat "TBE_MMAP_OPEN " path " " dtype " " (str numel) " "
+                        (if writable-p "writable=1" "writable=0"))
+                   "rt-tbe-mmap-open")))))

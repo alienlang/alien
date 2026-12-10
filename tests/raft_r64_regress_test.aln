@@ -1,0 +1,741 @@
+;;; Opus-1 R64 Raft regressions and an independent chaos oracle for raft.
+;;; 1. A lagging non-member's frozen election clock must not keep a dead leader's lease alive forever
+;;;    (permanent Pre-Vote deadlock after a membership change and one crash).
+;;; 2. A seeded Jepsen-style campaign whose disks are rebuilt ONLY from the returned PersistActions (the host
+;;;    contract), restarting crashed nodes from those disks, with independent vote, leader, commit, snapshot and
+;;;    ReadIndex oracles, old-message replay, reordering, drops, duplicates, partitions, membership changes,
+;;;    transfers and compaction, plus post-heal liveness for the Pre-Vote profiles.
+;;; Pure (--strict-types --caps none).
+(import result :as r)
+(import raft_log :as rl)
+(import raft :as rf)
+
+;; ---------------------------------------------------------------------------
+;; Deterministic FIFO router for the scripted regressions
+;; ---------------------------------------------------------------------------
+
+;; Router state: nodes, crashed IDs, blocked directed links, and the FIFO wire.
+(struct Net (nodes (map i64 rf/RaftNode)) (down (list i64)) (blocked (list i64)) (q (list rl/RaftRpc)))
+
+;; Encodes a directed link as one integer.
+(def- link-key ((from i64) (to i64)) -> i64 (fxor (fxshl from 16) to))
+
+;; True when id appears in xs.
+(def- has-id ((xs (list i64)) (id i64)) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) id) t) (t (has-id (cdr xs) id))))
+
+;; Steps node id with input when it is up, appending its outbound RPCs to the wire.
+(def- step ((net Net) (id i64) (input rf/RaftInput)) -> Net
+  (if (has-id (net-down net) id) net
+    (bind ((n2 rf/RaftNode) (rpcs (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step (get (net-nodes net) id) input)
+      (make-net (put (net-nodes net) id n2) (net-down net) (net-blocked net) (append (net-q net) rpcs)))))
+
+;; Delivers queued RPCs in FIFO order (new RPCs join the tail) until the wire is empty or the budget runs out.
+(def- drain ((net Net) (budget i64)) -> Net
+  (if (or (null (net-q net)) (fx<= budget 0)) net
+    (let* ((rpc (car (net-q net))) (rest (make-net (net-nodes net) (net-down net) (net-blocked net) (cdr (net-q net))))
+           (to (rl/raftrpc-to rpc)))
+      (if (or (has-id (net-blocked net) (link-key (rl/raftrpc-from rpc) to)) (not (has (net-nodes net) to)))
+        (drain rest (fx- budget 1))
+        (drain (step rest to (rf/InRpc rpc)) (fx- budget 1))))))
+
+;; Ticks every node once in ascending ID order.
+(def- tick-ids ((net Net) (ids (list i64))) -> Net
+  (if (null ids) net (tick-ids (step net (car ids) (rf/InTick)) (cdr ids))))
+
+;; Runs k rounds of (tick everyone, then drain the wire).
+(def- rounds ((net Net) (ids (list i64)) (k i64)) -> Net
+  (if (fx<= k 0) net (rounds (drain (tick-ids net ids) 10000) ids (fx- k 1))))
+
+;; Returns the live leader with the highest term among ids, or 0.
+(def- leader-of ((net Net) (ids (list i64)) (best i64) (best-term i64)) -> i64
+  (if (null ids) best
+    (let* ((id (car ids)) (n (get (net-nodes net) id)))
+      (if (and (not (has-id (net-down net) id)) (rf/raft-is-leader-p n) (fx> (rf/raftnode-current-term n) best-term))
+        (leader-of net (cdr ids) id (rf/raftnode-current-term n))
+        (leader-of net (cdr ids) best best-term)))))
+
+;; Runs rounds until some live node in ids leads or the budget expires.
+(def- until-leader ((net Net) (ids (list i64)) (k i64)) -> Net
+  (if (or (fx<= k 0) (fx> (leader-of net ids 0 -1) 0)) net (until-leader (rounds net ids 1) ids (fx- k 1))))
+
+;; Runs rounds until node id's commit index reaches target or the budget expires.
+(def- until-commit ((net Net) (ids (list i64)) (id i64) (target i64) (k i64)) -> Net
+  (if (or (fx<= k 0) (fx>= (rf/raftnode-commit-index (get (net-nodes net) id)) target)) net
+    (until-commit (rounds net ids 1) ids id target (fx- k 1))))
+
+;; Builds node id with the given initial peer list under cfg.
+(def- mk ((id i64) (peers (list i64)) (cfg rf/RaftConfig)) -> rf/RaftNode
+  (match (rf/raft-new id peers cfg (fx* id 7919)) ((r/Ok n) n) ((r/Err e) (error e))))
+
+;; Ticks a standalone node k times, discarding its outputs.
+(def- tick-node ((n rf/RaftNode) (k i64)) -> rf/RaftNode
+  (if (fx<= k 0) n
+    (bind ((n2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InTick))
+      (tick-node n2 (fx- k 1)))))
+
+;; A non-member must still age its election clock (capped at its timeout) so a stale leader lease expires.
+(def- test-non-member-clock () -> bool
+  (let* ((cfg (rf/raft-default-config)) (n0 (mk 4 (list 1 2 3) cfg))
+         (beat (rl/make-raftrpc 1 4 (rl/BodyAppendReq (rl/make-appendreq 1 1 0 0 0 1 nil)))))
+    (bind ((n1 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc beat))
+      (let ((n2 (tick-node n1 100)))
+        (and (fx= (rf/raftnode-leader-id n1) 1) (fx= (rf/raftnode-election-elapsed n1) 0)
+             (fx= (rf/raftnode-election-elapsed n2) (rf/raftnode-election-timeout n2))
+             (equal (rf/raft-role-str (rf/raftnode-role n2)) "follower"))))))
+
+;; Leader L commits AddNode(4) with {1,2,3} while node 4 only sees L's probes (its replies are lost), then L
+;; crashes. The surviving 3 of 4 members must elect a leader and commit; before the fix node 4's frozen clock
+;; kept L's lease alive forever, so every Pre-Vote was refused and the cluster deadlocked.
+(def- test-lagging-new-member-prevote () -> bool
+  (let* ((cfg (rf/raft-default-config)) (ids (list 1 2 3 4))
+         (nodes (put (put (put (put (map) 1 (mk 1 (list 1 2 3) cfg)) 2 (mk 2 (list 1 2 3) cfg)) 3 (mk 3 (list 1 2 3) cfg))
+                  4 (mk 4 (list 1 2 3) cfg)))
+         (net0 (until-leader (make-net nodes nil nil nil) ids 200)) (l (leader-of net0 ids 0 -1))
+         (net1 (until-commit net0 ids l (rf/raftnode-noop-index (get (net-nodes net0) l)) 50))
+         (net2 (step (make-net (net-nodes net1) (net-down net1) (list (link-key 4 l)) (net-q net1)) l
+                 (rf/InProposeConfChange (rl/make-confchange (rl/ConfAddNode) 4))))
+         (conf-idx (rf/raft-last-index (get (net-nodes net2) l)))
+         (net3 (until-commit net2 ids l conf-idx 50)) (n4 (get (net-nodes net3) 4))
+         (old-term (rf/raftnode-current-term (get (net-nodes net3) l)))
+         (net4 (until-leader (make-net (net-nodes net3) (list l) nil nil) ids 300)) (l2 (leader-of net4 ids 0 -1)))
+    (and (fx> l 0) (fx>= (rf/raftnode-commit-index (get (net-nodes net3) l)) conf-idx)
+         (fx= (rf/raftnode-leader-id n4) l) (fx= (rf/raft-last-index n4) 0) (not (has-id (rf/raftnode-peers n4) 4))
+         (fx> l2 0) (not (fx= l2 l)) (fx> (rf/raftnode-current-term (get (net-nodes net4) l2)) old-term)
+         (let* ((net5 (step net4 l2 (rf/InPropose "after-crash")))
+                (want (rf/raft-last-index (get (net-nodes net5) l2)))
+                (net6 (until-commit net5 ids l2 want 100)) (n4b (get (net-nodes net6) 4)))
+           (and (fx>= (rf/raftnode-commit-index (get (net-nodes net6) l2)) want)
+                (fx>= (rf/raft-last-index n4b) want) (has-id (rf/raftnode-peers n4b) 4))))))
+
+;; ---------------------------------------------------------------------------
+;; raft-restart state validation
+;; ---------------------------------------------------------------------------
+
+;; True when raft-restart refuses the given log with term and voted-for (it must return Err, never raise).
+(def- restart-refused-p ((lg rl/RaftLog) (term i64) (vf i64)) -> bool
+  (match (rf/raft-restart (rl/make-persistentstate 1 term vf lg) (rf/raft-default-config) 3) ((r/Ok _) nil) ((r/Err _) t)))
+
+;; Builds a log with the given snapshot point, peers and entry list (count taken from cnt).
+(def- mk-log ((si i64) (stm i64) (peers (list i64)) (es (list rl/LogEntry)) (cnt i64)) -> rl/RaftLog
+  (rl/make-raftlog si stm "" peers (pvec-from es (pvec-empty)) cnt))
+
+;; Pushes list elements onto a pvec in order.
+(def- pvec-from ((es (list rl/LogEntry)) (pv (pvec rl/LogEntry))) -> (pvec rl/LogEntry)
+  (if (null es) pv (pvec-from (cdr es) (pvec-push pv (car es)))))
+
+;; Proposes k commands on a standalone leader.
+(def- propose-n ((n rf/RaftNode) (k i64)) -> rf/RaftNode
+  (if (fx<= k 0) n
+    (bind ((n2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InPropose (cat "p" (str k))))
+      (propose-n n2 (fx- k 1)))))
+
+;; Inconsistent persisted logs are refused instead of raising (count past the stored entries used to hit a
+;; pvec-ref bounds trap) or being accepted (wrong indices, terms above the current term, empty peers). A log the
+;; engine itself grew past max-entries (no compaction yet) must still restart: it used to be refused, leaving the
+;; crashed node unable to rejoin.
+(def- test-restart-validation () -> bool
+  (let* ((e (lambda ((tm i64) (idx i64)) -> rl/LogEntry (rl/make-logentry tm idx (rl/EntryNormal) "x")))
+         (one (list (e 1 1))) (lim (rl/make-raftlimits 4 100 100 300 10000 3 16))
+         (cfg (rf/make-raftconfig 6 12 2 4 t t lim)) (n0 (tick-node (mk 1 (list 1) cfg) 30)) (n1 (propose-n n0 10))
+         (st (rf/raft-extract-state n1)))
+    (and (restart-refused-p (mk-log 0 0 (list 1) one 3) 1 1) (restart-refused-p (mk-log 0 0 nil nil 0) 1 1)
+         (restart-refused-p (mk-log 0 0 (list 1) (list (e 9 1)) 1) 1 1) (restart-refused-p (mk-log 0 0 (list 1) (list (e 1 7)) 1) 1 1)
+         (restart-refused-p (mk-log 0 0 (list 1) (list (e 2 1) (e 1 2)) 2) 2 1)
+         (restart-refused-p (mk-log 5 3 (list 1) (list (e 2 6)) 1) 3 1)
+         (match (rl/raft-encode-state (rl/make-persistentstate 1 1 1 (mk-log 0 0 (list 1) one 3)) (rl/raft-default-limits))
+           ((r/Ok _) nil) ((r/Err _) t))
+         (not (restart-refused-p (mk-log 5 3 (list 1 2 3) (list (e 3 6) (e 4 7)) 2) 4 1))
+         (rf/raft-is-leader-p n0) (fx= (rf/raft-last-index n1) 11) (fx= (rf/raftnode-commit-index n1) 11)
+         (match (rf/raft-restart st cfg 5)
+           ((r/Err _) nil)
+           ((r/Ok n2) (let ((n3 (tick-node n2 30))) (and (rf/raft-is-leader-p n3) (fx= (rf/raftnode-commit-index n3) 12))))))))
+
+;; ---------------------------------------------------------------------------
+;; Chaos campaign: disks rebuilt only from PersistActions
+;; ---------------------------------------------------------------------------
+
+;; Advances the campaign's 48-bit LCG.
+(def- rng ((s i64)) -> i64 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+
+;; Draws an integer in [0, n) from PRNG state s.
+(def- pick ((s i64) (n i64)) -> i64 (if (fx<= n 1) 0 (fxmod (fxshr s 16) n)))
+
+;; Durable state as the host would hold it after applying every PersistAction literally.
+(struct Disk (term i64) (vf i64) (si i64) (st i64) (sd str) (sp (list i64)) (ents (map i64 rl/LogEntry)) (last i64)
+  (bad str))
+
+;; Records the first contract breach observed while replaying actions.
+(def- mark-bad ((d Disk) (msg str)) -> Disk (if (fx> (len (disk-bad d)) 0) d (disk-with-bad d msg)))
+
+;; Deletes entries [lo, hi] from the disk map.
+(def- del-range ((m (map i64 rl/LogEntry)) (lo i64) (hi i64)) -> (map i64 rl/LogEntry)
+  (if (fx> lo hi) m (del-range (del m lo) (fx+ lo 1) hi)))
+
+;; PersistAppend must extend the disk log contiguously.
+(def- disk-append ((d Disk) (es (list rl/LogEntry))) -> Disk
+  (if (null es) d
+    (let* ((e (car es)) (i (rl/logentry-index e)))
+      (if (not (fx= i (fx+ (disk-last d) 1)))
+        (mark-bad d (cat "PersistAppend gap at " (str i) " after " (str (disk-last d))))
+        (disk-append (disk-with-last (disk-with-ents d (put (disk-ents d) i e)) i) (cdr es))))))
+
+;; PersistTruncate deletes the suffix from index from; truncating into the snapshot is a contract breach.
+(def- disk-truncate ((d Disk) (from i64)) -> Disk
+  (cond ((fx<= from (disk-si d)) (mark-bad d (cat "PersistTruncate below snapshot " (str from))))
+        ((fx> from (disk-last d)) d)
+        (t (disk-with-last (disk-with-ents d (del-range (disk-ents d) from (disk-last d))) (fx- from 1)))))
+
+;; PersistSnapshot keeps the suffix only when the disk holds the snapshot entry with the same term (README contract).
+(def- disk-snapshot ((d Disk) (idx i64) (tm i64) (data str) (ps (list i64))) -> Disk
+  (cond ((fx<= idx (disk-si d)) d)
+        ((and (has (disk-ents d) idx) (fx= (rl/logentry-term (get (disk-ents d) idx)) tm))
+         (make-disk (disk-term d) (disk-vf d) idx tm data ps (del-range (disk-ents d) (fx+ (disk-si d) 1) idx) (disk-last d)
+           (disk-bad d)))
+        (t (make-disk (disk-term d) (disk-vf d) idx tm data ps (map) idx (disk-bad d)))))
+
+;; Applies one step's PersistActions in order; mutant drops every term update to prove the oracle is live.
+(def- apply-pers ((d Disk) (ps (list rf/PersistAction)) (mutant bool)) -> Disk
+  (if (null ps) d
+    (apply-pers
+      (match (car ps)
+        ((rf/PersistHardState tm v) (disk-with-vf (if mutant d (disk-with-term d tm)) v))
+        ((rf/PersistAppend es) (disk-append d es))
+        ((rf/PersistTruncate from) (disk-truncate d from))
+        ((rf/PersistSnapshot idx tm data peers) (disk-snapshot d idx tm data peers)))
+      (cdr ps) mutant)))
+
+;; Compares every uncompacted disk entry with the engine log.
+(def- ents-match ((d Disk) (lg rl/RaftLog) (i i64)) -> str
+  (if (fx> i (disk-last d)) ""
+    (match (rl/raft-log-entry lg i)
+      ((r/None) (cat "engine lacks entry " (str i)))
+      ((r/Some e)
+       (if (and (has (disk-ents d) i) (rl/raft-entry-eq-p e (get (disk-ents d) i))) (ents-match d lg (fx+ i 1))
+         (cat "entry differs at " (str i)))))))
+
+;; Returns "" when the replayed disk equals the engine's durable state (entries only when full is set).
+(def- disk-diff ((d Disk) (nd rf/RaftNode) (full bool)) -> str
+  (let ((lg (rf/raftnode-log nd)))
+    (cond ((fx> (len (disk-bad d)) 0) (disk-bad d))
+          ((not (fx= (disk-term d) (rf/raftnode-current-term nd))) "current-term")
+          ((not (fx= (disk-vf d) (rf/raftnode-voted-for nd))) "voted-for")
+          ((not (fx= (disk-si d) (rl/raftlog-snap-index lg))) "snapshot index")
+          ((not (fx= (disk-st d) (rl/raftlog-snap-term lg))) "snapshot term")
+          ((not (fx= (disk-last d) (rl/raft-log-last-index lg))) "last index")
+          ((not full) "")
+          ((not (equal (disk-sd d) (rl/raftlog-snap-data lg))) "snapshot data")
+          ((not (equal (disk-sp d) (rl/raftlog-snap-peers lg))) "snapshot peers")
+          (t (ents-match d lg (fx+ (disk-si d) 1))))))
+
+;; Collects disk entries (si, last] into a fresh pvec.
+(def- collect-ents ((d Disk) (i i64) (pv (pvec rl/LogEntry))) -> (pvec rl/LogEntry)
+  (if (fx> i (disk-last d)) pv (collect-ents d (fx+ i 1) (pvec-push pv (get (disk-ents d) i)))))
+
+;; Converts the disk into the PersistentState a restarting host would hand to raft-restart.
+(def- disk-state ((d Disk) (id i64)) -> rl/PersistentState
+  (rl/make-persistentstate id (disk-term d) (disk-vf d)
+    (rl/make-raftlog (disk-si d) (disk-st d) (disk-sd d) (disk-sp d) (collect-ents d (fx+ (disk-si d) 1) (pvec-empty))
+      (fx- (disk-last d) (disk-si d)))))
+
+;; One server: liveness flag, engine state, replayed disk, applied index and state-machine hash.
+(struct Slot (alive bool) (node rf/RaftNode) (disk Disk) (applied i64) (hash i64))
+
+;; One in-flight RPC with its delivery tick.
+(struct Msg (time i64) (rpc rl/RaftRpc))
+
+;; Fault and workload rates (per mille for faults and actions, percent for drop and dup).
+(struct Opts (n i64) (spares i64) (drop i64) (dup i64) (lat i64) (replay i64) (crash i64) (part i64) (conf i64)
+  (xfer i64) (compact i64) (prevote bool) (cq bool) (mutant bool))
+
+;; Whole simulation: network, history ring for replays, oracles and counters.
+(struct Sim (now i64) (rng i64) (ids (list i64)) (slots (map i64 Slot)) (net (list Msg)) (hist (vec rl/RaftRpc)) (hn i64)
+  (blocked (map i64 bool)) (votes (map i64 i64)) (leaders (map i64 i64)) (committed (map i64 rl/LogEntry))
+  (cterm (map i64 i64)) (hashes (map i64 i64)) (maxc i64) (floors (map i64 i64)) (viol str) (cfg rf/RaftConfig)
+  (opts Opts) (stats (vec i64)))
+
+;; Stats slot: distinct committed entries.
+(def- st-commits () -> i64 0)
+
+;; Stats slot: injected crashes.
+(def- st-crashes () -> i64 1)
+
+;; Stats slot: snapshots installed through ReadySnapshot.
+(def- st-snaps () -> i64 2)
+
+;; Stats slot: ReadIndex requests confirmed.
+(def- st-reads () -> i64 3)
+
+;; Stats slot: stale RPCs re-delivered from the replay ring.
+(def- st-replays () -> i64 4)
+
+;; Stats slot: membership-change proposals.
+(def- st-confs () -> i64 5)
+
+;; Stats slot: distinct leaders observed (one per term).
+(def- st-elections () -> i64 6)
+
+;; Increments one counter.
+(def- bump ((s Sim) (k i64)) -> Sim
+  (let ((v (sim-stats s))) (sim-with-stats s (put v k (fx+ 1 (at v k))))))
+
+;; Records the first oracle violation with its tick.
+(def- violate ((s Sim) (msg str)) -> Sim
+  (if (fx> (len (sim-viol s)) 0) s (sim-with-viol s (cat "t=" (str (sim-now s)) " " msg))))
+
+;; Advances the simulation PRNG.
+(def- next-r ((s Sim)) -> Sim (sim-with-rng s (rng (sim-rng s))))
+
+;; Draws from the simulation PRNG without advancing it.
+(def- rpick ((s Sim) (n i64)) -> i64 (pick (sim-rng s) n))
+
+;; FNV-1a step over a 32-bit word.
+(def- fnv ((h i64) (v i64)) -> i64 (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295))
+
+;; FNV-1a fold over a string.
+(def- fnv-str ((h i64) (s str) (i i64)) -> i64 (if (fx= i (len s)) h (fnv-str (fnv h (byte s i)) s (fx+ i 1))))
+
+;; State-machine digest after applying one entry.
+(def- ent-hash ((h i64) (e rl/LogEntry)) -> i64
+  (fnv-str (fnv (fnv h (rl/logentry-index e)) (rl/logentry-term e)) (rl/logentry-data e) 0))
+
+;; Parses decimal digits at i.
+(def- parse-num ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc
+    (parse-num s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Extracts the digest from a "S:<idx>:<hash>" snapshot payload.
+(def- snap-hash ((s str)) -> i64
+  (let ((p (string-find s ":" 2))) (if (fx< p 0) -1 (parse-num s (fx+ p 1) 0))))
+
+;; A granted vote must never go to two candidates in one term (survives restarts only if votedFor persisted).
+(def- check-vote ((s Sim) (rpc rl/RaftRpc)) -> Sim
+  (match (rl/raftrpc-body rpc)
+    ((rl/BodyVoteResp v)
+     (if (not (rl/voteresp-vote-granted v)) s
+       (let* ((k (fxor (fxshl (rl/voteresp-term v) 16) (rl/raftrpc-from rpc))) (prev (get-or (sim-votes s) k 0)))
+         (cond ((fx= prev 0) (sim-with-votes s (put (sim-votes s) k (rl/raftrpc-to rpc))))
+               ((fx= prev (rl/raftrpc-to rpc)) s)
+               (t (violate s (cat "double vote by " (str (rl/raftrpc-from rpc)) " in term " (str (rl/voteresp-term v)))))))))
+    (_ s)))
+
+;; Enqueues RPCs with partitions, drops, duplicates and latency, remembering each in the replay ring.
+(def- enqueue ((s Sim) (rpcs (list rl/RaftRpc))) -> Sim
+  (if (null rpcs) s
+    (let* ((rpc (car rpcs)) (o (sim-opts s)) (h (sim-hist s)) (n (sim-hn s))
+           (s1 (sim-with-hn (sim-with-hist (check-vote (next-r s) rpc) (put h (fxmod n (len h)) rpc)) (fx+ n 1)))
+           (blocked (has (sim-blocked s1) (link-key (rl/raftrpc-from rpc) (rl/raftrpc-to rpc))))
+           (drop (or blocked (fx< (rpick s1 100) (opts-drop o)))) (s2 (next-r s1))
+           (lat (fx+ 1 (rpick s2 (opts-lat o)))) (s3 (next-r s2)) (dup (fx< (rpick s3 100) (opts-dup o))) (s4 (next-r s3))
+           (lat2 (fx+ 1 (rpick s4 (fx* 3 (opts-lat o)))))
+           (net1 (if drop (sim-net s4) (cons (make-msg (fx+ (sim-now s4) lat) rpc) (sim-net s4))))
+           (net2 (if (and dup (not blocked)) (cons (make-msg (fx+ (sim-now s4) lat2) rpc) net1) net1)))
+      (enqueue (next-r (sim-with-net s4 net2)) (cdr rpcs)))))
+
+;; Applies one ReadyCommit: in-order apply, agreement, and identical state hashes on every node.
+(def- on-commit ((s Sim) (id i64) (sl Slot) (term i64) (e rl/LogEntry)) -> Sim
+  (let* ((i (rl/logentry-index e)) (cm (sim-committed s)) (h (ent-hash (slot-hash sl) e)) (hs (sim-hashes s)))
+    (cond ((not (fx= i (fx+ (slot-applied sl) 1))) (violate s (cat "non-sequential apply " (str i) " on " (str id))))
+          ((and (has cm i) (not (rl/raft-entry-eq-p (get cm i) e))) (violate s (cat "conflicting commit at " (str i))))
+          ((and (has hs i) (not (fx= (get hs i) h))) (violate s (cat "state hash diverged at " (str i))))
+          (t (let* ((s1 (if (has cm i) s
+                          (bump (sim-with-cterm (sim-with-committed (sim-with-hashes s (put hs i h)) (put cm i e))
+                                  (put (sim-cterm s) i term))
+                            (st-commits))))
+                    (s2 (if (fx> i (sim-maxc s1)) (sim-with-maxc s1 i) s1)))
+               (sim-with-slots s2 (put (sim-slots s2) id (slot-with-hash (slot-with-applied sl i) h))))))))
+
+;; Applies one ReadySnapshot: never regresses, and its payload digest matches the canonical state at its index.
+(def- on-snapshot ((s Sim) (id i64) (sl Slot) (idx i64) (stm i64) (data str)) -> Sim
+  (let ((h (snap-hash data)) (hs (sim-hashes s)))
+    (cond ((fx<= idx (slot-applied sl)) (violate s (cat "snapshot regresses applied index on " (str id))))
+          ((and (has hs idx) (not (fx= (get hs idx) h))) (violate s (cat "snapshot content diverged at " (str idx))))
+          ((and (has (sim-committed s) idx) (not (fx= stm (rl/logentry-term (get (sim-committed s) idx)))))
+           (violate s (cat "snapshot term mismatch at " (str idx))))
+          (t (bump (sim-with-slots s (put (sim-slots s) id (slot-with-hash (slot-with-applied sl idx) h))) (st-snaps))))))
+
+;; Feeds ReadyItems to the commit, snapshot and ReadIndex oracles.
+(def- ready ((s Sim) (id i64) (term i64) (items (list rf/ReadyItem))) -> Sim
+  (if (or (null items) (fx> (len (sim-viol s)) 0)) s
+    (let ((sl (get (sim-slots s) id)))
+      (ready
+        (match (car items)
+          ((rf/ReadyCommit e) (on-commit s id sl term e))
+          ((rf/ReadySnapshot idx stm data _ps) (on-snapshot s id sl idx stm data))
+          ((rf/ReadyReadIndex rid idx)
+           (let ((fl (get-or (sim-floors s) rid -1)))
+             (cond ((fx< fl 0) (violate s (cat "unknown or duplicate read " (str rid))))
+                   ((fx< idx fl) (violate s (cat "stale read " (str rid) ": index " (str idx) " < floor " (str fl))))
+                   (t (bump (sim-with-floors s (del (sim-floors s) rid)) (st-reads))))))
+          ((rf/ReadyReadRejected rid _r) (sim-with-floors s (del (sim-floors s) rid)))
+          (_ s))
+        id term (cdr items)))))
+
+;; Leader Completeness: a new leader holds every entry committed in an earlier term.
+(def- complete-loop ((s Sim) (nd rf/RaftNode) (i i64)) -> str
+  (if (fx> i (sim-maxc s)) ""
+    (let* ((lg (rf/raftnode-log nd)) (si (rl/raftlog-snap-index lg)) (cm (sim-committed s)))
+      (cond ((or (not (has cm i)) (fx>= (get (sim-cterm s) i) (rf/raftnode-current-term nd)) (fx< i si))
+             (complete-loop s nd (fx+ i 1)))
+            ((fx= i si)
+             (if (fx= (rl/raftlog-snap-term lg) (rl/logentry-term (get cm i))) (complete-loop s nd (fx+ i 1))
+               (cat "snapshot term at " (str i))))
+            (t (match (rl/raft-log-entry lg i)
+                 ((r/None) (cat "missing committed " (str i)))
+                 ((r/Some e) (if (rl/raft-entry-eq-p e (get cm i)) (complete-loop s nd (fx+ i 1)) (cat "divergent committed " (str i))))))))))
+
+;; Election Safety plus Leader Completeness for every newly observed leader.
+(def- leader-checks ((s Sim) (id i64) (nd rf/RaftNode)) -> Sim
+  (if (not (rf/raft-is-leader-p nd)) s
+    (let* ((tt (rf/raftnode-current-term nd)) (prev (get-or (sim-leaders s) tt 0)))
+      (cond ((and (fx> prev 0) (not (fx= prev id))) (violate s (cat "two leaders in term " (str tt))))
+            ((fx= prev 0)
+             (let ((err (complete-loop s nd 1)))
+               (if (fx> (len err) 0) (violate s (cat "leader completeness: " err))
+                 (bump (sim-with-leaders s (put (sim-leaders s) tt id)) (st-elections)))))
+            (t s)))))
+
+;; Steps one live node, replays its PersistActions onto its disk, and runs every oracle.
+(def- step-node ((s Sim) (id i64) (input rf/RaftInput)) -> Sim
+  (let ((sl (get (sim-slots s) id)))
+    (if (or (not (slot-alive sl)) (fx> (len (sim-viol s)) 0)) s
+      (let ((nd (slot-node sl)))
+        (bind ((nd2 rf/RaftNode) (rpcs (list rl/RaftRpc)) (items (list rf/ReadyItem)) (pers (list rf/PersistAction)))
+          (rf/raft-step nd input)
+          (let* ((d2 (apply-pers (slot-disk sl) pers (opts-mutant (sim-opts s))))
+                 (full (or (pairp pers) (not (fx= (rf/raft-last-index nd) (rf/raft-last-index nd2)))
+                           (not (fx= (rf/raft-last-term nd) (rf/raft-last-term nd2)))))
+                 (diff (disk-diff d2 nd2 full))
+                 (s1 (sim-with-slots s (put (sim-slots s) id (slot-with-disk (slot-with-node sl nd2) d2))))
+                 (s2 (if (fx> (len diff) 0) (violate s1 (cat "persist mismatch on " (str id) ": " diff)) s1)))
+            (enqueue (leader-checks (ready s2 id (rf/raftnode-current-term nd2) items) id nd2) rpcs)))))))
+
+;; Splits the wire into due and future messages.
+(def- split-due ((ms (list Msg)) (now i64) (due (list Msg)) (rest (list Msg))) -> (pair (list Msg) (list Msg))
+  (cond ((null ms) (cons due rest))
+        ((fx<= (msg-time (car ms)) now) (split-due (cdr ms) now (cons (car ms) due) rest))
+        (t (split-due (cdr ms) now due (cons (car ms) rest)))))
+
+;; Removes the k-th message from xs.
+(def- take-nth ((xs (list Msg)) (k i64) (acc (list Msg))) -> (pair Msg (list Msg))
+  (if (fx= k 0) (cons (car xs) (append (reverse acc) (cdr xs))) (take-nth (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Delivers due messages in a random order (reordering within a tick).
+(def- deliver-list ((s Sim) (due (list Msg))) -> Sim
+  (if (or (null due) (fx> (len (sim-viol s)) 0)) s
+    (let* ((pr (take-nth due (rpick s (len due)) nil)) (m (car pr)))
+      (deliver-list (step-node (next-r s) (rl/raftrpc-to (msg-rpc m)) (rf/InRpc (msg-rpc m))) (cdr pr)))))
+
+;; Delivers every message due at the current tick.
+(def- deliver ((s Sim)) -> Sim
+  (let ((pr (split-due (sim-net s) (sim-now s) nil nil))) (deliver-list (sim-with-net s (cdr pr)) (car pr))))
+
+;; Ticks every node once.
+(def- tick-all ((s Sim) (ids (list i64))) -> Sim
+  (if (null ids) s (tick-all (step-node s (car ids) (rf/InTick)) (cdr ids))))
+
+;; Picks the live leader with the highest term, or 0.
+(def- best-leader ((s Sim) (ids (list i64)) (best i64) (bt i64)) -> i64
+  (if (null ids) best
+    (let* ((sl (get (sim-slots s) (car ids))) (nd (slot-node sl)) (tt (rf/raftnode-current-term nd)))
+      (if (and (slot-alive sl) (rf/raft-is-leader-p nd) (fx> tt bt)) (best-leader s (cdr ids) (car ids) tt)
+        (best-leader s (cdr ids) best bt)))))
+
+;; Crashes a node; its replayed disk must already equal the engine's durable state.
+(def- crash ((s Sim) (id i64)) -> Sim
+  (let ((sl (get (sim-slots s) id)))
+    (if (not (slot-alive sl)) s
+      (let* ((diff (disk-diff (slot-disk sl) (slot-node sl) t))
+             (s1 (if (fx> (len diff) 0) (violate s (cat "persist mismatch at crash of " (str id) ": " diff)) s)))
+        (bump (sim-with-slots s1 (put (sim-slots s1) id (slot-with-alive sl nil))) (st-crashes))))))
+
+;; Restarts a crashed node from its replayed disk, as a host would.
+(def- restart ((s Sim) (id i64)) -> Sim
+  (let ((sl (get (sim-slots s) id)))
+    (if (slot-alive sl) s
+      (match (rf/raft-restart (disk-state (slot-disk sl) id) (sim-cfg s) (sim-rng s))
+        ((r/Err e) (violate s (cat "restart failed: " e)))
+        ((r/Ok nd)
+         (let* ((lg (rf/raftnode-log nd)) (si (rl/raftlog-snap-index lg))
+                (h (if (fx> si 0) (snap-hash (rl/raftlog-snap-data lg)) 2166136261)))
+           (next-r (sim-with-slots s (put (sim-slots s) id (make-slot t nd (slot-disk sl) si h))))))))))
+
+;; Elements of xs not present in the sorted peer list ps.
+(def- not-in ((xs (list i64)) (ps (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc)) ((rl/raft-peers-contains ps (car xs)) (not-in (cdr xs) ps acc))
+        (t (not-in (cdr xs) ps (cons (car xs) acc)))))
+
+;; Blocks a -> every b (and b -> a when sym).
+(def- block-one ((b (map i64 bool)) (a i64) (bs (list i64)) (sym bool)) -> (map i64 bool)
+  (if (null bs) b
+    (block-one (let ((b1 (put b (link-key a (car bs)) t))) (if sym (put b1 (link-key (car bs) a) t) b1)) a (cdr bs) sym)))
+
+;; Blocks every pair across two groups.
+(def- block-pairs ((b (map i64 bool)) (as (list i64)) (bs (list i64)) (sym bool)) -> (map i64 bool)
+  (if (null as) b (block-pairs (block-one b (car as) bs sym) (cdr as) bs sym)))
+
+;; Splits ids into two groups by the bits of mask.
+(def- split-ids ((ids (list i64)) (mask i64) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+  (cond ((null ids) (cons a b))
+        ((fx= (fxand mask 1) 1) (split-ids (cdr ids) (fxshr mask 1) (cons (car ids) a) b))
+        (t (split-ids (cdr ids) (fxshr mask 1) a (cons (car ids) b)))))
+
+;; Injects at most one crash, restart, partition or heal.
+(def- fault ((s Sim)) -> Sim
+  (let* ((o (sim-opts s)) (ids (sim-ids s)) (n (len ids)) (k (rpick s 1000)) (s1 (next-r s)) (v (nth (rpick s1 n) ids))
+         (s2 (next-r s1)) (c (opts-crash o)) (p (opts-part o)))
+    (cond ((fx< k c) (crash s2 v))
+          ((fx< k (fx* 2 c)) (restart s2 v))
+          ((fx< k (fx+ (fx* 2 c) p))
+           (let ((pr (split-ids ids (rpick s2 (fxshl 1 n)) nil nil)))
+             (sim-with-blocked (next-r s2) (block-pairs (map) (car pr) (cdr pr) (fx= (rpick s2 2) 0)))))
+          ((fx< k (fx+ (fx* 2 c) (fx* 2 p))) (sim-with-blocked s2 (map)))
+          (t s2))))
+
+;; Re-delivers one random old RPC from the replay ring (arbitrarily stale duplicates).
+(def- replay ((s Sim)) -> Sim
+  (if (or (fx= (sim-hn s) 0) (fx>= (rpick s 1000) (opts-replay (sim-opts s)))) s
+    (let* ((s1 (next-r s)) (lim (if (fx< (sim-hn s1) (len (sim-hist s1))) (sim-hn s1) (len (sim-hist s1))))
+           (rpc (at (sim-hist s1) (rpick s1 lim))))
+      (bump (sim-with-net (next-r s1) (cons (make-msg (fx+ (sim-now s1) 1) rpc) (sim-net s1))) (st-replays)))))
+
+;; One client action: proposal, ReadIndex, membership change or leader transfer.
+(def- workload ((s Sim) (tick i64)) -> Sim
+  (let* ((o (sim-opts s)) (ldr (best-leader s (sim-ids s) 0 -1)) (ids (sim-ids s)) (n (len ids)) (k (rpick s 1000))
+         (s1 (next-r s)) (any (nth (rpick s1 n) ids)))
+    (cond
+      ((fx< k 150) (step-node s1 (if (and (fx> ldr 0) (fx< (rpick s1 10) 8)) ldr any) (rf/InPropose (cat "c" (str tick)))))
+      ((fx< k 260)
+       (let ((rid (fx+ (fx* tick 1000) k)))
+         (step-node (sim-with-floors (next-r s1) (put (sim-floors s1) rid (sim-maxc s1)))
+           (if (and (fx> ldr 0) (fx< (rpick s1 10) 7)) ldr any) (rf/InReadIndex rid))))
+      ((and (fx< k (fx+ 260 (opts-conf o))) (fx> ldr 0))
+       (let* ((ps (rf/raftnode-peers (slot-node (get (sim-slots s1) ldr)))) (outs (not-in ids ps nil))
+              (rem (or (null outs) (and (fx>= (len ps) 3) (fx= (rpick s1 2) 0)))) (s2 (bump (next-r s1) (st-confs))))
+         (cond ((not rem) (step-node s2 ldr (rf/InProposeConfChange (rl/make-confchange (rl/ConfAddNode) (nth (rpick s1 (len outs)) outs)))))
+               ((fx<= (len ps) 1) s2)
+               (t (step-node s2 ldr (rf/InProposeConfChange (rl/make-confchange (rl/ConfRemoveNode) (nth (rpick s1 (len ps)) ps))))))))
+      ((and (fx< k (fx+ 260 (fx+ (opts-conf o) (opts-xfer o)))) (fx> ldr 0)) (step-node (next-r s1) ldr (rf/InTransferLeader any)))
+      (t s1))))
+
+;; Compacts any live node whose applied suffix reached the profile's threshold.
+(def- compact-all ((s Sim) (ids (list i64))) -> Sim
+  (if (null ids) s
+    (let* ((sl (get (sim-slots s) (car ids))) (si (rl/raftlog-snap-index (rf/raftnode-log (slot-node sl))))
+           (every (opts-compact (sim-opts s))))
+      (compact-all
+        (if (and (slot-alive sl) (fx> every 0) (fx>= (fx- (slot-applied sl) si) every))
+          (step-node s (car ids) (rf/InCompact (slot-applied sl) (cat "S:" (str (slot-applied sl)) ":" (str (slot-hash sl)))))
+          s)
+        (cdr ids)))))
+
+;; One tick: deliver, tick, faults and replays (chaos only), one client action, compaction.
+(def- step-tick ((s Sim) (tick i64) (chaos bool)) -> Sim
+  (let* ((s1 (tick-all (deliver (sim-with-now s (fx+ (sim-now s) 1))) (sim-ids s)))
+         (s2 (if chaos (replay (fault s1)) s1)))
+    (compact-all (workload s2 tick) (sim-ids s2))))
+
+;; Runs n ticks, stopping at the first violation.
+(def- run-ticks ((s Sim) (tick i64) (n i64) (chaos bool)) -> Sim
+  (if (or (fx<= n 0) (fx> (len (sim-viol s)) 0)) s (run-ticks (step-tick s tick chaos) (fx+ tick 1) (fx- n 1) chaos)))
+
+;; Creates every slot with the initial voters; spares start outside their own configuration.
+(def- build-slots ((ids (list i64)) (init (list i64)) (cfg rf/RaftConfig) (seed i64) (acc (map i64 Slot))) -> (map i64 Slot)
+  (if (null ids) acc
+    (let ((d (make-disk 0 0 0 0 "" init (map) 0 "")))
+      (build-slots (cdr ids) init cfg seed (put acc (car ids) (make-slot t (mk (car ids) init cfg) d 0 2166136261))))))
+
+;; IDs lo..hi.
+(def- id-range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx> lo hi) (reverse acc) (id-range (fx+ lo 1) hi (cons lo acc))))
+
+;; Restarts every crashed node.
+(def- restart-all ((s Sim) (ids (list i64))) -> Sim (if (null ids) s (restart-all (restart s (car ids)) (cdr ids))))
+
+;; True when a committed entry carries data.
+(def- committed-has ((s Sim) (data str) (i i64)) -> bool
+  (cond ((fx> i (sim-maxc s)) nil)
+        ((and (has (sim-committed s) i) (equal (rl/logentry-data (get (sim-committed s) i)) data)) t)
+        (t (committed-has s data (fx+ i 1)))))
+
+;; Fault-free tail: proposes a sentinel to the leader until it commits or the budget ends.
+(def- heal ((s Sim) (sentinel str) (left i64) (tick i64)) -> (pair Sim bool)
+  (cond ((fx> (len (sim-viol s)) 0) (cons s nil))
+        ((committed-has s sentinel 1) (cons s t))
+        ((fx<= left 0) (cons s nil))
+        (t (let* ((s1 (run-ticks s tick 1 nil)) (ldr (best-leader s1 (sim-ids s1) 0 -1)))
+             (heal (if (and (fx> ldr 0) (fx= (fxmod left 10) 0)) (step-node s1 ldr (rf/InPropose sentinel)) s1)
+               sentinel (fx- left 1) (fx+ tick 1))))))
+
+;; Runs one seeded campaign and returns (violation . live?) together with its counters.
+(def- run-one ((seed i64) (o Opts) (ticks i64)) -> (pair (pair str bool) (vec i64))
+  (let* ((ids (id-range 1 (fx+ (opts-n o) (opts-spares o)) nil)) (init (id-range 1 (opts-n o) nil))
+         (cfg (rf/make-raftconfig 6 12 2 8 (opts-prevote o) (opts-cq o) (rl/raft-default-limits)))
+         (filler (rl/make-raftrpc 1 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 1 1))))
+         (s0 (make-sim 0 (rng (fx+ seed 99991)) ids (build-slots ids init cfg seed (map)) nil (vec-make 256 filler) 0 (map)
+               (map) (map) (map) (map) (map) 0 (map) "" cfg o (vec-make 7 0)))
+         (s1 (restart-all (sim-with-blocked (run-ticks s0 1 ticks t) (map)) ids))
+         (hr (heal (sim-with-opts s1 (opts-with-drop (opts-with-dup o 0) 0)) (cat "LIVE" (str seed)) 400 (fx+ ticks 1))))
+    (cons (cons (sim-viol (car hr)) (cdr hr)) (sim-stats (car hr)))))
+
+;; Campaign totals: runs, violations, liveness failures, first failure, and summed counters.
+(struct Tally (runs i64) (bad i64) (dead i64) (first str) (stats (vec i64)))
+
+;; Adds two counter vectors.
+(def- add-stats ((a (vec i64)) (b (vec i64)) (i i64) (out (!vec i64))) -> (vec i64)
+  (if (fx= i (len a)) out (add-stats a b (fx+ i 1) (put out i (fx+ (at a i) (at b i))))))
+
+;; Runs n seeds of profile o, counting liveness failures only when live? is required.
+(def- campaign ((seed i64) (n i64) (o Opts) (need-live bool) (acc Tally)) -> Tally
+  (if (fx<= n 0) acc
+    (let* ((res (run-one seed o 300)) (v (car (car res))) (live (cdr (car res)))
+           (bad (fx> (len v) 0)) (dead (and (not bad) need-live (not live)))
+           (first (cond ((fx> (len (tally-first acc)) 0) (tally-first acc))
+                        (bad (cat "seed " (str seed) ": " v)) (dead (cat "seed " (str seed) ": no post-heal commit")) (t ""))))
+      (campaign (fx+ seed 1) (fx- n 1) o need-live
+        (make-tally (fx+ 1 (tally-runs acc)) (if bad (fx+ 1 (tally-bad acc)) (tally-bad acc))
+          (if dead (fx+ 1 (tally-dead acc)) (tally-dead acc)) first
+          (add-stats (tally-stats acc) (cdr res) 0 (vec-make 7 0)))))))
+
+;; Three profiles: 3 voters + 2 spares and 5 voters + 1 spare with Pre-Vote, and a no-Pre-Vote replay-heavy mix.
+(def- profiles () -> (list Opts)
+  (list (make-opts 3 2 10 10 4 30 20 20 15 10 4 t t nil) (make-opts 5 1 15 10 5 40 25 25 20 15 3 t t nil)
+        (make-opts 3 2 5 20 3 60 30 10 25 20 2 nil nil nil)))
+
+;; Runs every profile for runs seeds each and merges the tallies.
+(def- run-profiles ((ps (list Opts)) (seed i64) (runs i64) (acc Tally)) -> Tally
+  (if (null ps) acc
+    (run-profiles (cdr ps) (fx+ seed 100000) runs (campaign seed runs (car ps) (opts-prevote (car ps)) acc))))
+
+;; Profile-A seeds whose post-heal liveness failed before the non-member clock fix (12 of the first 17,000).
+(def- canary-seeds () -> (list i64) (list 2737 6238 7554 8310 8802 10398 12466 13350 14091 14818 16685 16884))
+
+;; Runs the listed seeds of profile o, each requiring post-heal liveness.
+(def- run-seeds ((xs (list i64)) (o Opts) (acc Tally)) -> Tally
+  (if (null xs) acc (run-seeds (cdr xs) o (campaign (car xs) 1 o t acc))))
+
+;; The persist oracle must flag a host that drops term updates, or the campaign proves nothing.
+(def- oracle-is-live () -> bool
+  (let ((m (campaign 7 20 (make-opts 3 2 10 10 4 30 20 20 15 10 4 t t t) t (make-tally 0 0 0 "" (vec-make 7 0)))))
+    (fx> (tally-bad m) 0)))
+
+;; Unwraps a RaftNode result in deterministic regression tests.
+(def- unwrap-nd ((res (r/Result rf/RaftNode str))) -> rf/RaftNode
+  (match res ((r/Ok n) n) ((r/Err e) (error e))))
+
+;; Committed entries must never be truncated or overwritten by a conflicting AppendEntries RPC.
+(def- test-commit-trunc-refused () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (es1 (list (rl/make-logentry 1 1 (rl/EntryNormal) "a")
+                    (rl/make-logentry 1 2 (rl/EntryNormal) "b")
+                    (rl/make-logentry 1 3 (rl/EntryNormal) "c")))
+         (rpc1 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 0 0 3 1 es1)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (_p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc1))
+      (let* ((bad-es (list (rl/make-logentry 2 2 (rl/EntryNormal) "bad")))
+             (rpc2 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 2 1 1 1 2 2 bad-es)))))
+        (bind ((n2 rf/RaftNode) (r2 (list rl/RaftRpc)) (_rd2 (list rf/ReadyItem)) (p2 (list rf/PersistAction)))
+          (rf/raft-step n1 (rf/InRpc rpc2))
+          (let ((rejected (match r2
+                            ((cons rpc _)
+                             (match (rl/raftrpc-body rpc)
+                               ((rl/BodyAppendResp ar)
+                                (and (not (rl/appendresp-success ar))
+                                     (fx= (rl/appendresp-conflict-index ar) 4)))
+                               (_ nil)))
+                            (_ nil)))
+                (only-hs (match p2
+                           ((cons (rf/PersistHardState 2 0) nil) t)
+                           (_ nil))))
+            (and rejected only-hs
+                 (fx= (rf/raft-last-index n2) 3)
+                 (fx= (rf/raftnode-commit-index n2) 3)
+                 (fx= (rl/raft-log-term (rf/raftnode-log n2) 2) 1))))))))
+
+;; InstallSnapshot must drop a retained suffix whose ConfChange conflicts with snapshot peers so restart succeeds, both
+;; from the engine state and from a disk rebuilt only from the returned PersistActions (README host contract).
+(def- test-install-snap-conf-suffix () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (d0 (make-disk 0 0 0 0 "" (list 1 2 3) (map) 0 ""))
+         (cc-add4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 4)) ((r/Ok b) b) (_ "")))
+         (cc-rem4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfRemoveNode) 4)) ((r/Ok b) b) (_ "")))
+         (es (list (rl/make-logentry 1 1 (rl/EntryConfChange) cc-add4)
+                   (rl/make-logentry 1 2 (rl/EntryNormal) "x")
+                   (rl/make-logentry 1 3 (rl/EntryConfChange) cc-rem4)))
+         (rpc1 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 0 0 0 1 es)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc1))
+      (let ((snap-rpc (rl/make-raftrpc 1 2 (rl/BodyInstallSnapReq (rl/make-installsnapreq 1 1 2 1 (list 1 2 3) "snap")))))
+        (bind ((n2 rf/RaftNode) (_r2 (list rl/RaftRpc)) (_rd2 (list rf/ReadyItem)) (p2 (list rf/PersistAction)))
+          (rf/raft-step n1 (rf/InRpc snap-rpc))
+          (let ((d2 (apply-pers (apply-pers d0 p1 nil) p2 nil)))
+            (and (fx= (rl/raftlog-count (rf/raftnode-log n2)) 0)
+                 (equal (rf/raftnode-peers n2) (list 1 2 3))
+                 (r/ok-p (rf/raft-restart (rf/raft-extract-state n2) cfg 7))
+                 (equal (disk-diff d2 n2 t) "")
+                 (r/ok-p (rf/raft-restart (disk-state d2 2) cfg 7)))))))))
+
+;; TimeoutNow at raft-max-term - 1 must still persist the term advance when start-election declines at the ceiling.
+(def- test-timeout-now-max-term-persist () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (hi (fx- (rl/raft-max-term) 1))
+         (rpc (rl/make-raftrpc 1 2 (rl/BodyTimeoutNow (rl/make-timeoutnow hi 1)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc))
+      (and (fx= (rf/raftnode-current-term n1) hi)
+           (match p1
+             ((cons (rf/PersistHardState tm 0) nil) (fx= tm hi))
+             (_ nil))))))
+
+;; Extreme 61-bit boundary indices and lengths must not wrap inside raft_log slice, truncate, or peer replay.
+(def- test-log-boundary-wrap () -> bool
+  (let* ((cc-add4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 4)) ((r/Ok b) b) (_ "")))
+         (es (list (rl/make-logentry 1 11 (rl/EntryNormal) "a")
+                   (rl/make-logentry 1 12 (rl/EntryConfChange) cc-add4)
+                   (rl/make-logentry 1 13 (rl/EntryNormal) "c")))
+         (lg (rl/raft-log-append-list (rl/make-raftlog 10 1 "S" (list 1 2 3) (pvec-empty) 0) es))
+         (i61-max 1152921504606846975)
+         (i61-min -1152921504606846976)
+         (s1 (rl/raft-log-slice lg 12 i61-max))
+         (s2 (rl/raft-log-slice-bytes lg 12 i61-max 65536))
+         (s3 (rl/raft-log-slice lg i61-min 5))
+         (s4 (rl/raft-log-slice-bytes lg i61-min 5 65536))
+         (tr (rl/raft-log-truncate-from lg i61-min))
+         (ff (rl/raft-log-find-first-term lg i61-min 1))
+         (rp (rl/raft-log-recompute-peers lg i61-min 64)))
+    (and (fx= (len s1) 2)
+         (fx= (len s2) 2)
+         (null s3)
+         (null s4)
+         (fx= (rl/raftlog-count tr) 0)
+         (fx= ff 11)
+         (match rp ((r/Ok ps) (equal ps (list 1 2 3))) (_ nil)))))
+
+;; Entry point: the marker prints only when every regression and the campaign hold.
+(def main () -> str
+  (cond ((not (test-non-member-clock)) "FAIL: non-member election clock frozen")
+        ((not (test-lagging-new-member-prevote)) "FAIL: lagging new member deadlocks Pre-Vote after leader crash")
+        ((not (test-restart-validation)) "FAIL: raft-restart state validation")
+        ((not (test-commit-trunc-refused)) "FAIL: committed log truncated on conflicting AppendEntries")
+        ((not (test-install-snap-conf-suffix)) "FAIL: InstallSnapshot retained incompatible ConfChange suffix")
+        ((not (test-timeout-now-max-term-persist)) "FAIL: TimeoutNow dropped PersistHardState at max term")
+        ((not (test-log-boundary-wrap)) "FAIL: raft_log 61-bit boundary wraparound")
+        ((not (oracle-is-live)) "FAIL: persist oracle missed a host that drops term updates")
+        (t (let* ((tl (run-profiles (profiles) 1 400 (run-seeds (canary-seeds) (car (profiles)) (make-tally 0 0 0 "" (vec-make 7 0)))))
+                  (sv (tally-stats tl)))
+             (cond ((fx> (tally-bad tl) 0) (cat "FAIL: chaos violation " (tally-first tl)))
+                   ((fx> (tally-dead tl) 0) (cat "FAIL: chaos liveness " (tally-first tl)))
+                   ((or (fx< (at sv (st-commits)) 10000) (fx< (at sv (st-crashes)) 1000) (fx< (at sv (st-snaps)) 100)
+                        (fx< (at sv (st-reads)) 1000) (fx< (at sv (st-replays)) 1000) (fx< (at sv (st-confs)) 500))
+                    (cat "FAIL: chaos campaign too quiet " (format-sexp sv)))
+                   (t (cat "RAFT_R64_OK ALL_TESTS_PASSED runs=" (str (tally-runs tl)) " commits=" (str (at sv (st-commits)))
+                           " elections=" (str (at sv (st-elections))) " crashes=" (str (at sv (st-crashes)))
+                           " snapshot_installs=" (str (at sv (st-snaps))) " reads_ok=" (str (at sv (st-reads)))
+                           " replays=" (str (at sv (st-replays))) " conf_proposals=" (str (at sv (st-confs))))))))))

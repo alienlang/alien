@@ -1,0 +1,241 @@
+;;; bench/linalg_fft/alien_arm.aln -- Alien -O2 benchmark arm for fft and linalg
+;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file bench/linalg_fft/alien_arm.aln --bin <bin>
+;;;        <bin> --call main -- <workload> <reps>
+
+(import fft :as fft)
+(import fft_plan :as fp)
+(import linalg :as la)
+(import linalg_core :as lc)
+(import result :as r)
+
+;; Unwraps an Ok ComplexVec or raises.
+(def- ok-cv ((res (r/Result fft/ComplexVec str))) -> fft/ComplexVec
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok ComplexMatrix or raises.
+(def- ok-cm ((res (r/Result fft/ComplexMatrix str))) -> fft/ComplexMatrix
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok FftPlan or raises.
+(def- ok-plan ((res (r/Result fft/FftPlan str))) -> fft/FftPlan
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok Matrix or raises.
+(def- ok-m ((res (r/Result la/Matrix str))) -> la/Matrix
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok f64-vec or raises.
+(def- ok-v ((res (r/Result f64-vec str))) -> f64-vec
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok f64 or raises.
+(def- ok-f ((res (r/Result f64 str))) -> f64
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Unwraps an Ok QrFactor or raises.
+(def- ok-qr ((res (r/Result la/QrFactor str))) -> la/QrFactor
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Deterministic LCG vector matching C, Rust, Go, Node, and NumPy arms bit-for-bit.
+(def- gen-vec-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (gen-vec-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Builds a deterministic length-n f64-vec from seed.
+(def- gen-vec ((n i64) (seed i64)) -> f64-vec
+  (gen-vec-loop (lc/alloc-zeros-f64 n) 0 n seed))
+
+;; Builds a deterministic m x n Matrix from seed.
+(def- gen-mat ((m i64) (n i64) (seed i64)) -> la/Matrix
+  (ok-m (la/mat-new m n (gen-vec (fx* m n) seed))))
+
+;; Builds SPD matrix M^T * M + n*I matching all other benchmark arms.
+(def- make-spd ((n i64) (seed i64)) -> la/Matrix
+  (let* ((a (gen-mat n n seed))
+         (at (ok-m (la/mat-transpose a)))
+         (ata (ok-m (la/mat-mul at a)))
+         (id (ok-m (la/mat-scale (ok-m (la/mat-eye n)) (f64 n)))))
+    (ok-m (la/mat-add ata id))))
+
+;; Computes Parseval relative energy error for complex 1D/2D FFT.
+(def- parseval-err ((ire f64-vec) (iim f64-vec) (ore f64-vec) (oim f64-vec) (n i64)) -> f64
+  (let* ((et (f64+ (f64-vec-dot ire ire) (f64-vec-dot iim iim)))
+         (ef (f64/ (f64+ (f64-vec-dot ore ore) (f64-vec-dot oim oim)) (f64 n))))
+    (f64/ (lc/f64-abs (f64- et ef)) et)))
+
+;; Computes sum of |R[i, i]| across diagonal of n x n matrix R.
+(def- sum-abs-diag ((d f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (sum-abs-diag d (fx+ i 1) n (f64+ acc (lc/f64-abs (f64-vec-ref d (fx+ (fx* i n) i)))))))
+
+;; Prints the standardized single-line benchmark record.
+(def- emit-result ((name str) (elapsed-ns i64) (reps i64) (cksum f64) (resid f64)) -> i64 !io
+  (let ((ms (f64/ (f64 elapsed-ns) (f64* (f64 reps) 1000000.0))))
+    (print (cat "WORKLOAD " name " MS " (f64->str ms) " CHECKSUM " (f64->str cksum) " RESIDUAL " (f64->str resid)))
+    0))
+
+;; Runs 1D complex FFT workload of length n for reps timed iterations after 1 warmup.
+(def- run-fft1d ((name str) (n i64) (s1 i64) (s2 i64) (reps i64)) -> i64 !io
+  (let* ((re (gen-vec n s1))
+         (im (gen-vec n s2))
+         (cv (ok-cv (fft/complex-vec-new re im)))
+         (plan (ok-plan (fft/fft-plan-create n)))
+         (_warm (ok-cv (fft/fft-with-plan cv plan)))
+         (t0 (sys-time-ns))
+         (out (fft1d-loop cv plan reps _warm))
+         (t1 (sys-time-ns))
+         (ore (fft/complexvec-re out))
+         (oim (fft/complexvec-im out))
+         (ck (f64+ (f64+ (f64-vec-ref ore 0) (f64-vec-ref oim 0))
+                   (f64+ (f64- (f64-vec-ref ore 17) (f64-vec-ref oim 17))
+                         (f64+ (f64-vec-ref ore (fxshr n 1)) (f64-vec-ref ore (fx- n 1))))))
+         (res (parseval-err re im ore oim n)))
+    (emit-result name (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for 1D FFT.
+(def- fft1d-loop ((cv fft/ComplexVec) (plan fft/FftPlan) (k i64) (last fft/ComplexVec)) -> fft/ComplexVec
+  (if (fx<= k 0) last (fft1d-loop cv plan (fx- k 1) (ok-cv (fft/fft-with-plan cv plan)))))
+
+;; Runs 1D RFFT workload of length n for reps timed iterations after 1 warmup.
+(def- run-rfft1d ((name str) (n i64) (seed i64) (reps i64)) -> i64 !io
+  (let* ((x (gen-vec n seed))
+         (plan (ok-plan (fft/fft-plan-create (fxshr n 1))))
+         (_warm (ok-cv (fft/rfft-with-plan x plan)))
+         (t0 (sys-time-ns))
+         (out (rfft1d-loop x plan reps _warm))
+         (t1 (sys-time-ns))
+         (ore (fft/complexvec-re out))
+         (oim (fft/complexvec-im out))
+         (half (fxshr n 1))
+         (ck (f64+ (f64-vec-ref ore 0) (f64+ (f64- (f64-vec-ref ore 17) (f64-vec-ref oim 17)) (f64-vec-ref ore half))))
+         (et (f64-vec-dot x x))
+         (dc (f64-vec-ref ore 0))
+         (ny (f64-vec-ref ore half))
+         (ef (f64/ (f64- (f64* 2.0 (f64+ (f64-vec-dot ore ore) (f64-vec-dot oim oim)))
+                         (f64+ (f64* dc dc) (f64* ny ny)))
+                   (f64 n)))
+         (res (f64/ (lc/f64-abs (f64- et ef)) et)))
+    (emit-result name (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for 1D RFFT.
+(def- rfft1d-loop ((x f64-vec) (plan fft/FftPlan) (k i64) (last fft/ComplexVec)) -> fft/ComplexVec
+  (if (fx<= k 0) last (rfft1d-loop x plan (fx- k 1) (ok-cv (fft/rfft-with-plan x plan)))))
+
+;; Runs 2D FFT 512x512 workload (sequential or parallel) for reps timed iterations.
+(def- run-fft2 ((name str) (m i64) (par-p bool) (reps i64)) -> i64 !io
+  (let* ((tot (fx* m m))
+         (re (gen-vec tot 106))
+         (im (gen-vec tot 107))
+         (cm (ok-cm (fft/complex-matrix-new m m re im)))
+         (_warm (ok-cm (if par-p (fft/fft2-par cm) (fft/fft2 cm))))
+         (t0 (sys-time-ns))
+         (out (fft2-loop cm par-p reps _warm))
+         (t1 (sys-time-ns))
+         (ore (fft/complexmatrix-re out))
+         (oim (fft/complexmatrix-im out))
+         (ck (f64+ (f64+ (f64-vec-ref ore 0) (f64-vec-ref oim 0))
+                   (f64+ (f64- (f64-vec-ref ore 513) (f64-vec-ref oim 513))
+                         (f64-vec-ref ore (fx- tot 1)))))
+         (res (parseval-err re im ore oim tot)))
+    (emit-result name (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for 2D FFT.
+(def- fft2-loop ((cm fft/ComplexMatrix) (par-p bool) (k i64) (last fft/ComplexMatrix)) -> fft/ComplexMatrix
+  (if (fx<= k 0) last (fft2-loop cm par-p (fx- k 1) (ok-cm (if par-p (fft/fft2-par cm) (fft/fft2 cm))))))
+
+;; Runs dense GEMM workload for reps timed iterations.
+(def- run-gemm ((name str) (n i64) (s1 i64) (s2 i64) (par-p bool) (reps i64)) -> i64 !io
+  (let* ((a (gen-mat n n s1))
+         (b (gen-mat n n s2))
+         (_warm (ok-m (if par-p (la/mat-mul-par a b) (la/mat-mul a b))))
+         (t0 (sys-time-ns))
+         (out (gemm-loop a b par-p reps _warm))
+         (t1 (sys-time-ns))
+         (d (la/matrix-data out))
+         (ck (f64+ (f64-vec-sum d) (f64- (f64-vec-ref d 0) (f64-vec-ref d (fx- (fx* n n) 1))))))
+    (emit-result name (fx- t1 t0) reps ck 0.0)))
+
+;; Timed iteration loop for GEMM.
+(def- gemm-loop ((a la/Matrix) (b la/Matrix) (par-p bool) (k i64) (last la/Matrix)) -> la/Matrix
+  (if (fx<= k 0) last (gemm-loop a b par-p (fx- k 1) (ok-m (if par-p (la/mat-mul-par a b) (la/mat-mul a b))))))
+
+;; Runs 256x256 LU solve workload for reps timed iterations.
+(def- run-lu ((reps i64)) -> i64 !io
+  (let* ((a (gen-mat 256 256 301))
+         (b (gen-vec 256 302))
+         (_warm (ok-v (la/lu-solve a b)))
+         (t0 (sys-time-ns))
+         (x (lu-loop a b reps _warm))
+         (t1 (sys-time-ns))
+         (ck (f64+ (f64-vec-sum x) (f64- (f64-vec-ref x 0) (f64-vec-ref x 255))))
+         (ax (ok-v (la/mat-vec-mul a x)))
+         (diff (f64-vec-axpy -1.0 b ax))
+         (res (f64/ (f64sqrt (f64-vec-dot diff diff)) (f64sqrt (f64-vec-dot b b)))))
+    (emit-result "lu_solve_256" (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for LU solve.
+(def- lu-loop ((a la/Matrix) (b f64-vec) (k i64) (last f64-vec)) -> f64-vec
+  (if (fx<= k 0) last (lu-loop a b (fx- k 1) (ok-v (la/lu-solve a b)))))
+
+;; Runs 256x256 Cholesky workload for reps timed iterations.
+(def- run-chol ((reps i64)) -> i64 !io
+  (let* ((spd (make-spd 256 401))
+         (_warm (ok-m (la/chol spd)))
+         (t0 (sys-time-ns))
+         (l (chol-loop spd reps _warm))
+         (t1 (sys-time-ns))
+         (d (la/matrix-data l))
+         (ck (f64+ (f64-vec-sum d) (f64+ (f64-vec-ref d 0) (f64-vec-ref d 65535))))
+         (llt (ok-m (la/mat-mul l (ok-m (la/mat-transpose l)))))
+         (res (f64/ (ok-f (la/mat-norm-fro (ok-m (la/mat-sub spd llt)))) (ok-f (la/mat-norm-fro spd)))))
+    (emit-result "chol_256" (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for Cholesky.
+(def- chol-loop ((spd la/Matrix) (k i64) (last la/Matrix)) -> la/Matrix
+  (if (fx<= k 0) last (chol-loop spd (fx- k 1) (ok-m (la/chol spd)))))
+
+;; Runs 256x256 QR workload for reps timed iterations.
+(def- run-qr ((reps i64)) -> i64 !io
+  (let* ((a (gen-mat 256 256 501))
+         (_warm (ok-qr (la/qr a)))
+         (t0 (sys-time-ns))
+         (qrf (qr-loop a reps _warm))
+         (t1 (sys-time-ns))
+         (q (la/qrfactor-q qrf))
+         (rm (la/qrfactor-r qrf))
+         (ck (sum-abs-diag (la/matrix-data rm) 0 256 0.0))
+         (r1 (f64/ (ok-f (la/mat-norm-fro (ok-m (la/mat-sub a (ok-m (la/mat-mul q rm))))))
+                   (ok-f (la/mat-norm-fro a))))
+         (r2 (ok-f (la/mat-norm-fro (ok-m (la/mat-sub (ok-m (la/mat-mul (ok-m (la/mat-transpose q)) q))
+                                                      (ok-m (la/mat-eye 256)))))))
+         (res (if (f64> r1 r2) r1 r2)))
+    (emit-result "qr_256" (fx- t1 t0) reps ck res)))
+
+;; Timed iteration loop for QR.
+(def- qr-loop ((a la/Matrix) (k i64) (last la/QrFactor)) -> la/QrFactor
+  (if (fx<= k 0) last (qr-loop a (fx- k 1) (ok-qr (la/qr a)))))
+
+;; Dispatches the requested benchmark workload and repetition count from CLI args.
+(def main () -> i64 !io
+  (let* ((args (cli-args))
+         (wl (if (pairp args) (car args) "fft_64k"))
+         (reps0 (if (and (pairp args) (pairp (cdr args))) (string-to-number (cadr args)) 3))
+         (reps (if (and (fixnump reps0) (fx> reps0 0)) reps0 3)))
+    (cond
+      ((equal wl "fft_64k") (run-fft1d "fft_64k" 65536 101 102 reps))
+      ((equal wl "fft_1m") (run-fft1d "fft_1m" 1048576 103 104 reps))
+      ((equal wl "rfft_1m") (run-rfft1d "rfft_1m" 1048576 105 reps))
+      ((equal wl "fft2_512") (run-fft2 "fft2_512" 512 nil reps))
+      ((equal wl "fft2_512_8c") (run-fft2 "fft2_512_8c" 512 t reps))
+      ((equal wl "gemm_256_1c") (run-gemm "gemm_256_1c" 256 201 202 nil reps))
+      ((equal wl "gemm_256_8c") (run-gemm "gemm_256_8c" 256 201 202 t reps))
+      ((equal wl "gemm_512_1c") (run-gemm "gemm_512_1c" 512 203 204 nil reps))
+      ((equal wl "gemm_512_8c") (run-gemm "gemm_512_8c" 512 203 204 t reps))
+      ((equal wl "lu_solve_256") (run-lu reps))
+      ((equal wl "chol_256") (run-chol reps))
+      ((equal wl "qr_256") (run-qr reps))
+      (t (error (cat "unknown workload: " wl))))))

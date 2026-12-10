@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Neon-review R1: the legacy SIMD fuel charge (xa-rt-emit-simd-fuel-onto) traps only when the charge exceeds the
+;; remaining fuel, like rt_sandbox_tick and the portable runtime, so all five typed-vector setters need the exact same
+;; minimal Tier-1 fuel on the native x86 runtime (o1/o2/gc64k/air/air-o2) and the portable runtime (m4b/a64).
+
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Builds a list of n copies of x.
+(def mk-list (n x acc) (if (<= n 0) acc (mk-list (- n 1) x (cons x acc))))
+;; Returns t when the sandboxed runtime call completes within fuel steps.
+(def ok-p (fname ar args fuel) !jit
+  (eq (at (xa-jit-sandbox (list fname ar) "run" args "none" 8388608 fuel) 0) 'ok))
+;; Binary-searches the minimal fuel in [lo, hi] for which the call succeeds.
+(def minf (fname ar args lo hi) !jit
+  (if (> lo hi) lo
+    (let ((mid (fxshr (+ lo hi) 1)))
+      (if (ok-p fname ar args mid) (minf fname ar args lo (- mid 1)) (minf fname ar args (+ mid 1) hi)))))
+;; Minimal fuel of each typed-vector setter on an n-element vector.
+(def sets (n) !jit
+  (list (minf "rt_b_i32_vec_set" 3 (list (i32-vec-make n 3) 0 9) 0 20000)
+        (minf "rt_b_f32_vec_set" 3 (list (f32-vec-make n (f64 1.5)) 0 (f64 9.5)) 0 20000)
+        (minf "rt_b_u8_vec_set" 3 (list (u8-vec-make n 3) 0 9) 0 20000)
+        (minf "rt_b_i64_vec_set" 3 (list (i64-vec-make n 3) 0 9) 0 20000)
+        (minf "rt_b_f64_vec_set" 3 (list (f64-vec-from-list (mk-list n 1.5 nil)) 0 9.5) 0 20000)))
+(def main () !jit (list (sets 1) (sets 63) (sets 64) (sets 5000)))

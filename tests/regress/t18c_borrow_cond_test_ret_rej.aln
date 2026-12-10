@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C1 rejection: a body-less cond clause returns its test, so a borrowed test escapes.
+(def- f ((v (&vec i64)) (c bool)) -> (vec i64) (cond (c (vec 0)) (v)))
+(def main () (len (f (vec 1 2) nil)))

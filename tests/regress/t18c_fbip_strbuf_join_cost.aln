@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C2 cost gate: 200k `strbuf-push-str!` calls whose builder argument is an `if` join
+;; `(if c out (strbuf-push-byte! out 44))` must cost about what the same pushes cost without the join. Before the
+;; join walk the join selected the copying `rt_b_strbuf_push_str`, which copies the whole buffer on every call (about
+;; 350x slower); in place, the join loop stays within 2x of the no-join loop plus a fixed slack.
+
+;; Pushes `i` as text after a separator on all but every eighth step, through an `if` join.
+(def- with-join ((out !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (with-join (strbuf-push-str! (if (fx= (fxand i 7) 0) out (strbuf-push-byte! out 44)) (str i)) (fx+ i 1) n)))
+
+;; The same pushes with the separator always pushed, no join.
+(def- no-join ((out !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (no-join (strbuf-push-str! (strbuf-push-byte! out 44) (str i)) (fx+ i 1) n)))
+
+;; Nanoseconds one loop of `n` pushes takes on a fresh builder, and the builder length it produced.
+(def- t-join ((n i64)) -> (list i64) !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (strbuf-len (with-join sb 0 n))) (e (sys-time-ns)))
+    (list (- e s) r)))
+(def- t-plain ((n i64)) -> (list i64) !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (strbuf-len (no-join sb 0 n))) (e (sys-time-ns)))
+    (list (- e s) r)))
+
+;; The smaller of two runs.
+(def- best ((a (list i64)) (b (list i64))) -> i64 (if (< (car a) (car b)) (car a) (car b)))
+
+;; Lengths of both builders, then whether the join loop stayed within 2x of the no-join loop plus 150 ms.
+(def main () !io
+  (let* ((n 200000)
+         (p (best (t-plain n) (t-plain n)))
+         (j1 (t-join n))
+         (j (best j1 (t-join n))))
+    (list (nth 1 j1) (nth 1 (t-plain n)) (< j (+ (* 2 p) 150000000)))))

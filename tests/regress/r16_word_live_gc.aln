@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; fxmulhi, word-load and append results stay tagged fixnums while live across allocating calls, typed and untyped
+;; (alien-ir-verify R1 at -O1, M4b and -O2; word-builtins R16 HIGH-1), the Wave 2 float loads, f64-vec-make and
+;; ASCII case maps keep their unboxed f64 or tagged results across allocations, and so do the Wave 3 range hashes,
+;; inline 64-bit loads and float appends. Also verified by `alien-ir-verify --self-test`.
+
+;; Two typed fxmulhi results live across a list allocation.
+(def- typed-pair ((a i64) (b i64)) -> (list i64)
+  (let ((x (fxmulhi a b)) (y (fxmulhi b (fx- 0 a)))) (list x y)))
+
+;; Two untyped fxmulhi results live across two allocations.
+(def- dyn-pair (a b)
+  (let ((x (fxmulhi a b)) (y (fxmulhi b a))) (cons (list a b) (list x y))))
+
+;; Every inline word load live across an allocation.
+(def- loads-pair ((s str) (i i64)) -> (list i64)
+  (let* ((a (bytes-u56-at s i)) (b (bytes-u16be-at s i)) (c (bytes-u32be-at s i)) (d (bytes-u16-at s i))
+         (l (list a b)))
+    (cons c (cons d l))))
+
+;; An fxmulhi result live across an allocation between affine appends.
+(def- pushes ((sb !strbuf) (x i64) (k i64)) -> !strbuf
+  (if (fx= k 0) sb
+    (let* ((h (fxmulhi x 1152921504606846883)) (cell (list h k)))
+      (pushes (strbuf-push-u56! sb (fx+ h (len cell))) (fx* x 7) (fx- k 1)))))
+
+;; Typed float loads (unboxed inline results) live across a list allocation.
+(def- floats-pair ((s str) (i i64)) -> (list f64)
+  (let* ((a (bytes-f64-at s i)) (b (bytes-f32-at s i)) (c (bytes-f64be-at s i)) (l (list a b)))
+    (cons (f64+ c 1.0) l)))
+
+;; Untyped float loads (boxed results) live across two allocations.
+(def- dyn-floats (s i)
+  (let* ((a (bytes-f64-at s i)) (b (bytes-f32-at s i)) (l (list i (len s))))
+    (cons a (cons b l))))
+
+;; An f64-vec-make vector and both ASCII case maps live across allocations.
+(def- made ((n i64) (s str)) -> (list any)
+  (let* ((v (f64-vec-make n 1.25)) (u (bytes-ascii-upcase s)) (w (bytes-ascii-downcase s)) (l (list n (len s))))
+    (list (f64-vec-sum v) u w (len l) (f64-vec-len (f64-vec-make (len w) -0.5)))))
+
+;; Range hashes (a BigInt XXH64 included), inline 64-bit loads and a float append live across allocations.
+(def- wave3 ((s str) (i i64)) -> (list any)
+  (let* ((h (bytes-xxh32 s 0 (len s) i)) (w (bytes-xxh64 s 1 (len s) 7)) (lo (bytes-xxh64-low s 0 i 0))
+         (a (bytes-i64-at s i)) (b (bytes-u64-at s 0)) (cell (list h w))
+         ((sb !strbuf) (strbuf-push-f64! (strbuf-new 8) (f64+ (bytes-f64-at s 0) 0.5))) (l2 (list a b)))
+    (list (car cell) (cadr cell) lo (car l2) (cadr l2) (bytes-f64-at (strbuf-to-str sb) 0) (len cell))))
+
+;; Sum of the 7-byte words of s.
+(def- word-sum ((s str) (i i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 7) (len s)) acc (word-sum s (fx+ i 7) (fx+ acc (bytes-u56-at s i)))))
+
+(def main ()
+  (let* (((sb !strbuf) (pushes (strbuf-new 64) 123456789012345 6))
+         (out (strbuf-to-str sb)))
+    (list (typed-pair 123456789012 987654321098) (typed-pair -1152921504606846976 1152921504606846975)
+          (dyn-pair 1234567890123 -987654321098765) (loads-pair "abcdefghijklmnop" 3)
+          (len out) (word-sum out 0 0)
+          (floats-pair "abcdefghijklmnop" 2) (dyn-floats "abcdefghijkl" 1)
+          (made 37 "Mixed Case 123") (wave3 "abcdefghijklmnopqrstuvwx" 3))))

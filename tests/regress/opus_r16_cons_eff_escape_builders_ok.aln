@@ -1,0 +1,78 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus 0e09ee0f control: legitimate generic recursive builders, phantom `None` slots refined by later values,
+;; provably empty lists flowing into `!pure` claims, same-shaped heterogeneous vectors and a `None` first argument
+;; before a callback typed for pure routers keep compiling and running.
+
+;; Router whose effect parameter `!e` is erased at runtime.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; Pure increment.
+(def pinc ((x i64)) -> i64 (+ x 1))
+
+;; `!io` callback that only ever reaches a provably empty list.
+(def io-fn ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Generic recursive list builder: `n` copies of `x`.
+(def (rl A) ((x A) (n i64)) -> (list A) (if (fx= n 0) nil (cons x (rl x (fx- n 1)))))
+
+;; Generic builder that is always empty, so its result is a legitimate bottom `(list __err__)`.
+(def (e2 A) ((x A) (n i64)) -> (list A) (if (fx= n 0) nil (e2 x (fx- n 1))))
+
+;; Generic map whose callback is `!pure`.
+(def (my-map A B) ((f (fn (A) B !pure)) (xs (list A))) -> (list B)
+  (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+
+;; Generic picker returning its second argument.
+(def (pick P) ((a P) (b P)) -> P b)
+
+;; Option type whose `None` payload is a phantom bottom slot.
+(data (Opt a) (None) (Some (v a)))
+
+;; Generic pair of two same-typed fields.
+(struct (Two a) (x a) (y a))
+
+;; Sums a list of integers.
+(def sum-list ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
+
+;; Calls the head of a pure router list, or yields 7 for the empty list.
+(def use-list ((rs (list (Router !pure)))) -> i64 (if (null rs) 7 (pure-call (car rs) 1)))
+
+;; An `!io` router builds only the empty list, which is a list of pure routers.
+(def empty-pure ((r (Router !io))) -> (list (Router !pure)) (e2 r 2))
+
+;; Tuple consumer.
+(def use-tup ((tp (tuple i64 str))) -> i64 (+ (at tp 0) (len (at tp 1))))
+
+;; Effect-polymorphic call through a router.
+(def (call-eff !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+;; Generic applier: `f` consumes values of `A`, and `y` is one.
+(def (app3 A) ((x A) (f (fn (A) i64 !pure)) (y A)) -> i64 (funcall f y))
+
+;; Pure callback trusting its option's `!pure` router.
+(def pf ((o (Opt (Router !pure)))) -> i64 (if (Some-p o) (pure-call (Some-v o) 1) 0))
+
+;; Sums every legitimate flow: 15 42 4 41 2 7 9 3 5 6 42 8 3 5 11 4 2 (209).
+(def main () -> i64 !io
+  (sum-list
+    (list (sum-list (rl 5 3) 0)
+      (sum-list (my-map (lambda ((x i64)) -> i64 (* x 2)) (rl 7 3)) 0)
+      (match (car (list (Some 4) (None))) ((Some x) x) (else 0))
+      (Some-v (pick (None) (Some 41)))
+      (use-list (cons (make-Router pinc) (e2 (make-Router pinc) 3)))
+      (use-list (empty-pure (make-Router io-fn)))
+      (Some-v (pvec-ref (pvec-push (pvec-push (pvec-empty) (None)) (Some 9)) 1))
+      (Some-v (get (put (put (make-map) "a" (None)) "k" (Some 3)) "k"))
+      (Some-v (at (vec-set (vec (None)) 0 (Some 5)) 0))
+      (Some-v (Two-y (make-Two (None) (Some 6))))
+      (call-eff (car (rl (make-Router pinc) 1)) 41)
+      (Some-v (list-head-or (cdr (list (None))) (Some 8)))
+      (use-tup (car (list (vec 1 "ab") (vec 2 "cde"))))
+      (use-tup (pick (vec 1 "ab") (vec 2 "cde")))
+      (Some-v (car (cdr (append (list (None)) (list (Some 11))))))
+      (sum-list (car (rl (rl 2 2) 2)) 0)
+      (app3 (None) pf (Some (make-Router pinc))))
+    0))

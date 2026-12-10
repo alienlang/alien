@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; The Vec variant's generated vec-len and vec-ref accessors coexist with builtin calls in generated code.
+
+(data Tt (Vec (len i64) (ref i64)))
+(struct Span (name str) (size i64))
+
+;; Calls generated accessors and predicates with the shadowing definitions in scope.
+(def main ()
+  (let ((x (Vec 11 22))
+        (s (make-span "test" 3)))
+    (list (tt-p x) (vec-p x) (vec-len x) (vec-ref x)
+          (span-p s) (span-size (span-with-size s 9)))))

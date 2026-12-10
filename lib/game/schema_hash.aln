@@ -1,0 +1,39 @@
+;;; lib/game/schema_hash.aln -- Mechanical AGST1 SHA-256 schema-hash computation & drift verification.
+;;;
+;;; Kept separate from game.core so lean arcade Wasm builds do not need to bundle SHA-256
+;;; at runtime while tests/game/test_schema_hash_drift.aln mechanically verifies exact equality
+;;; between every game's exported 32-byte ag_schema_hash and this formula.
+
+(module game.schema_hash
+  (export ag-compute-schema-hash bytes->hex-lower)
+
+  ;; Mechanical AGST1 schema hash:
+  ;; SHA-256("AGST1\0" || game-id || "\0" || u32le(fmt-ver) || SHA-256(contract) || body-desc).
+  (def ag-compute-schema-hash ((game-id str) (fmt-ver i64) (contract str) (body-desc str)) -> str
+    (let* ((phash (sha256 contract))
+           ((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "AGST1"))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 0))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 game-id))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 0))
+           ((sb5 !strbuf) (strbuf-push-u32! sb4 fmt-ver))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 phash))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 body-desc)))
+      (sha256 (strbuf-to-str sb7))))
+
+  (def- hex-nibble ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  (def- bytes->hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-nibble (fxshr b 4))))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble (fxand b 15)))))
+        (bytes->hex-loop s (fx+ i 1) n sb2))))
+
+  (def bytes->hex-lower ((s str)) -> str
+    (let* ((n (len s))
+           ((sb0 !strbuf) (strbuf-new (fx* n 2)))
+           ((sb1 !strbuf) (bytes->hex-loop s 0 n sb0)))
+      (strbuf-to-str sb1))))

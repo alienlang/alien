@@ -1,0 +1,2182 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_codec_test.aln -- AlienOS boot-pkg codecs, BlobRef streaming, SIG-HYBRID-1 and boot KDF
+;;;
+;;; Verifies track bpk-2-codecs-signatures (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 4, 5, 6.3, 8.3 and
+;;; Appendices B and C) against lib/os_boot_codec.aln, lib/os_boot_blob.aln, lib/os_boot_sig.aln and
+;;; lib/os_boot_kdf.aln:
+;;;   1. Appendix C, parsed from the design document: the demo anchors re-derived from their public seeds, both
+;;;      AOST1 sets, every payload and bundle CID, the AOSA1, AOSI1 and AOSU1 wire fixtures (decode, re-encode,
+;;;      digest), the release and rotation statements with their deterministic hybrid signatures and SigBlocks, the
+;;;      trust package, the payload region and slot image, the measurement chain, the key hierarchy (raw outputs
+;;;      and crypto_safe KAT tags), the freshness, genesis and AOSK commitment records.
+;;;   2. BlobRef: the AlienFS leaf, node and 64/65-leaf singleton-promotion fixtures reused verbatim, byte parity
+;;;      with the AlienFS reference over boundary sizes, chunk-by-chunk streaming, and every rejection.
+;;;   3. Signatures: hybrid AND (either component failing rejects the block), unknown and wrong-role skips,
+;;;      thresholds, the ML-DSA context separation, and framing errors before any signature check.
+;;;   4. Negative vectors of Appendix C item 17 that these modules own, each with its first expected rejection,
+;;;      plus every truncation and a trailing byte of every wire fixture (ERR_CORRUPT, never a crash).
+;;;   5. The admissible v1 fixture of Appendix C: a manifest pair and an AOSI1 with empty ceiling lists and a
+;;;      matching IPC request, built by the codecs, passing the manifest-only stage, with frozen digests.
+;;;   6. CS-3: os_boot_kdf equals crypto_safe derive-subkey on every Section 8.3 domain (compared through
+;;;      AES-256-GCM-SIV KAT tags, since crypto_safe keys are opaque).
+;;;   7. Policy: lib/os_boot_policy.aln Section 9.1 validation and the Section 5.3 policy join.
+;;;   8. tools/scripts/alien-pkg.aln end to end: build, anchors and release reproduce the fixtures byte for byte,
+;;;      verify and inspect accept them, and the release builder and verifier refuse every listed violation.
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import crypto_safe :as cs)
+(import os_access_cert :as afs)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_kdf :as kd)
+(import os_boot_policy :as bp)
+
+;; Assert ok; prints [FAIL] with msg and returns nil on failure, else passes `passed` through.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+      passed
+    (progn (print-err (cat "[FAIL] os_boot codec: " msg)) nil)))
+
+;; True when every element is true.
+(def- all-p ((xs (list bool))) -> bool
+  (or (null xs) (and (car xs) (all-p (cdr xs)))))
+
+;; The error code prefix of an Err result ("" for Ok).
+(def- err-code ((r (res/Result any str))) -> str
+  (if (res/ok-p r)
+      ""
+    (let* ((e (res/err-err r)) (i (string-find e ":" 0)))
+      (if (fx< i 0) e (sub e 0 i)))))
+
+;; True when r failed with exactly this error code.
+(def- fails-with-p ((r (res/Result any str)) (code str)) -> bool
+  (equal (err-code r) code))
+
+;; Raw bytes of a hex string ("" when malformed).
+(def- unhex ((h str)) -> str
+  (let ((b (s/hex-to-bytes h)))
+    (if (null b) "" b)))
+
+;; True when got equals a non-empty expected value (so a missing marker or a failed computation never passes).
+(def- same ((got str) (want str)) -> bool
+  (and (fx>= (len want) 8) (equal got want)))
+
+;; Lowercase hex.
+(def- hex ((b str)) -> str
+  (bc/bpk-hex b))
+
+;; n copies of x.
+(def- rep ((x str) (n i64)) -> str
+  (rep-acc x n ""))
+
+;; n copies of x appended to acc.
+(def- rep-acc ((x str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-acc x (fx- n 1) (cat acc x))))
+
+;; Bytes 0 .. n-1 offset by base (mod 256).
+(def- seq-bytes ((base i64) (n i64)) -> str
+  (seq-acc base 0 n ""))
+
+;; Accumulate seq-bytes.
+(def- seq-acc ((base i64) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (seq-acc base (fx+ i 1) n (cat acc (bytes-byte (fxand (fx+ base i) 255))))))
+
+;; b with byte at index i xor-ed with mask.
+(def- flip ((b str) (i i64) (mask i64)) -> str
+  (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) mask)) (sub b (fx+ i 1) (len b))))
+
+;; b with bytes [i, i + len(x)) replaced by x.
+(def- splice ((b str) (i i64) (x str)) -> str
+  (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
+
+;; ---------------------------------------------------------------------------
+;; Appendix C loader
+;; ---------------------------------------------------------------------------
+
+;; The design document, relative to the repository root.
+(def- design-doc () -> str
+  "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")
+
+;; The text of the section starting at heading `from` up to heading `to` ("" when absent).
+(def- section ((doc str) (from str) (to str)) -> str
+  (let ((a (string-find doc from 0)))
+    (if (fx< a 0)
+        ""
+      (let ((b (string-find doc to (fx+ a 1))))
+        (if (fx< b 0) "" (sub doc a b))))))
+
+;; Number of occurrences of needle in text from position p.
+(def- count-occ ((text str) (needle str) (p i64) (n i64)) -> i64
+  (let ((i (string-find text needle p)))
+    (if (fx< i 0) n (count-occ text needle (fx+ i 1) (fx+ n 1)))))
+
+;; True when c is a lowercase hex digit.
+(def- hex-digit-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+;; The end of the hex run starting at p.
+(def- hex-run-end ((t0 str) (p i64)) -> i64
+  (if (and (fx< p (len t0)) (hex-digit-p (byte t0 p))) (hex-run-end t0 (fx+ p 1)) p))
+
+;; The first run of at least min hex digits at or after p (as text), or "".
+(def- next-hex ((t0 str) (p i64) (min i64)) -> str
+  (cond
+    ((fx>= p (len t0)) "")
+    ((hex-digit-p (byte t0 p))
+     (let ((e (hex-run-end t0 p)))
+       (if (fx>= (fx- e p) min) (sub t0 p e) (next-hex t0 e min))))
+    (t (next-hex t0 (fx+ p 1) min))))
+
+;; The first 32-hex-digit-or-longer value after the unique marker in text ("" when the marker is absent or not
+;; unique, so a moved or duplicated vector fails the test instead of matching the wrong value).
+(def- hex-after ((text str) (marker str)) -> str
+  (if (fx= (count-occ text marker 0 0) 1)
+      (next-hex text (fx+ (string-find text marker 0) (len marker)) 8)
+    ""))
+
+;; The first decimal integer after the unique marker in text (-1 when absent or not unique).
+(def- int-after ((text str) (marker str)) -> i64
+  (if (not (fx= (count-occ text marker 0 0) 1))
+      -1
+    (int-from text (fx+ (string-find text marker 0) (len marker)))))
+
+;; The first decimal integer (commas allowed as digit separators) at or after p, or -1.
+(def- int-from ((t0 str) (p i64)) -> i64
+  (cond
+    ((fx>= p (len t0)) -1)
+    ((and (fx>= (byte t0 p) 48) (fx<= (byte t0 p) 57)) (int-digits t0 p 0))
+    (t (int-from t0 (fx+ p 1)))))
+
+;; Accumulate the digits (skipping commas between digits) at p.
+(def- int-digits ((t0 str) (p i64) (acc i64)) -> i64
+  (cond
+    ((fx>= p (len t0)) acc)
+    ((and (fx>= (byte t0 p) 48) (fx<= (byte t0 p) 57)) (int-digits t0 (fx+ p 1) (fx+ (fx* acc 10) (fx- (byte t0 p) 48))))
+    ((and (fx= (byte t0 p) 44) (fx< (fx+ p 1) (len t0)) (fx>= (byte t0 (fx+ p 1)) 48) (fx<= (byte t0 (fx+ p 1)) 57))
+     (int-digits t0 (fx+ p 1) acc))
+    (t acc)))
+
+;; The fenced hex blocks of text in order (each block's lines concatenated).
+(def- fenced ((ls (list str)) (in bool) (cur str) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (s/trim (car ls)) "```")
+     (if in (fenced (cdr ls) nil "" (cons cur acc)) (fenced (cdr ls) t "" acc)))
+    (in (fenced (cdr ls) t (cat cur (s/trim (car ls))) acc))
+    (t (fenced (cdr ls) nil cur acc))))
+
+;; The loaded vectors: Appendix C text, its fenced blocks (raw bytes), and the AlienFS Appendix A.3 text.
+(struct Kat (c str) (blocks (list str)) (fs str))
+
+;; Raw bytes of each hex block.
+(def- unhex-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (unhex-all (cdr xs) (cons (unhex (car xs)) acc))))
+
+;; Load Appendix C of the design and the AlienFS boundary fixtures.
+(def- load-vec () -> Kat (!io !fs-ro)
+  (let* ((doc (read-file (design-doc)))
+         (ctext (section doc "\n## Appendix C" "\n## Appendix D"))
+         (fdoc (read-file "docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md")))
+    (make-kat ctext (unhex-all (fenced (s/split-lines ctext) nil "" nil) nil) fdoc)))
+
+;; Block i of the vectors ("" when absent).
+(def- block ((v Kat) (i i64)) -> str
+  (if (fx< i (len (kat-blocks v))) (at (kat-blocks v) i) ""))
+
+;; Hex value after a marker of Appendix C, as raw bytes ("" when absent).
+(def- cv ((v Kat) (marker str)) -> str
+  (unhex (hex-after (kat-c v) marker)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Demo trust anchors (Appendix C item 1)
+;; ---------------------------------------------------------------------------
+
+;; One demo signer: role, Ed25519 seed and public key, ML-DSA-65 seed and public key, key id.
+(struct Demo (role i64) (ed-seed str) (ed-pk str) (xi str) (ml-pk str) (id str))
+
+;; The demo anchor k (1..4) re-derived from its public seeds.
+(def- demo-key ((k i64) (role i64)) -> Demo
+  (let* ((seed (sha256 (cat "AOST1-DEMO-ED25519-" (str k))))
+         (xi (sha256 (cat "AOST1-DEMO-MLDSA65-" (str k))))
+         (ed (c/ed25519-public-key seed))
+         (kp (md/mldsa-keygen 65 xi))
+         (edpk (if (res/ok-p ed) (res/ok-val ed) ""))
+         (mlpk (if (res/ok-p kp) (md/keypair-pk (res/ok-val kp)) "")))
+    (make-demo role seed edpk xi mlpk (bc/bpk-key-id edpk mlpk))))
+
+;; The four demo anchors in anchor order (roles PLATFORM, RELEASE, STORE, RECOVERY).
+(def- demo-keys () -> (list Demo)
+  (list (demo-key 1 1) (demo-key 2 2) (demo-key 3 4) (demo-key 4 8)))
+
+;; Demo k (1-based) of ks.
+(def- dk ((ks (list Demo)) (k i64)) -> Demo
+  (at ks (fx- k 1)))
+
+;; The TrustKey of a demo signer.
+(def- tkey ((d Demo)) -> bc/TrustKey
+  (bc/make-trustkey (demo-id d) (demo-role d) (demo-ed-pk d) (demo-ml-pk d)))
+
+;; Insert a key into a list sorted by key id.
+(def- ins-key ((k bc/TrustKey) (ks (list bc/TrustKey))) -> (list bc/TrustKey)
+  (cond
+    ((null ks) (list k))
+    ((bc/bpk-bytes-lt-p (bc/trustkey-key-id k) (bc/trustkey-key-id (car ks))) (cons k ks))
+    (t (cons (car ks) (ins-key k (cdr ks))))))
+
+;; Sort trust keys by key id.
+(def- sort-keys ((ks (list bc/TrustKey)) (acc (list bc/TrustKey))) -> (list bc/TrustKey)
+  (if (null ks) acc (sort-keys (cdr ks) (ins-key (car ks) acc))))
+
+;; The demo anchor set at an epoch (device class 1, thresholds 1/1/1/1, the given AOSBS1 pin).
+(def- demo-set ((ks (list Demo)) (epoch i64) (pin str)) -> bc/TrustAnchorSet
+  (bc/make-trustanchorset 1 epoch 1 1 1 1 1 pin
+                          (sort-keys (list (tkey (dk ks 1)) (tkey (dk ks 2)) (tkey (dk ks 3)) (tkey (dk ks 4))) nil)))
+
+;; Check every anchor value of item 1 and both AOST1 encodings.
+(def- test-anchors ((v Kat) (ks (list Demo))) -> bool (!io)
+  (let* ((names (list "Anchor 1 (`PLATFORM`)" "Anchor 2 (`RELEASE`)" "Anchor 3 (`STORE`)" "Anchor 4 (`RECOVERY`)"))
+         (pin (cv v "aosbs1_pin = "))
+         (w1 (bc/bpk-aost1-encode (demo-set ks 1 pin)))
+         (w2 (bc/bpk-aost1-encode (demo-set ks 2 pin)))
+         (d1 (bc/bpk-aost1-decode w1)))
+    (all-p
+     (list (chk (fx= (len pin) 32) "Appendix C aosbs1_pin present" t)
+           (anchor-ok v (dk ks 1) (at names 0)) (anchor-ok v (dk ks 2) (at names 1))
+           (anchor-ok v (dk ks 3) (at names 2)) (anchor-ok v (dk ks 4) (at names 3))
+           (chk (fx= (len w1) 7994) "epoch-1 AOST1 is 7994 bytes" t)
+           (chk (same (hex (sha256 w1)) (hex-after (kat-c v) "`aost1 = ")) "epoch-1 aost1 digest" t)
+           (chk (fx= (len w2) 7994) "epoch-2 AOST1 is 7994 bytes" t)
+           (chk (same (hex (sha256 w2)) (hex-after (kat-c v) "a real rotation changes keys): ")) "epoch-2 aost1 digest" t)
+           (chk (and (res/ok-p d1) (equal (bc/bpk-aost1-encode (res/ok-val d1)) w1)) "AOST1 decode/encode round trip" t)
+           (chk (and (res/ok-p d1) (key-order-p (bc/trustanchorset-anchors (res/ok-val d1)) ks)) "anchors in key_id order 1, 3, 2, 4" t)))))
+
+;; True when the decoded anchors are demo anchors 1, 3, 2, 4 in that order.
+(def- key-order-p ((as (list bc/TrustKey)) (ks (list Demo))) -> bool
+  (and (fx= (len as) 4)
+       (equal (bc/trustkey-key-id (at as 0)) (demo-id (dk ks 1))) (equal (bc/trustkey-key-id (at as 1)) (demo-id (dk ks 3)))
+       (equal (bc/trustkey-key-id (at as 2)) (demo-id (dk ks 2))) (equal (bc/trustkey-key-id (at as 3)) (demo-id (dk ks 4)))))
+
+;; One anchor line: Ed25519 public key, ML-DSA-65 public key digest and key id.
+(def- anchor-ok ((v Kat) (d Demo) (name str)) -> bool (!io)
+  (let* ((i (string-find (kat-c v) name 0))
+         (e (if (fx< i 0) -1 (string-find (kat-c v) "\n" i)))
+         (line (if (or (fx< i 0) (fx< e 0)) "" (sub (kat-c v) i e))))
+    (all-p
+     (list (chk (fx> (len line) 0) (cat name " present in Appendix C") t)
+           (chk (same (hex (demo-ed-pk d)) (hex-after line "ed25519_pk = ")) (cat name " ed25519_pk") t)
+           (chk (fx= (len (demo-ml-pk d)) 1952) (cat name " ML-DSA-65 key is 1952 bytes") t)
+           (chk (same (hex (sha256 (demo-ml-pk d))) (hex-after line "sha256(mldsa65_pk) = ")) (cat name " ML-DSA-65 key digest") t)
+           (chk (same (hex (demo-id d)) (hex-after line "key_id = ")) (cat name " key_id") t)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Payloads and BlobRef (Appendix C items 2 and 5, AlienFS Appendix A.3 item 3)
+;; ---------------------------------------------------------------------------
+
+;; The demo payloads: Stage 1 image, kernel, init, the two entries and the icon.
+(struct Pay (stage1 str) (kernel str) (init str) (files str) (pic str) (icon str))
+
+;; Kernel byte i = (31 i + 7) mod 256 for i in 0..n-1.
+(def- kernel-bytes ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (kernel-bytes (fx+ i 1) n (cat acc (bytes-byte (fxand (fx+ (fx* 31 i) 7) 255))))))
+
+;; The demo payloads of item 2.
+(def- demo-pay () -> Pay
+  (make-pay (rep "ALIEN-STAGE1-DEMO\n" 64) (kernel-bytes 0 10000 "") (rep "ALIEN-INIT-DEMO\n" 300)
+            (rep "ALIEN-FILES-X64-DEMO\n" 50) (rep "ALIEN-PIC-X64-DEMO\n" 60) "ALIENPIC-ICON"))
+
+;; Feed data chunk by chunk (chunk bytes each, the last shorter) into a verifier.
+(def- stream ((st bb/BlobState) (data str) (off i64) (chunk i64)) -> (res/Result bb/BlobState str)
+  (if (fx>= off (len data))
+      (res/Ok st)
+    (let* ((e (if (fx> (fx+ off chunk) (len data)) (len data) (fx+ off chunk)))
+           (r (bb/bpk-blob-feed st (sub data off e))))
+      (if (res/err-p r) r (stream (res/ok-val r) data e chunk)))))
+
+;; Streamed verification of data against cid with chunk size chunk.
+(def- stream-check ((data str) (cid str) (chunk i64)) -> (res/Result bool str)
+  (let ((r (stream (bb/bpk-blob-new cid chunk (len data)) data 0 chunk)))
+    (if (res/err-p r) (res/Err (res/err-err r)) (bb/bpk-blob-finish (res/ok-val r)))))
+
+;; Payload CIDs of item 2 and the streaming verifier over each payload.
+(def- test-payloads ((v Kat) (p Pay)) -> bool (!io)
+  (let* ((k (pay-kernel p)) (kc (bb/bpk-blob-cid k 4096)))
+    (all-p
+     (list (chk (fx= (len (pay-stage1 p)) 1152) "Stage 1 demo image is 1,152 bytes" t)
+           (chk (same (hex (bb/bpk-blob-cid (pay-stage1 p) 4096)) (hex-after (kat-c v) "(1,152 B, one leaf) `")) "Stage 1 CID" t)
+           (chk (same (hex (bb/bpk-blob-leaf (sub k 0 4096))) (hex-after (kat-c v) "leaf 0 `")) "kernel leaf 0" t)
+           (chk (same (hex (bb/bpk-blob-leaf (sub k 8192 10000))) (hex-after (kat-c v) "leaf 2 `")) "kernel leaf 2" t)
+           (chk (same (hex kc) (hex-after (kat-c v) "`kernel_cid = ")) "kernel_cid" t)
+           (chk (same (hex (bb/bpk-blob-cid (pay-init p) 4096)) (hex-after (kat-c v) "`init_cid = ")) "init_cid" t)
+           (chk (same (hex (bb/bpk-blob-cid (pay-files p) 4096)) (hex-after (kat-c v) "(1,050 B) `")) "files entry CID" t)
+           (chk (same (hex (bb/bpk-blob-cid (pay-pic p) 4096)) (hex-after (kat-c v) "(1,140 B) `")) "alien-pic entry CID" t)
+           (chk (same (hex (bb/bpk-blob-cid (pay-icon p) 4096)) (hex-after (kat-c v) "(13 B) `")) "icon resource CID" t)
+           (chk (res/ok-p (stream-check k kc 4096)) "kernel streams and verifies chunk by chunk" t)
+           (chk (all-p (list (fails-with-p (stream-check (flip k 5 1) kc 4096) "ERR_CORRUPT")
+                             (fails-with-p (stream-check (flip k 4100 128) kc 4096) "ERR_CORRUPT")
+                             (fails-with-p (stream-check (flip k 9999 1) kc 4096) "ERR_CORRUPT")))
+                "a flipped bit in any kernel leaf fails the kernel_cid check" t)
+           (chk (fails-with-p (bb/bpk-blob-feed (bb/bpk-blob-new kc 4096 10000) (sub k 0 4095)) "ERR_CORRUPT")
+                "a short non-final chunk is refused" t)
+           (chk (fails-with-p (stream (bb/bpk-blob-new kc 4096 9999) k 0 4096) "ERR_CORRUPT") "bytes beyond the declared size are refused" t)
+           (chk (fails-with-p (bb/bpk-blob-finish (res/ok-val (stream (bb/bpk-blob-new kc 4096 10000) (sub k 0 8192) 0 4096))) "ERR_CORRUPT")
+                "finishing before the declared size is refused" t)
+           (chk (fails-with-p (bb/bpk-blob-check k (flip kc 0 1) 4096) "ERR_CORRUPT") "a wrong expected CID is refused" t)
+           (chk (fails-with-p (bb/bpk-blob-feed (bb/bpk-blob-new kc 0 10000) (sub k 0 1)) "ERR_CORRUPT") "chunk size 0 is refused" t)
+           (chk (fails-with-p (bb/bpk-blob-feed (bb/bpk-blob-new kc 3000 10000) (sub k 0 3000)) "ERR_CORRUPT")
+                "a chunk size that is not a power of two is refused" t)
+           (chk (fails-with-p (bb/bpk-blob-feed (bb/bpk-blob-new (bb/bpk-blob-leaf (sub k 0 5000)) 4096 5000) (sub k 0 5000)) "ERR_CORRUPT")
+                "a final chunk longer than chunk_size is refused (no single-leaf CID for a two-leaf blob)" t)
+           (chk (fails-with-p (bb/bpk-blob-check "" (bb/bpk-blob-leaf "") 0) "ERR_CORRUPT") "an empty blob with an invalid chunk size is refused" t)
+           (chk (fails-with-p (bb/bpk-blob-check k "" 4096) "ERR_CORRUPT") "an expected CID that is not 32 bytes is refused" t)
+           (chk (let ((r (bb/bpk-blob-feed (bb/bpk-blob-new (bb/bpk-blob-leaf "") 4096 0) "")))
+                  (and (res/ok-p r) (res/ok-p (bb/bpk-blob-finish (res/ok-val r)))
+                       (fails-with-p (bb/bpk-blob-feed (res/ok-val r) "") "ERR_CORRUPT")))
+                "a 0-byte blob takes exactly one empty feed" t)
+           (chk (fails-with-p (bb/bpk-blob-feed (bb/bpk-blob-new kc 64 (fx+ (fx* 16777216 64) 1)) (sub k 0 64)) "ERR_CORRUPT")
+                "a declared size above 64^4 chunks is refused" t)))))
+
+;; The AlienFS fixtures, reused verbatim from its Appendix A.3 item 3.
+(def- test-afs-fixtures ((v Kat)) -> bool (!io)
+  (let* ((t3 (section (kat-fs v) "#### Part 1: Standalone Codec" "4. **`canon_ObjectMeta`"))
+         (le (bb/bpk-blob-leaf "")) (lh (bb/bpk-blob-leaf "hello")))
+    (all-p
+     (list (chk (fx> (len t3) 0) "AlienFS Appendix A.3 Part 1 present" t)
+           (chk (same (hex le) (hex-after t3 "`leaf_empty = ")) "AlienFS leaf_empty" t)
+           (chk (same (hex lh) (hex-after t3 "`leaf_hello = ")) "AlienFS leaf_hello" t)
+           (chk (same (hex (bb/bpk-blob-node (list le lh))) (hex-after t3 "`node_pair  = ")) "AlienFS node_pair" t)
+           (chk (same (hex (bb/bpk-blob-cid (seq-bytes 0 64) 1)) (hex-after t3 "`merkle64 == ")) "AlienFS merkle64" t)
+           (chk (same (hex (bb/bpk-blob-cid (seq-bytes 0 65) 1)) (hex-after t3 "2-child root with `merkle64`) `== "))
+                "AlienFS merkle65 (singleton promotion)" t)
+           (chk (res/ok-p (bb/bpk-blob-check "" le 4096)) "the empty object verifies as leaf_empty" t)
+           (chk (fails-with-p (bb/bpk-blob-check "" lh 4096) "ERR_CORRUPT") "the empty object against another CID fails" t)))))
+
+;; Byte parity with the AlienFS reference CID over sizes around every tree boundary (chunk size 64).
+(def- parity-sizes () -> (list i64)
+  (list 1 63 64 65 128 4095 4096 4097 4160 8192 262143 262144 262145 266240 266241))
+
+;; True when this module and AlienFS agree on the CID of an n-byte blob.
+(def- parity-ok-p ((n i64)) -> bool
+  (let* ((d (kernel-bytes 0 n "")) (a (afs/os-cert-blob-cid-raw d 64)))
+    (and (res/ok-p a) (equal (res/ok-val a) (bb/bpk-blob-cid d 64)) (res/ok-p (stream-check d (res/ok-val a) 64)))))
+
+;; Run the parity sizes.
+(def- test-parity ((ns (list i64))) -> bool (!io)
+  (or (null ns)
+      (and (chk (parity-ok-p (car ns)) (cat "BlobRef parity with AlienFS at " (str (car ns)) " bytes") t)
+           (test-parity (cdr ns)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Manifests, policy and release (Appendix C items 3 to 6)
+;; ---------------------------------------------------------------------------
+
+;; A SysBundle: u32 len || AOSA1 || entry blobs || resource blobs.
+(def- sys-bundle ((aosa1 str) (blobs (list str))) -> str
+  (bc/bpk-sysbundle-encode aosa1 blobs))
+
+;; The demo payload region: kernel, init, files bundle, alien-pic bundle.
+(def- demo-region ((v Kat) (p Pay)) -> str
+  (cat (pay-kernel p) (pay-init p) (sys-bundle (block v 0) (list (pay-files p))) (sys-bundle (block v 1) (list (pay-pic p) (pay-icon p)))))
+
+;; Round trip of a decoder/encoder pair over wire w.
+(def- aosa1-rt-p ((w str)) -> bool
+  (let ((d (bc/bpk-aosa1-decode w)))
+    (and (res/ok-p d) (equal (bc/bpk-aosa1-encode (res/ok-val d)) w))))
+
+;; The manifest, policy and release fixtures.
+(def- test-manifests ((v Kat) (p Pay)) -> bool (!io)
+  (let* ((fa (block v 0)) (pa (block v 1)) (iw (block v 2)) (uw (block v 3))
+         (di (bc/bpk-aosi1-decode iw)) (du (bc/bpk-aosu1-decode uw t))
+         (region (demo-region v p)))
+    (all-p
+     (list (chk (and (fx= (len fa) 205) (same (hex (sha256 fa)) (hex-after (kat-c v) "(`205` B, `aosa1 = "))) "files AOSA1 fixture" t)
+           (chk (and (fx= (len pa) 262) (same (hex (sha256 pa)) (hex-after (kat-c v) "(`262` B, `aosa1 = "))) "alien-pic AOSA1 fixture" t)
+           (chk (aosa1-rt-p fa) "files AOSA1 decode/encode round trip" t)
+           (chk (aosa1-rt-p pa) "alien-pic AOSA1 decode/encode round trip" t)
+           (chk (and (fx= (len iw) 289) (same (hex (sha256 iw)) (hex-after (kat-c v) "(`289` B, `aosi1 = "))) "AOSI1 fixture" t)
+           (chk (and (res/ok-p di) (equal (bc/bpk-aosi1-encode (res/ok-val di)) iw)) "AOSI1 decode/encode round trip" t)
+           (chk (and (fx= (len uw) 549) (same (hex (sha256 uw)) (hex-after (kat-c v) "(`549` B, `aosu1 = "))) "AOSU1 fixture" t)
+           (chk (and (res/ok-p du) (equal (bc/bpk-aosu1-encode (res/ok-val du)) uw)) "AOSU1 decode/encode round trip" t)
+           (chk (and (res/ok-p du) (release-binds-p (res/ok-val du) v p)) "AOSU1 binds the payload CIDs, AOSI1 and both bundles" t)
+           (chk (and (fx= (len region) 17478) (same (hex (sha256 region)) (hex-after (kat-c v) "`17478` B, `sha256 = "))) "payload region" t)
+           (chk (and (res/ok-p du) (fx= (bc/bpk-region-len (res/ok-val du)) (len region))) "region length from AOSU1" t)
+           (chk (and (fx= (int-after (kat-c v) "`SysBundle(files)` at offset `") 14800)
+                     (fx= (int-after (kat-c v) "`SysBundle(alien-pic)` at offset `") 16059))
+                "bundle offsets of item 5" t)))))
+
+;; The decoded demo release lists both payload CIDs, the AOSI1 digest and both bundles at their offsets.
+(def- release-binds-p ((m bc/ReleaseManifest) (v Kat) (p Pay)) -> bool
+  (let ((as (bc/releasemanifest-apps m)))
+    (and (equal (bc/releasemanifest-kernel-cid m) (bb/bpk-blob-cid (pay-kernel p) 4096))
+         (fx= (bc/releasemanifest-kernel-size m) 10000)
+         (equal (bc/releasemanifest-init-cid m) (bb/bpk-blob-cid (pay-init p) 4096)) (fx= (bc/releasemanifest-init-size m) 4800)
+         (equal (bc/releasemanifest-aosi1 m) (sha256 (block v 2))) (fx= (len as) 2)
+         (equal (bc/sysbundleref-app-id (at as 0)) "example.alienos.files") (equal (bc/sysbundleref-aosa1 (at as 0)) (sha256 (block v 0)))
+         (fx= (bc/sysbundleref-offset (at as 0)) 14800) (fx= (bc/sysbundleref-len (at as 0)) 1259)
+         (equal (bc/sysbundleref-app-id (at as 1)) "example.alienos.pic") (equal (bc/sysbundleref-aosa1 (at as 1)) (sha256 (block v 1)))
+         (fx= (bc/sysbundleref-offset (at as 1)) 16059) (fx= (bc/sysbundleref-len (at as 1)) 1419)
+         (fx= (bc/releasemanifest-chunk-size m) 4096) (bc/bpk-zero32-p (bc/releasemanifest-trust-pkg-digest m))
+         (bc/bpk-zero32-p (bc/releasemanifest-next-recovery m)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Statements, hybrid signatures, SigBlocks, rotation and the slot image (Appendix C items 7 to 9)
+;; ---------------------------------------------------------------------------
+
+;; The deterministic hybrid SigBlock entry of signer d over stmt (ML-DSA-65 with rnd = 32 x 0x00, ctx "AOSTS1").
+(def- sign-entry ((d Demo) (stmt str) (ctx str)) -> bc/SigEntry
+  (let ((ed (c/ed25519-sign (demo-ed-seed d) stmt))
+        (ml (md/mldsa-sign-deterministic 65 (demo-xi d) stmt ctx)))
+    (bc/make-sigentry (demo-id d) (if (res/ok-p ed) (res/ok-val ed) "") (if (res/ok-p ml) (res/ok-val ml) ""))))
+
+;; Insert an entry by key id.
+(def- ins-entry ((e bc/SigEntry) (es (list bc/SigEntry))) -> (list bc/SigEntry)
+  (cond
+    ((null es) (list e))
+    ((bc/bpk-bytes-lt-p (bc/sigentry-key-id e) (bc/sigentry-key-id (car es))) (cons e es))
+    (t (cons (car es) (ins-entry e (cdr es))))))
+
+;; A SigBlock of signers ds over stmt, entries in key id order.
+(def- sigblock ((ds (list Demo)) (stmt str)) -> str
+  (bc/bpk-sigblock-encode (sort-entries ds stmt nil)))
+
+;; Entries of ds sorted by key id.
+(def- sort-entries ((ds (list Demo)) (stmt str) (acc (list bc/SigEntry))) -> (list bc/SigEntry)
+  (if (null ds) acc (sort-entries (cdr ds) stmt (ins-entry (sign-entry (car ds) stmt (sg/bpk-sig-ctx)) acc))))
+
+;; The prepared keys of a set (nil when preparation fails).
+(def- prep ((set bc/TrustAnchorSet)) -> (list sg/SigKey)
+  (let ((r (sg/bpk-sig-prepare set)))
+    (if (res/ok-p r) (res/ok-val r) nil)))
+
+;; n_valid as an integer (-1 for ERR_CORRUPT, -2 for ERR_SIG, -3 for another error).
+(def- nvalid ((r (res/Result i64 str))) -> i64
+  (cond
+    ((res/ok-p r) (res/ok-val r))
+    ((fails-with-p r "ERR_CORRUPT") -1)
+    ((fails-with-p r "ERR_SIG") -2)
+    (t -3)))
+
+;; The release statement and SigBlock of item 7 and the verifier's decisions over them.
+(def- test-release-sig ((v Kat) (ks (list Demo)) (keys (list sg/SigKey))) -> bool (!io)
+  (let* ((uw (block v 3)) (stmt (bc/bpk-stmt 2 (sha256 uw))) (e (sign-entry (dk ks 2) stmt "AOSTS1"))
+         (sb (bc/bpk-sigblock-encode (list e))) (role 2)
+         (sb-ed (bc/bpk-sigblock-encode (list (bc/make-sigentry (bc/sigentry-key-id e) (flip (bc/sigentry-ed-sig e) 7 1) (bc/sigentry-mldsa-sig e)))))
+         (sb-ml (bc/bpk-sigblock-encode (list (bc/make-sigentry (bc/sigentry-key-id e) (bc/sigentry-ed-sig e) (flip (bc/sigentry-mldsa-sig e) 100 4)))))
+         (uw2 (flip uw (fx- (len uw) 1) 1)))
+    (all-p
+     (list (chk (and (fx= (len stmt) 40) (same (hex (sha256 stmt)) (hex-after (kat-c v) "(40 B), `sha256(stmt) = "))) "release statement" t)
+           (chk (same (hex (bc/sigentry-ed-sig e)) (hex-after (kat-c v) "   - Ed25519 signature: `")) "release Ed25519 signature" t)
+           (chk (and (fx= (len (bc/sigentry-mldsa-sig e)) 3309)
+                     (same (hex (sha256 (bc/sigentry-mldsa-sig e))) (hex-after (kat-c v) "`3309` B, `sha256 = ")))
+                "release ML-DSA-65 signature (deterministic)" t)
+           (chk (not (md/mldsa-verify 65 (demo-ml-pk (dk ks 2)) stmt "AOSTS2" (bc/sigentry-mldsa-sig e))) "ML-DSA-65 under ctx AOSTS2 fails" t)
+           (chk (and (fx= (len sb) 3406) (same (hex (sha256 sb)) (hex-after (kat-c v) "`3406` B, `sha256 = "))) "release SigBlock" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt sb)) 1) "the RELEASE anchor counts once" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count-doc keys 2 uw sb)) 1) "kind 2 over the AOSU1 document counts once" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys (bc/bpk-stmt 1 (sha256 uw)) (sigblock (list (dk ks 2)) (bc/bpk-stmt 1 (sha256 uw))))) 0)
+                "a RELEASE entry over a kind-1 statement is skipped (PLATFORM keys only), never counted" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys (bc/bpk-stmt 3 (sha256 uw)) (sigblock (list (dk ks 2)) (bc/bpk-stmt 3 (sha256 uw))))) 0)
+                "a RELEASE entry over a kind-3 statement is skipped (RECOVERY keys only)" t)
+           (chk (and (fx= (nvalid (sg/bpk-sig-count keys (splice stmt 0 "XOSTS1") sb)) -1) (fx= (nvalid (sg/bpk-sig-count keys (splice stmt 7 (bytes-byte 4)) sb)) -1))
+                "a statement without the AOSTS1 prefix or of a kind no v1 path verifies is refused" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count-doc keys 3 uw sb)) 0) "kind 3 needs ROLE-RECOVERY" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count-doc keys 4 uw sb)) -1) "kind 4 has no v1 verifier" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt sb-ed)) -2) "a flipped Ed25519 signature rejects the block" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt sb-ml)) -2) "a flipped ML-DSA-65 signature rejects the block" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count-doc keys 2 uw2 sb)) -2) "a mutated version_label no longer verifies" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count-doc keys 2 uw2 (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 uw2))))) 1)
+                "the re-signed mutation verifies" t)
+           (chk (and (res/ok-p (bc/bpk-aosu1-decode uw2 t)) (not (equal (sha256 uw2) (sha256 uw)))) "the re-signed mutation parses with a different aosu1" t)
+           (chk (fx= (root3-of uw2 ks keys) 1) "the re-signed mutation admits (root 3)" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (sigblock (list (dk ks 1) (dk ks 2)) stmt))) 1)
+                "a PLATFORM co-signature does not count for RELEASE" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys (bc/bpk-stmt 1 (sha256 uw)) (sigblock (list (dk ks 1) (dk ks 2)) (bc/bpk-stmt 1 (sha256 uw))))) 1)
+                "and the RELEASE signature does not count for PLATFORM" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count nil stmt sb)) 0) "an unknown key id is skipped" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys (sub stmt 0 39) sb)) -1) "a short statement is refused" t)
+           (chk (and (sg/bpk-sig-meets 1 1) (not (sg/bpk-sig-meets 0 1)) (not (sg/bpk-sig-meets 3 0))) "threshold 0 disables its role" t)
+           (test-sigblock-framing e stmt keys)))))
+
+;; The entry bytes of e with its Ed25519 signature corrupted.
+(def- bad-body ((e bc/SigEntry)) -> str
+  (sub (bc/bpk-sigblock-encode (list (bc/make-sigentry (bc/sigentry-key-id e) (flip (bc/sigentry-ed-sig e) 0 1) (bc/sigentry-mldsa-sig e))))
+       1 3406))
+
+;; SigBlock framing errors are ERR_CORRUPT before any signature check.
+(def- test-sigblock-framing ((e bc/SigEntry) (stmt str) (keys (list sg/SigKey))) -> bool (!io)
+  (let* ((one (bc/bpk-sigblock-encode (list e)))
+         (body (sub one 1 (len one)))
+         (other (bc/make-sigentry (rep (bytes-byte 255) 32) (rep "x" 64) (rep "y" 3309)))
+         (low (bc/make-sigentry (rep (bytes-byte 0) 32) (rep "x" 64) (rep "y" 3309))))
+    (all-p
+     (list (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 2) body body))) -1) "a repeated key_id is ERR_CORRUPT" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 2) (sub (bc/bpk-sigblock-encode (list other)) 1 3406) body))) -1)
+                "descending key ids are ERR_CORRUPT" t)
+           (chk (and (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 2) (bad-body e) (sub (bc/bpk-sigblock-encode (list low)) 1 3406)))) -1)
+                     (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 2) (sub (bc/bpk-sigblock-encode (list low)) 1 3406) (bad-body e)))) -2))
+                "a bad known signature in descending order is ERR_CORRUPT (framing first), in ascending order ERR_SIG" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (bc/bpk-sigblock-encode (list low e)))) 1) "ascending unknown + known counts the known" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 0)))) -1) "count 0 is ERR_CORRUPT" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (cat (bytes-byte 17) (rep body 17)))) -1) "count 17 is ERR_CORRUPT" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (sub one 0 3405))) -1) "a truncated SigBlock is ERR_CORRUPT" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count keys stmt (cat one "z"))) -1) "a trailing byte is ERR_CORRUPT" t)))))
+
+;; Key validation at preparation: a small-order Ed25519 key or an ML-DSA key of the wrong length is refused.
+(def- test-key-validation ((ks (list Demo)) (pin str)) -> bool (!io)
+  (let* ((good (demo-set ks 1 pin))
+         (bad-ed (bc/make-trustanchorset 1 1 1 1 1 1 1 pin
+                                         (list (bc/make-trustkey (rep (bytes-byte 0) 32) 1 (cat (bytes-byte 1) (rep (bytes-byte 0) 31))
+                                                                 (demo-ml-pk (dk ks 1))))))
+         (bad-ml (bc/make-trustanchorset 1 1 1 1 1 1 1 pin
+                                         (list (bc/make-trustkey (rep (bytes-byte 0) 32) 1 (demo-ed-pk (dk ks 1))
+                                                                 (sub (demo-ml-pk (dk ks 1)) 0 1951))))))
+    (all-p
+     (list (chk (fx= (len (prep good)) 4) "the demo set prepares four keys" t)
+           (chk (fails-with-p (sg/bpk-sig-prepare bad-ed) "ERR_CORRUPT") "a small-order Ed25519 key is refused" t)
+           (chk (fails-with-p (sg/bpk-sig-prepare bad-ml) "ERR_CORRUPT") "a malformed ML-DSA-65 key is refused" t)))))
+
+;; The rotation statement and trust package of item 9, and the stale-prev negative vector.
+(def- test-rotation ((v Kat) (ks (list Demo)) (pin str)) -> bool (!io)
+  (let* ((w1 (bc/bpk-aost1-encode (demo-set ks 1 pin))) (w2 (bc/bpk-aost1-encode (demo-set ks 2 pin)))
+         (a1 (sha256 w1)) (a2 (sha256 w2))
+         (tr (bc/bpk-aostr1 a1 a1 a2 2)) (stmt (bc/bpk-stmt 1 (sha256 tr))) (e (sign-entry (dk ks 1) stmt "AOSTS1"))
+         (sb (bc/bpk-sigblock-encode (list e))) (pkg (bc/bpk-trust-package-encode w2 sb))
+         (sp (bc/bpk-trust-package-split pkg))
+         (stale (bc/bpk-aostr1 a1 (flip a1 0 1) a2 2))
+         (sb-stale (sigblock (list (dk ks 1)) (bc/bpk-stmt 1 (sha256 stale))))
+         (k1 (prep (demo-set ks 1 pin))) (k2 (prep (demo-set ks 2 pin))))
+    (all-p
+     (list (chk (and (fx= (len tr) 107) (same (hex (sha256 tr)) (hex-after (kat-c v) "`107` B, `sha256 = "))) "AOSTR1" t)
+           (chk (same (hex (sha256 stmt)) (hex-after (kat-c v) "|| sha256(AOSTR1)`, `sha256(stmt) = ")) "rotation statement" t)
+           (chk (same (hex (bc/sigentry-ed-sig e)) (hex-after (kat-c v) "; Ed25519 signature `")) "rotation Ed25519 signature" t)
+           (chk (same (hex (sha256 (bc/sigentry-mldsa-sig e))) (hex-after (kat-c v) "ML-DSA-65 signature `sha256 = ")) "rotation ML-DSA-65 signature" t)
+           (chk (same (hex (sha256 sb)) (hex-after (kat-c v) "`SigBlock` `sha256 = ")) "rotation SigBlock" t)
+           (chk (and (fx= (len pkg) 11408) (same (hex (sha256 pkg)) (hex-after (kat-c v) "`11408` B, `sha256 = "))) "TrustPackage" t)
+           (chk (and (res/ok-p sp) (equal (car (res/ok-val sp)) w2) (equal (cdr (res/ok-val sp)) sb)) "TrustPackage split" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count k1 stmt sb)) 1) "the current PLATFORM threshold over AOSTR1" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count k2 stmt sb)) 1) "the new PLATFORM threshold over AOSTR1" t)
+           (chk (fx= (nvalid (sg/bpk-sig-count k1 stmt sb-stale)) -2) "a package signed over a different prev_aost1 fails" t)
+           (chk (fails-with-p (bc/bpk-trust-package-split (cat pkg "z")) "ERR_CORRUPT") "a trailing byte after the package" t)
+           (chk (fails-with-p (bc/bpk-trust-package-split (sub pkg 0 11407)) "ERR_CORRUPT") "a truncated package" t)))))
+
+;; The demo slot image of item 8 and its framing.
+(def- test-slot ((v Kat) (p Pay) (ks (list Demo))) -> bool (!io)
+  (let* ((uw (block v 3)) (sb (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 uw))))
+         (img (bc/bpk-slot-encode uw sb "" (demo-region v p))) (fr (bc/bpk-slot-split img 1048576)))
+    (all-p
+     (list (chk (and (fx= (len img) 21453) (same (hex (sha256 img)) (hex-after (kat-c v) "`21453` B, `sha256 = "))) "demo slot image" t)
+           (chk (and (res/ok-p fr) (equal (bc/slotframe-aosu1-wire (res/ok-val fr)) uw) (equal (bc/slotframe-sigblock (res/ok-val fr)) sb)
+                     (equal (bc/slotframe-trust-pkg (res/ok-val fr)) "") (fx= (bc/slotframe-region-off (res/ok-val fr)) 3975))
+                "slot image framing" t)
+           (chk (fails-with-p (bc/bpk-slot-split img 21452) "ERR_CORRUPT") "a slot image larger than its partition" t)
+           (chk (fails-with-p (bc/bpk-slot-split (flip img 0 1) 1048576) "ERR_CORRUPT") "slot magic" t)
+           (chk (fails-with-p (bc/bpk-slot-split (splice img 8 (bc/bpk-u32 65537)) 1048576) "ERR_CORRUPT") "an AOSU1 length above its cap" t)
+           (chk (fails-with-p (bc/bpk-slot-split (sub img 0 600) 1048576) "ERR_CORRUPT") "a truncated slot frame" t)
+           (test-update img)))))
+
+;; The AOSUPD1 update artifact framing.
+(def- test-update ((img str)) -> bool (!io)
+  (let* ((u (res/ok-val (bc/bpk-update-encode img ""))) (u2 (res/ok-val (bc/bpk-update-encode img img))) (r (bc/bpk-update-split u 1048576 1048576)))
+    (all-p
+     (list (chk (and (res/ok-p r) (equal (car (res/ok-val r)) img) (equal (cdr (res/ok-val r)) "")) "AOSUPD1 round trip" t)
+           (chk (res/ok-p (bc/bpk-update-split u2 1048576 1048576)) "AOSUPD1 with a recovery image" t)
+           (chk (and (res/ok-p (bc/bpk-update-split u2 (len img) (len img)))
+                     (fails-with-p (bc/bpk-update-split u2 (fx- (len img) 1) (len img)) "ERR_CORRUPT")
+                     (fails-with-p (bc/bpk-update-split u2 (len img) (fx- (len img) 1)) "ERR_CORRUPT"))
+                "AOSUPD1 accepts images exactly at their partition sizes and refuses one byte over either" t)
+           (chk (and (fails-with-p (bc/bpk-update-split (res/ok-val (bc/bpk-update-encode "" img)) 1048576 1048576) "ERR_CORRUPT")
+                     (res/ok-p (bc/bpk-update-split (res/ok-val (bc/bpk-update-encode img "")) 1048576 1048576))
+                     (fails-with-p (bc/bpk-update-encode (s/repeat "u" 33554420) (s/repeat "r" 33554421)) "ERR_LIMIT")
+                     (res/ok-p (bc/bpk-update-encode (s/repeat "u" 33554420) (s/repeat "r" 33554420))))
+                "AOSUPD1 refuses an empty primary slot and allows an empty recovery slot; its encoder refuses a container above the string cap (ERR_LIMIT) and accepts one at it" t)
+           (chk (fails-with-p (bc/bpk-update-split u 21452 1048576) "ERR_CORRUPT") "an update slot above its partition" t)
+           (chk (fails-with-p (bc/bpk-update-split u2 1048576 21452) "ERR_CORRUPT") "an update recovery above its partition" t)
+           (chk (fails-with-p (bc/bpk-update-split (cat u "z") 1048576 1048576) "ERR_CORRUPT") "a trailing byte after the update" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Measurement, key hierarchy and keystore records (Appendix C items 11 to 13, 19 and 20)
+;; ---------------------------------------------------------------------------
+
+;; 32 zero bytes.
+(def- z32 () -> str
+  (bc/bpk-zero32))
+
+;; The thirteen Stage 1 boot events of the demo release (kinds 1..13 at indices 0..12).
+(def- boot-events ((v Kat) (p Pay) (m bc/ReleaseManifest) (aost1 str)) -> (list (pair i64 str))
+  (list (cons 1 (bb/bpk-blob-cid (pay-stage1 p) 4096)) (cons 2 (bc/bpk-mode-digest 1 aost1)) (cons 3 aost1)
+        (cons 4 (sha256 (block v 3))) (cons 5 (bc/releasemanifest-kernel-cid m)) (cons 6 (bc/releasemanifest-init-cid m))
+        (cons 7 (bc/releasemanifest-aosp1 m)) (cons 8 (bc/releasemanifest-aosbs1 m)) (cons 9 (bc/releasemanifest-aosn1 m))
+        (cons 10 (bc/releasemanifest-aosi1 m)) (cons 11 (bc/releasemanifest-aosd1 m)) (cons 12 (bc/releasemanifest-aosh1 m))
+        (cons 13 (bc/bpk-slot-digest 0 1 1))))
+
+;; The first n events of es.
+(def- take ((es (list (pair i64 str))) (n i64)) -> (list (pair i64 str))
+  (if (or (fx<= n 0) (null es)) nil (cons (car es) (take (cdr es) (fx- n 1)))))
+
+;; m_k of the chain: the first k events folded from zero.
+(def- chain-k ((es (list (pair i64 str))) (k i64)) -> str
+  (bc/bpk-meas-chain (z32) 0 (take es k)))
+
+;; Check m_1 .. m_13 against their Appendix C markers.
+(def- chain-ok ((v Kat) (es (list (pair i64 str))) (k i64)) -> bool (!io)
+  (if (fx> k 13)
+      t
+    (let ((mk (cond ((fx= k 2) "`m_2 = auth_meas = ") ((fx= k 13) "`m_13 = boot_meas = ") (t (cat "`m_" (str k) " = ")))))
+      (and (chk (same (hex (chain-k es k)) (hex-after (kat-c v) mk)) (cat "measurement m_" (str k)) t) (chain-ok v es (fx+ k 1))))))
+
+;; The measurement vectors of item 11.
+(def- test-measurement ((v Kat) (p Pay) (aost1 str)) -> bool (!io)
+  (let ((du (bc/bpk-aosu1-decode (block v 3) t)))
+    (if (not (chk (res/ok-p du) "demo AOSU1 decodes for the measurement chain" t))
+        nil
+      (let* ((m (res/ok-val du)) (es (boot-events v p m aost1)) (bm (chain-k es 13))
+             (r1 (bc/bpk-meas-extend bm 16 0 (sha256 (block v 0)))) (r2 (bc/bpk-meas-extend r1 16 1 (sha256 (block v 1)))))
+        (all-p
+         (list (chk (same (hex (bc/bpk-mode-digest 1 aost1)) (hex-after (kat-c v) "`mode_d = ")) "mode_d" t)
+               (chk (same (hex (bc/bpk-slot-digest 0 1 1)) (hex-after (kat-c v) "`slot_d = ")) "slot_d" t)
+               (chain-ok v es 1)
+               (chk (same (hex r1) (hex-after (kat-c v) "`APP-LAUNCH(files)` at `i = 0` gives `")) "runtime APP-LAUNCH(files)" t)
+               (chk (same (hex r2) (hex-after (kat-c v) "`APP-LAUNCH(alien-pic)` at `i = 1` gives `")) "runtime APP-LAUNCH(alien-pic)" t)
+               (chk (same (hex (bc/bpk-tpm-event 1 0 (bb/bpk-blob-cid (pay-stage1 p) 4096))) (hex-after (kat-c v) "boot event `i = 0`: `"))
+                    "TPM event digest" t)
+               (chk (same (hex (bc/bpk-pcr12-close)) (hex-after (kat-c v) "`pcr12_close = ")) "pcr12_close" t)))))))
+
+;; The 16-byte AES-256-GCM-SIV tag of an empty plaintext under raw key bytes ("" on failure).
+(def- tag ((key str) (nonce str) (aad str)) -> str
+  (let ((k (cs/gcm-siv256-key key)))
+    (if (res/err-p k)
+        ""
+      (let ((r (cs/aes256-gcm-siv-seal (res/ok-val k) nonce aad "")))
+        (if (res/ok-p r) (res/ok-val r) "")))))
+
+;; True when the empty-plaintext tag authenticates aad under raw key bytes and nonce.
+(def- opens-p ((key str) (nonce str) (aad str) (tg str)) -> bool
+  (let ((k (cs/gcm-siv256-key key)))
+    (and (res/ok-p k) (fx= (len tg) 16) (res/ok-p (cs/aes256-gcm-siv-open (res/ok-val k) nonce aad tg)))))
+
+;; The KAT tag of a crypto_safe key chain: root key bytes, then derive-subkey over each domain.
+(def- cs-chain-tag ((root str) (domains (list str)) (nonce str) (aad str)) -> str
+  (let ((k (cs/gcm-siv256-key root)))
+    (if (res/err-p k) "" (cs-chain-go (res/ok-val k) domains nonce aad))))
+
+;; Continue a crypto_safe chain.
+(def- cs-chain-go ((k cs/GcmSiv256Key) (domains (list str)) (nonce str) (aad str)) -> str
+  (if (null domains)
+      (let ((r (cs/aes256-gcm-siv-seal k nonce aad ""))) (if (res/ok-p r) (res/ok-val r) ""))
+    (let ((n (cs/derive-subkey k (car domains))))
+      (if (res/err-p n) "" (cs-chain-go (res/ok-val n) (cdr domains) nonce aad)))))
+
+;; The raw os_boot_kdf output along domains ("" on failure).
+(def- kdf ((root str) (domains (list str))) -> str
+  (let ((r (kd/bpk-kdf-chain root domains)))
+    (if (res/ok-p r) (res/ok-val r) "")))
+
+;; CS-3 parity: equal KAT tags from os_boot_kdf bytes and from the crypto_safe chain.
+(def- parity-p ((root str) (domains (list str))) -> bool
+  (let ((a (tag (kdf root domains) (rep (bytes-byte 0) 12) "AOSHKAT1")))
+    (and (fx= (len a) 16) (equal a (cs-chain-tag root domains (rep (bytes-byte 0) 12) "AOSHKAT1")))))
+
+;; The key hierarchy of item 12, the CS-3 parity on every Section 8.3 domain, and the derivation refusals.
+(def- test-keys ((v Kat) (aost1 str)) -> bool (!io)
+  (let* ((r (cv v "`R = ")) (am (cv v "`m_2 = auth_meas = ")) (salt (sha256 "AOSHK1-DEMO-WIPE-SALT")) (uuid (seq-bytes 1 16))
+         (dca (kd/bpk-kdf-dom-cdi-auth am)) (ddsk (kd/bpk-kdf-dom-dsk salt 1)) (dkek (kd/bpk-kdf-dom-kek-root uuid))
+         (dask (kd/bpk-kdf-dom-app 1 64 "example.alienos.notes"))
+         (cdia (kdf r (list dca))) (dsk (kdf r (list dca ddsk))) (z12 (rep (bytes-byte 0) 12)))
+    (all-p
+     (list (chk (fx= (len r) 32) "the fixed test seed R" t)
+           (chk (same (hex salt) (hex-after (kat-c v) "`wipe_salt = sha256(\"AOSHK1-DEMO-WIPE-SALT\") = ")) "demo wipe salt" t)
+           (chk (same (hex cdia) (hex-after (kat-c v) "`CDI_auth = ")) "CDI_auth" t)
+           (chk (same (hex (kdf r (list (kd/bpk-kdf-dom-nv-auth 0 aost1)))) (hex-after (kat-c v) "`S_ceremony = ")) "S_ceremony" t)
+           (chk (same (hex (kdf r (list (kd/bpk-kdf-dom-nv-auth 1 aost1)))) (hex-after (kat-c v) "`S_vendor = ")) "S_vendor" t)
+           (chk (same (hex (kdf r (list (kd/bpk-kdf-dom-nv-rec aost1)))) (hex-after (kat-c v) "`S_rec = ")) "S_rec" t)
+           (chk (same (hex (kdf r (list (kd/bpk-kdf-dom-tpm-bind aost1)))) (hex-after (kat-c v) "   - `B = ")) "B" t)
+           (chk (same (hex dsk) (hex-after (kat-c v) "`DSK = ")) "DSK" t)
+           (chk (same (hex (kdf dsk (list dkek))) (hex-after (kat-c v) "`KEK_root = ")) "KEK_root" t)
+           (chk (same (hex (kdf dsk (list (kd/bpk-kdf-dom-freshness)))) (hex-after (kat-c v) "`FK = ")) "FK (reserved)" t)
+           (chk (same (hex (kdf dsk (list dask))) (hex-after (kat-c v) "\"example.alienos.notes\") = ")) "ASK (reserved)" t)
+           (chk (same (hex (tag dsk z12 "AOSHKAT1")) (hex-after (kat-c v) "`DSK -> ")) "DSK KAT tag" t)
+           (chk (same (hex (tag (kdf dsk (list dkek)) z12 "AOSHKAT1")) (hex-after (kat-c v) "`KEK_root -> ")) "KEK_root KAT tag" t)
+           (chk (same (hex (tag (kdf dsk (list dask)) z12 "AOSHKAT1")) (hex-after (kat-c v) "`ASK -> ")) "ASK KAT tag" t)
+           (chk (all-p (list (parity-p r (list dca)) (parity-p r (list (kd/bpk-kdf-dom-nv-auth 0 aost1)))
+                             (parity-p r (list (kd/bpk-kdf-dom-nv-auth 1 aost1))) (parity-p r (list (kd/bpk-kdf-dom-nv-rec aost1)))
+                             (parity-p r (list (kd/bpk-kdf-dom-tpm-bind aost1))) (parity-p r (list dca ddsk))
+                             (parity-p r (list dca ddsk dkek)) (parity-p r (list dca ddsk (kd/bpk-kdf-dom-freshness)))
+                             (parity-p r (list dca ddsk dask))))
+                "CS-3: os_boot_kdf equals crypto_safe derive-subkey on every Section 8.3 domain" t)
+           (chk (all-p (list (fails-with-p (kd/bpk-kdf-derive (sub r 0 31) dca) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive (cat r "x") dca) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r "") "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-cdi-auth (sub am 0 31))) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-nv-auth 2 aost1)) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-kek-root (sub uuid 0 15))) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-dsk salt -1)) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-dsk salt 4294967296)) "ERR_ARG")
+                             (fails-with-p (kd/bpk-kdf-derive r (kd/bpk-kdf-dom-dsk (sub salt 0 31) 1)) "ERR_ARG")))
+                "a 31- or 33-byte key, an empty domain and every malformed domain field are refused" t)
+           (chk (and (res/ok-p (kd/bpk-kdf-derive cdia (kd/bpk-kdf-dom-dsk salt 0)))
+                     (not (equal (kdf cdia (list (kd/bpk-kdf-dom-dsk salt 0))) dsk)) (parity-p r (list dca (kd/bpk-kdf-dom-dsk salt 0))))
+                "the provisioning epoch 0 derives a distinct DSK with crypto_safe parity" t)
+           (chk (not (s/contains (res/err-err (kd/bpk-kdf-derive (sub r 0 31) "secret-domain-label")) "secret-domain-label"))
+                "CS-4: an error never carries the domain" t)))))
+
+;; The freshness record of item 13, the genesis identities of item 19 and the AOSK commitments of item 20.
+(def- test-fresh ((v Kat)) -> bool (!io)
+  (let* ((uuid (seq-bytes 1 16)) (obj (sha256 "AOSHF1-DEMO-OBJECT")) (hdr (bc/bpk-fresh-hdr 1 uuid 1 obj))
+         (r (cv v "`R = ")) (fk (kdf r (list (kd/bpk-kdf-dom-cdi-auth (cv v "`m_2 = auth_meas = "))
+                                             (kd/bpk-kdf-dom-dsk (sha256 "AOSHK1-DEMO-WIPE-SALT") 1) (kd/bpk-kdf-dom-freshness))))
+         (nonce (unhex (hex-after (kat-c v) "`digest = sha256(\"AOSHF1-DEMO-OBJECT\")`, nonce `")))
+         (frame (cv v "`table_crc32c = 0x9de69d07` match AlienFS): `"))
+         (dg (sha256 (sub frame 0 132))) (d2 (cv v "`digest' = ")) (df (cv v "`digest_fork = "))
+         (cur (bc/bpk-fresh-commit 2 uuid 1 dg)) (pend (bc/bpk-fresh-commit 2 uuid 2 d2)) (fork (bc/bpk-fresh-commit 2 uuid 1 df))
+         (gd (rep (bytes-byte 17) 32)))
+    (all-p
+     (list (chk (and (fx= (len hdr) 64) (fx= (int-after (kat-c v) "`AOSHF1` header `") 64)) "AOSHF1 header is 64 bytes" t)
+           (chk (same (hex (tag fk nonce hdr)) (hex-after (kat-c v) "header `64` B, `tag = ")) "AOSHF1 MAC tag (reserved kind 1)" t)
+           (chk (and (opens-p fk nonce hdr (tag fk nonce hdr)) (not (opens-p fk nonce (flip hdr 24 1) (tag fk nonce hdr))))
+                "the record opens, and with one gen bit flipped the same tag fails the MAC" t)
+           (chk (same (hex (bc/bpk-fresh-commit 1 uuid 1 obj)) (hex-after (kat-c v) "commitment `fc = ")) "freshness commitment" t)
+           (chk (same (hex (bc/bpk-genesis-uuid gd 1 1)) (hex-after (kat-c v) "`target_epoch = 1` gives `store_uuid = ")) "genesis uuid epoch 1" t)
+           (chk (same (hex (bc/bpk-genesis-uuid gd 2 1)) (hex-after (kat-c v) "`target_epoch = 2` gives `")) "genesis uuid epoch 2" t)
+           (chk (and (fx= (len frame) 136) (same (hex dg) (hex-after (kat-c v) "the 132 bytes before the outer CRC: `digest = ")))
+                "AOSK anchored digest" t)
+           (chk (same (hex cur) (hex-after (kat-c v) "`cur = fc(2, uuid, 1, digest) = ")) "AOSK current commitment" t)
+           (chk (same (hex pend) (hex-after (kat-c v) "`pend = fc(2, uuid, 2, digest') = ")) "AOSK pending commitment" t)
+           (chk (same (hex fork) (hex-after (kat-c v) "`fc(2, uuid, 1, digest_fork) = ")) "AOSK fork commitment" t)
+           (chk (same (hex (bc/bpk-hwfresh-encode 1 cur pend)) (hex-after (kat-c v) "the pending `HwFresh` record `")) "pending HwFresh" t)
+           (chk (same (hex (bc/bpk-hwfresh-encode 2 pend (z32))) (hex-after (kat-c v) "after the commit `")) "committed HwFresh" t)
+           (chk (fx= (ba/os-ba-fresh-accept 1 (if (equal fork cur) 1 0) (if (equal fork pend) 1 0) 1) -1) "the fork at gen 1: root 23 is -1" t)
+           (chk (fx= (ba/os-ba-fresh-accept 1 1 0 1) 0) "the current commitment at gen 1: root 23 is 0" t)))))
+
+;; The ceremony request, provisioning digest, factory bundle frame and keystore records (B.3, B.6, B.10).
+(def- test-records ((aost1 str)) -> bool (!io)
+  (let* ((rq (bc/make-ceremonyrequest 3 (rep (bytes-byte 17) 32) 5 (seq-bytes 0 16))) (w (bc/bpk-aoscr1-encode rq))
+         (d (bc/bpk-aoscr1-decode w)) (ha (bc/bpk-hwanchor-encode (bc/make-hwanchor aost1 1 aost1)))
+         (ri (bc/bpk-reset-intent-encode (bc/make-resetintent 2 3 7))) (rp (bc/bpk-reset-progress-encode (bc/make-resetprogress 3 2)))
+         (ws (bc/bpk-wipe-salt-encode (bc/make-wipesalt 1 (z32)))))
+    (all-p
+     (list (chk (and (fx= (len w) 64) (res/ok-p d) (equal (bc/bpk-aoscr1-encode (res/ok-val d)) w)) "AOSCR1 is 64 bytes and round trips" t)
+           (chk (all-p (list (fails-with-p (bc/bpk-aoscr1-decode (sub w 0 63)) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aoscr1-decode (cat w "z")) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aoscr1-decode (splice w 7 (bytes-byte 2))) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aoscr1-decode (splice w 7 (bytes-byte 6))) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aoscr1-decode (splice w 40 (bc/bpk-u64 0))) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aoscr1-decode (flip w 0 1)) "ERR_CORRUPT")))
+                "AOSCR1 length, action, boot_index and magic refusals" t)
+           (chk (all-p (list (res/ok-p (bc/bpk-aoscr1-decode (splice w 7 (bytes-byte 4))))
+                             (res/ok-p (bc/bpk-aoscr1-decode (splice w 7 (bytes-byte 5))))))
+                "AOSCR1 actions 4 and 5" t)
+           (chk (and (fx= (len (bc/bpk-aospv1 (z32))) 39) (res/ok-p (bc/bpk-aospv1-decode (bc/bpk-aospv1 (z32))))
+                     (fails-with-p (bc/bpk-aospv1-decode (flip (bc/bpk-aospv1 (z32)) 0 1)) "ERR_CORRUPT")
+                     (fails-with-p (bc/bpk-aospv1-decode (cat (bc/bpk-aospv1 (z32)) "z")) "ERR_CORRUPT"))
+                "AOSPV1 is 39 bytes and decodes strictly" t)
+           (chk (let ((l (bc/bpk-lineage-encode (bc/make-lineagerecord aost1 aost1))))
+                  (and (fx= (len l) 64) (res/ok-p (bc/bpk-lineage-decode l)) (fails-with-p (bc/bpk-lineage-decode (sub l 0 63)) "ERR_CORRUPT")))
+                "LineageRec record" t)
+           (chk (and (res/ok-p (bc/bpk-device-id-decode (z32))) (fails-with-p (bc/bpk-device-id-decode (cat (z32) "z")) "ERR_CORRUPT"))
+                "DeviceIdRec record" t)
+           (chk (and (res/ok-p (bc/bpk-mode-decode (bc/bpk-mode-encode (bc/make-moderecord 1))))
+                     (fails-with-p (bc/bpk-mode-decode (bytes-byte 2)) "ERR_CORRUPT") (fails-with-p (bc/bpk-mode-decode "") "ERR_CORRUPT"))
+                "ModeRecord record" t)
+           (chk (let* ((r8 (rep (bytes-byte 255) 8)) (c (bc/bpk-counter-base-encode (bc/make-counterbase r8 r8 r8 r8 r8))))
+                  (and (fx= (len c) 40) (res/ok-p (bc/bpk-counter-base-decode c)) (fails-with-p (bc/bpk-counter-base-decode (sub c 0 39)) "ERR_CORRUPT")))
+                "CounterBase record (full u64 raw values)" t)
+           (chk (let ((pr (cat (bytes-byte 0) (bytes-byte 34) (bytes-byte 0) (bytes-byte 11) (z32) (bytes-byte 0) (bytes-byte 34) (bytes-byte 0)
+                               (bytes-byte 11) (z32))))
+                  (and (res/ok-p (bc/bpk-pin-record-decode pr)) (fails-with-p (bc/bpk-pin-record-decode (splice pr 3 (bytes-byte 4))) "ERR_CORRUPT")
+                       (fails-with-p (bc/bpk-pin-record-decode (sub pr 0 71)) "ERR_CORRUPT")))
+                "PinRecord record (two SHA-256 TPM2B_NAMEs)" t)
+           (chk (let* ((n1 (cat (bytes-byte 0) (bytes-byte 11) (sha256 "srk"))) (n2 (cat (bytes-byte 0) (bytes-byte 11) (sha256 "seed")))
+                       (w (bc/bpk-pin-record-encode (bc/make-pinrecord n1 n2))) (d (bc/bpk-pin-record-decode w)))
+                  (and (fx= (len w) 72) (res/ok-p d) (equal (bc/pinrecord-srk-name (res/ok-val d)) n1)
+                       (equal (bc/pinrecord-seed-name (res/ok-val d)) n2) (equal (bc/bpk-pin-record-encode (res/ok-val d)) w)))
+                "PinRecord round trip of two distinct Names" t)
+           (chk (and (fx= (len ha) 68) (res/ok-p (bc/bpk-hwanchor-decode ha))
+                     (fails-with-p (bc/bpk-hwanchor-decode (splice ha 32 (bc/bpk-u32 0))) "ERR_CORRUPT")
+                     (fails-with-p (bc/bpk-hwanchor-decode (sub ha 0 67)) "ERR_CORRUPT"))
+                "HwAnchor record" t)
+           (chk (and (fx= (len ri) 13) (res/ok-p (bc/bpk-reset-intent-decode ri))
+                     (fails-with-p (bc/bpk-reset-intent-decode (splice ri 0 (bytes-byte 3))) "ERR_CORRUPT")
+                     (fails-with-p (bc/bpk-reset-intent-decode (sub ri 0 12)) "ERR_CORRUPT"))
+                "ResetIntent record" t)
+           (chk (and (fx= (len rp) 5) (res/ok-p (bc/bpk-reset-progress-decode rp))
+                     (fails-with-p (bc/bpk-reset-progress-decode (splice rp 4 (bytes-byte 3))) "ERR_CORRUPT"))
+                "ResetProgress record" t)
+           (chk (and (fx= (len ws) 36) (res/ok-p (bc/bpk-wipe-salt-decode ws)) (res/ok-p (bc/bpk-wipe-salt-decode (splice ws 0 (bc/bpk-u32 0))))
+                     (fails-with-p (bc/bpk-wipe-salt-decode (sub ws 0 35)) "ERR_CORRUPT"))
+                "WipeSalt record" t)
+           (test-factory)))))
+
+;; The AOSFB1 factory bundle frame.
+(def- test-factory () -> bool (!io)
+  (let* ((o1 (cons (bb/bpk-blob-cid "one" 4096) "one")) (o2 (cons (bb/bpk-blob-cid "two" 4096) "two"))
+         (lo (if (bc/bpk-bytes-lt-p (car o1) (car o2)) o1 o2)) (hi (if (bc/bpk-bytes-lt-p (car o1) (car o2)) o2 o1))
+         (w (bc/bpk-aosfb1-encode "SPEC" (list lo hi))) (r (bc/bpk-aosfb1-split w 4096)))
+    (all-p
+     (list (chk (and (res/ok-p r) (equal (car (res/ok-val r)) "SPEC") (fx= (len (cdr (res/ok-val r))) 2)) "AOSFB1 split" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-split (bc/bpk-aosfb1-encode "SPEC" (list hi lo)) 4096) "ERR_CORRUPT") "AOSFB1 objects out of CID order" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-split (bc/bpk-aosfb1-encode "SPEC" (list lo lo)) 4096) "ERR_CORRUPT") "AOSFB1 duplicate object" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-split (cat w "z") 4096) "ERR_CORRUPT") "AOSFB1 trailing byte" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-split (sub w 0 (fx- (len w) 1)) 4096) "ERR_CORRUPT") "AOSFB1 truncated" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-split w (fx- (len w) 1)) "ERR_CORRUPT") "AOSFB1 above the anchors-region cap" t)
+           (chk (let ((sp (bc/bpk-aosfb1-spec w 4096))) (and (res/ok-p sp) (equal (res/ok-val sp) "SPEC")))
+                "AOSFB1 spec bytes before any object" t)
+           (chk (fails-with-p (bc/bpk-aosfb1-spec (splice w 7 (bc/bpk-u32 9999)) 4096) "ERR_CORRUPT") "AOSFB1 spec length overrun" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Negative vectors (Appendix C item 17) and framing sweeps
+;; ---------------------------------------------------------------------------
+
+;; m with app_id, resources, AlienFS requests and IPC requests replaced.
+(def- remake ((m bc/AppManifest) (id str) (rs (list bc/AppResource)) (fs (list bc/FsRequest)) (is (list bc/IpcRequest)))
+  -> bc/AppManifest
+  (bc/make-appmanifest id (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) (bc/appmanifest-chunk-size m)
+                       (bc/appmanifest-tier-mask m) (bc/appmanifest-sig-policy m) (bc/appmanifest-publisher-key-id m)
+                       (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m) (bc/appmanifest-session-scope m)
+                       (bc/appmanifest-dom-sinks-cap m) (bc/appmanifest-data-schema m) (bc/appmanifest-entries m) rs fs
+                       (bc/appmanifest-net m) is (bc/appmanifest-ks m) (bc/appmanifest-ui m) (bc/appmanifest-display-name m)))
+
+;; Re-decode the encoding of a rebuilt manifest.
+(def- redecode ((m bc/AppManifest)) -> (res/Result bc/AppManifest str)
+  (bc/bpk-aosa1-decode (bc/bpk-aosa1-encode m)))
+
+;; The first resource of m with conf_cls replaced.
+(def- with-conf ((r bc/AppResource) (cls i64)) -> bc/AppResource
+  (bc/make-appresource (bc/appresource-label r) (bc/appresource-type-bit r) cls (bc/appresource-cid r) (bc/appresource-size r)))
+
+;; A desktop request with a ui_version and media mask (one surface, a 1 MiB frame).
+(def- demo-ui ((ver i64) (media i64)) -> bc/UiRequest
+  (bc/make-uirequest ver 3 1 1 media 0 0 1 1048576 "AlienPic" (bc/bpk-zero32)))
+
+;; m with its desktop requests replaced by u.
+(def- with-ui ((m bc/AppManifest) (u bc/UiRequest)) -> bc/AppManifest
+  (bc/make-appmanifest (bc/appmanifest-app-id m) (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) (bc/appmanifest-chunk-size m)
+                       (bc/appmanifest-tier-mask m) (bc/appmanifest-sig-policy m) (bc/appmanifest-publisher-key-id m)
+                       (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m) (bc/appmanifest-session-scope m)
+                       (bc/appmanifest-dom-sinks-cap m) (bc/appmanifest-data-schema m) (bc/appmanifest-entries m)
+                       (bc/appmanifest-resources m) (bc/appmanifest-fs m) (bc/appmanifest-net m) (bc/appmanifest-ipc m)
+                       (bc/appmanifest-ks m) (list u) (bc/appmanifest-display-name m)))
+
+;; m with its display name replaced.
+(def- with-display ((m bc/AppManifest) (dn str)) -> bc/AppManifest
+  (bc/make-appmanifest (bc/appmanifest-app-id m) (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) (bc/appmanifest-chunk-size m)
+                       (bc/appmanifest-tier-mask m) (bc/appmanifest-sig-policy m) (bc/appmanifest-publisher-key-id m)
+                       (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m) (bc/appmanifest-session-scope m)
+                       (bc/appmanifest-dom-sinks-cap m) (bc/appmanifest-data-schema m) (bc/appmanifest-entries m)
+                       (bc/appmanifest-resources m) (bc/appmanifest-fs m) (bc/appmanifest-net m) (bc/appmanifest-ipc m)
+                       (bc/appmanifest-ks m) (bc/appmanifest-ui m) dn))
+
+;; r with its ops replaced.
+(def- fs-ops ((r bc/FsRequest) (ops i64)) -> bc/FsRequest
+  (bc/make-fsrequest (bc/fsrequest-space-role r) (bc/fsrequest-space-name r) (bc/fsrequest-cap-kind r) ops (bc/fsrequest-types r)
+                     (bc/fsrequest-sinks r) (bc/fsrequest-meta r) (bc/fsrequest-max-cls r) (bc/fsrequest-optional r)))
+
+;; r with its types replaced.
+(def- fs-types ((r bc/FsRequest) (ty i64)) -> bc/FsRequest
+  (bc/make-fsrequest (bc/fsrequest-space-role r) (bc/fsrequest-space-name r) (bc/fsrequest-cap-kind r) (bc/fsrequest-ops r) ty
+                     (bc/fsrequest-sinks r) (bc/fsrequest-meta r) (bc/fsrequest-max-cls r) (bc/fsrequest-optional r)))
+
+;; A well-formed AlienNet request for host (REQUEST op, NET-EXTERNAL, PUBLIC, HTTPS, CA, port 443).
+(def- demo-net ((host str)) -> bc/NetRequest
+  (bc/make-netrequest 0 1 16 4 1 1 0 443 443 4 0 65536 1048576 0 "" host 0))
+
+;; n with its sink mask replaced.
+(def- net-sinks ((n bc/NetRequest) (sk i64)) -> bc/NetRequest
+  (bc/make-netrequest (bc/netrequest-cap-kind n) (bc/netrequest-op-mask n) sk (bc/netrequest-zone-mask n) (bc/netrequest-scheme-mask n)
+                      (bc/netrequest-tls-mode n) (bc/netrequest-kex-policy n) (bc/netrequest-port-min n) (bc/netrequest-port-max n)
+                      (bc/netrequest-max-conns n) (bc/netrequest-max-redirects n) (bc/netrequest-max-req-bytes n)
+                      (bc/netrequest-max-resp-bytes n) (bc/netrequest-flow-method n) (bc/netrequest-flow-path n)
+                      (bc/netrequest-host-pattern n) (bc/netrequest-optional n)))
+
+;; m with its AlienNet requests replaced.
+(def- with-net ((m bc/AppManifest) (ns (list bc/NetRequest))) -> bc/AppManifest
+  (bc/make-appmanifest (bc/appmanifest-app-id m) (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) (bc/appmanifest-chunk-size m)
+                       (bc/appmanifest-tier-mask m) (bc/appmanifest-sig-policy m) (bc/appmanifest-publisher-key-id m)
+                       (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m) (bc/appmanifest-session-scope m)
+                       (bc/appmanifest-dom-sinks-cap m) (bc/appmanifest-data-schema m) (bc/appmanifest-entries m)
+                       (bc/appmanifest-resources m) (bc/appmanifest-fs m) ns (bc/appmanifest-ipc m) (bc/appmanifest-ks m)
+                       (bc/appmanifest-ui m) (bc/appmanifest-display-name m)))
+
+;; r with its space name replaced.
+(def- fs-named ((r bc/FsRequest) (n str)) -> bc/FsRequest
+  (bc/make-fsrequest (bc/fsrequest-space-role r) n (bc/fsrequest-cap-kind r) (bc/fsrequest-ops r) (bc/fsrequest-types r)
+                     (bc/fsrequest-sinks r) (bc/fsrequest-meta r) (bc/fsrequest-max-cls r) (bc/fsrequest-optional r)))
+
+;; e with its kind replaced.
+(def- entry-kind ((e bc/AppEntry) (k i64)) -> bc/AppEntry
+  (bc/make-appentry k (bc/appentry-cid e) (bc/appentry-size e) (bc/appentry-symbol e)))
+
+;; m with its entries replaced.
+(def- with-entries ((m bc/AppManifest) (es (list bc/AppEntry))) -> bc/AppManifest
+  (bc/make-appmanifest (bc/appmanifest-app-id m) (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) (bc/appmanifest-chunk-size m)
+                       (bc/appmanifest-tier-mask m) (bc/appmanifest-sig-policy m) (bc/appmanifest-publisher-key-id m)
+                       (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m) (bc/appmanifest-session-scope m)
+                       (bc/appmanifest-dom-sinks-cap m) (bc/appmanifest-data-schema m) es (bc/appmanifest-resources m)
+                       (bc/appmanifest-fs m) (bc/appmanifest-net m) (bc/appmanifest-ipc m) (bc/appmanifest-ks m) (bc/appmanifest-ui m)
+                       (bc/appmanifest-display-name m)))
+
+;; The AOSI1 structural rules: services strictly ascending by dom_id and strictly ascending requires.
+(def- test-aosi1-negatives ((v Kat)) -> bool (!io)
+  (let* ((p (res/ok-val (bc/bpk-aosi1-decode (block v 2)))) (vs (bc/initpolicy-services p)) (f (at vs 0)) (g (at vs 1)))
+    (all-p
+     (list (chk (fails-with-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-services p (list g f)))) "ERR_CORRUPT")
+                "AOSI1 services out of dom_id order" t)
+           (chk (fails-with-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-services p (list f (svc-with g 6 0 (list 3 3)))))) "ERR_CORRUPT")
+                "AOSI1 duplicate requires" t)
+           (chk (fails-with-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-services p (list f f)))) "ERR_CORRUPT") "AOSI1 duplicate dom_id" t)
+           (chk (res/ok-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-services p (list f (svc-with g 6 0 (list 3 4)))))))
+                "AOSI1 ascending requires decode (closure is the policy's)" t)
+           (chk (let* ((w97 (bc/bpk-aosi1-encode (with-services p (list (svc-app f (cat "example.alienos." (rep "a" 81))) g))))
+                       (w96 (bc/bpk-aosi1-encode (with-services p (list (svc-app f (cat "example.alienos." (rep "a" 80))) g))))
+                       (d97 (bc/bpk-aosi1-decode w97)))
+                  (and (fails-with-p d97 "ERR_ARG") (s/contains (res/err-err d97) "longer than 96 bytes")
+                       (fails-with-p (bc/bpk-aosi1-decode (splice w97 (fx+ 40 (len (bc/servicespec-name f))) (bytes-byte 0))) "ERR_ARG")
+                       (res/ok-p (bc/bpk-aosi1-decode w96))
+                       (fails-with-p (bc/bpk-aosi1-decode (splice-len w97 (fx+ 21 (len (bc/servicespec-name f))) (len w97))) "ERR_CORRUPT")
+                       (fails-with-p (bc/bpk-aosi1-decode (sub w97 0 (fx- (len w97) 1))) "ERR_CORRUPT")))
+                "an AOSI1 service app_id above 96 bytes is refused (ERR_ARG, even with a NUL inside) and never sliced; truncation is ERR_CORRUPT" t)
+           (chk (fx= (len (bc/initpolicy-fs-ceilings p)) 2) "the item 4 AOSI1 has two AlienFS ceilings" t)
+           (chk (fails-with-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-ceilings p (reverse (bc/initpolicy-fs-ceilings p))
+                                                                                       (bc/initpolicy-ks-ceilings p))))
+                              "ERR_CORRUPT")
+                "AOSI1 AlienFS ceilings out of order" t)
+           (chk (fails-with-p (bc/bpk-aosi1-decode (bc/bpk-aosi1-encode (with-ceilings p (bc/initpolicy-fs-ceilings p)
+                                                                                       (append (bc/initpolicy-ks-ceilings p) (bc/initpolicy-ks-ceilings p)))))
+                              "ERR_CORRUPT")
+                "AOSI1 duplicate keystore ceiling class" t)))))
+
+;; w with the u16 length at offset i set to n (a declared length beyond the bytes present: a truncated field).
+(def- splice-len ((w str) (i i64) (n i64)) -> str
+  (splice w i (cat (bytes-byte (fxand n 255)) (bytes-byte (fxshr n 8)))))
+
+;; Service v with its app_id replaced.
+(def- svc-app ((v bc/ServiceSpec) (a str)) -> bc/ServiceSpec
+  (bc/make-servicespec (bc/servicespec-dom-id v) (bc/servicespec-name v) (bc/servicespec-source-kind v) a (bc/servicespec-policy v)
+                       (bc/servicespec-crit v) (bc/servicespec-session-scope v) (bc/servicespec-isolation v)
+                       (bc/servicespec-max-restarts v) (bc/servicespec-window-ms v) (bc/servicespec-backoff-base-ms v)
+                       (bc/servicespec-backoff-max-ms v) (bc/servicespec-ready-deadline-ms v) (bc/servicespec-watchdog-ms v)
+                       (bc/servicespec-sinks-cap v) (bc/servicespec-max-frames v) (bc/servicespec-max-caps v) (bc/servicespec-requires v)))
+
+;; p with its AlienFS and keystore ceilings replaced.
+(def- with-ceilings ((p bc/InitPolicy) (fs (list bc/FsCeiling)) (ks (list bc/KsCeiling))) -> bc/InitPolicy
+  (bc/make-initpolicy (bc/initpolicy-services p) (bc/initpolicy-trial-settle-ms p) (bc/initpolicy-install-classes p)
+                      (bc/initpolicy-staging-max-bytes p) (bc/initpolicy-update-grant-id p) fs (bc/initpolicy-net-ceilings p)
+                      (bc/initpolicy-ipc-ceilings p) ks))
+
+;; The AOSA1 negative vectors and the manifest-only stage.
+(def- test-aosa1-negatives ((v Kat)) -> bool (!io)
+  (let* ((f (res/ok-val (bc/bpk-aosa1-decode (block v 0)))) (pm (res/ok-val (bc/bpk-aosa1-decode (block v 1))))
+         (fs (bc/appmanifest-fs f)) (rs (bc/appmanifest-resources pm)))
+    (all-p
+     (list (chk (fx= (len fs) 2) "the files manifest has two AlienFS requests" t)
+           (chk (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (reverse fs) nil)) "ERR_CORRUPT") "unsorted requests are ERR_CORRUPT" t)
+           (chk (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (car fs) (car fs)) nil)) "ERR_CORRUPT")
+                "a duplicate request is ERR_CORRUPT" t)
+           (chk (fails-with-p (redecode (remake pm "Example.Pic" rs (bc/appmanifest-fs pm) nil)) "ERR_ARG") "app_id Example.Pic is ERR_ARG" t)
+           (chk (and (res/ok-p (redecode (with-display pm (rep "D" 64)))) (fails-with-p (redecode (with-display pm (rep "D" 65))) "ERR_ARG")
+                     (fails-with-p (redecode (with-display pm "")) "ERR_ARG"))
+                "display_name is 1..64 bytes (ERR_ARG outside)" t)
+           (chk (all-p (list (fails-with-p (redecode (remake pm "example" rs (bc/appmanifest-fs pm) nil)) "ERR_ARG")
+                             (fails-with-p (redecode (remake pm "example..pic" rs (bc/appmanifest-fs pm) nil)) "ERR_ARG")
+                             (fails-with-p (redecode (remake pm "example.-pic" rs (bc/appmanifest-fs pm) nil)) "ERR_ARG")
+                             (fails-with-p (redecode (remake pm "example.pic-" rs (bc/appmanifest-fs pm) nil)) "ERR_ARG")
+                             (fails-with-p (redecode (remake pm "e.p" rs (bc/appmanifest-fs pm) nil)) "")
+                             (fails-with-p (redecode (remake pm (cat (rep "a" 92) ".bcd") rs (bc/appmanifest-fs pm) nil)) "")
+                             (fails-with-p (redecode (remake pm (cat (rep "a" 93) ".bcd") rs (bc/appmanifest-fs pm) nil)) "ERR_ARG")))
+                "the app_id grammar of Section 5.2 (3..96 bytes, two labels, no empty or dash-bounded label)" t)
+           (chk (fails-with-p (redecode (remake pm (bc/appmanifest-app-id pm) (list (car rs) (car rs)) (bc/appmanifest-fs pm) nil)) "ERR_CORRUPT")
+                "a duplicate resource label is ERR_CORRUPT" t)
+           (chk (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil
+                                                (list (fs-named (car fs) "System") (car (cdr fs))) nil))
+                              "ERR_ARG")
+                "an invalid space_name is ERR_ARG" t)
+           (chk (and (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (fs-named (car fs) (rep "s" 32)) (car (cdr fs))) nil)) "ERR_ARG")
+                     (res/ok-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (car fs) (fs-named (car (cdr fs)) (rep "u" 31))) nil))))
+                "a fully present 32-byte space_name is ERR_ARG (31 bytes decode)" t)
+           (chk (fails-with-p (redecode (with-entries pm (list (car (bc/appmanifest-entries pm)) (car (bc/appmanifest-entries pm)))))
+                              "ERR_CORRUPT")
+                "duplicate entry kinds are ERR_CORRUPT" t)
+           (chk (fails-with-p (redecode (with-entries pm (list (entry-kind (car (bc/appmanifest-entries pm)) 3)))) "ERR_CORRUPT")
+                "an entry kind that is not one ENT bit is ERR_CORRUPT" t)
+           (chk (all-p (list (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (fs-ops (car fs) 64) (car (cdr fs))) nil)) "ERR_CORRUPT")
+                             (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (fs-types (car fs) 0) (car (cdr fs))) nil)) "ERR_CORRUPT")
+                             (fails-with-p (redecode (remake f (bc/appmanifest-app-id f) nil (list (fs-types (car fs) 4096) (car (cdr fs))) nil)) "ERR_CORRUPT")))
+                "AlienFS request masks outside OP-*, TYPE-* are ERR_CORRUPT" t)
+           (chk (and (res/ok-p (redecode (with-net f (list (demo-net "api.example.com")))))
+                     (fails-with-p (redecode (with-net f (list (demo-net (cat "api" (bytes-byte 0) ".example.com"))))) "ERR_CORRUPT")
+                     (fails-with-p (redecode (with-net f (list (net-sinks (demo-net "api.example.com") 4)))) "ERR_CORRUPT"))
+                "an AlienNet request with a NUL in host_pattern or an undefined sink is ERR_CORRUPT" t)
+           (chk (fails-with-p (redecode (remake pm (cat (rep "a" 93) ".bcd") rs (bc/appmanifest-fs pm) nil)) "ERR_ARG") "a 97-byte app_id is ERR_ARG" t)
+           (chk (res/ok-p (redecode (with-ui pm (bc/make-uirequest 1 3 0 0 0 0 0 0 0 "Display" (bc/bpk-zero32)))))
+                "a desktop request with zero quotas (the display row's projection) decodes" t)
+           (chk (and (res/ok-p (redecode (with-ui pm (demo-ui 1 7)))) (fails-with-p (redecode (with-ui pm (demo-ui 2 3))) "ERR_CORRUPT")
+                     (fails-with-p (redecode (with-ui pm (demo-ui 1 8))) "ERR_CORRUPT"))
+                "a desktop request with an unknown ui_version or a reserved media_mask bit is ERR_CORRUPT" t)
+           (chk (res/ok-p (bc/bpk-aosa1-v1-check pm)) "the item 3 icon (conf_cls 0) passes the manifest-only stage" t)
+           (chk (res/ok-p (bc/bpk-aosa1-v1-check f)) "the files manifest passes the manifest-only stage" t)
+           (chk (fails-with-p (bc/bpk-aosa1-v1-check (res/ok-val (redecode (remake pm (bc/appmanifest-app-id pm) (list (with-conf (car rs) 1))
+                                                                                    (bc/appmanifest-fs pm) nil))))
+                              "ERR_ARG")
+                "a resource with conf_cls 1 is refused by the manifest-only stage" t)))))
+
+;; AOSU1 negative vectors (item 17) and the decoder rules of B.6 and B.11.
+(def- test-aosu1-negatives ((v Kat) (ks (list Demo)) (keys (list sg/SigKey))) -> bool (!io)
+  (let ((uw (block v 3)))
+    (all-p
+     (list (chk (res/ok-p (bc/bpk-aosu1-decode (splice uw 26 (bc/bpk-u32 0)) t)) "svn = 0 decodes (root 3 judges it)" t)
+           (chk (fx= (root3-of (splice uw 26 (bc/bpk-u32 0)) ks keys) 0) "svn = 0, re-signed: root 3 false" t)
+           (chk (res/ok-p (bc/bpk-aosu1-decode (splice uw 10 (bc/bpk-u32 2)) t)) "trust_epoch = 2 decodes (root 3 judges it)" t)
+           (chk (fx= (root3-of (splice uw 10 (bc/bpk-u32 2)) ks keys) 0) "trust_epoch = 2 under the demo anchor, re-signed: root 3 false" t)
+           (chk (fx= (root3-of uw ks keys) 1) "the demo release: root 3 true" t)
+           (chk (fails-with-p (bc/bpk-aosu1-decode (splice uw 444 (bc/bpk-u64 14801)) t) "ERR_CORRUPT") "a bundle gap is ERR_CORRUPT" t)
+           (chk (fails-with-p (bc/bpk-aosu1-decode (splice uw 444 (bc/bpk-u64 14799)) t) "ERR_CORRUPT") "a bundle overlap is ERR_CORRUPT" t)
+           (chk (fails-with-p (bc/bpk-aosu1-decode (splice uw 323 (rep (bytes-byte 1) 32)) t) "ERR_CORRUPT")
+                "trust_pkg_digest without next_recovery is ERR_CORRUPT" t)
+           (chk (fails-with-p (bc/bpk-aosu1-decode (splice (splice (splice uw 323 (rep (bytes-byte 1) 32)) 355 (rep (bytes-byte 2) 32)) 8 (bytes-byte 2)) t)
+                              "ERR_CORRUPT")
+                "a recovery release cannot rotate" t)
+           (chk (res/ok-p (bc/bpk-aosu1-decode (splice (splice uw 323 (rep (bytes-byte 1) 32)) 355 (rep (bytes-byte 2) 32)) t))
+                "a rotating system release decodes" t)
+           (chk (all-p (list (fails-with-p (bc/bpk-aosu1-decode (splice uw 8 (bytes-byte 3)) t) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aosu1-decode (splice uw 42 (bytes-byte 0)) t) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aosu1-decode (splice uw 42 (bytes-byte 8)) t) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aosu1-decode (splice uw 18 (bc/bpk-u64 0)) t) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aosu1-decode (splice uw 38 (bc/bpk-u32 4095)) t) "ERR_CORRUPT")
+                             (fails-with-p (bc/bpk-aosu1-decode (splice uw 6 (bc/bpk-u16 2)) t) "ERR_CORRUPT")))
+                "release_kind, max_tries, release_seq, chunk_size and version refusals" t)
+           (chk (let ((r (bc/bpk-aosu1-decode (cat (sub uw 0 389) (bc/bpk-str (cat "example.alienos." (rep "a" 81))) (sub uw 412 (len uw))) t)))
+                  (and (fails-with-p r "ERR_CORRUPT") (s/contains (res/err-err r) "app rows or version label truncated")))
+                "an AOSU1 app row with a 97-byte dotted app_id fails in the row reader, before the name is sliced" t)
+           (chk (res/ok-p (bc/bpk-aosu1-decode (cat (sub uw 0 389) (bc/bpk-str (cat "example.alienos." (rep "a" 80))) (sub uw 412 (len uw))) t))
+                "an AOSU1 app row with a 96-byte app_id decodes" t)
+           (chk (and (fx= (len uw) 549) (res/ok-p (bc/bpk-aosu1-decode (cat (sub uw 0 529) (bc/bpk-str (rep "L" 65))) t)))
+                "a 65-byte version_label decodes (no field cap beyond the document cap)" t)
+           (chk (and (fails-with-p (bc/bpk-aosu1-decode (splice uw 43 (bc/bpk-u32 0)) t) "ERR_CORRUPT")
+                     (res/ok-p (bc/bpk-aosu1-decode (splice uw 43 (bc/bpk-u32 0)) nil)))
+                "trial_deadline_ms = 0 only on profiles without a trial" t)
+           (chk (let* ((z (bc/bpk-zero32))
+                       (ov (bc/bpk-aosu1-encode
+                             (bc/make-releasemanifest 1 6 1 1 1 1 1 1 65536 3 1000 0 z (ba/BA-MAX-ID) z (ba/BA-MAX-ID)
+                                                      z z z z z z z z nil "1.0"))))
+                  (fails-with-p (bc/bpk-aosu1-decode ov t) "ERR_CORRUPT"))
+                "kernel_size + init_size > BA-MAX-ID with zero apps is ERR_CORRUPT" t)))))
+
+;; Root 3 over AOSU1 bytes re-signed by the RELEASE anchor: the counted signatures and the decoded fields against
+;; the demo device (epoch-1 set, class 1, tier T1, floor 0, Stage 1 version 1); 1 true, 0 false, -1 when the bytes do
+;; not decode or the re-signed block does not count exactly one valid entry.
+(def- root3-of ((w str) (ks (list Demo)) (keys (list sg/SigKey))) -> i64
+  (let* ((n (nvalid (sg/bpk-sig-count-doc keys 2 w (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 w))))))
+         (d (bc/bpk-aosu1-decode w t)))
+    (if (or (res/err-p d) (not (fx= n 1)))
+        -1
+      (let ((m (res/ok-val d)))
+        (if (ba/os-ba-release-admit-core n 1 0 0 0 (bc/releasemanifest-kind m) 1 (bc/releasemanifest-trust-epoch m) 1
+                                         (bc/releasemanifest-svn m) 0 4294967295 (bc/releasemanifest-device-class m) 1
+                                         (bc/releasemanifest-tier m) 1 (bc/releasemanifest-min-stage1 m) 1)
+            1
+          0)))))
+
+;; The AOST1 structural rules and the anchor digest mismatch of a flipped bit.
+(def- test-aost1-negatives ((v Kat) (ks (list Demo)) (pin str)) -> bool (!io)
+  (let* ((w (bc/bpk-aost1-encode (demo-set ks 1 pin))) (a (if (equal (sha256 w) (cv v "`aost1 = ")) (sha256 w) "")) (n 4)
+         (s1 (demo-set ks 1 pin)) (as (bc/trustanchorset-anchors s1)))
+    (all-p
+     (list (chk (and (fx= (len a) 32) (all-p (list (not (equal (sha256 (flip w 9 1)) a)) (not (equal (sha256 (flip w 100 1)) a))
+                                                 (not (equal (sha256 (flip w 7993 128)) a)))))
+                "a flipped bit in AOST1 no longer matches the anchored aost1" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 54 (bytes-byte 3))) "ERR_CORRUPT") "an anchor role that is not one bit" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 16 (bytes-byte 0))) "ERR_CORRUPT") "thr_platform 0" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 17 (bytes-byte 2))) "ERR_CORRUPT") "an unsatisfiable thr_release" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 19 (bytes-byte 9))) "ERR_CORRUPT") "a threshold above 8" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 8 (bc/bpk-u32 0))) "ERR_CORRUPT") "trust_epoch 0" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 12 (bc/bpk-u32 0))) "ERR_CORRUPT") "device_class 0" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (splice w 6 (bc/bpk-u16 2))) "ERR_CORRUPT") "AOST1 version 2" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (bc/bpk-aost1-encode (with-anchors s1 (list (at as 1) (at as 0) (at as 2) (at as 3)))))
+                              "ERR_CORRUPT")
+                "anchors out of key_id order" t)
+           (chk (let ((w5 (bc/bpk-aost1-encode (with-anchors s1 (list (at as 0) (at as 0) (at as 1) (at as 2) (at as 3))))))
+                  (and (fx= (len w5) (fx+ 54 (fx* 5 1985))) (fails-with-p (bc/bpk-aost1-decode w5) "ERR_CORRUPT")))
+                "a duplicate anchor (all four roles still present)" t)
+           (chk (let* ((k0 (at as 0)) (k1 (at as 1))
+                       (twin (bc/make-trustkey (bc/bpk-key-id (bc/trustkey-ed-pk k1) (bc/trustkey-mldsa-pk k0)) (bc/trustkey-role k1)
+                                               (bc/trustkey-ed-pk k1) (bc/trustkey-mldsa-pk k0)))
+                       (ks2 (sort-keys (list k0 twin (at as 2) (at as 3)) nil)))
+                  (fails-with-p (bc/bpk-aost1-decode (bc/bpk-aost1-encode (with-anchors s1 ks2))) "ERR_CORRUPT"))
+                "two anchors sharing one ML-DSA-65 component key" t)
+           (chk (fails-with-p (bc/bpk-aost1-decode (bc/bpk-aost1-encode (with-anchors s1 nil))) "ERR_CORRUPT") "an empty anchor set" t)
+           (chk (fx= (len as) n) "four demo anchors" t)))))
+
+;; s with its anchors replaced.
+(def- with-anchors ((s0 bc/TrustAnchorSet) (as (list bc/TrustKey))) -> bc/TrustAnchorSet
+  (bc/make-trustanchorset 1 (bc/trustanchorset-trust-epoch s0) (bc/trustanchorset-device-class s0)
+                          (bc/trustanchorset-thr-platform s0) (bc/trustanchorset-thr-release s0) (bc/trustanchorset-thr-store s0)
+                          (bc/trustanchorset-thr-recovery s0) (bc/trustanchorset-aosbs1-pin s0) as))
+
+;; Every proper prefix of w fails with ERR_CORRUPT under decoder f (indices from i, stepping by step).
+(def- prefixes-fail-p ((f (fn (str) bool)) (w str) (i i64) (step i64)) -> bool
+  (or (fx>= i (len w)) (and (f (sub w 0 i)) (prefixes-fail-p f w (fx+ i step) step))))
+
+;; Decoders as predicates "fails with ERR_CORRUPT".
+(def- aost1-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-aost1-decode w) "ERR_CORRUPT"))
+;; AOSA1 decoder fails with ERR_CORRUPT.
+(def- aosa1-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-aosa1-decode w) "ERR_CORRUPT"))
+;; AOSI1 decoder fails with ERR_CORRUPT.
+(def- aosi1-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-aosi1-decode w) "ERR_CORRUPT"))
+;; AOSU1 decoder fails with ERR_CORRUPT.
+(def- aosu1-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-aosu1-decode w t) "ERR_CORRUPT"))
+;; SigBlock decoder fails with ERR_CORRUPT.
+(def- sigblock-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-sigblock-decode w) "ERR_CORRUPT"))
+;; TrustPackage split fails with ERR_CORRUPT.
+(def- pkg-bad-p ((w str)) -> bool (fails-with-p (bc/bpk-trust-package-split w) "ERR_CORRUPT"))
+
+;; Every truncation and a trailing byte of every wire fixture fail closed.
+(def- test-sweeps ((v Kat) (ks (list Demo)) (pin str)) -> bool (!io)
+  (let* ((w1 (bc/bpk-aost1-encode (demo-set ks 1 pin)))
+         (stmt (bc/bpk-stmt 2 (sha256 (block v 3)))) (sb (sigblock (list (dk ks 2)) stmt))
+         (pkg (bc/bpk-trust-package-encode (bc/bpk-aost1-encode (demo-set ks 2 pin)) sb)))
+    (all-p
+     (list (chk (and (prefixes-fail-p aost1-bad-p w1 0 1) (aost1-bad-p (cat w1 "z"))) "AOST1 truncations and trailing byte" t)
+           (chk (and (prefixes-fail-p aosa1-bad-p (block v 0) 0 1) (aosa1-bad-p (cat (block v 0) "z"))) "files AOSA1 truncations" t)
+           (chk (and (prefixes-fail-p aosa1-bad-p (block v 1) 0 1) (aosa1-bad-p (cat (block v 1) "z"))) "alien-pic AOSA1 truncations" t)
+           (chk (and (prefixes-fail-p aosi1-bad-p (block v 2) 0 1) (aosi1-bad-p (cat (block v 2) "z"))) "AOSI1 truncations" t)
+           (chk (and (prefixes-fail-p aosu1-bad-p (block v 3) 0 1) (aosu1-bad-p (cat (block v 3) "z"))) "AOSU1 truncations" t)
+           (chk (and (prefixes-fail-p sigblock-bad-p sb 0 1) (sigblock-bad-p (cat sb "z"))) "SigBlock truncations" t)
+           (chk (and (prefixes-fail-p pkg-bad-p pkg 0 1) (pkg-bad-p (cat pkg "z"))) "TrustPackage truncations" t)
+           (chk (and (aosa1-bad-p (cat (sub (block v 0) 0 6) (bc/bpk-u16 2) (sub (block v 0) 8 205)))
+                     (aosi1-bad-p (cat (sub (block v 2) 0 6) (bc/bpk-u16 2) (sub (block v 2) 8 289))))
+                "unknown manifest and policy versions" t)
+           (chk (fails-with-p (bc/bpk-aosa1-decode (cat (block v 0) (rep "x" 65536))) "ERR_CORRUPT") "AOSA1 above its 65,536 B cap" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. The admissible v1 fixture (Appendix C preamble) and the policy checks
+;; ---------------------------------------------------------------------------
+
+;; The admissible fixture: the alien-pic manifest with its IPC request to `files`, the policy with empty
+;; ceiling lists, the release binding both, and its slot image.
+(struct Adm (pic str) (aosi1 str) (aosu1 str) (slot str))
+
+;; m with its AOSI1 digest and apps replaced.
+(def- with-release ((m bc/ReleaseManifest) (aosi1 str) (apps (list bc/SysBundleRef))) -> bc/ReleaseManifest
+  (bc/make-releasemanifest (bc/releasemanifest-kind m) (bc/releasemanifest-tier m) (bc/releasemanifest-trust-epoch m)
+                           (bc/releasemanifest-device-class m) (bc/releasemanifest-release-seq m) (bc/releasemanifest-svn m)
+                           (bc/releasemanifest-min-stage1 m) (bc/releasemanifest-schema-epoch m) (bc/releasemanifest-chunk-size m)
+                           (bc/releasemanifest-max-tries m) (bc/releasemanifest-trial-deadline-ms m)
+                           (bc/releasemanifest-recovery-floor m) (bc/releasemanifest-kernel-cid m) (bc/releasemanifest-kernel-size m)
+                           (bc/releasemanifest-init-cid m) (bc/releasemanifest-init-size m) (bc/releasemanifest-aosp1 m)
+                           (bc/releasemanifest-aosbs1 m) (bc/releasemanifest-aosn1 m) aosi1 (bc/releasemanifest-aosd1 m)
+                           (bc/releasemanifest-aosh1 m) (bc/releasemanifest-trust-pkg-digest m) (bc/releasemanifest-next-recovery m)
+                           apps (bc/releasemanifest-version-label m)))
+
+;; The demo policy with every install ceiling list emptied.
+(def- empty-ceilings ((p bc/InitPolicy)) -> bc/InitPolicy
+  (bc/make-initpolicy (bc/initpolicy-services p) (bc/initpolicy-trial-settle-ms p) 0 (bc/initpolicy-staging-max-bytes p)
+                      (bc/initpolicy-update-grant-id p) nil nil nil nil))
+
+;; Build the admissible fixture from the demo vectors.
+(def- build-adm ((v Kat) (p Pay) (ks (list Demo))) -> Adm
+  (let* ((pm (res/ok-val (bc/bpk-aosa1-decode (block v 1))))
+         (pic (bc/bpk-aosa1-encode (remake pm (bc/appmanifest-app-id pm) (bc/appmanifest-resources pm) (bc/appmanifest-fs pm)
+                                           (list (bc/make-ipcrequest "files" 1)))))
+         (ai (bc/bpk-aosi1-encode (empty-ceilings (res/ok-val (bc/bpk-aosi1-decode (block v 2))))))
+         (m (res/ok-val (bc/bpk-aosu1-decode (block v 3) t)))
+         (fa (car (bc/releasemanifest-apps m)))
+         (pb (sys-bundle pic (list (pay-pic p) (pay-icon p))))
+         (u (bc/bpk-aosu1-encode (with-release m (sha256 ai) (list fa (bc/make-sysbundleref "example.alienos.pic" (sha256 pic) 16059 (len pb))))))
+         (region (cat (pay-kernel p) (pay-init p) (sys-bundle (block v 0) (list (pay-files p))) pb)))
+    (make-adm pic ai u (bc/bpk-slot-encode u (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 u))) "" region))))
+
+;; The frozen digests of the admissible fixture (track bpk-2; the negative vectors of item 17 start from it).
+(def- adm-frozen () -> (list str)
+  (list "03887c5a48fd2930e53de6c8953a766d2257b1f743c4bdde4461a543094e960d"
+        "152da6952a238595cac801e0338e3efb285dcef58d1f34886390c574ab925290"
+        "803457dabed7bf7df7165c83d1bcd8b124c20f98b7377bedc0b93b697a1a3897"
+        "4724a1392e74d2963d5269299a94fbd368972473c3ad144a7419d1703d10f6b7"))
+
+;; The policy environment of the demo release.
+(def- demo-env ((deadline i64) (f i64)) -> bp/PolicyEnv
+  (bp/make-policyenv (list "example.alienos.files" "example.alienos.pic") t deadline f))
+
+;; The admissible fixture passes every stage; the Appendix C codec vectors fail exactly the stages they must.
+(def- test-admissible ((v Kat) (p Pay) (ks (list Demo))) -> bool (!io)
+  (let* ((a (build-adm v p ks)) (fz (adm-frozen))
+         (pic (bc/bpk-aosa1-decode (adm-pic a))) (pol (bc/bpk-aosi1-decode (adm-aosi1 a)))
+         (demo-pol (res/ok-val (bc/bpk-aosi1-decode (block v 2))))
+         (files (res/ok-val (bc/bpk-aosa1-decode (block v 0)))) (old-pic (res/ok-val (bc/bpk-aosa1-decode (block v 1))))
+         (u (bc/bpk-aosu1-decode (adm-aosu1 a) t)) (fr (bc/bpk-slot-split (adm-slot a) 1048576)))
+    (all-p
+     (list (chk (and (res/ok-p pic) (res/ok-p (bc/bpk-aosa1-v1-check (res/ok-val pic)))) "admissible alien-pic manifest" t)
+           (chk (and (res/ok-p pol) (res/ok-p (bp/bpk-policy-load (adm-aosi1 a) (demo-env 120000 0)))) "admissible AOSI1 loads and validates" t)
+           (chk (fails-with-p (bp/bpk-policy-load (sub (adm-aosi1 a) 0 100) (demo-env 120000 0)) "ERR_CORRUPT") "a truncated AOSI1 fails to load" t)
+           (chk (and (res/ok-p pol) (res/ok-p (bp/bpk-policy-join (res/ok-val pol) files))) "files joins the admissible policy" t)
+           (chk (and (res/ok-p pol) (res/ok-p pic) (res/ok-p (bp/bpk-policy-join (res/ok-val pol) (res/ok-val pic))))
+                "the admissible alien-pic joins (IPC request = requires edge)" t)
+           (chk (fails-with-p (bp/bpk-policy-join demo-pol old-pic) "ERR_ARG") "the item 3 alien-pic lacks its IPC request" t)
+           (chk (fails-with-p (bp/bpk-policy-validate demo-pol (demo-env 120000 0)) "ERR_ARG") "the item 4 AOSI1 carries install ceilings" t)
+           (chk (and (res/ok-p u) (fx= (bc/bpk-region-len (res/ok-val u)) (fx- (len (adm-slot a)) (bc/slotframe-region-off (res/ok-val fr)))))
+                "the admissible release binds a consistent region" t)
+           (chk (same (hex (sha256 (adm-pic a))) (at fz 0)) (cat "frozen admissible aosa1 " (hex (sha256 (adm-pic a)))) t)
+           (chk (same (hex (sha256 (adm-aosi1 a))) (at fz 1)) (cat "frozen admissible aosi1 " (hex (sha256 (adm-aosi1 a)))) t)
+           (chk (same (hex (sha256 (adm-aosu1 a))) (at fz 2)) (cat "frozen admissible aosu1 " (hex (sha256 (adm-aosu1 a)))) t)
+           (chk (same (hex (sha256 (adm-slot a))) (at fz 3)) (cat "frozen admissible slot image " (hex (sha256 (adm-slot a)))) t)
+           (test-policy-rules (res/ok-val pol) v)))))
+
+;; True when r failed with ERR_ARG and its detail contains needle.
+(def- refused-msg-p ((r (res/Result any str)) (needle str)) -> bool
+  (and (fails-with-p r "ERR_ARG") (s/contains (res/err-err r) needle)))
+
+;; p with update_grant_id replaced.
+(def- with-grant ((p bc/InitPolicy) (g i64)) -> bc/InitPolicy
+  (bc/make-initpolicy (bc/initpolicy-services p) (bc/initpolicy-trial-settle-ms p) (bc/initpolicy-install-classes p)
+                      (bc/initpolicy-staging-max-bytes p) g (bc/initpolicy-fs-ceilings p) (bc/initpolicy-net-ceilings p)
+                      (bc/initpolicy-ipc-ceilings p) (bc/initpolicy-ks-ceilings p)))
+
+;; The 29 legal service doms (AlienFS registry, desktop and HW-HAL ids).
+(def- legal-doms () -> (list i64)
+  (list 3 4 5 6 7 8 9 10 11 12 13 14 16 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47))
+
+;; A dense DAG policy over every legal dom: each service is critical, has a 1 ms readiness deadline and requires
+;; every lower dom (with exponentially many paths, which an unmemoized walk cannot finish).
+(def- dense-policy ((p bc/InitPolicy)) -> bc/InitPolicy
+  (with-services p (dense-svcs (bc/initpolicy-services p) (legal-doms) nil nil)))
+
+;; Build the dense services in dom order.
+(def- dense-svcs ((tmpl (list bc/ServiceSpec)) (ds (list i64)) (lower (list i64)) (acc (list bc/ServiceSpec))) -> (list bc/ServiceSpec)
+  (if (null ds)
+      (reverse acc)
+    (let ((v (car tmpl)) (d (car ds)))
+      (dense-svcs tmpl (cdr ds) (append lower (list d))
+                  (cons (bc/make-servicespec d (cat "s" (str d)) 1 (cat "example.alienos.s" (str d)) (bc/servicespec-policy v) 1 0 0
+                                             (bc/servicespec-max-restarts v) (bc/servicespec-window-ms v) (bc/servicespec-backoff-base-ms v)
+                                             (bc/servicespec-backoff-max-ms v) 1 (bc/servicespec-watchdog-ms v) (bc/servicespec-sinks-cap v)
+                                             (bc/servicespec-max-frames v) (bc/servicespec-max-caps v) lower)
+                        acc)))))
+
+;; The release facts of the dense policy (every dense app listed, A/B, a generous deadline).
+(def- dense-env () -> bp/PolicyEnv
+  (bp/make-policyenv (dense-apps (legal-doms) nil) t 4294967295 0))
+
+;; The dense app ids.
+(def- dense-apps ((ds (list i64)) (acc (list str))) -> (list str)
+  (if (null ds) (reverse acc) (dense-apps (cdr ds) (cons (cat "example.alienos.s" (str (car ds))) acc))))
+
+;; p with its services replaced.
+(def- with-services ((p bc/InitPolicy) (vs (list bc/ServiceSpec))) -> bc/InitPolicy
+  (bc/make-initpolicy vs (bc/initpolicy-trial-settle-ms p) (bc/initpolicy-install-classes p) (bc/initpolicy-staging-max-bytes p)
+                      (bc/initpolicy-update-grant-id p) (bc/initpolicy-fs-ceilings p) (bc/initpolicy-net-ceilings p)
+                      (bc/initpolicy-ipc-ceilings p) (bc/initpolicy-ks-ceilings p)))
+
+;; The policy p with only service f, renamed to a printable name of n bytes.
+(def- fn-big-policy ((p bc/InitPolicy) (f bc/ServiceSpec) (n i64)) -> bc/InitPolicy
+  (with-services p (list (bc/make-servicespec (bc/servicespec-dom-id f) (rep "n" n) (bc/servicespec-source-kind f) (bc/servicespec-app-id f)
+                                              (bc/servicespec-policy f) 1 (bc/servicespec-session-scope f) (bc/servicespec-isolation f)
+                                              (bc/servicespec-max-restarts f) (bc/servicespec-window-ms f) (bc/servicespec-backoff-base-ms f)
+                                              (bc/servicespec-backoff-max-ms f) (bc/servicespec-ready-deadline-ms f) (bc/servicespec-watchdog-ms f)
+                                              (bc/servicespec-sinks-cap f) (bc/servicespec-max-frames f) (bc/servicespec-max-caps f) nil))))
+
+;; Service v with window_ms replaced.
+(def- svc-window ((v bc/ServiceSpec) (w i64)) -> bc/ServiceSpec
+  (bc/make-servicespec (bc/servicespec-dom-id v) (bc/servicespec-name v) (bc/servicespec-source-kind v) (bc/servicespec-app-id v)
+                       (bc/servicespec-policy v) (bc/servicespec-crit v) (bc/servicespec-session-scope v) (bc/servicespec-isolation v)
+                       (bc/servicespec-max-restarts v) w (bc/servicespec-backoff-base-ms v) (bc/servicespec-backoff-max-ms v)
+                       (bc/servicespec-ready-deadline-ms v) (bc/servicespec-watchdog-ms v) (bc/servicespec-sinks-cap v)
+                       (bc/servicespec-max-frames v) (bc/servicespec-max-caps v) (bc/servicespec-requires v)))
+
+;; Service v with dom id, crit and requires replaced.
+(def- svc-with ((v bc/ServiceSpec) (dom i64) (crit i64) (reqs (list i64))) -> bc/ServiceSpec
+  (bc/make-servicespec dom (bc/servicespec-name v) (bc/servicespec-source-kind v) (bc/servicespec-app-id v) (bc/servicespec-policy v) crit
+                       (bc/servicespec-session-scope v) (bc/servicespec-isolation v) (bc/servicespec-max-restarts v)
+                       (bc/servicespec-window-ms v) (bc/servicespec-backoff-base-ms v) (bc/servicespec-backoff-max-ms v)
+                       (bc/servicespec-ready-deadline-ms v) (bc/servicespec-watchdog-ms v) (bc/servicespec-sinks-cap v)
+                       (bc/servicespec-max-frames v) (bc/servicespec-max-caps v) reqs))
+
+;; The Section 9.1 rules over mutations of the admissible policy.
+(def- test-policy-rules ((p bc/InitPolicy) (v Kat)) -> bool (!io)
+  (let* ((vs (bc/initpolicy-services p)) (f (at vs 0)) (g (at vs 1)) (env (demo-env 120000 0))
+         (l (bp/bpk-policy-critical-chain-ms p)) (budget (fx* 2 (fx+ (bc/initpolicy-trial-settle-ms p) l))))
+    (all-p
+     (list (chk (fx> l 0) "the critical chain bound L is positive" t)
+           (chk (res/ok-p (bp/bpk-policy-validate p (demo-env budget 0))) "the health budget holds with equality" t)
+           (chk (fails-with-p (bp/bpk-policy-validate p (demo-env (fx- budget 1) 0)) "ERR_ARG") "one millisecond less breaks the budget" t)
+           (chk (fails-with-p (bp/bpk-policy-validate p (demo-env budget 1)) "ERR_ARG") "the board budget F counts" t)
+           (chk (fx= (bc/servicespec-dom-id f) 3) "the files service is dom 3" t)
+           (chk (fx= (bc/servicespec-dom-id g) 6) "the alien-pic service is dom 6" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list (svc-with f 3 1 (list 6)) g)) env) "cycle")
+                "a requires cycle is refused" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list f (svc-with g 6 1 (list 7)))) env) "not closed")
+                "a requires edge to a missing service is refused" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list f (svc-with g 6 1 (list 6)))) env) "not closed")
+                "a self edge is refused" t)
+           (chk (and (res/ok-p (bp/bpk-policy-validate (with-services p nil) (bp/make-policyenv nil nil 120000 0)))
+                     (refused-msg-p (bp/bpk-policy-validate (with-services p nil) (bp/make-policyenv nil t 120000 0)) "critical service"))
+                "an empty service graph passes without A/B slots and fails with them" t)
+           (chk (fx= (bp/bpk-policy-wire-size p) (len (bc/bpk-aosi1-encode p))) "the computed AOSI1 wire size equals the encoding" t)
+           (chk (let* ((big (fn-big-policy p f 65432)) (over (fn-big-policy p f 65433))
+                       (envf (bp/make-policyenv (list "example.alienos.files") t 4294967295 0)))
+                  (and (fx= (bp/bpk-policy-wire-size big) 65536) (res/ok-p (bp/bpk-policy-validate big envf))
+                       (refused-msg-p (bp/bpk-policy-validate over envf) "wire cap")))
+                "a directly built policy of exactly 65,536 wire bytes passes and one byte more is refused" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list g f)) env) "ascending dom_id")
+                "a directly built policy with services out of dom_id order is refused" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list f (svc-with g 3 0 nil))) env) "dom_ids are not unique")
+                "a directly built policy with a repeated dom_id is refused" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list f (svc-with g 6 1 (list 3 3)))) env) "out of range")
+                "a directly built requires list with a duplicate edge is refused" t)
+           (chk (and (refused-msg-p (bp/bpk-policy-validate (with-services p (list (svc-window f 4294967296) g)) env) "out of range")
+                     (res/ok-p (bp/bpk-policy-validate (with-services p (list (svc-window f 4294967295) g)) env)))
+                "a directly built window_ms above u32 is refused (and u32 max is accepted)" t)
+           (chk (let* ((o (bc/make-servicespec 4 "other" 1 "example.alienos.other" 0 0 0 0 1 1000 10 100 1 0 0 0 0 nil))
+                       (q (with-services p (list f (svc-with g 6 1 (list 3 4)) o)))
+                       (m (res/ok-val (bc/bpk-aosa1-decode (block v 1)))))
+                  (fails-with-p (bp/bpk-policy-join q (remake m (bc/appmanifest-app-id m) (bc/appmanifest-resources m) (bc/appmanifest-fs m)
+                                                              (list (bc/make-ipcrequest "files" 1) (bc/make-ipcrequest "files" 1))))
+                                "ERR_ARG"))
+                "a directly built join matches each requires edge once (no [A, A] for [A, B])" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list (svc-with f 3 0 nil) (svc-with g 6 0 (list 3)))) env)
+                               "critical service")
+                "an A/B profile needs a critical service" t)
+           (chk (res/ok-p (bp/bpk-policy-validate (with-services p (list (svc-with f 3 0 nil) (svc-with g 6 0 (list 3))))
+                                                  (bp/make-policyenv (list "example.alienos.files" "example.alienos.pic") nil 120000 0)))
+                "a profile without A/B slots may have no critical service" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-services p (list (svc-with f 15 1 nil) (svc-with g 16 1 (list 15)))) env)
+                               "field out of range")
+                "dom 15 is never a service" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate p (bp/make-policyenv (list "example.alienos.files") t 120000 0)) "AOSU1.apps")
+                "every service app must be listed in AOSU1.apps" t)
+           (chk (refused-msg-p (bp/bpk-policy-validate (with-grant p 7) env) "update_grant_id") "a non-zero update_grant_id is refused in v1" t)
+           (chk (let* ((q (with-services p (list f (svc-with g 6 1 (list 3)))))
+                       (want (fx+ (bc/servicespec-ready-deadline-ms f) (bc/servicespec-ready-deadline-ms g)))
+                       (dl (fx* 2 (fx+ (bc/initpolicy-trial-settle-ms q) want))))
+                  (and (fx= (bp/bpk-policy-critical-chain-ms q) want) (res/ok-p (bp/bpk-policy-validate q (demo-env dl 0)))
+                       (fails-with-p (bp/bpk-policy-validate q (demo-env (fx- dl 1) 0)) "ERR_ARG")))
+                "L sums ready deadlines along the critical requires chain (independently computed)" t)
+           (chk (let ((q (dense-policy p))) (and (fx= (bp/bpk-policy-critical-chain-ms q) 29) (res/ok-p (bp/bpk-policy-validate q (dense-env)))))
+                "a dense 29-service DAG validates in linear time with L = 29" t)
+           (chk (and (bp/bpk-policy-dom-ok-p 3) (bp/bpk-policy-dom-ok-p 13) (bp/bpk-policy-dom-ok-p 14) (bp/bpk-policy-dom-ok-p 16)
+                     (bp/bpk-policy-dom-ok-p 32) (bp/bpk-policy-dom-ok-p 47) (not (bp/bpk-policy-dom-ok-p 2)) (not (bp/bpk-policy-dom-ok-p 15))
+                     (not (bp/bpk-policy-dom-ok-p 17)) (not (bp/bpk-policy-dom-ok-p 31)) (not (bp/bpk-policy-dom-ok-p 48)))
+                "the service dom_id ranges" t)))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Run every group; exit 0 only when all pass.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((v (load-vec)) (ks (demo-keys)) (p (demo-pay)) (pin (cv v "aosbs1_pin = ")) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (ok0 (chk (and (fx= (len (kat-blocks v)) 7) (fx> (len (kat-fs v)) 0)) "Appendix C: 7 fenced wire blocks and the AlienFS design" t)))
+    (if (not ok0)
+        1
+      (let* ((aost1 (sha256 (bc/bpk-aost1-encode (demo-set ks 1 pin)))) (keys (prep (demo-set ks 1 pin)))
+             (rs (list (test-anchors v ks) (test-payloads v p) (test-afs-fixtures v) (test-parity (parity-sizes))
+                       (test-manifests v p) (test-release-sig v ks keys) (test-key-validation ks pin) (test-rotation v ks pin)
+                       (test-slot v p ks) (test-measurement v p aost1) (test-keys v aost1) (test-kdf-zeroize) (test-fresh v) (test-records aost1)
+                       (test-aosa1-negatives v) (test-aosi1-negatives v) (test-aosu1-negatives v ks keys) (test-aost1-negatives v ks pin) (test-sweeps v ks pin)
+                       (test-admissible v p ks) (test-tool root v p ks pin) (test-baselines root v p ks))))
+        (if (all-p rs)
+            (progn (print "[PASS] run_os_bpk_codec_test: Appendix C vectors, BlobRef, SIG-HYBRID-1, boot KDF (CS-3), records, negatives, admissible v1 fixture, alien-pkg") 0)
+          (progn (print-err "[FAIL] run_os_bpk_codec_test") 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. tools/scripts/alien-pkg.aln end to end
+;; ---------------------------------------------------------------------------
+
+;; Verify CS-4/CS-7 pure secret word-buffer round-trip/zeroization & non-empty bpk-blob-check invalid-chunk bounds.
+(def- test-kdf-zeroize () -> bool !io
+  (let* ((raw (sha256 "CS4-SECRET-WIPE-SALT"))
+         (w0 (kd/bpk-kdf-secret-from-bytes raw))
+         (nz (not (kd/bpk-kdf-words-zero-p w0)))
+         (rt (kd/bpk-kdf-secret-to-bytes w0))
+         ((w1 !i64-vec) (kd/bpk-kdf-secret-from-bytes raw))
+         (wz (kd/bpk-kdf-zero-words! w1))
+         (zr (kd/bpk-kdf-words-zero-p wz))
+         (rtz (kd/bpk-kdf-secret-to-bytes wz))
+         (bad (kd/bpk-kdf-secret-from-bytes "short"))
+         (b-neg (bb/bpk-blob-check "nonempty-payload" (bc/bpk-zero32) -16))
+         (b-cid (bb/bpk-blob-check "nonempty-payload" "short" 4096)))
+    (all-p
+     (list (chk (and nz (res/ok-p rt) (equal (res/ok-val rt) raw)) "kdf secret word-buffer round-trip preserves 32 bytes" t)
+           (chk (and zr (res/ok-p rtz) (equal (res/ok-val rtz) (bc/bpk-zero32))) "kdf-zero-words! overwrites all 8 words" t)
+           (chk (and (fx= (len bad) 0) (not (kd/bpk-kdf-words-zero-p bad)) (res/err-p (kd/bpk-kdf-secret-to-bytes bad))) "kdf secret word-buffer rejects wrong length and empty words-zero-p" t)
+           (chk (and (res/err-p b-neg) (s/starts-with (res/err-err b-neg) "ERR_CORRUPT")) "bpk-blob-check fails closed on negative chunk for nonempty blob" t)
+           (chk (and (res/err-p b-cid) (s/starts-with (res/err-err b-cid) "ERR_CORRUPT")) "bpk-blob-check fails closed on short CID for nonempty blob" t)))))
+
+;; Run alien-pkg with args; returns (status . stdout and stderr).
+(def- pkg ((root str) (args (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                      (sh/path-join root "tools/scripts/alien-pkg.aln"))
+                                args)
+                        "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Run alien-pkg with args in working directory dir; returns (status . stdout and stderr).
+(def- pkg-in ((root str) (dir str) (args (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-in-dir dir nil (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                                 (sh/path-join root "tools/scripts/alien-pkg.aln"))
+                                           args)
+                           "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; The bytes of a file the tool wrote ("" when absent).
+(def- read-capped-test ((path str)) -> str !fs-ro
+  (if (sh/file-p path) (read-file path) ""))
+
+;; True when path is a readable regular file whose stat size is 0 but whose content is not empty (the procfs case);
+;; prints a [SKIP] line otherwise.
+(def- procfs-fixture-p ((path str)) -> bool (!io !fs-ro !try)
+  (let* ((st (xa-try (lambda () (sys-stat path)))) (rd (xa-try (lambda () (read-file path))))
+         (ok (and (eq (at st 0) 'ok) (not (null (at st 1))) (fx= (fxand (at (at st 1) 2) 61440) 32768) (fx= (at (at st 1) 0) 0)
+                  (eq (at rd 0) 'ok) (fx> (len (at rd 1)) 0))))
+    (progn (if ok nil (print (cat "[SKIP] " path " is not a zero-size regular file with content here"))) ok)))
+
+;; build at the payload cap (a 67,043,324-byte entry; the bundle stays within the 64 MiB string cap) and one byte over.
+(def- big-build-p ((root str) (d str)) -> bool (!fs !exec !try)
+  (let* ((spec (s/replace-all (files-spec) "fs 2 system 1 33 4095 3 0 0\nfs 2 user_photos 0 63 4095 27 3 1\n" ""))
+         (ok (progn (write-file (sh/path-join d "big.bin") (s/repeat "k" 67043324))
+                    (write-file (sh/path-join d "big.spec") (s/replace-all spec "files.bin" "big.bin"))
+                    (ran-p (pkg root (list "build" "--spec" (sh/path-join d "big.spec") "--out" (sh/path-join d "big.bundle"))))))
+         (sz (sh/file-size (sh/path-join d "big.bundle")))
+         (over (progn (write-file (sh/path-join d "big.bin") (s/repeat "k" 67043325))
+                      (refused-p (pkg root (list "build" "--spec" (sh/path-join d "big.spec") "--out" (sh/path-join d "big1.bundle")))
+                                 "over-cap file"))))
+    (progn (sh/rm-rf (sh/path-join d "big.bin")) (sh/rm-rf (sh/path-join d "big.bundle"))
+           (and ok over (not (null sz)) (fx<= sz (bc/BPK-STR-CAP))))))
+
+;; n repetitions of --key naming a missing key file (a count refusal must come before any load).
+(def- key-args ((n i64)) -> (list str)
+  (if (fx<= n 0) nil (append (list "--key" "missing.key:2") (key-args (fx- n 1)))))
+
+;; True when a run exited 0.
+(def- ran-p ((r (pair i64 str))) -> bool
+  (fx= (car r) 0))
+
+;; True when a run exited 1 with needle in its output.
+(def- refused-p ((r (pair i64 str)) (needle str)) -> bool
+  (and (fx= (car r) 1) (s/contains (cdr r) needle)))
+
+;; The manifest spec of the files bundle (Appendix C item 3).
+(def- files-spec () -> str
+  (cat "app_id example.alienos.files\nversion 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 4096\ntier_mask 2\nisolation 0\n"
+       "dom_sinks_cap 63\ndata_schema 1\ndisplay_name Files\nentry 1 files.bin main\n"
+       "fs 2 system 1 33 4095 3 0 0\nfs 2 user_photos 0 63 4095 27 3 1\n"))
+
+;; The manifest spec of the alien-pic bundle, with or without its IPC request.
+(def- pic-spec ((ipc bool)) -> str
+  (cat "app_id example.alienos.pic\nversion 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 4096\ntier_mask 2\nisolation 0\n"
+       "dom_sinks_cap 27\ndata_schema 1\ndisplay_name AlienPic\nentry 1 pic.bin main\nresource icon 1 0 icon.bin\n"
+       "fs 2 user_photos 0 4 32 27 0 1\nfs 2 alienpic_logs 0 47 2 27 2 1\n" (if ipc "ipc files 1\n" "")))
+
+;; The release spec of a demo release: its policy, pic bundle, aosp1, anchors, trust epoch, svn and extra lines (each
+;; extra line replaces the default line of its key; bundle and key lines are added).
+(def- release-spec ((aosi1 str) (pic str) (aosp1 str) (anchors str) (epoch i64) (svn i64) (extra str)) -> str
+  (merge-spec (release-base aosi1 pic aosp1 anchors epoch svn) extra))
+
+;; The default lines of a demo release spec.
+(def- release-base ((aosi1 str) (pic str) (aosp1 str) (anchors str) (epoch i64) (svn i64)) -> str
+  (cat "kind 1\ntier 1\ntrust_epoch " (str epoch) "\ndevice_class 1\nrelease_seq 1\nsvn " (str svn) "\nmin_stage1 1\nschema_epoch 1\n"
+       "chunk_size 4096\nmax_tries 3\ntrial_deadline_ms 120000\nrecovery_floor 0\nkernel kernel.bin\ninit init.bin\naosi1 " aosi1 "\n"
+       "anchors " anchors "\naosp1 " aosp1 "\naosp1_profile alienpic-t1\n"
+       "aosbs1 39fa4a2f13e370a8d6509581d93d37fce8f15c5177dbad990aa5cfadf21d7da2\naosn1 zero\naosd1 zero\naosh1 zero\n"
+       "board_f_ms 0\nab 1\ntrial 1\npartition_size 1048576\nstage1_version 1\nsvn_bound 4294967295\nrotation 0\nrecovery_slots 0\n"
+       "version_label AlienOS 1.2.0-demo\nbundle files.bundle\nbundle " pic "\nkey demo:2\n"))
+
+;; The admissible release spec over the epoch-1 anchors.
+(def- adm-spec ((aosp1 str) (extra str)) -> str
+  (release-spec "aosi1_adm.bin" "pic.bundle" aosp1 "aost1.bin" 1 1 extra))
+
+;; The trust package of a rotation to new-set wire nw, signed by the PLATFORM anchor over the AOSTR1 with
+;; lineage and prev a1 (prev overridable to build a stale package).
+(def- rot-pkg ((ks (list Demo)) (a1 str) (prev str) (nw str)) -> str
+  (bc/bpk-trust-package-encode nw (sigblock (list (dk ks 1)) (bc/bpk-stmt 1 (sha256 (bc/bpk-aostr1 a1 prev (sha256 nw) 2))))))
+
+;; The trust package of a rotation to new-set wire nw signed by the given PLATFORM signers over AOSTR1(a1, a1, nw, 2).
+(def- rot-pkg-by ((ds (list Demo)) (a1 str) (nw str)) -> str
+  (bc/bpk-trust-package-encode nw (sigblock ds (bc/bpk-stmt 1 (sha256 (bc/bpk-aostr1 a1 a1 (sha256 nw) 2))))))
+
+;; The epoch-2 set of the second demo anchors (keys 5..8: PLATFORM, RELEASE, STORE, RECOVERY), same pin.
+(def- second-set ((pin str)) -> str
+  (bc/bpk-aost1-encode (bc/make-trustanchorset 1 2 1 1 1 1 1 pin
+                                               (sort-keys (list (tkey (demo-key 5 1)) (tkey (demo-key 6 2)) (tkey (demo-key 7 4)) (tkey (demo-key 8 8))) nil))))
+
+;; A demo anchor set at an epoch with a device class and pin.
+(def- set-wire ((ks (list Demo)) (epoch i64) (class i64) (pin str)) -> str
+  (bc/bpk-aost1-encode (bc/make-trustanchorset 1 epoch class 1 1 1 1 pin (bc/trustanchorset-anchors (demo-set ks 1 pin)))))
+
+;; The admissible alien-pic bundle with one AlienNet request added, built by the codec (the `build` command refuses
+;; such specs).
+(def- net-bundle ((p Pay) (a Adm)) -> str
+  (let ((m (res/ok-val (bc/bpk-aosa1-decode (adm-pic a)))))
+    (sys-bundle (bc/bpk-aosa1-encode (with-net m (list (demo-net "api.example.com")))) (list (pay-pic p) (pay-icon p)))))
+
+;; The admissible release with its alien-pic bundle restricted to tier mask 1 (T0 only), re-signed: root 3 admits it on
+;; a T1 device, and only the bundle tier-mask check refuses it.
+(def- t0pic-slot ((v Kat) (p Pay) (ks (list Demo)) (a Adm)) -> str
+  (let* ((m (res/ok-val (bc/bpk-aosu1-decode (block v 3) t))) (pm (res/ok-val (bc/bpk-aosa1-decode (adm-pic a))))
+         (pic (sys-bundle (bc/bpk-aosa1-encode (manifest-as pm "example.alienos.pic" "AlienPic" 1 4096 27 (bc/appmanifest-entries pm) (bc/appmanifest-fs pm)))
+                          (list (pay-pic p))))
+         (bs (list (cons "example.alienos.files" (sys-bundle (block v 0) (list (pay-files p)))) (cons "example.alienos.pic" pic))))
+    (slot-of ks (release-as m 1 4096 (bc/releasemanifest-kernel-cid m) (bc/releasemanifest-init-cid m) (sha256 (adm-aosi1 a))
+                            (bc/releasemanifest-aosh1 m) (bc/releasemanifest-aosp1 m) (rows-of bs 14800 nil))
+             p bs)))
+
+;; The admissible policy with the alien-pic service requiring SIP (isolation 2).
+(def- sip-service-aosi1 ((a Adm)) -> str
+  (let* ((p (res/ok-val (bc/bpk-aosi1-decode (adm-aosi1 a)))) (vs (bc/initpolicy-services p)) (g (at vs 1)))
+    (bc/bpk-aosi1-encode
+     (with-services p (list (at vs 0) (bc/make-servicespec (bc/servicespec-dom-id g) (bc/servicespec-name g) (bc/servicespec-source-kind g)
+                                                         (bc/servicespec-app-id g) (bc/servicespec-policy g) (bc/servicespec-crit g)
+                                                         (bc/servicespec-session-scope g) 2 (bc/servicespec-max-restarts g)
+                                                         (bc/servicespec-window-ms g) (bc/servicespec-backoff-base-ms g)
+                                                         (bc/servicespec-backoff-max-ms g) (bc/servicespec-ready-deadline-ms g)
+                                                         (bc/servicespec-watchdog-ms g) (bc/servicespec-sinks-cap g) (bc/servicespec-max-frames g)
+                                                         (bc/servicespec-max-caps g) (bc/servicespec-requires g)))))))
+
+;; The admissible alien-pic bundle with its icon declared conf_cls 1 (CLS-INTERNAL), built by the codec.
+(def- conf1-bundle ((p Pay) (a Adm)) -> str
+  (let* ((m (res/ok-val (bc/bpk-aosa1-decode (adm-pic a)))) (rs (bc/appmanifest-resources m)))
+    (sys-bundle (bc/bpk-aosa1-encode (remake m (bc/appmanifest-app-id m) (list (with-conf (car rs) 1)) (bc/appmanifest-fs m) (bc/appmanifest-ipc m)))
+                (list (pay-pic p) (pay-icon p)))))
+
+;; The admissible slot image with release_kind 2 (a recovery release) re-signed as a kind-2 statement by the RELEASE
+;; anchor: it authenticates and decodes, so root 3 (want-kind 1) is its first rejection.
+(def- wrongkind-slot ((ks (list Demo)) (a Adm)) -> str
+  (let* ((u (splice (adm-aosu1 a) 8 (bytes-byte 2))) (fr (res/ok-val (bc/bpk-slot-split (adm-slot a) 1048576))))
+    (bc/bpk-slot-encode u (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 u))) "" (sub (adm-slot a) (bc/slotframe-region-off fr) (len (adm-slot a))))))
+
+;; The admissible slot image with svn 0, re-signed by the RELEASE anchor (Appendix C item 17: root 3 false).
+(def- svn0-slot ((ks (list Demo)) (a Adm)) -> str
+  (let* ((u (splice (adm-aosu1 a) 26 (bc/bpk-u32 0))) (fr (res/ok-val (bc/bpk-slot-split (adm-slot a) 1048576))))
+    (bc/bpk-slot-encode u (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 u))) "" (sub (adm-slot a) (bc/slotframe-region-off fr) (len (adm-slot a))))))
+
+;; Spec text with each extra line replacing the base line of its key (bundle and key lines are added instead).
+(def- merge-spec ((base str) (extra str)) -> str
+  (let ((ek (line-keys (s/split-lines extra) nil)))
+    (cat (keep-lines (s/split-lines base) ek "") extra)))
+
+;; The first token of every line.
+(def- line-keys ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+      acc
+    (let ((ts (s/split-ws (s/trim (car ls)))))
+      (line-keys (cdr ls) (if (null ts) acc (cons (car ts) acc))))))
+
+;; The base lines whose key is not overridden (bundle and key lines always stay).
+(def- keep-lines ((ls (list str)) (ek (list str)) (acc str)) -> str
+  (if (null ls)
+      acc
+    (let* ((ts (s/split-ws (s/trim (car ls)))) (k (if (null ts) "" (car ts))))
+      (keep-lines (cdr ls) ek
+                  (if (or (equal k "") (and (member k ek) (not (member k (list "bundle" "key"))))) acc (cat acc (car ls) "\n"))))))
+
+;; The T2 release spec over the TPM driver bundle (no AlienFS): its anchors, trust epoch and extra lines first.
+(def- t2-spec ((anchors str) (epoch i64) (extra str)) -> str
+  (t2-spec-keys anchors epoch extra "key demo:2\n"))
+
+;; The T2 release spec with explicit `key` lines.
+(def- t2-spec-keys ((anchors str) (epoch i64) (extra str) (keys str)) -> str
+  (merge-spec (t2-base anchors epoch keys) extra))
+
+;; The default lines of the T2 release spec.
+(def- t2-base ((anchors str) (epoch i64) (keys str)) -> str
+  (cat "kind 1\ntier 4\ntrust_epoch " (str epoch) "\ndevice_class 1\nrelease_seq 1\nsvn 1\nmin_stage1 1\nschema_epoch 1\n"
+       "chunk_size 65536\nmax_tries 3\ntrial_deadline_ms 120000\nrecovery_floor 0\nkernel kernel.bin\ninit init.bin\naosi1 aosi1_t2.bin\n"
+       "anchors " anchors "\naosp1 zero\naosbs1 zero\naosn1 zero\naosd1 zero\n"
+       "aosh1 0101010101010101010101010101010101010101010101010101010101010101\nboard_f_ms 0\nab 1\ntrial 1\n"
+       "partition_size 1048576\nstage1_version 1\nsvn_bound 4294967295\nrotation 1\nrecovery_slots 0\nversion_label AlienOS T2 demo\n"
+       "bundle tpmdrv.bundle\n" keys))
+
+;; The TPM driver system bundle of the T2 fixtures (T2 tier mask, 64 KiB chunks, no requests).
+(def- tpmdrv-bundle ((v Kat)) -> str
+  (let ((f (res/ok-val (bc/bpk-aosa1-decode (block v 0)))) (body (rep "ALIEN-TPMDRV-DEMO\n" 40)))
+    (sys-bundle (bc/bpk-aosa1-encode (manifest-as f "example.alienos.tpmdrv" "TPM driver" 16 65536 0
+                                                  (list (bc/make-appentry 1 (bb/bpk-blob-cid body 65536) (len body) "main")) nil))
+                (list body))))
+
+;; The extra system bundle of the unlaunched-bundle fixture, optionally with an IPC request.
+(def- extra-bundle ((v Kat) (ipc bool)) -> str
+  (let* ((f (res/ok-val (bc/bpk-aosa1-decode (block v 0)))) (body (rep "ALIEN-EXTRA-DEMO\n" 20))
+         (m (manifest-as f "example.alienos.extra" "Extra" 2 4096 0 (list (bc/make-appentry 1 (bb/bpk-blob-cid body 4096) (len body) "main")) nil)))
+    (sys-bundle (bc/bpk-aosa1-encode (if ipc (remake m (bc/appmanifest-app-id m) nil nil (list (bc/make-ipcrequest "files" 1))) m)) (list body))))
+
+;; Write the fixture inputs into dir.
+(def- write-inputs ((d str) (v Kat) (p Pay) (a Adm) (aosp1 str) (ks (list Demo)) (pin str)) -> bool !fs
+  (let* ((a1 (sha256 (bc/bpk-aost1-encode (demo-set ks 1 pin)))) (w2 (set-wire ks 2 1 pin))
+         (nr "next_recovery 1111111111111111111111111111111111111111111111111111111111111111\n")
+         (files (list (cons "kernel.bin" (pay-kernel p)) (cons "init.bin" (pay-init p)) (cons "files.bin" (pay-files p))
+                      (cons "pic.bin" (pay-pic p)) (cons "icon.bin" (pay-icon p)) (cons "files.spec" (files-spec))
+                      (cons "pic.spec" (pic-spec t)) (cons "pic0.spec" (pic-spec nil)) (cons "aosi1_adm.bin" (adm-aosi1 a))
+                      (cons "aosi1_demo.bin" (block v 2)) (cons "aost1_e2.bin" w2) (cons "net.bundle" (net-bundle p a)) (cons "slot_svn0.bin" (svn0-slot ks a)) (cons "slot_t0pic.bin" (t0pic-slot v p ks a))
+                      (cons "release.spec" (adm-spec aosp1 ""))
+                      (cons "release_demo.spec" (release-spec "aosi1_demo.bin" "pic.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_noipc.spec" (release-spec "aosi1_adm.bin" "pic0.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_badp.spec" (adm-spec "zero" ""))
+                      (cons "release_net.spec" (release-spec "aosi1_adm.bin" "net.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_svn0.spec" (release-spec "aosi1_adm.bin" "pic.bundle" aosp1 "aost1.bin" 1 0 ""))
+                      (cons "release_e2.spec" (release-spec "aosi1_adm.bin" "pic.bundle" aosp1 "aost1.bin" 2 1 ""))
+                      (cons "release_notrial.spec" (s/replace-all (adm-spec aosp1 "") "trial 1\n" ""))
+                      (cons "rot.pkg" (rot-pkg ks a1 a1 w2)) (cons "rot_stale.pkg" (rot-pkg ks a1 (flip a1 0 1) w2))
+                      (cons "rot_e3.pkg" (rot-pkg ks a1 a1 (set-wire ks 3 1 pin)))
+                      (cons "rot_class.pkg" (rot-pkg ks a1 a1 (set-wire ks 2 2 pin)))
+                      (cons "rot_pin.pkg" (rot-pkg ks a1 a1 (set-wire ks 2 1 (flip pin 0 1))))
+                      (cons "history_schema.txt" (cat "1 1 2 1 " (rep "ab" 32) " zero\n"))
+                      (cons "history_spaces.txt" (cat "1 1 1 1 " (rep "ab" 32) " " (rep "cd" 32) "\n"))
+                      (cons "history_bad.txt" (cat "1 1 x 1 " (rep "ab" 32) " zero\n"))
+                      (cons "history_empty.txt" "")
+                      (cons "history_other.txt" (cat "1 7 1 1 " (rep "ab" 32) " zero\n"))
+                      (cons "release_recovery.spec" (adm-spec aosp1 "kind 2\nkey demo:4\n"))
+                      (cons "aosi1_t2.bin" (t2-aosi1 v)) (cons "tpmdrv.bundle" (tpmdrv-bundle v))
+                      (cons "extra_ipc.bundle" (extra-bundle v t))
+                      (cons "release_extra_ipc.spec" (adm-spec aosp1 "bundle extra_ipc.bundle\n"))
+                      (cons "release_svn2_bound1.spec" (release-spec "aosi1_adm.bin" "pic.bundle" aosp1 "aost1.bin" 1 2 "svn_bound 1\n"))
+                      (cons "release_svn2_bound2.spec" (release-spec "aosi1_adm.bin" "pic.bundle" aosp1 "aost1.bin" 1 2 "svn_bound 2\n"))
+                      (cons "release_r0.spec" (adm-spec aosp1 "anchors aost1_r0.bin\nrecovery_slots 1\n"))
+                      (cons "release_t1_rot.spec" (adm-spec aosp1 "rotation 1\n"))
+                      (cons "t2.spec" (t2-spec "aost1.bin" 1 ""))
+                      (cons "t2_rot.spec" (t2-spec "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rot.pkg\n" nr)))
+                      (cons "t2_rot_norot.spec" (t2-spec "aost1.bin" 2 (cat "rotation 0\ntrust_package rot.pkg\n" nr)))
+                      (cons "t2_rot_done.spec" (t2-spec "aost1_e2.bin" 2 (cat "trust_package rot.pkg\n" nr)))
+                      (cons "t2_rot_stale.spec" (t2-spec "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rot_stale.pkg\n" nr)))
+                      (cons "t2_rot_e3.spec" (t2-spec "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rot_e3.pkg\n" nr)))
+                      (cons "t2_rot_class.spec" (t2-spec "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rot_class.pkg\n" nr)))
+                      (cons "t2_rot_pin.spec" (t2-spec "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rot_pin.pkg\n" nr)))
+                      (cons "rot23.pkg" (bc/bpk-trust-package-encode (set-wire ks 3 1 pin)
+                                                                     (sigblock (list (dk ks 1))
+                                                                               (bc/bpk-stmt 1 (sha256 (bc/bpk-aostr1 a1 (sha256 w2) (sha256 (set-wire ks 3 1 pin)) 3))))))
+                      (cons "t2_rot23.spec" (t2-spec "aost1_e2.bin" 3 (cat "recovery_slots 1\ntrust_package rot23.pkg\n" nr)))
+                      (cons "rotk.pkg" (rot-pkg-by (list (dk ks 1) (demo-key 5 1)) a1 (second-set pin)))
+                      (cons "rotk_old.pkg" (rot-pkg-by (list (dk ks 1)) a1 (second-set pin)))
+                      (cons "rotk_new.pkg" (rot-pkg-by (list (demo-key 5 1)) a1 (second-set pin)))
+                      (cons "rot_self.pkg" (rot-pkg-by (list (dk ks 1)) a1 (bc/bpk-aost1-encode (demo-set ks 1 pin))))
+                      (cons "t2_rotk.spec" (t2-spec-keys "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rotk.pkg\n" nr) "key demo:2\nkey demo:6\n"))
+                      (cons "t2_rotk_oldpkg.spec" (t2-spec-keys "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rotk_old.pkg\n" nr) "key demo:2\nkey demo:6\n"))
+                      (cons "t2_rotk_newpkg.spec" (t2-spec-keys "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rotk_new.pkg\n" nr) "key demo:2\nkey demo:6\n"))
+                      (cons "t2_rotk_oldrel.spec" (t2-spec-keys "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rotk.pkg\n" nr) "key demo:2\n"))
+                      (cons "t2_rotk_newrel.spec" (t2-spec-keys "aost1.bin" 2 (cat "recovery_slots 1\ntrust_package rotk.pkg\n" nr) "key demo:6\n"))
+                      (cons "t2_rot_self.spec" (t2-spec "aost1.bin" 1 (cat "trust_package rot_self.pkg\n" nr)))
+                      (cons "big.bin" (rep "B" 65537)) (cons "bigres.bin" (rep "R" 1048577))
+                      (cons "bigres.spec" (s/replace-all (pic-spec t) "resource icon 1 0 icon.bin" "resource icon 1 0 bigres.bin"))
+                      (cons "mixed.spec" (s/replace-all (s/replace-all (files-spec) "tier_mask 2" "tier_mask 18") "entry 1 files.bin main" "entry 1 missing.bin main"))
+                      (cons "keyfile.key" (cat (hex (sha256 "AOST1-DEMO-ED25519-2")) "\n" (hex (sha256 "AOST1-DEMO-MLDSA65-2")) "\n"))
+                      (cons "release_keyfile.spec" (adm-spec aosp1 "key keyfile.key\n"))
+                      (cons "release_keyonly.spec" (s/replace-all (adm-spec aosp1 "key keyfile.key\n") "key demo:2\n" ""))
+                      (cons "release_budget.spec" (adm-spec aosp1 "partition_size 21461\n"))
+                      (cons "release_exact.spec" (adm-spec aosp1 "partition_size 21462\n"))
+                      (cons "k:1" (cat (hex (sha256 "AOST1-DEMO-ED25519-2")) "\n" (hex (sha256 "AOST1-DEMO-MLDSA65-2")) "\n"))
+                      (cons "svn0.spec" (s/replace-all (pic-spec t) "app_svn 1" "app_svn 0"))
+                      (cons "noentry.spec" (s/replace-all (pic-spec t) "entry 1 pic.bin main\n" ""))
+                      (cons "release_svn0b.spec" (release-spec "aosi1_adm.bin" "svn0.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_noentry.spec" (release-spec "aosi1_adm.bin" "noentry.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "empty.pkg" "")
+                      (cons "sip.spec" (s/replace-all (pic-spec t) "isolation 0" "isolation 2"))
+                      (cons "release_sipm.spec" (release-spec "aosi1_adm.bin" "sip.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "aosi1_sips.bin" (sip-service-aosi1 a))
+                      (cons "release_sips.spec" (release-spec "aosi1_sips.bin" "pic.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_lonenr.spec" (adm-spec aosp1 nr))
+                      (cons "release_pkgnofile.spec" (adm-spec aosp1 (cat "trust_package\n" nr)))
+                      (cons "release_tiny.spec" (adm-spec aosp1 "partition_size 10019\n"))
+                      (cons "release_hugepart.spec" (adm-spec aosp1 "partition_size 999999999999999999\n"))
+                      (cons "sipwasm.spec" (s/replace-all (s/replace-all (pic-spec t) "isolation 0" "isolation 2") "entry 1 pic.bin main\n"
+                                                         "entry 1 pic.bin main\nentry 4 pic.bin main\n"))
+                      (cons "release_sipwasm.spec" (release-spec "aosi1_adm.bin" "sipwasm.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_zeropin.spec" (adm-spec aosp1 "anchors aost1_zp.bin\naosbs1 zero\n"))
+                      (cons "release_emptypkg.spec" (adm-spec aosp1 (cat "trust_package empty.pkg\n" nr)))
+                      (cons "slot_wrongkind.bin" (wrongkind-slot ks a))
+                      (cons "t2_rec.spec" (t2-spec-keys "aost1.bin" 1 "kind 2\nrotation 0\n" "key demo:4\n"))
+                      (cons "t2_schema2.spec" (t2-spec "aost1.bin" 1 "schema_epoch 2\nrotation 0\n"))
+                      (cons "t2_rot_norec.spec" (t2-spec "aost1.bin" 2 (cat "trust_package rot.pkg\n" nr)))
+                      (cons "conf1.bundle" (conf1-bundle p a))
+                      (cons "release_conf1.spec" (release-spec "aosi1_adm.bin" "conf1.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "conf1.spec" (s/replace-all (pic-spec t) "resource icon 1 0 icon.bin" "resource icon 1 1 icon.bin"))
+                      (cons "longname.spec" (s/replace-all (pic-spec t) "display_name AlienPic" (cat "display_name " (rep "N" 65))))
+                      (cons "net.spec" (cat (files-spec) "net 0\n"))
+                      (cons "ks.spec" (cat (files-spec) "ks 1 1 32\n"))
+                      (cons "release_seq2.spec" (adm-spec aosp1 "release_seq 1 2\n"))
+                      (cons "files_role1.spec" (s/replace-all (files-spec) "fs 2 system 1 33" "fs 1 system 1 33"))
+                      (cons "release_role1.spec" (s/replace-all (adm-spec aosp1 "") "bundle files.bundle" "bundle files_role1.bundle"))
+                      (cons "release_keys17.spec" (adm-spec aosp1 (rep "key missing.key\n" 16)))
+                      (cons "wasm.spec" (cat "app_id example.alienos.tpmdrv\nversion 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 65536\ntier_mask 32\n"
+                                             "isolation 2\ndom_sinks_cap 0\ndata_schema 1\ndisplay_name Wasm driver\nentry 4 pic.bin main\n"))
+                      (cons "release_wasmsip.spec" (s/replace-all (t2-spec "aost1.bin" 1 "tier 5\nrotation 0\n") "bundle tpmdrv.bundle" "bundle wasm.bundle"))
+                      (cons "history_kind2.txt" (cat "2 1 7 1 " (rep "ab" 32) " zero\n"))
+                      (cons "pic_dupproj.spec" (s/replace-all (pic-spec t) "fs 2 alienpic_logs 0 47 2 27 2 1\n"
+                                                              "fs 1 alienpic_logs 0 47 2 27 2 1\nfs 2 alienpic_logs 0 47 2 27 2 1\n"))
+                      (cons "release_dupproj.spec" (release-spec "aosi1_adm.bin" "pic_dupproj.bundle" aosp1 "aost1.bin" 1 1 ""))
+                      (cons "release_bundle2.spec" (adm-spec aosp1 "bundle files.bundle pic.bundle\n"))
+                      (cons "release_key2.spec" (adm-spec aosp1 "key demo:2 demo:6\n"))
+                      (cons "unsorted.spec" (s/replace-all (pic-spec t) "entry 1 pic.bin main\n" "entry 8 missing8.bin main\nentry 1 missing1.bin main\n"))
+                      (cons "release_dupkey.spec" (cat (adm-spec aosp1 "") "aosbs1 zero\n")))))
+    (write-all d files)))
+
+;; Write (name . bytes) files into d.
+(def- write-all ((d str) (fs (list (pair str str)))) -> bool !fs
+  (if (null fs) t (progn (write-file (sh/path-join d (car (car fs))) (cdr (car fs))) (write-all d (cdr fs)))))
+
+;; The verify arguments of the demo T1 device for slot file f under anchors an (an option given in extra replaces its
+;; default; the tool refuses a repeated option).
+(def- verify-args ((d str) (f str) (an str) (extra (list str))) -> (list str)
+  (append (list "verify") extra
+          (drop-given (list (cons "--slot" (sh/path-join d f)) (cons "--anchors" (sh/path-join d an)) (cons "--partition-size" "1048576")
+                            (cons "--tier" "1") (cons "--stage1-version" "1") (cons "--svn-bound" "4294967295"))
+                      extra nil)))
+
+;; The (flag . value) defaults whose flag extra does not give, flattened.
+(def- drop-given ((ds (list (pair str str))) (extra (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ds) acc)
+    ((member (car (car ds)) extra) (drop-given (cdr ds) extra acc))
+    (t (drop-given (cdr ds) extra (append acc (list (car (car ds)) (cdr (car ds))))))))
+
+;; A release run over spec file sf in d with extra arguments.
+(def- release-run ((root str) (d str) (sf str) (extra (list str))) -> (pair i64 str) !exec
+  (pkg root (append (list "release" "--spec" (sh/path-join d sf) "--out" (sh/path-join d "out.bin")) extra)))
+
+;; The tool reproduces the Appendix C manifests and anchors and the admissible release byte for byte, and
+;; refuses what the release builder must refuse.
+(def- test-tool ((root str) (v Kat) (p Pay) (ks (list Demo)) (pin str)) -> bool (!io !fs !exec !try)
+  (let ((d (sh/mktemp-dir "bpk_pkg")))
+    (if (null d)
+        (chk nil "a temporary directory for the alien-pkg tests" t)
+      (let ((ok (test-tool-in root d v p ks pin)))
+        (progn (sh/rm-rf d) ok)))))
+
+;; The alien-pkg end-to-end checks inside the temporary directory d.
+(def- test-tool-in ((root str) (d str) (v Kat) (p Pay) (ks (list Demo)) (pin str)) -> bool (!io !fs !exec !try)
+  (let* ((a (build-adm v p ks))
+         (aosp1 (hex (bc/releasemanifest-aosp1 (res/ok-val (bc/bpk-aosu1-decode (block v 3) t)))))
+         (w (write-inputs d v p a aosp1 ks pin))
+         (b1 (pkg root (list "build" "--spec" (sh/path-join d "files.spec") "--out" (sh/path-join d "files.bundle"))))
+         (b2 (pkg root (list "build" "--spec" (sh/path-join d "pic.spec") "--out" (sh/path-join d "pic.bundle"))))
+         (b3 (pkg root (list "build" "--spec" (sh/path-join d "pic0.spec") "--out" (sh/path-join d "pic0.bundle"))))
+         (an (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (hex pin) "--key" "demo:1"
+                             "--key" "demo:2" "--key" "demo:3" "--key" "demo:4" "--out" (sh/path-join d "aost1.bin"))))
+         (an0 (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,0" "--pin" (hex pin) "--key" "demo:1"
+                              "--key" "demo:2" "--key" "demo:3" "--key" "demo:4" "--out" (sh/path-join d "aost1_r0.bin"))))
+         (rl (pkg root (list "release" "--spec" (sh/path-join d "release.spec") "--out" (sh/path-join d "slot.bin") "--first-release"
+                             "--history-out" (sh/path-join d "hist.txt"))))
+         (img (if (ran-p rl) (read-file (sh/path-join d "slot.bin")) "")))
+    (all-p
+     (list (chk w "tool inputs written" t)
+           (chk (and (ran-p b1) (same (hex (sha256 (car (res/ok-val (bc/bpk-sysbundle-split (read-file (sh/path-join d "files.bundle")))))))
+                                      (hex-after (kat-c v) "(`205` B, `aosa1 = ")))
+                "alien-pkg build reproduces the item 3 files manifest" t)
+           (chk (and (ran-p b2) (equal (read-file (sh/path-join d "pic.bundle")) (sys-bundle (adm-pic a) (list (pay-pic p) (pay-icon p)))))
+                "alien-pkg build reproduces the admissible alien-pic bundle" t)
+           (chk (ran-p b3) "the item 3 alien-pic manifest builds" t)
+           (chk (and (ran-p an) (equal (read-file (sh/path-join d "aost1.bin")) (bc/bpk-aost1-encode (demo-set ks 1 pin))))
+                "alien-pkg anchors reproduces the item 1 AOST1" t)
+           (chk (and (ran-p rl) (equal img (adm-slot a))) "alien-pkg release reproduces the admissible slot image byte for byte" t)
+           (chk (ran-p (pkg root (verify-args d "slot.bin" "aost1.bin" nil))) "alien-pkg verify accepts it" t)
+           (chk (ran-p (pkg root (list "inspect" (sh/path-join d "slot.bin")))) "alien-pkg inspect reads it" t)
+           (chk (ran-p (release-run root d "release.spec" (list "--history" (sh/path-join d "hist.txt"))))
+                "a second release of the same class, schema and boot Spaces passes the history check" t)
+           (chk (ran-p an0) "alien-pkg anchors writes a set without a RECOVERY threshold" t)
+           (chk (refused-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (hex pin) "--key" "demo:1:257"
+                                           "--out" (sh/path-join d "bad.bin")))
+                           "malformed")
+                "anchors refuses a role token other than 1, 2, 4 or 8" t)
+           (test-tool-refusals root d img)
+           (test-tool-more root d)
+           (test-tool-rotation root d)))))
+
+;; The refusals of the release builder and the verifier.
+(def- test-tool-refusals ((root str) (d str) (img str)) -> bool (!io !fs !exec !try)
+  (let ((bad (sh/path-join d "bad.bin")) (fr (list "--first-release")))
+    (all-p
+     (list (chk (refused-p (release-run root d "release_demo.spec" fr) "install ceilings") "release refuses the item 4 AOSI1 (install ceilings)" t)
+           (chk (refused-p (release-run root d "release_noipc.spec" fr) "IPC requests") "release refuses a requires edge without its IPC request" t)
+           (chk (refused-p (release-run root d "release_badp.spec" fr) "aosp1") "release refuses an aosp1 that is not the certified profile" t)
+           (chk (refused-p (release-run root d "release_net.spec" fr) "AlienNet") "release refuses a prebuilt bundle with an AlienNet request" t)
+           (chk (refused-p (release-run root d "release_svn0.spec" fr) "min_os_svn") "release refuses svn = 0 (its bundles need os svn 1)" t)
+           (chk (refused-p (pkg root (verify-args d "slot_svn0.bin" "aost1.bin" nil)) "root 3") "verify refuses a re-signed svn = 0 release (root 3)" t)
+           (chk (refused-p (release-run root d "release_e2.spec" fr) "root 3") "release refuses trust_epoch = 2 under the epoch-1 anchors" t)
+           (chk (refused-p (release-run root d "release_notrial.spec" fr) "`trial`") "release refuses a spec missing a required field" t)
+           (chk (refused-p (release-run root d "release.spec" nil) "--history") "release refuses to run without a history or --first-release" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_schema.txt"))) "schema_epoch")
+                "release refuses a schema_epoch change within a device class" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_spaces.txt"))) "boot Spaces")
+                "release refuses a boot-Space change within a device class" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "net.spec") "--out" bad)) "unsupported (net, ui, ks)") "build refuses AlienNet requests" t)
+           (chk (and (refused-p (pkg root (list "build" "--spec" (sh/path-join d "ks.spec") "--out" (sh/path-join d "ks.bundle"))) "unsupported (net, ui, ks)")
+                     (not (sh/file-p (sh/path-join d "ks.bundle"))))
+                "build refuses a keystore request line and writes no bundle" t)
+           (chk (refused-p (release-run root d "release_dupkey.spec" (list "--first-release")) "repeated key `aosbs1`") "release refuses a repeated scalar key" t)
+           (chk (fx= (car (pkg root (list "inspect" (sh/path-join d "slot.bin") "--tier" "3"))) 2) "inspect refuses another subcommand's option" t)
+           (chk (fx= (car (pkg root (append (verify-args d "slot.bin" "aost1.bin" nil) (list "--floor")))) 2) "verify refuses a value option without its value" t)
+           (chk (fx= (car (pkg root (list "inspect" (sh/path-join d "slot.bin") (sh/path-join d "aost1.bin")))) 2) "inspect refuses two operands" t)
+           (chk (refused-p (release-run root d "release_seq2.spec" (list "--first-release")) "`release_seq` line") "release refuses a scalar line with two tokens" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "files_role1.spec") "--out" (sh/path-join d "files_role1.bundle"))))
+                     (refused-p (release-run root d "release_role1.spec" (list "--first-release")) "projection"))
+                "release refuses an APP-PRIVATE request on a Space the domain does not own (space_role is projected)" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "pic_dupproj.spec") "--out" (sh/path-join d "pic_dupproj.bundle"))))
+                     (refused-p (release-run root d "release_dupproj.spec" (list "--first-release")) "projection"))
+                "release refuses two requests projecting onto one AOSP1 row" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "wasm.spec") "--out" (sh/path-join d "wasm.bundle"))))
+                     (refused-p (release-run root d "release_wasmsip.spec" (list "--first-release")) "no entry the release tier can launch"))
+                "release refuses a SIP-required T3-Wasm service whose only entry is WASM32" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_kind2.txt") "--first-release")) "schema_epoch")
+                "release refuses a schema_epoch that differs from a recovery row of the same device class" t)
+           (chk (and (or (not (procfs-fixture-p "/proc/version"))
+                         (refused-p (pkg root (list "sign" "--kind" "2" "--doc" "/proc/version" "--key" "demo:2" "--out" bad)) "no such document"))
+                     (progn (write-file (sh/path-join d "empty.doc") "")
+                            (refused-p (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "empty.doc") "--key" "demo:2" "--out" bad))
+                                       "the document is empty")))
+                "sign refuses a file that reports size 0 but has content (procfs), and an empty document" t)
+           (chk (refused-p (release-run root d "release_keys17.spec" (list "--first-release")) "more than 16 key lines")
+                "release refuses 17 key lines (naming missing files) before loading any key" t)
+           (chk (refused-p (pkg root (append (list "sign" "--kind" "2" "--doc" (sh/path-join d "init.bin") "--out" bad) (key-args 17))) "more than 16 --key")
+                "sign refuses 17 keys (naming missing files) before loading any" t)
+           (chk (refused-p (pkg root (append (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32) "--out" bad)
+                                             (key-args 33)))
+                           "more than 32 --key")
+                "anchors refuses 33 keys before deriving any" t)
+           (chk (refused-p (release-run root d "release_bundle2.spec" (list "--first-release")) "`bundle` line") "release refuses a bundle line naming two files" t)
+           (chk (refused-p (release-run root d "release_key2.spec" (list "--first-release")) "`key` line") "release refuses a key line naming two keys" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "unsorted.spec") "--out" bad)) "canonical order")
+                "build refuses unsorted entry kinds before reading any payload" t)
+           (chk (fx= (car (pkg root (list "release" "--spec" (sh/path-join d "release.spec") "--out" bad "--first-release" "stray"))) 2)
+                "a stray operand is a usage error" t)
+           (chk (fx= (car (pkg root (list "release" "--spec" (sh/path-join d "release.spec") "--out" bad "--out" bad "--first-release"))) 2)
+                "a repeated single-value option is a usage error" t)
+           (chk (all-p (list (refused-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32)
+                                                       "--key" "demo:1:3" "--key" "demo:2" "--out" bad))
+                                        "malformed")
+                             (refused-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32)
+                                                       "--key" (sh/path-join d "keyfile.key") "--key" "demo:1" "--out" bad))
+                                        "malformed")
+                             (refused-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32)
+                                                       "--key" (cat (sh/path-join d "keyfile.key") ":2:8") "--key" "demo:1" "--out" bad))
+                                        "malformed")))
+                "anchors refuses a bad role, a key file without a role and a path that is not the key file" t)
+           (chk (let ((r (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32) "--key" "demo:1"
+                                         "--key" (cat (sh/path-join d "keyfile.key") ":2") "--key" "demo:3" "--key" "demo:4"
+                                         "--out" (sh/path-join d "aost1_kf.bin"))))
+                      (r2 (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32) "--key" "demo:1"
+                                          "--key" "demo:2" "--key" "demo:3" "--key" "demo:4" "--out" (sh/path-join d "aost1_d2.bin")))))
+                  (and (ran-p r) (ran-p r2) (fx= (len (read-capped-test (sh/path-join d "aost1_kf.bin"))) 7994)
+                       (equal (read-capped-test (sh/path-join d "aost1_kf.bin")) (read-capped-test (sh/path-join d "aost1_d2.bin")))))
+                "anchors with PATH:ROLE writes the same set as demo:2 in role 2" t)
+           (chk (and (fx= (len img) 21462)
+                     (progn (write-file bad (flip img 4000 1)) (refused-p (pkg root (verify-args d "bad.bin" "aost1.bin" nil)) "ERR_CORRUPT")))
+                "verify refuses a flipped kernel byte" t)
+           (chk (and (fx= (len img) 21462)
+                     (progn (write-file bad (flip img 600 1)) (refused-p (pkg root (verify-args d "bad.bin" "aost1.bin" nil)) "ERR_SIG")))
+                "verify refuses a flipped release signature" t)
+           (chk (refused-p (pkg root (verify-args d "slot.bin" "aost1.bin" (list "--recovery"))) "current release threshold not met")
+                "verify refuses a system release as recovery (no RECOVERY entry: the first rejection)" t)
+           (chk (refused-p (pkg root (verify-args d "slot.bin" "aost1.bin" (list "--tier" "4"))) "chunk_size") "verify refuses a T1 release on a T2 device" t)
+           (chk (refused-p (pkg root (verify-args d "slot.bin" "aost1.bin" (list "--tier" "0"))) "root 3") "verify refuses a T1 release on a T0 device" t)
+           (chk (refused-p (pkg root (verify-args d "slot_t0pic.bin" "aost1.bin" nil)) "tier_mask")
+                "verify refuses a T1 release whose bundle excludes T1 from its tier mask" t)
+           (chk (refused-p (pkg root (list "verify" "--slot" (sh/path-join d "slot.bin") "--anchors" (sh/path-join d "aost1.bin")))
+                           "--partition-size")
+                "verify needs the trusted partition size" t)
+           (chk (refused-p (pkg root (list "verify" "--slot" (sh/path-join d "slot.bin") "--anchors" (sh/path-join d "aost1.bin")
+                                           "--partition-size" "21461" "--tier" "1" "--stage1-version" "1" "--svn-bound" "4294967295"))
+                           "partition")
+                "verify refuses a slot image larger than its partition" t)
+           (chk (refused-p (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "init.bin") "--key" "demo:2" "--key" "demo:2" "--out" bad))
+                           "twice")
+                "sign refuses a duplicate key" t)
+           (chk (fx= (car (pkg root (list "frobnicate"))) 2) "an unknown subcommand is a usage error" t)))))
+
+;; More release-builder and verifier refusals: the svn bound, the RECOVERY threshold, rotation capability, the manifest
+;; rules through `build`, an unlaunched bundle with IPC requests and a malformed history row.
+(def- test-tool-more ((root str) (d str)) -> bool (!io !fs !exec)
+  (let ((fr (list "--first-release")) (bad (sh/path-join d "bad.bin")))
+    (all-p
+     (list (chk (refused-p (release-run root d "release_svn2_bound1.spec" fr) "root 3") "release refuses svn above the usable svn bound" t)
+           (chk (ran-p (release-run root d "release_svn2_bound2.spec" fr)) "release accepts svn equal to the usable svn bound" t)
+           (chk (refused-p (release-run root d "release_r0.spec" fr) "RECOVERY threshold")
+                "release refuses anchors without a RECOVERY threshold on a profile with recovery slots" t)
+           (chk (refused-p (release-run root d "release_t1_rot.spec" fr) "TPM tier") "release refuses the rotation fact on T1" t)
+           (chk (refused-p (release-run root d "release_extra_ipc.spec" fr) "unlaunched") "release refuses IPC requests on an unlaunched bundle" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_bad.txt"))) "malformed")
+                "release refuses a malformed history row" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_empty.txt"))) "no earlier release")
+                "release refuses an empty history (only --first-release starts a class)" t)
+           (chk (refused-p (release-run root d "release.spec" (list "--history" (sh/path-join d "history_other.txt"))) "no earlier release")
+                "release refuses a history without a row of its kind and class" t)
+           (chk (refused-p (pkg root (list "release" "--spec" (sh/path-join d "release.spec") "--out" (sh/path-join d "fresh.bin") "--first-release"
+                                           "--history-out" (sh/path-join d "fresh.bin")))
+                           "each other")
+                "release refuses --history-out naming its --out (a fresh path)" t)
+           (chk (refused-p (release-run root d "release_recovery.spec" fr) "device store") "a recovery release carrying a device store is refused" t)
+           (chk (refused-p (pkg root (verify-args d "slot.bin" "aost1_e2.bin" nil)) "epoch-1") "a profile without rotation refuses epoch-2 anchors" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "conf1.spec") "--out" bad)) "public")
+                "build refuses a resource with conf_cls 1" t)
+           (chk (refused-p (release-run root d "release_conf1.spec" fr) "public") "release refuses a prebuilt bundle with a conf_cls 1 resource" t)
+           (chk (refused-p (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "big.bin") "--key" "demo:2" "--out" bad)) "cap")
+                "sign refuses a document above 65,536 bytes (never signs a substitute)" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "bigres.spec") "--out" bad)) "over-cap")
+                "build refuses a resource above 1 MiB (never embeds an empty substitute)" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "mixed.spec") "--out" bad)) "one chunk class")
+                "build refuses a mixed-class tier mask before reading any payload" t)
+           (chk (and (refused-p (pkg root (list "release" "--spec" (sh/path-join d "release_keyfile.spec") "--out" (sh/path-join d "keyfile.key")
+                                                "--first-release"))
+                                "names an input")
+                     (equal (read-file (sh/path-join d "keyfile.key")) (cat (hex (sha256 "AOST1-DEMO-ED25519-2")) "\n" (hex (sha256 "AOST1-DEMO-MLDSA65-2")) "\n")))
+                "release refuses an --out naming a signing key file, which stays unchanged" t)
+           (chk (and (ran-p (release-run root d "release_keyonly.spec" fr)) (equal (read-file (sh/path-join d "out.bin")) (read-file (sh/path-join d "slot.bin"))))
+                "a key file named relative to the spec signs the same release as demo:2" t)
+           (chk (refused-p (release-run root d "release_budget.spec" fr) "partition") "release refuses a slot one byte larger than its partition" t)
+           (chk (and (ran-p (release-run root d "release_exact.spec" fr)) (equal (read-file (sh/path-join d "out.bin")) (read-file (sh/path-join d "slot.bin"))))
+                "release accepts a partition exactly the size of the slot image" t)
+           (chk (fx= (bc/bpk-slot-size 549 7994 0 17487) 26050) "the slot size is the B.11 framing plus its parts" t)
+           (chk (and (fx= (bc/bpk-sysbundle-size 65536 (fx- (bc/BPK-STR-CAP) 65540)) (bc/BPK-STR-CAP))
+                     (fx> (bc/bpk-sysbundle-size 65536 (fx- (bc/BPK-STR-CAP) 65539)) (bc/BPK-STR-CAP)))
+                "the bundle payload cap is the 64 MiB string cap less the length prefix and the AOSA1 cap" t)
+           (chk (big-build-p root d) "build accepts a payload at the 67,043,324-byte cap and refuses one byte more" t)
+           (chk (and (refused-p (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "init.bin") "--key" (sh/path-join d "k:1")
+                                                "--out" (sh/path-join d "k:1")))
+                                "--out")
+                     (equal (read-file (sh/path-join d "k:1")) (cat (hex (sha256 "AOST1-DEMO-ED25519-2")) "\n" (hex (sha256 "AOST1-DEMO-MLDSA65-2")) "\n")))
+                "sign refuses an --out naming a key file whose path contains a colon, which stays unchanged" t)
+           (chk (let* ((l1 (sh/exec-cmd (list "ln" "-s" (sh/path-join d "loop2") (sh/path-join d "loop1")) ""))
+                       (l2 (sh/exec-cmd (list "ln" "-s" (sh/path-join d "loop1") (sh/path-join d "loop2")) ""))
+                       (r (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "init.bin") "--key" (sh/path-join d "loop1") "--out" bad))))
+                  (and (fx= (at l1 0) 0) (fx= (at l2 0) 0) (fx= (car r) 2) (s/contains (cdr r) "usage") (not (s/contains (cdr r) "LispError"))))
+                "a symlink-loop key path is a normal refusal, never a crash" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "svn0.spec") "--out" (sh/path-join d "svn0.bundle"))))
+                     (refused-p (release-run root d "release_svn0b.spec" fr) "app_svn"))
+                "release refuses a scheduled bundle with app_svn 0 (root 14 refuses it on every target)" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "noentry.spec") "--out" (sh/path-join d "noentry.bundle"))))
+                     (refused-p (release-run root d "release_noentry.spec" fr) "entry"))
+                "release refuses a scheduled bundle without an entry" t)
+           (chk (refused-p (release-run root d "release_emptypkg.spec" fr) "trust_package") "release refuses a named but empty trust package" t)
+           (chk (refused-p (pkg-in root d (list "release" "--spec" "release.spec" "--out" "--first-release")) "--history")
+                "an --out value spelled --first-release is a value, never the switch" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "sip.spec") "--out" (sh/path-join d "sip.bundle"))))
+                     (refused-p (release-run root d "release_sipm.spec" fr) "no entry the release tier can launch"))
+                "release refuses an ELF-only scheduled bundle whose manifest requires SIP" t)
+           (chk (refused-p (release-run root d "release_sips.spec" fr) "no entry the release tier can launch") "release refuses an ELF-only bundle whose service requires SIP" t)
+           (chk (refused-p (release-run root d "release_lonenr.spec" fr) "next_recovery") "release refuses a next_recovery without a trust package" t)
+           (chk (refused-p (release-run root d "release_pkgnofile.spec" fr) "`trust_package` line") "release refuses a trust_package line without a file" t)
+           (chk (refused-p (release-run root d "release_hugepart.spec" fr) "out-of-range `partition_size`")
+                "release refuses an out-of-range partition size before reading any input" t)
+           (chk (and (ran-p (pkg root (list "build" "--spec" (sh/path-join d "sipwasm.spec") "--out" (sh/path-join d "sipwasm.bundle"))))
+                     (refused-p (release-run root d "release_sipwasm.spec" fr) "no entry the release tier can launch"))
+                "release refuses a SIP-required T1 bundle whose only non-ELF entry is WASM32" t)
+           (chk (and (ran-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "00" 32) "--key" "demo:1"
+                                            "--key" "demo:2" "--key" "demo:3" "--key" "demo:4" "--out" (sh/path-join d "aost1_zp.bin"))))
+                     (refused-p (release-run root d "release_zeropin.spec" fr) "aosbs1"))
+                "release refuses a zero aosbs1 for a release with AlienFS even under a zero anchor pin" t)
+           (chk (fx= (car (pkg root (verify-args d "slot.bin" "aost1.bin" (list "--recovery-slot")))) 2) "a misspelled switch is a usage error" t)
+           (chk (and (refused-p (pkg root (list "release" "--spec" (sh/path-join d "release_tiny.spec") "--out" (sh/path-join d "tiny.bin")
+                                                "--first-release"))
+                                "within their caps")
+                     (not (sh/file-p (sh/path-join d "tiny.bin"))))
+                "release refuses inputs beyond the read-time partition budget and writes nothing" t)
+           (chk (refused-p (pkg root (list "sign" "--kind" "2" "--doc" (sh/path-join d "init.bin") "--key" "demo:2" "--out" (sh/path-join d "init.bin")))
+                           "--out")
+                "sign refuses an --out naming its document" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "files.spec") "--out" (sh/path-join d "files.bin"))) "--out")
+                "build refuses an --out naming a payload file" t)
+           (chk (refused-p (pkg root (list "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1" "--pin" (rep "39" 32) "--key"
+                                           (cat (sh/path-join d "keyfile.key") ":2") "--key" "demo:1" "--out" (sh/path-join d "keyfile.key")))
+                           "--out")
+                "anchors refuses an --out naming a key file" t)
+           (chk (refused-p (pkg root (verify-args d "slot_wrongkind.bin" "aost1.bin" nil)) "root 3")
+                "verify refuses an authenticated recovery-kind release in the system mode by root 3" t)
+           (chk (progn (sh/exec-cmd (list "ln" "-s" (sh/path-join d "out.bin") (sh/path-join d "link.txt")) "")
+                       (refused-p (release-run root d "release.spec" (list "--first-release" "--history-out" (sh/path-join d "link.txt"))) "new file"))
+                "release refuses a --history-out that is a link (it could alias the slot output)" t)
+           (chk (refused-p (pkg root (list "build" "--spec" (sh/path-join d "longname.spec") "--out" bad)) "display_name")
+                "build refuses a 65-byte display name" t)))))
+
+;; The release history across kinds: the first recovery release of a class keeps the system rows, a later system
+;; release still meets them, and a repeated first release or an --out naming the history is refused.
+(def- test-tool-history ((root str) (d str)) -> bool (!io !fs !exec)
+  (let* ((h1 (sh/path-join d "h_sys.txt")) (h2 (sh/path-join d "h_both.txt"))
+         (r1 (release-run root d "t2.spec" (list "--first-release" "--history-out" h1)))
+         (r2 (release-run root d "t2_rec.spec" (list "--first-release" "--history" h1 "--history-out" h2)))
+         (rows (if (sh/file-p h2) (s/split-lines (read-file h2)) nil)))
+    (all-p
+     (list (chk (and (ran-p r1) (ran-p r2)) "a system first release, then the first recovery release of the class" t)
+           (chk (and (fx>= (len rows) 2) (s/starts-with (at rows 0) "1 1 ") (s/starts-with (at rows 1) "2 1 "))
+                "the recovery first release keeps the system rows in its history output" t)
+           (chk (refused-p (release-run root d "t2_schema2.spec" (list "--history" h2)) "schema_epoch")
+                "a later system release with another schema_epoch is refused against the combined history" t)
+           (chk (refused-p (release-run root d "t2.spec" (list "--first-release" "--history" h2)) "already holds")
+                "a second first release of the same kind and class is refused" t)
+           (chk (refused-p (pkg root (list "release" "--spec" (sh/path-join d "t2.spec") "--out" h2 "--history" h2)) "input")
+                "--out naming the history is refused" t)))))
+
+;; Rotation end to end on a TPM tier (Section 4.4 order, Section 4.5): the rotating T2 release under the current set,
+;; the same release after the commit under the new set (package skipped, its digest binding still checked), the
+;; profile without rotation, and the stale, wrong-epoch, class-change and pin-change packages.
+(def- test-tool-rotation ((root str) (d str)) -> bool (!io !fs !exec)
+  (let* ((fr (list "--first-release")) (t2 (release-run root d "t2.spec" fr))
+         (frl (list "--first-release" "--lineage" (hex (sha256 (read-file (sh/path-join d "aost1.bin"))))))
+         (done (release-run root d "t2_rot_done.spec" fr)) (img (if (ran-p done) (read-file (sh/path-join d "out.bin")) ""))
+         (fm (bc/bpk-slot-split img 1048576)) (t4 (list "--tier" "4" "--rotation")))
+    (all-p
+     (list (chk (ran-p t2) "a T2 release without rotation builds and verifies" t)
+           (chk (ran-p (release-run root d "t2_rot.spec" frl)) "a rotating T2 release verifies under the current set (root 10, root 3)" t)
+           (chk (ran-p done) "the same release verifies under the committed set (package skipped)" t)
+           (chk (and (res/ok-p fm)
+                     (progn (write-file (sh/path-join d "bad.bin") (flip img (fx- (bc/slotframe-region-off (res/ok-val fm)) 100) 1))
+                            (refused-p (pkg root (verify-args d "bad.bin" "aost1_e2.bin" t4)) "trust package digest")))
+                "a committed slot whose package bytes changed fails the trust_pkg_digest binding" t)
+           (chk (refused-p (release-run root d "t2_rot_norot.spec" fr) "ERR_STATE") "a rotating release on a profile without rotation is ERR_STATE" t)
+           (test-tool-history root d)
+           (chk (refused-p (release-run root d "t2_rot_norec.spec" frl) "recovery slots") "a rotation on a profile without recovery slots is refused" t)
+           (chk (refused-p (release-run root d "t2_rot_stale.spec" frl) "current PLATFORM over AOSTR1: ERR_SIG")
+                "a package signed over another prev_aost1 fails first at the current PLATFORM check over the rebuilt AOSTR1" t)
+           (chk (refused-p (release-run root d "t2_rot_e3.spec" frl) "root 10") "a package whose new epoch is not e + 1 (root 10)" t)
+           (chk (refused-p (release-run root d "t2_rot_class.spec" frl) "root 10") "a package that changes the device class (root 10)" t)
+           (chk (refused-p (release-run root d "t2_rot_pin.spec" frl) "root 10") "a package that changes aosbs1_pin (root 10)" t)
+           (chk (refused-p (release-run root d "t2_rot_self.spec" fr) "cannot be committed") "a package naming the epoch-1 set itself is refused" t)
+           (chk (refused-p (release-run root d "t2_rot.spec" fr) "--lineage") "an uncommitted rotation needs the lineage id" t)
+           (chk (refused-p (release-run root d "t2_rot23.spec" fr) "--lineage") "an epoch 2 to 3 rotation needs the lineage id" t)
+           (chk (refused-p (release-run root d "t2_rot.spec" (list "--first-release" "--lineage" (rep "ee" 32))) "ERR_SIG")
+                "a rotation verified under another lineage fails the reconstructed AOSTR1 (ERR_SIG)" t)
+           (chk (ran-p (release-run root d "t2_rot23.spec" frl))
+                "an epoch 2 to 3 rotation verifies with the lineage id (AOSTR1 binds lineage and the epoch-2 aost1)" t)
+           (chk (ran-p (release-run root d "t2_rotk.spec" frl)) "a rotation to distinct keys passes with all four signatures" t)
+           (chk (refused-p (release-run root d "t2_rotk_oldpkg.spec" frl) "root 10") "a package without the new PLATFORM signature fails root 10" t)
+           (chk (refused-p (release-run root d "t2_rotk_newpkg.spec" frl) "current PLATFORM") "a package without the current PLATFORM signature" t)
+           (chk (refused-p (release-run root d "t2_rotk_oldrel.spec" frl) "root 3") "a release without the new RELEASE signature fails root 3" t)
+           (chk (refused-p (release-run root d "t2_rotk_newrel.spec" frl) "current release") "a release without the current RELEASE signature" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. The codec-level baseline fixtures of Appendix C item 17 (track bpk-2)
+;; ---------------------------------------------------------------------------
+
+;; One baseline: its name, slot image, the slot offset of a byte inside the target bundle's entry blob, its tier
+;; and the frozen slot digest.
+(struct Base (name str) (slot str) (blob-off i64) (tier i64) (frozen str))
+
+;; m with app_id, display name, tier mask, chunk size, sinks cap and AlienFS requests replaced (entries kept).
+(def- manifest-as ((m bc/AppManifest) (id str) (dn str) (tm i64) (chunk i64) (sinks i64) (es (list bc/AppEntry)) (fs (list bc/FsRequest)))
+  -> bc/AppManifest
+  (bc/make-appmanifest id (bc/appmanifest-ver-major m) (bc/appmanifest-ver-minor m) (bc/appmanifest-ver-patch m)
+                       (bc/appmanifest-app-svn m) (bc/appmanifest-min-os-svn m) chunk tm (bc/appmanifest-sig-policy m)
+                       (bc/appmanifest-publisher-key-id m) (bc/appmanifest-trust-class m) (bc/appmanifest-isolation m)
+                       (bc/appmanifest-session-scope m) sinks (bc/appmanifest-data-schema m) es nil fs nil nil nil nil dn))
+
+;; The release m re-tiered with its own payload CIDs, policy digest, apps and board-map digest replaced; aosbs1 is
+;; all-zero exactly when the release mounts no AlienFS (an all-zero aosp1).
+(def- release-as ((m bc/ReleaseManifest) (tier i64) (chunk i64) (kc str) (ic str) (aosi1 str) (aosh1 str) (aosp1 str) (apps (list bc/SysBundleRef)))
+  -> bc/ReleaseManifest
+  (bc/make-releasemanifest (bc/releasemanifest-kind m) tier (bc/releasemanifest-trust-epoch m) (bc/releasemanifest-device-class m)
+                           (bc/releasemanifest-release-seq m) (bc/releasemanifest-svn m) (bc/releasemanifest-min-stage1 m)
+                           (bc/releasemanifest-schema-epoch m) chunk (bc/releasemanifest-max-tries m)
+                           (bc/releasemanifest-trial-deadline-ms m) (bc/releasemanifest-recovery-floor m) kc
+                           (bc/releasemanifest-kernel-size m) ic (bc/releasemanifest-init-size m) aosp1
+                           (if (bc/bpk-zero32-p aosp1) (bc/bpk-zero32) (bc/releasemanifest-aosbs1 m)) (bc/releasemanifest-aosn1 m) aosi1
+                           (bc/releasemanifest-aosd1 m) aosh1 (bc/releasemanifest-trust-pkg-digest m) (bc/releasemanifest-next-recovery m)
+                           apps (bc/releasemanifest-version-label m)))
+
+;; App rows for (app_id . bundle) pairs in order from offset off.
+(def- rows-of ((bs (list (pair str str))) (off i64) (acc (list bc/SysBundleRef))) -> (list bc/SysBundleRef)
+  (if (null bs)
+      (reverse acc)
+    (let ((w (car (res/ok-val (bc/bpk-sysbundle-split (cdr (car bs)))))))
+      (rows-of (cdr bs) (fx+ off (len (cdr (car bs)))) (cons (bc/make-sysbundleref (car (car bs)) (sha256 w) off (len (cdr (car bs)))) acc)))))
+
+;; The concatenated bundles.
+(def- cat-bundles ((bs (list (pair str str))) (acc str)) -> str
+  (if (null bs) acc (cat-bundles (cdr bs) (cat acc (cdr (car bs))))))
+
+;; A slot image over release m and its bundles, signed by the RELEASE anchor.
+(def- slot-of ((ks (list Demo)) (m bc/ReleaseManifest) (p Pay) (bs (list (pair str str)))) -> str
+  (let ((u (bc/bpk-aosu1-encode m)))
+    (bc/bpk-slot-encode u (sigblock (list (dk ks 2)) (bc/bpk-stmt 2 (sha256 u))) "" (cat (pay-kernel p) (pay-init p) (cat-bundles bs "")))))
+
+;; The three baseline fixtures: a scheduled critical service (the admissible release, whose files service is critical), an
+;; unlaunched bundle (the admissible release plus a bundle no AOSI1 service runs) and a T2 TPM boot driver (a T2
+;; release whose critical service is the boot driver dom 37; its aosh1 is a placeholder board-map digest, since
+;; the kernel's AOSH1 check is not part of this codec fixture).
+(def- baselines ((v Kat) (p Pay) (ks (list Demo)) (a Adm)) -> (list Base)
+  (let* ((m (res/ok-val (bc/bpk-aosu1-decode (block v 3) t)))
+         (f (res/ok-val (bc/bpk-aosa1-decode (block v 0))))
+         (fb (sys-bundle (block v 0) (list (pay-files p))))
+         (pb (sys-bundle (adm-pic a) (list (pay-pic p) (pay-icon p))))
+         (xe (list (bc/make-appentry 1 (bb/bpk-blob-cid (rep "ALIEN-EXTRA-DEMO\n" 20) 4096) 340 "main")))
+         (xb (sys-bundle (bc/bpk-aosa1-encode (manifest-as f "example.alienos.extra" "Extra" 2 4096 0 xe nil)) (list (rep "ALIEN-EXTRA-DEMO\n" 20))))
+         (un (list (cons "example.alienos.extra" xb) (cons "example.alienos.files" fb) (cons "example.alienos.pic" pb)))
+         (un-m (release-as m 1 4096 (bc/releasemanifest-kernel-cid m) (bc/releasemanifest-init-cid m) (sha256 (adm-aosi1 a))
+                           (bc/releasemanifest-aosh1 m) (bc/releasemanifest-aosp1 m) (rows-of un 14800 nil)))
+         (de (list (bc/make-appentry 1 (bb/bpk-blob-cid (rep "ALIEN-TPMDRV-DEMO\n" 40) 65536) 720 "main")))
+         (db (sys-bundle (bc/bpk-aosa1-encode (manifest-as f "example.alienos.tpmdrv" "TPM driver" 16 65536 0 de nil)) (list (rep "ALIEN-TPMDRV-DEMO\n" 40))))
+         (t2-m (release-as m 4 65536 (bb/bpk-blob-cid (pay-kernel p) 65536) (bb/bpk-blob-cid (pay-init p) 65536) (sha256 (t2-aosi1 v))
+                           (sha256 "AOSH1-DEMO-BOARD-MAP") (bc/bpk-zero32) (rows-of (list (cons "example.alienos.tpmdrv" db)) 14800 nil)))
+         (s1 (adm-slot a))
+         (s2 (slot-of ks un-m p un))
+         (s3 (slot-of ks t2-m p (list (cons "example.alienos.tpmdrv" db)))))
+    (list (make-base "critical-service" s1 (blob-offset s1 "example.alienos.files" 10) 1
+                     "4724a1392e74d2963d5269299a94fbd368972473c3ad144a7419d1703d10f6b7")
+          (make-base "unlaunched-bundle" s2 (blob-offset s2 "example.alienos.extra" 9) 1
+                     "43cbe4c4daea24ab75e341ffcbcd3691a276098219d1e8396cd09d793c3a78f7")
+          (make-base "t2-boot-driver" s3 (blob-offset s3 "example.alienos.tpmdrv" 9) 4
+                     "696c9afe1465855965d00fe478d46c3fb89eba3b95a7fdc036224c6f1ad79b34"))))
+
+;; The slot offset of byte k of the first blob of app's bundle, derived from the slot frame, the AOSU1 app row and the
+;; bundle's own manifest length (-1 when the app is absent).
+(def- blob-offset ((slot str) (app str) (k i64)) -> i64
+  (let* ((fr (res/ok-val (bc/bpk-slot-split slot 1048576))) (m (res/ok-val (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire fr) t)))
+         (r (row-of (bc/releasemanifest-apps m) app)))
+    (if (null r)
+        -1
+      (let* ((at0 (fx+ (bc/slotframe-region-off fr) (bc/sysbundleref-offset r)))
+             (sp (res/ok-val (bc/bpk-sysbundle-split (sub slot at0 (fx+ at0 (bc/sysbundleref-len r)))))))
+        (fx+ at0 (fx+ (cdr sp) k))))))
+
+;; The app row named app, if any.
+(def- row-of ((as (list bc/SysBundleRef)) (app str)) -> (? bc/SysBundleRef)
+  (cond
+    ((null as) nil)
+    ((equal (bc/sysbundleref-app-id (car as)) app) (car as))
+    (t (row-of (cdr as) app))))
+
+;; The T2 baseline policy: one critical boot-driver service, dom 37, running the TPM driver bundle.
+(def- t2-aosi1 ((v Kat)) -> str
+  (let* ((p (res/ok-val (bc/bpk-aosi1-decode (block v 2)))) (t0 (car (bc/initpolicy-services p))))
+    (bc/bpk-aosi1-encode
+     (bc/make-initpolicy (list (bc/make-servicespec 37 "tpm_drv" 1 "example.alienos.tpmdrv" (bc/servicespec-policy t0) 1 0 0
+                                                    (bc/servicespec-max-restarts t0) (bc/servicespec-window-ms t0)
+                                                    (bc/servicespec-backoff-base-ms t0) (bc/servicespec-backoff-max-ms t0)
+                                                    (bc/servicespec-ready-deadline-ms t0) (bc/servicespec-watchdog-ms t0) 0
+                                                    (bc/servicespec-max-frames t0) (bc/servicespec-max-caps t0) nil))
+                         (bc/initpolicy-trial-settle-ms p) 0 (bc/initpolicy-staging-max-bytes p) 0 nil nil nil nil))))
+
+;; Each baseline fixture verifies end to end (frozen digest, alien-pkg verify, which is full slot verification at the
+;; codec level: their payloads are demo bytes, not loadable images, and the T2 fixture's aosh1 is a placeholder), and
+;; a flipped byte of its target bundle's blob fails that blob's CID. The first rejections the item names (V2, the
+;; launch's cid_ok and the health token's running-slot readback) need those paths and are asserted, over these frozen
+;; fixtures, by the tracks that implement them.
+(def- test-baselines ((root str) (v Kat) (p Pay) (ks (list Demo))) -> bool (!io !fs !exec)
+  (let ((d (sh/mktemp-dir "bpk_base")))
+    (if (null d)
+        (chk nil "a temporary directory for the baseline tests" t)
+      (let ((ok (test-baselines-in root d v p ks)))
+        (progn (sh/rm-rf d) ok)))))
+
+;; The baseline checks inside the temporary directory d.
+(def- test-baselines-in ((root str) (d str) (v Kat) (p Pay) (ks (list Demo))) -> bool (!io !fs !exec)
+  (let* ((a (build-adm v p ks)) (bs (baselines v p ks a))
+         (w (write-all d (list (cons "aost1.bin" (bc/bpk-aost1-encode (demo-set ks 1 (cv v "aosbs1_pin = ")))))))
+         (pol (res/ok-val (bc/bpk-aosi1-decode (t2-aosi1 v)))))
+    (all-p
+     (list (chk w "baseline inputs written" t)
+           (chk (res/ok-p (bp/bpk-policy-validate pol (bp/make-policyenv (list "example.alienos.tpmdrv") t 120000 0))) "the T2 baseline policy validates" t)
+           (test-base root d (at bs 0)) (test-base root d (at bs 1)) (test-base root d (at bs 2))))))
+
+;; One baseline's checks.
+(def- test-base ((root str) (d str) (b Base)) -> bool (!io !fs !exec)
+  (let* ((f (cat (base-name b) ".bin")) (g (cat (base-name b) "-mut.bin"))
+         (w (write-all d (list (cons f (base-slot b)) (cons g (flip (base-slot b) (base-blob-off b) 1)))))
+         (tier (list "--tier" (str (base-tier b)))))
+    (all-p
+     (list (chk (and w (equal (hex (sha256 (base-slot b))) (base-frozen b))) (cat "frozen baseline " (base-name b) " " (hex (sha256 (base-slot b)))) t)
+           (chk (ran-p (pkg root (verify-args d f "aost1.bin" tier))) (cat "baseline " (base-name b) " verifies") t)
+           (chk (and (fx> (base-blob-off b) 0) (refused-p (pkg root (verify-args d g "aost1.bin" tier)) "blob CID mismatch"))
+                (cat "baseline " (base-name b) " blob mutation fails its CID") t)))))

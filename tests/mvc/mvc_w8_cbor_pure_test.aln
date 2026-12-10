@@ -1,0 +1,285 @@
+;;; tests/mvc/mvc_w8_cbor_pure_test.aln -- Wave 8 Track D closed CBOR subset reader (mvc.auth_cbor)
+;;; Covers: acceptance of the agreed subset (true, false, null, unordered map keys, +-2^53 bounds, depth 4, 64 items,
+;;; UTF-8 text, prefix decoding), every rejection class (indefinite lengths, non-shortest heads, tags, floats,
+;;; undefined, other simple values, duplicate keys, depth 5, 65 items, 257 document items, length heads beyond the
+;;; input, out-of-range integers, invalid UTF-8, bytes keys, trailing bytes) and a seeded differential against
+;;; lib/cbor.aln on canonical subset inputs (outside-subset inputs classified, never counted as disagreements),
+;;; plus authenticator-shaped attestationObject fixtures.
+;;; Run with:
+;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_cbor_pure_test.aln --run main
+;;;   build/alien --caps none --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_cbor_pure_test.aln --run main
+;;;   build/alien --caps none --strict-types -O2 --gc-size 65536 --lib-dir lib --file tests/mvc/mvc_w8_cbor_pure_test.aln --run main
+;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
+
+(import result :as res)
+(import crypto :as crypto)
+(import cbor :as cbor)
+(import mvc.auth_cbor :as cb)
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Bytes from a list of byte values.
+(def- bs ((xs (list i64))) -> str
+  (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+
+;; True iff the subset reader accepts s exactly.
+(def- ok-p ((s str)) -> bool (match (cb/cbor-sub-decode s 65536) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True iff the subset reader rejects s.
+(def- bad-p ((s str)) -> bool (not (ok-p s)))
+
+;; Decoded value (fails the test on Err).
+(def- dec ((label str) (s str)) -> cb/CborV
+  (match (cb/cbor-sub-decode s 65536) ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " e)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. A small canonical encoder for the subset (test-only)
+;; ---------------------------------------------------------------------------
+
+;; Head of major m with argument n in shortest form.
+(def- head ((m i64) (n i64)) -> str
+  (let ((ib (fxshl m 5)))
+    (cond
+      ((fx< n 24) (bytes-byte (fxor ib n)))
+      ((fx< n 256) (cat (bytes-byte (fxor ib 24)) (bytes-byte n)))
+      ((fx< n 65536) (cat (bytes-byte (fxor ib 25)) (bytes-byte (fxshr n 8)) (bytes-byte n)))
+      ((fx< n 4294967296) (cat (bytes-byte (fxor ib 26)) (bytes-byte (fxshr n 24)) (bytes-byte (fxshr n 16)) (bytes-byte (fxshr n 8)) (bytes-byte n)))
+      (t (cat (bytes-byte (fxor ib 27)) (bytes-byte (fxshr n 56)) (bytes-byte (fxshr n 48)) (bytes-byte (fxshr n 40)) (bytes-byte (fxshr n 32))
+              (bytes-byte (fxshr n 24)) (bytes-byte (fxshr n 16)) (bytes-byte (fxshr n 8)) (bytes-byte n))))))
+
+;; Canonical encoding of a value (map entries sorted by encoded key bytes).
+(def- enc ((v cb/CborV)) -> str
+  (match v
+    ((cb/CbInt n) (if (fx>= n 0) (head 0 n) (head 1 (fx- -1 n))))
+    ((cb/CbBytes b) (cat (head 2 (len b)) b))
+    ((cb/CbText s) (cat (head 3 (len s)) s))
+    ((cb/CbArr xs) (cat (head 4 (len xs)) (enc-list xs "")))
+    ((cb/CbMap kvs) (cat (head 5 (len kvs)) (enc-pairs (sort-pairs (enc-kvs kvs nil) nil) "")))
+    ((cb/CbBool b) (bytes-byte (if b 245 244)))
+    ((cb/CbNull) (bytes-byte 246))))
+
+;; Concatenated encodings.
+(def- enc-list ((xs (list cb/CborV)) (acc str)) -> str
+  (if (null xs) acc (enc-list (cdr xs) (cat acc (enc (car xs))))))
+
+;; Encoded (key . value) pairs.
+(def- enc-kvs ((kvs (list (pair cb/CborV cb/CborV))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null kvs) acc (enc-kvs (cdr kvs) (cons (cons (enc (car (car kvs))) (enc (cdr (car kvs)))) acc))))
+
+;; True iff a sorts strictly before b bytewise (a proper prefix sorts first).
+(def- bytes-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len a)) (fx< i (len b)))
+    ((fx>= i (len b)) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (bytes-lt a b (fx+ i 1)))))
+
+;; Insert p into a sorted list.
+(def- insert-pair ((p (pair str str)) (xs (list (pair str str)))) -> (list (pair str str))
+  (cond ((null xs) (list p)) ((bytes-lt (car p) (car (car xs)) 0) (cons p xs)) (t (cons (car xs) (insert-pair p (cdr xs))))))
+
+;; Insertion sort by encoded key.
+(def- sort-pairs ((xs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) acc (sort-pairs (cdr xs) (insert-pair (car xs) acc))))
+
+;; Concatenated sorted pairs.
+(def- enc-pairs ((xs (list (pair str str))) (acc str)) -> str
+  (if (null xs) acc (enc-pairs (cdr xs) (cat acc (car (car xs)) (cdr (car xs))))))
+
+;; Diagnostic notation matching cbor/cbor-to-diag for subset values (ASCII-only texts).
+(def- diag ((v cb/CborV)) -> str
+  (match v
+    ((cb/CbInt n) (str n))
+    ((cb/CbBytes b) (cat "h'" (crypto/hex-encode b) "'"))
+    ((cb/CbText s) (cat "\"" s "\""))
+    ((cb/CbArr xs) (cat "[" (diag-list xs "") "]"))
+    ((cb/CbMap kvs) (cat "{" (diag-kvs (sort-diag kvs) "") "}"))
+    ((cb/CbBool b) (if b "true" "false"))
+    ((cb/CbNull) "null")))
+
+;; Comma-separated diagnostic items.
+(def- diag-list ((xs (list cb/CborV)) (acc str)) -> str
+  (if (null xs) acc (diag-list (cdr xs) (cat acc (if (equal acc "") "" ", ") (diag (car xs))))))
+
+;; Map entries in canonical key order (as lib/cbor prints a deterministic map).
+(def- sort-diag ((kvs (list (pair cb/CborV cb/CborV)))) -> (list (pair cb/CborV cb/CborV))
+  (sort-kv kvs nil))
+
+;; Insertion sort of entries by encoded key.
+(def- sort-kv ((xs (list (pair cb/CborV cb/CborV))) (acc (list (pair cb/CborV cb/CborV)))) -> (list (pair cb/CborV cb/CborV))
+  (if (null xs) acc (sort-kv (cdr xs) (insert-kv (car xs) acc))))
+
+;; Insert one entry by encoded key.
+(def- insert-kv ((p (pair cb/CborV cb/CborV)) (xs (list (pair cb/CborV cb/CborV)))) -> (list (pair cb/CborV cb/CborV))
+  (cond ((null xs) (list p)) ((bytes-lt (enc (car p)) (enc (car (car xs))) 0) (cons p xs)) (t (cons (car xs) (insert-kv p (cdr xs))))))
+
+;; "k: v" items.
+(def- diag-kvs ((kvs (list (pair cb/CborV cb/CborV))) (acc str)) -> str
+  (if (null kvs) acc
+    (diag-kvs (cdr kvs) (cat acc (if (equal acc "") "" ", ") (diag (car (car kvs))) ": " (diag (cdr (car kvs)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Seeded generator and differential
+;; ---------------------------------------------------------------------------
+
+;; xorshift step kept in 48 bits.
+(def- rng ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655)) (b (fxxor a (fxshr a 7))) (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+    (if (fx= c 0) 99991 c)))
+
+;; A generated value with the next seed.
+(struct Gen (val cb/CborV) (seed i64))
+
+;; A random integer across every head width, including the +-2^53 edges.
+(def- gen-int ((s i64)) -> Gen
+  (let* ((s1 (rng s)) (k (fxmod s1 9)))
+    (make-gen (cb/CbInt (cond ((fx= k 0) (fxmod s1 24)) ((fx= k 1) (fxmod s1 256)) ((fx= k 2) (fxmod s1 65536)) ((fx= k 3) (fxmod s1 4294967296))
+                              ((fx= k 4) 9007199254740991) ((fx= k 5) -9007199254740992) ((fx= k 6) (fx- -1 (fxmod s1 70000)))
+                              ((fx= k 7) (fxmod s1 281474976710655)) (t -1)))
+      s1)))
+
+;; A random ASCII word of 0..12 letters.
+(def- gen-word ((s i64) (n i64) (acc str)) -> Gen
+  (if (fx<= n 0) (make-gen (cb/CbText acc) s) (let ((s1 (rng s))) (gen-word s1 (fx- n 1) (cat acc (bytes-byte (fx+ 97 (fxmod s1 26))))))))
+
+;; A random value of depth at most d.
+(def- gen-v ((s i64) (d i64)) -> Gen
+  (let* ((s1 (rng s)) (k (fxmod s1 (if (fx> d 0) 8 6))))
+    (cond
+      ((fx= k 0) (gen-int s1))
+      ((fx= k 1) (let ((n (fxmod s1 40))) (make-gen (cb/CbBytes (bytes-concat (list (crypto/sha256 (str s1)) (crypto/sha256 (str n))))) (rng s1))))
+      ((fx= k 2) (gen-word s1 (fxmod s1 13) ""))
+      ((fx= k 3) (make-gen (cb/CbBool (fx= (fxmod s1 2) 0)) s1))
+      ((fx= k 4) (make-gen (cb/CbNull) s1))
+      ((fx= k 5) (gen-int s1))
+      ((fx= k 6) (gen-arr s1 (fxmod s1 5) (fx- d 1) nil))
+      (t (gen-map s1 (fxmod s1 5) (fx- d 1) nil 0)))))
+
+;; n random elements.
+(def- gen-arr ((s i64) (n i64) (d i64) (acc (list cb/CborV))) -> Gen
+  (if (fx<= n 0) (make-gen (cb/CbArr (reverse acc)) s) (let ((g (gen-v s d))) (gen-arr (gen-seed g) (fx- n 1) d (cons (gen-val g) acc)))))
+
+;; n random entries with distinct keys (int keys i, text keys "k<i>").
+(def- gen-map ((s i64) (n i64) (d i64) (acc (list (pair cb/CborV cb/CborV))) (i i64)) -> Gen
+  (if (fx<= n 0) (make-gen (cb/CbMap acc) s)
+    (let* ((g (gen-v s d)) (k (if (fx= (fxmod (gen-seed g) 2) 0) (cb/CbInt (fx- i 3)) (cb/CbText (cat "k" (str i))))))
+      (gen-map (gen-seed g) (fx- n 1) d (cons (cons k (gen-val g)) acc) (fx+ i 1)))))
+
+;; lib/cbor's diagnostic of a deterministic decode, or nil.
+(def- ref-diag ((s str)) -> (? str)
+  (match (cbor/cbor-decode-deterministic s)
+    ((res/Ok v) (match (cbor/cbor-to-diag v) ((res/Ok d) d) ((res/Err _) nil)))
+    ((res/Err _) nil)))
+
+;; Run n differential cases; returns the number of agreements (every case must agree).
+(def- diff-loop ((s i64) (n i64) (agree i64)) -> i64
+  (if (fx<= n 0) agree
+    (let* ((g (gen-v s 3)) (wire (enc (gen-val g))) (ours (match (cb/cbor-sub-decode wire 65536) ((res/Ok v) (diag v)) ((res/Err e) (cat "ERR " e))))
+           (theirs (ref-diag wire)))
+      (chk (cat "differential agreement on " (crypto/hex-encode wire) ": " ours " vs " (or theirs "nil"))
+        (and (not (null theirs)) (equal ours theirs) (equal (enc (dec "re-encode" wire)) wire)))
+      (diff-loop (gen-seed g) (fx- n 1) (fx+ agree 1)))))
+
+;; Outside-subset inputs lib/cbor accepts (float, tag, undefined, simple): rejected here, classified not counted.
+(def- outside-subset () -> i64
+  (let ((xs (list (bs (list 249 60 0)) (bs (list 250 63 128 0 0)) (bs (list 251 63 240 0 0 0 0 0 0)) (bs (list 193 26 0 0 0 1))
+                  (bs (list 247)) (bs (list 248 32)))))
+    (count-outside xs 0)))
+
+;; Count inputs accepted by lib/cbor and rejected by the subset.
+(def- count-outside ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (count-outside (cdr xs) (if (and (not (null (match (cbor/cbor-decode (car xs)) ((res/Ok _) 1) ((res/Err _) nil)))) (bad-p (car xs))) (fx+ n 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Acceptance, rejection and fixtures
+;; ---------------------------------------------------------------------------
+
+;; Nested arrays of depth d around a 0.
+(def- nest ((d i64)) -> str (if (fx<= d 0) (bs (list 0)) (cat (bs (list 129)) (nest (fx- d 1)))))
+
+;; n copies of s.
+(def- rep ((s str) (n i64) (acc (list str))) -> str (if (fx<= n 0) (bytes-concat acc) (rep s (fx- n 1) (cons s acc))))
+
+;; Subset acceptance.
+(def- test-accept () -> bool
+  (let ((m (dec "simple values in a map" (bs (list 163 1 245 2 244 3 246)))))
+    (chk "true/false/null decode" (match m ((cb/CbMap kvs) (and (equal (len kvs) 3) (match (cdr (car kvs)) ((cb/CbBool b) b) (_ nil)))) (_ nil)))
+    (chk "unordered int keys accepted" (ok-p (bs (list 162 5 0 1 0))))
+    (chk "unordered text keys accepted" (ok-p (cat (bs (list 162 98)) "zz" (bs (list 0 97)) "a" (bs (list 0)))))
+    (chk "int and text keys mixed" (ok-p (cat (bs (list 162 97)) "a" (bs (list 0 1 0)))))
+    (chk "+2^53-1 accepted" (equal (diag (dec "max" (bs (list 27 0 31 255 255 255 255 255 255)))) "9007199254740991"))
+    (chk "-2^53 accepted" (equal (diag (dec "min" (bs (list 59 0 31 255 255 255 255 255 255)))) "-9007199254740992"))
+    (chk "depth 4 accepted" (ok-p (nest 4)))
+    (chk "64 items accepted" (ok-p (cat (bs (list 152 64)) (rep (bs (list 0)) 64 nil))))
+    (chk "UTF-8 text accepted" (ok-p (cat (bs (list 101 99 97 102 195 169)))))
+    (chk "empty containers" (and (ok-p (bs (list 128))) (ok-p (bs (list 160))) (ok-p (bs (list 64))) (ok-p (bs (list 96)))))
+    (match (cb/cbor-sub-decode-prefix (cat (bs (list 161 1 2)) "tail") 0 1024)
+      ((res/Ok st) (chk "prefix decode returns the end offset" (fx= (cb/cborstep-off st) 3)))
+      ((res/Err e) (chk (cat "prefix decode: " e) nil)))))
+
+;; Every rejection class.
+(def- test-reject () -> bool
+  (chk "indefinite byte string" (bad-p (bs (list 95 65 0 255))))
+  (chk "indefinite array" (bad-p (bs (list 159 0 255))))
+  (chk "indefinite map" (bad-p (bs (list 191 1 2 255))))
+  (chk "non-shortest 1-byte head" (bad-p (bs (list 24 5))))
+  (chk "non-shortest 2-byte head" (bad-p (bs (list 25 0 16))))
+  (chk "non-shortest 4-byte head" (bad-p (bs (list 26 0 0 1 0))))
+  (chk "non-shortest 8-byte head" (bad-p (bs (list 27 0 0 0 0 0 0 1 0))))
+  (chk "non-shortest length head" (bad-p (bs (list 88 1 0))))
+  (chk "tags" (bad-p (bs (list 192 0))))
+  (chk "half float" (bad-p (bs (list 249 60 0))))
+  (chk "single float" (bad-p (bs (list 250 63 128 0 0))))
+  (chk "double float" (bad-p (bs (list 251 63 240 0 0 0 0 0 0))))
+  (chk "undefined" (bad-p (bs (list 247))))
+  (chk "simple 16" (bad-p (bs (list 240))))
+  (chk "simple 32 (two-byte)" (bad-p (bs (list 248 32))))
+  (chk "reserved additional info 28" (bad-p (bs (list 28))))
+  (chk "duplicate int keys" (bad-p (bs (list 162 1 0 1 0))))
+  (chk "duplicate text keys" (bad-p (cat (bs (list 162 97)) "a" (bs (list 0 97)) "a" (bs (list 1)))))
+  (chk "bytes map key" (bad-p (cat (bs (list 161 65)) "a" (bs (list 0)))))
+  (chk "depth 5" (bad-p (nest 5)))
+  (chk "65 items" (bad-p (cat (bs (list 152 65)) (rep (bs (list 0)) 65 nil))))
+  (chk "257 document items" (bad-p (cat (bs (list 132)) (rep (cat (bs (list 152 63)) (rep (bs (list 0)) 63 nil)) 4 nil))))
+  (chk "string length beyond input" (bad-p (bs (list 69 1 2))))
+  (chk "array count beyond input" (bad-p (bs (list 131 0))))
+  (chk "huge length head" (bad-p (bs (list 91 0 0 0 1 0 0 0 0))))
+  (chk "integer above 2^53 - 1" (bad-p (bs (list 27 0 32 0 0 0 0 0 0))))
+  (chk "8-byte head with a high byte" (bad-p (bs (list 27 128 0 0 0 0 0 0 0))))
+  (chk "invalid UTF-8 text" (bad-p (bs (list 98 195 40))))
+  (chk "overlong UTF-8" (bad-p (bs (list 98 192 175))))
+  (chk "UTF-8 surrogate" (bad-p (bs (list 99 237 160 128))))
+  (chk "trailing bytes" (bad-p (bs (list 0 0))))
+  (chk "empty input" (bad-p ""))
+  (chk "input above max-bytes" (match (cb/cbor-sub-decode (bs (list 0)) 0) ((res/Err _) t) (_ nil))))
+
+;; An authenticator-shaped attestationObject {fmt: "none", attStmt: {}, authData: h'...'} with an EC2 COSE key in
+;; its attested credential data, decoded through the prefix entry point exactly as the WebAuthn parser does.
+(def- test-fixtures () -> bool
+  (let* ((cose (cat (bs (list 165 1 2 3 38 32 1 33 88 32)) (crypto/sha256 "x") (bs (list 34 88 32)) (crypto/sha256 "y")))
+         (ad (cat (crypto/sha256 "example.com") (bs (list 65 0 0 0 7)) (rep (bs (list 0)) 16 nil) (bs (list 0 16)) (rep (bs (list 170)) 16 nil) cose))
+         (att (cat (bs (list 163 99)) "fmt" (bs (list 100)) "none" (bs (list 103)) "attStmt" (bs (list 160 104)) "authData" (head 2 (len ad)) ad))
+         (okp (cat (bs (list 164 1 1 3 39 32 6 33 88 32)) (crypto/sha256 "ed"))))
+    (match (cb/cbor-sub-decode att 16384)
+      ((res/Ok v)
+       (let ((kvs (or (cb/cbor-sub-entries v) nil)))
+         (chk "fixture keys" (cb/cbor-sub-text-keys-p kvs (list "fmt" "attStmt" "authData")))
+         (chk "fixture attStmt is an empty map" (cb/cbor-sub-map-p (or (cb/cbor-sub-get-text kvs "attStmt") (cb/CbNull))))
+         (match (cb/cbor-sub-decode-prefix ad 71 1024)
+           ((res/Ok st) (chk "fixture COSE key ends the authData" (fx= (cb/cborstep-off st) (len ad))))
+           ((res/Err e) (chk (cat "fixture COSE key: " e) nil)))))
+      ((res/Err e) (chk (cat "fixture attestationObject: " e) nil)))
+    (chk "OKP COSE key labels" (match (dec "okp" okp) ((cb/CbMap kvs) (cb/cbor-sub-int-keys-p kvs (list 1 3 -1 -2))) (_ nil)))))
+
+;; Run every section; 42 on success.
+(def main () -> i64
+  (test-accept)
+  (test-reject)
+  (test-fixtures)
+  (chk "differential vs lib/cbor on 400 canonical subset inputs" (fx= (diff-loop 20261208 400 0) 400))
+  (chk "outside-subset inputs classified, not counted" (fx= (outside-subset) 6))
+  42)

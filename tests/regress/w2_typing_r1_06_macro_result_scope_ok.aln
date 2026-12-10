@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Macro-generated `def` templates scope `result` only inside return refinements and `ensures`, never shadowing
+;; a module-local function named `result` in parameter refinements, `requires`, or the function body.
+(module lim
+  (export def-r result)
+  ;; Module-local helper named `result` called from parameter refinements, requires, and body.
+  (def result () 10)
+  ;; Module-local helper named `x`, shadowed by the generated function's parameter `x`.
+  (def x () 999)
+  ;; Emits a refined function calling `(result)` in param/requires/body and reading `result` in return/ensures.
+  (defmacro def-r (nm)
+    `(def ,nm ((x i64 (> x (result)))) -> (i64 (>= result x))
+       (requires (> x (result)))
+       (ensures (>= result (+ x 1)))
+       (+ x (result)))))
+(import lim)
+(def-r add-r)
+
+;; Returns 15 + 10 = 25 across native backends and alien-eval.
+(def main () (add-r 15))

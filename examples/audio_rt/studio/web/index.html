@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'">
+  <title>AlienAudio DSP Studio — Live Direct Wasm32 SIMD128 AudioWorklet</title>
+  <link rel="stylesheet" href="./studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">ALIEN AUDIO_RT</div>
+      <div>
+        <h1>AlienAudio DSP Studio</h1>
+        <p class="subtitle">Direct <code>wasm32</code> SIMD128 AudioWorklet • Zero Clang • Zero Audio-Thread GC • Formally Verified</p>
+      </div>
+    </div>
+    <div class="controls-bar">
+      <button id="btn-start" class="btn btn-primary" type="button">Start Audio Engine</button>
+      <button id="btn-arp" class="btn" type="button" disabled>Auto-Arp: OFF</button>
+      <button id="btn-mic" class="btn" type="button" disabled>Voice Lab: Synthetic</button>
+    </div>
+  </header>
+
+  <section class="telemetry" aria-label="Real-Time Audio Telemetry">
+    <div class="metric"><span class="k">Transport</span><strong id="m-transport">Standby</strong></div>
+    <div class="metric"><span class="k">Sample Rate</span><strong id="m-sr">48,000 Hz</strong></div>
+    <div class="metric"><span class="k">Quantum CPU</span><strong id="m-cpu">0.0 us (0.0%)</strong></div>
+    <div class="metric"><span class="k">Realtime Factor</span><strong id="m-rtf">--</strong></div>
+    <div class="metric"><span class="k">Audio-Thread GC</span><strong id="m-gc" class="ok">0 collections</strong></div>
+    <div class="metric"><span class="k">Convolver .wasm</span><strong id="m-conv-sz">14.4 KB</strong></div>
+  </section>
+
+  <main class="grid">
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2>Live Oscilloscope &amp; Spectrum</h2>
+        <span id="status-pill" class="pill">Ready — tap Start Audio Engine</span>
+      </div>
+      <div class="viz-row">
+        <canvas id="scope" width="640" height="160" aria-label="Waveform oscilloscope"></canvas>
+        <canvas id="spec" width="640" height="160" aria-label="Frequency spectrum"></canvas>
+      </div>
+    </section>
+
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2>W3 • 64-Voice Polyphonic Synthesizer <span class="badge" id="b-synth">--</span></h2>
+        <div class="inline-ctrls">
+          <label>Master <input id="p-master" type="range" min="0" max="1" step="0.01" value="0.72"></label>
+          <label>Cutoff <input id="p-cutoff" type="range" min="180" max="12000" step="10" value="3200"></label>
+          <label>Release <input id="p-release" type="range" min="0.05" max="1.8" step="0.05" value="0.35"></label>
+        </div>
+      </div>
+      <div id="keyboard" class="keyboard" role="group" aria-label="Polyphonic synthesizer keyboard"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>W1 • 8-Band Parametric EQ <span class="badge" id="b-eq">--</span></h2>
+        <button id="btn-eq-flat" class="btn btn-sm" type="button">Flat</button>
+      </div>
+      <div id="eq-sliders" class="eq-grid"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>W5 Freeverb &amp; W4 1s Stereo Convolver <span class="badge" id="b-conv">--</span></h2>
+        <button id="btn-bypass-fx" class="btn btn-sm" type="button">Active</button>
+      </div>
+      <div class="fx-stack">
+        <label>Freeverb Room <input id="p-rvb-room" type="range" min="0.1" max="0.96" step="0.01" value="0.78"></label>
+        <label>Freeverb Damp <input id="p-rvb-damp" type="range" min="0.05" max="0.95" step="0.01" value="0.35"></label>
+        <label>Freeverb Wet <input id="p-rvb-wet" type="range" min="0" max="1" step="0.01" value="0.28"></label>
+        <div class="ir-row">
+          <span>1s Dynamic KTable IR:</span>
+          <button class="btn btn-sm ir-btn active" data-ir="hall" type="button">Concert Hall</button>
+          <button class="btn btn-sm ir-btn" data-ir="plate" type="button">Studio Plate</button>
+          <button class="btn btn-sm ir-btn" data-ir="chamber" type="button">Wood Chamber</button>
+        </div>
+        <label>Convolver Wet <input id="p-conv-wet" type="range" min="0" max="1" step="0.01" value="0.22"></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Voice DSP Lab • W7/W8/W9 <span class="badge" id="b-voice">--</span></h2>
+        <div class="inline-ctrls">
+          <button id="btn-voice-run" class="btn btn-sm" type="button" disabled>Run Demo</button>
+        </div>
+      </div>
+      <div class="fx-stack">
+        <div class="toggle-row">
+          <label><input id="t-ns" type="checkbox" checked> W8 Noise Suppressor</label>
+          <label><input id="t-aec" type="checkbox" checked> W9 Dual-Filter AEC (50.8 dB)</label>
+          <label><input id="t-vad" type="checkbox" checked> W7 / Neural RNN-VAD</label>
+        </div>
+        <div class="meter-row"><span>Speech Prob</span><div class="bar"><div id="bar-vad" class="fill"></div></div><span id="val-vad">0%</span></div>
+        <div class="meter-row"><span>AEC ERLE</span><div class="bar"><div id="bar-erle" class="fill fill-accent"></div></div><span id="val-erle">0.0 dB</span></div>
+        <div class="meter-row"><span>NS Attenuation</span><div class="bar"><div id="bar-ns" class="fill fill-cool"></div></div><span id="val-ns">0.0 dB</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Phase 2 Spatial &amp; Studio Rack <span class="badge" id="b-spatial">--</span></h2>
+        <span class="pill pill-sm" id="p2-mode">HRTF • PV • LR4</span>
+      </div>
+      <div class="fx-stack">
+        <label>3D Binaural Azimuth (<span id="val-az">0</span>&deg;) <input id="p-az" type="range" min="-180" max="180" step="15" value="0"></label>
+        <label>Phase-Vocoder Pitch (<span id="val-pitch">1.00</span>x) <input id="p-pitch" type="range" min="0.5" max="2.0" step="0.05" value="1.0"></label>
+        <label>3-Band LR4 Comp Drive <input id="p-mbcomp" type="range" min="0" max="1" step="0.02" value="0.35"></label>
+        <div id="module-table" class="mod-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Built directly from pure Alien <code>audio_rt</code> IR to audited <code>wasm32</code> SIMD128 (zero LLVM, zero Clang, zero npm deps).</span>
+    <span><a href="../">Alien Home</a> • <a href="../desktop/">AlienOS Desktop</a> • <a href="../games/">AlienGames</a></span>
+  </footer>
+
+  <script type="module" src="./studio_app.mjs"></script>
+</body>
+</html>

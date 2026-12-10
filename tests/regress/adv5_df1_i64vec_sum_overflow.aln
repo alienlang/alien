@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; DF-1: i64-vec-sum stays exact on overflow, and packed slots reject values outside signed 64 bits.
+
+;; Build a uniform vector input without retaining intermediate copies.
+(def rep (n x acc) (if (= n 0) acc (rep (- n 1) x (cons x acc))))
+
+;; Extract the runtime error for a failed packed-vector write.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+
+;; Verify exact sums and out-of-range rejection by each packed-vector writer.
+(def main () !try
+  (let* ((m 1152921504606846975)
+         (n -1152921504606846976)
+         (over 9223372036854775808)
+         (under -9223372036854775809)
+         (iv (i64-vec-make 3 0)))
+    (list (i64-vec-sum (i64-vec-from-list (rep 9 m nil)))
+          (i64-vec-sum (i64-vec-from-list (rep 16 m nil)))
+          (i64-vec-sum (i64-vec-from-list (rep 100 n nil)))
+          (i64-vec-sum (i64-vec-make 9 1152921504606846975))
+          (rt-msg (xa-try (lambda () (i64-vec-set iv 0 over))))
+          (rt-msg (xa-try (lambda () (i64-vec-from-list (list over)))))
+          (rt-msg (xa-try (lambda () (i64-vec-make 2 under))))
+          (rt-msg (xa-try (lambda () (put iv 1 under)))))))

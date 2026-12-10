@@ -1,0 +1,143 @@
+;;; BEM review regressions: exact zero blocks, missing ACA pivots, and domain checks.
+(import result :as r)
+(import bem_hmatrix :as h)
+(import bem_laplace :as l)
+(import bem_panel :as p)
+(import ml.math_pure :as m)
+
+;; Checks value-level errors under the pure capability boundary.
+(def- (err? a) ((v (r/Result a str))) -> bool
+  (match v ((r/Err _msg) t) ((r/Ok _v) nil)))
+
+;; Green's operator with no nonzero entries, including on its diagonal.
+(def- zero ((_i i64) (_j i64)) -> f64 0.0)
+
+;; Boundary trace for domains whose exact solution is constant.
+(def- one ((_x f64) (_y f64) (_nx f64) (_ny f64)) -> f64 1.0)
+
+;; Generates a line fixture with distinct dyadic/integer points.
+(def- line ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (line (fx+ i 1) n (f64-vec-set out (fx* 2 i) (f64 i)))))
+
+;; Proves exact zero storage under a policy too small for dense fallbacks.
+(def- zero-check ((n i64) (lim p/BemLimits)) -> bool
+  (match (h/bem-hmatrix-build (line 0 n (f64-vec-make (fx* 2 n) 0.0)) 2 zero 8 12 1.0 1e-10 lim)
+    ((r/Err _msg) nil)
+    ((r/Ok a)
+     (match (h/bem-hmatrix-words a)
+       ((r/Err _msg) nil)
+       ((r/Ok words)
+        (and (< words (fx* 12 n))
+             (match (h/bem-hmatrix-matvec a (f64-vec-make n 2.0))
+               ((r/Err _msg) nil)
+               ((r/Ok x) (f64= (f64-vec-dot x x) 0.0)))))))))
+
+;; Default-budget scale test, kept separate from the compact four-target corpus.
+(def zero-scale () -> str
+  (if (zero-check 4096 (p/bem-limits)) "BEM_ZERO_4096_OK" "FAIL BEM zero scale"))
+
+;; Coincident points within each group ensure the two well-separated cross blocks are admissible.
+(def- groups ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 16) out
+    (groups (fx+ i 1) (f64-vec-set out (fx* i 2) (if (fx< i 8) 0.0 1.0)))))
+
+;; The first row vanishes; the columns of the first cross do not find the second support.
+(def- masked ((i i64) (j i64)) -> f64
+  (let ((a (fxmod i 4)))
+    (if (and (not (eq (fx< i 8) (fx< j 8))) (fx= a (fxmod j 4)) (fx> a 0) (fx< a 3))
+      (f64 a) 0.0)))
+
+;; Checks every row against two independent rank-one supports with exact integer sums.
+(def- supports? ((v f64-vec) (i i64)) -> bool
+  (or (fx= i 16)
+      (and (f64= (f64-vec-ref v i) (case (fxmod i 4) ((1) 2.0) ((2) 4.0) (else 0.0)))
+           (supports? v (fx+ i 1)))))
+
+;; The 192-word policy fits the factors, but cannot hide failed ACA behind dense fallback.
+(def- row-search () -> bool
+  (match (p/bem-limits-with 16 192)
+    ((r/Err _msg) nil)
+    ((r/Ok lim)
+     (match (h/bem-hmatrix-build (groups 0 (f64-vec-make 32 0.0)) 2 masked 8 3 1.0 1e-12 lim)
+       ((r/Err _msg) nil)
+       ((r/Ok a)
+        (match (h/bem-hmatrix-matvec a (f64-vec-make 16 1.0))
+          ((r/Err _msg) nil)
+          ((r/Ok v) (and (fx= (len v) 16) (supports? v 0)))))))))
+
+;; Rounded midpoints still have a principal value, but never an off-surface gradient.
+(def- midpoint-check () -> bool
+  (match (p/bem-panel 0.1 0.2 0.4 0.9)
+    ((r/Err _msg) nil)
+    ((r/Ok panel)
+     (and (err? (p/bem-panel-operators panel 0.25 0.55))
+          (match (p/bem-panel-integrals panel 0.25 0.55)
+            ((r/Err _msg) nil)
+            ((r/Ok x) (f64= (f64-vec-ref x 1) 0.0)))))))
+
+;; Explicit square tests a target on an edge, a wrong-side target and a mixed invalid batch.
+(def- polygon-domain ((lim p/BemLimits)) -> bool
+  (match (p/bem-polygon (f64-vec-from-list (list -1.0 -1.0 1.0 -1.0 1.0 1.0 -1.0 1.0)) lim)
+    ((r/Err _msg) nil)
+    ((r/Ok shape)
+     (match (l/bem-laplace-dirichlet shape one 'interior 0.0 0.0 0.0 lim)
+       ((r/Err _msg) nil)
+       ((r/Ok u)
+        (and (not (err? (l/bem-laplace-eval u 0.2 0.3 lim)))
+             (err? (l/bem-laplace-eval u 0.125 -1.0 lim))
+             (err? (l/bem-laplace-eval u 1.25 0.0 lim))
+             (err? (l/bem-laplace-eval-many u (f64-vec-from-list (list 0.2 0.3 1.25 0.0)) lim))))))))
+
+;; Uses the true circle between sample nodes for the exterior Laplace solution.
+(def- curve-domain ((lim p/BemLimits)) -> bool
+  (match (p/bem-circle 1.0 16 lim)
+    ((r/Err _msg) nil)
+    ((r/Ok shape)
+     (match (l/bem-laplace-dirichlet shape one 'exterior 0.0 0.0 0.0 lim)
+       ((r/Err _msg) nil)
+       ((r/Ok u)
+        (let ((inside (l/bem-laplace-eval u 0.1 0.0 lim)) (boundary (l/bem-laplace-eval u 0.8 0.6 lim))
+              (batch (l/bem-laplace-eval-many u (f64-vec-from-list (list 1.2 0.0 0.8 0.6)) lim)))
+          (and (not (err? (l/bem-laplace-eval u 1.2 0.0 lim)))
+               (err? inside) (err? boundary) (err? batch))))))))
+
+;; Independently exercises the Helmholtz evaluator on both forbidden target classes.
+(def- wave-domain ((lim p/BemLimits)) -> bool
+  (match (p/bem-circle 1.0 16 lim)
+    ((r/Err _msg) nil)
+    ((r/Ok shape)
+     (match (l/bem-helmholtz-scatter shape 1.0 1.0 0.0 'soft lim)
+       ((r/Err _msg) nil)
+       ((r/Ok wave)
+        (let ((inside (l/bem-helmholtz-eval wave 0.1 0.0 lim)) (boundary (l/bem-helmholtz-eval wave 0.8 0.6 lim)))
+          (and (not (err? (l/bem-helmholtz-eval wave 1.2 0.0 lim))) (err? inside) (err? boundary))))))))
+
+;; An interior pole beyond an inscribed chord remains valid; a pole on the actual circle does not.
+(def- circle-pole ((lim p/BemLimits)) -> bool
+  (match (p/bem-circle 1.0 8 lim)
+    ((r/Err _msg) nil)
+    ((r/Ok circ)
+     (let ((inside (l/bem-laplace-dirichlet circ one 'exterior 1.0
+                     (f64* 0.95 (m/cos 0.39269908169872414)) (f64* 0.95 (m/sin 0.39269908169872414)) lim))
+           (boundary (l/bem-laplace-dirichlet circ one 'exterior 1.0 0.8 0.6 lim)))
+       (and (not (err? inside)) (err? boundary))))))
+
+;; A concave notch can exclude a point that lies inside the chord mesh.
+(def- star-pole ((lim p/BemLimits)) -> bool
+  (match (p/bem-star 1.0 1.0 0.7 5 15 lim)
+    ((r/Err _msg) nil)
+    ((r/Ok star)
+     (err? (l/bem-laplace-dirichlet star one 'exterior 1.0
+             (f64* 0.45 (m/cos 0.6283185307179586)) (f64* 0.45 (m/sin 0.6283185307179586)) lim)))))
+
+;; Encodes all outcomes so the parent revision can demonstrate each original failure in one run.
+(def- status ((which str) (pass bool)) -> str (cat which (if pass "=ok" "=FAIL")))
+
+;; Prints the regression transcript for all four native and emulated modes.
+(def main () -> (list str)
+  (let* ((lim (p/bem-limits))
+         (z (match (p/bem-limits-with 256 4608) ((r/Err _msg) nil) ((r/Ok small) (zero-check 256 small))))
+         (a (row-search)) (b (midpoint-check)) (c (polygon-domain lim)) (d (curve-domain lim)) (e (wave-domain lim)) (f (circle-pole lim)) (g (star-pole lim)))
+    (list (status "rank-zero" z) (status "unused-row" a) (status "panel-gradient" b)
+          (status "polygon-domain" c) (status "smooth-domain" d) (status "wave-domain" e) (status "circle-pole" f) (status "star-pole" g)
+          (if (and z a b c d e f g) "ALL_TESTS_PASSED" "BEM_REVIEW_FAILED"))))

@@ -1,0 +1,194 @@
+;;; tests/ml/gpu_graph_teardown_test.aln -- Regression tests for the swarm's cross-stream CUDA
+;;; Graph fixes: the external-input pool-donation guard, the persistent cuBLAS workspace under
+;;; capture, a batch beyond the old 8192-op cap, and teardown with live graphs.
+;;;
+;;; Run from the repository root on a GPU host (take /tmp/alien-swarm/gpu0.lock):
+;;;   build/alien --file tests/ml/gpu_graph_teardown_test.aln --lib-dir lib --bin /tmp/gtt -O2
+;;;   /tmp/gtt --call main [-- --rt build/alien-ml-rt]
+
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cs)
+
+;; Unwraps an ok result or fails with the operation name.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat what " failed: " (str (cdr r))))))
+
+;; Fails the suite unless ok holds.
+(def- check ((what str) (ok bool)) -> any (!io !try)
+  (if ok (print (cat "[PASS] " what)) (error (cat "CHECK FAILED: " what))))
+
+;; Counts lanes of v that differ from x.
+(def- count-ne ((v f32-vec) (x f64) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f32-vec-len v)) acc (count-ne v x (fx+ i 1) (if (f64= (at v i) x) acc (fx+ acc 1)))))
+
+;; Reads one integer INFO field.
+(def- info-i ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (map-get-or (must "info" (rt/rt-info sess)) key "-1"))))
+    (if (null v) -1 v)))
+
+;; Returns the --rt argument or the default runtime path.
+(def- rt-path ((args (list str))) -> str
+  (cond ((null args) "build/alien-ml-rt")
+        ((and (equal (car args) "--rt") (not (null (cdr args)))) (cadr args))
+        (t (rt-path (cdr args)))))
+
+;; Fix 4: a tensor allocated before CGRAPH_BEGIN and FREEd mid-capture must not be donated to a
+;; later capture-time allocation; otherwise the captured writer clobbers the input on replay.
+(def- external-free-guard! ((sess rt/RtSession)) -> any (!io !fs-ro !net !try)
+  (let* ((n 4096)
+         (x (must "fill x" (rt/rt-fill sess 'f32 n 7.0)))
+         (y (must "alloc y" (cg/cg-alloc! sess "f32" n)))
+         (_s (must "sync" (rt/rt-sync sess)))
+         (_b (must "begin capture" (cg/cg-begin! sess)))
+         (_c (must "captured copy x -> y" (cg/cg-copy-into! sess x y)))
+         (_f (must "free external x mid-capture" (rt/rt-free sess x)))
+         (z (must "captured fill z" (rt/rt-fill sess 'f32 n 99.0)))
+         (gid (must "end capture" (cg/cg-end! sess)))
+         ;; After END, a same-size eager allocation and a second capture's allocation must not
+         ;; receive x's block either: the graph still reads it on every replay.
+         (w (must "post-END fill w" (rt/rt-fill sess 'f32 n 5.0)))
+         (_b2 (must "begin second capture" (cg/cg-begin! sess)))
+         (u (must "second capture fill u" (rt/rt-fill sess 'f32 n 3.0)))
+         (gid2 (must "end second capture" (cg/cg-end! sess))))
+    (must "replay second graph" (cg/cg-run! sess gid2 t 1))
+    (must "replay 1" (cg/cg-run! sess gid t 1))
+    (must "replay 2" (cg/cg-run! sess gid t 1))
+    (must "replay 3" (cg/cg-run! sess gid t 1))
+    (let ((v (must "download y" (rt/rt-download-f32 sess y))))
+      (check "external input freed mid-capture is never aliased by a capture-time allocation"
+             (fx= (count-ne v 7.0 0 0) 0)))
+    (must "free graph" (cg/cg-free! sess gid))
+    (must "free second graph" (cg/cg-free! sess gid2))
+    (must "free w" (rt/rt-free sess w))
+    (must "free u" (rt/rt-free sess u))
+    (must "free y" (rt/rt-free sess y))
+    (must "free z" (rt/rt-free sess z))
+    t))
+
+;; Fix 2: a never-seen GEMM shape captured into a graph must neither fail nor allocate inside the
+;; capture; replays must match the eager result.
+(def- cublas-capture! ((sess rt/RtSession)) -> any (!io !fs-ro !net !try)
+  (let* ((m 192) (k 320) (nn 96)
+         (a (must "fill a" (rt/rt-fill sess 'f32 (fx* m k) 0.5)))
+         (b (must "fill b" (rt/rt-fill sess 'f32 (fx* k nn) 0.25)))
+         (c (must "alloc c" (cg/cg-alloc! sess "f32" (fx* m nn))))
+         (_s (must "sync" (rt/rt-sync sess)))
+         (_b (must "begin gemm capture" (cg/cg-begin! sess)))
+         (_g (must "captured gemm" (cg/cg-gemm-into! sess a b c m nn k nil nil)))
+         (gid (must "end gemm capture" (cg/cg-end! sess))))
+    (must "gemm replay" (cg/cg-run! sess gid t 3))
+    (let ((v (must "download c" (rt/rt-download-f32 sess c))))
+      (check "cuBLAS GEMM captured with a fresh shape replays exactly (persistent workspace)"
+             (fx= (count-ne v (f64* (f64 k) 0.125) 0 0) 0)))
+    (must "free gemm graph" (cg/cg-free! sess gid))
+    (check "persistent cuBLAS workspace attached at handle creation" (fx>= (info-i sess "cublas_workspaces") 1))
+    (let* ((before (info-i sess "cublas_workspaces"))
+           (sid (must "stream create" (cs/stream-create! sess 0)))
+           (_ss (must "stream set" (cs/stream-set! sess sid)))
+           (_g2 (must "side-stream gemm" (cg/cg-gemm-into! sess a b c m nn k nil nil)))
+           (_sy (must "side-stream sync" (cs/stream-sync! sess sid)))
+           (after (info-i sess "cublas_workspaces")))
+      (check "side stream gets its own cuBLAS workspace (no cross-stream scratch sharing)"
+             (fx= after (fx+ before 1)))
+      (must "stream back to default" (cs/stream-set! sess 0))
+      (must "stream free" (cs/stream-free! sess sid)))
+    t))
+
+;; Builds n FILL op lines; each op allocates one register.
+(def- fill-ops ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (fill-ops (fx+ i 1) n (cons "FILL f32 4 1.0" acc))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+;; Builds n FILL ops followed by n ops that each read one of them (keeps all n live).
+(def- live-ops ((n i64)) -> (list str)
+  (append (fill-ops 0 n nil) (read-ops 0 n nil)))
+
+;; Builds n EW_BINARY add ops reading r:i twice.
+(def- read-ops ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (read-ops (fx+ i 1) n (cons (cat "EW_BINARY add r:" (str i) " r:" (str i)) acc))))
+
+;; Fix 3: one batch of 20000 ops (beyond the old 8192-op cap) runs in a single BATCH_RUN.
+(def- big-batch! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((n 20000)
+         (r (rt/rt-batch-run sess nil (list (fx- n 1)) (fill-ops 0 n nil))))
+    (check (cat "single BATCH_RUN of " (str n) " ops accepted: " (str (car r))) (eq (car r) 'ok))
+    (if (eq (car r) 'ok) (free-all! sess (cdr r)) nil)
+    ;; 10000 simultaneously live registers exceed the 8192-slot table: refused before any op runs.
+    (let* ((n2 10000)
+           (r2 (rt/rt-batch-run sess nil (list (fx- (fx* 2 n2) 1)) (live-ops n2))))
+      (check (cat "over-slot batch refused up front: " (str r2))
+             (and (eq (car r2) 'err) (fx>= (s/index-of (str (cdr r2)) "ERR_OOM") 0)))
+      (let ((r3 (rt/rt-batch-run sess nil (list 0) (fill-ops 0 1 nil))))
+        (check "session usable after refused batch" (eq (car r3) 'ok))
+        (if (eq (car r3) 'ok) (free-all! sess (cdr r3)) nil)))
+    t))
+
+;; Fix 1: shutting down with live graphs (captured cuBLAS + built-in kernels) must be clean.
+(def- teardown-with-live-graphs! ((rt-bin str)) -> any (!io !net !exec !try)
+  (let* ((sess (must "start teardown session" (rt/rt-start rt-bin "cuda")))
+         (a (must "fill a" (rt/rt-fill sess 'f32 (fx* 64 64) 1.0)))
+         (c (must "alloc c" (cg/cg-alloc! sess "f32" (fx* 64 64))))
+         (_s (must "sync" (rt/rt-sync sess)))
+         (_b (must "begin" (cg/cg-begin! sess)))
+         (_g (must "gemm" (cg/cg-gemm-into! sess a a c 64 64 64 nil nil)))
+         (_y (must "copy" (cg/cg-copy-into! sess c a)))
+         (g1 (must "end" (cg/cg-end! sess)))
+         (_r (must "run" (cg/cg-run! sess g1 t 2)))
+         (_b2 (must "begin second" (cg/cg-begin! sess)))
+         (_y2 (must "copy second" (cg/cg-copy-into! sess a c))))
+    ;; Leave g1 live and a capture open: SHUTDOWN must abort the capture, destroy graphs first,
+    ;; then unload modules / cuBLAS without a fault.
+    (let ((status (must "stop with live graphs" (rt/rt-stop sess))))
+      (check (cat "daemon exited 0 after teardown with a live graph and an open capture (status "
+                  (str status) ")")
+             (equal status 0)))
+    t))
+
+;; Deterministic TBE backward with malformed overlapping bags (offsets 0,1,0,1 over one index)
+;; must finish without a list cycle / GPU hang in both modes (reviewed det-path hardening).
+(def- det-overlap! ((sess rt/RtSession) (det bool)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((d 8)
+         (w (must "fill tbe w" (rt/rt-fill sess 'f32 d 1.0)))
+         (acc (must "fill tbe acc" (rt/rt-fill sess 'f32 1 0.0)))
+         (roffs (must "row offs" (rt/rt-upload-i64 sess (i64-vec-make 1 0))))
+         (idx (must "indices" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
+         ((ov !i32-vec) (i32-vec-make 4 0))
+         (offs (must "offsets" (rt/rt-upload-i32 sess (put (put ov 1 1) 3 1))))
+         (dout (must "dout" (rt/rt-fill sess 'f32 (fx* 3 d) 1.0)))
+         (keys (must "keys" (cg/cg-alloc! sess "i32" 4)))
+         (slots (must "slots" (cg/cg-alloc! sess "i32" 4)))
+         (arows (must "arows" (cg/cg-alloc! sess "i32" 1)))
+         (acnt (must "acnt" (cg/cg-alloc! sess "i32" 1)))
+         (nnz (must "nnz" (cg/cg-alloc! sess "i32" 1)))
+         (ag (must "agrads" (cg/cg-alloc! sess "f32" d))))
+    (must "set mode" (rt/rt-set-deterministic sess det))
+    (must "tbe bwd overlapping bags"
+          (cg/cg-tbe-bwd-adagrad! sess w acc roffs idx offs dout keys slots arows acnt nnz ag 3 1 d 1 0 nil 4 1 0.01 1e-8))
+    (check (cat "TBE backward with overlapping bags completes (deterministic=" (str det) ")")
+           (eq (car (rt/rt-sync sess)) 'ok))
+    (must "reset mode" (rt/rt-set-deterministic sess nil))
+    (free-all! sess (list w acc roffs idx offs dout keys slots arows acnt nnz ag))))
+
+;; Runs every cross-stream fix regression on device 0.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((rt-bin (rt-path (cdr (sys-argv))))
+         (sess (must "start" (rt/rt-start rt-bin "cuda"))))
+    (external-free-guard! sess)
+    (cublas-capture! sess)
+    (big-batch! sess)
+    (det-overlap! sess nil)
+    (det-overlap! sess t)
+    (must "stop" (rt/rt-stop sess))
+    (teardown-with-live-graphs! rt-bin)
+    (print "GPU_GRAPH_TEARDOWN_TESTS_PASSED")
+    0))
+
+;; Supports direct execution via alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (main))

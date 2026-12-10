@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C2: a self-call join whose every arm passes the map parameter through unchanged reuses nothing, so the
+;; `-O2` inference claims no linear map and the final update keeps the copying routine; the caller's map is intact.
+
+;; Both arms pass `m` through; the base case updates a map the caller still holds.
+(def- pass (m i n)
+  (if (>= i n) (map-put m 'done i) (pass (if (= (fxand i 1) 0) m m) (+ i 1) n)))
+
+;; A `cond` join with only pass-through arms and a diverging one.
+(def- pass2 (m i n)
+  (if (>= i n) (map-put m 'end n) (pass2 (cond ((< i 0) (error "neg")) ((= i 3) m) (t m)) (+ i 1) n)))
+
+;; Every case, summarized: the shared input map never sees the updates.
+(def main ()
+  (let* ((base (map-put (make-map) 'x 1))
+         (a (pass base 0 10))
+         (b (pass2 base 0 5)))
+    (list (map-len base) (map-has base 'done) (map-get a 'done) (map-len a) (map-get b 'end) (map-has base 'end))))

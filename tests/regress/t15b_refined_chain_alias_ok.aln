@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 review: a chained alias (type Cfg2 Cfg1) of a record alias keeps the refined field contract (checked under
+;; --check-contracts); without contracts it is a plain record.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Cfg1 (record (:port Port)))
+(type Cfg2 Cfg1)
+(def f ((c Cfg2)) -> i64 (get c ':port))
+(def main () (f (map ':port 8080)))

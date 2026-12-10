@@ -1,0 +1,76 @@
+;;; A gradual type boundary must reject incorrect builder types.
+
+;; Keep the result dynamic so the export needs an actual return guard.
+(def- dynamic ((x any)) -> any x)
+
+;; Reject an invalid result without dereferencing it as a builder.
+(def bad-result () -> strbuf
+  (dynamic "wrong"))
+
+;; Reject an invalid parameter even when the function body does not use it.
+(def bad-param ((x strbuf)) -> i64 42)
+
+;; A real builder must pass the same dynamic input guard.
+(def good-param () -> i64
+  (bad-param (dynamic (strbuf-new 0))))
+
+;; Check the runtime's fixnum-only byte rule on a dynamic input.
+(def bad-byte ((x any)) -> strbuf
+  (strbuf-push-byte! (strbuf-new 0) x))
+
+;; Check string validation before reading any bytes from a dynamic input.
+(def bad-source ((x any)) -> strbuf
+  (strbuf-push-str! (strbuf-new 0) x))
+
+;; Reject BigInt span indices even when they fit in a signed lane.
+(def bad-slice-index ((x any)) -> strbuf
+  (strbuf-push-slice! (strbuf-new 0) "abc" 0 x))
+
+;; Reject out-of-range or noninteger decimal input rather than truncating it.
+(def bad-i64 ((x any)) -> strbuf
+  (strbuf-push-i64! (strbuf-new 0) x))
+
+;; The builtin must diagnose a bad receiver even without a typed boundary.
+(def bad-builder ((x any)) -> i64
+  (strbuf-len x))
+
+;; Route a shared append through a first-class builtin closure on an untyped call edge.
+(def first-class () -> str
+  (let* ((sb (strbuf-new 0))
+         (push (dynamic strbuf-push-slice!))
+         (out (funcall push sb "abc" 1 3)))
+    (if (and (strbufp out) (fx= (strbuf-len sb) 0))
+      (strbuf-to-str out)
+      (error "strbuf closure regression"))))
+
+;; A dynamic invalid builder fails before the primitive accesses its history.
+(def bad-backref-builder ((x any)) -> strbuf
+  (strbuf-push-backref! x 1 1))
+
+;; A non-fixnum distance is rejected by the primitive rather than by an export guard.
+(def bad-backref-distance ((x any)) -> strbuf
+  (strbuf-push-backref! (strbuf-push-str! (strbuf-new 0) "ab") x 3))
+
+;; First-class append uses the shared native entry and leaves initialized history unchanged.
+(def first-class-backref () -> str
+  (let* ((sb (strbuf-push-str! (strbuf-new 0) "ab"))
+         (push (dynamic strbuf-push-backref!))
+         (out (funcall push sb 2 5)))
+    (if (and (strbufp out) (equal (strbuf-to-str sb) "ab"))
+      (strbuf-to-str out)
+      (error "strbuf backref closure regression"))))
+
+;; Ensure that caught builder errors preserve the exact native payload, including newlines,
+;; and that bytes-find-byte-in validates the byte fixnum before checking the string receiver.
+(def caught-errors () -> str !try
+  (let ((integer (xa-try (lambda () (bad-i64 9223372036854775808))))
+        (bounds (xa-try (lambda () (strbuf-new -1))))
+        (receiver (xa-try (lambda () (bad-builder (lambda () nil)))))
+        (find-order (xa-try (lambda () (bytes-find-byte-in (dynamic 42) 0 1 (dynamic "bad"))))))
+    (if (and (equal integer (vec 'err "Expected integer\n"))
+             (equal bounds (vec 'err "Index out of bounds\n"))
+             (equal receiver (vec 'err "strbuf: expected builder, got function\n"))
+             (eq (at find-order 0) 'err)
+             (string-eq-at (at find-order 1) 0 "Index out of bounds"))
+      "STRBUF_ERRORS_PASSED"
+      (error "strbuf error payload regression"))))

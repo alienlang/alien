@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A user struct or ADT whose declared field makes a definite effect claim is itself effect-carrying: an `any` value
+;; never passes for one, so a forged `#(__struct_holder2 io-router)` cannot reach a pure function as a pure holder.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(struct Holder2 (r (Router !pure)))
+
+(def f ((h Holder2)) -> i64 (pure-call (Holder2-r h) 1))
+
+(def g ((x any)) -> i64 (f x))
+
+(def main () -> i64 !io (g (vec (quote __struct_holder2) (make-Router io-fn))))

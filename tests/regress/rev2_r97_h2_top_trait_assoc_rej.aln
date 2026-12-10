@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R96 HIGH-2: a macro-generated unqualified trait declared the associated type `mb/Item` (main printed 5 in every
+;; mode), a name the same trait written by hand is rejected for. Every member a trait binds carries the trait's own
+;; module prefix, none for a top-level trait.
+(module mb (export b-get) (def b-get () -> i64 1))
+(defmacro forge ()
+  '(progn
+     (trait (MyT a) (:type mb/Item) (m ((x a)) -> (mb/Item a)))
+     (impl (MyT i64) (:type mb/Item i64) (def m ((x i64)) -> i64 x))))
+(forge)
+(import mb)
+(def main () -> i64 (m 5))

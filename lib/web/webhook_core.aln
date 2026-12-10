@@ -1,0 +1,344 @@
+;;; Pure signed webhook protocol, egress policy, retry arithmetic and receiver deduplication.
+(module web.webhook_core
+  (import result :as res)
+  (import crypto :as crypto)
+  (import cidr :as cidr)
+  (import webauth :as uri)
+  (import web.types :as wt)
+  (export WebhookKeySet make-webhookkeyset WebhookVerifyCfg make-webhookverifycfg
+          webhook-default-verify-cfg WebhookError
+          WebhookErrNoClock WebhookErrInvalidPolicy WebhookErrWeakKey WebhookErrInvalidId
+          WebhookErrInvalidSignature WebhookErrReplayExpired WebhookErrReplayFuture
+          WebhookErrInvalidUrl WebhookErrDnsFailed WebhookErrSsrfBlocked WebhookErrIpv6TlsUnsupported
+          webhook-sign webhook-verify-signature webhook-verify-request webhook-id-valid-p
+          SsrfPolicy make-ssrfpolicy ssrfpolicy-allow-http-for-test ssrfpolicy-allow-loopback-for-test
+          ssrfpolicy-with-allow-loopback-for-test ssrfpolicy-max-redirects webhook-default-ssrf-policy
+          WebhookUrl webhookurl-host webhookurl-port webhookurl-scheme webhookurl-target
+          webhookurl-authority webhookurl-ip webhook-url-origin webhook-validate-url
+          webhook-validate-resolved-ips webhook-ssrf-ip-allowed-p webhook-redirect-url
+          webhook-backoff-ms webhook-retry-after-secs
+          WebhookDedupCache WebhookDedupDecision WebhookNew WebhookDuplicate WebhookDedupRejected
+          webhook-dedup-new webhook-dedup-check)
+
+  ;; Previous key is optional and has an explicit, inclusive retirement timestamp.
+  (struct WebhookKeySet (active str) (previous (? str)) (previous-expires-unix i64))
+
+  ;; The caller supplies a trusted Unix clock; tolerances are checked on each verification.
+  (struct WebhookVerifyCfg (replay-window-secs i64) (future-skew-secs i64))
+
+  ;; Closed errors intentionally omit secrets, payloads, URLs and untrusted header text.
+  (data WebhookError
+    (WebhookErrNoClock) (WebhookErrInvalidPolicy) (WebhookErrWeakKey) (WebhookErrInvalidId)
+    (WebhookErrInvalidSignature) (WebhookErrReplayExpired) (WebhookErrReplayFuture)
+    (WebhookErrInvalidUrl) (WebhookErrDnsFailed) (WebhookErrSsrfBlocked) (WebhookErrIpv6TlsUnsupported))
+
+  ;; Default to a five-minute replay window and thirty seconds of forward clock skew.
+  (def webhook-default-verify-cfg () -> WebhookVerifyCfg
+    (make-webhookverifycfg 300 30))
+
+  ;; Recognize ASCII digits without locale-dependent conversion.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Recognize letters permitted in delivery IDs and DNS labels.
+  (def- alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; A dot or whitespace anywhere in an ID would break the signing grammar.
+  (def- id-bytes-p ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) t
+      (let ((b (byte s i)))
+        (if (or (alpha-p b) (digit-p b) (fx= b 45) (fx= b 95)) (id-bytes-p s (fx+ i 1)) nil))))
+
+  ;; Check the stable logical ID before signing, verification or cache insertion.
+  (def webhook-id-valid-p ((id str)) -> bool
+    (and (fx>= (len id) 1) (fx<= (len id) 128) (id-bytes-p id 0)))
+
+  ;; Both configured keys must be long enough, even when the previous one is expired.
+  (def- keys-valid-p ((keys WebhookKeySet)) -> bool
+    (let ((prev (webhookkeyset-previous keys)) (expires (webhookkeyset-previous-expires-unix keys)))
+      (and (fx>= (len (webhookkeyset-active keys)) 32)
+           (if (null prev) (fx= expires 0) (and (fx>= (len prev) 32) (fx> expires 0))))))
+
+  ;; Reserve headroom under the string ceiling; bound optional application-supplied metadata separately.
+  (def- input-fits-p ((payload str) (metadata (? str))) -> bool
+    (and (fx<= (len payload) 67104000) (fx<= (len (or metadata "")) 4096)))
+
+  ;; The metadata variant has a separate domain (leading dot cannot start an ID) and a byte length frame.
+  ;; The caller must supply exactly the same canonical metadata at both ends, or bind it inside the payload.
+  (def- signing-input ((id str) (unix i64) (payload str) (metadata (? str))) -> str
+    (let ((prefix (cat id "." (str unix) ".")))
+      (if (null metadata) (cat prefix payload) (cat "." (str (len metadata)) ":" metadata "." prefix payload))))
+
+  ;; Emit the active key's v1 tag only. Retrying uses the same ID and a fresh trusted clock reading.
+  (def webhook-sign ((keys WebhookKeySet) (id str) (unix i64) (payload str) (metadata (? str)))
+    -> (res/Result str WebhookError)
+    (cond
+      ((fx<= unix 0) (res/Err (WebhookErrNoClock)))
+      ((not (keys-valid-p keys)) (res/Err (WebhookErrWeakKey)))
+      ((not (webhook-id-valid-p id)) (res/Err (WebhookErrInvalidId)))
+      ((not (input-fits-p payload metadata)) (res/Err (WebhookErrInvalidPolicy)))
+      (t (res/Ok (cat "t=" (str unix) ",v1="
+                   (crypto/hmac-sha256-hex (webhookkeyset-active keys) (signing-input id unix payload metadata)))))))
+
+  ;; Reject controls and non-ASCII bytes even in ignored version fields.
+  (def- visible-p ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127)) (visible-p s (fx+ i 1)) nil))))
+
+  ;; Match the canonical v1 wire alphabet; uppercase hex is deliberately not accepted.
+  (def- lower-hex-p ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) t
+      (let ((b (byte s i)))
+        (if (or (digit-p b) (and (fx>= b 97) (fx<= b 102))) (lower-hex-p s (fx+ i 1)) nil))))
+
+  ;; Checked decimal parsing uses the full nonnegative Alien fixnum range. Optionally saturate for Retry-After.
+  (def- decimal ((s str) (i i64) (acc i64) (saturate bool)) -> (? i64)
+    (if (fx= i (len s)) acc
+      (let* ((b (byte s i)) (d (fx- b 48)))
+        (cond
+          ((not (digit-p b)) nil)
+          ((fx> acc (fx/ (fx- 1152921504606846975 d) 10))
+           (if saturate (decimal s (fx+ i 1) 1152921504606846975 t) nil))
+          (t (decimal s (fx+ i 1) (fx+ (fx* acc 10) d) saturate))))))
+
+  ;; Use a bounded, canonical positive timestamp spelling so authenticated bytes have only one interpretation.
+  (def- timestamp ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 19) (fx= (byte s 0) 48)) nil (decimal s 0 0 nil))))
+
+  ;; Parse one header, keeping every v1 tag including duplicates for eager comparison.
+  (def- signature-fields ((s str) (i i64) (unix (? i64)) (tags (list str))) -> (? (pair i64 (list str)))
+    (if (fx> i (len s))
+      (if (and (not (null unix)) (not (null tags))) (cons unix tags) nil)
+      (let* ((comma (string-find s "," i)) (end (if (fx< comma 0) (len s) comma))
+             (token (wt/trim-ows (sub s i end))) (sep (string-find token "=" 0))
+             (name (if (fx< sep 0) "" (sub token 0 sep)))
+             (value (if (fx< sep 0) "" (sub token (fx+ sep 1) (len token)))) (next (fx+ end 1)))
+        (cond
+          ((or (not (wt/valid-header-name-p name)) (equal value "")) nil)
+          ((equal name "t")
+           (let ((ts (timestamp value)))
+             (if (and (null unix) (not (null ts))) (signature-fields s next ts tags) nil)))
+          ((equal name "v1")
+           (if (and (fx< (len tags) 4) (fx= (len value) 64) (lower-hex-p value 0))
+             (signature-fields s next unix (cons value tags)) nil))
+          (t (signature-fields s next unix tags))))))
+
+  ;; Visit every tag for this key. fxor is bitwise OR, so repeated matching tags cannot cancel.
+  (def- match-tags ((tags (list str)) (mac str) (acc i64)) -> i64
+    (if (null tags) acc
+      (match-tags (cdr tags) mac (fxor acc (if (crypto/ct-eq (car tags) mac) 1 0)))))
+
+  ;; Compute both eligible MACs and compare all tags regardless of the active key's result.
+  (def- tags-authentic-p ((keys WebhookKeySet) (now i64) (input str) (tags (list str))) -> bool
+    (let* ((prev (webhookkeyset-previous keys))
+           (active-hit (match-tags tags (crypto/hmac-sha256-hex (webhookkeyset-active keys) input) 0))
+           (prev-hit (if (and (not (null prev)) (fx<= now (webhookkeyset-previous-expires-unix keys)))
+                       (match-tags tags (crypto/hmac-sha256-hex prev input) 0) 0)))
+      (fx= (fxor active-hit prev-hit) 1)))
+
+  ;; Deny a verifier configuration outside the supported replay and future-skew ranges.
+  (def- verify-cfg-valid-p ((cfg WebhookVerifyCfg)) -> bool
+    (let ((window (webhookverifycfg-replay-window-secs cfg)) (skew (webhookverifycfg-future-skew-secs cfg)))
+      (and (fx>= window 1) (fx<= window 3600) (fx>= skew 0) (fx<= skew 300))))
+
+  ;; Return the authenticated timestamp on success; freshness alone is not replay deduplication.
+  (def webhook-verify-signature ((keys WebhookKeySet) (cfg WebhookVerifyCfg) (now i64)
+                               (id str) (signature str) (payload str) (metadata (? str))) -> (res/Result i64 WebhookError)
+    (let ((window (webhookverifycfg-replay-window-secs cfg)) (skew (webhookverifycfg-future-skew-secs cfg)))
+      (cond
+        ((fx<= now 0) (res/Err (WebhookErrNoClock)))
+        ((or (not (verify-cfg-valid-p cfg)) (not (input-fits-p payload metadata)))
+         (res/Err (WebhookErrInvalidPolicy)))
+        ((not (keys-valid-p keys)) (res/Err (WebhookErrWeakKey)))
+        ((not (webhook-id-valid-p id)) (res/Err (WebhookErrInvalidId)))
+        ((or (fx> (len signature) 512) (not (visible-p signature 0))) (res/Err (WebhookErrInvalidSignature)))
+        (t (let ((fields (signature-fields signature 0 nil nil)))
+             (if (null fields) (res/Err (WebhookErrInvalidSignature))
+               (let ((unix (car fields)))
+                 (cond
+                   ((fx> (fx- now unix) window) (res/Err (WebhookErrReplayExpired)))
+                   ((fx> (fx- unix now) skew) (res/Err (WebhookErrReplayFuture)))
+                   ((tags-authentic-p keys now (signing-input id unix payload metadata) (cdr fields)) (res/Ok unix))
+                   (t (res/Err (WebhookErrInvalidSignature)))))))))))
+
+  ;; Authenticate the raw body before JSON parsing or side effects; return the unique signed ID for dedup.
+  (def webhook-verify-request ((keys WebhookKeySet) (cfg WebhookVerifyCfg) (now i64) (req wt/WebReq) (metadata (? str)))
+    -> (res/Result str WebhookError)
+    (cond
+      ((fx<= now 0) (res/Err (WebhookErrNoClock)))
+      ((not (verify-cfg-valid-p cfg)) (res/Err (WebhookErrInvalidPolicy)))
+      (t (let ((ids (wt/req-headers-all req "x-alien-webhook-id")) (sigs (wt/req-headers-all req "x-alien-signature")))
+           (cond
+             ((or (null ids) (not (null (cdr ids)))) (res/Err (WebhookErrInvalidId)))
+             ((or (null sigs) (not (null (cdr sigs)))) (res/Err (WebhookErrInvalidSignature)))
+             (t (let ((payload (match (wt/webreq-body req) ((wt/ReqEmpty) "") ((wt/ReqBytes data) data))))
+                  (match (webhook-verify-signature keys cfg now (car ids) (car sigs) payload metadata)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _) (res/Ok (car ids)))))))))))
+
+  ;; Test flags are only policy inputs here; the ACR shell additionally checks the environment.
+  (struct SsrfPolicy
+    (allow-http-for-test bool) (allowed-ports (list i64)) (extra-blocked-cidrs (list cidr/Cidr))
+    (max-redirects i64) (allow-loopback-for-test bool))
+
+  ;; Keep the canonical URL origin, request target, DNS name and literal address distinct.
+  (struct WebhookUrl (scheme str) (host str) (port i64) (authority str) (target str) (ip (? cidr/IpAddr)))
+
+  ;; HTTPS on 443 only, with neither local egress nor redirects enabled.
+  (def webhook-default-ssrf-policy () -> SsrfPolicy
+    (make-ssrfpolicy nil (list 443) nil 0 nil))
+
+  ;; Disallow permissive DNS spellings (empty labels, hyphen edges, non-ASCII, trailing dot).
+  ;; The URI parser has already rejected alternate numeric host spellings before this check.
+  (def- dns-labels-p ((host str) (i i64) (label i64)) -> bool
+    (if (fx= i (len host)) (and (fx> label 0) (not (fx= (byte host (fx- i 1)) 45)))
+      (let ((b (byte host i)))
+        (cond
+          ((fx= b 46) (if (and (fx> label 0) (not (fx= (byte host (fx- i 1)) 45))) (dns-labels-p host (fx+ i 1) 0) nil))
+          ((fx>= label 63) nil)
+          ((or (alpha-p b) (digit-p b) (and (fx= b 45) (fx> label 0))) (dns-labels-p host (fx+ i 1) (fx+ label 1)))
+          (t nil)))))
+
+  ;; Include the port exactly when non-default; RFC 9110 requires brackets for IPv6 authority.
+  (def- url-value ((scheme str) (host str) (port i64) (default-port i64) (target str) (ip (? cidr/IpAddr))) -> WebhookUrl
+    (let ((host-part (if (and (not (null ip)) (fx= (cidr/ipaddr-width ip) 128)) (cat "[" host "]") host)))
+      (make-webhookurl scheme host port (if (fx= port default-port) host-part (cat host-part ":" (str port))) target ip)))
+
+  ;; Strip brackets before strict IP parsing and never fall back to DNS for a bracketed literal.
+  (def- url-host-value ((scheme str) (host str) (port i64) (default-port i64) (target str)) -> (res/Result WebhookUrl WebhookError)
+    (let* ((bracketed (string-eq-at host 0 "[")) (raw (if bracketed (sub host 1 (fx- (len host) 1)) host)))
+      (match (cidr/ip-parse raw)
+        ((res/Ok ip) (res/Ok (url-value scheme (cidr/ip-format ip) port default-port target ip)))
+        ((res/Err _)
+         (if (or bracketed (not (dns-labels-p host 0 0))) (res/Err (WebhookErrInvalidUrl))
+           (res/Ok (url-value scheme (wt/ascii-lower host) port default-port target nil)))))))
+
+  ;; Check scheme, authority and the exact request-target length before resolving any hostname.
+  (def- url-parts ((policy SsrfPolicy) (parsed uri/Url)) -> (res/Result WebhookUrl WebhookError)
+    (let* ((scheme (or (uri/url-scheme parsed) "")) (https (equal scheme "https"))
+           (default-port (if https 443 80)) (port (or (uri/url-port parsed) default-port))
+           (host (or (uri/url-host parsed) "")) (path (uri/url-path parsed)) (query (uri/url-query parsed))
+           (target (cat (if (equal path "") "/" path) (if (null query) "" (cat "?" query)))))
+      (cond
+        ((or (uri/url-userinfo parsed) (uri/url-fragment parsed) (fx= (len host) 0) (fx> (len host) 253)
+             (fx>= (string-find host "%" 0) 0) (fx> (len target) 4096)) (res/Err (WebhookErrInvalidUrl)))
+        ((not (and (or https (and (equal scheme "http") (ssrfpolicy-allow-http-for-test policy)))
+                   (fx> port 0) (member port (ssrfpolicy-allowed-ports policy)))) (res/Err (WebhookErrSsrfBlocked)))
+        (t (url-host-value scheme host port default-port target)))))
+
+  ;; Stage 1: parse only bounded absolute web URLs. IP classification is a separate stage.
+  (def webhook-validate-url ((policy SsrfPolicy) (url str)) -> (res/Result WebhookUrl WebhookError)
+    (cond
+      ((or (fx< (ssrfpolicy-max-redirects policy) 0) (fx> (ssrfpolicy-max-redirects policy) 3))
+       (res/Err (WebhookErrInvalidPolicy)))
+      ((fx> (len url) 4363) (res/Err (WebhookErrInvalidUrl)))
+      (t (match (uri/url-parse url)
+           ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
+           ((res/Ok parsed) (url-parts policy parsed))))))
+
+  ;; Authority is canonical and injective for scheme, host and port (a default port is implicit).
+  (def webhook-url-origin ((url WebhookUrl)) -> str
+    (cat (webhookurl-scheme url) "://" (webhookurl-authority url)))
+
+  ;; Strip a validated RFC 3986 fragment before validating the HTTP request target (RFC 9110 10.2.2).
+  (def- strip-url-fragment ((u str)) -> str
+    (let ((hash (bytes-find-byte u 0 35)))
+      (if (fx< hash 0) u (sub u 0 hash))))
+
+  ;; Resolve relative locations against the exact request target, strip any validated fragment, then check the canonical origin again.
+  (def webhook-redirect-url ((policy SsrfPolicy) (from WebhookUrl) (location str)) -> (res/Result WebhookUrl WebhookError)
+    (if (or (equal location "") (fx> (len location) 4363) (fx>= (string-find location "," 0) 0))
+      (res/Err (WebhookErrInvalidUrl))
+      (match (uri/url-resolve (cat (webhook-url-origin from) (webhookurl-target from)) location)
+        ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
+        ((res/Ok next)
+         (match (webhook-validate-url policy (strip-url-fragment next))
+           ((res/Err e) (res/Err e))
+           ((res/Ok url) (if (equal (webhook-url-origin from) (webhook-url-origin url)) (res/Ok url)
+                           (res/Err (WebhookErrSsrfBlocked)))))))))
+
+  ;; Match operator blocks in either family; mapped DNS answers must not hide either representation.
+  (def- extra-blocked-p ((nets (list cidr/Cidr)) (raw cidr/IpAddr) (ip cidr/IpAddr)) -> bool
+    (cond
+      ((null nets) nil)
+      ((or (cidr/cidr-contains-ip? (car nets) raw) (cidr/cidr-contains-ip? (car nets) ip))
+       t)
+      (t (extra-blocked-p (cdr nets) raw ip))))
+
+  ;; Use the exact global classification, not ip-is-global? (which also admits special-purpose classes).
+  (def webhook-ssrf-ip-allowed-p ((policy SsrfPolicy) (raw cidr/IpAddr)) -> bool
+    (let* ((ip (cidr/ip-unwrap-mapped raw)) (class (cidr/ip-classify ip)))
+      (and (or (equal class 'global)
+               (and (equal class 'loopback) (ssrfpolicy-allow-loopback-for-test policy) (ssrfpolicy-allow-http-for-test policy)))
+           (not (extra-blocked-p (ssrfpolicy-extra-blocked-cidrs policy) raw ip)))))
+
+  ;; Check at most 16 cons cells before parsing, even when an injected resolver supplied a long list.
+  (def- within-answers-p ((answers (list str)) (left i64)) -> bool
+    (cond ((null answers) t) ((fx= left 0) nil) (t (within-answers-p (cdr answers) (fx- left 1)))))
+
+  ;; Produce only normalized, policy-checked IP values for dialing. No partial result can escape.
+  (def- validate-answers ((policy SsrfPolicy) (answers (list str)) (acc (list cidr/IpAddr)))
+    -> (res/Result (list cidr/IpAddr) WebhookError)
+    (if (null answers) (res/Ok (reverse acc))
+      (match (cidr/ip-parse (car answers))
+        ((res/Err _) (res/Err (WebhookErrSsrfBlocked)))
+        ((res/Ok addr)
+         (if (webhook-ssrf-ip-allowed-p policy addr) (validate-answers policy (cdr answers) (cons addr acc))
+           (res/Err (WebhookErrSsrfBlocked)))))))
+
+  ;; Stages 2/3 boundary: empty or oversized DNS answers fail without falling back or truncating.
+  (def webhook-validate-resolved-ips ((policy SsrfPolicy) (answers (list str))) -> (res/Result (list cidr/IpAddr) WebhookError)
+    (if (or (null answers) (not (within-answers-p answers 16))) (res/Err (WebhookErrDnsFailed))
+      (validate-answers policy answers nil)))
+
+  ;; Grow exponentially while each doubling still fits under the caller's positive cap.
+  (def- retry-ceiling ((step i64) (cap i64) (attempt i64)) -> i64
+    (cond ((fx>= step cap) cap) ((fx<= attempt 0) step) ((fx> step (fx/ cap 2)) cap)
+          (t (retry-ceiling (fx* step 2) cap (fx- attempt 1)))))
+
+  ;; Retry-After delay-seconds overrides jitter. Draw is a uniform caller-supplied integer in [0, 2^60).
+  ;; Exact integer scaling includes both endpoints without overflowing, even at the largest fixnum cap.
+  (def webhook-backoff-ms ((attempt i64) (base i64) (cap i64) (draw i64) (retry-after-secs (? i64))) -> i64
+    (cond
+      ((fx<= cap 0) 0)
+      ((not (null retry-after-secs))
+       (cond ((fx<= retry-after-secs 0) 0) ((fx> retry-after-secs (fx/ cap 1000)) cap) (t (fx* retry-after-secs 1000))))
+      ((or (fx<= base 0) (fx< draw 0)) 0)
+      (t (int (/ (* draw (+ (retry-ceiling base cap attempt) 1)) 1152921504606846976)))))
+
+  ;; Read only the Retry-After delay-seconds form, saturating large valid numbers before ms conversion.
+  (def webhook-retry-after-secs ((s str)) -> (? i64)
+    (if (equal s "") nil (decimal s 0 0 t)))
+
+  ;; In-process immutable dedup state. Durable atomic idempotency is still required across replicas/restarts.
+  (struct WebhookDedupCache (entries (map str i64)) (retention i64) (capacity i64) (last-now i64))
+
+  ;; Rejected means no side effect is authorized (full cache, bad inputs or invalid/rolled back clock).
+  (data WebhookDedupDecision (WebhookNew) (WebhookDuplicate) (WebhookDedupRejected))
+
+  ;; Retention must cover the entire retry/DLQ horizon; live entries are never evicted to admit a new ID.
+  (def webhook-dedup-new ((capacity i64) (retention-secs i64)) -> (? WebhookDedupCache)
+    (if (and (fx>= capacity 1) (fx<= capacity 65536) (fx> retention-secs 0))
+      (make-webhookdedupcache (map) retention-secs capacity 0) nil))
+
+  ;; Prune only expired entries and only when insertion would otherwise exceed capacity.
+  (def- dedup-prune ((keys (list str)) (entries (map str i64)) (now i64)) -> (map str i64)
+    (if (null keys) entries
+      (let* ((key (car keys)) (expires (get-or entries key 0)))
+        (dedup-prune (cdr keys) (if (fx< expires now) (del entries key) entries) now))))
+
+  ;; Check-and-insert transition. Serialize the transition before effects and use only authenticated IDs.
+  (def webhook-dedup-check ((cache WebhookDedupCache) (scope str) (id str) (now i64)) -> (pair WebhookDedupDecision WebhookDedupCache)
+    (let* ((ret (webhookdedupcache-retention cache)) (entries (webhookdedupcache-entries cache))
+           (cap (webhookdedupcache-capacity cache)))
+      (if (or (fx<= now 0) (fx< now (webhookdedupcache-last-now cache)) (fx> now (fx- 1152921504606846975 ret))
+              (equal scope "") (fx> (len scope) 256) (not (webhook-id-valid-p id)))
+        (cons (WebhookDedupRejected) cache)
+        (let ((key (cat (str (len scope)) ":" scope id)))
+          (if (fx>= (get-or entries key 0) now)
+            (cons (WebhookDuplicate) (make-webhookdedupcache entries ret cap now))
+            (let ((live (if (fx>= (len entries) cap) (dedup-prune (map-keys entries) entries now) entries)))
+              (if (fx>= (len live) cap) (cons (WebhookDedupRejected) (make-webhookdedupcache live ret cap now))
+                (cons (WebhookNew) (make-webhookdedupcache (put live key (fx+ now ret)) ret cap now))))))))))

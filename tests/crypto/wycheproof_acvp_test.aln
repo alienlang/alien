@@ -1,0 +1,313 @@
+;;; Curated Wycheproof-style edge classes, RFC known answers, and FIPS 203
+;;; validation checks. These are self-contained fixtures, not an ACVP certificate
+;;; or a claim to run the full upstream Wycheproof corpus.
+(import crypto :as c)
+(import asn1 :as der)
+(import crypto_mlkem :as k)
+(import crypto_sha3 :as s3)
+(import acr_tls :as tls)
+(import result :as r)
+
+;; Abort with the name of the first failed assertion.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL " label))))
+
+;; Decode a test fixture, aborting rather than accepting corrupt test data.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s) ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; Reject an unexpected operation error in a positive case.
+(def- need ((v (r/Result str str))) -> str
+  (match v ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; Distinguish rejection from an empty but successful result.
+(def- rejected ((v (r/Result str str))) -> bool
+  (match v ((r/Ok _) nil) ((r/Err _) t)))
+
+;; Flip a named bit without changing the fixture's public shape.
+(def- flip ((s str) (off i64) (bit i64)) -> str
+  (cat (sub s 0 off) (bytes-byte (fxxor (byte s off) bit)) (sub s (fx+ off 1) (len s))))
+
+;; Check each torsion order in both input positions, including both signs for nonzero x.
+(def- ed-points ((points (list str)) (status sym) (pk str) (sig str) (i i64)) -> bool
+  (if (null points) t
+    (let ((p (car points)))
+      (check (cat "Ed25519 decode/point status #" (str i)) (eq (c/ed25519-point-status p) status))
+      (check (cat "Ed25519 rejects A #" (str i)) (not (c/ed25519-verify p "" sig)))
+      (check (cat "Ed25519 rejects R #" (str i)) (not (c/ed25519-verify pk "" (cat p (sub sig 32 64)))))
+      (ed-points (cdr points) status pk sig (fx+ i 1)))))
+
+;; These boundary inputs satisfy the group equation; each single-point case pins its own guard.
+(def- ed-torsion-policy ((identity str) (zero str)) -> bool
+  (let* ((base (hx "5866666666666666666666666666666666666666666666666666666666666666"))
+         (msg "torsion regression")
+         ;; Little-endian SHA-512(identity || base || msg) reduced mod L.
+         (s (hx "897b9046b63f48f0cb0536b61af64d242288800ebd1c512ba606c9b97e532d0a")))
+    (check "Ed25519 rejects identity A and R with S=0"
+      (not (c/ed25519-verify identity msg (cat identity zero))))
+    (check "Ed25519 rejects identity A alone (R=B, S=1)"
+      (not (c/ed25519-verify identity msg (cat base identity))))
+    (check "Ed25519 rejects identity R alone (A=B, canonical nonzero S)"
+      (not (c/ed25519-verify base msg (cat identity s))))))
+
+;; Check RFC 8032 positive controls and strict decoding, including unreduced S + L.
+(def- ed-tests () -> bool
+  (let* ((z (hx "0000000000000000000000000000000000000000000000000000000000000000"))
+         (one (flip z 0 1))
+         (mone (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (t8 (hx "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"))
+         (t8n (hx "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
+         (pk (hx "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (rr (hx "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"))
+         (sig (cat rr (hx "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")))
+         (p (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")))
+    (check "RFC 8032 test 1" (c/ed25519-verify pk "" sig))
+    (check "RFC 8032 test 2"
+      (c/ed25519-verify (hx "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c") (hx "72")
+        (hx (cat "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+                 "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"))))
+    (check "Ed25519 valid point classification" (eq (c/ed25519-point-status pk) 'valid))
+    (ed-torsion-policy one z)
+    (ed-points (list one mone z (flip z 31 128) t8 (flip t8 31 128) t8n (flip t8n 31 128)) 'small-order pk sig 1)
+    ;; Explicitly distinguish malformed encodings from the eight canonical points.
+    (ed-points (list p (flip p 0 3) (flip one 31 128) (flip mone 31 128)) 'invalid pk sig 9)
+    (check "Ed25519 S=0 negative fixture" (not (c/ed25519-verify pk "" (cat rr z))))
+    (check "Ed25519 S=L" (not (c/ed25519-verify pk "" (cat rr (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")))))
+    (check "Ed25519 S+L" (not (c/ed25519-verify pk "" (cat rr (hx "4c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")))))))
+
+;; Check actual all-zero rejection, not just an arbitrary error status.
+(def- x-low ((sk str) (u str)) -> bool
+  (match (c/x25519 sk u)
+    ((r/Ok _) nil)
+    ((r/Err e) (equal e "crypto: low-order point"))))
+
+;; Test all low-order encodings both as written and with the ignored high bit set.
+(def- x-low-list ((sk str) (us (list str))) -> bool
+  (if (null us) t
+    (let ((u (car us)))
+      (check (cat "X25519 all-zero u=" (c/hex-encode u)) (x-low sk u))
+      (check (cat "X25519 all-zero u high-bit alias=" (c/hex-encode u)) (x-low sk (flip u 31 128)))
+      (x-low-list sk (cdr us)))))
+
+;; Advance the RFC 7748 state as (new k, old k).
+(def- x-iter ((sk str) (u str) (n i64)) -> str
+  (if (fx= n 0) sk (x-iter (need (c/x25519 sk u)) sk (fx- n 1))))
+
+;; Anchor rejection to positive RFC 7748 answers and accepted non-canonical inputs.
+(def- x-tests () -> bool
+  (let* ((sk (hx "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
+         (z (hx "0000000000000000000000000000000000000000000000000000000000000000"))
+         (base (flip z 0 9)))
+    (check "RFC 7748 vector 1"
+      (equal (need (c/x25519 sk (hx "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")))
+             (hx "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")))
+    (check "RFC 7748 vector 2"
+      (equal (need (c/x25519 (hx "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+                             (hx "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")))
+             (hx "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")))
+    (check "RFC 7748 1000 iterations"
+      (equal (x-iter base base 1000) (hx "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")))
+    (check "X25519 accepts p+9 with MSB set"
+      (equal (need (c/x25519 sk base)) (need (c/x25519 sk (hx "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")))))
+    (x-low-list sk
+      (list z (flip z 0 1) (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        (hx "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+        (hx "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")))))
+
+;; Check the RFC 8439 counter boundary without allocating a multi-gigabyte message.
+(def- counter-tests ((key str) (nonce str) (block str)) -> bool
+  (check "ChaCha20 last counter accepts exactly one block"
+    (equal (need (c/chacha20-xor key 4294967295 nonce block)) (need (c/chacha20-block key 4294967295 nonce))))
+  (check "ChaCha20 rejects wrap into counter zero" (rejected (c/chacha20-xor key 4294967295 nonce (cat block "x")))))
+
+;; Check RFC 8439 A.3 carry conditions with two blocks and r=1. Their sum is p-1, p or p+1.
+(def- poly-tests () -> bool
+  (let* ((ff (hx "ffffffffffffffffffffffffffffffff"))
+         (key (cat (bytes-u64 1) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))
+         (carry (cat (bytes-byte 252) (sub ff 1 16)))
+         (msg (cat ff ff "x"))
+         (clamped (hx "ffffff0ffcffff0ffcffff0ffcffff0f")))
+    (check "Poly1305 p-1" (equal (need (c/poly1305-mac key (cat ff (flip carry 0 7)))) (flip ff 0 5)))
+    (check "Poly1305 p" (equal (need (c/poly1305-mac key (cat ff carry))) (cat (bytes-u64 0) (bytes-u64 0))))
+    (check "Poly1305 p+1" (equal (need (c/poly1305-mac key (cat ff (flip carry 0 1)))) (sub key 0 16)))
+    (check "Poly1305 clamp all discarded bits"
+      (equal (need (c/poly1305-mac (cat ff ff) msg)) (need (c/poly1305-mac (cat clamped ff) msg))))))
+
+;; Verify known AES-GCM results and authentication failures for equal-size bit mutations.
+(def- aes-tests () -> bool
+  (let* ((z (cat (bytes-u64 0) (bytes-u64 0)))
+         (iv (sub z 0 12))
+         (empty (hx "58e2fccefa7e3061367f1d57a4e7455a"))
+         (aad "aad")
+         (pt "exactly 16 bytes")
+         (ct (tls/aes128-gcm-encrypt z iv aad pt)))
+    (check "AES-GCM empty KAT" (equal empty (tls/aes128-gcm-encrypt z iv "" "")))
+    (check "AES-GCM empty open" (equal "" (tls/aes128-gcm-decrypt z iv "" empty)))
+    (check "AES-GCM one block KAT" (equal (hx "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+                                         (tls/aes128-gcm-encrypt z iv "" z)))
+    (check "AES-GCM AAD control" (equal pt (tls/aes128-gcm-decrypt z iv aad ct)))
+    (check "AES-GCM missing tag" (null (tls/aes128-gcm-decrypt z iv aad (sub ct 0 (len pt)))))
+    (check "AES-GCM AAD bit" (null (tls/aes128-gcm-decrypt z iv (flip aad 0 1) ct)))
+    (check "AES-GCM nonce bit" (null (tls/aes128-gcm-decrypt z (flip iv 11 1) aad ct)))
+    (check "AES-GCM ciphertext bit" (null (tls/aes128-gcm-decrypt z iv aad (flip ct 0 1))))
+    (check "AES-GCM tag bit" (null (tls/aes128-gcm-decrypt z iv aad (flip ct (fx- (len ct) 1) 1))))
+    (check "AES-GCM nonce length" (and (null (tls/aes128-gcm-decrypt z (cat iv "x") aad ct))
+                                       (null (tls/aes128-gcm-decrypt z (sub iv 0 11) aad ct))))))
+
+;; Check ChaCha20-Poly1305's empty-message tag and all four authenticated fields.
+(def- chacha-tests () -> bool
+  (let* ((z (cat (bytes-u64 0) (bytes-u64 0))) (key (cat z z)) (iv (sub z 0 12))
+         (aad "aad") (pt "seventeen bytes!!")
+         (empty (need (c/chacha20-poly1305-seal key iv "" "")))
+         (ct (need (c/chacha20-poly1305-seal key iv aad pt))))
+    (check "ChaCha20-Poly1305 empty KAT" (equal empty (hx "4eb972c9a8fb3a1b382bb4d36f5ffad1")))
+    (check "ChaCha20-Poly1305 empty open" (equal "" (need (c/chacha20-poly1305-open key iv "" empty))))
+    (check "ChaCha20-Poly1305 AAD control" (equal pt (need (c/chacha20-poly1305-open key iv aad ct))))
+    (check "ChaCha20-Poly1305 empty tag" (rejected (c/chacha20-poly1305-open key iv "" "")))
+    (check "ChaCha20-Poly1305 AAD bit" (rejected (c/chacha20-poly1305-open key iv (flip aad 0 1) ct)))
+    (check "ChaCha20-Poly1305 nonce bit" (rejected (c/chacha20-poly1305-open key (flip iv 11 1) aad ct)))
+    (check "ChaCha20-Poly1305 ciphertext bit" (rejected (c/chacha20-poly1305-open key iv aad (flip ct 0 1))))
+    (check "ChaCha20-Poly1305 tag bit" (rejected (c/chacha20-poly1305-open key iv aad (flip ct (fx- (len ct) 1) 1))))
+    (check "ChaCha20-Poly1305 nonce length" (and (rejected (c/chacha20-poly1305-open key (sub iv 0 11) aad ct))
+                                                 (rejected (c/chacha20-poly1305-seal key (cat iv "x") aad pt))))
+    (counter-tests key iv (cat key key))))
+
+;; Encode a short SEQUENCE for scalar and INTEGER canonicality controls.
+(def- seq-der ((a str) (b str)) -> str
+  (cat (bytes-byte 48) (bytes-byte (fx+ (len a) (len b))) a b))
+
+;; Exercise malformed lengths against valid ECDSA payloads, not just arbitrary malformed two-tuples.
+(def- ecdsa-tests () -> bool
+  (let* ((pk (hx (cat "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+                     "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")))
+         (rr (hx "022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"))
+         (ss (hx "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))
+         (n (hx "022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+         (z (hx "020100"))
+         (sig (seq-der rr ss)))
+    (check "RFC 6979 P-256/SHA-256 sample" (tls/ecdsa-p256-verify pk "sample" sig))
+    (check "ECDSA r=0" (not (tls/ecdsa-p256-verify pk "sample" (seq-der z ss))))
+    (check "ECDSA s=0" (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr z))))
+    (check "ECDSA r=n" (not (tls/ecdsa-p256-verify pk "sample" (seq-der n ss))))
+    (check "ECDSA s=n" (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr n))))
+    (check "ECDSA long form for short length" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "308146") rr ss))))
+    (check "ECDSA redundant zero length octet" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "30820046") rr ss))))
+    (check "ECDSA indefinite length" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "3080") rr ss (hx "0000")))))
+    (check "ECDSA redundant INTEGER sign" (not (tls/ecdsa-p256-verify pk "sample" (seq-der (cat (hx "022200") (sub rr 2 35)) ss))))))
+
+;; Check the general DER parser separately from the TLS ECDSA parser.
+(def- der-rejects ((label str) (raw str)) -> bool
+  (match (der/der-decode raw) ((r/None) t) ((r/Some _) (error (cat "FAIL DER accepted " label)))))
+
+;; Test canonical positive and negative INTEGERs and their otherwise equivalent non-minimal encodings.
+(def- der-tests () -> bool
+  (check "DER minimal positive 128" (match (der/der-decode (hx "02020080")) ((r/Some _) t) ((r/None) nil)))
+  (check "DER minimal negative -128" (match (der/der-decode (hx "020180")) ((r/Some _) t) ((r/None) nil)))
+  (der-rejects "long form short length" (hx "0281017f"))
+  (der-rejects "leading zero in length" (hx "028200017f"))
+  (der-rejects "indefinite SEQUENCE" (hx "308002017f0000"))
+  (der-rejects "redundant 0x00" (hx "0202007f"))
+  (der-rejects "redundant 0xff" (hx "0202ff80")))
+
+;; Change only the first packed 12-bit coefficient, preserving the paired coefficient's nibble.
+(def- coeff ((ek str) (v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxor (fxand (byte ek 1) 240) (fxshr v 8))) (sub ek 2 (len ek))))
+
+;; At either FIPS 203 parameter set, use the public entry points for every validation check.
+(def- kem-tests ((large bool)) -> bool
+  (let* ((name (if large "ML-KEM-1024" "ML-KEM-768"))
+         (keygen (if large k/mlkem1024-keygen-internal k/mlkem768-keygen-internal))
+         (encap (if large k/mlkem1024-encaps-internal k/mlkem768-encaps-internal))
+         (decap (if large k/mlkem1024-decaps k/mlkem768-decaps))
+         (check-ek (if large k/mlkem1024-check-ek k/mlkem768-check-ek))
+         (d (hx "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (z (hx "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"))
+         (m (hx "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283"))
+         (kp (match (funcall keygen d z) ((r/Ok v) v) ((r/Err e) (error e))))
+         (ek (k/kemkeys-ek kp)) (dk (k/kemkeys-dk kp))
+         (enc (match (funcall encap ek m) ((r/Ok v) v) ((r/Err e) (error e))))
+         (ct (k/kemenc-ct enc)) (bad (flip ct 0 1))
+         (want (hx (if large "a1f7f46733b963d1abfca9b8c7d198cfdd9a634c795f52dc0da84a8371acd325"
+                            "bb28c25ed3222c13ce49d65f663f1c9f148565a664747e142f1abe06f33f4826"))))
+    (check (cat name " accepts coefficient q-1") (funcall check-ek (coeff ek 3328)))
+    (check (cat name " encaps accepts coefficient q-1")
+      (match (funcall encap (coeff ek 3328) m) ((r/Ok _) t) ((r/Err _) nil)))
+    (check (cat name " check-ek rejects coefficient q") (not (funcall check-ek (coeff ek 3329))))
+    (check (cat name " check-ek rejects coefficient 4095") (not (funcall check-ek (coeff ek 4095))))
+    (check (cat name " encaps rejects coefficient q")
+      (match (funcall encap (coeff ek 3329) m) ((r/Ok _) nil) ((r/Err _) t)))
+    (check (cat name " encaps rejects coefficient 4095")
+      (match (funcall encap (coeff ek 4095) m) ((r/Ok _) nil) ((r/Err _) t)))
+    (let ((ss (hx (if large "f64fab54e0b56ccc058bf30d5d5d9dc2023e266432bf4e8009fbbaf3c8602331"
+                           "c5a74110c158acbaf9c01deb86fa6cc10c14533feda54bec1fdd000d61f07e4e"))))
+      (check (cat name " valid encaps KAT") (equal ss (k/kemenc-ss enc)))
+      (check (cat name " valid decaps KAT") (equal ss (need (funcall decap dk ct)))))
+    (check (cat name " corrupted H(ek)") (rejected (funcall decap (flip dk (fx- (len dk) 64) 1) ct)))
+    (check (cat name " implicit rejection KAT") (equal want (need (funcall decap dk bad))))
+    (check (cat name " deterministic J(z || c)") (equal (s3/shake256 (cat z bad) 32) (need (funcall decap dk bad))))))
+
+;; RSA-2048 test-only signatures from OpenSSL's raw private-key operation.
+;; All recover a SHA-256 DigestInfo for "sample"; only the first encoding is canonical.
+(def- rsa-tests () -> bool
+  (let* ((n (hx (cat "a45711a17ec8423b94e1087e210958c17bc20860778aead131ea4f768d878d91"
+                    "327a7fa2779b30da0e3939279f69645719c8b0b6818e993260459e959dad99de"
+                    "97c3df1b22b88b628c37f0198da9a84df69f6b85e827dfc2a448aa9ffb26e3eb"
+                    "f6d740f757370c2ec363c913a9d4bd6497e62e734560a58c196281f1b2f4c479"
+                    "b244232b0f7742c4e9b16545b20ae46d8c1fe554ca8c0024168994a2f9c3669f"
+                    "7e41bd74ed4d897126ad4a9c657da99c8c9a00ca7c162b3ce1d78ef8ed5a4270"
+                    "5c2ab3a663838d0f10b02889c8006cfa123fc6933ff39ada8066f5dcb2e519da"
+                    "e88a8d33296059cb0ae0233a2d788670a27114945ff090210c4ef10a9d3bd25f")))
+         (sig0 (hx (cat "914077fa7717e8285e24ad2b24869c420f2207ef52113078f45a67c8c70ce931"
+                       "5522fe85b3fed0bb9093f6176f1ea8b794b4be35a4d0d604934e9463a6bc5aa0"
+                       "377927f594f4960e72865de4f1c5f76851b59002c53b1f8941bd7e5114fb65d5"
+                       "1626380653d42735207cda982c99cc1596008c9b7b91c83bd65e5d0977858ab2"
+                       "104fedac6fdca44995f41a92868daf1a0aa19002aab1c669f0cbe9e4d51f532d"
+                       "18ee2935a90c72e0196831587452c62d558bf460fa3244bfa28a4aee45e69090"
+                       "1853331342c0b155f055f4792fc9030ee4e6ce93f69e5cda5602304e777e54d6"
+                       "999bf3d22bcd99eeb51e954bd78b4b4c92048fa6ed047226e7ee028d641f8bec")))
+         (sig1 (hx (cat "2dee7841961faecec9493b838d517bba556726766a0311f23203805296deaf99"
+                       "abc6a134853d9214e887bb9c6c4a212aaa0ab6ec2dd17681bd1bfefc31e1f287"
+                       "eb64da9162fd54c9f003db1a6c1f7c5d0dfa1ce582e06a71d38d5b9dfab75bce"
+                       "02eb36a2dd2f0895fe15de90622a5191fb16cf357a9227f0d4d440da889567b9"
+                       "c72617b6e1b81b641b4b510193667b3b5d577bd8a749c285b1b3f54c1e39ade8"
+                       "ec9953c2fa84b4f793d694df104616c94080f852e74c1a887def09c01ff02907"
+                       "662d575dcb29850dc53267c09f8a3c6e5f86cbb5f3100defd00eedba3a1b9653"
+                       "8412712bc6c6a162caf635c9a7af909cb556bb57f7fef2c44dcb1f8eb106a317")))
+         (sig2 (hx (cat "2828dc677e905bbaecf0632ae0c28b0be21a7581f4a9b1f379c6540d6f585440"
+                       "8d336b2e90d24d12e260f5b8fcc2ca6e3d14dc508a35e20bacd2e6def3b07728"
+                       "035278d0a128dc313b72e89858bc71e6134f4aa2bfc0544c4112bf43a87aa288"
+                       "34ce0869b900adbd94db8c12a1d67764093bb31f54f39c6461eea5b216433f7f"
+                       "c9d51cee32612f711f5990de7a6cfeff626c57c47861cdad7f81b924dd8a5946"
+                       "0690f00acfc1a8b42cf7bfcac5b0d4232a264ce4dc3f0843db6ce84197511366"
+                       "546366967c3f3a3428b093bffc70b9a2aa0f7d52e56963524312148b714f3a73"
+                       "982d98761510db1b16d7ead66bd32f92de44485643e8201a0836844f6b1ae24e")))
+         (sig3 (hx (cat "95076a3ebbe7ca46740d287f5e79d363d02751d2881c5e79925896f7c44dcc9f"
+                       "7f33b10a4be4fdde2d92ec139a19ec0dee0bd4b264d27e606cfb32c21dd9cf8e"
+                       "c58947b05d50eb2a6ca293e7c4eda7129e32513cdbd5fc97284860b16efefe45"
+                       "446045edb26ea96b6311cab70698ab3fdee5a3a0382a0039840d5e29c2f48263"
+                       "d6b747724d75b1b20f3f49d28241d11b9513875941110aaf4c326473829c08a3"
+                       "09dc431d220af8c8bf8f9c66a4f3f891a77bad404a0a3b8eb5ad3f83c4c7e391"
+                       "47c76364f30965cf159f6ab8a36527e65545b465449c42dd17eb49c02e130fde"
+                       "83bb3f290d2872a25ce1248bd60a1fabdcdc143ef2a1f4ae8b69574b695f72be"))))
+    (check "RSA PKCS#1 v1.5 valid" (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig0))
+    (check "RSA PKCS#1 v1.5 no separator" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig1)))
+    (check "RSA PKCS#1 v1.5 short padding and trailing garbage" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig2)))
+    (check "RSA PKCS#1 v1.5 trailing garbage" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig3)))))
+
+;; Report success only after all suites execute.
+(def main () -> str
+  (ed-tests)
+  (x-tests)
+  (aes-tests)
+  (chacha-tests)
+  (poly-tests)
+  (ecdsa-tests)
+  (der-tests)
+  (rsa-tests)
+  (kem-tests nil)
+  (kem-tests t)
+  "PASS Wycheproof-style / FIPS 203 adversarial vectors")
+
+(print (main))

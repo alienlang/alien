@@ -1,0 +1,31 @@
+{
+  "platform": "Android 15 Emulator (SDK 35, 720x1600 @ 320dpi, Material 3)",
+  "app": "AlienPic Editorial 10,000-Photo Journal (240 Unique Alien Photos + 12 Portraits: 60 FPS Scroll + Pinch + Heart + Live Light->Dark Hot Reload)",
+  "alien": {
+    "compile_ambc_ms": 0.03,
+    "device_apply_ms": 0.93,
+    "edit_to_patch_ms": 1.28,
+    "adb_push_broadcast_ms": 0.32,
+    "total_over_adb_ms": 1.28,
+    "scroll_frames": 106,
+    "scroll_p50_us": 452.5,
+    "scroll_max_us": 8456.0,
+    "gesture_frames": 171,
+    "gesture_p50_us": 277.0,
+    "gesture_max_us": 10259.0,
+    "ambc_bytes": 10800,
+    "state_preserved": true,
+    "tcp_push_ms": 0.32,
+    "amdp_delta_bytes": 104
+  },
+  "native": {
+    "javac_ms": 1760.5,
+    "d8_ms": 2086.1,
+    "apk_sign_ms": 1679.9,
+    "build_only_ms": 5526.5,
+    "adb_install_ms": 200.5,
+    "cold_launch_ms": 178.2,
+    "total_ms": 5905.2,
+    "state_preserved": false
+  }
+}

@@ -1,0 +1,508 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-lsp.aln -- Zero-dependency Alien language server (LSP 3.17, JSON-RPC 2.0 over stdio)
+;;;
+;;; Thin imperative shell over the pure lib/lsp.aln core (framing, JSON-RPC, indexing and every request):
+;;;   ./tools/scripts/alien-lsp.aln --oneshot-index FILE   index one file (plus compiler diagnostics) as JSON
+;;;   ./tools/scripts/alien-lsp.aln --replay FILE          answer framed messages read from FILE on stdout
+;;;   ./tools/scripts/alien-lsp.aln --self-test            pure, compiler, formatter and live stdio checks
+;;; alien-run gives the scripts it launches an empty stdin and buffers their stdout, so editors run the compiled
+;;; binary (`build/alien-run --build-only tools/scripts/alien-lsp.aln` prints its path) with no arguments or --stdio.
+;;; Pipe and terminal stdin are read in bounded chunks through /proc/<pid>/fd/0: one `dd` read(2) of at most 64 KiB,
+;;; or `head -c N` for the rest of a body whose header block is complete, so oversized header lines are rejected
+;;; without being buffered. Socket stdin falls back to line reads (a newline must follow each body, lines up to
+;;; 16 MiB); clients that spawn servers over socketpairs (VS Code, Neovim) should launch
+;;; `sh -c 'cat | exec "$0"' <binary>`.
+;;; Diagnostics come from the in-process reader and from `alien --json --emit-air` (an unsaved buffer is checked
+;;; as a copy in a private temporary directory); formatting runs alien-fmt. Exit codes: 0 after shutdown and exit,
+;;; 1 otherwise, 2 usage error.
+
+(import lsp :as lsp)
+(import path :as path)
+(import sh :as sh)
+
+;; Tools and process facts the shell needs: alien CLI, alien-fmt, head and dd paths ("" when missing), own pid, repo.
+(struct Env (alien str) (fmt str) (head str) (dd str) (pid str) (repo str))
+
+;; Loop state: server, private temporary directory ("" when unavailable), exit code (-1 while running) and the
+;; sequence number naming the next per-call scratch directory.
+(struct Run (srv lsp/Server) (tmp str) (code i64) (seq i64))
+
+;; Writes one framed message to stdout; false when stdout is gone.
+(def- emit ((body str)) -> bool (!io !try)
+  (let ((res (xa-try (lambda () (write-stdout (lsp/frame-encode body))))))
+    (eq (at res 0) 'ok)))
+
+;; Sends every message of a list.
+(def- send-all ((msgs (list str))) -> bool (!io !try)
+  (if (null msgs) t (progn (emit (car msgs)) (send-all (cdr msgs)))))
+
+;; Prints a diagnostic line to stderr.
+(def- warn ((msg str)) -> bool !io
+  (progn (print-err (cat "alien-lsp: " msg)) t))
+
+;; Error text of a failed xa-try result.
+(def- fail-text ((res any)) -> str
+  (str (at res 1)))
+
+;; sh/file-p that reports stat failures (ELOOP, EACCES) as false instead of raising.
+(def- file-ok ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sh/file-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; sh/dir-p that reports stat failures as false.
+(def- dir-ok ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sh/dir-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; sh/exec-p that reports stat failures as false.
+(def- exec-ok ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sh/exec-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; lstat record (size mtime mode is-dir) of p, or nil when absent or on any error.
+(def- lstat-safe ((p str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; stat record of p (following symlinks), or nil when absent or on any error.
+(def- stat-safe ((p str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; File-type bits (S_IFMT) of a stat record.
+(def- ftype ((st any)) -> i64
+  (fxand (nth 2 st) 61440))
+
+;; Absolute form of p, or "" when it cannot be computed.
+(def- abs-or-empty ((p str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sh/abs-path p)))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+
+;; True for an executable regular file.
+(def- exe-p ((p str)) -> bool (!fs-ro !try)
+  (and (> (len p) 0) (file-ok p) (exec-ok p)))
+
+;; First executable among candidate paths, or "".
+(def- first-exe ((xs (list str))) -> str (!fs-ro !try)
+  (cond
+    ((null xs) "")
+    ((exe-p (car xs)) (car xs))
+    (t (first-exe (cdr xs)))))
+
+;; Nearest ancestor of dir (inclusive) holding lib/lsp.aln, or "".
+(def- find-repo-up ((dir str)) -> str (!fs-ro !try)
+  (cond
+    ((or (null dir) (= (len dir) 0)) "")
+    ((file-ok (sh/path-join dir "lib/lsp.aln")) dir)
+    (t (let ((parent (sh/dirname dir))) (if (equal parent dir) "" (find-repo-up parent))))))
+
+;; Repository from a file path's directory, or "".
+(def- repo-from-file ((p str)) -> str (!fs-ro !try)
+  (if (or (null p) (= (len p) 0))
+    ""
+    (let ((ap (abs-or-empty p)))
+      (if (= (len ap) 0) "" (find-repo-up (sh/dirname ap))))))
+
+;; Environment value or "".
+(def- env-str ((m (map str str)) (k str)) -> str
+  (let ((v (get m k))) (if (stringp v) v "")))
+
+;; sh/which result or "" (lookup failures included).
+(def- which-or-empty ((name str)) -> str (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (sh/which name)))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+
+;; Discovers the repository, tools and own pid ($ALIEN_LSP_REPO, $ALIEN_SCRIPT_PATH, argv[0], then the cwd).
+(def- discover () -> Env (!io !fs-ro !exec !try)
+  (let* ((em (sh/getenv-many (list "ALIEN_LSP_REPO" "ALIEN_SCRIPT_PATH" "ALIEN_BIN" "ALIEN_FMT")))
+         (r0 (env-str em "ALIEN_LSP_REPO"))
+         (r1 (if (and (> (len r0) 0) (file-ok (sh/path-join r0 "lib/lsp.aln"))) r0 (repo-from-file (env-str em "ALIEN_SCRIPT_PATH"))))
+         (r2 (if (> (len r1) 0) r1 (repo-from-file (car (sys-argv)))))
+         (cwd (let ((r (xa-try (lambda () (sh/cwd))))) (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+         (repo
+           (cond
+             ((> (len r2) 0) r2)
+             ((= (len cwd) 0) "")
+             (t (find-repo-up cwd))))
+         (alien (first-exe (list (env-str em "ALIEN_BIN") (if (> (len repo) 0) (sh/path-join repo "build/alien") "") (which-or-empty "alien"))))
+         (fmt (first-exe (list (env-str em "ALIEN_FMT") (if (> (len alien) 0) (sh/path-join (sh/dirname alien) "alien-fmt") "")
+                               (if (> (len repo) 0) (sh/path-join repo "build/alien-fmt") "") (which-or-empty "alien-fmt"))))
+         (head (first-exe (list "/usr/bin/head" "/bin/head")))
+         (dd (first-exe (list "/usr/bin/dd" "/bin/dd")))
+         (pid (let ((r (xa-try (lambda () (sys-readlink "/proc/self"))))) (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) ""))))
+    (make-env alien fmt head dd pid repo)))
+
+;; Stdin kind from its mode bits: pipe, file, socket, tty or unknown.
+(def- stdin-kind () -> str (!fs-ro !try)
+  (let ((st (stat-safe "/proc/self/fd/0")))
+    (if (null st)
+      "unknown"
+      (let ((ft (ftype st)))
+        (cond
+          ((= ft 4096) "pipe")
+          ((= ft 32768) "file")
+          ((= ft 49152) "socket")
+          ((= ft 8192) "tty")
+          (t "unknown"))))))
+
+;; Next stdin chunk in chunk mode: exactly want body bytes with head -c once a header block is complete, else one
+;; read(2) of at most 64 KiB with dd (returns as soon as any input is available). nil at end of input.
+(def- read-chunk ((env Env) (want i64)) -> (? str) !exec
+  (let* ((src (cat "/proc/" (env-pid env) "/fd/0"))
+         (argv (if (> want 0)
+                 (list (env-head env) "-c" (str want) src)
+                 (list (env-dd env) (cat "if=" src) "bs=65536" "count=1" "status=none")))
+         (res (sys-exec argv ""))
+         (out (nth 1 res)))
+    (if (and (= (nth 0 res) 0) (> (len out) 0)) out nil)))
+
+;; Private temporary directory of this session ("" when creation fails).
+(def- make-tmp () -> str (!exec !try)
+  (let ((r (xa-try (lambda () (sh/mktemp-dir "alien-lsp")))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+
+;; Fresh per-call scratch directory under the session directory ("" on failure), so a copy written for one check
+;; or format run can never be imported by a later run.
+(def- call-dir ((run Run)) -> str (!fs !try)
+  (if (= (len (run-tmp run)) 0)
+    ""
+    (let* ((d (sh/path-join (run-tmp run) (cat "c" (str (run-seq run)))))
+           (r (xa-try (lambda () (sys-mkdir d)))))
+      (if (and (eq (at r 0) 'ok) (dir-ok d)) d ""))))
+
+;; Removes a scratch directory, never raising.
+(def- drop-dir ((d str)) -> bool (!fs-ro !exec !try)
+  (if (= (len d) 0)
+    t
+    (let ((r (xa-try (lambda () (sh/rm-rf d)))))
+      (eq (at r 0) 'ok))))
+
+;; Run with the scratch sequence advanced.
+(def- next-seq ((run Run)) -> Run
+  (make-run (run-srv run) (run-tmp run) (run-code run) (+ (run-seq run) 1)))
+
+;; Run with a new server state.
+(def- with-srv ((run Run) (srv lsp/Server)) -> Run
+  (make-run srv (run-tmp run) (run-code run) (run-seq run)))
+
+;; Safe file name for a temporary copy: the document's base name when it is a plain .aln name.
+(def- copy-name ((p str)) -> str
+  (let ((b (if (> (len p) 0) (sh/basename p) "")))
+    (if (and (> (len b) 4) (equal (sub b (- (len b) 4) (len b)) ".aln") (lsp/module-rel-path (sub b 0 (- (len b) 4))))
+      b
+      "buffer.aln")))
+
+;; True when the document's regular file on disk holds exactly text (FIFOs, devices and size mismatches are never read).
+(def- same-on-disk ((p str) (text str)) -> bool (!fs-ro !try)
+  (let ((st (if (> (len p) 0) (stat-safe p) nil)))
+    (and (not (null st)) (= (ftype st) 32768) (= (nth 0 st) (len text)) (equal (sh/read-file-or p nil) text))))
+
+;; Runs the compiler check of a document: its own file when the buffer matches disk, else a copy in a fresh scratch
+;; directory that is removed as soon as the check ends.
+(def- run-check ((env Env) (run Run) (uri str) (ver i64) (p str) (text str)) -> Run (!io !fs !exec !try)
+  (let* ((disk (same-on-disk p text))
+         (dir (if disk "" (call-dir run)))
+         (file (cond (disk p) ((> (len dir) 0) (sh/path-join dir (copy-name p))) (t "")))
+         (wrote (or disk (and (> (len file) 0) (sh/write-atomic file text 384))))
+         (srv (run-srv run))
+         (res (if (and wrote (> (len (env-alien env)) 0))
+                (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) (lsp/server-lib srv) file (lsp/server-strict srv) (lsp/server-caps srv)) "")
+                nil))
+         (_d (drop-dir dir)))
+    (if (null res)
+      (next-seq run)
+      (let ((o (lsp/server-check-done srv uri ver (not disk) (at res 0) (at res 1) (at res 2))))
+        (send-all (lsp/out-msgs o))
+        (with-srv (next-seq run) (lsp/out-srv o))))))
+
+;; Answers a deferred formatting request by running alien-fmt on a copy in a fresh scratch directory.
+(def- run-format ((env Env) (run Run) (id lsp/Json) (uri str) (ver i64) (text str)) -> Run (!io !fs !exec !try)
+  (let* ((dir (call-dir run))
+         (file (if (> (len dir) 0) (sh/path-join dir "format.aln") ""))
+         (ok (and (> (len (env-fmt env)) 0) (> (len file) 0) (sh/write-atomic file text 384)))
+         (res (if ok (sh/exec-timeout 60 nil (lsp/fmt-argv (env-fmt env) file) "") nil))
+         (_d (drop-dir dir)))
+    (cond
+      ((= (len (env-fmt env)) 0) (progn (emit (lsp/error-response id -32803 "alien-fmt not found")) (next-seq run)))
+      ((null res) (progn (emit (lsp/error-response id -32803 "cannot write a temporary copy for alien-fmt")) (next-seq run)))
+      (t
+       (let ((o (lsp/server-format-done (run-srv run) id uri ver (at res 0) (at res 1) (at res 2))))
+         (send-all (lsp/out-msgs o))
+         (with-srv (next-seq run) (lsp/out-srv o)))))))
+
+;; Largest module or documentation file the server reads (16 MiB).
+(def- max-file-bytes () -> i64 16777216)
+
+;; True when every prefix of absolute directory root exists as a real directory (no symlinks, as the compiler's
+;; module search requires).
+(def- root-ok-p ((cur str) (segs (list str))) -> bool (!fs-ro !try)
+  (if (null segs)
+    t
+    (let* ((next (cat cur "/" (car segs)))
+           (st (lstat-safe next)))
+      (and (not (null st)) (= (ftype st) 16384) (root-ok-p next (cdr segs))))))
+
+;; Walks rel's segments under cur with lstat: ok path, missing, or refused (symlink or a non-regular leaf);
+;; the leaf must be a regular file of at most 16 MiB.
+(def- probe-segs ((cur str) (segs (list str))) -> (pair sym str) (!fs-ro !try)
+  (if (null segs)
+    (cons 'missing "")
+    (let* ((next (sh/path-join cur (car segs)))
+           (st (lstat-safe next)))
+      (cond
+        ((null st) (cons 'missing ""))
+        ((= (ftype st) 40960) (cons 'refused next))
+        ((null (cdr segs))
+         (if (and (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes))) (cons 'ok next) (cons 'refused next)))
+        ((= (ftype st) 16384) (probe-segs next (cdr segs)))
+        (t (cons 'missing ""))))))
+
+;; Probes module file rel under an absolute root, mirroring the compiler's symlink-refusing module search.
+(def- probe-module ((root str) (rel str)) -> (pair sym str) (!fs-ro !try)
+  (cond
+    ((or (= (len root) 0) (not (= (byte root 0) 47))) (cons 'missing ""))
+    ((not (root-ok-p "" (path/split-segments root))) (cons 'refused root))
+    (t (probe-segs root (path/split-segments rel)))))
+
+;; Loads an imported module from the importing document's directory, then the library dir (a refused path stops
+;; the search like the compiler's).
+(def- run-load ((run Run) (m str) (rel str) (dir str)) -> Run (!fs-ro !try)
+  (let* ((srv (run-srv run))
+         (lib (lsp/server-lib srv))
+         (p1 (probe-module dir rel))
+         (p2 (if (eq (car p1) 'missing) (probe-module lib rel) p1))
+         (text (if (eq (car p2) 'ok) (sh/read-file-or (cdr p2) nil) nil)))
+    (with-srv run (if (and (stringp text) (<= (len text) (max-file-bytes)))
+                    (lsp/server-add-module srv m (cdr p2) text)
+                    (lsp/server-missing-module srv m)))))
+
+;; Runs one command under a fault boundary: a failed load marks the module missing, a failed formatting run is
+;; answered with an error, a failed check is logged.
+(def- run-cmd ((env Env) (run Run) (cmd lsp/Cmd)) -> Run (!io !fs !exec !try)
+  (let ((res (xa-try (lambda ()
+                       (match cmd
+                         ((lsp/CLoad m rel dir) (run-load run m rel dir))
+                         ((lsp/CCheck uri ver p text) (run-check env run uri ver p text))
+                         ((lsp/CFmt id uri ver text) (run-format env run id uri ver text))
+                         ((lsp/CExit code) (make-run (run-srv run) (run-tmp run) code (run-seq run))))))))
+    (if (eq (at res 0) 'ok)
+      (at res 1)
+      (progn
+        (warn (cat "command failed: " (fail-text res)))
+        (match cmd
+          ((lsp/CLoad m _ _) (with-srv run (lsp/server-missing-module (run-srv run) m)))
+          ((lsp/CFmt id _ _ _) (progn (emit (lsp/error-response id -32803 (cat "formatting failed: " (fail-text res)))) run))
+          (_ run))))))
+
+;; Executes shell commands in order; an exit command ends the session with its status.
+(def- run-cmds ((env Env) (run Run) (cmds (list lsp/Cmd))) -> Run (!io !fs !exec !try)
+  (if (or (null cmds) (>= (run-code run) 0)) run (run-cmds env (run-cmd env run (car cmds)) (cdr cmds))))
+
+;; Library dir after initialize: the libDir option, the workspace lib/, then the repository lib/ ("" if none).
+(def- pick-lib ((env Env) (srv lsp/Server)) -> str (!fs-ro !try)
+  (let ((opt (lsp/server-lib-opt srv))
+        (root (lsp/server-root srv)))
+    (cond
+      ((and (> (len opt) 0) (dir-ok opt)) opt)
+      ((and (> (len root) 0) (file-ok (sh/path-join root "lib/macros.aln"))) (sh/path-join root "lib"))
+      ((> (len (env-repo env)) 0) (sh/path-join (env-repo env) "lib"))
+      (t ""))))
+
+;; Text of a regular, non-symlink file of at most 16 MiB, or nil.
+(def- read-capped ((p str)) -> (? str) (!fs-ro !try)
+  (let ((st (if (> (len p) 0) (lstat-safe p) nil)))
+    (if (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes))) (sh/read-file-or p nil) nil)))
+
+;; After initialize: resolves the library dir and loads docs/api-reference.md for builtin hover and completion.
+(def- after-init ((env Env) (srv lsp/Server)) -> lsp/Server (!fs-ro !try)
+  (let* ((s1 (lsp/server-with-lib srv (pick-lib env srv)))
+         (root (lsp/server-root srv))
+         (t1 (if (> (len root) 0) (read-capped (sh/path-join root "docs/api-reference.md")) nil))
+         (text (if (and (null t1) (> (len (env-repo env)) 0)) (read-capped (sh/path-join (env-repo env) "docs/api-reference.md")) t1)))
+    (if (stringp text) (lsp/server-with-api-docs s1 text) s1)))
+
+;; Request id of a body for an internal-error reply (null when even that fails).
+(def- safe-id ((body str)) -> lsp/Json !try
+  (let ((r (xa-try (lambda () (lsp/request-id body)))))
+    (if (eq (at r 0) 'ok) (at r 1) (lsp/JNull))))
+
+;; Handles one message body: the pure step under a fault boundary, then its messages and commands; initialization
+;; follow-up and every command run under their own fault boundaries.
+(def- process ((env Env) (run Run) (body str)) -> Run (!io !fs !exec !try)
+  (let* ((srv (run-srv run))
+         (res (xa-try (lambda () (lsp/server-handle srv body)))))
+    (if (not (eq (at res 0) 'ok))
+      (progn
+        (emit (lsp/error-response (safe-id body) -32603 (cat "Internal error: " (fail-text res))))
+        run)
+      (let* ((o (at res 1))
+             (srv2 (lsp/out-srv o))
+             (ai (if (and (= (lsp/server-state srv) 0) (= (lsp/server-state srv2) 1)) (xa-try (lambda () (after-init env srv2))) nil))
+             (srv3 (cond
+                     ((null ai) srv2)
+                     ((eq (at ai 0) 'ok) (at ai 1))
+                     (t (progn (warn (cat "initialization follow-up failed: " (fail-text ai))) srv2)))))
+        (send-all (lsp/out-msgs o))
+        (run-cmds env (with-srv run srv3) (lsp/out-cmds o))))))
+
+;; Status when input ends without an exit notification.
+(def- eof-code () -> i64 1)
+
+;; Framer loop; more input comes from read-chunk (mode chunk), read-line (mode line), or nowhere (mode done).
+(def- serve-loop ((env Env) (run Run) (fr lsp/Framer) (mode str)) -> Run (!io !fs !exec !try)
+  (match (lsp/framer-next fr)
+    ((lsp/FMsg body fr2)
+     (let ((run2 (process env run body)))
+       (if (>= (run-code run2) 0) run2 (serve-loop env run2 fr2 mode))))
+    ((lsp/FBad m fr2)
+     (progn
+       (emit (lsp/error-response (lsp/JNull) -32700 (cat "Parse error: " m)))
+       (serve-loop env run fr2 mode)))
+    ((lsp/FNeed fr2)
+     (let ((more (cond
+                   ((equal mode "chunk") (read-chunk env (lsp/framer-wanted fr2)))
+                   ((equal mode "line") (let ((l (read-line))) (if (null l) nil (cat l "\n"))))
+                   (t nil))))
+       (if (null more)
+         (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run))
+         (serve-loop env run (lsp/framer-feed fr2 more) mode))))))
+
+;; Removes the session's temporary directory.
+(def- cleanup ((tmp str)) -> bool (!fs-ro !exec !try)
+  (drop-dir tmp))
+
+;; Runs a session from framed input (text, or stdin when text is nil). Pipes and terminals are read in bounded
+;; chunks (at most 64 KiB per read, exact body reads), so no header line is ever buffered whole. The private
+;; temporary directory is made up front and removed on every exit path.
+(def- serve ((env Env) (text (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((kind (if (stringp text) "text" (stdin-kind)))
+         (proc-ok (and (> (len (env-pid env)) 0) (not (null (stat-safe (cat "/proc/" (env-pid env) "/fd/0"))))))
+         (chunk-ok (and (or (equal kind "pipe") (equal kind "tty")) (> (len (env-head env)) 0) (> (len (env-dd env)) 0) proc-ok))
+         (tmp (make-tmp))
+         (run0 (make-run (lsp/server-new) tmp -1 0))
+         (_w (cond
+               ((equal kind "socket")
+                (warn "stdin is a socket: line reads need a newline after each body; launch through `sh -c 'cat | exec \"$0\"' <binary>`"))
+               ((and (or (equal kind "pipe") (equal kind "tty")) (not chunk-ok)) (warn "dd, head or /proc/<pid>/fd/0 unavailable: falling back to line reads"))
+               (t nil)))
+         (res (xa-try (lambda ()
+                        (cond
+                          ((stringp text) (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) text) "done"))
+                          (chunk-ok (serve-loop env run0 (lsp/framer-new) "chunk"))
+                          ((equal kind "file") (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) (read-file "/proc/self/fd/0")) "done"))
+                          (t (serve-loop env run0 (lsp/framer-new) "line"))))))
+         (_c (cleanup tmp)))
+    (if (eq (at res 0) 'ok)
+      (run-code (at res 1))
+      (progn
+        (warn (cat "fatal: " (fail-text res)))
+        1))))
+
+;; --oneshot-index: the index summary plus compiler diagnostics of one file, as one JSON object.
+(def- oneshot ((env Env) (p str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((text (sh/read-file-or p nil)))
+    (if (not (stringp text))
+      (progn (warn (cat "cannot read " p)) 1)
+      (let* ((ap (let ((a (abs-or-empty p))) (if (> (len a) 0) a p)))
+             (lib (if (> (len (env-repo env)) 0) (sh/path-join (env-repo env) "lib") ""))
+             (res (if (> (len (env-alien env)) 0)
+                    (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) lib ap nil "") "")
+                    (vec 0 "" "")))
+             (diags (lsp/compiler-diag-json text nil (at res 0) (at res 1) (at res 2))))
+        (print (cat "{\"index\":" (lsp/oneshot-json (lsp/path-to-uri ap) text) ",\"diagnostics\":" diags "}"))
+        0))))
+
+;; Usage text.
+(def- usage () -> str
+  "Usage: alien-lsp.aln [--stdio | --replay FILE | --oneshot-index FILE | --self-test | --help]
+  (no option), --stdio     serve LSP over stdin/stdout (run the compiled binary: alien-run --build-only prints it)
+  --replay FILE            answer the framed JSON-RPC messages stored in FILE on stdout
+  --oneshot-index FILE     print the symbol index and compiler diagnostics of FILE as JSON
+  --self-test              run the built-in pure, compiler, formatter and live stdio checks
+Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with lib/ and docs/)")
+
+;; ---------------------------------------------------------------------------
+;; Self-test
+;; ---------------------------------------------------------------------------
+
+;; Records one check result as (pass . fail) and prints its line.
+(def- check ((tally (pair i64 i64)) (ok bool) (label str) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (cons (+ (car tally) 1) (cdr tally)))
+    (progn (print (cat "[FAIL] " label ": " detail)) (cons (car tally) (+ (cdr tally) 1)))))
+
+;; Smaller of two integers.
+(def- min2 ((a i64) (b i64)) -> i64
+  (if (< a b) a b))
+
+;; True when needle occurs in hay.
+(def- contains ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Framed request text.
+(def- req ((id i64) (method str) (params str)) -> str
+  (lsp/frame-encode (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id) ",\"method\":\"" method "\",\"params\":" params "}")))
+
+;; Framed notification text.
+(def- note ((method str) (params str)) -> str
+  (lsp/frame-encode (cat "{\"jsonrpc\":\"2.0\",\"method\":\"" method "\",\"params\":" params "}")))
+
+;; A demo session: initialize, open a buggy document, query it, format, shut down and exit.
+(def- demo-session ((uri str) (text str)) -> str
+  (let ((td (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "}"))
+        (pos (lambda ((l i64) (c i64)) -> str
+               (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"position\":{\"line\":" (str l) ",\"character\":" (str c) "}}"))))
+    (cat (req 1 "initialize" "{\"capabilities\":{},\"rootUri\":null}")
+         (note "initialized" "{}")
+         (note "textDocument/didOpen" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) ",\"languageId\":\"alien\",\"version\":1,\"text\":" (lsp/json-quote text) "}}"))
+         (req 2 "textDocument/documentSymbol" (cat td "}"))
+         (req 3 "textDocument/hover" (funcall pos 4 21))
+         (req 4 "textDocument/definition" (funcall pos 4 21))
+         (req 5 "textDocument/completion" (funcall pos 4 22))
+         (req 6 "textDocument/formatting" (cat td ",\"options\":{\"tabSize\":2,\"insertSpaces\":true}}"))
+         (req 7 "shutdown" "null")
+         (note "exit" "{}"))))
+
+;; Demo document with a type error in f and nested lets that alien-fmt rewrites.
+(def- demo-text () -> str
+  ";; Returns x.\n(def f ((x i64)) -> str\n  x)\n(def g ((x i64)) -> i64 (let ((y (+ x 1))) (let ((z (* y 2))) z)))\n(def main () -> str (f 21))\n")
+
+;; Live stdio session against this binary: exit status, published compiler diagnostic and formatting edit.
+(def- live-checks ((env Env) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let ((bin (abs-or-empty (car (sys-argv)))))
+    (if (= (len (env-alien env)) 0)
+      (progn (print "[SKIP] live stdio session: alien CLI not found") tally)
+      (let* ((res (sh/exec-timeout 120 nil (list bin "--stdio") (demo-session "file:///tmp/alien-lsp-demo.aln" (demo-text))))
+             (out (at res 1))
+             (cut (sub out 0 (min2 400 (len out))))
+             (t1 (check tally (and (= (at res 0) 0) (contains out "\"id\":7,\"result\":null"))
+                        "live stdio session exits 0 after shutdown" (cat "rc=" (str (at res 0)) " stderr=" (at res 2) " stdout=" cut)))
+             (t2 (check t1 (contains out "return expected str") "live stdio session: compiler diagnostic published" cut)))
+        (if (= (len (env-fmt env)) 0)
+          (progn (print "[SKIP] live stdio formatting: alien-fmt not found") t2)
+          (check t2 (contains out "\"id\":6,\"result\":[{\"range\"") "live stdio session: formatting edit" cut))))))
+
+;; Self-test entry: pure session, then a live stdio session (compiler diagnostics, formatting) against this binary.
+(def- self-test ((env Env)) -> i64 (!io !fs !exec !try)
+  (let* ((o (lsp/session-run (lsp/server-new) (demo-session "file:///tmp/alien-lsp-demo.aln" (demo-text))))
+         (all (string-join (lsp/out-msgs o) "\n"))
+         (t1 (check (cons 0 0) (and (contains all "\"positionEncoding\":\"utf-16\"") (contains all "\"name\":\"main\""))
+                    "pure session: initialize + documentSymbol" (sub all 0 (min2 300 (len all)))))
+         (t2 (check t1 (contains all "Returns x.") "pure session: hover shows the docblock" ""))
+         (t3 (check t2 (contains all "\"id\":7,\"result\":null") "pure session: shutdown" ""))
+         (t4 (live-checks env t3)))
+    (print (cat "alien-lsp self-test: " (str (car t4)) " passed, " (str (cdr t4)) " failed"))
+    (if (= (cdr t4) 0) 0 1)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal (car args) "--stdio")) (serve (discover) nil))
+      ((or (equal (car args) "--help") (equal (car args) "-h")) (progn (print (usage)) 0))
+      ((and (equal (car args) "--replay") (pairp (cdr args)))
+       (let ((text (sh/read-file-or (cadr args) nil)))
+         (if (stringp text) (serve (discover) text) (progn (warn (cat "cannot read " (cadr args))) 1))))
+      ((and (equal (car args) "--oneshot-index") (pairp (cdr args))) (oneshot (discover) (cadr args)))
+      ((equal (car args) "--self-test") (self-test (discover)))
+      (t (progn (print-err (usage)) 2)))))

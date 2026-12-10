@@ -1,0 +1,141 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienfs_wasm_test.aln -- AlienFS 3-Profile Deployment & Wasm32 Persistence E2E Driver
+;;;
+;;; Verifies:
+;;;   1. T3-Wasm (`examples/alien_os/fs_wasm.aln`): compiles cleanly to wasm32-web
+;;;      (`--target wasm32-web --lib -O2 --wasm-compact --wasm-strip --caps ffi`), validates Wasm 1.0
+;;;      magic and gzipped footprint (<= 560 KiB), and compiles cleanly as native x86-64 `--lib`.
+;;;   2. Node v24 Wasm32 Persistence Bridge (`examples/alien_os/web_fs_persist.mjs`):
+;;;      `node --check` syntax verification and `--self-test` E2E run (verifying `imports=0`,
+;;;      crash-atomic OPFS A/B & IDB negative paths, HWM compatRead taint propagation, UAF/double-free
+;;;      protection, kernel monotonic clock_ms, explicit caller_dom, cold boot_id monotonicity,
+;;;      and Section 3.1 safe-integer [0, 2^52 - 1] + non-string negative checks).
+;;;   3. T2 (`examples/alien_os/smp_net_x64/server_fs.aln`): compiles `--caps none -O2` to native
+;;;      x86-64 ELF and exits 0.
+;;;   4. T3-HW (`examples/alien_os/unified_x64/desktop_fs.aln`): compiles `--caps none -O2` to
+;;;      native x86-64 ELF and exits 0.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate repository root containing `Makefile` and `lib/os_access.aln`.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/file-p (sh/path-join dir "lib/os_access.aln")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Print diagnostic on failure and return updated boolean status.
+(def- chk ((ok bool) (msg str) (acc bool)) -> bool !io
+  (if ok acc (progn (print-err (cat "[FAIL] alienfs_wasm_test: " msg)) nil)))
+
+;; Verify Wasm 1.0 binary magic header (`\0asm\x01\x00\x00\x00`).
+(def- wasm-magic-ok-p ((b str)) -> bool
+  (and (fx>= (len b) 8)
+       (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+       (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)))
+
+;; Measure gzipped byte size of `path` via `gzip -c -9`, returning -1 when `gzip` is absent.
+(def- gzip-size ((path str)) -> i64 (!fs-ro !exec)
+  (let ((gz (sh/which "gzip")))
+    (if (null gz)
+      -1
+      (let ((r (sh/exec-cmd (list "sh" "-c" "gzip -c -9 \"$1\" | wc -c" "--" path) "")))
+        (if (fx= (at r 0) 0)
+          (let ((n (string-to-number (s/trim (at r 1)))))
+            (if (fixnump n) n -1))
+          -1)))))
+
+;; Compile `fs_wasm.aln` to Wasm32 and native `.o`, validate footprint, and run Node v24 E2E persistence checks.
+(def- test-t3-wasm-and-node ((alien-bin str) (root str) (tdir str)) -> (pair bool i64) (!io !fs-ro !exec)
+  (let* ((lib-dir (sh/path-join root "lib"))
+         (src (sh/path-join root "examples/alien_os/fs_wasm.aln"))
+         (mjs (sh/path-join root "examples/alien_os/web_fs_persist.mjs"))
+         (wasm-out (sh/path-join tdir "fs_wasm.wasm"))
+         (obj-out (sh/path-join tdir "fs_wasm.o"))
+         (r-w (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                                 "--wasm-strip" "--caps" "ffi" "--lib-dir" lib-dir
+                                 "--file" src "--out-obj" wasm-out) ""))
+         (r-o (sh/exec-cmd (list alien-bin "--lib" "--caps" "ffi" "--lib-dir" lib-dir
+                                 "--file" src "--out-obj" obj-out) ""))
+         (ok (chk (fx= (at r-w 0) 0) (cat "fs_wasm.aln wasm32 build failed: " (at r-w 2)) t))
+         (ok (chk (fx= (at r-o 0) 0) (cat "fs_wasm.aln native --lib build failed: " (at r-o 2)) ok)))
+    (if (not ok)
+      (cons nil 0)
+      (let* ((wb (read-file wasm-out))
+             (raw-b (len wb))
+             (gz-b (gzip-size wasm-out))
+             (skips (if (fx< gz-b 0) 1 0))
+             (_gz-sk (if (fx< gz-b 0) (print "[SKIP] fs_wasm gzip size check: gzip not found") nil))
+             (ok (chk (wasm-magic-ok-p wb) "fs_wasm.wasm invalid Wasm 1.0 header" ok))
+             (ok (chk (or (fx< gz-b 0) (and (fx> gz-b 0) (fx<= gz-b 573440)))
+                      (cat "fs_wasm.wasm gzipped size out of bounds (> 560 KiB): " (str gz-b)) ok))
+             (_p1 (if ok
+                    (print (cat "[PASS] T3-Wasm fs_wasm.aln: wasm_raw=" (str raw-b)
+                                "B wasm_gz=" (if (fx>= gz-b 0) (cat (str gz-b) "B") "SKIP")
+                                " native_obj=ok"))
+                    nil))
+             (node-bin (sh/which "node")))
+        (if (null node-bin)
+          (progn
+            (print "[SKIP] web_fs_persist.mjs E2E self-test: node not found")
+            (cons ok (fx+ skips 1)))
+          (let* ((rc-chk (sh/exec-cmd (list node-bin "--check" mjs) ""))
+                 (rc-e2e (sh/exec-cmd (list node-bin mjs "--self-test" wasm-out) ""))
+                 (ok (chk (fx= (at rc-chk 0) 0) (cat "node --check failed: " (at rc-chk 2)) ok))
+                 (ok (chk (and (fx= (at rc-e2e 0) 0)
+                               (s/contains (at rc-e2e 1) "[PASS]")
+                               (s/contains (at rc-e2e 1) "imports=0"))
+                          (cat "web_fs_persist --self-test failed (or missing imports=0): "
+                               (at rc-e2e 1) (at rc-e2e 2)) ok)))
+            (if ok (print (s/trim (at rc-e2e 1))) nil)
+            (cons ok skips)))))))
+
+;; Compile one native `--caps none -O2` deployment root to `out-elf` and execute it, expecting exit 0.
+(def- test-native-root ((alien-bin str) (root str) (tag str) (rel-src str) (out-elf str)) -> bool (!io !fs-ro !exec)
+  (let* ((lib-dir (sh/path-join root "lib"))
+         (src (sh/path-join root rel-src))
+         (rb (sh/exec-cmd (list alien-bin "--caps" "none" "-O2" "--lib-dir" lib-dir
+                                "--file" src "--out-elf" out-elf) "")))
+    (if (not (fx= (at rb 0) 0))
+      (chk nil (cat tag " compile failed: " (at rb 2)) t)
+      (let ((rx (sh/exec-cmd (list out-elf) "")))
+        (if (not (fx= (at rx 0) 0))
+          (chk nil (cat tag " exec exited " (str (at rx 0)) ": " (at rx 2)) t)
+          (progn
+            (print (cat "[PASS] " tag ": compiled --caps none -O2 and executed exit 0"))
+            t))))))
+
+;; Entry point: verify T3-Wasm + Node v24 persistence E2E, T2 server-hw, and T3-HW desktop-hw roots.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((root (find-root (sys-getcwd))))
+    (if (null root)
+      (progn (print-err "[FAIL] alienfs_wasm_test: could not locate repository root") 1)
+      (let ((alien-bin (sh/path-join root "build/alien")))
+        (if (not (sh/file-p alien-bin))
+          (progn (print-err (cat "[FAIL] alienfs_wasm_test: missing " alien-bin)) 1)
+          (sh/with-temp-dir "alienfs-wasm-test"
+            (lambda ((tdir str)) -> i64
+              (let* ((rw (test-t3-wasm-and-node alien-bin root tdir))
+                     (ok1 (car rw))
+                     (skips (cdr rw))
+                     (ok2 (test-native-root alien-bin root "T2(server-hw)"
+                            "examples/alien_os/smp_net_x64/server_fs.aln"
+                            (sh/path-join tdir "t2_srv_fs")))
+                     (ok3 (test-native-root alien-bin root "T3-HW(desktop-hw)"
+                            "examples/alien_os/unified_x64/desktop_fs.aln"
+                            (sh/path-join tdir "t3_hw_fs")))
+                     (all-ok (and ok1 ok2 ok3)))
+                (cond
+                  ((not all-ok) 1)
+                  ((fx> skips 0)
+                   (progn
+                     (print (cat "[PASSED-WITH-SKIPS] run_alienfs_wasm_test (skips=" (str skips) ")"))
+                     0))
+                  (t
+                   (progn
+                     (print "[PASS] run_alienfs_wasm_test: all 3 deployment roots + Node v24 Wasm32 persistence E2E passed")
+                     0)))))))))))

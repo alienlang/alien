@@ -1,0 +1,9 @@
+[package]
+name = "exp-xlang-codec-reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zstd = { version = "=0.13.3", default-features = false }
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "frame", "checked-decode", "safe-decode"] }

@@ -1,0 +1,200 @@
+;;; xa_render.aln -- 100% Pure-by-Default Native Alien Code-Review Syntax Renderer
+;;;
+;;; Projects any Alien .aln file into clean, idiomatic, human-readable:
+;;;   - Python 3 (py)
+;;;   - JavaScript (js)
+;;;   - TypeScript (ts)
+;;;   - Rust-style (rust)
+;;;   - Go (go)
+;;;   - Erlang (erl)
+;;;   - C++20 (cpp)
+;;;   - Swift (swift)
+;;;   - Kotlin (kotlin / kt)
+;;;   - Compact Alien (compact)
+;;;
+;;; Pure-by-default compliant: ZERO defvar, ZERO setq, ZERO while, 100% tail-recursive loops.
+;;; Disjoint xar-* helper namespace + exported (xa-cli-main) returning 0 on ok / 1 on error.
+;;;
+;;; Top-level driver.  The renderer body lives in the `tools/render/xa_render_*.aln` shards,
+;;; which the Makefile concatenates in `RENDER_MODULES` order, with this driver last,
+;;; into the gitignored `build/xa_render_all.aln` compiled to `build/alien-render`.
+
+;;; ============================================================================
+;;; Section 10: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
+;;; ============================================================================
+
+;; Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
+(def xar-print-help () !io
+  (progn
+    (print "Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer")
+    (print "")
+    (print "Usage: alien-render [options] [<in.aln>]")
+    (print "  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)")
+    (print "  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)")
+    (print "  --out <out-file>     Output file path (default: stdout)")
+    (print "  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs")
+    (print "  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)")
+    (print "  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite")
+    (print "  --help, -h           Show this help message")
+    0))
+
+;; Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
+;; `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
+(def xar-norm-lang (raw)
+  (let ((low (string-downcase raw)))
+    (cond
+      ((xar-str-eq2 low "py" "python") "py")
+      ((xar-str-eq2 low "js" "javascript") "js")
+      ((xar-str-eq2 low "ts" "typescript") "ts")
+      ((xar-str-eq2 low "rust" "rs") "rust")
+      ((xar-str-eq2 low "go" "golang") "go")
+      ((xar-str-eq2 low "erl" "erlang") "erl")
+      ((or (equal low "cpp") (equal low "c++") (equal low "cxx")) "cpp")
+      ((equal low "swift") "swift")
+      ((xar-str-eq2 low "kotlin" "kt") "kotlin")
+      ((xar-str-eq2 low "compact" "alien") "compact")
+      (t nil))))
+
+;; Return the default CLI options map (`--lang py`).
+(def xar-default-opts ()
+  (put (map) "lang" "py"))
+
+;; Consume a required string argument following a CLI flag or return a missing-value error.
+(def xar-take-str ((flag str) (rest xar-StrList) (opts map) (key str)) -> xar-ParseRes
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (xar-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Tail-recursive CLI argument parser supporting flags, `--` end-of-options, and a single positional
+;; input path.
+(def xar-parse-args-loop ((args xar-StrList) (opts map)) -> xar-ParseRes
+  (if (null args)
+    (cons t opts)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((xar-str-eq2 a "--help" "-h")
+         (xar-parse-args-loop rest (put opts "help" t)))
+        ((equal a "--file")
+         (xar-take-str a rest opts "file"))
+        ((equal a "--lang")
+         (if (null rest)
+           (cons nil "missing value for --lang")
+           (let ((nl (xar-norm-lang (car rest))))
+             (if (null nl)
+               (cons nil (cat "unsupported --lang: " (car rest)))
+               (xar-parse-args-loop (cdr rest) (put opts "lang" nl))))))
+        ((equal a "--out")
+         (xar-take-str a rest opts "out"))
+        ((equal a "--annotate")
+         (xar-parse-args-loop rest (put opts "annotate" t)))
+        ((equal a "--stats")
+         (xar-parse-args-loop rest (put opts "stats" t)))
+        ((equal a "--self-test")
+         (xar-parse-args-loop rest (put opts "self-test" t)))
+        ((equal a "--")
+         (cond
+           ((null rest) (cons t opts))
+           ((and (null (cdr rest)) (null (get opts "file")))
+            (cons t (put opts "file" (car rest))))
+           (t (cons nil "unexpected extra positional arguments after --"))))
+        ((and (fx> (len a) 0) (fx= (at a 0) 45))
+         (cons nil (cat "unknown option: " a)))
+        (t
+         (if (null (get opts "file"))
+           (xar-parse-args-loop rest (put opts "file" a))
+           (cons nil (cat "unexpected positional argument: " a))))))))
+
+;; Format the single-line `RENDER lang=... defuns=... structs=... effectful=... lines=... ms=...`
+;; summary for `--stats`.
+(def xar-format-stats ((lang str) (df i64) (st i64) (ef i64) (lines i64) (ms i64)) -> str
+  (cat
+    "RENDER lang=" lang
+    " defuns=" (str df)
+    " structs=" (str st)
+    " effectful=" (str ef)
+    " lines=" (str lines)
+    " ms=" (str ms)))
+
+;; Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
+;; catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
+(def xar-run-render-file ((opts map)) -> i64 (!io !fs !try)
+  (let ((in-path (get opts "file")))
+    (cond
+      ((null in-path)
+       (xar-err "missing --file <in.aln> or <in.aln> (use --help for usage)"))
+      ((not (xar-regular-file-p in-path))
+       (xar-err (cat "input file not found: " in-path)))
+      (t
+       (let* ((t0 (sys-time-ns))
+              (src (read-file in-path))
+              (pres (xar-parse-lisp src)))
+         (if (null (car pres))
+           (xar-err (cat "parse error in " in-path ": " (cdr pres)))
+           (let* ((lang (get-or opts "lang" "py"))
+                  (out-path (get opts "out"))
+                  (want-ann (get opts "annotate"))
+                  (want-stats (get opts "stats"))
+                  (tr (xa-try
+                        (lambda ()
+                          (bind (out df st ef lines)
+                              (if (equal lang "compact")
+                                (xar-render-compact-src src (cdr pres) opts)
+                                (xar-render-program-src src (cdr pres) lang want-ann))
+                            (vec out df st ef lines))))))
+             (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
+               (xar-err (cat "render error in " in-path ": " (str (if (vecp tr) (at tr 1) tr))))
+               (let* ((res (at tr 1))
+                      (out (at res 0))
+                      (df (at res 1))
+                      (st (at res 2))
+                      (ef (at res 3))
+                      (lines (at res 4))
+                      (ms (xar-ms-since t0))
+                      (st-line (xar-format-stats lang df st ef lines ms)))
+                 (progn
+                   (if (not (null out-path))
+                     (progn
+                       (write-file out-path out)
+                       (if want-stats (print st-line) nil))
+                     (progn
+                       (xar-write-stdout out)
+                       (if want-stats
+                         (xar-write-stderr (cat st-line "\n"))
+                         nil)))
+                   0))))))))))
+
+;; Check that a non-empty CLI argument contains only ASCII digits before converting it as a `--st-case` index.
+(def xar-digits-only-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (xar-digits-only-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Exported CLI entrypoint for `alien-render`: parse `sys-argv` and dispatch to `--help`,
+;; `--self-test`, or single-file rendering.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv))))
+    (cond
+      ((null args) (xar-err "no arguments given (use --help for usage)"))
+      ((and (equal (car args) "--st-case") (pairp (cdr args)) (pairp (cddr args)))
+       (let ((sidx (cadr args)))
+         (if (not (xar-digits-only-p sidx 0 (len sidx)))
+           (xar-err (cat "invalid --st-case index: " sidx))
+           (let ((idx (int sidx)))
+             (cond
+               ((or (fx< idx 1) (fx> idx 52))
+                (xar-err (cat "invalid --st-case index (expected 1..52): " sidx)))
+               ((xar-st-run-one idx (nth 2 args)) 0)
+               (t 1))))))
+      (t
+       (let ((pres (xar-parse-args-loop args (xar-default-opts))))
+         (if (null (car pres))
+           (xar-err (cdr pres))
+           (let ((opts (cdr pres)))
+             (cond
+               ((get opts "help") (xar-print-help))
+               ((get opts "self-test") (xar-run-self-test))
+               (t (xar-run-render-file opts))))))))))

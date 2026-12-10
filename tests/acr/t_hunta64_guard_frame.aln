@@ -1,0 +1,31 @@
+;;; tests/acr/t_hunta64_guard_frame.aln -- AArch64 ACR guard-margin regression
+;;; Verifies the AArch64 ACR compiler patches acr_max_frame into the runtime .data
+;;; so rt_acr_ensure_sched sizes the guard region to cover the largest compiled frame.
+;;; Run with ALIEN_ACR_STACK_KB=64 under --acr --acr-coop --target aarch64-linux.
+
+;; Build the argument list for the frame-stressing list call.
+(def hunt-build-list-form (n acc)
+  (if (fx<= n 0)
+    (cons 'list acc)
+    (hunt-build-list-form (fx- n 1) (cons n acc))))
+
+;; Expand to a variadic list call whose argument staging frame is moderately large (~40 KiB).
+(defmacro hunt-giant-list ()
+  (hunt-build-list-form 5000 nil))
+
+;; Force the compiler to reserve and touch the argument-staging frame.
+(def- hunt-giant-frame () -> i64
+  (len (hunt-giant-list)))
+
+;; Run the frame-stressing function on a green actor stack and report its result.
+(def- hunt-guard-worker ((parent pid)) (!actors)
+  (send parent (hunt-giant-frame)))
+
+;; The AArch64 compiler must patch acr_max_frame with the largest compiled frame size.
+(def xa-cli-main () (!io !actors)
+  (let* ((child (spawn hunt-guard-worker (list (self))))
+         (result (recv-timeout 30000)))
+    (if (or (null result) (not (fx= (cdr result) 5000)))
+      (error "t_hunta64_guard_frame FAIL")
+      (print "PASS t_hunta64_guard_frame: frame returned 5000"))
+    0))

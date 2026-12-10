@@ -1,0 +1,996 @@
+;;; tests/ml/m10_cpu_fused_ops_test.aln -- Fused CPU_* Transformer & optimizer verb parity suite
+;;; Every CPU_* verb (ext/ml/rt_cpu_fused_ops.h) runs through rt-batch-run and is checked
+;;; against the decomposed lib/ml reference (ops.aln forward compositions, autograd
+;;; value-and-vjp gradients, optim.aln clip + AdamW) evaluated by the pure evaluator:
+;;; f32 within 1e-5 and f64 within 1e-10 (scaled by max(1, |ref|)), plus NaN/Inf/empty
+;;; edge cases, error paths, a standalone (non-batch) call, and zero leaked handles.
+;;;
+;;; Run from repo root (set ALIEN_ML_FUSED_ASAN=1 to run against the ASan+UBSan daemon, or
+;;; ALIEN_ML_FUSED_RT=<path> to test a prebuilt daemon such as a -mno-avx512f scalar build):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_cpu_fused_ops_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and pure helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless cond-val holds.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Returns the payload of an (ok . val) result, raising otherwise.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts res is an (err . msg) result whose rendering mentions code.
+(def- assert-err-code ((name str) (res any) (code str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (fx>= (string-find (format-sexp res) code 0) 0))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected error " code ", got " (format-sexp res)))))
+
+;; Maps f over xs (tail recursive, safe for long lists).
+(def- lmap-loop ((f any) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (lmap-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Applies f to every element of xs.
+(def- lmap ((f any) (xs (list any))) -> (list any)
+  (lmap-loop f xs nil))
+
+;; Absolute value for f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Matches NaN with NaN, equal infinities, and finite values within tol * max(1, |b|).
+(def- close-p ((a f64) (b f64) (tol f64)) -> bool
+  (cond
+    ((num/f64-nan-p b) (num/f64-nan-p a))
+    ((num/f64-inf-p b) (f64= a b))
+    ((not (num/f64-finite-p a)) nil)
+    (t (num/f64-le (fabs (f64- a b)) (f64* tol (if (f64> (fabs b) 1.0) (fabs b) 1.0))))))
+
+;; Walks two lists asserting elementwise closeness.
+(def- allclose-loop ((name str) (xs (list any)) (ys (list any)) (tol f64) (i i64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) (error (cat "ASSERTION FAILED in " name ": length mismatch at " (str i))))
+    ((close-p (f64 (car xs)) (f64 (car ys)) tol) (allclose-loop name (cdr xs) (cdr ys) tol (fx+ i 1)))
+    (t (error (cat "ASSERTION FAILED in " name " at idx " (str i) ": got " (str (car xs))
+                   " expected " (str (car ys)) " tol " (str tol))))))
+
+;; Asserts actual matches expected within tol (see close-p).
+(def- assert-close ((name str) (actual (list any)) (expected (list any)) (tol f64)) -> bool
+  (allclose-loop name actual expected tol 0))
+
+;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
+(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
+           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+      (gen-loop (fx+ i 1) n s scale (cons v acc)))))
+
+;; Deterministic pseudo-random values for test tensors.
+(def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+
+;; Maps a list of values to their absolute values plus offset (for positive tensors).
+(def- gen-pos ((n i64) (seed i64) (offset f64)) -> (list f64)
+  (lmap (lambda (x) (num/f32-round (f64+ offset (fabs x)))) (gen n seed 1.0)))
+
+;; Builds a pure tensor of dtype dt.
+(def- mk ((dt sym) (shape (list i64)) (vals (list f64))) -> ten/Tensor
+  (if (eq dt 'f32) (ten/tensor-from-f32-list shape vals) (ten/tensor-from-f64-list shape vals)))
+
+;; Evaluates a tensor with the pure reference evaluator into a list of f64.
+(def- tl ((t ten/Tensor)) -> (list any)
+  (ten/tensor-to-list t))
+
+;; Formats a handle reference for batch op lines.
+(def- hr ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Formats an f64 as a round-trippable decimal token.
+(def- fs ((x f64)) -> str
+  (f64->str x))
+
+;; Formats one hex nibble.
+(def- hex-digit ((d i64)) -> str
+  (sub "0123456789abcdef" d (fx+ d 1)))
+
+;; Formats the low 32 bits of u as 8 hex digits.
+(def- hex8-loop ((u i64) (i i64) (acc str)) -> str
+  (if (fx>= i 8)
+    acc
+    (hex8-loop (fxshr u 4) (fx+ i 1) (cat (hex-digit (fxand u 15)) acc))))
+
+;; Formats an f64 as the canonical 0x + 16 hex digit raw-bits wire token.
+(def- fhex ((x f64)) -> str
+  (let ((bits (bc/f64-to-bits x)))
+    (cat "0x" (hex8-loop (cdr bits) 0 "") (hex8-loop (car bits) 0 ""))))
+
+;; Builds the list of the first n elements of xs.
+(def- take ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Returns xs without its first n elements.
+(def- drop ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads values as a dtype tensor and returns the handle.
+(def- up! ((sess rt/RtSession) (dt sym) (vals (list f64))) -> i64 (!io !fs !net !try)
+  (if (eq dt 'f32)
+    (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list vals)))
+    (assert-ok "upload f64" (rt/rt-upload-f64 sess (f64-vec-from-list vals)))))
+
+;; Downloads a dtype tensor into a list of f64.
+(def- dl! ((sess rt/RtSession) (dt sym) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+  (if (eq dt 'f32)
+    (let ((v (assert-ok "download f32" (rt/rt-download-f32 sess h))))
+      (lmap (lambda (i) (f32-vec-ref v i)) (range-list 0 (f32-vec-len v))))
+    (let ((v (assert-ok "download f64" (rt/rt-download-f64 sess h))))
+      (lmap (lambda (i) (f64-vec-ref v i)) (range-list 0 (f64-vec-len v))))))
+
+;; Builds the list [lo, hi).
+(def- range-list ((lo i64) (hi i64)) -> (list i64)
+  (range-list-loop (fx- hi 1) lo nil))
+
+;; Accumulates integers from hi down to lo.
+(def- range-list-loop ((i i64) (lo i64) (acc (list i64))) -> (list i64)
+  (if (fx< i lo) acc (range-list-loop (fx- i 1) lo (cons i acc))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free" (rt/rt-free sess (car hs)))))
+      (free-all! sess (cdr hs)))))
+
+;; Runs one batch op line, downloads its single output, frees it, and returns the values.
+(def- run1! ((sess rt/RtSession) (dt sym) (line str)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line))))
+         (h (car hs))
+         (vals (dl! sess dt h))
+         (_f (free-all! sess hs)))
+    vals))
+
+;; Runs one batch op line expecting an error mentioning code.
+(def- run-err! ((sess rt/RtSession) (name str) (line str) (code str)) -> bool (!io !fs !net !try)
+  (assert-err-code name (rt/rt-batch-run sess nil (list 0) (list line)) code))
+
+;; Reads active_handles from INFO.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
+    (strx/parse-int-strict (get-or info "active_handles" "-1"))))
+
+;; Tolerance for a dtype under the shared contract.
+(def- tol-of ((dt sym)) -> f64
+  (if (eq dt 'f32) 1.0e-5 1.0e-10))
+
+;; ---------------------------------------------------------------------------
+;; Normalization
+;; ---------------------------------------------------------------------------
+
+;; RMSNorm forward/dx/dw vs ops/t-rmsnorm and its autograd VJP.
+(def- test-rmsnorm-case! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (eps 1.0e-5)
+         (xs (gen n seed 2.0))
+         (ws (gen cols (fx+ seed 1) 1.5))
+         (dys (gen n (fx+ seed 2) 1.0))
+         (tol (tol-of dt))
+         (xt (mk 'f64 (list rows cols) xs))
+         (wt (mk 'f64 (list cols) ws))
+         (dyt (mk 'f64 (list rows cols) dys))
+         (vg (ag/value-and-vjp (lambda (p) (ops/t-rmsnorm (car p) (cdr p) eps)) (cons xt wt) dyt))
+         (hx (up! sess dt xs))
+         (hw (up! sess dt ws))
+         (hdy (up! sess dt dys))
+         (tag (cat "rmsnorm " (str dt) " " (str rows) "x" (str cols)))
+         (dims (cat (str rows) " " (str cols) " " (fs eps)))
+         (y (run1! sess dt (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " " dims)))
+         (dx (run1! sess dt (cat "CPU_RMSNORM_BWD_DX " (hr hdy) " " (hr hx) " " (hr hw) " " dims)))
+         (dw (run1! sess dt (cat "CPU_RMSNORM_BWD_DW " (hr hdy) " " (hr hx) " " (hr hw) " " dims))))
+    (assert-close (cat tag " fwd") y (tl (car vg)) tol)
+    (assert-close (cat tag " dx") dx (tl (car (cdr vg))) tol)
+    (assert-close (cat tag " dw") dw (tl (cdr (cdr vg))) tol)
+    (if (eq dt 'f32)
+      (assert-close (cat tag " fwd vs portable f32")
+                    y (tl (ops/t-rmsnorm (mk 'f32 (list rows cols) xs) (mk 'f32 (list cols) ws) eps)) tol)
+      t)
+    (free-all! sess (list hx hw hdy))))
+
+;; LayerNorm forward (affine, weight only, none) and dx (with and without weight).
+(def- test-layernorm-case! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (eps 1.0e-5)
+         (xs (gen n seed 3.0))
+         (ws (gen cols (fx+ seed 1) 1.5))
+         (bs (gen cols (fx+ seed 2) 0.5))
+         (dys (gen n (fx+ seed 3) 1.0))
+         (ones (lmap (lambda (i) 1.0) (range-list 0 cols)))
+         (tol (tol-of dt))
+         (xt (mk 'f64 (list rows cols) xs))
+         (wt (mk 'f64 (list cols) ws))
+         (bt (mk 'f64 (list cols) bs))
+         (ot (mk 'f64 (list cols) ones))
+         (dyt (mk 'f64 (list rows cols) dys))
+         (hx (up! sess dt xs))
+         (hw (up! sess dt ws))
+         (hb (up! sess dt bs))
+         (hdy (up! sess dt dys))
+         (tag (cat "layernorm " (str dt) " " (str rows) "x" (str cols)))
+         (dims (cat (str rows) " " (str cols) " " (fhex eps)))
+         (y-wb (run1! sess dt (cat "CPU_LAYERNORM_FWD " (hr hx) " " (hr hw) " " (hr hb) " " dims)))
+         (y-w (run1! sess dt (cat "CPU_LAYERNORM_FWD " (hr hx) " " (hr hw) " 0 " dims)))
+         (y-n (run1! sess dt (cat "CPU_LAYERNORM_FWD " (hr hx) " none none " dims)))
+         (vg-w (ag/value-and-vjp (lambda (x) (ops/t-layernorm x wt bt eps)) xt dyt))
+         (vg-n (ag/value-and-vjp (lambda (x) (ops/t-layernorm x ot nil eps)) xt dyt))
+         (dx-w (run1! sess dt (cat "CPU_LAYERNORM_BWD_DX " (hr hdy) " " (hr hx) " " (hr hw) " " dims)))
+         (dx-n (run1! sess dt (cat "CPU_LAYERNORM_BWD_DX " (hr hdy) " " (hr hx) " 0 " dims))))
+    (assert-close (cat tag " fwd w b") y-wb (tl (car vg-w)) tol)
+    (assert-close (cat tag " fwd w") y-w (tl (ops/t-layernorm xt wt nil eps)) tol)
+    (assert-close (cat tag " fwd none") y-n (tl (car vg-n)) tol)
+    (assert-close (cat tag " dx w") dx-w (tl (cdr vg-w)) tol)
+    (assert-close (cat tag " dx none") dx-n (tl (cdr vg-n)) tol)
+    (if (eq dt 'f32)
+      (assert-close (cat tag " fwd vs portable f32") y-wb
+                    (tl (ops/t-layernorm (mk 'f32 (list rows cols) xs) (mk 'f32 (list cols) ws)
+                                         (mk 'f32 (list cols) bs) eps)) tol)
+      t)
+    (free-all! sess (list hx hw hb hdy))))
+
+;; ---------------------------------------------------------------------------
+;; Softmax and activations
+;; ---------------------------------------------------------------------------
+
+;; Softmax forward/backward vs t-softmax and its VJP, including nonfinite edge rows.
+(def- test-softmax-case! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (xs (gen n seed 6.0))
+         (dys (gen n (fx+ seed 1) 1.0))
+         (tol (tol-of dt))
+         (xt (mk 'f64 (list rows cols) xs))
+         (dyt (mk 'f64 (list rows cols) dys))
+         (vg (ag/value-and-vjp (lambda (x) (ops/t-softmax x -1)) xt dyt))
+         (y-ref (tl (car vg)))
+         (hx (up! sess dt xs))
+         (hdy (up! sess dt dys))
+         (hy (up! sess dt y-ref))
+         (tag (cat "softmax " (str dt) " " (str rows) "x" (str cols)))
+         (dims (cat (str rows) " " (str cols)))
+         (y (run1! sess dt (cat "CPU_SOFTMAX_FWD " (hr hx) " " dims)))
+         (dx (run1! sess dt (cat "CPU_SOFTMAX_BWD " (hr hdy) " " (hr hy) " " dims))))
+    (assert-close (cat tag " fwd") y y-ref tol)
+    (assert-close (cat tag " bwd") dx (tl (cdr vg)) tol)
+    (if (eq dt 'f32)
+      (assert-close (cat tag " fwd vs portable f32") y (tl (ops/t-softmax (mk 'f32 (list rows cols) xs) -1)) tol)
+      t)
+    (free-all! sess (list hx hdy hy))))
+
+;; Softmax rows that are all -Inf, contain +Inf, contain NaN, or hold huge spreads match t-softmax.
+(def- test-softmax-edges! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ni (num/f64-ninf))
+         (pi (num/f64-inf))
+         (nan (num/f64-nan))
+         (xs (list ni ni ni ni ni
+                   1.0 pi 2.0 3.0 0.0
+                   1.0 nan 2.0 3.0 0.0
+                   ni 0.0 ni -200.0 1.0
+                   80.0 -80.0 0.5 -1000.0 1000.0))
+         (hx (up! sess dt xs))
+         (y (run1! sess dt (cat "CPU_SOFTMAX_FWD " (hr hx) " 5 5")))
+         (ref (tl (ops/t-softmax (mk 'f64 (list 5 5) xs) -1))))
+    (assert-close (cat "softmax edges " (str dt)) y ref (tol-of dt))
+    (assert-true "softmax all -inf row is NaN" (num/f64-nan-p (car y)))
+    (free-all! sess (list hx))))
+
+;; GPT-2 gelu_new composed from ops primitives.
+(def- gelu-ref ((x ten/Tensor)) -> ten/Tensor
+  (let* ((dt (ten/tensor-dtype x))
+         (c (ten/tensor-full '() dt 0.7978845608028654))
+         (k (ten/tensor-full '() dt 0.044715))
+         (half (ten/tensor-full '() dt 0.5))
+         (one (ten/tensor-full '() dt 1.0))
+         (x3 (ops/t-mul (ops/t-mul x x) x))
+         (inner (ops/t-mul c (ops/t-add x (ops/t-mul k x3)))))
+    (ops/t-mul (ops/t-mul half x) (ops/t-add one (ops/t-tanh inner)))))
+
+;; GELU-tanh vs the primitive composition, plus nonfinite semantics.
+(def- test-gelu! ((sess rt/RtSession) (dt sym) (n i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (gen n seed 7.0))
+         (hx (up! sess dt xs))
+         (y (run1! sess dt (cat "CPU_GELU_TANH_FWD " (hr hx))))
+         (edge (list (num/f64-ninf) (num/f64-inf) (num/f64-nan) -30.0 30.0 0.0 -1.0e30 1.0e30 -9.0))
+         (he (up! sess dt edge))
+         (ye (run1! sess dt (cat "CPU_GELU_TANH_FWD " (hr he)))))
+    (assert-close (cat "gelu " (str dt) " n=" (str n)) y (tl (gelu-ref (mk 'f64 (list n) xs))) (tol-of dt))
+    (if (eq dt 'f32)
+      (assert-close "gelu f32 vs portable f32" y (tl (gelu-ref (mk 'f32 (list n) xs))) 1.0e-5)
+      t)
+    (assert-true "gelu(-inf) is NaN" (num/f64-nan-p (nth 0 ye)))
+    (assert-true "gelu(+inf) is +inf" (f64= (nth 1 ye) (num/f64-inf)))
+    (assert-true "gelu(nan) is NaN" (num/f64-nan-p (nth 2 ye)))
+    (assert-true "gelu(-30) ~ 0" (num/f64-le (fabs (nth 3 ye)) 1.0e-30))
+    (assert-true "gelu(30) == 30" (f64= (nth 4 ye) 30.0))
+    (assert-true "gelu(0) == 0" (f64= (nth 5 ye) 0.0))
+    (assert-true "gelu(-1e30) ~ 0" (num/f64-le (fabs (nth 6 ye)) 1.0e-30))
+    (assert-true "gelu(1e30) == 1e30" (f64= (nth 7 ye) (nth 7 (if (eq dt 'f32) (lmap (lambda (x) (num/f32-round x)) edge) edge))))
+    (assert-close "gelu(-9) vs reference" (list (nth 8 ye)) (tl (gelu-ref (mk 'f64 (list 1) (list -9.0)))) (tol-of dt))
+    (free-all! sess (list hx he))))
+
+;; SwiGLU forward and both gradients vs silu(gate) * up and its VJP.
+(def- test-swiglu! ((sess rt/RtSession) (dt sym) (n i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((gs (gen n seed 9.0))
+         (us (gen n (fx+ seed 1) 2.0))
+         (ds (gen n (fx+ seed 2) 1.0))
+         (tol (tol-of dt))
+         (gt (mk 'f64 (list n) gs))
+         (ut (mk 'f64 (list n) us))
+         (dt-t (mk 'f64 (list n) ds))
+         (vg (ag/value-and-vjp (lambda (p) (ops/t-mul (ops/t-silu (car p)) (cdr p))) (cons gt ut) dt-t))
+         (hg (up! sess dt gs))
+         (hu (up! sess dt us))
+         (hd (up! sess dt ds))
+         (tag (cat "swiglu " (str dt) " n=" (str n)))
+         (y (run1! sess dt (cat "CPU_SWIGLU_FWD " (hr hg) " " (hr hu))))
+         (dg (run1! sess dt (cat "CPU_SWIGLU_BWD_GATE " (hr hd) " " (hr hg) " " (hr hu))))
+         (du (run1! sess dt (cat "CPU_SWIGLU_BWD_UP " (hr hd) " " (hr hg)))))
+    (assert-close (cat tag " fwd") y (tl (car vg)) tol)
+    (assert-close (cat tag " d gate") dg (tl (car (cdr vg))) tol)
+    (assert-close (cat tag " d up") du (tl (cdr (cdr vg))) tol)
+    (free-all! sess (list hg hu hd))))
+
+;; SwiGLU nonfinite gate limits: silu(-inf) = 0, silu(+inf) = +inf, dsilu limits 0 / 1.
+(def- test-swiglu-edges! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((gs (list (num/f64-ninf) (num/f64-inf) (num/f64-nan) -100.0 100.0))
+         (us (list 2.0 2.0 2.0 2.0 2.0))
+         (hg (up! sess dt gs))
+         (hu (up! sess dt us))
+         (y (run1! sess dt (cat "CPU_SWIGLU_FWD " (hr hg) " " (hr hu))))
+         (dg (run1! sess dt (cat "CPU_SWIGLU_BWD_GATE " (hr hu) " " (hr hg) " " (hr hu)))))
+    (assert-true "swiglu(-inf) == 0" (f64= (nth 0 y) 0.0))
+    (assert-true "swiglu(+inf) == +inf" (f64= (nth 1 y) (num/f64-inf)))
+    (assert-true "swiglu(nan) is NaN" (num/f64-nan-p (nth 2 y)))
+    (assert-true "swiglu(-100) ~ 0" (num/f64-le (fabs (nth 3 y)) 1.0e-30))
+    (assert-true "swiglu(100) == 200" (f64= (nth 4 y) 200.0))
+    (assert-true "dsilu(-inf) == 0" (f64= (nth 0 dg) 0.0))
+    (assert-true "dsilu(+inf) == 1" (f64= (nth 1 dg) 4.0))
+    (assert-true "dsilu(nan) is NaN" (num/f64-nan-p (nth 2 dg)))
+    (free-all! sess (list hg hu))))
+
+;; ---------------------------------------------------------------------------
+;; RoPE and attention
+;; ---------------------------------------------------------------------------
+
+;; NeoX RoPE forward/backward vs ops/t-rope-offset and its VJP.
+(def- test-rope-case! ((sess rt/RtSession) (dt sym) (b i64) (h i64) (s i64) (d i64) (pos i64) (base f64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((shape (list b h s d))
+         (n (fx* (fx* b h) (fx* s d)))
+         (xs (gen n seed 2.0))
+         (dys (gen n (fx+ seed 1) 1.0))
+         (tol (tol-of dt))
+         (vg (ag/value-and-vjp (lambda (x) (ops/t-rope-offset x base pos)) (mk dt shape xs) (mk dt shape dys)))
+         (hx (up! sess dt xs))
+         (hdy (up! sess dt dys))
+         (tag (cat "rope " (str dt) " D=" (str d) " pos=" (str pos)))
+         (args (cat (str b) " " (str h) " " (str s) " " (str d) " " (str pos) " " (fs base)))
+         (y (run1! sess dt (cat "CPU_ROPE_NEOX_FWD " (hr hx) " " args)))
+         (dx (run1! sess dt (cat "CPU_ROPE_NEOX_BWD " (hr hdy) " " args))))
+    (assert-close (cat tag " fwd") y (tl (car vg)) tol)
+    (assert-close (cat tag " bwd") dx (tl (cdr vg)) tol)
+    (free-all! sess (list hx hdy))))
+
+;; Masked SDPA reference on (BH, Sq, D) x (BH, Sk, D) with the causal offset Sk - Sq.
+(def- sdpa-ref ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (sq i64) (sk i64) (causal bool) (scale f64)) -> ten/Tensor
+  (let* ((dt (ten/tensor-dtype q))
+         (scores (ops/t-mul (ops/t-matmul q (ten/t-transpose k -2 -1)) (ten/tensor-full '() dt scale)))
+         (masked (if causal
+                   (let ((mask (ten/tensor-from-bool-list
+                                 (list sq sk)
+                                 (lmap (lambda (idx)
+                                        (fx> (fxmod idx sk) (fx+ (fx/ idx sk) (fx- sk sq))))
+                                      (range-list 0 (fx* sq sk))))))
+                     (ops/t-where mask (ten/tensor-full '() dt (num/f64-ninf)) scores))
+                   scores)))
+    (ops/t-matmul (ops/t-softmax masked -1) v)))
+
+;; SDPA forward and dq/dk/dv vs the masked composition and its VJP.
+(def- test-sdpa-case! ((sess rt/RtSession) (dt sym) (bh i64) (sq i64) (sk i64) (d i64) (causal bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (nq (fx* (fx* bh sq) d))
+         (nk (fx* (fx* bh sk) d))
+         (qs (gen nq seed 1.5))
+         (ks (gen nk (fx+ seed 1) 1.5))
+         (vs (gen nk (fx+ seed 2) 1.0))
+         (dos (gen nq (fx+ seed 3) 1.0))
+         (tol (tol-of dt))
+         (qt (mk 'f64 (list bh sq d) qs))
+         (kt (mk 'f64 (list bh sk d) ks))
+         (vt (mk 'f64 (list bh sk d) vs))
+         (dot (mk 'f64 (list bh sq d) dos))
+         (vg (ag/value-and-vjp (lambda (p) (sdpa-ref (car p) (car (cdr p)) (cdr (cdr p)) sq sk causal scale))
+                               (cons qt (cons kt vt)) dot))
+         (out-ref (tl (car vg)))
+         (hq (up! sess dt qs))
+         (hk (up! sess dt ks))
+         (hv (up! sess dt vs))
+         (hdo (up! sess dt dos))
+         (ho (up! sess dt out-ref))
+         (tag (cat "sdpa " (str dt) " BH=" (str bh) " Sq=" (str sq) " Sk=" (str sk) " D=" (str d)
+                   (if causal " causal" "")))
+         (dims (cat (str bh) " " (str sq) " " (str sk) " " (str d) " " (if causal "1" "0") " " (fs scale)))
+         (qkv (cat (hr hq) " " (hr hk) " " (hr hv)))
+         (y (run1! sess dt (cat "CPU_SDPA_FWD " qkv " " dims)))
+         (bargs (cat (hr hdo) " " qkv " " (hr ho) " " dims))
+         (dq (run1! sess dt (cat "CPU_SDPA_BWD_Q " bargs)))
+         (dk (run1! sess dt (cat "CPU_SDPA_BWD_KV " bargs " 0")))
+         (dv (run1! sess dt (cat "CPU_SDPA_BWD_KV " bargs " 1")))
+         (grads (cdr vg)))
+    (assert-close (cat tag " fwd") y out-ref tol)
+    (assert-close (cat tag " dq") dq (tl (car grads)) tol)
+    (assert-close (cat tag " dk") dk (tl (car (cdr grads))) tol)
+    (assert-close (cat tag " dv") dv (tl (cdr (cdr grads))) tol)
+    (if (and causal (fx= sq sk))
+      (assert-close (cat tag " fwd vs t-causal-sdpa") y
+                    (tl (ops/t-causal-sdpa (mk 'f64 (list 1 bh sq d) qs) (mk 'f64 (list 1 bh sk d) ks)
+                                           (mk 'f64 (list 1 bh sk d) vs))) tol)
+      t)
+    (free-all! sess (list hq hk hv hdo ho))))
+
+;; Causal SDPA with Sk < Sq: query rows that see no key produce zero output and gradient.
+(def- test-sdpa-masked-rows! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qs (gen 16 41 1.0))
+         (ks (gen 8 42 1.0))
+         (hq (up! sess dt qs))
+         (hk (up! sess dt ks))
+         (y (run1! sess dt (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hk) " 1 4 2 4 1 0.5")))
+         (dq (run1! sess dt (cat "CPU_SDPA_BWD_Q " (hr hq) " " (hr hq) " " (hr hk) " " (hr hk) " "
+                                 (hr hq) " 1 4 2 4 1 0.5")))
+         (zeros (lmap (lambda (i) 0.0) (range-list 0 8))))
+    (assert-close "sdpa masked rows fwd zero" (take y 8) zeros 0.0)
+    (assert-close "sdpa masked rows dq zero" (take dq 8) zeros 0.0)
+    (assert-close "sdpa row 2 sees key 0 only" (take (drop y 8) 4) (take ks 4) (tol-of dt))
+    (free-all! sess (list hq hk))))
+
+;; ---------------------------------------------------------------------------
+;; Cross-entropy, linear, sum of squares, AdamW
+;; ---------------------------------------------------------------------------
+
+;; Cross-entropy loss and dlogits vs t-cross-entropy and its VJP.
+(def- test-ce-case! ((sess rt/RtSession) (dt sym) (tdt sym) (n i64) (v i64) (targets (list i64)) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ls (gen (fx* n v) seed 4.0))
+         (tol (tol-of dt))
+         (lt (mk 'f64 (list n v) ls))
+         (tt (ten/tensor-from-i64-list (list n) targets))
+         (dloss 1.75)
+         (vg (ag/value-and-vjp (lambda (x) (ops/t-cross-entropy x tt -100)) lt (ten/tensor-full '() 'f64 dloss)))
+         (hl (up! sess dt ls))
+         (ht (if (eq tdt 'i32)
+               (assert-ok "up i32" (rt/rt-upload-i32 sess (i32-vec-from-list targets)))
+               (assert-ok "up i64" (rt/rt-upload-i64 sess (i64-vec-from-list targets)))))
+         (hd (up! sess dt (list dloss)))
+         (tag (cat "ce " (str dt) "/" (str tdt) " N=" (str n) " V=" (str v)))
+         (dims (cat (str n) " " (str v) " -100"))
+         (loss (run1! sess dt (cat "CPU_CE_FWD " (hr hl) " " (hr ht) " " dims)))
+         (dl (run1! sess dt (cat "CPU_CE_BWD " (hr hd) " " (hr hl) " " (hr ht) " " dims))))
+    (assert-close (cat tag " loss") loss (tl (car vg)) tol)
+    (assert-close (cat tag " dlogits") dl (tl (cdr vg)) tol)
+    (if (eq dt 'f32)
+      (assert-close (cat tag " loss vs portable f32") loss
+                    (tl (ops/t-cross-entropy (mk 'f32 (list n v) ls) tt -100)) tol)
+      t)
+    (free-all! sess (list hl ht hd))))
+
+;; All-ignored CE (0 loss, zero grad), out-of-range targets, and empty batches.
+(def- test-ce-edges! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hl (up! sess dt (gen 6 77 1.0)))
+         (hti (assert-ok "up ign" (rt/rt-upload-i64 sess (i64-vec-from-list (list -100 -100)))))
+         (htb (assert-ok "up bad" (rt/rt-upload-i64 sess (i64-vec-from-list (list 1 3)))))
+         (hd (up! sess dt (list 1.0)))
+         (loss (run1! sess dt (cat "CPU_CE_FWD " (hr hl) " " (hr hti) " 2 3 -100")))
+         (grad (run1! sess dt (cat "CPU_CE_BWD " (hr hd) " " (hr hl) " " (hr hti) " 2 3 -100")))
+         (he (up! sess dt nil))
+         (hte (assert-ok "up empty tgt" (rt/rt-upload-i64 sess (i64-vec-from-list nil))))
+         (loss-e (run1! sess dt (cat "CPU_CE_FWD " (hr he) " " (hr hte) " 0 5 -100"))))
+    (assert-close "ce all ignored loss" loss (list 0.0) 0.0)
+    (assert-close "ce all ignored grad" grad (list 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)
+    (assert-close "ce empty loss" loss-e (list 0.0) 0.0)
+    (run-err! sess "ce target out of range" (cat "CPU_CE_FWD " (hr hl) " " (hr htb) " 2 3 -100") "ERR_INVALID_ARG")
+    (run-err! sess "ce bwd target out of range" (cat "CPU_CE_BWD " (hr hd) " " (hr hl) " " (hr htb) " 2 3 -100")
+              "ERR_INVALID_ARG")
+    (run-err! sess "ce float targets" (cat "CPU_CE_FWD " (hr hl) " " (hr hl) " 2 3 -100") "ERR_INVALID_ARG")
+    (free-all! sess (list hl hti htb hd he hte))))
+
+;; Linear x @ w^T (+ b) vs t-linear, with and without bias.
+(def- test-linear-case! ((sess rt/RtSession) (dt sym) (m i64) (n i64) (k i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (gen (fx* m k) seed 1.0))
+         (ws (gen (fx* n k) (fx+ seed 1) 1.0))
+         (bs (gen n (fx+ seed 2) 1.0))
+         (tol (tol-of dt))
+         (xt (mk 'f64 (list m k) xs))
+         (wt (mk 'f64 (list n k) ws))
+         (bt (mk 'f64 (list n) bs))
+         (hx (up! sess dt xs))
+         (hw (up! sess dt ws))
+         (hb (up! sess dt bs))
+         (tag (cat "linear " (str dt) " " (str m) "x" (str n) "x" (str k)))
+         (dims (cat (str m) " " (str n) " " (str k)))
+         (yb (run1! sess dt (cat "CPU_LINEAR_BIAS " (hr hx) " " (hr hw) " " (hr hb) " " dims)))
+         (y0 (run1! sess dt (cat "CPU_LINEAR_BIAS " (hr hx) " " (hr hw) " 0 " dims))))
+    (assert-close (cat tag " bias") yb (tl (ops/t-linear xt wt bt)) tol)
+    (assert-close (cat tag " no bias") y0 (tl (ops/t-linear xt wt nil)) tol)
+    (free-all! sess (list hx hw hb))))
+
+;; Sums squares in f64 the slow obvious way.
+(def- sumsq-loop ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sumsq-loop (cdr xs) (f64+ acc (f64* (car xs) (car xs))))))
+
+;; CPU_SUM_SQ_F64 on f32 and f64 inputs (always an f64 scalar), including empty input.
+(def- test-sum-sq! ((sess rt/RtSession) (dt sym) (n i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (gen n seed 3.0))
+         (hx (up! sess dt xs))
+         (s (run1! sess 'f64 (cat "CPU_SUM_SQ_F64 " (hr hx))))
+         (he (up! sess dt nil))
+         (se (run1! sess 'f64 (cat "CPU_SUM_SQ_F64 " (hr he)))))
+    (assert-close (cat "sum_sq " (str dt) " n=" (str n)) s (list (sumsq-loop xs 0.0)) 1.0e-12)
+    (assert-close "sum_sq empty" se (list 0.0) 0.0)
+    (free-all! sess (list hx he))))
+
+;; AdamW M/V/PARAM (with and without clipping) vs optim clip-grad-norm-with-total + adamw-step.
+(def- test-adamw-case! ((sess rt/RtSession) (dt sym) (n i64) (clip bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ps (gen n seed 1.0))
+         (gs (gen n (fx+ seed 1) 2.0))
+         (ms (gen n (fx+ seed 2) 0.1))
+         (vs (gen-pos n (fx+ seed 3) 1.0e-4))
+         (step 3)
+         (lr 1.0e-3)
+         (b1 0.9)
+         (b2 0.999)
+         (eps 1.0e-8)
+         (wd 0.01)
+         (max-norm 0.5)
+         (shape (list n))
+         (gt (mk dt shape gs))
+         (norm-t (opt/global-grad-norm gt))
+         (norm-v (car (tl norm-t)))
+         (g-used (if clip (car (opt/clip-grad-norm-with-total gt norm-t max-norm)) gt))
+         (st0 (opt/make-adamstate step (mk dt shape ms) (mk dt shape vs)))
+         (res (opt/adamw-step (mk dt shape ps) g-used st0 lr b1 b2 eps wd))
+         (bc1 (f64- 1.0 (mp/pow b1 (f64 (fx+ step 1)))))
+         (bc2 (f64- 1.0 (mp/pow b2 (f64 (fx+ step 1)))))
+         (decay (f64- 1.0 (f64* lr wd)))
+         (hp (up! sess dt ps))
+         (hg (up! sess dt gs))
+         (hm (up! sess dt ms))
+         (hv (up! sess dt vs))
+         (hn (up! sess dt (list norm-v)))
+         (nref (if clip (hr hn) "0"))
+         (hs (assert-ok "adamw batch"
+                        (rt/rt-batch-run sess nil (list 0 1 2)
+                                         (list (cat "CPU_ADAMW_M " (hr hm) " " (hr hg) " " nref " " (fs max-norm) " " (fs b1))
+                                               (cat "CPU_ADAMW_V " (hr hv) " " (hr hg) " " nref " " (fs max-norm) " " (fs b2))
+                                               (cat "CPU_ADAMW_PARAM " (hr hp) " r:0 r:1 " (fs lr) " " (fs bc1) " "
+                                                    (fs bc2) " " (fs eps) " " (fs decay))))))
+         (m-new (dl! sess dt (nth 0 hs)))
+         (v-new (dl! sess dt (nth 1 hs)))
+         (p-new (dl! sess dt (nth 2 hs)))
+         (tag (cat "adamw " (str dt) (if clip " clip" " noclip") " n=" (str n)))
+         (tol (tol-of dt)))
+    (assert-close (cat tag " m") m-new (tl (opt/adamstate-m (cdr res))) tol)
+    (assert-close (cat tag " v") v-new (tl (opt/adamstate-v (cdr res))) tol)
+    (assert-close (cat tag " p") p-new (tl (car res)) tol)
+    (free-all! sess (append hs (list hp hg hm hv hn)))))
+
+;; ---------------------------------------------------------------------------
+;; Errors, empties, standalone path
+;; ---------------------------------------------------------------------------
+
+;; Malformed arguments fail cleanly with the documented codes and leak nothing.
+(def- test-errors! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (up! sess 'f32 (gen 12 5 1.0)))
+         (hw (up! sess 'f32 (gen 4 6 1.0)))
+         (hd (up! sess 'f64 (gen 4 7 1.0)))
+         (hs1 (up! sess 'f32 (list 2.0)))
+         (hi (assert-ok "up i32" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1 2 3 4))))))
+    (run-err! sess "rms argc" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " 3 4") "ERR_PARSE")
+    (run-err! sess "rms numel" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " 3 5 1e-5") "ERR_INVALID_ARG")
+    (run-err! sess "rms w numel" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " 4 3 1e-5") "ERR_INVALID_ARG")
+    (run-err! sess "rms dtype mix" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hd) " 3 4 1e-5") "ERR_INVALID_ARG")
+    (run-err! sess "gelu int dtype" (cat "CPU_GELU_TANH_FWD " (hr hi)) "ERR_INVALID_ARG")
+    (run-err! sess "rms bad eps" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " 3 4 abc") "ERR_PARSE")
+    (run-err! sess "rms negative rows" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hw) " -3 4 1e-5") "ERR_INVALID_ARG")
+    (run-err! sess "rms required w" (cat "CPU_RMSNORM_FWD " (hr hx) " 0 3 4 1e-5") "ERR_PARSE")
+    (run-err! sess "rope odd D" (cat "CPU_ROPE_NEOX_FWD " (hr hx) " 1 1 4 3 0 10000.0") "ERR_INVALID_ARG")
+    (run-err! sess "rope bad base" (cat "CPU_ROPE_NEOX_FWD " (hr hx) " 1 1 3 4 0 -1.0") "ERR_INVALID_ARG")
+    (run-err! sess "rope negative pos" (cat "CPU_ROPE_NEOX_FWD " (hr hx) " 1 1 3 4 -1 10000.0") "ERR_INVALID_ARG")
+    (run-err! sess "sdpa shape" (cat "CPU_SDPA_FWD " (hr hx) " " (hr hx) " " (hr hx) " 1 3 3 3 1 0.5") "ERR_INVALID_ARG")
+    (run-err! sess "sdpa flag" (cat "CPU_SDPA_FWD " (hr hx) " " (hr hx) " " (hr hx) " 1 3 3 4 2 0.5") "ERR_INVALID_ARG")
+    (run-err! sess "swiglu numel" (cat "CPU_SWIGLU_FWD " (hr hx) " " (hr hw)) "ERR_INVALID_ARG")
+    (run-err! sess "adamw scalar norm" (cat "CPU_ADAMW_M " (hr hx) " " (hr hx) " " (hr hw) " 1.0 0.9") "ERR_INVALID_ARG")
+    (run-err! sess "adamw negative max_norm" (cat "CPU_ADAMW_M " (hr hw) " " (hr hw) " " (hr hs1) " -1.0 0.9")
+              "ERR_INVALID_ARG")
+    (run-err! sess "linear numel" (cat "CPU_LINEAR_BIAS " (hr hx) " " (hr hw) " 0 3 2 4") "ERR_INVALID_ARG")
+    (run-err! sess "stale handle" (cat "CPU_GELU_TANH_FWD h:999999") "ERR_STALE_HANDLE")
+    (free-all! sess (list hx hw hd hs1 hi))))
+
+;; Empty tensors produce empty (or zero) outputs for every shape-driven verb.
+(def- test-empties! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((he (up! sess dt nil))
+         (hw (up! sess dt (list 1.0 2.0 3.0)))
+         (r1 (run1! sess dt (cat "CPU_RMSNORM_FWD " (hr he) " " (hr hw) " 0 3 1e-5")))
+         (r2 (run1! sess dt (cat "CPU_RMSNORM_BWD_DW " (hr he) " " (hr he) " " (hr hw) " 0 3 1e-5")))
+         (r3 (run1! sess dt (cat "CPU_SOFTMAX_FWD " (hr he) " 4 0")))
+         (r4 (run1! sess dt (cat "CPU_GELU_TANH_FWD " (hr he))))
+         (r5 (run1! sess dt (cat "CPU_SDPA_FWD " (hr he) " " (hr he) " " (hr he) " 0 4 4 8 1 0.5")))
+         (r6 (run1! sess dt (cat "CPU_ROPE_NEOX_FWD " (hr he) " 0 2 3 4 0 10000.0")))
+         (r7 (run1! sess dt (cat "CPU_LAYERNORM_FWD " (hr he) " 0 0 0 3 1e-5")))
+         (r8 (run1! sess dt (cat "CPU_ADAMW_PARAM " (hr he) " " (hr he) " " (hr he) " 0.1 1 1 1e-8 1")))
+         (r9 (run1! sess dt (cat "CPU_LINEAR_BIAS " (hr he) " " (hr he) " " (hr hw) " 0 3 0"))))
+    (assert-true "empty rmsnorm" (null r1))
+    (assert-close "empty rows dw is zeros" r2 (list 0.0 0.0 0.0) 0.0)
+    (assert-true "empty softmax" (null r3))
+    (assert-true "empty gelu" (null r4))
+    (assert-true "empty sdpa" (null r5))
+    (assert-true "empty rope" (null r6))
+    (assert-true "empty layernorm" (null r7))
+    (assert-true "empty adamw" (null r8))
+    (assert-true "empty linear" (null r9))
+    (free-all! sess (list he hw))))
+
+;; Rev-W3 regressions: f64 normalization arithmetic, CE offset, SDPA overflow and P agreement,
+;; extreme empty shapes, required/zero handles, and duplicate read-only inputs.
+(def- test-review-regressions! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tag (cat " " (str dt)))
+         (hx (up! sess dt (list 100000000.0 100000008.0)))
+         (hdy (up! sess dt (list 0.0 1.0)))
+         (ln (run1! sess dt (cat "CPU_LAYERNORM_FWD " (hr hx) " 0 0 1 2 0.0")))
+         (ln-dx (run1! sess dt (cat "CPU_LAYERNORM_BWD_DX " (hr hdy) " " (hr hx) " 0 1 2 0.0")))
+         (sub (if (eq dt 'f32) 1.401298464324817e-45 1.0e-150))
+         (hs (up! sess dt (list sub)))
+         (h1 (up! sess dt (list 1.0)))
+         (rms (run1! sess dt (cat "CPU_RMSNORM_FWD " (hr hs) " " (hr h1) " 1 1 0.0")))
+         (hl (up! sess dt (list 1.0e20 1.0e20)))
+         (ht (assert-ok "up tgt" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0)))))
+         (ce (run1! sess dt (cat "CPU_CE_FWD " (hr hl) " " (hr ht) " 1 2 -100")))
+         (big (if (eq dt 'f32) (num/f32-round 3.0e38) 1.0e308))
+         (hq0 (up! sess dt (list 0.0)))
+         (hk2 (up! sess dt (list 1.0 2.0)))
+         (hvb (up! sess dt (list big big)))
+         (ovf (run1! sess dt (cat "CPU_SDPA_FWD " (hr hq0) " " (hr hk2) " " (hr hvb) " 1 1 2 1 0 1.0")))
+         (xs (gen 37 131 3.0))
+         (hdup (up! sess dt xs))
+         (sw (run1! sess dt (cat "CPU_SWIGLU_FWD " (hr hdup) " " (hr hdup))))
+         (sw-ref (tl (ops/t-mul (ops/t-silu (mk 'f64 (list 37) xs)) (mk 'f64 (list 37) xs))))
+         (he (up! sess dt nil))
+         (e1 (run1! sess dt (cat "CPU_RMSNORM_BWD_DW " (hr he) " " (hr he) " " (hr he) " 9223372036854775807 0 1e-5")))
+         (e2 (run1! sess dt (cat "CPU_SDPA_FWD " (hr he) " " (hr he) " " (hr he)
+                                 " 0 4611686018427387904 4611686018427387904 4611686018427387904 1 1.0")))
+         (e3 (run1! sess dt (cat "CPU_SDPA_BWD_KV " (hr he) " " (hr he) " " (hr he) " " (hr he) " " (hr he)
+                                 " 0 4611686018427387904 4611686018427387904 4611686018427387904 1 1.0 1")))
+         (hk1 (up! sess dt (list 2.0 3.0)))
+         (e4 (run1! sess dt (cat "CPU_SDPA_BWD_KV " (hr he) " " (hr he) " " (hr hk1) " " (hr hk1) " " (hr he)
+                                 " 1 0 2 1 1 1.0 0"))))
+    (assert-close (cat "layernorm f64 centering" tag) ln (list -1.0 1.0) 1.0e-12)
+    (assert-close (cat "layernorm dx f64 centering" tag) ln-dx (list 0.0 0.0) 1.0e-12)
+    (assert-close (cat "rmsnorm smallest subnormal" tag) rms (list 1.0) 1.0e-12)
+    (assert-close (cat "ce common offset 1e20" tag) ce (list (mp/log 2.0)) (tol-of dt))
+    (assert-true (cat "sdpa normalizes before V (no overflow)" tag) (f64= (car ovf) big))
+    (assert-close (cat "swiglu duplicate input handle" tag) sw sw-ref (tol-of dt))
+    (assert-true (cat "dW huge rows x 0 cols is empty" tag) (null e1))
+    (assert-true (cat "sdpa fwd BH=0 huge extents is empty" tag) (null e2))
+    (assert-true (cat "sdpa kv BH=0 huge extents is empty" tag) (null e3))
+    (assert-close (cat "sdpa kv with Sq=0 is zero" tag) e4 (list 0.0 0.0) 0.0)
+    (run-err! sess "rms dW requires w" (cat "CPU_RMSNORM_BWD_DW " (hr hx) " " (hr hx) " 0 1 2 1e-5") "ERR_PARSE")
+    (run-err! sess "rms dW rejects none w" (cat "CPU_RMSNORM_BWD_DW " (hr hx) " " (hr hx) " none 1 2 1e-5") "ERR_PARSE")
+    (run-err! sess "h:0 rejected in batch" (cat "CPU_GELU_TANH_FWD h:0") "ERR_STALE_HANDLE")
+    (run-err! sess "h:0 rejected in optional slot" (cat "CPU_LAYERNORM_FWD " (hr hx) " h:0 0 1 2 1e-5") "ERR_STALE_HANDLE")
+    (free-all! sess (list hx hdy hs h1 hl ht hq0 hk2 hvb hdup he hk1))))
+
+;; Builds a list of n copies of x.
+(def- rep-list ((x f64) (n i64)) -> (list f64)
+  (lmap (lambda (i) x) (range-list 0 n)))
+
+;; Rev-W3 round 2: SDPA fwd sum-of-p overflow, exact-zero ds paths, and overflow-free CE mean.
+(def- test-review2-regressions! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((f32p (eq dt 'f32))
+         (vmax (if f32p 3.4028234663852886e38 1.7976931348623157e308))
+         (nk (if f32p 10 11))
+         (hq0 (up! sess dt (list 0.0)))
+         (hkz (up! sess dt (rep-list 0.0 nk)))
+         (hvm (up! sess dt (rep-list vmax nk)))
+         (ovf (run1! sess dt (cat "CPU_SDPA_FWD " (hr hq0) " " (hr hkz) " " (hr hvm) " 1 1 " (str nk) " 1 0 1.0")))
+         (big (if f32p 1.0e20 1.0e200))
+         (h1 (up! sess dt (list 1.0)))
+         (hb (up! sess dt (list big)))
+         (b1 (cat (hr hb) " " (hr h1) " " (hr h1) " " (hr hb) " " (hr hb) " 1 1 1 1 1 1.0"))
+         (dq1 (run1! sess dt (cat "CPU_SDPA_BWD_Q " b1)))
+         (dk1 (run1! sess dt (cat "CPU_SDPA_BWD_KV " b1 " 0")))
+         (dv1 (run1! sess dt (cat "CPU_SDPA_BWD_KV " b1 " 1")))
+         (hl (up! sess dt (list -1.0e308 0.0 -1.0e308 0.0)))
+         (ht (assert-ok "up tgt" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 0)))))
+         (ce (if f32p nil (run1! sess dt (cat "CPU_CE_FWD " (hr hl) " " (hr ht) " 2 2 -100")))))
+    (assert-true (cat "sdpa fwd " (str nk) " x max stays finite " (str dt)) (f64= (car ovf) vmax))
+    (assert-close (cat "sdpa 1-key dq zero " (str dt)) dq1 (list 0.0) 0.0)
+    (assert-close (cat "sdpa 1-key dk zero " (str dt)) dk1 (list 0.0) 0.0)
+    (assert-close (cat "sdpa 1-key dv == dout " (str dt)) dv1 (list big) 1.0e-7)
+    (if f32p t (assert-close "ce f64 mean of 1e308 rows" ce (list 1.0e308) 1.0e-12))
+    (free-all! sess (list hq0 hkz hvm h1 hb hl ht))))
+
+;; Rev-W3 round 3: NaN score in a 1-key row reaches dK, wide ds/dq/dk accumulation, and the
+;; long double f64 CE mean.
+(def- test-review3-regressions! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((f32p (eq dt 'f32))
+         (hn (up! sess dt (list (num/f64-nan))))
+         (h1 (up! sess dt (list 1.0)))
+         (bn (cat (hr h1) " " (hr hn) " " (hr h1) " " (hr h1) " " (hr hn) " 1 1 1 1 1 1.0"))
+         (dqn (run1! sess dt (cat "CPU_SDPA_BWD_Q " bn)))
+         (dkn (run1! sess dt (cat "CPU_SDPA_BWD_KV " bn " 0")))
+         (dvn (run1! sess dt (cat "CPU_SDPA_BWD_KV " bn " 1")))
+         (tiny (if f32p 1.0e-20 1.0e-200))
+         (big (if f32p 1.0e20 1.0e200))
+         (hq (up! sess dt (list 0.0)))
+         (hk (up! sess dt (list tiny (f64- 0.0 tiny))))
+         (hv (up! sess dt (list big (f64- 0.0 big))))
+         (hdo (up! sess dt (list big)))
+         (y (run1! sess dt (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " 1 1 2 1 0 1.0")))
+         (ho (up! sess dt y))
+         (bw (cat (hr hdo) " " (hr hq) " " (hr hk) " " (hr hv) " " (hr ho) " 1 1 2 1 0 1.0"))
+         (dq (run1! sess dt (cat "CPU_SDPA_BWD_Q " bw)))
+         (dk (run1! sess dt (cat "CPU_SDPA_BWD_KV " bw " 0")))
+         (dmax 1.7976931348623157e308)
+         (hl11 (up! sess dt (if f32p (list 0.0 0.0)
+                              (lmap (lambda (i) (if (fx= (fxmod i 2) 0) (f64- 0.0 dmax) 0.0)) (range-list 0 22)))))
+         (ht11 (assert-ok "up t11" (rt/rt-upload-i64 sess (i64-vec-from-list (rep-list-i64 0 (if f32p 1 11))))))
+         (ce11 (run1! sess dt (cat "CPU_CE_FWD " (hr hl11) " " (hr ht11) " " (if f32p "1" "11") " 2 -100")))
+         (hl2 (up! sess dt (if f32p (list 0.0 0.0 0.0 0.0) (list (f64- 0.0 dmax) dmax 0.0 (f64- 0.0 dmax)))))
+         (ht2 (assert-ok "up t2" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 0)))))
+         (ce2 (run1! sess dt (cat "CPU_CE_FWD " (hr hl2) " " (hr ht2) " 2 2 -100"))))
+    (assert-true (cat "1-key NaN score dq is NaN " (str dt)) (num/f64-nan-p (car dqn)))
+    (assert-true (cat "1-key NaN score dk is NaN " (str dt)) (num/f64-nan-p (car dkn)))
+    (assert-true (cat "1-key NaN score dv is NaN " (str dt)) (num/f64-nan-p (car dvn)))
+    (assert-close (cat "wide ds fwd " (str dt)) y (list 0.0) 0.0)
+    (assert-close (cat "wide ds dq ~ big " (str dt)) dq (list big) 1.0e-6)
+    (assert-close (cat "wide ds dk zero " (str dt)) dk (list 0.0 0.0) 0.0)
+    (if f32p
+      t
+      (progn
+        (assert-true "ce f64 11 rows of [-DBL_MAX, 0] -> DBL_MAX" (f64= (car ce11) dmax))
+        (assert-true "ce f64 [-DBL_MAX, DBL_MAX] + [0, -DBL_MAX] -> DBL_MAX" (f64= (car ce2) dmax))))
+    (free-all! sess (list hn h1 hq hk hv hdo ho hl11 ht11 hl2 ht2))))
+
+;; Rev-W3 round 4: wide f32 dV, clamped f64 CE mean, and f32 backward scale parity.
+(def- test-review4-regressions! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((big (num/f32-round 3.0e38))
+         (h1 (up! sess 'f32 (list 1.0)))
+         (hq3 (up! sess 'f32 (list 1.0 1.0 1.0)))
+         (hdo3 (up! sess 'f32 (list big big (f64- 0.0 big))))
+         (b3 (cat (hr hdo3) " " (hr hq3) " " (hr h1) " " (hr h1) " " (hr hq3) " 1 3 1 1 0 1.0"))
+         (dv (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " b3 " 1")))
+         (dmax 1.7976931348623157e308)
+         (hl (up! sess 'f64 (lmap (lambda (i) (if (fx= (fxmod i 2) 0) (f64- 0.0 dmax) 0.0)) (range-list 0 8190))))
+         (ht (assert-ok "up t4095" (rt/rt-upload-i64 sess (i64-vec-from-list (rep-list-i64 0 4095)))))
+         (ce (run1! sess 'f64 (cat "CPU_CE_FWD " (hr hl) " " (hr ht) " 4095 2 -100")))
+         (hk (up! sess 'f32 (list 1.0 2.0)))
+         (hv (up! sess 'f32 (list 1.0 -1.0)))
+         (hdo (up! sess 'f32 (list 1.0e30)))
+         (dims " 1 1 2 1 0 1e-46")
+         (y (run1! sess 'f32 (cat "CPU_SDPA_FWD " (hr h1) " " (hr hk) " " (hr hv) dims)))
+         (ho (up! sess 'f32 y))
+         (bw (cat (hr hdo) " " (hr h1) " " (hr hk) " " (hr hv) " " (hr ho) dims))
+         (dq (run1! sess 'f32 (cat "CPU_SDPA_BWD_Q " bw)))
+         (dk (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bw " 0"))))
+    (assert-close "f32 dV sums wide [3e38, 3e38, -3e38]" dv (list big) 1.0e-7)
+    (assert-true "f64 CE mean of 4095 DBL_MAX rows stays DBL_MAX" (f64= (car ce) dmax))
+    (assert-close "f32 scale 1e-46 fwd uses scale 0" y (list 0.0) 0.0)
+    (assert-close "f32 scale 1e-46 dq == 0" dq (list 0.0) 0.0)
+    (assert-close "f32 scale 1e-46 dk == 0" dk (list 0.0 0.0) 0.0)
+    (free-all! sess (list h1 hq3 hdo3 hl ht hk hv hdo ho))))
+
+;; Builds a list of n copies of the integer x.
+(def- rep-list-i64 ((x i64) (n i64)) -> (list i64)
+  (lmap (lambda (i) x) (range-list 0 n)))
+
+;; f32 SDPA scores [0, -90] with V [0, 1e38] and dout 1e38: P == 0 lanes give exact-zero ds.
+(def- test-sdpa-zero-p-overflow! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hq (up! sess 'f32 (list 1.0)))
+         (hk (up! sess 'f32 (list 0.0 -90.0)))
+         (hv (up! sess 'f32 (list 0.0 1.0e38)))
+         (hdo (up! sess 'f32 (list 1.0e38)))
+         (dims " 1 1 2 1 0 1.0")
+         (y (run1! sess 'f32 (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) dims)))
+         (ho (up! sess 'f32 y))
+         (bargs (cat (hr hdo) " " (hr hq) " " (hr hk) " " (hr hv) " " (hr ho) dims))
+         (dq (run1! sess 'f32 (cat "CPU_SDPA_BWD_Q " bargs)))
+         (dk (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 0")))
+         (dv (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 1"))))
+    (assert-close "sdpa [0,-90] V [0,1e38] fwd" y (list 0.0) 0.0)
+    (assert-close "sdpa [0,-90] V [0,1e38] dq" dq (list 0.0) 0.0)
+    (assert-close "sdpa [0,-90] V [0,1e38] dk" dk (list 0.0 0.0) 0.0)
+    (assert-close "sdpa [0,-90] V [0,1e38] dv" dv (list 1.0e38 0.0) 1.0e-7)
+    (free-all! sess (list hq hk hv hdo ho))))
+
+;; f32 SDPA scores [0, -90] with dout 1e38: forward, dQ, dK and dV agree that P = [1, 0].
+(def- test-sdpa-p-agreement! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hq (up! sess 'f32 (list 1.0)))
+         (hk (up! sess 'f32 (list 0.0 -90.0)))
+         (hv (up! sess 'f32 (list 1.0 2.0)))
+         (hdo (up! sess 'f32 (list 1.0e38)))
+         (dims " 1 1 2 1 0 1.0")
+         (y (run1! sess 'f32 (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) dims)))
+         (ho (up! sess 'f32 y))
+         (bargs (cat (hr hdo) " " (hr hq) " " (hr hk) " " (hr hv) " " (hr ho) dims))
+         (dq (run1! sess 'f32 (cat "CPU_SDPA_BWD_Q " bargs)))
+         (dk (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 0")))
+         (dv (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 1"))))
+    (assert-close "sdpa [0,-90] fwd" y (list 1.0) 0.0)
+    (assert-close "sdpa [0,-90] dq" dq (list 0.0) 0.0)
+    (assert-close "sdpa [0,-90] dk" dk (list 0.0 0.0) 0.0)
+    (assert-close "sdpa [0,-90] dv" dv (list 1.0e38 0.0) 1.0e-7)
+    (free-all! sess (list hq hk hv hdo ho))))
+
+;; A standalone (non-batch) V1 request runs the same verb and returns one handle.
+(def- test-standalone! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (list 1.0 2.0 -3.0 0.5))
+         (hx (up! sess 'f32 xs))
+         (resp (assert-ok "standalone rpc" (rt/rt-raw-rpc sess (cat "V1 4242 CPU_SUM_SQ_F64 " (str hx)))))
+         (parts (strx/split-ws resp))
+         (_ok (assert-true (cat "standalone OK: " resp) (equal (nth 0 parts) "OK")))
+         (h (strx/parse-int-strict (nth 2 parts)))
+         (v (dl! sess 'f64 h)))
+    (assert-close "standalone sum_sq" v (list 14.25) 0.0)
+    (free-all! sess (list hx h))))
+
+;; Builds a launcher that runs rt-bin against ext/ml/mock_libcuda.c; returns "" when cc is missing.
+(def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (not (stringp cc))
+      ""
+      (let* ((so (sh/path-join tmpdir "mock_libcuda.so"))
+             (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+                                    "-Iext/ml" "-o" so "ext/ml/mock_libcuda.c") ""))
+             (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
+             (c-path (sh/path-join tmpdir "mock_launch.c"))
+             (bin (sh/path-join tmpdir "mock_launch"))
+             (src (cat "#define _POSIX_C_SOURCE 200809L
+#include <stdlib.h>
+#include <unistd.h>
+"
+                       "int main(int argc, char **argv) {
+    (void)argc;
+"
+                       "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);
+"
+                       "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" so "\", 1);
+"
+                       "    argv[0] = \"" rt-bin "\";
+    execv(\"" rt-bin "\", argv);
+    return 127;
+}
+"))
+             (_w (sh/write-atomic c-path src 384))
+             (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path) "")))
+        (assert-true (cat "build mock launcher: " (at r2 2)) (fx= (at r2 0) 0))
+        bin))))
+
+;; CUDA sessions (mock libcuda) reject every CPU_* verb with ERR_INVALID_ARG and leak nothing.
+(def- test-cuda-reject! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-cpu-fused-cuda"))
+         (launcher (build-mock-cuda-launcher! tmpdir rt-bin)))
+    (if (equal launcher "")
+      (print "  [SKIP] CUDA rejection: cc not found")
+      (let* ((sess (assert-ok "rt-start mock cuda" (rt/rt-start launcher "cuda")))
+             (h0 (active-handles! sess))
+             (_ci (assert-true "INFO advertises cpu_fused=0 on CUDA"
+                               (equal (get-or (assert-ok "cuda info" (rt/rt-info sess)) "cpu_fused" "") "0")))
+             (hx (assert-ok "cuda upload" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0))))))
+        (run-err! sess "cuda gelu" (cat "CPU_GELU_TANH_FWD " (hr hx)) "ERR_INVALID_ARG")
+        (run-err! sess "cuda rmsnorm" (cat "CPU_RMSNORM_FWD " (hr hx) " " (hr hx) " 1 4 1e-5") "ERR_INVALID_ARG")
+        (run-err! sess "cuda sum_sq" (cat "CPU_SUM_SQ_F64 " (hr hx)) "ERR_INVALID_ARG")
+        (free-all! sess (list hx))
+        (assert-true "cuda reject leaks nothing" (fx= h0 (active-handles! sess)))
+        (assert-ok "rt-stop mock cuda" (rt/rt-stop sess))
+        (print "  [PASS] CUDA sessions reject CPU_* verbs with ERR_INVALID_ARG")))
+    (sh/rm-rf tmpdir)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs every parity case for one dtype.
+(def- run-dtype! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (test-rmsnorm-case! sess dt 5 37 11)
+  (test-rmsnorm-case! sess dt 70 80 12)
+  (test-rmsnorm-case! sess dt 160 833 13)
+  (test-layernorm-case! sess dt 5 37 21)
+  (test-layernorm-case! sess dt 64 72 22)
+  (test-layernorm-case! sess dt 160 833 23)
+  (test-softmax-case! sess dt 6 37 31)
+  (test-softmax-case! sess dt 33 130 32)
+  (test-softmax-case! sess dt 130 1031 33)
+  (test-softmax-edges! sess dt)
+  (test-gelu! sess dt 203 41)
+  (test-gelu! sess dt 140001 42)
+  (test-swiglu! sess dt 203 51)
+  (test-swiglu! sess dt 140000 52)
+  (test-swiglu-edges! sess dt)
+  (test-rope-case! sess dt 2 3 5 12 7 10000.0 61)
+  (test-rope-case! sess dt 1 2 4 16 0 500000.0 62)
+  (test-rope-case! sess dt 2 2 64 34 3 10000.0 63)
+  (test-rope-case! sess dt 2 4 128 128 5 10000.0 64)
+  (test-sdpa-case! sess dt 4 9 9 8 t 71)
+  (test-sdpa-case! sess dt 3 3 7 5 nil 72)
+  (test-sdpa-case! sess dt 3 1 7 8 t 73)
+  (test-sdpa-case! sess dt 2 3 7 8 t 74)
+  (test-sdpa-case! sess dt 4 32 32 32 t 75)
+  (test-sdpa-case! sess dt 4 64 64 32 t 78)
+  (test-sdpa-case! sess dt 1 2 600 8 nil 76)
+  (test-sdpa-case! sess dt 1 3 3 260 t 77)
+  (test-sdpa-masked-rows! sess dt)
+  (test-ce-case! sess dt 'i64 6 11 (list 3 -100 0 10 5 7) 81)
+  (test-ce-case! sess dt 'i32 9 1000 (list 999 0 -100 17 500 3 -100 42 1) 82)
+  (test-ce-case! sess dt 'i64 20 7000
+                 (list 1 6999 -100 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19) 83)
+  (test-ce-edges! sess dt)
+  (test-linear-case! sess dt 5 7 19 91)
+  (test-linear-case! sess dt 1 70 33 92)
+  (test-linear-case! sess dt 40 48 17 93)
+  (test-linear-case! sess dt 400 400 8 94)
+  (test-sum-sq! sess dt 600001 101)
+  (test-sum-sq! sess dt 37 102)
+  (test-adamw-case! sess dt 203 t 111)
+  (test-adamw-case! sess dt 140000 t 112)
+  (test-adamw-case! sess dt 203 nil 113)
+  (test-empties! sess dt)
+  (test-review-regressions! sess dt)
+  (test-review2-regressions! sess dt)
+  (test-review3-regressions! sess dt)
+  (print (cat "  [PASS] all CPU_* verbs, dtype " (str dt)))
+  t)
+
+;; Entry point: builds the daemon (ASan+UBSan when ALIEN_ML_FUSED_ASAN=1), runs both dtypes, and checks leaks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((asan (equal (sh/getenv-or "ALIEN_ML_FUSED_ASAN" "0") "1"))
+         (rt-override (sh/getenv-or "ALIEN_ML_FUSED_RT" ""))
+         (rt-bin (if (fx> (len rt-override) 0)
+                   rt-override
+                   (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." asan))))
+         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+         (h0 (active-handles! sess))
+         (info (assert-ok "rt-info" (rt/rt-info sess))))
+    (assert-true "INFO advertises cpu_fused=1 on CPU" (equal (get-or info "cpu_fused" "") "1"))
+    (print (cat "=== M10 CPU fused ops (" (if asan "ASan+UBSan" "release") " daemon " rt-bin ") ==="))
+    (run-dtype! sess 'f32)
+    (run-dtype! sess 'f64)
+    (test-softmax-edges! sess 'f32)
+    (test-sdpa-p-agreement! sess)
+    (test-sdpa-zero-p-overflow! sess)
+    (test-review4-regressions! sess)
+    (test-errors! sess)
+    (test-standalone! sess)
+    (let ((h1 (active-handles! sess)))
+      (assert-true (cat "zero leaked handles (" (str h0) " -> " (str h1) ")") (fx= h0 h1))
+      (print "  [PASS] active_handles unchanged (zero leaked handles)"))
+    (assert-ok "rt-stop" (rt/rt-stop sess))
+    (test-cuda-reject! rt-bin)
+    (print "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED")
+    0))

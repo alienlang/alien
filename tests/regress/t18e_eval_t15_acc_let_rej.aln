@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: a typed record let binder rejects an accessor result whose field type disagrees.
+(struct Pt (pos (record (:x str) (:y i64))) (tag str))
+(def main () -> i64
+  (let* ((p (make-pt (map (quote :x) "s" (quote :y) 4) "a"))
+         ((q (record (:x i64) (:y i64))) (pt-pos p)))
+    (get q (quote :y))))

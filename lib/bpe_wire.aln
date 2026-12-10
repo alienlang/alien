@@ -1,0 +1,274 @@
+;;; Internal loaders and deterministic binary interchange for byte-level BPE models.
+(module bpe_wire
+  (export load-tiktoken load-hf with-specials decode-model encode-model)
+  (import result :as res)
+  (import bpe_pretok :as pre)
+  (import bpe_model :as m)
+  (import bpe_hf_guard :as guard)
+  (import crypto :as crypto)
+  (import json :as json)
+
+  ;; Normalizes syntax errors to a Result instead of throwing on an absent field or invalid offset.
+  (def- bad-file ((raw str) (l m/BpeLimits)) -> bool
+    (or (not (m/limits-ok? l)) (fx> (len raw) (m/bpelimits-file l))))
+
+  ;; Parses a decimal ID without converting an attacker-sized integer.
+  (def- digits ((s str) (i i64) (n i64) (v i64) (max i64)) -> i64
+    (if (fx= i n) v
+      (let* ((d (fx- (byte s i) 48)) (w (fx+ (fx* v 10) d)))
+        (if (or (fx< d 0) (fx> d 9) (fx> w max)) -1
+          (digits s (fx+ i 1) n w max)))))
+
+  ;; Checks the exact decoded length from the Base64 padding before taking an allocated slice.
+  (def- b64-size ((s str) (i i64) (j i64)) -> i64
+    (let ((n (fx- j i)))
+      (if (or (fx< n 4) (not (fx= (fxand n 3) 0))) -1
+        (fx- (fx* 3 (fxshr n 2))
+             (if (fx= (byte s (fx- j 1)) 61) (if (fx= (byte s (fx- j 2)) 61) 2 1) 0)))))
+
+  ;; Checks a nonempty rank record before taking a Base64 slice.
+  (def- rank-line ((s str) (i i64) (end i64) (next i64) (l m/BpeLimits) (p pre/Pattern)
+                    (left i64) (budget i64) (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
+    (let* ((gap (if (fx<= end (fx+ i 1400)) (string-find s " " i) -1))
+           (count (if (and (fx> gap i) (fx< gap end)) (b64-size s i gap) -1))
+           (id (if (and (fx> count 0) (fx< (fx+ gap 1) end))
+                 (digits s (fx+ gap 1) end 0 (m/bpelimits-id l)) -1)))
+      (if (or (fx<= left 0) (fx<= count 0) (fx> count (m/bpelimits-token l)) (fx> count budget) (fx< id 0))
+        (res/Err "bpe: invalid tiktoken rank line or limit exceeded")
+        (match (crypto/base64-decode (sub s i gap))
+          ((res/Err _) (res/Err "bpe: invalid rank token Base64"))
+          ((res/Ok b) (rank-lines s next l p (fx- left 1) (fx- budget count) (cons (cons b id) entries)))))))
+
+  ;; Skips empty LF/CRLF lines, including at EOF, without spending any entry or byte budget.
+  (def- rank-lines ((s str) (i i64) (l m/BpeLimits) (p pre/Pattern) (left i64) (budget i64)
+                    (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
+    (if (fx= i (len s)) (m/build-model entries nil nil p 0 l)
+      (let* ((next (string-find s "\n" i)) (line (if (fx< next 0) (len s) next))
+             (end (if (and (fx> line i) (fx= (byte s (fx- line 1)) 13)) (fx- line 1) line))
+             (after (if (fx< next 0) line (fx+ line 1))))
+        (if (fx= i end) (rank-lines s after l p left budget entries)
+          (rank-line s i end after l p left budget entries)))))
+
+  ;; Reads the standard padded Base64 and decimal-ID .tiktoken format.
+  (def load-tiktoken ((s str) (p pre/Pattern) (l m/BpeLimits)) -> (res/Result m/BpeModel str)
+    (if (bad-file s l) (res/Err "bpe: file exceeds limit or limits are invalid")
+      (rank-lines s 0 l p (m/bpelimits-entries l) (m/bpelimits-table l) nil)))
+
+  ;; Narrows only values already verified by a tag predicate in a JSON accessor.
+  (def- (narrow a b) ((x a)) -> b (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+  ;; Treats absent optional metadata the same as a JSON null.
+  (def- (absent? jv) ((x jv)) -> bool (or (null x) (json/json-null-p x)))
+
+  ;; HF optional bool fields default without coercing numbers or strings to booleans.
+  (def- (false-or-absent? jv) ((x jv)) -> bool (or (absent? x) (json/json-false-p x)))
+
+  ;; Bounds each new UTF-8 input before decoding the byte alphabet, and each ID before storage.
+  (def- (hf-vocab jv) ((v (map str jv)) (ks (list str)) (l m/BpeLimits) (left i64)
+                  (lookup (map str i64)) (out (list (pair str i64)))) -> (res/Result (pair (map str i64) (list (pair str i64))) str)
+    (if (null ks) (res/Ok (cons lookup out))
+      (let* ((s (car ks)) (raw-id (get v s)) (id (if (fixnump raw-id) (narrow raw-id) -1)))
+        (if (or (fx< id 0) (fx> id (m/bpelimits-id l)) (fx= (len s) 0)
+                (fx> (len s) (fx* 2 (m/bpelimits-token l))) (fx> (len s) (fx* 2 left)))
+          (res/Err "bpe: invalid HF vocab entry or limit exceeded")
+          (match (pre/gpt2-unicode-to-bytes s)
+            ((res/Err e) (res/Err e))
+            ((res/Ok token)
+             (if (or (fx> (len token) left) (fx> (len token) (m/bpelimits-token l)))
+               (res/Err "bpe: HF vocabulary exceeds byte budget")
+               (hf-vocab v (cdr ks) l (fx- left (len token)) (put lookup s id) (cons (cons token id) out)))))))))
+
+  ;; Accepts both the legacy "left right" spelling and current two-string merge arrays.
+  (def- (merge-sides jv) ((x jv)) -> (values str str)
+    (cond ((stringp x)
+           (let* ((s (str x)) (i (string-find s " " 0)))
+             (if (or (fx<= i 0) (fx>= (fx+ i 1) (len s))) (values "" "")
+               (values (sub s 0 i) (sub s (fx+ i 1) (len s))))))
+          ((and (vecp x) (fx= (len x) 2) (stringp (at x 0)) (stringp (at x 1)))
+           (values (str (at x 0)) (str (at x 1))))
+          (t (values "" ""))))
+
+  ;; Resolves explicit merge pairs to IDs before constructing the rank index.
+  (def- (hf-rules jv) ((rules (vec jv)) (v (map str i64)) (i i64) (n i64) (max i64)
+                  (out (list (tuple i64 i64 i64)))) -> (res/Result (list (tuple i64 i64 i64)) str)
+    (if (fx= i n) (res/Ok (reverse out))
+      (bind ((a str) (b str)) (merge-sides (at rules i))
+        (let* ((ai (get-or v a -1)) (bi (get-or v b -1)))
+          (if (or (fx< ai 0) (fx< bi 0) (fx> (fx+ (len a) (len b)) (fx* 2 max)))
+            (res/Err "bpe: HF merge references missing or oversized token")
+            (let ((ci (get-or v (cat a b) -1)))
+              (if (fx< ci 0) (res/Err "bpe: HF merge has no output ID")
+                (hf-rules rules v (fx+ i 1) n max (cons (vec ai bi ci) out)))))))))
+
+  ;; The supported literal policy does not pretend to implement single_word or whitespace stripping.
+  (def- (hf-added jv) ((rows (vec jv)) (i i64) (n i64) (out (list (pair str i64)))) -> (res/Result (list (pair str i64)) str)
+    (if (fx= i n) (res/Ok out)
+      (let ((raw (at rows i)))
+        (if (not (mapp raw)) (res/Err "bpe: invalid HF added-token entry")
+          (let* (((row (map str jv)) (narrow raw)) (text (get row "content")) (id (get row "id")))
+            (if (or (not (stringp text)) (not (fixnump id))
+                    (not (false-or-absent? (get row "single_word"))) (not (false-or-absent? (get row "lstrip")))
+                    (not (false-or-absent? (get row "rstrip"))))
+              (res/Err "bpe: invalid or unsupported HF added-token flags")
+              (hf-added rows (fx+ i 1) n (cons (cons (str text) (narrow id)) out))))))))
+
+  ;; Rejects pipeline stages whose normalization, affixes or token insertion would change results.
+  (def- (byte-stage? jv) ((x jv)) -> bool
+    (and (mapp x) (equal (get (narrow x) "type") "ByteLevel")))
+
+  ;; Selects GPT-2 splitting or a single raw piece; unsupported configured pipelines fail closed.
+  (def- (hf-pipeline jv) ((root (map str jv))) -> (res/Result pre/Pattern str)
+    (let* ((raw (get root "pre_tokenizer")) (post (get root "post_processor")) (use (if (mapp raw) (get (narrow raw) "use_regex") nil)))
+      (cond ((or (not (absent? (get root "normalizer"))) (not (absent? (get root "truncation")))
+                 (not (absent? (get root "padding"))) (not (byte-stage? raw))
+                 (not (byte-stage? (get root "decoder"))) (not (or (absent? post) (byte-stage? post)))
+                 (and (mapp raw) (not (false-or-absent? (get (narrow raw) "add_prefix_space")))))
+             (res/Err "bpe: unsupported HF pipeline (explicit ByteLevel pre_tokenizer and decoder required)"))
+            ((json/json-false-p use) (res/Ok (pre/Raw)))
+            ((or (absent? use) (json/json-true-p use)) (res/Ok (pre/Gpt2)))
+            (t (res/Err "bpe: invalid HF use_regex flag")))))
+
+  ;; Checks model options, input shapes, and element counts before constructing tokenizer tables.
+  (def- (hf-model jv) ((root (map str jv)) (cfg (map str jv)) (p pre/Pattern)
+                  (l m/BpeLimits)) -> (res/Result m/BpeModel str)
+    (let* ((vv (get cfg "vocab")) (rr (get cfg "merges")) (aa (get root "added_tokens"))
+           (suffix (get cfg "end_of_word_suffix")) (prefix (get cfg "continuing_subword_prefix"))
+           (ignore (get cfg "ignore_merges")) (kind (get cfg "type")))
+      (cond ((or (not (or (null kind) (equal kind "BPE"))) (not (mapp vv)) (not (vecp rr))
+                 (not (or (absent? aa) (vecp aa)))) (res/Err "bpe: invalid HF BPE schema"))
+            ((or (not (or (absent? suffix) (equal suffix ""))) (not (or (absent? prefix) (equal prefix "")))
+                 (not (false-or-absent? (get cfg "byte_fallback"))) (not (false-or-absent? (get cfg "fuse_unk")))
+                 (not (absent? (get cfg "unk_token"))) (not (absent? (get cfg "dropout")))
+                 (not (or (false-or-absent? ignore) (json/json-true-p ignore))))
+             (res/Err "bpe: unsupported HF BPE options"))
+            ((or (fx> (len vv) (m/bpelimits-entries l)) (fx> (len rr) (m/bpelimits-entries l))
+                 (and (vecp aa) (fx> (len aa) (m/bpelimits-specials l)))) (res/Err "bpe: HF entry count exceeds limits"))
+            (t (let (((v (map str jv)) (narrow vv)) ((rules (vec jv)) (narrow rr))
+                     ((added (vec jv)) (if (vecp aa) (narrow aa) (vec))))
+                 (match (hf-vocab v (map-keys v) l (m/bpelimits-table l) (map) nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok parsed)
+                    (match (hf-rules rules (car parsed) 0 (len rules) (m/bpelimits-token l) nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok merges)
+                       (match (hf-added added 0 (len added) nil)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok specials)
+                          (m/build-model (cdr parsed) specials merges p (if (json/json-true-p ignore) 2 1) l))))))))))))
+
+  ;; Loads ByteLevel BPE vocab, merges and literal added tokens; ambiguity in JSON keys is an error.
+  (def (load-hf jv) ((raw str) (l m/BpeLimits)) -> (res/Result m/BpeModel str)
+    (if (or (bad-file raw l) (not (guard/preflight raw l))) (res/Err "bpe: invalid tokenizer JSON or limit exceeded")
+      (let* ((decoded (json/parse-unique raw)) (root (cdr decoded)))
+        (if (or (not (car decoded)) (not (mapp root))) (res/Err "bpe: invalid tokenizer JSON")
+          (let* (((r (map str jv)) (narrow root)) (cfg (get r "model")))
+            (if (not (mapp cfg)) (res/Err "bpe: missing HF model")
+              (match (hf-pipeline r)
+                ((res/Err e) (res/Err e)) ((res/Ok p) (hf-model r (narrow cfg) p l)))))))))
+
+  ;; Builds an ID-ordered list of vocabulary or special records without borrowing decode spans.
+  (def- list-entries ((b m/BpeModel) (which (map str i64)) (i i64)
+                      (out (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx< i 0) out
+      (let ((s (m/token-by-id b i)))
+        (list-entries b which (fx- i 1) (if (fx= (get-or which s -1) i) (cons (cons s i) out) out)))))
+
+  ;; Reconstructs the dense merge-order vector from the pair index before writing or cloning a model.
+  (def- order-rules ((rules (map i64 i64)) (keys (list i64)) (out !i64-vec)) -> i64-vec
+    (if (null keys) out
+      (let* ((key (car keys)) (v (get-or rules key 0)))
+        (order-rules rules (cdr keys) (i64-vec-set out (fxshr v 20) (fxor (fxshl key 20) (fxand v 1048575)))))))
+
+  ;; Converts the compact ordered merge representation into validated builder tuples.
+  (def- list-rules ((v i64-vec) (i i64) (xs (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (if (fx< i 0) xs
+      (let ((r (i64-vec-ref v i)))
+        (list-rules v (fx- i 1) (cons (vec (fxshr r 40) (fxand (fxshr r 20) 1048575) (fxand r 1048575)) xs)))))
+
+  ;; Recovers explicit pairs in priority order, not hash-table order.
+  (def- model-rules ((b m/BpeModel)) -> (list (tuple i64 i64 i64))
+    (let* ((r (m/bpemodel-rules b)) (n (len r)))
+      (list-rules (order-rules r (map-keys r) (i64-vec-make n 0)) (fx- n 1) nil)))
+
+  ;; Revalidates special limits and the ID namespace against the existing vocabulary.
+  (def with-specials ((b m/BpeModel) (xs (list (pair str i64)))) -> (res/Result m/BpeModel str)
+    (m/build-model (list-entries b (m/bpemodel-ranks b) (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1) nil)
+      xs (model-rules b) (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpemodel-limits b)))
+
+  ;; Stable numeric IDs for each pre-tokenization pattern.
+  (def- pattern-code ((p pre/Pattern)) -> i64
+    (match p ((pre/Gpt2) 0) ((pre/Cl100k) 1) ((pre/O200k) 2) ((pre/Raw) 3)))
+
+  ;; Only called after checking the binary enum bound.
+  (def- wire-pattern ((p i64)) -> pre/Pattern
+    (case p (0 (pre/Gpt2)) (1 (pre/Cl100k)) (2 (pre/O200k)) (else (pre/Raw))))
+
+  ;; Accumulates an exact serialization size before allocating the result buffer.
+  (def- size-entries ((xs (list (pair str i64))) (n i64)) -> i64
+    (if (null xs) n (size-entries (cdr xs) (fx+ n (fx+ 8 (len (car (car xs))))))))
+
+  ;; Serializes one directory of ID, length, and raw bytes records.
+  (def- write-entries ((xs (list (pair str i64))) (out !strbuf)) -> !strbuf
+    (if (null xs) out
+      (let* ((p (car xs)) (token (car p)) ((a !strbuf) (strbuf-push-u32! out (cdr p)))
+             ((b !strbuf) (strbuf-push-u32! a (len token))))
+        (write-entries (cdr xs) (strbuf-push-str! b token)))))
+
+  ;; Writes explicit pairs in positional priority order, including their output IDs.
+  (def- write-rules ((xs (list (tuple i64 i64 i64))) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (let* ((p (car xs)) ((a !strbuf) (strbuf-push-u32! out (at p 0)))
+             ((b !strbuf) (strbuf-push-u32! a (at p 1))))
+        (write-rules (cdr xs) (strbuf-push-u32! b (at p 2))))))
+
+  ;; Emits ALNBPE1: an 8-byte magic, five u32 fields, then rank, special and merge tables.
+  (def encode-model ((b m/BpeModel)) -> (res/Result str str)
+    (let* ((r (m/bpemodel-ranks b)) (sp (m/bpemodel-specials b)) (nr (len r)) (ns (len sp))
+           (nm (len (m/bpemodel-rules b))) (n (fx- (fxshr (i32-vec-len (m/bpemodel-spans b)) 1) 1))
+           (rs (list-entries b r n nil)) (ss (list-entries b sp n nil))
+           (size (size-entries rs (size-entries ss (fx+ 28 (fx* nm 12))))))
+      (if (fx> size (m/bpelimits-file (m/bpemodel-limits b))) (res/Err "bpe: binary output exceeds limit")
+        (let* (((a !strbuf) (strbuf-push-str! (strbuf-new size) "ALNBPE1\n"))
+               ((h !strbuf) (strbuf-push-u32! a (pattern-code (m/bpemodel-pattern b))))
+               ((i !strbuf) (strbuf-push-u32! h (m/bpemodel-mode b)))
+               ((j !strbuf) (strbuf-push-u32! i nr)) ((k !strbuf) (strbuf-push-u32! j ns))
+               ((header !strbuf) (strbuf-push-u32! k nm))
+               ((body !strbuf) (write-entries rs header)) ((all !strbuf) (write-entries ss body)))
+          (res/Ok (write-rules (model-rules b) all))))))
+
+  ;; Checks sizes without allocating any entry strings, validating both sections before reads.
+  (def- scan-directory ((s str) (i i64) (n i64) (l m/BpeLimits) (budget i64)) -> (values i64 i64)
+    (cond ((fx= n 0) (values i budget)) ((fx> i (fx- (len s) 8)) (values -1 0))
+          (t (let ((id (bytes-u32-at s i)) (size (bytes-u32-at s (fx+ i 4))) (p (fx+ i 8)))
+               (if (or (fx> id (m/bpelimits-id l)) (fx= size 0) (fx> size (m/bpelimits-token l))
+                       (fx> size budget) (fx> size (fx- (len s) p))) (values -1 0)
+                 (scan-directory s (fx+ p size) (fx- n 1) l (fx- budget size)))))))
+
+  ;; Materializes a directory only after scan-directory has accepted it.
+  (def- read-directory ((s str) (i i64) (n i64) (out (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx= n 0) out
+      (let* ((p (fx+ i 8)) (j (fx+ p (bytes-u32-at s (fx+ i 4)))))
+        (read-directory s j (fx- n 1) (cons (cons (sub s p j) (bytes-u32-at s i)) out)))))
+
+  ;; Materializes merge records backwards to preserve positional priorities.
+  (def- read-rules ((s str) (first i64) (end i64) (out (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (if (fx= first end) out
+      (let ((i (fx- end 12)))
+        (read-rules s first i (cons (vec (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)) (bytes-u32-at s (fx+ i 8))) out)))))
+
+  ;; Parses bounded, versioned binary data and rejects out-of-range counts, modes and trailing bytes.
+  (def decode-model ((s str) (l m/BpeLimits)) -> (res/Result m/BpeModel str)
+    (if (or (bad-file s l) (fx< (len s) 28) (not (string-eq-at s 0 "ALNBPE1\n")))
+      (res/Err "bpe: invalid binary file header or limit exceeded")
+      (let ((p (bytes-u32-at s 8)) (mode (bytes-u32-at s 12)) (nr (bytes-u32-at s 16))
+            (ns (bytes-u32-at s 20)) (nm (bytes-u32-at s 24)))
+        (if (or (fx> p 3) (fx> mode 2) (fx= nr 0) (fx> nr (m/bpelimits-entries l))
+                (fx> ns (m/bpelimits-specials l)) (fx> nm (m/bpelimits-entries l))
+                (and (fx= mode 0) (fx> nm 0))) (res/Err "bpe: invalid binary counts or enums")
+          (bind ((after-v i64) (left i64)) (scan-directory s 28 nr l (m/bpelimits-table l))
+            (if (fx< after-v 0) (res/Err "bpe: invalid binary vocabulary")
+              (bind ((after-s i64) (_left i64)) (scan-directory s after-v ns l left)
+                (if (or (fx< after-s 0) (not (fx= (fx+ after-s (fx* nm 12)) (len s))))
+                  (res/Err "bpe: truncated or trailing binary data")
+                  (m/build-model (read-directory s 28 nr nil) (read-directory s after-v ns nil)
+                    (read-rules s after-s (len s) nil) (wire-pattern p) mode l))))))))))

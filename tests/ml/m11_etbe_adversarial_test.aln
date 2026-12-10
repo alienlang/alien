@@ -1,0 +1,161 @@
+#!/usr/bin/env alien-run
+;;; M11: Elastic Giant-TBE (ETBE_*) adversarial regression suite for the in-process GPU FFI runtime.
+;;;
+;;; Builds libalien_ml_rt.so and tests/ml/m11_etbe_adversarial_harness.c with strict C11 flags
+;;; (-Wall -Wextra -Werror -Wshadow), then on a live CUDA GPU runs:
+;;;   1. hostile ETBE RPC probes (size overflows, shard-map wrap and misalignment, hostile dirty rows,
+;;;      out-of-shard recovery windows, forged delta files, traversal, stale handles, malformed P2P),
+;;;   2. per-context isolation (closing a non-last context leaves the survivor's module and writer intact),
+;;;   3. the same probes under ASan+UBSan and the two-context writer stress under TSan (when a sanitizer
+;;;      compiler exists), and
+;;;   4. compute-sanitizer memcheck / racecheck / synccheck over the hostile probes (when available).
+;;; Prints M11_ETBE_ADVERSARIAL_PASSED, or a [SKIP-SUITE] line without a CUDA GPU.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Reports a failed check and exits non-zero.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m11_etbe_adversarial_test: " label))))
+
+;; Prints each line of text with a prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Strict C flags shared by every build.
+(def- c-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wshadow"))
+
+;; Runtime library sources (the Vulkan dispatch units are linked alongside, as in the Makefile).
+(def- lib-srcs () -> (list str)
+  (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+        "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"))
+
+;; Runs argv with env, prints PASS/FAIL, relays output on failure (or always when show), returns rc == 0.
+(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show bool)) -> bool (!io !exec)
+  (let* ((res (sh/exec-env env argv ""))
+         (ok (fx= (at res 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (or show (not ok))
+      (progn
+        (relay-lines "  " (s/split-lines (s/rstrip-nl (at res 1))))
+        (relay-lines "  [err] " (s/split-lines (s/rstrip-nl (at res 2)))))
+      t)
+    ok))
+
+;; Probes whether cc compiles and runs a trivial program with flag.
+(def- san-works-p ((cc str) (flag str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "san_probe.c"))
+         (out (sh/path-join tmp "san_probe"))
+         (_w (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (list cc flag src "-o" out) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+
+;; First compiler of ALIEN_ML_SAN_CC, clang, gcc that supports ASan+UBSan and TSan ("" when none).
+(def- find-san-cc ((cands (list str)) (tmp str)) -> str (!fs !fs-ro !exec !try)
+  (cond
+    ((null cands) "")
+    ((and (san-works-p (car cands) "-fsanitize=address,undefined" tmp) (san-works-p (car cands) "-fsanitize=thread" tmp))
+     (car cands))
+    (t (find-san-cc (cdr cands) tmp))))
+
+;; Candidate sanitizer compilers in preference order.
+(def- san-cands () -> (list str) (!fs-ro !exec)
+  (let ((env-cc (sh/getenv "ALIEN_ML_SAN_CC"))
+        (c (sh/which "clang"))
+        (g (sh/which "gcc")))
+    (append (if (and (stringp env-cc) (fx> (len env-cc) 0)) (list env-cc) nil)
+            (append (if (null c) nil (list c)) (if (null g) nil (list g))))))
+
+;; True when nvidia-smi reports at least one GPU.
+(def- has-gpu-p () -> bool (!fs-ro !exec !try)
+  (let ((ns (sh/which "nvidia-smi")))
+    (and (not (null ns))
+         (let ((r (sh/exec-cmd (list ns "--query-gpu=name" "--format=csv,noheader") "")))
+           (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))))))
+
+;; compute-sanitizer from CUDA_HOME, /usr/local/cuda or PATH ("" when absent).
+(def- find-csan () -> str (!fs-ro !exec)
+  (let* ((home (sh/getenv "CUDA_HOME"))
+         (c1 (if (and (stringp home) (fx> (len home) 0)) (cat home "/bin/compute-sanitizer") ""))
+         (c2 "/usr/local/cuda/bin/compute-sanitizer")
+         (w (sh/which "compute-sanitizer")))
+    (cond
+      ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+      ((sh/exec-p c2) c2)
+      ((null w) "")
+      (t w))))
+
+;; Builds the runtime library under lib-dir and links the harness against it with extra flags.
+(def- build-pair! ((cc str) (tag str) (extra (list str)) (lib-dir str) (h-bin str)) -> bool (!io !exec)
+  (and (run-step! (cat tag " libalien_ml_rt.so")
+                  (append (cons cc extra) (append (c-flags) (append (lib-srcs)
+                          (list "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
+                  nil nil)
+       (run-step! (cat tag " m11_etbe_adversarial_harness")
+                  (append (cons cc extra) (append (c-flags)
+                          (list "tests/ml/m11_etbe_adversarial_harness.c" (cat "-L" lib-dir) (cat "-Wl,-rpath," lib-dir)
+                                "-lalien_ml_rt" "-o" h-bin "-pthread" "-ldl" "-lm")))
+                  nil nil)))
+
+;; Runs the three harness modes on one build; returns t when all pass.
+(def- run-modes! ((tag str) (h-bin str) (work str) (env (list (pair str str))) (modes (list str))) -> bool (!io !exec)
+  (if (null modes)
+    t
+    (let ((ok (run-step! (cat tag " " (car modes)) (list h-bin (car modes) work) env t)))
+      (and (run-modes! tag h-bin work env (cdr modes)) ok))))
+
+;; Runs the hostile probes under each compute-sanitizer tool, requiring a clean summary.
+(def- run-csan! ((csan str) (h-bin str) (work str) (tools (list str))) -> bool (!io !exec)
+  (if (null tools)
+    t
+    (let ((ok (run-step! (cat "compute-sanitizer --tool " (car tools) " hostile ETBE probes")
+                         (list csan "--tool" (car tools) "--error-exitcode" "97" "--print-limit" "20"
+                               h-bin "--hostile" work)
+                         nil nil)))
+      (and (run-csan! csan h-bin work (cdr tools)) ok))))
+
+;; Sanitizer builds (ASan+UBSan hostile + multi-ctx, TSan stress) when a sanitizer compiler exists.
+(def- run-sanitizers! ((san-cc str) (tmp str) (work str)) -> bool (!io !fs !exec !try)
+  (if (fx= (len san-cc) 0)
+    (progn (print "[SKIP] ASan+UBSan+TSan: sanitizer compiler not found (set ALIEN_ML_SAN_CC)") t)
+    (let* ((adir (sh/path-join tmp "asan"))
+           (tdir (sh/path-join tmp "tsan"))
+           (_m (sh/exec-cmd (list "mkdir" "-p" adir tdir) ""))
+           (a-bin (sh/path-join adir "harness"))
+           (t-bin (sh/path-join tdir "harness"))
+           (a-ok (and (build-pair! san-cc "asan+ubsan" (list "-O1" "-g" "-fsanitize=address,undefined"
+                                                             "-fno-sanitize-recover=all") adir a-bin)
+                      (run-modes! "ASan+UBSan" a-bin work
+                                  (list (cons "ASAN_OPTIONS" "detect_leaks=0:protect_shadow_gap=0:halt_on_error=1")
+                                        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
+                                  (list "--hostile" "--multictx"))))
+           (t-ok (and (build-pair! san-cc "tsan" (list "-O1" "-g" "-fsanitize=thread") tdir t-bin)
+                      (run-modes! "TSan" t-bin work
+                                  (list (cons "TSAN_OPTIONS" "halt_on_error=1:second_deadlock_stack=1"))
+                                  (list "--tsan" "--multictx")))))
+      (and a-ok t-ok))))
+
+;; Suite entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (has-gpu-p))
+    (progn (print "[SKIP-SUITE] m11_etbe_adversarial_test: no CUDA GPU visible") 0)
+    (let* ((tmp (sh/mktemp-dir "m11-etbe-adv"))
+           (work (sh/path-join tmp "work"))
+           (rdir (sh/path-join tmp "rel"))
+           (_m (sh/exec-cmd (list "mkdir" "-p" work rdir) ""))
+           (cc-opt (let ((g (sh/which "gcc"))) (if (null g) (sh/which "cc") g)))
+           (cc (if (null cc-opt) "" cc-opt))
+           (_cc (check! "C compiler required" (fx> (len cc) 0)))
+           (h-bin (sh/path-join rdir "harness"))
+           (rel-ok (and (build-pair! cc "gcc -O2 -Wshadow" (list "-O2") rdir h-bin)
+                        (run-modes! "release" h-bin work nil (list "--hostile" "--multictx" "--tsan"))))
+           (csan (find-csan))
+           (cs-ok (if (fx= (len csan) 0)
+                    (progn (print "[SKIP] compute-sanitizer: not found (set CUDA_HOME)") t)
+                    (and rel-ok (run-csan! csan h-bin work (list "memcheck" "racecheck" "synccheck")))))
+           (san-ok (run-sanitizers! (find-san-cc (san-cands) tmp) tmp work)))
+      (sh/rm-rf tmp)
+      (check! "one or more ETBE adversarial gates failed" (and rel-ok cs-ok san-ok))
+      (print "M11_ETBE_ADVERSARIAL_PASSED")
+      0)))

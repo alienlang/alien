@@ -1,0 +1,80 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm_embedded_example_test.aln -- Verifies examples/wasm_embedded/dsp_signal.aln
+;;; Builds with --target wasm32-unknown-unknown --lib -O2 --wasm-embedded, audits binary hygiene
+;;; (0 imports, <= 8 pages, stripped name section, no EH tag section), and asserts exact outputs for
+;;; every C-ABI export live in Node/V8.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- check-wasm ((src str) (wasm str)) -> i64 (!io !fs-ro !exec)
+  (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                               "--wasm-embedded" "--file" src "--out-obj" wasm) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] wasm-embedded compile:\n" (at cr 1) (at cr 2))) 1)
+      (let ((raw (read-file wasm)))
+        (if (and (fx> (len raw) 16) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+                 (fx= (byte raw 2) 115) (fx= (byte raw 3) 109))
+          (progn (print (cat "[PASS] wasm-embedded build: " (str (len raw)) " bytes")) 0)
+          (progn (print-err "[FAIL] wasm-embedded output missing WASM magic") 1))))))
+
+(def- check-runtime ((wasm str) (js str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] wasm-embedded runtime check: node not found") 0)
+      (progn
+        (write-file js
+          (cat "import fs from 'fs';\n"
+               "const bytes = fs.readFileSync(process.argv[2]);\n"
+               "const mod = new WebAssembly.Module(bytes);\n"
+               "const imports = WebAssembly.Module.imports(mod);\n"
+               "if (imports.length !== 0) { console.error('UNEXPECTED IMPORTS', imports); process.exit(2); }\n"
+               "if (WebAssembly.Module.customSections(mod, 'name').length !== 0) {\n"
+               "  console.error('UNSTRIPPED NAME SECTION'); process.exit(5);\n"
+               "}\n"
+               "// Walk top-level WASM sections to verify no EH tag section (id=13).\n"
+               "let off = 8, hasTag = false;\n"
+               "while (off < bytes.length) {\n"
+               "  const id = bytes[off++];\n"
+               "  let sz = 0, shift = 0;\n"
+               "  while (true) { const b = bytes[off++]; sz |= (b & 0x7f) << shift; if ((b & 0x80) === 0) break; shift += 7; }\n"
+               "  if (id === 13) hasTag = true;\n"
+               "  off += sz;\n"
+               "}\n"
+               "if (hasTag) { console.error('UNEXPECTED EH TAG SECTION'); process.exit(6); }\n"
+               "const inst = new WebAssembly.Instance(mod, {});\n"
+               "const e = inst.exports;\n"
+               "const pages = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "if (pages > 8) { console.error('TOO MANY PAGES', pages); process.exit(3); }\n"
+               "const rc = e.alien_lib_init();\n"
+               "const ema = e.dsp_ema_step(100n, 200n);\n"
+               "const clpLo = e.dsp_clamp(-5n, 0n, 1023n);\n"
+               "const clpMid = e.dsp_clamp(42n, 0n, 1023n);\n"
+               "const clpHi = e.dsp_clamp(1500n, 0n, 1023n);\n"
+               "const fld = e.dsp_ring_fold(1n, 10000n);\n"
+               "let wantFld = 1n;\n"
+               "for (let i = 0n; i < 10000n; ++i) {\n"
+               "  const smp = (i * 37n + 13n) & 1023n;\n"
+               "  wantFld = (wantFld * 31n + smp) & 1073741823n;\n"
+               "}\n"
+               "if (rc !== 0 || ema !== 112n || clpLo !== 0n || clpMid !== 42n || clpHi !== 1023n || fld !== wantFld) {\n"
+               "  console.error('MISMATCH', { rc, ema, clpLo, clpMid, clpHi, fld, wantFld }); process.exit(4);\n"
+               "}\n"
+               "console.log(`pages=${pages} imports=0 stripped=1 eh_tag=0 init=${rc} ema=${ema} clamp=${clpLo}/${clpMid}/${clpHi} fold=${fld}`);\n"))
+        (let* ((vr (sh/exec-cmd (list node js wasm) ""))
+               (out (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (s/contains out "imports=0") (s/contains out "stripped=1")
+                   (s/contains out "eh_tag=0") (s/contains out "ema=112")
+                   (s/contains out "clamp=0/42/1023") (s/contains out "fold=540374441"))
+            (progn (print (cat "[PASS] wasm-embedded live audit: " out)) 0)
+            (progn (print-err (cat "[FAIL] wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src "examples/wasm_embedded/dsp_signal.aln")
+         (work (sh/mktemp-dir "alien-wasm-emb-"))
+         (wasm (cat work "/dsp_signal.wasm"))
+         (js (cat work "/verify.mjs"))
+         (f1 (check-wasm src wasm))
+         (f2 (if (fx= f1 0) (check-runtime wasm js) 1))
+         (_ (sh/rm-rf work)))
+    (if (fx= (fx+ f1 f2) 0) 0 1)))

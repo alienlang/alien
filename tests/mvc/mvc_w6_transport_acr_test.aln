@@ -1,0 +1,532 @@
+;;; tests/mvc/mvc_w6_transport_acr_test.aln -- Live ACR integration tests for Wave 6 Battery 1 unified transport
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w6_transport_acr_test.aln --run main
+;;; Returns 42 on full pass (matching tests/mvc/run_mvc_tests.aln convention).
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_grpc_tls :as gt)
+(import acr_h2 :as h2)
+(import acr_h3 :as h3)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+(import mvc.controller :as ctrl)
+(import mvc.migrate :as mig)
+(import mvc.router :as routes)
+(import mvc.transport_core :as trc)
+(import mvc.types :as mvc)
+(import web.h3_server :as h3s)
+(import web.proxy :as proxy)
+(import web.tls_split :as tsplit)
+(import web.types :as wt)
+(import web.unified :as unified)
+
+;; Abort immediately with a diagnostic message when an invariant fails.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "mvc_w6_transport_acr_test FAIL: " label))))
+
+;; Unwrap a nullable resource or abort with label.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "mvc_w6_transport_acr_test FAIL: " label)) val))
+
+;; True iff haystack contains needle.
+(def- contains ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; ---------------------------------------------------------------------------
+;; 1. Test Routes & Controller Actions
+;; ---------------------------------------------------------------------------
+
+;; Fast MVC endpoint returning protocol name + setting a session flash to verify TLS Secure/__Host- cookies.
+(def- act-hello ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let* ((req (mvc/mvcctx-req ctx))
+         (pname (match (wt/webreq-proto req)
+                  ((wt/ProtoH1) "h1")
+                  ((wt/ProtoH2) "h2")
+                  ((wt/ProtoH3) "h3")
+                  (_ "other")))
+         (s (mvc/mvcctx-session ctx))
+         (w (wt/resp-json 200 (cat "{\"ok\":true,\"proto\":\"" pname "\"}"))))
+    (mvc/make-mvcresp w s (mvc/FlashNotice "hi"))))
+
+;; Slow MVC endpoint sleeping 350 ms to exercise mid-flight drain and 503 admission rejection.
+(def- act-slow ((_svc app/MvcServices) (_ctx mvc/MvcCtx)) -> mvc/MvcResp !actors
+  (recv-match ((:after 350) nil))
+  (mvc/mvc-resp-of (wt/resp-text 200 "slow-done")))
+
+;; Very slow MVC endpoint sleeping 700 ms to exercise Phase A drain grace expiry -> ShutdownDeadlineExpired.
+(def- act-very-slow ((_svc app/MvcServices) (_ctx mvc/MvcCtx)) -> mvc/MvcResp !actors
+  (recv-match ((:after 700) nil))
+  (mvc/mvc-resp-of (wt/resp-text 200 "very-slow-done")))
+
+;; Upload endpoint echoing body length (for TLS H1 pre-body 413 testing).
+(def- act-upload ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let ((n (match (wt/webreq-body (mvc/mvcctx-req ctx)) ((wt/ReqBytes b) (len b)) (_ 0))))
+    (mvc/mvc-resp-of (wt/resp-text 200 (cat "len=" (str n))))))
+
+;; Controller actions wired into defroutes.
+(ctrl/defcontroller W6Ctrl ((svc app/MvcServices))
+  (:action hello ((ctx mvc/MvcCtx)) -> mvc/MvcResp (act-hello svc ctx))
+  (:action slow ((ctx mvc/MvcCtx)) -> mvc/MvcResp !actors (act-slow svc ctx))
+  (:action very-slow ((ctx mvc/MvcCtx)) -> mvc/MvcResp !actors (act-very-slow svc ctx))
+  (:action upload ((ctx mvc/MvcCtx)) -> mvc/MvcResp (act-upload svc ctx)))
+
+;; Compiled MVC route table for all Battery 1 ACR integration tests.
+(routes/defroutes w6-routes ((svc app/MvcServices))
+  (:effects !io !actors !try !fs-ro !fs)
+  (:get "/hello" (W6Ctrl hello) :as hello)
+  (:get "/slow" (W6Ctrl slow) :as slow)
+  (:get "/very-slow" (W6Ctrl very-slow) :as very-slow)
+  (:post "/upload" (W6Ctrl upload) :as upload))
+
+;; Unwrap compiled w6-routes or fail.
+(def- must-routes () -> routes/MvcRoutes
+  (match (w6-routes)
+    ((res/Ok r) r)
+    ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Build volatile in-memory MvcAppCfg with 32-byte test secret and optional origin/port.
+(def- mk-app-cfg ((port i64) (origin str)) -> app/MvcAppCfg
+  (app/make-mvcappcfg port origin "" (mig/DurableMemory)
+    "0123456789abcdef0123456789abcdef" nil "w6-test" nil 1 1
+    nil nil nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+
+;; ---------------------------------------------------------------------------
+;; 2. Socket Leak & TLS H1 Client Helpers
+;; ---------------------------------------------------------------------------
+
+;; Count open socket descriptors in /proc/self/fd for FD-leak verification.
+(def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null names)
+    acc
+    (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+      (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
+
+;; Current open socket descriptor count in this process.
+(def- sock-count () -> i64 !fs-ro
+  (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+;; Poll up to tries x 100 ms until open socket count drops to <= want.
+(def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
+  (let ((n (sock-count)))
+    (if (or (fx<= n want) (fx<= tries 0))
+      n
+      (recv-match ((:after 100) (await-socks want (fx- tries 1)))))))
+
+;; Read full TLS HTTP/1.1 response (Connection: close) under monotonic deadline.
+(def- tls-h1-read-all ((conn tls/TLSConnection) (acc (list str)) (dl-ns i64)) -> str !io
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (progn (tls/acr-tls-close conn) (if (null acc) "" (bytes-concat (reverse acc))))
+      (let ((rd (tls/acr-tls-read conn rem)))
+        (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+          (progn
+            (if (not (null rd)) (tls/acr-tls-close (car rd)) nil)
+            (if (null acc) "" (bytes-concat (reverse acc))))
+          (tls-h1-read-all (car rd) (cons (cdr rd) acc) dl-ns))))))
+
+;; Send raw HTTP/1.1 request bytes over pinned TLS 1.3 ALPN "http/1.1" and read full response.
+(def- tls-h1-raw ((port i64) (pin str) (raw-req str)) -> str (!io !fs-ro)
+  (let* ((conn (need "tls h1 connect"
+                 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1"))))
+         (c1 (need "tls h1 write" (tls/acr-tls-write conn raw-req))))
+    (tls-h1-read-all c1 nil (fx+ (net/acr-monotonic-ns) 5000000000))))
+
+;; Issue pinned TLS HTTP/1.1 GET with canonical Host: 127.0.0.1:<port>.
+(def- tls-h1-get ((port i64) (pin str) (path str)) -> str (!io !fs-ro)
+  (tls-h1-raw port pin
+    (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n")))
+
+;; True iff ShutdownOutcome is ShutdownGraceful.
+(def- graceful-p ((o trc/ShutdownOutcome)) -> bool
+  (match o ((trc/ShutdownGraceful) t) (_ nil)))
+
+;; True iff ShutdownOutcome is ShutdownDeadlineExpired.
+(def- expired-p ((o trc/ShutdownOutcome)) -> bool
+  (match o ((trc/ShutdownDeadlineExpired) t) (_ nil)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Test 1: Validation Guards (Prod port == 0, Public Alt-Svc Withheld, etc.)
+;; ---------------------------------------------------------------------------
+
+;; Verify unified-validate-mvc-cfg, mvc-serve-unified, and mvc-runtime-install-bound-origin reject invalid configs fail-closed.
+(def- test-validation-guards ((cert str) (key str)) -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((rts (must-routes))
+         (ucfg-p0 (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key))
+         (mopts-prod (unified/unified-mvc-default-opts))
+         (r-prod-p0 (appu/mvc-serve-unified (mk-app-cfg 0 "")
+                      (appu/mvc-transport-unified ucfg-p0 mopts-prod 2000 (trc/ShutdownNone))
+                      rts w6-routes-dispatch app/mvc-no-jobs))
+         (mopts-alt (unified/make-unifiedmvcopts nil t t nil))
+         (ucfg-h3-alt (unified/make-unifiedservercfg "127.0.0.1" 8443 1 t t nil cert key key 3600 65536 16 16 5000 nil))
+         (ucfg-h3-badseed (unified/unified-mvc-pinned-h3-cfg "127.0.0.1" 8443 cert key "short"))
+         (ucfg-8443 (unified/unified-mvc-tls-cfg "127.0.0.1" 8443 cert key))
+         (r-conflict (appu/mvc-serve-unified (mk-app-cfg 9000 "https://127.0.0.1:8443")
+                       (appu/mvc-transport-unified ucfg-8443 mopts-prod 2000 (trc/ShutdownNone))
+                       rts w6-routes-dispatch app/mvc-no-jobs))
+         (r-world-flag (appu/mvc-serve-unified (mk-app-cfg 0 "")
+                         (appu/mvc-transport-unified ucfg-p0 (unified/make-unifiedmvcopts nil t nil t)
+                           2000 (trc/ShutdownFlagFile "/tmp/alien_w6_world_writable_reject.flag" 50))
+                         rts w6-routes-dispatch app/mvc-no-jobs))
+         ;; M5: group-writable (0770) parent directory MUST also be rejected fail-closed!
+         (gdir (cat "/tmp/alien_w6_grp_" (str (net/acr-monotonic-ns))))
+         (_gmk (xa-try (lambda () (sys-mkdir gdir))))
+         (_gch (sys-exec (list "chmod" "--" "0770" gdir) ""))
+         (r-group-flag (appu/mvc-serve-unified (mk-app-cfg 0 "")
+                         (appu/mvc-transport-unified ucfg-p0 (unified/make-unifiedmvcopts nil t nil t)
+                           2000 (trc/ShutdownFlagFile (cat gdir "/stop.flag") 50))
+                         rts w6-routes-dispatch app/mvc-no-jobs))
+         (_grm (sys-exec (list "rmdir" "--" gdir) ""))
+         ;; L1: direct mvc-runtime-install-bound-origin MUST reject http:// on a TLS server!
+         (rt-def (match (app/mvc-runtime-boot-no-listeners (mk-app-cfg 0 "") t rts app/mvc-no-jobs)
+                   ((res/Ok h) h)
+                   ((res/Err e) (error (cat "deferred boot failed: " e)))))
+         (r-http-on-tls (app/mvc-runtime-install-bound-origin rt-def "http://127.0.0.1:8443" 8443 "127.0.0.1" t nil nil))
+         (_stop-def (app/mvc-runtime-stop-services rt-def (fx+ (net/acr-monotonic-ns) 5000000000))))
+    (chk "reject-prod-port-0" (res/err-p r-prod-p0))
+    (chk "reject-public-alt-svc-opt" (res/err-p (unified/unified-validate-mvc-cfg ucfg-8443 mopts-alt)))
+    (chk "reject-h3-alt-svc-max-age" (res/err-p (unified/unified-validate-mvc-cfg ucfg-h3-alt mopts-prod)))
+    (chk "reject-h3-bad-key-seed" (res/err-p (unified/unified-validate-mvc-cfg ucfg-h3-badseed mopts-prod)))
+    (chk "reject-app-port-conflict" (res/err-p r-conflict))
+    (chk "reject-world-writable-flag-parent" (res/err-p r-world-flag))
+    (chk "reject-group-writable-0770-flag-parent" (res/err-p r-group-flag))
+    (chk "reject-direct-http-origin-on-tls" (res/err-p r-http-on-tls))
+    8))
+
+;; ---------------------------------------------------------------------------
+;; 4. Test 2: Live TLS 1.3 ALPN H1 + H2, Post-Bind RuntimeCell, 413, Nonce Shards, H2 GOAWAY
+;; ---------------------------------------------------------------------------
+
+;; Boot live TLS 1.3 H1/H2 mvc-serve-unified with test-only port == 0, verify post-bind canonical
+;; https:// origin & Secure cookies, H1+H2 dispatch, pre-body 413, K = 4 shard selftest, and H2 GOAWAY drain.
+(def- test-live-tls-h1-h2-and-shards ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((socks0 (sock-count))
+         (rts (must-routes))
+         (ucfg (unified/make-unifiedservercfg "127.0.0.1" 0 1 t nil nil cert key "" -1 128 16 16 5000 nil))
+         (mopts (unified/make-unifiedmvcopts nil t nil t))
+         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))
+         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+               ((res/Ok h) h)
+               ((res/Err e) (error (cat "mvc-serve-unified TLS failed: " e)))))
+         (port (appu/mvc-unified-port uh))
+         (origin (appu/mvc-unified-origin uh))
+         (want-origin (cat "https://127.0.0.1:" (str port)))
+         ;; Second install into 1-slot RuntimeCell MUST fail closed!
+         (dup-install (app/mvc-runtime-install-bound-origin (appu/mvc-unified-runtime uh) want-origin port "127.0.0.1" t nil nil))
+         ;; 1. Live TLS H1 request -> 200 OK, Secure __Host-sid cookie, no public Alt-Svc!
+         (h1-resp (tls-h1-get port pub "/hello"))
+         ;; 2. Live TLS H1 pre-body 413 (Content-Length: 512 > max-body-bytes=128)
+         (h1-413 (tls-h1-raw port pub
+                   (cat "POST /upload HTTP/1.1\r\nHost: 127.0.0.1:" (str port)
+                        "\r\nContent-Length: 512\r\nConnection: close\r\n\r\n")))
+         ;; 3. /mvc/stream returns 400 in unified mode
+         (h1-sse (tls-h1-get port pub "/mvc/stream"))
+         ;; 4. Live TLS H2 request on EXACT SAME port (kept open across drain to observe GOAWAY / close!)
+         (tconn (need "tls h2 connect"
+                  (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2"))))
+         (h2sp (need "tls h2 split" (gt/tls-split tconn)))
+         (h2cl (need "h2 client" (h2/acr-h2-connect-transport (car h2sp) (cat "127.0.0.1:" (str port)) "https")))
+         (h2-r1 (h2/acr-h2-request h2cl "GET" "/hello" (map) ""))
+         ;; 4b. H2 oversize body (> max-body-bytes=128) rejected via RST_STREAM pre-buffer!
+         (big-body (cat "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "overflow"))
+         (h2-r-big (h2/acr-h2-request h2cl "POST" "/upload" (map) big-body))
+         ;; 5. K = 4 UnifiedNonceIssuer shard disjointness, multi-block refill, epoch mismatch & 2^40 exhaustion!
+         (shard-res (app/mvc-runtime-nonce-selftest (appu/mvc-unified-runtime uh)))
+         ;; 6. Drain-stop while H2 connection is still open -> H2SrvStopConn flushes GOAWAY & closes cleanly!
+         (out1 (appu/mvc-unified-drain-stop uh 3000))
+         (out2 (appu/mvc-unified-drain-stop uh 3000))
+         (h2-after (h2/acr-h2-request-timeout h2cl "GET" "/hello" (map) "" 1000))
+         (_h2c (h2/acr-h2-close h2cl))
+         (stopped-p (appu/mvc-unified-stopped-p uh))
+         (socks1 (await-socks socks0 40)))
+    (chk "tls-port-positive" (fx> port 0))
+    (chk "tls-post-bind-origin" (equal origin want-origin))
+    (chk "tls-h3-pub-empty" (equal (appu/mvc-unified-h3-pub uh) ""))
+    (chk "rtcell-second-install-rejected" (res/err-p dup-install))
+    (chk "tls-h1-200-json" (and (contains h1-resp "200 OK") (contains h1-resp "{\"ok\":true,\"proto\":\"h1\"}")))
+    (chk "tls-h1-secure-cookie" (and (contains h1-resp "__Host-sid=") (contains h1-resp "Secure")))
+    (chk "tls-h1-no-public-alt-svc" (not (contains h1-resp "alt-svc:")))
+    (chk "tls-h1-prebody-413" (contains h1-413 "413"))
+    (chk "tls-unified-sse-400" (contains h1-sse "400"))
+    (chk "tls-h2-200-json"
+      (match h2-r1
+        ((h2/H2Ok st hdrs body _ _)
+         (and (fx= st 200) (equal body "{\"ok\":true,\"proto\":\"h2\"}")
+              (not (has hdrs "alt-svc"))))
+        (_ nil)))
+    (chk "tls-h2-oversize-rst-stream"
+      (match h2-r-big ((h2/H2StreamReset _ _) t) (_ nil)))
+    (chk "nonce-shards-16400-unique-and-exhaust"
+      (match shard-res ((res/Ok n) (fx= n 16400)) ((res/Err e) (error e))))
+    (chk "drain-graceful-with-open-h2" (graceful-p out1))
+    (chk "drain-idempotent-second-call" (graceful-p out2))
+    (chk "h2-client-observes-goaway-or-close"
+      (match h2-after ((h2/H2GoAwayErr _ _ _) t) ((h2/H2Err _) t) (_ nil)))
+    (chk "runtime-stopped-p" stopped-p)
+    (chk "tls-zero-leaked-fds" (fx<= socks1 socks0))
+    17))
+
+;; ---------------------------------------------------------------------------
+;; 5. Test 3: Opt-In Pinned H3 (0-RTT Disabled, Public Alt-Svc Withheld)
+;; ---------------------------------------------------------------------------
+
+;; Boot mvc-serve-unified with pinned H3 on same port; verify H3 200 OK, no Alt-Svc, 425 Early-Data, clean stop.
+(def- test-live-pinned-h3 ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((socks0 (sock-count))
+         (rts (must-routes))
+         (ucfg (unified/unified-mvc-pinned-h3-cfg "127.0.0.1" 0 cert key key))
+         (mopts (unified/make-unifiedmvcopts nil t nil t))
+         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))
+         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+               ((res/Ok h) h)
+               ((res/Err e) (error (cat "mvc-serve-unified pinned H3 failed: " e)))))
+         (port (appu/mvc-unified-port uh))
+         (h3-pub (appu/mvc-unified-h3-pub uh))
+         (cl0 (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" port h3-pub 5000)))
+         (cl (h3s/h3-client-with-authority cl0 (cat "127.0.0.1:" (str port))))
+         (r1 (need "h3 hello" (h3s/h3-client-get cl "/hello" 5000)))
+         (r-early (need "h3 early-data" (h3s/h3-client-req cl "GET" "/hello" (list (cons "early-data" "1")) "" 5000)))
+         (_c (h3s/h3-client-close cl))
+         (out (appu/mvc-unified-drain-stop uh 3000))
+         (socks1 (await-socks socks0 40)))
+    (chk "h3-pinned-pub-matches" (equal h3-pub pub))
+    (chk "h3-200-json"
+      (and (fx= (h3/h3response-status r1) 200)
+           (equal (h3/h3response-body r1) "{\"ok\":true,\"proto\":\"h3\"}")
+           (equal (h3/h3-header-get (h3/h3response-headers r1) "alt-svc") "")))
+    (chk "h3-0rtt-disabled-425" (fx= (h3/h3response-status r-early) 425))
+    (chk "h3-drain-graceful" (graceful-p out))
+    (chk "h3-zero-leaked-fds" (fx<= socks1 socks0))
+    5))
+
+;; ---------------------------------------------------------------------------
+;; 6. Test 4: Mid-Flight Drain + 503 Admission Cutoff + ShutdownDeadlineExpired
+;; ---------------------------------------------------------------------------
+
+;; Reply messages for spawned concurrency test helpers.
+(data HelperMsg
+  (SlowReply (resp str))
+  (DrainReply (id i64) (out trc/ShutdownOutcome)))
+
+;; Poll DrainCoord until in-flight >= 1 or tries x 15 ms expire (eliminates TLS handshake sleep races).
+(def- await-inflight ((dc proxy/DrainCoord) (tries i64)) -> bool (!io !actors)
+  (let ((st (proxy/drain-status dc)))
+    (cond
+      ((and (not (null st)) (fx>= (proxy/drainstatus-in-flight st) 1)) t)
+      ((fx<= tries 0) nil)
+      (t (recv-match ((:after 15) (await-inflight dc (fx- tries 1))))))))
+
+;; Poll DrainCoord until draining == t or tries x 15 ms expire.
+(def- await-draining ((dc proxy/DrainCoord) (tries i64)) -> bool (!io !actors)
+  (let ((st (proxy/drain-status dc)))
+    (cond
+      ((and (not (null st)) (proxy/drainstatus-draining st)) t)
+      ((fx<= tries 0) nil)
+      (t (recv-match ((:after 15) (await-draining dc (fx- tries 1))))))))
+
+;; Verify mid-flight handler completes during Phase A, new arrival gets 503, concurrent drain callers
+;; serialize cleanly, and Phase A timeout produces ShutdownDeadlineExpired.
+(def- test-midflight-drain-and-expiry ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((rts (must-routes))
+         (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key))
+         (mopts (unified/make-unifiedmvcopts nil t nil t))
+         (tcfg (appu/mvc-transport-unified ucfg mopts 2500 (trc/ShutdownNone)))
+         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+               ((res/Ok h) h)
+               ((res/Err e) (error (cat "midflight boot failed: " e)))))
+         (port (appu/mvc-unified-port uh))
+         (dc (app/mvc-runtime-drain-coord (appu/mvc-unified-runtime uh)))
+         ((me (pid HelperMsg)) (self)))
+    ;; Launch mid-flight /slow (350 ms) request and wait deterministically until DrainCoord sees inflight >= 1
+    (spawn (lambda () -> bool (send me (SlowReply (tls-h1-get port pub "/slow"))) t) nil)
+    (chk "midflight-entered" (await-inflight dc 120))
+    ;; Launch two concurrent drain callers (2500 ms grace > 350 ms handler) and wait until draining == t
+    (spawn (lambda () -> bool (send me (DrainReply 1 (appu/mvc-unified-drain-stop uh 2500))) t) nil)
+    (spawn (lambda () -> bool (send me (DrainReply 2 (appu/mvc-unified-drain-stop uh 2500))) t) nil)
+    (chk "midflight-draining" (await-draining dc 60))
+    ;; New request arriving while draining MUST receive 503 Service Unavailable!
+    (let* ((r503 (tls-h1-get port pub "/hello"))
+           (slow-r (recv-match ((SlowReply s) s) ((:after 5000) "")))
+           (d1 (recv-match ((DrainReply _ o) o) ((:after 5000) (trc/ShutdownDeadlineExpired))))
+           (d2 (recv-match ((DrainReply _ o) o) ((:after 5000) (trc/ShutdownDeadlineExpired)))))
+      (chk "midflight-new-req-503" (contains r503 "503"))
+      (chk "midflight-slow-completed-200" (and (contains slow-r "200 OK") (contains slow-r "slow-done")))
+      (chk "midflight-drain-1-graceful" (graceful-p d1))
+      (chk "midflight-drain-2-graceful" (graceful-p d2))
+      (chk "midflight-stopped" (appu/mvc-unified-stopped-p uh)))
+    ;; Now verify Phase A timeout -> ShutdownDeadlineExpired (grace 100 ms < 700 ms handler)
+    (let* ((uh2 (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+                  ((res/Ok h) h)
+                  ((res/Err e) (error (cat "expiry boot failed: " e)))))
+           (p2 (appu/mvc-unified-port uh2))
+           (dc2 (app/mvc-runtime-drain-coord (appu/mvc-unified-runtime uh2))))
+      (spawn (lambda () -> bool (tls-h1-get p2 pub "/very-slow") t) nil)
+      (chk "expiry-entered" (await-inflight dc2 120))
+      (let ((out-exp (appu/mvc-unified-drain-stop uh2 100)))
+        (chk "phase-a-timeout-returns-expired" (expired-p out-exp))
+        (chk "phase-a-timeout-still-stopped" (appu/mvc-unified-stopped-p uh2))))
+    7))
+
+;; ---------------------------------------------------------------------------
+;; 7. Test 5: Hardened ShutdownFlagFile (Stale Ignored vs Post-Boot Trigger)
+;; ---------------------------------------------------------------------------
+
+;; Poll until mvc-unified-stopped-p becomes t or tries x 50 ms expire.
+(def- await-unified-stopped ((h appu/MvcUnifiedHandle) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((appu/mvc-unified-stopped-p h) t)
+    ((fx<= tries 0) nil)
+    (t (recv-match ((:after 50) (await-unified-stopped h (fx- tries 1)))))))
+
+;; Verify a stale pre-boot ShutdownFlagFile is cleared/ignored on boot while a post-boot file triggers drain.
+(def- test-shutdown-flag-file ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((rts (must-routes))
+         (env-root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (base (if (equal env-root "") (cat "/tmp/alien_w6_flag_" (str (net/acr-monotonic-ns))) env-root))
+         (_mk (if (equal env-root "") (sys-mkdir base) t))
+         (dir (cat base "/flagdir"))
+         (_mk2 (xa-try (lambda () (sys-mkdir dir))))
+         (_ch (sys-exec (list "chmod" "--" "0700" dir) ""))
+         (flag (cat dir "/stop.flag"))
+         ;; Create STALE pre-boot sentinel file BEFORE boot!
+         (sfd (fd-open flag 77 384))
+         (_sw (if (fx>= sfd 0) (progn (fd-pwrite sfd "stale" 0) (fd-close sfd)) 0))
+         (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key))
+         (mopts (unified/make-unifiedmvcopts nil t nil t))
+         (tcfg (appu/mvc-transport-unified ucfg mopts 2000 (trc/ShutdownFlagFile flag 25)))
+         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+               ((res/Ok h) h)
+               ((res/Err e) (error (cat "flag-file boot failed: " e)))))
+         (port (appu/mvc-unified-port uh)))
+    ;; Wait 120 ms (> 4 poll ticks) -> stale pre-boot sentinel MUST NOT have triggered shutdown!
+    (recv-match ((:after 120) nil))
+    (let ((alive-resp (tls-h1-get port pub "/hello"))
+          (still-running (not (appu/mvc-unified-stopped-p uh))))
+      ;; Now create a POST-BOOT sentinel file!
+      (let ((pfd (fd-open flag 77 384)))
+        (if (fx>= pfd 0) (progn (fd-pwrite pfd "stop" 0) (fd-close pfd)) 0))
+      (let* ((auto-stopped (await-unified-stopped uh 60))
+             (out (appu/mvc-unified-drain-stop uh 2000)))
+        (xa-try (lambda () (sys-unlink flag)))
+        (chk "stale-flag-ignored-still-running" still-running)
+        (chk "stale-flag-ignored-serves-200" (contains alive-resp "200 OK"))
+        (chk "post-boot-flag-triggered-stop" auto-stopped)
+        (chk "post-boot-flag-outcome-graceful" (graceful-p out))
+        4))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Test 6: Fixed-Port Cached Runtime (M4), Default 16 MiB H2 (M1), Forced-Kill & L3 (M2/L3)
+;; ---------------------------------------------------------------------------
+
+;; Build a string of 1,200,000 'a' bytes (> 1 MiB H1 default, < 16 MiB H2 default) via doubling.
+(def- repeat-chunk ((s str) (n i64)) -> str
+  (if (fx<= n 0) s (repeat-chunk (cat s s) (fx- n 1))))
+
+;; Probe an ephemeral loopback port and release it for fixed-port boot testing.
+(def- pick-free-port () -> i64 !io
+  (let ((lp (need "probe free port" (net/acr-tcp-listen-opt 0))))
+    (net/acr-tcp-close (car lp))
+    (cdr lp)))
+
+;; Boot fixed-port unified server (retrying once on rare port race) to verify M4 zero-RuntimeCell fast path.
+(def- boot-fixed-port ((cert str) (key str) (rts routes/MvcRoutes) (tries i64))
+    -> appu/MvcUnifiedHandle (!io !actors !try !fs-ro !fs)
+  (let* ((p (pick-free-port))
+         (orig (cat "https://127.0.0.1:" (str p)))
+         (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" p cert key))
+         (tcfg (appu/mvc-transport-unified ucfg (unified/unified-mvc-default-opts) 2000 (trc/ShutdownNone))))
+    (match (appu/mvc-serve-unified (mk-app-cfg p orig) tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+      ((res/Ok h) h)
+      ((res/Err e)
+       (if (fx> tries 1)
+         (boot-fixed-port cert key rts (fx- tries 1))
+         (error (cat "fixed-port boot failed: " e)))))))
+
+;; Verify M4 fixed-port cached Runtime, M1 preserved 16 MiB H2 default on tls-web-server-start,
+;; M2 forced-kill zero-FD-leak on stalled 'hs + H2-preface connections, and L3 forced-kill 'h1 -> expired.
+(def- test-audit-hardening ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((socks0 (sock-count))
+         (rts (must-routes))
+         ;; 1. M4: fixed-port mode serves H1 with pre-built cached Runtime (zero RuntimeCell RPCs/rebuilds)
+         (uh (boot-fixed-port cert key rts 3))
+         (fp (appu/mvc-unified-port uh))
+         (f-resp (tls-h1-get fp pub "/hello"))
+         (f-out (appu/mvc-unified-drain-stop uh 2000))
+         ;; 2. M1: tls-web-server-start preserves 16 MiB H2 body limit (> 1 MiB H1 default)
+         (ts-m1 (match (tsplit/tls-web-server-start 0 1 cert key
+                         (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                           (let ((n (match (wt/webreq-body req) ((wt/ReqBytes b) (len b)) (_ 0))))
+                             (wt/resp-text 200 (cat "len=" (str n))))))
+                  ((res/Ok s) s)
+                  ((res/Err e) (error (cat "ts-m1 start failed: " e)))))
+         (p-m1 (tsplit/tls-web-server-port ts-m1))
+         (tc-m1 (need "m1 tls connect"
+                  (tls/acr-tls-connect-opts "127.0.0.1" p-m1 "localhost" (map 'pin pub 'alpn "h2"))))
+         (sp-m1 (need "m1 tls split" (gt/tls-split tc-m1)))
+         (cl-m1 (need "m1 h2 client" (h2/acr-h2-connect-transport (car sp-m1) (cat "127.0.0.1:" (str p-m1)) "https")))
+         (body-1200k (sub (repeat-chunk "abcdefghij" 17) 0 1200000))
+         (r-1200k (h2/acr-h2-request cl-m1 "POST" "/big" (map) body-1200k))
+         (_c-m1 (h2/acr-h2-close cl-m1))
+         (m1-stop-ok (tsplit/tls-web-server-stop-deadline ts-m1 (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; 3. M2: stalled 'hs (raw TCP 1 byte) + stalled H2-preface (ALPN h2, no preface) force-killed cleanly
+         (ts-m2 (match (tsplit/tls-web-server-start-opts 0 1 cert key 65536
+                         (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                  ((res/Ok s) s)
+                  ((res/Err e) (error (cat "ts-m2 start failed: " e)))))
+         (p-m2 (tsplit/tls-web-server-port ts-m2))
+         (hs-fd (need "m2 raw tcp" (net/acr-tcp-connect-opt "127.0.0.1" p-m2 2000)))
+         (_hs-w (net/acr-tcp-write-opt hs-fd "\x16" 1000))
+         (h2-stalled (need "m2 stalled h2"
+                       (tls/acr-tls-connect-opts "127.0.0.1" p-m2 "localhost" (map 'pin pub 'alpn "h2"))))
+         (_wait-m2 (recv-match ((:after 80) nil)))
+         (t0 (net/acr-monotonic-ns))
+         (m2-stop-ok (tsplit/tls-web-server-stop-deadline ts-m2 (fx+ t0 500000000)))
+         (m2-elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (_close-hs (net/acr-tcp-close hs-fd))
+         (_close-h2s (tls/acr-tls-close h2-stalled))
+         ;; 4. L3: open keep-alive 'h1 connection force-killed in Phase B MUST mark deadline expired (nil)
+         (ts-l3 (match (tsplit/tls-web-server-start-opts 0 1 cert key 65536
+                         (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ka-ok")))
+                  ((res/Ok s) s)
+                  ((res/Err e) (error (cat "ts-l3 start failed: " e)))))
+         (p-l3 (tsplit/tls-web-server-port ts-l3))
+         (ka-conn (need "l3 ka connect"
+                    (tls/acr-tls-connect-opts "127.0.0.1" p-l3 "localhost" (map 'pin pub 'alpn "http/1.1"))))
+         (ka-c1 (need "l3 ka write"
+                  (tls/acr-tls-write ka-conn
+                    (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1:" (str p-l3) "\r\nConnection: keep-alive\r\n\r\n"))))
+         (ka-rd (need "l3 ka read" (tls/acr-tls-read ka-c1 2000)))
+         (l3-stop-ok (tsplit/tls-web-server-stop-deadline ts-l3 (fx+ (net/acr-monotonic-ns) 1500000000)))
+         (_close-ka (tls/acr-tls-close (car ka-rd)))
+         (socks1 (await-socks socks0 40)))
+    (chk "m4-fixed-port-200" (and (contains f-resp "200 OK") (contains f-resp "__Host-sid=")))
+    (chk "m4-fixed-port-graceful" (and (graceful-p f-out) (appu/mvc-unified-stopped-p uh)))
+    (chk "m1-default-h2-accepts-1200k"
+      (match r-1200k ((h2/H2Ok st _ body _ _) (and (fx= st 200) (equal body "len=1200000"))) (_ nil)))
+    (chk "m1-clean-stop" m1-stop-ok)
+    (chk "m2-stalled-hs-and-h2-returns-expired" (not m2-stop-ok))
+    (chk "m2-bounded-promptly" (fx< m2-elapsed-ms 1200))
+    (chk "l3-forced-kill-h1-returns-expired" (not l3-stop-ok))
+    (chk "audit-hardening-zero-leaked-fds" (fx<= socks1 socks0))
+    8))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entrypoint (Returns 42 on Full Pass)
+;; ---------------------------------------------------------------------------
+
+;; Run all Battery 1 live ACR integration tests and return 42 on full pass.
+(def main () -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck))
+         (key (cdr ck))
+         (pub (need "self-signed pubkey" (tls/acr-tls-cert-pubkey cert)))
+         (n1 (test-validation-guards cert key))
+         (n2 (test-live-tls-h1-h2-and-shards cert key pub))
+         (n3 (test-live-pinned-h3 cert key pub))
+         (n4 (test-midflight-drain-and-expiry cert key pub))
+         (n5 (test-shutdown-flag-file cert key pub))
+         (n6 (test-audit-hardening cert key pub))
+         (tot (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 (fx+ n5 n6)))))))
+    (if (fx= tot 49) 42 1)))

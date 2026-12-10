@@ -1,0 +1,134 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-3 R1: Tier-1 sandbox fuel must cover every O(n) non-allocating runtime walk on both runtimes. Before the fix the
+;; portable runtime (m4b/a64) hashed map keys (strings, slices, BigInts, maps, shared vector DAGs) and compared maps and
+;; BigInts (= < equal) for O(1) fuel, and the legacy runtime compared u8/i32/i64-vecs and BigInts the same way, so a few
+;; fuel units could buy unbounded work (a 32-way shared vector DAG key hung get/has forever on 2 fuel units).
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+
+;; Runs runtime entry nm (arity ar) on args inside a Tier-1 sandbox with 8 MiB of memory and the given fuel.
+(def run-sb (nm ar args fuel) !jit (xa-jit-sandbox (list nm ar) "run" args "none" 8388608 fuel))
+
+;; Reduces a sandbox result to ok/fuel/other so both runtimes print the same line.
+(def tag (r)
+  (cond
+    ((and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)))
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox fuel limit exceeded")) 'fuel)
+    (t (list 'other r))))
+
+;; Doubles string s n times.
+(def dbl (s n) (if (= n 0) s (dbl (cat s s) (- n 1))))
+
+;; Squares b n times (2^32+1 squared 12 times has 4097 32-bit limbs).
+(def sq (b n) (if (= n 0) b (sq (* b b) (- n 1))))
+
+;; Builds a map with keys 1..n mapped to themselves.
+(def mkmap (n m) (if (= n 0) m (mkmap (- n 1) (put m n n))))
+
+;; A 32-way vector whose slots all share x.
+(def v32 (x) (vec x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x))
+
+;; Depth-k shared DAG of 32-way vectors: k distinct vectors, 32^k paths.
+(def dag (k x) (if (= k 0) x (dag (- k 1) (v32 x))))
+
+(def main () !jit
+  (let* ((s (dbl "abcdefgh" 15))
+         (sl (slice s 1 (- (len s) 1)))
+         (m1 (map "k" 1))
+         (b1 (sq 4294967297 12))
+         (b2 (sq 4294967297 12))
+         (mp1 (mkmap 5000 (map)))
+         (mp2 (mkmap 5000 (map)))
+         (u1 (u8-vec-make 100000 7))
+         (u2 (u8-vec-make 100000 7))
+         (i1 (i32-vec-make 50000 7))
+         (i2 (i32-vec-make 50000 7))
+         (q1 (i64-vec-make 20000 7))
+         (q2 (i64-vec-make 20000 7)))
+    (list
+      ;; map-key hashing: string, slice, BigInt, map and shared-DAG keys trap on tiny fuel
+      (tag (run-sb "rt_b_map_get" 2 (list m1 s) 20))
+      (tag (run-sb "rt_b_map_has" 2 (list m1 sl) 20))
+      (tag (run-sb "rt_b_map_put" 3 (list m1 s 2) 20))
+      (tag (run-sb "rt_b_map_get" 2 (list m1 b1) 20))
+      (tag (run-sb "rt_b_map_get" 2 (list m1 mp1) 20))
+      (tag (run-sb "rt_b_map_get" 2 (list m1 (dag 5 7)) 1000))
+      ;; structural equality and numeric comparison walks trap on tiny fuel
+      (tag (run-sb "rt_b_equal" 2 (list mp1 mp2) 20))
+      (tag (run-sb "rt_b_equal" 2 (list u1 u2) 20))
+      (tag (run-sb "rt_b_equal" 2 (list i1 i2) 20))
+      (tag (run-sb "rt_b_equal" 2 (list q1 q2) 20))
+      (tag (run-sb "rt_b_equal" 2 (list b1 b2) 20))
+      (tag (run-sb "rt_b_num_eq" 2 (list b1 b2) 20))
+      (tag (run-sb "rt_b_lt" 2 (list b1 b2) 20))
+      ;; ample fuel still succeeds with exact values
+      (tag (run-sb "rt_b_map_get" 2 (list (put m1 s 9) s) 100000))
+      (tag (run-sb "rt_b_map_has" 2 (list m1 sl) 100000))
+      (tag (run-sb "rt_b_map_get" 2 (list (put m1 b2 5) b1) 100000))
+      (tag (run-sb "rt_b_map_get" 2 (list (put m1 mp2 6) mp1) 1000000))
+      (tag (run-sb "rt_b_map_get" 2 (list (put m1 (dag 2 7) 8) (dag 2 7)) 100000))
+      (tag (run-sb "rt_b_equal" 2 (list mp1 mp2) 1000000))
+      (tag (run-sb "rt_b_equal" 2 (list u1 u2) 100000))
+      (tag (run-sb "rt_b_equal" 2 (list i1 i2) 100000))
+      (tag (run-sb "rt_b_equal" 2 (list q1 q2) 100000))
+      (tag (run-sb "rt_b_equal" 2 (list b1 (+ b2 1)) 100000))
+      (tag (run-sb "rt_b_num_eq" 2 (list b1 b2) 100000))
+      (tag (run-sb "rt_b_lt" 2 (list b1 (+ b2 1)) 100000))
+      ;; unsandboxed calls are unaffected
+      (list (get (put m1 s 9) s) (has m1 sl) (equal mp1 mp2) (equal u1 u2) (equal q1 q2) (= b1 b2) (< b1 b2)))))

@@ -1,0 +1,322 @@
+;;; Pure RFC vectors and fail-closed regression tests for webauth.
+
+(import webauth :as w)
+(import crypto :as c)
+(import result :as r)
+
+;; Extract fixture values without masking a failure as a successful comparison.
+(def- ok-str ((result (r/Result str str))) -> str
+  (match result ((r/Ok value) value) ((r/Err message) message)))
+
+;; Recognize only errors produced at the webauth boundary.
+(def- (bad-p a) ((result (r/Result a str))) -> bool
+  (match result ((r/Ok _) nil) ((r/Err message) (string-eq-at message 0 "webauth: "))))
+
+;; Fail the test binary at the first violated invariant.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Build larger fixtures without embedding long generated strings.
+(def- repeat ((s str) (n i64)) -> str
+  (if (fx= n 0) s (repeat (cat s s) (fx- n 1))))
+
+;; Apply strict resolution to each reference in RFC 3986 §5.4.
+(def- uri-vectors ((cases (list (pair str str)))) -> bool
+  (or (null cases)
+      (let* ((v (car cases)) (actual (ok-str (w/url-resolve "http://a/b/c/d;p?q" (car v)))))
+        (and (check (equal actual (cdr v)) (cat "RFC 3986 " (format-sexp (car v)) " -> " actual))
+             (uri-vectors (cdr cases))))))
+
+;; Include the strict interpretation of the compatibility example, not Python's legacy interpretation.
+(def- t-resolve () -> bool
+  (and (uri-vectors
+         (list (cons "g:h" "g:h") (cons "g" "http://a/b/c/g") (cons "./g" "http://a/b/c/g")
+               (cons "g/" "http://a/b/c/g/") (cons "/g" "http://a/g") (cons "//g" "http://g")
+               (cons "?y" "http://a/b/c/d;p?y") (cons "g?y" "http://a/b/c/g?y")
+               (cons "#s" "http://a/b/c/d;p?q#s") (cons "g#s" "http://a/b/c/g#s")
+               (cons "g?y#s" "http://a/b/c/g?y#s") (cons ";x" "http://a/b/c/;x")
+               (cons "g;x" "http://a/b/c/g;x") (cons "g;x?y#s" "http://a/b/c/g;x?y#s")
+               (cons "" "http://a/b/c/d;p?q") (cons "." "http://a/b/c/") (cons "./" "http://a/b/c/")
+               (cons ".." "http://a/b/") (cons "../" "http://a/b/") (cons "../g" "http://a/b/g")
+               (cons "../.." "http://a/") (cons "../../" "http://a/") (cons "../../g" "http://a/g")
+               (cons "../../../g" "http://a/g") (cons "../../../../g" "http://a/g")
+               (cons "/./g" "http://a/g") (cons "/../g" "http://a/g")
+               (cons "g." "http://a/b/c/g.") (cons ".g" "http://a/b/c/.g")
+               (cons "g.." "http://a/b/c/g..") (cons "..g" "http://a/b/c/..g")
+               (cons "./../g" "http://a/b/g") (cons "./g/." "http://a/b/c/g/")
+               (cons "g/./h" "http://a/b/c/g/h") (cons "g/../h" "http://a/b/c/h")
+               (cons "g;x=1/./y" "http://a/b/c/g;x=1/y") (cons "g;x=1/../y" "http://a/b/c/y")
+               (cons "g?y/./x" "http://a/b/c/g?y/./x") (cons "g?y/../x" "http://a/b/c/g?y/../x")
+               (cons "g#s/./x" "http://a/b/c/g#s/./x") (cons "g#s/../x" "http://a/b/c/g#s/../x")
+               (cons "http:g" "http:g")))
+       (check (not (equal (ok-str (w/url-resolve "http://a/b/c/d;p?q" "http:g")) "http://a/b/c/g"))
+         "RFC 3986 non-strict compatibility result is not returned")
+       (check (equal (ok-str (w/url-resolve "HTTP://a?old#old" "g?#")) "http://a/g?#") "empty path merge")
+       (check (equal (ok-str (w/url-resolve "https://a/a/x" "../%2E/a//b/..")) "https://a/%2E/a//") "dot segments stay literal in escapes")
+       (check (equal (ok-str (w/url-resolve "file:///a/b" "")) "file:///a/b") "empty authority")
+       (check (bad-p (w/url-resolve "relative/path" "g")) "relative base")
+       (check (bad-p (w/url-resolve "x:a" ".///h")) "refuse ambiguous recomposition without authority")))
+
+;; Verify that structural fields expose the original escaping and preserve empty components.
+(def- t-url-record () -> bool
+  (match (w/url-parse "HtTp+X.1-2://user:%40@[2001:db8::192.0.2.3]:00000/path?q=1#")
+    ((r/Err e) (check nil e))
+    ((r/Ok u)
+     (check (and (equal (w/url-scheme u) "http+x.1-2") (equal (w/url-userinfo u) "user:%40")
+                 (equal (w/url-host u) "[2001:db8::192.0.2.3]") (equal (w/url-port u) 0)
+                 (equal (w/url-path u) "/path") (equal (w/url-query u) "q=1") (equal (w/url-fragment u) "")
+                 (equal (ok-str (w/url-format u)) "http+x.1-2://user:%40@[2001:db8::192.0.2.3]:0/path?q=1#"))
+       "URL fields and normalized scheme/port"))))
+
+;; Ensure valid RFC address forms are accepted, not merely rejected by negative tests.
+(def- accept-uris ((cases (list str))) -> bool
+  (or (null cases) (and (check (r/ok-p (w/url-parse (car cases))) (car cases)) (accept-uris (cdr cases)))))
+
+;; Reject malformed URI syntax rather than stripping or repairing it.
+(def- reject-uris ((cases (list str))) -> bool
+  (or (null cases) (and (check (bad-p (w/url-parse (car cases))) (format-sexp (car cases))) (reject-uris (cdr cases)))))
+
+;; Reject hosts that WHATWG, inet_aton, or curl read as IPv4 addresses unless they are canonical dotted quads.
+(def- t-numeric-hosts () -> bool
+  (and (accept-uris (list "http://1e1/" "http://0x7g/" "http://cafe/" "http://deadbeef.c0ffee/" "http://example.com./"
+                          "http://a1.b2/" "http://exa%C3%A9mple.com/" "http://%31%32%37.0.0.1/" "http://xn--p1ai/"
+                          "http://na%C3%AFve/" "http://1.2.3.4x/" "http://a..1x/"))
+       (reject-uris
+         (list "http://2130706433/" "http://0x7f000001/" "http://0x7f.0.0.1/" "http://0X7F.1/" "http://017700000001/"
+               "http://0/" "http://0x/" "http://4294967295/" "http://example.123/" "http://a.0x10./" "http://+127.0.0.1/"
+               "http://u@2130706433:80/" "http://%32130706433/" "http://%30x7f.1/" "http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/"
+               "http://127%E3%80%820%E3%80%820%E3%80%821/" "http://127.0.0.%C2%B9/" "http://1.1.1.0%EF%BD%98%EF%BC%91/"
+               "http://%FF/" "http://a%C0%AEb.com/" "http://a%ED%A0%80b.com/"))
+       (check (bad-p (w/url-format (w/make-url "http" nil "0x7f.1" nil "/" nil nil))) "numeric host on format")
+       (check (bad-p (w/url-resolve "http://a/b" "//2130706433/c")) "numeric host on resolve")))
+
+;; Exercise URI authority boundaries, both IPv6 grammars, and percent/query byte behavior.
+(def- t-url () -> bool
+  (let ((q (list (cons "a" "1") (cons "a" "2") (cons "bare" nil) (cons "empty" "")
+                 (cons "pl+us" "a b&=+") (cons "x" "a=b") (cons "" nil))))
+    (and (t-resolve) (t-url-record) (t-numeric-hosts)
+         (accept-uris (list "http://127.0.0.1:65535" "http://[::1]:80/" "http://[::]/"
+                            "http://[1:2:3:4:5:6:7:ABCD]/" "http://[1:2:3:4:5:6:192.0.2.1]"
+                            "custom://[vF.a:b]" "https://%65xample.org/" "//" "" "?" "#"
+                            "file:///a" "./a:b" "https://u%40example@host/" (repeat "a" 16)))
+         (reject-uris
+           (list "1http:x" "+http:x" "http^:x" ":x" "a%20:b" "https://a:65536" "https://a:" "https://a:-1"
+                 "https://a:+1" "https://a:xx" "https://a:1e1" "https://a:9999999999999999999"
+                 "https://u@@a" "https://u@" "https://:80" "https://[::1" "https://::1/" "https://[]"
+                 "https://[2001:::1]" "https://[2001::1::2]" "https://[1:2:3:4:5:6:7:8::]" "https://[1:2:3:4:5:6:7:]"
+                 "https://[12345::]" "https://[::ffff:192.0.02.1]" "https://[::ffff:256.1.1.1]" "https://[fe80::1%25lo]"
+                 "https://[::1]tail" "https://[v.abc]" "https://[v1.]" "https://001.0.0.1" "https://127.1"
+                 "https://a%2fb" "https://a%5Cb" "https://a%40b" "https://a%00b" "https://a%7fb" "https://a%0db"
+                 "https://u%0A@a" "https://u%5c@a" "https://a\\b" "https://a b" "https://a\tb" "https://a\nb"
+                 (cat "https://a" (bytes-byte 0) "b") (cat "https://a" (bytes-byte 127) "b")
+                 "http://a/?bad=%GG" "http://a/#bad=%0" "x#y#z" "x/[a]" (repeat "a" 17)))
+         (check (bad-p (w/url-format (w/make-url "http" nil nil nil "//host" nil nil))) "no authority smuggling on format")
+         (check (bad-p (w/url-format (w/make-url "http" nil "a" 65536 "/" nil nil))) "invalid format port")
+         (check (bad-p (w/url-parse 3)) "wrong URI input kind")
+         (check (bad-p (w/url-format "not a record")) "wrong URI record kind")
+         (check (bad-p (w/url-format (vec (at (w/make-url "http" nil "a" nil "/" nil nil) 0)
+                                     "http" 9 "a" nil "/" nil nil))) "malformed boxed URI fields")
+         (check (equal (ok-str (w/pct-encode (cat "a ~+/?" (bytes-byte 0) "é"))) "a%20~%2B%2F%3F%00%C3%A9") "percent encode bytes")
+         (check (equal (ok-str (w/pct-decode "a+%25%32%46%00%C3%A9")) (cat "a+%2F" (bytes-byte 0) "é")) "once-only percent decode")
+         (check (and (bad-p (w/pct-decode "%")) (bad-p (w/pct-decode "%F")) (bad-p (w/pct-decode "%G0"))
+                     (bad-p (w/pct-encode (repeat " " 15))) (bad-p (w/pct-decode (repeat "x" 17)))) "percent errors")
+         (check (equal (r/ok-val (w/query-parse "a=1&a=2&bare&empty=&pl+us=a%20b%26%3D+&x=a=b&")) q) "parsed query order and duplicates")
+         (check (equal (ok-str (w/query-format q)) "a=1&a=2&bare&empty=&pl%2Bus=a%20b%26%3D%2B&x=a%3Db&") "formatted query")
+         (check (and (equal (r/ok-val (w/query-parse "")) nil) (equal (ok-str (w/query-format nil)) "")
+                     (fx= (length (r/ok-val (w/query-parse (sub (repeat "a&" 12) 0 8191)))) 4096)
+                     (fx= (length (r/ok-val (w/query-parse (sub (repeat "a=1&" 11) 0 8191)))) 2048)
+                     (bad-p (w/query-parse "x=bad%")) (bad-p (w/query-parse "x=#")) (bad-p (w/query-parse "x=a b"))
+                     (bad-p (w/query-format (cons (cons "x" t) 7))) (bad-p (w/query-format (cons (cons "x" nil) 7)))
+                     (bad-p (w/query-format (list (cons "" nil))))) "query empty and validation"))))
+
+;; Check both padded Base32 directions against RFC 4648 §10.
+(def- b32-vectors ((cases (list (pair str str)))) -> bool
+  (or (null cases)
+      (let ((v (car cases)))
+        (and (check (and (equal (ok-str (w/base32-encode (car v))) (cdr v))
+                         (equal (ok-str (w/base32-decode (cdr v))) (car v))) (cat "Base32 " (cdr v)))
+             (b32-vectors (cdr cases))))))
+
+;; Use independent RFC 6238 Appendix B SHA-1, SHA-256, and SHA-512 results at every published instant.
+(def- totp-vectors ((cases (list (tuple i64 str str str)))) -> bool
+  (or (null cases)
+      (let* ((v (car cases)) (now (at v 0))
+             (k1 "12345678901234567890")
+             (k256 "12345678901234567890123456789012")
+             (k512 "1234567890123456789012345678901234567890123456789012345678901234"))
+        (and (check (equal (ok-str (w/totp-sha1 k1 now 30 8)) (at v 1)) (cat "RFC 6238 SHA-1 " (str now)))
+             (check (r/ok-val (w/totp-verify-sha1 k1 now 30 8 0 (at v 1))) (cat "RFC 6238 SHA-1 verify " (str now)))
+             (check (equal (ok-str (w/totp-sha256 k256 now 30 8)) (at v 2)) (cat "RFC 6238 SHA-256 " (str now)))
+             (check (equal (ok-str (w/totp-sha512 k512 now 30 8)) (at v 3)) (cat "RFC 6238 SHA-512 " (str now)))
+             (check (r/ok-val (w/totp-verify-sha512 k512 now 30 8 0 (at v 3))) (cat "RFC 6238 SHA-512 verify " (str now)))
+             (totp-vectors (cdr cases))))))
+
+;; Check RFC 4226 Appendix D HOTP-SHA1 test vectors for counters 0..9.
+(def- hotp-sha1-vectors ((cases (list (pair i64 str)))) -> bool
+  (or (null cases)
+      (let ((v (car cases)) (k1 "12345678901234567890"))
+        (and (check (equal (ok-str (w/hotp-sha1 k1 (car v) 6)) (cdr v)) (cat "RFC 4226 HOTP-SHA1 " (str (car v))))
+             (hotp-sha1-vectors (cdr cases))))))
+
+;; Cover OTP formatting, exact counter range and full-window acceptance at clock zero.
+(def- t-otp () -> bool
+  (let* ((key "12345678901234567890123456789012")
+         (k1 "12345678901234567890")
+         (at-zero (ok-str (w/hotp-sha256 key 0 6)))
+         (at-one (ok-str (w/hotp-sha256 key 1 6)))
+         (at-max (ok-str (w/hotp-sha256 key 18446744073709551615 7))))
+    (and (b32-vectors (list (cons "" "") (cons "f" "MY======") (cons "fo" "MZXQ====") (cons "foo" "MZXW6===")
+                            (cons "foob" "MZXW6YQ=") (cons "fooba" "MZXW6YTB") (cons "foobar" "MZXW6YTBOI======")))
+         (check (and (bad-p (w/base32-decode "MZ======")) (bad-p (w/base32-decode "MZXR===="))
+                     (bad-p (w/base32-decode "MZXW7===")) (bad-p (w/base32-decode "MZXW6YR="))
+                     (bad-p (w/base32-decode "MY")) (bad-p (w/base32-decode "My======"))
+                     (bad-p (w/base32-decode "M0======")) (bad-p (w/base32-decode "MY===A=="))
+                     (bad-p (w/base32-decode " MY======")) (bad-p (w/base32-decode "========"))
+                     (bad-p (w/base32-decode "A=======")) (bad-p (w/base32-encode 7))
+                     (bad-p (w/base32-encode (repeat "x" 16))) (bad-p (w/base32-decode (repeat "X" 17))))
+           "Base32 malformed or oversized input")
+         (hotp-sha1-vectors (list (cons 0 "755224") (cons 1 "287082") (cons 2 "359152") (cons 3 "969429")
+                                  (cons 4 "338314") (cons 5 "254676") (cons 6 "287922") (cons 7 "162583")
+                                  (cons 8 "399871") (cons 9 "520489")))
+         (totp-vectors (list (vec 59 "94287082" "46119246" "90693936")
+                             (vec 1111111109 "07081804" "68084774" "25091201")
+                             (vec 1111111111 "14050471" "67062674" "99943326")
+                             (vec 1234567890 "89005924" "91819424" "93441116")
+                             (vec 2000000000 "69279037" "90698825" "38618901")
+                             (vec 20000000000 "65353130" "77737706" "47863826")))
+         (check (and (r/ok-val (w/totp-verify-sha1 k1 0 30 6 1 "755224"))
+                     (r/ok-val (w/totp-verify-sha1 k1 0 30 6 1 "287082"))
+                     (not (r/ok-val (w/totp-verify-sha1 k1 0 30 6 0 "287082")))
+                     (not (r/ok-val (w/totp-verify-sha1 k1 59 30 8 0 "46119246")))
+                     (bad-p (w/totp-sha1 "short-15-bytes!" 59 30 6))
+                     (bad-p (w/totp-verify-sha1 k1 59 30 8 0 "9428708x")))
+           "SHA-1 TOTP skew, cross-alg rejection, and key floor")
+         (check (and (equal at-one "119246") (equal (ok-str (w/hotp-sha256 key 1 7)) "6119246")
+                     (r/ok-p (w/hotp-sha256 key 18446744073709551615 7))
+                     (r/ok-val (w/totp-verify-sha256 key 0 30 6 1 at-zero))
+                     (r/ok-val (w/totp-verify-sha256 key 0 30 6 1 at-one))
+                     (r/ok-val (w/totp-verify-sha256 key 60 30 6 1 at-one))
+                     (r/ok-val (w/totp-verify-sha256 key 18446744073709551615 1 7 1 at-max))
+                     (not (r/ok-val (w/totp-verify-sha256 key 0 30 6 0 at-one)))) "HOTP digit widths and TOTP window")
+         (check (and (bad-p (w/hotp-sha256 key -1 6)) (bad-p (w/hotp-sha256 key 18446744073709551616 6))
+                     (bad-p (w/hotp-sha256 key "1" 6)) (bad-p (w/hotp-sha512 key 0 9)) (bad-p (w/hotp-sha512 "short" 0 6))
+                     (bad-p (w/totp-sha256 key 1 0 6)) (bad-p (w/totp-verify-sha256 key 1 30 6 65 at-one))
+                     (bad-p (w/totp-verify-sha256 key 1 30 6 1 "99999+"))
+                     (bad-p (w/totp-verify-sha256 key 1 30 6 1 "00000"))) "invalid OTP inputs"))))
+
+;; Construct compact input with the exact protected bytes in a synthetic fixture.
+(def- signed-parts ((key str) (header str) (body str)) -> str
+  (let ((input (cat header "." body)))
+    (cat input "." (c/base64url-nopad-encode (c/hmac-sha256 key input)))))
+
+;; Build an authenticated fixture with deliberately invalid JSON or header metadata.
+(def- fixture ((key str) (header str) (body str)) -> str
+  (signed-parts key (c/base64url-nopad-encode header) (c/base64url-nopad-encode body)))
+
+;; Alter only the unused bits of a nonempty segment known to need padding.
+(def- alter-tail ((encoded str)) -> str
+  (let* ((n (len encoded)) (alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+         (idx (string-find alphabet (sub encoded (fx- n 1) n) 0)))
+    (cat (sub encoded 0 (fx- n 1)) (bytes-byte (byte alphabet (fx+ idx 1))))))
+
+;; Check the exact compact size boundary, authenticated malformed encodings, and bad boxed policy.
+(def- t-jwt-boundaries ((key str)) -> bool
+  (let* ((padding (repeat " " 16)) (body (cat "{}" (sub padding 0 49089)))
+         (token (ok-str (w/jwt-sign-hs256 key body)))
+         (header (c/base64url-nopad-encode "{\"alg\":\"HS256\"} "))
+         (payload (c/base64url-nopad-encode "{}"))
+         (bad-options (vec (at (w/jwt-default-opts 0) 0) "not a clock" 0 nil nil nil nil 65536)))
+    (and (check (and (fx= (len token) 65536) (equal (ok-str (w/jwt-verify-hs256 key token 0)) body)
+                     (bad-p (w/jwt-sign-hs256 key (cat body " ")))) "JWT compact byte limit boundary")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token bad-options)) "malformed boxed options")
+         (check (bad-p (w/jwt-verify-hs256 key (signed-parts key (alter-tail header) payload) 0)) "noncanonical header with valid MAC")
+         (check (bad-p (w/jwt-verify-hs256 key (signed-parts key header (alter-tail payload)) 0)) "noncanonical payload with valid MAC"))))
+
+;; Decode a known-good published Ed25519 fixture without effects.
+(def- hx ((hex str)) -> str (ok-str (c/hex-decode hex)))
+
+;; Confirm rejection of each protected-header variant even when the signature bytes are valid.
+(def- bad-headers ((key str) (headers (list str))) -> bool
+  (or (null headers) (and (check (bad-p (w/jwt-verify-hs256 key (fixture key (car headers) "{}") 0)) (car headers))
+                          (bad-headers key (cdr headers)))))
+
+;; Check malformed, duplicate, wrong-kind and out-of-range claims against real signatures.
+(def- bad-claims ((key str) (bodies (list str))) -> bool
+  (or (null bodies)
+      (let ((token (fixture key "{\"alg\":\"HS256\"}" (car bodies))))
+        (and (check (bad-p (w/jwt-verify-hs256 key token 0)) (car bodies)) (bad-claims key (cdr bodies))))))
+
+;; Exercise the exact caller policy and the strict expiration boundary.
+(def- t-policy ((key str)) -> bool
+  (let* ((body "{\"iss\":\"I\",\"sub\":\"S\",\"aud\":[\"other\",\"A\"],\"iat\":89.5,\"nbf\":101.0,\"exp\":99.5}")
+         (token (ok-str (w/jwt-sign-hs256 key body)))
+         (opts (w/make-jwtverifyopts 100 1 "I" "S" "A" 10 65536)))
+    (and (check (equal (ok-str (w/jwt-verify-opts "HS256" key token opts)) body) "fractional JWT claims and audience list")
+         (check (bad-p (w/jwt-verify-hs256 key token 100)) "not yet valid without tolerance")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 101 1 "I" "S" "A" 20 65536))) "expired at now minus leeway")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 100 1 "I" "S" "A" 9 65536))) "too old")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 100 1 "i" "S" "A" 10 65536))) "issuer mismatch")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 100 1 "I" "s" "A" 10 65536))) "subject mismatch")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 100 1 "I" "S" "a" 10 65536))) "audience mismatch")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token (w/make-jwtverifyopts 100 1 "I" "S" "A" 10 (fx- (len token) 1)))) "caller limit")
+         (check (bad-p (w/jwt-verify-hs256 key (repeat "x" 17) 0)) "default token limit")
+         (check (bad-p (w/jwt-verify-hs256 key token 1.25)) "wrong clock kind")
+         (check (bad-p (w/jwt-verify-opts "HS256" key token nil)) "wrong options kind")
+         (let ((exp (fixture key "{\"alg\":\"HS256\"}" "{\"exp\":100}"))
+               (nbf (fixture key "{\"alg\":\"HS256\"}" "{\"nbf\":100}"))
+               (aud (fixture key "{\"alg\":\"HS256\"}" "{\"aud\":\"A\"}"))
+               (iat (fixture key "{\"alg\":\"HS256\"}" "{\"iat\":2}")))
+           (check (and (bad-p (w/jwt-verify-hs256 key exp 100)) (r/ok-p (w/jwt-verify-hs256 key exp 99))
+                       (bad-p (w/jwt-verify-hs256 key nbf 99)) (r/ok-p (w/jwt-verify-hs256 key nbf 100))
+                       (r/ok-p (w/jwt-verify-opts "HS256" key aud (w/make-jwtverifyopts 0 0 nil nil "A" nil 65536)))
+                       (bad-p (w/jwt-verify-opts "HS256" key aud (w/make-jwtverifyopts 0 0 nil nil "A" 0 65536)))
+                       (bad-p (w/jwt-verify-opts "HS256" key iat (w/make-jwtverifyopts 0 1 nil nil nil 20 65536))))
+             "expiration, not-before, scalar aud and iat invariants")))))
+
+;; Ensure canonical base64url, signature-first claims validation, and key/algorithm pinning.
+(def- t-jwt () -> bool
+  (let* ((key "12345678901234567890123456789012")
+         (key512 (cat key key)) (body "{\"x\":\"😀\",\"exp\":200}")
+         (seed (hx "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (public-key (hx "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (token256 (ok-str (w/jwt-sign-hs256 key body)))
+         (token512 (ok-str (w/jwt-sign-hs512 key512 body)))
+         (token-ed (ok-str (w/jwt-sign-ed25519 seed body)))
+         (d1 (string-find token256 "." 0)) (d2 (string-find token256 "." (fx+ d1 1))) (n (len token256))
+         (alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+         (idx (string-find alphabet (sub token256 (fx- n 1) n) 0))
+         (sig-part (sub token256 d2 n))
+         (altered-claims (cat (sub token256 0 (fx+ d1 1)) (c/base64url-nopad-encode "{\"exp\":0}") sig-part)))
+    (and (check (equal (ok-str (w/jwt-verify-hs256 key token256 0)) body) "HS256 round-trip")
+         (check (equal (ok-str (w/jwt-verify-hs512 key512 token512 0)) body) "HS512 round-trip")
+         (check (equal (ok-str (w/jwt-verify-ed25519 public-key token-ed 0)) body) "EdDSA round-trip")
+         (check (and (bad-p (w/jwt-verify-hs256 public-key token-ed 0))
+                     (bad-p (w/jwt-verify-ed25519 public-key (fixture public-key "{\"alg\":\"HS256\"}" body) 0))
+                     (bad-p (w/jwt-verify-hs512 key512 token256 0))
+                     (bad-p (w/jwt-verify-opts "none" key token256 (w/jwt-default-opts 0)))
+                     (bad-p (w/jwt-verify-hs256 key (cat token256 ".extra") 0))
+                     (bad-p (w/jwt-verify-hs256 key (sub token256 0 d2) 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat (sub token256 0 d2) ".") 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat (sub token256 0 d1) "..AAA") 0))) "pinned algorithm and compact segment shape")
+         (check (equal (ok-str (w/jwt-verify-hs256 key altered-claims 0)) "webauth: JWT signature mismatch") "authentication before claims")
+         (check (and (bad-p (w/jwt-verify-hs256 key (cat (c/base64url-nopad-encode "{\"alg\":\"HS256\"}") (sub token256 d1 n)) 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat (sub token256 0 (fx+ d2 1)) (if (fx= (byte token256 (fx+ d2 1)) 65) "B" "A") (sub token256 (fx+ d2 2) n)) 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat (sub token256 0 (fx- n 1)) (bytes-byte (byte alphabet (fx+ idx 1)))) 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat token256 "=") 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat token256 "\n") 0))
+                     (bad-p (w/jwt-verify-hs256 key (cat (sub token256 0 d2) ".+_/") 0))) "tampering and noncanonical base64url")
+         (bad-headers key (list "{\"alg\":\"none\"}" "{\"alg\":\"None\"}" "{\"alg\":\"NONE\"}"
+                                "{\"alg\":\"HS256\",\"a\\u006cg\":\"HS256\"}" "{\"alg\":\"HS256\",\"crit\":[]}"
+                                "{\"alg\":\"HS256\",\"b64\":false}" "{}" "[\"HS256\"]" "{\"alg\":\"HS256\",}"))
+         (bad-claims key (list "[]" "{" "{\"a\":1,\"a\":2}" "{\"n\":{\"x\":1,\"\\u0078\":2}}"
+                               "{\"aud\":[\"A\",null]}" "{\"iss\":1}" "{\"sub\":null}"
+                               "{\"exp\":\"9\"}" "{\"exp\":NaN}" "{\"exp\":1e999}"
+                               "{\"exp\":9007199254740992}" "{\"nbf\":-9007199254740992.0}"
+                               "{\"iat\":99999999999999999999999999}" "{\"iat\":true}"))
+         (check (and (bad-p (w/jwt-sign-hs256 "short" body)) (bad-p (w/jwt-sign-hs512 key body))
+                     (bad-p (w/jwt-sign-ed25519 42 body)) (bad-p (w/jwt-sign-hs256 key "{\"x\":0,\"x\":1}"))) "signing input validation")
+         (t-policy key) (t-jwt-boundaries key))))
+
+;; The same pure suite is runnable in every compilation/GC mode and architecture.
+(def main () -> str
+  (if (and (t-url) (t-otp) (t-jwt)) "ALL_TESTS_PASSED" "TESTS_FAILED"))

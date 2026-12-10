@@ -1,0 +1,216 @@
+;;; CR10-W4 DlBuf/UlBuf PCIe peak bandwidth & zero-copy UL_RUN_DL sync/pipe benchmark.
+;;; Measures:
+;;;   1. Raw DlBuf D2H bandwidth at 1.70 MB (TBE26 B=256 out) and 13.63 MB (TBE26 B=2048 out).
+;;;   2. Raw UlBuf H2D bandwidth at 1.12 MB (TBE26 B=256 L=20 in) and 8.95 MB (TBE26 B=2048 L=20 in).
+;;;   3. TBE26 B=256 and B=2048 (L=1 and L=20) UL_RUN_DL sync & pipelined E2E latency.
+;;; Compares BEFORE (ALIEN_ML_BULK_PREALLOC=0, ALIEN_ML_BULK_DIRECT_CG=0) vs AFTER (defaults = 1).
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_cr10_dlbuf_pcie_peak.aln --run main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon), ALIEN_ML_BENCH_BACKEND (cuda or cpu; default cuda).
+
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Bridge the legacy runtime Result at the benchmark boundary.
+(def- legacy ((x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+;; Unwrap a typed bulk result inside the benchmark cleanup boundary.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Send one V1 command and return its payload.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+  (str (legacy (rt/rt-rpc sess cmd))))
+
+;; Format num/den with two decimal places.
+(def- ratio ((num i64) (den i64)) -> str
+  (let* ((c (fx/ (fx* num 100) (if (fx> den 0) den 1)))
+         (frac (fxmod c 100)))
+    (cat (str (fx/ c 100)) (if (fx< frac 10) ".0" ".") (str frac))))
+
+;; Touch the first and last byte of the first view so the readback is observed.
+(def- touch ((vs (list bulk/ArenaView))) -> i64 !fs-ro
+  (if (null vs) 0
+    (let* ((v (car vs)) (sz (bulk/arenaview-size v)))
+      (if (fx> sz 0) (progn (bulk/arena-read-bytes v 0 1) (bulk/arena-read-bytes v (fx- sz 1) 1)))
+      sz)))
+
+;; Fill f32-vec with deterministic small values.
+(def- fill-f ((v !f32-vec) (q i64) (n i64) (m i64) (scale f64)) -> f32-vec
+  (if (fx= q n) v (fill-f (f32-vec-set v q (f64* scale (f64 (fxmod (fx* q 7) m)))) (fx+ q 1) n m scale)))
+
+;; Fill i64-vec with (q * 7) mod m.
+(def- fill-i ((v !i64-vec) (q i64) (n i64) (m i64)) -> i64-vec
+  (if (fx= q n) v (fill-i (i64-vec-set v q (fxmod (fx* q 7) m)) (fx+ q 1) n m)))
+
+;; Fill i64-vec with q * step.
+(def- fill-step ((v !i64-vec) (q i64) (n i64) (step i64)) -> i64-vec
+  (if (fx= q n) v (fill-step (i64-vec-set v q (fx* q step)) (fx+ q 1) n step)))
+
+;; Upload one f32 tensor.
+(def- up-f32 ((sess rt/RtSession) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let ((n (f32-vec-len v)))
+    (car (value (bulk/rt-upload-multi-bytes sess (list (bulk/make-bulktensor "f32" n (bytes-from-tvec v 0 n))))))))
+
+;; Upload one i64 tensor.
+(def- up-i64 ((sess rt/RtSession) (v i64-vec)) -> i64 (!io !fs !net !try)
+  (let ((n (i64-vec-len v)))
+    (car (value (bulk/rt-upload-multi-bytes sess (list (bulk/make-bulktensor "i64" n (bytes-from-tvec v 0 n))))))))
+
+;; Free a list of handles.
+(def- free-all ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (legacy (rt/rt-free sess (car hs))) (free-all sess (cdr hs)))))
+
+;; Time k DlBuf downloads of handle h and return average ns.
+(def- dl-loop ((sess rt/RtSession) (dl bulk/DlBuf) (hs (list i64)) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= k 0) t
+    (progn (touch (value (bulk/rt-download-multi-into! sess dl hs))) (dl-loop sess dl hs (fx- k 1)))))
+
+;; Measure raw DlBuf D2H latency and GB/s for nbytes f32 tensor.
+(def- bench-raw-d2h ((sess rt/RtSession) (dl bulk/DlBuf) (label str) (numel i64) (iters i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (let* ((h (up-f32 sess (fill-f (f32-vec-make numel 0.0) 0 numel 97 0.01)))
+         (hs (list h))
+         (nbytes (fx* numel 4)))
+    (dl-loop sess dl hs 10)
+    (let* ((t0 (sys-time-ns))
+           (_ (dl-loop sess dl hs iters))
+           (avg (fx/ (fx- (sys-time-ns) t0) iters)))
+      (legacy (rt/rt-free sess h))
+      (print (cat "  raw D2H " label " (" (ratio nbytes 1000000) " MB): " (ratio avg 1000) " us ("
+                  (ratio nbytes avg) " GB/s)"))
+      avg)))
+
+;; Time k UlBuf uploads into handle h.
+(def- ul-loop ((sess rt/RtSession) (ul bulk/UlBuf) (hs (list i64)) (specs (list bulk/UlSpec)) (k i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx= k 0) t
+    (progn (value (bulk/rt-upload-multi-into-from! sess ul hs specs)) (ul-loop sess ul hs specs (fx- k 1)))))
+
+;; Measure raw UlBuf H2D latency and GB/s for nbytes i64 tensor.
+(def- bench-raw-h2d ((sess rt/RtSession) (ul bulk/UlBuf) (label str) (numel i64) (iters i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (let* ((v (fill-i (i64-vec-make numel 0) 0 numel 4000))
+         (h (up-i64 sess v))
+         (hs (list h))
+         (specs (cdr (value (bulk/rt-ul-plan-offsets (list (cons "i64" numel))))))
+         (nbytes (fx* numel 8)))
+    (value (bulk/rt-ul-buf-stage-i64-vec! ul (bulk/ulspec-off (car specs)) v))
+    (ul-loop sess ul hs specs 10)
+    (let* ((t0 (sys-time-ns))
+           (_ (ul-loop sess ul hs specs iters))
+           (avg (fx/ (fx- (sys-time-ns) t0) iters)))
+      (legacy (rt/rt-free sess h))
+      (print (cat "  raw H2D " label " (" (ratio nbytes 1000000) " MB): " (ratio avg 1000) " us ("
+                  (ratio nbytes avg) " GB/s)"))
+      avg)))
+
+;; One TBE26 model with batch b and pooling factor l.
+(struct TbeModel (label str) (plan i64) (ins (list i64)) (ins2 (list i64))
+                 (specs (list bulk/UlSpec)) (owned (list i64)))
+
+;; Build TBE26 (26 tables x 64 dims, pooling l) at batch b and stage inputs into ul.
+(def- make-tbe26 ((sess rt/RtSession) (ul bulk/UlBuf) (b i64) (l i64)) -> TbeModel (!io !fs !fs-ro !net !try)
+  (let* ((t 26) (d 64) (rows 4000) (nb (fx* t b)) (nidx (fx* nb l))
+         (w (up-f32 sess (fill-f (f32-vec-make (fx* (fx* t rows) d) 0.0) 0 (fx* (fx* t rows) d) 97 0.01)))
+         (ro (up-i64 sess (fill-step (i64-vec-make (fx+ t 1) 0) 0 (fx+ t 1) rows)))
+         (idx (fill-i (i64-vec-make nidx 0) 0 nidx rows))
+         (off (fill-step (i64-vec-make (fx+ nb 1) 0) 0 (fx+ nb 1) l))
+         (specs (cdr (value (bulk/rt-ul-plan-offsets (list (cons "i64" nidx) (cons "i64" (fx+ nb 1)))))))
+         (pid (s/parse-int-strict (rpc! sess (cat "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;TBE_FWD h:" (str w)
+                                                  " h:" (str ro) " p:0 p:1 none " (str b) " 26 64 0"))))
+         (i0 (list (up-i64 sess idx) (up-i64 sess off)))
+         (i1 (list (up-i64 sess idx) (up-i64 sess off))))
+    (value (bulk/rt-ul-buf-stage-i64-vec! ul (bulk/ulspec-off (car specs)) idx))
+    (value (bulk/rt-ul-buf-stage-i64-vec! ul (bulk/ulspec-off (car (cdr specs))) off))
+    (make-tbemodel (cat "TBE26 B=" (str b) " L=" (str l)) pid i0 i1 specs (list w ro))))
+
+;; Time k UL_RUN_DL sync calls.
+(def- sync-loop ((sess rt/RtSession) (ul bulk/UlBuf) (dl bulk/DlBuf) (m TbeModel) (k i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx= k 0) t
+    (progn
+      (touch (value (bulk/rt-bulk-run-ul-dl! sess ul dl (tbemodel-ins m) (tbemodel-specs m)
+                                             (tbemodel-plan m) (tbemodel-ins m))))
+      (sync-loop sess ul dl m (fx- k 1)))))
+
+;; Time k UL_RUN_DL pipe steps + drain.
+(def- pipe-loop ((sess rt/RtSession) (ul bulk/UlBuf) (dl bulk/DlBuf) (m TbeModel) (i i64) (k i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx= i k) (progn (touch (value (bulk/rt-bulk-pipeline-drain! sess dl))) t)
+    (let ((ins (if (fx= (fxand i 1) 0) (tbemodel-ins m) (tbemodel-ins2 m))))
+      (touch (value (bulk/rt-bulk-pipeline-step-async! sess ul dl ins (tbemodel-specs m)
+                                                       (tbemodel-plan m) ins)))
+      (pipe-loop sess ul dl m (fx+ i 1) k))))
+
+;; Benchmark sync and pipelined UL_RUN_DL for one TBE26 config.
+(def- bench-tbe ((sess rt/RtSession) (ul bulk/UlBuf) (dl bulk/DlBuf) (b i64) (l i64) (iters i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let ((m (make-tbe26 sess ul b l)))
+    ;; 20 warmups so CUDA Graph captures AND binds inputs (RT_PLAN_BIND_STREAK = 16) before sync timing.
+    (sync-loop sess ul dl m 20)
+    (let* ((t0 (sys-time-ns))
+           (_ (sync-loop sess ul dl m iters))
+           (sync-avg (fx/ (fx- (sys-time-ns) t0) iters)))
+      (pipe-loop sess ul dl m 0 10)
+      (let* ((t1 (sys-time-ns))
+             (_ (pipe-loop sess ul dl m 0 iters))
+             (pipe-avg (fx/ (fx- (sys-time-ns) t1) iters)))
+        (print (cat "  " (tbemodel-label m) ": sync=" (ratio sync-avg 1000) " us | pipe="
+                    (ratio pipe-avg 1000) " us"))
+        (rpc! sess (cat "PLAN_FREE " (str (tbemodel-plan m))))
+        (free-all sess (tbemodel-ins m))
+        (free-all sess (tbemodel-ins2 m))
+        (free-all sess (tbemodel-owned m))
+        t))))
+
+;; Write a daemon launcher script with CGRAPH=1 and explicit PREALLOC / DIRECT_CG flags.
+(def- launcher ((dir str) (name str) (bin str) (prealloc str) (direct str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (if (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_BULK_PREALLOC="
+                                   prealloc "\nexport ALIEN_ML_BULK_DIRECT_CG=" direct "\nexec '"
+                                   (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)
+      path (error "could not write daemon launcher"))))
+
+;; Run one full pass (raw D2H/H2D + TBE26 B=256/B=2048 L=1/L=20) on one daemon config.
+(def- run-pass ((tmp str) (name str) (label str) (bin str) (backend str) (prealloc str) (direct str)) -> bool
+  (!io !fs !fs-ro !exec !net !try)
+  (let* (((sess rt/RtSession) (legacy (rt/rt-start (launcher tmp name bin prealloc direct) backend)))
+         (run (xa-try (lambda ()
+                        (print (cat "=== " label " (PREALLOC=" prealloc ", DIRECT_CG=" direct ") ==="))
+                        (legacy (rt/rt-epoch-push sess))
+                        (let* ((ul (value (bulk/rt-ul-buf-alloc sess 16777216)))
+                               (dl (value (bulk/rt-dl-buf-alloc sess 16777216))))
+                          (bench-raw-d2h sess dl "1.70MB" 425984 100)
+                          (bench-raw-d2h sess dl "13.63MB" 3407872 60)
+                          (bench-raw-h2d sess ul "1.12MB" 139777 100)
+                          (bench-raw-h2d sess ul "8.95MB" 1118209 60)
+                          (bench-tbe sess ul dl 256 1 120)
+                          (bench-tbe sess ul dl 256 20 120)
+                          (bench-tbe sess ul dl 2048 1 60)
+                          (bench-tbe sess ul dl 2048 20 60)
+                          (value (bulk/rt-ul-buf-free ul))
+                          (value (bulk/rt-dl-buf-free dl)))
+                        (legacy (rt/rt-epoch-pop sess nil))
+                        t)))
+         (stop (rt/rt-stop sess)))
+    (if (not (equal stop (cons 'ok 0))) (error (cat "daemon shutdown failed: " (str stop))))
+    (if (eq (at run 0) 'ok) t (error (str (at run 1))))))
+
+;; Benchmark entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
+         (backend (sh/getenv-or "ALIEN_ML_BENCH_BACKEND" "cuda"))
+         (tmp (sh/mktemp-dir "alien-cr10-bench"))
+         (run (xa-try (lambda ()
+                        (print (cat "bench_cr10_dlbuf_pcie_peak: backend=" backend))
+                        (run-pass tmp "d-before" "BEFORE (4KB memfd + classic CG)" bin backend "0" "0")
+                        (run-pass tmp "d-after" "AFTER  (2MB THP + direct CG)" bin backend "1" "1")
+                        t))))
+    (sh/rm-rf tmp)
+    (if (eq (at run 0) 'ok) 0 (error (str (at run 1))))))

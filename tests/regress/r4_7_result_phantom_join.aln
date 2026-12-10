@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+(data (Result a b) (Good (val a)) (Bad (msg b)))
+;; Join values from distinct possible branches.
+(def pick (flag) (if flag (Good 17) (Bad "word")))
+;; Use the payload as a string when the dynamic arm produces it.
+(def needs-string ((r (Result str str))) (match r ((Good s) (string-length s)) ((Bad e) (string-length e))))
+;; Exercise the regression through the normal executable entry point.
+(def main () (needs-string (pick t)))

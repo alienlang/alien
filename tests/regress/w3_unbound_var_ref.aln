@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Unbound variable reference (not call head) reports "Unbound variable: <name>" on every compiled backend (legacy & AIR)
+(def f () (+ 1 no_such_var_w3))
+(def main () (f))

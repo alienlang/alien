@@ -1,0 +1,559 @@
+;;; alien-ir-verify CLI driver: argument parsing, help, file/self-test modes and the exported xa-cli-main.
+;;; IR_VERIFY_MODULES appends this file after the tools/ir_verify/ shards in build/xa_ir_verify_all.aln.
+
+;;; ============================================================================
+;;; Section 11: CLI Argument Parser & Exported Entrypoint (xa-cli-main)
+;;; ============================================================================
+
+;; The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
+;; the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
+;; negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
+(def xav-self-test-usage () -> str
+  (cat "  --self-test         Run AIR/MIR (" (str (xav-list-len (xav-air-self-test-targets))) "x2+"
+       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + "
+       (str (fx+ (fx* 3 (xav-list-len (xav-air-reg3-tags))) 4)) " regress + "
+       (str (fx+ (xav-list-len (xav-air-negative-tests)) 2)) " neg), "
+       (str (xav-list-len (xav-gcd-unit-cases))) " gcd + "
+       (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist + " (str (xav-list-len (xcl-unit-cases)))
+       " ct-leaf units & encoder cross-check"))
+
+;; Print CLI usage and option descriptions for alien-ir-verify.
+(def xav-print-help () !io
+  (progn
+    (print "Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker")
+    (print "")
+    (print "Usage: alien-ir-verify [options]")
+    (print "  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
+    (print "  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the")
+    (print "                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)")
+    (print "  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
+    (print "  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
+    (print "  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
+    (print "  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
+    (print "  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
+    (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
+    (print "  --ct-check <fn>:<i,j,...>")
+    (print "                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
+    (print "                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file")
+    (print "                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
+    (print "                      Repeatable; one value may also list several specs (a:0s,1s,b:0x). Each report shows")
+    (print "                      ISA, -O level, function, secret parameters and, per violation, its class and a fix hint;")
+    (print "                      the exit code is nonzero on any violation, so one line can gate CI")
+    (print "  --ct-check-all      With --file: check every def whose ;; docblock has a ';; ct-check: <i,j,...>' line")
+    (print "                      (a ';; ct-declassify' docblock line declassifies that def)")
+    (print "  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
+    (print "  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
+    (print "  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
+    (print "                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped")
+    (print "                      vector registers and stack frame at every ret")
+    (print "  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
+    (print "  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
+    (print "                      --ct-leaf-hex: use the policy of this known leaf")
+    (print (xav-self-test-usage))
+    (print "  --selftest          Alias for --self-test")
+    (print "  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
+    (print "  --compiler <path>   Compiler binary (default: next to this executable)")
+    (print "  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    (print "  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent")
+    (print "  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
+    (print "  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
+    (print "  --verbose, -v       Print per-target verification details")
+    (print "  --help, -h          Show this help message")
+    0))
+
+;; Default helper binaries are siblings of this executable (kernel view via /proc, symlinks
+;; resolved), never CWD-relative: running a tool inside an untrusted checkout must not
+;; execute that checkout's build/ binaries.  Explicit --flag <path> overrides still win.
+;; Find the index of the final '/' separator in a path string, or -1 if none.
+(def xav-last-slash ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at s i) 47) i)
+    (t (xav-last-slash s (fx- i 1)))))
+
+;; Resolve the directory containing the running verifier binary via /proc/$PPID/exe.
+(def xav-self-dir () !exec
+  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
+         (raw (nth 1 ex))
+         (n0 (len raw))
+         (out (if (and (fx> n0 0) (fx= (at raw (fx- n0 1)) 10)) (sub raw 0 (fx- n0 1)) raw))
+         (n (len out)))
+    (if (and (fx= (nth 0 ex) 0) (fx> n 1) (fx= (at out 0) 47))
+      (let ((i (xav-last-slash out (fx- n 1))))
+        (if (fx> i 0) (sub out 0 i) "/"))
+      nil)))
+
+;; Build a sibling binary path under the verifier's own install directory.
+(def xav-default-path (dir (name str)) -> str
+  (cond
+    ((null dir) "")
+    ((equal dir "/") (cat "/" name))
+    (t (cat dir "/" name))))
+
+;; Populate the default sibling alien-compiler path when --compiler was not supplied.
+(def xav-fill-defaults ((cfg xai-cfg-map)) -> xai-cfg-map !exec
+  (if (null (get cfg "compiler"))
+    (put cfg "compiler" (xav-default-path (xav-self-dir) "alien-compiler"))
+    cfg))
+
+;; Construct the default CLI configuration map before argument parsing.
+(def xav-default-cfg () -> xai-cfg-map
+  (let* ((m (map))
+         (m (put m "file" nil))
+         (m (put m "lib-dir" nil))
+         (m (put m "air-file" nil))
+         (m (put m "elf-mir" nil))
+         (m (put m "check-encoder" nil))
+         (m (put m "self-test" nil))
+         (m (put m "compiler" nil))
+         (m (put m "jobs" 8))
+         (m (put m "verbose" nil))
+         (m (put m "strict-unpriv" nil))
+         (m (put m "arch" "x86-64"))
+         (m (put m "help" nil))
+         (m (put m "ct-specs" nil))
+         (m (put m "ct-declass" nil))
+         (m (put m "ct-level" "both"))
+         (m (put m "ct-leaf" nil))
+         (m (put m "ct-leaf-hex" nil))
+         (m (put m "leaves" nil)))
+    m))
+
+;; Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+(def xav-parse-pos-int-loop ((s str) (i i64) (n i64) (acc i64))
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xav-parse-pos-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
+
+;; Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
+(def xav-parse-args-loop ((args xai-str-list) (cfg xai-cfg-map)) -> (pair bool any)
+  (if (null args)
+    (cons t cfg)
+    (let ((a (car args))
+          (rem (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h"))
+         (xav-parse-args-loop rem (put cfg "help" t)))
+        ((equal a "--verbose") (xav-parse-args-loop rem (put cfg "verbose" t)))
+        ((equal a "-v") (xav-parse-args-loop rem (put cfg "verbose" t)))
+        ((equal a "--strict-unpriv")
+         (xav-parse-args-loop rem (put cfg "strict-unpriv" t)))
+        ((equal a "--arch")
+         (if (or (null rem) (not (or (equal (car rem) "x86-64") (equal (car rem) "aarch64"))))
+           (cons nil "invalid --arch value (expected x86-64 or aarch64)")
+           (xav-parse-args-loop (cdr rem) (put cfg "arch" (car rem)))))
+        ((equal a "--target")
+         (cond
+           ((and (pairp rem) (equal (car rem) "x86_64-linux")) (xav-parse-args-loop (cdr rem) (put cfg "arch" "x86-64")))
+           ((and (pairp rem) (equal (car rem) "aarch64-linux")) (xav-parse-args-loop (cdr rem) (put cfg "arch" "aarch64")))
+           (t (cons nil "invalid --target value (expected x86_64-linux or aarch64-linux)"))))
+        ((equal a "--check-encoder")
+         (xav-parse-args-loop rem (put cfg "check-encoder" t)))
+        ((or (equal a "--self-test") (equal a "--selftest"))
+         (xav-parse-args-loop rem (put cfg "self-test" t)))
+        ((equal a "--jobs")
+         (if (null rem)
+           (cons nil "missing value for --jobs")
+           (let* ((sv (car rem))
+                  (jv (if (fx= (len sv) 0) nil (xav-parse-pos-int-loop sv 0 (len sv) 0))))
+             (if (or (null jv) (fx< jv 1) (fx> jv 16))
+               (cons nil (cat "invalid --jobs value (expected 1..16): " sv))
+               (xav-parse-args-loop (cdr rem) (put cfg "jobs" jv))))))
+        ((equal a "--file")
+         (if (null rem) (cons nil "missing value for --file")
+           (xav-parse-args-loop (cdr rem) (put cfg "file" (car rem)))))
+        ((equal a "--lib-dir")
+         (if (null rem) (cons nil "missing value for --lib-dir")
+           (xav-parse-args-loop (cdr rem) (put cfg "lib-dir" (car rem)))))
+        ((equal a "--air-file")
+         (if (or (null rem) (get cfg "air-file")) (cons nil "expected one --air-file <dump>")
+           (xav-parse-args-loop (cdr rem) (put cfg "air-file" (car rem)))))
+        ((equal a "--verify-elf-mir")
+         (if (or (null rem) (get cfg "elf-mir")) (cons nil "expected one --verify-elf-mir <elf>")
+           (xav-parse-args-loop (cdr rem) (put cfg "elf-mir" (car rem)))))
+        ((equal a "--ct-check")
+         (if (null rem) (cons nil "missing value for --ct-check")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") (xav-ct-split-specs (car rem)))))))
+        ((equal a "--ct-check-all") (xav-parse-args-loop rem (put cfg "ct-all" t)))
+        ((equal a "--ct-declassify")
+         (if (null rem) (cons nil "missing value for --ct-declassify")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-declass" (cons (car rem) (get cfg "ct-declass"))))))
+        ((equal a "--ct-level")
+         (if (or (null rem) (not (or (equal (car rem) "a") (equal (car rem) "b") (equal (car rem) "both"))))
+           (cons nil "invalid --ct-level value (expected a, b or both)")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-level" (car rem)))))
+        ((equal a "--ct-leaf")
+         (if (null rem) (cons nil "missing value for --ct-leaf")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-leaf" (car rem)))))
+        ((equal a "--ct-leaf-hex")
+         (if (null rem) (cons nil "missing value for --ct-leaf-hex")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-leaf-hex" (car rem)))))
+        ((equal a "--leaf")
+         (if (null rem) (cons nil "missing value for --leaf")
+           (xav-parse-args-loop (cdr rem) (put cfg "leaves" (xav-append-fast (get cfg "leaves") (list (car rem)))))))
+        ((equal a "--compiler")
+         (if (null rem) (cons nil "missing value for --compiler")
+           (xav-parse-args-loop (cdr rem) (put cfg "compiler" (car rem)))))
+        ((equal a "--legacy-dump") (xav-parse-args-loop rem (put cfg "legacy-dump" t)))
+        ((equal a "--strict-binding") (xav-parse-args-loop rem (put cfg "strict-binding" t)))
+        ((equal a "--image")
+         (if (or (null rem) (get cfg "image")) (cons nil "expected one --image <exe>")
+           (xav-parse-args-loop (cdr rem) (put cfg "image" (car rem)))))
+        ((equal a "--x64-edge-table") (xav-parse-args-loop rem (put cfg "x64-edge-table" t)))
+        (t
+         (cons nil (cat "unknown argument: " a)))))))
+
+;; Clean up the scratch directory, print timed PASS/FAIL summary, and return exit code 0 or 1.
+(def xav-finish (td t0 (ok-p bool) (msg str)) -> i64 (!io !fs-ro !exec)
+  (let ((_rm (xav-rm-rf td))
+        (ms (xav-ms-since t0)))
+    (if ok-p
+      (progn
+        (print (cat "IR-VERIFY PASS (" (str ms) " ms): " msg))
+        0)
+      (progn
+        (xav-write-stderr (cat "IR-VERIFY FAIL (" (str ms) " ms): " msg "\n"))
+        1))))
+
+;; Lowercase name of the symbol `x`, or nil.
+(def xav-sym-name (x) -> (? str)
+  (if (symbolp x) (string-downcase (str x)) nil))
+
+;; Module names the forms `fs` define and import, as (defined . imported) name lists consed onto `dm` / `im`: every
+;; `(module NAME ...)` (nested ones included) defines NAME, every `(import NAME ...)` (also in module bodies) imports it.
+(def xav-mod-names (fs dm im) -> (pair list list)
+  (if (not (pairp fs))
+    (cons dm im)
+    (let* ((f (car fs))
+           (h (if (pairp f) (xav-sym-name (car f)) nil))
+           (nm (if (and (stringp h) (pairp (cdr f))) (xav-sym-name (nth 1 f)) nil)))
+      (cond
+        ((and (equal h "import") (stringp nm)) (xav-mod-names (cdr fs) dm (cons nm im)))
+        ((and (equal h "module") (stringp nm))
+         (let ((r (xav-mod-names (cdr (cdr f)) (cons nm dm) im)))
+           (xav-mod-names (cdr fs) (car r) (cdr r))))
+        (t (xav-mod-names (cdr fs) dm im))))))
+
+;; True when some name of `im` is missing from `dm`.
+(def xav-names-missing-p (im dm) -> bool
+  (cond
+    ((null im) nil)
+    ((xav-str-in-list-p (car im) dm) (xav-names-missing-p (cdr im) dm))
+    (t t)))
+
+;; True when `s` is an element of the string list `xs`.
+(def xav-str-in-list-p ((s str) xs) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (xav-str-in-list-p s (cdr xs)))))
+
+;; True when the source file `lp` reads and parses and imports a module that it does not define itself (modules
+;; defined in the same file are resolved by the compiler, so such a file is verified as is).
+(def xav-file-imports-p ((lp str)) -> bool (!fs-ro !try)
+  (let ((rf (xa-try (lambda () -> str (read-file lp)))))
+    (and (vecp rf) (eq (at rf 0) 'ok)
+         (let ((pr (xa-try (lambda () (parse-lisp (at rf 1))))))
+           (and (vecp pr) (eq (at pr 0) 'ok)
+                (let ((r (xav-mod-names (at pr 1) nil nil))) (xav-names-missing-p (cdr r) (car r))))))))
+
+;; Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
+;; binary, like every other default helper of this tool).
+(def xav-sibling-cli ((comp str)) -> (? str) (!fs-ro !exec)
+  (let* ((i (xav-last-slash comp (fx- (len comp) 1)))
+         (p1 (cond ((fx> i 0) (cat (sub comp 0 i) "/alien")) ((fx= i 0) "/alien") (t "")))
+         (p2 (xav-default-path (xav-self-dir) "alien")))
+    (cond
+      ((and (fx> (len p1) 0) (xav-executable-p p1)) p1)
+      ((and (fx> (len p2) 0) (xav-executable-p p2)) p2)
+      (t nil))))
+
+;; Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
+;; repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
+(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!fs-ro !exec)
+  (if (not (null (get cfg "lib-dir")))
+    (get cfg "lib-dir")
+    (let* ((sd (xav-self-dir))
+           (i (if (null sd) -1 (xav-last-slash sd (fx- (len sd) 1))))
+           (p (if (fx> i 0) (cat (sub sd 0 i) "/lib") ""))
+           (st (if (fx> (len p) 0) (sys-stat p) nil)))
+      (if (and (not (null st)) (nth 3 st)) p nil))))
+
+;; The configuration the --file dump steps use. The compiler resolves no module paths, so a source that imports a
+;; module it does not define is first flattened to one file by the `alien` CLI (`--expand-macros`, modules beside the
+;; source, then the library directory) under `td`; "file" then names that copy and "file-label" the original. Returns
+;; (ok . cfg-or-msg).
+(def xav-resolve-file-cfg ((cfg xai-cfg-map) (td str)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((lp (get cfg "file")))
+    (if (or (null lp) (not (xav-file-exists-p lp)) (not (xav-file-imports-p lp)))
+      (cons t cfg)
+      (let ((cli (xav-sibling-cli (get cfg "compiler")))
+            (ld (xav-lib-dir cfg))
+            (out (xav-path-join td "flat_src.aln")))
+        (if (null cli)
+          (cons nil (cat lp " imports modules, but no alien CLI was found next to the compiler or this verifier"))
+          (bind (ok msg)
+            (xav-run-cmd (append (list cli "--compiler" (get cfg "compiler")) (if (null ld) nil (list "--lib-dir" ld))
+                           (list "--file" lp "--expand-macros" "--out" out))
+              (cat "flatten imports of " lp))
+            (if ok
+              (cons t (put (put cfg "file" out) "file-label" lp))
+              (cons nil (if (null ld) (cat msg " (pass --lib-dir <dir> for library modules)") msg)))))))))
+
+;; The --file path to report: the original source when its flattened copy is the one verified.
+(def xav-file-label ((cfg xai-cfg-map)) -> str
+  (if (null (get cfg "file-label")) (get cfg "file") (get cfg "file-label")))
+
+;; Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
+(def xav-run-file-mode ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
+  (let ((comp (get cfg "compiler"))
+        (lp (get cfg "file"))
+        (lbl (xav-file-label cfg)))
+    (if (not (xav-file-exists-p lp))
+      (xav-finish td t0 nil (cat "source file not found: " lp))
+      (let ((rt-tbls (xav-make-rt-tables-opts (get cfg "strict-unpriv"))))
+        (bind (ok1 m1 af1 mf1 mi1)
+          (xav-verify-lisp-air-rt comp lp td "file_air" nil rt-tbls)
+          (if (null ok1)
+            (xav-finish td t0 nil (cat lbl " (AIR): " m1))
+            (bind (ok2 m2 af2 mf2 mi2)
+              (xav-verify-lisp-air-rt comp lp td "file_m4b" t rt-tbls)
+              (if (null ok2)
+                (xav-finish td t0 nil (cat lbl " (AIR m4b): " m2))
+                (bind (ok3 m3 af3 mf3 mi3) (xav-verify-lisp-air-o2-rt comp lp td "file_air_o2" rt-tbls)
+                  (if (null ok3)
+                    (xav-finish td t0 nil (cat lbl " (AIR -O2): " m3))
+                    (bind (ok4 m4 af4 mf4 mi4) (xav-verify-lisp-air-m4b-o2-rt comp lp td "file_air_m4b_o2" rt-tbls)
+                      (if (null ok4)
+                        (xav-finish td t0 nil (cat lbl " (AIR m4b -O2): " m4))
+                        (xav-finish td t0 t
+                          (cat "file=" lbl
+                               " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
+                               " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"
+                               " air-o2(air_fns=" (str af3) ",mir_fns=" (str mf3) ",mir_insts=" (str mi3) ")"
+                               " air-m4b-o2(air_fns=" (str af4) ",mir_fns=" (str mf4) ",mir_insts=" (str mi4) ")"))))))))))))))
+
+;; Source-file mode for the selected --arch, after imports are resolved (xav-resolve-file-cfg).
+(def xav-run-file-modes ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
+  (let ((rc (xav-resolve-file-cfg cfg td)))
+    (cond
+      ((not (car rc)) (xav-finish td t0 nil (cdr rc)))
+      ((equal (get cfg "arch") "aarch64") (xav-a64-run-file-mode (cdr rc) td t0))
+      (t (xav-run-file-mode (cdr rc) td t0)))))
+
+;; Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
+;; names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
+(def- xav-ct-split-specs ((s str)) -> xai-str-list
+  (xav-ct-merge-segs (xav-ct-segs s 0 0 0 nil) nil))
+
+;; Depth-0 comma segments of s from i (start = current segment start).
+(def- xav-ct-segs ((s str) (i i64) (start i64) (depth i64) (acc xai-str-list)) -> xai-str-list
+  (cond
+    ((fx>= i (len s)) (reverse (cons (sub s start i) acc)))
+    ((fx= (at s i) 91) (xav-ct-segs s (fx+ i 1) start (fx+ depth 1) acc))
+    ((fx= (at s i) 93) (xav-ct-segs s (fx+ i 1) start (fx- depth 1) acc))
+    ((and (fx= (at s i) 44) (fx= depth 0)) (xav-ct-segs s (fx+ i 1) (fx+ i 1) depth (cons (sub s start i) acc)))
+    (t (xav-ct-segs s (fx+ i 1) start depth acc))))
+
+;; Rejoin segments: a segment with ':' opens a spec, any other segment continues the open spec's index list.
+(def- xav-ct-merge-segs ((segs xai-str-list) (acc xai-str-list)) -> xai-str-list
+  (cond
+    ((null segs) (reverse acc))
+    ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xav-ct-merge-segs (cdr segs) (cons (car segs) acc)))
+    (t (xav-ct-merge-segs (cdr segs) (cons (cat (car acc) "," (car segs)) (cdr acc))))))
+
+;; Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+(def- xav-ct-def-name ((ln str))
+  (let ((k (cond ((xav-str-starts-with-p ln "(def ") 5) ((xav-str-starts-with-p ln "(def- ") 6) (t -1))))
+    (if (or (fx< k 0) (fx>= k (len ln)) (fx= (at ln k) 40))
+      nil
+      (let ((e (xav-ct-tok-end ln k)))
+        (if (fx> e k) (sub ln k e) nil)))))
+
+;; End of the symbol token of s starting at i (stops at whitespace or a paren).
+(def- xav-ct-tok-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (xav-is-ws (at s i)) (fx= (at s i) 40) (fx= (at s i) 41)) i (xav-ct-tok-end s (fx+ i 1))))
+
+;; Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+;; follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
+;; "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+;; empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+(def- xav-ct-annots ((lines xai-str-list) (no i64) (at i64) (pend str) (dc bool) (specs xai-str-list) (decl xai-str-list) (orph i64))
+  (let ((open-p (or dc (fx> (len pend) 0))))
+    (if (null lines)
+      (values (reverse specs) decl (if (and (fx= orph 0) open-p) at orph))
+      (let ((ln (xav-trim (car lines)))
+            (n1 (fx+ no 1)))
+        (cond
+          ((xav-str-starts-with-p ln ";; ct-check:")
+           (let ((p (xav-trim (sub ln 12 (len ln)))))
+             (if (or (fx= (len p) 0) (fx> (len pend) 0))
+               (values nil nil (fx- 0 n1))
+               (xav-ct-annots (cdr lines) n1 n1 p dc specs decl orph))))
+          ((equal ln ";; ct-declassify") (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph))
+          ((xav-str-starts-with-p ln ";") (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph))
+          (t
+           (let ((nm (xav-ct-def-name ln)))
+             (xav-ct-annots (cdr lines) n1 0 "" nil
+                            (if (and (stringp nm) (fx> (len pend) 0)) (cons (cat nm ":" pend) specs) specs)
+                            (if (and (stringp nm) dc) (cons nm decl) decl)
+                            (if (and (fx= orph 0) (null nm) open-p) at orph)))))))))
+
+;; Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
+(def- xav-ct-add-annots ((cfg xai-cfg-map)) -> (pair bool any) (!fs-ro !try)
+  (let ((f (get cfg "file")))
+    (cond
+      ((not (get cfg "ct-all")) (cons t cfg))
+      ((or (null f) (not (xav-file-exists-p f))) (cons nil "--ct-check-all requires an existing --file <aln>"))
+      (t
+       (bind (specs decl orph) (xav-ct-annots (xav-split-lines (read-file f)) 0 0 "" nil nil nil 0)
+         (cond
+           ((fx< orph 0)
+            (cons nil (cat "--ct-check-all: " f ":" (str (fx- 0 orph)) ": empty ';; ct-check:' annotation or a second "
+                           "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")))
+           ((fx> orph 0)
+            (cons nil (cat "--ct-check-all: " f ":" (str orph) ": ct-check / ct-declassify annotation is not attached to a "
+                           "(def name ...) or (def- name ...) header (the docblock must end directly above it)")))
+           ((null specs) (cons nil (cat "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " f)))
+           (t (cons t (put (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") specs))
+                           "ct-declass" (xav-append-fast decl (get cfg "ct-declass")))))))))))
+
+;; Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
+(def- xav-ct-summary ((r (pair i64 i64)) (isa str) (opts str) (lvl str)) -> i64 !io
+  (let ((n (fx+ (car r) (cdr r)))
+        (lv (cond ((equal lvl "a") "Level A AIR-L") ((equal lvl "b") "Level B post-RA MIR") (t "Level A AIR-L + Level B post-RA MIR"))))
+    (progn
+      (print (cat "CT-CHECK SUMMARY " (if (fx= (cdr r) 0) "PASS" "FAIL") ": " (str (car r)) " of " (str n) " checks passed, "
+                  (str (cdr r)) " failed (isa=" isa ", " opts ", " lv ")"))
+      (if (fx= (cdr r) 0) 0 1))))
+
+;; Constant-time taint mode: check every --ct-check spec (and --ct-check-all annotation) against --air-file, or against
+;; the -O1 and -O2 dumps of --file produced by the compiler; prints a summary and exits 0 only when every check passes.
+(def xav-run-ct-mode ((cfg0 xai-cfg-map) t0) -> i64 (!io !fs-ro !exec !try)
+  (let ((ar (xav-ct-add-annots cfg0)))
+    (if (null (car ar))
+      (xav-err (cdr ar))
+      (let* ((cfg (cdr ar))
+             (specs (get cfg "ct-specs"))
+             (lvl (get cfg "ct-level"))
+             (dc (get cfg "ct-declass"))
+             (isa (if (equal (get cfg "arch") "aarch64") "aarch64" "x86-64")))
+        (cond
+          ((not (null (get cfg "air-file")))
+           (xav-ct-summary (xcb-run-dump (get cfg "air-file") specs "dump" lvl dc (xav-make-rt-tables)) "from dump" "dump" lvl))
+          ((null (get cfg "file")) (xav-err "--ct-check requires --file <aln> or --air-file <dump>"))
+          ((not (xav-file-exists-p (get cfg "file"))) (xav-err (cat "source file not found: " (get cfg "file"))))
+          ((not (xav-file-exists-p (get cfg "compiler"))) (xav-err (cat "compiler not found: " (get cfg "compiler"))))
+          (t
+           (let ((td-res (xav-mktemp-dir)))
+             (if (null (car td-res))
+               (xav-err (cdr td-res))
+               (let* ((rc (xav-resolve-file-cfg cfg (cdr td-res)))
+                      (r (if (car rc) (xcb-run-file (get cfg "compiler") (get (cdr rc) "file") (cdr td-res) specs lvl dc
+                                        (equal isa "aarch64"))
+                           nil)))
+                 (progn (xav-rm-rf (cdr td-res)) (if (car rc) (xav-ct-summary r isa "-O1 and -O2" lvl) (xav-err (cdr rc)))))))))))))
+
+;; Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
+(def- xav-run-elf-mir-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs !exec !try)
+  (let ((elf (get cfg "elf-mir")) (mir (get cfg "air-file")) (comp (get cfg "compiler")))
+    (cond
+      ((or (null mir) (not (equal (get cfg "arch") "x86-64")) (get cfg "file")
+           (get cfg "check-encoder") (get cfg "self-test") (get cfg "ct-leaf")
+           (get cfg "ct-leaf-hex") (get cfg "ct-specs") (get cfg "ct-all"))
+       (xav-err "--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode"))
+      ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
+      (t
+       (let ((td (xav-mktemp-dir)))
+         (if (not (car td))
+           (xav-err (cdr td))
+           (let ((err (xav-elf-bind-files elf mir comp (cdr td))))
+             (xav-finish (cdr td) t0 (equal err "")
+               (if (equal err "") "packed ELF text and jump-table bytes match verified MIR" err)))))))))
+
+;; `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+;; (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+;; `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+(def- xav-run-x64-edge-table-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs-ro !exec)
+  (let* ((rows (xav-x64-lower-edges))
+         (err0 (xav-x64-lower-edges-err rows))
+         (img (get cfg "image"))
+         (uerr (if (and (equal err0 "") (null img)) (xav-fpre-decoder-unit-tests) ""))
+         (lay (if (or (null img) (not (xav-file-exists-p img))) nil (xav-elf-image-layout (read-file img))))
+         (err (cond
+                ((not (equal err0 "")) err0)
+                ((not (equal uerr "")) uerr)
+                ((and (not (null img)) (or (null lay) (fx= (at lay 0) 0))) (cat "unsupported linked image layout: " img))
+                (t ""))))
+    (print (format-sexp (list 'x64-lower-edges (cons 'rows rows) (cons 'names (xav-x64-lower-edge-names rows nil)))))
+    (if (null lay) nil (print (format-sexp (list 'image-layout (at lay 0) (at lay 1) (at lay 2) (at lay 3) (at lay 4)))))
+    (xav-finish nil t0 (equal err "") (if (equal err "") (cat "x64-edge-table rows=" (str (xav-list-len rows))) err))))
+
+;; `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+(def- xav-run-image-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs !exec !try)
+  (let ((img (get cfg "image")) (ap (get cfg "air-file")) (comp (get cfg "compiler")))
+    (cond
+      ((null ap) (xav-err "--image requires --air-file <dump> or --x64-edge-table"))
+      ((not (xav-file-exists-p img)) (xav-err (cat "ELF image not found: " img)))
+      ((not (xav-file-exists-p ap)) (xav-err (cat "MIR dump not found: " ap)))
+      ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
+      (t
+       (let ((td (xav-mktemp-dir)))
+         (if (not (car td))
+           (xav-err (cdr td))
+           (let ((err (xav-fpre-verify-image-files img ap comp (cdr td))))
+             (xav-finish (cdr td) t0 (equal err "")
+               (if (equal err "") (cat "linked image verified: " img) err)))))))))
+
+;; Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let ((t0 (sys-time-ns))
+        (pres (xav-parse-args-loop (cdr (sys-argv)) (xav-default-cfg))))
+    (if (null (car pres))
+      (xav-err (cdr pres))
+      (let ((cfg (xav-fill-defaults (cdr pres))))
+        (cond
+          ((get cfg "help")
+           (xav-print-help))
+          ((and (get cfg "x64-edge-table") (or (get cfg "air-file") (get cfg "elf-mir") (get cfg "file")))
+           (xav-err "--x64-edge-table cannot verify a MIR dump or Alien source"))
+          ((get cfg "x64-edge-table") (xav-run-x64-edge-table-mode cfg t0))
+          ((get cfg "image") (xav-run-image-mode cfg t0))
+          ((get cfg "elf-mir") (xav-run-elf-mir-mode cfg t0))
+          ((not (null (get cfg "ct-leaf")))
+           (if (not (xav-file-exists-p (get cfg "ct-leaf")))
+             (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))
+             (xav-finish nil t0 (xcl-run-elf (get cfg "ct-leaf") (get cfg "leaves")) (cat "ct-leaf " (get cfg "ct-leaf")))))
+          ((not (null (get cfg "ct-leaf-hex")))
+           (xav-finish nil t0 (xcl-run-hex (get cfg "ct-leaf-hex") (get cfg "arch") (if (null (get cfg "leaves")) nil (car (get cfg "leaves"))))
+             "ct-leaf-hex"))
+          ((or (get cfg "ct-all") (not (null (get cfg "ct-specs"))))
+           (xav-run-ct-mode cfg t0))
+          ((not (null (get cfg "air-file")))
+           (let* ((ap (get cfg "air-file"))
+                  (rt0 (xav-make-rt-tables-opts (get cfg "strict-unpriv")))
+                  (rt1 (if (get cfg "legacy-dump") (xav-a64-csp-legacy-tbls rt0) rt0))
+                  (rt-tbls (if (get cfg "strict-binding") (xav-a64-csp-strict-tbls rt1) rt1)))
+             (bind (ok msg af mf mi) (xav-a64-verify-air-file-rt ap rt-tbls)
+               (if ok
+                 (xav-finish nil t0 t (cat "air-file=" ap " air_fns=" (str af) " mir_fns=" (str mf) " mir_insts=" (str mi)))
+                 (xav-finish nil t0 nil (cat ap ": " msg))))))
+          ((or (get cfg "self-test") (get cfg "check-encoder") (not (null (get cfg "file"))))
+           (let ((comp (get cfg "compiler")))
+             (if (not (xav-file-exists-p comp))
+               (xav-err (cat "compiler not found: " comp))
+               (let ((td-res (xav-mktemp-dir)))
+                 (if (null (car td-res))
+                   (xav-err (cdr td-res))
+                   (let ((td (cdr td-res)))
+                     (cond
+                       ((get cfg "self-test")
+                        (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
+                          (xav-finish td t0 ok msg)))
+                       ((get cfg "check-encoder")
+                        (bind (ok msg) (xav-run-check-encoder comp td)
+                          (xav-finish td t0 ok msg)))
+                       (t
+                        (xav-run-file-modes cfg td t0)))))))))
+          (t
+           (progn (xav-print-help) 1)))))))

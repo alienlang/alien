@@ -1,0 +1,73 @@
+;;; tests/ann_dos_time.aln -- Times hnsw-decode on full-degree adjacency blobs against one-edge blobs.
+;;;
+;;; Guards against the O(n * M^2) duplicate-neighbor scan: 16,000 nodes with M = 256 and 512 distinct layer-0
+;;; neighbors each (a sealed 33 MB AHN1 v2 blob) must decode within 4x of the same-size one-edge blob plus
+;;; 250 ms (best of 3 runs each). Run with `--strict-types --caps io`.
+(import result :as res)
+(import ann :as ann)
+
+;; Pushes n f32 row values i * 1.0 for a one-dimensional index.
+(def- push-vecs! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-vecs! (strbuf-push-f32! sb (f64 i)) (fx+ i 1) n)))
+
+;; Pushes the matching f64 squared norms.
+(def- push-norms! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-norms! (strbuf-push-f64! sb (f64* (f64 i) (f64 i))) (fx+ i 1) n)))
+
+;; Pushes n copies of one u32 word.
+(def- push-words! ((sb !strbuf) (i i64) (n i64) (w i64)) -> !strbuf
+  (if (fx>= i n) sb (push-words! (strbuf-push-u32! sb w) (fx+ i 1) n w)))
+
+;; Pushes n zero tombstone bytes.
+(def- push-zero-bytes! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-zero-bytes! (strbuf-push-byte! sb 0) (fx+ i 1) n)))
+
+;; Pushes one layer-0 block: cnt, then neighbors (u+1 .. u+cnt) mod n, then zero padding up to m0.
+(def- push-block! ((sb !strbuf) (u i64) (j i64) (cnt i64) (m0 i64) (n i64)) -> !strbuf
+  (cond
+    ((fx> j m0) sb)
+    ((fx= j 0) (push-block! (strbuf-push-u32! sb cnt) u 1 cnt m0 n))
+    ((fx<= j cnt) (push-block! (strbuf-push-u32! sb (fxmod (fx+ u j) n)) u (fx+ j 1) cnt m0 n))
+    (t (push-block! (strbuf-push-u32! sb 0) u (fx+ j 1) cnt m0 n))))
+
+;; Pushes all n layer-0 blocks.
+(def- push-graph! ((sb !strbuf) (u i64) (n i64) (cnt i64) (m0 i64)) -> !strbuf
+  (if (fx>= u n) sb (push-graph! (push-block! sb u 0 cnt m0 n) (fx+ u 1) n cnt m0)))
+
+;; Builds a sealed AHN1 v2 blob (L2, dim 1, level 0 everywhere) whose layer-0 lists hold cnt distinct neighbors.
+(def- make-blob ((n i64) (m i64) (cnt i64)) -> str
+  (let* ((m0 (fx* 2 m)) (b0 (fx+ m0 1)) (tot (fx+ 72 (fx* n (fx+ 21 (fx* 4 b0)))))
+         ((sb !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 827213889) 2) 0))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 n) 1) m))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 64) 64) 0))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 0) 0) 1) 1))
+         ((s5 !strbuf) (strbuf-push-f64! (strbuf-push-u32! (strbuf-push-u32! s4 0) 0) 1.0))
+         ((s6 !strbuf) (push-vecs! s5 0 n))
+         ((s7 !strbuf) (push-norms! s6 0 n))
+         ((s8 !strbuf) (push-zero-bytes! s7 0 n))
+         ((s9 !strbuf) (push-words! s8 0 n 0))
+         ((s10 !strbuf) (push-words! s9 0 n 4294967295))
+         ((s11 !strbuf) (push-graph! s10 0 n cnt m0))
+         (body (strbuf-to-str s11)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) body) (bytes-crc32c body 0 (len body))))))
+
+;; Best decode wall time in microseconds over k runs, or -1 if any decode fails.
+(def- best-us ((blob str) (lim ann/AnnLimits) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (match (ann/hnsw-decode blob lim) ((res/Ok idx) (= (ann/hnswindex-n idx) 16000)) ((res/Err _) nil)))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if ok (best-us blob lim (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Compares full-degree and one-edge decode times on equal-size blobs.
+(def main () -> str !io
+  (let* ((lim (ann/ann-limits 1000000 4096 33554432 256 4096 67108864))
+         (one (best-us (make-blob 16000 256 1) lim 3 -1))
+         (full (best-us (make-blob 16000 256 512) lim 3 -1)))
+    (cond
+      ((or (fx< one 0) (fx< full 0)) "FAIL: crafted AHN1 blob did not decode")
+      ((fx> full (fx+ (fx* 4 one) 250000))
+       (cat "FAIL: full-degree decode took " (str full) " us vs one-edge " (str one) " us (limit 4x + 250000)"))
+      (t (cat "ANN_DOS_OK full_us=" (str full) " one_us=" (str one))))))

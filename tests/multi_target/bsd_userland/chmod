@@ -1,0 +1,37 @@
+#!/bin/sh
+# macOS userland emulation stub: BSD chmod has no --reference, stops option parsing at mode
+# (so `chmod 0700 -- dir` fails with `--: No such file or directory`), and rejects 5-digit modes.
+seen_mode=0
+for a in "$@"; do
+  case $a in
+    --reference*) echo "chmod: illegal option -- -" >&2; exit 1;;
+  esac
+  if [ "$seen_mode" = 1 ]; then
+    if [ "$a" = "--" ]; then echo "chmod: --: No such file or directory" >&2; exit 1; fi
+  else
+    case $a in
+      --) seen_mode=2;;
+      -*) ;;
+      *)
+        case $a in
+          [0-7][0-7][0-7][0-7][0-7]) echo "chmod: invalid file mode: $a" >&2; exit 1;;
+        esac
+        seen_mode=1;;
+    esac
+  fi
+done
+# Strip leading 0 from 5-digit mode if `--` preceded it
+if [ "$seen_mode" = 2 ]; then
+  # check the arg right after `--`
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--" ]; then
+      case $a in
+        [0-7][0-7][0-7][0-7][0-7]) echo "chmod: invalid file mode: $a" >&2; exit 1;;
+      esac
+      break
+    fi
+    prev="$a"
+  done
+fi
+exec /opt/gnu/chmod "$@"

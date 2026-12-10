@@ -1,0 +1,43 @@
+;;; Differential boundary checks for the bounded byte scanners on both native targets.
+
+;; Check each byte at each offset, spanning the scalar, SWAR, and SIMD block boundaries.
+(def- check-bytes ((padding str) (offset i64) (b i64)) -> bool
+  (cond
+    ((fx= offset (len padding)) t)
+    ((fx= b 256) (check-bytes padding (fx+ offset 1) 0))
+    (t
+     (let* ((s (cat (sub padding 0 offset) (bytes-byte b) padding))
+            (n (len s))
+            (stop (if (or (fx< b 32) (fx= b 34) (fx= b 92) (fx>= b 128)) offset n)))
+       (and (fx= (bytes-find-json-special s 0 n) stop)
+            (fx= (bytes-find-json-special s 0 offset) offset)
+            (fx= (bytes-find-json-special s (fx+ offset 1) n) n)
+            (fx= (bytes-find-byte-in s offset (fx+ offset 1) (fx+ b 256)) offset)
+            (fx= (bytes-find-byte-in s offset offset b) -1)
+            (check-bytes padding offset (fx+ b 1)))))))
+
+;; Exercise first-class scanner closure arity, including the four-argument runtime call.
+(def- check-closure ((f (fn (str i64 i64 i64) i64)) (s str)) -> bool
+  (fx= (funcall f s 2 (len s) 97) 3))
+
+;; Pin the clamping, JSON whitespace classification, and zero-copy exact comparison semantics.
+(def main () -> str
+  (if (and (check-bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 0)
+           (fx= (bytes-find-byte-in "abca" -10 300 97) 0)
+           (fx= (bytes-find-byte-in "abca" 1 3 97) -1)
+           (fx= (bytes-find-byte-in "abca" 3 4 -159) 3)
+           (check-closure bytes-find-byte-in "abca")
+           (fx= (bytes-find-json-special "abc" 5 42) 3)
+           (fx= (bytes-find-json-special "abc" 0 -8) 0)
+           (fx= (bytes-find-json-special "雪" 0 3) 0)
+           (fx= (bytes-skip-json-ws " \t\n\r\tX" -5 3) 3)
+           (fx= (bytes-skip-json-ws " \t\n\r\tX" 0 300) 5)
+           (fx= (bytes-skip-json-ws (cat " " (bytes-byte 11) " ") 0 3) 1)
+           (fx= (bytes-skip-json-ws (cat " \t\r\n \t\r\n \t\r\n \t\r\n " (bytes-byte 12)) 0 30) 17)
+           (bytes-span-eq "xyabcdefghijklmnopqrstuvwxyzZ" 2 "abcdefghijklmnopqrstuvwxyz")
+           (not (bytes-span-eq "xyabcdefghijklmnopqrstuvwxyzZ" 2 "abcdefghijklmnopqrstuvwxy!"))
+           (bytes-span-eq "ab" 2 "")
+           (not (bytes-span-eq "ab" 3 ""))
+           (not (bytes-span-eq "ab" -1 "")))
+    "ALL_TESTS_PASSED"
+    (error "bounded byte scanner regression")))

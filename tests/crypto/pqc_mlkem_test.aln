@@ -1,0 +1,615 @@
+;;; tests/crypto/pqc_mlkem_test.aln -- Pure regression suite for crypto_sha3, crypto_mlkem_ntt and
+;;; crypto_mlkem (FIPS 202, FIPS 203, X25519MLKEM768 and mlkem768x25519-sha256).
+;;;
+;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_mlkem_test.aln --run main
+;;; `main` checks SHA-3 / SHAKE known answers and streaming parity, the NTT against schoolbook negacyclic
+;;; multiplication, exhaustive reductions and Compress_d / Decompress_d, ByteEncode / ByteDecode round trips and the
+;;; modulus check, CBD bounds, ML-KEM-768 / ML-KEM-1024 known answers (cross-checked against OpenSSL), implicit
+;;; rejection, input validation and the hybrid combiners. `rpc` is the pure request handler that
+;;; tests/crypto/diff_pqc_openssl.py drives for live differential runs against OpenSSL.
+
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem_ntt :as n)
+(import crypto_mlkem :as k)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Tally and fixtures
+;; ---------------------------------------------------------------------------
+
+;; Checks run so far and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one boolean assertion result into tally tl.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Assert string equality between want and got.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (record (equal want got) (cat label ": want " want " got " got) tl))
+
+;; Assert boolean predicate ok holds.
+(def- ckb ((label str) (ok bool) (tl Tally)) -> Tally
+  (record ok label tl))
+
+;; Decode a hex fixture, raising only on a malformed test literal.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "pqc_mlkem_test: invalid hex fixture: " e)))))
+
+;; Lowercase hex of raw bytes.
+(def- he ((s str)) -> str
+  (c/hex-encode s))
+
+;; Deterministic test bytes: byte i is (i * 167 + seed) mod 256 (mirrored by the Python driver).
+(def- pat ((len0 i64) (seed i64)) -> str
+  (strbuf-to-str (pat-loop (strbuf-new len0) 0 len0 seed)))
+
+;; Append pattern bytes i..n to sb.
+(def- pat-loop ((sb !strbuf) (i i64) (n0 i64) (seed i64)) -> !strbuf
+  (if (fx>= i n0)
+    sb
+    (pat-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i 167) seed) 255)) (fx+ i 1) n0 seed)))
+
+;; Flip bit (1 << bit) of byte i of s.
+(def- flip ((s str) (i i64) (bit i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fxshl 1 bit))) (sub s (fx+ i 1) (len s))))
+
+;; Unwrap an Ok string result or return "ERR:<msg>".
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (cat "ERR:" e))))
+
+;; Unwrap a key-pair result, raising on an unexpected error.
+(def- keys-or-die ((r (res/Result k/KemKeys str))) -> k/KemKeys
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "pqc_mlkem_test: keygen failed: " e)))))
+
+;; Unwrap an encapsulation result, raising on an unexpected error.
+(def- enc-or-die ((r (res/Result k/KemEnc str))) -> k/KemEnc
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "pqc_mlkem_test: encaps failed: " e)))))
+
+;; True when r is an Err.
+(def- is-err ((r (res/Result str str))) -> bool
+  (match r
+    ((res/Ok _v) nil)
+    ((res/Err _e) t)))
+
+;; True when an encapsulation result is an Err.
+(def- enc-err ((r (res/Result k/KemEnc str))) -> bool
+  (match r
+    ((res/Ok _v) nil)
+    ((res/Err _e) t)))
+
+;; ---------------------------------------------------------------------------
+;; SHA-3 / SHAKE
+;; ---------------------------------------------------------------------------
+
+;; FIPS 202 known answers (NIST examples: "", "abc" and 200 bytes of 0xa3).
+(def- t-sha3-kat ((tl Tally)) -> Tally
+  (let ((a3 (pat 0 0))
+        (m200 (strbuf-to-str (pat-a3 (strbuf-new 200) 200))))
+    (->> tl
+      (ck "sha3-256 empty" "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a" (he (s3/sha3-256 a3)))
+      (ck "sha3-256 abc" "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532" (he (s3/sha3-256 "abc")))
+      (ck "sha3-224 abc" "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf" (he (s3/sha3-224 "abc")))
+      (ck "sha3-384 abc" "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+          (he (s3/sha3-384 "abc")))
+      (ck "sha3-512 abc"
+          "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+          (he (s3/sha3-512 "abc")))
+      (ck "sha3-256 a3x200" "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787" (he (s3/sha3-256 m200)))
+      (ck "sha3-512 a3x200"
+          "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00"
+          (he (s3/sha3-512 m200)))
+      (ck "shake128 empty 32" "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26" (he (s3/shake128 "" 32)))
+      (ck "shake256 empty 64"
+          "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
+          (he (s3/shake256 "" 64)))
+      (ck "shake128 a3x200 tail of 512" "44c9fb359fd56ac0a9a75a743cff6862f17d7259ab075216c0699511643b6439"
+          (he (sub (s3/shake128 m200 512) 480 512)))
+      (ck "shake256 a3x200 tail of 512" "6a1a9d7846436e4dca5728b6f760eef0ca92bf0be5615e96959d767197a0beeb"
+          (he (sub (s3/shake256 m200 512) 480 512)))
+      (ck "shake256 zero length" "" (s3/shake256 "abc" 0)))))
+
+;; Append n bytes of 0xa3 to sb.
+(def- pat-a3 ((sb !strbuf) (n0 i64)) -> !strbuf
+  (if (fx<= n0 0) sb (pat-a3 (strbuf-push-byte! sb 163) (fx- n0 1))))
+
+;; Streaming XOF output must equal the one-shot prefix, and the permutation must be a pure function of its input.
+(def- t-sha3-stream ((tl Tally)) -> Tally
+  (let* ((msg (pat 300 5))
+         (x0 (s3/shake128-absorb msg))
+         (x1 (s3/shake128-squeeze-blocks x0 2))
+         (x2 (s3/shake128-squeeze-blocks x1 1))
+         (y0 (s3/shake256-absorb msg))
+         (y1 (s3/shake256-squeeze-blocks y0 1))
+         (y2 (s3/shake256-squeeze-blocks y1 3))
+         (z (i64-vec-make 50 0))
+         (p1 (s3/keccak-f1600 z)))
+    (->> tl
+      (ck "shake128 stream 3 blocks" (he (s3/shake128 msg 504)) (he (cat (s3/xof-out x1) (s3/xof-out x2))))
+      (ck "shake256 stream 4 blocks" (he (s3/shake256 msg 544)) (he (cat (s3/xof-out y1) (s3/xof-out y2))))
+      (ck "shake256-xof alias" (he (s3/shake256 msg 77)) (he (s3/shake256-xof msg 77)))
+      (ckb "xof squeeze 0 blocks" (equal "" (s3/xof-out (s3/shake128-squeeze-blocks x0 0))))
+      (ckb "keccak-f leaves input" (fx= (i64-vec-ref z 0) 0))
+      ;; Keccak-f[1600] of the zero state: first lane is 0xF1258F7940E1DDE7 (Keccak team test vector).
+      (ckb "keccak-f zero lane0 lo" (fx= (i64-vec-ref p1 0) 1088544231))
+      (ckb "keccak-f zero lane0 hi" (fx= (i64-vec-ref p1 1) 4045770617)))))
+
+;; ---------------------------------------------------------------------------
+;; Polynomial arithmetic
+;; ---------------------------------------------------------------------------
+
+;; A deterministic pseudo-random polynomial with canonical coefficients.
+(def- rpoly ((seed i64)) -> !i64-vec
+  (rpoly-loop (i64-vec-make 256 0) 0 seed))
+
+;; Fill coefficients i..255 with an LCG stream reduced mod q.
+(def- rpoly-loop ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+  (if (fx>= i 256)
+    v
+    (let ((x2 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (rpoly-loop (put v i (fxmod (fxshr x2 8) 3329)) (fx+ i 1) x2))))
+
+;; Coefficient k of the schoolbook negacyclic product a * b mod (X^256 + 1, q).
+(def- school-coeff ((a i64-vec) (b i64-vec) (kk i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i 256)
+    (fxmod (fx+ (fxmod acc 3329) 3329) 3329)
+    (let* ((j (fx- kk i))
+           (t1 (if (fx>= j 0)
+                 (fx* (i64-vec-ref a i) (i64-vec-ref b j))
+                 (fx- 0 (fx* (i64-vec-ref a i) (i64-vec-ref b (fx+ j 256)))))))
+      (school-coeff a b kk (fx+ i 1) (fxmod (fx+ acc t1) 3329)))))
+
+;; Count coefficients where the NTT product c disagrees with the schoolbook product of a and b.
+(def- school-mismatch ((a i64-vec) (b i64-vec) (cc i64-vec) (kk i64) (bad i64)) -> i64
+  (if (fx>= kk 256)
+    bad
+    (school-mismatch a b cc (fx+ kk 1)
+                     (if (fx= (school-coeff a b kk 0 0) (i64-vec-ref cc kk)) bad (fx+ bad 1)))))
+
+;; NTT multiplication equals schoolbook negacyclic multiplication; NTT then inverse NTT scales by 2^16.
+(def- t-ntt ((tl Tally)) -> Tally
+  (let* (((a i64-vec) (rpoly 1))
+         ((b i64-vec) (rpoly 2))
+         ((ah i64-vec) (n/poly-ntt (rpoly 1)))
+         ((bh i64-vec) (n/poly-ntt (rpoly 2)))
+         ((cc i64-vec) (n/poly-freeze (n/poly-invntt (n/poly-basemul ah bh))))
+         ((rt i64-vec) (n/poly-freeze (n/poly-invntt (n/poly-ntt (rpoly 3)))))
+         ((r3 i64-vec) (rpoly 3)))
+    (->> tl
+      (ckb "ntt product == schoolbook" (fx= (school-mismatch a b cc 0 0) 0))
+      (ckb "invntt(ntt(p)) == 2^16 p" (fx= (scaled-mismatch r3 rt 0 0) 0))
+      (ckb "zeta[1] = -758" (fx= (n/zeta 1) -758))
+      (ckb "q" (fx= (n/mlkem-q) 3329)))))
+
+;; Count coefficients where y != 2285 x mod q (2^16 mod q = 2285).
+(def- scaled-mismatch ((x i64-vec) (y i64-vec) (i i64) (bad i64)) -> i64
+  (if (fx>= i 256)
+    bad
+    (scaled-mismatch x y (fx+ i 1)
+                     (if (fx= (fxmod (fx* 2285 (i64-vec-ref x i)) 3329) (i64-vec-ref y i)) bad (fx+ bad 1)))))
+
+;; Count Montgomery / Barrett failures over a in [lo, hi) stepping by st.
+(def- red-mismatch ((a i64) (hi i64) (st i64) (bad i64)) -> i64
+  (if (fx>= a hi)
+    bad
+    (let* ((m (n/montgomery-reduce a))
+           (b (n/barrett-reduce (fxshr a 15)))
+           (bm (fxmod (fx- (fx* m 65536) a) 3329))
+           (bb (fxmod (fx- b (fxshr a 15)) 3329))
+           (ok (and (fx= bm 0) (fx< m 3329) (fx> m -3329) (fx= bb 0) (fx<= b 1664) (fx>= b -1664))))
+      (red-mismatch (fx+ a st) hi st (if ok bad (fx+ bad 1))))))
+
+;; Exact round(2^d x / q) mod 2^d computed with plain division (test oracle only).
+(def- compress-oracle ((x i64) (d i64)) -> i64
+  (fxand (fx/ (fx+ (fx* (fxshl x d) 2) 3329) 6658) (fx- (fxshl 1 d) 1)))
+
+;; Count Compress_d / Decompress_d failures for every x in [x, q).
+(def- comp-mismatch ((x i64) (d i64) (bad i64)) -> i64
+  (if (fx>= x 3329)
+    bad
+    (let* ((cx (n/compress-d x d))
+           (y (fxand x (fx- (fxshl 1 d) 1)))
+           (dy (n/decompress-d y d))
+           (dy-ok (fx= dy (fx/ (fx+ (fx* (fx* y 3329) 2) (fxshl 1 d)) (fxshl 2 d)))))
+      (comp-mismatch (fx+ x 1) d (if (and (fx= cx (compress-oracle x d)) dy-ok) bad (fx+ bad 1))))))
+
+;; Exhaustive Compress / Decompress and sampled reduction ranges.
+(def- t-reduce ((tl Tally)) -> Tally
+  (->> tl
+    (ckb "montgomery/barrett over |a| < q 2^15" (fx= (red-mismatch -109084671 109084672 7919 0) 0))
+    (ckb "compress/decompress d=1" (fx= (comp-mismatch 0 1 0) 0))
+    (ckb "compress/decompress d=4" (fx= (comp-mismatch 0 4 0) 0))
+    (ckb "compress/decompress d=5" (fx= (comp-mismatch 0 5 0) 0))
+    (ckb "compress/decompress d=10" (fx= (comp-mismatch 0 10 0) 0))
+    (ckb "compress/decompress d=11" (fx= (comp-mismatch 0 11 0) 0))
+    (ckb "fqmul(2285, 1) = 1" (fx= (fxmod (fx+ (n/fqmul 2285 1) 3329) 3329) 1))))
+
+;; ByteEncode_d o ByteDecode_d is the identity on d-bit strings and the 12-bit modulus check fails closed.
+(def- t-encode ((tl Tally)) -> Tally
+  (let* ((b1 (pat 32 1))
+         (b4 (pat 128 2))
+         (b5 (pat 160 3))
+         (b10 (pat 320 4))
+         (b11 (pat 352 5))
+         ((p12 i64-vec) (rpoly 9))
+         (e12 (n/poly-byte-encode p12 12))
+         (bad (cat (sub e12 0 3) (bytes-byte 255) (bytes-byte 15) (sub e12 5 384))))
+    (->> tl
+      (ck "bytecode d=1" (he b1) (he (n/poly-byte-encode (n/poly-byte-decode b1 1) 1)))
+      (ck "bytecode d=4" (he b4) (he (n/poly-byte-encode (n/poly-byte-decode b4 4) 4)))
+      (ck "bytecode d=5" (he b5) (he (n/poly-byte-encode (n/poly-byte-decode b5 5) 5)))
+      (ck "bytecode d=10" (he b10) (he (n/poly-byte-encode (n/poly-byte-decode b10 10) 10)))
+      (ck "bytecode d=11" (he b11) (he (n/poly-byte-encode (n/poly-byte-decode b11 11) 11)))
+      (ckb "bytecode d=12 canonical" (decode12-ok e12))
+      (ck "bytecode d=12 roundtrip" (he e12) (he (n/poly-byte-encode (n/poly-byte-decode e12 12) 12)))
+      (ckb "decode12 rejects coeff 4095" (not (decode12-ok bad)))
+      (ckb "decode12 rejects coeff 3329" (not (decode12-ok (cat (bytes-byte 1) (bytes-byte 13) (sub e12 2 384)))))
+      (ckb "decode12 accepts coeff 3328" (decode12-ok (cat (bytes-byte 0) (bytes-byte 13) (sub e12 2 384))))
+      (ckb "decode12 rejects short" (not (decode12-ok (sub e12 0 383))))
+      (ckb "count-ge-q" (fx= (n/count-ge-q (n/poly-byte-decode bad 12) 0 256) 1)))))
+
+;; True when ByteDecode_12 with the modulus check accepts s.
+(def- decode12-ok ((s str)) -> bool
+  (match (n/poly-byte-decode-12 s)
+    ((res/Ok _v) t)
+    ((res/Err _e) nil)))
+
+;; Count CBD coefficients outside [-eta, eta] and return the coefficient sum (for a sanity distribution check).
+(def- cbd-out-of-range ((v i64-vec) (eta i64) (i i64) (bad i64)) -> i64
+  (if (fx>= i 256)
+    bad
+    (let ((x (i64-vec-ref v i)))
+      (cbd-out-of-range v eta (fx+ i 1) (if (and (fx<= x eta) (fx>= x (fx- 0 eta))) bad (fx+ bad 1))))))
+
+;; CBD samples stay in range, the all-ones and all-zero buffers produce zero polynomials, SampleNTT is canonical.
+(def- t-sample ((tl Tally)) -> Tally
+  (let* (((c2 i64-vec) (n/poly-sample-cbd (pat 128 7) 2))
+         ((c3 i64-vec) (n/poly-sample-cbd (pat 192 8) 3))
+         ((ones i64-vec) (n/poly-sample-cbd (strbuf-to-str (pat-ff (strbuf-new 128) 128)) 2))
+         ((a i64-vec) (n/poly-sample-ntt (cat (pat 32 9) (bytes-byte 1) (bytes-byte 2)))))
+    (->> tl
+      (ckb "cbd eta=2 range" (fx= (cbd-out-of-range c2 2 0 0) 0))
+      (ckb "cbd eta=3 range" (fx= (cbd-out-of-range c3 3 0 0) 0))
+      (ckb "cbd all-ones = 0" (fx= (cbd-out-of-range ones 0 0 0) 0))
+      (ckb "cbd eta=2 nonzero" (not (fx= (cbd-out-of-range c2 0 0 0) 0)))
+      (ckb "sample-ntt canonical" (fx= (n/count-ge-q a 0 256) 0)))))
+
+;; n zero bytes (the X25519 identity / low-order u-coordinate 0).
+(def- zeros ((n0 i64)) -> str
+  (strbuf-to-str (pat-zero (strbuf-new n0) n0)))
+
+;; Append n zero bytes to sb.
+(def- pat-zero ((sb !strbuf) (n0 i64)) -> !strbuf
+  (if (fx<= n0 0) sb (pat-zero (strbuf-push-byte! sb 0) (fx- n0 1))))
+
+;; Append n 0xff bytes to sb.
+(def- pat-ff ((sb !strbuf) (n0 i64)) -> !strbuf
+  (if (fx<= n0 0) sb (pat-ff (strbuf-push-byte! sb 255) (fx- n0 1))))
+
+;; ---------------------------------------------------------------------------
+;; ML-KEM
+;; ---------------------------------------------------------------------------
+
+;; ML-KEM-768 known answers from OpenSSL for seed = 00..3f and m = 64..83, plus implicit rejection.
+(def- t-mlkem768 ((tl Tally)) -> Tally
+  (let* ((kp (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0))))
+         (ek (k/kemkeys-ek kp))
+         (dk (k/kemkeys-dk kp))
+         (enc (enc-or-die (k/mlkem768-encaps-internal ek (pat-seq 32 100))))
+         (ct (k/kemenc-ct enc))
+         (bad (flip ct 0 0))
+         (z (sub dk 2368 2400)))
+    (->> tl
+      (ckb "768 sizes" (and (fx= (len ek) 1184) (fx= (len dk) 2400) (fx= (len ct) 1088)))
+      (ck "768 ek" "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7" (he (s3/sha3-256 ek)))
+      (ck "768 dk" "1149f17c3c4ac6ab1e3e2d9d8bd0171355ac0fa31bb8855c48ceade874c0864b" (he (s3/sha3-256 dk)))
+      (ck "768 ct" "ce221a0989a8597aa562b69a8c235edc93ccf72fadc91d96785c9a09075e5cd1" (he (s3/sha3-256 ct)))
+      (ck "768 ss" "c5a74110c158acbaf9c01deb86fa6cc10c14533feda54bec1fdd000d61f07e4e" (he (k/kemenc-ss enc)))
+      (ck "768 decaps" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem768-decaps dk ct))))
+      (ck "768 decaps seed" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem768-decaps-seed (pat-seq 64 0) ct))))
+      (ck "768 implicit rejection" "bb28c25ed3222c13ce49d65f663f1c9f148565a664747e142f1abe06f33f4826"
+          (he (ok-str (k/mlkem768-decaps dk bad))))
+      (ck "768 rejection = J(z || c)" (he (s3/shake256 (cat z bad) 32)) (he (ok-str (k/mlkem768-decaps dk bad))))
+      (ck "768 expand-seed" (he dk) (he (ok-str (k/mlkem768-expand-seed (pat-seq 64 0)))))
+      (t-validate768 ek dk ct))))
+
+;; Length, modulus and hash-check rejections for ML-KEM-768.
+(def- t-validate768 ((ek str) (dk str) (ct str) (tl Tally)) -> Tally
+  (let ((nc (cat (bytes-byte 255) (bytes-byte 15) (sub ek 2 1184)))
+        (m (pat-seq 32 100)))
+    (->> tl
+      (ckb "768 check-ek ok" (k/mlkem768-check-ek ek))
+      (ckb "768 check-ek rejects coeff >= q" (not (k/mlkem768-check-ek nc)))
+      (ckb "768 encaps rejects coeff >= q" (enc-err (k/mlkem768-encaps-internal nc m)))
+      (ckb "768 encaps rejects last coeff >= q"
+           (enc-err (k/mlkem768-encaps-internal (cat (sub ek 0 1150) (bytes-byte 255) (sub ek 1151 1184)) m)))
+      (ckb "768 encaps rejects short ek" (enc-err (k/mlkem768-encaps-internal (sub ek 0 1183) m)))
+      (ckb "768 encaps rejects short m" (enc-err (k/mlkem768-encaps-internal ek (sub m 0 31))))
+      (ckb "768 decaps rejects short ct" (is-err (k/mlkem768-decaps dk (sub ct 0 1087))))
+      (ckb "768 decaps rejects long ct" (is-err (k/mlkem768-decaps dk (cat ct "x"))))
+      (ckb "768 decaps rejects short dk" (is-err (k/mlkem768-decaps (sub dk 0 2399) ct)))
+      (ckb "768 decaps rejects bad H(ek)" (is-err (k/mlkem768-decaps (flip dk 2340 3) ct)))
+      (ckb "768 seed rejects 63 bytes" (is-err (k/mlkem768-expand-seed (pat-seq 63 0))))
+      (ckb "768 keygen rejects short d" (keygen-err (k/mlkem768-keygen-internal (pat-seq 31 0) (pat-seq 32 0))))
+      (ckb "768 1024-sized ct rejected" (is-err (k/mlkem768-decaps dk (pat 1568 1)))))))
+
+;; True when a keygen result is an Err.
+(def- keygen-err ((r (res/Result k/KemKeys str))) -> bool
+  (match r
+    ((res/Ok _v) nil)
+    ((res/Err _e) t)))
+
+;; Bytes start, start + 1, ... (mod 256) of length n.
+(def- pat-seq ((n0 i64) (start i64)) -> str
+  (strbuf-to-str (pat-seq-loop (strbuf-new n0) 0 n0 start)))
+
+;; Append bytes (start + i) mod 256 for i in i..n.
+(def- pat-seq-loop ((sb !strbuf) (i i64) (n0 i64) (start i64)) -> !strbuf
+  (if (fx>= i n0) sb (pat-seq-loop (strbuf-push-byte! sb (fxand (fx+ start i) 255)) (fx+ i 1) n0 start)))
+
+;; ML-KEM-1024 known answers from OpenSSL for seed = 00..3f and m = 64..83, plus implicit rejection.
+(def- t-mlkem1024 ((tl Tally)) -> Tally
+  (let* ((kp (keys-or-die (k/mlkem1024-keygen-seed (pat-seq 64 0))))
+         (ek (k/kemkeys-ek kp))
+         (dk (k/kemkeys-dk kp))
+         (enc (enc-or-die (k/mlkem1024-encaps-internal ek (pat-seq 32 100))))
+         (ct (k/kemenc-ct enc))
+         (bad (flip ct 0 0)))
+    (->> tl
+      (ckb "1024 sizes" (and (fx= (len ek) 1568) (fx= (len dk) 3168) (fx= (len ct) 1568)))
+      (ck "1024 ek" "61349e5c131a7e116a0463861d7d18663c5627c38c7147ddaadfd48acd7a4535" (he (s3/sha3-256 ek)))
+      (ck "1024 dk" "f0db5d938027fcd9bad87847d52c14cf0c4abcf0703b749793f212111ffb303b" (he (s3/sha3-256 dk)))
+      (ck "1024 ct" "77e52d3edda7abcb3b355d5f8816bcd0827b2551c4343433cb05e52209e59efa" (he (s3/sha3-256 ct)))
+      (ck "1024 ss" "f64fab54e0b56ccc058bf30d5d5d9dc2023e266432bf4e8009fbbaf3c8602331" (he (k/kemenc-ss enc)))
+      (ck "1024 decaps" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem1024-decaps dk ct))))
+      (ck "1024 implicit rejection" "a1f7f46733b963d1abfca9b8c7d198cfdd9a634c795f52dc0da84a8371acd325"
+          (he (ok-str (k/mlkem1024-decaps dk bad))))
+      (ck "1024 decaps seed" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem1024-decaps-seed (pat-seq 64 0) ct))))
+      (ckb "1024 check-ek rejects coeff >= q" (not (k/mlkem1024-check-ek (cat (sub ek 0 10) (bytes-byte 255) (bytes-byte 255) (sub ek 12 1568)))))
+      (ckb "1024 decaps rejects 768 ct" (is-err (k/mlkem1024-decaps dk (pat 1088 1))))
+      (ckb "1024 decaps rejects bad H(ek)" (is-err (k/mlkem1024-decaps (flip dk 3100 0) ct))))))
+
+;; Constant-time helpers: mask values and selection.
+(def- t-ct ((tl Tally)) -> Tally
+  (->> tl
+    (ckb "ct-diff-mask equal" (fx= (k/ct-diff-mask "abcdefg" "abcdefg") 0))
+    (ckb "ct-diff-mask last byte" (fx= (k/ct-diff-mask "abcdefg" "abcdefh") -1))
+    (ckb "ct-diff-mask first byte" (fx= (k/ct-diff-mask "bbcdefg" "abcdefg") -1))
+    (ckb "ct-diff-mask length" (fx= (k/ct-diff-mask "abc" "abcd") -1))
+    (ck "ct-select a" "hello" (k/ct-select-bytes -1 "hello" "world"))
+    (ck "ct-select b" "world" (k/ct-select-bytes 0 "hello" "world"))))
+
+;; X25519MLKEM768 and mlkem768x25519-sha256 end to end with RFC 7748 X25519 scalars.
+(def- t-hybrid ((tl Tally)) -> Tally
+  (let* ((seed (pat-seq 64 0))
+         (ask (hx "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+         (bsk (hx "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"))
+         (xss "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+         (share (ok-str (k/x25519-mlkem768-client-share seed ask)))
+         (srv (enc-or-die (k/x25519-mlkem768-server-encaps share (pat-seq 32 100) bsk)))
+         (css (ok-str (k/x25519-mlkem768-client-decaps seed ask (k/kemenc-ct srv))))
+         (ssh (enc-or-die (k/ssh-mlkem768x25519-server-encaps share (pat-seq 32 100) bsk)))
+         (zero-share (cat (sub share 0 1184) (zeros 32))))
+    (->> tl
+      (ckb "hybrid share sizes" (and (fx= (len share) 1216) (fx= (len (k/kemenc-ct srv)) 1120)))
+      (ck "hybrid ss = mlkem || x25519" (cat "c5a74110c158acbaf9c01deb86fa6cc10c14533feda54bec1fdd000d61f07e4e" xss)
+          (he (k/kemenc-ss srv)))
+      (ck "hybrid client agrees" (he (k/kemenc-ss srv)) (he css))
+      (ck "ssh K = sha256(K_PQ || K_CL)" (he (c/sha256 (k/kemenc-ss srv))) (he (k/kemenc-ss ssh)))
+      (ck "ssh client agrees" (he (k/kemenc-ss ssh))
+          (he (ok-str (k/ssh-mlkem768x25519-client-decaps seed ask (k/kemenc-ct ssh)))))
+      (ck "ssh combine" (he (c/sha256 (cat "a" "b"))) (he (k/ssh-mlkem768x25519-combine "a" "b")))
+      (ckb "hybrid rejects all-zero x25519" (enc-err (k/x25519-mlkem768-server-encaps zero-share (pat-seq 32 100) bsk)))
+      (ckb "hybrid client rejects all-zero x25519"
+           (is-err (k/x25519-mlkem768-client-decaps seed ask (cat (sub (k/kemenc-ct srv) 0 1088) (zeros 32)))))
+      (ckb "hybrid rejects short client share" (enc-err (k/x25519-mlkem768-server-encaps (sub share 0 1215) (pat-seq 32 100) bsk)))
+      (ckb "hybrid rejects short server share" (is-err (k/x25519-mlkem768-client-decaps seed ask (sub (k/kemenc-ct srv) 0 1119))))
+      (ckb "hybrid rejects bad ek" (enc-err (k/x25519-mlkem768-server-encaps (cat (bytes-byte 255) (bytes-byte 255) (sub share 2 1216)) (pat-seq 32 100) bsk))))))
+
+;; ---------------------------------------------------------------------------
+;; Differential RPC (driven by tests/crypto/diff_pqc_openssl.py)
+;; ---------------------------------------------------------------------------
+
+;; Split s on single spaces.
+(def- words ((s str)) -> (list str)
+  (reverse (words-loop s 0 nil)))
+
+;; Collect words of s from position i (newest first).
+(def- words-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (string-find s " " i)))
+    (if (fx< j 0)
+      (cons (sub s i (len s)) acc)
+      (words-loop s (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Parse a non-negative decimal integer (digits only; 0 on anything else).
+(def- dec ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((d (fx- (byte s i) 48)))
+      (if (or (fx< d 0) (fx> d 9) (fx> acc 100000000000)) 0 (dec s (fx+ i 1) (fx+ (fx* acc 10) d))))))
+
+;; Word i of ws decoded from hex ("" when absent or malformed).
+(def- arg-hex ((ws (list str)) (i i64)) -> str
+  (if (fx>= i (len ws))
+    ""
+    (match (c/hex-decode (nth i ws))
+      ((res/Ok v) v)
+      ((res/Err _e) ""))))
+
+;; Word i of ws as a decimal integer.
+(def- arg-int ((ws (list str)) (i i64)) -> i64
+  (if (fx>= i (len ws)) 0 (dec (nth i ws) 0 0)))
+
+;; Hash msg with the named algorithm (SHAKE uses outlen).
+(def- hash-by ((alg str) (msg str) (outlen i64)) -> str
+  (cond
+    ((equal alg "sha3-224") (s3/sha3-224 msg))
+    ((equal alg "sha3-256") (s3/sha3-256 msg))
+    ((equal alg "sha3-384") (s3/sha3-384 msg))
+    ((equal alg "sha3-512") (s3/sha3-512 msg))
+    ((equal alg "shake128") (s3/shake128 msg outlen))
+    (t (s3/shake256 msg outlen))))
+
+;; Hex digests of pattern prefixes msg[0..n) for n in lo..hi (space separated).
+(def- sweep ((alg str) (msg str) (lo i64) (hi i64) (outlen i64) (acc (list str))) -> str
+  (if (fx> lo hi)
+    (string-join (reverse acc) " ")
+    (sweep alg msg (fx+ lo 1) hi outlen (cons (he (hash-by alg (sub msg 0 lo) outlen)) acc))))
+
+;; Hex encoding of an encapsulation result as "ct ss", or "ERR:<msg>".
+(def- enc-hex ((r (res/Result k/KemEnc str))) -> str
+  (match r
+    ((res/Ok e) (cat (he (k/kemenc-ct e)) " " (he (k/kemenc-ss e))))
+    ((res/Err e) (cat "ERR:" e))))
+
+;; Hex encoding of a key-pair result as "ek dk", or "ERR:<msg>".
+(def- keys-hex ((r (res/Result k/KemKeys str))) -> str
+  (match r
+    ((res/Ok kp) (cat (he (k/kemkeys-ek kp)) " " (he (k/kemkeys-dk kp))))
+    ((res/Err e) (cat "ERR:" e))))
+
+;; Hex encoding of a string result, or "ERR:<msg>".
+(def- str-hex ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok v) (he v))
+    ((res/Err e) (cat "ERR:" e))))
+
+;; Run n ML-KEM-768 KeyGen + Encaps + Decaps rounds chained through the outputs; returns a checksum hex.
+(def- bench768 ((n0 i64) (seed str)) -> str
+  (if (fx<= n0 0)
+    (he (sub seed 0 8))
+    (let* ((kp (keys-or-die (k/mlkem768-keygen-seed seed)))
+           (enc (enc-or-die (k/mlkem768-encaps-internal (k/kemkeys-ek kp) (sub seed 0 32))))
+           (ss (ok-str (k/mlkem768-decaps (k/kemkeys-dk kp) (k/kemenc-ct enc)))))
+      (bench768 (fx- n0 1) (cat ss (sub seed 0 32))))))
+
+;; Run n iterations of a single ML-KEM-768 operation (op = keygen, encaps or decaps).
+(def- bench-op ((op str) (n0 i64) (kp k/KemKeys) (ct str) (acc i64)) -> i64
+  (if (fx<= n0 0)
+    acc
+    (let ((out (cond
+                 ((equal op "keygen") (k/kemkeys-ek (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 n0)))))
+                 ((equal op "encaps") (k/kemenc-ct (enc-or-die (k/mlkem768-encaps-internal (k/kemkeys-ek kp) (pat-seq 32 n0)))))
+                 (t (ok-str (k/mlkem768-decaps (k/kemkeys-dk kp) ct))))))
+      (bench-op op (fx- n0 1) kp ct (fxxor acc (byte out 0))))))
+
+;; Dispatch the ML-KEM half of the RPC verbs.
+(def- rpc-kem ((op str) (ws (list str))) -> str
+  (cond
+    ((equal op "kg768") (keys-hex (k/mlkem768-keygen-seed (arg-hex ws 1))))
+    ((equal op "kg1024") (keys-hex (k/mlkem1024-keygen-seed (arg-hex ws 1))))
+    ((equal op "kgi768") (keys-hex (k/mlkem768-keygen-internal (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "enc768") (enc-hex (k/mlkem768-encaps-internal (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "enc1024") (enc-hex (k/mlkem1024-encaps-internal (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "dec768") (str-hex (k/mlkem768-decaps (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "dec1024") (str-hex (k/mlkem1024-decaps (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "decseed768") (str-hex (k/mlkem768-decaps-seed (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "decseed1024") (str-hex (k/mlkem1024-decaps-seed (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "hyb-client") (str-hex (k/x25519-mlkem768-client-share (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "hyb-server") (enc-hex (k/x25519-mlkem768-server-encaps (arg-hex ws 1) (arg-hex ws 2) (arg-hex ws 3))))
+    ((equal op "hyb-decaps") (str-hex (k/x25519-mlkem768-client-decaps (arg-hex ws 1) (arg-hex ws 2) (arg-hex ws 3))))
+    ((equal op "ssh-server") (enc-hex (k/ssh-mlkem768x25519-server-encaps (arg-hex ws 1) (arg-hex ws 2) (arg-hex ws 3))))
+    ((equal op "ssh-decaps") (str-hex (k/ssh-mlkem768x25519-client-decaps (arg-hex ws 1) (arg-hex ws 2) (arg-hex ws 3))))
+    ((equal op "bench768") (bench768 (arg-int ws 1) (pat-seq 64 0)))
+    ((equal op "benchop")
+     (let* ((kp (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0))))
+            (ct (k/kemenc-ct (enc-or-die (k/mlkem768-encaps-internal (k/kemkeys-ek kp) (pat-seq 32 0))))))
+       (str (bench-op (nth 1 ws) (arg-int ws 2) kp ct 0))))
+    (t (cat "ERR:unknown op " op))))
+
+;; Pure request handler: "sweep <alg> <lo> <hi> <outlen>" hashes pattern prefixes, "hash <alg> <outlen> <hex>"
+;; hashes one message, and the ML-KEM / hybrid verbs of rpc-kem take hex arguments.
+(def rpc ((req str)) -> str
+  (let* ((ws (words req))
+         (op (if (null ws) "" (car ws))))
+    (cond
+      ((equal op "sweep")
+       (sweep (nth 1 ws) (pat (arg-int ws 3) 11) (arg-int ws 2) (arg-int ws 3) (arg-int ws 4) nil))
+      ((equal op "hash") (he (hash-by (nth 1 ws) (arg-hex ws 3) (arg-int ws 2))))
+      (t (rpc-kem op ws)))))
+
+;; ---------------------------------------------------------------------------
+;; i64-vec-ntt on transferred vectors
+;; ---------------------------------------------------------------------------
+
+;; A 1.1 MiB i64-vec filled with k; built in a pmap-vec worker it returns as a shared transfer leaf.
+(def- big-leaf ((k i64)) -> i64-vec
+  (i64-vec-make 140000 k))
+
+;; Worker that returns the copied ML-KEM NTT of a transferred leaf (the copy must clear the leaf header flag).
+(def- leaf-ntt ((lv i64-vec)) -> i64-vec
+  (i64-vec-ntt lv 2 0 1))
+
+;; True when worker NTT lanes of leaf i match a fresh constant-polynomial NTT and the shared leaf is unchanged.
+(def- leaf-ok ((vs (vec i64-vec)) (rs (vec i64-vec)) (i i64)) -> bool
+  (let* (((want i64-vec) (i64-vec-ntt (i64-vec-make 256 (fx+ i 1)) 2 0 1))
+         ((got i64-vec) (vec-ref rs i)))
+    (and (fx= (i64-vec-ref got 0) (i64-vec-ref want 0))
+         (fx= (i64-vec-ref got 255) (i64-vec-ref want 255))
+         (fx= (i64-vec-ref got 139999) (fx+ i 1))
+         (fx= (i64-vec-ref (vec-ref vs i) 0) (fx+ i 1)))))
+
+;; Regression: i64-vec-ntt of a pmap-vec transfer leaf inside another worker must not leak the leaf flag.
+(def- t-ntt-leaf ((tl Tally)) -> Tally
+  (let* (((vs (vec i64-vec)) (pmap-vec big-leaf (vec 1 2 3 4 5 6 7 8)))
+         ((rs (vec i64-vec)) (pmap-vec leaf-ntt vs)))
+    (->> tl
+      (ckb "ntt transfer leaf 0" (leaf-ok vs rs 0))
+      (ckb "ntt transfer leaf 7" (leaf-ok vs rs 7)))))
+
+;; Regression: x4-xof after 0-byte prefix emits block 0 (not block 1), and byte-decode-12-checked handles non-mult-4 n.
+(def- t-audit-regress ((tl Tally)) -> Tally
+  (let* ((r0 (s3/shake-x4 "a" "b" "c" "d" 168 0))
+         (x0 (s3/xof-squeeze-blocks (s3/x4-xof r0 0 0 168) 1))
+         (w0 (s3/shake128 "a" 168))
+         (x2 (s3/xof-squeeze-blocks (s3/x4-xof r0 2 0 168) 1))
+         (w2 (s3/shake128 "c" 168))
+         (d2 (n/byte-decode-12-checked (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2)) 0 2))
+         (d2-ok (match d2 ((res/Ok v) (and (fx= (i64-vec-ref v 0) 1) (fx= (i64-vec-ref v 1) 32))) ((res/Err _) nil)))
+         (d2-neg (match (n/byte-decode-12-checked "abc" -1 2) ((res/Ok _) nil) ((res/Err _) t)))
+         (d2-short (match (n/byte-decode-12-checked "ab" 0 2) ((res/Ok _) nil) ((res/Err _) t)))
+         ;; B-03 regression: Keccak high-bit suffix (0x80) at rem = rate - 1 needs an extra padding block.
+         (z7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (k1-hi (bytes-keccak-sponge z7 8 128 8))
+         (k4-hi (sub (bytes-keccak-xof4x (cat z7 z7 z7 z7) 8 128 8) 0 8)))
+    (->> tl
+      (ck "x4-xof outlen=0 stream 0 matches shake128" (he w0) (he (s3/xof-out x0)))
+      (ck "x4-xof outlen=0 stream 2 matches shake128" (he w2) (he (s3/xof-out x2)))
+      (ck "keccak 1x high-bit suffix ds=0x80 at rate-1 boundary" "c12eeb8c5266267c" (he k1-hi))
+      (ck "keccak 4x high-bit suffix ds=0x80 at rate-1 boundary" "c12eeb8c5266267c" (he k4-hi))
+      (ckb "byte-decode-12-checked n=2 decodes safely" d2-ok)
+      (ckb "byte-decode-12-checked rejects negative off" d2-neg)
+      (ckb "byte-decode-12-checked rejects 2-byte input for n=2" d2-short))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Pure suite entry returning ALL_TESTS_PASSED with the check count, or the failure summary.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-sha3-kat)
+              (t-sha3-stream)
+              (t-ntt)
+              (t-ntt-leaf)
+              (t-audit-regress)
+              (t-reduce)
+              (t-encode)
+              (t-sample)
+              (t-ct)
+              (t-mlkem768)
+              (t-mlkem1024)
+              (t-hybrid))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
+      (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

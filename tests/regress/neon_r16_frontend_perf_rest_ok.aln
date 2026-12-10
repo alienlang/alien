@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Verifies singly-defined `&rest` functions record their rest metadata on first definition (`xa-scan-defun`).
+(def sum-rest ((a i64) &rest (xs (list i64))) -> i64
+  (fx+ a (len xs)))
+
+;; Untyped singly-defined variadic function returning the packed rest list length.
+(def count-more (a &rest more)
+  (fx+ a (len more)))
+
+;; Entry exercising 0, 1, and multiple extra arguments for both typed and untyped variadic functions.
+(def main () -> (list i64)
+  (list (sum-rest 10)
+        (sum-rest 10 1)
+        (sum-rest 10 1 2 3)
+        (count-more 20)
+        (count-more 20 5 6)))

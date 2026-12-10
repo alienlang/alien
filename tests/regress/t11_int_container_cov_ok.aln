@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: container element positions widen covariantly, so `(list i64) <: (list int) <: (list num)`,
+;; `(vec i64) <: (vec int)` and `(map str i64) <: (map str int)` all hold.
+(def lw ((xs (list i64))) -> (list int) xs)
+(def lw2 ((xs (list int))) -> (list num) xs)
+(def vw ((v (vec i64))) -> (vec int) v)
+(def mw ((m (map str i64))) -> (map str int) m)
+
+(def main () -> i64 !io
+  (print (len (lw2 (lw (list 1 2 3)))))
+  0)

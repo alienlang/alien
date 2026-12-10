@@ -1,0 +1,101 @@
+;;; Malformed input, packed wide integers, and hard-constraint regressions for the PGM suite.
+(import result :as r)
+(import pgm_limits :as l)
+(import pgm_hmm :as h)
+(import pgm_crf :as c)
+(import pgm_factor :as f)
+
+;; Builds packed float fixtures with explicit IEEE nonfinite values where needed.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+;; Builds packed signed-64 integers, including values that require boxing when read.
+(defmacro iv (&rest xs) `(i64-vec-from-list (list ,@xs)))
+
+;; Shared known-good fixtures isolate one invalid input per trial.
+(struct Fixtures (lim l/PgmLimits) (tight l/PgmLimits) (hmm h/PgmHmm) (factor f/PgmFactor)
+  (graph f/PgmGraph) (unit f64-vec) (small f64-vec) (p f64-vec) (a f64-vec) (labels i64-vec))
+
+;; Tests all relevant signed-64 representations, without coercing any to a fixnum.
+(def- wide ((i i64)) -> int
+  (let* ((base (case (fxmod i 3) (0 1152921504606846976) (1 4611686018427387904) (t -9223372036854775808)))
+         (offset (if (fx< i 3) 0 (fxmod (fx* i 7919) 104729))))
+    (+ base offset)))
+
+;; Unpacks valid fixtures once, propagating setup failure rather than skipping malformed cases.
+(def- fixtures () -> (r/Result Fixtures str)
+  (let* ((lim (l/pgm-default-limits)) (pi (fv 0.7 0.3)) (a (fv 0.9 0.1 0.3 0.7)))
+    (match (h/pgm-hmm-discrete 2 pi a (fv 1.0 0.0 1.0 0.0) lim)
+      ((r/Err why) (r/Err why))
+      ((r/Ok hmm)
+       (match (f/pgm-factor (iv 0 1) (fv 0.4 -0.2 0.1 0.3) lim)
+         ((r/Err why) (r/Err why))
+         ((r/Ok fac)
+          (match (f/pgm-factor-graph (iv 2 2) (vec fac) lim)
+            ((r/Err why) (r/Err why))
+            ((r/Ok graph)
+             (match (l/pgm-limits 8 12)
+               ((r/Err why) (r/Err why))
+               ((r/Ok tiny) (r/Ok (make-Fixtures lim tiny hmm fac graph (fv 1.0) (fv 0.0 0.0) pi a (iv 0 0 0)))))))))))))
+
+;; Selects a deterministic case and checks that every malformed input returns Err, never a raise.
+(def- trial ((x Fixtures) (i i64)) -> bool
+  (let* ((lm (fixtures-lim x)) (tight (fixtures-tight x)) (pi (fixtures-p x)) (a (fixtures-a x))
+         (hmm (fixtures-hmm x)) (fac (fixtures-factor x)) (graph (fixtures-graph x))
+         (u (fixtures-unit x)) (s (fixtures-small x)) (labels (fixtures-labels x))
+         (w (wide (fx/ i 32))) (big 1208925819614629174706176) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (case (fxmod i 32)
+      (0 (r/err-p (h/pgm-hmm-discrete w pi a a lm)))
+      (1 (r/err-p (h/pgm-hmm-gaussian big u u u u nil lm)))
+      (2 (r/err-p (h/pgm-hmm-forward-backward hmm (iv w 0) lm)))
+      (3 (r/err-p (h/pgm-hmm-viterbi hmm (iv 0 w) lm)))
+      (4 (r/err-p (h/pgm-hmm-fit-discrete hmm (vec labels (iv 0 w)) 3 lm)))
+      (5 (r/err-p (h/pgm-hmm-fit-discrete hmm (vec labels) w lm)))
+      (6 (r/err-p (h/pgm-hmm-discrete 2 pi (fv 0.9 0.3 0.0 1.0) a lm)))
+      (7 (r/err-p (h/pgm-hmm-discrete 2 pi (fv -0.1 1.0 0.1 0.9) a lm)))
+      (8 (r/err-p (h/pgm-hmm-forward-backward hmm (iv 1) lm)))
+      (9 (r/err-p (h/pgm-hmm-forward-backward hmm (iv) lm)))
+      (10 (r/err-p (h/pgm-hmm-discrete 0 (fv) (fv) (fv) lm)))
+      (11 (r/err-p (h/pgm-hmm-gaussian 1 u u u (fv nan) nil lm)))
+      (12 (r/err-p (h/pgm-hmm-gaussian 2 u u s (fv 1.0 0.1 0.2 1.0) t lm)))
+      (13 (r/err-p (h/pgm-hmm-forward-backward (car (parse-lisp "#(__struct_pgm_hmm/pgmhmm discrete 2)")) labels lm)))
+      (14 (r/err-p (h/pgm-hmm-viterbi (car (parse-lisp "#(__struct_pgm_hmm/pgmhmm discrete 2 #(0) #(0) #(0) #(0))")) labels lm)))
+      (15 (r/err-p (h/pgm-hmm-forward-backward hmm labels (car (parse-lisp (cat "#(__struct_pgm_limits/pgmlimits " (str w) " 3)"))))))
+      (16 (r/err-p (l/pgm-limits 33554433 w)))
+      (17 (r/err-p (c/pgm-crf-marginals w (fv) (fv) lm)))
+      (18 (r/err-p (c/pgm-crf-viterbi 2 (fv 0.0 inf) a lm)))
+      (19 (r/err-p (c/pgm-crf-marginals 2 (fv 0.0 nan) a lm)))
+      (20 (r/err-p (c/pgm-crf-loss-grad 2 1 (f64-vec-make 6 0.0) (vec (vec (fv 1.0 1.0) (iv 1 w))) 1.0 lm)))
+      (21 (r/err-p (c/pgm-crf-fit 2 1 (f64-vec-make 6 0.0) (vec (vec u (iv 0))) 1.0 big 1e-8 10 lm)))
+      (22 (r/err-p (f/pgm-factor (iv w 1) a lm)))
+      (23 (r/err-p (f/pgm-factor (iv 0 0) a lm)))
+      (24 (r/err-p (f/pgm-factor-graph (iv 2 w) (vec fac) lm)))
+      (25 (r/err-p (f/pgm-factor-graph (iv 5 5) (vec fac) tight)))
+      (26 (r/err-p (f/pgm-factor (iv 0) (fv nan inf) lm)))
+      (27 (r/err-p (f/pgm-ve-marginal graph (iv w) lm)))
+      (28 (r/err-p (f/pgm-bp-max-product graph w 0.5 1e-6 lm)))
+      (29 (r/err-p (f/pgm-bp-sum-product graph 2 nan 1e-6 lm)))
+      (30 (r/err-p (f/pgm-ve-log-partition (car (parse-lisp "#(__struct_pgm_factor/pgmgraph #(2) #())")) lm)))
+      (t (r/err-p (f/pgm-factor-graph (iv 2) (vec (car (parse-lisp "#(__struct_pgm_factor/pgmfactor #(0) #(1.0 1.0))"))) lm))))))
+
+;; Runs 32 input classes in each round, alternating all packed wide integer representations.
+(def- trials ((x Fixtures) (i i64)) -> int
+  (cond ((fx= i 52224) i) ((not (trial x i)) i) (t (trials x (fx+ i 1)))))
+
+;; Checks deterministic all-tie Viterbi and exactly normalized sparse posterior rows.
+(def- valid? ((x Fixtures)) -> bool
+  (let* ((lim (fixtures-lim x)) (z (fv 0.0 0.0)) (a (f64-vec-make 4 0.0)))
+    (match (c/pgm-crf-viterbi 2 (fv 0.0 0.0 0.0 0.0) a lim)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (let ((y (c/pgmcrfpath-labels v)))
+         (and (= (i64-vec-ref y 0) 0) (= (i64-vec-ref y 1) 0)
+              (match (c/pgm-crf-marginals 2 z a lim)
+                ((r/Err _) nil)
+                ((r/Ok q) (f64= (f64-vec-ref (c/pgmcrfmarginals-nodes q) 0) 0.5)))))))))
+
+;; The runner checks the full deterministic marker and enforces time/RSS separately.
+(def main () -> str
+  (match (fixtures)
+    ((r/Err why) (cat "PGM_EDGE_FIXTURE_ERROR " why))
+    ((r/Ok x)
+     (let ((n (trials x 0)))
+       (if (and (= n 52224) (valid? x)) "PGM_EDGE_OK TRIALS=52224" (cat "PGM_EDGE_FAILED AT=" (str n)))))))

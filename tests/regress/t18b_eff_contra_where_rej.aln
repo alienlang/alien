@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1 rule 12: a contravariant effect parameter rejects an instance narrower than the required set.
+(trait (Sink s !e) (feed ((x s) (f (fn (i64) i64 !e))) -> i64))
+(struct Cnt (n i64))
+(impl (Sink Cnt) (def feed ((x Cnt) (f (fn (i64) i64 !pure))) -> i64 (Cnt-n x)))
+(def (go a :where (Sink a !io)) ((s a)) -> i64 (feed s (lambda ((v i64)) -> i64 v)))
+(def main () -> i64 (go (make-Cnt 9)))

@@ -1,0 +1,625 @@
+;;; examples/alienpic/playground/backend_eval.aln -- Pure live-editable AlienWeb backend.aln evaluator
+;;; 100% pure (--caps none --strict-types). Parses live-edited backend.aln source via builtin
+;;; try-parse-lisp, extracts (config ...), (def ...), and custom (route METHOD PATH EXPR) forms,
+;;; and evaluates pure Alien route handlers under a strict fuel budget for zero-server hot-editing.
+
+(module backend_eval
+  (export
+    BackendCfg make-backendcfg backendcfg-site-title backendcfg-like-step
+    backendcfg-default-sort backendcfg-feed-limit backendcfg-caption-prefix
+    backendcfg-rate-limit-cap backendcfg-require-auth backendcfg-ssr-banner
+    backendcfg-ml-rank-mode
+    UserRoute make-userroute userroute-method userroute-path userroute-is-html userroute-body
+    UserFn make-userfn userfn-name userfn-params userfn-body
+    BackendProg make-backendprog backendprog-cfg backendprog-fns backendprog-routes
+    EvalCtx make-evalctx evalctx-params evalctx-query evalctx-user evalctx-stats
+    EVal EInt EStr EBool ENil EList EMap EHtml
+    default-backend-cfg parse-backend-prog eval-route-expr eval-val-to-body)
+
+  (import result :as res)
+  (import json :as json)
+  (import web.html :as wh)
+
+  ;; Editable AlienWeb + AlienDB runtime configuration parsed from (config :key val) forms.
+  (struct BackendCfg
+    (site-title str)
+    (like-step i64)
+    (default-sort str)
+    (feed-limit i64)
+    (caption-prefix str)
+    (rate-limit-cap i64)
+    (require-auth bool)
+    (ssr-banner str)
+    (ml-rank-mode str))
+
+  ;; User-defined custom HTTP route declared via (route METHOD PATH EXPR) or (html-route PATH EXPR).
+  (struct UserRoute
+    (method str)
+    (path str)
+    (is-html bool)
+    (body any))
+
+  ;; User-defined helper function declared via (def NAME (ARGS...) BODY).
+  (struct UserFn
+    (name str)
+    (params (list str))
+    (body any))
+
+  ;; Complete parsed backend.aln program ready for live route registration and evaluation.
+  (struct BackendProg
+    (cfg BackendCfg)
+    (fns (map str UserFn))
+    (routes (list UserRoute)))
+
+  ;; Request + database statistics context injected into pure route handler expressions.
+  (struct EvalCtx
+    (params (map str str))
+    (query (map str str))
+    (user str)
+    (stats (map str any)))
+
+  ;; Value domain produced by the fuel-bounded pure S-expression route evaluator.
+  (data EVal
+    (EInt (v i64))
+    (EStr (v str))
+    (EBool (v bool))
+    (ENil)
+    (EList (xs (list EVal)))
+    (EMap (kvs (list (pair str EVal))))
+    (EHtml (node wh/HtmlNode)))
+
+  ;; Default AlienPic playground configuration matching the starter backend_default.aln.
+  (def default-backend-cfg () -> BackendCfg
+    (make-backendcfg "AlienPic Full-Stack Wasm" 1 "newest" 24 "" 120 nil "Served by AlienWeb + AlienDB in Wasm" "off"))
+
+  ;; Convert a symbol or string AST atom into its printable string name, or "".
+  (def- atom-name ((x any)) -> str
+    (cond
+      ((symbolp x) (str x))
+      ((stringp x) x)
+      (t "")))
+
+  ;; Normalize a keyword or symbol name by stripping a leading ':' if present.
+  (def- strip-colon ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 58))
+      (sub s 1 (len s))
+      s))
+
+  ;; Validate sort mode name, accepting only newest, top-likes, or oldest.
+  (def- valid-sort-p ((s str)) -> bool
+    (or (equal s "newest") (equal s "top-likes") (equal s "oldest")))
+
+  ;; Validate ML online ranking mode, accepting off, engagement, or virality.
+  (def- valid-ml-rank-p ((s str)) -> bool
+    (or (equal s "off") (equal s "engagement") (equal s "virality")))
+
+  ;; Apply one (config :key val) directive to cfg with strict bounds and type validation.
+  (def- apply-config-form ((cfg BackendCfg) (k any) (v any)) -> (res/Result BackendCfg str)
+    (let ((key (strip-colon (atom-name k)))
+          (mlm (backendcfg-ml-rank-mode cfg)))
+      (cond
+        ((equal key "site-title")
+         (if (and (stringp v) (fx<= (len v) 120))
+           (res/Ok (make-backendcfg v (backendcfg-like-step cfg) (backendcfg-default-sort cfg)
+                     (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :site-title expects string <= 120 chars")))
+        ((equal key "like-step")
+         (if (and (fixnump v) (fx>= v 1) (fx<= v 1000))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) v (backendcfg-default-sort cfg)
+                     (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :like-step expects integer in 1..1000")))
+        ((equal key "default-sort")
+         (if (and (stringp v) (valid-sort-p v))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg) v
+                     (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :default-sort expects \"newest\", \"top-likes\", or \"oldest\"")))
+        ((equal key "feed-limit")
+         (if (and (fixnump v) (fx>= v 1) (fx<= v 100))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) v (backendcfg-caption-prefix cfg)
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :feed-limit expects integer in 1..100")))
+        ((equal key "caption-prefix")
+         (if (and (stringp v) (fx<= (len v) 64))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg) v
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :caption-prefix expects string <= 64 chars")))
+        ((equal key "rate-limit-cap")
+         (if (and (fixnump v) (fx>= v 1) (fx<= v 10000))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
+                     (backendcfg-caption-prefix cfg) v (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :rate-limit-cap expects integer in 1..10000")))
+        ((equal key "require-auth")
+         (if (or (eq v t) (null v))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
+                     (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg) (if v t nil)
+                     (backendcfg-ssr-banner cfg) mlm))
+           (res/Err "config :require-auth expects t or nil")))
+        ((equal key "ssr-banner")
+         (if (and (stringp v) (fx<= (len v) 160))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
+                     (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg)
+                     (backendcfg-require-auth cfg) v mlm))
+           (res/Err "config :ssr-banner expects string <= 160 chars")))
+        ((equal key "ml-rank-mode")
+         (if (and (stringp v) (valid-ml-rank-p v))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
+                     (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg)
+                     (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) v))
+           (res/Err "config :ml-rank-mode expects \"off\", \"engagement\", or \"virality\"")))
+        (t (res/Err (cat "unknown config key: :" key))))))
+
+  ;; Extract a list of parameter symbol names from a (def name (a b ...) body) form.
+  (def- parse-param-names ((xs any) (acc (list str))) -> (res/Result (list str) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((not (pairp xs)) (res/Err "def parameter list must be a proper list"))
+      ((not (symbolp (car xs))) (res/Err "def parameter names must be symbols"))
+      (t (parse-param-names (cdr xs) (cons (str (car xs)) acc)))))
+
+  ;; Parse one top-level form in backend.aln and fold it into (cfg, fns, routes).
+  (def- parse-top-form ((form any) (cfg BackendCfg) (fns (map str UserFn)) (routes (list UserRoute)))
+    -> (res/Result BackendProg str)
+    (if (not (pairp form))
+      (res/Err "top-level form must be a list: (config ...), (def ...), (route ...), or (html-route ...)")
+      (let ((hd (atom-name (car form)))
+            (args (cdr form)))
+        (cond
+          ((equal hd "config")
+           (if (not (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))))
+             (res/Err "(config :key val) expects 2 arguments")
+             (match (apply-config-form cfg (car args) (car (cdr args)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok c2) (res/Ok (make-backendprog c2 fns routes))))))
+          ((equal hd "def")
+           (if (not (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
+             (res/Err "(def name (args...) body) expects 3 arguments")
+             (let ((nm (atom-name (car args))))
+               (if (equal nm "")
+                 (res/Err "def name must be a symbol")
+                 (match (parse-param-names (car (cdr args)) nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ps)
+                    (let ((fn (make-userfn nm ps (car (cdr (cdr args))))))
+                      (res/Ok (make-backendprog cfg (put fns nm fn) routes)))))))))
+          ((equal hd "route")
+           (if (not (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
+             (res/Err "(route \"METHOD\" \"/path\" expr) expects 3 arguments")
+             (let ((meth (car args))
+                   (path (car (cdr args)))
+                   (body (car (cdr (cdr args)))))
+               (cond
+                 ((not (and (stringp meth) (or (equal meth "GET") (equal meth "POST"))))
+                  (res/Err "route method must be \"GET\" or \"POST\""))
+                 ((not (and (stringp path) (fx> (len path) 0) (fx= (byte path 0) 47)))
+                  (res/Err "route path must start with '/'"))
+                 ((fx>= (len routes) 32)
+                  (res/Err "at most 32 custom routes allowed"))
+                 (t (res/Ok (make-backendprog cfg fns (cons (make-userroute meth path nil body) routes))))))))
+          ((equal hd "html-route")
+           (if (not (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))))
+             (res/Err "(html-route \"/path\" expr) expects 2 arguments")
+             (let ((path (car args))
+                   (body (car (cdr args))))
+               (cond
+                 ((not (and (stringp path) (fx> (len path) 0) (fx= (byte path 0) 47)))
+                  (res/Err "html-route path must start with '/'"))
+                 ((fx>= (len routes) 32)
+                  (res/Err "at most 32 custom routes allowed"))
+                 (t (res/Ok (make-backendprog cfg fns (cons (make-userroute "GET" path t body) routes))))))))
+          (t (res/Err (cat "unsupported top-level form: " hd)))))))
+
+  ;; Walk all top-level S-expressions produced by try-parse-lisp.
+  (def- parse-forms-loop ((forms any) (cfg BackendCfg) (fns (map str UserFn)) (routes (list UserRoute)))
+    -> (res/Result BackendProg str)
+    (cond
+      ((null forms) (res/Ok (make-backendprog cfg fns (reverse routes))))
+      ((not (pairp forms)) (res/Err "malformed top-level form list"))
+      (t
+       (match (parse-top-form (car forms) cfg fns routes)
+         ((res/Err e) (res/Err e))
+         ((res/Ok p1)
+          (parse-forms-loop (cdr forms) (backendprog-cfg p1) (backendprog-fns p1) (backendprog-routes p1)))))))
+
+  ;; Parse live-editable backend.aln source into a validated BackendProg.
+  (def parse-backend-prog ((src str)) -> (res/Result BackendProg str)
+    (if (fx> (len src) 65536)
+      (res/Err "backend.aln exceeds 64 KiB limit")
+      (let ((pr (try-parse-lisp src)))
+        (if (not (at pr 0))
+          (res/Err (cat "parse error: " (str (at pr 1))))
+          (parse-forms-loop (at pr 1) (default-backend-cfg) (map) nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fuel-Bounded Pure S-Expression Evaluator for Live Custom Routes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Truthiness predicate matching Alien semantics (nil and false are falsy).
+  (def- eval-truthy-p ((v EVal)) -> bool
+    (match v
+      (ENil nil)
+      ((EBool b) b)
+      (_ t)))
+
+  ;; Coerce an EVal to its display string representation.
+  (def- eval-val-str ((v EVal)) -> str
+    (match v
+      ((EInt n) (str n))
+      ((EStr s) s)
+      ((EBool b) (if b "true" "false"))
+      (ENil "")
+      ((EList _) "[list]")
+      ((EMap _) "{object}")
+      ((EHtml _) "<html/>")))
+
+  ;; Extract an i64 from an EVal or return a type error.
+  (def- expect-int ((v EVal) (op str)) -> (res/Result i64 str)
+    (match v
+      ((EInt n) (res/Ok n))
+      (_ (res/Err (cat op " expects integer argument")))))
+
+  ;; Extract a string from an EVal or return a type error.
+  (def- expect-str ((v EVal) (op str)) -> (res/Result str str)
+    (match v
+      ((EStr s) (res/Ok s))
+      (_ (res/Err (cat op " expects string argument")))))
+
+  ;; Convert a raw stat entry (i64, str, or bool) from EvalCtx into an EVal.
+  (def- stat-to-eval ((x any)) -> EVal
+    (cond
+      ((fixnump x) (EInt x))
+      ((stringp x) (EStr x))
+      ((eq x t) (EBool t))
+      (t (ENil))))
+
+  ;; Fold arithmetic over an evaluated list of integer arguments.
+  (def- eval-arith-fold ((op str) (xs (list EVal)) (acc i64)) -> (res/Result EVal str)
+    (if (null xs)
+      (res/Ok (EInt acc))
+      (match (expect-int (car xs) op)
+        ((res/Err e) (res/Err e))
+        ((res/Ok n)
+         (cond
+           ((equal op "+") (eval-arith-fold op (cdr xs) (+ acc n)))
+           ((equal op "-") (eval-arith-fold op (cdr xs) (- acc n)))
+           ((equal op "*") (eval-arith-fold op (cdr xs) (* acc n)))
+           ((equal op "/") (if (fx= n 0) (res/Err "division by zero") (eval-arith-fold op (cdr xs) (/ acc n))))
+           ((equal op "mod") (if (fx= n 0) (res/Err "modulo by zero") (eval-arith-fold op (cdr xs) (mod acc n))))
+           (t (res/Err (cat "unknown arithmetic op: " op))))))))
+
+  ;; Concatenate evaluated values into one string for (cat ...), capped at 64 KiB against OOM blowup.
+  (def- eval-cat-loop ((xs (list EVal)) (acc str)) -> (res/Result str str)
+    (if (null xs)
+      (res/Ok acc)
+      (let* ((part (eval-val-str (car xs)))
+             (next-len (fx+ (len acc) (len part))))
+        (if (fx> next-len 65536)
+          (res/Err "backend.aln string exceeds 64 KiB cap")
+          (eval-cat-loop (cdr xs) (cat acc part))))))
+
+  ;; Structural equality over EVal lists.
+  (def- eval-list-eq ((xs (list EVal)) (ys (list EVal))) -> bool
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil)
+      ((not (eval-val-eq (car xs) (car ys))) nil)
+      (t (eval-list-eq (cdr xs) (cdr ys)))))
+
+  ;; Structural equality over EVal key-value maps.
+  (def- eval-map-eq ((xs (list (pair str EVal))) (ys (list (pair str EVal)))) -> bool
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil)
+      ((not (and (equal (car (car xs)) (car (car ys)))
+                 (eval-val-eq (cdr (car xs)) (cdr (car ys))))) nil)
+      (t (eval-map-eq (cdr xs) (cdr ys)))))
+
+  ;; Structural value equality over EVal variants (no type-coercing string comparison).
+  (def- eval-val-eq ((a EVal) (b EVal)) -> bool
+    (match a
+      ((EInt x) (match b ((EInt y) (fx= x y)) (_ nil)))
+      ((EStr x) (match b ((EStr y) (equal x y)) (_ nil)))
+      ((EBool x) (match b ((EBool y) (eq x y)) (_ nil)))
+      (ENil (match b (ENil t) (_ nil)))
+      ((EList xs) (match b ((EList ys) (eval-list-eq xs ys)) (_ nil)))
+      ((EMap xs) (match b ((EMap ys) (eval-map-eq xs ys)) (_ nil)))
+      ((EHtml x) (match b ((EHtml y) (equal (wh/html-render x) (wh/html-render y))) (_ nil)))))
+
+  ;; Build a JSON object EMap from alternating key/value EVal pairs.
+  (def- build-json-map ((xs (list EVal)) (acc (list (pair str EVal)))) -> (res/Result EVal str)
+    (cond
+      ((null xs) (res/Ok (EMap (reverse acc))))
+      ((null (cdr xs)) (res/Err "json-obj expects an even number of key/value arguments"))
+      (t
+       (match (expect-str (car xs) "json-obj key")
+         ((res/Err e) (res/Err e))
+         ((res/Ok k) (build-json-map (cdr (cdr xs)) (cons (cons k (car (cdr xs))) acc)))))))
+
+  ;; Convert a list of evaluated children into HtmlNodes for (h-el tag ...).
+  (def- eval-html-children ((xs (list EVal)) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+    (if (null xs)
+      (reverse acc)
+      (let ((nd (match (car xs)
+                  ((EHtml h) h)
+                  (other (wh/h-text (eval-val-str other))))))
+        (eval-html-children (cdr xs) (cons nd acc)))))
+
+  ;; Convert a string tag name into one of the allowlisted SafeHtml element symbols.
+  (def- html-tag-sym ((nm str)) -> sym
+    (cond
+      ((equal nm "div") 'div)
+      ((equal nm "section") 'section)
+      ((equal nm "article") 'article)
+      ((equal nm "main") 'main)
+      ((equal nm "header") 'header)
+      ((equal nm "h1") 'h1)
+      ((equal nm "h2") 'h2)
+      ((equal nm "h3") 'h3)
+      ((equal nm "p") 'p)
+      ((equal nm "span") 'span)
+      ((equal nm "strong") 'strong)
+      ((equal nm "em") 'em)
+      ((equal nm "code") 'code)
+      ((equal nm "pre") 'pre)
+      ((equal nm "ul") 'ul)
+      ((equal nm "li") 'li)
+      (t 'div)))
+
+  ;; Evaluate a pure built-in operator call on already-evaluated arguments.
+  (def- eval-builtin ((op str) (vals (list EVal)) (ctx EvalCtx)) -> (res/Result EVal str)
+    (cond
+      ((equal op "+") (eval-arith-fold "+" vals 0))
+      ((equal op "*") (eval-arith-fold "*" vals 1))
+      ((or (equal op "-") (equal op "/") (equal op "mod"))
+       (if (null vals)
+         (res/Err (cat op " expects at least 1 argument"))
+         (match (expect-int (car vals) op)
+           ((res/Err e) (res/Err e))
+           ((res/Ok first)
+            (if (and (equal op "-") (null (cdr vals)))
+              (res/Ok (EInt (- 0 first)))
+              (eval-arith-fold op (cdr vals) first))))))
+      ((or (equal op "=") (equal op "equal"))
+       (if (not (fx= (len vals) 2))
+         (res/Err "= expects 2 arguments")
+         (res/Ok (EBool (eval-val-eq (car vals) (car (cdr vals)))))))
+      ((or (equal op "<") (equal op "<=") (equal op ">") (equal op ">="))
+       (if (not (fx= (len vals) 2))
+         (res/Err (cat op " expects 2 arguments"))
+         (match (expect-int (car vals) op)
+           ((res/Err e) (res/Err e))
+           ((res/Ok a)
+            (match (expect-int (car (cdr vals)) op)
+              ((res/Err e) (res/Err e))
+              ((res/Ok b)
+               (res/Ok (EBool (cond
+                                ((equal op "<") (< a b))
+                                ((equal op "<=") (<= a b))
+                                ((equal op ">") (> a b))
+                                (t (>= a b)))))))))))
+      ((equal op "not")
+       (if (not (fx= (len vals) 1)) (res/Err "not expects 1 argument") (res/Ok (EBool (not (eval-truthy-p (car vals)))))))
+      ((equal op "cat")
+       (match (eval-cat-loop vals "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok s) (res/Ok (EStr s)))))
+      ((equal op "str") (res/Ok (EStr (if (null vals) "" (eval-val-str (car vals))))))
+      ((equal op "len")
+       (if (not (fx= (len vals) 1))
+         (res/Err "len expects 1 argument")
+         (match (car vals)
+           ((EStr s) (res/Ok (EInt (len s))))
+           ((EList xs) (res/Ok (EInt (len xs))))
+           (_ (res/Err "len expects string or list")))))
+      ((equal op "list") (res/Ok (EList vals)))
+      ((equal op "json-obj") (build-json-map vals nil))
+      ((equal op "param")
+       (if (not (fx= (len vals) 1))
+         (res/Err "param expects 1 string argument")
+         (match (expect-str (car vals) "param")
+           ((res/Err e) (res/Err e))
+           ((res/Ok k) (res/Ok (EStr (get-or (evalctx-params ctx) k "")))))))
+      ((equal op "query")
+       (if (not (fx= (len vals) 1))
+         (res/Err "query expects 1 string argument")
+         (match (expect-str (car vals) "query")
+           ((res/Err e) (res/Err e))
+           ((res/Ok k) (res/Ok (EStr (get-or (evalctx-query ctx) k "")))))))
+      ((equal op "current-user") (res/Ok (EStr (evalctx-user ctx))))
+      ((equal op "db-stat")
+       (if (not (fx= (len vals) 1))
+         (res/Err "db-stat expects 1 string key")
+         (match (expect-str (car vals) "db-stat")
+           ((res/Err e) (res/Err e))
+           ((res/Ok k) (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) k nil)))))))
+      ((equal op "db-count")
+       (if (not (fx= (len vals) 1))
+         (res/Err "db-count expects table name")
+         (match (expect-str (car vals) "db-count")
+           ((res/Err e) (res/Err e))
+           ((res/Ok tbl) (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) (cat "count:" tbl) 0)))))))
+      ((equal op "db-tx") (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) "tx_id" 0))))
+      ((equal op "db-total-likes") (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) "total_likes" 0))))
+      ((equal op "db-world-count")
+       (if (not (fx= (len vals) 1))
+         (res/Err "db-world-count expects world name")
+         (match (expect-str (car vals) "db-world-count")
+           ((res/Err e) (res/Err e))
+           ((res/Ok w) (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) (cat "world:" w) 0)))))))
+      ((equal op "h-text")
+       (match (eval-cat-loop vals "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok s) (res/Ok (EHtml (wh/h-text s))))))
+      ((equal op "h-el")
+       (if (null vals)
+         (res/Err "h-el expects tag name and children")
+         (match (expect-str (car vals) "h-el tag")
+           ((res/Err e) (res/Err e))
+           ((res/Ok tag) (res/Ok (EHtml (wh/h-el (html-tag-sym tag) nil (eval-html-children (cdr vals) nil))))))))
+      (t (res/Err (cat "unknown function in backend.aln: " op)))))
+
+  ;; Bind formal parameter names to evaluated argument values in a fresh environment map.
+  (def- bind-params ((ps (list str)) (vs (list EVal)) (env (map str EVal))) -> (res/Result (map str EVal) str)
+    (cond
+      ((and (null ps) (null vs)) (res/Ok env))
+      ((or (null ps) (null vs)) (res/Err "user function arity mismatch"))
+      (t (bind-params (cdr ps) (cdr vs) (put env (car ps) (car vs))))))
+
+  ;; Evaluate a list of argument expressions left-to-right while decrementing fuel.
+  (def- eval-args ((exprs any) (env (map str EVal)) (fns (map str UserFn)) (ctx EvalCtx)
+                   (fuel i64) (acc (list EVal))) -> (res/Result (pair (list EVal) i64) str)
+    (cond
+      ((null exprs) (res/Ok (cons (reverse acc) fuel)))
+      ((not (pairp exprs)) (res/Err "improper argument list"))
+      (t
+       (match (eval-expr (car exprs) env fns ctx fuel)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr) (eval-args (cdr exprs) env fns ctx (cdr pr) (cons (car pr) acc)))))))
+
+  ;; Evaluate sequential (let* ((k v) ...) body) bindings.
+  (def- eval-let-binds ((bnds any) (body any) (env (map str EVal)) (fns (map str UserFn))
+                        (ctx EvalCtx) (fuel i64)) -> (res/Result (pair EVal i64) str)
+    (cond
+      ((null bnds) (eval-expr body env fns ctx fuel))
+      ((not (and (pairp bnds) (pairp (car bnds)) (pairp (cdr (car bnds)))))
+       (res/Err "let binding must be (name expr)"))
+      (t
+       (let ((nm (atom-name (car (car bnds))))
+             (rhs (car (cdr (car bnds)))))
+         (match (eval-expr rhs env fns ctx fuel)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (eval-let-binds (cdr bnds) body (put env nm (car pr)) fns ctx (cdr pr))))))))
+
+  ;; Evaluate a (cond (test expr) ...) chain.
+  (def- eval-cond-clauses ((cls any) (env (map str EVal)) (fns (map str UserFn))
+                           (ctx EvalCtx) (fuel i64)) -> (res/Result (pair EVal i64) str)
+    (cond
+      ((null cls) (res/Ok (cons (ENil) fuel)))
+      ((not (and (pairp cls) (pairp (car cls)) (pairp (cdr (car cls)))))
+       (res/Err "cond clause must be (test expr)"))
+      (t
+       (match (eval-expr (car (car cls)) env fns ctx fuel)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (if (eval-truthy-p (car pr))
+            (eval-expr (car (cdr (car cls))) env fns ctx (cdr pr))
+            (eval-cond-clauses (cdr cls) env fns ctx (cdr pr))))))))
+
+  ;; Evaluate an expression AST under fuel cap against env, user functions, and request/DB ctx.
+  (def- eval-expr ((expr any) (env (map str EVal)) (fns (map str UserFn)) (ctx EvalCtx) (fuel i64))
+    -> (res/Result (pair EVal i64) str)
+    (if (fx<= fuel 0)
+      (res/Err "backend.aln fuel budget exceeded (check for infinite recursion)")
+      (let ((f1 (fx- fuel 1)))
+        (cond
+          ((null expr) (res/Ok (cons (ENil) f1)))
+          ((eq expr t) (res/Ok (cons (EBool t) f1)))
+          ((fixnump expr) (res/Ok (cons (EInt expr) f1)))
+          ((stringp expr) (res/Ok (cons (EStr expr) f1)))
+          ((symbolp expr)
+           (let ((nm (str expr)))
+             (cond
+               ((equal nm "nil") (res/Ok (cons (ENil) f1)))
+               ((equal nm "t") (res/Ok (cons (EBool t) f1)))
+               ((has env nm) (res/Ok (cons (get env nm) f1)))
+               (t (res/Err (cat "unbound variable: " nm))))))
+          ((not (pairp expr)) (res/Err "unsupported literal in backend.aln"))
+          (t
+           (let ((hd (atom-name (car expr)))
+                 (args (cdr expr)))
+             (cond
+               ((equal hd "if")
+                (if (not (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))))
+                  (res/Err "if expects 3 arguments")
+                  (match (eval-expr (car args) env fns ctx f1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (eval-expr (if (eval-truthy-p (car pr)) (car (cdr args)) (car (cdr (cdr args))))
+                       env fns ctx (cdr pr))))))
+               ((equal hd "cond") (eval-cond-clauses args env fns ctx f1))
+               ((or (equal hd "let") (equal hd "let*"))
+                (if (not (and (pairp args) (pairp (cdr args))))
+                  (res/Err "let expects bindings and body")
+                  (eval-let-binds (car args) (car (cdr args)) env fns ctx f1)))
+               ((equal hd "and")
+                (cond
+                  ((null args) (res/Ok (cons (EBool t) f1)))
+                  ((not (pairp args)) (res/Err "and expects proper argument list"))
+                  ((null (cdr args)) (eval-expr (car args) env fns ctx f1))
+                  (t (match (eval-expr (car args) env fns ctx f1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (if (eval-truthy-p (car pr))
+                          (eval-expr (cons 'and (cdr args)) env fns ctx (cdr pr))
+                          (res/Ok (cons (EBool nil) (cdr pr)))))))))
+               ((equal hd "or")
+                (cond
+                  ((null args) (res/Ok (cons (EBool nil) f1)))
+                  ((not (pairp args)) (res/Err "or expects proper argument list"))
+                  ((null (cdr args)) (eval-expr (car args) env fns ctx f1))
+                  (t (match (eval-expr (car args) env fns ctx f1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (if (eval-truthy-p (car pr))
+                          (res/Ok pr)
+                          (eval-expr (cons 'or (cdr args)) env fns ctx (cdr pr))))))))
+               (t
+                (match (eval-args args env fns ctx f1 nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok apr)
+                   (if (has fns hd)
+                     (let ((uf (get fns hd)))
+                       (match (bind-params (userfn-params uf) (car apr) (map))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok fenv) (eval-expr (userfn-body uf) fenv fns ctx (cdr apr)))))
+                     (match (eval-builtin hd (car apr) ctx)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok v) (res/Ok (cons v (cdr apr))))))))))))))))
+
+  ;; Serialize an EVal recursively into strict RFC 8259 JSON text.
+  (def- eval-val-to-json ((v EVal)) -> str
+    (match v
+      ((EInt n) (str n))
+      ((EStr s) (json/quote-str s))
+      ((EBool b) (if b "true" "false"))
+      (ENil "null")
+      ((EList xs) (cat "[" (eval-list-json xs t "") "]"))
+      ((EMap kvs) (cat "{" (eval-map-json kvs t "") "}"))
+      ((EHtml nd) (json/quote-str (wh/html-render nd)))))
+
+  ;; Join JSON-encoded list items with commas.
+  (def- eval-list-json ((xs (list EVal)) (first bool) (acc str)) -> str
+    (if (null xs)
+      acc
+      (eval-list-json (cdr xs) nil (cat acc (if first "" ",") (eval-val-to-json (car xs))))))
+
+  ;; Join JSON-encoded key/value pairs with commas.
+  (def- eval-map-json ((kvs (list (pair str EVal))) (first bool) (acc str)) -> str
+    (if (null kvs)
+      acc
+      (let ((kv (car kvs)))
+        (eval-map-json (cdr kvs) nil
+          (cat acc (if first "" ",") (json/quote-str (car kv)) ":" (eval-val-to-json (cdr kv)))))))
+
+  ;; Evaluate a custom route body with a 5,000-step fuel budget.
+  (def eval-route-expr ((prog BackendProg) (rt UserRoute) (ctx EvalCtx)) -> (res/Result EVal str)
+    (match (eval-expr (userroute-body rt) (map) (backendprog-fns prog) ctx 5000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Render an evaluated route result as either SafeHtml or JSON text according to is-html.
+  (def eval-val-to-body ((v EVal) (is-html bool)) -> str
+    (if is-html
+      (match v
+        ((EHtml nd) (wh/html-render nd))
+        (other (wh/html-render (wh/h-el 'p nil (list (wh/h-text (eval-val-str other)))))))
+      (eval-val-to-json v))))

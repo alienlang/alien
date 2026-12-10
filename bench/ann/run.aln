@@ -1,0 +1,292 @@
+#!/usr/bin/env alien-run
+;;; bench/ann/run.aln -- Pinned, interleaved 6-language ANN benchmark (HNSW, PQ-16 ADC, Exact 1c/8c).
+;;; Compares Alien -O2 vs C (-O3 -march=native, ASan+UBSan+LSan verified), Rust, Go, Node V8, and Python/NumPy.
+(import sh :as sh)
+(import str :as s)
+
+;; Describes one language arm (nil cmd when its toolchain is unavailable).
+(struct Arm (name str) (cmd (list str)) (env (list (pair str str))))
+
+;; Resolves an executable from env override, absolute path, or PATH.
+(def- executable ((env str) (fallback str)) -> str (!fs-ro !exec)
+  (let* ((v (sh/getenv env))
+         (name (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+    (if (and (fx> (len name) 0) (fx= (byte name 0) 47))
+      (if (sh/exec-p name) name "")
+      (let ((p (sh/which name))) (if (stringp p) p "")))))
+
+;; Runs argv in repo-dir with env-pairs and aborts with full output on non-zero exit.
+(def- checked ((repo str) (env (list (pair str str))) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir repo env argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat (string-join argv " ") ": " (at r 1) (at r 2))))))
+
+;; Resolves a Python binary with NumPy importable (honors ALIEN_PYTHON_BIN, else python3 in PATH).
+(def- find-numpy-python ((repo str)) -> str (!fs-ro !exec)
+  (let* ((e (executable "ALIEN_PYTHON_BIN" ""))
+         (cands (if (not (equal e "")) (list e) (list "python3"))))
+    (probe-py repo cands)))
+
+;; Probes candidate Python binaries for NumPy availability.
+(def- probe-py ((repo str) (xs (list str))) -> str (!fs-ro !exec)
+  (if (null xs)
+    ""
+    (let* ((p (car xs))
+           (resolved (if (and (fx> (len p) 0) (fx= (byte p 0) 47))
+                       (if (sh/exec-p p) p "")
+                       (let ((w (sh/which p))) (if (stringp w) w "")))))
+      (if (equal resolved "")
+        (probe-py repo (cdr xs))
+        (let ((r (sh/exec-in-dir repo nil (list resolved "-c" "import numpy") "")))
+          (if (fx= (at r 0) 0) resolved (probe-py repo (cdr xs))))))))
+
+;; Probes candidate C compilers for ASan+UBSan+LSan linking support.
+(def- find-san-cc ((repo str) (tmp str) (cands (list str))) -> str (!fs-ro !exec)
+  (if (null cands)
+    ""
+    (let* ((name (car cands))
+           (cc (if (and (fx> (len name) 0) (fx= (byte name 0) 47))
+                 (if (sh/exec-p name) name "")
+                 (let ((p (sh/which name))) (if (stringp p) p "")))))
+      (if (equal cc "")
+        (find-san-cc repo tmp (cdr cands))
+        (let* ((probe (sh/path-join tmp "san_probe"))
+               (r (sh/exec-in-dir repo nil
+                    (list cc "-std=c11" "-O1" "-g" "-march=native" "-fsanitize=address,undefined"
+                          "-fno-sanitize-recover=undefined" "bench/ann/baseline.c" "-pthread" "-lm" "-o" probe) "")))
+          (if (fx= (at r 0) 0) cc (find-san-cc repo tmp (cdr cands))))))))
+
+;; Compiles and runs ASan + UBSan + LSan verification of bench/ann/baseline.c across all 4 workloads.
+(def- verify-c-sanitizers ((repo str) (tmp str) (dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((env-cc (executable "ALIEN_SANITIZER_CC" ""))
+         (cands (if (equal env-cc "")
+                  (list "clang" "cc" "gcc")
+                  (list env-cc "clang" "cc" "gcc")))
+         (cc (find-san-cc repo tmp cands)))
+    (if (equal cc "")
+      (progn (print "[SKIP] C ASan+UBSan+LSan check: no compiler links -fsanitize=address,undefined") t)
+      (let* ((sbin (sh/path-join tmp "baseline_c_san"))
+             (senv (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1"))))
+        (checked repo nil
+          (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
+                "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                "bench/ann/baseline.c" "-pthread" "-lm" "-o" sbin))
+        (checked repo senv (list sbin "hnsw" dir))
+        (checked repo senv (list sbin "pq" dir))
+        (checked repo senv (list sbin "exact1c" dir))
+        (checked repo senv (list sbin "exact8c" dir))
+        (print (cat "[PASS] C baseline ASan+UBSan+LSan clean across hnsw, pq, exact1c, exact8c (" cc ")"))
+        t))))
+
+;; Builds Alien plus all 5 reference language arms under tmp.
+(def- build-arms ((repo str) (tmp str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((alien (executable "ALIEN_BIN" (sh/path-join repo "build/alien")))
+         (gcc (executable "ALIEN_CC" "gcc"))
+         (rustc (executable "ALIEN_RUSTC" "rustc"))
+         (go (executable "ALIEN_GO_BIN" "go"))
+         (node (executable "ALIEN_NODE_BIN" "node"))
+         (py (find-numpy-python repo))
+         (abin (sh/path-join tmp "alien_arm")))
+    (if (equal alien "")
+      (error "build/alien missing; build compiler and tools first")
+      (progn
+        (checked repo nil (list alien "-O2" "--strict-types" "--lib-dir" "lib"
+                            "--file" "bench/ann/alien_arm.aln" "--bin" abin))
+        (let* ((a-arm (make-arm "Alien" (list abin "--call" "main" "--") nil))
+               (c-arm (if (equal gcc "")
+                        (progn (print "[SKIP] C toolchain not found") (make-arm "C" nil nil))
+                        (let ((cb (sh/path-join tmp "baseline_c")))
+                          (checked repo nil (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra"
+                                              "bench/ann/baseline.c" "-pthread" "-lm" "-o" cb))
+                          (make-arm "C" (list cb) nil))))
+               (r-arm (if (equal rustc "")
+                        (progn (print "[SKIP] Rust toolchain not found") (make-arm "Rust" nil nil))
+                        (let ((rb (sh/path-join tmp "baseline_rs")))
+                          (checked repo nil (list rustc "--edition=2021" "-O" "-C" "target-cpu=native"
+                                              "bench/ann/baseline.rs" "-o" rb))
+                          (make-arm "Rust" (list rb) nil))))
+               (g-arm (if (equal go "")
+                        (progn (print "[SKIP] Go toolchain not found") (make-arm "Go" nil nil))
+                        (let ((gb (sh/path-join tmp "baseline_go")))
+                          (checked repo (list (cons "GOTOOLCHAIN" "local") (cons "GOPROXY" "off")
+                                              (cons "GO111MODULE" "off") (cons "CGO_ENABLED" "0"))
+                            (list go "build" "-o" gb "bench/ann/baseline.go"))
+                          (make-arm "Go" (list gb) nil))))
+               (n-arm (if (equal node "")
+                        (progn (print "[SKIP] Node V8 not found") (make-arm "Node" nil nil))
+                        (make-arm "Node" (list node "bench/ann/baseline.js") nil)))
+               (p-arm (if (equal py "")
+                        (progn (print "[SKIP] Python/NumPy not found") (make-arm "NumPy" nil nil))
+                        (make-arm "NumPy" (list py "bench/ann/baseline.py") nil))))
+          (list a-arm c-arm r-arm g-arm n-arm p-arm))))))
+
+;; Extracts the output line starting with prefix word work from stdout.
+(def- find-result-line ((lines (list str)) (work str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (s/trim (car lines)) (cat work " ")) (s/trim (car lines)))
+    (t (find-result-line (cdr lines) work))))
+
+;; Inserts an i64 sample in ascending order for median computation.
+(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx< x (car xs))) (cons x xs) (cons (car xs) (ins-i64 x (cdr xs)))))
+
+;; Sorts a small sample list in ascending order.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
+
+;; Formats nanoseconds as milliseconds with 2 decimal places.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((sc (fx/ (fx+ ns 5000) 10000))
+         (ip (fx/ sc 100))
+         (fp (fxmod sc 100)))
+    (cat (str ip) "." (if (fx< fp 10) "0" "") (str fp))))
+
+;; Parses integer token or aborts.
+(def- parse-pos ((tok str) (ctx str)) -> i64
+  (let ((v (string-to-number tok)))
+    (if (and (fixnump v) (fx>= v 0)) v (error (cat "invalid integer in " ctx ": " tok)))))
+
+;; Runs one sample for a single-metric workload (pq, exact1c, exact8c) checking exact checksum want.
+(def- sample-one ((repo str) (prefix (list str)) (env (list (pair str str)))
+                  (arm Arm) (work str) (dir str) (want str)) -> (pair i64 str) !exec
+  (let* ((out (checked repo env (append prefix (append (arm-cmd arm) (list work dir)))))
+         (ln (find-result-line (s/split-lines out) work))
+         (toks (s/split-ws ln)))
+    (if (fx< (len toks) 3)
+      (error (cat (arm-name arm) " bad output for " work ": " out))
+      (let ((ns (parse-pos (at toks 1) ln))
+            (chk (at toks 2)))
+        (if (and (not (equal want "")) (not (equal chk want)))
+          (error (cat (arm-name arm) " checksum mismatch for " work ": got " chk " want " want))
+          (cons ns chk))))))
+
+;; Runs one sample for HNSW (returns build-ns, query-ns, recall-str).
+(def- sample-hnsw ((repo str) (prefix (list str)) (env (list (pair str str)))
+                   (arm Arm) (dir str)) -> (tuple i64 i64 str) !exec
+  (let* ((out (checked repo env (append prefix (append (arm-cmd arm) (list "hnsw" dir)))))
+         (ln (find-result-line (s/split-lines out) "hnsw"))
+         (toks (s/split-ws ln)))
+    (if (fx< (len toks) 5)
+      (error (cat (arm-name arm) " bad hnsw output: " out))
+      (vec (parse-pos (at toks 1) ln) (parse-pos (at toks 2) ln) (at toks 3)))))
+
+;; Runs one interleaved round for a single-metric workload across all arms.
+(def- round-one ((repo str) (prefix (list str)) (env (list (pair str str)))
+                 (arms (list Arm)) (work str) (dir str) (want str)
+                 (m (map str (list i64)))) -> (pair (map str (list i64)) str) !exec
+  (if (null arms)
+    (cons m want)
+    (let* ((a (car arms))
+           (k (arm-name a)))
+      (if (null (arm-cmd a))
+        (round-one repo prefix env (cdr arms) work dir want m)
+        (let* ((pr (sample-one repo prefix env a work dir want))
+               (w1 (if (equal want "") (cdr pr) want)))
+          (round-one repo prefix env (cdr arms) work dir w1
+            (put m k (cons (car pr) (get-or m k nil)))))))))
+
+;; Runs n rotated interleaved rounds for a single-metric workload.
+(def- rounds-one ((repo str) (prefix (list str)) (env (list (pair str str)))
+                  (arms (list Arm)) (work str) (dir str) (n i64) (want str)
+                  (m (map str (list i64)))) -> (pair (map str (list i64)) str) !exec
+  (if (fx<= n 0)
+    (cons m want)
+    (let ((r (round-one repo prefix env arms work dir want m)))
+      (rounds-one repo prefix env (append (cdr arms) (list (car arms))) work dir (fx- n 1) (cdr r) (car r)))))
+
+;; Runs one interleaved round for HNSW across all arms, accumulating build-ms, query-ms, and recall maps.
+(def- round-hnsw ((repo str) (prefix (list str)) (env (list (pair str str)))
+                  (arms (list Arm)) (dir str)
+                  (bm (map str (list i64))) (qm (map str (list i64))) (rm (map str str)))
+    -> (tuple (map str (list i64)) (map str (list i64)) (map str str)) !exec
+  (if (null arms)
+    (vec bm qm rm)
+    (let* ((a (car arms))
+           (k (arm-name a)))
+      (if (null (arm-cmd a))
+        (round-hnsw repo prefix env (cdr arms) dir bm qm rm)
+        (let ((t3 (sample-hnsw repo prefix env a dir)))
+          (round-hnsw repo prefix env (cdr arms) dir
+            (put bm k (cons (at t3 0) (get-or bm k nil)))
+            (put qm k (cons (at t3 1) (get-or qm k nil)))
+            (put rm k (at t3 2))))))))
+
+;; Runs n rotated interleaved rounds for HNSW.
+(def- rounds-hnsw ((repo str) (prefix (list str)) (env (list (pair str str)))
+                   (arms (list Arm)) (dir str) (n i64)
+                   (bm (map str (list i64))) (qm (map str (list i64))) (rm (map str str)))
+    -> (tuple (map str (list i64)) (map str (list i64)) (map str str)) !exec
+  (if (fx<= n 0)
+    (vec bm qm rm)
+    (let ((r (round-hnsw repo prefix env arms dir bm qm rm)))
+      (rounds-hnsw repo prefix env (append (cdr arms) (list (car arms))) dir (fx- n 1)
+        (at r 0) (at r 1) (at r 2)))))
+
+;; Formats median cell of an arm's sample list.
+(def- med-cell ((m (map str (list i64))) (a Arm)) -> str
+  (let ((xs (get-or m (arm-name a) nil)))
+    (if (null xs) "skip" (fmt-ms (at (sort-i64 xs nil) (fx/ (len xs) 2))))))
+
+;; Builds presentation-order median cells for all arms.
+(def- row-cells ((m (map str (list i64))) (arms (list Arm))) -> (list str)
+  (if (null arms) nil (cons (med-cell m (car arms)) (row-cells m (cdr arms)))))
+
+;; Builds recall cells for HNSW arms.
+(def- rec-cells ((rm (map str str)) (arms (list Arm))) -> (list str)
+  (if (null arms) nil (cons (get-or rm (arm-name (car arms)) "skip") (rec-cells rm (cdr arms)))))
+
+;; Prints host uptime line.
+(def- uptime-line ((repo str) (tag str)) -> bool (!io !fs-ro !exec)
+  (let ((p (sh/which "uptime")))
+    (if (null p)
+      (print "[SKIP] uptime not found")
+      (print (cat "uptime (" tag "): " (s/trim (checked repo nil (list p))))))))
+
+;; Entry point: builds all 6 arms, runs C sanitizers, executes pinned interleaved rounds, and prints Markdown table.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (c1 (if (pairp args) (car args) "0"))
+         (c8 (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0-7"))
+         (rounds (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                   (parse-pos (car (cdr (cdr args))) "rounds") 3))
+         (repo (sh/cwd))
+         (pin (sh/which "taskset"))
+         (lim (sh/which "timeout"))
+         (gcc (executable "ALIEN_CC" "gcc")))
+    (cond
+      ((null repo) (error "cannot determine repository root"))
+      ((null pin) (progn (print "[SKIP] pinned benchmark: taskset not found") 1))
+      ((null lim) (progn (print "[SKIP] bounded benchmark: timeout not found") 1))
+      (t
+       (sh/with-temp-dir "ann-bench" (lambda ((tmp str)) -> i64
+         (let* ((dir (sh/path-join tmp "data"))
+                (_mk (checked repo nil (list "mkdir" "-p" dir)))
+                (arms (build-arms repo tmp))
+                (a-cmd (arm-cmd (car arms)))
+                (_gen (checked repo nil (append a-cmd (list "gen" dir))))
+                (_san (verify-c-sanitizers repo tmp dir))
+                (p1 (list lim "180" pin "-c" c1))
+                (p8 (list lim "180" pin "-c" c8))
+                (e1 (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1")
+                          (cons "MKL_NUM_THREADS" "1") (cons "GOMAXPROCS" "1")))
+                (e8 (list (cons "OPENBLAS_NUM_THREADS" "8") (cons "OMP_NUM_THREADS" "8")
+                          (cons "MKL_NUM_THREADS" "8") (cons "GOMAXPROCS" "8"))))
+           (uptime-line repo "start")
+           (print (cat "Pinned CPU1=" c1 " CPU8=" c8 ", " (str rounds) " interleaved rounds; median ms"))
+           (print "")
+           (let* ((hr (rounds-hnsw repo p1 e1 arms dir rounds (map) (map) (map)))
+                  (pq (rounds-one repo p1 e1 arms "pq" dir rounds "" (map)))
+                  (e1r (rounds-one repo p1 e1 arms "exact1c" dir rounds "" (map)))
+                  (e8r (rounds-one repo p8 e8 arms "exact8c" dir rounds (cdr e1r) (map))))
+             (print "| Workload | Alien | C (-O3) | Rust | Go | Node V8 | Python/NumPy | Check |")
+             (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+             (print (cat "| HNSW build (10k x 128d, M=16, efC=128) | " (string-join (row-cells (at hr 0) arms) " | ") " | recall>=0.96 |"))
+             (print (cat "| HNSW query (1,000 top-10, efS=64) | " (string-join (row-cells (at hr 1) arms) " | ") " | " (string-join (rec-cells (at hr 2) arms) "/") " |"))
+             (print (cat "| PQ-16 ADC scan (50k x 128d, 200 queries) | " (string-join (row-cells (car pq) arms) " | ") " | chk=" (cdr pq) " |"))
+             (print (cat "| Exact L2 top-10 (10k x 128d, 200q, 1c) | " (string-join (row-cells (car e1r) arms) " | ") " | chk=" (cdr e1r) " |"))
+             (print (cat "| Exact L2 top-10 (10k x 128d, 200q, 8c) | " (string-join (row-cells (car e8r) arms) " | ") " | chk=" (cdr e8r) " |"))
+             (print "")
+             (uptime-line repo "end")
+             0))))))))

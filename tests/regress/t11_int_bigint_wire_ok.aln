@@ -1,0 +1,28 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T11 integration wire B: a BigInt literal outside the 61-bit fixnum range infers the exact `int`
+;; in Pass A as well as in the generic checker, so it flows through `int` parameters, returns, typed
+;; lambdas, struct fields, `(or int str)` members, `(? int)` nullables and an `(impl (Ord int) ...)`
+;; method without a gradual `any` hop and without an i64 overflow on any backend.
+(struct Big (v int))
+
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord int) (def cmp ((x int) (y int)) -> i64 (if (equal x y) 0 (if (< x y) -1 1))))
+
+(def lit () -> int 1000000000000000000000000)
+
+(def bump ((x int)) -> int (+ x 1))
+
+(def pick ((u (or int str))) -> int (if (stringp u) 0 u))
+
+(def unwrap ((o (? int))) -> int (if (null o) 0 o))
+
+(def main () -> (list int)
+  (let ((f (lambda ((x int)) -> int (* x 2)))
+        (b (make-big 1000000000000000000000000)))
+    (list (bump 1000000000000000000000000)
+          (funcall f 1000000000000000000000000)
+          (big-v b)
+          (pick 1000000000000000000000000)
+          (unwrap 1000000000000000000000000)
+          (cmp (lit) (bump 1000000000000000000000000))
+          (cmp (lit) (lit)))))

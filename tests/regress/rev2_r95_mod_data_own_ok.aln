@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; What R95 still accepts: module flattening writes a module's own declarations as `(data mb/color mb/red (mb/green x))`
+;; and `(struct mb/pt (x i64) (y i64))`; variants under the type's own module prefix are no forgery.
+(module mb
+  (export color red green green-x b-get)
+  (data color red (green x))
+  (struct pt (x i64) (y i64))
+  (def b-get () (list (red-p (red)) (green-x (green 7)) (pt-y (make-pt 1 2)))))
+
+(import mb)
+(def main () (list (b-get) (green-x (green 3))))

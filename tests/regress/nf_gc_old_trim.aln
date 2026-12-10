@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k
+;; Finding #3 (Fix-Neon-CompGC): a major GC runs because old space is full, yet it sized the new old space for that
+;; pre-collection occupancy and kept all of it, so every major GC doubled old space until rt_gc_oom at 4 GiB (a
+;; 128 KiB f32-vec-set chain at --gc-size 65536 died with "Out of memory" in both runtimes). Each phase runs such a
+;; chain with vectors over half the nursery (direct old-space allocations) and bounds the growth of the process peak
+;; RSS (VmHWM, KiB): about 0.4x the bytes allocated before the fix, a few MiB now. Phase 1 runs on the main thread
+;; (the GC64K mode; under the default 32 MiB nursery its vectors stay young), phase 2 in a spawned actor (64 KiB legacy
+;; or 2 MiB portable nursery), so every mode takes the old-space path there.
+;; Decimal digits of s from i, accumulated into acc.
+(def hwm-num (s i acc)
+  (let ((c (char-code (sub s i (+ i 1)))))
+    (if (and (>= c 48) (<= c 57)) (hwm-num s (+ i 1) (+ (* acc 10) (- c 48))) acc)))
+;; Index of the first non-blank (space or tab) byte of s at or after i.
+(def hwm-skip (s i)
+  (let ((c (char-code (sub s i (+ i 1)))))
+    (if (or (= c 32) (= c 9)) (hwm-skip s (+ i 1)) i)))
+;; Process peak RSS in KiB from /proc/self/status (VmHWM), 0 when the field is missing.
+(def hwm-kb () !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmHWM:" 0)))
+    (if (< i 0) 0 (hwm-num s (hwm-skip s (+ i 6)) 0))))
+;; Touch the whole default nursery with short-lived vectors so phase 1 measures old-space growth only.
+(def warm (k acc)
+  (if (<= k 0) acc (warm (- k 1) (+ acc (len (f32-vec-make 4096 (f64 1.0)))))))
+;; The reproducer: every f32-vec-set copies the whole vector.
+(def mk-f32 (v i n)
+  (if (>= i n) v (mk-f32 (f32-vec-set v i (f64 1.5)) (+ i 1) n)))
+;; Run one chain of sets copies of an n-lane vector and summarize the result.
+(def chain (n sets)
+  (let ((v (mk-f32 (f32-vec-make n (f64 0.0)) 0 sets)))
+    (list (len v) (f32-vec-ref v (- sets 1)) (f32-vec-ref v sets))))
+;; Phase 1 (main thread, 134 MB of 128 KiB copies), then phase 2 (actor, 141 MB of 1.1 MB copies).
+(def main () (!fs-ro !actors)
+  (let* ((w (warm 2600 0))
+         (h0 (hwm-kb))
+         (r1 (chain 32768 1024))
+         (h1 (hwm-kb))
+         (me (self))
+         (_p (spawn (lambda () (send me (chain 275000 128))) nil))
+         (r2 (recv))
+         (h2 (hwm-kb)))
+    (list w r1 r2 (< (- h1 h0) 16384) (< (- h2 h1) 24576))))

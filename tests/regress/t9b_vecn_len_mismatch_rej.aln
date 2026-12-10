@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9B Feature 2: two different compile-time lengths are incompatible.
+(def bad ((v (vec i64 4))) -> (vec i64 5) v)
+
+(def main () -> i64 0)

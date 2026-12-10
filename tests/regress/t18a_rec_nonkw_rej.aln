@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 Pillar A: Record pattern keys must be keyword symbols.
+(def f (v) (match v ((record (a x)) x) (_ 0)))
+(def main () (f (map ':a 1)))

@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; AArch64 scaled-address folding across independent loads: element widths 1/4/8 with sign and zero extension,
+;; descending and mirrored indices, stores next to loads, and guarded or rejected negative and past-the-end indices.
+
+;; Sum a[i] * b[n-1-i] so each trip performs two independent indexed loads.
+(def- dot-rev (a b (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (dot-rev a b (fx+ i 1) n (fx+ acc (fx* (at a i) (at b (fx- (fx- n 1) i)))))))
+
+;; Signed 32-bit lanes: negative values must sign-extend after the folded load.
+(def- i32-mix (v (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (i32-mix v (fx+ i 1) n (fx+ (fx* acc 3) (fx- (i32-vec-ref v i) (i32-vec-ref v (fx- (fx- n 1) i)))))))
+
+;; Unsigned bytes: values of 128 and above must zero-extend.
+(def- u8-mix (v (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-mix v (fx+ i 1) n (fxxor (fx+ acc (at v i)) (fxshl (at v (fx- (fx- n 1) i)) (fxand i 7))))))
+
+;; Double lanes read at two indices per trip.
+(def- f64-mix (v (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (f64-mix v (fx+ i 1) n (f64+ (f64* acc 0.5) (f64- (f64-vec-ref v i) (f64-vec-ref v (fx- (fx- n 1) i)))))))
+
+;; Rows of a vector of vectors: the row load feeds the next indexed load.
+(def- grid-sum (m (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (grid-sum m (fx+ i 1) n (fx+ acc (at (at m i) (fxand (fx* i 5) 3))))))
+
+;; Rebuild a packed vector by reading one index and writing a mirrored one.
+(def- mirror (src dst (i i64) (n i64))
+  (if (fx>= i n) dst (mirror src (i64-vec-set dst (fx- (fx- n 1) i) (fx+ (i64-vec-ref src i) (i64-vec-ref dst i))) (fx+ i 1) n)))
+
+;; Bytes of a string read at the front and back of the same trip.
+(def- pal-score (s (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (pal-score s (fx+ i 1) n (if (fx= (byte s i) (byte s (fx- (fx- n 1) i))) (fx+ acc 1) acc))))
+
+;; Report a thunk's outcome tag and value (or message head) for out-of-range indices.
+(def- probe (th) !try
+  (let ((r (xa-try th)))
+    (vec-ref r 0)))
+
+;; Run every access shape.
+(def main () !try
+  (let* ((a (vec 3 -1 4 -1 5 -9 2 6))
+         (b (vec 2 7 -1 8 2 8 -1 8))
+         (w (i32-vec-from-list (list -2147483648 2147483647 -1 0 1 -65536 65535 -7)))
+         (u (u8-vec-from-list (list 0 255 128 127 1 254 129 64)))
+         (f (f64-vec-from-list (list -0.5 1.25 -2.0 3.5 0.0 -0.0 8.0 -16.0)))
+         (h (i64-vec-from-list (list -4611686018427387 1 -2 3 -5 8 -13 21)))
+         (m (vec (vec 1 2 3 4) (vec -1 -2 -3 -4) (vec 10 20 30 40) (vec 7 8 9 10)))
+         (s "abXcdeedcXba"))
+    (list
+      (list (dot-rev a b 0 0 0) (dot-rev a b 0 1 0) (dot-rev a b 0 8 0))
+      (list (i32-mix w 0 0 0) (i32-mix w 0 1 0) (i32-mix w 0 8 0))
+      (list (u8-mix u 0 0 0) (u8-mix u 0 1 0) (u8-mix u 0 8 0))
+      (f64->str (f64-mix f 0 8 0.0))
+      (list (grid-sum m 0 0 0) (grid-sum m 0 4 0))
+      (i64-vec-sum (mirror h (i64-vec-make 8 1) 0 8))
+      (list (pal-score s 0 (len s) 0) (pal-score "ab" 0 2 0))
+      (list (at a -1) (at a -8) (i64-vec-ref h 7) (i32-vec-ref w 0) (at u 7))
+      (list (probe (lambda () (at a 8)))
+            (probe (lambda () (at a -9)))
+            (probe (lambda () (i64-vec-ref h 8)))
+            (probe (lambda () (i32-vec-ref w -1)))
+            (probe (lambda () (at u 8)))
+            (probe (lambda () (byte s (len s))))))))

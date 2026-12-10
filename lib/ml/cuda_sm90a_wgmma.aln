@@ -1,0 +1,492 @@
+;;; lib/ml/cuda_sm90a_wgmma.aln -- Typed in-process FFI client for Hopper sm_90a
+;;; WGMMA + TMA Fused Jagged Attention (P1) and Persistent Grouped GEMM (P1.5)
+;;; over libalien_ml_rt.so (ext/ml/rt_ffi_sm90a_wgmma.h / ext/ml/rt_cuda_sm90a_wgmma.h).
+;;;
+;;; Automatically dispatches sm_90a WGMMA+TMA on Hopper (cc == 9.0 with
+;;; ALIEN_ML_ENABLE_SM90A_WGMMA=1), sm_89 native FP8/BF16 fallback on Ada/Blackwell,
+;;; and sm_80 BF16 / SW OFP8 fallback on Ampere. All calls operate on opaque runtime
+;;; session and tensor handles and are strictly CUDA-Graph capture safe once prepared
+;;; via wgmma-prepare!.
+;;;
+;;; Link programs using this module natively with:
+;;;   build/alien --lib-dir lib --file app.aln --link-exe app \
+;;;     --link-lib alien_ml_rt --link-dir ext/ml/build
+
+(module ml.cuda_sm90a_wgmma
+  (import ml.num :as num)
+  (export WgmmaCtx make-wgmmactx wgmmactx-p wgmmactx-st wgmmactx-sid wgmmactx-owned
+          WgmmaJaggedAttnDesc make-wgmmajaggedattndesc wgmmajaggedattndesc-p
+          wgmmajaggedattndesc-q-h wgmmajaggedattndesc-k-h wgmmajaggedattndesc-v-h
+          wgmmajaggedattndesc-cu-q-h wgmmajaggedattndesc-cu-k-h
+          wgmmajaggedattndesc-out-h wgmmajaggedattndesc-lse-h
+          wgmmajaggedattndesc-b wgmmajaggedattndesc-total-q wgmmajaggedattndesc-total-k
+          wgmmajaggedattndesc-max-q wgmmajaggedattndesc-h wgmmajaggedattndesc-h-kv
+          wgmmajaggedattndesc-head-dim wgmmajaggedattndesc-mode
+          wgmmajaggedattndesc-eff-scale wgmmajaggedattndesc-out-scale
+          WgmmaGroupedGemmDesc make-wgmmagroupedgemmdesc wgmmagroupedgemmdesc-p
+          wgmmagroupedgemmdesc-x-h wgmmagroupedgemmdesc-w-h wgmmagroupedgemmdesc-offsets-h
+          wgmmagroupedgemmdesc-bias-h wgmmagroupedgemmdesc-alpha-h wgmmagroupedgemmdesc-out-h
+          wgmmagroupedgemmdesc-g wgmmagroupedgemmdesc-total-m wgmmagroupedgemmdesc-k
+          wgmmagroupedgemmdesc-n wgmmagroupedgemmdesc-ab-scale
+          wgmmagroupedgemmdesc-out-inv-scale wgmmagroupedgemmdesc-epilogue
+          wgmma-attn-softmax-full wgmma-attn-softmax-causal
+          wgmma-attn-hstu-full wgmma-attn-hstu-causal wgmma-attn-mode-code
+          wgmma-ep-none wgmma-ep-relu wgmma-ep-silu wgmma-ep-gelu wgmma-epilogue-code
+          wgmma-jagged-attn-desc wgmma-grouped-gemm-desc
+          validate-wgmma-jagged-attn-desc validate-wgmma-grouped-gemm-desc
+          wgmma-open wgmma-wrap wgmma-live-p wgmma-close
+          wgmma-upload-bytes wgmma-download-bytes wgmma-free wgmma-stats
+          wgmma-prepare! wgmma-jagged-attn-fwd! wgmma-grouped-gemm!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_sm90a_wgmma.h)
+  ;; ---------------------------------------------------------------------------
+
+  (extern-c c-wgmma-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-wgmma-free "free" ((p c-ptr)) -> void)
+  (extern-c c-wgmma-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c c-wgmma-session-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+  (extern-c c-wgmma-gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+  (extern-c c-wgmma-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c c-wgmma-upload "alien_ml_ffi_upload"
+            ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+  (extern-c c-wgmma-download "alien_ml_ffi_download"
+            ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+  (extern-c c-wgmma-free-tensor "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+  (extern-c c-wgmma-stats "alien_ml_ffi_stats"
+            ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+  (extern-c c-wgmma-prepare "alien_ml_ffi_wgmma_prepare" ((st c-ptr)) -> i32)
+  (extern-c c-wgmma-jagged-attn-fwd "alien_ml_ffi_wgmma_jagged_attn_fwd"
+            ((st c-ptr) (desc c-ptr)) -> i32)
+  (extern-c c-wgmma-grouped-gemm "alien_ml_ffi_wgmma_grouped_gemm"
+            ((st c-ptr) (desc c-ptr)) -> i32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session struct, mode/epilogue constants, and descriptor records
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live in-process runtime session handle with never-reused session id and ownership flag.
+  (struct WgmmaCtx
+    (st i64)
+    (sid i64)
+    (owned bool))
+
+  ;; Typed P1 jagged attention forward descriptor matching RtFfiWgmmaJaggedAttnDesc (0 omits lse-h).
+  (struct WgmmaJaggedAttnDesc
+    (q-h i64)
+    (k-h i64)
+    (v-h i64)
+    (cu-q-h i64)
+    (cu-k-h i64)
+    (out-h i64)
+    (lse-h i64)
+    (b i64)
+    (total-q i64)
+    (total-k i64)
+    (max-q i64)
+    (h i64)
+    (h-kv i64)
+    (head-dim i64)
+    (mode sym)
+    (eff-scale f64)
+    (out-scale f64))
+
+  ;; Typed P1.5 persistent grouped GEMM descriptor matching RtFfiWgmmaGroupedGemmDesc (0 omits bias-h/alpha-h).
+  (struct WgmmaGroupedGemmDesc
+    (x-h i64)
+    (w-h i64)
+    (offsets-h i64)
+    (bias-h i64)
+    (alpha-h i64)
+    (out-h i64)
+    (g i64)
+    (total-m i64)
+    (k i64)
+    (n i64)
+    (ab-scale f64)
+    (out-inv-scale f64)
+    (epilogue sym))
+
+  ;; Mode code for Softmax Full attention (RT_FFI_WGMMA_ATTN_SOFTMAX_FULL).
+  (def wgmma-attn-softmax-full () -> i64 0)
+
+  ;; Mode code for Softmax Bottom-Right Causal attention (RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL).
+  (def wgmma-attn-softmax-causal () -> i64 1)
+
+  ;; Mode code for HSTU SiLU Full attention (RT_FFI_WGMMA_ATTN_HSTU_FULL).
+  (def wgmma-attn-hstu-full () -> i64 2)
+
+  ;; Mode code for HSTU SiLU Bottom-Right Causal attention (RT_FFI_WGMMA_ATTN_HSTU_CAUSAL).
+  (def wgmma-attn-hstu-causal () -> i64 3)
+
+  ;; Maps an attention mode symbol ('softmax_full, 'softmax_causal, 'hstu_full, 'hstu_causal) to its C code, or -1.
+  (def wgmma-attn-mode-code ((mode sym)) -> i64
+    (cond
+      ((eq mode 'softmax_full) 0)
+      ((eq mode 'softmax_causal) 1)
+      ((eq mode 'hstu_full) 2)
+      ((eq mode 'hstu_causal) 3)
+      (t -1)))
+
+  ;; Epilogue code for identity activation (RT_FFI_WGMMA_EP_NONE).
+  (def wgmma-ep-none () -> i64 0)
+
+  ;; Epilogue code for ReLU activation (RT_FFI_WGMMA_EP_RELU).
+  (def wgmma-ep-relu () -> i64 1)
+
+  ;; Epilogue code for SiLU activation (RT_FFI_WGMMA_EP_SILU).
+  (def wgmma-ep-silu () -> i64 2)
+
+  ;; Epilogue code for tanh-approx GELU activation (RT_FFI_WGMMA_EP_GELU).
+  (def wgmma-ep-gelu () -> i64 3)
+
+  ;; Maps an epilogue symbol ('none, 'relu, 'silu, 'gelu) to its C enum code, or -1 if unknown.
+  (def wgmma-epilogue-code ((ep sym)) -> i64
+    (cond
+      ((eq ep 'none) 0)
+      ((eq ep 'relu) 1)
+      ((eq ep 'silu) 2)
+      ((eq ep 'gelu) 3)
+      (t -1)))
+
+  ;; Constructs a WgmmaJaggedAttnDesc record.
+  (def wgmma-jagged-attn-desc ((q-h i64) (k-h i64) (v-h i64) (cu-q-h i64) (cu-k-h i64)
+                               (out-h i64) (lse-h i64)
+                               (b i64) (total-q i64) (total-k i64) (max-q i64)
+                               (h i64) (h-kv i64) (head-dim i64)
+                               (mode sym) (eff-scale f64) (out-scale f64)) -> WgmmaJaggedAttnDesc
+    (make-wgmmajaggedattndesc q-h k-h v-h cu-q-h cu-k-h out-h lse-h
+                              b total-q total-k max-q h h-kv head-dim
+                              mode eff-scale out-scale))
+
+  ;; Constructs a WgmmaGroupedGemmDesc record.
+  (def wgmma-grouped-gemm-desc ((x-h i64) (w-h i64) (offsets-h i64)
+                                (bias-h i64) (alpha-h i64) (out-h i64)
+                                (g i64) (total-m i64) (k i64) (n i64)
+                                (ab-scale f64) (out-inv-scale f64) (epilogue sym)) -> WgmmaGroupedGemmDesc
+    (make-wgmmagroupedgemmdesc x-h w-h offsets-h bias-h alpha-h out-h
+                               g total-m k n ab-scale out-inv-scale epilogue))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure validation helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when x is finite both as f64 and after rounding to IEEE binary32.
+  (def- finite-f32-p ((x f64)) -> bool
+    (and (num/f64-finite-p x) (num/f64-finite-p (num/f32-round x))))
+
+  ;; Checks whether an Alien i64 fits within C signed 32-bit int32_t bounds.
+  (def- i32-range-p ((x i64)) -> bool
+    (and (fx>= x -2147483648) (fx<= x 2147483647)))
+
+  ;; True when head-dim is one of the supported P1 widths (64, 128, 192, 256).
+  (def- valid-head-dim-p ((d i64)) -> bool
+    (or (fx= d 64) (fx= d 128) (fx= d 192) (fx= d 256)))
+
+  ;; Returns t if string s contains an embedded NUL byte.
+  (def- has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (has-nul-byte-loop s (fx+ i 1) n))))
+
+  ;; Maps a dtype symbol to its RT_FFI_* integer code (-1 if unknown).
+  (def- wgmma-dtype-code ((dt sym)) -> i64
+    (let ((s (symbol-to-string dt)))
+      (cond
+        ((equal s "f32") 0)
+        ((equal s "f64") 1)
+        ((equal s "i32") 2)
+        ((equal s "u32") 3)
+        ((equal s "i64") 4)
+        ((equal s "u64") 5)
+        ((equal s "bool") 6)
+        ((equal s "f16") 7)
+        ((equal s "bf16") 8)
+        ((equal s "u8") 9)
+        (t -1))))
+
+  ;; Element byte width of an RT_FFI dtype code (0..9).
+  (def- wgmma-dtype-bytes ((code i64)) -> i64
+    (cond
+      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
+      ((or (fx= code 6) (fx= code 9)) 1)
+      ((or (fx= code 7) (fx= code 8)) 2)
+      (t 4)))
+
+  ;; Validates WgmmaJaggedAttnDesc scalars before crossing FFI; returns (ok . mode-code) or (err . msg).
+  (def validate-wgmma-jagged-attn-desc ((desc WgmmaJaggedAttnDesc)) -> (pair sym any)
+    (let ((mc (wgmma-attn-mode-code (wgmmajaggedattndesc-mode desc)))
+          (b (wgmmajaggedattndesc-b desc))
+          (tq (wgmmajaggedattndesc-total-q desc))
+          (tk (wgmmajaggedattndesc-total-k desc))
+          (mq (wgmmajaggedattndesc-max-q desc))
+          (h (wgmmajaggedattndesc-h desc))
+          (hkv (wgmmajaggedattndesc-h-kv desc))
+          (d (wgmmajaggedattndesc-head-dim desc)))
+      (cond
+        ((fx< mc 0)
+         (cons 'err "wgmma-jagged-attn-fwd!: unknown mode (expected 'softmax_full, 'softmax_causal, 'hstu_full, or 'hstu_causal)"))
+        ((not (valid-head-dim-p d))
+         (cons 'err "wgmma-jagged-attn-fwd!: head-dim must be 64, 128, 192, or 256"))
+        ((or (fx< b 0) (fx< tq 0) (fx< tk 0) (fx< mq 0))
+         (cons 'err "wgmma-jagged-attn-fwd!: b, total-q, total-k, and max-q must be >= 0"))
+        ((or (fx<= h 0) (fx<= hkv 0) (not (fx= (fxmod h hkv) 0)))
+         (cons 'err "wgmma-jagged-attn-fwd!: h and h-kv must be > 0 with h divisible by h-kv"))
+        ((not (finite-f32-p (wgmmajaggedattndesc-eff-scale desc)))
+         (cons 'err "wgmma-jagged-attn-fwd!: eff-scale must be finite in f32"))
+        ((not (finite-f32-p (wgmmajaggedattndesc-out-scale desc)))
+         (cons 'err "wgmma-jagged-attn-fwd!: out-scale must be finite in f32"))
+        (t (cons 'ok mc)))))
+
+  ;; Validates WgmmaGroupedGemmDesc scalars before crossing FFI; returns (ok . epilogue-code) or (err . msg).
+  (def validate-wgmma-grouped-gemm-desc ((desc WgmmaGroupedGemmDesc)) -> (pair sym any)
+    (let ((ep (wgmma-epilogue-code (wgmmagroupedgemmdesc-epilogue desc)))
+          (g (wgmmagroupedgemmdesc-g desc))
+          (tm (wgmmagroupedgemmdesc-total-m desc))
+          (k (wgmmagroupedgemmdesc-k desc))
+          (n (wgmmagroupedgemmdesc-n desc)))
+      (cond
+        ((fx< ep 0)
+         (cons 'err "wgmma-grouped-gemm!: unknown epilogue (expected 'none, 'relu, 'silu, or 'gelu)"))
+        ((or (fx< g 0) (fx< tm 0) (fx< k 0) (fx< n 0))
+         (cons 'err "wgmma-grouped-gemm!: g, total-m, k, and n must be >= 0"))
+        ((not (finite-f32-p (wgmmagroupedgemmdesc-ab-scale desc)))
+         (cons 'err "wgmma-grouped-gemm!: ab-scale must be finite in f32"))
+        ((not (finite-f32-p (wgmmagroupedgemmdesc-out-inv-scale desc)))
+         (cons 'err "wgmma-grouped-gemm!: out-inv-scale must be finite in f32"))
+        (t (cons 'ok ep)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal FFI error and memory helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads this thread's last error string from libalien_ml_rt.so.
+  (def- last-err-str () -> str !ffi
+    (let ((p (c-wgmma-last-error)))
+      (if (fx= p 0)
+        ""
+        (let ((m (ffi-read-cstr p 4096)))
+          (if (stringp m) m "")))))
+
+  ;; Formats a failing C ABI call into an (err . msg) pair.
+  (def- ffi-err ((op str) (rc i64)) -> (pair sym any) !ffi
+    (let ((msg (last-err-str)))
+      (cons 'err (cat op ": " (if (fx> (len msg) 0) msg (cat "rc=" (str rc)))))))
+
+  ;; Copies bytes [i..n) of bs into C buffer buf.
+  (def- write-c-bytes-loop ((buf i64) (bs str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      buf
+      (progn (ffi-write-u8 buf i (byte bs i))
+             (write-c-bytes-loop buf bs (fx+ i 1) n))))
+
+  ;; Writes an Alien byte string into a newly allocated C buffer (returns 0 on OOM).
+  (def- write-c-bytes ((bs str) (n i64)) -> i64 !ffi
+    (let ((buf (c-wgmma-malloc (if (fx> n 0) n 1))))
+      (if (fx= buf 0) 0 (write-c-bytes-loop buf bs 0 n))))
+
+  ;; Reads n bytes from a C buffer into an Alien byte string.
+  (def- read-c-bytes ((buf i64) (n i64)) -> str !ffi
+    (if (fx<= n 0) "" (ffi-read-str buf n)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session lifecycle and tensor I/O helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks whether ctx still refers to a live runtime session with a positive handle and original id.
+  (def wgmma-live-p ((ctx WgmmaCtx)) -> bool !ffi
+    (let ((st (wgmmactx-st ctx))
+          (sid (wgmmactx-sid ctx)))
+      (and (fx> st 0) (fx> sid 0) (fx= (c-wgmma-session-id st) sid))))
+
+  ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
+  (def wgmma-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
+    (cond
+      ((has-nul-byte-loop backend 0 (len backend)) (cons 'err "wgmma-open: backend contains NUL byte"))
+      ((not (i32-range-p device-id)) (cons 'err "wgmma-open: device-id out of i32 range"))
+      ((not (i32-range-p threads)) (cons 'err "wgmma-open: threads out of i32 range"))
+      (t
+       (let ((st (c-wgmma-gpu-create backend device-id threads)))
+         (if (fx<= st 0)
+           (ffi-err "wgmma-open" -12)
+           (let ((sid (c-wgmma-session-id st)))
+             (if (fx<= sid 0)
+               (cons 'err "wgmma-open: invalid session id")
+               (cons 'ok (make-wgmmactx st sid t)))))))))
+
+  ;; Wraps an existing borrowed RtFfiState* without taking ownership on close.
+  (def wgmma-wrap ((st i64)) -> (pair sym any) !ffi
+    (if (fx<= st 0)
+      (cons 'err "wgmma-wrap: invalid session handle")
+      (let ((sid (c-wgmma-session-id st)))
+        (if (fx<= sid 0)
+          (cons 'err "wgmma-wrap: session handle is not live")
+          (cons 'ok (make-wgmmactx st sid nil))))))
+
+  ;; Destroys an owned session; leaves a borrowed session intact.
+  (def wgmma-close ((ctx WgmmaCtx)) -> (pair sym any) !ffi
+    (cond
+      ((not (wgmmactx-owned ctx)) (cons 'ok nil))
+      ((not (wgmma-live-p ctx)) (cons 'ok nil))
+      (t
+       (let ((rc (c-wgmma-destroy (wgmmactx-st ctx))))
+         (if (fx= rc 0) (cons 'ok nil) (ffi-err "wgmma-close" rc))))))
+
+  ;; Uploads raw little-endian tensor bytes of dtype and numel, returning (ok . handle).
+  (def wgmma-upload-bytes ((ctx WgmmaCtx) (dtype sym) (bs str) (numel i64)) -> (pair sym any) !ffi
+    (let* ((dc (wgmma-dtype-code dtype))
+           (eb (if (fx>= dc 0) (wgmma-dtype-bytes dc) 0))
+           (nbytes (len bs)))
+      (cond
+        ((not (wgmma-live-p ctx)) (cons 'err "wgmma-upload-bytes: session is closed"))
+        ((fx< dc 0) (cons 'err (cat "wgmma-upload-bytes: unknown dtype " (symbol-to-string dtype))))
+        ((fx< numel 0) (cons 'err "wgmma-upload-bytes: negative numel"))
+        ((or (not (fx= (fxmod nbytes eb) 0)) (not (fx= (fx/ nbytes eb) numel)))
+         (cons 'err "wgmma-upload-bytes: byte length mismatch"))
+        (t
+         (let* ((src (if (fx> nbytes 0) (write-c-bytes bs nbytes) 0))
+                (out-h (c-wgmma-malloc 8))
+                (res (cond
+                       ((and (fx> nbytes 0) (fx= src 0))
+                        (cons 'err "wgmma-upload-bytes: host buffer allocation failed"))
+                       ((fx= out-h 0)
+                        (cons 'err "wgmma-upload-bytes: out-handle allocation failed"))
+                       (t
+                        (let ((rc (c-wgmma-upload (wgmmactx-st ctx) dc src numel out-h)))
+                          (if (fx= rc 0)
+                            (cons 'ok (ffi-read-i64 out-h 0))
+                            (ffi-err "wgmma-upload-bytes" rc)))))))
+           (if (not (fx= src 0)) (c-wgmma-free src) nil)
+           (if (not (fx= out-h 0)) (c-wgmma-free out-h) nil)
+           res)))))
+
+  ;; Downloads exactly nbytes of raw little-endian bytes from tensor handle h.
+  (def wgmma-download-bytes ((ctx WgmmaCtx) (h i64) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((not (wgmma-live-p ctx)) (cons 'err "wgmma-download-bytes: session is closed"))
+      ((fx< nbytes 0) (cons 'err "wgmma-download-bytes: negative nbytes"))
+      (t
+       (let* ((dst (c-wgmma-malloc (if (fx> nbytes 0) nbytes 1)))
+              (out-n (c-wgmma-malloc 8))
+              (res (cond
+                     ((or (fx= dst 0) (fx= out-n 0))
+                      (cons 'err "wgmma-download-bytes: buffer allocation failed"))
+                     (t
+                      (let ((rc (c-wgmma-download (wgmmactx-st ctx) h dst nbytes out-n)))
+                        (if (fx= rc 0)
+                          (let ((got (ffi-read-i64 out-n 0)))
+                            (if (fx= got nbytes)
+                              (cons 'ok (read-c-bytes dst got))
+                              (cons 'err "wgmma-download-bytes: byte count mismatch")))
+                          (ffi-err "wgmma-download-bytes" rc)))))))
+         (if (not (fx= dst 0)) (c-wgmma-free dst) nil)
+         (if (not (fx= out-n 0)) (c-wgmma-free out-n) nil)
+         res))))
+
+  ;; Frees tensor handle h via alien_ml_ffi_free.
+  (def wgmma-free ((ctx WgmmaCtx) (h i64)) -> (pair sym any) !ffi
+    (if (not (wgmma-live-p ctx))
+      (cons 'err "wgmma-free: session is closed")
+      (let ((rc (c-wgmma-free-tensor (wgmmactx-st ctx) h)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "wgmma-free" rc)))))
+
+  ;; Returns (ok . (list active-handles active-bytes active-blobs)) for ctx.
+  (def wgmma-stats ((ctx WgmmaCtx)) -> (pair sym any) !ffi
+    (if (not (wgmma-live-p ctx))
+      (cons 'err "wgmma-stats: session is closed")
+      (let* ((cell (c-wgmma-malloc 24))
+             (res (if (fx= cell 0)
+                    (cons 'err "wgmma-stats: buffer allocation failed")
+                    (let ((rc (c-wgmma-stats (wgmmactx-st ctx) cell (fx+ cell 8) (fx+ cell 16))))
+                      (if (fx= rc 0)
+                        (cons 'ok (list (ffi-read-i64 cell 0) (ffi-read-i64 cell 8) (ffi-read-i64 cell 16)))
+                        (ffi-err "wgmma-stats" rc))))))
+        (if (not (fx= cell 0)) (c-wgmma-free cell) nil)
+        res)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; P1 Jagged Attention Forward & P1.5 Persistent Grouped GEMM Operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pre-loads CUDA sm_90a/sm_89/sm_80 WGMMA PTX modules before CUDA Graph capture.
+  (def wgmma-prepare! ((ctx WgmmaCtx)) -> (pair sym any) !ffi
+    (if (not (wgmma-live-p ctx))
+      (cons 'err "wgmma-prepare!: session is closed")
+      (let ((rc (c-wgmma-prepare (wgmmactx-st ctx))))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "wgmma-prepare!" rc)))))
+
+  ;; Serializes WgmmaJaggedAttnDesc into a 128-byte RtFfiWgmmaJaggedAttnDesc buffer.
+  (def- pack-jagged-attn-desc! ((buf i64) (desc WgmmaJaggedAttnDesc) (mc i64)) -> i64 !ffi
+    (ffi-write-i64 buf 0 (wgmmajaggedattndesc-q-h desc))
+    (ffi-write-i64 buf 8 (wgmmajaggedattndesc-k-h desc))
+    (ffi-write-i64 buf 16 (wgmmajaggedattndesc-v-h desc))
+    (ffi-write-i64 buf 24 (wgmmajaggedattndesc-cu-q-h desc))
+    (ffi-write-i64 buf 32 (wgmmajaggedattndesc-cu-k-h desc))
+    (ffi-write-i64 buf 40 (wgmmajaggedattndesc-out-h desc))
+    (ffi-write-i64 buf 48 (wgmmajaggedattndesc-lse-h desc))
+    (ffi-write-i64 buf 56 (wgmmajaggedattndesc-b desc))
+    (ffi-write-i64 buf 64 (wgmmajaggedattndesc-total-q desc))
+    (ffi-write-i64 buf 72 (wgmmajaggedattndesc-total-k desc))
+    (ffi-write-i64 buf 80 (wgmmajaggedattndesc-max-q desc))
+    (ffi-write-i64 buf 88 (wgmmajaggedattndesc-h desc))
+    (ffi-write-i64 buf 96 (wgmmajaggedattndesc-h-kv desc))
+    (ffi-write-i32 buf 104 (wgmmajaggedattndesc-head-dim desc))
+    (ffi-write-i32 buf 108 mc)
+    (ffi-write-f32 buf 112 (wgmmajaggedattndesc-eff-scale desc))
+    (ffi-write-f32 buf 116 (wgmmajaggedattndesc-out-scale desc))
+    (ffi-write-i32 buf 120 0)
+    (ffi-write-i32 buf 124 0)
+    buf)
+
+  ;; Runs P1 Fused Jagged Attention Forward (D in {64, 128, 192, 256}, BF16/E4M3, Softmax/HSTU, GQA).
+  (def wgmma-jagged-attn-fwd! ((ctx WgmmaCtx) (desc WgmmaJaggedAttnDesc)) -> (pair sym any) !ffi
+    (let ((vr (validate-wgmma-jagged-attn-desc desc)))
+      (cond
+        ((not (wgmma-live-p ctx)) (cons 'err "wgmma-jagged-attn-fwd!: session is closed"))
+        ((eq (car vr) 'err) vr)
+        (t
+         (let* ((buf (c-wgmma-malloc 128))
+                (res (if (fx= buf 0)
+                       (cons 'err "wgmma-jagged-attn-fwd!: descriptor allocation failed")
+                       (progn
+                         (pack-jagged-attn-desc! buf desc (cdr vr))
+                         (let ((rc (c-wgmma-jagged-attn-fwd (wgmmactx-st ctx) buf)))
+                           (if (fx= rc 0) (cons 'ok t) (ffi-err "wgmma-jagged-attn-fwd!" rc)))))))
+           (if (not (fx= buf 0)) (c-wgmma-free buf) nil)
+           res)))))
+
+  ;; Serializes WgmmaGroupedGemmDesc into a 96-byte RtFfiWgmmaGroupedGemmDesc buffer.
+  (def- pack-grouped-gemm-desc! ((buf i64) (desc WgmmaGroupedGemmDesc) (ep i64)) -> i64 !ffi
+    (ffi-write-i64 buf 0 (wgmmagroupedgemmdesc-x-h desc))
+    (ffi-write-i64 buf 8 (wgmmagroupedgemmdesc-w-h desc))
+    (ffi-write-i64 buf 16 (wgmmagroupedgemmdesc-offsets-h desc))
+    (ffi-write-i64 buf 24 (wgmmagroupedgemmdesc-bias-h desc))
+    (ffi-write-i64 buf 32 (wgmmagroupedgemmdesc-alpha-h desc))
+    (ffi-write-i64 buf 40 (wgmmagroupedgemmdesc-out-h desc))
+    (ffi-write-i64 buf 48 (wgmmagroupedgemmdesc-g desc))
+    (ffi-write-i64 buf 56 (wgmmagroupedgemmdesc-total-m desc))
+    (ffi-write-i64 buf 64 (wgmmagroupedgemmdesc-k desc))
+    (ffi-write-i64 buf 72 (wgmmagroupedgemmdesc-n desc))
+    (ffi-write-f32 buf 80 (wgmmagroupedgemmdesc-ab-scale desc))
+    (ffi-write-f32 buf 84 (wgmmagroupedgemmdesc-out-inv-scale desc))
+    (ffi-write-i32 buf 88 ep)
+    (ffi-write-i32 buf 92 0)
+    buf)
+
+  ;; Runs P1.5 Persistent Grouped FP8/BF16 GEMM (MoE experts & jagged BMM with dynamic offsets).
+  (def wgmma-grouped-gemm! ((ctx WgmmaCtx) (desc WgmmaGroupedGemmDesc)) -> (pair sym any) !ffi
+    (let ((vr (validate-wgmma-grouped-gemm-desc desc)))
+      (cond
+        ((not (wgmma-live-p ctx)) (cons 'err "wgmma-grouped-gemm!: session is closed"))
+        ((eq (car vr) 'err) vr)
+        (t
+         (let* ((buf (c-wgmma-malloc 96))
+                (res (if (fx= buf 0)
+                       (cons 'err "wgmma-grouped-gemm!: descriptor allocation failed")
+                       (progn
+                         (pack-grouped-gemm-desc! buf desc (cdr vr))
+                         (let ((rc (c-wgmma-grouped-gemm (wgmmactx-st ctx) buf)))
+                           (if (fx= rc 0) (cons 'ok t) (ffi-err "wgmma-grouped-gemm!" rc)))))))
+           (if (not (fx= buf 0)) (c-wgmma-free buf) nil)
+           res))))))

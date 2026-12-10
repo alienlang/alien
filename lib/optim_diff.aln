@@ -1,0 +1,206 @@
+;;; Strong-Wolfe L-BFGS (flat ring buffer) and Polak-Ribiere+ nonlinear conjugate gradient.
+(module optim_diff
+  (import result :as res)
+  (import stats_num :as n)
+  (export Evaluation make-evaluation Solution make-solution solution-x solution-value solution-iterations
+    lbfgs-minimize cg-minimize)
+
+  ;; Couples a value with an analytic gradient evaluated at the same point.
+  (struct Evaluation (value f64) (gradient f64-vec))
+
+  ;; Captures the final parameters and successful iteration count.
+  (struct Solution (x f64-vec) (value f64) (iterations i64))
+
+  ;; Stores a line-search point with its cached objective and directional derivative.
+  (struct Step (alpha f64) (x f64-vec) (eval Evaluation) (derivative f64) (valid bool))
+
+  (type Objective (fn (f64-vec) Evaluation))
+
+  ;; Rejects nonfinite trial coordinates before invoking a domain-sensitive callback.
+  (def- finite-lanes? ((v f64-vec) (i i64) (size i64)) -> bool
+    (if (fx= i size) t
+      (let ((x (f64-vec-ref v i)))
+        (and (f64= (f64- x x) 0.0) (finite-lanes? v (fx+ i 1) size)))))
+
+  ;; A finite AVX2 lane sum certifies every lane is finite (any NaN or Inf yields a non-finite sum).
+  ;; Overflow on huge finite inputs falls back to the scalar lane check.
+  (def- finite-trial? ((v f64-vec)) -> bool
+    (let ((size (f64-vec-len v)))
+      (if (fx>= size 16)
+        (let ((q (f64-vec-sum v)))
+          (or (f64= (f64- q q) 0.0) (finite-lanes? v 0 size)))
+        (finite-lanes? v 0 size))))
+
+  ;; Checks callback output before any directional derivative or convergence comparison uses it.
+  (def- valid-eval? ((e Evaluation) (d i64)) -> bool
+    (let ((v (evaluation-value e)) (g (evaluation-gradient e)))
+      (and (f64= (f64- v v) 0.0) (fx= d (f64-vec-len g)) (finite-trial? g))))
+
+  ;; Checks one gradient lane against [-tol, tol].
+  (defmacro lane-ok (g i tol lo)
+    `(let ((_x (f64-vec-ref ,g ,i))) (not (or (f64> _x ,tol) (f64< _x ,lo)))))
+
+  ;; Tests the infinity norm against the tolerance 4-wide, exiting at the first unconverged lane.
+  (def- within-gradient? ((g f64-vec) (i i64) (size i64) (tol f64) (lo f64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) size)
+       (and (lane-ok g i tol lo) (lane-ok g (fx+ i 1) tol lo)
+            (lane-ok g (fx+ i 2) tol lo) (lane-ok g (fx+ i 3) tol lo)
+            (within-gradient? g (fx+ i 4) size tol lo)))
+      ((fx= i size) t)
+      (t (and (lane-ok g i tol lo) (within-gradient? g (fx+ i 1) size tol lo)))))
+
+  ;; Checks the common budget, initial vector and convergence threshold.
+  (def- initial? ((x f64-vec) (tol f64) (limit i64)) -> bool
+    (and (n/finite? tol) (f64> tol 0.0) (fx> limit 0) (fx> (f64-vec-len x) 0) (n/finite-vector? x)))
+
+  ;; Evaluates one trial; a finite dot(dir, g) certifies every lane of g is finite without a second scan.
+  (def- trial ((f Objective) (x f64-vec) (dir f64-vec) (alpha f64)) -> Step
+    (let* ((xx (f64-vec-axpy alpha dir x)) (valid (finite-trial? xx))
+           (e (if valid (f xx) (make-evaluation (f64/ 0.0 0.0) x)))
+           (fv (evaluation-value e)) (g (evaluation-gradient e))
+           (ok0 (and valid (f64= (f64- fv fv) 0.0) (fx= (f64-vec-len x) (f64-vec-len g))))
+           (der (if ok0 (f64-vec-dot dir g) 0.0)))
+      (make-step alpha xx e der (and ok0 (f64= (f64- der der) 0.0)))))
+
+  ;; Rejects insufficient decrease (Armijo), including trials outside the finite domain.
+  (def- armijo? ((s Step) (f0 f64) (d0 f64)) -> bool
+    (and (step-valid s)
+      (not (f64> (evaluation-value (step-eval s)) (f64+ f0 (f64* 0.0001 (f64* (step-alpha s) d0)))))))
+
+  ;; Zooms a Wolfe bracket by bisection. The lo point always satisfies Armijo.
+  (def- zoom ((f Objective) (x0 f64-vec) (dir f64-vec) (f0 f64) (d0 f64) (lo Step) (hi Step)
+              (c2 f64) (left i64)) -> (res/Option Step)
+    (let* ((l (step-alpha lo)) (h (step-alpha hi)) (alpha (f64+ l (f64* 0.5 (f64- h l)))))
+      (if (or (fx<= left 0) (f64= alpha l) (f64= alpha h)) (res/None)
+        (let* ((s (trial f x0 dir alpha)) (next (fx- left 1)))
+          (cond
+            ((or (not (armijo? s f0 d0)) (not (f64< (evaluation-value (step-eval s)) (evaluation-value (step-eval lo)))))
+             (zoom f x0 dir f0 d0 lo s c2 next))
+            ((let ((d (step-derivative s))) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) (f64* (f64- 0.0 c2) d0))))
+             (res/Some s))
+            (t (let ((hi2 (if (eq (f64< (step-derivative s) 0.0) (f64< h l)) lo hi)))
+                 (zoom f x0 dir f0 d0 s hi2 c2 next))))))))
+
+  ;; Expands until strong Wolfe is met or a pair of trials bracket such a step.
+  (def- expand ((f Objective) (x0 f64-vec) (dir f64-vec) (f0 f64) (d0 f64)
+                (prev Step) (alpha f64) (c2 f64) (left i64)) -> (res/Option Step)
+    (if (fx<= left 0) (res/None)
+      (let ((s (trial f x0 dir alpha)))
+        (cond
+          ((or (not (armijo? s f0 d0))
+               (and (f64> (step-alpha prev) 0.0)
+                    (not (f64< (evaluation-value (step-eval s)) (evaluation-value (step-eval prev))))))
+           (zoom f x0 dir f0 d0 prev s c2 64))
+          ((let ((d (step-derivative s))) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) (f64* (f64- 0.0 c2) d0))))
+           (res/Some s))
+          ((not (f64< (step-derivative s) 0.0)) (zoom f x0 dir f0 d0 s prev c2 64))
+          (t (expand f x0 dir f0 d0 s (f64* 2.0 alpha) c2 (fx- left 1)))))))
+
+  ;; Starts a strong-Wolfe search only when the supplied direction is a descent direction.
+  (def- line-search ((f Objective) (x f64-vec) (e Evaluation) (dir f64-vec) (c2 f64)) -> (res/Option Step)
+    (let ((deriv (f64-vec-dot dir (evaluation-gradient e))))
+      (if (and (f64= (f64- deriv deriv) 0.0) (f64< deriv 0.0))
+        (let ((f0 (evaluation-value e)))
+          (expand f x dir f0 deriv (make-step 0.0 x e deriv t) 1.0 c2 48))
+        (res/None))))
+
+  ;; Second L-BFGS two-loop pass (oldest to newest) using direct ring index and precomputed 1/sy.
+  (def- two-loop-2 ((s-ring (vec f64-vec)) (y-ring (vec f64-vec)) (inv-sy f64-vec) (alphas f64-vec)
+                    (q !f64-vec) (idx i64) (mem i64) (k i64)) -> f64-vec
+    (if (fx< k 0) q
+      (let* ((b (f64* (f64-vec-dot (at y-ring idx) q) (f64-vec-ref inv-sy idx)))
+             ((q1 !f64-vec) (f64-vec-axpy (f64- (f64-vec-ref alphas k) b) (at s-ring idx) q))
+             (n0 (fx+ idx 1)) (nidx (if (fx= n0 mem) 0 n0)))
+        (two-loop-2 s-ring y-ring inv-sy alphas q1 nidx mem (fx- k 1)))))
+
+  ;; First L-BFGS two-loop pass (newest to oldest) using AVX2 f64-vec-scale at the turnaround.
+  (def- two-loop-1 ((s-ring (vec f64-vec)) (y-ring (vec f64-vec)) (inv-sy f64-vec) (alphas !f64-vec)
+                    (q !f64-vec) (idx i64) (mem i64) (k i64) (cnt i64) (scale f64)) -> f64-vec
+    (if (fx= k cnt)
+      (let* ((n0 (fx+ idx 1)) (start (if (fx= n0 mem) 0 n0))
+             ((qs !f64-vec) (f64-vec-scale q scale)))
+        (two-loop-2 s-ring y-ring inv-sy alphas qs start mem (fx- cnt 1)))
+      (let* ((a (f64* (f64-vec-dot (at s-ring idx) q) (f64-vec-ref inv-sy idx)))
+             ((q1 !f64-vec) (f64-vec-axpy (f64- 0.0 a) (at y-ring idx) q))
+             (pidx (if (fx= idx 0) (fx- mem 1) (fx- idx 1))))
+        (two-loop-1 s-ring y-ring inv-sy (f64-vec-set alphas k a) q1 pidx mem (fx+ k 1) cnt scale))))
+
+  ;; Computes the L-BFGS search direction from the flat ring buffer with zero history list copies.
+  (def- direction ((g f64-vec) (s-ring (vec f64-vec)) (y-ring (vec f64-vec)) (inv-sy f64-vec)
+                   (head i64) (mem i64) (cnt i64) (scale f64)) -> f64-vec
+    (let (((q !f64-vec) (f64-vec-scale g -1.0)))
+      (if (fx= cnt 0) q
+        (let ((start (if (fx= head 0) (fx- mem 1) (fx- head 1))))
+          (two-loop-1 s-ring y-ring inv-sy (f64-vec-make cnt 0.0) q start mem 0 cnt scale)))))
+
+  ;; Runs L-BFGS using flat ring buffers and resets history to steepest descent on a failed step.
+  (def- lbfgs-loop ((f Objective) (x f64-vec) (e Evaluation)
+                    (s-ring (vec f64-vec)) (y-ring (vec f64-vec)) (inv-sy f64-vec)
+                    (head i64) (mem i64) (cnt i64) (scale f64) (tol f64) (ntol f64) (i i64) (limit i64))
+                    -> (res/Result Solution str)
+    (let ((g (evaluation-gradient e)))
+      (cond
+        ((within-gradient? g 0 (f64-vec-len g) tol ntol) (res/Ok (make-solution x (evaluation-value e) i)))
+        ((fx>= i limit) (res/Err "L-BFGS: iteration limit"))
+        (t (let ((dir (direction g s-ring y-ring inv-sy head mem cnt scale)))
+             (match (line-search f x e dir 0.9)
+               ((res/None)
+                (if (fx= cnt 0) (res/Err "L-BFGS: strong Wolfe line search failed")
+                  (lbfgs-loop f x e s-ring y-ring inv-sy 0 mem 0 1.0 tol ntol i limit)))
+               ((res/Some s)
+                (let* ((xx (step-x s)) (ee (step-eval s))
+                       (dx (f64-vec-axpy -1.0 x xx))
+                       (dy (f64-vec-axpy -1.0 g (evaluation-gradient ee)))
+                       (sy (f64-vec-dot dx dy)) (yy (f64-vec-dot dy dy)) (ni (fx+ i 1)))
+                  (if (and (f64> sy 0.0) (f64> yy 0.0) (f64= (f64- sy sy) 0.0) (f64= (f64- yy yy) 0.0))
+                    (let ((nscale (f64/ sy yy)) (isy (f64/ 1.0 sy)))
+                      (if (and (f64= (f64- nscale nscale) 0.0) (f64= (f64- isy isy) 0.0))
+                        (let* ((nh0 (fx+ head 1)) (nhead (if (fx= nh0 mem) 0 nh0))
+                               (ncnt (if (fx< cnt mem) (fx+ cnt 1) mem)))
+                          (lbfgs-loop f xx ee (put s-ring head dx) (put y-ring head dy)
+                            (f64-vec-set inv-sy head isy) nhead mem ncnt nscale tol ntol ni limit))
+                        (lbfgs-loop f xx ee s-ring y-ring inv-sy head mem cnt scale tol ntol ni limit)))
+                    (lbfgs-loop f xx ee s-ring y-ring inv-sy head mem cnt scale tol ntol ni limit))))))))))
+
+  ;; Minimizes a differentiable function with limited-memory inverse-Hessian updates.
+  (def lbfgs-minimize ((f Objective) (x f64-vec) (memory i64) (tol f64) (limit i64)) -> (res/Result Solution str)
+    (if (not (and (initial? x tol limit) (fx> memory 0) (fx<= memory 128)))
+      (res/Err "L-BFGS: invalid initial point, tolerance, budget or history size")
+      (let ((e (f x)))
+        (if (valid-eval? e (f64-vec-len x))
+          (let ((empty (f64-vec-make 0 0.0)))
+            (lbfgs-loop f x e (vec-make memory empty) (vec-make memory empty) (f64-vec-make memory 0.0)
+              0 memory 0 1.0 tol (f64- 0.0 tol) 0 limit))
+          (res/Err "L-BFGS: invalid initial objective or gradient")))))
+
+  ;; Gets the next Polak-Ribiere+ direction with periodic and non-descent restarts.
+  (def- pr-direction ((prev f64-vec) (next f64-vec) (dir f64-vec) (i i64)) -> f64-vec
+    (let* ((neg (f64-vec-scale next -1.0))
+           (den (f64-vec-dot prev prev)))
+      (if (or (fx= (fxmod i (f64-vec-len next)) 0) (not (f64> den 0.0)) (not (n/finite? den))) neg
+        (let* ((dy (f64-vec-axpy -1.0 prev next)) (b (f64/ (f64-vec-dot next dy) den))
+               (d (if (and (n/finite? b) (f64> b 0.0)) (f64-vec-axpy b dir neg) neg)))
+          (if (f64< (f64-vec-dot d next) 0.0) d neg)))))
+
+  ;; Iterates nonlinear conjugate gradient and retries a failed search with steepest descent.
+  (def- cg-loop ((f Objective) (x f64-vec) (e Evaluation) (dir f64-vec) (tol f64)
+                  (i i64) (limit i64) (restarted bool)) -> (res/Result Solution str)
+    (let ((g (evaluation-gradient e)))
+      (cond
+        ((within-gradient? g 0 (f64-vec-len g) tol (f64- 0.0 tol)) (res/Ok (make-solution x (evaluation-value e) i)))
+        ((fx>= i limit) (res/Err "conjugate gradient: iteration limit"))
+        (t (match (line-search f x e dir 0.4)
+             ((res/None) (if restarted (res/Err "conjugate gradient: strong Wolfe line search failed")
+                           (cg-loop f x e (f64-vec-scale g -1.0) tol i limit t)))
+             ((res/Some s)
+              (let* ((next (step-eval s)) (j (fx+ i 1)))
+                (cg-loop f (step-x s) next (pr-direction g (evaluation-gradient next) dir j) tol j limit nil))))))))
+
+  ;; Minimizes a differentiable function without an accumulated inverse-Hessian model.
+  (def cg-minimize ((f Objective) (x f64-vec) (tol f64) (limit i64)) -> (res/Result Solution str)
+    (if (not (initial? x tol limit)) (res/Err "conjugate gradient: invalid initial point, tolerance or budget")
+      (let ((e (f x)))
+        (if (valid-eval? e (f64-vec-len x))
+          (cg-loop f x e (f64-vec-scale (evaluation-gradient e) -1.0) tol 0 limit t)
+          (res/Err "conjugate gradient: invalid initial objective or gradient"))))))

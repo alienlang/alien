@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: a return-only trait parameter nothing determines is a compile-time error (no unique-impl fallback).
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(def main () -> i64 (progn (convert 1) 0))

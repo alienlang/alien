@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R21: `nil` only marks a closed union nullable, so a union of nothing but `nil` (here nested) names no
+;; type; the compiler and alien-eval reject it with the message alien-lean already uses.
+(def f ((x (or nil (or nil nil)))) -> i64 0)
+
+(def main () -> i64 (f nil))

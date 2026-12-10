@@ -1,0 +1,289 @@
+#!/usr/bin/env alien-run
+;;; Build the isolated x86-64 benchmark guest and embed it in a standalone Linux VMM.
+;;; Usage: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --check-mir WORKDIR [VERIFIER]
+(import elf :as elf)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
+(def- k4-outputs () -> (list str)
+  (list "kvm_emit.aln" "kvm_emit" "kvm_leaves_x64.mir" "kvm_leaves_a64.mir" "kvm_leaves.elf"
+        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o"
+        "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm-density"))
+
+;; Exact sorted inventory of the 9 Verified-MIR K4 leaves emitted for both x86-64 and AArch64.
+(def- expected-leaves () -> (list str)
+  (list "cap_check" "cap_mint" "cap_revoke_slot" "k4_alloc_page" "k4_obj_rebind" "k4_write_pte"
+        "obj_get_epoch" "obj_init" "obj_revoke_all"))
+
+;; Unlink regular files and dangling symlinks across all build outputs, attempting every entry even if one fails.
+(def- rm-stale ((work str) (names (list str)) (ok bool)) -> bool (!fs-ro !fs !io)
+  (if (null names) ok
+    (let* ((path (cat work "/" (car names)))
+           (removed (or (null (sys-lstat path)) (eq (sys-unlink path) t))))
+      (if (not removed) (print-err (cat "FAIL: cannot remove stale build output " path)))
+      (rm-stale work (cdr names) (and ok removed)))))
+
+;; Check a fixed proper-list length without trusting arbitrary parsed S-expressions.
+(def- list-size-p ((value any) (n i64)) -> bool
+  (if (fx= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (fx- n 1)))))
+
+;; Extract sorted unique function names from parsed MIR dump entries, rejecting wrong prefixes or duplicates.
+(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (s/sort-strings acc))
+    ((not (pairp entries)) nil)
+    (t
+     (let ((entry (car entries)))
+       (if (and (pairp entry) (stringp (car entry)) (s/starts-with (car entry) prefix))
+         (let ((name (sub (car entry) (len prefix) (len (car entry)))))
+           (if (or (equal name "") (member name acc)) nil
+             (mir-names (cdr entries) prefix (cons name acc))))
+         nil)))))
+
+;; Parse a single MIR dump file and return its sorted function names, or nil on malformed structure.
+(def- dump-names ((path str) (x64 bool)) -> (list str) !fs-ro
+  (if (not (sh/file-p path)) nil
+    (let* ((parsed (try-parse-lisp (read-file path)))
+           (forms (at parsed 1))
+           (form (if (pairp forms) (car forms) nil)))
+      (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
+               (if x64 (eq (car form) 'xa-air-mir-dump) (member (car form) '(xa-air-a64-mir-dump xa-air-a64-mir-dump-v2)))
+               (list-size-p form 5))
+        (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
+        nil))))
+
+;; Collect trimmed lines starting with `prefix` and strip the prefix from each hit.
+(def- wrapper-fields ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (wrapper-fields (cdr lines) prefix
+        (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
+
+;; Collect symbol names in declaration order from a parsed (name . offset) leaf map alist.
+(def- map-keys-list ((entries (list pair)) (acc (list str))) -> (list str)
+  (if (null entries) (reverse acc) (map-keys-list (cdr entries) (cons (car (car entries)) acc))))
+
+;; Look up an exact symbol offset in the parsed kvm_leaves.elf.map alist, or -1 if absent.
+(def- map-lookup ((entries (list pair)) (sym str)) -> i64
+  (cond
+    ((null entries) -1)
+    ((equal (car (car entries)) sym) (cdr (car entries)))
+    (t (map-lookup (cdr entries) sym))))
+
+;; Parse kvm_leaves.elf.map lines requiring unique, strictly increasing in-blob offsets.
+(def- parse-leaf-map-loop ((lines (list str)) (blob-sz i64) (prev-off i64) (acc (list pair))) -> (list pair)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-leaf-map-loop (cdr lines) blob-sz prev-off acc)
+        (let* ((parts (s/split-ws ln))
+               (name (if (fx= (length parts) 2) (car parts) ""))
+               (off (if (fx= (length parts) 2) (s/parse-uint (cadr parts)) nil)))
+          (if (and (fx> (len name) 0) off (fx> off prev-off) (fx< off blob-sz))
+            (parse-leaf-map-loop (cdr lines) blob-sz off (cons (cons name off) acc))
+            nil))))))
+
+;; Validate kvm_leaves.elf.map holds the exact 9 expected K4 leaves with strictly increasing offsets.
+(def- parse-leaf-map ((text str) (blob-sz i64) (mir-syms (list str))) -> (list pair)
+  (let* ((entries (parse-leaf-map-loop (s/split-lines text) blob-sz 0 nil))
+         (names (s/sort-strings (map-keys-list entries nil))))
+    (if (and (fx= (length entries) 9) (equal names mir-syms)) entries nil)))
+
+;; Reconstruct exact `.globl`/`.type`/`.set` stanzas verifying map parity and strictly increasing offsets.
+(def- wrapper-stanzas ((syms (list str)) (lines (list str)) (lmap (list pair)) (blob-sz i64) (prev-off i64) (acc str)) -> (? str)
+  (if (null syms) acc
+    (let* ((sym (car syms))
+           (pfx (cat ".set " sym ", .Lk4_typed_blob + "))
+           (offs (wrapper-fields lines pfx nil))
+           (off (if (fx= (length offs) 1) (s/parse-uint (car offs)) nil))
+           (moff (map-lookup lmap sym)))
+      (if (and off (fx> off prev-off) (fx< off blob-sz) (fx= off moff))
+        (wrapper-stanzas (cdr syms) lines lmap blob-sz off
+          (cat acc ".globl " sym "\n.type " sym ", @function\n" pfx (str off) "\n"))
+        nil))))
+
+;; Verify kvm_leaves.S matches kvm_leaves.elf.map, 9/9 leaf exports, and strictly increasing in-blob offsets.
+(def- wrapper-valid-p ((wrapper str) (map-text str) (blob-sz i64) (mir-syms (list str))) -> bool
+  (let* ((lmap (parse-leaf-map map-text blob-sz mir-syms))
+         (lines (s/split-lines wrapper))
+         (globl-syms (wrapper-fields lines ".globl " nil))
+         (global-syms (wrapper-fields lines ".global " nil)))
+    (if (or (null lmap) (not (null global-syms)) (not (fx= (length globl-syms) 9))
+            (not (equal (s/sort-strings globl-syms) mir-syms))
+            (not (equal globl-syms (map-keys-list lmap nil))))
+      nil
+      (let ((body (wrapper-stanzas globl-syms lines lmap blob-sz 0 "")))
+        (and body
+             (equal wrapper
+               (cat ".section .k4_typed,\"ax\",@progbits\n.p2align 5\n.Lk4_typed_blob:\n"
+                    ".incbin \"kvm_leaves.elf\"\n" body
+                    ".section .note.GNU-stack,\"\",@progbits\n")))))))
+
+;; Run alien-ir-verify --strict-unpriv on one dump and require exact 9/9 leaf PASS.
+(def- verify-dump ((verifier str) (path str) (label str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (out (s/trim (cat (at r 1) (at r 2)))))
+    (if (and (fx= (at r 0) 0) (s/contains out "IR-VERIFY PASS")
+             (s/contains out " mir_fns=9 mir_insts="))
+      ""
+      (cat label " --strict-unpriv did not pass 9/9 leaves: rc=" (str (at r 0)) " " out))))
+
+;; Enforce fail-closed 9/9 x86-64 and 9/9 AArch64 --strict-unpriv MIR verification and `.globl`/map parity.
+(def- mir-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
+  (let* ((xp (cat work "/kvm_leaves_x64.mir"))
+         (ap (cat work "/kvm_leaves_a64.mir"))
+         (wp (cat work "/kvm_leaves.S"))
+         (mp (cat work "/kvm_leaves.elf.map"))
+         (ep (cat work "/kvm_leaves.elf"))
+         (want (expected-leaves))
+         (xs (dump-names xp t))
+         (as (dump-names ap nil)))
+    (cond
+      ((not (and (fx> (len verifier) 0) (sh/exec-p verifier)))
+       (print-err (cat "FAIL: MIR gate: executable verifier not found: " verifier)) nil)
+      ((or (null xs) (null as))
+       (print-err "FAIL: MIR gate: missing or malformed x86-64 or AArch64 MIR dump") nil)
+      ((not (and (equal xs want) (equal as want)))
+       (print-err "FAIL: MIR gate: x86-64 and AArch64 MIR dumps do not hold the exact 9 K4 leaves") nil)
+      ((not (and (sh/file-p wp) (sh/file-p mp) (sh/file-p ep) (fx> (sh/file-size ep) 0)
+                 (wrapper-valid-p (read-file wp) (read-file mp) (sh/file-size ep) want)))
+       (print-err "FAIL: MIR gate: kvm_leaves.S wrapper export parity or leaf-map offset mismatch") nil)
+      (t
+       (let ((vx (verify-dump verifier xp "K4 leaves x86-64")))
+         (if (fx> (len vx) 0)
+           (progn (print-err (cat "FAIL: MIR gate: " vx)) nil)
+           (let ((va (verify-dump verifier ap "K4 leaves AArch64")))
+             (if (fx> (len va) 0)
+               (progn (print-err (cat "FAIL: MIR gate: " va)) nil)
+               (progn (print "MIR-GATE PASS x64=9/9 a64=9/9 exports=9/9 parity=ok") t)))))))))
+
+;; Verify strict ELF64 PHDR and 4 KiB page-level W^X invariants on kvm_guest.elf before host embedding.
+(def- check-guest-phdrs ((phdrs (vec elf/ElfPhdr)) (i i64) (rx-lo int) (rx-hi int) (rw-lo int) (rw-hi int) (rx-n i64) (rw-n i64)) -> bool !io
+  (if (fx>= i (len phdrs))
+    (if (and (fx= rx-n 1) (fx= rw-n 1) (> rx-hi 65536) (or (<= rx-hi rw-lo) (<= rw-hi rx-lo)))
+      t
+      (progn (print-err "FAIL: K4 guest ELF must have 1 RX and 1 RW PT_LOAD with non-overlapping 4 KiB pages") nil))
+    (let* ((ph (at phdrs i)) (ty (elf/elfphdr-type ph)) (fl (elf/elfphdr-flags ph))
+           (va (elf/elfphdr-vaddr ph)) (pa (elf/elfphdr-paddr ph)) (off (elf/elfphdr-offset ph))
+           (fsz (elf/elfphdr-filesz ph)) (msz (elf/elfphdr-memsz ph)) (al (elf/elfphdr-align ph)))
+      (if (not (fx= ty 1))
+        (check-guest-phdrs phdrs (fx+ i 1) rx-lo rx-hi rw-lo rw-hi rx-n rw-n)
+        (let* ((p0 (and (>= va 65536) (= pa va) (>= off 0) (> msz 0) (<= fsz msz)))
+               (p-al (and (>= al 4096) (fixnump al) (fx= (fxand al (fx- al 1)) 0) (= (mod off al) (mod va al))))
+               (pg-lo (* (/ va 4096) 4096))
+               (pg-hi (* (/ (+ (+ va msz) 4095) 4096) 4096)))
+          (cond
+            ((not p0) (print-err "FAIL: K4 guest ELF PT_LOAD has invalid address, filesz or memsz") nil)
+            ((not p-al) (print-err "FAIL: K4 guest ELF PT_LOAD violates p_align power-of-two/congruence") nil)
+            ((and (fx= fl 5) (= va 65536))
+             (check-guest-phdrs phdrs (fx+ i 1) pg-lo pg-hi rw-lo rw-hi (fx+ rx-n 1) rw-n))
+            ((fx= fl 6)
+             (check-guest-phdrs phdrs (fx+ i 1) rx-lo rx-hi pg-lo pg-hi rx-n (fx+ rw-n 1)))
+            (t (print-err (cat "FAIL: K4 guest ELF PT_LOAD has forbidden W+X, entry, or unknown flags: " (str fl))) nil)))))))
+
+;; Parse and validate kvm_guest.elf before objcopy extracts layout metadata and host embedding links it.
+(def- verify-guest-elf ((elf-path str)) -> bool (!fs-ro !io)
+  (match (elf/elf-parse (read-file elf-path))
+    ((r/Err e) (print-err (cat "FAIL: K4 guest ELF parse failed: " e)) nil)
+    ((r/Ok ef)
+     (let ((eh (elf/elffile-ehdr ef)))
+       (if (not (and (fx= (elf/elfehdr-class eh) 2) (fx= (elf/elfehdr-data eh) 1)
+                     (fx= (elf/elfehdr-type eh) 2) (fx= (elf/elfehdr-machine eh) 62)
+                     (= (elf/elfehdr-entry eh) 65536)))
+         (progn (print-err "FAIL: K4 guest ELF header mismatch (expected ELF64 x86-64 ET_EXEC entry 0x10000)") nil)
+         (check-guest-phdrs (elf/elffile-phdrs ef) 0 0 0 0 0 0 0))))))
+
+;; Compile and link within scratch so the assembler resolves only scratch-local incbin paths.
+(def- run-ok ((work str) (argv (list str))) -> bool (!fs-ro !exec !io)
+  (let* ((timeout (sh/sys-which "timeout"))
+         (vars (list (cons "TMPDIR" work) (cons "ALIEN_NO_MACRO_CACHE" "1")))
+         (r (if timeout (sh/exec-in-dir work vars (append (list timeout "-k" "2" "120") argv) nil)
+              (vec 127 "" "timeout not found"))))
+    (if (fx= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: KVM build command failed: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Run a command in scratch and require an exact trimmed stdout match.
+(def- run-expect ((work str) (argv (list str)) (want str)) -> bool (!fs-ro !exec !io)
+  (let* ((timeout (sh/sys-which "timeout"))
+         (vars (list (cons "TMPDIR" work) (cons "ALIEN_NO_MACRO_CACHE" "1")))
+         (r (if timeout (sh/exec-in-dir work vars (append (list timeout "-k" "2" "120") argv) nil)
+              (vec 127 "" "timeout not found"))))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
+      (progn (print-err (cat "FAIL: unexpected emitter output: " (at r 1) (at r 2))) nil))))
+
+;; Preserve guest ABI invariants: no host runtime, TLS, red zone or vector state is available.
+(def- guest-flags () -> (list str)
+  '("-m64" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pie" "-fno-unwind-tables"
+    "-fno-asynchronous-unwind-tables" "-fno-jump-tables" "-fcf-protection=none" "-mno-red-zone"
+    "-mgeneral-regs-only" "-Wall" "-Wextra" "-Werror"))
+
+;; Emit verified Typed Alien-S K4 leaves and enforce the 9/9 x86-64 and 9/9 AArch64 MIR gate.
+(def- emitter ((work str) (compiler str) (verifier str) (src str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((combined (bytes-concat
+                    (list (read-file "src/xa_compiler_all.aln") "\n"
+                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                          (read-file (cat src "/kvm_leaves.aln")) "\n"))))
+    (write-file (cat work "/kvm_emit.aln") combined)
+    (and (run-ok work (list compiler "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" "kvm_emit.aln" "--out-elf" "kvm_emit"))
+         (run-expect work (list (cat work "/kvm_emit") "--call" "xa-k4-emit-leaves" "--args" "()") "\"ok\"")
+         (mir-gate work verifier))))
+
+;; Link a freestanding guest with the generated leaves, check ELF64 PHDR W^X, and extract layout metadata.
+(def- guest ((work str) (src str) (gcc str) (ld str) (objcopy str)) -> bool (!fs-ro !exec !io)
+  (let ((flags (cons gcc (guest-flags))))
+    (and (run-ok work (append flags (list "-c" (cat src "/kvm_guest.S") "-o" "kvm_guest_start.o")))
+         (run-ok work (append flags (list "-c" (cat src "/kvm_guest.c") "-o" "kvm_guest_c.o")))
+         (run-ok work (append flags '("-c" "kvm_leaves.S" "-o" "kvm_leaves.o")))
+         (run-ok work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T"
+                            (cat src "/kvm_guest.ld") "-o" "kvm_guest.elf"
+                            "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o"))
+         (verify-guest-elf (cat work "/kvm_guest.elf"))
+         (run-ok work (list objcopy "-O" "binary" "--only-section=.k4_layout"
+                            "--set-section-flags" ".k4_layout=alloc,load,contents"
+                            "kvm_guest.elf" "kvm_layout.bin")))))
+
+;; Bundle the validated guest ELF64 and linker layout metadata in host .rodata with zero extra runtime files.
+(def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
+  (write-file (cat work "/kvm_embedded_guest.S")
+    (cat ".section .rodata.kvm_guest,\"a\",@progbits\n.balign 16\n"
+         ".globl k4_guest_elf_start, k4_guest_elf_end, k4_guest_layout, k4_guest_layout_end\n"
+         "k4_guest_elf_start:\n.incbin \"kvm_guest.elf\"\nk4_guest_elf_end:\n"
+         ".balign 8\nk4_guest_layout:\n.incbin \"kvm_layout.bin\"\nk4_guest_layout_end:\n"
+         ".section .note.GNU-stack,\"\",@progbits\n"))
+  (run-ok work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-I" src
+                     (cat src "/kvm_host.c") "kvm_embedded_guest.S" "-o" "kvm-density")))
+
+;; Resolve a work directory argument to an absolute path.
+(def- abs-work ((path str)) -> str !fs-ro
+  (if (s/starts-with path "/") path (cat (sys-getcwd) "/" path)))
+
+;; Build cleanly after removing stale outputs; unlink every partial artifact if any step fails.
+(def- build-clean ((work str)) -> i64 (!fs-ro !fs !exec !io)
+  (let ((gcc (sh/which "gcc")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy"))
+        (compiler (sh/realpath-existing "./build/alien-compiler"))
+        (verifier (sh/realpath-existing "./build/alien-ir-verify"))
+        (src (sh/realpath-existing "bench/alien_os/density")))
+    (cond
+      ((not (rm-stale work (k4-outputs) t)) 1)
+      ((not (and gcc ld objcopy src compiler (sh/exec-p compiler)))
+       (print-err "[SKIP] KVM build: gcc, ld, objcopy or alien-compiler not found") 2)
+      ((not (and verifier (sh/exec-p verifier)))
+       (print-err "FAIL: MIR gate: K4 KVM build requires executable ./build/alien-ir-verify") 1)
+      ((and (emitter work compiler verifier src) (guest work src gcc ld objcopy) (host work src gcc)) 0)
+      (t (rm-stale work (k4-outputs) t) 1))))
+
+;; Dispatch either gate-only `--check-mir WORKDIR [VERIFIER]` or a full gated scratch build.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv))) (n (length args)))
+    (cond
+      ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
+       (let ((v (if (fx= n 3) (nth 2 args) (or (sh/realpath-existing "./build/alien-ir-verify") ""))))
+         (if (mir-gate (abs-work (cadr args)) v) 0 1)))
+      ((not (and (fx= n 1) (s/starts-with (car args) "/") (not (equal (car args) "/")) (sh/dir-p (car args))))
+       (print-err "usage from repo root: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --check-mir WORKDIR [VERIFIER]") 2)
+      (t (build-clean (car args))))))

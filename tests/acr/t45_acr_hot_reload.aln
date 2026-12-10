@@ -1,0 +1,1387 @@
+;;; tests/acr/t45_acr_hot_reload.aln -- Hot code reloading (acr_reload) verification suite
+;;; Tests live v1 -> v2 -> v3 migration under concurrent traffic, failed/throwing/timeout
+;;; code-change rollback, post-upgrade canary crash rollback, canary & atomic fleet upgrades,
+;;; real XAO7/XAO1 artifact validation (valid + tampered/truncated/bad-SHA-256/wrong-arch),
+;;; explicit downgrade, and chronological audit history; plus Wave-3 hardening regressions: payloads at
+;;; the wire depth limit, unconfirmed fleet decisions, v2-only canary requests, duplicate fleet pids,
+;;; linker-aligned XAO1 parsing and XAO7 internal framing, fleet-abort rollback hooks, zero-timeout
+;;; calls, partial fleet starts, and a live idle-CPU check.
+
+(import result :as res)
+(import acr_reload :as reload)
+(import acr_supervisor :as sup)
+
+;; Abort with diagnostic message when cond-ok is false.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok
+    t
+    (error (cat "t45 FAIL: " label))))
+
+;; Unwrap an optional value or abort with label.
+(def- (require-some a) ((label str) (val (? a))) -> a
+  (if (null val)
+    (error (cat "t45 FAIL (nil): " label))
+    val))
+
+;; Unwrap a Result Ok value or abort with label and error reason.
+(def- (require-ok a) ((label str) (r (res/Result a str))) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "t45 FAIL (" label "): " e)))))
+
+;; Assert that a Result is Err and return its error message.
+(def- (require-err a) ((label str) (r (res/Result a str))) -> str
+  (match r
+    ((res/Ok _) (error (cat "t45 FAIL (expected Err): " label)))
+    ((res/Err e) e)))
+
+;; ============================================================================
+;; Versioned Application State ADT & Behavior Modules (v1, v2, v3 + fault specs)
+;; ============================================================================
+
+;; Multi-version application state ADT enabling --strict-types schema evolution.
+(data AppState
+  (StateV1 (count i64) (seq i64))
+  (StateV2 (count i64) (total i64) (seq i64))
+  (StateV3 (count i64) (total i64) (tag str) (seq i64)))
+
+;; Typed server and registry aliases for this test suite.
+(type AppSrv (reload/ReloadSrvPid AppState str str str str))
+(type AppReg (reload/ReloadRegPid AppState str str str str))
+(type AppSpec (reload/VersionSpec AppState str str str str))
+
+;; Reply message sent by concurrent client worker actors back to the coordinator.
+(data ClientDone
+  (ClientSummary (id i64) (ok-count i64) (drop-count i64) (saw-v1 bool)
+                 (saw-v2 bool) (saw-v3 bool)))
+
+;; Pure busy-work helper used to simulate slow migrations without effectful timers.
+(def- pure-spin ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (pure-spin (fx- n 1) (fx+ acc (fxand n 7)))))
+
+;; V1 call handler: increments count and seq, replies "v1:<count>:<seq>".
+(def- v1-call ((st AppState) (req str)) -> (pair AppState str)
+  (match st
+    ((StateV1 c s)
+     (cond
+       ((equal req "inc")
+        (let ((c2 (fx+ c 1)) (s2 (fx+ s 1)))
+          (cons (StateV1 c2 s2) (cat "v1:" (str c2) ":" (str s2)))))
+       ((equal req "boom")
+        (cons st (cat "v1:safe:" (str c))))
+       ((equal req "get")
+        (cons st (cat "v1:get:" (str c) ":" (str s))))
+       (t (cons st "v1:unknown"))))
+    (_ (error "v1-call: unexpected state variant"))))
+
+;; V1 cast handler: adds 10 to count on "add10".
+(def- v1-cast ((st AppState) (msg str)) -> AppState
+  (match st
+    ((StateV1 c s)
+     (if (equal msg "add10") (StateV1 (fx+ c 10) (fx+ s 1)) st))
+    (_ st)))
+
+;; V1 code-change: supports identity init and explicit downgrade from StateV2 or StateV3.
+(def- v1-code-change ((_old-vsn sym) (st AppState) (_extra str)) -> (res/Result AppState str)
+  (match st
+    ((StateV1 _ _) (res/Ok st))
+    ((StateV2 c _tot s) (res/Ok (StateV1 c s)))
+    ((StateV3 c _tot _tag s) (res/Ok (StateV1 c s)))))
+
+;; V2 call handler: increments count by 1 and total by 10, replies "v2:<count>:<total>:<seq>".
+(def- v2-call ((st AppState) (req str)) -> (pair AppState str)
+  (match st
+    ((StateV2 c tot s)
+     (cond
+       ((equal req "inc")
+        (let ((c2 (fx+ c 1)) (t2 (fx+ tot 10)) (s2 (fx+ s 1)))
+          (cons (StateV2 c2 t2 s2) (cat "v2:" (str c2) ":" (str t2) ":" (str s2)))))
+       ((equal req "get")
+        (cons st (cat "v2:get:" (str c) ":" (str tot) ":" (str s))))
+       (t (cons st "v2:unknown"))))
+    (_ (error "v2-call: unexpected state variant"))))
+
+;; V2 cast handler: adds 10 to count and 100 to total on "add10".
+(def- v2-cast ((st AppState) (msg str)) -> AppState
+  (match st
+    ((StateV2 c tot s)
+     (if (equal msg "add10") (StateV2 (fx+ c 10) (fx+ tot 100) (fx+ s 1)) st))
+    (_ st)))
+
+;; V2 code-change: runs brief pure work so concurrent callers queue mid-upgrade, then migrates schema.
+(def- v2-code-change ((_old-vsn sym) (st AppState) (_extra str)) -> (res/Result AppState str)
+  (let ((_w (pure-spin 200000 0)))
+    (match st
+      ((StateV1 c s) (res/Ok (StateV2 c (fx* c 10) s)))
+      ((StateV2 _ _ _) (res/Ok st))
+      ((StateV3 c tot _tag s) (res/Ok (StateV2 c tot s))))))
+
+;; V2 health check: verifies total == count * 10 invariant.
+(def- v2-health ((st AppState)) -> (res/Result bool str)
+  (match st
+    ((StateV2 c tot _) (res/Ok (fx= tot (fx* c 10))))
+    (_ (res/Err "expected StateV2"))))
+
+;; V3 call handler: adds string tag to replies "v3:<tag>:<count>:<total>:<seq>".
+(def- v3-call ((st AppState) (req str)) -> (pair AppState str)
+  (match st
+    ((StateV3 c tot tag s)
+     (cond
+       ((equal req "inc")
+        (let ((c2 (fx+ c 1)) (t2 (fx+ tot 10)) (s2 (fx+ s 1)))
+          (cons (StateV3 c2 t2 tag s2)
+                (cat "v3:" tag ":" (str c2) ":" (str t2) ":" (str s2)))))
+       ((equal req "get")
+        (cons st (cat "v3:get:" tag ":" (str c) ":" (str tot) ":" (str s))))
+       (t (cons st "v3:unknown"))))
+    (_ (error "v3-call: unexpected state variant"))))
+
+;; V3 cast handler: adds 10 to count and 100 to total on "add10".
+(def- v3-cast ((st AppState) (msg str)) -> AppState
+  (match st
+    ((StateV3 c tot tag s)
+     (if (equal msg "add10") (StateV3 (fx+ c 10) (fx+ tot 100) tag (fx+ s 1)) st))
+    (_ st)))
+
+;; V3 code-change: runs brief pure work and attaches extra as the V3 tag field.
+(def- v3-code-change ((_old-vsn sym) (st AppState) (extra str)) -> (res/Result AppState str)
+  (let ((_w (pure-spin 200000 0)))
+    (match st
+      ((StateV2 c tot s) (res/Ok (StateV3 c tot extra s)))
+      ((StateV1 c s) (res/Ok (StateV3 c (fx* c 10) extra s)))
+      ((StateV3 _ _ _ _) (res/Ok st)))))
+
+;; Faulty code-change returning Err after brief pure work.
+(def- bad-err-code-change ((_old-vsn sym) (_st AppState) (_extra str)) -> (res/Result AppState str)
+  (let ((_w (pure-spin 200000 0)))
+    (res/Err "schema-incompatible")))
+
+;; Faulty code-change throwing an uncaught exception.
+(def- bad-throw-code-change ((_old-vsn sym) (_st AppState) (_extra str)) -> (res/Result AppState str)
+  (error "migration-panic"))
+
+;; Faulty code-change that spins past the upgrade timeout (preempted and killed by ACR).
+(def- bad-timeout-code-change ((_old-vsn sym) (st AppState) (_extra str)) -> (res/Result AppState str)
+  (let ((_w (pure-spin 1000000000 0)))
+    (res/Ok st)))
+
+;; Failing health check returning Err.
+(def- bad-health-check ((_st AppState)) -> (res/Result bool str)
+  (res/Err "post-upgrade-probe-failed"))
+
+;; Canary-crashing V2 call handler: crashes on "boom" to trigger automatic supervisor rollback.
+(def- canary-crash-call ((st AppState) (req str)) -> (pair AppState str)
+  (if (equal req "boom")
+    (error "v2-canary-runtime-crash")
+    (v2-call st req)))
+
+;; Convert CURRENT live v2 state during rollback, preserving canary writes.
+(def- canary-rollback-hook ((_failed-vsn sym) (_old-vsn sym) (live AppState)) -> AppState
+  (match live
+    ((StateV2 c _ s) (StateV1 c (fx+ s 100)))
+    (_ (error "expected live v2 state"))))
+
+;; Regression: the exported spec accessors stay pure, so a pure helper can read the version, metadata and
+;; artifact record of a spec at any callback effect without declaring that effect itself.
+(def- (spec-label !e) ((spec (reload/VersionSpecE AppState str str str str !e))) -> str
+  (cat (str (reload/versionspec-version spec)) "@" (get-or (reload/versionspec-metadata spec) 'release "?")
+       (if (null (reload/versionspec-xao-info spec)) ":no-xao" ":xao")))
+
+;; Regression: reading a legacy (!dyn) VersionSpec needs no !dyn either, as it did not before the !e port.
+(def- legacy-version ((spec AppSpec)) -> sym
+  (reload/versionspec-version spec))
+
+;; Read a value back through a map so it is gradual any, making a call through it dynamic (!dyn) like a
+;; gradually typed behavior callback's.
+(def- (gradual a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+;; Build the standard set of version specs and register them in reg.
+(def- register-all-specs ((reg AppReg)) -> bool (!io !actors !try !dyn)
+  (let* (((empty-meta (map sym str)) (map))
+         (m1 (put empty-meta 'release "1.0.0"))
+         (m2 (put empty-meta 'release "2.0.0"))
+         (m3 (put empty-meta 'release "3.0.0"))
+         (s-v1 (reload/make-version-spec 'v1 v1-call v1-cast v1-code-change nil nil m1))
+         (s-v2 (reload/make-version-spec 'v2 v2-call v2-cast v2-code-change nil v2-health m2))
+         (s-v3 (reload/make-version-spec 'v3 v3-call v3-cast v3-code-change nil nil m3))
+         (s-err (reload/make-version-spec 'v2-err v2-call v2-cast bad-err-code-change nil nil m2))
+         (s-thr (reload/make-version-spec 'v2-throw v2-call v2-cast bad-throw-code-change nil nil m2))
+         (s-tmo (reload/make-version-spec 'v2-timeout v2-call v2-cast bad-timeout-code-change nil nil m2))
+         (s-bhc (reload/make-version-spec 'v2-badhc v2-call v2-cast v2-code-change nil bad-health-check m2))
+         (s-cc (reload/make-version-spec 'v2-canary-crash canary-crash-call v2-cast v2-code-change nil v2-health m2))
+         (s-cc-hook (reload/make-version-spec 'v2-canary-hook canary-crash-call v2-cast v2-code-change
+                                              canary-rollback-hook v2-health m2)))
+    (assert-ok "pure spec accessors at the callbacks' effect" (equal (spec-label s-v1) "v1@1.0.0:no-xao"))
+    (assert-ok "pure spec accessors on a legacy !dyn VersionSpec"
+               (eq (legacy-version (reload/make-version-spec 'v1-gradual
+                                     (lambda ((st AppState) (q str)) -> (pair AppState str)
+                                       (funcall (gradual v1-call) st q))
+                                     (lambda ((st AppState) (k str)) -> AppState (funcall (gradual v1-cast) st k))
+                                     (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
+                                       (funcall (gradual v1-code-change) v st x))
+                                     nil nil m1))
+                   'v1-gradual))
+    (require-ok "reg-v1" (reload/reload-register-version reg s-v1))
+    (require-ok "reg-v2" (reload/reload-register-version reg s-v2))
+    (require-ok "reg-v3" (reload/reload-register-version reg s-v3))
+    (require-ok "reg-v2-err" (reload/reload-register-version reg s-err))
+    (require-ok "reg-v2-throw" (reload/reload-register-version reg s-thr))
+    (require-ok "reg-v2-timeout" (reload/reload-register-version reg s-tmo))
+    (require-ok "reg-v2-badhc" (reload/reload-register-version reg s-bhc))
+    (require-ok "reg-v2-canary-crash" (reload/reload-register-version reg s-cc))
+    (require-ok "reg-v2-canary-hook" (reload/reload-register-version reg s-cc-hook))
+    t))
+
+;; ============================================================================
+;; Phase 1: Live v1 -> v2 -> v3 Under Continuous Concurrent Client Traffic
+;; ============================================================================
+
+;; Run n sequential "inc" calls against srv and track version transitions and drops.
+(def- client-loop ((srv AppSrv) (i i64) (n i64) (ok-c i64) (drop-c i64)
+                   (s1 bool) (s2 bool) (s3 bool)) -> ClientDone (!io !actors !try)
+  (if (fx>= i n)
+    (ClientSummary 0 ok-c drop-c s1 s2 s3)
+    (let ((r (reload/reload-call srv "inc" 5000)))
+      (if (null r)
+        (client-loop srv (fx+ i 1) n ok-c (fx+ drop-c 1) s1 s2 s3)
+        (let ((is1 (and (fx>= (len r) 3) (string-eq-at r 0 "v1:")))
+              (is2 (and (fx>= (len r) 3) (string-eq-at r 0 "v2:")))
+              (is3 (and (fx>= (len r) 3) (string-eq-at r 0 "v3:"))))
+          (recv-match ((:after 1) t))
+          (client-loop srv (fx+ i 1) n (fx+ ok-c 1) drop-c
+                       (or s1 is1) (or s2 is2) (or s3 is3)))))))
+
+;; Collect ClientDone summaries from n spawned client actors.
+(def- collect-clients ((rem i64) (ok-acc i64) (drop-acc i64)) -> (pair i64 i64) !actors
+  (if (fx<= rem 0)
+    (cons ok-acc drop-acc)
+    (recv-match
+      ((ClientSummary _ okc dropc _ _ _)
+       (collect-clients (fx- rem 1) (fx+ ok-acc okc) (fx+ drop-acc dropc)))
+      ((:after 15000) (cons ok-acc (fx+ drop-acc 999))))))
+
+;; Spawn k concurrent client actors each issuing per-client "inc" calls.
+(def- spawn-clients ((srv AppSrv) (parent (pid ClientDone)) (id i64) (k i64)
+                     (per-client i64)) -> bool (!io !actors !try)
+  (if (fx>= id k)
+    t
+    (progn
+      (spawn
+        (lambda ()
+          (let ((sum (client-loop srv 0 per-client 0 0 nil nil nil)))
+            (send parent sum))
+          'done)
+        nil)
+      (spawn-clients srv parent (fx+ id 1) k per-client))))
+
+;; Verify zero-drop live v1 -> v2 -> v3 migration under 4 concurrent clients + suspend/resume FIFO.
+(def- run-phase-1-live-migration ((reg AppReg)) -> bool (!io !actors !try)
+  (let* ((srv (require-ok "p1-start" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+         ((me (pid ClientDone)) (self)))
+    ;; Spawn 4 clients x 40 calls = 160 total calls while upgrading v1 -> v2 -> v3 mid-flight.
+    (spawn-clients srv me 0 4 40)
+    (recv-match ((:after 15) t))
+    (assert-ok "p1-up-v2" (eq (require-ok "up-v2" (reload/reload-upgrade srv 'v2 "" 5000 0)) 'v2))
+    (recv-match ((:after 20) t))
+    (assert-ok "p1-up-v3" (eq (require-ok "up-v3" (reload/reload-upgrade srv 'v3 "prod" 5000 0)) 'v3))
+    (let ((res-pair (collect-clients 4 0 0)))
+      (assert-ok "p1-zero-drops" (fx= (cdr res-pair) 0))
+      (assert-ok "p1-all-160-ok" (fx= (car res-pair) 160)))
+    (let ((final-get (require-some "p1-get" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p1-state-continuous" (equal final-get "v3:get:prod:160:1600:160")))
+    ;; Verify explicit suspend + queued cast/call + resume drains in exact FIFO order.
+    (assert-ok "p1-suspend" (reload/reload-suspend srv 5000))
+    (let ((st-susp (require-some "p1-st-susp" (reload/reload-status srv 5000))))
+      (assert-ok "p1-is-suspended" (reload/reloadstatus-suspended st-susp)))
+    (reload/reload-cast srv "add10")
+    (recv-match ((:after 15) t))
+    (let ((st-q (require-some "p1-st-q" (reload/reload-status srv 5000))))
+      (assert-ok "p1-queued-1" (fx= (reload/reloadstatus-queued-count st-q) 1)))
+    (assert-ok "p1-resume" (reload/reload-resume srv 5000))
+    (let ((after-res (require-some "p1-after-res" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p1-fifo-drained" (equal after-res "v3:get:prod:170:1700:161")))
+    (assert-ok "p1-stop" (reload/reload-server-stop srv 5000))
+    t))
+
+;; ============================================================================
+;; Phase 2: Failed, Throwing, Timeout code-change & Bad Health-Check Rollback
+;; ============================================================================
+
+;; Verify automatic rollback on Err, exception, timeout, and health-check failure with 0 drops.
+(def- run-phase-2-code-change-rollbacks ((reg AppReg)) -> bool (!io !actors !try)
+  (let* ((srv (require-ok "p2-start" (reload/reload-server-start reg 'v1 (StateV1 7 7))))
+         ((me (pid ClientDone)) (self)))
+    ;; 1. Err-returning code-change while 2 concurrent clients call srv
+    (spawn-clients srv me 0 2 10)
+    (let ((err1 (require-err "p2-err-cc" (reload/reload-upgrade srv 'v2-err "" 5000 0))))
+      (assert-ok "p2-err-msg" (equal err1 "schema-incompatible")))
+    (let ((cc-res (collect-clients 2 0 0)))
+      (assert-ok "p2-err-zero-drops" (fx= (cdr cc-res) 0))
+      (assert-ok "p2-err-20-ok" (fx= (car cc-res) 20)))
+    (let ((st1 (require-some "p2-st1" (reload/reload-status srv 5000)))
+          (g1 (require-some "p2-g1" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p2-still-v1-after-err" (eq (reload/reloadstatus-version st1) 'v1))
+      (assert-ok "p2-rb-count-1" (fx= (reload/reloadstatus-rollback-count st1) 1))
+      (assert-ok "p2-state-27" (equal g1 "v1:get:27:27")))
+    ;; 2. Exception-throwing code-change
+    (let ((err2 (require-err "p2-throw-cc" (reload/reload-upgrade srv 'v2-throw "" 5000 0))))
+      (assert-ok "p2-throw-nonempty" (fx> (len err2) 0)))
+    (let ((st2 (require-some "p2-st2" (reload/reload-status srv 5000)))
+          (g2 (require-some "p2-g2" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p2-still-v1-after-throw" (eq (reload/reloadstatus-version st2) 'v1))
+      (assert-ok "p2-rb-count-2" (fx= (reload/reloadstatus-rollback-count st2) 2))
+      (assert-ok "p2-state-unchanged-27" (equal g2 "v1:get:27:27")))
+    ;; 3. Timeout code-change
+    (let ((err3 (require-err "p2-timeout-cc" (reload/reload-upgrade srv 'v2-timeout "" 60 0))))
+      (assert-ok "p2-timeout-msg" (equal err3 "code-change timed out")))
+    (let ((st3 (require-some "p2-st3" (reload/reload-status srv 5000))))
+      (assert-ok "p2-still-v1-after-timeout" (eq (reload/reloadstatus-version st3) 'v1))
+      (assert-ok "p2-rb-count-3" (fx= (reload/reloadstatus-rollback-count st3) 3)))
+    ;; 4. Failing health-check
+    (let ((err4 (require-err "p2-badhc" (reload/reload-upgrade srv 'v2-badhc "" 5000 0))))
+      (assert-ok "p2-badhc-nonempty" (fx> (len err4) 0)))
+    (let ((st4 (require-some "p2-st4" (reload/reload-status srv 5000)))
+          (g4 (require-some "p2-g4" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p2-still-v1-after-badhc" (eq (reload/reloadstatus-version st4) 'v1))
+      (assert-ok "p2-rb-count-4" (fx= (reload/reloadstatus-rollback-count st4) 4))
+      (assert-ok "p2-state-still-27" (equal g4 "v1:get:27:27")))
+    (assert-ok "p2-stop" (reload/reload-server-stop srv 5000))
+    t))
+
+;; ============================================================================
+;; Phase 3: Post-Upgrade Canary Crash Rollback & Fleet Rollout (Canary + Atomic)
+;; ============================================================================
+
+;; Canary probe that sends "boom" to exercise a canary runtime crash.
+(def- canary-boom-probe ((srv AppSrv)) -> (res/Result bool str) (!io !actors !try)
+  (let ((r (reload/reload-call srv "boom" 5000)))
+    (if (null r)
+      (res/Err "probe call failed")
+      (res/Ok t))))
+
+;; Canary probe that sends "get" and confirms the canary responds with "v2:".
+(def- canary-v2-probe ((srv AppSrv)) -> (res/Result bool str) (!io !actors !try)
+  (let ((r (reload/reload-call srv "get" 5000)))
+    (if (and (not (null r)) (fx>= (len r) 3) (string-eq-at r 0 "v2:"))
+      (res/Ok t)
+      (res/Err "canary did not answer as v2"))))
+
+;; Verify all workers in a fleet report expected-vsn.
+(def- assert-fleet-version ((label str) (workers (list AppSrv)) (expected-vsn sym)) -> bool (!io !actors !try)
+  (if (null workers)
+    t
+    (let ((st (require-some label (reload/reload-status (car workers) 5000))))
+      (assert-ok label (eq (reload/reloadstatus-version st) expected-vsn))
+      (assert-fleet-version label (cdr workers) expected-vsn))))
+
+;; Verify single-server canary crash rollback and fleet canary abort + healthy canary/atomic rollout.
+(def- run-phase-3-canary-and-fleet ((reg AppReg)) -> bool (!io !actors !try)
+  ;; Part A: Three acknowledged v2 writes survive the fourth call crashing and rolling back.
+  (let ((srv (require-ok "p3-srv" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
+    (require-ok "p3-up-canary" (reload/reload-upgrade srv 'v2-canary-crash "" 5000 5000))
+    (let ((st-pre (require-some "p3-st-pre" (reload/reload-status srv 5000))))
+      (assert-ok "p3-on-canary-v2" (eq (reload/reloadstatus-version st-pre) 'v2-canary-crash))
+      (assert-ok "p3-canary-armed" (reload/reloadstatus-canary-active st-pre)))
+    (assert-ok "p3-acked-one" (equal (reload/reload-call srv "inc" 5000) "v2:1:10:1"))
+    (assert-ok "p3-acked-two" (equal (reload/reload-call srv "inc" 5000) "v2:2:20:2"))
+    (assert-ok "p3-acked-three" (equal (reload/reload-call srv "inc" 5000) "v2:3:30:3"))
+    (let ((rb-reply (require-some "p3-boom-reply" (reload/reload-call srv "boom" 5000)))
+          (st-post (require-some "p3-st-post" (reload/reload-status srv 5000)))
+          (g-post (require-some "p3-g-post" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p3-replayed-on-v1" (equal rb-reply "v1:safe:3"))
+      (assert-ok "p3-rolled-back-to-v1" (eq (reload/reloadstatus-version st-post) 'v1))
+      (assert-ok "p3-rb-count-1" (fx= (reload/reloadstatus-rollback-count st-post) 1))
+      (assert-ok "p3-acked-writes-restored" (equal g-post "v1:get:3:3")))
+    ;; Verify the custom hook sees live state after another call and a cast.
+    (require-ok "p3-up-hook" (reload/reload-upgrade srv 'v2-canary-hook "" 5000 5000))
+    (reload/reload-cast srv "add10")
+    (assert-ok "p3-hook-acked" (equal (reload/reload-call srv "inc" 5000) "v2:14:140:5"))
+    (let ((hk-reply (require-some "p3-hook-boom" (reload/reload-call srv "boom" 5000)))
+          (g-hook (require-some "p3-g-hook" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p3-hook-replayed" (equal hk-reply "v1:safe:14"))
+      (assert-ok "p3-hook-ran" (equal g-hook "v1:get:14:105")))
+    (assert-ok "p3-srv-stop" (reload/reload-server-stop srv 5000)))
+  ;; Part B: Fleet of 4 workers -- canary crash aborts rollout and keeps all 4 on v1!
+  (let ((fleet (require-ok "p3-fleet" (reload/reload-fleet-start reg 'v1 (StateV1 1 1) 4))))
+    (let ((report (require-ok "p3-fleet-abort"
+                    (reload/reload-fleet-upgrade reg fleet 'v2-canary-crash "" 'canary
+                                               5000 5000 canary-boom-probe))))
+      (assert-ok "p3-canary-aborted" (not (reload/fleetupgradereport-completed report)))
+      (assert-ok "p3-canary-already-restored" (fx= (reload/fleetupgradereport-rolled-back-count report) 1)))
+    (assert-fleet-version "p3-fleet-stayed-v1" fleet 'v1)
+    ;; Part C: Healthy canary-first rollout v1 -> v2 across all 4 workers
+    (let ((rep-c (require-ok "p3-fleet-v2"
+                   (reload/reload-fleet-upgrade reg fleet 'v2 "" 'canary
+                                                5000 2000 canary-v2-probe))))
+      (assert-ok "p3-rep-c-ok" (and (reload/fleetupgradereport-completed rep-c)
+                                    (fx= (reload/fleetupgradereport-upgraded-count rep-c) 4))))
+    (assert-fleet-version "p3-fleet-all-v2" fleet 'v2)
+    ;; Part D: Atomic fleet rollout v2 -> v3 across all 4 workers
+    (let ((rep-a (require-ok "p3-fleet-v3"
+                   (reload/reload-fleet-upgrade reg fleet 'v3 "fleet-v3" 'atomic
+                                                5000 0 nil))))
+      (assert-ok "p3-rep-a-ok" (and (reload/fleetupgradereport-completed rep-a)
+                                    (fx= (reload/fleetupgradereport-upgraded-count rep-a) 4))))
+    (assert-fleet-version "p3-fleet-all-v3" fleet 'v3)
+    (assert-ok "p3-fleet-stop" (reload/reload-fleet-stop fleet 5000)))
+  t)
+
+;; ============================================================================
+;; Phase 4: Real XAO7 (.xao2) & XAO1 (.xao) Artifact Validation
+;; ============================================================================
+
+;; Verify valid XAO7/XAO1 acceptance and fail-closed rejection of tampered/truncated/bad-SHA/arch.
+(def- run-phase-4-xao-validation ((reg AppReg) (real-xao-path (? str))) -> bool (!io !fs !actors !try)
+  (let* (((empty-meta (map sym str)) (map))
+         (xao-spec (reload/make-version-spec 'v4-xao v2-call v2-cast v2-code-change nil nil empty-meta))
+         (xao-a64-spec (reload/make-version-spec 'v4-xao-a64 v2-call v2-cast v2-code-change nil nil empty-meta))
+         (xao1-spec (reload/make-version-spec 'v4-xao1 v2-call v2-cast v2-code-change nil nil empty-meta))
+         ;; 1. Valid XAO7 binary object (x86-64)
+         (valid-xao7 (reload/reload-build-xao7-bytes "mod_hot_v4" 'x86-64
+                       (bytes-u32 2425393296) "" ""))
+         (valid-sha (reload/reload-sha256-hex valid-xao7))
+         (base (cat "/tmp/acr-w3-t45-" (str (sys-time-ns))))
+         (p-valid (cat base "-valid.xao2"))
+         (p-trunc (cat base "-trunc.xao2"))
+         (p-tamp (cat base "-tampered.xao2"))
+         (p-badmagic (cat base "-badmagic.xao2"))
+         (p-xao1 (cat base "-valid.xao"))
+         (p-xao1-trunc (cat base "-trunc.xao")))
+    (write-file p-valid valid-xao7)
+    (write-file p-trunc (sub valid-xao7 0 (fx- (len valid-xao7) 3)))
+    (write-file p-tamp (cat (sub valid-xao7 0 (fx- (len valid-xao7) 1)) (bytes-byte 255)))
+    (write-file p-badmagic (cat "BAD!" (sub valid-xao7 4 (len valid-xao7))))
+    (write-file p-xao1 "XAO1 mod_ascii_v4\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX 90909090\nEND\n")
+    (write-file p-xao1-trunc "XAO1 mod_ascii_v4\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX 90909090\n")
+    ;; Valid XAO7 accepted with exact SHA-256 and matching arch
+    (let ((info (require-ok "p4-valid-xao7"
+                  (reload/reload-load-xao-version reg xao-spec p-valid valid-sha 'x86-64))))
+      (assert-ok "p4-xao7-fmt" (eq (reload/xaoinfo-format info) 'xao7))
+      (assert-ok "p4-xao7-id" (equal (reload/xaoinfo-obj-id info) "mod_hot_v4"))
+      (assert-ok "p4-xao7-arch" (eq (reload/xaoinfo-arch info) 'x86-64))
+      (assert-ok "p4-xao7-sha" (equal (reload/xaoinfo-sha256-hex info) valid-sha)))
+    ;; Truncated XAO7 rejected
+    (require-err "p4-trunc-xao7" (reload/reload-load-xao-version reg xao-a64-spec p-trunc (reload/reload-sha256-hex (read-file p-trunc)) nil))
+    ;; Tampered XAO7 rejected on SHA-256 mismatch
+    (require-err "p4-tampered-sha" (reload/reload-load-xao-version reg xao-a64-spec p-tamp valid-sha nil))
+    ;; Wrong target arch rejected
+    (require-err "p4-wrong-arch" (reload/reload-load-xao-version reg xao-a64-spec p-valid valid-sha 'aarch64))
+    ;; Bad magic rejected
+    (require-err "p4-bad-magic" (reload/reload-load-xao-version reg xao-a64-spec p-badmagic (reload/reload-sha256-hex (read-file p-badmagic)) nil))
+    ;; Missing file rejected fail-closed
+    (require-err "p4-missing-file"
+      (reload/reload-load-xao-version reg xao-a64-spec (cat base "-missing.xao2") valid-sha nil))
+    ;; Rejected version must NOT have been committed to the registry
+    (assert-ok "p4-rejected-not-registered" (null (reload/reload-get-version reg 'v4-xao-a64)))
+    ;; Valid XAO1 ASCII accepted; truncated XAO1 (no END) rejected
+    (let ((info1 (require-ok "p4-valid-xao1"
+                   (reload/reload-load-xao-version reg xao1-spec p-xao1 (reload/reload-sha256-hex (read-file p-xao1)) 'x86-64))))
+      (assert-ok "p4-xao1-fmt" (eq (reload/xaoinfo-format info1) 'xao1))
+      (assert-ok "p4-xao1-tlen" (fx= (reload/xaoinfo-text-len info1) 4)))
+    (require-err "p4-trunc-xao1" (reload/reload-load-xao-version reg xao-a64-spec p-xao1-trunc (reload/reload-sha256-hex (read-file p-xao1-trunc)) nil))
+    ;; Optional real compiler-emitted .xao2 passed on CLI
+    (if (not (null real-xao-path))
+      (let* ((real-raw (read-file real-xao-path))
+             (real-sha (reload/reload-sha256-hex real-raw))
+             (real-spec (reload/make-version-spec 'v4-real-xao v2-call v2-cast v2-code-change nil nil empty-meta))
+             (rinfo (require-ok "p4-real-xao2"
+                      (reload/reload-load-xao-version reg real-spec real-xao-path real-sha 'x86-64))))
+        (assert-ok "p4-real-xao2-fmt" (eq (reload/xaoinfo-format rinfo) 'xao7))
+        (assert-ok "p4-real-xao2-tlen" (fx> (reload/xaoinfo-text-len rinfo) 0)))
+      t)
+    (sys-unlink p-valid)
+    (sys-unlink p-trunc)
+    (sys-unlink p-tamp)
+    (sys-unlink p-badmagic)
+    (sys-unlink p-xao1)
+    (sys-unlink p-xao1-trunc)
+    t))
+
+;; ============================================================================
+;; Phase 5: Explicit Downgrade (v2 -> v1) & Audit History Verification
+;; ============================================================================
+
+;; Check whether an audit history contains an entry matching action and outcome.
+(def- history-has-event ((entries (list reload/ReloadAuditEntry)) (action sym) (outcome sym)) -> bool
+  (cond
+    ((null entries) nil)
+    ((and (eq (reload/reloadauditentry-action (car entries)) action)
+          (eq (reload/reloadauditentry-outcome (car entries)) outcome))
+     t)
+    (t (history-has-event (cdr entries) action outcome))))
+
+;; Verify audit entry sequence numbers are strictly increasing.
+(def- history-seq-monotonic ((entries (list reload/ReloadAuditEntry)) (prev i64)) -> bool
+  (if (null entries)
+    t
+    (let ((s (reload/reloadauditentry-seq (car entries))))
+      (if (fx> s prev)
+        (history-seq-monotonic (cdr entries) s)
+        nil))))
+
+;; Ensure a successful manifest audit does not imply execution or behavior provenance.
+(def- history-records-manifest-only ((entries (list reload/ReloadAuditEntry))) -> bool
+  (if (null entries) nil
+    (let ((entry (car entries)))
+      (or (and (eq (reload/reloadauditentry-action entry) 'load-xao)
+               (eq (reload/reloadauditentry-outcome entry) 'ok)
+               (fx>= (string-find (reload/reloadauditentry-detail entry) "manifest-only (behavior registered separately)" 0) 0))
+          (history-records-manifest-only (cdr entries))))))
+
+;; Verify explicit v2 -> v1 downgrade and complete chronological audit history.
+(def- run-phase-5-downgrade-and-audit ((reg AppReg)) -> bool (!io !actors !try)
+  (let ((srv (require-ok "p5-start" (reload/reload-server-start reg 'v1 (StateV1 10 10)))))
+    (require-ok "p5-up-v2" (reload/reload-upgrade srv 'v2 "" 5000 0))
+    (let ((r2 (require-some "p5-inc-v2" (reload/reload-call srv "inc" 5000))))
+      (assert-ok "p5-v2-reply" (equal r2 "v2:11:110:11")))
+    (assert-ok "p5-down-v1"
+      (eq (require-ok "p5-dn" (reload/reload-downgrade srv 'v1 "" 5000)) 'v1))
+    (let ((st (require-some "p5-st" (reload/reload-status srv 5000)))
+          (g1 (require-some "p5-g1" (reload/reload-call srv "get" 5000))))
+      (assert-ok "p5-now-v1" (eq (reload/reloadstatus-version st) 'v1))
+      (assert-ok "p5-dn-count-1" (fx= (reload/reloadstatus-downgrade-count st) 1))
+      (assert-ok "p5-state-preserved" (equal g1 "v1:get:11:11")))
+    (assert-ok "p5-cur-vsn" (eq (reload/reload-current-version reg) 'v1))
+    (let ((hist (reload/reload-history reg)))
+      (assert-ok "p5-hist-nonempty" (fx> (len hist) 10))
+      (assert-ok "p5-hist-monotonic" (history-seq-monotonic hist 0))
+      (assert-ok "p5-hist-register" (history-has-event hist 'register 'ok))
+      (assert-ok "p5-hist-load-xao" (history-has-event hist 'load-xao 'ok))
+      (assert-ok "p5-xao-audit-manifest-only" (history-records-manifest-only hist))
+      (assert-ok "p5-hist-load-xao-rej" (history-has-event hist 'load-xao 'rejected))
+      (assert-ok "p5-hist-upgrade" (history-has-event hist 'upgrade 'ok))
+      (assert-ok "p5-hist-rollback" (history-has-event hist 'rollback 'rolled-back))
+      (assert-ok "p5-hist-downgrade" (history-has-event hist 'downgrade 'ok))
+      (assert-ok "p5-hist-fleet-abort" (history-has-event hist 'fleet-abort 'aborted))
+      (assert-ok "p5-hist-fleet-ok" (history-has-event hist 'fleet-upgrade 'ok)))
+    (assert-ok "p5-stop" (reload/reload-server-stop srv 5000))
+    t))
+
+;; The original v1 has no downgrade path; fleet rollback must not consult this function.
+(def- v1-up-only ((_vsn sym) (st AppState) (_extra str)) -> (res/Result AppState str)
+  (match st ((StateV1 _ _) (res/Ok st)) (_ (res/Err "v1 cannot downgrade"))))
+
+;; Fail only on worker three and deliberately change data on every successful migration.
+(def- v2-fail-third ((_vsn sym) (st AppState) (_extra str)) -> (res/Result AppState str)
+  (match st
+    ((StateV1 c s)
+     (if (fx= c 2) (res/Err "worker3 fails") (res/Ok (StateV2 c (fx* c 10) (fx+ s 99)))))
+    (_ (res/Err "expected v1"))))
+
+;; Assert every worker's state and release, not merely its version or the registry pointer.
+(def- assert-restored-workers ((workers (list AppSrv)) (idx i64) (canary-write bool)) -> bool (!io !actors !try)
+  (if (null workers) t
+    (let* ((w (car workers)) (st (require-some "restored status" (reload/reload-status w 2000))))
+      (assert-ok "restored worker released" (not (reload/reloadstatus-suspended st)))
+      (assert-ok "restored worker exact contents"
+        (equal (reload/reload-call w "get" 2000)
+               (cond ((fx= idx 2) "v1:get:2:2") ((and canary-write (fx= idx 0)) "v1:get:1:1") (t "v1:get:0:0"))))
+      (assert-restored-workers (cdr workers) (fx+ idx 1) canary-write))))
+
+;; Reproduce the five-worker p1 failure in both strategies, including the full outcome vector.
+(def- regression-fleet-snapshot ((strategy sym)) -> bool (!io !actors !try)
+  (let* (((reg AppReg) (reload/reload-registry-start))
+         ((meta (map sym str)) (map))
+         (v1 (reload/make-version-spec 'v1 v1-call v1-cast v1-up-only nil nil meta))
+         (v2 (reload/make-version-spec 'v2 v2-call v2-cast v2-fail-third nil nil meta)))
+    (require-ok "up-only registry" (reload/reload-register-version reg v1))
+    (require-ok "fail-third registry" (reload/reload-register-version reg v2))
+    (let* ((workers (require-ok "five workers" (reload/reload-fleet-start reg 'v1 (StateV1 0 0) 5)))
+           (third (nth 2 workers)))
+      (assert-ok "first worker-three write" (equal (reload/reload-call third "inc" 2000) "v1:1:1"))
+      (assert-ok "second worker-three write" (equal (reload/reload-call third "inc" 2000) "v1:2:2"))
+      (let* ((report (require-ok "five-worker rollout report"
+                       (reload/reload-fleet-upgrade reg workers 'v2 "" strategy 2000 1000
+                         (lambda ((w AppSrv)) -> (res/Result bool str)
+                           (cond
+                             ((not (eq (reload/reload-current-version reg) 'v1)) (res/Err "registry published during probe"))
+                             ((not (equal (reload/reload-call w "inc" 2000) "v2:1:10:100")) (res/Err "canary write failed"))
+                             (t (res/Ok t)))))))
+             (rows (reload/fleetupgradereport-workers report)))
+        (assert-ok "fail on worker three" (equal (reload/fleetupgradereport-error report) "worker3 fails"))
+        (assert-ok "fleet not committed" (not (reload/fleetupgradereport-committed report)))
+        (assert-ok "fleet not completed" (not (reload/fleetupgradereport-completed report)))
+        (assert-ok "exactly two attempted successfully" (fx= (reload/fleetupgradereport-upgraded-count report) 2))
+        (assert-ok "exactly two restored" (fx= (reload/fleetupgradereport-rolled-back-count report) 2))
+        (assert-ok "reports all five workers" (fx= (len rows) 5))
+        (assert-ok "first restored/released"
+          (and (eq (reload/fleetworkeroutcome-rollback (nth 0 rows)) 'restored)
+               (eq (reload/fleetworkeroutcome-resume (nth 0 rows)) 'resumed)))
+        (assert-ok "second restored" (eq (reload/fleetworkeroutcome-rollback (nth 1 rows)) 'restored))
+        (assert-ok "third failure recorded" (eq (reload/fleetworkeroutcome-upgrade (nth 2 rows)) 'failed))
+        (assert-ok "fifth not attempted" (eq (reload/fleetworkeroutcome-upgrade (nth 4 rows)) 'not-attempted)))
+      (assert-fleet-version "all five report v1" workers 'v1)
+      (assert-restored-workers workers 0 (eq strategy 'canary))
+      (assert-ok "registry stayed v1" (eq (reload/reload-current-version reg) 'v1))
+      (reload/reload-fleet-stop workers 2000)
+      (let* ((missing (require-ok "missing-status worker" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+             (live (require-ok "live-status worker" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
+        (reload/reload-server-stop missing 2000)
+        (let* ((report (require-ok "missing status report"
+                         (reload/reload-fleet-upgrade reg (list live missing) 'v2 "" strategy 100 0 nil)))
+               (rows (reload/fleetupgradereport-workers report)))
+          (assert-ok "missing status aborts" (not (reload/fleetupgradereport-committed report)))
+          (assert-ok "missing status visible" (null (reload/fleetworkeroutcome-version (nth 1 rows))))
+          (assert-ok "previous reservation released" (eq (reload/fleetworkeroutcome-resume (car rows)) 'resumed)))
+        (reload/reload-server-stop live 2000)))
+    (reload/reload-registry-stop reg)))
+
+;; Keep timing work observable in optimized builds.
+(def- calibrated-spin ((n i64)) -> i64
+  (pure-spin n 1))
+
+;; Take the fastest duration across `reps` samples so VM preemption or cold clocks cannot under-estimate cycles.
+(def- min-spin-ns ((n i64) (reps i64) (best i64)) -> i64 !io
+  (if (fx<= reps 0)
+    (if (fx> best 0) best 1)
+    (let* ((start (sys-time-ns))
+           (sample (calibrated-spin n))
+           (elapsed (- (sys-time-ns) start))
+           (ns (if (fx> elapsed 0) elapsed 1))
+           (next-best (if (or (fx<= best 0) (fx< ns best)) ns best)))
+      (assert-ok "timing calibration" (fx> sample 1))
+      (min-spin-ns n (fx- reps 1) next-best))))
+
+;; Give code-change and health check identical work, calibrated on this host/target.
+(def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try)
+  (let* (((meta (map sym str)) (map))
+         (warm (calibrated-spin 1000000))
+         ;; Sample 1M cycles (~0.8 ms < Linux CFS 4 ms quantum) 40x so CPU overcommit cannot inflate min-spin-ns.
+         (ns (min-spin-ns 1000000 40 0))
+         (cycles (/ (* 1000000 500000000) ns))
+         ((change (fn (sym AppState str) (res/Result AppState str) !pure))
+          (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
+            (if (fx> (calibrated-spin cycles) 1) (v2-code-change v st x) (res/Err "missing migration work"))))
+         ((health (fn (AppState) (res/Result bool str) !pure))
+          (lambda ((st AppState)) -> (res/Result bool str)
+            (if (fx> (calibrated-spin cycles) 1) (v2-health st) (res/Err "missing health work")))))
+    (assert-ok "timing calibration" (fx> warm 1))
+    (require-ok "slow version" (reload/reload-register-version reg
+                                  (reload/make-version-spec 'v2-slow v2-call v2-cast change nil health meta)))
+    cycles))
+
+;; Spin forever at ACR safepoints, so only worker timeout/cancellation can stop a handler.
+(def- spin-forever ((n i64)) -> i64
+  (spin-forever (fx+ n 1)))
+
+;; Distinguish a stuck call from ordinary work on another server with the same version.
+(def- hanging-call ((st AppState) (req str)) -> (pair AppState str)
+  (if (equal req "hang") (cons st (str (spin-forever 0))) (v1-call st req)))
+
+;; Make a cast hang without affecting other servers on the version.
+(def- hanging-cast ((st AppState) (msg str)) -> AppState
+  (if (equal msg "hang") (StateV1 (spin-forever 0) 0) (v1-cast st msg)))
+
+;; Exercise the migration cancellation path with a worker that never returns on its own.
+(def- hanging-change ((_vsn sym) (st AppState) (extra str)) -> (res/Result AppState str)
+  (if (equal extra "hang") (res/Ok (StateV1 (spin-forever 0) 0)) (res/Ok st)))
+
+;; Keep rollback in flight, then let timeout force use of the replay shadow.
+(def- hanging-hook ((_failed sym) (_old sym) (_state AppState)) -> AppState
+  (StateV1 (spin-forever 0) 0))
+
+;; Queue many casts from one sender, making the status request a deterministic FIFO barrier.
+(def- queue-casts ((srv AppSrv) (remaining i64)) -> bool !actors
+  (if (fx<= remaining 0) t
+    (progn (reload/reload-cast srv "noop") (queue-casts srv (fx- remaining 1)))))
+
+;; Verify one operation deadline, stale queued requests, status during rollback, handler isolation,
+;; bounded FIFO draining, explicit overflow and lease recovery after a controller exits.
+(def- regression-deadlines-and-mailbox ((reg AppReg)) -> bool (!io !actors !try)
+  (let* ((_cycles (register-slow-spec reg))
+         ((meta (map sym str)) (map))
+         ((inbox (pid (reload/ReloadSrvReply str))) (self)))
+    (require-ok "hanging version" (reload/reload-register-version reg
+                                    (reload/make-version-spec 'v1-hang hanging-call hanging-cast hanging-change nil nil meta)))
+    (require-ok "hanging rollback" (reload/reload-register-version reg
+                                     (reload/make-version-spec 'v2-hang-hook canary-crash-call v2-cast
+                                                               v2-code-change hanging-hook nil meta)))
+    (let ((srv (require-ok "deadline server" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
+      (require-err "shared migration + health budget" (reload/reload-upgrade srv 'v2-slow "" 650 0))
+      (recv-match ((:after 500) t))
+      (assert-ok "deadline not committed late" (equal (reload/reload-call srv "get" 2000) "v1:get:0:0"))
+      (require-err "infinite migration cancelled" (reload/reload-upgrade srv 'v1-hang "hang" 60 0))
+      (require-err "repeated infinite migration cancelled" (reload/reload-upgrade srv 'v1-hang "hang" 60 0))
+      ;; Submit same-sender upgrade, suspend, cast, and status while migration is running.
+      (send srv (reload/SrvUpgrade 101 inbox 'v2-slow "" 900000000000000000 0 nil nil))
+      (send srv (reload/SrvSuspend 102 inbox 900000000000000000 900000000000000000 nil t))
+      (reload/reload-cast srv "add10")
+      (send srv (reload/SrvGetStatus 103 inbox))
+      (recv-match
+        ((reload/SrvUpgradeReply 101 outcome) (require-ok "FIFO upgrade" outcome))
+        ((:after 10000) (error "FIFO upgrade missing")))
+      (recv-match
+        ((reload/SrvBoolReply 102 ok) (assert-ok "FIFO suspend" ok))
+        ((:after 1000) (error "FIFO suspend missing")))
+      (recv-match
+        ((reload/SrvStatusReply 103 status)
+         (assert-ok "suspend precedes later cast" (and (reload/reloadstatus-suspended status)
+                                                    (fx= (reload/reloadstatus-queued-count status) 1))))
+        ((:after 1000) (error "FIFO status missing")))
+      (queue-casts srv 4100)
+      (let ((status (require-some "queue cap status" (reload/reload-status srv 2000))))
+        (assert-ok "pending queue capped" (fx= (reload/reloadstatus-queued-count status) 4096)))
+      (assert-ok "overflow error explicit"
+        (equal (require-err "overflow" (reload/reload-call-result srv "inc" 1000)) "reload: suspended queue full"))
+      (assert-ok "negative timeout rejected" (null (reload/reload-call srv "inc" -1)))
+      (send srv (reload/SrvResume 104 inbox nil nil))
+      (send srv (reload/SrvStop 105 inbox))
+      (recv-match
+        ((reload/SrvBoolReply 104 ok) (assert-ok "resume acknowledged before draining" ok))
+        ((:after 500) (error "resume starved behind pending items")))
+      (recv-match
+        ((reload/SrvStopped 105) t)
+        ((:after 500) (error "stop starved behind pending items"))))
+    (let ((srv (require-ok "lease server" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+          ((parent (pid sym)) (self)))
+      (spawn (lambda () (send parent (if (reload/reload-suspend-lease srv 500 300) 'leased 'lease-failed))) nil)
+      (recv-match ('leased t) ('lease-failed (error "short lease failed")) ((:after 700) (error "lease reply missing")))
+      (assert-ok "short lease suspended"
+        (reload/reloadstatus-suspended (require-some "lease status" (reload/reload-status srv 500))))
+      (reload/reload-cast srv "add10")
+      (assert-ok "abandoned lease auto-resumes" (equal (reload/reload-call srv "get" 1500) "v1:get:10:1"))
+      (reload/reload-server-stop srv 2000))
+    (let* ((a (require-ok "stuck call server" (reload/reload-server-start reg 'v1-hang (StateV1 0 0))))
+           (b (require-ok "independent server" (reload/reload-server-start reg 'v1-hang (StateV1 0 0))))
+           (c (require-ok "stuck cast server" (reload/reload-server-start reg 'v1-hang (StateV1 0 0)))))
+      (send a (reload/SrvCall 201 inbox "hang"))
+      (reload/reload-cast c "hang")
+      (recv-match ((:after 30) t))
+      (require-err "queued upgrade expired" (reload/reload-upgrade a 'v2 "" 40 0))
+      (assert-ok "unrelated call and cast do not stall" (equal (reload/reload-call b "inc" 400) "v1:1:1"))
+      (recv-match
+        ((reload/SrvCallFailed 201 why) (assert-ok "hanging handler timed out" (equal why "handler timed out")))
+        ((:after 5500) (error "stuck call worker did not time out")))
+      (assert-ok "queued upgrade never commits" (equal (reload/reload-call a "get" 2000) "v1:get:0:0"))
+      (assert-ok "cast timed out without modifying state" (equal (reload/reload-call c "get" 2000) "v1:get:0:0"))
+      (reload/reload-server-stop a 2000)
+      (reload/reload-server-stop b 2000)
+      (reload/reload-server-stop c 2000))
+    (let* ((a (require-ok "hook server A" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+           (b (require-ok "hook server B" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
+      (require-ok "arm hook A" (reload/reload-upgrade a 'v2-hang-hook "" 1000 10000))
+      (require-ok "arm hook B" (reload/reload-upgrade b 'v2-hang-hook "" 1000 10000))
+      (assert-ok "acked hook fallback write" (equal (reload/reload-call a "inc" 1000) "v2:1:10:1"))
+      (send a (reload/SrvCall 301 inbox "boom"))
+      (let ((status (require-some "status replies during rollback" (reload/reload-status a 500))))
+        (assert-ok "rollback still in flight" (eq (reload/reloadstatus-version status) 'v2-hang-hook)))
+      (assert-ok "rollback hook isolated from B" (equal (reload/reload-call b "inc" 500) "v2:1:10:1"))
+      (recv-match
+        ((reload/SrvCallReply 301 reply) (assert-ok "timed-out hook preserves writes" (equal reply "v1:safe:1")))
+        ((:after 3000) (error "hanging hook did not time out")))
+      (reload/reload-server-stop a 2000)
+      (reload/reload-server-stop b 2000))
+    t))
+
+;; Hash malformed manifests too, so their rejection exercises framing rather than digest policy.
+(def- reject-xao1 ((directives str)) -> str
+  (let ((raw (cat "XAO1 obj\n" directives)))
+    (require-err "malformed XAO1" (reload/reload-validate-xao-bytes raw (reload/reload-sha256-hex raw) nil))))
+
+;; Build a reusable chunk for a file larger than the in-memory string limit.
+(def- double-bytes ((raw str) (n i64)) -> str
+  (if (fx= n 0) raw (double-bytes (bytes-concat (list raw raw)) (fx- n 1))))
+
+;; Check the exact manifest boundary and reject hashes omitted by the caller.
+(def- regression-xao-manifest () -> bool (!fs !try !io)
+  (let* ((raw "XAO1 obj\n\tARCH\t aarch64  \r\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nGDATA_LEN 1\nGDATA_HEX 12\nCDATA_LEN 1\nCDATA_HEX ff\nBTBL external @cdata+0\nEND\n \t\n")
+         (sha (reload/reload-sha256-hex raw))
+         (path (cat "/tmp/acr-fix-reload-large-" (str (sys-time-ns)))))
+    (require-ok "trimmed aarch64 manifest" (reload/reload-validate-xao-bytes raw sha 'aarch64))
+    (require-err "trimmed aarch64 not x86" (reload/reload-validate-xao-bytes raw sha 'x86-64))
+    (require-err "nil digest" (reload/reload-validate-xao-bytes raw nil nil))
+    (require-err "empty digest" (reload/reload-validate-xao-bytes raw "" nil))
+    (let ((x86 "XAO1 obj\n  ARCH\t x86_64  \nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
+          (alt "XAO1 obj\nARCH x86-64\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n"))
+      (require-ok "underscore architecture" (reload/reload-validate-xao-bytes x86 (reload/reload-sha256-hex x86) 'x86-64))
+      (require-err "hyphen architecture rejected like the linker" (reload/reload-validate-xao-bytes alt (reload/reload-sha256-hex alt) 'x86-64)))
+    (reject-xao1 "ARCH riscv\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
+    (reject-xao1 "ARCH x86_64\nARCH x86_64\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nTEXT_LEN 3\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 9223372036854775817\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 1\nGDATA_HEX zz\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 1\nCDATA_HEX zz\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 1\nGDATA_HEX c3c3\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 2\nCDATA_HEX c3\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nSURPRISE 3\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nEND trailing\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nEND\ntrailing\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF bad\\q 0\nEND\n")
+    (reject-xao1 "ARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_CALL26 1 code\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nBTBL @cdata+0 name\nEND\n")
+    (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 1\nCDATA_HEX ff\nCDATA_DEF clo 0\nEXPORT fn clo name 0\nEND\n")
+    (require-err "reject unbounded device" (reload/reload-validate-xao-file "/dev/zero" sha nil))
+    (let ((chunk (double-bytes "aa" 24)))
+      (write-file path chunk)
+      (append-file path chunk)
+      (append-file path "!"))
+    (let ((reason (require-err "oversized regular file" (reload/reload-validate-xao-file path sha nil))))
+      (sys-unlink path)
+      (assert-ok "size cap rather than checksum rejection" (fx>= (string-find reason "67108864" 0) 0)))
+    t))
+
+;; Find the last index of byte target in s scanning backward from pos, or -1.
+(def- rfind-byte ((s str) (target i64) (pos i64)) -> i64
+  (cond
+    ((fx< pos 0) -1)
+    ((fx= (char-code-at s pos) target) pos)
+    (t (rfind-byte s target (fx- pos 1)))))
+
+;; Skip n space-separated fields starting at pos in s, returning the start index of the next field.
+(def- skip-fields ((s str) (pos i64) (n i64)) -> i64
+  (let ((slen (len s)))
+    (cond
+      ((fx>= pos slen) slen)
+      ((fx= (char-code-at s pos) 32) (skip-fields s (fx+ pos 1) n))
+      ((fx<= n 0) pos)
+      (t (skip-field-body s pos n)))))
+
+;; Advance past non-space bytes of one field, then resume skipping remaining fields.
+(def- skip-field-body ((s str) (pos i64) (n i64)) -> i64
+  (let ((slen (len s)))
+    (cond
+      ((fx>= pos slen) slen)
+      ((fx= (char-code-at s pos) 32) (skip-fields s (fx+ pos 1) (fx- n 1)))
+      (t (skip-field-body s (fx+ pos 1) n)))))
+
+;; Parse one decimal integer starting at pos until space or end, returning (cons val next-pos) or (cons -1 pos).
+(def- parse-field-uint ((s str) (pos i64) (acc i64) (saw bool)) -> (pair i64 i64)
+  (if (fx>= pos (len s))
+    (cons (if saw acc -1) pos)
+    (let ((ch (char-code-at s pos)))
+      (cond
+        ((and (fx>= ch 48) (fx<= ch 57))
+         (parse-field-uint s (fx+ pos 1) (fx+ (fx* acc 10) (fx- ch 48)) t))
+        ((or (fx= ch 32) (fx= ch 10)) (cons (if saw acc -1) pos))
+        (t (cons -1 pos))))))
+
+;; Read total process CPU ticks (utime + stime) from /proc/self/stat, or -1 if unavailable.
+(def- read-proc-cpu-ticks () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda ()
+             (let* ((raw (read-file "/proc/self/stat"))
+                    (rp (rfind-byte raw 41 (fx- (len raw) 1))))
+               (if (fx< rp 0)
+                 -1
+                 (let* ((p-ut (skip-fields raw (fx+ rp 1) 11))
+                        (r-ut (parse-field-uint raw p-ut 0 nil))
+                        (p-st (skip-fields raw (cdr r-ut) 0))
+                        (r-st (parse-field-uint raw p-st 0 nil)))
+                   (if (or (fx< (car r-ut) 0) (fx< (car r-st) 0))
+                     -1
+                     (fx+ (car r-ut) (car r-st))))))))))
+    (if (and (vecp r) (fx>= (vec-len r) 2) (eq (at r 0) 'ok)) (at r 1) -1)))
+
+;; Verify an idle reload server blocks at ~0% CPU instead of spinning on a negative timeout.
+(def- regression-idle-cpu ((reg AppReg)) -> bool (!io !fs-ro !actors !try)
+  (let* ((srv (require-ok "idle-srv-start" (reload/reload-server-start reg 'v1 (StateV1 7 0))))
+         (t0 (read-proc-cpu-ticks))
+         (_ (recv-match ((:after 250) t)))
+         (t1 (read-proc-cpu-ticks)))
+    (assert-ok "idle-srv-stop" (reload/reload-server-stop srv 2000))
+    (assert-ok "process CPU ticks readable" (fx>= t0 0))
+    (assert-ok "process CPU ticks monotonic" (fx>= t1 t0))
+    (assert-ok "idle server must not spin CPU" (fx< (fx- t1 t0) 15))
+    (print (cat "  idle reload server used " (str (fx- t1 t0)) " CPU ticks in 250 ms"))
+    t))
+
+;; ============================================================================
+;; Wave-3 Hardening Regressions
+;; ============================================================================
+
+;; Accept one valid XAO1 manifest body under the default x86-64 arch.
+(def- accept-xao1 ((label str) (directives str)) -> bool
+  (let ((raw (cat "XAO1 obj\n" directives)))
+    (require-ok label (reload/reload-validate-xao-bytes raw (reload/reload-sha256-hex raw) 'x86-64))
+    t))
+
+;; Concatenate little-endian u32 encodings of xs.
+(def- u32s ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (u32s (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+
+;; One packed [u32 off, u32 len, name] definition record.
+(def- xdef ((off i64) (name str)) -> str
+  (bytes-concat (list (bytes-u32 off) (bytes-u32 (len name)) name)))
+
+;; One length-prefixed string.
+(def- xstr ((s str)) -> str
+  (cat (bytes-u32 (len s)) s))
+
+;; One packed [u32 len, name, u64 value] table entry.
+(def- xu64 ((name str) (v i64)) -> str
+  (bytes-concat (list (bytes-u32 (len name)) name (bytes-u64 v))))
+
+;; Lengths of the 20 XAO7 sections as one u32 run.
+(def- xao7-lens ((secs (list str)) (acc (list i64))) -> str
+  (if (null secs) (u32s (reverse acc) nil) (xao7-lens (cdr secs) (cons (len (car secs)) acc))))
+
+;; Assemble an XAO7 object from its flags, 20 sections (id in tb gb mb cb td gd md cd tr cr rs ex xc ue
+;; uc ce cc bt) and user_text_end.
+(def- xao7-of ((flags i64) (secs (list str)) (ute i64)) -> str
+  (bytes-concat (append (list "XAO7" (bytes-u32 flags) (xao7-lens secs nil) (bytes-u32 ute)) secs)))
+
+;; Replace section k of a 20-section list.
+(def- with-sec ((secs (list str)) (k i64) (v str) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((null secs) (reverse acc))
+    ((fx= i k) (with-sec (cdr secs) k v (fx+ i 1) (cons v acc)))
+    (t (with-sec (cdr secs) k v (fx+ i 1) (cons (car secs) acc)))))
+
+;; A fully populated, internally consistent x86-64 XAO7 object's sections: definitions in every
+;; section, a symbol and a local text relocation, a local cdata relocation, an export, an xclo
+;; definition and a uniqueness entry.
+(def- rich-xao7-secs () -> (list str)
+  (list "rich" ""
+        (bytes-concat (list (bytes-u32 2425393296) (bytes-u32 2425393296) (bytes-u32 2425393296) (bytes-u32 2425393296)))
+        (u32s (list 0 0) nil) "" (u32s (list 0 0 0 0 0 0 0 0) nil)
+        (cat (xdef 0 "f") (xdef 16 "fend")) (xdef 0 "gv") "" (cat (xdef 0 "c0") (xdef 16 "c1"))
+        (u32s (list 1 0 8 (fxor 2147483648 (fxor 1610612736 16))) nil)
+        (u32s (list 0 2147483652) nil)
+        (xstr "ext")
+        (bytes-concat (list (xstr "f") (bytes-u32 0) (bytes-u32 16) (bytes-u32 2)))
+        (xdef 0 "xclo:f") (xu64 "f" 1) "" "" "" ""))
+
+;; Validate a hand-built XAO7 object without an arch expectation.
+(def- check-xao7 ((raw str)) -> (res/Result reload/XaoInfo str)
+  (reload/reload-validate-xao-bytes raw (reload/reload-sha256-hex raw) nil))
+
+;; Reject one malformed XAO7 variant of the rich object (section k replaced by v).
+(def- reject-xao7-sec ((label str) (k i64) (v str)) -> str
+  (require-err label (check-xao7 (xao7-of 0 (with-sec (rich-xao7-secs) k v 0 nil) 16))))
+
+;; XAO1 parsing matches the linker (ARCH spellings, one INIT/flag/definition per name, escapes, arity
+;; bounds) and XAO7 internal tables are framed and bounds-checked like the linker parses them.
+(def- regression-xao-differentials () -> bool !io
+  (reject-xao1 "INIT a\nINIT b\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
+  (accept-xao1 "single INIT" "INIT a\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 2\nCDATA_HEX ffff\nCDATA_DEF c 0\nCDATA_DEF c 1\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 1\nGDATA_HEX 00\nTEXT_DEF f 0\nGDATA_DEF f 0\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nEFF_ESCAPE 1\nEFF_ESCAPE 0\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCAP_EXPORT Foo 1\nCAP_EXPORT foo 2\nEND\n")
+  (accept-xao1 "distinct definitions"
+    "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 2\nCDATA_HEX ffff\nTEXT_DEF f 0\nCDATA_DEF c 0\nCDATA_DEF d 1\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_REL32 0 x\\y\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_REL64 0 bad\\q\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nEXPORT f\\x ext ext 0\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nBTBL a\\ ext\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nUNIQ_EXPORT n\\z 1\nEND\n")
+  (accept-xao1 "escaped names" "TEXT_LEN 1\nTEXT_HEX c3\nEXPORT f\\sg ext\\\\1 \\e 2\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nEXPORT fn ext ext 10000000000000000\nEND\n")
+  (accept-xao1 "external export" "TEXT_LEN 1\nTEXT_HEX c3\nEXPORT fn ext1 ext2 2\nEND\n")
+  (let ((ok (require-ok "rich XAO7 accepted" (check-xao7 (xao7-of 0 (rich-xao7-secs) 16)))))
+    (assert-ok "rich XAO7 metadata" (and (equal (reload/xaoinfo-obj-id ok) "rich") (fx= (reload/xaoinfo-cdata-len ok) 32))))
+  (reject-xao7-sec "truncated text definition" 6 (cat (xdef 0 "f") (bytes-u32 0) (bytes-u32 9) "ab"))
+  (reject-xao7-sec "text definition past .text" 6 (xdef 17 "f"))
+  (reject-xao7-sec "cdata definition past .cdata" 9 (xdef 33 "c"))
+  (reject-xao7-sec "xclo definition past .cdata" 14 (xdef 40 "xclo:f"))
+  (reject-xao7-sec "symbol index out of range" 10 (u32s (list 1 1) nil))
+  (reject-xao7-sec "text relocation past .text" 10 (u32s (list 13 0) nil))
+  (reject-xao7-sec "local relocation target past .cdata" 11 (u32s (list 0 (fxor 2147483648 (fxor 1610612736 33))) nil))
+  (reject-xao7-sec "cdata relocation past .cdata" 11 (u32s (list 28 0) nil))
+  (reject-xao7-sec "relocation symbol framing" 12 (cat (bytes-u32 10) "ext"))
+  (reject-xao7-sec "export framing (arity missing)" 13 (cat (xstr "f") (bytes-u32 0) (bytes-u32 16)))
+  (reject-xao7-sec "export closure past .cdata" 13 (bytes-concat (list (xstr "f") (bytes-u32 24) (bytes-u32 16) (bytes-u32 2))))
+  (reject-xao7-sec "uniqueness table framing" 15 (cat (xstr "f") (bytes-u32 1)))
+  (reject-xao7-sec "capability export table framing" 17 (bytes-u32 9))
+  (let ((empty-g (with-sec (with-sec (rich-xao7-secs) 3 "" 0 nil) 7 (xdef 0 "gv") 0 nil)))
+    (require-err "gdata definition in an empty .gdata" (check-xao7 (xao7-of 0 empty-g 16))))
+  (require-err "init flag without init_sym" (check-xao7 (xao7-of 2 (rich-xao7-secs) 16)))
+  (require-err "init_sym without init flag" (check-xao7 (xao7-of 0 (with-sec (rich-xao7-secs) 1 "init" 0 nil) 16)))
+  (require-ok "init flag with init_sym" (check-xao7 (xao7-of 2 (with-sec (rich-xao7-secs) 1 "init" 0 nil) 16)))
+  (let ((a64 (with-sec (with-sec (rich-xao7-secs) 10 (u32s (list 4 0) nil) 0 nil) 11 "" 0 nil)))
+    (require-ok "AArch64 word-aligned CALL26" (check-xao7 (xao7-of 16 a64 16)))
+    (require-err "AArch64 misaligned CALL26" (check-xao7 (xao7-of 16 (with-sec a64 10 (u32s (list 2 0) nil) 0 nil) 16)))
+    (require-ok "AArch64 ABS64" (check-xao7 (xao7-of 16 (with-sec a64 10 (u32s (list (fxor 1610612736 8) 0) nil) 0 nil) 16)))
+    (require-err "AArch64 ABS64 past .text" (check-xao7 (xao7-of 16 (with-sec a64 10 (u32s (list (fxor 1610612736 12) 0) nil) 0 nil) 16))))
+  (print "  XAO1 linker parity + XAO7 internal framing ok")
+  t)
+
+;; Arbitrarily deep payload for the wire-depth regressions.
+(data Nest
+  (NLeaf)
+  (NNode (inner Nest)))
+
+;; Counter state for the Nest-typed servers.
+(data NState
+  (NCount (n i64)))
+
+;; Server and registry aliases for Nest requests, casts and upgrade extras.
+(type NestSrv (reload/ReloadSrvPid NState Nest str Nest Nest))
+(type NestReg (reload/ReloadRegPid NState Nest str Nest Nest))
+
+;; n NNode levels around acc.
+(def- nest ((n i64) (acc Nest)) -> Nest
+  (if (fx<= n 0) acc (nest (fx- n 1) (NNode acc))))
+
+;; Number of NNode levels in x.
+(def- nest-depth ((x Nest) (d i64)) -> i64
+  (match x ((NLeaf) d) ((NNode y) (nest-depth y (fx+ d 1)))))
+
+;; Count calls and report the request depth.
+(def- nest-call ((st NState) (req Nest)) -> (pair NState str)
+  (match st ((NCount n) (cons (NCount (fx+ n 1)) (cat "depth:" (str (nest-depth req 0)) ":" (str (fx+ n 1)))))))
+
+;; Add the cast payload's depth to the counter.
+(def- nest-cast ((st NState) (msg Nest)) -> NState
+  (match st ((NCount n) (NCount (fx+ n (nest-depth msg 0))))))
+
+;; Identity migration.
+(def- nest-change ((_v sym) (st NState) (_x Nest)) -> (res/Result NState str)
+  (res/Ok st))
+
+;; Throwaway mailbox used to find the wire encoder's depth limit.
+(def- drain-forever () -> sym !actors
+  (recv-match (_ (drain-forever))))
+
+;; Largest NNode count a client's SrvCall can still carry (the server re-wraps it one level deeper).
+(def- max-call-depth ((sink NestSrv) (inbox (pid (reload/ReloadSrvReply str))) (k i64)) -> i64 (!actors !try)
+  (let ((r (xa-try (lambda () -> bool (send sink (reload/SrvCall 0 inbox (nest k (NLeaf))))))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (max-call-depth sink inbox (fx+ k 1)) (fx- k 1))))
+
+;; Requests, casts and upgrade extras at the wire depth limit fail alone; the server keeps serving.
+(def- regression-wire-depth () -> bool (!io !actors !try)
+  (let* (((reg NestReg) (reload/reload-registry-start))
+         ((meta (map sym str)) (map))
+         ((inbox (pid (reload/ReloadSrvReply str))) (self))
+         ((sink NestSrv) (spawn (lambda () (drain-forever)) nil))
+         (k (max-call-depth sink inbox 200)))
+    (sup/exit-actor sink 'kill)
+    (require-ok "nest v1" (reload/reload-register-version reg (reload/make-version-spec 'n1 nest-call nest-cast nest-change nil nil meta)))
+    (require-ok "nest v2" (reload/reload-register-version reg (reload/make-version-spec 'n2 nest-call nest-cast nest-change nil nil meta)))
+    (let ((srv (require-ok "nest server" (reload/reload-server-start reg 'n1 (NCount 0)))))
+      (assert-ok "depth probe found the encoder limit" (fx> k 200))
+      (let ((why (require-err "over-deep call rejected" (reload/reload-call-result srv (nest k (NLeaf)) 2000))))
+        (assert-ok "over-deep call reports why" (fx>= (string-find why "not deliverable" 0) 0)))
+      (let* ((t0 (sys-time-ns))
+             (why (require-err "unsendable call rejected" (reload/reload-call-result srv (nest (fx+ k 1) (NLeaf)) 5000)))
+             (ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok "unsendable call reports why" (fx>= (string-find why "request not deliverable" 0) 0))
+        (assert-ok "unsendable call fails fast, not at its timeout" (fx< ms 2000)))
+      (require-err "unsendable upgrade extra rejected" (reload/reload-upgrade srv 'n2 (nest (fx+ k 1) (NLeaf)) 5000 0))
+      (assert-ok "server survives an over-deep call" (equal (reload/reload-call srv (nest 2 (NLeaf)) 2000) "depth:2:1"))
+      (reload/reload-cast srv (nest k (NLeaf)))
+      (let ((st (require-some "status after over-deep cast" (reload/reload-status srv 2000))))
+        (assert-ok "over-deep cast dropped with an error" (fx>= (string-find (reload/reloadstatus-last-error st) "not deliverable" 0) 0)))
+      (require-err "over-deep upgrade extra rejected" (reload/reload-upgrade srv 'n2 (nest k (NLeaf)) 2000 0))
+      (let ((st (require-some "status after over-deep upgrade" (reload/reload-status srv 2000))))
+        (assert-ok "still on n1 after a rejected upgrade" (eq (reload/reloadstatus-version st) 'n1)))
+      (assert-ok "state untouched by rejected payloads" (equal (reload/reload-call srv (NLeaf) 2000) "depth:0:2"))
+      (assert-ok "normal upgrade still works" (eq (require-ok "n2" (reload/reload-upgrade srv 'n2 (NLeaf) 2000 0)) 'n2))
+      (assert-ok "wire-depth server stop" (reload/reload-server-stop srv 2000)))
+    (reload/reload-registry-stop reg)
+    (print (cat "  wire-depth payloads (" (str k) " levels) fail alone; reload server survives"))
+    t))
+
+;; V1 that cannot serve a request only the new version understands.
+(def- strict-v1-call ((st AppState) (req str)) -> (pair AppState str)
+  (if (equal req "v2only") (error "v1 cannot serve v2only") (v1-call st req)))
+
+;; V2 serving a v2-only request on top of the usual handlers.
+(def- v2only-call ((st AppState) (req str)) -> (pair AppState str)
+  (if (equal req "v2only")
+    (match st ((StateV2 c tot s) (cons (StateV2 (fx+ c 5) (fx+ tot 50) (fx+ s 1)) "v2only:ok")) (_ (error "expected v2")))
+    (v2-call st req)))
+
+;; Fail a canary probe without touching the canary.
+(def- failing-probe ((_w AppSrv)) -> (res/Result bool str) (!io !actors)
+  (res/Err "probe says no"))
+
+;; A v2-only canary request succeeds (replay divergence is only recorded), a fleet abort runs the
+;; version's rollback hook, a zero timeout never mutates state, and duplicate fleet pids are refused.
+(def- regression-canary-and-fleet-rules () -> bool (!io !actors !try)
+  (let* (((reg AppReg) (reload/reload-registry-start))
+         ((meta (map sym str)) (map)))
+    (require-ok "strict v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 strict-v1-call v1-cast v1-code-change nil nil meta)))
+    (require-ok "v2only" (reload/reload-register-version reg (reload/make-version-spec 'v2 v2only-call v2-cast v2-code-change nil v2-health meta)))
+    (require-ok "hooked v2" (reload/reload-register-version reg
+                              (reload/make-version-spec 'v2-hook v2-call v2-cast v2-code-change canary-rollback-hook v2-health meta)))
+    (let ((srv (require-ok "canary server" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
+      (require-ok "canary upgrade" (reload/reload-upgrade srv 'v2 "" 5000 5000))
+      (assert-ok "v2-only canary request served" (equal (reload/reload-call srv "v2only" 5000) "v2only:ok"))
+      (assert-ok "v2-only write kept" (equal (reload/reload-call srv "get" 5000) "v2:get:5:50:1"))
+      (let ((st (require-some "divergence status" (reload/reload-status srv 2000))))
+        (assert-ok "still canarying v2" (and (eq (reload/reloadstatus-version st) 'v2) (reload/reloadstatus-canary-active st)))
+        (assert-ok "divergence counted" (fx= (reload/reloadstatus-shadow-divergences st) 1))
+        (assert-ok "divergence recorded" (fx>= (string-find (reload/reloadstatus-last-error st) "diverged" 0) 0))
+        (assert-ok "no rollback for a divergence" (fx= (reload/reloadstatus-rollback-count st) 0)))
+      (assert-ok "zero timeout fails without sending" (fx>= (string-find (require-err "zero timeout" (reload/reload-call-result srv "inc" 0)) "zero timeout" 0) 0))
+      (assert-ok "zero timeout left state alone" (equal (reload/reload-call srv "get" 5000) "v2:get:5:50:1"))
+      (assert-ok "canary server stop" (reload/reload-server-stop srv 2000)))
+    (let ((fleet (require-ok "hook fleet" (reload/reload-fleet-start reg 'v1 (StateV1 3 3) 2))))
+      (let ((report (require-ok "aborted canary rollout"
+                      (reload/reload-fleet-upgrade reg fleet 'v2-hook "" 'canary 5000 5000 failing-probe))))
+        (assert-ok "probe failure aborts" (not (reload/fleetupgradereport-committed report)))
+        (assert-ok "canary restored" (eq (reload/fleetworkeroutcome-rollback (car (reload/fleetupgradereport-workers report))) 'restored)))
+      (assert-ok "fleet abort ran the rollback hook" (equal (reload/reload-call (car fleet) "get" 5000) "v1:get:3:103"))
+      (assert-ok "untouched worker unchanged" (equal (reload/reload-call (nth 1 fleet) "get" 5000) "v1:get:3:3"))
+      (let ((dup (require-err "duplicate pids refused" (reload/reload-fleet-upgrade reg (list (car fleet) (car fleet)) 'v2 "" 'atomic 1000 0 nil)))
+            (st (require-some "duplicate target status" (reload/reload-status (car fleet) 2000))))
+        (assert-ok "duplicate pid error" (fx>= (string-find dup "duplicate" 0) 0))
+        (assert-ok "duplicate fleet never touched the worker"
+          (and (eq (reload/reloadstatus-version st) 'v1) (not (reload/reloadstatus-suspended st))
+               (fx= (reload/reloadstatus-upgrade-count st) 1))))
+      (reload/reload-fleet-stop fleet 2000))
+    (reload/reload-registry-stop reg)
+    (print "  v2-only canary requests, fleet-abort hooks, zero timeouts, duplicate pids ok")
+    t))
+
+;; Reserve srv for owner with a lease ending lease-ms from now, then stage target under that owner.
+(def- stage-under-owner ((srv AppSrv) (owner (pid sym)) (target sym) (lease-ms i64)) -> bool (!io !actors)
+  (let (((inbox (pid (reload/ReloadSrvReply str))) (self))
+        (far 900000000000000000))
+    (send srv (reload/SrvSuspend 11 inbox far (fx+ (sys-time-ns) (fx* lease-ms 1000000)) owner t))
+    (recv-match ((reload/SrvBoolReply 11 ok) (assert-ok "fleet reservation" ok)) ((:after 5000) (error "t45 FAIL: reservation reply")))
+    (send srv (reload/SrvUpgrade 12 inbox target "" far 0 owner nil))
+    (recv-match
+      ((reload/SrvUpgradeReply 12 out) (eq (require-ok "staged under owner" out) target))
+      ((:after 5000) (error "t45 FAIL: staging reply")))))
+
+;; An expired fleet lease restores only on a definitive abort: with the registry unreachable the
+;; decision is unknown and the staged version stays held instead of splitting the fleet.
+(def- regression-fleet-unknown-decision () -> bool (!io !actors !try)
+  (let* (((meta (map sym str)) (map))
+         ((reg AppReg) (reload/reload-registry-start))
+         ((reg2 AppReg) (reload/reload-registry-start))
+         ((owner (pid sym)) (spawn (lambda () 'fleet-owner) nil)))
+    (require-ok "unknown v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 v1-call v1-cast v1-code-change nil nil meta)))
+    (require-ok "unknown v2" (reload/reload-register-version reg (reload/make-version-spec 'v2 v2-call v2-cast v2-code-change nil v2-health meta)))
+    (require-ok "aborted v1" (reload/reload-register-version reg2 (reload/make-version-spec 'v1 v1-call v1-cast v1-code-change nil nil meta)))
+    (require-ok "aborted v2" (reload/reload-register-version reg2 (reload/make-version-spec 'v2 v2-call v2-cast v2-code-change nil v2-health meta)))
+    (let ((held (require-ok "unknown server" (reload/reload-server-start reg 'v1 (StateV1 4 4))))
+          (back (require-ok "aborted server" (reload/reload-server-start reg2 'v1 (StateV1 4 4)))))
+      (assert-ok "staged for unknown" (stage-under-owner held owner 'v2 400))
+      (assert-ok "staged for abort" (stage-under-owner back owner 'v2 400))
+      (reload/reload-registry-stop reg)
+      (recv-match ((:after 900) t))
+      (let ((st (require-some "held status" (reload/reload-status held 3000))))
+        (assert-ok "unknown decision keeps the staged version" (eq (reload/reloadstatus-version st) 'v2))
+        (assert-ok "unknown decision keeps holding" (reload/reloadstatus-suspended st))
+        (assert-ok "unknown decision keeps the snapshot" (reload/reloadstatus-canary-active st))
+        (assert-ok "unknown decision never rolls back" (fx= (reload/reloadstatus-rollback-count st) 0))
+        (assert-ok "unknown decision recorded" (fx>= (string-find (reload/reloadstatus-last-error st) "unconfirmed" 0) 0)))
+      (let ((st (require-some "aborted status" (reload/reload-status back 3000))))
+        (assert-ok "definitive abort restores v1" (eq (reload/reloadstatus-version st) 'v1))
+        (assert-ok "definitive abort releases" (not (reload/reloadstatus-suspended st)))
+        (assert-ok "definitive abort counted" (fx= (reload/reloadstatus-rollback-count st) 1)))
+      (assert-ok "aborted worker state restored" (equal (reload/reload-call back "get" 2000) "v1:get:4:4"))
+      (reload/reload-server-stop held 2000)
+      (reload/reload-server-stop back 2000))
+    (reload/reload-registry-stop reg2)
+    (print "  unconfirmed fleet decision holds; definitive abort restores")
+    t))
+
+;; Local id of a pid printed as "#<pid:N.L>".
+(def- pid-local ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len s)) acc)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (pid-local s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    ((fx= (byte s i) 46) (pid-local s (fx+ i 1) 0))
+    (t (pid-local s (fx+ i 1) acc))))
+
+;; Local id of a freshly spawned marker actor (local ids are allocated sequentially).
+(def- spawn-mark () -> i64 !actors
+  (let (((p (pid sym)) (spawn (lambda () 'mark) nil)))
+    (pid-local (format-sexp p) 0 0)))
+
+;; Ask every local pid in [id, hi) for reload status (only reload servers answer).
+(def- ping-range ((id i64) (hi i64) (inbox (pid (reload/ReloadSrvReply str)))) -> bool (!actors !net)
+  (if (fx>= id hi)
+    t
+    (let (((p AppSrv) (make-pid 0 id)))
+      (send p (reload/SrvGetStatus id inbox))
+      (ping-range (fx+ id 1) hi inbox))))
+
+;; Count status replies arriving within a short quiet window.
+(def- count-replies ((n i64)) -> i64 !actors
+  (recv-match
+    ((reload/SrvStatusReply _ _) (count-replies (fx+ n 1)))
+    ((:after 100) n)))
+
+;; Liveness verdict for one local pid id, tagged so other mail is never mistaken for it.
+(data AliveRep
+  (AliveIs (id i64) (alive bool)))
+
+;; True unless local pid id has exited, probed through a short-lived exit-trapping link proxy.
+(def- local-alive-p ((id i64)) -> bool (!actors !net)
+  (let* (((p (pid sym)) (make-pid 0 id))
+         ((me (pid AliveRep)) (self)))
+    (spawn (lambda ()
+             (sup/trap-exit t)
+             (sup/link p)
+             (send me (AliveIs id (recv-match
+                                    ((list 'exit q _) :when (equal q p) nil)
+                                    ((:after 0) (sup/unlink p) t)))))
+           nil)
+    (recv-match ((AliveIs i a) :when (fx= i id) a) ((:after 5000) t))))
+
+;; Count local pids in [id, hi) that are still alive.
+(def- count-alive ((id i64) (hi i64) (n i64)) -> i64 (!actors !net)
+  (if (fx>= id hi) n (count-alive (fx+ id 1) hi (if (local-alive-p id) (fx+ n 1) n))))
+
+;; Send n junk lists to p. Each one is wire-encoded by its sender and decoded by the single consumer, so
+;; four flooders keep that consumer behind however cheap its mailbox lock or immediate fast paths are.
+(def- flood ((p (pid (list i64))) (n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (send p (list n n n)) (flood p (fx- n 1)))))
+
+;; Completion notice from a flooding helper.
+(data FloodRep
+  (Flooded))
+
+;; Flood p from k concurrent helpers (n junk lists each, so a single consumer falls behind) and wait
+;; for all of them to finish.
+(def- flood-par ((p (pid (list i64))) (k i64) (n i64)) -> bool !actors
+  (let (((me (pid FloodRep)) (self)))
+    (spawn-flooders p me k n)
+    (await-flooders k)))
+
+;; Spawn k flooding helpers.
+(def- spawn-flooders ((p (pid (list i64))) (me (pid FloodRep)) (k i64) (n i64)) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn (lambda () (flood p n) (send me (Flooded))) nil)
+      (spawn-flooders p me (fx- k 1) n))))
+
+;; Wait for k flooding helpers.
+(def- await-flooders ((k i64)) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (recv-match
+      ((Flooded) (await-flooders (fx- k 1)))
+      ((:after 60000) (error "t45 FAIL: flooding helper timeout")))))
+
+;; Spawn a marker every 20 ms (up to tries times) until an actor other than the markers appears after
+;; prev; returns (pair last-marker appeared).
+(def- await-spawn ((prev i64) (tries i64)) -> (pair i64 bool) !actors
+  (recv-match ((:after 20) t))
+  (let ((m (spawn-mark)))
+    (cond
+      ((fx> (fx- m prev) 1) (cons m t))
+      ((fx<= tries 0) (cons m nil))
+      (t (await-spawn m (fx- tries 1))))))
+
+;; Outcome of one dead-server dispatch trial.
+(struct DeadTrial (early bool) (late bool) (alive i64) (server-alive bool) (module-alive bool) (bystander (? str)))
+
+;; Backlog the version's module actor (reload-register-version spawns it first, so its local id is the
+;; marker's plus one) from four concurrent flooders, start a call so the server waits linked to that
+;; dispatcher, kill the server, and let the dispatcher reach the call: it spawns the worker for a dead server.
+;; Flood depth adapts across retries so the backlog outlasts the pre-kill window without exceeding srv-business's
+;; 5000 ms dispatch deadline on loaded CI runners or QEMU.
+(def- dead-server-trial ((ref i64) (per-flooder i64)) -> DeadTrial (!io !actors !try !net)
+  (let* (((meta (map sym str)) (map))
+         ((reg AppReg) (reload/reload-registry-start))
+         ((inbox (pid (reload/ReloadSrvReply str))) (self))
+         (m (spawn-mark))
+         (_v (require-ok "dispatch v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 v1-call v1-cast v1-code-change nil nil meta))))
+         (mp-id (fx+ m 1))
+         (srv (require-ok "victim server" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+         (other (require-ok "bystander server" (reload/reload-server-start reg 'v1 (StateV1 0 0))))
+         (_f (flood-par (make-pid 0 mp-id) 4 per-flooder))
+         (_c (send srv (reload/SrvCall ref inbox "inc")))
+         (early (recv-match
+                  ((reload/SrvCallReply got _) :when (fx= got ref) t)
+                  ((reload/SrvCallFailed got _) :when (fx= got ref) t)
+                  ((:after 80) nil)))
+         (_k (sup/exit-actor srv 'kill))
+         (m0 (spawn-mark))
+         (seen (if early (cons m0 nil) (await-spawn m0 280)))
+         (_d (recv-match ((:after 200) t)))
+         (trial (make-deadtrial early (cdr seen) (count-alive (fx+ m0 1) (car seen) 0)
+                                (local-alive-p (pid-local (format-sexp srv) 0 0)) (local-alive-p mp-id)
+                                (reload/reload-call other "inc" 5000))))
+    (reload/reload-server-stop other 2000)
+    (reload/reload-registry-stop reg)
+    trial))
+
+;; Adapt flood depth between trials: double when the call completed before kill, halve when the backlog
+;; expired the 5000 ms dispatch deadline.
+(def- next-flood-depth ((cur i64) (early bool) (late bool)) -> i64
+  (cond
+    (late cur)
+    (early (let ((d (fx* cur 2))) (if (fx> d 160000) 160000 d)))
+    (t (let ((h (fxshr cur 1))) (if (fx< h 1000) 1000 h)))))
+
+;; A worker dispatched for a server that is already dead exits at once through its link instead of staying
+;; parked until the operation deadline, and killing a server linked to the version's shared module actor
+;; leaves that dispatcher, and so the version's other servers, running. Trials repeat (up to n) until a
+;; dispatch landed after the kill, so a loaded host cannot make the check vacuous.
+(def- regression-dead-server-dispatch ((n i64) (late i64) (per-flooder i64)) -> bool (!io !actors !try !net)
+  (if (or (fx<= n 0) (fx>= late 2))
+    (progn
+      (assert-ok "dispatcher spawned workers for already-dead servers" (fx> late 0))
+      (print (cat "  workers for killed servers exit at once (" (str late) " late dispatches); dispatcher survives"))
+      t)
+    (let ((tr (dead-server-trial n per-flooder)))
+      (assert-ok "killed server is dead" (not (deadtrial-server-alive tr)))
+      (assert-ok "no worker outlives its killed server" (fx= (deadtrial-alive tr) 0))
+      (assert-ok "killing a server spares the shared dispatcher" (deadtrial-module-alive tr))
+      (assert-ok "bystander server still served" (equal (deadtrial-bystander tr) "v1:1:1"))
+      (regression-dead-server-dispatch (fx- n 1) (fx+ late (if (deadtrial-late tr) 1 0))
+                                       (next-flood-depth per-flooder (deadtrial-early tr) (deadtrial-late tr))))))
+
+;; Completion notice from a fleet-start-round registry stopper helper.
+(data StopperRep
+  (StopperDone (round i64)))
+
+;; Start a fleet while a helper stops its registry: a failed start leaves no server running.
+(def- fleet-start-round ((d i64)) -> i64 (!io !actors !try !net)
+  (let* (((meta (map sym str)) (map))
+         ((reg AppReg) (reload/reload-registry-start))
+         ((inbox (pid (reload/ReloadSrvReply str))) (self))
+         ((done-to (pid StopperRep)) (self)))
+    (require-ok "round v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 v1-call v1-cast v1-code-change nil nil meta)))
+    (let* ((m0 (spawn-mark))
+           (_h (spawn (lambda ()
+                        (recv-match ((:after d) t))
+                        (reload/reload-registry-stop reg)
+                        (send done-to (StopperDone d)))
+                      nil))
+           (r (reload/reload-fleet-start reg 'v1 (StateV1 0 0) 64))
+           (m1 (spawn-mark))
+           (failed (match r
+                     ((res/Ok fleet)
+                      (reload/reload-fleet-stop fleet 2000)
+                      0)
+                     ((res/Err _)
+                      (recv-match ((:after 50) t))
+                      (ping-range (fx+ m0 1) m1 inbox)
+                      (assert-ok "failed fleet start leaves no orphan server" (fx= (count-replies 0) 0))
+                      1))))
+      (recv-match
+        ((StopperDone r0) :when (fx= r0 d) failed)
+        ((:after 5000) failed)))))
+
+;; Run rounds with staggered registry stops so some starts fail part-way.
+(def- regression-fleet-start-cleanup ((d i64) (n i64) (failed i64)) -> bool (!io !actors !try !net)
+  (if (fx>= d n)
+    (progn
+      (print (cat "  partial fleet starts cleaned up (" (str failed) "/" (str n) " rounds failed part-way or early)"))
+      t)
+    (regression-fleet-start-cleanup (fx+ d 1) n (fx+ failed (fleet-start-round d)))))
+
+;; Run live reloading, regression probes, and artifact integrity checks.
+(def xa-cli-main () -> i64 (!io !fs !actors !try !net !dyn)
+  (let* ((args (cli-args))
+         (real-xao (if (null args) nil (car args)))
+         ((reg AppReg) (reload/reload-registry-start)))
+    (register-all-specs reg)
+    (run-phase-1-live-migration reg)
+    (run-phase-2-code-change-rollbacks reg)
+    (run-phase-3-canary-and-fleet reg)
+    (run-phase-4-xao-validation reg real-xao)
+    (run-phase-5-downgrade-and-audit reg)
+    (assert-ok "five-worker atomic regression" (regression-fleet-snapshot 'atomic))
+    (assert-ok "five-worker canary regression" (regression-fleet-snapshot 'canary))
+    (regression-deadlines-and-mailbox reg)
+    (regression-xao-manifest)
+    (regression-idle-cpu reg)
+    (assert-ok "XAO differentials" (regression-xao-differentials))
+    (assert-ok "wire depth" (regression-wire-depth))
+    (assert-ok "canary + fleet rules" (regression-canary-and-fleet-rules))
+    (assert-ok "unknown fleet decision" (regression-fleet-unknown-decision))
+    (assert-ok "partial fleet start cleanup" (regression-fleet-start-cleanup 0 8 0))
+    (assert-ok "dead-server dispatch" (regression-dead-server-dispatch 8 0 20000))
+    (assert-ok "reg-stop" (reload/reload-registry-stop reg))
+    (print "PASS t45_acr_hot_reload")
+    0))

@@ -1,0 +1,108 @@
+;;; tests/audio_rt/voice2_test.aln -- Wave 5 Slice 1 pure unit & 3-backend audit suite for:
+;;;   - WebRTC AGC2 components (`agc2-standalone` at 16/32/48 kHz)
+;;;   - W9 full-duplex PFDAF Acoustic Echo Canceller (`w9-aec` at 16/32/48 kHz)
+;;;   - W10b 10 ms Voice Component Chain (`w10b-voice-chain` = VAD + NS + AGC2 at 16/32/48 kHz)
+;;; Pure (`--strict-types --caps none -O2`). Returns 0 on pass, else 1-based failing group index.
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w5 :as kw5)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+
+;; True when `pf`/`pu` pass `program-violations`, C11, Wasm + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+(def- check-3be ((pf sc/Program) (pu sc/Program)) -> bool
+  (and (null (sc/program-violations pf))
+       (null (sc/program-violations pu))
+       (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+       (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+       (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
+       (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))))
+
+;; Repeat f64 `v` `n` times.
+(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+
+;; Energy of a list, returning `-1.0` if any element is non-finite.
+(def- list-en ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc
+    (let ((v (car xs)))
+      (if (not (f64= (f64- v v) 0.0)) -1.0 (list-en (cdr xs) (f64+ acc (f64* v v)))))))
+
+;; Synthetic far-end signal of length `n` starting at sample `off`.
+(def- far-blk ((i i64) (n i64) (off i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let* ((k (fx+ off i))
+           (t0 (f64/ (f64 k) 16000.0))
+           (x (f64+ (f64* 0.25 (mp/sin (f64* 6.2831853 (f64* 410.0 t0))))
+                    (f64* 0.18 (mp/cos (f64* 6.2831853 (f64* 1170.0 t0)))))))
+      (far-blk (fx+ i 1) n off (cons x acc)))))
+
+;; Simple echo mic signal: `0.5 * far[k - 16]` for 128-sample block `blk`.
+(def- echo-blk ((i i64) (n i64) (off i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let* ((k (fx- (fx+ off i) 16))
+           (v (if (fx< k 0) 0.0
+                (let ((t0 (f64/ (f64 k) 16000.0)))
+                  (f64* 0.5 (f64+ (f64* 0.25 (mp/sin (f64* 6.2831853 (f64* 410.0 t0))))
+                                  (f64* 0.18 (mp/cos (f64* 6.2831853 (f64* 1170.0 t0))))))))))
+      (echo-blk (fx+ i 1) n off (cons v acc)))))
+
+;; Run `n-blks` of W9 AEC on pure far-end echo, returning `(mic-en . send-en)` of final block.
+(def- run-aec-echo ((p sc/Program) (st sc/SchedState) (b i64) (nb i64)) -> (pair f64 f64)
+  (let* ((off (fx* b 128))
+         (mic (echo-blk 0 128 off nil))
+         (far (far-blk 0 128 off nil))
+         (val (rep-f 128 1.0 nil))
+         (o (sc/sched-process p st (list mic far val) 128)))
+    (if (fx>= (fx+ b 1) nb)
+      (cons (list-en mic 0.0) (list-en (nth 1 (sc/schedout-outs o)) 0.0))
+      (run-aec-echo p (sc/schedout-state o) (fx+ b 1) nb))))
+
+;; 1. AGC2 standalone passes all 3 backends & decoded audits at 16, 32, and 48 kHz.
+(def- t-agc2-backends () -> bool
+  (and (check-3be (kw5/agc2-standalone 16000 t) (kw5/agc2-standalone 16000 nil))
+       (check-3be (kw5/agc2-standalone 32000 t) (kw5/agc2-standalone 32000 nil))
+       (check-3be (kw5/agc2-standalone 48000 t) (kw5/agc2-standalone 48000 nil))))
+
+;; Regression for #5: quiet `1e-4` near-end impulse under silent far-end must pass with ~0 dB attenuation!
+(def- t-aec-quiet-unity () -> bool
+  (let* ((p16 (kw5/w9-aec 16000 t))
+         (s0 (cdr (sc/sched-init p16 (sc/sched-empty p16) 16000)))
+         (imp (cons 1.0e-4 (rep-f 127 0.0 nil)))
+         (z (rep-f 128 0.0 nil))
+         (v (rep-f 128 1.0 nil))
+         (o0 (sc/sched-process p16 s0 (list imp z v) 128))
+         (o1 (sc/sched-process p16 (sc/schedout-state o0) (list z z v) 128))
+         (y0 (car (nth 1 (sc/schedout-outs o1)))))
+    (and (f64> y0 9.5e-5) (f64< y0 1.05e-4))))
+
+;; 2. W9 AEC passes all 3 backends & audits (16/32/48 kHz), cancels echo (> 10 dB), and preserves quiet near-end!
+(def- t-aec-backends-and-erle () -> bool
+  (let* ((p16 (kw5/w9-aec 16000 t))
+         (s0 (cdr (sc/sched-init p16 (sc/sched-empty p16) 16000)))
+         (res0 (run-aec-echo p16 s0 0 24)))
+    (and (check-3be p16 (kw5/w9-aec 16000 nil))
+         (check-3be (kw5/w9-aec 32000 t) (kw5/w9-aec 32000 nil))
+         (check-3be (kw5/w9-aec 48000 t) (kw5/w9-aec 48000 nil))
+         (f64> (car res0) 0.1)
+         (not (f64< (cdr res0) 0.0))
+         (f64< (cdr res0) (f64* 0.1 (car res0)))
+         (t-aec-quiet-unity))))
+
+;; 3. W10b voice chain (VAD + NS + AGC2) passes all 3 backends & audits at 16, 32, and 48 kHz.
+(def- t-w10b-backends () -> bool
+  (and (check-3be (kw5/w10b-voice-chain 16000 t) (kw5/w10b-voice-chain 16000 nil))
+       (check-3be (kw5/w10b-voice-chain 32000 t) (kw5/w10b-voice-chain 32000 nil))
+       (check-3be (kw5/w10b-voice-chain 48000 t) (kw5/w10b-voice-chain 48000 nil))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)) 1))

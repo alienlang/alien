@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Return-only type parameters are not bottom when the body can fill them from gradual sources (funcall,
+;; untyped callbacks): joining such results with (Some 17) stays (Option any), so these programs compile and run.
+(data (Option a) (None) (Some (val a)))
+(data (Either a b) (Lft (l a)) (Rgt (r b)))
+
+;; Consumes a string payload.
+(def needs-str ((opt (Option str))) -> i64 (match opt ((Some s) (string-length s)) (None 0)))
+
+;; Maps an untyped callback over an option; b is filled by funcall, not by any typed input.
+(def opt-map ((f fn) (o (Option a))) -> (Option b)
+  (match o (None (None)) ((Some v) (Some (funcall f v)))))
+
+;; Returns whatever an untyped callback produces.
+(def call-fn ((f fn)) -> a (funcall f))
+
+;; Defaults a missing option through an untyped callback (a is shared with x but filled by funcall).
+(def opt-or ((x (Option a)) (d fn)) -> (Option a) (match x ((Some v) x) (None (Some (funcall d)))))
+
+;; Returns the first present option; a = i64 comes from the second argument.
+(def first2 ((x (Option a)) (y (Option a))) -> (Option a) (if (some-p x) x y))
+
+;; Consumes a plain string.
+(def needs-s ((s str)) -> i64 (string-length s))
+
+;; Each join mixes a gradual producer with an i64 branch; the taken branch is well typed at runtime.
+(def main ()
+  (list (needs-str (if (> 2 1) (opt-map (lambda (n) (str n)) (Some 41)) (Some 17)))
+        (needs-s (if (> 2 1) (call-fn (lambda () "hi")) 17))
+        (needs-str (if (> 2 1) (opt-or (None) (lambda () "s")) (Some 17)))
+        (match (first2 (None) (Some 17)) ((Some n) n) (None 0))))

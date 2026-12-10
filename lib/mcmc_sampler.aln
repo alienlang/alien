@@ -1,0 +1,317 @@
+;;; Pure Hamiltonian and random-walk Metropolis sampling.
+(module mcmc_sampler
+  (import prob_limits :as p)
+  (import ml.math_pure :as m)
+  (import prop :as rng)
+  (import result :as r)
+  (export HmcOptions make-HmcOptions MhOptions make-MhOptions McmcChain mcmcchain-draws mcmcchain-accepted
+    mcmcchain-divergent mcmcchain-step-size hmc hmc-chains mh)
+
+  ;; Adaptation uses a target acceptance probability of 0.8 and ends with warmup.
+  (struct HmcOptions (warmup i64) (draws i64) (step-size f64) (leapfrog-steps i64) (adapt bool))
+  ;; Isotropic Gaussian random walk with a fixed per-coordinate proposal deviation.
+  (struct MhOptions (warmup i64) (draws i64) (scale f64))
+  ;; Draws are time-major; counts exclude warmup proposals.
+  (struct McmcChain (draws f64-vec) (accepted i64) (divergent i64) (step-size f64))
+
+  ;; Caches the gradient and density at the current position across transitions.
+  (struct Point (q f64-vec) (logp f64) (grad f64-vec))
+  ;; Keeps the log acceptance probability so fixed-step chains need not exponentiate it.
+  (struct Move (point Point) (log-accept f64) (accepted bool) (divergent bool))
+  ;; Nesterov dual-averaging state, with a separate smoothed log step estimate.
+  (struct Adapt (mu f64) (hbar f64) (log-average f64))
+  ;; Explicit work item makes the chain seed independent of scheduling.
+  (struct Job (start f64-vec) (id i64))
+  (type Target (fn (f64-vec) (pair f64 f64-vec)))
+  (type Density (fn (f64-vec) f64))
+
+  ;; Body-only inline finiteness check avoiding cross-module call overhead.
+  (defmacro fin-p (x)
+    `(f64= (f64- ,x ,x) 0.0))
+
+  ;; Bounds the total steps and output, across the whole batch, before allocating any draws.
+  (def- bounds? ((dim i64) (chains i64) (warm i64) (draws i64) (steps i64) (l p/ProbLimits)) -> bool
+    (let ((cap (p/problimits-max-cells l)) (work (p/problimits-max-work l)))
+      (and (p/limits? l) (fx> dim 0) (fx> chains 0) (fx<= chains cap) (fx> draws 0) (fx<= draws cap)
+           (fx>= warm 0) (fx<= warm cap) (fx> steps 0) (fx<= steps work) (p/fits? chains dim cap)
+           (p/fits? (fx* chains dim) draws cap) (p/fits? (fx* chains dim) (fx+ draws warm) work)
+           (p/fits? (fx* (fx* chains dim) (fx+ draws warm)) steps work))))
+
+  ;; Rejects NaN, infinity and nonpositive proposal steps before starting work.
+  (def- step? ((eps f64)) -> bool (and (fin-p eps) (f64> eps 0.0)))
+
+  ;; The SplitMix64 stream of prop on the unboxed 32-bit halves (h, l) of its 64-bit state, with no allocation:
+  ;; the fixnum product of two halves wraps modulo 2^61, which keeps its low 32 bits, and fxmulhi supplies bits 60..63,
+  ;; so every half below equals the prop mul32-lo/mul32-hi/add64/xor-shr value it replaces.
+  ;; Low 32 bits of the product of two 32-bit halves.
+  (defmacro mullo (x y) `(fxand (fx* ,x ,y) 4294967295))
+  ;; High 32 bits of the exact (below 2^64) product of two 32-bit halves.
+  (defmacro mulhi (x y) `(fx+ (fxshl (fxmulhi ,x ,y) 28) (fxshr (fxand (fx* ,x ,y) 1152921504606846975) 32)))
+  ;; Binds (nh, nl) to rng/rng-next of the state (h, l): one golden-gamma step modulo 2^64.
+  (defmacro sm-next (h l nh nl &rest body)
+    `(let* ((lo# (fx+ ,l 2135587861)) (,nh (fxand (fx+ (fx+ ,h 2654435769) (fxshr lo# 32)) 4294967295))
+            (,nl (fxand lo# 4294967295)))
+       ,@body))
+  ;; Binds (rh, rl) to h:l xor (h:l >> k) for 0 < k < 32, given mask = 2^k - 1 (the low k bits of h move into l).
+  (defmacro xsr (h l k mask rh rl &rest body)
+    `(let* ((,rh (fxxor ,h (fxshr ,h ,k))) (,rl (fxxor ,l (fxor (fxshr ,l ,k) (fxshl (fxand ,h ,mask) ,(- 32 k))))))
+       ,@body))
+  ;; Binds (rh, rl) to h:l times the 64-bit constant bh:bl modulo 2^64.
+  (defmacro m64 (h l bh bl rh rl &rest body)
+    `(let* ((,rh (fxand (fx+ (fx+ (mulhi ,l ,bl) (mullo ,h ,bl)) (mullo ,l ,bh)) 4294967295)) (,rl (mullo ,l ,bl)))
+       ,@body))
+  ;; 1 - rng/rng-unit-f64 of the state before the stepped state (h, l): the Stafford mix 13 output's top 53 bits over
+  ;; 2^53, reflected into (0,1] so it is safe for logarithms.
+  (defmacro sm-unit (h l)
+    `(xsr ,h ,l 30 1073741823 a# b# (m64 a# b# 3210233709 484763065 c# d# (xsr c# d# 27 134217727 e# f#
+       (m64 e# f# 2496678331 321982955 g# k# (xsr g# k# 31 2147483647 x# y#
+         (f64- 1.0 (f64/ (f64 (fxor (fxshl x# 21) (fxshr y# 11))) 9007199254740992.0))))))))
+
+  ;; Reflects the half-open SplitMix uniform into (0,1], safe for logarithms.
+  (def- unit ((seed rng/PropRng)) -> f64
+    (sm-next (rng/proprng-hi seed) (rng/proprng-lo seed) h l (sm-unit h l)))
+
+  ;; rng/rng-next of a boxed state.
+  (def- next-state ((h i64) (l i64)) -> rng/PropRng (sm-next h l nh nl (rng/make-proprng nh nl)))
+
+  ;; Immutable normals! wrapper returning a pair for random-walk MH.
+  (def- normals-pair ((seed rng/PropRng) (n i64)) -> (pair f64-vec rng/PropRng)
+    (normals-pair-loop (rng/proprng-hi seed) (rng/proprng-lo seed) 0 n (f64-vec-make n 0.0)))
+
+  ;; Builds immutable normal draw vector for MH proposals without extra allocations: lane i is the Box-Muller cosine of
+  ;; the uniforms of the states one and two steps ahead, and the stream moves on two steps.
+  (def- normals-pair-loop ((h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+    (if (fx>= i n) (cons out (rng/make-proprng h l))
+      (sm-next h l sh sl
+        (sm-next sh sl th tl
+          (let* ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl))))) (angle (f64* 6.283185307179586 (sm-unit th tl)))
+                 (z (f64* radius (m/cos angle))))
+            (normals-pair-loop th tl (fx+ i 1) n (f64-vec-set out i z)))))))
+
+  ;; Computes x + eps*d into fresh vector out (6 params -> unboxed eps).
+  (def- step-vector! ((x f64-vec) (d f64-vec) (eps f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((v (f64+ (f64-vec-ref x i) (f64* eps (f64-vec-ref d i)))))
+        (step-vector! x d eps (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Computes x + eps*d without platform-specific vector FMA rounding.
+  (def- step-vector ((x f64-vec) (d f64-vec) (eps f64) (n i64)) -> f64-vec
+    (step-vector! x d eps 0 n (f64-vec-make n 0.0)))
+
+  ;; Checks finiteness of an f64-vec with zero cross-module overhead, four lanes per step: x - x is 0.0 for a finite
+  ;; lane and NaN otherwise, and NaN survives the sum, so one comparison decides each group exactly.
+  (def- all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))) (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
+         (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0) (all-finite? v (fx+ i 4) n) nil)))
+      ((fx>= i n) t)
+      (t (if (fin-p (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n) nil))))
+
+  ;; Sums kinetic energy with the same left-to-right operation order on all targets (4-way unrolled).
+  (def- kinetic ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))
+              (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3)))
+              (a0 (f64+ acc (f64* (f64* 0.5 x0) x0)))
+              (a1 (f64+ a0 (f64* (f64* 0.5 x1) x1)))
+              (a2 (f64+ a1 (f64* (f64* 0.5 x2) x2)))
+              (a3 (f64+ a2 (f64* (f64* 0.5 x3) x3))))
+         (kinetic v (fx+ i 4) n a3)))
+      ((fx= i n) acc)
+      (t (let ((x (f64-vec-ref v i)))
+           (kinetic v (fx+ i 1) n (f64+ acc (f64* (f64* 0.5 x) x)))))))
+
+  ;; Validates user callbacks before using their output as a momentum increment.
+  (def- evaluate ((target Target) (q f64-vec) (n i64)) -> (r/Option Point)
+    (if (not (all-finite? q 0 n)) (r/None)
+      (let ((v (funcall target q)))
+        (if (and (fin-p (car v)) (fx= n (f64-vec-len (cdr v))) (all-finite? (cdr v) 0 n))
+          (r/Some (make-Point q (car v) (cdr v))) (r/None)))))
+
+  ;; Makes the Metropolis decision in log space and returns alpha for adaptation.
+  (def- accept ((cur Point) (next Point) (ratio f64) (seed rng/PropRng)) -> Move
+    (if (not (fin-p ratio)) (make-Move cur (p/log-zero) nil t)
+      (let* ((good (not (f64< ratio 0.0))) (yes (or good (f64< (m/log (unit seed)) ratio))))
+        (make-Move (if yes next cur) (if good 0.0 ratio) yes nil))))
+
+  ;; In-place momentum leapfrog integrator: fuses kick + finiteness check and reuses momentum v.
+  (def- leapfrog-kick! ((target Target) (cur Point) (next Point) (g f64-vec) (keps f64) (eps f64)
+                        (ke0 f64) (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec)) -> Move
+    (cond
+      ((fx< i n)
+       (let ((nv (f64+ (f64-vec-ref v i) (f64* keps (f64-vec-ref g i)))))
+         (if (fin-p nv)
+           (leapfrog-kick! target cur next g keps eps ke0 (fx+ i 1) n left rnd (f64-vec-set v i nv))
+           (make-Move cur (p/log-zero) nil t))))
+      ((fx= left 1)
+       (let ((lp (f64- (point-logp next) (point-logp cur)))
+             (ke (f64- ke0 (kinetic v 0 n 0.0))))
+         (accept cur next (f64+ lp ke) rnd)))
+      (t
+       (leapfrog-drift! target cur next (point-q next) eps ke0 0 n (fx- left 1) rnd v (f64-vec-make n 0.0)))))
+
+  ;; Evaluates target at immutable drifted position q while preserving unique momentum buffer v. A nonfinite gradient
+  ;; lane needs no scan here: the kick that follows adds keps (finite, positive) times it to a finite momentum lane, so
+  ;; that lane turns nonfinite and the kick returns the same divergent move.
+  (def- leapfrog-eval! ((target Target) (cur Point) (eps f64) (ke0 f64) (n i64) (left i64)
+                        (rnd rng/PropRng) (v !f64-vec) (q f64-vec)) -> Move
+    (let ((ev (funcall target q)))
+      (if (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))))
+        (let* ((next (make-Point q (car ev) (cdr ev)))
+               (keps (if (fx= left 1) (f64* 0.5 eps) eps)))
+          (leapfrog-kick! target cur next (cdr ev) keps eps ke0 0 n left rnd v))
+        (make-Move cur (p/log-zero) nil t))))
+
+  ;; Drifts position q = x + eps*v while keeping momentum buffer v unique across all leapfrog steps.
+  (def- leapfrog-drift! ((target Target) (cur Point) (x Point) (xq f64-vec) (eps f64) (ke0 f64)
+                         (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec) (q !f64-vec)) -> Move
+    (if (fx< i n)
+      (let ((nq (f64+ (f64-vec-ref xq i) (f64* eps (f64-vec-ref v i)))))
+        (if (fin-p nq)
+          (leapfrog-drift! target cur x xq eps ke0 (fx+ i 1) n left rnd v (f64-vec-set q i nq))
+          (make-Move cur (p/log-zero) nil t)))
+      (leapfrog-eval! target cur eps ke0 n left rnd v q)))
+
+  ;; Fills v with the momentum normals from the raw stream halves (h, l): lane i is the Box-Muller cosine of the
+  ;; uniforms of the states 2i+1 and 2i+2 steps ahead, exactly the draws the transition consumes.
+  (def- normals! ((h i64) (l i64) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) v
+      (sm-next h l sh sl
+        (sm-next sh sl th tl
+          (let ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl))))) (angle (f64* 6.283185307179586 (sm-unit th tl))))
+            (normals! th tl (fx+ i 1) n (f64-vec-set v i (f64* radius (m/cos angle)))))))))
+
+  ;; Applies the initial half-kick v_i = z_i + heps * grad_i in place.
+  (def- half-kick! ((grad f64-vec) (heps f64) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) v
+      (half-kick! grad heps (fx+ i 1) n (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64* heps (f64-vec-ref grad i)))))))
+
+  ;; Binds (nh, nl) to the state k golden-gamma steps after (h, l) for 0 <= k < 2^32: k * gamma modulo 2^64 is the
+  ;; 32-bit product (0:k) * gamma, so the state equals k successive rng/rng-next calls.
+  (defmacro sm-skip (h l k nh nl &rest body)
+    `(let* ((k# ,k) (gl# (mullo k# 2135587861)) (gh# (fxand (fx+ (mulhi k# 2135587861) (mullo k# 2654435769)) 4294967295))
+            (lo# (fx+ ,l gl#)) (,nh (fxand (fx+ (fx+ ,h gh#) (fxshr lo# 32)) 4294967295)) (,nl (fxand lo# 4294967295)))
+       ,@body))
+
+  ;; Refreshes momentum, integrates in place, and applies a Hamiltonian Metropolis correction. The normals, their
+  ;; kinetic energy (the same lane-order sum), the half-kick and its finiteness are separate tight passes, and the
+  ;; stream resumes 2n steps on, so the draws, energies and the exact 2*n+1 RNG consumption are unchanged even when a
+  ;; half-kick coordinate diverges.
+  (def- hmc-move ((target Target) (cur Point) (eps f64) (n i64) (leaps i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
+    (let* ((h0 (rng/proprng-hi seed)) (l0 (rng/proprng-lo seed)) ((z !f64-vec) (normals! h0 l0 0 n (f64-vec-make n 0.0)))
+           (ke0 (kinetic z 0 n 0.0)) ((v !f64-vec) (half-kick! (point-grad cur) (f64* 0.5 eps) 0 n z)))
+      (sm-skip h0 l0 (fx* 2 n) h l
+        (cons (if (all-finite? v 0 n)
+                (leapfrog-drift! target cur cur (point-q cur) eps ke0 0 n leaps (rng/make-proprng h l) v (f64-vec-make n 0.0))
+                (make-Move cur (p/log-zero) nil t))
+          (next-state h l)))))
+
+  ;; Proposes a symmetric Gaussian random walk without requiring any gradient.
+  (def- mh-move ((density Density) (cur Point) (eps f64) (n i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
+    (let* ((z (normals-pair seed n)) (rnd (cdr z))
+           (q (step-vector (point-q cur) (car z) eps n))
+           (v (if (all-finite? q 0 n) (funcall density q) (p/log-zero)))
+           (next (make-Point q v (point-grad cur))))
+      (cons (if (fin-p v) (accept cur next (f64- v (point-logp cur)) rnd) (make-Move cur (p/log-zero) nil t))
+        (next-state (rng/proprng-hi rnd) (rng/proprng-lo rnd)))))
+
+  ;; Protects dual averaging from an overflowing step while it sees repeated rejections.
+  (def- clamp-log ((v f64)) -> f64
+    (cond ((f64< v -20.0) -20.0) ((f64> v 8.0) 8.0) (t v)))
+
+  ;; Runs one Nesterov update and freezes the averaged step at the end of warmup.
+  (def- adapt-step ((a Adapt) (alpha f64) (i i64) (last bool)) -> (pair Adapt f64)
+    (let* ((n (f64 i)) (eta (f64/ 1.0 (f64+ n 10.0)))
+           (h (f64+ (f64* (f64- 1.0 eta) (adapt-hbar a)) (f64* eta (f64- 0.8 alpha))))
+           (le (clamp-log (f64- (adapt-mu a) (f64* (f64/ (f64sqrt n) 0.05) h))))
+           (w (f64/ 1.0 (f64sqrt (f64* n (f64sqrt n)))))
+           (avg (f64+ (f64* w le) (f64* (f64- 1.0 w) (adapt-log-average a)))))
+      (cons (make-Adapt (adapt-mu a) h avg) (m/exp (if last avg le)))))
+
+  ;; Saves one retained draw into the chain's affine output buffer.
+  (def- store! ((x f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (store! x base (fx+ i 1) n (f64-vec-set out (fx+ base i) (f64-vec-ref x i)))))
+
+  ;; Runs warmup and then fixed-kernel sampling, retaining only post-warmup draws.
+  (def- chain! ((advance (fn (Point f64 rng/PropRng) (pair Move rng/PropRng))) (cur Point) (seed rng/PropRng)
+                (n i64) (i i64) (warm i64) (end i64) (eps f64) (adapt bool) (state Adapt)
+                (yes i64) (bad i64) (out !f64-vec)) -> McmcChain
+    (if (fx= i end) (make-McmcChain out yes bad eps)
+      (let* ((x (funcall advance cur eps seed)) (mv (car x)) (next (move-point mv)) (j (fx+ i 1)))
+        (if (fx< i warm)
+          (let ((up (if adapt (adapt-step state (m/exp (move-log-accept mv)) j (fx= j warm)) (cons state eps))))
+            (chain! advance next (cdr x) n j warm end (cdr up) adapt (car up) yes bad out))
+          (chain! advance next (cdr x) n j warm end eps adapt state
+            (fx+ yes (if (move-accepted mv) 1 0)) (fx+ bad (if (move-divergent mv) 1 0))
+            (store! (point-q next) (fx* (fx- i warm) n) 0 n out))))))
+
+  ;; Handles validated HMC options and derives a fresh chain-local SplitMix stream.
+  (def- run-hmc ((target Target) (x f64-vec) (o HmcOptions) (seed i64) (id i64)) -> (r/Result McmcChain str)
+    (let* ((n (f64-vec-len x)) (warm (hmcoptions-warmup o)) (draws (hmcoptions-draws o))
+           (eps (hmcoptions-step-size o)) (leaps (hmcoptions-leapfrog-steps o)) (log-eps (m/log eps))
+           (initial (make-Adapt (f64+ 2.302585092994046 log-eps) 0.0 (clamp-log log-eps)))
+           (advance (lambda ((q Point) (e f64) (s rng/PropRng)) -> (pair Move rng/PropRng) (hmc-move target q e n leaps s))))
+      (match (evaluate target x n)
+        ((r/None) (r/Err "mcmc: nonfinite initial density, coordinates, or invalid gradient"))
+        ((r/Some cur) (r/Ok (chain! advance cur (rng/rng-fold (rng/rng-from-seed seed) id)
+                             n 0 warm (fx+ draws warm) eps (hmcoptions-adapt o) initial 0 0
+                             (f64-vec-make (fx* n draws) 0.0)))))))
+
+  ;; Runs one HMC chain; the same seed and chain ID reproduce its parallel result.
+  (def hmc ((target Target) (x f64-vec) (o HmcOptions) (seed i64) (id i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
+    (if (or (fx< id 0) (fx>= id 33554432) (not (step? (hmcoptions-step-size o)))
+            (not (bounds? (f64-vec-len x) 1 (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l)))
+      (r/Err "mcmc: invalid HMC options or work limit exceeded")
+      (run-hmc target x o seed id)))
+
+  ;; Checks that all chain starts have the same dimension before dispatching workers.
+  (def- dimensions? ((xs (vec f64-vec)) (i i64) (k i64) (n i64)) -> bool
+    (or (fx= i k) (and (fx= n (f64-vec-len (at xs i))) (dimensions? xs (fx+ i 1) k n))))
+
+  ;; Pairs each start with its deterministic chain index.
+  (def- jobs! ((xs (vec f64-vec)) (i i64) (n i64) (out (!vec Job))) -> (vec Job)
+    (if (fx= i n) out
+      (jobs! xs (fx+ i 1) n (put out i (make-Job (at xs i) i)))))
+
+  ;; Collects outcomes in chain order, returning the lowest-index error if a start failed.
+  (def- collect! ((rs (vec (r/Result McmcChain str))) (i i64) (n i64) (out (!vec McmcChain))) -> (r/Result (vec McmcChain) str)
+    (if (fx= i n) (r/Ok out)
+      (match (at rs i)
+        ((r/Err s) (r/Err s))
+        ((r/Ok x) (collect! rs (fx+ i 1) n (put out i x))))))
+
+  ;; Computes sequential chains through the same worker and seed mapping as pmap-vec.
+  (def- serial! ((work (fn (Job) (r/Result McmcChain str))) (js (vec Job)) (i i64) (n i64)
+                  (out (!vec (r/Result McmcChain str)))) -> (vec (r/Result McmcChain str))
+    (if (fx= i n) out
+      (serial! work js (fx+ i 1) n (put out i (funcall work (at js i))))))
+
+  ;; Dispatches a bounded set of chains with no scheduling-dependent PRNG access.
+  (def hmc-chains ((target Target) (xs (vec f64-vec)) (o HmcOptions) (seed i64) (l p/ProbLimits)
+                   (parallel bool)) -> (r/Result (vec McmcChain) str)
+    (let* ((k (len xs)) (n (if (fx= k 0) 0 (f64-vec-len (at xs 0)))))
+      (if (or (not (step? (hmcoptions-step-size o)))
+              (not (bounds? n k (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l))
+              (not (dimensions? xs 0 k n)))
+        (r/Err "mcmc: invalid chain dimensions, options, or work limit exceeded")
+        (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
+               (work (lambda ((j Job)) -> (r/Result McmcChain str) (run-hmc target (job-start j) o seed (job-id j))))
+               ((empty (r/Result McmcChain str)) (r/Err "mcmc: missing worker result"))
+               (results (if parallel (pmap-vec work js) (serial! work js 0 k (vec-make k empty))))
+               (init (make-McmcChain (f64-vec-make 0 0.0) 0 0 0.0)))
+          (collect! results 0 k (vec-make k init))))))
+
+  ;; Runs random-walk Metropolis-Hastings with finite initial log density.
+  (def mh ((density Density) (x f64-vec) (o MhOptions) (seed i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
+    (let* ((n (f64-vec-len x)) (eps (mhoptions-scale o)) (warm (mhoptions-warmup o)) (draws (mhoptions-draws o)))
+      (if (or (not (step? eps)) (not (bounds? n 1 warm draws 1 l)) (not (all-finite? x 0 n)))
+        (r/Err "mcmc: invalid MH coordinates, options, or work limit exceeded")
+        (let ((v (funcall density x)))
+          (if (not (fin-p v)) (r/Err "mcmc: nonfinite initial log density")
+            (let* ((cur (make-Point x v (f64-vec-make 0 0.0)))
+                   (advance (lambda ((q Point) (e f64) (s rng/PropRng)) -> (pair Move rng/PropRng) (mh-move density q e n s))))
+              (r/Ok (chain! advance cur (rng/rng-fold (rng/rng-from-seed seed) 0) n 0 warm (fx+ draws warm)
+                      eps nil (make-Adapt 0.0 0.0 0.0) 0 0 (f64-vec-make (fx* n draws) 0.0))))))))))

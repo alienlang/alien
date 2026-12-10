@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R43 MED-1: effect-polymorphic forwarder over higher-order contravariant fn parameter rejects differing !e.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def (fwdfn !e) ((x (fn ((fn (i64) i64 !e)) i64 !pure)) (y (fn ((fn (i64) i64 !e)) i64 !pure))) -> (fn ((fn (i64) i64 !e)) i64 !pure) y)
+
+(def bad ((fio (fn ((fn (i64) i64 !io)) i64 !pure)) (fpure (fn ((fn (i64) i64 !pure)) i64 !pure)) (r (Router !io))) -> i64 !io
+  (funcall (fwdfn fio fpure) (Router-h r)))
+
+(def main () -> i64 0)

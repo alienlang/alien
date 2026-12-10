@@ -1,0 +1,26 @@
+;;; tests/audio_mem_test.aln -- Heap bound for float WAV decoding (review finding M2 of wav at 2a515d3d1):
+;;; decoding a 6,000,000-sample float32 WAV (24 MB) must keep the --gc-stats PEAK_LIVE under 96 MiB (the input plus
+;;; 48 MB of f64 lanes); sizing the output from a per-sample cons list peaked above 200 MB.
+;;; Run: alien -O2 --strict-types --caps none --lib-dir lib --file tests/audio_mem_test.aln --run main --gc-stats
+
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+
+;; Appends k zero bytes.
+(def- zero-loop ((k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb (zero-loop (fx- k 1) (strbuf-push-byte! sb 0))))
+
+;; A mono 48 kHz float32 WAV of n silent samples, built in one buffer.
+(def- float-wav ((n i64)) -> str
+  (let* ((data (fx* 4 n)) ((sb !strbuf) (strbuf-new (fx+ 44 data)))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb "RIFF") (fx+ 36 data)) "WAVEfmt ") 16))
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1 3) 1) 48000) 192000) 4))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u16! s2 32) "data") data)))
+    (strbuf-to-str (zero-loop data s3))))
+
+;; Decodes the 6,000,000-sample float WAV.
+(def main () -> str
+  (match (wav/wav-decode (float-wav 6000000))
+    ((res/Ok p) (if (and (pcm/pcm-float p) (fx= (pcm/pcm-frames p) 6000000)) "AUDIO_MEM_OK" "FAIL: wrong frame count"))
+    ((res/Err e) (cat "FAIL: " e))))

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R69 rebase onto Wave-T15: a refined record field in every refinement position (a parameter, a nested record,
+;; an optional field, a nullable record, a return, a `values` slot, a two-element return head, a typed `let` and a
+;; record alias, also as a container element) is no misplaced spec for alien-eval's type-position audit, which read
+;; every record field as a nested type position and failed "Type i64 expects 0 type arguments, got 2".
+(type E (record (:port (i64 p (> p 0)))))
+(def a ((r (record (:in (record (:port (i64 p (> p 0)))))))) -> i64 (get (get r ':in) ':port))
+(def b ((r (record (:port :opt (? (i64 p (> p 0))))))) -> i64 (if (has r ':port) 1 0))
+(def c ((r (? (record (:port (i64 p (> p 0))))))) -> i64 (if (null r) 0 (get r ':port)))
+(def d ((x i64)) -> (record (:port (i64 p (> p 0)))) (map ':port x))
+(def e ((x i64)) -> (values (record (:port (i64 p (> p 0)))) i64) (values (map ':port x) 1))
+(def g ((x i64)) -> ((record (:port (i64 p (> p 0)))) (has result ':port)) (map ':port x))
+(def h ((x i64)) -> i64 (let (((r (record (:port (i64 p (> p 0))))) (map ':port x))) (get r ':port)))
+(def k ((xs (list E))) -> i64 (len xs))
+(def main () -> i64
+  (mv-let (er ev) (e 6)
+    (+ (a (map ':in (map ':port 1))) (b (map)) (c (map ':port 2)) (get (d 3) ':port) (get er ':port) ev
+       (get (g 4) ':port) (h 5) (k (list (map ':port 7))))))

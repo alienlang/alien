@@ -1,0 +1,549 @@
+;;; tests/acr/t71_acr_fanout_glane_stress.aln -- Hostile stress test for 50k fanout barrier, green fan-in lane
+;;; (glane) FIFO ordering across mixed immediate/heap sends, concurrent kill/reap storms, recv-match on armed
+;;; glane, varied-heap direct park evac eq preservation, and exact ALIEN_ACR_MAX_LIVE credit reclamation.
+
+(import acr_supervisor :as sup)
+
+;; Fail loudly with label when condition ok is false.
+(def- assert-true ((ok any) (label str)) -> bool !io
+  (if ok t (error (cat "t71_acr_fanout_glane_stress FAIL: " label))))
+
+;; Parse a positive base-10 integer from str s starting at i, returning -1 on invalid characters.
+(def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+
+;; Find the next NUL byte in s starting at i.
+(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
+
+;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
+(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((e (env-nul-at env i n))
+          (plen (len pfx)))
+      (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
+        (sub env (fx+ i plen) e)
+        (env-scan env pfx (fx+ e 1) n)))))
+
+;; Look up environment variable name from /proc/self/environ.
+(def- env-get ((name str)) -> (? str) !fs-ro
+  (let ((env (read-file "/proc/self/environ")))
+    (env-scan env (cat name "=") 0 (len env))))
+
+;; Return a positive integer override from environment variable name, or fallback when unset/invalid.
+(def- env-i64 ((name str) (fallback i64)) -> i64 !fs-ro
+  (let ((v (env-get name)))
+    (if (or (null v) (fx= (len v) 0))
+      fallback
+      (let ((n (parse-pos-loop v 0 (len v) 0)))
+        (if (fx<= n 0) fallback n)))))
+
+;; Phase 1 worker: notify parent of barrier arrival, wait for 'go, reply with id.
+(def- p1-worker ((parent pid) (id i64)) -> i64 (!actors)
+  (send parent 'ready)
+  (let ((cmd (recv)))
+    (if (eq cmd 'go)
+      (progn (send parent id) id)
+      (progn (send parent -1) -1))))
+
+;; Spawn count Phase 1 workers in reverse accumulator order so all N stay live at the barrier.
+(def- p1-spawn-all ((parent pid) (i i64) (n i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx> i n)
+    acc
+    (p1-spawn-all parent (fx+ i 1) n (cons (spawn p1-worker (list parent i)) acc))))
+
+;; Drain rem 'ready barrier acknowledgements from Phase 1 workers.
+(def- p1-recv-ready ((rem i64)) -> bool (!actors)
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-timeout 30000)))
+      (if (and (pairp r) (eq (cdr r) 'ready)) (p1-recv-ready (fx- rem 1)) nil))))
+
+;; Broadcast msg to every pid in ps.
+(def- p1-broadcast ((ps (list pid)) (msg sym)) -> bool (!actors)
+  (if (null ps)
+    t
+    (progn
+      (send (car ps) msg)
+      (p1-broadcast (cdr ps) msg))))
+
+;; Sum rem integer replies from Phase 1 workers (returning -1 on timeout or bad reply).
+(def- p1-recv-sum ((rem i64) (acc i64)) -> i64 (!actors)
+  (if (fx<= rem 0)
+    acc
+    (let ((r (recv-timeout 30000)))
+      (if (and (pairp r) (numberp (cdr r)))
+        (let ((m (cdr r)))
+          (if (fx< m 0) -1 (p1-recv-sum (fx- rem 1) (fx+ acc m))))
+        -1))))
+
+;; Run Phase 1 inside a green driver actor so glane arming, sticky placement, and live credits all engage.
+(def- p1-driver ((parent pid) (n i64)) -> bool (!actors)
+  (let* ((me (self))
+         (pids (p1-spawn-all me 1 n nil))
+         (ok-rdy (p1-recv-ready n))
+         (_go (p1-broadcast pids 'go))
+         (total (p1-recv-sum n 0)))
+    (send parent (list 'p1-done ok-rdy total))
+    t))
+
+;; Phase 2 sender: interleave immediate ints (sid*1024 + seq) and heap lists ('box sid seq) to test FIFO spill.
+(def- p2-sender ((hub pid) (sid i64) (seq i64) (limit i64)) -> i64 (!actors)
+  (if (fx>= seq limit)
+    seq
+    (progn
+      (if (fx= (fx- seq (fx* (fx/ seq 2) 2)) 0)
+        (send hub (fx+ (fx* sid 1024) seq))
+        (send hub (list 'box sid seq)))
+      (p2-sender hub sid (fx+ seq 1) limit))))
+
+;; Spawn nsenders Phase 2 senders targeting hub.
+(def- p2-spawn-senders ((hub pid) (sid i64) (nsenders i64) (limit i64)) -> bool (!actors)
+  (if (fx>= sid nsenders)
+    t
+    (progn
+      (spawn p2-sender (list hub sid 0 limit))
+      (p2-spawn-senders hub (fx+ sid 1) nsenders limit))))
+
+;; Drain total Phase 2 messages and verify strict per-sender FIFO order across mixed glane and locked queue paths.
+(def- p2-drain ((rem i64) (nsenders i64) (expect (map i64 i64)) (bad i64)) -> i64 (!actors)
+  (if (fx<= rem 0)
+    bad
+    (let ((r (recv-timeout 20000)))
+      (if (null r)
+        (fx+ bad rem)
+        (let ((m (cdr r)))
+          (cond
+            ((numberp m)
+             (let* ((sid (fx/ m 1024))
+                    (seq (fx- m (fx* sid 1024)))
+                    (ok (and (fx>= sid 0) (fx< sid nsenders) (fx= (get-or expect sid 0) seq)))
+                    (exp2 (if ok (put expect sid (fx+ seq 1)) expect)))
+               (p2-drain (fx- rem 1) nsenders exp2 (if ok bad (fx+ bad 1)))))
+            ((and (pairp m) (eq (car m) 'box))
+             (let* ((sid (car (cdr m)))
+                    (seq (car (cdr (cdr m))))
+                    (ok (and (fx>= sid 0) (fx< sid nsenders) (fx= (get-or expect sid 0) seq)))
+                    (exp2 (if ok (put expect sid (fx+ seq 1)) expect)))
+               (p2-drain (fx- rem 1) nsenders exp2 (if ok bad (fx+ bad 1)))))
+            (t
+             (p2-drain (fx- rem 1) nsenders expect (fx+ bad 1)))))))))
+
+;; Phase 2 green hub actor: drains mixed immediate/heap fan-in and reports FIFO error count to parent.
+(def- p2-hub ((parent pid) (nsenders i64) (per-sender i64)) -> bool (!actors)
+  (let* ((me (self))
+         (expect (map))
+         (_sp (p2-spawn-senders me 0 nsenders per-sender))
+         (bad (p2-drain (fx* nsenders per-sender) nsenders expect 0)))
+    (send parent (list 'p2-done bad))
+    t))
+
+;; Phase 3 hub: drain messages in a loop until externally killed while glane is armed and hot.
+(def- p3-hub ((parent pid) (seen i64)) -> i64 (!actors)
+  (if (fx= seen 16) (send parent 'p3-armed) nil)
+  (let ((_m (recv)))
+    (p3-hub parent (fx+ seen 1))))
+
+;; Phase 3 flooder: blast mixed immediate/heap messages at hub until done (ignoring dead-target drops).
+(def- p3-flooder ((hub pid) (parent pid) (i i64) (n i64)) -> bool (!actors)
+  (if (fx>= i n)
+    (progn (send parent 'p3-fdone) t)
+    (progn
+      (if (fx= (fx- i (fx* (fx/ i 8) 8)) 0)
+        (send hub (list 'p3 i))
+        (send hub i))
+      (p3-flooder hub parent (fx+ i 1) n))))
+
+;; Spawn count Phase 3 flooders targeting hub.
+(def- p3-spawn-flooders ((hub pid) (parent pid) (i i64) (count i64) (msgs i64)) -> bool (!actors)
+  (if (fx>= i count)
+    t
+    (progn
+      (spawn p3-flooder (list hub parent 0 msgs))
+      (p3-spawn-flooders hub parent (fx+ i 1) count msgs))))
+
+;; Wait for count 'p3-fdone acknowledgements and the (down hub reason) monitor message.
+(def- p3-wait-round ((hub pid) (rem-f i64) (got-down bool)) -> bool (!actors)
+  (if (and (fx<= rem-f 0) got-down)
+    t
+    (let ((r (recv-timeout 20000)))
+      (if (null r)
+        nil
+        (let ((m (cdr r)))
+          (cond
+            ((eq m 'p3-fdone)
+             (p3-wait-round hub (fx- rem-f 1) got-down))
+            ((and (pairp m) (eq (car m) 'down) (equal (car (cdr m)) hub))
+             (p3-wait-round hub rem-f t))
+            ((eq m 'p3-armed)
+             (p3-wait-round hub rem-f got-down))
+            (t nil)))))))
+
+;; Run rounds iterations of concurrent glane flood + mid-flight kill + monitor down verification.
+(def- p3-kill-storm ((round i64) (rounds i64) (nflood i64) (msgs i64)) -> i64 (!actors !io)
+  (if (fx>= round rounds)
+    rounds
+    (let* ((me (self))
+           (hub (spawn p3-hub (list me 0)))
+           (_mon (monitor hub))
+           (_fl (p3-spawn-flooders hub me 0 nflood msgs))
+           (arm (recv-timeout 5000))
+           (_k (sup/exit-actor hub 'kill))
+           (init-f (if (and (pairp arm) (eq (cdr arm) 'p3-fdone)) (fx- nflood 1) nflood))
+           (init-d (and (pairp arm) (pairp (cdr arm)) (eq (car (cdr arm)) 'down) (equal (car (cdr (cdr arm))) hub)))
+           (ok (p3-wait-round hub init-f init-d)))
+      (assert-true ok (cat "p3 kill storm round " (str round)))
+      (p3-kill-storm (fx+ round 1) rounds nflood msgs))))
+
+;; Phase 4 echo actor for post-fanout cap recovery and Dekker wakeup verification.
+(def- p4-echo ((rem i64)) -> bool (!actors)
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-timeout 15000)))
+      (if (and (pairp r) (pairp (cdr r)))
+        (let ((m (cdr r)))
+          (send (car m) (fx+ (cdr m) 1))
+          (p4-echo (fx- rem 1)))
+        nil))))
+
+;; Run rem post-fanout ping-pong rounds against peer and accumulate sum.
+(def- p4-pingpong ((peer pid) (me pid) (i i64) (n i64) (acc i64)) -> i64 (!actors)
+  (if (fx>= i n)
+    acc
+    (progn
+      (send peer (cons me i))
+      (let ((r (recv-timeout 15000)))
+        (if (and (pairp r) (numberp (cdr r)))
+          (p4-pingpong peer me (fx+ i 1) n (fx+ acc (cdr r)))
+          -1)))))
+
+;; Background sleeper actor that stays live until told 'stop, then acknowledges parent.
+(def- p5-sleeper ((parent pid)) -> bool (!actors)
+  (send parent 'sl-rdy)
+  (let ((_c (recv)))
+    (send parent 'sl-done)
+    t))
+
+;; Spawn n sleepers and collect their pids.
+(def- p5-spawn-sleepers ((parent pid) (n i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= n 0)
+    acc
+    (p5-spawn-sleepers parent (fx- n 1) (cons (spawn p5-sleeper (list parent)) acc))))
+
+;; Wait for n occurrences of expected symbol tag.
+(def- p5-wait-tag ((n i64) (tag sym)) -> bool (!actors)
+  (if (fx<= n 0)
+    t
+    (let ((r (recv-timeout 30000)))
+      (if (and (pairp r) (eq (cdr r) tag)) (p5-wait-tag (fx- n 1) tag) nil))))
+
+;; Spinning hoarder actor: spawns 1 sleeper child (grabbing worker credits when > 256 live), notifies parent,
+;; then spins non-idle until it receives 'stop (testing cold atomic credit reclamation across spinning workers).
+(def- p5-hoarder-spin ((parent pid) (acc i64)) -> i64 (!actors)
+  (let ((r (recv-timeout 0)))
+    (if (and (pairp r) (eq (cdr r) 'stop))
+      (progn (send parent 'h-done) acc)
+      (p5-hoarder-spin parent (fx+ acc 1)))))
+
+;; Entry point for one spinning hoarder actor.
+(def- p5-hoarder ((parent pid)) -> i64 (!actors)
+  (let ((ch (spawn p5-sleeper (list parent))))
+    (send parent (cons 'h-rdy ch))
+    (p5-hoarder-spin parent 0)))
+
+;; Spawn k hoarders and return their pid list.
+(def- p5-spawn-hoarders ((parent pid) (k i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= k 0)
+    acc
+    (p5-spawn-hoarders parent (fx- k 1) (cons (spawn p5-hoarder (list parent)) acc))))
+
+;; Collect k ('h-rdy . child-pid) notices and k 'sl-rdy notices from hoarders and their children.
+(def- p5-collect-hoarders ((rem-h i64) (rem-s i64) (ch-acc (list pid))) -> (list pid) (!actors !io)
+  (if (and (fx<= rem-h 0) (fx<= rem-s 0))
+    ch-acc
+    (let ((r (recv-timeout 30000)))
+      (assert-true (pairp r) "p5 hoarder ready timeout")
+      (let ((m (cdr r)))
+        (cond
+          ((eq m 'sl-rdy) (p5-collect-hoarders rem-h (fx- rem-s 1) ch-acc))
+          ((and (pairp m) (eq (car m) 'h-rdy))
+           (p5-collect-hoarders (fx- rem-h 1) rem-s (cons (cdr m) ch-acc)))
+          (t (error "t71 FAIL: p5 unexpected hoarder ready msg")))))))
+
+;; Short-lived worker that exits immediately to populate worker exit-credit caches.
+(def- p5-churn-one ((parent pid)) -> bool (!actors)
+  (send parent 'ch-ok)
+  t)
+
+;; Spawn and join n short-lived actors to accumulate worker exit credits before a max-live peak.
+(def- p5-churn-exits ((parent pid) (n i64)) -> bool (!actors !io)
+  (if (fx<= n 0)
+    t
+    (let ((k (if (fx< n 64) n 64)))
+      (p5-churn-spawn parent k)
+      (assert-true (p5-wait-tag k 'ch-ok) "p5 churn exit ack")
+      (p5-churn-exits parent (fx- n k)))))
+
+;; Spawn k short-lived p5-churn-one actors.
+(def- p5-churn-spawn ((parent pid) (k i64)) -> bool (!actors)
+  (if (fx<= k 0)
+    t
+    (progn (spawn p5-churn-one (list parent)) (p5-churn-spawn parent (fx- k 1)))))
+
+;; Sub-mode validating exact ALIEN_ACR_MAX_LIVE reachability (target total live = 1024 or 4096) with spinning hoarders.
+(def- run-max-live-child ((target i64) (do-churn bool)) -> i64 (!actors !io)
+  (let* ((me (self))
+         (_ch (if do-churn (p5-churn-exits me 640) t))
+         (nh 8)
+         (pre-n (if (fx> target 1024) 300 0))
+         (pre-s (p5-spawn-sleepers me pre-n nil))
+         (_pr (assert-true (p5-wait-tag pre-n 'sl-rdy) "p5 pre sleepers"))
+         (hoarders (p5-spawn-hoarders me nh nil))
+         (h-kids (p5-collect-hoarders nh nh nil))
+         ;; Total live = 1 (main) + pre-n + nh (hoarders) + nh (h-kids) + rest == target.
+         (rest-n (fx- target (fx+ 1 (fx+ pre-n (fx* nh 2)))))
+         (rest-s (p5-spawn-sleepers me rest-n nil))
+         (_rr (assert-true (p5-wait-tag rest-n 'sl-rdy) "p5 rest sleepers")))
+    (p1-broadcast hoarders 'stop)
+    (assert-true (p5-wait-tag nh 'h-done) "p5 hoarders stop")
+    (p1-broadcast h-kids 'stop)
+    (p1-broadcast pre-s 'stop)
+    (p1-broadcast rest-s 'stop)
+    (assert-true (p5-wait-tag (fx+ nh (fx+ pre-n rest-n)) 'sl-done) "p5 sleepers stop")
+    (print (cat "PASS t71_max_live_" (str target)))
+    0))
+
+;; Phase 6a sender: interleave immediate ints and ('pick k) tuples to test recv-match on an armed glane hub.
+(def- p6-sender ((hub pid) (base i64) (i i64) (n i64)) -> bool (!actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (send hub (fx+ base i))
+      (send hub (list 'pick (fx+ base i)))
+      (p6-sender hub base (fx+ i 1) n))))
+
+;; Spawn ns Phase 6a senders.
+(def- p6-spawn-senders ((hub pid) (s i64) (ns i64) (per i64)) -> bool (!actors)
+  (if (fx>= s ns)
+    t
+    (progn
+      (spawn p6-sender (list hub (fx* s per) 0 per))
+      (p6-spawn-senders hub (fx+ s 1) ns per))))
+
+;; Selectively receive rem ('pick k) tuples first via recv-match, leaving immediate ints in the save queue.
+(def- p6-recv-picks ((rem i64) (acc i64)) -> i64 (!actors)
+  (if (fx<= rem 0)
+    acc
+    (recv-match
+      ((list 'pick k) (p6-recv-picks (fx- rem 1) (fx+ acc k)))
+      ((:after 20000) -1))))
+
+;; Drain rem remaining immediate ints after recv-match completes.
+(def- p6-recv-ints ((rem i64) (acc i64)) -> i64 (!actors)
+  (if (fx<= rem 0)
+    acc
+    (let ((r (recv-timeout 20000)))
+      (if (and (pairp r) (numberp (cdr r)))
+        (p6-recv-ints (fx- rem 1) (fx+ acc (cdr r)))
+        -1))))
+
+;; Phase 6a green receiver verifying recv-match selective receive over armed glane.
+(def- p6-rm-driver ((parent pid) (ns i64) (per i64)) -> bool (!actors)
+  (let* ((me (self))
+         (tot (fx* ns per))
+         (_sp (p6-spawn-senders me 0 ns per))
+         (spick (p6-recv-picks tot 0))
+         (sint (p6-recv-ints tot 0)))
+    (send parent (list 'p6a-done spick sint))
+    t))
+
+;; Phase 6b worker holding shared/nested pairs (direct evac) and varied heap values across forced compact park.
+(def- p6-heap-worker ((parent pid) (id i64) (rich bool)) -> bool (!actors)
+  (let* ((shared (cons 'sh id))
+         (dup (cons shared shared))
+         (nested (cons (cons id 'x) (cons 'y (fx+ id 1))))
+         (s (if rich (cat "tok-" (str id)) nil))
+         (v (if rich (vec id (fx+ id 1) (fx+ id 2)) nil)))
+    (send parent 'p6b-rdy)
+    (let* ((cmd (recv))
+           (ok-eq (and (eq cmd 'go) (eq (car dup) (cdr dup)) (fx= (cdr (car dup)) id)))
+           (ok-nest (and (fx= (car (car nested)) id) (fx= (cdr (cdr nested)) (fx+ id 1))))
+           (ok-rich (if rich
+                      (and (equal s (cat "tok-" (str id))) (fx= (at v 2) (fx+ id 2)))
+                      t)))
+      (send parent (if (and ok-eq ok-nest ok-rich) 1 0))
+      t)))
+
+;; Spawn n Phase 6b workers (alternating pair-only direct-evac and rich heap workers) above TC cap.
+(def- p6-spawn-heap ((parent pid) (i i64) (n i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx>= i n)
+    acc
+    (let ((rich (fx= (fx- i (fx* (fx/ i 4) 4)) 0)))
+      (p6-spawn-heap parent (fx+ i 1) n (cons (spawn p6-heap-worker (list parent i rich)) acc)))))
+
+;; Run Phase 6 (recv-match on glane + varied-heap direct park evac eq preservation).
+(def- run-phase6 () -> i64 (!actors !io)
+  (let* ((me (self))
+         (n-bg 1300)
+         (bg (p6-spawn-heap me 0 n-bg nil))
+         (_rdy (assert-true (p5-wait-tag n-bg 'p6b-rdy) "p6b ready"))
+         (_d (spawn p6-rm-driver (list me 16 32)))
+         (r6a (recv-timeout 30000)))
+    (assert-true (and (pairp r6a) (pairp (cdr r6a)) (eq (car (cdr r6a)) 'p6a-done)) "p6a timeout")
+    (let* ((d6 (cdr r6a))
+           (tot 512)
+           (exp (fx/ (fx* (fx- tot 1) tot) 2)))
+      (assert-true (fx= (car (cdr d6)) exp) (cat "p6a pick sum got=" (str (car (cdr d6)))))
+      (assert-true (fx= (car (cdr (cdr d6))) exp) (cat "p6a int sum got=" (str (car (cdr (cdr d6))))))
+      (p1-broadcast bg 'go)
+      (let ((ok-cnt (p1-recv-sum n-bg 0)))
+        (assert-true (fx= ok-cnt n-bg) (cat "p6b heap evac ok=" (str ok-cnt) " exp=" (str n-bg)))
+        ok-cnt))))
+
+;; Re-exec this binary with env-kvs and mode flag (supporting QEMU_AARCH64 transparently).
+(def- reexec-sub ((env-kvs (list str)) (mode str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((exe (car (sys-argv)))
+         (q (env-get "QEMU_AARCH64"))
+         (pre (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env-kvs))
+         (cmd (if (or (null q) (fx= (len q) 0))
+                (append pre (list exe "--" mode))
+                (append pre (list q exe "--" mode)))))
+    (sys-exec cmd "")))
+
+;; Short-lived child for local-spawn vs concurrent lock-free lookup stray-pin stress (acks its parent, then exits).
+(def- p5-quick-child ((parent pid)) -> bool (!actors) (send parent 'bye) t)
+
+;; Receive k 'bye acks from churn children.
+(def- p5-drain-byes ((k i64)) -> bool (!actors)
+  (if (fx<= k 0) t (let ((_m (recv))) (p5-drain-byes (fx- k 1)))))
+
+;; Repeatedly send to a pid while it is exiting/recycling to exercise lock-free rt_acr_tbl_lookup stray pins.
+(def- p5-lookup-loop ((p pid) (k i64)) -> i64 (!actors)
+  (if (fx<= k 0) 0 (progn (send p 1) (p5-lookup-loop p (fx- k 1)))))
+
+;; Hammer actor receiving freshly spawned pids and immediately sending to them during unlink/recycle.
+(def- p5-lookup-hammer ((iters i64)) -> i64 (!actors)
+  (let ((m (recv)))
+    (if (pairp m)
+      (progn (send (cdr m) 'h-stopped) 0)
+      (progn (p5-lookup-loop m iters) (p5-lookup-hammer iters)))))
+
+;; Spawn k lookup hammer actors.
+(def- p5-spawn-hammers ((k i64) (iters i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= k 0)
+    acc
+    (p5-spawn-hammers (fx- k 1) iters (cons (spawn p5-lookup-hammer (list iters)) acc))))
+
+;; Send msg to every hammer actor in hs.
+(def- p5-bcast-any ((hs (list pid)) (m any)) -> bool (!actors)
+  (if (null hs) t (progn (send (car hs) m) (p5-bcast-any (cdr hs) m))))
+
+;; Local-spawn churn loop evicting cur_w+104 while hammers race lock-free tbl_lookup on each spawned pid; at most
+;; 256 children are in flight (drained via their acks) so starved workers cannot push the run past MAX_LIVE=1024.
+(def- p5-local-churn ((hs (list pid)) (n i64) (inflight i64)) -> i64 (!actors)
+  (if (fx<= n 0)
+    (progn (p5-drain-byes inflight) 0)
+    (let ((c1 (spawn p5-quick-child (list (self)))))
+      (p5-bcast-any hs c1)
+      (let ((_c2 (spawn p5-quick-child (list (self)))))
+        (if (fx>= inflight 254)
+          (progn (p5-drain-byes (fx+ inflight 2)) (p5-local-churn hs (fx- n 1) 0))
+          (p5-local-churn hs (fx- n 1) (fx+ inflight 2)))))))
+
+;; Green churner: run the local-spawn churn on a worker (native main has no worker, so its spawns never reach the
+;; cur_w+104 local cache) and report back to parent.
+(def- p5-churner ((parent pid) (hs (list pid)) (n i64)) -> bool (!actors)
+  (progn (p5-local-churn hs n 0) (send parent 'churn-done) t))
+
+;; Run local-spawn stray-pin stress + par-let credit reclaim under exact ALIEN_ACR_MAX_LIVE=1024 (W=4).
+(def- run-max-live-credit-par () -> i64 (!actors !io)
+  (let* ((me (self))
+         (hs (p5-spawn-hammers 3 32 nil))
+         (_ch (spawn p5-churner (list me hs 1500)))
+         (_w (assert-true (p5-wait-tag 1 'churn-done) "p5 churner done")))
+    (p5-bcast-any hs (cons 'stop me))
+    (assert-true (p5-wait-tag 3 'h-stopped) "p5 hammers stopped")
+    (let* ((r (par-let ((a (fx+ 20 22))
+                        (b (fx* 6 7)))
+                (fx+ a b))))
+      (assert-true (fx= r 84) (cat "p5 par-let got=" (str r)))
+      (run-max-live-child 1024 t))))
+
+;; Run Phase 5 exact ALIEN_ACR_MAX_LIVE hoarder + exit-credit + credit-batch/par-let child checks.
+(def- run-phase5 () -> i64 (!io !fs-ro !exec)
+  (let* ((r1 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=8") "max-live-1024"))
+         (rc1 (car r1))
+         (out1 (car (cdr r1)))
+         (r2 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=4096" "ALIEN_ACR_WORKERS=8") "max-live-4096"))
+         (rc2 (car r2))
+         (out2 (car (cdr r2)))
+         (r3 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=4") "max-live-1024-w4"))
+         (rc3 (car r3))
+         (out3 (car (cdr r3))))
+    (assert-true (and (fx= rc1 0) (string-eq-at out1 0 "PASS t71_max_live_1024"))
+                 (cat "p5 max_live=1024 rc=" (str rc1) " out=" out1))
+    (assert-true (and (fx= rc2 0) (string-eq-at out2 0 "PASS t71_max_live_4096"))
+                 (cat "p5 max_live=4096 rc=" (str rc2) " out=" out2))
+    (assert-true (and (fx= rc3 0) (string-eq-at out3 0 "PASS t71_max_live_1024"))
+                 (cat "p5 max_live=1024-w4 rc=" (str rc3) " out=" out3))
+    4096))
+
+;; Return the first user argument after "--" if present, or "".
+(def- cli-mode () -> str !io
+  (let ((a (cdr (sys-argv))))
+    (cond
+      ((null a) "")
+      ((and (equal (car a) "--") (not (null (cdr a)))) (car (cdr a)))
+      (t (car a)))))
+
+;; Entry point executing sub-modes or all six fanout/glane/kill/recovery/max-live/recv-match phases.
+(def run-t71 () -> i64 (!actors !io !fs-ro !exec)
+  (let ((mode (cli-mode)))
+    (cond
+      ((equal mode "max-live-1024") (run-max-live-child 1024 nil))
+      ((equal mode "max-live-4096") (run-max-live-child 4096 t))
+      ((equal mode "max-live-1024-w4") (run-max-live-credit-par))
+      (t
+       (let* ((n-fan (env-i64 "T71_FANOUT_N" 50000))
+              (p2-senders 64)
+              (p2-msgs 128)
+              (p3-rounds (env-i64 "T71_KILL_ROUNDS" 24))
+              (p4-rounds 1000)
+              (me (self))
+              (_d1 (spawn p1-driver (list me n-fan)))
+              (r1w (recv-timeout 60000)))
+         (assert-true (and (pairp r1w) (pairp (cdr r1w)) (eq (car (cdr r1w)) 'p1-done)) "phase1 driver timeout")
+         (let* ((r1 (cdr r1w))
+                (ok-rdy (car (cdr r1)))
+                (got-sum (car (cdr (cdr r1))))
+                (exp-sum (fx/ (fx* n-fan (fx+ n-fan 1)) 2)))
+           (assert-true ok-rdy "phase1 barrier ready")
+           (assert-true (fx= got-sum exp-sum) (cat "phase1 sum got=" (str got-sum) " exp=" (str exp-sum)))
+           (spawn p2-hub (list me p2-senders p2-msgs))
+           (let ((r2w (recv-timeout 30000)))
+             (assert-true (and (pairp r2w) (pairp (cdr r2w)) (eq (car (cdr r2w)) 'p2-done)) "phase2 hub timeout")
+             (let ((r2 (cdr r2w)))
+               (assert-true (fx= (car (cdr r2)) 0) (cat "phase2 mixed FIFO bad=" (str (car (cdr r2)))))
+               (let* ((k-ok (p3-kill-storm 0 p3-rounds 16 128))
+                      (ep (spawn p4-echo (list p4-rounds)))
+                      (pp-sum (p4-pingpong ep me 0 p4-rounds 0))
+                      (pp-exp (fx/ (fx* p4-rounds (fx+ p4-rounds 1)) 2))
+                      (_p4 (assert-true (fx= pp-sum pp-exp) (cat "phase4 pingpong got=" (str pp-sum))))
+                      (p5-max (run-phase5))
+                      (p6-ok (run-phase6)))
+                 (print (cat "PASS t71_acr_fanout_glane_stress: fanout=" (str n-fan)
+                             " sum=" (str got-sum)
+                             " fifo_msgs=" (str (fx* p2-senders p2-msgs))
+                             " kill_rounds=" (str k-ok)
+                             " pp=" (str p4-rounds)
+                             " max_live=" (str p5-max)
+                             " heap_eq=" (str p6-ok)))
+                 0)))))))))
+
+(run-t71)

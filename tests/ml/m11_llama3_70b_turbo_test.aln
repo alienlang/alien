@@ -1,0 +1,657 @@
+;;; tests/ml/m11_llama3_70b_turbo_test.aln -- W5 turbo levers of the TP=4 Llama-3 engine on four CUDA GPUs:
+;;;  A. two-shot host all-reduce (rt_dist_twoshot_ptx.h): bit-identical to the one-shot kernel (bf16 / f32, sum / max,
+;;;     64 B .. 256 KiB plus a non-64-multiple size that stays one-shot in the same graph), negotiation (0 if any rank is
+;;;     0, else the maximum), a late peer (every rank fails within the bound, the group stays usable after re-init) and
+;;;     a replay soak (0 B VRAM / handle drift);
+;;;  B. bf16 / int8 / fp8 paged KV of the TP=4 engine (scaled shape, fixture weights): INFO, KV bytes, close agreement
+;;;     with bf16, determinism, 128K-capacity INIT, zero leaks;
+;;;  C. speculative verify (spec=R): every row bit-identical to the B = 1 engine (tokens AND logits, alpha = 1 self-draft),
+;;;     multi-token rollback after a rejected draft, placeholders on ranks 1..3 with 4-rank consensus, and a rejected
+;;;     record failing every rank together; for bf16 and fp8 KV.
+;;; Run: build/alien -O2 --lib-dir lib --file tests/ml/m11_llama3_70b_turbo_test.aln --bin /tmp/m11_turbo
+;;;      <4-GPU lock> /tmp/m11_turbo --call main -- [--runtime build/alien-ml-rt] [--require-gpu]
+;;; Prints M11_LLAMA3_70B_TURBO_PASS (or a [SKIP] line and the same marker with fewer than 4 GPUs).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.llama3_70b_spec :as sp)
+
+;; Unwraps (ok . v) or raises with the step label.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" what "]: " (str (cdr r))))))
+
+;; Raises with label unless ok.
+(def- check ((label str) (ok bool)) -> bool !try
+  (if ok t (error (cat "FAILED [" label "]"))))
+
+;; Rank 0 progress line.
+(def- say0 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 0) (print msg) nil)
+  t)
+
+;; INFO string / integer field.
+(def- info-str ((sess rt/RtSession) (key str)) -> str (!io !net !try)
+  (get-or (must "runtime info" (rt/rt-info sess)) key ""))
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((n (s/parse-int-strict (info-str sess key)))) (if (null n) -1 n)))
+
+;; Zero live handles, blobs and ordinary graphs.
+(def- check-no-leaks ((sess rt/RtSession) (label str)) -> bool (!io !net !try)
+  (check (cat label ": leaked handles / blobs / graphs")
+         (and (fx= (info-int sess "active_handles") 0) (fx= (info-int sess "active_blobs") 0)
+              (fx= (info-int sess "live_graphs") 0))))
+
+;; World maximum of an integer over the 4-rank group pg 0 (eager verified all-reduce).
+(def- wmax! ((sess rt/RtSession) (seq i64) (v i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h (must "wmax upload" (rt/rt-upload-f32 sess (f32-vec-make 1 (f64 v)))))
+         (_a (must "wmax all-reduce" (rt/rt-dist-allreduce-into sess 0 seq "max" h h)))
+         (r (must "wmax download" (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    (int (f32-vec-ref r 0))))
+
+;; ---------------------------------------------------------------------------
+;; A. Two-shot host all-reduce
+;; ---------------------------------------------------------------------------
+
+;; Group ids and the group timeout of part A.
+(def- ts-pg () 5)
+(def- ts-pg-ref () 6)
+(def- ts-tmo () 1500)
+
+;; Opens group pg with the host one-shot channel (256 KiB threshold) and this rank's two-shot minimum `two`, opts in to
+;; graph collectives and runs one verified barrier (negotiation + channel setup). Returns DIST_PG_INFO.
+(def- ts-init! ((sess rt/RtSession) (rank i64) (pg i64) (port i64) (two i64) (tmo i64) (label str)) -> any
+  (!io !fs !fs-ro !net !try)
+  (must (cat label " init") (rt/rt-dist-init sess pg rank 4 "nccl" "127.0.0.1" port label tmo))
+  (must (cat label " oneshot") (d4/rt-dist-oneshot! sess pg 262144 "host"))
+  (must (cat label " twoshot") (d4/rt-dist-twoshot! sess pg two))
+  (must (cat label " graph enable") (d4/rt-dist-graph-enable! sess pg t))
+  (must (cat label " negotiate") (rt/rt-dist-barrier sess pg 1))
+  (must (cat label " pg-info") (d4/rt-dist-pg-info sess pg)))
+
+;; Rank r's element i: a bf16-exact value (7-bit integer times 2^-6 .. 2^0) so sums need real rounding.
+(def- ts-val ((r i64) (i i64)) -> f64
+  (let* ((m (fx- (fxmod (fx+ (fx* i 37) (fx* r 101)) 255) 127))
+         (e (fxmod (fx+ i (fx* r 3)) 7)))
+    (f64/ (f64 m) (f64 (fxshl 1 e)))))
+
+;; Host vector of n values of rank r.
+(def- ts-vec ((r i64) (n i64)) -> f32-vec
+  (ts-vec-go r n 0 (f32-vec-make n 0.0)))
+;; Fills v[i..n).
+(def- ts-vec-go ((r i64) (n i64) (i i64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v (ts-vec-go r n (fx+ i 1) (put v i (ts-val r i)))))
+
+;; Uploads n values of this rank in dtype dt.
+(def- ts-upload! ((sess rt/RtSession) (dt str) (rank i64) (n i64)) -> i64 (!io !fs !net !try)
+  (if (equal dt "f32")
+    (must "upload f32" (rt/rt-upload-f32 sess (ts-vec rank n)))
+    (must "upload bf16" (rt/rt-upload-bf16 sess (ts-vec rank n)))))
+
+;; The part-A sizes in bytes: two-shot eligible from 64 B (multiples of 64), plus 1040 B (one-shot in the same graph).
+(def- ts-sizes () (list 48 64 1024 16384 32768 65536 196608 262144))
+
+;; (src dst) buffers of every size for dtype dt (out of place, so replays are idempotent).
+(def- ts-bufs! ((sess rt/RtSession) (dt str) (rank i64) (szs (list i64)) (acc (list any))) -> (list any)
+  (!io !fs !net !try)
+  (if (null szs)
+    (reverse acc)
+    (let ((n (fx/ (car szs) (if (equal dt "f32") 4 2))))
+      (ts-bufs! sess dt rank (cdr szs)
+                (cons (list (ts-upload! sess dt rank n) (must "dst" (rt/rt-fill sess dt n 0.0))) acc)))))
+
+;; Captures one all-reduce (op) per buffer pair on pg; returns the graph id.
+(def- ts-capture! ((sess rt/RtSession) (pg i64) (op str) (bufs (list any))) -> i64 (!io !net !try)
+  (must "capture begin" (cg/cg-begin! sess))
+  (ts-capture-go sess pg op bufs 100)
+  (must "capture end" (cg/cg-end! sess)))
+;; One captured all-reduce per pair.
+(def- ts-capture-go ((sess rt/RtSession) (pg i64) (op str) (bufs (list any)) (seq i64)) -> bool (!io !net !try)
+  (if (null bufs)
+    t
+    (progn
+      (must "captured all-reduce" (rt/rt-dist-allreduce-into sess pg seq op (car (car bufs)) (nth 1 (car bufs))))
+      (ts-capture-go sess pg op (cdr bufs) (fx+ seq 1)))))
+
+;; Raw bytes of every dst buffer, joined.
+(def- ts-results! ((sess rt/RtSession) (bufs (list any)) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+  (if (null bufs)
+    (reverse acc)
+    (ts-results! sess (cdr bufs) (cons (must "download" (rt/rt-download-bytes sess (nth 1 (car bufs)))) acc))))
+
+;; Frees every buffer pair.
+(def- ts-free! ((sess rt/RtSession) (bufs (list any))) -> bool (!io !net !try)
+  (if (null bufs) t (progn (rt/rt-free sess (car (car bufs))) (rt/rt-free sess (nth 1 (car bufs))) (ts-free! sess (cdr bufs)))))
+
+;; A1 parity: the same inputs through the two-shot group and the one-shot-only group, 3 replays each; every result
+;; must be byte-identical, and the two-shot group must have captured 7 two-shot all-reduces (1040 B stays one-shot).
+(def- ts-parity1! ((sess rt/RtSession) (rank i64) (dt str) (op str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ba (ts-bufs! sess dt rank (ts-sizes) nil))
+         (bb (ts-bufs! sess dt rank (ts-sizes) nil))
+         (t0 (info-int sess "dist_twoshot_colls"))
+         (ga (ts-capture! sess (ts-pg) op ba))
+         (t1 (info-int sess "dist_twoshot_colls"))
+         (gb (ts-capture! sess (ts-pg-ref) op bb))
+         (t2 (info-int sess "dist_twoshot_colls")))
+    (must "two-shot replay" (cg/cg-run! sess ga t 3))
+    (must "one-shot replay" (cg/cg-run! sess gb t 3))
+    (let ((ra (ts-results! sess ba nil)) (rb (ts-results! sess bb nil)))
+      (must "free a" (cg/cg-free! sess ga))
+      (must "free b" (cg/cg-free! sess gb))
+      (ts-free! sess ba)
+      (ts-free! sess bb)
+      (check (cat "two-shot " dt " " op ": captured two-shot all-reduces " (str (fx- t1 t0)) " / " (str (fx- t2 t1)))
+             (and (fx= (fx- t1 t0) 7) (fx= (fx- t2 t1) 0)))
+      (check (cat "two-shot " dt " " op ": results differ from the one-shot kernel") (equal ra rb))
+      (say0 rank (cat "  [turbo A1] two-shot == one-shot bit for bit: " dt " " op ", 64 B .. 256 KiB (7 two-shot + 1 one-shot"
+                      " in one graph), 3 replays")))))
+
+;; A1 + A2: opens the two-shot (forced, 64 B) and the reference group, checks the agreed fields and the parity cases.
+(def- ts-parity! ((sess rt/RtSession) (rank i64) (port i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((pa (ts-init! sess rank (ts-pg) port 64 (ts-tmo) "turbo_ts_a"))
+        (pb (ts-init! sess rank (ts-pg-ref) (fx+ port 1) 0 (ts-tmo) "turbo_ts_b")))
+    (check (cat "two-shot group: host channel with twoshot_bytes=64 (" (str pa) ")")
+           (and (equal (get pa "oneshot") "1") (equal (get pa "oneshot_transport") "host") (equal (get pa "twoshot_bytes") "64")))
+    (check (cat "reference group: twoshot_bytes=0 (" (str pb) ")") (equal (get pb "twoshot_bytes") "0"))
+    (ts-parity1! sess rank "bf16" "sum")
+    (ts-parity1! sess rank "f32" "sum")
+    (ts-parity1! sess rank "bf16" "max")
+    (ts-parity1! sess rank "f32" "max")
+    (must "destroy ts-pg" (rt/rt-dist-destroy sess (ts-pg)))
+    (must "destroy ts-pg-ref" (rt/rt-dist-destroy sess (ts-pg-ref)))
+    t))
+
+;; A3 negotiation: per-rank minimums 64 / 128 / 256 / 512 agree on 512 everywhere; rank 3 at 0 turns it off everywhere.
+(def- ts-negotiate! ((sess rt/RtSession) (rank i64) (port i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((pa (ts-init! sess rank (ts-pg) port (fxshl 64 rank) (ts-tmo) "turbo_ts_neg_a")))
+    (must "destroy neg a" (rt/rt-dist-destroy sess (ts-pg)))
+    (let ((pb (ts-init! sess rank (ts-pg) (fx+ port 1) (if (fx= rank 3) 0 4096) (ts-tmo) "turbo_ts_neg_b")))
+      (must "destroy neg b" (rt/rt-dist-destroy sess (ts-pg)))
+      (check (cat "two-shot negotiation: maximum 512 agreed (" (str (get pa "twoshot_bytes")) ")")
+             (equal (get pa "twoshot_bytes") "512"))
+      (check (cat "two-shot negotiation: rank 3 at 0 -> off everywhere (" (str (get pb "twoshot_bytes")) ")")
+             (equal (get pb "twoshot_bytes") "0"))
+      (say0 rank "  [turbo A3] negotiation: 64/128/256/512 -> 512 on every rank; one rank at 0 -> two-shot off everywhere"))))
+
+;; A4 late peer: rank 3 replays a 64 KiB two-shot graph ~2 s after its peers on a 400 ms group. Every rank must fail
+;; (no OK with stale data) within the bound; after destroy + re-init the same graph shape replays exactly.
+(def- ts-late! ((sess rt/RtSession) (rank i64) (port i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (ts-init! sess rank (ts-pg) port 64 400 "turbo_ts_late")
+  (let* ((bufs (ts-bufs! sess "bf16" rank (list 65536) nil))
+         (gid (ts-capture! sess (ts-pg) "sum" bufs))
+         (_b (must "late barrier" (rt/rt-dist-barrier sess 0 9001)))
+         (_z (if (fx= rank 3) (sh/exec-cmd (list "/bin/sleep" "2") "") nil))
+         (t0 (sys-time-ns))
+         (r (cg/cg-run! sess gid t 1))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (worst (wmax! sess 9002 ms)))
+    (cg/cg-free! sess gid)
+    (rt/rt-dist-destroy sess (ts-pg))
+    (ts-free! sess bufs)
+    (check (cat "late peer: rank " (str rank) " reported OK on a failed two-shot collective") (eq (car r) 'err))
+    (check (cat "late peer: bounded (worst " (str worst) " ms)") (fx< worst 15000))
+    (ts-init! sess rank (ts-pg) (fx+ port 1) 64 (ts-tmo) "turbo_ts_late2")
+    (let* ((b2 (ts-bufs! sess "bf16" rank (list 65536) nil))
+           (bref (ts-bufs! sess "bf16" rank (list 65536) nil))
+           (g2 (ts-capture! sess (ts-pg) "sum" b2)))
+      (must "post-late replay" (cg/cg-run! sess g2 t 2))
+      (ts-init! sess rank (ts-pg-ref) (fx+ port 2) 0 (ts-tmo) "turbo_ts_late_ref")
+      (let ((g3 (ts-capture! sess (ts-pg-ref) "sum" bref)))
+        (must "post-late reference replay" (cg/cg-run! sess g3 t 1))
+        (check "after a late-peer failure: re-initialized two-shot group exact"
+               (equal (ts-results! sess b2 nil) (ts-results! sess bref nil)))
+        (cg/cg-free! sess g3))
+      (cg/cg-free! sess g2)
+      (ts-free! sess b2)
+      (ts-free! sess bref)
+      (rt/rt-dist-destroy sess (ts-pg-ref))
+      (rt/rt-dist-destroy sess (ts-pg))
+      (say0 rank (cat "  [turbo A4] late peer: every rank failed within " (str worst) " ms (no stale OK); re-initialized"
+                      " group exact")))))
+
+;; A5 soak: 200 replays of a 2 x 64 KiB two-shot graph: 0 B VRAM and 0 handle drift on every rank, still exact.
+(def- ts-soak! ((sess rt/RtSession) (rank i64) (port i64)) -> bool (!io !fs !fs-ro !net !try)
+  (ts-init! sess rank (ts-pg) port 64 (ts-tmo) "turbo_ts_soak")
+  (let* ((bufs (ts-bufs! sess "bf16" rank (list 65536 65536) nil))
+         (gid (ts-capture! sess (ts-pg) "sum" bufs))
+         (_w (must "soak warm" (cg/cg-run! sess gid t 1)))
+         (_s (must "sync" (rt/rt-sync sess)))
+         (v0 (info-int sess "vram_free")) (a0 (info-int sess "active_handles"))
+         (r0 (ts-results! sess bufs nil))
+         (_r (ts-run-n! sess gid 4 50))
+         (_s2 (must "sync" (rt/rt-sync sess)))
+         (v1 (info-int sess "vram_free")) (a1 (info-int sess "active_handles"))
+         (dv (wmax! sess 9010 (if (fx> v0 v1) (fx- v0 v1) (fx- v1 v0))))
+         (da (wmax! sess 9011 (if (fx> a0 a1) (fx- a0 a1) (fx- a1 a0)))))
+    (check "soak: results changed across replays" (equal r0 (ts-results! sess bufs nil)))
+    (cg/cg-free! sess gid)
+    (ts-free! sess bufs)
+    (rt/rt-dist-destroy sess (ts-pg))
+    (check (cat "soak: VRAM drift " (str dv) " B, handle drift " (str da)) (and (fx= dv 0) (fx= da 0)))
+    (say0 rank "  [turbo A5] soak: 200 replays of 2 x 64 KiB two-shot, identical results, 0 B VRAM / 0 handle drift")))
+
+;; n CGRAPH_RUNs of gid with repeat rep.
+(def- ts-run-n! ((sess rt/RtSession) (gid i64) (n i64) (rep i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t (progn (must "soak replay" (cg/cg-run! sess gid t rep)) (ts-run-n! sess gid (fx- n 1) rep))))
+
+;; ---------------------------------------------------------------------------
+;; B. bf16 / int8 / fp8 paged KV (scaled shape, fixture weights)
+;; ---------------------------------------------------------------------------
+
+;; n one-step runs from the current state: list of (token . logits f32-vec [batch, 1024]), oldest first.
+(def- steps! ((sess rt/RtSession) (n i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((st (must "decode" (l3/l3-run! sess 1)))
+           (lg (must "logits" (rt/rt-download-bf16 sess (must "logits handle" (l3/l3-logits! sess))))))
+      (steps! sess (fx- n 1) (cons (cons (nth 4 st) lg) acc)))))
+
+;; Opens the scaled fixture model (batch, capacity, options), resets to first token 1, runs n steps, closes.
+(def- kv-trace! ((sess rt/RtSession) (pg i64) (opts str) (cap i64) (n i64)) -> (list any) (!io !fs-ro !net !try)
+  (must (cat "open scaled " opts) (l3/l3-open-opts! sess pg "scaled" 1 cap 1 "fixture" opts))
+  (must "reset" (l3/l3-reset! sess 0 (list 1)))
+  (let ((tr (steps! sess n nil)))
+    (must "close" (l3/l3-close! sess))
+    tr))
+
+;; Max |a - b| over the logits of two traces, and the number of steps with equal tokens.
+(def- trace-diff ((a (list any)) (b (list any)) (mx f64) (same i64)) -> (pair f64 i64)
+  (if (or (null a) (null b))
+    (cons mx same)
+    (trace-diff (cdr a) (cdr b) (vmaxdiff (cdr (car a)) (cdr (car b)) 0 mx)
+                (if (fx= (car (car a)) (car (car b))) (fx+ same 1) same))))
+;; Max |x - y| of two f32-vecs (from index i).
+(def- vmaxdiff ((x f32-vec) (y f32-vec) (i i64) (mx f64)) -> f64
+  (if (fx>= i (f32-vec-len x))
+    mx
+    (let ((d (f64- (f32-vec-ref x i) (f32-vec-ref y i))))
+      (vmaxdiff x y (fx+ i 1) (let ((ad (if (f64< d 0.0) (f64- 0.0 d) d))) (if (f64> ad mx) ad mx))))))
+
+;; Max |x| of a trace's logits (scale of the diff check).
+(def- trace-amax ((a (list any)) (mx f64)) -> f64
+  (if (null a) mx (trace-amax (cdr a) (vmaxdiff (cdr (car a)) (f32-vec-make (f32-vec-len (cdr (car a))) 0.0) 0 mx))))
+
+;; Text form of a trace (tokens and every logit) for cross-rank comparison.
+(def- trace-text ((a (list any))) -> str
+  (string-join (trace-lines a nil) "\n"))
+(def- trace-lines ((a (list any)) (acc (list str))) -> (list str)
+  (if (null a) (reverse acc) (trace-lines (cdr a) (cons (cat (str (car (car a))) " " (vec-text (cdr (car a)) 0 nil)) acc))))
+(def- vec-text ((v f32-vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (f32-vec-len v)) (string-join (reverse acc) " ") (vec-text v (fx+ i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+;; Part B on one rank: INFO / KV bytes per dtype, closeness to bf16, determinism, 128K INIT, no leaks.
+(def- kv-part! ((sess rt/RtSession) (pg i64) (rank i64) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tb (kv-trace! sess pg "kv=bf16" 64 10))
+         (t8 (kv-trace! sess pg "kv=int8" 64 10))
+         (tf (kv-trace! sess pg "kv=fp8" 64 10))
+         (tf2 (kv-trace! sess pg "kv=fp8" 64 10))
+         (d8 (trace-diff tb t8 0.0 0)) (df (trace-diff tb tf 0.0 0))
+         (amax (trace-amax tb 0.0)))
+    (check "fp8 KV decode is not deterministic" (equal (trace-text tf) (trace-text tf2)))
+    (check (cat "int8 KV vs bf16: max |dlogit| " (str (car d8)) " (|logit| <= " (str amax) "), same tokens " (str (cdr d8)))
+           (and (f64< (car d8) (f64* 0.05 (f64+ amax 1.0))) (fx>= (cdr d8) 9)))
+    (check (cat "fp8 KV vs bf16: max |dlogit| " (str (car df)) " (|logit| <= " (str amax) "), same tokens " (str (cdr df)))
+           (and (f64< (car df) (f64* 0.1 (f64+ amax 1.0))) (fx>= (cdr df) 8)))
+    (sh/write-atomic (sh/path-join dir (cat "kv-rank-" (str rank) ".txt"))
+                     (cat (trace-text tb) "\n" (trace-text t8) "\n" (trace-text tf)) 384)
+    (must "open fp8 128K" (l3/l3-open-opts! sess pg "scaled" 1 131072 1 "fixture" "kv=fp8"))
+    (let ((info (must "llama3 info" (l3/l3-info! sess))) (kvd (info-str sess "llama3_kv_dtype")))
+      (must "reset at 131000" (l3/l3-reset! sess 131000 (list 1)))
+      (must "decode at 131000" (l3/l3-run! sess 2))
+      (must "close 128K" (l3/l3-close! sess))
+      (must "open bf16 128K" (l3/l3-open-opts! sess pg "scaled" 1 131072 1 "fixture" "kv=bf16"))
+      (let ((ib (must "llama3 info" (l3/l3-info! sess))))
+        (must "close bf16 128K" (l3/l3-close! sess))
+        (check (cat "fp8 KV INFO llama3_kv_dtype=" kvd) (equal kvd "fp8"))
+        (check (cat "fp8 KV bytes " (str (nth 1 info)) " vs bf16 " (str (nth 1 ib)) ": not ~half")
+               (fx< (fx* (nth 1 info) 10) (fx* (nth 1 ib) 6)))))
+    (check-no-leaks sess "kv part")
+    (say0 rank (cat "  [turbo B] KV dtypes: int8 max |dlogit| " (str (car d8)) " / fp8 " (str (car df)) " vs bf16 (|logit| <= "
+                    (str amax) "), tokens " (str (cdr d8)) "/10 and " (str (cdr df)) "/10, fp8 deterministic, 128K fp8 INIT +"
+                    " decode at 131000, fp8 KV bytes ~0.53x bf16, 0 leaks"))))
+
+;; ---------------------------------------------------------------------------
+;; C. Speculative verify (scaled shape)
+;; ---------------------------------------------------------------------------
+
+;; B = 1 reference (batch-invariant engine, option bi: the same kernel family as the verify rows): seq[0] = 1 then the
+;; greedy tokens, and the logits of each step (step p reads position p).
+(def- spec-ref! ((sess rt/RtSession) (pg i64) (kv str) (n i64)) -> (pair (list i64) (list any)) (!io !fs-ro !net !try)
+  (let ((tr (kv-trace! sess pg (cat "kv=" kv ",bi") 64 n)))
+    (cons (cons 1 (trace-tokens tr nil)) (trace-logits tr nil))))
+(def- trace-tokens ((a (list any)) (acc (list i64))) -> (list i64)
+  (if (null a) (reverse acc) (trace-tokens (cdr a) (cons (car (car a)) acc))))
+(def- trace-logits ((a (list any)) (acc (list any))) -> (list any)
+  (if (null a) (reverse acc) (trace-logits (cdr a) (cons (cdr (car a)) acc))))
+
+;; i-th element and the lslice [i, i + n) of a list.
+(def- nth-of ((xs (list any)) (i i64)) -> any (if (fx= i 0) (car xs) (nth-of (cdr xs) (fx- i 1))))
+(def- lslice ((xs (list any)) (i i64) (n i64)) -> (list any)
+  (if (fx> i 0) (lslice (cdr xs) (fx- i 1) n) (slice-take xs n nil)))
+(def- slice-take ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (slice-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Row j of a [R, 1024] logits vector equals ref logits vector bit for bit.
+(def- row-eq ((v f32-vec) (j i64) (ref f32-vec) (i i64)) -> bool
+  (cond ((fx>= i 1024) t)
+        ((not (f64= (f32-vec-ref v (fx+ (fx* j 1024) i)) (f32-vec-ref ref i))) nil)
+        (t (row-eq v j ref (fx+ i 1)))))
+;; "count/maxdiff" per row (diagnostics of a failed bit-identity check).
+(def- rows-diff-text ((v f32-vec) (refs (list any)) (j i64) (acc (list str))) -> str
+  (if (null refs)
+    (string-join (reverse acc) " ")
+    (rows-diff-text v (cdr refs) (fx+ j 1)
+                    (cons (cat (str (row-ndiff v j (car refs) 0 0)) "/" (str (row-maxd v j (car refs) 0 0.0))) acc))))
+(def- row-ndiff ((v f32-vec) (j i64) (ref f32-vec) (i i64) (c i64)) -> i64
+  (if (fx>= i 1024) c (row-ndiff v j ref (fx+ i 1) (if (f64= (f32-vec-ref v (fx+ (fx* j 1024) i)) (f32-vec-ref ref i)) c (fx+ c 1)))))
+(def- row-maxd ((v f32-vec) (j i64) (ref f32-vec) (i i64) (mx f64)) -> f64
+  (if (fx>= i 1024)
+    mx
+    (let* ((d (f64- (f32-vec-ref v (fx+ (fx* j 1024) i)) (f32-vec-ref ref i))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (row-maxd v j ref (fx+ i 1) (if (f64> ad mx) ad mx)))))
+(def- rows-eq ((v f32-vec) (refs (list any)) (j i64)) -> bool
+  (cond ((null refs) t) ((not (row-eq v j (car refs) 0)) nil) (t (rows-eq v (cdr refs) (fx+ j 1)))))
+
+;; One verify at p with toks (rank 0; placeholders elsewhere): (reply . logits).
+(def- spec-verify! ((sess rt/RtSession) (rank i64) (r i64) (p i64) (toks (list i64))) -> (pair (list i64) f32-vec)
+  (!io !fs-ro !net !try)
+  (let ((rep (must "verify" (l3/l3-spec! sess (if (fx= rank 0) p 0) (if (fx= rank 0) toks (slice-take (list 0 0 0 0 0 0 0 0) r nil))))))
+    (cons rep (must "verify logits" (rt/rt-download-bf16 sess (must "verify logits handle" (l3/l3-logits! sess)))))))
+
+;; C1 alpha = 1 self-draft from p: verify windows of the reference sequence; every output and every logits row must equal
+;; the B = 1 engine's; returns the reply texts (for the consensus check).
+(def- spec-alpha1! ((sess rt/RtSession) (rank i64) (r i64) (seq (list i64)) (lg (list any)) (p i64) (end i64)
+                    (acc (list str))) -> (list str) (!io !fs-ro !net !try)
+  (if (fx> (fx+ p r) end)
+    (reverse acc)
+    (let* ((v (spec-verify! sess rank r p (lslice seq p r)))
+           (rep (car v)) (outs (lslice (cdr (cdr rep)) r r)))
+      (check (cat "spec alpha=1 at " (str p) ": broadcast record differs")
+             (equal (lslice (cdr rep) 0 (fx+ r 1)) (cons p (lslice seq p r))))
+      (check (cat "spec alpha=1 at " (str p) ": outputs " (str outs) " != B=1 " (str (lslice seq (fx+ p 1) r)))
+             (equal outs (lslice seq (fx+ p 1) r)))
+      (check (cat "spec alpha=1 at " (str p) ": logits rows not bit-identical to the B=1 engine (per row differing / max |d|: "
+                  (rows-diff-text (cdr v) (lslice lg p r) 0 nil) ")")
+             (rows-eq (cdr v) (lslice lg p r) 0))
+      (spec-alpha1! sess rank r seq lg (fx+ p r) end (cons (string-join (map-str (cdr rep) nil) " ") acc)))))
+(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+
+;; C2 rollback: a wrong second draft at p = 0 accepts exactly one draft; the verify at p = 2 must then match B = 1
+;; bit for bit (the rejected position's KV was rewritten).
+(def- spec-rollback! ((sess rt/RtSession) (rank i64) (r i64) (seq (list i64)) (lg (list any))) -> bool
+  (!io !fs-ro !net !try)
+  (let* ((bad (fxmod (fx+ (nth-of seq 2) 1) 1024))
+         (toks (append (list (nth-of seq 0) (nth-of seq 1) bad) (lslice seq 3 (fx- r 3))))
+         (v (spec-verify! sess rank r 0 toks))
+         (outs (lslice (cdr (cdr (car v))) r r))
+         (acc (if (and (fx= (nth-of outs 0) (nth-of seq 1)) (not (fx= (nth-of outs 1) bad))) 1 -1))
+         (v2 (spec-verify! sess rank r 2 (lslice seq 2 r)))
+         (outs2 (lslice (cdr (cdr (car v2))) r r)))
+    (check (cat "spec rollback: expected exactly 1 accepted draft, outputs " (str outs)) (fx= acc 1))
+    (check (cat "spec rollback: re-verify at 2 gives " (str outs2)) (equal outs2 (lslice seq 3 r)))
+    (check "spec rollback: re-verify logits not bit-identical to B=1" (rows-eq (cdr v2) (lslice lg 2 r) 0))))
+
+;; C4 rejection: rank 0's record past the capacity fails EVERY rank (reject together); the engine stays usable.
+(def- spec-reject! ((sess rt/RtSession) (rank i64) (r i64) (seq (list i64))) -> bool (!io !fs-ro !net !try)
+  (let ((bad (l3/l3-spec! sess (if (fx= rank 0) 64 0) (slice-take (list 1 1 1 1 1 1 1 1) r nil))))
+    (check (cat "spec: an out-of-capacity record did not fail rank " (str rank) ": " (str bad)) (eq (car bad) 'err))
+    (spec-verify! sess rank r 0 (lslice seq 0 r))
+    t))
+
+;; Part C for one KV dtype: reference, spec engine, alpha = 1 windows, rollback, rejection; writes the replies.
+(def- spec-part1! ((sess rt/RtSession) (pg i64) (rank i64) (kv str) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((r 4) (ref (spec-ref! sess pg kv 20)) (seq (car ref)) (lg (cdr ref)))
+    (must "open spec" (l3/l3-open-opts! sess pg "scaled" r 64 1 "fixture" (cat "spec=" (str r) ",kv=" kv)))
+    (must "spec reset" (l3/l3-reset! sess 0 (list 1 1 1 1)))
+    (check (cat "spec INFO llama3_spec=" (info-str sess "llama3_spec")) (equal (info-str sess "llama3_spec") "4"))
+    (let ((replies (spec-alpha1! sess rank r seq lg 0 20 nil)))
+      (spec-rollback! sess rank r seq lg)
+      (spec-reject! sess rank r seq)
+      (must "close spec" (l3/l3-close! sess))
+      (check-no-leaks sess (cat "spec " kv))
+      (sh/write-atomic (sh/path-join dir (cat "spec-" kv "-rank-" (str rank) ".txt")) (string-join replies "\n") 384)
+      (say0 rank (cat "  [turbo C] spec=4 " kv " KV: 5 verifies x 4 rows == B=1 engine (tokens + every logit bit for bit,"
+                      " alpha = 1), rollback after a rejected draft exact, out-of-capacity record rejected on every rank")))))
+
+;; ---------------------------------------------------------------------------
+;; D. Acceptance rules (pure, no GPU)
+;; ---------------------------------------------------------------------------
+
+;; Max |a_i - b_i| of two f64 lists.
+(def- ldiff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (let* ((d (f64- (car a) (car b))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (ldiff (cdr a) (cdr b) (if (f64> ad mx) ad mx)))))
+
+;; Empirical distribution of n sampled outputs of sp-accept-sample(p, q) with draft tokens drawn from q.
+(def- sample-hist ((p (list f64)) (q (list f64)) (n i64) (x i64) (h (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    h
+    (let* ((x1 (sp/sp-rng-next x)) (x2 (sp/sp-rng-next x1)) (x3 (sp/sp-rng-next x2))
+           (d (draw (sp/sp-rng-u01 x1) q 0 0.0))
+           (r (sp/sp-accept-sample p q d (sp/sp-rng-u01 x2) (sp/sp-rng-u01 x3))))
+      (sample-hist p q (fx- n 1) x3 (bump h (cdr r))))))
+;; Inverse-CDF draw from q.
+(def- draw ((u f64) (q (list f64)) (i i64) (acc f64)) -> i64
+  (cond ((null (cdr q)) i) ((f64< u (f64+ acc (car q))) i) (t (draw u (cdr q) (fx+ i 1) (f64+ acc (car q))))))
+;; h with element i incremented.
+(def- bump ((h (list i64)) (i i64)) -> (list i64)
+  (if (fx= i 0) (cons (fx+ (car h) 1) (cdr h)) (cons (car h) (bump (cdr h) (fx- i 1)))))
+;; Counts / n as f64.
+(def- freqs ((h (list i64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (null h) (reverse acc) (freqs (cdr h) n (cons (f64/ (f64 (car h)) (f64 n)) acc))))
+
+;; Greedy acceptance, truncation, the exact Leviathan / Chen marginal (== p) and a sampled histogram close to p.
+(def- rules-part () -> bool (!io !fs !fs-ro !exec !try)
+  (check "greedy: leading equal drafts" (and (fx= (sp/sp-accept-greedy (list 5 6 7) (list 5 6 9 1)) 2)
+                                              (fx= (sp/sp-accept-greedy (list 4) (list 5)) 0)
+                                              (fx= (sp/sp-accept-greedy (list 1 2 3) (list 1 2 3 4)) 3)))
+  (check "greedy: accepted tokens g_0 .. g_n" (equal (sp/sp-accepted-tokens (list 9 8 7 6) 2) (list 9 8 7)))
+  (check "truncate at a stop id / at the room" (and (equal (sp/sp-truncate (list 1 2 3) 2 nil) (cons (list 1 2) t))
+                                                    (equal (sp/sp-truncate (list 1 7 3) 9 (list 7)) (cons (list 1 7) t))
+                                                    (equal (sp/sp-truncate (list 1 2) 9 (list 7)) (cons (list 1 2) nil))))
+  (let* ((p (list 0.5 0.3 0.15 0.05 0.0)) (q (list 0.1 0.6 0.1 0.1 0.1))
+         (m1 (ldiff (sp/sp-sample-marginal p q) p 0.0))
+         (m2 (ldiff (sp/sp-sample-marginal q p) q 0.0))
+         (m3 (ldiff (sp/sp-sample-marginal p p) p 0.0))
+         (emp (ldiff (freqs (sample-hist p q 40000 12345 (list 0 0 0 0 0)) 40000 nil) p 0.0)))
+    (check (cat "rejection sampling marginal == target (" (str m1) " " (str m2) " " (str m3) ")")
+           (and (f64< m1 1.0e-12) (f64< m2 1.0e-12) (f64< m3 1.0e-12)))
+    (check (cat "rejection sampling histogram within 0.01 of p (" (str emp) ")") (f64< emp 0.01))
+    (check "softmax sums to 1" (f64< (ldiff (list (sp-sum1 (sp/sp-softmax (list 1.0 2.0 3.0) 0.7) 0.0)) (list 1.0) 0.0) 1.0e-12))
+    (rules-edge-cases)
+    (print (cat "[PASS] turbo D: greedy acceptance / truncation, Leviathan-Chen marginal == p (max err " (str m1)
+                "), 40000-draw histogram max err " (str emp)))))
+;; Edge-case regression tests for NaN/Inf/0/1 probabilities, zero-residual fallback, softmax stability, and shorter q.
+(def- rules-edge-cases () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((nan (num/f64-nan))
+         (pinf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (r-nan (sp/sp-accept-sample (list nan 1.0) (list 0.5 0.5) 0 0.5 0.5))
+         (r-inf (sp/sp-accept-sample (list pinf 0.5) (list pinf 0.5) 0 0.5 0.5))
+         (r-neg-d (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) -1 0.0 0.5))
+         (r-oob-d (sp/sp-accept-sample (list 0.0 1.0 0.0) (list 0.5 0.5 0.0) 9 0.0 0.5))
+         (r-zero (sp/sp-accept-sample (list 1.0 0.0 0.0) (list 1.0 0.0 0.0) 2 0.5 0.5))
+         (r-tail (sp/sp-accept-sample (list 0.6 0.4 0.0) (list 0.4 0.4 0.2) 2 0.5 1.0))
+         (r-u1 (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) 0 1.0 0.5))
+         (r-uneg (sp/sp-accept-sample (list 1.0 0.0) (list 1.0 0.0) 0 -0.1 0.5))
+         (sm-low (sp/sp-softmax (list -1.5e308 -1.6e308) 1.0))
+         (sm-mix (sp/sp-softmax (list ninf 2.0 2.0) 1.0))
+         (m-short (sp/sp-sample-marginal (list 0.5 0.5) (list 0.5)))
+         (e-t0 (xa-try (lambda () (sp/sp-softmax (list 1.0 2.0) 0.0))))
+         (e-tn (xa-try (lambda () (sp/sp-softmax (list 1.0 2.0) -1.0))))
+         (e-nan (xa-try (lambda () (sp/sp-softmax (list 1.0 nan) 1.0))))
+         (e-pinf (xa-try (lambda () (sp/sp-softmax (list 1.0 pinf) 1.0))))
+         (e-ninf (xa-try (lambda () (sp/sp-softmax (list ninf ninf) 1.0)))))
+    (check "accept-sample rejects NaN p[d] and falls back to positive index" (and (not (car r-nan)) (fx= (cdr r-nan) 1)))
+    (check "accept-sample rejects +Inf p[d]/q[d]" (and (not (car r-inf)) (fx= (cdr r-inf) 1)))
+    (check "accept-sample handles negative/OOB draft index"
+           (and (not (car r-neg-d)) (fx= (cdr r-neg-d) 0) (not (car r-oob-d)) (fx= (cdr r-oob-d) 1)))
+    (check "accept-sample zero-residual fallback picks positive p[i]" (and (not (car r-zero)) (fx= (cdr r-zero) 0)))
+    (check "accept-sample rounding boundary absorbs into last positive residual" (and (not (car r-tail)) (fx= (cdr r-tail) 0)))
+    (check "accept-sample rejects out-of-range u-acc" (and (not (car r-u1)) (fx= (cdr r-u1) 0) (not (car r-uneg)) (fx= (cdr r-uneg) 0)))
+    (check "softmax handles finite logits < -1e308"
+           (and (num/f64-finite-p (car sm-low)) (f64< (ldiff (list (sp-sum1 sm-low 0.0)) (list 1.0) 0.0) 1.0e-12)))
+    (check "softmax handles mixed -Inf/finite logits"
+           (and (f64= (car sm-mix) 0.0) (f64< (ldiff (cdr sm-mix) (list 0.5 0.5) 0.0) 1.0e-12)))
+    (check "softmax empty returns nil" (null (sp/sp-softmax nil 1.0)))
+    (check "softmax rejects temp<=0, NaN, +Inf, all -Inf"
+           (and (eq (at e-t0 0) 'err) (eq (at e-tn 0) 'err) (eq (at e-nan 0) 'err)
+                (eq (at e-pinf 0) 'err) (eq (at e-ninf 0) 'err)))
+    (check "sample-marginal handles shorter q without crashing" (f64< (ldiff m-short (list 0.5 0.5) 0.0) 1.0e-12))
+    (check "accepted-tokens with n<0 returns nil" (null (sp/sp-accepted-tokens (list 1 2 3) -1)))
+    (check "accept-greedy with empty drafts returns 0" (fx= (sp/sp-accept-greedy nil (list 7)) 0))
+    (sp-generate-stub-cases)
+    t))
+;; Runs one sp-generate-with! stub case, recording hook calls into log-path and returning (result . trace).
+(def- run-spgen-case ((log-path str) (state (list any)) (rank i64) (r i64) (draft any) (prompt (list i64))
+                      (max-new i64) (stops (list i64)) (raise-loop bool)) -> (pair (pair sym any) str) (!io !fs !fs-ro !try)
+  (write-file log-path "")
+  (let ((res (sp/sp-generate-with!
+               rank r draft prompt max-new stops
+               (lambda () (append-file log-path "prefill;") (cons 4242 10))
+               (lambda () (append-file log-path "admit;") (cons 4242 state))
+               (lambda ((seq0 (list i64)) (p0 i64) (first i64) (kept (list i64)))
+                 (append-file log-path (cat "loop:" (str p0) ":" (str first) ";"))
+                 (if raise-loop (error "stub sp-loop! raised") (list (list 4242 7 8) 2 1 77)))
+               (lambda ((st (list any)))
+                 (append-file log-path (if (equal st state) "release:ok;" "release:bad;"))
+                 st))))
+    (cons res (read-file log-path))))
+;; CPU stub regression for sp-generate-with! (and sp-generate!): rank 0 with a draft admits via (first-token . state),
+;; runs the decode loop, and always releases the draft slot (including on loop raise and stop-id short-circuit).
+(def- sp-generate-stub-cases () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((state (list 'free2 (list 3) (list 4242) (list (list 0)))))
+    (sh/with-temp-dir "m11-spgen"
+      (lambda ((dir str))
+        (let* ((s1 (run-spgen-case (cat dir "/s1") state 0 5 'draft (list 1 2 3) 8 nil nil))
+               (s2 (run-spgen-case (cat dir "/s2") state 1 5 'draft (list 1 2 3) 8 nil nil))
+               (s3 (run-spgen-case (cat dir "/s3") state 0 5 nil (list 1 2 3) 8 nil nil))
+               (s4 (run-spgen-case (cat dir "/s4") state 0 5 'draft (list 1 2 3) 8 nil t))
+               (s5 (run-spgen-case (cat dir "/s5") state 0 5 'draft (list 1 2 3) 8 (list 4242) nil))
+               (s6r (run-spgen-case (cat dir "/s6r") state 0 0 'draft (list 1 2 3) 8 nil nil))
+               (s6p (run-spgen-case (cat dir "/s6p") state 0 5 'draft nil 8 nil nil))
+               (s6m (run-spgen-case (cat dir "/s6m") state 0 5 'draft (list 1 2 3) -1 nil nil)))
+          (check "sp-generate-with! rank0+draft decodes and releases (first-token . state)"
+                 (and (eq (car (car s1)) 'ok)
+                      (equal (nth 0 (cdr (car s1))) (list 4242 7 8))
+                      (fx= (nth 1 (cdr (car s1))) 2)
+                      (fx= (nth 2 (cdr (car s1))) 1)
+                      (fx= (nth 3 (cdr (car s1))) 10)
+                      (fx= (nth 5 (cdr (car s1))) 77)
+                      (equal (cdr s1) "prefill;admit;loop:3:4242;release:ok;")))
+          (check "sp-generate-with! rank1 skips draft admit/release"
+                 (and (eq (car (car s2)) 'ok) (equal (cdr s2) "prefill;loop:3:4242;")))
+          (check "sp-generate-with! rank0 nil draft skips draft admit/release"
+                 (and (eq (car (car s3)) 'ok) (equal (cdr s3) "prefill;loop:3:4242;")))
+          (check "sp-generate-with! rank0+draft always releases slot when loop raises"
+                 (and (eq (car (car s4)) 'err)
+                      (s/contains (str (cdr (car s4))) "stub sp-loop! raised")
+                      (equal (cdr s4) "prefill;admit;loop:3:4242;release:ok;")))
+          (check "sp-generate-with! rank0+draft releases slot on first-token stop"
+                 (and (eq (car (car s5)) 'ok)
+                      (equal (nth 0 (cdr (car s5))) (list 4242))
+                      (fx= (nth 1 (cdr (car s5))) 0)
+                      (equal (cdr s5) "prefill;admit;release:ok;")))
+          (check "sp-generate-with! rejects invalid r, empty prompt, and negative max-new"
+                 (and (eq (car (car s6r)) 'err) (equal (cdr s6r) "")
+                      (eq (car (car s6p)) 'err) (equal (cdr s6p) "")
+                      (eq (car (car s6m)) 'err) (equal (cdr s6m) "")))
+          t)))))
+;; Sum of an f64 list.
+(def- sp-sum1 ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (sp-sum1 (cdr xs) (f64+ a (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; One rank: world group pg 0 (also the model group), then parts A, B, C.
+(def- rank-main ((rank i64) (port i64) (dir str) (runtime str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device runtime "cuda" rank)))
+         (pg (must "init world" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port (cat "turbo_" (str port)) 180000))))
+    (must "enable SHM" (rt/rt-enable-fast-ipc! sess))
+    (if (has-flag (cdr (sys-argv)) "--only-spec")
+      nil
+      (progn
+        (ts-parity! sess rank (fx+ port 10))
+        (ts-negotiate! sess rank (fx+ port 20))
+        (ts-late! sess rank (fx+ port 30))
+        (ts-soak! sess rank (fx+ port 40))
+        (kv-part! sess pg rank dir)))
+    (spec-part1! sess pg rank "bf16" dir)
+    (spec-part1! sess pg rank "fp8" dir)
+    (must "destroy world" (rt/rt-dist-destroy sess pg))
+    (check-no-leaks sess "rank end")
+    (print-err (cat "RANK " (str rank) " TURBO PASS"))
+    (if (fx= (must "stop daemon" (rt/rt-stop sess)) 0) 0 (error "daemon shutdown failed"))))
+
+;; Spawns the four ranks.
+(def- spawn-ranks ((self str) (port i64) (dir str) (runtime str) (rank i64) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (fx= rank 4)
+    (reverse acc)
+    (spawn-ranks self port dir runtime (fx+ rank 1)
+           (cons (proc-spawn (append (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir
+                                           "--runtime" runtime)
+                                     (if (has-flag (cdr (sys-argv)) "--only-spec") (list "--only-spec") nil)))
+                 acc))))
+
+;; Relays a worker's output; returns its exit status.
+(def- relay-worker ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p))) (if (null line) (proc-wait p) (progn (print line) (relay-worker p)))))
+(def- collect-workers ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (collect-workers (cdr ps) (or failed (not (fx= (relay-worker (car ps)) 0))))))
+
+;; Rank files of `name` (rank-<r> spliced in) identical across the 4 ranks.
+(def- same-files ((dir str) (pre str) (post str)) -> bool (!io !fs-ro !try !dyn)
+  (let ((f (lambda (r) (sh/path-join dir (cat pre (str r) post)))))
+    (and (sh/files-equal-p (funcall f 0) (funcall f 1)) (sh/files-equal-p (funcall f 0) (funcall f 2))
+         (sh/files-equal-p (funcall f 0) (funcall f 3)))))
+
+;; True when CUDA device dev can start a daemon.
+(def- gpu-p ((runtime str) (dev i64)) -> bool (!io !fs !net !exec !try)
+  (let ((r (rt/rt-start-device runtime "cuda" dev)))
+    (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) t) nil)))
+
+;; Option value.
+(def- opt-of ((args (list str)) (flag str) (default str)) -> str
+  (cond ((null args) default) ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+        (t (opt-of (cdr args) flag default))))
+
+;; Coordinator or rank entry point.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt-of args "--rank" ""))
+         (runtime (opt-of args "--runtime" (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
+         (port (let ((p (s/parse-int-strict (opt-of args "--port" "")))) (if (null p) (fx+ 21000 (fxmod (sys-time-ns) 9000)) p))))
+    (cond
+      ((not (equal rank "")) (rank-main (s/parse-int-strict rank) port (opt-of args "--dir" "") runtime))
+      ((not (rules-part)) 1)
+      ((not (gpu-p runtime 3))
+       (if (has-flag args "--require-gpu")
+         (error "FAILED: --require-gpu set but 4 CUDA GPUs are not available")
+         (progn (print "[SKIP] m11_llama3_70b_turbo_test: fewer than 4 CUDA GPUs") (print "M11_LLAMA3_70B_TURBO_PASS") 0)))
+      (t
+       (let* ((dir (cat "/tmp/m11_turbo_" (str (fxand (sys-time-ns) 1073741823))))
+              (_m (sh/mkdir-p dir))
+              (ok (collect-workers (spawn-ranks (car (sys-argv)) port dir runtime 0 nil) nil)))
+         (check "turbo: all 4 ranks exited cleanly" ok)
+         (check "turbo: KV traces bit-identical on every rank"
+                (or (has-flag args "--only-spec") (same-files dir "kv-rank-" ".txt")))
+         (check "turbo: bf16 spec replies identical on every rank (rank 0 drafts, ranks 1..3 placeholders)"
+                (same-files dir "spec-bf16-rank-" ".txt"))
+         (check "turbo: fp8 spec replies identical on every rank" (same-files dir "spec-fp8-rank-" ".txt"))
+         (print "[PASS] 4-rank consensus: KV traces and speculative replies identical on every rank")
+         (sh/rm-rf dir)
+         (print "M11_LLAMA3_70B_TURBO_PASS")
+         0)))))
+
+;; True when flag is in args.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))

@@ -1,0 +1,133 @@
+;; regress: modes=o1,noa64
+;;; Opus-3 round 24 audit of tools/scripts/alien-flamegraph.aln, end to end through build/alien-run in a private scratch
+;;; directory: C1 control characters in frame names never reach the terminal table or the JSON summary, --diff refuses
+;;; profiles whose weight units differ (exit 1, no SVG written), a UTF-8 byte order mark is ignored, a --gc-stats line
+;;; with 40,000 counter names neither overflows the stack nor slows the run, a symlinked --out is refused without
+;;; touching its target, child frames nest inside their parents so click-to-zoom keeps them, and --check counts on*
+;;; event handlers and javascript: URLs as script carriers. It also lints the repository: every
+;;; `#!/usr/bin/env alien-run` script is executable and defines a top-level xa-cli-main, since alien-run runs nothing
+;;; else (tests/ml/m10_cuda_fuse_test.aln defined only main and silently exited 0).
+
+;; Raises a labelled failure unless ok-p holds.
+(def- r24-assert ((ok-p bool) (label str) (detail str)) -> bool
+  (if ok-p t (error (cat "opus_r24_flamegraph_audit FAIL [" label "]: " detail))))
+
+;; True when needle occurs in hay.
+(def- r24-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; At most 300 bytes of s for failure messages.
+(def- r24-cut ((s str)) -> str
+  (if (fx> (len s) 300) (sub s 0 300) s))
+
+;; Runs the flamegraph script with args under timeout(1), returning (rc stdout stderr).
+(def- r24-fg ((root str) (args (list str))) -> (list any) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "300" (cat root "/build/alien-run") (cat root "/tools/scripts/alien-flamegraph.aln")) args) ""))
+
+;; Asserts exit status rc and that stdout+stderr contains needle.
+(def- r24-expect ((res (list any)) (rc i64) (needle str) (label str)) -> bool
+  (let ((out (cat (nth 1 res) (nth 2 res))))
+    (r24-assert (and (fx= (nth 0 res) rc) (r24-has out needle)) label (cat "rc=" (str (nth 0 res)) " " (r24-cut out)))))
+
+;; Two-byte UTF-8 encoding of the C1 control U+0080 + k.
+(def- r24-c1 ((k i64)) -> str
+  (cat (bytes-byte 194) (bytes-byte (+ 128 k))))
+
+;; n distinct KEY=1 tokens.
+(def- r24-keys ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n) (string-join (reverse acc) " ") (r24-keys (+ i 1) n (cons (cat "K" (str i) "=1") acc))))
+
+;; First line of s (without its newline).
+(def- r24-line1 ((s str)) -> str
+  (let ((j (string-find s "\n" 0)))
+    (if (< j 0) s (sub s 0 j))))
+
+;; True when s has a line starting with "(def xa-cli-main" (a top-level exported entrypoint).
+(def- r24-has-entry ((s str)) -> bool
+  (or (r24-has (cat "\n" s) "\n(def xa-cli-main ") (r24-has (cat "\n" s) "\n(def (xa-cli-main ")))
+
+;; Lints each listed file: an alien-run shebang script must be executable and define a top-level xa-cli-main.
+;; Returns the number of shebang scripts checked.
+(def- r24-lint ((paths (list str)) (acc i64)) -> i64 (!fs-ro)
+  (if (null paths)
+    acc
+    (let* ((p (car paths))
+           (src (read-file p))
+           (sheb (r24-has (r24-line1 src) "alien-run")))
+      (if (not (and (string-eq-at src 0 "#!") sheb))
+        (r24-lint (cdr paths) acc)
+        (let ((st (sys-stat p)))
+          (r24-assert (r24-has-entry src) "shebang entrypoint" (cat p " has an alien-run shebang but no top-level (def xa-cli-main ...)"))
+          (r24-assert (and (not (null st)) (fx= (fxand (nth 2 st) 64) 64)) "shebang executable" (cat p " has an alien-run shebang but is not executable"))
+          (r24-lint (cdr paths) (+ acc 1)))))))
+
+;; Non-empty lines of s[i..], in order.
+(def- r24-lines ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (>= i (len s))
+    (reverse acc)
+    (let* ((j0 (string-find s "\n" i))
+           (j (if (< j0 0) (len s) j0)))
+      (r24-lines s (+ j 1) (if (> j i) (cons (sub s i j) acc) acc)))))
+
+;; Runs every scenario in work and returns the marker.
+(def- r24-scenarios ((root str) (work str)) -> str (!io !fs !exec)
+  (let* ((c1f (cat work "/c1.folded"))
+         (pj (cat work "/p.json"))
+         (bomj (cat work "/bom.json"))
+         (gcf (cat work "/gc.folded"))
+         (geo (cat work "/geo.folded"))
+         (target (cat work "/target.svg"))
+         (link (cat work "/link.svg")))
+    (write-file c1f (cat "main;a" (r24-c1 27) "31mb;x" (r24-c1 29) "52;y" (r24-c1 28) " 5\nmain;z 3\n"))
+    (write-file pj "{\"profile\":[{\"fn\":\"main\",\"calls\":1,\"cycles\":500},{\"fn\":\"a\",\"calls\":2,\"cycles\":300}]}\n")
+    (write-file bomj (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{\"profile\":[{\"fn\":\"bom\",\"calls\":1,\"cycles\":7}]}\n"))
+    (write-file gcf (cat "main;a 5\nGC_COLLECTIONS=1 " (r24-keys 0 40000 nil) "\n"))
+    (write-file geo "a 2\nb 3\nb;c 1\nd 1\n")
+    (write-file target "KEEP")
+    (sys-exec (list "ln" "-s" "target.svg" link) "")
+    ;; C1 controls are replaced in every output.
+    (let ((tbl (r24-fg root (list "--in" c1f "--top" "50")))
+          (js (r24-fg root (list "--in" c1f "--json" "--top" "50"))))
+      (r24-expect tbl 0 "a?31mb" "c1 table")
+      (r24-expect js 0 "\"name\":\"x?52\"" "c1 json")
+      (r24-assert (not (or (r24-has (cat (nth 1 tbl) (nth 1 js)) (r24-c1 27)) (r24-has (cat (nth 1 tbl) (nth 1 js)) (r24-c1 29))
+                           (r24-has (cat (nth 1 tbl) (nth 1 js)) (r24-c1 28))))
+        "c1 stripped" "a C1 control reached stdout"))
+    ;; Mixed weight units are refused before any SVG is written.
+    (r24-expect (r24-fg root (list "--diff" pj c1f "--out" (cat work "/mixed.svg"))) 1 "different weight units" "diff units")
+    (r24-assert (null (sys-stat (cat work "/mixed.svg"))) "diff units no svg" "mixed.svg was written")
+    (r24-expect (r24-fg root (list "--diff" pj pj "--json")) 0 "\"mode\":\"diff\"" "diff same units")
+    ;; A byte order mark is ignored.
+    (r24-expect (r24-fg root (list "--in" bomj)) 0 "hotspots by inclusive cycles" "bom json")
+    ;; Thousands of GC counter names: no stack overflow, at most 64 counters.
+    (let ((res (r24-fg root (list "--in" gcf "--json"))))
+      (r24-expect res 0 "\"K62\":1}" "gc names")
+      (r24-assert (not (r24-has (nth 1 res) "\"K63\"")) "gc cap" (r24-cut (nth 1 res))))
+    ;; A symlinked --out is refused and its target is untouched.
+    (r24-expect (r24-fg root (list "--in" geo "--out" link)) 1 "cannot write" "symlink out")
+    (r24-assert (equal (read-file target) "KEEP") "symlink target" "the symlink target was overwritten")
+    ;; Children nest inside their parents (b ends at 1022.28 = c's end, not 1022.27).
+    (r24-expect (r24-fg root (list "--in" geo "--out" (cat work "/geo.svg") "--width" "1201")) 0 "wrote" "geometry")
+    (let ((svg (read-file (cat work "/geo.svg"))))
+      (r24-assert (and (r24-has svg "<rect x=\"347.42\" y=\"80\" width=\"674.86\"") (r24-has svg "<rect x=\"853.57\" y=\"64\" width=\"168.71\""))
+        "zoom nesting" (r24-cut svg)))
+    ;; --check counts event-handler attributes and script URLs as script carriers, not only script elements.
+    (write-file (cat work "/on.svg") "<svg xmlns:xlink=\"x\" onload=\"f()\"><a xlink:href=\"jav&#x09;ascript:1\"/></svg>")
+    (r24-expect (r24-fg root (list "--check" (cat work "/on.svg") "--json")) 0 "\"elements\":2,\"scripts\":2}" "check handlers")
+    ;; Every alien-run shebang script runs an exported xa-cli-main.
+    (let* ((found (sys-exec (list "/usr/bin/find" "tools" "tests" "bench" "examples" "lib" "-name" "*.aln" "-type" "f") ""))
+           (n (r24-lint (r24-lines (nth 1 found) 0 nil) 0)))
+      (r24-assert (and (= (nth 0 found) 0) (> n 50)) "shebang lint ran" (cat "rc=" (str (nth 0 found)) " scripts=" (str n))))
+    "OPUS_R24_FLAMEGRAPH_AUDIT_OK"))
+
+;; Runs the scenarios inside a private scratch directory that is always removed.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/opus_r24_prof_audit.XXXXXXXX") ""))
+         (work (let ((o (nth 1 mk))) (if (and (fx> (len o) 0) (fx= (byte o (fx- (len o) 1)) 10)) (sub o 0 (fx- (len o) 1)) o)))
+         (tr (xa-try
+               (lambda ()
+                 (r24-assert (fx= (nth 0 mk) 0) "mktemp" (nth 2 mk))
+                 (r24-scenarios root work))))
+         (_rm (sys-exec (list "rm" "-rf" "--" work) "")))
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

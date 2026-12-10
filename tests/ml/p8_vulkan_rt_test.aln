@@ -1,0 +1,229 @@
+#!/usr/bin/env alien-run
+;;; End-to-end Vulkan staging through the daemon and dlopen FFI, with CPU parity and missing-ICD checks.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.metal_rt :as mtl)
+
+;; Treats transport and server failures as test failures with the original diagnostic.
+(def- ok! ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+;; Fails the gate on a numerical, transport or ownership regression.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "Vulkan runtime: " label))))
+
+;; Uploads real FP32 slot contents through the Alien client.
+(def- up ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (ok! (mtl/mtl-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Compares every lane (including unwritten tails); NaNs fail the ordered comparison.
+(def- near? ((got f32-vec) (want (list f64)) (i i64)) -> bool
+  (if (null want)
+    (fx= i (f32-vec-len got))
+    (and (fx< i (f32-vec-len got))
+         (let ((delta (f64- (f32-vec-ref got i) (car want))))
+           (and (f64< -2e-5 delta) (f64< delta 2e-5)))
+         (near? got (cdr want) (fx+ i 1)))))
+
+;; Downloads a slot and compares it against a double-precision reference result.
+(def- expect-values! ((sess rt/RtSession) (label str) (h i64) (want (list f64))) -> bool (!io !fs-ro !net !try)
+  (check! label (near? (ok! (mtl/mtl-download-f32 sess h)) want 0)))
+
+;; Frees every client-visible slot so INFO can detect accounting leaks.
+(def- free-all! ((sess rt/RtSession) (handles (list i64))) -> bool (!io !net !try)
+  (if (null handles) t (progn (ok! (mtl/mtl-free sess (car handles))) (free-all! sess (cdr handles)))))
+
+;; Q4_G32 GEMV, causal SDPA and i32 EMBED (the on-device LLM verbs Vulkan runs on the GPU) plus a rejected token id.
+(def- llm-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (up sess (list 1.0 2.0 3.0 4.0)))
+         (w (ok! (mtl/mtl-upload-u8 sess (u8-vec-from-list (list 154 127)) 2)))
+         (sc (up sess (list 0.5)))
+         (y (up sess (list 0.0 7.0)))
+         (q (up sess (list 1.0 0.0)))
+         (k (up sess (list 1.0 0.0 0.0 1.0)))
+         (v (up sess (list 2.0 4.0 6.0 8.0)))
+         (o (up sess (list 0.0 0.0)))
+         (tab (up sess (list 0.0 1.0 2.0 3.0 4.0 5.0)))
+         (ids (ok! (mtl/mtl-upload-i32 sess (i32-vec-from-list (list 2 0)))))
+         (bad (ok! (mtl/mtl-upload-i32 sess (i32-vec-from-list (list 3 0)))))
+         (e (up sess (list 0.0 0.0 0.0 0.0 9.0))))
+    (ok! (mtl/mtl-q4-gemv! sess a w sc y 1 4 4))
+    (expect-values! sess "Q4_G32 nibbles + untouched tail" y (list 10.5 7.0))
+    (ok! (mtl/mtl-sdpa! sess q k v o 1 1 1 1 2 2 2 1.0 t))
+    (expect-values! sess "causal SDPA" o (list 3.0757656855 5.0757656855))
+    (ok! (mtl/mtl-embed! sess tab ids e 2 2 3))
+    (expect-values! sess "i32 EMBED + untouched tail" e (list 4.0 5.0 0.0 1.0 9.0))
+    (check! "reject out-of-range token id" (eq (car (mtl/mtl-embed! sess tab bad e 2 2 3)) 'err))
+    (expect-values! sess "rejected EMBED leaves output" e (list 4.0 5.0 0.0 1.0 9.0))
+    (free-all! sess (list a w sc y q k v o tab ids bad e))))
+
+;; Tests all fourteen daemon-wired kernels with the same FP64 expectations on CPU and Vulkan.
+(def- parity! ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (up sess (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (b (up sess (list 1.0 0.0 0.0 1.0 1.0 1.0)))
+         (x (up sess (list 3.0 4.0 2.0)))
+         (cosine (up sess (list 1.0 0.0)))
+         (sine (up sess (list 0.0 1.0)))
+         (w (ok! (mtl/mtl-upload-u8 sess (u8-vec-from-list (list 1 254 3 252 5 250)) 6)))
+         (sc (up sess (list 0.5 2.0)))
+         (y (up sess (list 0.0 0.0 19.0)))
+         (c (up sess (list 0.0 0.0 0.0 0.0)))
+         (h (ok! (mtl/mtl-zeros sess "f16" 3)))
+         (cp (up sess (list -1.0 -1.0 -1.0 -1.0 -1.0))))
+    (check! "READY backend" (equal (rt/rtsession-backend sess) backend))
+    (ok! (mtl/mtl-gemm! sess "f32" a b c 2 2 3 nil nil))
+    (expect-values! sess "GEMM" c (list 4.0 5.0 10.0 11.0))
+    (let ((g (ok! (rt/rt-gemm sess a b 2 2 3 nil nil))))
+      (expect-values! sess "generic GEMM" g (list 4.0 5.0 10.0 11.0))
+      (free-all! sess (list g)))
+    (ok! (mtl/mtl-gemv! sess "f32" x a y 2 3 t))
+    (expect-values! sess "GEMV transposed + untouched tail" y (list 17.0 44.0 19.0))
+    (ok! (mtl/mtl-q8-gemv! sess x w sc y 2 3))
+    (expect-values! sess "Q8_0 packed odd K" y (list 0.5 -8.0 19.0))
+    (ok! (mtl/mtl-rope! sess x cosine sine y 1 1 2 1 nil))
+    (expect-values! sess "RoPE with offset" y (list -4.0 3.0 19.0))
+    (ok! (mtl/mtl-rmsnorm! sess x 0 y 1 2 0.0))
+    (expect-values! sess "unweighted RMSNorm" y (list 0.8485281374 1.1313708499 19.0))
+    (ok! (mtl/mtl-softmax! sess x y 1 2))
+    (expect-values! sess "softmax" y (list 0.2689414214 0.7310585786 19.0))
+    (ok! (mtl/mtl-swiglu! sess x x y 2))
+    (expect-values! sess "SwiGLU" y (list 8.5731671414 15.7122206406 19.0))
+    (ok! (mtl/mtl-add! sess x x x 2))
+    (expect-values! sess "in-place add" x (list 6.0 8.0 2.0))
+    (ok! (mtl/mtl-cast! sess x h 3))
+    (ok! (mtl/mtl-cast! sess h y 3))
+    (expect-values! sess "CAST f32->f16->f32 round-trip" y (list 6.0 8.0 2.0))
+    (ok! (mtl/mtl-copy! sess x cp (list 1 2 1 1 0 1 1 0 2)))
+    (expect-values! sess "strided COPY + untouched gaps and tail" cp (list -1.0 8.0 -1.0 2.0 -1.0))
+    (check! "reject aliased GEMV destination" (eq (car (mtl/mtl-gemv! sess "f32" x a x 2 3 t)) 'err))
+    (llm-parity! sess)
+    (free-all! sess (list a b x cosine sine w sc y c h cp))
+    (let ((info (ok! (mtl/mtl-info sess))))
+      (check! "INFO backend" (equal (get-or info "backend" "") backend))
+      (check! "no active slots" (equal (get-or info "active_handles" "") "0"))
+      (if (equal backend "vulkan")
+        (check! "fifteen dispatches with no active Vulkan buffers"
+          (and (equal (get-or info "vulkan_dispatches" "") "15")
+               (equal (get-or info "vulkan_active_handles" "") "0")
+               (equal (get-or info "vulkan_live_bytes" "") "0")))
+        t))))
+
+;; Tests CPU unconditionally and makes Vulkan a live gate whenever a compute device initializes.
+(def- daemon-parity! ((exe str) (expect-live bool) (darwin bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((cpu (ok! (rt/rt-start exe "cpu"))))
+    (parity! cpu "cpu")
+    (ok! (rt/rt-stop cpu)))
+  (let ((r (rt/rt-start exe "vulkan")))
+    (if (eq (car r) 'ok)
+      (let ((sess (cdr r)))
+        (parity! sess "vulkan")
+        (let ((info (ok! (mtl/mtl-info sess))))
+          (if (and (or darwin (member (get-or info "vulkan_device_type" "") (list "3" "4")))
+                   (equal (sh/getenv-or "ALIEN_ML_DEVICE_ID" "") ""))
+            (let ((auto (ok! (rt/rt-start exe "auto"))))
+              (check! "auto skips Vulkan on macOS and skips virtual or CPU ICDs elsewhere"
+                (not (equal (rt/rtsession-backend auto) "vulkan")))
+              (ok! (rt/rt-stop auto)))
+            nil))
+        (ok! (rt/rt-stop sess))
+        (check! "daemon and FFI agreement on availability" expect-live)
+        (print "[PASS] CPU and Vulkan daemon parity: fourteen daemon kernels, generic GEMM, zero handles"))
+      (progn
+        (check! (str (cdr r)) (and (not expect-live) (s/contains (str (cdr r)) "ERR_NO_VULKAN UNAVAILABLE:")))
+        (print "[SKIP] Live Vulkan daemon parity: no usable Vulkan device; CPU parity passed"))))
+  t)
+
+;; Resolves the GNU timer under its normal or Homebrew name.
+(def- timer-bin () -> (? str) (!fs-ro !exec)
+  (let ((timer (sh/which "timeout")))
+    (if (null timer) (sh/which "gtimeout") timer)))
+
+;; Invokes a build or fixture with an explicit deadline, preserving exit status.
+(def- timed ((secs i64) (argv (list str)) (env any)) -> any (!fs-ro !exec)
+  (sh/exec-env env (append (list (str (timer-bin)) "-k" "2" (str secs)) argv) ""))
+
+;; Fails with compiler or runtime diagnostics rather than accepting an incomplete run.
+(def- run! ((secs i64) (argv (list str)) (env any)) -> str (!fs-ro !exec)
+  (let ((r (timed secs argv env)))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (format-sexp argv) ": " (at r 1) (at r 2))))))
+
+;; Builds one strict runtime matrix entry, then probes the resulting daemon and shared library.
+(def- matrix! ((tmp str) (make-bin str) (cc str) (tag str) (flags str) (host str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((linux (equal host "Linux"))
+         (dir (sh/path-join tmp tag))
+         (exe (sh/path-join dir "alien-ml-rt"))
+         (lib (sh/path-join dir "libalien_ml_rt.so"))
+         (probe (sh/path-join dir "ffi"))
+         (missing (sh/path-join tmp "no-icd.json"))
+         (no-icd (list (cons "VK_DRIVER_FILES" missing) (cons "VK_ICD_FILENAMES" missing)
+                   (cons "ALIEN_ML_DEVICE_ID" ""))))
+    (run! 300 (list make-bin "-j2" "ml-runtime" (cat "CC=" cc) (cat "ML_RT_BUILD=" dir) (cat "ML_RT_CFLAGS=" flags)) nil)
+    (run! 60 (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I."
+                         "tests/ml/fixtures/p8_vulkan_ffi_driver.c" "-o" probe)
+                (if linux (list "-ldl") nil)) nil)
+    (let ((bad-device (timed 20 (list exe "--device" "vulkan:99") nil)))
+      (check! "invalid Vulkan ordinal fails closed before READY"
+        (and (fx= (at bad-device 0) 1)
+             (s/contains (at bad-device 2) "only vulkan:0")
+             (not (s/starts-with (at bad-device 1) "READY")))))
+    (if linux
+      (let ((unavailable (timed 20 (list exe "--device" "vulkan") no-icd)))
+        (check! "explicit --device vulkan without ICD exits 4 before READY"
+          (and (fx= (at unavailable 0) 4) (s/starts-with (at unavailable 1) "ERR_NO_VULKAN UNAVAILABLE:")))
+        (check! "FFI unavailable without ICD" (s/contains (run! 20 (list probe lib "require-unavailable") no-icd) "P8_FFI_UNAVAILABLE"))
+        (check! "FFI auto falls back without ICD" (s/contains (run! 20 (list probe lib "auto-without-vulkan") no-icd) "P8_FFI_AUTO_PASSED"))
+        (print "[PASS] No ICD: explicit Vulkan fails closed and auto falls back"))
+      (print "[SKIP] Forced no-ICD check: loader environment override is Linux-only"))
+    (let ((out (run! 30 (list probe lib "allow-live") nil)))
+      (check! "FFI result marker" (or (s/contains out "P8_FFI_LIVE_PASSED") (s/contains out "P8_FFI_UNAVAILABLE")))
+      (if (s/contains out "P8_FFI_LIVE_PASSED")
+        (print (cat "[PASS] " tag ": dlopen FFI Vulkan staging and DLPack lifetime"))
+        (print (cat "[SKIP] " tag ": live FFI Vulkan staging: no usable Vulkan device")))
+      (daemon-parity! exe (s/contains out "P8_FFI_LIVE_PASSED") (equal host "Darwin")))
+    (print (cat "[PASS] " tag ": strict daemon and shared library build"))
+    t))
+
+;; Emits an AArch64 object per source to check the actual target backend and header ABI.
+(def- cross-objs! ((tmp str) (flags (list str)) (names (list str))) -> bool (!fs-ro !exec)
+  (if (null names)
+    t
+    (let ((name (car names)))
+      (run! 180 (append flags (list "-c" (cat "ext/ml/" name ".c") "-o" (sh/path-join tmp (cat name ".o")))) nil)
+      (cross-objs! tmp flags (cdr names)))))
+
+;; Cross-compiles runtime translation units against a real AArch64 Linux sysroot when supplied.
+(def- cross! ((tmp str) (clang any)) -> bool (!io !fs-ro !exec)
+  (let ((root (sh/getenv-or "ALIEN_ML_AARCH64_SYSROOT" "")))
+    (cond
+      ((null clang) (print "[SKIP] AArch64 Linux runtime build: clang not found"))
+      ((not (sh/dir-p root)) (print "[SKIP] AArch64 Linux runtime build: set ALIEN_ML_AARCH64_SYSROOT"))
+      (t
+       (cross-objs! tmp
+         (list (str clang) "--target=aarch64-linux-gnu" (cat "--sysroot=" root) "-std=c11" "-O0" "-Wall" "-Wextra"
+           "-Werror" "-DALIEN_ML_WITH_VULKAN")
+         (list "alien_ml_rt" "alien_ml_rt_lib" "rt_vulkan_dispatch" "rt_vulkan_ops"))
+       (print "[PASS] clang --target=aarch64-linux-gnu: daemon, FFI and Vulkan backend objects"))))
+  t)
+
+;; Runs the matrix in a temporary build directory to leave existing CPU binaries and caches alone.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((make-bin (sh/which "make"))
+        (gcc (sh/which "gcc"))
+        (clang (sh/which "clang"))
+        (uname (sh/which "uname")))
+    (if (or (null make-bin) (null (timer-bin)) (null uname) (and (null gcc) (null clang)))
+      (print "[SKIP-SUITE] Vulkan runtime matrix: make, timeout, uname and a C compiler are required")
+      (progn
+        (sh/with-temp-dir "p8-vulkan" (lambda ((tmp str))
+          (let ((host (s/trim (run! 10 (list (str uname) "-s") nil))))
+            (if (or (null gcc) (not (equal host "Linux")))
+              (print "[SKIP] gcc runtime build: Linux gcc not available")
+              (matrix! tmp (str make-bin) (str gcc) "gcc" "-O1 -fsanitize=undefined -fsanitize-undefined-trap-on-error" host))
+            (if (null clang)
+              (print "[SKIP] clang runtime build: clang not found")
+              (matrix! tmp (str make-bin) (str clang) "clang" "-O1 -fsanitize=undefined -fsanitize-trap=undefined" host))
+            (cross! tmp clang))))
+        (print "P8_VULKAN_RT_PASSED")))
+    0))

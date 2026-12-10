@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T21 Pillar B: outer !record read-borrowed inside par-let, then updated in place after the join.
+
+;; Helper reading field :a from a borrowed record.
+(def- rec-a ((r (&record (:a i64) (:b i64)))) -> i64 (get r ':a))
+
+;; Reads an outer !record across par-let branches and updates :a in place afterwards.
+(def main ()
+  (let* (((r (!record (:a i64) (:b i64))) (map ':a 11 ':b 22))
+         (s (par-let ((x (rec-a r)) (y (get r ':b))) (fx+ x y)))
+         ((r2 (!record (:a i64) (:b i64))) (put r ':a s)))
+    (list s (get r2 ':a) (get r2 ':b))))

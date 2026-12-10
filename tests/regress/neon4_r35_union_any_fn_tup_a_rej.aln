@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-4 R38 MED-1 nested tuple order A: `(or (tuple fn i64 str) i64)` rejects against `any`.
+(def f ((p (pair sym (or (tuple fn i64 str) i64)))) -> (pair sym any) p)
+
+(def main () -> i64 0)

@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k
+;; Review a99d404c follow-up control: an effect-tracked call result passed to a typed callback parameter, such as
+;; `(acr-http-start 0 (acr-http-router-typed routes) opts)`, is charged its precise effect by the type checker, so a
+;; pure caller passing a pure one needs no !dyn even though effectful closures escape elsewhere in the module.
+
+;; An effectful (`!fs-ro`) callback that prints nothing, so the checked output line is `main`'s value alone.
+(def ro-inc ((x i64)) -> i64 !fs-ro (+ x (+ 1 (len (read-file "/dev/null")))))
+
+;; A pure callback.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; Hands its callback back.
+(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+;; Calls its callback, charged the callback's effect.
+(def (takes-cb !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+
+;; A pure caller of the effect-tracked `(wrap inc)`.
+(def pure-ok ((m i64)) -> i64 (takes-cb (wrap inc) m))
+
+(def main () -> (list i64) !fs-ro (list (pure-ok 41) (takes-cb (wrap ro-inc) 1)))

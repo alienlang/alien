@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: inline lambda guards check the length index at runtime, shadow-proof.
+
+;; The length and predicate builtins the guard needs are shadowed by user definitions here, so a guard
+;; that resolved them by name would either miscount or trap.
+(def vec-len ((x i64)) -> i64 (- 0 x))
+
+(def i64-vec-len ((x i64)) -> i64 (- 0 x))
+
+(def vecp ((x i64)) -> i64 (+ x 100))
+
+(def i64-vecp ((x i64)) -> i64 (+ x 200))
+
+;; Hides the static type so only the runtime guard decides.
+(def opaque ((n i64)) -> any (if (> n 0) (vec 1 2 3) (vec 1 2 3 4)))
+
+(def opaque-p ((n i64)) -> any (if (> n 0) (i64-vec-make 2 5) (i64-vec-make 3 5)))
+
+(def main () -> (list i64)
+  (let ((f (lambda ((v (vec i64 3))) -> i64 (at v 0)))
+        (g (lambda ((v (i64-vec 2))) -> i64 (i64-vec-ref v 1)))
+        (h (lambda ((v (? (vec i64 3)))) -> i64 (if (null v) -1 (at v 2)))))
+    (list (funcall f (opaque 1))
+          (funcall g (opaque-p 1))
+          (funcall h nil)
+          (funcall h (opaque 1))
+          (vec-len 4)
+          (i64-vec-len 5)
+          (vecp 1)
+          (i64-vecp 1))))

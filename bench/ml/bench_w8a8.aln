@@ -1,0 +1,316 @@
+;;; bench/ml/bench_w8a8.aln -- Native W8A8 SmoothQuant INT8 Tensor Core GEMM & Real 32L Llama-3.1-8B Benchmark
+;;;
+;;; Usage:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_w8a8.aln --run main -- \
+;;;       [--mode all|gemm|prefill|decode] [--ckpt /tmp/llama3_1_8b_ckpt] [--json OUT.json]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+
+;; Unwraps (ok . v) or raises a labelled error.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Value following flag in argv, or fallback.
+(def arg-or (args flag fallback)
+  (cond ((null args) fallback)
+        ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+        (t (arg-or (cdr args) flag fallback))))
+
+;; True when flag is present in argv.
+(def has-flag (args flag)
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Space-joins tokens.
+(def jn (xs) (string-join (jn-strs xs nil) " "))
+;; Stringifies tokens for jn.
+(def jn-strs (xs acc)
+  (if (null xs) (reverse acc) (jn-strs (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Fixed-decimal formatters.
+(def f1 (x) (s/fmt-f64-1 x))
+;; Two-decimal formatter.
+(def f2 (x) (s/fmt-f64-2 x))
+
+;; Device VRAM in use (bytes).
+(def vram-used (sess) (!io !net !try)
+  (let ((m (must "info" (rt/rt-info sess))))
+    (fx- (s/parse-int-strict (map-get-or m "vram_total" "0")) (s/parse-int-strict (map-get-or m "vram_free" "0")))))
+
+;; Deterministic pseudo-random prompt of n tokens below vocab v.
+(def mk-prompt (n seed v) (mk-prompt-go n seed v 0 nil))
+;; Accumulator for mk-prompt.
+(def mk-prompt-go (n seed v i acc)
+  (if (fx>= i n) (reverse acc)
+    (mk-prompt-go n seed v (fx+ i 1) (cons (fxmod (fx+ (fx* (fx+ i 1) 2654435761) (fx* seed 40503)) v) acc))))
+
+;; Builds b deterministic prompts of length n.
+(def mk-prompts (b n v) (mk-prompts-go b n v 0 nil))
+;; Accumulator for mk-prompts.
+(def mk-prompts-go (b n v i acc)
+  (if (fx>= i b) (reverse acc) (mk-prompts-go b n v (fx+ i 1) (cons (mk-prompt n (fx+ (fx* i 13) n) v) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A: Standalone INT8 Tensor Core GEMM Benchmark (Fused MMA vs cuBLASLt vs BF16)
+;; ---------------------------------------------------------------------------
+
+;; Repeats RPC command cmd n times.
+(def repeat-cmd! (sess cmd n) (!io !net !try)
+  (if (fx<= n 0) t (progn (w8/w8-call! sess cmd) (repeat-cmd! sess cmd (fx- n 1)))))
+
+;; Times cmd over warmup + iters launches using GPU SYNC boundaries; returns latency in microseconds.
+(def time-cmd-us! (sess cmd warmup iters) (!io !net !try)
+  (repeat-cmd! sess cmd warmup)
+  (w8/w8-call! sess "SYNC")
+  (let ((t0 (sys-time-ns)))
+    (repeat-cmd! sess cmd iters)
+    (w8/w8-call! sess "SYNC")
+    (f64/ (f64/ (f64 (fx- (sys-time-ns) t0)) 1000.0) (f64 iters))))
+
+;; Benchmarks one (M, N, K) shape across Alien W8A8 Fused MMA, Alien W8A8 cuBLASLt, and Alien BF16 cuBLASLt.
+(def bench-gemm-one! (sess bufs m n k) (!io !net !try)
+  (let* ((xq (nth 0 bufs)) (wq (nth 1 bufs)) (xsc (nth 2 bufs)) (wsc (nth 3 bufs))
+         (abf (nth 4 bufs)) (bbf (nth 5 bufs)) (out (nth 6 bufs))
+         (iters (cond ((fx>= m 4096) 20) ((fx>= m 1024) 40) (t 80)))
+         (cmd-w8 (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" xq wq xsc wsc 0 out m n k 0)))
+         (cmd-lt (jn (list "W8A8_GEMM_S8_DEQUANT_BF16" xq wq xsc wsc 0 out m n k 2)))
+         (cmd-bf (jn (list "LT_GEMM" "none" abf bbf out m n k 0 1 0 0)))
+         (us-w8 (time-cmd-us! sess cmd-w8 5 iters))
+         (us-lt (time-cmd-us! sess cmd-lt 5 iters))
+         (us-bf (time-cmd-us! sess cmd-bf 5 iters))
+         (ops (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64 k)))))
+         (tops-w8 (f64/ ops (f64* us-w8 1000000.0)))
+         (tops-lt (f64/ ops (f64* us-lt 1000000.0)))
+         (tf-bf (f64/ ops (f64* us-bf 1000000.0)))
+         (sp (f64/ us-bf us-w8)))
+    (print (cat "  M=" (s/pad-left (str m) 4 " ") " N=" (s/pad-left (str n) 5 " ") " K=" (s/pad-left (str k) 5 " ")
+                " | W8A8-MMA " (s/pad-left (f1 us-w8) 7 " ") " us (" (s/pad-left (f1 tops-w8) 5 " ") " TOPS)"
+                " | W8A8-Lt " (s/pad-left (f1 us-lt) 7 " ") " us (" (s/pad-left (f1 tops-lt) 5 " ") " TOPS)"
+                " | BF16 " (s/pad-left (f1 us-bf) 7 " ") " us (" (s/pad-left (f1 tf-bf) 5 " ") " TF)"
+                " | vs BF16: " (f2 sp) "x"))
+    (cat "{\"M\":" (str m) ",\"N\":" (str n) ",\"K\":" (str k)
+         ",\"w8a8_mma_us\":" (str us-w8) ",\"w8a8_mma_tops\":" (str tops-w8)
+         ",\"w8a8_lt_us\":" (str us-lt) ",\"w8a8_lt_tops\":" (str tops-lt)
+         ",\"bf16_us\":" (str us-bf) ",\"bf16_tflops\":" (str tf-bf)
+         ",\"speedup_vs_bf16\":" (str sp) "}")))
+
+;; Runs all (M, N, K) shapes in shapes list.
+(def bench-gemm-loop! (sess bufs shapes acc) (!io !net !try)
+  (if (null shapes) (reverse acc)
+    (let ((sh (car shapes)))
+      (bench-gemm-loop! sess bufs (cdr shapes)
+                        (cons (bench-gemm-one! sess bufs (nth 0 sh) (nth 1 sh) (nth 2 sh)) acc)))))
+
+;; Expands (M list) x (N, K pairs) into (M N K) triples.
+(def gemm-grid (ms nks acc)
+  (if (null nks) (reverse acc)
+    (gemm-grid ms (cdr nks) (gemm-grid-m ms (car nks) acc))))
+;; Adds (m N K) for each m in ms.
+(def gemm-grid-m (ms nk acc)
+  (if (null ms) acc (gemm-grid-m (cdr ms) nk (cons (list (car ms) (car nk) (cdr nk)) acc))))
+
+;; Runs Suite A: Standalone INT8 Tensor Core GEMM benchmark.
+(def run-gemm-suite! (sess) (!io !net !try)
+  (print "=== Suite A: Standalone INT8 Tensor Core GEMM Benchmark (A100 SXM4) ===")
+  (must "prep" (w8/w8-prepare! sess (fx* 8192 14336)))
+  (let* ((xq (l3/l3-alloc! sess "u8" (fx* 8192 14336)))
+         (wq (l3/l3-alloc! sess "u8" (fx* 14336 14336)))
+         (xsc (l3/l3-alloc! sess "f32" 8192))
+         (wsc (l3/l3-alloc! sess "f32" 14336))
+         (abf (l3/l3-alloc! sess "bf16" (fx* 8192 14336)))
+         (bbf (l3/l3-alloc! sess "bf16" (fx* 14336 14336)))
+         (out (l3/l3-alloc! sess "bf16" (fx* 8192 14336)))
+         (_z1 (w8/w8-call! sess (jn (list "XFORM_ZERO" xsc 8192))))
+         (_z2 (w8/w8-call! sess (jn (list "XFORM_ZERO" wsc 14336))))
+         (bufs (list xq wq xsc wsc abf bbf out))
+         (shapes (gemm-grid (list 16 64 256 1024 2048 4096 8192)
+                            (list (cons 4096 4096) (cons 14336 4096) (cons 4096 14336) (cons 8192 8192))
+                            nil))
+         (rows (bench-gemm-loop! sess bufs shapes nil)))
+    (l3/l3-free-all! sess bufs)
+    rows))
+
+;; ---------------------------------------------------------------------------
+;; Suite B & C: Real 32-Layer Llama-3.1-8B-Instruct Prefill & High-Batch Decode
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks Long Prefill S in {1024, 2048, 4096, 8192} on a loaded W8Model ('w8a8 or 'bf16).
+(def bench-prefill-w8! (sess md label ss acc) (!io !fs !fs-ro !net !try)
+  (if (null ss) (reverse acc)
+    (let* ((sl (car ss))
+           (v (l3/l3config-vocab (w8/w8model-cfg md)))
+           (eng (must "p eng" (w8/w8-engine-new! sess md 1 (fx+ sl 32) nil 'bf16)))
+           (ps (mk-prompts 1 sl v))
+           (need (fx/ (fx+ sl 31) 16))
+           (blks (list (range-i64 0 need nil)))
+           ;; Untimed warmup
+           (_w (w8/w8-prefill! sess eng ps blks nil))
+           (_s (w8/w8-call! sess "SYNC"))
+           (iters (if (fx>= sl 4096) 3 5))
+           (t0 (sys-time-ns))
+           (_r (repeat-prefill-w8! sess eng ps blks iters))
+           (_s2 (w8/w8-call! sess "SYNC"))
+           (ms (f64/ (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (f64 iters)))
+           (toks (f64/ (f64 sl) (f64/ ms 1000.0)))
+           (peak (f64/ (f64 (vram-used sess)) 1073741824.0)))
+      (w8/w8-engine-free! sess eng)
+      (print (cat "  [" label "] Prefill S=" (s/pad-left (str sl) 4 " ") " | TTFT " (s/pad-left (f2 ms) 7 " ")
+                  " ms | " (s/pad-left (f1 toks) 8 " ") " tok/s | peak " (f2 peak) " GiB"))
+      (bench-prefill-w8! sess md label (cdr ss)
+                         (cons (cat "{\"engine\":\"" label "\",\"S\":" (str sl) ",\"ttft_ms\":" (str ms)
+                                    ",\"prefill_tok_s\":" (str toks) ",\"peak_gib\":" (str peak) "}")
+                               acc)))))
+
+;; Repeats w8-prefill! n times.
+(def repeat-prefill-w8! (sess eng ps blks n) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) t (progn (w8/w8-prefill! sess eng ps blks nil) (repeat-prefill-w8! sess eng ps blks (fx- n 1)))))
+
+;; Integer range [i..n).
+(def range-i64 (i n acc) (if (fx>= i n) (reverse acc) (range-i64 (fx+ i 1) n (cons i acc))))
+
+;; Benchmarks Long Prefill S in {1024, 2048, 4096, 8192} on Alien W4A16 (L3Model).
+(def bench-prefill-w4! (sess md ss acc) (!io !fs !fs-ro !net !try)
+  (if (null ss) (reverse acc)
+    (let* ((sl (car ss))
+           (v (l3/l3config-vocab (l3/l3model-cfg md)))
+           (eng (must "w4 p eng" (l3/l3-engine-new! sess md 1 (fx+ sl 32) (l3/l3-greedy) 'auto nil)))
+           (ps (mk-prompts 1 sl v))
+           (need (fx/ (fx+ sl 31) 16))
+           (blks (list (range-i64 0 need nil)))
+           (_w (l3/l3-prefill! sess eng ps blks nil))
+           (_s (w8/w8-call! sess "SYNC"))
+           (iters (if (fx>= sl 4096) 3 5))
+           (t0 (sys-time-ns))
+           (_r (repeat-prefill-w4! sess eng ps blks iters))
+           (_s2 (w8/w8-call! sess "SYNC"))
+           (ms (f64/ (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (f64 iters)))
+           (toks (f64/ (f64 sl) (f64/ ms 1000.0)))
+           (peak (f64/ (f64 (vram-used sess)) 1073741824.0)))
+      (l3/l3-engine-free! sess eng)
+      (print (cat "  [alien-w4a16] Prefill S=" (s/pad-left (str sl) 4 " ") " | TTFT " (s/pad-left (f2 ms) 7 " ")
+                  " ms | " (s/pad-left (f1 toks) 8 " ") " tok/s | peak " (f2 peak) " GiB"))
+      (bench-prefill-w4! sess md (cdr ss)
+                         (cons (cat "{\"engine\":\"alien-w4a16\",\"S\":" (str sl) ",\"ttft_ms\":" (str ms)
+                                    ",\"prefill_tok_s\":" (str toks) ",\"peak_gib\":" (str peak) "}")
+                               acc)))))
+;; Repeats l3-prefill! n times.
+(def repeat-prefill-w4! (sess eng ps blks n) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) t (progn (l3/l3-prefill! sess eng ps blks nil) (repeat-prefill-w4! sess eng ps blks (fx- n 1)))))
+
+;; Benchmarks High-Batch Decode B in bs @ S=512 on a loaded W8Model ('w8a8 or 'bf16).
+(def bench-decode-w8! (sess md label bs sl warmup steps kdt acc) (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    (reverse acc)
+    (let* ((b (car bs))
+           (v (l3/l3config-vocab (w8/w8model-cfg md)))
+           (max-ctx (fx+ sl (fx+ warmup (fx+ steps 16))))
+           (eng (must "d eng" (w8/w8-engine-new! sess md b max-ctx t kdt)))
+           (ps (mk-prompts b sl v))
+           (chunk
+             (let ((c0 (fx/ 8192 sl)))
+               (cond
+                 ((fx< c0 1) 1)
+                 ((fx> c0 16) 16)
+                 (t c0))))
+           (out (must "gen b" (w8/w8-generate-batch! sess eng ps warmup steps chunk)))
+           (dec-s (f64/ (f64 (nth 1 out)) 1000000000.0))
+           (tpot (f64/ (f64* dec-s 1000.0) (f64 steps)))
+           (toks (f64/ (f64 (fx* b steps)) dec-s))
+           (ctx-avg (fx+ sl (fx+ warmup (fx/ steps 2))))
+           (gbs (f64/ (f64 (w8/w8-step-weight-bytes md (fx* b ctx-avg) kdt)) (f64* tpot 1000000.0)))
+           (peak (f64/ (f64 (vram-used sess)) 1073741824.0)))
+      (w8/w8-engine-free! sess eng)
+      (print (cat "  [" label " kv=" (str kdt) "] Decode B=" (s/pad-left (str b) 3 " ") " S=" (str sl)
+                  " | " (s/pad-left (f1 toks) 8 " ") " tok/s | TPOT " (s/pad-left (f2 tpot) 6 " ")
+                  " ms | HBM " (s/pad-left (f1 gbs) 6 " ") " GB/s | peak " (f2 peak) " GiB"))
+      (bench-decode-w8! sess md label (cdr bs) sl warmup steps kdt
+                        (cons (cat "{\"engine\":\"" label "\",\"kv\":\"" (str kdt) "\",\"B\":" (str b) ",\"S\":" (str sl)
+                                   ",\"tok_s\":" (str toks) ",\"tpot_ms\":" (str tpot)
+                                   ",\"hbm_gbs\":" (str gbs) ",\"peak_gib\":" (str peak) "}")
+                              acc)))))
+
+;; Benchmarks High-Batch Decode B in {1, 16, 32, 64} @ S=512 on Alien W4A16 (L3Model).
+(def bench-decode-w4! (sess md bs sl warmup steps acc) (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    (reverse acc)
+    (let* ((b (car bs))
+           (v (l3/l3config-vocab (l3/l3model-cfg md)))
+           (max-ctx (fx+ sl (fx+ warmup (fx+ steps 16))))
+           (eng (must "w4 d eng" (l3/l3-engine-new! sess md b max-ctx (l3/l3-greedy) 'auto t)))
+           (ps (mk-prompts b sl v))
+           (chunk
+             (let ((c0 (fx/ 8192 sl)))
+               (cond
+                 ((fx< c0 1) 1)
+                 ((fx> c0 16) 16)
+                 (t c0))))
+           (out (must "w4 gen b" (l3/l3-generate-batch! sess eng ps warmup steps chunk)))
+           (dec-s (f64/ (f64 (nth 1 out)) 1000000000.0))
+           (tpot (f64/ (f64* dec-s 1000.0) (f64 steps)))
+           (toks (f64/ (f64 (fx* b steps)) dec-s))
+           (ctx-avg (fx+ sl (fx+ warmup (fx/ steps 2))))
+           (gbs (f64/ (f64 (l3/l3-step-weight-bytes md (fx* b ctx-avg))) (f64* tpot 1000000.0)))
+           (peak (f64/ (f64 (vram-used sess)) 1073741824.0)))
+      (l3/l3-engine-free! sess eng)
+      (print (cat "  [alien-w4a16] Decode B=" (s/pad-left (str b) 3 " ") " S=" (str sl)
+                  " | " (s/pad-left (f1 toks) 8 " ") " tok/s | TPOT " (s/pad-left (f2 tpot) 6 " ")
+                  " ms | HBM " (s/pad-left (f1 gbs) 6 " ") " GB/s | peak " (f2 peak) " GiB"))
+      (bench-decode-w4! sess md (cdr bs) sl warmup steps
+                        (cons (cat "{\"engine\":\"alien-w4a16\",\"B\":" (str b) ",\"S\":" (str sl)
+                                   ",\"tok_s\":" (str toks) ",\"tpot_ms\":" (str tpot)
+                                   ",\"hbm_gbs\":" (str gbs) ",\"peak_gib\":" (str peak) "}")
+                              acc)))))
+
+;; Entry point.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (arg-or args "--mode" "all"))
+         (ckpt (arg-or args "--ckpt" "/tmp/llama3_1_8b_ckpt"))
+         (out-json (arg-or args "--json" ""))
+         (steps (s/parse-int-strict (arg-or args "--steps" "32")))
+         (warmup (s/parse-int-strict (arg-or args "--warmup" "6")))
+         (kdt (sym (arg-or args "--kv" "bf16")))
+         (sess (must "start" (rt/rt-start "build/alien-ml-rt" "cuda")))
+         (_f (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+         (gemm-rows (if (or (equal mode "all") (equal mode "gemm")) (run-gemm-suite! sess) nil))
+         (pre-ss (list 1024 2048 4096 8192))
+         (dec-bs (list 1 16 32 64 128 256))
+         (dec-bs-w4 (list 1 16 32 64))
+         (do-pre (or (equal mode "all") (equal mode "prefill")))
+         (do-dec (or (equal mode "all") (equal mode "decode")))
+         (pre-rows nil)
+         (dec-rows nil))
+    (if (or do-pre do-dec)
+      (progn
+        (print (cat "=== Real 32-Layer Llama-3.1-8B-Instruct (" ckpt ") ==="))
+        ;; 1. Alien W8A8 SmoothQuant
+        (let ((md-w8 (must "load w8a8" (w8/w8-load-dir! sess ckpt 'w8a8 'bf16 nil 0.5))))
+          (print (cat "  Loaded Alien W8A8: " (f2 (f64/ (f64 (w8/w8model-weight-bytes md-w8)) 1073741824.0)) " GiB"))
+          (let* ((p1 (if do-pre (bench-prefill-w8! sess md-w8 "alien-w8a8" pre-ss nil) nil))
+                 (d1 (if do-dec (bench-decode-w8! sess md-w8 "alien-w8a8" dec-bs 512 warmup steps kdt nil) nil)))
+            (w8/w8-model-free! sess md-w8)
+            ;; 2. Alien Dense BF16
+            (let ((md-bf (must "load bf16" (w8/w8-load-dir! sess ckpt 'bf16 'bf16 nil 0.5))))
+              (print (cat "  Loaded Alien BF16: " (f2 (f64/ (f64 (w8/w8model-weight-bytes md-bf)) 1073741824.0)) " GiB"))
+              (let* ((p2 (if do-pre (bench-prefill-w8! sess md-bf "alien-bf16" pre-ss nil) nil))
+                     (d2 (if do-dec (bench-decode-w8! sess md-bf "alien-bf16" dec-bs 512 warmup steps kdt nil) nil)))
+                (w8/w8-model-free! sess md-bf)
+                ;; 3. Alien W4A16
+                (let ((md-w4 (must "load w4a16" (l3/l3-load-dir! sess ckpt 'bf16))))
+                  (print (cat "  Loaded Alien W4A16: " (f2 (f64/ (f64 (l3/l3model-weight-bytes md-w4)) 1073741824.0)) " GiB"))
+                  (let* ((p3 (if do-pre (bench-prefill-w4! sess md-w4 pre-ss nil) nil))
+                         (d3 (if do-dec (bench-decode-w4! sess md-w4 dec-bs-w4 512 warmup steps nil) nil))
+                         (all-p (append p1 (append p2 p3)))
+                         (all-d (append d1 (append d2 d3)))
+                         (js (cat "{\"gemm\":[" (string-join gemm-rows ",") "],\"prefill\":["
+                                  (string-join all-p ",") "],\"decode\":[" (string-join all-d ",") "]}")))
+                    (l3/l3-model-free! sess md-w4)
+                    (if (fx> (len out-json) 0) (write-file out-json js) nil)
+                    (print "BENCH_W8A8_DONE"))))))))
+      (let ((js (cat "{\"gemm\":[" (string-join gemm-rows ",") "],\"prefill\":[],\"decode\":[]}")))
+        (if (fx> (len out-json) 0) (write-file out-json js) nil)
+        (print "BENCH_W8A8_DONE")))
+    (rt/rt-stop sess)))

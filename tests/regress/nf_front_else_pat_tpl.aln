@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Module macro templates treat a nested `else` pattern symbol as a clause-local binder, both in plain and in
+;; hole-carrying (opaque) template patterns.
+(module mt
+  (export m2 m3)
+  ;; Hole-carrying template pattern: `else` is among the symbols the opaque pattern may bind.
+  (defmacro m2 (a b) `(match (cons ,a ,b) ((cons else ,b) else) (_ 0)))
+  ;; Plain template pattern plus a top-level `else` catch-all.
+  (defmacro m3 (a) `(match (cons ,a 2) ((cons else 2) else) (else 0))))
+(import mt)
+
+;; Expands both templates.
+(def main () (list (m2 5 6) (m3 7)))

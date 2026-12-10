@@ -1,0 +1,517 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/run_verify_crypto.aln -- The canonical cryptography verification gate (`make verify-crypto`)
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
+;;; Steps, in order:
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
+;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
+;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
+;;;      hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC artifacts, and extraction drift checks
+;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check`). Fails closed without `lean`.
+;;;   2. `tests/run_pkg_test.aln crypto`: 14 zero-capability module compiles, crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, HPKE/X-Wing, webauth JWKS, P-256, crypto_safe, Wycheproof/ACVP, the
+;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
+;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
+;;;   3. Remaining tests/crypto/*_test.aln suites (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
+;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln` with automatic `--qemu` discovery,
+;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
+;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
+;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
+;;;      plus any newly added tests/crypto/*_test.aln).
+;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
+;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_openssl_fuzz.py`,
+;;;      `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
+;;;      AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle
+;;;      `diff_hpke_xwing.py`) under python3; fails
+;;;      closed if any required driver is missing, [SKIP] without python3.
+;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
+;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
+;;;      `tests/crypto/ct_leaf_audit_test.aln`), both fail-closed.
+;;;   7. Post-quantum ACR TLS / QUIC suites (`tests/acr/t63_acr_tls_aes256_mldsa_pq.aln`,
+;;;      `tests/acr/t64_acr_quic_pq_hw_aead.aln`) via `build/alien --acr --strict-types` at -O1 and -O2 on x86-64 and
+;;;      at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it).
+;;;   8. Repository crypto footgun audit, strict pure imports, and Web Live import-size budget.
+;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
+;;; --lean-only runs step 1 only (zero python3; used by `make verify` / `make verify-crypto-lean`).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Running gate state: passed and failed steps, distinct skip lines (newest first), proof files and theorems.
+(struct Gate (pass i64) (fail i64) (skips (list str)) (files i64) (thms i64))
+
+;; Result of one streamed child run: normalized exit code and its stdout lines in order.
+(struct Run (rc i64) (lines (list str)))
+
+;; Type aliases for parallel Lean 4 proof jobs run via sh/run-parallel.
+(type ProofEnv (list (pair str str)))
+(type ProofJob (tuple str (list str) (? ProofEnv) (? str) i64))
+(type ProofRes (tuple str i64 str str i64))
+
+;; Required Lean 4 proof and extraction files under bench/verify/crypto/.
+(def- required-lean-files () -> (list str)
+  (list "bench/verify/crypto/AesCtExtracted.lean"
+        "bench/verify/crypto/AesCtExtractedProof.lean"
+        "bench/verify/crypto/ChaChaGhashAesProofs.lean"
+        "bench/verify/crypto/ChaChaGhashExtracted.lean"
+        "bench/verify/crypto/ChaChaGhashExtractedProof.lean"
+        "bench/verify/crypto/Ed25519Proofs.lean"
+        "bench/verify/crypto/Field25519Extracted.lean"
+        "bench/verify/crypto/Field25519ExtractedProof.lean"
+        "bench/verify/crypto/Field25519Proofs.lean"
+        "bench/verify/crypto/MlDsaNttExtracted.lean"
+        "bench/verify/crypto/MlDsaNttExtractedProof.lean"
+        "bench/verify/crypto/MlDsaProofs.lean"
+        "bench/verify/crypto/MlKemNttExtracted.lean"
+        "bench/verify/crypto/MlKemNttExtractedProof.lean"
+        "bench/verify/crypto/MlKemProofs.lean"
+        "bench/verify/crypto/P256Extracted.lean"
+        "bench/verify/crypto/P256ExtractedProof.lean"
+        "bench/verify/crypto/Poly1305Extracted.lean"
+        "bench/verify/crypto/Poly1305ExtractedProof.lean"
+        "bench/verify/crypto/Poly1305Proofs.lean"
+        "bench/verify/crypto/QuicTlsStateProofs.lean"
+        "bench/verify/crypto/Scalar25519Extracted.lean"
+        "bench/verify/crypto/Scalar25519ExtractedProof.lean"
+        "bench/verify/crypto/SlhDsaProofs.lean"
+        "bench/verify/crypto/TlsAndAsn1Proofs.lean"
+        "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
+        "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"))
+
+;; All 8 required OpenSSL differential drivers under tests/crypto/.
+(def- required-fuzzers () -> (list str)
+  (list "diff_aes_gcm_any_iv_openssl.py" "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py"
+        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
+
+;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
+(def- covered-suites () -> (list str)
+  (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
+        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "secret_slot_residue_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
+        "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln"))
+
+;; Adds a skip line to the gate unless already recorded.
+(def- add-skip ((g Gate) (ln str)) -> Gate
+  (if (member ln (gate-skips g))
+    g
+    (make-gate (gate-pass g) (gate-fail g) (cons ln (gate-skips g)) (gate-files g) (gate-thms g))))
+
+;; Records every line whose trimmed text starts with "[SKIP]" into the gate.
+(def- add-skips ((g Gate) (lines (list str))) -> Gate
+  (cond
+    ((null lines) g)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]") (add-skips (add-skip g (s/trim (car lines))) (cdr lines)))
+    (t (add-skips g (cdr lines)))))
+
+;; Counts one passed (ok) or failed step and prints its verdict line.
+(def- verdict ((g Gate) (ok bool) (label str)) -> Gate !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok
+      (make-gate (fx+ (gate-pass g) 1) (gate-fail g) (gate-skips g) (gate-files g) (gate-thms g))
+      (make-gate (gate-pass g) (fx+ (gate-fail g) 1) (gate-skips g) (gate-files g) (gate-thms g)))))
+
+;; Echoes child stdout lines as they arrive and returns them in order.
+(def- drain ((h i64) (acc (list str))) -> (list str) (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      (reverse acc)
+      (progn (print (cat "  " ln)) (drain h (cons ln acc))))))
+
+;; Spawns argv (stderr inherited), streams its stdout and reaps it.
+(def- stream ((argv (list str))) -> Run (!io !exec)
+  (let* ((h (proc-spawn argv))
+         (lines (drain h nil))
+         (rc (proc-wait h)))
+    (make-run rc lines)))
+
+;; True when some line of lines contains marker.
+(def- has-marker ((lines (list str)) (marker str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/contains (car lines) marker) t)
+    (t (has-marker (cdr lines) marker))))
+
+;; Records a skip line for a check whose tool is missing and prints it.
+(def- skip ((g Gate) (ln str)) -> Gate !io
+  (progn (print ln) (add-skip g ln)))
+
+;; Runs one step: argv must exit 0 and, when marker is non-empty, print it; its skips are recorded. A run that exits
+;; 0 without its marker but printed a [SKIP] anywhere and no [FAIL] is recorded as a step-level skip.
+(def- step ((g Gate) (label str) (argv (list str)) (marker str)) -> Gate (!io !exec)
+  (let* ((_ (print (cat "[verify-crypto] " label)))
+         (r (stream argv))
+         (lines (run-lines r))
+         (rc0 (fx= (run-rc r) 0))
+         (g2 (add-skips g lines)))
+    (cond
+      ((and rc0 (or (equal marker "") (has-marker lines marker))) (verdict g2 t label))
+      ((and rc0 (has-marker lines "[SKIP]") (not (has-marker lines "[FAIL]")))
+       (skip g2 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))
+      (rc0 (verdict g2 nil (cat label " (missing " marker ")")))
+      (t (verdict g2 nil (cat label " (exit " (str (run-rc r)) ")"))))))
+
+;; step with the gate last, for ->> threading.
+(def- step-into ((label str) (argv (list str)) (marker str) (g Gate)) -> Gate (!io !exec)
+  (step g label argv marker))
+
+;; Theorem count N from a gate line "[OK] F.lean: N public theorem(s), ...", or -1 when missing.
+(def- ok-theorems ((lines (list str))) -> i64
+  (cond
+    ((null lines) -1)
+    ((and (s/starts-with (car lines) "[OK] ") (s/contains (car lines) " public theorem"))
+     (let* ((ln (car lines))
+            (c (s/index-of ln ": "))
+            (rest (if (fx< c 0) "" (sub ln (fx+ c 2) (len ln))))
+            (sp (s/index-of rest " "))
+            (v (if (fx< sp 0) nil (s/parse-uint (sub rest 0 sp)))))
+       (if (null v) -1 v)))
+    (t (ok-theorems (cdr lines)))))
+
+;; Returns the first item of req not present in present, or nil when all required items exist.
+(def- missing-from ((req (list str)) (present (list str))) -> (? str)
+  (cond
+    ((null req) nil)
+    ((not (member (car req) present)) (car req))
+    (t (missing-from (cdr req) present))))
+
+;; Worker concurrency for parallel Lean 4 proof verification (VERIFY_JOBS env var in 1..32, default 8).
+(def- proof-jobs () -> i64 (!fs-ro !exec)
+  (let* ((raw (sh/getenv "VERIFY_JOBS"))
+         (n (if (or (null raw) (fx= (len raw) 0)) 8 (s/parse-pos-int raw))))
+    (cond
+      ((or (null n) (fx< n 1)) 8)
+      ((fx> n 32) 32)
+      (t n))))
+
+;; Build one sh/run-parallel job spec for each Lean proof file in order.
+(def- make-proof-jobs ((runner str) (files (list str)) (acc (list ProofJob))) -> (list ProofJob)
+  (if (null files)
+    (reverse acc)
+    (let* ((f (car files))
+           (argv (list runner "bench/verify/run_verify.aln" "--verify-acr-file" f)))
+      (make-proof-jobs runner (cdr files) (cons (vec f argv nil nil 600) acc)))))
+
+;; Record parallel Lean proof results in deterministic file order, printing any failure tail.
+(def- tally-proof-results ((g Gate) (results (list ProofRes))) -> Gate !io
+  (if (null results)
+    g
+    (let* ((res (car results))
+           (f (at res 0))
+           (rc (at res 1))
+           (out (cat (at res 2) "\n" (at res 3)))
+           (lines (s/split-lines out))
+           (n (ok-theorems lines))
+           (bridge-p (s/ends-with f "Extracted.lean"))
+           (ok (and (fx= rc 0) (if bridge-p (fx>= n 0) (fx> n 0))))
+           (thms (if (fx> n 0) n 0))
+           (_ (if ok nil (print out)))
+           (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) thms))))
+      (tally-proof-results
+        (verdict g2 ok (if ok (if (and bridge-p (fx= thms 0))
+                                (cat f ": fresh extraction bridge verified (0 sorry, 0 warnings)")
+                                (cat f ": " (str thms) " theorems, 0 sorry, all axioms audited"))
+                              (cat f ": rejected by the proof gate (exit " (str rc) ")")))
+        (cdr results)))))
+
+;; Step 1 body: runs the proof gate across all crypto Lean files in parallel, accumulating file and theorem counts.
+(def- prove-files ((g Gate) (runner str) (files (list str))) -> Gate (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (proof-jobs))
+         (_ (print (cat "[verify-crypto] proof gate (" (str (len files)) " files, jobs=" (str jobs) ")")))
+         (results (sh/run-parallel jobs (make-proof-jobs runner files nil))))
+    (tally-proof-results g results)))
+
+;; Negative provenance check: mutate one literal in a scratch copy and require the drift diagnostic.
+(def- step-provenance-neg ((g Gate) (runner str) (name str) (literal str) (replacement str)) -> Gate (!io !fs !exec !try)
+  (let* ((_ (print (cat "[verify-crypto] negative provenance check (mutated " name ")")))
+         (wd (sh/mktemp-dir "verify-crypto-prov")))
+    (if (null wd)
+      (verdict g nil "negative provenance check: mktemp-dir failed")
+      (let* ((orig (sh/read-file-or (cat "bench/verify/crypto/" name) ""))
+             (pos (s/index-of orig literal))
+             (mut (if (fx< pos 0) orig (cat (sub orig 0 pos) replacement (sub orig (fx+ pos (len literal)) (len orig)))))
+             (tmp-f (sh/path-join wd name))
+             (_w (write-file tmp-f mut))
+             (r (sys-exec (list runner "bench/verify/run_verify.aln" "--verify-acr-file" tmp-f) ""))
+             (_c (sh/rm-rf wd))
+             (rc (car r))
+             (out (cat (car (cdr r)) (car (cdr (cdr r)))))
+             (ok (and (not (equal orig mut)) (not (fx= rc 0)) (s/contains out "stale or hand-edited"))))
+        (verdict g ok (cat "hand-edited " name " rejected by provenance check"))))))
+
+;; The names of names that end in suffix and contain needle, prefixed with pre, in order.
+(def- pick ((names (list str)) (suffix str) (needle str) (pre str)) -> (list str)
+  (cond
+    ((null names) nil)
+    ((and (s/ends-with (car names) suffix) (s/contains (car names) needle))
+     (cons (cat pre (car names)) (pick (cdr names) suffix needle pre)))
+    (t (pick (cdr names) suffix needle pre))))
+
+;; Sorted names in dir ending in suffix and containing needle (none when dir is missing).
+(def- dir-files ((dir str) (suffix str) (needle str)) -> (list str) !fs-ro
+  (if (not (sh/dir-p dir))
+    nil
+    (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
+
+;; Step 1: Lean 4 proof gate over AlienPrelude.lean + all bench/verify/crypto/*.lean plus extraction provenance checks.
+(def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
+  (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
+         (miss (missing-from (required-lean-files) files)))
+    (cond
+      ((null (sh/find-lean)) (verdict g nil "Lean 4 crypto proofs: lean not found (this gate requires lean)"))
+      ((not (sh/file-p "bench/verify/AlienPrelude.lean"))
+       (verdict g nil "Lean 4 crypto proofs: required file missing: bench/verify/AlienPrelude.lean"))
+      ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
+      (t
+       (let* ((g1 (prove-files g runner (cons "bench/verify/AlienPrelude.lean" files)))
+              (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
+              (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
+              (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
+              (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512"))
+              (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705")))
+         (->> g6
+           (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
+             "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
+           (step-into "P-256 extraction provenance (check-p256-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-p256-extraction.aln" "--check")
+             "[PASS] P256Extracted is byte-identical to a fresh alien-lean extraction")
+           (step-into "Scalar25519 / ML-KEM extraction provenance (check-crypto-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-crypto-extraction.aln" "--check")
+             "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction")
+           (step-into "AES/Poly1305 extraction provenance (check-aes-poly-extraction.aln)"
+             (list runner "bench/verify/crypto/check-aes-poly-extraction.aln" "--check")
+             "[PASS] AES and Poly1305 extracted Lean definitions are current")
+           (step-into "ChaCha20/GHASH extraction provenance (check-chacha-ghash-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-chacha-ghash-extraction.aln" "--check")
+             "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")
+           (step-into "TLS/QUIC extraction provenance (check-tls-quic-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-tls-quic-extraction.aln" "--check")
+             "[PASS] TlsQuicKeyScheduleExtracted matches a fresh alien-lean extraction")))))))
+
+;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
+(def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
+  (let ((f (cat "tests/crypto/" name)))
+    (cond
+      ((equal name "adversarial_cve_suite.aln")
+       (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ADVERSARIAL_CVE_SUITE_OK")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ADVERSARIAL_CVE_SUITE_OK")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ADVERSARIAL_CVE_SUITE_OK"))))
+      ((equal name "aes_ct_test.aln")
+       (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "AES_CT_TEST PASS")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "AES_CT_TEST PASS")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "AES_CT_TEST PASS"))))
+      ((equal name "hw_aead_v2_test.aln")
+       (let* ((qemu (sh/find-qemu-aarch64))
+              (drv "tests/crypto/hw_aead_v2_driver.aln")
+              (argv (if (null qemu)
+                      (list runner "--lib-dir" "lib" drv)
+                      (list runner "--lib-dir" "lib" drv "--" "--qemu" qemu))))
+         (step g (cat f " via " drv " (HW, ALIEN_NO_HW_AEAD=1, qemu-aarch64)") argv "PASS hw_aead_v2_test")))
+      ((equal name "pqc_x509_ssh_test.aln")
+       (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "PQC_X509_SSH_OK")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "PQC_X509_SSH_OK"))))
+      ((equal name "csprng_secret_test.aln")
+       (let* ((qemu (sh/find-qemu-aarch64))
+              (argv (if (null qemu)
+                      (list runner "--lib-dir" "lib" f)
+                      (list runner "--lib-dir" "lib" f "--" "--qemu" qemu))))
+         (step g (cat f " (alien-run)") argv "PASS csprng_secret_test")))
+      ((equal name "wasm32_crypto_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
+      ((equal name "a64_simd_crypto_test.aln")
+       (step g "AArch64 SIMD crypto parity and dispatch" (list runner "--lib-dir" "lib" f) "A64_SIMD_CRYPTO PASS"))
+      ((equal name "slhdsa_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "ALL_SLHDSA_TESTS_PASSED"))
+      ((equal name "slhdsa_ct_taint_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
+      ((equal name "mldsa65_leaf_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
+      ((s/starts-with (sh/read-file-or f "") "#!")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
+      (t
+       (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ALL_TESTS_PASSED")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ALL_TESTS_PASSED")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ALL_TESTS_PASSED")))))))
+
+;; Step 3: every tests/crypto/*_test.aln not covered elsewhere.
+(def- step-extra ((g Gate) (runner str) (alien str) (names (list str))) -> Gate (!io !fs-ro !exec !try)
+  (cond
+    ((null names) g)
+    ((member (car names) (covered-suites)) (step-extra g runner alien (cdr names)))
+    (t (step-extra (extra-suite g runner alien (car names)) runner alien (cdr names)))))
+
+;; Step 4: dudect harness, gating only on its intentional non-CT positive control being detected.
+(def- step-dudect ((g Gate) (alien str)) -> Gate (!io !exec)
+  (step g "dudect timing harness positive control (CT rows informational, not a proof)"
+    (list alien "-O2" "--gc-size" "268435456" "--lib-dir" "lib" "--file" "tests/crypto/ct_dudect_harness.aln"
+          "--run" "main")
+    "DUDECT_SANITY_OK"))
+
+;; Success marker printed by each known differential driver, or "" (exit 0 only) for a newly landed one.
+(def- fuzz-marker ((name str)) -> str
+  (cond
+    ((equal name "diff_openssl_fuzz.py") "ALL_DIFF_FUZZ_PASSED")
+    ((equal name "diff_pqc_openssl.py") "PQC_DIFF_OK")
+    ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
+    ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
+    ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
+    ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
+    ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
+    ((equal name "diff_slhdsa_openssl.py") "ALL_SLHDSA_OPENSSL_DIFF_OK")
+    (t "")))
+
+;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let ((e (sh/getenv "PYTHON3")))
+    (cond
+      ((and (not (null e)) (fx> (len e) 0) (sh/exec-p e)) e)
+      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+      (t nil))))
+
+;; Extra driver flags: the PQC driver's throughput table is informational, so the gate skips it.
+(def- fuzz-args ((name str)) -> (list str)
+  (if (equal name "diff_pqc_openssl.py") (list "--no-bench") nil))
+
+;; Runs each differential driver (unbuffered so its output streams).
+(def- run-fuzzers ((g Gate) (py str) (names (list str))) -> Gate (!io !exec)
+  (if (null names)
+    g
+    (let ((f (cat "tests/crypto/" (car names))))
+      (run-fuzzers
+        (step g (cat "OpenSSL differential " f) (append (list py "-u" f) (fuzz-args (car names)))
+          (fuzz-marker (car names)))
+        py (cdr names)))))
+
+;; Step 5: OpenSSL differential fuzzers; fails closed when any required driver is missing, [SKIP] without python3.
+(def- step-fuzz ((g Gate)) -> Gate (!io !fs-ro !exec)
+  (let* ((py (find-python))
+         (names (dir-files "tests/crypto" ".py" "diff_"))
+         (miss (missing-from (required-fuzzers) names)))
+    (cond
+      ((not (null miss)) (verdict g nil (cat "OpenSSL differential fuzzers: required driver missing: " miss)))
+      ((null py) (skip g "[SKIP] OpenSSL differential fuzzers: python3 not found"))
+      (t (run-fuzzers g py names)))))
+
+;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`) and the machine-code leaf audit
+;; (`alien-ir-verify --ct-leaf`), fail-closed.
+(def- step-ct ((g Gate) (alien str) (irv str)) -> Gate (!io !fs-ro !exec)
+  (let ((help (if (sh/exec-p irv) (cadr (sys-exec (list irv "--help") "")) "")))
+    (cond
+      ((not (s/contains help "--ct-check"))
+       (verdict g nil "CT-taint check: build/alien-ir-verify does not support --ct-check"))
+      ((not (s/contains help "--ct-leaf"))
+       (verdict g nil "CT leaf audit: build/alien-ir-verify does not support --ct-leaf"))
+      ((not (sh/file-p "tests/crypto/ct_taint_test.aln"))
+       (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
+      ((not (sh/file-p "tests/crypto/ct_leaf_audit_test.aln"))
+       (verdict g nil "CT leaf audit: tests/crypto/ct_leaf_audit_test.aln is missing"))
+      (t (->> g
+           (step-into "IR verifier self-test (including machine-code CT decoder unit tests)"
+             (list irv "--selftest") "IR-VERIFY PASS")
+           (step-into "CT-taint suite tests/crypto/ct_taint_test.aln"
+             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
+             "CT_TAINT_TESTS_PASSED")
+           (step-into "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
+             (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
+             "CT_LEAF_AUDIT_PASSED"))))))
+
+;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
+(def- acr-pq-fixtures () -> (list str)
+  (list "t63_acr_tls_aes256_mldsa_pq" "t64_acr_quic_pq_hw_aead"))
+
+;; Step 7 body for one fixture: x86-64 -O1 and -O2, then AArch64 -O2 under qemu-aarch64 (or a [SKIP]).
+(def- acr-pq-fixture ((g Gate) (alien str) (qemu (? str)) (name str)) -> Gate (!io !exec)
+  (let* ((f (cat "tests/acr/" name ".aln"))
+         (marker (cat "PASS " name))
+         (base (list "--acr" "--strict-types" "--lib-dir" "lib" "--acr-workers" "4" "--file" f))
+         (pre (list "/usr/bin/timeout" "900" alien))
+         (g2 (->> g
+               (step-into (cat f " --acr -O1") (append pre (cons "-O1" base)) marker)
+               (step-into (cat f " --acr -O2") (append pre (cons "-O2" base)) marker))))
+    (if (null qemu)
+      (skip g2 (cat "[SKIP] " f " [aarch64]: qemu-aarch64 not found"))
+      (step g2 (cat f " --acr -O2 [aarch64, qemu-aarch64]")
+        (append (list "/usr/bin/env" (cat "QEMU_AARCH64=" qemu) "/usr/bin/timeout" "1800" alien "--target" "aarch64-linux" "-O2")
+                base)
+        marker))))
+
+;; Step 7: post-quantum ACR TLS 1.3 (AES-256-GCM, ML-DSA, default X25519MLKEM768) and QUIC (HW AEAD, hybrid) suites.
+(def- step-acr-pq ((g Gate) (alien str) (names (list str))) -> Gate (!io !fs-ro !exec)
+  (cond
+    ((null names) g)
+    ((not (sh/file-p (cat "tests/acr/" (car names) ".aln")))
+     (verdict g nil (cat "ACR PQ suite: tests/acr/" (car names) ".aln is missing")))
+    (t (step-acr-pq (acr-pq-fixture g alien (sh/find-qemu-aarch64) (car names)) alien (cdr names)))))
+
+;; Gate-last wrapper for step-acr-pq over every fixture.
+(def- step-acr-pq-into ((alien str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-acr-pq g alien (acr-pq-fixtures)))
+
+;; Prints each line indented by two spaces.
+(def- print-lines ((lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat "  " (car lines))) (print-lines (cdr lines)))))
+
+;; Prints the summary; returns the exit code (1 on any failure, or on any skip under strict).
+(def- finish ((g Gate) (strict bool)) -> i64 !io
+  (let ((nskip (len (gate-skips g)))
+        (head (cat (str (gate-pass g)) " passed, " (str (gate-fail g)) " failed, proofs: " (str (gate-files g))
+                   " file(s) / " (str (gate-thms g)) " theorem(s)")))
+    (print "")
+    (print (cat "=== verify-crypto: " head ", " (str nskip) " distinct skip(s) ==="))
+    (print-lines (reverse (gate-skips g)))
+    (cond
+      ((fx> (gate-fail g) 0) (print "VERIFY_CRYPTO_FAILED") 1)
+      ((and strict (fx> nskip 0)) (print "VERIFY_CRYPTO_FAILED: --strict forbids skipped checks") 1)
+      ((fx> nskip 0) (print "VERIFY_CRYPTO_OK_WITH_SKIPS (skipped checks above are NOT verified)") 0)
+      (t (print "VERIFY_CRYPTO_OK") 0))))
+
+;; Entry point: runs step 1 (--lean-only) or all eight steps from the repo root and returns the gate exit code.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
+         (strict (if (or (member "--strict" args) (equal env-strict "1")) t nil))
+         (lean-only (if (member "--lean-only" args) t nil))
+         (root (sh/cwd))
+         (runner (sh/path-join root "build/alien-run"))
+         (alien (sh/path-join root "build/alien"))
+         (irv (sh/path-join root "build/alien-ir-verify")))
+    (if (not (and (sh/file-p "bench/verify/run_verify.aln") (sh/exec-p runner) (sh/exec-p alien)))
+      (progn (print "verify-crypto: run from the repository root after `make` (build/alien, build/alien-run)") 2)
+      (let ((g1 (step-proofs (make-gate 0 0 nil 0 0) runner)))
+        (if lean-only
+          (finish g1 strict)
+          (->> g1
+            (step-into "tests/run_pkg_test.aln crypto"
+              (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "crypto")
+              "PASSED")
+            (step-extra-into runner alien
+              (cons "adversarial_cve_suite.aln" (dir-files "tests/crypto" "_test.aln" "")))
+            (step-dudect-into alien)
+            (step-fuzz)
+            (step-ct-into alien irv)
+            (step-acr-pq-into alien)
+            (step-into "repository crypto footgun audit"
+              (list runner "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln" "--caps")
+              "[PASS] Web Live import-size budget")
+            (finish-into strict)))))))
+
+;; Gate-last wrapper for step-extra.
+(def- step-extra-into ((runner str) (alien str) (names (list str)) (g Gate)) -> Gate (!io !fs-ro !exec !try)
+  (step-extra g runner alien names))
+
+;; Gate-last wrapper for step-dudect.
+(def- step-dudect-into ((alien str) (g Gate)) -> Gate (!io !exec) (step-dudect g alien))
+
+;; Gate-last wrapper for step-ct.
+(def- step-ct-into ((alien str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g alien irv))
+
+;; Gate-last wrapper for finish.
+(def- finish-into ((strict bool) (g Gate)) -> i64 !io (finish g strict))

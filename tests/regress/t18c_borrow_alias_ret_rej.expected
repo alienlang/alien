@@ -1,0 +1,1 @@
+COMPILE-ERROR: Borrow error: borrowed parameter w of f cannot be returned

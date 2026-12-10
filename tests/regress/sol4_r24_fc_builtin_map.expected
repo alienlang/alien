@@ -1,0 +1,1 @@
+((2 1 2 nil) (1 3 nil nil) (2 6 4 nil) (1 nil 7 nil) 0 t (1 2) #(1 2) "ab" 6 (4 5) 6 #(err "map expects even number of key/value arguments\n") #(err "map expects even number of key/value arguments\n"))

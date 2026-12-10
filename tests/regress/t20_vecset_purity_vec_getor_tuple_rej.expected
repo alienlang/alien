@@ -1,0 +1,1 @@
+COMPILE-ERROR: vec-get-or would widen (tuple (fn ((fn (i64) i64)) i64) str), which owes an effect obligation, to any

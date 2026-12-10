@@ -1,0 +1,5 @@
+module AlienTouchUIKit {
+    header "../AMUIKitHost.h"
+    header "../am_ios_reconciler.h"
+    export *
+}

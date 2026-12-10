@@ -1,0 +1,74 @@
+;;; snappy suite: hand-built raw blocks covering every tag form, blocks produced by an independent Snappy
+;;; implementation (tests/data/parquet/snappy_*.snappy with their raw inputs), encoder round trips through the
+;;; decoder, and clean rejection of truncated, overlong, out-of-range and over-cap blocks.
+(import snappy :as s)
+(import columnar_wire :as w)
+(import result :as r)
+
+;; A byte string from a list of byte values.
+(def- bs ((xs (list i64))) -> str (bytes-concat (map-bytes xs nil)))
+
+;; Converts byte values to one-byte strings.
+(def- map-bytes ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Decodes a raw block and compares it with the expected bytes.
+(def- dec? ((src str) (want str)) -> bool
+  (match (s/decompress src) ((r/Ok out) (equal out want)) (_ nil)))
+
+;; Compresses and decompresses, also checking the encoded size stays near the input size for incompressible data.
+(def- roundtrip? ((src str)) -> bool
+  (match (s/compress src)
+    ((r/Ok wire) (and (dec? wire src) (fx<= (len wire) (fx+ 32 (fx+ (len src) (fxshr (len src) 5))))))
+    (_ nil)))
+
+;; A deterministic pseudo-random byte string (31-bit xorshift).
+(def- noise ((n i64) (x i64) (acc !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str acc)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647)) (b (fxxor a (fxshr a 17))) (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+      (noise (fx- n 1) c (strbuf-push-byte! acc (fxand c 255))))))
+
+;; Repeats a string k times.
+(def- rep ((x str) (k i64) (acc str)) -> str (if (fx= k 0) acc (rep x (fx- k 1) (cat acc x))))
+
+;; Checks a fixture block written by an independent implementation against its raw input.
+(def- fixture? ((name str)) -> bool !fs-ro
+  (dec? (read-file (cat "tests/data/parquet/snappy_" name ".snappy")) (read-file (cat "tests/data/parquet/snappy_" name ".raw"))))
+
+;; Every hand-built tag form decodes exactly.
+(def- forms? () -> bool
+  (and (dec? (bs (list 0)) "")
+       (dec? (cat (bs (list 5 16)) "hello") "hello")
+       (dec? (cat (bs (list 9 0)) "a" (bs (list 17 1))) "aaaaaaaaa")
+       (dec? (cat (bs (list 6 4)) "ab" (bs (list 14 2 0))) "ababab")
+       (dec? (cat (bs (list 5 0)) "z" (bs (list 15 1 0 0 0))) "zzzzz")
+       (dec? (cat (bs (list 70 240 69)) (rep "q" 70 "")) (rep "q" 70 ""))
+       (dec? (cat (bs (list 200 1 4)) "ab" (bs (list 254 2 0)) (bs (list 254 2 0)) (bs (list 254 2 0)) (bs (list 22 2 0)))
+             (rep "ab" 100 ""))))
+
+;; Malformed or over-limit blocks are rejected with an Err, never a raise.
+(def- rejects? () -> bool
+  (and (r/err-p (s/decompress (bs (list 128))))
+       (r/err-p (s/decompress (cat (bs (list 5 16)) "hell")))
+       (r/err-p (s/decompress (cat (bs (list 5 0)) "z" (bs (list 15 0 0 0 0)))))
+       (r/err-p (s/decompress (cat (bs (list 5 0)) "z" (bs (list 15 9 0 0 0)))))
+       (r/err-p (s/decompress (bs (list 0 0))))
+       (r/err-p (s/decompress (cat (bs (list 6 16)) "hello")))
+       (r/err-p (s/decompress (cat (bs (list 4 16)) "hello")))
+       (r/err-p (s/decompress (bs (list 10 244 255 255 255))))
+       (r/err-p (s/decompress (cat (w/uvar 60000000) (bs (list 0)))))
+       (r/err-p (s/decompress-limit (cat (bs (list 5 16)) "hello") 4))
+       (r/err-p (s/decompress-range "abc" 2 1 10))
+       (match (s/decompress (w/uvar 67108865)) ((r/Err e) (equal e (w/string-limit-error))) (_ nil))))
+
+;; Runs every check; fixture files are read with the fs-ro capability only.
+(def main () -> str !fs-ro
+  (cond
+    ((not (forms?)) "FAIL: hand-built tag forms")
+    ((not (and (fixture? "ints") (fixture? "repeat") (fixture? "random") (fixture? "mixed"))) "FAIL: independent fixtures")
+    ((not (and (roundtrip? "") (roundtrip? "a") (roundtrip? (bs (list 0 255 192 128))) (roundtrip? (rep "abcdefgh" 5000 ""))
+               (roundtrip? (noise 70000 7 (strbuf-new 70000))) (roundtrip? (cat (rep "x" 100000 "") (noise 300 3 (strbuf-new 300))))))
+     "FAIL: encoder round trips")
+    ((not (match (s/compress (rep "abcdefgh" 5000 "")) ((r/Ok z) (fx< (len z) 2000)) (_ nil))) "FAIL: encoder finds matches")
+    ((not (rejects?)) "FAIL: malformed block rejection")
+    (t "ALL_TESTS_PASSED")))

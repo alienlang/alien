@@ -1,0 +1,832 @@
+;;; bench/ml/bench_cpu_oss_frameworks.aln -- Alien-ML native CPU benchmark harness
+;;; for apples-to-apples comparison against ONNX Runtime, JAX (XLA CPU), and upstream llama.cpp.
+;;;
+;;; Modes:
+;;;   --mode core      Core ML suite (GEMM 256 & 128x2048x2048 FP32/BF16/Q8/Q4,
+;;;                    RMSNorm+GELU 13-op fused, RMSNorm+SwiGLU, 1-layer Transformer
+;;;                    prefill S=128 & decode B=1 S=128, cold compile time).
+;;;   --mode llm-gguf  Full Llama-3 GGUF prefill (S=128) + greedy decode (gen=32)
+;;;                    on shared deterministic BF16 / Q8_0 / Q4_0 GGUF weights.
+;;;
+;;; Compile and run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_cpu_oss_frameworks.aln \
+;;;     --out-elf /tmp/bench_cpu_oss
+;;;   /tmp/bench_cpu_oss --call main -- --mode core --threads 8 --iters 7 --warmup 3
+
+(import str :as strx)
+(import bench :as bench)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as xrt)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.plan_opt_rt :as pr)
+(import ml.infer_model :as mdl)
+(import ml.quant :as qnt)
+(import ml.static_gen :as sg)
+(import ml.gguf :as gg)
+
+;; ---------------------------------------------------------------------------
+;; Assertions, CLI parsing, and numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . val) pair or raises a formatted error with context name.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+;; Raises an error with context name when cond-val is falsy.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED: " name))))
+
+;; Extracts value after flag in argv, or returns dflt when absent.
+(def- cli-opt ((argv (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) flag) (cadr argv))
+    (t (cli-opt (cdr argv) flag dflt))))
+
+;; Extracts an integer CLI flag or returns dflt.
+(def- cli-int ((argv (list str)) (flag str) (dflt i64)) -> i64
+  (let ((v (strx/parse-int-strict (cli-opt argv flag ""))))
+    (if (fixnump v) v dflt)))
+
+;; Divides num by den, returning 0.0 when den <= 0.
+(def- safe-div ((num f64) (den f64)) -> f64
+  (if (f64> den 0.0) (f64/ num den) 0.0))
+
+;; Converts nanoseconds to milliseconds as f64.
+(def- ns-to-ms ((ns i64)) -> f64
+  (f64/ (f64 ns) 1000000.0))
+
+;; Renders a handle reference "h:<id>".
+(def- href ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Builds list [a, a+1, ..., b-1].
+(def- range-list ((a i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b a) acc (range-list a (fx- b 1) (cons (fx- b 1) acc))))
+
+;; Frees every handle in hs on sess.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (let ((_f (assert-ok "rt-free" (rt/rt-free sess (car hs)))))
+      (free-hs! sess (cdr hs)))))
+
+;; Frees every rt-backed Tensor in ts on sess.
+(def- free-ts! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts) t
+    (let* ((t0 (car ts))
+           (_f (if (ten/tensor-is-rt-p t0)
+                 (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t0)))
+                 t)))
+      (free-ts! sess (cdr ts)))))
+
+;; Reads integer field key from daemon INFO.
+(def- info-int! ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (v (strx/parse-int-strict (map-get-or info key "0"))))
+    (if (fixnump v) v 0)))
+
+;; Asserts daemon active_handles == 0.
+(def- check-zero-handles! ((label str) (sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((ah (info-int! sess "active_handles")))
+    (assert-true (cat label " active_handles=" (str ah)) (fx= ah 0))
+    ah))
+
+;; Writes f32 handle contents as raw little-endian bytes to dump-dir/name.f32 when dump-dir is non-empty.
+(def- dump-handle-f32! ((sess rt/RtSession) (dump-dir str) (name str) (h i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= (len dump-dir) 0) t
+    (let* ((fv (assert-ok (cat "dl " name) (rt/rt-download-f32 sess h)))
+           (raw (bc/u8-vec-to-bytes (bc/pack-f32-vec-le fv)))
+           (_w (write-file (sh/path-join dump-dir (cat name ".f32")) raw)))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Daemon resolution (freshness compliant) and deterministic data generators
+;; ---------------------------------------------------------------------------
+
+;; Resolves the daemon binary from CLI override, ALIEN_ML_RT_BIN / ALIEN_ML_RT, or rt-build-daemon.
+(def- resolve-daemon-bin! ((cli-bin str)) -> str (!fs !fs-ro !exec)
+  (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_ML_RT" ""))))
+    (cond
+      ((fx> (len cli-bin) 0) cli-bin)
+      ((fx> (len env-b) 0) env-b)
+      (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
+
+;; Writes a wrapper launching rt-bin with ALIEN_ML_THREADS=threads and optional taskset CPU pinning.
+(def- make-rt-wrapper! ((dir str) (rt-bin str) (threads i64) (cpus str)) -> str (!fs !fs-ro !exec)
+  (let* ((path (sh/path-join dir (cat "rt_oss_t" (str threads) ".sh")))
+         (pin (if (and (fx> (len cpus) 0) (sh/file-p "/usr/bin/taskset"))
+                (cat "/usr/bin/taskset -c " cpus " ")
+                ""))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec " pin "'" rt-bin "' \"$@\"\n"))
+         (_w (write-file path body))
+         (_c (sh/exec-cmd (list "/bin/chmod" "+x" path) "")))
+    path))
+
+;; Fills affine !f32-vec out[i..n) with bench_ml.aln periodic deterministic pattern.
+(def- det-periodic-loop ((out !f32-vec) (i i64) (n i64) (scale f64) (offset f64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((m (fx- (fxmod (fx+ (fx* i 7) 3) 19) 9))
+           ((o2 !f32-vec) (put out i (f64+ offset (f64* scale (f64 m))))))
+      (det-periodic-loop o2 (fx+ i 1) n scale offset))))
+
+;; Builds a deterministic f32-vec matching bench_ml.aln make-det-f32.
+(def- make-det-f32-vec ((n i64) (scale f64) (offset f64)) -> f32-vec
+  (let (((buf !f32-vec) (f32-vec-make n 0.0)))
+    (det-periodic-loop buf 0 n scale offset)))
+
+;; Computes initial 31-bit LCG state shared with bench_cpu_oss_frameworks.py.
+(def- lcg-init ((seed i64) (key-id i64)) -> i64
+  (fxand (fx+ (fx+ (fx* seed 131071) (fx* key-id 65537)) 12345) 2147483647))
+
+;; Fills affine !f32-vec out[i..n) using the exact shared 31-bit LCG.
+(def- lcg-fill-loop ((out !f32-vec) (i i64) (n i64) (s i64) (scale f64) (bias f64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((s2 (fxand (fx+ (fx* s 1664525) 1013904223) 2147483647))
+           (u (f64- (f64* 2.0 (f64/ (f64 s2) 2147483648.0)) 1.0))
+           ((o2 !f32-vec) (put out i (f64+ bias (f64* u scale)))))
+      (lcg-fill-loop o2 (fx+ i 1) n s2 scale bias))))
+
+;; Builds an f32-vec of length n using the shared 31-bit LCG.
+(def- det-lcg-vec ((n i64) (seed i64) (key-id i64) (scale f64) (bias f64)) -> f32-vec
+  (let (((buf !f32-vec) (f32-vec-make n 0.0)))
+    (lcg-fill-loop buf 0 n (lcg-init seed key-id) scale bias)))
+
+;; Uploads a 1D deterministic RMSNorm weight [d] with center bias.
+(def- upload-norm! ((sess rt/RtSession) (d i64) (seed i64) (key-id i64) (bias f64)) -> i64 (!io !fs !net !try)
+  (assert-ok "upload norm" (rt/rt-upload-f32 sess (det-lcg-vec d seed key-id 0.05 bias))))
+
+;; Builds a non-periodic full-rank [rows, cols] f32 matrix on daemon: sin(a[r] * b[c]) * scale.
+(def- upload-np2d! ((sess rt/RtSession) (rows i64) (cols i64) (seed i64) (key-id i64) (scale f64))
+  -> i64 (!io !fs !net !try)
+  (let* ((tot (fx* rows cols))
+         (ha (assert-ok "up a" (rt/rt-upload-f32 sess (det-lcg-vec rows seed key-id 50.0 0.0))))
+         (hb (assert-ok "up b" (rt/rt-upload-f32 sess (det-lcg-vec cols seed (fx+ key-id 100000) 50.0 0.0))))
+         (hs (assert-ok "up sc" (rt/rt-upload-f32 sess (f32-vec-from-list (list scale)))))
+         (rs (str rows))
+         (cs (str cols))
+         (ts (str tot))
+         (ops (list
+                (cat "COPY_STRIDED " (href ha) " 2 0 " rs "," cs " 1,0 " ts " 0 " cs ",1")
+                (cat "COPY_STRIDED " (href hb) " 2 0 " rs "," cs " 0,1 " ts " 0 " cs ",1")
+                "EW_BINARY mul r:0 r:1"
+                "EW_UNARY sin r:2"
+                (cat "EW_BINARY mul r:3 " (href hs))))
+         (res (assert-ok "np2d" (rt/rt-batch-run sess (list ha hb hs) (list 4) ops))))
+    (car res)))
+
+;; Renders one CPU_WPACK op line (s = 0 for float formats).
+(def- wpack-op ((fmt str) (w i64) (s i64) (n i64) (k i64)) -> str
+  (cat "CPU_WPACK " fmt " " (href w) " " (if (fx> s 0) (href s) "0") " " (str n) " " (str k)))
+
+;; Tries to pack one weight handle in fmt, returning pack handle or 0 on ERR_UNSUPPORTED.
+(def- try-wpack! ((sess rt/RtSession) (fmt str) (w i64) (s i64) (n i64) (k i64)) -> i64 (!io !fs !net !try)
+  (let ((r (rt/rt-batch-run sess nil (list 0) (list (wpack-op fmt w s n k)))))
+    (if (and (pairp r) (eq (car r) 'ok)) (car (cdr r)) 0)))
+
+;; Runs plan pid with inputs ins for warmup iterations, freeing outputs each time.
+(def- plan-warmup! ((sess rt/RtSession) (pid i64) (ins (list i64)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (let* ((outs (assert-ok "plan warmup" (rt/rt-plan-run sess pid ins nil)))
+           (_f (free-hs! sess outs)))
+      (plan-warmup! sess pid ins (fx- n 1)))))
+
+;; Collects n timing samples (ms) for plan pid and returns (samples . last-output-handle).
+(def- plan-time! ((sess rt/RtSession) (pid i64) (ins (list i64)) (n i64) (acc (list f64)))
+  -> (pair (list f64) i64) (!io !net !try)
+  (let* ((t0 (sys-time-ns))
+         (outs (assert-ok "plan run" (rt/rt-plan-run sess pid ins nil)))
+         (t1 (sys-time-ns))
+         (dt (ns-to-ms (fx- t1 t0))))
+    (if (fx<= n 1)
+      (let ((_fr (free-hs! sess (cdr outs))))
+        (cons (reverse (cons dt acc)) (car outs)))
+      (let ((_fa (free-hs! sess outs)))
+        (plan-time! sess pid ins (fx- n 1) (cons dt acc))))))
+
+;; Builds deterministic prompt tokens matching bench_cpu_oss_frameworks.py.
+(def- make-prompt-tokens ((plen i64) (vocab i64) (start i64)) -> (list i64)
+  (let ((m (cond ((fx> vocab 4) (if (fx< (fx- vocab 2) 200) (fx- vocab 2) 200))
+                 ((fx> vocab 1) (fx- vocab 1))
+                 (t 1))))
+    (make-prompt-loop 0 plen m start nil)))
+
+;; Tail helper building prompt tokens.
+(def- make-prompt-loop ((i i64) (n i64) (m i64) (start i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (make-prompt-loop (fx+ i 1) n m start (cons (fx+ 1 (fxmod (fx+ start i) m)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Core ML Benchmarks 1 & 2: GEMM 256 (single + batch-8) & 128x2048x2048
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks single 256x256 and batched 8x256x256 FP32 GEMM via compiled PLAN_RUN.
+(def- bench-gemm-f32-256! ((sess rt/RtSession) (warmup i64) (iters i64) (dump-dir str))
+  -> (map str any) (!io !fs !fs-ro !net !try)
+  (let* ((ha (assert-ok "up A" (rt/rt-upload-f32 sess (make-det-f32-vec 65536 0.05 0.0))))
+         (hb (assert-ok "up B" (rt/rt-upload-f32 sess (make-det-f32-vec 65536 0.05 0.01))))
+         (p1 (assert-ok "plan gemm" (rt/rt-plan-create sess 2 (list 0) (list "GEMM p:0 p:1 256 256 256 0 0"))))
+         (_w1 (plan-warmup! sess p1 (list ha hb) warmup))
+         (r1 (plan-time! sess p1 (list ha hb) iters nil))
+         (_d1 (dump-handle-f32! sess dump-dir "aln_gemm_f32_256" (cdr r1)))
+         (_f1 (free-hs! sess (list ha hb (cdr r1))))
+         (_fp1 (assert-ok "free p1" (rt/rt-plan-free sess p1)))
+         (ba (assert-ok "up BA" (rt/rt-upload-f32 sess (make-det-f32-vec 524288 0.05 0.0))))
+         (bb (assert-ok "up BB" (rt/rt-upload-f32 sess (make-det-f32-vec 524288 0.05 0.01))))
+         (p2 (assert-ok "plan bmm" (rt/rt-plan-create sess 2 (list 0) (list "BMM p:0 p:1 8 256 256 256 0 0"))))
+         (_w2 (plan-warmup! sess p2 (list ba bb) warmup))
+         (r2 (plan-time! sess p2 (list ba bb) iters nil))
+         (_d2 (dump-handle-f32! sess dump-dir "aln_bmm_f32_256" (cdr r2)))
+         (_f2 (free-hs! sess (list ba bb (cdr r2))))
+         (_fp2 (assert-ok "free p2" (rt/rt-plan-free sess p2)))
+         (_ah (check-zero-handles! "gemm_f32_256" sess))
+         (s-med (bench/median-f64 (car r1)))
+         (b-med (bench/median-f64 (car r2))))
+    (put (put (put (put (put (put (make-map) "median_ms" s-med)
+                             "min_ms" (bench/min-f64 (car r1)))
+                        "gflops" (safe-div 33554432.0 (f64* s-med 1000000.0)))
+                   "batch_median_ms" b-med)
+              "batch_min_ms" (bench/min-f64 (car r2)))
+         "batch_gflops" (safe-div 268435456.0 (f64* b-med 1000000.0)))))
+
+;; Times one packed float GEMM (f32 or bf16) for 128x2048x2048 via PLAN_RUN.
+(def- time-gemm128-fp! ((sess rt/RtSession) (hx i64) (hw i64) (fmt str) (warmup i64) (iters i64) (dump-dir str))
+  -> (map str any) (!io !fs !fs-ro !net !try)
+  (let* ((pk (try-wpack! sess fmt hw 0 2048 2048))
+         (pid (assert-ok "plan g128" (rt/rt-plan-create sess 2 (list 0) (list "GEMM p:0 p:1 128 2048 2048 0 1"))))
+         (_w (plan-warmup! sess pid (list hx hw) warmup))
+         (res (plan-time! sess pid (list hx hw) iters nil))
+         (_d (dump-handle-f32! sess dump-dir (cat "aln_gemm128_" fmt) (cdr res)))
+         (_f1 (free-hs! sess (if (fx> pk 0) (list (cdr res) pk) (list (cdr res)))))
+         (_fp (assert-ok "free g128" (rt/rt-plan-free sess pid)))
+         (med (bench/median-f64 (car res))))
+    (put (put (put (put (make-map) "median_ms" med) "min_ms" (bench/min-f64 (car res)))
+              "gflops" (safe-div 1073741824.0 (f64* med 1000000.0)))
+         "packed" (fx> pk 0))))
+
+;; Times one quantized GEMM (q8_vnni or q4_g32) for 128x2048x2048 via PLAN_RUN.
+(def- time-gemm128-q! ((sess rt/RtSession) (hx i64) (hw i64) (sch str) (mode str) (gs i64)
+                       (warmup i64) (iters i64) (dump-dir str)) -> (map str any) (!io !fs !fs-ro !net !try)
+  (let* ((qhs (assert-ok "qpack" (rt/rt-batch-run sess nil (list 0 1)
+                                   (list (cat "QUANT_PACK_W " sch " " (href hw) " 2048 2048 " (str gs))
+                                         (cat "QUANT_PACK_S " sch " " (href hw) " 2048 2048 " (str gs))))))
+         (qw (car qhs))
+         (qs (cadr qhs))
+         (pk (try-wpack! sess mode qw qs 2048 2048))
+         (op (cat "QGEMM " mode " p:0 p:1 p:2 128 2048 2048"))
+         (pid (assert-ok "plan q128" (rt/rt-plan-create sess 3 (list 0) (list op))))
+         (_w (plan-warmup! sess pid (list hx qw qs) warmup))
+         (res (plan-time! sess pid (list hx qw qs) iters nil))
+         (_d (dump-handle-f32! sess dump-dir (cat "aln_gemm128_" mode) (cdr res)))
+         (_f1 (free-hs! sess (if (fx> pk 0) (list (cdr res) pk qw qs) (list (cdr res) qw qs))))
+         (_fp (assert-ok "free q128" (rt/rt-plan-free sess pid)))
+         (med (bench/median-f64 (car res))))
+    (put (put (put (put (make-map) "median_ms" med) "min_ms" (bench/min-f64 (car res)))
+              "gflops" (safe-div 1073741824.0 (f64* med 1000000.0)))
+         "packed" (fx> pk 0))))
+
+;; Benchmarks 128x2048x2048 GEMM across FP32, BF16, Q8_VNNI, and Q4_G32.
+(def- bench-gemm-128! ((sess rt/RtSession) (warmup i64) (iters i64) (dump-dir str))
+  -> (map str any) (!io !fs !fs-ro !net !try)
+  (let* ((hx (upload-np2d! sess 128 2048 42 900 0.25))
+         (hw (upload-np2d! sess 2048 2048 42 901 (f64/ 1.0 (f64sqrt 2048.0))))
+         (m-f32 (time-gemm128-fp! sess hx hw "f32" warmup iters dump-dir))
+         (m-bf16 (time-gemm128-fp! sess hx hw "bf16" warmup iters dump-dir))
+         (m-q8 (time-gemm128-q! sess hx hw "q8_0" "q8_vnni" 0 warmup iters dump-dir))
+         (m-q4 (time-gemm128-q! sess hx hw "q4_g32" "q4_g32" 32 warmup iters dump-dir))
+         (_f (free-hs! sess (list hx hw)))
+         (_ah (check-zero-handles! "gemm_128x2048x2048" sess)))
+    (put (put (put (put (make-map) "fp32" m-f32) "bf16" m-bf16) "q8_vnni" m-q8) "q4_g32" m-q4)))
+
+;; ---------------------------------------------------------------------------
+;; Core ML Benchmarks 3 & 7: Fused 13-op RMSNorm+GELU block & Cold Compile
+;; ---------------------------------------------------------------------------
+
+;; Pure 13-op RMSNorm+GELU/SiLU/Tanh/ReLU residual block matching bench_ml.aln.
+(def- rmsnorm-gelu-expr ((ins any)) -> any
+  (let* ((x (nth 0 ins))
+         (w (nth 1 ins))
+         (b (nth 2 ins))
+         (res (nth 3 ins))
+         (h0 (ops/t-rmsnorm x w 1e-5))
+         (t1 (ops/t-add h0 b))
+         (t2 (ops/t-gelu t1))
+         (t3 (ops/t-add t2 res))
+         (t4 (ops/t-mul t3 x))
+         (t5 (ops/t-add t4 b))
+         (t6 (ops/t-silu t5))
+         (t7 (ops/t-add t6 t3))
+         (t8 (ops/t-tanh t7))
+         (t9 (ops/t-mul t8 t2))
+         (t10 (ops/t-add t9 res))
+         (t11 (ops/t-relu t10)))
+    (ops/t-add t11 x)))
+
+;; Input specs for the 13-op RMSNorm+GELU block on (64, 256).
+(def- rmsnorm-gelu-specs () -> (list any)
+  (list (list "x" 'f32 '(64 256))
+        (list "w" 'f32 '(256))
+        (list "b" 'f32 '(256))
+        (list "res" 'f32 '(64 256))))
+
+;; Runs n untimed warmup iterations of compiled graph cg.
+(def- fused-warmup! ((sess rt/RtSession) (cg frt/CompiledGraph) (ins (list ten/Tensor)) (n i64))
+  -> bool (!io !fs !net !try)
+  (if (fx<= n 0) t
+    (let* ((outs (assert-ok "fused wu" (frt/ml-exec-compiled! sess cg ins nil)))
+           (_f (free-ts! sess outs)))
+      (fused-warmup! sess cg ins (fx- n 1)))))
+
+;; Collects n timed iterations (ms) of compiled graph cg and returns (samples . last-tensor).
+(def- fused-time! ((sess rt/RtSession) (cg frt/CompiledGraph) (ins (list ten/Tensor)) (n i64) (acc (list f64)))
+  -> (pair (list f64) ten/Tensor) (!io !fs !net !try)
+  (let* ((t0 (sys-time-ns))
+         (outs (assert-ok "fused run" (frt/ml-exec-compiled! sess cg ins nil)))
+         (t1 (sys-time-ns))
+         (dt (ns-to-ms (fx- t1 t0))))
+    (if (fx<= n 1)
+      (let ((_fr (free-ts! sess (cdr outs))))
+        (cons (reverse (cons dt acc)) (car outs)))
+      (let ((_fa (free-ts! sess outs)))
+        (fused-time! sess cg ins (fx- n 1) (cons dt acc))))))
+
+;; Collects n cold compile timings (ms) via ml-compile-plan with fresh plan names.
+(def- cold-compile-loop! ((sess rt/RtSession) (specs (list any)) (i i64) (n i64) (acc (list f64)))
+  -> (list f64) (!io !fs !net !try)
+  (if (fx> i n) (reverse acc)
+    (let* ((t0 (sys-time-ns))
+           (cg (assert-ok "cold compile"
+                 (frt/ml-compile-plan sess (cat "oss_cold_" (str i)) i (lambda (xs) (rmsnorm-gelu-expr xs)) specs nil)))
+           (t1 (sys-time-ns))
+           (_fc (assert-ok "free cg" (frt/ml-free-compiled! sess cg))))
+      (cold-compile-loop! sess specs (fx+ i 1) n (cons (ns-to-ms (fx- t1 t0)) acc)))))
+
+;; Benchmarks 13-op RMSNorm+GELU fused execution and cold compile time.
+(def- bench-rmsnorm-gelu-and-cold! ((sess rt/RtSession) (warmup i64) (iters i64) (dump-dir str))
+  -> (pair (map str any) (map str any)) (!io !fs !fs-ro !net !try)
+  (let* ((specs (rmsnorm-gelu-specs))
+         (cold-ms (cold-compile-loop! sess specs 1 iters nil))
+         (cg (assert-ok "compile rg"
+               (frt/ml-compile-plan sess "oss_rg_fused" 1 (lambda (xs) (rmsnorm-gelu-expr xs)) specs nil)))
+         (hx (assert-ok "up x" (rt/rt-upload-f32 sess (make-det-f32-vec 16384 0.1 0.05))))
+         (hw (assert-ok "up w" (rt/rt-upload-f32 sess (make-det-f32-vec 256 0.05 1.0))))
+         (hb (assert-ok "up b" (rt/rt-upload-f32 sess (make-det-f32-vec 256 0.05 0.0))))
+         (hr (assert-ok "up r" (rt/rt-upload-f32 sess (make-det-f32-vec 16384 0.1 -0.05))))
+         (ins (list (ten/tensor-from-rt-handle hx 'f32 '(64 256))
+                    (ten/tensor-from-rt-handle hw 'f32 '(256))
+                    (ten/tensor-from-rt-handle hb 'f32 '(256))
+                    (ten/tensor-from-rt-handle hr 'f32 '(64 256))))
+         (_wu (fused-warmup! sess cg ins warmup))
+         (res (fused-time! sess cg ins iters nil))
+         (_d (dump-handle-f32! sess dump-dir "aln_rmsnorm_gelu" (ten/tensor-rt-handle (cdr res))))
+         (_fo (free-ts! sess (list (cdr res))))
+         (_fi (free-hs! sess (list hx hw hb hr)))
+         (_fc (assert-ok "free cg" (frt/ml-free-compiled! sess cg)))
+         (_ah (check-zero-handles! "rmsnorm_gelu" sess))
+         (m-rg (put (put (make-map) "median_ms" (bench/median-f64 (car res)))
+                    "min_ms" (bench/min-f64 (car res))))
+         (m-cc (put (put (make-map) "median_ms" (bench/median-f64 cold-ms))
+                    "min_ms" (bench/min-f64 cold-ms))))
+    (cons m-rg m-cc)))
+
+;; ---------------------------------------------------------------------------
+;; Core ML Benchmarks 4, 5, 6: RMSNorm+SwiGLU & 1-layer Transformer Block (S=128)
+;; ---------------------------------------------------------------------------
+
+;; Builds one Llama-3 1B layer's deterministic weights on sess (returns handle map + list).
+(def- upload-blk1b-weights! ((sess rt/RtSession) (seed i64))
+  -> (pair (map str i64) (list i64)) (!io !fs !net !try)
+  (let* ((d 2048) (ff 8192) (kvd 512)
+         (attn-sc (f64/ 1.0 (f64sqrt (f64 d))))
+         (o-sc (f64/ 1.2 (f64sqrt (f64 d))))
+         (mlp-sc (f64/ 1.2 (f64sqrt (f64 d))))
+         (dn-sc (f64/ 1.2 (f64sqrt (f64 ff))))
+         (n1 (upload-norm! sess d seed 100 1.0))
+         (n2 (upload-norm! sess d seed 101 1.0))
+         (wq (upload-np2d! sess d d seed 102 attn-sc))
+         (wk (upload-np2d! sess kvd d seed 103 attn-sc))
+         (wv (upload-np2d! sess kvd d seed 104 attn-sc))
+         (wo (upload-np2d! sess d d seed 105 o-sc))
+         (wg (upload-np2d! sess ff d seed 106 mlp-sc))
+         (wu (upload-np2d! sess ff d seed 107 mlp-sc))
+         (wd (upload-np2d! sess d ff seed 108 dn-sc))
+         (m (put (put (put (put (put (put (put (put (put (make-map) "n1" n1) "n2" n2)
+                                                  "wq" wq) "wk" wk) "wv" wv) "wo" wo)
+                                   "wg" wg) "wu" wu) "wd" wd)))
+    (cons m (list n1 n2 wq wk wv wo wg wu wd))))
+
+;; Packs all 7 projections of the 1B block in fmt ("f32" or "bf16"), returning pack handles.
+(def- wpack-blk1b! ((sess rt/RtSession) (wm (map str i64)) (fmt str)) -> (list i64) (!io !fs !net !try)
+  (let* ((ops (list
+                (wpack-op fmt (get wm "wq") 0 2048 2048)
+                (wpack-op fmt (get wm "wk") 0 512 2048)
+                (wpack-op fmt (get wm "wv") 0 512 2048)
+                (wpack-op fmt (get wm "wo") 0 2048 2048)
+                (wpack-op fmt (get wm "wg") 0 8192 2048)
+                (wpack-op fmt (get wm "wu") 0 8192 2048)
+                (wpack-op fmt (get wm "wd") 0 2048 8192)))
+         (r (rt/rt-batch-run sess nil (range-list 0 7 nil) ops)))
+    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) nil)))
+
+;; Runs batch ops for warmup iterations, freeing outputs each time.
+(def- batch-warmup! ((sess rt/RtSession) (outs-idx (list i64)) (ops (list str)) (n i64))
+  -> bool (!io !fs !net !try)
+  (if (fx<= n 0) t
+    (let* ((outs (assert-ok "batch warmup" (rt/rt-batch-run sess nil outs-idx ops)))
+           (_f (free-hs! sess outs)))
+      (batch-warmup! sess outs-idx ops (fx- n 1)))))
+
+;; Collects n timing samples (ms) for batch ops and returns (samples . last-first-output-handle).
+(def- batch-time! ((sess rt/RtSession) (outs-idx (list i64)) (ops (list str)) (n i64) (acc (list f64)))
+  -> (pair (list f64) i64) (!io !fs !net !try)
+  (let* ((t0 (sys-time-ns))
+         (outs (assert-ok "batch run" (rt/rt-batch-run sess nil outs-idx ops)))
+         (t1 (sys-time-ns))
+         (dt (ns-to-ms (fx- t1 t0))))
+    (if (fx<= n 1)
+      (let ((_fr (free-hs! sess (cdr outs))))
+        (cons (reverse (cons dt acc)) (car outs)))
+      (let ((_fa (free-hs! sess outs)))
+        (batch-time! sess outs-idx ops (fx- n 1) (cons dt acc))))))
+
+;; Builds batch ops for fused RMSNorm+SwiGLU MLP block (M=128, D=2048, Dff=8192).
+(def- swiglu-batch-ops ((wm (map str i64)) (hx i64)) -> (list str)
+  (list
+    (cat "CPU_RMSNORM_FWD " (href hx) " " (href (get wm "n2")) " 128 2048 1e-5")
+    (cat "GEMM r:0 " (href (get wm "wg")) " 128 8192 2048 0 1")
+    (cat "GEMM r:0 " (href (get wm "wu")) " 128 8192 2048 0 1")
+    "CPU_SWIGLU_FWD r:1 r:2"
+    (cat "GEMM r:3 " (href (get wm "wd")) " 128 2048 8192 0 1")
+    (cat "EW_BINARY add " (href hx) " r:4")))
+
+;; Builds prefill batch ops for 1-layer Llama-3 1B block (S=128, D=2048, H=32, KV=8, Dh=64, Dff=8192).
+(def- prefill-blk-ops ((wm (map str i64)) (hx i64)) -> (list str)
+  (list
+    (cat "CPU_RMSNORM_FWD " (href hx) " " (href (get wm "n1")) " 128 2048 1e-5")
+    (cat "GEMM r:0 " (href (get wm "wq")) " 128 2048 2048 0 1")
+    (cat "GEMM r:0 " (href (get wm "wk")) " 128 512 2048 0 1")
+    (cat "GEMM r:0 " (href (get wm "wv")) " 128 512 2048 0 1")
+    "COPY_STRIDED r:1 3 0 32,128,64 64,2048,1 262144 0 8192,64,1"
+    "COPY_STRIDED r:2 3 0 8,128,64 64,512,1 65536 0 8192,64,1"
+    "COPY_STRIDED r:3 3 0 8,128,64 64,512,1 65536 0 8192,64,1"
+    "CPU_ROPE_NEOX_FWD r:4 1 32 128 64 0 500000.0"
+    "CPU_ROPE_NEOX_FWD r:5 1 8 128 64 0 500000.0"
+    "COPY_STRIDED r:8 4 0 8,4,128,64 8192,0,64,1 262144 0 32768,8192,64,1"
+    "COPY_STRIDED r:6 4 0 8,4,128,64 8192,0,64,1 262144 0 32768,8192,64,1"
+    "CPU_SDPA_FWD r:7 r:9 r:10 32 128 128 64 1 0.125"
+    "COPY_STRIDED r:11 3 0 128,32,64 64,8192,1 262144 0 2048,64,1"
+    (cat "GEMM r:12 " (href (get wm "wo")) " 128 2048 2048 0 1")
+    (cat "EW_BINARY add " (href hx) " r:13")
+    (cat "CPU_RMSNORM_FWD r:14 " (href (get wm "n2")) " 128 2048 1e-5")
+    (cat "GEMM r:15 " (href (get wm "wg")) " 128 8192 2048 0 1")
+    (cat "GEMM r:15 " (href (get wm "wu")) " 128 8192 2048 0 1")
+    "CPU_SWIGLU_FWD r:16 r:17"
+    (cat "GEMM r:18 " (href (get wm "wd")) " 128 2048 8192 0 1")
+    "EW_BINARY add r:14 r:19"))
+
+;; Builds compiled PLAN_CREATE ops for 1-layer Llama-3 1B decode step (B=1, kv_len=128).
+;; Inputs: p:0=x(1,2048), p:1=k_pool, p:2=v_pool, p:3=slot, p:4=seq_len, p:5=bt,
+;;         p:6=inv_d, p:7=eps, p:8=cos_q(32,64), p:9=sin_q(32,64), p:10=cos_k(8,64), p:11=sin_k(8,64).
+(def- decode-blk-ops ((wm (map str i64))) -> (list str)
+  (let ((sc (pr/f32-hex-wire 0.125)))
+    (list
+      "EW_BINARY mul p:0 p:0"
+      "REDUCE_AXIS sum r:0 1 2048 1"
+      "EW_BINARY mul r:1 p:6"
+      "EW_BINARY add r:2 p:7"
+      "EW_UNARY rsqrt r:3"
+      "EW_BINARY mul p:0 r:4"
+      (cat "EW_BINARY mul r:5 " (href (get wm "n1")))
+      (cat "GEMM r:6 " (href (get wm "wq")) " 1 2048 2048 0 1")
+      (cat "GEMM r:6 " (href (get wm "wk")) " 1 512 2048 0 1")
+      (cat "GEMM r:6 " (href (get wm "wv")) " 1 512 2048 0 1")
+      "COPY_STRIDED r:7 3 32 32,2,32 64,-32,1 2048 0 64,32,1"
+      "EW_BINARY mul r:7 p:8"
+      "EW_BINARY mul r:10 p:9"
+      "EW_BINARY add r:11 r:12"
+      "COPY_STRIDED r:8 3 32 8,2,32 64,-32,1 512 0 64,32,1"
+      "EW_BINARY mul r:8 p:10"
+      "EW_BINARY mul r:14 p:11"
+      "EW_BINARY add r:15 r:16"
+      (cat "PAGED_ATTN_APPEND r:13 r:17 r:9 p:1 p:2 p:5 p:4 p:3 32 8 2 64 64 " sc)
+      (cat "GEMM r:18 " (href (get wm "wo")) " 1 2048 2048 0 1")
+      "EW_BINARY add p:0 r:19"
+      "EW_BINARY mul r:20 r:20"
+      "REDUCE_AXIS sum r:21 1 2048 1"
+      "EW_BINARY mul r:22 p:6"
+      "EW_BINARY add r:23 p:7"
+      "EW_UNARY rsqrt r:24"
+      "EW_BINARY mul r:20 r:25"
+      (cat "EW_BINARY mul r:26 " (href (get wm "n2")))
+      (cat "GEMM r:27 " (href (get wm "wg")) " 1 8192 2048 0 1")
+      "EW_UNARY silu r:28"
+      (cat "GEMM r:27 " (href (get wm "wu")) " 1 8192 2048 0 1")
+      "EW_BINARY mul r:29 r:30"
+      (cat "GEMM r:31 " (href (get wm "wd")) " 1 2048 8192 0 1")
+      "EW_BINARY add r:20 r:32")))
+
+;; Builds repeated NeoX cos or signed-sin f32-vec at pos=127 for n-heads of head_dim=64.
+(def- build-pos127-rope ((n-heads i64) (is-sin bool)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (fx* n-heads 64) 0.0)))
+    (pos127-rope-loop v 0 0 n-heads is-sin)))
+
+;; Fills head h, dim j in [0, 32) for NeoX RoPE at pos=127, theta=500000.0.
+(def- pos127-rope-loop ((v !f32-vec) (h i64) (j i64) (n-heads i64) (is-sin bool)) -> !f32-vec
+  (cond
+    ((fx>= h n-heads) v)
+    ((fx>= j 32) (pos127-rope-loop v (fx+ h 1) 0 n-heads is-sin))
+    (t
+     (let* ((inv (f64/ 1.0 (mp/pow 500000.0 (f64/ (f64* 2.0 (f64 j)) 64.0))))
+            (ang (f64* 127.0 inv))
+            (val (if is-sin (mp/sin ang) (mp/cos ang)))
+            (v-lo (if is-sin (f64- 0.0 val) val))
+            (base (fx* h 64))
+            ((v1 !f32-vec) (put v (fx+ base j) v-lo))
+            ((v2 !f32-vec) (put v1 (fx+ base (fx+ j 32)) val)))
+       (pos127-rope-loop v2 h (fx+ j 1) n-heads is-sin)))))
+
+;; Flattened (page, offset) slots for positions [0..n) at page size bs.
+(def- make-slots ((i i64) (n i64) (bs i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (make-slots (fx+ i 1) n bs (cons (fxmod i bs) (cons (fx/ i bs) acc)))))
+
+;; Seeds k_pool and v_pool from (8, 128, 64) prefill K/V tensors for decode parity.
+(def- seed-kv-pools! ((sess rt/RtSession) (kp i64) (vp i64) (kh i64) (vh i64) (smap i64))
+  -> bool (!io !fs !net !try)
+  (let* ((k-sh (car (assert-ok "kt" (rt/rt-batch-run sess nil (list 0)
+                                      (list (cat "COPY_STRIDED " (href kh) " 3 0 128,8,64 64,8192,1 65536 0 512,64,1"))))))
+         (v-sh (car (assert-ok "vt" (rt/rt-batch-run sess nil (list 0)
+                                      (list (cat "COPY_STRIDED " (href vh) " 3 0 128,8,64 64,8192,1 65536 0 512,64,1"))))))
+         (_a (assert-ok "kv apply" (rt/rt-kv-pool-apply! sess kp vp 0 0 k-sh v-sh smap 128)))
+         (_f (free-hs! sess (list k-sh v-sh))))
+    t))
+
+;; Runs one precision (f32 or bf16) of SwiGLU + 1-layer Transformer prefill & decode on sess.
+(def- bench-blk1b-one-fmt! ((sess rt/RtSession) (wm (map str i64)) (hx i64) (hx1 i64)
+                            (kp i64) (vp i64) (meta-hs (list i64)) (fmt str) (warmup i64) (iters i64) (dump-dir str))
+  -> (list (map str any)) (!io !fs !fs-ro !net !try)
+  (let* ((pks (wpack-blk1b! sess wm fmt))
+         (sw-ops (swiglu-batch-ops wm hx))
+         (_w1 (batch-warmup! sess (list 5) sw-ops warmup))
+         (r-sw (batch-time! sess (list 5) sw-ops iters nil))
+         (_d1 (dump-handle-f32! sess dump-dir (cat "aln_rmsnorm_swiglu_" fmt) (cdr r-sw)))
+         (_f1 (free-hs! sess (list (cdr r-sw))))
+         (pf-ops (prefill-blk-ops wm hx))
+         (_w2 (batch-warmup! sess (list 20) pf-ops warmup))
+         (r-pf-outs (assert-ok "pf seed" (rt/rt-batch-run sess nil (list 20 8 6) pf-ops)))
+         (_sk (seed-kv-pools! sess kp vp (nth 1 r-pf-outs) (nth 2 r-pf-outs) (nth 0 meta-hs)))
+         (_d2 (dump-handle-f32! sess dump-dir (cat "aln_xform_prefill_s128_" fmt) (nth 0 r-pf-outs)))
+         (_fpf0 (free-hs! sess r-pf-outs))
+         (r-pf (batch-time! sess (list 20) pf-ops iters nil))
+         (_f2 (free-hs! sess (list (cdr r-pf))))
+         (dc-ins (append (list hx1 kp vp (nth 3 meta-hs) (nth 1 meta-hs) (nth 2 meta-hs))
+                         (list (nth 4 meta-hs) (nth 5 meta-hs) (nth 6 meta-hs)
+                               (nth 7 meta-hs) (nth 8 meta-hs) (nth 9 meta-hs))))
+         (p-dc (assert-ok "plan dc" (rt/rt-plan-create sess 12 (list 33) (decode-blk-ops wm))))
+         (_w3 (plan-warmup! sess p-dc dc-ins warmup))
+         (r-dc (plan-time! sess p-dc dc-ins iters nil))
+         (_d3 (dump-handle-f32! sess dump-dir (cat "aln_xform_decode_s128_" fmt) (cdr r-dc)))
+         (_f3 (free-hs! sess (cons (cdr r-dc) pks)))
+         (_fp3 (assert-ok "free dc" (rt/rt-plan-free sess p-dc))))
+    (list
+      (put (put (make-map) "median_ms" (bench/median-f64 (car r-sw))) "min_ms" (bench/min-f64 (car r-sw)))
+      (put (put (make-map) "median_ms" (bench/median-f64 (car r-pf))) "min_ms" (bench/min-f64 (car r-pf)))
+      (put (put (make-map) "median_ms" (bench/median-f64 (car r-dc))) "min_ms" (bench/min-f64 (car r-dc))))))
+
+;; Benchmarks RMSNorm+SwiGLU and 1-layer Transformer prefill/decode (S=128) in FP32 and BF16.
+(def- bench-blk1b-suite! ((sess rt/RtSession) (warmup i64) (iters i64) (dump-dir str))
+  -> (list (map str any)) (!io !fs !fs-ro !net !try)
+  (let* ((wp (upload-blk1b-weights! sess 42))
+         (wm (car wp))
+         (whs (cdr wp))
+         (hx (upload-np2d! sess 128 2048 42 910 0.25))
+         (hx1 (car (assert-ok "slice x1" (rt/rt-batch-run sess nil (list 0)
+                                           (list (cat "COPY_STRIDED " (href hx) " 2 260096 1,2048 2048,1 2048 0 2048,1"))))))
+         (kp (assert-ok "kp" (rt/rt-kv-pool-alloc! sess 'f32 2 8 64 64)))
+         (vp (assert-ok "vp" (rt/rt-kv-pool-alloc! sess 'f32 2 8 64 64)))
+         (smap (assert-ok "smap" (rt/rt-upload-i32 sess (i32-vec-from-list (make-slots 0 128 64 nil)))))
+         (sl (assert-ok "sl" (rt/rt-upload-i32 sess (i32-vec-from-list (list 128)))))
+         (bt (assert-ok "bt" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 1)))))
+         (s127m (assert-ok "s127m" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1 63)))))
+         (inv-h (assert-ok "inv" (rt/rt-fill sess 'f32 1 (f64/ 1.0 2048.0))))
+         (eps-h (assert-ok "eps" (rt/rt-fill sess 'f32 1 1.0e-5)))
+         (cq (assert-ok "cq" (rt/rt-upload-f32 sess (build-pos127-rope 32 nil))))
+         (sq (assert-ok "sq" (rt/rt-upload-f32 sess (build-pos127-rope 32 t))))
+         (ck (assert-ok "ck" (rt/rt-upload-f32 sess (build-pos127-rope 8 nil))))
+         (sk (assert-ok "sk" (rt/rt-upload-f32 sess (build-pos127-rope 8 t))))
+         (meta (list smap sl bt s127m inv-h eps-h cq sq ck sk))
+         (f32-r (bench-blk1b-one-fmt! sess wm hx hx1 kp vp meta "f32" warmup iters dump-dir))
+         (bf-r (bench-blk1b-one-fmt! sess wm hx hx1 kp vp meta "bf16" warmup iters dump-dir))
+         (_fr (free-hs! sess (append whs (append (list hx hx1 kp vp) meta))))
+         (_ah (check-zero-handles! "blk1b_suite" sess)))
+    (list
+      (put (put (put (put (make-map) "fp32_median_ms" (get (nth 0 f32-r) "median_ms"))
+                     "fp32_min_ms" (get (nth 0 f32-r) "min_ms"))
+                "bf16_median_ms" (get (nth 0 bf-r) "median_ms"))
+           "bf16_min_ms" (get (nth 0 bf-r) "min_ms"))
+      (put (put (put (put (make-map) "fp32_median_ms" (get (nth 1 f32-r) "median_ms"))
+                     "fp32_min_ms" (get (nth 1 f32-r) "min_ms"))
+                "bf16_median_ms" (get (nth 1 bf-r) "median_ms"))
+           "bf16_min_ms" (get (nth 1 bf-r) "min_ms"))
+      (put (put (put (put (make-map) "fp32_median_ms" (get (nth 2 f32-r) "median_ms"))
+                     "fp32_min_ms" (get (nth 2 f32-r) "min_ms"))
+                "bf16_median_ms" (get (nth 2 bf-r) "median_ms"))
+           "bf16_min_ms" (get (nth 2 bf-r) "min_ms")))))
+
+;; Runs the complete Alien-ML Core ML Suite on a fresh thread-configured daemon.
+(def- run-alien-core! ((rt-bin str) (threads i64) (cpus str) (warmup i64) (iters i64) (dump-dir str))
+  -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((scr (sh/mktemp-dir "alien_oss_core_"))
+         (wrap (make-rt-wrapper! scr rt-bin threads cpus))
+         (sess (assert-ok "rt-start" (rt/rt-start wrap "cpu")))
+         (m-g256 (bench-gemm-f32-256! sess warmup iters dump-dir))
+         (m-g128 (bench-gemm-128! sess warmup iters dump-dir))
+         (rg-cc (bench-rmsnorm-gelu-and-cold! sess warmup iters dump-dir))
+         (blk (bench-blk1b-suite! sess warmup iters dump-dir))
+         (peak (info-int! sess "peak_bytes"))
+         (ah (check-zero-handles! "core_end" sess))
+         (_st (rt/rt-stop sess))
+         (_rm (sh/rm-rf scr))
+         (wl (put (put (put (put (put (put (put (make-map)
+                                                "gemm_f32_256" m-g256)
+                                           "gemm_128x2048x2048" m-g128)
+                                      "fused_rmsnorm_gelu_block" (car rg-cc))
+                                 "cold_compile_time" (cdr rg-cc))
+                            "fused_rmsnorm_swiglu_block" (nth 0 blk))
+                       "xform_block_prefill_s128" (nth 1 blk))
+                  "xform_block_decode_s128" (nth 2 blk))))
+    (put (put (put (put (put (make-map) "framework" "alien-ml") "threads" threads)
+                   "peak_bytes" peak)
+              "active_handles" ah)
+         "workloads" wl)))
+
+;; ---------------------------------------------------------------------------
+;; Full Llama-3 GGUF Inference Suite (BF16 / Q8_0 / Q4_0 via StaticGen)
+;; ---------------------------------------------------------------------------
+
+;; Returns (n k) for a 2D Llama projection or tied embedding in ModelWeights, nil for norms.
+(def- llama-pack-shape ((cfg mdl/InferModelConfig) (key str)) -> (? (list i64))
+  (let* ((d (mdl/infermodelconfig-d-model cfg))
+         (ff (mdl/infermodelconfig-d-ff cfg))
+         (kvd (fx* (mdl/infermodelconfig-n-kv-heads cfg) (mdl/infermodelconfig-head-dim cfg))))
+    (cond
+      ((equal key "model.embed_tokens.weight") (list (mdl/infermodelconfig-vocab-size cfg) d))
+      ((strx/ends-with key ".self_attn.q_proj.weight") (list d d))
+      ((strx/ends-with key ".self_attn.k_proj.weight") (list kvd d))
+      ((strx/ends-with key ".self_attn.v_proj.weight") (list kvd d))
+      ((strx/ends-with key ".self_attn.o_proj.weight") (list d d))
+      ((strx/ends-with key ".mlp.gate_proj.weight") (list ff d))
+      ((strx/ends-with key ".mlp.up_proj.weight") (list ff d))
+      ((strx/ends-with key ".mlp.down_proj.weight") (list d ff))
+      (t nil))))
+
+;; Collects CPU_WPACK op lines for all 2D float weights in mw.
+(def- collect-wpack-ops ((cfg mdl/InferModelConfig) (fp (map str i64)) (ks (list str)) (fmt str) (acc (list str)))
+  -> (list str)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (sh (llama-pack-shape cfg k)))
+      (collect-wpack-ops cfg fp (cdr ks) fmt
+        (if (null sh) acc (cons (wpack-op fmt (get fp k) 0 (car sh) (cadr sh)) acc))))))
+
+;; Applies CPU_WPACK fmt ("bf16" or "f32") to all 2D float weights of mw.
+(def- wpack-mw! ((sess rt/RtSession) (mw mdl/ModelWeights) (fmt str)) -> (list i64) (!io !fs !net !try)
+  (if (or (equal fmt "") (equal fmt "none")) nil
+    (let* ((fp (mdl/modelweights-fp-handles mw))
+           (ops (collect-wpack-ops (mdl/modelweights-cfg mw) fp (map-keys fp) fmt nil)))
+      (if (null ops) nil
+        (let ((r (rt/rt-batch-run sess nil (range-list 0 (length ops) nil) ops)))
+          (if (and (pairp r) (eq (car r) 'ok)) (cdr r) nil))))))
+
+;; Runs prefill + decode reps on StaticGen, returning (pf-ms-list . dc-ms-list).
+(def- llm-reps-loop! ((g sg/StaticGen) (prompt (list i64)) (gen i64) (n i64)
+                      (pf-acc (list f64)) (dc-acc (list f64)) (last-ids (list i64)))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) (list (reverse pf-acc) (reverse dc-acc) last-ids)
+    (let* ((res (assert-ok "static-gen" (sg/static-gen-generate! g prompt gen)))
+           (ids (nth 0 res))
+           (p-ms (ns-to-ms (nth 1 res)))
+           (d-ms (ns-to-ms (nth 2 res))))
+      (llm-reps-loop! g prompt gen (fx- n 1) (cons p-ms pf-acc) (cons d-ms dc-acc) ids))))
+
+;; Runs a single prefill with greedy=nil to dump full-vocab FP32 logits to path.
+(def- dump-prefill-logits! ((g sg/StaticGen) (prompt (list i64)) (path str)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= (len path) 0) t
+    (let* ((n (length prompt))
+           (bs (sg/staticgen-block-size g))
+           (w (sg/staticgen-width g))
+           (r (assert-ok "prefill logits"
+                (mdl/infer-ragged-forward-plan!
+                  (sg/staticgen-sess g) (sg/staticgen-mw g) (sg/staticgen-plan g)
+                  (sg/staticgen-k-pools g) (sg/staticgen-v-pools g)
+                  nil 0 (make-slots 0 n bs nil) prompt (range-list 0 n nil)
+                  (list n) (list n) (range-list 0 w nil) w nil nil nil)))
+           (fv (f32-vec-from-list (car r)))
+           (_w (write-file path (bc/u8-vec-to-bytes (bc/pack-f32-vec-le fv)))))
+      t)))
+
+;; Frees all weight handles owned by a GGUF-loaded ModelWeights.
+(def- free-mw-handles! ((sess rt/RtSession) (mw mdl/ModelWeights)) -> bool (!io !net !try)
+  (let* ((fp (mdl/modelweights-fp-handles mw))
+         (_f1 (free-hs! sess (map-vals fp (map-keys fp) nil)))
+         (qm (mdl/modelweights-q-weights mw))
+         (_f2 (free-qmap! sess qm (map-keys qm))))
+    t))
+
+;; Collects values of a map in key list order.
+(def- map-vals ((m (map str i64)) (ks (list str)) (acc (list i64))) -> (list i64)
+  (if (null ks) acc (map-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Frees all QuantWeight handles in qm.
+(def- free-qmap! ((sess rt/RtSession) (qm (map str qnt/QuantWeight)) (ks (list str))) -> bool (!io !net !try)
+  (if (null ks) t
+    (let* ((qw (get qm (car ks)))
+           (_f (free-hs! sess (list (qnt/quantweight-w-handle qw) (qnt/quantweight-s-handle qw)))))
+      (free-qmap! sess qm (cdr ks)))))
+
+;; Converts i64 list to vector for JSON encoding.
+(def- take-i64-vec ((xs (list i64)) (n i64) (acc (list any))) -> (vec any)
+  (if (or (fx<= n 0) (null xs)) (apply vec (reverse acc))
+    (take-i64-vec (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Runs Alien-ML Llama-3 GGUF prefill (S=plen) + greedy decode (gen) benchmark.
+(def- run-alien-llm-gguf! ((rt-bin str) (gguf-path str) (wpack str) (threads i64) (cpus str)
+                           (plen i64) (gen i64) (reps i64) (dump-logits str))
+  -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((scr (sh/mktemp-dir "alien_oss_llm_"))
+         (wrap (make-rt-wrapper! scr rt-bin threads cpus))
+         (sess (assert-ok "rt-start" (rt/rt-start wrap "cpu")))
+         (t0 (sys-time-ns))
+         (gf (assert-ok "gguf-open" (gg/gguf-open-rt sess gguf-path)))
+         (mw (assert-ok "gguf-load" (gg/gguf-load-llama! sess gf)))
+         (pks (wpack-mw! sess mw wpack))
+         (load-ms (ns-to-ms (fx- (sys-time-ns) t0)))
+         (cfg (mdl/modelweights-cfg mw))
+         (g (assert-ok "static-gen-init" (sg/static-gen-init! sess mw (fx+ plen (fx+ gen 16)) 64)))
+         (prompt (make-prompt-tokens plen (mdl/infermodelconfig-vocab-size cfg) 1))
+         (_dl (dump-prefill-logits! g prompt dump-logits))
+         (_wu (assert-ok "warmup" (sg/static-gen-generate! g prompt gen)))
+         (res (llm-reps-loop! g prompt gen reps nil nil nil))
+         (pf-med (bench/median-f64 (nth 0 res)))
+         (dc-med (bench/median-f64 (nth 1 res)))
+         (tpot (safe-div dc-med (f64 (if (fx> gen 1) (fx- gen 1) 1))))
+         (peak (info-int! sess "peak_bytes"))
+         (_fg (assert-ok "free-gen" (sg/static-gen-free! g)))
+         (_fp (free-hs! sess pks))
+         (_fm (free-mw-handles! sess mw))
+         (ah (check-zero-handles! "llm_gguf" sess))
+         (_st (rt/rt-stop sess))
+         (_rm (sh/rm-rf scr))
+         (m (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                                "framework" "alien-ml")
+                                                           "gguf" (sh/basename gguf-path))
+                                                      "wpack" wpack)
+                                                 "threads" threads)
+                                            "prompt_len" plen)
+                                       "gen" gen)
+                                  "load_ms" load-ms)
+                             "prefill_ttft_ms" pf-med)
+                        "prefill_tok_per_sec" (safe-div (f64* (f64 plen) 1000.0) pf-med))
+                   "decode_tpot_ms" tpot)
+              "decode_tok_per_sec" (safe-div 1000.0 tpot))
+         "gen_ids_prefix" (take-i64-vec (nth 2 res) 8 nil))))
+    (put (put m "peak_bytes" peak) "active_handles" ah)))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Parses CLI flags, dispatches core or llm-gguf mode, and writes JSON output.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (cdr (sys-argv)))
+         (mode (cli-opt argv "--mode" "core"))
+         (rt-bin (resolve-daemon-bin! (cli-opt argv "--rt-bin" "")))
+         (threads (cli-int argv "--threads" 8))
+         (cpus (cli-opt argv "--cpus" ""))
+         (warmup (cli-int argv "--warmup" 3))
+         (iters (cli-int argv "--iters" 7))
+         (reps (cli-int argv "--reps" 5))
+         (plen (cli-int argv "--prompt-len" 128))
+         (gen (cli-int argv "--gen" 32))
+         (gguf (cli-opt argv "--gguf" ""))
+         (wpack (cli-opt argv "--wpack" "none"))
+         (dump-dir (cli-opt argv "--dump-dir" ""))
+         (dump-logits (cli-opt argv "--dump-logits" ""))
+         (json-out (cli-opt argv "--json" ""))
+         (res (cond
+                ((equal mode "core") (run-alien-core! rt-bin threads cpus warmup iters dump-dir))
+                ((equal mode "llm-gguf")
+                 (run-alien-llm-gguf! rt-bin gguf wpack threads cpus plen gen reps dump-logits))
+                (t (error (cat "unknown --mode: " mode)))))
+         (txt (cat (sjson/encode res) "\n")))
+    (if (fx> (len json-out) 0) (write-file json-out txt) t)
+    (print txt)
+    0))

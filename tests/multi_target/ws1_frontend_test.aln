@@ -1,0 +1,289 @@
+;;; tests/multi_target/ws1_frontend_test.aln -- WS-1 Frontend, !ffi, AIR Lowering & C99 Header Gen Test Suite
+;;; Run by concatenating with `src/xa_compiler_all.aln` and compiling with `--call xa-ws1-run-tests`.
+
+;; Assert that `cond` is truthy, raising a descriptive error naming `label` on failure.
+(def ws1-assert (cond label)
+  (if cond
+    t
+    (error (cat "WS1 FAIL: " label))))
+
+;; Assert that invoking 0-arg thunk `f` raises an error whose message contains `substr`.
+(def ws1-assert-err (f substr label) (!try !dyn)
+  (let ((r (xa-try f)))
+    (if (and (vecp r) (eq (at r 0) 'err))
+      (let ((msg (str (at r 1))))
+        (if (or (equal substr "") (not (null (string-find msg substr 0))))
+          t
+          (error (cat "WS1 FAIL (" (cat label (cat "): expected error containing '" (cat substr (cat "', got: " msg))))))))
+      (error (cat "WS1 FAIL (" (cat label "): expected error, but succeeded"))))))
+
+;; Build a fresh `xa-cmod` configured with optional `caps` and multi-target options (`tgt`, `out-obj-p`, `lib-p`, `lib-pfx`).
+(def ws1-mk-cmod (caps tgt-name out-obj-p lib-p lib-pfx)
+  (let* ((td (xa-tgt-lookup tgt-name))
+         (mt (xa-mt-opts-mk td out-obj-p lib-p lib-pfx 0 0))
+         (cspec (if (null caps) nil (xa-parse-caps-spec caps)))
+         (cf0 (list nil cspec nil nil nil nil nil nil nil mt))
+         (m0 (make-xa-cmod nil nil 0 (map) nil (map) nil nil nil (map) nil (map) nil (map) nil nil nil (map) (map) nil (map) nil "" t nil nil nil)))
+    (xa-cmod-set-cflags m0 cf0)))
+
+;; Scan and run full static analysis (`xa-scan-top-loop` + `xa-check-fn-caps-mod` + `xa-check-caps-mod`) on source string `src`.
+(def ws1-analyze (src caps tgt-name out-obj-p lib-p lib-pfx)
+  (let* ((forms (parse-lisp src))
+         (m0 (ws1-mk-cmod caps tgt-name out-obj-p lib-p lib-pfx))
+         (m1 (xa-scan-top-loop forms m0))
+         (m2 (xa-check-fn-caps-mod m1 t)))
+    (xa-check-caps-mod m2)))
+
+;; Group 1: Verify `!ffi` capability bit 9 (512), decoding, sandbox dropping, and `ffi-*` builtin capability table.
+(def ws1-test-caps ()
+  (let* ((_1 (ws1-assert (xa-cap-name-valid-p "ffi") "cap-name-valid ffi"))
+         (_2 (ws1-assert (equal (xa-cap-one-mask "ffi") 512) "cap-one-mask ffi == 512"))
+         (_3 (ws1-assert (equal (xa-mask-to-caps 512) (list "ffi")) "mask-to-caps 512"))
+         (_4 (ws1-assert (equal (xa-caps-to-mask (list "ffi" "ffi")) 512) "caps-to-mask dedup/idempotent"))
+         (_5 (ws1-assert (equal (xa-caps-to-mask (list "io" "ffi")) 513) "caps-to-mask io+ffi"))
+         (_6 (ws1-assert (equal (xa-caps-drop-jit (list "io" "jit" "ffi" "try") nil) (list "io" "try")) "sandbox drops jit and ffi"))
+         (_7 (ws1-assert (null (xa-op-required-cap "ffi-null-ptr")) "ffi-null-ptr is pure"))
+         (_8 (ws1-assert (null (xa-op-required-cap "ffi-ptr-null?")) "ffi-ptr-null? is pure"))
+         (_9 (ws1-assert (equal (xa-op-required-cap "ffi-ptr-add") "ffi") "ffi-ptr-add requires ffi"))
+         (_10 (ws1-assert (equal (xa-op-required-cap "ffi-read-bytes") "ffi") "ffi-read-bytes requires ffi"))
+         (_11 (ws1-assert (equal (xa-op-required-cap "ffi-write-bytes") "ffi") "ffi-write-bytes requires ffi"))
+         (_12 (ws1-assert (equal (xa-op-required-cap "ffi-read-str") "ffi") "ffi-read-str requires ffi"))
+         (_13 (ws1-assert (equal (xa-op-required-cap "ffi-read-cstr") "ffi") "ffi-read-cstr requires ffi"))
+         (_14 (ws1-assert (equal (xa-op-required-cap "ffi-read-i64") "ffi") "ffi-read-i64 requires ffi"))
+         (_15 (ws1-assert (equal (xa-op-required-cap "ffi-write-i64") "ffi") "ffi-write-i64 requires ffi"))
+         (_16 (ws1-assert (equal (xa-op-required-cap "ffi-read-f64") "ffi") "ffi-read-f64 requires ffi"))
+         (_17 (ws1-assert (equal (xa-op-required-cap "ffi-write-f64") "ffi") "ffi-write-f64 requires ffi")))
+    t))
+
+;; Group 2: Verify `(extern-c ...)` and `(export-c ...)` parsing and closed v1 FFI type subset checks.
+(def ws1-test-parsing () (!try !dyn)
+  (let* ((d1 (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)"))))
+         (_1 (ws1-assert (equal (xa-ffi-ext-alien-name d1) "c-hypot") "ext alien-name"))
+         (_2 (ws1-assert (equal (xa-ffi-ext-c-sym d1) "hypot") "ext c-sym"))
+         (_3 (ws1-assert (equal (xa-ffi-ext-ret d1) "f64") "ext ret"))
+         (d2 (xa-ffi-parse-export (car (parse-lisp "(export-c \"exact_compute\" my-fn ((a i64) (b u64) (c i32) (d u32) (e f64) (f f32) (g bool) (h c-ptr) (s c-str)) -> void)"))))
+         (_4 (ws1-assert (equal (xa-ffi-exp-c-sym d2) "exact_compute") "exp c-sym"))
+         (_5 (ws1-assert (equal (xa-ffi-exp-alien-fn d2) "my-fn") "exp alien-fn"))
+         (_6 (ws1-assert (equal (xa-ffi-exp-ret d2) "void") "exp ret"))
+         (_7 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c bad-r \"bad_r\" ((x i64)) -> c-str)"))))
+               "c-str is param-only" "extern-c c-str return rejected"))
+         (_8 (ws1-assert-err (lambda () (xa-ffi-parse-export (car (parse-lisp "(export-c \"bad_r\" my-fn ((x i64)) -> c-str)"))))
+               "c-str is param-only" "export-c c-str return rejected"))
+         (_9 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c bad-p \"bad_p\" ((x void)) -> i64)"))))
+               "void is only allowed" "void param rejected"))
+         (_10 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c bad-id \"123bad\" () -> void)"))))
+                "valid C identifier" "invalid C ident leading digit"))
+         (_11 (ws1-assert-err (lambda () (xa-ffi-parse-export (car (parse-lisp "(export-c \"bad-id\" f () -> void)"))))
+                "valid C identifier" "invalid C ident hyphen"))
+         (_12 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c dup \"dup\" ((x i64) (x i64)) -> i64)"))))
+                "duplicate parameter" "duplicate param name"))
+         (_13 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c bad-t \"bad_t\" ((x str)) -> i64)"))))
+                "invalid FFI parameter type" "non-FFI str param rejected"))
+         (_14 (ws1-assert-err (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c __xa_bad \"bad\" () -> void)"))))
+                "cannot start with __xa_" "__xa_ extern name rejected")))
+    t))
+
+;; Group 3: Verify static validation (types, collisions, ABI reg limits, `--lib-prefix`, `--out-elf`, iOS denied caps).
+(def ws1-test-validation () (!try !dyn)
+  (let* ((ok-src
+          (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+          (cat "(extern-c c-hypot2 \"hypot\" ((a f64) (b f64)) -> f64)\n"
+          (cat "(extern-c c-strlen \"strlen\" ((s c-str)) -> i64)\n"
+          (cat "(def my-add ((a i64) (b int)) -> int (+ a b))\n"
+          (cat "(def my-u64 ((a int) (p int)) -> int (+ a p))\n"
+          (cat "(def my-i32 ((a i64) (b int)) -> i64 (+ a b))\n"
+          (cat "(def my-f64 ((x f64) (y f64)) -> f64 (f64+ x y))\n"
+          (cat "(def my-bool ((b bool)) -> bool (not b))\n"
+          (cat "(def my-str ((s str)) -> i64 (len s))\n"
+          (cat "(def my-void ((x i64)) -> i64 x)\n"
+          (cat "(def use-ffi ((s str)) -> i64 !ffi (c-strlen s))\n"
+          (cat "(export-c \"exact_add\" my-add ((a i64) (b i64)) -> i64)\n"
+          (cat "(export-c \"exact_u64\" my-u64 ((a u64) (p c-ptr)) -> c-ptr)\n"
+          (cat "(export-c \"exact_i32\" my-i32 ((a i32) (b u32)) -> i32)\n"
+          (cat "(export-c \"exact_f64\" my-f64 ((x f64) (y f32)) -> f32)\n"
+          (cat "(export-c \"exact_bool\" my-bool ((b bool)) -> bool)\n"
+          (cat "(export-c \"exact_str\" my-str ((s c-str)) -> i64)\n"
+               "(export-c \"exact_void\" my-void ((x i64)) -> void)\n"))))))))))))))))))
+         (m-x64 (ws1-analyze ok-src nil "x86-64-linux" t t "mylib_"))
+         (_1 (ws1-assert (equal (len (car (xa-cmod-ffi m-x64))) 3) "3 extern-c collected"))
+         (_2 (ws1-assert (equal (len (cdr (xa-cmod-ffi m-x64))) 7) "7 export-c collected"))
+         (_3 (ws1-assert (not (null (ws1-analyze ok-src nil "aarch64-apple-darwin" t t "mylib_"))) "darwin lib validates"))
+         ;; Negative: u64 targeting Alien i64 (61-bit) must fail
+         (_4 (ws1-assert-err
+               (lambda () (ws1-analyze "(def f ((x i64)) -> i64 x) (export-c \"ef\" f ((x u64)) -> i64)" nil "x86-64-linux" t t ""))
+               "incompatible with FFI type u64" "u64->i64 rejected"))
+         ;; Negative: c-ptr targeting Alien i64 must fail
+         (_5 (ws1-assert-err
+               (lambda () (ws1-analyze "(def f ((x i64)) -> int x) (export-c \"ef\" f ((x c-ptr)) -> i64)" nil "x86-64-linux" t t ""))
+               "incompatible with FFI type c-ptr" "c-ptr->i64 rejected"))
+         ;; Negative: f64 targeting Alien str must fail
+         (_6 (ws1-assert-err
+               (lambda () (ws1-analyze "(def f ((x str)) -> str x) (export-c \"ef\" f ((x f64)) -> f64)" nil "x86-64-linux" t t ""))
+               "incompatible with FFI type f64" "f64->str rejected"))
+         ;; Negative: undefined target
+         (_7 (ws1-assert-err
+               (lambda () (ws1-analyze "(export-c \"ef\" missing-fn ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
+               "undefined target function" "undefined export-c target"))
+         ;; Negative: generic target
+         (_8 (ws1-assert-err
+               (lambda () (ws1-analyze "(def (gid T) ((x T)) -> T x) (export-c \"ef\" gid ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
+               "cannot be generic" "generic export-c target rejected"))
+         ;; Negative: affine !vec target
+         (_9 (ws1-assert-err
+               (lambda () (ws1-analyze "(def af ((v !vec)) -> !vec v) (export-c \"ef\" af ((x c-ptr)) -> c-ptr)" nil "x86-64-linux" t t ""))
+               "affine !T" "affine !T export-c target rejected"))
+         ;; Negative: arity mismatch
+         (_10 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f ((x i64) (y i64)) -> i64 (+ x y)) (export-c \"ef\" f ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
+                "arity mismatch" "export-c arity mismatch"))
+         ;; Negative: collision with lifecycle export (respecting --lib-prefix)
+         (_11 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f () -> i64 1) (export-c \"p_alien_lib_init\" f () -> i64)" nil "x86-64-linux" t t "p_"))
+                "collides with lifecycle" "collision with prefixed lifecycle"))
+         ;; Negative: collision with reserved main/_start
+         (_12 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f () -> i64 1) (export-c \"main\" f () -> i64)" nil "aarch64-apple-darwin" t t ""))
+                "collides with reserved" "collision with _main on darwin"))
+         ;; Negative: collision between export-c and extern-c
+         (_13 (ws1-assert-err
+                (lambda () (ws1-analyze "(extern-c c-f \"foo\" () -> void) (def f () -> i64 1) (export-c \"foo\" f () -> i64)" nil "x86-64-linux" t t ""))
+                "collides with extern-c" "export/extern collision"))
+         ;; Negative: conflicting extern-c signatures for same C symbol
+         (_14 (ws1-assert-err
+                (lambda () (ws1-analyze "(extern-c f1 \"foo\" ((x i64)) -> i64) (extern-c f2 \"foo\" ((x f64)) -> f64)" nil "x86-64-linux" t t ""))
+                "conflicting extern-c" "conflicting extern-c sigs"))
+         ;; Negative: invalid --lib-prefix
+         (_15 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f () -> i64 1)" nil "x86-64-linux" t t "1bad"))
+                "invalid --lib-prefix" "invalid lib-prefix"))
+         ;; FFI v2 (Phase 3 Track E): up to 16 params on every ABI (stack args past the registers); 17 are rejected
+         (gpr7 "(def f (a b c d e g h) 1) (export-c \"f7\" f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64)")
+         (_16 (ws1-assert (not (null (ws1-analyze gpr7 nil "x86-64-linux" t t ""))) "7 GPR on x86-64 accepted (FFI v2 stack args)"))
+         (_17 (ws1-assert (not (null (ws1-analyze gpr7 nil "aarch64-linux" t t ""))) "7 GPR on aarch64 accepted"))
+         (gpr17 "(def f (a b c d e g h i j k l m n o p q r) 1) (export-c \"f17\" f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64)) -> i64)")
+         (_18 (ws1-assert-err
+                (lambda () (ws1-analyze gpr17 nil "aarch64-linux" t t ""))
+                "too many parameters (17, max 16)" "17 GPR on aarch64 rejected"))
+         (fpr17 "(def f (a b c d e g h i j k l m n o p q r) 1.0) (export-c \"fp17\" f ((a f64) (b f64) (c f64) (d f64) (e f64) (g f64) (h f64) (i f64) (j f64) (k f64) (l f64) (m f64) (n f64) (o f64) (p f64) (q f64) (r f64)) -> f64)")
+         (_19 (ws1-assert-err
+                (lambda () (ws1-analyze fpr17 nil "x86-64-linux" t t ""))
+                "too many parameters (17, max 16)" "17 FPR rejected"))
+         ;; Negative: static --out-elf rejects the C-ABI forms (extern-c, export-c, ffi-callback); since cc610ee1 the
+         ;; PAL-backed !ffi raw-buffer builtins are allowed there (no C ABI involved), so they must now validate.
+         (_20 (ws1-assert-err
+                (lambda () (ws1-analyze "(extern-c c-abs \"labs\" ((x i64)) -> i64)" nil "x86-64-linux" nil nil ""))
+                "--out-obj" "extern-c rejected in static --out-elf"))
+         (_21 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f ((x i64)) -> i64 x) (export-c \"ef\" f ((x i64)) -> i64)" nil "x86-64-linux" nil nil ""))
+                "export-c requires --out-obj" "export-c rejected in static --out-elf"))
+         (_21b (ws1-assert-err
+                 (lambda () (ws1-analyze "(def cb ((x i64)) -> i64 x) (def g () !ffi (ffi-callback cb ((x i64)) -> i64))" nil "x86-64-linux" nil nil ""))
+                 "ffi-callback requires --out-obj" "ffi-callback rejected in static --out-elf"))
+         (_21c (ws1-assert (not (null (ws1-analyze "(def f ((p int)) -> int !ffi (ffi-read-i64 p 0))" nil "x86-64-linux" nil nil "")))
+                 "PAL-backed ffi-* builtins accepted in static --out-elf"))
+         ;; Negative: --caps none rejects extern-c
+         (_22 (ws1-assert-err
+                (lambda () (ws1-analyze "(extern-c c-abs \"labs\" ((x i64)) -> i64)" "none" "x86-64-linux" t nil ""))
+                "requires capability ffi" "extern-c rejected under --caps none"))
+         ;; Negative: target-denied caps on iOS (!exec / !jit)
+         (_23 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f () !exec (sys-exec \"ls\" nil))" nil "aarch64-apple-ios" t t ""))
+                "not supported on target" "iOS denies !exec"))
+         (_24 (ws1-assert-err
+                (lambda () (ws1-analyze "(def f () !jit (xa-jit-call \"1\" nil))" nil "aarch64-apple-ios-sim" t t ""))
+                "not supported on target" "iOS-sim denies !jit")))
+    t))
+
+;; Group 4: Verify AIR lowering of `ffi-*` builtins and `(extern-c ...)` call sites passes `xa-air-verify-mod-opts`.
+(def ws1-test-air-lowering ()
+  (let* ((src
+          (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+          (cat "(extern-c c-strlen \"strlen\" ((s c-str)) -> i64)\n"
+          (cat "(extern-c c-mixed \"mixed\" ((a i32) (b u32) (c u64) (d f32) (e bool) (p c-ptr)) -> i32)\n"
+          (cat "(extern-c c-u32 \"ret_u32\" ((x i64)) -> u32)\n"
+          (cat "(extern-c c-f32 \"ret_f32\" ((x f32)) -> f32)\n"
+          (cat "(extern-c c-bool \"ret_bool\" ((x bool)) -> bool)\n"
+          (cat "(extern-c c-void \"do_void\" ((s c-str)) -> void)\n"
+          (cat "(def test-ffi-ops (p s bs) !ffi\n"
+          (cat "  (let* ((np (ffi-null-ptr))\n"
+          (cat "         (is0 (ffi-ptr-null? np))\n"
+          (cat "         (p2 (ffi-ptr-add p 8))\n"
+          (cat "         (b1 (ffi-read-bytes p2 4))\n"
+          (cat "         (w1 (ffi-write-bytes p2 4 bs))\n"
+          (cat "         (s1 (ffi-read-str p2 4))\n"
+          (cat "         (s2 (ffi-read-cstr p2 64))\n"
+          (cat "         (i1 (ffi-read-i64 p2 0))\n"
+          (cat "         (_w2 (ffi-write-i64 p2 0 i1))\n"
+          (cat "         (f1 (ffi-read-f64 p2 8))\n"
+          (cat "         (_w3 (ffi-write-f64 p2 8 f1))\n"
+          (cat "         (h (c-hypot f1 2.0))\n"
+          (cat "         (sl (c-strlen s))\n"
+          (cat "         (m (c-mixed 1 2 3 1.5 t p2))\n"
+          (cat "         (u (c-u32 sl))\n"
+          (cat "         (fr (c-f32 2.5))\n"
+          (cat "         (bl (c-bool is0))\n"
+          (cat "         (_v (c-void s)))\n"
+               "    (list is0 b1 w1 s1 s2 h sl m u fr bl)))\n")))))))))))))))))))))))))))
+         (forms (parse-lisp src))
+         (lr (xa-air-lower-to-l-mod-forms "ws1_ffi_mod" forms "xa_main"))
+         (_1 (ws1-assert (not (xa-air-err-p lr)) (if (xa-air-err-p lr) (cat "AIR lowering failed: " (str (cdr lr))) "AIR lowering ok")))
+         (lmod (cdr lr))
+         (vr (xa-air-verify-mod-opts lmod t))
+         (_2 (ws1-assert (car vr) (if (car vr) "AIR verify ok" (cat "AIR verify failed: " (str (nth 1 vr))))))
+         (txt (xa-air-print-mod lmod))
+         (_3 (ws1-assert (not (null (string-find txt "call.ext (sym hypot)" 0))) "call.ext hypot emitted"))
+         (_4 (ws1-assert (not (null (string-find txt "call.ext (sym strlen)" 0))) "call.ext strlen emitted"))
+         (_5 (ws1-assert (not (null (string-find txt "rt_ffi_val_to_cstr_buf" 0))) "cstr marshal emitted"))
+         (_6 (ws1-assert (not (null (string-find txt "rt_ffi_cleanup_pop_one" 0))) "cstr cleanup emitted"))
+         (_7 (ws1-assert (not (null (string-find txt "rt_ffi_i64_to_val" 0))) "i64 unmarshal emitted"))
+         (_8 (ws1-assert (not (null (string-find txt "rt_ffi_u64_to_val" 0))) "u64 unmarshal emitted"))
+         (_9 (ws1-assert (not (null (string-find txt "rt_ffi_box_f64" 0))) "f64 unmarshal emitted"))
+         (_10 (ws1-assert (not (null (string-find txt "rt_ffi_bool_to_val" 0))) "bool unmarshal emitted"))
+         (_11 (ws1-assert (not (null (string-find txt "l.cvt.f64.f32" 0))) "f32->f64 widen emitted"))
+         (_12 (ws1-assert (not (null (string-find txt "rt_ffi_read_i64" 0))) "ffi-read-i64 call.rt emitted"))
+         (_13 (ws1-assert (not (null (string-find txt "rt_ffi_write_f64" 0))) "ffi-write-f64 call.rt emitted")))
+    t))
+
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def ws1-tmp-dir () (!io !fs-rw)
+  (let ((d (cat "/tmp/ws1_frontend_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
+;; Group 5: Verify deterministic C99 header emission and write the headers into the per-run directory `dir` for
+;; `gcc`/`g++` compilation.
+(def ws1-test-header-gen (dir) !fs-rw
+  (let* ((decls (xa-ffi-collect-decls
+                  (parse-lisp
+                    (cat "(export-c \"exact_add\" my-add ((a i64) (b u64)) -> i64)\n"
+                    (cat "(export-c \"exact_mix\" my-mix ((x-val i32) (class u32) (f f64) (g f32) (ok bool) (p c-ptr) (s c-str)) -> c-ptr)\n"
+                         "(export-c \"exact_ping\" my-ping () -> void)\n")))))
+         (exps (cdr decls))
+         (h1 (xa-ffi-emit-header exps ""))
+         (h1b (xa-ffi-emit-header exps ""))
+         (h2 (xa-ffi-emit-header exps "exact_"))
+         (_1 (ws1-assert (equal h1 h1b) "header gen is deterministic"))
+         (_2 (ws1-assert (not (null (string-find h1 "#ifndef ALIEN_FFI_EXPORTS_H" 0))) "default guard"))
+         (_3 (ws1-assert (not (null (string-find h2 "#ifndef ALIEN_FFI_EXACT__EXPORTS_H" 0))) "prefixed guard"))
+         (_4 (ws1-assert (not (null (string-find h1 "uint32_t alien_abi_version(void);" 0))) "abi_version proto"))
+         (_5 (ws1-assert (not (null (string-find h2 "int32_t exact_alien_lib_init(void);" 0))) "prefixed lib_init proto"))
+         (_6 (ws1-assert (not (null (string-find h2 "const char *exact_alien_last_error(void);" 0))) "prefixed last_error proto"))
+         (_7 (ws1-assert (not (null (string-find h1 "int64_t exact_add(int64_t a, uint64_t b);" 0))) "exact_add proto"))
+         (_8 (ws1-assert (not (null (string-find h1 "void *exact_mix(int32_t x_val, uint32_t p_class, double f, float g, bool ok, void *p, const char *s);" 0))) "exact_mix proto with sanitized params"))
+         (_9 (ws1-assert (not (null (string-find h1 "void exact_ping(void);" 0))) "0-arg void proto"))
+         (_10 (ws1-assert (not (null (string-find h1 "c-str is param-only in v1" 0))) "doc comment c-str"))
+         (_11 (ws1-assert (not (null (string-find h1 "Undefined Behavior" 0))) "doc comment UB"))
+         (_12 (ws1-assert (not (null (string-find h1 "dlclose()" 0))) "doc comment dlclose"))
+         (_w1 (write-file (cat dir "/ws1_hdr_default.h") h1))
+         (_w2 (write-file (cat dir "/ws1_hdr_pfx.h") h2)))
+    t))
+
+;; Entry point executing all WS-1 frontend, validation, AIR lowering, and C99 header tests.
+(def xa-ws1-run-tests () (!io !fs-rw !try !dyn)
+  (let* ((_1 (ws1-test-caps))
+         (_2 (ws1-test-parsing))
+         (_3 (ws1-test-validation))
+         (_4 (ws1-test-air-lowering))
+         (_5 (ws1-test-header-gen (ws1-tmp-dir))))
+    (print "WS-1 ALL TESTS PASSED!")
+    0))

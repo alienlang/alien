@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method bump of trait pos may not name a parameter result

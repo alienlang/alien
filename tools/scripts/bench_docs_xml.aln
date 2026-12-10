@@ -1,0 +1,914 @@
+;;; tools/scripts/bench_docs_xml.aln -- Pure Alien XML parser and SVG bounds validator for update-bench-docs
+
+(module bench_docs_xml
+  (export validate-svg)
+  (import str :as s)
+  (import bench_docs_common)
+
+  ;; ===========================================================================
+  ;; Pure Alien XML Parser & SVG Bounds Validator
+  ;; ===========================================================================
+
+  ;; Tests whether byte b is XML 1.0 whitespace (SP, TAB, LF, CR only; excludes VT and FF).
+  (def- xml-ws-p (b)
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Tests whether all bytes in txt[i..n) are strict XML 1.0 whitespace using SIMD bytes-skip-ws.
+  (def- xml-blank-p (txt)
+    (fx>= (bytes-skip-ws txt 0) (len txt)))
+
+  ;; Scans txt[i..n) for the first illegal XML 1.0 control byte using 4-byte SWAR fast-skip, returning offset or -1.
+  (def- find-xml-illegal-byte (txt i n)
+    (cond
+      ((fx>= i n) -1)
+      ((and (fx<= (fx+ i 4) n)
+            (let ((w (bytes-u32-at txt i)))
+              (fx= (fxand (fx+ (fxand (fxshr w 5) 117901063) 2139062143) 2155905152) 2155905152)))
+       (find-xml-illegal-byte txt (fx+ i 4) n))
+      (t
+       (let ((b (byte txt i)))
+         (if (and (fx< b 32) (not (fx= b 9)) (not (fx= b 10)) (not (fx= b 13)))
+           i
+           (find-xml-illegal-byte txt (fx+ i 1) n))))))
+
+  ;; Tests whether a Unicode codepoint is legal under XML 1.0 Char production (excluding controls/surrogates/nonchars).
+  (def- xml-valid-cp-p (cp)
+    (or (fx= cp 9)
+        (fx= cp 10)
+        (fx= cp 13)
+        (and (fx>= cp 32) (fx<= cp 55295))
+        (and (fx>= cp 57344) (fx<= cp 65533))
+        (and (fx>= cp 65536) (fx<= cp 1114111))))
+
+  ;; Lowercases ASCII letters in s[i..n) into a reversed byte accumulator.
+  (def- ascii-lower-str-loop (s i n acc)
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (ascii-lower-str-loop s (fx+ i 1) n (cons (bytes-byte (ascii-lower-byte (byte s i))) acc))))
+
+  ;; Returns an ASCII-lowercased copy of string s for XML declaration target checks.
+  (def- ascii-lower-str (s)
+    (ascii-lower-str-loop s 0 (len s) nil))
+
+  ;; Tests whether byte b is valid as the first byte of an XML name ([A-Za-z_]).
+  (def- xml-name-start-p (b)
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; Advances index i across XML name continuation bytes ([A-Za-z0-9_.:-]) in txt[i..n) with inlined range checks.
+  (def- scan-xml-name (txt i n)
+    (if (fx>= i n)
+      i
+      (let ((b (byte txt i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (fx= b 45)
+                (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 95)
+                (fx= b 58)
+                (fx= b 46))
+          (scan-xml-name txt (fx+ i 1) n)
+          i))))
+
+  ;; Validates that an XML QName has at most one colon with valid non-empty prefix and local name.
+  (def- xml-qname-valid-p (name)
+    (let ((n (len name))
+          (c (bytes-find-byte name 0 58)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx< c 0) t)
+        ((or (fx= c 0) (fx= (fx+ c 1) n)) nil)
+        ((fx>= (bytes-find-byte name (fx+ c 1) 58) 0) nil)
+        (t (xml-name-start-p (byte name (fx+ c 1)))))))
+
+  ;; Returns the namespace prefix before ':' in a valid QName, or nil if unprefixed.
+  (def- xml-prefix-of (name)
+    (let ((c (bytes-find-byte name 0 58)))
+      (if (fx< c 0) nil (sub name 0 c))))
+
+  ;; Strips any XML namespace prefix before ':' to obtain an element's local tag name.
+  (def- xml-local-name (tag)
+    (let ((c (bytes-find-byte tag 0 58)))
+      (if (fx< c 0) tag (sub tag (fx+ c 1) (len tag)))))
+
+  ;; Collects xmlns:<prefix> declarations from element attributes into the active namespace map.
+  (def- collect-xmlns-prefixes (ks ns)
+    (if (null ks)
+      ns
+      (let ((k (car ks)))
+        (if (and (s/starts-with k "xmlns:") (xml-qname-valid-p k))
+          (collect-xmlns-prefixes (cdr ks) (put ns (sub k 6 (len k)) t))
+          (collect-xmlns-prefixes (cdr ks) ns)))))
+
+  ;; Verifies every attribute name is a valid QName whose prefix (if any) is bound in ns.
+  (def- validate-attr-qnames (ks ns)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (not (xml-qname-valid-p k))
+          (cons 'err (cat "invalid XML attribute QName '" k "'"))
+          (let ((pfx (xml-prefix-of k)))
+            (if (and (not (null pfx)) (not (has ns pfx)))
+              (cons 'err (cat "unbound XML namespace prefix '" pfx "' on attribute '" k "'"))
+              (validate-attr-qnames (cdr ks) ns)))))))
+
+  ;; Encodes a valid Unicode scalar codepoint (0..0x10FFFF, non-surrogate) into UTF-8 bytes.
+  (def- encode-utf8-cp (cp)
+    (cond
+      ((fx<= cp 127) (bytes-byte cp))
+      ((fx<= cp 2047)
+       (bytes-concat
+         (list (bytes-byte (fxor 192 (fxshr cp 6)))
+               (bytes-byte (fxor 128 (fxand cp 63))))))
+      ((fx<= cp 65535)
+       (bytes-concat
+         (list (bytes-byte (fxor 224 (fxshr cp 12)))
+               (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+               (bytes-byte (fxor 128 (fxand cp 63))))))
+      (t
+       (bytes-concat
+         (list (bytes-byte (fxor 240 (fxshr cp 18)))
+               (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+               (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+               (bytes-byte (fxor 128 (fxand cp 63))))))))
+
+  ;; Decodes one ASCII hex digit byte to 0..15, or -1 if invalid.
+  (def- xml-hex-val (b)
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Parses a hexadecimal string into a non-negative integer, or -1 if invalid or oversized.
+  (def- parse-hex-cp-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((d (xml-hex-val (byte txt i))))
+        (if (or (fx< d 0) (fx> acc 1114111))
+          -1
+          (parse-hex-cp-loop txt (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+  ;; Parses a decimal string into a non-negative integer (allowing leading zeros), or -1 if invalid or oversized.
+  (def- parse-dec-cp-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte txt i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 1114111))
+          -1
+          (parse-dec-cp-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Decodes an XML entity starting at '&' (index i), enforcing XML 1.0 Char and lowercase &#x rules.
+  (def- decode-xml-entity (txt i n)
+    (let ((semi (bytes-find-byte txt (fx+ i 1) 59)))
+      (if (fx< semi 0)
+        (cons 'err (cat "unterminated XML entity at offset " (str i)))
+        (let ((body (sub txt (fx+ i 1) semi))
+              (nxt (fx+ semi 1)))
+          (cond
+            ((equal body "amp") (cons 'ok (cons "&" nxt)))
+            ((equal body "lt") (cons 'ok (cons "<" nxt)))
+            ((equal body "gt") (cons 'ok (cons ">" nxt)))
+            ((equal body "quot") (cons 'ok (cons "\"" nxt)))
+            ((equal body "apos") (cons 'ok (cons "'" nxt)))
+            ((and (fx>= (len body) 2) (fx= (byte body 0) 35))
+             (let ((cp (if (and (fx>= (len body) 3) (fx= (byte body 1) 120))
+                         (parse-hex-cp-loop body 2 (len body) 0)
+                         (parse-dec-cp-loop body 1 (len body) 0))))
+               (if (and (fx>= cp 0) (xml-valid-cp-p cp))
+                 (cons 'ok (cons (encode-utf8-cp cp) nxt))
+                 (cons 'err (cat "invalid XML numeric character reference at offset " (str i))))))
+            (t (cons 'err (cat "unknown XML entity &" body "; at offset " (str i)))))))))
+
+  ;; Scans quoted XML attribute text until closing quote byte q, decoding entities and rejecting '<'.
+  (def- scan-xml-attr-val (txt i n q seg acc)
+    (if (fx>= i n)
+      (cons 'err "unterminated XML attribute value")
+      (let ((b (byte txt i)))
+        (cond
+          ((fx= b q)
+           (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+             (cons 'ok (cons (bytes-concat (reverse acc2)) (fx+ i 1)))))
+          ((fx= b 60)
+           (cons 'err (cat "unescaped '<' inside XML attribute at offset " (str i))))
+          ((fx= b 38)
+           (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc))
+                 (er (decode-xml-entity txt i n)))
+             (if (not (eq (car er) 'ok))
+               er
+               (let ((dec (car (cdr er)))
+                     (nxt (cdr (cdr er))))
+                 (scan-xml-attr-val txt nxt n q nxt (cons dec acc2))))))
+          (t (scan-xml-attr-val txt (fx+ i 1) n q seg acc))))))
+
+  ;; Scans XML character data until '<' or EOF, decoding entities and rejecting stray '&' and ']]>'.
+  (def- scan-xml-text (txt i n seg acc)
+    (if (fx>= i n)
+      (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+        (cons 'ok (cons (bytes-concat (reverse acc2)) i)))
+      (let ((b (byte txt i)))
+        (cond
+          ((fx= b 60)
+           (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+             (cons 'ok (cons (bytes-concat (reverse acc2)) i))))
+          ((and (fx= b 93) (fx<= (fx+ i 3) n) (string-eq-at txt i "]]>"))
+           (cons 'err (cat "forbidden ']]>' in XML character data at offset " (str i))))
+          ((fx= b 38)
+           (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc))
+                 (er (decode-xml-entity txt i n)))
+             (if (not (eq (car er) 'ok))
+               er
+               (let ((dec (car (cdr er)))
+                     (nxt (cdr (cdr er))))
+                 (scan-xml-text txt nxt n nxt (cons dec acc2))))))
+          (t (scan-xml-text txt (fx+ i 1) n seg acc))))))
+
+  ;; Scans quoted XML attribute text using SIMD quote jump when free of '&' and '<', falling back to entity decoding.
+  (def- scan-xml-attr-val-fast (txt i n q next-amp)
+    (let ((qend (bytes-find-byte txt i q)))
+      (if (fx< qend 0)
+        (cons 'err "unterminated XML attribute value")
+        (let* ((lt (bytes-find-byte txt i 60))
+               (amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38))))
+          (if (and (or (fx< lt 0) (fx>= lt qend))
+                   (or (fx< amp1 0) (fx>= amp1 qend)))
+            (cons 'ok (vec (sub txt i qend) (fx+ qend 1) amp1))
+            (let ((vr (scan-xml-attr-val txt i n q i nil)))
+              (if (not (eq (car vr) 'ok))
+                vr
+                (let* ((nxt (cdr (cdr vr)))
+                       (amp2 (if (or (fx< amp1 0) (fx>= amp1 nxt)) amp1 (bytes-find-byte txt nxt 38))))
+                  (cons 'ok (vec (car (cdr vr)) nxt amp2))))))))))
+
+  ;; Scans XML character data using SIMD '<' jump when free of '&' and ']', falling back to entity/']]>' decoding.
+  (def- scan-xml-text-fast (txt i n next-amp next-rb)
+    (let* ((lt (bytes-find-byte txt i 60))
+           (end (if (fx< lt 0) n lt))
+           (amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38)))
+           (rb1 (if (or (fx< next-rb 0) (fx>= next-rb i)) next-rb (bytes-find-byte txt i 93))))
+      (if (and (or (fx< amp1 0) (fx>= amp1 end))
+               (or (fx< rb1 0) (fx>= rb1 end)))
+        (cons 'ok (vec (sub txt i end) end amp1 rb1))
+        (let ((tr (scan-xml-text txt i n i nil)))
+          (if (not (eq (car tr) 'ok))
+            tr
+            (let* ((nxt (cdr (cdr tr)))
+                   (amp2 (if (or (fx< amp1 0) (fx>= amp1 nxt)) amp1 (bytes-find-byte txt nxt 38)))
+                   (rb2 (if (or (fx< rb1 0) (fx>= rb1 nxt)) rb1 (bytes-find-byte txt nxt 93))))
+              (cons 'ok (vec (car (cdr tr)) nxt amp2 rb2))))))))
+
+  ;; Parses zero or more XML attributes up to '>' or '/>', tracking colon presence and cached '&' offset.
+  (def- parse-xml-attrs-loop (txt i n need-ws attrs has-colon next-amp)
+    (let* ((p0 (bytes-skip-ws txt i))
+           (p (if (fx> p0 n) n p0))
+           (had-ws (fx> p i)))
+      (cond
+        ((fx>= p n) (cons 'err "unterminated XML start tag"))
+        ((and (fx= (byte txt p) 47) (fx< (fx+ p 1) n) (fx= (byte txt (fx+ p 1)) 62))
+         (cons 'ok (vec t attrs (fx+ p 2) has-colon next-amp)))
+        ((fx= (byte txt p) 62)
+         (cons 'ok (vec nil attrs (fx+ p 1) has-colon next-amp)))
+        ((and need-ws (not had-ws))
+         (cons 'err (cat "missing whitespace before XML attribute at offset " (str p))))
+        ((not (xml-name-start-p (byte txt p)))
+         (cons 'err (cat "invalid XML attribute name at offset " (str p))))
+        (t
+         (let* ((aend (scan-xml-name txt (fx+ p 1) n))
+                (aname (sub txt p aend))
+                (p10 (bytes-skip-ws txt aend))
+                (p1 (if (fx> p10 n) n p10)))
+           (cond
+             ((has attrs aname)
+              (cons 'err (cat "duplicate XML attribute '" aname "' at offset " (str p))))
+             ((or (fx>= p1 n) (not (fx= (byte txt p1) 61)))
+              (cons 'err (cat "expected '=' after XML attribute '" aname "' at offset " (str p1))))
+             (t
+              (let* ((p20 (bytes-skip-ws txt (fx+ p1 1)))
+                     (p2 (if (fx> p20 n) n p20)))
+                (if (or (fx>= p2 n) (and (not (fx= (byte txt p2) 34)) (not (fx= (byte txt p2) 39))))
+                  (cons 'err (cat "expected quoted value for XML attribute '" aname "' at offset " (str p2)))
+                  (let ((vr (scan-xml-attr-val-fast txt (fx+ p2 1) n (byte txt p2) next-amp)))
+                    (if (not (eq (car vr) 'ok))
+                      vr
+                      (let* ((vv (cdr vr))
+                             (aval (at vv 0))
+                             (nxt (at vv 1))
+                             (amp2 (at vv 2))
+                             (hc2 (or has-colon (fx>= (bytes-find-byte aname 0 58) 0))))
+                        (parse-xml-attrs-loop txt nxt n t (put attrs aname aval) hc2 amp2)))))))))))))
+
+  ;; Parses and validates an XML processing instruction starting at i, returning (ok . next-i) or (err . msg).
+  (def- parse-xml-pi-step (txt i n)
+    (let ((pend (string-find txt "?>" (fx+ i 2))))
+      (if (fx< pend 0)
+        (cons 'err "unterminated XML processing instruction")
+        (let ((t0 (fx+ i 2)))
+          (if (or (fx>= t0 pend) (not (xml-name-start-p (byte txt t0))))
+            (cons 'err (cat "invalid XML processing instruction target at offset " (str i)))
+            (let* ((tend (scan-xml-name txt (fx+ t0 1) pend))
+                   (target (sub txt t0 tend))
+                   (low-target (ascii-lower-str target)))
+              (cond
+                ((fx>= (bytes-find-byte target 0 58) 0)
+                 (cons 'err (cat "colon not allowed in PI target '" target "'")))
+                ((and (fx< tend pend) (not (xml-ws-p (byte txt tend))))
+                 (cons 'err (cat "invalid XML processing instruction target at offset " (str i))))
+                ((and (equal low-target "xml")
+                      (or (not (fx= i 0)) (not (equal target "xml"))))
+                 (cons 'err (cat "invalid or misplaced XML declaration at offset " (str i))))
+                (t (cons 'ok (fx+ pend 2))))))))))
+
+  ;; Parses an XML closing tag starting at i, returning (ok . #(next-i stack2 texts2)) or (err . msg).
+  (def- parse-xml-close-step (txt i n stack texts)
+    (let ((tstart (fx+ i 2)))
+      (if (or (fx>= tstart n) (not (xml-name-start-p (byte txt tstart))))
+        (cons 'err (cat "invalid XML closing tag at offset " (str i)))
+        (let* ((tend (scan-xml-name txt (fx+ tstart 1) n))
+               (tname (sub txt tstart tend))
+               (p10 (bytes-skip-ws txt tend))
+               (p1 (if (fx> p10 n) n p10)))
+          (cond
+            ((not (xml-qname-valid-p tname))
+             (cons 'err (cat "invalid XML closing QName </" tname ">")))
+            ((or (fx>= p1 n) (not (fx= (byte txt p1) 62)))
+             (cons 'err (cat "expected '>' in closing tag </" tname ">")))
+            ((null stack)
+             (cons 'err (cat "unexpected closing tag </" tname ">")))
+            ((not (equal (at (car stack) 0) tname))
+             (cons 'err (cat "mismatched closing tag </" tname ">, expected </"
+                             (at (car stack) 0) ">")))
+            (t
+             (let* ((frame (car stack))
+                    (rest-stk (cdr stack))
+                    (fattrs (at frame 1))
+                    (ftxt (bytes-concat (reverse (at frame 2))))
+                    (lname (xml-local-name tname))
+                    (texts2 (if (equal lname "text")
+                              (cons (vec fattrs ftxt) texts)
+                              texts))
+                    (stk2 (if (and (not (null rest-stk)) (fx> (len ftxt) 0))
+                            (let ((pf (car rest-stk)))
+                              (cons (vec (at pf 0) (at pf 1) (cons ftxt (at pf 2)) (at pf 3))
+                                    (cdr rest-stk)))
+                            rest-stk)))
+               (cons 'ok (vec (fx+ p1 1) stk2 texts2)))))))))
+
+  ;; Parses an XML opening or self-closing tag at i, returning (ok . #(next-i stack2 rtag2 rattrs2 texts2 rects2 amp2)) or (err . msg).
+  (def- parse-xml-open-step (txt i n stack root-tag root-attrs texts rects next-amp)
+    (let ((tstart (fx+ i 1)))
+      (cond
+        ((and (null stack) (not (null root-tag)))
+         (cons 'err (cat "multiple root XML elements at offset " (str i))))
+        ((or (fx>= tstart n) (not (xml-name-start-p (byte txt tstart))))
+         (cons 'err (cat "invalid XML tag name at offset " (str i))))
+        (t
+         (let* ((tend (scan-xml-name txt (fx+ tstart 1) n))
+                (tname (sub txt tstart tend)))
+           (if (not (xml-qname-valid-p tname))
+             (cons 'err (cat "invalid XML tag QName <" tname ">"))
+             (let ((ar (parse-xml-attrs-loop txt tend n t (map) nil next-amp)))
+               (if (not (eq (car ar) 'ok))
+                 ar
+                 (let* ((av (cdr ar))
+                        (self-close (at av 0))
+                        (attrs (at av 1))
+                        (nxt (at av 2))
+                        (has-colon (at av 3))
+                        (amp2 (at av 4))
+                        (cur-ns (if (null stack)
+                                  (put (put (map) "xml" t) "xmlns" t)
+                                  (at (car stack) 3)))
+                        (ns2 (if has-colon (collect-xmlns-prefixes (map-keys attrs) cur-ns) cur-ns))
+                        (aq-r (if has-colon (validate-attr-qnames (map-keys attrs) ns2) (cons 'ok t)))
+                        (tpfx (xml-prefix-of tname)))
+                   (cond
+                     ((not (eq (car aq-r) 'ok)) aq-r)
+                     ((and (not (null tpfx))
+                           (or (equal tpfx "xmlns") (not (has ns2 tpfx))))
+                      (cons 'err (cat "unbound XML namespace prefix '" tpfx "' on <" tname ">")))
+                     (t
+                      (let* ((rtag2 (if (null root-tag) tname root-tag))
+                             (rattrs2 (if (null root-tag) attrs root-attrs))
+                             (lname (xml-local-name tname))
+                             (rects2 (if (equal lname "rect") (cons attrs rects) rects)))
+                        (if self-close
+                          (let ((texts2 (if (equal lname "text")
+                                          (cons (vec attrs "") texts)
+                                          texts)))
+                            (cons 'ok (vec nxt stack rtag2 rattrs2 texts2 rects2 amp2)))
+                          (cons 'ok (vec nxt (cons (vec tname attrs nil ns2) stack)
+                                         rtag2 rattrs2 texts rects2 amp2)))))))))))))))
+
+  ;; Tail-recursively parses an XML document, checking nesting, namespaces, CDATA/comments/PIs, and collecting nodes.
+  (def- parse-xml-loop (txt i n stack root-tag root-attrs texts rects next-amp next-rb)
+    (cond
+      ((fx>= i n)
+       (cond
+         ((not (null stack))
+          (cons 'err (cat "unclosed XML tag <" (at (car stack) 0) ">")))
+         ((null root-tag)
+          (cons 'err "empty XML document"))
+         (t
+          (cons 'ok (vec root-tag root-attrs (reverse texts) (reverse rects))))))
+      ((fx= (byte txt i) 60)
+       (cond
+         ((and (fx<= (fx+ i 4) n) (string-eq-at txt i "<!--"))
+          (let ((cend (string-find txt "-->" (fx+ i 4))))
+            (if (fx< cend 0)
+              (cons 'err "unterminated XML comment")
+              (let ((cbody (sub txt (fx+ i 4) cend)))
+                (if (or (s/contains cbody "--") (s/ends-with cbody "-"))
+                  (cons 'err (cat "invalid '--' inside XML comment at offset " (str i)))
+                  (parse-xml-loop txt (fx+ cend 3) n stack root-tag root-attrs texts rects next-amp next-rb))))))
+         ((and (fx<= (fx+ i 9) n) (string-eq-at txt i "<![CDATA["))
+          (if (null stack)
+            (cons 'err (cat "CDATA section outside XML root at offset " (str i)))
+            (let ((cdend (string-find txt "]]>" (fx+ i 9))))
+              (if (fx< cdend 0)
+                (cons 'err "unterminated XML CDATA section")
+                (let* ((chunk (sub txt (fx+ i 9) cdend))
+                       (top (car stack))
+                       (top2 (vec (at top 0) (at top 1)
+                                  (if (fx> (len chunk) 0) (cons chunk (at top 2)) (at top 2))
+                                  (at top 3))))
+                  (parse-xml-loop txt (fx+ cdend 3) n (cons top2 (cdr stack))
+                    root-tag root-attrs texts rects next-amp next-rb))))))
+         ((and (fx<= (fx+ i 2) n) (string-eq-at txt i "<?"))
+          (let ((pr (parse-xml-pi-step txt i n)))
+            (if (not (eq (car pr) 'ok))
+              pr
+              (parse-xml-loop txt (cdr pr) n stack root-tag root-attrs texts rects next-amp next-rb))))
+         ((and (fx< (fx+ i 1) n) (fx= (byte txt (fx+ i 1)) 47))
+          (let ((cr (parse-xml-close-step txt i n stack texts)))
+            (if (not (eq (car cr) 'ok))
+              cr
+              (let ((cv (cdr cr)))
+                (parse-xml-loop txt (at cv 0) n (at cv 1) root-tag root-attrs (at cv 2) rects next-amp next-rb)))))
+         (t
+          (let ((orr (parse-xml-open-step txt i n stack root-tag root-attrs texts rects next-amp)))
+            (if (not (eq (car orr) 'ok))
+              orr
+              (let ((ov (cdr orr)))
+                (parse-xml-loop txt (at ov 0) n (at ov 1) (at ov 2) (at ov 3)
+                  (at ov 4) (at ov 5) (at ov 6) next-rb)))))))
+      (t
+       (let ((tr (scan-xml-text-fast txt i n next-amp next-rb)))
+         (if (not (eq (car tr) 'ok))
+           tr
+           (let* ((tv (cdr tr))
+                  (chunk (at tv 0))
+                  (nxt (at tv 1))
+                  (amp2 (at tv 2))
+                  (rb2 (at tv 3)))
+             (if (null stack)
+               (if (xml-blank-p chunk)
+                 (parse-xml-loop txt nxt n stack root-tag root-attrs texts rects amp2 rb2)
+                 (cons 'err (cat "stray text outside XML root at offset " (str i))))
+               (let* ((top (car stack))
+                      (top2 (vec (at top 0) (at top 1)
+                                 (if (fx> (len chunk) 0) (cons chunk (at top 2)) (at top 2))
+                                 (at top 3))))
+                 (parse-xml-loop txt nxt n (cons top2 (cdr stack))
+                   root-tag root-attrs texts rects amp2 rb2)))))))))
+
+  ;; Validates optional float exponent suffix [eE][+-]?digits reaching end of string.
+  (def- valid-xml-f64-exp-p (raw i n)
+    (if (fx>= i n)
+      t
+      (let ((b (byte raw i)))
+        (if (or (fx= b 101) (fx= b 69))
+          (let* ((p1 (fx+ i 1))
+                 (p2 (if (and (fx< p1 n)
+                              (or (fx= (byte raw p1) 43) (fx= (byte raw p1) 45)))
+                       (fx+ p1 1)
+                       p1)))
+            (and (fx< p2 n)
+                 (ascii-digit-p (byte raw p2))
+                 (fx= (scan-digits raw (fx+ p2 1) n) n)))
+          nil))))
+
+  ;; Strictly parses an XML numeric attribute string into a finite f64 or returns (err . msg).
+  (def- parse-xml-f64 (raw label)
+    (let* ((rn (len raw))
+           (tr (if (and (fx> rn 0)
+                        (fx> (byte raw 0) 32)
+                        (fx> (byte raw (fx- rn 1)) 32))
+                 raw
+                 (s/trim raw)))
+           (n (len tr)))
+      (if (fx= n 0)
+        (cons 'err (cat "invalid float for " label ": " raw))
+        (let* ((b0 (byte tr 0))
+               (p0 (if (or (fx= b0 43) (fx= b0 45)) 1 0))
+               (ok-syntax
+                 (if (fx>= p0 n)
+                   nil
+                   (let ((c (byte tr p0)))
+                     (cond
+                       ((and (fx>= c 48) (fx<= c 57))
+                        (let ((p1 (scan-digits tr (fx+ p0 1) n)))
+                          (cond
+                            ((fx>= p1 n) t)
+                            ((fx= (byte tr p1) 46)
+                             (let ((pf (fx+ p1 1)))
+                               (if (and (fx< pf n) (let ((bf (byte tr pf))) (and (fx>= bf 48) (fx<= bf 57))))
+                                 (let ((p2 (scan-digits tr (fx+ pf 1) n)))
+                                   (or (fx>= p2 n) (valid-xml-f64-exp-p tr p2 n)))
+                                 nil)))
+                            (t (valid-xml-f64-exp-p tr p1 n)))))
+                       ((fx= c 46)
+                        (let ((pf (fx+ p0 1)))
+                          (and (fx< pf n)
+                               (let ((bf (byte tr pf))) (and (fx>= bf 48) (fx<= bf 57)))
+                               (let ((p2 (scan-digits tr (fx+ pf 1) n)))
+                                 (or (fx>= p2 n) (valid-xml-f64-exp-p tr p2 n))))))
+                       (t nil))))))
+          (if (not ok-syntax)
+            (cons 'err (cat "invalid float for " label ": " raw))
+            (let ((fv (f64 tr)))
+              (if (f64-finite-p fv)
+                (cons 'ok fv)
+                (cons 'err (cat "non-finite float for " label ": " raw)))))))))
+
+  ;; Parses a whitespace-separated list of strings into finite f64 values.
+  (def- parse-f64-list (parts label acc)
+    (if (null parts)
+      (cons 'ok (reverse acc))
+      (let ((r (parse-xml-f64 (car parts) label)))
+        (if (not (eq (car r) 'ok))
+          r
+          (parse-f64-list (cdr parts) label (cons (cdr r) acc))))))
+
+  ;; Validates every parsed <text> element's coordinates and estimated width against the SVG viewBox.
+  (def- validate-svg-texts (texts name vx vy vw vh)
+    (if (null texts)
+      (cons 'ok t)
+      (let* ((item (car texts))
+             (attrs (at item 0))
+             (txt (at item 1))
+             (rx (parse-xml-f64 (if (has attrs "x") (get attrs "x") "0") (cat name " text x")))
+             (ry (parse-xml-f64 (if (has attrs "y") (get attrs "y") "0") (cat name " text y")))
+             (rfs (parse-xml-f64 (if (has attrs "font-size") (get attrs "font-size") "11")
+                    (cat name " text font-size"))))
+        (cond
+          ((not (eq (car rx) 'ok)) rx)
+          ((not (eq (car ry) 'ok)) ry)
+          ((not (eq (car rfs) 'ok)) rfs)
+          (t
+           (let* ((x (cdr rx))
+                  (y (cdr ry))
+                  (fs (cdr rfs))
+                  (mobile-scale (if (f64> vw 358.0) (f64/ 358.0 vw) 1.0))
+                  (eff-px (f64* fs mobile-scale))
+                  (anchor (if (has attrs "text-anchor") (get attrs "text-anchor") "start"))
+                  (est-w (f64* (f64 (utf8-char-len txt)) (f64* fs 0.56)))
+                  (x-max (f64+ vx vw))
+                  (y-max (f64+ vy vh)))
+             (cond
+               ((f64-le fs 0.0)
+                (cons 'err (cat name ": non-positive text font-size " (f64->str fs) " for " txt)))
+               ((and (f64-le vw 560.0) (f64< eff-px 11.5))
+                (cons 'err (cat name ": mobile SVG effective_px " (fmt1 eff-px)
+                                " < 11.5 (font-size=" (f64->str fs) ", viewBox_width=" (f64->str vw)
+                                ") for " txt)))
+               ((or (f64< x vx) (f64> x x-max))
+                (cons 'err (cat name ": text x=" (f64->str x) " out of bounds [0, "
+                                (f64->str vw) "] for " txt)))
+               ((or (f64< y vy) (f64> y y-max))
+                (cons 'err (cat name ": text y=" (f64->str y) " out of bounds [0, "
+                                (f64->str vh) "] for " txt)))
+               ((and (equal anchor "start") (f64> (f64+ x est-w) (f64+ x-max 8.0)))
+                (cons 'err (cat name ": start-anchored text may clip right edge (x="
+                                (f64->str x) ", est_w=" (fmt1 est-w) ", W=" (f64->str vw)
+                                "): " txt)))
+               ((and (equal anchor "end") (f64< (f64- x est-w) (f64- vx 8.0)))
+                (cons 'err (cat name ": end-anchored text may clip left edge (x="
+                                (f64->str x) ", est_w=" (fmt1 est-w) "): " txt)))
+               ((and (equal anchor "middle")
+                     (or (f64< (f64- x (f64/ est-w 2.0)) (f64- vx 8.0))
+                         (f64> (f64+ x (f64/ est-w 2.0)) (f64+ x-max 8.0))))
+                (cons 'err (cat name ": middle-anchored text may clip edge (x="
+                                (f64->str x) ", est_w=" (fmt1 est-w) ", W=" (f64->str vw)
+                                "): " txt)))
+               (t (validate-svg-texts (cdr texts) name vx vy vw vh)))))))))
+
+  ;; Validates every parsed <rect> element's dimensions and bounds against the SVG viewBox.
+  (def- validate-svg-rects (rects name vx vy vw vh)
+    (if (null rects)
+      (cons 'ok t)
+      (let* ((attrs (car rects))
+             (rrx (parse-xml-f64 (if (has attrs "x") (get attrs "x") "0") (cat name " rect x")))
+             (rry (parse-xml-f64 (if (has attrs "y") (get attrs "y") "0") (cat name " rect y")))
+             (rrw (parse-xml-f64 (if (has attrs "width") (get attrs "width") "0") (cat name " rect width")))
+             (rrh (parse-xml-f64 (if (has attrs "height") (get attrs "height") "0") (cat name " rect height"))))
+        (cond
+          ((not (eq (car rrx) 'ok)) rrx)
+          ((not (eq (car rry) 'ok)) rry)
+          ((not (eq (car rrw) 'ok)) rrw)
+          ((not (eq (car rrh) 'ok)) rrh)
+          (t
+           (let ((rx (cdr rrx))
+                 (ry (cdr rry))
+                 (rw (cdr rrw))
+                 (rh (cdr rrh)))
+             (cond
+               ((or (f64< rw 0.0) (f64< rh 0.0))
+                (cons 'err (cat name ": negative rect dimension ("
+                                (f64->str rw) ", " (f64->str rh) ")")))
+               ((or (f64< rx (f64- vx 1.0))
+                    (f64< ry (f64- vy 1.0))
+                    (f64> (f64+ rx rw) (f64+ (f64+ vx vw) 1.0))
+                    (f64> (f64+ ry rh) (f64+ (f64+ vy vh) 1.0)))
+                (cons 'err (cat name ": rect (" (f64->str rx) "," (f64->str ry) ","
+                                (f64->str rw) "," (f64->str rh) ") outside viewBox ("
+                                (f64->str vx) "," (f64->str vy) ","
+                                (f64->str vw) "," (f64->str vh) ")")))
+               (t (validate-svg-rects (cdr rects) name vx vy vw vh)))))))))
+
+  ;; Decodes one XML/HTML entity at '&' offset i in txt[0..n), returning (decoded . next-i) or nil.
+  (def- svg-decode-entity-at (txt i n)
+    (let ((semi (bytes-find-byte txt (fx+ i 1) 59)))
+      (if (fx<= semi (fx+ i 1))
+        nil
+        (let* ((b0 (fx+ i 1))
+               (blen (fx- semi b0))
+               (nxt (fx+ semi 1)))
+          (cond
+            ((and (fx>= blen 2) (fx= (byte txt b0) 35))
+             (let* ((c1 (byte txt (fx+ b0 1)))
+                    (is-hex (or (fx= c1 120) (fx= c1 88)))
+                    (cp (if is-hex
+                          (if (fx>= blen 3) (parse-hex-cp-loop txt (fx+ b0 2) semi 0) -1)
+                          (parse-dec-cp-loop txt (fx+ b0 1) semi 0))))
+               (if (and (fx>= cp 0) (xml-valid-cp-p cp))
+                 (cons (encode-utf8-cp cp) nxt)
+                 nil)))
+            ((fx<= blen 5)
+             (let ((lbody (ascii-lower-str (sub txt b0 semi))))
+               (cond
+                 ((equal lbody "mdash") (cons (u-mdash) nxt))
+                 ((equal lbody "amp") (cons "&" nxt))
+                 ((equal lbody "lt") (cons "<" nxt))
+                 ((equal lbody "gt") (cons ">" nxt))
+                 ((equal lbody "quot") (cons "\"" nxt))
+                 ((equal lbody "apos") (cons "'" nxt))
+                 (t nil))))
+            (t nil))))))
+
+  ;; Decodes numeric and standard entities across raw SVG text via SIMD '&' jumping.
+  (def- svg-decode-all-entities-loop (txt i n seg acc)
+    (let ((amp (if (fx< i n) (bytes-find-byte txt i 38) -1)))
+      (if (fx< amp 0)
+        (if (fx= seg 0)
+          txt
+          (bytes-concat (reverse (if (fx< seg n) (cons (sub txt seg n) acc) acc))))
+        (let ((dec (svg-decode-entity-at txt amp n)))
+          (if (null dec)
+            (svg-decode-all-entities-loop txt (fx+ amp 1) n seg acc)
+            (let ((acc2 (if (fx> amp seg) (cons (sub txt seg amp) acc) acc)))
+              (svg-decode-all-entities-loop txt (cdr dec) n (cdr dec) (cons (car dec) acc2))))))))
+
+  ;; Returns SVG text with all numeric entities and &mdash;/XML entities decoded across elements and attributes.
+  (def- svg-decode-all-entities (svg-text)
+    (if (fx< (bytes-find-byte svg-text 0 38) 0)
+      svg-text
+      (svg-decode-all-entities-loop svg-text 0 (len svg-text) 0 nil)))
+
+  ;; Tests whether any decoded <text> element contains needle.
+  (def- texts-contain-p (texts needle)
+    (cond
+      ((null texts) nil)
+      ((s/contains (at (car texts) 1) needle) t)
+      (t (texts-contain-p (cdr texts) needle))))
+
+  ;; Rejects literal UTF-8 or entity-encoded em dashes (U+2014) across raw SVG, attributes, titles, comments, and text nodes.
+  (def- svg-has-mdash-p (svg-text decoded-svg texts)
+    (let ((md (u-mdash)))
+      (or (s/contains svg-text md)
+          (s/contains decoded-svg md)
+          (svg-ci-contains svg-text "&mdash;")
+          (texts-contain-p texts md))))
+
+  ;; Tests whether hay[pos..pos+nlen) matches lowercase needle ASCII case-insensitively.
+  (def- svg-ci-match-at (hay pos needle j nlen)
+    (cond
+      ((fx>= j nlen) t)
+      ((fx= (ascii-lower-byte (byte hay (fx+ pos j))) (byte needle j))
+       (svg-ci-match-at hay pos needle (fx+ j 1) nlen))
+      (t nil)))
+
+  ;; Scans hay[pos..limit] case-insensitively for lowercase needle, returning offset or -1.
+  (def- svg-ci-find-loop (hay pos limit needle nlen b0 b0u)
+    (cond
+      ((fx> pos limit) -1)
+      ((fx= b0 b0u)
+       (let ((hit (bytes-find-byte hay pos b0)))
+         (cond
+           ((or (fx< hit 0) (fx> hit limit)) -1)
+           ((svg-ci-match-at hay hit needle 1 nlen) hit)
+           (t (svg-ci-find-loop hay (fx+ hit 1) limit needle nlen b0 b0u)))))
+      (t
+       (let ((b (byte hay pos)))
+         (if (and (or (fx= b b0) (fx= b b0u))
+                  (svg-ci-match-at hay pos needle 1 nlen))
+           pos
+           (svg-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
+
+  ;; Finds the first ASCII case-insensitive match of lowercase needle in hay at or after start, or -1.
+  (def- svg-ci-find-from (hay start needle)
+    (let ((nlen (len needle))
+          (hlen (len hay)))
+      (cond
+        ((fx= nlen 0) start)
+        ((fx> (fx+ start nlen) hlen) -1)
+        (t
+         (let* ((b0 (byte needle 0))
+                (b0u (if (and (fx>= b0 97) (fx<= b0 122)) (fx- b0 32) b0)))
+           (svg-ci-find-loop hay start (fx- hlen nlen) needle nlen b0 b0u))))))
+
+  ;; Tests whether hay contains lowercase needle (ASCII case-insensitive).
+  (def- svg-ci-contains (hay needle)
+    (fx>= (svg-ci-find-from hay 0 needle) 0))
+
+  ;; Tests whether byte b terminates a path or URL token around a /home/ segment.
+  (def- svg-home-delim-byte-p (b)
+    (or (fx<= b 32)
+        (fx= b 34) (fx= b 39) (fx= b 96)
+        (fx= b 40) (fx= b 41) (fx= b 91) (fx= b 93)
+        (fx= b 60) (fx= b 62)
+        (fx= b 44) (fx= b 59) (fx= b 124) (fx= b 92)))
+
+  ;; Scans an angle-bracketed placeholder like <user> starting after '<', returning offset after '>' or stop index.
+  (def- svg-home-angle-end (hay j n)
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (cond
+          ((fx= b 62) (fx+ j 1))
+          ((or (fx= b 47) (svg-home-delim-byte-p b)) j)
+          (t (svg-home-angle-end hay (fx+ j 1) n))))))
+
+  ;; Scans the path segment immediately after /home/ until '/', whitespace, or a delimiter.
+  (def- svg-home-seg-end (hay j n)
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (if (or (fx= b 47) (svg-home-delim-byte-p b))
+          j
+          (svg-home-seg-end hay (fx+ j 1) n)))))
+
+  ;; Walks backward from index i to find the start of the enclosing non-delimiter token.
+  (def- svg-url-tok-start (hay i)
+    (cond
+      ((fx< i 0) 0)
+      ((svg-home-delim-byte-p (byte hay i)) (fx+ i 1))
+      (t (svg-url-tok-start hay (fx- i 1)))))
+
+  ;; Returns t when /home/ at hit sits inside a non-file:// URL token (such as http:// or https://).
+  (def- svg-preceded-by-http-url-p (hay hit)
+    (let* ((ts (svg-url-tok-start hay (fx- hit 1)))
+           (pfx (ascii-lower-str (sub hay ts hit))))
+      (and (fx>= (string-find pfx "://" 0) 0)
+           (not (s/contains pfx "file://")))))
+
+  ;; Matches generic placeholder or web-route segments allowed under /home/<seg>/<subpath>.
+  (def- svg-home-placeholder-p (lseg)
+    (or (equal lseg "<user>")
+        (equal lseg "<name>")
+        (equal lseg "{user}")
+        (equal lseg "user")
+        (equal lseg "alice")
+        (equal lseg "bob")
+        (equal lseg "ubuntu")
+        (equal lseg "runner")
+        (equal lseg "app")
+        (equal lseg "workspace")
+        (equal lseg "docs")
+        (equal lseg "feed")
+        (equal lseg "page")
+        (equal lseg "index")))
+
+  ;; Inspects every case-insensitive /home/ occurrence in hay[pos..n) for local developer home-path leaks.
+  (def- svg-has-local-home-leak-loop (hay pos n)
+    (let ((hit (svg-ci-find-from hay pos "/home/")))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 6)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (if (fx= (byte hay s0) 60)
+                         (svg-home-angle-end hay (fx+ s0 1) n)
+                         (svg-home-seg-end hay s0 n)))
+                   (lseg (if (fx> s1 s0) (ascii-lower-str (sub hay s0 s1)) "")))
+              (cond
+                ((fx<= s1 s0) (svg-has-local-home-leak-loop hay s0 n))
+                ((svg-preceded-by-http-url-p hay hit)
+                 (svg-has-local-home-leak-loop hay s0 n))
+                ((and (fx< s1 n)
+                      (fx= (byte hay s1) 47)
+                      (fx< (fx+ s1 1) n)
+                      (not (svg-home-delim-byte-p (byte hay (fx+ s1 1))))
+                      (not (svg-home-placeholder-p lseg)))
+                 t)
+                (t (svg-has-local-home-leak-loop hay s0 n)))))))))
+
+  ;; Returns t when hay contains a leaked local /home/<user>/<subpath> path outside HTTP URLs and generic placeholders.
+  (def- svg-has-local-home-leak-p (hay)
+    (svg-has-local-home-leak-loop hay 0 (len hay)))
+
+  ;; Tests whether any decoded <text> element contains lowercase needle case-insensitively.
+  (def- texts-ci-contain-p (texts needle)
+    (cond
+      ((null texts) nil)
+      ((svg-ci-contains (at (car texts) 1) needle) t)
+      (t (texts-ci-contain-p (cdr texts) needle))))
+
+  ;; Tests whether any decoded <text> element triggers the structured local /home/ leak guard.
+  (def- texts-have-home-leak-p (texts)
+    (cond
+      ((null texts) nil)
+      ((svg-has-local-home-leak-p (at (car texts) 1)) t)
+      (t (texts-have-home-leak-p (cdr texts)))))
+
+  ;; Returns the first forbidden OSS IP token found in raw SVG, entity-decoded SVG, or decoded text nodes, or nil.
+  (def- svg-find-ip-loop (svg-text decoded-svg texts toks)
+    (if (null toks)
+      nil
+      (let ((tok (car toks)))
+        (if (or (svg-ci-contains svg-text tok)
+                (svg-ci-contains decoded-svg tok)
+                (texts-ci-contain-p texts tok))
+          tok
+          (svg-find-ip-loop svg-text decoded-svg texts (cdr toks))))))
+
+  ;; Checks generated SVG content, entity-decoded full SVG, and decoded text nodes for generic internal-domain and /home/ leaks.
+  (def- svg-find-oss-ip-token (svg-text decoded-svg texts)
+    (let ((hit (svg-find-ip-loop svg-text decoded-svg texts
+                 (list ".internal." ".corp." "corp.local" "intranet."))))
+      (cond
+        ((not (null hit)) hit)
+        ((or (svg-has-local-home-leak-p svg-text)
+             (svg-has-local-home-leak-p decoded-svg)
+             (texts-have-home-leak-p texts))
+         "/home/")
+        (t nil))))
+
+  ;; Validates SVG XML 1.0 well-formedness, viewBox/size, forbidden tokens, and text/rect bounds.
+  (def validate-svg (svg-text name)
+    (let* ((nsvg (len svg-text))
+           (bad-ctrl (find-xml-illegal-byte svg-text 0 nsvg)))
+      (if (fx>= bad-ctrl 0)
+        (cons 'err (cat name ": malformed XML: illegal control byte at offset " (str bad-ctrl)))
+        (let* ((amp0 (bytes-find-byte svg-text 0 38))
+               (rb0 (bytes-find-byte svg-text 0 93))
+               (pr (parse-xml-loop svg-text 0 nsvg nil nil nil nil nil amp0 rb0)))
+          (if (not (eq (car pr) 'ok))
+            (cons 'err (cat name ": malformed XML: " (cdr pr)))
+            (let* ((doc (cdr pr))
+                   (root-tag (at doc 0))
+                   (rattrs (at doc 1))
+                   (texts (at doc 2))
+                   (rects (at doc 3))
+                   (decoded-svg (svg-decode-all-entities svg-text))
+                   (bad-ip (svg-find-oss-ip-token svg-text decoded-svg texts)))
+              (cond
+                ((not (equal (xml-local-name root-tag) "svg"))
+                 (cons 'err (cat name ": root element is not <svg>")))
+                ((svg-has-mdash-p svg-text decoded-svg texts)
+                 (cons 'err (cat name ": contains forbidden em-dash (U+2014)")))
+                ((not (null bad-ip))
+                 (cons 'err (cat name ": contains forbidden internal token '" bad-ip "'")))
+                ((contains-whole-word svg-text "NaN")
+                 (cons 'err (cat name ": contains forbidden token 'NaN'")))
+                ((contains-whole-word svg-text "None")
+                 (cons 'err (cat name ": contains forbidden token 'None'")))
+                ((contains-whole-word svg-text "Infinity")
+                 (cons 'err (cat name ": contains forbidden token 'Infinity'")))
+                (t
+                 (let* ((vb (if (has rattrs "viewBox") (get rattrs "viewBox") ""))
+                        (vbr (parse-f64-list (s/split-ws vb) (cat name " viewBox") nil)))
+                   (if (not (eq (car vbr) 'ok))
+                     (cons 'err (cat name ": invalid viewBox '" vb "'"))
+                     (let ((parts (cdr vbr)))
+                       (if (not (= (length parts) 4))
+                         (cons 'err (cat name ": invalid viewBox '" vb "'"))
+                         (let* ((vx (nth 0 parts))
+                                (vy (nth 1 parts))
+                                (vw (nth 2 parts))
+                                (vh (nth 3 parts))
+                                (rw (parse-xml-f64 (if (has rattrs "width") (get rattrs "width") "0")
+                                      (cat name " width")))
+                                (rh (parse-xml-f64 (if (has rattrs "height") (get rattrs "height") "0")
+                                      (cat name " height"))))
+                           (cond
+                             ((or (f64-le vw 0.0) (f64-le vh 0.0))
+                              (cons 'err (cat name ": invalid viewBox '" vb "'")))
+                             ((or (not (eq (car rw) 'ok)) (not (eq (car rh) 'ok))
+                                  (f64-le (cdr rw) 0.0) (f64-le (cdr rh) 0.0))
+                              (cons 'err (cat name ": invalid width/height")))
+                             (t
+                              (let ((tr (validate-svg-texts texts name vx vy vw vh)))
+                                (if (not (eq (car tr) 'ok))
+                                  tr
+                                  (validate-svg-rects rects name vx vy vw vh)))))))))))))))))))

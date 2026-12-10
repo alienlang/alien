@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; R16 FBIP joins: an `if` join consumes the owner in both arms, so reading it after the in-place update is rejected.
+(def- f ((v !vec) (c bool)) -> list
+  (let ((r (vec-set (if c v (vec-set v 0 1)) 1 2)))
+    (list (vec-ref r 1) (vec-ref v 0))))
+(def main () (f (vec 5 6) t))

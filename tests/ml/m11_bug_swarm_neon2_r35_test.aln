@@ -1,0 +1,508 @@
+;;; tests/ml/m11_bug_swarm_neon2_r35_test.aln -- Adversarial regression suite for CR1 W1/W3/W4 (BugSwarm Round 35 + R38 rev-3 fixes)
+;;;
+;;; Covers:
+;;;   R35-1: fuse_rt.aln bwd-hit preserving expand(0.0) when le(z, 0.0) is shared or an output
+;;;   R35-2: rt_plan.h CPU static arena regression coverage with donated inputs across build/reuse/thrash/recovery + mid-plan failure
+;;;   R35-3: rt_ann_ops.h transactional ANN_TRAIN rollback + ANN_EXPORT trained gate + ann-rt-export 'bogus rejection on trained IVF-PQ/IVF-Flat
+;;;   R35-4: ann.aln ann-kmeans FLT_MAX empty-cluster split parity + negative nbits
+;;;   R35-5: mixed_precision.aln GradScaler binary32 bounds fail-closed (f32/bf16/f16 vs f64, huge scale unscale LOW-1, exact 1-ULP FLT_MAX & 1/FLT_MAX boundaries)
+;;;   R35-6: rt_cpu_bf16.h / rt_hstu_ops.h causal BF16 Flash-HSTU NaN/Inf non-leakage across tile boundaries
+;;;
+;;; Run:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r35_test.aln --run main
+;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r35_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.mixed_precision :as mp)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml.plan_opt_rt :as popt)
+
+;; Unwraps an (ok . v) result or raises a descriptive test failure.
+(def- assert-ok ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok)
+    (cdr res)
+    (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts that res is (err . msg), raising otherwise.
+(def- assert-err ((label str) (res (pair sym any))) -> bool
+  (if (eq (car res) 'err)
+    t
+    (error (cat "FAIL [" label "]: expected err, got " (format-sexp res)))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- assert-true ((label str) (cond-v bool)) -> bool
+  (if cond-v
+    t
+    (error (cat "FAIL [" label "]"))))
+
+;; Converts a numeric value (f64 or integer) to f64.
+(def- to-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Checks that two f64 lists match within tol elementwise.
+(def- assert-close-list ((label str) (got (list any)) (want (list any)) (tol f64)) -> bool
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) (error (cat "FAIL [" label "]: length mismatch")))
+    (t
+     (let* ((a (to-f64 (car got)))
+            (b (to-f64 (car want)))
+            (diff (num/f64-abs (f64- a b))))
+       (if (and (num/f64-finite-p a) (num/f64-finite-p b) (or (f64< diff tol) (f64= diff tol)))
+         (assert-close-list label (cdr got) (cdr want) tol)
+         (error (cat "FAIL [" label "]: got=" (str a) " want=" (str b))))))))
+
+;; Checks that two f32-vecs are bit-identical elementwise.
+(def- f32-vec-bits-eq-loop ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
+     (f32-vec-bits-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies two f32-vecs have identical lengths and exact IEEE-754 bit patterns.
+(def- assert-f32-bits-eq ((label str) (a f32-vec) (b f32-vec)) -> bool
+  (let ((na (f32-vec-len a))
+        (nb (f32-vec-len b)))
+    (assert-true (cat label ":len") (fx= na nb))
+    (assert-true (cat label ":bits") (f32-vec-bits-eq-loop a b 0 na))))
+
+;; Verifies every element of xs[i..end) is finite.
+(def- assert-f32-finite-range ((label str) (xs f32-vec) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((num/f64-finite-p (f32-vec-ref xs i))
+     (assert-f32-finite-range label xs (fx+ i 1) end))
+    (t (error (cat "FAIL [" label "]: non-finite at idx " (str i) ": " (str (f32-vec-ref xs i)))))))
+
+;; ---------------------------------------------------------------------------
+;; R35-1: fuse_rt.aln bwd-hit shared/output le(z, 0.0) regression
+;; ---------------------------------------------------------------------------
+
+;; Tests ml-compile-fast when le(z, 0.0) feeds relu_bwd and is also a graph output or shared consumer.
+(def- test-r35-1-fuse-shared-le! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a-t (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (b-t (ten/tensor-from-f32-list '(3 2) '(1.0 -1.0 2.0 0.5 -0.5 1.0)))
+         (c-t (ten/tensor-from-f32-list '(2 3) '(-1.0 0.5 2.0 1.5 -0.5 3.0)))
+         (d-t (ten/tensor-from-f32-list '(3 2) '(0.5 1.0 -1.0 2.0 1.0 -0.5)))
+         (z-t (ten/tensor-from-f32-list '(2 2) '(-1.0 2.0 0.0 3.0)))
+         ;; Case 1a: le(z, expand(0.0)) is returned as a graph output alongside where(le, expand(0.0), matmul(a, b)).
+         ;; Distinct shapes () vs (1) prevent 120-bit content-addressing from merging tidx and zzidx.
+         (f1 (lambda ((ins (list ten/Tensor))) -> (list ten/Tensor)
+               (let* ((a (at ins 0))
+                      (b (at ins 1))
+                      (z (at ins 2))
+                      (g (ops/t-matmul a b))
+                      (z0b (ten/t-expand (ten/tensor-full '(1) 'f32 0.0) '(2 2)))
+                      (cond-le (ops/t-le z z0b))
+                      (t0b (ten/t-expand (ten/tensor-full '() 'f32 0.0) '(2 2)))
+                      (dx (ops/t-where cond-le t0b g)))
+                 (list dx cond-le))))
+         (specs1 (list (list "a" 'f32 '(2 3)) (list "b" 'f32 '(3 2)) (list "z" 'f32 '(2 2))))
+         (cg1 (assert-ok "r35-1a-compile" (frt/ml-compile-fast sess "r35_1a_shared_le_out" 1 f1 specs1 nil)))
+         (outs1 (assert-ok "r35-1a-exec" (frt/ml-exec-compiled! sess cg1 (list a-t b-t z-t) nil)))
+         (dx-got (assert-ok "r35-1a-dl-dx" (xrt/ml-to-host-list! sess (at outs1 0))))
+         (le-got (assert-ok "r35-1a-dl-le" (xrt/ml-to-host-list! sess (at outs1 1))))
+         (_f1a (rt/rt-free sess (ten/tensor-rt-handle (at outs1 0))))
+         (_f1b (rt/rt-free sess (ten/tensor-rt-handle (at outs1 1))))
+         (_fr1 (frt/ml-free-compiled! sess cg1))
+         (pure1 (funcall f1 (list a-t b-t z-t)))
+         (dx-want (ten/tensor-to-list (ten/ml-eval-pure (at pure1 0))))
+         (le-want (ten/tensor-to-list (ten/ml-eval-pure (at pure1 1))))
+         (_ (assert-close-list "r35-1a-dx" dx-got dx-want 1.0e-5))
+         (_ (assert-true "r35-1a-le" (equal le-got le-want)))
+         ;; Case 1b: le(z, expand(0.0)) shared by two distinct relu_bwd matmuls (uc(cidx) == 2, non-output).
+         (f2 (lambda ((ins (list ten/Tensor))) -> ten/Tensor
+               (let* ((a (at ins 0))
+                      (b (at ins 1))
+                      (c (at ins 2))
+                      (d (at ins 3))
+                      (z (at ins 4))
+                      (g1 (ops/t-matmul a b))
+                      (g2 (ops/t-matmul c d))
+                      (z0b (ten/t-expand (ten/tensor-full '(1) 'f32 0.0) '(2 2)))
+                      (cond-le (ops/t-le z z0b))
+                      (t0b1 (ten/t-expand (ten/tensor-full '() 'f32 0.0) '(2 2)))
+                      (t0b2 (ten/t-expand (ten/tensor-full '(1 2) 'f32 0.0) '(2 2)))
+                      (dx1 (ops/t-where cond-le t0b1 g1))
+                      (dx2 (ops/t-where cond-le t0b2 g2)))
+                 (ops/t-add dx1 dx2))))
+         (specs2 (list (list "a" 'f32 '(2 3))
+                       (list "b" 'f32 '(3 2))
+                       (list "c" 'f32 '(2 3))
+                       (list "d" 'f32 '(3 2))
+                       (list "z" 'f32 '(2 2))))
+         (cg2 (assert-ok "r35-1b-compile" (frt/ml-compile-fast sess "r35_1b_shared_le_two" 1 f2 specs2 nil)))
+         (outs2 (assert-ok "r35-1b-exec" (frt/ml-exec-compiled! sess cg2 (list a-t b-t c-t d-t z-t) nil)))
+         (got2 (assert-ok "r35-1b-dl" (xrt/ml-to-host-list! sess (car outs2))))
+         (_f2a (rt/rt-free sess (ten/tensor-rt-handle (car outs2))))
+         (_fr2 (frt/ml-free-compiled! sess cg2))
+         (want2 (ten/tensor-to-list (ten/ml-eval-pure (funcall f2 (list a-t b-t c-t d-t z-t))))))
+    (assert-close-list "r35-1b-sum" got2 want2 1.0e-5)
+    (print "  [OK] R35-1 fuse_rt.aln bwd-hit shared/output le(z, 0.0)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R35-2: rt_plan.h CPU static arena regression coverage (donated inputs + mid-plan failure)
+;; ---------------------------------------------------------------------------
+
+;; Runs a plan with donated inputs across sizes in xs, freeing each output handle.
+(def- arena-donate-loop! ((sess rt/RtSession) (pid i64) (sizes (list i64))) -> bool (!io !fs !net !try)
+  (if (null sizes)
+    t
+    (let* ((sz (car sizes))
+           (hx (assert-ok "r35-2-up" (rt/rt-upload-f32 sess (f32-vec-make sz 0.25))))
+           (outs (assert-ok "r35-2-run" (rt/rt-plan-run sess pid (list hx) (list hx))))
+           (_fr (assert-ok "r35-2-free" (rt/rt-free sess (car outs)))))
+      (arena-donate-loop! sess pid (cdr sizes)))))
+
+;; Regression coverage for arena build/reuse/thrash/recovery with donated inputs and mid-plan QGEMM failure rollback.
+(def- test-r35-2-arena-donate-and-fail! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  ;; 2a: Dead op + overlapping lifetimes + donated inputs across build, reuse, 4x thrash, 3x steady rebuild.
+  (let* ((ops (list "EW_CHAIN p:0 2 adds:1.0 relu"
+                    "EW_CHAIN p:0 2 muls:2.0 adds:0.5"
+                    "EW_CHAIN p:0 2 subs:0.5 abs"
+                    "EW_BINARY add r:1 r:2"
+                    "EW_BINARY mul r:1 r:3"
+                    "EW_CHAIN r:4 2 adds:1.0 sigmoid"))
+         (pid (assert-ok "r35-2a-create" (rt/rt-plan-create sess 1 '(5) ops)))
+         (hx1 (assert-ok "r35-2a-up1" (rt/rt-upload-f32 sess (f32-vec-make 17 0.25))))
+         (o1 (assert-ok "r35-2a-run1" (rt/rt-plan-run sess pid (list hx1) (list hx1))))
+         (v1 (assert-ok "r35-2a-dl1" (rt/rt-download-f32 sess (car o1))))
+         (_f1 (rt/rt-free sess (car o1)))
+         (info1 (assert-ok "r35-2a-info1" (rt/rt-plan-info sess pid)))
+         (_ (assert-true "r35-2a-built" (fx= (popt/plan-info-int info1 "arena_builds") 1)))
+         (hx2 (assert-ok "r35-2a-up2" (rt/rt-upload-f32 sess (f32-vec-make 17 0.25))))
+         (o2 (assert-ok "r35-2a-run2" (rt/rt-plan-run sess pid (list hx2) (list hx2))))
+         (v2 (assert-ok "r35-2a-dl2" (rt/rt-download-f32 sess (car o2))))
+         (_f2 (rt/rt-free sess (car o2)))
+         (_ (assert-f32-bits-eq "r35-2a-parity" v1 v2))
+         (info2 (assert-ok "r35-2a-info2" (rt/rt-plan-info sess pid)))
+         (_ (assert-true "r35-2a-reused" (fx= (popt/plan-info-int info2 "arena_runs") 1)))
+         ;; Thrash 4 shapes -> pause, then 5 steady runs at len 19 -> rebuild + reuse with donated inputs.
+         (_ (arena-donate-loop! sess pid '(3 7 11 13 19 19 19 19 19)))
+         (info3 (assert-ok "r35-2a-info3" (rt/rt-plan-info sess pid)))
+         (_ (assert-true "r35-2a-recovered" (fx>= (popt/plan-info-int info3 "arena_runs") 2)))
+         (_fp (rt/rt-plan-free sess pid))
+         ;; 2b: Mid-plan POP_QGEMM q8_vnni failure on NaN activation during arena run must not poison session.
+         (qops (list "EW_CHAIN p:0 1 adds:0.0"
+                     (popt/qgemm-plan-line 'q8_vnni "r:0" "p:1" "p:2" 4 5 7)))
+         (qpid (assert-ok "r35-2b-create" (rt/rt-plan-create sess 3 '(1) qops)))
+         (hqw (assert-ok "r35-2b-qw" (rt/rt-upload-bytes sess "u8" 35 (u8-vec-make 35 128))))
+         (hsc (assert-ok "r35-2b-sc" (rt/rt-upload-f32 sess (f32-vec-make 5 0.1))))
+         (ha-ok (assert-ok "r35-2b-aok" (rt/rt-upload-f32 sess (f32-vec-make 28 0.5))))
+         (nan-v (f64/ 0.0 0.0))
+         (ha-nan (assert-ok "r35-2b-anan" (rt/rt-upload-f32 sess (f32-vec-set (f32-vec-make 28 0.5) 0 nan-v))))
+         (q1 (assert-ok "r35-2b-run1" (rt/rt-plan-run sess qpid (list ha-ok hqw hsc) nil)))
+         (_fq1 (rt/rt-free sess (car q1)))
+         (q2 (assert-ok "r35-2b-run2" (rt/rt-plan-run sess qpid (list ha-ok hqw hsc) nil)))
+         (_fq2 (rt/rt-free sess (car q2)))
+         (_qerr (assert-err "r35-2b-nan-fail" (rt/rt-plan-run sess qpid (list ha-nan hqw hsc) nil)))
+         ;; Session must still be healthy and able to run the arena-backed plan cleanly.
+         (q4 (assert-ok "r35-2b-run4" (rt/rt-plan-run sess qpid (list ha-ok hqw hsc) nil)))
+         (_fq4 (rt/rt-free sess (car q4)))
+         (_fqp (rt/rt-plan-free sess qpid))
+         (_f3 (rt/rt-free sess hqw))
+         (_f4 (rt/rt-free sess hsc))
+         (_f5 (rt/rt-free sess ha-ok))
+         (_f6 (rt/rt-free sess ha-nan)))
+    (print "  [OK] R35-2 rt_plan.h CPU arena donate + thrash recovery + mid-plan failure rollback")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R35-3: rt_ann_ops.h transactional ANN_TRAIN + ANN_EXPORT trained gate + 'bogus export
+;; ---------------------------------------------------------------------------
+
+;; Fills a 256 x 4 f32-vec with varied finite values suitable for IVF-PQ training.
+(def- fill-pq-train-loop ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (fill-pq-train-loop (f32-vec-set v i (f64* (f64 (fx- (fxmod (fx+ (fx* i 17) 3) 31) 15)) 0.1))
+                        (fx+ i 1) n)))
+
+;; Verifies failed ANN_TRAIN leaves untrained index unexportable, preserves prior trained state on retrain,
+;; and rejects unknown export target symbols even on trained IVF-PQ and IVF-Flat indexes (LOW-3).
+(def- test-r35-3-ann-train-transactional! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  ;; 3a: Fresh IVF-PQ index where PQ training fails on residual overflow -> trained=0 and ANN_EXPORT rejects.
+  (let* ((spec (ann/ann-ivf-pq-spec 'l2 4 1 2 t 7 2))
+         (idx (assert-ok "r35-3a-create" (art/ann-rt-create sess spec)))
+         (x-ovf (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 1024 3.0e38)
+                                                                   1020 -3.0e38)
+                                                      1021 -3.0e38)
+                                         1022 -3.0e38)
+                            1023 -3.0e38))
+         (_tr-err (assert-err "r35-3a-ovf-train" (art/ann-rt-train-vecs sess idx x-ovf 256)))
+         (info (assert-ok "r35-3a-info" (art/ann-rt-info sess idx)))
+         (_ (assert-true "r35-3a-untrained" (equal (get info "trained") "0")))
+         (_ec (assert-err "r35-3a-export-cent" (art/ann-rt-export sess idx 'centroids)))
+         (_eb (assert-err "r35-3a-export-cb" (art/ann-rt-export sess idx 'codebook)))
+         (_ (assert-err "r35-3a-export-bad" (art/ann-rt-export sess idx 'bogus)))
+         ;; 3b: Train validly, export baseline centroids+codebook, verify 'bogus rejected on TRAINED index (LOW-3).
+         (x-good (fill-pq-train-loop (f32-vec-make 1024 0.0) 0 1024))
+         (_tr-ok (assert-ok "r35-3b-train" (art/ann-rt-train-vecs sess idx x-good 256)))
+         (_eb-tr (assert-err "r35-3b-trained-pq-export-bogus" (art/ann-rt-export sess idx 'bogus)))
+         (ch0 (assert-ok "r35-3b-exp-c0" (art/ann-rt-export sess idx 'centroids)))
+         (bh0 (assert-ok "r35-3b-exp-b0" (art/ann-rt-export sess idx 'codebook)))
+         (c0 (assert-ok "r35-3b-dl-c0" (rt/rt-download-f32 sess ch0)))
+         (b0 (assert-ok "r35-3b-dl-b0" (rt/rt-download-f32 sess bh0)))
+         (_fc0 (rt/rt-free sess ch0))
+         (_fb0 (rt/rt-free sess bh0))
+         ;; Failing retrains must NOT corrupt or untrain the valid index.
+         (_rt1 (assert-err "r35-3b-retrain-small" (art/ann-rt-train-vecs sess idx (f32-vec-make 64 1.0) 16)))
+         (_rt2 (assert-err "r35-3b-retrain-ovf" (art/ann-rt-train-vecs sess idx x-ovf 256)))
+         (info2 (assert-ok "r35-3b-info2" (art/ann-rt-info sess idx)))
+         (_ (assert-true "r35-3b-still-trained" (equal (get info2 "trained") "1")))
+         (ch1 (assert-ok "r35-3b-exp-c1" (art/ann-rt-export sess idx 'centroids)))
+         (bh1 (assert-ok "r35-3b-exp-b1" (art/ann-rt-export sess idx 'codebook)))
+         (c1 (assert-ok "r35-3b-dl-c1" (rt/rt-download-f32 sess ch1)))
+         (b1 (assert-ok "r35-3b-dl-b1" (rt/rt-download-f32 sess bh1)))
+         (_fc1 (rt/rt-free sess ch1))
+         (_fb1 (rt/rt-free sess bh1))
+         (_ (assert-f32-bits-eq "r35-3b-cent-preserved" c0 c1))
+         (_ (assert-f32-bits-eq "r35-3b-cb-preserved" b0 b1))
+         (_fi (art/ann-rt-free sess idx))
+         ;; 3c (LOW-3): Trained IVF-Flat index also rejects 'bogus export (discriminates client-side guard).
+         (fspec (ann/ann-ivf-flat-spec 'l2 4 2 7 2))
+         (fidx (assert-ok "r35-3c-create" (art/ann-rt-create sess fspec)))
+         (_ftr (assert-ok "r35-3c-train" (art/ann-rt-train-vecs sess fidx (fill-pq-train-loop (f32-vec-make 32 0.0) 0 32) 8)))
+         (_fbog (assert-err "r35-3c-trained-ivf-export-bogus" (art/ann-rt-export sess fidx 'bogus)))
+         (fch (assert-ok "r35-3c-exp-c" (art/ann-rt-export sess fidx 'centroids)))
+         (_ffch (rt/rt-free sess fch))
+         (_ffi (art/ann-rt-free sess fidx)))
+    (print "  [OK] R35-3 rt_ann_ops.h transactional ANN_TRAIN + ANN_EXPORT trained gate + trained 'bogus reject")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R35-4: ann.aln FLT_MAX empty-cluster split parity + negative nbits
+;; ---------------------------------------------------------------------------
+
+;; Verifies pure ann-kmeans matches daemon on +/-FLT_MAX empty-cluster splits and rejects negative bitmap nbits.
+(def- test-r35-4-ann-pure-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((fmax 3.4028234663852886e+38)
+         (nfmax -3.4028234663852886e+38)
+         (x-pos (f32-vec-make 32 fmax))
+         (x-neg (f32-vec-make 32 nfmax))
+         (pure-pos (ann/ann-kmeans x-pos 8 4 4 3 42 'l2))
+         (pure-neg (ann/ann-kmeans x-neg 8 4 4 3 42 'l2))
+         (spec (ann/ann-ivf-flat-spec 'l2 4 4 42 3))
+         (idx1 (assert-ok "r35-4-cr1" (art/ann-rt-create sess spec)))
+         (_t1 (assert-ok "r35-4-tr1" (art/ann-rt-train-vecs sess idx1 x-pos 8)))
+         (ch1 (assert-ok "r35-4-ex1" (art/ann-rt-export sess idx1 'centroids)))
+         (rt-pos (assert-ok "r35-4-dl1" (rt/rt-download-f32 sess ch1)))
+         (_fc1 (rt/rt-free sess ch1))
+         (_fi1 (art/ann-rt-free sess idx1))
+         (idx2 (assert-ok "r35-4-cr2" (art/ann-rt-create sess spec)))
+         (_t2 (assert-ok "r35-4-tr2" (art/ann-rt-train-vecs sess idx2 x-neg 8)))
+         (ch2 (assert-ok "r35-4-ex2" (art/ann-rt-export sess idx2 'centroids)))
+         (rt-neg (assert-ok "r35-4-dl2" (rt/rt-download-f32 sess ch2)))
+         (_fc2 (rt/rt-free sess ch2))
+         (_fi2 (art/ann-rt-free sess idx2))
+         (_ (assert-f32-finite-range "r35-4-pure-pos-finite" pure-pos 0 16))
+         (_ (assert-f32-finite-range "r35-4-pure-neg-finite" pure-neg 0 16))
+         (_ (assert-f32-bits-eq "r35-4-pos-parity" pure-pos rt-pos))
+         (_ (assert-f32-bits-eq "r35-4-neg-parity" pure-neg rt-neg))
+         ;; Bitmap edge cases: nbits == 0 ok, nbits < 0 must fail closed.
+         (bm0 (ann/ann-bitmap-from-ids '(0 1) 0))
+         (_ (assert-true "r35-4-bm0" (fx= (u8-vec-len bm0) 0)))
+         (r-neg (xa-try (lambda () (ann/ann-bitmap-from-ids '(0) -1)))))
+    (assert-true "r35-4-bm-neg-err" (eq (at r-neg 0) 'err))
+    (print "  [OK] R35-4 ann.aln +/-FLT_MAX split bit-exact parity + bitmap nbits<0 rejection")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R35-5 + LOW-1 + LOW-3: mixed_precision.aln GradScaler binary32 bounds
+;; ---------------------------------------------------------------------------
+
+;; Asserts that grad-scaler-scale-loss fails closed on every low-precision loss in losses.
+(def- assert-scale-loss-err-all! ((label str) (sc mp/GradScaler) (losses (list ten/Tensor))) -> bool (!try)
+  (if (null losses)
+    t
+    (let ((r (xa-try (lambda () (mp/grad-scaler-scale-loss sc (car losses))))))
+      (assert-true label (eq (at r 0) 'err))
+      (assert-scale-loss-err-all! label sc (cdr losses)))))
+
+;; Asserts that grad-scaler-scale-loss succeeds with finite output on every loss in losses.
+(def- assert-scale-loss-ok-all! ((label str) (sc mp/GradScaler) (losses (list ten/Tensor))) -> bool (!try)
+  (if (null losses)
+    t
+    (let* ((sl (mp/grad-scaler-scale-loss sc (car losses)))
+           (vals (ten/tensor-to-list (ten/ml-eval-pure sl))))
+      (assert-true label (num/f64-finite-p (to-f64 (car vals))))
+      (assert-scale-loss-ok-all! label sc (cdr losses)))))
+
+;; Asserts that grad-scaler-unscale-grads fails closed on every low-precision grad in grads.
+(def- assert-unscale-err-all! ((label str) (sc mp/GradScaler) (grads (list ten/Tensor))) -> bool (!try)
+  (if (null grads)
+    t
+    (let ((r (xa-try (lambda () (mp/grad-scaler-unscale-grads sc (list (car grads)))))))
+      (assert-true label (eq (at r 0) 'err))
+      (assert-unscale-err-all! label sc (cdr grads)))))
+
+;; Asserts that grad-scaler-unscale-grads succeeds with finite outputs on every grad in grads.
+(def- assert-unscale-ok-all! ((label str) (sc mp/GradScaler) (grads (list ten/Tensor))) -> bool (!try)
+  (if (null grads)
+    t
+    (let* ((ug (mp/grad-scaler-unscale-grads sc (list (car grads))))
+           (vals (ten/tensor-to-list (ten/ml-eval-pure (car ug)))))
+      (assert-true label (num/f64-finite-p (to-f64 (car vals))))
+      (assert-unscale-ok-all! label sc (cdr grads)))))
+
+;; Verifies GradScaler fails closed across f32/bf16/f16 whenever scale or 1/scale exceeds binary32
+;; (including LOW-1 scale > FLT_MAX in unscale-grads and LOW-3 exact 1-ULP boundaries) while preserving f64.
+(def- test-r35-5-gradscaler-f32-bounds! () -> bool (!io !try)
+  (let* ((sc-tiny (mp/make-gradscaler 1.0e-45 2.0 0.5 1 0 1.0e-45 1.0))
+         (sc-huge (mp/make-gradscaler 1.0e46 2.0 0.5 1 0 1.0 1.0e46))
+         ;; Exact binary32 upper rounding boundary: ...62e38 rounds to FLT_MAX (ok), ...66e38 rounds to +Inf (err).
+         (sc-max-ok (mp/make-gradscaler 3.4028235677973362e38 2.0 0.5 1 0 1.0 1.0e40))
+         (sc-max-ovf (mp/make-gradscaler 3.4028235677973366e38 2.0 0.5 1 0 1.0 1.0e40))
+         ;; Exact binary32 inverse boundary: 1 / 2.938735964636876e-39 rounds to FLT_MAX (ok); next smaller -> +Inf (err).
+         (sc-inv-ok (mp/make-gradscaler 2.938735964636876e-39 2.0 0.5 1 0 1.0e-45 1.0))
+         (sc-inv-ovf (mp/make-gradscaler 2.9387359646368754e-39 2.0 0.5 1 0 1.0e-45 1.0))
+         (g-f32 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (g-bf16 (ops/t-cast g-f32 'bf16))
+         (g-f16 (ops/t-cast g-f32 'f16))
+         (lp-grads (list g-f32 g-bf16 g-f16))
+         (g-f64 (ten/tensor-from-f64-list '(2) '(1.0e30 3.0e38)))
+         (loss-f32 (ten/tensor-scalar-f32 0.5))
+         (loss-bf16 (ops/t-cast loss-f32 'bf16))
+         (loss-f16 (ops/t-cast loss-f32 'f16))
+         (lp-losses (list loss-f32 loss-bf16 loss-f16))
+         (loss-f64 (ten/tensor-scalar-f64 0.5))
+         ;; Tiny scale: unscale rejects f32/bf16/f16.
+         (_ (assert-unscale-err-all! "r35-5-unscale-tiny-lp-err" sc-tiny lp-grads))
+         ;; Huge scale (LOW-1): BOTH scale-loss and unscale-grads reject f32/bf16/f16.
+         (_ (assert-scale-loss-err-all! "r35-5-scale-huge-lp-err" sc-huge lp-losses))
+         (_ (assert-unscale-err-all! "r35-5-unscale-huge-lp-err-low1" sc-huge lp-grads))
+         ;; Exact 1-ULP upper boundary (LOW-3): ...62e38 ok, ...66e38 rejected on both scale-loss and unscale-grads.
+         (_ (assert-scale-loss-ok-all! "r35-5-scale-max-ok-lp" sc-max-ok lp-losses))
+         (_ (assert-unscale-ok-all! "r35-5-unscale-max-ok-lp" sc-max-ok lp-grads))
+         (_ (assert-scale-loss-err-all! "r35-5-scale-max-ovf-lp-err" sc-max-ovf lp-losses))
+         (_ (assert-unscale-err-all! "r35-5-unscale-max-ovf-lp-err" sc-max-ovf lp-grads))
+         ;; Exact 1-ULP inverse boundary (LOW-3): inv-ok succeeds, inv-ovf fails closed on f32/bf16/f16.
+         (_ (assert-unscale-ok-all! "r35-5-unscale-inv-ok-lp" sc-inv-ok lp-grads))
+         (_ (assert-unscale-err-all! "r35-5-unscale-inv-ovf-lp-err" sc-inv-ovf lp-grads))
+         ;; f64 tensors remain supported across the full f64 range (including 1e46 unscale and boundary ties).
+         (ug-f64-tiny (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-tiny (list (ten/tensor-from-f64-list '(2) '(1.0 2.0))))))))
+         (ug-f64-huge (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-huge (list g-f64))))))
+         (sl-f64-huge (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc-huge loss-f64))))
+         (ug-f64-ovf (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-max-ovf (list g-f64))))))
+         (ug-f64-iovf (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-inv-ovf (list (ten/tensor-from-f64-list '(2) '(1.0 2.0)))))))))
+    (assert-true "r35-5-f64-tiny-unscale-finite" (num/f64-finite-p (to-f64 (car ug-f64-tiny))))
+    (assert-close-list "r35-5-f64-huge-unscale-exact" ug-f64-huge '(1.0e-16 3.0e-8) 1.0e-14)
+    (assert-true "r35-5-f64-huge-scale-finite" (num/f64-finite-p (to-f64 (car sl-f64-huge))))
+    (assert-true "r35-5-f64-max-ovf-unscale-finite" (num/f64-finite-p (to-f64 (car ug-f64-ovf))))
+    (assert-true "r35-5-f64-inv-ovf-unscale-finite" (num/f64-finite-p (to-f64 (car ug-f64-iovf))))
+    (print "  [OK] R35-5 mixed_precision.aln GradScaler f32/bf16/f16 bounds + LOW-1 huge unscale + exact 1-ULP boundaries")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R35-6: BF16 Flash-HSTU causal NaN/Inf non-leakage across tile boundaries
+;; ---------------------------------------------------------------------------
+
+;; Writes a BF16 tensor of shape [L, H, D] with finite values on one side of cut and NaN/Inf on the other.
+(def- build-hstu-poison-loop ((v !f32-vec) (t-idx i64) (l i64) (hd i64) (cut i64) (poison-future bool)) -> !f32-vec
+  (if (fx>= t-idx l)
+    v
+    (let* ((is-bad (if poison-future (fx>= t-idx cut) (fx< t-idx cut)))
+           (val (if is-bad (if (fx= (fxand t-idx 1) 0) (f64/ 0.0 0.0) (f64/ 1.0 0.0)) 0.25)))
+      (build-hstu-poison-loop (fill-row-f32 v (fx* t-idx hd) (fx+ (fx* t-idx hd) hd) val)
+                              (fx+ t-idx 1) l hd cut poison-future))))
+
+;; Fills v[i..end) with val.
+(def- fill-row-f32 ((v !f32-vec) (i i64) (end i64) (val f64)) -> !f32-vec
+  (if (fx>= i end)
+    v
+    (fill-row-f32 (f32-vec-set v i val) (fx+ i 1) end val)))
+
+;; Runs one BF16 Flash-HSTU causal NaN/Inf isolation check for sequence length L.
+(def- check-bf16-hstu-causal-one! ((sess rt/RtSession) (l i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h 2)
+         (d 19)
+         (hd (fx* h d))
+         (n-qkv (fx* l hd))
+         (cut (fx/ l 2))
+         ;; Future-poisoned Q/K/V/dO: tokens [0..cut) must remain strictly finite in fwd O and bwd dQ.
+         (q-pf (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut t))
+         (k-pf (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut t))
+         (v-pf (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut t))
+         (do-pf (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut t))
+         (hq (assert-ok "r35-6-uq" (rt/rt-upload-bf16 sess q-pf)))
+         (hk (assert-ok "r35-6-uk" (rt/rt-upload-bf16 sess k-pf)))
+         (hv (assert-ok "r35-6-uv" (rt/rt-upload-bf16 sess v-pf)))
+         (hdo (assert-ok "r35-6-udo" (rt/rt-upload-bf16 sess do-pf)))
+         (hoff (assert-ok "r35-6-uoff" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 l)))))
+         (hf (assert-ok "r35-6-fwd" (rt/rt-hstu-attn-fwd sess hq hk hv hoff nil 1 l h d l 0 0.5 1 t)))
+         (o-vec (assert-ok "r35-6-dlo" (rt/rt-download-bf16 sess hf)))
+         (_ (assert-f32-finite-range (cat "r35-6-fwd-L" (str l)) o-vec 0 (fx* cut hd)))
+         (hb (assert-ok "r35-6-bwd" (rt/rt-hstu-attn-bwd sess hdo hq hk hv hoff nil 1 l h d l 0 0.5 1 t)))
+         (g-vec (assert-ok "r35-6-dlg" (rt/rt-download-f32 sess hb)))
+         (_ (assert-f32-finite-range (cat "r35-6-dq-L" (str l)) g-vec 0 (fx* cut hd)))
+         ;; Past-poisoned Q/dO with finite K/V: keys [cut..l) must remain finite in bwd dK and dV.
+         (q-pp (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut nil))
+         (do-pp (build-hstu-poison-loop (f32-vec-make n-qkv 0.0) 0 l hd cut nil))
+         (k-fin (f32-vec-make n-qkv 0.25))
+         (v-fin (f32-vec-make n-qkv 0.25))
+         (hq2 (assert-ok "r35-6-uq2" (rt/rt-upload-bf16 sess q-pp)))
+         (hdo2 (assert-ok "r35-6-udo2" (rt/rt-upload-bf16 sess do-pp)))
+         (hk2 (assert-ok "r35-6-uk2" (rt/rt-upload-bf16 sess k-fin)))
+         (hv2 (assert-ok "r35-6-uv2" (rt/rt-upload-bf16 sess v-fin)))
+         (hb2 (assert-ok "r35-6-bwd2" (rt/rt-hstu-attn-bwd sess hdo2 hq2 hk2 hv2 hoff nil 1 l h d l 0 0.5 1 t)))
+         (g2-vec (assert-ok "r35-6-dlg2" (rt/rt-download-f32 sess hb2)))
+         (_ (assert-f32-finite-range (cat "r35-6-dk-L" (str l)) g2-vec (fx+ n-qkv (fx* cut hd)) (fx* 2 n-qkv)))
+         (_ (assert-f32-finite-range (cat "r35-6-dv-L" (str l)) g2-vec (fx+ (fx* 2 n-qkv) (fx* cut hd)) (fx* 3 n-qkv)))
+         (_f1 (rt/rt-free sess hq))
+         (_f2 (rt/rt-free sess hk))
+         (_f3 (rt/rt-free sess hv))
+         (_f4 (rt/rt-free sess hdo))
+         (_f5 (rt/rt-free sess hoff))
+         (_f6 (rt/rt-free sess hf))
+         (_f7 (rt/rt-free sess hb))
+         (_f8 (rt/rt-free sess hq2))
+         (_f9 (rt/rt-free sess hdo2))
+         (_f10 (rt/rt-free sess hk2))
+         (_f11 (rt/rt-free sess hv2))
+         (_f12 (rt/rt-free sess hb2)))
+    t))
+
+;; Tests BF16 Flash-HSTU causal NaN/Inf non-leakage across odd and 32-tile boundary lengths.
+(def- test-r35-6-bf16-hstu-causal! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-bf16-hstu-causal-one! sess 17)
+  (check-bf16-hstu-causal-one! sess 31)
+  (check-bf16-hstu-causal-one! sess 33)
+  (check-bf16-hstu-causal-one! sess 65)
+  (print "  [OK] R35-6 BF16 Flash-HSTU causal NaN/Inf non-leakage (L=17, 31, 33, 65)")
+  t)
+
+;; Runs all Round 35 adversarial regressions against ALIEN_ML_RT_BIN (or freshly built daemon).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((env-bin (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (if (and (stringp env-bin) (fx> (len env-bin) 0))
+                   env-bin
+                   (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+         (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
+         (res (xa-try
+                (lambda ()
+                  (test-r35-1-fuse-shared-le! sess)
+                  (test-r35-2-arena-donate-and-fail! sess)
+                  (test-r35-3-ann-train-transactional! sess)
+                  (test-r35-4-ann-pure-parity! sess)
+                  (test-r35-5-gradscaler-f32-bounds!)
+                  (test-r35-6-bf16-hstu-causal! sess)
+                  (assert-true "active-handles-zero"
+                               (equal (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1") "0"))
+                  t)))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at res 0) 'ok)
+      (progn
+        (print "M11_BUG_SWARM_NEON2_R35_ALL_PASSED")
+        0)
+      (error (cat "M11_BUG_SWARM_NEON2_R35 FAILED: " (str (at res 1)))))))

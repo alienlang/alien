@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An improper (dotted) compound match pattern is a clean "match: invalid pattern list" error instead of an internal
+;; "Runtime type error" crash inside the duplicate-variable checker.
+(def f (o)
+  (match o
+    ((cons a . b) a)
+    (_ 0)))
+
+;; Never reached: compilation must fail.
+(def main () (f (cons 1 2)))

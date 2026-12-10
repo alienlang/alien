@@ -1,0 +1,136 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/r16_f64vec_raw_entries_airl_test.aln -- raw-entry lowering gate for f64-vec BLAS-1 builtins
+;;; Checks, in order:
+;;;   1. `alien --emit-air-l` at -O1 and -O2 on tests/regress/f64vec_blas_raw_scalar.aln: an `f64-vec-axpy` (allocating
+;;;      or in place) or `f64-vec-scale` whose scalar is computed unboxed or proven f64 calls its raw-scalar entry
+;;;      (`rt_b_f64_vec_axpy_u`, `rt_fbip_f64_vec_axpy_u`, `rt_b_f64_vec_scale_u`) and boxes no f64, while a scalar no fact
+;;;      proves keeps the boxed entry (whose check raises).
+;;;   2. The same on tests/regress/f64vec_reduce_nogc_roots.aln: `f64-vec-dot` / `f64-vec-sum` call `rt_b_f64_vec_dot_u`
+;;;      / `rt_b_f64_vec_sum_u`.
+;;;   3. The same on tests/regress/raw_struct_refine_fields.aln: the guarded raw f64 struct kernel reads its fields with
+;;;      plain f64 loads, with no `rt_b_vec_ref` fallback and no runtime call.
+;;;   4. `alien-ir-verify --file` on the three files (AIR-H/AIR-L CFG/SSA/P1 and x86-64 / AArch64 MIR at -O1 and -O2).
+;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/r16_f64vec_raw_entries_airl_test.aln
+;;; [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Text of the AIR-L function `name` (from its header to the next function header), or "".
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Number of non-overlapping occurrences of `pat` in `text` from offset `i`.
+(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+
+;; A 16-byte f64 box allocation (the header word of a boxed f64).
+(def- box-pat () -> str "(l.alloc (i 16) (i 4312))")
+
+;; One function check: `(fn must-have must-not min-f64-loads)` over the AIR-L text of `fn`; `must-not` patterns
+;; include the box allocation when `no-box` is set.
+(def- check-fn ((file str) (opt str) (air str) (spec list)) -> i64 !io
+  (let* ((fn (nth 0 spec))
+         (t0 (func-text air fn))
+         (have (nth 1 spec))
+         (nots (nth 2 spec))
+         (min-loads (nth 3 spec))
+         (h-ok (fx> (count-sub t0 have 0 0) 0))
+         (bad (count-not t0 nots 0))
+         (loads (count-sub t0 "(l.load (type f64)" 0 0))
+         (ok (and (fx> (len t0) 0) h-ok (fx= bad 0) (fx>= loads min-loads))))
+    (report ok (cat file (cat ": " (cat fn (cat " " (cat opt (cat " calls " have))))))
+      (cat "found=" (cat (if h-ok "t" "nil") (cat " forbidden=" (cat (str bad) (cat " f64-loads=" (str loads)))))))))
+
+;; Total occurrences in `text` of every pattern of `pats`.
+(def- count-not ((text str) (pats (list str)) (n i64)) -> i64
+  (if (null pats) n (count-not text (cdr pats) (fx+ n (count-sub text (car pats) 0 0)))))
+
+;; The corpus: `(file (fn must-have must-not min-f64-loads) ...)`.
+(def- corpus () -> list
+  (list
+    (list "f64vec_blas_raw_scalar.aln"
+      (list "fresh" "(sym rt_b_f64_vec_axpy_u)" (list "(sym rt_b_f64_vec_axpy)" (box-pat)) 0)
+      (list "by-param" "(sym rt_b_f64_vec_axpy_u)" (list "(sym rt_b_f64_vec_axpy)" (box-pat)) 1)
+      (list "scaled" "(sym rt_b_f64_vec_scale_u)" (list "(sym rt_b_f64_vec_scale)" (box-pat)) 0)
+      (list "by-dot" "(sym rt_b_f64_vec_scale_u)" (list "(sym rt_b_f64_vec_scale)" (box-pat)) 0)
+      (list "chain" "(sym rt_fbip_f64_vec_axpy_u)" (list "(sym rt_fbip_f64_vec_axpy)" (box-pat)) 0)
+      (list "by-box" "(sym rt_b_f64_vec_axpy)" nil 0))
+    (list "f64vec_reduce_nogc_roots.aln"
+      (list "nested" "(sym rt_b_f64_vec_dot_u)" (list "(sym rt_b_f64_vec_dot)" "(sym rt_b_f64_vec_sum)") 0)
+      (list "nested" "(sym rt_b_f64_vec_sum_u)" nil 0))
+    (list "raw_struct_refine_fields.aln"
+      (list "m.rawref/kick" "(l.load (type f64)" (list "(sym rt_b_vec_ref)" "call.rt") 3))))
+
+;; Emits AIR-L for `src` at `opt` into the work directory and returns its text, or nil on failure.
+(def- emit-airl ((alien str) (opt str) (src str) (out str)) (!fs !exec)
+  (let ((r (sh/exec-cmd (list "timeout" "300" alien opt "--emit-air-l" "--file" src "--out" out) "")))
+    (if (fx= (at r 0) 0) (read-file out) nil)))
+
+;; Runs the function checks `specs` of one file against AIR-L text `air`.
+(def- check-specs ((file str) (opt str) (air str) (specs list) (fails i64)) -> i64 !io
+  (if (null specs) fails (check-specs file opt air (cdr specs) (fx+ fails (check-fn file opt air (car specs))))))
+
+;; Runs the AIR-L checks of one corpus entry at -O1 and -O2.
+(def- check-ir ((alien str) (rdir str) (work str) (ent list)) -> i64 (!io !fs !exec)
+  (let* ((file (car ent))
+         (src (join-path rdir file))
+         (a1 (emit-airl alien "-O1" src (join-path work (cat file ".o1.airl"))))
+         (a2 (emit-airl alien "-O2" src (join-path work (cat file ".o2.airl")))))
+    (if (or (null a1) (null a2))
+      (report nil (cat file ": emit-air-l") "compile failed")
+      (check-specs file "-O2" a2 (cdr ent) (check-specs file "-O1" a1 (cdr ent) 0)))))
+
+;; Runs alien-ir-verify --file on one corpus entry for both targets.
+(def- check-irv ((irv str) (rdir str) (ent list)) -> i64 (!io !exec)
+  (let* ((src (join-path rdir (car ent)))
+         (r1 (sh/exec-cmd (list "timeout" "600" irv "--file" src) ""))
+         (r2 (sh/exec-cmd (list "timeout" "600" irv "--file" src "--arch" "aarch64") "")))
+    (fx+ (report (fx= (at r1 0) 0) (cat "alien-ir-verify --file " (car ent)) (s/trunc (cat (at r1 1) (at r1 2)) 600 "..."))
+         (report (fx= (at r2 0) 0) (cat "alien-ir-verify --file " (cat (car ent) " --arch aarch64"))
+           (s/trunc (cat (at r2 1) (at r2 2)) 600 "...")))))
+
+;; Sums the AIR-L check failures over the corpus entries `ents`.
+(def- check-ir-all ((alien str) (rdir str) (work str) (ents list) (n i64)) -> i64 (!io !fs !exec)
+  (if (null ents) n (check-ir-all alien rdir work (cdr ents) (fx+ n (check-ir alien rdir work (car ents))))))
+
+;; Sums the IR-verifier failures over the corpus entries `ents`.
+(def- check-irv-all ((irv str) (rdir str) (ents list) (n i64)) -> i64 (!io !exec)
+  (if (null ents) n (check-irv-all irv rdir (cdr ents) (fx+ n (check-irv irv rdir (car ents))))))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/r16_f64vec_raw_entries_airl_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (rdir (env-or "REGRESS_DIR" "tests/regress"))
+         (_m (sh/mkdir-p work))
+         (f1 (check-ir-all alien rdir work (corpus) 0))
+         (f2 (if (sh/exec-p irv)
+               (check-irv-all irv rdir (corpus) 0)
+               (progn (print (cat "[SKIP] alien-ir-verify --file: " (cat irv " not found"))) 0)))
+         (fails (fx+ f1 f2)))
+    (if (fx= fails 0)
+      (progn (print "r16_f64vec_raw_entries_airl_test: PASS") 0)
+      (progn (print (cat "r16_f64vec_raw_entries_airl_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

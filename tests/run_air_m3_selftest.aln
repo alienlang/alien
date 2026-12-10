@@ -1,0 +1,1364 @@
+#!/usr/bin/env alien-run
+;;; tests/run_air_m3_selftest.aln -- End-to-end AIR Milestone 3 gate:
+;;;   1. Optimizer unit self-test (xa-air-opt-selftest).
+;;;   2. Full-language differential suite (-O1 vs -O2):
+;;;      public_pvec_name, lambda_captures_nested, raw_structs_i64_f64,
+;;;      actors_recv_match, profile_parity, and examples_parity (4 examples).
+;;;   3. AIR self-compile fixed point (AIR-Stage-1 -> AIR-Stage-2 == AIR-Stage-3).
+;;;   4. Benchmark parity (f64_rt, hmac_bulk, mini_alien_eval, mini_alien_parse).
+;;;   5. Hostile sandbox/fast-RA DoS compile-time gate (§13, < 5000ms each).
+;;;   6. Audit regressions (C2, H2, H3, H4+M2, H5, M4, catch+loop -O1/-O2, R2 SIMD/catch, R3 linearity/FBIP,
+;;;      Neon #17 peephole EFLAGS, #18 privileged fix-effects, #19 movdqu-mx frameless check).
+;;; Usage: ./tests/run_air_m3_selftest.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty-or (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Execute body-fn inside an explicit work-dir (created if needed) or a private auto-cleaned temp dir.
+(def run-with-work-dir (args prefix body-fn) (!io !fs !exec !try !dyn)
+  (let ((w-arg (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
+                 (car args)
+                 nil)))
+    (if (not (null w-arg))
+      (if (not (sh/mkdir-p w-arg))
+        (progn
+          (print (cat "FAIL: cannot create work-dir: " w-arg))
+          1)
+        (funcall body-fn w-arg))
+      (sh/with-temp-dir prefix body-fn))))
+
+;; Check whether a selftest output string represents truthy `t` or `(t ...)`.
+(def selftest-ok-out-p (out)
+  (or (equal out "t") (s/starts-with out "(t ")))
+
+;; Build an alien CLI compile argv list for an optimization level (-O1/-O2), extra flags, input file, and output binary.
+(def alien-compile-argv (alien comp opt extra-flags src-path out-elf)
+  (append (list alien "--compiler" comp opt)
+          (append extra-flags (list "--file" src-path "--out-elf" out-elf))))
+
+;; Compile src at -O1 and -O2, assert identical rc and stdout bytes, returning (t . o2-out) or (nil . "").
+(def diff-air (w comp alien name src call-fn extra-flags) (!io !fs !exec)
+  (let* ((aln (sh/path-join w (cat name ".aln")))
+         (o1-bin (sh/path-join w (cat name ".o1")))
+         (o2-bin (sh/path-join w (cat name ".o2")))
+         (_w (write-file aln (cat src "\n")))
+         (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "-O1" extra-flags aln o1-bin) "")))
+    (if (not (fx= (at c-o1 0) 0))
+      (progn
+        (print (cat "FAIL: " name " -O1 compile (rc=" (str (at c-o1 0)) "): "
+                    (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
+        (cons nil ""))
+      (let ((c-o2 (sh/exec-cmd (alien-compile-argv alien comp "-O2" extra-flags aln o2-bin) "")))
+        (if (not (fx= (at c-o2 0) 0))
+          (progn
+            (print (cat "FAIL: " name " -O2 compile (rc=" (str (at c-o2 0)) "): "
+                        (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
+            (cons nil ""))
+          (let* ((r-o1 (sh/exec-cmd (list o1-bin "--call" call-fn) ""))
+                 (r-o2 (sh/exec-cmd (list o2-bin "--call" call-fn) ""))
+                 (o1-rc (at r-o1 0))
+                 (o2-rc (at r-o2 0))
+                 (o1-out (at r-o1 1))
+                 (o2-out (at r-o2 1)))
+            (cond
+              ((not (fx= o1-rc o2-rc))
+               (print (cat "FAIL: " name " exit code mismatch (o1=" (str o1-rc) " o2=" (str o2-rc) ")"))
+               (print (cat "  -O1 err: " (s/rstrip-nl (at r-o1 2))))
+               (print (cat "  -O2 err: " (s/rstrip-nl (at r-o2 2))))
+               (cons nil ""))
+              ((not (equal o1-out o2-out))
+               (print (cat "FAIL: " name " stdout mismatch:"))
+               (print (cat "  -O1: " (s/rstrip-nl o1-out)))
+               (print (cat "  -O2: " (s/rstrip-nl o2-out)))
+               (cons nil ""))
+              (t (cons t o2-out)))))))))
+
+;; Scan forward over ASCII digits starting at i and return the exclusive end index.
+(def scan-digits-end (txt i n)
+  (if (and (fx< i n) (fx>= (at txt i) 48) (fx<= (at txt i) 57))
+    (scan-digits-end txt (fx+ i 1) n)
+    i))
+
+;; Extract the numeric call count after "fib-p calls=" from the first matching stderr line.
+(def extract-fib-calls-loop (lines)
+  (if (null lines)
+    ""
+    (let* ((ln (car lines))
+           (idx (s/index-of ln "fib-p calls=")))
+      (if (fx>= idx 0)
+        (let* ((st (fx+ idx 12))
+               (ed (scan-digits-end ln st (len ln))))
+          (sub ln st ed))
+        (extract-fib-calls-loop (cdr lines))))))
+
+;; Test whether any line in stderr matches the JSON envelope `^{"profile":[...].*}$`.
+(def has-profile-json-line-p (lines)
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln "{\"profile\":[")
+               (fx>= (string-find ln "]" 12) 0)
+               (s/ends-with ln "}"))
+        t
+        (has-profile-json-line-p (cdr lines))))))
+
+;; Verify Step 2d: --profile and --profile-json stdout and fib-p call-count parity between -O1 and -O2.
+(def check-profile-parity (w comp alien) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "prof_test.aln"))
+         (o1-bin (sh/path-join w "prof_o1"))
+         (o2-bin (sh/path-join w "prof_o2"))
+         (_w (write-file src-path
+               (cat "(def fib-p (n)\n"
+                    "  (if (<= n 1) n (+ (fib-p (- n 1)) (fib-p (- n 2)))))\n"
+                    "(def run () (fib-p 10))\n")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" (list "--profile") src-path o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" (list "--profile") src-path o2-bin) "")))
+    (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
+      (progn
+        (print "FAIL: profile_parity compile failed")
+        nil)
+      (let* ((pe (sh/exec-cmd (list o1-bin "--call" "run" "--profile") ""))
+             (pa (sh/exec-cmd (list o2-bin "--call" "run" "--profile") ""))
+             (o1-calls (extract-fib-calls-loop (s/split-lines (at pe 2))))
+             (o2-calls (extract-fib-calls-loop (s/split-lines (at pa 2)))))
+        (cond
+          ((or (not (fx= (at pe 0) 0)) (not (fx= (at pa 0) 0)))
+           (print "FAIL: profile_parity run failed")
+           nil)
+          ((not (equal (at pe 1) (at pa 1)))
+           (print "FAIL: profile_parity stdout mismatch")
+           nil)
+          ((or (fx= (len o1-calls) 0) (equal o1-calls "0") (not (equal o1-calls o2-calls)))
+           (print (cat "FAIL: profile_parity call count mismatch (o1='" o1-calls "' o2='" o2-calls "')"))
+           (print (cat "  -O1 err: " (s/rstrip-nl (at pe 2))))
+           (print (cat "  -O2 err: " (s/rstrip-nl (at pa 2))))
+           nil)
+          (t
+           (let* ((je (sh/exec-cmd (list o1-bin "--call" "run" "--profile-json") ""))
+                  (ja (sh/exec-cmd (list o2-bin "--call" "run" "--profile-json") ""))
+                  (ja-err (at ja 2))
+                  (needle (cat "\"fn\":\"fib-p\",\"calls\":" o1-calls ",\"cycles\":")))
+             (cond
+               ((or (not (fx= (at je 0) 0)) (not (fx= (at ja 0) 0)))
+                (print "FAIL: profile-json run failed")
+                nil)
+               ((not (equal (at je 1) (at ja 1)))
+                (print "FAIL: profile-json stdout mismatch")
+                nil)
+               ((or (not (s/contains ja-err needle))
+                    (not (has-profile-json-line-p (s/split-lines ja-err))))
+                (print "FAIL: profile-json invalid or mismatched JSON at -O2:")
+                (print (cat "  -O2 err: " (s/rstrip-nl ja-err)))
+                nil)
+               (t t)))))))))
+
+;; Compile and run an example program at -O1 and -O2 (optionally passing ALIEN_NODE_COOKIE), asserting stdout parity.
+(def check-example-parity (w comp alien ex-name ex-file ex-flags ex-cookie) (!io !fs !exec)
+  (let* ((o1-bin (sh/path-join w (cat "ex_" ex-name ".o1")))
+         (o2-bin (sh/path-join w (cat "ex_" ex-name ".o2")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" ex-flags ex-file o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" ex-flags ex-file o2-bin) "")))
+    (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
+      (progn
+        (print (cat "FAIL: example " ex-name " compile failed"))
+        nil)
+      (let* ((env-pairs (if (and (stringp ex-cookie) (fx> (len ex-cookie) 0))
+                          (list (cons "ALIEN_NODE_COOKIE" ex-cookie))
+                          nil))
+             (re (sh/exec-env env-pairs (list o1-bin "--call" "demo") ""))
+             (ra (sh/exec-env env-pairs (list o2-bin "--call" "demo") "")))
+        (cond
+          ((or (not (fx= (at re 0) 0)) (not (fx= (at ra 0) 0)))
+           (print (cat "FAIL: example " ex-name " exited non-zero (o1="
+                       (str (at re 0)) " o2=" (str (at ra 0)) ")"))
+           nil)
+          ((not (equal (at re 1) (at ra 1)))
+           (print (cat "FAIL: example " ex-name " stdout mismatch:"))
+           (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+           (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
+           nil)
+          (t t))))))
+
+;; Verify Step 3: AIR-Stage-1 -> AIR-Stage-2 == AIR-Stage-3 byte-exact compiler self-compile fixed point.
+(def check-air-fixed-point (w comp) (!io !fs !exec)
+  (let* ((s1 (sh/path-join w "air_stage1"))
+         (s2 (sh/path-join w "air_stage2"))
+         (s3 (sh/path-join w "air_stage3"))
+         (r1 (sh/exec-timed (list comp "--call" "xa-compile-air-m4b-elf-packed"
+                                  "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s1) "")))
+    (if (not (fx= (at r1 0) 0))
+      (progn
+        (print (cat "FAIL: AIR stage1 compile failed (rc=" (str (at r1 0)) "): "
+                    (s/rstrip-nl (cat (at r1 1) (at r1 2)))))
+        nil)
+      (let ((r2 (sh/exec-timed (list s1 "--call" "xa-compile-air-m4b-elf-packed"
+                                     "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s2) "")))
+        (if (not (fx= (at r2 0) 0))
+          (progn
+            (print (cat "FAIL: AIR stage2 compile failed (rc=" (str (at r2 0)) "): "
+                        (s/rstrip-nl (cat (at r2 1) (at r2 2)))))
+            nil)
+          (let ((r3 (sh/exec-timed (list s2 "--call" "xa-compile-air-m4b-elf-packed"
+                                         "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s3) "")))
+            (if (not (fx= (at r3 0) 0))
+              (progn
+                (print (cat "FAIL: AIR stage3 compile failed (rc=" (str (at r3 0)) "): "
+                            (s/rstrip-nl (cat (at r3 1) (at r3 2)))))
+                nil)
+              (let ((sz2 (sh/file-size s2))
+                    (sz3 (sh/file-size s3)))
+                (if (or (null sz2) (null sz3) (not (= sz2 sz3))
+                        (not (equal (read-file s2) (read-file s3))))
+                  (progn
+                    (print "FAIL: AIR self-compile fixed point mismatch (air_stage2 != air_stage3)")
+                    nil)
+                  (progn
+                    (print (cat "  [PASS] AIR fixed point: stage1=" (str (/ (at r1 3) 1000))
+                                "s stage2=" (str (/ (at r2 3) 1000))
+                                "s stage3=" (str (/ (at r3 3) 1000))
+                                "s (" (str sz2) " B)"))
+                    t))))))))))
+
+;; Compile and execute a benchmark at -O1 and -O2 with run-args, asserting exit 0 and byte-identical stdout.
+(def check-bench-parity (w comp alien b-name b-file run-args) (!io !fs !exec)
+  (let* ((o1-bin (sh/path-join w (cat "bench_" b-name ".o1")))
+         (o2-bin (sh/path-join w (cat "bench_" b-name ".o2")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil b-file o1-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" nil b-file o2-bin) "")))
+    (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
+      (progn
+        (print (cat "FAIL: benchmark " b-name " compile failed"))
+        nil)
+      (let ((re (sh/exec-cmd (cons o1-bin run-args) ""))
+            (ra (sh/exec-cmd (cons o2-bin run-args) "")))
+        (cond
+          ((or (not (fx= (at re 0) 0)) (not (fx= (at ra 0) 0)))
+           (print (cat "FAIL: benchmark " b-name " exited non-zero (o1="
+                       (str (at re 0)) " o2=" (str (at ra 0)) ")"))
+           nil)
+          ((not (equal (at re 1) (at ra 1)))
+           (print (cat "FAIL: benchmark " b-name " stdout mismatch:"))
+           (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+           (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
+           nil)
+          (t t))))))
+
+;; Build the x1..x79 diamond conditional let*-bindings for the §13 hostile DoS compile-time gate.
+(def build-diamond-binds (i acc)
+  (if (fx> i 79)
+    (reverse acc)
+    (let* ((prev (fx- i 1))
+           (odd (fx+ (fx* i 2) 1))
+           (line (cat "         (x" (str i) " (if (fx= (fxand x" (str prev)
+                      " 1) 0) (fx+ x" (str prev) " " (str i)
+                      ") (fx+ x" (str prev) " " (str odd) ")))")))
+      (build-diamond-binds (fx+ i 1) (cons line acc)))))
+
+;; Build the nested `(fx+ x1 ... (fx+ x78` summation spine lines for the §13 hostile diamond.
+(def build-diamond-adds (i acc)
+  (if (fx> i 78)
+    (reverse acc)
+    (build-diamond-adds (fx+ i 1) (cons (cat "      (fx+ x" (str i)) acc))))
+
+;; Generate the complete 80-stage hostile-diamond Alien source program matching air_m3_selftest.sh.
+(def build-hostile-diamond-src ()
+  (string-join
+    (append
+      (list "(def hostile-diamond (n)"
+            "  (let* ((x0 n)")
+      (append
+        (build-diamond-binds 1 nil)
+        (append
+          (list "        )"
+                "    (fx+ x0")
+          (append
+            (build-diamond-adds 1 nil)
+            (list "        x79"
+                  (cat (s/repeat ")" 78) ")))")
+                  "(def run () (hostile-diamond 42))")))))
+    "\n"))
+
+;; Verify Step 5 (§13 hostile DoS gate): 80-stage diamond AIR compile, sandbox compile+run, and RA stress all < 5000ms.
+(def check-hostile-dos-gate (w comp alien) (!io !fs !exec)
+  (let* ((dos-aln (sh/path-join w "dos_hostile.aln"))
+         (dos-o1 (sh/path-join w "dos_hostile_o1"))
+         (dos-o2 (sh/path-join w "dos_hostile_o2"))
+         (_w (write-file dos-aln (cat (build-hostile-diamond-src) "\n")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil dos-aln dos-o1) ""))
+         (ca (sh/exec-timed (alien-compile-argv alien comp "-O2" nil dos-aln dos-o2) ""))
+         (dos-ms (at ca 3)))
+    (cond
+      ((or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
+       (print "FAIL: hostile 80-stage diamond compile failed")
+       nil)
+      ((>= dos-ms 5000)
+       (print (cat "FAIL: hostile 80-stage diamond -O2 compile took " (str dos-ms) "ms (limit < 5000ms)"))
+       nil)
+      (t
+       (let* ((re (sh/exec-cmd (list dos-o1 "--call" "run") ""))
+              (ra (sh/exec-cmd (list dos-o2 "--call" "run") "")))
+         (if (or (not (fx= (at re 0) (at ra 0))) (not (equal (at re 1) (at ra 1))))
+           (progn
+             (print (cat "FAIL: hostile 80-stage diamond -O1 vs -O2 mismatch (o1_rc="
+                         (str (at re 0)) " o2_rc=" (str (at ra 0)) ")"))
+             (print (cat "  -O1: " (s/rstrip-nl (at re 1))))
+             (print (cat "  -O2: " (s/rstrip-nl (at ra 1))))
+             nil)
+           (let* ((rsb (sh/exec-timed
+                         (list alien "--compiler" comp "--jit-aln" dos-aln "--sandbox" "--run" "run") ""))
+                  (sb-ms (at rsb 3)))
+             (cond
+               ((not (fx= (at rsb 0) 0))
+                (print (cat "FAIL: hostile 80-stage diamond sandbox failed (rc=" (str (at rsb 0)) ")"))
+                nil)
+               ((>= sb-ms 5000)
+                (print (cat "FAIL: hostile 80-stage diamond sandbox compile+run took "
+                            (str sb-ms) "ms (limit < 5000ms)"))
+                nil)
+               ((not (equal (at re 1) (at rsb 1)))
+                (print "FAIL: hostile 80-stage diamond -O1 vs sandbox mismatch")
+                nil)
+               (t
+                (let* ((rra (sh/exec-timed (list comp "--call" "xa-air-ra-bench-suite") ""))
+                       (ra-rc (at rra 0))
+                       (ra-ms (at rra 3))
+                       (ra-out (s/rstrip-nl (cat (at rra 1) (at rra 2)))))
+                  (cond
+                    ((not (selftest-ok-out-p ra-out))
+                     (print (cat "FAIL: xa-air-ra-bench-suite (rc=" (str ra-rc) "): " ra-out))
+                     nil)
+                    ((or (not (fx= ra-rc 0)) (>= ra-ms 5000))
+                     (print (cat "FAIL: xa-air-ra-bench-suite failed or exceeded 5000ms (rc="
+                                 (str ra-rc) ", " (str ra-ms) "ms)"))
+                     nil)
+                    (t
+                     (print (cat "  [PASS] hostile DoS gate: o2=" (str dos-ms)
+                                 "ms sb=" (str sb-ms) "ms ra-stress=" (str ra-ms)
+                                 "ms (out=" (s/rstrip-nl (at ra 1)) ")"))
+                     t))))))))))))
+
+;; Run verifier entrypoint (xa-air-verify-str or xa-air-verify-str-priv) on air-path and return #(rc out err).
+(def run-air-verify (comp fn-name air-path) !exec
+  (let ((res (sh/exec-cmd (list comp "--call" fn-name "--file-arg" air-path) "")))
+    (vec (at res 0) (s/rstrip-nl (at res 1)) (s/rstrip-nl (at res 2)))))
+
+;; Assert verifier returns exit 0 and exact "(t nil)".
+(def verify-expect-ok (comp fn-name air-path label) (!io !exec)
+  (let* ((r (run-air-verify comp fn-name air-path))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (and (fx= rc 0) (equal out "(t nil)"))
+      t
+      (progn
+        (print (cat "FAIL: " label " (rc=" (str rc) "): " (if (fx> (len out) 0) out err)))
+        nil))))
+
+;; Assert verifier returns exit 0 and rejects the module with "(nil ...)".
+(def verify-expect-reject (comp fn-name air-path label) (!io !exec)
+  (let* ((r (run-air-verify comp fn-name air-path))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (and (fx= rc 0) (s/starts-with out "(nil "))
+      t
+      (progn
+        (print (cat "FAIL: " label " (rc=" (str rc) "): " (if (fx> (len out) 0) out err)))
+        nil))))
+
+;; Verify Audit 6a (C2): catch-return + __xa_setq across AIR-H/AIR-L verify/eval plus native recv-match parity.
+(def check-audit-c2 (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((c2-aln (sh/path-join w "c2_catch_setq.aln"))
+         (c2-h (sh/path-join w "c2_h.air"))
+         (c2-l (sh/path-join w "c2_l.air"))
+         (src (string-join
+                (list "(def c2-local (flag)"
+                      "  (let ((x 10))"
+                      "    (let ((r (catch-return"
+                      "               (progn"
+                      "                 (__xa_setq x 11)"
+                      "                 (if flag (return-val 99) nil)"
+                      "                 (__xa_setq x 20)"
+                      "                 x))))"
+                      "      (list r x))))"
+                      "(def c2-helper (flag)"
+                      "  (if flag (return-val 77) 5))"
+                      "(def c2-cross (flag)"
+                      "  (let ((x 10))"
+                      "    (let ((r (catch-return"
+                      "               (progn"
+                      "                 (let ((v (c2-helper flag)))"
+                      "                   (__xa_setq x 30)"
+                      "                   (fx+ v x))))))"
+                      "      (list r x))))"
+                      "(def c2-inner-let ()"
+                      "  (let ((x 7))"
+                      "    (let ((r (catch-return"
+                      "               (let ((y 1))"
+                      "                 (__xa_setq y 2)"
+                      "                 (__xa_setq x 17)"
+                      "                 (return-val 100)))))"
+                      "      (list r x))))"
+                      "(def run ()"
+                      "  (list (c2-local t) (c2-local nil) (c2-cross t) (c2-cross nil) (c2-inner-let)))")
+                "\n"))
+         (_w (write-file c2-aln (cat src "\n")))
+         (lh (sh/exec-cmd (list comp "--call" "xa-air-lower-src-h-text" "--file-arg" c2-aln "--raw") ""))
+         (ll (sh/exec-cmd (list comp "--call" "xa-air-lower-src-l-text" "--file-arg" c2-aln "--raw") "")))
+    (if (or (not (fx= (at lh 0) 0)) (not (fx= (at ll 0) 0)))
+      (progn
+        (print "FAIL: C2 lowering failed")
+        nil)
+      (let ((_wh (write-file c2-h (at lh 1)))
+            (_wl (write-file c2-l (at ll 1))))
+        (if (or (not (verify-expect-ok comp "xa-air-verify-str" c2-h "C2 AIR-H verify failed"))
+                (not (verify-expect-ok comp "xa-air-verify-str" c2-l "C2 AIR-L verify failed")))
+          nil
+          (let* ((eh (sh/exec-cmd (list eval-bin "--check-facts" "--file" c2-h "--call" "run") ""))
+                 (el (sh/exec-cmd (list eval-bin "--check-facts" "--file" c2-l "--call" "run") ""))
+                 (ev-h (s/rstrip-nl (at eh 1)))
+                 (ev-l (s/rstrip-nl (at el 1)))
+                 (exp "((99 11) (20 20) (77 10) (35 30) (100 17))"))
+            (if (or (not (fx= (at eh 0) 0)) (not (fx= (at el 0) 0))
+                    (not (equal ev-h exp)) (not (equal ev-l exp)))
+              (progn
+                (print (cat "FAIL: C2 eval mismatch: exp='" exp "' air-h='" ev-h "' air-l='" ev-l "'"))
+                nil)
+              (car (diff-air w comp alien "c2_recv_catch"
+                     (string-join
+                       (list "(def run () !actors"
+                             "  (progn"
+                             "    (send (self) (list (quote ping) 42))"
+                             "    (catch-return"
+                             "      (recv-match"
+                             "        ((list (quote ping) v) (return-val (fx+ v 1)))"
+                             "        ((:after 50) 0)))))")
+                       "\n")
+                     "run" nil)))))))))
+
+;; Verify Audit 6b (H2): x64 backend selftest and large 2^59 fixnum shift parity.
+(def check-audit-h2 (w comp alien) (!io !fs !exec)
+  (let* ((be (sh/exec-cmd (list comp "--call" "xa-be-x64-selftest") ""))
+         (be-rc (at be 0))
+         (be-out (s/rstrip-nl (cat (at be 1) (at be 2))))
+         (ae (sh/exec-cmd (list comp "--call" "xa-be-x64-adj-evict-selftest") ""))
+         (ae-out (s/rstrip-nl (cat (at ae 1) (at ae 2)))))
+    (cond
+      ((or (not (fx= be-rc 0)) (not (selftest-ok-out-p be-out)))
+       (progn
+         (print (cat "FAIL: xa-be-x64-selftest (H2) (rc=" (str be-rc) "): " be-out))
+         nil))
+      ((or (not (fx= (at ae 0) 0)) (not (equal ae-out "t")))
+       (progn
+         (print (cat "FAIL: xa-be-x64-adj-evict-selftest (rc=" (str (at ae 0)) "): " ae-out))
+         nil))
+      (t
+       (car (diff-air w comp alien "h2_big_shift"
+              (string-join
+                (list "(def run ()"
+                      "  (let ((k 576460752303423488))"
+                      "    (list (fxshl 1 59) (fxshl 3 k) (fxshr k 58) (fxand k 63))))")
+                "\n")
+              "run" nil))))))
+
+;; Verify Audit 6c (H3): closure capability escape rejection at compile time and verifier tamper rejection.
+(def check-audit-h3 (w comp alien) (!io !fs !exec)
+  (let* ((b1-aln (sh/path-join w "h3_bad1.aln"))
+         (b2-aln (sh/path-join w "h3_bad2.aln"))
+         (g-aln (sh/path-join w "h3_good.aln"))
+         (g-air (sh/path-join w "h3_good.air"))
+         (vb1-air (sh/path-join w "h3_vbad1.air"))
+         (vb2-air (sh/path-join w "h3_vbad2.air"))
+         (_w1 (write-file b1-aln "(def f () (lambda () (print 1)))\n(def run () (f))\n"))
+         (_w2 (write-file b2-aln "(def f () !dyn (funcall (lambda () (print 1))))\n(def run () (f))\n"))
+         (_w3 (write-file g-aln "(def f () (!io !dyn) (lambda () (print 1)))\n(def run () (!io !dyn) (f))\n"))
+         (r1 (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" b1-aln
+                                "--out" (sh/path-join w "h3_bad1.air")) ""))
+         (r2 (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" b2-aln
+                                "--out" (sh/path-join w "h3_bad2.air")) "")))
+    (cond
+      ((fx= (at r1 0) 0)
+       (print "FAIL: H3 bad1 unexpectedly succeeded")
+       nil)
+      ((fx= (at r2 0) 0)
+       (print "FAIL: H3 bad2 unexpectedly succeeded")
+       nil)
+      (t
+       (let ((rg (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" g-aln "--out" g-air) "")))
+         (cond
+           ((not (fx= (at rg 0) 0))
+            (progn
+              (print "FAIL: H3 good --emit-air failed")
+              nil))
+           ((not (verify-expect-ok comp "xa-air-verify-str" g-air "H3 good verify failed"))
+            nil)
+           (t
+            (let* ((good-txt (read-file g-air))
+                   (t1 (s/replace-all (s/replace-all good-txt "(caps io dyn)" "") "(caps dyn io)" ""))
+                   (t2 (s/replace-all (s/replace-all good-txt "(caps io dyn)" "(caps dyn)") "(caps dyn io)" "(caps dyn)"))
+                   (_wb1 (write-file vb1-air t1))
+                   (_wb2 (write-file vb2-air t2)))
+              (and (verify-expect-reject comp "xa-air-verify-str" vb1-air
+                     "H3 verifier did not reject stripped caps")
+                   (verify-expect-reject comp "xa-air-verify-str" vb2-air
+                     "H3 verifier did not reject !dyn-only caps on !io closure")
+                   (check-h3-overdeclared w comp alien))))))))))
+
+;; H3 over-declaration: a pure caller may call or pass a function declaring an !io it never uses (the frontend charges
+;; a caller what its callees use), so the AIR verifier behind --emit-air-l, --verify-ir and wasm32 must accept it too.
+(def check-h3-overdeclared (w comp alien) (!io !fs !exec)
+  (let* ((src (sh/path-join w "h3_overdecl.aln"))
+         (_w (write-file src (cat "(def f ((x i64)) -> i64 !io x)\n(def g ((h (fn (i64) i64))) -> i64 (funcall h 1))\n"
+                                  "(def run () -> i64 (+ (f 1234566) (g f)))\n")))
+         (base (list alien "--compiler" comp "--file" src))
+         (rl (sh/exec-cmd (append base (list "--emit-air-l" "--out" (sh/path-join w "h3_overdecl.air"))) ""))
+         (rv (sh/exec-cmd (append base (list "--verify-ir" "--run" "run")) ""))
+         (rw (sh/exec-cmd (append base (list "--target" "wasm32-wasi" "--out-obj" (sh/path-join w "h3_overdecl.wasm"))) "")))
+    (cond
+      ((not (fx= (at rl 0) 0)) (progn (print (cat "FAIL: H3 over-declared --emit-air-l: " (at rl 2))) nil))
+      ((not (and (fx= (at rv 0) 0) (s/contains (cat "\n" (at rv 1)) "\n1234567\n")))
+       (progn (print (cat "FAIL: H3 over-declared --verify-ir: " (at rv 1) (at rv 2))) nil))
+      ((not (fx= (at rw 0) 0)) (progn (print (cat "FAIL: H3 over-declared wasm32: " (at rw 2))) nil))
+      (t t))))
+
+;; Verify Audit 6d (H4+M2): AIR-L host-load shortcuts (vec-ref, str byte, map get) and raw-struct equal.
+(def check-audit-h4-m2 (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((aln (sh/path-join w "h4_m2.aln"))
+         (air (sh/path-join w "h4_m2.air"))
+         (src (string-join
+                (list "(defstruct Pt (x f64) (y f64))"
+                      "(def t_vecref () (vec-ref #(10 20 30) 1))"
+                      "(def t_strbyte () (byte \"abc\" 1))"
+                      "(def t_mapget () (let ((m (map (quote a) 42))) (if (mapp m) (get m (quote a)) 0)))"
+                      "(def t_raweq () (equal (make-Pt 1.0 2.0) (make-Pt 1.0 2.0)))"
+                      "(def t_rawne () (equal (make-Pt 1.0 2.0) (make-Pt 1.0 3.0)))"
+                      "(def run () (list (t_vecref) (t_strbyte) (t_mapget) (t_raweq) (t_rawne)))")
+                "\n"))
+         (_w (write-file aln (cat src "\n")))
+         (em (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l" "--file" aln "--out" air) "")))
+    (if (not (fx= (at em 0) 0))
+      (progn
+        (print "FAIL: H4+M2 --emit-air-l failed")
+        nil)
+      (let* ((rv (sh/exec-cmd (list eval-bin "--check-facts" "--file" air "--call" "t_vecref") ""))
+             (rs (sh/exec-cmd (list eval-bin "--check-facts" "--file" air "--call" "t_strbyte") ""))
+             (rm (sh/exec-cmd (list eval-bin "--check-facts" "--file" air "--call" "t_mapget") ""))
+             (req (sh/exec-cmd (list eval-bin "--check-facts" "--file" air "--call" "t_raweq") ""))
+             (rne (sh/exec-cmd (list eval-bin "--check-facts" "--file" air "--call" "t_rawne") ""))
+             (hv (s/rstrip-nl (at rv 1)))
+             (hs (s/rstrip-nl (at rs 1)))
+             (hm (s/rstrip-nl (at rm 1)))
+             (meq (s/rstrip-nl (at req 1)))
+             (mne (s/rstrip-nl (at rne 1))))
+        (if (or (not (fx= (at rv 0) 0)) (not (fx= (at rs 0) 0)) (not (fx= (at rm 0) 0))
+                (not (fx= (at req 0) 0)) (not (fx= (at rne 0) 0))
+                (not (equal hv "20")) (not (equal hs "98")) (not (equal hm "42"))
+                (not (equal meq "t")) (not (equal mne "nil")))
+          (progn
+            (print (cat "FAIL: H4+M2 eval mismatch: vec=" hv " str=" hs
+                        " map=" hm " eq=" meq " ne=" mne))
+            nil)
+          t)))))
+
+;; Verify Audit 6e (H5): 2^61 constant index on h.vec.ref and h.str.byte must trap OOB after h2l lowering.
+(def check-audit-h5 (w comp eval-bin) (!io !fs !exec)
+  (let* ((airh (sh/path-join w "h5_oob.airh"))
+         (airl (sh/path-join w "h5_oob.airl"))
+         (src (string-join
+                (list "(air-module h5_mod"
+                      "  (attrs target-independent)"
+                      "  (data d0 string \"abc\")"
+                      "  (func t_vec () -> (val)"
+                      "    (attrs (effects read write alloc move hp trap))"
+                      "    (block entry ()"
+                      "      (= (c0 val) (h.const 10))"
+                      "      (= (c1 val) (h.const 20))"
+                      "      (= (v val) (h.vec.new c0 c1))"
+                      "      (= (r val) (h.vec.ref v (i 2305843009213693952)))"
+                      "      (ret r)))"
+                      "  (func t_str () -> (val)"
+                      "    (attrs (effects read trap))"
+                      "    (block entry ()"
+                      "      (= (s val) (h.const (data d0)))"
+                      "      (= (r val) (h.str.byte s (i 2305843009213693952)))"
+                      "      (ret r))))")
+                "\n"))
+         (_w (write-file airh (cat src "\n"))))
+    (if (not (verify-expect-ok comp "xa-air-verify-str" airh "H5 AIR-H verify failed"))
+      nil
+      (let ((hl (sh/exec-cmd (list comp "--call" "xa-air-h2l-text" "--file-arg" airh "--raw") "")))
+        (if (not (fx= (at hl 0) 0))
+          (progn
+            (print "FAIL: H5 h2l lowering failed")
+            nil)
+          (let* ((_wl (write-file airl (at hl 1)))
+                 (rv (sh/exec-cmd (list eval-bin "--check-facts" "--file" airl "--call" "t_vec") ""))
+                 (rs (sh/exec-cmd (list eval-bin "--check-facts" "--file" airl "--call" "t_str") "")))
+            (cond
+              ((fx= (at rv 0) 0)
+               (print (cat "FAIL: H5 h.vec.ref 2^61 did not trap OOB (out="
+                           (s/rstrip-nl (cat (at rv 1) (at rv 2))) ")"))
+               nil)
+              ((fx= (at rs 0) 0)
+               (print (cat "FAIL: H5 h.str.byte 2^61 did not trap OOB (out="
+                           (s/rstrip-nl (cat (at rs 1) (at rs 2))) ")"))
+               nil)
+              (t t))))))))
+
+;; Verify Audit 6f (M4) and 6g (nested catch-return + loop fact isolation at -O1 and -O2).
+(def check-audit-m4-and-catch-loop (w comp alien) (!io !fs !exec)
+  (let* ((m4-src (string-join
+                   (list "(defstruct RawPt (x f64) (y f64))"
+                         "(defstruct RawI2 (a i64) (b i64))"
+                         "(def use-rawpt ((p RawPt)) -> f64 (f64+ (RawPt-x p) (RawPt-y p)))"
+                         "(def use-rawi2 ((q RawI2)) -> i64 (+ (RawI2-a q) (RawI2-b q)))"
+                         "(def dyn-raw (k)"
+                         "  (cond"
+                         "    ((fx= k 0) (make-RawPt 1.5 2.5))"
+                         "    ((fx= k 1) (vec (quote __struct_rawpt) 1.0 \"bad\"))"
+                         "    ((fx= k 2) (vec (quote RawPt) 1.0 \"bad\"))"
+                         "    ((fx= k 3) (make-RawI2 10 32))"
+                         "    ((fx= k 4) (vec (quote __struct_rawi2) 10 \"bad\"))"
+                         "    (t (vec (quote RawI2) 10 \"bad\"))))"
+                         "(def ok-rawpt () (f64->str (use-rawpt (dyn-raw 0))))"
+                         "(def bad-rawpt-1 () (use-rawpt (dyn-raw 1)))"
+                         "(def bad-rawpt-2 () (use-rawpt (dyn-raw 2)))"
+                         "(def ok-rawi2 () (use-rawi2 (dyn-raw 3)))"
+                         "(def bad-rawi2-1 () (use-rawi2 (dyn-raw 4)))"
+                         "(def bad-rawi2-2 () (use-rawi2 (dyn-raw 5)))"
+                         "(def try-err (fn) !try"
+                         "  (let ((r (xa-try fn)))"
+                         "    (if (eq (at r 0) (quote ok)) (list (quote ok) (at r 1)) (quote err))))"
+                         "(def run () !try"
+                         "  (list (try-err ok-rawpt)"
+                         "        (try-err bad-rawpt-1)"
+                         "        (try-err bad-rawpt-2)"
+                         "        (try-err ok-rawi2)"
+                         "        (try-err bad-rawi2-1)"
+                         "        (try-err bad-rawi2-2)))")
+                   "\n"))
+         (r-m4 (diff-air w comp alien "m4_raw_guard" m4-src "run" nil))
+         (m4-out (s/rstrip-nl (cdr r-m4))))
+    (cond
+      ((not (car r-m4)) nil)
+      ((not (equal m4-out "((ok \"4.0\") err err (ok 42) err err)"))
+       (print (cat "FAIL: M4 raw struct guard mismatch: got " m4-out))
+       nil)
+      (t
+       (let* ((cl-src (string-join
+                        (list "(def cr-helper (n) (if (> n 0) (return-val 99) 10))"
+                              "(def nested-cr (n a b)"
+                              "  (catch-return"
+                              "    (let* ((x (catch-return (+ (cr-helper n) a)))"
+                              "           (y (catch-return (if (> n 1) (return-val (+ x b)) (+ x 1)))))"
+                              "      (+ x y))))"
+                              "(def loop-facts (n acc) !try"
+                              "  (if (<= n 0)"
+                              "    acc"
+                              "    (let* ((v (if (= (mod n 2) 0) (cons n 1) n))"
+                              "           (r (catch-return"
+                              "                (let ((t0 (xa-try (lambda () (if (pairp v) (+ (car v) (cdr v)) (error \"odd\"))))))"
+                              "                  (if (eq (vec-ref t0 0) (quote ok))"
+                              "                    (return-val (vec-ref t0 1))"
+                              "                    (if (pairp v) 999 -1))))))"
+                              "      (loop-facts (- n 1) (+ acc r)))))"
+                              "(def run () !try"
+                              "  (list (nested-cr 0 2 3) (nested-cr 1 2 3) (nested-cr 2 2 3) (loop-facts 10 0)))")
+                        "\n"))
+              (r-cl1 (diff-air w comp alien "catch_loop_facts" cl-src "run" nil))
+              (r-cl2 (if (car r-cl1)
+                       (diff-air w comp alien "catch_loop_facts_o2" cl-src "run" (list "-O2"))
+                       (cons nil "")))
+              (cl-out (s/rstrip-nl (cdr r-cl1))))
+         (cond
+           ((or (not (car r-cl1)) (not (car r-cl2))) nil)
+           ((not (equal cl-out "(25 199 201 30)"))
+            (print (cat "FAIL: catch_loop_facts mismatch: " cl-out))
+            nil)
+           (t
+            (print "  [PASS] audit-regressions (C2, H2, H3, H4+M2, H5, M4, catch+loop)")
+            t)))))))
+
+;; Verify h.catch-ret rejects each disallowed FP/SIMD operand type in ctys.
+(def check-r2-catch-bad-types (w comp ctys) (!io !fs !exec)
+  (if (null ctys)
+    t
+    (let* ((cty (car ctys))
+           (path (sh/path-join w "r2_catch_bad.airh"))
+           (src (string-join
+                  (list "(air-module m_catch"
+                        "  (attrs target-independent)"
+                        (cat "  (func catch_bad ((x " cty ")) -> (val)")
+                        "    (attrs (effects move hp trap noreturn) (caps))"
+                        (cat "    (block entry ((x " cty "))")
+                        "      (h.catch.enter (blk hblk))"
+                        "      (h.catch-ret x))"
+                        "    (block hblk ((hv val))"
+                        "      (attrs handler)"
+                        "      (ret hv))))")
+                  "\n"))
+           (_w (write-file path (cat src "\n"))))
+      (if (verify-expect-reject comp "xa-air-verify-str" path
+            (cat "R2 h.catch-ret with " cty " was not rejected"))
+        (check-r2-catch-bad-types w comp (cdr ctys))
+        nil))))
+
+;; Verify Audit 6h (Round 2): h.catch-ret FP/SIMD rejection and x64 SIMD (vec f64 2) single & MV return compilation.
+(def check-audit-r2 (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((cok-path (sh/path-join w "r2_catch_ok.airh"))
+         (s1-path (sh/path-join w "r2_simd_ret.airl"))
+         (s2-path (sh/path-join w "r2_simd_ret_priv.airl"))
+         (drv-aln (sh/path-join w "r2_comp_simd.aln"))
+         (drv-bin (sh/path-join w "r2_simd_drv"))
+         (_wc (write-file cok-path
+                (cat (string-join
+                       (list "(air-module m_catch"
+                             "  (attrs target-independent)"
+                             "  (func catch_ok ((x val)) -> (val)"
+                             "    (attrs (effects move hp trap noreturn) (caps))"
+                             "    (block entry ((x val))"
+                             "      (h.catch.enter (blk hblk))"
+                             "      (h.catch-ret x))"
+                             "    (block hblk ((hv val))"
+                             "      (attrs handler)"
+                             "      (ret hv))))")
+                       "\n")
+                     "\n"))))
+    (if (or (not (verify-expect-ok comp "xa-air-verify-str" cok-path "R2 valid h.catch-ret failed verify"))
+            (not (check-r2-catch-bad-types w comp (list "f64" "f32" "(vec f64 2)"))))
+      nil
+      (let* ((_ws1 (write-file s1-path
+                     (cat (string-join
+                            (list "(air-module m"
+                                  "  (func f_only () -> ((vec f64 2))"
+                                  "    (attrs (effects) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (v (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))"
+                                  "      (ret v)))"
+                                  "  (func f_mv () -> (i64 i64 i64 i64 i64 i64 i64 i64 (vec f64 2))"
+                                  "    (attrs (effects) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (v (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))"
+                                  "      (ret (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) v)))"
+                                  "  (func caller () -> (f64)"
+                                  "    (attrs (effects trap) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (v0 (vec f64 2)) (call f_only))"
+                                  "      (= ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (v1 (vec f64 2))) (call f_mv))"
+                                  "      (= (r0 f64) (v.reduce v0))"
+                                  "      (= (r1 f64) (v.reduce v1))"
+                                  "      (= (s f64) (l.fadd r0 r1))"
+                                  "      (ret s))))")
+                            "\n")
+                          "\n")))
+             (_ws2 (write-file s2-path
+                     (cat (string-join
+                            (list "(air-module m_priv"
+                                  "  (attrs privileged)"
+                                  "  (func f_only () -> ((vec f64 2))"
+                                  "    (attrs (effects read write) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (p ptr) (l.alloca (i 16)))"
+                                  "      (l.store (type f64) p (i 0) (f 1.5))"
+                                  "      (l.store (type f64) p (i 8) (f 4.25))"
+                                  "      (= (v (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))"
+                                  "      (ret v)))"
+                                  "  (func f_mv () -> (i64 i64 i64 i64 i64 i64 i64 i64 (vec f64 2))"
+                                  "    (attrs (effects read write) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (p ptr) (l.alloca (i 16)))"
+                                  "      (l.store (type f64) p (i 0) (f 2.25))"
+                                  "      (l.store (type f64) p (i 8) (f 7.5))"
+                                  "      (= (v (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))"
+                                  "      (ret (i 10) (i 11) (i 12) (i 13) (i 14) (i 15) (i 16) (i 17) v)))"
+                                  "  (func caller () -> (f64)"
+                                  "    (attrs (effects read write trap) (caps))"
+                                  "    (block entry ()"
+                                  "      (= (v0 (vec f64 2)) (call f_only))"
+                                  "      (= ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (v1 (vec f64 2))) (call f_mv))"
+                                  "      (= (p ptr) (l.alloca (i 16)))"
+                                  "      (v.store (type (vec f64 2)) p (i 0) v1)"
+                                  "      (= (l0 f64) (l.load (type f64) p (i 0)))"
+                                  "      (= (l1 f64) (l.load (type f64) p (i 8)))"
+                                  "      (= (r0 f64) (v.reduce v0))"
+                                  "      (= (sumi i64) (l.add a0 a7))"
+                                  "      (= (sumf f64) (l.cvt.f64.i64 sumi))"
+                                  "      (= (lsum f64) (l.fadd l0 l1))"
+                                  "      (= (s0 f64) (l.fadd r0 lsum))"
+                                  "      (= (s1 f64) (l.fadd s0 sumf))"
+                                  "      (ret s1))))")
+                            "\n")
+                          "\n"))))
+        (if (or (not (verify-expect-ok comp "xa-air-verify-str" s1-path "R2 simd_ret AIR verify failed (v1)"))
+                (not (verify-expect-ok comp "xa-air-verify-str-priv" s2-path "R2 simd_ret AIR verify failed (v2)")))
+          nil
+          (let* ((e1 (sh/exec-cmd (list eval-bin "--check-facts" "--file" s1-path "--call" "caller") ""))
+                 (e2 (sh/exec-cmd (list eval-bin "--check-facts" "--file" s2-path "--call" "caller") ""))
+                 (ev1 (s/rstrip-nl (at e1 1)))
+                 (ev2 (s/rstrip-nl (at e2 1))))
+            (if (or (not (fx= (at e1 0) 0)) (not (fx= (at e2 0) 0))
+                    (not (equal ev1 "6.0")) (not (equal ev2 "42.5")))
+              (progn
+                (print (cat "FAIL: R2 simd_ret eval mismatch: ev1=" ev1 " ev2=" ev2))
+                nil)
+              (let* ((drv-src (string-join
+                                (list "(def test-x64-simd-ret (src)"
+                                      "  (let* ((pr (xa-air-parse-str src))"
+                                      "         (mod (if (car pr) (cdr pr) (error \"parse\")))"
+                                      "         (flm (->> (map)"
+                                      "                (xa-sb-put \"f_only\" (list \"xfn_f_only\" \"xclo_f_only\" 0))"
+                                      "                (xa-sb-put \"f_mv\" (list \"xfn_f_mv\" \"xclo_f_mv\" 0))"
+                                      "                (xa-sb-put \"caller\" (list \"xfn_caller\" \"xclo_caller\" 0))))"
+                                      "         (cmod0 (xa-cmod-new))"
+                                      "         (rfull (xa-be-x64-compile-mod-opts mod flm cmod0 nil t))"
+                                      "         (rfast (xa-be-x64-compile-mod-opts mod flm cmod0 t t)))"
+                                      "    (list (not (xa-air-err-p rfull))"
+                                      "          (not (xa-air-err-p rfast))"
+                                      "          (xa-be-x64-check-all-fns-ir (nth 0 (cdr rfull)) (xa-air-mod-funcs mod))"
+                                      "          (xa-be-x64-check-all-fns-ir (nth 0 (cdr rfast)) (xa-air-mod-funcs mod)))))")
+                                "\n"))
+                     (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
+                     (cdrv (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil drv-aln drv-bin) "")))
+                (if (not (fx= (at cdrv 0) 0))
+                  (progn
+                    (print "FAIL: R2 simd_drv compile failed")
+                    nil)
+                  (let* ((rx1 (sh/exec-cmd (list drv-bin "--call" "test-x64-simd-ret" "--file-arg" s1-path) ""))
+                         (rx2 (sh/exec-cmd (list drv-bin "--call" "test-x64-simd-ret" "--file-arg" s2-path) ""))
+                         (x1 (s/rstrip-nl (at rx1 1)))
+                         (x2 (s/rstrip-nl (at rx2 1))))
+                    (if (or (not (fx= (at rx1 0) 0)) (not (fx= (at rx2 0) 0))
+                            (not (equal x1 "(t t t t)")) (not (equal x2 "(t t t t)")))
+                      (progn
+                        (print (cat "FAIL: R2 x64 SIMD return compile failed: r1=" x1 " r2=" x2))
+                        nil)
+                      t)))))))))))
+
+;; Verify Audit 6i (Round 3): unique/reuse linearity verifier rejects >1-use reuse and accepts linear reuse chain.
+(def check-audit-r3-linearity (w comp) (!io !fs !exec)
+  (let* ((bad-path (sh/path-join w "r3_reuse_bad.airh"))
+         (ok-path (sh/path-join w "r3_reuse_ok.airh"))
+         (_w1 (write-file bad-path
+                (cat (string-join
+                       (list "(air-module m_trig (attrs target-independent)"
+                             "  (func f ((k1 val) (v1 val) (k2 val) (v2 val)) -> (val)"
+                             "    (attrs (effects read write alloc move hp trap div) (caps))"
+                             "    (block entry ((k1 val) (v1 val) (k2 val) (v2 val))"
+                             "      (= (m0 val) (call.rt \"rt_b_make_map\"))"
+                             "      (= (m1 val) (h.map.put m0 k1 v1) (facts unique))"
+                             "      (= (m2 val) (h.map.put m1 k2 v2))"
+                             "      (= (m3 val) (h.map.put.reuse m1 k1 v2))"
+                             "      (ret m3))))")
+                       "\n")
+                     "\n")))
+         (_w2 (write-file ok-path
+                (cat (string-join
+                       (list "(air-module m_lin (attrs target-independent)"
+                             "  (func f ((k1 val) (v1 val) (k2 val) (v2 val)) -> (val)"
+                             "    (attrs (effects read write alloc move hp trap div) (caps))"
+                             "    (block entry ((k1 val) (v1 val) (k2 val) (v2 val))"
+                             "      (= (m0 val) (call.rt \"rt_b_make_map\"))"
+                             "      (= (m1 val) (h.map.put m0 k1 v1) (facts unique))"
+                             "      (= (m2 val) (h.map.put.reuse m1 k2 v2) (facts unique))"
+                             "      (= (m3 val) (h.map.put.reuse m2 k1 v2))"
+                             "      (ret m3))))")
+                       "\n")
+                     "\n"))))
+    (and (verify-expect-reject comp "xa-air-verify-str" bad-path
+           "R3 non-linear h.map.put.reuse was not rejected")
+         (verify-expect-ok comp "xa-air-verify-str" ok-path
+           "R3 linear reuse chain failed verify"))))
+
+;; Verify Audit 6j (Round 3 re-audit): lowered allocation unique facts and rt_fbip_vec_set (reuse t) gate.
+(def check-audit-r3-fbip (w comp) (!io !fs !exec)
+  (let* ((la-path (sh/path-join w "r3_lowered_alloc_ok.airl"))
+         (fb-bad (sh/path-join w "r3_fbip_noreuse.airl"))
+         (fb-ok (sh/path-join w "r3_fbip_reuse.airl"))
+         (_w1 (write-file la-path
+                (cat (string-join
+                       (list "(air-module m_alloc_uniq"
+                             "  (attrs privileged target-independent)"
+                             "  (func f_ok ((x val) (f f64)) -> (val val val)"
+                             "    (attrs (effects read write alloc move hp trap div) (caps))"
+                             "    (block entry ((x val) (f f64))"
+                             "      (= (p ptr) (l.alloc (i 24) (i 6152)))"
+                             "      (l.store (type val) p (i 8) x)"
+                             "      (l.store (type val) p (i 16) x)"
+                             "      (= (v0 val) (l.tag p (i 1)) (facts unique))"
+                             "      (= (v1 val) (call.rt \"rt_b_vec\" x x) (facts unique))"
+                             "      (= (v2 val) (call.rt \"rt_f64_box\" f) (facts unique))"
+                             "      (ret v0 v1 v2))))")
+                       "\n")
+                     "\n")))
+         (_w2 (write-file fb-bad
+                (cat (string-join
+                       (list "(air-module m_fbip_bad"
+                             "  (attrs privileged target-independent)"
+                             "  (func f_bad ((x val)) -> (val)"
+                             "    (attrs (effects read write alloc move hp trap div) (caps))"
+                             "    (block entry ((x val))"
+                             "      (= (v0 val) (call.rt \"rt_b_vec\" x) (facts unique))"
+                             "      (= (idx val) (h.const (i 0)))"
+                             "      (= (v1 val) (call.rt \"rt_fbip_vec_set\" v0 idx x) (facts unique))"
+                             "      (ret v1))))")
+                       "\n")
+                     "\n")))
+         (_w3 (write-file fb-ok
+                (cat (string-join
+                       (list "(air-module m_fbip_ok"
+                             "  (attrs privileged target-independent)"
+                             "  (func f_ok ((x val)) -> (val)"
+                             "    (attrs (effects read write alloc move hp trap div) (caps))"
+                             "    (block entry ((x val))"
+                             "      (= (v0 val) (call.rt \"rt_b_vec\" x) (facts unique))"
+                             "      (= (idx val) (h.const (i 0)))"
+                             "      (= (v1 val) (call.rt \"rt_fbip_vec_set\" v0 idx x) (facts unique) (reuse t))"
+                             "      (ret v1))))")
+                       "\n")
+                     "\n"))))
+    (and (verify-expect-ok comp "xa-air-verify-str-priv" la-path
+           "R3 lowered alloc chain unique verify failed")
+         (verify-expect-reject comp "xa-air-verify-str-priv" fb-bad
+           "R3 rt_fbip_vec_set without (reuse t) was not rejected")
+         (verify-expect-ok comp "xa-air-verify-str-priv" fb-ok
+           "R3 rt_fbip_vec_set with (reuse t) failed verify"))))
+
+;; Run Step 2 (core language diff tests, profile parity, and 4 example parity checks), returning pass-cnt or -1.
+(def run-m3-phase2 (w comp alien) (!io !fs !exec)
+  (let ((r-pvec (diff-air w comp alien "public_pvec_name" "(def xa-pvec-sample () 77)" "xa-pvec-sample" nil)))
+    (cond
+      ((not (car r-pvec)) -1)
+      ((not (equal (s/rstrip-nl (cdr r-pvec)) "77"))
+       (print (cat "FAIL: public_pvec_name expected 77, got: " (s/rstrip-nl (cdr r-pvec))))
+       -1)
+      (t
+        (let* ((lam-src (string-join
+                        (list "(def make-adder (k) !dyn"
+                              "  (lambda (x) (+ x k)))"
+                              "(def make-3 (a) !dyn"
+                              "  (lambda (b)"
+                              "    (lambda (c)"
+                              "      (lambda (d) (+ a b c d)))))"
+                              "(def apply-twice (f x) !dyn"
+                              "  (funcall f (funcall f x)))"
+                              "(def run () !dyn"
+                              "  (let* ((z0 (lambda (x) (fx+ x 1)))"
+                              "         (znull (lambda () 42))"
+                              "         (add5 (make-adder 5))"
+                              "         (c1 (make-3 10))"
+                              "         (c2 (funcall c1 20))"
+                              "         (c3 (funcall c2 30))"
+                              "         (base 7)"
+                              "         (pv (pmap-vec (lambda (x) (+ x base)) (vec 1 2 3 4)))"
+                              "         (pf (pfold (lambda (k) (* k base)) (lambda (a b) (+ a b)) 0 (vec 1 2 3 4)))"
+                              "         (pl (par-let ((a (funcall add5 10))"
+                              "                       (b (funcall c3 40)))"
+                              "               (+ a b)))"
+                              "         (ft (future (funcall add5 95))))"
+                              "    (list"
+                              "      (funcall z0 41)"
+                              "      (funcall znull)"
+                              "      (apply-twice z0 10)"
+                              "      (funcall add5 37)"
+                              "      (funcall c3 40)"
+                              "      pv"
+                              "      pf"
+                              "      pl"
+                              "      (force ft))))")
+                        "\n"))
+             (raw-src (string-join
+                        (list "(defstruct pair64 (a i64) (b i64))"
+                              "(defstruct vec3f (x f64) (y f64) (z f64))"
+                              "(def sum-pair64 ((p pair64)) (+ (pair64-a p) (pair64-b p)))"
+                              "(def dot3f ((u vec3f) (v vec3f)) -> f64"
+                              "  (f64+ (f64* (vec3f-x u) (vec3f-x v))"
+                              "        (f64+ (f64* (vec3f-y u) (vec3f-y v))"
+                              "              (f64* (vec3f-z u) (vec3f-z v)))))"
+                              "(def run ()"
+                              "  (let* ((big1 1152921504606846976)"
+                              "         (big2 -1152921504606846977)"
+                              "         (big3 4611686018427387904)"
+                              "         (p1 (make-pair64 big1 100))"
+                              "         (p2 (make-pair64 big2 big3))"
+                              "         (u (make-vec3f 1.5 2.5 -3.0))"
+                              "         (v (make-vec3f 4.0 -2.0 0.5)))"
+                              "    (list"
+                              "      (pair64-a p1)"
+                              "      (pair64-b p1)"
+                              "      (pair64-a p2)"
+                              "      (pair64-b p2)"
+                              "      (sum-pair64 p1)"
+                              "      (sum-pair64 p2)"
+                              "      (f64->str (dot3f u v))"
+                              "      (f64->str (vec3f-z u)))))")
+                        "\n"))
+             (act-src (string-join
+                        (list "(def- worker (parent tag n) !actors"
+                              "  (send parent (list tag n)))"
+                              "(def run () !actors"
+                              "  (let* ((me (self))"
+                              "         (_w1 (spawn worker (list me (quote alpha) 10)))"
+                              "         (_w2 (spawn worker (list me (quote beta) 25)))"
+                              "         (_w3 (spawn worker (list me (quote alpha) 30)))"
+                              "         ;; Selective match with :when guard must stash (alpha 10) and (beta 25) until matched later"
+                              "         (m-hi (recv-match"
+                              "                 ((list (quote alpha) v) :when (> v 20) v)"
+                              "                 ((:after 2000) -1)))"
+                              "         (m-b (recv-match"
+                              "                ((list (quote beta) v) v)"
+                              "                ((:after 2000) -2)))"
+                              "         (m-lo (recv-match"
+                              "                 ((list (quote alpha) v) v)"
+                              "                 ((:after 2000) -3)))"
+                              "         (m-to (recv-match"
+                              "                 ((list (quote never) v) v)"
+                              "                 ((:after 15) (quote timed-out)))))"
+                              "    (list m-hi m-b m-lo m-to)))")
+                        "\n"))
+             (cookie-hex (sh/rand-hex 24)))
+        (if (and (car (diff-air w comp alien "lambda_captures_nested" lam-src "run" nil))
+                 (car (diff-air w comp alien "raw_structs_i64_f64" raw-src "run" nil))
+                 (car (diff-air w comp alien "actors_recv_match" act-src "run" nil))
+                 (check-profile-parity w comp alien)
+                 (check-example-parity w comp alien "hello_pure" "examples/hello_pure.aln" nil "")
+                 (check-example-parity w comp alien "macros_demo" "examples/macros_demo.aln" (list "--lib-dir" "lib") "")
+                 (check-example-parity w comp alien "multicore_actors" "examples/multicore_actors.aln" nil "")
+                 (check-example-parity w comp alien "tcp_actors" "examples/tcp_actors.aln" nil cookie-hex))
+          9
+          -1))))))
+
+;; Run Steps 3-5 (AIR fixed point, 4 benchmark parity checks, and §13 hostile DoS gate), returning pass-cnt or -1.
+(def run-m3-phase345 (w comp alien pass-cnt) (!io !fs !exec)
+  (if (and (check-air-fixed-point w comp)
+           (check-bench-parity w comp alien "f64_rt" "bench/f64_bench.aln" (list "--call" "rt"))
+           (check-bench-parity w comp alien "hmac_bulk" "bench/hmac_bench.aln" (list "--call" "bulk"))
+           (check-bench-parity w comp alien "mini_alien_eval" "bench/mini_alien.aln"
+             (list "eval-symbolic" "bench/workload_eval.aln"))
+           (check-bench-parity w comp alien "mini_alien_parse" "bench/mini_alien.aln"
+             (list "parse-audit" "examples/hello_pure.aln"))
+           (check-hostile-dos-gate w comp alien))
+    (fx+ pass-cnt 6)
+    -1))
+
+;; 6k. C-gap optimization regressions: BigInt u64/i64 returns, tag-CSE across moving GC, vlin/mlin/rlin verify+parity, ret-list/num, numberp.
+(def check-audit-6k-cgap (w comp alien) (!io !fs !exec)
+  (let* ((aln (sh/path-join w "cgap_reg.aln"))
+         (airh (sh/path-join w "cgap_reg.airh"))
+         (b-o1 (sh/path-join w "cgap_air_o1"))
+         (b-o2 (sh/path-join w "cgap_air_o2"))
+         (src (string-join
+                (list "(def make8 () (bytes-patch-u32 \"aaaaaaaa\" 4 2147483648))"
+                      "(def test-u64 (s) (let ((u (bytes-u64-at s 0))) (list u (+ u 1))))"
+                      "(def test-i64 (s) (let ((v (bytes-i64-at s 0))) (list v (+ v 1) (< v 0))))"
+                      "(def force-gc-clo (x y n)"
+                      "  (if (pairp x)"
+                      "    (let ((c (lambda (z) (cons y (cons n z)))))"
+                      "      (if (eq x y) c 'broken-clo))"
+                      "    'not-pair))"
+                      "(def gc-loop (i live)"
+                      "  (if (fx>= i 4000) 'all-ok"
+                      "    (let* ((p (cons i live)) (r (force-gc-clo p p i)))"
+                      "      (if (eq r 'broken-clo) (list 'broken-clo-at i)"
+                      "        (gc-loop (fx+ i 1) (cons i live))))))"
+                      "(def- vlin-sib (v i)"
+                      "  (if (fx>= i 3) v (vlin-sib (vec-set v i 99) (fx+ i (vec-ref v i)))))"
+                      "(def- mlin-ok (m i)"
+                      "  (if (fx>= i 3) m (mlin-ok (map-put m i i) (fx+ i 1))))"
+                      "(def- rlin-ok (i acc)"
+                      "  (if (fx<= i 0) (reverse acc) (rlin-ok (fx- i 1) (cons i acc))))"
+                      "(def ret-list (x) -> list (cons x nil))"
+                      "(def ret-num (x) -> number x)"
+                      "(def main ()"
+                      "  (let ((s (make8)))"
+                      "    (list"
+                      "      (test-u64 s)"
+                      "      (test-i64 s)"
+                      "      (gc-loop 0 nil)"
+                      "      (vlin-sib (vec 1 2 3) 0)"
+                      "      (map-len (mlin-ok (map) 0))"
+                      "      (rlin-ok 3 nil)"
+                      "      (ret-list 7)"
+                      "      (ret-num 42)"
+                      "      (numberp 1.5)"
+                      "      (numberp 42)"
+                      "      (numberp (bytes-u64-at s 0)))))")
+                "\n"))
+         (_w (write-file aln (cat src "\n")))
+         (c-airh (sh/exec-cmd (list alien "--compiler" comp "--file" aln "-O2" "--emit-air") "")))
+    (if (not (fx= (at c-airh 0) 0))
+      (progn
+        (print (cat "FAIL: cgap_reg --emit-air failed (rc=" (str (at c-airh 0)) "): "
+                    (s/rstrip-nl (cat (at c-airh 1) (at c-airh 2)))))
+        nil)
+      (let* ((_wa (write-file airh (at c-airh 1)))
+             (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil aln b-o1) ""))
+             (c-o2 (sh/exec-cmd (alien-compile-argv alien comp "-O2" nil aln b-o2) "")))
+        (cond
+          ((not (fx= (at c-o1 0) 0))
+           (print (cat "FAIL: cgap_reg -O1 compile: " (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
+           nil)
+          ((not (fx= (at c-o2 0) 0))
+           (print (cat "FAIL: cgap_reg -O2 compile: " (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
+           nil)
+          (t
+           (let* ((r-o1 (sh/exec-cmd (list b-o1 "--gc-size" "65536" "--call" "main") ""))
+                  (r-o2 (sh/exec-cmd (list b-o2 "--gc-size" "65536" "--call" "main") ""))
+                  (o-o1 (s/rstrip-nl (at r-o1 1)))
+                  (o-o2 (s/rstrip-nl (at r-o2 1))))
+             (cond
+               ((or (not (fx= (at r-o1 0) 0)) (not (fx= (at r-o2 0) 0)))
+                (print (cat "FAIL: cgap_reg non-zero exit (o1=" (str (at r-o1 0)) " o2=" (str (at r-o2 0)) ")"))
+                nil)
+               ((not (equal o-o1 o-o2))
+                (print "FAIL: cgap_reg mismatch:")
+                (print (cat "  -O1: " o-o1))
+                (print (cat "  -O2: " o-o2))
+                nil)
+               (t
+                (print "  [PASS] cgap-regressions (u64/i64 bigint, tag-cse moving-GC, vlin/mlin/rlin verify+parity, ret-list/num, numberp)")
+                t)))))))))
+
+;; Run check 6l: Opus O2 audit regressions (F3 movsx-rr peephole + P5 AIR self-TCO parameter guards).
+(def check-audit-6l-o2audit (w comp alien) (!io !fs !exec)
+  (let* ((r-peep (sh/exec-cmd (list comp "--call" "xa-peephole-o2" "--args" "(((1 0 3) (145 32 0 2) (1 3 0) (21)))") ""))
+         (r-m0 (sh/exec-cmd (list comp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)") ""))
+         (r-m8 (sh/exec-cmd (list comp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 8 0 2) 8)") ""))
+         (o-peep (s/trim-right (at r-peep 1)))
+         (o-m0 (s/trim-right (at r-m0 1)))
+         (o-m8 (s/trim-right (at r-m8 1))))
+    (if (or (not (equal o-peep "((1 0 3) (145 32 0 2) (1 3 0) (21))"))
+            (not (equal o-m0 "t"))
+            (not (equal o-m8 "nil")))
+      (progn
+        (print (cat "FAIL: F3 movsx-rr peephole check: peep=" o-peep " mod0=" o-m0 " mod8=" o-m8))
+        nil)
+      (let* ((src-p (sh/path-join w "o2audit_p5.aln"))
+             (b-o1 (sh/path-join w "p5_air_o1"))
+             (b-o2 (sh/path-join w "p5_air_o2"))
+             (exp "(55 #(err \"Runtime type error\\n\") #(err \"i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\\n\"))")
+             (_ws (write-file src-p
+                    (cat "(def f ((x vec) y) (if (null y) 99 (f y nil)))\n"
+                         "(def g ((x i64) (n i64)) (if (fx<= n 0) (list x) (g (+ x 1) (fx- n 1))))\n"
+                         "(def good ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (good (fx- n 1) (fx+ acc n))))\n"
+                         "(def main () !try\n"
+                         "  (list (good 10 0)\n"
+                         "        (xa-try (lambda () (f (vec 1 2) \"not-a-vec\")))\n"
+                         "        (xa-try (lambda () (g 1152921504606846975 1)))))\n")))
+             (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--out-elf" b-o1) ""))
+             (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" src-p "--out-elf" b-o2) "")))
+        (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+          (progn
+            (print "FAIL: P5 AIR self-TCO compile failed")
+            nil)
+          (let* ((r1 (sh/exec-cmd (list b-o1 "--call" "main") ""))
+                 (r2 (sh/exec-cmd (list b-o2 "--call" "main") ""))
+                 (o1 (s/trim-right (at r1 1)))
+                 (o2 (s/trim-right (at r2 1))))
+            (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                    (not (equal o1 exp)) (not (equal o2 exp)))
+              (progn
+                (print (cat "FAIL: P5 AIR self-TCO pguards: o1=" o1 " o2=" o2))
+                nil)
+              (progn
+                (print "  [PASS] opus-o2audit-m3 (F3 movsx-rr peephole + P5 AIR self-TCO pguards)")
+                t))))))))
+
+;; Run check 6m: Neon-audit regressions #17 (peephole EFLAGS: zero-imm add/sub/or/xor kept before flag readers,
+;; shl/sar folds only when EFLAGS are dead), #19 (opcode 151 in the frameless [rbp-k] check) and #18 (the optimizing
+;; xa-air-opt-compile-hmod-opts path honors the `privileged` effect override like the fast and AIR-L paths).
+(def check-audit-6m-neon (w comp alien) (!io !fs !exec)
+  (let* ((peep-cases
+           (list
+             (list "xa-peephole-o2" "(((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (32 0 0) (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (11 0 0) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((34 0 1) (34 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((34 0 1) (34 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (36 0 1) (36 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (36 0 1) (36 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((34 0 1) (34 0 1) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((34 0 2) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((35 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((32 0 0) (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((34 0 0) (12 0 0) (10 0 5) (5 \"e\" \"L2\") (21)))"
+                   "((10 0 5) (5 \"e\" \"L2\") (21))")
+             (list "xa-be-x64-chk-neg-rbp-p" "((151 5 -16 0))" "t")
+             (list "xa-be-x64-check-ir-opts" "(((0 \"bad_frameless\") (151 5 -16 0) (21)) nil 0 t)"
+                   "(nil \"frameless function accesses negative [rbp-k] frame offset\")")))
+         (bad (neon-peep-first-bad comp peep-cases)))
+    (if (not (null bad))
+      (progn
+        (print (cat "FAIL: neon #17/#19 peephole/frameless check: " bad))
+        nil)
+      (let* ((drv-aln (sh/path-join w "neon18_drv.aln"))
+             (drv-bin (sh/path-join w "neon18_drv"))
+             (drv-src (string-join
+                        (list "(def xa-n18-src ()"
+                              "  \"(air-module m_n18 (attrs privileged)"
+                              "     (func shani ((a val) (b val) (c val)) -> (val) (attrs (effects read write) (caps))"
+                              "       (block entry ((a val) (b val) (c val))"
+                              "         (= (r val) (call.rt rt_sha256_blocks_shani a b c) (eff read write))"
+                              "         (ret r))))\")"
+                              "(def xa-n18-eff (mm) (xa-air-fn-effects (car (xa-air-mod-funcs mm))))"
+                              "(def xa-n18-drv ()"
+                              "  (let* ((pr (xa-air-parse-str (xa-n18-src)))"
+                              "         (m (if (car pr) (cdr pr) (error \"n18 parse\")))"
+                              "         (lr (xa-air-h2l-mod m))"
+                              "         (orl (xa-air-opt-l-mod (if (xa-air-err-p lr) (error \"n18 h2l\") (cdr lr)))))"
+                              "    (list (xa-n18-eff (xa-air-opt-compile-hmod-opts t m t))"
+                              "          (xa-n18-eff (xa-air-opt-compile-hmod-opts nil m t))"
+                              "          (xa-n18-eff (xa-air-opt-compile-hmod-opts nil m nil))"
+                              "          (xa-n18-eff (if (xa-air-err-p orl) (error \"n18 opt-l\") (cdr orl))))))")
+                        "\n"))
+             (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
+             (cdrv (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil drv-aln drv-bin) "")))
+        (if (not (fx= (at cdrv 0) 0))
+          (progn
+            (print "FAIL: neon #18 driver compile failed")
+            nil)
+          (let* ((rx (sh/exec-cmd (list drv-bin "--call" "xa-n18-drv") ""))
+                 (ox (s/rstrip-nl (at rx 1))))
+            (if (or (not (fx= (at rx 0) 0)) (not (equal ox "(35 35 35 35)")))
+              (progn
+                (print (cat "FAIL: neon #18 privileged effect masks (fast, opt/no-inline, opt, AIR-L) = " ox
+                            " (expected (35 35 35 35))"))
+                nil)
+              (progn
+                (print "  [PASS] neon-audit-m3 (#17 peephole EFLAGS guards O1/O2, #18 privileged fix-effects, #19 movdqu-mx frameless check)")
+                t))))))))
+
+;; Return a description of the first `(fn args expected)` compiler --call case whose trimmed stdout differs, or nil.
+(def neon-peep-first-bad (comp cases) (!io !exec)
+  (if (null cases)
+    nil
+    (let* ((c (car cases))
+           (r (sh/exec-cmd (list comp "--call" (nth 0 c) "--args" (nth 1 c)) ""))
+           (o (s/trim-right (at r 1))))
+      (if (and (fx= (at r 0) 0) (equal o (nth 2 c)))
+        (neon-peep-first-bad comp (cdr cases))
+        (cat (nth 0 c) " " (nth 1 c) " => " o " (expected " (nth 2 c) ")")))))
+
+;; Check both emitted AIR dialects against each source fixture and its native expected value.
+(def check-air-eval-fixture (w comp alien eval-bin name mode error-case) (!io !fs-ro !exec)
+  (let* ((base (cat "tests/regress/" name))
+         (air (sh/path-join w (cat name mode)))
+         (expected (read-file (cat base ".expected")))
+         (em (sh/exec-cmd (list alien "--compiler" comp mode "--file" (cat base ".aln") "--out" air) "")))
+    (if (not (fx= (at em 0) 0))
+      (progn
+        (print (cat "FAIL: " name " " mode ": " (at em 1) (at em 2)))
+        nil)
+      (let ((res (sh/exec-cmd (list eval-bin "--file" air "--call" "main") "")))
+        (if (and (fx= (at res 0) 0) (equal (at res 1) expected) (equal (at res 2) ""))
+          (if (null error-case)
+            t
+            (let* ((bad (sh/exec-cmd
+                         (list eval-bin "--file" air "--call" (car error-case) "--args" "(\"not a number or map\")") ""))
+                   (trap (cat "(trap type " (format-sexp (cadr error-case)) ")\n")))
+              (if (and (fx= (at bad 0) 1) (equal (at bad 1) trap) (equal (at bad 2) ""))
+                t
+                (progn
+                  (print (cat "FAIL: " name " " mode " error: rc=" (str (at bad 0)) " " (at bad 1) (at bad 2)))
+                  nil))))
+          (progn
+            (print (cat "FAIL: " name " " mode " value: rc=" (str (at res 0)) " " (at res 1) (at res 2)))
+            nil))))))
+
+;; Check every fixture in both AIR dialects, retaining diagnostics after the first failure.
+(def check-air-eval-cases (w comp alien eval-bin cases) (!io !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (high (check-air-eval-fixture w comp alien eval-bin (car c) "--emit-air" (cadr c)))
+           (low (check-air-eval-fixture w comp alien eval-bin (car c) "--emit-air-l" (cadr c)))
+           (rest-ok (check-air-eval-cases w comp alien eval-bin (cdr cases))))
+      (and high low rest-ok))))
+
+;; Exercise the compiler-to-interpreter boundary on three independent parity regressions.
+(def check-air-eval-parity (w comp alien eval-bin) (!io !fs-ro !exec)
+  (check-air-eval-cases w comp alien eval-bin
+    (list (list "sol1_air_eval_nil_kind" nil)
+          (list "sol1_air_eval_f64_text" (list "float-text-dynamic" "Expected integer"))
+          (list "sol1_air_eval_map_len" (list "map-count-dynamic" "Expected map")))))
+
+;; Run Step 6 (all 21 counted audit and evaluator parity checks), returning final pass-cnt or -1.
+(def run-m3-phase6 (w comp alien eval-bin pass-cnt) (!io !fs !exec)
+  (if (and (check-audit-c2 w comp alien eval-bin)
+           (check-audit-h2 w comp alien)
+           (check-audit-h3 w comp alien)
+           (check-audit-h4-m2 w comp alien eval-bin)
+           (check-audit-h5 w comp eval-bin)
+           (check-audit-m4-and-catch-loop w comp alien)
+           (check-audit-r2 w comp alien eval-bin)
+           (check-audit-r3-linearity w comp)
+           (check-audit-r3-fbip w comp)
+           (check-audit-6k-cgap w comp alien)
+           (check-audit-6l-o2audit w comp alien)
+           (check-audit-6m-neon w comp alien)
+           (check-air-eval-parity w comp alien eval-bin))
+    (fx+ pass-cnt 21)
+    -1))
+
+;; Execute the complete AIR M3 selftest suite inside work-dir w, returning process exit code 0 or 1.
+(def run-m3-in-dir (w comp alien eval-bin) (!io !fs !exec)
+  (if (or (s/contains w "\"") (s/contains w "\\"))
+    (progn
+      (print-err (cat "FAIL: temp dir '" w "' contains quote or backslash"))
+      1)
+    (let* ((opt-res (sh/exec-cmd (list comp "--call" "xa-air-opt-selftest") ""))
+           (opt-rc (at opt-res 0))
+           (opt-out (s/rstrip-nl (cat (at opt-res 1) (at opt-res 2)))))
+      (if (or (not (fx= opt-rc 0)) (not (selftest-ok-out-p opt-out)))
+        (progn
+          (print (cat "FAIL: xa-air-opt-selftest (rc=" (str opt-rc) "): " opt-out))
+          1)
+        (let ((p2 (run-m3-phase2 w comp alien)))
+          (if (fx< p2 0)
+            1
+            (let ((p345 (run-m3-phase345 w comp alien p2)))
+              (if (fx< p345 0)
+                1
+                (let ((p6 (run-m3-phase6 w comp alien eval-bin p345)))
+                  (if (fx< p6 0)
+                    1
+                    (progn
+                      (print (cat "air m3 selftest ok (air-opt selftest + " (str p6)
+                                  " differential/fixed-point/bench/dos/audit checks)"))
+                      0)))))))))))
+
+;; Entrypoint: verify assembled compiler and tools, then execute the AIR M3 selftest suite.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (comp (env-nonempty-or "COMPILER" "build/alien-compiler"))
+         (alien (env-nonempty-or "ALIEN" "build/alien"))
+         (eval-bin (env-nonempty-or "AIR_EVAL" "build/alien-air-eval"))
+         (asm-chk (tk/check-assembled ".")))
+    (cond
+      ((not (car asm-chk))
+       (print "FAIL: src/xa_compiler_all.aln is stale (run make assemble)")
+       1)
+      ((not (sh/exec-p comp))
+       (print (cat "FAIL: missing " comp " (run make compiler)"))
+       1)
+      ((not (sh/exec-p alien))
+       (print (cat "FAIL: missing " alien " (run make tools)"))
+       1)
+      ((not (sh/exec-p eval-bin))
+       (print (cat "FAIL: missing " eval-bin " (run make tools)"))
+       1)
+      (t
+       (run-with-work-dir args "air-m3-selftest"
+         (lambda (w) (run-m3-in-dir w comp alien eval-bin)))))))

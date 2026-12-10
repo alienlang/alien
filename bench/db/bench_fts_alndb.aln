@@ -1,0 +1,256 @@
+;;; bench/db/bench_fts_alndb.aln -- AlienDB FTS BM25 + JSONB GIN + Hybrid Vector/BM25 RRF Benchmark
+;;; Mirrors bench/db/bench_fts_oss.c bit-for-bit on the exact same 20,000-doc Zipf corpus,
+;;; 10,000-doc JSONB dataset, plus 10,000 x 128-d Hybrid HNSW + BM25 RRF benchmark.
+;;; Run: build/alien --lib-dir lib --file bench/db/bench_fts_alndb.aln --run main -O2 --caps io --strict-types
+
+(import result :as res)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
+(import db.vector :as vec)
+
+;; 30-bit LCG matching bench_fts_oss.c bit-for-bit.
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+
+;; Build one deterministic vocabulary word w in [0, 5000).
+(def- make-word ((syll (vec str)) (w i64)) -> str
+  (let* ((s1 (vec-ref syll (fxand w 15)))
+         (s2 (vec-ref syll (fxand (fxshr w 4) 15)))
+         (c0 (fx+ 97 (fxmod w 26)))
+         (c1 (fx+ 97 (fxmod (fx/ w 26) 26)))
+         (c2 (fx+ 97 (fxmod (fx/ w 676) 26)))
+         ((sb0 !strbuf) (strbuf-new 8))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 s1))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 s2))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 c0))
+         ((sb4 !strbuf) (strbuf-push-byte! sb3 c1))
+         ((sb5 !strbuf) (strbuf-push-byte! sb4 c2)))
+    (strbuf-to-str sb5)))
+
+;; Generate the 5,000-word vocabulary vector.
+(def- gen-vocab-loop ((syll (vec str)) (i i64) (acc (list str))) -> (vec str)
+  (if (fx< i 0)
+    (apply vec acc)
+    (gen-vocab-loop syll (fx- i 1) (cons (make-word syll i) acc))))
+
+;; Generate one synthetic Zipf-distributed document of wcnt words; returns (doc . next-state).
+(def- gen-doc-words ((vocab (vec str)) (i i64) (wcnt i64) (st i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i wcnt)
+    (cons (strbuf-to-str sb) st)
+    (let* ((ns (lcg-next st))
+           (u (fxand ns 16383))
+           (w0 (fxshr (fx* (fxshr (fx* u u) 14) 5000) 14))
+           (w (if (fx>= w0 5000) 4999 w0))
+           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (vec-ref vocab w))))
+      (gen-doc-words vocab (fx+ i 1) wcnt ns sb2))))
+
+;; Generate n synthetic documents matching bench_fts_oss.c bit-for-bit.
+(def- gen-corpus-loop ((vocab (vec str)) (rem i64) (st i64) (acc (list str))) -> (vec str)
+  (if (fx<= rem 0)
+    (apply vec (reverse acc))
+    (let* ((ns (lcg-next st))
+           (wcnt (fx+ 40 (fxmod ns 41)))
+           (pr (gen-doc-words vocab 0 wcnt ns (strbuf-new 512))))
+      (gen-corpus-loop vocab (fx- rem 1) (cdr pr) (cons (car pr) acc)))))
+
+;; Generate JSONB documents 0..n-1 matching bench_fts_oss.c.
+(def- gen-jdocs-loop ((i i64) (n i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let* ((txt (cat "{\"id\":" (str i)
+                     ",\"category\":\"cat_" (str (fxmod i 50))
+                     "\",\"region\":\"reg_" (str (fxmod i 20))
+                     "\",\"active\":" (if (fx= (fxand i 1) 1) "true" "false")
+                     ",\"score\":" (str (fxmod (fx* i 7) 1000))
+                     ",\"tags\":[\"t_" (str (fxmod i 100)) "\",\"t_" (str (fxmod (fx+ (fx* i 3) 7) 100)) "\"]"
+                     ",\"meta\":{\"tier\":" (str (fxmod i 5)) ",\"owner\":\"u_" (str (fxmod i 200)) "\"}}")))
+      (match (jb/jsonb-parse txt)
+        ((res/Ok doc) (gen-jdocs-loop (fx+ i 1) n (cons doc acc)))
+        ((res/Err _e) (gen-jdocs-loop (fx+ i 1) n acc))))))
+
+;; Pre-parse 1,000 JSONB containment query needles.
+(def- gen-jqueries-loop ((q i64) (nq i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= q nq)
+    (apply vec (reverse acc))
+    (let ((txt (cat "{\"category\":\"cat_" (str (fxmod q 50))
+                    "\",\"region\":\"reg_" (str (fxmod q 20))
+                    "\",\"meta\":{\"tier\":" (str (fxmod q 5)) "}}")))
+      (match (jb/jsonb-parse txt)
+        ((res/Ok nd) (gen-jqueries-loop (fx+ q 1) nq (cons nd acc)))
+        ((res/Err _e) (gen-jqueries-loop (fx+ q 1) nq acc))))))
+
+;; Fill lanes of one random 128-d f32-vec.
+(def- gv-loop ((dim i64) (i i64) (st i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (fx>= i dim)
+    (cons v st)
+    (let ((ns (lcg-next st)))
+      (gv-loop dim (fx+ i 1) ns (f32-vec-set v i (f64- (f64/ (f64 ns) 536870912.0) 1.0))))))
+
+;; Generate n random f32-vec embeddings.
+(def- gen-vecs-loop ((rem i64) (dim i64) (st i64) (acc (list f32-vec))) -> (pair (vec f32-vec) i64)
+  (if (fx<= rem 0)
+    (cons (apply vec (reverse acc)) st)
+    (let ((pr (gv-loop dim 0 st (f32-vec-make dim 0.0))))
+      (gen-vecs-loop (fx- rem 1) dim (cdr pr) (cons (car pr) acc)))))
+
+;; Sum doc_ids from a search result list to prevent dead-code elimination.
+(def- sum-res-ids ((xs (list (pair i64 f64))) (acc i64)) -> i64
+  (if (null xs) acc (sum-res-ids (cdr xs) (fx+ acc (car (car xs))))))
+
+;; Sum doc_ids from a GIN result list.
+(def- sum-ids ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ids (cdr xs) (fx+ acc (car xs)))))
+
+;; Run 500 single-term BM25 top-10 queries.
+(def- run-q1 ((idx fts/FtsIndex) (vocab (vec str)) (q i64) (nq i64) (sink i64)) -> i64
+  (if (fx>= q nq)
+    sink
+    (let* ((w (fxmod (fx+ (fx* q 7) 50) 4000))
+           (res (fts/fts-search-bm25 idx (vec-ref vocab w) 10)))
+      (run-q1 idx vocab (fx+ q 1) nq (sum-res-ids res sink)))))
+
+;; Run 500 2-term AND BM25 top-10 queries.
+(def- run-q2 ((idx fts/FtsIndex) (vocab (vec str)) (q i64) (nq i64) (sink i64)) -> i64
+  (if (fx>= q nq)
+    sink
+    (let* ((w1 (fxmod (fx+ (fx* q 5) 10) 1500))
+           (w2 (fxmod (fx+ (fx* q 11) 30) 2500))
+           (res (fts/fts-search-and idx (list (vec-ref vocab w1) (vec-ref vocab w2)) 10)))
+      (run-q2 idx vocab (fx+ q 1) nq (sum-res-ids res sink)))))
+
+;; Run 500 3-term OR BM25 top-10 queries.
+(def- run-q3 ((idx fts/FtsIndex) (vocab (vec str)) (q i64) (nq i64) (sink i64)) -> i64
+  (if (fx>= q nq)
+    sink
+    (let* ((w1 (fxmod (fx+ (fx* q 7) 20) 3000))
+           (w2 (fxmod (fx+ (fx* q 13) 100) 3500))
+           (w3 (fxmod (fx+ (fx* q 17) 200) 4000))
+           (res (fts/fts-search-or idx (list (vec-ref vocab w1) (vec-ref vocab w2) (vec-ref vocab w3)) 10)))
+      (run-q3 idx vocab (fx+ q 1) nq (sum-res-ids res sink)))))
+
+;; Run 1,000 JSONB GIN @> containment queries.
+(def- run-jq ((gin jg/JsonbGinIdx) (jqs (vec jb/Jsonb)) (q i64) (nq i64) (sink i64)) -> i64
+  (if (fx>= q nq)
+    sink
+    (let ((res (jg/jsonb-gin-contains gin (vec-ref jqs q))))
+      (run-jq gin jqs (fx+ q 1) nq (sum-ids res sink)))))
+
+;; Run 500 Hybrid HNSW + BM25 RRF queries (10k docs x 128-d).
+(def- run-hybrid ((idx fts/FtsIndex) (hnsw vec/HnswIndex) (vocab (vec str))
+                  (qvs (vec f32-vec)) (q i64) (nq i64) (sink i64)) -> i64
+  (if (fx>= q nq)
+    sink
+    (let* ((w1 (fxmod (fx+ (fx* q 7) 20) 3000))
+           (w2 (fxmod (fx+ (fx* q 13) 100) 3500))
+           (qtxt (cat (vec-ref vocab w1) " " (vec-ref vocab w2)))
+           (res (fts/fts-hybrid-rrf idx hnsw qtxt (vec-ref qvs q) 10 60.0 1.0 1.0 32)))
+      (run-hybrid idx hnsw vocab qvs (fx+ q 1) nq (sum-res-ids res sink)))))
+
+;; Insert f64 x into ascending list xs.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sort a small list of f64 ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Median of 5 f64 timings.
+(def- median5 ((xs (list f64))) -> f64
+  (let ((s (sort-f64 xs nil)))
+    (car (cdr (cdr s)))))
+
+;; Elapsed milliseconds since t0.
+(def- ms-since ((t0 i64)) -> f64 !io
+  (f64/ (f64 (- (sys-time-ns) t0)) 1000000.0))
+
+;; Slice first n strings from a (vec str).
+(def- vec-take-str ((v (vec str)) (i i64) (acc (list str))) -> (vec str)
+  (if (fx< i 0) (apply vec acc) (vec-take-str v (fx- i 1) (cons (vec-ref v i) acc))))
+
+;; Run 5 timed iterations of FTS + JSONB benchmarks.
+(def- bench-runs ((run i64) (docs (vec str)) (vocab (vec str)) (jdocs (vec jb/Jsonb)) (jqs (vec jb/Jsonb))
+                  (tb (list f64)) (t1 (list f64)) (t2 (list f64)) (t3 (list f64))
+                  (tjb (list f64)) (tjq (list f64)) (sink i64)) -> i64 !io
+  (if (fx>= run 5)
+    (let* ((mb (median5 tb))
+           (m1 (median5 t1))
+           (m2 (median5 t2))
+           (m3 (median5 t3))
+           (mjb (median5 tjb))
+           (mjq (median5 tjq)))
+      (progn
+        (print (cat "FTS Build (20k docs):      " (f64->str mb) " ms\n"))
+        (print (cat "1-term BM25 Top-10 (500q): " (f64->str m1) " ms ("
+                 (f64->str (f64/ 500.0 (f64/ m1 1000.0))) " QPS, "
+                 (f64->str (f64/ m1 500.0)) " ms/q)\n"))
+        (print (cat "2-term AND Top-10  (500q): " (f64->str m2) " ms ("
+                 (f64->str (f64/ 500.0 (f64/ m2 1000.0))) " QPS, "
+                 (f64->str (f64/ m2 500.0)) " ms/q)\n"))
+        (print (cat "3-term OR Top-10   (500q): " (f64->str m3) " ms ("
+                 (f64->str (f64/ 500.0 (f64/ m3 1000.0))) " QPS, "
+                 (f64->str (f64/ m3 500.0)) " ms/q)\n"))
+        (print (cat "JSONB GIN Build (10k):     " (f64->str mjb) " ms\n"))
+        (print (cat "JSONB GIN @> (1000q):      " (f64->str mjq) " ms ("
+                 (f64->str (f64/ 1000.0 (f64/ mjq 1000.0))) " QPS, "
+                 (f64->str (f64/ mjq 1000.0)) " ms/q)\n"))
+        (print (cat "(fts+jsonb sink=" (str sink) ")\n"))
+        0))
+    (let* ((t0 (sys-time-ns))
+           (idx (fts/fts-build (fts/fts-config-default) docs))
+           (db (ms-since t0))
+           (t01 (sys-time-ns))
+           (s1 (run-q1 idx vocab 0 500 sink))
+           (d1 (ms-since t01))
+           (t02 (sys-time-ns))
+           (s2 (run-q2 idx vocab 0 500 s1))
+           (d2 (ms-since t02))
+           (t03 (sys-time-ns))
+           (s3 (run-q3 idx vocab 0 500 s2))
+           (d3 (ms-since t03))
+           (t0jb (sys-time-ns))
+           (gin (jg/jsonb-gin-build jdocs))
+           (djb (ms-since t0jb))
+           (t0jq (sys-time-ns))
+           (s4 (run-jq gin jqs 0 1000 s3))
+           (djq (ms-since t0jq)))
+      (bench-runs (fx+ run 1) docs vocab jdocs jqs
+        (cons db tb) (cons d1 t1) (cons d2 t2) (cons d3 t3) (cons djb tjb) (cons djq tjq) s4))))
+
+;; Benchmark Hybrid HNSW (10k x 128-d) + BM25 RRF (500 queries).
+(def- bench-hybrid ((docs (vec str)) (vocab (vec str))) -> i64 !io
+  (let* ((docs10k (vec-take-str docs 9999 nil))
+         (idx10k (fts/fts-build (fts/fts-config-default) docs10k))
+         (vpr (gen-vecs-loop 10000 128 987654 nil))
+         (qpr (gen-vecs-loop 500 128 (cdr vpr) nil))
+         (t0 (sys-time-ns))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistCosine) 128 16 100 (car vpr)))
+         (hbuild (ms-since t0))
+         (_ (run-hybrid idx10k hnsw vocab (car qpr) 0 50 0))
+         (t1 (sys-time-ns))
+         (hsink (run-hybrid idx10k hnsw vocab (car qpr) 0 500 0))
+         (hms (ms-since t1)))
+    (progn
+      (print (cat "Hybrid HNSW Build (10k x 128d): " (f64->str hbuild) " ms\n"))
+      (print (cat "Hybrid HNSW+BM25 RRF (500q):    " (f64->str hms) " ms ("
+               (f64->str (f64/ 500.0 (f64/ hms 1000.0))) " QPS, "
+               (f64->str (f64/ hms 500.0)) " ms/q, sink=" (str hsink) ")\n"))
+      0)))
+
+;; Entrypoint running the full AlienDB FTS + JSONB + Hybrid benchmark suite.
+(def main () -> i64 !io
+  (let* ((syll (vec "al" "en" "db" "or" "in" "ar" "te" "st"
+                    "qu" "ry" "vx" "pk" "tr" "ix" "lo" "gm"))
+         (vocab (gen-vocab-loop syll 4999 nil))
+         (docs (gen-corpus-loop vocab 20000 1234567 nil))
+         (jdocs (gen-jdocs-loop 0 10000 nil))
+         (jqs (gen-jqueries-loop 0 1000 nil)))
+    (progn
+      (print "=== AlienDB Native FTS BM25 + JSONB GIN + Hybrid RRF Benchmark (5-run median) ===\n")
+      (bench-runs 0 docs vocab jdocs jqs nil nil nil nil nil nil 0)
+      (bench-hybrid docs vocab)
+      0)))

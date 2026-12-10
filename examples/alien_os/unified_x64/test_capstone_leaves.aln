@@ -1,0 +1,870 @@
+#!/usr/bin/env alien-run
+;; Builds, dual-arch MIR-verifies (--strict-unpriv on x86-64 and AArch64), and differentially tests
+;; examples/alien_os/unified_x64/capstone_leaves.aln against Alien's live lib/crypto.aln,
+;; lib/os_boot_ctl.aln, lib/os_boot_blob.aln, lib/os_boot_access.aln, and lib/os_access.aln.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+(import os_boot_ctl :as ctl)
+(import os_boot_blob :as blob)
+(import os_boot_access :as ba)
+(import os_access :as acc)
+(import os_ui_access :as uia)
+(import os_net_access :as na)
+(import result :as res)
+
+;; Runs a command with timeout and returns true on exit 0, printing diagnostics on failure.
+(def- run-ok ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (if (fx= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Hex digit for nibble 0..15.
+(def- hex-nib ((n i64)) -> str
+  (sub "0123456789abcdef" n (fx+ n 1)))
+
+;; Encodes a byte string as a C byte-array initializer `{0x.., ...}`.
+(def- c-bytes ((b str)) -> str
+  (cat "{" (c-bytes-loop b 0 (len b) "") "}"))
+
+;; Accumulates comma-separated C hex byte literals from offset i to n.
+(def- c-bytes-loop ((b str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((v (byte b i))
+           (h (cat "0x" (hex-nib (fxshr v 4)) (hex-nib (fxand v 15)))))
+      (c-bytes-loop b (fx+ i 1) n (if (fx= i 0) h (cat acc "," h))))))
+
+;; Builds a repeated-byte string of length n using doubling.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-loop (bytes-byte b) n ""))
+
+;; Repeated string concatenation by binary exponentiation.
+(def- rep-loop ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (rep-loop (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+    (t (rep-loop (cat chunk chunk) (fxshr n 1) acc))))
+
+;; Generates a deterministic pseudo-random byte string of length n.
+(def- det-bytes ((seed i64) (n i64)) -> str
+  (det-bytes-loop seed 0 n ""))
+
+;; Accumulates n deterministic bytes using a simple LCG.
+(def- det-bytes-loop ((st i64) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (det-bytes-loop nx (fx+ i 1) n (cat acc (bytes-byte (fxand (fxshr nx 16) 255)))))))
+
+;; Formats a single SHA-256 C test call against Alien's builtin sha256.
+(def- emit-sha256-case ((idx i64) (msg str)) -> str
+  (let ((want (sha256 msg)))
+    (if (fx= (len msg) 0)
+      (cat "  { const uint8_t w[32] = " (c-bytes want) "; check_sha256(" (str idx) ", NULL, 0, w); }\n")
+      (cat "  { const uint8_t m[" (str (len msg)) "] = " (c-bytes msg)
+           "; const uint8_t w[32] = " (c-bytes want) "; check_sha256(" (str idx) ", m, " (str (len msg)) ", w); }\n"))))
+
+;; Formats a single CRC32C C test call against lib/os_boot_ctl.aln bpk-crc32c.
+(def- emit-crc-case ((idx i64) (buf str)) -> str
+  (let ((want (ctl/bpk-crc32c buf)))
+    (if (fx= (len buf) 0)
+      (cat "  check_crc(" (str idx) ", NULL, 0, " (str want) "LL);\n")
+      (cat "  { const uint8_t b[" (str (len buf)) "] = " (c-bytes buf)
+           "; check_crc(" (str idx) ", b, " (str (len buf)) ", " (str want) "LL); }\n"))))
+
+;; Formats a single Ed25519 C test call against lib/crypto.aln ed25519-verify.
+(def- emit-ed-case ((idx i64) (pk str) (sig str) (msg str)) -> str
+  (let* ((want (if (cr/ed25519-verify pk msg sig) 1 0))
+         (pksig (cat pk sig)))
+    (if (fx= (len msg) 0)
+      (cat "  { const uint8_t ps[96] = " (c-bytes pksig)
+           "; check_ed(" (str idx) ", ps, 96, NULL, 0, " (str want) "); }\n")
+      (cat "  { const uint8_t ps[96] = " (c-bytes pksig)
+           "; const uint8_t m[" (str (len msg)) "] = " (c-bytes msg)
+           "; check_ed(" (str idx) ", ps, 96, m, " (str (len msg)) ", " (str want) "); }\n"))))
+
+;; Flips bit 0 of byte at index pos in string b.
+(def- flip-byte ((b str) (pos i64)) -> str
+  (cat (sub b 0 pos) (bytes-byte (fxxor (byte b pos) 1)) (sub b (fx+ pos 1) (len b))))
+
+;; Adds two 32-byte little-endian unsigned integers (mod 2^256).
+(def- le-add-32 ((a str) (b str)) -> str
+  (le-add-loop a b 0 0 ""))
+
+;; Carry-propagating loop for 32-byte little-endian addition.
+(def- le-add-loop ((a str) (b str) (i i64) (carry i64) (acc str)) -> str
+  (if (fx>= i 32) acc
+    (let ((sum (fx+ (fx+ (byte a i) (byte b i)) carry)))
+      (le-add-loop a b (fx+ i 1) (fxshr sum 8) (cat acc (bytes-byte (fxand sum 255)))))))
+
+;; Formats one Root 3 release-admission differential case against os-ba-release-admit-core.
+(def- emit-ba-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (ba/os-ba-release-admit-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs))
+                1 0)))
+    (cat "  { int64_t a[18] = {" (join-i64 xs "") "}; check_ba(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 11 egress differential case against os-acc-egress-allowed-core.
+(def- emit-egress-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (acc/os-acc-egress-allowed-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs))
+                1 0)))
+    (cat "  { int64_t a[19] = {" (join-i64 xs "") "}; check_eg(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 6 UI commit differential case against os-ui-commit-allowed-core.
+(def- emit-ui-commit-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-commit-allowed-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                    (nth 21 xs) (nth 22 xs) (nth 23 xs) (nth 24 xs) (nth 25 xs) (nth 26 xs) (nth 27 xs)
+                    (nth 28 xs))
+                1 0)))
+    (cat "  { int64_t a[29] = {" (join-i64 xs "") "}; check_ui_commit(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 12 consent-admit differential case against os-ui-consent-admit-core.
+(def- emit-ui-admit-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-consent-admit-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs))
+                1 0)))
+    (cat "  { int64_t a[17] = {" (join-i64 xs "") "}; check_ui_admit(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 11 activation differential case against os-ui-activation-ok-core.
+(def- emit-ui-act-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-activation-ok-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                    (nth 21 xs))
+                1 0)))
+    (cat "  { int64_t a[22] = {" (join-i64 xs "") "}; check_ui_act(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Computes reference C6a consent-mint admission using unmodified os-ui-consent-complete-ok-core plus ticket/epoch checks.
+(def- consent-mint-ref ((xs (list i64))) -> i64
+  (let* ((r13 (uia/os-ui-consent-complete-ok-core
+                (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                (nth 21 xs) (nth 22 xs) (nth 23 xs)))
+         (armed (nth 24 xs)) (cancelled (nth 25 xs))
+         (dgen (nth 26 xs)) (ldgen (nth 27 xs))
+         (evgen (nth 28 xs)) (levgen (nth 29 xs))
+         (peg (nth 30 xs)) (leg (nth 31 xs))
+         (psp (nth 32 xs)) (lsp (nth 33 xs))
+         (tme (nth 34 xs)) (rme (nth 35 xs)))
+    (if (and (fx= r13 1) (fx= (nth 0 xs) 3) (fx= armed 1) (fx= cancelled 0)
+             (uia/os-ui-valid-id-p dgen) (fx= dgen ldgen)
+             (uia/os-ui-valid-id-p evgen) (fx= evgen levgen)
+             (uia/os-ui-valid-id-p peg) (fx= peg leg)
+             (uia/os-ui-valid-ts-p psp) (fx= (fxand psp 1) 0) (fx= psp lsp)
+             (uia/os-ui-valid-id-p tme) (fx= tme rme))
+      1 0)))
+
+;; Formats one C6a consent-mint differential case against os-ui-consent-complete-ok-core + ticket/epoch reference.
+(def- emit-consent-mint-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (consent-mint-ref xs)))
+    (cat "  { int64_t a[36] = {" (join-i64 xs "") "}; check_consent_mint(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Replaces element at index pos in an i64 list.
+(def- set-nth-i64 ((xs (list i64)) (pos i64) (val i64)) -> (list i64)
+  (cond
+    ((null xs) nil)
+    ((fx= pos 0) (cons val (cdr xs)))
+    (t (cons (car xs) (set-nth-i64 (cdr xs) (fx- pos 1) val)))))
+
+;; Generates differential test cases for cap_ui_commit_allowed, cap_ui_consent_admit, cap_ui_activation_ok.
+(def- gen-ui-cases () -> str
+  (let ((c0 (list 1 0 1 1 1 6 6 2 2 10 10 20 20 1 1 0 1 3 5 4 4096 215040 63 0 0 63 0 100 500))
+        (a0 (list 0 1 3 0 1 1 1 1 1 0 0 10 100 200 0 1 0))
+        (k0 (list 1 1000000 10 400000 1 1 2 2 1 1 6 1450000 11 5000 0 0 0 0 0 1 1 1))
+        (p0 (list 1 1000000 10 400000 1 1 2 2 1 1 3 1600000 13 5000 1500000 12 1450000 11 1 1 0 1)))
+    (cat
+      (emit-ui-commit-case 1 c0)
+      (emit-ui-commit-case 2 (set-nth-i64 c0 0 0))
+      (emit-ui-commit-case 3 (set-nth-i64 c0 1 1))
+      (emit-ui-commit-case 4 (set-nth-i64 c0 13 2))
+      (emit-ui-commit-case 5 (set-nth-i64 c0 14 2))
+      (emit-ui-commit-case 6 (set-nth-i64 c0 16 3))
+      (emit-ui-commit-case 7 (set-nth-i64 c0 18 4))
+      (emit-ui-commit-case 8 (set-nth-i64 c0 20 0))
+      (emit-ui-commit-case 9 (set-nth-i64 c0 22 1))
+      (emit-ui-commit-case 10 (set-nth-i64 c0 26 1))
+      (emit-ui-commit-case 11 (set-nth-i64 c0 27 501))
+      ;; Domain boundary sweeps: lease_exp != 0 with now_ms = 0, negative and 2^52 boundaries.
+      (emit-ui-commit-case 12 (set-nth-i64 (set-nth-i64 c0 27 0) 28 500))
+      (emit-ui-commit-case 13 (set-nth-i64 (set-nth-i64 c0 27 0) 28 0))
+      (emit-ui-commit-case 14 (set-nth-i64 c0 27 -1))
+      (emit-ui-commit-case 15 (set-nth-i64 (set-nth-i64 c0 27 4503599627370495) 28 4503599627370495))
+      (emit-ui-commit-case 16 (set-nth-i64 (set-nth-i64 c0 27 4503599627370496) 28 4503599627370496))
+      (emit-ui-admit-case 1 a0)
+      (emit-ui-admit-case 2 (set-nth-i64 a0 3 1))
+      (emit-ui-admit-case 3 (set-nth-i64 a0 4 0))
+      (emit-ui-admit-case 4 (set-nth-i64 a0 5 0))
+      (emit-ui-admit-case 5 (set-nth-i64 a0 7 0))
+      (emit-ui-admit-case 6 (set-nth-i64 a0 9 1))
+      (emit-ui-admit-case 7 (set-nth-i64 a0 13 99))
+      (emit-ui-admit-case 8 (set-nth-i64 a0 16 1))
+      (emit-ui-admit-case 9 (set-nth-i64 (set-nth-i64 a0 0 1) 6 8))
+      (emit-ui-admit-case 10 (set-nth-i64 (set-nth-i64 a0 0 1) 6 1))
+      (emit-ui-admit-case 11 (set-nth-i64 a0 11 0))
+      (emit-ui-admit-case 12 (set-nth-i64 a0 11 60))
+      (emit-ui-admit-case 13 (set-nth-i64 a0 11 61))
+      (emit-ui-admit-case 14 (set-nth-i64 a0 13 4503599627370495))
+      (emit-ui-admit-case 15 (set-nth-i64 a0 13 4503599627370496))
+      (emit-ui-act-case 1 k0)
+      (emit-ui-act-case 2 (set-nth-i64 k0 11 1399999))
+      (emit-ui-act-case 3 (set-nth-i64 k0 6 3))
+      (emit-ui-act-case 4 (set-nth-i64 k0 12 10))
+      (emit-ui-act-case 5 (set-nth-i64 k0 13 100001))
+      (emit-ui-act-case 6 (set-nth-i64 k0 19 0))
+      (emit-ui-act-case 7 (set-nth-i64 k0 21 0))
+      (emit-ui-act-case 8 (set-nth-i64 k0 14 1))
+      (emit-ui-act-case 9 p0)
+      (emit-ui-act-case 10 (set-nth-i64 p0 18 0))
+      (emit-ui-act-case 11 (set-nth-i64 p0 11 3500001))
+      ;; ev_kind = 6 with nonzero press_seq/entered_us/entered_seq/same_target, and presented_us 4503599623370495 vs +1.
+      (emit-ui-act-case 12 (set-nth-i64 k0 15 1))
+      (emit-ui-act-case 13 (set-nth-i64 k0 16 1))
+      (emit-ui-act-case 14 (set-nth-i64 k0 17 1))
+      (emit-ui-act-case 15 (set-nth-i64 k0 18 1))
+      (emit-ui-act-case 16 (set-nth-i64 (set-nth-i64 k0 1 4503599623370495) 11 4503599623770495))
+      (emit-ui-act-case 17 (set-nth-i64 (set-nth-i64 k0 1 4503599623370496) 11 4503599623770496))
+      (emit-ui-act-case 18 (set-nth-i64 k0 1 -1)))))
+
+;; Generates differential test cases for capstone_consent_mint_admit (positive + negative + boundary sweeps).
+(def- gen-consent-mint-cases () -> str
+  (let ((m0 (list 3 3 6 1 3 1 1 7 7 1 1 5 5 1 42 1 1 2000 5000 1500 3000 1 0 0
+                  1 0 9 9 4 4 11 11 2 2 17 17)))
+    (cat
+      (emit-consent-mint-case 1 m0)
+      (emit-consent-mint-case 2 (set-nth-i64 m0 0 14))
+      ;; caller == owner == 14 != 3 MUST be denied (files-only mint).
+      (emit-consent-mint-case 3 (set-nth-i64 (set-nth-i64 m0 0 14) 1 14))
+      (emit-consent-mint-case 4 (set-nth-i64 m0 2 3))
+      (emit-consent-mint-case 5 (set-nth-i64 m0 4 2))
+      (emit-consent-mint-case 6 (set-nth-i64 m0 5 2))
+      (emit-consent-mint-case 7 (set-nth-i64 m0 7 8))
+      (emit-consent-mint-case 8 (set-nth-i64 m0 15 0))
+      (emit-consent-mint-case 9 (set-nth-i64 m0 17 5001))
+      (emit-consent-mint-case 10 (set-nth-i64 m0 23 1))
+      (emit-consent-mint-case 11 (set-nth-i64 m0 24 0))
+      (emit-consent-mint-case 12 (set-nth-i64 m0 25 1))
+      (emit-consent-mint-case 13 (set-nth-i64 m0 26 8))
+      (emit-consent-mint-case 14 (set-nth-i64 m0 28 3))
+      (emit-consent-mint-case 15 (set-nth-i64 m0 30 10))
+      (emit-consent-mint-case 16 (set-nth-i64 m0 32 4))
+      ;; Odd picker_space_ep matching live_space_ep MUST be denied.
+      (emit-consent-mint-case 17 (set-nth-i64 (set-nth-i64 m0 32 3) 33 3))
+      (emit-consent-mint-case 18 (set-nth-i64 m0 34 16))
+      ;; kind != 1 with obj_id != 0 (denied) vs obj_id == 0 (admitted).
+      (emit-consent-mint-case 19 (set-nth-i64 m0 3 2))
+      (emit-consent-mint-case 20 (set-nth-i64 (set-nth-i64 m0 3 2) 14 0))
+      ;; bound_match = 2 / -1, owner_limit_ms = 0 / 1 / 60000 / 60001, confirm_ms > now_ms.
+      (emit-consent-mint-case 21 (set-nth-i64 m0 15 2))
+      (emit-consent-mint-case 22 (set-nth-i64 m0 15 -1))
+      (emit-consent-mint-case 23 (set-nth-i64 m0 20 0))
+      (emit-consent-mint-case 24 (set-nth-i64 (set-nth-i64 m0 19 2000) 20 1))
+      (emit-consent-mint-case 25 (set-nth-i64 m0 20 60000))
+      (emit-consent-mint-case 26 (set-nth-i64 m0 20 60001))
+      (emit-consent-mint-case 27 (set-nth-i64 m0 19 2001))
+      ;; 2^52 - 1 vs 2^52 upper domain boundary sweep on ids and timestamps.
+      (emit-consent-mint-case 28 (set-nth-i64 (set-nth-i64 m0 7 4503599627370495) 8 4503599627370495))
+      (emit-consent-mint-case 29 (set-nth-i64 (set-nth-i64 m0 7 4503599627370496) 8 4503599627370496))
+      (emit-consent-mint-case 30 (set-nth-i64 (set-nth-i64 m0 32 4503599627370494) 33 4503599627370494))
+      (emit-consent-mint-case 31 (set-nth-i64 (set-nth-i64 m0 32 4503599627370496) 33 4503599627370496))
+      (emit-consent-mint-case 32 (set-nth-i64 m0 17 -1)))))
+
+;; Joins i64 list as comma-separated C `LL` literals.
+(def- join-i64 ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc
+    (let ((tok (cat (str (car xs)) "LL")))
+      (join-i64 (cdr xs) (if (equal acc "") tok (cat acc "," tok))))))
+
+;; Formats an AOSB1 leaf test case against lib/os_boot_blob.aln bpk-blob-leaf.
+(def- emit-leaf-case ((idx i64) (chunk str)) -> str
+  (let ((want (blob/bpk-blob-leaf chunk)))
+    (if (fx= (len chunk) 0)
+      (cat "  { const uint8_t w[32] = " (c-bytes want) "; check_leaf(" (str idx) ", NULL, 0, w); }\n")
+      (cat "  { const uint8_t c[" (str (len chunk)) "] = " (c-bytes chunk)
+           "; const uint8_t w[32] = " (c-bytes want) "; check_leaf(" (str idx) ", c, " (str (len chunk)) ", w); }\n"))))
+
+;; Formats an AOSB1 internal node test case against lib/os_boot_blob.aln bpk-blob-node.
+(def- emit-node-case ((idx i64) (cids (list str))) -> str
+  (let* ((want (blob/bpk-blob-node cids))
+         (flat (bytes-concat cids)))
+    (cat "  { const uint8_t c[" (str (len flat)) "] = " (c-bytes flat)
+         "; const uint8_t w[32] = " (c-bytes want) "; check_node(" (str idx) ", c, " (str (len flat)) ", w); }\n")))
+
+;; Generates n distinct 32-byte child CIDs for AOSB1 node testing.
+(def- make-cids ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (make-cids (fx+ i 1) n (cons (sha256 (cat "child-" (str i))) acc))))
+
+;; Generates all Ed25519 differential test cases (valid, SHA-512 pad boundary, bit-flips, S+L, y+p, small-order).
+(def- gen-ed-cases () -> str
+  (let* ((seed1 (det-bytes 101 32))
+         (seed2 (det-bytes 202 32))
+         (seed3 (det-bytes 303 32))
+         (pk1 (res/ok-val (cr/ed25519-public-key seed1)))
+         (pk2 (res/ok-val (cr/ed25519-public-key seed2)))
+         (pk3 (res/ok-val (cr/ed25519-public-key seed3)))
+         (m1 "")
+         (m2 "AlienOS Capstone Wave 1 Boot Stage 1")
+         (m3 (det-bytes 777 200))
+         ;; 55-byte message: 64 + 55 = 119 bytes (> 112) exercises SHA-512 extra-block padding.
+         (m55 (det-bytes 404 55))
+         (sig1 (res/ok-val (cr/ed25519-sign seed1 m1)))
+         (sig2 (res/ok-val (cr/ed25519-sign seed2 m2)))
+         (sig3 (res/ok-val (cr/ed25519-sign seed3 m3)))
+         (sig55 (res/ok-val (cr/ed25519-sign seed2 m55)))
+         ;; L = 2^252 + 27742317777372353535851937790883648493 (32 bytes LE).
+         (l-bytes (cat (bytes-byte 237) (bytes-byte 211) (bytes-byte 245) (bytes-byte 92)
+                       (bytes-byte 26) (bytes-byte 99) (bytes-byte 18) (bytes-byte 88)
+                       (bytes-byte 214) (bytes-byte 156) (bytes-byte 247) (bytes-byte 162)
+                       (bytes-byte 222) (bytes-byte 249) (bytes-byte 222) (bytes-byte 20)
+                       (rep-byte 0 15) (bytes-byte 16)))
+         ;; Genuine algebraic malleable S2 + L (satisfies [S]B == R + [h]A unless S < L is enforced).
+         (s2-plus-l (le-add-32 (sub sig2 32 64) l-bytes))
+         ;; Non-canonical y = p (0 + p), y = 1 + p, and y = 18 + p (all y < 19 shifted by p).
+         (y-eq-p (cat (bytes-byte 237) (rep-byte 255 30) (bytes-byte 127)))
+         (y-1-plus-p (cat (bytes-byte 238) (rep-byte 255 30) (bytes-byte 127)))
+         (y-18-plus-p (cat (rep-byte 255 31) (bytes-byte 127)))
+         ;; Small-order identity (0, 1) and order-2 (0, -1 = p-1).
+         (id-pt (cat (bytes-byte 1) (rep-byte 0 31)))
+         (ord2-pt (cat (bytes-byte 236) (rep-byte 255 30) (bytes-byte 127)))
+         ;; Order-8 small-order point from RFC 8032 / Wycheproof.
+         (ord8-pt (cat (bytes-byte 199) (bytes-byte 23) (bytes-byte 106) (bytes-byte 112)
+                       (bytes-byte 61) (bytes-byte 77) (bytes-byte 216) (bytes-byte 79)
+                       (bytes-byte 186) (bytes-byte 60) (bytes-byte 11) (bytes-byte 118)
+                       (bytes-byte 13) (bytes-byte 16) (bytes-byte 103) (bytes-byte 15)
+                       (bytes-byte 42) (bytes-byte 32) (bytes-byte 83) (bytes-byte 250)
+                       (bytes-byte 44) (bytes-byte 57) (bytes-byte 204) (bytes-byte 198)
+                       (bytes-byte 78) (bytes-byte 199) (bytes-byte 253) (bytes-byte 119)
+                       (bytes-byte 146) (bytes-byte 172) (bytes-byte 3) (bytes-byte 122)))
+         (sig-id-zero (cat id-pt (rep-byte 0 32))))
+    (cat (emit-ed-case 1 pk1 sig1 m1)
+         (emit-ed-case 2 pk2 sig2 m2)
+         (emit-ed-case 3 pk3 sig3 m3)
+         (emit-ed-case 4 pk2 sig55 m55)
+         (emit-ed-case 5 pk2 sig2 (flip-byte m2 5))
+         (emit-ed-case 6 pk2 (flip-byte sig2 0) m2)
+         (emit-ed-case 7 pk2 (flip-byte sig2 40) m2)
+         (emit-ed-case 8 (flip-byte pk2 10) sig2 m2)
+         (emit-ed-case 9 pk2 (cat (sub sig2 0 32) l-bytes) m2)
+         (emit-ed-case 10 pk2 (cat (sub sig2 0 32) s2-plus-l) m2)
+         (emit-ed-case 11 y-eq-p sig2 m2)
+         (emit-ed-case 12 y-1-plus-p sig2 m2)
+         (emit-ed-case 13 pk2 (cat y-18-plus-p (sub sig2 32 64)) m2)
+         (emit-ed-case 14 id-pt sig-id-zero m2)
+         (emit-ed-case 15 ord2-pt sig2 m2)
+         (emit-ed-case 16 ord8-pt sig2 m2)
+         (emit-ed-case 17 pk2 (cat id-pt (sub sig2 32 64)) m2))))
+
+;; Computes expected cap_aosc_check result for a valid AOSC record using Root 5 os-ba-slot-bootable
+;; plus Wave 1's GOOD-only rule (state == 2 && tries >= 1).
+(def- aosc-want ((active i64) (st i64) (tr i64)) -> i64
+  (if (and (fx= st 2) (ba/os-ba-slot-bootable st tr 1)) active -2))
+
+;; Generates AOSC differential test cases using lib/os_boot_ctl.aln and Root 5 os-ba-slot-bootable.
+(def- gen-aosc-cases () -> str
+  (let* ((rel-a (sha256 "release-a"))
+         (rel-b (sha256 "release-b"))
+         (zero32 (rep-byte 0 32))
+         (r-good (ctl/bpk-aosc-encode
+                   (ctl/make-bootcontrol 0 1 1 0 2 3 0 0 rel-a zero32 2 0 10 0)))
+         (r-good-notries (ctl/bpk-aosc-encode
+                           (ctl/make-bootcontrol 0 2 1 0 2 0 0 0 rel-a zero32 2 0 10 0)))
+         (r-pend (ctl/bpk-aosc-encode
+                   (ctl/make-bootcontrol 3 5 2 1 2 3 1 3 rel-a rel-b 2 3 10 11)))
+         (r-notries (ctl/bpk-aosc-encode
+                      (ctl/make-bootcontrol 0 6 2 1 2 3 1 0 rel-a rel-b 2 3 10 11)))
+         (r-bad (ctl/bpk-aosc-encode
+                  (ctl/make-bootcontrol 0 7 2 0 3 0 2 3 rel-a rel-b 2 3 10 11)))
+         (r-crc-bad (flip-byte r-good 125))
+         (r-mag-bad (flip-byte r-good 0)))
+    (cat "  { const uint8_t b[128] = " (c-bytes r-good) "; check_aosc(1, b, 128, 0, " (str (aosc-want 0 2 3)) "); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-good-notries) "; check_aosc(2, b, 128, 0, " (str (aosc-want 0 2 0)) "); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-pend) "; check_aosc(3, b, 128, 0, " (str (aosc-want 1 1 3)) "); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-notries) "; check_aosc(4, b, 128, 0, " (str (aosc-want 1 1 0)) "); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-bad) "; check_aosc(5, b, 128, 0, " (str (aosc-want 0 3 0)) "); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-crc-bad) "; check_aosc(6, b, 128, -1, -1); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-mag-bad) "; check_aosc(7, b, 128, -1, -1); }\n"
+         "  { const uint8_t b[128] = " (c-bytes r-good) "; check_aosc(8, b, 127, -1, -1); }\n")))
+
+;; Generates Root 3 release-admission and Root 11 egress differential cases.
+(def- gen-access-cases () -> str
+  (cat
+    ;; Root 3 cases: (n-valid thr rotating n-cur thr-cur rel-kind want-kind rel-ep eff-ep rel-svn floor max-svn rel-cls dev-cls rel-tier dev-tier rel-min-s1 s1-ver)
+    (emit-ba-case 1 (list 2 2 0 0 0 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    (emit-ba-case 2 (list 2 2 1 2 2 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    (emit-ba-case 3 (list 1 2 0 0 0 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    (emit-ba-case 4 (list 2 2 0 1 0 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    (emit-ba-case 5 (list 2 2 1 1 2 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    (emit-ba-case 6 (list 2 2 0 0 0 1 1 1 1 2 3 10 1 1 6 6 1 2))
+    (emit-ba-case 7 (list 2 2 0 0 0 1 1 1 1 5 3 10 1 1 5 6 1 2))
+    (emit-ba-case 8 (list 2 2 0 0 0 1 1 1 1 5 3 10 1 2 6 6 1 2))
+    (emit-ba-case 9 (list 2 2 0 0 0 1 1 1 1 5 3 10 1 1 6 6 3 2))
+    (emit-ba-case 10 (list 2 0 0 0 0 1 1 1 1 5 3 10 1 1 6 6 1 2))
+    ;; Root 11 cases: (cap-act anc-alive cap-boot live-boot cap-own caller-dom cap-gen caller-gen cap-oep live-oep cap-sep live-sep cap-sinks hwm fhwm ceil req-sink now lease)
+    (emit-egress-case 1 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 0 0 63 4 100 500))
+    (emit-egress-case 2 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 0 0 63 16 100 0))
+    (emit-egress-case 3 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 2 0 63 8 100 500))
+    (emit-egress-case 4 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 2 0 63 16 100 500))
+    (emit-egress-case 5 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 3 0 63 4 100 500))
+    (emit-egress-case 6 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 3 0 63 2 100 500))
+    (emit-egress-case 7 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 1 2 63 4 100 500))
+    (emit-egress-case 8 (list 1 1 1 1 3 3 7 7 10 10 20 20 63 0 0 63 4 501 500))
+    (emit-egress-case 9 (list 0 1 1 1 3 3 7 7 10 10 20 20 63 0 0 63 4 100 500))
+    (emit-egress-case 10 (list 1 1 1 1 3 4 7 7 10 10 20 20 63 0 0 63 4 100 500))
+    (emit-egress-case 11 (list 1 1 1 1 3 3 7 7 10 10 20 20 7 0 0 63 8 100 500))))
+
+;; Formats one IPv4 zone differential case against lib/os_net_access.aln os-net-zone-v4.
+(def- emit-net-zv4 ((idx i64) (a i64) (b i64) (c i64) (d i64)) -> str
+  (let ((want (na/os-net-zone-v4 a b c d)))
+    (cat "  check_net_zv4(" (str idx) ", " (str a) ", " (str b) ", " (str c) ", " (str d) ", " (str want) ");\n")))
+
+;; Formats one zone-ok differential case against lib/os_net_access.aln os-net-zone-ok.
+(def- emit-net-zok ((idx i64) (z i64) (cz i64) (untr i64) (lo i64)) -> str
+  (let ((want (if (na/os-net-zone-ok z cz untr lo) 1 0)))
+    (cat "  check_net_zok(" (str idx) ", " (str z) ", " (str cz) ", " (str untr) ", " (str lo) ", " (str want) ");\n")))
+
+;; Formats one prov-ok differential case against lib/os_net_access.aln os-net-prov-ok (N17).
+(def- emit-net-pok ((idx i64) (hwm i64) (fhwm i64) (sinks i64) (rs i64)) -> str
+  (let ((want (if (na/os-net-prov-ok hwm fhwm sinks rs) 1 0)))
+    (cat "  check_net_pok(" (str idx) ", " (str hwm) ", " (str fhwm) ", " (str sinks) ", " (str rs) ", " (str want) ");\n")))
+
+;; Formats one dial differential case against lib/os_net_access.aln os-net-dial-allowed-core.
+(def- emit-net-dial ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (na/os-net-dial-allowed-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs)
+                    (nth 18 xs) (nth 19 xs) (nth 20 xs) (nth 21 xs) (nth 22 xs) (nth 23 xs)
+                    (nth 24 xs) (nth 25 xs) (nth 26 xs) (nth 27 xs) (nth 28 xs) (nth 29 xs)
+                    (nth 30 xs) (nth 31 xs) (nth 32 xs) (nth 33 xs) (nth 34 xs) (nth 35 xs))
+                1 0)))
+    (cat "  { int64_t a[36] = {" (join-i64 xs "") "}; check_net_dial(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one TX-chunk differential case against lib/os_net_access.aln os-net-tx-chunk-ok.
+(def- emit-net-tx ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (na/os-net-tx-chunk-ok
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs)
+                    (nth 18 xs) (nth 19 xs) (nth 20 xs) (nth 21 xs) (nth 22 xs) (nth 23 xs)
+                    (nth 24 xs) (nth 25 xs) (nth 26 xs))
+                1 0)))
+    (cat "  { int64_t a[27] = {" (join-i64 xs "") "}; check_net_tx(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one RX-chunk differential case against lib/os_net_access.aln os-net-rx-chunk-ok.
+(def- emit-net-rx ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (na/os-net-rx-chunk-ok
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs)
+                    (nth 18 xs) (nth 19 xs) (nth 20 xs) (nth 21 xs) (nth 22 xs) (nth 23 xs)
+                    (nth 24 xs))
+                1 0)))
+    (cat "  { int64_t a[25] = {" (join-i64 xs "") "}; check_net_rx(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Replaces element at index pos in a list of i64s with val.
+(def- list-set-i64 ((xs (list i64)) (pos i64) (val i64)) -> (list i64)
+  (cond
+    ((null xs) nil)
+    ((fx= pos 0) (cons val (cdr xs)))
+    (t (cons (car xs) (list-set-i64 (cdr xs) (fx- pos 1) val)))))
+
+;; Generates exhaustive zone, C7 SSRF, and N17 provenance differential cases against lib/os_net_access.aln.
+(def- gen-net-zone-prov-cases () -> str
+  (cat
+    ;; os_net_zone_v4: invalid octets, RFC6890/8190/metadata denies, loopback, RFC1918/6598 LAN, public
+    (emit-net-zv4 1 -1 0 0 1) (emit-net-zv4 2 256 0 0 1) (emit-net-zv4 3 0 0 0 0)
+    (emit-net-zv4 4 100 100 100 200) (emit-net-zv4 5 168 63 129 16) (emit-net-zv4 6 169 254 169 254)
+    (emit-net-zv4 7 192 0 0 1) (emit-net-zv4 8 192 0 2 1) (emit-net-zv4 9 192 31 196 1)
+    (emit-net-zv4 10 192 52 193 1) (emit-net-zv4 11 192 88 99 1) (emit-net-zv4 12 192 175 48 1)
+    (emit-net-zv4 13 198 18 0 1) (emit-net-zv4 14 198 19 255 254) (emit-net-zv4 15 198 51 100 1)
+    (emit-net-zv4 16 203 0 113 1) (emit-net-zv4 17 224 0 0 1) (emit-net-zv4 18 255 255 255 255)
+    (emit-net-zv4 19 127 0 0 1) (emit-net-zv4 20 10 42 0 1) (emit-net-zv4 21 100 64 0 1)
+    (emit-net-zv4 22 100 127 255 254) (emit-net-zv4 23 172 16 0 1) (emit-net-zv4 24 172 31 255 254)
+    (emit-net-zv4 25 192 168 1 50) (emit-net-zv4 26 100 63 255 255) (emit-net-zv4 27 172 15 255 255)
+    (emit-net-zv4 28 172 32 0 1) (emit-net-zv4 29 8 8 8 8) (emit-net-zv4 30 1 1 1 1)
+    ;; os_net_zone_ok: trusted/untrusted, lo_dev=0/1, C7 untrusted=1 SSRF denial on LAN/loopback/deny
+    (emit-net-zok 1 2 2 0 0) (emit-net-zok 2 2 2 1 0) (emit-net-zok 3 2 7 1 1)
+    (emit-net-zok 4 1 1 0 1) (emit-net-zok 5 1 1 0 0) (emit-net-zok 6 1 7 1 1)
+    (emit-net-zok 7 3 4 1 0) (emit-net-zok 8 3 4 0 0) (emit-net-zok 9 0 7 0 1)
+    (emit-net-zok 10 4 7 0 1) (emit-net-zok 11 2 5 0 0) (emit-net-zok 12 2 8 0 0)
+    ;; os_net_prov_ok (N17): class-0/1/2/3/4, foreign, sinks, sink 8 vs 16 vs invalid
+    (emit-net-pok 1 0 0 23 16) (emit-net-pok 2 1 0 31 16) (emit-net-pok 3 2 0 31 16)
+    (emit-net-pok 4 2 0 31 8) (emit-net-pok 5 3 0 63 8) (emit-net-pok 6 1 1 31 16)
+    (emit-net-pok 7 1 2 31 16) (emit-net-pok 8 1 0 15 16) (emit-net-pok 9 1 0 31 4)
+    (emit-net-pok 10 1 0 64 16) (emit-net-pok 11 5 0 31 16)))
+
+;; Generates dial, TX-chunk, and RX-chunk differential cases against lib/os_net_access.aln.
+(def- gen-net-core-cases () -> str
+  (let* (;; Capstone alien-pic UDP LAN witness (zone=2, scheme=32, tls=0, port=4242, sink=16, hwm=1, sinks=31)
+         (d-ok (list 1 1 1 1 6 6 2 2 1 1 1 1 1000 0 0 0 1 0 31 0 1 0 16 2 32 0 4242 4242 1 32 4242 2 1 0 0 1))
+         ;; Public HTTPS TLS untrusted witness (zone=3, scheme=1, tls=1, cap_flags=4)
+         (d-pub (list 1 1 1 1 13 13 2 2 1 1 1 1 1000 5000 0 1 0 0 31 0 1 4 16 4 1 1 443 443 1 1 443 3 1 0 0 1))
+         ;; Capstone TX chunk witness (1325 B <= 1400 B, hwm=1, sinks=31, sink=16)
+         (tx-ok (list 1 0 1 1 1 1 1 6 6 2 2 1 1 1 1 1 1 1000 0 0 1 0 31 16 0 1325 1400))
+         ;; Capstone RX chunk witness (48 B <= 48 B, in_cls=1, in_sinks=23)
+         (rx-ok (list 1 0 1 1 1 1 1 6 6 2 2 1 1 1 1 1 1 1000 0 0 1 23 0 48 48)))
+    (cat
+      (emit-net-dial 1 d-ok)
+      (emit-net-dial 2 d-pub)
+      (emit-net-dial 3 (list-set-i64 d-ok 0 0))
+      (emit-net-dial 4 (list-set-i64 d-ok 7 3))
+      (emit-net-dial 5 (list-set-i64 d-ok 13 999))
+      (emit-net-dial 6 (list-set-i64 d-ok 14 1))
+      (emit-net-dial 7 (list-set-i64 d-ok 15 1))
+      (emit-net-dial 8 (list-set-i64 d-ok 16 2))
+      (emit-net-dial 9 (list-set-i64 d-ok 28 2))
+      (emit-net-dial 10 (list-set-i64 d-ok 29 1))
+      (emit-net-dial 11 (list-set-i64 d-ok 30 4243))
+      (emit-net-dial 12 (list-set-i64 d-ok 32 0))
+      (emit-net-dial 13 (list-set-i64 d-ok 35 0))
+      (emit-net-dial 14 (list-set-i64 d-pub 21 0))
+      (emit-net-tx 1 tx-ok)
+      (emit-net-tx 2 (list-set-i64 tx-ok 16 0))
+      (emit-net-tx 3 (list-set-i64 tx-ok 14 2))
+      (emit-net-tx 4 (list-set-i64 tx-ok 19 1))
+      (emit-net-tx 5 (list-set-i64 tx-ok 20 2))
+      (emit-net-tx 6 (list-set-i64 tx-ok 25 0))
+      (emit-net-tx 7 (list-set-i64 tx-ok 25 1401))
+      (emit-net-tx 8 (list-set-i64 tx-ok 24 1401))
+      (emit-net-rx 1 rx-ok)
+      (emit-net-rx 2 (list-set-i64 rx-ok 16 0))
+      (emit-net-rx 3 (list-set-i64 rx-ok 20 4))
+      (emit-net-rx 4 (list-set-i64 rx-ok 21 64))
+      (emit-net-rx 5 (list-set-i64 rx-ok 23 49))
+      (emit-net-rx 6 (list-set-i64 rx-ok 23 0)))))
+
+;; C test harness header and helper functions.
+(def- c-harness-head () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n"
+       "extern int64_t cap_sha256(const uint8_t*, int64_t, uint8_t*, int64_t, uint8_t*, int64_t);\n"
+       "extern int64_t cap_crc32c(const uint8_t*, int64_t, int64_t);\n"
+       "extern int64_t cap_ed25519_verify(const uint8_t*, int64_t, const uint8_t*, int64_t, uint8_t*, int64_t);\n"
+       "extern int64_t cap_aosc_valid(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_aosc_check(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_aosslot1_frame_check(const uint8_t*, int64_t, int64_t);\n"
+       "extern int64_t cap_aosb1_leaf(const uint8_t*, int64_t, uint8_t*, int64_t, uint8_t*, int64_t);\n"
+       "extern int64_t cap_aosb1_node(const uint8_t*, int64_t, uint8_t*, int64_t, uint8_t*, int64_t);\n"
+       "extern int64_t cap_ba_release_admit(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_egress_allowed(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_commit_allowed(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_consent_admit(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_activation_ok(const uint8_t*, int64_t);\n"
+       "extern int64_t capstone_consent_mint_admit(const uint8_t*, int64_t);\n"
+       "extern int64_t ipc_ring_push32(uint8_t*, int64_t, const uint8_t*, int64_t);\n"
+       "extern int64_t ipc_take32(uint8_t*, int64_t, uint8_t*, int64_t);\n"
+       "extern int64_t ipc_retire32(uint8_t*, int64_t, int64_t, int64_t);\n"
+       "extern int64_t os_net_zone_v4(int64_t, int64_t, int64_t, int64_t);\n"
+       "extern int64_t os_net_zone_ok(int64_t, int64_t, int64_t, int64_t);\n"
+       "extern int64_t os_net_prov_ok(int64_t, int64_t, int64_t, int64_t);\n"
+       "extern int64_t os_net_dial_allowed_core(const uint8_t*, int64_t);\n"
+       "extern int64_t os_net_tx_chunk_ok(const uint8_t*, int64_t);\n"
+       "extern int64_t os_net_rx_chunk_ok(const uint8_t*, int64_t);\n"
+       "extern int64_t capstone_export_admit(uint8_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t);\n\n"
+       "static int fails = 0, passed = 0;\n"
+       "static uint8_t g_scratch[8192];\n"
+       "static void check_sha256(int id, const uint8_t *m, int64_t n, const uint8_t want[32]) {\n"
+       "  uint8_t out[32]; memset(out, 0, 32);\n"
+       "  int64_t rc = cap_sha256(m, n, out, 32, g_scratch, 512);\n"
+       "  if (rc != 0 || memcmp(out, want, 32) != 0) { printf(\"FAIL sha256 #%d rc=%ld\\n\", id, (long)rc); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_crc(int id, const uint8_t *b, int64_t n, int64_t want) {\n"
+       "  int64_t got = cap_crc32c(b, n, n);\n"
+       "  if (got != want) { printf(\"FAIL crc #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ed(int id, const uint8_t *ps, int64_t psl, const uint8_t *m, int64_t ml, int64_t want) {\n"
+       "  int64_t got = cap_ed25519_verify(ps, psl, m, ml, g_scratch, 8192);\n"
+       "  if (got != want) { printf(\"FAIL ed25519 #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_aosc(int id, const uint8_t *b, int64_t n, int64_t want_v, int64_t want) {\n"
+       "  int64_t gv = cap_aosc_valid(b, n);\n"
+       "  if (gv != want_v) { printf(\"FAIL aosc_valid #%d got=%ld want=%ld\\n\", id, (long)gv, (long)want_v); fails++; } else passed++;\n"
+       "  int64_t got = cap_aosc_check(b, n);\n"
+       "  if (got != want) { printf(\"FAIL aosc #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_leaf(int id, const uint8_t *c, int64_t n, const uint8_t want[32]) {\n"
+       "  uint8_t out[32]; int64_t rc = cap_aosb1_leaf(c, n, out, 32, g_scratch, 512);\n"
+       "  if (rc != 0 || memcmp(out, want, 32) != 0) { printf(\"FAIL leaf #%d rc=%ld\\n\", id, (long)rc); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_node(int id, const uint8_t *c, int64_t n, const uint8_t want[32]) {\n"
+       "  uint8_t out[32]; int64_t rc = cap_aosb1_node(c, n, out, 32, g_scratch, 512);\n"
+       "  if (rc != 0 || memcmp(out, want, 32) != 0) { printf(\"FAIL node #%d rc=%ld\\n\", id, (long)rc); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ba(int id, const int64_t a[18], int64_t want) {\n"
+       "  int64_t got = cap_ba_release_admit((const uint8_t*)a, 144);\n"
+       "  if (got != want) { printf(\"FAIL ba #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_eg(int id, const int64_t a[19], int64_t want) {\n"
+       "  int64_t got = cap_egress_allowed((const uint8_t*)a, 152);\n"
+       "  if (got != want) { printf(\"FAIL egress #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_commit(int id, const int64_t a[29], int64_t want) {\n"
+       "  int64_t got = cap_ui_commit_allowed((const uint8_t*)a, 232);\n"
+       "  if (got != want) { printf(\"FAIL ui_commit #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_admit(int id, const int64_t a[17], int64_t want) {\n"
+       "  int64_t got = cap_ui_consent_admit((const uint8_t*)a, 136);\n"
+       "  if (got != want) { printf(\"FAIL ui_admit #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_act(int id, const int64_t a[22], int64_t want) {\n"
+       "  int64_t got = cap_ui_activation_ok((const uint8_t*)a, 176);\n"
+       "  if (got != want) { printf(\"FAIL ui_act #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_consent_mint(int id, const int64_t a[36], int64_t want) {\n"
+       "  int64_t got = capstone_consent_mint_admit((const uint8_t*)a, 288);\n"
+       "  if (got != want) { printf(\"FAIL consent_mint #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_zv4(int id, int64_t a, int64_t b, int64_t c, int64_t d, int64_t want) {\n"
+       "  int64_t got = os_net_zone_v4(a, b, c, d);\n"
+       "  if (got != want) { printf(\"FAIL net_zv4 #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_zok(int id, int64_t z, int64_t cz, int64_t u, int64_t lo, int64_t want) {\n"
+       "  int64_t got = os_net_zone_ok(z, cz, u, lo);\n"
+       "  if (got != want) { printf(\"FAIL net_zok #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_pok(int id, int64_t h, int64_t fh, int64_t s, int64_t rs, int64_t want) {\n"
+       "  int64_t got = os_net_prov_ok(h, fh, s, rs);\n"
+       "  if (got != want) { printf(\"FAIL net_pok #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_dial(int id, const int64_t a[36], int64_t want) {\n"
+       "  int64_t got = os_net_dial_allowed_core((const uint8_t*)a, 288);\n"
+       "  if (got != want) { printf(\"FAIL net_dial #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_tx(int id, const int64_t a[27], int64_t want) {\n"
+       "  int64_t got = os_net_tx_chunk_ok((const uint8_t*)a, 216);\n"
+       "  if (got != want) { printf(\"FAIL net_tx #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_net_rx(int id, const int64_t a[25], int64_t want) {\n"
+       "  int64_t got = os_net_rx_chunk_ok((const uint8_t*)a, 200);\n"
+       "  if (got != want) { printf(\"FAIL net_rx #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"))
+
+;; C tests for AOSSLOT1 framing, negative length guards, and IpcDesc32 ring push/take/retire/wraparound.
+(def- c-harness-extra () -> str
+  (cat "static void test_slot1_and_ipc32(void) {\n"
+       "  uint8_t hdr[20]; memcpy(hdr, \"AOSSLOT1\", 8);\n"
+       "  uint32_t n1 = 1000, n2 = 3406, n3 = 0;\n"
+       "  memcpy(hdr+8, &n1, 4); memcpy(hdr+12, &n2, 4); memcpy(hdr+16, &n3, 4);\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 8192) == 4426) passed++; else { printf(\"FAIL slot1 valid\\n\"); fails++; }\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 4096) == -1) passed++; else { printf(\"FAIL slot1 cap fit\\n\"); fails++; }\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 4500) == -1) passed++; else { printf(\"FAIL slot1 unaligned cap\\n\"); fails++; }\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 2048) == -1) passed++; else { printf(\"FAIL slot1 small cap\\n\"); fails++; }\n"
+       "  n2 = 54482; memcpy(hdr+12, &n2, 4);\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 1048576) == -1) passed++; else { printf(\"FAIL slot1 n2 bound\\n\"); fails++; }\n"
+       "  n2 = 3406; n3 = 1; memcpy(hdr+12, &n2, 4); memcpy(hdr+16, &n3, 4);\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 1048576) == -1) passed++; else { printf(\"FAIL slot1 n3 nonzero\\n\"); fails++; }\n"
+       "  n3 = 0; n1 = 65537; memcpy(hdr+16, &n3, 4); memcpy(hdr+8, &n1, 4);\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 1048576) == -1) passed++; else { printf(\"FAIL slot1 n1 bound\\n\"); fails++; }\n"
+       "  hdr[0] = 'X';\n"
+       "  if (cap_aosslot1_frame_check(hdr, 20, 1048576) == -1) passed++; else { printf(\"FAIL slot1 magic\\n\"); fails++; }\n"
+       "  uint8_t out[32];\n"
+       "  if (cap_sha256(NULL, -1, out, 32, g_scratch, 512) == -1) passed++; else fails++;\n"
+       "  if (cap_sha256(NULL, 0, out, 31, g_scratch, 512) == -1) passed++; else fails++;\n"
+       "  if (cap_sha256(NULL, 0, out, 32, g_scratch, 511) == -1) passed++; else fails++;\n"
+       "  if (cap_aosb1_node(g_scratch, 32, out, 32, g_scratch, 512) == -1) passed++; else fails++;\n"
+       "  if (cap_aosb1_node(g_scratch, 65*32, out, 32, g_scratch, 512) == -1) passed++; else fails++;\n"
+       "  if (cap_ed25519_verify(g_scratch, 95, NULL, 0, g_scratch, 8192) == 0) passed++; else fails++;\n"
+       "  if (cap_ed25519_verify(g_scratch, 96, NULL, 0, g_scratch, 8191) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_commit_allowed(g_scratch, 231) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_consent_admit(g_scratch, 135) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_activation_ok(g_scratch, 175) == 0) passed++; else fails++;\n"
+       "  if (capstone_consent_mint_admit(g_scratch, 287) == 0) passed++; else fails++;\n"
+       "  uint8_t ring[528]; memset(ring, 0, sizeof(ring));\n"
+       "  uint32_t mask = 15; memcpy(ring+8, &mask, 4);\n"
+       "  uint8_t desc[32], got[32];\n"
+       "  for (int i = 0; i < 16; i++) {\n"
+       "    memset(desc, 0, 32); uint64_t msg = 0x100 + i; uint32_t sid = 5; uint64_t gen = 1;\n"
+       "    memcpy(desc, &msg, 8); memcpy(desc+8, &sid, 4); memcpy(desc+16, &gen, 8);\n"
+       "    if (ipc_ring_push32(ring, 528, desc, 32) != 0) { printf(\"FAIL push %d\\n\", i); fails++; }\n"
+       "  }\n"
+       "  if (ipc_ring_push32(ring, 528, desc, 32) == -2) passed++; else { printf(\"FAIL push full\\n\"); fails++; }\n"
+       "  for (int i = 0; i < 16; i++) {\n"
+       "    if (ipc_take32(ring, 528, got, 32) != 0) { printf(\"FAIL take %d\\n\", i); fails++; }\n"
+       "    uint64_t msg = 0; uint16_t st = 0; memcpy(&msg, got, 8); memcpy(&st, got+12, 2);\n"
+       "    if (msg != (uint64_t)(0x100 + i) || st != 2) { printf(\"FAIL take val %d\\n\", i); fails++; }\n"
+       "  }\n"
+       "  if (ipc_take32(ring, 528, got, 32) == -1) passed++; else { printf(\"FAIL take empty\\n\"); fails++; }\n"
+       "  uint32_t w = 0xfffffffcU; memcpy(ring, &w, 4); memcpy(ring+4, &w, 4);\n"
+       "  uint64_t m_req1 = 0x11, m_rep1 = (1ULL << 62) | 0x22, m_req2 = 0x33, m_req3 = 0x44;\n"
+       "  uint32_t s5 = 5, s6 = 6; uint64_t g1 = 1, g2 = 2;\n"
+       "  memset(desc, 0, 32); memcpy(desc, &m_req1, 8); memcpy(desc+8, &s5, 4); memcpy(desc+16, &g1, 8); ipc_ring_push32(ring, 528, desc, 32);\n"
+       "  memset(desc, 0, 32); memcpy(desc, &m_rep1, 8); memcpy(desc+8, &s5, 4); memcpy(desc+16, &g1, 8); ipc_ring_push32(ring, 528, desc, 32);\n"
+       "  memset(desc, 0, 32); memcpy(desc, &m_req2, 8); memcpy(desc+8, &s5, 4); memcpy(desc+16, &g2, 8); ipc_ring_push32(ring, 528, desc, 32);\n"
+       "  memset(desc, 0, 32); memcpy(desc, &m_req3, 8); memcpy(desc+8, &s6, 4); memcpy(desc+16, &g1, 8); ipc_ring_push32(ring, 528, desc, 32);\n"
+       "  int64_t ret = ipc_retire32(ring, 528, 5, 1);\n"
+       "  if (ret == 1) passed++; else { printf(\"FAIL retire count=%ld\\n\", (long)ret); fails++; }\n"
+       "  uint64_t exp_msgs[3] = { m_rep1, m_req2, m_req3 };\n"
+       "  for (int i = 0; i < 3; i++) {\n"
+       "    if (ipc_take32(ring, 528, got, 32) != 0) { printf(\"FAIL post-retire take %d\\n\", i); fails++; }\n"
+       "    uint64_t msg = 0; memcpy(&msg, got, 8);\n"
+       "    if (msg == exp_msgs[i]) passed++; else { printf(\"FAIL post-retire msg %d\\n\", i); fails++; }\n"
+       "  }\n"
+       "  if (ipc_take32(ring, 528, got, 32) == -1) passed++; else fails++;\n"
+       "}\n"))
+
+;; C tests for C6b capstone_export_admit positive witness, single-use burn, and every guard mutation witness.
+(def- c-harness-export-admit () -> str
+  (cat "static void setup_cap32_tbl(uint8_t tbl[1024], uint8_t objs[256], uint32_t slot, uint64_t oid,\n"
+       "                            uint64_t oep, uint32_t rights, uint32_t gen, uint16_t flags) {\n"
+       "  memset(tbl, 0, 1024); memset(objs, 0, 256);\n"
+       "  memcpy(objs + oid * 16, &oep, 8);\n"
+       "  uint32_t off = slot * 32;\n"
+       "  memcpy(tbl + off + 0, &oid, 8); memcpy(tbl + off + 8, &oep, 8);\n"
+       "  memcpy(tbl + off + 16, &rights, 4); memcpy(tbl + off + 20, &gen, 4);\n"
+       "  uint16_t kind = 1; memcpy(tbl + off + 24, &kind, 2); memcpy(tbl + off + 26, &flags, 2);\n"
+       "}\n"
+       "static void test_export_admit(void) {\n"
+       "  uint8_t tbl[1024], tbl_orig[1024], objs[256];\n"
+       "  int64_t handle = (int64_t)((7ULL << 32) | 3ULL);\n"
+       "  int64_t base[86] = {\n"
+       "    /* 0..13  */ handle, 1, 6, 2, 6, 2, 2, 101, 1, 5, 16, 0x0a2a0001, 4242, 17,\n"
+       "    /* 14..28 */ 2, 101, 1, 5, 16, 0x0a2a0001, 4242, 17, 10, 10, 4, 4, 1000, 5000, 1,\n"
+       "    /* 29..42 */ 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 23,\n"
+       "    /* 43..58 */ 0, 1, 0, 16, 2, 32, 0, 4242, 4242, 1, 32, 2, 1, 1, 0, 1,\n"
+       "    /* 59..64 */ 6, 2, 4242, 1, 0, 23,\n"
+       "    /* 65..85 */ 1, 0, 1, 1, 1, 1, 1, 6, 2, 1, 1, 1, 1, 1, 1, 5000, 0, 16, 0, 1325, 2000\n"
+       "  };\n"
+       "  /* Short-slice rejections must not mutate tbl */\n"
+       "  setup_cap32_tbl(tbl, objs, 3, 2, 9, 1, 7, 3); memcpy(tbl_orig, tbl, 1024);\n"
+       "  if (os_net_dial_allowed_core((const uint8_t*)base, 287) == 0) passed++; else fails++;\n"
+       "  if (os_net_tx_chunk_ok((const uint8_t*)base, 215) == 0) passed++; else fails++;\n"
+       "  if (os_net_rx_chunk_ok((const uint8_t*)base, 199) == 0) passed++; else fails++;\n"
+       "  if (capstone_export_admit(tbl, 1023, objs, 256, (const uint8_t*)base, 688) == 0 && memcmp(tbl, tbl_orig, 1024) == 0) passed++; else fails++;\n"
+       "  if (capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)base, 687) == 0 && memcmp(tbl, tbl_orig, 1024) == 0) passed++; else fails++;\n"
+       "  /* Independent guard mutation witnesses: every denial must return 0 with ZERO tbl mutation */\n"
+       "  const int mut_idx[] = {\n"
+       "    0, 1, 2, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 24, 26, 28, 29, 38, 39, 40, 58,\n"
+       "    59, 60, 61, 62, 64, 65, 67, 68, 70, 72, 73, 74, 76, 78, 79, 80, 81, 82, 83, 84\n"
+       "  };\n"
+       "  const int64_t mut_val[] = {\n"
+       "    (int64_t)((8ULL << 32) | 3ULL), 2, 13, 3, 3, 102, 2, 6, 8, 0x0a2a0002, 4243, 6,\n"
+       "    11, 5, 6, 5001, 0, 0, 1, 1, 2, 0,\n"
+       "    7, 3, 4243, 2, 8, 0, 0, 2, 2, 7, 3, 2, 2, 0, 0, 999, 1, 8, 700, 1401\n"
+       "  };\n"
+       "  for (size_t i = 0; i < sizeof(mut_idx)/sizeof(mut_idx[0]); i++) {\n"
+       "    int64_t a[86]; memcpy(a, base, sizeof(base)); a[mut_idx[i]] = mut_val[i];\n"
+       "    setup_cap32_tbl(tbl, objs, 3, 2, 9, 1, 7, 3); memcpy(tbl_orig, tbl, 1024);\n"
+       "    int64_t r = capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)a, 688);\n"
+       "    if (r == 0 && memcmp(tbl, tbl_orig, 1024) == 0) passed++;\n"
+       "    else { printf(\"FAIL export_admit mut #%zu r=%ld\\n\", i, (long)r); fails++; }\n"
+       "  }\n"
+       "  /* Non-oneshot flag (flags=1) and stale obj_epoch must deny with zero mutation */\n"
+       "  setup_cap32_tbl(tbl, objs, 3, 2, 9, 1, 7, 1); memcpy(tbl_orig, tbl, 1024);\n"
+       "  if (capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)base, 688) == 0 && memcmp(tbl, tbl_orig, 1024) == 0) passed++; else fails++;\n"
+       "  setup_cap32_tbl(tbl, objs, 3, 2, 9, 1, 7, 3); uint64_t ep10 = 10; memcpy(objs + 32, &ep10, 8); memcpy(tbl_orig, tbl, 1024);\n"
+       "  if (capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)base, 688) == 0 && memcmp(tbl, tbl_orig, 1024) == 0) passed++; else fails++;\n"
+       "  /* Positive witness: returns 1, burns handle in-place (flags=0, rights=0, gen=8), immediate replay returns 0 */\n"
+       "  setup_cap32_tbl(tbl, objs, 3, 2, 9, 1, 7, 3);\n"
+       "  int64_t r1 = capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)base, 688);\n"
+       "  uint32_t r_after = 99, g_after = 0; uint16_t fl_after = 99;\n"
+       "  memcpy(&r_after, tbl + 96 + 16, 4); memcpy(&g_after, tbl + 96 + 20, 4); memcpy(&fl_after, tbl + 96 + 26, 2);\n"
+       "  int64_t r2 = capstone_export_admit(tbl, 1024, objs, 256, (const uint8_t*)base, 688);\n"
+       "  if (r1 == 1 && r_after == 0 && fl_after == 0 && g_after == 8 && r2 == 0) passed++;\n"
+       "  else { printf(\"FAIL export_admit pos r1=%ld r2=%ld fl=%u r=%u g=%u\\n\", (long)r1, (long)r2, fl_after, r_after, g_after); fails++; }\n"
+       "}\n"))
+
+;; Assembles the full C differential test harness source.
+(def- build-c-harness () -> str
+  (cat (c-harness-head)
+       (c-harness-extra)
+       (c-harness-export-admit)
+       "int main(void) {\n"
+       (emit-sha256-case 1 "")
+       (emit-sha256-case 2 "abc")
+       (emit-sha256-case 3 (det-bytes 11 55))
+       (emit-sha256-case 4 (det-bytes 22 56))
+       (emit-sha256-case 5 (det-bytes 33 64))
+       (emit-sha256-case 6 (det-bytes 44 128))
+       (emit-sha256-case 7 (det-bytes 55 1000))
+       (emit-crc-case 1 "")
+       (emit-crc-case 2 "123456789")
+       (emit-crc-case 3 (det-bytes 88 124))
+       (emit-crc-case 4 (det-bytes 99 512))
+       (emit-leaf-case 1 "")
+       (emit-leaf-case 2 "hello capstone")
+       (emit-leaf-case 3 (det-bytes 123 4096))
+       (emit-node-case 1 (make-cids 0 2 nil))
+       (emit-node-case 2 (make-cids 0 3 nil))
+       (emit-node-case 3 (make-cids 0 64 nil))
+       (gen-ed-cases)
+       (gen-aosc-cases)
+       (gen-access-cases)
+       (gen-ui-cases)
+       (gen-consent-mint-cases)
+       (gen-net-zone-prov-cases)
+       (gen-net-core-cases)
+       "  test_slot1_and_ipc32();\n"
+       "  test_export_admit();\n"
+       "  printf(\"CAPSTONE-LEAVES-DIFF: passed=%d failed=%d\\n\", passed, fails);\n"
+       "  return fails ? 1 : 0;\n"
+       "}\n"))
+
+;; Main test driver: compiles emitter, emits x86-64 + AArch64 MIR dumps, verifies both under --strict-unpriv,
+;; assembles capstone-leaves.o, and runs the C differential test suite.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((work (sh/mktemp-dir "cap_leaves_test"))
+         (emit-src (cat work "/emitter.aln"))
+         (exe (cat work "/emitter"))
+         (elf (cat work "/capstone-leaves.elf"))
+         (asm (cat work "/capstone-leaves.S"))
+         (x64-dump (cat work "/capstone-leaves.x64.airdump"))
+         (a64-dump (cat work "/capstone-leaves.a64.airdump"))
+         (obj (cat work "/capstone-leaves.o"))
+         (c-src (cat work "/test_harness.c"))
+         (c-bin (cat work "/test_harness")))
+    (write-file emit-src
+      (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                          (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_net_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n")))
+    (if (not (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                           "--aln-file-arg" emit-src "--out-elf" exe)
+                     600))
+      (progn (sh/rm-rf work) 1)
+      (let* ((r1 (sh/exec-timeout 300 nil (list exe "--call" "xa-capstone-emit" "--args" (str (list elf asm x64-dump))) ""))
+             (r2 (sh/exec-timeout 300 nil (list exe "--call" "xa-capstone-emit-a64-dump" "--args" (str (list a64-dump))) ""))
+             (v1 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" x64-dump "--strict-unpriv") ""))
+             (v2 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" a64-dump "--strict-unpriv") "")))
+        (print (cat "x86-64 MIR verify: " (s/trim (at v1 1))))
+        (print (cat "AArch64 MIR verify: " (s/trim (at v2 1))))
+        (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                (not (fx= (at v1 0) 0)) (not (fx= (at v2 0) 0)))
+          (progn
+            (print-err (cat "r1=" (at r1 1) (at r1 2) "\nr2=" (at r2 1) (at r2 2)
+                            "\nv1=" (at v1 1) (at v1 2) "\nv2=" (at v2 1) (at v2 2)))
+            (sh/rm-rf work)
+            1)
+          (let ((as-bin (sh/which "as"))
+                (cc-bin (sh/which "cc")))
+            (if (or (null as-bin) (null cc-bin))
+              (progn
+                (print (cat "[SKIP] test_capstone_leaves C harness: "
+                            (if (null as-bin) "as" "cc") " not found"))
+                (sh/rm-rf work)
+                0)
+              (let ((as-p (if (null as-bin) "" as-bin))
+                    (cc-p (if (null cc-bin) "" cc-bin)))
+                (write-file c-src (build-c-harness))
+                (if (and (run-ok (list as-p "-I" work asm "-o" obj) 60)
+                         (run-ok (list cc-p "-O2" "-Wall" "-Wextra" c-src obj "-o" c-bin) 60))
+                  (let ((run-res (sh/exec-timeout 60 nil (list c-bin) "")))
+                    (print (s/trim (at run-res 1)))
+                    (if (not (equal (at run-res 2) "")) (print-err (at run-res 2)))
+                    (sh/rm-rf work)
+                    (at run-res 0))
+                  (progn (sh/rm-rf work) 1))))))))))

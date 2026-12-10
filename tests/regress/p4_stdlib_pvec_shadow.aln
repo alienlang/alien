@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test: non-generic overrides of public stdlib helpers (pvecp, map-get-or) and generic
+;; builtin shadows (vec-ref) must not corrupt sibling pvec-* or get-or stdlib functions.
+
+;; Non-generic user override of pvecp returning nil.
+(def pvecp (v)
+  nil)
+
+;; Non-generic user override of map-get-or returning 888.
+(def map-get-or (m k d)
+  888)
+
+;; Generic user override of builtin vec-ref returning -777.
+(def (vec-ref a) ((v a) (i i64)) -> i64
+  -777)
+
+;; Push integers i..n-1 onto persistent vector pv.
+(def build-pv (pv i n)
+  (if (>= i n)
+    pv
+    (build-pv (pvec-push pv i) (+ i 1) n)))
+
+;; Verify sibling pvec operations and get-or remain intact despite user overrides.
+(def main ()
+  (let* ((pv0 (build-pv (pvec-empty) 0 40))
+         (pv1 (pvec-set (pvec-set pv0 3 303) 38 3800))
+         (m (map 'a 10 'b nil))
+         (user-res (list (pvecp pv1) (map-get-or m 'a 0) (vec-ref #(1 2 3) 0)))
+         (pvec-res (list (pvec-len pv1)
+                         (pvec-ref pv1 0)
+                         (pvec-ref pv1 3)
+                         (pvec-ref pv1 31)
+                         (pvec-ref pv1 38)
+                         (pvec-ref pv1 -1)
+                         (pvec-get-or pv1 3 -1)
+                         (pvec-get-or pv1 38 -1)
+                         (pvec-get-or pv1 -1 -1)
+                         (pvec-get-or pv1 99 -1)))
+         (map-res (list (get-or m 'a 99) (get-or m 'b 99) (get-or m 'c 99))))
+    (list user-res pvec-res map-res)))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Struct predicates and accessors cannot hijack private embedded stdlib twins.
+(struct xa-pvec-ok (v i64))
+
+;; Valid main ensures the rejected struct predicate is the sole compile error.
+(def main () 42)

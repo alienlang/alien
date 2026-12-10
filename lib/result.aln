@@ -1,0 +1,152 @@
+;;; lib/result.aln -- Pure standard Option and Result ADTs, combinators,
+;;; safe container Option lookups, and pure Result wrappers (works under --caps none).
+;;; For effectful !try / !fs / !exec wrappers, see lib/result_io.aln.
+;;; Usage:
+;;;   (import result)          ; unqualified: Option, None, Some, Result, Ok, Err, ...
+;;;   (import result :as res)  ; qualified:   (res/Some 1), (res/Ok 2), ...
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module result
+  (export Option None Some option-p none-p some-p some-val
+          Result Ok Err result-p ok-p err-p ok-val err-err
+          option-unwrap-or option-map option-and-then option-or
+          result-unwrap-or result-map result-map-err result-and-then result-or-else
+          result-to-option option-to-result
+          map-get-opt vec-get-opt pvec-get-opt list-head-opt
+          from-try parse-lisp-result)
+
+  ;; Optional value ADT representing either absence (`None`) or a present payload (`Some`).
+  (data (Option a) (None) (Some (val a)))
+
+  ;; Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`).
+  (data (Result ok err) (Ok (val ok)) (Err (err err)))
+
+  ;; ---- Pure Option combinators ----
+
+  ;; Extracts the payload from Some or yields the fallback on None without raising.
+  (def (option-unwrap-or a) ((o (Option a)) (default a)) -> a
+    (match o
+      ((None) default)
+      ((Some v) v)))
+
+  ;; Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+  (def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e
+    (match o
+      ((None) (None))
+      ((Some v) (Some (f v)))))
+
+  ;; Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+  (def (option-and-then a b !e) ((o (Option a)) (f (fn (a) (Option b) !e))) -> (Option b) !e
+    (match o
+      ((None) (None))
+      ((Some v) (f v))))
+
+  ;; Returns the primary Option when present, falling back to an alternative Option on None.
+  (def (option-or a) ((o (Option a)) (alt (Option a))) -> (Option a)
+    (match o
+      ((None) alt)
+      ((Some _) o)))
+
+  ;; ---- Pure Result combinators ----
+
+  ;; Extracts the payload from Ok or yields the fallback on Err without raising.
+  (def (result-unwrap-or ok err) ((r (Result ok err)) (default ok)) -> ok
+    (match r
+      ((Ok v) v)
+      ((Err _) default)))
+
+  ;; Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+  (def (result-map ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) ok2 !e))) -> (Result ok2 err) !e
+    (match r
+      ((Ok v) (Ok (f v)))
+      ((Err e) (Err e))))
+
+  ;; Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+  (def (result-map-err ok err err2 !e) ((r (Result ok err)) (f (fn (err) err2 !e))) -> (Result ok err2) !e
+    (match r
+      ((Ok v) (Ok v))
+      ((Err e) (Err (f e)))))
+
+  ;; Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+  (def (result-and-then ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) (Result ok2 err) !e))) -> (Result ok2 err) !e
+    (match r
+      ((Ok v) (f v))
+      ((Err e) (Err e))))
+
+  ;; Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+  (def (result-or-else ok err err2 !e) ((r (Result ok err)) (f (fn (err) (Result ok err2) !e))) -> (Result ok err2) !e
+    (match r
+      ((Ok v) (Ok v))
+      ((Err e) (f e))))
+
+  ;; Converts Ok to Some and discards any Err payload as None.
+  (def (result-to-option ok err) ((r (Result ok err))) -> (Option ok)
+    (match r
+      ((Ok v) (Some v))
+      ((Err _e) (None))))
+
+  ;; Promotes an Option into a Result, supplying the given error value when absent.
+  (def (option-to-result a err) ((o (Option a)) (e err)) -> (Result a err)
+    (match o
+      ((None) (Err e))
+      ((Some v) (Ok v))))
+
+  ;; ---- Pure container Option lookups ----
+
+  ;; Safe map lookup returning Some even when the stored value is nil, or None if absent;
+  ;; uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
+  (def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v)
+    (let ((val (map-get m key)))
+      (if (or (not (null val)) (map-has m key))
+        (Some val)
+        (None))))
+
+  ;; Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+  (def (vec-get-opt a index) ((v (vec a)) (i index)) -> (Option a)
+    (if (null (numberp i))
+      (error "vec-get-opt: expected integer index")
+      (let* ((n (vec-len v))
+             (pos (int i))
+             (idx (if (< pos 0) (+ pos n) pos)))
+        (if (or (< idx 0) (>= idx n))
+          (None)
+          (Some (vec-ref v idx))))))
+
+  ;; Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+  ;; Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
+  (def (pvec-get-opt a index) ((pv (pvec a)) (i index)) -> (Option a)
+    (if (null (numberp i))
+      (error "pvec-get-opt: expected integer index")
+      (let* ((n (xa-pvec-len pv))
+             (pos (int i))
+             (idx (if (< pos 0) (+ pos n) pos)))
+        (if (or (< idx 0) (>= idx n))
+          (None)
+          (Some (xa-pvec-ref pv idx))))))
+
+  ;; Safe list head extraction returning Some on pairs (including nil car) and None on nil.
+  (def (list-head-opt a) ((xs (list a))) -> (Option a)
+    (if (pairp xs)
+      (Some (car xs))
+      (None)))
+
+  ;; ---- Pure Result wrappers ----
+
+  ;; Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
+  ;; The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+  ;; instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+  (def (from-try a b) ((r a)) -> (Result b str)
+    (if (and (vecp r) (fx= (vec-len r) 2))
+      (let ((tag (vec-ref r 0)))
+        (cond
+          ((eq tag 'ok) (let ((k 1)) (Ok (vec-ref (vec 0 (vec-ref r 1)) k))))
+          ((eq tag 'err)
+           (let ((payload (vec-ref r 1)))
+             (Err (if (stringp payload) payload (format-sexp payload)))))
+          (t (Err "from-try: invalid try result"))))
+      (Err "from-try: invalid try result")))
+
+  ;; Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+  ;; private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
+  (def (parse-lisp-result a) ((src str)) -> (Result a str)
+    (from-try (xa-std-parse-lisp-try src))))

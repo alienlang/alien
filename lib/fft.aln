@@ -1,0 +1,1035 @@
+;;; lib/fft.aln -- Pure Signal Processing: FFT, IFFT, RFFT, 2D-FFT, Convolution, Correlation, Windows, and STFT
+;;; Usage:
+;;;   (import fft :as fft)
+;;;   (fft/fft cv)
+;;;   (fft/rfft real-vec)
+;;;   (fft/fft2 cm)
+;;;   (fft/convolve a b)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). All fallible operations return `(res/Result T str)` with zero raises
+;;; on empty, mismatched, oversized, or non-finite inputs. Paired flat `f64-vec` buffers (`ComplexVec`,
+;;; `ComplexMatrix`) keep real and imaginary lanes contiguous for cache locality and 256-bit AVX2+FMA3 execution.
+
+(module fft
+  (export fft-max-len
+          ComplexVec complexvec-p complex-vec-new complex-vec-from-real
+          complexvec-re complexvec-im complex-vec-len
+          ComplexMatrix complexmatrix-p complex-matrix-new
+          complexmatrix-rows complexmatrix-cols complexmatrix-re complexmatrix-im
+          StftResult stftresult-p stftresult-frames stftresult-bins stftresult-re stftresult-im
+          stft-magnitude
+          FftPlan fftplan-p fftplan-n fftplan-kind fft-plan-create
+          fft ifft fft-with-plan ifft-with-plan fft-real
+          rfft irfft rfft-with-plan irfft-with-plan
+          fft2 ifft2 fft2-par ifft2-par
+          convolve convolve-circular correlate
+          window-hann window-hamming window-blackman window-kaiser
+          stft)
+
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import fft_plan :as fp)
+  (import fft_core :as fc)
+
+  ;; Hard upper bound on 1D FFT length (16,777,216 elements).
+  (def fft-max-len () -> i64 (fp/fft-max-len))
+  (type ComplexVec fp/ComplexVec)
+  (type ComplexMatrix fp/ComplexMatrix)
+  (type StftResult fp/StftResult)
+  (type FftPlan fp/FftPlan)
+
+  ;; Predicate returning t for a ComplexVec record.
+  (def complexvec-p ((v fp/ComplexVec)) -> bool (fp/complexvec-p v))
+
+  ;; Validates and constructs a paired ComplexVec from equal-length finite real and imaginary f64-vecs.
+  (def complex-vec-new ((re f64-vec) (im f64-vec)) -> (res/Result fp/ComplexVec str) (fp/complex-vec-new re im))
+
+  ;; Constructs a ComplexVec from a real f64-vec with zero imaginary lanes.
+  (def complex-vec-from-real ((re f64-vec)) -> (res/Result fp/ComplexVec str) (fp/complex-vec-from-real re))
+
+  ;; Returns the real-lane f64-vec of a ComplexVec.
+  (def complexvec-re ((cv fp/ComplexVec)) -> f64-vec (fp/complexvec-re cv))
+
+  ;; Returns the imaginary-lane f64-vec of a ComplexVec.
+  (def complexvec-im ((cv fp/ComplexVec)) -> f64-vec (fp/complexvec-im cv))
+
+  ;; Returns the element count of a ComplexVec.
+  (def complex-vec-len ((cv fp/ComplexVec)) -> i64 (fp/complex-vec-len cv))
+
+  ;; Predicate returning t for a ComplexMatrix record.
+  (def complexmatrix-p ((m fp/ComplexMatrix)) -> bool (fp/complexmatrix-p m))
+
+  ;; Validates and constructs a row-major ComplexMatrix from dimensions and paired buffers.
+  (def complex-matrix-new ((rows i64) (cols i64) (re f64-vec) (im f64-vec)) -> (res/Result fp/ComplexMatrix str)
+    (fp/complex-matrix-new rows cols re im))
+
+  ;; Returns the row count of a ComplexMatrix.
+  (def complexmatrix-rows ((m fp/ComplexMatrix)) -> i64 (fp/complexmatrix-rows m))
+
+  ;; Returns the column count of a ComplexMatrix.
+  (def complexmatrix-cols ((m fp/ComplexMatrix)) -> i64 (fp/complexmatrix-cols m))
+
+  ;; Returns the flat row-major real buffer of a ComplexMatrix.
+  (def complexmatrix-re ((m fp/ComplexMatrix)) -> f64-vec (fp/complexmatrix-re m))
+
+  ;; Returns the flat row-major imaginary buffer of a ComplexMatrix.
+  (def complexmatrix-im ((m fp/ComplexMatrix)) -> f64-vec (fp/complexmatrix-im m))
+
+  ;; Predicate returning t for an StftResult record.
+  (def stftresult-p ((s fp/StftResult)) -> bool (fp/stftresult-p s))
+
+  ;; Returns the frame count of an StftResult spectrogram.
+  (def stftresult-frames ((s fp/StftResult)) -> i64 (fp/stftresult-frames s))
+
+  ;; Returns the frequency-bin count per frame of an StftResult spectrogram.
+  (def stftresult-bins ((s fp/StftResult)) -> i64 (fp/stftresult-bins s))
+
+  ;; Returns the flat row-major real spectrogram buffer of an StftResult.
+  (def stftresult-re ((s fp/StftResult)) -> f64-vec (fp/stftresult-re s))
+
+  ;; Returns the flat row-major imaginary spectrogram buffer of an StftResult.
+  (def stftresult-im ((s fp/StftResult)) -> f64-vec (fp/stftresult-im s))
+
+  ;; Predicate returning t for an FftPlan record.
+  (def fftplan-p ((p fp/FftPlan)) -> bool (fp/fftplan-p p))
+
+  ;; Returns the transform length bound to an FftPlan.
+  (def fftplan-n ((p fp/FftPlan)) -> i64 (fp/fftplan-n p))
+
+  ;; Returns the dispatch algorithm tag ('pow2 or 'bluestein) of an FftPlan.
+  (def fftplan-kind ((p fp/FftPlan)) -> sym (fp/fftplan-kind p))
+
+  ;; Precomputes a reusable FftPlan for any transform length in [1, fft-max-len].
+  (def fft-plan-create ((n i64)) -> (res/Result fp/FftPlan str) (fc/fft-plan-create n))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1D Complex FFT and IFFT
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns (res/Ok cv) iff all lanes of cv are finite, else (res/Err "fft: numerical overflow").
+  (def- check-cvec-finite ((cv fp/ComplexVec)) -> (res/Result fp/ComplexVec str)
+    (if (and (fp/f64-vec-all-finite-p (fp/complexvec-re cv))
+             (fp/f64-vec-all-finite-p (fp/complexvec-im cv)))
+      (res/Ok cv)
+      (res/Err "fft: numerical overflow")))
+
+  ;; Returns (res/Ok cm) iff all lanes of cm are finite, else (res/Err "fft: numerical overflow").
+  (def- check-cmat-finite ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
+    (if (and (fp/f64-vec-all-finite-p (fp/complexmatrix-re cm))
+             (fp/f64-vec-all-finite-p (fp/complexmatrix-im cm)))
+      (res/Ok cm)
+      (res/Err "fft: numerical overflow")))
+
+  ;; Returns (res/Ok v) iff all lanes of v are finite, else (res/Err "fft: numerical overflow").
+  (def- check-fvec-finite ((v f64-vec)) -> (res/Result f64-vec str)
+    (if (fp/f64-vec-all-finite-p v)
+      (res/Ok v)
+      (res/Err "fft: numerical overflow")))
+
+  ;; Computes forward 1D DFT using a precomputed FftPlan matching the length of cv.
+  (def fft-with-plan ((cv fp/ComplexVec) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
+    (match (fp/complex-vec-validate cv)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (if (not (fx= n (fp/fftplan-n plan)))
+         (res/Err "fft: plan length does not match input length")
+         (check-cvec-finite (fc/fft-exec-fwd (fp/complexvec-re cv) (fp/complexvec-im cv) plan))))))
+
+  ;; Computes inverse 1D DFT (1/N normalized) using a precomputed FftPlan matching the length of cv.
+  (def ifft-with-plan ((cv fp/ComplexVec) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
+    (match (fp/complex-vec-validate cv)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (if (not (fx= n (fp/fftplan-n plan)))
+         (res/Err "fft: plan length does not match input length")
+         (check-cvec-finite (fc/fft-exec-inv (fp/complexvec-re cv) (fp/complexvec-im cv) plan))))))
+
+  ;; Computes forward 1D DFT of cv for any length N >= 1 (power-of-two Radix-4/Stockham or Bluestein).
+  (def fft ((cv fp/ComplexVec)) -> (res/Result fp/ComplexVec str)
+    (match (fp/complex-vec-validate cv)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (match (fc/fft-plan-create-for n 'complex)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok plan) (check-cvec-finite (fc/fft-exec-fwd (fp/complexvec-re cv) (fp/complexvec-im cv) plan)))))))
+
+  ;; Computes inverse 1D DFT (1/N normalized) of cv for any length N >= 1.
+  (def ifft ((cv fp/ComplexVec)) -> (res/Result fp/ComplexVec str)
+    (match (fp/complex-vec-validate cv)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (match (fc/fft-plan-create-for n 'complex)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok plan) (check-cvec-finite (fc/fft-exec-inv (fp/complexvec-re cv) (fp/complexvec-im cv) plan)))))))
+
+  ;; Computes full length-N complex DFT of a real-valued f64-vec.
+  (def fft-real ((x f64-vec)) -> (res/Result fp/ComplexVec str)
+    (match (fp/complex-vec-from-real x)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok cv) (fft cv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Real FFT (rfft / irfft) via Half-Length Complex Packing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs even-indexed samples x[2k] into a single nursery-resident !f64-vec (canonical, versionable loop).
+  (def- rfft-pack-re ((x f64-vec) (zre !f64-vec) (k i64) (m i64)) -> f64-vec
+    (if (fx>= k m) zre (rfft-pack-re x (f64-vec-set zre k (f64-vec-ref x (fxshl k 1))) (fx+ k 1) m)))
+
+  ;; Packs odd-indexed samples x[2k+1] into a single nursery-resident !f64-vec (canonical, versionable loop).
+  (def- rfft-pack-im ((x f64-vec) (zim !f64-vec) (k i64) (m i64)) -> f64-vec
+    (if (fx>= k m) zim (rfft-pack-im x (f64-vec-set zim k (f64-vec-ref x (fx+ (fxshl k 1) 1))) (fx+ k 1) m)))
+
+  ;; Unpacks symmetric pairs (k, m-k) of Hermitian spectrum X[1..m-1] with cached first-quadrant angles.
+  (def- rfft-unpack-exact ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
+                           (k i64) (m i64) (half-m i64) (cosines f64-vec) (sines f64-vec)) -> fp/ComplexVec
+    (if (fx> k half-m)
+      (fp/make-complexvec ore oim)
+      (let* ((mk (fx- m k))
+             (c (f64-vec-ref cosines k))
+             (s (f64-vec-ref sines k))
+             (zr1 (f64-vec-ref zre k)) (zi1 (f64-vec-ref zim k))
+             (zr2 (f64-vec-ref zre mk)) (zi2 (f64-vec-ref zim mk))
+             (er (f64* 0.5 (f64+ zr1 zr2)))
+             (ei (f64* 0.5 (f64- zi1 zi2)))
+             (or0 (f64* 0.5 (f64+ zi1 zi2)))
+             (oi0 (f64* 0.5 (f64- zr2 zr1)))
+             (tr (f64+ (f64* c or0) (f64* s oi0)))
+             (ti (f64- (f64* c oi0) (f64* s or0))))
+        (rfft-unpack-exact zre zim
+          (f64-vec-set (f64-vec-set ore k (f64+ er tr)) mk (f64- er tr))
+          (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
+          (fx+ k 1) m half-m cosines sines))))
+
+  ;; Builds reversed shifted vector dst[k] = src[m - k] for k = 1..m-1 (dst[0] = src[0]); canonical reverse scan.
+  (def- rfft-rev-shift ((src f64-vec) (dst !f64-vec) (k i64) (m i64)) -> f64-vec
+    (if (fx>= k m) dst (rfft-rev-shift src (f64-vec-set dst k (f64-vec-ref src (fx- m k))) (fx+ k 1) m)))
+
+  ;; Fused single-pass zero-alloc rfft unpack using each bin's own W_(2m) twiddle and operands (full -O2 multi-affine BCE).
+  (def- rfft-unpack-fused ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
+                           (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec)) -> fp/ComplexVec
+    (if (fx> k half-m)
+      (fp/make-complexvec ore oim)
+      (let* ((mk (fx- m k))
+             (wr1 (f64-vec-ref rw-re k)) (wi1 (f64-vec-ref rw-im k))
+             (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
+             (h1r (f64* 0.5 (f64-vec-ref zre k))) (h1i (f64* 0.5 (f64-vec-ref zim k)))
+             (h2r (f64* 0.5 (f64-vec-ref zre mk))) (h2i (f64* 0.5 (f64-vec-ref zim mk)))
+             (er (f64+ h2r h1r))
+             (or0 (f64+ h2i h1i))
+             (ei1 (f64- h1i h2i))
+             (oi1 (f64- h2r h1r))
+             (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1)))
+             (ti1 (f64+ (f64* wr1 oi1) (f64* wi1 or0)))
+             (ei2 (f64- h2i h1i))
+             (oi2 (f64- h1r h2r))
+             (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2)))
+             (ti2 (f64+ (f64* wr2 oi2) (f64* wi2 or0))))
+        (rfft-unpack-fused zre zim
+          (f64-vec-set (f64-vec-set ore k (f64+ tr1 er)) mk (f64+ tr2 er))
+          (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
+          (fx+ k 1) m half-m rw-re rw-im))))
+
+  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum (fused zero-alloc for m > 4096, inline AVX2 for m <= 4096).
+  (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> fp/ComplexVec
+    (let ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1)))
+      (if (fx> m 4096)
+        (let* (((ore0 !f64-vec) (f64-vec-make m1 0.0))
+               ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+          (rfft-unpack-fused fre fim
+            (f64-vec-set (f64-vec-set ore0 0 (f64+ z0r z0i)) m (f64- z0r z0i))
+            oim0 1 m (fxshr m 1) rw-re rw-im))
+        (let* ((rev-re (rfft-rev-shift fre (f64-vec-set (f64-vec-make m 0.0) 0 z0r) 1 m))
+               (rev-im (rfft-rev-shift fim (f64-vec-set (f64-vec-make m 0.0) 0 z0i) 1 m))
+               ((er !f64-vec) (f64-vec-axpy 0.5 rev-re (f64-vec-scale fre 0.5)))
+               ((ei !f64-vec) (f64-vec-axpy -0.5 rev-im (f64-vec-scale fim 0.5)))
+               (or0 (f64-vec-axpy 0.5 rev-im (f64-vec-scale fim 0.5)))
+               (oi0 (f64-vec-axpy -0.5 fre (f64-vec-scale rev-re 0.5)))
+               (tr (f64-vec-axpy -1.0 (f64-vec-mul rw-im oi0) (f64-vec-mul rw-re or0)))
+               (ti (f64-vec-axpy 1.0 (f64-vec-mul rw-im or0) (f64-vec-mul rw-re oi0)))
+               (xre-m (f64-vec-axpy 1.0 tr er))
+               (xim-m (f64-vec-axpy 1.0 ti ei))
+               (ore (f64-vec-set (fp/copy-f64-into xre-m 0 (f64-vec-make m1 0.0) 0 0 m) m (f64- z0r z0i)))
+               (oim (f64-vec-set (fp/copy-f64-into xim-m 0 (f64-vec-make m1 0.0) 0 0 m) m 0.0)))
+          (fp/make-complexvec ore oim)))))
+
+  ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan.
+  (def- rfft-even-exec ((x f64-vec) (n i64) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let* ((m (fxshr n 1))
+           (pow2-p (eq (fp/fftplan-kind plan) 'pow2))
+           (zf (if pow2-p
+                 (fc/fft-exec-real-pairs x plan)
+                 (fc/fft-exec-fwd (rfft-pack-re x (f64-vec-make m 0.0) 0 m)
+                   (rfft-pack-im x (f64-vec-make m 0.0) 0 m) plan)))
+           (fre (fp/complexvec-re zf))
+           (fim (fp/complexvec-im zf))
+           (m1 (fx+ m 1))
+           (has-avx (and pow2-p
+                         (fx= (f64-vec-len (fp/fftplan-chirp-re plan)) m))))
+      (if has-avx
+        (rfft-unpack-avx fre fim (fp/fftplan-chirp-re plan) (fp/fftplan-chirp-im plan) m)
+        (let* ((z0r (f64-vec-ref fre 0))
+               (z0i (f64-vec-ref fim 0))
+               ((ore0 !f64-vec) (f64-vec-make m1 0.0))
+               ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+          (rfft-unpack-exact fre fim
+            (f64-vec-set (f64-vec-set ore0 0 (f64+ z0r z0i)) m (f64- z0r z0i))
+            oim0 1 m (fxshr m 1) (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan))))))
+
+  ;; Validates a real f64-vec input for rfft.
+  (def- validate-real-vec ((x f64-vec)) -> (res/Result i64 str)
+    (let ((n (f64-vec-len x)))
+      (cond
+        ((fx<= n 0) (res/Err "fft: input must be non-empty"))
+        ((fx> n (fp/fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
+        ((not (fp/f64-vec-all-finite-p x)) (res/Err "fft: input contains non-finite values"))
+        (t (res/Ok n)))))
+
+  ;; Computes real-to-complex FFT of x using a precomputed FftPlan (length n/2 for even n >= 4, else length n).
+  (def rfft-with-plan ((x f64-vec) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
+    (match (validate-real-vec x)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+        (cond
+          ((and (fx>= n 4) (fx= (fxand n 1) 0))
+           (if (not (fx= (fp/fftplan-n plan) (fxshr n 1)))
+             (res/Err "fft: rfft even-length plan must have length n/2")
+             (check-cvec-finite (rfft-even-exec x n plan))))
+          ((not (fx= (fp/fftplan-n plan) n))
+           (res/Err "fft: rfft plan length mismatch"))
+          (t
+           (let* ((full (fc/fft-exec-fwd x (f64-vec-make n 0.0) plan))
+                  (bins (fx+ (fxshr n 1) 1)))
+             (check-cvec-finite
+               (fp/make-complexvec
+                 (fp/copy-f64-range (fp/complexvec-re full) 0 bins)
+                 (fp/copy-f64-range (fp/complexvec-im full) 0 bins)))))))))
+
+  ;; Computes real-to-complex FFT returning length floor(N/2)+1 Hermitian spectrum (half-size complex packing for even N).
+  (def rfft ((x f64-vec)) -> (res/Result fp/ComplexVec str)
+    (match (validate-real-vec x)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'forward))
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok plan) (rfft-with-plan x plan)))))))
+
+  ;; Packs conjugated length-m complex input for the inverse, combining symmetric bins using the plan's angles.
+  (def- irfft-pack-loop ((xre f64-vec) (xim f64-vec) (zre !f64-vec) (zim !f64-vec)
+                         (k i64) (m i64) (half-m i64) (cosines f64-vec) (sines f64-vec))
+    -> (pair f64-vec f64-vec)
+    (if (fx> k half-m)
+      (cons zre zim)
+      (let* ((mk (fx- m k))
+             (c (f64-vec-ref cosines k))
+             (s (f64-vec-ref sines k))
+             (xr1 (f64-vec-ref xre k)) (xi1 (f64-vec-ref xim k))
+             (xr2 (f64-vec-ref xre mk)) (xi2 (f64-vec-ref xim mk))
+             (er (f64* 0.5 (f64+ xr1 xr2)))
+             (ei (f64* 0.5 (f64- xi1 xi2)))
+             (dr (f64* 0.5 (f64- xr1 xr2)))
+             (di (f64* 0.5 (f64+ xi1 xi2)))
+             (or0 (f64- (f64* c dr) (f64* s di)))
+             (oi0 (f64+ (f64* c di) (f64* s dr))))
+        (irfft-pack-loop xre xim
+          (f64-vec-set (f64-vec-set zre k (f64- er oi0)) mk (f64+ er oi0))
+          (f64-vec-set (f64-vec-set zim k (f64* -1.0 (f64+ ei or0))) mk (f64* -1.0 (f64- or0 ei)))
+          (fx+ k 1) m half-m cosines sines))))
+
+  ;; Applies inverse normalization and conjugation as the complex lanes are interleaved.
+  (def- irfft-unpack-even ((zre f64-vec) (zim f64-vec) (out !f64-vec) (k i64) (m i64)
+                           (scale-re f64) (scale-im f64)) -> f64-vec
+    (if (fx>= k m)
+      out
+      (let ((k2 (fxshl k 1)))
+        (irfft-unpack-even zre zim
+          (f64-vec-set (f64-vec-set out k2 (f64* (f64-vec-ref zre k) scale-re))
+            (fx+ k2 1) (f64* (f64-vec-ref zim k) scale-im))
+          (fx+ k 1) m scale-re scale-im))))
+
+  ;; Reconstructs full length-n Hermitian spectrum from half-spectrum spec[0..bins-1] for odd or tiny n.
+  (def- hermitian-expand-loop ((sre f64-vec) (sim f64-vec) (fre !f64-vec) (fim !f64-vec)
+                               (k i64) (bins i64) (n i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= k bins)
+      (cons fre fim)
+      (let* ((rv (f64-vec-ref sre k))
+             (iv (f64-vec-ref sim k))
+             (mk (fx- n k)))
+        (if (and (fx> k 0) (fx< mk n) (not (fx= mk k)))
+          (hermitian-expand-loop sre sim
+            (f64-vec-set (f64-vec-set fre k rv) mk rv)
+            (f64-vec-set (f64-vec-set fim k iv) mk (f64- 0.0 iv))
+            (fx+ k 1) bins n)
+          (hermitian-expand-loop sre sim
+            (f64-vec-set fre k rv) (f64-vec-set fim k iv)
+            (fx+ k 1) bins n)))))
+
+  ;; Computes inverse real FFT of length n using a precomputed FftPlan (length n/2 for even n >= 4, else length n).
+  (def irfft-with-plan ((spec fp/ComplexVec) (n i64) (plan fp/FftPlan)) -> (res/Result f64-vec str)
+    (match (fp/complex-vec-validate spec)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok bins)
+       (let ((need (fx+ (fxshr n 1) 1)))
+         (cond
+           ((or (fx<= n 0) (fx> n (fp/fft-max-len))) (res/Err "fft: invalid irfft target length"))
+           ((not (fx= bins need)) (res/Err "fft: irfft spectrum length does not match floor(n/2)+1"))
+           ((and (fx>= n 4) (fx= (fxand n 1) 0))
+            (if (not (fx= (fp/fftplan-n plan) (fxshr n 1)))
+              (res/Err "fft: irfft even-length plan must have length n/2")
+              (let* ((m (fxshr n 1))
+                     (xre (fp/complexvec-re spec))
+                     (xim (fp/complexvec-im spec))
+                     (x0 (f64-vec-ref xre 0))
+                     (xm (f64-vec-ref xre m))
+                     ((zr0 !f64-vec) (f64-vec-make m 0.0))
+                     ((zi0 !f64-vec) (f64-vec-make m 0.0))
+                     (z (irfft-pack-loop xre xim
+                          (f64-vec-set zr0 0 (f64* 0.5 (f64+ x0 xm)))
+                          (f64-vec-set zi0 0 (f64* -1.0 (f64* 0.5 (f64- x0 xm))))
+                          1 m (fxshr m 1) (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan)))
+                     (fwd (fc/fft-exec-fwd (car z) (cdr z) plan))
+                     (inv-m (f64/ 1.0 (f64 m))))
+                (check-fvec-finite
+                  (irfft-unpack-even (fp/complexvec-re fwd) (fp/complexvec-im fwd)
+                    (f64-vec-make n 0.0) 0 m inv-m (f64- 0.0 inv-m))))))
+           (t
+            (if (not (fx= (fp/fftplan-n plan) n))
+              (res/Err "fft: irfft plan length mismatch")
+              (let* (((fz !f64-vec) (f64-vec-make n 0.0))
+                     ((fz2 !f64-vec) (f64-vec-make n 0.0))
+                     (full (hermitian-expand-loop (fp/complexvec-re spec) (fp/complexvec-im spec)
+                             fz fz2 0 bins n))
+                     (inv (fc/fft-exec-inv (car full) (cdr full) plan)))
+                (check-fvec-finite (fp/complexvec-re inv))))))))))
+
+  ;; Computes inverse real FFT returning a real f64-vec of length n from a length-(floor(n/2)+1) Hermitian spectrum.
+  (def irfft ((spec fp/ComplexVec) (n i64)) -> (res/Result f64-vec str)
+    (cond
+      ((or (fx<= n 0) (fx> n (fp/fft-max-len))) (res/Err "fft: invalid irfft target length"))
+      (t
+       (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'inverse))
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok plan) (irfft-with-plan spec n plan)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2D FFT / IFFT (AVX2 Row-Vector Stockham + Optional pmap-vec Parallelism)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scatters 8 hoisted columns (one full 64-byte cache line per row) into flat dst[(r << 9) + c..c+7] (8-row L1d conflict-free).
+  (def- scatter-8cols-512 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                           (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
+                           (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 9) c)))
+        (scatter-8cols-512 v0 v1 v2 v3 v4 v5 v6 v7
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+              base (f64-vec-ref v0 r))
+              (fx+ base 1) (f64-vec-ref v1 r))
+              (fx+ base 2) (f64-vec-ref v2 r))
+              (fx+ base 3) (f64-vec-ref v3 r))
+            (fx+ base 4) (f64-vec-ref v4 r))
+            (fx+ base 5) (f64-vec-ref v5 r))
+            (fx+ base 6) (f64-vec-ref v6 r))
+            (fx+ base 7) (f64-vec-ref v7 r))
+          (fx+ r 1) r1 c))))
+
+  ;; Scatters 4 hoisted columns into flat dst[(r << 8) + c..c+3] (cols = 256; constant shift unlocks -O2 writable BCE).
+  (def- scatter-4cols-256 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                           (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 8) c)))
+        (scatter-4cols-256 v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 c))))
+
+  ;; Scatters 4 hoisted columns into flat dst[(r << 10) + c..c+3] (cols = 1024; constant shift unlocks -O2 writable BCE).
+  (def- scatter-4cols-1024 ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                            (dst !f64-vec) (r i64) (r1 i64) (c i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 10) c)))
+        (scatter-4cols-1024 v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 c))))
+
+  ;; Scatters 4 hoisted column vectors v0..v3 across rows [r..r1) into flat dst[r*cols + c..c+3] for general cols.
+  (def- scatter-4cols-rows ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                            (dst !f64-vec) (r i64) (r1 i64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fx* r cols) c)))
+        (scatter-4cols-rows v0 v1 v2 v3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            base (f64-vec-ref v0 r))
+            (fx+ base 1) (f64-vec-ref v1 r))
+            (fx+ base 2) (f64-vec-ref v2 r))
+            (fx+ base 3) (f64-vec-ref v3 r))
+          (fx+ r 1) r1 c cols))))
+
+  ;; Scatters 1 hoisted column vector v0 across rows [r..r1) into flat dst[r*cols + c].
+  (def- scatter-1col-rows ((v0 f64-vec) (dst !f64-vec) (r i64) (r1 i64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (scatter-1col-rows v0 (f64-vec-set dst (fx+ (fx* r cols) c) (f64-vec-ref v0 r)) (fx+ r 1) r1 c cols)))
+
+  ;; Scatters columns [c..c1) for row block [r0..r1) hoisting 8 columns for cols=512 (1 cache line/row) or 4 otherwise.
+  (def- scatter-tile-cols ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (r1 i64) (c i64) (c1 i64) (cols i64)) -> !f64-vec
+    (cond
+      ((and (fx= cols 512) (fx<= (fx+ c 8) c1))
+       (scatter-tile-cols trows
+         (scatter-8cols-512 (vec-ref trows c) (vec-ref trows (fx+ c 1)) (vec-ref trows (fx+ c 2))
+           (vec-ref trows (fx+ c 3)) (vec-ref trows (fx+ c 4)) (vec-ref trows (fx+ c 5))
+           (vec-ref trows (fx+ c 6)) (vec-ref trows (fx+ c 7)) dst r0 r1 c)
+         r0 r1 (fx+ c 8) c1 cols))
+      ((fx<= (fx+ c 4) c1)
+       (let ((v0 (vec-ref trows c)) (v1 (vec-ref trows (fx+ c 1)))
+             (v2 (vec-ref trows (fx+ c 2))) (v3 (vec-ref trows (fx+ c 3))))
+         (scatter-tile-cols trows
+           (cond
+             ((fx= cols 256) (scatter-4cols-256 v0 v1 v2 v3 dst r0 r1 c))
+             ((fx= cols 1024) (scatter-4cols-1024 v0 v1 v2 v3 dst r0 r1 c))
+             (t (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 c cols)))
+           r0 r1 (fx+ c 4) c1 cols)))
+      ((fx< c c1)
+       (scatter-tile-cols trows (scatter-1col-rows (vec-ref trows c) dst r0 r1 c cols) r0 r1 (fx+ c 1) c1 cols))
+      (t dst)))
+
+  ;; Cache-blocked 8 x 32 transpose scatter writing tile rows [0..tr-rows) at destination row offset dst-r0.
+  (def- scatter-blocked-at ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64)
+                            (tr-rows i64) (cols i64) (dst-r0 i64)) -> !f64-vec
+    (cond
+      ((fx>= r0 tr-rows) dst)
+      ((fx>= c0 cols) (scatter-blocked-at trows dst (fx+ r0 8) 0 tr-rows cols dst-r0))
+      (t
+       (let ((r1 (if (fx< (fx+ r0 8) tr-rows) (fx+ r0 8) tr-rows))
+             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
+         (scatter-blocked-at trows
+           (scatter-tile-cols-off trows dst r0 r1 c0 c1 cols dst-r0)
+           r0 (fx+ c0 32) tr-rows cols dst-r0)))))
+
+  ;; Scatters 8 hoisted columns into flat dst[((r + dst-r0) << 9) + c..c+7] with full -O2 writable BCE.
+  (def- scatter-8cols-512-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                               (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
+                               (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
+    (if (fx>= r r1) dst
+      (let ((base (fx+ (fxshl r 9) base0)))
+        (scatter-8cols-512-off v0 v1 v2 v3 v4 v5 v6 v7
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+              base (f64-vec-ref v0 r))
+              (fx+ base 1) (f64-vec-ref v1 r))
+              (fx+ base 2) (f64-vec-ref v2 r))
+              (fx+ base 3) (f64-vec-ref v3 r))
+            (fx+ base 4) (f64-vec-ref v4 r))
+            (fx+ base 5) (f64-vec-ref v5 r))
+            (fx+ base 6) (f64-vec-ref v6 r))
+            (fx+ base 7) (f64-vec-ref v7 r))
+          (fx+ r 1) r1 base0))))
+
+  ;; Scatters columns [c..c1) for tile rows [r0..r1) into dst starting at row dst-r0.
+  (def- scatter-tile-cols-off ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (r1 i64)
+                               (c i64) (c1 i64) (cols i64) (dst-r0 i64)) -> !f64-vec
+    (cond
+      ((and (fx= cols 512) (fx<= (fx+ c 8) c1))
+       (scatter-tile-cols-off trows
+         (scatter-8cols-512-off (vec-ref trows c) (vec-ref trows (fx+ c 1)) (vec-ref trows (fx+ c 2))
+           (vec-ref trows (fx+ c 3)) (vec-ref trows (fx+ c 4)) (vec-ref trows (fx+ c 5))
+           (vec-ref trows (fx+ c 6)) (vec-ref trows (fx+ c 7)) dst r0 r1 (fx+ (fxshl dst-r0 9) c))
+         r0 r1 (fx+ c 8) c1 cols dst-r0))
+      ((fx<= (fx+ c 4) c1)
+       (let ((v0 (vec-ref trows c)) (v1 (vec-ref trows (fx+ c 1)))
+             (v2 (vec-ref trows (fx+ c 2))) (v3 (vec-ref trows (fx+ c 3)))
+             (base0 (fx+ (fx* dst-r0 cols) c)))
+         (scatter-tile-cols-off trows
+           (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 base0 cols)
+           r0 r1 (fx+ c 4) c1 cols dst-r0)))
+      ((fx< c c1)
+       (scatter-tile-cols-off trows
+         (scatter-1col-rows (vec-ref trows c) dst r0 r1 (fx+ (fx* dst-r0 cols) c) cols)
+         r0 r1 (fx+ c 1) c1 cols dst-r0))
+      (t dst)))
+
+  ;; Collects L2-resident tiled 2D Stockham outputs BEFORE allocating flat out-re/out-im (keeps targets nursery-resident under GC64K).
+  (def- fft2-collect-tiles ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
+                            (nr i64) (nc i64) (c0 i64) (tile i64)
+                            (acc (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))))
+    -> (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))
+    (if (fx>= c0 nc)
+      (reverse acc)
+      (let* ((w (if (fx< (fx- nc c0) tile) (fx- nc c0) tile))
+             (p (with-arena
+                  (let* ((zw (fp/alloc-zeros-f64 w))
+                         (rre (fc/split-rows-slice in-re zw nr nc c0 w))
+                         (rim (fc/split-rows-slice in-im zw nr nc c0 w)))
+                    (fc/stockham-rows-fwd-worker rre rim twr twi nr 1)))))
+        (fft2-collect-tiles in-re in-im twr twi nr nc (fx+ c0 w) tile
+          (cons (vec c0 w (car p) (cdr p)) acc)))))
+
+  ;; Scatters collected 2D tiles into one fresh nursery-resident !f64-vec (zero allocations during scatter).
+  (def- fft2-scatter-tiles ((tiles (list (tuple i64 i64 (vec f64-vec) (vec f64-vec))))
+                            (dst !f64-vec) (nr i64) (is-im bool)) -> f64-vec
+    (if (null tiles)
+      dst
+      (let* ((t0 (car tiles)) (c0 (at t0 0)) (w (at t0 1)) (rows (if is-im (at t0 3) (at t0 2))))
+        (fft2-scatter-tiles (cdr tiles) (scatter-blocked-at rows dst 0 0 w nr c0) nr is-im))))
+
+  ;; Runs one L2-resident tiled 2D Stockham pass, allocating flat out-re/out-im one at a time after all tiles complete.
+  (def- fft2-tiled-pass ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
+                         (nr i64) (nc i64) (tile i64)) -> (pair f64-vec f64-vec)
+    (let* ((tot (fx* nr nc))
+           (tiles (fft2-collect-tiles in-re in-im twr twi nr nc 0 tile nil))
+           (out-re (fft2-scatter-tiles tiles (f64-vec-make tot 0.0) nr nil))
+           (out-im (fft2-scatter-tiles tiles (f64-vec-make tot 0.0) nr t)))
+      (cons out-re out-im)))
+
+  ;; Cache-blocked 8 x 32 transpose scatter (8 rows fits 8-way L1d at 4 KiB stride with zero conflict evictions).
+  (def- scatter-blocked ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64) (rows i64) (cols i64)) -> f64-vec
+    (cond
+      ((fx>= r0 rows) dst)
+      ((fx>= c0 cols) (scatter-blocked trows dst (fx+ r0 8) 0 rows cols))
+      (t
+       (let ((r1 (if (fx< (fx+ r0 8) rows) (fx+ r0 8) rows))
+             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
+         (scatter-blocked trows (scatter-tile-cols trows dst r0 r1 c0 c1 cols) r0 (fx+ c0 32) rows cols)))))
+
+  ;; Transposes (vec f64-vec) of nr rows x nc cols into nc rows x nr cols via single-pass 4-col hoisted scatter + slice.
+  (def- transpose-vec-rows ((rows (vec f64-vec)) (zr f64-vec) (_c i64) (nc i64) (nr i64)
+                            (_acc (list f64-vec))) -> (vec f64-vec)
+    (let ((tr (scatter-blocked rows (f64-vec-make (fx* nr nc) 0.0) 0 0 nc nr)))
+      (fc/split-rows-slice tr zr nc nr 0 nr)))
+
+  ;; Writes transposed (cols x rows) row-vectors into flat row-major (rows x cols) !f64-vec without stride conflict misses.
+  (def- scatter-transposed ((trows (vec f64-vec)) (dst !f64-vec) (_c i64) (rows i64) (cols i64)) -> f64-vec
+    (scatter-blocked trows dst 0 0 rows cols))
+
+  ;; Writes one column vector src[0..rows) into column c of flat row-major (rows x cols) dst (for arbitrary-size fft2).
+  (def- scatter-transposed-inner ((src f64-vec) (c i64) (dst !f64-vec) (r i64) (rows i64) (cols i64)) -> !f64-vec
+    (if (fx>= r rows)
+      dst
+      (scatter-transposed-inner src c
+        (f64-vec-set dst (fx+ (fx* r cols) c) (f64-vec-ref src r))
+        (fx+ r 1) rows cols)))
+
+  ;; Builds strip ranges (start . width) partitioning total into n-strips non-empty blocks.
+  (def- make-strip-ranges ((idx i64) (n-strips i64) (total i64) (acc (list (pair i64 i64))))
+    -> (vec (pair i64 i64))
+    (if (fx>= idx n-strips)
+      (apply vec (reverse acc))
+      (let* ((s0 (fx/ (fx* idx total) n-strips))
+             (s1 (fx/ (fx* (fx+ idx 1) total) n-strips)))
+        (make-strip-ranges (fx+ idx 1) n-strips total (cons (cons s0 (fx- s1 s0)) acc)))))
+
+  ;; Writes strip results (each a pair of (vec f64-vec) covering [c0, c0+w)) into flat (rows x cols) buffers.
+  (def- merge-col-strips ((strips (vec (pair (vec f64-vec) (vec f64-vec))))
+                          (ranges (vec (pair i64 i64)))
+                          (idx i64) (ns i64) (rows i64) (cols i64)
+                          (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx ns)
+      (cons ore oim)
+      (let* ((st (vec-ref strips idx))
+             (rg (vec-ref ranges idx))
+             (c0 (car rg))
+             (w (cdr rg)))
+        (merge-col-strips strips ranges (fx+ idx 1) ns rows cols
+          (fc/join-rows-into (car st) ore 0 rows cols c0 w)
+          (fc/join-rows-into (cdr st) oim 0 rows cols c0 w)))))
+
+  ;; Executes 2D forward FFT for power-of-two rows and cols via AVX2 Stockham (parallel across tiles if par-p).
+  (def- fft2-pow2-fwd ((re f64-vec) (im f64-vec) (rows i64) (cols i64) (par-p bool)) -> fp/ComplexMatrix
+    (let* ((twr (fp/build-twiddles rows))
+           (twc (if (fx= rows cols) twr (fp/build-twiddles cols)))
+           (n-strips (if (and par-p (fx>= rows 64) (fx>= cols 64)) 8 1)))
+      (if (fx> n-strips 1)
+        ;; Parallel AVX2 2D FFT: pass 1 splits cols into 8 strips, pass 2 splits rows into 8 strips.
+        (let* ((cranges (make-strip-ranges 0 n-strips cols nil))
+               (cstrips (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair (vec f64-vec) (vec f64-vec))
+                            (let* ((c0 (car rg)) (w (cdr rg))
+                                   (zw (fp/alloc-zeros-f64 w))
+                                   (rre (fc/split-rows-slice re zw rows cols c0 w))
+                                   (rim (fc/split-rows-slice im zw rows cols c0 w)))
+                              (fc/stockham-rows-fwd-worker rre rim (car twr) (cdr twr) rows 1)))
+                          cranges))
+               (mid (merge-col-strips cstrips cranges 0 n-strips rows cols
+                      (f64-vec-scale re 0.0) (f64-vec-scale im 0.0)))
+               (mre (car mid))
+               (mim (cdr mid))
+               (rranges (make-strip-ranges 0 n-strips rows nil))
+               (rstrips (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair f64-vec f64-vec)
+                            (let* ((r0 (car rg)) (h (cdr rg))
+                                   (zc (fp/alloc-zeros-f64 cols))
+                                   (zh (fp/alloc-zeros-f64 h))
+                                   (rre (fc/split-rows-slice mre zc h cols (fx* r0 cols) cols))
+                                   (rim (fc/split-rows-slice mim zc h cols (fx* r0 cols) cols))
+                                   (tre (transpose-vec-rows rre zh 0 cols h nil))
+                                   (tim (transpose-vec-rows rim zh 0 cols h nil))
+                                   (f2 (fc/stockham-rows-fwd-worker tre tim (car twc) (cdr twc) cols 1)))
+                              (cons (scatter-transposed (car f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols)
+                                    (scatter-transposed (cdr f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols))))
+                          rranges))
+               (out (merge-row-blocks rstrips rranges 0 n-strips cols
+                      (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))))
+          (fp/make-complexmatrix rows cols (car out) (cdr out)))
+        (let* ((tile1 (if (fx> cols 128) 128 cols))
+               (tile2 (if (fx> rows 128) 128 rows))
+               (p1-tr (fft2-tiled-pass re im (car twr) (cdr twr) rows cols tile1))
+               (out (fft2-tiled-pass (car p1-tr) (cdr p1-tr) (car twc) (cdr twc) cols rows tile2)))
+          (fp/make-complexmatrix rows cols (car out) (cdr out))))))
+
+  ;; Copies contiguous parallel row-strip FFT blocks into flat (rows x cols) output buffers.
+  (def- merge-row-blocks ((strips (vec (pair f64-vec f64-vec)))
+                           (ranges (vec (pair i64 i64)))
+                           (idx i64) (ns i64) (cols i64)
+                           (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx ns)
+      (cons ore oim)
+      (let* ((st (vec-ref strips idx))
+             (rg (vec-ref ranges idx))
+             (off (fx* (car rg) cols))
+             (cnt (fx* (cdr rg) cols)))
+        (merge-row-blocks strips ranges (fx+ idx 1) ns cols
+          (fp/copy-f64-into (car st) 0 ore off 0 cnt)
+          (fp/copy-f64-into (cdr st) 0 oim off 0 cnt)))))
+
+  ;; Transforms one contiguous row r of flat (rows x cols) buffers using plan-row.
+  (def- fft2-arb-rows-loop ((in-re f64-vec) (in-im f64-vec) (plan-row fp/FftPlan)
+                            (r i64) (rows i64) (cols i64) (zc f64-vec)
+                            (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= r rows)
+      (cons ore oim)
+      (let* ((off (fx* r cols))
+             (rr (fp/copy-f64-into in-re off (f64-vec-scale zc 0.0) 0 0 cols))
+             (ri (fp/copy-f64-into in-im off (f64-vec-scale zc 0.0) 0 0 cols))
+             (fr (fc/fft-exec-fwd rr ri plan-row)))
+        (fft2-arb-rows-loop in-re in-im plan-row (fx+ r 1) rows cols zc
+          (fp/copy-f64-into (fp/complexvec-re fr) 0 ore off 0 cols)
+          (fp/copy-f64-into (fp/complexvec-im fr) 0 oim off 0 cols)))))
+
+  ;; Gathers column c from flat row-major (rows x cols) buffer into dst.
+  (def- gather-col ((src f64-vec) (c i64) (cols i64) (dst !f64-vec) (r i64) (rows i64)) -> f64-vec
+    (if (fx>= r rows)
+      dst
+      (gather-col src c cols (f64-vec-set dst r (f64-vec-ref src (fx+ (fx* r cols) c))) (fx+ r 1) rows)))
+
+  ;; Transforms each column c of flat (rows x cols) buffers using plan-col.
+  (def- fft2-arb-cols-loop ((in-re f64-vec) (in-im f64-vec) (plan-col fp/FftPlan)
+                            (c i64) (rows i64) (cols i64) (zr f64-vec)
+                            (ore !f64-vec) (oim !f64-vec)) -> fp/ComplexMatrix
+    (if (fx>= c cols)
+      (fp/make-complexmatrix rows cols ore oim)
+      (let* ((cr (gather-col in-re c cols (f64-vec-scale zr 0.0) 0 rows))
+             (ci (gather-col in-im c cols (f64-vec-scale zr 0.0) 0 rows))
+             (fc1 (fc/fft-exec-fwd cr ci plan-col)))
+        (fft2-arb-cols-loop in-re in-im plan-col (fx+ c 1) rows cols zr
+          (scatter-transposed-inner (fp/complexvec-re fc1) c ore 0 rows cols)
+          (scatter-transposed-inner (fp/complexvec-im fc1) c oim 0 rows cols)))))
+
+  ;; Executes general 2D forward FFT for arbitrary positive rows x cols with output finiteness verification.
+  (def- fft2-exec-fwd ((re f64-vec) (im f64-vec) (rows i64) (cols i64) (par-p bool))
+    -> (res/Result fp/ComplexMatrix str)
+    (if (and (fp/is-pow2-p rows) (fp/is-pow2-p cols))
+      (check-cmat-finite (fft2-pow2-fwd re im rows cols par-p))
+      (match (fc/fft-plan-create-for cols 'complex)
+        ((res/Err msg) (res/Err msg))
+        ((res/Ok prows)
+         (match (if (fx= rows cols) (res/Ok prows) (fc/fft-plan-create-for rows 'complex))
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok pcols)
+            (let* ((zc (f64-vec-make cols 0.0))
+                   (zr (f64-vec-make rows 0.0))
+                   (mid (fft2-arb-rows-loop re im prows 0 rows cols zc
+                          (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))))
+              (check-cmat-finite
+                (fft2-arb-cols-loop (car mid) (cdr mid) pcols 0 rows cols zr
+                  (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))))))))))
+
+  ;; Computes 2D forward DFT of a ComplexMatrix (single-core).
+  (def fft2 ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
+    (match (fp/complex-matrix-validate cm)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok _tot)
+       (fft2-exec-fwd (fp/complexmatrix-re cm) (fp/complexmatrix-im cm)
+         (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) nil))))
+
+  ;; Computes 2D inverse DFT (1/(rows*cols) normalized) of a ComplexMatrix (single-core).
+  (def ifft2 ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
+    (match (fp/complex-matrix-validate cm)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok tot)
+       (match (fft2-exec-fwd (fp/complexmatrix-re cm) (f64-vec-scale (fp/complexmatrix-im cm) -1.0)
+                (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) nil)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok fwd)
+          (let ((inv-n (f64/ 1.0 (f64 tot))))
+            (res/Ok (fp/make-complexmatrix (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm)
+                      (f64-vec-scale (fp/complexmatrix-re fwd) inv-n)
+                      (f64-vec-scale (fp/complexmatrix-im fwd) (f64- 0.0 inv-n))))))))))
+
+  ;; Computes 2D forward DFT with pmap-vec multicore parallelism for large power-of-two matrices.
+  (def fft2-par ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
+    (match (fp/complex-matrix-validate cm)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok _tot)
+       (fft2-exec-fwd (fp/complexmatrix-re cm) (fp/complexmatrix-im cm)
+         (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) t))))
+
+  ;; Computes 2D inverse DFT with pmap-vec multicore parallelism for large power-of-two matrices.
+  (def ifft2-par ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
+    (match (fp/complex-matrix-validate cm)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok tot)
+       (match (fft2-exec-fwd (fp/complexmatrix-re cm) (f64-vec-scale (fp/complexmatrix-im cm) -1.0)
+                (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) t)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok fwd)
+          (let ((inv-n (f64/ 1.0 (f64 tot))))
+            (res/Ok (fp/make-complexmatrix (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm)
+                      (f64-vec-scale (fp/complexmatrix-re fwd) inv-n)
+                      (f64-vec-scale (fp/complexmatrix-im fwd) (f64- 0.0 inv-n))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast 1D Linear / Circular Convolution and Cross-Correlation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Zero-pads src[0..n) into a fresh f64-vec of length m >= n.
+  (def- zero-pad ((src f64-vec) (n i64) (m i64)) -> f64-vec
+    (if (fx= n m)
+      src
+      (fp/copy-f64-into src 0 (fp/alloc-zeros-f64 m) 0 0 n)))
+
+  ;; Reverses an f64-vec of length n into a fresh f64-vec.
+  (def- rev-f64-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (rev-f64-loop src (f64-vec-set dst i (f64-vec-ref src (fx- (fx- n 1) i))) (fx+ i 1) n)))
+
+  ;; Multiplies two ComplexVec spectra pointwise using AVX2 f64-vec-mul/add/axpy.
+  (def- spec-mul ((a fp/ComplexVec) (b fp/ComplexVec)) -> fp/ComplexVec
+    (let* ((ar (fp/complexvec-re a)) (ai (fp/complexvec-im a))
+           (br (fp/complexvec-re b)) (bi (fp/complexvec-im b)))
+      (fp/make-complexvec
+        (f64-vec-axpy -1.0 (f64-vec-mul ai bi) (f64-vec-mul ar br))
+        (f64-vec-add (f64-vec-mul ar bi) (f64-vec-mul ai br)))))
+
+  ;; Computes exact full 1D linear convolution (length len(a)+len(b)-1) via O(M log M) RFFT/IRFFT.
+  (def convolve ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
+    (match (validate-real-vec a)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok na)
+       (match (validate-real-vec b)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok nb)
+          (let* ((out-n (fx- (fx+ na nb) 1))
+                 (m (fp/next-pow2 out-n)))
+            (if (or (fx> out-n (fp/fft-max-len)) (fx> m (fp/fft-max-len)))
+              (res/Err "fft: convolution output exceeds maximum length")
+              (let ((pn (if (fx>= m 4) (fxshr m 1) m)))
+                (match (fc/fft-plan-create pn)
+                  ((res/Err msg) (res/Err msg))
+                  ((res/Ok plan)
+                   (match (rfft-with-plan (zero-pad a na m) plan)
+                     ((res/Err msg) (res/Err msg))
+                     ((res/Ok fa)
+                      (match (rfft-with-plan (zero-pad b nb m) plan)
+                        ((res/Err msg) (res/Err msg))
+                        ((res/Ok fb)
+                         (match (irfft-with-plan (spec-mul fa fb) m plan)
+                           ((res/Err msg) (res/Err msg))
+                           ((res/Ok full) (res/Ok (fp/copy-f64-range full 0 out-n))))))))))))))))))
+
+  ;; Computes exact 1D circular convolution of two equal-length real vectors via RFFT/IRFFT.
+  (def convolve-circular ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
+    (match (validate-real-vec a)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok na)
+       (match (validate-real-vec b)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok nb)
+          (if (not (fx= na nb))
+            (res/Err "fft: circular convolution requires equal lengths")
+            (let ((pn (if (and (fx>= na 4) (fx= (fxand na 1) 0)) (fxshr na 1) na)))
+              (match (fc/fft-plan-create pn)
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok plan)
+                 (match (rfft-with-plan a plan)
+                   ((res/Err msg) (res/Err msg))
+                   ((res/Ok fa)
+                    (match (rfft-with-plan b plan)
+                      ((res/Err msg) (res/Err msg))
+                      ((res/Ok fb) (irfft-with-plan (spec-mul fa fb) na plan))))))))))))))
+
+  ;; Computes full 1D cross-correlation matching numpy.correlate(a, b, mode='full') via convolve(a, reverse(b)).
+  (def correlate ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
+    (match (validate-real-vec b)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok nb)
+       (convolve a (rev-f64-loop b (f64-vec-scale b 0.0) 0 nb)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Window Functions (Hann, Hamming, Blackman, Kaiser) and STFT
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates cosine-sum window a0 - a1*cos(2*pi*k/(n-1)) + a2*cos(4*pi*k/(n-1)) into dst.
+  (def- cos-window-loop ((dst !f64-vec) (k i64) (n i64) (step f64) (a0 f64) (a1 f64) (a2 f64)) -> f64-vec
+    (if (fx>= k n)
+      dst
+      (let* ((ang (f64* (f64 k) step))
+             (v (f64+ (f64- a0 (f64* a1 (mp/cos ang)))
+                      (if (f64= a2 0.0) 0.0 (f64* a2 (mp/cos (f64* 2.0 ang)))))))
+        (cos-window-loop (f64-vec-set dst k v) (fx+ k 1) n step a0 a1 a2))))
+
+  ;; Builds a validated cosine-sum window of length n (n = 1 yields [1.0]).
+  (def- make-cos-window ((n i64) (a0 f64) (a1 f64) (a2 f64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx<= n 0) (res/Err "fft: window length must be positive"))
+      ((fx> n (fp/fft-max-len)) (res/Err "fft: window length exceeds maximum limit"))
+      ((fx= n 1) (res/Ok (f64-vec-from-list (list 1.0))))
+      (t (res/Ok (cos-window-loop (fp/alloc-zeros-f64 n) 0 n
+                   (f64/ (fp/fft-two-pi) (f64 (fx- n 1))) a0 a1 a2)))))
+
+  ;; Returns symmetric Hann window of length n matching numpy.hanning(n).
+  (def window-hann ((n i64)) -> (res/Result f64-vec str)
+    (make-cos-window n 0.5 0.5 0.0))
+
+  ;; Returns symmetric Hamming window of length n matching numpy.hamming(n).
+  (def window-hamming ((n i64)) -> (res/Result f64-vec str)
+    (make-cos-window n 0.54 0.46 0.0))
+
+  ;; Returns symmetric Blackman window of length n matching numpy.blackman(n).
+  (def window-blackman ((n i64)) -> (res/Result f64-vec str)
+    (make-cos-window n 0.42 0.5 0.08))
+
+  ;; Evaluates power series for modified Bessel function I_0(x) for 0 <= x <= 36.
+  (def- bessel-i0-series ((x2 f64) (k i64) (term f64) (sum f64)) -> f64
+    (if (or (fx> k 120) (f64< term (f64* 1.0e-16 sum)))
+      sum
+      (let* ((fk (f64 k))
+             (nt (f64* term (f64/ x2 (f64* fk fk)))))
+        (bessel-i0-series x2 (fx+ k 1) nt (f64+ sum nt)))))
+
+  ;; Evaluates Hankel asymptotic expansion for sqrt(2*pi*x) * exp(-x) * I_0(x) for x > 36.
+  (def- bessel-i0-asymp ((inv8x f64) (k i64) (term f64) (sum f64)) -> f64
+    (if (or (fx> k 20) (f64< term (f64* 1.0e-16 sum)))
+      sum
+      (let* ((m (f64 (fx- (fxshl k 1) 1)))
+             (nt (f64* term (f64/ (f64* (f64* m m) inv8x) (f64 k)))))
+        (if (f64> nt term)
+          sum
+          (bessel-i0-asymp inv8x (fx+ k 1) nt (f64+ sum nt))))))
+
+  ;; Evaluates exponentially scaled I_0(x) * exp(-x) for x >= 0 to ~15 digits without overflow or NaN.
+  (def- bessel-i0-scaled ((x f64)) -> f64
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((not (f64> ax 36.0))
+         (f64* (bessel-i0-series (f64* 0.25 (f64* ax ax)) 1 1.0 1.0) (mp/exp (f64- 0.0 ax))))
+        ((f64> ax 1.0e150) 0.0)
+        (t
+         (f64/ (bessel-i0-asymp (f64/ 1.0 (f64* 8.0 ax)) 1 1.0 1.0)
+               (f64sqrt (f64* (fp/fft-two-pi) ax)))))))
+
+  ;; Fills symmetric Kaiser window samples for k in [0, n) using overflow-free scaled Bessel I_0.
+  ;; For extreme beta > 1e100, exact limit is 1.0 at the center (r = 0) and 0.0 elsewhere (avoids 0/0 NaN).
+  (def- kaiser-loop ((dst !f64-vec) (k i64) (n i64) (half f64) (abeta f64) (denom f64)) -> f64-vec
+    (if (fx>= k n)
+      dst
+      (let* ((r (f64/ (f64- (f64 k) half) half))
+             (val (if (f64> abeta 1.0e100)
+                    (if (f64= r 0.0) 1.0 0.0)
+                    (let* ((sq (f64- 1.0 (f64* r r)))
+                           (rad (if (f64> sq 0.0) (f64sqrt sq) 0.0))
+                           (arg (f64* abeta rad)))
+                      (f64* (mp/exp (f64- arg abeta)) (f64/ (bessel-i0-scaled arg) denom))))))
+        (kaiser-loop (f64-vec-set dst k val) (fx+ k 1) n half abeta denom))))
+
+  ;; Returns symmetric Kaiser window of length n with shape parameter beta matching numpy.kaiser(n, beta).
+  (def window-kaiser ((n i64) (beta f64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx<= n 0) (res/Err "fft: window length must be positive"))
+      ((fx> n (fp/fft-max-len)) (res/Err "fft: window length exceeds maximum limit"))
+      ((not (fp/f64-finite-p beta)) (res/Err "fft: kaiser beta must be finite"))
+      ((fx= n 1) (res/Ok (f64-vec-from-list (list 1.0))))
+      (t
+       (let* ((abeta (if (f64< beta 0.0) (f64- 0.0 beta) beta))
+              (denom (if (f64> abeta 1.0e100) 1.0 (bessel-i0-scaled abeta))))
+         (res/Ok (kaiser-loop (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) abeta denom))))))
+
+  ;; Computes STFT frame loop using one shared FftPlan and AVX2 window multiplication.
+  (def- stft-frames-loop ((sig f64-vec) (win f64-vec) (plan fp/FftPlan)
+                          (f i64) (nframes i64) (win-sz i64) (hop i64) (bins i64) (zw f64-vec)
+                          (ore !f64-vec) (oim !f64-vec)) -> (res/Result fp/StftResult str)
+    (if (fx>= f nframes)
+      (res/Ok (fp/make-stftresult nframes bins ore oim))
+      (let* ((frame (fp/copy-f64-into sig (fx* f hop) (f64-vec-scale zw 0.0) 0 0 win-sz))
+             (windowed (f64-vec-mul frame win)))
+        (match (rfft-with-plan windowed plan)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok spec)
+           (let ((off (fx* f bins)))
+             (stft-frames-loop sig win plan (fx+ f 1) nframes win-sz hop bins zw
+               (fp/copy-f64-into (fp/complexvec-re spec) 0 ore off 0 bins)
+               (fp/copy-f64-into (fp/complexvec-im spec) 0 oim off 0 bins))))))))
+
+  ;; Computes Short-Time Fourier Transform (STFT) of signal with win-size, hop-size, and window vector.
+  (def stft ((signal f64-vec) (win-size i64) (hop-size i64) (window f64-vec)) -> (res/Result fp/StftResult str)
+    (match (validate-real-vec signal)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok n)
+       (cond
+         ((or (fx<= win-size 0) (fx<= hop-size 0)) (res/Err "fft: stft win-size and hop-size must be positive"))
+         ((not (fx= (f64-vec-len window) win-size)) (res/Err "fft: stft window length must match win-size"))
+         ((not (fp/f64-vec-all-finite-p window)) (res/Err "fft: stft window contains non-finite values"))
+         ((fx< n win-size) (res/Err "fft: stft signal shorter than win-size"))
+         (t
+          (let* ((nframes (fx+ 1 (fx/ (fx- n win-size) hop-size)))
+                 (bins (fx+ (fxshr win-size 1) 1))
+                 (tot (fp/checked-mul-max nframes bins (fp/fft-max-len))))
+            (if (fx< tot 0)
+              (res/Err "fft: stft output exceeds maximum length")
+              (let ((pn (if (and (fx>= win-size 4) (fx= (fxand win-size 1) 0)) (fxshr win-size 1) win-size)))
+                (match (fc/fft-plan-create-for pn (if (fx= pn win-size) 'complex 'forward))
+                  ((res/Err msg) (res/Err msg))
+                  ((res/Ok plan)
+                   (let* (((oz !f64-vec) (f64-vec-make tot 0.0))
+                          ((oz2 !f64-vec) (f64-vec-make tot 0.0)))
+                     (stft-frames-loop signal window plan 0 nframes win-size hop-size bins
+                       (f64-vec-make win-size 0.0) oz oz2))))))))))))
+
+  ;; Computes overflow-safe hypot(r, x) = m * sqrt((r/m)^2 + (x/m)^2) into dst for STFT magnitude spectrogram.
+  (def- mag-loop ((re f64-vec) (im f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((r (let ((v (f64-vec-ref re i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (x (let ((v (f64-vec-ref im i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (hi (if (f64> r x) r x))
+             (lo (if (f64> r x) x r))
+             (val (if (f64= hi 0.0)
+                    0.0
+                    (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
+        (mag-loop re im (f64-vec-set dst i val) (fx+ i 1) n))))
+
+  ;; Validates StftResult and returns overflow-safe flat row-major magnitude spectrogram sqrt(re^2 + im^2).
+  (def stft-magnitude ((s fp/StftResult)) -> (res/Result f64-vec str)
+    (let* ((frames (fp/stftresult-frames s))
+           (bins (fp/stftresult-bins s))
+           (re (fp/stftresult-re s))
+           (im (fp/stftresult-im s))
+           (tot (fp/checked-mul-max frames bins (fp/fft-max-len))))
+      (cond
+        ((or (fx< frames 0) (fx< bins 0) (fx< tot 0))
+         (res/Err "fft: invalid StftResult dimensions"))
+        ((or (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot)))
+         (res/Err "fft: StftResult buffer length mismatch"))
+        ((not (and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im)))
+         (res/Err "fft: StftResult contains non-finite values"))
+        (t (check-fvec-finite (mag-loop re im (f64-vec-make tot 0.0) 0 tot)))))))

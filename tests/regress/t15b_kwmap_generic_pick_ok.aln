@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 review: two differently keyed keyword maps still unify into one generic type variable, and a fold seeded
+;; with a keyword map accumulates dynamic keys.
+(def (pick a) ((x a) (y a)) -> a x)
+(def (my-fold a b) ((f (fn (b a) b)) (init b) (xs (list a))) -> b
+  (if (null xs) init (my-fold f (funcall f init (car xs)) (cdr xs))))
+(def main () (list (len (pick (map ':a 1) (map ':b 2))) (len (my-fold (lambda (acc k) (put acc k 1)) (map ':init 0) (list ':a ':b)))))

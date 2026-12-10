@@ -1,0 +1,66 @@
+;;; xa_opt_t21a.aln -- Wave-T21 Pillar A (compiler-native newtype) support for alien-opt.
+;;; Keeps newtype declarations verbatim, registers nominal types and helper shadows so helper
+;;; calls remain opaque, and taints accessors whose base resolves to int/num.
+
+;; Extract the lowercased field name of a `(newtype Hdr Base [field])` form (default `"val"`), or nil if invalid.
+(def xao-t21a-field-name (f)
+  (let ((n (xao-proper-list-len f)))
+    (cond
+      ((fx= n 3) "val")
+      ((and (fx= n 4) (xao-non-nil-sym-p (nth 3 f)))
+       (let ((fn (string-downcase (str (nth 3 f)))))
+         (if (or (fx= (len fn) 0) (equal fn "_") (equal fn "p") (xao-str-has-slash fn))
+           nil
+           fn)))
+      (t nil))))
+
+;; Validate the syntactic shape of a `(newtype Hdr Base [field])` declaration and return `#(ok name entry)`.
+(def xao-t21a-collect-entry (f seen) -> vec
+  (let ((fn (xao-t21a-field-name f)))
+    (if (or (null fn) (not (xao-type-hdr-valid-p (cadr f))))
+      (vec nil "" nil)
+      (let* ((hdr (cadr f))
+             (name (string-downcase (str (xao-type-hdr-name hdr))))
+             (aps (xao-lower-syms-loop (xao-type-hdr-params hdr) nil))
+             (ent (vec 'nominal aps (nth 2 f) 'newtype)))
+        (if (or (xao-reserved-type-alias-name-p name) (xao-str-has-slash name) (has seen name))
+          (vec nil "" nil)
+          (vec t name ent))))))
+
+;; True when `s` is `!<name>` naming a declared 0-arity newtype in `cur-al` (for affine newtype params like `!Buf`).
+(def xao-t21a-bang-newtype-p ((s str) cur-al) -> bool
+  (and (not (null cur-al)) (fx> (len s) 1) (fx= (at s 0) 33)
+       (let ((tail (sub s 1 (len s))))
+         (and (has cur-al tail)
+              (let ((ent (get cur-al tail)))
+                (and (vecp ent) (fx>= (len ent) 4)
+                     (eq (at ent 0) 'nominal) (eq (at ent 3) 'newtype) (null (at ent 1))))))))
+
+;; Validate a newtype's base type expression under its header's `(tpset, epset)` and `aliases` scope.
+(def xao-t21a-validate-base (base tpset epset aliases) -> bool
+  (xao-type-expr-loop-eff-ctx (list (vec base nil nil (map) 0 nil)) tpset epset t aliases))
+
+;; Record the type name and generated helpers (`make-<n>`, `<n>-p`, `<n>-<field>`, `<n>-with-<field>`) in the shadow set.
+(def xao-t21a-shadow-newtype (f (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
+  (let ((sn-sym (xao-type-hdr-name (cadr f)))
+        (fn (xao-t21a-field-name f)))
+    (if (or (null sn-sym) (null fn))
+      acc
+      (let* ((sn (str sn-sym))
+             ((m1 xao-uniq-shadow-set) (xao-put-sym-type acc sn-sym))
+             ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat "make-" sn))))
+             ((m3 xao-uniq-shadow-set) (xao-put-sym-both m2 (sym (cat sn "-p"))))
+             ((m4 xao-uniq-shadow-set) (xao-put-sym-both m3 (sym (cat sn "-" fn)))))
+        (xao-put-sym-both m4 (sym (cat sn "-with-" fn)))))))
+
+;; Record fail-closed taint on `<n>-<field>` when a newtype's base resolves to `int` or `num`.
+(def xao-t21a-taint-newtype (f (acc xao-sym-any-map) aliases) -> xao-sym-any-map
+  (let ((sn-sym (xao-type-hdr-name (cadr f)))
+        (fn (xao-t21a-field-name f)))
+    (if (or (null sn-sym) (null fn))
+      acc
+      (let* ((sn (string-downcase (str sn-sym)))
+             (kind (xao-decl-result-taint-kind-al (nth 2 f) aliases)))
+        (if (null kind)
+          acc
+          (xao-taints-put-sym acc (sym (cat sn "-" fn)) kind))))))

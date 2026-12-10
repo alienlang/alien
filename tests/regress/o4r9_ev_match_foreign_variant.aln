@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 A4: variant arms of two data types make a typed match (formerly rejected); every mode agrees.
+(data A (A1 (x i64)) (A2))
+(data B (B1 (y i64)) (B2))
+(def f (v) (match v ((A1 x) x) ((B1 y) y) (_ 0)))
+(def main () (list (f (A1 5)) (f (B1 6)) (f (A2))))

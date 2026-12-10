@@ -1,0 +1,643 @@
+;;; lib/acr_quic_tx.aln -- UDP GSO coalesced transmit, RFC 9001 Section 6 1-RTT Key Update and stream send helpers
+;;; Internal sub-module for lib/acr_quic.aln: keeps UDP_SEGMENT GSO batching with automatic sendmmsg
+;;; fallback, RFC 9001 Section 6 key phase transitions and the O(1) chunked stream send queue (appends cons a
+;;; chunk, STREAM frames slice the head chunk) cleanly modularized and strictly typed.
+
+(module acr_quic_tx
+  (export
+    QGso make-qgso qgso-ok qgso-gro qgso-bursts qgso-pkts qgso-with-ok qgso-with-gro
+    tx-gso-send gro-drain
+    QKeyUp make-qkeyup qkeyup-tx-sec qkeyup-rx-sec qkeyup-tx-phase qkeyup-rx-phase qkeyup-updates
+    qkeyup-first-tx-pn qkeyup-first-rx-pn qkeyup-prev-rx-key qkeyup-prev-rx-iv
+    qkeyup-tx-pkts qkeyup-rx-fails qkeyup-integ-limit qkeyup-conf-limit
+    qkeyup-with-tx-pkts qkeyup-with-integ-limit qkeyup-with-conf-limit
+    KuOpenRes kuopenres-status kuopenres-pn kuopenres-payload kuopenres-b0 kuopenres-ku
+    kuopenres-rx-key kuopenres-rx-iv kuopenres-rotate-tx
+    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-precompute-next-rx ku-unprotect-1rtt ku-unprotect-1rtt-cached
+    HsStepRes hsstepres-err hsstepres-reason hsstepres-hs hsstepres-flow hsstepres-c0 hsstepres-c1
+    hsstepres-hs-tx hsstepres-hs-rx hsstepres-ap-tx hsstepres-ap-rx hsstepres-est hsstepres-discard
+    hs-step-msg
+    StreamPartRes streampartres-err streampartres-msg streampartres-streams streampartres-new streampartres-flow
+    stream-part-check mig-build-probe
+    ack-fold stream-gc-ready
+    RxPull rxpull-data rxpull-rest rxpull-rest-len rxpull-fin
+    pull-rx-chunks stream-append-tx stream-reset-tx FillStep fillstep-ok fillstep-st fillstep-fl fillstep-off fillstep-data
+    fillstep-fin fillstep-used fillstep-more fill-one-stream split-send-chunks pto-deadline-val
+    chunk-dgrams recv-dgram-batch stop-reader-generic close-after-reader-generic
+    kill-all-generic close-all-generic
+    app-frame-room ku-next-deadline close-space-idx mig-finish-probe protect-space-pkt bind-any-udp
+    initial-secrets-raw conn-idle-expired)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_supervisor :as sup)
+  (import acr_quic_wire :as w)
+  (import acr_quic_crypto :as qc)
+  (import acr_quic_cc :as qcc)
+  (import acr_tls_crypto :as tc)
+
+  ;; ==========================================================================
+  ;; 1. UDP GSO (UDP_SEGMENT) coalesced transmit with graceful sendmmsg fallback
+  ;; ==========================================================================
+
+  ;; Per-connection UDP GSO/GRO runtime state and transmit telemetry.
+  (struct QGso (ok bool) (gro bool) (bursts i64) (pkts i64))
+
+  ;; True when a negative sendmsg(UDP_SEGMENT) errno indicates unsupported GSO on this host/kernel/QEMU.
+  (def- gso-unsupported-errno ((rc i64)) -> bool
+    (or (fx= rc -92) (fx= rc -5) (fx= rc -22) (fx= rc -38) (fx= rc -95)))
+
+  ;; Take a maximal prefix of pkts suitable for one UDP_SEGMENT GSO sendmsg: up to 48 packets and
+  ;; 60 KiB where all leading packets have length seg and an optional trailing packet has length <= seg.
+  (def- take-gso-run ((pkts (list str)) (seg i64) (tot i64) (cnt i64) (acc (list str))) -> (pair (list str) (list str))
+    (if (or (null pkts) (fx>= cnt 48)) (cons (reverse acc) pkts)
+      (let* ((p (car pkts))
+             (n (len p)))
+        (cond
+          ((or (fx<= n 0) (fx> (fx+ tot n) 60000)) (cons (reverse acc) pkts))
+          ((fx= n seg) (take-gso-run (cdr pkts) seg (fx+ tot n) (fx+ cnt 1) (cons p acc)))
+          ((fx< n seg) (cons (reverse (cons p acc)) (cdr pkts)))
+          (t (cons (reverse acc) pkts))))))
+
+  ;; Transmit forward-ordered pkts via UDP_SEGMENT GSO bursts where eligible, falling back transparently
+  ;; to sendmmsg on unsupported kernels or non-GSO runs; returns updated QGso telemetry.
+  (def- tx-gso-loop ((fd i64) (ip str) (port i64) (pkts (list str)) (g QGso)) -> QGso !io
+    (cond
+      ((null pkts) g)
+      ((null (cdr pkts))
+       (net/acr-udp-send-to-opt fd ip port (car pkts) 0)
+       g)
+      ((not (qgso-ok g))
+       (net/udp-send-batch fd ip port pkts 0)
+       g)
+      (t
+       (let* ((seg (len (car pkts)))
+              (run (if (fx> seg 0) (take-gso-run pkts seg 0 0 nil) (cons nil pkts)))
+              (grp (car run))
+              (rest (cdr run))
+              (cnt (len grp)))
+         (if (fx< cnt 2)
+           (progn
+             (net/acr-udp-send-to-opt fd ip port (car pkts) 0)
+             (tx-gso-loop fd ip port (cdr pkts) g))
+           (let ((rc (net/acr-udp-send-gso fd ip port (bytes-concat grp) seg 0)))
+             (cond
+               ((fx>= rc 0)
+                (tx-gso-loop fd ip port rest
+                  (make-qgso t (qgso-gro g) (fx+ (qgso-bursts g) 1) (fx+ (qgso-pkts g) cnt))))
+               ((gso-unsupported-errno rc)
+                (net/udp-send-batch fd ip port pkts 0)
+                (qgso-with-ok g nil))
+               (t
+                (net/udp-send-batch fd ip port pkts 0)
+                g))))))))
+
+  ;; Transmit a reversed packet list acc to ip:port using GSO coalescing with sendmmsg/sendto fallback.
+  (def tx-gso-send ((fd i64) (ip str) (port i64) (acc (list str)) (g QGso)) -> QGso !io
+    (cond
+      ((null acc) g)
+      ((null (cdr acc))
+       (net/acr-udp-send-to-opt fd ip port (car acc) 0)
+       g)
+      (t (tx-gso-loop fd ip port (reverse acc) g))))
+
+  ;; Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+  (def gro-drain ((fd i64) (n i64) (acc (list (pair str (pair str (list i64))))))
+    -> (list (pair str (pair str (list i64)))) !io
+    (if (fx<= n 0) acc
+      (let ((more (net/acr-udp-recv-gro fd 65535 0)))
+        (if (null more) acc (gro-drain fd (fx- n 1) (append acc more))))))
+
+  ;; ==========================================================================
+  ;; 2. RFC 9001 Section 6 1-RTT Key Update & Section 6.6 AEAD Limits
+  ;; ==========================================================================
+
+  ;; Per-connection 1-RTT Key Update secrets, phase bits, previous read keys, and AEAD limit counters.
+  (struct QKeyUp
+    (tx-sec str) (rx-sec str) (tx-phase i64) (rx-phase i64) (updates i64)
+    (first-tx-pn i64) (first-rx-pn i64) (prev-rx-key str) (prev-rx-iv str)
+    (tx-pkts i64) (rx-fails i64) (integ-limit i64) (conf-limit i64))
+
+  ;; Outcome of 1-RTT short-header unprotect: status 0 auth failure, 1 current/prev phase ok, 2 key update committed.
+  (struct KuOpenRes
+    (status i64) (pn i64) (payload str) (b0 i64) (ku QKeyUp) (rx-key str) (rx-iv str) (rotate-tx bool))
+
+  ;; Empty Key Update state before 1-RTT keys are installed.
+  (def ku-empty () -> QKeyUp
+    (make-qkeyup "" "" 0 0 0 -1 0 "" "" 0 0 4503599627370496 8388608))
+
+  ;; Initialize 1-RTT Key Update state from the initial application traffic secrets and negotiated cipher.
+  (def ku-init ((cipher i64) (tx-sec str) (rx-sec str)) -> QKeyUp
+    (make-qkeyup tx-sec rx-sec 0 0 0 0 0 "" "" 0 0
+      (qc/quic-aead-integ-limit cipher) (qc/quic-aead-conf-limit cipher)))
+
+  ;; True when this endpoint is permitted to initiate a Key Update (RFC 9001 Section 6.2): no local update
+  ;; is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
+  (def ku-can-initiate ((ku QKeyUp) (largest-acked i64)) -> bool
+    (and (qc/quic-secret-len-ok (qkeyup-tx-sec ku))
+         (fx= (qkeyup-tx-phase ku) (qkeyup-rx-phase ku))
+         (fx>= (qkeyup-first-tx-pn ku) 0)
+         (fx>= largest-acked (qkeyup-first-tx-pn ku))))
+
+  ;; Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+  (def ku-clear-prev ((ku QKeyUp)) -> QKeyUp
+    (if (fx= (len (qkeyup-prev-rx-key ku)) 0)
+      ku
+      (qkeyup-with-prev-rx-iv (qkeyup-with-prev-rx-key ku "") "")))
+
+  ;; Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+  ;; TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
+  (def ku-derive-key-iv ((cipher i64) (sec str)) -> (pair str str)
+    (cons (qc/quic-hkdf-label sec "quic key" (qc/quic-key-len cipher)) (qc/quic-hkdf-label sec "quic iv" 12)))
+
+  ;; Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
+  (def ku-rotate-tx ((ku QKeyUp) (cipher i64) (next-pn i64)) -> (pair QKeyUp (pair str str))
+    (let* ((ns (qc/quic-next-app-secret (qkeyup-tx-sec ku)))
+           (kv (ku-derive-key-iv cipher ns))
+           (np (fxxor (qkeyup-tx-phase ku) 1))
+           (ku2 (make-qkeyup ns (qkeyup-rx-sec ku) np (qkeyup-rx-phase ku) (qkeyup-updates ku)
+                  next-pn (qkeyup-first-rx-pn ku) (qkeyup-prev-rx-key ku) (qkeyup-prev-rx-iv ku)
+                  0 (qkeyup-rx-fails ku) (qkeyup-integ-limit ku) (qkeyup-conf-limit ku))))
+      (cons ku2 kv)))
+
+  ;; Increment the count of packets encrypted under the current 1-RTT write key.
+  (def ku-inc-tx-pkts ((ku QKeyUp)) -> QKeyUp
+    (qkeyup-with-tx-pkts ku (fx+ (qkeyup-tx-pkts ku) 1)))
+
+  ;; Record one 1-RTT AEAD authentication failure without mutating any key material or phase state.
+  (def- ku-fail ((ku QKeyUp)) -> KuOpenRes
+    (make-kuopenres 0 -1 "" 0 (qkeyup-with-rx-fails ku (fx+ (qkeyup-rx-fails ku) 1)) "" "" nil))
+
+  ;; Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+  (def ku-precompute-next-rx ((cipher i64) (rx-sec str)) -> (pair str (pair str str))
+    (if (not (qc/quic-secret-len-ok rx-sec))
+      (cons "" (cons "" ""))
+      (let* ((ns (qc/quic-next-app-secret rx-sec))
+             (kv (ku-derive-key-iv cipher ns)))
+        (cons ns kv))))
+
+  ;; Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
+  ;; previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
+  ;; Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+  (def ku-unprotect-1rtt-cached ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                                 (cur-key str) (cur-iv str) (hp str) (largest i64)
+                                 (n-sec str) (n-key str) (n-iv str)) -> KuOpenRes
+    (let ((u (qc/unmask-short-cipher cipher pkt pnoff end hp largest)))
+      (if (null u) (ku-fail ku)
+        (let* ((pn (qc/unmaskedshort-pn u))
+               (b0 (qc/unmaskedshort-b0 u))
+               (kp (fxand (fxshr b0 2) 1))
+               (rxp (qkeyup-rx-phase ku)))
+          (cond
+            ((fx= kp rxp)
+             (let ((pt (qc/open-short-unmasked cipher pkt u end cur-key cur-iv)))
+               (if (null pt) (ku-fail ku)
+                 (let ((ku2 (if (fx< pn (qkeyup-first-rx-pn ku)) (qkeyup-with-first-rx-pn ku pn) ku)))
+                   (make-kuopenres 1 pn pt b0 ku2 "" "" nil)))))
+            ((fx< pn (qkeyup-first-rx-pn ku))
+             (if (fx> (len (qkeyup-prev-rx-key ku)) 0)
+               (let ((pt (qc/open-short-unmasked cipher pkt u end (qkeyup-prev-rx-key ku) (qkeyup-prev-rx-iv ku))))
+                 (if (null pt) (ku-fail ku)
+                   (make-kuopenres 1 pn pt b0 ku "" "" nil)))
+               (ku-fail ku)))
+            ((not (qc/quic-secret-len-ok (qkeyup-rx-sec ku))) (ku-fail ku))
+            (t
+             (let* ((use-cache (and (fx> (len n-sec) 0) (fx> (len n-key) 0) (fx> (len n-iv) 0)))
+                    (ns (if use-cache n-sec (qc/quic-next-app-secret (qkeyup-rx-sec ku))))
+                    (nk (if use-cache n-key (car (ku-derive-key-iv cipher ns))))
+                    (niv (if use-cache n-iv (cdr (ku-derive-key-iv cipher ns))))
+                    (pt (qc/open-short-unmasked cipher pkt u end nk niv)))
+               (if (null pt) (ku-fail ku)
+                 (let* ((rot-tx (not (fx= (qkeyup-tx-phase ku) kp)))
+                        (ku2 (make-qkeyup (qkeyup-tx-sec ku) ns (qkeyup-tx-phase ku) kp
+                               (fx+ (qkeyup-updates ku) 1) (qkeyup-first-tx-pn ku) pn
+                               cur-key cur-iv (qkeyup-tx-pkts ku) (qkeyup-rx-fails ku)
+                               (qkeyup-integ-limit ku) (qkeyup-conf-limit ku))))
+                   (make-kuopenres 2 pn pt b0 ku2 nk niv rot-tx))))))))))
+
+  ;; Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+  (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                          (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
+    (ku-unprotect-1rtt-cached ku cipher pkt pnoff end cur-key cur-iv hp largest "" "" ""))
+
+  ;; ==========================================================================
+  ;; 3. Pure RFC 8446 TLS 1.3 / RFC 9001 Handshake Step Transitions
+  ;; ==========================================================================
+
+  ;; Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
+  (struct HsStepRes
+    (err i64) (reason str) (hs w/QHs) (flow w/QFlow)
+    (c0 str) (c1 str) (hs-tx str) (hs-rx str) (ap-tx str) (ap-rx str)
+    (est bool) (discard i64))
+
+  ;; Construct an error handshake step result.
+  (def- hs-err ((code i64) (reason str) (hs w/QHs) (fl w/QFlow)) -> HsStepRes
+    (make-hsstepres code reason hs fl "" "" "" "" "" "" nil 0))
+
+  ;; Construct a successful handshake step result updating only hs and flow.
+  (def- hs-ok ((hs w/QHs) (fl w/QFlow)) -> HsStepRes
+    (make-hsstepres -1 "" hs fl "" "" "" "" "" "" nil 0))
+
+  ;; Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+  ;; reconstruct initial 1-RTT secrets after key updates.
+  (def- qhs-scrub ((hs w/QHs) (step i64)) -> w/QHs
+    (w/make-qhs "" "" "" "" "" "" "" (w/qhs-peer-key hs) step (w/qhs-cipher hs) (w/qhs-cipher-pref hs)))
+
+  ;; Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
+  (def- hs-cli-sh ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
+    (let ((sh (qc/tls-parse-sh body (w/qhs-cipher-pref hs))))
+      (if (null sh) (hs-err 306 "bad ServerHello" hs fl)
+        (let* ((cipher (car sh))
+               (shared (qc/quic-cli-kex (w/qhs-priv hs) (cdr sh))))
+          (if (fx= (len shared) 0) (hs-err 303 "degenerate key share" hs fl)
+            (let* ((tr (cat (w/qhs-transcript hs) raw))
+                   (sec (w/hs-secrets shared (tc/tls-th cipher tr)))
+                   (hs2 (w/qhs-with-priv
+                          (w/qhs-with-cipher
+                            (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
+                                                                                 (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
+                            cipher)
+                          "")))
+              (make-hsstepres -1 "" hs2 fl "" "" (nth 1 sec) (nth 2 sec) "" "" nil 0)))))))
+
+  ;; Client: EncryptedExtensions -> ALPN check and peer transport parameters.
+  (def- hs-cli-ee ((hs w/QHs) (fl w/QFlow) (alpn str) (dcid str) (odcid str) (body str) (raw str)) -> HsStepRes
+    (let ((ee (qc/tls-parse-ee body)))
+      (if (null ee) (hs-err 306 "bad EncryptedExtensions" hs fl)
+        (let ((tpm (w/decode-tp (cdr ee) 0 (map))))
+          (cond
+            ((not (equal (car ee) alpn)) (hs-err 376 "ALPN mismatch" hs fl))
+            ((null tpm) (hs-err 8 "malformed transport parameters" hs fl))
+            (t
+             (let ((fl2 (w/peer-tp-flow tpm fl t dcid odcid)))
+               (if (null fl2) (hs-err 8 "transport parameter error" hs fl)
+                 (hs-ok (w/qhs-with-step (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) 2) fl2)))))))))
+
+  ;; Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
+  (def- hs-cli-cert ((hs w/QHs) (fl w/QFlow) (pin str) (body str) (raw str)) -> HsStepRes
+    (let* ((ck (qc/tls-parse-cert-key body))
+           (pub (if (null ck) "" (cdr ck))))
+      (cond
+        ((fx= (len pub) 0) (hs-err 298 "bad certificate" hs fl))
+        ((and (fx> (len pin) 0) (not (equal pin pub))) (hs-err 298 "server key does not match pin" hs fl))
+        (t (hs-ok (w/qhs-with-step (w/qhs-with-peer-key (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) pub) 3) fl)))))
+
+  ;; Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
+  (def- hs-cli-cv ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
+    (let* ((th (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))
+           (cv (qc/tls-parse-cv body)))
+      (if (or (null cv) (not (qc/quic-cv-verify (w/qhs-peer-key hs) (car cv) (cdr cv) th)))
+        (hs-err 307 "CertificateVerify failed" hs fl)
+        (hs-ok (w/qhs-with-step (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) 4) fl))))
+
+  ;; Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
+  (def- hs-cli-fin ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
+    (let ((expect (w/finished-mac (w/qhs-s-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
+      (if (not (w/ct-eq body expect)) (hs-err 307 "server Finished mismatch" hs fl)
+        (let* ((tr (cat (w/qhs-transcript hs) raw))
+               (th (tc/tls-th (w/qhs-cipher hs) tr))
+               (aps (w/ap-secrets (w/qhs-hs-secret hs) th))
+               (cfin (w/hs-wrap 20 (w/finished-mac (w/qhs-c-hs hs) th)))
+               (hs2 (qhs-scrub hs 5)))
+          (make-hsstepres -1 "" hs2 fl "" cfin "" "" (car aps) (cdr aps) t 1)))))
+
+  ;; Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT traffic secrets.
+  (def- hs-srv-ch ((hs w/QHs) (fl w/QFlow) (alpn str) (seed str) (pub str) (dcid str) (odcid str)
+                   (local-tp str) (body str) (raw str)) -> HsStepRes
+    (let ((ch (qc/tls-parse-ch body alpn (w/qhs-cipher-pref hs))))
+      (if (not (fx= (qc/tlschparsed-err ch) 0)) (hs-err (qc/tlschparsed-err ch) "bad ClientHello" hs fl)
+        (let* ((tpm (w/decode-tp (qc/tlschparsed-tp ch) 0 (map)))
+               (kx (qc/quic-srv-kex (w/qhs-priv hs) (qc/tlschparsed-peer-pub ch))))
+          (cond
+            ((null tpm) (hs-err 8 "malformed transport parameters" hs fl))
+            ((fx= (len (cdr kx)) 0) (hs-err 303 "degenerate key share" hs fl))
+            ((not (qc/tls-ch-sig-offered body (qc/quic-server-scheme seed pub)))
+             (hs-err 296 "no common signature algorithm" hs fl))
+            (t
+             (let ((fl2 (w/peer-tp-flow tpm fl nil dcid odcid)))
+               (if (null fl2) (hs-err 8 "transport parameter error" hs fl)
+                 (let* ((cipher (qc/tlschparsed-cipher ch))
+                        (sh (qc/tls-build-sh (w/qhs-random hs) (qc/tlschparsed-session-id ch) cipher (car kx)))
+                        (tr1 (cat raw sh))
+                        (sec (w/hs-secrets (cdr kx) (tc/tls-th cipher tr1)))
+                        (ee (qc/tls-build-ee (qc/tlschparsed-alpn ch) local-tp))
+                        (cert (qc/tls-build-cert (qc/quic-server-cert seed pub)))
+                        (tr2 (cat tr1 ee cert))
+                        (cv (qc/quic-server-cv seed pub (tc/tls-th cipher tr2)
+                              (tls/hkdf-expand-label (w/qhs-priv hs) "quic mldsa rnd" "" 32)))
+                        (tr3 (cat tr2 cv))
+                        (sfin (w/hs-wrap 20 (w/finished-mac (nth 2 sec) (tc/tls-th cipher tr3))))
+                        (tr4 (cat tr3 sfin))
+                        (aps (w/ap-secrets (nth 0 sec) (tc/tls-th cipher tr4)))
+                        (hs2 (w/qhs-with-priv
+                               (w/qhs-with-cipher
+                                 (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
+                                                                                      (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
+                                 cipher)
+                               "")))
+                   (make-hsstepres -1 "" hs2 fl2 sh (cat ee cert cv sfin)
+                     (nth 2 sec) (nth 1 sec) (cdr aps) (car aps) nil 0))))))))))
+
+  ;; Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
+  (def- hs-srv-fin ((hs w/QHs) (fl w/QFlow) (body str)) -> HsStepRes
+    (let ((expect (w/finished-mac (w/qhs-c-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
+      (if (not (w/ct-eq body expect)) (hs-err 307 "client Finished mismatch" hs fl)
+        (make-hsstepres -1 "" (qhs-scrub hs 12) fl "" "" "" "" "" "" t 2))))
+
+  ;; Dispatch one complete TLS 1.3 handshake message by role, space, and expected step.
+  (def hs-step-msg ((cl bool) (i i64) (mt i64) (hs w/QHs) (fl w/QFlow) (alpn str) (seed str) (pub str)
+                    (dcid str) (odcid str) (local-tp str) (body str) (raw str)) -> HsStepRes
+    (let ((step (w/qhs-step hs)))
+      (cond
+        ((and cl (fx= i 0) (fx= mt 2) (fx= step 0)) (hs-cli-sh hs fl body raw))
+        ((and cl (fx= i 1) (fx= mt 8) (fx= step 1)) (hs-cli-ee hs fl alpn dcid odcid body raw))
+        ((and cl (fx= i 1) (fx= mt 11) (fx= step 2)) (hs-cli-cert hs fl pub body raw))
+        ((and cl (fx= i 1) (fx= mt 15) (fx= step 3)) (hs-cli-cv hs fl body raw))
+        ((and cl (fx= i 1) (fx= mt 20) (fx= step 4)) (hs-cli-fin hs fl body raw))
+        ((and (not cl) (fx= i 0) (fx= mt 1) (fx= step 10)) (hs-srv-ch hs fl alpn seed pub dcid odcid local-tp body raw))
+        ((and (not cl) (fx= i 1) (fx= mt 20) (fx= step 11)) (hs-srv-fin hs fl body))
+        (t (hs-err 266 "unexpected handshake message" hs fl)))))
+
+  ;; ==========================================================================
+  ;; 4. Stream State-Check & Migration Probe Helpers
+  ;; ==========================================================================
+
+  ;; Result of validating a receive- or send-side stream frame and opening implicit peer streams.
+  (struct StreamPartRes (err i64) (msg str) (streams (map i64 w/QStream)) (new (list i64)) (flow w/QFlow))
+
+  ;; Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
+  (def- open-peer-acc ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                       (sm (map i64 w/QStream)) (acc (list i64)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+    (if (fx> from to)
+      (make-streampartres -1 "" sm (append ns (reverse acc))
+        (if uni (w/qflow-with-peer-uni-count fl (fx+ to 1)) (w/qflow-with-peer-bidi-count fl (fx+ to 1))))
+      (let* ((sid (fx+ (fx* from 4) (fx+ (if cl 1 0) (if uni 2 0))))
+             (st (w/new-stream sid (if uni 0 (w/qflow-peer-sd-bl fl)) msd)))
+        (open-peer-acc cl uni (fx+ from 1) to msd (put sm sid st) (cons sid acc) ns fl))))
+
+  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+  (def- open-peer-loop ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                        (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+    (open-peer-acc cl uni from to msd sm nil ns fl))
+
+  ;; Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
+  ;; enforcing direction/limits and opening implicit peer streams as required by RFC 9000 Section 3.2.
+  (def stream-part-check ((cl bool) (send-side bool) (sid i64) (what str) (msd i64)
+                          (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+    (let* ((local (fx= (fxand sid 1) (if cl 0 1)))
+           (uni (w/uni-sid sid))
+           (idx (fxshr sid 2)))
+      (cond
+        ((and (not send-side) local uni) (make-streampartres 5 (cat what " on send-only stream") sm ns fl))
+        ((and send-side uni (not local)) (make-streampartres 5 (cat what " on receive-only stream") sm ns fl))
+        ((has sm sid) (make-streampartres -1 "" sm ns fl))
+        (local
+         (let ((nxt (if (and send-side uni) (w/qflow-next-uni fl) (w/qflow-next-bidi fl))))
+           (if (fx< idx nxt) (make-streampartres -1 "" sm ns fl)
+             (make-streampartres 5 (cat what " on unopened stream") sm ns fl))))
+        (t
+         (let ((cnt (if (and (not send-side) uni) (w/qflow-peer-uni-count fl) (w/qflow-peer-bidi-count fl)))
+               (lim (if (and (not send-side) uni) (w/qflow-our-max-uni fl) (w/qflow-our-max-bidi fl))))
+           (cond
+             ((fx< idx cnt) (make-streampartres -1 "" sm ns fl))
+             ((fx>= idx lim) (make-streampartres 4 "stream limit exceeded" sm ns fl))
+             (t (open-peer-loop cl (and (not send-side) uni) cnt idx msd sm ns fl))))))))
+
+  ;; Build a padded RFC 9000 Section 8.2.1 1-RTT migration probe packet if candidate-path budget allows.
+  (def mig-build-probe ((cipher i64) (phase i64) (dcid str) (pn i64) (la i64) (raw str)
+                        (key str) (iv str) (hp str) (pad1200 bool)) -> str
+    (let ((pl (if pad1200 (w/pad-short-1200 raw (len dcid) pn la) raw)))
+      (qc/protect-short-cipher cipher phase dcid pn la pl key iv hp)))
+
+  ;; Fold newly acknowledged packets ps (in order) through CUBIC.
+  (def- (ack-cc-fold f) ((cc w/QCong) (ps (list (w/QSent f))) (now i64)) -> w/QCong
+    (if (null ps) cc (ack-cc-fold (qcc/cubic-on-ack cc (car ps) now) (cdr ps) now)))
+
+  ;; Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+  ;; not one delete per packet) and fold them through CUBIC, without copying QConn.
+  (def (ack-fold f) ((sent (w/SentTree f)) (cc w/QCong) (ps (list (w/QSent f))) (rs (list (pair i64 i64))) (now i64))
+    -> (pair (w/SentTree f) w/QCong)
+    (cons (w/sn-del-acked sent rs) (ack-cc-fold cc ps now)))
+
+  ;; True when both receive and transmit directions of stream st are finished so it can be garbage collected.
+  (def stream-gc-ready ((st w/QStream) (local bool) (uni bool)) -> bool
+    (and (or (and uni local) (w/qstream-fin-delivered st) (fx>= (w/qstream-rx-reset st) 0))
+         (or (and uni (not local)) (w/qstream-tx-reset st) (w/stream-tx-done st))))
+
+  ;; Result of pulling up to max-bytes of ready stream chunks (fitting within the 4 KiB actor message slab).
+  (struct RxPull (data str) (rest (list str)) (rest-len i64) (fin bool))
+
+  ;; Take leading chunks from forward-ordered xs up to max-bytes (always taking at least one chunk).
+  (def- take-rx-chunks ((xs (list str)) (max-b i64) (got i64) (acc (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons (reverse acc) nil)
+      (let* ((c (car xs)) (n (len c)))
+        (if (and (not (null acc)) (fx> (fx+ got n) max-b))
+          (cons (reverse acc) xs)
+          (take-rx-chunks (cdr xs) max-b (fx+ got n) (cons c acc))))))
+
+  ;; Pull up to max-b bytes from reversed ready queue rq (total length rlen), preserving chunk order.
+  (def pull-rx-chunks ((rq (list str)) (rlen i64) (fin-all bool) (max-b i64)) -> RxPull
+    (if (fx<= rlen max-b)
+      (let ((data (if (null (cdr rq)) (car rq) (bytes-concat (reverse rq)))))
+        (make-rxpull data nil 0 fin-all))
+      (let* ((fwd (reverse rq))
+             (tk (take-rx-chunks fwd max-b 0 nil))
+             (taken (car tk))
+             (rem (cdr tk))
+             (data (if (null (cdr taken)) (car taken) (bytes-concat taken))))
+        (make-rxpull data (reverse rem) (fx- rlen (len data)) (and fin-all (null rem))))))
+
+  ;; ==========================================================================
+  ;; 5. O(1) chunked stream send queue
+  ;; ==========================================================================
+
+  ;; Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+  ;; (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+  (def- with-tx ((st w/QStream) (head str) (pos i64) (q (list str)) (rq (list str)) (unsent i64) (off i64)
+                 (fin bool) (fin-sent bool)) -> w/QStream
+    (w/make-qstream (w/qstream-id st) head pos q rq unsent off fin fin-sent (w/qstream-tx-max st) (w/qstream-tx-reset st)
+      (w/qstream-rx-chunks st) (w/qstream-rx-off st) (w/qstream-rx-ready st) (w/qstream-rx-ready-len st)
+      (w/qstream-rx-fin st) (w/qstream-rx-high st) (w/qstream-rx-max st) (w/qstream-rx-read st)
+      (w/qstream-rx-reset st) (w/qstream-fin-delivered st)))
+
+  ;; Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+  ;; one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
+  (def stream-append-tx ((st w/QStream) (data str) (fin bool)) -> w/QStream
+    (let ((n (len data))
+          (u (w/qstream-tx-unsent st))
+          (f (or (w/qstream-tx-fin st) fin)))
+      (cond
+        ((fx= n 0) (if (eq f (w/qstream-tx-fin st)) st (w/qstream-with-tx-fin st f)))
+        ((fx= u 0) (with-tx st data 0 nil nil n (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st)))
+        (t (with-tx st (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (cons data (w/qstream-tx-rq st))
+             (fx+ u n) (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st))))))
+
+  ;; Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+  (def stream-reset-tx ((st w/QStream)) -> w/QStream
+    (w/qstream-with-tx-reset
+      (with-tx st "" 0 nil nil 0 (w/qstream-tx-off st) (w/qstream-tx-fin st) (w/qstream-tx-fin-sent st)) t))
+
+  ;; Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+  (struct TxTake (data str) (head str) (pos i64) (q (list str)) (rq (list str)))
+
+  ;; One frame payload from the reversed pieces ps (zero-copy when a single piece).
+  (def- txq-join ((ps (list str))) -> str
+    (if (null (cdr ps)) (car ps) (bytes-concat (reverse ps))))
+
+  ;; Take n > 0 bytes from pos of head on, then from q, then from rq reversed once per refill (amortized O(1) per chunk);
+  ;; pieces holds earlier parts newest first. A whole unread head passes through uncopied; an emptied queue leaves "".
+  (def- txq-take ((head str) (pos i64) (q (list str)) (rq (list str)) (n i64) (pieces (list str))) -> TxTake
+    (let* ((hl (len head))
+           (r (fx- hl pos)))
+      (if (fx< n r)
+        (make-txtake (txq-join (cons (sub head pos (fx+ pos n)) pieces)) head (fx+ pos n) q rq)
+        (let* ((ps (cons (if (fx= pos 0) head (sub head pos hl)) pieces))
+               (fq (if (null q) (reverse rq) q))
+               (frq (if (null q) nil rq)))
+          (cond
+            ((null fq) (make-txtake (txq-join ps) "" 0 nil nil))
+            ((fx= n r) (make-txtake (txq-join ps) (car fq) 0 (cdr fq) frq))
+            (t (txq-take (car fq) 0 (cdr fq) frq (fx- n r) ps)))))))
+
+  ;; Result of carving one STREAM frame payload out of a stream within room and flow credit.
+  (struct FillStep
+    (ok bool) (st w/QStream) (fl w/QFlow) (off i64) (data str) (fin bool) (used i64) (more bool))
+
+  ;; Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+  ;; queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
+  (def fill-one-stream ((st w/QStream) (fl w/QFlow) (sid i64) (room i64)) -> FillStep
+    (let* ((rem (w/qstream-tx-unsent st))
+           (off (w/qstream-tx-off st))
+           (hdr (fx+ 3 (fx+ (w/vlq-len sid) (if (fx> off 0) (w/vlq-len off) 0))))
+           (credit (w/imin (fx- (w/qstream-tx-max st) off) (fx- (w/qflow-peer-max-data fl) (w/qflow-tx-data fl))))
+           (n (w/imax 0 (w/imin (w/imin rem credit) (fx- room hdr))))
+           (fin-now (and (w/qstream-tx-fin st) (not (w/qstream-tx-fin-sent st)) (fx= n rem))))
+      (if (or (w/qstream-tx-reset st) (fx< room hdr) (and (fx= n 0) (not fin-now)))
+        (make-fillstep nil st fl off "" nil 0 nil)
+        (let* ((tk (if (fx> n 0) (txq-take (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (w/qstream-tx-rq st) n nil)
+                     (make-txtake "" "" 0 nil nil)))
+               (d (txtake-data tk))
+               (m (len d))
+               (st2 (with-tx st (txtake-head tk) (txtake-pos tk) (txtake-q tk) (txtake-rq tk) (fx- rem m) (fx+ off m)
+                      (w/qstream-tx-fin st) (or (w/qstream-tx-fin-sent st) fin-now)))
+               (fl2 (w/qflow-with-tx-data fl (fx+ (w/qflow-tx-data fl) m))))
+          (make-fillstep t st2 fl2 off d fin-now (fx+ hdr m) (w/stream-sendable st2))))))
+
+  ;; ==========================================================================
+  ;; 6. Send-path, timer, socket and actor helpers
+  ;; ==========================================================================
+
+  ;; Split a payload string into <= chunk-sz pieces so cross-actor stream sends hit the 4 KiB slab cache.
+  (def- split-chunks-loop ((s str) (pos i64) (n i64) (csz i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n) (reverse acc)
+      (let ((e (w/imin n (fx+ pos csz))))
+        (split-chunks-loop s e n csz (cons (sub s pos e) acc)))))
+
+  ;; Split s into <= csz byte slices (zero-copy single-element list when (len s) <= csz).
+  (def split-send-chunks ((s str) (csz i64)) -> (list str)
+    (if (fx<= (len s) csz) (list s) (split-chunks-loop s 0 (len s) csz nil)))
+
+  ;; Compute PTO deadline for space i given latest in-flight send time ls and congestion state cc, or -1.
+  (def pto-deadline-val ((ls i64) (has-tx bool) (cc w/QCong) (i i64)) -> i64
+    (if (or (fx< ls 0) (not has-tx)) -1
+      (fx+ ls (fx* (w/pto-period cc i) (fxshl 1 (w/imin 10 (w/qcong-pto-count cc)))))))
+
+  ;; Partition a batch of UDP datagrams into <= 3400 B sublists so every actor message hits the 4 KiB slab cache.
+  (def- chunk-dgrams-loop ((ds (list (pair str (pair str (list i64))))) (bytes i64)
+                           (cur (list (pair str (pair str (list i64)))))
+                           (out (list (list (pair str (pair str (list i64)))))))
+    -> (list (list (pair str (pair str (list i64)))))
+    (if (null ds)
+      (reverse (if (null cur) out (cons (reverse cur) out)))
+      (let* ((it (car ds)) (sz (fx+ (len (car it)) 96)))
+        (if (and (not (null cur)) (fx> (fx+ bytes sz) 3400))
+          (chunk-dgrams-loop (cdr ds) sz (list it) (cons (reverse cur) out))
+          (chunk-dgrams-loop (cdr ds) (fx+ bytes sz) (cons it cur) out)))))
+
+  ;; Partition ds into <= 3400 B arrival-order sublists for lock-free 4 KiB actor mailbox delivery.
+  (def chunk-dgrams ((ds (list (pair str (pair str (list i64)))))) -> (list (list (pair str (pair str (list i64)))))
+    (chunk-dgrams-loop ds 0 nil nil))
+
+  ;; Receive a batch of UDP datagrams via UDP_GRO recvmsg (with small-packet drain) or recvmmsg(2).
+  (def recv-dgram-batch ((fd i64) (gro bool)) -> (list (pair str (pair str (list i64)))) !io
+    (let ((b0 (if gro (net/acr-udp-recv-gro fd 65535 100) (net/udp-recv-batch fd 2048 24 100))))
+      (if (and gro (not (null b0)) (null (cdr b0)) (fx< (len (car (car b0))) 400)) (gro-drain fd 7 b0) b0)))
+
+  ;; Kill a monitored socket reader and wait for its :DOWN notice, retrying up to tries times (2 s each).
+  (def (stop-reader-generic m) ((rd (pid m)) (tries i64)) -> bool (!io !actors)
+    (if (fx<= tries 0) nil
+      (progn
+        (sup/exit-actor rd 'kill)
+        (recv-match
+          ((list 'down p _) :when (equal p rd) t)
+          ((:after 2000) (stop-reader-generic rd (fx- tries 1)))))))
+
+  ;; Close fd only after the reader actor's exit is confirmed by :DOWN.
+  (def (close-after-reader-generic m) ((rd (pid m)) (fd i64)) -> bool (!io !actors)
+    (if (stop-reader-generic rd 10) (progn (net/acr-udp-close fd) t) nil))
+
+  ;; Force-kill every actor in ps.
+  (def (kill-all-generic m) ((ps (list (pid m)))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-all-generic (cdr ps)))))
+
+  ;; Send msg once to every distinct pid in ps.
+  (def (close-all-generic m) ((ps (list (pid m))) (seen (list (pid m))) (msg m)) -> bool !actors
+    (cond
+      ((null ps) t)
+      ((member (car ps) seen) (close-all-generic (cdr ps) seen msg))
+      (t (progn (send (car ps) msg) (close-all-generic (cdr ps) (cons (car ps) seen) msg)))))
+
+  ;; Compute safe 1-RTT frame room from local max-dgram (default 1200) and peer max_udp_payload_size.
+  (def app-frame-room ((max-dgram i64) (peer-max-udp i64)) -> i64
+    (let ((lim (w/imin max-dgram peer-max-udp)))
+      (if (fx<= lim 1200) 1140 (w/imax 1140 (fx- lim 48)))))
+
+  ;; Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
+  (def ku-next-deadline ((state i64) (client bool) (calls i64) (crd i64) (linger i64) (born i64)
+                         (hs-tmo i64) (last-rx i64) (idle-ms i64) (pto i64) (l0 i64) (l1 i64) (l2 i64)) -> i64
+    (if (fx>= state 2) (w/dl-min calls linger)
+      (w/dl-min (w/dl-min calls crd)
+        (w/dl-min (if (or client (not (fx= state 0))) -1 (fx+ born hs-tmo))
+          (w/dl-min (fx+ last-rx (fx* idle-ms 1000000))
+            (w/dl-min pto (w/dl-min l0 (w/dl-min l1 l2))))))))
+
+  ;; Highest space with send keys, preferring 1-RTT for application closes.
+  (def close-space-idx ((k0 bool) (k1 bool) (k2 bool) (state i64)) -> i64
+    (cond
+      (k2 (cond ((fx= state 1) 2) (k1 1) (t 2)))
+      (k1 1)
+      (k0 0)
+      (t -1)))
+
+  ;; Build a padded migration probe packet for candidate path p1 if anti-amplification budget permits.
+  (def mig-finish-probe ((p1 qcc/QPath) (cipher i64) (phase i64) (dcid str) (pn i64) (la i64)
+                         (raw str) (key str) (iv str) (hp str)) -> (pair qcc/QPath bool)
+    (let* ((ppkt (mig-build-probe cipher phase dcid pn la raw key iv hp (qcc/path-amp-ok p1 1200)))
+           (ok (qcc/path-amp-ok p1 (len ppkt))))
+      (cons (if ok (qcc/qpath-with-probe (qcc/path-add-tx p1 (len ppkt)) ppkt) p1) ok)))
+
+  ;; Protect a single packet in space i (0 Initial, 1 Handshake, 2 1-RTT) with optional path padding.
+  (def protect-space-pkt ((i i64) (cipher i64) (phase i64) (dcid str) (scid str) (pn i64) (la i64)
+                          (raw str) (key str) (iv str) (hp str) (pad-path bool)) -> str
+    (let ((payload (cond
+                     ((fx= i 0) (w/pad-min raw 1162))
+                     ((and (fx= i 2) pad-path) (w/pad-short-1200 raw (len dcid) pn la))
+                     (t raw))))
+      (cond
+        ((fx< i 0) "")
+        ((fx= i 2) (qc/protect-short-cipher cipher phase dcid pn la payload key iv hp))
+        (t (qc/protect-long-cipher (qc/quic-suite-for-key cipher key) (if (fx= i 0) 0 2) dcid scid "" pn la payload
+             key iv hp)))))
+
+  ;; Bind an ephemeral local UDP socket matching the address family of peer ip.
+  (def bind-any-udp ((ip str)) -> (? (pair i64 i64)) !io
+    (net/acr-udp-bind-opt (if (fx>= (bytes-find-byte ip 0 58) 0) "::" "0.0.0.0") 0))
+
+  ;; RFC 9001 Section 5.2 Initial secrets (client . server) for the client's original DCID.
+  (def initial-secrets-raw ((odcid str)) -> (pair str str)
+    (let ((init (tls/hkdf-extract (w/hexc "38762cf7f55934b34d179ae6a4c80cadccbb7f0a") odcid)))
+      (cons (tls/hkdf-expand-label init "client in" "" 32) (tls/hkdf-expand-label init "server in" "" 32))))
+
+  ;; True when a connection has hit its idle timeout or unestablished server handshake timeout.
+  (def conn-idle-expired ((now i64) (last-rx i64) (idle-ms i64) (client bool) (state i64) (born i64) (hs-tmo i64)) -> bool
+    (or (fx>= (fx- now last-rx) (fx* idle-ms 1000000))
+        (and (not client) (fx= state 0) (fx>= (fx- now born) hs-tmo)))))

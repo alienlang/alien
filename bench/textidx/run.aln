@@ -1,0 +1,205 @@
+#!/usr/bin/env alien-run
+;;; Single-core, interleaved benchmark for six implementations of the same text-index kernels.
+(import sh :as sh)
+(import str :as s)
+(import bench :as bench)
+(import sjson :as j)
+
+;; Store the executable prefix and runtime invocation convention for each language.
+(struct Arm (name str) (argv (list str)) (alien bool))
+
+;; Accumulate one verified checksum and per-arm timings across interleaved rounds.
+(struct Samples (digest str) (times (map str (list f64))))
+
+;; Respect an optional executable override without adding machine-specific paths to results.
+(def- locate ((key str) (fallback str)) -> str (!fs-ro !exec)
+  (let* ((raw (sh/getenv key)) (name (if (and (stringp raw) (fx> (len raw) 0)) raw fallback))
+         (exe (if (s/starts-with name "/") (if (sh/exec-p name) name nil) (sh/which name))))
+    (if (stringp exe) exe "")))
+
+;; An arm or build failure aborts before the output JSON is written.
+(def- checked ((env (list (pair str str))) (cmd (list str)) (seconds i64)) -> str (!fs-ro !exec)
+  (let ((res (sh/exec-timeout seconds env cmd "")))
+    (if (fx= (at res 0) 0) (s/trim (at res 1))
+      (error (cat "command failed: " (s/join-nonempty cmd " ") "\n" (at res 1) (at res 2))))))
+
+;; Bypass launcher and telemetry wrappers for the timed Python and Node processes.
+(def- real-exe ((exe str) (flag str) (code str)) -> str (!fs-ro !exec)
+  (if (equal exe "") ""
+    (let ((actual (checked nil (list exe flag code) 15)))
+      (if (sh/exec-p actual) actual ""))))
+
+;; Print an explicit skip for every missing prerequisite; partial results are not written.
+(def- missing? ((tools (list (pair str str)))) -> bool !io
+  (if (null tools) nil
+    (let ((p (car tools)) (rest (missing? (cdr tools))))
+      (if (equal (cdr p) "") (progn (print (cat "[SKIP] textidx benchmark: " (car p) " not found")) t) rest))))
+
+;; Provide bounded round and affinity overrides without altering workload dimensions.
+(def- env-int ((key str) (fallback i64) (lo i64) (hi i64)) -> i64 !exec
+  (let* ((raw (sh/getenv key)) (n (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-uint raw) fallback)))
+    (if (and (fixnump n) (fx>= n lo) (fx<= n hi)) n (error (cat "invalid " key)))))
+
+;; Parse the shared `CHECK checksum nanoseconds` protocol, including Alien's quoted string result.
+(def- parse-sample ((raw str)) -> (pair str f64)
+  (let* ((n (len raw)) (line (if (and (fx>= n 2) (fx= (byte raw 0) 34)) (sub raw 1 (fx- n 1)) raw))
+         (tokens (s/split-str line " ")))
+    (if (and (fx= (len tokens) 3) (equal (car tokens) "CHECK"))
+      (let ((h (s/parse-uint (nth 1 tokens))) (nanos (s/parse-uint (nth 2 tokens))))
+        (if (and (fixnump h) (fixnump nanos) (fx> nanos 0)) (cons (str h) (f64/ (f64 nanos) 1000000.0))
+          (error (cat "bad checksum or time: " line))))
+      (error (cat "bad sample: " line)))))
+
+;; Every timed arm is single-threaded and pinned to the same logical CPU.
+(def- arm-cmd ((arm Arm) (work str) (fixture str) (pin (list str))) -> (list str)
+  (let ((args (if (arm-alien arm) (list "--call" (cat work "-work") "--args" (format-sexp (list fixture))) (list work fixture))))
+    (append pin (append (arm-argv arm) args))))
+
+;; Keep language runtime thread pools from changing the CPU budget.
+(def- thread-env () -> (list (pair str str))
+  (list (cons "OMP_NUM_THREADS" "1") (cons "OPENBLAS_NUM_THREADS" "1") (cons "MKL_NUM_THREADS" "1")
+        (cons "GOMAXPROCS" "1") (cons "UV_THREADPOOL_SIZE" "1")))
+
+;; Record a round only while every implementation agrees on the checksum.
+(def- round ((arms (list Arm)) (work str) (fixture str) (pin (list str)) (acc Samples)) -> Samples (!fs-ro !exec)
+  (if (null arms) acc
+    (let* ((arm (car arms)) (name (arm-name arm)) (a (parse-sample (checked (thread-env) (arm-cmd arm work fixture pin) 180)))
+           (want (samples-digest acc)) (times (samples-times acc)) ((seen (list f64)) (get-or times name nil)))
+      (if (and (not (equal want "")) (not (equal want (car a))))
+        (error (cat work " " name ": checksum mismatch " want " vs " (car a)))
+        (round (cdr arms) work fixture pin (make-samples (car a) (put times name (cons (cdr a) seen))))))))
+
+;; Rotate arm order on each round to reduce systematic timing drift.
+(def- rounds ((arms (list Arm)) (work str) (fixture str) (pin (list str)) (n i64) (acc Samples)) -> Samples (!fs-ro !exec)
+  (if (fx= n 0) acc
+    (rounds (append (cdr arms) (list (car arms))) work fixture pin (fx- n 1) (round arms work fixture pin acc))))
+
+;; A valid C sanitizer run must produce the expected checksum with no stderr.
+(def- sanitize ((bin str) (work str) (fixture str) (pin (list str)) (want str)) -> bool (!fs-ro !exec)
+  (let ((res (sh/exec-timeout 180 (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1:hard_rss_limit_mb=512")
+                                        (cons "UBSAN_OPTIONS" "halt_on_error=1"))
+               (append pin (list bin work fixture)) "")))
+    (if (and (fx= (at res 0) 0) (equal (s/trim (at res 2)) "") (equal want (car (parse-sample (s/trim (at res 1))))))
+      t (error (cat work " C sanitizer failure: " (at res 1) "\n" (at res 2))))))
+
+;; Build C with all three sanitizers, or use a different installed compiler's runtime.
+(def- sanitizer-bin ((tool str) (fallback str) (out str)) -> str (!io !fs-ro !exec)
+  (let ((flags (list "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-no-pie" "-fsanitize=address,undefined,leak"
+                     "-fno-sanitize-recover=all" "bench/textidx/baseline.c" "-o" out)))
+    (cond ((fx= (at (sh/exec-timeout 120 nil (cons tool flags) "") 0) 0) out)
+          ((and (not (equal fallback "")) (not (equal fallback tool))
+                (fx= (at (sh/exec-timeout 120 nil (cons fallback flags) "") 0) 0)) out)
+          (t (progn (print "[SKIP] C ASan+UBSan+LSan: no compiler linked the sanitizer runtime") "")))))
+
+;; Emit one ordered Markdown row and the per-arm numeric medians.
+(def- medians ((arms (list Arm)) (times (map str (list f64))) (row str) (values (map str f64))) -> (pair str (map str f64))
+  (if (null arms) (cons row values)
+    (let* ((name (arm-name (car arms))) ((xs (list f64)) (get-or times name nil)) (m (bench/median-f64 xs)))
+      (if (f64p m) (medians (cdr arms) times (cat row " " (s/fmt-f64-2 m) " |") (put values name m))
+        (error (cat "missing median for " name))))))
+
+;; Convert reverse-chronological samples to a JSON array in execution order.
+(def- time-vector ((xs (list f64)) (dst (!vec f64)) (i i64)) -> (vec f64)
+  (if (null xs) dst (time-vector (cdr xs) (put dst i (car xs)) (fx- i 1))))
+
+;; Preserve sampled values, not just the displayed median, in the final report.
+(def- samples-json ((times (map str (list f64)))) -> (map str (vec f64))
+  (map-fold (lambda ((acc (map str (vec f64))) (name str) (xs (list f64))) -> (map str (vec f64))
+              (let ((n (len xs))) (put acc name (time-vector xs (vec-make n 0.0) (fx- n 1)))))
+    (map) times))
+
+;; Accumulate the complete benchmark record only after timings and sanitized checks are verified.
+(def- run-works ((todo (list str)) (arms (list Arm)) (pin (list str)) (nr i64)
+                 (san str) (fixture str) (out (map str any))) -> (map str any) (!io !fs-ro !exec)
+  (if (null todo) out
+    (let* ((w (car todo)) (q (rounds arms w fixture pin nr (make-samples "" (map)))) (h (samples-digest q))
+           (times (samples-times q)) (row (medians arms times (cat "| " w " |") (map)))
+           (clean (sanitize san w fixture pin h))
+           (entry (put (put (put (put (map) "checksum" h) "median_ms" (cdr row)) "samples_ms" (samples-json times))
+                       "sanitizers" (if clean (j/SJTrue) (j/SJFalse)))))
+      (print (cat (car row) " `" h "` |"))
+      (run-works (cdr todo) arms pin nr san fixture (put out w entry)))))
+
+;; Version tokens stop before any local build suffix or vendor metadata.
+(def- strip-plus ((v str)) -> str
+  (let ((i (s/index-of v "+"))) (if (fx>= i 0) (sub v 0 i) v)))
+
+;; Pick the first numerical version token on a version banner.
+(def- numeric-token ((xs (list str))) -> str
+  (if (null xs) "unknown"
+    (let ((x (car xs)))
+      (if (and (fx> (len x) 0) (fx>= (byte x 0) 48) (fx<= (byte x 0) 57)) (strip-plus x) (numeric-token (cdr xs))))))
+
+;; Record tool versions, never executable paths or vendor build tags.
+(def- versions ((cc str) (rust str) (go str) (node str) (py str)) -> (map str str) (!fs-ro !exec)
+  (let* ((vcc (numeric-token (s/split-str (car (s/split-lines (checked nil (list cc "--version") 15))) " ")))
+         (vrs (numeric-token (s/split-str (checked nil (list rust "--version") 15) " ")))
+         (vgo (nth 2 (s/split-str (checked nil (list go "version") 15) " ")))
+         (vjs (checked nil (list node "--version") 15))
+         (vpy (checked nil (list py "-B" "-c" "import sys; print(sys.version.split()[0])") 15))
+         (vnp (checked nil (list py "-B" "-c" "import numpy; print(numpy.__version__)") 15)))
+    (put (put (put (put (put (put (map) "c" vcc) "rust" vrs) "go" (strip-plus (sub vgo 2 (len vgo))))
+              "node" (strip-plus (sub vjs 1 (len vjs)))) "python" (strip-plus vpy)) "numpy" (strip-plus vnp))))
+
+;; Pin versions, full uptime readings, workload results and the exact shared fixture hash into the report.
+(def- emit ((out str) (fixture-sha str) (vers (map str str)) (up str) (nr i64) (cpu str)
+            (arms (list Arm)) (pin (list str)) (san str) (fixture str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((before (checked nil (list up) 10)))
+    (print (cat "CPU " cpu ", rounds " (str nr) "; uptime start: " before))
+    (print "| Workload | Alien ms | C ms | Rust ms | Go ms | Node ms | Python/NumPy ms | Checksum |")
+    (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+    (let* ((runs (run-works (list "sais" "fm" "myers48" "myers128") arms pin nr san fixture (map)))
+           (after (checked nil (list up) 10)))
+      (print (cat "uptime end: " after))
+      (print "[PASS] all six arms match; C ASan+UBSan+LSan clean on all workloads")
+      (if (not (equal out ""))
+        (write-file out (cat (j/encode-pretty
+          (put (put (put (put (put (put (put (map) "cpu" cpu) "rounds" nr) "versions" vers)
+                        "fixture_sha256" fixture-sha) "uptime_start" before) "uptime_end" after) "workloads" runs)) "\n")) nil)
+      0)))
+
+;; Build optimized native arms, generate the fixture once, and dispatch complete rounds.
+(def- build-run ((dir str) (out str) (al str) (cc str) (rust str) (go str) (node str) (py str)
+                 (taskset str) (up str) (sha str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((a (sh/path-join dir "alien")) (c (sh/path-join dir "c")) (rs (sh/path-join dir "rust")) (g (sh/path-join dir "go"))
+         (fixture (sh/path-join dir "fixture.bin")) (san (sanitizer-bin cc (locate "ALIEN_SANITIZER_CC" "gcc") (sh/path-join dir "san")))
+         (nr (env-int "ALIEN_BENCH_ROUNDS" 3 1 15)) (cpu (str (env-int "ALIEN_BENCH_CPU" 0 0 1048575))))
+    (if (equal san "") 2
+      (progn
+        (checked nil (list al "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib" "--file" "bench/textidx/alien_arm.aln" "--bin" a) 120)
+        (checked nil (list cc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror" "bench/textidx/baseline.c" "-o" c) 120)
+        (checked nil (list rust "-C" "opt-level=3" "-C" "target-cpu=native" "bench/textidx/baseline.rs" "-o" rs) 120)
+        (checked (list (cons "CGO_ENABLED" "0") (cons "GOAMD64" "v3") (cons "GOPROXY" "off")
+                       (cons "GOTOOLCHAIN" "local") (cons "GOCACHE" (sh/path-join dir "gocache")))
+                 (list go "build" "-p=4" "-o" g "bench/textidx/baseline.go") 180)
+        (checked nil (list a "--call" "fixture" "--args" (format-sexp (list fixture))) 30)
+        (let* ((h (car (s/split-str (checked nil (list sha fixture) 10) " ")))
+               (arms (list (make-arm "Alien" (list a) t) (make-arm "C" (list c) nil) (make-arm "Rust" (list rs) nil)
+                           (make-arm "Go" (list g) nil) (make-arm "Node" (list node "bench/textidx/baseline.js") nil)
+                           (make-arm "Python/NumPy" (list py "-B" "bench/textidx/baseline.py") nil))))
+          (emit out h (versions cc rust go node py) up nr cpu arms (list taskset "-c" cpu) san fixture))))))
+
+;; Preflight required dependencies before any compilation, execution or write of results.
+(def- run-bench ((dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((al (locate "ALIEN_BIN" (sh/path-join (sh/cwd) "build/alien")))
+         (cc (locate "ALIEN_CC" "clang")) (c (if (equal cc "") (locate "ALIEN_CC" "gcc") cc))
+         (rust (locate "ALIEN_RUSTC" "rustc")) (go (locate "ALIEN_GO" "go"))
+         (node (real-exe (locate "ALIEN_NODE_BIN" "node") "-p" "process.execPath"))
+         (py (real-exe (locate "ALIEN_PYTHON_BIN" "python3") "-c" "import sys; print(sys.executable)"))
+         (pin (locate "" "taskset")) (up (locate "" "uptime")) (sha (locate "" "sha256sum"))
+         (tools (list (cons "Alien" al) (cons "C" c) (cons "Rust" rust) (cons "Go" go) (cons "Node" node)
+                      (cons "Python" py) (cons "taskset" pin) (cons "uptime" up) (cons "sha256sum" sha) (cons "timeout" (locate "" "timeout")))))
+    (cond ((missing? tools) 2)
+          ((not (fx= (at (sh/exec-timeout 15 nil (list py "-B" "-c" "import numpy") "") 0) 0))
+           (progn (print "[SKIP] textidx benchmark: NumPy not found") 2))
+          (t (build-run dir out al c rust go node py pin up sha)))))
+
+;; Default to a report on stdout; opt in to writing reproducible JSON.
+(def- output-path ((args (list str))) -> str
+  (cond ((null args) "") ((and (fx= (len args) 2) (equal (car args) "--out-json")) (nth 1 args))
+        (t (error "usage: bench/textidx/run.aln [--out-json path]"))))
+
+;; Use a private temp directory (under TMPDIR when set) for executable and binary fixture files.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((out (output-path (cdr (sys-argv)))))
+    (sh/with-temp-dir "textidx-bench" (lambda ((dir str)) -> i64 (run-bench dir out)))))

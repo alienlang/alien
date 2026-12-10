@@ -1,0 +1,490 @@
+;; Appended to the assembled compiler and the S1 self-test by build_boot.aln.
+
+;; Adds boot-time policy around the shared S1 object, capability, IPC and PTE leaves.
+(def xa-boot-layer0-src ()
+  '(
+    ;; Uses fixed root/child slots and preserves the authoritative epoch across object reuse.
+    (def boot_mint ((caps (slice u8 mut)) (objs (slice u8 mut)) (id i64)) -> i64
+      (if (u> id 7) (return -1))
+      (let* ((epoch i64 (call-leaf obj_get_epoch objs id))
+             (child i64 (+ id 8)))
+        ;; The shared S1 mint/check leaves use signed epochs. Never reuse a terminal object.
+        (if (or (< epoch 0) (= epoch 9223372036854775807)
+                (!= (call-leaf cap_check caps objs id 1) 0)
+                (!= (call-leaf cap_check caps objs child 1) 0)) (return -1))
+        (if (= epoch 0)
+          (if (!= (call-leaf obj_init objs id id 1) 0) (return -1)))
+        (if (!= (call-leaf cap_mint caps objs (bit-or (shl id 32) id) 39) 0) (return -1))
+        (if (!= (call-leaf cap_derive caps objs (bit-or (shl child 32) id) 1) 1)
+          (progn
+            (if (!= (call-leaf cap_revoke_slot caps id) 0) (return -2))
+            (return -1)))
+        (return 0)))
+
+    ;; Checks that an object epoch change invalidates both capabilities before clearing the slots.
+    (def boot_revoke ((caps (slice u8 mut)) (objs (slice u8 mut)) (id i64)) -> i64
+      (if (u> id 7) (return -1))
+      (let ((child i64 (+ id 8)))
+        (if (or (!= (call-leaf cap_check caps objs id 1) 1)
+                (!= (call-leaf cap_check caps objs child 1) 1)) (return -1))
+        (let ((epoch i64 (call-leaf obj_revoke_all objs id)))
+          (if (< epoch 2) (return -1))
+          (if (or (!= (call-leaf cap_check caps objs id 1) 0)
+                  (!= (call-leaf cap_check caps objs child 1) 0)) (return -1))
+          (if (or (!= (call-leaf cap_revoke_slot caps id) 0)
+                  (!= (call-leaf cap_revoke_slot caps child) 0)) (return -1))
+          (return epoch))))
+
+    ;; Exercises a real queue on boot and uses the same queue for later shell sends.
+    ;; Requires an empty ring up front so stale frames cannot desync head/tail cursors.
+    (def boot_ipc ((ring (slice u8 mut)) (frame i64) (route i64) (size i64)) -> i64
+      ;; The shell consumes synchronously, so empty cursors can be rebased before u32 saturation.
+      (let ((h0 i64 (field-get IpcRingHdr head ring 0))
+            (t0 i64 (field-get IpcRingHdr tail ring 0)))
+        (if (!= h0 t0) (return -1))
+        (if (= t0 4294967295)
+          (progn
+            (field-put! IpcRingHdr head ring 0 0)
+            (field-put! IpcRingHdr tail ring 0 0)
+            (set! h0 0)
+            (set! t0 0)))
+        (field-put! IpcRingHdr mask ring 0 3)
+        (if (!= (call-leaf ipc_ring_push ring frame (bit-and route 255) (shr route 8) size) 0)
+          (return -1))
+        (let ((got i64 (call-leaf ipc_ring_pop ring)))
+          (if (or (!= got frame)
+                  (!= (field-get IpcRingHdr head ring 0) (bit-and (+ h0 1) 4294967295))
+                  (!= (field-get IpcRingHdr tail ring 0) (bit-and (+ t0 1) 4294967295)))
+            (return -1))
+          (return got))))
+
+    ;; Only the one probe frame is user-accessible, and it cannot be written from Ring 3.
+    ;; Reject negative, misaligned, or >52-bit physical addresses so bits never truncate to PA 0.
+    ;; With bits 0..11 and 52..63 guaranteed zero, `(bit-or phys 5)` matches `pte_encode(phys, 5, 0)`
+    ;; exactly: PRESENT|USER with NX=0 so `enter_probe` executes the fixed Ring-3 probe at USER_VA.
+    (def boot_pte_map ((pt (slice u8 mut)) (phys i64)) -> i64
+      (if (or (< phys 0) (u> phys 4503599627366400) (!= (bit-and phys 4095) 0)) (return -1))
+      (put-u64! pt 0 (if (= phys 0) 0 (bit-or phys 5)))
+      (return 0))))
+
+;; Implements one synchronous modern virtio-mmio block queue using checked S2 MMIO.
+(def xa-boot-virtio-src ()
+  '(
+    ;; AlienFS only uses a fixed low LBA range, so use the low capacity word, saturating if the high is set.
+    (def boot_blk_capacity ((mmio (slice u8))) -> i64
+      (let ((lo i64 (mmio-load-u32 mmio 256))
+            (hi i64 (mmio-load-u32 mmio 260)))
+        (return (if (= hi 0) lo 4294967295))))
+
+    ;; Bounds reset polling so a device with a stuck status cannot stall the shell forever.
+    (def boot_blk_reset ((mmio (slice u8 mut))) -> i64
+      (mmio-put-u32! mmio 112 0)
+      (fence-seq)
+      (let ((tries i64 10000))
+        (while (> tries 0)
+          (if (= (mmio-load-u32 mmio 112) 0) (return 0))
+          (set! tries (- tries 1))))
+      (return -1))
+
+    ;; Acknowledges any pending virtio-mmio interrupt status bits after a polled batch.
+    ;; Caller contract: invoke once after a sequence of `boot_blk_read8k` batches (including error
+    ;; paths) before returning or switching to single-sector `boot_blk_request` operations.
+    (def boot_blk_ack_isr ((mmio (slice u8 mut))) -> i64
+      (let ((isr i64 (bit-and (mmio-load-u32 mmio 96) 3)))
+        (if (!= isr 0) (mmio-put-u32! mmio 100 isr)))
+      (return 0))
+
+    ;; Reads MagicValue, Version and DeviceID before any write, negotiates VIRTIO_F_VERSION_1,
+    ;; installs split queue 0 (size 8), and enters DRIVER_OK. Self-contained and frameless.
+    ;; DMA holds the ring/headers (0..511) plus two 4 KiB payload buffers (512..8703).
+    (def boot_blk_init ((mmio (slice u8 mut)) (dma (slice u8 mut)) (base i64)) -> i64
+      (if (or (!= (mmio-load-u32 mmio 0) 1953655158)
+              (!= (mmio-load-u32 mmio 4) 2)
+              (!= (mmio-load-u32 mmio 8) 2)) (return -1))
+      (if (or (< (len dma) 8704) (u> base 9223372036854767103) (!= (bit-and base 15) 0)) (return -1))
+      (mmio-put-u32! mmio 112 0)
+      (fence-seq)
+      (let ((tries i64 10000))
+        (while (and (> tries 0) (!= (mmio-load-u32 mmio 112) 0))
+          (set! tries (- tries 1)))
+        (if (= tries 0) (return -1)))
+      (mmio-put-u32! mmio 112 1)
+      (mmio-put-u32! mmio 112 3)
+      (mmio-put-u32! mmio 20 1)
+      (if (= (bit-and (mmio-load-u32 mmio 16) 1) 0)
+        (progn (mmio-put-u32! mmio 112 0) (return -1)))
+      (mmio-put-u32! mmio 36 0)
+      (mmio-put-u32! mmio 32 0)
+      (mmio-put-u32! mmio 36 1)
+      (mmio-put-u32! mmio 32 1)
+      (mmio-put-u32! mmio 112 11)
+      (if (= (bit-and (mmio-load-u32 mmio 112) 8) 0)
+        (progn (mmio-put-u32! mmio 112 0) (return -1)))
+      (mmio-put-u32! mmio 48 0)
+      (if (or (< (mmio-load-u32 mmio 52) 8) (!= (mmio-load-u32 mmio 68) 0))
+        (progn (mmio-put-u32! mmio 112 0) (return -1)))
+      (mmio-put-u32! mmio 56 8)
+      (let ((a1 i64 (+ base 128)) (a2 i64 (+ base 160)))
+        (mmio-put-u32! mmio 128 (bit-and base 4294967295))
+        (mmio-put-u32! mmio 132 (shr base 32))
+        (mmio-put-u32! mmio 144 (bit-and a1 4294967295))
+        (mmio-put-u32! mmio 148 (shr a1 32))
+        (mmio-put-u32! mmio 160 (bit-and a2 4294967295))
+        (mmio-put-u32! mmio 164 (shr a2 32)))
+      (fence-seq)
+      (mmio-put-u32! mmio 68 1)
+      (if (!= (mmio-load-u32 mmio 68) 1)
+        (progn (mmio-put-u32! mmio 112 0) (return -1)))
+      (mmio-put-u32! mmio 112 15)
+      (if (= (mmio-load-u32 mmio 112) 15) (return 0))
+      (mmio-put-u32! mmio 112 0)
+      (return -1))
+
+    ;; Builds a three-descriptor chain: request header, directional data, then device status.
+    (def boot_blk_desc ((dma (slice u8 mut)) (base i64) (request i64) (size i64)) -> i64
+      (let ((op i64 (bit-and request 1)))
+        (put-u32! dma 240 op)
+        (put-u32! dma 244 0)
+        (put-u64! dma 248 (shr request 2))
+        (put! dma 256 255)
+        (put-u64! dma 0 (+ base 240))
+        (put-u32! dma 8 16)
+        (put-u16! dma 12 1)
+        (put-u16! dma 14 1)
+        (put-u64! dma 16 (+ base 512))
+        (put-u32! dma 24 size)
+        (put-u16! dma 28 (if (= op 0) 3 1))
+        (put-u16! dma 30 2)
+        (put-u64! dma 32 (+ base 256))
+        (put-u32! dma 40 1)
+        (put-u16! dma 44 2)
+        (put-u16! dma 46 0)
+        (return 0)))
+
+    ;; Builds two back-to-back 4 KiB read chains (descriptors 0..2 and 3..5) for 8 KiB replay reads.
+    ;; Rejects negative or overflow-prone sector numbers so `sector + 8` never wraps.
+    (def boot_blk_desc8k ((dma (slice u8 mut)) (base i64) (sector i64)) -> i64
+      (if (or (< sector 0) (u> sector 9223372036854775799)) (return -2))
+      (put-u32! dma 240 0)
+      (put-u32! dma 244 0)
+      (put-u64! dma 248 sector)
+      (put! dma 256 255)
+      (put-u64! dma 0 (+ base 240))
+      (put-u32! dma 8 16)
+      (put-u16! dma 12 1)
+      (put-u16! dma 14 1)
+      (put-u64! dma 16 (+ base 512))
+      (put-u32! dma 24 4096)
+      (put-u16! dma 28 3)
+      (put-u16! dma 30 2)
+      (put-u64! dma 32 (+ base 256))
+      (put-u32! dma 40 1)
+      (put-u16! dma 44 2)
+      (put-u16! dma 46 0)
+      (put-u32! dma 272 0)
+      (put-u32! dma 276 0)
+      (put-u64! dma 280 (+ sector 8))
+      (put! dma 288 255)
+      (put-u64! dma 48 (+ base 272))
+      (put-u32! dma 56 16)
+      (put-u16! dma 60 1)
+      (put-u16! dma 62 4)
+      (put-u64! dma 64 (+ base 4608))
+      (put-u32! dma 72 4096)
+      (put-u16! dma 76 3)
+      (put-u16! dma 78 5)
+      (put-u64! dma 80 (+ base 288))
+      (put-u32! dma 88 1)
+      (put-u16! dma 92 2)
+      (put-u16! dma 94 0)
+      (return 0))
+
+    ;; Polls DMA visibility, then checks that descriptor 0 was the only completed head.
+    ;; Extracts expected only after completion so the polling loop stays 100% frameless.
+    (def boot_blk_complete ((mmio (slice u8 mut)) (dma (slice u8 mut)) (cur_exp i64)) -> i64
+      (let* ((next i64 (bit-and (+ (bit-and cur_exp 65535) 1) 65535))
+             (tries i64 200000000))
+        (while (> tries 0)
+          ;; Treat the independently updated used header as volatile, even though it lives in RAM.
+          (if (= (shr (mmio-load-u32 dma 160) 16) next)
+            (progn
+              (fence-acq)
+              (let ((isr i64 (bit-and (mmio-load-u32 mmio 96) 3)))
+                (if (!= isr 0) (mmio-put-u32! mmio 100 isr)))
+              (let* ((entry i64 (+ 164 (* (bit-and cur_exp 7) 8)))
+                     (expected i64 (shr cur_exp 16))
+                     (status i64 (at dma 256)))
+                (if (!= (load-u32 dma entry) 0) (return -2))
+                (if (or (= status 1) (= status 2)) (return -1))
+                (let ((used i64 (load-u32 dma (+ entry 4))))
+                  ;; VirtIO legacy: some devices omit the status byte from used.len; status was preset to 255.
+                  (return (if (and (= status 0) (or (= used expected) (= used (- expected 1)))) 0 -2))))))
+          (set! tries (- tries 1)))
+        (return -2)))
+
+    ;; Polls completion of both pipelined 4 KiB read chains (heads 0 and 3 in either order).
+    ;; Defers VirtIO InterruptStatus ack to caller's post-batch `boot_blk_ack_isr` (polling mode).
+    (def boot_blk_complete8k ((dma (slice u8 mut)) (cur i64)) -> i64
+      (let ((tries i64 200000000) (next i64 (bit-and (+ cur 2) 65535)))
+        (while (> tries 0)
+          (if (= (shr (mmio-load-u32 dma 160) 16) next)
+            (progn
+              (fence-acq)
+              (let* ((e0 i64 (+ 164 (* (bit-and cur 7) 8)))
+                     (e1 i64 (+ 164 (* (bit-and (+ cur 1) 7) 8)))
+                     (id0 i64 (load-u32 dma e0))
+                     (id1 i64 (load-u32 dma e1))
+                     (u0 i64 (load-u32 dma (+ e0 4)))
+                     (u1 i64 (load-u32 dma (+ e1 4)))
+                     (st0 i64 (at dma 256))
+                     (st1 i64 (at dma 288)))
+                (if (not (or (and (= id0 0) (= id1 3)) (and (= id0 3) (= id1 0)))) (return -2))
+                (if (or (= st0 1) (= st0 2) (= st1 1) (= st1 2)) (return -1))
+                (return (if (and (= st0 0) (= st1 0)
+                                 (or (= u0 4097) (= u0 4096))
+                                 (or (= u1 4097) (= u1 4096))) 0 -2)))))
+          (set! tries (- tries 1)))
+        (return -2)))
+
+    ;; Releases one chain before advancing avail.idx, notifies the device, and resets on timeout/bad completion.
+    (def boot_blk_request ((mmio (slice u8 mut)) (dma (slice u8 mut)) (base i64) (request i64)) -> i64
+      (let* ((cur i64 (load-u16 dma 130))
+             (next i64 (bit-and (+ cur 1) 65535))
+             (size i64 (if (= (bit-and request 2) 0) 512 4096))
+             (expected i64 (if (= (bit-and request 1) 0) (+ size 1) 1)))
+        (if (!= (call-leaf boot_blk_desc dma base request size) 0) (return -2))
+        (put-u16! dma (+ 132 (* (bit-and cur 7) 2)) 0)
+        (fence-rel)
+        (put-u16! dma 130 next)
+        (fence-seq)
+        (mmio-put-u32! mmio 80 0)
+        (let ((rc i64 (call-leaf boot_blk_complete mmio dma (bit-or cur (shl expected 16)))))
+          (if (!= rc -2) (return rc))
+          (return (if (= (call-leaf boot_blk_reset mmio) 0) -2 -3)))))
+
+    ;; Submits two 4 KiB read chains (sector and sector+8) in one notify for batched AlienFS replay.
+    (def boot_blk_read8k ((mmio (slice u8 mut)) (dma (slice u8 mut)) (base i64) (sector i64)) -> i64
+      (let* ((cur i64 (load-u16 dma 130))
+             (next i64 (bit-and (+ cur 2) 65535)))
+        (if (!= (call-leaf boot_blk_desc8k dma base sector) 0) (return -2))
+        (put-u16! dma (+ 132 (* (bit-and cur 7) 2)) 0)
+        (put-u16! dma (+ 132 (* (bit-and (+ cur 1) 7) 2)) 3)
+        (fence-rel)
+        (put-u16! dma 130 next)
+        (fence-seq)
+        (mmio-put-u32! mmio 80 0)
+        (let ((rc i64 (call-leaf boot_blk_complete8k dma cur)))
+          (if (!= rc -2) (return rc))
+          (return (if (= (call-leaf boot_blk_reset mmio) 0) -2 -3)))))))
+
+;; Integer-only leaves for unprivileged code, without global pointers, runtime state or privileged ops.
+(def xa-boot-user-src ()
+  '(
+    ;; Stores/reads a nonzero payload marker in a checked page, preserving all 64 bits across the ABI.
+    (def user_word ((page (slice u8 mut)) (index i64) (value i64)) -> i64
+      (if (u> index 511) (return -1))
+      (let ((off i64 (* index 8)))
+        (if (!= value 0) (put-u64! page off value))
+        (return (load-u64 page off))))
+    ;; Fills or validates the entire moved page with a position-dependent payload.
+    (def user_pattern ((page (slice u8 mut)) (token i64) (write i64)) -> i64
+      (if (!= (len page) 4096) (return 0))
+      (let ((i i64 0))
+        (while (< i 512)
+          (let ((off i64 (* i 8)) (word i64 (+ token i)))
+            (if (!= write 0) (put-u64! page off word)
+              (if (!= (load-u64 page off) word) (return 0))))
+          (set! i (+ i 1))))
+      (return 1))
+    ;; Keeps command keys portable before issuing an AlienFS syscall from the service.
+    (def user_key ((key (slice u8))) -> i64
+      (if (<= (len key) 0) (return 0))
+      (let ((i i64 0))
+        (while (< i (len key))
+          (let ((c i64 (at key i)))
+            (if (not (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
+                         (and (>= c 97) (<= c 122)) (= c 45) (= c 46) (= c 95)))
+              (return 0)))
+          (set! i (+ i 1))))
+      (return 1))))
+
+;; Builds assembler aliases into the exact verified machine-code blob under base symbol `sym`.
+(def xa-boot-asm-symbols-at (names sym labels base size acc)
+  (if (null names) acc
+    (let* ((name (car names))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base) (>= addr (+ base size)))
+        (error (cat "Missing or misplaced boot leaf: " name))
+        (xa-boot-asm-symbols-at (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
+
+;; Builds assembler aliases into the exact verified machine-code blob.
+(def xa-boot-asm-symbols (names labels base size acc)
+  (xa-boot-asm-symbols-at names "boot_leaves" labels base size acc))
+
+;; `name offset` lines (in-blob offsets, emission order) of every compiled function, so the build's MIR gate can
+;; bind each exported `.set` alias to the start of the verified function of the same name.
+(def xa-boot-leaf-map (funcs labels base acc)
+  (if (null funcs) acc
+    (let* ((name (xa-air-fn-name (car funcs)))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base)) (error (cat "Missing or misplaced boot leaf in map: " name))
+        (xa-boot-leaf-map (cdr funcs) labels base (cat acc name " " (str (- addr base)) "\n"))))))
+
+;; Collects all intra-module leaf names into a lookup set for x86-64 MIR dump namespace tagging.
+(def xa-boot-mir-defs (routines m)
+  (if (null routines) m
+    (let ((hdr (xa-air-rt-parse-routine-hdr (car routines))))
+      (xa-boot-mir-defs (cdr routines) (put m (nth 0 hdr) t)))))
+
+;; Prefixes intra-module leaf labels with `xfn_` in one normalized x86-64 MIR instruction for alien-ir-verify.
+(def xa-boot-mir-tag-inst (ins defs)
+  (let ((op (car ins)))
+    (cond
+      ((and (or (equal op 0) (equal op 7) (equal op 9))
+            (pairp (cdr ins)) (stringp (cadr ins)) (has defs (cadr ins)))
+       (cons op (cons (cat "xfn_" (cadr ins)) (cddr ins))))
+      ((and (equal op 5) (pairp (cdr ins)) (pairp (cddr ins))
+            (stringp (nth 2 ins)) (has defs (nth 2 ins)))
+       (list 5 (nth 1 ins) (cat "xfn_" (nth 2 ins))))
+      (t ins))))
+
+;; Normalizes and tags every instruction of one function's x86-64 IR, dropping any pre-entry align32 padding.
+(def xa-boot-mir-tag-insts (insts defs acc)
+  (if (null insts) (reverse acc)
+    (xa-boot-mir-tag-insts (cdr insts) defs (cons (xa-boot-mir-tag-inst (car insts) defs) acc))))
+
+;; Compiles each AIR-L function under the standard SysV ABI so emitted x86-64 code and --strict-unpriv MIR match 1:1.
+(def xa-boot-compile-x64-loop (funcs labels cmod ir-acc)
+  (if (null funcs) (list (reverse ir-acc) cmod)
+    (let ((res (xa-be-x64-compile-fn-opts (car funcs) labels (map) cmod nil t)))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((payload (cdr res))
+               (fn-ir (xa-peephole-for-mod (nth 0 payload) (nth 1 payload))))
+          (xa-boot-compile-x64-loop (cdr funcs) labels (nth 1 payload) (cons fn-ir ir-acc)))))))
+
+;; Serializes the exact compiled x86-64 per-function IR lists into `(xa-air-mir-dump ...)` for --strict-unpriv.
+(def xa-boot-mir-x64-loop (funcs fn-irs defs acc)
+  (if (null funcs) (xa-join-rev (cons ")" acc))
+    (let* ((afn (car funcs))
+           (ninsts (xa-boot-mir-tag-insts (xa-norm-insts (car fn-irs)) defs nil))
+           (flbl (cat "xfn_" (xa-air-fn-name afn)))
+           (entry (xa-cat5 (xa-cat3 "(" (xa-ir-sexp-esc flbl) " 0 0 t\n")
+                    (xa-ir-sexp-list ninsts) " ())\n" "" "")))
+      (xa-boot-mir-x64-loop (cdr funcs) (cdr fn-irs) defs (cons entry acc)))))
+
+;; Inlines pure scalar `obj_get_epoch` into `cap_check` so `cap_check` stays frameless without `compact-raw-frame`
+;; `push rbx` under `--strict-unpriv` MIR while leaving every other leaf untouched.
+(def xa-boot-inline-cap-loop (fns fmap acc)
+  (if (null fns) (reverse acc)
+    (let* ((f (car fns))
+           (nf (if (equal (xa-air-fn-name f) "cap_check") (nth 0 (xa-os-il-fn f fmap 64 0)) f)))
+      (xa-boot-inline-cap-loop (cdr fns) fmap (cons nf acc)))))
+
+(def xa-boot-inline-cap (m)
+  (let* ((fns0 (xa-air-mod-funcs m))
+         (fmap (xa-os-il-fmap fns0 (map)))
+         (fns1 (xa-boot-inline-cap-loop fns0 fmap nil)))
+    (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts fns1 t) (xa-air-mod-attrs m))))
+
+;; Verifies each module, emits x86-64 leaves with symbols, and dumps x86-64 + AArch64 MIR for --strict-unpriv.
+(def xa-boot-emit-module (src raw wrapper mir-x64 mir-a64 name section exports kernel) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod src))
+         (m0 (xa-os-s-lower-and-verify routines "x86-64"))
+         (m (if kernel (xa-boot-inline-cap m0) m0))
+         (opt (xa-air-opt-l-mod m))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (labels (xa-os-s-build-labels routines (map)))
+         (comp (xa-boot-compile-x64-loop (xa-air-mod-funcs lmod) labels (xa-cmod-new) nil))
+         (fn-irs (nth 0 comp))
+         (cmod-out (nth 1 comp))
+         (ir (xa-os-s-flatten fn-irs nil))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    ;; Keep the linked VMA and the ELF RX file offset coupled across x86 text alignment changes.
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot leaf needs a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
+    (write-file mir-x64
+      (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+        (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))
+        ")\n"))
+    (xa-dump-air-a64-s-mir-to src mir-a64)
+    (write-file wrapper
+      (xa-boot-asm-symbols exports tbl base size
+        (cat (if kernel (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str base) "\n") "")
+             ".section " section ",\"ax\",@progbits\nboot_leaves:\n"
+             ".incbin \"" name "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))))
+
+;; Privileged D4a x86-64 ISA leaves replacing raw inline-asm port I/O, RDTSC, and MSR helpers in guest.c
+;; and user_domain.c.
+(def xa-boot-isa-src ()
+  '((def boot_in8 ((port i64)) -> i64
+      (return (x64-in8 port)))
+    (def boot_out8 ((port i64) (val i64)) -> i64
+      (x64-out8! port val)
+      (return 0))
+    (def boot_out16 ((port i64) (val i64)) -> i64
+      (x64-out16! port val)
+      (return 0))
+    (def boot_out32 ((port i64) (val i64)) -> i64
+      (x64-out32! port val)
+      (return 0))
+    (def boot_rdtsc () -> i64
+      (fence-acq)
+      (return (x64-rdtsc)))
+    (def boot_rdmsr ((msr i64)) -> i64
+      (return (x64-rdmsr msr)))
+    (def boot_wrmsr ((msr i64) (val i64)) -> i64
+      (x64-wrmsr! msr val)
+      (return 0))))
+
+;; Lowers, AIR-verifies (privileged), optimizes, and emits the 7 D4a x86-64 ISA leaves into a separate blob,
+;; assembler wrapper, leaf map, and x86-64 MIR dump. Returns "ok".
+(def xa-boot-emit-isa (raw wrapper mir-x64) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-isa-src)))
+         (m (xa-os-s-lower-and-verify routines "x86-64"))
+         (opt (xa-air-opt-l-mod m))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (labels (xa-os-s-build-labels routines (map)))
+         (comp (xa-boot-compile-x64-loop (xa-air-mod-funcs lmod) labels (xa-cmod-new) nil))
+         (fn-irs (nth 0 comp))
+         (cmod-out (nth 1 comp))
+         (ir (xa-os-s-flatten fn-irs nil))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core))
+         (exports '("boot_in8" "boot_out8" "boot_out16" "boot_out32" "boot_rdtsc" "boot_rdmsr" "boot_wrmsr")))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 ISA text base"))
+    (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot ISA leaf needs a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
+    (write-file mir-x64
+      (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+        (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))
+        ")\n"))
+    (write-file wrapper
+      (xa-boot-asm-symbols-at exports "boot_isa" tbl base size
+        (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nboot_isa:\n"
+             ".incbin \"boot-isa.elf\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Keep trusted Layer-0/MMIO leaves separate from position-independent user instructions.
+(def xa-boot-emit (raw wrapper mir-kx mir-ka user-raw user-wrapper mir-ux mir-ua) !fs-rw
+  (xa-boot-emit-module
+    (append (xa-os-s-kernel-mod-src) (xa-boot-layer0-src) (xa-boot-virtio-src))
+    raw wrapper mir-kx mir-ka "kernel-leaves.elf" ".alien.leaves"
+    '("phys_alloc_frame" "phys_free_frame" "cap_check" "boot_mint" "boot_revoke"
+      "boot_ipc" "boot_pte_map" "boot_blk_init" "boot_blk_request" "boot_blk_read8k"
+      "boot_blk_ack_isr" "boot_blk_capacity") t)
+  (xa-boot-emit-module (xa-boot-user-src) user-raw user-wrapper mir-ux mir-ua "user-leaves.elf" ".user.leaves"
+    '("user_word" "user_pattern" "user_key") nil)
+  "ok")

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R71 (R70 MED-1): a parameterized `(Result a e)`, as `lib/result.aln` declares, stands as no type argument, so
+;; `result` in `-> (Port result)` stays the return predicate on a definition, an inline spec head and a trait method.
+(data (Result a e) (Ok (v a)) (Err (m e)))
+(type Port (i64 p (> p 0)))
+(trait (C a) (g ((x a) (y i64)) -> (Port result)))
+(impl (C i64) (def g ((x i64) (y i64)) -> i64 y))
+(def f ((x i64)) -> (Port result) x)
+(def h ((x i64)) -> ((i64 q (> q 0)) result) x)
+(def main () -> i64 (+ (f 1) (h 2) (g 0 3)))

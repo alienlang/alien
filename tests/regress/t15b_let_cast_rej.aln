@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 Feature B: a typed let binder has no runtime guard, so an untyped value cannot be cast into a record.
+(def g (x) (let (((c (record (:a i64))) x)) (get c ':a)))
+(def main () (g (map ':a 1)))

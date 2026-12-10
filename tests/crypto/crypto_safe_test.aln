@@ -1,0 +1,96 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/crypto_safe_test.aln -- Full crypto_safe test driver (positive suite + compile-time rejection)
+;;;
+;;; Run from the repository root: build/alien-run tests/crypto/crypto_safe_test.aln (no --lib-dir needed: this
+;;; driver imports only the unchanged sh and passes --lib-dir lib of the current checkout to every child).
+;;;
+;;; 1. Positive suite tests/crypto/crypto_safe_suite.aln (RFC 8452 C.2 / C.3 AES-256-GCM-SIV vectors, AeadStream
+;;;    round trips and rejection cases, typed keys) under --strict-types --caps none at -O1, -O2 and -O2 GC64K on
+;;;    x86-64, and at -O2 on AArch64 under qemu-aarch64 ([SKIP] when absent). Each run must print ALL_TESTS_PASSED.
+;;; 2. tests/crypto/crypto_safe_static_test.aln: the compile-time misuse rejections (consumed AeadStream reuse,
+;;;    Ed25519SignKey as Ed25519VerifyKey, Aead256Key as GcmSiv256Key, ...) and the GCM-SIV --ct-check audit.
+;;; Prints "PASS crypto_safe_test n=<checks>" and exits 0, or the failures and exits 1; missing build tools or a
+;;; working directory that is not the repository root fail closed.
+
+(import sh :as sh)
+
+;; True iff needle occurs in s.
+(def- has-sub ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True iff path is an executable non-directory.
+(def- exe-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Run argv, returning (exit-code . stdout ++ stderr).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((ex (sys-exec argv "")))
+    (cons (car ex) (cat (cadr ex) (nth 2 ex)))))
+
+;; Last 400 bytes of s, for failure reports.
+(def- tail ((s str)) -> str
+  (if (fx> (len s) 400) (sub s (fx- (len s) 400) (len s)) s))
+
+;; Failure messages (newest first) and check count.
+(struct Acc (fails (list str)) (n i64))
+
+;; Record one check.
+(def- note ((acc Acc) (ok bool) (msg str)) -> Acc
+  (make-acc (if ok (acc-fails acc) (cons msg (acc-fails acc))) (fx+ (acc-n acc) 1)))
+
+;; Common compile flags for the positive suite.
+(def- suite-flags () -> (list str)
+  (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/crypto/crypto_safe_suite.aln"))
+
+;; Run the suite with extra flags via --run main and require the success marker.
+(def- suite-run ((alien str) (label str) (flags (list str)) (acc Acc)) -> Acc (!io !exec)
+  (let* ((r (run (append (cons alien flags) (append (suite-flags) (list "--run" "main")))))
+         (ok (and (fx= (car r) 0) (has-sub (cdr r) "ALL_TESTS_PASSED crypto_safe"))))
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") "crypto_safe_suite " label))
+           (note acc ok (cat "crypto_safe_suite " label ": rc=" (str (car r)) ": " (tail (cdr r)))))))
+
+;; Build the suite for AArch64 -O2 and run main under qemu-aarch64, or print [SKIP] when qemu is absent.
+(def- suite-a64 ((alien str) (acc Acc)) -> Acc (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] crypto_safe_suite aarch64 -O2: qemu-aarch64 not found") acc)
+      (let* ((t0 (run (list "/usr/bin/env" "mktemp" "-d" "/tmp/w9_1_a64.XXXXXX")))
+             (dir (if (fx> (len (cdr t0)) 1) (sub (cdr t0) 0 (fx- (len (cdr t0)) 1)) ""))
+             (bin (cat dir "/suite"))
+             (b (run (append (list alien "-O2" "--target" "aarch64-linux") (append (suite-flags) (list "--bin" bin)))))
+             (x (if (fx= (car b) 0) (run (list qemu bin "--call" "main")) b))
+             (ok (and (fx> (len dir) 0) (fx= (car x) 0) (has-sub (cdr x) "ALL_TESTS_PASSED crypto_safe")))
+             (_c (if (fx> (len dir) 0) (run (list "/usr/bin/env" "rm" "-rf" dir)) (cons 0 ""))))
+        (progn (print (cat (if ok "[PASS] " "[FAIL] ") "crypto_safe_suite aarch64 -O2 (qemu)"))
+               (note acc ok (cat "crypto_safe_suite aarch64 -O2: rc=" (str (car x)) ": " (tail (cdr x)))))))))
+
+;; Run the compile-time rejection + CT audit script.
+(def- static-run ((runner str) (acc Acc)) -> Acc (!io !exec)
+  (let* ((r (run (list runner "--lib-dir" "lib" "tests/crypto/crypto_safe_static_test.aln")))
+         (ok (and (fx= (car r) 0) (has-sub (cdr r) "PASS crypto_safe_static_test"))))
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") "crypto_safe_static_test (compile-time misuse rejection + CT audit)"))
+           (note acc ok (cat "crypto_safe_static_test: rc=" (str (car r)) ": " (tail (cdr r)))))))
+
+;; Run every section and report; returns the process exit status.
+(def- run-all () -> i64 (!io !fs-ro !exec)
+  (let ((alien "build/alien") (runner "build/alien-run"))
+    (cond
+      ((not (and (exe-p alien) (exe-p runner) (exe-p "build/alien-ir-verify")))
+       (progn (print "FAIL crypto_safe_test: build/alien, build/alien-run or build/alien-ir-verify not found") 1))
+      ((null (sys-stat "lib/crypto_safe.aln"))
+       (progn (print "FAIL crypto_safe_test: run from the repository root (lib/crypto_safe.aln not found)") 1))
+      (t
+       (let* ((acc (make-acc nil 0))
+              (acc (suite-run alien "-O1" (list "-O1") acc))
+              (acc (suite-run alien "-O2" (list "-O2") acc))
+              (acc (suite-run alien "-O2 GC64K" (list "-O2" "--gc-size" "65536") acc))
+              (acc (suite-a64 alien acc))
+              (acc (static-run runner acc)))
+         (if (null (acc-fails acc))
+           (progn (print (cat "PASS crypto_safe_test n=" (str (acc-n acc)))) 0)
+           (progn (print (cat "FAIL crypto_safe_test: " (str (reverse (acc-fails acc))))) 1)))))))
+
+;; alien-run entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (run-all))

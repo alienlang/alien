@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus R16 (Neon review 702923da MEDIUM): a DIRECT builtin invariant position took a gradual `any` against a
+;; claiming type while the boxed equivalent `(KeyBox any) -> (KeyBox HO)` was rejected. The key of a `map` is
+;; invariant, so the guard now covers `'inv` builtin positions as well.
+(def c1 ((m (map any i64))) -> (map (fn ((fn (i64) i64 !pure)) i64 !dyn) i64) m)
+
+(def main () -> i64 0)

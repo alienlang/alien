@@ -1,0 +1,102 @@
+;;; bench/struct_f64_join_bench.aln -- cross-module struct accessors, thin wrappers and f64 `if` joins
+;;; Usage: build/alien -O2 --strict-types --file bench/struct_f64_join_bench.aln --bin <bin>
+;;;        <bin> --gc-stats --call main -- <fjoin|acc> [reps]
+;;; Prints `WORKLOAD <name> MS <ms-per-rep> CHECKSUM <value>`; every compiler and optimization tier must print the
+;;; same checksum. At -O2 the `fjoin` loop allocates nothing per element (ALLOC_BYTES stays at its input setup) and
+;;; the `acc` loop calls no accessor (every field read is an inline load).
+
+(module kern
+  (export fmax fmin fabs fclamp Ledger make-ledger ledger-units ledger-mode ledger-cap ledger-rate Mode Buy Sell Cap
+          make-cap cap-lo cap-hi)
+
+  ;; The larger value; the second argument wins ties and NaN comparisons.
+  (def fmax ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+  ;; The smaller value; the second argument wins ties and NaN comparisons.
+  (def fmin ((x f64) (y f64)) -> f64 (if (f64< x y) x y))
+
+  ;; |x| keeping NaN and -0.0.
+  (def- abs-k ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Exported thin wrapper over the private kernel.
+  (def fabs ((x f64)) -> f64 (abs-k x))
+
+  ;; x limited to [lo, hi].
+  (def fclamp ((x f64) (lo f64) (hi f64)) -> f64 (fmin (fmax x lo) hi))
+
+  ;; Trade direction (an ADT field).
+  (data Mode (Buy) (Sell))
+
+  ;; Position limits (an all-`i64`, raw struct).
+  (struct Cap (lo i64) (hi i64))
+
+  ;; One ledger row: an exact `int` unit count, a direction, its limits and an `f64` rate.
+  (struct Ledger (units int) (mode Mode) (cap Cap) (rate f64)))
+
+(import kern)
+
+;; Deterministic 31-bit LCG step (the C library constants; products stay fixnums).
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fills lanes i..n-1 with dyadic values in [-512, 512) from LCG state s (exact in f64 on every target).
+(def- fill-loop ((v !f64-vec) (i i64) (n i64) (s i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let ((s1 (lcg s)))
+      (fill-loop (f64-vec-set v i (f64- (f64* (f64 (fxand (fxshr s1 4) 1048575)) 0.0009765625) 512.0)) (fx+ i 1) n s1))))
+
+;; Sum over the lanes of nested f64 joins through the cross-module thin wrappers.
+(def- fjoin-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((x (f64-vec-ref v i))
+           (a (if (f64> x 0.0) (fmax x 64.0) (fabs (f64+ x 32.0))))
+           (b (cond ((f64< a 1.0) 0.0) ((f64> a 400.0) (fclamp a 0.0 450.0)) (t (f64* a 0.5)))))
+      (fjoin-loop v (fx+ i 1) n (f64+ acc (fmin b 300.0))))))
+
+;; A list of n ledger rows built from LCG state s.
+(def- rows ((n i64) (s i64) (acc (list Ledger))) -> (list Ledger)
+  (if (fx<= n 0)
+    acc
+    (let ((s1 (lcg s)))
+      (rows (fx- n 1) s1
+        (cons (make-ledger (fxand s1 1023) (if (fx= (fxand s1 1) 0) (Buy) (Sell)) (make-cap (fx- 0 (fxand s1 7)) (fxand s1 4095))
+                           (f64* (f64 (fxand (fxshr s1 3) 255)) 0.125))
+              acc)))))
+
+;; Accessor-heavy pass over the rows: signed clipped units weighted by the rate.
+(def- acc-loop ((xs (list Ledger)) (acc f64)) -> f64
+  (if (null xs)
+    acc
+    (let* ((r (car xs))
+           (c (ledger-cap r))
+           (u (ledger-units r))
+           (q
+             (cond
+               ((< u (cap-lo c)) (cap-lo c))
+               ((> u (cap-hi c)) (cap-hi c))
+               (t u)))
+           (sg (match (ledger-mode r) ((Buy) 1.0) ((Sell) -1.0))))
+      (acc-loop (cdr xs) (f64+ acc (f64* sg (f64* (f64 q) (ledger-rate r))))))))
+
+;; Runs `k` repetitions of workload `wl` and returns the summed checksum.
+(def- run-reps ((wl str) (v f64-vec) (xs (list Ledger)) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (run-reps wl v xs (fx- k 1) (f64+ acc (if (equal wl "acc") (acc-loop xs 0.0) (fjoin-loop v 0 (f64-vec-len v) 0.0))))))
+
+;; Entry point: `<fjoin|acc> [reps]`.
+(def main () -> i64 !io
+  (let* ((args (cli-args))
+         (wl (if (pairp args) (car args) "fjoin"))
+         (reps0 (if (and (pairp args) (pairp (cdr args))) (string-to-number (cadr args)) 5))
+         (reps (if (and (fixnump reps0) (fx> reps0 0)) reps0 5))
+         (v (if (equal wl "acc") (f64-vec-make 1 0.0) (fill-loop (f64-vec-make 1000000 0.0) 0 1000000 7)))
+         (xs (if (equal wl "acc") (rows 200000 11 nil) nil))
+         (t0 (sys-time-ns))
+         (ck (run-reps wl v xs reps 0.0))
+         (t1 (sys-time-ns)))
+    (print (cat "WORKLOAD " wl " MS " (f64->str (f64/ (f64 (fx- t1 t0)) (f64* 1000000.0 (f64 reps)))) " CHECKSUM "
+                (f64->str ck)))
+    0))

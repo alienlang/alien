@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Soundness: strict invariant `(pid (or 'ok 'err))` must NEVER widen to `(pid sym)`.
+(def bad-send ((p (pid (or 'ok 'err)))) -> bool !actors
+  (let (((q (pid sym)) p)) (send q 'bogus)))
+(def main () -> i64 0)

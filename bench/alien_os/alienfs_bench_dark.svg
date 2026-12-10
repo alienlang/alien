@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 1108" width="390" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif">
+  <rect width="386" height="1108" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <rect x="10" y="10" width="366" height="1088" rx="8" fill="#161b22"/>
+  <text x="20" y="34" fill="#e6edf3" font-size="16.5" font-weight="700">AlienFS &amp; Proven Access (p50)</text>
+  <text x="20" y="54" fill="#8b949e" font-size="13">Native x86-64 (-O2) vs Wasm32 Node v24</text>
+  <text x="20" y="72" fill="#8b949e" font-size="13">T0 +34 / T1 +282 / T1-Enc +385 KiB gz</text>
+  <text x="20" y="100" fill="#e6edf3" font-size="14.5" font-weight="600">1. Access Core (os-acc-fs-allowed)</text>
+  <text x="20" y="119" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 31.40 ns</text>
+  <text x="366" y="119" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 99.77 ns</text>
+  <rect x="20" y="125" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="125" width="108" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="137" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="137" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="162" fill="#e6edf3" font-size="14.5" font-weight="600">2. Typed Wrapper + Depth-8 Chain</text>
+  <text x="20" y="181" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 0.25 us</text>
+  <text x="366" y="181" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 1.41 us</text>
+  <rect x="20" y="187" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="187" width="61" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="199" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="199" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="224" fill="#e6edf3" font-size="14.5" font-weight="600">3. Hot Cached BlobRef Read (4 KiB)</text>
+  <text x="20" y="243" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 0.17 us</text>
+  <text x="366" y="243" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 2.47 us</text>
+  <rect x="20" y="249" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="249" width="23" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="261" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="261" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="286" fill="#e6edf3" font-size="14.5" font-weight="600">4. Fast Log Append (128 B hot)</text>
+  <text x="20" y="305" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 0.41 us</text>
+  <text x="366" y="305" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 3.55 us</text>
+  <rect x="20" y="311" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="311" width="40" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="323" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="323" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="348" fill="#e6edf3" font-size="14.5" font-weight="600">5. Fast Log Read Range (4,096 B)</text>
+  <text x="20" y="367" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 0.38 us</text>
+  <text x="366" y="367" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 2.63 us</text>
+  <rect x="20" y="373" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="373" width="49" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="385" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="385" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="410" fill="#e6edf3" font-size="14.5" font-weight="600">6. Cold BlobRef Read + SHA-256 (4K)</text>
+  <text x="20" y="429" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 3.50 us</text>
+  <text x="366" y="429" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 71.05 us</text>
+  <rect x="20" y="435" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="435" width="17" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="447" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="447" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="472" fill="#e6edf3" font-size="14.5" font-weight="600">7. Inline Put 1 KiB + SHA-256/CRC</text>
+  <text x="20" y="491" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 15.24 us</text>
+  <text x="366" y="491" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 140.61 us</text>
+  <rect x="20" y="497" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="497" width="37" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="509" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="509" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="534" fill="#e6edf3" font-size="14.5" font-weight="600">8a. Snapshot Create (10 objs)</text>
+  <text x="20" y="553" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 15.03 us</text>
+  <text x="366" y="553" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 68.68 us</text>
+  <rect x="20" y="559" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="559" width="75" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="571" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="571" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="596" fill="#e6edf3" font-size="14.5" font-weight="600">8b. Snapshot Create (100 objs)</text>
+  <text x="20" y="615" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 28.26 us</text>
+  <text x="366" y="615" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 163.56 us</text>
+  <rect x="20" y="621" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="621" width="59" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="633" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="633" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="658" fill="#e6edf3" font-size="14.5" font-weight="600">9. Cold Replay 100x1 KiB (mount)</text>
+  <text x="20" y="677" fill="#58a6ff" font-size="14.5" font-weight="600">Native: 3.70 ms</text>
+  <text x="366" y="677" text-anchor="end" fill="#8b949e" font-size="14.5">Wasm32: 30.25 ms</text>
+  <rect x="20" y="683" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="683" width="42" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="695" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="695" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="734" fill="#e6edf3" font-size="15.5" font-weight="700">Typed Alien-S S2 vs C11 -O3 (ns/op)</text>
+  <text x="20" y="753" fill="#8b949e" font-size="13">Same checks, same fixture, x86-64 p50</text>
+  <text x="20" y="782" fill="#e6edf3" font-size="14.5" font-weight="600">S2-1. Access Check (43 u64 fields)</text>
+  <text x="20" y="801" fill="#58a6ff" font-size="14.5" font-weight="600">S2: 11.98 ns</text>
+  <text x="366" y="801" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 10.32 ns</text>
+  <rect x="20" y="807" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="807" width="346" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="819" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="819" width="298" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="844" fill="#e6edf3" font-size="14.5" font-weight="600">S2-2. AOSLOG1 Frame + CRC-32C</text>
+  <text x="20" y="863" fill="#58a6ff" font-size="14.5" font-weight="600">S2: 95.67 ns</text>
+  <text x="366" y="863" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 88.33 ns</text>
+  <rect x="20" y="869" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="869" width="346" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="881" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="881" width="319" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="906" fill="#e6edf3" font-size="14.5" font-weight="600">S2-3. Hot Log Append (128 B)</text>
+  <text x="20" y="925" fill="#58a6ff" font-size="14.5" font-weight="600">S2: 12.11 ns</text>
+  <text x="366" y="925" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 9.05 ns</text>
+  <rect x="20" y="931" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="931" width="346" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="943" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="943" width="258" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="968" fill="#e6edf3" font-size="14.5" font-weight="600">S2-4. Hot Log Read (4,096 B)</text>
+  <text x="20" y="987" fill="#58a6ff" font-size="14.5" font-weight="600">S2: 680.79 ns</text>
+  <text x="366" y="987" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 682.11 ns</text>
+  <rect x="20" y="993" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="993" width="345" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="1005" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="1005" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="1030" fill="#e6edf3" font-size="14.5" font-weight="600">S2-5. CoW Snapshot Root Pin</text>
+  <text x="20" y="1049" fill="#58a6ff" font-size="14.5" font-weight="600">S2: 4.38 ns</text>
+  <text x="366" y="1049" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 4.49 ns</text>
+  <rect x="20" y="1055" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="1055" width="337" height="8" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="1067" width="346" height="8" rx="4" fill="#21262d"/>
+  <rect x="20" y="1067" width="346" height="8" rx="4" fill="#6e7681"/>
+  <text x="20" y="1092" fill="#8b949e" font-size="13">Lower is faster; Cortex-M33 HW skipped</text>
+</svg>

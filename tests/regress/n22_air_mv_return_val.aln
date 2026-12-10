@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for N-22: AIR multi-value (return-val (values ...)) unwind verification.
+
+;; Return two values via non-local catch-return.
+(def throw2 ()
+  (return-val (values 10 20)))
+
+;; Return three values via non-local catch-return.
+(def throw3 ()
+  (return-val (values 10 20 30)))
+
+;; Return eight values (4 register + 4 TLS mv-roots) via non-local catch-return.
+(def throw8 ()
+  (return-val (values 1 2 3 4 5 6 7 8)))
+
+;; Return multiple values from both a loop exit and an interior branch.
+(def throw-loop ((i i64) (n i64))
+  (cond
+    ((>= i n) (return-val (values i (+ i 1) (+ i 2))))
+    ((= i 3) (return-val (values 100 200)))
+    (t (throw-loop (+ i 1) n))))
+
+;; Unwind an active arena frame while returning multiple values.
+(def throw-arena ((x i64))
+  (with-arena
+    (let ((xs (list x (+ x 1))))
+      (return-val (values (car xs) (car (cdr xs)))))))
+
+;; Exercise 2-val, 3-val, 8-val, loop/branch, and arena multi-value return-val forms.
+(def main ()
+  (list
+    (mv-let (a b) (catch-return (throw2)) (list a b))
+    (mv-let (a b c) (catch-return (throw3)) (list a b c))
+    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))
+    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))
+    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))
+    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))

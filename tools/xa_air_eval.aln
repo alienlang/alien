@@ -1,0 +1,144 @@
+;;; xa_air_eval.aln -- alien-air-eval CLI driver: argument parsing and the exported xa-cli-main.
+;;; Concatenated last, after the tools/air_eval/ shards, into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
+
+;;; ============================================================================
+;;; Section 8: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
+;;; ============================================================================
+
+;; Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0.
+(def xaire-print-help () -> i64 !io
+  (progn
+    (print "Usage: alien-air-eval [OPTIONS]")
+    (print "  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite")
+    (print "  --file <path>         Load AIR module from file")
+    (print "  --eval '<air-mod>'    Load AIR module from string")
+    (print "  --call <fn>           Entry function (default: xa_main or main)")
+    (print "  --args '(<arg> ...)'  Optional ALIEN literal args")
+    (print "  --check-facts         Assert dynamic facts (§4.2) at defs, h.refine & params")
+    (print "  --fuel <N>            Execution fuel limit (default: 10000000)")
+    (print "  --expect-trap <KIND>  Exit 0 when execution traps with KIND")
+    (print "  --help, -h            Show this help message")
+    0))
+
+;; Constructs the default CLI option map (including the default 10,000,000 fuel limit).
+(def xaire-default-cfg () -> xaae-str-map
+  (let* ((m (map))
+         (m (put m "self-test" nil))
+         (m (put m "file" nil))
+         (m (put m "eval" nil))
+         (m (put m "call" nil))
+         (m (put m "args" nil))
+         (m (put m "check-facts" nil))
+         (m (put m "fuel" 10000000))
+         (m (put m "expect-trap" nil))
+         (m (put m "help" nil)))
+    m))
+
+;; Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
+;; `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
+(def xaire-parse-cli ((args xaae-str-list) (cfg xaae-str-map)) -> xaae-parse-res
+  (if (null args)
+    (cons t cfg)
+    (let ((a (car args))
+          (rem (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h"))
+         (xaire-parse-cli rem (put cfg "help" t)))
+        ((equal a "--self-test")
+         (xaire-parse-cli rem (put cfg "self-test" t)))
+        ((equal a "--check-facts")
+         (xaire-parse-cli rem (put cfg "check-facts" t)))
+        ((equal a "--file")
+         (if (null rem) (cons nil "missing value for --file")
+           (xaire-parse-cli (cdr rem) (put cfg "file" (car rem)))))
+        ((equal a "--eval")
+         (if (null rem) (cons nil "missing value for --eval")
+           (xaire-parse-cli (cdr rem) (put cfg "eval" (car rem)))))
+        ((equal a "--call")
+         (if (null rem) (cons nil "missing value for --call")
+           (xaire-parse-cli (cdr rem) (put cfg "call" (car rem)))))
+        ((equal a "--args")
+         (if (null rem) (cons nil "missing value for --args")
+           (xaire-parse-cli (cdr rem) (put cfg "args" (car rem)))))
+        ((equal a "--fuel")
+         (if (null rem)
+           (cons nil "missing value for --fuel")
+           (let ((fv (xaire-parse-int-str (car rem))))
+             (if (or (null fv) (< fv 0))
+               (cons nil (cat "invalid --fuel value: " (car rem)))
+               (xaire-parse-cli (cdr rem) (put cfg "fuel" fv))))))
+        ((equal a "--expect-trap")
+         (if (null rem) (cons nil "missing value for --expect-trap")
+           (xaire-parse-cli (cdr rem) (put cfg "expect-trap" (car rem)))))
+        (t (cons nil (cat "unknown option: " a)))))))
+
+;; Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
+(def xaire-parse-cli-args-str ((s (? str))) -> xaae-parse-res
+  (if (null s)
+    (xaire-ok nil)
+    (let ((pr (xaire-safe-parse-lisp s)))
+      (if (xaire-err-p pr)
+        pr
+        (let ((fs (cdr pr)))
+          (cond
+            ((null fs) (xaire-ok nil))
+            ((and (null (cdr fs)) (xaire-proper-list-p (car fs))) (xaire-ok (car fs)))
+            (t (xaire-err "invalid --args: expected exactly one proper list"))))))))
+
+;; Prints a CLI usage error to stderr and returns exit code 2.
+(def xaire-usage-err ((msg str)) -> i64 !io
+  (progn
+    (print-err (cat "alien-air-eval: error: " msg))
+    2))
+
+;; Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+(def xaire-read-cli-file ((fp str)) -> xaae-parse-res (!fs-ro !try)
+  (let ((r (xa-try (lambda ()
+                    (let ((st (sys-stat fp)))
+                      (cond
+                        ((null st) (xaire-err (cat "file not found: " fp)))
+                        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+                         (xaire-err (cat "not a regular file: " fp)))
+                        (t (xaire-ok (read-file fp)))))))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (xaire-err (cat "could not read file: " fp ": " (str (at r 1)))))))
+
+;; Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let ((pres (xaire-parse-cli (cdr (sys-argv)) (xaire-default-cfg))))
+    (if (null (car pres))
+      (xaire-usage-err (cdr pres))
+      (let ((cfg (cdr pres)))
+        (cond
+          ((get cfg "help") (xaire-print-help))
+          ((get cfg "self-test")
+           (xaire-report-self-tests (xaire-run-all-self-tests) 0 0))
+          ((and (null (get cfg "file")) (null (get cfg "eval")))
+           (xaire-usage-err "must specify --self-test, --file <path>, or --eval '<air-module>'"))
+          ((and (not (null (get cfg "file"))) (not (null (get cfg "eval"))))
+           (xaire-usage-err "cannot specify both --file and --eval"))
+          (t
+           (let ((src-res
+                   (if (not (null (get cfg "eval")))
+                     (xaire-ok (get cfg "eval"))
+                     (xaire-read-cli-file (get cfg "file")))))
+             (if (xaire-err-p src-res)
+               (progn (print-err (cat "alien-air-eval: error: " (cdr src-res))) 1)
+               (let ((ar (xaire-parse-cli-args-str (get cfg "args"))))
+                 (if (xaire-err-p ar)
+                   (xaire-usage-err (cdr ar))
+                   (let* ((res (xaire-run-src (cdr src-res) (get cfg "call") (cdr ar)
+                                              (get cfg "fuel") (get cfg "check-facts")))
+                          (out (xaire-res-ok-str res))
+                          (exp-trap (get cfg "expect-trap")))
+                     (progn
+                       (print out)
+                       (cond
+                         ((eq (car res) 'done)
+                          (if (null exp-trap) 0 1))
+                         ((eq (car res) 'trap)
+                          (if (and (not (null exp-trap)) (equal (nth 1 res) exp-trap)) 0 1))
+                         ((eq (car res) 'fact-fail)
+                          (if (and (not (null exp-trap)) (equal exp-trap "fact-fail")) 0 1))
+                         (t 1))))))))))))))

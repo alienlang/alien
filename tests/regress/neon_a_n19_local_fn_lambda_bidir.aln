@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; N-19: calling a local fn variable checks a literal lambda argument bidirectionally.
+(def take-fn ((f (fn (str) str))) -> str (funcall f "hi"))
+(def main () (let ((h take-fn)) (h (lambda (x) (+ x 1)))))

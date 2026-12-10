@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: an inline refinement spec in a parameter or return position needs no alias at all and
+;; lowers to the same inline refinement slot.
+(def clamp-hi ((h (i64 x (>= x 0)))) -> (i64 r (>= r 0)) h)
+(def main () -> (list i64) (list (clamp-hi 0) (clamp-hi 7)))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: binding a struct accessor result to a typed record let binder is not an unguarded cast,
+;; because the accessor already proves the record type (alien-eval used to reject it as untyped).
+(struct Pt (pos (record (:x i64) (:y i64))) (tag str))
+(def main () -> i64
+  (let* ((p (make-pt (map (quote :x) 3 (quote :y) 4) "a"))
+         ((q (record (:x i64) (:y i64))) (pt-pos p)))
+    (+ (get q (quote :x)) (get q (quote :y)))))

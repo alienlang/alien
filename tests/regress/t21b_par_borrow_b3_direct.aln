@@ -1,0 +1,20 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar B (N-C6, B3): directly exercises xa-borp-chk-setq for global, outer local, and branch-local assignments.
+
+;; Invokes build/alien-compiler --call xa-borp-chk-setq and checks exit status and output substring.
+(def- b3-check ((args str) (want-err bool) (want str)) -> bool !exec
+  (let* ((r (sys-exec (list "./build/alien-compiler" "--call" "xa-borp-chk-setq" "--args" args) ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (if want-err
+      (and (not (fx= (car r) 0)) (fx>= (string-find comb want 0) 0))
+      (and (fx= (car r) 0) (fx>= (string-find comb want 0) 0)))))
+
+;; Verifies B3 rejection on global and outer-local setq and acceptance on branch-local and outside par-let.
+(def main () -> (list bool) !exec
+  (list
+    (b3-check "(\"*g*\" nil ((par-branch 1 nil (nil) 5 nil)))" t
+      "Borrow error: par-let branch 1 cannot assign the outer variable *g*")
+    (b3-check "(\"x\" (t nil 0 0 2) ((par-branch 2 nil (nil) 5 nil)))" t
+      "Borrow error: par-let branch 2 cannot assign the outer variable x")
+    (b3-check "(\"loc\" (t nil 0 0 7) ((par-branch 2 nil (nil) 5 nil)))" nil "t")
+    (b3-check "(\"x\" (t nil 0 0 2) nil)" nil "t")))

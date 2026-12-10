@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C2: a packed `!i64-vec` updated through an ADT `match` join writes in place: the jump-table expansion
+;; (a `case` whose default is the diverging `Match failure` error), a wildcard arm, and a guarded if-chain whose
+;; fallthrough also diverges. Every value matches the copying evaluator.
+
+(data Sh (Circ i64) (Sq i64) (Pt))
+
+;; Exhaustive variant arms (jump table).
+(def- upd ((v !i64-vec) (s Sh)) -> !i64-vec
+  (i64-vec-set (match s ((Circ r) (i64-vec-set v 0 r)) ((Sq a) v) ((Pt) (i64-vec-set v 1 7))) 2 9))
+
+;; A wildcard arm.
+(def- upd-wild ((v !i64-vec) (s Sh)) -> !i64-vec
+  (i64-vec-set (match s ((Circ r) (i64-vec-set v 0 r)) (_ v)) 2 8))
+
+;; A guarded arm forces the sequential if-chain.
+(def- upd-guard ((v !i64-vec) (s Sh)) -> !i64-vec
+  (i64-vec-set (match s ((Circ r) :when (> r 2) (i64-vec-set v 0 r)) ((Circ r) v) ((Sq a) (i64-vec-set v 1 a)) ((Pt) v))
+               2 6))
+
+;; Folds a list of shapes into one vector through the jump-table join.
+(def- fold ((v !i64-vec) (ss (list Sh))) -> !i64-vec
+  (if (null ss) v (fold (upd v (car ss)) (cdr ss))))
+
+;; Every case, summarized.
+(def main ()
+  (let* ((a (upd (i64-vec-make 3 0) (Circ 5)))
+         (b (upd (i64-vec-make 3 0) (Sq 5)))
+         (c (upd (i64-vec-make 3 0) (Pt)))
+         (d (upd-wild (i64-vec-make 3 0) (Sq 4)))
+         (e (upd-guard (i64-vec-make 3 0) (Circ 1)))
+         (f (upd-guard (i64-vec-make 3 0) (Circ 4)))
+         (g (upd-guard (i64-vec-make 3 0) (Sq 3)))
+         (h (fold (i64-vec-make 3 0) (list (Circ 3) (Pt) (Sq 1) (Circ 11)))))
+    (list (i64-vec-sum a) (i64-vec-sum b) (i64-vec-sum c) (i64-vec-sum d) (i64-vec-sum e) (i64-vec-sum f)
+          (i64-vec-sum g) (i64-vec-ref h 0) (i64-vec-ref h 1) (i64-vec-ref h 2))))

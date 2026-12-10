@@ -1,0 +1,1089 @@
+;;; tools/aln/aln_serve_daemon.aln -- Loopback HTTP/1.1 model server with bounded dynamic micro-batching.
+;;;
+;;; Endpoints:
+;;;   GET  /health            engine liveness, device and the registered models (503 once the engine is gone)
+;;;   GET  /metrics           Prometheus text (?format=json for JSON): global and per-model counters
+;;;   POST /predict/<model>   {"inputs": [[f, ...], ...]} or {"inputs": [f, ...]} -> {"outputs": [[...], ...]}
+;;;   POST /reload/<model>    atomically reloads the model from the path registered at startup (empty body)
+;;;
+;;; Architecture: this ACR green-actor front (lib/acr_http.aln) validates requests and queues them in one
+;;; batcher actor per model. A batcher sends a batch to the engine actor when the engine is idle and either the
+;;; queue holds --max-batch-rows rows or its oldest request has waited --max-batch-delay-ms; it never merges more
+;;; than --max-batch-rows rows, answers 429 once --max-queue-rows rows are queued and drops queued requests whose
+;;; deadline passed. The engine actor drives a tools/aln/aln_serve_engine.aln child process (lib/ml/runtime_ffi.aln
+;;; on cpu or cuda) over a sequence-numbered line protocol, because --acr programs cannot link extern-c; a watchdog
+;;; actor stops an engine call that outlives --engine-timeout-ms. The engine executable and model paths are fixed
+;;; at startup; requests can only name a registered model.
+;;;
+;;; Build and run (see tools/aln/README.md):
+;;;   build/alien --acr -O2 --lib-dir lib --file tools/aln/aln_serve_daemon.aln --bin build/aln/aln_serve_daemon
+;;;   LD_LIBRARY_PATH=ext/ml/build build/aln/aln_serve_daemon --model demo=model.json --port 8080
+;;;   build/aln/aln_serve_daemon client --port 8080 --method POST --path /predict/demo --body '{"inputs":[1,2,3]}'
+
+(import acr_http :as http)
+(import acr_net :as net)
+(import sjson :as j)
+(import cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import ml.recsys_serve :as rs)
+
+;; ---------------------------------------------------------------------------
+;; Configuration and shared records
+;; ---------------------------------------------------------------------------
+
+;; Validated server configuration.
+(struct ServeCfg
+  (port i64)
+  (bind-any bool)
+  (device str)
+  (threads i64)
+  (engine str)
+  (models (list str))
+  (max-batch-rows i64)
+  (max-delay-ms i64)
+  (max-queue-rows i64)
+  (request-timeout-ms i64)
+  (reload-timeout-ms i64)
+  (engine-timeout-ms i64)
+  (startup-timeout-ms i64)
+  (allow-remote-reload bool)
+  (max-body-bytes i64))
+
+;; A registered model as the HTTP front sees it: fixed shape and its batcher actor.
+(struct ModelInfo
+  (name str)
+  (in-dim i64)
+  (out-dim i64)
+  (batcher pid))
+
+;; Everything a request handler needs.
+(struct Ctx
+  (cfg ServeCfg)
+  (models (map str ModelInfo))
+  (engine pid)
+  (stats pid))
+
+;; Per-batcher constants.
+(struct BatchCfg
+  (model str)
+  (max-rows i64)
+  (delay-ns i64)
+  (queue-rows i64)
+  (timeout-ns i64)
+  (engine pid)
+  (stats pid))
+
+;; Metrics state owned by the stats actor: global telemetry, per-model counters, engine liveness (with the reason
+;; once it is down) and start time.
+(struct Stats
+  (telem rs/ServeTelemetry)
+  (per (map str (map str i64)))
+  (up bool)
+  (reason str)
+  (start-ns i64)
+  (device str))
+
+;; Largest engine protocol line (proc-read-line and read-line both cap lines at 16 MiB).
+(def- max-line-bytes () -> i64 16000000)
+
+;; Worst-case text bytes per feature or output value on the engine protocol.
+(def- value-text-bytes () -> i64 26)
+
+;; Largest finite f32 magnitude; inputs beyond it would overflow when narrowed to f32.
+(def- f32-max () -> f64 3.4028234663852886e38)
+
+;; ---------------------------------------------------------------------------
+;; Pure helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns t when v is neither NaN nor infinite.
+(def- finite-p ((v f64)) -> bool
+  (f64= (f64- v v) 0.0))
+
+;; Returns the f64 value of a JSON int or float that is finite and within f32 range, else nil.
+(def- feature-value ((v any)) -> (? f64)
+  (if (or (f64p v) (numberp v))
+    (let ((fv (f64 v)))
+      (if (and (finite-p fv) (not (f64> fv (f32-max))) (not (f64< fv (f64- 0.0 (f32-max))))) fv nil))
+    nil))
+
+;; Builds a JSON error body.
+(def- err-body ((msg str)) -> str
+  (rs/format-error-response msg))
+
+;; Builds a JSON response with the given status.
+(def- json-resp ((status i64) (body str)) -> map
+  (http/acr-http-json status body))
+
+;; Returns t when every byte of name is [A-Za-z0-9_.-] and name is 1..64 bytes starting with a letter or digit.
+(def- model-name-ok-p ((name str)) -> bool
+  (and (fx>= (len name) 1) (fx<= (len name) 64) (alnum-byte-p (byte name 0)) (name-bytes-ok-p name 0)))
+
+;; Returns t when b is an ASCII letter or digit.
+(def- alnum-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; Scans name from byte i for the model-name alphabet.
+(def- name-bytes-ok-p ((name str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len name)) t)
+    ((let ((b (byte name i))) (or (alnum-byte-p b) (fx= b 95) (fx= b 46) (fx= b 45)))
+     (name-bytes-ok-p name (fx+ i 1)))
+    (t nil)))
+
+;; Returns t when str has no NUL, CR or LF byte (so it is safe as one argv entry and one protocol token).
+(def- no-ctl-p ((x str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len x)) t)
+    ((member (byte x i) (list 0 10 13)) nil)
+    (t (no-ctl-p x (fx+ i 1)))))
+
+;; Splits a line into its first space-delimited word and the remainder (or "").
+(def- split-word ((line str)) -> (pair str str)
+  (let ((i (string-find line " " 0)))
+    (if (fx< i 0) (cons line "") (cons (sub line 0 i) (sub line (fx+ i 1) (len line))))))
+
+;; Formats every value of one validated row as JSON number text, or returns nil on a bad value.
+(def- row-text ((row any) (j i64) (n i64) (acc (list str))) -> (? (list str))
+  (if (fx>= j n)
+    acc
+    (let ((fv (feature-value (at row j))))
+      (if (null fv) nil (row-text row (fx+ j 1) n (cons (str fv) acc))))))
+
+;; Formats each row of a 2-D input as text, returning (ok . reversed-value-texts) or (err . msg).
+(def- rows-text ((rows any) (i i64) (in-dim i64) (acc (list str))) -> (pair sym any)
+  (if (fx>= i (len rows))
+    (cons 'ok acc)
+    (let ((row (at rows i)))
+      (cond
+        ((not (vecp row)) (cons 'err "inputs must be a number array or an array of number arrays"))
+        ((not (fx= (len row) in-dim))
+         (cons 'err (cat "row " (str i) " has " (str (len row)) " features; the model expects " (str in-dim))))
+        (t
+         (let ((txt (row-text row 0 in-dim acc)))
+           (if (null txt)
+             (cons 'err (cat "row " (str i) ": features must be finite JSON numbers within f32 range"))
+             (rows-text rows (fx+ i 1) in-dim txt))))))))
+
+;; Validates a predict body, returning (ok . (rows . csv)) or (err . msg).
+(def- parse-predict-body ((body str) (in-dim i64) (max-rows i64)) -> (pair sym any)
+  (let ((d (j/decode body)))
+    (if (eq (car d) 'err)
+      (cons 'err (cat "invalid JSON: " (str (cdr d))))
+      (let* ((m (cdr d))
+             (xs (j/jget-vec m "inputs" nil)))
+        (cond
+          ((not (mapp m)) (cons 'err "body must be a JSON object with an \"inputs\" array"))
+          ((not (fx= (len (map-keys m)) 1)) (cons 'err "body must contain only the \"inputs\" key"))
+          ((or (null xs) (fx= (len xs) 0)) (cons 'err "\"inputs\" must be a non-empty array"))
+          (t
+           (let* ((two-d (vecp (at xs 0)))
+                  (rows (if two-d (len xs) 1)))
+             (if (fx> rows max-rows)
+               (cons 'err (cat "at most " (str max-rows) " rows per request"))
+               (let ((r (if two-d (rows-text xs 0 in-dim nil) (rows-text (vec xs) 0 in-dim nil))))
+                 (if (eq (car r) 'err)
+                   r
+                   (cons 'ok (cons rows (string-join (reverse (cdr r)) ",")))))))))))))
+
+;; Returns the smaller of a and b.
+(def- min-i64 ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; Takes the first n items of xs, returning (taken . rest) with taken in order.
+(def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+  (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Stats actor: telemetry and per-model counters
+;; ---------------------------------------------------------------------------
+
+;; Returns per-model counters with delta added to the named counter of model.
+(def- bump ((per (map str (map str i64))) (model str) (key str) (delta i64)) -> (map str (map str i64))
+  (let ((m (map-get-or per model (map))))
+    (put per model (put m key (fx+ (map-get-or m key 0) delta)))))
+
+;; Raises the per-model max_batch_rows gauge to at least rows.
+(def- bump-max ((per (map str (map str i64))) (model str) (rows i64)) -> (map str (map str i64))
+  (let* ((m (map-get-or per model (map)))
+         (cur (map-get-or m "max_batch_rows" 0)))
+    (put per model (put m "max_batch_rows" (if (fx> rows cur) rows cur)))))
+
+;; Sets a per-model gauge.
+(def- set-gauge ((per (map str (map str i64))) (model str) (key str) (v i64)) -> (map str (map str i64))
+  (put per model (put (map-get-or per model (map)) key v)))
+
+;; Records n request errors in the global telemetry.
+(def- telem-errors ((t0 rs/ServeTelemetry) (n i64)) -> rs/ServeTelemetry
+  (if (fx<= n 0) t0 (telem-errors (rs/telemetry-record-error t0) (fx- n 1))))
+
+;; Applies one metrics event to the stats state.
+(def- stats-apply ((st Stats) (ev (list any))) -> Stats
+  (let ((tag (car ev)) (tm (stats-telem st)) (per (stats-per st)))
+    (cond
+      ((eq tag 'ev-batch)
+       (let ((model (nth 1 ev)) (nreq (nth 2 ev)) (nrows (nth 3 ev)))
+         (make-stats (rs/telemetry-record-batch tm nreq nrows (nth 4 ev))
+                     (bump-max (bump (bump (bump per model "requests" nreq) model "rows" nrows) model "batches" 1)
+                               model nrows)
+                     (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st))))
+      ((eq tag 'ev-err)
+       (make-stats (telem-errors tm (nth 2 ev)) (bump per (nth 1 ev) "errors" (nth 2 ev))
+                   (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st)))
+      ((eq tag 'ev-429)
+       (make-stats (rs/telemetry-record-429 tm) (bump per (nth 1 ev) "rejected" 1)
+                   (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st)))
+      ((eq tag 'ev-reload) (stats-apply-reload st ev))
+      ((eq tag 'ev-down)
+       (if (stats-up st) (make-stats tm per nil (nth 1 ev) (stats-start-ns st) (stats-device st)) st))
+      ((eq tag 'ev-timeout)
+       (make-stats (rs/telemetry-record-error tm) (bump per (nth 1 ev) "timeouts" 1)
+                   (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st)))
+      (t st))))
+
+;; Applies a reload outcome event (list 'ev-reload model ok version).
+(def- stats-apply-reload ((st Stats) (ev (list any))) -> Stats
+  (let ((model (nth 1 ev)) (tm (stats-telem st)) (per (stats-per st)))
+    (if (nth 2 ev)
+      (make-stats (rs/telemetry-record-reload-ok tm (fx+ (rs/servetelemetry-reload-count tm) 1))
+                  (set-gauge (bump per model "reloads" 1) model "version" (nth 3 ev))
+                  (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st))
+      (make-stats (rs/telemetry-record-reload-fail tm) (bump per model "reload_failures" 1)
+                  (stats-up st) (stats-reason st) (stats-start-ns st) (stats-device st)))))
+
+;; Serves metrics events and snapshot requests forever.
+(def- stats-loop ((st Stats)) -> bool (!io !actors)
+  (recv-match
+    ((list 'snap from nonce)
+     (progn (send from (list 'aln-serve-snap nonce st)) (stats-loop st)))
+    (ev (stats-loop (stats-apply st ev)))))
+
+;; ---------------------------------------------------------------------------
+;; Engine actor: owns the engine child process and serializes its protocol
+;; ---------------------------------------------------------------------------
+
+;; Engine actor state: child handle and pid, liveness, the next protocol sequence number and its peers.
+(struct EngineSt
+  (h i64)
+  (pid i64)
+  (up bool)
+  (seq i64)
+  (stats pid)
+  (watchdog pid)
+  (call-timeout-ms i64)
+  (reload-timeout-ms i64)
+  (request-timeout-ns i64))
+
+;; Most stray stdout lines skipped while waiting for one reply before the engine is declared broken.
+(def- max-stray-lines () -> i64 1024)
+
+;; Returns the engine state with liveness replaced.
+(def- es-up ((es EngineSt) (up bool)) -> EngineSt
+  (make-enginest (enginest-h es) (enginest-pid es) up (enginest-seq es) (enginest-stats es) (enginest-watchdog es)
+                 (enginest-call-timeout-ms es) (enginest-reload-timeout-ms es) (enginest-request-timeout-ns es)))
+
+;; Returns the engine state with the sequence number advanced.
+(def- es-next ((es EngineSt)) -> EngineSt
+  (make-enginest (enginest-h es) (enginest-pid es) (enginest-up es) (fx+ (enginest-seq es) 1) (enginest-stats es)
+                 (enginest-watchdog es) (enginest-call-timeout-ms es) (enginest-reload-timeout-ms es)
+                 (enginest-request-timeout-ns es)))
+
+;; Sends SIGKILL to the engine process (a no-op when its pid is unknown).
+(def- kill-engine ((pid i64)) -> bool (!exec !try)
+  (if (fx> pid 0)
+    (eq (at (xa-try (lambda () (sys-exec (list "kill" "-KILL" (str pid)) ""))) 0) 'ok)
+    nil))
+
+;; Reads lines until the reply carrying seq, returning it without the seq field; nil on EOF or too many strays.
+(def- read-reply ((h i64) (sq str) (n i64)) -> (? str) (!io !exec)
+  (let ((line (proc-read-line h)))
+    (cond
+      ((null line) nil)
+      ((or (s/starts-with line (cat "OK " sq " ")) (equal line (cat "OK " sq)))
+       (cat "OK" (sub line (fx+ 3 (len sq)) (len line))))
+      ((s/starts-with line (cat "ERR " sq " ")) (cat "ERR" (sub line (fx+ 4 (len sq)) (len line))))
+      ((fx>= n (max-stray-lines)) nil)
+      (t
+       (print-err (cat "aln_serve_daemon: ignoring engine output: " (sub line 0 (if (fx> (len line) 200) 200 (len line)))))
+       (read-reply h sq (fx+ n 1))))))
+
+;; Sends `verb seq args` and waits for its reply under the watchdog; nil means the engine is gone or broken.
+(def- engine-call ((es EngineSt) (verb str) (args str) (timeout-ms i64)) -> (? str) (!io !actors !exec !try)
+  (let* ((sq (str (enginest-seq es)))
+         (h (enginest-h es))
+         (_a (send (enginest-watchdog es) (list 'arm (enginest-seq es) timeout-ms)))
+         (r (xa-try (lambda () (progn (proc-write h (cat verb " " sq " " args "\n")) (read-reply h sq 0))))))
+    (send (enginest-watchdog es) (list 'disarm (enginest-seq es) (self)))
+    ;; Do not let the caller reap the child while a queued watchdog kill could still use its PID.
+    (recv-match
+      ((list 'disarmed seq) :when (equal seq (enginest-seq es))
+       (if (eq (at r 0) 'ok) (at r 1) nil))
+      ((:after 10000) nil))))
+
+;; Marks the engine down once: reports it, kills it if it is still running and reaps it.
+(def- engine-down ((es EngineSt) (reason str)) -> EngineSt (!io !actors !exec !try)
+  (if (not (enginest-up es))
+    es
+    (progn
+      (send (enginest-stats es) (list 'ev-down reason))
+      (print-err (cat "aln_serve_daemon: inference engine " reason))
+      (kill-engine (enginest-pid es))
+      (xa-try (lambda () (proc-wait (enginest-h es))))
+      (es-up es nil))))
+
+;; Watchdog idle state: waits for the engine actor to arm a deadline.
+(def- watchdog-loop ((pid i64) (stats pid)) -> bool (!io !actors !exec !try)
+  (recv-match
+    ((list 'arm seq ms) (watchdog-wait pid stats seq ms))
+    ((list 'disarm seq from)
+     (progn (send from (list 'disarmed seq)) (watchdog-loop pid stats)))))
+
+;; Watchdog armed state: kills the engine when its call outlives the deadline, which unblocks the engine actor.
+(def- watchdog-wait ((pid i64) (stats pid) (seq i64) (ms i64)) -> bool (!io !actors !exec !try)
+  (recv-match
+    ((list 'disarm s from) :when (equal s seq)
+     (progn (send from (list 'disarmed seq)) (watchdog-loop pid stats)))
+    ((:after ms)
+     (progn
+       (send stats (list 'ev-down "unresponsive"))
+       (print-err "aln_serve_daemon: inference engine missed its deadline; stopping it")
+       (kill-engine pid)
+       (watchdog-loop pid stats)))))
+
+;; Replies status/body to each waiter.
+(def- reply-each ((waiters (list any)) (status i64) (body str)) -> bool (!actors)
+  (if (null waiters)
+    t
+    (progn
+      (send (at (car waiters) 0) (list 'aln-serve-reply (at (car waiters) 1) status body))
+      (reply-each (cdr waiters) status body))))
+
+;; Fails every waiter of a batch with one status and records the errors.
+(def- fail-waiters ((waiters (list any)) (status i64) (msg str) (model str) (stats pid)) -> bool (!actors)
+  (progn
+    (send stats (list 'ev-err model (len waiters)))
+    (reply-each waiters status (err-body msg))))
+
+;; Splits the engine's per-row outputs across waiters. A waiter owning a `null` (non-finite) row gets 422; the
+;; others get 200. A waiter whose deadline already passed got 504 from its handler, so it is skipped and counted
+;; neither way. Returns (latencies-us of the successes . failure count).
+(def- answer-waiters ((waiters (list any)) (rows (list str)) (model str) (ver str) (now i64) (lats (list i64))
+                      (fails i64) (timeout-ns i64)) -> (pair (list i64) i64) (!actors)
+  (if (null waiters)
+    (cons lats fails)
+    (let* ((w (car waiters))
+           (tk (take-n rows (at w 2) nil)))
+      (cond
+        ((fx> (fx- now (at w 3)) timeout-ns) (answer-waiters (cdr waiters) (cdr tk) model ver now lats fails timeout-ns))
+        ((member "null" (car tk))
+        (progn
+          (send (at w 0) (list 'aln-serve-reply (at w 1) 422 (err-body "model produced a non-finite output for this input")))
+          (answer-waiters (cdr waiters) (cdr tk) model ver now lats (fx+ fails 1) timeout-ns)))
+        (t
+          (send (at w 0) (list 'aln-serve-reply (at w 1) 200
+                               (cat "{\"model\":" (j/encode model) ",\"version\":" ver ",\"outputs\":["
+                                    (string-join (car tk) ",") "]}")))
+          (answer-waiters (cdr waiters) (cdr tk) model ver now (cons (fx/ (fx- now (at w 3)) 1000) lats) fails timeout-ns))))))
+
+;; Maps an engine `ERR <code> <msg>` remainder to an HTTP status, defaulting to 500.
+(def- err-status ((tok str)) -> i64
+  (let ((code (s/parse-int-strict tok)))
+    (if (and code (>= code 400) (<= code 599)) code 500)))
+
+;; Answers one batch from an engine reply line.
+(def- finish-batch ((es EngineSt) (line str) (model str) (rows i64) (waiters (list any))) -> EngineSt (!io !actors)
+  (let* ((w (split-word line))
+         (rest (split-word (cdr w)))
+         (stats (enginest-stats es)))
+    (cond
+      ((equal (car w) "OK")
+       (let ((outs (s/split-char (cdr rest) ";")))
+         (if (fx= (len outs) rows)
+           (let ((r (answer-waiters waiters outs model (car rest) (net/acr-monotonic-ns) nil 0 (enginest-request-timeout-ns es))))
+             (send stats (list 'ev-batch model (len (car r)) rows (car r)))
+             (if (fx> (cdr r) 0) (send stats (list 'ev-err model (cdr r))) nil)
+             es)
+           (progn (fail-waiters waiters 500 "engine returned a malformed batch" model stats) es))))
+      ((equal (car w) "ERR") (progn (fail-waiters waiters (err-status (car rest)) (cdr rest) model stats) es))
+      (t (progn (fail-waiters waiters 500 "engine returned an unknown reply" model stats) es)))))
+
+;; Runs one batch on the engine and answers its waiters.
+(def- run-batch ((es EngineSt) (model str) (rows i64) (csv str) (waiters (list any))) -> EngineSt
+                (!io !actors !exec !try)
+  (if (not (enginest-up es))
+    (progn (fail-waiters waiters 503 "inference engine is unavailable" model (enginest-stats es)) es)
+    (let ((line (engine-call es "PREDICT" (cat model " " (str rows) " " csv) (enginest-call-timeout-ms es))))
+      (if (null line)
+        (let ((es2 (engine-down es "exited")))
+          (fail-waiters waiters 503 "inference engine exited" model (enginest-stats es))
+          es2)
+        (finish-batch es line model rows waiters)))))
+
+;; Collects queued reload requests for model that are still within their deadline (coalesced into one reload).
+(def- take-reloads ((model str) (now i64) (acc (list any))) -> (list any) !actors
+  (recv-match
+    ((list 'reload m from nonce deadline) :when (equal m model)
+     (take-reloads model now (if (fx> deadline now) (cons (vec from nonce 0 0) acc) acc)))
+    ((:after 0) acc)))
+
+;; Reloads model once for every pending requester; returns the next engine state.
+(def- run-reload ((es EngineSt) (model str) (waiters (list any))) -> EngineSt (!io !actors !exec !try)
+  (let ((stats (enginest-stats es)))
+    (cond
+      ((null waiters) es)
+      ((not (enginest-up es))
+       (progn (send stats (list 'ev-reload model nil 0)) (reply-each waiters 503 (err-body "inference engine is unavailable")) es))
+      (t
+       (let ((line (engine-call es "RELOAD" model (enginest-reload-timeout-ms es))))
+         (cond
+           ((null line)
+            (let ((es2 (engine-down es "exited")))
+              (send stats (list 'ev-reload model nil 0))
+              (reply-each waiters 503 (err-body "inference engine exited"))
+              es2))
+           ((s/starts-with line "OK ")
+            (let* ((d (j/decode (sub line 3 (len line))))
+                   (ver (if (eq (car d) 'ok) (j/jget-int (cdr d) "version" 0) 0)))
+              (if (not (and (numberp ver) (> ver 0)))
+                (progn
+                  (send stats (list 'ev-reload model nil 0))
+                  (reply-each waiters 500 (err-body "engine returned a malformed reload reply"))
+                  es)
+              (progn
+              (send stats (list 'ev-reload model t ver))
+              (reply-each waiters 200 (j/encode (map "model" model "status" "reloaded" "version" ver)))
+              es))))
+           (t
+            (let ((rest (split-word (cdr (split-word line)))))
+              (send stats (list 'ev-reload model nil 0))
+              (reply-each waiters (err-status (car rest)) (err-body (cdr rest)))
+              es))))))))
+
+;; Checks an idle engine with PING so /health notices a crash without waiting for traffic.
+(def- engine-ping ((es EngineSt)) -> EngineSt (!io !actors !exec !try)
+  (let ((line (engine-call es "PING" "" 5000)))
+    (if (and line (s/starts-with line "OK")) es (engine-down es "exited"))))
+
+;; Serves batch and reload commands one at a time, so every batch runs entirely on one model version.
+(def- engine-loop ((es EngineSt)) -> bool (!io !actors !exec !try)
+  (recv-match
+    ((list 'batch model rows csv waiters batcher)
+     (let ((es2 (run-batch es model rows csv waiters)))
+       (send batcher (list 'done))
+       (engine-loop (es-next es2))))
+    ((list 'reload model from nonce deadline)
+     (let* ((now (net/acr-monotonic-ns))
+            (ws (take-reloads model now (if (fx> deadline now) (list (vec from nonce 0 0)) nil))))
+       (engine-loop (es-next (run-reload es model ws)))))
+    ((:after (if (enginest-up es) 1000 3600000))
+     (engine-loop (if (enginest-up es) (es-next (engine-ping es)) es)))))
+
+;; ---------------------------------------------------------------------------
+;; Batcher actor: bounded dynamic micro-batching per model
+;; ---------------------------------------------------------------------------
+
+;; Drops queue entries whose request deadline has passed (their clients already got 504), keeping order.
+(def- drop-expired ((fifo (list any)) (now i64) (timeout-ns i64) (acc (list any))) -> (list any)
+  (cond
+    ((null fifo) (reverse acc))
+    ((fx> (fx- now (at (car fifo) 4)) timeout-ns) (drop-expired (cdr fifo) now timeout-ns acc))
+    (t (drop-expired (cdr fifo) now timeout-ns (cons (car fifo) acc)))))
+
+;; Sends the oldest live queued requests (at most max-rows rows) to the engine and continues with the rest.
+(def- dispatch ((bc BatchCfg) (rq (list any))) -> bool (!io !actors)
+  (let* ((live (drop-expired (reverse rq) (net/acr-monotonic-ns) (batchcfg-timeout-ns bc) nil))
+         (pick (pick-batch live (batchcfg-max-rows bc) 0 nil))
+         (batch (car pick))
+         (rest (cdr pick)))
+    (if (null batch)
+      (batcher-loop bc nil 0 nil 0)
+      (progn
+        (send (batchcfg-engine bc)
+              (list 'batch (batchcfg-model bc) (batch-rows batch 0) (string-join (map-csv batch nil) ",")
+                    (map-waiters batch nil) (self)))
+        (batcher-loop bc (reverse rest) (batch-rows rest 0) t (if (null rest) 0 (at (car rest) 5)))))))
+
+;; Takes queue entries in arrival order while their rows fit in max-rows (the first always fits).
+(def- pick-batch ((fifo (list any)) (max-rows i64) (rows i64) (acc (list any))) -> (pair (list any) (list any))
+  (if (or (null fifo) (fx> (fx+ rows (at (car fifo) 2)) max-rows))
+    (cons (reverse acc) fifo)
+    (pick-batch (cdr fifo) max-rows (fx+ rows (at (car fifo) 2)) (cons (car fifo) acc))))
+
+;; Sums the row counts of queue entries.
+(def- batch-rows ((es (list any)) (acc i64)) -> i64
+  (if (null es) acc (batch-rows (cdr es) (fx+ acc (at (car es) 2)))))
+
+;; Collects each entry's feature text in order.
+(def- map-csv ((es (list any)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (map-csv (cdr es) (cons (at (car es) 3) acc))))
+
+;; Collects each entry's #(from nonce rows t0) waiter record in order.
+(def- map-waiters ((es (list any)) (acc (list any))) -> (list any)
+  (if (null es)
+    (reverse acc)
+    (let ((e (car es))) (map-waiters (cdr es) (cons (vec (at e 0) (at e 1) (at e 2) (at e 4)) acc)))))
+
+;; Queues one request or rejects it with 429 when the queue bound would be exceeded.
+(def- enqueue ((bc BatchCfg) (rq (list any)) (qrows i64) (busy bool) (oldest i64)
+               (from pid) (nonce i64) (rows i64) (csv str) (t0 i64)) -> bool (!io !actors)
+  (if (fx> (fx+ qrows rows) (batchcfg-queue-rows bc))
+    (enqueue-full bc rq busy from nonce rows csv t0)
+    (enqueue-ok bc rq qrows busy oldest from nonce rows csv t0)))
+
+;; Queue-full path: first drops entries whose deadline passed (they would only become 504s), then queues the
+;; request if it now fits, else rejects it with 429.
+(def- enqueue-full ((bc BatchCfg) (rq (list any)) (busy bool) (from pid) (nonce i64) (rows i64) (csv str) (t0 i64))
+                   -> bool (!io !actors)
+  (let* ((live (drop-expired (reverse rq) (net/acr-monotonic-ns) (batchcfg-timeout-ns bc) nil))
+         (lrows (batch-rows live 0))
+         (lold (if (null live) 0 (at (car live) 5))))
+    (if (fx> (fx+ lrows rows) (batchcfg-queue-rows bc))
+      (progn
+        (send (batchcfg-stats bc) (list 'ev-429 (batchcfg-model bc)))
+        (send from (list 'aln-serve-reply nonce 429 (err-body "queue full, retry later")))
+        (batcher-loop bc (reverse live) lrows busy lold))
+      (enqueue-ok bc (reverse live) lrows busy lold from nonce rows csv t0))))
+
+;; Appends one request to the queue.
+(def- enqueue-ok ((bc BatchCfg) (rq (list any)) (qrows i64) (busy bool) (oldest i64)
+                  (from pid) (nonce i64) (rows i64) (csv str) (t0 i64)) -> bool (!io !actors)
+  (let ((now (net/acr-monotonic-ns)))
+    (batcher-loop bc (cons (vec from nonce rows csv t0 now) rq) (fx+ qrows rows) busy (if (fx= qrows 0) now oldest))))
+
+;; Batcher state machine: dispatch when idle and (full or the oldest request's delay elapsed), else wait.
+(def- batcher-loop ((bc BatchCfg) (rq (list any)) (qrows i64) (busy bool) (oldest i64)) -> bool (!io !actors)
+  (let* ((now (net/acr-monotonic-ns))
+         (ready (and (not busy) (fx> qrows 0)))
+         (due-ns (fx+ oldest (batchcfg-delay-ns bc))))
+    (if (and ready (or (fx>= qrows (batchcfg-max-rows bc)) (fx>= now due-ns)))
+      (dispatch bc rq)
+      (let ((wait-ms (if ready (fx+ 1 (fx/ (fx- due-ns now) 1000000)) 60000)))
+        (recv-match
+          ((list 'req from nonce rows csv t0) (enqueue bc rq qrows busy oldest from nonce rows csv t0))
+          ((list 'done) (batcher-loop bc rq qrows nil oldest))
+          ((:after wait-ms) (batcher-loop bc rq qrows busy oldest)))))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP handlers
+;; ---------------------------------------------------------------------------
+
+;; Discards replies left in this connection actor's mailbox by requests that already timed out.
+(def- drain-stale () -> bool !actors
+  (recv-match
+    ((list 'aln-serve-reply _ _ _) (drain-stale))
+    ((list 'aln-serve-snap _ _) (drain-stale))
+    ((:after 0) t)))
+
+;; Waits for the reply tagged nonce, or answers 504 after timeout-ms and records the timeout for model.
+(def- await-reply ((ctx Ctx) (model str) (nonce i64) (timeout-ms i64)) -> map !actors
+  (recv-match
+    ((list 'aln-serve-reply n status body) :when (equal n nonce)
+     (if (fx= status 429)
+       (http/acr-http-response 429 (map "content-type" "application/json; charset=utf-8" "retry-after" "1") body)
+       (json-resp status body)))
+    ((:after timeout-ms)
+     (progn (send (ctx-stats ctx) (list 'ev-timeout model)) (json-resp 504 (err-body "request timed out"))))))
+
+;; Fetches a metrics snapshot from the stats actor, or nil on timeout.
+(def- snapshot ((ctx Ctx)) -> (? Stats) (!io !actors)
+  (let ((nonce (net/acr-monotonic-ns)))
+    (drain-stale)
+    (send (ctx-stats ctx) (list 'snap (self) nonce))
+    (recv-match
+      ((list 'aln-serve-snap n st) :when (equal n nonce) st)
+      ((:after 5000) nil))))
+
+;; POST /predict/<model>: validates, queues on the model's batcher and waits for the batched result.
+(def- handle-predict ((ctx Ctx) (mi ModelInfo) (body str)) -> map (!io !actors)
+  (let* ((cfg (ctx-cfg ctx))
+         (p (parse-predict-body body (modelinfo-in-dim mi)
+                               (min-i64 (servecfg-max-batch-rows cfg) (servecfg-max-queue-rows cfg)))))
+    (if (eq (car p) 'err)
+      (progn
+        (send (ctx-stats ctx) (list 'ev-err (modelinfo-name mi) 1))
+        (json-resp 400 (err-body (cdr p))))
+      (let ((nonce (net/acr-monotonic-ns)))
+        (drain-stale)
+        (send (modelinfo-batcher mi) (list 'req (self) nonce (car (cdr p)) (cdr (cdr p)) nonce))
+        (await-reply ctx (modelinfo-name mi) nonce (servecfg-request-timeout-ms cfg))))))
+
+;; POST /reload/<model>: takes no body, so a request can never choose a path. Concurrent reloads of one model
+;; share one engine reload, and a reload whose client already gave up is skipped. With --bind any it is refused
+;; unless --allow-remote-reload was given, because the API has no authentication.
+(def- handle-reload ((ctx Ctx) (mi ModelInfo) (body str)) -> map (!io !actors)
+  (let ((b (s/trim body))
+        (cfg (ctx-cfg ctx)))
+    (cond
+      ((and (servecfg-bind-any cfg) (not (servecfg-allow-remote-reload cfg)))
+       (json-resp 403 (err-body "reload is disabled when listening on all interfaces (see --allow-remote-reload)")))
+      ((not (or (equal b "") (equal b "{}")))
+       (json-resp 400 (err-body "reload takes no parameters; model paths are fixed at startup")))
+      (t
+       (let ((nonce (net/acr-monotonic-ns)))
+         (drain-stale)
+         (send (ctx-engine ctx) (list 'reload (modelinfo-name mi) (self) nonce
+                                      (fx+ nonce (fx* (servecfg-reload-timeout-ms cfg) 1000000))))
+         (await-reply ctx (modelinfo-name mi) nonce (servecfg-reload-timeout-ms cfg)))))))
+
+;; Lists the registered models with their current versions for /health.
+(def- models-health ((ctx Ctx) (per (map str (map str i64))) (names (list str)) (acc (list any))) -> (list any)
+  (if (null names)
+    (reverse acc)
+    (let ((mi (get (ctx-models ctx) (car names))))
+      (models-health ctx per (cdr names)
+                     (cons (map "name" (car names) "version" (map-get-or (map-get-or per (car names) (map)) "version" 1)
+                                "input_dim" (modelinfo-in-dim mi) "output_dim" (modelinfo-out-dim mi))
+                           acc)))))
+
+;; GET /health: 200 while the engine is up, 503 after it has exited.
+(def- handle-health ((ctx Ctx)) -> map (!io !actors)
+  (let ((st (snapshot ctx)))
+    (if (null st)
+      (json-resp 503 (err-body "metrics unavailable"))
+      (json-resp (if (stats-up st) 200 503)
+                 (j/encode (map "status" (if (stats-up st) "ok" "unavailable") "engine" (if (stats-up st) "running" (stats-reason st))
+                                "device" (stats-device st)
+                                "models" (apply vec (models-health ctx (stats-per st)
+                                                                     (s/sort-strings (map-keys (ctx-models ctx))) nil))))))))
+
+;; Formats the per-model Prometheus series for one counter key.
+(def- prom-series ((name str) (help str) (kind str) (key str) (per (map str (map str i64))) (models (list str))) -> str
+  (cat "# HELP " name " " help "\n# TYPE " name " " kind "\n"
+       (string-join (prom-lines name key per models nil) "")))
+
+;; One `name{model="m"} value` line per model.
+(def- prom-lines ((name str) (key str) (per (map str (map str i64))) (models (list str)) (acc (list str))) -> (list str)
+  (if (null models)
+    (reverse acc)
+    (let ((v (map-get-or (map-get-or per (car models) (map)) key (if (equal key "version") 1 0))))
+      (prom-lines name key per (cdr models) (cons (cat name "{model=\"" (car models) "\"} " (str v) "\n") acc)))))
+
+;; Per-model Prometheus exposition appended to the global telemetry block.
+(def- prom-models ((st Stats) (models (list str))) -> str
+  (let ((per (stats-per st)))
+    (cat (prom-series "aln_serve_model_requests_total" "Successful predict requests." "counter" "requests" per models)
+         (prom-series "aln_serve_model_rows_total" "Rows scored." "counter" "rows" per models)
+         (prom-series "aln_serve_model_batches_total" "Engine batches executed." "counter" "batches" per models)
+         (prom-series "aln_serve_model_max_batch_rows" "Largest batch executed, in rows." "gauge" "max_batch_rows" per models)
+         (prom-series "aln_serve_model_errors_total" "Failed or invalid predict requests." "counter" "errors" per models)
+         (prom-series "aln_serve_model_timeouts_total" "Requests answered 504." "counter" "timeouts" per models)
+         (prom-series "aln_serve_model_rejected_total" "Requests rejected with 429." "counter" "rejected" per models)
+         (prom-series "aln_serve_model_reloads_total" "Successful reloads." "counter" "reloads" per models)
+         (prom-series "aln_serve_model_reload_failures_total" "Rejected reloads." "counter" "reload_failures" per models)
+         (prom-series "aln_serve_model_version" "Active model version." "gauge" "version" per models)
+         "# HELP aln_serve_engine_up Whether the inference engine is running.\n# TYPE aln_serve_engine_up gauge\n"
+         "aln_serve_engine_up " (if (stats-up st) "1" "0") "\n")))
+
+;; Per-model counters as a JSON object for /metrics?format=json.
+(def- json-models ((st Stats) (models (list str)) (acc (map str any))) -> (map str any)
+  (if (null models)
+    acc
+    (let* ((m (map-get-or (stats-per st) (car models) (map)))
+           (m2 (if (has m "version") m (put m "version" 1))))
+      (json-models st (cdr models) (put acc (car models) m2)))))
+
+;; GET /metrics: Prometheus text by default, JSON with ?format=json.
+(def- handle-metrics ((ctx Ctx) (query str)) -> map (!io !actors)
+  (let ((st (snapshot ctx))
+        (names (s/sort-strings (map-keys (ctx-models ctx)))))
+    (if (null st)
+      (json-resp 503 (err-body "metrics unavailable"))
+      (let ((uptime (fx/ (fx- (net/acr-monotonic-ns) (stats-start-ns st)) 1000000)))
+        (if (member "format=json" (s/split-char query "&"))
+          (json-resp 200 (cat "{\"device\":" (j/encode (stats-device st)) ",\"engine_up\":" (if (stats-up st) "true" "false")
+                              ",\"global\":" (rs/format-metrics-json (stats-telem st) uptime)
+                              ",\"models\":" (j/encode (json-models st names (map))) "}"))
+          (http/acr-http-response 200 (map "content-type" "text/plain; version=0.0.4; charset=utf-8")
+                                  (cat (rs/format-metrics-prom (stats-telem st) uptime) (prom-models st names))))))))
+
+;; Answers 405 with an Allow header.
+(def- method-not-allowed ((allow str)) -> map
+  (http/acr-http-response 405 (map "content-type" "application/json; charset=utf-8" "allow" allow)
+                          (err-body (cat "method not allowed; use " allow))))
+
+;; Routes /predict/<model> and /reload/<model> to a registered model.
+(def- route-model ((ctx Ctx) (method str) (name str) (body str) (reload bool)) -> map (!io !actors)
+  (let ((mi (get (ctx-models ctx) name)))
+    (cond
+      ((null mi) (json-resp 404 (err-body "unknown model")))
+      ((not (equal method "POST")) (method-not-allowed "POST"))
+      (reload (handle-reload ctx mi body))
+      (t (handle-predict ctx mi body)))))
+
+;; Top-level request router.
+(def- handle ((ctx Ctx) (req map)) -> map (!io !actors)
+  (let ((method (get req ':method))
+        (path (get req ':path))
+        (body (get req ':body)))
+    (cond
+      ((equal path "/health") (if (equal method "GET") (handle-health ctx) (method-not-allowed "GET")))
+      ((equal path "/metrics")
+       (if (equal method "GET") (handle-metrics ctx (map-get-or req ':query "")) (method-not-allowed "GET")))
+      ((s/starts-with path "/predict/") (route-model ctx method (sub path 9 (len path)) body nil))
+      ((s/starts-with path "/reload/") (route-model ctx method (sub path 8 (len path)) body t))
+      (t (json-resp 404 (err-body "not found"))))))
+
+;; ---------------------------------------------------------------------------
+;; Startup
+;; ---------------------------------------------------------------------------
+
+;; Declarative server CLI options.
+(def- serve-specs () -> (list any)
+  (list
+    (list "model" 'multi-str nil nil "Register model NAME=PATH (repeatable; the only paths the server ever loads)")
+    (list "port" 'int nil 8080 "TCP port (0 picks a free port; the bound address is printed as LISTENING host:port)")
+    (list "bind" 'str nil "loopback" "Listen address: loopback (127.0.0.1, default) or any (0.0.0.0, needs a nonzero --port)")
+    (list "backend" 'str nil "cpu" "Inference backend: cpu or cuda")
+    (list "threads" 'int nil 0 "CPU runtime worker threads (0 keeps the runtime default)")
+    (list "engine" 'str nil nil "Engine executable (default: aln_serve_engine next to this binary)")
+    (list "max-batch-rows" 'pos-int nil 64 "Most rows merged into one engine batch (and accepted per request)")
+    (list "max-batch-delay-ms" 'int nil 2 "Longest an idle engine waits for more rows after the oldest queued request")
+    (list "max-queue-rows" 'pos-int nil 1024 "Most rows queued per model before requests get 429")
+    (list "request-timeout-ms" 'pos-int nil 30000 "Predict deadline before 504 (expired queued requests are dropped)")
+    (list "reload-timeout-ms" 'pos-int nil 120000 "Reload deadline before 504")
+    (list "engine-timeout-ms" 'pos-int nil 60000 "Longest one engine batch may run before the engine is stopped")
+    (list "startup-timeout-ms" 'pos-int nil 300000 "Longest the engine may take to load the models and report READY")
+    (list "allow-remote-reload" 'flag nil nil "Keep POST /reload enabled with --bind any (it has no authentication)")
+    (list "max-body-bytes" 'pos-int nil 4194304 "Largest accepted request body")))
+
+;; Validates every NAME=PATH registration, returning nil or an error message.
+(def- check-model-specs ((specs (list str)) (seen (list str))) -> (? str)
+  (if (null specs)
+    nil
+    (let* ((sp (car specs))
+           (i (string-find sp "=" 0))
+           (name (if (fx> i 0) (sub sp 0 i) "")))
+      (cond
+        ((fx<= i 0) (cat "bad --model " sp " (expected NAME=PATH)"))
+        ((not (model-name-ok-p name)) (cat "bad model name " name " (1..64 of [A-Za-z0-9_.-], starting alphanumeric)"))
+        ((member name seen) (cat "duplicate model " name))
+        ((or (fx= (fx+ i 1) (len sp)) (not (no-ctl-p sp 0))) (cat "bad model path for " name))
+        (t (check-model-specs (cdr specs) (cons name seen)))))))
+
+;; Returns this process id from /proc/self/stat, or 0 when it is unavailable.
+(def- self-pid () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/stat")))))
+    (if (eq (at r 0) 'ok)
+      (let ((v (s/parse-int-strict (car (split-word (at r 1)))))) (if (and v (> v 0)) v 0))
+      0)))
+
+;; Picks the engine executable: --engine, else aln_serve_engine beside this executable (resolved through
+;; /proc/<pid>/exe, then argv[0] when it holds a slash).
+(def- engine-path ((opt (? str))) -> (? str) (!io !exec !fs-ro !try)
+  (let* ((pid (self-pid))
+         (self-exe (if (fx> pid 0) (sh/realpath-existing (cat "/proc/" (str pid) "/exe")) nil)))
+    (cond
+      ((not (null opt)) opt)
+      ((stringp self-exe) (sh/path-join (sh/dirname self-exe) "aln_serve_engine"))
+      (t (engine-path-argv0)))))
+
+;; Fallback engine location beside argv[0], or nil when argv[0] is a bare name.
+(def- engine-path-argv0 () -> (? str) !io
+  (cond
+    ((fx>= (string-find (car (sys-argv)) "/" 0) 0) (sh/path-join (sh/dirname (car (sys-argv))) "aln_serve_engine"))
+    (t nil)))
+
+;; Builds a validated ServeCfg from parsed options, returning (ok . cfg) or (err . msg).
+(def- build-cfg ((o (map str any))) -> (pair sym any) (!io !fs-ro !exec !try)
+  (let* ((models (map-get-or o "model" nil))
+         (port (get o "port"))
+         (bind (get o "bind"))
+         (e0 (engine-path (get o "engine")))
+         (engine (if (null e0) nil (sh/abs-path e0)))
+         (merr (check-model-specs models nil)))
+    (cond
+      ((null models) (cons 'err "at least one --model NAME=PATH is required"))
+      ((not (null merr)) (cons 'err merr))
+      ((fx> (len models) 64) (cons 'err "at most 64 models"))
+      ((or (fx< port 0) (fx> port 65535)) (cons 'err "--port must be 0..65535"))
+      ((not (member bind (list "loopback" "any"))) (cons 'err "--bind must be loopback or any"))
+      ((and (equal bind "any") (fx= port 0)) (cons 'err "--bind any needs a nonzero --port"))
+      ((not (member (get o "backend") (list "cpu" "cuda"))) (cons 'err "--backend must be cpu or cuda"))
+      ((fx< (get o "threads") 0) (cons 'err "--threads must be >= 0"))
+      ((fx> (get o "max-batch-rows") 65536) (cons 'err "--max-batch-rows must be 1..65536"))
+      ((fx> (get o "max-queue-rows") 1048576) (cons 'err "--max-queue-rows must be 1..1048576"))
+      ((or (fx< (get o "max-batch-delay-ms") 0) (fx>= (get o "max-batch-delay-ms") (get o "request-timeout-ms")))
+       (cons 'err "--max-batch-delay-ms must be >= 0 and below --request-timeout-ms"))
+      ((or (fx> (get o "request-timeout-ms") 3600000) (fx> (get o "reload-timeout-ms") 3600000)
+           (fx> (get o "engine-timeout-ms") 3600000) (fx> (get o "startup-timeout-ms") 3600000))
+       (cons 'err "timeouts must be at most 3600000 ms"))
+      ((or (null engine) (not (no-ctl-p engine 0)) (not (sh/exec-p engine)))
+       (cons 'err "engine executable not found (pass --engine PATH)"))
+      (t
+       (cons 'ok (make-servecfg port (equal bind "any") (get o "backend") (get o "threads") engine models
+                                (get o "max-batch-rows") (get o "max-batch-delay-ms") (get o "max-queue-rows")
+                                (get o "request-timeout-ms") (get o "reload-timeout-ms") (get o "engine-timeout-ms") (get o "startup-timeout-ms")
+                                (not (null (get o "allow-remote-reload"))) (get o "max-body-bytes")))))))
+
+;; Builds the engine argv; every element comes from validated startup configuration.
+(def- engine-argv ((cfg ServeCfg)) -> (list str)
+  (append (list (servecfg-engine cfg) "--device" (servecfg-device cfg) "--threads" (str (servecfg-threads cfg))
+                "--max-batch-rows" (str (servecfg-max-batch-rows cfg)))
+          (model-args (servecfg-models cfg) nil)))
+
+;; Expands each NAME=PATH registration into a --model argument pair.
+(def- model-args ((ms (list str)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (model-args (cdr ms) (cons (car ms) (cons "--model" acc)))))
+
+;; Parses the engine READY line into (ok . #(device model-json-list pid)) or (err . msg).
+(def- parse-ready ((line (? str))) -> (pair sym any)
+  (cond
+    ((null line) (cons 'err "engine exited during startup (is LD_LIBRARY_PATH set to the directory holding libalien_ml_rt.so?)"))
+    ((s/starts-with line "FATAL ") (cons 'err (sub line 6 (len line))))
+    ((not (s/starts-with line "READY ")) (cons 'err "engine sent an unexpected startup line"))
+    (t
+     (let ((d (j/decode (sub line 6 (len line)))))
+       (if (or (eq (car d) 'err) (null (j/jget-vec (cdr d) "models" nil)))
+         (cons 'err "engine sent a malformed READY line")
+         (cons 'ok (vec (j/jget-str (cdr d) "device" "") (j/jget-vec (cdr d) "models" nil) (j/jget-int (cdr d) "pid" 0))))))))
+
+;; Starts one batcher per model and returns the name -> ModelInfo registry.
+(def- start-batchers ((cfg ServeCfg) (ms any) (i i64) (engine pid) (stats pid) (acc (map str ModelInfo)))
+                     -> (map str ModelInfo) (!io !actors)
+  (if (fx>= i (len ms))
+    acc
+    (let* ((m (at ms i))
+           (name (j/jget-str m "name" ""))
+           (bc (make-batchcfg name (servecfg-max-batch-rows cfg) (fx* (servecfg-max-delay-ms cfg) 1000000)
+                              (servecfg-max-queue-rows cfg)
+                              (fx* (servecfg-request-timeout-ms cfg) 1000000) engine stats))
+           (b (spawn (lambda () (batcher-loop bc nil 0 nil 0)) nil)))
+      (start-batchers cfg ms (fx+ i 1) engine stats
+                      (put acc name (make-modelinfo name (j/jget-int m "input_dim" 0) (j/jget-int m "output_dim" 0) b))))))
+
+;; Returns the widest model input or output, which bounds the engine protocol line length.
+(def- widest ((ms any) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len ms))
+    acc
+    (let* ((m (at ms i))
+           (wi (j/jget-int m "input_dim" 0))
+           (wo (j/jget-int m "output_dim" 0))
+           (w (if (fx> wi wo) wi wo)))
+      (widest ms (fx+ i 1) (if (fx> w acc) w acc)))))
+
+;; Parks the main actor forever; the server runs until the process is signalled.
+(def- idle-forever () -> i64 !actors
+  (recv-match ((:after 3600000) (idle-forever))))
+
+;; Returns the parent pid field of /proc/<pid>/stat text (after the parenthesized command name), or -1.
+(def- stat-ppid ((st str)) -> i64
+  (let ((i (last-index-of st ")" (fx- (len st) 1))))
+    (if (fx< i 0)
+      -1
+      (let* ((rest (split-word (sub st (fx+ i 2) (len st))))
+             (v (s/parse-int-strict (car (split-word (cdr rest))))))
+        (if (and v (> v 0)) v -1)))))
+
+;; Index of the last occurrence of the one-byte string ch at or before i, or -1.
+(def- last-index-of ((s0 str) (ch str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s0 i) (byte ch 0)) i)
+    (t (last-index-of s0 ch (fx- i 1)))))
+
+;; Returns t when every byte of x is an ASCII digit and x is non-empty.
+(def- digits-p ((x str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len x)) (fx> (len x) 0))
+    ((let ((b (byte x i))) (and (fx>= b 48) (fx<= b 57))) (digits-p x (fx+ i 1)))
+    (t nil)))
+
+;; Collects the pids of this process's live children by scanning /proc/<pid>/stat parent fields.
+(def- child-pids ((self-id i64) (names (list any)) (acc (list i64))) -> (list i64) (!fs-ro !try)
+  (if (null names)
+    acc
+    (let ((n (car names)))
+      (if (and (stringp n) (digits-p n 0))
+        (let ((r (xa-try (lambda () (read-file (cat "/proc/" n "/stat"))))))
+          (child-pids self-id (cdr names)
+                      (if (and (eq (at r 0) 'ok) (fx= (stat-ppid (at r 1)) self-id)) (cons (s/parse-int-strict n) acc) acc)))
+        (child-pids self-id (cdr names) acc)))))
+
+;; Finds the pid of the engine just spawned: the one child of this process that did not exist before the spawn.
+;; Returns 0 when it cannot be determined (no /proc, or not exactly one new child).
+(def- new-child-pid ((self-id i64) (before (list i64))) -> i64 (!fs-ro !try)
+  (let* ((ls (xa-try (lambda () (sys-readdir "/proc"))))
+         (now (if (and (fx> self-id 0) (eq (at ls 0) 'ok)) (child-pids self-id (at ls 1) nil) nil))
+         (fresh (filter-new now before nil)))
+    (if (fx= (len fresh) 1) (car fresh) 0)))
+
+;; Keeps the pids of xs that are not in old.
+(def- filter-new ((xs (list i64)) (old (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) acc)
+    ((member (car xs) old) (filter-new (cdr xs) old acc))
+    (t (filter-new (cdr xs) old (cons (car xs) acc)))))
+
+;; Lists this process's current children (used before the spawn so the new child can be told apart).
+(def- current-children ((self-id i64)) -> (list i64) (!fs-ro !try)
+  (let ((ls (xa-try (lambda () (sys-readdir "/proc")))))
+    (if (and (fx> self-id 0) (eq (at ls 0) 'ok)) (child-pids self-id (at ls 1) nil) nil)))
+
+;; Reads the engine's first READY or FATAL line, logging and skipping up to max-stray-lines other lines.
+(def- read-startup ((h i64) (n i64)) -> (? str) (!io !exec !try)
+  (let* ((r (xa-try (lambda () (proc-read-line h))))
+         (line (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (cond
+      ((null line) nil)
+      ((or (s/starts-with line "READY ") (s/starts-with line "FATAL ")) line)
+      ((fx>= n (max-stray-lines)) nil)
+      (t
+       (print-err (cat "aln_serve_daemon: ignoring engine output: " (sub line 0 (if (fx> (len line) 200) 200 (len line)))))
+       (read-startup h (fx+ n 1))))))
+
+;; Waits for the startup line from a reader actor: the line, nil on EOF, or the symbol timeout after timeout-ms.
+(def- await-startup ((h i64) (timeout-ms i64)) -> any (!io !actors !exec !try)
+  (let ((me (self)))
+    (spawn (lambda () (send me (list 'aln-serve-startup (read-startup h 0)))) nil)
+    (recv-match
+      ((list 'aln-serve-startup line) line)
+      ((:after timeout-ms) 'timeout))))
+
+;; Stops and reaps an engine that will not be served: SIGKILL by its trusted pid, then proc-wait (bounded once
+;; the child is dead). Without a pid it only closes the engine's stdin, which a cooperative engine treats as EOF.
+(def- discard-engine ((h i64) (pid i64)) -> bool (!io !exec !try)
+  (if (fx> pid 0)
+    (progn (kill-engine pid) (xa-try (lambda () (proc-wait h))) t)
+    (progn (xa-try (lambda () (proc-write h nil))) nil)))
+
+;; Starts the actors and the HTTP listener once the engine reports READY; a failed bind discards the engine.
+(def- serve ((cfg ServeCfg) (h i64) (device str) (ms any) (epid i64)) -> i64 (!io !actors !exec !try)
+  (let* (((stats pid) (spawn (lambda () (stats-loop (make-stats (rs/telemetry-init 0) (map) t "" (net/acr-monotonic-ns) device))) nil))
+         ((watchdog pid) (spawn (lambda () (watchdog-loop epid stats)) nil))
+         (es (make-enginest h epid t 1 stats watchdog (servecfg-engine-timeout-ms cfg) (servecfg-reload-timeout-ms cfg)
+                            (fx* (servecfg-request-timeout-ms cfg) 1000000)))
+         ((engine pid) (spawn (lambda () (engine-loop es)) nil))
+         (models (start-batchers cfg ms 0 engine stats (map)))
+         (ctx (make-ctx cfg models engine stats))
+         (port (if (servecfg-bind-any cfg) (fx- 0 (servecfg-port cfg)) (servecfg-port cfg)))
+         (srv (http/acr-http-start port (lambda (req) (handle ctx req))
+                                   (map ':max-body-bytes (servecfg-max-body-bytes cfg) ':read-timeout-ms 30000))))
+    (if (null srv)
+      (progn
+        (print-err "aln_serve_daemon: cannot listen on the requested port")
+        (discard-engine h epid)
+        2)
+      (progn
+        (print (cat "LISTENING " (if (servecfg-bind-any cfg) "0.0.0.0" "127.0.0.1") ":" (str (http/acr-http-port srv))
+                    " device=" device " models=" (str (len ms))))
+        (idle-forever)))))
+
+;; Validates the engine's READY report (trusted pid, protocol line bound) and serves, discarding the engine on error.
+(def- check-ready ((cfg ServeCfg) (h i64) (epid i64) (line any)) -> i64 (!io !actors !exec !try)
+  (let ((ready (cond
+                 ((eq line 'timeout) (cons 'err "engine did not report READY within --startup-timeout-ms"))
+                 (t (parse-ready line)))))
+    (cond
+      ((eq (car ready) 'err)
+       (print-err (cat "aln_serve_daemon: " (str (cdr ready))))
+       (discard-engine h epid)
+       2)
+      ((not (fx= (at (cdr ready) 2) epid))
+       (print-err "aln_serve_daemon: engine pid does not match the spawned child (wrapper engines must exec)")
+       (discard-engine h epid)
+       2)
+      ((fx> (fx* (fx* (servecfg-max-batch-rows cfg) (widest (at (cdr ready) 1) 0 0)) (value-text-bytes)) (max-line-bytes))
+       (print-err "aln_serve_daemon: --max-batch-rows times the widest model input or output is too large")
+       (discard-engine h epid)
+       2)
+      (t (serve cfg h (at (cdr ready) 0) (at (cdr ready) 1) epid)))))
+
+;; Spawns the engine, records its pid from /proc before it loads anything (refusing to start without one), waits a
+;; bounded time for READY and serves.
+(def- run-server ((cfg ServeCfg)) -> i64 (!io !actors !exec !try !fs-ro)
+  (let* ((me-pid (self-pid))
+         (before (current-children me-pid))
+         (sp (xa-try (lambda () (proc-spawn (engine-argv cfg))))))
+    (if (not (eq (at sp 0) 'ok))
+      (progn (print-err (cat "aln_serve_daemon: cannot start engine: " (str (at sp 1)))) 2)
+      (let* ((h (at sp 1))
+             (epid (new-child-pid me-pid before)))
+        (if (fx<= epid 0)
+          (progn
+            (print-err "aln_serve_daemon: cannot determine the engine pid from /proc; refusing to start")
+            (discard-engine h 0)
+            2)
+          (check-ready cfg h epid (await-startup h (servecfg-startup-timeout-ms cfg))))))))
+
+;; Parses server options and runs the server; returns 2 on a usage error.
+(def- server-main ((args (list str))) -> i64 (!io !actors !exec !try !fs-ro)
+  (let ((parsed (cli/parse-args args (serve-specs))))
+    (cond
+      ((not (cli/ok-p parsed)) (progn (print-err (cat "aln_serve_daemon: " (str (cdr parsed)))) 2))
+      ((get (cdr parsed) "help")
+       (progn
+         (print (cli/format-usage "aln_serve_daemon" "Serve registered models over loopback HTTP with dynamic batching (client: see `aln_serve_daemon client --help`)." (serve-specs)))
+         0))
+      (t
+       (let ((c (build-cfg (cdr parsed))))
+         (if (eq (car c) 'err)
+           (progn (print-err (cat "aln_serve_daemon: " (str (cdr c)))) 2)
+           (run-server (cdr c))))))))
+
+;; ---------------------------------------------------------------------------
+;; Client subcommand (dependency-free smoke and scripting client)
+;; ---------------------------------------------------------------------------
+
+;; Declarative client CLI options.
+(def- client-specs () -> (list any)
+  (list
+    (list "host" 'str nil "127.0.0.1" "Server IPv4 address")
+    (list "port" 'pos-int nil 8080 "Server port")
+    (list "method" 'str nil "GET" "HTTP method")
+    (list "path" 'str nil "/health" "Request path")
+    (list "body" 'str nil "" "Request body (sent as application/json)")
+    (list "concurrency" 'pos-int nil 1 "Send this many identical requests at once")
+    (list "timeout-ms" 'pos-int nil 30000 "Per-request timeout")))
+
+;; Performs one request and reports (list 'client-done i status body) to parent (status 0 on failure).
+(def- client-one ((o (map str any)) (i i64) (parent pid)) -> bool (!io !actors)
+  (let ((r (http/acr-http-request (get o "host") (get o "port") (get o "method") (get o "path")
+                                  (map "content-type" "application/json") (get o "body") (get o "timeout-ms"))))
+    (if-match (record (:status st) (:body b) &open) r
+      (send parent (list 'client-done i st b))
+      (send parent (list 'client-done i 0 "")))
+    t))
+
+;; Collects n client results into a map from index to (status . body), waiting at most wait-ms for each.
+(def- client-collect ((n i64) (wait-ms i64) (acc (map i64 any))) -> (map i64 any) !actors
+  (if (fx<= n 0)
+    acc
+    (recv-match
+      ((list 'client-done i st b) (client-collect (fx- n 1) wait-ms (put acc i (cons st b))))
+      ((:after wait-ms) acc))))
+
+;; Prints results in request order as `STATUS <code>` followed by the body; returns 1 if any request failed.
+(def- client-print ((res (map i64 any)) (i i64) (n i64) (rc i64)) -> i64 !io
+  (if (fx>= i n)
+    rc
+    (let ((r (map-get-or res i (cons 0 ""))))
+      (print (cat "STATUS " (str (car r))))
+      (print (cdr r))
+      (client-print res (fx+ i 1) n (if (fx= (car r) 0) 1 rc)))))
+
+;; Spawns n concurrent requests from index i.
+(def- client-spawn ((o (map str any)) (i i64) (n i64) (me pid)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn (spawn (lambda () (client-one o i me)) nil) (client-spawn o (fx+ i 1) n me))))
+
+;; Runs the client subcommand.
+(def- client-main ((args (list str))) -> i64 (!io !actors)
+  (let ((parsed (cli/parse-args args (client-specs))))
+    (cond
+      ((not (cli/ok-p parsed)) (progn (print-err (cat "aln_serve_daemon client: " (str (cdr parsed)))) 2))
+      ((get (cdr parsed) "help")
+       (progn (print (cli/format-usage "aln_serve_daemon client" "Send HTTP requests and print each status and body." (client-specs))) 0))
+      (t
+       (let ((o (cdr parsed))
+             (n (get (cdr parsed) "concurrency")))
+         (client-spawn o 0 n (self))
+         (client-print (client-collect n (fx+ (get o "timeout-ms") 5000) (map)) 0 n 0))))))
+
+;; Entry point: `client ...` runs the client, anything else runs the server.
+(def xa-cli-main () -> i64 (!io !actors !exec !try !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (and (not (null args)) (equal (car args) "client"))
+      (client-main (cdr args))
+      (server-main args))))

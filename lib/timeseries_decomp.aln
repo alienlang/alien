@@ -1,0 +1,216 @@
+;;; Classical and robust seasonal-trend decomposition over finite, equally spaced observations.
+(module timeseries_decomp
+  (import result :as res)
+  (import timeseries_core :as core)
+  (import stats_num :as num)
+  (import stats_sample :as sample)
+  (export Decomposition decomposition-seasonal decomposition-trend decomposition-residual
+    ts-classical-decompose ts-stl-decompose)
+
+  ;; Stores aligned additive components (trend + seasonal + residual reconstructs the input).
+  (struct Decomposition (seasonal f64-vec) (trend f64-vec) (residual f64-vec))
+
+  ;; Computes the centered moving average, interpolating half-sample centers for an even period.
+  (def- center-value ((ma f64-vec) (p i64) (i i64)) -> f64
+    (let* ((j (fx- i (fx/ p 2))) (x (f64-vec-ref ma j)))
+      (if (fx= (fxmod p 2) 0) (f64+ x (f64* 0.5 (f64- (f64-vec-ref ma (fx+ j 1)) x))) x)))
+
+  ;; Extends the nearest two interior centers linearly to avoid missing endpoints.
+  (def- centered-loop ((ma f64-vec) (p i64) (lo i64) (hi i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let ((v (cond
+                 ((fx< i lo) (let ((y (center-value ma p lo)))
+                               (f64+ y (f64* (f64 (fx- i lo)) (f64- (center-value ma p (fx+ lo 1)) y)))))
+                 ((fx> i hi) (let ((y (center-value ma p hi)))
+                               (f64+ y (f64* (f64 (fx- i hi)) (f64- y (center-value ma p (fx- hi 1)))))))
+                 (t (center-value ma p i)))))
+        (centered-loop ma p lo hi (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Centers a width-p moving average and returns a full-length trend.
+  (def- low-pass ((x f64-vec) (p i64) (lim core/TsLimits)) -> (res/Result f64-vec str)
+    (match (core/ts-rolling-mean x p lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ma) (let* ((n (f64-vec-len x)) (off (fx/ p 2)))
+                     (res/Ok (centered-loop ma p off (fx- (fx- n off) 1) 0 (f64-vec-make n 0.0)))))))
+
+  ;; Subtracts two aligned vectors without mutating either component.
+  (def- subtract ((x f64-vec) (y f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (subtract x y (fx+ i 1) (f64-vec-set out i (f64- (f64-vec-ref x i) (f64-vec-ref y i))))))
+
+  ;; Allocates one residual vector in the validated input shape.
+  (def- minus ((x f64-vec) (y f64-vec)) -> f64-vec
+    (subtract x y 0 (f64-vec-make (f64-vec-len x) 0.0)))
+
+  ;; Averages a single phase's detrended values without summing observations on the original scale.
+  (def- phase-mean ((x f64-vec) (p i64) (i i64) (k i64) (mu f64)) -> f64
+    (if (fx>= i (f64-vec-len x)) mu
+      (phase-mean x p (fx+ i p) (fx+ k 1) (f64+ mu (f64/ (f64- (f64-vec-ref x i) mu) (f64 k))))))
+
+  ;; Constructs the one-period seasonal profile for the classical decomposition.
+  (def- phase-profile ((x f64-vec) (p i64) (phase i64) (out !f64-vec)) -> f64-vec
+    (if (fx= phase p) out
+      (phase-profile x p (fx+ phase 1) (f64-vec-set out phase (phase-mean x p phase 1 0.0)))))
+
+  ;; Tiles a centered phase profile to the input length.
+  (def- tile ((profile f64-vec) (mu f64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (tile profile mu (fx+ i 1) (if (fx= (fx+ j 1) (f64-vec-len profile)) 0 (fx+ j 1))
+        (f64-vec-set out i (f64- (f64-vec-ref profile j) mu)))))
+
+  ;; Rejects insufficient cycles and bounds live temporary/output lanes before the first allocation.
+  (def- valid? ((x f64-vec) (p i64) (lim core/TsLimits)) -> bool
+    (let ((n (f64-vec-len x)))
+      (and (fx>= p 2) (fx<= p (fx/ n 2)) (core/limits? lim)
+        (core/fits? n 8 (core/tslimits-max-elems lim)) (core/series? x lim))))
+
+  ;; Certifies finite components before returning them to the caller.
+  (def- checked ((s f64-vec) (tr f64-vec) (r f64-vec)) -> (res/Result Decomposition str)
+    (if (and (num/finite-vector? s) (num/finite-vector? tr) (num/finite-vector? r))
+      (res/Ok (make-decomposition s tr r)) (res/Err "decompose: numerical overflow")))
+
+  ;; Computes centered classical trend and a mean-zero repeated seasonal profile.
+  (def ts-classical-decompose ((x f64-vec) (p i64) (lim core/TsLimits)) -> (res/Result Decomposition str)
+    (if (not (and (valid? x p lim) (fx<= (f64-vec-len x) (core/tslimits-max-work lim))))
+      (res/Err "classical-decompose: invalid series, period, or workspace")
+      (match (low-pass x p lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tr)
+         (let* ((d (minus x tr)) (profile (phase-profile d p 0 (f64-vec-make p 0.0)))
+                (s (tile profile (phase-mean profile 1 0 1 0.0) 0 0 (f64-vec-make (f64-vec-len x) 0.0))))
+           (checked s tr (minus d s)))))))
+
+  ;; Exact |x| (signed zeros and NaN pass through as with num/abs's negating branch), as a select.
+  (defmacro absf (x) `(let* ((x# ,x) (n# (f64- 0.0 x#))) (if (f64> n# x#) n# x#)))
+
+  ;; Finishes a weighted local linear fit from its moments: the line at the target when the design is well
+  ;; conditioned, else the weighted mean; if every robust weight vanished, retries once without the target, anchored
+  ;; at a neighbor so an outlier cannot seed the estimate; else the anchor itself.
+  (def- fit ((x f64-vec) (phase i64) (step i64) (at i64) (lo i64) (end i64) (radius f64) (fallback bool) (y0 f64)
+             (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+    (let ((det (f64- (f64* s sxx) (f64* sx sx))))
+      (cond
+        ((f64> det (f64* 1e-14 (f64* s sxx))) (f64+ y0 (f64/ (f64- (f64* sxx sy) (f64* sx sxy)) det)))
+        ((f64> s 0.0) (f64+ y0 (f64/ sy s)))
+        ((and (f64= s 0.0) (not fallback) (fx> (fx- end lo) 1))
+         (let* ((near (if (fx= lo at) (fx+ lo 1) lo)) (anchor (f64-vec-ref x (fx+ phase (fx* near step)))))
+           (retry x phase step at lo lo end radius (f64 (fx- lo at)) anchor 0.0 0.0 0.0 0.0 0.0)))
+        (t y0))))
+
+  ;; Accumulates the tricube-weighted least-squares moments of neighbors [j, end) (lanes phase + step j; dj = j - at
+  ;; as an exact f64) about y0, in order: u = dj / radius, tri = 1 - |u|^3, w = rw tri^3, y = x - y0 (0 when w = 0).
+  ;; Indices are affine in j, so -O2 versions the loop.
+  (def- regress ((x f64-vec) (rw f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64) (end i64) (radius f64)
+                 (dj f64) (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+    (if (fx>= j end) (fit x phase step at lo end radius nil y0 s sx sy sxx sxy)
+      (let* ((i (fx+ phase (fx* step j))) (u (f64/ dj radius)) (a (absf u)) (tri (f64- 1.0 (f64* a (f64* a a))))
+             (w (f64* (f64-vec-ref rw i) (f64* tri (f64* tri tri)))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
+        (regress x rw phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 (f64+ s w) (f64+ sx (f64* w u))
+          (f64+ sy (f64* w y)) (f64+ sxx (f64* w (f64* u u))) (f64+ sxy (f64* w (f64* u y)))))))
+
+  ;; The retry of regress with unit robust weights that skips the target itself.
+  (def- retry ((x f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64) (end i64) (radius f64) (dj f64) (y0 f64)
+               (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+    (cond
+      ((fx>= j end) (fit x phase step at lo end radius t y0 s sx sy sxx sxy))
+      ((fx= j at) (retry x phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 s sx sy sxx sxy))
+      (t
+       (let* ((i (fx+ phase (fx* step j))) (u (f64/ dj radius)) (a (absf u)) (tri (f64- 1.0 (f64* a (f64* a a))))
+              (w (f64* 1.0 (f64* tri (f64* tri tri)))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
+         (retry x phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 (f64+ s w) (f64+ sx (f64* w u))
+           (f64+ sy (f64* w y)) (f64+ sxx (f64* w (f64* u u))) (f64+ sxy (f64* w (f64* u y))))))))
+
+  ;; regress with the offsets u = d / radius and kernels (1 - |u|^3)^3 read from tables built by offsets and kernels
+  ;; (lane j + off for neighbor j): the same values, so the same moments in the same order.
+  (def- regress-tab ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64)
+                     (end i64) (off i64) (radius f64) (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+    (if (fx>= j end) (fit x phase step at lo end radius nil y0 s sx sy sxx sxy)
+      (let* ((i (fx+ phase (fx* step j))) (k (fx+ j off)) (u (f64-vec-ref ut k))
+             (w (f64* (f64-vec-ref rw i) (f64-vec-ref kt k))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
+        (regress-tab x rw ut kt phase step at lo (fx+ j 1) end off radius y0 (f64+ s w) (f64+ sx (f64* w u))
+          (f64+ sy (f64* w y)) (f64+ sxx (f64* w (f64* u u))) (f64+ sxy (f64* w (f64* u y)))))))
+
+  ;; Lane k holds the tricube offset (k - (r - 1)) / r, as regress divides it.
+  (def- offsets ((out !f64-vec) (k i64) (r i64)) -> f64-vec
+    (if (fx>= k (f64-vec-len out)) out
+      (offsets (f64-vec-set out k (f64/ (f64 (fx- k (fx- r 1))) (f64 r))) (fx+ k 1) r)))
+
+  ;; Lane k holds the tricube kernel (1 - |u|^3)^3 of offset lane k, as regress multiplies it.
+  (def- kernels ((out !f64-vec) (ut f64-vec) (k i64)) -> f64-vec
+    (if (fx>= k (f64-vec-len out)) out
+      (let* ((a (absf (f64-vec-ref ut k))) (tri (f64- 1.0 (f64* a (f64* a a)))))
+        (kernels (f64-vec-set out k (f64* tri (f64* tri tri))) ut (fx+ k 1)))))
+
+  ;; Fits target at of a phase subseries with count points from its w nearest contiguous neighbors; a target whose
+  ;; radius is r0 (every interior target) reads its kernel from the tables.
+  (def- loess-point ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (phase i64) (step i64) (at i64) (w i64)
+                     (count i64)) -> f64
+    (let* ((left (fx- at (fx/ w 2))) (maxlo (fx- count w)) (lo (cond ((fx< left 0) 0) ((fx> left maxlo) maxlo) (t left)))
+           (end (fx+ lo w)) (da (fx- at lo)) (db (fx- (fx- end 1) at)) (rad (fx+ 1 (if (fx> da db) da db)))
+           (radius (f64 rad)) (y0 (f64-vec-ref x (fx+ phase (fx* at step)))))
+      (if (fx= rad r0)
+        (regress-tab x rw ut kt phase step at lo lo end (fx- (fx- r0 1) at) radius y0 0.0 0.0 0.0 0.0 0.0)
+        (regress x rw phase step at lo lo end radius (f64 (fx- lo at)) y0 0.0 0.0 0.0 0.0 0.0))))
+
+  ;; Smooths targets at.. of one phase subseries (count points, windows of w) into lanes phase + at step of out.
+  (def- loess-phase ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (phase i64) (step i64) (w i64) (count i64)
+                     (at i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= at count) out
+      (loess-phase x rw ut kt r0 phase step w count (fx+ at 1)
+        (f64-vec-set out (fx+ phase (fx* at step)) (loess-point x rw ut kt r0 phase step at w count)))))
+
+  ;; Smooths every phase-local or adjacent-time neighborhood with a local linear fit, one phase subseries at a time
+  ;; (each target is fit independently, so the order of targets does not change any value).
+  (def- loess ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (step i64) (span i64) (phase i64) (out !f64-vec))
+    -> f64-vec
+    (if (fx>= phase (if (fx< step (f64-vec-len x)) step (f64-vec-len x))) out
+      (let* ((count (fx+ 1 (fx/ (fx- (fx- (f64-vec-len x) 1) phase) step))) (w (if (fx< span count) span count)))
+        (loess x rw ut kt r0 step span (fx+ phase 1) (loess-phase x rw ut kt r0 phase step w count 0 out)))))
+
+  ;; Runs loess with kernel tables for the interior radius r0 = 1 + span / 2 (at most 4095 lanes, O(1) scratch;
+  ;; wider spans compute every kernel directly).
+  (def- smooth ((x f64-vec) (rw f64-vec) (step i64) (span i64) (n i64)) -> f64-vec
+    (let* ((r0 (fx+ 1 (fx/ span 2))) (m (fx- (fx* 2 r0) 1)) (small (fx<= m 4095)) (ut (offsets (f64-vec-make (if small m 0) 0.0) 0 r0)))
+      (loess x rw ut (kernels (f64-vec-make (if small m 0) 0.0) ut 0) (if small r0 -1) step span 0 (f64-vec-make n 0.0))))
+
+  ;; Evaluates absolute residuals or their Tukey bisquare weights.
+  (def- weight-loop ((r f64-vec) (i i64) (scale f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((a (num/abs (f64-vec-ref r i)))
+             (w (cond ((f64= scale 0.0) a) ((not (f64< a scale)) 0.0)
+                   (t (num/square (f64- 1.0 (num/square (f64/ a scale))))))))
+        (weight-loop r (fx+ i 1) scale (f64-vec-set out i w)))))
+
+  ;; Alternates phase-local and trend LOESS. A centered period smoother removes seasonal low frequencies.
+  (def- stl ((x f64-vec) (p i64) (season-span i64) (trend-span i64) (outer i64) (n i64) (floor f64)
+              (lim core/TsLimits) (trend f64-vec) (rw f64-vec)) -> (res/Result Decomposition str)
+    (let* ((d (minus x trend)) (raw (smooth d rw p season-span n)))
+      (match (low-pass raw p lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok base)
+         (let* ((s (minus raw base)) (adj (minus x s)) (tr (smooth adj rw 1 trend-span n))
+                (r (minus adj tr)))
+           (if (fx= outer 0) (checked s tr r)
+             (match (sample/median (weight-loop r 0 0.0 (f64-vec-make n 0.0)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok m)
+                (let ((scale (num/max-f floor (f64* 6.0 m))))
+                  (if (not (num/finite? scale)) (res/Err "stl: non-finite robust scale")
+                    (stl x p season-span trend-span (fx- outer 1) n floor lim tr
+                      (weight-loop r 0 scale (f64-vec-make n 0.0)))))))))))))
+
+  ;; Runs additive STL-style loess decomposition with optional robust bisquare reweighting.
+  (def ts-stl-decompose ((x f64-vec) (p i64) (season-span i64) (trend-span i64) (robust-iterations i64)
+                         (lim core/TsLimits)) -> (res/Result Decomposition str)
+    (let ((n (f64-vec-len x)))
+      (if (not (and (valid? x p lim) (fx>= season-span 2) (fx<= season-span n) (fx>= trend-span 2) (fx<= trend-span n)
+                 (fx>= robust-iterations 0) (fx<= robust-iterations 8)
+                 (core/fits? n
+                   (fx+ (fx* (fx+ (fx* 2 robust-iterations) 1) (fx+ season-span trend-span)) (fx* (fx+ robust-iterations 1) 12))
+                   (core/tslimits-max-work lim))))
+        (res/Err "stl: invalid spans, period, sample, or workspace")
+        (match (low-pass x p lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tr)
+           (stl x p season-span trend-span robust-iterations n
+             (num/max-f 1e-300 (f64* 1e-14 (num/max-abs x))) lim tr (f64-vec-make n 1.0))))))))

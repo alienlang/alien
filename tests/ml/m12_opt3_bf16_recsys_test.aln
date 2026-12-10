@@ -1,0 +1,478 @@
+;;; tests/ml/m12_opt3_bf16_recsys_test.aln -- Regression, edge-case, and parity tests for
+;;; ML-OPT3 optimizations in rt_cpu_bf16.h, rt_featprep_ops.h, and rt_interact_ops.h.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_opt3_bf16_recsys_test.aln --run main
+;;; Optional env vars:
+;;;   ALIEN_ML_RT_BIN        : native AVX-512/BF16 daemon binary
+;;;   ALIEN_OPT3_SCALAR_BIN  : optional -mno-avx512f scalar daemon for SIMD vs scalar parity
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.tbe_rt :as tbrt)
+(import ml.runtime :as rt)
+
+;; Unwraps (ok . val) or aborts with a clear diagnostic.
+(def- ok! ((where str) (r (pair sym any))) -> any
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "FAIL in " where ": " (format-sexp r)))))
+
+;; Asserts expected equals actual structurally.
+(def- assert-eq ((where str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "FAIL in " where ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts condition is true.
+(def- assert-true ((where str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "FAIL (expected true): " where))))
+
+;; Returns absolute value of an f64.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts a list of i64 values into an i64-vec.
+(def- list->i64v-loop ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+  (if (null xs) v
+    (let (((v1 !i64-vec) (put v i (car xs))))
+      (list->i64v-loop (cdr xs) v1 (fx+ i 1)))))
+
+;; Builds an immutable i64-vec from a list of fixnums.
+(def- list->i64v ((xs (list i64))) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make (len xs) 0)))
+    (list->i64v-loop xs v 0)))
+
+;; Creates a temporary wrapper script setting ALIEN_ML_THREADS for a daemon binary.
+(def- make-thread-wrapper! ((tmpdir str) (tag str) (rt-bin str) (nt i64)) -> str (!io !fs !exec)
+  (let* ((p (sh/path-join tmpdir (cat tag "_t" (str nt) ".sh")))
+         (quoted (cat "'" (strx/replace-all rt-bin "'" "'\"'\"'") "'"))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\nexec " quoted " \"$@\"\n"))
+         (_w (write-file p body))
+         (ch (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
+    (if (fx= (at ch 0) 0) p (error (cat "chmod failed: " (at ch 2))))))
+
+;; Generates n deterministic pseudo-random floats in [-amp, amp] as an f32-vec.
+(def- gen-f32-loop ((i i64) (n i64) (seed i64) (amp f64) (v !f32-vec)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (u (f64- (f64/ (f64 (fxand s1 65535)) 32768.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u amp))))
+      (gen-f32-loop (fx+ i 1) n s1 amp v1))))
+
+;; Allocates and fills an f32-vec with deterministic values.
+(def- gen-f32 ((n i64) (seed i64) (amp f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (gen-f32-loop 0 n seed amp v)))
+
+;; Generates n deterministic integer values in [-16, 16] as a list of f64 for exact BF16 dots.
+(def- gen-int-f64-loop ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (q (fx- (fxmod (fxand s1 65535) 17) 8)))
+      (gen-int-f64-loop (fx+ i 1) n s1 (cons (f64 q) acc)))))
+
+;; Builds a list of small exact BF16 integers for exact dot-product checks.
+(def- gen-int-f64 ((n i64) (seed i64)) -> (list f64)
+  (gen-int-f64-loop 0 n seed nil))
+
+;; Generates n deterministic i64 IDs spanning full signed range.
+(def- gen-i64-loop ((i i64) (n i64) (seed i64) (v !i64-vec)) -> !i64-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (x (fx- (fx* s1 2654435761) (fx* i 97)))
+           ((v1 !i64-vec) (put v i x)))
+      (gen-i64-loop (fx+ i 1) n s1 v1))))
+
+;; Builds an i64-vec of n deterministic IDs.
+(def- gen-i64 ((n i64) (seed i64)) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make n 0)))
+    (gen-i64-loop 0 n seed v)))
+
+;; Checks max abs diff between two f32-vecs is within tol.
+(def- check-f32-close-loop ((where str) (a f32-vec) (b f32-vec) (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let ((d (f64-abs (f64- (at a i) (at b i)))))
+      (if (and (num/f64-finite-p d) (not (f64> d tol)))
+        (check-f32-close-loop where a b (fx+ i 1) n tol)
+        (error (cat "FAIL in " where " at idx=" (str i) ": a=" (str (at a i))
+                    " b=" (str (at b i)) " diff=" (str d)))))))
+
+;; Verifies equal length and elementwise absolute difference <= tol on f32-vecs.
+(def- check-f32-close ((where str) (a f32-vec) (b f32-vec) (tol f64)) -> bool
+  (if (not (fx= (len a) (len b)))
+    (error (cat "FAIL in " where ": len mismatch"))
+    (check-f32-close-loop where a b 0 (len a) tol)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: rt_interact_ops.h FWD & BWD odd tails, empty, non-finite, 1T==8T, SIMD==scalar
+;; ---------------------------------------------------------------------------
+
+;; Runs INTERACT_DOT_FWD + INTERACT_DOT_BWD on one session and returns raw (fwd-bytes . bwd-bytes).
+(def- run-interact-raw! ((sess rt/RtSession) (dense f32-vec) (sparse f32-vec)
+                         (dout f32-vec) (b i64) (t-cnt i64) (d i64)) -> (pair str str) (!io !fs !fs-ro !net !try)
+  (ok! "interact epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((hd (ok! "up d" (rt/rt-upload-f32 sess dense)))
+               (hs (ok! "up s" (rt/rt-upload-f32 sess sparse)))
+               (hdo (ok! "up do" (rt/rt-upload-f32 sess dout)))
+               (hf (ok! "ifwd" (tbrt/interact-dot-fwd! sess hd hs b t-cnt d)))
+               (hb (ok! "ibwd" (tbrt/interact-dot-bwd! sess hdo hd hs b t-cnt d)))
+               (bf (ok! "dl f" (rt/rt-download-bytes sess hf)))
+               (bb (ok! "dl b" (rt/rt-download-bytes sess hb))))
+          (cons bf bb))) nil)))
+
+;; Checks bit-exact FWD+BWD parity across s1 (1T), s8 (8T), and optional scalar daemon.
+(def- check-interact-shape! ((s1 rt/RtSession) (s8 rt/RtSession) (ssc any)
+                             (b i64) (t-cnt i64) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
+         (od (fx+ d p))
+         (dense (gen-f32 (fx* b d) (fx+ 11 d) 1.5))
+         (sparse (gen-f32 (fx* b (fx* t-cnt d)) (fx+ 37 t-cnt) 1.0))
+         (dout (gen-f32 (fx* b od) (fx+ 73 (fx+ t-cnt d)) 1.0))
+         (r1 (run-interact-raw! s1 dense sparse dout b t-cnt d))
+         (r8 (run-interact-raw! s8 dense sparse dout b t-cnt d))
+         (tag (cat "interact B=" (str b) " T=" (str t-cnt) " D=" (str d))))
+    (assert-eq (cat tag " FWD 1T==8T") (car r1) (car r8))
+    (assert-eq (cat tag " BWD 1T==8T") (cdr r1) (cdr r8))
+    (if (not (null ssc))
+      (let ((rs (run-interact-raw! ssc dense sparse dout b t-cnt d)))
+        (assert-eq (cat tag " FWD SIMD==scalar") (car r1) (car rs))
+        (assert-eq (cat tag " BWD SIMD==scalar") (cdr r1) (cdr rs)))
+      t)))
+
+;; Exercises odd D/T shapes, T=0/B=0/D=0 boundaries, and non-finite propagation in INTERACT.
+(def- test-interact-gate! ((s1 rt/RtSession) (s8 rt/RtSession) (ssc any)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 1] INTERACT_DOT_FWD/BWD odd tails, empty shapes, non-finite, 1T==8T, SIMD==scalar...")
+  (check-interact-shape! s1 s8 ssc 0 4 16)
+  (check-interact-shape! s1 s8 ssc 5 0 17)
+  (check-interact-shape! s1 s8 ssc 5 4 0)
+  (check-interact-shape! s1 s8 ssc 5 1 1)
+  (check-interact-shape! s1 s8 ssc 5 3 7)
+  (check-interact-shape! s1 s8 ssc 5 4 15)
+  (check-interact-shape! s1 s8 ssc 5 5 17)
+  (check-interact-shape! s1 s8 ssc 5 7 31)
+  (check-interact-shape! s1 s8 ssc 5 8 33)
+  (check-interact-shape! s1 s8 ssc 5 26 63)
+  (check-interact-shape! s1 s8 ssc 5 26 64)
+  (check-interact-shape! s1 s8 ssc 5 26 65)
+  (check-interact-shape! s1 s8 ssc 5 26 77)
+  (check-interact-shape! s1 s8 ssc 5 26 128)
+  (check-interact-shape! s1 s8 ssc 5 26 129)
+  (check-interact-shape! s1 s8 ssc 5 26 256)
+  (check-interact-shape! s1 s8 ssc 5 26 272)
+  (check-interact-shape! s1 s8 ssc 4 65 35)
+  ;; Non-finite isolation across batches: batch 0 finite, batch 1 has NaN/Inf.
+  (let* ((d (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0
+                                     (num/f64-nan) (num/f64-inf) -0.0 1.0 2.0 3.0 4.0 5.0)))
+         (sp (gen-f32 64 99 0.5))
+         (do-v (gen-f32 36 101 0.5))
+         (r1 (run-interact-raw! s1 d sp do-v 2 4 8))
+         (r8 (run-interact-raw! s8 d sp do-v 2 4 8)))
+    (assert-eq "interact nonfinite FWD 1T==8T" (car r1) (car r8))
+    (assert-eq "interact nonfinite BWD 1T==8T" (cdr r1) (cdr r8)))
+  (print "  [OK] Gate 1 passed")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: rt_featprep_ops.h SIMD/parallel paths, empty bytes, odd buckets, 1T==8T, SIMD==scalar
+;; ---------------------------------------------------------------------------
+
+;; Runs a full featprep edge-case battery on one session and returns raw byte outputs.
+(def- run-featprep-battery! ((sess rt/RtSession) (n i64) (dcols (list f32-vec))
+                             (cfg f64-vec) (ids-a i64-vec) (ids-b i64-vec) (ids-c i64-vec)
+                             (jvals i64-vec) (joffs i64-vec)) -> (list str) (!io !fs !fs-ro !net !try)
+  (ok! "fp epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((seed (cons 42 0))
+               ;; All-empty strings regression (0-byte u8 buffer, 4 empty rows)
+               (e-off (ok! "e-off" (rt/rt-upload-i64 sess (list->i64v (list 0 0 0 0 0)))))
+               (e-byt (ok! "e-byt" (rt/rt-upload-bytes sess 'u8 0 "")))
+               (hb-m32 (ok! "hb-m32" (prep/hash-bytes! sess 'murmur32 seed e-off e-byt)))
+               (hb-m128 (ok! "hb-m128" (prep/hash-bytes! sess 'murmur128 seed e-off e-byt)))
+               (hb-xxh (ok! "hb-xxh" (prep/hash-bytes! sess 'xxh64 seed e-off e-byt)))
+               (hbk-empty (ok! "hbk-empty" (prep/hash-bucket! sess 'xxh64 seed 997 e-off e-byt)))
+               ;; Dense transform (13 cols, log+norm, >4096 rows -> multi-thread + AVX512 DBLK=64 + tail)
+               (hcfg (ok! "hcfg" (rt/rt-upload-f64 sess cfg)))
+               (hdcols (upload-f32-list! sess dcols nil))
+               (hdt (ok! "hdt" (prep/dense-transform! sess hcfg hdcols)))
+               ;; Hash bucket odd & pow2, hashed cross arity 2 & 3
+               (ha (ok! "ha" (rt/rt-upload-i64 sess ids-a)))
+               (hb (ok! "hb" (rt/rt-upload-i64 sess ids-b)))
+               (hc (ok! "hc" (rt/rt-upload-i64 sess ids-c)))
+               (hm128-odd (ok! "hm128-odd" (prep/hash-bucket! sess 'murmur128 seed 1000003 ha nil)))
+               (hxxh-odd (ok! "hxxh-odd" (prep/hash-bucket! sess 'xxh64 seed 997 ha nil)))
+               (hxxh-big (ok! "hxxh-big" (prep/hash-bucket! sess 'xxh64 seed 4294967311 ha nil)))
+               (hcr2 (ok! "hcr2" (prep/hashed-cross! sess seed 1000003 (list ha hb))))
+               (hcr3 (ok! "hcr3" (prep/hashed-cross! sess seed 997 (list ha hb hc))))
+               (hcr2-p2 (ok! "hcr2-p2" (prep/hashed-cross! sess seed 1024 (list ha hb))))
+               ;; Vocab build + remap (N > 4096 -> AVX-512 prefetch + odd OOV bucket 17)
+               (hvids (ok! "hvids" (rt/rt-arange sess 'i64 1024)))
+               (hvtab (ok! "hvtab" (prep/vocab-build! sess hvids nil 1)))
+               (hvr (ok! "hvr" (prep/vocab-remap! sess ha hvtab 17 seed)))
+               ;; List slice: small-span parallel 2-pass (limit=3), large-span parallel hash (limit=22), non-dedup
+               (hjv (ok! "hjv" (rt/rt-upload-i64 sess jvals)))
+               (hjo (ok! "hjo" (rt/rt-upload-i64 sess joffs)))
+               (hls-sm-f (ok! "hls-sm-f" (prep/list-slice! sess hjv hjo 3 nil t)))
+               (hls-sm-l (ok! "hls-sm-l" (prep/list-slice! sess hjv hjo 3 t t)))
+               (hls-lg (ok! "hls-lg" (prep/list-slice! sess hjv hjo 22 nil t)))
+               (hls-nd (ok! "hls-nd" (prep/list-slice! sess hjv hjo 5 t nil))))
+          (list (ok! "dl0" (rt/rt-download-bytes sess hb-m32))
+                (ok! "dl1" (rt/rt-download-bytes sess hb-m128))
+                (ok! "dl2" (rt/rt-download-bytes sess hb-xxh))
+                (ok! "dl3" (rt/rt-download-bytes sess hbk-empty))
+                (ok! "dl4" (rt/rt-download-bytes sess hdt))
+                (ok! "dl5" (rt/rt-download-bytes sess hm128-odd))
+                (ok! "dl6" (rt/rt-download-bytes sess hxxh-odd))
+                (ok! "dl7" (rt/rt-download-bytes sess hxxh-big))
+                (ok! "dl8" (rt/rt-download-bytes sess hcr2))
+                (ok! "dl9" (rt/rt-download-bytes sess hcr3))
+                (ok! "dl10" (rt/rt-download-bytes sess hcr2-p2))
+                (ok! "dl11" (rt/rt-download-bytes sess hvr))
+                (ok! "dl12" (rt/rt-download-bytes sess hls-sm-f))
+                (ok! "dl13" (rt/rt-download-bytes sess hls-sm-l))
+                (ok! "dl14" (rt/rt-download-bytes sess hls-lg))
+                (ok! "dl15" (rt/rt-download-bytes sess hls-nd))))) nil)))
+
+;; Uploads a list of f32-vecs in order, returning their handles.
+(def- upload-f32-list! ((sess rt/RtSession) (xs (list f32-vec)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (null xs) (reverse acc)
+    (upload-f32-list! sess (cdr xs) (cons (ok! "up col" (rt/rt-upload-f32 sess (car xs))) acc))))
+
+;; Builds k dense columns of length n containing negative, zero, tiny, large, NaN, and Inf values.
+(def- make-dense-cols ((k i64) (n i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (fx= k 0) acc
+    (let* ((base (gen-f32 n (fx+ 500 k) 50.0))
+           ((v !f32-vec) (f32-vec-make n 0.0))
+           (filled (fill-dense-edge-loop base v 0 n k)))
+      (make-dense-cols (fx- k 1) n (cons filled acc)))))
+
+;; Injects NaN, Inf, -Inf, -0.0, tiny positive, and huge positive values into a dense column.
+(def- fill-dense-edge-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64) (k i64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((m (fxmod (fx+ i k) 19))
+           (val (cond
+                  ((fx= m 0) (num/f64-nan))
+                  ((fx= m 1) (num/f64-inf))
+                  ((fx= m 2) (num/f64-ninf))
+                  ((fx= m 3) -0.0)
+                  ((fx= m 4) 1.0e-10)
+                  ((fx= m 5) 1.0e-5)
+                  ((fx= m 6) 1.0e6)
+                  (t (at src i))))
+           ((d1 !f32-vec) (put dst i val)))
+      (fill-dense-edge-loop src d1 (fx+ i 1) n k))))
+
+;; Builds k identical 8-element dense transform parameter rows (fill, clip, log1p, z-score).
+(def- make-dense-cfg ((k i64) (acc (list f64))) -> f64-vec
+  (if (fx= k 0) (f64-vec-from-list acc)
+    (make-dense-cfg (fx- k 1) (append (list 1.25 -8.0 1.0e7 1.0 1.0 1.5 0.75 1.0e-6) acc))))
+
+;; Builds jagged CSR (values . offsets) for n rows with varying lengths 0..24 and repeated IDs.
+(def- make-jagged-loop ((i i64) (n i64) (off i64) (offs !i64-vec) (vals (list i64))) -> (pair i64-vec i64-vec)
+  (if (fx>= i n)
+    (let (((o1 !i64-vec) (put offs n off)))
+      (cons (list->i64v (reverse vals)) o1))
+    (let* ((len-i (fxmod (fx* i 7) 25))
+           ((o1 !i64-vec) (put offs i off))
+           (v1 (push-jag-row 0 len-i i vals)))
+      (make-jagged-loop (fx+ i 1) n (fx+ off len-i) o1 v1))))
+
+;; Appends len-i IDs with deliberate duplicates for row r.
+(def- push-jag-row ((j i64) (len-i i64) (r i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j len-i) acc
+    (push-jag-row (fx+ j 1) len-i r (cons (fxmod (fx+ (fx* r 3) j) 9) acc))))
+
+;; Compares two lists of byte buffers element by element for exact bitwise equality.
+(def- compare-fp-lists ((where str) (a (list str)) (b (list str)) (idx i64)) -> bool
+  (if (null a) t
+    (and (assert-eq (cat where " item=" (str idx)) (car a) (car b))
+         (compare-fp-lists where (cdr a) (cdr b) (fx+ idx 1)))))
+
+;; Runs a single-column DENSE_TRANSFORM on one session and returns raw f32 output bytes.
+(def- run-dense-single! ((sess rt/RtSession) (col f32-vec) (cfg f64-vec)) -> str (!io !fs !fs-ro !net !try)
+  (ok! "dense single epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((hc (ok! "up cfg" (rt/rt-upload-f64 sess cfg)))
+               (hx (ok! "up col" (rt/rt-upload-f32 sess col)))
+               (ho (ok! "dt" (prep/dense-transform! sess hc (list hx)))))
+          (ok! "dl dt" (rt/rt-download-bytes sess ho)))) nil)))
+
+;; Verifies constant-input DENSE_TRANSFORM is bit-identical across SIMD/tail rows, 1T/8T, and scalar.
+(def- check-dense-exact-const! ((tag str) (s1 rt/RtSession) (s8 rt/RtSession) (ssc any)
+                                (val f64) (n i64) (cfg f64-vec)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((col (f32-vec-make n val))
+         (b1 (run-dense-single! s1 col cfg))
+         (b8 (run-dense-single! s8 col cfg))
+         (r0 (bytes-u32-at b1 0))
+         (rlast (bytes-u32-at b1 (fx* (fx- n 1) 4))))
+    (assert-eq (cat tag " row0==rowLast(SIMD==tail)") r0 rlast)
+    (assert-eq (cat tag " 1T==8T") b1 b8)
+    (if (not (null ssc))
+      (assert-eq (cat tag " SIMD==scalar") b1 (run-dense-single! ssc col cfg))
+      t)))
+
+;; Exercises all rt_featprep_ops.h SIMD and parallel paths across 1T, 8T, and scalar.
+(def- test-featprep-gate! ((s1 rt/RtSession) (s8 rt/RtSession) (ssc any)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 2] Featprep AVX-512 log1p/dense, parallel LIST_SLICE, HASHED_CROSS, VOCAB_REMAP, empty bytes...")
+  (let* ((n 4103)
+         (dcols (make-dense-cols 13 n nil))
+         (cfg (make-dense-cfg 13 nil))
+         (ia (gen-i64 n 101))
+         (ib (gen-i64 n 202))
+         (ic (gen-i64 n 303))
+         ((joffs-init !i64-vec) (i64-vec-make (fx+ n 1) 0))
+         (jag (make-jagged-loop 0 n 0 joffs-init nil))
+         (r1 (run-featprep-battery! s1 n dcols cfg ia ib ic (car jag) (cdr jag)))
+         (r8 (run-featprep-battery! s8 n dcols cfg ia ib ic (car jag) (cdr jag))))
+    ;; 1T == 8T must be 100% bit-identical across ALL 16 outputs including DENSE_TRANSFORM.
+    (compare-fp-lists "featprep 1T==8T" r1 r8 0)
+    ;; Against scalar daemon: all 16 outputs including DENSE_TRANSFORM are bit-exact.
+    (if (not (null ssc))
+      (let ((rs (run-featprep-battery! ssc n dcols cfg ia ib ic (car jag) (cdr jag))))
+        (compare-fp-lists "featprep SIMD==scalar" r1 rs 0))
+      t)
+    ;; B1 regression: tiny x in [1.1e-16, 6.7e-13] log1p exact bitwise parity (div vs rcp14).
+    (check-dense-exact-const! "dense B1 tiny log1p" s1 s8 ssc
+                              1.2000000467046398e-16 5003
+                              (f64-vec-from-list (list 0.0 0.0 1.0e7 1.0 0.0 0.0 1.0 1.0e-12)))
+    ;; B2 regression: z-score halfway rounding exact bitwise parity (div vs mul-inv).
+    (check-dense-exact-const! "dense B2 zscore div" s1 s8 ssc
+                              1.0000003576278687 5003
+                              (f64-vec-from-list (list 0.0 -10.0 10.0 0.0 1.0 0.3 0.1 1.0e-12))))
+  (print "  [OK] Gate 2 passed")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: rt_cpu_bf16.h streaming GEMV, multi-K GEMM, HSTU 32x32 transpose & causal odd-K
+;; ---------------------------------------------------------------------------
+
+;; Runs BF16 GEMM/GEMV and returns raw output bytes.
+(def- run-bf16-gemm-raw! ((sess rt/RtSession) (a-xs (list f64)) (b-xs (list f64))
+                          (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> str (!io !fs !fs-ro !net !try)
+  (ok! "bf16 gemm epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((ha (ok! "up a" (rt/rt-upload-bf16 sess a-xs)))
+               (hb (ok! "up b" (rt/rt-upload-bf16 sess b-xs)))
+               (hc (ok! "gemm" (rt/rt-gemm sess ha hb m n k ta tb))))
+          (ok! "dl c" (rt/rt-download-bytes sess hc)))) nil)))
+
+;; Checks exact BF16 GEMM/GEMV against f32 reference and bit-exact 1T == 8T invariance.
+(def- check-bf16-exact! ((s1 rt/RtSession) (s8 rt/RtSession)
+                         (m i64) (n i64) (k i64) (ta bool) (tb bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a-xs (gen-int-f64 (fx* m k) seed))
+         (b-xs (gen-int-f64 (fx* k n) (fx+ seed 29)))
+         (raw1 (run-bf16-gemm-raw! s1 a-xs b-xs m n k ta tb))
+         (raw8 (run-bf16-gemm-raw! s8 a-xs b-xs m n k ta tb))
+         (tag (cat "BF16 GEMM " (str m) "x" (str n) "x" (str k) " ta=" (str ta) " tb=" (str tb))))
+    (assert-eq (cat tag " 1T==8T") raw1 raw8)
+    ;; Compare against f32 GEMM cast to bf16 (exact on small integer inputs!)
+    (let ((ref-raw (ok! "ref epoch"
+                     (rt/with-ml-epoch s1
+                       (lambda ()
+                         (let* ((ha (ok! "ra" (rt/rt-upload-f32 s1 (f32-vec-from-list a-xs))))
+                                (hb (ok! "rb" (rt/rt-upload-f32 s1 (f32-vec-from-list b-xs))))
+                                (hc (ok! "rc" (rt/rt-gemm s1 ha hb m n k ta tb)))
+                                (hbf (ok! "rbf" (rt/rt-cast s1 "bf16" hc))))
+                           (ok! "rdl" (rt/rt-download-bytes s1 hbf)))) nil))))
+      (assert-eq (cat tag " exact==f32ref") ref-raw raw1))))
+
+;; Runs BF16 Flash-HSTU fwd + bwd on one session and returns (O-bytes . grads-bytes).
+(def- run-hstu-bf16-raw! ((sess rt/RtSession) (q-xs (list f64)) (k-xs (list f64))
+                          (v-xs (list f64)) (do-xs (list f64)) (offs i64-vec)
+                          (b i64) (total-l i64) (h i64) (d i64) (max-s i64)) -> (pair str str) (!io !fs !fs-ro !net !try)
+  (ok! "hstu epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((hq (ok! "hq" (rt/rt-upload-bf16 sess q-xs)))
+               (hk (ok! "hk" (rt/rt-upload-bf16 sess k-xs)))
+               (hv (ok! "hv" (rt/rt-upload-bf16 sess v-xs)))
+               (hdo (ok! "hdo" (rt/rt-upload-bf16 sess do-xs)))
+               (ho (ok! "hoff" (rt/rt-upload-i64 sess offs)))
+               (sc (f64/ 1.0 (f64sqrt (f64 d))))
+               (hfwd (ok! "hstu fwd" (rt/rt-hstu-attn-fwd sess hq hk hv ho nil b total-l h d max-s 0 sc 0 t)))
+               (hbwd (ok! "hstu bwd" (rt/rt-hstu-attn-bwd sess hdo hq hk hv ho nil b total-l h d max-s 0 sc 0 t))))
+          (cons (ok! "dl O" (rt/rt-download-bytes sess hfwd))
+                (ok! "dl dQKV" (rt/rt-download-bytes sess hbwd))))) nil)))
+
+;; Exercises BF16 streaming GEMV, multi-K MC=264/NC=256/KC=512 GEMM, and HSTU 32x32 transpose.
+(def- test-bf16-gate! ((s1 rt/RtSession) (s8 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 3] BF16 streaming GEMV, multi-K MC=264/NC=256/KC=512 GEMM, HSTU 32x32 transpose...")
+  ;; Streaming !trans_b GEMV (n >= 128, K >= 128, including odd N and odd K) and 8-row trans_b GEMV
+  (check-bf16-exact! s1 s8 1 128 128 nil nil 11)
+  (check-bf16-exact! s1 s8 1 143 129 nil nil 13)
+  (check-bf16-exact! s1 s8 1 273 257 nil nil 17)
+  (check-bf16-exact! s1 s8 1 143 129 nil t 19)
+  (check-bf16-exact! s1 s8 1 273 257 nil t 23)
+  ;; Multi-K GEMM crossing KC=512, NC=256, MC=264 boundaries + odd tails + trans_a/trans_b
+  (check-bf16-exact! s1 s8 13 33 513 nil nil 31)
+  (check-bf16-exact! s1 s8 13 257 513 nil t 37)
+  (check-bf16-exact! s1 s8 13 257 513 t nil 41)
+  (check-bf16-exact! s1 s8 13 257 513 t t 43)
+  (check-bf16-exact! s1 s8 265 272 515 nil nil 47)
+  ;; BF16 Flash-HSTU fwd+bwd at S=32 (AVX2 32x32 transpose fast path) & S=33, D=64 & D=17
+  (let* ((b 2) (h 2) (s 32) (d 64) (tl (fx* b s)) (n (fx* tl (fx* h d)))
+         (q (gen-int-f64 n 61)) (k (gen-int-f64 n 67)) (v (gen-int-f64 n 71)) (do-x (gen-int-f64 n 73))
+         (offs (list->i64v (list 0 32 64)))
+         (r1 (run-hstu-bf16-raw! s1 q k v do-x offs b tl h d s))
+         (r8 (run-hstu-bf16-raw! s8 q k v do-x offs b tl h d s)))
+    (assert-eq "HSTU BF16 S=32 D=64 fwd 1T==8T" (car r1) (car r8))
+    (assert-eq "HSTU BF16 S=32 D=64 bwd 1T==8T" (cdr r1) (cdr r8)))
+  (let* ((b 2) (h 2) (s 33) (d 17) (tl 50) (n (fx* tl (fx* h d)))
+         (q (gen-int-f64 n 79)) (k (gen-int-f64 n 83)) (v (gen-int-f64 n 89)) (do-x (gen-int-f64 n 97))
+         (offs (list->i64v (list 0 17 50)))
+         (r1 (run-hstu-bf16-raw! s1 q k v do-x offs b tl h d s))
+         (r8 (run-hstu-bf16-raw! s8 q k v do-x offs b tl h d s)))
+    (assert-eq "HSTU BF16 jagged(17,33) D=17 fwd 1T==8T" (car r1) (car r8))
+    (assert-eq "HSTU BF16 jagged(17,33) D=17 bwd 1T==8T" (cdr r1) (cdr r8)))
+  (print "  [OK] Gate 3 passed")
+  t)
+
+;; Asserts a daemon has zero leaked tensor handles and blobs before shutdown.
+(def- assert-clean-stop! ((where str) (sess rt/RtSession)) -> bool (!io !net !exec !try)
+  (let ((info (ok! (cat where " INFO") (rt/rt-info sess))))
+    (assert-eq (cat where " active_handles==0") "0" (get info "active_handles"))
+    (assert-eq (cat where " active_blobs==0") "0" (get info "active_blobs"))
+    (assert-eq (cat where " stop") 0 (ok! (cat where " stop") (rt/rt-stop sess)))))
+
+;; Main entrypoint running all three ML-OPT3 verification gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m12-opt3-test"))
+         (env-bin (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (if (and (stringp env-bin) (fx> (len env-bin) 0))
+                   (str env-bin)
+                   (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+         (env-sc (sh/getenv "ALIEN_OPT3_SCALAR_BIN"))
+         (sc-bin (if (and (stringp env-sc) (fx> (len env-sc) 0)) (str env-sc) nil))
+         (w1 (make-thread-wrapper! tmpdir "opt3_nat" rt-bin 1))
+         (w8 (make-thread-wrapper! tmpdir "opt3_nat" rt-bin 8))
+         (s1 (ok! "start s1" (rt/rt-start w1 "cpu")))
+         (s8 (ok! "start s8" (rt/rt-start w8 "cpu")))
+         (ssc (if (null sc-bin) nil (ok! "start scalar" (rt/rt-start sc-bin "cpu"))))
+         (res (xa-try
+                (lambda ()
+                  (ok! "det s1" (rt/rt-set-deterministic s1 t))
+                  (ok! "det s8" (rt/rt-set-deterministic s8 t))
+                  (if (null ssc) t (ok! "det ssc" (rt/rt-set-deterministic ssc t)))
+                  (test-interact-gate! s1 s8 ssc)
+                  (test-featprep-gate! s1 s8 ssc)
+                  (test-bf16-gate! s1 s8)
+                  (assert-clean-stop! "s1" s1)
+                  (assert-clean-stop! "s8" s8)
+                  (if (null ssc) t (assert-clean-stop! "ssc" ssc))
+                  t))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn (print "M12_OPT3_BF16_RECSYS_ALL_PASSED") 0)
+      (progn
+        (xa-try (lambda () (rt/rt-stop s1)))
+        (xa-try (lambda () (rt/rt-stop s8)))
+        (if (null ssc) nil (xa-try (lambda () (rt/rt-stop ssc))))
+        (error (cat "M12_OPT3 FAILED: " (format-sexp res)))))))

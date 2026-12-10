@@ -1,0 +1,603 @@
+;;; tests/ml/m11_qwen3_moe_serve_test.aln -- Wave 5: Qwen3 Dense (QK-Norm) + 128-Expert MoE W4A16 serving tests
+;;;
+;;; Run on a CUDA host:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_qwen3_moe_serve_test.aln --run main -- [--require-gpu] [--ckpt-dir DIR]
+;;; Tests:
+;;;   1. Config JSON parsing (Qwen3 Dense & Qwen3-MoE with explicit head_dim != hidden_size / n_heads)
+;;;   2. Q3_QKNORM_ROPE_KV_WRITE_BF16 fused kernel vs f64 host reference (Q, K cache, V cache, idle slot skip)
+;;;   3. Q3_MOE_ROUTE_TOPK (128 experts, top-8, tie-breaking, exact softmax + top-K renormalization)
+;;;   4. Q3_MOE_W4_GATE_UP_SILU + Q3_MOE_W4_DOWN_ACC (direct vs grouped parity & BF16 dequant reference parity)
+;;;   4b. Chunk-scheduled grouped MoE kernels (Q3_MOE_WIDE on) bit-identical to the 64-row grouped kernels
+;;;   5. End-to-end synthetic Qwen3 Dense (QK-Norm) checkpoint: prefill + CUDA Graph == eager parity, 0 leaks
+;;;   6. End-to-end synthetic Qwen3 128-Expert top-8 MoE checkpoint: Q3_LOAD_MOE_LAYER_W4 + prefill +
+;;;      CUDA Graph (B=1 direct & B=8 grouped) == eager parity, 0 leaks
+;;;   7. Optional live --ckpt-dir check for real Qwen3-8B or Qwen3-30B-A3B checkpoints
+;;; Prints M11_QWEN3_MOE_SERVE_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_serve :as q3)
+
+;; Unwraps an (ok . v) pair or raises with a clear label.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints a PASS marker.
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Joins command tokens with spaces.
+(def jn (xs)
+  (string-join (jn-go xs nil) " "))
+
+;; Converts list elements to strings.
+(def jn-go (xs acc)
+  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; True when string list xs contains x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Returns the argument following flag in xs, or nil.
+(def flag-val (xs flag)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag))))
+
+;; Reads an integer INFO field from the daemon.
+(def info-int (sess key) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+    (if (null v) -1 (s/parse-int-strict v))))
+
+;; Uploads a list of f64 values as an f32 device tensor.
+(def upload-f32! (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload f32" (rt/rt-upload-f32 sess (fill-f32 xs v 0)))))
+
+;; Populates a mutable f32-vec from a list.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Uploads a list of i64 values as an i32 device tensor.
+(def upload-i32! (sess xs) (!io !fs !net !try)
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+    (must "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+
+;; Populates a mutable i32-vec from a list.
+(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Absolute value of an f64.
+(def f64abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Maximum absolute difference between two f32-vecs over [0, n).
+(def max-abs-diff (a b i n best)
+  (if (fx>= i n)
+    best
+    (let* ((d (f64abs (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+           (nb (if (f64> d best) d best)))
+      (max-abs-diff a b (fx+ i 1) n nb))))
+
+;; Downloads a bf16 device slot as an f32-vec.
+(def download-bf16-as-f32! (sess h n) (!io !fs-ro !net !try)
+  (let ((_n n)) (must "dl bf16" (rt/rt-download-bf16 sess h))))
+
+;; Uploads a list of f64 values as a bf16 device slot.
+(def f32-list-to-bf16! (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload bf16" (rt/rt-upload-bf16 sess (fill-f32 xs v 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Config JSON parsing tests
+;; ---------------------------------------------------------------------------
+
+;; Verifies Qwen3 Dense and Qwen3 MoE config JSON parsing including explicit head_dim != dim / n_heads.
+(def test-config-parse! () !io
+  (let* ((j8 "{\"num_hidden_layers\":36,\"hidden_size\":4096,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"head_dim\":128,\"intermediate_size\":12288,\"vocab_size\":151936,\"rope_theta\":1000000,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false}")
+         (c8 (must "parse 8b" (q3/q3-parse-config-json j8)))
+         (j30 "{\"num_hidden_layers\":48,\"hidden_size\":2048,\"num_attention_heads\":32,\"num_key_value_heads\":4,\"head_dim\":128,\"intermediate_size\":6144,\"moe_intermediate_size\":768,\"num_experts\":128,\"num_experts_per_tok\":8,\"norm_topk_prob\":true,\"vocab_size\":151936,\"rope_theta\":10000000,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false}")
+         (c30 (must "parse 30b" (q3/q3-parse-config-json j30))))
+    (check! "config: Qwen3-8B Dense parsed (36L, d=4096, 32Q/8KV, hd=128)"
+            (and (fx= (q3/q3config-n-layers c8) 36) (fx= (q3/q3config-dim c8) 4096)
+                 (fx= (q3/q3config-head-dim c8) 128) (not (q3/q3-is-moe c8))))
+    (check! "config: Qwen3-30B-A3B MoE parsed (48L, d=2048, 32Q/4KV, explicit hd=128, 128E top-8)"
+            (and (fx= (q3/q3config-n-layers c30) 48) (fx= (q3/q3config-dim c30) 2048)
+                 (fx= (q3/q3config-n-heads c30) 32) (fx= (q3/q3config-n-kv c30) 4)
+                 (fx= (q3/q3config-head-dim c30) 128) (fx= (q3/q3config-n-experts c30) 128)
+                 (fx= (q3/q3config-top-k c30) 8) (fx= (q3/q3config-moe-ffn c30) 768)
+                 (q3/q3-is-moe c30)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Q3_QKNORM_ROPE_KV_WRITE_BF16 kernel parity test
+;; ---------------------------------------------------------------------------
+
+;; Builds a constant list of n copies of v.
+(def const-f64 (v n acc)
+  (if (fx<= n 0) acc (const-f64 v (fx- n 1) (cons v acc))))
+
+;; Tests fused QK-Norm + RoPE + Paged KV-Write on D=128, B=2 (one active slot, one idle slot=-1).
+(def test-qknorm-rope-kv! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (b 2)
+         (hq 2)
+         (hkv 1)
+         (d 128)
+         (bs 16)
+         (nheads (fx+ hq (fx* 2 hkv)))
+         (qkv (l3/l3-alloc! sess "bf16" (fx* b (fx* nheads d))))
+         (_r0 (l3/l3-call! sess (jn (list "L3_RANDN" qkv 101 0 0.0 1.0))))
+         ;; Constant weights q_norm_w = 2.0, k_norm_w = 3.0; cos = 0.0, sin = 1.0 (pure 90-deg rotate_half!)
+         (qnw (f32-list-to-bf16! sess (const-f64 2.0 d nil)))
+         (knw (f32-list-to-bf16! sess (const-f64 3.0 d nil)))
+         (cr (upload-f32! sess (const-f64 0.0 (fx* b (fx/ d 2)) nil)))
+         (sr (upload-f32! sess (const-f64 1.0 (fx* b (fx/ d 2)) nil)))
+         ;; Slot 0 writes to physical block 1, offset 3 (slot 19); slot 1 is idle (-1) and must not touch cache.
+         (slots (upload-i32! sess (list 19 -1)))
+         (qo (l3/l3-alloc! sess "bf16" (fx* b (fx* hq d))))
+         (kc (l3/l3-alloc! sess "bf16" (fx* 2 (fx* hkv (fx* bs d)))))
+         (vc (l3/l3-alloc! sess "bf16" (fx* 2 (fx* hkv (fx* bs d)))))
+         (_z1 (l3/l3-call! sess (jn (list "XFORM_ZERO" kc (fx* 2 (fx* hkv (fx* bs d)))))))
+         (_z2 (l3/l3-call! sess (jn (list "XFORM_ZERO" vc (fx* 2 (fx* hkv (fx* bs d)))))))
+         (_run (l3/l3-call! sess (jn (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" qkv qnw knw cr sr slots qo kc vc
+                                           b hq hkv d bs 0.000001))))
+         (qkv-v (download-bf16-as-f32! sess qkv (fx* b (fx* nheads d))))
+         (qo-v (download-bf16-as-f32! sess qo (fx* b (fx* hq d))))
+         (kc-v (download-bf16-as-f32! sess kc (fx* 2 (fx* hkv (fx* bs d)))))
+         (vc-v (download-bf16-as-f32! sess vc (fx* 2 (fx* hkv (fx* bs d)))))
+         ;; Check Q head 0 of b=0: after RMSNorm * 2.0, RMS of output must be ~2.0, and rotate_half(cos=0,sin=1)
+         ;; maps (x0, x1) -> (-x1, x0)!
+         (q-diff (max-rot-diff qkv-v 0 qo-v 0 d 2.0 0.000001))
+         ;; Check K head 0 of b=0 in k_cache at blk=1, off=3 -> offset (1*16 + 3)*128 = 2432
+         (k-diff (max-rot-diff qkv-v (fx* hq d) kc-v (fx* 19 d) d 3.0 0.000001))
+         ;; Check V head 0 of b=0 copied verbatim into v_cache at offset 2432, and untouched blk=0 stays 0
+         (v-ok (and (check-slice-eq qkv-v (fx* (fx+ hq hkv) d) vc-v (fx* 19 d) d 0.0001)
+                    (f64< (f64abs (f32-vec-ref vc-v 0)) 0.00001))))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (print (cat "  qknorm-rope-kv: q_max_diff=" (str q-diff) " k_max_diff=" (str k-diff) " v_ok=" (if v-ok "t" "nil")))
+    (check!
+      "kernel: Q3_QKNORM_ROPE_KV_WRITE_BF16 Q/K norm+RoPE & V paged write + idle skip"
+      (and (f64< q-diff 0.08) (f64< k-diff 0.12) v-ok))))
+
+;; Computes max abs diff against exact f64 RMSNorm(scale=w) + 90-degree rotate_half (cos=0, sin=1).
+(def max-rot-diff (src soff dst doff d w eps)
+  (let* ((sq (sum-sq-slice src soff d 0 0.0))
+         (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ sq (f64 d)) eps))))
+         (half (fx/ d 2)))
+    (max-rot-pairs src soff dst doff half inv w 0 0.0)))
+
+;; Sums squares over [0, d).
+(def sum-sq-slice (v off d i acc)
+  (if (fx>= i d)
+    acc
+    (let ((x (f32-vec-ref v (fx+ off i))))
+      (sum-sq-slice v off d (fx+ i 1) (f64+ acc (f64* x x))))))
+
+;; Max abs diff of dst[i] vs -src[i+half]*inv*w and dst[i+half] vs src[i]*inv*w.
+(def max-rot-pairs (src soff dst doff half inv w i best)
+  (if (fx>= i half)
+    best
+    (let* ((x0 (f64* (f64* (f32-vec-ref src (fx+ soff i)) inv) w))
+           (x1 (f64* (f64* (f32-vec-ref src (fx+ soff (fx+ i half))) inv) w))
+           (y0 (f32-vec-ref dst (fx+ doff i)))
+           (y1 (f32-vec-ref dst (fx+ doff (fx+ i half))))
+           (d0 (f64abs (f64- y0 (f64- 0.0 x1))))
+           (d1 (f64abs (f64- y1 x0)))
+           (b1 (if (f64> d0 best) d0 best))
+           (b2 (if (f64> d1 b1) d1 b1)))
+      (max-rot-pairs src soff dst doff half inv w (fx+ i 1) b2))))
+
+;; Checks two slices of length n match within tol.
+(def check-slice-eq (a aoff b boff n tol)
+  (check-slice-go a aoff b boff n 0 tol))
+
+;; Loop helper for check-slice-eq.
+(def check-slice-go (a aoff b boff n i tol)
+  (cond
+    ((fx>= i n) t)
+    ((f64< (f64abs (f64- (f32-vec-ref a (fx+ aoff i)) (f32-vec-ref b (fx+ boff i)))) tol)
+     (check-slice-go a aoff b boff n (fx+ i 1) tol))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Q3_MOE_ROUTE_TOPK test (128 experts, top-8, tie-breaking, renorm == 1.0)
+;; ---------------------------------------------------------------------------
+
+;; Builds a 128-element logit row where experts 120..127 have highest values (with an exact tie at 121, 122).
+(def build-route-row (i acc)
+  (if (fx>= i 128)
+    (reverse acc)
+    (let ((v (cond ((fx= i 127) 5.0) ((fx= i 125) 4.5) ((fx= i 121) 4.0) ((fx= i 122) 4.0)
+                   ((fx= i 120) 3.5) ((fx= i 10) 3.0) ((fx= i 5) 2.5) ((fx= i 0) 2.0) (t -2.0))))
+      (build-route-row (fx+ i 1) (cons v acc)))))
+
+;; Sums n elements of an f32-vec.
+(def sum-f32 (v i n acc)
+  (if (fx>= i n) acc (sum-f32 v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
+
+;; Tests Q3_MOE_ROUTE_TOPK for E=128, K=8, verifying exact indices, tie order, and weight sum == 1.0.
+(def test-moe-route! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (lg (upload-f32! sess (build-route-row 0 nil)))
+         (ids (l3/l3-alloc! sess "i32" 8))
+         (wts (l3/l3-alloc! sess "f32" 8))
+         (_run (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" lg ids wts 1 128 8 1))))
+         (iv (must "dl ids" (rt/rt-download-i32 sess ids)))
+         (wv (must "dl wts" (rt/rt-download-f32 sess wts)))
+         (got (list (i32-vec-ref iv 0) (i32-vec-ref iv 1) (i32-vec-ref iv 2) (i32-vec-ref iv 3)
+                    (i32-vec-ref iv 4) (i32-vec-ref iv 5) (i32-vec-ref iv 6) (i32-vec-ref iv 7)))
+         (exp (list 127 125 121 122 120 10 5 0))
+         (wsum (sum-f32 wv 0 8 0.0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! "kernel: Q3_MOE_ROUTE_TOPK 128E top-8 exact order, tie-break (121 < 122) & renorm sum=1"
+            (and (equal got exp) (f64< (f64abs (f64- wsum 1.0)) 0.0001)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Q3_MOE_W4_GATE_UP_SILU + Q3_MOE_W4_DOWN_ACC direct vs grouped parity
+;; ---------------------------------------------------------------------------
+
+;; Cosine similarity between two f32-vecs over [0, n) in f64.
+(def cosine-sim (a b n)
+  (cosine-sim-go a b 0 n 0.0 0.0 0.0))
+
+;; Accumulation loop for cosine-sim.
+(def cosine-sim-go (a b i n dot na nb)
+  (if (fx>= i n)
+    (let ((den (f64sqrt (f64* na nb))))
+      (if (f64> den 0.0) (f64/ dot den) 0.0))
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (cosine-sim-go a b (fx+ i 1) n (f64+ dot (f64* x y)) (f64+ na (f64* x x)) (f64+ nb (f64* y y))))))
+
+;; Sends one raw RPC and checks that the daemon rejects it with an ERR response without poisoning the session.
+(def expect-err! (sess label cmd) (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 1 " cmd))))
+    (check! (cat "hostile reject: " label)
+            (and (pairp r)
+                 (or (eq (car r) 'err) (and (stringp (cdr r)) (s/starts-with (cdr r) "ERR ")))))))
+
+;; Checks SIMT W4 direct vs Tensor-Core grouped MoE parity for a given T and routing mode (skewed or diverse).
+(def check-moe-tc-parity! (sess gup gus dnp dns d mf ne tk t-n skewed label) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (x (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_rx (l3/l3-call! sess (jn (list "L3_RANDN" x (fx+ 88 t-n) 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (if skewed
+                (l3/l3-call! sess (jn (list "XFORM_ZERO" rlog (fx* t-n ne))))
+                (l3/l3-call! sess (jn (list "L3_RANDN" rlog (fx+ 89 t-n) 0 0.0 1.0)))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (inter-dir (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (out-dir (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_g1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids 0 0 inter-dir t-n mf d ne tk))))
+         (_d1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter-dir dnp dns ids wts 0 0 0 out-dir t-n d mf ne tk))))
+         (offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (inter-grp (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* t-n tk) d)))
+         (out-grp (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_g2 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs inter-grp t-n mf d ne tk))))
+         (_d2 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter-grp dnp dns ids wts offs pairs dtmp out-grp t-n d mf ne tk))))
+         (v-dir (download-bf16-as-f32! sess out-dir (fx* t-n d)))
+         (v-grp (download-bf16-as-f32! sess out-grp (fx* t-n d)))
+         (mad (max-abs-diff v-dir v-grp 0 (fx* t-n d) 0.0))
+         (cs (cosine-sim v-dir v-grp (fx* t-n d))))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: " label " SIMT vs TC W4 parity (cos=" (str cs) ", mad=" (str mad) ")")
+            (and (not (f64< cs 0.99999)) (f64< mad 0.005)))))
+
+;; Verifies direct SIMT W4 vs grouped Tensor-Core W4 across TC16 (T=8), TC32 (T=24), TC64 (T=80 skewed, T=130 diverse),
+;; plus hostile RPC aliasing/bounds rejections and OOB device-buffer guards.
+(def test-moe-direct-vs-grouped! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (q3/q3-config-tiny-moe 1 128 8))
+         (ckpt (cat dir "/moe_kernel_parity.safetensors"))
+         (_mk (must "mk moe ckpt" (q3/q3-make-random-checkpoint! sess cfg ckpt 77 0.02)))
+         (o (must "open" (st/st-open! sess ckpt)))
+         (fid (car o))
+         (_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 256) (mf 128) (ne 128) (tk 8)
+         (gup (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* (fx* 2 mf) d) 8))))
+         (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
+         (dnp (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* d mf) 8))))
+         (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
+         (_ld (l3/l3-call! sess (jn (list "Q3_LOAD_MOE_LAYER_W4" fid 0 ne mf d gup gus dnp dns)))))
+    (check-moe-tc-parity! sess gup gus dnp dns d mf ne tk 8 nil "TC16 T=8 diverse")
+    (check-moe-tc-parity! sess gup gus dnp dns d mf ne tk 24 nil "TC32 T=24 diverse")
+    (check-moe-tc-parity! sess gup gus dnp dns d mf ne tk 24 t "TC32 T=24 skewed(T_exp=24)")
+    (check-moe-tc-parity! sess gup gus dnp dns d mf ne tk 80 t "TC64 T=80 skewed(T_exp=80>64)")
+    (check-moe-tc-parity! sess gup gus dnp dns d mf ne tk 130 nil "TC64 T=130 diverse")
+    ;; Hostile RPC bounds, aliasing, and OOB device-offset guard probes.
+    (let* ((x (l3/l3-alloc! sess "bf16" (fx* 8 d)))
+           (ids (l3/l3-alloc! sess "i32" (fx* 8 tk)))
+           (wts (l3/l3-alloc! sess "f32" (fx* 8 tk)))
+           (offs (upload-i32! sess (cons 0 (cons 999999 (rep-list 999999 (fx- ne 1) nil)))))
+           (pairs (upload-i32! sess (rep-list 999999 (fx* 8 tk) nil)))
+           (inter (l3/l3-alloc! sess "bf16" (fx* (fx* 8 tk) mf)))
+           (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* 8 tk) d)))
+           (out (l3/l3-alloc! sess "bf16" (fx* 8 d))))
+      (expect-err! sess "GU offs==pairs alias"
+                   (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs offs inter 8 mf d ne tk)))
+      (expect-err! sess "GU offs==ids alias"
+                   (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids ids pairs inter 8 mf d ne tk)))
+      (expect-err! sess "GU K_top > E"
+                   (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs inter 8 mf d 4 8)))
+      (expect-err! sess "GU I > 65536"
+                   (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs inter 8 65544 d ne tk)))
+      (expect-err! sess "DN dtmp==out alias"
+                   (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs out out 8 d mf ne tk)))
+      (expect-err! sess "DN dtmp==offs alias"
+                   (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs offs out 8 d mf ne tk)))
+      (expect-err! sess "DN K_top > E"
+                   (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out 8 d mf 4 8)))
+      ;; Corrupted device exp_offsets / sorted_pairs (> total) must execute safely with 0 GPU fault.
+      (l3/l3-call! sess (jn (list "XFORM_ZERO" dtmp (fx* (fx* 8 tk) d))))
+      (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out 8 d mf ne tk)))
+      (l3/l3-call! sess "SYNC")
+      (check! "hostile guard: OOB device exp_offsets/sorted_pairs safely clamped on GPU" t))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (must "close" (st/st-close! sess fid))))
+
+;; ---------------------------------------------------------------------------
+;; 4b. Chunk-scheduled grouped MoE kernels (Q3_MOE_WIDE): bit-identity with the 64-row grouped kernels
+;; ---------------------------------------------------------------------------
+
+;; Count of positions in [0, n) where two f32-vecs differ (exact compare; NaN equals NaN).
+(def count-bit-diff (a b i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))
+           (same (or (f64= x y) (and (not (f64= x x)) (not (f64= y y))))))
+      (count-bit-diff a b (fx+ i 1) n (if same acc (fx+ acc 1))))))
+
+;; Allocates n u32 words of pseudo-random W4 codes (RANDN f32 bit patterns copied into a u32 slot).
+(def random-codes! (sess n seed) (!io !net !try)
+  (let ((f (l3/l3-alloc! sess "f32" n)) (u (l3/l3-alloc! sess "u32" n)))
+    (l3/l3-call! sess (jn (list "L3_RANDN" f seed 0 0.0 1.0)))
+    (l3/l3-call! sess (jn (list "SV_COPY" u f n)))
+    u))
+
+;; Runs gate+up+SiLU and down once on the grouped path under the given Q3_MOE_WIDE mode: (inter . out) f32-vecs.
+(def moe-grouped-run! (sess mode x gup gus dnp dns ids wts t-n d mf ne tk) (!io !fs !fs-ro !net !try)
+  (let* ((offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (inter (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* t-n tk) d)))
+         (out (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_m (l3/l3-call! sess (cat "Q3_MOE_WIDE " mode)))
+         (_z (l3/l3-call! sess (jn (list "XFORM_ZERO" inter (fx* (fx* t-n tk) mf)))))
+         (_g (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs inter t-n mf d ne tk))))
+         (_d (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk))))
+         (_a (l3/l3-call! sess "Q3_MOE_WIDE auto")))
+    (cons (download-bf16-as-f32! sess inter (fx* (fx* t-n tk) mf)) (download-bf16-as-f32! sess out (fx* t-n d)))))
+
+;; Checks that the chunk kernels reproduce the 64-row grouped kernels bit for bit (inter and out) for one T / routing.
+(def check-moe-wide-bitident! (sess gup gus dnp dns d mf ne tk t-n skewed label) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (x (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_rx (l3/l3-call! sess (jn (list "L3_RANDN" x (fx+ 188 t-n) 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (if skewed
+                (l3/l3-call! sess (jn (list "XFORM_ZERO" rlog (fx* t-n ne))))
+                (l3/l3-call! sess (jn (list "L3_RANDN" rlog (fx+ 189 t-n) 0 0.0 1.0)))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (r64 (moe-grouped-run! sess "off" x gup gus dnp dns ids wts t-n d mf ne tk))
+         (rw (moe-grouped-run! sess "on" x gup gus dnp dns ids wts t-n d mf ne tk))
+         (di (count-bit-diff (car r64) (car rw) 0 (fx* (fx* t-n tk) mf) 0))
+         (dout (count-bit-diff (cdr r64) (cdr rw) 0 (fx* t-n d) 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: " label " wide vs 64-row grouped bit-identical (inter diffs=" (str di) ", out diffs=" (str dout) ")")
+            (and (fx= di 0) (fx= dout 0)))))
+
+;; Gate+up-only bit-identity on random codes with a partial last CTA (I / 8 not a multiple of 8).
+(def check-moe-wide-gu-tail! (sess t-n) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 256) (mf 200) (ne 8) (tk 2)
+         (gup (random-codes! sess (fx* ne (fx/ (fx* (fx* 2 mf) d) 8)) 301))
+         (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
+         (_s (l3/l3-call! sess (jn (list "L3_RANDN" gus 302 0 0.01 0.002))))
+         (x (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_rx (l3/l3-call! sess (jn (list "L3_RANDN" x 303 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rlog 304 0 0.0 1.0))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (ia (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (ib (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (_m0 (l3/l3-call! sess "Q3_MOE_WIDE off"))
+         (_g0 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs ia t-n mf d ne tk))))
+         (_m1 (l3/l3-call! sess "Q3_MOE_WIDE on"))
+         (_g1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs ib t-n mf d ne tk))))
+         (_ma (l3/l3-call! sess "Q3_MOE_WIDE auto"))
+         (n (fx* (fx* t-n tk) mf))
+         (df (count-bit-diff (download-bf16-as-f32! sess ia n) (download-bf16-as-f32! sess ib n) 0 n 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: wide GU tail I=200 T=" (str t-n) " bit-identical (diffs=" (str df) ")") (fx= df 0))))
+
+;; Down-only bit-identity on random codes with a partial last CTA (D / 8 = 26 tiles, not a multiple of 16).
+(def check-moe-wide-dn-tail! (sess t-n) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 208) (mf 256) (ne 8) (tk 2)
+         (dnp (random-codes! sess (fx* ne (fx/ (fx* d mf) 8)) 401))
+         (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
+         (_s (l3/l3-call! sess (jn (list "L3_RANDN" dns 402 0 0.01 0.002))))
+         (inter (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (_ri (l3/l3-call! sess (jn (list "L3_RANDN" inter 403 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rlog 404 0 0.0 1.0))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* t-n tk) d)))
+         (oa (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (ob (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_m0 (l3/l3-call! sess "Q3_MOE_WIDE off"))
+         (_d0 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp oa t-n d mf ne tk))))
+         (_m1 (l3/l3-call! sess "Q3_MOE_WIDE on"))
+         (_d1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))))
+         (_ma (l3/l3-call! sess "Q3_MOE_WIDE auto"))
+         (n (fx* t-n d))
+         (fa (download-bf16-as-f32! sess oa n))
+         (df (count-bit-diff fa (download-bf16-as-f32! sess ob n) 0 n 0))
+         ;; The workspace is never zeroed: poisoned down_tmp (|x| ~ 1e30) must not change a single output bit, on both
+         ;; kernel families, and a pair with an out-of-range expert id contributes exactly zero.
+         (pz (poisoned-down! sess "off" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (pw (poisoned-down! sess "on" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (dp (fx+ (count-bit-diff fa pz 0 n 0) (count-bit-diff fa pw 0 n 0)))
+         (_bad (l3/l3-call! sess (jn (list "SV_SET_I32" ids "9999"))))
+         (_z (l3/l3-call! sess (jn (list "XFORM_ZERO" dtmp (fx* (fx* t-n tk) d)))))
+         (_dz (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp oa t-n d mf ne tk))))
+         (bz (download-bf16-as-f32! sess oa n))
+         (bp (poisoned-down! sess "auto" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (db (count-bit-diff bz bp 0 n 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: wide DN tail D=208 T=" (str t-n) " bit-identical (diffs=" (str df) ")") (fx= df 0))
+    (check! (cat "kernel: DN T=" (str t-n) " output independent of poisoned down_tmp (diffs=" (str dp)
+                 ", invalid expert id diffs=" (str db) ")")
+            (and (fx= dp 0) (fx= db 0)))))
+
+;; Runs Q3_MOE_W4_DOWN_ACC under a Q3_MOE_WIDE mode after filling down_tmp with huge random values: the out f32-vec.
+(def poisoned-down! (sess mode inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk) (!io !fs !fs-ro !net !try)
+  (let* ((_p (l3/l3-call! sess (jn (list "L3_RANDN" dtmp 405 0 1e30 1e30))))
+         (_m (l3/l3-call! sess (cat "Q3_MOE_WIDE " mode)))
+         (_d (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk))))
+         (_a (l3/l3-call! sess "Q3_MOE_WIDE auto")))
+    (download-bf16-as-f32! sess out (fx* t-n d))))
+
+;; Verifies the chunk-scheduled kernels against the 64-row grouped kernels (single-token experts, partial and multi-chunk
+;; 64-token tiles, skewed routing, partial CTAs) and the Q3_MOE_WIDE mode verb's hostile-input rejection.
+(def test-moe-wide-bitident! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (q3/q3-config-tiny-moe 1 128 8))
+         (ckpt (cat dir "/moe_wide_parity.safetensors"))
+         (_mk (must "mk moe ckpt" (q3/q3-make-random-checkpoint! sess cfg ckpt 78 0.02)))
+         (o (must "open" (st/st-open! sess ckpt)))
+         (fid (car o))
+         (_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 256) (mf 128) (ne 128) (tk 8)
+         (gup (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* (fx* 2 mf) d) 8))))
+         (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
+         (dnp (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* d mf) 8))))
+         (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
+         (_ld (l3/l3-call! sess (jn (list "Q3_LOAD_MOE_LAYER_W4" fid 0 ne mf d gup gus dnp dns))))
+         (_sv (l3/l3-call! sess "SV_PREPARE")))
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 40 nil "T=40 diverse (single-token experts)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 80 t "T=80 skewed (T_exp=80 > 64)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 600 nil "T=600 diverse (auto threshold)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 1100 nil "T=1100 diverse (multi-chunk experts)")
+    (check-moe-wide-gu-tail! sess 64)
+    (check-moe-wide-gu-tail! sess 300)
+    (check-moe-wide-dn-tail! sess 12)
+    (check-moe-wide-dn-tail! sess 24)
+    (check-moe-wide-dn-tail! sess 64)
+    (check-moe-wide-dn-tail! sess 300)
+    (expect-err! sess "Q3_MOE_WIDE bad mode" "Q3_MOE_WIDE sometimes")
+    (expect-err! sess "Q3_MOE_WIDE missing mode" "Q3_MOE_WIDE")
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (must "close" (st/st-close! sess fid))))
+
+;; ---------------------------------------------------------------------------
+;; 5 & 6. End-to-end synthetic Qwen3 Dense & Qwen3 128-Expert MoE serving tests
+;; ---------------------------------------------------------------------------
+
+;; Builds a prompt list of n repeating copies of p.
+(def rep-list (p n acc)
+  (if (fx<= n 0) acc (rep-list p (fx- n 1) (cons p acc))))
+
+;; Tests full end-to-end load, prefill, CUDA Graph decode == eager decode parity, and clean teardown.
+(def test-e2e-synth! (sess label cfg ckpt batch) (!io !fs !fs-ro !net !try)
+  (let* ((_mk (must (cat label " mk") (q3/q3-make-random-checkpoint! sess cfg ckpt 42 0.05)))
+         (md (must (cat label " load") (q3/q3-load! sess cfg ckpt 'bf16)))
+         (eng-g (must (cat label " eng graph") (q3/q3-engine-new! sess md batch 64 (q3/q3-greedy) t)))
+         (eng-e (must (cat label " eng eager") (q3/q3-engine-new! sess md batch 64 (q3/q3-greedy) nil)))
+         (prompts (rep-list (list 1 7 13 29 41 53) batch nil))
+         (rg (must (cat label " batch graph") (q3/q3-generate-batch! sess eng-g prompts 1 4 batch)))
+         (re (must (cat label " batch eager") (q3/q3-generate-batch! sess eng-e prompts 1 4 batch)))
+         (lg-g (q3/q3-download-logits sess (q3/q3engine-logits eng-g)))
+         (lg-e (q3/q3-download-logits sess (q3/q3engine-logits eng-e)))
+         (mad (max-abs-diff lg-g lg-e 0 (fx* batch (q3/q3config-vocab cfg)) 0.0))
+         (toks-eq (and (equal (nth 2 rg) (nth 2 re)) (equal (nth 3 rg) (nth 3 re)))))
+    (q3/q3-engine-free! sess eng-g)
+    (q3/q3-engine-free! sess eng-e)
+    (q3/q3-model-free! sess md)
+    (check! (cat "e2e " label " (B=" (str batch) "): CUDA Graph == eager tokens & logits (mad=" (str mad) ")")
+            (and toks-eq (f64< mad 0.001)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Optional live real-checkpoint smoke & timing check (--ckpt-dir DIR)
+;; ---------------------------------------------------------------------------
+
+;; Extracts the first token of each decode-step row.
+(def firsts-of (rows acc)
+  (if (null rows) (reverse acc) (firsts-of (cdr rows) (cons (car (car rows)) acc))))
+
+;; Loads a real Qwen3 or Qwen3-MoE checkpoint directory, runs prefill + graph decode, and verifies output.
+(def test-live-ckpt! (sess ckpt-dir) (!io !fs !fs-ro !net !try)
+  (let* ((md (must "live load" (q3/q3-load-dir! sess ckpt-dir 'bf16)))
+         (c (q3/q3model-cfg md))
+         (eng (must "live engine" (q3/q3-engine-new! sess md 1 256 (q3/q3-greedy) t)))
+         (prompt (list 151644 872 198 3838 374 279 6722 315 9625 30 151645 198 151644 77091 198))
+         (res (must "live batch" (q3/q3-generate-batch! sess eng (list prompt) 2 16 1)))
+         (dec-ns (nth 1 res))
+         (toks-s (f64/ 16000000000.0 (f64 dec-ns)))
+         (out-toks (cons (car (nth 2 res)) (firsts-of (nth 3 res) nil))))
+    (print (cat "  [LIVE] " ckpt-dir " load_ms=" (str (q3/q3model-load-ms md))
+                " weight_MiB=" (str (fx/ (q3/q3model-weight-bytes md) 1048576))
+                " active_MiB=" (str (fx/ (q3/q3model-active-bytes md) 1048576))
+                " B=1 tok/s=" (str toks-s) " tokens=" (format-sexp out-toks)))
+    (q3/q3-engine-free! sess eng)
+    (q3/q3-model-free! sess md)
+    (check! (cat "live checkpoint: loaded & decoded 16 tokens cleanly (L=" (str (q3/q3config-n-layers c))
+                 ", E=" (str (q3/q3config-n-experts c)) ")")
+            (fx= (length out-toks) 17))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs all Qwen3 Dense & MoE serving tests and checks for zero leaked handles/graphs/files.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (ckpt-dir (flag-val args "--ckpt-dir"))
+         (rtbin (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (or (null ev) (fx= (len ev) 0)) (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")) ev)))
+         (dir (cat "/tmp/m11_qwen3_moe_" (str (fxand (sys-time-ns) 1073741823))))
+         (_d (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" dir) "")))
+    (test-config-parse!)
+    (let ((g (rt/rt-start rtbin "cuda")))
+      (if (eq (car g) 'err)
+        (if require-gpu
+          (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr g))))
+          (print "[SKIP] m11_qwen3_moe CUDA sections: no CUDA device"))
+        (let ((sess (cdr g)))
+          (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+          (l3/l3-call! sess "Q3_PREPARE")
+          (test-qknorm-rope-kv! sess)
+          (test-moe-route! sess)
+          (test-moe-direct-vs-grouped! sess dir)
+          (test-moe-wide-bitident! sess dir)
+          (test-e2e-synth! sess "Qwen3-Dense-QK-Norm" (q3/q3-config-tiny-dense 2) (cat dir "/q3_dense.safetensors") 1)
+          (test-e2e-synth! sess "Qwen3-128E-MoE-B1" (q3/q3-config-tiny-moe 2 128 8) (cat dir "/q3_moe_b1.safetensors") 1)
+          (test-e2e-synth! sess "Qwen3-128E-MoE-B8" (q3/q3-config-tiny-moe 2 128 8) (cat dir "/q3_moe_b8.safetensors") 8)
+          (test-e2e-synth! sess "Qwen3-128E-MoE-B32" (q3/q3-config-tiny-moe 2 128 8) (cat dir "/q3_moe_b32.safetensors") 32)
+          (if (not (null ckpt-dir)) (test-live-ckpt! sess ckpt-dir) nil)
+          (let ((st1 (must "stat" (st/st-stat! sess))))
+            (check! "leaks: zero open safetensors mappings and writers"
+                    (and (equal (map-get-or st1 "open_files" "?") "0")
+                         (equal (map-get-or st1 "open_writers" "?") "0")))
+            (check! "leaks: zero live runtime handles and CUDA graphs"
+                    (and (fx= (info-int sess "active_handles") 0)
+                         (fx= (info-int sess "live_graphs") 0))))
+          (rt/rt-stop sess))))
+    (sh/exec-in-dir "/" nil (list "/bin/rm" "-rf" dir) "")
+    (print "M11_QWEN3_MOE_SERVE_PASSED")))

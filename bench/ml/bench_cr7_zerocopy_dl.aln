@@ -1,0 +1,295 @@
+;;; CR7 zero-copy download and HSTU dispatch benchmark (one GPU, run under its lock).
+;;; Part dl: TBE-shaped outputs (B=256: 1.7 MB, B=2048: 13.6 MB) and 4 / 32 MiB tensors, ABBA-interleaved:
+;;;   owned rt-download-multi-bytes (a fresh heap snapshot per call) versus rt-download-multi-into! on a
+;;;   reusable DlBuf (the DMA lands in caller-mapped pages), plus the scoped arena view for reference.
+;;;   Daemon-side copy time comes from UPLOAD_MULTI_PROFILE. Two more daemons time the same downloads
+;;;   through the pinned staging pipeline (ALIEN_ML_BULK_PIN_ARENA=0) and the old pageable copy (=pageable).
+;;; Part hstu: CUDA Graph replay time of HSTU_ATTN_FWD / BWD under ALIEN_ML_HSTU_FAST=0 (baseline), 2 (fast
+;;;   kernels forced) and 1 (auto rule), per shape, with auto / best-of-both.
+;;; Run from the repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_cr7_zerocopy_dl.aln --run main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon), ALIEN_BENCH_PART (dl, hstu or all; default all),
+;;;      ALIEN_ML_BENCH_BACKEND (cuda or cpu, part dl only), ALIEN_BENCH_OUT (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Bridge the legacy runtime Result at the benchmark boundary.
+(def- legacy ((x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+;; Unwrap a typed bulk result inside the benchmark's cleanup boundary.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Format num/den with two decimals (microseconds from ns, speedups, GB/s from bytes/ns).
+(def- ratio ((num i64) (den i64)) -> str
+  (let* ((c (fx/ (fx* num 100) (if (fx> den 0) den 1)))
+         (frac (fxmod c 100)))
+    (cat (str (fx/ c 100)) (if (fx< frac 10) ".0" ".") (str frac))))
+
+;; A launcher that exports one variable before exec'ing the daemon.
+(def- launcher ((dir str) (bin str) (var str) (val str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir (cat "daemon-" var "-" val))))
+    (if (sh/write-atomic path (cat "#!/bin/sh\nexport " var "=" val "\nexec '" (s/replace-all bin "'" "'\"'\"'")
+                                   "' \"$@\"\n") 448)
+      path (error "could not write a daemon launcher"))))
+
+;; ---------------------------------------------------------------------------
+;; Part dl
+;; ---------------------------------------------------------------------------
+
+;; Touch the last byte of every owned view so the snapshot is observed; returns the byte total.
+(def- owned-bytes ((vs (list bulk/BulkView)) (n i64)) -> i64
+  (if (null vs) n
+    (let* ((b (bulk/bulkview-bytes (car vs))) (k (slice-len b)))
+      (if (and (fx> k 0) (fx< (slice-ref b (fx- k 1)) 0)) (error "bad byte"))
+      (owned-bytes (cdr vs) (fx+ n k)))))
+
+;; Touch the first and last byte of every borrowed view; returns the byte total.
+(def- view-bytes ((vs (list bulk/ArenaView)) (n i64)) -> i64 !fs-ro
+  (if (null vs) n
+    (let* ((v (car vs)) (sz (bulk/arenaview-size v)))
+      (if (fx> sz 0) (progn (bulk/arena-read-bytes v 0 1) (bulk/arena-read-bytes v (fx- sz 1) 1)))
+      (view-bytes (cdr vs) (fx+ n sz)))))
+
+;; One timed download: 0 owned snapshot, 1 DlBuf, 2 scoped view. Returns nanoseconds.
+(def- down ((sess rt/RtSession) (b bulk/DlBuf) (hs (list i64)) (mode i64) (want i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (n (cond
+              ((fx= mode 0) (owned-bytes (value (bulk/rt-download-multi-bytes sess hs)) 0))
+              ((fx= mode 1) (view-bytes (value (bulk/rt-download-multi-into! sess b hs)) 0))
+              (t (value (bulk/rt-with-download-multi-arena sess hs (lambda ((vs (list bulk/ArenaView))) (view-bytes vs 0)))))))
+         (dt (fx- (sys-time-ns) t0)))
+    (if (fx= n want) dt (error "download byte count mismatch"))))
+
+;; Sum k timed downloads of one mode.
+(def- run-n ((sess rt/RtSession) (b bulk/DlBuf) (hs (list i64)) (mode i64) (want i64) (k i64) (acc i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (if (fx= k 0) acc (run-n sess b hs mode want (fx- k 1) (fx+ acc (down sess b hs mode want)))))
+
+;; Mean daemon-side copy nanoseconds per download over k DlBuf downloads (UPLOAD_MULTI_PROFILE).
+(def- daemon-copy-ns ((sess rt/RtSession) (b bulk/DlBuf) (hs (list i64)) (want i64) (k i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (legacy (rt/rt-rpc sess "UPLOAD_MULTI_PROFILE reset"))
+  (run-n sess b hs 1 want k 0)
+  (let* ((rep (legacy (rt/rt-rpc sess "UPLOAD_MULTI_PROFILE")))
+         (parts (s/split-ws (s/trim (at (s/split-str rep "/") 1))))
+         (calls (s/parse-int-strict (nth 0 parts))) (copy (s/parse-int-strict (nth 4 parts))))
+    (if (or (null calls) (null copy) (fx<= calls 0)) 0 (fx/ copy calls))))
+
+;; ABBA owned (A) versus DlBuf (B), then the scoped view; prints one line and returns a JSON fragment.
+(def- dl-case ((sess rt/RtSession) (b bulk/DlBuf) (label str) (hs (list i64)) (bytes i64) (k i64)) -> str
+  (!io !fs !fs-ro !net !try)
+  (let* ((_w (fx+ (run-n sess b hs 0 bytes 3 0) (run-n sess b hs 1 bytes 3 0)))
+         (a1 (run-n sess b hs 0 bytes k 0)) (b1 (run-n sess b hs 1 bytes k 0))
+         (b2 (run-n sess b hs 1 bytes k 0)) (a2 (run-n sess b hs 0 bytes k 0))
+         (ta (fx/ (fx+ a1 a2) (fx* 2 k))) (tb (fx/ (fx+ b1 b2) (fx* 2 k)))
+         (tv (fx/ (run-n sess b hs 2 bytes k 0) k))
+         (dma (daemon-copy-ns sess b hs bytes k)))
+    (print (cat label ": owned " (ratio ta 1000) " us -> DlBuf " (ratio tb 1000) " us (" (ratio ta tb) "x, "
+                (ratio bytes tb) " GB/s); scoped view " (ratio tv 1000) " us; daemon DMA " (ratio dma 1000) " us ("
+                (ratio bytes dma) " GB/s)"))
+    (cat "{\"part\":\"dl\",\"case\":\"" label "\",\"bytes\":" (str bytes) ",\"owned_us\":" (ratio ta 1000)
+         ",\"dlbuf_us\":" (ratio tb 1000) ",\"view_us\":" (ratio tv 1000) ",\"daemon_copy_us\":" (ratio dma 1000) "}")))
+
+;; f32 tensors of the given element counts with distinct contents.
+(def- tensors ((ns (list i64)) (k i64) (acc (list bulk/BulkTensor))) -> (list bulk/BulkTensor)
+  (if (null ns) (reverse acc)
+    (tensors (cdr ns) (fx+ k 1)
+             (cons (bulk/make-bulktensor "f32" (car ns) (s/repeat (bytes-u32 (fx+ 1065353216 k)) (car ns))) acc))))
+
+;; The download workloads: label, f32 element counts per tensor, samples per ABBA block.
+(def- dl-cases () -> (list (list any))
+  (list (list "TBE B=256 1.7MB" (list 425984) 40) (list "TBE B=2048 13.6MB" (list 3407872) 16)
+        (list "TBE 4x B=512 13.6MB" (list 851968 851968 851968 851968) 16)
+        (list "4MiB" (list 1048576) 30) (list "32MiB" (list 8388608) 8)))
+
+;; Payload capacity of the benchmark DlBuf: the largest case plus its descriptor table.
+(def- dl-cap () -> i64 33558528)
+
+;; Sum of a list of element counts.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Run every case on one session and return the JSON fragments.
+(def- dl-all ((sess rt/RtSession) (b bulk/DlBuf) (cs (list (list any))) (prefix str) (acc (list str))) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (if (null cs) (reverse acc)
+    (let* ((c (car cs)) ((ns (list i64)) (nth 1 c))
+           (hs (value (bulk/rt-upload-multi-bytes sess (tensors ns 0 nil))))
+           (bytes (fx* 4 (sum-list ns 0)))
+           (j (dl-case sess b (cat prefix (nth 0 c)) hs bytes (nth 2 c))))
+      (legacy (rt/rt-epoch-pop sess nil))
+      (legacy (rt/rt-epoch-push sess))
+      (dl-all sess b (cdr cs) prefix (cons j acc)))))
+
+;; One daemon for part dl, always stopped.
+(def- dl-daemon ((bin str) (backend str) (prefix str) (cs (list (list any)))) -> (list str) (!io !fs !fs-ro !exec !net !try)
+  (let* (((sess rt/RtSession) (legacy (rt/rt-start bin backend)))
+         (run (xa-try (lambda ()
+                        (legacy (rt/rt-epoch-push sess))
+                        (let* ((b (value (bulk/rt-dl-buf-alloc sess (dl-cap))))
+                               (js (dl-all sess b cs prefix nil)))
+                          (value (bulk/rt-dl-buf-free b))
+                          (legacy (rt/rt-epoch-pop sess nil))
+                          js))))
+         (stop (rt/rt-stop sess)))
+    (if (not (equal stop (cons 'ok 0))) (error (cat "daemon shutdown failed: " (str stop))))
+    (if (eq (at run 0) 'ok) (at run 1) (error (str (at run 1))))))
+
+;; Part dl: registered arena (default), then the staged pipeline and the pageable fallback.
+(def- part-dl ((dir str) (bin str) (backend str)) -> (list str) (!io !fs !fs-ro !exec !net !try)
+  (let ((tbe (list (list "TBE B=256 1.7MB" (list 425984) 30) (list "TBE B=2048 13.6MB" (list 3407872) 12))))
+    (print (cat "bench_cr7_zerocopy_dl part dl: backend " backend))
+    (append (dl-daemon bin backend "" (dl-cases))
+            (dl-daemon (launcher dir bin "ALIEN_ML_BULK_PIN_ARENA" "0") backend "staged " tbe)
+            (dl-daemon (launcher dir bin "ALIEN_ML_BULK_PIN_ARENA" "pageable") backend "pageable " tbe))))
+
+;; ---------------------------------------------------------------------------
+;; Part hstu
+;; ---------------------------------------------------------------------------
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; Prefix offsets of b sequences with lengths uniform in [1, s].
+(def- offs-fill! ((v !i64-vec) (i i64) (b i64) (s i64) (x i64) (acc i64)) -> !i64-vec
+  (if (fx> i b) v
+    (let (((v1 !i64-vec) (put v i acc)))
+      (offs-fill! v1 (fx+ i 1) b s (lcg x) (fx+ acc (fx+ 1 (fxmod (fxshr x 8) s)))))))
+
+;; Shape: label, batch, max length, heads, head dim, bias (0 none, 1 rel per head, -1 dense [1, 1, S, S]).
+(struct HShape (name str) (b i64) (s i64) (h i64) (d i64) (bias i64))
+
+;; Uploaded inputs of one shape on one daemon.
+(struct HIn (sess rt/RtSession) (q i64) (k i64) (offs i64) (bias (? i64)) (bh i64) (tl i64))
+
+;; Upload one shape's inputs (identical data on every daemon).
+(def- hstu-setup ((sess rt/RtSession) (sh HShape)) -> HIn (!io !fs !net !try)
+  (let* ((b (hshape-b sh)) (s (hshape-s sh)) (h (hshape-h sh)) (k (hshape-bias sh))
+         (o (offs-fill! (i64-vec-make (fx+ b 1) 0) 0 b s (lcg (fx+ 17 b)) 0))
+         (tl (i64-vec-ref o b)) (n (fx* tl (fx* h (hshape-d sh))))
+         (nb (cond ((fx= k 0) 0) ((fx> k 0) (fx* h (fx- (fx* 2 s) 1))) (t (fx* s s)))))
+    (make-hin sess (legacy (rt/rt-upload-f32 sess (rnd 1 n 0.6))) (legacy (rt/rt-upload-f32 sess (rnd 2 n 1.0)))
+              (legacy (rt/rt-upload-i64 sess o)) (if (fx= nb 0) nil (legacy (rt/rt-upload-f32 sess (rnd 3 nb 0.3))))
+              (cond ((fx= k 0) 0) ((fx> k 0) h) (t -1)) tl)))
+
+;; Sends one raw V1 line and returns the payload of its "OK 7 <payload>" reply.
+(def- raw ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (let ((rep (s/trim (legacy (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+    (cond ((equal rep "OK 7") "") ((s/starts-with rep "OK 7 ") (s/trim (sub rep 5 (len rep)))) (t (error (cat line ": " rep))))))
+
+;; Launch the forward (what 1) or backward (what 2) once; returns the output handle.
+(def- hstu-call ((x HIn) (sh HShape) (what i64)) -> i64 (!io !net !try)
+  (let ((sess (hin-sess x)) (b (hshape-b sh)) (h (hshape-h sh)) (d (hshape-d sh)) (s (hshape-s sh)))
+    (legacy (if (fx= what 1)
+              (rt/rt-hstu-attn-fwd sess (hin-q x) (hin-k x) (hin-k x) (hin-offs x) (hin-bias x) b (hin-tl x) h d s
+                                   (hin-bh x) 0.125 1 t)
+              (rt/rt-hstu-attn-bwd sess (hin-q x) (hin-q x) (hin-k x) (hin-k x) (hin-offs x) (hin-bias x) b (hin-tl x)
+                                   h d s (hin-bh x) 0.125 1 t)))))
+
+;; One eager forward and backward, so modules load before any capture.
+(def- hstu-eager ((x HIn) (sh HShape)) -> bool (!io !net !try)
+  (legacy (rt/rt-free (hin-sess x) (hstu-call x sh 1)))
+  (legacy (rt/rt-free (hin-sess x) (hstu-call x sh 2)))
+  t)
+
+;; CUDA Graph replay microseconds per step of the forward (what 1) or backward (what 2).
+(def- graph-us ((x HIn) (sh HShape) (what i64) (iters i64)) -> f64 (!io !net !try)
+  (let* ((sess (hin-sess x))
+         (_b (raw sess "CGRAPH_BEGIN"))
+         (out (hstu-call x sh what))
+         (gid (raw sess "CGRAPH_END"))
+         (_r (raw sess (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (ms (get (legacy (rt/rt-info sess)) "last_batch_ms")))
+    (raw sess (cat "CGRAPH_FREE " gid))
+    (legacy (rt/rt-free sess out))
+    (f64* (f64 ms) 1000.0)))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v))) (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Interleaved samples of one metric on the three daemons: medians (baseline fast auto).
+(def- trio ((xs (list HIn)) (sh HShape) (what i64) (rounds i64) (a (list f64)) (b (list f64)) (c (list f64))) -> (list f64)
+  (!io !net !try)
+  (if (fx= rounds 0) (list (median a) (median b) (median c))
+    (let* ((t0 (graph-us (nth 0 xs) sh what 50)) (t2 (graph-us (nth 1 xs) sh what 50)) (t1 (graph-us (nth 2 xs) sh what 50)))
+      (trio xs sh what (fx- rounds 1) (cons t0 a) (cons t2 b) (cons t1 c)))))
+
+;; Two-decimal f64.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Print one metric row (auto / best of baseline and fast) and return its JSON fragment.
+(def- hstu-report ((sh HShape) (label str) (m (list f64))) -> str !io
+  (let* ((t0 (nth 0 m)) (t2 (nth 1 m)) (t1 (nth 2 m)) (best (if (f64< t0 t2) t0 t2)))
+    (print (cat "  " (hshape-name sh) " " label ": baseline " (f2 t0) " us, fast " (f2 t2) " us, auto " (f2 t1)
+                " us (auto/best " (f2 (f64/ t1 best)) ", vs baseline " (f2 (f64/ t0 t1)) "x)"))
+    (cat "{\"part\":\"hstu\",\"shape\":\"" (hshape-name sh) "\",\"metric\":\"" label "\",\"baseline_us\":" (f2 t0)
+         ",\"fast_us\":" (f2 t2) ",\"auto_us\":" (f2 t1) "}")))
+
+;; Measure one shape on the three daemons (baseline, fast, auto) and free its inputs.
+(def- hstu-shape ((ss (list rt/RtSession)) (sh HShape)) -> (list str) (!io !fs !net !try)
+  (let* ((xs (list (hstu-setup (nth 0 ss) sh) (hstu-setup (nth 1 ss) sh) (hstu-setup (nth 2 ss) sh)))
+         (_e (list (hstu-eager (nth 0 xs) sh) (hstu-eager (nth 1 xs) sh) (hstu-eager (nth 2 xs) sh)))
+         (_w (trio xs sh 1 1 nil nil nil))
+         (f (trio xs sh 1 5 nil nil nil)) (b (trio xs sh 2 5 nil nil nil)))
+    (list (hstu-report sh "fwd" f) (hstu-report sh "bwd" b))))
+
+;; Shapes: tiny bias backward (rule B), sparse D > 64 tiles (rule A), small unbiased, and the large layers.
+(def- hstu-shapes () -> (list HShape)
+  (list (make-hshape "tiny-rel 4x16x1x32" 4 16 1 32 1) (make-hshape "tiny-rel 64x16x1x32" 64 16 1 32 1)
+        (make-hshape "tiny-dense 16x16x4x128" 16 16 4 128 -1) (make-hshape "sparse-d128 64x16x4x128" 64 16 4 128 1)
+        (make-hshape "sparse-d96 64x20x4x96" 64 20 4 96 0) (make-hshape "small 16x64x2x64" 16 64 2 64 0)
+        (make-hshape "short 2048x8x2x32" 2048 8 2 32 0) (make-hshape "ranker 128x256x2x32" 128 256 2 32 1)
+        (make-hshape "flagship 256x128x4x64" 256 128 4 64 -1) (make-hshape "wide 64x256x8x64" 64 256 8 64 1)))
+
+;; Run every shape.
+(def- hstu-all ((ss (list rt/RtSession)) (xs (list HShape)) (acc (list str))) -> (list str) (!io !fs !net !try)
+  (if (null xs) acc (hstu-all ss (cdr xs) (append acc (hstu-shape ss (car xs))))))
+
+;; Part hstu: three CUDA daemons, always stopped.
+(def- part-hstu ((dir str) (bin str)) -> (list str) (!io !fs !fs-ro !exec !net !try)
+  (let* ((ss (list (legacy (rt/rt-start (launcher dir bin "ALIEN_ML_HSTU_FAST" "0") "cuda"))
+                   (legacy (rt/rt-start (launcher dir bin "ALIEN_ML_HSTU_FAST" "2") "cuda"))
+                   (legacy (rt/rt-start (launcher dir bin "ALIEN_ML_HSTU_FAST" "1") "cuda"))))
+         (_p (print "bench_cr7_zerocopy_dl part hstu: CUDA Graph replay, ALIEN_ML_HSTU_FAST=0 / 2 / 1"))
+         (run (xa-try (lambda () (hstu-all ss (hstu-shapes) nil)))))
+    (rt/rt-stop (nth 0 ss))
+    (rt/rt-stop (nth 1 ss))
+    (rt/rt-stop (nth 2 ss))
+    (if (eq (at run 0) 'ok) (at run 1) (error (str (at run 1))))))
+
+;; Resolve the daemon, run the selected parts and write the optional JSON.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
+         (part (sh/getenv-or "ALIEN_BENCH_PART" "all"))
+         (backend (sh/getenv-or "ALIEN_ML_BENCH_BACKEND" "cuda"))
+         (dir (sh/mktemp-dir "alien-cr7-bench"))
+         (run (xa-try (lambda ()
+                        (append (if (equal part "hstu") nil (part-dl dir bin backend))
+                                (if (or (equal part "dl") (not (equal backend "cuda"))) nil (part-hstu dir bin)))))))
+    (sh/rm-rf dir)
+    (if (not (eq (at run 0) 'ok)) (error (str (at run 1))))
+    (let ((out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+      (if (not (equal out ""))
+        (sh/write-atomic out (cat "{\"bench\":\"cr7_zerocopy_dl\",\"results\":[" (string-join (at run 1) ",") "]}\n") 420)))
+    (print "BENCH_CR7_ZEROCOPY_DL_DONE")
+    0))

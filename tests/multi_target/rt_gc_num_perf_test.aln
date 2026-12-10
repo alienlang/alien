@@ -1,0 +1,310 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/rt_gc_num_perf_test.aln
+;;; Hostile multi-target parity and soundness torture suite for runtime optimizations in:
+;;; - GC nursery/major/sbin scanners, remset dedup, with-arena evacuation, LOS (>= 256 KiB),
+;;;   weak-ref/symbol sweep, rt_alloc_clo, rt_fbip_reverse/rt_w1s_rev_copy, and ACR nurseries.
+;;; - Numeric formatting & parsing: i64->str extremes (-2^60, 2^60-1, 0, -1, SWAR8 boundaries),
+;;;   BigInt formatting/parsing, and Ryu f64->str / f64 parse round-trip exactness (-0.0, NaN,
+;;;   Inf, subnormals, 1..17 digit positional + scientific formats).
+;;; Verifies exact parity across: x86-64 (-O1, -O2 --verify-ir, -O2 --gc-size 65536),
+;;; AArch64 (qemu-aarch64), Wasm32 (node), ACR (--acr --gc-size 65536), and alien-air-eval.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Prints a PASS/FAIL line and returns 0 on pass or 1 on failure.
+(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Reads an environment variable or returns fallback when unset or empty.
+(def- env-or ((k str) (d str)) -> str !exec
+  (let ((v (sh/getenv k))) (if (and (stringp v) (fx> (len v) 0)) v d)))
+
+;; Runs a command and returns (ok . trimmed-output).
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+
+;; Portable torture source (Part 1): GC64K churn, aliased pairs, reverse crossing nursery wraps,
+;; closures (rt_alloc_clo fast/slow), old->young remset dedup, with-arena evacuation, LOS (>= 256 KiB),
+;; and weak/interned symbol churn.
+(def- src-gc-part () -> str
+  (cat "(def- mk-list ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+       "(def- sum-list ((xs any) (acc i64)) -> i64\n"
+       "  (if (pairp xs) (sum-list (cdr xs) (fx+ acc (int (car xs)))) acc))\n"
+       "(def- mk-alias-tree ((d i64) (v i64)) -> any\n"
+       "  (if (fx<= d 0) (cons (str (fx+ v 100000)) v)\n"
+       "    (let ((sub (mk-alias-tree (fx- d 1) (fx+ v 1))))\n"
+       "      (if (fx= (fxand d 1) 0) (cons sub sub)\n"
+       "        (cons sub (mk-alias-tree (fx- d 1) (fx+ v 17)))))))\n"
+       "(def- check-alias ((t any)) -> i64\n"
+       "  (if (pairp t)\n"
+       "    (if (stringp (car t)) (fx+ (len (car t)) (int (cdr t)))\n"
+       "      (fx+ (check-alias (car t)) (check-alias (cdr t))))\n"
+       "    0))\n"
+       "(def- clo-churn ((i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((a (fx+ i 3)) (b (fx* i 5)) (c (fx+ i 7))\n"
+       "           (f (lambda ((x i64)) -> i64 (fx+ x (fx+ a (fx+ b c))))))\n"
+       "      (clo-churn (fx+ i 1) n (fx+ acc (f (fxand i 15)))))))\n"
+       "(def- remset-churn ((v !vec) (i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) (len (vec-ref v 0))\n"
+       "    (let* ((s (cat \"k\" (str (fx+ i 1000000))))\n"
+       "           ((v1 !vec) (vec-set v 0 s))\n"
+       "           ((v2 !vec) (vec-set v1 0 s))\n"
+       "           ((v3 !vec) (vec-set v2 (fxand i 31) (cons s (str i)))))\n"
+       "      (remset-churn v3 (fx+ i 1) n))))\n"
+       "(def- arena-churn ((i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((res (with-arena\n"
+       "                 (let* ((xs (mk-list 120 nil))\n"
+       "                        (rx (reverse xs))\n"
+       "                        (m (put (put (map) \"a\" (str (fx+ i 50000))) \"b\" (car rx))))\n"
+       "                   (cons (get m \"a\") (fx+ (int (get m \"b\")) (sum-list rx 0)))))))\n"
+       "      (arena-churn (fx+ i 1) n (fx+ acc (fx+ (len (car res)) (int (cdr res))))))))\n"
+       "(def- sym-churn ((i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) 1\n"
+       "    (let ((_s (sym (cat \"rt_gc_weak_tmp_\" (str i)))))\n"
+       "      (sym-churn (fx+ i 1) n))))\n"
+       "(def- fill-los-str ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-los-str (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- gc-suite () -> str\n"
+       "  (let* ((xs (mk-list 900 nil))\n"
+       "         (rx1 (reverse xs))\n"
+       "         (rx2 (reverse (cons 0 rx1)))\n"
+       "         (atree (mk-alias-tree 7 11))\n"
+       "         (c-sum (clo-churn 0 400 0))\n"
+       "         (rs (remset-churn (vec-make 32 nil) 0 500))\n"
+       "         (as (arena-churn 0 40 0))\n"
+       "         (blk \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")\n"
+       "         (los-s (fill-los-str (strbuf-new 270000) blk 4200))\n"
+       "         (los-v (u8-vec-make 270000 73))\n"
+       "         (keep-sym (sym \"rt_gc_sym_keep_42\"))\n"
+       "         (_sc (sym-churn 0 250))\n"
+       "         (los-cdr-pair (cons (cat \"young-\" (str 99)) (fill-los-str (strbuf-new 270000) blk 4200)))\n"
+       "         (keep (cons los-s (put (map) \"los\" los-v)))\n"
+       "         (after-los (arena-churn 0 30 (clo-churn 0 300 0)))\n"
+       "         (sym-ok (if (eq keep-sym (sym (cat \"rt_gc_sym_keep_\" (str 42)))) 1 0))\n"
+       "         (los-ok (if (and (fx= (len (car keep)) 268800)\n"
+       "                          (fx= (byte (car keep) 0) 48)\n"
+       "                          (fx= (byte (car keep) 268799) 102)\n"
+       "                          (fx= (len (cdr los-cdr-pair)) 268800)\n"
+       "                          (equal (car los-cdr-pair) \"young-99\")\n"
+       "                          (fx= (len (get (cdr keep) \"los\")) 270000)\n"
+       "                          (fx= (at (get (cdr keep) \"los\") 269999) 73)) 1 0)))\n"
+       "    (cat \"GC=\" (str (sum-list rx2 0)) \":\" (str (check-alias atree)) \":\"\n"
+       "         (str c-sum) \":\" (str rs) \":\" (str as) \":\" (str after-los) \":1:\"\n"
+       "         (str sym-ok) \":\" (str los-ok))))\n"))
+
+;; Portable torture source (Part 2): i64->str extremes, string->number, BigInts, and Ryu f64 round-trip.
+(def- src-num-part () -> str
+  (cat "(def- check-int-list ((xs (list any)) (bad i64)) -> i64\n"
+       "  (if (null xs) bad\n"
+       "    (let* ((v (car xs)) (s (str v)) (p (int s)))\n"
+       "      (check-int-list (cdr xs) (if (equal p v) bad (fx+ bad 1))))))\n"
+       "(def- check-f64-rt ((xs (list any)) (bad i64)) -> i64\n"
+       "  (if (null xs) bad\n"
+       "    (let* ((bits (car xs))\n"
+       "           (x (bits->f64 bits))\n"
+       "           (s (f64->str x))\n"
+       "           (y (f64 s))\n"
+       "           (ok (if (f64= x x) (equal (f64->bits y) bits) (not (f64= y y)))))\n"
+       "      (check-f64-rt (cdr xs) (if ok bad (fx+ bad 1))))))\n"
+       "(def- check-f64-exact ((pairs (list any)) (bad i64)) -> i64\n"
+       "  (if (null pairs) bad\n"
+       "    (let* ((pr (car pairs)) (x (car pr)) (want (cdr pr)) (got (f64->str x))\n"
+       "           (rt (f64 got))\n"
+       "           (ok (and (equal got want) (equal (f64->bits rt) (f64->bits x)))))\n"
+       "      (check-f64-exact (cdr pairs) (if ok bad (fx+ bad 1))))))\n"
+       "(def- sweep-f64 ((i i64) (n i64) (bad i64)) -> i64\n"
+       "  (if (fx>= i n) bad\n"
+       "    (let* ((x1 (f64/ (f64 (fx+ (fx* i 9973) 1)) 1000.0))\n"
+       "           (x2 (f64* (f64 (fx+ (fx* i 1234567) 89)) 1e-11))\n"
+       "           (x3 (f64* (f64 (fx+ (fx* i 987654321) 17)) 1e19))\n"
+       "           (b1 (if (equal (f64->bits (f64 (f64->str x1))) (f64->bits x1)) 0 1))\n"
+       "           (b2 (if (equal (f64->bits (f64 (f64->str x2))) (f64->bits x2)) 0 1))\n"
+       "           (b3 (if (equal (f64->bits (f64 (f64->str x3))) (f64->bits x3)) 0 1)))\n"
+       "      (sweep-f64 (fx+ i 1) n (fx+ bad (fx+ b1 (fx+ b2 b3)))))))\n"
+       "(def- num-suite () -> str\n"
+       "  (let* ((min-fx -1152921504606846976)\n"
+       "         (max-fx 1152921504606846975)\n"
+       "         (b60 (+ max-fx 1))\n"
+       "         (bm60 (- min-fx 1))\n"
+       "         (b100 (* (* b60 b60) 1000000007))\n"
+       "         (ints (list 0 1 -1 9 -9 10 -10 99 -99 100 -100 9999 -9999 10000 -10000\n"
+       "                     99999 -99999 100000 -100000 999999 -999999 1000000 -1000000\n"
+       "                     9999999 -9999999 10000000 -10000000 99999999 -99999999\n"
+       "                     100000000 -100000000 999999999999 -999999999999\n"
+       "                     1000000000000 -1000000000000 9999999999999999 -9999999999999999\n"
+       "                     min-fx max-fx b60 bm60 b100 (- 0 b100)))\n"
+       "         (ibad (check-int-list ints 0))\n"
+       "         (p-ok (if (and (equal (int \"  -1234567890123456\") -1234567890123456)\n"
+       "                        (equal (int \"  +987654321098765\") 987654321098765)\n"
+       "                        (equal (str min-fx) \"-1152921504606846976\")\n"
+       "                        (equal (str max-fx) \"1152921504606846975\")\n"
+       "                        (equal (str b60) \"1152921504606846976\")\n"
+       "                        (equal (str bm60) \"-1152921504606846977\")\n"
+       "                        (equal (f64->str (bits->f64 9223372036854775808)) \"-0.0\")\n"
+       "                        (equal (f64->bits (f64 \"-0.0\")) 9223372036854775808)) 1 0))\n"
+       "         (f-bits (list 0 9223372036854775808 1 9223372036854775809\n"
+       "                       4503599627370495 4503599627370496 9218868437227405311\n"
+       "                       18442240474082181119 9218868437227405312 18442240474082181120\n"
+       "                       9221120237041090560 4607182418800017408 4607182418800017409\n"
+       "                       4614256656552045848 4591870180066957722 4599075939470750515\n"
+       "                       4890909195324358656 4890909195324358655))\n"
+       "         (fbad (check-f64-rt f-bits 0))\n"
+       "         (exact-pairs (list (cons 0.0 \"0.0\") (cons -0.0 \"-0.0\") (cons 0.1 \"0.1\")\n"
+       "                            (cons 0.2 \"0.2\") (cons 0.3 \"0.3\")\n"
+       "                            (cons 0.30000000000000004 \"0.30000000000000004\")\n"
+       "                            (cons 0.5 \"0.5\") (cons 0.25 \"0.25\") (cons 12.5 \"12.5\")\n"
+       "                            (cons 100.0 \"100.0\") (cons 1e14 \"100000000000000.0\")\n"
+       "                            (cons 1e15 \"1.0e+15\") (cons 1e-4 \"0.0001\") (cons 1e-5 \"1.0e-5\")\n"
+       "                            (cons 3.141592653589793 \"3.141592653589793\")\n"
+       "                            (cons 1.2345678901234567 \"1.2345678901234567\")\n"
+       "                            (cons 1.0000000000000002 \"1.0000000000000002\")\n"
+       "                            (cons 0.00012345678901234567 \"0.00012345678901234567\")\n"
+       "                            (cons 12345678.901234567 \"12345678.901234567\")\n"
+       "                            (cons 12345678901234.566 \"12345678901234.566\")\n"
+       "                            (cons 9007199254740991.0 \"9.007199254740991e+15\")\n"
+       "                            (cons 1e-100 \"1.0e-100\") (cons 1e100 \"1.0e+100\")\n"
+       "                            (cons 1e-300 \"1.0e-300\") (cons 1e300 \"1.0e+300\")\n"
+       "                            (cons 1.7976931348623157e+308 \"1.7976931348623157e+308\")))\n"
+       "         (ebad (check-f64-exact exact-pairs 0))\n"
+       "         (sbad (sweep-f64 0 400 0)))\n"
+       "    (cat \"|NUM=\" (str ibad) \":\" (str p-ok) \":\" (str fbad) \":\" (str ebad) \":\" (str sbad))))\n"
+       "(def run-all () -> str (cat (gc-suite) (num-suite)))\n"
+       "(def xa-cli-main () -> i64 !io (print (run-all)) 0)\n"))
+
+;; Compact pure fixture for alien-air-eval --check-facts (same numeric + GC primitives, low fuel).
+(def- src-air-eval () -> str
+  (cat "(def- mk-list ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+       "(def- sum-list ((xs any) (acc i64)) -> i64\n"
+       "  (if (pairp xs) (sum-list (cdr xs) (fx+ acc (int (car xs)))) acc))\n"
+       "(def run-air () -> str\n"
+       "  (let* ((rx (reverse (mk-list 40 nil)))\n"
+       "         (s0 (str -1152921504606846976))\n"
+       "         (s1 (str 1152921504606846975))\n"
+       "         (s2 (f64->str 3.141592653589793))\n"
+       "         (s3 (f64->str -0.0))\n"
+       "         (s4 (f64->str 1.2345678901234567))\n"
+       "         (s5 (f64->str 1e-100))\n"
+       "         (ok (if (and (equal s0 \"-1152921504606846976\") (equal s1 \"1152921504606846975\")\n"
+       "                      (equal (f64 s2) 3.141592653589793) (equal s3 \"-0.0\")\n"
+       "                      (equal (f64 s4) 1.2345678901234567) (equal (f64 s5) 1e-100)\n"
+       "                      (equal (int \"  -98765432109876\") -98765432109876)) 1 0)))\n"
+       "    (cat \"AIR=\" (str (sum-list rx 0)) \":\" (str ok))))\n"
+       "(def xa-cli-main () -> i64 !io (print (run-air)) 0)\n"))
+
+;; ACR green-actor nursery churn fixture (compiled with --acr -O2 --gc-size 65536).
+(def- src-acr () -> str
+  (cat "(def- actor-work ((id i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let* ((xs (with-arena (reverse (cons id (cons n (cons (fx+ id n) nil))))))\n"
+       "           (s (f64->str (f64/ (f64 (fx+ (fx* id 1000) n)) 100.0)))\n"
+       "           (p (f64 s)))\n"
+       "      (actor-work id (fx- n 1) (fx+ acc (fx+ (int (car xs)) (if (f64= p (f64 s)) (len s) -999)))))))\n"
+       "(def- spawn-all ((me (pid any)) (i i64) (n i64)) -> i64 !actors\n"
+       "  (if (fx>= i n) 0\n"
+       "    (progn\n"
+       "      (spawn (lambda () (send me (actor-work i 120 0))) nil)\n"
+       "      (spawn-all me (fx+ i 1) n))))\n"
+       "(def- collect-all ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= n 0) acc (collect-all (fx- n 1) (fx+ acc (int (recv))))))\n"
+       "(def xa-cli-main () -> i64 (!io !actors)\n"
+       "  (let ((me (self)))\n"
+       "    (spawn-all me 0 24)\n"
+       "    (print (cat \"ACR=\" (str (collect-all 24 0))))\n"
+       "    0))\n"))
+
+;; Runs x86-64 (-O1, -O2 --verify-ir, -O2 GC64K), ACR (--acr --gc-size 65536), and alien-air-eval checks.
+(def- check-x64-acr-air ((alien str) (comp str) (air-ev str) (dir str) (core-p str) (air-p str) (acr-p str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let* ((b1 (cat dir "/rt_x64_o1"))
+         (b2 (cat dir "/rt_x64_o2"))
+         (bg (cat dir "/rt_x64_gc64k"))
+         (ba (cat dir "/rt_air_x64"))
+         (bc (cat dir "/rt_acr_gc64k"))
+         (al (cat dir "/rt_air.airl"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" core-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" core-p "--bin" b2) ""))
+         (cg (sh/exec-cmd (list alien "--compiler" comp "-O2" "--gc-size" "65536" "--file" core-p "--bin" bg) ""))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" air-p "--bin" ba) ""))
+         (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" air-p "--out" al) ""))
+         (cc (sh/exec-cmd (list alien "--compiler" comp "--acr" "-O2" "--gc-size" "65536" "--file" acr-p "--bin" bc) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at cg 0) 0) (run-bin (list bg)) (cons nil (cat (at cg 1) (at cg 2)))))
+         (rgs (if (fx= (at cg 0) 0)
+                (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" bg) "")
+                (vec -1 "" "build failed")))
+         (ra (if (fx= (at ca 0) 0) (run-bin (list ba)) (cons nil (cat (at ca 1) (at ca 2)))))
+         (rc (if (fx= (at cc 0) 0) (run-bin (list bc)) (cons nil (cat (at cc 1) (at cc 2)))))
+         (ae (if (and (fx= (at cl 0) 0) (sh/exec-p air-ev))
+               (sh/exec-cmd (list air-ev "--check-facts" "--file" al "--call" "run-air") "")
+               (vec -1 "" "missing")))
+         (out1 (cdr r1))
+         (gs-err (cat (at rgs 1) (at rgs 2)))
+         (maj-ok (and (fx= (at rgs 0) 0) (s/contains gs-err "MAJOR=") (not (s/contains gs-err "MAJOR=0 "))))
+         (f0 (fx+ (ck (and (car r1) (s/ends-with out1 "|NUM=0:1:0:0:0") (s/contains out1 ":1:1:1|NUM="))
+                      "x86-64 -O1 GC+LOS+arena+num+Ryu exactness" out1)
+                  (ck (and (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir == -O1 parity" (cdr r2))))
+         (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1) maj-ok)
+                              "x86-64 -O2 GC64K == -O1 parity (with MAJOR>0 verified)" (cat (cdr rg) " | " gs-err))
+                          (ck (and (car rc) (s/starts-with (cdr rc) "ACR=") (not (s/contains (cdr rc) "-")))
+                              "x86-64 --acr -O2 GC64K 24-actor nursery churn" (cdr rc)))))
+         (ae-out (let ((t0 (s/trim (at ae 1))))
+                   (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 34)) (sub t0 1 (fx- (len t0) 1)) t0)))
+         (f2 (fx+ f1 (if (sh/exec-p air-ev)
+                       (ck (and (fx= (at ae 0) 0) (car ra) (equal ae-out (cdr ra)))
+                           "alien-air-eval --check-facts == native parity" (cat "ae=" ae-out " nat=" (cdr ra)))
+                       (progn (print (cat "[SKIP] alien-air-eval: " air-ev " not found")) 0)))))
+    (cons f2 out1)))
+
+;; Runs AArch64 (-O2 + GC64K under qemu-aarch64) and Wasm32 (-O2 under node) parity checks.
+(def- check-a64-and-wasm ((alien str) (comp str) (dir str) (core-p str) (exp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a2 (cat dir "/rt_a64_o2"))
+         (ag (cat dir "/rt_a64_gc64k"))
+         (w2 (cat dir "/rt_w32_o2.wasm"))
+         (qemu (sh/which "qemu-aarch64"))
+         (node (sh/which "node"))
+         (fa (if (and (stringp qemu) (fx> (len qemu) 0))
+               (let* ((ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" core-p "--bin" a2) ""))
+                      (cag (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--gc-size" "65536" "--file" core-p "--bin" ag) ""))
+                      (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2)) (cons nil (cat (at ca2 1) (at ca2 2)))))
+                      (rag (if (fx= (at cag 0) 0) (run-bin (list qemu ag)) (cons nil (cat (at cag 1) (at cag 2))))))
+                 (fx+ (ck (and (car ra2) (equal (cdr ra2) exp)) "AArch64 -O2 --verify-ir parity" (cdr ra2))
+                      (ck (and (car rag) (equal (cdr rag) exp)) "AArch64 -O2 GC64K parity" (cdr rag))))
+               (progn (print "[SKIP] AArch64 parity: qemu-aarch64 not found") 0)))
+         (fw (if (and (stringp node) (fx> (len node) 0))
+               (let* ((cw2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" core-p "--out-obj" w2) ""))
+                      (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                               "const wasi=new WASI({version:'preview1',args:['t']});"
+                               "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                               ".then(({instance})=>wasi.start(instance));"))
+                      (rw2 (if (fx= (at cw2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
+                 (ck (and (car rw2) (equal (cdr rw2) exp)) "Wasm32 -O2 (node) parity" (cdr rw2)))
+               (progn (print "[SKIP] Wasm32 parity: node not found") 0))))
+    (fx+ fa fw)))
+
+;; CLI entrypoint: orchestrates all multi-target GC, LOS, arena, ACR, and numeric parity checks.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "rt_gc_num_perf_"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (air-ev (env-or "AIR_EVAL" "build/alien-air-eval"))
+         (core-p (cat dir "/core.aln"))
+         (air-p (cat dir "/air.aln"))
+         (acr-p (cat dir "/acr.aln")))
+    (write-file core-p (cat (src-gc-part) (src-num-part)))
+    (write-file air-p (src-air-eval))
+    (write-file acr-p (src-acr))
+    (print "=== Multi-target GC / nursery / LOS / arena / ACR / numeric / Ryu parity test ===")
+    (let* ((r (check-x64-acr-air alien comp air-ev dir core-p air-p acr-p))
+           (f (fx+ (car r) (check-a64-and-wasm alien comp dir core-p (cdr r)))))
+      (sh/rm-rf dir)
+      (if (fx= f 0)
+        (progn (print "ALL rt_gc_num_perf_test CHECKS PASSED") 0)
+        (progn (print (cat "FAILED: " (str f) " check(s)")) 1)))))

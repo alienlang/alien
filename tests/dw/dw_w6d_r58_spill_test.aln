@@ -1,0 +1,81 @@
+;;; tests/dw/dw_w6d_r58_spill_test.aln -- Wave 6D Round-58 spill codec regressions: ALNSP1 files whose CRC-valid u64
+;;; row count lies outside the 61-bit fixnum range (bytes-u64-at returns a BigInt there, and both decoders' fx
+;;; comparison raised instead of failing closed) and a direct dw-spill-encode-kv past the 4,194,302-row cap (raised on
+;;; the 64 MiB string cap instead of returning DwErr). Default capabilities (dw.exec_spill also writes files);
+;;; main returns its marker.
+(import result :as res)
+(import sh :as sh)
+(import dw.schema :as s)
+(import dw.format :as fmt)
+(import dw.exec_spill :as sp)
+
+;; ---------------------------------------------------------------------------
+;; Spill codec row counts
+;; ---------------------------------------------------------------------------
+
+;; A 20-byte ALNSP1 file of kind (1 key/value partition, 2 sorted run) whose u64 row count is hi * 2^32 + lo, with a
+;; valid Castagnoli CRC32C footer, so only the row-count check stands between it and the decoders' arithmetic.
+(def spill-file ((tbl i64-vec) (kind i64) (lo i64) (hi i64)) -> str
+  (let ((body (cat "ALNSP1" (sub (bytes-u32 kind) 0 2) (bytes-u32 lo) (bytes-u32 hi))))
+    (cat body (bytes-u32 (fmt/dw-crc32c-slice tbl body 0 (len body))))))
+
+;; True when both decoders reject the kind-matching file of row count hi * 2^32 + lo as DwErrCorrupt.
+(def bad-count-ok ((tbl i64-vec) (lo i64) (hi i64)) -> bool
+  (and (match (sp/dw-spill-decode-kv tbl (spill-file tbl 1 lo hi))
+         ((res/Err (s/DwErrCorrupt _)) t)
+         (_ nil))
+       (match (sp/dw-spill-decode-i64-run tbl (spill-file tbl 2 lo hi))
+         ((res/Err (s/DwErrCorrupt _)) t)
+         (_ nil))))
+
+;; Row counts 2^63, 2^60 (the first BigInt), 2^64 - 1 and 2^60 - 1 (the largest fixnum, far too large for 20 bytes)
+;; all fail closed; a small partition still round-trips; a direct encode of 4,194,303 rows is DwErrValueTooLarge.
+(def spill-counts () -> bool
+  (let* ((tbl (fmt/dw-crc32c-make-table))
+         (ks (i64-vec-set (i64-vec-set (i64-vec-make 3 7) 1 -9) 2 1152921504606846975))
+         (vs (f64-vec-set (f64-vec-make 3 1.5) 2 -0.25)))
+    (and (bad-count-ok tbl 0 2147483648)
+         (bad-count-ok tbl 0 268435456)
+         (bad-count-ok tbl 4294967295 4294967295)
+         (bad-count-ok tbl 4294967295 268435455)
+         (match (sp/dw-spill-encode-kv tbl ks vs)
+           ((res/Ok raw)
+            (match (sp/dw-spill-decode-kv tbl raw)
+              ((res/Ok pr) (and (fx= (i64-vec-len (car pr)) 3) (fx= (i64-vec-ref (car pr) 2) 1152921504606846975)
+                                (f64= (f64-vec-ref (cdr pr) 2) -0.25)))
+              ((res/Err _) nil)))
+           ((res/Err _) nil))
+         (match (sp/dw-spill-encode-kv tbl (i64-vec-make 4194303 1) (f64-vec-make 4194303 0.0))
+           ((res/Err (s/DwErrValueTooLarge _)) t)
+           (_ nil)))))
+
+;; Write `n-chunks` identical skewed ALNSP1 frames (all key=42, val=1.0) into `fpath`.
+(def- write-skewed-stream ((tbl i64-vec) (fpath str) (n-chunks i64)) -> bool (!fs !try)
+  (match (sp/dw-spill-encode-kv tbl (i64-vec-make 100 42) (f64-vec-make 100 1.0))
+    ((res/Err _) nil)
+    ((res/Ok raw)
+     (let* ((frame (cat (bytes-u32 (len raw)) raw))
+            (all (bytes-concat (list frame frame frame frame))))
+       (and (fx= n-chunks 4)
+            (res/ok-p (res/from-try (xa-try (lambda () -> bool (bytes-write-file all fpath 420))))))))))
+
+;; Verify streaming spill enforces per-partition byte cap on skewed keys (returning DwErrValueTooLarge)
+;; and succeeds cleanly when the cap accommodates the partition.
+(def- stream-spill-skew-cap () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tbl (fmt/dw-crc32c-make-table)))
+    (sh/with-temp-dir "dw-spill-skew"
+      (lambda ((dir str)) -> bool
+        (let ((in-path (cat dir "/skew_in.alnsp1")))
+          (and (write-skewed-stream tbl in-path 4)
+               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 2048)
+                 ((res/Err (s/DwErrValueTooLarge _)) t)
+                 (_ nil))
+               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 16384)
+                 ((res/Ok pr) (and (fx= (car pr) 1) (f64= (cdr pr) 400.0)))
+                 (_ nil))))))))
+
+;; Runs the group.
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (if (and (spill-counts) (stream-spill-skew-cap))
+    "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED"
+    "FAIL dw w6d r58 spill-counts"))

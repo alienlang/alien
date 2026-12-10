@@ -1,0 +1,596 @@
+;;; tests/db/opus_r44_storage_seal.aln -- Opus-4 round 44 regressions for lib/db/storage.aln and wal.aln, sealing
+;;; reports/opus4-rev-r43.md on the r42 storage port. Run with (every mode must print OPUS_R44_STORAGE_SEAL_OK):
+;;;   build/alien --lib-dir lib [-O1|-O2|--gc-size 65536|--target aarch64-linux] --file tests/db/opus_r44_storage_seal.aln --run main
+;;; 1. CRIT-1: sys-rename reports a failed rename as nil, which safe-rename discarded, so a checkpoint whose MANIFEST
+;;;    rename failed carried on at E+1 (acknowledging commits into a WAL that recovery never reads and, when the unlinks
+;;;    succeeded, deleting the files MANIFEST still named) and disk-db-create returned a database without a MANIFEST.
+;;; 2. HIGH-1: disk-db-checkpoint ignored the fence, so a fenced handle rewrote MANIFEST and dropped its WAL.
+;;; 3. HIGH-2: a torn-tail rollover failing after its MANIFEST rename made disk-db-open-mode return a born-fenced handle.
+;;; 4. MED-1: the 64 MiB transaction budget counted payloads only, so a transaction within it whose frames passed the
+;;;    64 MiB string cap raised out of disk-db-exec-txn-checked and disk-db-exec-batch-checked.
+;;; 5. Group commits at exactly 64 MiB and 64 MiB + 1 byte both commit (one chunk, then two), a group commit past the cap
+;;;    also commits through the append-file path, and an automatic checkpoint of a snapshot past the string cap is a
+;;;    checkpoint error instead of a raise after the commit was acknowledged.
+;;; 6. pager_schema: a failed schema.aps rename (renameat EIO) must fail the open and unlink schema.aps.tmp, so no
+;;;    stale temporary file is left beside the table (like pager_vacuum's pager.db.vac cleanup).
+;;; Permission-based cases print [SKIP] when permission bits are not enforced (root). The strace cases (renameat EIO,
+;;; fdatasync EIO, openat EACCES on wal.2, each aimed at one path with -P) print [SKIP] when strace is missing, cannot
+;;; trace, or this binary is not x86-64 (under qemu-user strace would trace the emulator).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import db.pager_schema :as ps)
+(import sh :as sh)
+
+;; One transaction body as the storage commit entrypoints take it.
+(type R44Body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+
+;; Prints a labelled failure; returns ok-p so checks chain with `and`.
+(def- r44-chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] opus_r44_storage_seal: " label)) nil)))
+
+;; Table 1 (id i64, v str) used by every case.
+(def- r44-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "kv" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'str nil ""))
+    nil 'wal))
+
+;; Puts row (pk, v) into table 1 of tx for every (pk . v) in rows.
+(def- r44-put-rows ((tx st/DbTxn) (rows (list (pair i64 str)))) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (if (null rows)
+    (res/Ok (cons tx t))
+    (match (st/db-txn-put tx 1 (dbt/make-dbrow (car (car rows)) (vec (dbt/DbInt (car (car rows)))
+                                                                      (dbt/DbText (cdr (car rows))))))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx2) (r44-put-rows tx2 (cdr rows))))))
+
+;; Body that creates table 1 first when mk-p holds and then puts rows.
+(def- r44-body ((rows (list (pair i64 str))) (mk-p bool)) -> R44Body
+  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (match (if mk-p (st/db-txn-create-table tx (r44-schema)) (res/Ok tx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1) (r44-put-rows tx1 rows)))))
+
+;; The single small row pk.
+(def- r44-one ((pk i64)) -> (list (pair i64 str))
+  (list (cons pk (cat "v" (str pk)))))
+
+;; Rows from..to that all hold blob.
+(def- r44-rows ((from i64) (to i64) (blob str) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx> from to) (reverse acc) (r44-rows (fx+ from 1) to blob (cons (cons from blob) acc))))
+
+;; One single-row body per pk from..to holding blob, except that pk to holds last.
+(def- r44-bodies ((from i64) (to i64) (blob str) (last str) (acc (list R44Body))) -> (list R44Body)
+  (if (fx> from to)
+    (reverse acc)
+    (r44-bodies (fx+ from 1) to blob last (cons (r44-body (list (cons from (if (fx= from to) last blob))) nil) acc))))
+
+;; Commits one transaction putting rows, creating table 1 first when mk-p holds.
+(def- r44-put ((ddb stor/DiskDb) (rows (list (pair i64 str))) (mk-p bool)) -> (stor/DiskTxnOut bool) (!fs !try)
+  (stor/disk-db-exec-txn-checked ddb (r44-body rows mk-p)))
+
+;; True when the commit was acknowledged.
+(def- (r44-ok-p a) ((out (stor/DiskTxnOut a))) -> bool
+  (match out ((stor/DiskTxnOk _ _) t) (_ nil)))
+
+;; The handle a commit returned, acknowledged or not.
+(def- (r44-out-db a) ((out (stor/DiskTxnOut a))) -> stor/DiskDb
+  (match out ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d)))
+
+;; The handle of a commit run under xa-try, or fallback when it raised.
+(def- r44-try-db ((r vec) (fallback stor/DiskDb)) -> stor/DiskDb
+  (if (eq (vec-ref r 0) 'ok)
+    (match (vec-ref r 1) ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d))
+    fallback))
+
+;; Classifies a commit run under xa-try: "ok", "ok-fenced", "err:<DbErr>", "fenced-err:<DbErr>" or "raised:<msg>".
+(def- r44-kind ((r vec)) -> str
+  (if (not (eq (vec-ref r 0) 'ok))
+    (cat "raised:" (str (vec-ref r 1)))
+    (match (vec-ref r 1)
+      ((stor/DiskTxnOk d _) (if (stor/diskdb-fenced-p d) "ok-fenced" "ok"))
+      ((stor/DiskTxnErr d e) (cat (if (stor/diskdb-fenced-p d) "fenced-err:" "err:") (dbt/db-err-msg e))))))
+
+;; True when a commit run under xa-try was refused with DbErrRange on a handle that is still unfenced.
+(def- r44-range-err-p ((r vec)) -> bool
+  (fx= (string-find (r44-kind r) "err:range:" 0) 0))
+
+;; Short description of an open result.
+(def- r44-open-kind ((o (res/Result stor/DiskDb dbt/DbErr))) -> str
+  (match o
+    ((res/Ok d) (if (stor/diskdb-fenced-p d) "ok-fenced" "ok"))
+    ((res/Err e) (dbt/db-err-msg e))))
+
+;; True when the committed snapshot of ddb holds row pk.
+(def- r44-has-p ((ddb stor/DiskDb) (pk i64)) -> bool
+  (match (st/db-snap-get (stor/diskdb-snap ddb) 1 pk) ((res/Ok _) t) (_ nil)))
+
+;; The pks whose presence in ddb is not want-p (the missing ones when want-p holds, else the present ones).
+(def- r44-wrong-pks ((ddb stor/DiskDb) (pks (list i64)) (want-p bool) (acc (list i64))) -> (list i64)
+  (cond
+    ((null pks) (reverse acc))
+    ((if want-p (r44-has-p ddb (car pks)) (not (r44-has-p ddb (car pks)))) (r44-wrong-pks ddb (cdr pks) want-p acc))
+    (t (r44-wrong-pks ddb (cdr pks) want-p (cons (car pks) acc)))))
+
+;; Reopens dir and checks the epoch (when ep > 0), that every pk in present survived and none in absent did, and that
+;; the reopened writer commits; the handle is closed again.
+(def- r44-reopen-check ((dir str) (mode stor/DurabilityMode) (tag str) (ep i64) (present (list i64)) (absent (list i64)))
+    -> bool (!io !fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 1000 0 mode)
+    ((res/Err e) (r44-chk (cat tag ": reopen " (dbt/db-err-msg e)) nil))
+    ((res/Ok dr)
+     (let* ((missing (r44-wrong-pks dr present t nil))
+            (extra (r44-wrong-pks dr absent nil nil))
+            (got (stor/diskdb-epoch dr))
+            (w (r44-put dr (r44-one 999) nil))
+            (_ (stor/disk-db-close (r44-out-db w))))
+       (and (r44-chk (cat tag ": reopen epoch " (str got) ", expected " (str ep)) (or (fx<= ep 0) (fx= got ep)))
+            (r44-chk (cat tag ": rows missing after reopen " (str missing)) (null missing))
+            (r44-chk (cat tag ": unacknowledged rows present after reopen " (str extra)) (null extra))
+            (r44-chk (cat tag ": reopened writer commits") (r44-ok-p w)))))))
+
+;; Creates each named file (empty and writable) in dir, so later writes to it need no directory write permission.
+(def- r44-touch-all ((dir str) (names (list str))) -> bool !fs
+  (if (null names)
+    t
+    (let ((_ (bytes-write-file "" (cat dir "/" (car names)) 420))) (r44-touch-all dir (cdr names)))))
+
+;; True when path exists.
+(def- r44-exists-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; Size in bytes of path, or -1 when it is absent.
+(def- r44-size ((path str)) -> i64 !fs-ro
+  (let ((st (sys-stat path))) (if (null st) -1 (car st))))
+
+;; String of 2^k copies of s.
+(def- r44-dbl ((s str) (k i64)) -> str
+  (if (fx= k 0) s (r44-dbl (cat s s) (fx- k 1))))
+
+;; Blob of n bytes (n <= 4 MiB).
+(def- r44-blob ((n i64)) -> str
+  (sub (r44-dbl "b" 22) 0 n))
+
+;; Creates a database in mode at dir holding row 1, closes it and appends a 10-byte torn tail to wal.1.
+(def- r44-make-torn ((dir str) (mode stor/DurabilityMode)) -> bool (!fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" mode 1000 0)
+    ((res/Err _) nil)
+    ((res/Ok d0)
+     (let* ((r1 (r44-put d0 (r44-one 1) t))
+            (_c (stor/disk-db-close (r44-out-db r1)))
+            (_t (append-file (cat dir "/wal.1.adbw") "TORN_TAIL!")))
+       (r44-ok-p r1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; Permission-based cases (CRIT-1, HIGH-1, HIGH-2)
+;; ---------------------------------------------------------------------------------------------------------------------
+
+;; CRIT-1: the MANIFEST rename of a checkpoint fails with EACCES (the directory is read-only and the epoch 2 files are
+;; pre-created writable). The checkpoint must be an error that leaves the handle at epoch 1, and a commit after it must
+;; survive reopen; before the fix the checkpoint reported epoch 2 and the commit went to wal.2, which recovery ignores.
+(def- r44-rename-ckpt ((root str) (mode stor/DurabilityMode) (tag str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/rename-" tag)))
+    (match (stor/disk-db-create dir "0123456789abcdef" mode 1000 0)
+      ((res/Err e) (r44-chk (cat tag " rename: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((r1 (r44-put d0 (r44-one 1) t))
+              (_f (r44-touch-all dir (list "ckpt.2.adbc" "wal.2.adbw" "MANIFEST.tmp")))
+              (_m (sh/chmod "500" dir))
+              (ck (stor/disk-db-checkpoint (r44-out-db r1)))
+              (_r (sh/chmod "700" dir))
+              (ck-err (match ck ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+              (h (match ck ((res/Ok h2) h2) ((res/Err _) (r44-out-db r1))))
+              (r2 (r44-put h (r44-one 2) nil))
+              (_c (stor/disk-db-close (r44-out-db r2))))
+         (and (r44-chk (cat tag " rename: first commit") (r44-ok-p r1))
+              (r44-chk (cat tag " rename: a failed MANIFEST rename is a checkpoint error") ck-err)
+              (r44-chk (cat tag " rename: the handle stays at epoch 1, unfenced")
+                       (and (fx= (stor/diskdb-epoch h) 1) (not (stor/diskdb-fenced-p h))))
+              (r44-chk (cat tag " rename: commit after the failed checkpoint") (r44-ok-p r2))
+              (r44-reopen-check dir mode (cat tag " rename") 1 (list 1 2) nil)))))))
+
+;; CRIT-1 in disk-db-create: with the directory read-only and LOCK plus the epoch 1 files pre-created, the MANIFEST
+;; rename fails, so create must fail closed (it returned a handle with no MANIFEST on disk) and release its lock, and a
+;; retry once the directory is writable creates a database that reopens.
+(def- r44-rename-create ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/rename-create"))
+         (_d (sys-mkdir dir))
+         (_f (r44-touch-all dir (list "LOCK" "ckpt.1.adbc" "wal.1.adbw" "MANIFEST.tmp")))
+         (_m (sh/chmod "500" dir))
+         (c1 (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0))
+         (_r (sh/chmod "700" dir))
+         (c1-kind (r44-open-kind c1))
+         (c1-err (match c1 ((res/Err (dbt/DbErrUncertainWrite _)) t) ((res/Ok d) (not (stor/disk-db-close d))) (_ nil)))
+         (no-manifest (not (r44-exists-p (cat dir "/MANIFEST")))))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e)
+       (and (r44-chk (cat "create rename: a failed MANIFEST rename fails create: " c1-kind) c1-err)
+            (r44-chk (cat "create rename: retry after the directory is writable: " (dbt/db-err-msg e)) nil)))
+      ((res/Ok d2)
+       (let* ((w (r44-put d2 (r44-one 1) t))
+              (_c (stor/disk-db-close (r44-out-db w))))
+         (and (r44-chk (cat "create rename: a failed MANIFEST rename fails create: " c1-kind) c1-err)
+              (r44-chk "create rename: no MANIFEST after the failed create" no-manifest)
+              (r44-chk "create rename: the retried database commits" (r44-ok-p w))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "create rename" 1 (list 1) nil)))))))
+
+;; CRIT-1, a failed rename that landed: MANIFEST already names epoch 2 when the rename into it fails (as when a rename
+;; takes effect and still reports an error), so the checkpoint reads MANIFEST back and completes at epoch 2.
+(def- r44-rename-landed ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/rename-landed")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e) (r44-chk (cat "landed: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((r1 (r44-put d0 (r44-one 1) t))
+              (h (r44-out-db r1))
+              (snap (stor/diskdb-snap h))
+              (m2 (wal/manifest-encode (wal/make-manifest (st/dbsnap-db-uuid snap) 2 (st/dbsnap-lsn snap)
+                                                          (st/dbsnap-tx-id snap))))
+              (_f (r44-touch-all dir (list "ckpt.2.adbc" "wal.2.adbw" "MANIFEST.tmp")))
+              (_w (match m2 ((res/Ok bs) (bytes-write-file bs (cat dir "/MANIFEST") 420)) (_ nil)))
+              (_m (sh/chmod "500" dir))
+              (ck (stor/disk-db-checkpoint h))
+              (_r (sh/chmod "700" dir))
+              (h2 (match ck ((res/Ok d) d) ((res/Err _) h)))
+              (done (match ck ((res/Ok d) (and (fx= (stor/diskdb-epoch d) 2) (not (stor/diskdb-fenced-p d)))) (_ nil)))
+              (r2 (r44-put h2 (r44-one 2) nil))
+              (_c (stor/disk-db-close (r44-out-db r2))))
+         (and (r44-chk "landed: a failed rename whose MANIFEST names epoch 2 completes the checkpoint" done)
+              (r44-chk "landed: commit after the checkpoint" (r44-ok-p r2))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "landed" 2 (list 1 2) nil)))))))
+
+;; CRIT-1, a failed rename with MANIFEST unreadable: the checkpoint cannot tell whether the rename landed, so it fences
+;; the handle and keeps every file; nothing is acknowledged meanwhile and reopen finds epoch 1 with row 1.
+(def- r44-rename-unreadable ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/rename-unreadable")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e) (r44-chk (cat "unreadable: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((r1 (r44-put d0 (r44-one 1) t))
+              (_f (r44-touch-all dir (list "ckpt.2.adbc" "wal.2.adbw" "MANIFEST.tmp")))
+              (_u (sh/chmod "000" (cat dir "/MANIFEST")))
+              (_m (sh/chmod "500" dir))
+              (ck (stor/disk-db-checkpoint (r44-out-db r1)))
+              (_r (sh/chmod "700" dir))
+              (_ru (sh/chmod "644" (cat dir "/MANIFEST")))
+              (h (match ck ((res/Ok d) d) ((res/Err _) (r44-out-db r1))))
+              (fenced (match ck ((res/Ok d) (stor/diskdb-fenced-p d)) (_ nil)))
+              (r2 (r44-put h (r44-one 2) nil))
+              (_c (stor/disk-db-close (r44-out-db r2))))
+         (and (r44-chk "unreadable: an unresolvable rename failure fences the handle" fenced)
+              (r44-chk "unreadable: the fenced handle refuses writes" (not (r44-ok-p r2)))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "unreadable" 1 (list 1) (list 2))))))))
+
+;; M3 + HIGH-1: with pre-rename directory fsync in ckpt-stage, a write-only directory (chmod 300) fails the checkpoint
+;; cleanly with DbErrIo BEFORE renaming MANIFEST (leaving MANIFEST and the handle intact at epoch 1). Post-rename
+;; fencing is covered by r44-rename-unreadable and r44-child-walopen-ckpt.
+(def- r44-fenced-ckpt ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/fenced")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e) (r44-chk (cat "fenced: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((r1 (r44-put d0 (r44-one 1) t))
+              (_m (sh/chmod "300" dir))
+              (ck (stor/disk-db-checkpoint (r44-out-db r1)))
+              (_r (sh/chmod "700" dir))
+              (pre-io (match ck ((res/Err (dbt/DbErrIo _)) t) (_ nil)))
+              (h (match ck ((res/Ok h2) h2) ((res/Err _) (r44-out-db r1))))
+              (w (r44-put h (r44-one 2) nil))
+              (_c (stor/disk-db-close (r44-out-db w))))
+         (and (r44-chk "fenced: pre-rename dir fsync failure in chmod 300 fails cleanly with DbErrIo" pre-io)
+              (r44-chk "fenced: handle remains usable at epoch 1 when pre-rename dir fsync fails"
+                       (and (r44-ok-p w) (fx= (stor/diskdb-epoch (r44-out-db w)) 1)))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "fenced" 1 (list 1 2) nil)))))))
+
+;; M3 + HIGH-2: reopening a database with a torn WAL tail in a write-only directory (chmod 300) fails cleanly with
+;; DbErrIo during pre-rename dir fsync and releases the lock; the next open after chmod 700 rolls cleanly to epoch 2.
+(def- r44-torn-rollover ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/torn")))
+    (if (not (r44-make-torn dir (stor/DurableTier2Sync)))
+      (r44-chk "torn: setup" nil)
+      (let* ((_m (sh/chmod "300" dir))
+             (o (stor/disk-db-open-mode dir 1000 0 (stor/DurableTier2Sync)))
+             (_r (sh/chmod "700" dir))
+             (failed (match o ((res/Err (dbt/DbErrIo _)) t) (_ nil)))
+             (_o (match o ((res/Ok d) (stor/disk-db-close d)) (_ t))))
+        (and (r44-chk (cat "torn: pre-rename dir fsync failure fails open cleanly: " (r44-open-kind o)) failed)
+             (r44-reopen-check dir (stor/DurableTier2Sync) "torn" 2 (list 1) nil))))))
+
+;; True when permission bits do not stop this process (root): a rename inside a read-only directory or a directory fsync
+;; of a write-only one succeeds, so the permission-based cases cannot inject their failures.
+(def- r44-privileged-p ((root str)) -> bool (!fs !fs-ro !try !exec)
+  (let* ((probe (cat root "/probe"))
+         (_d (sys-mkdir probe))
+         (_w (bytes-write-file "x" (cat probe "/f") 420))
+         (ok5 (sh/chmod "500" probe))
+         (rn (sys-rename (cat probe "/f") (cat probe "/g")))
+         (ok3 (sh/chmod "300" probe))
+         (rc (fd-fsync-dir probe))
+         (_r (sh/chmod "700" probe)))
+    (or (not ok5) (not ok3) rn (= rc 0))))
+
+;; Runs the permission-based cases, or reports them skipped under privileges that ignore permission bits.
+(def- r44-perm-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (if (r44-privileged-p root)
+    (progn (print "[SKIP] opus_r44_storage_seal permission cases: permission bits are not enforced") t)
+    (let* ((a (r44-rename-ckpt root (stor/DurableTier2Sync) "t2"))
+           (b (r44-rename-ckpt root (stor/DurableWalBuffered) "t1"))
+           (c (r44-rename-create root))
+           (d (r44-rename-landed root))
+           (e (r44-rename-unreadable root))
+           (f (r44-fenced-ckpt root))
+           (g (r44-torn-rollover root)))
+      (and a b c d e f g))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; 64 MiB string-cap cases (MED-1, batch chunk boundaries, checkpoint encode)
+;; ---------------------------------------------------------------------------------------------------------------------
+
+;; MED-1: each frame of a multi-op transaction adds 36 B and its BEGIN/COMMIT envelope 84 B, so 16 rows of a 4,000,000 B
+;; blob plus one of 3,107,352 B encode to exactly 64 MiB and commit, while one more byte is DbErrRange from both commit
+;; entrypoints (it raised "String length limit exceeded" although its payloads fit the 64 MiB budget).
+(def- r44-txn-cap ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let ((dir (cat root "/txncap")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e) (r44-chk (cat "txn cap: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((wal (cat dir "/wal.1.adbw"))
+              (big (r44-blob 4000000))
+              (r1 (r44-put d0 (r44-one 1) t))
+              (d1 (r44-out-db r1))
+              (w0 (r44-size wal))
+              (at-cap (append (r44-rows 10 25 big nil) (list (cons 26 (r44-blob 3107352)))))
+              (t-at (xa-try (lambda () (r44-put d1 at-cap nil))))
+              (d2 (r44-try-db t-at d1))
+              (w1 (r44-size wal))
+              (t-over (xa-try (lambda () (r44-put d2 (append (r44-rows 30 45 big nil) (list (cons 46 (r44-blob 3107353))))
+                                                  nil))))
+              (d3 (r44-try-db t-over d2))
+              (b-over (xa-try (lambda () (stor/disk-db-exec-batch-checked
+                                           d3 (list (r44-body (append (r44-rows 50 65 big nil)
+                                                                      (list (cons 66 (r44-blob 3107353))))
+                                                              nil))))))
+              (d4 (r44-try-db b-over d3))
+              (w2 (r44-size wal))
+              (r2 (r44-put d4 (r44-one 2) nil))
+              (_ (stor/disk-db-close (r44-out-db r2))))
+         (and (r44-chk "txn cap: first commit" (r44-ok-p r1))
+              (r44-chk (cat "txn cap: exactly 64 MiB of frames commits: " (r44-kind t-at)) (equal (r44-kind t-at) "ok"))
+              (r44-chk (cat "txn cap: that transaction is 67108864 WAL bytes, got " (str (fx- w1 w0)))
+                       (fx= (fx- w1 w0) 67108864))
+              (r44-chk (cat "txn cap: 64 MiB + 1 is DbErrRange from exec-txn-checked: " (r44-kind t-over))
+                       (r44-range-err-p t-over))
+              (r44-chk (cat "txn cap: 64 MiB + 1 is DbErrRange from exec-batch-checked: " (r44-kind b-over))
+                       (r44-range-err-p b-over))
+              (r44-chk "txn cap: the refused transactions wrote nothing" (fx= w2 w1))
+              (r44-chk "txn cap: the writer still commits" (r44-ok-p r2))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "txn cap" 1 (list 1 2 10 25 26) (list 30 46 50 66))))))))
+
+;; Batch chunk boundaries: 16 single-row transactions that each encode to 4 MiB are exactly 64 MiB and go out as one
+;; chunk; one more byte needs a second chunk. Both commit and replay (main joined the batch with one bytes-concat,
+;; which raised on the second).
+(def- r44-batch-cap ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let ((dir (cat root "/batchcap")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err e) (r44-chk (cat "batch cap: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((wal (cat dir "/wal.1.adbw"))
+              (blob (r44-blob (fx- 4194304 85)))
+              (blob1 (r44-blob (fx- 4194304 84)))
+              (r1 (r44-put d0 (r44-one 1) t))
+              (d1 (r44-out-db r1))
+              (w0 (r44-size wal))
+              (b-at (xa-try (lambda () (stor/disk-db-exec-batch-checked d1 (r44-bodies 100 115 blob blob nil)))))
+              (d2 (r44-try-db b-at d1))
+              (w1 (r44-size wal))
+              (b-over (xa-try (lambda () (stor/disk-db-exec-batch-checked d2 (r44-bodies 200 215 blob blob1 nil)))))
+              (d3 (r44-try-db b-over d2))
+              (w2 (r44-size wal))
+              (_ (stor/disk-db-close d3)))
+         (and (r44-chk "batch cap: first commit" (r44-ok-p r1))
+              (r44-chk (cat "batch cap: a 64 MiB group commit commits: " (r44-kind b-at)) (equal (r44-kind b-at) "ok"))
+              (r44-chk (cat "batch cap: it is 67108864 WAL bytes, got " (str (fx- w1 w0))) (fx= (fx- w1 w0) 67108864))
+              (r44-chk (cat "batch cap: a 64 MiB + 1 group commit commits: " (r44-kind b-over))
+                       (equal (r44-kind b-over) "ok"))
+              (r44-chk (cat "batch cap: it is 67108865 WAL bytes, got " (str (fx- w2 w1))) (fx= (fx- w2 w1) 67108865))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "batch cap" 1 (list 1 100 115 200 215) nil)))))))
+
+;; The append-file batch path (a Tier 1 handle without a WAL fd, built with make-diskdb) also writes a group commit
+;; past the 64 MiB string cap in chunks, and every row replays.
+(def- r44-batch-nofd ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let ((dir (cat root "/batchnofd")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableWalBuffered) 1000 0)
+      ((res/Err e) (r44-chk (cat "nofd batch: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((r1 (r44-put d0 (r44-one 1) t))
+              (d1 (r44-out-db r1))
+              (_w (fd-close (stor/diskdb-wal-fd d1)))
+              (nofd (stor/make-diskdb (stor/diskdb-dir d1) (stor/diskdb-mode d1) (stor/diskdb-epoch d1)
+                                      (stor/diskdb-wal-bytes d1) (stor/diskdb-ckpt-thresh d1) (stor/diskdb-engine d1)
+                                      (stor/diskdb-crc-tbl d1) -1 (stor/diskdb-lock-fd d1)
+                                      (stor/diskdb-wal-scratch d1) (stor/diskdb-wal-alloc-end d1)
+                                      (stor/diskdb-last-ckpt-err d1)))
+              (blob (r44-blob 4000000))
+              (b (xa-try (lambda () (stor/disk-db-exec-batch-checked nofd (r44-bodies 400 416 blob blob nil)))))
+              (d2 (r44-try-db b nofd))
+              (_c (stor/disk-db-close d2)))
+         (and (r44-chk "nofd batch: first commit" (r44-ok-p r1))
+              (r44-chk (cat "nofd batch: a 68 MB append-file group commit commits: " (r44-kind b))
+                       (equal (r44-kind b) "ok"))
+              (r44-reopen-check dir (stor/DurableWalBuffered) "nofd batch" 1 (list 1 400 416) nil)))))))
+
+;; Checkpoint encode: with every commit auto-checkpointing, a 68 MB group commit is acknowledged although its snapshot
+;; cannot be encoded below the 64 MiB string cap; the automatic and the explicit checkpoint fail with DbErrRange
+;; instead of raising (the raise escaped the commit entrypoint after the WAL write had landed).
+(def- r44-ckpt-cap ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let ((dir (cat root "/ckptcap")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 1)
+      ((res/Err e) (r44-chk (cat "ckpt cap: create " (dbt/db-err-msg e)) nil))
+      ((res/Ok d0)
+       (let* ((blob (r44-blob 4000000))
+              (r1 (r44-put d0 (r44-one 1) t))
+              (d1 (r44-out-db r1))
+              (b (xa-try (lambda () (stor/disk-db-exec-batch-checked d1 (r44-bodies 300 316 blob blob nil)))))
+              (d2 (r44-try-db b d1))
+              (ck (xa-try (lambda () (stor/disk-db-checkpoint d2))))
+              (ck-range (and (eq (vec-ref ck 0) 'ok) (match (vec-ref ck 1) ((res/Err (dbt/DbErrRange _)) t) (_ nil))))
+              (_ (stor/disk-db-close d2)))
+         (and (r44-chk "ckpt cap: the first commit auto-checkpoints to epoch 2"
+                       (and (r44-ok-p r1) (fx= (stor/diskdb-epoch d1) 2)))
+              (r44-chk (cat "ckpt cap: a 68 MB group commit is acknowledged: " (r44-kind b)) (equal (r44-kind b) "ok"))
+              (r44-chk "ckpt cap: failed auto-ckpt is recorded on the handle"
+                       (and (stor/disk-db-ckpt-failed-p d2) (fx> (len (stor/disk-db-last-ckpt-err d2)) 0)))
+              (r44-chk "ckpt cap: the failed automatic checkpoint leaves epoch 2" (fx= (stor/diskdb-epoch d2) 2))
+              (r44-chk (cat "ckpt cap: an explicit checkpoint is DbErrRange: " (str (vec-ref ck 1))) ck-range)
+              (r44-reopen-check dir (stor/DurableTier2Sync) "ckpt cap" 2 (list 1 300 316) nil)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; strace cases: children of this binary run under one injected syscall failure
+;; ---------------------------------------------------------------------------------------------------------------------
+
+;; Strace child (CRIT-1, renameat EIO on the checkpoint's MANIFEST rename, unlinks unaffected): the checkpoint must fail
+;; with MANIFEST and the handle at epoch 1. Before the fix it unlinked ckpt.1 and wal.1 and the reopen failed for good.
+(def r44-child-rename-eio ((dir str)) -> str (!io !fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+    ((res/Err e) (cat "FAIL create " (dbt/db-err-msg e)))
+    ((res/Ok d0)
+     (let* ((r1 (r44-put d0 (r44-one 1) t))
+            (ck (stor/disk-db-checkpoint (r44-out-db r1)))
+            (ck-err (match ck ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+            (h (match ck ((res/Ok h2) h2) ((res/Err _) (r44-out-db r1))))
+            (r2 (r44-put h (r44-one 2) nil))
+            (_c (stor/disk-db-close (r44-out-db r2)))
+            (re (r44-reopen-check dir (stor/DurableTier2Sync) "rename eio" 1 (list 1 2) nil)))
+       (if (and (r44-ok-p r1) ck-err (r44-ok-p r2) re)
+         "R44_RENAME_EIO_OK"
+         (cat "FAIL rename eio: ck-err=" (str ck-err) " ack2=" (str (r44-ok-p r2))))))))
+
+;; Strace child (HIGH-1, fdatasync EIO on the third sync of wal.1): row 2's frame lands but its commit fences the
+;; handle; a checkpoint on that handle must be refused, so wal.1 survives and reopen replays rows 1 and 2 at epoch 1.
+(def r44-child-fsync-fence ((dir str)) -> str (!io !fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+    ((res/Err e) (cat "FAIL create " (dbt/db-err-msg e)))
+    ((res/Ok d0)
+     (let* ((r1 (r44-put d0 (r44-one 1) t))
+            (r2 (r44-put (r44-out-db r1) (r44-one 2) nil))
+            (fh (r44-out-db r2))
+            (fenced (and (not (r44-ok-p r2)) (stor/diskdb-fenced-p fh) (not (r44-has-p fh 2))))
+            (ck (stor/disk-db-checkpoint fh))
+            (refused (match ck ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+            (_c (stor/disk-db-close (match ck ((res/Ok h) h) ((res/Err _) fh))))
+            (re (r44-reopen-check dir (stor/DurableTier2Sync) "fsync fence" 1 (list 1 2) nil)))
+       (if (and (r44-ok-p r1) fenced refused re)
+         "R44_FSYNC_FENCE_OK"
+         (cat "FAIL fsync fence: fenced=" (str fenced) " refused=" (str refused)))))))
+
+;; Strace child (the second post-rename failure, openat EACCES on wal.2 after ckpt-stage wrote it): the checkpoint
+;; returns a handle fenced at epoch 2 without a WAL fd that refuses writes, and reopen finds epoch 2 with row 1.
+(def r44-child-walopen-ckpt ((dir str)) -> str (!io !fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+    ((res/Err e) (cat "FAIL create " (dbt/db-err-msg e)))
+    ((res/Ok d0)
+     (let* ((r1 (r44-put d0 (r44-one 1) t))
+            (ck (stor/disk-db-checkpoint (r44-out-db r1)))
+            (fh (match ck ((res/Ok h) h) ((res/Err _) (r44-out-db r1))))
+            (fenced (match ck
+                      ((res/Ok h) (and (stor/diskdb-fenced-p h) (fx= (stor/diskdb-epoch h) 2) (fx< (stor/diskdb-wal-fd h) 0)))
+                      (_ nil)))
+            (w (r44-put fh (r44-one 2) nil))
+            (_c (stor/disk-db-close (r44-out-db w)))
+            (re (r44-reopen-check dir (stor/DurableTier2Sync) "walopen ckpt" 2 (list 1) (list 2))))
+       (if (and (r44-ok-p r1) fenced (not (r44-ok-p w)) re)
+         "R44_WALOPEN_CKPT_OK"
+         (cat "FAIL walopen ckpt: fenced=" (str fenced) " ack2=" (str (r44-ok-p w))))))))
+
+;; Strace child (HIGH-2 in Tier 1, openat EACCES on wal.2 during the torn-tail rollover): the open must fail and release
+;; its lock, and the next open (past the injected call) finds epoch 2 with row 1.
+(def r44-child-walopen-roll ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* ((o (stor/disk-db-open-mode dir 1000 0 (stor/DurableWalBuffered)))
+         (failed (match o ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+         (_o (match o ((res/Ok d) (stor/disk-db-close d)) (_ t)))
+         (re (r44-reopen-check dir (stor/DurableWalBuffered) "walopen roll" 2 (list 1) nil)))
+    (if (and failed re) "R44_WALOPEN_ROLL_OK" (cat "FAIL walopen roll: " (r44-open-kind o)))))
+
+;; Strace child (renameat EIO on schema.aps): creating a new pager_schema table must fail with PS-ERR-IO and leave
+;; neither schema.aps nor the temporary schema.aps.tmp behind. Before the fix the temporary file was left in place.
+(def r44-child-schema-rename ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64)) 64 0))
+         (err (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s0))
+         (tmp-gone (null (sys-stat (cat dir "/schema.aps.tmp"))))
+         (aps-gone (null (sys-stat (cat dir "/schema.aps")))))
+    (if (and (fx= err (ps/PS-ERR-IO)) tmp-gone aps-gone)
+      "R44_SCHEMA_RENAME_OK"
+      (cat "FAIL schema rename: err=" (str err) " tmp-gone=" (str tmp-gone) " aps-gone=" (str aps-gone)))))
+
+;; True when this test binary is an x86-64 ELF (e_machine 62).
+(def- r44-x86-64-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
+    (and (eq (vec-ref r 0) 'ok) (fx>= (len (vec-ref r 1)) 20) (fx= (at (vec-ref r 1) 18) 62) (fx= (at (vec-ref r 1) 19) 0))))
+
+;; Runs child on dir under strace, failing call number k of syscall sc on <dir>/file with err, and checks that the
+;; child returned tag.
+(def- r44-traced ((strace str) (dir str) (file str) (sc str) (err str) (k i64) (child str) (tag str)) -> bool (!io !exec)
+  (let* ((r (sys-exec (list strace "-f" "-o" "/dev/null" "-P" (cat dir "/" file) "-e" (cat "trace=" sc)
+                            "-e" (cat "inject=" sc ":error=" err ":when=" (str k))
+                            (car (sys-argv)) "--call" child "--args" (cat "(\"" dir "\")"))
+                      ""))
+         (out (cat (nth 1 r) (nth 2 r))))
+    (r44-chk (cat child ": " out) (and (fx= (car r) 0) (fx>= (string-find out tag 0) 0)))))
+
+;; Runs the five strace cases, or reports them skipped when strace cannot run them here.
+(def- r44-strace-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((strace (sh/which "strace")))
+    (if (or (null strace) (not (r44-x86-64-p))
+            (not (fx= (car (sys-exec (list strace "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") ""))
+                      0)))
+      (progn (print "[SKIP] opus_r44_storage_seal strace cases: strace not found, cannot trace, or not x86-64") t)
+      (let* ((sp (if (stringp strace) strace ""))
+             (roll (cat root "/walopen-roll"))
+             (torn-ok (r44-make-torn roll (stor/DurableWalBuffered)))
+             (a (r44-traced sp (cat root "/rename-eio") "MANIFEST" "renameat" "EIO" 2
+                            "r44-child-rename-eio" "R44_RENAME_EIO_OK"))
+             (b (r44-traced sp (cat root "/fsync-fence") "wal.1.adbw" "fdatasync" "EIO" 3
+                            "r44-child-fsync-fence" "R44_FSYNC_FENCE_OK"))
+             (c (r44-traced sp (cat root "/walopen-ckpt") "wal.2.adbw" "openat" "EACCES" 2
+                            "r44-child-walopen-ckpt" "R44_WALOPEN_CKPT_OK"))
+             (d (and (r44-chk "walopen roll: setup" torn-ok)
+                     (r44-traced sp roll "wal.2.adbw" "openat" "EACCES" 2 "r44-child-walopen-roll" "R44_WALOPEN_ROLL_OK")))
+             (sdir (cat root "/schema-rename"))
+             (_m (sys-mkdir sdir))
+             (e (r44-traced sp sdir "schema.aps" "renameat" "EIO" 1 "r44-child-schema-rename" "R44_SCHEMA_RENAME_OK")))
+        (and a b c d e)))))
+
+;; M7 regression: a symlink planted at schema.aps.tmp must never truncate or overwrite its target when opening a
+;; pager_schema table (schema-write unlinks stale staging and opens with O_CREAT|O_EXCL|O_NOFOLLOW).
+(def- r44-schema-symlink ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((sdir (cat root "/m7-symlink"))
+         (_m (sys-mkdir sdir))
+         (victim (cat root "/m7-victim.txt"))
+         (sentinel "DO-NOT-TRUNCATE-M7")
+         (_w (bytes-write-file sentinel victim 420))
+         (ln-r (sys-exec (list "ln" "-s" victim (cat sdir "/schema.aps.tmp")) ""))
+         ((s0 !i64-vec) (ps/pschema-open sdir (list (ps/make-pcol "v" 'i64)) 64 0))
+         (err (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s0))
+         (after (read-file victim)))
+    (and (r44-chk "M7 symlink fixture created" (fx= (car ln-r) 0))
+         (r44-chk (cat "M7 schema open succeeds safely (err=" (str err) ")") (fx= err 0))
+         (r44-chk "M7 symlink target untouched and not truncated" (equal after sentinel)))))
+
+;; Runs every case in a private scratch directory that is always removed, returning the pass tag or raising.
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_r44_seal"
+              (lambda ((root str)) -> bool
+                (let* ((a (r44-perm-cases root))
+                       (b (r44-txn-cap root))
+                       (c (r44-batch-cap root))
+                       (c2 (r44-batch-nofd root))
+                       (d (r44-ckpt-cap root))
+                       (m7 (r44-schema-symlink root))
+                       (e (r44-strace-cases root)))
+                  (and a b c c2 d m7 e))))))
+    (if ok "OPUS_R44_STORAGE_SEAL_OK" (error "opus_r44_storage_seal: FAILED (see the [FAIL] lines above)"))))

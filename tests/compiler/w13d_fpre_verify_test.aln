@@ -1,0 +1,521 @@
+#!/usr/bin/env alien-run
+;;; W13-D Section 8.2/8.7 byte-grounded linked-image (fpre avx2-fma) verifier test suite.
+;;; Covers real linked ELFs (--image), pinned m4b_detect_cpu_features + m4b_detect_sse42,
+;;; trusted USER-MIR re-encoding, rebuilt data-objs + relocated BSS, drefs = S, exclusive writes/immediates,
+;;; T1/T2/T3, self-recursion, non-FMA AVX2, all 17 adversarial mutations, and real production examples.
+
+(import sh :as sh)
+
+;; Exercise user FMA and F16C selection plus runtime vector dot dispatch in one executable.
+(def- fixture-main () -> str
+  (cat "(def fuse ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
+       "(def narrow ((a f64)) -> i64 (f32->f16-bits a))\n"
+       "(let ((x (f64-vec-make 16 2.0)) (y (f64-vec-make 16 3.0)))\n"
+       "  (print (list (fuse 2.0 3.0 4.0) (narrow 1.0) (f64-vec-dot x y))))\n"))
+
+;; Exercise non-tail self-recursion (fib-shaped) plus non-FMA AVX2 vector addition.
+(def- fixture-rec-avx () -> str
+  (cat "(def fib ((n i64)) -> i64 (if (fx<= n 1) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))\n"
+       "(let ((x (f64-vec-make 16 1.5)) (y (f64-vec-make 16 2.5)))\n"
+       "  (print (list (fib 10) (f64-vec-ref (f64-vec-add x y) 0))))\n"))
+
+;; Exercise AEAD AES-128-GCM (EVEX vpclmulqdq + AES-NI) and SHA-512 HW stubs.
+(def- fixture-aead-sha512 () -> str
+  (cat "(let* ((k \"0123456789abcdef\") (n \"0123456789ab\")\n"
+       "       (c (bytes-aes128-gcm-seal k n \"aad\" \"hello\"))\n"
+       "       (h (bytes-sha512 \"hello\")))\n"
+       "  (print (list (len c) (len h))))\n"))
+
+;; Exercise a dense 10-arm `(case n ...)` jump table alongside user `f64-fma` (R3 F2 regression fixture).
+(def- fixture-case-jtbl () -> str
+  (cat "(def sel ((n i64)) -> i64 (case n (0 10) (1 21) (2 32) (3 43) (4 54) (5 65) (6 76) (7 87) (8 98) (9 19) (t 0)))\n"
+       "(def fuse ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
+       "(print (list (sel 3) (sel 7) (fuse 1.0 2.0 3.0)))\n"))
+
+;; Count a regression only when the exit status and named diagnostic agree.
+(def- check ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Replace a slice of `s` at `p` with `new`, keeping surrounding bytes identical.
+(def- patch ((s str) (p i64) (new str)) -> str
+  (cat (sub s 0 p) new (sub s (fx+ p (len new)) (len s))))
+
+;; Replace the first occurrence of `old` in `s` with `new`.
+(def- replace-first ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; Convert a raw byte string to lowercase hex.
+(def- hex-loop ((s str) (i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let* ((b (at s i)) (dig "0123456789abcdef")
+           (hi (sub dig (fxshr b 4) (fx+ (fxshr b 4) 1)))
+           (lo (sub dig (fxand b 15) (fx+ (fxand b 15) 1))))
+      (hex-loop s (fx+ i 1) n (cons (cat hi lo) acc)))))
+
+;; Genuine SHA-256 lowercase 64-char hex digest of raw bytes `s`.
+(def- sha-hex ((s str)) -> str
+  (hex-loop (sha256 s) 0 32 nil))
+
+;; Build a byte string repeating byte `b` `n` times.
+(def- repeat-byte ((b i64) (n i64) (acc list)) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-byte b (fx- n 1) (cons (bytes-byte b) acc))))
+
+;; Build raw byte string from a list of byte integers `bs`.
+(def- mk-bytes ((bs (list i64)) (acc list)) -> str
+  (if (null bs) (bytes-concat (reverse acc)) (mk-bytes (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Encode 32-bit little-endian relative displacement `tgt - frm-next`.
+(def- rel32 ((frm-next i64) (tgt i64)) -> str
+  (bytes-u32 (fxand (fx- tgt frm-next) 4294967295)))
+
+;; Invoke layout inspection mode (`--x64-edge-table --image`).
+(def- layout ((irv str) (path str) (label str) (good bool)) -> i64 (!exec !io)
+  (let* ((r (sh/exec-cmd (list irv "--x64-edge-table" "--image" path) ""))
+         (detail (cat (at r 1) (at r 2)))
+         (want (if good "IR-VERIFY PASS" "unsupported linked image layout")))
+    (check (and (if good (fx= (at r 0) 0) (not (fx= (at r 0) 0)))
+                (fx>= (string-find detail want 0) 0)) label detail)))
+
+;; Mutate a single header field independently; no synthetic ELF is ever executed.
+(def- bad-layout ((irv str) (path str) (s str) (p i64) (new str) (label str)) -> i64 (!fs !io !exec)
+  (write-file path (patch s p new))
+  (layout irv path label nil))
+
+;; Test canonical ELF identity, segment sizes/VAs, and header padding.
+(def- layouts ((irv str) (exe str) (bad str)) -> i64 (!fs !io !exec)
+  (let* ((s (read-file exe)) (rx (bytes-u32-at s 96)) (rw (bytes-u32-at s 152))
+         (mem (bytes-u32-at s 160)) (rw-va (bytes-u32-at s 136))
+         (odd (if (fx= (fxand rw 7) 0) (cat (patch s 152 (bytes-u64 (fx+ rw 1))) "x") s)))
+    (write-file bad odd)
+    (+ (check (fx> mem rw) "real linked ELF has a BSS tail" (str (list rw mem)))
+       (layout irv exe "canonical linked ELF with BSS" t)
+       (layout irv bad "linked ELF with an unaligned file-backed data end" t)
+       (bad-layout irv bad s 160 (bytes-u64 (fx- rw 1)) "RW p_memsz smaller than p_filesz")
+       (bad-layout irv bad s 104 (bytes-u64 (fx+ rx 1)) "RX p_memsz differs from p_filesz")
+       (bad-layout irv bad s 136 (bytes-u64 (fx+ rw-va 4096)) "RW VA inconsistent with file offset")
+       (bad-layout irv bad s 124 (bytes-byte 7) "RW segment cannot be executable")
+       (bad-layout irv bad s 32 (bytes-u64 65) "noncanonical program-header offset")
+       (bad-layout irv bad s 8 (bytes-byte 1) "nonzero ELF identity padding")
+       (bad-layout irv bad s 176 (bytes-byte 1) "nonzero ELF program-header padding")
+       (bad-layout irv bad s 56 (bytes-byte 3) "unsupported three-PHDR image")
+       (bad-layout irv bad s 24 (bytes-u64 4194304) "header prefix is not an entry point")
+       (bad-layout irv bad s 152 (bytes-u64 (fx- rw 1)) "trailing bytes beyond RW file-backed extent"))))
+
+;; Assert `alien-ir-verify` fails closed with expected substring `want` and never prints PASS.
+(def- rejects ((irv str) (args (list str)) (label str) (want str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (cons irv args) "")) (d (cat (at r 1) (at r 2))))
+    (check (and (not (fx= (at r 0) 0)) (fx>= (string-find d want 0) 0)
+                (fx< (string-find d "IR-VERIFY PASS" 0) 0)) label d)))
+
+;; Assert `alien-ir-verify` passes with exit code 0 and `IR-VERIFY PASS`.
+(def- accepts ((irv str) (args (list str)) (label str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (cons irv args) "")) (d (cat (at r 1) (at r 2))))
+    (check (and (fx= (at r 0) 0) (fx>= (string-find d "IR-VERIFY PASS" 0) 0)) label d)))
+
+;; Find a named clause `(key ...)` in an `(rt-air-v1 ...)` list.
+(def- rtv-clause ((xs list) (key any)) -> any
+  (cond ((null xs) nil) ((and (pairp (car xs)) (eq (car (car xs)) key)) (cdr (car xs))) (t (rtv-clause (cdr xs) key))))
+
+;; Find item `(kind name ...)` by name in `(items ...)`.
+(def- find-item ((xs list) (nm str)) -> any
+  (cond ((null xs) nil) ((equal (nth 1 (car xs)) nm) (car xs)) (t (find-item (cdr xs) nm))))
+
+;; Find item whose `end-va` equals `target-va` (the immediately preceding item).
+(def- find-prev-item ((xs list) (target-va i64)) -> any
+  (cond ((null xs) nil) ((fx= (nth 4 (car xs)) target-va) (car xs)) (t (find-prev-item (cdr xs) target-va))))
+
+;; Find data-obj `("sym" base size)` by name in `(data-objs ...)`.
+(def- find-dobj ((xs list) (nm str)) -> any
+  (cond ((null xs) nil) ((equal (nth 0 (car xs)) nm) (car xs)) (t (find-dobj (cdr xs) nm))))
+
+;; Replace the `(edges ...)` clause on item `nm`'s line inside `(items ...)` of `dump` with `new-edges`.
+(def- replace-item-edges ((dump str) (nm str) (new-edges str)) -> str
+  (let* ((items-i (string-find dump "  (items\n" 0))
+         (pat (cat "\"" nm "\" "))
+         (i (if (fx< items-i 0) -1 (string-find dump pat items-i))))
+    (if (fx< i 0)
+      dump
+      (let* ((e0 (string-find dump "(edges" i))
+             (nl (string-find dump "\n" i)))
+        (if (or (fx< e0 0) (fx> e0 nl))
+          dump
+          (cat (sub dump 0 e0) new-edges ")" (sub dump nl (len dump))))))))
+
+;; Patch item `it` (optionally filling with `fill-b` if >= 0), update SHA-256 and optional edges, and assert rejection.
+(def- patch-item-full ((irv str) (wd str) (elf str) (dump str) (it list) (off i64) (code str)
+                        (fill-b i64) (edges-opt str) (label str) (want str)) -> i64 (!fs !io !exec)
+  (let* ((nm (nth 1 it)) (st (nth 3 it)) (en (nth 4 it))
+         (old-sha (if (eq (car it) 'rt) (nth 6 it) (nth 5 it)))
+         (foff (fx- st 4194304)) (sz (fx- en st))
+         (base-body (if (fx>= fill-b 0) (repeat-byte fill-b sz nil) (sub elf foff (fx+ foff sz))))
+         (body2 (patch base-body off code))
+         (elf2 (patch elf foff body2))
+         (new-sha (sha-hex body2))
+         (d1 (replace-first dump old-sha new-sha))
+         (d2 (if (equal edges-opt "") d1 (replace-item-edges d1 nm edges-opt)))
+         (ep (cat wd "/neg.elf")) (dp (cat wd "/neg.dump")))
+    (write-file ep elf2)
+    (write-file dp d2)
+    (rejects irv (list "--air-file" dp "--image" ep) label want)))
+
+;; Patch only dump text (keeping ELF bytes identical) and assert rejection.
+(def- patch-dump-neg ((irv str) (wd str) (exe str) (dump2 str) (label str) (want str)) -> i64 (!fs !io !exec)
+  (let ((dp (cat wd "/neg.dump")))
+    (write-file dp dump2)
+    (rejects irv (list "--air-file" dp "--image" exe) label want)))
+
+;; Run Opus's 14 R1 guard-state, decoder, and edge-closure exploit mutations directly on `rt_w1d_fmt_sym`
+;; (all rejected by trusted x86-64 template shard byte pinning as well as decoder/dataflow invariants).
+(def- neg-matrix-rt-exploits ((irv str) (wd str) (elf str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs))
+         (rt-it (find-item items "rt_w1d_fmt_sym"))
+         (rem-it (find-item items "rt_rem_slot"))
+         (dot-it (find-item items "rt_w1x_f64_dot_avx"))
+         (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
+         (fs (nth 3 rt-it)) (t-rem (nth 3 rem-it)) (t-dot (nth 3 dot-it))
+         (ld-r11 (cat (mk-bytes '(76 139 29) nil) (rel32 (fx+ fs 7) g-fma)))
+         (tail-fma (mk-bytes '(77 133 219 117 1 195 196 226 241 184 194 195) nil))
+         (c-ctrl (mk-bytes '(196 226 241 184 194 195) nil))
+         (c-addreg (cat ld-r11 (mk-bytes '(76 3 219) nil) tail-fma))
+         (c-syscall (cat ld-r11 (mk-bytes '(15 5) nil) tail-fma))
+         (c-callclob (cat ld-r11 (bytes-byte 232) (rel32 (fx+ fs 12) t-rem) tail-fma))
+         (c-vexgpr (cat ld-r11 (mk-bytes '(196 193 249 126 195) nil) tail-fma))
+         (c-vucomi (cat (mk-bytes '(72 131 61) nil) (rel32 (fx+ fs 8) g-fma)
+                        (mk-bytes '(0 197 249 46 193 117 1 195 196 226 241 184 194 195) nil)))
+         (c-slotalias (cat ld-r11 (mk-bytes '(76 137 93 248 198 69 249 1 76 139 93 248) nil) tail-fma))
+         (c-midinst (mk-bytes '(235 2 72 184 196 226 241 184 194 195 144 144 195) nil))
+         (c-midwrite (cat (mk-bytes '(235 2 72 184 198 5) nil) (rel32 (fx+ fs 11) g-fma) (mk-bytes '(1 195 195) nil)))
+         (c-desync (mk-bytes '(103 144 196 226 241 184 194 144 144 195) nil))
+         (c-fmaddsub (mk-bytes '(196 226 241 182 194 195) nil))
+         (c-leaint (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ fs 7) (fx+ t-dot 1)) (mk-bytes '(255 224) nil)))
+         (c-immjmp (cat (bytes-byte 184) (bytes-u32 t-dot) (mk-bytes '(255 224) nil)))
+         (c-f16c (mk-bytes '(196 227 121 29 192 0 195) nil)))
+    (+ (patch-item-full irv wd elf dump rt-it 0 c-ctrl 204 "(edges)" "exploit ctrl: bare unguarded FMA" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-addreg 204 "(edges)" "exploit addreg: add r11, rbx kills dst" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-syscall 204 "(edges)" "exploit syscall: kills all regs/flags" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-callclob 204 "(edges (call \"rt_rem_slot\"))"
+         "exploit callclob: call kills all regs" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-vexgpr 204 "(edges)" "exploit vexgpr: vmovq r11, xmm0 kills r11" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-vucomi 204 "(edges)" "exploit vucomi: vucomisd kills flags" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-slotalias 204 "(edges)" "exploit slotalias: overlapping byte write kills slot" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-midinst 204 "(edges)" "exploit midinst: jmp into imm64 FMA" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-midwrite 204 "(edges)" "exploit midwrite: jmp into imm64 flag write" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-desync 204 "(edges)" "exploit desync: 0x67 prefix rejected fail-closed" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-fmaddsub 204 "(edges)" "exploit fmaddsub: vfmaddsub231pd classified as FMA" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-leaint 204 "(edges (addr \"rt_w1x_f64_dot_avx\"))"
+         "exploit leaint: interior lea into P' rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-immjmp 204 "(edges)" "exploit immjmp: immediate P' address rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-f16c 204 "(edges)" "unguarded F16C in rt item rejected" "rt template"))))
+
+;; Replace a user function's USER-MIR body in `dump` with raw-byte `(46 ...)` words for R2 negative tests.
+(def- patch-user-mir-raw ((dump str) (nm str) (raw-ops str)) -> str
+  (let* ((pat (cat "(\"" nm "\" "))
+         (i (string-find dump pat 0)))
+    (if (fx< i 0)
+      dump
+      (let* ((b0 (string-find dump "\n(\n" i))
+             (b1 (if (fx< b0 0) -1 (string-find dump "\n) nil" b0))))
+        (if (fx< b1 0)
+          dump
+          (cat (sub dump 0 b0) "\n(\n(0 \"" nm "\")\n" raw-ops "\n) nil" (sub dump (fx+ b1 6) (len dump))))))))
+
+;; Run all 11 Opus R2 PoCs: raw-byte USER-MIR (`u_ppjmp`, `u_nbrw`), code-pointer arithmetic (`ppjmp`, `ptrarith`,
+;; `detarith`), legacy high-byte regs (`highbyte`, `highbyte2`), FS/GS prefix (`fsload`, `gsload`, `fscmp`), and `nbrwrite`.
+(def- neg-matrix-r2-exploits ((irv str) (wd str) (elf str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs))
+         (rt-it (find-item items "rt_w1d_fmt_sym"))
+         (u-it (find-item items "xfn_1"))
+         (dot-it (find-item items "rt_w1x_f64_dot_avx"))
+         (det-it (find-item items "m4b_detect_cpu_features"))
+         (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
+         (fs (nth 3 rt-it)) (us (nth 3 u-it)) (t-dot (nth 3 dot-it)) (t-det (nth 3 det-it))
+         (fma-ret (mk-bytes '(196 226 241 184 194 195) nil))
+         (tail-r11 (cat (mk-bytes '(77 133 219 117 1 195) nil) fma-ret))
+         (tail-rbx (cat (mk-bytes '(72 133 219 117 1 195) nil) fma-ret))
+         (c-hb1 (cat (mk-bytes '(72 139 29) nil) (rel32 (fx+ fs 7) g-fma) (mk-bytes '(183 1) nil) tail-rbx))
+         (c-hb2 (cat (mk-bytes '(72 139 29) nil) (rel32 (fx+ fs 7) g-fma) (mk-bytes '(128 199 1) nil) tail-rbx))
+         (c-fsl (cat (mk-bytes '(100 76 139 29) nil) (rel32 (fx+ fs 8) g-fma) tail-r11))
+         (c-gsl (cat (mk-bytes '(101 76 139 29) nil) (rel32 (fx+ fs 8) g-fma) tail-r11))
+         (c-fsc (cat (mk-bytes '(100 72 131 61) nil) (rel32 (fx+ fs 9) g-fma) (mk-bytes '(0 117 1 195) nil) fma-ret))
+         (c-nbrw (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ fs 7) (fx- g-fma 8))
+                      (mk-bytes '(72 199 64 8 1 0 0 0 76 139 29) nil) (rel32 (fx+ fs 22) g-fma) tail-r11))
+         (c-ppjmp (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ fs 7) fs)
+                       (mk-bytes '(72 5) nil) (bytes-u32 (fxand (fx- t-dot fs) 4294967295)) (mk-bytes '(255 224) nil)))
+         (c-ptra (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ fs 7) us) (mk-bytes '(72 131 192 40 255 224) nil)))
+         (c-deta (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ fs 7) t-det) (mk-bytes '(72 131 192 64 255 208 195) nil)))
+         (d-upp (patch-user-mir-raw dump "xfn_1" "(46 10412405593152) (46 10412405593152)"))
+         (d-unbr (patch-user-mir-raw dump "xfn_1" "(46 10412405593152) (46 10412405593152)")))
+    (+ (patch-item-full irv wd elf d-upp u-it 0 c-ppjmp 204 "(edges (addr \"xfn_1\"))"
+         "R2 exploit u_ppjmp: raw-byte USER-MIR op 46 rejected" "malformed or raw-byte USER-MIR")
+       (patch-item-full irv wd elf d-unbr u-it 0 c-nbrw 204 "(edges (tail \"xfn_1\"))"
+         "R2 exploit u_nbrw: raw-byte USER-MIR neighbor write rejected" "malformed or raw-byte USER-MIR")
+       (patch-item-full irv wd elf dump rt-it 0 c-ppjmp 204 "(edges (addr \"rt_w1d_fmt_sym\"))"
+         "R2 exploit ppjmp: code-pointer arithmetic into P' rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-ptra 204 "(edges (addr \"xfn_1\"))"
+         "R2 exploit ptrarith: code-pointer arithmetic past guard rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-deta 204 "(edges (addr \"m4b_detect_cpu_features\"))"
+         "R2 exploit detarith: code-pointer arithmetic into detector rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-hb1 204 "(edges)"
+         "R2 exploit highbyte: mov bh, 1 aliasing rbx rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-hb2 204 "(edges)"
+         "R2 exploit highbyte2: add bh, 1 aliasing rbx rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-fsl 204 "(edges)"
+         "R2 exploit fsload: FS-prefixed flag load rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-gsl 204 "(edges)"
+         "R2 exploit gsload: GS-prefixed flag load rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-fsc 204 "(edges)"
+         "R2 exploit fscmp: FS-prefixed flag cmp rejected" "rt template")
+       (patch-item-full irv wd elf dump rt-it 0 c-nbrw 204 "(edges)"
+         "R2 exploit nbrwrite: indirect neighbor write to G rejected" "rt template"))))
+
+;; Run Opus's R3 `xa_init_program` PoCs (`i_nbrw`, `i_stk`, `i_pushret`, `i_detret`, `i_immret`, `i_ctrl`)
+;; and verify direct decoder hardening unit tests via `--x64-edge-table`.
+(def- neg-matrix-r3-init ((irv str) (wd str) (elf str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs))
+         (init-it (find-item items "xa_init_program"))
+         (u-it (find-item items "xfn_1"))
+         (det-it (find-item items "m4b_detect_cpu_features"))
+         (dot-it (find-item items "rt_w1x_f64_dot_avx"))
+         (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
+         (is (nth 3 init-it)) (us (nth 3 u-it)) (t-det (nth 3 det-it)) (t-dot (nth 3 dot-it))
+         (c-inbrw (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ is 7) (fx- g-fma 8))
+                       (mk-bytes '(72 199 64 8 1 0 0 0 195) nil)))
+         (c-istk (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ is 7) us)
+                      (mk-bytes '(72 137 68 36 248 72 139 76 36 248 72 131 193 40 81 195) nil)))
+         (c-ipret (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ is 7) us) (mk-bytes '(80 89 72 131 193 40 81 195) nil)))
+         (c-idret (cat (mk-bytes '(72 141 5) nil) (rel32 (fx+ is 7) t-det) (mk-bytes '(80 89 72 131 193 64 81 195) nil)))
+         (c-iiret (cat (bytes-byte 104) (bytes-u32 t-dot) (bytes-byte 195)))
+         (c-ictrl (mk-bytes '(196 226 241 184 194 195) nil)))
+    (+ (patch-item-full irv wd elf dump init-it 0 c-inbrw 204 ""
+         "R3 exploit i_nbrw: neighbor write to G in xa_init_program rejected" "xa_init_program")
+       (patch-item-full irv wd elf dump init-it 0 c-istk 204 ""
+         "R3 exploit i_stk: stack-laundered code-pointer jump in xa_init_program rejected" "xa_init_program")
+       (patch-item-full irv wd elf dump init-it 0 c-ipret 204 ""
+         "R3 exploit i_pushret: push/pop/ret code-pointer jump in xa_init_program rejected" "xa_init_program")
+       (patch-item-full irv wd elf dump init-it 0 c-idret 204 ""
+         "R3 exploit i_detret: push/pop/ret into detector interior rejected" "xa_init_program")
+       (patch-item-full irv wd elf dump init-it 0 c-iiret 204 ""
+         "R3 exploit i_immret: push imm32 + ret into P' rejected" "xa_init_program")
+       (patch-item-full irv wd elf dump init-it 0 c-ictrl 204 ""
+         "R3 exploit i_ctrl: unguarded FMA in xa_init_program rejected" "xa_init_program")
+       (accepts irv (list "--x64-edge-table")
+         "direct decoder/cptr/guard hardening unit suite passes unmasked by pins"))))
+
+;; Build, execute, and `--image`-verify one source fixture at both `-O1` and `-O2` against expected printed output `want`.
+(def- verify-fixture-both ((comp str) (irv str) (wd str) (tag str) (body str) (want any)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/" tag ".aln"))
+         (e1 (cat wd "/" tag "_o1.elf")) (d1 (cat wd "/" tag "_o1.dump"))
+         (e2 (cat wd "/" tag "_o2.elf")) (d2 (cat wd "/" tag "_o2.dump"))
+         (_ (write-file src body))
+         (b1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e1 "--arg" d1 "--args" "(nil)") ""))
+         (b2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e2 "--arg" d2 "--args" "(t)") "")))
+    (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)))
+      (check nil (cat "build " tag " fixture") (cat (at b1 2) (at b2 2)))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" e1 e2) ""))
+             (r1 (sh/exec-cmd (list e1) "")) (p1 (try-parse-lisp (at r1 1)))
+             (r2 (sh/exec-cmd (list e2) "")) (p2 (try-parse-lisp (at r2 1))))
+        (+ (check (and (fx= (at r1 0) 0) (eq (at p1 0) 'ok) (equal (at p1 1) want))
+             (cat tag " (-O1) executes correctly") (cat (at r1 1) (at r1 2)))
+           (check (and (fx= (at r2 0) 0) (eq (at p2 0) 'ok) (equal (at p2 1) want))
+             (cat tag " (-O2) executes correctly") (cat (at r2 1) (at r2 2)))
+           (accepts irv (list "--air-file" d1 "--image" e1) (cat tag " (-O1) passes --image"))
+           (accepts irv (list "--air-file" d2 "--image" e2) (cat tag " (-O2) passes --image")))))))
+
+;; Verify dense case jump-table + Opus R4 spill-across-call FMA fixtures (`ub`, `lam`, `v1`, `v2`) at `-O1` and `-O2`.
+(def- verify-r3-r4-fixtures ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (+ (verify-fixture-both comp irv wd "jt" (fixture-case-jtbl) '((43 87 5.0)))
+     (verify-fixture-both comp irv wd "ub" "(def g (x) (f64-fma x 2.0 1.0))\n(print (g 3.0))\n" '(7.0))
+     (verify-fixture-both comp irv wd "lam"
+       "(def lam () (let ((f (lambda (x) (f64-fma x 2.0 1.0)))) (funcall f 3.0)))\n(print (lam))\n" '(7.0))
+     (verify-fixture-both comp irv wd "v1"
+       "(def k ((a f64)) -> f64 (+ a 1.0))\n(def h ((a f64)) -> f64 (f64-fma (k a) 2.0 1.0))\n(print (h 3.0))\n" '(9.0))
+     (verify-fixture-both comp irv wd "v2"
+       "(def h ((v (vec f64))) -> f64 (f64-fma (at v 0) 2.0 1.0))\n(print (h (vec 3.0)))\n" '(7.0))))
+
+;; A packed FMA map: -O2 vectorizes it, and its software arm reloads the result through the address the wrapper returns.
+(def- fixture-vmap () -> str
+  (cat "(def vfma ((out !f64-vec) (xa f64-vec) (xb f64-vec) (xc f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) out (vfma (f64-vec-set out i (f64-fma (f64-vec-ref xa i) (f64-vec-ref xb i) (f64-vec-ref xc i)))\n"
+       "    xa xb xc (fx+ i 1) n)))\n"
+       "(def run ((n i64)) -> f64\n"
+       "  (let ((v (vfma (f64-vec-make n 0.0) (f64-vec-make n 1.5) (f64-vec-make n 2.0) (f64-vec-make n 0.25) 0 n)))\n"
+       "    (f64+ (f64-vec-ref v 0) (f64-vec-ref v (fx- n 1)))))\n"
+       "(print (run 37))\n"))
+
+;; Guards read their flag at the dispatch (a function-entry read did not survive the calls in between) and packed
+;; fallbacks keep no frame address across their call: untyped FMA, FP builtin closures, FP16 calls, a vector map.
+(def- verify-guard-site-fixtures ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (+ (verify-fixture-both comp irv wd "u3" "(def f (a b c) (f64-fma a b c))\n(print (f 2.0 3.0 4.0))\n" '(10.0))
+     (verify-fixture-both comp irv wd "fclo"
+       "(def ap (f a b c) (funcall f a b c))\n(print (list (ap f64-fma 2.0 3.0 1.0) (ap f32-fma 1.5 2.0 0.25)))\n"
+       '((7.0 3.25)))
+     (verify-fixture-both comp irv wd "h16"
+       "(def n (x) (f32->f16-bits x))\n(def w (h) (f16-bits->f32 h))\n(print (list (n 2) (w 15360)))\n" '((16384 1.0)))
+     (verify-fixture-both comp irv wd "vmap" (fixture-vmap) '(6.5))))
+
+;; Reject colliding data-object names (code item collisions `xfn_1`/`xa_init_program` and duplicate data-obj names).
+(def- neg-matrix-r4-dup ((irv str) (wd str) (exe str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
+  (let* ((dobjs (rtv-clause rtv 'data-objs))
+         (str-obj (find-dobj dobjs "rt_has_avx2_fma"))
+         (va (nth 1 str-obj))
+         (pat (cat "(\"rt_has_avx2_fma\" " (str va) " 8)"))
+         (d-xfn (replace-first dump pat (cat pat " (\"xfn_1\" " (str (fx+ va 8)) " 0)")))
+         (d-init (replace-first dump pat (cat pat " (\"xa_init_program\" " (str (fx+ va 8)) " 0)")))
+         (d-dup (replace-first dump pat (cat pat " (\"rt_has_avx2_fma\" " (str (fx+ va 8)) " 0)"))))
+    (+ (patch-dump-neg irv wd exe d-xfn
+         "R4 dup: data-objs name colliding with user item xfn_1 rejected"
+         "data-objs entry name collides with code item")
+       (patch-dump-neg irv wd exe d-init
+         "R4 dup: data-objs name colliding with xa_init_program rejected"
+         "data-objs entry name collides with code item")
+       (patch-dump-neg irv wd exe d-dup
+         "R4 dup: duplicate data-objs entry name rejected"
+         "duplicate data-objs entry name"))))
+
+;; Run structural & grounding negative faults: USER-MIR re-encoding, dupdet, fall, sse42ret, stub-interior,
+;; forged data-objs, exclusive flag writes, detector tamper, drefs, and T3.
+(def- neg-matrix-structural ((irv str) (wd str) (exe str) (elf str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs))
+         (fuse-it (find-item items "xfn_1"))
+         (det-it (find-item items "m4b_detect_cpu_features"))
+         (sse-it (find-item items "m4b_detect_sse42"))
+         (longjmp-it (or (find-item items "rt_sb_longjmp") (find-item items "m4b_cstr_eq")))
+         (lj-nm (nth 1 longjmp-it))
+         (badret-it (or (find-item items "rt_bad_ret") (find-item items "m4b_cstr_len")))
+         (clo-it (find-item items "rt_call_clo"))
+         (dot-it (find-item items "rt_w1x_f64_dot_avx"))
+         (prev-dot (find-prev-item items (nth 3 dot-it)))
+         (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
+         (g-f16 (nth 1 (find-dobj dobjs "rt_has_f16c")))
+         (mmap-obj (find-dobj dobjs "rt_mmap_tab"))
+         (data-off (car (rtv-clause rtv 'data-off)))
+         (ts0-va (nth 1 (find-dobj dobjs "m4b_bench_ts0")))
+         (ts0-foff (fx+ data-off (fx- ts0-va (fx+ 4194304 data-off))))
+         (lj-st (nth 3 longjmp-it))
+         (c-dupdet (cat (mk-bytes '(72 199 5) nil) (rel32 (fx+ lj-st 11) g-fma) (mk-bytes '(1 0 0 0 195) nil)))
+         (d-dupdet (replace-first dump (cat "(stub \"" lj-nm "\"") "(stub \"m4b_detect_cpu_features\""))
+         (c-sse42ret (cat (mk-bytes '(72 129 4 36) nil) (bytes-u32 357) (bytes-byte 195)))
+         (br-st (nth 3 badret-it))
+         (c-stubint (cat (bytes-byte 233) (rel32 (fx+ br-st 5) (fx+ (nth 3 clo-it) 1))))
+         (bad-det-byte (bytes-byte (fx+ (at elf (fx+ (fx- (nth 3 det-it) 4194304) 43)) 1)))
+         (elf-gword (patch elf ts0-foff (bytes-u64 g-f16)))
+         (ep-gword (cat wd "/gword.elf"))
+         (elf-det-ent (patch elf ts0-foff (bytes-u64 (fx+ (nth 3 det-it) 362))))
+         (ep-det-ent (cat wd "/detent.elf"))
+         (det-dref (cat " (" (str ts0-va) " \"m4b_detect_cpu_features\" " (str (fx+ (nth 3 det-it) 362)) ")"))
+         (dp-det-ent (cat wd "/detent.dump")))
+    (write-file ep-gword elf-gword)
+    (write-file ep-det-ent elf-det-ent)
+    (write-file dp-det-ent (replace-first dump "(drefs " (cat "(drefs" det-dref " ")))
+    (+ (patch-item-full irv wd elf dump fuse-it 0 (bytes-byte 144) -1 ""
+         "trusted USER-MIR re-encoding rejects ELF byte tamper" "differ from trusted re-encoding")
+       (patch-item-full irv wd elf d-dupdet longjmp-it 0 c-dupdet 204 ""
+         "exploit dupdet: duplicate m4b_detect_cpu_features rejected" "duplicate rt-air-v1 item name")
+       (patch-item-full irv wd elf dump prev-dot 0 "" 144 "(edges)"
+         "exploit fall: NOP fallthrough into P' rejected" "rt template")
+       (patch-item-full irv wd elf dump sse-it 0 c-sse42ret -1 ""
+         "exploit sse42ret: tampered m4b_detect_sse42 return address rejected" "m4b_detect_sse42 bytes or internal CFG")
+       (patch-item-full irv wd elf dump badret-it 0 c-stubint -1 ""
+         "exploit stub-interior: stub jump to non-boundary interior rejected" "trusted trampoline generator")
+       (patch-item-full irv wd elf dump det-it 43 bad-det-byte -1 ""
+         "tampered m4b_detect_cpu_features branch displacement" "missing canonical m4b_detect_cpu_features")
+       (rejects irv (list "--air-file" (cat wd "/fp.dump") "--image" ep-gword)
+         "data word holding guard flag G_f16c" "rebuilt runtime data")
+       (rejects irv (list "--air-file" dp-det-ent "--image" ep-det-ent)
+         "data word targeting interior of detector" "rebuilt runtime data")
+       (patch-dump-neg irv wd exe (replace-first dump "(\"m4b_bench_ts0\" " "(\"m4b_bench_ts0_forged\" ")
+         "forged data-objs runtime prefix rejected by independent rebuild" "Unknown x86 label: m4b_bench_ts0")
+       (patch-dump-neg irv wd exe (replace-first dump (cat "(\"rt_mmap_tab\" " (str (nth 1 mmap-obj)) " 8208)") "")
+         "missing relocated BSS rt_mmap_tab in data-objs" "relocated runtime BSS")
+       (patch-dump-neg irv wd exe (replace-first dump "(drefs (" "(drefs (4382720 \"_start\" 4194496) (")
+         "corrupted drefs mismatch" "recorded drefs differ")
+       (patch-dump-neg irv wd exe (replace-first dump (cat "(stub \"" (nth 1 badret-it) "\"") "(stub \"rt_forged_stub\"")
+         "unknown stub name rejected" "unknown or unsupported stub")
+       (patch-dump-neg irv wd exe (replace-first dump (nth 5 fuse-it) "0000000000000000000000000000000000000000000000000000000000000000")
+         "corrupted MACH-SHA rejected" "do not match recorded MACH-SHA")
+       (patch-dump-neg irv wd exe (replace-item-edges dump "xfn_1" "(edges (call \"rt_b_cons\"))")
+         "tampered recorded edges (T3)" "T3 failure"))))
+
+;; Check compile-time rejection of non-folded `(l.sym.addr (sym rt_has_avx2_fma))` used by arithmetic.
+(def- neg-unfolded-flag ((comp str) (wd str)) -> i64 (!fs !io !exec)
+  (let* ((r (sh/exec-cmd (list comp "--call" "xa-be-x64-legalize-fpx" "--arg"
+              "(air-fn \"f\" nil (\"i64\") 0 nil #((air-blk 0 \"entry\" nil #((air-inst ((\"a\" \"i64\")) \"l.sym.addr\" ((sym \"rt_has_avx2_fma\")) nil nil nil) (air-inst ((\"b\" \"i64\")) \"l.add\" ((var \"a\") (imm-i 8)) nil nil nil)) (air-term \"ret\" ((var \"b\")) nil nil) nil)) nil nil nil nil)"
+              "--arg" "nil" "--arg" "t") ""))
+         (d (cat (at r 1) (at r 2))))
+    (check (not (fx= (at r 0) 0)) "non-folded rt_has_avx2_fma address use rejected at compile time" d)))
+
+;; Verify one real example source file at both `-O1` and `-O2` (zero false rejections corpus check).
+(def- verify-example-both ((comp str) (irv str) (wd str) (src str) (tag str)) -> i64 (!io !exec !fs)
+  (let* ((e1 (cat wd "/" tag "_o1.elf")) (d1 (cat wd "/" tag "_o1.dump"))
+         (e2 (cat wd "/" tag "_o2.elf")) (d2 (cat wd "/" tag "_o2.dump"))
+         (b1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e1 "--arg" d1 "--args" "(nil)") ""))
+         (b2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" e2 "--arg" d2 "--args" "(t)") "")))
+    (+ (if (fx= (at b1 0) 0)
+         (accepts irv (list "--air-file" d1 "--image" e1) (cat "corpus " tag " (-O1) passes --image"))
+         (check nil (cat "build corpus " tag " (-O1)") (at b1 2)))
+       (if (fx= (at b2 0) 0)
+         (accepts irv (list "--air-file" d2 "--image" e2) (cat "corpus " tag " (-O2) passes --image"))
+         (check nil (cat "build corpus " tag " (-O2)") (at b2 2))))))
+
+;; Run the production-examples corpus check (`crypto_ct_verified`, `multicore_actors`, `tcp_actors`, `traits_demo`, AEAD/SHA-512).
+(def- corpus-check ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let ((aead-src (cat wd "/aead_sha512.aln")))
+    (write-file aead-src (fixture-aead-sha512))
+    (+ (verify-example-both comp irv wd "examples/crypto_ct_verified.aln" "crypto_ct_verified")
+       (verify-example-both comp irv wd "examples/multicore_actors.aln" "multicore_actors")
+       (verify-example-both comp irv wd "examples/tcp_actors.aln" "tcp_actors")
+       (verify-example-both comp irv wd "examples/traits_demo.aln" "traits_demo")
+       (verify-example-both comp irv wd aead-src "aead_sha512"))))
+
+;; Build real linked ELFs + (rt-air-v1 ...) dumps and run the complete positive, negative, and corpus matrices.
+(def- suite ((wd str) (alien str) (comp str) (irv str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/fp.aln")) (exe (cat wd "/fp.elf")) (bad (cat wd "/bad.elf")) (dump (cat wd "/fp.dump"))
+         (src2 (cat wd "/rec.aln")) (exe2 (cat wd "/rec.elf")) (dump2 (cat wd "/rec.dump"))
+         (_ (write-file src (fixture-main)))
+         (_ (write-file src2 (fixture-rec-avx)))
+         (b1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") ""))
+         (b2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src2 "--arg" exe2 "--arg" dump2 "--args" "(t)") "")))
+    (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)))
+      (check nil "build real linked ELF + rt-air-v1 dumps" (cat (at b1 2) (at b2 2)))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" exe exe2) ""))
+             (r1 (sh/exec-cmd (list exe) "")) (p1 (try-parse-lisp (at r1 1)))
+             (r2 (sh/exec-cmd (list exe2) "")) (p2 (try-parse-lisp (at r2 1)))
+             (elf-s (read-file exe)) (dump-s (read-file dump))
+             (parsed (car (parse-lisp dump-s))) (rtv (cdr (nth 5 parsed)))
+             (stub-dump (cat wd "/stub.dump"))
+             (_ (write-file stub-dump "(xa-air-mir-dump-v2 \"v2\" nil nil nil (rt-air-v1))\n")))
+        (+ (check (and (fx= (at r1 0) 0) (eq (at p1 0) 'ok) (equal (at p1 1) '((10.0 15360 96.0))))
+             "FMA/F16C/dot linked ELF executes correctly" (cat (at r1 1) (at r1 2)))
+           (check (and (fx= (at r2 0) 0) (eq (at p2 0) 'ok) (equal (at p2 1) '((55 4.0))))
+             "self-recursion + non-FMA AVX2 linked ELF executes correctly" (cat (at r2 1) (at r2 2)))
+           (accepts irv (list "--air-file" dump "--image" exe)
+             "real linked ELF with user FMA/F16C + rt_pal_f64_dot_avx + relocated BSS passes --image")
+           (accepts irv (list "--air-file" dump2 "--image" exe2)
+             "real linked ELF with non-tail self-recursion + non-FMA AVX2 passes --image")
+           (layouts irv exe bad)
+           (rejects irv (list "--air-file" stub-dump) "rt-air-v1 rejected without --image" "requires linked-image verification")
+           (rejects irv (list "--ct-check" "fuse:0" "--air-file" stub-dump) "CT mode rejects rt-air-v1" "requires linked-image verification")
+           (rejects irv (list "--verify-elf-mir" exe "--air-file" stub-dump) "packed binder rejects rt-air-v1" "requires linked-image verification")
+           (rejects irv (list "--x64-edge-table" "--air-file" stub-dump "--image" exe) "layout mode rejects MIR dump"
+             "--x64-edge-table cannot verify a MIR dump")
+           (neg-matrix-rt-exploits irv wd elf-s dump-s rtv)
+           (neg-matrix-r2-exploits irv wd elf-s dump-s rtv)
+           (neg-matrix-r3-init irv wd elf-s dump-s rtv)
+           (neg-matrix-structural irv wd exe elf-s dump-s rtv)
+           (neg-matrix-r4-dup irv wd exe dump-s rtv)
+           (neg-unfolded-flag comp wd)
+           (verify-r3-r4-fixtures comp irv wd)
+           (verify-guard-site-fixtures comp irv wd)
+           (corpus-check comp irv wd))))))
+
+;; Run in isolated scratch space using the freshly built native tools.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let ((alien (or (sh/getenv "ALIEN") (sh/which "alien")))
+        (comp (or (sh/getenv "ALIEN_COMPILER") (sh/which "alien-compiler")))
+        (irv (or (sh/getenv "IRV") (sh/which "alien-ir-verify"))))
+    (if (and (stringp alien) (stringp comp) (stringp irv) (sh/exec-p alien) (sh/exec-p comp) (sh/exec-p irv))
+      (if (fx= (sh/with-temp-dir "w13d-fpre-verify" (lambda ((wd str)) (suite wd alien comp irv))) 0) 0 1)
+      (check nil "W13-D image verifier preflight" "alien, alien-compiler and alien-ir-verify are required"))))

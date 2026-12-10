@@ -1,0 +1,130 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/c_core_test.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
+;;; Compiles and runs:
+;;; (1) tests/db_mobile/c_store_conformance_test.c with strict C11 and best available sanitizer.
+;;; (2) tests/db_mobile/posix_fault_test.c with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO quarantine,
+;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
+;;; (3) tests/db_mobile/c_core_integration_test.c linked against profile_core_native.o, profile_search_native.o,
+;;;     and profile_full_native.o on x86-64 Linux, plus cross-profile unsupported-profile rejection check.
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build and run one C11 no-engine test binary with strict warnings and best available sanitizer.
+(def- run-c-unit ((root str) (wd str) (cc str) (name str) (src-rel str) (extra-defs (list str))) -> i64
+      (!io !fs-ro !exec)
+  (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+         (p-asan (sp/probe-sanitizer-flags asan-flags nil))
+         (p-trap (if (eq (car p-asan) 'ok) p-asan (sp/probe-sanitizer-flags trap-flags nil)))
+         (use-cc (cond
+                   ((eq (car p-asan) 'ok) (cdr p-asan))
+                   ((eq (car p-trap) 'ok) (cdr p-trap))
+                   (t cc)))
+         (san-fl (cond
+                   ((eq (car p-asan) 'ok) asan-flags)
+                   ((eq (car p-trap) 'ok) trap-flags)
+                   (t nil)))
+         (exe (sh/path-join wd name))
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                     (sh/path-join root src-rel)))
+         (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          extra-defs))
+         (cmd (append base-fl (append san-fl (append srcs (list "-pthread" "-o" exe)))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] " name " compile: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list exe) nil))
+             (pass-tag (cat "[PASS] " name)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] " name " run: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Compile one profile_*_native.aln object and link c_core_integration_test.c against it.
+(def- build-profile-exe ((root str) (wd str) (cc str) (prof str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
+         (exe (sh/path-join wd (cat "c_core_integration_" prof)))
+         (src-aln (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                                 "--lib" "--lib-dir" lib-dir "--file" src-aln "--out-obj" obj) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] profile_" prof "_native.o compile: " (at rc1 2))) nil)
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                         (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
+                         obj))
+             (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append srcs (list "-pthread" "-lm" "-o" exe))))
+             (rc2 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] c_core_integration_" prof " link: " (at rc2 2))) nil)
+          exe)))))
+
+;; Run one built integration executable with argv and check for expected PASS marker.
+(def- run-int-cmd ((argv (list str)) (label str)) -> i64 (!io !exec)
+  (let ((rr (sh/exec-cmd argv "")))
+    (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_integration_test"))
+      (progn (print (s/rstrip-nl (at rr 1))) 0)
+      (progn (print-err (cat "[FAIL] " label ": " (cat (at rr 1) (at rr 2)))) 1))))
+
+;; Build and execute core, search, cross-profile rejection, and full native integration suites.
+(def- run-integration ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (not (equal arch "x86_64"))
+      (progn (print "[SKIP] c_core_integration_test: x86_64 host unavailable") 0)
+      (let ((core-exe (build-profile-exe root wd cc "core"))
+            (srch-exe (build-profile-exe root wd cc "search"))
+            (full-exe (build-profile-exe root wd cc "full")))
+        (if (or (null core-exe) (null srch-exe) (null full-exe))
+          1
+          (let* ((keep-dir (sh/path-join wd "search_keep"))
+                 (_mk (sh/mkdir-p keep-dir))
+                 (r1 (run-int-cmd (list core-exe) "integration-core"))
+                 (r2 (if (fx= r1 0) (run-int-cmd (list srch-exe "--keep-root" keep-dir) "integration-search") r1))
+                 (r3 (if (fx= r2 0)
+                       (run-int-cmd (list core-exe "--expect-reject" keep-dir "search_e2e_db")
+                                    "integration-core-rejects-search")
+                       r2))
+                 (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3)))
+            r4))))))
+
+;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] c_core_test: run from Alien checkout") (print 1) 1)
+      (let ((cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc"))))
+        (if (null cc)
+          (progn (print "[SKIP] c_core_test: no C compiler found") (print 0) 0)
+          (let* ((wd (sh/mktemp-dir "dbm-c-core"))
+                 (r1 (run-c-unit root wd cc "c_store_conformance_test"
+                                 "tests/db_mobile/c_store_conformance_test.c" nil))
+                 (r2 (if (fx= r1 0)
+                       (run-c-unit root wd cc "posix_fault_test"
+                                   "tests/db_mobile/posix_fault_test.c" (list "-DADM_TEST_FAULT_INJECT"))
+                       r1))
+                 (r3 (if (fx= r2 0) (run-integration root wd cc) r2)))
+            (sh/rm-rf wd)
+            (print r3)
+            r3))))))

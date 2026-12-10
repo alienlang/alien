@@ -1,0 +1,75 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Retain the vector across enough small allocations to promote it on the default heap.
+;; With GC64K these vectors are allocated directly in old space instead.
+;; Consume each scratch vector so this loop cannot be optimized away.
+(def- churn ((k i64) (sum i64)) -> i64
+  (if (= k 0)
+      sum
+      (churn (fx- k 1) (fx+ sum (u8-vec-ref (u8-vec-make 32752 1) 0)))))
+
+;; Build the initializer for f64-vec-from-list (there is no f64-vec-make).
+(def- zeros ((n i64) (xs (list i64))) -> (list i64)
+  (if (= n 0) xs (zeros (fx- n 1) (cons 0 xs))))
+
+;; Generate each typed fill loop; clock checks bound the runtime even if every set copies again.
+(defmacro def-fill (name kind set-lane lane)
+  `(def- ,name ((v ,kind) (i i64) (n i64) (deadline i64)) -> ,kind !io
+     (if (= i n)
+         v
+         (if (and (= (fxand i 255) 0) (> (sys-time-ns) deadline))
+             (error "packed FBIP fill timed out")
+             (,name (,set-lane v i ,lane) (fx+ i 1) n deadline)))))
+
+(def-fill fill-i64 !i64-vec i64-vec-set 7)
+(def-fill fill-f64 !f64-vec f64-vec-set 7.5)
+(def-fill fill-f32 !f32-vec f32-vec-set 7.5)
+(def-fill fill-i32 !i32-vec i32-vec-set 7)
+(def-fill fill-u8 !u8-vec u8-vec-set 7)
+
+;; Generate the measurement for each representation. Time only the updates, not setup or collection pressure.
+(defmacro def-measure (name kind n init fill ref-lane expected)
+  `(def- ,name ((,n i64)) -> i64 !io
+     (let* (((v ,kind) ,init)
+            (count (churn 2304 0))
+            (start (sys-time-ns))
+            (filled (,fill v 0 ,n (fx+ start 15000000000)))
+            (elapsed (fx- (sys-time-ns) start)))
+       (if (and (= count 2304) (= (len filled) ,n)
+                (equal (,ref-lane filled 0) ,expected)
+                (equal (,ref-lane filled (fxshr ,n 1)) ,expected)
+                (equal (,ref-lane filled -1) ,expected))
+           elapsed
+           (error "packed FBIP fill returned incorrect lanes")))))
+
+(def-measure measure-i64 !i64-vec n (i64-vec-make n 0) fill-i64 i64-vec-ref 7)
+(def-measure measure-f64 !f64-vec n (f64-vec-from-list (zeros n nil)) fill-f64 f64-vec-ref 7.5)
+(def-measure measure-f32 !f32-vec n (f32-vec-make n 0.0) fill-f32 f32-vec-ref 7.5)
+(def-measure measure-i32 !i32-vec n (i32-vec-make n 0) fill-i32 i32-vec-ref 7)
+(def-measure measure-u8 !u8-vec n (u8-vec-make n 0) fill-u8 u8-vec-ref 7)
+
+;; Fourfold lane growth should cost roughly fourfold work, not sixteenfold. Allow extra wall-clock jitter.
+(def- linear ((measure (fn (i64) i64 !io))) -> bool !io
+  (let* ((lo-a (funcall measure 2097150))
+         (lo-b (funcall measure 2097151))
+         (hi-a (funcall measure 8388606))
+         (hi-b (funcall measure 8388608))
+         (lo (if (> lo-a lo-b) lo-a lo-b))
+         (budget (fx+ (fx* 8 lo) 500000000)))
+    (and (< hi-a budget) (< hi-b budget))))
+
+;; Check that a consumed affine handle is distinct from an ordinary update that leaves a live alias.
+(def- preserves-alias () -> bool
+  (let* ((v (i64-vec-make 2097151 0))
+         (count (churn 2304 0))
+         (w (i64-vec-set v -1 42)))
+    (and (= count 2304) (= (i64-vec-ref v -1) 0) (= (i64-vec-ref w -1) 42))))
+
+;; xa-try uses the same contained-trap mode as C library entrypoints; it must still reuse old lanes.
+(def- reuse-in-trap-mode () -> bool (!io !try)
+  (let ((r (xa-try (lambda () (measure-i64 2097151)))))
+    (eq (at r 0) 'ok)))
+
+;; Make all five fill results, including timing guards, visible to the regression runner.
+(def main () (!io !try)
+  (list (linear measure-i64) (linear measure-f64) (linear measure-f32)
+        (linear measure-i32) (linear measure-u8) (preserves-alias) (reuse-in-trap-mode)))

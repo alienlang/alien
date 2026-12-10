@@ -1,0 +1,220 @@
+#!/usr/bin/env alien-run
+;;; Compare equal scheduler widths without composing PSS and sweep from different profiles.
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+;; Every dependency is required for this two-runtime comparison.
+(def- tool ((name str)) -> str (!fs-ro !exec !io)
+  (let ((p (if (equal name "timeout") (sh/sys-which name) (sh/which name))))
+    (if p p
+      (progn (print-err (cat "[SKIP] ACR/Go density: " name " not found"))
+             (error "required comparison tool unavailable")))))
+
+;; Never discard a failed arm and compute medians over its survivors.
+(def- run ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 20 nil argv nil)))
+    (if (and (fx= (at r 0) 0) (fx= (len (at r 2)) 0)) (at r 1)
+      (error (cat "ACR/Go density command failed or wrote to stderr: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Reject silently narrowed cpusets and carry the verified Linux mask into each result row.
+(def- prefix ((cpus str)) -> (pair str (list str)) (!fs-ro !exec !io)
+  (let* ((taskset (tool "taskset")) (grep (tool "grep"))
+         (status (run (list taskset "-c" cpus grep "^Cpus_allowed_list:" "/proc/self/status")))
+         (actual (cadr (s/split-ws status))))
+    (if (not (equal cpus actual)) (error (cat "wrong effective affinity: requested " cpus ", got " (str actual))))
+    (cons actual (list taskset "-c" actual (tool "prlimit") "--as=8589934592" "--" (tool "env") "-i" "LC_ALL=C"))))
+
+;; Width is a control variable. The default rows leave all other runtime settings unset.
+(def- profiles ((width i64) (locality bool)) -> (vec (list str))
+  (let* ((acr (list (cat "ALIEN_ACR_WORKERS=" (str width)))) (go (list (cat "GOMAXPROCS=" (str width))))
+         (tuned (if locality (append acr (list "ALIEN_ACR_WORK_STEAL=0")) acr))
+         (compact-budget (if locality "ALIEN_ACR_BUDGET=16" "ALIEN_ACR_BUDGET=200")))
+    (vec acr go (append tuned (list "ALIEN_ACR_TC_CACHE=0" compact-budget))
+                (append tuned (list "ALIEN_ACR_TC_CACHE=1024" "ALIEN_ACR_BUDGET=200"))
+                (append go (list "GOGC=off")))))
+
+;; Reject bad fields before computing medians and preserve integer units and checksum.
+(def- numbers ((fields (list str)) (acc (list i64))) -> (vec i64)
+  (if (null fields) (apply vec (reverse acc))
+    (let* ((txt (car fields)) (n (if (fx<= (len txt) 18) (s/parse-uint txt) nil)))
+      (if (and n (equal txt (str n))) (numbers (cdr fields) (cons n acc))
+        (error "bad density sample field")))))
+
+;; Reject banner lines, extra output and partial records rather than trimming them away.
+(def- record ((raw str)) -> str
+  (if (or (fx< (len raw) 2) (not (s/ends-with raw "\n"))) (error "expected exactly one density sample line"))
+  (let ((line (sub raw 0 (fx- (len raw) 1))))
+    (if (or (fx>= (string-find line "\n" 0) 0) (fx>= (string-find line "\r" 0) 0))
+      (error "expected exactly one density sample line") line)))
+
+;; Migration mode reports observed thread counts at the two placement probes, not forced locality.
+(def- observed-placement ((xs (vec i64))) -> (list i64)
+  (let ((warm (at xs 8)) (after (at xs 9)))
+    (if (and (fx>= warm 1) (fx<= warm 4) (fx>= after 1) (fx<= after 4))
+      (list warm after) (error "bad observed shard thread count"))))
+
+;; Preserve the main runner's wire shape; optional counts follow matched-only checksums.
+(def- sample-width ((handoff bool) (probe bool)) -> i64
+  (cond (probe 10) (handoff 8) (t 7)))
+
+;; Software arms have no guest residency, and matched sweeps always return the exact token sum.
+(def- parse-sample ((raw str) (handoff bool) (probe bool)) -> (vec i64)
+  (let* ((line (record raw)) (xs (numbers (s/split-char line " ") nil)))
+    (if (and (fx= (len xs) (sample-width handoff probe)) (fx> (at xs 0) 0) (fx> (at xs 1) 0)
+             (fx> (at xs 2) 0) (fx>= (at xs 3) (at xs 2)) (fx= (at xs 2) (at xs 4))
+             (fx= (at xs 3) (at xs 5)) (fx= (at xs 6) 0) (or (not handoff) (fx= (at xs 7) 9716500)))
+      (let ((metrics (list (at xs 0) (at xs 1) (at xs 2) (at xs 3))))
+        (apply vec (if handoff (append metrics (list (at xs 7)) (if probe (observed-placement xs) nil)) metrics)))
+      (error (cat "bad density sample: " line)))))
+
+;; Use identical placement probes for both four-worker ACR profiles; only defaults permit migration.
+(def- extra-args ((mode str) (arm i64)) -> (list str)
+  (if (and (equal mode "density_matched_4") (fx= arm 0)) (list "--allow-migration") nil))
+
+;; Rotate five profiles in each round, and validate but do not retain round zero.
+(def- rounds ((launch (list str)) (exes (vec str)) (mode str) (envs (vec (list str)))
+              (r i64) (n i64) (i i64) (raw map)) -> map (!fs-ro !exec)
+  (cond ((fx> r n) raw)
+        ((fx= i 5) (rounds launch exes mode envs (fx+ r 1) n 0 raw))
+        (t (let* ((arm (fxmod (fx+ r i) 5))
+                  (args (extra-args mode arm))
+                  (argv (append launch (at envs arm) (list (at exes arm) mode) args))
+                  (x (parse-sample (run argv) (not (equal mode "density_1000")) (not (null args)))))
+             (rounds launch exes mode envs r n (fx+ i 1)
+               (if (fx= r 0) raw (put raw arm (cons x (get-or raw arm nil)))))))))
+
+;; Compute each median from raw integers rather than rounding per-sample display values.
+(def- column ((xs (list (vec i64))) (key i64) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (column (cdr xs) key (cons (at (car xs) key) acc))))
+
+;; A result row carries its exact override list and samples, including outliers.
+(def- row ((name str) (env (list str)) (xs (list (vec i64))) (args (list str))) -> map
+  (map "profile" name "runtime_env" (apply vec env) "extra_args" (apply vec args)
+       "medians" (vec (s/median-i64 (column xs 0 nil)) (s/median-i64 (column xs 1 nil))
+                     (s/median-i64 (column xs 2 nil)) (s/median-i64 (column xs 3 nil)))
+       "samples" (apply vec (reverse xs))))
+
+;; Compare default, low-footprint and hot ACR against both Go profiles on the same workload.
+(def- workload ((pin (pair str (list str))) (exes (vec str)) (mode str) (width i64) (n i64)) -> map (!fs-ro !exec)
+  (let* ((envs (profiles width (equal mode "density_matched_4"))) (raw (rounds (cdr pin) exes mode envs 0 n 0 (map))))
+    (map "mode" mode "scheduler_workers" width "cpu_list" (car pin)
+         "actors" 1000 "max_requests_in_flight" (if (equal mode "density_1000") 1000 width)
+         "profiles" (vec (row "ACR default" (at envs 0) (get raw 0) (extra-args mode 0))
+                         (row "Go default" (at envs 1) (get raw 1) nil)
+                         (row "ACR compact" (at envs 2) (get raw 2) nil)
+                         (row "ACR hot" (at envs 3) (get raw 3) nil)
+                         (row "Go GOGC=off" (at envs 4) (get raw 4) nil)))))
+
+;; Keep only binary fingerprints, never local executable paths, in the results.
+(def- hash ((sha str) (path str)) -> str (!fs-ro !exec)
+  (sub (run (list sha "--zero" "--" path)) 0 64))
+
+;; Keep just public hardware metadata, excluding host names and kernel build suffixes.
+(def- model ((lines (list str))) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) "model name") (s/trim (cadr (s/split-char (car lines) ":"))))
+        (t (model (cdr lines)))))
+
+;; Include only the three load averages, never active process IDs or host identifiers.
+(def- load () -> str !fs-ro
+  (let ((xs (s/split-ws (read-file "/proc/loadavg"))))
+    (cat (car xs) " " (cadr xs) " " (nth 2 xs))))
+
+;; GNU env would interpret an executable path containing '=' as another assignment.
+(def- binary-path-p ((path str)) -> bool
+  (and (s/starts-with path "/") (fx< (string-find path "=" 0) 0)))
+
+;; Bound CLI integers before applying fixnum operations, since a valid decimal can be a BigInt.
+(def- round-count ((raw str)) -> (? i64)
+  (let ((n (s/parse-pos-int raw)))
+    (if (and n (>= n 3) (<= n 25) (fx= (fxand n 1) 1)) n nil)))
+
+;; Leave room for three successors within a 16-bit CPU list and reject nondecimal input.
+(def- cpu-base ((raw str)) -> (? i64)
+  (let ((base (if (fx<= (len raw) 5) (s/parse-uint raw) nil)))
+    (if (and base (fx<= base 65532)) base nil)))
+
+;; Derive both affinity masks from the same base so the one-worker run is a strict subset.
+(def- cpu-mask ((base i64) (width i64)) -> str
+  (if (fx= width 1) (str base) (cat (str base) "-" (str (fx+ base 3)))))
+
+;; Preserve the optional positional rounds argument and allow a single trailing CPU override.
+(def- controls ((args (list str))) -> (? (pair i64 i64))
+  (let* ((has-rounds (and (not (null args)) (not (equal (car args) "--cpu-base"))))
+         (n (if has-rounds (round-count (car args)) 11))
+         (tail (if has-rounds (cdr args) args)))
+    (cond ((not n) nil)
+          ((null tail) (cons n 0))
+          ((and (fx= (length tail) 2) (equal (car tail) "--cpu-base"))
+           (let ((base (cpu-base (cadr tail)))) (if base (cons n base) nil)))
+          (t nil))))
+
+;; Executable aliases must not silently create two rows for the same runtime.
+(def- check-distinct ((acr str) (go str)) -> nil
+  (if (equal acr go) (error "ACR and Go executables must be different"))
+  nil)
+
+;; Refuse a false pass on malformed protocol records, including in the warmup round.
+(def- rejects-sample ((raw str) (handoff bool) (probe bool)) -> bool !try
+  (let ((r (xa-try (lambda () (parse-sample raw handoff probe)))))
+    (eq (at r 0) 'err)))
+
+;; Check portable defaults, the publication override and input failures without launching any arm.
+(def- check-controls () -> bool
+  (and (equal (controls nil) (cons 11 0)) (equal (controls '("3")) (cons 3 0))
+       (equal (controls '("--cpu-base" "36")) (cons 11 36))
+       (equal (controls '("3" "--cpu-base" "36")) (cons 3 36))
+       (equal (controls '("--cpu-base" "0")) (cons 11 0))
+       (equal (cpu-mask 36 1) "36") (equal (cpu-mask 36 4) "36-39") (equal (cpu-mask 0 4) "0-3")
+       (null (controls '("--cpu-base"))) (null (controls '("--cpu-base" "-1")))
+       (null (controls '("--cpu-base" "36-39"))) (null (controls '("--cpu-base" "999999999999999999999")))
+       (null (controls '("--cpu-base" "65533"))) (null (controls '("3" "--cpus" "36")))
+       (null (controls '("--cpu-base" "36" "--cpu-base" "40")))))
+
+;; Exercise comparison admission and record parsing without needing KVM or reserved CPUs.
+(def- self-test () -> i64 (!try !io)
+  (let ((alias (xa-try (lambda () (check-distinct "same" "same")))))
+    (if (not (and (check-controls) (equal (round-count "11") 11) (null (round-count "2"))
+                  (null (round-count "999999999999999999999999999"))
+                  (binary-path-p "/tmp/acr") (not (binary-path-p "/tmp/run=1/acr"))
+                  (eq (at alias 0) 'err)
+                  (equal (parse-sample "1 2 3 4 3 4 0 9716500 1 4\n" t t) (vec 1 2 3 4 9716500 1 4))
+                  (rejects-sample "1 2 3 4 3 4 0 9716500 5 4\n" t t)
+                  (rejects-sample "1 2 3 4 3 4 0 9716499\n" t nil)
+                  (rejects-sample "1 2 3 4 3 4 0" nil nil)
+                  (rejects-sample "1 2 3 4 3 4 0\n\n" nil nil)
+                  (rejects-sample "1  2 3 4 3 4 0\n" nil nil)
+                  (rejects-sample "01 2 3 4 3 4 0\n" nil nil)))
+      (error "ACR/Go density input self-test failed")))
+  (print "[PASS] ACR/Go density admission, CPU controls, checksum and placement records")
+  0)
+
+;; Run the publication matrix from already-built ACR and Go executables.
+(def- compare-binaries ((args (list str))) -> i64 (!fs-ro !exec !io)
+  (let ((opts (if (fx>= (length args) 2) (controls (cddr args)) nil)))
+    (if (not (and opts (binary-path-p (car args)) (sh/exec-p (car args))
+                  (binary-path-p (cadr args)) (sh/exec-p (cadr args))))
+      (progn (print-err "usage: run_acr_go.aln ABS_ACR_BIN ABS_GO_BIN [ODD_ROUNDS_3_TO_25] [--cpu-base N]") 2)
+      (let* ((n (car opts)) (base (cdr opts)) (acr (car args)) (go (cadr args)) (exes (vec acr go acr acr go))
+             (_ (tool "timeout")) (sha (tool "sha256sum"))
+             (acr-sha (hash sha acr)) (go-sha (hash sha go))
+             (_ (check-distinct acr-sha go-sha))
+             (one (prefix (cpu-mask base 1))) (four (prefix (cpu-mask base 4))) (before (load))
+             (work (vec (workload one exes "density_1000" 1 n) (workload four exes "density_1000" 4 n)
+                        (workload one exes "density_matched_1" 1 n) (workload four exes "density_matched_4" 4 n))))
+        (print (json/encode-pretty
+          (map "version" 2 "rounds" n "discarded_warmup_rounds" 1
+               "sample_columns" (vec "launch_ns" "sweep_ns" "pss_kib" "rss_kib" "checksum (matched only)"
+                                     "distinct_shard_threads_before_warmup (migration mode only)"
+                                     "distinct_shard_threads_after_sweep (migration mode only)")
+               "acr_sha256" acr-sha "go_sha256" go-sha
+               "cpu_model" (model (s/split-lines (read-file "/proc/cpuinfo")))
+               "linux_release" (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-"))
+               "host_loadavg_before" before "host_loadavg_after" (load) "workloads" work)))
+        0))))
+
+;; Keep the pure input regressions runnable without building either benchmark executable.
+(def xa-cli-main () -> i64 (!fs-ro !exec !io !try)
+  (let ((args (cdr (sys-argv))))
+    (if (equal args '("--self-test")) (self-test) (compare-binaries args))))

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img" aria-label="Agent Token Efficiency &amp; Code Compactness (mini_alien.*, Comments Stripped)">
+  <title>Agent Token Efficiency &amp; Code Compactness (mini_alien.*, Comments Stripped)</title>
+  <desc>Two-panel comparison of estimated LLM tokens and non-comment code LOC across all 7 languages on mini_alien.* (lower is better).</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  </style>
+  <rect x="0.5" y="0.5" width="819" height="399" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text x="22" y="29" font-size="15.5" font-weight="700" fill="#1f2328">Agent Token Efficiency &amp; Code Compactness (mini_alien.*, Comments Stripped)</text>
+  <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · Same 4-workload Mini-Alien core across all 7 languages · Comment-stripped code metrics</text>
+  <rect x="22.0" y="60.0" width="380.0" height="290.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Est. LLM Tokens (code bytes / 4)</text>
+  <text x="36.0" y="97.0" font-size="10" fill="#57606a">Fewer tokens = smaller agent context &amp; lower latency</text>
+  <text x="36.0" y="116.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien</text>
+  <text x="388.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">11,964 tok</text>
+  <rect x="36.0" y="121.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="121.5" width="186.8" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="36.0" y="144.0" font-size="10.6" font-weight="600" fill="#57606a">Python</text>
+  <text x="388.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">12,326 tok</text>
+  <rect x="36.0" y="149.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="149.5" width="192.4" height="9.5" rx="3" fill="#4f46e5"/>
+  <text x="36.0" y="172.0" font-size="10.6" font-weight="600" fill="#57606a">Erlang</text>
+  <text x="388.0" y="172.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">15,538 tok</text>
+  <rect x="36.0" y="177.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="177.5" width="242.6" height="9.5" rx="3" fill="#be185d"/>
+  <text x="36.0" y="200.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
+  <text x="388.0" y="200.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">17,548 tok</text>
+  <rect x="36.0" y="205.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="205.5" width="274.0" height="9.5" rx="3" fill="#16a34a"/>
+  <text x="36.0" y="228.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
+  <text x="388.0" y="228.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">18,258 tok</text>
+  <rect x="36.0" y="233.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="233.5" width="285.1" height="9.5" rx="3" fill="#0284c7"/>
+  <text x="36.0" y="256.0" font-size="10.6" font-weight="600" fill="#57606a">Rust</text>
+  <text x="388.0" y="256.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">22,070 tok</text>
+  <rect x="36.0" y="261.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="261.5" width="344.6" height="9.5" rx="3" fill="#b45309"/>
+  <text x="36.0" y="284.0" font-size="10.6" font-weight="600" fill="#57606a">C11</text>
+  <text x="388.0" y="284.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">22,546 tok</text>
+  <rect x="36.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#475569"/>
+  <rect x="36.0" y="320.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="212.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">34% fewer vs Go · 46% vs Rust · 47% vs C</text>
+  <rect x="418.0" y="60.0" width="380.0" height="290.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="432.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Non-Comment Code LOC</text>
+  <text x="432.0" y="97.0" font-size="10" fill="#57606a">S-expressions + 1-token defaults + GC (no boilerplate)</text>
+  <text x="432.0" y="116.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien</text>
+  <text x="784.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">1,177 LOC</text>
+  <rect x="432.0" y="121.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="121.5" width="139.5" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="432.0" y="144.0" font-size="10.6" font-weight="600" fill="#57606a">Python</text>
+  <text x="784.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">1,356 LOC</text>
+  <rect x="432.0" y="149.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="149.5" width="160.8" height="9.5" rx="3" fill="#4f46e5"/>
+  <text x="432.0" y="172.0" font-size="10.6" font-weight="600" fill="#57606a">Erlang</text>
+  <text x="784.0" y="172.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">1,498 LOC</text>
+  <rect x="432.0" y="177.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="177.5" width="177.6" height="9.5" rx="3" fill="#be185d"/>
+  <text x="432.0" y="200.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
+  <text x="784.0" y="200.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">1,754 LOC</text>
+  <rect x="432.0" y="205.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="205.5" width="208.0" height="9.5" rx="3" fill="#16a34a"/>
+  <text x="432.0" y="228.0" font-size="10.6" font-weight="600" fill="#57606a">Rust</text>
+  <text x="784.0" y="228.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2,327 LOC</text>
+  <rect x="432.0" y="233.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="233.5" width="275.9" height="9.5" rx="3" fill="#b45309"/>
+  <text x="432.0" y="256.0" font-size="10.6" font-weight="600" fill="#57606a">C11</text>
+  <text x="784.0" y="256.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2,558 LOC</text>
+  <rect x="432.0" y="261.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="261.5" width="303.3" height="9.5" rx="3" fill="#475569"/>
+  <text x="432.0" y="284.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
+  <text x="784.0" y="284.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2,969 LOC</text>
+  <rect x="432.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#0284c7"/>
+  <rect x="432.0" y="320.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="608.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">49% less vs Rust · 54% vs C · 60% vs Go</text>
+  <text x="22" y="372" font-size="9.2" fill="#57606a">Gzip code entropy: Alien 9.1 KB · Python 10.4 KB · Erlang 11.0 KB · Rust 15.0 KB · Node.js 15.6 KB · Go 17.5 KB · C11 17.9 KB</text>
+  <text x="22" y="388" font-size="9.2" fill="#6e7781">Lex tokens (parens counted): Python 10.4k · Alien 12.6k · Erlang 17.4k · Rust 17.5k · Node.js 18.9k · Go 20.1k · C11 20.9k</text>
+</svg>

@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k,notc,eval
+;; Wave-T15 A+B integration: an associated type bound to a structural record. `(Seq c)` declares `(:type Elem)`;
+;; the impl for a struct-wrapped entry list binds `Elem` to `(record (:k i64) (:v str))`, so `seq-head` returns
+;; `(? Elem)` and a `:where (Seq c)` generic reads record fields through the projection `(Elem c)`. A second
+;; impl binds `Elem` to `i64`, and a two-parameter `Convert` renders a table's record rows as a string.
+(type Entry (record (:k i64) (:v str)))
+(struct Table (rows (list Entry)) (name str))
+(struct Nums (xs (list i64)))
+
+(trait (Seq c)
+  (:type Elem)
+  (seq-head ((xs c)) -> (? Elem))
+  (seq-len ((xs c)) -> i64))
+
+(impl (Seq Table)
+  (:type Elem (record (:k i64) (:v str)))
+  (def seq-head ((t Table)) -> (? (record (:k i64) (:v str)))
+    (if (null (Table-rows t)) nil (car (Table-rows t))))
+  (def seq-len ((t Table)) -> i64 (len (Table-rows t))))
+
+(impl (Seq Nums)
+  (:type Elem i64)
+  (def seq-head ((n Nums)) -> (? i64) (if (null (Nums-xs n)) nil (car (Nums-xs n))))
+  (def seq-len ((n Nums)) -> i64 (len (Nums-xs n))))
+
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+
+(impl (Convert Table str)
+  (def convert ((t Table)) -> str (cat (Table-name t) (cat ":" (show-rows (rows-of t) "")))))
+
+;; Renders record rows as `k=v;` pairs.
+(def show-rows ((rs (list Entry)) (acc str)) -> str
+  (if (null rs) acc (show-rows (rows-tail rs) (cat acc (cat (show-entry (car rs)) ";")))))
+
+;; The rows after the first, kept at the declared record list type.
+(def rows-tail ((rs (list Entry))) -> (list Entry) (cdr rs))
+
+;; A table's record rows, typed by the declared field.
+(def rows-of ((t Table)) -> (list Entry) (Table-rows t))
+
+;; Renders one record entry.
+(def show-entry ((e Entry)) -> str (cat (number-to-string (get e ':k)) (cat "=" (get e ':v))))
+
+;; Falls back to a default element through the associated type projection.
+(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+  (let ((h (seq-head xs))) (if (null h) d h)))
+
+;; Sums the record keys of a table: the element type is the bound record.
+(def key-sum ((rs (list Entry)) (acc i64)) -> i64
+  (if (null rs) acc (key-sum (rows-tail rs) (+ acc (get (car rs) ':k)))))
+
+(def main () -> (list any)
+  (let* (((tbl Table) (make-Table (list (map ':k 7 ':v "seven") (map ':k 35 ':v "thirty-five")) "t"))
+         ((empty Table) (make-Table nil "e"))
+         ((dflt Entry) (map ':k 0 ':v "none"))
+         (e1 (first-or tbl dflt))
+         (e2 (first-or empty dflt))
+         ((n i64) (first-or (make-Nums (list 5 6)) 0))
+         ((s1 str) (convert tbl)))
+    (list s1 (show-entry e2) n (seq-len tbl) (key-sum (rows-of tbl) 0) (get e1 ':v))))

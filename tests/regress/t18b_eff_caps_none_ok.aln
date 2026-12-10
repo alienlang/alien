@@ -1,0 +1,33 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 B1: --caps none accepts an effect-polymorphic trait whose instances are all pure and rejects the
+;; same program once an !io instance is declared and used (the specialization declares !io).
+
+;; Program text shared by both fixtures: an effect-polymorphic Store, a pure Mem impl and a generic lookup.
+(def- cn-base () -> str
+  (cat "(trait (Store s !e) (store-get ((x s) (k str)) -> (? str) !e))\n"
+    (cat "(struct Mem (m (map str str)))\n"
+      (cat "(impl (Store Mem) (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+        "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\")))\n"))))
+
+;; Compiles and runs one fixture under --caps none, returning stdout + stderr.
+(def- cn-run ((path str) (src str)) -> str (!fs !exec)
+  (progn
+    (write-file path src)
+    (let ((r (sys-exec (list "./build/alien" "--file" path "--caps" "none" "--run" "main") "")))
+      (cat (cadr r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- cn-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Runs the pure fixture (must print "v") and the !io fixture (must be refused by the module capability bound).
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (ok (cn-run (cat "/tmp/t18b_caps_ok_" (cat tag ".aln"))
+               (cat (cn-base) "(def main () -> str (lookup (make-Mem (map \"k\" \"v\")) \"k\"))\n")))
+         (bad (cn-run (cat "/tmp/t18b_caps_bad_" (cat tag ".aln"))
+                (cat (cn-base)
+                  (cat "(struct Con (p str))\n"
+                    (cat "(impl (Store Con !io) (def store-get ((x Con) (k str)) -> (? str) !io (progn (print k) nil)))\n"
+                      "(def main () -> str !io (lookup (make-Con \"p\") \"k\"))\n"))))))
+    (list (cn-has ok "\"v\"") (cn-has bad "not allowed by module --caps"))))

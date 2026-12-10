@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-1 R42 HIGH-1: a `nil` member under a container return (`-> (list (or nil i64))`) spells a nullable union
+;; element type, not an `(or ...)` refinement predicate, so a wrong element is a static type error instead of a
+;; silently dropped annotation.
+(def bad () -> (list (or nil i64)) (list "wrong"))
+
+(def main () -> i64 (len (bad)))

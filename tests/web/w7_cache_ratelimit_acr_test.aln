@@ -1,0 +1,908 @@
+;;; tests/web/w7_cache_ratelimit_acr_test.aln -- Live ACR integration, bounded slot-gate,
+;;; persistence attach-protocol, writer-liveness probe, and two-stage JWT rate-limit tests.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w7_cache_ratelimit_acr_test.aln --run main
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/w7_cache_ratelimit_acr_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import webauth :as webauth)
+(import web.types :as wt)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.server :as srv)
+(import web.cache_core :as cc)
+(import web.cache_http :as ch)
+(import web.cache :as wc)
+(import web.ratelimit_core :as rlc)
+(import web.ratelimit :as wrl)
+
+;; Assert ok with diagnostic label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Sleep ms milliseconds using recv-match :after.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Build a deterministic ASCII string of length n filled with byte ch.
+(def- repeat-byte ((n i64) (ch i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-byte (fx- n 1) ch (cons (bytes-byte ch) acc))))
+
+;; Look up integer stat value by key symbol from an association list.
+(def- stat-get ((kvs (list (pair sym i64))) (k sym)) -> i64
+  (cond
+    ((null kvs) -1)
+    ((eq (car (car kvs)) k) (cdr (car kvs)))
+    (t (stat-get (cdr kvs) k))))
+
+;; Send raw HTTP/1.1 request over loopback TCP to 127.0.0.1:port and read full response prefix.
+(def- raw-http ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (r (net/acr-tcp-read-opt fd 8192 2000))
+             (_c (net/acr-tcp-close fd)))
+        (if (null r) "" r)))))
+
+;; Shared 32-byte test key material.
+(def- salt32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; ---------------------------------------------------------------------------
+;; 1. Fail-Closed /proc/self/environ Validation & Pre-Send Size Checks
+;; ---------------------------------------------------------------------------
+
+;; Verify fail-closed /proc/self/environ parsing for both cache and rate limiter.
+(def- test-runtime-env-checks () -> bool
+  (let* ((e-nil (wc/cache-runtime-env-check nil 10 100))
+         (e-def (wc/cache-runtime-env-check "" 100 2000))
+         (e-bad-live (wc/cache-runtime-env-check "ALIEN_ACR_MAX_LIVE=abc" 10 100))
+         (e-bad-mbox (wc/cache-runtime-env-check "ALIEN_ACR_MAX_MBOX=0" 10 100))
+         (e-low-live (wc/cache-runtime-env-check "ALIEN_ACR_MAX_LIVE=10" 11 100))
+         (e-low-mbox (wc/cache-runtime-env-check "ALIEN_ACR_MAX_MBOX=100" 10 51))
+         (e-ok (wc/cache-runtime-env-check (cat "FOO=1" (bytes-byte 0) "ALIEN_ACR_MAX_LIVE=500"
+                                                (bytes-byte 0) "ALIEN_ACR_MAX_MBOX=4000")
+                                           50 1500))
+         ;; M6b: duplicate env vars MUST take FIRST occurrence (matching rt_w2p_env_get)
+         (e-dup-mbox-low-first (wc/cache-runtime-env-check
+                                 (cat "ALIEN_ACR_MAX_MBOX=100" (bytes-byte 0) "ALIEN_ACR_MAX_MBOX=100000")
+                                 10 60))
+         (e-dup-mbox-hi-first (wc/cache-runtime-env-check
+                                (cat "ALIEN_ACR_MAX_MBOX=100000" (bytes-byte 0) "ALIEN_ACR_MAX_MBOX=100")
+                                10 60))
+         (e-dup-live-low-first (wc/cache-runtime-env-check
+                                 (cat "ALIEN_ACR_MAX_LIVE=10" (bytes-byte 0) "ALIEN_ACR_MAX_LIVE=10000")
+                                 20 100))
+         (e-dup-live-hi-first (wc/cache-runtime-env-check
+                                (cat "ALIEN_ACR_MAX_LIVE=10000" (bytes-byte 0) "ALIEN_ACR_MAX_LIVE=10")
+                                20 100))
+         (r-nil (wrl/rl-runtime-env-check nil 10 100))
+         (r-low (wrl/rl-runtime-env-check "ALIEN_ACR_MAX_MBOX=100" 10 65)))
+    (and (chk "env-nil-fail-closed" (res/err-p e-nil))
+         (chk "env-defaults-ok" (res/ok-p e-def))
+         (chk "env-bad-live-err" (res/err-p e-bad-live))
+         (chk "env-bad-mbox-err" (res/err-p e-bad-mbox))
+         (chk "env-low-live-err" (res/err-p e-low-live))
+         (chk "env-low-mbox-err" (res/err-p e-low-mbox))
+         (chk "env-custom-ok" (res/ok-p e-ok))
+         (chk "env-dup-mbox-first-low-err" (res/err-p e-dup-mbox-low-first))
+         (chk "env-dup-mbox-first-hi-ok" (res/ok-p e-dup-mbox-hi-first))
+         (chk "env-dup-live-first-low-err" (res/err-p e-dup-live-low-first))
+         (chk "env-dup-live-first-hi-ok" (res/ok-p e-dup-live-hi-first))
+         (chk "rl-env-nil-err" (res/err-p r-nil))
+         (chk "rl-env-low-mbox-err" (res/err-p r-low)))))
+
+;; Verify pre-send size validation sends zero tickets and max-inflight-bytes rejects undersized purge bound.
+(def- test-cache-presend-and-inflight () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 128 65536 1024 64 10 64 1000 60000 256))
+         ;; When max-value-bytes=16 and shards=8, term2 = 8*(64+128)=1536 > term1 = 64+16+128=208.
+         ;; With slots=4, need >= 6144; 1000 MUST be rejected!
+         (cfg-sm (cc/make-cachecfg 128 65536 16 64 10 64 1000 60000 256))
+         (bad-inf (wc/cache-start cfg-sm (wc/make-cacheshellcfg 4 50 1000 nil 1000 16) 8 (salt32)))
+         (sh (wc/make-cacheshellcfg 4 100 131072 nil 1000 128))
+         (h (match (wc/cache-start cfg sh 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (big-k (cc/make-cachekey "t" "n" (repeat-byte 80 97 nil)))
+         (ok-k (cc/make-cachekey "t" "n" "k"))
+         (g-ov (wc/cache-get! h big-k))
+         (p-k (wc/cache-put! h big-k "v" 1000 nil))
+         (p-v (wc/cache-put! h ok-k (repeat-byte 1025 97 nil) 1000 nil))
+         (p-pv (wc/cache-put! h ok-k (repeat-byte 129 97 nil) 1000 t))
+         (p-t (wc/cache-put! h ok-k "v" 0 nil))
+         (d-ov (wc/cache-del! h big-k))
+         (pg-ov (wc/cache-purge! h (repeat-byte 70 97 nil) "ns"))
+         (gs (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+         (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "inflight-purge-term-rejected" (res/err-p bad-inf))
+         (chk "presend-get-miss" (match g-ov ((wc/CacheGetMiss) t) (_ nil)))
+         (chk "presend-put-badkey" (match p-k ((wc/CachePutDone (cc/CachePutBadKey)) t) (_ nil)))
+         (chk "presend-put-toolarge" (match p-v ((wc/CachePutDone (cc/CachePutTooLarge)) t) (_ nil)))
+         (chk "presend-put-persist-toolarge" (match p-pv ((wc/CachePutDone (cc/CachePutTooLarge)) t) (_ nil)))
+         (chk "presend-put-badttl" (match p-t ((wc/CachePutDone (cc/CachePutBadTtl)) t) (_ nil)))
+         (chk "presend-del-badkey" (match d-ov ((wc/CacheWriteBadKey) t) (_ nil)))
+         (chk "presend-purge-badkey" (match pg-ov ((wc/CacheWriteBadKey) t) (_ nil)))
+         (chk "presend-zero-binds-issued" (fx= (stat-get gs 'binds) 0))
+         (chk "presend-stopped" stopped))))
+
+;; ---------------------------------------------------------------------------
+;; 2. 4-Shard Purge Fan-Out, Dead Shard Partial Purge & Killed Gate
+;; ---------------------------------------------------------------------------
+
+;; Insert 20 keys in namespace ns across all 4 shards so every shard holds multiple entries.
+(def- put-many ((h wc/CacheHandle) (ns str) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let ((r (wc/cache-put! h (cc/make-cachekey "ten" ns (cat "key-" (str i))) (cat "val-" (str i)) 60000 nil)))
+      (and (match r ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil))
+           (put-many h ns (fx+ i 1) n)))))
+
+;; Check that every key belonging to a live shard (shard != dead-sid) misses after purge.
+(def- verify-live-shards-purged ((h wc/CacheHandle) (ns str) (dead-sid i64) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let* ((k (cc/make-cachekey "ten" ns (cat "key-" (str i))))
+           (sid (wc/cache-handle-shard-of h (cc/cache-key-encode k))))
+      (if (fx= sid dead-sid)
+        (verify-live-shards-purged h ns dead-sid (fx+ i 1) n)
+        (match (wc/cache-get! h k)
+          ((wc/CacheGetMiss) (verify-live-shards-purged h ns dead-sid (fx+ i 1) n))
+          (_ nil))))))
+
+;; Verify 4-shard put/get/del/purge, 1 dead shard partial purge, and killed gate fail-closed.
+(def- test-cache-4shard-purge-and-faults () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+         (sh (wc/make-cacheshellcfg 4 200 131072 nil 1000 512))
+         (h (match (wc/cache-start cfg sh 4 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (ok-p1 (put-many h "nsA" 0 24))
+         (ok-p2 (put-many h "nsB" 0 12))
+         (k0 (cc/make-cachekey "ten" "nsA" "key-0"))
+         (kb0 (cc/make-cachekey "ten" "nsB" "key-0"))
+         (h0 (wc/cache-get! h k0))
+         (d0 (wc/cache-del! h k0))
+         (m0 (wc/cache-get! h k0))
+         (pg1 (wc/cache-purge! h "ten" "nsA"))
+         (hb0 (wc/cache-get! h kb0))
+         ;; Re-populate nsA, then kill shard 1, wait briefly for supervisor GateDown, purge nsA!
+         (ok-p3 (put-many h "nsA" 0 24))
+         (_k1 (wc/cache-test-kill-shard! h 1))
+         (_sl (sleep-ms 40))
+         (pg-dead (wc/cache-purge! h "ten" "nsA"))
+         (live-purged (verify-live-shards-purged h "nsA" 1 0 24))
+         ;; Kill gate -> immediate Unavailable
+         (_kg (wc/cache-test-kill-gate! h))
+         (_sl2 (sleep-ms 20))
+         (g-dead (wc/cache-get! h kb0))
+         (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "4sh-put-a" ok-p1)
+         (chk "4sh-put-b" ok-p2)
+         (chk "4sh-hit0" (match h0 ((wc/CacheGetHit v) (equal v "val-0")) (_ nil)))
+         (chk "4sh-del0" (match d0 ((wc/CacheWriteDone) t) (_ nil)))
+         (chk "4sh-miss0" (match m0 ((wc/CacheGetMiss) t) (_ nil)))
+         (chk "4sh-purge-done" (match pg1 ((wc/CacheWriteDone) t) (_ nil)))
+         (chk "4sh-nsb-untouched" (match hb0 ((wc/CacheGetHit v) (equal v "val-0")) (_ nil)))
+         (chk "4sh-repop" ok-p3)
+         (chk "4sh-purge-1dead-unavail" (match pg-dead ((wc/CacheWriteUnavailable) t) (_ nil)))
+         (chk "4sh-3live-still-purged" live-purged)
+         (chk "gate-killed-unavail" (match g-dead ((wc/CacheUnavailable) t) (_ nil)))
+         (chk "4sh-stopped" stopped))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Persistence Attach Protocol, Mock Writer & 50 ms Monotonic Writer Probe
+;; ---------------------------------------------------------------------------
+
+;; Mock persistence writer: honors PersistWriterStart, acks or holds puts/dels/purges according to hold-p.
+(def- mock-writer-loop ((gref wc/CacheGateRef) (tok i64) (sid i64) (hold-p bool)) -> bool (!actors !try)
+  (let (((me (pid wc/CachePersistMsg)) (self)))
+    (recv-match
+      ((wc/PersistStop) t)
+      ((wc/PersistWriterStart t1 reply-to)
+       (if (fx= t1 tok) (wc/cache-writer-reply-started! reply-to gref tok sid me) nil)
+       (mock-writer-loop gref tok sid hold-p))
+      ((wc/PersistPut seq _k _t _v _ttl sh)
+       (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+       (mock-writer-loop gref tok sid hold-p))
+      ((wc/PersistDel seq _k sh)
+       (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+       (mock-writer-loop gref tok sid hold-p))
+      ((wc/PersistPurge seq _t sh)
+       (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+       (mock-writer-loop gref tok sid hold-p)))))
+
+;; Continuous memory-only cache-get! stream to prove busy-shard per-turn 50 ms writer probe fires.
+(def- busy-gets-until-failed ((h wc/CacheHandle) (k cc/CacheKey) (dl-ns i64)) -> bool (!io !actors !try)
+  (let* ((_g (wc/cache-get! h k))
+         (ss (wc/cache-test-shard-stats h 0)))
+    (match ss
+      ((res/Ok pair-st)
+       (let ((ws (car (cdr pair-st)))
+             (occ (cdr (cdr pair-st))))
+         (cond
+           ((and (eq ws 'failed) (fx= occ 0)) t)
+           ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+           (t (busy-gets-until-failed h k dl-ns)))))
+      ((res/Err _) nil))))
+
+;; Verify persist=t closed gate, 'stopped init, attach-control wrappers, busy-shard 50 ms probe, and 'sup-dead Open.
+(def- test-cache-persist-attach-and-probe () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 128 65536 1024 128 10 64 1000 60000 256))
+         (sh (wc/make-cacheshellcfg 4 150 131072 t 1000 512))
+         (h (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (k1 (cc/make-cachekey "t" "ns" "k1"))
+         ;; Gate starts closed & shard starts 'stopped (NEVER 'none!)
+         (closed-get (wc/cache-get! h k1))
+         (ss0 (match (wc/cache-test-shard-stats h 0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (now0 (net/acr-monotonic-ns))
+         ;; Expired Begin rejected
+         (beg-exp (wc/cache-attach-begin! h 10 (fx- now0 1)))
+         ;; Valid Begin + idempotent retry
+         (beg1 (wc/cache-attach-begin! h 11 (fx+ now0 5000000000)))
+         (tok (match beg1 ((wc/AttachOkTok t1) t1) (_ -1)))
+         (beg1-dup (wc/cache-attach-begin! h 11 (fx+ now0 5000000000)))
+         (dirty1 (wc/cache-attach-dirty! h tok))
+         ;; Spawn holding writer (never acks puts so persist-occ stays > 0), register, start, attach, open!
+         (gref (wc/cache-handle-gate-ref h))
+         ((w0 (pid wc/CachePersistMsg)) (spawn (lambda () (mock-writer-loop gref tok 0 t)) nil))
+         (reg1 (wc/cache-attach-writer! h tok 0 w0))
+         (ws1 (wc/cache-attach-writer-start! h tok 0 w0))
+         (att1 (wc/cache-attach-persist! h 0 w0 200 16))
+         (opn1 (wc/cache-attach-open! h tok))
+         (opn1-dup (wc/cache-attach-open! h tok))
+         ;; Persistent put succeeds in memory and leaves persist-occ=1
+         (p1 (wc/cache-put! h k1 "persisted-v1" 60000 t))
+         (ss1 (match (wc/cache-test-shard-stats h 0) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Kill writer directly -> busy shard fed continuous cache-get! detects death via per-turn 50 ms probe!
+         (_kw (sup/exit-actor w0 'kill))
+         (probe-detected (busy-gets-until-failed h k1 (fx+ (net/acr-monotonic-ns) 1000000000)))
+         ;; Next persistent put -> CachePutUnavailable; delete -> CacheWriteMemoryOnly and next get misses!
+         (p-after (wc/cache-put! h k1 "v2" 60000 t))
+         (d-after (wc/cache-del! h k1))
+         (g-after (wc/cache-get! h k1))
+         ;; Detach shards -> writer state returns to 'stopped (NEVER 'none!), then Failed closes gate!
+         (det-ok (wc/cache-detach-shards! h (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (ss-det (match (wc/cache-test-shard-stats h 0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (fl1 (wc/cache-attach-failed! h tok))
+         (g-closed-again (wc/cache-get! h k1))
+         (stop1 (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; Fresh persist=t handle: kill supervisor before Open -> Open returns AttachErr 'sup-dead directly!
+         (h2 (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (beg2 (wc/cache-attach-begin! h2 21 (fx+ (net/acr-monotonic-ns) 5000000000)))
+         (tok2 (match beg2 ((wc/AttachOkTok t2) t2) (_ -1)))
+         (_ks2 (wc/cache-test-kill-supervisor! h2))
+         (_sl3 (sleep-ms 20))
+         (opn-sup-dead (wc/cache-attach-open! h2 tok2))
+         (opn-sup-dead-dup (wc/cache-attach-open! h2 tok2))
+         (stop2 (wc/cache-stop h2 (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "persist-closed-before-open" (match closed-get ((wc/CacheUnavailable) t) (_ nil)))
+         (chk "persist-init-stopped-not-none" (eq (car (cdr ss0)) 'stopped))
+         (chk "attach-begin-expired" (match beg-exp ((wc/AttachErr 'expired) t) (_ nil)))
+         (chk "attach-begin-ok" (fx> tok 0))
+         (chk "attach-begin-idempotent" (match beg1-dup ((wc/AttachOkTok t2) (fx= t2 tok)) (_ nil)))
+         (chk "attach-dirty-ok" (match dirty1 ((wc/AttachOkState 'attach-dirty) t) (_ nil)))
+         (chk "attach-writer-ok" (match reg1 ((wc/AttachOkWriter) t) (_ nil)))
+         (chk "attach-writer-start-ok" (match ws1 ((wc/AttachOkStarted) t) (_ nil)))
+         (chk "attach-persist-ok" att1)
+         (chk "attach-open-ok" (match opn1 ((wc/AttachOkState 'attached) t) (_ nil)))
+         (chk "attach-open-idempotent" (match opn1-dup ((wc/AttachOkState 'attached) t) (_ nil)))
+         (chk "persist-put-ok" (match p1 ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+         (chk "persist-occ-1" (fx= (cdr (cdr ss1)) 1))
+         (chk "busy-shard-50ms-probe-failed-writer" probe-detected)
+         (chk "failed-writer-put-unavail" (match p-after ((wc/CachePutUnavailable) t) (_ nil)))
+         (chk "failed-writer-del-mem-only" (match d-after ((wc/CacheWriteMemoryOnly) t) (_ nil)))
+         (chk "failed-writer-del-applied-miss" (match g-after ((wc/CacheGetMiss) t) (_ nil)))
+         (chk "detach-ok" det-ok)
+         (chk "detach-stopped-not-none" (eq (car (cdr ss-det)) 'stopped))
+         (chk "attach-failed-ok" (match fl1 ((wc/AttachOkState 'attach-failed) t) (_ nil)))
+         (chk "closed-after-failed" (match g-closed-again ((wc/CacheUnavailable) t) (_ nil)))
+         (chk "sup-dead-open-direct" (match opn-sup-dead ((wc/AttachErr 'sup-dead) t) (_ nil)))
+         (chk "sup-dead-open-retry-same" (match opn-sup-dead-dup ((wc/AttachErr 'sup-dead) t) (_ nil)))
+         (chk "persist-stops" (and stop1 stop2)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Bounded Slot Gate Concurrency, Killed Callers & Supervisor-Then-Slot-Call Retirement
+;; ---------------------------------------------------------------------------
+
+;; Run n sequential cache put+get operations and return t iff all succeed.
+(def- cache-call-burst ((h wc/CacheHandle) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let* ((k (cc/make-cachekey "t" "ret" (cat "k" (str i))))
+           (p (wc/cache-put! h k "ok" 60000 nil))
+           (g (wc/cache-get! h k)))
+      (if (and (match p ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil))
+               (match g ((wc/CacheGetHit v) (equal v "ok")) (_ nil)))
+        (cache-call-burst h (fx+ i 1) n)
+        nil))))
+
+;; Spawn n short-lived callers, killing half of them immediately, and confirm gate permits recover.
+(def- spawn-churn-callers ((h wc/CacheHandle) (done (pid sym)) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let* ((k (cc/make-cachekey "t" "churn" (cat "c" (str i))))
+           ((p (pid sym)) (spawn (lambda ()
+                                   (wc/cache-put! h k "v" 60000 nil)
+                                   (wc/cache-get! h k)
+                                   (xa-try (lambda () -> bool (progn (send done 'done) t)))
+                                   t)
+                                 nil)))
+      (if (fx= (fxmod i 3) 0) (sup/exit-actor p 'kill) nil)
+      (spawn-churn-callers h done (fx+ i 1) n))))
+
+;; Verify supervisor-then-slot-call retirement (Sol R15 M1) and caller churn recovery on web.cache.
+(def- test-cache-slot-retirement-and-churn () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+         (sh (wc/make-cacheshellcfg 2 200 131072 nil 1000 512))
+         (h (match (wc/cache-start cfg sh 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; 1. Caller churn with killed callers
+         ((me (pid sym)) (self))
+         (_ch (spawn-churn-callers h me 0 30))
+         (_sl0 (sleep-ms 120))
+         (ok-after-churn (cache-call-burst h 0 10))
+         ;; 2. Kill supervisor, then kill slot-call 0 -> gate dual-half probe retires slot 0 & stops ctl 0!
+         (_ks (wc/cache-test-kill-supervisor! h))
+         (_sl1 (sleep-ms 20))
+         (_kc0 (wc/cache-test-kill-slot-call! h 0))
+         (_sl2 (sleep-ms 20))
+         (burst-ok (cache-call-burst h 100 160))
+         (_sl3 (sleep-ms 30))
+         (gs (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+         (ctl0-dead (not (wc/cache-test-actor-alive-p h 'slot-ctl 0)))
+         (slot1-alive (and (wc/cache-test-actor-alive-p h 'slot-call 1)
+                           (wc/cache-test-actor-alive-p h 'slot-ctl 1)))
+         (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "cache-churn-ok" ok-after-churn)
+         (chk "cache-sup-then-slot-call-burst-ok" burst-ok)
+         (chk "cache-slot0-retired" (fx= (stat-get gs 'retired) 1))
+         (chk "cache-slot0-ctl-stopped" ctl0-dead)
+         (chk "cache-slot1-healthy" slot1-alive)
+         (chk "cache-ret-stopped" stopped))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Rate Limiter: Stage Disjointness, Slot Retirement & Live Two-Stage JWT Server
+;; ---------------------------------------------------------------------------
+
+;; Typed counter message for proving wrl/rl-with-stack evaluates middleware arguments exactly once.
+(data EvalCntMsg
+  (EvalInc)
+  (EvalGet (reply (pid i64))))
+
+;; Simple counter actor proving wrl/rl-with-stack evaluates middleware args exactly once.
+(def- eval-counter-loop ((n i64)) -> bool (!actors !try)
+  (recv-match
+    ((EvalInc) (eval-counter-loop (fx+ n 1)))
+    ((EvalGet rp) (xa-try (lambda () -> bool (progn (send rp n) t))) t)
+    ((:after 2000) t)))
+
+;; Mock persistence writer that also emits a stale PersistFailed for unknown seq=99999 (L2 regression).
+(def- mock-l2-writer-loop ((gref wc/CacheGateRef) (tok i64) (sid i64)) -> bool (!actors !try)
+  (let (((me (pid wc/CachePersistMsg)) (self)))
+    (recv-match
+      ((wc/PersistStop) t)
+      ((wc/PersistWriterStart t1 reply-to)
+       (if (fx= t1 tok) (wc/cache-writer-reply-started! reply-to gref tok sid me) nil)
+       (mock-l2-writer-loop gref tok sid))
+      ((wc/PersistPut seq _k _t _v _ttl sh)
+       (wc/cache-persist-reply-failed! sh 99999)
+       (wc/cache-persist-reply-done! sh seq)
+       (mock-l2-writer-loop gref tok sid))
+      ((wc/PersistDel seq _k sh)
+       (wc/cache-persist-reply-done! sh seq)
+       (mock-l2-writer-loop gref tok sid))
+      ((wc/PersistPurge seq _t sh)
+       (wc/cache-persist-reply-done! sh seq)
+       (mock-l2-writer-loop gref tok sid)))))
+
+;; Run n rl-check! calls and return t iff every call returns RateOk.
+(def- rl-call-burst ((h wrl/RateLimitHandle) (k rlc/RateKey) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (match (wrl/rl-check! h (wrl/RlStagePrincipal) k)
+      ((wrl/RateOk _ _) (rl-call-burst h k (fx+ i 1) n))
+      ((wrl/RateUnavailable) nil))))
+
+;; Verify rl-stages-plan disjointness, wrong-stage refusal, supervisor-then-slot-call retirement, and live server 429/503.
+(def- test-ratelimit-acr-and-live-server () -> bool (!io !actors !fs-ro !fs !try)
+  (let* ((tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+         (kcfg (rlc/rate-key-cfg-default))
+         (p-net (rlc/make-ratepolicy "net_pol" 100 60000 100 1 64))
+         (p-princ (rlc/make-ratepolicy "princ_pol" 2 60000 2 1 64))
+         (p-anon (rlc/make-ratepolicy "anon_pol" 1 60000 1 1 64))
+         ;; Overlapping policy across stages MUST fail!
+         (bad-overlap (wrl/rl-stages-plan (list p-net p-princ) tcfg kcfg
+                                          (list (wrl/make-rateroute "/api" "net_pol" "net_pol"))
+                                          (list (wrl/make-rateroute "/api" "net_pol" "princ_pol"))))
+         ;; Unknown policy id, unknown anon-policy id, and invalid/duplicate prefixes MUST fail!
+         (bad-unk-pol (wrl/rl-stages-plan (list p-net p-princ) tcfg kcfg
+                                          (list (wrl/make-rateroute "/api" "no_such_pol" ""))
+                                          nil))
+         (bad-unk-anon (wrl/rl-stages-plan (list p-net p-princ) tcfg kcfg
+                                           nil
+                                           (list (wrl/make-rateroute "/api" "princ_pol" "no_such_anon"))))
+         (bad-pfx (wrl/rl-stages-plan (list p-net p-princ) tcfg kcfg
+                                      (list (wrl/make-rateroute "/api/" "net_pol" ""))
+                                      nil))
+         (bad-dup-pfx (wrl/rl-stages-plan (list p-net p-princ) tcfg kcfg
+                                          (list (wrl/make-rateroute "/api" "net_pol" "")
+                                                (wrl/make-rateroute "/api" "net_pol" ""))
+                                          nil))
+         ;; Valid disjoint two-stage plan
+         (plan (match (wrl/rl-stages-plan (list p-net p-princ p-anon) tcfg kcfg
+                                          (list (wrl/make-rateroute "/api" "net_pol" "net_pol"))
+                                          (list (wrl/make-rateroute "/api" "princ_pol" "anon_pol")))
+                 ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (h (match (wrl/rl-start plan 2 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Explicit wrong stage -> RateUnavailable
+         (k-princ (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:check-wrong" "princ_pol")
+                    ((res/Ok x) x) (_ (error "kp"))))
+         (wrong-st (wrl/rl-check! h (wrl/RlStageNetwork) k-princ))
+         ;; Live web.server with REAL mw/mw-security-headers -> wrl/mw-ratelimit-preauth ->
+         ;; REAL mw/mw-jwt-auth -> wrl/mw-ratelimit-principal composed via wrl/rl-with-stack (zero !dyn)!
+         (jwt-secret "super-secret-jwt-key-32-bytes-ok")
+         (prof (mw/make-jwtprofile (mw/PinHs256) jwt-secret "test-iss" "test-aud" 3153600000))
+         (tok-alice (match (webauth/jwt-sign-hs256 jwt-secret "{\"iss\":\"test-iss\",\"aud\":\"test-aud\",\"sub\":\"alice\",\"iat\":1700000000,\"exp\":4102444800}")
+                      ((res/Ok s) s) ((res/Err e) (error e))))
+         (tok-bob (match (webauth/jwt-sign-hs256 jwt-secret "{\"iss\":\"test-iss\",\"aud\":\"test-aud\",\"sub\":\"bob\",\"iat\":1700000000,\"exp\":4102444800}")
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+         (tok-banned (match (webauth/jwt-sign-hs256 jwt-secret "{\"iss\":\"test-iss\",\"aud\":\"test-aud\",\"sub\":\"banned\",\"iat\":1700000000,\"exp\":4102444800}")
+                       ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Counter actor proving wrl/rl-with-stack evaluates h, tproxy, mw/mw-jwt-auth, and inner ONCE!
+         ((eval-cnt (pid EvalCntMsg)) (spawn (lambda () (eval-counter-loop 0)) nil))
+         (ws (match (wrl/rl-with-stack (srv/web-server-start 0)
+                      (funcall (mw/mw-security-headers nil)
+                        (wrl/mw-ratelimit-preauth (progn (send eval-cnt (EvalInc)) h) (proxy/trusted-proxy-empty-cfg)
+                          (funcall (mw/mw-jwt-auth prof
+                                     (lambda ((sub str) (_r wt/WebReq)) -> bool (not (equal sub "banned"))))
+                            (wrl/mw-ratelimit-principal h (proxy/trusted-proxy-empty-cfg)
+                              (lambda ((_req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                                (wt/resp-text 200 (cat "hello " (wt/reqenv-principal env)))))))))
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (port (srv/web-server-port ws))
+         (req-noauth "GET /api/items HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+         (req-banned (cat "GET /api/items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                          tok-banned "\r\nConnection: close\r\n\r\n"))
+         (req-alice (cat "GET /api/items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                         tok-alice "\r\nConnection: close\r\n\r\n"))
+         (req-bob (cat "GET /api/items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                       tok-bob "\r\nConnection: close\r\n\r\n"))
+         (r-401 (raw-http port req-noauth))
+         (r-403 (raw-http port req-banned))
+         (r-a1 (raw-http port req-alice))
+         (r-a2 (raw-http port req-alice))
+         (r-a3 (raw-http port req-alice))
+         (r-b1 (raw-http port req-bob))
+         ;; Verify h-expr inside wrl/mw-ratelimit-preauth was evaluated EXACTLY ONCE across all 6 requests!
+         ((me-cnt (pid i64)) (self))
+         (_ask-cnt (xa-try (lambda () -> bool (progn (send eval-cnt (EvalGet me-cnt)) t))))
+         (evals-seen (recv-match (n :when (fixnump n) n) ((:after 500) -1)))
+         ;; Forced equal refs across concurrent rate-limiter callers (M4: 2 slots, 2 simultaneous callers x 4 waves)
+         ((me-rlb (pid bool)) (self))
+         (rl-eqref-ok (run-equal-ref-rl-waves h me-rlb 0 4))
+         ;; Supervisor-then-slot-call retirement on web.ratelimit (Sol R15 M1)
+         (_ks (wrl/rl-test-kill-supervisor! h))
+         (_sl1 (sleep-ms 20))
+         (_kc0 (wrl/rl-test-kill-slot-call! h 0))
+         (_sl2 (sleep-ms 20))
+         (k-burst (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:burst-u" "princ_pol")
+                    ((res/Ok x) x) (_ (error "kb"))))
+         (rl-burst-ok (rl-call-burst h k-burst 0 25))
+         (_sl3 (sleep-ms 30))
+         (rgs (match (wrl/rl-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+         (rl-ctl0-dead (not (wrl/rl-test-actor-alive-p h 'slot-ctl 0)))
+         ;; Kill both shards -> live server answers 503 with Retry-After and security headers!
+         (_ksh0 (wrl/rl-test-kill-shard! h 0))
+         (_ksh1 (wrl/rl-test-kill-shard! h 1))
+         (_sl4 (sleep-ms 30))
+         (r-503 (raw-http port req-bob))
+         (_ws-stop (srv/web-server-stop ws))
+         (rl-stopped (wrl/rl-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "plan-reject-overlap" (res/err-p bad-overlap))
+         (chk "plan-reject-unknown-policy" (res/err-p bad-unk-pol))
+         (chk "plan-reject-unknown-anon-policy" (res/err-p bad-unk-anon))
+         (chk "plan-reject-bad-prefix" (res/err-p bad-pfx))
+         (chk "plan-reject-dup-prefix" (res/err-p bad-dup-pfx))
+         (chk "wrong-stage-unavail" (match wrong-st ((wrl/RateUnavailable) t) (_ nil)))
+         (chk "live-jwt-401-no-token" (and (fx>= (string-find r-401 "401" 0) 0)
+                                           (fx>= (string-find r-401 "x-content-type-options: nosniff" 0) 0)))
+         (chk "live-jwt-403-authz-deny" (and (fx>= (string-find r-403 "403" 0) 0)
+                                             (fx>= (string-find r-403 "x-content-type-options: nosniff" 0) 0)))
+         (chk "live-a1-200" (and (fx>= (string-find r-a1 "200 OK" 0) 0)
+                                 (fx>= (string-find r-a1 "hello alice" 0) 0)
+                                 (fx>= (string-find r-a1 "ratelimit-limit: 2" 0) 0)
+                                 (fx>= (string-find r-a1 "ratelimit-remaining: 1" 0) 0)
+                                 (fx>= (string-find r-a1 "x-content-type-options: nosniff" 0) 0)))
+         (chk "live-a2-200" (and (fx>= (string-find r-a2 "200 OK" 0) 0)
+                                 (fx>= (string-find r-a2 "ratelimit-remaining: 0" 0) 0)))
+         (chk "live-a3-429" (and (fx>= (string-find r-a3 "429" 0) 0)
+                                 (fx>= (string-find r-a3 "retry-after:" 0) 0)
+                                 (fx>= (string-find r-a3 "cache-control: no-store" 0) 0)
+                                 (fx>= (string-find r-a3 "ratelimit-limit: 2" 0) 0)
+                                 (fx>= (string-find r-a3 "x-content-type-options: nosniff" 0) 0)))
+         (chk "live-bob-isolated-200" (and (fx>= (string-find r-b1 "200 OK" 0) 0)
+                                           (fx>= (string-find r-b1 "hello bob" 0) 0)))
+         (chk "stack-args-evaluated-once" (fx= evals-seen 1))
+         (chk "rl-eqref-8-callers-ok" rl-eqref-ok)
+         (chk "rl-sup-then-slot-call-burst" rl-burst-ok)
+         (chk "rl-slot0-retired" (fx= (stat-get rgs 'retired) 1))
+         (chk "rl-slot0-ctl-dead" rl-ctl0-dead)
+         (chk "live-dead-shards-503" (and (fx>= (string-find r-503 "503" 0) 0)
+                                          (fx>= (string-find r-503 "retry-after: 1" 0) 0)
+                                          (fx>= (string-find r-503 "x-content-type-options: nosniff" 0) 0)))
+         (chk "rl-stopped" rl-stopped))))
+
+;; Wait up to dl-ns with NO messages sent to shard 0 until idle shard's ms-converted :after probe fails writer.
+(def- idle-wait-until-failed ((h wc/CacheHandle) (dl-ns i64)) -> bool (!io !actors !try)
+  (sleep-ms 80)
+  (match (wc/cache-test-shard-stats h 0)
+    ((res/Ok pair-st)
+     (let ((ws (car (cdr pair-st)))
+           (occ (cdr (cdr pair-st))))
+       (cond
+         ((and (eq ws 'failed) (fx= occ 0)) t)
+         ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+         (t (idle-wait-until-failed h dl-ns)))))
+    ((res/Err _) nil)))
+
+;; Verify idle-shard ms-converted :after writer probe, acking writer CacheWriteDone, abandon handshake, and dead-caller Begin retirement.
+(def- test-cache-idle-probe-abandon-and-retire () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 128 65536 1024 128 10 64 1000 60000 256))
+         (sh (wc/make-cacheshellcfg 4 150 131072 t 1000 512))
+         ;; 1. Idle shard 50 ms writer probe + dead-caller Begin retirement
+         (h1 (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ((done-c (pid i64)) (self))
+         ((dead-att (pid sym))
+          (spawn (lambda ()
+                   (let ((r (wc/cache-attach-begin! h1 77 (fx+ (net/acr-monotonic-ns) 5000000000))))
+                     (match r
+                       ((wc/AttachOkTok t0) (xa-try (lambda () -> bool (progn (send done-c t0) t))))
+                       (_ (xa-try (lambda () -> bool (progn (send done-c -1) t))))))
+                   (recv-match ((:after 5000) t)))
+                 nil))
+         (tok-dead (recv-match (n n) ((:after 1000) -1)))
+         (_kda (sup/exit-actor dead-att 'kill))
+         (_sl0 (sleep-ms 20))
+         ;; Live caller's Begin retires dead-att's empty reservation and gets tok1 > tok-dead!
+         (beg1 (wc/cache-attach-begin! h1 78 (fx+ (net/acr-monotonic-ns) 5000000000)))
+         (tok1 (match beg1 ((wc/AttachOkTok t1) t1) (_ -1)))
+         (gref1 (wc/cache-handle-gate-ref h1))
+         ((w-hold (pid wc/CachePersistMsg)) (spawn (lambda () (mock-writer-loop gref1 tok1 0 t)) nil))
+         (_r1 (wc/cache-attach-writer! h1 tok1 0 w-hold))
+         (_s1 (wc/cache-attach-writer-start! h1 tok1 0 w-hold))
+         (_a1 (wc/cache-attach-persist! h1 0 w-hold 60 16))
+         (_o1 (wc/cache-attach-open! h1 tok1))
+         (k1 (cc/make-cachekey "t" "idle" "k1"))
+         (_p1 (wc/cache-put! h1 k1 "v-idle" 60000 t))
+         ;; Abandon handshake: delete with holding writer times out at persist-timeout-ms=60ms -> CacheWriteMemoryOnly, slot frees!
+         (d-ab (wc/cache-del! h1 k1))
+         (_p2 (wc/cache-put! h1 k1 "v-idle2" 60000 t))
+         ;; Kill writer while shard is completely IDLE (zero incoming messages) -> ms-converted :after detects within 250ms!
+         (_kw (sup/exit-actor w-hold 'kill))
+         (idle-ok (idle-wait-until-failed h1 (fx+ (net/acr-monotonic-ns) 400000000)))
+         (stop1 (wc/cache-stop h1 (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; 2. Acking writer: persistent del and purge return CacheWriteDone!
+         (h2 (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (tok2 (match (wc/cache-attach-begin! h2 88 (fx+ (net/acr-monotonic-ns) 5000000000))
+                 ((wc/AttachOkTok t2) t2) (_ -1)))
+         (gref2 (wc/cache-handle-gate-ref h2))
+         ((w-ok (pid wc/CachePersistMsg)) (spawn (lambda () (mock-writer-loop gref2 tok2 0 nil)) nil))
+         (_r2 (wc/cache-attach-writer! h2 tok2 0 w-ok))
+         (_s2 (wc/cache-attach-writer-start! h2 tok2 0 w-ok))
+         (_a2 (wc/cache-attach-persist! h2 0 w-ok 300 16))
+         (_o2 (wc/cache-attach-open! h2 tok2))
+         (p-ok (wc/cache-put! h2 k1 "durable" 60000 t))
+         (d-ok (wc/cache-del! h2 k1))
+         (pg-ok (wc/cache-purge! h2 "t" "idle"))
+         (stop2 (wc/cache-stop h2 (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "dead-begin-tok-valid" (fx> tok-dead 0))
+         (chk "dead-begin-retired-fresh-tok" (fx> tok1 tok-dead))
+         (chk "abandon-del-mem-only" (match d-ab ((wc/CacheWriteMemoryOnly) t) (_ nil)))
+         (chk "idle-shard-ms-probe-failed-writer" idle-ok)
+         (chk "acking-writer-put-ok" (match p-ok ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+         (chk "acking-writer-del-done" (match d-ok ((wc/CacheWriteDone) t) (_ nil)))
+         (chk "acking-writer-purge-done" (match pg-ok ((wc/CacheWriteDone) t) (_ nil)))
+         (chk "idle-abandon-stops" (and stop1 stop2)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. M1 Selective Receive, M3 Ack Correlation, L1/L2/L6/L7 & M4 Flood/Refs/Bind-Deadline
+;; ---------------------------------------------------------------------------
+
+;; M1 regression: an actor sending itself 'hello MUST still receive 'hello after cache and rl calls.
+(def- test-selective-receive-mailbox () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 64 32768 512 64 10 32 1000 60000 128))
+         (sh (wc/make-cacheshellcfg 2 100 65536 nil 1000 256))
+         (ch (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+         (plan (match (wrl/rl-stages-plan (list (rlc/make-ratepolicy "p1" 50 60000 50 1 32)) tcfg
+                                          (rlc/rate-key-cfg-default) nil
+                                          (list (wrl/make-rateroute "/x" "p1" "p1")))
+                 ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (rh (match (wrl/rl-start plan 1 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ((me (pid sym)) (self))
+         (k (cc/make-cachekey "t" "mbox" "k1"))
+         (rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:mbox-u" "p1") ((res/Ok x) x) (_ (error "rk")))))
+    (send me 'hello)
+    (let* ((p1 (wc/cache-put! ch k "world" 60000 nil))
+           (g1 (wc/cache-get! ch k))
+           (r1 (wrl/rl-check! rh (wrl/RlStagePrincipal) rk))
+           (got-hello (recv-match ('hello t) ((:after 100) nil)))
+           (_sc (wc/cache-stop ch (fx+ (net/acr-monotonic-ns) 2000000000)))
+           (_sr (wrl/rl-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (and (chk "m1-cache-put-ok" (match p1 ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+           (chk "m1-cache-get-hit" (match g1 ((wc/CacheGetHit v) (equal v "world")) (_ nil)))
+           (chk "m1-rl-check-ok" (match r1 ((wrl/RateOk _ _) t) (_ nil)))
+           (chk "m1-hello-preserved-intact" got-hello)))))
+
+;; Slot release order: with one slot, every back-to-back call races the previous call's slot return, so the slot-ctl
+;; must hand the slot back to the gate before the caller can read its answer (no spurious CallerDenied / RlDenied).
+(def- test-single-slot-back-to-back () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+         (ch (match (wc/cache-start cfg (wc/make-cacheshellcfg 1 200 131072 nil 1000 512) 1 (salt32))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         (c-ok (cache-call-burst ch 0 150))
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+         (plan (match (wrl/rl-stages-plan (list (rlc/make-ratepolicy "p1" 50 60000 50 1 32)) tcfg
+                                          (rlc/rate-key-cfg-default) nil
+                                          (list (wrl/make-rateroute "/x" "p1" "p1")))
+                 ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (rh (match (wrl/rl-start plan 1 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:b2b-u" "p1") ((res/Ok x) x) (_ (error "rk"))))
+         (r-ok (rl-call-burst rh rk 0 300))
+         (c-stop (wc/cache-stop ch (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (r-stop (wrl/rl-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "single-slot-cache-back-to-back-ok" c-ok)
+         (chk "single-slot-rl-back-to-back-ok" r-ok)
+         (chk "single-slot-stopped" (and c-stop r-stop)))))
+
+;; M3 ack correlation, L1 attach-persist validation, L2 unknown-seq PersistFailed drop, L7 stop stops writers.
+(def- test-m3-l1-l2-l7-regressions () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 128 65536 1024 128 10 64 1000 60000 256))
+         ;; L1: persist=nil handle MUST reject cache-attach-persist!
+         (h-mem (match (wc/cache-start cfg (wc/make-cacheshellcfg 2 100 65536 nil 500 256) 1 (salt32))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (gref-m (wc/cache-handle-gate-ref h-mem))
+         ((w-m (pid wc/CachePersistMsg)) (spawn (lambda () (mock-writer-loop gref-m 1 0 nil)) nil))
+         (l1-mem-rej (not (wc/cache-attach-persist! h-mem 0 w-m 100 16)))
+         (_sm (sup/exit-actor w-m 'kill))
+         (_stop-m (wc/cache-stop h-mem (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; persist=t handle for L1 bounds, L2 stale PersistFailed, M3 bogus shard ack, and L7 writer stop
+         (h (match (wc/cache-start cfg (wc/make-cacheshellcfg 2 150 65536 t 500 256) 1 (salt32))
+              ((res/Ok x) x) ((res/Err e) (error e))))
+         (tok (match (wc/cache-attach-begin! h 55 (fx+ (net/acr-monotonic-ns) 5000000000))
+                ((wc/AttachOkTok t1) t1) (_ -1)))
+         (gref (wc/cache-handle-gate-ref h))
+         ((w-ok (pid wc/CachePersistMsg)) (spawn (lambda () (mock-l2-writer-loop gref tok 0)) nil))
+         (_mon-w (monitor w-ok))
+         (_reg (wc/cache-attach-writer! h tok 0 w-ok))
+         (_wst (wc/cache-attach-writer-start! h tok 0 w-ok))
+         ;; L1: persist-window=1025 and ptmo=501 (> max-persist-timeout-ms=500) MUST be rejected!
+         (l1-win-hi (not (wc/cache-attach-persist! h 0 w-ok 100 1025)))
+         (l1-win-0 (not (wc/cache-attach-persist! h 0 w-ok 100 0)))
+         (l1-ptmo-hi (not (wc/cache-attach-persist! h 0 w-ok 501 16)))
+         (l1-ptmo-0 (not (wc/cache-attach-persist! h 0 w-ok 0 16)))
+         ;; M3: pre-queue a stale AttRepShardAck with bogus nonce -> valid attach-persist still completes!
+         (_bog1 (wc/cache-test-send-bogus-shard-ack! h 0 999999999))
+         (l1-ok (wc/cache-attach-persist! h 0 w-ok 200 16))
+         (_opn (wc/cache-attach-open! h tok))
+         ;; L2: mock-l2-writer-loop sends PersistFailed 99999 (unknown seq) before PersistDone -> dropped in O(1)!
+         (k-l2 (cc/make-cachekey "t" "l2" "k1"))
+         (p-l2 (wc/cache-put! h k-l2 "ok-l2" 60000 t))
+         (_sl-l2 (sleep-ms 30))
+         (ss-l2 (match (wc/cache-test-shard-stats h 0) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; M3: bogus stale ack before warm-load cannot falsely satisfy warm-load!
+         (_bog2 (wc/cache-test-send-bogus-shard-ack! h 0 12345))
+         (wl-ok (wc/cache-warm-load! h 0 (cc/make-cachekey "t" "wl" "w1") "warm-val" 60000))
+         ;; L7: cache-stop cleanly transitions gate to 'detached and stops recorded writer w-ok!
+         (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (w-dead (recv-match
+                   ((list 'down from _r) :when (equal from w-ok) t)
+                   ((:after 500) nil))))
+    (and (chk "l1-persist-nil-rejected" l1-mem-rej)
+         (chk "l1-pwin-1025-rejected" l1-win-hi)
+         (chk "l1-pwin-0-rejected" l1-win-0)
+         (chk "l1-ptmo-hi-rejected" l1-ptmo-hi)
+         (chk "l1-ptmo-0-rejected" l1-ptmo-0)
+         (chk "m3-attach-persist-ignores-bogus-ack" l1-ok)
+         (chk "l2-put-ok" (match p-l2 ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+         (chk "l2-writer-still-attached" (eq (car (cdr ss-l2)) 'attached))
+         (chk "m3-warm-load-ignores-bogus-ack" wl-ok)
+         (chk "l7-cache-stop-ok" stopped)
+         (chk "l7-writer-stopped" w-dead))))
+
+;; Spawn n flood callers sending 512 B puts to h while shard 0 is stalled.
+(def- spawn-flood-callers ((h wc/CacheHandle) (payload str) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let ((k (cc/make-cachekey "t" "fl" (cat "f" (str i)))))
+      (spawn (lambda () (wc/cache-put! h k payload 60000 nil) t) nil)
+      (spawn-flood-callers h payload (fx+ i 1) n))))
+
+;; Spawn n callers using the EXACT SAME forced ref to read distinct keys key-0..key-(n-1).
+(def- spawn-equal-ref-cache-callers ((h wc/CacheHandle) (done (pid bool)) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let ((k (cc/make-cachekey "ten" "eqr" (cat "key-" (str i))))
+          (want (cat "val-" (str i))))
+      (spawn (lambda ()
+               (let ((ok (match (wc/cache-test-get-with-ref! h k 777777)
+                           ((wc/CacheGetHit v) (equal v want))
+                           (_ nil))))
+                 (xa-try (lambda () -> bool (progn (send done ok) t)))
+                 t))
+             nil)
+      (spawn-equal-ref-cache-callers h done (fx+ i 1) n))))
+
+;; Spawn n concurrent rate-limiter callers using the EXACT SAME forced ref 888888.
+(def- spawn-equal-ref-rl-callers ((h wrl/RateLimitHandle) (done (pid bool)) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let ((rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" (cat "r:eqref-" (str i)) "princ_pol")
+                ((res/Ok x) x) (_ (error "rkeq")))))
+      (spawn (lambda ()
+               (let ((ok (match (wrl/rl-test-check-with-ref! h (wrl/RlStagePrincipal) rk 888888)
+                           ((wrl/RateOk d _) (rlc/gcradecision-allowed d))
+                           ((wrl/RateUnavailable) nil))))
+                 (xa-try (lambda () -> bool (progn (send done ok) t)))
+                 t))
+             nil)
+      (spawn-equal-ref-rl-callers h done (fx+ i 1) n))))
+
+;; Run waves of 2 simultaneous equal-ref rate-limiter callers (matching slots=2 so both bind concurrently).
+(def- run-equal-ref-rl-waves ((h wrl/RateLimitHandle) (done (pid bool)) (w i64) (waves i64)) -> bool (!io !actors !try)
+  (if (fx>= w waves)
+    t
+    (progn
+      (spawn-equal-ref-rl-callers h done (fx* w 2) (fx+ (fx* w 2) 2))
+      (and (collect-bools 2 t) (run-equal-ref-rl-waves h done (fx+ w 1) waves)))))
+
+;; Run waves of 4 simultaneous equal-ref cache callers (matching k-slots=4 so all 4 bind concurrently).
+(def- run-equal-ref-cache-waves ((h wc/CacheHandle) (done (pid bool)) (w i64) (waves i64)) -> bool (!io !actors !try)
+  (if (fx>= w waves)
+    t
+    (progn
+      (spawn-equal-ref-cache-callers h done (fx* w 4) (fx+ (fx* w 4) 4))
+      (and (collect-bools 4 t) (run-equal-ref-cache-waves h done (fx+ w 1) waves)))))
+
+;; Collect n boolean worker verdicts with a 2 s timeout.
+(def- collect-bools ((n i64) (ok bool)) -> bool !actors
+  (if (fx<= n 0)
+    ok
+    (recv-match
+      (b :when (or (eq b t) (null b)) (collect-bools (fx- n 1) (and ok b)))
+      ((:after 2000) nil))))
+
+;; M4 ACR: stalled-shard ticket flood (measured mbox & bytes), forced equal refs, idle/late callers & bind deadline.
+(def- test-m4-flood-refs-and-bind-deadline () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+         (k-slots 4)
+         (max-inf 131072)
+         (sh (wc/make-cacheshellcfg k-slots 80 max-inf nil 500 512))
+         (h (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; 1. Stalled-shard ticket flood from 120 short-lived callers: measure shard mbox depth & queued bytes!
+         (payload (repeat-byte 512 122 nil))
+         (_st (wc/cache-test-stall-shard! h 0 70))
+         (_fl (spawn-flood-callers h payload 0 120))
+         (_sl1 (sleep-ms 180))
+         (fstats (match (wc/cache-test-shard-flood-stats h 0) ((res/Ok p) p) ((res/Err e) (error e))))
+         (pmbox (car fstats))
+         (pbytes (cdr fstats))
+         ;; 2. Forced equal refs across 4 simultaneous callers x 3 waves (matching k-slots=4): every caller gets its own value!
+         (eq-pop (put-many h "eqr" 0 12))
+         ((me-b (pid bool)) (self))
+         (eq-all-ok (run-equal-ref-cache-waves h me-b 0 3))
+         ;; 3. Idle caller (acquires bind, NEVER calls) -> slot returns to pool after bind deadline (80 ms)!
+         (b-idle1 (wc/cache-test-idle-bind! h 9001))
+         (b-idle2 (wc/cache-test-idle-bind! h 9002))
+         (b-idle3 (wc/cache-test-idle-bind! h 9003))
+         (b-idle4 (wc/cache-test-idle-bind! h 9004))
+         (_sl2 (sleep-ms 160))
+         (gs-after-idle (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+         ;; 4. Late ScCall after bind deadline receives CallerStale and leaves next bind healthy!
+         (late-stale (wc/cache-test-late-call! h (cc/make-cachekey "ten" "eqr" "key-0") 140))
+         (post-late-ok (match (wc/cache-get! h (cc/make-cachekey "ten" "eqr" "key-0"))
+                         ((wc/CacheGetHit v) (equal v "val-0"))
+                         (_ nil)))
+         (_sl3 (sleep-ms 30))
+         (gs-end (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+         (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "flood-mbox-bounded" (and (fx>= pmbox 1) (fx<= pmbox (fx+ k-slots 1088))))
+         (chk "flood-bytes-bounded" (and (fx>= pbytes 1) (fx<= pbytes max-inf)))
+         (chk "eqref-pop-ok" eq-pop)
+         (chk "eqref-12-callers-isolated" eq-all-ok)
+         (chk "idle-4-binds-issued" (and (fx> b-idle1 0) (fx> b-idle2 b-idle1)
+                                         (fx> b-idle3 b-idle2) (fx> b-idle4 b-idle3)))
+         (chk "idle-pool-recovered-all-4" (and (fx= (stat-get gs-after-idle 'free-pool) k-slots)
+                                               (fx= (stat-get gs-after-idle 'active-binds) 0)))
+         (chk "late-call-answered-stale" late-stale)
+         (chk "post-late-bind-healthy" post-late-ok)
+         (chk "l6-active-binds-zero" (fx= (stat-get gs-end 'active-binds) 0))
+         (chk "m4-stopped" stopped))))
+
+;; A3-M7 regression: body-bearing GET/HEAD requests bypass both response-cache lookup and storage.
+(def- test-body-bearing-get-cache-bypass () -> bool (!io !actors !fs-ro !try)
+  (let* ((rcfg (ch/make-responsecachecfg (ch/CacheShared) "pub" "http" 60000 nil nil 4096 nil
+                 (list (ch/make-cacheroute "/pub" t)) "" nil))
+         (plan (match (ch/response-cache-validate rcfg nil 4096) ((res/Ok p) p) ((res/Err e) (error e))))
+         (pp-cfg (ch/make-responsecachecfg (ch/CachePerPrincipal) "priv" "http" 60000 nil nil 4096 nil
+                   (list (ch/make-cacheroute "/priv" nil)) "app"
+                   (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> (? str) "scope1")))
+         (pp-plan (match (ch/response-cache-validate pp-cfg nil 4096) ((res/Ok p) p) ((res/Err e) (error e))))
+         (env-anon (wt/make-reqenv 1700000000 1000 "" nil "" ""))
+         (env-auth (wt/make-reqenv 1700000000 1000 "" t "uid:1" ""))
+         (mk-r (lambda ((m str) (p str) (hs (list (pair str str))) (b wt/ReqBody)) -> wt/WebReq
+                 (wt/make-webreq (wt/ProtoH1) m p "" "localhost" hs #() b "127.0.0.1:1" "" 0 "")))
+         (r-clean (funcall mk-r "GET" "/pub" nil (wt/ReqEmpty)))
+         (r-cl0 (funcall mk-r "GET" "/pub" (list (cons "content-length" "0")) (wt/ReqEmpty)))
+         (r-body (funcall mk-r "GET" "/pub" nil (wt/ReqBytes "poison")))
+         (r-cl5 (funcall mk-r "GET" "/pub" (list (cons "content-length" "5")) (wt/ReqEmpty)))
+         (r-clbad (funcall mk-r "GET" "/pub" (list (cons "content-length" "abc")) (wt/ReqEmpty)))
+         (r-cldup (funcall mk-r "GET" "/pub" (list (cons "content-length" "0") (cons "content-length" "5")) (wt/ReqEmpty)))
+         (r-te (funcall mk-r "GET" "/pub" (list (cons "transfer-encoding" "chunked")) (wt/ReqEmpty)))
+         (r-head-body (funcall mk-r "HEAD" "/pub" nil (wt/ReqBytes "x")))
+         (r-priv-body (funcall mk-r "GET" "/priv" nil (wt/ReqBytes "x")))
+         (ok-resp (wt/resp-with-header (wt/resp-text 200 "bodyless-ok") "cache-control" "public, max-age=60"))
+         ;; Live ACR H1 server with mw-response-cache and body-dependent handler
+         (ccfg (cc/make-cachecfg 64 65536 4096 256 10 64 1000 60000 128))
+         (sh (wc/make-cacheshellcfg 2 150 65536 nil 1000 256))
+         (ch-h (match (wc/cache-start ccfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         ((hits (pid EvalCntMsg)) (spawn (lambda () (eval-counter-loop 0)) nil))
+         (ws (match (ch/cache-with-response-cache ch-h plan
+                      (srv/web-server-start 0 _)
+                      (lambda ((req wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp
+                        (xa-try (lambda () -> bool (progn (send hits (EvalInc)) t)))
+                        (let ((bstr (match (wt/webreq-body req) ((wt/ReqBytes b) b) (_ ""))))
+                          (wt/resp-with-header
+                            (wt/resp-text 200 (if (fx> (len bstr) 0) (cat "body:" bstr) "bodyless-ok"))
+                            "cache-control" "public, max-age=60"))))
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (port (srv/web-server-port ws))
+         (w-poison1 "GET /pub HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\nConnection: close\r\n\r\npoison1")
+         (w-clean "GET /pub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+         (w-poison2 "GET /pub HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\nConnection: close\r\n\r\npoison2")
+         (resp1 (raw-http port w-poison1))
+         (resp2 (raw-http port w-clean))
+         (resp3 (raw-http port w-clean))
+         (resp4 (raw-http port w-poison2))
+         (resp5 (raw-http port w-clean))
+         ((me-c (pid i64)) (self))
+         (_ask (xa-try (lambda () -> bool (progn (send hits (EvalGet me-c)) t))))
+         (calls-seen (recv-match (n :when (fixnump n) n) ((:after 500) -1)))
+         (_ws-stop (srv/web-server-stop ws))
+         (ch-stop (wc/cache-stop ch-h (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "a3-m7-lookup-clean-ok" (not (null (ch/response-cache-lookup-key plan r-clean env-anon))))
+         (chk "a3-m7-lookup-cl0-ok" (not (null (ch/response-cache-lookup-key plan r-cl0 env-anon))))
+         (chk "a3-m7-lookup-bypass-reqbytes" (null (ch/response-cache-lookup-key plan r-body env-anon)))
+         (chk "a3-m7-lookup-bypass-cl5" (null (ch/response-cache-lookup-key plan r-cl5 env-anon)))
+         (chk "a3-m7-lookup-bypass-clbad" (null (ch/response-cache-lookup-key plan r-clbad env-anon)))
+         (chk "a3-m7-lookup-bypass-cldup" (null (ch/response-cache-lookup-key plan r-cldup env-anon)))
+         (chk "a3-m7-lookup-bypass-te" (null (ch/response-cache-lookup-key plan r-te env-anon)))
+         (chk "a3-m7-lookup-bypass-head-body" (null (ch/response-cache-lookup-key plan r-head-body env-anon)))
+         (chk "a3-m7-lookup-bypass-per-principal-body" (null (ch/response-cache-lookup-key pp-plan r-priv-body env-auth)))
+         (chk "a3-m7-admit-clean-ok" (not (null (ch/response-cache-admit plan r-clean ok-resp))))
+         (chk "a3-m7-admit-cl0-ok" (not (null (ch/response-cache-admit plan r-cl0 ok-resp))))
+         (chk "a3-m7-admit-bypass-reqbytes" (null (ch/response-cache-admit plan r-body ok-resp)))
+         (chk "a3-m7-admit-bypass-cl5" (null (ch/response-cache-admit plan r-cl5 ok-resp)))
+         (chk "a3-m7-admit-bypass-te" (null (ch/response-cache-admit plan r-te ok-resp)))
+         (chk "a3-m7-live-body-get-1" (fx>= (string-find resp1 "body:poison1" 0) 0))
+         (chk "a3-m7-live-bodyless-not-poisoned" (and (fx>= (string-find resp2 "bodyless-ok" 0) 0)
+                                                      (fx< (string-find resp2 "poison" 0) 0)))
+         (chk "a3-m7-live-bodyless-cached-hit" (fx>= (string-find resp3 "bodyless-ok" 0) 0))
+         (chk "a3-m7-live-body-get-bypasses-lookup" (and (fx>= (string-find resp4 "body:poison2" 0) 0)
+                                                         (fx< (string-find resp4 "bodyless-ok" 0) 0)))
+         (chk "a3-m7-live-cache-still-clean" (fx>= (string-find resp5 "bodyless-ok" 0) 0))
+         (chk "a3-m7-live-handler-calls-exact-3" (fx= calls-seen 3))
+         (chk "a3-m7-cache-stopped" ch-stop))))
+
+;; Main entrypoint returning 0 on success.
+(def main () -> i64 (!io !actors !fs-ro !fs !try)
+  (and (test-runtime-env-checks)
+       (test-selective-receive-mailbox)
+       (test-cache-presend-and-inflight)
+       (test-cache-4shard-purge-and-faults)
+       (test-cache-persist-attach-and-probe)
+       (test-cache-idle-probe-abandon-and-retire)
+       (test-m3-l1-l2-l7-regressions)
+       (test-m4-flood-refs-and-bind-deadline)
+       (test-cache-slot-retirement-and-churn)
+       (test-ratelimit-acr-and-live-server)
+       (test-single-slot-back-to-back)
+       (test-body-bearing-get-cache-bypass))
+  0)

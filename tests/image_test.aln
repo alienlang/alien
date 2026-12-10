@@ -1,0 +1,261 @@
+;;; tests/image_test.aln -- Strict pure (--caps none --strict-types) conformance suite for image
+;;; Covers Image construction, chunked multi-strip representation, ImageLimits clamping and overflow guards,
+;;; depth/colorspace conversions (including CMYK), crop, bilinear and area resize, HWC/CHW f32 tensor
+;;; normalization, EXIF orientations 1..8, and P2/P3/P5/P6 Netpbm read/write.
+
+(import result :as res)
+(import image :as img)
+
+;; Unwraps an Ok Image or raises with tag (tests only).
+(def- ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
+  (match r
+    ((res/Ok im) im)
+    ((res/Err e) (error (cat tag ": unexpected Err: " e)))))
+
+;; True iff r is an Err result.
+(def- is-err? ((r (res/Result img/Image str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff an f32-vec Result is Err.
+(def- is-f32-err? ((r (res/Result f32-vec str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff a str Result is Err.
+(def- is-str-err? ((r (res/Result str str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff an i64 Result is Err.
+(def- is-i64-err? ((r (res/Result i64 str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff |a - b| <= eps.
+(def- near-f64? ((a f64) (b f64) (eps f64)) -> bool
+  (let ((d (f64- a b)))
+    (and (not (f64< d (f64- 0.0 eps))) (not (f64> d eps)))))
+
+;; Builds a synthetic deterministic RGB 8-bit image of size w x h.
+(def- fill-rgb-loop ((v !u8-vec) (w i64) (h i64) (x i64) (y i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x w) (fill-rgb-loop v w h 0 (fx+ y 1)))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (r (fxand (fx+ (fx* x 13) (fx* y 7)) 255))
+              (g (fxand (fx+ (fx* x 5) (fx* y 19)) 255))
+              (b (fxand (fx+ (fx* x 23) (fx* y 3)) 255))
+              ((v1 !u8-vec) (u8-vec-set v off r))
+              ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) g)))
+         (fill-rgb-loop (u8-vec-set v2 (fx+ off 2) b) w h (fx+ x 1) y)))))
+
+;; Constructs a deterministic w x h 8-bit RGB test image.
+(def- make-rgb ((w i64) (h i64)) -> img/Image
+  (ok-img (img/image-make w h 3 8 (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) w h 0 0)) "make-rgb"))
+
+;; Tests Image constructors, accessors, validation rejections, and chunked multi-strip parity.
+(def- test-image-core () -> bool
+  (let* ((im (make-rgb 6 4))
+         (c0 (copy-sub (img/image-bytes im) 0 (u8-vec-make 36 0) 0 36))
+         (c1 (copy-sub (img/image-bytes im) 36 (u8-vec-make 36 0) 0 36))
+         (cim (ok-img (img/image-make-chunked 6 4 3 8 'rgb (vec c0 c1) 2) "chunked"))
+         (bad-len (is-err? (img/image-make 4 4 3 8 (u8-vec-make 10 0))))
+         (bad-dim (is-err? (img/image-make 0 4 3 8 (u8-vec-make 0 0))))
+         (bad-ch (is-err? (img/image-make 2 2 5 8 (u8-vec-make 20 0))))
+         (bad-d (is-err? (img/image-make 2 2 3 12 (u8-vec-make 12 0))))
+         (bad-cs (is-err? (img/image-make-cs 2 2 3 8 'cmyk (u8-vec-make 12 0))))
+         (bad-ck (is-err? (img/image-make-chunked 6 4 3 8 'rgb (vec c0) 2)))
+         (bad-ck-wrap (is-err? (img/image-make-chunked 288230376151711744 1 4 16 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-rowb (is-err? (img/image-make-chunked 100000000 1 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-tot (is-err? (img/image-make-chunked 16384 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-nr (is-err? (img/image-make-chunked 1024 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1000000)))
+         (ck1m (u8-vec-make 1048576 0))
+         (ok-ck-8g (not (is-err? (img/image-make-chunked 1 8589934592 1 8 'gray (vec-make 8192 ck1m) 1048576))))
+         (bad-ck-8g (is-err? (img/image-make-chunked 1 8590983168 1 8 'gray (vec-make 8193 ck1m) 1048576))))
+    (and (img/image-p im)
+         (not (img/image-chunked-p im))
+         (img/image-chunked-p cim)
+         (fx= (img/image-row-bytes im) 18)
+         (fx= (img/image-total-bytes im) 72)
+         (img/image-equal? im cim)
+         (fx= (img/image-byte-at cim 0) (img/image-byte-at im 0))
+         (fx= (img/image-byte-at cim 55) (img/image-byte-at im 55))
+         (fx= (img/image-byte-at cim 72) -1)
+         (fx= (img/image-sample-at cim 4 3 2) (img/image-sample-at im 4 3 2))
+         (fx= (img/image-sample-at im -1 0 0) -1)
+         bad-len bad-dim bad-ch bad-d bad-cs bad-ck bad-ck-wrap bad-ck-rowb bad-ck-tot bad-ck-nr ok-ck-8g bad-ck-8g)))
+
+;; Copies n bytes from src[soff..] into affine dst[doff..], returning frozen u8-vec.
+(def- copy-sub ((src u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> u8-vec
+  (if (fx<= n 0)
+    dst
+    (copy-sub src (fx+ soff 1) (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) (fx- n 1))))
+
+;; Tests ImageLimits defaults, clamping (including BigInt and negative), and overflow-safe dimension checks.
+(def- test-limits () -> bool
+  (let* ((d (img/image-default-limits))
+         (cl (img/image-limits -5 999999999999999999999999 -100 999999999999999999999999))
+         (sm (img/imagelimits-with-max-bytes (img/imagelimits-with-max-pixels d 100) 200))
+         (ok1 (match (img/image-check-dims 16384 16384 4 8 d) ((res/Ok b) (fx= b 1073741824)) ((res/Err _) nil)))
+         (err-w (is-i64-err? (img/image-check-dims 16385 1 1 8 d)))
+         (err-h (is-i64-err? (img/image-check-dims 1 16385 1 8 d)))
+         (err-px (is-i64-err? (img/image-check-dims 11 10 1 8 sm)))
+         (err-b (is-i64-err? (img/image-check-dims 10 10 3 8 sm)))
+         (err-16 (is-i64-err? (img/image-check-dims 16384 16384 4 16 d))))
+    (and (fx= (img/imagelimits-max-width d) 16384)
+         (fx= (img/imagelimits-max-height d) 16384)
+         (fx= (img/imagelimits-max-pixels d) 268435456)
+         (fx= (img/imagelimits-max-bytes d) 1073741824)
+         (fx= (img/imagelimits-max-width cl) 0)
+         (fx= (img/imagelimits-max-height cl) 1048576)
+         (fx= (img/imagelimits-max-pixels cl) 0)
+         (fx= (img/imagelimits-max-bytes cl) 8589934592)
+         ok1 err-w err-h err-px err-b err-16)))
+
+;; Tests 8<->16 depth conversions and Gray/RGB/RGBA/CMYK colorspace conversions.
+(def- test-conversions () -> bool
+  (let* ((im (make-rgb 5 4))
+         (im16 (ok-img (img/image-to-16bit im) "to16"))
+         (im8 (ok-img (img/image-to-8bit im16) "to8"))
+         (gr (ok-img (img/image-to-gray im) "gray"))
+         (rgba (ok-img (img/image-to-rgba im) "rgba"))
+         (rgb2 (ok-img (img/image-to-rgb rgba) "rgb2"))
+         (gr-rgb (ok-img (img/image-to-rgb gr) "gr-rgb"))
+         (cmyk-b (u8-vec-from-list (list 50 100 150 40 0 0 0 0)))
+         (cmyk (ok-img (img/image-make-cs 2 1 4 8 'cmyk cmyk-b) "cmyk"))
+         (cmyk-rgb (ok-img (img/image-to-rgb cmyk) "cmyk-rgb"))
+         (ga-b (u8-vec-from-list (list 80 123)))
+         (ga (ok-img (img/image-make 1 1 2 8 ga-b) "ga"))
+         (ga-rgba (ok-img (img/image-to-rgba ga) "ga-rgba")))
+    (and (img/image-equal? im im8)
+         (fx= (img/image-depth im16) 16)
+         (fx= (img/image-sample-at im16 2 1 0) (fx* (img/image-sample-at im 2 1 0) 257))
+         (img/image-equal? im rgb2)
+         (fx= (img/image-sample-at rgba 0 0 3) 255)
+         (fx= (img/image-sample-at gr-rgb 2 1 0) (img/image-sample-at gr 2 1 0))
+         (fx= (img/image-sample-at gr-rgb 2 1 2) (img/image-sample-at gr 2 1 0))
+         (fx= (img/image-sample-at cmyk-rgb 0 0 0) 173)
+         (fx= (img/image-sample-at cmyk-rgb 0 0 1) 131)
+         (fx= (img/image-sample-at cmyk-rgb 0 0 2) 89)
+         (fx= (img/image-sample-at cmyk-rgb 1 0 0) 255)
+         (fx= (img/image-sample-at ga-rgba 0 0 0) 80)
+         (fx= (img/image-sample-at ga-rgba 0 0 3) 123))))
+
+;; Tests crop, bilinear resize, area resize, and constant-image preservation.
+(def- test-crop-resize () -> bool
+  (let* ((im (make-rgb 16 12))
+         (cr (ok-img (img/image-crop im 3 2 7 5) "crop"))
+         (bad1 (is-err? (img/image-crop im -1 0 4 4)))
+         (bad2 (is-err? (img/image-crop im 10 0 7 4)))
+         (bad3 (is-err? (img/image-crop im 0 0 0 4)))
+         (flat (ok-img (img/image-make 10 8 3 8 (u8-vec-make 240 123)) "flat"))
+         (fb (ok-img (img/image-resize-bilinear flat 5 3) "flat-bilin"))
+         (fa (ok-img (img/image-resize-area flat 4 3) "flat-area"))
+         (fu (ok-img (img/image-resize-area flat 17 13) "flat-area-up"))
+         (rb (ok-img (img/image-resize-bilinear im 7 5) "bilin"))
+         (ra (ok-img (img/image-resize-area im 6 5) "area"))
+         (r16 (ok-img (img/image-resize-bilinear (ok-img (img/image-to-16bit flat) "f16") 4 4) "b16"))
+         (bad-lim (is-err? (img/image-resize-bilinear-opts im 100 100 (img/image-limits 50 50 1000 10000)))))
+    (and (fx= (img/image-width cr) 7)
+         (fx= (img/image-height cr) 5)
+         (fx= (img/image-sample-at cr 0 0 0) (img/image-sample-at im 3 2 0))
+         (fx= (img/image-sample-at cr 6 4 2) (img/image-sample-at im 9 6 2))
+         (fx= (img/image-sample-at fb 2 1 1) 123)
+         (fx= (img/image-sample-at fa 2 1 2) 123)
+         (fx= (img/image-sample-at fu 11 9 0) 123)
+         (fx= (img/image-sample-at r16 2 2 0) (fx* 123 257))
+         (fx= (img/image-width rb) 7)
+         (fx= (img/image-height ra) 5)
+         bad1 bad2 bad3 bad-lim)))
+
+;; Tests HWC and CHW f32 tensor normalization (8-bit and 16-bit) and error validation.
+(def- test-normalize () -> bool
+  (let* ((bv (u8-vec-from-list (list 0 255 128 255 0 64)))
+         (im (ok-img (img/image-make 2 1 3 8 bv) "norm-im"))
+         (mean (list 0.5 0.25 0.0))
+         (std (list 0.5 0.5 1.0))
+         (hwc (match (img/image-to-f32-hwc im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+         (chw (match (img/image-to-f32-chw im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+         (im16 (ok-img (img/image-to-16bit im) "norm-im16"))
+         (chw16 (match (img/image-to-f32-chw im16 mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+         (bad-len (is-f32-err? (img/image-to-f32-hwc im (list 0.5) std)))
+         (bad-zero (is-f32-err? (img/image-to-f32-hwc im mean (list 0.5 0.0 1.0))))
+         (bad-lay (is-f32-err? (img/image-to-f32 im 'nchw mean std))))
+    (and (fx= (f32-vec-len hwc) 6)
+         (fx= (f32-vec-len chw) 6)
+         (near-f64? (f32-vec-ref hwc 0) -1.0 0.0001)
+         (near-f64? (f32-vec-ref hwc 1) 1.5 0.0001)
+         (near-f64? (f32-vec-ref hwc 3) 1.0 0.0001)
+         (near-f64? (f32-vec-ref chw 0) -1.0 0.0001)
+         (near-f64? (f32-vec-ref chw 1) 1.0 0.0001)
+         (near-f64? (f32-vec-ref chw 2) 1.5 0.0001)
+         (near-f64? (f32-vec-ref chw 3) -0.5 0.0001)
+         (near-f64? (f32-vec-ref chw16 1) 1.0 0.0001)
+         bad-len bad-zero bad-lay)))
+
+;; Tests all 8 EXIF orientation transforms and involution/composition laws.
+(def- test-orientation () -> bool
+  (let* ((bv (u8-vec-from-list (list 10 20 30 40 50 60)))
+         (im (ok-img (img/image-make 3 2 1 8 bv) "ori"))
+         (o1 (img/image-apply-orientation im 1))
+         (o2 (img/image-apply-orientation im 2))
+         (o3 (img/image-apply-orientation im 3))
+         (o4 (img/image-apply-orientation im 4))
+         (o5 (img/image-apply-orientation im 5))
+         (o6 (img/image-apply-orientation im 6))
+         (o7 (img/image-apply-orientation im 7))
+         (o8 (img/image-apply-orientation im 8)))
+    (and (img/image-equal? im o1)
+         (img/image-equal? im (img/image-apply-orientation o2 2))
+         (img/image-equal? im (img/image-apply-orientation o3 3))
+         (img/image-equal? im (img/image-apply-orientation o4 4))
+         (img/image-equal? im (img/image-apply-orientation o5 5))
+         (img/image-equal? im (img/image-apply-orientation o6 8))
+         (img/image-equal? im (img/image-apply-orientation o7 7))
+         (fx= (img/image-width o6) 2)
+         (fx= (img/image-height o6) 3)
+         (fx= (img/image-sample-at o6 0 0 0) 40)
+         (fx= (img/image-sample-at o6 1 0 0) 10)
+         (fx= (img/image-sample-at o8 0 0 0) 30))))
+
+;; Tests PPM/PGM P2/P3/P5/P6 decoding, comments, maxval scaling, encoding round-trip, and malformed rejections.
+(def- test-pnm () -> bool
+  (let* ((rgb (make-rgb 5 3))
+         (gr (ok-img (img/image-to-gray rgb) "pnm-gr"))
+         (p6 (match (img/pnm-encode rgb) ((res/Ok s) s) ((res/Err e) (error e))))
+         (p5 (match (img/pnm-encode gr) ((res/Ok s) s) ((res/Err e) (error e))))
+         (rgb-rt (ok-img (img/pnm-decode p6) "p6-rt"))
+         (gr-rt (ok-img (img/pnm-decode p5) "p5-rt"))
+         (gr16 (ok-img (img/image-to-16bit gr) "gr16"))
+         (p5-16 (match (img/pnm-encode gr16) ((res/Ok s) s) ((res/Err e) (error e))))
+         (gr16-rt (ok-img (img/pnm-decode p5-16) "p5-16-rt"))
+         (p2-txt "P2\n# comment line\n2 2\n15\n0 5 10 15\n")
+         (p2-im (ok-img (img/pnm-decode p2-txt) "p2"))
+         (p3-txt "P3 # inline\n1 2\n255\n10 20 30 200 210 220\n")
+         (p3-im (ok-img (img/pnm-decode p3-txt) "p3"))
+         (bad-enc (is-str-err? (img/pnm-encode (ok-img (img/image-to-rgba rgb) "rgba"))))
+         (bad-mag (is-err? (img/pnm-decode "P7\n1 1\n255\n\0")))
+         (bad-tr (is-err? (img/pnm-decode "P6\n2 2\n255\nabc")))
+         (bad-mv (is-err? (img/pnm-decode "P2\n1 1\n10\n11\n")))
+         (bad-lim (is-err? (img/pnm-decode-opts "P5\n100 100\n255\n" (img/image-limits 10 10 100 100))))
+         ;; L5 regression: 25-byte hostile ASCII P2/P3 claiming 16384x16384 must fail before allocating 262 MB
+         (bad-p2-trunc (is-err? (img/pnm-decode "P2\n16384 16384\n255\n0\n")))
+         (bad-p3-trunc (is-err? (img/pnm-decode "P3\n8192 8192\n255\n0 0 0\n"))))
+    (and (img/image-equal? rgb rgb-rt)
+         (img/image-equal? gr gr-rt)
+         (img/image-equal? gr16 gr16-rt)
+         (fx= (img/image-sample-at p2-im 0 0 0) 0)
+         (fx= (img/image-sample-at p2-im 1 0 0) 85)
+         (fx= (img/image-sample-at p2-im 0 1 0) 170)
+         (fx= (img/image-sample-at p2-im 1 1 0) 255)
+         (fx= (img/image-sample-at p3-im 0 1 2) 220)
+         bad-enc bad-mag bad-tr bad-mv bad-lim bad-p2-trunc bad-p3-trunc)))
+
+;; Runs all image pure tests.
+(def main () -> str
+  (cond
+    ((not (test-image-core)) "FAIL: test-image-core")
+    ((not (test-limits)) "FAIL: test-limits")
+    ((not (test-conversions)) "FAIL: test-conversions")
+    ((not (test-crop-resize)) "FAIL: test-crop-resize")
+    ((not (test-normalize)) "FAIL: test-normalize")
+    ((not (test-orientation)) "FAIL: test-orientation")
+    ((not (test-pnm)) "FAIL: test-pnm")
+    (t "ALL_TESTS_PASSED")))

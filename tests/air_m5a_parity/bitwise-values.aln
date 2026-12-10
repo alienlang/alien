@@ -1,0 +1,27 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: bitwise-values
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: fxand, fxor, fxxor over positive/negative/zero fixnums, bit masks, parity/mix loops, boxed and typed i64.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Run iterative bitwise xor/or/and/shift mix over n steps.
+(def- bit-mix ((n i64) (acc i64))
+  (if (<= n 0)
+    acc
+    (let* ((a (fxxor acc (fxshl (fxand n 255) 3)))
+           (b (fxor (fxand a 1048575) (fxand n 15)))
+           (c (fxxor b (fxshr a 4))))
+      (bit-mix (fx- n 1) (fxand c 16777215)))))
+
+(print (fxand (box 255) (box 15)) (fxand (box -1) (box 42)) (fxand (box -8) (box 7)) (fxand (box 0) (box 12345)))
+(print (fxor (box 8) (box 4)) (fxor (box -16) (box 5)) (fxor (box 0) (box -1)) (fxor (box 240) (box 15)))
+(print (fxxor (box 15) (box 9)) (fxxor (box -1) (box 0)) (fxxor (box -1) (box -1)) (fxxor (box 1365) (box 2730)))
+(print (fxand (box 4095) (box 240))
+       (fxor (box 1024) (box 31))
+       (fxxor (box -12345) (box 6789)))
+(print (bit-mix (box 64) (box 1337)) (bit-mix (box 250) (box -1)))

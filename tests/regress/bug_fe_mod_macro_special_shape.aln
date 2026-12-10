@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Regression test: module expansion must not crash with internal "Expected pair"
+;;; when macro arguments contain sublists starting with special-form names or
+;;; partial/improper clauses like (bind 10), (cond (a 1) 10), (match 1 2), or
+;;; (lambda (a . 10) x).
+
+;; Phase 23 takes single-file programs. Model the three-argument lib/macros.aln
+;; if-let expansion here; Phase 21 exercises the same binder with the real import.
+(module shape-macros
+  (export if-let)
+
+  ;; Bind the value once and expose the requested name only in the then branch.
+  (defmacro if-let (bnd then else-expr)
+    `(let ((val# ,(nth 1 bnd)))
+       (if val#
+         (let ((,(car bnd) val#)) ,then)
+         ,else-expr))))
+
+(import shape-macros)
+
+;; Discard the first argument without interpreting it as code.
+(defmacro pick-snd (a b)
+  b)
+
+;; Exercise both opaque special-form arguments and a binding named bind.
+(def main () (!io)
+  (let* ((r1 (pick-snd (bind 10) 101))
+         (r2 (pick-snd (mv-let 10) 102))
+         (r3 (pick-snd (let 10) 103))
+         (r4 (pick-snd (let* 10) 104))
+         (r5 (pick-snd (lambda 10) 105))
+         (r6 (pick-snd (cond (a 1) 10) 106))
+         (r7 (pick-snd (case 1 (1 2) 3) 107))
+         (r8 (pick-snd (match 1 2) 108))
+         (r9 (pick-snd (recv-match (p 1) 10) 109))
+         (r10 (pick-snd (lambda (a . 10) x) 110))
+         (r11 (if-let (bind 10) bind 0)))
+    (print (list r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11)))
+  0)

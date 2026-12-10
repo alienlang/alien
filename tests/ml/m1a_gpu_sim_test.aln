@@ -1,0 +1,1378 @@
+;;; tests/ml/m1a_gpu_sim_test.aln -- M1a hard-gate test suite for ml.{gpu_ir,gpu_fe,gpu_verify,simt_sim,kernels}
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m1a_gpu_sim_test.aln --run main
+
+(import str :as strx)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.kernels :as kern)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and fixture decoding helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert that cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert that expected equals actual structurally, raising a formatted error otherwise.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Assert that result pair res is (ok . val) and return val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Assert that result pair res is (err . msg) and return msg.
+(def assert-err (name res)
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Assert that result pair res is (err . msg) and msg contains expected-substr, returning msg.
+(def assert-err-substr (name res expected-substr)
+  (let ((msg (assert-err name res)))
+    (if (and (stringp msg) (strx/contains msg expected-substr))
+      msg
+      (error (cat "ASSERTION FAILED in " name ": expected err containing \""
+                  expected-substr "\", got " (format-sexp msg))))))
+
+;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
+(def parse-and-verify (name ast)
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
+    k1))
+
+;; Compute positive integer ceiling division ceil(a / b) for grid dimension calculation.
+(def div-ceil-pos (a b)
+  (fx/ (fx+ a (fx- b 1)) b))
+
+;; Convert a JSON vector of u32 bit patterns into a list of f32-rounded f64 values.
+(def json-u32-vec-to-f32-list-loop (v i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (json-u32-vec-to-f32-list-loop v (fx+ i 1) n (cons (bc/bits-to-f32 (at v i)) acc))))
+
+;; Decode a JSON array of IEEE-754 f32 u32 bit integers into a list of f64 values.
+(def json-u32-vec-to-f32-list (v)
+  (json-u32-vec-to-f32-list-loop v 0 (len v) nil))
+
+;; Convert a JSON vector of numbers into a list of f64 values.
+(def json-f64-vec-to-list-loop (v i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((raw (at v i))
+           (fv (if (f64p raw) raw (f64 raw))))
+      (json-f64-vec-to-list-loop v (fx+ i 1) n (cons fv acc)))))
+
+;; Decode a JSON array of floats or integers into a list of f64 values.
+(def json-f64-vec-to-list (v)
+  (json-f64-vec-to-list-loop v 0 (len v) nil))
+
+;; Walk expected and actual f64 lists in lockstep, asserting |a - e| <= atol + rtol * |e| at each index.
+(def allclose-loop (name exp-xs act-xs i rtol atol)
+  (if (null exp-xs)
+    t
+    (let* ((e (car exp-xs))
+           (a (car act-xs))
+           (diff (num/f64-abs (f64- a e)))
+           (tol (f64+ atol (f64* rtol (num/f64-abs e)))))
+      (if (and (num/f64-finite-p e) (num/f64-finite-p a) (num/f64-le diff tol))
+        (allclose-loop name (cdr exp-xs) (cdr act-xs) (fx+ i 1) rtol atol)
+        (error (cat "ALLCLOSE FAILED in " name " at idx " (str i)
+                    ": expected=" (f64->str e)
+                    " actual=" (f64->str a)
+                    " diff=" (f64->str diff)
+                    " tol=" (f64->str tol)))))))
+
+;; Assert that two f64 lists have equal length and satisfy elementwise allclose tolerances.
+(def assert-allclose (name exp-xs act-xs rtol atol)
+  (assert-eq (cat name " len") (len exp-xs) (len act-xs))
+  (allclose-loop name exp-xs act-xs 0 rtol atol))
+
+;; Extract a named output buffer from sim-launch's out-bufs-map, failing if missing.
+(def get-out-buf (name out-map param-name)
+  (let ((b (map-get-or out-map param-name nil)))
+    (assert-true (cat name " has out buf " param-name) (not (null b)))
+    b))
+
+;; ---------------------------------------------------------------------------
+;; 1. All 7 M1a reference kernels x all 21 golden cases in m1_golden.json
+;; ---------------------------------------------------------------------------
+
+;; Run one vec_add golden case and check err-flag == 0 and exact elementwise allclose.
+(def run-vec-add-case (k golden key)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (n (sjson/jget-int tc "n" 0))
+         (a-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "a" nil))))
+         (b-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "b" nil))))
+         (c-buf (sim/buf-f32-make n 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list (div-ceil-pos n 32) 1 1))
+         (args (list (sim/sim-arg-slice 'f32 a-buf)
+                     (sim/sim-arg-slice 'f32 b-buf)
+                     (sim/sim-arg-slice 'f32 c-buf)
+                     (sim/sim-arg-scalar 'i32 n)))
+         (res (assert-ok key (sim/sim-launch k grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "c"))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out 1.0e-6 1.0e-7)))
+
+;; Run one axpy golden case and check err-flag == 0 and exact elementwise allclose.
+(def run-axpy-case (k golden key)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (n (sjson/jget-int tc "n" 0))
+         (alpha (bc/bits-to-f32 (sjson/jget-int tc "alpha" 0)))
+         (x-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "x" nil))))
+         (y-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "y" nil))))
+         (out-buf (sim/buf-f32-make n 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list (div-ceil-pos n 32) 1 1))
+         (args (list (sim/sim-arg-scalar 'f32 alpha)
+                     (sim/sim-arg-slice 'f32 x-buf)
+                     (sim/sim-arg-slice 'f32 y-buf)
+                     (sim/sim-arg-slice 'f32 out-buf)
+                     (sim/sim-arg-scalar 'i32 n)))
+         (res (assert-ok key (sim/sim-launch k grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "out"))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out 1.0e-6 1.0e-7)))
+
+;; Run one unary elementwise golden case (relu or silu) with the specified tolerances.
+(def run-unary-ew-case (k golden key rtol atol)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (n (sjson/jget-int tc "n" 0))
+         (x-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "x" nil))))
+         (out-buf (sim/buf-f32-make n 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list (div-ceil-pos n 32) 1 1))
+         (args (list (sim/sim-arg-slice 'f32 x-buf)
+                     (sim/sim-arg-slice 'f32 out-buf)
+                     (sim/sim-arg-scalar 'i32 n)))
+         (res (assert-ok key (sim/sim-launch k grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "out"))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out rtol atol)))
+
+;; Run one reduce_sum golden case with reduction tolerance rtol = 1e-5 * sqrt(n), atol = 1e-5.
+(def run-reduce-sum-case (k golden key)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (n (sjson/jget-int tc "n" 0))
+         (x-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "x" nil))))
+         (out-buf (sim/buf-f32-make 1 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list 1 1 1))
+         (args (list (sim/sim-arg-slice 'f32 x-buf)
+                     (sim/sim-arg-slice 'f32 out-buf)
+                     (sim/sim-arg-scalar 'i32 n)))
+         (res (assert-ok key (sim/sim-launch k grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "out")))
+         (rtol (f64* 1.0e-5 (f64sqrt (f64 n)))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out rtol 1.0e-5)))
+
+;; Run one row-wise softmax golden case with tolerance rtol = 1e-5 * sqrt(cols), atol = 1e-5.
+(def run-softmax-case (k golden key)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (rows (sjson/jget-int tc "rows" 0))
+         (cols (sjson/jget-int tc "cols" 0))
+         (x-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "x" nil))))
+         (out-buf (sim/buf-f32-make (fx* rows cols) 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list rows 1 1))
+         (args (list (sim/sim-arg-slice 'f32 x-buf)
+                     (sim/sim-arg-slice 'f32 out-buf)
+                     (sim/sim-arg-scalar 'i32 rows)
+                     (sim/sim-arg-scalar 'i32 cols)))
+         (res (assert-ok key (sim/sim-launch k grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "out")))
+         (rtol (f64* 1.0e-5 (f64sqrt (f64 cols)))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out rtol 1.0e-5)))
+
+;; Run one tiled_matmul golden case with tolerance rtol = 1e-5 * sqrt(k), atol = 1e-5.
+(def run-matmul-case (k-ir golden key)
+  (let* ((tc (sjson/jget-map golden key nil))
+         (m (sjson/jget-int tc "m" 0))
+         (n (sjson/jget-int tc "n" 0))
+         (kk (sjson/jget-int tc "k" 0))
+         (a-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "a" nil))))
+         (b-buf (sim/buf-f32-from-list (json-u32-vec-to-f32-list (sjson/jget-vec tc "b" nil))))
+         (c-buf (sim/buf-f32-make (fx* m n) 0.0))
+         (exp-out (json-f64-vec-to-list (sjson/jget-vec tc "out_f64" nil)))
+         (grid (list (div-ceil-pos n 16) (div-ceil-pos m 16) 1))
+         (args (list (sim/sim-arg-slice 'f32 a-buf)
+                     (sim/sim-arg-slice 'f32 b-buf)
+                     (sim/sim-arg-slice 'f32 c-buf)
+                     (sim/sim-arg-scalar 'i32 m)
+                     (sim/sim-arg-scalar 'i32 n)
+                     (sim/sim-arg-scalar 'i32 kk)))
+         (res (assert-ok key (sim/sim-launch k-ir grid args 500000)))
+         (err-flag (car res))
+         (out-map (cadr res))
+         (act-out (sim/buf-f32-to-list (get-out-buf key out-map "c")))
+         (rtol (f64* 1.0e-5 (f64sqrt (f64 kk)))))
+    (assert-eq (cat key " err-flag") 0 err-flag)
+    (assert-allclose key exp-out act-out rtol 1.0e-5)))
+
+;; Verify all 7 reference kernels across all 21 golden cases in m1_golden.json.
+(def test-golden-kernels (golden)
+  (let ((k-vec-add (parse-and-verify "vec-add" (kern/kernel-vec-add-f32)))
+        (k-axpy (parse-and-verify "axpy" (kern/kernel-axpy-f32)))
+        (k-relu (parse-and-verify "relu" (kern/kernel-relu-f32)))
+        (k-silu (parse-and-verify "silu" (kern/kernel-silu-f32)))
+        (k-reduce (parse-and-verify "reduce-sum" (kern/kernel-reduce-sum-f32)))
+        (k-softmax (parse-and-verify "softmax-row" (kern/kernel-softmax-row-f32)))
+        (k-matmul (parse-and-verify "tiled-matmul" (kern/kernel-tiled-matmul-f32))))
+    ;; Also smoke-check gir-format produces non-empty canonical text.
+    (assert-true "gir-format non-empty" (fx> (len (ir/gir-format k-matmul)) 0))
+    ;; vec_add: 1, 33, 65
+    (run-vec-add-case k-vec-add golden "vec_add_1")
+    (run-vec-add-case k-vec-add golden "vec_add_33")
+    (run-vec-add-case k-vec-add golden "vec_add_65")
+    ;; axpy: 1, 33, 65
+    (run-axpy-case k-axpy golden "axpy_1")
+    (run-axpy-case k-axpy golden "axpy_33")
+    (run-axpy-case k-axpy golden "axpy_65")
+    ;; relu: 1, 33, 65
+    (run-unary-ew-case k-relu golden "relu_1" 1.0e-6 1.0e-7)
+    (run-unary-ew-case k-relu golden "relu_33" 1.0e-6 1.0e-7)
+    (run-unary-ew-case k-relu golden "relu_65" 1.0e-6 1.0e-7)
+    ;; silu: 1, 33, 65
+    (run-unary-ew-case k-silu golden "silu_1" 1.0e-5 1.0e-6)
+    (run-unary-ew-case k-silu golden "silu_33" 1.0e-5 1.0e-6)
+    (run-unary-ew-case k-silu golden "silu_65" 1.0e-5 1.0e-6)
+    ;; reduce_sum: 1, 33, 130
+    (run-reduce-sum-case k-reduce golden "reduce_sum_1")
+    (run-reduce-sum-case k-reduce golden "reduce_sum_33")
+    (run-reduce-sum-case k-reduce golden "reduce_sum_130")
+    ;; softmax: 1x1, 3x17, 4x65
+    (run-softmax-case k-softmax golden "softmax_1x1")
+    (run-softmax-case k-softmax golden "softmax_3x17")
+    (run-softmax-case k-softmax golden "softmax_4x65")
+    ;; tiled_matmul: 1x1x1, 17x23x19, 33x19x35
+    (run-matmul-case k-matmul golden "matmul_1x1x1")
+    (run-matmul-case k-matmul golden "matmul_17x23x19")
+    (run-matmul-case k-matmul golden "matmul_33x19x35")))
+
+;; ---------------------------------------------------------------------------
+;; 2. Portable arithmetic, warp shuffle, atomic-add, and fault tests
+;; ---------------------------------------------------------------------------
+
+;; Verify portable i32 division and remainder faults (INT_MIN / -1 and d == 0 return 0 and set err-flag = 1).
+(def test-portable-i32-div-rem ()
+  (let* ((k-div (parse-and-verify "i32-div"
+                  '(def-kernel test-i32-div
+                     ((a i32) (b i32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (let ((idx0 i64 (cast i64 0)))
+                       (put! out idx0 (/ a b))))))
+         (k-rem (parse-and-verify "i32-rem"
+                  '(def-kernel test-i32-rem
+                     ((a i32) (b i32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (let ((idx0 i64 (cast i64 0)))
+                       (put! out idx0 (% a b))))))
+         (r1 (assert-ok "INT_MIN / -1"
+               (sim/sim-launch k-div (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 -2147483648)
+                                     (sim/sim-arg-scalar 'i32 -1)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r2 (assert-ok "42 / 0"
+               (sim/sim-launch k-div (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 42)
+                                     (sim/sim-arg-scalar 'i32 0)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r3 (assert-ok "INT_MIN / 2"
+               (sim/sim-launch k-div (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 -2147483648)
+                                     (sim/sim-arg-scalar 'i32 2)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r4 (assert-ok "INT_MIN % -1"
+               (sim/sim-launch k-rem (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 -2147483648)
+                                     (sim/sim-arg-scalar 'i32 -1)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r5 (assert-ok "42 % 0"
+               (sim/sim-launch k-rem (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 42)
+                                     (sim/sim-arg-scalar 'i32 0)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000))))
+    (assert-eq "INT_MIN / -1 err-flag" 1 (car r1))
+    (assert-eq "INT_MIN / -1 val" 0 (sim/buf-i32-ref (get-out-buf "r1" (cadr r1) "out") 0))
+    (assert-eq "42 / 0 err-flag" 1 (car r2))
+    (assert-eq "42 / 0 val" 0 (sim/buf-i32-ref (get-out-buf "r2" (cadr r2) "out") 0))
+    (assert-eq "INT_MIN / 2 err-flag" 0 (car r3))
+    (assert-eq "INT_MIN / 2 val" -1073741824 (sim/buf-i32-ref (get-out-buf "r3" (cadr r3) "out") 0))
+    (assert-eq "INT_MIN % -1 err-flag" 1 (car r4))
+    (assert-eq "INT_MIN % -1 val" 0 (sim/buf-i32-ref (get-out-buf "r4" (cadr r4) "out") 0))
+    (assert-eq "42 % 0 err-flag" 1 (car r5))
+    (assert-eq "42 % 0 val" 0 (sim/buf-i32-ref (get-out-buf "r5" (cadr r5) "out") 0))))
+
+;; Verify abs(INT_MIN) == INT_MIN and signed 32-bit wrapping addition and multiplication.
+(def test-portable-i32-wrap ()
+  (let* ((k (parse-and-verify "i32-wrap"
+              '(def-kernel test-i32-wrap
+                 ((a i32) (b i32) (c i32) (d i32) (out (slice i32 global mut)))
+                 (:block (1 1 1))
+                 (put! out (cast i64 0) (abs a))
+                 (put! out (cast i64 1) (+ a b))
+                 (put! out (cast i64 2) (* a b))
+                 (put! out (cast i64 3) (+ c d))
+                 (put! out (cast i64 4) (* 65536 65536)))))
+         (r (assert-ok "i32-wrap launch"
+              (sim/sim-launch k (list 1 1 1)
+                              (list (sim/sim-arg-scalar 'i32 -2147483648)
+                                    (sim/sim-arg-scalar 'i32 -1)
+                                    (sim/sim-arg-scalar 'i32 2147483647)
+                                    (sim/sim-arg-scalar 'i32 1)
+                                    (sim/sim-arg-slice 'i32 (sim/buf-i32-make 5 0)))
+                              10000)))
+         (out-b (get-out-buf "i32-wrap" (cadr r) "out")))
+    (assert-eq "i32-wrap err-flag" 0 (car r))
+    (assert-eq "abs(INT_MIN)" -2147483648 (sim/buf-i32-ref out-b 0))
+    (assert-eq "INT_MIN + -1 wrap" 2147483647 (sim/buf-i32-ref out-b 1))
+    (assert-eq "INT_MIN * -1 wrap" -2147483648 (sim/buf-i32-ref out-b 2))
+    (assert-eq "INT_MAX + 1 wrap" -2147483648 (sim/buf-i32-ref out-b 3))
+    (assert-eq "65536 * 65536 wrap" 0 (sim/buf-i32-ref out-b 4))))
+
+;; Verify div-ceil normal cases (0,16)->0, (17,16)->2 and fault cases (-1,16) and (16,0).
+(def test-portable-div-ceil ()
+  (let* ((k (parse-and-verify "div-ceil"
+              '(def-kernel test-div-ceil
+                 ((a i32) (b i32) (out (slice i32 global mut)))
+                 (:block (1 1 1))
+                 (put! out (cast i64 0) (div-ceil a b)))))
+         (r1 (assert-ok "div-ceil(0,16)"
+               (sim/sim-launch k (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 0)
+                                     (sim/sim-arg-scalar 'i32 16)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r2 (assert-ok "div-ceil(17,16)"
+               (sim/sim-launch k (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 17)
+                                     (sim/sim-arg-scalar 'i32 16)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r3 (assert-ok "div-ceil(-1,16)"
+               (sim/sim-launch k (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 -1)
+                                     (sim/sim-arg-scalar 'i32 16)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r4 (assert-ok "div-ceil(16,0)"
+               (sim/sim-launch k (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'i32 16)
+                                     (sim/sim-arg-scalar 'i32 0)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000))))
+    (assert-eq "div-ceil(0,16) err-flag" 0 (car r1))
+    (assert-eq "div-ceil(0,16) val" 0 (sim/buf-i32-ref (get-out-buf "dc1" (cadr r1) "out") 0))
+    (assert-eq "div-ceil(17,16) err-flag" 0 (car r2))
+    (assert-eq "div-ceil(17,16) val" 2 (sim/buf-i32-ref (get-out-buf "dc2" (cadr r2) "out") 0))
+    (assert-eq "div-ceil(-1,16) err-flag" 1 (car r3))
+    (assert-eq "div-ceil(-1,16) val" 0 (sim/buf-i32-ref (get-out-buf "dc3" (cadr r3) "out") 0))
+    (assert-eq "div-ceil(16,0) err-flag" 1 (car r4))
+    (assert-eq "div-ceil(16,0) val" 0 (sim/buf-i32-ref (get-out-buf "dc4" (cadr r4) "out") 0))))
+
+;; Verify NaN-propagating max and min on f32 in both operand orders.
+(def test-nan-propagating-minmax ()
+  (let* ((k (parse-and-verify "nan-minmax"
+              '(def-kernel test-nan-minmax
+                 ((a f32) (b f32) (out (slice f32 global mut)))
+                 (:block (1 1 1))
+                 (put! out (cast i64 0) (max a b))
+                 (put! out (cast i64 1) (max b a))
+                 (put! out (cast i64 2) (min a b))
+                 (put! out (cast i64 3) (min b a)))))
+         (r (assert-ok "nan-minmax launch"
+              (sim/sim-launch k (list 1 1 1)
+                              (list (sim/sim-arg-scalar 'f32 (num/f64-nan))
+                                    (sim/sim-arg-scalar 'f32 1.0)
+                                    (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0)))
+                              10000)))
+         (out-b (get-out-buf "nan-minmax" (cadr r) "out")))
+    (assert-eq "nan-minmax err-flag" 0 (car r))
+    (assert-true "max(nan, 1.0) is NaN" (num/f64-nan-p (sim/buf-f32-ref out-b 0)))
+    (assert-true "max(1.0, nan) is NaN" (num/f64-nan-p (sim/buf-f32-ref out-b 1)))
+    (assert-true "min(nan, 1.0) is NaN" (num/f64-nan-p (sim/buf-f32-ref out-b 2)))
+    (assert-true "min(1.0, nan) is NaN" (num/f64-nan-p (sim/buf-f32-ref out-b 3)))))
+
+;; Verify OOB global load returns 0.0, sets err-flag = 1, and completes subsequent sync-threads cleanly.
+(def test-oob-load-then-sync ()
+  (let* ((k (parse-and-verify "oob-sync"
+              '(def-kernel test-oob-sync
+                 ((x (slice f32 global))
+                  (out (slice f32 global mut)))
+                 (:block (32 1 1)
+                  :smem ((sbuf f32 32)))
+                 (let* ((tid i32 (tid-x))
+                        (v f32 (at x (cast i64 tid))))
+                   (shared-put! sbuf tid v)
+                   (sync-threads)
+                   (if (= tid 0)
+                     (progn
+                       (put! out (cast i64 0) (+ (shared-at sbuf 0) (shared-at sbuf 31)))
+                       (put! out (cast i64 1) (shared-at sbuf 31))))))))
+         (x-buf (sim/buf-f32-from-list (list 1.0 2.0 3.0 4.0)))
+         (out-buf (sim/buf-f32-make 2 -1.0))
+         (r (assert-ok "oob-sync launch"
+              (sim/sim-launch k (list 1 1 1)
+                              (list (sim/sim-arg-slice 'f32 x-buf)
+                                    (sim/sim-arg-slice 'f32 out-buf))
+                              100000)))
+         (out-b (get-out-buf "oob-sync" (cadr r) "out")))
+    (assert-eq "oob-sync err-flag" 1 (car r))
+    (assert-true "oob-sync out[0] == 1.0" (f64= (sim/buf-f32-ref out-b 0) 1.0))
+    (assert-true "oob-sync out[1] == 0.0" (f64= (sim/buf-f32-ref out-b 1) 0.0))))
+
+;; Verify an infinite-loop kernel cleanly triggers ERR_SIM_STEP_LIMIT without hanging.
+(def test-infinite-loop-step-limit ()
+  (let* ((k (parse-and-verify "inf-loop"
+              '(def-kernel test-inf-loop
+                 ((out (slice i32 global mut)))
+                 (:block (1 1 1))
+                 (let ((i i32 0))
+                   (while (= i 0)
+                     (set! i 0))
+                   (put! out (cast i64 0) i)))))
+         (msg (assert-err "inf-loop step limit"
+                (sim/sim-launch k (list 1 1 1)
+                                (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0)))
+                                200))))
+    (assert-eq "inf-loop err msg" "ERR_SIM_STEP_LIMIT" msg)))
+
+;; Assert every lane output of warp-shfl-down with delta 1 matches the PTX 0x1f clamp rule.
+(def check-shfl-lanes (out-b lane)
+  (if (fx>= lane 32)
+    t
+    (let ((expected (if (fx= lane 31) 32.0 (f64 (fx+ lane 2))))
+          (actual (sim/buf-f32-ref out-b lane)))
+      (assert-true (cat "shfl-down lane " (str lane)) (f64= expected actual))
+      (check-shfl-lanes out-b (fx+ lane 1)))))
+
+;; Verify warp-shfl-down 0x1f clamp (lane 31 + delta 1 -> own value) and f32 atomic-add across blocks.
+(def test-shfl-clamp-and-atomic-add ()
+  (let* ((k-shfl (parse-and-verify "shfl-clamp"
+                   '(def-kernel test-shfl-clamp
+                      ((out (slice f32 global mut)))
+                      (:block (32 1 1))
+                      (let* ((tid i32 (tid-x))
+                             (v f32 (cast f32 (+ tid 1)))
+                             (s f32 (warp-shfl-down v 1)))
+                        (put! out (cast i64 tid) s)))))
+         (r-shfl (assert-ok "shfl-clamp launch"
+                   (sim/sim-launch k-shfl (list 1 1 1)
+                                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))
+                                   100000)))
+         (shfl-b (get-out-buf "shfl-clamp" (cadr r-shfl) "out"))
+         (k-atom (parse-and-verify "atomic-add-f32"
+                   '(def-kernel test-atomic-add-f32
+                      ((out (slice f32 global mut)))
+                      (:block (32 1 1))
+                      (let ((idx0 i64 (cast i64 0)))
+                        (atomic-add out idx0 1.5)))))
+         (r-atom (assert-ok "atomic-add-f32 launch"
+                   (sim/sim-launch k-atom (list 2 1 1)
+                                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0)))
+                                   100000)))
+         (atom-b (get-out-buf "atomic-add-f32" (cadr r-atom) "out")))
+    (assert-eq "shfl-clamp err-flag" 0 (car r-shfl))
+    (check-shfl-lanes shfl-b 0)
+    (assert-eq "atomic-add-f32 err-flag" 0 (car r-atom))
+    (assert-true "atomic-add-f32 sum == 96.0" (f64= (sim/buf-f32-ref atom-b 0) 96.0))))
+
+;; Assert every lane output of warp-shfl-xor with mask 1 matches lane ^ 1.
+(def check-shfl-xor-lanes (out-b lane)
+  (if (fx>= lane 32)
+    t
+    (let ((expected (f64 (fx+ (fxxor lane 1) 1)))
+          (actual (sim/buf-f32-ref out-b lane)))
+      (assert-true (cat "shfl-xor lane " (str lane)) (f64= expected actual))
+      (check-shfl-xor-lanes out-b (fx+ lane 1)))))
+
+;; Assert every lane output of warp-shfl-down with delta -1 (masked to 31) matches PTX semantics.
+(def check-shfl-down-neg1-lanes (out-b lane)
+  (if (fx>= lane 32)
+    t
+    (let ((expected (if (fx= lane 0) 32.0 (f64 (fx+ lane 1))))
+          (actual (sim/buf-f32-ref out-b lane)))
+      (assert-true (cat "shfl-down(-1) lane " (str lane)) (f64= expected actual))
+      (check-shfl-down-neg1-lanes out-b (fx+ lane 1)))))
+
+;; Verify warp-shfl-xor and warp-shfl-down 5-bit delta masking (delta = 33 -> 1, delta = -1 -> 31).
+(def test-shfl-xor-and-down-mask ()
+  (let* ((k-xor (parse-and-verify "shfl-xor"
+                  '(def-kernel test-shfl-xor
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1))
+                     (let* ((tid i32 (tid-x))
+                            (v f32 (cast f32 (+ tid 1)))
+                            (s f32 (warp-shfl-xor v 1)))
+                       (put! out (cast i64 tid) s)))))
+         (r-xor (assert-ok "shfl-xor launch"
+                  (sim/sim-launch k-xor (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))
+                                  100000)))
+         (k-d33 (parse-and-verify "shfl-down-33"
+                  '(def-kernel test-shfl-down-33
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1))
+                     (let* ((tid i32 (tid-x))
+                            (v f32 (cast f32 (+ tid 1)))
+                            (s f32 (warp-shfl-down v 33)))
+                       (put! out (cast i64 tid) s)))))
+         (r-d33 (assert-ok "shfl-down-33 launch"
+                  (sim/sim-launch k-d33 (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))
+                                  100000)))
+         (k-dm1 (parse-and-verify "shfl-down-neg1"
+                  '(def-kernel test-shfl-down-neg1
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1))
+                     (let* ((tid i32 (tid-x))
+                            (v f32 (cast f32 (+ tid 1)))
+                            (s f32 (warp-shfl-down v -1)))
+                       (put! out (cast i64 tid) s)))))
+         (r-dm1 (assert-ok "shfl-down-neg1 launch"
+                  (sim/sim-launch k-dm1 (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))
+                                  100000))))
+    (assert-eq "shfl-xor err-flag" 0 (car r-xor))
+    (check-shfl-xor-lanes (get-out-buf "shfl-xor" (cadr r-xor) "out") 0)
+    (assert-eq "shfl-down-33 err-flag" 0 (car r-d33))
+    (check-shfl-lanes (get-out-buf "shfl-down-33" (cadr r-d33) "out") 0)
+    (assert-eq "shfl-down-neg1 err-flag" 0 (car r-dm1))
+    (check-shfl-down-neg1-lanes (get-out-buf "shfl-down-neg1" (cadr r-dm1) "out") 0)))
+
+;; Verify float->int pre-truncation semantics: (cast u32 -0.5)->0 no fault, -1.5->0 fault, NaN->0 fault.
+(def test-float-to-int-cast-trunc ()
+  (let* ((k-u32 (parse-and-verify "cast-f32-u32"
+                  '(def-kernel test-cast-f32-u32
+                     ((x f32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (put! out (cast i64 0) (cast i32 (cast u32 x))))))
+         (k-i32 (parse-and-verify "cast-f32-i32"
+                  '(def-kernel test-cast-f32-i32
+                     ((x f32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (put! out (cast i64 0) (cast i32 x)))))
+         (r1 (assert-ok "cast u32 -0.5"
+               (sim/sim-launch k-u32 (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'f32 -0.5)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r2 (assert-ok "cast u32 -1.5"
+               (sim/sim-launch k-u32 (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'f32 -1.5)
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000)))
+         (r3 (assert-ok "cast i32 NaN"
+               (sim/sim-launch k-i32 (list 1 1 1)
+                               (list (sim/sim-arg-scalar 'f32 (num/f64-nan))
+                                     (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 99)))
+                               10000))))
+    (assert-eq "cast u32 -0.5 err-flag" 0 (car r1))
+    (assert-eq "cast u32 -0.5 val" 0 (sim/buf-i32-ref (get-out-buf "c1" (cadr r1) "out") 0))
+    (assert-eq "cast u32 -1.5 err-flag" 1 (car r2))
+    (assert-eq "cast u32 -1.5 val" 0 (sim/buf-i32-ref (get-out-buf "c2" (cadr r2) "out") 0))
+    (assert-eq "cast i32 NaN err-flag" 1 (car r3))
+    (assert-eq "cast i32 NaN val" 0 (sim/buf-i32-ref (get-out-buf "c3" (cadr r3) "out") 0))))
+
+;; Verify OOB write suppression for put!, atomic-add, shared-at, and shared-put!.
+(def test-oob-write-suppression ()
+  (let* ((k-put (parse-and-verify "oob-put"
+                  '(def-kernel test-oob-put
+                     ((out (slice f32 global mut)))
+                     (:block (1 1 1))
+                     (put! out (cast i64 -1) 99.0)
+                     (put! out (cast i64 4) 88.0))))
+         (r-put (assert-ok "oob-put launch"
+                  (sim/sim-launch k-put (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 1.0 2.0 3.0 4.0))))
+                                  10000)))
+         (put-b (get-out-buf "oob-put" (cadr r-put) "out"))
+         (k-atom (parse-and-verify "oob-atomic"
+                   '(def-kernel test-oob-atomic
+                      ((out (slice f32 global mut)))
+                      (:block (1 1 1))
+                      (atomic-add out (cast i64 4) 5.0))))
+         (r-atom (assert-ok "oob-atomic launch"
+                   (sim/sim-launch k-atom (list 1 1 1)
+                                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (list 1.0 2.0 3.0 4.0))))
+                                   10000)))
+         (atom-b (get-out-buf "oob-atomic" (cadr r-atom) "out"))
+         (k-sat (parse-and-verify "oob-shared-at"
+                  '(def-kernel test-oob-shared-at
+                     ((out (slice f32 global mut)))
+                     (:block (1 1 1)
+                      :smem ((s f32 4)))
+                     (shared-put! s 0 7.0)
+                     (put! out (cast i64 0) (shared-at s 4))
+                     (put! out (cast i64 1) (shared-at s 0)))))
+         (r-sat (assert-ok "oob-shared-at launch"
+                  (sim/sim-launch k-sat (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 -1.0)))
+                                  10000)))
+         (sat-b (get-out-buf "oob-shared-at" (cadr r-sat) "out"))
+         (k-sput (parse-and-verify "oob-shared-put"
+                   '(def-kernel test-oob-shared-put
+                      ((out (slice f32 global mut)))
+                      (:block (1 1 1)
+                       :smem ((s f32 4)))
+                      (shared-put! s 0 7.0)
+                      (shared-put! s 4 99.0)
+                      (put! out (cast i64 0) (shared-at s 0)))))
+         (r-sput (assert-ok "oob-shared-put launch"
+                   (sim/sim-launch k-sput (list 1 1 1)
+                                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 -1.0)))
+                                   10000)))
+         (sput-b (get-out-buf "oob-shared-put" (cadr r-sput) "out")))
+    (assert-eq "oob-put err-flag" 1 (car r-put))
+    (assert-allclose "oob-put intact" (list 1.0 2.0 3.0 4.0) (sim/buf-f32-to-list put-b) 0.0 0.0)
+    (assert-eq "oob-atomic err-flag" 1 (car r-atom))
+    (assert-allclose "oob-atomic intact" (list 1.0 2.0 3.0 4.0) (sim/buf-f32-to-list atom-b) 0.0 0.0)
+    (assert-eq "oob-shared-at err-flag" 1 (car r-sat))
+    (assert-true "oob-shared-at out[0] == 0.0" (f64= (sim/buf-f32-ref sat-b 0) 0.0))
+    (assert-true "oob-shared-at out[1] == 7.0" (f64= (sim/buf-f32-ref sat-b 1) 7.0))
+    (assert-eq "oob-shared-put err-flag" 1 (car r-sput))
+    (assert-true "oob-shared-put out[0] == 7.0" (f64= (sim/buf-f32-ref sput-b 0) 7.0))))
+
+;; Verify i64/u64 portable ops: INT64_MIN / -1 fault, u64 shifts, and buf-i64 helpers.
+(def test-i64-u64-ops ()
+  (let* ((k-div (parse-and-verify "i64-div"
+                  '(def-kernel test-i64-div
+                     ((a i64) (b i64) (out (slice i64 global mut)))
+                     (:block (1 1 1))
+                     (put! out (cast i64 0) (/ a b)))))
+         (r-min (assert-ok "INT64_MIN / -1"
+                  (sim/sim-launch k-div (list 1 1 1)
+                                  (list (sim/sim-arg-scalar 'i64 (cons 0 2147483648))
+                                        (sim/sim-arg-scalar 'i64 (cons 4294967295 4294967295))
+                                        (sim/sim-arg-slice 'i64 (sim/buf-i64-make 1 (cons 99 0))))
+                                  10000)))
+         (k-sh (parse-and-verify "u64-shifts"
+                 '(def-kernel test-u64-shifts
+                    ((a u64) (sh u64) (out (slice i64 global mut)))
+                    (:block (1 1 1))
+                    (put! out (cast i64 0) (cast i64 (shl a sh)))
+                    (put! out (cast i64 1) (cast i64 (shr a sh))))))
+         (r-sh (assert-ok "u64 shifts"
+                 (sim/sim-launch k-sh (list 1 1 1)
+                                 (list (sim/sim-arg-scalar 'u64 (cons 1 0))
+                                       (sim/sim-arg-scalar 'u64 (cons 32 0))
+                                       (sim/sim-arg-slice 'i64 (sim/buf-i64-make 2 (cons 0 0))))
+                                 10000)))
+         (sh-b (get-out-buf "u64-shifts" (cadr r-sh) "out")))
+    (assert-eq "INT64_MIN / -1 err-flag" 1 (car r-min))
+    (assert-eq "INT64_MIN / -1 val" (cons 0 0) (sim/buf-i64-ref (get-out-buf "i64-min" (cadr r-min) "out") 0))
+    (assert-eq "u64-shifts err-flag" 0 (car r-sh))
+    (assert-eq "u64 (1 << 32)" (cons 0 1) (sim/buf-i64-ref sh-b 0))
+    (assert-eq "u64 (1 >> 32)" (cons 0 0) (sim/buf-i64-ref sh-b 1))))
+
+;; Verify Audit A #5 (param x__0 collision) and Audit A #6 (left-to-right eval order).
+(def test-audit-a-fe-regressions ()
+  (let* ((k-col (parse-and-verify "param-x__0-collision"
+                  '(def-kernel test-param-collision
+                     ((x__0 i32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (let ((x i32 42))
+                       (put! out (cast i64 0) (+ x x__0))))))
+         (r-col (assert-ok "param-x__0-collision launch"
+                  (sim/sim-launch k-col (list 1 1 1)
+                                  (list (sim/sim-arg-scalar 'i32 7)
+                                        (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0)))
+                                  10000)))
+         (k-ltr (parse-and-verify "ltr-eval-order"
+                  '(def-kernel test-ltr-eval
+                     ((out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (let ((x i32 1))
+                       (put! out (cast i64 0) (+ x (progn (set! x 10) 1)))))))
+         (r-ltr (assert-ok "ltr-eval-order launch"
+                  (sim/sim-launch k-ltr (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0)))
+                                  10000))))
+    (assert-eq "param-x__0 err-flag" 0 (car r-col))
+    (assert-eq "param-x__0 val == 49" 49 (sim/buf-i32-ref (get-out-buf "col" (cadr r-col) "out") 0))
+    (assert-eq "ltr-eval err-flag" 0 (car r-ltr))
+    (assert-eq "ltr-eval val == 2" 2 (sim/buf-i32-ref (get-out-buf "ltr" (cadr r-ltr) "out") 0))))
+
+;; Verify Audit B #1/#2/#3/#7: auto-ID vs id=1000000, s-let scope, :alias RMW, mismatch rejection, map args.
+(def test-simbuf-aliasing-and-map-args ()
+  ;; B-HIGH-1: explicit simbuf-id 1000000 does not collide with auto-IDs
+  (let* ((k-add (parse-and-verify "no-autoid-collision"
+                  '(def-kernel test-no-autoid-collision
+                     ((a (slice f32 global))
+                      (b (slice f32 global))
+                      (out (slice f32 global mut)))
+                     (:block (4 1 1))
+                     (let ((idx i64 (cast i64 (tid-x))))
+                       (put! out idx (+ (at a idx) (at b idx)))))))
+         (a-buf (sim/sim-buf-with-id (sim/buf-f32-make 4 1.0) 1000000))
+         (b-buf (sim/buf-f32-make 4 2.0))
+         (r-add (assert-ok "autoid-1000000 launch"
+                  (sim/sim-launch k-add (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 a-buf)
+                                        (sim/sim-arg-slice 'f32 b-buf)
+                                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0)))
+                                  10000)))
+         (add-b (get-out-buf "autoid-1000000" (cadr r-add) "out")))
+    (assert-eq "autoid-1000000 err-flag" 0 (car r-add))
+    (assert-allclose "autoid-1000000 out" (list 3.0 3.0 3.0 3.0) (sim/buf-f32-to-list add-b) 0.0 0.0))
+  ;; B-HIGH-2: direct-IR s-let inside s-if restores outer binding on block exit
+  (let* ((k-scope (ir/make-girkernel
+                    "direct_ir_slet_scope"
+                    (list (ir/make-girparam "out" 'slice-mut 'i32))
+                    32 1 1 nil nil t
+                    (list
+                      (ir/s-let "x" 'i32 (ir/e-lit 'i32 10))
+                      (ir/s-if (ir/e-binop 'bool 'lt (ir/e-coord 'tid-x) (ir/e-lit 'i32 16))
+                               (list (ir/s-let "x" 'i32 (ir/e-lit 'i32 99)))
+                               nil
+                               nil)
+                      (ir/s-store-global "out" 'i32
+                                         (ir/e-cast 'i64 'i32 (ir/e-coord 'tid-x))
+                                         (ir/e-var 'i32 "x")))))
+         (r-sc (assert-ok "direct-ir s-let scope"
+                 (sim/sim-launch k-scope (list 1 1 1)
+                                 (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 32 0)))
+                                 10000)))
+         (sc-b (get-out-buf "slet-scope" (cadr r-sc) "out")))
+    (assert-eq "slet-scope err-flag" 0 (car r-sc))
+    (assert-eq "slet-scope lane 0 == 10" 10 (sim/buf-i32-ref sc-b 0))
+    (assert-eq "slet-scope lane 15 == 10" 10 (sim/buf-i32-ref sc-b 15))
+    (assert-eq "slet-scope lane 16 == 10" 10 (sim/buf-i32-ref sc-b 16)))
+  ;; B-MED-3: valid :alias same-index RMW passes on aliased SimBuf; mismatched elem-ty/len rejected
+  (let* ((k-rmw (parse-and-verify "alias-valid-rmw"
+                  '(def-kernel test-alias-valid-rmw
+                     ((a (slice f32 global))
+                      (b (slice f32 global mut)))
+                     (:block (4 1 1)
+                      :alias ((a b)))
+                     (let ((idx i64 (cast i64 (tid-x))))
+                       (put! b idx (+ (at a idx) 1.0))))))
+         (aliased (sim/sim-buf-with-id (sim/buf-f32-from-list (list 10.0 20.0 30.0 40.0)) 7))
+         (r-rmw (assert-ok "alias valid RMW"
+                  (sim/sim-launch k-rmw (list 1 1 1)
+                                  (list (sim/sim-arg-slice 'f32 aliased)
+                                        (sim/sim-arg-slice 'f32 aliased))
+                                  10000)))
+         (rmw-b (get-out-buf "alias-rmw" (cadr r-rmw) "b")))
+    (assert-eq "alias-rmw err-flag" 0 (car r-rmw))
+    (assert-allclose "alias-rmw out" (list 11.0 21.0 31.0 41.0) (sim/buf-f32-to-list rmw-b) 0.0 0.0)
+    ;; Mismatched length on same explicit simbuf-id
+    (assert-err-substr "alias length mismatch"
+      (sim/sim-launch k-rmw (list 1 1 1)
+                      (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 1.0) 7))
+                            (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 8 1.0) 7)))
+                      10000)
+      "length mismatch"))
+  (let* ((k-mix (parse-and-verify "alias-elem-ty-mismatch"
+                  '(def-kernel test-alias-elem-ty
+                     ((a (slice f32 global))
+                      (b (slice i32 global mut)))
+                     (:block (4 1 1))
+                     (put! b (cast i64 (tid-x)) (cast i32 (at a (cast i64 (tid-x))))))))
+         (a-f32 (sim/sim-buf-with-id (sim/buf-f32-make 4 1.5) 7))
+         (b-i32 (sim/sim-buf-with-id (sim/buf-i32-make 4 0) 7)))
+    (assert-err-substr "alias elem-ty mismatch"
+      (sim/sim-launch k-mix (list 1 1 1)
+                      (list (sim/sim-arg-slice 'f32 a-f32)
+                            (sim/sim-arg-slice 'i32 b-i32))
+                      10000)
+      "elem-ty mismatch"))
+  ;; B-LOW-7 & map-form args
+  (let* ((k-map (parse-and-verify "map-form-args"
+                  '(def-kernel test-map-args
+                     ((alpha i32) (out (slice i32 global mut)))
+                     (:block (1 1 1))
+                     (put! out (cast i64 0) (+ alpha 5)))))
+         (args-ok (put (put (map) "alpha" (sim/sim-arg-scalar 'i32 37))
+                       "out" (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0))))
+         (r-ok (assert-ok "map-form args ok"
+                 (sim/sim-launch k-map (list 1 1 1) args-ok 10000)))
+         (args-extra (put args-ok "bogus" (sim/sim-arg-scalar 'i32 1))))
+    (assert-eq "map-form err-flag" 0 (car r-ok))
+    (assert-eq "map-form val == 42" 42 (sim/buf-i32-ref (get-out-buf "map-ok" (cadr r-ok) "out") 0))
+    (assert-err-substr "map-form extra key"
+      (sim/sim-launch k-map (list 1 1 1) args-extra 10000)
+      "unknown kernel argument")))
+
+;; Run all portable arithmetic, shuffle, atomic, fault, and Audit A/B regression tests.
+(def test-portable-arith-and-faults ()
+  (test-portable-i32-div-rem)
+  (test-portable-i32-wrap)
+  (test-portable-div-ceil)
+  (test-nan-propagating-minmax)
+  (test-oob-load-then-sync)
+  (test-infinite-loop-step-limit)
+  (test-shfl-clamp-and-atomic-add)
+  (test-shfl-xor-and-down-mask)
+  (test-float-to-int-cast-trunc)
+  (test-oob-write-suppression)
+  (test-i64-u64-ops)
+  (test-audit-a-fe-regressions)
+  (test-simbuf-aliasing-and-map-args))
+
+;; ---------------------------------------------------------------------------
+;; 3. Negative verification and simulator race detection tests (37 total)
+;; ---------------------------------------------------------------------------
+
+;; Assert that fe/parse-kernel rejects ast with (err . msg) containing expected-substr.
+(def expect-fe-err (name ast expected-substr)
+  (assert-err-substr (cat "FE reject: " name) (fe/parse-kernel ast) expected-substr))
+
+;; Assert that fe/parse-kernel accepts ast and gv/verify-kernel rejects it with expected-substr.
+(def expect-gv-err (name ast expected-substr)
+  (let ((k0 (assert-ok (cat "FE ok before GV reject: " name) (fe/parse-kernel ast))))
+    (assert-err-substr (cat "GV reject: " name) (gv/verify-kernel k0) expected-substr)))
+
+;; Assert that fe+gv accept ast and sim-launch rejects it with expected-substr.
+(def expect-sim-err (name ast grid args budget expected-substr)
+  (let ((k1 (parse-and-verify (cat "FE+GV ok before SIM reject: " name) ast)))
+    (assert-err-substr (cat "SIM reject: " name) (sim/sim-launch k1 grid args budget) expected-substr)))
+
+;; Run 8 frontend negative tests covering ptx-raw, index/address-space/mutability/type/param/literal errors.
+(def test-negative-frontend ()
+  ;; 1. ptx-raw rejection
+  (expect-fe-err "ptx-raw"
+    '(def-kernel bad-ptx
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (ptx-raw "bar.sync 0;"))
+    "ptx-raw")
+  ;; 2. i32 global index rejection
+  (expect-fe-err "i32-global-idx"
+    '(def-kernel bad-i32-idx
+       ((a (slice f32 global))
+        (out (slice f32 global mut)))
+       (:block (32 1 1))
+       (put! out (cast i64 (tid-x)) (at a (tid-x))))
+    "global slice index must be i64")
+  ;; 3. RO global write rejection
+  (expect-fe-err "ro-global-write"
+    '(def-kernel bad-ro-write
+       ((a (slice f32 global)))
+       (:block (32 1 1))
+       (put! a (cast i64 0) 1.0))
+    "read-only global slice")
+  ;; 4. global/shared address-space mismatch rejection (both directions)
+  (expect-fe-err "addr-space-global-as-shared"
+    '(def-kernel bad-addr-space-1
+       ((a (slice f32 global))
+        (out (slice f32 global mut)))
+       (:block (32 1 1))
+       (put! out (cast i64 0) (shared-at a 0)))
+    "address-space error")
+  (expect-fe-err "addr-space-shared-as-global"
+    '(def-kernel bad-addr-space-2
+       ((out (slice f32 global mut)))
+       (:block (32 1 1)
+        :smem ((sm f32 32)))
+       (put! out (cast i64 0) (at sm (cast i64 0))))
+    "address-space error")
+  ;; 5. type mismatch (i32 + f32) rejection
+  (expect-fe-err "type-mismatch-i32-f32"
+    '(def-kernel bad-type-mismatch
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((x f32 1.0))
+         (put! out (cast i64 0) (+ (tid-x) x))))
+    "type mismatch")
+  ;; 6. duplicate parameter name rejection
+  (expect-fe-err "duplicate-param"
+    '(def-kernel bad-dup-param
+       ((x f32) (x f32))
+       (:block (32 1 1))
+       (return))
+    "duplicate parameter name")
+  ;; 7. non-finite / overflow f32 literal rejection
+  (expect-fe-err "f32-literal-overflow"
+    '(def-kernel bad-f32-overflow
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((v f32 1.0e39))
+         (put! out (cast i64 0) v)))
+    "f32 literal out of range"))
+
+;; Run 17 static verifier negative tests covering block/smem bounds, divergence, shuffles, and :alias rules.
+(def test-negative-verifier ()
+  ;; 1. bx*by*bz > 1024
+  (expect-gv-err "block-gt-1024"
+    '(def-kernel bad-block-size
+       ((out (slice f32 global mut)))
+       (:block (32 33 1))
+       (return))
+    "exceeds 1024")
+  ;; 2. bz > 64
+  (expect-gv-err "bz-gt-64"
+    '(def-kernel bad-bz
+       ((out (slice f32 global mut)))
+       (:block (1 1 65))
+       (return))
+    "bz exceeds 64")
+  ;; 3. bx <= 0
+  (expect-gv-err "bx-le-0"
+    '(def-kernel bad-bx-zero
+       ((out (slice f32 global mut)))
+       (:block (0 1 1))
+       (return))
+    "must be positive")
+  ;; 4. SMEM > 49152 bytes (12289 * 4 = 49156)
+  (expect-gv-err "smem-gt-49152"
+    '(def-kernel bad-smem-size
+       ((out (slice f32 global mut)))
+       (:block (32 1 1)
+        :smem ((big f32 12289)))
+       (return))
+    "exceeds 49152 bytes")
+  ;; 5. divergent sync-threads inside divergent if
+  (expect-gv-err "div-sync-if"
+    '(def-kernel bad-div-sync-if
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (if (< (tid-x) 16)
+         (sync-threads)))
+    "sync-threads is not permitted inside divergent")
+  ;; 6. divergent sync-threads inside divergent while
+  (expect-gv-err "div-sync-while"
+    '(def-kernel bad-div-sync-while
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((i i32 0))
+         (while (< i (tid-x))
+           (sync-threads)
+           (set! i (+ i 1)))))
+    "sync-threads is not permitted inside divergent")
+  ;; 7. divergent sync-threads after divergent return
+  (expect-gv-err "div-sync-after-return"
+    '(def-kernel bad-div-sync-ret
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (if (= (tid-x) 0)
+         (return))
+       (sync-threads))
+    "sync-threads is not permitted after a divergent return")
+  ;; 8. uniform-constant merge across divergent if driving sync-threads
+  (expect-gv-err "unif-const-merge-sync"
+    '(def-kernel bad-const-merge-sync
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((flag i32 0))
+         (if (< (tid-x) 16)
+           (set! flag 1)
+           (set! flag 2))
+         (if (= flag 1)
+           (sync-threads))))
+    "sync-threads is not permitted inside divergent")
+  ;; 9. divergent warp-shfl-down inside divergent if
+  (expect-gv-err "div-warp-shfl-down"
+    '(def-kernel bad-div-shfl
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((x f32 1.0))
+         (if (< (tid-x) 16)
+           (let ((v f32 (warp-shfl-down x 1)))
+             (put! out (cast i64 (tid-x)) v)))))
+    "not permitted inside divergent")
+  ;; 10. non-32-multiple block with warp-shfl-down
+  (expect-gv-err "non32-block-shfl"
+    '(def-kernel bad-non32-shfl
+       ((out (slice f32 global mut)))
+       (:block (30 1 1))
+       (let* ((x f32 1.0)
+              (v f32 (warp-shfl-down x 1)))
+         (put! out (cast i64 (tid-x)) v)))
+    "multiple of 32")
+  ;; 11. :alias RO slice used as uniform source for sync-threads
+  (expect-gv-err "alias-ro-uniform-sync"
+    '(def-kernel bad-alias-sync
+       ((a (slice i32 global))
+        (b (slice i32 global mut)))
+       (:block (32 1 1)
+        :alias ((a b)))
+       (let ((v i32 (at a (cast i64 0))))
+         (if (> v 0)
+           (sync-threads))))
+    "sync-threads is not permitted inside divergent")
+  ;; 12. :alias non-same-index RMW
+  (expect-gv-err "alias-non-same-idx"
+    '(def-kernel bad-alias-rmw
+       ((a (slice f32 global))
+        (b (slice f32 global mut)))
+       (:block (32 1 1)
+        :alias ((a b)))
+       (let* ((idx i64 (cast i64 (tid-x)))
+              (idx2 i64 (+ idx (cast i64 1)))
+              (v f32 (at a idx2)))
+         (put! b idx v)))
+    "alias")
+  ;; 13. Audit A #1: divergent while condition containing warp-shfl-down
+  (expect-gv-err "div-while-cond-shfl"
+    '(def-kernel bad-shfl-while
+       ((out (slice i32 global mut)))
+       (:block (32 1 1))
+       (let ((k i32 (tid-x)))
+         (while (< (warp-shfl-down k 1) 10)
+           (set! k (+ k 1)))
+         (put! out (cast i64 (tid-x)) k)))
+    "divergent")
+  ;; 14. Audit A #2: :alias loop-mutated index RMW
+  (expect-gv-err "alias-while-loop-mutated-idx"
+    '(def-kernel bad-alias-while
+       ((a (slice f32 global))
+        (b (slice f32 global mut)))
+       (:block (32 1 1)
+        :alias ((a b)))
+       (let ((i i64 (cast i64 (tid-x)))
+             (k i32 0))
+         (while (< k 2)
+           (put! b i (+ (at a i) 1.0))
+           (set! i (+ i (cast i64 1)))
+           (set! k (+ k 1)))))
+    "alias")
+  ;; 15. Audit A #3a: :alias s-if branch var-ver collision
+  (expect-gv-err "alias-if-branch-var-ver"
+    '(def-kernel bad-alias-if-branch
+       ((a (slice f32 global))
+        (b (slice f32 global mut)))
+       (:block (32 1 1)
+        :alias ((a b)))
+       (let ((i i64 (cast i64 (tid-x))))
+         (if (< (tid-x) 16)
+           (progn
+             (set! i (+ i (cast i64 1)))
+             (put! b i 1.0))
+           (progn
+             (set! i (+ i (cast i64 100)))
+             (let ((v f32 (at a i)))
+               (return))))))
+    "alias")
+  ;; 16. Audit A #3b: :alias s-if join var-ver collision
+  (expect-gv-err "alias-if-join-var-ver"
+    '(def-kernel bad-alias-if-join
+       ((a (slice f32 global))
+        (b (slice f32 global mut)))
+       (:block (32 1 1)
+        :alias ((a b)))
+       (let ((i i64 (cast i64 (tid-x))))
+         (if (= (tid-x) 0)
+           (progn
+             (set! i (cast i64 99))
+             (put! b i 1.0)))
+         (let ((v f32 (at a i)))
+           (return))))
+    "alias")
+  ;; 17. Audit A #4: :alias impure shared-at index expression
+  (expect-gv-err "alias-impure-shared-at-idx"
+    '(def-kernel bad-alias-impure-idx
+       ((a (slice f32 global))
+        (b (slice f32 global mut)))
+       (:block (32 1 1)
+        :smem ((s i32 32))
+        :alias ((a b)))
+       (shared-put! s 0 0)
+       (sync-threads)
+       (let ((v f32 (at a (cast i64 (shared-at s 0)))))
+         (sync-threads)
+         (if (= (tid-x) 0)
+           (shared-put! s 0 1))
+         (sync-threads)
+         (put! b (cast i64 (shared-at s 0)) v)))
+    "alias"))
+
+;; Run 12 simulator race and hazard detection tests (smem uninit/RAW/WAR/WAW/multi-reader, global intra/cross/atomic).
+(def test-negative-sim-races ()
+  ;; 1. uninitialized .shared read
+  (expect-sim-err "uninit-smem-read"
+    '(def-kernel bad-uninit-smem
+       ((out (slice f32 global mut)))
+       (:block (32 1 1)
+        :smem ((s f32 32)))
+       (put! out (cast i64 (tid-x)) (shared-at s (tid-x))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))
+    100000
+    "uninitialized shared read")
+  ;; 2. .shared RAW race (tiled matmul with FIRST sync-threads dropped)
+  (expect-sim-err "smem-raw-matmul-drop-sync1"
+    '(def-kernel bad-matmul-drop-sync1
+       ((a (slice f32 global))
+        (b (slice f32 global))
+        (c (slice f32 global mut))
+        (m i32)
+        (n i32)
+        (k i32))
+       (:block (16 16 1)
+        :smem ((as f32 256)
+               (bs f32 256)))
+       (let* ((tx i32 (tid-x))
+              (ty i32 (tid-y))
+              (sidx i32 (+ (* ty 16) tx))
+              (row64 i64 (+ (* (cast i64 (bid-y)) (cast i64 16)) (cast i64 ty)))
+              (col64 i64 (+ (* (cast i64 (bid-x)) (cast i64 16)) (cast i64 tx)))
+              (m64 i64 (cast i64 m))
+              (n64 i64 (cast i64 n))
+              (k64 i64 (cast i64 k))
+              (num-tiles i32 (div-ceil k 16))
+              (tile i32 0)
+              (zero f32 0.0)
+              (acc f32 0.0))
+         (while (< tile num-tiles)
+           (let* ((a-col64 i64 (+ (* (cast i64 tile) (cast i64 16)) (cast i64 tx)))
+                  (b-row64 i64 (+ (* (cast i64 tile) (cast i64 16)) (cast i64 ty)))
+                  (a-val f32 zero)
+                  (b-val f32 zero))
+             (if (< row64 m64)
+               (if (< a-col64 k64)
+                 (set! a-val (at a (+ (* row64 k64) a-col64)))))
+             (shared-put! as sidx a-val)
+             (if (< b-row64 k64)
+               (if (< col64 n64)
+                 (set! b-val (at b (+ (* b-row64 n64) col64)))))
+             (shared-put! bs sidx b-val)
+             ;; FIRST sync-threads intentionally omitted here -> RAW hazard!
+             (let ((kk i32 0))
+               (while (< kk 16)
+                 (set! acc (fma (shared-at as (+ (* ty 16) kk))
+                                (shared-at bs (+ (* kk 16) tx))
+                                acc))
+                 (set! kk (+ kk 1))))
+             (sync-threads)
+             (set! tile (+ tile 1))))
+         (if (< row64 m64)
+           (if (< col64 n64)
+             (put! c (+ (* row64 n64) col64) acc)))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 256 1.0))
+          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 256 1.0))
+          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 256 0.0))
+          (sim/sim-arg-scalar 'i32 16)
+          (sim/sim-arg-scalar 'i32 16)
+          (sim/sim-arg-scalar 'i32 16))
+    500000
+    "shared RAW race")
+  ;; 3. .shared WAR race (tiled matmul with SECOND sync-threads dropped, k=32 for 2 tiles)
+  (expect-sim-err "smem-war-matmul-drop-sync2"
+    '(def-kernel bad-matmul-drop-sync2
+       ((a (slice f32 global))
+        (b (slice f32 global))
+        (c (slice f32 global mut))
+        (m i32)
+        (n i32)
+        (k i32))
+       (:block (16 16 1)
+        :smem ((as f32 256)
+               (bs f32 256)))
+       (let* ((tx i32 (tid-x))
+              (ty i32 (tid-y))
+              (sidx i32 (+ (* ty 16) tx))
+              (row64 i64 (+ (* (cast i64 (bid-y)) (cast i64 16)) (cast i64 ty)))
+              (col64 i64 (+ (* (cast i64 (bid-x)) (cast i64 16)) (cast i64 tx)))
+              (m64 i64 (cast i64 m))
+              (n64 i64 (cast i64 n))
+              (k64 i64 (cast i64 k))
+              (num-tiles i32 (div-ceil k 16))
+              (tile i32 0)
+              (zero f32 0.0)
+              (acc f32 0.0))
+         (while (< tile num-tiles)
+           (let* ((a-col64 i64 (+ (* (cast i64 tile) (cast i64 16)) (cast i64 tx)))
+                  (b-row64 i64 (+ (* (cast i64 tile) (cast i64 16)) (cast i64 ty)))
+                  (a-val f32 zero)
+                  (b-val f32 zero))
+             (if (< row64 m64)
+               (if (< a-col64 k64)
+                 (set! a-val (at a (+ (* row64 k64) a-col64)))))
+             (shared-put! as sidx a-val)
+             (if (< b-row64 k64)
+               (if (< col64 n64)
+                 (set! b-val (at b (+ (* b-row64 n64) col64)))))
+             (shared-put! bs sidx b-val)
+             (sync-threads)
+             (let ((kk i32 0))
+               (while (< kk 16)
+                 (set! acc (fma (shared-at as (+ (* ty 16) kk))
+                                (shared-at bs (+ (* kk 16) tx))
+                                acc))
+                 (set! kk (+ kk 1))))
+             ;; SECOND sync-threads intentionally omitted here -> WAR hazard on tile 1!
+             (set! tile (+ tile 1))))
+         (if (< row64 m64)
+           (if (< col64 n64)
+             (put! c (+ (* row64 n64) col64) acc)))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 512 1.0))
+          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 512 1.0))
+          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 256 0.0))
+          (sim/sim-arg-scalar 'i32 16)
+          (sim/sim-arg-scalar 'i32 16)
+          (sim/sim-arg-scalar 'i32 32))
+    500000
+    "shared WAR race")
+  ;; 4. .shared WAW race
+  (expect-sim-err "smem-waw"
+    '(def-kernel bad-smem-waw
+       ((out (slice f32 global mut)))
+       (:block (32 1 1)
+        :smem ((s f32 32)))
+       (shared-put! s 0 (cast f32 (tid-x)))
+       (sync-threads)
+       (if (= (tid-x) 0)
+         (put! out (cast i64 0) (shared-at s 0))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0)))
+    100000
+    "shared WAW race")
+  ;; 5. cross-block global WAW race
+  (expect-sim-err "cross-block-global-waw"
+    '(def-kernel bad-cross-block-write
+       ((out (slice f32 global mut)))
+       (:block (1 1 1))
+       (put! out (cast i64 0) (cast f32 (bid-x))))
+    (list 2 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0)))
+    100000
+    "global cross-block race")
+  ;; 6. mixed atomic and non-atomic global race
+  (expect-sim-err "mixed-atomic-nonatomic-global-race"
+    '(def-kernel bad-mixed-atomic
+       ((out (slice f32 global mut)))
+       (:block (32 1 1))
+       (let ((idx0 i64 (cast i64 0)))
+         (if (= (tid-x) 0)
+           (put! out idx0 1.0)
+           (atomic-add out idx0 1.0))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0)))
+    100000
+    "global mixed atomic/non-atomic race")
+  ;; 7. global intra-block RAW race
+  (expect-sim-err "global-intra-block-raw"
+    '(def-kernel bad-global-intra-raw
+       ((out (slice f32 global mut)))
+       (:block (2 1 1))
+       (if (= (tid-x) 0)
+         (put! out (cast i64 0) 1.0))
+       (if (= (tid-x) 1)
+         (put! out (cast i64 1) (at out (cast i64 0)))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0)))
+    100000
+    "global intra-block race")
+  ;; 8. global intra-block WAR race
+  (expect-sim-err "global-intra-block-war"
+    '(def-kernel bad-global-intra-war
+       ((out (slice f32 global mut)))
+       (:block (2 1 1))
+       (if (= (tid-x) 0)
+         (put! out (cast i64 1) (at out (cast i64 0))))
+       (if (= (tid-x) 1)
+         (put! out (cast i64 0) 2.0)))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0)))
+    100000
+    "global intra-block race")
+  ;; 9. global intra-block WAW race
+  (expect-sim-err "global-intra-block-waw"
+    '(def-kernel bad-global-intra-waw
+       ((out (slice f32 global mut)))
+       (:block (2 1 1))
+       (put! out (cast i64 0) (cast f32 (tid-x))))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0)))
+    100000
+    "global intra-block race")
+  ;; 10. global cross-block RAW race
+  (expect-sim-err "global-cross-block-raw"
+    '(def-kernel bad-global-cross-raw
+       ((out (slice f32 global mut)))
+       (:block (1 1 1))
+       (if (= (bid-x) 0)
+         (put! out (cast i64 0) 1.0)
+         (put! out (cast i64 1) (at out (cast i64 0)))))
+    (list 2 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0)))
+    100000
+    "global cross-block race")
+  ;; 11. global cross-block WAR race
+  (expect-sim-err "global-cross-block-war"
+    '(def-kernel bad-global-cross-war
+       ((out (slice f32 global mut)))
+       (:block (1 1 1))
+       (if (= (bid-x) 0)
+         (put! out (cast i64 1) (at out (cast i64 0)))
+         (put! out (cast i64 0) 2.0)))
+    (list 2 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0)))
+    100000
+    "global cross-block race")
+  ;; 12. >2-reader .shared WAR race (T0 & T1 read s[0], then T0 writes s[0])
+  (expect-sim-err "smem-multi-reader-war"
+    '(def-kernel bad-smem-multi-reader-war
+       ((out (slice f32 global mut)))
+       (:block (4 1 1)
+        :smem ((s f32 4)))
+       (if (= (tid-x) 0)
+         (shared-put! s 0 1.0))
+       (sync-threads)
+       (if (< (tid-x) 2)
+         (put! out (cast i64 (tid-x)) (shared-at s 0)))
+       (if (= (tid-x) 0)
+         (shared-put! s 0 2.0)))
+    (list 1 1 1)
+    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0)))
+    100000
+    "shared WAR race"))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Load m1_golden.json and execute all M1a golden, portable arithmetic, and negative test suites.
+(def main () (!io !fs-ro !try)
+  (let* ((txt (read-file "tests/ml/fixtures/m1_golden.json"))
+         (dec (sjson/decode txt)))
+    (if (not (eq (car dec) 'ok))
+      (error (cat "failed to decode m1_golden.json: " (str (cdr dec))))
+      (let ((golden (cdr dec)))
+        (print "M1a-1: 7 reference kernels x 21 golden cases (m1_golden.json)...")
+        (test-golden-kernels golden)
+        (print "M1a-2: portable arithmetic, shuffles, casts, OOB, aliasing, Audit A/B regressions...")
+        (test-portable-arith-and-faults)
+        (print "M1a-3: 8 frontend negative rejection tests...")
+        (test-negative-frontend)
+        (print "M1a-4: 17 static verifier negative rejection tests...")
+        (test-negative-verifier)
+        (print "M1a-5: 12 simulator race and hazard detection tests...")
+        (test-negative-sim-races)
+        (print "M1A_ALL_TESTS_PASSED")
+        0))))

@@ -1,0 +1,111 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Large file snapshots at the edges of the old-gen pre-tenure path stay intact: the 64 KiB threshold (65511/65512 B),
+;; the a64 4 MiB default nursery limit (4194280/4194281 B), repeated reads that exhaust the 1.5x-nursery budget on that
+;; default nursery, with-arena evacuation, xa-try unwinds, unsized /proc input and collections before the checks.
+
+;; Expected byte at offset i of the fixture with the given seed.
+(def- fx-byte ((i i64) (seed i64)) -> i64
+  (fxmod (fx+ (fx* (fxmod i 4096) 7) seed) 251))
+
+;; One 4 KiB page of the fixture pattern for a seed.
+(def- fx-page ((seed i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i 4096)
+    (bytes-concat (reverse acc))
+    (fx-page seed (fx+ i 1) (cons (bytes-byte (fx-byte i seed)) acc))))
+
+;; Repeat a string by doubling until it covers n copies.
+(def- fx-rep ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= n 1) (cat acc s))
+    (t (fx-rep (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 0) acc (cat acc s))))))
+
+;; Fixture of exactly n bytes for a seed.
+(def- fx-content ((n i64) (seed i64)) -> str
+  (sub (fx-rep (fx-page seed 0 nil) (fx+ (fx/ n 4096) 1) "") 0 n))
+
+;; Probe offsets: both ends, the middle, and both sides of every 64 KiB boundary inside the snapshot.
+(def- probe ((s str) (seed i64) (off i64) (n i64)) -> bool
+  (cond
+    ((fx>= off n) t)
+    ((and (fx= (byte s off) (fx-byte off seed))
+          (fx= (byte s (fx- n (fx+ off 1))) (fx-byte (fx- n (fx+ off 1)) seed)))
+     (probe s seed (fx+ off 65535) n))
+    (t nil)))
+
+;; A snapshot is intact when its length, its probed bytes and its middle byte match the fixture.
+(def- intact ((s str) (n i64) (seed i64)) -> bool
+  (and (fx= (len s) n) (probe s seed 0 n) (fx= (byte s (fx/ n 2)) (fx-byte (fx/ n 2) seed))))
+
+;; Fixture sizes around the pre-tenure threshold and the a64 default nursery size.
+(def- sizes () -> (list i64)
+  (list 65511 65512 65513 1048576 4194280 4194281))
+
+;; Write one fixture per size, returning the paths.
+(def- write-all ((base str) (xs (list i64)) (seed i64) (acc (list str))) -> (list str) !fs-rw
+  (if (null xs)
+    (reverse acc)
+    (let ((p (cat base "-" (str seed))))
+      (write-file p (fx-content (car xs) seed))
+      (write-all base (cdr xs) (fx+ seed 1) (cons p acc)))))
+
+;; Read every path through read-file (mode 0) or mmap-file (mode 1).
+(def- read-all ((ps (list str)) (mode i64) (acc (list str))) -> (list str) !fs-ro
+  (if (null ps)
+    (reverse acc)
+    (read-all (cdr ps) mode (cons (if (fx= mode 0) (read-file (car ps)) (mmap-file (car ps))) acc))))
+
+;; Count the snapshots that still match their fixtures.
+(def- count-intact ((ss (list str)) (xs (list i64)) (seed i64) (k i64)) -> i64
+  (if (null ss)
+    k
+    (count-intact (cdr ss) (cdr xs) (fx+ seed 1) (if (intact (car ss) (car xs) seed) (fx+ k 1) k))))
+
+;; Re-read the 1 MiB fixture n times, keeping every third snapshot, so the pre-tenure budget runs out on the way.
+(def- reread ((p str) (n i64) (keep (list str))) -> (list str) !fs-ro
+  (if (fx<= n 0)
+    keep
+    (let ((s (if (fx= (fxand n 1) 0) (read-file p) (mmap-file p))))
+      (reread p (fx- n 1) (if (fx= (fxmod n 3) 0) (cons s keep) keep)))))
+
+;; Check every kept re-read against the 1 MiB fixture.
+(def- all-intact ((ss (list str)) (n i64) (seed i64)) -> bool
+  (cond
+    ((null ss) t)
+    ((intact (car ss) n seed) (all-intact (cdr ss) n seed))
+    (t nil)))
+
+;; Allocation churn that forces collections while the snapshots are live.
+(def- churn ((n i64) (acc (list (list i64)))) -> i64
+  (if (fx<= n 0)
+    (len acc)
+    (churn (fx- n 1) (if (fx= (fxmod n 4000) 0) nil (cons (list n (fx* n 3)) acc)))))
+
+;; A snapshot read inside a failing xa-try thunk must leave the heap usable.
+(def- try-fail ((p str)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (let ((s (read-file p))) (if (fx> (len s) 0) (error "after-read") s))))))
+    (and (vecp r) (eq (at r 0) 'err))))
+
+;; Unlink every fixture.
+(def- rm-all ((ps (list str))) -> bool !fs-rw
+  (if (null ps) t (progn (sys-unlink (car ps)) (rm-all (cdr ps)))))
+
+;; Write the fixtures, read them every way, collect, then check every retained snapshot and unlink the fixtures.
+(def main () (!io !fs-ro !fs-rw !try)
+  (let* ((base (cat "/tmp/alien-opus4-r21-pretenure-" (str (sys-time-ns))))
+         (ps (write-all base (sizes) 0 nil))
+         (a (read-all ps 0 nil))
+         (b (read-all ps 1 nil))
+         (mib (car (cdr (cdr (cdr ps)))))
+         (kept (reread mib 12 nil))
+         (ev (with-arena (cons (read-file mib) (len (read-file (car ps))))))
+         (failed (try-fail mib))
+         (c1 (churn 600000 nil))
+         (st (read-file "/proc/self/status"))
+         (c2 (churn 600000 nil))
+         (out (list (count-intact a (sizes) 0 0) (count-intact b (sizes) 0 0) (equal a b) (len kept)
+                    (all-intact kept 1048576 3) (intact (car ev) 1048576 3) (cdr ev) failed
+                    (fx>= (string-find st "VmRSS" 0) 0) (equal (sha256 (car (cdr a))) (sha256 (car (cdr b))))
+                    (fx> (fx+ c1 c2) 0))))
+    (rm-all ps)
+    out))

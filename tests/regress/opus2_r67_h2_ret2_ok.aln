@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R67 (R66 HIGH-2) negative space: valid two-element returns over an inline spec, a nullable spec, a nullable
+;; alias, a predicate of just `result` and a nested typed `let`, and on a trait method, all run.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def ra ((x i64)) -> ((i64 q (> q 0)) (< result 10)) x)
+(def rb ((x (? i64))) -> ((? (i64 q (> q 0))) (or (null result) (< result 10))) x)
+(def rc ((x (? i64))) -> ((? Even) (or (null result) (< result 10))) x)
+(def rd ((x i64)) -> ((i64 q (> q 0)) result) x)
+(def re ((x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x)
+(trait (C a) (g ((x a) (y i64)) -> ((i64 q (> q 0)) (< result 10))))
+(impl (C i64) (def g ((x i64) (y i64)) -> ((i64 q (> q 0)) (< result 10)) y))
+(def main () -> i64
+  (let ((bv (rb 2)) (cv (rc 4)))
+    (+ (ra 1) (if (null bv) 0 bv) (if (null cv) 0 cv) (rd 3) (re 6) (g 0 5))))

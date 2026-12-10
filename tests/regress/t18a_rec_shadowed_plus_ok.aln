@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: User bindings of +, fx+ and map-len do not change the closed-record count test.
+(def f (v x)
+  (let ((+ 0) (fx+ 0) (map-len 0))
+    (match v
+      ((record (:a a) (:o :opt o)) (list a o x))
+      (_ 'no))))
+(def main () (list (f (map ':a 1) 1) (f (map ':a 1 ':o 2) 2) (f (map ':a 1 ':z 2) 3)))

@@ -1,0 +1,906 @@
+;;; lib/str.aln -- Pure string, parsing, formatting, sorting, stats, and hex helpers
+;;; Usage:
+;;;   (import str :as s)
+;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
+
+(module str
+  (export starts-with ends-with contains index-of last-index-of blank-p digits-p
+          trim trim-left trim-right rstrip-nl
+          split-lines split-char split-ws split-str replace-all join-nonempty
+          repeat pad-left pad-right trunc fmt-commas fmt-f64-1 fmt-f64-2
+          fmt-ms-from-ns fmt-table
+          parse-uint parse-pos-int parse-int-strict
+          Ord Convert convert sort-ord sort-strings sort-ints sort-i64s sort-f64s uniq-sorted
+          median-i64 min-i64 max-i64 median-f64 min-f64 max-f64
+          bytes-to-hex hex-to-bytes)
+
+  ;; Ordered list of strings for split, join, sort, and table formatting helpers.
+  (type StrList (list str))
+
+  ;; List of 64-bit floating-point values for statistical helpers.
+  (type F64List (list f64))
+
+  ;; List of exact integers for sorting and statistics; `int` admits fixnums and BigInts alike, and
+  ;; `i64 <: int` widens a `(list i64)` argument without a copy.
+  (type IntList (list int))
+
+  ;; One table row of cells rendered via cell-str; stays gradual because mixed rows like `(list "a" 1)` infer
+  ;; as heterogeneous lists that only unify with `(list any)`.
+  (type CellRow (list any))
+
+  ;; Ordered table rows passed to `fmt-table`.
+  (type CellRows (list CellRow))
+
+  ;; List of column character widths used by `fmt-table`.
+  (type WidthList (list i64))
+
+  ;; ---- Internal character & list utilities ----
+
+  ;; Tests whether an ASCII byte is space or belongs to the HTAB through CR range.
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Tests whether an ASCII byte code is a decimal digit '0'..'9'.
+  (def- digit-byte-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Reverses a reversed prefix onto a tail list in O(|rev|) time and O(1) stack.
+  (def- (rev-append a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev)
+      tail
+      (rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; ---- Predicates & search ----
+
+  ;; Returns t iff string s begins with prefix.
+  (def starts-with ((s str) (prefix str)) -> bool
+    (let ((ns (len s))
+          (np (len prefix)))
+      (and (fx<= np ns) (string-eq-at s 0 prefix))))
+
+  ;; Returns t iff string s ends with suffix.
+  (def ends-with ((s str) (suffix str)) -> bool
+    (let ((ns (len s))
+          (np (len suffix)))
+      (and (fx<= np ns) (string-eq-at s (fx- ns np) suffix))))
+
+  ;; Returns t iff needle appears anywhere inside s (runtime string-find: O(n*m) worst case for adversarial needles).
+  (def contains ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; Returns the byte offset of the first occurrence of needle in s, or -1 if absent (O(n*m) worst case).
+  (def index-of ((s str) (needle str)) -> i64
+    (string-find s needle 0))
+
+  ;; Scans backwards from index i to locate the rightmost occurrence of needle in s.
+  (def- last-index-of-loop ((s str) (needle str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((string-eq-at s i needle) i)
+      (t (last-index-of-loop s needle (fx- i 1)))))
+
+  ;; Returns the byte offset of the last occurrence of needle in s, or -1 if absent.
+  (def last-index-of ((s str) (needle str)) -> i64
+    (let ((ns (len s))
+          (nn (len needle)))
+      (cond
+        ((fx= nn 0) ns)
+        ((fx> nn ns) -1)
+        (t (last-index-of-loop s needle (fx- ns nn))))))
+
+  ;; Returns t iff s is empty or contains only ASCII whitespace bytes.
+  (def blank-p ((s str)) -> bool
+    (fx= (trim-left-idx s 0 (len s)) (len s)))
+
+  ;; Scans forward to check whether all bytes in s[i..n) are ASCII decimal digits.
+  (def- digits-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((digit-byte-p (byte s i)) (digits-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t iff s is non-empty and consists solely of ASCII decimal digits '0'..'9'.
+  (def digits-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (digits-loop s 0 n))))
+
+  ;; ---- Trimming ----
+
+  ;; Advances past both JSON whitespace and the extra vertical-tab/form-feed bytes accepted by str.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (let ((j (bytes-skip-ws s i)))
+      (if (and (fx< j n)
+               (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
+        (trim-left-idx s (fx+ j 1) n)
+        j)))
+
+  ;; Scalar trailing-whitespace scan over s[lo..hi).
+  (def- trim-right-scalar ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1))))
+      (trim-right-scalar s lo (fx- hi 1))
+      hi))
+
+  ;; Scans trailing ASCII whitespace 8 bytes per branch using two inlined 32-bit SWAR masks, then 4 bytes and scalar.
+  ;; Low-seven-bit lane sums stay <= 254, so carries never cross lanes.
+  (def- trim-right-words ((s str) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx>= (fx- hi lo) 8)
+       (let* ((w0 (bytes-u32-at s (fx- hi 8)))
+              (w1 (bytes-u32-at s (fx- hi 4)))
+              (low0 (fxand w0 2139062143))
+              (tabs0 (fxxor (fx+ low0 2004318071) (fx+ low0 1920103026)))
+              (ns0 (fx+ (fxxor low0 538976288) 2139062143))
+              (m0 (fxor w0 (fxand ns0 (fxxor tabs0 2155905152))))
+              (low1 (fxand w1 2139062143))
+              (tabs1 (fxxor (fx+ low1 2004318071) (fx+ low1 1920103026)))
+              (ns1 (fx+ (fxxor low1 538976288) 2139062143))
+              (m1 (fxor w1 (fxand ns1 (fxxor tabs1 2155905152)))))
+         (cond
+           ((fx= (fxand (fxor m0 m1) 2155905152) 0)
+            (trim-right-words s lo (fx- hi 8)))
+           ((fx= (fxand m1 2155905152) 0) (trim-right-scalar s lo (fx- hi 4)))
+           (t (trim-right-scalar s lo hi)))))
+      ((fx>= (fx- hi lo) 4)
+       (let* ((w (bytes-u32-at s (fx- hi 4)))
+              (low (fxand w 2139062143))
+              (tabs (fxxor (fx+ low 2004318071) (fx+ low 1920103026)))
+              (ns (fx+ (fxxor low 538976288) 2139062143))
+              (m (fxor w (fxand ns (fxxor tabs 2155905152)))))
+         (if (fx= (fxand m 2155905152) 0)
+           (trim-right-scalar s lo (fx- hi 4))
+           (trim-right-scalar s lo hi))))
+      (t (trim-right-scalar s lo hi))))
+
+  ;; Finds the end index before any trailing ASCII whitespace; exits in one byte check when already trimmed.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (or (fx<= hi lo) (not (ws-byte-p (byte s (fx- hi 1)))))
+      hi
+      (trim-right-words s lo hi)))
+
+  ;; Strips leading ASCII whitespace from s.
+  (def trim-left ((s str)) -> str
+    (let* ((n (len s))
+           (i (trim-left-idx s 0 n)))
+      (if (fx= i 0) s (sub s i n))))
+
+  ;; Strips trailing ASCII whitespace from s.
+  (def trim-right ((s str)) -> str
+    (let* ((n (len s))
+           (hi (trim-right-idx s 0 n)))
+      (if (fx= hi n) s (sub s 0 hi))))
+
+  ;; Strips leading and trailing ASCII whitespace from s.
+  (def trim ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Walks backwards past trailing CR (13) and LF (10) bytes to find the trimmed end offset.
+  (def- rstrip-nl-idx ((s str) (hi i64)) -> i64
+    (if (fx<= hi 0)
+      0
+      (let ((b (byte s (fx- hi 1))))
+        (if (or (fx= b 10) (fx= b 13))
+          (rstrip-nl-idx s (fx- hi 1))
+          hi))))
+
+  ;; Strips all trailing CR and LF newline bytes from s.
+  (def rstrip-nl ((s str)) -> str
+    (let* ((n (len s))
+           (hi (rstrip-nl-idx s n)))
+      (if (fx= hi n) s (sub s 0 hi))))
+
+  ;; ---- Splitting, joining & replacing ----
+
+  ;; Collects lines delimited by LF or CRLF into a reversed accumulator via SSE2 byte search.
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((nl (bytes-find-byte s pos 10)))
+        (if (fx< nl 0)
+          (reverse (cons (if (fx= pos 0) s (sub s pos n)) acc))
+          (let ((end (if (and (fx> nl pos) (fx= (byte s (fx- nl 1)) 13))
+                       (fx- nl 1)
+                       nl)))
+            (split-lines-loop s (fx+ nl 1) n (cons (if (fx= end pos) "" (sub s pos end)) acc)))))))
+
+  ;; Splits s into lines on LF or CRLF, returning nil for empty input and omitting a final trailing newline.
+  (def split-lines ((s str)) -> StrList
+    (split-lines-loop s 0 (len s) nil))
+
+  ;; Collects substrings separated by byte code b into a reversed accumulator, skipping sub calls on empty/full fields.
+  (def- split-char-loop ((s str) (pos i64) (n i64) (b i64) (acc StrList)) -> StrList
+    (let ((hit (bytes-find-byte s pos b)))
+      (if (fx< hit 0)
+        (let ((tail (cond ((fx= pos n) "") ((fx= pos 0) s) (t (sub s pos n)))))
+          (if (null acc) (list tail) (reverse (cons tail acc))))
+        (split-char-loop s (fx+ hit 1) n b (cons (if (fx= hit pos) "" (sub s pos hit)) acc)))))
+
+  ;; Splits s on a single-byte string or byte integer (0..255), keeping empty fields.
+  (def split-char ((s str) ch) -> StrList
+    (let ((b (cond
+               ((stringp ch)
+                (if (fx= (len ch) 1)
+                  (byte ch 0)
+                  (error "str/split-char: expected 1-byte string or byte int")))
+               ((and (numberp ch) (not (f64p ch)) (>= ch 0) (<= ch 255)) ch)
+               (t (error "str/split-char: expected 1-byte string or byte int")))))
+      (split-char-loop s 0 (len s) b nil)))
+
+  ;; Scans forward to find the end of a non-whitespace token starting at i.
+  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ws-byte-p (byte s i)) i)
+      (t (scan-non-ws s (fx+ i 1) n))))
+
+  ;; Collects whitespace-delimited non-empty tokens from s[pos..n).
+  (def- split-ws-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
+    (let ((start (trim-left-idx s pos n)))
+      (if (fx>= start n)
+        (reverse acc)
+        (let ((end (scan-non-ws s start n)))
+          (split-ws-loop s end n (cons (sub s start end) acc))))))
+
+  ;; Splits s on runs of ASCII whitespace, discarding leading, trailing, and empty tokens.
+  (def split-ws ((s str)) -> StrList
+    (split-ws-loop s 0 (len s) nil))
+
+  ;; Collects substrings delimited by non-empty separator sep of length nsep.
+  (def- split-str-loop ((s str) (pos i64) (n i64) (sep str) (nsep i64) (acc StrList)) -> StrList
+    (let ((hit (string-find s sep pos)))
+      (if (fx< hit 0)
+        (reverse (cons (sub s pos n) acc))
+        (split-str-loop s (fx+ hit nsep) n sep nsep (cons (sub s pos hit) acc)))))
+
+  ;; Splits s on every non-overlapping occurrence of non-empty delimiter sep, raising an error if sep is empty
+  ;; (O(n*m) worst case, like string-find).
+  (def split-str ((s str) (sep str)) -> StrList
+    (let ((nsep (len sep)))
+      (cond
+        ((fx= nsep 0)
+         (error "str/split-str: separator must be non-empty"))
+        ((fx= nsep 1) (split-char-loop s 0 (len s) (byte sep 0) nil))
+        (t (split-str-loop s 0 (len s) sep nsep nil)))))
+
+  ;; Largest string the concatenation primitives build (64 MiB); the buffered builders below keep that limit.
+  (def- max-str-bytes () -> i64
+    67108864)
+
+  ;; Raises the error bytes-concat raised for an oversized result before these builders wrote into one buffer: the
+  ;; runtime's exact text, trailing newline included, so xa-try callers see an identical message.
+  (def- str-limit-error () -> str
+    (error "String length limit exceeded (limit 67108864 bytes)\n"))
+
+  ;; Finds the next occurrence of old at or after pos, with a byte scan for a one-byte needle (old-byte >= 0).
+  (def- find-old ((s str) (pos i64) (old str) (old-byte i64)) -> i64
+    (if (fx>= old-byte 0) (bytes-find-byte s pos old-byte) (string-find s old pos)))
+
+  ;; Copies the unchanged slice before hit and the replacement into one buffer, then continues after hit (searches
+  ;; keep string-find's O(n*m) worst case); size counts the bytes written so far against the 64 MiB limit. A list cell
+  ;; per slice and replacement held 390 MB live for 8 MB of hits.
+  (def- replace-all-loop ((s str) (pos i64) (hit i64) (n i64) (old str) (nold i64) (old-byte i64) (new str)
+                          (size i64) (out !strbuf)) -> str
+    (if (fx< hit 0)
+      (if (fx> (fx+ size (fx- n pos)) (max-str-bytes))
+        (str-limit-error)
+        (strbuf-to-str (strbuf-push-slice! out s pos n)))
+      (let ((size2 (fx+ size (fx+ (fx- hit pos) (len new)))))
+        (if (fx> size2 (max-str-bytes))
+          (str-limit-error)
+          (let ((next (fx+ hit nold)))
+            (replace-all-loop s next (find-old s next old old-byte) n old nold old-byte new size2
+                              (strbuf-push-str! (strbuf-push-slice! out s pos hit) new)))))))
+
+  ;; Replaces all non-overlapping occurrences of old in s with new (returns s unchanged if old is empty or absent).
+  (def replace-all ((s str) (old str) (new str)) -> str
+    (let ((nold (len old)))
+      (if (fx= nold 0)
+        s
+        (let* ((old-byte (if (fx= nold 1) (byte old 0) -1))
+               (hit (find-old s 0 old old-byte)))
+          (if (fx< hit 0) s (replace-all-loop s 0 hit (len s) old nold old-byte new 0 (strbuf-new (len s))))))))
+
+  ;; Copies an already-validated non-empty string prefix [cur..stop) in reverse onto acc.
+  (def- take-prefix-rev ((cur (list (? str))) (stop (list (? str))) (acc StrList)) -> StrList
+    (if (eq cur stop)
+      acc
+      (let ((x (car cur)))
+        (take-prefix-rev (cdr cur) stop (if (stringp x) (cons x acc) acc)))))
+
+  ;; Filters out nil and empty strings from xs while preserving order, raising on any other non-string element
+  ;; (silently dropping a number or symbol would lose data), then joins the non-empty strings with sep.
+  (def- filter-and-join ((xs (list (? str))) (acc StrList) (sep str)) -> str
+    (if (null xs)
+      (cond
+        ((null acc) "")
+        ((null (cdr acc)) (car acc))
+        (t (string-join (reverse acc) sep)))
+      (let ((x (car xs)))
+        (cond
+          ((null x) (filter-and-join (cdr xs) acc sep))
+          ((not (stringp x)) (error "str/join-nonempty: elements must be strings or nil"))
+          ((fx> (len x) 0) (filter-and-join (cdr xs) (cons x acc) sep))
+          (t (filter-and-join (cdr xs) acc sep))))))
+
+  ;; Joins an already non-empty string list directly; only copies the validated prefix once a hole is encountered.
+  (def- join-nonempty-scan ((xs (list (? str))) (rest (list (? str))) (sep str)) -> str
+    (if (null rest)
+      (string-join xs sep)
+      (let ((x (car rest)))
+        (cond
+          ((and (stringp x) (fx> (len x) 0))
+           (join-nonempty-scan xs (cdr rest) sep))
+          ((or (null x) (stringp x))
+           (filter-and-join (cdr rest) (take-prefix-rev xs rest nil) sep))
+          (t (error "str/join-nonempty: elements must be strings or nil"))))))
+
+  ;; Joins the non-empty string elements of xs with separator sep (nil and "" are skipped; other values raise).
+  (def join-nonempty ((xs (list any)) (sep str)) -> str
+    (if (null xs) "" (join-nonempty-scan xs xs sep)))
+
+  ;; ---- Formatting ----
+
+  ;; Performs exponentiation-by-squaring string repetition in O(log n) iterations.
+  (def- repeat-loop ((chunk str) (k i64) (acc StrList)) -> str
+    (cond
+      ((fx<= k 0) (bytes-concat acc))
+      ((fx= k 1) (bytes-concat (cons chunk acc)))
+      ((fx= (fxand k 1) 1)
+       (repeat-loop (cat chunk chunk) (fxshr k 1) (cons chunk acc)))
+      (t (repeat-loop (cat chunk chunk) (fxshr k 1) acc))))
+
+  ;; Repeats string s n times (returns "" when n <= 0 or s is empty; guards oversized counts).
+  (def repeat ((s str) n) -> str
+    (cond
+      ((or (<= n 0) (fx= (len s) 0)) "")
+      ((> n 1073741824) (error "str/repeat: repeat count exceeds maximum"))
+      (t (repeat-loop s n nil))))
+
+  ;; Backs a cut offset i in s off UTF-8 continuation bytes (at most 3) so a slice never splits a code point.
+  (def- utf8-cut ((s str) (i i64)) -> i64
+    (let ((lo (if (fx> i 3) (fx- i 3) 0)))
+      (utf8-cut-loop s i lo)))
+
+  ;; Walks offset i back toward lo while s[i] is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cut-loop ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128))
+      (utf8-cut-loop s (fx- i 1) lo)
+      i))
+
+  ;; Builds a padding prefix/suffix of at most need bytes from fill (space if fill is empty), cutting only at a
+  ;; UTF-8 boundary, so a multi-byte fill may leave the result up to 3 bytes short of the requested width.
+  (def- make-pad ((need i64) (fill str)) -> str
+    (let* ((f (if (fx= (len fill) 0) " " fill))
+           (nf (len f)))
+      (if (fx= nf 1)
+        (repeat f need)
+        (let* ((reps (fx+ (fx/ (fx- need 1) nf) 1))
+               (full (repeat f reps)))
+          (sub full 0 (utf8-cut full need))))))
+
+  ;; Pads s on the left toward width bytes using fill (BigInt-safe; never splits a multi-byte fill code point).
+  (def pad-left ((s str) width (fill str)) -> str
+    (let ((ns (len s)))
+      (if (>= ns width)
+        s
+        (let ((need (- width ns)))
+          (if (> need 1073741824)
+            (error "str/pad-left: padding width exceeds maximum")
+            (cat (make-pad need fill) s))))))
+
+  ;; Pads s on the right toward width bytes using fill (BigInt-safe; never splits a multi-byte fill code point).
+  (def pad-right ((s str) width (fill str)) -> str
+    (let ((ns (len s)))
+      (if (>= ns width)
+        s
+        (let ((need (- width ns)))
+          (if (> need 1073741824)
+            (error "str/pad-right: padding width exceeds maximum")
+            (cat s (make-pad need fill)))))))
+
+  ;; Truncates s to at most max-len bytes, appending suffix when truncation occurs and suffix fits; the cut backs
+  ;; off to a UTF-8 code point boundary so the result never ends in a partial character.
+  (def trunc ((s str) max-len (suffix str)) -> str
+    (let ((ns (len s))
+          (nsuf (len suffix)))
+      (cond
+        ((<= max-len 0) "")
+        ((<= ns max-len) s)
+        ((<= nsuf max-len) (cat (sub s 0 (utf8-cut s (fx- max-len nsuf))) suffix))
+        (t (sub s 0 (utf8-cut s max-len))))))
+
+  ;; Groups an unsigned digit string into 3-digit comma chunks from right to left.
+  (def- comma-groups ((d str) (end i64) (acc StrList)) -> StrList
+    (if (fx<= end 3)
+      (cons (sub d 0 end) acc)
+      (comma-groups d (fx- end 3) (cons (sub d (fx- end 3) end) acc))))
+
+  ;; Formats any exact integer (fixnum or BigInt, negative or positive) with comma thousand separators.
+  (def fmt-commas (n) -> str
+    (if (not (numberp n))
+      (error "str/fmt-commas: expected exact integer")
+      (let* ((raw (str n))
+             (neg (starts-with raw "-"))
+             (digits (if neg (sub raw 1 (len raw)) raw))
+             (grouped (string-join (comma-groups digits (len digits) nil) ",")))
+        (if neg (cat "-" grouped) grouped))))
+
+  ;; Returns acc * 10^p for a small non-negative digit count p.
+  (def- pow10-loop ((p i64) (acc i64)) -> i64
+    (if (fx<= p 0)
+      acc
+      (pow10-loop (fx- p 1) (* acc 10))))
+
+  ;; Extracts the exact binary expansion of an f64 fraction 0 <= f < 1 as (num . den) with den = 2^k; doubling and
+  ;; subtracting 1.0 are exact in IEEE-754, so this terminates after at most 1074 steps.
+  (def- frac-bits ((f f64) num den) -> (pair i64 i64)
+    (if (f64= f 0.0)
+      (cons num den)
+      (let ((f2 (f64* f 2.0)))
+        (if (f64< f2 1.0)
+          (frac-bits f2 (* num 2) (* den 2))
+          (frac-bits (f64- f2 1.0) (+ (* num 2) 1) (* den 2))))))
+
+  ;; Returns the exact integer part of a finite non-negative f64 times mult; values >= 2^62 (always integers) are
+  ;; halved exactly below f64->int's 64-bit range and scaled back with exact BigInt doubling.
+  (def- f64-int-part ((av f64) mult)
+    (if (f64< av 4611686018427387904.0)
+      (* (f64->int av) mult)
+      (f64-int-part (f64* av 0.5) (* mult 2))))
+
+  ;; Renders the exact value ipart + num/den with places decimals, rounding half away from zero at exact ties.
+  (def- fixed-digits (ipart num den (places i64)) -> str
+    (let* ((scale (pow10-loop places 1))
+           (scaled (* num scale))
+           (q (/ scaled den))
+           (r (- scaled (* q den)))
+           (q2 (if (>= (* r 2) den) (+ q 1) q))
+           (carry (>= q2 scale))
+           (iout (if carry (+ ipart 1) ipart))
+           (fout (if carry 0 q2)))
+      (cat (str iout) "." (pad-left (str fout) places "0"))))
+
+  ;; Formats x with places decimals, never in exponent form: exact integers (fixnum or BigInt) keep every digit,
+  ;; finite f64 values are rounded once from their exact binary value (half away from zero at exact ties, so
+  ;; 1.25 -> "1.3" while 2.675, stored as 2.67499..., -> "2.67"); NaN/inf print as "nan"/"inf"/"-inf" and a
+  ;; result that rounds to zero carries no minus sign.
+  (def- fmt-f64-fixed (x (places i64)) -> str
+    (cond
+      ((numberp x) (cat (str x) "." (repeat "0" places)))
+      ((not (f64p x)) (error "str/fmt-f64: expected an exact integer or f64"))
+      ((not (f64= x x)) "nan")
+      ((f64= x (f64 "inf")) "inf")
+      ((f64= x (f64 "-inf")) "-inf")
+      (t
+       (let* ((neg (f64< x 0.0))
+              (av (if neg (f64- 0.0 x) x))
+              (ipart (f64-int-part av 1))
+              (fr (if (f64< av 4611686018427387904.0)
+                    (frac-bits (f64- av (f64 ipart)) 0 1)
+                    (cons 0 1)))
+              (body (fixed-digits ipart (car fr) (cdr fr) places)))
+         (if (and neg (not (equal body (cat "0." (repeat "0" places)))))
+           (cat "-" body)
+           body)))))
+
+  ;; Formats an exact integer or f64 with exactly 1 decimal place (see fmt-f64-fixed: exact, no exponent form).
+  (def fmt-f64-1 (x) -> str
+    (fmt-f64-fixed x 1))
+
+  ;; Formats an exact integer or f64 with exactly 2 decimal places (see fmt-f64-fixed: exact, no exponent form).
+  (def fmt-f64-2 (x) -> str
+    (fmt-f64-fixed x 2))
+
+  ;; Rounds a nonnegative duration in nanoseconds to tenths of a millisecond, then applies its sign.
+  (def- fmt-ms-magnitude (ns (neg bool)) -> str
+    (let* ((tenths (/ (+ ns 50000) 100000))
+           (whole (/ tenths 10))
+           (frac (mod tenths 10)))
+      (cat (if (and neg (> tenths 0)) "-" "") (str whole) "." (str frac))))
+
+  ;; Formats nanoseconds as milliseconds with one decimal, rounding exact ties away from zero.
+  (def fmt-ms-from-ns (ns) -> str
+    (if (f64p ns)
+      (let ((d (f64- ns ns)))
+        (if (f64= d d)
+          (let* ((neg (f64< ns 0.0))
+                 (magnitude (if neg (f64- 0.0 ns) ns)))
+            ;; The half-tenth boundaries lie at whole nanoseconds; dropping fractional ns cannot cross one.
+            (fmt-ms-magnitude (f64-int-part magnitude 1) neg))
+          (fmt-f64-1 ns)))
+      (let ((neg (< ns 0)))
+        (fmt-ms-magnitude (if neg (- 0 ns) ns) neg))))
+
+  ;; Converts any cell value to string for table rendering.
+  (def- cell-str (c) -> str
+    (if (stringp c) c (str c)))
+
+  ;; Updates running per-column max widths from a single row, extending when the row has more columns.
+  (def- update-widths-row ((row CellRow) (widths WidthList) (acc WidthList)) -> WidthList
+    (cond
+      ((and (null row) (null widths)) (reverse acc))
+      ((null row) (rev-append acc widths))
+      ((null widths)
+       (update-widths-row (cdr row) nil (cons (len (cell-str (car row))) acc)))
+      (t
+       (let* ((cw (len (cell-str (car row))))
+              (w (car widths))
+              (mw (if (fx> cw w) cw w)))
+         (update-widths-row (cdr row) (cdr widths) (cons mw acc))))))
+
+  ;; Computes per-column maximum byte widths across a list of rows.
+  (def- compute-widths ((rows CellRows) (widths WidthList)) -> WidthList
+    (if (null rows)
+      widths
+      (compute-widths (cdr rows) (update-widths-row (car rows) widths nil))))
+
+  ;; Formats one table row with right-padded cells separated by two spaces, omitting trailing spaces on the last cell.
+  (def- fmt-table-row ((row CellRow) (widths WidthList) (acc StrList)) -> str
+    (cond
+      ((null widths) (string-join (reverse acc) "  "))
+      ((null (cdr widths))
+       (let ((c (cell-str (list-head-or row ""))))
+         (string-join (reverse (cons c acc)) "  ")))
+      (t
+       (let* ((c (cell-str (list-head-or row "")))
+              (rem-row (if (null row) nil (cdr row))))
+         (fmt-table-row rem-row (cdr widths) (cons (pad-right c (car widths) " ") acc))))))
+
+  ;; Builds the ASCII dashed separator line matching each column's width.
+  (def- fmt-table-sep ((widths WidthList) (acc StrList)) -> str
+    (if (null widths)
+      (string-join (reverse acc) "  ")
+      (fmt-table-sep (cdr widths) (cons (repeat "-" (car widths)) acc))))
+
+  ;; Finds one past the last non-space byte of s (only ASCII 0x20 is trimmed).
+  (def- rtrim-space-idx ((s str) (hi i64)) -> i64
+    (if (and (fx> hi 0) (fx= (byte s (fx- hi 1)) 32))
+      (rtrim-space-idx s (fx- hi 1))
+      hi))
+
+  ;; Removes trailing alignment spaces from a rendered table line but preserves its interior columns.
+  (def- trim-table-line ((line str)) -> str
+    (let* ((n (len line))
+           (hi (rtrim-space-idx line n)))
+      (if (fx= hi n) line (sub line 0 hi))))
+
+  ;; Formats one table row and drops trailing spaces, so ragged rows and empty last cells end cleanly.
+  (def- fmt-table-line ((row CellRow) (widths WidthList)) -> str
+    (trim-table-line (fmt-table-row row widths nil)))
+
+  ;; Formats every data row in rows against computed column widths.
+  (def- fmt-table-rows ((rows CellRows) (widths WidthList) (acc StrList)) -> StrList
+    (if (null rows)
+      (reverse acc)
+      (fmt-table-rows (cdr rows) widths (cons (fmt-table-line (car rows) widths) acc))))
+
+  ;; Formats headers and rows into an aligned ASCII table with a dashed separator under headers; no line ends in
+  ;; spaces, even for ragged rows.
+  (def fmt-table ((headers CellRow) (rows CellRows)) -> str
+    (if (and (null headers) (null rows))
+      ""
+      (let* ((all-rows (if (null headers) rows (cons headers rows)))
+             (widths (compute-widths all-rows nil))
+             (body-lines (fmt-table-rows rows widths nil)))
+        (if (null headers)
+          (string-join body-lines "\n")
+          (string-join (cons (fmt-table-line headers widths)
+                             (cons (trim-table-line (fmt-table-sep widths nil)) body-lines))
+                       "\n")))))
+
+  ;; ---- Strict integer parsing ----
+
+  ;; Parses an unsigned base-10 integer (ASCII digits only, supports BigInt up to 4300 digits so the quadratic
+  ;; BigInt conversion stays bounded), returning nil on invalid or over-long input.
+  (def parse-uint (s)
+    (if (and (stringp s) (fx<= (len s) 4300) (digits-p s))
+      (string-to-number s)
+      nil))
+
+  ;; Parses a strictly positive base-10 integer (>= 1, supports BigInt), returning nil on zero or invalid input.
+  (def parse-pos-int (s)
+    (let ((v (parse-uint s)))
+      (if (and v (>= v 1)) v nil)))
+
+  ;; Parses a base-10 integer with optional leading '-' and ASCII digits only (BigInt up to 4300 digits), returning
+  ;; nil if invalid or over-long.
+  (def parse-int-strict (s)
+    (if (not (stringp s))
+      nil
+      (let ((n (len s)))
+        (cond
+          ((fx= n 0) nil)
+          ((fx> n 4301) nil)
+          ((and (fx= n 4301) (not (fx= (byte s 0) 45))) nil)
+          ((fx= (byte s 0) 45)
+           (if (and (fx> n 1) (digits-loop s 1 n))
+             (string-to-number s)
+             nil))
+          ((digits-loop s 0 n) (string-to-number s))
+          (t nil)))))
+
+  ;; ---- O(n log n) tail-recursive bottom-up merge sort & stats ----
+
+  ;; Shared compile-time total order: cmp returns a negative, zero, or positive i64, so one generic
+  ;; merge sort serves every ordered element type with no runtime dispatch.
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+
+  ;; Compares two strings bytewise from offset i, ordering a prefix ahead of every string extending it.
+  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((fx>= i na) (if (fx>= i nb) 0 -1))
+      ((fx>= i nb) 1)
+      (t
+       (let ((ba (byte a i))
+             (bb (byte b i)))
+         (cond
+           ((fx< ba bb) -1)
+           ((fx> ba bb) 1)
+           (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
+
+  ;; Ascending UTF-8 bytewise order over strings.
+  (impl (Ord str)
+    (def cmp ((x str) (y str)) -> i64 (str-cmp-loop x y 0 (len x) (len y))))
+
+  ;; Ascending numeric order over fixnums, the monomorphization `sort-ord` picks for a `(list i64)`.
+  (impl (Ord i64)
+    (def cmp ((x i64) (y i64)) -> i64
+      (cond
+        ((< x y) -1)
+        ((> x y) 1)
+        (t 0))))
+
+  ;; Ascending exact order over every integer, fixnum or BigInt, so one engine sorts unbounded magnitudes.
+  (impl (Ord int)
+    (def cmp ((x int) (y int)) -> i64
+      (cond
+        ((< x y) -1)
+        ((> x y) 1)
+        (t 0))))
+
+  ;; Total preorder over f64 that keeps IEEE order and places every NaN after +inf.
+  (impl (Ord f64)
+    (def cmp ((x f64) (y f64)) -> i64
+      (cond
+        ((not (f64= x x)) (if (f64= y y) 1 0))
+        ((not (f64= y y)) -1)
+        ((f64< x y) -1)
+        ((f64> x y) 1)
+        (t 0))))
+
+  ;; Multi-parameter conversion trait whose target type b resolves from expected context.
+  (trait (Convert a b)
+    (convert ((x a)) -> b))
+
+  ;; Converts a fixnum to its decimal string representation.
+  (impl (Convert i64 str)
+    (def convert ((x i64)) -> str (number-to-string x)))
+
+  ;; Converts any exact integer (fixnum or BigInt) to its decimal string representation.
+  (impl (Convert int str)
+    (def convert ((x int)) -> str (str x)))
+
+  ;; Converts an IEEE-754 f64 to its shortest decimal string representation.
+  (impl (Convert f64 str)
+    (def convert ((x f64)) -> str (f64->str x)))
+
+  ;; Converts a symbol to its print name string.
+  (impl (Convert sym str)
+    (def convert ((x sym)) -> str (str x)))
+
+  ;; Pushes up to n leading elements onto the reversed output when one side of a bounded merge runs out.
+  (def- (push-run a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (fx<= n 0) (null xs))
+      acc
+      (push-run (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Skips n elements to position a scan on the next bottom-up run boundary without copying.
+  (def- (drop-run a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (drop-run (cdr xs) (fx- n 1))))
+
+  ;; Merges two adjacent runs of at most nx and ny elements, taking the left element on ties to stay stable.
+  (def- (merge-run (a Ord)) ((xs (list a)) (ys (list a)) (nx i64) (ny i64) (acc (list a))) -> (list a)
+    (cond
+      ((or (fx<= nx 0) (null xs)) (push-run ys ny acc))
+      ((or (fx<= ny 0) (null ys)) (push-run xs nx acc))
+      ((fx<= (cmp (car xs) (car ys)) 0) (merge-run (cdr xs) ys (fx- nx 1) ny (cons (car xs) acc)))
+      (t (merge-run xs (cdr ys) nx (fx- ny 1) (cons (car ys) acc)))))
+
+  ;; Runs one bottom-up pass merging adjacent width-w runs, leaving the pass output reversed in acc.
+  (def- (merge-pass (a Ord)) ((xs (list a)) (w i64) (acc (list a))) -> (list a)
+    (if (null xs)
+      acc
+      (let ((ys (drop-run xs w)))
+        (merge-pass (drop-run ys w) w (merge-run xs ys w w acc)))))
+
+  ;; Doubles the run width until one run spans the list, undoing each pass reversal as it goes.
+  (def- (merge-rounds (a Ord)) ((xs (list a)) (w i64) (n i64)) -> (list a)
+    (if (fx>= w n)
+      xs
+      (merge-rounds (rev-append (merge-pass xs w nil) nil) (fx* w 2) n)))
+
+  ;; Stably sorts any Ord list in ascending order in O(n log n) time and O(1) stack, monomorphized per type.
+  (def (sort-ord (a Ord)) ((xs (list a))) -> (list a)
+    (merge-rounds xs 1 (length xs)))
+
+  ;; Stably sorts a list of strings in ascending bytewise order in O(n log n) time and O(1) stack.
+  (def sort-strings ((xs StrList)) -> StrList
+    (sort-ord xs))
+
+  ;; Stably sorts a list of exact integers (fixnums or BigInts) in ascending order in O(n log n) time and O(1) stack.
+  (def sort-ints ((xs IntList)) -> IntList
+    (sort-ord xs))
+
+  ;; Fixnum-preserving entry to the same engine, returning `(list i64)` where `sort-ints` would widen to
+  ;; `(list int)`. Separately compiled units must call this instead of `sort-ord`, which monomorphizes
+  ;; per type and so leaves no linkable symbol in a standalone `str` unit.
+  (def sort-i64s ((xs (list i64))) -> (list i64)
+    (sort-ord xs))
+
+  ;; Stably sorts a list of f64 values in ascending order (placing NaNs last) in O(n log n) time and O(1) stack.
+  (def sort-f64s ((xs F64List)) -> F64List
+    (sort-ord xs))
+
+  ;; Deduplicates consecutive equal elements in a sorted list while preserving order.
+  (def- (uniq-sorted-loop a) ((xs (list a)) (prev a) (acc (list a))) -> (list a)
+    (if (null xs)
+      (reverse acc)
+      (let ((cur (car xs)))
+        (if (equal cur prev)
+          (uniq-sorted-loop (cdr xs) prev acc)
+          (uniq-sorted-loop (cdr xs) cur (cons cur acc))))))
+
+  ;; Removes consecutive duplicate elements (by equal) from an already-sorted list.
+  (def (uniq-sorted a) ((xs (list a))) -> (list a)
+    (if (null xs)
+      nil
+      (uniq-sorted-loop (cdr xs) (car xs) (list (car xs)))))
+
+  ;; Scans xs to find the minimum exact integer against running best.
+  (def- min-i64-loop ((xs IntList) (best int)) -> int
+    (if (null xs)
+      best
+      (let ((v (car xs)))
+        (min-i64-loop (cdr xs) (if (< v best) v best)))))
+
+  ;; Returns the minimum exact integer in xs, or nil if xs is empty.
+  (def min-i64 ((xs IntList))
+    (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
+
+  ;; Scans xs to find the maximum exact integer against running best.
+  (def- max-i64-loop ((xs IntList) (best int)) -> int
+    (if (null xs)
+      best
+      (let ((v (car xs)))
+        (max-i64-loop (cdr xs) (if (> v best) v best)))))
+
+  ;; Returns the maximum exact integer in xs, or nil if xs is empty.
+  (def max-i64 ((xs IntList))
+    (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
+
+  ;; Computes the median of exact integers xs (floored average of two middle values for even length), or nil if empty.
+  (def median-i64 ((xs IntList))
+    (if (null xs)
+      nil
+      (let* ((sorted (sort-ints xs))
+             (n (length sorted))
+             (mid (fxshr n 1)))
+        (if (fx= (fxand n 1) 1)
+          (nth mid sorted)
+          (/ (+ (nth (fx- mid 1) sorted) (nth mid sorted)) 2)))))
+
+  ;; Scans xs to find the minimum f64, propagating NaN if encountered.
+  (def- min-f64-loop ((xs F64List) (best f64)) -> f64
+    (cond
+      ((null xs) best)
+      ((not (f64= best best)) best)
+      (t
+       (let ((v (car xs)))
+         (cond
+           ((not (f64= v v)) v)
+           ((f64< v best) (min-f64-loop (cdr xs) v))
+           (t (min-f64-loop (cdr xs) best)))))))
+
+  ;; Returns the minimum f64 in xs (propagating NaN), or nil if xs is empty.
+  (def min-f64 ((xs F64List)) -> (? f64)
+    (if (null xs) nil (min-f64-loop (cdr xs) (car xs))))
+
+  ;; Scans xs to find the maximum f64, propagating NaN if encountered.
+  (def- max-f64-loop ((xs F64List) (best f64)) -> f64
+    (cond
+      ((null xs) best)
+      ((not (f64= best best)) best)
+      (t
+       (let ((v (car xs)))
+         (cond
+           ((not (f64= v v)) v)
+           ((f64> v best) (max-f64-loop (cdr xs) v))
+           (t (max-f64-loop (cdr xs) best)))))))
+
+  ;; Returns the maximum f64 in xs (propagating NaN), or nil if xs is empty.
+  (def max-f64 ((xs F64List)) -> (? f64)
+    (if (null xs) nil (max-f64-loop (cdr xs) (car xs))))
+
+  ;; Returns the last element of a non-empty list in O(n) time and O(1) stack.
+  (def- (list-last a) ((xs (list a))) -> a
+    (if (null (cdr xs)) (car xs) (list-last (cdr xs))))
+
+  ;; Computes the median f64 of xs (propagating NaN if present), or nil if xs is empty.
+  (def median-f64 ((xs F64List)) -> (? f64)
+    (if (null xs)
+      nil
+      (let* ((sorted (sort-f64s xs))
+             (last-v (list-last sorted)))
+        (if (not (f64= last-v last-v))
+          last-v
+          (let* ((n (length sorted))
+                 (mid (fxshr n 1)))
+            (if (fx= (fxand n 1) 1)
+              (nth mid sorted)
+              (let ((a (nth (fx- mid 1) sorted))
+                    (b (nth mid sorted)))
+                (if (and (f64< a 1.0e+300) (f64> a -1.0e+300)
+                         (f64< b 1.0e+300) (f64> b -1.0e+300))
+                  (f64/ (f64+ a b) 2.0)
+                  (f64+ (f64/ a 2.0) (f64/ b 2.0))))))))))
+
+  ;; ---- Hex encoding & decoding ----
+
+  ;; Byte code of the lowercase ASCII hex digit for a 4-bit nibble (0..15).
+  (def- hex-nibble-code ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Writes the 2-character lowercase hex pair of every byte in s[i..n) into out, sized exactly by the caller
+  ;; (two one-byte strings and list cells per input byte held 776 MB live for 8 MB).
+  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (bytes-to-hex-loop s (fx+ i 1) n
+                           (strbuf-push-byte! (strbuf-push-byte! out (hex-nibble-code (fxand (fxshr b 4) 15)))
+                                              (hex-nibble-code (fxand b 15)))))))
+
+  ;; Encodes an arbitrary byte string (such as a sha256 digest) as lowercase hexadecimal.
+  (def bytes-to-hex ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((fx> (fx* 2 n) (max-str-bytes)) (str-limit-error))
+        (t (bytes-to-hex-loop s 0 n (strbuf-new (fx* 2 n)))))))
+
+  ;; Decodes one ASCII hex character byte to 0..15, or -1 if invalid.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Decodes consecutive hex character pairs in s[i..n) into out (one byte per pair), returning nil on any invalid digit.
+  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (? str)
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((hi (hex-val (byte s i)))
+            (lo (hex-val (byte s (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          nil
+          (hex-to-bytes-loop s (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl hi 4) lo)))))))
+
+  ;; True when every byte of s[i..n) is an ASCII hex digit, so an oversized decode fails exactly as it used to.
+  (def- all-hex? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (hex-val (byte s i)) 0) (all-hex? s (fx+ i 1) n))))
+
+  ;; Decodes an even-length hexadecimal string (upper or lower case) to raw bytes, returning nil on invalid input.
+  (def hex-to-bytes (s)
+    (if (not (stringp s))
+      nil
+      (let ((n (len s)))
+        (cond
+          ((fx= (fxand n 1) 1) nil)
+          ((fx= n 0) "")
+          ((fx> (fxshr n 1) (max-str-bytes)) (if (all-hex? s 0 n) (str-limit-error) nil))
+          (t (hex-to-bytes-loop s 0 n (strbuf-new (fxshr n 1)))))))))

@@ -1,0 +1,121 @@
+#!/usr/bin/env alien-run
+;;; Usage: ./bench/ecc_qr/run.aln <scratch-parent> <C-source-dir> <cpu> [rounds] [RS-blocks]
+;;; Optional dependencies and pinned versions are in README.md. Run from the repo root.
+(import sh :as sh)
+(import str :as s)
+
+;; Associates an external executable with its fixed command prefix.
+(struct Arm (name str) (argv (list str)))
+
+;; Uses unwrapped system runners by default and fails before benchmarking absent tools.
+(def- require-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((path (cat "/usr/bin/" name)))
+    (if (sh/exec-p path) path
+      (let ((p (sh/which name)))
+        (if (null p) (error (cat "[SKIP] ecc_qr: " name " not found")) p)))))
+
+;; Alien is special: use the current worktree's freshly built compiler.
+(def- alien-bin () -> str (!fs-ro !exec)
+  (if (sh/exec-p "build/alien") "build/alien"
+    (let ((p (sh/which "alien"))) (if (null p) (error "[SKIP] ecc_qr: alien not found") p))))
+
+;; Runs a bounded command, refusing to print any timings from an unsuccessful arm.
+(def- step ((dir str) (env (list (pair str (? str)))) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir dir env argv "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat "ecc_qr command failed: " (str argv) "\n" (at r 1) "\n" (at r 2))))))
+
+;; Verifies each output against a reference corpus file, not merely against another arm's status.
+(def- verify ((sha str) (root str) (prefix str) (names (list (pair str str)))) -> str !exec
+  (if (null names) ""
+    (let* ((x (car names)) (want (sub (step "." nil (list sha (cat root "/" (cdr x)))) 0 64))
+           (got (sub (step "." nil (list sha (cat prefix "." (car x)))) 0 64)))
+      (if (equal want got) (cat " " got (verify sha root prefix (cdr names)))
+        (error (cat "SHA-256 mismatch in " prefix "." (car x) ": " got " != " want))))))
+
+;; Output names pair each operation with its independently generated expected bytes.
+(def- references () -> (list (pair str str))
+  (list (cons "rs.enc" "rs.clean") (cons "rs.dec" "rs.msg") (cons "qr.enc" "qr.clean") (cons "qr.dec" "qr.msg")))
+
+;; Pins every arm to exactly the same logical CPU and verifies before publishing its sample.
+(def- sample ((a Arm) (root str) (cpu str) (round i64) (blocks str) (sha str) (pin str) (timeout str)) -> bool (!io !exec)
+  (let* ((name (arm-name a)) (out (cat root "/" name))
+         (args (if (equal name "alien") (list "--call" "main" "--args" (str (list root out blocks))) (list root out blocks)))
+         (ms (step "." (list (cons "GOMAXPROCS" "1"))
+                   (append (list timeout "--kill-after=5" "600" pin "-c" cpu) (append (arm-argv a) args))))
+         (hashes (verify sha root out (references)))
+         (text (if (and (fx>= (len ms) 2) (fx= (byte ms 0) 34)) (sub ms 1 (fx- (len ms) 1)) ms)))
+    (print (cat (str round) " " name " " text " SHA256" hashes))
+    t))
+
+;; Runs all contenders sequentially in the current round's order.
+(def- samples ((arms (list Arm)) (root str) (cpu str) (i i64) (blocks str) (sha str) (pin str) (timeout str)) -> bool (!io !exec)
+  (or (null arms)
+      (and (sample (car arms) root cpu i blocks sha pin timeout)
+           (samples (cdr arms) root cpu i blocks sha pin timeout))))
+
+;; Cycles starting order between rounds and records load around every pass.
+(def- rounds ((arms (list Arm)) (root str) (cpu str) (i i64) (n i64) (blocks str) (sha str) (pin str) (timeout str) (uptime str)) -> bool (!io !exec)
+  (if (fx> i n) t
+    (progn
+      (print (cat "uptime before round " (str i) ": " (step "." nil (list uptime))))
+      (samples arms root cpu i blocks sha pin timeout)
+      (print (cat "uptime after round " (str i) ": " (step "." nil (list uptime))))
+      (rounds (append (cdr arms) (list (car arms))) root cpu (fx+ i 1) n blocks sha pin timeout uptime))))
+
+;; Builds references in the private run directory; sanitizer instrumentation covers the C dependencies too.
+(def- build-c ((root str) (src str) (cc str) (sancc str)) -> bool !exec
+  (let* ((paths (list "init_rs_char.c" "encode_rs_char.c" "decode_rs_char.c" "qrcodegen.c" "decode.c" "version_db.c"))
+         (argv (append (list "-I" src "bench/ecc_qr/baseline.c") (c-paths src paths))))
+    (step "." nil (append (list cc "-O3" "-march=native" "-o" (cat root "/c-arm")) argv))
+    (step "." nil (append (list sancc "-O1" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined,leak"
+                          "-fno-sanitize-recover=all" "-no-pie" "-o" (cat root "/c-san")) argv))
+    t))
+
+;; Uses only the six pinned C dependency paths, never wildcarding caller-supplied contents.
+(def- c-paths ((root str) (files (list str))) -> (list str)
+  (if (null files) nil (cons (sh/path-join root (car files)) (c-paths root (cdr files)))))
+
+;; Preflights dependencies and executes the locally controlled, five-language comparison.
+(def- run ((root str) (src str) (cpu str) (n i64) (blocks str)) -> bool (!io !fs-ro !exec)
+  (let* ((pin (require-tool "taskset")) (sha (require-tool "sha256sum")) (up (require-tool "uptime"))
+         (timeout (require-tool "timeout")) (cc (require-tool "gcc")) (go (require-tool "go"))
+         (node (require-tool "node")) (python (require-tool "python3")) (alien (alien-bin))
+         (san (sh/getenv "ECCQR_SAN_CC")) (sancc (if (or (null san) (equal san "")) cc san))
+         (c (cat root "/c-arm")) (g (cat root "/go-arm")) (a (cat root "/alien-arm")))
+    (step "." nil (list pin "-c" cpu up))
+    (step "." nil (list node "-e" "if (require('qrcode/package.json').version !== '1.5.4' || require('@zxing/library/package.json').version !== '0.21.3') process.exit(1)"))
+    (step "." nil (list python "-c" "from importlib.metadata import version; assert version('reedsolo') == '1.7.0' and version('qrcode') == '8.2'"))
+    (build-c root src cc sancc)
+    (step "bench/ecc_qr" (list (cons "GOMAXPROCS" "4") (cons "CGO_ENABLED" "0") (cons "GOTOOLCHAIN" "local"))
+          (list go "build" "-mod=readonly" "-p" "4" "-trimpath" "-o" g "baseline.go"))
+    (step "." nil (list alien "--lib-dir" "lib" "--caps" "io,fs" "--strict-types" "-O2" "--file" "bench/ecc_qr/alien_arm.aln" "--bin" a))
+    (step "." nil (list c root "prepare" blocks))
+    (step "." (list (cons "ASAN_OPTIONS" "detect_leaks=1:hard_rss_limit_mb=768") (cons "UBSAN_OPTIONS" "halt_on_error=1"))
+          (list timeout "120" (cat root "/c-san") root (cat root "/san") blocks))
+    (verify sha root (cat root "/san") (references))
+    (print "C ASan+UBSan+LSan: pass")
+    (print (cat "scratch=" root " cpu=" cpu " RS_blocks=" blocks " QR_symbols=200"))
+    (print "round arm rs-encode-ns rs-decode-ns qr-encode-ns qr-decode-ns SHA256 (same order)")
+    (rounds (list (make-arm "alien" (list a)) (make-arm "c" (list c)) (make-arm "go" (list g))
+                  (make-arm "node" (list node "bench/ecc_qr/baseline.cjs"))
+                  (make-arm "python" (list python "bench/ecc_qr/baseline.py")))
+            root cpu 1 n blocks sha pin timeout up)))
+
+;; Accepts only decimal values in a small positive range for repeat and block counts.
+(def- positive ((text str) (max i64)) -> i64
+  (let ((n (s/parse-uint text)))
+    (if (and (not (null n)) (fx> n 0) (fx<= n max)) n 0)))
+
+;; Uses a fresh subdirectory under the caller's scratch parent; never overwrites arbitrary files.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (or (fx< (len args) 3) (fx> (len args) 5))
+      (progn (print "usage: ./bench/ecc_qr/run.aln <scratch-parent> <C-source-dir> <cpu> [rounds] [RS-blocks]") 2)
+      (let* ((parent (sh/realpath-existing (nth 0 args))) (src (sh/realpath-existing (nth 1 args)))
+             (repeat (if (fx>= (len args) 4) (positive (nth 3 args) 20) 2))
+             (blocks (if (fx= (len args) 5) (positive (nth 4 args) 47022) 47022)))
+        (if (or (null parent) (null src) (fx= repeat 0) (fx= blocks 0))
+          (progn (print "ecc_qr: invalid directory, round count, or block count") 2)
+          (let ((root (step "." nil (list (require-tool "mktemp") "-d" "--" (cat parent "/eccqr.XXXXXX")))))
+            (if (run root src (nth 2 args) repeat (str blocks)) 0 1)))))))

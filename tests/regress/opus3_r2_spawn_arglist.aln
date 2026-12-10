@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-3 R2 (Lead #2): compiled `spawn` accepted a non-list or improper argument list, returned a pid, and the actor
+;; then died silently applying it, while alien-eval raised an error. rt_b_spawn now checks the list up front;
+;; every mode reports the improper tail's type like apply does.
+;; Hides a value's static type so the runtime checks run.
+(def hide ((x any)) -> any x)
+;; Actor body: reports x back to the parent.
+(def worker (parent x) !actors (send parent (list 'got x)))
+;; Returns the error message of a failed xa-try, or the value of a successful one.
+(def msg (r) (if (eq (at r 0) 'err) (at r 1) (list 'ok (at r 1))))
+(def main () (!actors !try !dyn)
+  (list
+    (msg (xa-try (lambda () (spawn worker (hide 5)))))
+    (msg (xa-try (lambda () (spawn worker (hide (vec (self) 1))))))
+    (msg (xa-try (lambda () (spawn worker (hide (cons (self) 2))))))
+    (msg (xa-try (lambda () (spawn worker (hide (cons (self) (cons 1 "s")))))))
+    (msg (xa-try (lambda () (spawn worker (hide "ab")))))
+    (msg (xa-try (lambda () (funcall (hide spawn) worker (hide 'q)))))
+    (msg (xa-try (lambda () (spawn (hide 5) (hide 6)))))
+    (msg (xa-try (lambda () (let ((p (spawn worker (list (self) 3)))) (recv)))))
+    (msg (xa-try (lambda () (let ((p (apply spawn (list worker (list (self) 4))))) (recv)))))))

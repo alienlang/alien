@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 round-2 review (Neon e2cdf750) #2: a trait method parameter may not be named `result` either.
+(trait (Pos a) (bump ((result a)) -> i64 (ensures (>= result 50))))
+(impl (Pos i64) (def bump ((result i64)) -> i64 (- result 100)))
+(def main () -> i64 (bump 50))

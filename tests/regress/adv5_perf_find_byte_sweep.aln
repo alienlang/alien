@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; bytes-find-byte word-at-a-time scanner sweep (perf/toolchain-round review): lengths 0..33, 63..65, 4095..4097 x starts -1..len+2 x
+;; targets incl. NUL/0x80/0xFF/out-of-range bytes; hits in the last partial word. Hash must match on every backend (AIR modes run too).
+(def fill (n i acc)
+  (if (>= i n) acc
+    (fill n (+ i 1) (cat acc (bytes-byte (if (= (mod i 7) 3) 128 (if (= (mod i 11) 5) 0 (if (= (mod i 13) 6) 255 97))))))))
+(def sweep (s st bs h)
+  (if (null bs) h
+    (sweep s st (cdr bs) (mod (+ (* h 31) (+ 9 (bytes-find-byte s st (car bs)))) 1000000007))))
+(def sweepst (s n st h)
+  (if (> st (+ n 2)) h
+    (sweepst s n (+ st 1) (sweep s st (list 0 97 128 255 1 127 254 129 98 -1 256 353) h))))
+(def lens (ns h)
+  (if (null ns) h
+    (lens (cdr ns) (sweepst (fill (car ns) 0 "") (car ns) -1 (+ h (car ns))))))
+(def main () (lens (list 0 1 2 3 7 8 9 15 16 17 18 19 20 23 24 25 31 32 33 63 64 65 4095 4096 4097) 1))

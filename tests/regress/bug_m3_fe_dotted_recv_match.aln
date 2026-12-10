@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Dotted recv-match forms must fail with a syntax error instead of crashing xa-mac-parse-recv-raw.
+(def main () (recv-match . 1))

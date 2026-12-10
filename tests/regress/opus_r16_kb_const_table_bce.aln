@@ -1,0 +1,113 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; AIR-L known-bits bounds-check elision on constant string tables: masked indices strictly inside a table read
+;; without checks, while an index or 32-bit read that can reach len - width + 1 (or the 16-byte table's length), a
+;; negative masked index (Python-style, served by the generic path), a non-string base and a non-fixnum index still
+;; take their checked paths and trap or answer exactly as before.
+
+;; 16-byte hex digit table.
+(def- t16 () -> str "0123456789abcdef")
+
+;; 128-byte table.
+(def- t128 () -> str "NUbipw3+-:AHOVcjry5#=;BIQXelsz6!@.DKRYfmu18%^<ELTahov29&~|GNUbipx4/-:AHOWdkry5#=,CJQXels07$@.DKRZgnu18%^>FMTahov3+*~|GNUcjqx4/-:")
+
+;; 256-byte table.
+(def- t256 () -> str "ahov29&_|GNUbipw4/-:AHOVdkry5#=;CJQXelsz7$@.DKRYgnu18%^<FMTahov2+*~|GNUbjqx4/-:AIPWdkry5!?,CJQXemt07$@.DLSZgnu18&_>FMTahpw3+*~|GOVcjqx4/=;BIPWdksz6!?,CJRYfmt07$^<ELSZgnv29&_>FMUbipw3+*:AHOVcjqy5#=;BIPXelsz6!?.DKRYfmt18%^<ELSahov29&_|GNUbipw4/-:AHOVdkry5#=;")
+
+;; 4096-byte table.
+(def- t4096 () -> str "nu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%_>FMTahow3+*~|GNVcjqx4/-;BIPWdkrz6!?,CJQYfmt07$@<ELSZgnu29&_>FMTbipw3+*~AHOVcjqx5#=;BIPWelsz6!?,DKRYfmt08%^<ELSZhov29&_>GNUbipw3/-:AHOVckry5#=;BJQXelsz6$@.DKRYfnu18%^<EMTahov29*~|GNUbiqx4/-:AHPWdkry5#?,CJQXelt07$@.DKSZgnu18%")
+
+;; Case 0: in-range nibble.
+(def- k0 ((x i64)) -> i64 (byte (t16) (fxand x 15)))
+
+;; Case 1: in-range 7-bit.
+(def- k1 ((x i64)) -> i64 (byte (t128) (fxand x 127)))
+
+;; Case 2: in-range byte of a shifted field.
+(def- k2 ((x i64)) -> i64 (byte (t256) (fxand (fxshr x 8) 255)))
+
+;; Case 3: in-range 12-bit.
+(def- k3 ((x i64)) -> i64 (byte (t4096) (fxand x 4095)))
+
+;; Case 4: in-range field of an and-then-shift.
+(def- k4 ((x i64)) -> i64 (byte (t128) (fxshr (fxand x 4095) 5)))
+
+;; Case 5: in-range sum of two masked parts.
+(def- k5 ((x i64)) -> i64 (byte (t256) (fxor (fxshl (fxand x 15) 4) (fxand (fxshr x 20) 15))))
+
+;; Case 6: u32 at exactly len - width (252 of 256).
+(def- k6 ((x i64)) -> i64 (bytes-u32-at (t256) (fxshl (fxand x 63) 2)))
+
+;; Case 7: u32 at exactly len - width (4092 of 4096).
+(def- k7 ((x i64)) -> i64 (bytes-u32-at (t4096) (fxshl (fxand (fxshr x 3) 1023) 2)))
+
+;; Case 8: second byte of a 2-byte digit pair.
+(def- k8 ((x i64)) -> i64 (byte (t4096) (fx+ (fxshl (fxshr (fxand x 65535) 5) 1) 1)))
+
+;; Case 9: u32 that can reach len - width + 1 (253 of 256).
+(def- k9 ((x i64)) -> i64 (bytes-u32-at (t256) (fxand x 253)))
+
+;; Case 10: index that can reach the length (16 of 16).
+(def- k10 ((x i64)) -> i64 (byte (t16) (fxand x 16)))
+
+;; Case 11: index one past a masked range (1..16 of 16).
+(def- k11 ((x i64)) -> i64 (byte (t16) (fx+ (fxand x 15) 1)))
+
+;; Case 12: negative index from an arithmetic shift.
+(def- k12 ((x i64)) -> i64 (byte (t16) (fxshr x 60)))
+
+;; Case 13: negative index range -16..-1.
+(def- k13 ((x i64)) -> i64 (byte (t16) (fx- (fxand x 15) 16)))
+
+;; Case 14: too negative index -17..-2.
+(def- k14 ((x i64)) -> i64 (byte (t16) (fx- (fxand x 15) 17)))
+
+;; Case 15: mask with the sign bit set.
+(def- k15 ((x i64)) -> i64 (byte (t4096) (fxand x -1152921504606842881)))
+
+;; Returns the base for a non-string probe: a string, a vector or a fixnum, chosen at run time.
+(def- pick ((k i64)) (cond ((fx= k 0) (t16)) ((fx= k 1) (vec 1 2 3 4)) (t 42)))
+
+;; A masked read through a base that is not always a string.
+(def- kdyn ((k i64) (x i64)) -> i64 (byte (pick k) (fxand x 3)))
+
+;; A masked read with an index that is not always a fixnum.
+(def- kidx ((k i64)) -> i64 (byte (t16) (if (fx= k 0) 3 2.5)))
+
+;; Runs case c on x, mapping a raised error to -1.
+(def- probe ((c i64) (x i64)) -> i64 !try
+  (let ((r (xa-try (lambda ()
+             (case c
+               (0 (k0 x))
+               (1 (k1 x))
+               (2 (k2 x))
+               (3 (k3 x))
+               (4 (k4 x))
+               (5 (k5 x))
+               (6 (k6 x))
+               (7 (k7 x))
+               (8 (k8 x))
+               (9 (k9 x))
+               (10 (k10 x))
+               (11 (k11 x))
+               (12 (k12 x))
+               (13 (k13 x))
+               (14 (k14 x))
+               (15 (k15 x))
+               (16 (kdyn x 7))
+               (else (kidx x)))))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) -1)))
+
+;; Mixes one result into the running checksum.
+(def- mix ((acc i64) (r i64)) -> i64 (fxxor (fx* acc 1000003) (fx+ r 7)))
+
+;; Folds case c over the inputs xs.
+(def- run-xs ((c i64) (xs (list i64)) (acc i64)) -> i64 !try
+  (if (null xs) acc (run-xs c (cdr xs) (mix acc (probe c (car xs))))))
+
+;; Per-case checksums, joined.
+(def- run-cs ((c i64) (n i64) (xs (list i64)) (acc (list str))) -> str !try
+  (if (fx>= c n) (string-join (reverse acc) ",") (run-cs (fx+ c 1) n xs (cons (str (fxand (run-xs c xs 1) 65535)) acc))))
+
+;; Entry: per-case checksums (a trapped probe counts as -1), including the dynamic base and index probes.
+(def main () -> str !try
+  (run-cs 0 18 (list 0 1 2 3 7 15 16 17 31 63 127 128 252 253 254 255 256 4095 4096 65535 -1 -2 -16 -17 -256 1152921504606846975 -1152921504606846976 576460752303423488 5124095576030430 -4483583629026627) nil))

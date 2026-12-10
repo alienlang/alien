@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C: tuple counts and vector literal counts participate in transactional length solving.
+(def (drop1-len N) ((v (vec i64 (+ N 1)))) -> (vec i64 N)
+  (vec-make (- (len v) 1) 9))
+
+(def use-tup ((t3 (tuple i64 i64 i64))) -> (vec i64 2)
+  (drop1-len t3))
+
+(def main () -> i64
+  (let (((a (vec i64 2)) (use-tup (vec 10 20 30)))
+        ((b (vec i64 3)) (drop1-len (vec 1 2 3 4))))
+    (+ (len a) (len b))))

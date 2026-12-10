@@ -1,0 +1,255 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_a100_oss_frameworks.aln -- A100-80GB Alien-ML vs open-source GPU frameworks (OSS-GPU-BENCH)
+;;;
+;;; Orchestrates the matched Llama-3 1B / 3B / 8B head-to-head of Alien-ML against three upstream open-source GPU
+;;; stacks on one NVIDIA A100-SXM4-80GB, each on its strongest native path (see bench_a100_oss_frameworks.py):
+;;;   - JAX + XLA (jax.jit whole-step programs, cuDNN or XLA attention, BF16 and strict FP32), run under the default
+;;;     XLA flags and with Triton GEMM disabled; each cell keeps the faster configuration
+;;;   - ONNX Runtime CUDAExecutionProvider (GroupQueryAttention, IO binding, CUDA graphs, ORT_ENABLE_ALL)
+;;;   - upstream llama.cpp ggml-cuda (llama-bench / llama-batched-bench, flash attention, F16/BF16, Q8_0, Q4_0)
+;;;   - vLLM V1 engine (CUDA graphs, FlashAttention backend), BF16, when --py-vllm names its interpreter
+;;; Steps (--steps, comma separated, default parity,bench,merge):
+;;;   parity  PyTorch fixture dump -> Alien-ML parity -> PyTorch check -> JAX / ONNX Runtime / llama.cpp parity
+;;;           against Alien-ML's logits (cosine >= 0.9999 FP32, >= 0.999 BF16 / quantized)
+;;;   bench   --trials independent trials; each runs Alien-ML (KV depth --ctx-len) then every framework
+;;;   merge   scorecard JSON (medians / p95 / min / max over trials, 3% tie rule, losses listed, plus the
+;;;           profiled root causes from --diagnosis-json)
+;;; Every GPU step runs under `flock <--lock>` with only --gpu visible. The Alien-ML daemon comes from
+;;; $ALIEN_ML_RT / $ALIEN_ML_RT_BIN or rt-build-daemon (content-hash cached build of ext/ml).
+;;;
+;;; Run from repo root on the CUDA host:
+;;;   ./bench/ml/bench_a100_oss_frameworks.aln --work /scratch/oss --py-jax /scratch/venv/bin/python \
+;;;     --py-ort /scratch/venv_ort/bin/python --py-pt /scratch/venv_pt/bin/python --py-vllm /scratch/venv_vllm/bin/python \
+;;;     --llama-cpp /scratch/llama.cpp --llama-lib /scratch/cuda/lib64 --aln-lib /opt/cuda/lib \
+;;;     --gpu 1 --lock /tmp/gpu1.lock --out-json bench/ml/results_a100_oss_frameworks.json
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+
+;; Orchestrator settings parsed from the command line.
+(struct OssCfg
+  (work str)
+  (py-jax str)
+  (py-ort str)
+  (py-pt str)
+  (py-vllm str)
+  (llama str)
+  (llama-lib str)
+  (aln-lib str)
+  (gpu str)
+  (lock str)
+  (models str)
+  (ctx str)
+  (trials i64)
+  (out-json str)
+  (diag str)
+  (git-commit str)
+  (steps (list str)))
+
+;; Returns user arguments after "--" or the raw tail of sys-argv.
+(def- cli-args ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    (t (cli-args (cdr xs)))))
+
+;; Looks up a "--flag value" pair, returning dflt when absent.
+(def- cli-opt ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-opt (cdr args) flag dflt))))
+
+;; Builds the orchestrator configuration from argv.
+(def- parse-cfg ((args (list str))) -> OssCfg
+  (make-osscfg (cli-opt args "--work" "./oss_work")
+               (cli-opt args "--py-jax" "python3")
+               (cli-opt args "--py-ort" (cli-opt args "--py-jax" "python3"))
+               (cli-opt args "--py-pt" "python3")
+               (cli-opt args "--py-vllm" "")
+               (cli-opt args "--llama-cpp" "")
+               (cli-opt args "--llama-lib" "")
+               (cli-opt args "--aln-lib" "")
+               (cli-opt args "--gpu" "0")
+               (cli-opt args "--lock" "")
+               (cli-opt args "--models" "llama3_1b,llama3_3b,llama3_8b")
+               (cli-opt args "--ctx-len" "512")
+               (or (s/parse-int-strict (cli-opt args "--trials" "3")) 3)
+               (cli-opt args "--out-json" "bench/ml/results_a100_oss_frameworks.json")
+               (cli-opt args "--diagnosis-json" "")
+               (cli-opt args "--git-commit" "")
+               (s/split-str (cli-opt args "--steps" "parity,bench,merge") ",")))
+
+;; Resolves the Alien-ML daemon: $ALIEN_ML_RT, then $ALIEN_ML_RT_BIN, then a verified rt-build-daemon build.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT"))
+        (e2 (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp e1) (fx> (len e1) 0)) e1)
+      ((and (stringp e2) (fx> (len e2) 0)) e2)
+      (t (let ((r (rt/rt-build-daemon "." nil)))
+           (if (eq (car r) 'ok)
+             (cdr r)
+             (error (cat "[SKIP] bench_a100_oss_frameworks: cannot build alien-ml-rt: " (str (cdr r))))))))))
+
+;; True when the vLLM arm is enabled (--py-vllm given).
+(def- vllm-p ((c OssCfg)) -> bool
+  (fx> (len (osscfg-py-vllm c)) 0))
+
+;; Prefixes a command with the GPU lock (when set) and the single visible device.
+(def- gpu-wrap ((c OssCfg) (cmd str)) -> str
+  (let ((lk (osscfg-lock c)))
+    (cat (if (fx> (len lk) 0) (cat "flock " lk " ") "")
+         "env CUDA_VISIBLE_DEVICES=" (osscfg-gpu c) " " cmd)))
+
+;; Runs one shell step with output in <work>/logs/<name>.log; returns t on exit status 0.
+(def- run-step! ((c OssCfg) (name str) (cmd str)) -> bool (!io !exec)
+  (let* ((log (cat (osscfg-work c) "/logs/" name ".log"))
+         (t0 (sys-time-ns))
+         (r (sh/exec-cmd (list "sh" "-c" (cat cmd " > " log " 2>&1")) nil))
+         (secs (fx/ (fx- (sys-time-ns) t0) 1000000000))
+         (rc (at r 0)))
+    (print (cat "[STEP] " name " rc=" (str rc) " (" (str secs) " s) log=" log))
+    (fx= rc 0)))
+
+;; Runs a step and aborts the orchestration when it fails.
+(def- must-step! ((c OssCfg) (name str) (cmd str)) -> bool (!io !exec)
+  (if (run-step! c name cmd) t (error (cat "bench_a100_oss_frameworks: step failed: " name))))
+
+;; Path of a file under the work directory.
+(def- wpath ((c OssCfg) (rel str)) -> str
+  (cat (osscfg-work c) "/" rel))
+
+;; Python harness invocation prefix for one interpreter.
+(def- harness ((py str)) -> str
+  (cat py " bench/ml/bench_a100_oss_frameworks.py"))
+
+;; Command for the compiled Alien-ML bench binary with the daemon's cuBLAS library path. The benchmark models are
+;; inference deployments whose weights are never written after loading, so the daemon runs in its declared
+;; static-weight mode (ALIEN_ML_STATIC_WEIGHTS=1: FP32 prefill may keep K-major weight copies), for parity and timing.
+(def- aln-cmd ((c OssCfg) (rt-bin str) (tail str)) -> str
+  (let ((ll (osscfg-aln-lib c)))
+    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" ll " ") "") "env ALIEN_ML_STATIC_WEIGHTS=1 "
+                     (wpath c "bench_a100_aln") " --call main -- " tail " --rt " rt-bin))))
+
+;; Shared harness options for the llama.cpp modes (CUDA library path for its runtime).
+(def- llama-cmd ((c OssCfg) (tail str)) -> str
+  (let ((ll (osscfg-llama-lib c)))
+    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" ll " ") "")
+                     (harness (osscfg-py-jax c)) " --llama-cpp " (osscfg-llama c) " " tail))))
+
+;; Parity step: fixture dump, Alien-ML parity, PyTorch cross-check, then every framework vs Alien-ML.
+(def- step-parity! ((c OssCfg) (rt-bin str)) -> bool (!io !exec)
+  (let* ((pdir (wpath c "parity"))
+         (common (cat " --parity-dir " pdir " --work " (wpath c "tmp"))))
+    (must-step! c "parity_dump" (gpu-wrap c (cat (osscfg-py-pt c) " bench/ml/bench_a100_pt_infer.py"
+                                                 " --mode dump-parity --parity-dir " pdir)))
+    (must-step! c "parity_alien" (aln-cmd c rt-bin (cat "--mode parity --parity-dir " pdir)))
+    (must-step! c "parity_pt_check" (cat (osscfg-py-pt c) " bench/ml/bench_a100_pt_infer.py --mode check-parity"
+                                         " --parity-dir " pdir " --out-json " (wpath c "parity_pt.json")))
+    (must-step! c "parity_jax" (gpu-wrap c (cat (harness (osscfg-py-jax c)) " --mode jax-parity" common
+                                                " --out-json " (wpath c "parity_jax.json"))))
+    (must-step! c "parity_ort" (gpu-wrap c (cat (harness (osscfg-py-ort c)) " --mode ort-parity" common
+                                                " --out-json " (wpath c "parity_ort.json"))))
+    (must-step! c "parity_llamacpp" (llama-cmd c (cat "--mode llamacpp-parity" common
+                                                      " --out-json " (wpath c "parity_llamacpp.json"))))
+    (if (vllm-p c)
+      (must-step! c "parity_vllm" (gpu-wrap c (cat (harness (osscfg-py-vllm c)) " --mode vllm-parity" common
+                                                   " --out-json " (wpath c "parity_vllm.json"))))
+      t)))
+
+;; One benchmark trial: Alien-ML, JAX (two XLA configurations), ONNX Runtime, llama.cpp.
+(def- step-trial! ((c OssCfg) (rt-bin str) (r i64)) -> bool (!io !exec)
+  (let* ((tag (str r))
+         (base (cat " --models " (osscfg-models c) " --ctx-len " (osscfg-ctx c) " --work " (wpath c "tmp")))
+         (jx (harness (osscfg-py-jax c))))
+    (must-step! c (cat "alien_r" tag)
+                (aln-cmd c rt-bin (cat "--mode bench --models " (osscfg-models c) " --dtypes bf16,f32,w8a16,w4a16"
+                                       " --ctx-len " (osscfg-ctx c) " --iters 20 --out-json "
+                                       (wpath c (cat "alien_r" tag ".json")))))
+    (must-step! c (cat "jax_r" tag "_default")
+                (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_default " jx " --mode jax-bench" base
+                                 " --dtypes bf16,f32 --out-json " (wpath c (cat "jax_r" tag "_default.json")))))
+    (must-step! c (cat "jax_r" tag "_notriton")
+                (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_no_triton_gemm XLA_FLAGS=--xla_gpu_enable_triton_gemm=false "
+                                 jx " --mode jax-bench" base " --dtypes bf16,f32 --out-json "
+                                 (wpath c (cat "jax_r" tag "_notriton.json")))))
+    (must-step! c (cat "ort_r" tag)
+                (gpu-wrap c (cat (harness (osscfg-py-ort c)) " --mode ort-bench" base
+                                 " --dtypes bf16,f32 --out-json " (wpath c (cat "ort_r" tag ".json")))))
+    (must-step! c (cat "llamacpp_r" tag)
+                (llama-cmd c (cat "--mode llamacpp-bench" base " --dtypes bf16,w8a16,w4a16 --keep-gguf --out-json "
+                                  (wpath c (cat "llamacpp_r" tag ".json")))))
+    (if (vllm-p c)
+      (must-step! c (cat "vllm_r" tag)
+                  (gpu-wrap c (cat (harness (osscfg-py-vllm c)) " --mode vllm-bench" base " --dtypes bf16 --out-json "
+                                   (wpath c (cat "vllm_r" tag ".json")))))
+      t)))
+
+;; Runs trials [r, n).
+(def- run-trials! ((c OssCfg) (rt-bin str) (r i64) (n i64)) -> bool (!io !exec)
+  (if (fx>= r n)
+    t
+    (progn
+      (step-trial! c rt-bin r)
+      (run-trials! c rt-bin (fx+ r 1) n))))
+
+;; Work-dir paths <prefix>r<r><suffix> for each suffix (several native configurations of one trial).
+(def- trial-files ((c OssCfg) (prefix str) (r i64) (suffixes (list str)) (acc (list str))) -> (list str)
+  (if (null suffixes)
+    (reverse acc)
+    (trial-files c prefix r (cdr suffixes) (cons (wpath c (cat prefix "r" (str r) (car suffixes))) acc))))
+
+;; ';'-joined trial file list for one engine over trials [r, n), with '+' joining one trial's files.
+(def- trial-spec ((c OssCfg) (prefix str) (suffixes (list str)) (r i64) (n i64) (acc (list str))) -> str
+  (if (fx>= r n)
+    (string-join (reverse acc) ";")
+    (trial-spec c prefix suffixes (fx+ r 1) n (cons (string-join (trial-files c prefix r suffixes nil) "+") acc))))
+
+;; Merge step: builds the scorecard JSON from every trial and parity record.
+(def- step-merge! ((c OssCfg)) -> bool (!io !exec)
+  (let* ((n (osscfg-trials c))
+         (cmd (cat (harness (osscfg-py-jax c)) " --mode merge --ctx-len " (osscfg-ctx c)
+                   " --aln-runs '" (trial-spec c "alien_" (list ".json") 0 n nil) "'"
+                   " --jax-runs '" (trial-spec c "jax_" (list "_default.json" "_notriton.json") 0 n nil) "'"
+                   " --onnxruntime-runs '" (trial-spec c "ort_" (list ".json") 0 n nil) "'"
+                   " --llamacpp-runs '" (trial-spec c "llamacpp_" (list ".json") 0 n nil) "'"
+                   (if (vllm-p c) (cat " --vllm-runs '" (trial-spec c "vllm_" (list ".json") 0 n nil) "'") "")
+                   " --parity-jsons " (wpath c "parity_jax.json") "," (wpath c "parity_ort.json") ","
+                   (wpath c "parity_llamacpp.json") (if (vllm-p c) (cat "," (wpath c "parity_vllm.json")) "")
+                   " --pt-parity-json " (wpath c "parity_pt.json")
+                   (if (fx> (len (osscfg-diag c)) 0) (cat " --diagnosis-json " (osscfg-diag c)) "")
+                   (if (fx> (len (osscfg-git-commit c)) 0) (cat " --git-commit " (osscfg-git-commit c)) "")
+                   " --min-trials " (str n) " --out-json " (osscfg-out-json c))))
+    (must-step! c "merge" cmd)))
+
+;; True when step name was requested.
+(def- want-p ((c OssCfg) (name str)) -> bool
+  (not (null (member name (osscfg-steps c)))))
+
+;; Entry point: resolves the daemon, builds the Alien-ML bench binary, then runs the requested steps.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (cli-args (sys-argv)))
+         (args (if (null raw) (cdr (sys-argv)) raw))
+         (c (parse-cfg args))
+         (_mk (sh/mkdir-p (wpath c "logs")))
+         (_mt (sh/mkdir-p (wpath c "tmp")))
+         (needs-gpu (or (want-p c "parity") (want-p c "bench")))
+         (rt-bin (if needs-gpu (resolve-daemon!) "")))
+    (print (cat "=== OSS-GPU-BENCH: models=" (osscfg-models c) " ctx=" (osscfg-ctx c)
+                " trials=" (str (osscfg-trials c)) " gpu=" (osscfg-gpu c) " ==="))
+    (if needs-gpu
+      (must-step! c "build_alien_bench"
+                  (cat "build/alien --file bench/ml/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin "
+                       (wpath c "bench_a100_aln") " -O2"))
+      nil)
+    (if (want-p c "parity") (step-parity! c rt-bin) nil)
+    (if (want-p c "bench") (run-trials! c rt-bin 0 (osscfg-trials c)) nil)
+    (if (want-p c "merge") (step-merge! c) nil)
+    (print "OSS_GPU_BENCH_DONE")
+    0))
+
+;; Exposes main for alien-run script execution.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (main))

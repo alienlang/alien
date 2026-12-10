@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+
+;; Keep both the precise parser and round-trip formatter when the custom CLI actually uses them.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (print (f64->str (f64 "3.141592653589793")))
+    0))
+
+;; The runtime gives the public CLI priority over --call main; the slim startup path must do the same.
+(def main () -> i64
+  1)

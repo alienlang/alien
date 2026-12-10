@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: `or` checks its later operands where `(not (f64p x))` failed, that is where `f64p` holds,
+;; so the same pruning skipped the mixed `+` after it on a `(? num)` local.
+(def (id a) ((v a)) -> a v)
+
+(def leak ((x (? num))) -> any (or (not (f64p x)) (+ (id x) 1)))
+
+(def main () -> any (leak 1.5))

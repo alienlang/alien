@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 audit F3: `number-to-string` lowers to `rt_b_number_to_string`, which handles exact integers only,
+;; so its argument type is `int` again and an `f64` is rejected statically.
+(def bad ((x f64)) -> str (number-to-string x))
+
+(def main () -> i64 0)

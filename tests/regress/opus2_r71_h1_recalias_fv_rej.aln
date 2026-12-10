@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R71 (R70 HIGH-1): a record alias is expanded at every use site like a refined alias, so the field spec of
+;; `(type E (record (:k (i64 q (= q y)))))` takes the free-variable check instead of reading the caller's `y`.
+(type E (record (:k (i64 q (= q y)))))
+(def f ((r E) (y i64)) -> i64 (get r ':k))
+(def main () -> i64 (f (map ':k 5) 99))

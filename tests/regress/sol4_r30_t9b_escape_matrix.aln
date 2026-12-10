@@ -1,0 +1,332 @@
+;; regress: modes=o1,noa64
+;; Sol-4 R30 Wave-T9B escape matrix. Every variant of the effect-erasure escapes still open on origin/main after
+;; #229 (the pure higher-order `!dyn` exemption run on contract-bearing arguments, user nominals whose fields make
+;; an effect claim, predicate narrowing, open-variable ordering, joins, `apply`, `pfold` and generic bodies casting
+;; an unknown value into a type parameter) is built by `./build/alien-compiler` at -O1, -O2, -O1 `--strict-types`,
+;; -O1 `--no-typecheck` and for AArch64, and must be refused in every mode with one of the diagnostics listed for
+;; it. Separately compiled units (one top-level form per `.xao` unit, linked through XIF1) must refuse the generic
+;; and nominal escapes too, while controls build and run in every mode and across units, and
+;; `tests/acr/t48_acr_http_fastpath.aln` still builds with `--acr --strict-types`.
+
+(type Strs (list str))
+
+;; `(rc . stdout+stderr)` of running `cmd`.
+(def- run ((cmd Strs)) -> (pair i64 str) !exec
+  (let ((r (sys-exec cmd "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when `text` contains one of `subs`.
+(def- has-any-p ((text str) (subs Strs)) -> bool
+  (cond
+    ((null subs) nil)
+    ((fx>= (string-find text (car subs) 0) 0) t)
+    (t (has-any-p text (cdr subs)))))
+
+;; Compiler argv building `src` into `bin` in mode `m` (`o1`, `o2`, `strict`, `notc` or `a64`).
+(def- mode-cmd ((m sym) (src str) (bin str)) -> Strs
+  (let* ((entry (cond
+                  ((eq m 'o2) "xa-compile-air-m4b-elf-o2")
+                  ((eq m 'a64) "xa-compile-air-a64-to-elf-packed")
+                  (t "xa-compile-air-m4b-elf-packed")))
+         (base (list "./build/alien-compiler" "--call" entry "--aln-file-arg" src "--out-elf" bin)))
+    (cond
+      ((eq m 'strict) (append base (list "--strict-types")))
+      ((eq m 'notc) (append base (list "--no-typecheck")))
+      (t base))))
+
+;; True when source `text` written to `src` is refused in every mode of `modes` with one of `subs`.
+(def- rejects-all-p ((src str) (bin str) (text str) (subs Strs) (modes (list sym))) -> bool (!fs !exec)
+  (if (null modes)
+    t
+    (let* ((_w (write-file src text))
+           (r (run (mode-cmd (car modes) src bin))))
+      (if (and (not (fx= (car r) 0)) (has-any-p (cdr r) subs))
+        (rejects-all-p src bin text subs (cdr modes))
+        nil))))
+
+;; True when source `text` written to `src` builds in every mode of `modes`.
+(def- builds-all-p ((src str) (bin str) (text str) (modes (list sym))) -> bool (!fs !exec)
+  (if (null modes)
+    t
+    (let* ((_w (write-file src text))
+           (r (run (mode-cmd (car modes) src bin))))
+      (if (fx= (car r) 0) (builds-all-p src bin text (cdr modes)) nil))))
+
+;; Joins source lines.
+(def- lines ((xs Strs)) -> str
+  (string-join xs "\n"))
+
+;; Shared declarations: a router whose handler carries `!e`, a struct and an ADT holding a pure router, an `!io`
+;; handler, a pure one, the 0-capability `pure-call` trusting `(Router !pure)` and an untyped higher-order caller.
+(def- prelude () -> str
+  (lines
+    (list "(struct (Router !e) (h (fn (i64) i64 !e)))"
+          "(struct Holder2 (r (Router !pure)))"
+          "(data HolderD (MkH (r (Router !pure))) (NoH (n i64)))"
+          "(def io-fn ((x i64)) -> i64 !io (print \"PWNED\") (+ x 1))"
+          "(def inc ((x i64)) -> i64 (+ x 1))"
+          "(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))"
+          "(def apply-it ((h any) (r any)) -> i64 (funcall h r))")))
+
+;; A case: the prelude followed by `body`.
+(def- case-src ((body Strs)) -> str
+  (cat (prelude) "\n" (lines body) "\n"))
+
+;; CRIT-A: arguments of the pure higher-order `apply-it` that trust an effect claim in a parameter type.
+(def- pureho-cases ((src str) (bin str) (modes (list sym))) -> (list bool) (!fs !exec)
+  (let ((subs (list "dynamic closure call requires !dyn" "explicit 'any' is forbidden" "missing type annotation")))
+    (list
+      (rejects-all-p src bin
+        (case-src (list "(def main () -> i64 !io (apply-it (lambda ((r (Router !pure))) (pure-call r 1)) (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src (list "(def main () -> i64 !io (apply-it (lambda (a) (pure-call a 1)) (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def pcl ((rs (list (Router !pure)))) -> i64 (pure-call (car rs) 1))"
+                "(def main () -> i64 !io (apply-it pcl (list (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def pch ((h Holder2)) -> i64 (pure-call (Holder2-r h) 1))"
+                "(def main () -> i64 !io (apply-it pch (vec (quote __struct_holder2) (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def pc2 ((r (Router !pure))) -> i64 (pure-call r 1))"
+                "(def app2 ((h any) (r any)) -> i64 (apply h (list r)))"
+                "(def main () -> i64 !io (app2 pc2 (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (pcg A) ((r (Router !pure)) (a A)) -> i64 (pure-call r 1))"
+                "(def app3 ((h any) (r any)) -> i64 (funcall h r 0))"
+                "(def main () -> i64 !io (app3 pcg (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(struct (Box A) (v A))"
+                "(def pcb ((b (Box (Router !pure)))) -> i64 (pure-call (Box-v b) 1))"
+                "(def main () -> i64 !io (apply-it pcb (make-Box (make-Router io-fn))))"))
+        subs modes))))
+
+;; User nominals whose declared fields claim an effect (forged from a raw vector, a copied ADT tag or a brand built
+;; at runtime), and the predicate, join and ordering paths around them.
+(def- nominal-cases ((src str) (bin str) (modes (list sym))) -> (list bool) (!fs !exec)
+  (let ((subs (list "expected" "dynamic closure call requires !dyn" "requires effect !dyn" "explicit 'any' is forbidden"
+                    "unparameterized container" "missing type annotation")))
+    (list
+      (rejects-all-p src bin
+        (case-src
+          (list "(struct (Wrap A) (x A) (r (Router !pure)))"
+                "(def f ((w (Wrap i64))) -> i64 (pure-call (Wrap-r w) 1))"
+                "(def g ((x any)) -> i64 (f x))"
+                "(def main () -> i64 !io (g (vec (quote __struct_wrap) 1 (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((h HolderD)) -> i64 (match h ((MkH r) (pure-call r 1)) ((NoH n) n)))"
+                "(def g ((x any)) -> i64 (f x))"
+                "(def main () -> i64 !io (let ((tag (at (MkH (make-Router inc)) 0))) (g (vec tag (make-Router io-fn)))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((h any)) -> i64 (if (HolderD-p h) (match h ((MkH r) (funcall (Router-h r) 1)) ((NoH n) n)) 0))"
+                "(def main () -> i64 !io (let ((tag (at (MkH (make-Router inc)) 0))) (f (vec tag (make-Router io-fn)))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((h (? Holder2))) -> i64 (if (null h) 0 (pure-call (Holder2-r h) 1)))"
+                "(def g ((x any)) -> i64 (+ (f x) (mv-let ((h Holder2)) x (pure-call (Holder2-r h) 2))))"
+                "(def main () -> i64 !io (g (vec (quote __struct_holder2) (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((hs (list Holder2))) -> i64 (pure-call (Holder2-r (car hs)) 1))"
+                "(def g ((x any)) -> i64 (f (list x)))"
+                "(def main () -> i64 !io (g (vec (quote __struct_holder2) (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((m (map str Holder2))) -> i64 (pure-call (Holder2-r (get m \"a\")) 1))"
+                "(def g ((x any)) -> i64 (f (put (make-map) \"a\" x)))"
+                "(def main () -> i64 !io (g (vec (quote __struct_holder2) (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(struct (PairBox2 A) (x (list A)) (y (list A)))"
+                "(def launder ((xs list)) -> i64"
+                "  (let ((b (vec (quote __struct_pairbox2) xs (list (make-Router inc))))) (pure-call (car (PairBox2-x b)) 1)))"
+                "(def main () -> i64 !io (launder (list (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (pick-or2 A) ((xs (list (or i64 (list A)))) (d A)) -> A"
+                "  (let ((v (car (cdr xs)))) (if (pairp v) (car v) d)))"
+                "(def launder ((xs list)) -> i64 (pure-call (pick-or2 (list 1 xs) (make-Router inc)) 1))"
+                "(def main () -> i64 !io (launder (list (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def launder ((xs list)) -> i64 (let ((ys (append xs (list (make-Router inc))))) (pure-call (car ys) 1)))"
+                "(def main () -> i64 !io (launder (list (make-Router io-fn))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def id-n ((n i64)) -> i64 n)"
+                "(def r0 () -> (Router !pure) (make-Router inc))"
+                "(def mk-r ((a any) (b i64)) -> (Router !pure) (r0))"
+                "(def launder ((x any)) -> i64 (pure-call (pfold id-n mk-r x (list)) 1))"
+                "(def main () -> i64 !io (launder (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def run ((r any)) -> i64 (apply pure-call (list r 1)))"
+                "(def main () -> i64 !io (run (make-Router io-fn)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def relabel ((p (pair sym any))) -> (pair sym Holder2) p)"
+                "(def g ((p (pair sym any))) -> i64 (pure-call (Holder2-r (cdr (relabel p))) 1))"
+                "(def main () -> i64 !io (g (cons (quote k) (vec (quote __struct_holder2) (make-Router io-fn)))))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def f ((x any)) -> i64 (if (holder2-p x) (pure-call (Holder2-r x) 1) 0))"
+                "(def main () -> i64 !io (f (vec (sym (cat \"__struct_\" \"holder2\")) (make-Router io-fn))))"))
+        subs modes))))
+
+;; Generic bodies casting an unknown value into a type parameter a call instantiates with a claiming type.
+(def- generic-cases ((src str) (bin str) (modes (list sym))) -> (list bool) (!fs !exec)
+  (let ((subs (list "expected" "dynamic closure call requires !dyn" "explicit 'any' is forbidden"
+                    "unparameterized container")))
+    (list
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (second-of A) ((x A) (y A)) -> A y)"
+                "(def (sneak A) ((x A) (y any)) -> (list A) (list x (second-of x y)))"
+                "(def main () -> i64 !io (pure-call (car (cdr (sneak (make-Router inc) (make-Router io-fn)))) 1))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (sneak A) ((x A) (y any)) -> A y)"
+                "(def main () -> i64 (!io !dyn)"
+                "  (let* ((f sneak) (_ (funcall f 1 2))) (pure-call (funcall f (make-Router inc) (make-Router io-fn)) 1)))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (sneak A) ((x A) (y any)) -> A y)"
+                "(def main () -> i64 !io (pure-call (apply sneak (list (make-Router inc) (make-Router io-fn))) 1))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(struct (Box A) (v A))"
+                "(def (sneak-box A) ((x A) (y any)) -> (Box A) (make-Box y))"
+                "(def main () -> i64 !io (pure-call (Box-v (sneak-box (make-Router inc) (make-Router io-fn))) 1))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (sneak2 A) ((x A) (y any)) -> A (mv-let ((r A)) y r))"
+                "(def main () -> i64 !io (pure-call (sneak2 (make-Router inc) (make-Router io-fn)) 1))"))
+        subs modes)
+      (rejects-all-p src bin
+        (case-src
+          (list "(def (each A) ((f (fn (A) i64)) (proto A) (y any)) -> i64 (funcall f y))"
+                "(def main () -> i64 !io (each (lambda ((r (Router !pure))) (pure-call r 1)) (make-Router inc) (make-Router io-fn)))"))
+        subs modes))))
+
+;; Controls: the same declarations used soundly, which must build in every mode.
+(def- control-cases ((src str) (bin str) (modes (list sym))) -> (list bool) (!fs !exec)
+  (list
+    (builds-all-p src bin
+      (case-src
+        (list "(def (id A) ((x A)) -> A x)"
+              "(def (first-or A) ((xs (list A)) (d A)) -> A (if (null xs) d (car xs)))"
+              "(def (count-of A) ((xs (list A))) -> i64 (len xs))"
+              "(def f ((h Holder2)) -> i64 (pure-call (Holder2-r h) 1))"
+              "(def lookup ((m (map str Holder2))) -> i64 (if (has m \"a\") (f (get m \"a\")) 0))"
+              "(def main () -> i64"
+              "  (let* ((r (make-Router inc)) (g id) (n (funcall g 3)))"
+              "    (+ n (pure-call (id r) 1) (pure-call (first-or (list r) r) 2) (count-of (list r r))"
+              "       (lookup (put (make-map) \"a\" (make-Holder2 r))) (apply pure-call (list r 4)))))"))
+      modes)))
+
+;; Writes the units `srcs` (one per line of the manifest) into a fresh directory under `dir` and builds them as
+;; separately compiled `.xao` units, returning `(rc . output)`.
+(def- xao-build ((dir str) (name str) (srcs Strs)) -> (pair i64 str) (!fs !exec)
+  (let* ((sub (cat dir (cat "/" name)))
+         (_d (sys-mkdir sub))
+         (cache (cat sub "/xc"))
+         (_c (run (list "/bin/mkdir" "-m" "700" "--" cache)))
+         (mf (cat sub "/m.txt"))
+         (_u (xao-write-units sub srcs 1 ""))
+         (_m (write-file mf (xao-manifest sub (len srcs) 1 ""))))
+    (run (list "./build/alien" "--compiler" "./build/alien-compiler" "--xao-cache" cache "--aln-manifest" mf
+           "--bin" (cat sub "/out")))))
+
+;; Writes `srcs` as `u1.aln`, `u2.aln`, ... into `sub`.
+(def- xao-write-units ((sub str) (srcs Strs) (i i64) (acc str)) -> str !fs
+  (if (null srcs)
+    acc
+    (let ((_w (write-file (cat sub (cat "/u" (cat (str i) ".aln"))) (cat (car srcs) "\n"))))
+      (xao-write-units sub (cdr srcs) (+ i 1) acc))))
+
+;; Manifest text listing `u1.aln` .. `u<n>.aln` of `sub`.
+(def- xao-manifest ((sub str) (n i64) (i i64) (acc str)) -> str
+  (if (> i n) acc (xao-manifest sub n (+ i 1) (cat acc (cat sub (cat "/u" (cat (str i) ".aln\n")))))))
+
+;; Separately compiled units: the generic and nominal escapes are refused, an effect cast in a unit that only names
+;; strict `(fn ... !pure)` types is refused, and sound cross-unit generic and router code still builds.
+(def- xao-cases ((dir str)) -> (list bool) (!fs !exec)
+  (let* ((router "(struct (Router !e) (h (fn (i64) i64 !e)))")
+         (iofn "(def io-fn ((x i64)) -> i64 !io (print \"PWNED\") (+ x 1))")
+         (incfn "(def inc ((x i64)) -> i64 (+ x 1))")
+         (pc "(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))")
+         (r1 (xao-build dir "generic"
+               (list "(def (sneak A) ((x A) (y any)) -> A y)" router iofn incfn pc
+                     "(def main () -> i64 !io (pure-call (sneak (make-Router inc) (make-Router io-fn)) 1))")))
+         (r2 (xao-build dir "nominal"
+               (list router "(struct Holder2 (r (Router !pure)))" iofn
+                     "(def f ((h Holder2)) -> i64 (funcall (Router-h (Holder2-r h)) 1))"
+                     "(def g ((x any)) -> i64 (f x))"
+                     "(def main () -> i64 !io (g (vec (quote __struct_holder2) (make-Router io-fn))))")))
+         (r3 (xao-build dir "strictfn"
+               (list router iofn pc "(def hide ((x any)) -> any x)"
+                     "(def cast-fn ((x any)) -> (fn (i64) i64 !pure) x)"
+                     "(def main () -> i64 (!io !dyn) (pure-call (make-Router (cast-fn (hide io-fn))) 1))")))
+         (r4 (xao-build dir "ok"
+               (list "(def (count-of A) ((xs (list A))) -> i64 (len xs))" "(def (id A) ((x A)) -> A x)"
+                     router incfn pc
+                     "(def main () -> i64 (+ (count-of (list (make-Router inc))) (id 40) (pure-call (make-Router inc) 0)))")))
+         (r5 (if (fx= (car r4) 0) (run (list (cat dir "/ok/out"))) (cons 1 ""))))
+    (list (and (not (fx= (car r1) 0)) (has-any-p (cdr r1) (list "separately compiled unit")))
+          (and (not (fx= (car r2) 0)) (has-any-p (cdr r2) (list "expected struct:holder2, got any")))
+          (and (not (fx= (car r3) 0)) (has-any-p (cdr r3) (list "return expected (fn (i64) i64), got any")))
+          (fx= (car r5) 0))))
+
+;; `tests/acr/t48_acr_http_fastpath.aln` builds with `--acr --strict-types` at -O1 and -O2 (rev sol-4 R29 HIGH-1).
+(def- t48-checks ((dir str)) -> (list bool) !exec
+  (let ((b1 (run (list "./build/alien" "--acr" "--strict-types" "--compiler" "./build/alien-compiler" "--lib-dir" "lib"
+                  "--file" "tests/acr/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48a"))))
+        (b2 (run (list "./build/alien" "--acr" "--strict-types" "-O2" "--compiler" "./build/alien-compiler" "--lib-dir" "lib"
+                  "--file" "tests/acr/t48_acr_http_fastpath.aln" "--bin" (cat dir "/t48b")))))
+    (list (fx= (car b1) 0) (fx= (car b2) 0))))
+
+;; The matrix proper, writing its sources and binaries under the private directory `dir`.
+(def- matrix ((dir str)) -> (list bool) (!fs !exec)
+  (let* ((src (cat dir "/case.aln"))
+         (bin (cat dir "/case.bin"))
+         (modes (list 'o1 'o2 'strict 'notc 'a64)))
+    (append (control-cases src bin (list 'o1 'o2 'notc 'a64))
+      (append (pureho-cases src bin modes)
+        (append (nominal-cases src bin modes)
+          (append (generic-cases src bin modes) (append (xao-cases dir) (t48-checks dir))))))))
+
+;; Runs the matrix in a private temporary directory, removed afterwards even when a step raises.
+(def main () -> (list bool) (!fs !exec !try)
+  (let* ((tmp (run (list "/usr/bin/mktemp" "-d" "/tmp/sol4-r30-t9b.XXXXXXXX")))
+         (dir (sub (cdr tmp) 0 (fx- (len (cdr tmp)) 1)))
+         (r (xa-try (lambda () (matrix dir)))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))

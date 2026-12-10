@@ -1,0 +1,1953 @@
+;;; lib/web/proxy.aln -- Reverse proxy, trusted-proxy extraction, load balancer, circuit breaker & graceful drain
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Fail-closed trusted-proxy X-Forwarded-*/Forwarded extraction, RFC 9110 7.6.1 hop-by-hop stripping
+;;; (including Connection-nominated fields), pure round-robin / least-conns selection with passive circuit
+;;; breaking and half-open probes, bounded HTTP/1.1 upstream forwarding over acr_net, and DrainCoord.
+
+(module web.proxy
+  (export
+    IpAddr IpV4 IpV6
+    IpPrefix CidrV4 CidrV6
+    TrustedProxyCfg make-trustedproxycfg trustedproxycfg-prefixes trustedproxycfg-max-hops
+    ClientInfo make-clientinfo clientinfo-client-ip clientinfo-proto clientinfo-host clientinfo-trusted-p
+    ip-parse ip-valid-p ip-cidr-parse ip-in-prefix-p ip-trusted-p
+    trusted-proxy-cfg-build trusted-proxy-empty-cfg trusted-proxy-private-cfg
+    proxy-valid-authority-p proxy-extract-client
+    proxy-hop-by-hop-p proxy-strip-hop-by-hop proxy-prepare-upstream-headers
+    LbStrategy LbRoundRobin LbLeastConns
+    UpstreamTarget make-upstreamtarget upstreamtarget-host upstreamtarget-port upstreamtarget-weight
+    upstreamtarget-healthy upstreamtarget-conns upstreamtarget-failures upstreamtarget-open-until-ms
+    upstream-target-new
+    CircuitCfg make-circuitcfg circuitcfg-failure-threshold circuitcfg-cooldown-ms
+    circuitcfg-connect-timeout-ms circuitcfg-read-timeout-ms circuitcfg-max-body-bytes
+    default-circuit-cfg
+    upstream-target-available-p upstream-acquire-conn upstream-release-conn
+    upstream-record-success upstream-record-failure
+    proxy-select-target
+    PoolLease make-poollease poollease-id poollease-idx poollease-target
+    ProxyPool proxy-pool-start proxy-pool-acquire proxy-pool-report proxy-pool-release
+    proxy-pool-snapshot proxy-pool-stop
+    proxy-forward-http1 proxy-pool-forward
+    DrainStatus make-drainstatus drainstatus-generation drainstatus-draining drainstatus-in-flight
+    DrainCoord drain-coord-start drain-enter-req drain-enter-req-meta drain-set-meta
+    drain-leave-req drain-begin-and-wait drain-begin-all-and-wait
+    drain-reload-gen drain-status drain-coord-stop drain-coord-stop-deadline drain-503-resp drain-handle-req)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_http_parse :as hp)
+  (import acr_supervisor :as sup)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Strict IPv4 / IPv6 & CIDR Parsing (Pure Core, Zero Overflow)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed IPv4 (32-bit unsigned fixnum) or IPv6 (four 32-bit unsigned fixnum words).
+  (data IpAddr
+    (IpV4 (bits i64))
+    (IpV6 (w0 i64) (w1 i64) (w2 i64) (w3 i64)))
+
+  ;; Parsed CIDR prefix for IPv4 or IPv6 network membership checks.
+  (data IpPrefix
+    (CidrV4 (net i64) (mask i64))
+    (CidrV6 (w0 i64) (w1 i64) (w2 i64) (w3 i64) (plen i64)))
+
+  ;; Explicit allowlist of trusted proxy CIDRs and maximum right-to-left hop traversal cap.
+  (struct TrustedProxyCfg
+    (prefixes (list IpPrefix))
+    (max-hops i64))
+
+  ;; Resolved client identity, scheme, host authority, and whether the immediate peer was trusted.
+  (struct ClientInfo
+    (client-ip str)
+    (proto str)
+    (host str)
+    (trusted-p bool))
+
+  ;; Compute 32-bit unsigned prefix mask for plen in 0..32 without exceeding 32-bit positive fixnums.
+  (def- u32-prefix-mask ((plen i64)) -> i64
+    (cond
+      ((fx<= plen 0) 0)
+      ((fx>= plen 32) 4294967295)
+      (t (fx- 4294967295 (fx- (fxshl 1 (fx- 32 plen)) 1)))))
+
+  ;; Parse a single strict IPv4 decimal octet 0..255 in s[lo..hi), rejecting leading zeros.
+  (def- parse-v4-octet ((s str) (lo i64) (hi i64)) -> (? i64)
+    (let ((n (fx- hi lo)))
+      (cond
+        ((or (fx<= n 0) (fx> n 3)) nil)
+        ((and (fx> n 1) (fx= (byte s lo) 48)) nil)
+        (t (parse-v4-octet-digits s lo hi 0)))))
+
+  ;; Accumulate decimal digits for a single IPv4 octet, rejecting non-digits and values > 255.
+  (def- parse-v4-octet-digits ((s str) (i i64) (hi i64) (acc i64)) -> (? i64)
+    (if (fx>= i hi)
+      (if (fx<= acc 255) acc nil)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          nil
+          (parse-v4-octet-digits s (fx+ i 1) hi (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Parse dotted IPv4 address from s[pos..n) into a 32-bit unsigned integer (exact 4 octets).
+  (def- parse-ipv4-loop ((s str) (pos i64) (n i64) (idx i64) (acc i64)) -> (? i64)
+    (if (fx= idx 3)
+      (let ((oct (parse-v4-octet s pos n)))
+        (if (null oct) nil (fxor (fxshl acc 8) oct)))
+      (let ((dot (bytes-find-byte-in s pos n 46)))
+        (if (fx< dot 0)
+          nil
+          (let ((oct (parse-v4-octet s pos dot)))
+            (if (null oct)
+              nil
+              (parse-ipv4-loop s (fx+ dot 1) n (fx+ idx 1) (fxor (fxshl acc 8) oct))))))))
+
+  ;; Strictly parse an IPv4 dotted-quad string, rejecting whitespace, controls, and octal octets.
+  (def- parse-ipv4 ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (if (or (fx< n 7) (fx> n 15)) nil (parse-ipv4-loop s 0 n 0 0))))
+
+  ;; Convert one ASCII hex digit byte to 0..15, or -1 if invalid.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Parse 1..4 ASCII hex digits in s[lo..hi) as a 16-bit IPv6 hextet.
+  (def- parse-v6-hextet ((s str) (lo i64) (hi i64) (acc i64)) -> (? i64)
+    (if (fx>= lo hi)
+      acc
+      (let ((v (hex-val (byte s lo))))
+        (if (fx< v 0) nil (parse-v6-hextet s (fx+ lo 1) hi (fxor (fxshl acc 4) v))))))
+
+  ;; Parse colon-separated IPv6 hextets (and optional terminal IPv4) in s[pos..end), appending newest-first.
+  (def- parse-v6-side ((s str) (pos i64) (end i64) (allow-v4 bool) (acc (list i64))) -> (? (list i64))
+    (if (fx= pos end)
+      (reverse acc)
+      (let* ((col (bytes-find-byte-in s pos end 58))
+             (seg-end (if (fx< col 0) end col))
+             (slen (fx- seg-end pos)))
+        (cond
+          ((fx<= slen 0) nil)
+          ((and allow-v4 (fx< col 0) (fx>= (bytes-find-byte-in s pos seg-end 46) 0))
+           (let ((v4 (parse-ipv4 (sub s pos seg-end))))
+             (if (null v4)
+               nil
+               (reverse (cons (fxand v4 65535) (cons (fxshr v4 16) acc))))))
+          ((fx> slen 4) nil)
+          (t
+           (let ((h (parse-v6-hextet s pos seg-end 0)))
+             (cond
+               ((null h) nil)
+               ((fx< col 0) (reverse (cons h acc)))
+               ((fx= (fx+ col 1) end) nil)
+               (t (parse-v6-side s (fx+ col 1) end allow-v4 (cons h acc))))))))))
+
+  ;; Prepend k zero hextets to tail.
+  (def- prepend-zeros ((k i64) (tail (list i64))) -> (list i64)
+    (if (fx<= k 0) tail (prepend-zeros (fx- k 1) (cons 0 tail))))
+
+  ;; Pack eight 16-bit hextets into four 32-bit words inside an IpV6 value.
+  (def- hextets-to-ipv6 ((hs (list i64))) -> (? IpAddr)
+    (if (not (fx= (len hs) 8))
+      nil
+      (let* ((h0 (nth 0 hs)) (h1 (nth 1 hs)) (h2 (nth 2 hs)) (h3 (nth 3 hs))
+             (h4 (nth 4 hs)) (h5 (nth 5 hs)) (h6 (nth 6 hs)) (h7 (nth 7 hs)))
+        (IpV6 (fxor (fxshl h0 16) h1) (fxor (fxshl h2 16) h3)
+          (fxor (fxshl h4 16) h5) (fxor (fxshl h6 16) h7)))))
+
+  ;; Strictly parse an unbracketed RFC 4291 IPv6 address (with optional single :: and trailing IPv4).
+  (def- parse-ipv6 ((s str)) -> (? IpAddr)
+    (let ((n (len s)))
+      (if (or (fx< n 2) (fx> n 45))
+        nil
+        (let ((dc (string-find s "::" 0)))
+          (cond
+            ((fx< dc 0)
+             (let ((hs (parse-v6-side s 0 n t nil)))
+               (if (null hs) nil (hextets-to-ipv6 hs))))
+            ((fx>= (string-find s "::" (fx+ dc 2)) 0) nil)
+            (t
+             (let ((lhs (if (fx= dc 0) nil (parse-v6-side s 0 dc nil nil)))
+                   (rhs (if (fx= (fx+ dc 2) n) nil (parse-v6-side s (fx+ dc 2) n t nil))))
+               (cond
+                 ((and (fx> dc 0) (null lhs)) nil)
+                 ((and (fx< (fx+ dc 2) n) (null rhs)) nil)
+                 (t
+                  (let* ((lh (if (null lhs) nil lhs))
+                         (rh (if (null rhs) nil rhs))
+                         (tot (fx+ (len lh) (len rh))))
+                    (if (fx> tot 7)
+                      nil
+                      (hextets-to-ipv6 (append lh (prepend-zeros (fx- 8 tot) rh))))))))))))))
+
+  ;; Parse a strict IPv4 or IPv6 literal string (no brackets, port, whitespace, or control bytes).
+  (def ip-parse ((s str)) -> (? IpAddr)
+    (if (fx>= (bytes-find-byte s 0 58) 0)
+      (parse-ipv6 s)
+      (let ((v4 (parse-ipv4 s)))
+        (if (null v4) nil (IpV4 v4)))))
+
+  ;; True iff s is a strictly valid IPv4 or IPv6 literal address.
+  (def ip-valid-p ((s str)) -> bool
+    (not (null (ip-parse s))))
+
+  ;; Parse a CIDR prefix string ("a.b.c.d/n", "a.b.c.d", "ipv6/n", or "ipv6") failing closed on bad bounds.
+  (def ip-cidr-parse ((s str)) -> (res/Result IpPrefix str)
+    (let* ((n (len s))
+           (sl (bytes-find-byte s 0 47))
+           (ip-s (if (fx< sl 0) s (sub s 0 sl)))
+           (pl-s (if (fx< sl 0) "" (sub s (fx+ sl 1) n)))
+           (addr (ip-parse ip-s)))
+      (if (null addr)
+        (res/Err (cat "cidr: invalid IP address: " s))
+        (match addr
+          ((IpV4 bits)
+           (let ((pl (if (fx< sl 0) 32 (wt/parse-nonneg-i64-strict pl-s))))
+             (if (or (null pl) (fx> pl 32))
+               (res/Err (cat "cidr: invalid IPv4 prefix length: " s))
+               (let ((m (u32-prefix-mask pl)))
+                 (res/Ok (CidrV4 (fxand bits m) m))))))
+          ((IpV6 w0 w1 w2 w3)
+           (let ((pl (if (fx< sl 0) 128 (wt/parse-nonneg-i64-strict pl-s))))
+             (if (or (null pl) (fx> pl 128))
+               (res/Err (cat "cidr: invalid IPv6 prefix length: " s))
+               (res/Ok (CidrV6 w0 w1 w2 w3 pl)))))))))
+
+  ;; Compare one 32-bit word of an IPv6 address against a prefix word for remaining prefix bits.
+  (def- v6-word-match-p ((a i64) (net i64) (rem i64)) -> bool
+    (if (fx<= rem 0)
+      t
+      (let ((m (u32-prefix-mask (if (fx> rem 32) 32 rem))))
+        (fx= (fxand a m) (fxand net m)))))
+
+  ;; True iff parsed IP address addr falls within CIDR prefix pfx (never cross-matches IPv4 and IPv6).
+  (def ip-in-prefix-p ((addr IpAddr) (pfx IpPrefix)) -> bool
+    (match addr
+      ((IpV4 bits)
+       (match pfx
+         ((CidrV4 net mask) (fx= (fxand bits mask) net))
+         (_ nil)))
+      ((IpV6 a0 a1 a2 a3)
+       (match pfx
+         ((CidrV6 n0 n1 n2 n3 pl)
+          (and (v6-word-match-p a0 n0 pl)
+               (v6-word-match-p a1 n1 (fx- pl 32))
+               (v6-word-match-p a2 n2 (fx- pl 64))
+               (v6-word-match-p a3 n3 (fx- pl 96))))
+         (_ nil)))))
+
+  ;; True iff parsed IP address addr matches any prefix in pfxs.
+  (def- ip-in-prefixes-p ((addr IpAddr) (pfxs (list IpPrefix))) -> bool
+    (cond
+      ((null pfxs) nil)
+      ((ip-in-prefix-p addr (car pfxs)) t)
+      (t (ip-in-prefixes-p addr (cdr pfxs)))))
+
+  ;; True iff parsed addr or its unwrapped IPv4-mapped IPv6 form matches any trusted proxy prefix.
+  (def- addr-trusted-p ((addr IpAddr) (cfg TrustedProxyCfg)) -> bool
+    (let ((pfxs (trustedproxycfg-prefixes cfg)))
+      (if (ip-in-prefixes-p addr pfxs)
+        t
+        (match addr
+          ((IpV6 w0 w1 w2 w3)
+           (if (and (fx= w0 0) (fx= w1 0) (fx= w2 65535))
+             (ip-in-prefixes-p (IpV4 w3) pfxs)
+             nil))
+          (_ nil)))))
+
+  ;; True iff literal IP string s is valid and belongs to cfg's trusted proxy allowlist
+  ;; (matching either the raw address or its unwrapped IPv4-mapped form, consistent with cidr/telemetry).
+  (def ip-trusted-p ((s str) (cfg TrustedProxyCfg)) -> bool
+    (let ((addr (ip-parse s)))
+      (if (null addr) nil (addr-trusted-p addr cfg))))
+
+  ;; Parse a list of CIDR strings into IpPrefixes, failing closed on the first malformed entry.
+  (def- parse-cidr-list ((cs (list str)) (acc (list IpPrefix))) -> (res/Result (list IpPrefix) str)
+    (if (null cs)
+      (res/Ok (reverse acc))
+      (match (ip-cidr-parse (car cs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pfx) (parse-cidr-list (cdr cs) (cons pfx acc))))))
+
+  ;; Build a validated TrustedProxyCfg from explicit CIDR strings and max-hops (0..64).
+  (def trusted-proxy-cfg-build ((cidrs (list str)) (max-hops i64)) -> (res/Result TrustedProxyCfg str)
+    (if (or (fx< max-hops 0) (fx> max-hops 64))
+      (res/Err "trusted-proxy: max-hops outside 0..64")
+      (match (parse-cidr-list cidrs nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pfxs) (res/Ok (make-trustedproxycfg pfxs max-hops))))))
+
+  ;; Fail-closed empty TrustedProxyCfg trusting zero proxies.
+  (def trusted-proxy-empty-cfg () -> TrustedProxyCfg
+    (make-trustedproxycfg nil 0))
+
+  ;; Standard private-network TrustedProxyCfg (loopback + RFC 1918 + ::1/128) with clamped max-hops.
+  (def trusted-proxy-private-cfg ((max-hops i64)) -> TrustedProxyCfg
+    (let ((mh (cond ((fx< max-hops 0) 0) ((fx> max-hops 64) 64) (t max-hops))))
+      (match (trusted-proxy-cfg-build
+               (list "127.0.0.1/32" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "::1/128") mh)
+        ((res/Ok cfg) cfg)
+        ((res/Err _) (trusted-proxy-empty-cfg)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Strict RFC 9110 Authority Validation & Trusted-Proxy Client Extractor
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s[lo..hi) is a strict decimal TCP/UDP port in 1..65535 with no leading zeros.
+  (def- valid-port-slice-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (if (or (fx<= n 0) (fx> n 5) (fx= (byte s lo) 48))
+        nil
+        (let ((v (wt/parse-nonneg-i64-strict (sub s lo hi))))
+          (and (not (null v)) (fx>= v 1) (fx<= v 65535))))))
+
+  ;; True iff byte b is ASCII alphanumeric [A-Za-z0-9].
+  (def- ascii-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Validate one DNS label s[lo..hi): 1..63 chars, alnum ends, [A-Za-z0-9-] interior.
+  (def- valid-dns-label-loop ((s str) (i i64) (hi i64)) -> bool
+    (cond
+      ((fx>= i hi) t)
+      ((let ((b (byte s i))) (or (ascii-alnum-p b) (fx= b 45))) (valid-dns-label-loop s (fx+ i 1) hi))
+      (t nil)))
+
+  ;; Validate dot-separated DNS host labels in s[pos..end), rejecting empty labels and leading/trailing hyphens.
+  (def- valid-dns-host-loop ((s str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end)
+      nil
+      (let* ((dot (bytes-find-byte-in s pos end 46))
+             (lend (if (fx< dot 0) end dot))
+             (llen (fx- lend pos)))
+        (cond
+          ((or (fx<= llen 0) (fx> llen 63)) nil)
+          ((or (not (ascii-alnum-p (byte s pos))) (not (ascii-alnum-p (byte s (fx- lend 1))))) nil)
+          ((not (valid-dns-label-loop s pos lend)) nil)
+          ((fx< dot 0) t)
+          ((fx= (fx+ dot 1) end) nil)
+          (t (valid-dns-host-loop s (fx+ dot 1) end))))))
+
+  ;; Validate an RFC 9110 authority (host[:port] or [ipv6][:port]), rejecting userinfo, paths, spaces, and CRLF.
+  (def proxy-valid-authority-p ((auth str)) -> bool
+    (let ((n (len auth)))
+      (cond
+        ((or (fx<= n 0) (fx> n 255)) nil)
+        ((fx= (byte auth 0) 91)
+         (let ((rb (bytes-find-byte auth 1 93)))
+           (cond
+             ((fx<= rb 1) nil)
+             ((null (parse-ipv6 (sub auth 1 rb))) nil)
+             ((fx= (fx+ rb 1) n) t)
+             ((and (fx= (byte auth (fx+ rb 1)) 58) (valid-port-slice-p auth (fx+ rb 2) n)) t)
+             (t nil))))
+        (t
+         (let ((col (bytes-find-byte auth 0 58)))
+           (if (fx< col 0)
+             (and (fx<= n 253) (valid-dns-host-loop auth 0 n))
+             (and (fx> col 0) (fx<= col 253)
+                  (fx< (bytes-find-byte auth (fx+ col 1) 58) 0)
+                  (valid-dns-host-loop auth 0 col)
+                  (valid-port-slice-p auth (fx+ col 1) n))))))))
+
+  ;; Extract bare validated IP from peer-addr ("1.2.3.4", "1.2.3.4:port", "[::1]:port", or "::1").
+  (def- extract-peer-ip ((peer str)) -> (? str)
+    (let ((n (len peer)))
+      (cond
+        ((fx<= n 0) nil)
+        ((fx= (byte peer 0) 91)
+         (let ((rb (bytes-find-byte peer 1 93)))
+           (cond
+             ((fx<= rb 1) nil)
+             ((null (parse-ipv6 (sub peer 1 rb))) nil)
+             ((or (fx= (fx+ rb 1) n)
+                  (and (fx= (byte peer (fx+ rb 1)) 58) (valid-port-slice-p peer (fx+ rb 2) n)))
+              (sub peer 1 rb))
+             (t nil))))
+        ((ip-valid-p peer) peer)
+        (t
+         (let ((col (bytes-find-byte peer 0 58)))
+           (if (and (fx> col 0) (fx< (bytes-find-byte peer (fx+ col 1) 58) 0)
+                    (valid-port-slice-p peer (fx+ col 1) n)
+                    (not (null (parse-ipv4 (sub peer 0 col)))))
+             (sub peer 0 col)
+             nil))))))
+
+  ;; Derive default scheme ("http" or "https") from the socket transport protocol.
+  (def- req-socket-proto ((req wt/WebReq)) -> str
+    (match (wt/webreq-proto req)
+      ((wt/ProtoH2) "https")
+      ((wt/ProtoH3) "https")
+      (_ (if (fx> (len (wt/webreq-tls-peer-cert req)) 0) "https" "http"))))
+
+  ;; Derive validated fallback host authority from req.authority or req Host header.
+  (def- req-fallback-host ((req wt/WebReq)) -> str
+    (let ((au (wt/webreq-authority req)))
+      (if (proxy-valid-authority-p au)
+        au
+        (let ((h (wt/req-header-get req "host")))
+          (if (and (not (null h)) (proxy-valid-authority-p h)) h "")))))
+
+  ;; Split a comma-separated header value into trimmed tokens appended newest-first to acc.
+  (def- split-csv-val ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx> pos n)
+      acc
+      (let* ((c (bytes-find-byte-in s pos n 44))
+             (end (if (fx< c 0) n c))
+             (tok (wt/trim-ows (sub s pos end))))
+        (if (fx< c 0)
+          (cons tok acc)
+          (split-csv-val s (fx+ c 1) n (cons tok acc))))))
+
+  ;; Collect all X-Forwarded-For tokens across repeated headers in right-to-left order.
+  (def- collect-xff-rtl ((vals (list str)) (acc (list str))) -> (list str)
+    (if (null vals)
+      acc
+      (collect-xff-rtl (cdr vals) (split-csv-val (car vals) 0 (len (car vals)) acc))))
+
+  ;; Walk X-Forwarded-For right-to-left skipping trusted proxies up to max-hops; fail closed on invalid syntax.
+  ;; Returns (client-ip . chain-trusted-p), where chain-trusted-p holds only when every walked proxy hop up to
+  ;; the client is trusted with zero unverified/untrusted entries remaining to the left.
+  (def- walk-xff-rtl ((hops-rtl (list str)) (cfg TrustedProxyCfg) (hops-used i64) (last-valid str))
+    -> (pair str bool)
+    (let ((max-h (trustedproxycfg-max-hops cfg)))
+      (cond
+        ((null hops-rtl) (cons last-valid (fx> max-h 0)))
+        ((fx>= hops-used max-h) (cons last-valid nil))
+        (t
+         (let* ((cand (car hops-rtl))
+                (rest (cdr hops-rtl))
+                (addr (ip-parse cand)))
+           (cond
+             ((null addr) (cons last-valid nil))
+             ((not (addr-trusted-p addr cfg)) (cons cand (null rest)))
+             (t (walk-xff-rtl rest cfg (fx+ hops-used 1) cand))))))))
+
+  ;; Retreat left from i while bytes are ASCII backslash (92), returning the first non-backslash index or -1.
+  (def- fwd-skip-bs-rtl ((s str) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx= (byte s i) 92))
+      (fwd-skip-bs-rtl s (fx- i 1))
+      i))
+
+  ;; Scan backward inside a quoted-string from i down to 0 until the matching unescaped opening quote,
+  ;; then resume outside-quote comma scanning; returns -1 if the opening quote is absent.
+  (def- fwd-prev-comma-in-q ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 34)
+       (let* ((prev (fx- i 1))
+              (j (fwd-skip-bs-rtl s prev)))
+         (if (fx= (fxand (fx- prev j) 1) 1)
+           (fwd-prev-comma-in-q s j)
+           (fwd-prev-comma-rtl s j))))
+      (t (fwd-prev-comma-in-q s (fx- i 1)))))
+
+  ;; Scan backward outside quotes from i down to 0 for the rightmost unquoted comma (44),
+  ;; honoring RFC 7239 quoted-strings right-to-left in strictly O(N) time; returns comma index or -1.
+  (def- fwd-prev-comma-rtl ((s str) (i i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 44) i)
+          ((fx= b 34) (fwd-prev-comma-in-q s (fx- i 1)))
+          (t (fwd-prev-comma-rtl s (fx- i 1)))))))
+
+  ;; Advance past the closing double-quote of a quoted-string in s[pos..n),
+  ;; honoring backslash escapes in one strictly O(N) byte pass; returns index after quote or -1 if unterminated.
+  (def- fwd-skip-quoted ((s str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      -1
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34) (fx+ pos 1))
+          ((fx= b 92) (fwd-skip-quoted s (fx+ pos 2) n))
+          (t (fwd-skip-quoted s (fx+ pos 1) n))))))
+
+  ;; Find the next unquoted delimiter byte delim in s[pos..n) carrying the next delimiter index lim (or n);
+  ;; skips quoted spans in strictly O(N) time and returns -1 on an unclosed double-quote.
+  (def- fwd-delim-end-at ((s str) (pos i64) (lim i64) (n i64) (delim i64)) -> i64
+    (if (fx>= pos lim)
+      lim
+      (let ((q (if (fx= (byte s pos) 34) pos (bytes-find-byte-in s (fx+ pos 1) lim 34))))
+        (if (fx< q 0)
+          lim
+          (let ((after-q (fwd-skip-quoted s (fx+ q 1) n)))
+            (cond
+              ((fx< after-q 0) -1)
+              ((fx<= after-q lim) (fwd-delim-end-at s after-q lim n delim))
+              (t
+               (let* ((d (bytes-find-byte-in s after-q n delim))
+                      (nlim (if (fx< d 0) n d)))
+                 (fwd-delim-end-at s after-q nlim n delim)))))))))
+
+  ;; Find the next unquoted delimiter byte delim in s[pos..n), skipping quoted spans in strictly O(N) time;
+  ;; returns -1 if an unclosed double-quote is encountered before n.
+  (def- fwd-delim-end ((s str) (pos i64) (n i64) (delim i64)) -> i64
+    (if (fx>= pos n)
+      n
+      (let* ((d (bytes-find-byte-in s pos n delim))
+             (lim (if (fx< d 0) n d)))
+        (fwd-delim-end-at s pos lim n delim))))
+
+  ;; Advance index past ASCII space/tab (OWS) within [pos, end).
+  (def- fwd-skip-ows ((s str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end)
+      pos
+      (let ((b (byte s pos)))
+        (if (or (fx= b 32) (fx= b 9)) (fwd-skip-ows s (fx+ pos 1) end) pos))))
+
+  ;; Retreat index before trailing ASCII space/tab (OWS) within [start, end).
+  (def- fwd-trim-ows-end ((s str) (start i64) (end i64)) -> i64
+    (if (fx<= end start)
+      start
+      (let ((b (byte s (fx- end 1))))
+        (if (or (fx= b 32) (fx= b 9)) (fwd-trim-ows-end s start (fx- end 1)) end))))
+
+  ;; Classify trimmed ASCII parameter key elem[pos..eqp) without allocation: 1=for, 2=proto, 4=host, 0=other.
+  (def- fwd-key-kind ((elem str) (pos i64) (eqp i64)) -> i64
+    (let* ((ks (fwd-skip-ows elem pos eqp))
+           (ke (fwd-trim-ows-end elem ks eqp))
+           (klen (fx- ke ks)))
+      (cond
+        ((and (fx= klen 3)
+              (fx= (fxor (byte elem ks) 32) 102)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 114))
+         1)
+        ((and (fx= klen 5)
+              (fx= (fxor (byte elem ks) 32) 112)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 114)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 3)) 32) 116)
+              (fx= (fxor (byte elem (fx+ ks 4)) 32) 111))
+         2)
+        ((and (fx= klen 4)
+              (fx= (fxor (byte elem ks) 32) 104)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 115)
+              (fx= (fxor (byte elem (fx+ ks 3)) 32) 116))
+         4)
+        (t 0))))
+
+  ;; Extract and unquote trimmed Forwarded parameter value slice elem[lo..hi), rejecting escapes, inner quotes, and CTL.
+  (def- fwd-param-val ((elem str) (lo i64) (hi i64)) -> (? str)
+    (let* ((vs (fwd-skip-ows elem lo hi))
+           (ve (fwd-trim-ows-end elem vs hi))
+           (n (fx- ve vs)))
+      (cond
+        ((and (fx>= n 2) (fx= (byte elem vs) 34) (fx= (byte elem (fx- ve 1)) 34))
+         (let ((is (fx+ vs 1))
+               (ie (fx- ve 1)))
+           (if (or (fx>= (bytes-find-byte-in elem is ie 34) 0)
+                   (fx>= (bytes-find-byte-in elem is ie 92) 0))
+             nil
+             (let ((inner (sub elem is ie)))
+               (if (wt/valid-header-val-p inner) inner nil)))))
+        ((fx>= (bytes-find-byte-in elem vs ve 34) 0) nil)
+        (t
+         (let ((v (sub elem vs ve)))
+           (if (wt/valid-header-val-p v) v nil))))))
+
+  ;; Scan one Forwarded element once for singleton for/proto/host; fails closed on duplicates or unclosed quotes.
+  (def- fwd-parse-elem-loop ((elem str) (pos i64) (n i64) (has-q bool) (seen i64)
+                             (fv (? str)) (pv (? str)) (hv (? str)))
+    -> (values (? str) (? str) (? str))
+    (if (fx>= pos n)
+      (values fv pv hv)
+      (let ((end (if has-q
+                   (fwd-delim-end elem pos n 59)
+                   (let ((sc (bytes-find-byte-in elem pos n 59))) (if (fx< sc 0) n sc)))))
+        (if (fx< end 0)
+          (values nil nil nil)
+          (let* ((eqp (bytes-find-byte-in elem pos end 61))
+                 (next (if (fx>= end n) n (fx+ end 1)))
+                 (kind (if (fx> eqp pos) (fwd-key-kind elem pos eqp) 0)))
+            (if (fx= kind 0)
+              (fwd-parse-elem-loop elem next n has-q seen fv pv hv)
+              (let* ((dup (not (fx= (fxand seen kind) 0)))
+                     (val (if dup nil (fwd-param-val elem (fx+ eqp 1) end)))
+                     (seen1 (fxor seen kind)))
+                (cond
+                  ((fx= kind 1) (fwd-parse-elem-loop elem next n has-q seen1 val pv hv))
+                  ((fx= kind 2) (fwd-parse-elem-loop elem next n has-q seen1 fv val hv))
+                  (t (fwd-parse-elem-loop elem next n has-q seen1 fv pv val))))))))))
+
+  ;; Parse singleton for, proto, and host parameters from one quote-aware RFC 7239 Forwarded element.
+  (def- fwd-parse-elem ((elem str) (pos i64) (n i64)) -> (values (? str) (? str) (? str))
+    (fwd-parse-elem-loop elem pos n (fx>= (bytes-find-byte-in elem pos n 34) 0) 0 nil nil nil))
+
+  ;; Walk one Forwarded header line right-to-left from end down to 0, then continue onto earlier lines.
+  ;; Stops at the first untrusted or malformed hop so client bytes further left can never steer element splitting.
+  (def- walk-fwd-line-rtl ((s str) (end i64) (prev-lines (list str)) (cfg TrustedProxyCfg) (hops-used i64)
+                           (last-valid str) (proto-acc (? str)) (host-acc (? str)))
+    -> (values str bool (? str) (? str))
+    (let ((max-h (trustedproxycfg-max-hops cfg)))
+      (if (fx>= hops-used max-h)
+        (values last-valid nil proto-acc host-acc)
+        (let* ((c (fwd-prev-comma-rtl s (fx- end 1)))
+               (elem-start (fx+ c 1))
+               (has-more (or (fx>= c 0) (not (null prev-lines)))))
+          (bind ((raw-for (? str)) (raw-proto (? str)) (raw-host (? str)))
+            (fwd-parse-elem s elem-start end)
+            (let ((ip (if (null raw-for) nil (extract-peer-ip raw-for))))
+              (if (null ip)
+                (values last-valid nil proto-acc host-acc)
+                (let ((addr (ip-parse ip)))
+                  (if (null addr)
+                    (values last-valid nil proto-acc host-acc)
+                    (let ((p1 (if (null proto-acc) raw-proto proto-acc))
+                          (h1 (if (null host-acc) raw-host host-acc)))
+                      (cond
+                        ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1))
+                        ((fx>= c 0)
+                         (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1))
+                        (t
+                         (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1)))))))))))))
+
+  ;; Walk reversed Forwarded header lines right-to-left across trusted proxy hops in one lazy pass.
+  (def- walk-fwd-lines-rtl ((lines-rtl (list str)) (cfg TrustedProxyCfg) (hops-used i64)
+                            (last-valid str) (proto-acc (? str)) (host-acc (? str)))
+    -> (values str bool (? str) (? str))
+    (if (null lines-rtl)
+      (values last-valid (fx> (trustedproxycfg-max-hops cfg) 0) proto-acc host-acc)
+      (let ((h (car lines-rtl)))
+        (walk-fwd-line-rtl h (len h) (cdr lines-rtl) cfg hops-used last-valid proto-acc host-acc))))
+
+  ;; Validate X-Forwarded-Proto or Forwarded proto= (only when every walked hop is trusted): accepts "http"/"https".
+  (def- resolve-forwarded-proto ((xfps (list str)) (fwd-proto (? str)) (xf-trust bool) (fallback str)) -> str
+    (cond
+      ((not (null xfps))
+       (if (and xf-trust (null (cdr xfps)))
+         (let ((v (wt/ascii-lower (wt/trim-ows (car xfps)))))
+           (if (or (equal v "http") (equal v "https")) v fallback))
+         fallback))
+      ((and xf-trust (not (null fwd-proto)))
+       (let ((lv (wt/ascii-lower fwd-proto)))
+         (if (or (equal lv "http") (equal lv "https")) lv fallback)))
+      (t fallback)))
+
+  ;; Validate X-Forwarded-Host or Forwarded host= (only when every walked hop is trusted) against strict RFC 9110 authority.
+  (def- resolve-forwarded-host ((xfhs (list str)) (fwd-host (? str)) (xf-trust bool) (fallback str)) -> str
+    (cond
+      ((not (null xfhs))
+       (if (and xf-trust (null (cdr xfhs)))
+         (let ((v (wt/trim-ows (car xfhs))))
+           (if (proxy-valid-authority-p v) v fallback))
+         fallback))
+      ((and xf-trust (not (null fwd-host)) (proxy-valid-authority-p fwd-host)) fwd-host)
+      (t fallback)))
+
+  ;; Extract client IP, scheme, and host fail-closed: ignores ALL forwarded headers unless peer-addr is trusted,
+  ;; fails closed when XFF and Forwarded mix, isolates Forwarded from X-Forwarded-Proto/Host, and requires full trust.
+  (def proxy-extract-client ((req wt/WebReq) (cfg TrustedProxyCfg)) -> ClientInfo
+    (let* ((raw-peer (wt/webreq-peer-addr req))
+           (peer-ip (extract-peer-ip raw-peer))
+           (def-proto (req-socket-proto req))
+           (def-host (req-fallback-host req)))
+      (cond
+        ((null peer-ip) (make-clientinfo raw-peer def-proto def-host nil))
+        ((not (ip-trusted-p peer-ip cfg))
+         (make-clientinfo peer-ip def-proto def-host nil))
+        (t
+         (let* ((xffs (wt/req-headers-all req "x-forwarded-for"))
+                (fwds (wt/req-headers-all req "forwarded"))
+                (xfps (wt/req-headers-all req "x-forwarded-proto"))
+                (xfhs (wt/req-headers-all req "x-forwarded-host")))
+           (cond
+             ((and (not (null xffs)) (not (null fwds)))
+              (make-clientinfo peer-ip def-proto def-host t))
+             ((not (null xffs))
+              (let* ((walk-res (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
+                     (client-ip (car walk-res))
+                     (xf-trust (cdr walk-res)))
+                (make-clientinfo client-ip
+                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
+                  (resolve-forwarded-host xfhs nil xf-trust def-host)
+                  t)))
+             ((not (null fwds))
+              (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)))
+                (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)
+                (make-clientinfo client-ip
+                  (resolve-forwarded-proto nil fwd-p xf-trust def-proto)
+                  (resolve-forwarded-host nil fwd-h xf-trust def-host)
+                  t)))
+             (t
+              (let ((xf-trust (fx> (trustedproxycfg-max-hops cfg) 0)))
+                (make-clientinfo peer-ip
+                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
+                  (resolve-forwarded-host xfhs nil xf-trust def-host)
+                  t)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RFC 9110 7.6.1 Hop-by-Hop Sanitizer & Upstream Forwarding Header Prep
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff lowercase header name lk is one of the standard RFC 9110 7.6.1 hop-by-hop fields.
+  (def proxy-hop-by-hop-p ((name str)) -> bool
+    (let ((lk (wt/ascii-lower name)))
+      (or (equal lk "connection")
+          (equal lk "keep-alive")
+          (equal lk "proxy-authenticate")
+          (equal lk "proxy-authorization")
+          (equal lk "proxy-connection")
+          (equal lk "te")
+          (equal lk "trailer")
+          (equal lk "transfer-encoding")
+          (equal lk "upgrade"))))
+
+  ;; Split one Connection header value into lowercased nominated header names added to set m.
+  (def- parse-conn-tokens ((s str) (pos i64) (n i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= pos n)
+      m
+      (let* ((c (bytes-find-byte-in s pos n 44))
+             (end (if (fx< c 0) n c))
+             (tok (wt/ascii-lower (wt/trim-ows (sub s pos end))))
+             (m1 (if (wt/valid-header-name-p tok) (put m tok t) m)))
+        (if (fx< c 0) m1 (parse-conn-tokens s (fx+ c 1) n m1)))))
+
+  ;; Collect all header names nominated by every Connection header in hs.
+  (def- collect-conn-nominated ((hs (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (if (null hs)
+      m
+      (let* ((kv (car hs))
+             (lk (wt/ascii-lower (car kv))))
+        (if (equal lk "connection")
+          (collect-conn-nominated (cdr hs) (parse-conn-tokens (cdr kv) 0 (len (cdr kv)) m))
+          (collect-conn-nominated (cdr hs) m)))))
+
+  ;; Filter out all RFC 9110 7.6.1 hop-by-hop fields and any field nominated inside Connection headers.
+  (def- strip-hop-loop ((hs (list (pair str str))) (nom (map str bool)) (acc (list (pair str str))))
+    -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let* ((kv (car hs))
+             (lk (wt/ascii-lower (car kv))))
+        (if (or (proxy-hop-by-hop-p lk) (has nom lk))
+          (strip-hop-loop (cdr hs) nom acc)
+          (strip-hop-loop (cdr hs) nom (cons kv acc))))))
+
+  ;; Strip all RFC 9110 7.6.1 hop-by-hop headers PLUS every header listed in any Connection header.
+  (def proxy-strip-hop-by-hop ((headers (list (pair str str)))) -> (list (pair str str))
+    (strip-hop-loop headers (collect-conn-nominated headers (map)) nil))
+
+  ;; Drop proxy-rebuilt forwarding/framing headers and any invalid header names/values (anti-CRLF).
+  (def- filter-upstream-hdrs ((hs (list (pair str str))) (acc (list (pair str str))) (via-acc (list str)))
+    -> (pair (list (pair str str)) (list str))
+    (if (null hs)
+      (cons (reverse acc) (reverse via-acc))
+      (let* ((kv (car hs))
+             (k (car kv))
+             (v (cdr kv))
+             (lk (wt/ascii-lower k)))
+        (cond
+          ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v)))
+           (filter-upstream-hdrs (cdr hs) acc via-acc))
+          ((or (equal lk "host") (equal lk "content-length") (equal lk "expect")
+               (equal lk "x-forwarded-for") (equal lk "x-forwarded-proto")
+               (equal lk "x-forwarded-host") (equal lk "forwarded"))
+           (filter-upstream-hdrs (cdr hs) acc via-acc))
+          ((equal lk "via")
+           (filter-upstream-hdrs (cdr hs) acc (cons (wt/trim-ows v) via-acc)))
+          (t (filter-upstream-hdrs (cdr hs) (cons kv acc) via-acc))))))
+
+  ;; Join non-empty strings with ", " into a single string.
+  (def- join-comma ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((x (car xs)))
+        (if (fx= (len x) 0)
+          (join-comma (cdr xs) first sb)
+          (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
+            (join-comma (cdr xs) nil (strbuf-push-str! sb1 x)))))))
+
+  ;; Collect only syntactically valid IPs from incoming X-Forwarded-For left-to-right (anti-CRLF/injection).
+  (def- valid-xff-ips ((tokens (list str)) (acc (list str))) -> (list str)
+    (if (null tokens)
+      (reverse acc)
+      (let ((tok (car tokens)))
+        (if (ip-valid-p tok)
+          (valid-xff-ips (cdr tokens) (cons tok acc))
+          (valid-xff-ips (cdr tokens) acc)))))
+
+  ;; Build sanitized upstream request headers: strips hop-by-hop + CRLF, appends clean X-Forwarded-* and Via.
+  (def proxy-prepare-upstream-headers ((req wt/WebReq) (cfg TrustedProxyCfg) (via-name str)) -> (list (pair str str))
+    (let* ((ci (proxy-extract-client req cfg))
+           (peer-ip (extract-peer-ip (wt/webreq-peer-addr req)))
+           (stripped (proxy-strip-hop-by-hop (wt/webreq-headers req)))
+           (fv (filter-upstream-hdrs stripped nil nil))
+           (base (car fv))
+           (prev-vias (cdr fv))
+           (pseudo (if (wt/valid-header-name-p via-name) via-name "alienweb"))
+           (self-via (cat "1.1 " pseudo))
+           (raw-via (join-comma (append prev-vias (list self-via)) t (strbuf-new 64)))
+           (via-val (if (wt/valid-header-val-p raw-via) raw-via self-via))
+           (xff-list
+             (cond
+               ((clientinfo-trusted-p ci)
+                (let ((prior (valid-xff-ips (reverse (collect-xff-rtl (wt/req-headers-all req "x-forwarded-for") nil)) nil)))
+                  (if (null peer-ip) prior (append prior (list peer-ip)))))
+               ((null peer-ip) nil)
+               (t (list peer-ip))))
+           (raw-xff (join-comma xff-list t (strbuf-new 64)))
+           (xff-val
+             (cond
+               ((wt/valid-header-val-p raw-xff) raw-xff)
+               ((null peer-ip) "")
+               (t peer-ip)))
+           (h1 (if (fx> (len xff-val) 0) (append base (list (cons "x-forwarded-for" xff-val))) base))
+           (h2 (append h1 (list (cons "x-forwarded-proto" (clientinfo-proto ci)))))
+           (h3 (if (fx> (len (clientinfo-host ci)) 0)
+                 (append h2 (list (cons "x-forwarded-host" (clientinfo-host ci))))
+                 h2)))
+      (append h3 (list (cons "via" via-val)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Pure Upstream Selector & Passive Circuit Breaker State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Load balancing strategy across healthy upstream targets.
+  (data LbStrategy
+    (LbRoundRobin)
+    (LbLeastConns))
+
+  ;; Mutable-in-actor snapshot of a single backend target and its passive circuit breaker state.
+  (struct UpstreamTarget
+    (host str)
+    (port i64)
+    (weight i64)
+    (healthy bool)
+    (conns i64)
+    (failures i64)
+    (open-until-ms i64))
+
+  ;; Passive circuit breaker and upstream transport timeout/size configuration.
+  (struct CircuitCfg
+    (failure-threshold i64)
+    (cooldown-ms i64)
+    (connect-timeout-ms i64)
+    (read-timeout-ms i64)
+    (max-body-bytes i64))
+
+  ;; Construct a fresh healthy UpstreamTarget with clamped positive weight.
+  (def upstream-target-new ((host str) (port i64) (weight i64)) -> UpstreamTarget
+    (make-upstreamtarget host port (if (fx< weight 1) 1 weight) t 0 0 0))
+
+  ;; Default circuit breaker & upstream timeouts (3 failures, 10s cooldown, 2s connect, 10s read, 1 MiB body).
+  (def default-circuit-cfg () -> CircuitCfg
+    (make-circuitcfg 3 10000 2000 10000 (wt/WEB-DEFAULT-BODY-BYTES)))
+
+  ;; True iff target is healthy OR its open circuit cooldown has elapsed with zero in-flight probe (anti-thundering-herd).
+  (def upstream-target-available-p ((tgt UpstreamTarget) (now-ms i64)) -> bool
+    (or (upstreamtarget-healthy tgt)
+        (and (fx> (upstreamtarget-open-until-ms tgt) 0)
+             (fx>= now-ms (upstreamtarget-open-until-ms tgt))
+             (fx= (upstreamtarget-conns tgt) 0))))
+
+  ;; Increment in-flight connection counter on target.
+  (def upstream-acquire-conn ((tgt UpstreamTarget)) -> UpstreamTarget
+    (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+      (upstreamtarget-healthy tgt) (fx+ (upstreamtarget-conns tgt) 1)
+      (upstreamtarget-failures tgt) (upstreamtarget-open-until-ms tgt)))
+
+  ;; Neutrally release one in-flight connection slot without altering healthy/failures/cooldown state.
+  (def upstream-release-conn ((tgt UpstreamTarget)) -> UpstreamTarget
+    (let ((c1 (fx- (upstreamtarget-conns tgt) 1)))
+      (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+        (upstreamtarget-healthy tgt) (if (fx< c1 0) 0 c1)
+        (upstreamtarget-failures tgt) (upstreamtarget-open-until-ms tgt))))
+
+  ;; Record a successful upstream exchange: decrements conns, resets failures, and closes half-open circuit.
+  (def upstream-record-success ((tgt UpstreamTarget)) -> UpstreamTarget
+    (let ((c1 (fx- (upstreamtarget-conns tgt) 1)))
+      (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+        t (if (fx< c1 0) 0 c1) 0 0)))
+
+  ;; Record a failed upstream exchange: trips/re-opens passive circuit once failures reach threshold.
+  (def upstream-record-failure ((tgt UpstreamTarget) (threshold i64) (cooldown-ms i64) (now-ms i64)) -> UpstreamTarget
+    (let* ((c1 (fx- (upstreamtarget-conns tgt) 1))
+           (conns (if (fx< c1 0) 0 c1))
+           (th (if (fx< threshold 1) 1 threshold))
+           (cd (if (fx< cooldown-ms 1) 1 cooldown-ms))
+           (f1 (fx+ (upstreamtarget-failures tgt) 1))
+           (trip (or (fx>= f1 th) (not (upstreamtarget-healthy tgt)))))
+      (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+        (not trip) conns f1 (if trip (fx+ now-ms cd) (upstreamtarget-open-until-ms tgt)))))
+
+  ;; Scan targets round-robin starting at start, returning first available index or nil.
+  (def- select-rr-loop ((ts (pvec UpstreamTarget)) (n i64) (start i64) (step i64) (now-ms i64)) -> (? i64)
+    (if (fx>= step n)
+      nil
+      (let ((idx (fxmod (fx+ start step) n)))
+        (if (upstream-target-available-p (pvec-ref ts idx) now-ms)
+          idx
+          (select-rr-loop ts n start (fx+ step 1) now-ms)))))
+
+  ;; True iff candidate target a has strictly lower weighted connection load than current best b.
+  (def- lower-load-p ((a UpstreamTarget) (b UpstreamTarget)) -> bool
+    (let ((wa (if (fx< (upstreamtarget-weight a) 1) 1 (upstreamtarget-weight a)))
+          (wb (if (fx< (upstreamtarget-weight b) 1) 1 (upstreamtarget-weight b))))
+      (fx< (fx* (upstreamtarget-conns a) wb) (fx* (upstreamtarget-conns b) wa))))
+
+  ;; Scan all targets starting at start, picking the available target with lowest weighted active connections.
+  (def- select-lc-loop ((ts (pvec UpstreamTarget)) (n i64) (start i64) (step i64) (now-ms i64) (best (? i64)))
+    -> (? i64)
+    (if (fx>= step n)
+      best
+      (let* ((idx (fxmod (fx+ start step) n))
+             (cand (pvec-ref ts idx)))
+        (if (not (upstream-target-available-p cand now-ms))
+          (select-lc-loop ts n start (fx+ step 1) now-ms best)
+          (let ((nb (if (or (null best) (lower-load-p cand (pvec-ref ts best))) idx best)))
+            (select-lc-loop ts n start (fx+ step 1) now-ms nb))))))
+
+  ;; Pure load-balancer selection returning (selected-index-or-nil . next-rr-cursor), skipping open circuits.
+  (def proxy-select-target ((targets (pvec UpstreamTarget)) (strategy LbStrategy) (rr-cursor i64) (now-ms i64))
+    -> (pair (? i64) i64)
+    (let ((n (pvec-len targets)))
+      (if (fx<= n 0)
+        (cons nil 0)
+        (let* ((start (if (fx< rr-cursor 0) 0 (fxmod rr-cursor n)))
+               (sel (match strategy
+                      ((LbRoundRobin) (select-rr-loop targets n start 0 now-ms))
+                      ((LbLeastConns) (select-lc-loop targets n start 0 now-ms nil)))))
+          (if (null sel)
+            (cons nil start)
+            (cons sel (fxmod (fx+ sel 1) n)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. ProxyPool Actor (Monitored Lease Tracking & Passive Circuit Breaker)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to rt_acr_pid_alive (zero monitor/alloc).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; Active lease returned by proxy-pool-acquire, binding a unique monotonic lease ID to a target index.
+  (struct PoolLease
+    (id i64)
+    (idx i64)
+    (target UpstreamTarget))
+
+  ;; Completion classification reported for an active PoolLease.
+  (data PoolOutcome
+    (PoolOk)
+    (PoolFail)
+    (PoolNeutral))
+
+  ;; Replies emitted by the ProxyPool actor.
+  (data PoolAck
+    (PoolAcquired (tag i64) (lid i64) (idx i64) (target UpstreamTarget))
+    (PoolNone (tag i64))
+    (PoolSnap (tag i64) (targets (pvec UpstreamTarget)))
+    (PoolStopped (tag i64)))
+
+  ;; Requests handled by the ProxyPool actor.
+  (data PoolMsg
+    (PoolAcquire (who (pid PoolAck)) (tag i64))
+    (PoolReport (lid i64) (outcome PoolOutcome))
+    (PoolCancel (who (pid PoolAck)) (tag i64))
+    (PoolSnapshot (who (pid PoolAck)) (tag i64))
+    (PoolStop (who (pid PoolAck)) (tag i64)))
+
+  ;; Opaque handle to a running ProxyPool actor.
+  (struct ProxyPool
+    (pid (pid PoolMsg)))
+
+  ;; Convert a list of UpstreamTargets into a persistent vector.
+  (def- list-to-pvec-targets ((xs (list UpstreamTarget)) (acc (pvec UpstreamTarget))) -> (pvec UpstreamTarget)
+    (if (null xs) acc (list-to-pvec-targets (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Remove all occurrences of lid from lids preserving order.
+  (def- remove-i64 ((xs (list i64)) (v i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) v) (remove-i64 (cdr xs) v acc))
+      (t (remove-i64 (cdr xs) v (cons (car xs) acc)))))
+
+  ;; Remove one lease ID from by-pid[who], deleting the map entry when empty.
+  (def- pool-drop-pid-lid ((by-pid (map (pid PoolAck) (list i64))) (who (pid PoolAck)) (lid i64))
+    -> (map (pid PoolAck) (list i64))
+    (let ((rest (remove-i64 (get-or by-pid who nil) lid nil)))
+      (if (null rest) (del by-pid who) (put by-pid who rest))))
+
+  ;; Apply a PoolOutcome to target idx in ts.
+  (def- pool-apply-outcome ((ts (pvec UpstreamTarget)) (idx i64) (out PoolOutcome) (cfg CircuitCfg) (now-ms i64))
+    -> (pvec UpstreamTarget)
+    (let* ((t0 (pvec-ref ts idx))
+           (t1 (match out
+                 ((PoolOk) (upstream-record-success t0))
+                 ((PoolFail) (upstream-record-failure t0 (circuitcfg-failure-threshold cfg)
+                               (circuitcfg-cooldown-ms cfg) now-ms))
+                 ((PoolNeutral) (upstream-release-conn t0)))))
+      (pvec-set ts idx t1)))
+
+  ;; Neutrally release every lease in lids (used on monitored caller DOWN so targets never wedge).
+  (def- pool-release-lids ((lids (list i64)) (ts (pvec UpstreamTarget))
+                           (leases (map i64 (tuple i64 (pid PoolAck) i64))))
+    -> (pair (pvec UpstreamTarget) (map i64 (tuple i64 (pid PoolAck) i64)))
+    (if (null lids)
+      (cons ts leases)
+      (let* ((lid (car lids))
+             (ent (get leases lid)))
+        (if (null ent)
+          (pool-release-lids (cdr lids) ts leases)
+          (let ((idx (at ent 0)))
+            (pool-release-lids (cdr lids)
+              (pvec-set ts idx (upstream-release-conn (pvec-ref ts idx)))
+              (del leases lid)))))))
+
+  ;; Find the active lease ID in lids matching acquire tag, or nil if none.
+  (def- find-lid-by-tag ((lids (list i64)) (tag i64) (leases (map i64 (tuple i64 (pid PoolAck) i64)))) -> (? i64)
+    (if (null lids)
+      nil
+      (let* ((lid (car lids))
+             (ent (get leases lid)))
+        (if (and (not (null ent)) (fx= (at ent 2) tag))
+          lid
+          (find-lid-by-tag (cdr lids) tag leases)))))
+
+  ;; ProxyPool actor loop: monitors callers once per live PID, issues unique lease IDs, and reclaims on DOWN/cancel.
+  (def- pool-loop ((ts (pvec UpstreamTarget)) (strat LbStrategy) (cursor i64) (cfg CircuitCfg) (next-lid i64)
+                   (leases (map i64 (tuple i64 (pid PoolAck) i64)))
+                   (by-pid (map (pid PoolAck) (list i64))) (mon (map (pid PoolAck) bool)))
+    -> sym (!io !actors)
+    (recv-match
+      ((PoolAcquire who tag)
+       (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+              (sr (proxy-select-target ts strat cursor now-ms))
+              (sel (car sr))
+              (nc (cdr sr)))
+         (if (null sel)
+           (progn
+             (send who (PoolNone tag))
+             (pool-loop ts strat nc cfg next-lid leases by-pid mon))
+           (let* ((t1 (upstream-acquire-conn (pvec-ref ts sel)))
+                  (mon1 (if (has mon who) mon (progn (monitor who) (put mon who t))))
+                  (leases1 (put leases next-lid (vec sel who tag)))
+                  (by-pid1 (put by-pid who (cons next-lid (get-or by-pid who nil)))))
+             (send who (PoolAcquired tag next-lid sel t1))
+             (pool-loop (pvec-set ts sel t1) strat nc cfg (fx+ next-lid 1) leases1 by-pid1 mon1)))))
+      ((PoolReport lid out)
+       (let ((ent (get leases lid)))
+         (if (null ent)
+           (pool-loop ts strat cursor cfg next-lid leases by-pid mon)
+           (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+                  (idx (at ent 0))
+                  (who (at ent 1))
+                  (ts1 (pool-apply-outcome ts idx out cfg now-ms)))
+             (pool-loop ts1 strat cursor cfg next-lid (del leases lid) (pool-drop-pid-lid by-pid who lid) mon)))))
+      ((PoolCancel who tag)
+       (let ((lid (find-lid-by-tag (get-or by-pid who nil) tag leases)))
+         (if (null lid)
+           (pool-loop ts strat cursor cfg next-lid leases by-pid mon)
+           (let* ((ent (get leases lid))
+                  (idx (at ent 0))
+                  (ts1 (pvec-set ts idx (upstream-release-conn (pvec-ref ts idx)))))
+             (pool-loop ts1 strat cursor cfg next-lid (del leases lid) (pool-drop-pid-lid by-pid who lid) mon)))))
+      ((list 'down from _reason)
+       (let ((rl (pool-release-lids (get-or by-pid from nil) ts leases)))
+         (pool-loop (car rl) strat cursor cfg next-lid (cdr rl) (del by-pid from) (del mon from))))
+      ((PoolSnapshot who tag)
+       (send who (PoolSnap tag ts))
+       (pool-loop ts strat cursor cfg next-lid leases by-pid mon))
+      ((PoolStop who tag)
+       (send who (PoolStopped tag))
+       'stopped)))
+
+  ;; Start a ProxyPool actor managing targets under strategy and passive circuit breaker cfg.
+  (def proxy-pool-start ((targets (list UpstreamTarget)) (strategy LbStrategy) (cfg CircuitCfg))
+    -> (res/Result ProxyPool str) (!io !actors)
+    (cond
+      ((null targets) (res/Err "proxy-pool: at least one upstream target is required"))
+      ((fx< (circuitcfg-failure-threshold cfg) 1) (res/Err "proxy-pool: failure-threshold must be >= 1"))
+      ((fx< (circuitcfg-cooldown-ms cfg) 1) (res/Err "proxy-pool: cooldown-ms must be >= 1"))
+      (t
+       (let* ((pv (list-to-pvec-targets targets (pvec-empty)))
+              ((p (pid PoolMsg)) (spawn (lambda () (pool-loop pv strategy 0 cfg 1 (map) (map) (map))) nil)))
+         (res/Ok (make-proxypool p))))))
+
+  ;; Wait for PoolAcquire reply using liveness-checked slices so a stopped pool returns nil immediately.
+  (def- pool-await-acquire ((pp (pid PoolMsg)) (me (pid PoolAck)) (tag i64) (slice-ms i64) (dl-ns i64))
+    -> (? PoolLease) (!io !actors)
+    (let* ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+           (last (fx<= rem-ms slice-ms))
+           (wait-ms (cond ((not last) slice-ms) ((fx> rem-ms 0) rem-ms) (t 0))))
+      (recv-match
+        ((PoolAcquired tg lid idx tgt) :when (fx= tg tag) (make-poollease lid idx tgt))
+        ((PoolNone tg) :when (fx= tg tag) nil)
+        ((:after wait-ms)
+         (cond
+           (last
+            (if (__acr_rt_pid_alive pp) (send pp (PoolCancel me tag)) nil)
+            nil)
+           ((__acr_rt_pid_alive pp)
+            (pool-await-acquire pp me tag (if (fx< slice-ms 160) (fx* slice-ms 2) 250) dl-ns))
+           (t
+            (recv-match
+              ((PoolAcquired tg lid idx tgt) :when (fx= tg tag) (make-poollease lid idx tgt))
+              ((PoolNone tg) :when (fx= tg tag) nil)
+              ((:after 0) nil))))))))
+
+  ;; Acquire the next available upstream target lease from pool, or nil if none available or pool stopped.
+  (def proxy-pool-acquire ((pool ProxyPool)) -> (? PoolLease) (!io !actors)
+    (let ((pp (proxypool-pid pool)))
+      (if (not (__acr_rt_pid_alive pp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid PoolAck)) (self)))
+          (send pp (PoolAcquire me tag))
+          (pool-await-acquire pp me tag 20 (fx+ (net/acr-monotonic-ns) 5000000000))))))
+
+  ;; Report success or upstream failure for an active PoolLease (duplicate/stale leases are safely ignored).
+  (def proxy-pool-report ((pool ProxyPool) (lease PoolLease) (ok bool)) -> bool !actors
+    (send (proxypool-pid pool) (PoolReport (poollease-id lease) (if ok (PoolOk) (PoolFail))))
+    t)
+
+  ;; Neutrally release an active PoolLease without tripping or resetting the target's circuit breaker.
+  (def proxy-pool-release ((pool ProxyPool) (lease PoolLease)) -> bool !actors
+    (send (proxypool-pid pool) (PoolReport (poollease-id lease) (PoolNeutral)))
+    t)
+
+  ;; Fetch a consistent point-in-time snapshot of all targets in pool (nil if stopped).
+  (def proxy-pool-snapshot ((pool ProxyPool)) -> (? (pvec UpstreamTarget)) (!io !actors)
+    (let ((pp (proxypool-pid pool)))
+      (if (not (__acr_rt_pid_alive pp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid PoolAck)) (self)))
+          (send pp (PoolSnapshot me tag))
+          (recv-match
+            ((PoolSnap tg ts) :when (fx= tg tag) ts)
+            ((:after 5000) nil))))))
+
+  ;; Stop a ProxyPool actor cleanly.
+  (def proxy-pool-stop ((pool ProxyPool)) -> bool (!io !actors)
+    (let ((pp (proxypool-pid pool)))
+      (if (not (__acr_rt_pid_alive pp))
+        t
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid PoolAck)) (self)))
+          (send pp (PoolStop me tag))
+          (recv-match
+            ((PoolStopped tg) :when (fx= tg tag) t)
+            ((:after 5000) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Live ACR HTTP/1.1 Upstream Forwarding (Bounded, Fail-Closed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s contains only visible ASCII bytes (33..126) safe for an HTTP/1.1 request target.
+  (def- safe-req-target-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (and (fx>= b 33) (fx<= b 126))) (safe-req-target-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Format Host header value from target host and port, bracketing IPv6 literals.
+  (def- target-host-header ((tgt UpstreamTarget)) -> str
+    (let ((h (upstreamtarget-host tgt))
+          (p (upstreamtarget-port tgt)))
+      (if (and (fx>= (bytes-find-byte h 0 58) 0) (not (fx= (byte h 0) 91)))
+        (cat "[" h "]:" (str p))
+        (cat h ":" (str p)))))
+
+  ;; Append sanitized (name . value) headers into !strbuf.
+  (def- push-hdrs! ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null hs)
+      sb
+      (let* ((kv (car hs))
+             ((sb1 !strbuf) (strbuf-push-str! sb (car kv)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (cdr kv)))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+        (push-hdrs! (cdr hs) sb4))))
+
+  ;; Validate incoming request method and target before acquiring any pool slot (0 = valid, else 400/405/501).
+  (def- validate-proxy-req ((req wt/WebReq)) -> i64
+    (let* ((meth (wt/webreq-method req))
+           (path (wt/webreq-path req))
+           (rq (wt/webreq-raw-query req))
+           (target (if (fx= (len rq) 0) path (cat path "?" rq))))
+      (cond
+        ((equal meth "TRACE") 405)
+        ((equal meth "CONNECT") 501)
+        ((or (not (wt/valid-header-name-p meth))
+             (fx= (len path) 0)
+             (not (fx= (byte path 0) 47))
+             (not (safe-req-target-p target 0 (len target))))
+         400)
+        (t 0))))
+
+  ;; Serialize an upstream HTTP/1.1 request wire buffer with Connection: close and authoritative Host/Content-Length.
+  (def- build-upstream-wire ((req wt/WebReq) (tgt UpstreamTarget) (tcfg TrustedProxyCfg) (via str))
+    -> (res/Result str i64)
+    (let ((vst (validate-proxy-req req)))
+      (if (fx> vst 0)
+        (res/Err vst)
+        (let* ((meth (wt/webreq-method req))
+               (path (wt/webreq-path req))
+               (rq (wt/webreq-raw-query req))
+               (target (if (fx= (len rq) 0) path (cat path "?" rq)))
+               (body (match (wt/webreq-body req) ((wt/ReqEmpty) "") ((wt/ReqBytes b) b)))
+               (hdrs (proxy-prepare-upstream-headers req tcfg via))
+               (ci (proxy-extract-client req tcfg))
+               (host-v (if (fx> (len (clientinfo-host ci)) 0) (clientinfo-host ci) (target-host-header tgt)))
+               ((sb0 !strbuf) (strbuf-new 512))
+               ((sb1 !strbuf) (strbuf-push-str! sb0 (cat meth " " target " HTTP/1.1\r\nHost: " host-v "\r\n")))
+               ((sb2 !strbuf) (push-hdrs! hdrs sb1))
+               ((sb3 !strbuf) (strbuf-push-str! sb2 "Connection: close\r\n"))
+               ((sb4 !strbuf) (if (or (fx> (len body) 0)
+                                      (not (or (equal meth "GET") (equal meth "HEAD") (equal meth "OPTIONS"))))
+                                (strbuf-push-str! sb3 (cat "Content-Length: " (str (len body)) "\r\n\r\n"))
+                                (strbuf-push-str! sb3 "\r\n")))
+               ((sb5 !strbuf) (if (fx> (len body) 0) (strbuf-push-str! sb4 body) sb4)))
+          (res/Ok (strbuf-to-str sb5))))))
+
+  ;; Write all bytes of data to fd under absolute deadline dl-ns, returning 0 on success, 504 on timeout, 502 on error.
+  (def- upstream-write-all ((fd i64) (data str) (off i64) (n i64) (dl-ns i64)) -> i64 !io
+    (if (fx>= off n)
+      0
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          504
+          (let* ((chunk (if (fx= off 0) data (sub data off n)))
+                 (w (net/acr-tcp-write-opt fd chunk (fx+ rem-ms 1))))
+            (cond
+              ((null w) (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502))
+              ((fx<= w 0) 502)
+              (t (upstream-write-all fd data (fx+ off w) n dl-ns))))))))
+
+  ;; Incrementally read upstream HTTP/1.1 response headers under dl-ns and max-bytes (O(N) 3-byte overlap tail).
+  (def- upstream-read-head ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
+    -> (res/Result (pair str i64) i64) !io
+    (if (fx>= tot max-bytes)
+      (res/Err 502)
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (res/Err 504)
+          (let ((chunk (net/acr-tcp-read-opt fd 4096 (fx+ rem-ms 1))))
+            (cond
+              ((null chunk) (res/Err (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+              ((fx= (len chunk) 0) (res/Err 502))
+              (t
+               (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
+                      (phit (string-find probe "\r\n\r\n" 0))
+                      (chunks1 (cons chunk chunks))
+                      (tot1 (fx+ tot (len chunk))))
+                 (if (fx>= phit 0)
+                   (let* ((full (bytes-concat (reverse chunks1)))
+                          (hend (fx+ (fx- tot (len tail)) phit)))
+                     (if (fx> hend max-bytes) (res/Err 502) (res/Ok (cons full hend))))
+                   (let* ((plen (len probe))
+                          (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
+                     (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
+
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, then SP or the end),
+  ;; or -1 when the line is malformed.
+  (def- resp-status-code ((raw str) (eol i64)) -> i64
+    (if (or (fx< eol 12)
+            (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
+            (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
+      -1
+      (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
+        (if (null st) -1 st))))
+
+  ;; Parse HTTP/1.x status line from raw[0..eol), returning final status 200..599 or 502 error.
+  (def- parse-resp-status-line ((raw str) (eol i64)) -> (res/Result i64 i64)
+    (let ((st (resp-status-code raw eol)))
+      (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
+
+  ;; Read upstream response heads from pre and fd until a final one, skipping interim 1xx responses (RFC 9110 15.2:
+  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; returns the
+  ;; final head buffer and the index of its blank line.
+  (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+    (let* ((n (len pre))
+           (hit (string-find pre "\r\n\r\n" 0))
+           (hr (cond
+                 ((fx< hit 0)
+                  (upstream-read-head fd (if (fx= n 0) nil (list pre)) (if (fx> n 3) (sub pre (fx- n 3) n) pre) n
+                    budget dl-ns))
+                 ((fx> hit budget) (res/Err 502))
+                 (t (res/Ok (cons pre hit))))))
+      (match hr
+        ((res/Err st) (res/Err st))
+        ((res/Ok hp)
+         (let ((raw (car hp))
+               (hend (cdr hp)))
+           ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
+           (if (and (fx>= hend 12) (fx= (byte raw 9) 49)
+                    (let ((st (resp-status-code raw (string-find raw "\r\n" 0))))
+                      (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
+             (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)
+             hr))))))
+
+  ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
+  (def- parse-resp-hdrs ((raw str) (pos i64) (hend i64) (cnt i64) (acc (list (pair str str)))
+                         (has-cl bool) (cl i64) (chunked bool))
+    -> (res/Result (tuple (list (pair str str)) bool i64 bool) i64)
+    (cond
+      ((fx>= pos hend)
+       (if (and has-cl chunked)
+         (res/Err 502)
+         (res/Ok (vec (reverse acc) has-cl cl chunked))))
+      ((fx>= cnt (wt/WEB-MAX-HEADERS)) (res/Err 502))
+      (t
+       (let* ((eol0 (string-find raw "\r\n" pos))
+              (eol (if (or (fx< eol0 0) (fx> eol0 hend)) hend eol0))
+              (col (bytes-find-byte-in raw pos eol 58)))
+         (if (or (fx<= col pos) (fx>= col eol))
+           (res/Err 502)
+           (let* ((k (sub raw pos col))
+                  (v (wt/trim-ows (sub raw (fx+ col 1) eol)))
+                  (lk (wt/ascii-lower k)))
+             (cond
+               ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))) (res/Err 502))
+               ((equal lk "content-length")
+                (let ((pv (wt/parse-nonneg-i64-strict v)))
+                  (if (or has-cl (null pv))
+                    (res/Err 502)
+                    (parse-resp-hdrs raw (fx+ eol 2) hend (fx+ cnt 1) acc t pv chunked))))
+               ((equal lk "transfer-encoding")
+                (if (or chunked (not (equal (wt/ascii-lower v) "chunked")))
+                  (res/Err 502)
+                  (parse-resp-hdrs raw (fx+ eol 2) hend (fx+ cnt 1) acc has-cl cl t)))
+               (t
+                (parse-resp-hdrs raw (fx+ eol 2) hend (fx+ cnt 1) (cons (cons lk v) acc)
+                  has-cl cl chunked)))))))))
+
+  ;; Internal body-read classification separating local max-body limit hits from upstream failures.
+  (data BodyReadRes
+    (BrOk (body str))
+    (BrLimit)
+    (BrFail (status i64)))
+
+  ;; Internal upstream forwarding outcome separating client rejections, local body limits, and upstream failures.
+  (data FwdResult
+    (FwdOk (resp wt/WebResp))
+    (FwdClientErr (status i64))
+    (FwdLimitErr (status i64))
+    (FwdUpstreamErr (status i64)))
+
+  ;; Read exact need bytes from fd starting with existing chunks under dl-ns.
+  (def- upstream-read-exact ((fd i64) (chunks (list str)) (tot i64) (need i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (if (fx>= tot need)
+      (let ((full (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks)))))
+        (BrOk (if (fx= (len full) need) full (sub full 0 need))))
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (BrFail 504)
+          (let* ((want (fx- need tot))
+                 (cap (if (fx> want 8192) 8192 want))
+                 (c (net/acr-tcp-read-opt fd cap (fx+ rem-ms 1))))
+            (cond
+              ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+              ((fx= (len c) 0) (BrFail 502))
+              (t (upstream-read-exact fd (cons c chunks) (fx+ tot (len c)) need dl-ns))))))))
+
+  ;; Read until EOF from fd bounded by max-body bytes under dl-ns (BrLimit on max-body exceeded).
+  (def- upstream-read-eof ((fd i64) (chunks (list str)) (tot i64) (max-body i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (if (fx> tot max-body)
+      (BrLimit)
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (BrFail 504)
+          (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
+            (cond
+              ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+              ((fx= (len c) 0) (BrOk (if (null chunks) "" (bytes-concat (reverse chunks)))))
+              (t (upstream-read-eof fd (cons c chunks) (fx+ tot (len c)) max-body dl-ns))))))))
+
+  ;; Append one bounded 4 KiB read from fd to buf under dl-ns (504 past the deadline, 502 on EOF or error).
+  (def- read-more-buf ((fd i64) (buf str) (dl-ns i64)) -> (res/Result str i64) !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        (res/Err 504)
+        (let ((c (net/acr-tcp-read-opt fd 4096 (fx+ rem-ms 1))))
+          (cond
+            ((null c) (res/Err (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+            ((fx= (len c) 0) (res/Err 502))
+            (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))))
+
+  ;; True iff s[i..end) holds no control byte other than HTAB (DEL included), as chunk extensions require.
+  (def- no-ctl-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) nil)
+      (t (no-ctl-p s (fx+ i 1) end))))
+
+  ;; RFC 9112 7.1 text after the chunk-size digits: end of line, or BWS then ';' and CTL-free extension bytes.
+  ;; Junk after the size ("1 2") and trailing whitespace without an extension are rejected.
+  (def- chunk-ext-ok-p ((s str) (i i64) (end i64) (saw-ws bool)) -> bool
+    (if (fx>= i end)
+      (not saw-ws)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) end t))
+          ((fx= b 59) (no-ctl-p s (fx+ i 1) end))
+          (t nil)))))
+
+  ;; One pass over the chunk-size line s[i..eol): the size (at most 2^32-1) shifted left 11 bits plus the count of
+  ;; extension bytes after the digits (at most 1023, the line being capped at 1024 bytes), or -1 when the line breaks
+  ;; RFC 9112 7.1.
+  (def- chunk-line-scan ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> i64
+    (if (fx>= i eol)
+      (if (fx> nd 0) (fxshl acc 11) -1)
+      (let ((v (hex-val (byte s i))))
+        (cond
+          ((fx>= v 0)
+           (if (fx> acc 268435455) -1 (chunk-line-scan s (fx+ i 1) eol (fxor (fxshl acc 4) v) (fx+ nd 1))))
+          ((and (fx> nd 0) (chunk-ext-ok-p s i eol nil)) (fxor (fxshl acc 11) (fx- eol i)))
+          (t -1)))))
+
+  ;; Initial chunk budget word: chunk extension bytes allowed per body in the low 20 bits (64 KiB) and chunks above
+  ;; them, 65536 or one per 16 bytes of the body limit when that is larger, so tiny chunks cannot buy unbounded
+  ;; per-chunk work while legitimately streamed bodies still fit.
+  (def- up-chunk-budget ((max-body i64)) -> i64
+    (let ((per16 (fx/ max-body 16)))
+      (fxor (fxshl (if (fx> per16 65536) per16 65536) 20) 65536)))
+
+  ;; Materialize the decoded body by consuming the builder; kept separate so the conversion retags the builder's
+  ;; storage in place instead of copying it.
+  (def- sb-finish ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Honor the shared trailer limit and final empty line without allocating on a buffered empty trailer section.
+  (def- upstream-chunk-end ((fd i64) (buf str) (pos i64) (body str) (dl-ns i64)) -> BodyReadRes !io
+    (if (string-eq-at buf pos "\r\n") (BrOk body)
+      (case (hp/dlres-tag (hp/read-chunked-trailers-dl (hp/DlFd fd) (sub buf pos (len buf)) dl-ns))
+        (ok (BrOk body))
+        (timeout (BrFail 504))
+        (else (BrFail 502)))))
+
+  ;; Decode an HTTP/1.1 chunked upstream body from buf[pos..) and fd into sb in O(wire) time: chunk data is appended
+  ;; in place with no per-chunk copy of the buffered rest; rem is the body bytes still allowed and bud the chunk
+  ;; budget word. A chunk-size line holds at most 1024 bytes before its CRLF, and a one-digit line (a chunk under 16
+  ;; bytes or the last chunk) skips the line scan. BrLimit reports body or budget overruns; BrFail reports malformed
+  ;; framing, timeouts and EOF.
+  (def- upstream-read-chunked ((fd i64) (buf str) (pos i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((eol (string-find buf "\r\n" pos)))
+      (cond
+        ((fx< eol 0)
+         (if (fx> (fx- (len buf) pos) 1025)
+           (BrFail 502)
+           (match (read-more-buf fd (if (fx= pos 0) buf (sub buf pos (len buf))) dl-ns)
+             ((res/Err st) (BrFail st))
+             ((res/Ok nb) (upstream-read-chunked fd nb 0 sb rem bud dl-ns)))))
+        ((fx> (fx- eol pos) 1024) (BrFail 502))
+        (t
+         (let* ((pk (if (fx= eol (fx+ pos 1))
+                      (let ((v (hex-val (byte buf pos)))) (if (fx< v 0) -1 (fxshl v 11)))
+                      (chunk-line-scan buf pos eol 0 0)))
+                (csz (fxshr pk 11))
+                (ext (fxand pk 2047))
+                (dend (fx+ (fx+ eol 2) csz)))
+           (cond
+             ((fx< pk 0) (BrFail 502))
+             ((fx> ext (fxand bud 1048575)) (BrLimit))
+             ((fx= csz 0) (upstream-chunk-end fd buf (fx+ eol 2) (sb-finish sb) dl-ns))
+             ((or (fx> csz rem) (fx< bud 1048576)) (BrLimit))
+             ((fx<= (fx+ dend 2) (len buf))
+              (if (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10))
+                (upstream-read-chunked fd buf (fx+ dend 2) (strbuf-push-slice! sb buf (fx+ eol 2) dend) (fx- rem csz)
+                  (fx- bud (fx+ 1048576 ext)) dl-ns)
+                (BrFail 502)))
+             (t (upstream-chunk-data fd buf (fx+ eol 2) csz sb (fx- rem csz) (fx- bud (fx+ 1048576 ext)) dl-ns))))))))
+
+  ;; Slow path for a chunk whose data or CRLF is not fully buffered: append the buffered part of the csz data bytes
+  ;; at buf[dstart..) to sb, stream the rest from fd, then require the CRLF that ends the chunk.
+  (def- upstream-chunk-data ((fd i64) (buf str) (dstart i64) (csz i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((n (len buf))
+          (dend (fx+ dstart csz)))
+      (if (fx<= dend n)
+        (upstream-chunk-crlf fd buf dend (strbuf-push-slice! sb buf dstart dend) rem bud dl-ns)
+        (upstream-chunk-stream fd (fx- dend n) (strbuf-push-slice! sb buf dstart n) rem bud dl-ns))))
+
+  ;; Stream the need data bytes still missing from the current chunk out of fd into sb with bounded 8 KiB reads
+  ;; (never buffering the whole chunk); bytes read past the data are kept for the CRLF check.
+  (def- upstream-chunk-stream ((fd i64) (need i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64)) -> BodyReadRes !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        (BrFail 504)
+        (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
+          (cond
+            ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+            ((fx= (len c) 0) (BrFail 502))
+            ((fx< (len c) need) (upstream-chunk-stream fd (fx- need (len c)) (strbuf-push-str! sb c) rem bud dl-ns))
+            (t (upstream-chunk-crlf fd c need (strbuf-push-slice! sb c 0 need) rem bud dl-ns)))))))
+
+  ;; Require the CRLF that ends chunk data at buf[p..), reading more when it is not buffered yet, then parse the
+  ;; next chunk-size line in place.
+  (def- upstream-chunk-crlf ((fd i64) (buf str) (p i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((have (fx- (len buf) p)))
+      (cond
+        ((fx>= have 2)
+         (if (and (fx= (byte buf p) 13) (fx= (byte buf (fx+ p 1)) 10))
+           (upstream-read-chunked fd buf (fx+ p 2) sb rem bud dl-ns)
+           (BrFail 502)))
+        ((and (fx= have 1) (not (fx= (byte buf p) 13))) (BrFail 502))
+        (t
+         (match (read-more-buf fd (if (fx= have 0) "" (sub buf p (len buf))) dl-ns)
+           ((res/Err st) (BrFail st))
+           ((res/Ok nb) (upstream-chunk-crlf fd nb 0 sb rem bud dl-ns)))))))
+
+  ;; Decode a chunked upstream body whose first bytes are rest, with the body limit clamped to the 2^28-byte
+  ;; string builder cap. The first chunk-size line is parsed before any builder exists: a buffered empty body or
+  ;; single chunk (data, CRLF, then a bare "0" line) is answered from rest, a buffered first chunk followed by more
+  ;; is pushed and charged here (one line never exhausts a fresh budget), and anything else starts the general
+  ;; decoder at rest[0..).
+  (def- upstream-read-chunked-body ((fd i64) (rest str) (max-body i64) (dl-ns i64)) -> BodyReadRes !io
+    (let* ((mb (if (fx> max-body 268435456) 268435456 max-body))
+           (n (len rest))
+           (eol (string-find rest "\r\n" 0))
+           (pk (cond
+                 ((or (fx< eol 0) (fx> eol 1024)) -1)
+                 ((fx= eol 1) (let ((v (hex-val (byte rest 0)))) (if (fx< v 0) -1 (fxshl v 11))))
+                 (t (chunk-line-scan rest 0 eol 0 0))))
+           (csz (fxshr pk 11))
+           (dstart (fx+ eol 2))
+           (dend (fx+ dstart csz))
+           (crlf (and (fx> csz 0) (fx<= csz mb) (fx<= (fx+ dend 2) n) (fx= (byte rest dend) 13)
+                      (fx= (byte rest (fx+ dend 1)) 10))))
+      (cond
+        ((fx= csz 0) (upstream-chunk-end fd rest dstart "" dl-ns))
+        ((and crlf (string-eq-at rest (fx+ dend 2) "0\r\n\r\n"))
+         (BrOk (sub rest dstart dend)))
+        (t
+         (let* ((n64 (if (fx< n 64) 64 n))
+                (cap (if (fx< mb n64) mb n64)))
+           (if crlf
+             (upstream-read-chunked fd rest (fx+ dend 2) (strbuf-push-slice! (strbuf-new cap) rest dstart dend)
+               (fx- mb csz) (fx- (up-chunk-budget mb) (fx+ 1048576 (fxand pk 2047))) dl-ns)
+             (upstream-read-chunked fd rest 0 (strbuf-new cap) mb (up-chunk-budget mb) dl-ns)))))))
+
+  ;; True iff hs already contains a Content-Type header (case-insensitive).
+  (def- has-content-type-p ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) "content-type") t)
+      (t (has-content-type-p (cdr hs)))))
+
+  ;; Read, validate, and sanitize an HTTP/1.1 response from connected upstream socket fd.
+  (def- read-upstream-resp ((fd i64) (is-head bool) (max-body i64) (dl-ns i64)) -> FwdResult !io
+    (match (upstream-read-final-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+      ((res/Err st) (FwdUpstreamErr st))
+      ((res/Ok hp)
+       (let* ((raw (car hp))
+              (hend (cdr hp))
+              (eol (string-find raw "\r\n" 0)))
+         (if (or (fx< eol 0) (fx> eol hend))
+           (FwdUpstreamErr 502)
+           (match (parse-resp-status-line raw eol)
+             ((res/Err st) (FwdUpstreamErr st))
+             ((res/Ok status)
+              (match (parse-resp-hdrs raw (fx+ eol 2) hend 0 nil nil 0 nil)
+                ((res/Err st) (FwdUpstreamErr st))
+                ((res/Ok hi)
+                 (let* ((hdrs0 (proxy-strip-hop-by-hop (at hi 0)))
+                        (has-cl (at hi 1))
+                        (cl (at hi 2))
+                        (chunked (at hi 3))
+                        (bstart (fx+ hend 4))
+                        (rest (if (fx< bstart (len raw)) (sub raw bstart (len raw)) ""))
+                        (br (cond
+                              ((or is-head (wt/resp-status-bodyless-p status)) (BrOk ""))
+                              (chunked (upstream-read-chunked-body fd rest max-body dl-ns))
+                              (has-cl (if (fx> cl max-body)
+                                        (BrLimit)
+                                        (upstream-read-exact fd (list rest) (len rest) cl dl-ns)))
+                              (t (upstream-read-eof fd (if (fx= (len rest) 0) nil (list rest))
+                                   (len rest) max-body dl-ns)))))
+                   (match br
+                     ((BrLimit) (FwdLimitErr 502))
+                     ((BrFail st) (FwdUpstreamErr st))
+                     ((BrOk body)
+                      (let* ((hdrs1 (if (and (fx> (len body) 0) (not (has-content-type-p hdrs0)))
+                                      (cons (cons "content-type" "application/octet-stream") hdrs0)
+                                      hdrs0))
+                             (resp (wt/make-webresp status hdrs1 nil
+                                     (if (fx= (len body) 0) (wt/RespEmpty) (wt/RespBytes body)) nil)))
+                        (match (wt/validate-resp-headers resp)
+                          ((res/Ok _) (FwdOk resp))
+                          ((res/Err _) (FwdUpstreamErr 502))))))))))))))))
+
+  ;; Format a safe local error WebResp for proxy-pool-forward (preserving Allow on 405).
+  (def- proxy-err-resp ((st i64)) -> wt/WebResp
+    (let ((safe-st (if (or (fx= st 502) (fx= st 503) (fx= st 504) (fx= st 400) (fx= st 405) (fx= st 501)) st 502)))
+      (if (fx= safe-st 405)
+        (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD, OPTIONS")
+        (wt/resp-text safe-st (wt/http-status-reason safe-st)))))
+
+  ;; Forward one HTTP/1.1 request to target over acr_net returning a classified FwdResult for circuit accounting.
+  (def- forward-http1-inner ((req wt/WebReq) (target UpstreamTarget) (tcfg TrustedProxyCfg)
+                             (ccfg CircuitCfg) (via str))
+    -> FwdResult !io
+    (match (build-upstream-wire req target tcfg via)
+      ((res/Err st) (FwdClientErr st))
+      ((res/Ok wire)
+       (let* ((ctmo (if (fx< (circuitcfg-connect-timeout-ms ccfg) 1) 1 (circuitcfg-connect-timeout-ms ccfg)))
+              (rtmo (if (fx< (circuitcfg-read-timeout-ms ccfg) 1) 1 (circuitcfg-read-timeout-ms ccfg)))
+              (max-b (if (fx< (circuitcfg-max-body-bytes ccfg) 0) 0 (circuitcfg-max-body-bytes ccfg)))
+              (t0 (net/acr-monotonic-ns))
+              (fd (net/acr-tcp-connect-opt (upstreamtarget-host target) (upstreamtarget-port target) ctmo)))
+         (if (null fd)
+           (let ((el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+             (FwdUpstreamErr (if (fx>= el-ms ctmo) 504 502)))
+           (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* rtmo 1000000)))
+                  (wst (upstream-write-all fd wire 0 (len wire) dl-ns))
+                  (out (if (fx> wst 0)
+                         (FwdUpstreamErr wst)
+                         (read-upstream-resp fd (equal (wt/webreq-method req) "HEAD") max-b dl-ns))))
+             (net/acr-tcp-close fd)
+             out))))))
+
+  ;; Forward one HTTP/1.1 request to target over acr_net with connect/read deadlines and bounded body.
+  (def proxy-forward-http1 ((req wt/WebReq) (target UpstreamTarget) (tcfg TrustedProxyCfg)
+                            (ccfg CircuitCfg) (via str))
+    -> (res/Result wt/WebResp i64) !io
+    (match (forward-http1-inner req target tcfg ccfg via)
+      ((FwdOk resp) (res/Ok resp))
+      ((FwdClientErr st) (res/Err st))
+      ((FwdLimitErr st) (res/Err st))
+      ((FwdUpstreamErr st) (res/Err st))))
+
+  ;; Forward one request through ProxyPool: validates request BEFORE acquiring a lease so local 400/405/501
+  ;; never touch circuit state, and releases max-body limit errors neutrally so clients cannot trip healthy backends.
+  (def proxy-pool-forward ((pool ProxyPool) (req wt/WebReq) (tcfg TrustedProxyCfg) (ccfg CircuitCfg) (via str))
+    -> wt/WebResp (!io !actors)
+    (let ((vst (validate-proxy-req req)))
+      (if (fx> vst 0)
+        (proxy-err-resp vst)
+        (let ((lease (proxy-pool-acquire pool)))
+          (if (null lease)
+            (wt/resp-text 503 "Service Unavailable")
+            (match (forward-http1-inner req (poollease-target lease) tcfg ccfg via)
+              ((FwdOk resp)
+               (let ((st (wt/webresp-status resp)))
+                 (proxy-pool-report pool lease (not (or (fx= st 502) (fx= st 503) (fx= st 504))))
+                 resp))
+              ((FwdLimitErr st)
+               (proxy-pool-release pool lease)
+               (proxy-err-resp st))
+              ((FwdClientErr st)
+               (proxy-pool-release pool lease)
+               (proxy-err-resp st))
+              ((FwdUpstreamErr st)
+               (proxy-pool-report pool lease nil)
+               (proxy-err-resp st))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Graceful Reload / Drain Coordinator Actor (DrainCoord)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Observable state snapshot of a DrainCoord actor.
+  (struct DrainStatus
+    (generation i64)
+    (draining bool)
+    (in-flight i64))
+
+  ;; Replies sent by the DrainCoord actor (DrainEntered piggybacks cached meta such as bound Alt-Svc).
+  (data DrainAck
+    (DrainEntered (tag i64) (ok bool) (gen i64) (meta str))
+    (DrainDrained (tag i64) (ok bool))
+    (DrainStatusReply (tag i64) (st DrainStatus)))
+
+  ;; Commands received by the DrainCoord actor.
+  (data DrainMsg
+    (DrainEnter (who (pid DrainAck)) (tag i64))
+    (DrainLeave (who (pid DrainAck)))
+    (DrainCancel (who (pid DrainAck)) (tag i64))
+    (DrainSetMeta (meta str) (who (pid DrainAck)) (tag i64))
+    (DrainBegin (who (pid DrainAck)) (tag i64))
+    (DrainReload (who (pid DrainAck)) (tag i64))
+    (DrainQuery (who (pid DrainAck)) (tag i64))
+    (DrainStop (who (pid DrainAck)) (tag i64)))
+
+  ;; Opaque handle to a running DrainCoord actor.
+  (struct DrainCoord
+    (pid (pid DrainMsg)))
+
+  ;; Notify every registered drain waiter with ok.
+  (def- notify-waiters ((ws (list (pair (pid DrainAck) i64))) (ok bool)) -> bool !actors
+    (if (null ws)
+      t
+      (let ((w (car ws)))
+        (send (car w) (DrainDrained (cdr w) ok))
+        (notify-waiters (cdr ws) ok))))
+
+  ;; Remove the first occurrence of tag from xs, returning (found? . remaining-list).
+  (def- remove-first-tag ((xs (list i64)) (t0 i64) (acc (list i64))) -> (pair bool (list i64))
+    (cond
+      ((null xs) (cons nil (reverse acc)))
+      ((fx= (car xs) t0) (cons t (append (reverse acc) (cdr xs))))
+      (t (remove-first-tag (cdr xs) t0 (cons (car xs) acc)))))
+
+  ;; Decrement in-flight by delta and immediately wake all drain waiters if draining and in-flight hits zero.
+  (def- drain-dec-and-wake ((gen i64) (draining bool) (inflight i64) (delta i64) (meta str)
+                            (holders (map (pid DrainAck) (list i64))) (mon (map (pid DrainAck) bool))
+                            (waiters (list (pair (pid DrainAck) i64))))
+    -> sym !actors
+    (let ((nf (if (fx> inflight delta) (fx- inflight delta) 0)))
+      (if (and draining (fx= nf 0) (not (null waiters)))
+        (progn
+          (notify-waiters waiters t)
+          (drain-loop gen draining 0 meta holders mon nil))
+        (drain-loop gen draining nf meta holders mon waiters))))
+
+  ;; DrainCoord actor event loop: monitors each active PID once, caches meta, and drains cleanly.
+  (def- drain-loop ((gen i64) (draining bool) (inflight i64) (meta str)
+                    (holders (map (pid DrainAck) (list i64))) (mon (map (pid DrainAck) bool))
+                    (waiters (list (pair (pid DrainAck) i64))))
+    -> sym !actors
+    (recv-match
+      ((DrainEnter who tag)
+       (if draining
+         (progn
+           (send who (DrainEntered tag nil gen meta))
+           (drain-loop gen draining inflight meta holders mon waiters))
+         (let ((mon1 (if (has mon who) mon (progn (monitor who) (put mon who t))))
+               (h1 (put holders who (cons tag (get-or holders who nil)))))
+           (send who (DrainEntered tag t gen meta))
+           (drain-loop gen draining (fx+ inflight 1) meta h1 mon1 waiters))))
+      ((DrainLeave who)
+       (let ((tags (get-or holders who nil)))
+         (if (null tags)
+           (drain-loop gen draining inflight meta holders mon waiters)
+           (let ((h1 (if (null (cdr tags)) (del holders who) (put holders who (cdr tags)))))
+             (drain-dec-and-wake gen draining inflight 1 meta h1 mon waiters)))))
+      ((DrainCancel who tag)
+       (let ((rem (remove-first-tag (get-or holders who nil) tag nil)))
+         (if (not (car rem))
+           (drain-loop gen draining inflight meta holders mon waiters)
+           (let ((h1 (if (null (cdr rem)) (del holders who) (put holders who (cdr rem)))))
+             (drain-dec-and-wake gen draining inflight 1 meta h1 mon waiters)))))
+      ((list 'down from _reason)
+       (let* ((held (len (get-or holders from nil)))
+              (h1 (del holders from))
+              (mon1 (del mon from)))
+         (if (fx<= held 0)
+           (drain-loop gen draining inflight meta h1 mon1 waiters)
+           (drain-dec-and-wake gen draining inflight held meta h1 mon1 waiters))))
+      ((DrainSetMeta nv who tag)
+       (send who (DrainStatusReply tag (make-drainstatus gen draining inflight)))
+       (drain-loop gen draining inflight nv holders mon waiters))
+      ((DrainBegin who tag)
+       (if (fx= inflight 0)
+         (progn
+           (send who (DrainDrained tag t))
+           (notify-waiters waiters t)
+           (drain-loop gen t 0 meta holders mon nil))
+         (drain-loop gen t inflight meta holders mon (cons (cons who tag) waiters))))
+      ((DrainReload who tag)
+       (let ((ng (fx+ gen 1)))
+         (if (not (null waiters)) (notify-waiters waiters nil) nil)
+         (send who (DrainStatusReply tag (make-drainstatus ng nil inflight)))
+         (drain-loop ng nil inflight meta holders mon nil)))
+      ((DrainQuery who tag)
+       (send who (DrainStatusReply tag (make-drainstatus gen draining inflight)))
+       (drain-loop gen draining inflight meta holders mon waiters))
+      ((DrainStop who tag)
+       (notify-waiters waiters (fx= inflight 0))
+       (send who (DrainStatusReply tag (make-drainstatus gen draining inflight)))
+       'stopped)))
+
+  ;; Start a new DrainCoord actor at initial-gen.
+  (def drain-coord-start ((initial-gen i64)) -> DrainCoord !actors
+    (let (((p (pid DrainMsg)) (spawn (lambda () (drain-loop initial-gen nil 0 "" (map) (map) nil)) nil)))
+      (make-draincoord p)))
+
+  ;; Wait for DrainEntered reply using liveness-checked slices so a stopped DrainCoord returns nil immediately.
+  (def- drain-await-enter ((dp (pid DrainMsg)) (me (pid DrainAck)) (tag i64) (slice-ms i64) (dl-ns i64) (now-ns i64))
+    -> (? (pair i64 str)) (!io !actors)
+    (let* ((rem-ms (fx/ (fx- dl-ns now-ns) 1000000))
+           (last (fx<= rem-ms slice-ms))
+           (wait-ms (cond ((not last) slice-ms) ((fx> rem-ms 0) rem-ms) (t 0))))
+      (recv-match
+        ((DrainEntered tg ok gen meta) :when (fx= tg tag) (if ok (cons gen meta) nil))
+        ((:after wait-ms)
+         (cond
+           (last
+            (if (__acr_rt_pid_alive dp) (send dp (DrainCancel me tag)) nil)
+            nil)
+           ((__acr_rt_pid_alive dp)
+            (drain-await-enter dp me tag (if (fx< slice-ms 160) (fx* slice-ms 2) 250) dl-ns (net/acr-monotonic-ns)))
+           (t
+            (recv-match
+              ((DrainEntered tg ok gen meta) :when (fx= tg tag) (if ok (cons gen meta) nil))
+              ((:after 0) nil))))))))
+
+  ;; Admit a new request into dc returning (generation . cached-meta), or nil once draining or stopped.
+  (def drain-enter-req-meta ((dc DrainCoord)) -> (? (pair i64 str)) (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        nil
+        (let ((t0 (net/acr-monotonic-ns))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainEnter me t0))
+          (drain-await-enter dp me t0 20 (fx+ t0 5000000000) t0)))))
+
+  ;; Admit a new request into dc: returns current generation (truthy i64) when open, or nil once draining/stopped.
+  (def drain-enter-req ((dc DrainCoord)) -> (? i64) (!io !actors)
+    (let ((r (drain-enter-req-meta dc)))
+      (if (null r) nil (car r))))
+
+  ;; Publish a cached immutable metadata string (e.g. bound Alt-Svc header) returned in every DrainEntered reply.
+  (def drain-set-meta ((dc DrainCoord) (meta str)) -> bool (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainSetMeta meta me tag))
+          (recv-match
+            ((DrainStatusReply tg _st) :when (fx= tg tag) t)
+            ((:after 5000) nil))))))
+
+  ;; Release one in-flight request slot on dc, immediately notifying drain waiters if in-flight reaches zero.
+  (def drain-leave-req ((dc DrainCoord)) -> bool !actors
+    (let (((me (pid DrainAck)) (self)))
+      (send (draincoord-pid dc) (DrainLeave me))
+      t))
+
+  ;; Enter draining mode and wait up to timeout-ms for in-flight to reach zero (never hangs past timeout-ms).
+  (def drain-begin-and-wait ((dc DrainCoord) (timeout-ms i64)) -> bool (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              (tmo (if (fx< timeout-ms 0) 0 timeout-ms))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainBegin me tag))
+          (recv-match
+            ((DrainDrained tg ok) :when (fx= tg tag) ok)
+            ((:after tmo) nil))))))
+
+  ;; Send DrainBegin to every live shard first so all shards reject new admissions simultaneously before waiting.
+  (def- drain-send-all-begin ((ds (vec DrainCoord)) (i i64) (n i64) (me (pid DrainAck)) (base i64)
+                              (pending (map i64 bool)) (cnt i64) (all-alive bool))
+    -> (tuple (map i64 bool) i64 bool) !actors
+    (if (fx>= i n)
+      (vec pending cnt all-alive)
+      (let ((dp (draincoord-pid (at ds i))))
+        (if (__acr_rt_pid_alive dp)
+          (let ((tg (fx+ base i)))
+            (send dp (DrainBegin me tg))
+            (drain-send-all-begin ds (fx+ i 1) n me base (put pending tg t) (fx+ cnt 1) all-alive))
+          (drain-send-all-begin ds (fx+ i 1) n me base pending cnt nil)))))
+
+  ;; Await all pending shard DrainDrained replies concurrently against one shared monotonic deadline.
+  (def- drain-wait-all ((pending (map i64 bool)) (rem i64) (dl-ns i64) (ok bool)) -> bool (!io !actors)
+    (if (fx<= rem 0)
+      ok
+      (let* ((now (net/acr-monotonic-ns))
+             (diff (fx- dl-ns now))
+             (tmo (cond ((fx<= diff 0) 0) ((fx< diff 1000000) 1) (t (fx/ diff 1000000)))))
+        (recv-match
+          ((DrainDrained tg rok) :when (has pending tg)
+           (drain-wait-all (del pending tg) (fx- rem 1) dl-ns (and ok rok)))
+          ((:after tmo)
+           (if (fx<= diff 0) nil (drain-wait-all pending rem dl-ns ok)))))))
+
+  ;; Transition every shard in ds into drain mode simultaneously, then wait for all in-flight work against one deadline.
+  (def drain-begin-all-and-wait ((ds (vec DrainCoord)) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((n (len ds))
+           (t0 (net/acr-monotonic-ns))
+           (tmo (if (fx< timeout-ms 0) 0 timeout-ms))
+           (dl-ns (fx+ t0 (fx* tmo 1000000)))
+           ((me (pid DrainAck)) (self))
+           (st (drain-send-all-begin ds 0 n me t0 (map) 0 t)))
+      (drain-wait-all (at st 0) (at st 1) dl-ns (at st 2))))
+
+  ;; Increment generation and clear draining mode for a graceful reload.
+  (def drain-reload-gen ((dc DrainCoord)) -> (? DrainStatus) (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainReload me tag))
+          (recv-match
+            ((DrainStatusReply tg st) :when (fx= tg tag) st)
+            ((:after 5000) nil))))))
+
+  ;; Query current generation, draining state, and in-flight count on dc (nil if stopped).
+  (def drain-status ((dc DrainCoord)) -> (? DrainStatus) (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        nil
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainQuery me tag))
+          (recv-match
+            ((DrainStatusReply tg st) :when (fx= tg tag) st)
+            ((:after 5000) nil))))))
+
+  ;; Stop a DrainCoord actor cleanly.
+  (def drain-coord-stop ((dc DrainCoord)) -> bool (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        t
+        (let ((tag (net/acr-monotonic-ns))
+              ((me (pid DrainAck)) (self)))
+          (send dp (DrainStop me tag))
+          (recv-match
+            ((DrainStatusReply tg _st) :when (fx= tg tag) t)
+            ((:after 5000) nil))))))
+
+  ;; Poll until DrainCoord actor dp exits or deadline dl-ns elapses.
+  (def- drain-await-dead ((dp (pid DrainMsg)) (dl-ns i64)) -> bool (!io !actors)
+    (cond
+      ((not (__acr_rt_pid_alive dp)) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (drain-await-dead dp dl-ns))))))
+
+  ;; Stop a DrainCoord actor within monotonic deadline dl-ns (<= 1.0 s coop reply wait + <= 1.0 s kill fallback).
+  ;; Returns t ONLY when cooperative DrainStop confirmed before dl-ns (never on forced kill or timeout).
+  (def drain-coord-stop-deadline ((dc DrainCoord) (dl-ns i64)) -> bool (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        t
+        (let* ((now (net/acr-monotonic-ns))
+               (rem-ms (fx/ (fx- dl-ns now) 1000000))
+               (coop-ms (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 1000) rem-ms) (t 1000)))
+               (tag now)
+               ((me (pid DrainAck)) (self)))
+          (send dp (DrainStop me tag))
+          (let ((replied (if (fx<= coop-ms 0)
+                           nil
+                           (recv-match
+                             ((DrainStatusReply tg _st) :when (fx= tg tag) t)
+                             ((:after coop-ms) nil)))))
+            (if replied
+              (drain-await-dead dp dl-ns)
+              (let* ((now2 (net/acr-monotonic-ns))
+                     (kdl (let ((c (fx+ now2 1000000000))) (if (fx< dl-ns c) dl-ns c))))
+                (sup/exit-actor dp 'kill)
+                (drain-await-dead dp kdl)
+                nil)))))))
+
+  ;; Standard 503 Service Unavailable + Connection: close response emitted once draining begins.
+  (def drain-503-resp () -> wt/WebResp
+    (wt/resp-with-header (wt/resp-text 503 "Service Unavailable") "connection" "close"))
+
+  ;; Dispatch one request through DrainCoord: returns 503 once draining/stopped and releases slot on completion.
+  ;; Monitored caller DOWN notices in DrainCoord also reclaim slots if a request actor exits abnormally.
+  (def (drain-handle-req !e) ((dc DrainCoord) (handler (mw/WebHandler !e)) (req wt/WebReq) (env wt/ReqEnv))
+    -> wt/WebResp (!io !actors !e)
+    (let ((gen (drain-enter-req dc)))
+      (if (null gen)
+        (drain-503-resp)
+        (let ((resp (funcall handler req env)))
+          (drain-leave-req dc)
+          resp)))))

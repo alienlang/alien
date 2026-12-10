@@ -1,0 +1,1226 @@
+;;; tests/ml/m8_core_fixperf_test.aln -- Regression suite for the ML core fix/perf round (opus-mlcore-r8)
+;;;
+;;; Verifies, across the C11 runtime, the GPU IR/PTX toolchain, and the pure tensor/LoRA layers:
+;;;   1. rt_ops.h decode-shaped (M < 4) and skinny (4 * M <= N) GEMMs shard columns over the pool:
+;;;      bit-identical to an ALIEN_ML_THREADS=1 daemon for f32/f64/f16/bf16, all transpose flags,
+;;;      M = 1/2/3/8 and BMM B=1; INFO cpu_threads clamps ALIEN_ML_THREADS=4294967297 to 16
+;;;   2. L-H5: unified integer CAST (int->int wraps, float->int saturates) in rt_ops.h and
+;;;      ml-eval-pure; exact integer neg/abs/relu above 2^53 and wrapping u8 neg; arange u8/bool
+;;;      parity; silu(-inf) == gelu(-inf) == 0.0
+;;;   3. T-H3: gpu_verify / gir-smem-bytes count the 8-byte `.shared .align 8` padding that ptxas
+;;;      applies (49156 rejected, 49152 accepted, ptx_parse layout agrees, real ptxas when found)
+;;;   4. T-H4: kernels named cp / mma load on mock CUDA, whose cuModuleGetFunction now checks
+;;;      `.entry <name>` and rejects mismatched names
+;;;   5. T-H5: ptx_interp keeps output buffers whose names sanitize (out!, ok?)
+;;;   6. T-H6: exact single-rounded f64 fma (sim-f64-fma) in simt_sim, ptx_interp and C11
+;;;   7. T-M3 / L-M3 / L-M6 / LOW: *-approx is f32-only, cuda_ops pow IEEE special cases,
+;;;      shape-matmul overflow guard, mock cuBLAS k == 0 with NaN alpha
+;;;   8. LoRA low-rank activation projection: no dense delta in matmul graphs, parity with merged
+;;;      weights, exact zero-init, gradient parity, runtime parity, PEFT interop, zero-size targets
+;;;   9. Audit follow-ups on the AVX-512 round: gpu_bank_check half-bounded intervals, loop/branch
+;;;      widening, select and multi-warp lanes, cp.async branch join, divergent return; copy_strided
+;;;      huge-stride odometer under UBSan; exp2 prologue NaN/overflow/subnormals; tanh near zero in
+;;;      the AVX-512 runtime and fused kernels; PTX .entry parameter scan; ISA cache tag
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.shape :as shp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
+(import ml.lora :as lora)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_parse :as pp)
+(import ml.ptx_interp :as pi)
+(import ml.cuda_ops :as cops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.gpu_bank_check :as gbc)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and data helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises an error when cond is false.
+(def- assert-true ((msg str) (cond bool)) -> bool
+  (if cond
+    t
+    (error (cat "FAIL: " msg))))
+
+;; Raises an error when actual does not equal expected.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "FAIL: " msg " (expected " (format-sexp expected) ", got " (format-sexp actual) ")"))))
+
+;; Unwraps (ok . val) or raises an error.
+(def- assert-ok ((msg str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAIL: " msg " expected ok, got " (format-sexp res)))))
+
+;; Asserts that res is an (err . msg) pair whose message contains needle.
+(def- assert-err-has ((msg str) (res any) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (s/contains (str (cdr res)) needle))
+    t
+    (error (cat "FAIL: " msg " expected err containing " needle ", got " (format-sexp res)))))
+
+;; Returns the max absolute difference between two float lists.
+(def- max-abs-diff ((xs (list any)) (ys (list any)) (cur f64)) -> f64
+  (if (or (null xs) (null ys))
+    cur
+    (let* ((d (f64- (car xs) (car ys)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff (cdr xs) (cdr ys) (if (f64> ad cur) ad cur)))))
+
+;; Returns t iff a and b are the same f64 bit pattern (NaN only matches NaN).
+(def- same-f64-p ((a f64) (b f64)) -> bool
+  (if (num/f64-nan-p a)
+    (num/f64-nan-p b)
+    (and (not (num/f64-nan-p b)) (equal (bc/f64-to-bits a) (bc/f64-to-bits b)))))
+
+;; Deterministic values in [-1, 1] on a 1/64 grid (exact in f16, bf16, f32 and f64).
+(def- det-list ((n i64) (seed i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (fxmod (fx+ (fx* (fx+ i seed) 2654435761) (fx* seed 40503)) 129)))
+      (det-list n seed (fx+ i 1) (cons (f64/ (f64 (fx- v 64)) 64.0) acc)))))
+
+;; Converts a byte string into a list of unsigned byte values.
+(def- bytes-to-list ((raw str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0)
+    acc
+    (bytes-to-list raw (fx- i 1) (cons (byte raw i) acc))))
+
+;; Decodes little-endian u32 words from a byte string.
+(def- bytes-to-u32-list ((raw str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0)
+    acc
+    (let ((off (fx* i 4)))
+      (bytes-to-u32-list raw (fx- i 1)
+                         (cons (fxor (byte raw off)
+                                     (fxor (fxshl (byte raw (fx+ off 1)) 8)
+                                           (fxor (fxshl (byte raw (fx+ off 2)) 16)
+                                                 (fxshl (byte raw (fx+ off 3)) 24))))
+                               acc)))))
+
+;; Converts packed f32-vec elements [0, i] into a list of f64.
+(def- f32v-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32v-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Converts packed f64-vec elements [0, i] into a list of f64.
+(def- f64v-loop ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f64v-loop v (fx- i 1) (cons (f64-vec-ref v i) acc))))
+
+;; Converts packed i64-vec elements [0, i] into a list.
+(def- i64v-loop ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i64v-loop v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+;; Converts packed i32-vec elements [0, i] into a list.
+(def- i32v-loop ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i32v-loop v (fx- i 1) (cons (i32-vec-ref v i) acc))))
+
+;; Converts a downloaded f32-vec into a list of f64.
+(def- f32v-list ((v f32-vec)) -> (list f64)
+  (f32v-loop v (fx- (f32-vec-len v) 1) nil))
+
+;; Converts a downloaded f64-vec into a list of f64.
+(def- f64v-list ((v f64-vec)) -> (list f64)
+  (f64v-loop v (fx- (f64-vec-len v) 1) nil))
+
+;; Converts a downloaded i64-vec into a list.
+(def- i64v-list ((v i64-vec)) -> (list i64)
+  (i64v-loop v (fx- (i64-vec-len v) 1) nil))
+
+;; Converts a downloaded i32-vec into a list.
+(def- i32v-list ((v i32-vec)) -> (list i64)
+  (i32v-loop v (fx- (i32-vec-len v) 1) nil))
+
+;; Builds a tiny C launcher that sets one environment variable and execs rt-bin (zero-shell).
+(def- build-env-launcher! ((tmpdir str) (name str) (rt-bin str) (env-lines str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
+         (bin-path (sh/path-join tmpdir name))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   env-lines
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_w (sh/write-atomic c-path src 384))
+         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
+    (assert-true (cat "build " name ": " (at res 2)) (fx= (at res 0) 0))
+    bin-path))
+
+;; Uploads a float list to sess as dtype dt and returns the handle.
+(def- upload-floats! ((sess rt/RtSession) (dt sym) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok (cat "upload " (str dt))
+             (cond
+               ((eq dt 'f32) (rt/rt-upload-f32 sess (f32-vec-from-list xs)))
+               ((eq dt 'f64) (rt/rt-upload-f64 sess (f64-vec-from-list xs)))
+               ((eq dt 'f16) (rt/rt-upload-f16 sess xs))
+               (t (rt/rt-upload-bf16 sess xs)))))
+
+;; Builds a pvec from a list.
+(def- list-to-pvec ((xs (list any)) (pv any)) -> any
+  (if (null xs) pv (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Column-sharded decode / skinny GEMM bit parity and thread-count clamp
+;; ---------------------------------------------------------------------------
+
+;; Synthesizes n deterministic values sin(i + offset) of dtype dt inside the daemon, so large
+;; GEMM operands never live in the Alien heap (keeps the -O1 GC64K mode fast).
+(def- rt-synth! ((sess rt/RtSession) (dt sym) (n i64) (offset f64)) -> i64 (!io !net !try)
+  (let* ((base-dt (if (eq dt 'f64) 'f64 'f32))
+         (ha (assert-ok "synth arange" (rt/rt-arange sess base-dt n)))
+         (ho (assert-ok "synth offset" (rt/rt-fill sess base-dt 1 offset)))
+         (hs (assert-ok "synth add" (rt/rt-ew-binary sess "add" ha ho)))
+         (hv (assert-ok "synth sin" (rt/rt-ew-unary sess "sin" hs)))
+         (out (if (or (eq dt 'f16) (eq dt 'bf16))
+                (assert-ok "synth cast half" (rt/rt-cast sess (str dt) hv))
+                hv)))
+    (rt/rt-free sess ha)
+    (rt/rt-free sess ho)
+    (rt/rt-free sess hs)
+    (if (or (eq dt 'f16) (eq dt 'bf16)) (rt/rt-free sess hv) nil)
+    out))
+
+;; Runs a GEMM (batches=0) or BMM on daemon-synthesized operands and returns the raw result bytes.
+(def- gemm-bytes! ((sess rt/RtSession) (dt sym) (m i64) (n i64) (k i64) (ta bool) (tb bool) (batches i64)) -> str
+  (!io !fs !fs-ro !net !try)
+  (let* ((copies (if (fx= batches 0) 1 batches))
+         (ha (rt-synth! sess dt (fx* copies (fx* m k)) 0.25))
+         (hb (rt-synth! sess dt (fx* copies (fx* k n)) 7.5))
+         (hc (assert-ok "gemm"
+                        (if (fx> batches 0)
+                          (rt/rt-bmm sess ha hb batches m n k ta tb)
+                          (rt/rt-gemm sess ha hb m n k ta tb))))
+         (raw (assert-ok "download gemm" (rt/rt-download-bytes sess hc))))
+    (rt/rt-free sess ha)
+    (rt/rt-free sess hb)
+    (rt/rt-free sess hc)
+    raw))
+
+;; Checks each (dtype M N K ta tb batches) case against the single-threaded daemon.
+(def- gemm-parity-loop! ((s-mt rt/RtSession) (s-1 rt/RtSession) (cases (list any))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (label (format-sexp c))
+           (mt (gemm-bytes! s-mt (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c)))
+           (st (gemm-bytes! s-1 (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c))))
+      (assert-true (cat "gemm bytes nonempty " label) (fx> (len mt) 0))
+      (assert-true (cat "pooled == 1-thread gemm bits " label) (equal mt st))
+      (gemm-parity-loop! s-mt s-1 (cdr cases)))))
+
+;; Verifies column-sharded GEMM bit parity with a single-threaded daemon and the ALIEN_ML_THREADS clamp.
+(def- test-decode-gemm-sharding! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[1/9] Column-sharded decode/skinny GEMM parity + ALIEN_ML_THREADS clamp...")
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (abs-bin (let ((ap (sh/abs-path rt-bin))) (if (null ap) rt-bin ap)))
+         (l-one (build-env-launcher! tmpdir "rt_threads_1" abs-bin "    setenv(\"ALIEN_ML_THREADS\", \"1\", 1);\n"))
+         (l-big (build-env-launcher! tmpdir "rt_threads_big" abs-bin
+                                     "    setenv(\"ALIEN_ML_THREADS\", \"4294967297\", 1);\n"))
+         (s-1 (assert-ok "start 1-thread daemon" (rt/rt-start l-one "cpu")))
+         (s-mt (assert-ok "start clamped daemon" (rt/rt-start l-big "cpu")))
+         (i1 (assert-ok "info 1-thread" (rt/rt-info s-1)))
+         (imt (assert-ok "info clamped" (rt/rt-info s-mt))))
+    (assert-eq "ALIEN_ML_THREADS=1 -> cpu_threads=1" "1" (map-get-or i1 "cpu_threads" ""))
+    (assert-eq "ALIEN_ML_THREADS=4294967297 clamps to RT_POOL_MAX_THREADS=16 (no int narrowing to 1)" "16" (map-get-or imt "cpu_threads" ""))
+    ;; Exercise both the decode GEMV and the larger tiled GEMM sharding thresholds.
+    (gemm-parity-loop! s-mt s-1
+      (list (list 'f32 1 65 4096 nil t 0)
+            (list 'f32 1 1000 4300 nil t 0)
+            (list 'f32 1 1000 4300 t nil 0)
+            (list 'f32 2 1037 2100 nil nil 0)
+            (list 'f32 3 1300 1100 t t 0)
+            (list 'f32 8 4100 130 nil t 0)
+            (list 'f32 64 200 400 nil t 0)
+            (list 'f64 1 777 5500 nil nil 0)
+            (list 'f64 2 1030 2100 t t 0)
+            (list 'f16 1 1100 3900 nil t 0)
+            (list 'bf16 2 1050 2050 t nil 0)
+            (list 'f32 1 1000 4300 nil t 1)))
+    (let ((one (gemm-bytes! s-mt 'f32 1 65 4096 nil t 1))
+          (two (gemm-bytes! s-mt 'f32 1 65 4096 nil t 2)))
+      (assert-eq "BMM first batch at N=65 uses the same reduction for B=1 and B=2"
+                 one (sub two 0 (len one))))
+    (let ((info (assert-ok "info end" (rt/rt-info s-mt))))
+      (assert-eq "no leaked handles" "0" (map-get-or info "active_handles" "")))
+    (assert-ok "stop 1-thread" (rt/rt-stop s-1))
+    (assert-ok "stop clamped" (rt/rt-stop s-mt))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. L-H5: CAST, integer unary, arange, silu/gelu(-inf)
+;; ---------------------------------------------------------------------------
+
+;; Runs a runtime cast to dt and returns the raw bytes, freeing the result.
+(def- rt-cast-bytes! ((sess rt/RtSession) (dt str) (h i64)) -> str (!io !fs-ro !net !try)
+  (let* ((hc (assert-ok (cat "cast " dt) (rt/rt-cast sess dt h)))
+         (raw (assert-ok (cat "dl cast " dt) (rt/rt-download-bytes sess hc))))
+    (rt/rt-free sess hc)
+    raw))
+
+;; Runs a runtime unary op and returns the downloaded i64 list, freeing the result.
+(def- rt-unary-i64! ((sess rt/RtSession) (op str) (h i64)) -> (list i64) (!io !fs-ro !net !try)
+  (let* ((hu (assert-ok (cat "unary " op) (rt/rt-ew-unary sess op h)))
+         (vals (i64v-list (assert-ok (cat "dl " op) (rt/rt-download-i64 sess hu)))))
+    (rt/rt-free sess hu)
+    vals))
+
+;; Verifies unified CAST, exact integer unary paths, arange parity and silu/gelu(-inf).
+(def- test-cast-unary-parity! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[2/9] L-H5 CAST / integer unary / arange / silu-gelu(-inf) parity...")
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "start" (rt/rt-start rt-bin "cpu")))
+         (ivals (list 300 -1 256 255 -129 2147483647 -2147483648))
+         (h32 (assert-ok "up i32" (rt/rt-upload-i32 sess (i32-vec-from-list ivals))))
+         (h64 (assert-ok "up i64" (rt/rt-upload-i64 sess (i64-vec-from-list ivals))))
+         (fvals (list 300.5 -1.5 255.9 -0.5 12.7 (f64/ 0.0 0.0) (f64/ 1.0 0.0)))
+         (hf (upload-floats! sess 'f32 fvals))
+         (u8-i32 (bytes-to-list (rt-cast-bytes! sess "u8" h32) 6 nil))
+         (u8-i64 (bytes-to-list (rt-cast-bytes! sess "u8" h64) 6 nil))
+         (u8-f32 (bytes-to-list (rt-cast-bytes! sess "u8" hf) 6 nil))
+         (u32-i32 (bytes-to-u32-list (rt-cast-bytes! sess "u32" h32) 6 nil))
+         (pure-u8-i32 (ten/tensor-to-list (ops/t-cast (ten/tensor-from-i32-list '(7) ivals) 'u8)))
+         (pure-u8-i64 (ten/tensor-to-list (ops/t-cast (ten/tensor-from-i64-list '(7) ivals) 'u8)))
+         (pure-u8-f32 (ten/tensor-to-list (ops/t-cast (ten/tensor-from-f32-list '(7) fvals) 'u8)))
+         (pure-i32-f32 (ten/tensor-to-list (ops/t-cast (ten/tensor-from-f32-list '(4) '(3.0e9 -3.0e9 -2.5 1.0e30)) 'i32))))
+    (assert-eq "rt i32->u8 wraps" '(44 255 0 255 127 255 0) u8-i32)
+    (assert-eq "rt i64->u8 wraps (same as i32)" u8-i32 u8-i64)
+    (assert-eq "rt f32->u8 saturates (NaN -> 0)" '(255 0 255 0 12 0 255) u8-f32)
+    (assert-eq "rt i32->u32 wraps" '(300 4294967295 256 255 4294967167 2147483647 2147483648) u32-i32)
+    (assert-eq "pure i32->u8 == rt" u8-i32 pure-u8-i32)
+    (assert-eq "pure i64->u8 == rt" u8-i64 pure-u8-i64)
+    (assert-eq "pure f32->u8 == rt (saturating)" u8-f32 pure-u8-f32)
+    (assert-eq "pure f32->i32 saturates like rt" '(2147483647 -2147483648 -2 2147483647) pure-i32-f32)
+    (assert-eq "i32->i64 sign-extends" (assert-ok "i64 bytes" (rt/rt-download-bytes sess h64))
+               (rt-cast-bytes! sess "i64" h32))
+    (assert-eq "i32->u64 sign-extends before wrapping" (assert-ok "i64 bytes" (rt/rt-download-bytes sess h64))
+               (rt-cast-bytes! sess "u64" h32))
+    (let* ((vals (list (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0) 9223372036854774784.0 -2.5))
+           (expected '(9223372036854775807 -9223372036854775808 0 9223372036854774784 -2))
+           (h (upload-floats! sess 'f64 vals))
+           (cast (assert-ok "rt f64->i64" (rt/rt-cast sess "i64" h))))
+      (assert-eq "pure f64->i64 saturates infinities and truncates finite values" expected
+                 (ten/tensor-to-list (ops/t-cast (ten/tensor-from-f64-list '(5) vals) 'i64)))
+      (assert-eq "runtime f64->i64 writes the saturated signed 64-bit words"
+                 '(4294967295 2147483647 0 2147483648 0 0 4294966272 2147483647 4294967294 4294967295)
+                 (bytes-to-u32-list (assert-ok "download f64->i64 bytes" (rt/rt-download-bytes sess cast)) 9 nil))
+      (rt/rt-free sess h)
+      (rt/rt-free sess cast))
+    ;; u8 neg wraps modulo 256 in both executors.
+    (let* ((hb (assert-ok "up i32 small" (rt/rt-upload-i32 sess (i32-vec-from-list '(5 0 255)))))
+           (hu8 (assert-ok "cast small u8" (rt/rt-cast sess "u8" hb)))
+           (hn (assert-ok "neg u8" (rt/rt-ew-unary sess "neg" hu8)))
+           (rt-neg (bytes-to-list (assert-ok "dl neg u8" (rt/rt-download-bytes sess hn)) 2 nil))
+           (pure-neg (ten/tensor-to-list (ops/t-neg (ops/t-cast (ten/tensor-from-i32-list '(3) '(5 0 255)) 'u8)))))
+      (rt/rt-free sess hb)
+      (rt/rt-free sess hu8)
+      (rt/rt-free sess hn)
+      (assert-eq "rt u8 neg wraps (251 not 0)" '(251 0 1) rt-neg)
+      (assert-eq "pure u8 neg == rt" rt-neg pure-neg))
+    ;; i64 neg/abs/relu stay exact above 2^53.
+    (let* ((big (list 9007199254740993 -9007199254740993 576460752303423487))
+           (hbig (assert-ok "up i64 big" (rt/rt-upload-i64 sess (i64-vec-from-list big))))
+           (rneg (rt-unary-i64! sess "neg" hbig))
+           (rabs (rt-unary-i64! sess "abs" hbig))
+           (rrelu (rt-unary-i64! sess "relu" hbig))
+           (tbig (ten/tensor-from-i64-list '(3) big)))
+      (rt/rt-free sess hbig)
+      (assert-eq "rt i64 neg exact" '(-9007199254740993 9007199254740993 -576460752303423487) rneg)
+      (assert-eq "rt i64 abs exact" '(9007199254740993 9007199254740993 576460752303423487) rabs)
+      (assert-eq "rt i64 relu exact" '(9007199254740993 0 576460752303423487) rrelu)
+      (assert-eq "pure i64 neg == rt" rneg (ten/tensor-to-list (ops/t-neg tbig)))
+      (assert-eq "pure i64 abs == rt" rabs (ten/tensor-to-list (ops/t-abs tbig)))
+      (assert-eq "pure i64 relu == rt" rrelu (ten/tensor-to-list (ops/t-relu tbig))))
+    ;; arange normalizes u8 (wraps) and bool (0/1) values in ml-eval-pure exactly like the runtime.
+    (let* ((ha (assert-ok "arange u8" (rt/rt-arange sess 'u8 300)))
+           (rt-ar (bytes-to-list (assert-ok "dl arange u8" (rt/rt-download-bytes sess ha)) 299 nil))
+           (pure-ar (ten/tensor-to-list (ten/tensor-arange 300 'u8)))
+           (hbool (assert-ok "arange bool" (rt/rt-arange sess 'bool 4)))
+           (hbool-i (assert-ok "cast bool->i32" (rt/rt-cast sess "i32" hbool)))
+           (rt-bool (i32v-list (assert-ok "dl bool i32" (rt/rt-download-i32 sess hbool-i))))
+           (pure-bool (ten/tensor-to-list (ops/t-cast (ten/tensor-arange 4 'bool) 'i32))))
+      (rt/rt-free sess ha)
+      (rt/rt-free sess hbool)
+      (rt/rt-free sess hbool-i)
+      (assert-eq "rt arange u8 tail wraps" 43 (nth 299 rt-ar))
+      (assert-eq "pure arange u8 == rt" rt-ar pure-ar)
+      (assert-eq "rt arange bool" '(0 1 1 1) rt-bool)
+      (assert-eq "pure arange bool stores 0/1 like rt" rt-bool pure-bool))
+    ;; silu/gelu(-inf) are the limit 0.0 (not NaN) in f32 and f64 on the runtime and in ml-eval-pure.
+    (let* ((inf (f64/ 1.0 0.0))
+           (xs (list (f64- 0.0 inf) inf -1000.0 0.0))
+           (h32f (upload-floats! sess 'f32 xs))
+           (h64f (upload-floats! sess 'f64 xs))
+           (hs32 (assert-ok "silu f32" (rt/rt-ew-unary sess "silu" h32f)))
+           (hg32 (assert-ok "gelu f32" (rt/rt-ew-unary sess "gelu" h32f)))
+           (hs64 (assert-ok "silu f64" (rt/rt-ew-unary sess "silu" h64f)))
+           (hg64 (assert-ok "gelu f64" (rt/rt-ew-unary sess "gelu" h64f)))
+           (s32 (f32v-list (assert-ok "dl silu f32" (rt/rt-download-f32 sess hs32))))
+           (g32 (f32v-list (assert-ok "dl gelu f32" (rt/rt-download-f32 sess hg32))))
+           (s64 (f64v-list (assert-ok "dl silu f64" (rt/rt-download-f64 sess hs64))))
+           (g64 (f64v-list (assert-ok "dl gelu f64" (rt/rt-download-f64 sess hg64)))))
+      (rt/rt-free sess h32f)
+      (rt/rt-free sess h64f)
+      (rt/rt-free sess hs32)
+      (rt/rt-free sess hg32)
+      (rt/rt-free sess hs64)
+      (rt/rt-free sess hg64)
+      (assert-true "rt silu f32(-inf) == 0.0" (f64= (nth 0 s32) 0.0))
+      (assert-true "rt gelu f32(-inf) == 0.0" (f64= (nth 0 g32) 0.0))
+      (assert-true "rt silu f64(-inf) == 0.0" (f64= (nth 0 s64) 0.0))
+      (assert-true "rt gelu f64(-inf) == 0.0" (f64= (nth 0 g64) 0.0))
+      (assert-true "rt silu(+inf) == +inf" (num/f64-inf-p (nth 1 s64)))
+      (assert-true "rt gelu(+inf) == +inf" (num/f64-inf-p (nth 1 g64)))
+      (assert-true "pure silu(-inf) == rt" (f64= (mp/silu (f64- 0.0 inf)) (nth 0 s64)))
+      (assert-true "pure gelu(-inf) == rt" (f64= (mp/gelu-exact (f64- 0.0 inf)) (nth 0 g64))))
+    (rt/rt-free sess h32)
+    (rt/rt-free sess h64)
+    (rt/rt-free sess hf)
+    (let ((info (assert-ok "info end" (rt/rt-info sess))))
+      (assert-eq "no leaked handles" "0" (map-get-or info "active_handles" "")))
+    (assert-ok "stop" (rt/rt-stop sess))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. T-H3: SMEM .align 8 padding
+;; ---------------------------------------------------------------------------
+
+;; Builds a kernel with two f32 SMEM arrays of n1 and n2 elements that writes both arrays.
+(def- smem-pad-kernel ((name sym) (n1 i64) (n2 i64)) -> any
+  (list 'def-kernel name
+        '((out (slice f32 global mut)))
+        (list ':block '(32 1 1) ':smem (list (list 's1 'f32 n1) (list 's2 'f32 n2)))
+        '(let ((tid i32 (tid-x)))
+           (shared-put! s1 0 (cast f32 tid))
+           (shared-put! s2 tid (cast f32 tid))
+           (sync-threads)
+           (put! out (cast i64 tid) (+ (shared-at s1 0) (shared-at s2 tid))))))
+
+;; Finds a usable ptxas binary, or nil.
+(def- find-ptxas () -> any (!fs-ro !exec)
+  (let ((env13 (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (env12 (sh/getenv-or "ALIEN_ML_PTXAS12" ""))
+        (w (sh/which "ptxas"))
+        (u0 "/usr/local/cuda/bin/ptxas")
+        (u12 "/usr/local/cuda-12.8/bin/ptxas"))
+    (cond
+      ((and (fx> (len env13) 0) (sh/exec-p env13)) env13)
+      ((and (fx> (len env12) 0) (sh/exec-p env12)) env12)
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p u0) u0)
+      ((sh/exec-p u12) u12)
+      (t nil))))
+
+;; Verifies the verifier and gir-smem-bytes include the ptxas 8-byte array alignment padding.
+(def- test-smem-align-padding! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (print "[3/9] T-H3 SMEM .align 8 padding in gpu_verify / gir-smem-bytes...")
+  (let* ((over (assert-ok "parse over" (fe/parse-kernel (smem-pad-kernel 'smem-pad-over 1 12287))))
+         (fit-k (assert-ok "verify fit"
+                           (gv/verify-kernel (assert-ok "parse fit" (fe/parse-kernel (smem-pad-kernel 'smem-pad-fit 2 12286))))))
+         (ptx (assert-ok "emit fit" (pe/emit-ptx fit-k 'sm_80)))
+         (prog (assert-ok "parse fit ptx" (pp/ptx-parse ptx)))
+         (mixed (assert-ok "verify mixed"
+                           (gv/verify-kernel (assert-ok "parse mixed" (fe/parse-kernel (smem-pad-kernel 'smem-pad-mixed 3 5)))))))
+    (assert-eq "raw 4+49148 over" 49152 (fx+ 4 (fx* 12287 4)))
+    (assert-err-has "4 + pad 4 + 49148 = 49156 > 49152 rejected" (gv/verify-kernel over) "exceeds 49152")
+    (assert-eq "aligned fit reports 49152" 49152 (ir/gir-smem-bytes fit-k))
+    (assert-eq "ptx_parse layout == gir-smem-bytes" (ir/gir-smem-bytes fit-k) (pp/ptxprog-smem-total prog))
+    (assert-eq "12 bytes + 4 pad + 20 = 36" 36 (ir/gir-smem-bytes mixed))
+    (let ((ptxas (find-ptxas)))
+      (if (null ptxas)
+        (print "  [SKIP] T-H3 ptxas 49152-byte compile: ptxas not found")
+        (let* ((ptx-path (sh/path-join tmpdir "smem_pad_fit.ptx"))
+               (cubin (sh/path-join tmpdir "smem_pad_fit.cubin"))
+               (_w (write-file ptx-path ptx))
+               (res (sh/exec-cmd (list ptxas "--gpu-name=sm_80" "--verbose" ptx-path "-o" cubin) "")))
+          (assert-eq (cat "ptxas accepts the certified 49152-byte layout: " (at res 2)) 0 (at res 0))
+          (assert-true "ptxas reports 49152 bytes smem"
+                       (s/contains (cat (at res 1) (at res 2)) "49152 bytes smem")))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. T-H4: keyword kernel names on mock CUDA
+;; ---------------------------------------------------------------------------
+
+;; Builds a trivial f32 copy kernel with the given name.
+(def- named-copy-kernel ((name sym)) -> any
+  (list 'def-kernel name
+        '((x (slice f32 global)) (out (slice f32 global mut)) (n i32))
+        '(:block (32 1 1))
+        '(let ((i i32 (tid-x)))
+           (if (< i n)
+             (put! out (cast i64 i) (at x (cast i64 i)))))))
+
+;; Verifies keyword-named kernels load through the .entry-checking mock and the mock rejects mismatches.
+(def- test-kernel-name-sanitize! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[4/9] T-H4 runtime/ptx_emit kernel-name sanitization on .entry-checking mock CUDA...")
+  (let* ((probe-c (sh/path-join tmpdir "mock_entry_probe.c"))
+         (probe-bin (sh/path-join tmpdir "mock_entry_probe"))
+         (src (cat "#include \"ext/ml/mock_libcuda.c\"\n"
+                   "int main(void) {\n"
+                   "  const char *img = \".version 7.0\\n.target sm_80\\n// .entry ghost() { ret; }\\n.visible .entry/* comment */\\n k_cp/* args */(\\n  .param .u64 p\\n)\\n{ ret; }\\n\";\n"
+                   "  CUmodule m = NULL; CUfunction f = NULL;\n"
+                   "  if (cuModuleLoadDataEx(&m, img, 0, NULL, NULL) != CUDA_SUCCESS) return 1;\n"
+                   "  if (cuModuleGetFunction(&f, m, \"k_cp\") != CUDA_SUCCESS) return 2;\n"
+                   "  if (cuModuleGetFunction(&f, m, \"cp\") != CUDA_ERROR_NOT_FOUND) return 3;\n"
+                   "  if (cuModuleGetFunction(&f, m, \"k_c\") != CUDA_ERROR_NOT_FOUND) return 4;\n"
+                   "  if (cuModuleGetFunction(&f, m, \"ghost\") != CUDA_ERROR_NOT_FOUND) return 5;\n"
+                   "  if (cuModuleUnload(m) != CUDA_SUCCESS) return 6;\n"
+                   "  return 0;\n"
+                   "}\n"))
+         (_w (write-file probe-c src))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" probe-c "-o" probe-bin "-lm") "")))
+    (assert-eq (cat "compile mock .entry probe: " (at cc 2)) 0 (at cc 0))
+    (assert-eq "mock cuModuleGetFunction checks .entry names" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
+  (assert-eq "ptx_emit sanitizes cp" "k_cp" (pe/sanitize-kernel-name "cp"))
+  (assert-eq "ptx_emit sanitizes mma" "k_mma" (pe/sanitize-kernel-name "mma"))
+  (assert-eq "ptx_emit keeps ordinary names" "my_kernel" (pe/sanitize-kernel-name "my-kernel"))
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (abs-bin (let ((ap (sh/abs-path rt-bin))) (if (null ap) rt-bin ap)))
+         (cuda-so (sh/path-join tmpdir "mock_libcuda_fixperf.so"))
+         (r-cu (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c" "-lm") ""))
+         (_c (assert-eq (cat "build mock libcuda: " (at r-cu 2)) 0 (at r-cu 0)))
+         (launcher (build-env-launcher! tmpdir "rt_mock_cuda" abs-bin
+                                        (cat "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                                             "    setenv(\"ALIEN_ML_NO_CUBLAS\", \"1\", 1);\n"
+                                             "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n")))
+         (sess (assert-ok "start mock cuda" (rt/rt-start launcher "cuda")))
+         (k-cp (assert-ok "verify cp" (gv/verify-kernel (assert-ok "parse cp" (fe/parse-kernel (named-copy-kernel 'cp))))))
+         (k-mma (assert-ok "verify mma" (gv/verify-kernel (assert-ok "parse mma" (fe/parse-kernel (named-copy-kernel 'mma)))))))
+    (assert-ok "load kernel named cp on CUDA (.entry k_cp)" (rt/rt-kernel-load sess k-cp))
+    (assert-ok "load kernel named mma on CUDA (.entry k_mma)" (rt/rt-kernel-load sess k-mma))
+    (assert-ok "stop mock cuda" (rt/rt-stop sess)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 5. T-H5: ptx_interp output names with sanitized characters
+;; ---------------------------------------------------------------------------
+
+;; Verifies ptx-launch-for-kernel returns output buffers named out! and ok? under their GIR names.
+(def- test-ptx-interp-bang-names! () -> bool (!io !try)
+  (print "[5/9] T-H5 ptx_interp output buffers named out! / ok?...")
+  (let* ((ast '(def-kernel bang-out
+                 ((x (slice f32 global)) (out! (slice f32 global mut)) (ok? (slice f32 global mut)) (n i32))
+                 (:block (32 1 1))
+                 (let ((i i32 (tid-x)))
+                   (if (< i n)
+                     (let ((v f32 (at x (cast i64 i))))
+                       (put! out! (cast i64 i) (* v 2.0))
+                       (put! ok? (cast i64 i) (+ v 1.0)))))))
+         (k (assert-ok "verify bang" (gv/verify-kernel (assert-ok "parse bang" (fe/parse-kernel ast)))))
+         (ptx (assert-ok "emit bang" (pe/emit-ptx k 'sm_80)))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0)))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                          (sim/sim-arg-scalar 'i32 4))))
+         (r-pi (assert-ok "ptx_interp bang" (pi/ptx-launch-for-kernel ptx k '(1 1 1) (mk-args) 100000)))
+         (r-sim (assert-ok "simt_sim bang" (sim/sim-launch k '(1 1 1) (mk-args) 100000)))
+         (bufs (cadr r-pi)))
+    (assert-true "ptx_interp keeps out!" (has bufs "out!"))
+    (assert-true "ptx_interp keeps ok?" (has bufs "ok?"))
+    (assert-eq "out! values" '(2.0 4.0 6.0 8.0) (sim/buf-f32-to-list (get bufs "out!")))
+    (assert-eq "ok? values" '(2.0 3.0 4.0 5.0) (sim/buf-f32-to-list (get bufs "ok?")))
+    (assert-eq "ptx_interp out! == simt_sim" (sim/buf-f32-to-list (get (cadr r-sim) "out!"))
+               (sim/buf-f32-to-list (get bufs "out!")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 6. T-H6: exact single-rounded f64 fma
+;; ---------------------------------------------------------------------------
+
+;; Parses 16 lowercase hex digits (hi word first) into an f64.
+(def- hex-f64 ((h str)) -> f64
+  (bc/bits-to-f64 (cons (hex-word h 8 16 0) (hex-word h 0 8 0))))
+
+;; Accumulates hex digits [i, n) of h into a word.
+(def- hex-word ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte h i))
+           (d (if (fx<= c 57) (fx- c 48) (fx+ 10 (fx- c 97)))))
+      (hex-word h (fx+ i 1) n (fxor (fxshl acc 4) d)))))
+
+;; Checks (a b c fma) hex vectors, produced by glibc fma(), bit-exactly against sim/sim-f64-fma.
+(def- fma-vector-loop ((vs (list any))) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (got (sim/sim-f64-fma (hex-f64 (nth 0 v)) (hex-f64 (nth 1 v)) (hex-f64 (nth 2 v)))))
+      (assert-true (cat "f64-fma vector " (format-sexp v) " got " (str got))
+                   (same-f64-p (hex-f64 (nth 3 v)) got))
+      (fma-vector-loop (cdr vs)))))
+
+;; Builds the f64 fma kernel out[i] = fma(a[i], b[i], c[i]).
+(def- fma-f64-kernel () -> any
+  '(def-kernel fma-f64-exact
+     ((a (slice f64 global)) (b (slice f64 global)) (c (slice f64 global))
+      (out (slice f64 global mut)) (n i32))
+     (:block (32 1 1))
+     (let ((i i32 (tid-x)))
+       (if (< i n)
+         (put! out (cast i64 i) (fma (at a (cast i64 i)) (at b (cast i64 i)) (at c (cast i64 i))))))))
+
+;; Builds an f64 SimBuf from a list.
+(def- buf-f64 ((xs (list f64))) -> any
+  (sim/make-simbuf -1 'f64 (list-to-pvec xs (pvec-empty))))
+
+;; Extracts an f64 SimBuf as a list.
+(def- buf-f64-list ((b any)) -> (list any)
+  (let ((pv (sim/simbuf-data b)))
+    (pvec-list-loop pv (fx- (pvec-len pv) 1) nil)))
+
+;; Converts pvec elements [0, i] to a list.
+(def- pvec-list-loop ((pv any) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc (pvec-list-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Verifies exact f64 fma in simt_sim (sim-f64-fma), ptx_interp and the C11 runtime.
+(def- test-f64-fma-exact! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[6/9] T-H6 exact single-rounded f64 fma (sim-f64-fma, simt_sim, ptx_interp, C11)...")
+  (let* ((e30 (f64/ 1.0 1073741824.0))
+         (a1 (f64+ 1.0 e30))
+         (b1 (f64- 1.0 e30))
+         (want1 (f64- 0.0 (f64* e30 e30)))
+         (as (list a1 134217729.0 (f64/ 1.0 3.0) 1.5))
+         (bs (list b1 134217727.0 3.0 2.0))
+         (cs (list -1.0 -18014398509481984.0 -1.0 0.25))
+         (wants (list want1 -1.0 (sim/sim-f64-fma (f64/ 1.0 3.0) 3.0 -1.0) 3.25)))
+    (assert-true "(1+2^-30)(1-2^-30)-1 == -2^-60 (double rounding gives 0)" (f64= (sim/sim-f64-fma a1 b1 -1.0) want1))
+    (assert-true "(2^27+1)(2^27-1)-2^54 == -1" (f64= (sim/sim-f64-fma 134217729.0 134217727.0 -18014398509481984.0) -1.0))
+    (assert-true "fma(1/3, 3, -1) == -2^-54" (f64= (nth 2 wants) -5.551115123125783e-17))
+    (assert-true "fma(+inf, 0, 1) is NaN" (num/f64-nan-p (sim/sim-f64-fma (f64/ 1.0 0.0) 0.0 1.0)))
+    (assert-true "fma(-0, 1, -0) == -0" (num/f64-neg-zero-p (sim/sim-f64-fma (num/f64-neg-zero) 1.0 (num/f64-neg-zero))))
+    (assert-true "fma(x, y, -x*y) exact cancellation is +0"
+                 (let ((z (sim/sim-f64-fma 3.0 5.0 -15.0))) (and (f64= z 0.0) (not (num/f64-neg-zero-p z)))))
+    (fma-vector-loop
+      (list (list "be086cd5c5840ec8" "7ba3ccdc4cca2a9c" "79be39f9cdd817a3" "7655e373bd28b880")
+            (list "c07ed00000000000" "9060000000000000" "7c261743f5619d53" "7c261743f5619d53")
+            (list "bc838341c9825b28" "72f0000000000000" "6d338341c9825b28" "ef838341c981bf0e")
+            (list "0010000000000001" "3fe0000000000000" "8000000000000001" "0008000000000000")
+            (list "7fefffffffffffff" "3ff0000000000001" "7c9fffffffffffff" "7ff0000000000000")
+            (list "000fffffffffffff" "4000000000000000" "800fffffffffffff" "000fffffffffffff")
+            (list "3ff0000000000001" "3ff0000000000001" "bff0000000000000" "3cc0000000000000")
+            (list "c340000000000001" "4340000000000001" "47f0000000000000" "47efffff80000000")
+            (list "0000000000000003" "3fe0000000000000" "0000000000000000" "0000000000000002")))
+    (let* ((k (assert-ok "verify fma kernel" (gv/verify-kernel (assert-ok "parse fma kernel" (fe/parse-kernel (fma-f64-kernel))))))
+           (ptx (assert-ok "emit fma kernel" (pe/emit-ptx k 'sm_80)))
+           (mk-args (lambda ()
+                      (list (sim/sim-arg-slice 'f64 (buf-f64 as))
+                            (sim/sim-arg-slice 'f64 (buf-f64 bs))
+                            (sim/sim-arg-slice 'f64 (buf-f64 cs))
+                            (sim/sim-arg-slice 'f64 (buf-f64 (list 0.0 0.0 0.0 0.0)))
+                            (sim/sim-arg-scalar 'i32 4))))
+           (sim-o (buf-f64-list (get (cadr (assert-ok "sim fma" (sim/sim-launch k '(1 1 1) (mk-args) 100000))) "out")))
+           (pi-o (buf-f64-list (get (cadr (assert-ok "ptx fma" (pi/ptx-launch-for-kernel ptx k '(1 1 1) (mk-args) 100000))) "out")))
+           (rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+           (sess (assert-ok "start" (rt/rt-start rt-bin "cpu")))
+           (kid (assert-ok "load fma c11" (rt/rt-kernel-load sess k)))
+           (ha (upload-floats! sess 'f64 as))
+           (hb (upload-floats! sess 'f64 bs))
+           (hc (upload-floats! sess 'f64 cs))
+           (ho (assert-ok "fill out" (rt/rt-fill sess 'f64 4 0.0)))
+           (_l (assert-ok "launch fma c11"
+                          (rt/rt-kernel-launch sess kid '(1 1 1) '(32 1 1) nil
+                                               (list (list 'r 'f64 ha) (list 'r 'f64 hb) (list 'r 'f64 hc)
+                                                     (list 'w 'f64 ho) (list 's 'i32 4)))))
+           (c-o (f64v-list (assert-ok "dl fma c11" (rt/rt-download-f64 sess ho)))))
+      (rt/rt-free sess ha)
+      (rt/rt-free sess hb)
+      (rt/rt-free sess hc)
+      (rt/rt-free sess ho)
+      (assert-ok "stop" (rt/rt-stop sess))
+      (assert-eq "simt_sim f64 fma is single-rounded" wants sim-o)
+      (assert-eq "ptx_interp f64 fma is single-rounded" wants pi-o)
+      (assert-eq "C11 fma() == simt_sim" sim-o c-o))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 7. T-M3 / L-M3 / L-M6 / LOW C11
+;; ---------------------------------------------------------------------------
+
+;; Runs the cuda_ops pow kernel for dtype dt on simt_sim and ptx_interp, returning both outputs.
+(def- run-pow-kernel ((dt sym) (as (list f64)) (bs (list f64))) -> (pair any any) !try
+  (let* ((k (cops/cuda-op-binary-kernel 'pow dt))
+         (ptx (assert-ok "emit pow" (pe/emit-ptx k 'sm_80)))
+         (n (length as))
+         (mkbuf (lambda (xs) (if (eq dt 'f32) (sim/buf-f32-from-list xs) (buf-f64 xs))))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice dt (funcall mkbuf as))
+                          (sim/sim-arg-slice dt (funcall mkbuf bs))
+                          (sim/sim-arg-slice dt (funcall mkbuf (det-zero n nil)))
+                          (sim/sim-arg-scalar 'i64 (num/u64-from-fixnum n)))))
+         (r-sim (assert-ok "sim pow" (sim/sim-launch k '(1 1 1) (mk-args) 4000000)))
+         (r-pi (assert-ok "ptx pow" (pi/ptx-launch-for-kernel ptx k '(1 1 1) (mk-args) 4000000))))
+    (cons (buf-f64-list (get (cadr r-sim) "out")) (buf-f64-list (get (cadr r-pi) "out")))))
+
+;; Builds a list of n zeros.
+(def- det-zero ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (det-zero (fx- n 1) (cons 0.0 acc))))
+
+;; Checks each kernel pow result is bit-identical to math_pure pow (all cases have exact IEEE answers).
+(def- pow-check-loop ((label str) (as (list f64)) (bs (list f64)) (got (list any)) (dt sym)) -> bool
+  (if (null as)
+    t
+    (let* ((want0 (mp/pow (car as) (car bs)))
+           (want (if (eq dt 'f32) (num/f32-round want0) want0)))
+      (assert-true (cat label " pow(" (str (car as)) ", " (str (car bs)) ") want " (str want) " got " (str (car got)))
+                   (same-f64-p want (car got)))
+      (pow-check-loop label (cdr as) (cdr bs) (cdr got) dt))))
+
+;; Verifies *-approx is f32-only, cuda_ops pow special cases, shape-matmul overflow and mock cuBLAS k == 0.
+(def- test-small-soundness-fixes! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (print "[7/9] T-M3 approx f32-only, L-M3 pow specials, L-M6 matmul overflow, cuBLAS k==0 NaN alpha...")
+  (let ((f64-approx '(def-kernel exp2-f64
+                       ((out (slice f64 global mut)))
+                       (:block (32 1 1))
+                       (put! out (cast i64 (tid-x)) (exp2-approx (cast f64 (tid-x))))))
+        (f32-approx '(def-kernel exp2-f32
+                       ((out (slice f32 global mut)))
+                       (:block (32 1 1))
+                       (put! out (cast i64 (tid-x)) (exp2-approx (cast f32 (tid-x)))))))
+    ;; The frontend or gpu_verify must reject it (PTX has only .approx.f32).
+    (let ((pr (fe/parse-kernel f64-approx)))
+      (if (eq (car pr) 'ok)
+        (assert-err-has "gpu_verify rejects f64 exp2-approx" (gv/verify-kernel (cdr pr)) "requires f32")
+        (assert-err-has "frontend rejects f64 exp2-approx" pr "f64")))
+    (assert-ok "gpu_verify accepts f32 exp2-approx"
+               (gv/verify-kernel (assert-ok "parse f32 approx" (fe/parse-kernel f32-approx)))))
+  (let* ((inf (f64/ 1.0 0.0))
+         (ninf (f64- 0.0 inf))
+         (nz (num/f64-neg-zero))
+         (as (list -1.0 -1.0 -2.0 -2.0 -0.5 nz nz nz ninf ninf ninf 2.0 0.5 -3.0 -2.0))
+         (bs-32 (list inf ninf 16777216.0 3.0 1.0e20 -3.0 3.0 -2.0 3.0 2.5 -3.0 ninf ninf 2.5 1.0e30))
+         (bs-64 (list inf ninf 9007199254740992.0 2147483649.0 1.0e20 -3.0 3.0 -2.0 3.0 2.5 -3.0 ninf ninf 2.5 1.0e300))
+         (r32 (run-pow-kernel 'f32 as bs-32))
+         (r64 (run-pow-kernel 'f64 as bs-64)))
+    (pow-check-loop "f32 sim" as bs-32 (car r32) 'f32)
+    (pow-check-loop "f32 ptx" as bs-32 (cdr r32) 'f32)
+    (pow-check-loop "f64 sim" as bs-64 (car r64) 'f64)
+    (pow-check-loop "f64 ptx" as bs-64 (cdr r64) 'f64)
+    (assert-true "(-1)^inf == 1" (f64= (nth 0 (car r64)) 1.0))
+    (assert-true "(-2)^(2^31+1) == -inf (odd beyond i32)" (f64= (nth 3 (car r64)) ninf)))
+  (assert-err-has "shape-matmul rejects 2^60-element output"
+                  (shp/shape-matmul '(1073741824 1) '(1 1073741824)) "output shape overflow")
+  (assert-err-has "shape-matmul rejects negative dims" (shp/shape-matmul '(-1 3) '(3 4)) "invalid input shape")
+  (assert-eq "shape-matmul batched ok" '(ok (5 2 4) (5) 2 3 4) (shp/shape-matmul '(5 2 3) '(3 4)))
+  (let* ((probe-c (sh/path-join tmpdir "cublas_k0_probe.c"))
+         (probe-bin (sh/path-join tmpdir "cublas_k0_probe"))
+         (src (cat "#include \"ext/ml/mock_libcublas.c\"\n"
+                   "#include <math.h>\n"
+                   "int main(void) {\n"
+                   "  cublasHandle_t h = NULL;\n"
+                   "  if (cublasCreate_v2(&h) != CUBLAS_STATUS_SUCCESS) return 1;\n"
+                   "  float A[1] = {1.0f}, B[1] = {1.0f};\n"
+                   "  float C[4] = {1.0f, 2.0f, 3.0f, 4.0f};\n"
+                   "  float an = NAN, b0 = 0.0f, b2 = 2.0f;\n"
+                   "  if (cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, A, 2, B, 1, &b2, C, 2) != CUBLAS_STATUS_SUCCESS) return 2;\n"
+                   "  if (C[0] != 2.0f || C[1] != 4.0f || C[2] != 6.0f || C[3] != 8.0f) return 3;\n"
+                   "  if (cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, A, 2, B, 1, &b0, C, 2) != CUBLAS_STATUS_SUCCESS) return 4;\n"
+                   "  for (int i = 0; i < 4; ++i) if (C[i] != 0.0f) return 5;\n"
+                   "  double D[4] = {1.0, 2.0, 3.0, 4.0}, Ad[1] = {1.0}, Bd[1] = {1.0};\n"
+                   "  double dan = NAN, db2 = 2.0;\n"
+                   "  if (cublasDgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &dan, Ad, 2, Bd, 1, &db2, D, 2) != CUBLAS_STATUS_SUCCESS) return 6;\n"
+                   "  if (D[0] != 2.0 || D[3] != 8.0) return 7;\n"
+                   "  uint16_t Ch[4] = {0x3c00u, 0x3c00u, 0x3c00u, 0x3c00u}, Ah[1] = {0x3c00u}, Bh[1] = {0x3c00u};\n"
+                   "  if (cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, Ah, CUDA_R_16F, 2, Bh, CUDA_R_16F, 1, &b0, Ch, CUDA_R_16F, 2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 8;\n"
+                   "  for (int i = 0; i < 4; ++i) if (Ch[i] != 0u) return 9;\n"
+                   "  if (cublasDestroy_v2(h) != CUBLAS_STATUS_SUCCESS) return 10;\n"
+                   "  return 0;\n"
+                   "}\n"))
+         (_w (write-file probe-c src))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" probe-c "-o" probe-bin "-lm") "")))
+    (assert-eq (cat "compile cuBLAS k==0 probe: " (at cc 2)) 0 (at cc 0))
+    (assert-eq "mock cuBLAS k==0 with NaN alpha computes C = beta * C" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 8. LoRA low-rank activation projection
+;; ---------------------------------------------------------------------------
+
+;; Collects the output shapes of every matmul node reachable from t (with duplicates).
+(def- matmul-shapes ((ts (list any)) (seen any) (acc (list any))) -> (list any)
+  (if (null ts)
+    acc
+    (let* ((x (car ts))
+           (key (ten/tensor-id x))
+           (node (ten/tensor-node x)))
+      (if (or (has seen key) (not (pairp node)) (not (eq (car node) 'op)))
+        (matmul-shapes (cdr ts) seen acc)
+        (let ((acc1 (if (eq (car (cdr node)) 'matmul) (cons (ten/tensor-shape x) acc) acc)))
+          (matmul-shapes (append (car (cdr (cdr node))) (cdr ts)) (put seen key t) acc1))))))
+
+;; Builds an f32 or f64 tensor with deterministic values.
+(def- det-tensor ((dt sym) (shape (list i64)) (seed i64)) -> any
+  (let ((xs (det-list (shp/shape-numel shape) seed 0 nil)))
+    (if (eq dt 'f32) (ten/tensor-from-f32-list shape xs) (ten/tensor-from-f64-list shape xs))))
+
+;; Verifies the LoRA low-rank path, parity with merged weights, gradients, runtime parity and PEFT interop.
+(def- test-lora-lowrank! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[8/9] LoRA low-rank activation projection (x @ A^T) @ B^T...")
+  (let* ((cfg (lora/make-loraconfig 4 8.0 '(".w")))
+         (w (det-tensor 'f64 '(24 20) 1))
+         (a (det-tensor 'f64 '(24 4) 2))
+         (b (det-tensor 'f64 '(4 20) 3))
+         (x (det-tensor 'f64 '(3 20) 4))
+         (base (map "p.w" w))
+         (ad (map "p.w.lora_A" a "p.w.lora_B" b))
+         (eff (get (lora/lora-apply-params base ad cfg) "p.w"))
+         (merged (get (lora/lora-merge-into-base base ad cfg) "p.w"))
+         (y-low (nn/linear-fwd eff nil x))
+         (y-merged (nn/linear-fwd merged nil x))
+         (shapes (matmul-shapes (list y-low) (map) nil)))
+    (assert-eq "effective weight still evaluates to W + s*A@B" (ten/tensor-to-list merged)
+               (ten/tensor-to-list (ten/ml-eval-pure eff)))
+    (assert-true "linear on LoRA weight builds no dense (24, 20) delta matmul"
+                 (not (member '(24 20) shapes)))
+    (assert-true "low-rank graph projects through rank 4" (member '(3 4) shapes))
+    (assert-true "low-rank linear == merged linear (f64)"
+                 (f64< (max-abs-diff (ten/tensor-to-list y-low) (ten/tensor-to-list y-merged) 0.0) 1.0e-12))
+    (let* ((x2 (det-tensor 'f64 '(2 24) 5))
+           (y2 (ops/t-matmul x2 eff))
+           (y2m (ops/t-matmul x2 merged)))
+      (assert-true "x @ W' (Conv1D orientation) low-rank == merged"
+                   (f64< (max-abs-diff (ten/tensor-to-list y2) (ten/tensor-to-list y2m) 0.0) 1.0e-12))
+      (assert-true "Conv1D orientation also skips the dense delta"
+                   (not (member '(24 20) (matmul-shapes (list y2) (map) nil)))))
+    ;; Exact zero perturbation at init and gradient parity with the materialized formula.
+    (let* ((zad (lora/lora-init-adapters base cfg 9))
+           (zeff (get (lora/lora-apply-params base zad cfg) "p.w"))
+           (scale-t (ten/tensor-full '() 'f64 2.0))
+           (loss-low (lambda (ta tb)
+                       (ops/t-sum (nn/linear-fwd (get (lora/lora-apply-params base (map "p.w.lora_A" ta "p.w.lora_B" tb) cfg) "p.w")
+                                                 nil x)
+                                  nil nil)))
+           (loss-mat (lambda (ta tb)
+                       (ops/t-sum (nn/linear-fwd (ops/t-add w (ops/t-mul (ops/t-matmul ta tb) scale-t)) nil x) nil nil)))
+           (ga-low (cdr (ag/value-and-grad (lambda (ta) (funcall loss-low ta b)) a)))
+           (ga-mat (cdr (ag/value-and-grad (lambda (ta) (funcall loss-mat ta b)) a)))
+           (gb-low (cdr (ag/value-and-grad (lambda (tb) (funcall loss-low a tb)) b)))
+           (gb-mat (cdr (ag/value-and-grad (lambda (tb) (funcall loss-mat a tb)) b))))
+      (assert-eq "zero-init LoRA linear is bit-identical to base"
+                 (ten/tensor-to-list (nn/linear-fwd w nil x)) (ten/tensor-to-list (nn/linear-fwd zeff nil x)))
+      (assert-true "dL/dA low-rank == materialized"
+                   (f64< (max-abs-diff (ten/tensor-to-list ga-low) (ten/tensor-to-list ga-mat) 0.0) 1.0e-10))
+      (assert-true "dL/dB low-rank == materialized"
+                   (f64< (max-abs-diff (ten/tensor-to-list gb-low) (ten/tensor-to-list gb-mat) 0.0) 1.0e-10)))
+    ;; Runtime (ml-run!) executes the low-rank f32 graph and matches ml-eval-pure.
+    (let* ((wf (det-tensor 'f32 '(64 32) 6))
+           (af (det-tensor 'f32 '(64 4) 7))
+           (bf (det-tensor 'f32 '(4 32) 8))
+           (xf (det-tensor 'f32 '(1 32) 9))
+           (efff (get (lora/lora-apply-params (map "q.w" wf) (map "q.w.lora_A" af "q.w.lora_B" bf) cfg) "q.w"))
+           (yf (nn/linear-fwd efff nil xf))
+           (pure (ten/tensor-to-list yf))
+           (rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+           (sess (assert-ok "start" (rt/rt-start rt-bin "cpu")))
+           (outs (assert-ok "ml-run! lora" (xrt/ml-run! sess (list yf) nil)))
+           (got (assert-ok "dl lora" (xrt/ml-to-host-list! sess (car outs)))))
+      (rt/rt-free sess (ten/tensor-rt-handle (car outs)))
+      (assert-ok "stop" (rt/rt-stop sess))
+      (assert-true "runtime low-rank LoRA == ml-eval-pure (f32)" (f64< (max-abs-diff pure got 0.0) 1.0e-4)))
+    ;; PEFT interop is a pure key swap: PEFT lora_A (r, in) == this B, lora_B (out, r) == this A.
+    (let* ((peft (lora/lora-adapters-to-peft (map "m.weight.lora_A" a "m.weight.lora_B" b)))
+           (back (lora/lora-adapters-from-peft peft)))
+      (assert-eq "PEFT lora_A.weight is (r, in)" '(4 20) (ten/tensor-shape (get peft "m.lora_A.weight")))
+      (assert-eq "PEFT lora_B.weight is (out, r)" '(24 4) (ten/tensor-shape (get peft "m.lora_B.weight")))
+      (assert-eq "PEFT round trip A" (ten/tensor-id a) (ten/tensor-id (get back "m.weight.lora_A")))
+      (assert-eq "PEFT round trip B" (ten/tensor-id b) (ten/tensor-id (get back "m.weight.lora_B")))
+      (assert-true "from-peft rejects unmatched lora_A"
+                   (not (eq (at (xa-try (lambda () (lora/lora-adapters-from-peft (map "m.lora_A.weight" b)))) 0) 'ok)))
+      (assert-true "from-peft rejects unmatched lora_B"
+                   (not (eq (at (xa-try (lambda () (lora/lora-adapters-from-peft (map "m.lora_B.weight" a)))) 0) 'ok)))
+      (assert-true "to-peft rejects unmatched lora_B"
+                   (not (eq (at (xa-try (lambda () (lora/lora-adapters-to-peft (map "m.weight.lora_B" b)))) 0) 'ok)))
+      (assert-true "to-peft rejects non-.weight base keys"
+                   (not (eq (at (xa-try (lambda () (lora/lora-adapters-to-peft ad))) 0) 'ok))))
+    (let ((delta (ten/tensor-zeros '(24 20) 'f64))
+          (scale (ten/tensor-full '() 'f64 0.0)))
+      (assert-eq "valid direct effective weight" '(24 20)
+                 (ten/tensor-shape (ten/make-lora-eff-tensor w delta a b scale)))
+      (assert-true "constructor rejects broadcastable delta"
+                   (not (eq (at (xa-try (lambda () (ten/make-lora-eff-tensor w b a b scale))) 0) 'ok)))
+      (assert-true "constructor rejects a mismatched inner rank"
+                   (not (eq (at (xa-try (lambda () (ten/make-lora-eff-tensor w delta a x scale))) 0) 'ok)))
+      (assert-true "constructor rejects a rank-1 adapter"
+                   (not (eq (at (xa-try (lambda () (ten/make-lora-eff-tensor w delta (ten/tensor-zeros '(4) 'f64) b scale))) 0) 'ok)))
+      (assert-true "constructor rejects mixed adapter dtypes"
+                   (not (eq (at (xa-try (lambda () (ten/make-lora-eff-tensor w delta (ops/t-cast a 'f32) b scale))) 0) 'ok)))
+      (assert-true "constructor rejects a vector scale"
+                   (not (eq (at (xa-try (lambda () (ten/make-lora-eff-tensor w delta a b (ten/tensor-ones '(1) 'f64)))) 0) 'ok))))
+    ;; Zero-size targets get no adapters (d0 > 0 guard keeps the init scale finite) and pass through.
+    (let* ((zbase (map "z.w" (ten/tensor-zeros '(0 5) 'f32) "y.w" (det-tensor 'f32 '(3 5) 10)))
+           (zad (lora/lora-init-adapters zbase cfg 3)))
+      (assert-true "no adapters for zero-size target" (not (has zad "z.w.lora_A")))
+      (assert-true "adapters for non-empty target" (has zad "y.w.lora_A"))
+      (assert-eq "zero-size target passes through apply" '(0 5)
+                 (ten/tensor-shape (get (lora/lora-apply-params zbase zad cfg) "z.w"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 9. Audit follow-ups on the AVX-512 round: analyzer soundness, UB, ISA keys, transcendentals
+;; ---------------------------------------------------------------------------
+
+;; Parses (without gpu_verify) and bank-checks a kernel AST, returning the report map.
+(def- bank-report ((label str) (ast any)) -> any !try
+  (assert-ok (cat "bank-check " label) (gbc/analyze-kernel-smem-banks (assert-ok (cat "parse " label) (fe/parse-kernel ast)))))
+
+;; Verifies gpu_bank_check no longer trusts stale intervals, analyzes selects and every warp, and
+;; joins cp.async state and divergent returns soundly.
+(def- test-bank-check-soundness! () -> bool !try
+  (let* ((loop-unknown
+           (bank-report "unknown-bound loop"
+                        '(def-kernel bc-loop-unknown
+                           ((out (slice f32 global mut)) (n i32))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((i i32 0))
+                             (while (< i n)
+                               (shared-put! s i 1.0)
+                               (set! i (+ i 1)))
+                             (put! out (cast i64 (tid-x)) 0.0)))))
+         (loop-known
+           (bank-report "bounded loop"
+                        '(def-kernel bc-loop-known
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((i i32 0))
+                             (while (< i 64)
+                               (shared-put! s i 1.0)
+                               (set! i (+ i 1)))
+                             (put! out (cast i64 (tid-x)) 0.0)))))
+         (post-if
+           (bank-report "post-if mutation"
+                        '(def-kernel bc-post-if
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((j i32 0))
+                             (if (< (tid-x) 4)
+                               (set! j 100))
+                             (put! out (cast i64 (tid-x)) (shared-at s j))))))
+         (post-loop
+           (bank-report "post-loop mutation"
+                        '(def-kernel bc-post-loop
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((k i32 0))
+                             (while (< k 10)
+                               (set! k (+ k 1)))
+                             (put! out (cast i64 (tid-x)) (shared-at s (* k 7)))))))
+         (dec-loop
+           (bank-report "decreasing induction variable"
+                        '(def-kernel bc-dec-loop
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((i i32 5))
+                             (while (< i 8)
+                               (shared-put! s i 1.0)
+                               (set! i (- i 6)))
+                             (put! out (cast i64 (tid-x)) 0.0)))))
+         (sel
+           (bank-report "select index"
+                        '(def-kernel bc-select
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 64)))
+                           (let ((tx i32 (tid-x)))
+                             (put! out (cast i64 tx) (shared-at s (if (< tx 16) (* tx 2) (* tx 2))))))))
+         (warps
+           (bank-report "second warp conflicts"
+                        '(def-kernel bc-warps
+                           ((out (slice f32 global mut)))
+                           (:block (64 1 1) :smem ((s f32 2048)))
+                           (let ((tx i32 (tid-x)))
+                             (put! out (cast i64 tx) (shared-at s (if (< tx 32) tx (* tx 32))))))))
+         (cp-leak
+           (bank-report "cp.async issued in one branch"
+                        '(def-kernel bc-cp-leak
+                           ((a (slice f32 global)) (out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((sa f32 32)))
+                           (let ((tx i32 (tid-x)))
+                             (if (< tx 1)
+                               (cp-async sa tx a (cast i64 tx))
+                               (progn
+                                 (cp-async-commit)
+                                 (cp-async-wait 0)))
+                             (sync-threads)
+                             (put! out (cast i64 tx) (shared-at sa tx))))))
+         (div-ret
+           (bank-report "barrier after divergent return"
+                        '(def-kernel bc-div-ret
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1) :smem ((s f32 32)))
+                           (let ((tx i32 (tid-x)))
+                             (if (< tx 16)
+                               (return))
+                             (sync-threads)
+                             (put! out (cast i64 tx) 0.0)))))
+         (div-back
+           (bank-report "divergent return on the loop back-edge"
+                        '(def-kernel bc-div-back
+                           ((out (slice f32 global mut)))
+                           (:block (32 1 1))
+                           (let ((i i32 0))
+                             (while (< i 2)
+                               (sync-threads)
+                               (if (< (tid-x) 16)
+                                 (return))
+                               (set! i (+ i 1)))
+                             (put! out (cast i64 (tid-x)) 0.0)))))
+         (cp-back
+           (bank-report "committed cp.async on the loop back-edge"
+                        '(def-kernel bc-cp-back
+                           ((a (slice f32 global)))
+                           (:block (32 1 1) :smem ((sa f32 32)))
+                           (let ((i i32 0) (tx i32 (tid-x)))
+                             (while (< i 2)
+                               (sync-threads)
+                               (cp-async sa tx a (cast i64 tx))
+                               (cp-async-commit)
+                               (set! i (+ i 1)))
+                             (cp-async-wait 0)))))
+         (cp-back-u
+           (bank-report "uncommitted cp.async on the loop back-edge"
+                        '(def-kernel bc-cp-back-u
+                           ((a (slice f32 global)))
+                           (:block (32 1 1) :smem ((sa f32 32)))
+                           (let ((i i32 0) (tx i32 (tid-x)))
+                             (while (< i 2)
+                               (sync-threads)
+                               (cp-async sa tx a (cast i64 tx))
+                               (set! i (+ i 1)))
+                             (cp-async-commit)
+                             (cp-async-wait 0))))))
+    (assert-true "unknown loop bound: induction variable is not pinned to [0, 0]" (fx> (get loop-unknown "oob-count") 0))
+    (assert-eq "bounded monotone loop stays provably in bounds" 0 (get loop-known "oob-count"))
+    (assert-true "post-if index joins [0, 0] with [100, 100]" (fx> (get post-if "oob-count") 0))
+    (assert-true "post-loop index forgets the loop-entry value" (fx> (get post-loop "oob-count") 0))
+    (assert-true "decreasing induction variable is widened" (fx> (get dec-loop "oob-count") 0))
+    (assert-eq "select lanes analyzed: stride-2 is 2-way" 2 (get sel "max-conflict-degree"))
+    (assert-eq "every warp analyzed: warp 1 stride-32 is 32-way" 32 (get warps "max-conflict-degree"))
+    (assert-eq "cp.async issued in only one branch stays outstanding at the barrier" nil (get cp-leak "cp-async-ok"))
+    (assert-eq "barrier after a divergent return is non-uniform" nil (get div-ret "bar-uniform-ok"))
+    (assert-eq "barrier in the next iteration follows a divergent return" nil (get div-back "bar-uniform-ok"))
+    (assert-eq "barrier in the next iteration sees committed cp.async" nil (get cp-back "cp-async-ok"))
+    (assert-eq "barrier in the next iteration sees uncommitted cp.async" nil (get cp-back-u "cp-async-ok"))
+    (assert-eq "loop recheck does not duplicate the static access report" 1 (get cp-back "total-accesses"))
+    t))
+
+;; Runs exp2-approx over xs in an f32 C11 kernel (cpu_emit uses the prologue alien_exp2f).
+(def- run-exp2-approx! ((sess rt/RtSession) (xs (list f64))) -> (list f64) (!io !fs !net !try)
+  (let* ((ast '(def-kernel exp2-approx-f32
+                 ((x (slice f32 global)) (out (slice f32 global mut)) (n i32))
+                 (:block (32 1 1))
+                 (let ((i i32 (tid-x)))
+                   (if (< i n)
+                     (put! out (cast i64 i) (exp2-approx (at x (cast i64 i))))))))
+         (k (assert-ok "verify exp2 kernel" (gv/verify-kernel (assert-ok "parse exp2 kernel" (fe/parse-kernel ast)))))
+         (kid (assert-ok "load exp2 kernel" (rt/rt-kernel-load sess k)))
+         (n (length xs))
+         (hx (upload-floats! sess 'f32 xs))
+         (ho (assert-ok "fill exp2 out" (rt/rt-fill sess 'f32 n 0.0)))
+         (_l (assert-ok "launch exp2 kernel"
+                        (rt/rt-kernel-launch sess kid '(1 1 1) '(32 1 1) nil
+                                             (list (list 'r 'f32 hx) (list 'w 'f32 ho) (list 's 'i32 n)))))
+         (got (f32v-list (assert-ok "dl exp2" (rt/rt-download-f32 sess ho)))))
+    (rt/rt-free sess hx)
+    (rt/rt-free sess ho)
+    got))
+
+;; Downloads (as host lists) and frees every runtime output tensor.
+(def- map-dl-free! ((sess rt/RtSession) (ts (list any)) (acc (list any))) -> (list any) (!io !fs !net !try)
+  (if (null ts)
+    (reverse acc)
+    (let ((v (assert-ok "download output" (xrt/ml-to-host-list! sess (car ts)))))
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (map-dl-free! sess (cdr ts) (cons v acc)))))
+
+;; Returns t iff |a - b| <= rel * |b|.
+(def- rel-close-p ((a f64) (b f64) (rel f64)) -> bool
+  (let* ((d (f64- a b))
+         (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+         (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
+    (not (f64> ad (f64* rel ab)))))
+
+;; Drops the first n elements of xs.
+(def- drop-n ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Returns elements [start, start + 8) of xs.
+(def- take8-from ((xs (list any)) (start i64)) -> (list any)
+  (let ((tail (drop-n xs start)))
+    (list (nth 0 tail) (nth 1 tail) (nth 2 tail) (nth 3 tail) (nth 4 tail) (nth 5 tail) (nth 6 tail) (nth 7 tail))))
+
+;; Checks f32 tanh results for the 8 inputs of test-audit-followups! (-0, +-1e-3, 1e-10, 0.05, -1/16, 0.06, 0.1).
+(def- check-tanh8 ((label str) (v (list any))) -> bool
+  (assert-true (cat label " tanh(-0.0f) keeps the sign") (num/f64-neg-zero-p (nth 0 v)))
+  (assert-true (cat label " tanh(1e-3) within 2 ULP") (rel-close-p (nth 1 v) 9.999996666668e-4 2.4e-7))
+  (assert-true (cat label " tanh(-1e-3) within 2 ULP") (rel-close-p (nth 2 v) -9.999996666668e-4 2.4e-7))
+  (assert-true (cat label " tanh(1e-10) is 1e-10, not 0") (rel-close-p (nth 3 v) 1.0e-10 1.2e-7))
+  (assert-true (cat label " tanh(0.05) within 2 ULP") (rel-close-p (nth 4 v) 0.04995837495787998 2.4e-7))
+  (assert-true (cat label " tanh(-1/16) within 4 ULP") (rel-close-p (nth 5 v) -0.06241874674751251 4.8e-7))
+  (assert-true (cat label " tanh(0.06) within 2 ULP") (rel-close-p (nth 6 v) 0.059928103529143496 2.4e-7))
+  (assert-true (cat label " tanh(0.1) within 4 ULP") (rel-close-p (nth 7 v) 0.09966799462495582 4.8e-7)))
+
+;; Verifies copy_strided huge-stride odometers on ASan+UBSan, the exp2 prologue, tanh near zero
+;; (runtime AVX-512 and fused kernels), the PTX .entry parameter scan and the ISA cache tag.
+(def- test-audit-followups! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[9/9] Audit follow-ups: bank-check soundness, copy_strided UB, exp2 prologue, tanh, PTX scan...")
+  (test-bank-check-soundness!)
+  ;; copy_strided with a size-1 dim of stride INT64_MAX: the bounds proof covers it, and the
+  ;; odometer must not step past the last coordinate first (signed overflow, fatal under UBSan).
+  ;; A host where no compiler builds sanitized programs reports [SKIP]; a real ASan build error fails.
+  (let ((ab (rt/rt-build-daemon "." t)))
+    (if (eq (car ab) 'no-sanitizer)
+      (print (cat "[SKIP] copy_strided huge-stride odometer under ASan+UBSan: " (cdr ab)))
+      (let* ((asan-bin (assert-ok "build ASan+UBSan daemon" ab))
+             (sess (assert-ok "start ASan+UBSan daemon" (rt/rt-start asan-bin "cpu")))
+             (h-in (upload-floats! sess 'f32 '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+             (h-out (assert-ok "copy_strided huge size-1 stride"
+                               (rt/rt-copy-strided sess h-in 0 '(2 1 4) '(5 9223372036854775807 1) 8 0 '(4 4 1))))
+             (vals (f32v-list (assert-ok "dl copy_strided" (rt/rt-download-f32 sess h-out)))))
+        (assert-eq "copy_strided rows 0 and 5 copied" '(0.0 1.0 2.0 3.0 5.0 6.0 7.0 8.0) vals)
+        (rt/rt-free sess h-in)
+        (rt/rt-free sess h-out)
+        (assert-ok "stop ASan+UBSan daemon" (rt/rt-stop sess)))))
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "start" (rt/rt-start rt-bin "cpu")))
+         (nan (f64/ 0.0 0.0))
+         (e2 (run-exp2-approx! sess (list nan 127.5 -130.0 0.5 128.5 -149.0)))
+         (tiny (list (num/f64-neg-zero) 1.0e-3 -1.0e-3 1.0e-10 0.05 -0.0625 0.06 0.1))
+         (txs (append tiny (append tiny (append tiny (append tiny tiny)))))
+         (ht (upload-floats! sess 'f32 txs))
+         (htanh (assert-ok "tanh f32" (rt/rt-ew-unary sess "tanh" ht)))
+         (tvals (f32v-list (assert-ok "dl tanh" (rt/rt-download-f32 sess htanh)))))
+    (rt/rt-free sess ht)
+    (rt/rt-free sess htanh)
+    (assert-true "exp2-approx(NaN) is NaN" (num/f64-nan-p (nth 0 e2)))
+    (assert-true "exp2-approx(127.5) is finite 2^127.5, not +inf" (rel-close-p (nth 1 e2) 2.4061596916800453e38 1.0e-5))
+    (assert-true "exp2-approx(-130) is the subnormal 2^-130, not 0" (rel-close-p (nth 2 e2) 7.346839692639297e-40 1.0e-3))
+    (assert-true "exp2-approx(0.5) ~ sqrt(2)" (rel-close-p (nth 3 e2) 1.4142135623730951 1.0e-5))
+    (assert-true "exp2-approx(128.5) overflows to +inf" (num/f64-inf-p (nth 4 e2)))
+    (assert-eq "exp2-approx(-149) is the smallest subnormal" 1.401298464324817e-45 (nth 5 e2))
+    (check-tanh8 "runtime vector lanes" (take8-from tvals 0))
+    (check-tanh8 "runtime scalar tail" (take8-from tvals 32))
+    ;; Fused pointwise kernels use the same small-|x| polynomial.
+    (let* ((fn (lambda (ins) (ops/t-tanh (ops/t-mul (nth 0 ins) (ten/tensor-full '() 'f32 1.0)))))
+           (cg (assert-ok "compile fused tanh" (frt/ml-compile-plan sess "fused_tanh_small" 1 fn (list (list "x" 'f32 '(8))) nil)))
+           (outs (assert-ok "exec fused tanh" (frt/ml-exec-compiled! sess cg (list (ten/tensor-from-f32-list '(8) tiny)) nil)))
+           (fvals (assert-ok "dl fused tanh" (xrt/ml-to-host-list! sess (car outs)))))
+      (rt/rt-free sess (ten/tensor-rt-handle (car outs)))
+      (frt/ml-free-compiled! sess cg)
+      (assert-true "fused plan has a fused kernel" (fx> (length (fu/fusedplan-fused-kernels (frt/compiled-graph-plan cg))) 0))
+      (check-tanh8 "fused" fvals))
+    ;; ml-run! lowers x @ W^T and W^T @ y to GEMM transpose flags on the untransposed sources (no
+    ;; per-step weight copy); results must match the materialized transposes bit for bit.
+    (let* ((w (ten/tensor-from-f32-list '(48 40) (det-list 1920 21 0 nil)))
+           (x (ten/tensor-from-f32-list '(3 40) (det-list 120 22 0 nil)))
+           (y (ten/tensor-from-f32-list '(48 5) (det-list 240 23 0 nil)))
+           (wt (ten/t-transpose w 0 1))
+           (outs (assert-ok "run trans GEMMs"
+                            (xrt/ml-run! sess
+                                         (list (ops/t-matmul x wt)
+                                               (ops/t-matmul x (ten/t-contiguous wt))
+                                               (ops/t-matmul (ten/t-transpose y -1 -2) w)
+                                               (ops/t-matmul (ten/t-contiguous (ten/t-transpose y 0 1)) w))
+                                         nil)))
+           (vals (map-dl-free! sess outs nil)))
+      (assert-eq "x @ W^T (trans_b) == x @ contiguous(W^T)" (nth 1 vals) (nth 0 vals))
+      (assert-eq "Y^T @ W (trans_a) == contiguous(Y^T) @ W" (nth 3 vals) (nth 2 vals))
+      (assert-true "trans GEMM == ml-eval-pure"
+                   (f64< (max-abs-diff (nth 0 vals) (ten/tensor-to-list (ops/t-matmul x wt)) 0.0) 1.0e-4)))
+    (let ((info (assert-ok "info end" (rt/rt-info sess))))
+      (assert-eq "no leaked handles" "0" (map-get-or info "active_handles" "")))
+    (assert-ok "stop" (rt/rt-stop sess)))
+  ;; PTX .entry parameter scan (escaped quotes, comments after .entry) and the native ISA cache fingerprint.
+  (let* ((probe-c (sh/path-join tmpdir "ptx_entry_probe.c"))
+         (probe-bin (sh/path-join tmpdir "ptx_entry_probe"))
+         (src (cat "#define main alien_ml_rt_daemon_main\n"
+                   "#include \"ext/ml/alien_ml_rt.c\"\n"
+                   "#undef main\n"
+                   "int main(void) {\n"
+                   "    const char *p1 = \".version 7.0\\n.target sm_80\\n.visible .entry k_a(\\n  .param .u64 p0,\\n  .param .u32 p1\\n)\\n{ ret; }\\n\";\n"
+                   "    const char *p2 = \".visible .entry/*c*/k_a(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
+                   "    const char *p3 = \".file 1 \\\"x\\\\\\\".entry k_a(.param .u64 a, .param .u64 b, .param .u64 c)\\\"\\n.visible .entry k_a(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
+                   "    const char *p4 = \".visible .entry k_b(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
+                   "    if (rt_ptx_entry_param_count(p1, \"k_a\") != 2) return 1;\n"
+                   "    if (rt_ptx_entry_param_count(p2, \"k_a\") != 1) return 2;\n"
+                   "    if (rt_ptx_entry_param_count(p3, \"k_a\") != 1) return 3;\n"
+                   "    if (rt_ptx_entry_param_count(p4, \"k_a\") != -1) return 4;\n"
+                   "    RtIsaFingerprint fp;\n"
+                   "    rt_isa_fingerprint(&fp);\n"
+                   "    if (fp.nwords <= 0 || fp.nwords > (int)(sizeof(fp.words) / sizeof(fp.words[0]))) return 5;\n"
+                   "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))\n"
+                   "    unsigned int a, b, c, d;\n"
+                   "    __cpuid(0, a, b, c, d);\n"
+                   "    if (fp.nwords < 11 || fp.words[0] != 0x86u || fp.words[1] != a || fp.words[2] != b || fp.words[3] != c || fp.words[4] != d) return 6;\n"
+                   "    if (!__get_cpuid(1, &a, &b, &c, &d) || fp.words[5] != a || fp.words[6] != c || fp.words[7] != d) return 7;\n"
+                   "    int i = 10;\n"
+                   "    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {\n"
+                   "        if (fp.nwords < i + 4 || fp.words[i] != a || fp.words[i+1] != b || fp.words[i+2] != c || fp.words[i+3] != d) return 8;\n"
+                   "        i += 4;\n"
+                   "        if (a >= 1) {\n"
+                   "            __cpuid_count(7, 1, a, b, c, d);\n"
+                   "            if (fp.nwords < i + 4 || fp.words[i] != a || fp.words[i+1] != b || fp.words[i+2] != c || fp.words[i+3] != d) return 9;\n"
+                   "            i += 4;\n"
+                   "        }\n"
+                   "    }\n"
+                   "    if (fp.words[1] >= 0xDu) ++i;\n"
+                   "    if (fp.words[1] >= 0x24u) i += 2;\n"
+                   "    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) &&\n"
+                   "        (fp.nwords < i + 3 || fp.words[i+1] != c || fp.words[i+2] != d)) return 10;\n"
+                   "#elif defined(__aarch64__) && defined(__linux__)\n"
+                   "    if (fp.nwords != 5 || fp.words[0] != 0xa64u ||\n"
+                   "        ((uint64_t)fp.words[2] << 32 | fp.words[1]) != getauxval(AT_HWCAP) ||\n"
+                   "        ((uint64_t)fp.words[4] << 32 | fp.words[3]) != getauxval(AT_HWCAP2)) return 11;\n"
+                   "#endif\n"
+                   "    return 0;\n"
+                   "}\n"))
+         (_w (write-file probe-c src))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
+                                probe-c "-o" probe-bin "-pthread" "-ldl" "-lm") "")))
+    (assert-eq (cat "compile PTX entry probe: " (at cc 2)) 0 (at cc 0))
+    (assert-eq "PTX .entry scan: escaped quotes, trailing comments, missing entry, ISA fingerprint" 0
+               (at (sh/exec-cmd (list probe-bin) "") 0)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Runs every core fix/perf regression and prints the success marker.
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m8-core-fixperf"))
+         (res (xa-try (lambda ()
+                        (test-decode-gemm-sharding! tmpdir)
+                        (test-cast-unary-parity!)
+                        (test-smem-align-padding! tmpdir)
+                        (test-kernel-name-sanitize! tmpdir)
+                        (test-ptx-interp-bang-names!)
+                        (test-f64-fma-exact!)
+                        (test-small-soundness-fixes! tmpdir)
+                        (test-lora-lowrank!)
+                        (test-audit-followups! tmpdir)
+                        t))))
+    (sh/exec-cmd (list "rm" "-rf" tmpdir) "")
+    (if (eq (at res 0) 'ok)
+      (progn
+        (print "M8_CORE_FIXPERF_ALL_PASSED")
+        "M8_CORE_FIXPERF_ALL_PASSED")
+      (error (str (at res 1))))))

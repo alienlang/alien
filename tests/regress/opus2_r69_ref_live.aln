@@ -1,0 +1,383 @@
+;; regress: modes=o1,noa64
+;; Opus-2 R69 live gate for the R68 findings, at every tier: -O1, then -O1, -O2, GC64K and AArch64 (qemu) under
+;; `--check-contracts`, alien-eval without and with `--check-contracts`, `--strict-types`, alien-verify and alien-lean.
+;; The regress harness passes no flags, so this case drives `./build/alien*` itself:
+;; - R68 HIGH-1: a module macro template's two-element return over a compound head and an unquoted predicate,
+;;   `-> ((i64 p (pos-p p)) ,pred)` and `-> ((? (i64 p (pos-p p))) ,pred)`, qualifies the module helper `m/pos-p`.
+;; - R68 MED-1: alien-eval rewrites an unquoted typed parameter or binder name `(,p T)` / `(,v T)` in a module macro
+;;   template (`def`, `lambda`, `let` / `let*` / `par-let`, `mv-let` / `bind`) as the compiler does.
+;; - R68 MED-2: a two-element `(T p0)` return over a refined `T` whose `p0` is neither a call form nor `result` is the
+;;   ill-formed type application it spells, rejected by every compiled tier, `--strict-types`, alien-eval, alien-verify
+;;   and alien-lean.
+;; - R68 LOW-1: `result` in a module macro template's lambda return predicate stays `result` in alien-eval.
+;; - R68 LOW-2: a user predicate behind an unquoted return head, `-> (,ty (pos-p x))`, qualifies `m/pos-p` in compiled
+;;   builds too, while a type argument behind such a head stays a type.
+;; - Rebase onto Wave-T15: alien-eval checks a refined record field in every refinement position.
+
+;; Case table: a name, a program and ten expectations, one per tier (O1, O1+CC, O2+CC, GC64K+CC, AArch64+CC, alien-eval,
+;; alien-eval+CC, --strict-types, alien-verify, alien-lean). `=V` is a whole output line, `*` is not checked (alien-eval
+;; models no lambda guard; alien-verify and alien-lean model no modules, macros or contracts here), `A||B` accepts
+;; either substring, and anything else is a substring of the output.
+(def- r69-cases () -> (list (list str))
+  (append (r69-high1-cases)
+    (append (r69-med1-cases) (append (r69-med2-cases) (append (r69-med2-more-cases) (append (r69-low-cases) (r69-rec-cases)))))))
+
+;; A case whose compiled and evaluated value is `v` without `--check-contracts`, while every contract-checking tier traps
+;; with `cc` (compiled) or `ecc` (alien-eval); alien-verify and alien-lean are not checked.
+(def- r69-trap ((nm str) (prog str) (v str) (cc str) (ecc str)) -> (list str)
+  (list nm prog (cat "=" v) cc cc cc cc (cat "=" v) ecc (cat "=" v) "*" "*"))
+
+;; A case with the same expectation `e` at every compiled and evaluated tier; alien-verify and alien-lean not checked.
+(def- r69-same ((nm str) (prog str) (e str)) -> (list str)
+  (list nm prog e e e e e e e e "*" "*"))
+
+;; A rejected case: `c` from every compiled tier and `--strict-types`, `ev` from both alien-eval tiers, `vf` from
+;; alien-verify and `ln` from alien-lean.
+(def- r69-rej ((nm str) (prog str) (c str) (ev str) (vf str) (ln str)) -> (list str)
+  (list nm prog c c c c c ev ev c vf ln))
+
+;; R68 HIGH-1 programs: a compound head beside an unquoted predicate in a module macro template's return.
+(def- r69-high1-cases () -> (list (list str))
+  (list
+    (r69-trap "h1-tpl-ret2-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) ,pred) x)))
+(import m :as ma)
+(ma/mk f (< result 10))
+(def main () -> i64 (f -5))"
+      "-5" "Contract violation: ensures in f" "Contract violation (ensures) in f")
+    (r69-same "h1-tpl-ret2-hole-ok"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) ,pred) x)))
+(import m :as ma)
+(ma/mk f (< result 10))
+(def main () -> i64 (f 5))"
+      "=5")
+    (r69-trap "h1-tpl-ret2-opt-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm pred) `(def ,nm ((x (? i64))) -> ((? (i64 p (pos-p p))) ,pred) x)))
+(import m :as ma)
+(ma/mk f (or (null result) (< result 10)))
+(def main () -> (? i64) (f -5))"
+      "-5" "Contract violation: ensures in f" "Contract violation (ensures) in f")
+    (r69-same "h1-tpl-ret2-opt-hole-ok"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm pred) `(def ,nm ((x (? i64))) -> ((? (i64 p (pos-p p))) ,pred) x)))
+(import m :as ma)
+(ma/mk f (or (null result) (< result 10)))
+(def main () -> (? i64) (f 5))"
+      "=5")
+    (r69-trap "h1-tpl-ret2-hole-result"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm r) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) ,r) x)))
+(import m :as ma)
+(ma/mk f result)
+(def main () -> i64 (f -5))"
+      "-5" "Contract violation: ensures in f" "Contract violation (ensures) in f")))
+
+;; R68 MED-1 programs: unquoted typed parameter and binder names in module macro templates.
+(def- r69-med1-cases () -> (list (list str))
+  (list
+    (r69-same "m1-tpl-param-hole-ok"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm p) `(def ,nm ((,p (i64 q (pos-p q)))) -> i64 ,p)))
+(import m :as ma)
+(ma/mk f x)
+(def main () -> i64 (f 5))"
+      "=5")
+    (r69-trap "m1-tpl-param-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm p) `(def ,nm ((,p (i64 q (pos-p q)))) -> i64 ,p)))
+(import m :as ma)
+(ma/mk f x)
+(def main () -> i64 (f -5))"
+      "-5" "Contract violation: requires in f" "Contract violation (requires) in f")
+    (r69-trap "m1-tpl-let-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm v) `(def ,nm ((x i64)) -> i64 (let (((,v (i64 p (pos-p p))) x)) ,v))))
+(import m :as ma)
+(ma/mk f z)
+(def main () -> i64 (f -5))"
+      "-5" "let binder z failed refinement check" "Contract violation (let) in let")
+    (r69-trap "m1-tpl-letstar-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm v) `(def ,nm ((x i64)) -> i64 (let* (((,v (i64 p (pos-p p))) x) (w ,v)) w))))
+(import m :as ma)
+(ma/mk f z)
+(def main () -> i64 (f -5))"
+      "-5" "let* binder z failed refinement check" "Contract violation (let*) in let*")
+    (r69-trap "m1-tpl-parlet-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm v) `(def ,nm ((x i64)) -> i64 (par-let (((,v (i64 p (pos-p p))) x)) ,v))))
+(import m :as ma)
+(ma/mk f z)
+(def main () -> i64 (f -5))"
+      "-5" "par-let binder z failed refinement check" "Contract violation (par-let) in par-let")
+    (r69-trap "m1-tpl-mvlet-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm a) `(def ,nm ((x i64)) -> i64 (mv-let ((,a (i64 p (pos-p p))) b) (values x 1) (+ ,a b)))))
+(import m :as ma)
+(ma/mk f z)
+(def main () -> i64 (f -5))"
+      "-4" "mv-let binder z failed refinement check" "Contract violation (mv-let) in mv-let")
+    (r69-trap "m1-tpl-bind-hole-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm a) `(def ,nm ((x i64)) -> i64 (bind ((,a (i64 p (pos-p p))) b) (values x 1) (+ ,a b)))))
+(import m :as ma)
+(ma/mk f z)
+(def main () -> i64 (f -5))"
+      "-4" "bind binder z failed refinement check" "Contract violation (bind) in bind")))
+
+;; R68 MED-2 programs: an atom other than `result` in the predicate slot of a two-element return over a refined alias.
+(def- r69-med2-cases () -> (list (list str))
+  (list
+    (r69-rej "m2-port-i64"
+      "(type Port (i64 p (> p 0)))
+(def f ((x i64)) -> (Port i64) x)
+(def main () -> i64 (f 5))"
+      "port expects 0 type arguments, got 1" "port expects 0 type arguments, got 1"
+      "Invalid return type" "type alias port takes no type arguments")
+    (r69-rej "m2-port-str"
+      "(type Port (i64 p (> p 0)))
+(def f ((x i64)) -> (Port \"hello\") x)
+(def main () -> i64 (f 5))"
+      "port expects 0 type arguments, got 1" "port expects 0 type arguments, got 1"
+      "Invalid return type" "type alias port takes no type arguments")
+    (r69-rej "m2-port-var"
+      "(type Port (i64 p (> p 0)))
+(def f ((x i64)) -> (Port x) x)
+(def main () -> i64 (f 5))"
+      "port expects 0 type arguments, got 1" "port expects 0 type arguments, got 1"
+      "Invalid return type" "(port x)")
+    (r69-rej "m2-even-bool-var"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((b bool) (x i64)) -> (Even b) x)
+(def main () -> i64 (f t 4))"
+      "even expects 0 type arguments, got 1" "even expects 0 type arguments, got 1"
+      "Invalid return type" "(even b)")
+    (r69-rej "m2-lam-port-str"
+      "(type Port (i64 p (> p 0)))
+(def main () -> i64 (funcall (lambda ((x i64)) -> (Port \"hello\") x) 5))"
+      "port expects 0 type arguments, got 1" "port expects 0 type arguments, got 1"
+      "*" "type alias port takes no type arguments")
+    (r69-rej "m2-trait-even-bool-var"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a) (g ((x a) (b bool) (y i64)) -> (Even b)))
+(impl (C i64) (def g ((x i64) (b bool) (y i64)) -> i64 y))
+(def main () -> i64 (g 0 nil 4))"
+      "even expects 0 type arguments, got 1" "even expects 0 type arguments, got 1"
+      "Unmodelled trait method return type" "differs from the trait signature")))
+
+;; More R68 MED-2 programs: an atom after an inline spec head, a module alias, and the valid `result` predicate.
+(def- r69-med2-more-cases () -> (list (list str))
+  (list
+    (r69-rej "m2-spec-i64"
+      "(def f ((x i64)) -> ((i64 p (> p 0)) i64) x)
+(def main () -> i64 (f 5))"
+      "invalid type expression ((i64 p (> p 0)) i64)" "Type i64 expects 0 type arguments, got 2"
+      "Invalid return type" "invalid type annotation in defun f")
+    (r69-rej "m2-spec-bool-var"
+      "(def f ((b bool) (x i64)) -> ((i64 q (> q 0)) b) x)
+(def main () -> i64 (f t -5))"
+      "invalid type expression ((i64 q (> q 0)) b)" "Type i64 expects 0 type arguments, got 2"
+      "Invalid return type" "invalid type annotation in defun f")
+    (r69-rej "m2-spec-t"
+      "(def f ((x i64)) -> ((i64 q (> q 0)) t) x)
+(def main () -> i64 (f 5))"
+      "invalid type expression ((i64 q (> q 0)) t)" "Type i64 expects 0 type arguments, got 2"
+      "Invalid return type" "invalid type annotation in defun f")
+    (r69-rej "m2-mod-port-i64"
+      "(module m
+  (export f Port)
+  (type Port (i64 p (> p 0)))
+  (def f ((x i64)) -> (Port i64) x))
+(import m)
+(def main () -> i64 (m/f 5))"
+      "m/port expects 0 type arguments, got 1" "m/port expects 0 type arguments, got 1"
+      "Invalid return type" "m/port takes no type arguments")
+    (r69-same "m2-ret2-result-ok"
+      "(type Port (i64 p (> p 0)))
+(def f ((x i64)) -> (Port result) x)
+(def g ((x i64)) -> ((i64 q (> q 0)) result) x)
+(def h ((x i64)) -> (Port (< result 10)) x)
+(def main () -> i64 (+ (f 1) (g 2) (h 3)))"
+      "=6")
+    (r69-trap "m2-ret2-result-trap"
+      "(type Port (i64 p (> p 0)))
+(def f ((x i64)) -> (Port result) x)
+(def main () -> i64 (f -1))"
+      "-1" "Contract violation: ensures in f" "Contract violation (ensures) in f")))
+
+;; R68 LOW-1 and LOW-2 programs: `result` in a template lambda's return, and a user predicate behind a hole head.
+(def- r69-low-cases () -> (list (list str))
+  (list
+    (list "l1-tpl-lam-alias-result"
+      "(module m
+  (export mk Pos)
+  (def- result ((x i64)) -> bool (fx= x 999))
+  (type Pos (i64 p (> p 0)))
+  (defmacro mk () `(lambda ((x i64)) -> (Pos (< result 10)) x)))
+(import m :as ma)
+(def main () -> i64 (funcall (ma/mk) 50))"
+      "lambda return failed refinement check" "lambda return failed refinement check"
+      "lambda return failed refinement check" "lambda return failed refinement check"
+      "lambda return failed refinement check" "lambda return failed refinement check"
+      "lambda return failed refinement check" "lambda return failed refinement check" "*" "*")
+    (r69-same "l1-tpl-lam-i64-result"
+      "(module m
+  (export mk)
+  (def- result ((x i64)) -> bool (fx= x 999))
+  (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (funcall (lambda ((y i64)) -> (i64 (< result 10)) y) x))))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f 5))"
+      "i64 expects 0 type arguments, got 1")
+    (r69-trap "l2-tpl-hole-head-decoy"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm ty) `(def ,nm ((x ,ty)) -> (,ty (pos-p x)) x)))
+(import m :as ma)
+(ma/mk f i64)
+(def main () -> i64 (f -5))"
+      "-5" "Contract violation: ensures in f" "Contract violation (ensures) in f")
+    (r69-same "l2-tpl-hole-head-ok"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm ty) `(def ,nm ((x ,ty)) -> (,ty (pos-p x)) x)))
+(import m :as ma)
+(ma/mk f i64)
+(def main () -> i64 (f 5))"
+      "=5")
+    (r69-same "l2-tpl-hole-head-types"
+      "(module m
+  (export mk1 mk2 mk3 Box make-Box)
+  (struct (Box E) (v E))
+  (defmacro mk1 (nm ty) `(def ,nm ((x i64)) -> (,ty (Box i64)) (list (make-Box x))))
+  (defmacro mk2 (nm ty) `(def ,nm ((x i64)) -> (,ty (vec i64)) (list (vec x))))
+  (defmacro mk3 (nm ty) `(def ,nm ((x i64)) -> (,ty (or i64 str)) (list x))))
+(import m :as ma)
+(ma/mk1 f1 list)
+(ma/mk2 f2 list)
+(ma/mk3 f3 list)
+(def main () -> i64 (+ (len (f1 1)) (len (f2 2)) (len (f3 3))))"
+      "=3")))
+
+;; Rebase onto Wave-T15: alien-eval reads a refined record field as a refinement in every refinement position.
+(def- r69-rec-cases () -> (list (list str))
+  (list
+    (r69-trap "rec-nested-field"
+      "(def f ((r (record (:in (record (:port (i64 p (> p 0)))))))) -> i64 1)
+(def main () -> i64 (f (map ':in (map ':port -5))))"
+      "1" "Contract violation: requires in f" "Contract violation (requires) in f")
+    (r69-trap "rec-opt-field"
+      "(def f ((r (record (:port :opt (i64 p (> p 0)))))) -> i64 1)
+(def main () -> i64 (f (map ':port -5)))"
+      "1" "Contract violation: requires in f" "Contract violation (requires) in f")
+    (r69-trap "rec-values-slot"
+      "(def f ((x i64)) -> (values (record (:port (i64 p (> p 0)))) i64) (values (map ':port x) 1))
+(def main () -> i64 (mv-let (a b) (f -5) b))"
+      "1" "Contract violation: ensures in f" "Contract violation (ensures) in f")
+    (r69-trap "rec-ret2-head"
+      "(def f ((x i64)) -> ((record (:port (i64 p (> p 0)))) (has result ':port)) (map ':port x))
+(def main () -> i64 (progn (f -5) 1))"
+      "1" "Contract violation: ensures in f" "Contract violation (ensures) in f")))
+
+;; stdout plus stderr of one subprocess run.
+(def- r69-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; The command line of tier `i` (see `r69-cases`) on the program at `p`.
+(def- r69-argv ((i i64) (p str)) -> (list str)
+  (cond
+    ((fx= i 0) (list "./build/alien" "--file" p "--run" "main"))
+    ((fx= i 1) (list "./build/alien" "--file" p "--check-contracts" "--run" "main"))
+    ((fx= i 2) (list "./build/alien" "--file" p "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 3) (list "./build/alien" "--file" p "--gc-size" "65536" "--check-contracts" "--run" "main"))
+    ((fx= i 4) (list "./build/alien" "--file" p "--target" "aarch64-linux" "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 5) (list "./build/alien-eval" "--eval-file" p "--call" "main"))
+    ((fx= i 6) (list "./build/alien-eval" "--check-contracts" "--eval-file" p "--call" "main"))
+    ((fx= i 7) (list "./build/alien" "--file" p "--strict-types" "--run" "main"))
+    ((fx= i 8) (list "./build/alien-verify" "--file" p))
+    (t (list "./build/alien-lean" "--file" p "--out" (cat p ".lean")))))
+
+;; True when `needle` occurs in `hay`.
+(def- r69-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when the output `out` of one tier meets its expectation `e` (see `r69-cases`).
+(def- r69-meets-p ((out str) (e str)) -> bool
+  (let ((k (string-find e "||" 0)))
+    (cond
+      ((equal e "*") t)
+      ((and (> (len e) 0) (string-eq-at e 0 "=")) (r69-has (cat "\n" out) (cat "\n" (cat (sub e 1 (len e)) "\n"))))
+      ((< k 0) (r69-has out e))
+      (t (or (r69-has out (sub e 0 k)) (r69-has out (sub e (+ k 2) (len e))))))))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r69-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Labels `name/T<i>` of the tiers from `i` on of one case whose output misses its expectation, pushed onto `acc`.
+(def- r69-tier-fails ((c (list str)) (p str) (q bool) (i i64) (acc (list str))) -> (list str) (!io !fs !exec)
+  (cond
+    ((fx> i 9) acc)
+    ((or (and (fx= i 4) (not q)) (equal (nth (+ i 2) c) "*")) (r69-tier-fails c p q (+ i 1) acc))
+    ((r69-meets-p (r69-out (r69-argv i p)) (nth (+ i 2) c)) (r69-tier-fails c p q (+ i 1) acc))
+    (t (r69-tier-fails c p q (+ i 1) (cons (cat (car c) (cat "/T" (str i))) acc)))))
+
+;; Every failing `name/T<i>` label of the cases `cs`, each program written to `p` before its tiers run.
+(def- r69-all-fails ((cs (list (list str))) (p str) (q bool) (acc (list str))) -> (list str) (!io !fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((_w (write-file p (nth 1 (car cs)))))
+      (r69-all-fails (cdr cs) p q (r69-tier-fails (car cs) p q 0 acc)))))
+
+;; Runs every case at every tier and returns `(all-passed failing-labels)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((stamp (str (sys-time-ns)))
+         (p (cat "/tmp/alien_opus2_r69_live_" (cat stamp ".aln")))
+         (q (r69-qemu-p))
+         (_sk (if q t (print "[SKIP] opus2_r69_ref_live AArch64 tier: qemu-aarch64 not found")))
+         (fails (r69-all-fails (r69-cases) p q nil))
+         (_r (xa-try (lambda () (sys-unlink p))))
+         (_l (xa-try (lambda () (sys-unlink (cat p ".lean"))))))
+    (list (null fails) fails)))

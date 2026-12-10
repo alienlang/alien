@@ -1,0 +1,88 @@
+# Design Review Guide
+
+Read this guide when you write, revise, or review a design doc (new ones are named `docs/ALIEN-*-DESIGN.md`). Other work does not need it.
+
+## 1. When a design review is required
+
+- A new workstream or subsystem, and any redesign of an existing one, starts with a design doc.
+- No product implementation starts before the doc is approved and merged to `main`. Implementation waves then follow the code review rules in [`AGENTS.md`](../AGENTS.md).
+- Throwaway spikes are allowed while the doc is under review, to answer questions the design depends on:
+  - they live in scratch directories or topic branches that may be pushed for safekeeping but are never merged, and are deleted once the doc lands;
+  - their results count as evidence in the doc.
+
+## 2. The panel and the gate
+
+- **Panel:** three independent, read-only reviewers from three different model families. None of them wrote the doc. Each round, every reviewer re-reviews the whole doc and gets the same prompt.
+- **Report format:** each reviewer returns:
+  - `VERDICT`: `APPROVE` or `REQUEST_CHANGES`;
+  - `COUNTS`: the number of CRITICAL, HIGH, MEDIUM, and LOW findings;
+  - a resolved or unresolved line for each of its previous findings;
+  - every new finding with an id, a severity, a class (core or non-core), the section, the problem, the evidence, and a suggested fix;
+  - the severity and class of every finding still open, and, separately, the deferrals it accepts.
+- **Severity:**
+  - CRITICAL: an unsound or unsafe design, or a claim that is false.
+  - HIGH: a defect the design would ship, or a claim that misleads.
+  - MEDIUM: a gap that causes a real defect or a wrong result in some case.
+  - LOW: clarity or polish. LOW findings never block.
+- **Core and non-core:** every finding is one or the other.
+  - A finding is core when it affects a decision that is expensive to reverse once code exists: architecture and IR or data-model semantics, the safety argument and the proof plan, public ABI and API contracts, or benchmark methodology and the claims it supports.
+  - Classify a finding by the guarantee it affects, not by the section it appears in. A platform behavior that breaks a safety property, a public contract, or a stated claim is core. For example, a host callback gate that must provide a happens-before edge is core.
+  - Everything else is non-core, mainly integration: OS, device, browser, and toolchain behavior and lifecycles that no core guarantee depends on.
+  - The reviewer who raised a finding decides its class. If the author disagrees, a majority of the panel decides. When in doubt, the finding is core.
+- **Deferring a non-core finding:** the doc states the invariant, names the test that will check it, and records "settle by spike or test in wave N" in its wave plan. The deferral resolves the finding once the reviewer who raised it accepts it, or under the stopping rule below. A CRITICAL finding is never deferred.
+- **Approval rule:** a reviewer approves when no core CRITICAL, HIGH, or MEDIUM finding is open and every non-core CRITICAL, HIGH, or MEDIUM finding is resolved: fixed, deferred with the raising reviewer's acceptance, or moved by the stopping rule. LOW findings never block.
+- **Gate:** all three reviewers approve the same version in the same round, or the decision authority (Gemini 4 Neon when driving the workstream, otherwise the maintainer) approves the doc after escalation.
+- **Stopping rule:** once two consecutive rounds have no core CRITICAL or HIGH finding, open or new, every open non-core MEDIUM moves into the wave plan without needing the raising reviewer's acceptance. A non-core HIGH still needs a fix or an accepted deferral. Eligibility is decided when all reports of a round are in. The author then records each moved finding's invariant, test, and wave in the doc, and the next round reviews those entries for accuracy but does not re-block the findings themselves.
+- **Escalation & Neon Review-Outcome Authority:**
+  - Rounds count from the doc's first round. A redesign inside the doc does not reset the count.
+  - If the gate has not closed after 15 rounds, stop and settle the open findings with a recommendation. A review already past round 15 when this guide landed escalates after its next round.
+  - **When Gemini 4 Neon (`gemini-4-neon`) is driving the workstream, Neon decides the review outcome directly without asking the maintainer** (whether to fold in named final fixes and approve, approve as-is, accept named findings into the wave plan, rescope, or grant another round). Otherwise, escalate to the maintainer to decide. In both cases, the doc records the decision.
+
+## 3. Running a round
+
+- Keep prompts, reviewer outputs, and per-version snapshots in a session-unique scratch directory, never in the repository.
+- Index the draft in [`README.md`](README.md) with its first revision, so the link checks pass throughout the review.
+- Every reviewer's prompt contains:
+  - the reviewer's own previous output;
+  - a short list of what changed since the last round;
+  - the rubric and report format of section 2.
+- Ask reviewers to report the invariant or claim that breaks and its impact. A fix they propose is advisory.
+- Ask reviewers to report every defect they find, with its class and severity, even when the draft leaves it to a wave; the deferral rules of section 2 then decide whether it blocks. Reviewers do not re-raise stated limits that no core guarantee depends on.
+- Run the three reviewers in parallel. A round ends when all three have reported.
+- After every revision:
+  - run `./tools/scripts/sync-doc-links.aln --check` and the style checks of [`WRITING-STYLE-GUIDE.md`](WRITING-STYLE-GUIDE.md);
+  - bump the status line (`Status: draft vN, under design review.`).
+
+## 4. Answering findings
+
+- **Fix the claim or the invariant first.** Narrowing a claim, or stating an invariant with a named test, beats adding a mechanism. Every new mechanism is new surface for the next round to attack.
+- **Replace a rule set that keeps breaking.** When reviewers keep finding holes in the same rules, stop patching them and choose a design that is correct by construction. Two examples from [`ALIEN-AUDIO-DSP-DESIGN.md`](ALIEN-AUDIO-DSP-DESIGN.md):
+  - a fixed scheduler template replaced a growing set of index-flow rules;
+  - an in-band marker channel replaced a counter handshake whose correctness depended on when the browser applies graph changes.
+- **Check facts mechanically before writing them.** Grep the repository for every path and symbol you cite. Compile against the real SDK headers before you name a platform function.
+- **Settle platform disagreements with a spike.** When reviewers disagree about how an OS, device, or browser behaves, another round will not settle it; a short experiment will.
+- **Keep the doc implementable.** State invariants and the tests that check them. Leave step-by-step state machines and exhaustive test lists to the wave that builds them.
+
+## 5. Landing
+
+- Land only a version that passed the gate. Its deferrals of blocking findings are already in the reviewed wave plan. LOW findings stay in the review record unless the author folds them in before approval.
+- After approval, change only the status line (`Status: approved (vN) ...`).
+- Before pushing, run every pre-push check in [`AGENTS.md`](../AGENTS.md), including the Testing & Validation Hygiene gates and rule 7 of the Recurring Doc-Sync & Hygiene Rules.
+
+## 6. Why the rules look like this
+
+The audio DSP design ([`ALIEN-AUDIO-DSP-DESIGN.md`](ALIEN-AUDIO-DSP-DESIGN.md)) needed 49 rounds to close. Its review logs, which stay outside the repository, show where review paid off and where it stopped paying:
+
+- **The first rounds** found nearly all of the CRITICAL and HIGH issues, mostly in the core:
+  - an unsound set of index rules, replaced by the scheduler template;
+  - holes in the guard that keeps NaN out of filter state;
+  - a missing happens-before edge in the callback threading contract;
+  - unfair benchmark comparisons.
+
+  Each would have cost a rewrite after implementation.
+- **The last 20 or so rounds** found mostly MEDIUM issues, nearly all in the doc's host-integration section (browser capture, Android capture, the CoreAudio callback gate). A few of those, such as the gate's memory ordering, were core under the classification above; most were not.
+  - The IR, safety, and backend sections barely changed in those rounds, while the host section nearly doubled.
+  - Many findings attacked mechanisms added in earlier rounds.
+  - One finding caught a platform function that does not exist.
+  - Two reviewers disagreed about browser behavior that a short experiment would settle.
+- **These rules keep the first kind of round and cut the second.** Core findings still block until the panel agrees or the maintainer decides, while integration questions move to spikes and wave tests.

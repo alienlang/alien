@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Closed-world def- guard elision: a self call used as a builtin argument (not in tail position) re-walks its
+;; definition, so the inferred kind widens from `string` to unknown and `need-str` keeps its guard for `(lead 1)`.
+(def- lead (n)
+  (if (fx= n 0)
+    "ab"
+    (at (lead (fx- n 1)) 0)))
+(def- need-str ((s str)) -> i64 (len s))
+(def main () (list (need-str (lead 0)) (need-str (lead 1))))

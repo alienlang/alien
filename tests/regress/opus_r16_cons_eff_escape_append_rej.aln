@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; Bottom audit: `append` bound its element variable to an always-empty `(list __err__)` and dropped `(list r)`.
+
+;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; `!io` callback the laundering would run from a pure function.
+(def io-fn ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Generic builder that is always empty, so its result is a legitimate bottom `(list __err__)`.
+(def (e2 A) ((x A) (n i64)) -> (list A) (if (fx= n 0) nil (e2 x (fx- n 1))))
+
+;; Pure launderer reading `r` back out of the appended list of lists.
+(def launder ((r (Router !io))) -> i64 (pure-call (car (car (cdr (append (list (e2 r 1)) (list (list r)))))) 1))
+
+;; Entry handing an `!io` router to the pure launderer.
+(def main () -> i64 !io (launder (make-Router io-fn)))

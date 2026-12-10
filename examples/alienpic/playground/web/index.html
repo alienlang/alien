@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0F172A">
+<meta name="ap-vm-wasm" content="./alien_touch_vm_dev.wasm">
+<meta name="ap-compiler-wasm" content="./alien_touch_compiler.wasm">
+<meta name="ap-backend-wasm" content="./alienpic_backend.wasm">
+<meta name="ap-warehouse-wasm" content="./alienpic_warehouse.wasm">
+<meta name="ap-ml-wasm" content="./alienpic_ml.wasm">
+<meta name="ap-llm-wasm" content="./alienpic_llm.wasm">
+<meta name="ap-os-wasm" content="./alien_os.wasm">
+<meta name="ap-initial-ambc" content="./alienpic_live.ambc">
+<meta name="ap-ui-src" content="./alienpic_live.aln">
+<meta name="ap-backend-src" content="./backend_default.aln">
+<meta name="ap-model-src" content="./model_default.aln">
+<meta name="ap-packs-base" content="./packs/">
+<meta name="ap-assets" content="./assets/">
+<title>AlienPic Full-Stack Playground — Zero-Server Alien Wasm</title>
+<link rel="stylesheet" href="./playground.css">
+<script type="module" src="./playground_app.mjs"></script>
+</head>
+<body>
+<div id="pg-framed-banner" class="pg-framed-banner pg-hidden" role="status">
+  <span>Framed Read-Only Preview: edits, DB mutations, local imports, and optional downloads are disabled inside an iframe.</span>
+  <a id="pg-open-new-tab" class="pg-btn pg-btn-sm pg-btn-primary" href="./index.html" target="_blank" rel="noopener noreferrer">Open Full Playground</a>
+</div>
+
+<header class="pg-topbar">
+  <div class="pg-brand">
+    <img class="pg-lockup pg-img-dark" src="./assets/brand/alien-lockup-dark.svg" alt="Alien" height="24">
+    <img class="pg-lockup pg-img-light" src="./assets/brand/alien-lockup-light.svg" alt="Alien" height="24">
+    <span class="pg-brand-sep" aria-hidden="true">/</span>
+    <span class="pg-title">AlienPic Full-Stack Playground</span>
+    <span class="pg-badge" id="pg-badge-stack">AlienOS · Touch · Web · DB (AQL) · DW (AQL) · ML</span>
+  </div>
+  <div class="pg-os-strip" aria-label="AlienOS Microkernel Status">
+    <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-os-icon-dark.svg" alt="" width="15" height="15">
+    <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-os-icon.svg" alt="" width="15" height="15">
+    <span class="pg-os-tick" id="pg-os-tick-badge">AlienOS booting...</span>
+    <div class="pg-os-health" id="pg-os-health-strip"></div>
+    <div class="pg-ws-toggle" role="group" aria-label="Workspace layout">
+      <button type="button" class="pg-ws-mode-btn pg-ws-active" data-ws-mode="playground" aria-pressed="true">Playground</button>
+      <button type="button" class="pg-ws-mode-btn" data-ws-mode="split" aria-pressed="false">Split</button>
+      <button type="button" class="pg-ws-mode-btn" data-ws-mode="os" aria-pressed="false">AlienOS</button>
+    </div>
+  </div>
+  <div class="pg-controls">
+    <label class="pg-select-wrap" for="pg-preset">
+      <span>Preset:</span>
+      <select id="pg-preset" class="pg-select">
+        <option value="default">Default Full-Stack AlienPic</option>
+        <option value="cyberpunk">Web UI: Neon Cyberpunk Theme</option>
+        <option value="superlikes">Web Backend: +10 Likes &amp; Top-Likes</option>
+        <option value="auth_route">Web Backend: JWT+CSRF &amp; Custom Route</option>
+        <option value="aql_boost">DB OLTP: Insert Live Expedition (AQL)</option>
+        <option value="wh_join">Warehouse: Star-Schema Join (AQL)</option>
+        <option value="ml_virality">ML Online: Virality Feed Re-Ranking</option>
+        <option value="ml_linear">ML Model: Switch DCNv2 -> Linear</option>
+      </select>
+    </label>
+    <label class="pg-toggle">
+      <input type="checkbox" id="pg-auto-reload" checked>
+      <span>Live Reload</span>
+    </label>
+    <button type="button" id="pg-run-btn" class="pg-btn pg-btn-primary">Run (Ctrl+Enter)</button>
+    <div class="pg-os-toggle" role="group" aria-label="Device skin">
+      <button type="button" id="pg-os-ios" class="pg-os-btn pg-os-active" data-os="ios" aria-pressed="true">iOS 26</button>
+      <button type="button" id="pg-os-android" class="pg-os-btn" data-os="android" aria-pressed="false">Android 15</button>
+    </div>
+    <button type="button" id="pg-theme-btn" class="pg-btn" title="Switch Alien Cosmic Dark / Crisp Light theme">Light Mode</button>
+    <button type="button" id="pg-viewport-btn" class="pg-btn">Full Width</button>
+    <button type="button" id="pg-reset-db-btn" class="pg-btn pg-btn-danger">Reset All</button>
+  </div>
+</header>
+
+<div id="pg-root" class="pg-root" data-os-mode="playground">
+<main class="pg-workspace">
+  <section class="pg-editor-pane">
+    <div class="pg-tabs pg-stack-tabs" role="tablist" aria-label="Alien Stack Workbench">
+      <button type="button" class="pg-tab pg-tab-active" data-stack="web" role="tab" aria-selected="true">
+        <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-web-icon-dark.svg" alt="" width="15" height="15">
+        <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-web-icon.svg" alt="" width="15" height="15">
+        <span>Web</span>
+      </button>
+      <button type="button" class="pg-tab" data-stack="db" role="tab" aria-selected="false">
+        <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-db-icon-dark.svg" alt="" width="15" height="15">
+        <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-db-icon.svg" alt="" width="15" height="15">
+        <span>DB</span>
+      </button>
+      <button type="button" class="pg-tab" data-stack="warehouse" role="tab" aria-selected="false">
+        <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-warehouse-icon-dark.svg" alt="" width="15" height="15">
+        <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-warehouse-icon.svg" alt="" width="15" height="15">
+        <span>Warehouse</span>
+      </button>
+      <button type="button" class="pg-tab" data-stack="ml" role="tab" aria-selected="false">
+        <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-ml-icon-dark.svg" alt="" width="15" height="15">
+        <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-ml-icon.svg" alt="" width="15" height="15">
+        <span>ML</span>
+      </button>
+      <div class="pg-tabs-spacer"></div>
+      <div class="pg-subtabs" id="pg-web-subtabs">
+        <button type="button" class="pg-subtab pg-subtab-active" data-tab="ui">alienpic.aln</button>
+        <button type="button" class="pg-subtab" data-tab="backend">backend.aln</button>
+      </div>
+      <div class="pg-subtabs pg-hidden" id="pg-db-subtabs">
+        <span class="pg-file-pill">console.aql</span>
+        <button type="button" class="pg-btn pg-btn-sm" data-db-preset="summary">Summary</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-db-preset="top_posts">Top Posts</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-db-preset="recent_comments">Comments</button>
+      </div>
+      <div class="pg-subtabs pg-hidden" id="pg-wh-subtabs">
+        <span class="pg-file-pill">warehouse.aql</span>
+        <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="funnel">Funnel</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="cte_window">CTE + Window</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="events">Events</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="devices">Devices</button>
+        <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="top_users">Join Top Users</button>
+      </div>
+      <div class="pg-subtabs pg-hidden" id="pg-ml-subtabs">
+        <span class="pg-file-pill">model.aln</span>
+        <button type="button" id="pg-ml-train-btn" class="pg-btn pg-btn-sm pg-btn-primary">Train in Browser</button>
+        <button type="button" id="pg-ml-eval-btn" class="pg-btn pg-btn-sm">Eval Split</button>
+      </div>
+      <button type="button" id="pg-revert-tab-btn" class="pg-btn pg-btn-sm">Reset File</button>
+    </div>
+
+    <div class="pg-editor-wrap" id="pg-editor-host">
+      <div class="pg-gutter" id="pg-gutter" aria-hidden="true"></div>
+      <div class="pg-code-stack">
+        <pre class="pg-highlight" id="pg-highlight" aria-hidden="true"><code id="pg-highlight-code"></code></pre>
+        <textarea class="pg-textarea" id="pg-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Alien code editor"></textarea>
+      </div>
+    </div>
+
+    <div class="pg-statusbar" id="pg-statusbar">
+      <span class="pg-status-dot pg-dot-ok" id="pg-status-dot"></span>
+      <span id="pg-status-text">Booting Zero-Server Alien Wasm stack...</span>
+      <span class="pg-status-metrics" id="pg-status-metrics"></span>
+    </div>
+    <div class="pg-error-banner pg-hidden" id="pg-error-banner" role="alert"></div>
+  </section>
+
+  <section class="pg-preview-pane">
+    <div class="pg-preview-header">
+      <div class="pg-preview-title">
+        <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-touch-icon-dark.svg" alt="" width="15" height="15">
+        <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-touch-icon.svg" alt="" width="15" height="15">
+        <span>Live AlienPic App</span>
+        <span class="pg-ml-pill" id="pg-ml-rank-pill">ML Rank: Off</span>
+      </div>
+      <div class="pg-preview-actions">
+        <label class="pg-select-wrap" for="pg-ml-rank-select">
+          <span>Feed Ranker:</span>
+          <select id="pg-ml-rank-select" class="pg-select pg-select-sm">
+            <option value="off">Off (Chronological)</option>
+            <option value="engagement">Alien-ML Engagement (DCNv2)</option>
+            <option value="virality">Alien-ML Virality (2-Head MLP)</option>
+          </select>
+        </label>
+        <button type="button" id="pg-ai-toggle-btn" class="pg-btn pg-btn-sm">AlienAI Assistant</button>
+      </div>
+    </div>
+
+    <div class="pg-preview-stage" id="pg-preview-stage">
+      <div class="pg-phone-shell" id="pg-phone-shell" data-am-platform="ios">
+        <div class="pg-dev-sb" aria-hidden="true">
+          <span>9:41</span>
+          <span class="pg-dev-cut"></span>
+          <span>5G 100%</span>
+        </div>
+        <div class="pg-dev-screen">
+          <div id="app" class="pg-app-mount" data-am-platform="ios"></div>
+        </div>
+        <div class="pg-dev-home" aria-hidden="true"><span class="pg-dev-ind"></span></div>
+      </div>
+    </div>
+
+    <div class="pg-inspector">
+      <div class="pg-tabs pg-insp-tabs" role="tablist">
+        <button type="button" class="pg-tab pg-tab-active" data-insp="net">Network</button>
+        <button type="button" class="pg-tab" data-insp="db">AlienDB</button>
+        <button type="button" class="pg-tab" data-insp="ssr">SSR</button>
+        <button type="button" class="pg-tab" data-insp="wh">Warehouse</button>
+        <button type="button" class="pg-tab" data-insp="ml">ML Metrics</button>
+        <button type="button" class="pg-tab" data-insp="ai">AlienAI</button>
+        <div class="pg-tabs-spacer"></div>
+        <div class="pg-route-tester">
+          <input type="text" id="pg-test-path" class="pg-input-sm" value="/api/stats" aria-label="Test route path">
+          <button type="button" id="pg-test-route-btn" class="pg-btn pg-btn-sm">GET</button>
+        </div>
+      </div>
+
+      <div class="pg-insp-body">
+        <div class="pg-insp-panel" id="pg-insp-net">
+          <div class="pg-net-list" id="pg-net-list"></div>
+          <pre class="pg-net-detail" id="pg-net-detail">Click any request or press "GET" to inspect live AlienWeb JSON/HTML responses.</pre>
+        </div>
+
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-db">
+          <div class="pg-db-cards" id="pg-db-cards"></div>
+          <div class="pg-sql-out" id="pg-sql-out">Run AlienQL (AQL) in the DB tab or interact with AlienPic to inspect AlienDB MVCC tables and ADBW WAL growth.</div>
+        </div>
+
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-ssr">
+          <div class="pg-ssr-bar">
+            <span id="pg-ssr-meta">GET /p/24 via web.html SafeHtml</span>
+            <button type="button" id="pg-ssr-refresh-btn" class="pg-btn pg-btn-sm">Refresh SSR</button>
+          </div>
+          <div class="pg-ssr-split">
+            <iframe id="pg-ssr-frame" class="pg-ssr-frame" sandbox="" title="AlienWeb SafeHtml SSR Preview"></iframe>
+            <pre id="pg-ssr-raw" class="pg-ssr-raw"></pre>
+          </div>
+        </div>
+
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-wh">
+          <div class="pg-wh-toolbar">
+            <div class="pg-wh-stats" id="pg-wh-stats">AlienDW starter pack loading...</div>
+            <div class="pg-wh-actions">
+              <button type="button" id="pg-wh-dl50k-btn" class="pg-btn pg-btn-sm pg-btn-primary">Download 50K Pack (692 KiB)</button>
+              <label class="pg-btn pg-btn-sm pg-file-btn">
+                Import .alndw
+                <input type="file" id="pg-wh-import-input" class="pg-hidden" accept=".alndw">
+              </label>
+              <button type="button" id="pg-wh-reset-btn" class="pg-btn pg-btn-sm">Reset Deltas</button>
+            </div>
+          </div>
+          <div class="pg-wh-split">
+            <div class="pg-wh-chart" id="pg-wh-chart"></div>
+            <div class="pg-sql-out" id="pg-wh-out">Run AlienQL (AQL) in the Warehouse tab (e.g. Funnel or Join Top Users). SQL is export-only via sql_render.</div>
+          </div>
+        </div>
+
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-ml">
+          <div class="pg-ml-toolbar">
+            <div class="pg-ml-metrics" id="pg-ml-metrics">Loading pretrained ALNM1 RecSys bundle...</div>
+            <div class="pg-ml-actions">
+              <button type="button" id="pg-ml-export-btn" class="pg-btn pg-btn-sm">Export .alnm</button>
+              <label class="pg-btn pg-btn-sm pg-file-btn">
+                Import .alnm
+                <input type="file" id="pg-ml-import-input" class="pg-hidden" accept=".alnm">
+              </label>
+            </div>
+          </div>
+          <div class="pg-ml-split">
+            <div class="pg-ml-chart" id="pg-ml-chart"></div>
+            <div class="pg-ml-log" id="pg-ml-log">Edit model.aln and press "Train in Browser" to run live ml.autograd AdamW steps on the embargoed Warehouse split.</div>
+          </div>
+        </div>
+
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-ai">
+          <div class="pg-ai-bar">
+            <span id="pg-ai-status">AlienAI Mini-GPT (2L RoPE SwiGLU, INT8 q8_row, 153 KiB) — Not loaded</span>
+            <div class="pg-ai-bar-btns">
+              <button type="button" id="pg-ai-load-btn" class="pg-btn pg-btn-sm pg-btn-primary">Download &amp; Load Mini-GPT (153 KiB)</button>
+              <button type="button" id="pg-ai-unload-btn" class="pg-btn pg-btn-sm pg-hidden">Unload Model</button>
+            </div>
+          </div>
+          <div class="pg-ai-prompt-row">
+            <input type="text" id="pg-ai-input" class="pg-ai-input" placeholder='Try: "show europa photos", "warehouse funnel", "enable ml ranking", "like post 24"' aria-label="Ask AlienAI Assistant">
+            <button type="button" id="pg-ai-send-btn" class="pg-btn pg-btn-sm pg-btn-primary" disabled>Ask</button>
+            <button type="button" id="pg-ai-stop-btn" class="pg-btn pg-btn-sm pg-hidden">Stop</button>
+          </div>
+          <div class="pg-ai-log" id="pg-ai-log">Download the pure-Alien Mini-GPT pack to run zero-server tool routing inside a dedicated unloadable Web Worker.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<section class="pg-os-pane" id="pg-os-pane" aria-label="AlienOS Microkernel Console and Inspector">
+  <div class="pg-os-pane-hdr">
+    <div class="pg-os-pane-title">
+      <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-os-icon-dark.svg" alt="" width="16" height="16">
+      <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-os-icon.svg" alt="" width="16" height="16">
+      <span>AlienOS Microkernel (10 Isolated Domains · Capability-Gated Wasm)</span>
+    </div>
+    <div class="pg-os-scenarios">
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="ps">ps</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="caps">caps</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="test-uam" data-mutating="true">Test ERR_MOVED</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="test-ai-security" data-mutating="true">Test AI One-Shot</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="revoke-obj o_db" data-mutating="true">Revoke o_db</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="crash aliendw" data-mutating="true">Crash AlienDW</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="restore-defaults" data-mutating="true">Restore Defaults</button>
+      <button type="button" id="pg-os-reboot-btn" class="pg-btn pg-btn-sm pg-btn-danger">Reboot OS</button>
+    </div>
+  </div>
+  <div class="pg-os-grid">
+    <div class="pg-os-term-col">
+      <div class="pg-os-term-out" id="pg-os-term-out"></div>
+      <div class="pg-os-term-row">
+        <span class="pg-os-prompt">alien-os&gt;</span>
+        <input type="text" id="pg-os-term-input" class="pg-os-term-input" placeholder="Type 'help', 'ps', 'ls /apps/alienpic', 'test-uam', 'crash aliendb'..." aria-label="AlienOS shell command">
+        <button type="button" id="pg-os-term-run" class="pg-btn pg-btn-sm pg-btn-primary">Run</button>
+      </div>
+    </div>
+    <div class="pg-os-insp-col">
+      <div class="pg-tabs pg-os-insp-tabs" role="tablist" aria-label="AlienOS Kernel Inspector">
+        <button type="button" class="pg-tab pg-os-insp-tab pg-tab-active" data-os-tab="domains" role="tab" aria-selected="true">Domains</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="caps" role="tab" aria-selected="false">Caps &amp; Objects</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="frames" role="tab" aria-selected="false">Linear Frames</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="vfs" role="tab" aria-selected="false">VFS</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="audit" role="tab" aria-selected="false">Audit</button>
+      </div>
+      <div class="pg-os-insp-body" id="pg-os-insp-body"></div>
+    </div>
+  </div>
+</section>
+</div>
+</body>
+</html>

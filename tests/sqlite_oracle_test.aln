@@ -1,0 +1,762 @@
+;;; Bit-exact differential oracle of sqlite against C SQLite (the library behind Python's sqlite3 module).
+;;; Python builds a corpus of real database files: every page size from 512 to 65536 bytes, UTF-8, UTF-16LE and
+;;; UTF-16BE, every serial type and integer width (INT64_MIN/MAX, 2^60 +- 1, negative 24/48-bit values), special
+;;; reals (-0.0, +-Inf, subnormals, extremes), payloads spanning 1, 2 and 10 overflow pages, 12,000-row multi-level
+;;; B-trees, DELETE/UPDATE/VACUUM fragmentation, auto-vacuum, secure_delete, ALTER TABLE ADD COLUMN short records
+;;; with 21 kinds of DEFAULT, WITHOUT ROWID tables, secondary, partial, expression and automatic indexes, WAL files
+;;; with committed, uncommitted, checkpointed, restarted, truncated, corrupted and ignored frames, empty tables and
+;;; databases, zero-length payload rows, generated columns, a 1000-column table and quoted names. For each file it
+;;; dumps the header counters SQLite reports, every table scan, about 50 rowid point lookups per rowid table (hits
+;;; and misses) and every registered index in index order. The Alien side opens each file with sqlite and must
+;;; reproduce the dump exactly: integers in decimal, reals as IEEE-754 bit patterns, TEXT and BLOB bytes in hex
+;;; (SHA-256 above 64 bytes). Entry points: main (generate and check in a temporary directory), generate DIR and
+;;; check DIR (the AArch64 run checks a corpus generated natively). The interpreter is $ALIEN_SQLITE_PYTHON, else
+;;; /usr/bin/python3, else python3 on PATH; without one, or without its sqlite3 module, the check prints [SKIP].
+;;; Run: alien -O2 --strict-types --caps io,fs,fs-ro,exec --lib-dir lib --file tests/sqlite_oracle_test.aln --run main
+(import result :as res)
+(import sqlite :as sq)
+(import sqlite_record :as sv)
+(import sqlite_hdr :as sh-hdr)
+(import sqlite_wal :as sw)
+(import crypto :as cr)
+(import sh :as sh)
+
+;; The corpus generator (Python 3, standard library only), joined from its parts.
+(def- py-script () -> str
+  (string-join (append-all (list (py-part-1) (py-part-2) (py-part-3) (py-part-4) (py-part-5))) "\n"))
+
+;; Concatenation of lists of lines.
+(def- append-all ((xs (list (list str)))) -> (list str)
+  (if (null xs) nil (append (car xs) (append-all (cdr xs)))))
+
+;; Lines of the corpus generator, part 1 of 5.
+(def- py-part-1 () -> (list str)
+  (list
+      "import sqlite3, struct, random, os, sys, shutil, hashlib"
+      "OUT = sys.argv[1]"
+      "NL = chr(10)"
+      "DQ = chr(34)"
+      "rnd = random.Random(20261205)"
+      "MANIFEST = []"
+      "INDEXQ = {}"
+      ""
+      "class T(bytes):"
+      "    pass"
+      ""
+      "def canon(v):"
+      "    if v is None:"
+      "        return 'N'"
+      "    if isinstance(v, T):"
+      "        return blobc('S', bytes(v))"
+      "    if isinstance(v, (bytes, memoryview)):"
+      "        return blobc('B', bytes(v))"
+      "    if isinstance(v, int):"
+      "        return 'I%d' % v"
+      "    if isinstance(v, float):"
+      "        return 'F' + struct.pack('>d', v).hex()"
+      "    raise ValueError(repr(v))"
+      ""
+      "def blobc(tag, b):"
+      "    if len(b) > 64:"
+      "        return tag + '=%d:' % len(b) + hashlib.sha256(b).hexdigest()"
+      "    return tag + b.hex()"
+      ""
+      "def qid(name):"
+      "    return DQ + name.replace(DQ, DQ + DQ) + DQ"
+      ""
+      "def dump(name, path_b, alien_db, alien_wal):"
+      "    con = sqlite3.connect(path_b)"
+      "    con.text_factory = T"
+      "    def q(s, *a):"
+      "        return con.execute(s, a).fetchall()"
+      "    def one(s):"
+      "        return q(s)[0][0]"
+      "    encname = bytes(one('pragma encoding')).decode()"
+      "    enc = {'UTF-8': 1, 'UTF-16le': 2, 'UTF-16be': 3}[encname]"
+      "    lines = ['H %d %d %d %d %d %d %d' % (one('pragma page_size'), enc, one('pragma page_count'), one('pragma freelist_count'),"
+      "                                       one('pragma user_version'), one('pragma application_id'), one('pragma schema_version'))]"
+      "    for (tname,) in q(\"select name from sqlite_master where type='table' order by rowid\"):"
+      "        tn = bytes(tname).decode('utf-8', 'surrogateescape')"
+      "        lines.append('T ' + bytes(tname).hex())"
+      "        rowid_table = True"
+      "        try:"
+      "            rows = q('select rowid, * from ' + qid(tn) + ' not indexed order by rowid')"
+      "        except sqlite3.OperationalError:"
+      "            rowid_table = False"
+      "            rows = q('select * from ' + qid(tn) + ' not indexed')"
+      "        for r in rows:"
+      "            if rowid_table:"
+      "                lines.append('R ' + canon(r[0]) + ''.join(' ' + canon(v) for v in r[1:]))"
+      "            else:"
+      "                lines.append('R -' + ''.join(' ' + canon(v) for v in r))"
+      "        if rowid_table:"
+      "            ids = [r[0] for r in rows]"
+      "            pick = ids if len(ids) <= 40 else ids[:10] + ids[-10:] + rnd.sample(ids, 30)"
+      "            have = set(ids)"
+      "            extra = [0, -1, 1, 2, 9223372036854775807, -9223372036854775808, 4611686018427387904]"
+      "            if ids:"
+      "                extra += [min(ids) - 1, max(ids) + 1, (min(ids) + max(ids)) // 2]"
+      "            for k in pick + [x for x in extra if x not in have] + [x for x in extra if x in have][:2]:"
+      "                got = q('select rowid, * from ' + qid(tn) + ' not indexed where rowid = ?', k)"
+      "                if got:"
+      "                    lines.append('L ' + canon(k) + ' R ' + canon(got[0][0]) + ''.join(' ' + canon(v) for v in got[0][1:]))"
+      "                else:"
+      "                    lines.append('L ' + canon(k) + ' MISSING')"
+      "    for (iname, sql) in INDEXQ.get(name, []):"
+      "        lines.append('X ' + iname.encode().hex())"
+      "        for r in q(sql):"
+      "            lines.append('E' + ''.join(' ' + canon(v) for v in r))"
+      "    con.close()"
+      "    for extra in (path_b, path_b + '-wal', path_b + '-shm'):"
+      "        if os.path.exists(extra):"
+      "            os.remove(extra)"
+      "    ep = os.path.join(OUT, name + '.expect')"
+      "    with open(ep, 'w') as f:"
+      "        f.write(NL.join(lines) + NL)"
+      "    MANIFEST.append('%s %s %s %s' % (name, alien_db, alien_wal, ep))"
+      ""
+      "def new_db(name, ps, enc, pragmas=()):"
+      "    p = os.path.join(OUT, name + '.db')"
+      "    if os.path.exists(p):"
+      "        os.remove(p)"
+      "    con = sqlite3.connect(p, isolation_level=None)"
+      "    con.execute('pragma synchronous=off')"
+      "    con.execute('pragma page_size=%d' % ps)"))
+
+;; Lines of the corpus generator, part 2 of 5.
+(def- py-part-2 () -> (list str)
+  (list
+      "    con.execute(\"pragma encoding='%s'\" % enc)"
+      "    for x in pragmas:"
+      "        con.execute(x)"
+      "    return p, con"
+      ""
+      "def finish(name, p, con):"
+      "    con.close()"
+      "    b = os.path.join(OUT, name + '.b.db')"
+      "    shutil.copy(p, b)"
+      "    dump(name, b, p, '-')"
+      ""
+      "INTS = [0, 1, -1, 2, 127, -128, 128, -129, 255, 32767, -32768, 32768, -32769, 8388607, -8388608, 8388608, -8388609,"
+      "        2147483647, -2147483648, 2147483648, -2147483649, 140737488355327, -140737488355328, 140737488355328,"
+      "        -140737488355329, 2 ** 53 + 1, -(2 ** 53) - 1, 2 ** 60 - 1, 2 ** 60, 2 ** 60 + 1, -(2 ** 60), -(2 ** 60) - 1,"
+      "        -(2 ** 60) + 1, 2 ** 62, 2 ** 63 - 1, -(2 ** 63)]"
+      "FLOATS = [0.0, -0.0, 1.5, -2.25, 3.141592653589793, 1e100, -1e-100, 5e-324, -5e-324, 2.2250738585072009e-308,"
+      "          2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, float('inf'), float('-inf'), 0.1,"
+      "          1.0 / 3.0, 123456789012345680.0, 9.223372036854775807e18, -9.223372036854775807e18, 4.0, 1e15, 2.0 ** 70]"
+      "TEXTS = ['', 'a', 'hello world', 'h' + chr(233) + 'llo w' + chr(246) + 'rld', chr(26085) + chr(26412) + chr(35486),"
+      "         chr(128512) + chr(128640), 'with' + chr(0) + 'nul', 'x' * 300, chr(65535), chr(1114111), '42', '4.5', '1e3',"
+      "         ' 7 ', '-0', '0x10', 'abc', '12345678901234567890']"
+      "BLOBS = [b'', bytes([0]), bytes(range(256)), bytes([255]) * 50]"
+      ""
+      "def types_table(con, enc):"
+      "    con.execute('create table ty(id integer primary key, i, r real, n numeric, t text, b blob, x int, f float, d double precision)')"
+      "    vals = INTS + FLOATS + TEXTS + BLOBS + [None, True, False]"
+      "    con.execute('begin')"
+      "    for v in vals:"
+      "        con.execute('insert into ty(i, r, n, t, b, x, f, d) values(?,?,?,?,?,?,?,?)', (v,) * 8)"
+      "    if enc == 'UTF-8':"
+      "        con.execute(\"insert into ty(t, b) values(cast(x'ff80c0' as text), cast(x'c3' as text))\")"
+      "    else:"
+      "        con.execute(\"insert into ty(t, b) values(cast(x'00d8410000dc' as text), cast(x'3dd800de' as text))\")"
+      "        con.execute(\"insert into ty(t) values(cast(x'00dc0100' as text))\")"
+      "        con.execute(\"insert into ty(t) values(cast(x'00d8' as text))\")"
+      "    con.execute('commit')"
+      ""
+      "def wr_tables(con, n):"
+      "    con.execute('create table wr1(k text primary key, v int) without rowid')"
+      "    con.execute('create table wr2(a int, b text, c blob, d real, primary key(b, a)) without rowid')"
+      "    con.execute('create table wr3(x integer primary key desc, y) without rowid')"
+      "    con.execute('create table wr4(p, q, r, primary key(q)) without rowid')"
+      "    con.execute('begin')"
+      "    for i in range(n):"
+      "        con.execute('insert into wr1 values(?, ?)', ('key%06d' % rnd.randrange(10 ** 6) + str(i), rnd.randrange(-10 ** 12, 10 ** 12)))"
+      "        con.execute('insert into wr2 values(?, ?, ?, ?)', (i % 7, 'b' * (i % 50) + str(i), bytes([i % 256]) * (i % 40), i * 0.5))"
+      "        con.execute('insert into wr3 values(?, ?)', (i * 3 - n, 'y' * (i % 30)))"
+      "        con.execute('insert into wr4 values(?, ?, ?)', (i, 'q%d' % i + 'z' * (i * 37 % 900), 1.25 * i))"
+      "    con.execute('commit')"
+      ""
+      "def alter_tables(con):"
+      "    con.execute('create table al(a integer, b text)')"
+      "    con.execute('begin')"
+      "    for i in range(30):"
+      "        con.execute('insert into al values(?, ?)', (i, 'r%d' % i))"
+      "    con.execute('commit')"
+      "    for col in ['c integer default 42', \"d text default 'dflt'\", 'e real default 3', 'f default -7.5', 'g default null',"
+      "                \"h blob default x'cafe'\", 'i text default 12345678901', \"j numeric default '0012'\", 'k default true',"
+      "                'l integer default (5)', 'm text default -0.0', \"n real default '1e3'\", 'o default false', 'p int default -2147483648',"
+      "                \"q text default 'x''y'\", 'r float default 2.5e-3', 's default +9', \"t numeric default ' 1e2 '\", 'u text default 0x1F',"
+      "                'v integer default 1.0', 'w default dflt_word', 'x generated real default 8', 'y generated always real default 9']:"
+      "        con.execute('alter table al add column ' + col)"
+      "    con.execute('begin')"
+      "    for i in range(30, 40):"
+      "        con.execute('insert into al(a, b, c, e) values(?, ?, ?, ?)', (i, 'late%d' % i, i * 10, i))"
+      "    con.execute('commit')"
+      ""
+      "def zero_tables(con):"
+      "    con.execute('create table z1(id integer primary key)')"
+      "    con.execute('create table z2(a, b, c)')"
+      "    con.execute('create table z3(a text, b blob)')"
+      "    con.execute('create table e1(a)')"
+      "    con.execute('create table e2(a primary key, b) without rowid')"
+      "    con.execute('begin')"
+      "    for i in range(5):"
+      "        con.execute('insert into z1 values(?)', (i * 7 - 3,))"
+      "        con.execute('insert into z2 values(null, null, null)')"
+      "        con.execute('insert into z2 values(0, 1, 0)')"
+      "        con.execute(\"insert into z3 values('', x'')\")"
+      "    con.execute('commit')"
+      ""
+      "def index_tables(con, name, n):"
+      "    con.execute('create table ix(id integer primary key, a int, b text, c blob, d real, e)')"
+      "    con.execute('create table ix2(u text unique, v)')"
+      "    mixed = [None, 1, -5, 2.5, 'txt', b'blb', 0, 'A', b'']"
+      "    con.execute('begin')"
+      "    for i in range(n):"
+      "        con.execute('insert into ix(a, b, c, d, e) values(?, ?, ?, ?, ?)',"
+      "                    (rnd.randrange(-500, 500), 'b%04d' % rnd.randrange(300), (b'u%06d' % i) if i % 9 else None, i / 7.0, mixed[i % len(mixed)]))"
+      "        con.execute('insert into ix2 values(?, ?)', ('u%05d' % ((i * 7919) % 100000), i))"))
+
+;; Lines of the corpus generator, part 3 of 5.
+(def- py-part-3 () -> (list str)
+  (list
+      "    con.execute('commit')"
+      "    con.execute('create index ix_a on ix(a)')"
+      "    con.execute('create index ix_bd on ix(b desc, a)')"
+      "    con.execute('create unique index ix_c on ix(c)')"
+      "    con.execute('create index ix_part on ix(a) where a > 100')"
+      "    con.execute('create index ix_e on ix(e)')"
+      "    con.execute('create index wr2_c on wr2(c)')"
+      "    INDEXQ[name] = [('ix_a', 'select a, rowid from ix indexed by ix_a order by a, rowid'),"
+      "                    ('ix_bd', 'select b, a, rowid from ix indexed by ix_bd order by b desc, a, rowid'),"
+      "                    ('ix_c', 'select c, rowid from ix indexed by ix_c order by c, rowid'),"
+      "                    ('ix_part', 'select a, rowid from ix indexed by ix_part where a > 100 order by a, rowid'),"
+      "                    ('ix_e', 'select e, rowid from ix indexed by ix_e order by e, rowid'),"
+      "                    ('sqlite_autoindex_ix2_1', 'select u, rowid from ix2 indexed by sqlite_autoindex_ix2_1 order by u, rowid'),"
+      "                    ('wr2_c', 'select c, b, a from wr2 indexed by wr2_c order by c, b, a')]"
+      ""
+      "def overflow_tables(con, ps, name):"
+      "    u = ps"
+      "    x = u - 35"
+      "    m = ((u - 12) * 32 // 255) - 23"
+      "    xi = ((u - 12) * 64 // 255) - 23"
+      "    sizes = sorted(set([1, m - 3, m, m + 1, xi - 3, xi, xi + 1, x - 10, x - 4, x - 3, x, x + 1, x + 2, x + (u - 4), x + (u - 4) + 1,"
+      "                        x + 2 * (u - 4) + 5, x + 10 * (u - 4), x + 10 * (u - 4) + 7, 3 * u + 17, 70000]))"
+      "    con.execute('create table ov(id integer primary key, pre int, big, post text)')"
+      "    con.execute('create table ovt(id integer primary key, t text)')"
+      "    con.execute('create table ovw(k blob primary key, v) without rowid')"
+      "    con.execute('begin')"
+      "    for s in sizes:"
+      "        if s <= 0:"
+      "            continue"
+      "        blob = bytes((i * 31 + s) % 256 for i in range(s))"
+      "        con.execute('insert into ov(pre, big, post) values(?, ?, ?)', (s, blob, 'after%d' % s))"
+      "        txt = ''.join(chr(97 + (i * 7 + s) % 26) if i % 50 else chr(233) for i in range(s))"
+      "        con.execute('insert into ovt(t) values(?)', (txt,))"
+      "        con.execute('insert into ovw values(?, ?)', (blob[: max(1, min(s // 2, x + 3 * (u - 4)))] + b'%d' % s, s))"
+      "    con.execute('commit')"
+      "    con.execute('create index ov_big on ov(substr(big, 1, %d))' % (x + 2 * (u - 4)))"
+      "    con.execute('create index ov_post on ov(post, pre)')"
+      "    sb = 'substr(big, 1, %d)' % (x + 2 * (u - 4))"
+      "    INDEXQ[name] = [('ov_post', 'select post, pre, rowid from ov indexed by ov_post order by post, pre, rowid'),"
+      "                    ('ov_big', 'select ' + sb + ', rowid from ov indexed by ov_big order by ' + sb + ', rowid')]"
+      ""
+      "def deep_table(con, n, without):"
+      "    con.execute('create table deep(id integer primary key, a int, b real, c text)')"
+      "    con.execute('begin')"
+      "    rid = -n"
+      "    for i in range(n):"
+      "        rid += rnd.choice([1, 1, 1, 2, 17, 1000])"
+      "        con.execute('insert into deep values(?, ?, ?, ?)', (rid, rnd.randrange(-2 ** 63, 2 ** 63), rnd.random() * 1e6 - 5e5,"
+      "                                                           'c' * rnd.randrange(0, 120)))"
+      "    con.execute('commit')"
+      "    if without:"
+      "        con.execute('create table deepw(k text primary key, v) without rowid')"
+      "        con.execute('begin')"
+      "        for i in range(n // 2):"
+      "            con.execute('insert into deepw values(?, ?)', ('%08x' % rnd.randrange(2 ** 32) + '_%d' % i, i))"
+      "        con.execute('commit')"
+      ""
+      "def frag_table(con, n, vacuum):"
+      "    con.execute('create table fr(id integer primary key, t text, b blob)')"
+      "    con.execute('begin')"
+      "    for i in range(n):"
+      "        con.execute('insert into fr(t, b) values(?, ?)', ('t' * rnd.randrange(0, 300), bytes([i % 256]) * rnd.randrange(0, 200)))"
+      "    con.execute('commit')"
+      "    con.execute('delete from fr where id % 3 = 0')"
+      "    con.execute('begin')"
+      "    for i in range(0, n, 5):"
+      "        con.execute('update fr set t = ? where id = ?', ('u' * rnd.randrange(0, 2000), i))"
+      "    con.execute('commit')"
+      "    con.execute('begin')"
+      "    for i in range(n // 4):"
+      "        con.execute('insert into fr(t, b) values(?, ?)', ('n%d' % i, None))"
+      "    con.execute('commit')"
+      "    con.execute('delete from fr where id % 7 = 1')"
+      "    if vacuum:"
+      "        con.execute('vacuum')"
+      ""
+      "def mix_db(ps, enc):"
+      "    name = 'mix_%d_%s' % (ps, enc.replace('-', '').lower())"
+      "    p, con = new_db(name, ps, enc)"
+      "    types_table(con, enc)"
+      "    wr_tables(con, 60)"
+      "    alter_tables(con)"
+      "    zero_tables(con)"
+      "    index_tables(con, name, 150)"
+      "    con.execute('pragma user_version=%d' % (ps + 7))"
+      "    con.execute('pragma application_id=%d' % (-ps))"
+      "    finish(name, p, con)"
+      ""
+      "def ovf_db(ps, enc):"
+      "    name = 'ovf_%d_%s' % (ps, enc.replace('-', '').lower())"))
+
+;; Lines of the corpus generator, part 4 of 5.
+(def- py-part-4 () -> (list str)
+  (list
+      "    p, con = new_db(name, ps, enc)"
+      "    overflow_tables(con, ps, name)"
+      "    finish(name, p, con)"
+      ""
+      "def wal_case(name, ps, enc, steps):"
+      "    p, con = new_db(name, ps, enc, ['pragma journal_mode=wal', 'pragma wal_autocheckpoint=0'])"
+      "    con.execute('create table w(id integer primary key, v text, n int)')"
+      "    con.execute('create table wx(k text primary key, v) without rowid')"
+      "    tail = steps(con)"
+      "    a = os.path.join(OUT, name + '.a.db')"
+      "    b = os.path.join(OUT, name + '.b.db')"
+      "    for dst in (a, b):"
+      "        shutil.copy(p, dst)"
+      "        shutil.copy(p + '-wal', dst + '-wal')"
+      "        if tail:"
+      "            tail(dst + '-wal')"
+      "    con.close()"
+      "    dump(name, b, a, a + '-wal')"
+      ""
+      "def wal_tx(con, lo, hi, big=False):"
+      "    con.execute('begin')"
+      "    for i in range(lo, hi):"
+      "        con.execute('insert or replace into w values(?, ?, ?)', (i, ('v%d' % i) * (40 if big else 1), i * i))"
+      "        con.execute('insert or replace into wx values(?, ?)', ('k%05d' % i, i))"
+      "    con.execute('commit')"
+      ""
+      "def wal_basic(con):"
+      "    for k in range(5):"
+      "        wal_tx(con, k * 50, k * 50 + 50)"
+      "    con.execute('update w set v = v || ? where id % 2 = 0', ('upd',))"
+      "    return None"
+      ""
+      "def wal_uncommitted(con):"
+      "    wal_tx(con, 0, 100)"
+      "    con.execute('pragma cache_size=5')"
+      "    con.execute('begin')"
+      "    for i in range(100, 2000):"
+      "        con.execute('insert into w values(?, ?, ?)', (i, 'spill' * 20, i))"
+      "    return None"
+      ""
+      "def wal_passive(con):"
+      "    wal_tx(con, 0, 200)"
+      "    con.execute('pragma wal_checkpoint(passive)')"
+      "    wal_tx(con, 150, 300)"
+      "    con.execute('delete from w where id % 5 = 0')"
+      "    return None"
+      ""
+      "def wal_restart(con):"
+      "    wal_tx(con, 0, 300, True)"
+      "    con.execute('pragma wal_checkpoint(restart)')"
+      "    wal_tx(con, 300, 320)"
+      "    return None"
+      ""
+      "def wal_truncate(con):"
+      "    wal_tx(con, 0, 300)"
+      "    con.execute('pragma wal_checkpoint(truncate)')"
+      "    wal_tx(con, 300, 400)"
+      "    wal_tx(con, 0, 10)"
+      "    return None"
+      ""
+      "def wal_trunc_frame(con):"
+      "    wal_tx(con, 0, 100)"
+      "    wal_tx(con, 100, 200)"
+      "    def cut(path):"
+      "        sz = os.path.getsize(path)"
+      "        with open(path, 'r+b') as f:"
+      "            f.truncate(sz - 100)"
+      "    return cut"
+      ""
+      "def wal_badframe(con):"
+      "    wal_tx(con, 0, 50)"
+      "    wal_tx(con, 50, 100)"
+      "    wal_tx(con, 100, 150)"
+      "    def flip(path):"
+      "        sz = os.path.getsize(path)"
+      "        with open(path, 'r+b') as f:"
+      "            f.seek(sz - 300)"
+      "            c = f.read(1)"
+      "            f.seek(sz - 300)"
+      "            f.write(bytes([c[0] ^ 1]))"
+      "    return flip"
+      ""
+      "def wal_grow(con):"
+      "    for k in range(10):"
+      "        wal_tx(con, k * 300, k * 300 + 300, True)"
+      "    return None"
+      ""
+      "def wal_badhdr(con):"
+      "    wal_tx(con, 0, 80)"
+      "    def hdr(path):"))
+
+;; Lines of the corpus generator, part 5 of 5.
+(def- py-part-5 () -> (list str)
+  (list
+      "        with open(path, 'r+b') as f:"
+      "            f.seek(3)"
+      "            f.write(bytes([0x99]))"
+      "    return hdr"
+      ""
+      "def wal_saltmix(con):"
+      "    wal_tx(con, 0, 120, True)"
+      "    con.execute('pragma wal_checkpoint(restart)')"
+      "    wal_tx(con, 500, 505)"
+      "    def add_old(path):"
+      "        return None"
+      "    return add_old"
+      ""
+      "for ps in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]:"
+      "    for enc in ['UTF-8', 'UTF-16le', 'UTF-16be']:"
+      "        mix_db(ps, enc)"
+      "        ovf_db(ps, enc)"
+      ""
+      "for ps, enc, without in [(512, 'UTF-8', True), (1024, 'UTF-8', True), (2048, 'UTF-8', False), (4096, 'UTF-8', True),"
+      "                         (8192, 'UTF-8', False), (16384, 'UTF-8', True), (32768, 'UTF-8', False), (65536, 'UTF-8', True),"
+      "                         (65536, 'UTF-16be', True),"
+      "                         (1024, 'UTF-16le', True), (4096, 'UTF-16be', False), (512, 'UTF-16le', False)]:"
+      "    name = 'deep_%d_%s' % (ps, enc.replace('-', '').lower())"
+      "    p, con = new_db(name, ps, enc)"
+      "    deep_table(con, 12000, without)"
+      "    finish(name, p, con)"
+      ""
+      "for ps, vac, extra in [(512, False, ()), (1024, False, ('pragma secure_delete=on',)), (4096, False, ()), (65536, False, ()),"
+      "                       (4096, True, ()), (2048, False, ('pragma auto_vacuum=full',)), (4096, False, ('pragma auto_vacuum=incremental',))]:"
+      "    name = 'frag_%d_%s_%d' % (ps, 'vac' if vac else 'raw', len(extra) and len(extra[0]))"
+      "    p, con = new_db(name, ps, 'UTF-8', extra)"
+      "    frag_table(con, 1500, vac)"
+      "    if extra and 'incremental' in extra[0]:"
+      "        con.execute('pragma incremental_vacuum(5)')"
+      "    finish(name, p, con)"
+      ""
+      "for name, ps, enc, steps in [('wal_basic_4096', 4096, 'UTF-8', wal_basic), ('wal_uncommitted_1024', 1024, 'UTF-8', wal_uncommitted),"
+      "                             ('wal_passive_4096', 4096, 'UTF-8', wal_passive), ('wal_restart_4096', 4096, 'UTF-8', wal_restart),"
+      "                             ('wal_truncate_2048', 2048, 'UTF-8', wal_truncate), ('wal_cutframe_4096', 4096, 'UTF-8', wal_trunc_frame),"
+      "                             ('wal_badframe_1024', 1024, 'UTF-8', wal_badframe), ('wal_grow_512', 512, 'UTF-8', wal_grow),"
+      "                             ('wal_16be_8192', 8192, 'UTF-16be', wal_basic), ('wal_badhdr_4096', 4096, 'UTF-8', wal_badhdr),"
+      "                             ('wal_saltmix_1024', 1024, 'UTF-16le', wal_saltmix), ('wal_big_65536', 65536, 'UTF-8', wal_passive),"
+      "                             ('wal_16le_512', 512, 'UTF-16le', wal_uncommitted)]:"
+      "    wal_case(name, ps, enc, steps)"
+      ""
+      "p = os.path.join(OUT, 'empty0.db')"
+      "open(p, 'wb').close()"
+      "shutil.copy(p, os.path.join(OUT, 'empty0.b.db'))"
+      "dump('empty0', os.path.join(OUT, 'empty0.b.db'), p, '-')"
+      ""
+      "p, con = new_db('dropped_4096', 4096, 'UTF-8')"
+      "con.execute('create table gone(a)')"
+      "con.execute('insert into gone values(1)')"
+      "con.execute('drop table gone')"
+      "finish('dropped_4096', p, con)"
+      ""
+      "p, con = new_db('misc_4096', 4096, 'UTF-8')"
+      "con.execute('create table au(id integer primary key autoincrement, v)')"
+      "con.execute('create table st(a int, b text)')"
+      "con.execute('create index st_a on st(a)')"
+      "for i in range(50):"
+      "    con.execute('insert into au(v) values(?)', (i,))"
+      "    con.execute('insert into st values(?, ?)', (i % 5, 's%d' % i))"
+      "con.execute('analyze')"
+      "con.execute('create view vv as select * from au')"
+      "con.execute('create trigger tr after insert on au begin select 1; end')"
+      "con.execute('create table ' + qid('t ab ' + DQ + 'q' + DQ + ' ' + chr(252)) + '(' + qid('col 1') + ' int, [col 2] text, `c3` blob, ' + qid('INTEGER') + ' integer primary key)')"
+      "con.execute('insert into ' + qid('t ab ' + DQ + 'q' + DQ + ' ' + chr(252)) + ' values(1, ?, ?, 7)', ('two', b'3'))"
+      "con.execute('create table gen(a int, c int generated always as (a + 1) stored, d text, e as (a * 3) stored)')"
+      "con.execute(\"insert into gen(a, d) values(5, 'five')\")"
+      "con.execute('create table ipk2(a text, b integer, primary key(b desc))')"
+      "con.execute('create table ipk3(b integer primary key desc, a)')"
+      "con.execute('create table ipk4(b INTEGER PRIMARY KEY, a)')"
+      "con.execute('create table ipk5(b int primary key, a)')"
+      "for t in ['ipk2', 'ipk3']:"
+      "    con.execute('insert into ' + t + ' values(?, ?)', ('x', 9) if t == 'ipk2' else (9, 'x'))"
+      "con.execute('insert into ipk4 values(11, ?)', ('y',))"
+      "con.execute('insert into ipk5 values(12, ?)', ('z',))"
+      "finish('misc_4096', p, con)"
+      ""
+      "p, con = new_db('wide_4096', 4096, 'UTF-8')"
+      "con.execute('create table wide(' + ', '.join('c%d' % i for i in range(1000)) + ')')"
+      "con.execute('insert into wide values(' + ', '.join('?' for i in range(1000)) + ')', tuple(i if i % 3 else 'v%d' % i for i in range(1000)))"
+      "con.execute('insert into wide(c0, c999) values(1, 2)')"
+      "finish('wide_4096', p, con)"
+      ""
+      "with open(os.path.join(OUT, 'manifest.txt'), 'w') as f:"
+      "    f.write(NL.join(MANIFEST) + NL)"
+      "print('GENERATED %d' % len(MANIFEST))"
+      ""))
+
+;; The interpreter to use: $ALIEN_SQLITE_PYTHON, /usr/bin/python3 or python3 on PATH; nil when there is none.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_SQLITE_PYTHON")))
+    (cond ((and (stringp env) (sh/exec-p env)) env)
+          ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+          (t (sh/which "python3")))))
+
+;; ---------------------------------------------------------------------------
+;; Canonical value text (shared format with the Python dump)
+;; ---------------------------------------------------------------------------
+
+;; Lower-case hex digit of n.
+(def- hexd ((n i64)) -> i64
+  (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
+
+;; Lower-case hex of the bytes of s from i.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (hexd (fxshr (byte s i) 4))) (hexd (fxand (byte s i) 15))))))
+
+;; Lower-case hex of s.
+(def- hex ((s str)) -> str
+  (hex-loop s 0 (strbuf-new (fx+ 1 (fx* 2 (len s))))))
+
+;; Eight lower-case hex digits of a 32-bit value.
+(def- hex32 ((n i64)) -> str
+  (hex (cat (bytes-byte (fxshr n 24)) (bytes-byte (fxshr n 16)) (bytes-byte (fxshr n 8)) (bytes-byte n))))
+
+;; TEXT/BLOB bytes: hex up to 64 bytes, else "=<length>:<sha256>".
+(def- canon-bytes ((tag str) (s str)) -> str
+  (if (fx> (len s) 64) (cat tag "=" (str (len s)) ":" (cr/sha256-hex s)) (cat tag (hex s))))
+
+;; Largest k in [lo, hi) with tab[k] <= a.
+(def- exp-search ((tab f64-vec) (a f64) (lo i64) (hi i64)) -> i64
+  (if (fx<= (fx- hi lo) 1) lo
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (f64< a (at tab mid)) (exp-search tab a lo mid) (exp-search tab a mid hi)))))
+
+;; IEEE-754 binary64 bit pattern of x as 16 hex digits (computed exactly from the value).
+(def- f64-hex ((tab f64-vec) (x f64)) -> str
+  (cond ((not (f64= x x)) "7ff8000000000000")
+        ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) "8000000000000000" "0000000000000000"))
+        (t (let* ((neg (f64< x 0.0)) (a (if neg (f64* x -1.0) x)) (sb (if neg 2147483648 0)))
+             (if (f64= a (f64/ 1.0 0.0)) (cat (hex32 (fxor sb 2146435072)) "00000000")
+               (let ((k (exp-search tab a 1 2099)))
+                 (if (fx< k 53)
+                   (let ((m (f64->int (f64/ a (at tab 0)))))
+                     (cat (hex32 (fxor sb (fxshr m 32))) (hex32 (fxand m 4294967295))))
+                   (let ((m (fx- (f64->int (f64/ a (at tab (fx- k 52)))) 4503599627370496)))
+                     (cat (hex32 (fxor sb (fxor (fxshl (fx- k 52) 20) (fxshr m 32)))) (hex32 (fxand m 4294967295)))))))))))
+
+;; Canonical text of one value: N, I<decimal>, F<bits>, S<utf8 hex>, B<hex>.
+(def- canon ((tab f64-vec) (v sv/SqliteValue)) -> str
+  (match v
+    ((sv/SqlNull) "N")
+    ((sv/SqlInt i) (cat "I" (str i)))
+    ((sv/SqlReal x) (cat "F" (f64-hex tab x)))
+    ((sv/SqlText s) (canon-bytes "S" s))
+    ((sv/SqlBlob b) (canon-bytes "B" b))))
+
+;; " v1 v2 ..." of a value vector.
+(def- vals-text ((tab f64-vec) (vals (vec sv/SqliteValue)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len vals)) (string-join (reverse acc) "")
+    (vals-text tab vals (fx+ i 1) (cons (cat " " (canon tab (at vals i))) acc))))
+
+;; "R <rowid> v..." of a row ("-" for no rowid).
+(def- row-text ((tab f64-vec) (row sv/SqliteRow)) -> str
+  (let ((rid (sq/sqlite-row-rowid row)))
+    (cat "R " (if (null rid) "-" (cat "I" (str rid))) (vals-text tab (sq/sqlite-row-values row) 0 nil))))
+
+;; ---------------------------------------------------------------------------
+;; Expected-file parsing
+;; ---------------------------------------------------------------------------
+
+;; Splits s on newlines (dropping a final empty field).
+(def- split-lines ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s)) (reverse acc)
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-lines s (fx+ j 1) (cons (sub s i j) acc))))))
+
+;; Exact integer of "I<optional minus><digits>" (0 when malformed).
+(def- parse-int ((s str)) -> int
+  (let* ((neg (and (fx> (len s) 1) (fx= (byte s 1) 45))) (v (digits s (if neg 2 1) 0)))
+    (if neg (- 0 v) v)))
+
+;; Accumulates decimal digits of s from i.
+(def- digits ((s str) (i i64) (acc int)) -> int
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc (digits s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48)))))
+
+;; Second space-separated field of a line.
+(def- field2 ((s str)) -> str
+  (let* ((a (bytes-find-byte s 0 32)) (b (if (fx< a 0) -1 (bytes-find-byte s (fx+ a 1) 32))))
+    (cond ((fx< a 0) "") ((fx< b 0) (sub s (fx+ a 1) (len s))) (t (sub s (fx+ a 1) b)))))
+
+;; Lookup keys requested in the expected dump, per table hex name, and the index hex names, in order.
+(struct Plan (lookups (map str (list int))) (indexes (list str)))
+
+;; Collects the plan from expected lines (cur is the current table hex name).
+(def- plan-loop ((ls (list str)) (cur str) (lk (map str (list int))) (ix (list str))) -> Plan
+  (if (null ls) (make-plan lk (reverse ix))
+    (let ((l (car ls)))
+      (cond ((string-eq-at l 0 "T ") (plan-loop (cdr ls) (field2 l) lk ix))
+            ((string-eq-at l 0 "L ") (plan-loop (cdr ls) cur (put lk cur (cons (parse-int (field2 l)) (get-or lk cur nil))) ix))
+            ((string-eq-at l 0 "X ") (plan-loop (cdr ls) cur lk (cons (field2 l) ix)))
+            (t (plan-loop (cdr ls) cur lk ix))))))
+
+;; Bytes of a lower-case hex string.
+(def- unhex ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str out)
+    (let ((hi (byte s i)) (lo (byte s (fx+ i 1))))
+      (unhex s (fx+ i 2) (strbuf-push-byte! out (fxor (fxshl (if (fx<= hi 57) (fx- hi 48) (fx- hi 87)) 4) (if (fx<= lo 57) (fx- lo 48) (fx- lo 87))))))))
+
+;; ---------------------------------------------------------------------------
+;; The Alien dump
+;; ---------------------------------------------------------------------------
+
+;; Counters of one case: rows, lookups and index entries produced.
+(struct Counts (rows i64) (lookups i64) (entries i64))
+
+;; Header line: page size, encoding, page count, freelist count, user version, application id, schema cookie.
+(def- header-line ((db sq/SqliteDb)) -> str
+  (let ((hd (sq/sqlite-header db)))
+    (string-join (list "H" (str (sq/sqlite-page-size db)) (str (sq/sqlite-encoding db)) (str (sq/sqlite-page-count db))
+                       (str (if (fx= (sq/sqlite-page-count db) 0) 0 (sh-hdr/sqliteheader-freelist-count hd)))
+                       (str (sh-hdr/sqliteheader-user-version hd)) (str (sh-hdr/sqliteheader-application-id hd))
+                       (str (sh-hdr/sqliteheader-schema-cookie hd)))
+                 " ")))
+
+;; "L k ..." lines for the requested rowids of table name.
+(def- lookup-lines ((tab f64-vec) (db sq/SqliteDb) (name str) (ks (list int)) (acc (list str))) -> (list str)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (lookup-lines tab db name (cdr ks)
+                    (cons (match (sq/sqlite-get-rowid db name k)
+                            ((res/Err m) (cat "L I" (str k) " ERR " m))
+                            ((res/Ok row) (if (null row) (cat "L I" (str k) " MISSING") (cat "L I" (str k) " " (row-text tab row)))))
+                          acc)))))
+
+;; Appends the dump of each table in names (reversed accumulator).
+(def- tables-dump ((tab f64-vec) (db sq/SqliteDb) (pl Plan) (names (list str)) (acc (list str)) (c Counts)) -> (values (list str) Counts)
+  (if (null names) (values acc c)
+    (let* ((name (car names)) (hx (hex name))
+           (scanned (sq/sqlite-fold-table db name (cons 0 (cons (cat "T " hx) acc))
+                                          (lambda ((st (pair i64 (list str))) (row sv/SqliteRow)) -> (pair i64 (list str))
+                                            (cons (fx+ (car st) 1) (cons (row-text tab row) (cdr st)))))))
+      (match scanned
+        ((res/Err m) (tables-dump tab db pl (cdr names) (cons (cat "SCAN-ERR " m) (cons (cat "T " hx) acc)) c))
+        ((res/Ok st)
+         (let ((ks (reverse (get-or (plan-lookups pl) hx nil))))
+           (tables-dump tab db pl (cdr names) (lookup-lines tab db name ks (cdr st))
+                        (make-counts (fx+ (counts-rows c) (car st)) (fx+ (counts-lookups c) (length ks)) (counts-entries c)))))))))
+
+;; Appends the dump of each requested index.
+(def- index-dump ((tab f64-vec) (db sq/SqliteDb) (hexes (list str)) (acc (list str)) (n i64)) -> (values (list str) i64)
+  (if (null hexes) (values acc n)
+    (let ((name (unhex (car hexes) 0 (strbuf-new 16))))
+      (match (sq/sqlite-scan-index db name)
+        ((res/Err m) (index-dump tab db (cdr hexes) (cons (cat "IDX-ERR " m) (cons (cat "X " (car hexes)) acc)) n))
+        ((res/Ok es) (index-dump tab db (cdr hexes) (entry-lines tab es (cons (cat "X " (car hexes)) acc)) (fx+ n (length es))))))))
+
+;; "E v..." lines of index entries.
+(def- entry-lines ((tab f64-vec) (es (list (vec sv/SqliteValue))) (acc (list str))) -> (list str)
+  (if (null es) acc (entry-lines tab (cdr es) (cons (cat "E" (vals-text tab (car es) 0 nil)) acc))))
+
+;; The full Alien dump of one opened database, in the expected file's line order.
+(def- dump-db ((tab f64-vec) (db sq/SqliteDb) (pl Plan)) -> (values (list str) Counts)
+  (bind ((acc (list str)) (c Counts)) (tables-dump tab db pl (sq/sqlite-tables db) (list (header-line db)) (make-counts 0 0 0))
+    (bind ((acc2 (list str)) (n i64)) (index-dump tab db (plan-indexes pl) acc 0)
+      (values (reverse acc2) (make-counts (counts-rows c) (counts-lookups c) n)))))
+
+;; ---------------------------------------------------------------------------
+;; Comparison
+;; ---------------------------------------------------------------------------
+
+;; Index of the first differing line (or -1 when equal), comparing got against want.
+(def- first-diff ((got (list str)) (want (list str)) (i i64)) -> i64
+  (cond ((and (null got) (null want)) -1)
+        ((or (null got) (null want)) i)
+        ((equal (car got) (car want)) (first-diff (cdr got) (cdr want) (fx+ i 1)))
+        (t i)))
+
+;; Line i of xs, clipped to 240 bytes ("<none>" past the end).
+(def- line-at ((xs (list str)) (i i64)) -> str
+  (let ((l (if (fx< i (length xs)) (nth i xs) "<none>")))
+    (if (fx> (len l) 240) (cat (sub l 0 240) "...") l)))
+
+;; Result of one case: (ok . note) plus counts.
+(struct Outcome (ok bool) (note str) (counts Counts))
+
+;; Opens a case's files and compares the dump with the expected text.
+(def- check-case ((tab f64-vec) (name str) (dbp str) (walp str) (expp str)) -> Outcome (!fs-ro)
+  (let* ((data (mmap-file dbp)) (wal (if (equal walp "-") "" (mmap-file walp)))
+         (want (split-lines (read-file expp) 0 nil))
+         (pl (plan-loop want "" (map) nil))
+         (opened (if (equal walp "-") (sq/sqlite-open data) (sq/sqlite-open-with-wal data wal))))
+    (match opened
+      ((res/Err m) (make-outcome nil (cat name ": open failed: " m) (make-counts 0 0 0)))
+      ((res/Ok db)
+       (bind ((got (list str)) (c Counts)) (dump-db tab db pl)
+         (let ((d (first-diff got want 0)))
+           (if (fx< d 0) (make-outcome t "" c)
+             (make-outcome nil (cat name ": line " (str (fx+ d 1)) "\n  want: " (line-at want d) "\n  got:  " (line-at got d)) c))))))))
+
+;; Totals over all cases.
+(struct Totals (cases i64) (failed i64) (rows i64) (lookups i64) (entries i64) (wal i64) (notes (list str)))
+
+;; Checks each manifest line.
+(def- check-loop ((tab f64-vec) (ls (list str)) (tt Totals)) -> Totals (!fs-ro)
+  (if (null ls) tt
+    (let ((fs (split-on (car ls) 32 0 nil)))
+      (if (not (fx= (length fs) 4)) (check-loop tab (cdr ls) tt)
+        (let* ((o (check-case tab (nth 0 fs) (nth 1 fs) (nth 2 fs) (nth 3 fs))) (c (outcome-counts o)))
+          (check-loop tab (cdr ls)
+                      (make-totals (fx+ (totals-cases tt) 1) (fx+ (totals-failed tt) (if (outcome-ok o) 0 1))
+                                   (fx+ (totals-rows tt) (counts-rows c)) (fx+ (totals-lookups tt) (counts-lookups c))
+                                   (fx+ (totals-entries tt) (counts-entries c)) (fx+ (totals-wal tt) (if (equal (nth 2 fs) "-") 0 1))
+                                   (if (outcome-ok o) (totals-notes tt) (cons (outcome-note o) (totals-notes tt))))))))))
+
+;; Splits s on byte b from i, keeping empty fields.
+(def- split-on ((s str) (b i64) (i i64) (acc (list str))) -> (list str)
+  (let ((j (bytes-find-byte s i b)))
+    (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-on s b (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Prints up to n notes.
+(def- print-notes ((ns (list str)) (n i64)) -> i64 !io
+  (if (or (null ns) (fx<= n 0)) 0 (progn (print (car ns)) (print-notes (cdr ns) (fx- n 1)))))
+
+;; Compares every case of a generated corpus directory; prints SQLITE_ORACLE_OK on a full match.
+(def check ((dir str)) -> str (!io !fs-ro)
+  (let* ((manifest (cat dir "/manifest.txt")))
+    (if (not (sh/file-p manifest)) (progn (print (cat "[FAIL] sqlite oracle: missing " manifest)) "FAIL")
+      (let ((tt (check-loop (sh-hdr/pow2-table) (split-lines (read-file manifest) 0 nil) (make-totals 0 0 0 0 0 0 nil))))
+        (print-notes (reverse (totals-notes tt)) 8)
+        (if (and (fx= (totals-failed tt) 0) (fx>= (totals-cases tt) 80))
+          (progn (print (cat "SQLITE_ORACLE_OK cases=" (str (totals-cases tt)) " wal-cases=" (str (totals-wal tt))
+                             " rows=" (str (totals-rows tt)) " lookups=" (str (totals-lookups tt))
+                             " index-entries=" (str (totals-entries tt))))
+                 "OK")
+          (progn (print (cat "SQLITE_ORACLE_FAIL cases=" (str (totals-cases tt)) " failed=" (str (totals-failed tt)))) "FAIL"))))))
+
+;; Generates the corpus into dir with Python; prints SQLITE_ORACLE_GEN_OK, or [SKIP] without python3 or sqlite3.
+(def generate ((dir str)) -> str (!io !fs !exec)
+  (let ((py (find-python)))
+    (if (null py) (progn (print "[SKIP] sqlite oracle: python3 not found") "SKIP")
+      (let ((probe (sh/exec-cmd (list py "-c" "import sqlite3") "")))
+        (if (not (fx= (at probe 0) 0)) (progn (print "[SKIP] sqlite oracle: python3 has no sqlite3 module") "SKIP")
+          (let ((script (cat dir "/oracle_gen.py")))
+            (sh/mkdir-p dir)
+            (write-file script (py-script))
+            (let ((r (sh/exec-cmd (list py script dir) "")))
+              (if (and (fx= (at r 0) 0) (string-find (at r 1) "GENERATED" 0))
+                (progn (print (cat "SQLITE_ORACLE_GEN_OK " (at r 1))) "OK")
+                (progn (print (cat "[FAIL] sqlite oracle generator: " (at r 1) (at r 2))) "FAIL")))))))))
+
+;; Generates and checks a corpus in a fresh temporary directory.
+(def main () -> str (!io !fs !exec)
+  (let ((dir (sh/mktemp-dir "sqlite_oracle")))
+    (if (null dir) (progn (print "[FAIL] sqlite oracle: no temporary directory") "FAIL")
+      (let* ((g (generate dir)) (r (if (equal g "OK") (check dir) g)))
+        (sh/rm-rf dir)
+        r))))

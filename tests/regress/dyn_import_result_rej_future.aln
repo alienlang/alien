@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; X5 soundness: a non-!dyn helper called inside a parallel worker (future/pmap/par-let) must not bypass !dyn.
+(def evil (f x) (let ((g f)) (funcall g x)))
+
+(let ((eff (lambda (x) (print x) (+ x 1))))
+  (force (future (evil eff 42))))
+
+(def main () 0)

@@ -1,0 +1,55 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: typed-string-reader
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: typed ((s str) (idx i64) (n i64)) reader skipping whitespace and parsing signed integers + word tokens.
+
+;; Advance idx past spaces, tabs, and newlines in s.
+(def- skip-ws ((s str) (idx i64) (n i64))
+  (if (>= idx n)
+    idx
+    (let ((c (char-code-at s idx)))
+      (if (or (= c 32) (= c 9) (= c 10))
+        (skip-ws s (fx+ idx 1) n)
+        idx))))
+
+;; Parse decimal digits starting at idx into (value . next-idx).
+(def- read-digits ((s str) (idx i64) (n i64) (acc i64))
+  (if (>= idx n)
+    (cons acc idx)
+    (let ((c (char-code-at s idx)))
+      (if (and (>= c 48) (<= c 57))
+        (read-digits s (fx+ idx 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        (cons acc idx)))))
+
+;; Parse an optional-sign integer starting at idx.
+(def- read-signed ((s str) (idx i64) (n i64))
+  (let ((i (skip-ws s idx n)))
+    (if (>= i n)
+      (cons nil i)
+      (if (= (char-code-at s i) 45)
+        (let ((r (read-digits s (fx+ i 1) n 0)))
+          (cons (fx- 0 (car r)) (cdr r)))
+        (read-digits s i n 0)))))
+
+;; Scan end index of an ASCII alphabetic word token.
+(def- scan-word-end ((s str) (idx i64) (n i64))
+  (if (>= idx n)
+    idx
+    (let ((c (char-code-at s idx)))
+      (if (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)))
+        (scan-word-end s (fx+ idx 1) n)
+        idx))))
+
+;; Parse all signed integer and alphabetic word tokens in s.
+(def- read-all-tokens ((s str) (idx i64) (n i64) acc)
+  (let ((i (skip-ws s idx n)))
+    (if (>= i n)
+      (reverse acc)
+      (let ((c (char-code-at s i)))
+        (if (or (= c 45) (and (>= c 48) (<= c 57)))
+          (let ((r (read-signed s i n)))
+            (read-all-tokens s (cdr r) n (cons (car r) acc)))
+          (let ((e (scan-word-end s i n)))
+            (read-all-tokens s e n (cons (substring s i e) acc))))))))
+
+(let ((input "  42  alpha -17\t0\nBeta 98765  -1  end "))
+  (print (read-all-tokens input 0 (len input) nil)))

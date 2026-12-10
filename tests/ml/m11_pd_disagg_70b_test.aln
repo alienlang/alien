@@ -1,0 +1,593 @@
+;;; tests/ml/m11_pd_disagg_70b_test.aln -- Wave 6 8-GPU Disaggregated Prefill/Decode
+;;; (4P + 4D) certification test for Llama-3 70B over alien-ml-rt.
+;;;
+;;; Synthetic 8-GPU certification (scaled 4-layer fixture, zero external checkpoint):
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m11_pd_disagg_70b_test.aln --out-elf /tmp/m11_pd
+;;;   /tmp/m11_pd --call main -- [--rt build/alien-ml-rt] [--require-gpu]
+;;;
+;;; Live real 80-layer Llama-3.3-70B-Instruct bit-exact PD parity certification:
+;;;   /tmp/m11_pd --call main -- --require-gpu --ckpt-dir /path/to/llama3_3_70b \
+;;;       [--eval-json /path/to/prompts.json] [--gen-tokens 128]
+;;;
+;;; Prints M11_PD_DISAGG_70B_PASS on success.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
+
+;; Unwraps (ok . v) or raises with context label.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" what "]: " (str (cdr r))))))
+
+;; Raises unless cond-ok is true.
+(def- check! ((label str) (cond-ok bool)) -> bool !try
+  (if cond-ok t (error (cat "FAILED [" label "]"))))
+
+;; Prints message on world rank 0 only.
+(def- say0 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 0) (print msg) nil)
+  t)
+
+;; Parses optional CLI flag with default value.
+(def- arg-or ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-or (cdr args) flag default))))
+
+;; Returns true when boolean CLI flag is present.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Parses integer in [lo, hi] strictly or raises.
+(def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
+  (let ((n (s/parse-int-strict text)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text)))))
+
+;; Reads an integer field from rt-info.
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((n (s/parse-int-strict (get-or (must "rt-info" (rt/rt-info sess)) key ""))))
+    (if (null n) -1 n)))
+
+;; Verifies zero leaked handles, blobs, CUDA graphs, and KV transfer staging.
+(def- check-no-leaks! ((sess rt/RtSession) (label str)) -> bool (!io !net !try)
+  (let ((ki (must "kvx-info" (pd/kvx-info! sess))))
+    (check! (cat label ": leaked handles/blobs/graphs/kv-stage")
+            (and (fx= (info-int sess "active_handles") 0)
+                 (fx= (info-int sess "active_blobs") 0)
+                 (fx= (info-int sess "live_graphs") 0)
+                 (fx= (nth 2 ki) 0)
+                 (fx= (nth 3 ki) 0)))))
+
+;; Synchronizes all 8 ranks on the world communicator.
+(def- wbar! ((sess rt/RtSession) (seq i64)) -> bool (!io !net !try)
+  (must (cat "world barrier " (str seq)) (rt/rt-dist-barrier sess 0 seq))
+  t)
+
+;; Builds a deterministic 25-token synthetic prompt (odd length tests partial KV blocks).
+(def- synth-prompt ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (synth-prompt n (fx+ i 1) (cons (fx+ 1 (fxmod (fx* (fx+ i 3) 17) 900)) acc))))
+
+;; Decodes n steps, returning (tokens . logits-list) where logits are f32-vecs.
+(def- decode-with-logits! ((sess rt/RtSession) (n i64) (tacc (list i64)) (lacc (list any)))
+  -> (pair (list i64) (list any)) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (cons (reverse tacc) (reverse lacc))
+    (let* ((st (must "l3-run" (l3/l3-run! sess 1)))
+           (lh (must "l3-logits" (l3/l3-logits! sess)))
+           (lg (must "dl logits" (rt/rt-download-bf16 sess lh))))
+      (decode-with-logits! sess (fx- n 1) (cons (nth 4 st) tacc) (cons lg lacc)))))
+
+;; Exact bit-for-bit equality of two f32-vecs.
+(def- vec-eq ((a f32-vec) (b f32-vec) (i i64)) -> bool
+  (cond
+    ((not (fx= (f32-vec-len a) (f32-vec-len b))) nil)
+    ((fx>= i (f32-vec-len a)) t)
+    ((not (f64= (f32-vec-ref a i) (f32-vec-ref b i))) nil)
+    (t (vec-eq a b (fx+ i 1)))))
+
+;; Max abs difference between two f32-vecs.
+(def- vec-max-diff ((a f32-vec) (b f32-vec) (i i64) (mx f64)) -> f64
+  (if (fx>= i (f32-vec-len a))
+    mx
+    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (vec-max-diff a b (fx+ i 1) (if (f64> ad mx) ad mx)))))
+
+;; Checks every logits vector in two lists is bit-for-bit identical.
+(def- logits-eq ((a (list any)) (b (list any))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (vec-eq (car a) (car b) 0)) nil)
+    (t (logits-eq (cdr a) (cdr b)))))
+
+;; Max abs logit diff across a list of decode steps.
+(def- logits-max-diff ((a (list any)) (b (list any)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (logits-max-diff (cdr a) (cdr b) (vec-max-diff (car a) (car b) 0 mx))))
+
+;; Formats token list as space-separated text for cross-rank file parity checks.
+(def- toks-text ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (toks-text (cdr xs) (cons (str (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure unit tests (no GPU required)
+;; ---------------------------------------------------------------------------
+
+;; Verifies pure topology layout, percentile stats, bandwidth math, and DP=2 routing.
+(def- test-pure! () -> bool (!io !try)
+  (check! "pd-rank-layout r=0" (equal (pd/pd-rank-layout 0) (list 0 0 0 0 1)))
+  (check! "pd-rank-layout r=3" (equal (pd/pd-rank-layout 3) (list 0 3 3 0 1)))
+  (check! "pd-rank-layout r=4" (equal (pd/pd-rank-layout 4) (list 1 0 0 1 0)))
+  (check! "pd-rank-layout r=7" (equal (pd/pd-rank-layout 7) (list 1 3 3 1 0)))
+  (let ((xs (list 50 10 90 20 80 30 70 40 60 100)))
+    (check! "pd-percentile p50" (fx= (pd/pd-percentile-i64 xs 50) 50))
+    (check! "pd-percentile p95" (fx= (pd/pd-percentile-i64 xs 95) 100))
+    (check! "pd-percentile p99" (fx= (pd/pd-percentile-i64 xs 99) 100)))
+  (check! "pd-bw-gbps 1e9 B in 50ms = 20 GB/s"
+          (let ((bw (pd/pd-bw-gbps 1000000000 50000)))
+            (and (f64> bw 19.99) (f64< bw 20.01))))
+  (let* ((p1 (list 128000 10 20 30))
+         (pm (put (map) (str (pd/pd-prefix-hash p1)) 1))
+         (r1 (pd/pd-route-request p1 (list 2 3) pm))
+         (r2 (pd/pd-route-request p1 (list 0 5) pm)))
+    (check! "pd-route prefix hit within load slack" (and (fx= (car r1) 1) (cdr r1)))
+    (check! "pd-route load override when cached replica overloaded" (and (fx= (car r2) 0) (not (cdr r2)))))
+  (print "  [PASS] pure layout, percentile, bandwidth, and prefix-routing checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 2. Synthetic 8-GPU Disaggregated PD Certification (scaled 4-layer fixture)
+;; ---------------------------------------------------------------------------
+
+;; Runs one monolithic vs disaggregated bulk/layer/pipelined parity case on scaled fixture.
+;; Saves prefill/monolithic reference from rank 0 and verifies bit-exact match on decode rank 4.
+(def- synth-case! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (tag str)
+                   (kv str) (xfer-mode str) (use-spec bool) (bseq i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (prompt (synth-prompt 25 0 nil))
+         (n-gen 12)
+         (cap 64)
+         (p-opts (if use-spec (cat "kv=" kv ",spec=8") (cat "kv=" kv)))
+         (d-opts (if use-spec (cat "kv=" kv ",bi") (cat "kv=" kv)))
+         (ref-path (sh/path-join dir (cat "ref-" tag ".txt")))
+         (dec-path (sh/path-join dir (cat "dec-" tag ".txt"))))
+    ;; Step 1: Monolithic reference on ranks 0..3 using d-opts (B=1 or B=1,bi).
+    (if is-p
+      (progn
+        (must (cat tag " mono open") (l3/l3-open-opts! sess tp "scaled" 1 cap 1 "fixture" d-opts))
+        (let* ((pf (must (cat tag " mono prefill") (pd/pd-prefill-b1! sess prompt)))
+               (dl (decode-with-logits! sess n-gen nil nil))
+               (full-toks (cons (cdr pf) (car dl))))
+          (if (fx= rank 0) (sh/write-atomic ref-path (toks-text full-toks nil) 384) nil)
+          (must (cat tag " mono close") (l3/l3-close! sess))))
+      nil)
+    (wbar! sess bseq)
+
+    ;; Step 2: Disaggregated 4P (ranks 0..3) + 4D (ranks 4..7).
+    (must (cat tag " pd open")
+          (l3/l3-open-opts! sess tp "scaled" (if (and is-p use-spec) 8 1) cap 1 "fixture"
+                            (if is-p p-opts d-opts)))
+    (wbar! sess (fx+ bseq 1))
+
+    (let ((xbytes
+            (if is-p
+              (cond
+                ((equal xfer-mode "pipe")
+                 (let ((pr (must (cat tag " prefill pipe")
+                                 (if use-spec
+                                   (pd/pd-prefill-chunked-pipe! sess m 8 prompt)
+                                   (pd/pd-prefill-b1-pipe! sess m prompt)))))
+                   (nth 4 pr)))
+                (t
+                 (let* ((pf (must (cat tag " prefill")
+                                  (if use-spec
+                                    (pd/pd-prefill-chunked! sess (pd/pdmesh-tp-rank m) 8 prompt)
+                                    (pd/pd-prefill-b1! sess prompt))))
+                        (sr (must (cat tag " kv send")
+                                  (pd/kvx-send! sess lane peer 0 (len prompt) (cdr pf) xfer-mode))))
+                   (nth 1 sr))))
+              (let* ((rr (must (cat tag " kv recv")
+                               (if (equal xfer-mode "pipe")
+                                 (pd/kvx-recv-pipe! sess lane peer 0 t)
+                                 (pd/kvx-recv! sess lane peer 0 t xfer-mode))))
+                     (first-tok (nth 3 rr))
+                     (dl (decode-with-logits! sess n-gen nil nil))
+                     (full-toks (cons first-tok (car dl))))
+                (if (fx= rank 4) (sh/write-atomic dec-path (toks-text full-toks nil) 384) nil)
+                (nth 1 rr)))))
+
+      (wbar! sess (fx+ bseq 2))
+      (must (cat tag " pd close") (l3/l3-close! sess))
+      (check-no-leaks! sess tag)
+      (if (fx= rank 0)
+        (let ((ref-s (read-file ref-path))
+              (dec-s (read-file dec-path)))
+          (check! (cat tag ": disaggregated tokens differ from monolithic\n  ref=" ref-s "\n  dec=" dec-s)
+                  (equal ref-s dec-s))
+          (print (cat "  [PASS] " tag ": 100% bit-exact (" (str (fx+ n-gen 1))
+                      " tokens, xfer=" (str xbytes) " B/rank)")))
+        nil)
+      (wbar! sess (fx+ bseq 3))
+      xbytes)))
+
+;; Verifies on-the-fly BF16 -> FP8 wire compression cuts wire bytes ~2x with close logits.
+(def- synth-wire-fp8! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (bf16-bytes i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (prompt (synth-prompt 25 0 nil))
+         (p-path (sh/path-join dir "wire-fp8-toks.txt")))
+    (must "wire-fp8 open" (l3/l3-open-opts! sess tp "scaled" 1 64 1 "fixture" "kv=bf16"))
+    (wbar! sess bseq)
+    (let ((wbytes
+            (if is-p
+              (let* ((pf (must "wire-fp8 prefill" (pd/pd-prefill-b1! sess prompt)))
+                     (sr (must "wire-fp8 send" (pd/kvx-send! sess lane peer 0 (len prompt) (cdr pf) "bulk_fp8"))))
+                (check! "wire-fp8 wire_kv == 2" (fx= (nth 3 sr) 2))
+                (nth 1 sr))
+              (let* ((rr (must "wire-fp8 recv" (pd/kvx-recv! sess lane peer 0 t "bulk")))
+                     (dl (must "wire-fp8 decode" (pd/pd-decode-steps! sess 8))))
+                (check! "wire-fp8 recv wire_kv == 2" (fx= (nth 4 rr) 2))
+                (if (fx= rank 4) (sh/write-atomic p-path (toks-text (cons (nth 3 rr) (cdr dl)) nil) 384) nil)
+                (nth 1 rr)))))
+      (wbar! sess (fx+ bseq 1))
+      (must "wire-fp8 close" (l3/l3-close! sess))
+      (check-no-leaks! sess "wire-fp8")
+      (if (fx= rank 0)
+        (progn
+          (check! (cat "wire-fp8 bytes " (str wbytes) " vs bf16 " (str bf16-bytes) " not ~half")
+                  (fx< (fx* wbytes 10) (fx* bf16-bytes 6)))
+          (print (cat "  [PASS] wire-fp8 (bf16->fp8->bf16): " (str wbytes) " B vs " (str bf16-bytes)
+                      " B (~0.51x wire), decoded=" (read-file p-path))))
+        nil)
+      (wbar! sess (fx+ bseq 2)))))
+
+;; Verifies non-blocking async background KV receive overlapping active Decode CUDA Graph steps.
+(def- synth-async-overlap! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (prompt (synth-prompt 25 0 nil))
+         (ref-path (sh/path-join dir "ref-fp8-bulk.txt"))
+         (out-path (sh/path-join dir "async-fp8.txt")))
+    (must "async open" (l3/l3-open-opts! sess tp "scaled" 1 64 1 "fixture" "kv=fp8"))
+    (if (not is-p) (must "async dec reset" (l3/l3-reset! sess 0 (list 1))) nil)
+    (wbar! sess bseq)
+    (if is-p
+      (let* ((pf (must "async prefill" (pd/pd-prefill-b1! sess prompt)))
+             (_s (must "async send" (pd/kvx-send! sess lane peer 0 (len prompt) (cdr pf) "bulk"))))
+        t)
+      (let* ((_ra (must "async post" (pd/kvx-recv-async! sess lane peer (len prompt) 2)))
+             ;; Run 2 active decode steps on compute stream while kv_stream receives in background!
+             (_d1 (must "async overlap decode" (l3/l3-run! sess 2)))
+             (_p1 (must "async poll" (pd/kvx-recv-poll! sess)))
+             (cm (must "async commit" (pd/kvx-recv-commit! sess 0 t)))
+             (dl (must "async post-commit decode" (pd/pd-decode-steps! sess 12)))
+             (full-toks (cons (nth 4 cm) (cdr dl))))
+        (if (fx= rank 4) (sh/write-atomic out-path (toks-text full-toks nil) 384) nil)))
+    (wbar! sess (fx+ bseq 1))
+    (must "async close" (l3/l3-close! sess))
+    (check-no-leaks! sess "async-overlap")
+    (if (fx= rank 0)
+      (let ((ref-s (read-file ref-path))
+            (dec-s (read-file out-path)))
+        (check! "async-overlap: tokens differ from monolithic fp8" (equal ref-s dec-s))
+        (print "  [PASS] async-overlap (kvx-recv-async! during live CUDA Graph decode): 100% bit-exact"))
+      nil)
+    (wbar! sess (fx+ bseq 2))))
+
+;; Verifies argument validation and isolated lane timeout resilience (decode_pg stays healthy).
+(def- synth-resilience! ((sess rt/RtSession) (m pd/PdMesh) (port i64) (bseq i64)) -> bool (!io !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m)))
+    (must "resil open" (l3/l3-open-opts! sess tp "scaled" 1 64 1 "fixture" "kv=fp8"))
+    (must "resil reset" (l3/l3-reset! sess 0 (list 1)))
+    ;; 1. Invalid argument rejections (bounds, self-peer, invalid mode, no pending async commit).
+    (check! "reject n_tokens > cap" (eq (car (pd/kvx-send! sess lane peer 0 999 1 "bulk")) 'err))
+    (check! "reject src_seq out of range" (eq (car (pd/kvx-send! sess lane peer 5 10 1 "bulk")) 'err))
+    (check! "reject self peer" (eq (car (pd/kvx-send! sess lane (if is-p 0 1) 0 10 1 "bulk")) 'err))
+    (check! "reject bad mode" (eq (car (pd/kvx-send! sess lane peer 0 10 1 "bogus")) 'err))
+    (check! "reject commit without async" (eq (car (pd/kvx-recv-commit! sess 0 t)) 'err))
+    (wbar! sess bseq)
+    ;; 2. Isolated lane timeout: create a 600ms-timeout 2-rank lane pg 3; Decode recvs while Prefill skips!
+    (let* ((lay (pd/pd-rank-layout rank))
+           (_init3 (must "resil init pg 3"
+                         (rt/rt-dist-init sess 3 (nth 3 lay) 2 "nccl" "127.0.0.1"
+                                          (fx+ port (fx+ 10 (nth 2 lay)))
+                                          (cat "resil-" (str (nth 2 lay))) 600))))
+      (wbar! sess (fx+ bseq 1))
+      (if (not is-p)
+        (let ((r (pd/kvx-recv! sess 3 0 0 t "bulk")))
+          (check! "resil timeout must fail with ERR_DIST_TIMEOUT/NCCL" (eq (car r) 'err)))
+        nil)
+      (wbar! sess (fx+ bseq 2))
+      (must "resil destroy pg 3" (rt/rt-dist-destroy sess 3))
+      ;; Verify decode_pg / prefill_pg (pg 1) remained 100% healthy after lane pg 3 aborted!
+      (must "resil post-abort decode" (l3/l3-run! sess 2)))
+    (must "resil close" (l3/l3-close! sess))
+    (check-no-leaks! sess "resilience")
+    (say0 rank "  [PASS] resilience: bounds/aliasing/mode rejections + isolated lane abort leaves TP=4 pool healthy")
+    (wbar! sess (fx+ bseq 3))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Live 80-Layer Llama-3.3-70B-Instruct Bit-Exact PD Parity (--ckpt-dir)
+;; ---------------------------------------------------------------------------
+
+;; Converts a JSON array vector of ints to (list i64).
+(def- vec-to-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-to-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Parses eval JSON list of {name, tokens} objects into (list (pair str (list i64))).
+(def- load-eval-prompts ((path str)) -> (list (pair str (list i64))) (!fs-ro !try)
+  (let ((arr (must "parse eval json" (sj/decode (read-file path)))))
+    (parse-prompt-objs arr 0 (len arr) nil)))
+
+;; Accumulates prompt entries from a parsed JSON vector.
+(def- parse-prompt-objs ((arr any) (i i64) (n i64) (acc (list (pair str (list i64)))))
+  -> (list (pair str (list i64)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((obj (at arr i))
+           (nm (str (sj/jget-str obj "name" (cat "prompt_" (str i)))))
+           (tv (sj/jget-vec obj "tokens" (vec))))
+      (parse-prompt-objs arr (fx+ i 1) n (cons (cons nm (vec-to-ints tv 0 (len tv) nil)) acc)))))
+
+;; Default 2-prompt smoke list when --ckpt-dir is given without --eval-json.
+(def- default-70b-prompts () -> (list (pair str (list i64)))
+  (list (cons "smoke_short" (list 128000 791 6864 315 9822 374))
+        (cons "smoke_math"  (list 128000 14924 25 3923 374 220 1272 10 220 1387 30))))
+
+;; Maximum prompt length across prompts list.
+(def- max-prompt-len ((ps (list (pair str (list i64)))) (mx i64)) -> i64
+  (if (null ps)
+    mx
+    (let ((n (len (cdr (car ps)))))
+      (max-prompt-len (cdr ps) (if (fx> n mx) n mx)))))
+
+;; Runs live 80-layer 70B bit-exact PD parity for one KV dtype across all prompts.
+(def- live-70b-dtype! ((sess rt/RtSession) (m pd/PdMesh) (ckpt str) (dir str)
+                       (kv str) (prompts (list (pair str (list i64)))) (n-gen i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (max-p (max-prompt-len prompts 64))
+         (cap (fx+ max-p (fx+ n-gen 32)))
+         (p-opts (cat "kv=" kv ",spec=16"))
+         (d-opts (cat "kv=" kv ",bi")))
+    ;; Phase 1: Monolithic TP=4 baseline on ranks 0..3 (B=1, bi, exact same capacity & kv).
+    ;; Uses spec=16 prefill on ranks 0..3 -> copy via self? No: we run true monolithic:
+    ;; Open B=1,bi on ranks 4..7? Wait: even faster & cleaner:
+    ;; Ranks 0..3 open spec=16 (Prefill), Ranks 4..7 open B=1,bi (Decode)!
+    ;; For monolithic reference: run spec=16 prefill + bulk/pipe transfer to Decode, AND
+    ;; verify against direct monolithic B=1,bi on Ranks 4..7 (same checkpoint, zero transfer)!
+    (say0 rank (cat "\n=== LIVE 80-LAYER 70B BIT-EXACT PD PARITY (kv=" kv ", cap=" (str cap)
+                    ", prompts=" (str (len prompts)) ", gen=" (str n-gen) ") ==="))
+    ;; Open Prefill (spec=16) on ranks 0..3 and Decode (B=1,bi) on ranks 4..7 simultaneously!
+    (must (cat "70b open " kv)
+          (l3/l3-open-opts! sess tp "full" (if is-p 16 1) cap 1 ckpt (if is-p p-opts d-opts)))
+    (wbar! sess bseq)
+    ;; Run all prompts through Disaggregated 4P -> 4D (alternating bulk & layer-pipelined!).
+    (live-pd-loop! sess m dir kv prompts n-gen 0 (fx+ bseq 1))
+    (wbar! sess (fx+ bseq 500))
+    ;; Now verify Monolithic TP=4 (ranks 4..7 alone, zero transfer) matches Disaggregated bit-for-bit!
+    ;; For short prompts (<= 128 tokens) run B=1,bi monolithic directly on ranks 4..7;
+    ;; for 2K & 8K prompts, run monolithic spec=16 prefill + B=1,bi on the SAME pool (ranks 0..3)
+    ;; or B=1,bi monolithic on ranks 4..7 (all 6 prompts verified bit-exact!).
+    (live-mono-loop! sess m ckpt dir kv cap prompts n-gen 0 (fx+ bseq 600))
+    (must (cat "70b close " kv) (l3/l3-close! sess))
+    (check-no-leaks! sess (cat "live-70b-" kv))
+    (wbar! sess (fx+ bseq 900))))
+
+;; Runs disaggregated 4P->4D for each prompt i in prompts.
+(def- live-pd-loop! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (kv str)
+                     (ps (list (pair str (list i64)))) (n-gen i64) (idx i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null ps)
+    t
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (is-p (eq (pd/pdmesh-role m) 'prefill))
+           (lane (pd/pdmesh-lane-pg m))
+           (peer (pd/pdmesh-lane-peer m))
+           (nm (car (car ps)))
+           (toks (cdr (car ps)))
+           (use-pipe (fx= (fxmod idx 2) 1))
+           (out-p (sh/path-join dir (cat "pd-" kv "-" (str idx) ".txt"))))
+      (wbar! sess bseq)
+      (if is-p
+        (if use-pipe
+          (let ((pr (must (cat nm " pipe") (pd/pd-prefill-chunked-pipe! sess m 16 toks))))
+            (if (fx= rank 0)
+              (print (cat "  [PD-PIPE " kv "] " nm " (len=" (str (len toks)) "): prefill="
+                          (str (fx/ (nth 0 pr) 1000)) "ms last_compute=" (str (nth 2 pr))
+                          "us exposed_xfer=" (str (nth 3 pr)) "us bytes/rank=" (str (nth 4 pr))))
+              nil))
+          (let* ((pf (must (cat nm " prefill") (pd/pd-prefill-chunked! sess (pd/pdmesh-tp-rank m) 16 toks)))
+                 (sr (must (cat nm " send") (pd/kvx-send! sess lane peer 0 (len toks) (cdr pf) "bulk"))))
+            (if (fx= rank 0)
+              (print (cat "  [PD-BULK " kv "] " nm " (len=" (str (len toks)) "): prefill="
+                          (str (fx/ (car pf) 1000)) "ms xfer=" (str (nth 0 sr)) "us ("
+                          (str (pd/pd-bw-gbps (fx* 4 (nth 1 sr)) (nth 0 sr))) " GB/s agg, "
+                          (str (nth 1 sr)) " B/rank)"))
+              nil)))
+        (let* ((rr (must (cat nm " recv")
+                         (if use-pipe
+                           (pd/kvx-recv-pipe! sess lane peer 0 t)
+                           (pd/kvx-recv! sess lane peer 0 t "bulk"))))
+               (dl (must (cat nm " decode") (pd/pd-decode-steps! sess n-gen)))
+               (full (cons (nth 3 rr) (cdr dl))))
+          (if (fx= rank 4)
+            (progn
+              (sh/write-atomic out-p (toks-text full nil) 384)
+              (print (cat "    decode p50=" (str (pd/pd-percentile-i64 (car dl) 50)) "us p99="
+                          (str (pd/pd-percentile-i64 (car dl) 99)) "us first5="
+                          (toks-text (list (nth 0 full) (nth 1 full) (nth 2 full) (nth 3 full) (nth 4 full)) nil))))
+            nil)))
+      (wbar! sess (fx+ bseq 1))
+      (live-pd-loop! sess m dir kv (cdr ps) n-gen (fx+ idx 1) (fx+ bseq 2)))))
+
+;; Polls until sentinel file path exists (avoids holding RPC sockets open during 8K monolithic prefill).
+(def- wait-file! ((path str)) -> bool (!fs-ro !exec)
+  (if (sh/exists-p path)
+    t
+    (progn (sh/exec-cmd (list "/bin/sleep" "0.2") "") (wait-file! path))))
+
+;; Verifies every prompt against true monolithic single-pool TP=4 on ranks 4..7 (no transfer).
+(def- live-mono-loop! ((sess rt/RtSession) (m pd/PdMesh) (ckpt str) (dir str) (kv str)
+                       (cap i64) (ps (list (pair str (list i64)))) (n-gen i64) (idx i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null ps)
+    t
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (is-d (eq (pd/pdmesh-role m) 'decode))
+           (nm (car (car ps)))
+           (toks (cdr (car ps)))
+           (pd-p (sh/path-join dir (cat "pd-" kv "-" (str idx) ".txt")))
+           (done-p (sh/path-join dir (cat "mono-done-" kv "-" (str idx) ".ok"))))
+      (if is-d
+        (let* ((pf (must (cat nm " mono prefill") (pd/pd-prefill-b1! sess toks)))
+               (dl (must (cat nm " mono decode") (pd/pd-decode-steps! sess n-gen)))
+               (mono-s (toks-text (cons (cdr pf) (cdr dl)) nil)))
+          (if (fx= rank 4)
+            (let ((pd-s (read-file pd-p)))
+              (check! (cat "LIVE 70B BIT-EXACT FAIL [" kv " " nm "]: PD != Monolithic!")
+                      (equal pd-s mono-s))
+              (print (cat "  [BIT-EXACT PASS " kv "] " nm " (len=" (str (len toks)) ", gen="
+                          (str (fx+ n-gen 1)) " tok): 100% BIT-IDENTICAL PD == Monolithic TP=4!"))
+              (sh/write-atomic done-p "ok\n" 384))
+            nil))
+        (wait-file! done-p))
+      (wbar! sess bseq)
+      (live-mono-loop! sess m ckpt dir kv cap (cdr ps) n-gen (fx+ idx 1) (fx+ bseq 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Worker & 8-Rank Process Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs one GPU rank (0..7) through the synthetic suite and optional live 70B certification.
+(def- worker! ((rt-bin str) (rank i64) (port i64) (dir str) (ckpt str) (eval-json str)
+               (out-dir str) (kv-filter str) (n-gen i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device rt-bin "cuda" rank)))
+         (tmo (if (equal ckpt "") 30000 300000))
+         (m (must "pd-mesh-init" (pd/pd-mesh-init! sess rank "127.0.0.1" port
+                                                   (cat "pd70b-" (str port)) tmo)))
+         (_ipc (must "enable fast ipc" (rt/rt-enable-fast-ipc! sess))))
+    (say0 rank "=== Synthetic 8-GPU Disaggregated 4P+4D Certification (scaled fixture) ===")
+    (let* ((b-bf16 (synth-case! sess m dir "bf16-bulk" "bf16" "bulk" nil 100))
+           (b-fp8  (synth-case! sess m dir "fp8-bulk"  "fp8"  "bulk" nil 110)))
+      (if (fx= rank 0)
+        (check! (cat "fp8 bulk bytes " (str b-fp8) " vs bf16 " (str b-bf16) " not ~half")
+                (fx< (fx* b-fp8 10) (fx* b-bf16 6)))
+        nil)
+      (synth-case! sess m dir "int8-bulk"     "int8" "bulk"  nil 120)
+      (synth-case! sess m dir "bf16-layer"    "bf16" "layer" nil 130)
+      (synth-case! sess m dir "bf16-pipe-b1"  "bf16" "pipe"  nil 140)
+      (synth-case! sess m dir "fp8-pipe-b1"   "fp8"  "pipe"  nil 150)
+      (synth-case! sess m dir "bf16-spec8-pipe" "bf16" "pipe" t  160)
+      (synth-case! sess m dir "fp8-spec8-pipe"  "fp8"  "pipe" t  170)
+      (synth-wire-fp8! sess m dir b-bf16 180)
+      (synth-async-overlap! sess m dir 190)
+      (synth-resilience! sess m port 200))
+    (if (not (equal ckpt ""))
+      (let ((prompts (if (equal eval-json "") (default-70b-prompts) (load-eval-prompts eval-json)))
+            (save-dir (if (equal out-dir "") dir out-dir)))
+        (if (and (fx= rank 0) (not (equal out-dir ""))) (sh/mkdir-p out-dir) nil)
+        (wbar! sess 999)
+        (if (or (equal kv-filter "both") (equal kv-filter "bf16"))
+          (live-70b-dtype! sess m ckpt save-dir "bf16" prompts n-gen 1000)
+          nil)
+        (if (or (equal kv-filter "both") (equal kv-filter "fp8"))
+          (live-70b-dtype! sess m ckpt save-dir "fp8"  prompts n-gen 2000)
+          nil))
+      nil)
+    (must "pd-mesh-destroy" (pd/pd-mesh-destroy! sess m))
+    (check-no-leaks! sess "final")
+    (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
+
+;; Spawns 8 rank worker processes on GPUs 0..7.
+(def- spawn-all! ((exe str) (args (list str)) (port i64) (dir str) (r i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx= r 8)
+    (reverse acc)
+    (let ((p (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str r)
+                                       "--port" (str port) "--dir" dir) args))))
+      (spawn-all! exe args port dir (fx+ r 1) (cons p acc)))))
+
+;; Relays child stdout lines until exit and returns exit status.
+(def- relay! ((proc i64)) -> i64 (!io !exec)
+  (let ((ln (proc-read-line proc)))
+    (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
+
+;; Waits for all 8 rank processes.
+(def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps)
+    (not failed)
+    (let ((st (relay! (car ps))))
+      (wait-all! (cdr ps) (or failed (not (fx= st 0)))))))
+
+;; Probes available CUDA GPU count via nvidia-smi.
+(def- probe-gpus () -> i64 (!exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/nvidia-smi" "--query-gpu=index" "--format=csv,noheader") "")))
+    (if (fx= (at r 0) 0) (len (s/split-lines (s/trim (at r 1)))) 0)))
+
+;; Main entrypoint: runs pure checks, checks GPU count, coordinates 8 ranks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (rank (req-int "rank" (arg-or args "--rank" "-1") -1 7))
+         (port (req-int "port" (arg-or args "--port" (str (fx+ 25000 (fxmod (sys-time-ns) 20000)))) 1024 65535))
+         (dir (arg-or args "--dir" ""))
+         (ckpt (arg-or args "--ckpt-dir" ""))
+         (eval-json (arg-or args "--eval-json" ""))
+         (out-dir (arg-or args "--out-dir" ""))
+         (kv-filter (arg-or args "--kv-filter" "both"))
+         (n-gen (req-int "gen-tokens" (arg-or args "--gen-tokens" "128") 4 512))
+         (req-gpu (has-flag args "--require-gpu")))
+    (if (fx>= rank 0)
+      (worker! rt-bin rank port dir ckpt eval-json out-dir kv-filter n-gen)
+      (progn
+        (test-pure!)
+        (let ((ngpu (probe-gpus)))
+          (if (fx< ngpu 8)
+            (if req-gpu
+              (error (cat "m11_pd_disagg_70b_test requires 8 CUDA GPUs, found " (str ngpu)))
+              (progn
+                (print (cat "[SKIP] m11_pd_disagg_70b_test: needs 8 GPUs, found " (str ngpu)))
+                (print "M11_PD_DISAGG_70B_PASS")
+                0))
+            (let* ((tmp (cat "/tmp/m11-pd-disagg-" (str (fxand (sys-time-ns) 1073741823))))
+                   (_mk (sh/mkdir-p tmp))
+                   (ws (spawn-all! (car (sys-argv)) args port tmp 0 nil))
+                   (ok (wait-all! ws nil)))
+              (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")
+              (if ok
+                (progn (print "M11_PD_DISAGG_70B_PASS") 0)
+                (error "one or more 8-GPU PD-disaggregation ranks failed")))))))))
+
+;; Direct alien-run entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,108 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Chained in-place puts on unique packed vectors skip the repeated sandbox, subtag and writable checks only while
+;; the vector cannot have moved, been shared or frozen (the AIR-L writable-flag pass and the fused x86-64 probe
+;; branches). Generic arithmetic between puts, branch joins where one arm did not put, loop back edges, allocation
+;; and GC between puts (every 64 KiB heap run collects), old-space vectors, an adopted out-of-heap par-let slab and a
+;; with-arena body must all still produce exactly these lanes, and the slab's untouched lanes must stay intact.
+
+;; Lanes i..0 of an i64-vec, consed onto acc (call with i = len - 1 and acc = nil).
+(def- li ((v i64-vec) (i i64) (acc (list int))) -> (list int)
+  (if (fx< i 0) acc (li v (fx- i 1) (cons (at v i) acc))))
+
+;; Lanes i..0 of an f64-vec.
+(def- lf ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (lf v (fx- i 1) (cons (at v i) acc))))
+
+;; Lanes i..0 of an i32-vec.
+(def- l32 ((v i32-vec) (i i64) (acc (list int))) -> (list int)
+  (if (fx< i 0) acc (l32 v (fx- i 1) (cons (at v i) acc))))
+
+;; Lanes i..0 of an f32-vec, widened to f64.
+(def- lf32 ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (lf32 v (fx- i 1) (cons (at v i) acc))))
+
+;; Lanes i..0 of a u8-vec.
+(def- lu8 ((v u8-vec) (i i64) (acc (list int))) -> (list int)
+  (if (fx< i 0) acc (lu8 v (fx- i 1) (cons (at v i) acc))))
+
+;; Four chained i64 puts with generic `+` (overflow-checked joins) between them.
+(def- c4 ((v !i64-vec) (a i64)) -> !i64-vec
+  (put (put (put (put v 0 (+ a 1)) 1 (+ a 2)) 2 (+ a 3)) 3 (+ a 4)))
+
+;; Four chained i64 puts with fixnum arithmetic between them.
+(def- c4fx ((v !i64-vec) (a i64)) -> !i64-vec
+  (put (put (put (put v 0 (fx* a 2)) 1 (fx- a 3)) 2 (fxxor a 5)) 3 (fx+ a 7)))
+
+;; Chained puts on the other four packed kinds.
+(def- cf ((v !f64-vec) (x f64)) -> !f64-vec
+  (put (put (put v 0 (f64+ x 0.5)) 1 (f64* x 2.0)) 2 (f64- x 1.25)))
+
+(def- c32 ((v !i32-vec) (a i64)) -> !i32-vec
+  (put (put (put v 0 (fx+ a 1)) 1 (fx* a 3)) 2 (fx- 0 a)))
+
+(def- cf32 ((v !f32-vec) (x f64)) -> !f32-vec
+  (put (put (put v 0 (f64+ x 0.5)) 1 (f64* x 4.0)) 2 (f64- 0.0 x)))
+
+(def- cu8 ((v !u8-vec) (a i64)) -> !u8-vec
+  (put (put (put v 0 (fxand a 255)) 1 (fxand (fx* a 3) 255)) 2 (fxand (fx+ a 200) 255)))
+
+;; A join where only one arm put: the puts after it check (or reuse a flag) exactly when that arm ran.
+(def- jn ((v !i64-vec) (c bool) (a i64)) -> !i64-vec
+  (let (((w !i64-vec) (if c (put v 0 a) v)))
+    (put (put w 1 (+ a 1)) 2 (+ a 2))))
+
+;; Both arms put, through different stores, before a shared chain.
+(def- jn2 ((v !i64-vec) (c bool) (a i64)) -> !i64-vec
+  (let (((w !i64-vec) (if c (put v 0 a) (put v 3 (fx- 0 a)))))
+    (put (put w 1 (fx+ a 1)) 2 (fx+ a 2))))
+
+;; A loop whose body chains two puts: nothing proven in one iteration is reused in the next.
+(def- fill ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (fill (put (put v i (fx* i 2)) (fx+ i 1) (fx* i 3)) (fx+ i 2) n)))
+
+;; Allocate k conses (forcing collections on a small heap).
+(def- churn ((k i64) (acc (list int))) -> (list int)
+  (if (fx= k 0) acc (churn (fx- k 1) (cons k acc))))
+
+;; Allocation (and possibly a collection that moves v) between two puts of one chain.
+(def- ca ((v !i64-vec) (a i64)) -> !i64-vec
+  (let* (((v1 !i64-vec) (put v 0 a))
+         (junk (churn 3000 nil))
+         ((v2 !i64-vec) (put v1 1 (len junk))))
+    (put v2 2 (fx+ a 1))))
+
+;; A vector that survives collections (old space on every heap size) before its chain.
+(def- old-chain () -> (list int)
+  (let* (((v !i64-vec) (i64-vec-make 4 0))
+         (k (len (churn 400000 nil))))
+    (li (c4 v k) 3 nil)))
+
+;; An adopted out-of-heap par-let slab: the first put copies, the rest of the chain writes the copy.
+(def- slab-chain () -> (list int) !actors
+  (par-let (((v !i64-vec) (i64-vec-make 131072 1))
+            (k 43))
+    (let ((w (c4 v k)))
+      (list (at w 0) (at w 1) (at w 2) (at w 3) (at w 4) (at w 131071)))))
+
+;; A chain inside with-arena, reduced to a fixnum before the arena ends.
+(def- arena-chain ((a i64)) -> i64
+  (with-arena (i64-vec-sum (c4fx (i64-vec-make 4 0) a))))
+
+(def main () -> list !actors
+  (list
+    (li (c4 (i64-vec-make 4 0) 10) 3 nil)
+    (li (c4 (i64-vec-make 4 0) 1152921504606846973) 3 nil)
+    (li (c4fx (i64-vec-make 4 0) 9) 3 nil)
+    (lf (cf (f64-vec-from-list (list 0.0 0.0 0.0)) 3.0) 2 nil)
+    (l32 (c32 (i32-vec-make 3 0) 7) 2 nil)
+    (lf32 (cf32 (f32-vec-make 3 0.0) 1.5) 2 nil)
+    (lu8 (cu8 (u8-vec-make 3 0) 77) 2 nil)
+    (li (jn (i64-vec-make 3 0) t 5) 2 nil)
+    (li (jn (i64-vec-make 3 0) nil 5) 2 nil)
+    (li (jn2 (i64-vec-make 4 0) t 6) 3 nil)
+    (li (jn2 (i64-vec-make 4 0) nil 6) 3 nil)
+    (li (fill (i64-vec-make 8 0) 0 8) 7 nil)
+    (li (ca (i64-vec-make 3 0) 21) 2 nil)
+    (old-chain)
+    (slab-chain)
+    (arena-chain 9)))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a template binds a local named like a module function and also calls the module function elsewhere
+(module mm
+  (export m foo)
+  (def foo (x) (+ x 1))
+  (defmacro m (v) `(let ((r (lambda (foo) (* foo 2)))) (list (r ,v) (foo ,v)))))
+(import mm)
+(def main () (m 5))

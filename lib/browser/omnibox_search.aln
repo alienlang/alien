@@ -1,0 +1,260 @@
+;;; lib/browser/omnibox_search.aln -- Pure BM25 Omnibox autocomplete adapter over db_mobile.search.
+;;; Zero-duplication adapter indexing browser Bookmarks, History, and Open Tabs with weighted BM25
+;;; scoring (title > url > kind), visit-count static-rank tie-breaking, SearchCache keystroke reuse,
+;;; and safely escaped JSON array output. Pure (--caps none --strict-types), zero !dyn, tail-recursive.
+
+(module browser.omnibox_search
+  (export
+    OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS OMNIBOX-MAX-QUERY-BYTES
+    OmniboxDoc make-omniboxdoc omniboxdoc-p
+    omniboxdoc-id omniboxdoc-kind omniboxdoc-url omniboxdoc-title omniboxdoc-visits
+    OmniboxHit make-omniboxhit omniboxhit-p omniboxhit-doc omniboxhit-score
+    OmniboxIndex omniboxindex-p omniboxindex-doc-count omniboxindex-cache-hit omniboxindex-last-prefix
+    omnibox-index-new omnibox-index-add omnibox-index-remove omnibox-index-build
+    omnibox-search omnibox-search-json)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.search :as sr)
+  (import browser.limits :as lim)
+
+  ;; Maximum autocomplete hits returned for one omnibox query.
+  (def OMNIBOX-MAX-RESULTS () -> i64 12)
+
+  ;; Maximum documents retained in one in-memory omnibox index.
+  (def OMNIBOX-MAX-DOCS () -> i64 4096)
+
+  ;; Maximum query length in bytes accepted by omnibox-search (prevents unbounded tokenization DoS).
+  (def OMNIBOX-MAX-QUERY-BYTES () -> i64 256)
+
+  ;; Maximum URL length accepted by the omnibox index.
+  (def- OMNIBOX-MAX-URL-BYTES () -> i64 2048)
+
+  ;; Maximum title length accepted by the omnibox index.
+  (def- OMNIBOX-MAX-TITLE-BYTES () -> i64 512)
+
+  ;; Indexed omnibox entry representing one bookmark, history item, or open tab.
+  (struct OmniboxDoc
+    (id i64)
+    (kind str)
+    (url str)
+    (title str)
+    (visits i64))
+
+  ;; Scored autocomplete hit pairing the source OmniboxDoc with its BM25 score.
+  (struct OmniboxHit
+    (doc OmniboxDoc)
+    (score f64))
+
+  ;; Immutable omnibox search index wrapping db_mobile.search/SearchIndex and keystroke SearchCache.
+  (struct OmniboxIndex
+    (sidx sr/SearchIndex)
+    (docs (map i64 OmniboxDoc))
+    (snap-id i64)
+    (cache (? sr/SearchCache))
+    (cache-hit bool))
+
+  ;; Construct the canonical SearchDef for omnibox docs: title(3.0), url(2.0), kind(0.5), visits DESC tie-break.
+  (def- omnibox-search-def () -> sr/SearchDef
+    (let* ((f0 (sr/make-fieldspec 0 3.0))
+           (f1 (sr/make-fieldspec 1 2.0))
+           (f2 (sr/make-fieldspec 2 0.5))
+           (fs (vec-set (vec-set (vec-set (vec-make 3 f0) 0 f0) 1 f1) 2 f2))
+           (rk (sr/make-staticrankspec t 3 t)))
+      (sr/make-searchdef 1 1 fs rk)))
+
+  ;; Create an empty OmniboxIndex backed by db_mobile.search.
+  (def omnibox-index-new () -> OmniboxIndex
+    (let ((sidx (match (sr/search-index-new (omnibox-search-def))
+                  ((res/Ok si) si)
+                  ((res/Err _) (error "omnibox: static SearchDef invalid")))))
+      (make-omniboxindex sidx (map) 1 nil nil)))
+
+  ;; Return the number of live documents currently indexed.
+  (def omniboxindex-doc-count ((idx OmniboxIndex)) -> i64
+    (len (omniboxindex-docs idx)))
+
+  ;; Return the last cached prefix token stored in the keystroke SearchCache, or "" when uncached.
+  (def omniboxindex-last-prefix ((idx OmniboxIndex)) -> str
+    (let ((c (omniboxindex-cache idx)))
+      (if (null c) "" (sr/searchcache-last-prefix c))))
+
+  ;; True iff kind is one of the three supported omnibox entry kinds.
+  (def- valid-kind-p ((k str)) -> bool
+    (or (equal k "bookmark") (equal k "history") (equal k "tab")))
+
+  ;; Build a 4-column DbVal vector [title, url, kind, visits] for db_mobile.search/search-put.
+  (def- doc-to-row ((doc OmniboxDoc)) -> (vec dbt/DbVal)
+    (let ((v0 (vec-make 4 (dbt/DbNull))))
+      (vec-set
+        (vec-set
+          (vec-set
+            (vec-set v0 0 (dbt/DbText (omniboxdoc-title doc)))
+            1 (dbt/DbText (omniboxdoc-url doc)))
+          2 (dbt/DbText (omniboxdoc-kind doc)))
+        3 (dbt/DbInt (omniboxdoc-visits doc)))))
+
+  ;; Insert or replace one OmniboxDoc in idx, enforcing document count and field size budgets.
+  (def omnibox-index-add ((idx OmniboxIndex) (doc OmniboxDoc)) -> (res/Result OmniboxIndex str)
+    (let* ((id (omniboxdoc-id doc))
+           (kind (omniboxdoc-kind doc))
+           (url (omniboxdoc-url doc))
+           (title (omniboxdoc-title doc))
+           (visits (omniboxdoc-visits doc))
+           (docs (omniboxindex-docs idx))
+           (is-new (not (has docs id))))
+      (cond
+        ((fx< id 1)
+         (res/Err "ERR_OMNIBOX_ARG: document id must be >= 1"))
+        ((not (valid-kind-p kind))
+         (res/Err "ERR_OMNIBOX_KIND: kind must be bookmark, history, or tab"))
+        ((fx< visits 0)
+         (res/Err "ERR_OMNIBOX_ARG: visits must be >= 0"))
+        ((not (lim/budget-allow-add? 0 (len url) (OMNIBOX-MAX-URL-BYTES)))
+         (res/Err "ERR_OMNIBOX_LIMIT: url exceeds 2048 bytes"))
+        ((not (lim/budget-allow-add? 0 (len title) (OMNIBOX-MAX-TITLE-BYTES)))
+         (res/Err "ERR_OMNIBOX_LIMIT: title exceeds 512 bytes"))
+        ((and is-new (not (lim/budget-allow-add? (len docs) 1 (OMNIBOX-MAX-DOCS))))
+         (res/Err "ERR_OMNIBOX_LIMIT: document count exceeds OMNIBOX-MAX-DOCS"))
+        (t
+         (match (sr/search-put (omniboxindex-sidx idx) id (doc-to-row doc) t)
+           ((res/Err e) (res/Err (sr/search-err-msg e)))
+           ((res/Ok sidx1)
+            (res/Ok (make-omniboxindex sidx1 (put docs id doc) (fx+ (omniboxindex-snap-id idx) 1) nil nil))))))))
+
+  ;; Delete doc-id from idx if present, invalidating the keystroke cache.
+  (def omnibox-index-remove ((idx OmniboxIndex) (doc-id i64)) -> OmniboxIndex
+    (let ((docs (omniboxindex-docs idx)))
+      (if (not (has docs doc-id))
+        idx
+        (let ((sidx1 (sr/search-delete (omniboxindex-sidx idx) doc-id)))
+          (make-omniboxindex sidx1 (del docs doc-id) (fx+ (omniboxindex-snap-id idx) 1) nil nil)))))
+
+  ;; Tail-recursive batch insertion helper for omnibox-index-build.
+  (def- build-docs-loop ((xs (list OmniboxDoc)) (idx OmniboxIndex)) -> (res/Result OmniboxIndex str)
+    (if (null xs)
+      (res/Ok idx)
+      (match (omnibox-index-add idx (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok idx1) (build-docs-loop (cdr xs) idx1)))))
+
+  ;; Build a flushed immutable-segment OmniboxIndex from a list of OmniboxDocs.
+  (def omnibox-index-build ((docs (list OmniboxDoc))) -> (res/Result OmniboxIndex str)
+    (match (build-docs-loop docs (omnibox-index-new))
+      ((res/Err e) (res/Err e))
+      ((res/Ok idx)
+       (let ((sidx1 (sr/search-flush-delta (omniboxindex-sidx idx))))
+         (res/Ok (make-omniboxindex sidx1 (omniboxindex-docs idx) (fx+ (omniboxindex-snap-id idx) 1) nil nil))))))
+
+  ;; Resolve db_mobile.search hits back to OmniboxHit records (100% tail-recursive).
+  (def- resolve-hits-loop ((hs (list sr/SearchHit)) (docs (map i64 OmniboxDoc)) (acc (list OmniboxHit)))
+      -> (list OmniboxHit)
+    (if (null hs)
+      (reverse acc)
+      (let* ((h (car hs))
+             (pk (sr/searchhit-pk h)))
+        (if (has docs pk)
+          (resolve-hits-loop (cdr hs) docs (cons (make-omniboxhit (get docs pk) (sr/searchhit-score h)) acc))
+          (resolve-hits-loop (cdr hs) docs acc)))))
+
+  ;; Execute an instant prefix/BM25 search query returning hits and updated index with keystroke SearchCache.
+  (def omnibox-search ((idx OmniboxIndex) (query str) (limit i64))
+      -> (res/Result (pair (list OmniboxHit) OmniboxIndex) str)
+    (if (fx> (len query) (OMNIBOX-MAX-QUERY-BYTES))
+      (res/Err "ERR_OMNIBOX_LIMIT: query exceeds 256 bytes")
+      (let* ((k (cond
+                  ((fx<= limit 0) (OMNIBOX-MAX-RESULTS))
+                  ((fx> limit (OMNIBOX-MAX-RESULTS)) (OMNIBOX-MAX-RESULTS))
+                  (t limit)))
+             (opts (sr/make-searchopts k nil (omniboxindex-snap-id idx))))
+        (match (sr/search-query (omniboxindex-sidx idx) query opts (omniboxindex-cache idx))
+          ((res/Err e) (res/Err (sr/search-err-msg e)))
+          ((res/Ok qr)
+           (let* ((hits (resolve-hits-loop (sr/searchqueryresult-hits qr) (omniboxindex-docs idx) nil))
+                  (idx1 (make-omniboxindex (omniboxindex-sidx idx) (omniboxindex-docs idx)
+                                           (omniboxindex-snap-id idx)
+                                           (sr/searchqueryresult-next-cache qr)
+                                           (sr/searchqueryresult-cache-hit qr))))
+             (res/Ok (cons hits idx1))))))))
+
+  ;; Hex digit ASCII code for nibble n in [0, 15].
+  (def- hex-nibble ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Push a safely JSON-escaped string (wrapped in quotes) into sb (100% tail-recursive).
+  (def- push-json-str-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (push-json-str-loop (strbuf-push-str! sb "\\\"") s (fx+ i 1) n))
+          ((fx= b 92) (push-json-str-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
+          ((fx= b 8) (push-json-str-loop (strbuf-push-str! sb "\\b") s (fx+ i 1) n))
+          ((fx= b 9) (push-json-str-loop (strbuf-push-str! sb "\\t") s (fx+ i 1) n))
+          ((fx= b 10) (push-json-str-loop (strbuf-push-str! sb "\\n") s (fx+ i 1) n))
+          ((fx= b 12) (push-json-str-loop (strbuf-push-str! sb "\\f") s (fx+ i 1) n))
+          ((fx= b 13) (push-json-str-loop (strbuf-push-str! sb "\\r") s (fx+ i 1) n))
+          ((fx< b 32)
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble (fxshr b 4))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-nibble (fxand b 15)))))
+             (push-json-str-loop sb3 s (fx+ i 1) n)))
+          (t (push-json-str-loop (strbuf-push-byte! sb b) s (fx+ i 1) n))))))
+
+  ;; Push a JSON-escaped string literal into sb.
+  (def- push-json-str! ((sb !strbuf) (s str)) -> !strbuf
+    (push-json-str-loop (strbuf-push-byte! sb 34) s 0 (len s)))
+
+  ;; Push a non-negative finite BM25 score formatted to 3 decimal places without float-printer bloat.
+  (def- push-score-3dp! ((sb !strbuf) (sc f64)) -> !strbuf
+    (let* ((clamped (cond
+                      ((not (and (f64= sc sc) (f64= (f64- sc sc) 0.0))) 0.0)
+                      ((f64< sc 0.0) 0.0)
+                      ((f64> sc 1000000.0) 1000000.0)
+                      (t sc)))
+           (scaled (int (f64+ (f64* clamped 1000.0) 0.5)))
+           (whole (fx/ scaled 1000))
+           (frac (fx- scaled (fx* whole 1000)))
+           (d1 (fx/ frac 100))
+           (r1 (fx- frac (fx* d1 100)))
+           (d2 (fx/ r1 10))
+           (d3 (fx- r1 (fx* d2 10)))
+           ((sb1 !strbuf) (strbuf-push-str! sb (str whole)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 46))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 (fx+ 48 d1)))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 (fx+ 48 d2))))
+      (strbuf-push-byte! sb4 (fx+ 48 d3))))
+
+  ;; Serialize one OmniboxHit object into sb.
+  (def- push-hit-json! ((sb !strbuf) (hit OmniboxHit)) -> !strbuf
+    (let* ((doc (omniboxhit-doc hit))
+           ((sb1 !strbuf) (strbuf-push-str! sb "{\"id\":"))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (str (omniboxdoc-id doc))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 ",\"kind\":"))
+           ((sb4 !strbuf) (push-json-str! sb3 (omniboxdoc-kind doc)))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 ",\"url\":"))
+           ((sb6 !strbuf) (push-json-str! sb5 (omniboxdoc-url doc)))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 ",\"title\":"))
+           ((sb8 !strbuf) (push-json-str! sb7 (omniboxdoc-title doc)))
+           ((sb9 !strbuf) (strbuf-push-str! sb8 ",\"score\":"))
+           ((sb10 !strbuf) (push-score-3dp! sb9 (omniboxhit-score hit))))
+      (strbuf-push-byte! sb10 125)))
+
+  ;; Serialize OmniboxHit list into a JSON array inside sb (100% tail-recursive).
+  (def- push-hits-json-loop ((sb !strbuf) (hs (list OmniboxHit)) (first bool)) -> !strbuf
+    (if (null hs)
+      (strbuf-push-byte! sb 93)
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (push-hit-json! sb1 (car hs))))
+        (push-hits-json-loop sb2 (cdr hs) nil))))
+
+  ;; Execute an omnibox search and serialize hits to a safely escaped JSON array with SearchCache reuse.
+  (def omnibox-search-json ((idx OmniboxIndex) (query str) (limit i64))
+      -> (res/Result (pair str OmniboxIndex) str)
+    (match (omnibox-search idx query limit)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((hits (car pr))
+              (idx1 (cdr pr))
+              (json-str (strbuf-to-str (push-hits-json-loop (strbuf-push-byte! (strbuf-new 256) 91) hits t))))
+         (res/Ok (cons json-str idx1)))))))

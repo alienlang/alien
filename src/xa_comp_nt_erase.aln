@@ -1,0 +1,656 @@
+;;; ============================================================================
+;;; xa_comp_nt_erase.aln -- Wave-T21 Pillar A: the one newtype erasure stage.
+;;;
+;;; After the last nominal check, `xa-nte-cmod` rewrites a module into its base-type twin: every `nt:` code of the
+;;; function-type table, the struct table and the fixed-parameter codes becomes the erased base code, the casts
+;;; `__xa_ntwrap` / `__xa_ntunwrap` disappear, and helper calls become their argument (guarded only when the
+;;; argument's base kind is not statically known). `xa-infer-types-mod-core` owns the idempotent call (flag
+;;; ` ?nt_erased`), so every front end erases, and `xa-nte-stage` moves erasure before the `-O2` transforms.
+;;;
+;;; Section 1: code erasure.
+;;; Section 2: helper table and expression rewriting.
+;;; Section 3: module erasure, the done assertion and the shared stage.
+;;; ============================================================================
+
+;;; ---------------------------------------------------------------------------
+;;; Section 1: code erasure
+;;; ---------------------------------------------------------------------------
+
+;; True when stypes `st` declares at least one newtype, so the module needs erasure.
+(def xa-nte-needed-p (st)
+  (and (not (null st)) (not (null (xa-sb-get-val " ?nt" st)))))
+
+;; Erased base code of newtype `n`, following its resolved raw base (`any` when unknown).
+(def xa-nte-name-code (n st)
+  (let ((rep (xa-nt-rep n st)))
+    (if (null rep) 0 (xa-nte-code (xa-norm-type-in (car rep) st t nil t) st))))
+
+;; Nullable form of an erased code, mirroring `xa-norm-opt-type-in`.
+(def xa-nte-opt (c)
+  (cond
+    ((or (equal c 0) (equal c "bool") (equal c "list")) c)
+    ((equal c 1) "opt:i64")
+    ((and (stringp c) (xa-typ-is-opt-p c)) c)
+    ((stringp c) (cat "opt:" c))
+    (t c)))
+
+;; Erases one code: nominal strings, their nullable strings and every member of compound descriptors.
+(def xa-nte-code (c st)
+  (cond
+    ((xa-nt-code-p c) (xa-nte-name-code (xa-nt-code-name c) st))
+    ((and (stringp c) (> (len c) 7) (string-eq-at c 0 "opt:nt:")) (xa-nte-opt (car (xa-nte-codes (list (sub c 4 (len c))) st nil))))
+    ((and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf))) (xa-nte-union (car c) (xa-nte-codes (cdr c) st nil)))
+    ((and (pairp c) (eq (car c) 'opt)) (cons 'opt (car (xa-nte-codes (list (cdr c)) st nil))))
+    ((pairp c) (xa-nte-codes c st nil))
+    (t c)))
+
+;; Erases each code of a list, keeping an improper tail.
+(def xa-nte-codes (xs st acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc (xa-nte-code xs st)))
+    (t (xa-nte-codes (cdr xs) st (cons (xa-nte-code (car xs) st) acc)))))
+
+;; Re-normalizes an erased union: duplicates merge, an `any` member widens to `any`, one member stands alone.
+(def xa-nte-union (hd ms)
+  (let ((u (xa-nte-dedupe ms nil)))
+    (cond
+      ((not (null (member 0 u))) 0)
+      ((null u) 0)
+      ((null (cdr u)) (car u))
+      (t (cons hd u)))))
+
+;; Members of `ms` without duplicates, in first-occurrence order.
+(def xa-nte-dedupe (ms acc)
+  (cond
+    ((null ms) (reverse acc))
+    ((member (car ms) acc) (xa-nte-dedupe (cdr ms) acc))
+    (t (xa-nte-dedupe (cdr ms) (cons (car ms) acc)))))
+
+;; Erases the codes of every function-type entry `(params . ret)` of a table.
+(def xa-nte-ftab (ft st)
+  (if (null ft)
+    ft
+    (xa-nte-ftab-loop (map-keys ft) ft st)))
+
+;; Loop of `xa-nte-ftab` over the table's keys.
+(def xa-nte-ftab-loop (ks ft st)
+  (if (null ks)
+    ft
+    (let ((e (get ft (car ks))))
+      (xa-nte-ftab-loop (cdr ks) (if (pairp e) (put ft (car ks) (xa-nte-code e st)) ft) st))))
+
+;; Erases the struct and ADT field codes of stypes (`struct:<n>`, `data:<n>`) and marks the module erased.
+(def xa-nte-st0 (st)
+  (xa-sb-put " ?nt_erased" t (xa-nte-st0-loop (map-keys st) st st)))
+
+;; Loop of `xa-nte-st0`; codes are read through the unerased table `st0`.
+(def xa-nte-st0-loop (ks st st0)
+  (if (null ks)
+    st
+    (let ((k (car ks)))
+      (xa-nte-st0-loop (cdr ks)
+        (if (and (stringp k) (or (string-eq-at k 0 "struct:") (string-eq-at k 0 "data:")))
+          (put st k (xa-nte-code (get st k) st0))
+          st)
+        st0))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 2: helper table and expression rewriting
+;;; ---------------------------------------------------------------------------
+
+;; Newtype names recorded in stypes.
+(def xa-nte-names (st)
+  (let ((ns (xa-sb-get-val " ?nt_names" st)))
+    (if (pairp ns) ns nil)))
+
+;; Adds the four helpers of newtype `n` to helper map `hm` as `name -> (kind n code raw)`.
+(def xa-nte-add-helpers (n st hm)
+  (let* ((m (xa-sb-get-val (cat " ?ntmeta:" n) st))
+         (rep (xa-nt-rep n st))
+         (fld (nth 4 m))
+         (code (xa-nte-name-code n st))
+         (raw (car rep))
+         (mp (xa-split-mod-prefix n))
+         (h1 (put hm (cat (car mp) (cat "make-" (cdr mp))) (list 'mk n code raw)))
+         (h2 (put h1 (cat n (cat "-" fld)) (list 'acc n code raw)))
+         (h3 (put h2 (cat n (cat "-with-" fld)) (list 'with n code raw))))
+    (if (nth 2 rep) h3 (put h3 (cat n "-p") (list 'pred n code raw)))))
+
+;; Helper map of every newtype in stypes.
+(def xa-nte-helpers (ns st hm)
+  (if (null ns) hm (xa-nte-helpers (cdr ns) st (xa-nte-add-helpers (car ns) st hm))))
+
+;; Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
+(def xa-nte-binders (stk acc)
+  (if (null stk)
+    acc
+    (let ((e (car stk)))
+      (cond
+        ((and (symbolp e) (not (null e))) (xa-nte-binders (cdr stk) acc))
+        ((null (pairp e)) (xa-nte-binders (cdr stk) acc))
+        ((and (symbolp (car e)) (equal (str (car e)) "quote")) (xa-nte-binders (cdr stk) acc))
+        ((and (symbolp (car e)) (xa-str-in (str (car e)) "let" "let*" "lambda" "mv-let" "bind") (pairp (cdr e)))
+         (xa-nte-binders (xa-rev-prepend (cdr (cdr e)) (cdr stk)) (xa-nte-bind-names (nth 1 e) acc)))
+        ((xa-proper-list-p e) (xa-nte-binders (xa-rev-prepend e (cdr stk)) acc))
+        (t (xa-nte-binders (cdr stk) acc))))))
+
+;; Adds the names a binding list or parameter list binds.
+(def xa-nte-bind-names (bs acc)
+  (cond
+    ((null bs) acc)
+    ((and (symbolp bs) (not (null bs))) (put acc (string-downcase (str bs)) t))
+    ((null (pairp bs)) acc)
+    ((and (symbolp (car bs)) (not (null (car bs)))) (xa-nte-bind-names (cdr bs) (put acc (string-downcase (str (car bs))) t)))
+    ((and (pairp (car bs)) (symbolp (car (car bs))) (not (null (car (car bs)))))
+     (xa-nte-bind-names (cdr bs) (put acc (string-downcase (str (car (car bs)))) t)))
+    (t (xa-nte-bind-names (cdr bs) acc))))
+
+;; True when expression `e` (already erased) statically has base kind `code` in context `cx`
+;; (`(hm ft st pcodes lenv notc)`): literals, typed parameters, guard forms, known builtin and user results.
+(def xa-nte-known-p (e code cx)
+  (or (equal code 0) (equal (xa-nte-kind-of e cx) code)))
+
+;; Statically known base kind of an erased expression, or nil: fixnum, f64 and string literals (a BigInt literal
+;; is not a fixnum), variables of the kind environment, guard forms, and known builtin and user results.
+(def xa-nte-kind-of (e cx)
+  (cond
+    ((f64p e) "f64")
+    ((numberp e) (if (xa-fixnum-fits e) 1 nil))
+    ((stringp e) "str")
+    ((and (symbolp e) (not (null e))) (xa-sb-get-val (string-downcase (str e)) (nth 4 cx)))
+    ((null (pairp e)) nil)
+    ((null (symbolp (car e))) nil)
+    ((and (equal (str (car e)) "quote") (pairp (cdr e)) (or (numberp (nth 1 e)) (f64p (nth 1 e)) (stringp (nth 1 e))))
+     (xa-nte-kind-of (nth 1 e) cx))
+    ((equal (str (car e)) "quote") nil)
+    (t (xa-nte-call-kind (string-downcase (str (car e))) e cx))))
+
+;; Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+(def xa-nte-call-kind (hn e cx)
+  (let ((fe (xa-sb-get-val hn (nth 1 cx))))
+    (cond
+      ((equal hn "__xa_ntguard") (nth 1 e))
+      ((xa-sb-has-p hn (nth 6 cx)) nil)
+      ((pairp fe) (if (equal (cdr fe) 0) nil (cdr fe)))
+      ((not (null (xa-sb-get-val hn (nth 0 cx)))) nil)
+      (t (let ((bt (xa-typ-builtin-ret (xa-bi-name hn) (xa-list-len (cdr e)))))
+           (if (or (equal bt 0) (pairp bt)) nil bt))))))
+
+;; Guard identity for an erased helper operand: the operand itself when its kind is known, else a let-bound
+;; representation test raising the AIR entry-guard error.
+(def xa-nte-guard-expr (e code raw cx)
+  (if (xa-nte-known-p e code cx)
+    e
+    (let ((g (sym "__xa_ntg")))
+      (list '__xa_ntguard code
+        (list 'let (list (list g e))
+          (list 'if (xa-nt-rep-test g raw (nth 2 cx)) g '(__xa_b_error "Runtime type error\n")))))))
+
+;; Rewrites one helper call (exact arity) into its guard identity, or nil to keep the call.
+(def xa-nte-call (h args cx)
+  (let ((kind (nth 0 h))
+        (code (nth 2 h))
+        (raw (nth 3 h))
+        (n (xa-list-len args)))
+    (cond
+      ((and (eq kind 'mk) (equal n 1)) (xa-nte-guard-expr (car args) code raw cx))
+      ((and (eq kind 'acc) (equal n 1)) (xa-nte-guard-expr (car args) code raw cx))
+      ((and (eq kind 'with) (equal n 2))
+       (let ((u (xa-nte-guard-expr (car args) code raw cx))
+             (v (xa-nte-guard-expr (nth 1 args) code raw cx)))
+         (if (or (symbolp u) (numberp u) (stringp u)) v (list 'let (list (list (sym "__xa_ntu0") u)) v))))
+      ((and (eq kind 'pred) (equal n 1))
+       (let ((a (car args)))
+         (if (and (symbolp a) (not (null a)))
+           (xa-nt-rep-test a raw (nth 2 cx))
+           (list 'let (list (list (sym "__xa_ntg") a)) (xa-nt-rep-test (sym "__xa_ntg") raw (nth 2 cx))))))
+      (t nil))))
+
+;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+(def xa-nte-expr (e cx)
+  (cond
+    ((null (pairp e)) e)
+    ((null (symbolp (car e))) (xa-nte-list e cx nil))
+    ((null (car e)) (xa-nte-list e cx nil))
+    (t
+     (let ((hn (string-downcase (str (car e)))))
+       (cond
+         ((equal hn "quote") e)
+         ((and (xa-nt-cast-head-p hn) (pairp (cdr e)) (pairp (cdr (cdr e)))) (xa-nte-expr (nth 2 e) cx))
+         ((and (equal hn "let") (pairp (cdr e)) (xa-proper-list-p (nth 1 e))) (xa-nte-let e cx))
+         ((and (equal hn "let*") (pairp (cdr e)) (xa-proper-list-p (nth 1 e)))
+          (let ((r (xa-nte-letstar-binds (nth 1 e) cx nil)))
+            (cons (car e) (cons (car r) (xa-nte-list (cdr (cdr e)) (cdr r) nil)))))
+         ((and (xa-str-in hn "lambda" "fn-lambda") (pairp (cdr e)))
+          (cons (car e) (cons (nth 1 e) (xa-nte-list (cdr (cdr e)) (xa-nte-cx-forget cx (nth 1 e)) nil))))
+         ((and (xa-str-in hn "mv-let" "bind" "multiple-value-bind") (pairp (cdr e)) (pairp (cdr (cdr e))))
+          (cons (car e) (cons (nth 1 e) (cons (car (xa-nte-list (list (nth 2 e)) cx nil))
+            (xa-nte-list (cdr (cdr (cdr e))) (xa-nte-cx-forget cx (nth 1 e)) nil)))))
+         (t (let* ((h (xa-sb-get-val hn (nth 0 cx)))
+                   (args (xa-nte-list (cdr e) cx nil))
+                   (r (if (and (pairp h) (null (xa-sb-has-p hn (nth 6 cx)))) (xa-nte-call h args cx) nil)))
+              (if (null r) (cons (car e) args) r))))))))
+
+;; Context `cx` with the names a binder list binds removed from the kind environment.
+(def xa-nte-cx-forget (cx bs)
+  (let ((env (xa-nte-forget-env (map-keys (xa-nte-bind-names bs (map))) (nth 4 cx))))
+    (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx))))
+
+;; Removes every name of `ns` from kind environment `env`.
+(def xa-nte-forget-env (ns env)
+  (cond
+    ((or (null ns) (null env)) env)
+    (t (xa-nte-forget-env (cdr ns) (del env (car ns))))))
+
+;; Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+;; `(bindings . cx)` with the body context.
+(def xa-nte-letstar-binds (bs cx acc)
+  (cond
+    ((null (pairp bs)) (cons (xa-rev-prepend acc bs) cx))
+    ((and (pairp (car bs)) (xa-proper-list-p (car bs)))
+     (let ((b (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil))))
+       (xa-nte-letstar-binds (cdr bs) (xa-nte-cx-env cx (xa-nte-let-env (list b) (nth 4 cx) cx)) (cons b acc))))
+    (t (xa-nte-letstar-binds (cdr bs) cx (cons (car bs) acc)))))
+
+;; Context `cx` with kind environment `env`.
+(def xa-nte-cx-env (cx env)
+  (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx)))
+
+;; Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+(def xa-nte-let (e cx)
+  (let* ((bs (xa-nte-let-binds (nth 1 e) cx nil))
+         (lenv (xa-nte-let-env bs (nth 4 cx) cx))
+         (cx2 (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) lenv (nth 5 cx) (nth 6 cx))))
+    (cons (car e) (cons bs (xa-nte-list (cdr (cdr e)) cx2 nil)))))
+
+;; Erased binding list of a `let`.
+(def xa-nte-let-binds (bs cx acc)
+  (cond
+    ((null bs) (reverse acc))
+    ((and (pairp (car bs)) (xa-proper-list-p (car bs)))
+     (xa-nte-let-binds (cdr bs) cx (cons (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil)) acc)))
+    (t (xa-nte-let-binds (cdr bs) cx (cons (car bs) acc)))))
+
+;; Kind environment after a `let`: rebound names are forgotten, then two-element bindings whose erased initializer
+;; has a statically known base kind (literal, guard, typed result) are recorded.
+(def xa-nte-let-env (bs env cx)
+  (cond
+    ((null bs) env)
+    ((and (pairp (car bs)) (symbolp (car (car bs))) (not (null (car (car bs)))))
+     (let* ((nm (string-downcase (str (car (car bs)))))
+            (init (if (and (pairp (cdr (car bs))) (null (cdr (cdr (car bs))))) (nth 1 (car bs)) nil))
+            (k0 (if (and (pairp (cdr (car bs))) (null (cdr (cdr (car bs))))) (xa-nte-kind-of init cx) nil))
+            (k (if (equal k0 0) nil k0)))
+       (xa-nte-let-env (cdr bs) (if (null k) (if (null env) env (del env nm)) (put (if (null env) (map) env) nm k)) cx)))
+    (t (xa-nte-let-env (cdr bs) env cx))))
+
+;; Erases each element of a list, keeping an improper tail.
+(def xa-nte-list (xs cx acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc xs))
+    (t (xa-nte-list (cdr xs) cx (cons (xa-nte-expr (car xs) cx) acc)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 3: module erasure, the done assertion and the shared stage
+;;; ---------------------------------------------------------------------------
+
+;; Parameter kind environment `name -> erased code` of one function from its parameter list and erased codes.
+(def xa-nte-param-env (ps codes acc)
+  (cond
+    ((or (null (pairp ps)) (null (pairp codes))) acc)
+    (t (let* ((p (car ps))
+              (nm (cond ((and (symbolp p) (not (null p))) (string-downcase (str p)))
+                        ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))))
+                        (t nil))))
+         (xa-nte-param-env (cdr ps) (cdr codes) (if (or (null nm) (equal (car codes) 0)) acc (put acc nm (car codes))))))))
+
+;; Erases the bodies of every function in `names` (the record's slot 3 holds its body forms).
+(def xa-nte-funs (names funs hm ft st notc)
+  (if (null names)
+    funs
+    (let ((frec (xa-sb-get-val (car names) funs)))
+      (if (or (null (pairp frec)) (null (pairp (cdr (cdr (cdr frec))))))
+        (xa-nte-funs (cdr names) funs hm ft st notc)
+        (let* ((fe (xa-sb-get-val (car names) ft))
+               (penv (xa-nte-param-env (nth 2 frec) (if (pairp fe) (car fe) nil) (map)))
+               (shad (xa-nte-binders (nth 3 frec) (xa-nte-bind-names (nth 2 frec) (map))))
+               (cx (list hm ft st nil penv notc shad))
+               (nbody (xa-nte-list (nth 3 frec) cx nil))
+               (nrec (cons (nth 0 frec) (cons (nth 1 frec) (cons (nth 2 frec) (cons nbody (cdr (cdr (cdr (cdr frec))))))))))
+          (xa-nte-funs (cdr names) (put funs (car names) nrec) hm ft st notc))))))
+
+;; Replaces the `__xa_ntguard` markers the rewriting left with their plain guard expressions.
+(def xa-nte-unmark (e)
+  (cond
+    ((null (pairp e)) e)
+    ((and (symbolp (car e)) (equal (str (car e)) "quote")) e)
+    ((and (symbolp (car e)) (equal (str (car e)) "__xa_ntguard")) (xa-nte-unmark (nth 2 e)))
+    (t (xa-nte-unmark-list e nil))))
+
+;; List loop of `xa-nte-unmark`.
+(def xa-nte-unmark-list (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc xs))
+    (t (xa-nte-unmark-list (cdr xs) (cons (xa-nte-unmark (car xs)) acc)))))
+
+;; Erases a module whose stypes declare newtypes: tables, fixed-parameter codes, function bodies and top-level
+;; forms; sets ` ?nt_erased`. `ft` and `st` are the tables to erase and store.
+(def xa-nte-cmod-with (mod ft st)
+  (let* ((hm (xa-nte-helpers (xa-nte-names st) st (map)))
+         (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+         (keep (and (xa-cmod-contracts-p mod) t))
+         (hm2 (if keep (xa-nte-drop-refined hm st) hm))
+         (ft1 (xa-nte-ftab ft st))
+         (funs (xa-nte-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) hm2 ft1 st notc))
+         (tops (xa-cmod-xcmtops mod))
+         (ntops (if (null tops) tops
+                  (xa-nte-list tops (list hm2 ft1 st nil (map) notc (xa-nte-binders tops (map))) nil)))
+         (pfx (xa-cmod-xcmobjpfx mod))
+         (ord (if (and (stringp pfx) (> (len pfx) 0))
+                (xa-cmod-xcmfunord mod)
+                (xa-nte-live-ord (xa-cmod-xcmfunord mod) funs hm2 ntops (xa-cmod-xcmexports mod))))
+         (v (cdr (cdr (cdr mod))))
+         (fix (xa-cmod-xcmfixparams mod))
+         (mod1 (xa-cmod-with-v mod (put (put (put (put v 0 funs) 1 ord) 4 ntops) 17 (if (null fix) fix (xa-nte-code fix st))))))
+    (xa-cmod-set-typtbl mod1 (list ft1 (xa-nte-st0 st)))))
+
+;; Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+;; the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+(def xa-nte-syms (cur stk acc)
+  (if (not (pairp cur))
+    (if (null stk) acc (xa-nte-syms (car stk) (cdr stk) acc))
+    (let ((e (car cur)))
+      (cond
+        ((and (symbolp e) (not (null e))) (xa-nte-syms (cdr cur) stk (put acc (string-downcase (str e)) t)))
+        ((null (pairp e)) (xa-nte-syms (cdr cur) stk acc))
+        ((and (symbolp (car e)) (equal (str (car e)) "quote")) (xa-nte-syms (cdr cur) stk acc))
+        ((xa-proper-list-p e) (xa-nte-syms e (if (null (cdr cur)) stk (cons (cdr cur) stk)) acc))
+        (t (xa-nte-syms (cdr cur) stk acc))))))
+
+;; Symbols referenced by the bodies of the non-helper functions of `names`.
+(def xa-nte-ref-syms (names funs hm acc)
+  (if (null names)
+    acc
+    (let ((frec (xa-sb-get-val (car names) funs)))
+      (xa-nte-ref-syms (cdr names) funs hm
+        (if (or (xa-sb-has-p (car names) hm) (null (pairp frec))) acc (xa-nte-syms (list (nth 3 frec)) nil acc))))))
+
+;; Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
+;; program carries no dead wrapper functions.
+(def xa-nte-live-ord (names funs hm tops exps)
+  (let ((refs (xa-nte-ref-syms names funs hm (xa-nte-syms (list tops) nil (map)))))
+    (xa-nte-live-ord-loop names hm refs exps nil)))
+
+;; Filter loop of `xa-nte-live-ord`.
+(def xa-nte-live-ord-loop (names hm refs exps acc)
+  (cond
+    ((null names) (reverse acc))
+    ((and (xa-sb-has-p (car names) hm) (null (xa-sb-has-p (car names) refs)) (null (member (car names) exps)))
+     (xa-nte-live-ord-loop (cdr names) hm refs exps acc))
+    (t (xa-nte-live-ord-loop (cdr names) hm refs exps (cons (car names) acc)))))
+
+;; Drops the helpers of refined newtypes from the rewrite map, so under `--check-contracts` they stay calls.
+(def xa-nte-drop-refined (hm st)
+  (xa-nte-drop-refined-loop (map-keys hm) hm st))
+
+;; Loop of `xa-nte-drop-refined`.
+(def xa-nte-drop-refined-loop (ks hm st)
+  (if (null ks)
+    hm
+    (let* ((h (get hm (car ks)))
+           (m (xa-sb-get-val (cat " ?ntmeta:" (nth 1 h)) st)))
+      (xa-nte-drop-refined-loop (cdr ks) (if (and (pairp m) (not (null (nth 5 m))) (not (eq (nth 0 h) 'pred))) (del hm (car ks)) hm) st))))
+
+;; Erases `mod` once (idempotent through ` ?nt_erased`); a module without newtypes is returned unchanged.
+(def xa-nte-cmod (mod)
+  (let* ((tt (xa-cmod-typtbl mod))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (if (or (null (xa-nte-needed-p st)) (xa-sb-has-p " ?nt_erased" st))
+      mod
+      (xa-nte-finish (xa-nte-cmod-with mod (car tt) st)))))
+
+;; Removes the internal guard markers from the erased module's function bodies and top-level forms.
+(def xa-nte-finish (mod)
+  (let* ((funs (xa-nte-finish-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod)))
+         (tops (xa-cmod-xcmtops mod))
+         (v (cdr (cdr (cdr mod)))))
+    (xa-cmod-with-v mod (put (put v 0 funs) 4 (if (null tops) tops (xa-nte-unmark-list tops nil))))))
+
+;; Loop of `xa-nte-finish` over function records.
+(def xa-nte-finish-funs (names funs)
+  (if (null names)
+    funs
+    (let ((frec (xa-sb-get-val (car names) funs)))
+      (xa-nte-finish-funs (cdr names)
+        (if (and (pairp frec) (pairp (cdr (cdr (cdr frec)))))
+          (put funs (car names)
+            (cons (nth 0 frec) (cons (nth 1 frec) (cons (nth 2 frec) (cons (xa-nte-unmark-list (nth 3 frec) nil) (cdr (cdr (cdr (cdr frec)))))))))
+          funs)))))
+
+;; True when a code tree still holds a nominal code.
+(def xa-nte-code-left-p (c)
+  (xa-nt-code-has-nt-p c))
+
+;; First function-type entry of `ks` that still holds a nominal code, or nil.
+(def xa-nte-ft-left (ks ft)
+  (cond
+    ((null ks) nil)
+    ((xa-nte-code-left-p (get ft (car ks))) (car ks))
+    (t (xa-nte-ft-left (cdr ks) ft))))
+
+;; True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+;; so the walk conses once per nested list and converts each head symbol to a string once.
+(def xa-nte-cast-left-p (cur stk)
+  (cond
+    ((not (pairp cur)) (if (null stk) nil (xa-nte-cast-left-p (car stk) (cdr stk))))
+    ((null (pairp (car cur))) (xa-nte-cast-left-p (cdr cur) stk))
+    (t
+     (let* ((e (car cur))
+            (hs (if (and (symbolp (car e)) (not (null (car e)))) (str (car e)) nil)))
+       (cond
+         ((equal hs "quote") (xa-nte-cast-left-p (cdr cur) stk))
+         ((and hs (xa-nt-cast-head-p hs)) t)
+         ((xa-proper-list-p e) (xa-nte-cast-left-p e (if (null (cdr cur)) stk (cons (cdr cur) stk))))
+         (t (xa-nte-cast-left-p (cdr cur) stk)))))))
+
+;; First function of `names` whose body still holds a cast, or nil.
+(def xa-nte-fn-cast-left (names funs)
+  (cond
+    ((null names) nil)
+    ((let ((frec (xa-sb-get-val (car names) funs)))
+       (and (pairp frec) (xa-nte-cast-left-p (list (nth 3 frec)) nil)))
+     (car names))
+    (t (xa-nte-fn-cast-left (cdr names) funs))))
+
+;; Fails the build when a module with newtypes reaches a representation consumer unerased, or when any nominal
+;; code or cast survived erasure.
+(def xa-nte-assert-done (mod)
+  (let* ((tt (xa-cmod-typtbl mod))
+         (ft (if (null tt) nil (car tt)))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (cond
+      ((null (xa-nte-needed-p st)) mod)
+      ((null (xa-sb-has-p " ?nt_erased" st)) (error "Internal error: newtype erasure did not run"))
+      (t
+       (let ((fl (if (null ft) nil (xa-nte-ft-left (map-keys ft) ft)))
+             (cl (xa-nte-fn-cast-left (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod))))
+         (cond
+           ((not (null fl)) (error (cat "Internal error: newtype code nt:" (cat fl " survived erasure"))))
+           ((not (null cl)) (error (cat "Internal error: newtype code nt:" (cat cl " survived erasure"))))
+           (t mod)))))))
+
+;; Shared frontend tail: with no newtype, today's `-O2` precheck, transforms and type pass byte for byte; with one,
+;; nominal checks and erasure first, then a rebuilt `-O2` table, the `-O2` steps on the erased module and the
+;; final type pass. Returns `(module . deferred-check)` like `xa-air-prep-cmod-tail`.
+(def xa-nte-stage (mod1c mres0 o2 pre-done defer-gtyp) (!jit !try)
+  (let* ((tt (xa-cmod-typtbl mod1c))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (if (null (xa-nte-needed-p st))
+      (let* ((mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
+             (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 pre-done)) mod1pre)))
+        (xa-infer-types-mod-core mod1t (not pre-done) t defer-gtyp))
+      (let* ((notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod1c)))))
+             (mode (if notc (xa-nte-cmod mod1c) (car (xa-infer-types-mod-core mod1c (not pre-done) nil nil))))
+             (_d (xa-nte-assert-done mode))
+             (mres1 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mode) (xa-cmod-xcmfuns mode) nil) nil))
+             (mod1pre (if o2 (xa-o2-precheck-mod-with mode mres1) mode))
+             (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres1 t)) mod1pre))
+             (tr (xa-infer-types-mod-core mod1t nil t nil)))
+        (cons (xa-nte-assert-done (car tr)) (cdr tr))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 4: XIF1 records, the t21 marker and per-producer groups
+;;; ---------------------------------------------------------------------------
+
+;; Validates a seven-element `(__xa_newtype_meta name ntparams tparams base field preds)` record.
+(def xa-nte-valid-meta-p (m)
+  (and (pairp m) (xa-proper-list-p m) (equal (xa-list-len m) 7)
+    (xa-nte-lc-name-p (nth 1 m))
+    (numberp (nth 2 m)) (>= (nth 2 m) 0)
+    (xa-proper-list-p (nth 3 m)) (equal (xa-list-len (nth 3 m)) (nth 2 m)) (xa-nte-lc-names-p (nth 3 m))
+    (or (symbolp (nth 4 m)) (and (pairp (nth 4 m)) (xa-proper-list-p (nth 4 m)) (symbolp (car (nth 4 m)))))
+    (not (null (nth 4 m)))
+    (xa-nte-clean-p (list (nth 4 m)))
+    (xa-nte-lc-name-p (nth 5 m))
+    (xa-proper-list-p (nth 6 m)) (xa-nte-clean-p (list (nth 6 m)))))
+
+;; True for a non-empty lowercase name string.
+(def xa-nte-lc-name-p (s)
+  (and (stringp s) (> (len s) 0) (equal (string-downcase s) s)))
+
+;; True when every element is a non-empty lowercase name string.
+(def xa-nte-lc-names-p (xs)
+  (cond
+    ((null xs) t)
+    ((xa-nte-lc-name-p (car xs)) (xa-nte-lc-names-p (cdr xs)))
+    (t nil)))
+
+;; True when a published form tree holds no internal `__xa_` symbol and no non-data atom.
+(def xa-nte-clean-p (stk)
+  (cond
+    ((null stk) t)
+    ((pairp (car stk)) (xa-nte-clean-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((and (symbolp (car stk)) (not (null (car stk))) (string-eq-at (string-downcase (str (car stk))) 0 "__xa_")) nil)
+    ((or (null (car stk)) (symbolp (car stk)) (numberp (car stk)) (stringp (car stk))) (xa-nte-clean-p (cdr stk)))
+    (t nil)))
+
+;; Lowercased newtype names of the records among `metas` (raw meta forms).
+(def xa-nte-meta-names (metas acc)
+  (cond
+    ((null (pairp metas)) acc)
+    ((xa-nt-meta-form-p (car metas)) (xa-nte-meta-names (cdr metas) (cons (nth 1 (car metas)) acc)))
+    (t (xa-nte-meta-names (cdr metas) acc))))
+
+;; Lowercased symbol name with one leading `!` (unique) or `&` (borrow) sigil stripped, matching the linker's
+;; `xal-t21a-strip-sigil`, so `&Buf` and `!Buf` mention newtype `buf`.
+(def xa-nte-strip-sigil (s)
+  (if (and (> (len s) 1) (or (equal (sub s 0 1) "!") (equal (sub s 0 1) "&")))
+    (sub s 1 (len s))
+    s))
+
+;; True when a form tree mentions one of the newtype names `ns` as a symbol, bare or behind a `!` / `&` sigil (quoted
+;; data included: signature stubs carry types only).
+(def xa-nte-mentions-p (stk ns)
+  (cond
+    ((null stk) nil)
+    ((and (symbolp (car stk)) (not (null (car stk))) (member (xa-nte-strip-sigil (string-downcase (str (car stk)))) ns)) t)
+    ((pairp (car stk)) (xa-nte-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) ns))
+    (t (xa-nte-mentions-p (cdr stk) ns))))
+
+;; True when an interface needs the `(__xa_xif_feat "t21")` marker: it publishes a newtype record or a signature
+;; that mentions a newtype (local or imported).
+(def xa-nte-iface-t21-p (pub-metas defs ns)
+  (or (not (null (xa-nte-meta-names pub-metas nil)))
+    (and (not (null ns)) (xa-nte-mentions-p (list defs pub-metas) ns))))
+
+;; True when one interface item is a Wave-T21 record: a newtype record, or a signature mentioning a newtype of `ns`.
+(def xa-nte-item-t21-p (it ns)
+  (cond
+    ((xa-xif-item-kind-p it "xif-meta")
+     (or (xa-nt-meta-form-p (nth 1 it)) (and (not (null ns)) (pairp (nth 1 it)) (xa-nte-mentions-p (list (cdr (nth 1 it))) ns))))
+    ((xa-xif-item-kind-p it "xif-sig") (and (not (null ns)) (xa-nte-mentions-p (list (nth 3 it)) ns)))
+    (t nil)))
+
+;; Newtype names published by the newtype records among interface items.
+(def xa-nte-item-names (items acc)
+  (cond
+    ((null (pairp items)) acc)
+    ((and (xa-xif-item-kind-p (car items) "xif-meta") (xa-nt-meta-form-p (nth 1 (car items))))
+     (xa-nte-item-names (cdr items) (cons (nth 1 (nth 1 (car items))) acc)))
+    (t (xa-nte-item-names (cdr items) acc))))
+
+;; Group check over interface items: a Wave-T21 record outside any producer group, or inside a group whose
+;; `(xif-unit <idx> <t21-p>)` boundary says nil, is rejected. Returns the items with the boundaries dropped.
+(def xa-nte-chk-groups (items ns cur ok acc)
+  (cond
+    ((null (pairp items)) (reverse acc))
+    ((xa-xif-item-kind-p (car items) "xif-unit")
+     (let ((b (car items)))
+       (xa-nte-chk-groups (cdr items) ns (if (pairp (cdr b)) (nth 1 b) "?")
+         (and (pairp (cdr b)) (pairp (cdr (cdr b))) (not (null (nth 2 b)))) acc)))
+    ((and (null ok) (xa-nte-item-t21-p (car items) ns))
+     (error (cat "cross-unit interface of " (cat (if (numberp cur) (str cur) (str cur)) " uses Wave-T21 records without the t21 marker"))))
+    (t (xa-nte-chk-groups (cdr items) ns cur ok (cons (car items) acc)))))
+
+;; True when interface items carry at least one producer boundary.
+(def xa-nte-has-units-p (items)
+  (cond
+    ((null (pairp items)) nil)
+    ((xa-xif-item-kind-p (car items) "xif-unit") t)
+    (t (xa-nte-has-units-p (cdr items)))))
+
+;; Validates and flattens linker-provided interface items: without boundaries a list must hold no Wave-T21 record
+;; unless it carries the t21 marker of a direct (single-producer) import; with boundaries every group is checked.
+(def xa-nte-items (items)
+  (let ((ns (xa-nte-item-names items nil)))
+    (cond
+      ((xa-nte-has-units-p items) (xa-nte-chk-groups items ns "?" nil nil))
+      ((null ns) items)
+      ((xa-nte-has-t21-marker-p items) items)
+      (t (xa-nte-chk-groups items ns "?" nil nil)))))
+
+;; True when interface items include the `(__xa_xif_feat "t21")` marker.
+(def xa-nte-has-t21-marker-p (items)
+  (cond
+    ((null (pairp items)) nil)
+    ((and (xa-xif-item-kind-p (car items) "xif-meta") (pairp (nth 1 (car items)))
+       (symbolp (car (nth 1 (car items)))) (equal (str (car (nth 1 (car items)))) "__xa_xif_feat")
+       (equal (cdr (nth 1 (car items))) (list "t21")))
+     t)
+    (t (xa-nte-has-t21-marker-p (cdr items)))))
+
+;; User spelling of a published signature: internal `(__xa_ntu N B)` prints as the bare affine `N` and
+;; `(__xa_ntb N B)` as `&N`, so XIF1 text never carries internal heads.
+(def xa-nte-user-spell (e)
+  (cond
+    ((null (pairp e)) e)
+    ((xa-nt-ntu-p e) (nth 1 e))
+    ((xa-nt-ntb-p e) (let ((r (nth 1 e)))
+                       (if (pairp r) (cons (sym (cat "&" (str (car r)))) (cdr r)) (sym (cat "&" (str r))))))
+    (t (xa-nte-spell-list e nil))))
+
+;; List loop of `xa-nte-user-spell`, keeping an improper tail.
+(def xa-nte-spell-list (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc xs))
+    (t (xa-nte-spell-list (cdr xs) (cons (xa-nte-user-spell (car xs)) acc)))))
+
+;; Ownership reconstruction for imported signatures: every `(xif-sig name arity stub)` stub has its `!N`, `&N` and
+;; bare affine `N` types rewritten from the imported newtype records before slot extraction (no-op without one).
+(def xa-nte-rw-items (items ifm)
+  (if (null (xa-nte-meta-names ifm nil))
+    items
+    (xa-nte-rw-items-loop items (xa-nt-collect-bases ifm (map)) nil)))
+
+;; Loop of `xa-nte-rw-items`.
+(def xa-nte-rw-items-loop (items tbl acc)
+  (cond
+    ((null (pairp items)) (reverse acc))
+    ((and (xa-xif-item-kind-p (car items) "xif-sig") (pairp (cdr (cdr (cdr (car items))))))
+     (let ((it (car items)))
+       (xa-nte-rw-items-loop (cdr items) tbl (cons (list (car it) (nth 1 it) (nth 2 it) (xa-nt-rw-expr (nth 3 it) tbl)) acc))))
+    (t (xa-nte-rw-items-loop (cdr items) tbl (cons (car items) acc)))))

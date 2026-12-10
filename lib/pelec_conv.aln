@@ -1,0 +1,993 @@
+;;; Pure switched affine DC-DC models; all component values and powers are SI.
+(module pelec_conv
+  (import result :as r)
+  (export PelecConverter pelec-dcdc pelec-dcdc-steady pelec-dcdc-tf pelec-dcdc-tf-at pelec-dcdc-periodic pelec-dcdc-wave
+    PelecDc pelecdc-mode pelecdc-voltage pelecdc-il-ripple pelecdc-vc-ripple pelecdc-efficiency
+    pelecdc-pin pelecdc-pout pelecdc-loss pelecdc-k pelecdc-kcrit
+    PelecPeriod pelecperiod-mode pelecperiod-start pelecperiod-switch pelecperiod-diode-end pelecperiod-end
+    pelecperiod-mean pelecperiod-voltage pelecperiod-diode-fraction pelecperiod-closure
+    PelecTf pelectf-real pelectf-imag pelectf-rhp-zero)
+
+  ;; Source, duty and primary energy storage/load scales.
+  (struct DriveParts (vin f64) (duty f64) (l1 f64) (c f64) (load f64) (fs f64))
+
+  ;; SEPIC transfer components, inductor resistance, switch resistance, diode drop and output ESR.
+  (struct OtherParts (l2 f64) (c1 f64) (rl f64) (ron f64) (vd f64) (rc f64))
+
+  ;; Keeps both component groups in checked raw binary64 records.
+  (struct Parts (drive DriveParts) (other OtherParts))
+
+  ;; Carries a checked topology separately from its unboxed component values.
+  (struct PelecConverter (kind sym) (parts Parts))
+
+  ;; Output magnitude is signed only for the inverting topology. Ripples are nonnegative.
+  (struct PelecDc (mode sym) (voltage f64) (il-ripple f64) (vc-ripple f64) (efficiency f64)
+    (pin f64) (pout f64) (loss f64) (k f64) (kcrit f64))
+
+  ;; Public state order: [iL, vC] or [iL1, iL2, vTransfer, vC]. Voltage is signed at the load.
+  (struct PelecPeriod (mode sym) (start f64-vec) (switch f64-vec) (diode-end f64-vec) (end f64-vec)
+    (mean f64-vec) (voltage f64) (diode-fraction f64) (closure f64))
+
+  ;; Complex Gvd(s) and the two-state right-half-plane zero (0 when not applicable).
+  (struct PelecTf (real f64) (imag f64) (rhp-zero f64))
+
+  ;; Precomputed max-norms of the three homogeneous generators (NaN if any entry is nonfinite).
+  (struct Norms (on f64) (off f64) (idle f64))
+
+  ;; Three (n+1)-square homogeneous generators, with n=2 or n=4 physical states and cached norms.
+  (struct Circuit (on f64-vec) (off f64-vec) (idle f64-vec) (n i64) (kind sym) (parts Parts) (norms Norms))
+
+  ;; Matrix exponential minus identity and its integral divided by interval duration.
+  (struct Flow (e f64-vec) (avg f64-vec))
+
+  ;; A solved switching cycle before voltage accounting and waveform inspection.
+  (struct Cycle (x f64-vec) (y f64-vec) (z f64-vec) (last f64-vec) (on Flow) (off Flow) (idle Flow) (q f64) (mode sym))
+
+  ;; Metric, current tolerance, and cached generator max-norm for the passive diode-off-interval certificate.
+  (struct DiodeCheck (matrix f64-vec) (weights f64-vec) (n i64) (covector f64) (tolerance f64) (mnorm f64))
+
+  ;; Purely internal compact set of three small-ripple operating parameters.
+  (struct Gain (k f64) (crit f64) (m f64) (q f64) (mode sym))
+
+  ;; Reads the vin coefficient from the certified drive component group.
+  (def- parts-vin ((p Parts)) -> f64 (let ((v (driveparts-vin (parts-drive p)))) v))
+
+  ;; Reads the duty coefficient from the certified drive component group.
+  (def- parts-duty ((p Parts)) -> f64 (let ((v (driveparts-duty (parts-drive p)))) v))
+
+  ;; Reads the l1 coefficient from the certified drive component group.
+  (def- parts-l1 ((p Parts)) -> f64 (let ((v (driveparts-l1 (parts-drive p)))) v))
+
+  ;; Reads the c coefficient from the certified drive component group.
+  (def- parts-c ((p Parts)) -> f64 (let ((v (driveparts-c (parts-drive p)))) v))
+
+  ;; Reads the load coefficient from the certified drive component group.
+  (def- parts-load ((p Parts)) -> f64 (let ((v (driveparts-load (parts-drive p)))) v))
+
+  ;; Reads the fs coefficient from the certified drive component group.
+  (def- parts-fs ((p Parts)) -> f64 (let ((v (driveparts-fs (parts-drive p)))) v))
+
+  ;; Reads the l2 coefficient from the certified other component group.
+  (def- parts-l2 ((p Parts)) -> f64 (let ((v (otherparts-l2 (parts-other p)))) v))
+
+  ;; Reads the c1 coefficient from the certified other component group.
+  (def- parts-c1 ((p Parts)) -> f64 (let ((v (otherparts-c1 (parts-other p)))) v))
+
+  ;; Reads the rl coefficient from the certified other component group.
+  (def- parts-rl ((p Parts)) -> f64 (let ((v (otherparts-rl (parts-other p)))) v))
+
+  ;; Reads the ron coefficient from the certified other component group.
+  (def- parts-ron ((p Parts)) -> f64 (let ((v (otherparts-ron (parts-other p)))) v))
+
+  ;; Reads the vd coefficient from the certified other component group.
+  (def- parts-vd ((p Parts)) -> f64 (let ((v (otherparts-vd (parts-other p)))) v))
+
+  ;; Reads the rc coefficient from the certified other component group.
+  (def- parts-rc ((p Parts)) -> f64 (let ((v (otherparts-rc (parts-other p)))) v))
+
+  ;; Checks IEEE finiteness on unboxed numeric lanes.
+  (defmacro finite (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Keeps small dense matrix coordinate calculations local to the kernels.
+  (defmacro vr (x i) `(f64-vec-ref ,x ,i))
+
+  ;; Loads one row-major square coefficient.
+  (defmacro mr (a n i j) `(vr ,a (fx+ (fx* ,i ,n) ,j)))
+
+  ;; Makes a fixed-size packed f64-vec directly in place without an intermediate boxed list.
+  (defmacro packed (&rest xs)
+    (let ((build (lambda (self rest i acc)
+                   (if (null rest) acc
+                     (self self (cdr rest) (fx+ i 1) `(f64-vec-set ,acc ,i ,(car rest)))))))
+      (build build xs 0 `(f64-vec-make ,(len xs) 0.0))))
+
+  ;; Squares a scalar without duplicating its computation.
+  (defmacro sq (x) `(let ((x# ,x)) (f64* x# x#)))
+
+  ;; Returns the larger finite/non-NaN bound.
+  (def- max-f ((a f64) (b f64)) -> f64 (if (f64> a b) (f64+ a 0.0) (f64+ b 0.0)))
+
+  ;; Absolute value for residuals and partial pivoting.
+  (def- abs-f ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) (f64+ a 0.0)))
+
+  ;; Marks a failed internal numerical kernel without a floating sentinel in any public result.
+  (def- empty () -> f64-vec (f64-vec-make 0 0.0))
+
+  ;; Strictly positive passive component scale or operating point.
+  (def- pos? ((x f64)) -> bool (and (finite x) (f64> x 0.0)))
+
+  ;; Loss components may be zero for the ideal limit.
+  (def- nonneg? ((x f64)) -> bool (and (finite x) (not (f64< x 0.0))))
+
+  ;; Restricts topology tags to exactly the supported diode converters.
+  (def- topology? ((x sym)) -> bool (or (eq x 'buck) (eq x 'boost) (eq x 'buck-boost) (eq x 'sepic)))
+
+  ;; Validates all raw parameter lanes in one pass without nested helper calls.
+  (def- parts? ((p Parts)) -> bool
+    (let ((d (parts-drive p)) (o (parts-other p)))
+      (let ((vin (driveparts-vin d)) (duty (driveparts-duty d)) (l1 (driveparts-l1 d))
+            (c (driveparts-c d)) (load (driveparts-load d)) (fs (driveparts-fs d))
+            (l2 (otherparts-l2 o)) (c1 (otherparts-c1 o)) (rl (otherparts-rl o))
+            (ron (otherparts-ron o)) (vd (otherparts-vd o)) (rc (otherparts-rc o)))
+        (and (finite vin) (f64> vin 0.0) (finite duty) (f64> duty 0.0) (f64< duty 1.0)
+          (finite l1) (f64> l1 0.0) (finite l2) (f64> l2 0.0) (finite c1) (f64> c1 0.0)
+          (finite c) (f64> c 0.0) (finite load) (f64> load 0.0) (finite fs) (f64> fs 0.0)
+          (finite rl) (not (f64< rl 0.0)) (finite ron) (not (f64< ron 0.0))
+          (finite vd) (not (f64< vd 0.0)) (finite rc) (not (f64< rc 0.0))))))
+
+  ;; L2 and C1 are the SEPIC second inductor and transfer capacitor; otherwise they are unused positive scales.
+  (def pelec-dcdc ((kind sym) (vin f64) (d f64) (l1 f64) (l2 f64) (c1 f64) (c f64) (load f64) (fs f64)
+                  (rl f64) (ron f64) (vd f64) (rc f64)) -> (r/Result PelecConverter str)
+    (let ((p (make-parts (make-driveparts vin d l1 c load fs) (make-otherparts l2 c1 rl ron vd rc))))
+      (if (and (topology? kind) (parts? p)) (r/Ok (make-pelecconverter kind p)) (r/Err "pelec: invalid converter parameters"))))
+
+  ;; Restores a nominal type only after independently checking its representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Rejects forged boxed carriers and raw float layouts before any typed accessor is used.
+  (def- (converter a) ((x a)) -> (r/Result PelecConverter str)
+    (if (and (vecp x) (fx= (len x) 3) (pelecconverter-p x))
+      (let ((kind (at x 1)) (raw (at x 2)))
+        (if (and (symbolp kind) (vecp raw) (fx= (len raw) 3) (parts-p raw)
+                 (driveparts-p (at raw 1)) (otherparts-p (at raw 2)))
+          (let (((c PelecConverter) (narrow x)))
+            (if (topology? (pelecconverter-kind c))
+              (if (parts? (pelecconverter-parts c)) (r/Ok c) (r/Err "pelec: invalid component fields"))
+              (r/Err "pelec: malformed topology or components")))
+          (r/Err "pelec: malformed topology or components")))
+      (r/Err "pelec: malformed converter")))
+
+  ;; Magnitude-to-terminal polarity conversion.
+  (def- polarity ((kind sym)) -> f64 (if (eq kind 'buck-boost) -1.0 1.0))
+
+  ;; Uses the parallel inductance for the SEPIC diode current ramp.
+  (def- effective-l ((kind sym) (p Parts)) -> f64
+    (let ((a (parts-l1 p)) (b (parts-l2 p)))
+      (cond ((not (eq kind 'sepic)) a) ((f64< a b) (f64/ a (f64+ 1.0 (f64/ a b))))
+        (t (f64/ b (f64+ 1.0 (f64/ b a)))))))
+
+  ;; Textbook small-ripple mode boundary and analytically matched ideal CCM/DCM branches.
+  (def- gain ((kind sym) (p Parts)) -> Gain
+    (let* ((d (parts-duty p)) (q (f64- 1.0 d)) (k (f64* 2.0 (f64* (f64/ (effective-l kind p) (parts-load p)) (parts-fs p))))
+           (crit (case kind ((buck) q) ((boost) (f64* d (sq q))) (t (sq q))))
+           (ccm (not (f64< k crit)))
+           (m (if ccm (case kind ((buck) d) ((boost) (f64/ 1.0 q)) (t (f64/ d q)))
+                (case kind
+                  ((buck) (f64/ 2.0 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64/ (f64* 4.0 k) (sq d)))))))
+                  ((boost) (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64/ (f64* 4.0 (sq d)) k))))))
+                  (t (f64/ d (f64sqrt k))))))
+           (off (if ccm q (case kind ((buck) (f64* d (f64/ (f64- 1.0 m) m)))
+                            ((boost) (f64/ d (f64- m 1.0))) (t (f64/ d m))))))
+      (make-gain k crit m off (if ccm 'ccm 'dcm))))
+
+  ;; Ideal small-ripple capacitor excursion by integrating positive capacitor current on triangular ramps.
+  (def- ideal-steady ((kind sym) (p Parts) (g Gain)) -> (r/Result PelecDc str)
+    (let* ((d (parts-duty p)) (q (gain-q g)) (vin (parts-vin p)) (v (f64* vin (gain-m g)))
+           (load (parts-load p)) (io (f64/ v load)) (power (f64* v io)) (buck (eq kind 'buck))
+           (dv (if buck (f64- vin v) vin)) (den (f64* (parts-l1 p) (parts-fs p)))
+           (di (f64/ (f64* d dv) den)) (ccm (eq (gain-mode g) 'ccm))
+           (idelta (f64/ (f64* d dv) (f64* (effective-l kind p) (parts-fs p))))
+           (ipeak (if ccm (if buck (f64+ io (f64* 0.5 di)) (f64+ (f64/ io q) (f64* 0.5 idelta))) idelta))
+           (rise (max-f 0.0 (f64- ipeak io)))
+           (area (if (and buck ccm) (f64* 0.125 di)
+                   (let ((x (if ccm (max-f 0.0 (f64- (f64- ipeak idelta) io)) 0.0)))
+                     (f64* (if buck (f64+ d q) q) (f64* 0.5 (f64* (f64/ (f64- rise x) idelta) (f64+ rise x)))))))
+           (vc (f64/ area (f64* (parts-c p) (parts-fs p)))))
+      (if (and (pos? (gain-k g)) (pos? v) (finite power) (nonneg? di) (nonneg? vc))
+        (r/Ok (make-pelecdc (gain-mode g) (f64* (polarity kind) v) di vc 1.0 power power 0.0 (gain-k g) (gain-crit g)))
+        (r/Err "pelec: unrepresentable ideal operating point"))))
+
+  ;; Two-state topology matrix; it eliminates the output ESR algebraic voltage exactly.
+  (def- two ((kind sym) (p Parts) (mode sym)) -> f64-vec
+    (let* ((on (eq mode 'on)) (idle (eq mode 'idle)) (buck (eq kind 'buck)) (boost (eq kind 'boost))
+           (deliver (and (not idle) (or buck (not on)))) (load (parts-load p)) (rc (parts-rc p))
+           (z (f64/ load (f64+ load rc))) (re (f64* z rc)) (l (parts-l1 p)) (c (parts-c p))
+           (u (if on (parts-vin p) (f64- (if boost (parts-vin p) 0.0) (parts-vd p))))
+           (res (f64+ (parts-rl p) (f64+ (if on (parts-ron p) 0.0) (if deliver re 0.0)))))
+      (packed (if idle 0.0 (f64/ (f64- 0.0 res) l)) (if deliver (f64/ (f64- 0.0 z) l) 0.0) (if idle 0.0 (f64/ u l))
+        (if deliver (f64/ z c) 0.0) (f64/ (f64/ -1.0 c) (f64+ load rc)) 0.0
+        0.0 0.0 0.0)))
+
+  ;; SEPIC off-state L1 and L2 feed the output together with C1 charging from L1.
+  (def- sepic-off ((p Parts) (z f64) (re f64)) -> f64-vec
+    (let* ((a (parts-l1 p)) (b (parts-l2 p)) (c (parts-c p)) (r (f64+ (parts-rl p) re)) (u (parts-vd p)))
+      (packed (f64/ (f64- 0.0 r) a) (f64/ (f64- 0.0 re) a) (f64/ -1.0 a) (f64/ (f64- 0.0 z) a) (f64/ (f64- (parts-vin p) u) a)
+        (f64/ (f64- 0.0 re) b) (f64/ (f64- 0.0 r) b) 0.0 (f64/ (f64- 0.0 z) b) (f64/ (f64- 0.0 u) b)
+        (f64/ 1.0 (parts-c1 p)) 0.0 0.0 0.0 0.0
+        (f64/ z c) (f64/ z c) 0.0 (f64/ (f64/ -1.0 c) (f64+ (parts-load p) (parts-rc p))) 0.0
+        0.0 0.0 0.0 0.0 0.0)))
+
+  ;; With both semiconductor paths open the SEPIC has an internal L1-C1-L2 circulating loop.
+  (def- sepic-idle ((p Parts)) -> f64-vec
+    (let* ((l (f64+ (parts-l1 p) (parts-l2 p))) (r (f64* 2.0 (parts-rl p))) (v (f64/ (parts-vin p) l)))
+      (packed (f64/ (f64- 0.0 r) l) 0.0 (f64/ -1.0 l) 0.0 v
+        (f64/ r l) 0.0 (f64/ 1.0 l) 0.0 (f64- 0.0 v)
+        (f64/ 1.0 (parts-c1 p)) 0.0 0.0 0.0 0.0
+        0.0 0.0 0.0 (f64/ (f64/ -1.0 (parts-c p)) (f64+ (parts-load p) (parts-rc p))) 0.0
+        0.0 0.0 0.0 0.0 0.0)))
+
+  ;; The SEPIC on-state shorts the switch node through Ron and discharges C1 into L2.
+  (def- sepic-on ((p Parts)) -> f64-vec
+    (let* ((a (parts-l1 p)) (b (parts-l2 p)) (rr (f64- 0.0 (parts-ron p))) (rl (f64- rr (parts-rl p))))
+      (packed (f64/ rl a) (f64/ rr a) 0.0 0.0 (f64/ (parts-vin p) a)
+        (f64/ rr b) (f64/ rl b) (f64/ 1.0 b) 0.0 0.0
+        0.0 (f64/ -1.0 (parts-c1 p)) 0.0 0.0 0.0
+        0.0 0.0 0.0 (f64/ (f64/ -1.0 (parts-c p)) (f64+ (parts-load p) (parts-rc p))) 0.0
+        0.0 0.0 0.0 0.0 0.0)))
+
+  ;; Computes active-row max-norm in one pass, returning NaN if any lane is nonfinite.
+  (def- checked-norm ((a f64-vec) (k i64) (lim i64) (v f64)) -> f64
+    (if (fx>= k lim) (f64+ v 0.0)
+      (let ((x (vr a k)))
+        (if (finite x) (checked-norm a (fx+ k 1) lim (max-f v (abs-f x))) (f64/ 0.0 0.0)))))
+
+  ;; Instantiates all three piecewise-affine circuits and precomputes their validated max-norms once.
+  (def- circuit ((x PelecConverter)) -> Circuit
+    (let* ((p (pelecconverter-parts x)) (k (pelecconverter-kind x)) (r (parts-load p)) (rc (parts-rc p)) (z (f64/ r (f64+ r rc))))
+      (if (eq k 'sepic)
+        (let ((on (sepic-on p)) (off (sepic-off p z (f64* z rc))) (idle (sepic-idle p)))
+          (make-circuit on off idle 4 k p
+            (make-norms (checked-norm on 0 20 0.0) (checked-norm off 0 20 0.0) (checked-norm idle 0 20 0.0))))
+        (let ((on (two k p 'on)) (off (two k p 'off)) (idle (two k p 'idle)))
+          (make-circuit on off idle 2 k p
+            (make-norms (checked-norm on 0 6 0.0) (checked-norm off 0 6 0.0) (checked-norm idle 0 6 0.0)))))))
+
+  ;; Detects nonfinite lanes on both inputs to and results from numeric kernels.
+  (def- finite-vec? ((a f64-vec) (k i64)) -> bool
+    (or (fx>= k (len a)) (and (finite (vr a k)) (finite-vec? a (fx+ k 1)))))
+
+  ;; Maximum element magnitude over the active (n-1) rows; row n-1 is identically zero.
+  (def- max-norm-lim ((a f64-vec) (k i64) (lim i64) (v f64)) -> f64
+    (if (fx>= k lim) (f64+ v 0.0) (max-norm-lim a (fx+ k 1) lim (max-f v (abs-f (vr a k))))))
+
+  ;; Maximum element magnitude across a whole vector.
+  (def- max-norm ((a f64-vec) (k i64) (v f64)) -> f64
+    (max-norm-lim a k (len a) v))
+
+  ;; Register-only 3x3 series accumulation for e alone (8 params total so t0..t5 stay unboxed in XMM0..XMM5).
+  ;; xe holds e[0..5] in lanes 0..5 and x[0..5] in lanes 6..11; tail-calls square3-e directly at k > 12.
+  (def- series3-e ((t0 f64) (t1 f64) (t2 f64) (t3 f64) (t4 f64) (t5 f64) (k i64) (xe !f64-vec)) -> !f64-vec
+    (if (fx> k 12) xe
+      (let* ((s (f64/ 1.0 (f64 k)))
+             (x0 (vr xe 6)) (x1 (vr xe 7)) (x2 (vr xe 8))
+             (x3 (vr xe 9)) (x4 (vr xe 10)) (x5 (vr xe 11))
+             (n0 (f64* s (f64+ (f64* t0 x0) (f64* t1 x3))))
+             (n1 (f64* s (f64+ (f64* t0 x1) (f64* t1 x4))))
+             (n2 (f64* s (f64+ (f64* t0 x2) (f64* t1 x5))))
+             (n3 (f64* s (f64+ (f64* t3 x0) (f64* t4 x3))))
+             (n4 (f64* s (f64+ (f64* t3 x1) (f64* t4 x4))))
+             (n5 (f64* s (f64+ (f64* t3 x2) (f64* t4 x5))))
+             ((e0 !f64-vec) (f64-vec-set xe 0 (f64+ (vr xe 0) n0)))
+             ((e1 !f64-vec) (f64-vec-set e0 1 (f64+ (vr e0 1) n1)))
+             ((e2 !f64-vec) (f64-vec-set e1 2 (f64+ (vr e1 2) n2)))
+             ((e3 !f64-vec) (f64-vec-set e2 3 (f64+ (vr e2 3) n3)))
+             ((e4 !f64-vec) (f64-vec-set e3 4 (f64+ (vr e3 4) n4)))
+             ((e5 !f64-vec) (f64-vec-set e4 5 (f64+ (vr e4 5) n5))))
+        (series3-e n0 n1 n2 n3 n4 n5 (fx+ k 1) e5))))
+
+  ;; Register-only 3x3 expm1 squaring for e alone (all 6 entries stay in XMM0..XMM5 across all steps).
+  (def- square3-e ((e0 f64) (e1 f64) (e2 f64) (e3 f64) (e4 f64) (e5 f64) (k i64)) -> f64-vec
+    (if (fx<= k 0) (packed (f64+ e0 0.0) (f64+ e1 0.0) (f64+ e2 0.0) (f64+ e3 0.0) (f64+ e4 0.0) (f64+ e5 0.0) 0.0 0.0 0.0)
+      (square3-e
+        (f64+ (f64+ e0 (f64+ (f64* e0 e0) (f64* e1 e3))) e0)
+        (f64+ (f64+ e1 (f64+ (f64* e0 e1) (f64* e1 e4))) e1)
+        (f64+ (f64+ e2 (f64+ (f64* e0 e2) (f64* e1 e5))) e2)
+        (f64+ (f64+ e3 (f64+ (f64* e3 e0) (f64* e4 e3))) e3)
+        (f64+ (f64+ e4 (f64+ (f64* e3 e1) (f64* e4 e4))) e4)
+        (f64+ (f64+ e5 (f64+ (f64* e3 e2) (f64* e4 e5))) e5)
+        (fx- k 1))))
+
+  ;; Register-only 3x3 series accumulation for e (0..5), avg (6..11), reading x from 12..17 (8 params total, unboxed).
+  (def- series3-full ((t0 f64) (t1 f64) (t2 f64) (t3 f64) (t4 f64) (t5 f64) (k i64) (xea !f64-vec)) -> !f64-vec
+    (if (fx> k 12) xea
+      (let* ((s (f64/ 1.0 (f64 k))) (w (f64/ 1.0 (f64 (fx+ k 1))))
+             (x0 (vr xea 12)) (x1 (vr xea 13)) (x2 (vr xea 14))
+             (x3 (vr xea 15)) (x4 (vr xea 16)) (x5 (vr xea 17))
+             (n0 (f64* s (f64+ (f64* t0 x0) (f64* t1 x3))))
+             (n1 (f64* s (f64+ (f64* t0 x1) (f64* t1 x4))))
+             (n2 (f64* s (f64+ (f64* t0 x2) (f64* t1 x5))))
+             (n3 (f64* s (f64+ (f64* t3 x0) (f64* t4 x3))))
+             (n4 (f64* s (f64+ (f64* t3 x1) (f64* t4 x4))))
+             (n5 (f64* s (f64+ (f64* t3 x2) (f64* t4 x5))))
+             ((b0 !f64-vec) (f64-vec-set xea 0 (f64+ (vr xea 0) n0)))
+             ((b1 !f64-vec) (f64-vec-set b0 1 (f64+ (vr b0 1) n1)))
+             ((b2 !f64-vec) (f64-vec-set b1 2 (f64+ (vr b1 2) n2)))
+             ((b3 !f64-vec) (f64-vec-set b2 3 (f64+ (vr b2 3) n3)))
+             ((b4 !f64-vec) (f64-vec-set b3 4 (f64+ (vr b3 4) n4)))
+             ((b5 !f64-vec) (f64-vec-set b4 5 (f64+ (vr b4 5) n5)))
+             ((b6 !f64-vec) (f64-vec-set b5 6 (f64+ (vr b5 6) (f64* n0 w))))
+             ((b7 !f64-vec) (f64-vec-set b6 7 (f64+ (vr b6 7) (f64* n1 w))))
+             ((b8 !f64-vec) (f64-vec-set b7 8 (f64+ (vr b7 8) (f64* n2 w))))
+             ((b9 !f64-vec) (f64-vec-set b8 9 (f64+ (vr b8 9) (f64* n3 w))))
+             ((b10 !f64-vec) (f64-vec-set b9 10 (f64+ (vr b9 10) (f64* n4 w))))
+             ((b11 !f64-vec) (f64-vec-set b10 11 (f64+ (vr b10 11) (f64* n5 w)))))
+        (series3-full n0 n1 n2 n3 n4 n5 (fx+ k 1) b11))))
+
+  ;; In-place 3x3 expm1 squaring for both e (0..5) and avg (6..11) with zero allocs per doubling.
+  (def- square3-full ((ea !f64-vec) (k i64)) -> Flow
+    (let ((e0 (vr ea 0)) (e1 (vr ea 1)) (e2 (vr ea 2)) (e3 (vr ea 3)) (e4 (vr ea 4)) (e5 (vr ea 5))
+          (a0 (vr ea 6)) (a1 (vr ea 7)) (a2 (vr ea 8)) (a3 (vr ea 9)) (a4 (vr ea 10)) (a5 (vr ea 11)))
+      (if (fx<= k 0)
+        (make-flow (packed e0 e1 e2 e3 e4 e5 0.0 0.0 0.0) (packed a0 a1 a2 a3 a4 a5 0.0 0.0 0.0))
+        (let* (((b0 !f64-vec) (f64-vec-set ea 0 (f64+ (f64+ e0 (f64+ (f64* e0 e0) (f64* e1 e3))) e0)))
+               ((b1 !f64-vec) (f64-vec-set b0 1 (f64+ (f64+ e1 (f64+ (f64* e0 e1) (f64* e1 e4))) e1)))
+               ((b2 !f64-vec) (f64-vec-set b1 2 (f64+ (f64+ e2 (f64+ (f64* e0 e2) (f64* e1 e5))) e2)))
+               ((b3 !f64-vec) (f64-vec-set b2 3 (f64+ (f64+ e3 (f64+ (f64* e3 e0) (f64* e4 e3))) e3)))
+               ((b4 !f64-vec) (f64-vec-set b3 4 (f64+ (f64+ e4 (f64+ (f64* e3 e1) (f64* e4 e4))) e4)))
+               ((b5 !f64-vec) (f64-vec-set b4 5 (f64+ (f64+ e5 (f64+ (f64* e3 e2) (f64* e4 e5))) e5)))
+               ((b6 !f64-vec) (f64-vec-set b5 6 (f64+ (f64+ a0 (f64* 0.5 (f64+ (f64* a0 e0) (f64* a1 e3)))) (f64* e0 0.5))))
+               ((b7 !f64-vec) (f64-vec-set b6 7 (f64+ (f64+ a1 (f64* 0.5 (f64+ (f64* a0 e1) (f64* a1 e4)))) (f64* e1 0.5))))
+               ((b8 !f64-vec) (f64-vec-set b7 8 (f64+ (f64+ a2 (f64* 0.5 (f64+ (f64* a0 e2) (f64* a1 e5)))) (f64* e2 0.5))))
+               ((b9 !f64-vec) (f64-vec-set b8 9 (f64+ (f64+ a3 (f64* 0.5 (f64+ (f64* a3 e0) (f64* a4 e3)))) (f64* e3 0.5))))
+               ((b10 !f64-vec) (f64-vec-set b9 10 (f64+ (f64+ a4 (f64* 0.5 (f64+ (f64* a3 e1) (f64* a4 e4)))) (f64* e4 0.5))))
+               ((b11 !f64-vec) (f64-vec-set b10 11 (f64+ (f64+ a5 (f64* 0.5 (f64+ (f64* a3 e2) (f64* a4 e5)))) (f64* e5 0.5)))))
+          (square3-full b11 (fx- k 1))))))
+
+  ;; Inline 4-term inner product using preloaded row entries a0..a3 (5x fewer loads of a per row).
+  (defmacro dot5r (a0 a1 a2 a3 b j)
+    `(f64+ (f64+ (f64+ (f64* ,a0 (vr ,b ,j)) (f64* ,a1 (vr ,b (fx+ 5 ,j))))
+                 (f64* ,a2 (vr ,b (fx+ 10 ,j))))
+           (f64* ,a3 (vr ,b (fx+ 15 ,j)))))
+
+  ;; Preloaded-row 5x5 Taylor step for e alone: writes nt into dst and adds nt into e (40..59) in one pass.
+  (def- mm5-step-e ((x &f64-vec) (s f64) (src i64) (dst i64) (i i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i 4) buf
+      (let* ((r (fx* i 5)) (rs (fx+ src r)) (rd (fx+ dst r)) (re (fx+ 40 r))
+             (a0 (vr buf rs)) (a1 (vr buf (fx+ rs 1))) (a2 (vr buf (fx+ rs 2))) (a3 (vr buf (fx+ rs 3)))
+             (v0 (f64* s (dot5r a0 a1 a2 a3 x 0))) (v1 (f64* s (dot5r a0 a1 a2 a3 x 1)))
+             (v2 (f64* s (dot5r a0 a1 a2 a3 x 2))) (v3 (f64* s (dot5r a0 a1 a2 a3 x 3)))
+             (v4 (f64* s (dot5r a0 a1 a2 a3 x 4)))
+             ((b0 !f64-vec) (f64-vec-set buf rd v0))
+             ((b1 !f64-vec) (f64-vec-set b0 (fx+ rd 1) v1))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ rd 2) v2))
+             ((b3 !f64-vec) (f64-vec-set b2 (fx+ rd 3) v3))
+             ((b4 !f64-vec) (f64-vec-set b3 (fx+ rd 4) v4))
+             ((b5 !f64-vec) (f64-vec-set b4 re (f64+ (vr b4 re) v0)))
+             ((b6 !f64-vec) (f64-vec-set b5 (fx+ re 1) (f64+ (vr b5 (fx+ re 1)) v1)))
+             ((b7 !f64-vec) (f64-vec-set b6 (fx+ re 2) (f64+ (vr b6 (fx+ re 2)) v2)))
+             ((b8 !f64-vec) (f64-vec-set b7 (fx+ re 3) (f64+ (vr b7 (fx+ re 3)) v3)))
+             ((b9 !f64-vec) (f64-vec-set b8 (fx+ re 4) (f64+ (vr b8 (fx+ re 4)) v4))))
+        (mm5-step-e x s src dst (fx+ i 1) b9))))
+
+  ;; Preloaded-row 5x5 Taylor step for e (40..59) and avg (60..79) in one pass.
+  (def- mm5-step-full ((x &f64-vec) (s f64) (w f64) (src i64) (dst i64) (i i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i 4) buf
+      (let* ((r (fx* i 5)) (rs (fx+ src r)) (rd (fx+ dst r)) (re (fx+ 40 r)) (ra (fx+ 60 r))
+             (a0 (vr buf rs)) (a1 (vr buf (fx+ rs 1))) (a2 (vr buf (fx+ rs 2))) (a3 (vr buf (fx+ rs 3)))
+             (v0 (f64* s (dot5r a0 a1 a2 a3 x 0))) (v1 (f64* s (dot5r a0 a1 a2 a3 x 1)))
+             (v2 (f64* s (dot5r a0 a1 a2 a3 x 2))) (v3 (f64* s (dot5r a0 a1 a2 a3 x 3)))
+             (v4 (f64* s (dot5r a0 a1 a2 a3 x 4)))
+             ((b0 !f64-vec) (f64-vec-set buf rd v0))
+             ((b1 !f64-vec) (f64-vec-set b0 (fx+ rd 1) v1))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ rd 2) v2))
+             ((b3 !f64-vec) (f64-vec-set b2 (fx+ rd 3) v3))
+             ((b4 !f64-vec) (f64-vec-set b3 (fx+ rd 4) v4))
+             ((b5 !f64-vec) (f64-vec-set b4 re (f64+ (vr b4 re) v0)))
+             ((b6 !f64-vec) (f64-vec-set b5 (fx+ re 1) (f64+ (vr b5 (fx+ re 1)) v1)))
+             ((b7 !f64-vec) (f64-vec-set b6 (fx+ re 2) (f64+ (vr b6 (fx+ re 2)) v2)))
+             ((b8 !f64-vec) (f64-vec-set b7 (fx+ re 3) (f64+ (vr b7 (fx+ re 3)) v3)))
+             ((b9 !f64-vec) (f64-vec-set b8 (fx+ re 4) (f64+ (vr b8 (fx+ re 4)) v4)))
+             ((c0 !f64-vec) (f64-vec-set b9 ra (f64+ (vr b9 ra) (f64* v0 w))))
+             ((c1 !f64-vec) (f64-vec-set c0 (fx+ ra 1) (f64+ (vr c0 (fx+ ra 1)) (f64* v1 w))))
+             ((c2 !f64-vec) (f64-vec-set c1 (fx+ ra 2) (f64+ (vr c1 (fx+ ra 2)) (f64* v2 w))))
+             ((c3 !f64-vec) (f64-vec-set c2 (fx+ ra 3) (f64+ (vr c2 (fx+ ra 3)) (f64* v3 w))))
+             ((c4 !f64-vec) (f64-vec-set c3 (fx+ ra 4) (f64+ (vr c3 (fx+ ra 4)) (f64* v4 w)))))
+        (mm5-step-full x s w src dst (fx+ i 1) c4))))
+
+  ;; Computes out = (c + s*(a*b)) + d across all four active rows with preloaded row entries a0..a3.
+  (def- mm5-add2 ((a &f64-vec) (b &f64-vec) (c &f64-vec) (d &f64-vec) (s f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i 4) out
+      (let* ((r (fx* i 5))
+             (a0 (vr a r)) (a1 (vr a (fx+ r 1))) (a2 (vr a (fx+ r 2))) (a3 (vr a (fx+ r 3)))
+             ((o0 !f64-vec) (f64-vec-set out r (f64+ (f64+ (vr c r) (f64* s (dot5r a0 a1 a2 a3 b 0))) (vr d r))))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ r 1) (f64+ (f64+ (vr c (fx+ r 1)) (f64* s (dot5r a0 a1 a2 a3 b 1))) (vr d (fx+ r 1)))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ r 2) (f64+ (f64+ (vr c (fx+ r 2)) (f64* s (dot5r a0 a1 a2 a3 b 2))) (vr d (fx+ r 2)))))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ r 3) (f64+ (f64+ (vr c (fx+ r 3)) (f64* s (dot5r a0 a1 a2 a3 b 3))) (vr d (fx+ r 3)))))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ r 4) (f64+ (f64+ (vr c (fx+ r 4)) (f64* s (dot5r a0 a1 a2 a3 b 4))) (vr d (fx+ r 4))))))
+        (mm5-add2 a b c d s (fx+ i 1) o4))))
+
+  ;; Computes out = (a + 0.5*(a*e)) + 0.5*e across all four active rows with preloaded row entries a0..a3.
+  (def- mm5-avg-step ((a &f64-vec) (e &f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i 4) out
+      (let* ((r (fx* i 5))
+             (a0 (vr a r)) (a1 (vr a (fx+ r 1))) (a2 (vr a (fx+ r 2))) (a3 (vr a (fx+ r 3)))
+             ((o0 !f64-vec) (f64-vec-set out r (f64+ (f64+ a0 (f64* 0.5 (dot5r a0 a1 a2 a3 e 0))) (f64* (vr e r) 0.5))))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ r 1) (f64+ (f64+ a1 (f64* 0.5 (dot5r a0 a1 a2 a3 e 1))) (f64* (vr e (fx+ r 1)) 0.5))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ r 2) (f64+ (f64+ a2 (f64* 0.5 (dot5r a0 a1 a2 a3 e 2))) (f64* (vr e (fx+ r 2)) 0.5))))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ r 3) (f64+ (f64+ a3 (f64* 0.5 (dot5r a0 a1 a2 a3 e 3))) (f64* (vr e (fx+ r 3)) 0.5))))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ r 4) (f64+ (f64+ (vr a (fx+ r 4)) (f64* 0.5 (dot5r a0 a1 a2 a3 e 4))) (f64* (vr e (fx+ r 4)) 0.5)))))
+        (mm5-avg-step a e (fx+ i 1) o4))))
+
+  ;; Copies 20 active entries from buf[off..off+19] into a 25-element output vector.
+  (def- copy20-from ((src &f64-vec) (off i64) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i 20) dst (copy20-from src off (fx+ i 1) (f64-vec-set dst i (vr src (fx+ off i))))))
+
+  ;; Initializes buf[0..19] = m*h (t0) and buf[40..59] = m*h (e) and buf[60..79] = 0.5*m*h (avg) in one pass.
+  (def- init5-buf ((m f64-vec) (h f64) (full bool) (i i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i 20) buf
+      (let* ((v (f64* (vr m i) h))
+             ((b1 !f64-vec) (f64-vec-set buf i v))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ 40 i) v)))
+        (init5-buf m h full (fx+ i 1) (if full (f64-vec-set b2 (fx+ 60 i) (f64* v 0.5)) b2)))))
+
+  ;; Writes scale*src into dst across the 20 active lanes of a 5x5 homogeneous matrix.
+  (def- scale20-into ((src f64-vec) (s f64) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i 20) dst (scale20-into src s (fx+ i 1) (f64-vec-set dst i (f64* (vr src i) s)))))
+
+  ;; Zero-allocation 5x5 expm1 squaring for e alone, ping-ponging e and tmp in place.
+  (def- square5-e ((e !f64-vec) (tmp !f64-vec) (k i64)) -> f64-vec
+    (if (fx<= k 0) e
+      (let (((ne !f64-vec) (mm5-add2 e e e e 1.0 0 tmp)))
+        (square5-e ne e (fx- k 1)))))
+
+  ;; Zero-allocation 5x5 expm1 squaring for both e and avg, ping-ponging buffers in place.
+  (def- square5-full ((e !f64-vec) (avg !f64-vec) (ne !f64-vec) (na !f64-vec) (k i64)) -> Flow
+    (if (fx<= k 0) (make-flow e avg)
+      (let* (((e2 !f64-vec) (mm5-add2 e e e e 1.0 0 ne))
+             ((a2 !f64-vec) (mm5-avg-step avg e 0 na)))
+        (square5-full e2 a2 e avg (fx- k 1)))))
+
+  ;; Zero-allocation 5x5 Taylor series for e alone using one 60-slot workspace buf, then squares s times.
+  (def- series5-e ((x f64-vec) (src i64) (dst i64) (k i64) (s i64) (buf !f64-vec)) -> f64-vec
+    (if (fx> k 12)
+      (let (((e0 !f64-vec) (copy20-from buf 40 0 (f64-vec-make 25 0.0))))
+        (if (fx<= s 0) e0 (square5-e e0 (f64-vec-make 25 0.0) s)))
+      (let (((b1 !f64-vec) (mm5-step-e x (f64/ 1.0 (f64 k)) src dst 0 buf)))
+        (series5-e x dst src (fx+ k 1) s b1))))
+
+  ;; Zero-allocation 5x5 Taylor series for e and avg using one 80-slot workspace buf, then squares s times.
+  (def- series5-full ((x f64-vec) (src i64) (dst i64) (k i64) (s i64) (buf !f64-vec)) -> Flow
+    (if (fx> k 12)
+      (let (((e0 !f64-vec) (copy20-from buf 40 0 (f64-vec-make 25 0.0)))
+            ((a0 !f64-vec) (copy20-from buf 60 0 (f64-vec-make 25 0.0))))
+        (if (fx<= s 0) (make-flow e0 a0)
+          (square5-full e0 a0 (f64-vec-make 25 0.0) (f64-vec-make 25 0.0) s)))
+      (let (((b1 !f64-vec) (mm5-step-full x (f64/ 1.0 (f64 k)) (f64/ 1.0 (f64 (fx+ k 1))) src dst 0 buf)))
+        (series5-full x dst src (fx+ k 1) s b1))))
+
+  ;; Scales a 3x3 homogeneous generator into the Taylor ball and computes only the transition increment e.
+  (def- flow3-e-core ((m f64-vec) (h f64) (norm f64) (s i64)) -> f64-vec
+    (cond ((not (finite norm)) (empty))
+      ((f64< norm 0.125)
+       (let* ((x0 (f64* (vr m 0) h)) (x1 (f64* (vr m 1) h)) (x2 (f64* (vr m 2) h))
+              (x3 (f64* (vr m 3) h)) (x4 (f64* (vr m 4) h)) (x5 (f64* (vr m 5) h))
+              ((eb !f64-vec) (series3-e x0 x1 x2 x3 x4 x5 2 (packed x0 x1 x2 x3 x4 x5 x0 x1 x2 x3 x4 x5))))
+         (square3-e (vr eb 0) (vr eb 1) (vr eb 2) (vr eb 3) (vr eb 4) (vr eb 5) s)))
+      ((fx= s 36) (empty))
+      (t (flow3-e-core m (f64* h 0.5) (f64* norm 0.5) (fx+ s 1)))))
+
+  ;; Scales a 3x3 homogeneous generator into the Taylor ball and computes both e and its time-average avg.
+  (def- flow3-full-core ((m f64-vec) (h f64) (norm f64) (s i64)) -> Flow
+    (cond ((not (finite norm)) (make-flow (empty) (empty)))
+      ((f64< norm 0.125)
+       (let* ((x0 (f64* (vr m 0) h)) (x1 (f64* (vr m 1) h)) (x2 (f64* (vr m 2) h))
+              (x3 (f64* (vr m 3) h)) (x4 (f64* (vr m 4) h)) (x5 (f64* (vr m 5) h))
+              ((ea !f64-vec) (series3-full x0 x1 x2 x3 x4 x5 2
+                               (packed x0 x1 x2 x3 x4 x5 (f64* x0 0.5) (f64* x1 0.5) (f64* x2 0.5)
+                                       (f64* x3 0.5) (f64* x4 0.5) (f64* x5 0.5) x0 x1 x2 x3 x4 x5))))
+         (square3-full ea s)))
+      ((fx= s 36) (make-flow (empty) (empty)))
+      (t (flow3-full-core m (f64* h 0.5) (f64* norm 0.5) (fx+ s 1)))))
+
+  ;; Scales a 5x5 homogeneous generator into the Taylor ball and computes only the transition increment e.
+  (def- flow5-e-core ((m f64-vec) (h f64) (norm f64) (s i64)) -> f64-vec
+    (cond ((not (finite norm)) (empty))
+      ((f64< norm 0.125)
+       (let ((x (scale20-into m h 0 (f64-vec-make 20 0.0)))
+             ((buf !f64-vec) (init5-buf m h nil 0 (f64-vec-make 60 0.0))))
+         (series5-e x 0 20 2 s buf)))
+      ((fx= s 36) (empty))
+      (t (flow5-e-core m (f64* h 0.5) (f64* norm 0.5) (fx+ s 1)))))
+
+  ;; Scales a 5x5 homogeneous generator into the Taylor ball and computes both e and its time-average avg.
+  (def- flow5-full-core ((m f64-vec) (h f64) (norm f64) (s i64)) -> Flow
+    (cond ((not (finite norm)) (make-flow (empty) (empty)))
+      ((f64< norm 0.125)
+       (let ((x (scale20-into m h 0 (f64-vec-make 20 0.0)))
+             ((buf !f64-vec) (init5-buf m h t 0 (f64-vec-make 80 0.0))))
+         (series5-full x 0 20 2 s buf)))
+      ((fx= s 36) (make-flow (empty) (empty)))
+      (t (flow5-full-core m (f64* h 0.5) (f64* norm 0.5) (fx+ s 1)))))
+
+  ;; Calculates only the transition increment e using a pre-validated max-norm (NaN signals nonfinite m).
+  (def- flow-e-only ((m f64-vec) (mnorm f64) (h f64) (n i64)) -> f64-vec
+    (cond ((not (and (nonneg? h) (finite mnorm))) (empty))
+      ((f64= h 0.0) (f64-vec-make (fx* n n) 0.0))
+      ((fx= n 3) (flow3-e-core m h (f64* 3.0 (f64* h mnorm)) 0))
+      (t (flow5-e-core m h (f64* 5.0 (f64* h mnorm)) 0))))
+
+  ;; Calculates the exact affine state transition and its time-average using a pre-validated max-norm.
+  (def- flow ((m f64-vec) (mnorm f64) (h f64) (n i64)) -> Flow
+    (cond ((not (and (nonneg? h) (finite mnorm))) (make-flow (empty) (empty)))
+      ((f64= h 0.0) (let ((z (f64-vec-make (fx* n n) 0.0))) (make-flow z z)))
+      ((fx= n 3) (flow3-full-core m h (f64* 3.0 (f64* h mnorm)) 0))
+      (t (flow5-full-core m h (f64* 5.0 (f64* h mnorm)) 0))))
+
+  ;; Affine evaluation x + increment*[x;1] from a full-size homogeneous matrix.
+  (def- row-act ((a f64-vec) (x f64-vec) (n i64) (i i64) (j i64) (acc f64)) -> f64
+    (if (fx>= j (fx- n 1)) (f64+ acc (mr a n i j))
+      (row-act a x n i (fx+ j 1) (f64+ acc (f64* (mr a n i j) (vr x j))))))
+
+  ;; Evaluates the affine map for each physical state, and optionally adds the identity.
+  (def- apply-m ((a f64-vec) (x f64-vec) (n i64) (identity bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i (fx- n 1)) out
+      (apply-m a x n identity (fx+ i 1)
+        (f64-vec-set out i (row-act a x n i 0 (if identity (vr x i) 0.0))))))
+
+  ;; Applies the physical part of an affine map with direct unrolled fast paths for n=3 and n=5.
+  (def- advance ((a f64-vec) (x f64-vec) (n i64)) -> f64-vec
+    (if (fx= n 3)
+      (let ((x0 (vr x 0)) (x1 (vr x 1)))
+        (packed (f64+ (f64+ (f64+ x0 (f64* (vr a 0) x0)) (f64* (vr a 1) x1)) (vr a 2))
+                (f64+ (f64+ (f64+ x1 (f64* (vr a 3) x0)) (f64* (vr a 4) x1)) (vr a 5))))
+      (apply-m a x n t 0 (f64-vec-make (fx- n 1) 0.0))))
+
+  ;; Direct register-only partial-pivoted 2x2 affine solve matching solve-core bit-for-bit.
+  (def- solve2 ((a00 f64) (a01 f64) (a02 f64) (a10 f64) (a11 f64) (a12 f64)) -> f64-vec
+    (let* ((sw (f64> (abs-f a10) (abs-f a00)))
+           (r00 (if sw a10 a00)) (r01 (if sw a11 a01)) (r02 (if sw a12 a02))
+           (r10 (if sw a00 a10)) (r11 (if sw a01 a11)) (r12 (if sw a02 a12)))
+      (if (not (and (finite r00) (not (f64= r00 0.0)))) (empty)
+        (let* ((f (f64/ r10 r00)) (u11 (f64- r11 (f64* f r01))) (u12 (f64- r12 (f64* f r02))))
+          (if (not (and (finite u11) (not (f64= u11 0.0)))) (empty)
+            (let* ((x1 (f64/ (f64- 0.0 u12) u11)) (x0 (f64/ (f64- (f64- 0.0 r02) (f64* r01 x1)) r00)))
+              (if (and (finite x0) (finite x1)) (packed x0 x1) (empty))))))))
+
+  ;; Copies the first len lanes of src into a freshly allocated mutable vector.
+  (def- copy-vec ((src f64-vec) (i i64) (lim i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i lim) dst (copy-vec src (fx+ i 1) lim (f64-vec-set dst i (vr src i)))))
+
+  ;; Partial pivot in an augmented row-major system with (w-1) unknowns.
+  (def- pivot ((a &f64-vec) (w i64) (j i64) (i i64) (p i64)) -> i64
+    (if (fx>= i (fx- w 1)) p
+      (pivot a w j (fx+ i 1) (if (f64> (abs-f (mr a w i j)) (abs-f (mr a w p j))) i p))))
+
+  ;; Swaps rows r1 and r2 in place across columns c..w-1.
+  (def- swap-rows ((a !f64-vec) (w i64) (r1 i64) (r2 i64) (c i64)) -> !f64-vec
+    (if (fx>= c w) a
+      (let* ((i1 (fx+ (fx* r1 w) c)) (i2 (fx+ (fx* r2 w) c)) (v1 (vr a i1)) (v2 (vr a i2))
+             ((a1 !f64-vec) (f64-vec-set a i1 v2)))
+        (swap-rows (f64-vec-set a1 i2 v1) w r1 r2 (fx+ c 1)))))
+
+  ;; Eliminates column j from row i across columns c..w-1 using a precomputed row multiplier f.
+  (def- elim-cols ((a !f64-vec) (w i64) (ri i64) (rj i64) (f f64) (c i64)) -> !f64-vec
+    (if (fx>= c w) a
+      (let ((idx (fx+ ri c)) (pidx (fx+ rj c)))
+        (elim-cols (f64-vec-set a idx (f64- (vr a idx) (f64* f (vr a pidx)))) w ri rj f (fx+ c 1)))))
+
+  ;; Eliminates column j from all rows i > j in place without allocating or using integer division.
+  (def- elim-rows ((a !f64-vec) (w i64) (j i64) (i i64) (piv f64)) -> !f64-vec
+    (if (fx>= i (fx- w 1)) a
+      (let* ((ri (fx* i w)) (rj (fx* j w)) (f (f64/ (vr a (fx+ ri j)) piv))
+             ((a1 !f64-vec) (f64-vec-set a (fx+ ri j) 0.0)))
+        (elim-rows (elim-cols a1 w ri rj f (fx+ j 1)) w j (fx+ i 1) piv))))
+
+  ;; Back-substitutes using the stored affine constant (right-hand side with reversed sign).
+  (def- back-sum ((a &f64-vec) (x &f64-vec) (w i64) (i i64) (j i64) (v f64)) -> f64
+    (if (fx>= j (fx- w 1)) (f64+ v 0.0) (back-sum a x w i (fx+ j 1) (f64- v (f64* (mr a w i j) (vr x j))))))
+
+  ;; Recover the solution of the tiny pivoted system from bottom to top.
+  (def- back ((a &f64-vec) (w i64) (i i64) (x !f64-vec)) -> f64-vec
+    (if (fx< i 0) x
+      (let ((v (back-sum a x w i (fx+ i 1) (f64- 0.0 (mr a w i (fx- w 1))))))
+        (back a w (fx- i 1) (f64-vec-set x i (f64/ v (mr a w i i)))))))
+
+  ;; In-place partial-pivoted Gaussian elimination on a mutable w*(w-1) augmented system.
+  (def- solve-in ((a !f64-vec) (w i64) (j i64)) -> f64-vec
+    (if (fx>= j (fx- w 1))
+      (let ((x (back a w (fx- w 2) (f64-vec-make (fx- w 1) 0.0)))) (if (finite-vec? x 0) x (empty)))
+      (let* ((p (pivot a w j j j)) (v (mr a w p j)))
+        (if (and (finite v) (not (f64= v 0.0)))
+          (let (((a1 !f64-vec) (if (fx= p j) a (swap-rows a w j p 0))))
+            (solve-in (elim-rows a1 w j (fx+ j 1) v) w (fx+ j 1)))
+          (empty)))))
+
+  ;; Returns an empty internal sentinel for a singular or unrepresentable solve.
+  (def- solve-core ((a f64-vec) (w i64) (j i64)) -> f64-vec
+    (if (and (fx= w 3) (fx= j 0))
+      (solve2 (vr a 0) (vr a 1) (vr a 2) (vr a 3) (vr a 4) (vr a 5))
+      (let ((lim (fx* w (fx- w 1))))
+        (solve-in (copy-vec a 0 lim (f64-vec-make lim 0.0)) w j))))
+
+  ;; Replaces row 1 in a 5x5 SEPIC DCM system with the diode-off manifold constraint [1, 1, 0, 0, 0] in place.
+  (def- constrain5-in ((a !f64-vec)) -> !f64-vec
+    (let* (((a1 !f64-vec) (f64-vec-set a 5 1.0)) ((a2 !f64-vec) (f64-vec-set a1 6 1.0))
+           ((a3 !f64-vec) (f64-vec-set a2 7 0.0)) ((a4 !f64-vec) (f64-vec-set a3 8 0.0)))
+      (f64-vec-set a4 9 0.0)))
+
+  ;; Projects a diode-off endpoint onto its algebraic current manifold.
+  (def- project ((x f64-vec) (n i64)) -> f64-vec
+    (if (fx= n 5) (f64-vec-set x 1 (f64- 0.0 (vr x 0))) (f64-vec-set x 0 0.0)))
+
+  ;; Register-only 3x3 closed-cycle fixed-point solve for CCM or DCM without intermediate matrix allocations.
+  (def- close-solve3 ((a f64-vec) (b f64-vec) (e f64-vec) (dcm bool)) -> f64-vec
+    (let* ((a0 (vr a 0)) (a1 (vr a 1)) (a2 (vr a 2)) (a3 (vr a 3)) (a4 (vr a 4)) (a5 (vr a 5))
+           (b0 (vr b 0)) (b1 (vr b 1)) (b2 (vr b 2)) (b3 (vr b 3)) (b4 (vr b 4)) (b5 (vr b 5))
+           (ab0 (f64+ (f64+ a0 (f64+ (f64* b0 a0) (f64* b1 a3))) b0))
+           (ab1 (f64+ (f64+ a1 (f64+ (f64* b0 a1) (f64* b1 a4))) b1))
+           (ab2 (f64+ (f64+ a2 (f64+ (f64* b0 a2) (f64* b1 a5))) b2))
+           (ab3 (f64+ (f64+ a3 (f64+ (f64* b3 a0) (f64* b4 a3))) b3))
+           (ab4 (f64+ (f64+ a4 (f64+ (f64* b3 a1) (f64* b4 a4))) b4))
+           (ab5 (f64+ (f64+ a5 (f64+ (f64* b3 a2) (f64* b4 a5))) b5)))
+      (if (not dcm) (solve2 ab0 ab1 ab2 ab3 ab4 ab5)
+        (let* ((e3 (vr e 3)) (e4 (vr e 4)) (e5 (vr e 5))
+               (all3 (f64+ (f64+ ab3 (f64+ (f64* e3 ab0) (f64* e4 ab3))) e3))
+               (all4 (f64+ (f64+ ab4 (f64+ (f64* e3 ab1) (f64* e4 ab4))) e4))
+               (all5 (f64+ (f64+ ab5 (f64+ (f64* e3 ab2) (f64* e4 ab5))) e5)))
+          (solve2 1.0 0.0 0.0 all3 all4 all5)))))
+
+  ;; In-place 5x5 closed-cycle fixed-point solve for CCM or DCM without integer division.
+  (def- close-solve5 ((a f64-vec) (b f64-vec) (e f64-vec) (dcm bool)) -> f64-vec
+    (let (((ab !f64-vec) (mm5-add2 b a a b 1.0 0 (f64-vec-make 25 0.0))))
+      (if (not dcm) (solve-in ab 5 0)
+        (let (((all !f64-vec) (mm5-add2 e ab ab e 1.0 0 (f64-vec-make 25 0.0))))
+          (solve-in (constrain5-in all) 5 0)))))
+
+  ;; Solves (I-Phi2*Phi1)x=b; DCM trials compute only transition increments and defer avg until convergence.
+  (def- close-cycle ((c Circuit) (on Flow) (q f64) (mode sym)) -> (r/Result Cycle str)
+    (let* ((p (circuit-parts c)) (n (fx+ 1 (circuit-n c))) (fs (parts-fs p)) (dcm (eq mode 'dcm))
+           (nm (circuit-norms c))
+           (z (if dcm (max-f 0.0 (f64- (f64- 1.0 (parts-duty p)) q)) 0.0))
+           (off (if dcm (make-flow (flow-e-only (circuit-off c) (norms-off nm) (f64/ q fs) n) (empty))
+                  (flow (circuit-off c) (norms-off nm) (f64/ q fs) n)))
+           (idle (if dcm (make-flow (flow-e-only (circuit-idle c) (norms-idle nm) (f64/ z fs) n) (empty))
+                   (let ((zv (f64-vec-make (fx* n n) 0.0))) (make-flow zv zv))))
+           (a (flow-e on)) (b (flow-e off)) (e (flow-e idle)))
+      (if (or (fx= (len a) 0) (fx= (len b) 0) (fx= (len e) 0)) (r/Err "pelec: unrepresentable transition")
+        (let ((x (if (fx= n 3) (close-solve3 a b e dcm) (close-solve5 a b e dcm))))
+          (if (fx= (len x) 0) (r/Err "pelec: singular periodic orbit")
+            (let* ((y (advance a x n)) (z0 (advance b y n)) (last (if dcm (advance e (project z0 n) n) z0)))
+              (if (and (finite-vec? y 0) (finite-vec? z0 0) (finite-vec? last 0))
+                (r/Ok (make-cycle x y z0 last on off idle q mode)) (r/Err "pelec: nonfinite periodic orbit"))))))))
+
+  ;; Diode current equals the filter current except in SEPIC, where both inductors contribute.
+  (def- diode ((x f64-vec) (n i64)) -> f64
+    (if (fx= n 4) (f64+ (vr x 0) (vr x 1)) (f64+ (vr x 0) 0.0)))
+
+  ;; Interpolates a signed current bracket and bisects periodically to guarantee progress.
+  (def- event ((c Circuit) (on Flow) (lo f64) (hi f64) (fl f64) (fh f64) (left i64)) -> (r/Result Cycle str)
+    (let* ((mid (f64+ lo (f64* 0.5 (f64- hi lo))))
+           (guess (f64+ lo (f64* (f64- hi lo) (f64/ fl (f64- fl fh)))))
+           (q (if (and (not (fx= (fxmod left 4) 0)) (f64> guess lo) (f64< guess hi)) guess mid)))
+      (match (close-cycle c on q 'dcm)
+        ((r/Err why) (r/Err why))
+        ((r/Ok orbit)
+         (let* ((n (circuit-n c)) (v (diode (cycle-z orbit) n))
+                (tol (f64* 1.5e-15 (max-f 1.0 (abs-f (diode (cycle-y orbit) n))))))
+           (cond ((not (f64> (abs-f v) tol)) (r/Ok orbit))
+             ((or (fx= left 0) (f64= lo q) (f64= hi q)) (r/Err "pelec: unresolved diode event"))
+             ((f64> v 0.0) (event c on q hi v fh (fx- left 1)))
+             (t (event c on lo q fl v (fx- left 1)))))))))
+
+  ;; At the CCM/DCM boundary both solves are allowed the same roundoff in total diode current.
+  (def- diode-tolerance ((x f64-vec) (n i64)) -> f64
+    (f64* 8.0e-15 (max-f 1.0 (f64+ (abs-f (vr x 0)) (if (fx= n 4) (abs-f (vr x 1)) 0.0)))))
+
+  ;; Confirms the independently projected DCM orbit has a bracketed diode turn-off.
+  (def- dcm-orbit ((c Circuit) (on Flow) (q f64)) -> (r/Result Cycle str)
+    (match (close-cycle c on 0.0 'dcm)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l)
+       (match (close-cycle c on q 'dcm)
+         ((r/Err e) (r/Err e))
+         ((r/Ok h)
+          (let* ((n (circuit-n c)) (fl (diode (cycle-z l) n)) (fh (diode (cycle-z h) n)))
+            (cond ((not (and (pos? fl) (finite fh))) (r/Err "pelec: diode event not bracketed"))
+              ((f64< fh 0.0) (event c on 0.0 q fl fh 64))
+              ((not (f64> fh (diode-tolerance (cycle-y h) n))) (r/Ok h))
+              (t (r/Err "pelec: diode event not bracketed")))))))))
+
+  ;; Selects the candidate regime using both formulations near their common boundary.
+  (def- candidate-orbit ((c Circuit)) -> (r/Result Cycle str)
+    (let* ((p (circuit-parts c)) (d (parts-duty p)) (q (f64- 1.0 d))
+           (on (flow (circuit-on c) (norms-on (circuit-norms c)) (f64/ d (parts-fs p)) (fx+ 1 (circuit-n c)))))
+      (match (close-cycle c on q 'ccm)
+        ((r/Err why) (r/Err why))
+        ((r/Ok s)
+         (let* ((n (circuit-n c)) (stop (diode (cycle-z s) n)) (tol (diode-tolerance (cycle-y s) n)))
+           (cond ((not (finite stop)) (r/Err "pelec: unrepresentable diode current"))
+             ((not (f64< stop (f64- 0.0 tol))) (r/Ok s))
+             (t (dcm-orbit c on q))))))))
+
+  ;; Maps the linearized OFF system to stored-energy coordinates sqrt(L)*i and sqrt(C)*v.
+  (def- energy-weights ((c Circuit)) -> f64-vec
+    (let ((p (circuit-parts c)))
+      (if (fx= (circuit-n c) 2) (packed (f64sqrt (parts-l1 p)) (f64sqrt (parts-c p)))
+        (packed (f64sqrt (parts-l1 p)) (f64sqrt (parts-l2 p)) (f64sqrt (parts-c1 p)) (f64sqrt (parts-c p))))))
+
+  ;; Computes ||g A W^-1||_2, where g selects diode current and A excludes the affine source column.
+  (def- diode-covector ((a f64-vec) (w f64-vec) (n i64) (i i64) (sum f64)) -> f64
+    (if (fx= i (fx- n 1)) (f64sqrt sum)
+      (let ((v (f64+ (mr a n 0 i) (if (fx= n 5) (mr a n 1 i) 0.0))))
+        (diode-covector a w n (fx+ i 1) (f64+ sum (sq (f64/ v (vr w i))))))))
+
+  ;; Bounds the diode curvature using the stored-energy norm of the initial state derivative.
+  (def- derivative-energy ((d DiodeCheck) (x f64-vec) (i i64) (sum f64)) -> f64
+    (if (fx= i (fx- (diodecheck-n d) 1)) (f64sqrt sum)
+      (let ((v (row-act (diodecheck-matrix d) x (diodecheck-n d) i 0 0.0)))
+        (derivative-energy d x (fx+ i 1) (f64+ sum (sq (f64* v (vr (diodecheck-weights d) i))))))))
+
+  ;; Passive A contracts ||W*x'||_2: slope variation is bounded by M*h and chord error by M*h^2/8.
+  (def- diode-panel? ((d DiodeCheck) (x f64-vec) (h f64) (floor f64)) -> bool
+    (let* ((n (diodecheck-n d)) (a (diodecheck-matrix d))
+           (v (f64+ (row-act a x n 0 0 0.0) (if (fx= n 5) (row-act a x n 1 0 0.0) 0.0)))
+           (rate (f64* 1.000000000000016 (f64* (diodecheck-covector d) (f64* (derivative-energy d x 0 0.0) h))))
+           (err (f64* (f64* 0.125 h) rate)))
+      (and (finite v) (finite rate) (finite err)
+        (or (f64> (abs-f v) rate) (not (f64< floor err))))))
+
+  ;; Certifies a continuous interval or bisects it; uses flow-e-only since avg is unused here.
+  (def- diode-interval ((d DiodeCheck) (x f64-vec) (y f64-vec) (h f64) (depth i64) (fuel i64)) -> (values bool i64)
+    (let* ((n (diodecheck-n d)) (a (diode x (fx- n 1))) (b (diode y (fx- n 1)))
+           (margin (f64+ (if (f64< a b) a b) (diodecheck-tolerance d))) (left (fx- fuel 1)))
+      (cond ((or (fx<= fuel 0) (not (and (finite a) (finite b))) (f64< margin 0.0)) (values nil left))
+        ((diode-panel? d x h margin) (values t left))
+        ((fx= depth 0) (values nil left))
+        (t (let* ((half (f64* 0.5 h)) (e (flow-e-only (diodecheck-matrix d) (diodecheck-mnorm d) half n)))
+             (if (or (f64= half 0.0) (fx= (len e) 0)) (values nil left)
+               (let ((m (advance e x n)))
+                 (if (not (finite-vec? m 0)) (values nil left)
+                   (bind (ok remain) (diode-interval d x m half (fx- depth 1) left)
+                     (if ok (diode-interval d m y half (fx- depth 1) remain) (values nil remain)))))))))))
+
+  ;; Rejects a mathematical fixed point that turns the diode off early and then rings back to zero.
+  (def- orbit ((c Circuit)) -> (r/Result Cycle str)
+    (match (candidate-orbit c)
+      ((r/Err e) (r/Err e))
+      ((r/Ok s)
+       (let* ((a (circuit-off c)) (n (fx+ 1 (circuit-n c))) (w (energy-weights c)) (x (cycle-y s))
+              (d (make-diodecheck a w n (diode-covector a w n 0 0.0) (diode-tolerance x (fx- n 1))
+                   (norms-off (circuit-norms c))))
+              (h (f64/ (cycle-q s) (parts-fs (circuit-parts c)))))
+         (bind (ok _fuel) (diode-interval d x (cycle-z s) h 24 1024)
+           (if ok (r/Ok s) (r/Err "pelec: OFF interval is not certified single-pulse diode conduction")))))))
+
+  ;; Output with ESR is R/(R+Rc) times the sum of capacitor voltage and Rc times delivered current.
+  (def- output ((c Circuit) (x f64-vec) (mode sym)) -> f64
+    (let* ((p (circuit-parts c)) (n (circuit-n c)) (r (parts-load p)) (rc (parts-rc p))
+           (u (if (or (eq mode 'off) (and (eq mode 'on) (eq (circuit-kind c) 'buck))) (diode x n) 0.0)))
+      (f64* (f64/ r (f64+ r rc)) (f64+ (vr x (fx- n 1)) (f64* rc u)))))
+
+  ;; Combines three interval-averaged states with exact a*d + (b*q + e*z) summation order in one vector.
+  (def- mix3-vec ((a f64-vec) (d f64) (b f64-vec) (q f64) (e f64-vec) (z f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (mix3-vec a d b q e z (fx+ i 1) n
+        (f64-vec-set out i (f64+ (f64* (vr a i) d) (f64+ (f64* (vr b i) q) (f64* (vr e i) z)))))))
+
+  ;; Reports infinity-norm closure in physical state coordinates.
+  (def- residual ((x f64-vec) (y f64-vec) (j i64) (v f64)) -> f64
+    (if (fx>= j (len x)) (f64+ v 0.0) (residual x y (fx+ j 1) (max-f v (abs-f (f64- (vr x j) (vr y j)))))))
+
+  ;; Packages the actual propagated endpoint; DCM computes off/idle averages once here after convergence.
+  (def- summarize ((c Circuit) (s Cycle)) -> (r/Result PelecPeriod str)
+    (let* ((p (circuit-parts c)) (d (parts-duty p)) (q (cycle-q s)) (z (max-f 0.0 (f64- (f64- 1.0 d) q)))
+           (fs (parts-fs p)) (ns (circuit-n c)) (n (fx+ 1 ns)) (dcm (eq (cycle-mode s) 'dcm))
+           (nm (circuit-norms c))
+           (off-avg (if dcm (flow-avg (flow (circuit-off c) (norms-off nm) (f64/ q fs) n)) (flow-avg (cycle-off s))))
+           (idle-avg (if dcm (flow-avg (flow (circuit-idle c) (norms-idle nm) (f64/ z fs) n)) (flow-avg (cycle-idle s))))
+           (a (advance (flow-avg (cycle-on s)) (cycle-x s) n))
+           (b (advance off-avg (cycle-y s) n))
+           (e (advance idle-avg (project (cycle-z s) n) n))
+           (v (f64+ (f64* d (output c a 'on)) (f64+ (f64* q (output c b 'off)) (f64* z (output c e 'idle)))))
+           (x (mix3-vec a d b q e z 0 ns (f64-vec-make ns 0.0)))
+           (err (residual (cycle-x s) (cycle-last s) 0 0.0)))
+      (if (and (pos? v) (finite-vec? x 0) (finite err)
+               (not (f64> err (f64* 4.0e-13 (max-f 1.0 (max-norm x 0 0.0))))))
+        (r/Ok (make-pelecperiod (cycle-mode s) (cycle-x s) (cycle-y s) (cycle-z s) (cycle-last s) x
+          (f64* (polarity (circuit-kind c)) v) q err)) (r/Err "pelec: uncertified periodic orbit"))))
+
+  ;; Solves and measures the actual switched periodic orbit, including diode turn-off in DCM.
+  (def (pelec-dcdc-periodic a) ((input a)) -> (r/Result PelecPeriod str)
+    (match (converter input)
+      ((r/Err why) (r/Err why))
+      ((r/Ok v) (let ((c (circuit v))) (match (orbit c) ((r/Err e) (r/Err e)) ((r/Ok s) (summarize c s)))))))
+
+  ;; Propagates the selected affine interval from its physical starting state without computing unused avg.
+  (def- at-segment ((c Circuit) (s Cycle) (mode sym) (h f64)) -> f64-vec
+    (let* ((n (fx+ 1 (circuit-n c))) (nm (circuit-norms c))
+           (a (case mode ((on) (circuit-on c)) ((off) (circuit-off c)) (t (circuit-idle c))))
+           (mn (case mode ((on) (norms-on nm)) ((off) (norms-off nm)) (t (norms-idle nm))))
+           (x (case mode ((on) (cycle-x s)) ((off) (cycle-y s)) (t (project (cycle-z s) n))))
+           (e (flow-e-only a mn (f64/ h (parts-fs (circuit-parts c))) n)))
+      (if (fx= (len e) 0) (empty) (advance e x n))))
+
+  ;; Evaluates one exact waveform sample using time normalized by the switching period.
+  (def- sample ((c Circuit) (s Cycle) (t0 f64)) -> (r/Result f64-vec str)
+    (let* ((d (parts-duty (circuit-parts c))) (q (cycle-q s))
+           (x (cond ((f64= t0 1.0) (cycle-last s)) ((f64< t0 d) (at-segment c s 'on t0))
+                ((f64< t0 (f64+ d q)) (at-segment c s 'off (f64- t0 d)))
+                (t (at-segment c s 'idle (max-f 0.0 (f64- (f64- t0 d) q)))))))
+      (if (and (fx> (len x) 0) (finite-vec? x 0)) (r/Ok x) (r/Err "pelec: unrepresentable waveform sample"))))
+
+  ;; Solves the orbit then samples physical inductor and capacitor states within one cycle.
+  (def (pelec-dcdc-wave a) ((input a) (t0 f64)) -> (r/Result f64-vec str)
+    (if (and (nonneg? t0) (not (f64> t0 1.0)))
+      (match (converter input)
+        ((r/Err why) (r/Err why))
+        ((r/Ok v) (let ((c (circuit v))) (match (orbit c) ((r/Err e) (r/Err e)) ((r/Ok s) (sample c s t0))))))
+      (r/Err "pelec: waveform phase must lie in [0,1]")))
+
+  ;; Solves the independent energy-accounting terms at one quadrature node.
+  (def- powers ((c Circuit) (x f64-vec) (mode sym)) -> f64-vec
+    (let* ((p (circuit-parts c)) (n (circuit-n c)) (k (circuit-kind c)) (on (eq mode 'on)) (off (eq mode 'off))
+           (dl (diode x n)) (il (vr x 0)) (i2 (if (fx= n 4) (vr x 1) 0.0)) (v (output c x mode))
+           (del (if (or off (and on (eq k 'buck))) dl 0.0)) (io (f64/ v (parts-load p)))
+           (ii (if (or on (eq k 'sepic) (and off (eq k 'boost))) il 0.0))
+           (l (f64+ (f64* (parts-rl p) (f64+ (sq il) (sq i2)))
+                (f64+ (if on (f64* (parts-ron p) (sq dl)) 0.0)
+                  (f64+ (if off (f64* (parts-vd p) dl) 0.0) (f64* (parts-rc p) (sq (f64- del io))))))))
+      (packed (f64* (parts-vin p) ii) (f64* v io) l)))
+
+  ;; Four nonnegative nodes and weights of the symmetric eight-point Gauss-Legendre rule.
+  (def- gauss-node ((i i64)) -> f64
+    (case i ((0) 0.1834346424956498) ((1) 0.525532409916329) ((2) 0.7966664774136267) (t 0.9602898564975363)))
+
+  ;; Pairs weights with the eight-point quadrature abscissae.
+  (def- gauss-weight ((i i64)) -> f64
+    (case i ((0) 0.362683783378362) ((1) 0.3137066458778873) ((2) 0.2223810344533745) (t 0.1012285362903763)))
+
+  ;; Integrates all power terms independently on a smooth held interval.
+  (def- quadrature ((c Circuit) (s Cycle) (mode sym) (a f64) (b f64) (j i64) (sum f64-vec)) -> f64-vec
+    (if (fx= j 4) sum
+      (let* ((h (f64* 0.5 (f64- b a))) (mid (f64+ a h)) (dx (f64* h (gauss-node j)))
+             (x (at-segment c s mode (f64- mid dx))) (y (at-segment c s mode (f64+ mid dx))))
+        (if (or (fx= (len x) 0) (fx= (len y) 0)) (empty)
+          (let* ((p (f64-vec-add (powers c x mode) (powers c y mode)))
+                 (next (f64-vec-add sum (f64-vec-scale p (f64* h (gauss-weight j))))))
+            (quadrature c s mode a b (fx+ j 1) next))))))
+
+  ;; Checks all three power channels. Depth handles stiff boundary layers; fuel bounds total panels.
+  (def- integrate ((c Circuit) (s Cycle) (mode sym) (a f64) (b f64) (whole f64-vec) (depth i64) (fuel i64) (decay f64)) -> (values f64-vec i64)
+    (if (or (fx< fuel 2) (fx= (len whole) 0) (not (finite-vec? whole 0))) (values (empty) fuel)
+      (let* ((mid (f64+ a (f64* 0.5 (f64- b a)))) (zero (f64-vec-make 3 0.0)) (left (fx- fuel 2))
+             (l (quadrature c s mode a mid 0 zero)) (r (quadrature c s mode mid b 0 zero)))
+        (if (or (fx= (len l) 0) (fx= (len r) 0)) (values (empty) left)
+          (let ((both (f64-vec-add l r)))
+            (cond ((not (finite-vec? both 0)) (values (empty) left))
+              ((and (not (and (f64= a 0.0) (f64> (f64* b decay) 4.0)))
+                    (not (f64> (residual whole both 0 0.0) (f64* 2.0e-15 (max-f 1.0 (max-norm both 0 0.0))))))
+               (values both left))
+              ((or (fx= depth 0) (f64= mid a) (f64= mid b)) (values (empty) left))
+              (t (bind (x remain) (integrate c s mode a mid l (fx- depth 1) left decay)
+                   (if (fx= (len x) 0) (values x remain)
+                     (bind (y rest) (integrate c s mode mid b r (fx- depth 1) remain decay)
+                       (values (if (fx= (len y) 0) y (f64-vec-add x y)) rest)))))))))))
+
+  ;; Bounds the fastest explicit electrical decay so both Gauss grids cannot miss the initial layer.
+  (def- max-decay ((m f64-vec) (n i64) (i i64) (rate f64)) -> f64
+    (if (fx= i (fx- n 1)) rate
+      (max-decay m n (fx+ i 1) (max-f rate (abs-f (mr m n i i))))))
+
+  ;; Calculates the power integral in one normalized interval with at most 2,049 eight-node panels.
+  (def- interval-power ((c Circuit) (s Cycle) (mode sym) (h f64)) -> f64-vec
+    (let ((zero (f64-vec-make 3 0.0)))
+      (if (f64= h 0.0) zero
+        (let* ((a (case mode ((on) (circuit-on c)) ((off) (circuit-off c)) (t (circuit-idle c))))
+               (rate (f64/ (max-decay a (fx+ 1 (circuit-n c)) 0 0.0) (parts-fs (circuit-parts c)))))
+          (bind (energy _fuel) (integrate c s mode 0.0 h (quadrature c s mode 0.0 h 0 zero) 24 2048 rate) energy)))))
+
+  ;; Finds an internal capacitor-current reversal by bracketing the exact switched derivative.
+  (def- extremum ((c Circuit) (s Cycle) (m f64-vec) (mode sym) (i i64) (a f64) (b f64) (sign bool) (it i64)) -> f64
+    (let* ((x (f64+ a (f64* 0.5 (f64- b a)))) (v (at-segment c s mode x)) (n (fx+ 1 (circuit-n c))))
+      (if (or (fx= (len v) 0) (not (finite-vec? v 0))) (f64/ 0.0 0.0)
+        (let ((slope (row-act m v n i 0 0.0)))
+          (cond ((not (finite slope)) (f64/ 0.0 0.0))
+            ((or (fx= it 0) (f64= x a) (f64= x b)) (f64+ (vr v i) 0.0))
+            ((eq sign (f64< slope 0.0)) (extremum c s m mode i x b sign (fx- it 1)))
+            (t (extremum c s m mode i a x sign (fx- it 1))))))))
+
+  ;; Inspects a held interval's endpoint extrema and, when bracketed, its interior stationary value.
+  (def- span-segment ((c Circuit) (s Cycle) (mode sym) (h f64) (i i64) (x f64-vec) (y f64-vec)) -> (values f64 f64)
+    (let* ((m (case mode ((on) (circuit-on c)) ((off) (circuit-off c)) (t (circuit-idle c))))
+           (n (fx+ 1 (circuit-n c))) (a (vr x i)) (b (vr y i))
+           (u (row-act m x n i 0 0.0)) (v (row-act m y n i 0 0.0))
+           (e (if (and (f64> h 0.0) (not (eq (f64< u 0.0) (f64< v 0.0))))
+                (extremum c s m mode i 0.0 h (f64< u 0.0) 48) a)))
+      (if (and (finite u) (finite v) (finite e))
+        (values (max-f a (max-f b e)) (max-f (f64- 0.0 a) (max-f (f64- 0.0 b) (f64- 0.0 e))))
+        (values (f64/ 0.0 0.0) (f64/ 0.0 0.0)))))
+
+  ;; Peak-to-peak excursion over the three physical intervals of the cycle.
+  (def- ripple ((c Circuit) (s Cycle) (d f64) (q f64) (z f64) (i i64)) -> f64
+    (bind (hi1 lo1) (span-segment c s 'on d i (cycle-x s) (cycle-y s))
+      (bind (hi2 lo2) (span-segment c s 'off q i (cycle-y s) (cycle-z s))
+        (bind (hi3 lo3) (span-segment c s 'idle z i (project (cycle-z s) (fx+ 1 (circuit-n c))) (cycle-last s))
+          (cond ((not (and (finite hi1) (finite lo1) (finite hi2) (finite lo2))) (f64/ 0.0 0.0))
+            ((f64= z 0.0) (f64+ (max-f hi1 hi2) (max-f lo1 lo2)))
+            ((not (and (finite hi3) (finite lo3))) (f64/ 0.0 0.0))
+            (t (f64+ (max-f hi1 (max-f hi2 hi3)) (max-f lo1 (max-f lo2 lo3)))))))))
+
+  ;; Lossy average and ripple metrics come from a closed switched waveform, not a DC loss fit.
+  (def- lossy-steady ((c Circuit) (s Cycle) (period PelecPeriod) (g Gain)) -> (r/Result PelecDc str)
+    (let* ((d (parts-duty (circuit-parts c))) (q (cycle-q s)) (z (max-f 0.0 (f64- (f64- 1.0 d) q)))
+           (a (interval-power c s 'on d)) (b (interval-power c s 'off q)) (e (interval-power c s 'idle z)))
+      (if (or (fx= (len a) 0) (fx= (len b) 0) (fx= (len e) 0)) (r/Err "pelec: power quadrature failed to converge")
+        (let* ((p (f64-vec-add a (f64-vec-add b e))) (pin (vr p 0)) (pout (vr p 1)) (loss (vr p 2)) (eta (f64/ pout pin))
+               (di (ripple c s d q z 0)) (dv (ripple c s d q z (fx- (circuit-n c) 1)))
+               (err (abs-f (f64- pin (f64+ pout loss)))))
+          (if (and (pos? pin) (nonneg? pout) (nonneg? loss) (nonneg? eta) (nonneg? di) (nonneg? dv)
+                   (pos? (gain-k g)) (finite err) (not (f64> err (f64* 9.0e-14 (max-f 1.0 pin)))))
+            (r/Ok (make-pelecdc (cycle-mode s) (pelecperiod-voltage period) di dv (if (f64> eta 1.0) 1.0 eta) pin pout loss (gain-k g) (gain-crit g)))
+            (r/Err "pelec: energy balance or ripple failed certification"))))))
+
+  ;; Returns closed-form ideal static gain or the nonideal switched average and power balance.
+  (def (pelec-dcdc-steady a) ((input a)) -> (r/Result PelecDc str)
+    (match (converter input)
+      ((r/Err why) (r/Err why))
+      ((r/Ok v)
+       (let* ((k (pelecconverter-kind v)) (p (pelecconverter-parts v)) (g (gain k p)))
+         (if (and (f64= (parts-rl p) 0.0) (f64= (parts-ron p) 0.0) (f64= (parts-vd p) 0.0) (f64= (parts-rc p) 0.0))
+           (ideal-steady k p g)
+           (let ((c (circuit v)))
+             (match (orbit c) ((r/Err why) (r/Err why))
+               ((r/Ok s) (match (summarize c s) ((r/Err why) (r/Err why)) ((r/Ok per) (lossy-steady c s per g)))))))))))
+
+  ;; Real 2n-dimensional form of (jwI-A) dx=B, with the right-hand side kept affine.
+  (def- ac-matrix ((a f64-vec) (b f64-vec) (n i64) (sigma f64) (omega f64) (j i64) (out !f64-vec)) -> f64-vec
+    (let* ((n2 (fx* 2 n)) (w (fx+ 1 n2)) (i (fx/ j w)) (k (fxmod j w)))
+      (if (fx= i n2) out
+        (let* ((ri (fxmod i n)) (ck (fxmod k n))
+               (v (cond ((fx= k n2) (if (fx< i n) (f64- 0.0 (vr b ri)) 0.0))
+                    ((eq (fx< i n) (fx< k n)) (f64- (if (fx= ri ck) sigma 0.0) (mr a (fx+ n 1) ri ck)))
+                    ((fx= ri ck) (if (fx< i n) (f64- 0.0 omega) omega)) (t 0.0))))
+          (ac-matrix a b n sigma omega (fx+ j 1) (f64-vec-set out j v))))))
+
+  ;; Small-signal output from the averaged state and independently differentiated ESR feedthrough.
+  (def- ac-response ((c Circuit) (sigma f64) (omega f64) (a f64-vec) (b f64-vec) (x f64-vec)) -> (r/Result PelecTf str)
+    (let* ((n (circuit-n c)) (w (fx+ (fx* 2 n) 1)) (p (circuit-parts c)) (k (circuit-kind c)) (d (parts-duty p))
+           (y (solve-core (ac-matrix a b n sigma omega 0 (f64-vec-make (fx* w (fx- w 1)) 0.0)) w 0)))
+      (if (fx= (len y) 0) (r/Err "pelec: singular small-signal response")
+        (let* ((rc (parts-rc p)) (load (parts-load p)) (scale (f64* (polarity k) (f64/ load (f64+ load rc))))
+               (del (if (eq k 'buck) 1.0 (f64- 1.0 d)))
+               (ir (if (fx= n 4) (f64+ (vr y 0) (vr y 1)) (vr y 0)))
+               (ii (if (fx= n 4) (f64+ (vr y n) (vr y (fx+ n 1))) (vr y n)))
+               (feed (if (eq k 'buck) 0.0 (f64* (f64- 0.0 rc) (diode x n))))
+               (re (f64* scale (f64+ (vr y (fx- n 1)) (f64+ feed (f64* rc (f64* del ir))))))
+               (im (f64* scale (f64+ (vr y (fx- (fx* 2 n) 1)) (f64* rc (f64* del ii)))))
+               (z0 (if (and (or (eq k 'boost) (eq k 'buck-boost)) (pos? (vr x 0)))
+                     (max-f 0.0 (f64+ (vr a 0) (f64* del (f64/ (vr b 0) (vr x 0))))) 0.0)))
+          (if (and (finite re) (finite im) (finite z0)) (r/Ok (make-pelectf re im z0))
+            (r/Err "pelec: nonfinite small-signal response"))))))
+
+  ;; Linearizes the exact continuous-conduction state-space average, including ESR and duty feedthrough.
+  (def- tf ((c Circuit) (sigma f64) (omega f64)) -> (r/Result PelecTf str)
+    (let* ((p (circuit-parts c)) (d (parts-duty p)) (w (fx+ 1 (circuit-n c)))
+           (on (circuit-on c)) (off (circuit-off c))
+           (a (f64-vec-add (f64-vec-scale on d) (f64-vec-scale off (f64- 1.0 d))))
+           (x (solve-core a w 0)))
+      (if (fx= (len x) 0) (r/Err "pelec: singular averaged DC equilibrium")
+        (let* ((da (f64-vec-add on (f64-vec-scale off -1.0)))
+               (b (apply-m da x w nil 0 (f64-vec-make (circuit-n c) 0.0))))
+          (ac-response c sigma omega a b x)))))
+
+  ;; Evaluates the CCM averaged transfer function at sigma + j*omega, including direct checks of its RHP zero.
+  (def (pelec-dcdc-tf-at a) ((input a) (sigma f64) (omega f64)) -> (r/Result PelecTf str)
+    (if (and (finite sigma) (finite omega))
+      (match (converter input) ((r/Err why) (r/Err why)) ((r/Ok v) (tf (circuit v) sigma omega)))
+      (r/Err "pelec: invalid complex frequency")))
+
+  ;; Evaluates the CCM averaged control-to-output transfer function at omega in rad/s.
+  (def (pelec-dcdc-tf a) ((input a) (omega f64)) -> (r/Result PelecTf str)
+    (if (not (nonneg? omega)) (r/Err "pelec: invalid angular frequency")
+      (pelec-dcdc-tf-at input 0.0 omega)))
+)

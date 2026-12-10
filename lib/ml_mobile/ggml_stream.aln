@@ -1,0 +1,582 @@
+;;; lib/ml_mobile/ggml_stream.aln -- Pure streaming whisper.cpp ggml (0x67676d6c) reader and writer
+;;; for Whisper and Silero VAD v5 (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 9.2 and 9.3).
+;;;
+;;; Pure (--caps none --strict-types). Uses effect-polymorphic byte-range readers so both pure
+;;; in-memory buffers and !fs-ro fd-pread streams share one parser without loading > 64 MiB strings.
+;;; Supports F32 (0), F16 (1) and Q8_0 (8); rejects Q5_0, Q5_1 and every other tensor type by name.
+
+(module ml_mobile.ggml_stream
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.ref_speech :as rs)
+  (export ggml-magic ggml-supported-dtype-p ggml-dtype-name ggml-tensor-bytes
+          GgmlTensor make-ggmltensor ggmltensor-name ggmltensor-dims ggmltensor-dtype
+          ggmltensor-offset ggmltensor-nbytes
+          GgmlWhisperHparams make-ggmlwhisperhparams ggmlwhisperhparams-n-vocab
+          ggmlwhisperhparams-n-audio-ctx ggmlwhisperhparams-n-audio-state
+          ggmlwhisperhparams-n-audio-head ggmlwhisperhparams-n-audio-layer
+          ggmlwhisperhparams-n-text-ctx ggmlwhisperhparams-n-text-state
+          ggmlwhisperhparams-n-text-head ggmlwhisperhparams-n-text-layer
+          ggmlwhisperhparams-n-mels ggmlwhisperhparams-ftype
+          GgmlWhisperModel make-ggmlwhispermodel ggmlwhispermodel-hparams ggmlwhispermodel-n-mel
+          ggmlwhispermodel-n-fft ggmlwhispermodel-mel-raw ggmlwhispermodel-tokens
+          ggmlwhispermodel-meta ggmlwhispermodel-tensors ggmlwhispermodel-file-size
+          GgmlVadHparams make-ggmlvadhparams ggmlvadhparams-model-type ggmlvadhparams-version
+          ggmlvadhparams-window ggmlvadhparams-context ggmlvadhparams-enc-in ggmlvadhparams-enc-out
+          ggmlvadhparams-kernels ggmlvadhparams-lstm-in ggmlvadhparams-lstm-hid
+          ggmlvadhparams-final-in ggmlvadhparams-final-out ggml-vad-hparams-for
+          GgmlVadModel make-ggmlvadmodel ggmlvadmodel-hparams ggmlvadmodel-tensors ggmlvadmodel-file-size
+          GgmlWriteTensor make-ggmlwritetensor ggmlwritetensor-name ggmlwritetensor-dims
+          ggmlwritetensor-dtype ggmlwritetensor-raw
+          ggml-buf-reader ggml-find-tensor
+          ggml-stream-whisper ggml-parse-whisper
+          ggml-stream-vad ggml-parse-vad
+          ggml-write-whisper ggml-write-vad)
+
+  ;; One tensor entry from a whisper.cpp ggml file: name, dims (fastest first), ggml type id,
+  ;; absolute file byte offset, and exact byte length.
+  (struct GgmlTensor (name str) (dims (list i64)) (dtype i64) (offset i64) (nbytes i64))
+
+  ;; Eleven i32 hyperparameters from the Whisper ggml file header.
+  (struct GgmlWhisperHparams (n-vocab i64) (n-audio-ctx i64) (n-audio-state i64)
+                             (n-audio-head i64) (n-audio-layer i64) (n-text-ctx i64)
+                             (n-text-state i64) (n-text-head i64) (n-text-layer i64)
+                             (n-mels i64) (ftype i64))
+
+  ;; Parsed Whisper ggml model directory (weights remain at recorded file offsets for streaming).
+  (struct GgmlWhisperModel (hparams GgmlWhisperHparams) (n-mel i64) (n-fft i64) (mel-raw str)
+                           (tokens (list str)) (meta rs/WhisperMeta)
+                           (tensors (list GgmlTensor)) (file-size i64))
+
+  ;; The header whisper.cpp's models/convert-silero-vad-to-ggml.py writes after the magic: the model type string,
+  ;; the (major minor patch) Silero version, window and context sizes, per-encoder-layer (in, out, kernel) dims,
+  ;; the LSTM input and hidden sizes, and the final conv input and output sizes.
+  (struct GgmlVadHparams (model-type str) (version (list i64)) (window i64) (context i64)
+                         (enc-in (list i64)) (enc-out (list i64)) (kernels (list i64))
+                         (lstm-in i64) (lstm-hid i64) (final-in i64) (final-out i64))
+
+  ;; Parsed Silero VAD v5 model directory; hparams is the validated ggml header (nil for GGUF files).
+  (struct GgmlVadModel (hparams (? GgmlVadHparams)) (tensors (list GgmlTensor)) (file-size i64))
+
+  ;; Tensor payload record for ggml-write-whisper and ggml-write-vad.
+  (struct GgmlWriteTensor (name str) (dims (list i64)) (dtype i64) (raw str))
+
+  ;; Little-endian magic 0x67676d6c ("lmgg").
+  (def ggml-magic () -> i64 1734831468)
+
+  ;; True when ggml tensor type is supported for Whisper/VAD (Section 9.2): F32 (0), F16 (1), Q8_0 (8).
+  (def ggml-supported-dtype-p ((dt i64)) -> bool
+    (or (fx= dt 0) (fx= dt 1) (fx= dt 8)))
+
+  ;; Human-readable ggml dtype name for error messages (explicitly names Q5_0, Q5_1, etc.).
+  (def ggml-dtype-name ((dt i64)) -> str
+    (cond
+      ((fx= dt 0) "F32") ((fx= dt 1) "F16") ((fx= dt 2) "Q4_0") ((fx= dt 3) "Q4_1")
+      ((fx= dt 6) "Q5_0") ((fx= dt 7) "Q5_1") ((fx= dt 8) "Q8_0") ((fx= dt 9) "Q8_1")
+      ((fx= dt 10) "Q2_K") ((fx= dt 11) "Q3_K") ((fx= dt 12) "Q4_K") ((fx= dt 13) "Q5_K")
+      ((fx= dt 14) "Q6_K") ((fx= dt 30) "BF16")
+      (t (cat "GGML_TYPE_" (str dt)))))
+
+  ;; Product of dimensions using 48-bit overflow-checked multiplication.
+  (def- prod-dims48 ((ds (list i64)) (acc i64)) -> i64
+    (if (null ds) acc (prod-dims48 (cdr ds) (ad/mul48 acc (car ds)))))
+
+  ;; Exact byte size of a supported ggml tensor (F32, F16, Q8_0), or -1 on invalid geometry/type; empty dims
+  ;; are a 0-dim scalar of one element (convert-silero-vad-to-ggml.py squeezes decoder.decoder.2.bias to one).
+  (def ggml-tensor-bytes ((dt i64) (dims (list i64))) -> i64
+    (let ((d0 (if (null dims) 1 (car dims))) (rows (if (null dims) 1 (prod-dims48 (cdr dims) 1))))
+      (cond
+        ((or (fx<= d0 0) (fx<= rows 0)) -1)
+        ((fx= dt 0) (ad/mul48 (ad/mul48 d0 4) rows))
+        ((fx= dt 1) (ad/mul48 (ad/mul48 d0 2) rows))
+        ((fx= dt 8)
+         (if (not (fx= (fxmod d0 32) 0)) -1 (ad/mul48 (ad/mul48 (fx/ d0 32) 34) rows)))
+        (t -1))))
+
+  ;; Wrap an in-memory byte string into a pure (off len -> slice) reader callback.
+  (def ggml-buf-reader ((b str)) -> (fn (i64 i64) str)
+    (let ((n (len b)))
+      (lambda ((off i64) (cnt i64)) -> str
+        (if (or (fx< off 0) (fx< cnt 0) (fx> off n) (fx> cnt (fx- n off)))
+          ""
+          (sub b off (fx+ off cnt))))))
+
+  ;; Find a tensor by exact name, or nil.
+  (def ggml-find-tensor ((ts (list GgmlTensor)) (name str)) -> (? GgmlTensor)
+    (cond ((null ts) nil) ((equal (ggmltensor-name (car ts)) name) (car ts)) (t (ggml-find-tensor (cdr ts) name))))
+
+  ;; Read signed 32-bit little-endian integer at byte offset off of s.
+  (def- i32-at ((s str) (off i64)) -> i64
+    (let ((u (ad/u32 s off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Effect-polymorphic exact read of cnt bytes from read-at at off; fails if bounds or short read.
+  (def- (read-exact !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64) (cnt i64)) -> (pair bool str) !e
+    (cond
+      ((or (fx< off 0) (fx< cnt 0) (fx> off fsize) (fx> cnt (fx- fsize off)))
+       (cons nil "unexpected EOF in ggml stream"))
+      ((fx= cnt 0) (cons t ""))
+      (t (let ((chunk (funcall read-at off cnt)))
+           (if (fx= (len chunk) cnt) (cons t chunk) (cons nil "short read in ggml stream"))))))
+
+  ;; Format timestamp string "<|SS.CC|>" for tick k in 0..1500 (each tick = 0.02s).
+  (def- fmt-ts-tok ((k i64)) -> str
+    (let* ((cs (fx* k 2)) (sec (fx/ cs 100)) (rem (fxmod cs 100))
+           (rstr (if (fx< rem 10) (cat "0" (str rem)) (str rem))))
+      (cat "<|" (cat (str sec) (cat "." (cat rstr "|>"))))))
+
+  ;; Append standard Whisper special tokens for IDs id .. n-vocab - 1 when the file stores only the base tokens.
+  ;; OpenAI's tokenizer (and whisper.cpp's whisper_vocab) lays out eot, sot, the language tokens, translate,
+  ;; transcribe, startoflm, startofprev, nospeech, notimestamps and 1,501 timestamps after the base tokens for
+  ;; BOTH vocabularies: English-only gpt2 (50,256 base) also carries the 99 language tokens, so
+  ;; eot 50256, sot 50257, translate 50357, transcribe 50358, startoflm 50359, startofprev 50360, nospeech 50361,
+  ;; notimestamps 50362 and <|0.00|> 50363 (50363 + 1501 = 51864 = n_vocab); multilingual (50,257 base,
+  ;; n_vocab - 51766 languages) moves eot to 50257 and the rest by one plus the language count's excess over 99.
+  (def- fill-std-whisper-toks ((id i64) (n-vocab i64) (multi bool) (n-langs i64) (acc (list str))) -> (list str)
+    (if (fx>= id n-vocab)
+      (reverse acc)
+      (let* ((eot (if multi 50257 50256))
+             (sot (fx+ eot 1))
+             (t0 (fx+ sot (fx+ 1 n-langs)))
+             (s (cond
+                  ((fx= id eot) "<|endoftext|>")
+                  ((fx= id sot) "<|startoftranscript|>")
+                  ((and (fx> id sot) (fx< id t0))
+                   (if (fx= id (fx+ sot 1)) "<|en|>" (cat "<|lang:" (cat (str (fx- id (fx+ sot 1))) "|>"))))
+                  ((fx= id t0) "<|translate|>")
+                  ((fx= id (fx+ t0 1)) "<|transcribe|>")
+                  ((fx= id (fx+ t0 2)) "<|startoflm|>")
+                  ((fx= id (fx+ t0 3)) "<|startofprev|>")
+                  ((fx= id (fx+ t0 4)) "<|nospeech|>")
+                  ((fx= id (fx+ t0 5)) "<|notimestamps|>")
+                  (t (fmt-ts-tok (fx- id (fx+ t0 6)))))))
+        (fill-std-whisper-toks (fx+ id 1) n-vocab multi n-langs (cons s acc)))))
+
+  ;; Read n_tokens length-prefixed vocab strings sequentially from read-at.
+  (def- (read-vocab-loop !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64) (rem i64) (acc (list str)))
+    -> (pair bool (pair str (pair i64 (list str)))) !e
+    (if (fx<= rem 0)
+      (cons t (cons "" (cons off (reverse acc))))
+      (let ((lr (read-exact read-at fsize off 4)))
+        (if (not (car lr))
+          (cons nil (cons "truncated ggml token length" (cons off nil)))
+          (let ((tlen (ad/u32 (cdr lr) 0)))
+            (if (fx> tlen 256)
+              (cons nil (cons "ggml token exceeds 256-byte limit" (cons off nil)))
+              (let ((sr (read-exact read-at fsize (fx+ off 4) tlen)))
+                (if (not (car sr))
+                  (cons nil (cons "truncated ggml token bytes" (cons off nil)))
+                  (read-vocab-loop read-at fsize (fx+ (fx+ off 4) tlen) (fx- rem 1) (cons (cdr sr) acc))))))))))
+
+  ;; Find first index of exact string target in xs starting at i, or -1.
+  (def- find-tok-idx ((xs (list str)) (target str) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal (car xs) target) i) (t (find-tok-idx (cdr xs) target (fx+ i 1)))))
+
+  ;; Find first index < limit of exact single-space text token " ".
+  (def- find-blank-idx ((xs (list str)) (limit i64) (i i64)) -> i64
+    (cond
+      ((or (null xs) (fx>= i limit)) -1)
+      ((equal (car xs) " ") i)
+      (t (find-blank-idx (cdr xs) limit (fx+ i 1)))))
+
+  ;; Collect integer range [lo, hi) ascending.
+  (def- range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx>= lo hi) (reverse acc) (range-list (fx+ lo 1) hi (cons lo acc))))
+
+  ;; Collect control ids in (eot, first-ts) excluded from excluded-ids for AMPK_META_K_WHISPER_SUPPRESS.
+  (def- collect-suppress ((id i64) (hi i64) (excl (list i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= id hi)
+      (reverse acc)
+      (collect-suppress (fx+ id 1) hi excl (if (ad/member-p id excl) acc (cons id acc)))))
+
+  ;; True when every element of xs is pairwise distinct.
+  (def- all-distinct-p ((xs (list i64)) (seen (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((ad/member-p (car xs) seen) nil)
+      (t (all-distinct-p (cdr xs) (cons (car xs) seen)))))
+
+  ;; True when every id in xs lies strictly inside [lo, hi).
+  (def- all-in-range-p ((xs (list i64)) (lo i64) (hi i64)) -> bool
+    (cond
+      ((null xs) t)
+      ((and (fx>= (car xs) lo) (fx< (car xs) hi)) (all-in-range-p (cdr xs) lo hi))
+      (t nil)))
+
+  ;; Derive and validate WhisperMeta special token inventory from the full vocab token list (Section 9.2).
+  (def- derive-whisper-meta ((toks (list str)) (n-vocab i64) (was-std bool))
+    -> (pair bool (pair str (? rs/WhisperMeta)))
+    (let* ((eot (find-tok-idx toks "<|endoftext|>" 0))
+           (sot (find-tok-idx toks "<|startoftranscript|>" 0))
+           (prev (find-tok-idx toks "<|startofprev|>" 0))
+           (nots (find-tok-idx toks "<|notimestamps|>" 0))
+           (fts (find-tok-idx toks "<|0.00|>" 0))
+           (tr-s (find-tok-idx toks "<|transcribe|>" 0))
+           (tl-s (find-tok-idx toks "<|translate|>" 0))
+           (solm-s (find-tok-idx toks "<|startoflm|>" 0))
+           (blank (if (fx> eot 0) (find-blank-idx toks eot 0) -1))
+           (multi (if was-std (fx>= n-vocab 51865) (and (fx>= tr-s 0) (fx>= tl-s 0))))
+           (tr (if multi tr-s 0))
+           (tl (if multi tl-s 0))
+           (min-task (if (fx< tr tl) tr tl))
+           (langs (if (and multi (fx>= sot 0) (fx> min-task (fx+ sot 1)))
+                    (range-list (fx+ sot 1) min-task nil)
+                    nil))
+           (has-solm (and (fx>= solm-s eot) (fx< solm-s fts)))
+           (solm (if has-solm solm-s 0))
+           (named (append (list eot sot prev nots)
+                          (append (if has-solm (list solm) nil)
+                                  (if multi (append (list tr tl) langs) nil))))
+           (supp (if (and (fx>= eot 0) (fx> fts eot))
+                   (collect-suppress (fx+ eot 1) fts named nil)
+                   nil))
+           (all-ids (cons blank (append named supp))))
+      (cond
+        ((or (fx<= eot 0) (fx<= fts eot) (fx>= fts n-vocab))
+         (cons nil (cons "Whisper vocab missing valid <|endoftext|> / <|0.00|> boundaries" nil)))
+        ((not (fx< (fx+ fts 50) n-vocab))
+         (cons nil (cons "Whisper vocab has fewer than the 51 timestamp tokens max_initial_ts = 1.0 s needs" nil)))
+        ((fx< blank 0)
+         (cons nil (cons "Whisper vocab missing single-space blank text token below eot" nil)))
+        ((or (fx< sot eot) (fx>= sot fts) (fx< prev eot) (fx>= prev fts) (fx< nots eot) (fx>= nots fts))
+         (cons nil (cons "Whisper required control ids (sot/prev/nots) outside [eot, first_ts)" nil)))
+        ((and multi (or (fx< tr eot) (fx>= tr fts) (fx< tl eot) (fx>= tl fts) (null langs)))
+         (cons nil (cons "multilingual Whisper missing valid transcribe/translate/language tokens" nil)))
+        ((or (fx> (len langs) 128) (fx> (len supp) 128))
+         (cons nil (cons "Whisper language or suppress array exceeds 128-id cap" nil)))
+        ((not (all-in-range-p named eot fts))
+         (cons nil (cons "Whisper named control id outside [eot, first_ts)" nil)))
+        ((not (all-distinct-p all-ids nil))
+         (cons nil (cons "duplicate special token ids in Whisper vocabulary" nil)))
+        (t (cons t (cons "" (rs/make-whispermeta n-vocab multi eot sot prev nots blank fts
+                                                 tr tl has-solm solm t nil 50 langs supp)))))))
+
+  ;; Read n_dims i32 dimensions from buffer s starting at off.
+  (def- read-i32-dims ((s str) (off i64) (rem i64) (acc (list i64))) -> (pair bool (list i64))
+    (if (fx<= rem 0)
+      (cons t (reverse acc))
+      (let ((d (i32-at s off)))
+        (if (fx<= d 0) (cons nil nil) (read-i32-dims s (fx+ off 4) (fx- rem 1) (cons d acc))))))
+
+  ;; Stream tensor sequence [n_dims, name_len, ftype, dims[], name, raw_data]* until EOF (n_dims 0..4, 0 = scalar).
+  ;; Rejects unsupported types (including Q5_0, Q5_1) naming the tensor, duplicate names, and truncated payloads.
+  (def- (read-tensors-eof !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64)
+                               (seen (map str bool)) (acc (list GgmlTensor)))
+    -> (pair bool (pair str (list GgmlTensor))) !e
+    (if (fx= off fsize)
+      (cons t (cons "" (reverse acc)))
+      (let ((hr (read-exact read-at fsize off 12)))
+        (if (not (car hr))
+          (cons nil (cons "truncated ggml tensor header" nil))
+          (let* ((h (cdr hr))
+                 (nd (i32-at h 0)) (nlen (i32-at h 4)) (dt (i32-at h 8)))
+            (cond
+              ((or (fx< nd 0) (fx> nd 4))
+               (cons nil (cons (cat "invalid ggml tensor n_dims: " (str nd)) nil)))
+              ((or (fx< nlen 1) (fx> nlen 256))
+               (cons nil (cons (cat "invalid ggml tensor name_len: " (str nlen)) nil)))
+              (t (let ((dr (read-exact read-at fsize (fx+ off 12) (fx+ (fx* nd 4) nlen))))
+                   (if (not (car dr))
+                     (cons nil (cons "truncated ggml tensor dims/name" nil))
+                     (let* ((db (cdr dr))
+                            (dm (read-i32-dims db 0 nd nil))
+                            (nm (sub db (fx* nd 4) (fx+ (fx* nd 4) nlen)))
+                            (doff (fx+ (fx+ off 12) (fx+ (fx* nd 4) nlen))))
+                       (cond
+                         ((not (car dm))
+                          (cons nil (cons (cat "non-positive dimension on ggml tensor '" (cat nm "'")) nil)))
+                         ((not (ggml-supported-dtype-p dt))
+                          (cons nil (cons (cat "unsupported ggml tensor type "
+                                               (cat (ggml-dtype-name dt)
+                                                    (cat " on tensor '" (cat nm "'")))) nil)))
+                         ((not (null (get seen nm)))
+                          (cons nil (cons (cat "duplicate ggml tensor name '" (cat nm "'")) nil)))
+                         (t (let ((nb (ggml-tensor-bytes dt (cdr dm))))
+                              (cond
+                                ((fx<= nb 0)
+                                 (cons nil (cons (cat "invalid tensor geometry on ggml tensor '" (cat nm "'")) nil)))
+                                ((fx> nb (fx- fsize doff))
+                                 (cons nil (cons (cat "truncated payload on ggml tensor '" (cat nm "'")) nil)))
+                                (t (read-tensors-eof read-at fsize (fx+ doff nb) (put seen nm t)
+                                                     (cons (make-ggmltensor nm (cdr dm) dt doff nb) acc)))))))))))))))))
+
+  ;; Parse Whisper ggml header (48 bytes) + mel filters + vocab + tensor directory via effect-polymorphic reader.
+  (def (ggml-stream-whisper !e) ((read-at (fn (i64 i64) str !e)) (fsize i64))
+    -> (pair bool (pair str (? GgmlWhisperModel))) !e
+    (let ((hr (read-exact read-at fsize 0 48)))
+      (if (not (car hr))
+        (cons nil (cons "truncated Whisper ggml header" nil))
+        (let* ((h (cdr hr))
+               (magic (ad/u32 h 0))
+               (nv (i32-at h 4)) (nac (i32-at h 8)) (nas (i32-at h 12))
+               (nah (i32-at h 16)) (nal (i32-at h 20)) (ntc (i32-at h 24))
+               (nts (i32-at h 28)) (nth (i32-at h 32)) (ntl (i32-at h 36))
+               (nm (i32-at h 40)) (ft (i32-at h 44)))
+          (cond
+            ((not (fx= magic (ggml-magic)))
+             (cons nil (cons "bad Whisper ggml magic (expected 0x67676d6c)" nil)))
+            ((or (fx< nv 256) (fx> nv 262144) (fx< nac 1) (fx> nac 4096)
+                 (fx< nas 1) (fx> nas 16384) (not (fx= nas nts))
+                 (fx< nah 1) (fx> nah 256) (not (fx= nah nth))
+                 (fx< nal 1) (fx> nal 256) (fx< ntl 1) (fx> ntl 256)
+                 (fx< ntc 1) (fx> ntc 131072) (fx< nm 1) (fx> nm 128))
+             (cons nil (cons "Whisper ggml hyperparameters out of range" nil)))
+            (t (stream-whisper-body read-at fsize
+                                    (make-ggmlwhisperhparams nv nac nas nah nal ntc nts nth ntl nm ft))))))))
+
+  ;; Continue streaming Whisper mel filters from offset 48, then hand off to vocab + tensors.
+  (def- (stream-whisper-body !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (hp GgmlWhisperHparams))
+    -> (pair bool (pair str (? GgmlWhisperModel))) !e
+    (let ((mh (read-exact read-at fsize 48 8)))
+      (if (not (car mh))
+        (cons nil (cons "truncated Whisper mel filter header" nil))
+        (let* ((nmel (i32-at (cdr mh) 0)) (nfft (i32-at (cdr mh) 4))
+               (mbytes (ad/mul48 (ad/mul48 nmel nfft) 4)))
+          (if (or (not (fx= nmel (ggmlwhisperhparams-n-mels hp))) (not (fx= nfft 201)) (fx<= mbytes 0))
+            (cons nil (cons "Whisper mel filter header mismatch (expected n_mels x 201)" nil))
+            (let ((mr (read-exact read-at fsize 56 mbytes)))
+              (if (not (car mr))
+                (cons nil (cons "truncated Whisper mel filterbank" nil))
+                (stream-whisper-vocab read-at fsize hp nmel nfft (cdr mr) (fx+ 56 mbytes)))))))))
+
+  ;; Stream Whisper vocab, derive WhisperMeta, and stream tensor directory from voff.
+  (def- (stream-whisper-vocab !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (hp GgmlWhisperHparams)
+                                   (nmel i64) (nfft i64) (mel-raw str) (voff i64))
+    -> (pair bool (pair str (? GgmlWhisperModel))) !e
+    (let ((vh (read-exact read-at fsize voff 4)))
+      (if (not (car vh))
+        (cons nil (cons "truncated Whisper vocab count" nil))
+        (let* ((ntok (i32-at (cdr vh) 0)) (nv (ggmlwhisperhparams-n-vocab hp))
+               (multi (fx>= nv 51865)))
+          (cond
+            ((or (fx< ntok 1) (fx> ntok nv))
+             (cons nil (cons "Whisper vocab n_tokens out of range" nil)))
+            ((and (fx< ntok nv) (or (fx< nv 51864) (not (fx= ntok (if multi 50257 50256)))))
+             (cons nil (cons "Whisper n_tokens < n_vocab requires the standard vocabulary (50256 base tokens for n_vocab 51864, 50257 for n_vocab >= 51865)" nil)))
+            (t (let ((vr (read-vocab-loop read-at fsize (fx+ voff 4) ntok nil)))
+                 (if (not (car vr))
+                   (cons nil (cons (car (cdr vr)) nil))
+                   (let* ((was-std (fx< ntok nv))
+                          (full-toks (if was-std
+                                       (append (cdr (cdr (cdr vr)))
+                                               (fill-std-whisper-toks ntok nv multi (if multi (fx- nv 51766) 99) nil))
+                                       (cdr (cdr (cdr vr))))))
+                     (finish-whisper-stream read-at fsize hp nmel nfft mel-raw full-toks was-std
+                                            (car (cdr (cdr vr)))))))))))))
+
+  ;; Derive the WhisperMeta inventory from the full vocabulary and stream the tensor directory from toff.
+  (def- (finish-whisper-stream !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (hp GgmlWhisperHparams)
+                                    (nmel i64) (nfft i64) (mel-raw str) (full-toks (list str)) (was-std bool)
+                                    (toff i64))
+    -> (pair bool (pair str (? GgmlWhisperModel))) !e
+    (let ((dm (derive-whisper-meta full-toks (ggmlwhisperhparams-n-vocab hp) was-std)))
+      (if (not (car dm))
+        (cons nil (cons (car (cdr dm)) nil))
+        (let ((wm (cdr (cdr dm)))
+              (tr (read-tensors-eof read-at fsize toff (map) nil)))
+          (cond
+            ((or (not (car tr)) (null wm))
+             (cons nil (cons (car (cdr tr)) nil)))
+            ((null (cdr (cdr tr)))
+             (cons nil (cons "Whisper ggml contains zero tensors" nil)))
+            (t (cons t (cons "" (make-ggmlwhispermodel hp nmel nfft mel-raw
+                                                       full-toks wm (cdr (cdr tr)) fsize)))))))))
+
+  ;; Pure in-memory buffer wrapper for ggml-stream-whisper.
+  (def ggml-parse-whisper ((b str)) -> (pair bool (pair str (? GgmlWhisperModel)))
+    (ggml-stream-whisper (ggml-buf-reader b) (len b)))
+
+  ;; Convert GGUF tensor list into GgmlTensor list, rejecting unsupported dtypes by tensor name.
+  (def- gguf->vad-tensors ((ts (list gs/GgufTensor)) (fsize i64) (acc (list GgmlTensor)))
+    -> (pair bool (pair str (list GgmlTensor)))
+    (if (null ts)
+      (cons t (cons "" (reverse acc)))
+      (let* ((t0 (car ts)) (nm (gs/gguftensor-name t0)) (dt (gs/gguftensor-dtype t0))
+             (off (gs/gguftensor-offset t0)) (nb (gs/gguftensor-nbytes t0)))
+        (cond
+          ((not (ggml-supported-dtype-p dt))
+           (cons nil (cons (cat "unsupported ggml tensor type "
+                                (cat (ggml-dtype-name dt) (cat " on tensor '" (cat nm "'")))) nil)))
+          ((or (fx<= nb 0) (fx> off fsize) (fx> nb (fx- fsize off)))
+           (cons nil (cons (cat "truncated payload on VAD tensor '" (cat nm "'")) nil)))
+          (t (gguf->vad-tensors (cdr ts) fsize
+                               (cons (make-ggmltensor nm (gs/gguftensor-dims t0) dt off nb) acc)))))))
+
+  ;; Read n i32 values from s starting at byte off.
+  (def- i32-list ((s str) (off i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc) (i32-list s (fx+ off 4) (fx- n 1) (cons (i32-at s off) acc))))
+
+  ;; Every 3rd element of xs starting at index i (one column of the encoder (in, out, kernel) triples).
+  (def- every-3rd ((xs (list i64)) (i i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (fxmod i 3) 0) (every-3rd (cdr xs) (fx+ i 1) (cons (car xs) acc)))
+      (t (every-3rd (cdr xs) (fx+ i 1) acc))))
+
+  ;; True when every element of xs lies in [lo, hi].
+  (def- all-between-p ((xs (list i64)) (lo i64) (hi i64)) -> bool
+    (cond ((null xs) t) ((or (fx< (car xs) lo) (fx> (car xs) hi)) nil) (t (all-between-p (cdr xs) lo hi))))
+
+  ;; True when encoder layer i + 1 reads what layer i writes (in[i + 1] == out[i]).
+  (def- chain-ok-p ((ins (list i64)) (outs (list i64))) -> bool
+    (cond
+      ((or (null ins) (null outs) (null (cdr ins))) t)
+      ((fx= (cadr ins) (car outs)) (chain-ok-p (cdr ins) (cdr outs)))
+      (t nil)))
+
+  ;; Why a Silero VAD ggml header cannot be packed, or nil: model type silero-16k, Silero version >= 5,
+  ;; window 512 and context 64 samples, four kernel-3 encoder layers that chain, an LSTM fed by the last encoder
+  ;; layer, and a one-output final conv fed by the LSTM, every dim in 1..1024.
+  (def- vad-hparams-error ((hp GgmlVadHparams)) -> (? str)
+    (let ((ins (ggmlvadhparams-enc-in hp)) (outs (ggmlvadhparams-enc-out hp)) (ver (ggmlvadhparams-version hp)))
+      (cond
+        ((not (equal (ggmlvadhparams-model-type hp) "silero-16k")) "Silero VAD ggml model type must be silero-16k")
+        ((or (fx< (car ver) 5) (fx< (cadr ver) 0) (fx< (at ver 2) 0)) "Silero VAD ggml version must be 5.x or later")
+        ((or (not (fx= (ggmlvadhparams-window hp) 512)) (not (fx= (ggmlvadhparams-context hp) 64)))
+         "Silero VAD ggml window/context must be 512/64 samples")
+        ((not (all-between-p (ggmlvadhparams-kernels hp) 3 3)) "Silero VAD encoder kernels must all be 3")
+        ((or (not (all-between-p ins 1 1024)) (not (all-between-p outs 1 1024))
+             (not (all-between-p (list (ggmlvadhparams-lstm-in hp) (ggmlvadhparams-lstm-hid hp)) 1 1024)))
+         "Silero VAD ggml dims must lie in 1..1024")
+        ((or (not (chain-ok-p ins outs)) (not (fx= (ggmlvadhparams-lstm-in hp) (at outs 3)))
+             (not (fx= (ggmlvadhparams-final-in hp) (ggmlvadhparams-lstm-hid hp))) (not (fx= (ggmlvadhparams-final-out hp) 1)))
+         "Silero VAD ggml encoder/LSTM/final-conv dims do not chain")
+        (t nil))))
+
+  ;; Parse the convert-silero-vad-to-ggml.py header after the magic: (ok . (err . (tensor-offset . hparams))).
+  (def- (read-vad-header !e) ((read-at (fn (i64 i64) str !e)) (fsize i64))
+    -> (pair bool (pair str (pair i64 (? GgmlVadHparams)))) !e
+    (let ((lr (read-exact read-at fsize 4 4)))
+      (if (not (car lr))
+        (cons nil (cons "truncated Silero VAD ggml header" (cons 0 nil)))
+        (let ((sl (i32-at (cdr lr) 0)))
+          (if (or (fx< sl 1) (fx> sl 64))
+            (cons nil (cons "Silero VAD ggml header model-type length out of range 1..64" (cons 0 nil)))
+            (let ((hr (read-exact read-at fsize 8 (fx+ sl 88))))
+              (if (not (car hr))
+                (cons nil (cons "truncated Silero VAD ggml header" (cons 0 nil)))
+                (let* ((h (cdr hr)) (vs (i32-list h sl 22 nil)) (enc (sub-list vs 6 12))
+                       (hp (make-ggmlvadhparams (sub h 0 sl) (sub-list vs 0 3) (at vs 3) (at vs 4)
+                                                (every-3rd enc 0 nil) (every-3rd (cdr enc) 0 nil)
+                                                (every-3rd (cdr (cdr enc)) 0 nil)
+                                                (at vs 18) (at vs 19) (at vs 20) (at vs 21)))
+                       (err (if (fx= (at vs 5) 4) (vad-hparams-error hp) "Silero VAD ggml must have 4 encoder layers")))
+                  (if (null err)
+                    (cons t (cons "" (cons (fx+ sl 96) hp)))
+                    (cons nil (cons err (cons 0 nil))))))))))))
+
+  ;; Elements [lo, lo + n) of xs.
+  (def- sub-list ((xs (list i64)) (lo i64) (n i64)) -> (list i64)
+    (cond
+      ((or (null xs) (fx<= n 0)) nil)
+      ((fx> lo 0) (sub-list (cdr xs) (fx- lo 1) n))
+      (t (cons (car xs) (sub-list (cdr xs) 0 (fx- n 1))))))
+
+  ;; Stream a Silero VAD v5 file in whisper.cpp ggml (0x67676d6c magic + convert-silero-vad-to-ggml.py header +
+  ;; tensors) or GGUF format via effect-polymorphic reader.
+  (def (ggml-stream-vad !e) ((read-at (fn (i64 i64) str !e)) (fsize i64))
+    -> (pair bool (pair str (? GgmlVadModel))) !e
+    (let ((hr (read-exact read-at fsize 0 4)))
+      (if (not (car hr))
+        (cons nil (cons "truncated Silero VAD ggml header" nil))
+        (let ((magic (ad/u32 (cdr hr) 0)))
+          (cond
+            ((fx= magic (ggml-magic))
+             (let ((vh (read-vad-header read-at fsize)))
+               (if (not (car vh))
+                 (cons nil (cons (car (cdr vh)) nil))
+                 (let ((tr (read-tensors-eof read-at fsize (car (cdr (cdr vh))) (map) nil)))
+                   (cond
+                     ((not (car tr)) (cons nil (cons (car (cdr tr)) nil)))
+                     ((null (cdr (cdr tr))) (cons nil (cons "Silero VAD ggml contains zero tensors" nil)))
+                     (t (cons t (cons "" (make-ggmlvadmodel (cdr (cdr (cdr vh))) (cdr (cdr tr)) fsize)))))))))
+            ((equal (cdr hr) "GGUF")
+             (let* ((hcap (if (fx> fsize 4194304) 4194304 fsize))
+                    (hb (read-exact read-at fsize 0 hcap)))
+               (if (not (car hb))
+                 (cons nil (cons "failed reading GGUF header for Silero VAD" nil))
+                 (let* ((pr (gs/gguf-parse-header (cdr hb)))
+                        (hdr (cdr (cdr pr))))
+                   (if (or (not (car pr)) (null hdr))
+                     (cons nil (cons (car (cdr pr)) nil))
+                     (let ((vr (gguf->vad-tensors (gs/ggufheader-tensors hdr) fsize nil)))
+                       (if (not (car vr))
+                         (cons nil (cons (car (cdr vr)) nil))
+                         (cons t (cons "" (make-ggmlvadmodel nil (cdr (cdr vr)) fsize))))))))))
+            (t (cons nil (cons "bad Silero VAD ggml magic (expected 0x67676d6c or GGUF)" nil))))))))
+
+  ;; Pure in-memory buffer wrapper for ggml-stream-vad.
+  (def ggml-parse-vad ((b str)) -> (pair bool (pair str (? GgmlVadModel)))
+    (ggml-stream-vad (ggml-buf-reader b) (len b)))
+
+  ;; ---- Binary ggml writers for deterministic synthetic round-trip testing ----
+
+  ;; Encode list of i32 dimensions as little-endian u32 bytes.
+  (def- enc-i32s ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (enc-i32s (cdr xs) (cons (ad/le32 (car xs)) acc))))
+
+  ;; Encode length-prefixed vocab entries.
+  (def- enc-vocab ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (let ((s (car xs)))
+        (enc-vocab (cdr xs) (cons (cat (ad/le32 (len s)) s) acc)))))
+
+  ;; Encode sequence of ggml tensor records.
+  (def- enc-ggml-tensors ((ts (list GgmlWriteTensor)) (acc (list str))) -> str
+    (if (null ts)
+      (bytes-concat (reverse acc))
+      (let* ((t0 (car ts)) (nm (ggmlwritetensor-name t0)) (ds (ggmlwritetensor-dims t0))
+             (rec (bytes-concat (list (ad/le32 (len ds)) (ad/le32 (len nm))
+                                      (ad/le32 (ggmlwritetensor-dtype t0))
+                                      (enc-i32s ds nil) nm (ggmlwritetensor-raw t0)))))
+        (enc-ggml-tensors (cdr ts) (cons rec acc)))))
+
+  ;; Serialize a complete whisper.cpp ggml binary file.
+  (def ggml-write-whisper ((hp GgmlWhisperHparams) (n-mel i64) (n-fft i64) (mel-raw str)
+                           (tokens (list str)) (tensors (list GgmlWriteTensor))) -> str
+    (bytes-concat
+      (list (ad/le32 (ggml-magic))
+            (ad/le32 (ggmlwhisperhparams-n-vocab hp))
+            (ad/le32 (ggmlwhisperhparams-n-audio-ctx hp))
+            (ad/le32 (ggmlwhisperhparams-n-audio-state hp))
+            (ad/le32 (ggmlwhisperhparams-n-audio-head hp))
+            (ad/le32 (ggmlwhisperhparams-n-audio-layer hp))
+            (ad/le32 (ggmlwhisperhparams-n-text-ctx hp))
+            (ad/le32 (ggmlwhisperhparams-n-text-state hp))
+            (ad/le32 (ggmlwhisperhparams-n-text-head hp))
+            (ad/le32 (ggmlwhisperhparams-n-text-layer hp))
+            (ad/le32 (ggmlwhisperhparams-n-mels hp))
+            (ad/le32 (ggmlwhisperhparams-ftype hp))
+            (ad/le32 n-mel) (ad/le32 n-fft) mel-raw
+            (ad/le32 (len tokens)) (enc-vocab tokens nil)
+            (enc-ggml-tensors tensors nil))))
+
+  ;; The official convert-silero-vad-to-ggml.py header for a Silero v5.1.2 model with the given STFT bin count,
+  ;; four encoder output channel counts and LSTM hidden size (real Silero: 129, 128 64 64 128, 128).
+  (def ggml-vad-hparams-for ((n-bins i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (hid i64)) -> GgmlVadHparams
+    (make-ggmlvadhparams "silero-16k" (list 5 1 2) 512 64 (list n-bins c0 c1 c2) (list c0 c1 c2 c3)
+                         (list 3 3 3 3) c3 hid hid 1))
+
+  ;; Interleave encoder (in, out, kernel) triples for the header.
+  (def- enc-triples ((ins (list i64)) (outs (list i64)) (ks (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null ins) (null outs) (null ks))
+      (reverse acc)
+      (enc-triples (cdr ins) (cdr outs) (cdr ks) (cons (car ks) (cons (car outs) (cons (car ins) acc))))))
+
+  ;; Serialize a Silero VAD ggml binary file exactly as convert-silero-vad-to-ggml.py lays it out: magic, header,
+  ;; then the tensor stream.
+  (def ggml-write-vad ((hp GgmlVadHparams) (tensors (list GgmlWriteTensor))) -> str
+    (let ((mt (ggmlvadhparams-model-type hp)))
+      (bytes-concat
+        (list (ad/le32 (ggml-magic)) (ad/le32 (len mt)) mt
+              (enc-i32s (append (ggmlvadhparams-version hp)
+                                (append (list (ggmlvadhparams-window hp) (ggmlvadhparams-context hp)
+                                              (len (ggmlvadhparams-enc-in hp)))
+                                        (append (enc-triples (ggmlvadhparams-enc-in hp) (ggmlvadhparams-enc-out hp)
+                                                             (ggmlvadhparams-kernels hp) nil)
+                                                (list (ggmlvadhparams-lstm-in hp) (ggmlvadhparams-lstm-hid hp)
+                                                      (ggmlvadhparams-final-in hp) (ggmlvadhparams-final-out hp)))))
+                        nil)
+              (enc-ggml-tensors tensors nil)))))
+)

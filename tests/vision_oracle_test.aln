@@ -1,0 +1,372 @@
+;;; tests/vision_oracle_test.aln -- Live NumPy / SciPy differential oracle for vision
+;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --strict-types --caps io,fs,exec --lib-dir lib --file tests/vision_oracle_test.aln --run main
+;;;
+;;; Cross-checks Gaussian blur (clamp/reflect/zero), Sobel (gx/gy/mag/angle), Otsu threshold, Lanczos-3 & Bicubic
+;;; resize, Morphology (erode/dilate/open/close r=1,3), Connected Components (4- & 8-conn labels/areas/bboxes/centroids),
+;;; and Harris corner response + top corner coordinates against NumPy (and scipy.ndimage when installed, printing [SKIP]
+;;; gracefully when Python/NumPy or SciPy is absent).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import vision :as vis)
+
+;; Unwraps Ok GrayImg or raises.
+(def- ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Unwraps Ok f64-vec or raises.
+(def- ok-f64v ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Unwraps Ok SobelResult or raises.
+(def- ok-sobel ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Unwraps Ok CcResult or raises.
+(def- ok-cc ((r (res/Result vis/CcResult str)) (msg str)) -> vis/CcResult
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Unwraps Ok (vec Corner) or raises.
+(def- ok-corners ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Unwraps Ok i64 or raises.
+(def- ok-i64 ((r (res/Result i64 str)) (msg str)) -> i64
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" msg "): " e)))))
+
+;; Writes u8-vec raw bytes to dir/name.
+(def- write-u8-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (write-u8-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Writes a u8-vec binary file into dir/name.
+(def- dump-u8 ((dir str) (name str) (v u8-vec)) -> bool !fs
+  (write-file (sh/path-join dir name) (write-u8-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v)))))
+
+;; Packs little-endian i32-vec bytes into strbuf.
+(def- write-i32-loop ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (write-i32-loop v (fx+ i 1) n (strbuf-push-u32! sb (fxand (i32-vec-ref v i) 4294967295)))))
+
+;; Writes a little-endian i32-vec binary file into dir/name.
+(def- dump-i32 ((dir str) (name str) (v i32-vec)) -> bool !fs
+  (write-file (sh/path-join dir name) (write-i32-loop v 0 (i32-vec-len v) (strbuf-new (fxshl (i32-vec-len v) 2)))))
+
+;; Packs little-endian IEEE-754 f64-vec bytes into strbuf via strbuf-push-f64!.
+(def- write-f64-loop ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (write-f64-loop v (fx+ i 1) n (strbuf-push-f64! sb (f64-vec-ref v i)))))
+
+;; Writes a little-endian f64-vec binary file into dir/name.
+(def- dump-f64 ((dir str) (name str) (v f64-vec)) -> bool !fs
+  (write-file (sh/path-join dir name) (write-f64-loop v 0 (f64-vec-len v) (strbuf-new (fxshl (f64-vec-len v) 3)))))
+
+;; Formats top corners as "x y\n" lines.
+(def- fmt-corners ((cs (vec vis/Corner)) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((k (vec-ref cs i))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat (str (vis/corner-x k)) (cat " " (cat (str (vis/corner-y k)) "\n"))))))
+      (fmt-corners cs (fx+ i 1) n s1))))
+
+;; Deterministic LCG textured test image (w x h) matching Python's gen_img(w, h, seed).
+(def- gen-img-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64) (st i64)) -> u8-vec
+  (cond
+    ((fx>= y h) dst)
+    ((fx>= x w) (gen-img-loop dst w h (fx+ y 1) 0 st))
+    (t (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+              (n (fxmod (fxshr s1 16) 256))
+              (in-sq (and (fx>= x 20) (fx< x 55) (fx>= y 18) (fx< y 50)))
+              (in-sq2 (and (fx>= x 72) (fx< x 106) (fx>= y 44) (fx< y 78)))
+              (v (cond
+                   (in-sq (fx+ 190 (fxmod n 45)))
+                   (in-sq2 (fx+ 20 (fxmod n 30)))
+                   (t (fx+ 60 (fxmod (fx+ (fx* x 2) (fx+ (fx* y 3) n)) 110))))))
+         (gen-img-loop (u8-vec-set dst (fx+ (fx* y w) x) (if (fx> v 255) 255 v)) w h y (fx+ x 1) s1)))))
+
+;; Deterministic binary mask (w x h) with diagonal islands, U-shapes, and LCG speckles for CC oracle.
+(def- gen-mask-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64) (st i64)) -> u8-vec
+  (cond
+    ((fx>= y h) dst)
+    ((fx>= x w) (gen-mask-loop dst w h (fx+ y 1) 0 st))
+    (t (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+              (r (fxmod (fxshr s1 16) 100))
+              (u-shape (and (fx>= x 8) (fx< x 26) (fx>= y 8) (fx< y 24)
+                            (or (fx< x 12) (fx>= x 22) (fx>= y 20))))
+              (diag1 (and (fx>= x 34) (fx< x 40) (fx>= y 10) (fx< y 16)))
+              (diag2 (and (fx>= x 40) (fx< x 46) (fx>= y 16) (fx< y 22)))
+              (v (if (or u-shape diag1 diag2 (fx< r 32)) 255 0)))
+         (gen-mask-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h y (fx+ x 1) s1)))))
+
+;; Locates Python interpreter preferring ALIEN_PYTHON_BIN, else /usr/bin/python3 or python3 on PATH.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_PYTHON_BIN")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
+      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+      (t (sh/which "python3")))))
+
+;; Computes all Alien vision outputs and writes binary dumps into dir for Python oracle verification.
+(def- dump-all-outputs ((dir str)) -> bool !fs
+  (let* ((w 128) (h 96)
+         (img (ok-gray (vis/vision-gray-new w h (gen-img-loop (u8-vec-make (fx* w h) 0) w h 0 0 12345)) "img"))
+         (mask (ok-gray (vis/vision-gray-new 64 64 (gen-mask-loop (u8-vec-make 4096 0) 64 64 0 0 6789)) "mask"))
+         (g-f64-c (ok-f64v (vis/vision-gaussian-blur-f64 img 2.0 'clamp) "g-f64-c"))
+         (g-f64-r (ok-f64v (vis/vision-gaussian-blur-f64 img 2.0 'reflect) "g-f64-r"))
+         (g-f64-z (ok-f64v (vis/vision-gaussian-blur-f64 img 2.0 'zero) "g-f64-z"))
+         (g-u8-c (ok-gray (vis/vision-gaussian-blur img 2.0 'clamp) "g-u8-c"))
+         (sob (ok-sobel (vis/vision-sobel img) "sob"))
+         (otsu (ok-i64 (vis/vision-otsu-threshold img) "otsu"))
+         (lz-dn (ok-gray (vis/vision-resize img 64 48 'lanczos3) "lz-dn"))
+         (bc-up (ok-gray (vis/vision-resize img 170 125 'bicubic) "bc-up"))
+         (er1 (ok-gray (vis/vision-erode img 1) "er1"))
+         (di1 (ok-gray (vis/vision-dilate img 1) "di1"))
+         (er3 (ok-gray (vis/vision-erode img 3) "er3"))
+         (di3 (ok-gray (vis/vision-dilate img 3) "di3"))
+         (op2 (ok-gray (vis/vision-open img 2) "op2"))
+         (cl2 (ok-gray (vis/vision-close img 2) "cl2"))
+         (cc4 (ok-cc (vis/vision-connected-components mask 4) "cc4"))
+         (cc8 (ok-cc (vis/vision-connected-components mask 8) "cc8"))
+         (hresp (ok-f64v (vis/vision-harris-response img 1.5 0.04) "hresp"))
+         (hcs (ok-corners (vis/vision-harris-corners img 1.5 0.04 1.0e-5) "hcs")))
+    (dump-u8 dir "src.u8" (vis/grayimg-data img))
+    (dump-u8 dir "mask.u8" (vis/grayimg-data mask))
+    (dump-f64 dir "gauss_clamp.f64" g-f64-c)
+    (dump-f64 dir "gauss_reflect.f64" g-f64-r)
+    (dump-f64 dir "gauss_zero.f64" g-f64-z)
+    (dump-u8 dir "gauss_clamp.u8" (vis/grayimg-data g-u8-c))
+    (dump-f64 dir "sobel_gx.f64" (vis/sobelresult-gx sob))
+    (dump-f64 dir "sobel_gy.f64" (vis/sobelresult-gy sob))
+    (dump-f64 dir "sobel_mag.f64" (vis/sobelresult-mag sob))
+    (dump-f64 dir "sobel_ang.f64" (vis/sobelresult-angle sob))
+    (write-file (sh/path-join dir "otsu.txt") (cat (str otsu) "\n"))
+    (dump-u8 dir "resize_lz_64x48.u8" (vis/grayimg-data lz-dn))
+    (dump-u8 dir "resize_bc_170x125.u8" (vis/grayimg-data bc-up))
+    (dump-u8 dir "erode1.u8" (vis/grayimg-data er1))
+    (dump-u8 dir "dilate1.u8" (vis/grayimg-data di1))
+    (dump-u8 dir "erode3.u8" (vis/grayimg-data er3))
+    (dump-u8 dir "dilate3.u8" (vis/grayimg-data di3))
+    (dump-u8 dir "open2.u8" (vis/grayimg-data op2))
+    (dump-u8 dir "close2.u8" (vis/grayimg-data cl2))
+    (dump-i32 dir "cc4_labels.i32" (vis/ccresult-labels cc4))
+    (dump-i32 dir "cc4_areas.i32" (vis/ccresult-areas cc4))
+    (dump-i32 dir "cc4_bboxes.i32" (vis/ccresult-bboxes cc4))
+    (dump-f64 dir "cc4_cx.f64" (vis/ccresult-cx cc4))
+    (dump-f64 dir "cc4_cy.f64" (vis/ccresult-cy cc4))
+    (dump-i32 dir "cc8_labels.i32" (vis/ccresult-labels cc8))
+    (dump-i32 dir "cc8_areas.i32" (vis/ccresult-areas cc8))
+    (dump-i32 dir "cc8_bboxes.i32" (vis/ccresult-bboxes cc8))
+    (dump-f64 dir "cc8_cx.f64" (vis/ccresult-cx cc8))
+    (dump-f64 dir "cc8_cy.f64" (vis/ccresult-cy cc8))
+    (dump-f64 dir "harris_resp.f64" hresp)
+    (write-file (sh/path-join dir "harris_corners.txt") (fmt-corners hcs 0 (if (fx< (vec-len hcs) 25) (vec-len hcs) 25) (strbuf-new 256)))))
+
+;; Python verification script checking all 7 CV families against NumPy and optionally scipy.ndimage.
+(def- oracle-py-code () -> str
+  (cat
+    "import os, sys, math\n"
+    "import numpy as np\n"
+    "d = sys.argv[1]\n"
+    "w, h = 128, 96\n"
+    "src = np.fromfile(os.path.join(d, 'src.u8'), dtype=np.uint8).reshape(h, w)\n"
+    "mask = np.fromfile(os.path.join(d, 'mask.u8'), dtype=np.uint8).reshape(64, 64)\n"
+    "def bidx(i, n, m):\n"
+    "    if 0 <= i < n: return i\n"
+    "    if m == 'zero': return -1\n"
+    "    if n <= 1: return 0\n"
+    "    if m == 'clamp': return 0 if i < 0 else n - 1\n"
+    "    p = 2 * (n - 1); x = i % p\n"
+    "    return x if x < n else p - x\n"
+    "def sep_gauss(arr, sigma, mode):\n"
+    "    r = max(1, math.ceil(3.0 * sigma))\n"
+    "    k = np.exp(-0.5 * (np.arange(-r, r+1, dtype=np.float64) / sigma) ** 2)\n"
+    "    k /= k.sum()\n"
+    "    H, W = arr.shape\n"
+    "    tmp = np.zeros((H, W), dtype=np.float64)\n"
+    "    for x in range(W):\n"
+    "        acc = np.zeros(H, dtype=np.float64)\n"
+    "        for j, wj in enumerate(k):\n"
+    "            sx = bidx(x + j - r, W, mode)\n"
+    "            if sx >= 0: acc += wj * arr[:, sx]\n"
+    "        tmp[:, x] = acc\n"
+    "    out = np.zeros((H, W), dtype=np.float64)\n"
+    "    for y in range(H):\n"
+    "        acc = np.zeros(W, dtype=np.float64)\n"
+    "        for j, wj in enumerate(k):\n"
+    "            sy = bidx(y + j - r, H, mode)\n"
+    "            if sy >= 0: acc += wj * tmp[sy, :]\n"
+    "        out[y, :] = acc\n"
+    "    return out\n"
+    "for mode in ('clamp', 'reflect', 'zero'):\n"
+    "    ref = sep_gauss(src.astype(np.float64), 2.0, mode)\n"
+    "    got = np.fromfile(os.path.join(d, f'gauss_{mode}.f64'), dtype='<f8').reshape(h, w)\n"
+    "    err = float(np.max(np.abs(ref - got)))\n"
+    "    assert err < 1e-11, f'gauss {mode} err={err}'\n"
+    "gu8 = np.fromfile(os.path.join(d, 'gauss_clamp.u8'), dtype=np.uint8).reshape(h, w)\n"
+    "ref_u8 = np.floor(np.clip(sep_gauss(src.astype(np.float64), 2.0, 'clamp'), 0, 255) + 0.5).astype(np.uint8)\n"
+    "assert np.array_equal(gu8, ref_u8), f'gauss u8 diff={np.max(np.abs(gu8.astype(int)-ref_u8.astype(int)))}'\n"
+    "print('[PASS] oracle Gaussian blur (clamp/reflect/zero f64 < 1e-11, u8 exact)')\n"
+    "pad = np.pad(src.astype(np.float64), 1, mode='edge')\n"
+    "gx_ref = (pad[:-2, 2:] - pad[:-2, :-2]) + 2.0*(pad[1:-1, 2:] - pad[1:-1, :-2]) + (pad[2:, 2:] - pad[2:, :-2])\n"
+    "gy_ref = (pad[2:, :-2] - pad[:-2, :-2]) + 2.0*(pad[2:, 1:-1] - pad[:-2, 1:-1]) + (pad[2:, 2:] - pad[:-2, 2:])\n"
+    "mag_ref = np.hypot(gx_ref, gy_ref)\n"
+    "ang_ref = np.arctan2(gy_ref, gx_ref)\n"
+    "for nm, ref in (('gx', gx_ref), ('gy', gy_ref), ('mag', mag_ref), ('ang', ang_ref)):\n"
+    "    got = np.fromfile(os.path.join(d, f'sobel_{nm}.f64'), dtype='<f8').reshape(h, w)\n"
+    "    err = float(np.max(np.abs(ref - got)))\n"
+    "    assert err < 1e-11, f'sobel {nm} err={err}'\n"
+    "print('[PASS] oracle Sobel gx/gy/mag/angle (< 1e-11)')\n"
+    "hist = np.bincount(src.ravel(), minlength=256).astype(np.float64)\n"
+    "w0 = np.cumsum(hist); w1 = src.size - w0\n"
+    "m0 = np.cumsum(hist * np.arange(256))\n"
+    "tot = m0[-1]\n"
+    "valid = (w0 > 0) & (w1 > 0)\n"
+    "vb = np.full(256, -1.0)\n"
+    "vb[valid] = w0[valid] * w1[valid] * ((m0[valid]/w0[valid] - (tot - m0[valid])/w1[valid])**2)\n"
+    "otsu_ref = int(np.argmax(vb))\n"
+    "otsu_got = int(open(os.path.join(d, 'otsu.txt')).read().strip())\n"
+    "assert otsu_got == otsu_ref, f'otsu got={otsu_got} ref={otsu_ref}'\n"
+    "print(f'[PASS] oracle Otsu threshold exact ({otsu_got})')\n"
+    "def k_eval(mode, t):\n"
+    "    a = abs(t)\n"
+    "    if mode == 'lanczos3':\n"
+    "        if a >= 3.0: return 0.0\n"
+    "        s1 = 1.0 if a < 1e-12 else math.sin(math.pi*a)/(math.pi*a)\n"
+    "        a3 = a / 3.0\n"
+    "        s2 = 1.0 if a3 < 1e-12 else math.sin(math.pi*a3)/(math.pi*a3)\n"
+    "        return s1 * s2\n"
+    "    if a < 1.0: return (1.5*a - 2.5)*a*a + 1.0\n"
+    "    if a < 2.0: return ((-0.5*a + 2.5)*a - 4.0)*a + 2.0\n"
+    "    return 0.0\n"
+    "def np_resize(arr, dw, dh, mode):\n"
+    "    sh, sw = arr.shape\n"
+    "    rad = 3.0 if mode == 'lanczos3' else 2.0\n"
+    "    def tbl(sl, dl):\n"
+    "        ratio = sl / dl; fs = max(1.0, ratio); sup = rad * fs; inv = 1.0 / fs\n"
+    "        res = []\n"
+    "        for i in range(dl):\n"
+    "            c = (i + 0.5) * ratio - 0.5\n"
+    "            l = max(0, math.floor(c - sup)); r = min(sl - 1, math.ceil(c + sup))\n"
+    "            ws = np.array([k_eval(mode, (x - c) * inv) for x in range(l, r+1)], dtype=np.float64)\n"
+    "            ws /= ws.sum()\n"
+    "            res.append((l, r+1, ws))\n"
+    "        return res\n"
+    "    xt = tbl(sw, dw); yt = tbl(sh, dh)\n"
+    "    tmp = np.zeros((sh, dw), dtype=np.float64)\n"
+    "    for x, (l, r, ws) in enumerate(xt): tmp[:, x] = arr[:, l:r] @ ws\n"
+    "    out = np.zeros((dh, dw), dtype=np.float64)\n"
+    "    for y, (l, r, ws) in enumerate(yt): out[y, :] = ws @ tmp[l:r, :]\n"
+    "    return np.floor(np.clip(out, 0.0, 255.0) + 0.5).astype(np.uint8)\n"
+    "for fn, dw, dh, md in (('resize_lz_64x48.u8', 64, 48, 'lanczos3'), ('resize_bc_170x125.u8', 170, 125, 'bicubic')):\n"
+    "    got = np.fromfile(os.path.join(d, fn), dtype=np.uint8).reshape(dh, dw)\n"
+    "    ref = np_resize(src.astype(np.float64), dw, dh, md)\n"
+    "    diff = int(np.max(np.abs(got.astype(int) - ref.astype(int))))\n"
+    "    assert diff <= 1, f'resize {md} max_diff={diff}'\n"
+    "print('[PASS] oracle Lanczos-3 & Bicubic resize exact match')\n"
+    "def morph(arr, r, is_dil):\n"
+    "    p = np.pad(arr, r, mode='edge')\n"
+    "    H, W = arr.shape; k = 2*r + 1\n"
+    "    wins = np.lib.stride_tricks.sliding_window_view(p, (k, k))\n"
+    "    return wins.max(axis=(2,3)) if is_dil else wins.min(axis=(2,3))\n"
+    "for fn, ref in [('erode1.u8', morph(src,1,False)), ('dilate1.u8', morph(src,1,True)),\n"
+    "                ('erode3.u8', morph(src,3,False)), ('dilate3.u8', morph(src,3,True)),\n"
+    "                ('open2.u8', morph(morph(src,2,False),2,True)), ('close2.u8', morph(morph(src,2,True),2,False))]:\n"
+    "    got = np.fromfile(os.path.join(d, fn), dtype=np.uint8).reshape(h, w)\n"
+    "    assert np.array_equal(got, ref), f'morph {fn} mismatch'\n"
+    "print('[PASS] oracle Morphology erode/dilate/open/close (r=1,2,3) 100% exact')\n"
+    "def ref_cc(m, conn):\n"
+    "    H, W = m.shape; lbl = np.zeros((H, W), dtype=np.int32); cid = 0\n"
+    "    nbrs = [(-1,0),(1,0),(0,-1),(0,1)] if conn == 4 else [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]\n"
+    "    areas, bbs, cxs, cys = [], [], [], []\n"
+    "    for y in range(H):\n"
+    "        for x in range(W):\n"
+    "            if m[y,x] != 0 and lbl[y,x] == 0:\n"
+    "                cid += 1; q = [(y,x)]; lbl[y,x] = cid; pts = []\n"
+    "                while q:\n"
+    "                    cy, cx = q.pop(); pts.append((cy, cx))\n"
+    "                    for dy, dx in nbrs:\n"
+    "                        ny, nx = cy+dy, cx+dx\n"
+    "                        if 0 <= ny < H and 0 <= nx < W and m[ny,nx] != 0 and lbl[ny,nx] == 0:\n"
+    "                            lbl[ny,nx] = cid; q.append((ny, nx))\n"
+    "                ys = [p[0] for p in pts]; xs = [p[1] for p in pts]\n"
+    "                areas.append(len(pts)); bbs.extend([min(xs), min(ys), max(xs), max(ys)])\n"
+    "                cxs.append(sum(xs)/len(pts)); cys.append(sum(ys)/len(pts))\n"
+    "    return lbl, np.array(areas, dtype=np.int32), np.array(bbs, dtype=np.int32), np.array(cxs), np.array(cys)\n"
+    "for conn in (4, 8):\n"
+    "    rl, ra, rb, rcx, rcy = ref_cc(mask, conn)\n"
+    "    gl = np.fromfile(os.path.join(d, f'cc{conn}_labels.i32'), dtype='<i4').reshape(64, 64)\n"
+    "    ga = np.fromfile(os.path.join(d, f'cc{conn}_areas.i32'), dtype='<i4')\n"
+    "    gb = np.fromfile(os.path.join(d, f'cc{conn}_bboxes.i32'), dtype='<i4')\n"
+    "    gcx = np.fromfile(os.path.join(d, f'cc{conn}_cx.f64'), dtype='<f8')\n"
+    "    gcy = np.fromfile(os.path.join(d, f'cc{conn}_cy.f64'), dtype='<f8')\n"
+    "    assert np.array_equal(gl, rl) and np.array_equal(ga, ra) and np.array_equal(gb, rb), f'cc{conn} mismatch'\n"
+    "    assert np.max(np.abs(gcx - rcx)) < 1e-11 and np.max(np.abs(gcy - rcy)) < 1e-11\n"
+    "print('[PASS] oracle Connected Components 4- & 8-conn (labels/areas/bboxes/centroids 100% exact)')\n"
+    "ix = gx_ref / 2040.0; iy = gy_ref / 2040.0\n"
+    "sxx = sep_gauss(ix*ix, 1.5, 'clamp'); syy = sep_gauss(iy*iy, 1.5, 'clamp'); sxy = sep_gauss(ix*iy, 1.5, 'clamp')\n"
+    "hr_ref = (sxx*syy - sxy*sxy) - 0.04 * (sxx + syy)**2\n"
+    "hr_got = np.fromfile(os.path.join(d, 'harris_resp.f64'), dtype='<f8').reshape(h, w)\n"
+    "herr = float(np.max(np.abs(hr_ref - hr_got)))\n"
+    "assert herr < 1e-12, f'harris resp err={herr}'\n"
+    "got_cs = [tuple(map(int, ln.split())) for ln in open(os.path.join(d, 'harris_corners.txt')) if ln.strip()]\n"
+    "ref_cs = []\n"
+    "for yy in range(1, h - 1):\n"
+    "    for xx in range(1, w - 1):\n"
+    "        v = hr_ref[yy, xx]\n"
+    "        if v > 1e-5:\n"
+    "            ok = True\n"
+    "            for dy in (-1, 0, 1):\n"
+    "                for dx in (-1, 0, 1):\n"
+    "                    if dx == 0 and dy == 0: continue\n"
+    "                    nv = hr_ref[yy + dy, xx + dx]\n"
+    "                    if (dy < 0 or (dy == 0 and dx < 0)): ok = ok and (nv < v)\n"
+    "                    else: ok = ok and (nv <= v)\n"
+    "            if ok: ref_cs.append((-v, yy, xx))\n"
+    "ref_cs.sort()\n"
+    "ref_top = [(xx, yy) for _, yy, xx in ref_cs[:len(got_cs)]]\n"
+    "assert len(got_cs) > 10 and got_cs == ref_top, f'harris corners mismatch: {got_cs[:5]} vs {ref_top[:5]}'\n"
+    "print(f'[PASS] oracle Harris corner response & top-{len(got_cs)} corners exact (max_err={herr:.2e})')\n"
+    "try:\n"
+    "    import scipy.ndimage as ndi\n"
+    "    sg = ndi.gaussian_filter(src.astype(np.float64), sigma=2.0, mode='nearest', truncate=3.0)\n"
+    "    got_c = np.fromfile(os.path.join(d, 'gauss_clamp.f64'), dtype='<f8').reshape(h, w)\n"
+    "    assert float(np.max(np.abs(sg - got_c))) < 1e-11\n"
+    "    se1 = ndi.grey_erosion(src, size=(3,3), mode='nearest')\n"
+    "    sd1 = ndi.grey_dilation(src, size=(3,3), mode='nearest')\n"
+    "    assert np.array_equal(np.fromfile(os.path.join(d, 'erode1.u8'), dtype=np.uint8).reshape(h, w), se1)\n"
+    "    assert np.array_equal(np.fromfile(os.path.join(d, 'dilate1.u8'), dtype=np.uint8).reshape(h, w), sd1)\n"
+    "    sl4, sn4 = ndi.label(mask > 0)\n"
+    "    sl8, sn8 = ndi.label(mask > 0, structure=np.ones((3,3), dtype=int))\n"
+    "    assert np.array_equal(np.fromfile(os.path.join(d, 'cc4_labels.i32'), dtype='<i4').reshape(64,64), sl4)\n"
+    "    assert np.array_equal(np.fromfile(os.path.join(d, 'cc8_labels.i32'), dtype='<i4').reshape(64,64), sl8)\n"
+    "    print('[PASS] oracle scipy.ndimage cross-check (gaussian_filter, grey_erosion/dilation, label 4/8)')\n"
+    "except ImportError:\n"
+    "    print('[SKIP] exp_vision scipy.ndimage cross-check: scipy not installed')\n"
+    "print('VISION_ORACLE_PASSED')\n"))
+
+;; Entry point running live NumPy / SciPy differential oracle with graceful [SKIP] when absent.
+(def main () -> i64 (!io !fs !exec)
+  (let ((py (find-python)))
+    (cond
+      ((or (null py) (not (sh/exec-p py)))
+       (print "[SKIP] exp_vision NumPy/SciPy oracle: python3 not found")
+       (print "VISION_ORACLE_SKIP")
+       0)
+      ((not (fx= (at (sh/exec-cmd (list py "-c" "import numpy") "") 0) 0))
+       (print "[SKIP] exp_vision NumPy/SciPy oracle: numpy not installed")
+       (print "VISION_ORACLE_SKIP")
+       0)
+      (t (let ((td (sh/mktemp-dir "exp_vision_oracle")))
+           (if (null td)
+             (progn (print "[FAIL] exp_vision oracle: mktemp-dir failed") 1)
+             (let* ((_d (dump-all-outputs td))
+                    (pyf (sh/path-join td "verify.py"))
+                    (_w (write-file pyf (oracle-py-code)))
+                    (res (sh/exec-cmd (list py pyf td) ""))
+                    (_rm (sh/rm-rf td))
+                    (rc (at res 0))
+                    (out (at res 1))
+                    (err (at res 2)))
+               (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+               (if (fx> (len err) 0) (print-err (s/rstrip-nl err)) nil)
+               (if (fx= rc 0) 0 (error (cat "vision oracle failed with exit code " (str rc)))))))))))

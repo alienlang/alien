@@ -1,0 +1,329 @@
+;;; lib/ml/nn.aln -- Pure neural network layers and Mini-GPT architecture
+;;;
+;;; 100% pure (--caps none). Provides deterministic Philox parameter
+;;; initialization, core Transformer layers (Linear, Embedding, RMSNorm,
+;;; LayerNorm, SwiGLU, Causal MHA with NeoX RoPE), and Mini-GPT forward/loss.
+
+(module ml.nn
+  (import ml.philox :as ph)
+  (import ml.shape :as sh)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (export MiniGptCfg make-minigptcfg minigptcfg-p
+          minigptcfg-vocab-size minigptcfg-d-model minigptcfg-n-heads
+          minigptcfg-n-layers minigptcfg-d-ff minigptcfg-max-seq
+          minigptcfg-rope-base minigptcfg-eps
+          init-normal-tensor init-linear init-embedding
+          init-rmsnorm init-layernorm init-swiglu init-causal-mha init-minigpt
+          linear-fwd embedding-fwd rmsnorm-fwd layernorm-fwd
+          swiglu-fwd causal-mha-fwd transformer-block-fwd
+          minigpt-forward minigpt-loss)
+
+  ;; Hyperparameter configuration for a pre-norm RoPE SwiGLU Mini-GPT language model.
+  (struct MiniGptCfg
+    (vocab-size i64)
+    (d-model i64)
+    (n-heads i64)
+    (n-layers i64)
+    (d-ff i64)
+    (max-seq i64)
+    (rope-base f64)
+    (eps f64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Converts an f32-vec to a list of f64 values scaled by std in reverse accumulation.
+  (def- scale-f32-vec-loop ((v f32-vec) (i i64) (std f64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (scale-f32-vec-loop v (fx- i 1) std (cons (f64* (f32-vec-ref v i) std) acc))))
+
+  ;; Looks up a required Tensor parameter by canonical string key or raises an error.
+  (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
+    (let ((v (map-get-or params k nil)))
+      (if (null v)
+        (error (cat "nn: missing parameter key: " k))
+        v)))
+
+  ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
+  (def- fan-in-std ((in-dim i64)) -> f64
+    (if (fx<= in-dim 0)
+      (error "nn: fan-in-std requires positive in-dim")
+      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+
+  ;; Validates all MiniGptCfg hyperparameters including even head_dim for NeoX RoPE.
+  (def- validate-minigpt-cfg ((cfg MiniGptCfg)) -> bool
+    (let* ((v (minigptcfg-vocab-size cfg))
+           (d (minigptcfg-d-model cfg))
+           (nh (minigptcfg-n-heads cfg))
+           (nl (minigptcfg-n-layers cfg))
+           (dff (minigptcfg-d-ff cfg))
+           (ms (minigptcfg-max-seq cfg))
+           (rb (minigptcfg-rope-base cfg))
+           (eps (minigptcfg-eps cfg)))
+      (cond
+        ((fx<= v 0) (error "minigpt: vocab-size must be positive"))
+        ((fx<= d 0) (error "minigpt: d-model must be positive"))
+        ((fx<= nh 0) (error "minigpt: n-heads must be positive"))
+        ((fx< nl 0) (error "minigpt: n-layers must be non-negative"))
+        ((fx<= dff 0) (error "minigpt: d-ff must be positive"))
+        ((fx<= ms 0) (error "minigpt: max-seq must be positive"))
+        ((not (and (f64> rb 0.0) (f64= (f64- rb rb) 0.0)))
+         (error "minigpt: rope-base must be finite and positive"))
+        ((not (and (f64> eps 0.0) (f64= (f64- eps eps) 0.0)))
+         (error "minigpt: eps must be finite and positive"))
+        ((not (fx= (fxmod d nh) 0)) (error "minigpt: d-model must be divisible by n-heads"))
+        ((not (fx= (fxmod (fx/ d nh) 2) 0)) (error "minigpt: head_dim (d-model / n-heads) must be even for RoPE"))
+        (t t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic parameter initialization helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an f32 Tensor of the given shape with Philox normal variates scaled by std.
+  (def init-normal-tensor ((key (pair i64 i64)) (shape (list i64)) (std f64)) -> ten/Tensor
+    (if (not (sh/shape-valid-p shape))
+      (error "init-normal-tensor: invalid shape")
+      (let* ((n (sh/shape-numel shape))
+             (v (ph/rng-normal-f32-vec key n))
+             (vals (scale-f32-vec-loop v (fx- n 1) std '())))
+        (ten/tensor-from-f32-list shape vals))))
+
+  ;; Initializes a linear layer parameter map with "w" (out-dim, in-dim) and optional "b".
+  (def init-linear ((key (pair i64 i64)) (in-dim i64) (out-dim i64) (bias-p bool)) -> (map str ten/Tensor)
+    (cond
+      ((fx<= in-dim 0) (error "init-linear: in-dim must be positive"))
+      ((fx<= out-dim 0) (error "init-linear: out-dim must be positive"))
+      (t
+       (let* ((w (init-normal-tensor key (list out-dim in-dim) (fan-in-std in-dim)))
+              (m (put (map) "w" w)))
+         (if bias-p
+           (put m "b" (ten/tensor-zeros (list out-dim) 'f32))
+           m)))))
+
+  ;; Initializes a token embedding table of shape (vocab-size, d-model).
+  (def init-embedding ((key (pair i64 i64)) (vocab-size i64) (d-model i64)) -> ten/Tensor
+    (init-normal-tensor key (list vocab-size d-model) 0.02))
+
+  ;; Initializes an RMSNorm gain vector of ones with shape (d-model,).
+  (def init-rmsnorm ((d-model i64)) -> ten/Tensor
+    (ten/tensor-ones (list d-model) 'f32))
+
+  ;; Initializes a LayerNorm parameter map with "w" ones and "b" zeros of shape (d-model,).
+  (def init-layernorm ((d-model i64)) -> (map str ten/Tensor)
+    (put (put (map) "w" (ten/tensor-ones (list d-model) 'f32))
+         "b" (ten/tensor-zeros (list d-model) 'f32)))
+
+  ;; Initializes a SwiGLU MLP parameter map with "w_gate", "w_up", and "w_down".
+  (def init-swiglu ((key (pair i64 i64)) (d-model i64) (d-ff i64)) -> (map str ten/Tensor)
+    (cond
+      ((fx<= d-model 0) (error "init-swiglu: d-model must be positive"))
+      ((fx<= d-ff 0) (error "init-swiglu: d-ff must be positive"))
+      (t
+       (let* ((std-in (fan-in-std d-model))
+              (std-ff (fan-in-std d-ff))
+              (w-gate (init-normal-tensor (ph/rng-split key 0) (list d-ff d-model) std-in))
+              (w-up (init-normal-tensor (ph/rng-split key 1) (list d-ff d-model) std-in))
+              (w-down (init-normal-tensor (ph/rng-split key 2) (list d-model d-ff) std-ff)))
+         (put (put (put (map) "w_gate" w-gate) "w_up" w-up) "w_down" w-down)))))
+
+  ;; Initializes a causal multi-head attention parameter map with "wq", "wk", "wv", "wo".
+  (def init-causal-mha ((key (pair i64 i64)) (d-model i64) (n-heads i64)) -> (map str ten/Tensor)
+    (cond
+      ((fx<= d-model 0)
+       (error "init-causal-mha: d-model must be positive"))
+      ((fx<= n-heads 0)
+       (error "init-causal-mha: n-heads must be positive"))
+      ((not (fx= (fxmod d-model n-heads) 0))
+       (error "init-causal-mha: d-model must be divisible by n-heads"))
+      ((not (fx= (fxmod (fx/ d-model n-heads) 2) 0))
+       (error "init-causal-mha: head_dim (d-model / n-heads) must be even for RoPE"))
+      (t
+       (let* ((std (fan-in-std d-model))
+              (wq (init-normal-tensor (ph/rng-split key 0) (list d-model d-model) std))
+              (wk (init-normal-tensor (ph/rng-split key 1) (list d-model d-model) std))
+              (wv (init-normal-tensor (ph/rng-split key 2) (list d-model d-model) std))
+              (wo (init-normal-tensor (ph/rng-split key 3) (list d-model d-model) std)))
+         (put (put (put (put (map) "wq" wq) "wk" wk) "wv" wv) "wo" wo)))))
+
+  ;; Inserts all canonical flat parameter keys for transformer block li into params.
+  (def- init-minigpt-blocks-loop ((cfg MiniGptCfg) (key (pair i64 i64))
+                                  (li i64) (n-layers i64)
+                                  (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (fx>= li n-layers)
+      params
+      (let* ((d-model (minigptcfg-d-model cfg))
+             (n-heads (minigptcfg-n-heads cfg))
+             (d-ff (minigptcfg-d-ff cfg))
+             (p (cat "blocks." (str li)))
+             (lkey (ph/rng-split key (fx+ 10 li)))
+             (mha (init-causal-mha (ph/rng-split lkey 0) d-model n-heads))
+             (mlp (init-swiglu (ph/rng-split lkey 1) d-model d-ff))
+             (p1 (put params (cat p ".norm1.w") (init-rmsnorm d-model)))
+             (p2 (put p1 (cat p ".attn.wq") (param-get mha "wq")))
+             (p3 (put p2 (cat p ".attn.wk") (param-get mha "wk")))
+             (p4 (put p3 (cat p ".attn.wv") (param-get mha "wv")))
+             (p5 (put p4 (cat p ".attn.wo") (param-get mha "wo")))
+             (p6 (put p5 (cat p ".norm2.w") (init-rmsnorm d-model)))
+             (p7 (put p6 (cat p ".mlp.w_gate") (param-get mlp "w_gate")))
+             (p8 (put p7 (cat p ".mlp.w_up") (param-get mlp "w_up")))
+             (p9 (put p8 (cat p ".mlp.w_down") (param-get mlp "w_down"))))
+        (init-minigpt-blocks-loop cfg key (fx+ li 1) n-layers p9))))
+
+  ;; Initializes a flat canonical string-keyed parameter map for Mini-GPT.
+  (def init-minigpt ((cfg MiniGptCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
+    (let* ((_ (validate-minigpt-cfg cfg))
+           (v (minigptcfg-vocab-size cfg))
+           (d (minigptcfg-d-model cfg))
+           (n-layers (minigptcfg-n-layers cfg))
+           (tok-emb (init-embedding (ph/rng-split key 0) v d))
+           (ln-f (init-rmsnorm d))
+           (lm-head (init-normal-tensor (ph/rng-split key 1) (list v d) (fan-in-std d)))
+           (base (put (put (put (map) "tok_emb" tok-emb) "ln_f.w" ln-f) "lm_head.w" lm-head)))
+      (init-minigpt-blocks-loop cfg key 0 n-layers base)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward layer functions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Applies a linear projection x @ transpose(w, -2, -1) + optional bias.
+  (def linear-fwd ((w ten/Tensor) (bias-opt (? ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+    (ops/t-linear x w bias-opt))
+
+  ;; Looks up token embeddings from table w using integer token indices ids.
+  (def embedding-fwd ((w ten/Tensor) (ids ten/Tensor)) -> ten/Tensor
+    (ops/t-embedding w ids))
+
+  ;; Applies RMSNorm over the last dimension of x with gain w and epsilon eps.
+  (def rmsnorm-fwd ((w ten/Tensor) (eps f64) (x ten/Tensor)) -> ten/Tensor
+    (ops/t-rmsnorm x w eps))
+
+  ;; Applies LayerNorm over the last dimension of x with gain w, optional bias, and eps.
+  (def layernorm-fwd ((w ten/Tensor) (b-opt (? ten/Tensor)) (eps f64) (x ten/Tensor)) -> ten/Tensor
+    (ops/t-layernorm x w b-opt eps))
+
+  ;; Applies SwiGLU feed-forward network: linear(w_down, silu(linear(w_gate, x)) * linear(w_up, x)).
+  (def swiglu-fwd ((w-gate ten/Tensor) (w-up ten/Tensor)
+                   (w-down ten/Tensor) (x ten/Tensor)) -> ten/Tensor
+    (linear-fwd w-down nil (swiglu-hidden w-gate w-up x)))
+
+  ;; Computes the SwiGLU hidden activation silu(linear(w_gate, x)) * linear(w_up, x).
+  (def- swiglu-hidden ((w-gate ten/Tensor) (w-up ten/Tensor) (x ten/Tensor)) -> ten/Tensor
+    (ops/t-swiglu (linear-fwd w-gate nil x) (linear-fwd w-up nil x)))
+
+  ;; Applies causal multi-head self-attention with NeoX RoPE on x of shape (B, S, D).
+  (def causal-mha-fwd ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor) (wo ten/Tensor)
+                       (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
+    (linear-fwd wo nil (causal-mha-merged wq wk wv n-heads rope-base x)))
+
+  ;; Computes the merged (B, S, D) attention heads of causal-mha-fwd before the output projection.
+  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
+                           (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
+    (let* ((xsh (ten/tensor-shape x)))
+      (cond
+        ((not (fx= (ten/tensor-rank x) 3))
+         (error "causal-mha-fwd: input x must have rank 3 (B, S, D)"))
+        ((fx<= n-heads 0)
+         (error "causal-mha-fwd: n-heads must be positive"))
+        ((not (and (f64> rope-base 0.0) (f64= (f64- rope-base rope-base) 0.0)))
+         (error "causal-mha-fwd: rope-base must be finite and positive"))
+        (t
+         (let* ((b (nth-i64 xsh 0))
+                (s (nth-i64 xsh 1))
+                (d (nth-i64 xsh 2)))
+           (cond
+             ((not (fx= (fxmod d n-heads) 0))
+              (error "causal-mha-fwd: d-model must be divisible by n-heads"))
+             ((not (fx= (fxmod (fx/ d n-heads) 2) 0))
+              (error "causal-mha-fwd: head_dim (d-model / n-heads) must be even for RoPE"))
+             (t
+              (let* ((dh (fx/ d n-heads))
+                     (q-proj (linear-fwd wq nil x))
+                     (k-proj (linear-fwd wk nil x))
+                     (v-proj (linear-fwd wv nil x))
+                     (q (ten/t-transpose (ten/t-reshape q-proj (list b s n-heads dh)) 1 2))
+                     (k (ten/t-transpose (ten/t-reshape k-proj (list b s n-heads dh)) 1 2))
+                     (v (ten/t-transpose (ten/t-reshape v-proj (list b s n-heads dh)) 1 2))
+                     (rotated (ops/t-rope-pair-offset q k rope-base 0))
+                     (attn (ops/t-causal-sdpa (car rotated) (cdr rotated) v))
+                     (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2))
+                                            (list b s d))))
+                merged))))))))
+
+  ;; Applies one pre-norm Transformer block (RMSNorm + CausalMHA + RMSNorm + SwiGLU).
+  (def transformer-block-fwd ((params (map str ten/Tensor)) (prefix str)
+                              (n-heads i64) (rope-base f64) (eps f64)
+                              (x ten/Tensor)) -> ten/Tensor
+    (let* ((norm1-w (param-get params (cat prefix ".norm1.w")))
+           (wq (param-get params (cat prefix ".attn.wq")))
+           (wk (param-get params (cat prefix ".attn.wk")))
+           (wv (param-get params (cat prefix ".attn.wv")))
+           (wo (param-get params (cat prefix ".attn.wo")))
+           (norm2-w (param-get params (cat prefix ".norm2.w")))
+           (w-gate (param-get params (cat prefix ".mlp.w_gate")))
+           (w-up (param-get params (cat prefix ".mlp.w_up")))
+           (w-down (param-get params (cat prefix ".mlp.w_down")))
+           (h1 (rmsnorm-fwd norm1-w eps x))
+           ;; Residual adds use ops/t-proj: the same primitive graph plus one GEMM_EPI on CPU.
+           (x1 (ops/t-proj (causal-mha-merged wq wk wv n-heads rope-base h1) wo nil x t))
+           (h2 (rmsnorm-fwd norm2-w eps x1)))
+      (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
+
+  ;; Applies transformer blocks li .. n-layers - 1 sequentially to hidden state x.
+  (def- minigpt-blocks-fwd-loop ((cfg MiniGptCfg) (params (map str ten/Tensor))
+                                 (li i64) (n-layers i64) (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= li n-layers)
+      x
+      (let* ((prefix (cat "blocks." (str li)))
+             (nx (transformer-block-fwd params prefix
+                                        (minigptcfg-n-heads cfg)
+                                        (minigptcfg-rope-base cfg)
+                                        (minigptcfg-eps cfg)
+                                        x)))
+        (minigpt-blocks-fwd-loop cfg params (fx+ li 1) n-layers nx))))
+
+  ;; Runs Mini-GPT forward pass on input-ids (B, S) returning logits (B, S, V).
+  (def minigpt-forward ((cfg MiniGptCfg) (params (map str ten/Tensor))
+                        (input-ids ten/Tensor)) -> ten/Tensor
+    (let* ((_ (validate-minigpt-cfg cfg)))
+      (cond
+        ((not (fx= (ten/tensor-rank input-ids) 2))
+         (error "minigpt-forward: input-ids must have rank 2 (B, S)"))
+        ((fx> (nth-i64 (ten/tensor-shape input-ids) 1) (minigptcfg-max-seq cfg))
+         (error "minigpt-forward: input sequence length exceeds max-seq"))
+        (t
+         (let* ((tok-emb (param-get params "tok_emb"))
+                (ln-f-w (param-get params "ln_f.w"))
+                (lm-head-w (param-get params "lm_head.w"))
+                (x0 (embedding-fwd tok-emb input-ids))
+                (x-out (minigpt-blocks-fwd-loop cfg params 0 (minigptcfg-n-layers cfg) x0))
+                (h (rmsnorm-fwd ln-f-w (minigptcfg-eps cfg) x-out)))
+           (linear-fwd lm-head-w nil h))))))
+
+  ;; Computes scalar cross-entropy loss for Mini-GPT over (B, S) input and target IDs.
+  (def minigpt-loss ((cfg MiniGptCfg) (params (map str ten/Tensor))
+                     (input-ids ten/Tensor) (target-ids ten/Tensor)
+                     (ignore-index i64)) -> ten/Tensor
+    (cond
+      ((not (fx= (ten/tensor-rank input-ids) 2))
+       (error "minigpt-loss: input-ids must have rank 2 (B, S)"))
+      ((not (equal (ten/tensor-shape input-ids) (ten/tensor-shape target-ids)))
+       (error "minigpt-loss: target-ids shape must match input-ids shape (B, S)"))
+      (t
+       (let* ((logits (minigpt-forward cfg params input-ids))
+              (lsh (ten/tensor-shape logits))
+              (b (nth-i64 lsh 0))
+              (s (nth-i64 lsh 1))
+              (v (nth-i64 lsh 2))
+              (bs (fx* b s))
+              (flat-logits (ten/t-reshape logits (list bs v)))
+              (flat-targets (ten/t-reshape target-ids (list bs))))
+         (ops/t-cross-entropy flat-logits flat-targets ignore-index))))))

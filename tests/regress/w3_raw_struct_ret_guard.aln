@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k
+;; Raw f64/i64 struct return guards reject both forged regular vectors and different raw structs with identical field count
+(defstruct rfpt2 (x f64) (y f64))
+(defstruct rfpt2b (u f64) (v f64))
+(defstruct ri22 (a i64) (b i64))
+(defstruct ri22b (p i64) (q i64))
+(def dyn-id (x) x)
+(def bad-rfpt-vec () -> rfpt2 (dyn-id (vec '__struct_rfpt2 1.5 2.5)))
+(def bad-rfpt-other () -> rfpt2 (dyn-id (make-rfpt2b 1.5 2.5)))
+(def bad-ri2-vec () -> ri22 (dyn-id (vec '__struct_ri22 10 32)))
+(def bad-ri2-other () -> ri22 (dyn-id (make-ri22b 10 32)))
+(def ok-rfpt () -> rfpt2 (make-rfpt2 1.5 2.5))
+(def ok-ri2 () -> ri22 (make-ri22 10 32))
+(def ok-or-err (th) !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) 'ok 'err)))
+(def main () !try
+  (list (ok-or-err ok-rfpt) (ok-or-err bad-rfpt-vec) (ok-or-err bad-rfpt-other)
+        (ok-or-err ok-ri2) (ok-or-err bad-ri2-vec) (ok-or-err bad-ri2-other)))

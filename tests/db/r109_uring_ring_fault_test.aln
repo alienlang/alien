@@ -1,0 +1,467 @@
+#!/usr/bin/env alien-run
+;;; tests/db/r109_uring_ring_fault_test.aln -- Sol-2 R109 regressions for io_uring batches after failed io_uring_enter.
+;;; Run with: build/alien-run tests/db/r109_uring_ring_fault_test.aln, or build an ELF with
+;;; build/alien [-O1|-O2] --lib-dir lib --file tests/db/r109_uring_ring_fault_test.aln --out-elf X and run X (append
+;;; --gc-size 65536 for GC64K). Under qemu-aarch64 the strace-free cases run through the pwrite64/pread64 fallback,
+;;; because qemu-user has no io_uring, and the strace cases print [SKIP].
+;;; 1. A failed io_uring_enter left the batch's SQEs published on the persistent ring, so the next batch ran them (old
+;;;    offsets, freed buffers) in place of its own and still reported success: writes were lost, reads returned zeros,
+;;;    a u8-vec changed after it was returned, and kernel reads into reused GC64K nursery memory crashed the process.
+;;;    Under strace (printed [SKIP] when strace is missing or cannot trace), errors injected at every io_uring_enter of
+;;;    an 11-batch ring/one-shot scenario, retried EINTR/EAGAIN/EBUSY/ENOMEM runs (20 EAGAINs exhaust the retry budget),
+;;;    a fault on every call from the third on and spurious 0/1 returns must keep every later batch exact against a
+;;;    model of the file, and must never change a returned buffer.
+;;; 2. A ring batch on fd + 2^32 aliased fd instead of failing with -EBADF like the one-shot path.
+;;; 3. A failed ring batch in dw-stream-q1-uring raised out of its Result API and leaked the stripe fd, the ring slot
+;;;    and the reader lease; it must return DwErrIo, and a rerun must succeed with every ring slot and lease free.
+;;; 4. A bad target fd, a huge offset, a closed ring fd, short reads at EOF and 200 open/close cycles leave the ring
+;;;    table consistent and every slot reusable.
+
+(import result :as res)
+(import sh :as sh)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.format :as dwf)
+(import dw.storage :as dwst)
+(import dw.exec_stream :as dwes)
+
+;; Prints a labelled failure; returns ok-p so checks chain with `and`.
+(def- r109-chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] r109_uring_ring_fault_test: " label)) nil)))
+
+;; The bytes of u as a string.
+(def- u8-str ((u u8-vec)) -> str (bytes-from-tvec u 0 (u8-vec-len u)))
+
+;; File offset of model region r (regions are 512 bytes, 4 KiB apart).
+(def- roff ((r i64)) -> i64 (fx* r 4096))
+
+;; One 512-byte region image filled with byte b.
+(def- rimg ((b i64)) -> str (u8-str (u8-vec-make 512 b)))
+
+;; The byte filling all of u, or -1 when u is not exactly 512 copies of one byte.
+(def- uni-byte ((u u8-vec)) -> i64
+  (if (not (fx= (u8-vec-len u) 512))
+    -1
+    (let ((b (u8-vec-ref u 0))) (if (equal (u8-str u) (rimg b)) b -1))))
+
+;; True when byte b is in bs.
+(def- has-byte ((bs (list i64)) (b i64)) -> bool
+  (cond ((null bs) nil) ((fx= (car bs) b) t) (t (has-byte (cdr bs) b))))
+
+;; Region images of byte b for every region in rs.
+(def- imgs ((rs (list i64)) (b i64)) -> (list str)
+  (if (null rs) nil (cons (rimg b) (imgs (cdr rs) b))))
+
+;; File offsets of every region in rs.
+(def- offs ((rs (list i64))) -> (list i64)
+  (if (null rs) nil (cons (roff (car rs)) (offs (cdr rs)))))
+
+;; n read lengths of 512.
+(def- lens ((n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons 512 (lens (fx- n 1)))))
+
+;; Model after a write of byte b to rs: exact on success, either the old or the new byte on failure.
+(def- model-write ((m (map i64 (list i64))) (rs (list i64)) (b i64) (ok bool)) -> (map i64 (list i64))
+  (if (null rs)
+    m
+    (let* ((r (car rs))
+           (old (get m r))
+           (next (cond (ok (list b)) ((has-byte old b) old) (t (cons b old)))))
+      (model-write (put m r next) (cdr rs) b ok))))
+
+;; Checks read buffers us (regions rs from index j) against m, narrowing m to each observed byte and keeping every
+;; buffer with its byte; returns #(ok model kept message).
+(def- check-reads ((m (map i64 (list i64))) (rs (list i64)) (us (vec u8-vec)) (j i64) (kept (list any))) -> (vec any)
+  (if (null rs)
+    (vec t m kept "")
+    (let* ((r (car rs)) (u (vec-ref us j)) (b (uni-byte u)) (allowed (get m r)))
+      (if (and (fx>= b 0) (has-byte allowed b))
+        (check-reads (put m r (list b)) (cdr rs) us (fx+ j 1) (cons (cons u b) kept))
+        (vec nil m kept (cat "region " (str r) " read byte " (str b) " (" (str (u8-vec-len u)) " B), model "
+                             (str allowed)))))))
+
+;; True when every kept buffer still holds the byte it was read with (no kernel write after return).
+(def- kept-ok ((kept (list any))) -> bool
+  (cond ((null kept) t)
+        ((fx= (uni-byte (car (car kept))) (cdr (car kept))) (kept-ok (cdr kept)))
+        (t nil)))
+
+;; Writes byte b to regions rs through ring rh ('rw) or a one-shot ring ('re); true on the exact byte count.
+(def- seq-write ((rh i64) (fd i64) (kind any) (rs (list i64)) (b i64)) -> bool !fs
+  (let* ((bufs (apply vec (imgs rs b)))
+         (os (apply vec (offs rs)))
+         (rc (if (eq kind 'rw) (uring-ring-pwrite-sync rh fd bufs os 0) (uring-batch-pwrite-sync fd bufs os 0))))
+    (fx= rc (fx* 512 (len rs)))))
+
+;; Reads regions rs through ring rh ('rr) or a one-shot ring ('er) as an xa-try result.
+(def- seq-read ((rh i64) (fd i64) (kind any) (rs (list i64))) -> any (!fs-ro !try)
+  (let ((ls (apply vec (lens (len rs)))) (os (apply vec (offs rs))))
+    (if (eq kind 'rr)
+      (xa-try (lambda () (uring-ring-pread-u8 rh fd ls os)))
+      (xa-try (lambda () (uring-batch-pread-u8 fd ls os))))))
+
+;; The scenario: ring writes of 3 and 20 SQEs (chunked on an 8-entry ring), ring and one-shot reads, single-region
+;; writes, and a final overwrite of every region that any stale SQE would leave behind.
+(def- seq-ops () -> (list any)
+  (list (list 'rw (list 0 1 2) 65)
+        (list 'rw (list 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3) 66)
+        (list 'rr (list 0 1 2 3 4 5 6 7) 0)
+        (list 'rw (list 3) 67)
+        (list 're (list 4 5) 68)
+        (list 'rr (list 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3) 0)
+        (list 'er (list 0 1 2 3 4 5 6 7) 0)
+        (list 'rw (list 6 7) 69)
+        (list 'rr (list 2 3 6 7) 0)
+        (list 'rw (list 0 1 2 3 4 5 6 7) 90)
+        (list 'rr (list 0 1 2 3 4 5 6 7) 0)))
+
+;; Runs ops in order, folding each write into the model and checking each successful read; returns
+;; #(ok model kept failed-ops).
+(def- seq-run ((rh i64) (fd i64) (ops (list any)) (m (map i64 (list i64))) (kept (list any)) (nfail i64) (i i64))
+              -> (vec any) (!io !fs !fs-ro !try)
+  (if (null ops)
+    (vec t m kept nfail)
+    (let* ((op (car ops)) (kind (nth 0 op)) (rs (nth 1 op)))
+      (if (or (eq kind 'rw) (eq kind 're))
+        (let ((ok (seq-write rh fd kind rs (nth 2 op))))
+          (seq-run rh fd (cdr ops) (model-write m rs (nth 2 op) ok) kept (if ok nfail (fx+ nfail 1)) (fx+ i 1)))
+        (let ((r (seq-read rh fd kind rs)))
+          (if (not (eq (vec-ref r 0) 'ok))
+            (seq-run rh fd (cdr ops) m kept (fx+ nfail 1) (fx+ i 1))
+            (let ((c (check-reads m rs (vec-ref r 1) 0 kept)))
+              (if (vec-ref c 0)
+                (seq-run rh fd (cdr ops) (vec-ref c 1) (vec-ref c 2) nfail (fx+ i 1))
+                (progn (print (cat "seq op " (str i) ": " (vec-ref c 3))) (vec nil m kept nfail))))))))))
+
+;; Fills regions r..7 with byte 48 through plain fd-pwrite and returns the matching model.
+(def- seq-init ((fd i64) (r i64) (m (map i64 (list i64)))) -> (map i64 (list i64)) !fs
+  (if (fx>= r 8)
+    m
+    (let ((_w (fd-pwrite fd (rimg 48) (roff r))))
+      (seq-init fd (fx+ r 1) (put m r (list 48))))))
+
+;; True when regions r..7 of fd (read with plain fd-pread) hold a byte the model allows.
+(def- final-ok ((fd i64) (m (map i64 (list i64))) (r i64)) -> bool !fs-ro
+  (if (fx>= r 8)
+    t
+    (let ((s (fd-pread fd 512 (roff r))))
+      (and (fx= (len s) 512) (equal s (rimg (byte s 0))) (has-byte (get m r) (byte s 0))
+           (final-ok fd m (fx+ r 1))))))
+
+;; Case 1 body: the 11-batch scenario on an 8-entry ring; prints the failed-batch count.
+(def- child-seq ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((fd (fd-open (cat dir "/seq.bin") 22 420))
+         (m0 (seq-init fd 0 (map)))
+         (rh (uring-open 8))
+         (st (seq-run rh fd (seq-ops) m0 nil 0 0))
+         (cl (uring-close rh))
+         (fin (and (vec-ref st 0) (final-ok fd (vec-ref st 1) 0)))
+         (kept (kept-ok (vec-ref st 2)))
+         (_c (fd-close fd)))
+    (print (cat "seq: failed batches " (str (vec-ref st 3)) "/11"))
+    (and (r109-chk "seq: ring opens" (fx> rh 0))
+         (r109-chk "seq: every successful read matches the model" (vec-ref st 0))
+         (r109-chk "seq: the file matches the model (no stale SQE ran)" fin)
+         (r109-chk "seq: returned buffers never change after return" kept)
+         (r109-chk "seq: uring-close" (fx= cl 0)))))
+
+;; Allocates and drops about n small vecs (minor GCs under a 64 KiB nursery).
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (vec-len (vec n n n n))))))
+
+;; k zero-filled 4 KiB u8-vecs.
+(def- victims ((k i64) (acc (list u8-vec))) -> (list u8-vec)
+  (if (fx<= k 0) acc (victims (fx- k 1) (cons (u8-vec-make 4096 0) acc))))
+
+;; Counts non-zero bytes of u from i.
+(def- nonzero ((u u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (u8-vec-len u)) acc (nonzero u (fx+ i 1) (if (fx= (u8-vec-ref u i) 0) acc (fx+ acc 1)))))
+
+;; Number of non-zero bytes across vs.
+(def- dirty ((vs (list u8-vec)) (acc i64)) -> i64
+  (if (null vs) acc (dirty (cdr vs) (fx+ acc (nonzero (car vs) 0 0)))))
+
+;; One GC trial: a 4 KiB read whose buffer is dropped at once, heap churn, live zeroed victims, then a second batch;
+;; returns the dirty victim bytes (a kernel write into a reused heap object).
+(def- gc-trials ((rh i64) (fd i64) (i i64) (n i64) (bad i64)) -> i64 !fs-ro
+  (if (fx>= i n)
+    bad
+    (let* ((_b (u8-vec-len (vec-ref (uring-ring-pread-u8 rh fd (vec 4096) (vec 4096)) 0)))
+           (_g (churn (fx+ 300 (fx* i 97)) 0))
+           (vs (victims 10 nil))
+           (_c (uring-ring-pread-u8 rh fd (vec 16) (vec 8192)))
+           (d (dirty vs 0)))
+      (gc-trials rh fd (fx+ i 1) n (fx+ bad d)))))
+
+;; Case 1 GC body (run with --gc-size 65536): one batch fails under strace, then 40 trials must find no dirty victim.
+(def- child-gc ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((fd (fd-open (cat dir "/gc.bin") 22 420))
+         (_w1 (fd-pwrite fd (u8-str (u8-vec-make 4096 98)) 4096))
+         (_w2 (fd-pwrite fd (u8-str (u8-vec-make 64 99)) 8192))
+         (rh (uring-open 8))
+         (_a (xa-try (lambda () (uring-ring-pread-u8 rh fd (vec 4096) (vec 4096)))))
+         (bad (gc-trials rh fd 0 40 0))
+         (cl (uring-close rh))
+         (_c (fd-close fd)))
+    (and (r109-chk (cat "gc: kernel wrote " (str bad) " bytes into live heap objects") (fx= bad 0))
+         (r109-chk "gc: uring-close" (fx= cl 0)))))
+
+;; Builds one 100-row (ts, uid, reg, amt, qty) stripe with ts from base-ts and region reg-val.
+(def- dw-stripe ((sbbf-t i64-vec) (sc dws/DwSchema) (base-ts i64) (reg-val i64) (n i64) (i i64)
+                 (acc (pvec (pvec dws/DwVal)))) -> dwc/DwStripe
+  (if (fx>= i n)
+    (pvec-ref (dwc/dwtable-stripes (dwc/dw-build-table-from-rows sbbf-t sc acc 0)) 0)
+    (let ((row (dws/dw-pvec-from-list
+                 (list (dws/DwValI64 (fx+ base-ts i)) (dws/DwValI64 (fxmod i 10)) (dws/DwValI32 reg-val)
+                       (dws/DwValF64 (f64+ 10.0 (f64 (fxmod i 5)))) (dws/DwValI32 2)))))
+      (dw-stripe sbbf-t sc base-ts reg-val n (fx+ i 1) (pvec-push acc row)))))
+
+;; Commits one stripe as version parent+1, returning the new version or -1.
+(def- dw-commit ((root str) (tdir str) (parent i64) (st dwc/DwStripe) (codec i64)) -> i64 (!io !fs !fs-ro !try)
+  (match (dwst/dw-commit-append-codec! root tdir (dwf/LOCK-MODE-M2) parent (dws/dw-pvec-from-list (list st)) codec)
+    ((res/Ok v) v)
+    ((res/Err _) -1)))
+
+;; Creates root/events (M2) with stripes reg=1 (raw), reg=2 (LZ4, pruned by Q1) and reg=1 (raw); returns its dir or "".
+(def- dw-make ((root str)) -> str (!io !fs !fs-ro !try)
+  (let* ((sbbf-t (dws/dw-sbbf-make-table))
+         (sc (match (dws/dw-make-schema "r109_ev"
+                      (dws/dw-pvec-from-list
+                        (list (dws/make-dwcoldef "ts" (dws/DwI64) nil) (dws/make-dwcoldef "uid" (dws/DwI64) nil)
+                              (dws/make-dwcoldef "reg" (dws/DwI32) nil) (dws/make-dwcoldef "amt" (dws/DwF64) nil)
+                              (dws/make-dwcoldef "qty" (dws/DwI32) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x)
+               ((res/Err _) (error "r109 dw schema"))))
+         (st-a (dw-stripe sbbf-t sc 1000 1 100 0 (pvec-empty)))
+         (st-b (dw-stripe sbbf-t sc 5000 2 100 0 (pvec-empty)))
+         (tdir (cat root "/events"))
+         (made (res/ok-p (dwst/dw-create-table! root "events" sc (dwf/LOCK-MODE-M2))))
+         (v1 (if made (dw-commit root tdir 0 st-a (dwf/CODEC-NONE)) -1))
+         (v2 (if (fx= v1 1) (dw-commit root tdir 1 st-b (dwf/CODEC-LZ4)) -1))
+         (v3 (if (fx= v2 2) (dw-commit root tdir 2 st-a (dwf/CODEC-NONE)) -1)))
+    (if (fx= v3 3) tdir "")))
+
+;; Runs the Q1 query (ts 1000..1099, reg 1, amt >= 12) and renders "cnt sum-amt sum-qty", "err:<msg>" or "raised".
+(def- dw-q1 ((tdir str)) -> str (!io !fs !fs-ro !try)
+  (let ((r (xa-try (lambda () (dwes/dw-stream-q1-uring tdir (dwf/LOCK-MODE-M2) 0 2 3 4 1000 1099 1 12.0)))))
+    (if (not (eq (vec-ref r 0) 'ok))
+      (cat "raised: " (str (vec-ref r 1)))
+      (match (vec-ref r 1)
+        ((res/Ok q) (cat (str (dwes/dwstreamq1res-cnt q)) " " (str (dwes/dwstreamq1res-sum-amt q)) " "
+                         (str (dwes/dwstreamq1res-sum-qty q))))
+        ((res/Err e) (cat "err:" (dws/dw-err-msg e)))))))
+
+;; Opens n rings, returning the handles.
+(def- open-rings ((n i64) (acc (list i64))) -> (list i64) !fs-ro
+  (if (fx<= n 0) acc (open-rings (fx- n 1) (cons (uring-open 8) acc))))
+
+;; Closes every handle in hs, returning true iff all were valid and closed with 0.
+(def- close-rings ((hs (list i64)) (ok bool)) -> bool !fs-ro
+  (if (null hs) ok (close-rings (cdr hs) (and ok (fx> (car hs) 0) (fx= (uring-close (car hs)) 0)))))
+
+;; True when all 64 ring slots can be opened (no slot leaked) and closed again.
+(def- slots-free () -> bool !fs-ro
+  (close-rings (open-rings 64 nil) t))
+
+;; Number of reader-lease files (l_*) left in tdir/leases.
+(def- lease-count ((names (list str)) (n i64)) -> i64
+  (cond ((null names) n)
+        ((and (fx>= (len (car names)) 2) (equal (sub (car names) 0 2) "l_")) (lease-count (cdr names) (fx+ n 1)))
+        (t (lease-count (cdr names) n))))
+
+;; Case 3 body: a query that may hit an injected ring fault must return Ok or DwErrIo (never raise), a rerun must be
+;; exact, and no lease file or ring slot may be left behind.
+(def- child-dw ((tdir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((want "120 1560.0 240")
+         (q1 (dw-q1 tdir))
+         (q2 (dw-q1 tdir))
+         (leases (lease-count (sys-readdir (cat tdir "/leases")) 0))
+         (free (slots-free)))
+    (and (r109-chk (cat "dw: faulted query must be exact or DwErrIo, got " q1)
+                   (or (equal q1 want) (and (fx>= (len q1) 4) (equal (sub q1 0 4) "err:"))))
+         (r109-chk (cat "dw: rerun must be exact, got " q2) (equal q2 want))
+         (r109-chk (cat "dw: reader leases left behind: " (str leases)) (fx= leases 0))
+         (r109-chk "dw: all 64 ring slots free after the queries" free))))
+
+;; Child entry: mode seq | gc | dw with its directory argument.
+(def- r109-child ((mode str) (arg str)) -> bool (!io !fs !fs-ro !try)
+  (cond ((equal mode "seq") (child-seq arg))
+        ((equal mode "gc") (child-gc arg))
+        ((equal mode "dw") (child-dw arg))
+        (t nil)))
+
+;; Case 2: fd + 2^32 must fail with -EBADF on the ring and one-shot paths and leave the file untouched.
+(def- case-fd-alias ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((fd (fd-open (cat root "/alias.bin") 22 420))
+         (big (fx+ fd 4294967296))
+         (rh (uring-open 8))
+         (w (uring-ring-pwrite-sync rh big (vec "ALIAS") (vec 0) 0))
+         (r (xa-try (lambda () (uring-ring-pread-u8 rh big (vec 1) (vec 0)))))
+         (e (uring-batch-pwrite-sync big (vec "ALIAS") (vec 0) 0))
+         (sz (fd-size fd))
+         (cl (uring-close rh))
+         (_c (fd-close fd)))
+    (and (r109-chk (cat "fd-alias: ring pwrite on fd + 2^32 must be -9, got " (str w)) (fx= w -9))
+         (r109-chk "fd-alias: ring pread on fd + 2^32 must raise" (not (eq (vec-ref r 0) 'ok)))
+         (r109-chk (cat "fd-alias: one-shot pwrite on fd + 2^32 must be -9, got " (str e)) (fx= e -9))
+         (r109-chk (cat "fd-alias: the file must stay empty, size " (str sz)) (fx= sz 0))
+         (r109-chk "fd-alias: uring-close" (fx= cl 0)))))
+
+;; Case 4a: an unopened target fd fails through its CQE, negative offsets are refused before submission, short reads
+;; stop at EOF, an offset of 2^59 either fails or lands sparse, and the ring keeps serving exact batches afterwards.
+(def- case-bad-target ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dead 2147483000)
+         (fd (fd-open (cat root "/live.bin") 22 420))
+         (_w (fd-pwrite fd (u8-str (u8-vec-make 100 7)) 0))
+         (rh (uring-open 8))
+         (w-dead (uring-ring-pwrite-sync rh dead (vec "x" "y") (vec 0 1) 0))
+         (r-dead (xa-try (lambda () (uring-ring-pread-u8 rh dead (vec 1) (vec 0)))))
+         (w-neg (xa-try (lambda () (uring-ring-pwrite-sync rh fd (vec "x" "y") (vec 0 -1) 0))))
+         (r-neg (xa-try (lambda () (uring-ring-pread-u8 rh fd (vec 1 1) (vec 0 -4096)))))
+         (eof (uring-ring-pread-u8 rh fd (vec 64 64 64) (vec 0 80 200)))
+         (w-huge (uring-ring-pwrite-sync rh fd (vec "x") (vec 576460752303423488) 0))
+         (w-ok (uring-ring-pwrite-sync rh fd (vec "GOOD" "DATA") (vec 4096 4100) 1))
+         (r-ok (uring-ring-pread-u8 rh fd (vec 8) (vec 4096)))
+         (cl (uring-close rh))
+         (_c (fd-close fd)))
+    (and (r109-chk (cat "bad-target: an unopened fd must be -9, got " (str w-dead)) (fx= w-dead -9))
+         (r109-chk "bad-target: a read on an unopened fd must raise" (not (eq (vec-ref r-dead 0) 'ok)))
+         (r109-chk "bad-target: negative offsets must raise" (and (not (eq (vec-ref w-neg 0) 'ok))
+                                                                 (not (eq (vec-ref r-neg 0) 'ok))))
+         (r109-chk "bad-target: EOF short reads are 64, 20 and 0 bytes"
+                   (and (fx= (u8-vec-len (vec-ref eof 0)) 64) (fx= (u8-vec-len (vec-ref eof 1)) 20)
+                        (fx= (u8-vec-len (vec-ref eof 2)) 0)))
+         (r109-chk (cat "bad-target: offset 2^59 must fail or write 1 byte, got " (str w-huge))
+                   (or (fx< w-huge 0) (fx= w-huge 1)))
+         (r109-chk (cat "bad-target: a later batch is exact, wrote " (str w-ok))
+                   (and (fx= w-ok 8) (equal (u8-str (vec-ref r-ok 0)) "GOODDATA")))
+         (r109-chk "bad-target: uring-close" (fx= cl 0)))))
+
+;; Case 4b: closing the ring's own fd behind the runtime makes batches fail fast with -EBADF, uring-close still works,
+;; and a fresh ring is exact. Needs a real io_uring (qemu-user and restricted kernels skip it).
+(def- case-closed-ring ((root str)) -> bool (!io !fs !fs-ro !try)
+  (if (not (fx= (uring-probe) 1))
+    (progn (print "[SKIP] r109_uring_ring_fault_test closed ring fd: io_uring unavailable") t)
+    (let* ((fd (fd-open (cat root "/ringfd.bin") 22 420))
+           (probe (fd-open "/dev/null" 0 0))
+           (_p (fd-close probe))
+           ;; io_uring_setup takes the lowest free descriptor, which is probe's.
+           (rh (uring-open 8))
+           (_k (fd-close probe))
+           (w (uring-ring-pwrite-sync rh fd (vec "LOST") (vec 0) 0))
+           (r (xa-try (lambda () (uring-ring-pread-u8 rh fd (vec 4) (vec 0)))))
+           (cl (uring-close rh))
+           (rh2 (uring-open 8))
+           (w2 (uring-ring-pwrite-sync rh2 fd (vec "KEPT") (vec 0) 0))
+           (cl2 (uring-close rh2))
+           (got (fd-pread fd 4 0))
+           (_c (fd-close fd)))
+      (and (r109-chk (cat "closed-ring: batch must fail with -9, got " (str w)) (fx= w -9))
+           (r109-chk "closed-ring: read must raise" (not (eq (vec-ref r 0) 'ok)))
+           (r109-chk "closed-ring: uring-close" (fx= cl 0))
+           (r109-chk (cat "closed-ring: a fresh ring is exact, got " (str w2) " " got)
+                     (and (fx> rh2 0) (fx= w2 4) (fx= cl2 0) (equal got "KEPT")))))))
+
+;; Runs n open / write / read / close cycles; true when every cycle is exact.
+(def- cycles ((fd i64) (i i64) (n i64)) -> bool (!fs !fs-ro)
+  (if (fx>= i n)
+    t
+    (let* ((rh (uring-open 8))
+           (w (uring-ring-pwrite-sync rh fd (vec (str (fx+ 1000 i))) (vec 0) 0))
+           (r (uring-ring-pread-u8 rh fd (vec 4) (vec 0)))
+           (cl (uring-close rh)))
+      (and (fx> rh 0) (fx= w 4) (equal (u8-str (vec-ref r 0)) (str (fx+ 1000 i))) (fx= cl 0)
+           (cycles fd (fx+ i 1) n)))))
+
+;; Case 4c: 200 ring lifetimes, then all 64 slots at once.
+(def- case-cycles ((root str)) -> bool (!io !fs !fs-ro)
+  (let* ((fd (fd-open (cat root "/cycle.bin") 22 420))
+         (ok (cycles fd 0 200))
+         (_c (fd-close fd)))
+    (and (r109-chk "cycles: 200 open/write/read/close cycles are exact" ok)
+         (r109-chk "cycles: all 64 ring slots open and close" (slots-free)))))
+
+;; Runs one strace child (timeout 120 s when timeout(1) exists) with injection spec inj; true when it reports success.
+(def- run-child ((self str) (inj str) (mode str) (arg str) (extra (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((cmd (append (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" inj self "--r109-child" mode arg) extra))
+         (r (sys-exec (if (null (sys-stat "/usr/bin/timeout")) cmd (append (list "/usr/bin/timeout" "120") cmd)) ""))
+         (out (cat (nth 1 r) (nth 2 r))))
+    (r109-chk (cat "strace " mode " (" inj "): rc " (str (car r)) " " out)
+              (and (= (car r) 0) (>= (string-find out "r109 child ok" 0) 0)))))
+
+;; Runs every spec in specs as a child of mode on arg; true when all pass (all run even after a failure).
+(def- run-specs ((self str) (specs (list str)) (mode str) (arg str) (extra (list str)) (ok bool)) -> bool
+                (!io !fs-ro !exec)
+  (if (null specs)
+    ok
+    (run-specs self (cdr specs) mode arg extra (and (run-child self (car specs) mode arg extra) ok))))
+
+;; io_uring_enter injection specs for the scenario: an error at each of the first 20 calls (each phase of every batch),
+;; retried transients, an exhausted EAGAIN budget, a fault on every call from the third on, and spurious returns.
+(def- seq-specs ((i i64) (acc (list str))) -> (list str)
+  (if (fx> i 20)
+    (append (reverse acc)
+            (list "inject=io_uring_enter:error=EINTR:when=1" "inject=io_uring_enter:error=EINTR:when=2..6"
+                  "inject=io_uring_enter:error=EAGAIN:when=1" "inject=io_uring_enter:error=EAGAIN:when=3..22"
+                  "inject=io_uring_enter:error=EBUSY:when=2" "inject=io_uring_enter:error=ENOMEM:when=4"
+                  "inject=io_uring_enter:error=EBADF:when=1" "inject=io_uring_enter:error=EINVAL:when=5"
+                  "inject=io_uring_enter:error=EIO:when=3+" "inject=io_uring_enter:retval=0:when=1..40"
+                  "inject=io_uring_enter:retval=1:when=1+2"))
+    (seq-specs (fx+ i 1) (cons (cat "inject=io_uring_enter:error=EIO:when=" (str i)) acc))))
+
+;; Case 1 and 3 parent: reruns this compiled binary under strace for every spec (SKIP when strace cannot trace).
+(def- case-strace ((root str) (tdir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" self
+                                       "--r109-probe")
+                                 ""))
+                  1)))
+    (cond
+      ((not (= probe 0))
+       (progn (print "[SKIP] r109_uring_ring_fault_test strace cases: strace not found or cannot trace") t))
+      ;; Without io_uring (qemu-user, restricted kernels) every batch takes the pwrite64/pread64 fallback.
+      ((not (fx= (uring-probe) 1))
+       (progn (print "[SKIP] r109_uring_ring_fault_test strace cases: io_uring unavailable") t))
+      (t
+       (let* ((sdir (cat root "/strace"))
+              (_m (sys-mkdir sdir))
+              (specs (seq-specs 1 nil))
+              (dw-specs (list "inject=io_uring_enter:error=EIO:when=1" "inject=io_uring_enter:error=EIO:when=2"
+                              "inject=io_uring_enter:error=EIO:when=4" "inject=io_uring_enter:error=EBADF:when=3"
+                              "inject=io_uring_enter:error=EAGAIN:when=1..20"
+                              "inject=io_uring_enter:retval=0:when=1..20"))
+              (s1 (run-specs self specs "seq" sdir nil t))
+              (s2 (run-child self "inject=io_uring_enter:error=EIO:when=1" "gc" sdir (list "--gc-size" "65536")))
+              (s3 (run-specs self dw-specs "dw" tdir nil t)))
+         (print (cat "[INFO] r109_uring_ring_fault_test: ran " (str (fx+ 1 (fx+ (len specs) (len dw-specs))))
+                     " strace children"))
+         (and s1 s2 s3))))))
+
+;; Runs every case in a private scratch directory (or a child) and returns the process exit code.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "--r109-probe")) 0)
+      ((and (not (null args)) (equal (car args) "--r109-child") (fx>= (len args) 3))
+       (if (r109-child (nth 1 args) (nth 2 args)) (progn (print "r109 child ok") 0) 1))
+      (t
+       (let ((ok (sh/with-temp-dir "alien_r109_uring"
+                   (lambda ((root str)) -> bool
+                     (let* ((sdir (cat root "/seq"))
+                            (_m (sys-mkdir sdir))
+                            (c1 (child-seq sdir))
+                            (c2 (case-fd-alias root))
+                            (c3 (case-bad-target root))
+                            (c4 (case-closed-ring root))
+                            (c5 (case-cycles root))
+                            (tdir (dw-make root))
+                            (c6 (and (r109-chk "dw: table setup" (not (equal tdir ""))) (child-dw tdir)))
+                            (c7 (case-strace root tdir)))
+                       (and c1 c2 c3 c4 c5 c6 c7))))))
+         (if ok
+           (progn (print "[PASS] r109_uring_ring_fault_test: stale SQEs, fd alias, dw-stream-q1-uring, ring lifecycle")
+                  0)
+           (progn (print "[FAIL] r109_uring_ring_fault_test") 1)))))))

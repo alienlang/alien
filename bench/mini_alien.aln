@@ -1,0 +1,1318 @@
+;;; bench/mini_alien.aln -- Pure-by-default Alien v2 4-Workload Benchmark Suite
+;;; Zero defvar, zero setq, zero while, 100% tail-recursive, disjoint bm-* prefix.
+;;; Exported entrypoints: xa-cli-main, bm-live-codegen.
+
+;;; ============================================================================
+;;; 1. Basic Utilities & Integer/Path Helpers
+;;; ============================================================================
+
+(def- bm-list-len-loop (xs (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (bm-list-len-loop (cdr xs) (fx+ acc 1))))
+
+(def- bm-list-len (xs) -> i64
+  (bm-list-len-loop xs 0))
+
+(def- bm-rev-append (rxs tail)
+  (if (null rxs)
+    tail
+    (bm-rev-append (cdr rxs) (cons (car rxs) tail))))
+
+(def- bm-parse-uint-loop ((s str) (i i64) (n i64) (acc i64))
+  (if (>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (>= c 48) (<= c 57))
+        (bm-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
+
+(def- bm-parse-int-arg ((s str))
+  (let ((n (len s)))
+    (cond
+      ((= n 0) nil)
+      ((and (= (at s 0) 45) (> n 1))
+       (let ((v (bm-parse-uint-loop s 1 n 0)))
+         (if (null v) nil (fx- 0 v))))
+      (t (bm-parse-uint-loop s 0 n 0)))))
+
+(def- bm-path-join ((dir str) (rel str)) -> str
+  (let ((n (len dir)))
+    (cond
+      ((= n 0) rel)
+      ((= (at dir -1) 47) (cat dir rel))
+      (t (cat dir "/" rel)))))
+
+(def- bm-kv-list-to-map (kvs (m !map)) -> !map
+  (if (null kvs)
+    m
+    (bm-kv-list-to-map (cddr kvs) (put m (car kvs) (cadr kvs)))))
+
+;;; ============================================================================
+;;; 2. Pure-Alien Single-Pass S-Expression Parser (6-Reg Loop, Zero Token List)
+;;; ============================================================================
+
+(def- bm-skip-ws-comment ((s str) (p i64) (n i64)) -> i64
+  (let ((nl (bytes-find-byte s (fx+ p 1) 10)))
+    (if (< nl 0)
+      n
+      (let ((p2 (bytes-skip-ws s (fx+ nl 1))))
+        (cond
+          ((>= p2 n) n)
+          ((= (byte s p2) 59) (bm-skip-ws-comment s p2 n))
+          (t p2))))))
+
+(def- bm-skip-ws ((s str) (idx i64) (n i64)) -> i64
+  (let ((p (bytes-skip-ws s idx)))
+    (cond
+      ((>= p n) n)
+      ((= (byte s p) 59) (bm-skip-ws-comment s p n))
+      (t p))))
+
+(def- bm-unesc-char ((ncc i64) (s str) (idx1 i64)) -> str
+  (case ncc
+    (110 "\n")
+    (116 "\t")
+    (114 "\r")
+    (34 "\"")
+    (92 "\\")
+    (else (string-ref s idx1))))
+
+(def- bm-scan-str-esc ((s str) (idx i64) (n i64) (seg-start i64) acc)
+  (if (>= idx n)
+    (error "Unterminated string literal")
+    (let ((cc (at s idx)))
+      (cond
+        ((= cc 34)
+         (let ((acc2 (if (> idx seg-start) (cons (sub s seg-start idx) acc) acc)))
+           (values (fx+ idx 1) (bytes-concat (reverse acc2)))))
+        ((and (= cc 92) (< (fx+ idx 1) n))
+         (let* ((acc2 (if (> idx seg-start) (cons (sub s seg-start idx) acc) acc))
+                (idx1 (fx+ idx 1))
+                (rep (bm-unesc-char (at s idx1) s idx1))
+                (nxt (fx+ idx 2)))
+           (bm-scan-str-esc s nxt n nxt (cons rep acc2))))
+        (t (bm-scan-str-esc s (fx+ idx 1) n seg-start acc))))))
+
+(def- bm-find-bs-before ((s str) (idx i64) (end i64)) -> i64
+  (cond
+    ((>= idx end) -1)
+    ((= (byte s idx) 92) idx)
+    (t (bm-find-bs-before s (fx+ idx 1) end))))
+
+;; Fast path: SSE2 memchr to closing quote, then zero extra allocations when no backslash.
+(def- bm-scan-str-fast ((s str) (start i64) (n i64))
+  (let ((q (bytes-find-byte s start 34)))
+    (if (< q 0)
+      (error "Unterminated string literal")
+      (let ((bs (bm-find-bs-before s start q)))
+        (if (< bs 0)
+          (values (fx+ q 1) (sub s start q))
+          (bm-scan-str-esc s bs n start nil))))))
+
+(def- bm-scan-fixnum ((s str) (idx i64) (end i64) (acc i64))
+  (if (>= idx end)
+    acc
+    (let ((cc (byte s idx)))
+      (if (and (>= cc 48) (<= cc 57))
+        (bm-scan-fixnum s (fx+ idx 1) end (fx+ (fx* acc 10) (fx- cc 48)))
+        nil))))
+
+(def- bm-all-digits ((s str) (idx i64) (end i64)) -> bool
+  (if (>= idx end)
+    t
+    (let ((cc (byte s idx)))
+      (if (and (>= cc 48) (<= cc 57))
+        (bm-all-digits s (fx+ idx 1) end)
+        nil))))
+
+;; Parse atom slice s[idx..end) directly without allocating substrings or symtab tuples.
+(def- bm-parse-atom-nil ((s str) (idx i64) (end i64))
+  (let* ((slen (fx- end idx))
+         (c0 (byte s idx)))
+    (cond
+      ;; Lowercase-start fast path (75%+ of all atoms; 2-3 compares for len > 3 symbols)
+      ((and (>= c0 97) (<= c0 122))
+       (cond
+         ((> slen 3) (sym (slice s idx end)))
+         ((and (= slen 3) (= c0 110)
+               (let ((c1 (byte s (fx+ idx 1)))) (or (= c1 105) (= c1 73)))
+               (let ((c2 (byte s (fx+ idx 2)))) (or (= c2 108) (= c2 76))))
+          nil)
+         ((and (= slen 1) (= c0 116)) t)
+         (t (sym (slice s idx end)))))
+      ;; Unsigned integer literal
+      ((and (>= c0 48) (<= c0 57))
+       (cond
+         ((<= slen 18)
+          (let ((v (bm-scan-fixnum s (fx+ idx 1) end (fx- c0 48))))
+            (if (null v) (sym (slice s idx end)) v)))
+         ((bm-all-digits s (fx+ idx 1) end) (int (sub s idx end)))
+         (t (sym (slice s idx end)))))
+      ;; Signed negative integer literal
+      ((and (= c0 45) (> slen 1)
+            (let ((c1 (byte s (fx+ idx 1)))) (and (>= c1 48) (<= c1 57))))
+       (cond
+         ((<= slen 19)
+          (let ((v (bm-scan-fixnum s (fx+ idx 1) end 0)))
+            (if (null v) (sym (slice s idx end)) (fx- 0 v))))
+         ((bm-all-digits s (fx+ idx 1) end) (int (sub s idx end)))
+         (t (sym (slice s idx end)))))
+      ;; Uppercase 'NIL' / 'Nil' / 'T'
+      ((and (= c0 78) (= slen 3)
+            (let ((c1 (byte s (fx+ idx 1)))) (or (= c1 105) (= c1 73)))
+            (let ((c2 (byte s (fx+ idx 2)))) (or (= c2 108) (= c2 76))))
+       nil)
+      ((and (= c0 84) (= slen 1))
+       t)
+      ;; Ordinary symbol (fused to rt_str_range_to_sym under -O2)
+      (t
+       (sym (slice s idx end))))))
+
+;; Tail-recursive list parser; acc qualifies for -O2 rlin FBIP in-place reverse.
+;; Returns (values end fwd-list) normally, or (values (- dot-end) fwd-prefix) at '.'.
+(def- bm-parse-list-rev ((s str) (idx i64) (n i64) acc)
+  (let* ((i0 (bytes-skip-ws s idx))
+         (i (if (and (< i0 n) (= (byte s i0) 59)) (bm-skip-ws-comment s i0 n) i0)))
+    (if (>= i n)
+      (error "Unclosed form or dangling quote")
+      (let ((cc (byte s i)))
+        (cond
+          ((> cc 41)
+           (let ((end (bytes-scan-atom s (fx+ i 1))))
+             (if (and (= cc 46) (= (fx- end i) 1) (pairp acc))
+               (values (fx- 0 end) (reverse acc))
+               (bm-parse-list-rev s end n (cons (bm-parse-atom-nil s i end) acc)))))
+          ((= cc 41) (values (fx+ i 1) (reverse acc)))
+          ((= cc 40)
+           (bind (nidx sub) (bm-parse-list s (fx+ i 1) n)
+             (bm-parse-list-rev s nidx n (cons sub acc))))
+          ((= cc 34)
+           (bind (nidx sval) (bm-scan-str-fast s (fx+ i 1) n)
+             (bm-parse-list-rev s nidx n (cons sval acc))))
+          (t
+           (bind (nidx val) (bm-parse-expr-nil s i n)
+             (bm-parse-list-rev s nidx n (cons val acc)))))))))
+
+;; Rare dotted-pair completion after bm-parse-list-rev returns (-dot-end, fwd-prefix).
+(def- bm-finish-dot ((s str) (neg-end i64) (n i64) fwd)
+  (let ((i2 (bm-skip-ws s (fx- 0 neg-end) n)))
+    (cond
+      ((>= i2 n) (error "Unclosed form or dangling quote"))
+      ((= (byte s i2) 41)
+       (values (fx+ i2 1) (bm-rev-append (reverse fwd) (cons '. nil))))
+      (t
+       (bind (end2 x) (bm-parse-expr-nil s i2 n)
+         (let ((i3 (bm-skip-ws s end2 n)))
+           (cond
+             ((>= i3 n) (error "Unclosed form or dangling quote"))
+             ((= (byte s i3) 41)
+              (values (fx+ i3 1) (bm-rev-append (reverse fwd) x)))
+             ((and (= (byte s i3) 46) (= (bytes-scan-atom s (fx+ i3 1)) (fx+ i3 1)))
+              (bm-finish-dot s (fx- 0 (fx+ i3 1)) n (bm-rev-append (reverse fwd) (list '. x))))
+             (t
+              (bind (end3 rest) (bm-parse-list s i3 n)
+                (values end3 (bm-rev-append (reverse fwd) (cons '. (cons x rest)))))))))))))
+
+(def- bm-parse-list ((s str) (idx i64) (n i64))
+  (bind (end res) (bm-parse-list-rev s idx n nil)
+    (if (< end 0)
+      (bm-finish-dot s end n res)
+      (values end res))))
+
+(def- bm-finish-vec-dot-loop ((s str) (idx i64) (n i64) racc)
+  (let* ((i0 (bytes-skip-ws s idx))
+         (i (if (and (< i0 n) (= (byte s i0) 59)) (bm-skip-ws-comment s i0 n) i0)))
+    (cond
+      ((>= i n) (error "Unclosed form or dangling quote"))
+      ((= (byte s i) 41) (values (fx+ i 1) (apply vec (reverse racc))))
+      (t
+       (bind (nidx val) (bm-parse-expr-nil s i n)
+         (bm-finish-vec-dot-loop s nidx n (cons val racc)))))))
+
+(def- bm-parse-expr-nil ((s str) (i i64) (n i64))
+  (let ((cc (byte s i)))
+    (cond
+      ((> cc 41)
+       (let ((end (bytes-scan-atom s (fx+ i 1))))
+         (values end (bm-parse-atom-nil s i end))))
+      ((= cc 40)
+       (bm-parse-list s (fx+ i 1) n))
+      ((= cc 34)
+       (bm-scan-str-fast s (fx+ i 1) n))
+      ((= cc 39)
+       (let ((qi (bm-skip-ws s (fx+ i 1) n)))
+         (cond
+           ((>= qi n) (error "Unclosed form or dangling quote"))
+           ((= (byte s qi) 41) (error "Unexpected ')'"))
+           (t
+            (bind (nidx qval) (bm-parse-expr-nil s qi n)
+              (values nidx (list 'quote qval)))))))
+      ((and (= cc 35) (< (fx+ i 1) n) (= (byte s (fx+ i 1)) 40))
+       (bind (nidx items) (bm-parse-list-rev s (fx+ i 2) n nil)
+         (if (>= nidx 0)
+           (values nidx (if (null items) (vec) (apply vec items)))
+           (bm-finish-vec-dot-loop s (fx- 0 nidx) n (cons '. (reverse items))))))
+      ((= cc 41)
+       (error "Unexpected ')'"))
+      (t
+       (let ((end (bytes-scan-atom s (fx+ i 1))))
+         (values end (bm-parse-atom-nil s i end)))))))
+
+(def- bm-parse-top-nil ((s str) (idx i64) (n i64) acc)
+  (let* ((i0 (bytes-skip-ws s idx))
+         (i (if (and (< i0 n) (= (byte s i0) 59)) (bm-skip-ws-comment s i0 n) i0)))
+    (if (>= i n)
+      (reverse acc)
+      (let ((cc (byte s i)))
+        (cond
+          ((= cc 40)
+           (bind (nidx items) (bm-parse-list-rev s (fx+ i 1) n nil)
+             (if (>= nidx 0)
+               (bm-parse-top-nil s nidx n (cons items acc))
+               (bind (didx val) (bm-finish-dot s nidx n items)
+                 (bm-parse-top-nil s didx n (cons val acc))))))
+          ((= cc 41) (error "Unexpected ')'"))
+          (t
+           (bind (nidx val) (bm-parse-expr-nil s i n)
+             (bm-parse-top-nil s nidx n (cons val acc)))))))))
+
+(def- bm-parse-lisp-nil ((src str))
+  (bm-parse-top-nil src 0 (len src) nil))
+
+;;; ============================================================================
+;;; 3. Representation-Independent AST Node Counter (Hardware-Stack, Zero-Alloc)
+;;; ============================================================================
+
+(def- bm-count-vec ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let ((el (at v i)))
+      (cond
+        ((pairp el)
+         (bm-count-vec v (fx+ i 1) n (bm-count-list el (fx+ acc 1))))
+        ((vecp el)
+         (bm-count-vec v (fx+ i 1) n (bm-count-vec el 0 (len el) (fx+ acc 1))))
+        (t (bm-count-vec v (fx+ i 1) n (fx+ acc 1)))))))
+
+(def- bm-count-list (cur (acc i64)) -> i64
+  (cond
+    ((pairp cur)
+     (let ((el (car cur)))
+       (cond
+         ((pairp el) (bm-count-list (cdr cur) (bm-count-list el (fx+ acc 1))))
+         ((vecp el)
+          (bm-count-list (cdr cur) (bm-count-vec el 0 (len el) (fx+ acc 1))))
+         (t (bm-count-list (cdr cur) (fx+ acc 1))))))
+    ((null cur) acc)
+    ((vecp cur) (bm-count-vec cur 0 (len cur) (fx+ acc 1)))
+    (t (fx+ acc 1))))
+
+(def- bm-count-node (x) -> i64
+  (cond
+    ((pairp x) (bm-count-list x 1))
+    ((vecp x) (bm-count-vec x 0 (len x) 1))
+    (t 1)))
+
+(def- bm-count-forms-stats (forms (defuns i64) (nforms i64) (nodes i64))
+  (if (null forms)
+    (values defuns nforms nodes)
+    (let* ((f (car forms))
+           (is-def (and (pairp f)
+                        (pairp (cdr f))
+                        (pairp (cddr f))
+                        (or (eq (car f) 'defun) (eq (car f) 'defun-local) (eq (car f) 'def) (eq (car f) 'def-))))
+           (nd (if is-def (fx+ defuns 1) defuns))
+           (nn
+             (cond
+               ((pairp f) (bm-count-list f (fx+ nodes 1)))
+               ((vecp f) (bm-count-vec f 0 (len f) (fx+ nodes 1)))
+               (t (fx+ nodes 1)))))
+      (bm-count-forms-stats (cdr forms) nd (fx+ nforms 1) nn))))
+
+;;; ============================================================================
+;;; 4. Workload 1: Unified-HAMT Hardware-Stack Static Auditor (parse-audit)
+;;; ============================================================================
+
+(def- bm-sym-list-to-val-map (syms (val i64) (m !map)) -> !map
+  (if (null syms)
+    m
+    (bm-sym-list-to-val-map (cdr syms) val (put m (car syms) val))))
+
+;; Unified symkind map (sym -> i64):
+;;   -1..-8 : special forms (let=-1, quote=-2, let*=-3, lambda=-4, mv-let/bind=-5, cond=-6, case=-7, other=-8)
+;;   -100   : builtins
+;;   -101   : globals (defvar)
+;;   >= 0   : defun arity
+(def- bm-init-symkind () -> !map
+  (let (((m0 !map)
+          (bm-sym-list-to-val-map
+            '(cons car cdr cadr cddr caar cdar list null not pairp symbolp stringp
+              numberp functionp eq equal append reverse length nth elt assoc member
+              + - * / mod < > <= >= =
+              string-length string-ref substring string-append string-downcase
+              char-code symbol-to-string string-to-symbol string-to-number
+              number-to-string format-sexp parse-lisp format-program
+              print print-err read-file write-file cli-args apply funcall error
+              vec vec-ref vec-set vec-len vecp
+              make-map map-get map-put map-del map-has map-len map-keys mapp
+              bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32
+              bytes-write-file bytes-u32-at bytes-u64-at
+              char-code-at string-eq-at string-find string-join xa-jit-call
+              fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx=
+              fxand fxor fxxor fxshl fxshr
+              spawn self pidp send recv recv-timeout monitor
+              node-listen node-connect make-pid
+              sys-argv sys-stat sys-mkdir sys-rename sys-unlink
+              sys-time-ns sys-readdir sys-exec
+              len at put str sym int cat sub byte get has del map)
+            -100
+            (map))))
+    (bm-kv-list-to-map
+      '(let -1
+        quote -2
+        let* -3
+        lambda -4
+        mv-let -5
+        bind -5
+        cond -6
+        case -7
+        if -8
+        and -8
+        or -8
+        progn -8
+        setq -8
+        while -8
+        catch-return -8
+        return-val -8
+        values -8
+        defun -8
+        defun-local -8
+        def -8
+        def- -8
+        struct -8
+        defvar -8
+        export -8)
+      m0)))
+
+(def- bm-audit-scan-top (forms (symkind !map) defuns (nforms i64) (nodes i64))
+  (if (null forms)
+    (values symkind defuns nforms nodes)
+    (let* ((f (car forms))
+           (nn
+             (cond
+               ((pairp f) (bm-count-list f (fx+ nodes 1)))
+               ((vecp f) (bm-count-vec f 0 (len f) (fx+ nodes 1)))
+               (t (fx+ nodes 1)))))
+      (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)))
+        (let ((hd (car f)))
+          (cond
+            ((and (or (eq hd 'defun) (eq hd 'defun-local) (eq hd 'def) (eq hd 'def-))
+                  (symbolp (cadr f)) (pairp (cddr f)))
+             (let* ((nm (cadr f))
+                    (params (car (cddr f)))
+                    (body (cdr (cddr f)))
+                    (ar (bm-list-len params))
+                    (cur (get symkind nm))
+                    ((sk2 !map) (if (and (not (null cur)) (fx>= cur -8) (fx<= cur -1))
+                           symkind
+                           (put symkind nm ar))))
+               (bm-audit-scan-top (cdr forms) sk2 (cons (cons params body) defuns) (fx+ nforms 1) nn)))
+            ((eq hd 'defvar)
+             (let* ((nm (cadr f))
+                    ((sk2 !map) (if (or (not (symbolp nm)) (has symkind nm)) symkind (put symkind nm -101))))
+               (bm-audit-scan-top (cdr forms) sk2 defuns (fx+ nforms 1) nn)))
+            (t
+             (bm-audit-scan-top (cdr forms) symkind defuns (fx+ nforms 1) nn))))
+        (bm-audit-scan-top (cdr forms) symkind defuns (fx+ nforms 1) nn)))))
+
+;; Deduped lexical scope list helpers (zero-alloc on rebinding existing local).
+(def- bm-memq (sym xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) sym) t)
+    (t (bm-memq sym (cdr xs)))))
+
+(def- bm-bind-sym (sym bound)
+  (if (and (pairp bound) (or (eq (car bound) sym) (bm-memq sym (cdr bound))))
+    bound
+    (cons sym bound)))
+
+(def- bm-bind-list (syms bound)
+  (if (null syms)
+    bound
+    (bm-bind-list (cdr syms) (bm-bind-sym (car syms) bound))))
+
+(def- bm-audit-list (xs bound (issues i64) (symkind map)) -> i64
+  (cond
+    ((pairp xs)
+     (let* ((el (car xs))
+            (iss2 (if (or (pairp el) (symbolp el) (vecp el))
+                    (bm-audit-expr el bound issues symkind)
+                    issues))
+            (tl (cdr xs)))
+       (if (null tl)
+         iss2
+         (bm-audit-list tl bound iss2 symkind))))
+    ((or (symbolp xs) (vecp xs)) (bm-audit-expr xs bound issues symkind))
+    (t issues)))
+
+(def- bm-audit-body (body bound (issues i64) (symkind map)) -> i64
+  (if (and (pairp body) (null (cdr body)))
+    (bm-audit-expr (car body) bound issues symkind)
+    (bm-audit-list body bound issues symkind)))
+
+(def- bm-audit-vec ((v vec) (i i64) (n i64) bound (issues i64) (symkind map)) -> i64
+  (if (>= i n)
+    issues
+    (let* ((el (at v i))
+           (iss2 (if (or (pairp el) (symbolp el) (vecp el))
+                   (bm-audit-expr el bound issues symkind)
+                   issues)))
+      (bm-audit-vec v (fx+ i 1) n bound iss2 symkind))))
+
+(def- bm-audit-let (bnds old-b new-b (issues i64) (symkind map))
+  (if (not (pairp bnds))
+    (values new-b issues)
+    (let ((b (car bnds)))
+      (if (pairp b)
+        (let* ((iss2 (if (pairp (cdr b))
+                       (let ((rhs (cadr b)))
+                         (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
+                           (bm-audit-expr rhs old-b issues symkind)
+                           issues))
+                       issues))
+               (nb2 (if (symbolp (car b)) (bm-bind-sym (car b) new-b) new-b)))
+          (bm-audit-let (cdr bnds) old-b nb2 iss2 symkind))
+        (let ((nb2 (if (symbolp b) (bm-bind-sym b new-b) new-b)))
+          (bm-audit-let (cdr bnds) old-b nb2 issues symkind))))))
+
+(def- bm-audit-letstar (bnds cur-b (issues i64) (symkind map))
+  (if (not (pairp bnds))
+    (values cur-b issues)
+    (let ((b (car bnds)))
+      (if (pairp b)
+        (let* ((iss2 (if (pairp (cdr b))
+                       (let ((rhs (cadr b)))
+                         (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
+                           (bm-audit-expr rhs cur-b issues symkind)
+                           issues))
+                       issues))
+               (cb2 (if (symbolp (car b)) (bm-bind-sym (car b) cur-b) cur-b)))
+          (bm-audit-letstar (cdr bnds) cb2 iss2 symkind))
+        (let ((cb2 (if (symbolp b) (bm-bind-sym b cur-b) cur-b)))
+          (bm-audit-letstar (cdr bnds) cb2 issues symkind))))))
+
+(def- bm-audit-cond (cls bound (issues i64) (symkind map)) -> i64
+  (if (null cls)
+    issues
+    (let ((iss2 (bm-audit-list (car cls) bound issues symkind)))
+      (bm-audit-cond (cdr cls) bound iss2 symkind))))
+
+(def- bm-audit-case (cls bound (issues i64) (symkind map)) -> i64
+  (if (null cls)
+    issues
+    (let ((iss2 (bm-audit-list (cdr (car cls)) bound issues symkind)))
+      (bm-audit-case (cdr cls) bound iss2 symkind))))
+
+(def- bm-audit-expr (expr bound (issues i64) (symkind map)) -> i64
+  (cond
+    ((pairp expr)
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (cond
+         ((not (symbolp hd)) (bm-audit-list expr bound issues symkind))
+         ((eq hd 'let)
+          (if (not (pairp args))
+            issues
+            (let ((bnds (car args))
+                  (body (cdr args)))
+              (if (and (pairp bnds) (null (cdr bnds)))
+                (let ((b (car bnds)))
+                  (if (pairp b)
+                    (let* ((iss1 (if (pairp (cdr b))
+                                   (let ((rhs (cadr b)))
+                                     (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
+                                       (bm-audit-expr rhs bound issues symkind)
+                                       issues))
+                                   issues))
+                           (nb (if (symbolp (car b)) (bm-bind-sym (car b) bound) bound)))
+                      (bm-audit-body body nb iss1 symkind))
+                    (let ((nb (if (symbolp b) (bm-bind-sym b bound) bound)))
+                      (bm-audit-body body nb issues symkind))))
+                (bind (nb iss1) (bm-audit-let bnds bound bound issues symkind)
+                  (bm-audit-body body nb iss1 symkind))))))
+         ((or (eq hd 'if) (eq hd 'and) (eq hd 'or) (eq hd 'progn))
+          (bm-audit-list args bound issues symkind))
+         ((eq hd 'quote) issues)
+         (t
+          (let ((k (get symkind hd)))
+            (cond
+              ((null k) (bm-audit-list args bound (fx+ issues 1) symkind))
+              ((fx>= k 0)
+               (let ((iss1 (if (or (and (pairp bound) (or (eq (car bound) hd) (bm-memq hd (cdr bound))))
+                                   (not (fx= (bm-list-len args) k)))
+                             (fx+ issues 1)
+                             issues)))
+                 (bm-audit-list args bound iss1 symkind)))
+              ((fx>= k -8)
+               (case (fx- 0 k)
+                 (1 ;; let
+                  (bind (nb iss1) (bm-audit-let (car args) bound bound issues symkind)
+                    (bm-audit-body (cdr args) nb iss1 symkind)))
+                 (2 ;; quote
+                  issues)
+                 (3 ;; let*
+                  (bind (nb iss1) (bm-audit-letstar (car args) bound issues symkind)
+                    (bm-audit-body (cdr args) nb iss1 symkind)))
+                 (4 ;; lambda
+                  (bm-audit-body (cdr args) (bm-bind-list (car args) bound) issues symkind))
+                 (5 ;; mv-let / bind
+                  (let* ((iss1 (bm-audit-expr (cadr args) bound issues symkind))
+                         (nb (bm-bind-list (car args) bound)))
+                    (bm-audit-body (cddr args) nb iss1 symkind)))
+                 (6 ;; cond
+                  (bm-audit-cond args bound issues symkind))
+                 (7 ;; case
+                  (let ((iss1 (bm-audit-expr (car args) bound issues symkind)))
+                    (bm-audit-case (cdr args) bound iss1 symkind)))
+                 (else ;; setq, while, etc.
+                  (bm-audit-list args bound issues symkind))))
+              (t
+               (let ((iss1 (if (or (fx= k -101)
+                                   (and (pairp bound) (or (eq (car bound) hd) (bm-memq hd (cdr bound)))))
+                             (fx+ issues 1)
+                             issues)))
+                 (bm-audit-list args bound iss1 symkind)))))))))
+    ((symbolp expr)
+     (if (or (and (pairp bound) (eq (car bound) expr))
+             (eq expr 't)
+             (and (pairp bound) (bm-memq expr (cdr bound))))
+       issues
+       (let ((k (get symkind expr)))
+         (if (and (not (null k)) (or (fx>= k 0) (fx<= k -100)))
+           issues
+           (fx+ issues 1)))))
+    ((vecp expr) (bm-audit-vec expr 0 (len expr) bound issues symkind))
+    (t issues)))
+
+(def- bm-audit-defuns (defuns (issues i64) (symkind map)) -> i64
+  (if (null defuns)
+    issues
+    (let* ((d (car defuns))
+           (b (bm-bind-list (car d) nil))
+           (iss2 (bm-audit-body (cdr d) b issues symkind)))
+      (bm-audit-defuns (cdr defuns) iss2 symkind))))
+
+(def- bm-cmd-parse-audit ((path str)) -> i64 (!io !fs-ro)
+  (let ((src (mmap-file path)))
+    (with-arena
+      (let* ((forms (bm-parse-lisp-nil src))
+             ((sk0 !map) (bm-init-symkind)))
+        (bind (symkind defuns nforms nodes)
+            (bm-audit-scan-top forms sk0 nil 0 0)
+          (let ((issues (bm-audit-defuns defuns 0 symkind)))
+            (print
+              (cat
+                "AUDIT defuns=" (str (bm-list-len defuns))
+                " forms=" (str nforms)
+                " nodes=" (str nodes)
+                " issues=" (str issues)))
+            0))))))
+
+;;; ============================================================================
+;;; 5. Workload 2: Pure-Alien TCO Symbolic Evaluator (O(1) Jump-Table Dispatch)
+;;; ============================================================================
+
+(def- bm-wrap-body (body)
+  (cond
+    ((null body) nil)
+    ((null (cdr body)) (car body))
+    (t (cons 'progn body))))
+
+;; Flat immutable env frames (1 inline bump-alloc vec per call, 0-frame leaf-o2 lookup):
+;;   len 3: #(p0 v0 parent)
+;;   len 5: #(p1 v1 p0 v0 parent)
+;;   len 7: #(p2 v2 p1 v1 p0 v0 parent)
+;;   len 9: #(p3 v3 p2 v2 p1 v1 p0 v0 parent)
+(def- bm-lenv-find (sym lenv)
+  (cond
+    ((null lenv) '__bm_miss)
+    ((vecp lenv)
+     (let ((n (vec-len lenv)))
+       (if (fx>= n 3)
+         (cond
+           ((eq (vec-ref lenv 0) sym) (vec-ref lenv 1))
+           ((fx= n 3) (bm-lenv-find sym (vec-ref lenv 2)))
+           ((fx>= n 5)
+            (cond
+              ((eq (vec-ref lenv 2) sym) (vec-ref lenv 3))
+              ((fx= n 5) (bm-lenv-find sym (vec-ref lenv 4)))
+              ((fx>= n 7)
+               (cond
+                 ((eq (vec-ref lenv 4) sym) (vec-ref lenv 5))
+                 ((fx= n 7) (bm-lenv-find sym (vec-ref lenv 6)))
+                 ((fx>= n 9)
+                  (if (eq (vec-ref lenv 6) sym)
+                    (vec-ref lenv 7)
+                    (bm-lenv-find sym (vec-ref lenv 8))))
+                 (t '__bm_miss)))
+              (t '__bm_miss)))
+           (t '__bm_miss))
+         '__bm_miss)))
+    (t '__bm_miss)))
+
+(def- bm-bind-params (params args env)
+  (if (null params)
+    env
+    (bm-bind-params (cdr params) (cdr args) (vec (car params) (car args) env))))
+
+(def- bm-eval-args-rev (exprs lenv (fenv map) acc)
+  (if (null exprs)
+    (reverse acc)
+    (bm-eval-args-rev (cdr exprs) lenv fenv (cons (bm-eval (car exprs) lenv fenv) acc))))
+
+(def- bm-eval-add-loop (xs acc)
+  (if (null xs) acc (bm-eval-add-loop (cdr xs) (+ acc (car xs)))))
+
+(def- bm-eval-mul-loop (xs acc)
+  (if (null xs) acc (bm-eval-mul-loop (cdr xs) (* acc (car xs)))))
+
+(def- bm-eval-sub-loop (xs acc)
+  (if (null xs) acc (bm-eval-sub-loop (cdr xs) (- acc (car xs)))))
+
+(def- bm-eval-append-loop (xs)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (car xs))
+    (t (append (car xs) (bm-eval-append-loop (cdr xs))))))
+
+(def- bm-eval-builtin-list (op args)
+  (cond
+    ((eq op '+) (bm-eval-add-loop args 0))
+    ((eq op '*) (bm-eval-mul-loop args 1))
+    ((eq op '-)
+     (cond
+       ((null args) 0)
+       ((null (cdr args)) (- 0 (car args)))
+       (t (bm-eval-sub-loop (cdr args) (car args)))))
+    ((eq op '/) (/ (car args) (cadr args)))
+    ((eq op 'mod) (mod (car args) (cadr args)))
+    ((eq op '<) (< (car args) (cadr args)))
+    ((eq op '>) (> (car args) (cadr args)))
+    ((eq op '<=) (<= (car args) (cadr args)))
+    ((eq op '>=) (>= (car args) (cadr args)))
+    ((eq op '=) (= (car args) (cadr args)))
+    ((eq op 'cons) (cons (car args) (cadr args)))
+    ((eq op 'car) (car (car args)))
+    ((eq op 'cdr) (cdr (car args)))
+    ((eq op 'cadr) (cadr (car args)))
+    ((eq op 'cddr) (cddr (car args)))
+    ((eq op 'caar) (caar (car args)))
+    ((eq op 'cdar) (cdar (car args)))
+    ((eq op 'list) args)
+    ((eq op 'null) (null (car args)))
+    ((eq op 'not) (not (car args)))
+    ((eq op 'pairp) (pairp (car args)))
+    ((eq op 'symbolp) (symbolp (car args)))
+    ((eq op 'stringp) (stringp (car args)))
+    ((eq op 'numberp) (numberp (car args)))
+    ((eq op 'vecp) (vecp (car args)))
+    ((eq op 'mapp) (mapp (car args)))
+    ((eq op 'functionp)
+     (let ((v (car args)))
+       (and (vecp v) (fx> (len v) 0) (or (eq (at v 0) 'bm-clo) (eq (at v 0) 'bm-bi)))))
+    ((eq op 'eq) (eq (car args) (cadr args)))
+    ((eq op 'equal) (equal (car args) (cadr args)))
+    ((eq op 'append) (bm-eval-append-loop args))
+    ((eq op 'reverse) (reverse (car args)))
+    ((eq op 'length) (length (car args)))
+    ((eq op 'nth) (nth (car args) (cadr args)))
+    ((eq op 'elt) (elt (car args) (cadr args)))
+    ((eq op 'assoc) (assoc (car args) (cadr args)))
+    ((eq op 'member) (member (car args) (cadr args)))
+    ((eq op 'string-length) (len (car args)))
+    ((eq op 'string-ref) (string-ref (car args) (cadr args)))
+    ((eq op 'substring) (sub (car args) (cadr args) (nth 2 args)))
+    ((eq op 'string-append) (bytes-concat args))
+    ((eq op 'string-downcase) (string-downcase (car args)))
+    ((eq op 'char-code) (char-code (car args)))
+    ((eq op 'char-code-at) (at (car args) (cadr args)))
+    ((eq op 'symbol-to-string) (str (car args)))
+    ((eq op 'string-to-symbol) (sym (car args)))
+    ((eq op 'string-to-number) (int (car args)))
+    ((eq op 'number-to-string) (str (car args)))
+    ((eq op 'format-sexp) (format-sexp (car args)))
+    ((eq op 'make-map) (map))
+    ((eq op 'map-get) (get (car args) (cadr args)))
+    ((eq op 'map-put) (put (car args) (cadr args) (nth 2 args)))
+    ((eq op 'map-del) (del (car args) (cadr args)))
+    ((eq op 'map-has) (has (car args) (cadr args)))
+    ((eq op 'map-len) (len (car args)))
+    ((eq op 'map-keys) (map-keys (car args)))
+    ((eq op 'vec) (if (null args) (vec) (apply vec args)))
+    ((eq op 'vec-ref) (at (car args) (cadr args)))
+    ((eq op 'vec-set) (put (car args) (cadr args) (nth 2 args)))
+    ((eq op 'vec-len) (len (car args)))
+    ((eq op 'fx+) (fx+ (car args) (cadr args)))
+    ((eq op 'fx-) (if (null (cdr args)) (fx- 0 (car args)) (fx- (car args) (cadr args))))
+    ((eq op 'fx*) (fx* (car args) (cadr args)))
+    ((eq op 'fx/) (fx/ (car args) (cadr args)))
+    ((eq op 'fxmod) (fxmod (car args) (cadr args)))
+    ((eq op 'fx<) (fx< (car args) (cadr args)))
+    ((eq op 'fx>) (fx> (car args) (cadr args)))
+    ((eq op 'fx<=) (fx<= (car args) (cadr args)))
+    ((eq op 'fx>=) (fx>= (car args) (cadr args)))
+    ((eq op 'fx=) (fx= (car args) (cadr args)))
+    ((eq op 'error) (error (car args)))
+    (t (error (cat "Unknown evaluator function: " (str op))))))
+
+;; Tail-recursive closure/builtin invocation (true native TCO!).
+(def- bm-apply-fn (fn args (fenv map))
+  (cond
+    ((and (vecp fn) (eq (at fn 0) 'bm-clo))
+     (bm-eval (at fn 2) (bm-bind-params (at fn 1) args (at fn 3)) fenv))
+    ((and (vecp fn) (eq (at fn 0) 'bm-bi))
+     (bm-eval-builtin-list (at fn 1) args))
+    (t (error "Not callable"))))
+
+(def- bm-eval-seq (exprs lenv (fenv map))
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs)) (bm-eval (car exprs) lenv fenv))
+    (t
+     (progn
+       (bm-eval (car exprs) lenv fenv)
+       (bm-eval-seq (cdr exprs) lenv fenv)))))
+
+(def- bm-eval-let (bnds old-lenv acc-lenv body (fenv map))
+  (if (null bnds)
+    (if (null (cdr body))
+      (bm-eval (car body) acc-lenv fenv)
+      (bm-eval-seq body acc-lenv fenv))
+    (let* ((b (car bnds))
+           (v (bm-eval (cadr b) old-lenv fenv)))
+      (bm-eval-let (cdr bnds) old-lenv (vec (car b) v acc-lenv) body fenv))))
+
+(def- bm-eval-letstar (bnds cur-lenv body (fenv map))
+  (if (null bnds)
+    (if (null (cdr body))
+      (bm-eval (car body) cur-lenv fenv)
+      (bm-eval-seq body cur-lenv fenv))
+    (let* ((b (car bnds))
+           (v (bm-eval (cadr b) cur-lenv fenv)))
+      (bm-eval-letstar (cdr bnds) (vec (car b) v cur-lenv) body fenv))))
+
+(def- bm-eval-and (exprs lenv (fenv map))
+  (cond
+    ((null exprs) t)
+    ((null (cdr exprs)) (bm-eval (car exprs) lenv fenv))
+    ((bm-eval (car exprs) lenv fenv) (bm-eval-and (cdr exprs) lenv fenv))
+    (t nil)))
+
+(def- bm-eval-or (exprs lenv (fenv map))
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs)) (bm-eval (car exprs) lenv fenv))
+    (t
+     (let ((v (bm-eval (car exprs) lenv fenv)))
+       (if v v (bm-eval-or (cdr exprs) lenv fenv))))))
+
+(def- bm-eval-cond (cls lenv (fenv map))
+  (if (null cls)
+    nil
+    (let* ((cl (car cls))
+           (tst (car cl))
+           (v (if (eq tst 't) t (bm-eval tst lenv fenv))))
+      (if v
+        (let ((body (cdr cl)))
+          (cond
+            ((null body) v)
+            ((null (cdr body)) (bm-eval (car body) lenv fenv))
+            (t (bm-eval-seq body lenv fenv))))
+        (bm-eval-cond (cdr cls) lenv fenv)))))
+
+(def- bm-eval-funcall (args lenv (fenv map))
+  (let* ((fn (bm-eval (car args) lenv fenv))
+         (a (cdr args)))
+    (if (and (vecp fn) (eq (at fn 0) 'bm-clo))
+      (let ((ps (at fn 1))
+            (body (at fn 2))
+            (cenv (at fn 3)))
+        (cond
+          ((null a)
+           (bm-eval body cenv fenv))
+          ((null (cdr a))
+           (let ((v0 (bm-eval (car a) lenv fenv)))
+             (bm-eval body (vec (car ps) v0 cenv) fenv)))
+          ((null (cddr a))
+           (let ((v0 (bm-eval (car a) lenv fenv))
+                 (v1 (bm-eval (cadr a) lenv fenv)))
+             (bm-eval body (vec (cadr ps) v1 (car ps) v0 cenv) fenv)))
+          (t
+           (bm-eval body (bm-bind-params ps (bm-eval-args-rev a lenv fenv nil) cenv) fenv))))
+      (bm-apply-fn fn (bm-eval-args-rev a lenv fenv nil) fenv))))
+
+(def- bm-call-clo-direct ((clo vec) args lenv (fenv map))
+  (if (fx>= (vec-len clo) 4)
+    (let ((ps (vec-ref clo 1))
+          (body (vec-ref clo 2))
+          (cenv (vec-ref clo 3)))
+      (cond
+        ((null args)
+         (bm-eval body cenv fenv))
+        ((null (cdr args))
+         (let ((v0 (bm-eval (car args) lenv fenv)))
+           (bm-eval body (vec (car ps) v0 cenv) fenv)))
+        ((null (cddr args))
+         (let ((v0 (bm-eval (car args) lenv fenv))
+               (v1 (bm-eval (cadr args) lenv fenv)))
+           (bm-eval body (vec (cadr ps) v1 (car ps) v0 cenv) fenv)))
+        ((null (cdr (cddr args)))
+         (let* ((v0 (bm-eval (car args) lenv fenv))
+                (v1 (bm-eval (cadr args) lenv fenv))
+                (v2 (bm-eval (car (cddr args)) lenv fenv))
+                (p1 (cdr ps)))
+           (bm-eval body (vec (cadr p1) v2 (car p1) v1 (car ps) v0 cenv) fenv)))
+        ((null (cddr (cddr args)))
+         (let* ((a2 (cddr args))
+                (v0 (bm-eval (car args) lenv fenv))
+                (v1 (bm-eval (cadr args) lenv fenv))
+                (v2 (bm-eval (car a2) lenv fenv))
+                (v3 (bm-eval (cadr a2) lenv fenv))
+                (p1 (cdr ps))
+                (p2 (cdr p1)))
+           (bm-eval body (vec (cadr p2) v3 (car p2) v2 (car p1) v1 (car ps) v0 cenv) fenv)))
+        (t
+         (bm-eval body (bm-bind-params ps (bm-eval-args-rev args lenv fenv nil) cenv) fenv))))
+    (error "Not callable")))
+
+;; Dense integer opcodes seeded into fenv -> single HAMT lookup + O(1) .data jump table!
+(def- bm-init-eval-fenv () -> !map
+  (bm-kv-list-to-map
+    '(if 0
+      + 1
+      * 2
+      - 3
+      mod 4
+      / 5
+      >= 6
+      <= 7
+      = 8
+      < 9
+      > 10
+      eq 11
+      equal 12
+      car 13
+      cdr 14
+      cadr 15
+      cons 16
+      null 17
+      not 18
+      numberp 19
+      symbolp 20
+      pairp 21
+      nth 22
+      reverse 23
+      list 24
+      funcall 25
+      apply 26
+      quote 27
+      let 28
+      let* 29
+      cond 30
+      and 31
+      or 32
+      progn 33
+      lambda 34
+      make-map 35
+      map-get 36
+      map-put 37
+      map-len 38
+      number-to-string 39
+      string-append 40)
+    (map)))
+
+(def- bm-eval-op ((op i64) args lenv (fenv map))
+  (case op
+    (0 ;; if
+     (if (bm-eval (car args) lenv fenv)
+       (bm-eval (cadr args) lenv fenv)
+       (let ((alt (cddr args)))
+         (if (pairp alt) (bm-eval (car alt) lenv fenv) nil))))
+    (1 ;; +
+      (let ((a1 (cdr args)))
+        (cond
+          ((null a1) (bm-eval (car args) lenv fenv))
+          ((null (cdr a1))
+           (+ (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv)))
+          ((null (cddr a1))
+           (+ (+ (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv))
+              (bm-eval (cadr a1) lenv fenv)))
+          (t (bm-eval-add-loop (bm-eval-args-rev args lenv fenv nil) 0)))))
+    (2 ;; *
+     (let ((a1 (cdr args)))
+       (if (null (cdr a1))
+         (* (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv))
+         (bm-eval-mul-loop (bm-eval-args-rev args lenv fenv nil) 1))))
+    (3 ;; -
+      (let ((a1 (cdr args)))
+        (cond
+          ((null a1) (- 0 (bm-eval (car args) lenv fenv)))
+          ((null (cdr a1))
+           (- (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv)))
+          (t
+           (bm-eval-sub-loop (bm-eval-args-rev a1 lenv fenv nil) (bm-eval (car args) lenv fenv))))))
+    (4 (mod (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (5 (/ (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (6 (>= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (7 (<= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (8 (= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (9 (< (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (10 (> (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (11 (eq (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (12 (equal (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (13 (car (bm-eval (car args) lenv fenv)))
+    (14 (cdr (bm-eval (car args) lenv fenv)))
+    (15 (cadr (bm-eval (car args) lenv fenv)))
+    (16 (cons (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (17 (null (bm-eval (car args) lenv fenv)))
+    (18 (not (bm-eval (car args) lenv fenv)))
+    (19 (numberp (bm-eval (car args) lenv fenv)))
+    (20 (symbolp (bm-eval (car args) lenv fenv)))
+    (21 (pairp (bm-eval (car args) lenv fenv)))
+    (22 (nth (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (23 (reverse (bm-eval (car args) lenv fenv)))
+    (24 ;; list
+     (cond
+       ((null args) nil)
+       ((null (cdr args)) (list (bm-eval (car args) lenv fenv)))
+       ((null (cddr args))
+        (list (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+       ((null (cdr (cddr args)))
+        (list (bm-eval (car args) lenv fenv)
+              (bm-eval (cadr args) lenv fenv)
+              (bm-eval (car (cddr args)) lenv fenv)))
+       (t (bm-eval-args-rev args lenv fenv nil))))
+    (25 (bm-eval-funcall args lenv fenv))
+    (26
+     (let ((fn (bm-eval (car args) lenv fenv))
+           (al (bm-eval (cadr args) lenv fenv)))
+       (bm-apply-fn fn al fenv)))
+    (27 (car args))
+    (28 (bm-eval-let (car args) lenv lenv (cdr args) fenv))
+    (29 (bm-eval-letstar (car args) lenv (cdr args) fenv))
+    (30 (bm-eval-cond args lenv fenv))
+    (31 (bm-eval-and args lenv fenv))
+    (32 (bm-eval-or args lenv fenv))
+    (33 (bm-eval-seq args lenv fenv))
+    (34 (vec 'bm-clo (car args) (bm-wrap-body (cdr args)) lenv))
+    (35 (map))
+    (36 (get (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+    (37
+     (put (bm-eval (car args) lenv fenv)
+          (bm-eval (cadr args) lenv fenv)
+          (bm-eval (car (cddr args)) lenv fenv)))
+    (38 (len (bm-eval (car args) lenv fenv)))
+    (39 (str (bm-eval (car args) lenv fenv)))
+    (40
+     (let ((a1 (cdr args)))
+       (if (and (pairp a1) (null (cdr a1)))
+         (cat (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv))
+         (bytes-concat (bm-eval-args-rev args lenv fenv nil)))))
+    (else nil)))
+
+(def- bm-eval (expr lenv (fenv map))
+  (cond
+    ((pairp expr)
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (if (symbolp hd)
+         (case hd
+           (if
+            (if (bm-eval (car args) lenv fenv)
+              (bm-eval (cadr args) lenv fenv)
+              (let ((alt (cddr args)))
+                (if (pairp alt) (bm-eval (car alt) lenv fenv) nil))))
+           (+
+             (let ((a1 (cdr args)))
+               (cond
+                 ((null a1) (bm-eval (car args) lenv fenv))
+                 ((null (cdr a1))
+                  (+ (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv)))
+                 ((null (cddr a1))
+                  (+ (+ (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv))
+                     (bm-eval (cadr a1) lenv fenv)))
+                 (t
+                  (bm-eval-add-loop (bm-eval-args-rev args lenv fenv nil) 0)))))
+           (*
+            (let ((a1 (cdr args)))
+              (if (null (cdr a1))
+                (* (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv))
+                (bm-eval-mul-loop (bm-eval-args-rev args lenv fenv nil) 1))))
+           (-
+             (let ((a1 (cdr args)))
+               (cond
+                 ((null a1) (- 0 (bm-eval (car args) lenv fenv)))
+                 ((null (cdr a1))
+                  (- (bm-eval (car args) lenv fenv) (bm-eval (car a1) lenv fenv)))
+                 (t
+                  (bm-eval-sub-loop (bm-eval-args-rev a1 lenv fenv nil) (bm-eval (car args) lenv fenv))))))
+           (cond (bm-eval-cond args lenv fenv))
+           (car (car (bm-eval (car args) lenv fenv)))
+           (cdr (cdr (bm-eval (car args) lenv fenv)))
+           (eq (eq (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (mod (mod (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (>= (>= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (<= (<= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (= (= (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (< (< (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (> (> (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (numberp (numberp (bm-eval (car args) lenv fenv)))
+           (symbolp (symbolp (bm-eval (car args) lenv fenv)))
+           (equal (equal (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (quote (car args))
+           (cadr (cadr (bm-eval (car args) lenv fenv)))
+           (nth (nth (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (null (null (bm-eval (car args) lenv fenv)))
+           (cons (cons (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (and (bm-eval-and args lenv fenv))
+           (or (bm-eval-or args lenv fenv))
+           (let (bm-eval-let (car args) lenv lenv (cdr args) fenv))
+           (let* (bm-eval-letstar (car args) lenv (cdr args) fenv))
+           (funcall (bm-eval-funcall args lenv fenv))
+           (list
+            (cond
+              ((null args) nil)
+              ((null (cdr args)) (list (bm-eval (car args) lenv fenv)))
+              ((null (cddr args))
+               (list (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+              ((null (cdr (cddr args)))
+               (list (bm-eval (car args) lenv fenv)
+                     (bm-eval (cadr args) lenv fenv)
+                     (bm-eval (car (cddr args)) lenv fenv)))
+              (t (bm-eval-args-rev args lenv fenv nil))))
+           (reverse (reverse (bm-eval (car args) lenv fenv)))
+           (map-get (get (bm-eval (car args) lenv fenv) (bm-eval (cadr args) lenv fenv)))
+           (map-put
+            (put (bm-eval (car args) lenv fenv)
+                 (bm-eval (cadr args) lenv fenv)
+                 (bm-eval (car (cddr args)) lenv fenv)))
+           (else
+             (let ((ent (get fenv hd)))
+               (cond
+                 ((numberp ent) (bm-eval-op ent args lenv fenv))
+                 ((and (vecp ent) (eq (at ent 0) 'bm-clo))
+                  (bm-call-clo-direct ent args lenv fenv))
+                 (t
+                  (bm-eval-builtin-list hd (bm-eval-args-rev args lenv fenv nil)))))))
+         (bm-apply-fn (bm-eval hd lenv fenv) (bm-eval-args-rev args lenv fenv nil) fenv))))
+    ((symbolp expr)
+     (let ((val (bm-lenv-find expr lenv)))
+       (cond
+         ((not (eq val '__bm_miss)) val)
+         ((eq expr 't) t)
+         (t
+          (let ((gv (get fenv expr)))
+            (if (and (not (null gv)) (not (numberp gv)))
+              gv
+              (vec 'bm-bi expr)))))))
+    (t expr)))
+
+(def- bm-load-top-forms (forms (fenv map)) -> map
+  (if (null forms)
+    fenv
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f)
+           (or (eq (car f) 'defun)
+             (eq (car f) 'defun-local)
+             (eq (car f) 'def)
+             (eq (car f) 'def-)))
+         (let* ((nm (cadr f))
+                (ps (car (cddr f)))
+                (body (bm-wrap-body (cdr (cddr f))))
+                (clo (vec 'bm-clo ps body nil)))
+           (bm-load-top-forms (cdr forms) (put fenv nm clo))))
+        ((and (pairp f) (eq (car f) 'defvar))
+         (let ((v (bm-eval (car (cddr f)) nil fenv)))
+           (bm-load-top-forms (cdr forms) (put fenv (cadr f) v))))
+        (t
+         (progn
+           (bm-eval f nil fenv)
+           (bm-load-top-forms (cdr forms) fenv)))))))
+
+(def- bm-cmd-eval-symbolic ((path str)) -> i64 (!io !fs-ro)
+  (let* ((src (mmap-file path))
+         (forms (bm-parse-lisp-nil src))
+         (fenv (bm-load-top-forms forms (bm-init-eval-fenv)))
+         (main-clo (get fenv 'bench-main))
+         (res (bm-apply-fn main-clo nil fenv)))
+    (print (cat "EVAL " (format-sexp res)))
+    0))
+
+;;; ============================================================================
+;;; 6. Workload 3: Multicore Parallel Batch (parallel-batch <repo-root> <workers>)
+;;; ============================================================================
+
+;; Exact 18 files from SPEC.md (ordered largest-first for optimal multicore makespan).
+(def- bm-batch-rel-files ()
+  (list
+    "src/xa_comp_mac.aln"
+    "src/xa_comp_traits.aln"
+    "src/xa_comp_types.aln"
+    "src/xa_comp_o2.aln"
+    "src/xa_comp_caps.aln"
+    "tools/xa_self_test.aln"
+    "src/xa_be_a64.aln"
+    "src/xa_be_x64.aln"
+    "src/xa_air_lower.aln"
+    "tools/xa_eval_ext.aln"
+    "tools/xa_xao_linker.aln"
+    "src/xa_comp_mod.aln"
+    "src/xa_air_rt_w1_data.aln"
+    "src/xa_air.aln"
+    "tools/xa_cli.aln"
+    "src/xa_ir_asm.aln"
+    "src/xa_stdlib_embed.aln"
+    "src/xa_stdlib.aln"))
+
+(def- bm-push-k (item (k i64) acc)
+  (if (<= k 0)
+    acc
+    (bm-push-k item (fx- k 1) (cons item acc))))
+
+(def- bm-build-jobs-loop ((root str) rels acc)
+  (if (null rels)
+    (reverse acc)
+    (let ((full (bm-path-join root (car rels))))
+      (bm-build-jobs-loop root (cdr rels) (bm-push-k full 4 acc)))))
+
+;; Load all 72 snapshot files in the !fs-ro shell, keeping the pmap worker 0-tag pure.
+(def- bm-load-jobs-loop (paths acc) !fs-ro
+  (if (null paths)
+    (reverse acc)
+    (bm-load-jobs-loop (cdr paths) (cons (mmap-file (car paths)) acc))))
+
+;; Pure 0-tag worker executed across the persistent work-stealing pmap pool.
+(def- bm-par-one-src ((src str)) -> vec
+  (with-arena
+    (let ((forms (bm-parse-lisp-nil src)))
+      (bind (d f n) (bm-count-forms-stats forms 0 0 0)
+        (vec d f n)))))
+
+(def- bm-sum-par-results (rs (td i64) (tf i64) (tn i64))
+  (if (null rs)
+    (values td tf tn)
+    (let ((r (car rs)))
+      (bm-sum-par-results (cdr rs)
+        (fx+ td (at r 0))
+        (fx+ tf (at r 1))
+        (fx+ tn (at r 2))))))
+
+(def- bm-par-seq-loop (jobs (td i64) (tf i64) (tn i64)) !fs-ro
+  (if (null jobs)
+    (values td tf tn)
+    (let ((r (bm-par-one-src (mmap-file (car jobs)))))
+      (bm-par-seq-loop (cdr jobs) (fx+ td (at r 0)) (fx+ tf (at r 1)) (fx+ tn (at r 2))))))
+
+(def- bm-cmd-parallel-batch ((root str) (workers i64)) -> i64 (!io !fs-ro !actors)
+  (let ((jobs (bm-build-jobs-loop root (bm-batch-rel-files) nil)))
+    (bind (td tf tn)
+        (if (<= workers 1)
+          (bm-par-seq-loop jobs 0 0 0)
+          (bm-sum-par-results (pmap bm-par-one-src (bm-load-jobs-loop jobs nil)) 0 0 0))
+      (print
+        (cat
+          "PAR files=72 defuns=" (str td)
+          " forms=" (str tf)
+          " nodes=" (str tn)))
+      0)))
+
+;;; ============================================================================
+;;; 7. Workload 4: Live In-Process W^X Codegen (bm-live-codegen)
+;;; ============================================================================
+
+(def- bm-build-jit-forms ((k i64) (fn-name str))
+  (let* ((fn-sym (sym fn-name))
+         (lp-sym (sym (cat fn-name "_loop")))
+         (acc0 (fx+ k 7))
+         (m (fx+ (fx* k 7) 13))
+         (m2 (fx+ m 2))
+         (c (fx+ (fx* k 11) 31))
+         (d (fx+ k 3))
+         (loop-form
+           (list 'def- lp-sym '(i n acc)
+             (list 'if '(fx>= i n)
+               'acc
+               (list 'if (list 'fx= (list 'fxmod 'acc d) 0)
+                 (list lp-sym '(fx+ i 1) 'n
+                   (list 'fxmod (list 'fx+ (list 'fx+ (list 'fx* 'acc m) c) '(fx* i 3)) 1048576))
+                 (list lp-sym '(fx+ i 1) 'n
+                   (list 'fxmod (list 'fx+ (list 'fx+ (list 'fx* 'acc m2) c) 'i) 1048576))))))
+         (entry-form
+           (list 'def fn-sym '(n)
+             (list lp-sym 0 '(fx+ n 0) acc0))))
+    (list loop-form entry-form)))
+
+(def- bm-live-codegen-loop ((k i64) (n-funcs i64) (iters i64) checksum) !jit
+  (if (>= k n-funcs)
+    checksum
+    (let* ((fn-name (cat "gen_fn_" (str k)))
+           (forms (bm-build-jit-forms k fn-name))
+           (val (xa-jit-call forms fn-name (list iters))))
+      (bm-live-codegen-loop (fx+ k 1) n-funcs iters (+ checksum val)))))
+
+;; Exported live-codegen entrypoint (works via --jit-aln --call AND xa-cli-main).
+(def bm-live-codegen ((n-funcs i64) (iters i64)) -> str (!io !jit)
+  (let ((checksum (bm-live-codegen-loop 0 n-funcs iters 0)))
+    (print
+      (cat
+        "CODEGEN n=" (str n-funcs)
+        " checksum=" (str checksum)))
+    ""))
+
+;;; ============================================================================
+;;; 8. Exported Standalone CLI Entrypoint (xa-cli-main)
+;;; ============================================================================
+
+(def- bm-usage-err ((msg str)) -> i64 !io
+  (progn
+    (print (cat "mini_alien: error: " msg))
+    1))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !jit)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv))))
+    (if (null args)
+      (bm-usage-err "expected subcommand: parse-audit | eval-symbolic | parallel-batch | live-codegen")
+      (let ((cmd (car args))
+            (rest (cdr args)))
+        (cond
+          ((equal cmd "parse-audit")
+           (if (null rest)
+             (bm-usage-err "parse-audit requires <aln-file>")
+             (bm-cmd-parse-audit (car rest))))
+          ((equal cmd "eval-symbolic")
+           (if (null rest)
+             (bm-usage-err "eval-symbolic requires <aln-file>")
+             (bm-cmd-eval-symbolic (car rest))))
+          ((equal cmd "parallel-batch")
+           (if (or (null rest) (null (cdr rest)))
+             (bm-usage-err "parallel-batch requires <repo-root> <workers>")
+             (let ((w (bm-parse-int-arg (cadr rest))))
+               (if (null w)
+                 (bm-usage-err "invalid workers integer")
+                 (bm-cmd-parallel-batch (car rest) w)))))
+          ((equal cmd "live-codegen")
+           (if (or (null rest) (null (cdr rest)))
+             (bm-usage-err "live-codegen requires <n-funcs> <iters-per-func>")
+             (let ((nf (bm-parse-int-arg (car rest)))
+                   (it (bm-parse-int-arg (cadr rest))))
+               (if (or (null nf) (null it))
+                 (bm-usage-err "invalid live-codegen integer args")
+                 (progn
+                   (bm-live-codegen nf it)
+                   0)))))
+          (t
+           (bm-usage-err (cat "unknown subcommand: " cmd))))))))

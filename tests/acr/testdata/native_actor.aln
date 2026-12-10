@@ -1,0 +1,29 @@
+;;; tests/acr/testdata/native_actor.aln
+;;; Private zero-stock-cost gate fixture: stock OS-thread actor spawn, send, and selective recv.
+
+(data PingMsg
+  (Ping (id i64) (val i64)))
+
+;; Computes a small tail-recursive sum inside a stock OS-thread worker actor.
+(def- sum-down ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (sum-down (fx- n 1) (fx+ acc n))))
+
+;; Worker actor entrypoint that sends its computed Ping reply back to parent.
+(def- worker ((parent pid) (id i64) (n i64)) !actors
+  (send parent (Ping id (sum-down n 0))))
+
+;; Spawns two native actors, collects their replies with a bounded timeout, and prints the sum.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((me (self))
+         (_w1 (spawn worker (list me 1 100)))
+         (_w2 (spawn worker (list me 2 200)))
+         (v1 (recv-match
+               ((Ping id val) :when (fx= id 1) val)
+               ((:after 5000) (error "timeout waiting for worker 1"))))
+         (v2 (recv-match
+               ((Ping id val) :when (fx= id 2) val)
+               ((:after 5000) (error "timeout waiting for worker 2")))))
+    (print (cat "native-actor:" (str (fx+ v1 v2))))
+    0))

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; MergeRev-10Way regression: AIR -O2 tail-call inlining must preserve unboxed f64 return types.
+
+(def- leaf ((x f64) (n i64)) -> f64
+  (if (fx<= n 0)
+    (f64* x x)
+    (leaf (f64+ x x) (fx- n 1))))
+
+(def- wrap ((x f64) (n i64)) -> f64
+  (leaf (f64+ x x) n))
+
+(def- cond-wrap ((x f64) (flag i64)) -> f64
+  (if (fx= flag 0)
+    (leaf x 2)
+    (f64* x x)))
+
+(def main ()
+  (list (wrap 3.0 1) (cond-wrap 4.0 0) (cond-wrap 4.0 1)))

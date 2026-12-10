@@ -1,0 +1,991 @@
+;;; tests/mvc/fuzz_w7_mvc_adversarial_test.aln -- Deterministic Wave 7 AlienMVC adversarial fuzz & chaos suite
+;;; Covers all Wave 7 AlienMVC production batteries:
+;;;   1. Extension seam, Cache-Control / resp-filter adversarial fuzzing & MVC rate-gate chaos
+;;;      (mvc.ext_core, mvc.app, mvc.ratelimit): stripping private/no-store/no-cache/no-transform,
+;;;      adding public alongside qualified private="Set-Cookie, X-Foo", unterminated-quote Cache-Control
+;;;      smuggling (Bug 4b), Transfer-Encoding injection via resp-filter (Bug 4a), Set-Cookie into 304,
+;;;      BodyReplace framing sanitization, head-certified ETag/filter guards, hostile MvcRateCall payloads,
+;;;      empty-peer X-Forwarded-For spoofing, killed-gate & stalled-shard storms, plus 1,500 seeded guard probes.
+;;;   2. Pinned writes & DB-I61-MAX allocator chaos (mvc.model_pin, mvc.model, mvc.repo_fast):
+;;;      invalid PinRowVersion <= 0 / TableCallerPk col < 0 / cross-identity pins (Bug 5a), DB-I61-MAX
+;;;      row-ver overflow guards (Bug 5b), concurrent ABA races on TableCallerPk & TableSeqPk, invalid :etag-of,
+;;;      cross-table pin spoofing, seq-floor system tables 1..9, DB-I61-MAX sequence exhaustion, plus 1,000 seeded probes.
+;;;   3. Durable cache_repo crash/corruption/attach chaos (mvc.cache_repo): mixed corrupted/truncated/oversized/
+;;;      expired/malformed-key/DB-I61-MIN-underflow (Bug 6a)/row-ver=0,-5,DB-I61-MAX (Bug 6b) rows during warm-start,
+;;;      stale attach tokens, concurrent attach races, abrupt writer kills, PersistPurge racing buffered puts,
+;;;      and full restart recovery verification.
+;;;   4. OpenAPI 3.1 & CLI malformed-AST fuzzing (mvc.openapi, mvc.changeset, tools/mvc/alien_mvc.aln):
+;;;      :secret zero-leak across JSON/TS/Alien/extra-schemas & cs-errors->json-redacted case/punctuation
+;;;      variants (Bug 7a), ApiServeDevLoopback bypass attempts & blank ApiServePublic (Bug 7b), 1,000 seeded
+;;;      fuzz vectors, and malformed/nested macro ASTs fed to alien-mvc gen openapi.
+;;;   5. Wave 7.5 storage-download-range! & HEAD adversarial fuzzing (mvc.storage_core, mvc.storage):
+;;;      200+ seeded storage-range-clamp / storage-range-spec-cap / cap<=0 direct probes, live LocalFsStore
+;;;      & MemoryStore hostile Range/If-Range fuzzing, bounded pread cap enforcement, HEAD zero-read on large
+;;;      blob, and path traversal & cross-tenant rejection.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/fuzz_w7_mvc_adversarial_test.aln --run main
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/fuzz_w7_mvc_adversarial_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import compress_bytes :as cb)
+(import crypto :as crypto)
+(import db.types :as dbt)
+(import db.store :as st)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.proxy :as proxy)
+(import web.http_cond :as hc)
+(import web.compress_core :as cmpc)
+(import web.compress :as cmp)
+(import web.conditional :as cnd)
+(import web.openapi :as oa)
+(import web.cache_core :as cc)
+(import web.cache :as wc)
+(import web.ratelimit_core :as rlc)
+(import web.ratelimit :as wrl)
+(import mvc.core :as core)
+(import mvc.types :as mvc)
+(import mvc.changeset :as chg)
+(import mvc.schema :as schema)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.model_pin :as mpin)
+(import mvc.router :as router)
+(import mvc.controller :as ctrl)
+(import mvc.ext_core :as ext)
+(import mvc.app :as app)
+(import mvc.ratelimit :as mrl)
+(import mvc.cache_repo :as cr)
+(import mvc.openapi :as api)
+(import mvc.storage_core :as sc)
+(import mvc.storage :as storage)
+
+;; ---------------------------------------------------------------------------
+;; 0. Models, Routes, PRNG & Shared Helpers
+;; ---------------------------------------------------------------------------
+
+;; TableCallerPk model with strong SHA-256 :etag-col.
+(mdl/defmodel FuzzDoc
+  (:table-id 30)
+  (:version 1)
+  (:pk id i64)
+  (:col slug str :permit (create update) :expose t)
+  (:col body str :permit (create update) :expose t)
+  (:col etag str :permit () :expose nil)
+  (:etag-col etag :etag-of (lambda ((m FuzzDoc)) -> str (cnd/etag-strong (FuzzDoc->json m)))))
+
+;; TableCallerPk model whose :etag-of returns a weak tag (must fail closed on create/upsert).
+(mdl/defmodel FuzzWeakEtag
+  (:table-id 31)
+  (:version 1)
+  (:pk id i64)
+  (:col title str :permit (create update) :expose t)
+  (:col etag str :permit () :expose nil)
+  (:etag-col etag :etag-of (lambda ((_m FuzzWeakEtag)) -> str "W/\"weak\"")))
+
+;; TableCallerPk model whose :etag-of returns an oversized > 256 B tag (must fail closed).
+(mdl/defmodel FuzzLongEtag
+  (:table-id 32)
+  (:version 1)
+  (:pk id i64)
+  (:col title str :permit (create update) :expose t)
+  (:col etag str :permit () :expose nil)
+  (:etag-col etag :etag-of (lambda ((_m FuzzLongEtag)) -> str (cat "\"" (cb/repeat-byte 97 260) "\""))))
+
+;; TableSeqPk model with :pinned-update for concurrent ABA / row-ver race tests.
+(mdl/defmodel FuzzSeqItem
+  (:table-id 33)
+  (:version 1)
+  (:pk id i64 :auto t)
+  (:col title str :permit (create update) :expose t)
+  (:pinned-update t))
+
+;; Schema with multiple :secret fields for OpenAPI & changeset redaction zero-leak audits.
+(schema/defschema FuzzSecretAccount
+  (:table-id 34)
+  (:pk id i64)
+  (:col email str :permit (create update) :expose t)
+  (:col password-hash str :permit (create) :expose nil :secret t)
+  (:col api-secret-token str :permit (create update) :expose nil :secret t)
+  (:col mfa-seed str :permit (create) :expose nil :secret t))
+
+;; Minimal controller for live MvcApp extension-seam & rate-gate dispatch chaos.
+(ctrl/defcontroller FuzzCtrl ((svc app/MvcServices))
+  (:action ping ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-with-header (wt/resp-text 200 "pong") "Cache-Control" "private, no-store")))
+  (:action pub ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-with-header (wt/resp-text 200 (cb/repeat-byte 65 256)) "Cache-Control" "public, max-age=60")))
+  (:action create ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-json 200 "{\"id\":1,\"email\":\"a@b.test\"}"))))
+
+;; Routes table for live extension-seam & OpenAPI tests.
+(router/defroutes fuzz-app ((svc app/MvcServices))
+  (:get "/ping" (FuzzCtrl ping) :as fuzz-ping :format :json)
+  (:get "/pub" (FuzzCtrl pub) :as fuzz-pub :format :json)
+  (:post "/accounts" (FuzzCtrl create) :as fuzz-create :format :json))
+
+;; Accumulate one boolean invariant check into running counter n.
+(def- acc-chk ((n i64) (label str) (ok bool)) -> i64
+  (if ok (fx+ n 1) (error (cat "FAIL: " label))))
+
+;; Deterministic xorshift64 kept in positive 48-bit fixnum range.
+(def- rng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+         (b (fxxor a (fxshr a 7)))
+         (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+    (if (fx= c 0) 615243342516079 c)))
+
+;; Uniform index in 0..m-1 from PRNG state.
+(def- rng-pick ((x i64) (m i64)) -> i64
+  (fxmod (fxshr x 5) m))
+
+;; True iff needle occurs in hay.
+(def- has-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Sleep ms milliseconds cooperatively.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Fixed 32-byte key/salt material.
+(def- salt32 () -> str "w7-mvc-adversarial-salt-32bytes!")
+
+;; Scratch directory under /tmp (cleaned or isolated per run).
+(def- mk-scratch ((tag str)) -> str (!io !fs !try)
+  (let ((p (cat "/tmp/w7_mvc_fuzz_" tag "_" (str (net/acr-monotonic-ns)))))
+    (xa-try (lambda () (sys-mkdir p)))
+    p))
+
+;; Build a table-creation migration for TableSchema sc.
+(def- mk-mig ((ver i64) (name str) (sc dbt/TableSchema)) -> mig/MigrationDef
+  (mig/make-migrationdef ver name (crypto/sha256-hex (cat name ":" (str ver)))
+    (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx sc))))
+
+;; Open or reopen a DiskDb + MvcRepo with migrations and table metas.
+(def- open-repo ((dir str) (mode mig/DurabilityMode) (fresh bool)
+                 (migs (list mig/MigrationDef)) (metas (list mdl/TableMeta))) -> mdl/MvcRepo (!io !actors !fs !fs-ro !try)
+  (let ((db-r (if fresh
+                (mig/disk-db-create dir "0123456789abcdef" mode 1000000)
+                (mig/disk-db-open-mode dir 1000000 mode))))
+    (match db-r
+      ((res/Err e) (error (cat "FAIL: disk-db open: " (dbt/db-err-msg e))))
+      ((res/Ok d0)
+       (let ((up (mig/migrate-up! d0 migs 1700000000)))
+         (match (cdr up)
+           ((res/Err e) (error (cat "FAIL: migrate-up: " (core/repo-err-msg e))))
+           ((res/Ok _)
+            (match (mdl/mvc-repo-start (car up) metas 0 nil)
+              ((res/Err e) (error (cat "FAIL: mvc-repo-start: " (core/repo-err-msg e))))
+              ((res/Ok repo) repo)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Extension Seam, Cache-Control / resp-filter Fuzzing & MVC Rate-Gate Chaos
+;; ---------------------------------------------------------------------------
+
+;; Verify deterministic resp-filter & encode guard rejections (including Bugs 4a and 4b).
+(def- test-ext-guards ((cnt i64)) -> i64
+  (let* ((base-body (wt/RespBytes "payload"))
+         (mk-r (lambda ((st i64) (hs (list (pair str str)))) -> wt/WebResp (wt/make-webresp st hs nil base-body nil)))
+         (in-priv (funcall mk-r 200 (list (cons "Content-Type" "text/plain") (cons "Cache-Control" "private, no-store, no-cache, no-transform") (cons "ETag" "\"e1\""))))
+         (in-qual (funcall mk-r 200 (list (cons "Content-Type" "text/plain") (cons "Cache-Control" "private=\"Set-Cookie, X-Foo\""))))
+         (in-304 (wt/make-webresp 304 (list (cons "ETag" "\"e1\"")) nil (wt/RespEmpty) nil))
+         (in-200 (funcall mk-r 200 (list (cons "Content-Type" "text/plain") (cons "ETag" "\"e1\""))))
+         ;; Hostile resp-filter outputs:
+         (f-strip-priv (wt/resp-with-header in-priv "Cache-Control" "no-store, no-cache, no-transform"))
+         (f-strip-ns (wt/resp-with-header in-priv "Cache-Control" "private, no-cache, no-transform"))
+         (f-strip-nc (wt/resp-with-header in-priv "Cache-Control" "private, no-store, no-transform"))
+         (f-strip-nt (wt/resp-with-header in-priv "Cache-Control" "private, no-store, no-cache"))
+         (f-add-pub-qual (wt/resp-with-header in-qual "Cache-Control" "public, private=\"Set-Cookie, X-Foo\""))
+         (f-trunc-qual (wt/resp-with-header in-qual "Cache-Control" "private=\"Set-Cookie\""))
+         ;; Bug 4b regression: unterminated quote smuggling public past private (when modified by filter)
+         (f-unterm-q (wt/resp-with-header in-priv "Cache-Control" "private, no-store, no-cache, no-transform, x=\"a, public"))
+         ;; L3 regression: handler's own unmodified unbalanced Cache-Control must not be broken on 'filter or 'encode
+         (in-unbal (funcall mk-r 200 (list (cons "Content-Type" "text/plain") (cons "Cache-Control" "no-cache=\"Set-Cookie"))))
+         (out-unbal-other (wt/resp-add-header in-unbal "X-Added" "1"))
+         ;; Bug 4a regression: Transfer-Encoding injection via resp-filter
+         (f-te-inj (wt/resp-add-header in-200 "Transfer-Encoding" "chunked"))
+         ;; Set-Cookie injection into 304 (filter & encode)
+         (f-304-ck (wt/resp-add-header in-304 "Set-Cookie" "sid=evil"))
+         ;; ETag mutation via resp-filter
+         (f-etag-mut (wt/resp-with-header in-200 "ETag" "\"e2\""))
+         ;; BodyReplace framing cleanup
+         (req-smug (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "127.0.0.1"
+                     (list (cons "Transfer-Encoding" "chunked") (cons "Content-Encoding" "gzip")
+                           (cons "Content-Length" "999") (cons "Content-Digest" "sha-256=:x:")
+                           (cons "Repr-Digest" "sha-256=:y:") (cons "X-Keep" "1"))
+                     #() (wt/ReqBytes "raw") "127.0.0.1:5000" "" 0 "r1"))
+         (br-ok (match (ext/ext-body-apply req-smug (hc/BodyReplace "decoded"))
+                  ((res/Ok q) (and (null (wt/req-header-get q "transfer-encoding"))
+                                   (null (wt/req-header-get q "content-encoding"))
+                                   (null (wt/req-header-get q "content-digest"))
+                                   (null (wt/req-header-get q "repr-digest"))
+                                   (equal (wt/req-headers-all q "content-length") (list "7"))
+                                   (equal (wt/req-header-get q "x-keep") "1")))
+                  (_ nil)))
+         ;; head-certified route rejected when resp-filter is installed
+         (cplan (match (cmpc/compress-cfg-validate (cmpc/compress-cfg-default)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (rk-pub (hc/make-routekey "GET" "/pub"))
+         (rset (match (cmpc/compress-routes-validate nil (ext/ext-route-inventory (fuzz-app-routes-table))
+                        (list rk-pub) nil)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (enc (ext/ext-encoder (cmp/compress-encoder-make cplan rset nil)))
+         (cert-filter-rej (res/err-p (ext/ext-validate-encoder enc (fuzz-app-routes-table) t)))
+         ;; Hostile MvcRateCall field-size limits
+         (ok-f (ext/rate-call-fields-ok-p (cb/repeat-byte 97 128) (cb/repeat-byte 97 8192) "1.2.3.4" "tok" "/p"))
+         (bad-ten (not (ext/rate-call-fields-ok-p (cb/repeat-byte 97 129) "1.2.3.4" "" "" "/p")))
+         (bad-peer (not (ext/rate-call-fields-ok-p "" (cb/repeat-byte 97 8193) "" "" "/p")))
+         (bad-cip (not (ext/rate-call-fields-ok-p "" "1.2.3.4" (cb/repeat-byte 97 8193) "" "/p")))
+         (bad-br (not (ext/rate-call-fields-ok-p "" "1.2.3.4" "" (cb/repeat-byte 97 8193) "/p")))
+         (bad-path (not (ext/rate-call-fields-ok-p "" "1.2.3.4" "" "" (cb/repeat-byte 97 8193))))
+         (c1 (acc-chk cnt "filter strip private rejected" (not (ext/ext-resp-guard in-priv f-strip-priv 'filter))))
+         (c2 (acc-chk c1 "filter strip no-store rejected" (not (ext/ext-resp-guard in-priv f-strip-ns 'filter))))
+         (c3 (acc-chk c2 "filter strip no-cache rejected" (not (ext/ext-resp-guard in-priv f-strip-nc 'filter))))
+         (c4 (acc-chk c3 "filter strip no-transform rejected" (not (ext/ext-resp-guard in-priv f-strip-nt 'filter))))
+         (c5 (acc-chk c4 "filter add public beside private=\"Set-Cookie, X-Foo\" rejected" (not (ext/ext-resp-guard in-qual f-add-pub-qual 'filter))))
+         (c6 (acc-chk c5 "filter weaken qualified private rejected" (not (ext/ext-resp-guard in-qual f-trunc-qual 'filter))))
+         (c7 (acc-chk c6 "filter unterminated quote Cache-Control smuggling rejected (Bug 4b)" (not (ext/ext-resp-guard in-priv f-unterm-q 'filter))))
+         (c7b (acc-chk c7 "unmodified unbalanced Cache-Control allowed on filter & encode (L3)"
+                (and (ext/ext-resp-guard in-unbal out-unbal-other 'filter)
+                     (ext/ext-resp-guard in-unbal in-unbal 'encode))))
+         (c8 (acc-chk c7b "filter Transfer-Encoding injection rejected (Bug 4a)" (not (ext/ext-resp-guard in-200 f-te-inj 'filter))))
+         (c9 (acc-chk c8 "filter Set-Cookie into 304 rejected" (not (ext/ext-resp-guard in-304 f-304-ck 'filter))))
+         (c10 (acc-chk c9 "encode Set-Cookie into 304 rejected" (not (ext/ext-resp-guard in-200 f-304-ck 'encode))))
+         (c11 (acc-chk c10 "filter ETag mutation rejected" (not (ext/ext-resp-guard in-200 f-etag-mut 'filter))))
+         (c12 (acc-chk c11 "BodyReplace strips TE/CE/CL/Digest cleanly" br-ok))
+         (c13 (acc-chk c12 "head-certified rejected with resp-filter" cert-filter-rej))
+         (c14 (acc-chk c13 "MvcRateCall field limits exact" (and ok-f bad-ten bad-peer bad-cip bad-br bad-path))))
+    (fuzz-ext-guard-loop in-priv in-qual in-200 0 1122334455 c14)))
+
+;; Run 1,500 seeded randomized Cache-Control & header mutation probes against ext-resp-guard.
+(def- fuzz-ext-guard-loop ((in-priv wt/WebResp) (in-qual wt/WebResp) (in-200 wt/WebResp)
+                           (i i64) (x i64) (cnt i64)) -> i64
+  (if (fx>= i 1500)
+    cnt
+    (let* ((x1 (rng-next x))
+           (mode (fxmod (fxshr x1 3) 8))
+           (ok (cond
+                 ((fx= mode 0) (not (ext/ext-resp-guard in-priv (wt/resp-with-header in-priv "Cache-Control" "public, private, no-store, no-cache, no-transform") 'filter)))
+                 ((fx= mode 1) (not (ext/ext-resp-guard in-qual (wt/resp-with-header in-qual "Cache-Control" "private=\"Set-Cookie, X-Foo\", public") 'filter)))
+                 ((fx= mode 2) (not (ext/ext-resp-guard in-200 (wt/resp-add-header in-200 "Transfer-Encoding" "chunked") 'filter)))
+                 ((fx= mode 3) (not (ext/ext-resp-guard in-200 (wt/resp-with-header in-200 "ETag" (cat "\"m" (str i) "\"")) 'filter)))
+                 ((fx= mode 4) (not (ext/ext-resp-guard in-priv (wt/resp-with-header in-priv "Cache-Control" (cat "private, no-store, no-cache, no-transform, k=\"v" (str i))) 'filter)))
+                 ((fx= mode 5) (ext/ext-resp-guard in-200 (wt/resp-with-header in-200 "X-Custom" (cat "v-" (str i))) 'filter))
+                 ((fx= mode 6) (not (ext/ext-resp-guard in-200 (wt/make-webresp 200 (wt/webresp-headers in-200) nil (wt/RespBytes "mutated") nil) 'filter)))
+                 (t (not (ext/ext-resp-guard in-200 (wt/resp-with-header in-200 "Content-Type" "text/html") 'filter))))))
+      (fuzz-ext-guard-loop in-priv in-qual in-200 (fx+ i 1) x1 (acc-chk cnt "ext-guard-fuzz" ok)))))
+
+;; Adversarial pure resp-filter that injects Transfer-Encoding: chunked on /pub.
+(def- evil-te-filter ((req wt/WebReq) (_env wt/ReqEnv) (r wt/WebResp)) -> wt/WebResp
+  (if (equal (wt/webreq-path req) "/pub")
+    (wt/resp-add-header r "Transfer-Encoding" "chunked")
+    r))
+
+;; Test live MvcApp + MvcRateGate chaos: empty-peer XFF spoofing, hostile resp-filter 500, stalled shard & killed gate.
+(def- test-mvc-rate-and-ext-chaos ((cnt i64)) -> i64 (!io !actors !fs !fs-ro !try)
+  (let* ((tcfg (rlc/make-ratetablecfg 50 16 8 8 (salt32)))
+         (pols (list (rlc/make-ratepolicy "api" 10 1000 2 1 32)))
+         (kcfg (rlc/make-ratekeycfg (rlc/KeyNetworkFirst) 32 64))
+         (rcfg (mrl/make-mvcratecfg pols tcfg kcfg (list (wrl/make-rateroute "/ping" "api" "api")) 2 2 40 (salt32)))
+         (rg (match (mrl/mvc-rate-gate-start-handle rcfg) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Build an app with BOTH rate-gate AND an adversarial resp-filter that injects TE on /pub
+         (ext-opts (app/make-mvcextopts (mrl/mvc-rate-gate-pid rg) nil evil-te-filter nil))
+         (cfg (app/make-mvcappcfg 0 "http://127.0.0.1" "" (mig/DurableMemory) (salt32) nil "k1" t 0 1 nil nil
+                nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+         (rts (match (fuzz-app) ((res/Ok r) r) ((res/Err e) (error e))))
+         (ah (match (app/mvc-boot-local-ex cfg ext-opts rts fuzz-app-dispatch) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; 1. Empty-peer X-Forwarded-For spoofing: 3 requests with DIFFERENT spoofed XFFs & peer=""
+         ;; MUST all share the anonymous bucket (burst=2 -> req1=200, req2=200, req3=429!)
+         (mk-spoof (lambda ((ip str)) -> wt/WebReq
+                     (wt/make-webreq (wt/ProtoH1) "GET" "/ping" "" "127.0.0.1"
+                       (list (cons "host" "127.0.0.1") (cons "x-forwarded-for" ip)) #() (wt/ReqEmpty) "" "" 0 "sp")))
+         (sp1 (app/mvc-dispatch ah (funcall mk-spoof "203.0.113.1") fuzz-app-dispatch))
+         (sp2 (app/mvc-dispatch ah (funcall mk-spoof "203.0.113.2") fuzz-app-dispatch))
+         (sp3 (app/mvc-dispatch ah (funcall mk-spoof "203.0.113.3") fuzz-app-dispatch))
+         ;; 2. Adversarial resp-filter injecting Transfer-Encoding on /pub MUST fail closed with 500!
+         (req-pub (wt/make-webreq (wt/ProtoH1) "GET" "/pub" "" "127.0.0.1"
+                    (list (cons "host" "127.0.0.1")) #() (wt/ReqEmpty) "127.0.0.1:9999" "" 0 "p"))
+         (r-pub (app/mvc-dispatch ah req-pub fuzz-app-dispatch))
+         ;; 3. Stalled shard storm: stall both shards > call-timeout-ms (40ms) -> bounded 503 fail-closed!
+         (_st0 (mrl/mvc-rate-test-stall-shard! rg 0 80))
+         (_st1 (mrl/mvc-rate-test-stall-shard! rg 1 80))
+         (req-norm (wt/make-webreq (wt/ProtoH1) "GET" "/ping" "" "127.0.0.1"
+                     (list (cons "host" "127.0.0.1")) #() (wt/ReqEmpty) "198.51.100.7:5000" "" 0 "n"))
+         (r-stall (app/mvc-dispatch ah req-norm fuzz-app-dispatch))
+         (_w (sleep-ms 120))
+         ;; 4. Kill gate -> immediate fail-closed 503 without hanging!
+         (_kg (mrl/mvc-rate-test-kill-gate! rg))
+         (_w2 (sleep-ms 30))
+         (r-dead (app/mvc-dispatch ah req-norm fuzz-app-dispatch))
+         (_s1 (app/mvc-drain-stop ah 2000))
+         (_s2 (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid rg) (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (c1 (acc-chk cnt "empty-peer XFF spoof req1 200" (fx= (wt/webresp-status sp1) 200)))
+         (c2 (acc-chk c1 "empty-peer XFF spoof req2 200" (fx= (wt/webresp-status sp2) 200)))
+         (c3 (acc-chk c2 "empty-peer XFF spoof req3 429 (shared anon bucket!)" (fx= (wt/webresp-status sp3) 429)))
+         (c4 (acc-chk c3 "live adversarial resp-filter TE injection -> 500 fail-closed (Bug 4a)" (fx= (wt/webresp-status r-pub) 500)))
+         (c5 (acc-chk c4 "stalled shard -> bounded 503 fail-closed" (fx= (wt/webresp-status r-stall) 503)))
+         (c6 (acc-chk c5 "killed rate gate -> 503 fail-closed" (fx= (wt/webresp-status r-dead) 503))))
+    c6))
+
+;; Run Section 1: Extension seam & rate-gate chaos.
+(def- run-section-1 () -> i64 (!io !actors !fs !fs-ro !try)
+  (test-mvc-rate-and-ext-chaos (test-ext-guards 0)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pinned Writes & DB-I61-MAX Allocator Chaos
+;; ---------------------------------------------------------------------------
+
+;; Check mvc-pin-preconds validation (Bug 5a), mvc__validate-etag, and 1,000 seeded fuzz probes.
+(def- test-pin-validation-and-fuzz ((cnt i64)) -> i64
+  (let* ((c1 (acc-chk cnt "PinRowVersion 0 rejected (Bug 5a)" (res/err-p (mpin/mvc-pin-preconds (hc/PinRowVersion 0) (hc/TableSeqPk) 33 1))))
+         (c2 (acc-chk c1 "PinRowVersion -1 rejected (Bug 5a)" (res/err-p (mpin/mvc-pin-preconds (hc/PinRowVersion -1) (hc/TableSeqPk) 33 1))))
+         (c3 (acc-chk c2 "PinRowVersion on TableCallerPk rejected (Bug 5a)" (res/err-p (mpin/mvc-pin-preconds (hc/PinRowVersion 1) (hc/TableCallerPk 3) 30 1))))
+         (c4 (acc-chk c3 "PinRowTag on TableCallerPk -1 rejected (Bug 5a)" (res/err-p (mpin/mvc-pin-preconds (hc/PinRowTag "\"a\"") (hc/TableCallerPk -1) 30 1))))
+         (c5 (acc-chk c4 "PinRowTag on TableSeqPk rejected" (res/err-p (mpin/mvc-pin-preconds (hc/PinRowTag "\"a\"") (hc/TableSeqPk) 33 1))))
+         (c6 (acc-chk c5 "validate-etag rejects weak" (res/err-p (mpin/mvc__validate-etag "W/\"a\""))))
+         (c7 (acc-chk c6 "validate-etag rejects unquoted" (res/err-p (mpin/mvc__validate-etag "abc"))))
+         (c8 (acc-chk c7 "validate-etag rejects > 256B" (res/err-p (mpin/mvc__validate-etag (cat "\"" (cb/repeat-byte 97 255) "\"")))))
+         (c9 (acc-chk c8 "validate-etag accepts 256B" (res/ok-p (mpin/mvc__validate-etag (cat "\"" (cb/repeat-byte 97 254) "\"")))))
+         (c10 (acc-chk c9 "validate-etag rejects CTL byte" (res/err-p (mpin/mvc__validate-etag (cat "\"a" (bytes-byte 1) "b\""))))))
+    (fuzz-pin-loop 0 246813579 c10)))
+
+;; Run 1,000 seeded randomized validate-etag and mvc-pin-preconds checks.
+(def- fuzz-pin-loop ((i i64) (x i64) (cnt i64)) -> i64
+  (if (fx>= i 1000)
+    cnt
+    (let* ((x1 (rng-next x))
+           (m (fxmod (fxshr x1 2) 5))
+           (ok (cond
+                 ((fx= m 0) (res/ok-p (mpin/mvc__validate-etag (cat "\"tag-" (str i) "\""))))
+                 ((fx= m 1) (res/err-p (mpin/mvc__validate-etag (cat "W/\"tag-" (str i) "\""))))
+                 ((fx= m 2) (res/err-p (mpin/mvc-pin-preconds (hc/PinRowVersion (fx- 0 (fxmod i 10))) (hc/TableSeqPk) 33 1)))
+                 ((fx= m 3) (res/ok-p (mpin/mvc-pin-preconds (hc/PinRowVersion (fx+ 1 (fxmod i 100))) (hc/TableSeqPk) 33 1)))
+                 (t (res/ok-p (mpin/mvc-pin-preconds (hc/PinRowTag (cat "\"t" (str i) "\"")) (hc/TableCallerPk 3) 30 1))))))
+      (fuzz-pin-loop (fx+ i 1) x1 (acc-chk cnt "pin-fuzz" ok)))))
+
+;; Probe repo-table-seq-floor on all reserved system tables 1..9 (all MUST fail with RepoErrValidation).
+(def- check-sys-seq-floor ((repo mdl/MvcRepo) (tid i64) (cnt i64)) -> i64 (!io !actors)
+  (if (fx> tid 9)
+    cnt
+    (let ((ok (match (mdl/repo-table-seq-floor repo tid 1 10)
+                ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+      (check-sys-seq-floor repo (fx+ tid 1) (acc-chk cnt (cat "seq-floor sys tid=" (str tid)) ok)))))
+
+;; Spawn n concurrent workers racing FuzzSeqItem-update-pinned! at expected version ev; count winners vs 412s.
+(def- race-seq-pin-workers ((repo mdl/MvcRepo) (id i64) (ev i64) (n i64) (parent (pid i64))) -> bool (!io !actors !try)
+  (if (fx<= n 0)
+    t
+    (let ((wid n))
+      (spawn
+        (lambda () -> bool
+          (let* ((cs-u (chg/cs-for-update 'fuzzseqitem ev (make-fuzzseqitem id (cat "w-" (str wid)) ev)))
+                 (pins (match (mpin/mvc-pin-preconds (hc/PinRowVersion ev) (hc/TableSeqPk) 33 id)
+                         ((res/Ok ps) ps) ((res/Err _) nil)))
+                 (r (FuzzSeqItem-update-pinned! repo id cs-u pins))
+                 (code (match r
+                         ((res/Ok _) 1)
+                         ((res/Err (core/RepoErrPrecondFailed _)) 2)
+                         (_ 0))))
+            (send parent code)
+            t))
+        nil)
+      (race-seq-pin-workers repo id ev (fx- n 1) parent))))
+
+;; Collect n race codes returning (winners . precond-failed-count).
+(def- collect-race ((n i64) (wins i64) (pfs i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0)
+    (cons wins pfs)
+    (recv-match
+      (c (collect-race (fx- n 1) (if (fx= c 1) (fx+ wins 1) wins) (if (fx= c 2) (fx+ pfs 1) pfs)))
+      ((:after 5000) (cons wins pfs)))))
+
+;; Test live ABA races, cross-table pin spoofing, invalid :etag-of, DB-I61-MAX seq & row-ver exhaustion.
+(def- test-live-pin-and-i61-chaos ((cnt i64)) -> i64 (!io !actors !fs !fs-ro !try)
+  (let* ((migs (list (mk-mig 1 "doc" (FuzzDoc-schema))
+                     (mk-mig 2 "weak" (FuzzWeakEtag-schema))
+                     (mk-mig 3 "long" (FuzzLongEtag-schema))
+                     (mk-mig 4 "seq" (FuzzSeqItem-schema))))
+         (metas (list (FuzzDoc-table-meta) (FuzzWeakEtag-table-meta) (FuzzLongEtag-table-meta) (FuzzSeqItem-table-meta)))
+         (repo (open-repo "" (mig/DurableMemory) t migs metas))
+         ;; 1. Invalid :etag-of models fail closed on create!
+         (r-weak (FuzzWeakEtag-create! repo (chg/cs-for-create 'fuzzweaketag (make-fuzzweaketag 1 "a" "" 0))))
+         (r-long (FuzzLongEtag-create! repo (chg/cs-for-create 'fuzzlongetag (make-fuzzlongetag 1 "a" "" 0))))
+         ;; 2. TableCallerPk ABA race: create id=100 (tagA) -> delete id=100 -> recreate id=100 (tagB)
+         ;; -> stale PinRowTag(tagA) MUST fail with RepoErrPrecondFailed (412)!
+         (d-a (match (FuzzDoc-create! repo (chg/cs-for-create 'fuzzdoc (make-fuzzdoc 100 "s1" "bodyA" "" 0)))
+                ((res/Ok x) x) ((res/Err e) (error (core/repo-err-msg e)))))
+         (tag-a (fuzzdoc-etag d-a))
+         (_del (match (FuzzDoc-destroy! repo 100 (fuzzdoc-row-ver d-a))
+                 ((res/Ok _) t) ((res/Err e) (error (core/repo-err-msg e)))))
+         (d-b (match (FuzzDoc-create! repo (chg/cs-for-create 'fuzzdoc (make-fuzzdoc 100 "s1" "bodyB" "" 0)))
+                ((res/Ok x) x) ((res/Err e) (error (core/repo-err-msg e)))))
+         (pin-a (match (mpin/mvc-pin-preconds (hc/PinRowTag tag-a) (hc/TableCallerPk 3) 30 100)
+                  ((res/Ok ps) ps) ((res/Err e) (error (core/repo-err-msg e)))))
+         (aba-res (FuzzDoc-upsert-pinned! repo 100 (chg/cs-for-update 'fuzzdoc 1 (make-fuzzdoc 100 "s1" "clobber" "" 1)) pin-a))
+         ;; 3. Cross-table & cross-pk pin spoofing rejected with RepoErrValidation!
+         (spoof-tbl (FuzzDoc-upsert-pinned! repo 100 (chg/cs-for-update 'fuzzdoc 1 (make-fuzzdoc 100 "s1" "x" "" 1))
+                      (list (mdl/make-rowprecondition 33 100 -1 3 (dbt/DbText (fuzzdoc-etag d-b))))))
+         (spoof-pk (FuzzDoc-upsert-pinned! repo 100 (chg/cs-for-update 'fuzzdoc 1 (make-fuzzdoc 100 "s1" "x" "" 1))
+                     (list (mdl/make-rowprecondition 30 101 -1 3 (dbt/DbText (fuzzdoc-etag d-b))))))
+         ;; 4. Bug 5b regression: expected-ver == DB-I61-MAX fails closed without wrapping negative!
+         (ev-max-etag (FuzzDoc-update! repo 100 (chg/cs-for-update 'fuzzdoc (dbt/DB-I61-MAX)
+                                                  (make-fuzzdoc 100 "s1" "overflow" "" (dbt/DB-I61-MAX)))))
+         (ev-max-std (FuzzSeqItem-update! repo 1 (chg/cs-for-update 'fuzzseqitem (dbt/DB-I61-MAX)
+                                                   (make-fuzzseqitem 1 "overflow" (dbt/DB-I61-MAX)))))
+         ;; 5. Concurrent TableSeqPk pinned update race: 8 workers race on ver=1 -> exactly 1 winner, 7 get 412!
+         (s0 (match (FuzzSeqItem-create! repo (chg/cs-for-create 'fuzzseqitem (make-fuzzseqitem 0 "init" 0)))
+               ((res/Ok x) x) ((res/Err e) (error (core/repo-err-msg e)))))
+         ((me (pid i64)) (self))
+         (_sp (race-seq-pin-workers repo (fuzzseqitem-id s0) 1 8 me))
+         (rc (collect-race 8 0 0))
+         ;; 6. System-table 1..9 seq-floor probing + bad lease token + DB-I61-MAX exhaustion
+         (c-sys (check-sys-seq-floor repo 1 cnt))
+         (bad-lease (mdl/repo-table-seq-floor repo 33 999999 100))
+         (ltok (match (mdl/repo-table-lease repo 33 t 0) ((res/Ok t1) t1) ((res/Err e) (error (core/repo-err-msg e)))))
+         (fl-max (mdl/repo-table-seq-floor repo 33 ltok (dbt/DB-I61-MAX)))
+         (fl-m1 (mdl/repo-table-seq-floor repo 33 ltok (fx- (dbt/DB-I61-MAX) 1)))
+         (alloc-max (FuzzSeqItem-create! repo (chg/cs-for-create 'fuzzseqitem (make-fuzzseqitem 0 "at-max" 0))))
+         (alloc-over (FuzzSeqItem-create! repo (chg/cs-for-create 'fuzzseqitem (make-fuzzseqitem 0 "past-max" 0))))
+         (_rel (mdl/repo-table-lease repo 33 nil ltok))
+         (_stop (mdl/mvc-repo-stop repo))
+         (c1 (acc-chk c-sys "weak :etag-of rejected" (match r-weak ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c2 (acc-chk c1 "oversized :etag-of rejected" (match r-long ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c3 (acc-chk c2 "TableCallerPk ABA stale tag -> 412 RepoErrPrecondFailed"
+               (match aba-res ((res/Err (core/RepoErrPrecondFailed _)) t) (_ nil))))
+         (c4 (acc-chk c3 "cross-table pin spoof rejected" (match spoof-tbl ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c5 (acc-chk c4 "cross-pk pin spoof rejected" (match spoof-pk ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c6 (acc-chk c5 "DB-I61-MAX row-ver etag update rejected (Bug 5b)"
+               (match ev-max-etag ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c7 (acc-chk c6 "DB-I61-MAX row-ver std update rejected (Bug 5b)"
+               (match ev-max-std ((res/Err (core/RepoErrValidation _)) t) (_ nil))))
+         (c8 (acc-chk c7 "TableSeqPk concurrent race: exactly 1 winner and 7 412s"
+               (and (fx= (car rc) 1) (fx= (cdr rc) 7))))
+         (c9 (acc-chk c8 "seq-floor invalid lease token -> RepoErrConflict"
+               (match bad-lease ((res/Err (core/RepoErrConflict _)) t) (_ nil))))
+         (c10 (acc-chk c9 "seq-floor at DB-I61-MAX rejected RepoErrValidation"
+                (match fl-max ((res/Err (core/RepoErrValidation m)) (has-p m "exhausted")) (_ nil))))
+         (c11 (acc-chk c10 "seq-floor at DB-I61-MAX - 1 succeeds" (res/ok-p fl-m1)))
+         (c12 (acc-chk c11 "auto-PK allocates exact DB-I61-MAX"
+                (match alloc-max ((res/Ok m) (fx= (fuzzseqitem-id m) (dbt/DB-I61-MAX))) (_ nil))))
+         (c13 (acc-chk c12 "next auto-PK past DB-I61-MAX fails closed RepoErrValidation"
+                (match alloc-over ((res/Err (core/RepoErrValidation m)) (has-p m "exhausted")) (_ nil)))))
+    c13))
+
+;; Run Section 2: Pinned writes & DB-I61-MAX allocator chaos.
+(def- run-section-2 () -> i64 (!io !actors !fs !fs-ro !try)
+  (test-live-pin-and-i61-chaos (test-pin-validation-and-fuzz 0)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Durable cache_repo Crash / Corruption / Attach Chaos
+;; ---------------------------------------------------------------------------
+
+;; Build a raw persisted cache DbRow for direct corruption injection into table tid.
+(def- mk-raw-cache-row ((pk i64) (ck str) (stns str) (val str) (exp-ms i64) (rver i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBytes ck) (dbt/DbBytes stns)
+                          (dbt/DbBytes val) (dbt/DbInt exp-ms) (dbt/DbInt rver))))
+
+;; Start a persistent CacheHandle with 2 shards and 4 slots for cache_repo chaos.
+(def- start-cr-cache () -> wc/CacheHandle (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 262144 4096 256 25 64 60000 300000 32))
+         (sh (wc/make-cacheshellcfg 4 100 16777216 t 5000 2048)))
+    (match (wc/cache-start cfg sh 2 (salt32)) ((res/Ok h) h) ((res/Err e) (error e)))))
+
+;; Remove a private scratch directory under /tmp after a chaos test completes.
+(def- cleanup-scratch ((dir str)) -> bool (!exec !try)
+  (if (string-eq-at dir 0 "/tmp/w7_mvc_fuzz_")
+    (progn (xa-try (lambda () (sys-exec (list "rm" "-rf" dir) ""))) t)
+    nil))
+
+;; Race two concurrent callers calling cache-repo-start on table 12; verify at most one succeeds and release cleanly.
+(def- test-concurrent-attach-and-sup-kill ((repo mdl/MvcRepo) (cnt i64)) -> i64 (!io !actors !fs-ro !try)
+  (let* ((h-a (start-cr-cache))
+         (h-b (start-cr-cache))
+         ((me (pid (pair i64 (? cr/CacheRepoHandle)))) (self)))
+    (spawn
+      (lambda () -> bool
+        (match (cr/cache-repo-start (cr/cache-repo-cfg-default 12) repo h-a)
+          ((res/Ok rh) (send me (cons 1 rh)))
+          ((res/Err _) (send me (cons 0 nil))))
+        t)
+      nil)
+    (spawn
+      (lambda () -> bool
+        (match (cr/cache-repo-start (cr/cache-repo-cfg-default 12) repo h-b)
+          ((res/Ok rh) (send me (cons 1 rh)))
+          ((res/Err _) (send me (cons 0 nil))))
+        t)
+      nil)
+    (let* ((r1 (recv-match (p p) ((:after 6000) (cons 0 nil))))
+           (r2 (recv-match (p p) ((:after 6000) (cons 0 nil))))
+           (wins (fx+ (car r1) (car r2)))
+           (winner (if (not (null (cdr r1))) (cdr r1) (cdr r2)))
+           ;; Also exercise abrupt supervisor kill on the winning CacheHandle before stopping cleanly!
+           (_ksup (if (fx= (car r1) 1) (wc/cache-test-kill-supervisor! h-a) (wc/cache-test-kill-supervisor! h-b)))
+           (_w (sleep-ms 60))
+           (rel-ok (if (null winner) nil (cr/cache-repo-stop winner (fx+ (net/acr-monotonic-ns) 3000000000))))
+           (_sa (wc/cache-stop h-a (fx+ (net/acr-monotonic-ns) 2000000000)))
+           (_sb (wc/cache-stop h-b (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (acc-chk (acc-chk cnt "concurrent attach race yields exactly 1 winner" (fx= wins 1))
+        "abrupt supervisor kill still stops cache-repo cleanly and releases lease" rel-ok))))
+
+;; Exercise cache_repo corruption warm-start (Bugs 6a & 6b), stale tokens, concurrent attach, writer/sup kill & purge race.
+(def- test-cache-repo-chaos ((cnt i64)) -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((dir (mk-scratch "cr_chaos"))
+         (tm10 (match (cr/cache-repo-table-meta 10) ((res/Ok x) x) ((res/Err e) (error e))))
+         (tm11 (match (cr/cache-repo-table-meta 11) ((res/Ok x) x) ((res/Err e) (error e))))
+         (tm12 (match (cr/cache-repo-table-meta 12) ((res/Ok x) x) ((res/Err e) (error e))))
+         (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10))
+                     (mk-mig 2 "c11" (mdl/tablemeta-schema tm11))
+                     (mk-mig 3 "c12" (mdl/tablemeta-schema tm12))))
+         (metas (list tm10 tm11 tm12))
+         (repo (open-repo dir (mig/DurableTier2Sync) t migs metas))
+         (now-ms (match (mdl/repo-now-ms repo) ((res/Ok t0) t0) ((res/Err e) (error (core/repo-err-msg e)))))
+         (k-good (cc/make-cachekey "t1" "ns1" "good-key"))
+         (k-repair (cc/make-cachekey "t1" "ns1" "repair-stns"))
+         (k-over (cc/make-cachekey "t1" "ns1" "oversized"))
+         (k-exp (cc/make-cachekey "t1" "ns1" "expired"))
+         (k-underflow (cc/make-cachekey "t1" "ns1" "underflow-min"))
+         (k-rver0 (cc/make-cachekey "t1" "ns1" "corrupt-rver0"))
+         (k-rver-neg (cc/make-cachekey "t1" "ns1" "corrupt-rver-neg"))
+         (k-rver-max (cc/make-cachekey "t1" "ns1" "corrupt-rver-max"))
+         (fut (fx+ now-ms 120000))
+         ;; Seed table 10 with 2 valid rows (1 with wrong stns) + 7 hostile corrupted rows!
+         (seed-ops (list
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 1 (cc/cache-key-encode k-good) "0:2:t13:ns1" "alive-val" fut 1) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 2 (cc/cache-key-encode k-repair) "99:bad-stns" "repaired-val" fut 1) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 3 "not-a-valid-key" "0:x" "junk" fut 1) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 4 (cc/cache-key-encode k-over) "0:2:t13:ns1" (cb/repeat-byte 88 2049) fut 1) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 5 (cc/cache-key-encode k-exp) "0:2:t13:ns1" "old" (fx- now-ms 1000) 1) 0)
+                     ;; Bug 6a: exp-ms = DB-I61-MIN would underflow (fx- exp-ms now-ms) to positive!
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 6 (cc/cache-key-encode k-underflow) "0:2:t13:ns1" "zombie" (dbt/DB-I61-MIN) 1) 0)
+                     ;; Bug 6b: row-ver = 0 / -5 / DB-I61-MAX previously bricked warm-start!
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 7 (cc/cache-key-encode k-rver0) "0:2:t13:ns1" "v0" fut 0) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 8 (cc/cache-key-encode k-rver-neg) "0:2:t13:ns1" "vneg" fut -5) 0)
+                     (mdl/OpPutRow 10 (mk-raw-cache-row 9 (cc/cache-key-encode k-rver-max) "0:2:t13:ns1" "vmax" fut (dbt/DB-I61-MAX)) 0)))
+         (_seeded (match (mdl/repo-write-batch-solo repo nil seed-ops) ((res/Ok _) t) ((res/Err e) (error (core/repo-err-msg e)))))
+         ;; Seed table 11 with a row at pk = DB-I61-MAX (must fail closed on warm-start without leaking lease)
+         (_seed11 (match (mdl/repo-write-batch-solo repo nil
+                           (list (mdl/OpPutRow 11 (mk-raw-cache-row (dbt/DB-I61-MAX) (cc/cache-key-encode k-good) "0:2:t13:ns1" "x" fut 1) 0)))
+                    ((res/Ok _) t) ((res/Err e) (error (core/repo-err-msg e)))))
+         ;; Warm-start table 10!
+         (h1 (start-cr-cache))
+         (rh1 (match (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo h1) ((res/Ok x) x) ((res/Err e) (error (cat "FAIL: warm-start table 10: " e)))))
+         ;; Verify valid + repaired rows loaded, and ALL 7 corrupted/expired/underflow/bad-rver rows excluded!
+         (g-good (match (wc/cache-get! h1 k-good) ((wc/CacheGetHit v) (equal v "alive-val")) (_ nil)))
+         (g-rep (match (wc/cache-get! h1 k-repair) ((wc/CacheGetHit v) (equal v "repaired-val")) (_ nil)))
+         (g-over (match (wc/cache-get! h1 k-over) ((wc/CacheGetMiss) t) (_ nil)))
+         (g-exp (match (wc/cache-get! h1 k-exp) ((wc/CacheGetMiss) t) (_ nil)))
+         (g-und (match (wc/cache-get! h1 k-underflow) ((wc/CacheGetMiss) t) (_ nil)))
+         (g-rv0 (match (wc/cache-get! h1 k-rver0) ((wc/CacheGetMiss) t) (_ nil)))
+         (g-rvn (match (wc/cache-get! h1 k-rver-neg) ((wc/CacheGetMiss) t) (_ nil)))
+         (g-rvm (match (wc/cache-get! h1 k-rver-max) ((wc/CacheGetMiss) t) (_ nil)))
+         ;; Verify stale attach tokens rejected on attached handle
+         (st-tok1 (match (wc/cache-attach-open! h1 999999) ((wc/AttachErr _) t) (_ nil)))
+         (st-tok2 (match (wc/cache-attach-dirty! h1 -1) ((wc/AttachErr _) t) (_ nil)))
+         ;; Verify second concurrent attach to table 10 fails cleanly (table already leased!)
+         (h-dup (start-cr-cache))
+         (dup-err (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo h-dup)))
+         (_stop-dup (wc/cache-stop h-dup (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; Verify table 11 with pk = DB-I61-MAX fails closed cleanly
+         (h11 (start-cr-cache))
+         (t11-err (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 11) repo h11)))
+         (_stop11 (wc/cache-stop h11 (fx+ (net/acr-monotonic-ns) 2000000000)))
+         ;; PersistPurge racing buffered puts: put 5 keys in ns-purge, immediately purge ns-purge, plus put 1 survivor in ns-keep
+         (k-keep (cc/make-cachekey "t1" "ns-keep" "survivor"))
+         (_pk (wc/cache-put! h1 k-keep "must-survive" 120000 t))
+         (_pp1 (wc/cache-put! h1 (cc/make-cachekey "t1" "ns-purge" "p1") "gone1" 120000 t))
+         (_pp2 (wc/cache-put! h1 (cc/make-cachekey "t1" "ns-purge" "p2") "gone2" 120000 t))
+         (_pp3 (wc/cache-put! h1 (cc/make-cachekey "t1" "ns-purge" "p3") "gone3" 120000 t))
+         (pg-ok (match (wc/cache-purge! h1 "t1" "ns-purge") ((wc/CacheWriteDone) t) (_ nil)))
+         ;; Wait for flush interval (50ms) so k-keep commits durably to WAL
+         (_wait-fl (sleep-ms 120))
+         ;; Abruptly kill writer 0 to test fault detection, then clean stop!
+         (_kw (cr/cache-repo-test-kill-writer! rh1 0))
+         (_wait-k (sleep-ms 80))
+         (dead-w0 (not (cr/cache-repo-test-writer-alive-p rh1 0)))
+         (stopped-rh1 (cr/cache-repo-stop rh1 (fx+ (net/acr-monotonic-ns) 3000000000)))
+         (_stop-h1 (wc/cache-stop h1 (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (_stop-r1 (mdl/mvc-repo-stop repo))
+         ;; Full restart & WAL recovery: reopen DiskDb, attach fresh CacheHandle h2, verify recovery!
+         (repo2 (open-repo dir (mig/DurableTier2Sync) nil migs metas))
+         (h2 (start-cr-cache))
+         (rh2 (match (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo2 h2) ((res/Ok x) x) ((res/Err e) (error (cat "FAIL: restart warm-start: " e)))))
+         (rec-good (match (wc/cache-get! h2 k-good) ((wc/CacheGetHit v) (equal v "alive-val")) (_ nil)))
+         (rec-rep (match (wc/cache-get! h2 k-repair) ((wc/CacheGetHit v) (equal v "repaired-val")) (_ nil)))
+         (rec-keep (match (wc/cache-get! h2 k-keep) ((wc/CacheGetHit v) (equal v "must-survive")) (_ nil)))
+         (rec-p1 (match (wc/cache-get! h2 (cc/make-cachekey "t1" "ns-purge" "p1")) ((wc/CacheGetMiss) t) (_ nil)))
+         (rec-p2 (match (wc/cache-get! h2 (cc/make-cachekey "t1" "ns-purge" "p2")) ((wc/CacheGetMiss) t) (_ nil)))
+         (rec-und (match (wc/cache-get! h2 k-underflow) ((wc/CacheGetMiss) t) (_ nil)))
+         (_s2a (cr/cache-repo-stop rh2 (fx+ (net/acr-monotonic-ns) 3000000000)))
+         (_s2b (wc/cache-stop h2 (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (c-race (test-concurrent-attach-and-sup-kill repo2 cnt))
+         (_s2c (mdl/mvc-repo-stop repo2))
+         (_rm (cleanup-scratch dir))
+         (c1 (acc-chk c-race "warm-start loads valid row" g-good))
+         (c2 (acc-chk c1 "warm-start repairs wrong stns" g-rep))
+         (c3 (acc-chk c2 "warm-start drops oversized row" g-over))
+         (c4 (acc-chk c3 "warm-start drops expired row" g-exp))
+         (c5 (acc-chk c4 "warm-start drops DB-I61-MIN underflow row (Bug 6a)" g-und))
+         (c6 (acc-chk c5 "warm-start drops corrupt rver=0 row without bricking (Bug 6b)" g-rv0))
+         (c7 (acc-chk c6 "warm-start drops corrupt rver=-5 row (Bug 6b)" g-rvn))
+         (c8 (acc-chk c7 "warm-start drops corrupt rver=DB-I61-MAX row (Bug 6b)" g-rvm))
+         (c9 (acc-chk c8 "stale attach tokens rejected" (and st-tok1 st-tok2)))
+         (c10 (acc-chk c9 "concurrent duplicate attach fails cleanly" dup-err))
+         (c11 (acc-chk c10 "pk=DB-I61-MAX table fails closed on attach" t11-err))
+         (c12 (acc-chk c11 "PersistPurge racing buffered puts succeeded" pg-ok))
+         (c13 (acc-chk c12 "abrupt writer kill observed and stopped cleanly" (and dead-w0 stopped-rh1)))
+         (c14 (acc-chk c13 "post-crash recovery preserves valid + repaired + survivor rows" (and rec-good rec-rep rec-keep)))
+         (c15 (acc-chk c14 "post-crash recovery keeps purged and corrupted rows absent" (and rec-p1 rec-p2 rec-und))))
+    c15))
+
+;; ---------------------------------------------------------------------------
+;; 4. OpenAPI 3.1 & CLI Malformed-AST Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Build a valid MvcApiCfg containing FuzzSecretAccount with all 3 :secret fields.
+(def- secret-api-cfg ((origin str) (extras (list oa/OaSchema))) -> api/MvcApiCfg
+  (let* ((m (api/api-model (FuzzSecretAccount-api-name) (FuzzSecretAccount-api-fields) (FuzzSecretAccount-api-secret-names)))
+         (sn (oa/openapi-schema-name (FuzzSecretAccount-api-name)))
+         (bs (list (api/make-apibinding "fuzzctrl-ping" nil nil (oa/ShapeJsonObject sn) 200 "application/json" "Ping")
+                   (api/make-apibinding "fuzzctrl-pub" nil nil (oa/ShapeJsonObject sn) 200 "application/json" "Pub")
+                   (api/make-apibinding "fuzzctrl-create" nil (cat sn "Create") (oa/ShapeJsonObject sn) 200 "application/json" "Create"))))
+    (api/make-mvcapicfg "FuzzAPI" "1.0.0" "desc" (list origin) origin nil
+      (fuzz-app-routes-table) (list m) nil bs (list "fuzzctrl-pub") nil t extras)))
+
+;; Verify zero :secret field leakage across JSON, TS, Alien, extra-schemas, and cs-errors->json-redacted (Bug 7a).
+(def- test-openapi-secrets-and-serve ((cnt i64)) -> i64
+  (let* ((orig "http://127.0.0.1:8080")
+         (cfg (secret-api-cfg orig nil))
+         (js (match (api/mvc-openapi-render "json" cfg) ((res/Ok s) s) ((res/Err e) (error e))))
+         (ts (match (api/mvc-openapi-render "ts" cfg) ((res/Ok s) s) ((res/Err e) (error e))))
+         (al (match (api/mvc-openapi-render "aln" cfg) ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Extra schema smuggling a secret field name MUST be rejected by audit-extras!
+         (bad-extra (list (oa/make-oaschema "Smuggle" "" (list (oa/make-oafield "password_hash" (oa/OaString) nil t "")))))
+         (bad-extra2 (list (oa/make-oaschema "Smuggle2" "" (list (oa/make-oafield "API-SECRET-TOKEN" (oa/OaString) nil t "")))))
+         (rej-e1 (res/err-p (api/mvc-openapi-build (secret-api-cfg orig bad-extra))))
+         (rej-e2 (res/err-p (api/mvc-openapi-build (secret-api-cfg orig bad-extra2))))
+         ;; Bug 7a regression: cs-errors->json-redacted redacts case & hyphen/underscore variants!
+         (snames (FuzzSecretAccount-api-secret-names))
+         (cs0 (chg/cs-for-create 'fuzzsecretaccount 0))
+         (cs1 (chg/cs-add-error cs0 "password-hash" "c" "leaked-val-1"))
+         (cs2 (chg/cs-add-error cs1 "password_hash" "c" "leaked-val-2"))
+         (cs3 (chg/cs-add-error cs2 "PASSWORD-HASH" "c" "leaked-val-3"))
+         (cs4 (chg/cs-add-error cs3 "Api_Secret_Token" "c" "leaked-val-4"))
+         (cs5 (chg/cs-add-error cs4 "mfa-seed" "c" "leaked-val-5"))
+         (cs6 (chg/cs-add-error cs5 "email" "required" "can't be blank"))
+         (red (chg/cs-errors->json-redacted cs6 snames))
+         (red-ok (and (not (has-p red "password")) (not (has-p red "secret")) (not (has-p red "mfa"))
+                      (not (has-p red "leaked-val")) (has-p red "_redacted") (has-p red "email")))
+         ;; ApiServeDevLoopback bypass attempts + Bug 7b whitespace-only ApiServePublic
+         (dev-s (api/make-mvcapiservecfg (api/ApiServeDevLoopback (list "uid:1"))))
+         (who (api/CallerVerified "uid:1"))
+         (ok-dep (api/make-apideploy t orig "127.0.0.1" t nil))
+         (chk-404 (lambda ((s api/MvcApiServeCfg) (d api/ApiDeploy) (w api/ApiCaller) (c api/MvcApiCfg)) -> bool
+                    (let ((r (api/mvc-openapi-json-resp s d w c)))
+                      (and (fx= (wt/webresp-status r) 404)
+                           (equal (hc/header-values (wt/webresp-headers r) "cache-control") (list "private, no-store"))))))
+         (good-200 (fx= (wt/webresp-status (api/mvc-openapi-json-resp dev-s ok-dep who cfg)) 200))
+         (b-0000 (funcall chk-404 dev-s (api/make-apideploy t orig "0.0.0.0" t nil) who cfg))
+         (b-v6any (funcall chk-404 dev-s (api/make-apideploy t orig "[::]" t nil) who cfg))
+         (b-v6any2 (funcall chk-404 dev-s (api/make-apideploy t orig "::" t nil) who cfg))
+         (b-evil (funcall chk-404 dev-s (api/make-apideploy t "http://localhost.evil.com:8080" "127.0.0.1" t nil) who (secret-api-cfg "http://localhost.evil.com:8080" nil)))
+         (b-evil2 (funcall chk-404 dev-s (api/make-apideploy t "http://127.0.0.1.evil.com" "127.0.0.1" t nil) who (secret-api-cfg "http://127.0.0.1.evil.com" nil)))
+         (b-https (funcall chk-404 dev-s (api/make-apideploy t "https://127.0.0.1:8080" "127.0.0.1" t nil) who (secret-api-cfg "https://127.0.0.1:8080" nil)))
+         (b-proxies (funcall chk-404 dev-s (api/make-apideploy t orig "127.0.0.1" nil nil) who cfg))
+         (b-nondev (funcall chk-404 dev-s (api/make-apideploy nil orig "127.0.0.1" t nil) who cfg))
+         (b-empty-ops (funcall chk-404 (api/make-mvcapiservecfg (api/ApiServeDevLoopback nil)) ok-dep who cfg))
+         (b-blank-pub (funcall chk-404 (api/make-mvcapiservecfg (api/ApiServePublic "   \t  ")) ok-dep (api/CallerAnonymous) cfg))
+         (b-lf-pub (funcall chk-404 (api/make-mvcapiservecfg (api/ApiServePublic "\n")) ok-dep (api/CallerAnonymous) cfg))
+         (b-crlf-pub (funcall chk-404 (api/make-mvcapiservecfg (api/ApiServePublic "public\r\nreason")) ok-dep (api/CallerAnonymous) cfg))
+         (b-nul-pub (funcall chk-404 (api/make-mvcapiservecfg (api/ApiServePublic (cat "ok" (bytes-byte 0)))) ok-dep (api/CallerAnonymous) cfg))
+         (ok-pub (fx= (wt/webresp-status (api/mvc-openapi-json-resp (api/make-mvcapiservecfg (api/ApiServePublic "Example service")) ok-dep (api/CallerAnonymous) cfg)) 200))
+         (c1 (acc-chk cnt "OpenAPI JSON leaks zero :secret names"
+               (and (not (has-p js "password")) (not (has-p js "api-secret")) (not (has-p js "api_secret")) (not (has-p js "mfa")))))
+         (c2 (acc-chk c1 "OpenAPI TS client leaks zero :secret names"
+               (and (not (has-p ts "password")) (not (has-p ts "apiSecret")) (not (has-p ts "api_secret")) (not (has-p ts "mfa")))))
+         (c3 (acc-chk c2 "OpenAPI Alien client leaks zero :secret names"
+               (and (not (has-p al "password")) (not (has-p al "api-secret")) (not (has-p al "api_secret")) (not (has-p al "mfa")))))
+         (c4 (acc-chk c3 "extra-schemas secret smuggling rejected" (and rej-e1 rej-e2)))
+         (c5 (acc-chk c4 "cs-errors->json-redacted catches case & _/- variants (Bug 7a)" red-ok))
+         (c6 (acc-chk c5 "ApiServeDevLoopback allows valid loopback operator" good-200))
+         (c7 (acc-chk c6 "ApiServeDevLoopback rejects 0.0.0.0 / [::] / ::" (and b-0000 b-v6any b-v6any2)))
+         (c8 (acc-chk c7 "ApiServeDevLoopback rejects localhost.evil.com / 127.0.0.1.evil.com / https" (and b-evil b-evil2 b-https)))
+         (c9 (acc-chk c8 "ApiServeDevLoopback rejects non-empty proxies / non-dev / empty ops" (and b-proxies b-nondev b-empty-ops)))
+         (c10 (acc-chk c9 "ApiServePublic rejects blank/CR/LF/CTL and accepts printable reason (Bug 7b + L7)"
+                (and b-blank-pub b-lf-pub b-crlf-pub b-nul-pub ok-pub))))
+    (fuzz-openapi-loop dev-s who snames 0 5566778899 c10)))
+
+;; Run 1,000 seeded randomized ApiServeDevLoopback & redaction fuzz vectors.
+(def- fuzz-openapi-loop ((dev-s api/MvcApiServeCfg) (who api/ApiCaller) (snames (list str))
+                         (i i64) (x i64) (cnt i64)) -> i64
+  (if (fx>= i 1000)
+    cnt
+    (let* ((x1 (rng-next x))
+           (bad-hosts (vec "0.0.0.0" "[::]" "::" "192.168.1.1" "10.0.0.1" "localhost" "" "127.0.0.1:80:90"))
+           (bad-origs (vec "http://localhost.evil.com" "http://127.0.0.1.evil.com" "https://127.0.0.1:8080"
+                           "http://0.0.0.0:8080" "http://[::]:8080" "http://u@127.0.0.1:8080" "http://127.0.0.1:8080/a"))
+           (sec-vars (vec "password-hash" "password_hash" "PASSWORD-HASH" "Password_Hash"
+                          "api-secret-token" "API_SECRET_TOKEN" "mfa_seed" "MFA-SEED"))
+           (bh (at bad-hosts (rng-pick x1 (len bad-hosts))))
+           (bo (at bad-origs (rng-pick (rng-next x1) (len bad-origs))))
+           (sv (at sec-vars (rng-pick (rng-next (rng-next x1)) (len sec-vars))))
+           (c-bad (secret-api-cfg bo nil))
+           (r1 (api/mvc-openapi-json-resp dev-s (api/make-apideploy t "http://127.0.0.1:8080" bh t nil) who (secret-api-cfg "http://127.0.0.1:8080" nil)))
+           (r2 (api/mvc-openapi-json-resp dev-s (api/make-apideploy t bo "127.0.0.1" t nil) who c-bad))
+           (red (chg/cs-errors->json-redacted (chg/cs-add-error (chg/cs-for-create 'fuzzsecretaccount 0) sv "e" (cat "SECRET-" (str i))) snames))
+           (ok (and (fx= (wt/webresp-status r1) 404) (fx= (wt/webresp-status r2) 404)
+                    (not (has-p red (cat "SECRET-" (str i)))) (has-p red "_redacted"))))
+      (fuzz-openapi-loop dev-s who snames (fx+ i 1) x1 (acc-chk cnt "openapi-fuzz" ok)))))
+
+;; Invoke alien-mvc CLI (preferring build/alien-mvc, falling back to alien-run on tools/mvc/alien_mvc.aln).
+(def- run-mvc-cli ((args (list str))) -> (pair i64 str) (!fs-ro !exec)
+  (let* ((argv (if (not (null (sys-stat "build/alien-mvc")))
+                 (cons "./build/alien-mvc" args)
+                 (append (list "./build/alien-run" "--lib-dir" "lib" "tools/mvc/alien_mvc.aln") args)))
+         (r (sys-exec argv "")))
+    (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; Write one scratch AST fixture file under dir and return its path.
+(def- write-ast ((dir str) (name str) (body str)) -> str !fs
+  (let ((p (cat dir "/" name))) (write-file p body) p))
+
+;; Feed hostile/malformed/nested macro AST files into alien-mvc gen openapi and verify all fail closed (exit != 0).
+(def- test-cli-malformed-ast ((cnt i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (mk-scratch "cli_ast"))
+         (f-syn (write-ast dir "syn.aln" "(def mvc-openapi-cfg () -> i64 (+ 1 2"))
+         (f-mod (write-ast dir "mod.aln" "(module bad (export mvc-openapi-cfg) (def mvc-openapi-cfg () -> i64 1))"))
+         (f-res (write-ast dir "res.aln" "(def mvc__cli-pwn () -> i64 1) (def mvc-openapi-cfg () -> i64 1)"))
+         (f-amb (write-ast dir "amb.aln" "(print \"ambient\") (def mvc-openapi-cfg () -> i64 1)"))
+         (f-good (write-ast dir "good.aln"
+                   (cat "(import mvc.openapi :as api)\n"
+                        "(def mvc-openapi-cfg () -> api/MvcApiCfg\n"
+                        "  (api/make-mvcapicfg \"T\" \"1.0\" \"\" (list \"http://127.0.0.1:8080\") \"http://127.0.0.1:8080\" nil\n"
+                        "    (spoof-routes-table) nil nil nil nil nil t nil))\n")))
+         (f-spoof-app (write-ast dir "spoof_app.aln"
+                        (cat "(import mvc.core :as core)\n"
+                             "(defmacro sneaky () '(def spoof-routes-table () -> (list core/RouteDoc) (if t nil nil)))\n"
+                             "(defroutes spoof ((d i64)) (:get \"/x\" (C a) :as x))\n")))
+         (r-syn (run-mvc-cli (list "gen" "openapi" "--file" f-syn)))
+         (r-mod (run-mvc-cli (list "gen" "openapi" "--file" f-mod)))
+         (r-res (run-mvc-cli (list "gen" "openapi" "--file" f-res)))
+         (r-amb (run-mvc-cli (list "gen" "openapi" "--file" f-amb)))
+         (r-fn1 (run-mvc-cli (list "gen" "openapi" "--file" f-good "--fn" "mvc__evil")))
+         (r-fn2 (run-mvc-cli (list "gen" "openapi" "--file" f-good "--fn" "../bad")))
+         (r-fn3 (run-mvc-cli (list "gen" "openapi" "--file" f-good "--fn" "BadUpper")))
+         (r-sp (run-mvc-cli (list "gen" "openapi" "--file" f-good "--routes-from" f-spoof-app)))
+         (c1 (acc-chk cnt "CLI rejects syntax error AST" (not (fx= (car r-syn) 0))))
+         (c2 (acc-chk c1 "CLI rejects module metadata file" (not (fx= (car r-mod) 0))))
+         (c3 (acc-chk c2 "CLI rejects mvc__cli reserved symbol" (not (fx= (car r-res) 0))))
+         (c4 (acc-chk c3 "CLI rejects ambient top-level form" (not (fx= (car r-amb) 0))))
+         (c5 (acc-chk c4 "CLI rejects --fn mvc__evil" (not (fx= (car r-fn1) 0))))
+         (c6 (acc-chk c5 "CLI rejects --fn ../bad" (not (fx= (car r-fn2) 0))))
+         (c7 (acc-chk c6 "CLI rejects --fn BadUpper" (not (fx= (car r-fn3) 0))))
+         (c8 (acc-chk c7 "CLI rejects malformed/nested macro --routes-from" (not (fx= (car r-sp) 0))))
+         (_rm (cleanup-scratch dir)))
+    c8))
+
+;; Run Section 4: OpenAPI 3.1 & CLI malformed-AST fuzzing.
+(def- run-section-4 () -> i64 (!io !fs !fs-ro !exec !try)
+  (test-cli-malformed-ast (test-openapi-secrets-and-serve 0)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Wave 7.5 Storage Byte-Range, If-Range & HEAD Adversarial Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Build a deterministic synthetic GIF payload of exact length n (>= 16).
+(def- w75-gif-blob ((n i64)) -> str
+  (cat "GIF89a" (cb/repeat-byte 65 (fx- n 12)) "TAIL99"))
+
+;; Build a multipart upload WebReq containing data under field "file".
+(def- w75-upload-req ((data str)) -> wt/WebReq
+  (let* ((b "w75fuzzboundary")
+         (body (cat "--" b "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.gif\"\r\n"
+                    "Content-Type: image/gif\r\n\r\n" data "\r\n--" b "--\r\n")))
+    (wt/make-webreq (wt/ProtoH1) "POST" "/upload" "" "127.0.0.1"
+      (list (cons "content-type" (cat "multipart/form-data; boundary=" b))) #() (wt/ReqBytes body) "" "" 0 "")))
+
+;; Build a synthetic download WebReq with method m and header pairs hs.
+(def- w75-dl-req ((m str) (hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) m "/download" "" "127.0.0.1" hs #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Extract first response header value case-insensitively, or "".
+(def- w75-resp-hdr ((r wt/WebResp) (k str)) -> str
+  (let ((vs (hc/header-values (wt/webresp-headers r) k))) (if (null vs) "" (car vs))))
+
+;; Fuzz storage-range-clamp and storage-range-spec-cap over n seeded tuples plus cap<=0 edge cases.
+(def- fuzz-storage-clamp-loop ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+  (if (fx>= i n)
+    cnt
+    (let* ((x1 (rng-next x))
+           (total (fx+ 1 (rng-pick x1 100000)))
+           (st (rng-pick (rng-next x1) total))
+           (en (fx+ st (rng-pick (rng-next (rng-next x1)) (fx- total st))))
+           (cap (cond ((fx= (fxmod i 7) 0) 0)
+                      ((fx= (fxmod i 7) 1) (fx- 0 (fx+ 1 (rng-pick x1 1000))))
+                      (t (fx+ 1 (rng-pick (rng-next x1) 4096)))))
+           (e1 (sc/storage-range-clamp st en cap))
+           (c-ok (if (fx<= cap 0)
+                   (and (fx< e1 st) (null (sc/storage-range-spec-cap (hc/RangeFromTo st en) cap))
+                        (null (sc/storage-range-spec-cap (hc/RangeFrom st) cap))
+                        (null (sc/storage-range-spec-cap (hc/RangeSuffix 10) cap)))
+                   (and (fx<= st e1) (fx<= e1 en) (fx< e1 total)
+                        (fx> (fx+ (fx- e1 st) 1) 0) (fx<= (fx+ (fx- e1 st) 1) cap)
+                        (match (sc/storage-range-spec-cap (hc/RangeFromTo st en) cap)
+                          ((hc/RangeFromTo a b) (and (fx= a st) (fx= b e1)))
+                          (_ nil))))))
+      (fuzz-storage-clamp-loop (fx+ i 1) n x1 (acc-chk cnt "w75-storage-clamp-fuzz" c-ok)))))
+
+;; Verify pure storage_core range clamping, plan rules, and object-key traversal rejection.
+(def- test-w75-storage-pure ((cnt i64)) -> i64
+  (let* ((tag "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"")
+         (sha64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (gen16 "0000000000000001")
+         (c1 (acc-chk cnt "w75-storage-plan: duplicate Range lines -> PlanFull"
+               (match (sc/storage-download-plan
+                        (w75-dl-req "GET" (list (cons "Range" "bytes=0-1") (cons "range" "bytes=2-3"))) tag)
+                 ((sc/PlanFull) t) (_ nil))))
+         (c2 (acc-chk c1 "w75-storage-plan: weak/mismatched/repeated If-Range -> PlanFull"
+               (and (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" (cat "W/" tag)))) tag)
+                      ((sc/PlanFull) t) (_ nil))
+                    (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "\"deadbeef\""))) tag)
+                      ((sc/PlanFull) t) (_ nil))
+                    (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" tag) (cons "if-range" tag))) tag)
+                      ((sc/PlanFull) t) (_ nil)))))
+         (c3 (acc-chk c2 "w75-storage-key: traversal, uppercase, short hash/gen all rejected"
+               (and (res/err-p (sc/storage-object-key "../etc" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "t-1/../../x" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "T-1" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "t-1" "short" gen16))
+                    (res/err-p (sc/storage-object-key "t-1" sha64 "short"))
+                    (res/err-p (sc/storage-object-key "t-1" sha64 "../0000000000001"))))))
+    (fuzz-storage-clamp-loop 0 220 75123456789 c3)))
+
+;; Run n hostile Range/If-Range requests against backend b (with expected cap) and assert response invariants.
+(def- fuzz-download-backend-loop ((repo mdl/MvcRepo) (b storage/StorageBackend) (tenant i64)
+                                  (key sc/ObjectKey) (data str) (cap i64) (i i64) (n i64) (x i64) (cnt i64))
+    -> i64 (!io !fs !fs-ro !try !actors)
+  (if (fx>= i n)
+    cnt
+    (let* ((x1 (rng-next x))
+           (tot (len data))
+           (etag (sc/storage-blob-etag key))
+           (rh-pool (vec "bytes=0-0" "bytes=0-63" "bytes=0-999999" "bytes=100-5000" "bytes=-16" "bytes=-999999"
+                         "bytes=-0" "bytes=999999-" "bytes=5-4" "bytes=0-1, 2-3" "ByTeS=10-25" "BYTES=0-127"
+                         "bytes=9223372036854775807-" "bytes=-9223372036854775807" "bytes=0--1" "bytes=abc"
+                         "items=0-5" "" (cat "bytes=0-5" (bytes-byte 0))))
+           (rh (at rh-pool (rng-pick x1 (len rh-pool))))
+           (mode (fxmod i 6))
+           (hs (cond ((fx= mode 0) (list (cons "range" rh)))
+                     ((fx= mode 1) (list (cons "range" rh) (cons "if-range" etag)))
+                     ((fx= mode 2) (list (cons "range" rh) (cons "if-range" (cat "W/" etag))))
+                     ((fx= mode 3) (list (cons "range" rh) (cons "if-range" "\"mismatch\"")))
+                     ((fx= mode 4) (list (cons "range" rh) (cons "range" "bytes=0-1")))
+                     (t (list (cons "range" rh) (cons "if-range" "Wed, 21 Oct 2015 07:28:00 GMT")))))
+           (r (storage/storage-download-range! repo b tenant key (w75-dl-req "GET" hs)))
+           (ok (match r
+                 ((res/Err e) (and (fx> tot cap) (fx= (sc/storageerr-status e) 500)))
+                 ((res/Ok resp)
+                  (let ((st (wt/webresp-status resp))
+                        (body (match (wt/webresp-body resp) ((wt/RespBytes s) s) (_ ""))))
+                    (cond
+                      ((fx= st 200)
+                       (and (equal body data) (equal (w75-resp-hdr resp "accept-ranges") "bytes")
+                            (equal (w75-resp-hdr resp "etag") etag)
+                            (equal (w75-resp-hdr resp "x-content-type-options") "nosniff")))
+                      ((fx= st 206)
+                       (let ((cr (hc/content-range-parse (w75-resp-hdr resp "content-range"))))
+                         (and (not (null cr)) (fx= (at cr 2) tot)
+                              (fx<= (len body) cap)
+                              (fx= (len body) (fx+ (fx- (at cr 1) (at cr 0)) 1))
+                              (equal body (sub data (at cr 0) (fx+ (at cr 1) 1)))
+                              (equal (w75-resp-hdr resp "accept-ranges") "bytes")
+                              (equal (w75-resp-hdr resp "etag") etag)
+                              (or (fx= mode 0) (fx= mode 1)))))
+                      ((fx= st 416)
+                       (and (equal body "")
+                            (equal (w75-resp-hdr resp "content-range") (cat "bytes */" (str tot)))
+                            (or (fx= mode 0) (fx= mode 1))))
+                      (t nil)))))))
+      (fuzz-download-backend-loop repo b tenant key data cap (fx+ i 1) n x1
+        (acc-chk cnt "w75-storage-dl-fuzz" ok)))))
+
+;; Exercise live LocalFsStore (large blob + small-cap pread + HEAD zero-read) and MemoryStore range/HEAD fuzzing.
+(def- test-w75-storage-live ((cnt i64)) -> i64 (!io !fs !fs-ro !try !actors !exec)
+  (let* ((dir (mk-scratch "w75_stor"))
+         (blobs (cat dir "/blobs"))
+         (_mk (sys-mkdir blobs))
+         (_ch (sys-exec (list "chmod" "700" dir blobs) ""))
+         (repo (open-repo (cat dir "/db") (mig/DurableTier2Sync) t nil nil))
+         (big-n 65536)
+         (big-data (w75-gif-blob big-n))
+         (pol (sc/make-storageuploadpolicy 131072 (list "image/gif") nil))
+         (fs-up (match (storage/storage-local-init blobs 131072) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (fs-key (match (storage/storage-upload-webreq! repo fs-up 1 pol (w75-upload-req big-data) "file")
+                   ((res/Ok sb) (storage/storedblob-key sb)) ((res/Err e) (error (sc/storageerr-message e)))))
+         ;; Reopen a small-cap LocalFsStore (cap=128 < big-n=65536) on the same root to prove bounded pread & HEAD zero-read!
+         (fs-cap (match (storage/storage-local-init blobs 128) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (mem-b (storage/storage-memory-init 131072))
+         (mem-cap (match (storage/storage-with-range-cap mem-b 128) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (mem-data (w75-gif-blob 4096))
+         (mem-key (match (storage/storage-upload-webreq! repo mem-b 1 pol (w75-upload-req mem-data) "file")
+                    ((res/Ok sb) (storage/storedblob-key sb)) ((res/Err e) (error (sc/storageerr-message e)))))
+         ;; Verify suffix tail parity (bytes=-200 under cap=128 returns the true last 128 bytes on both LocalFs and Memory).
+         (suf-fs (storage/storage-download-range! repo fs-cap 1 fs-key (w75-dl-req "GET" (list (cons "range" "bytes=-200")))))
+         (suf-mem (storage/storage-download-range! repo mem-cap 1 mem-key (w75-dl-req "GET" (list (cons "range" "bytes=-200")))))
+         (head-big (storage/storage-download-range! repo fs-cap 1 fs-key (w75-dl-req "HEAD" nil)))
+         (xten-fs (storage/storage-download-range! repo fs-up 2 fs-key (w75-dl-req "GET" (list (cons "range" "bytes=0-15")))))
+         (xten-mem (storage/storage-download-range! repo mem-b 2 mem-key (w75-dl-req "GET" (list (cons "range" "bytes=0-15")))))
+         (bad-meth (storage/storage-download-range! repo fs-up 1 fs-key (w75-dl-req "POST" nil)))
+         (c1 (acc-chk cnt "w75-storage: HEAD zero-read succeeds on 64 KiB file even with 128 B read cap"
+               (match head-big
+                 ((res/Ok r) (and (fx= (wt/webresp-status r) 200) (fx= (wt/resp-head-len (wt/webresp-body r)) big-n)
+                                  (equal (w75-resp-hdr r "accept-ranges") "bytes")))
+                 ((res/Err _) nil))))
+         (c2 (acc-chk c1 "w75-storage: cross-tenant LocalFs & Memory range denied 404"
+               (and (match xten-fs ((res/Err e) (fx= (sc/storageerr-status e) 404)) (_ nil))
+                    (match xten-mem ((res/Err e) (fx= (sc/storageerr-status e) 404)) (_ nil)))))
+         (c3 (acc-chk c2 "w75-storage: POST to storage-download-range! rejected 405"
+               (match bad-meth ((res/Err e) (fx= (sc/storageerr-status e) 405)) (_ nil))))
+         (c3b (acc-chk c3 "w75-storage: capped suffix range returns true RFC 9110 tail on LocalFs & Memory"
+                (and (match suf-fs
+                       ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                        (equal (w75-resp-hdr r "content-range")
+                                          (cat "bytes " (str (fx- big-n 128)) "-" (str (fx- big-n 1)) "/" (str big-n)))
+                                        (match (wt/webresp-body r) ((wt/RespBytes s) (equal s (sub big-data (fx- big-n 128) big-n))) (_ nil))))
+                       (_ nil))
+                     (match suf-mem
+                       ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                        (equal (w75-resp-hdr r "content-range") "bytes 3968-4095/4096")
+                                        (match (wt/webresp-body r) ((wt/RespBytes s) (equal s (sub mem-data 3968 4096))) (_ nil))))
+                       (_ nil)))))
+         (c4 (fuzz-download-backend-loop repo fs-cap 1 fs-key big-data 128 0 60 7555111 c3b))
+         (c5 (fuzz-download-backend-loop repo fs-up 1 fs-key big-data 131072 0 60 7555222 c4))
+         (c6 (fuzz-download-backend-loop repo mem-b 1 mem-key mem-data 131072 0 60 7555333 c5))
+         (c7 (fuzz-download-backend-loop repo mem-cap 1 mem-key mem-data 128 0 60 7555444 c6))
+         (_s1 (storage/storage-stop fs-cap))
+         (_s2 (storage/storage-stop fs-up))
+         (_s3 (storage/storage-stop mem-b))
+         (_sr (mdl/mvc-repo-stop repo))
+         (_rm (cleanup-scratch dir)))
+    c7))
+
+;; Run Section 5: Wave 7.5 storage-download-range! & HEAD adversarial fuzzing.
+(def- run-section-5 () -> i64 (!io !fs !fs-ro !try !actors !exec)
+  (test-w75-storage-live (test-w75-storage-pure 0)))
+
+;; Run all 5 Wave 7 + Wave 7.5 AlienMVC adversarial fuzzing & chaos batteries and print exact check count.
+(def main () -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((c1 (run-section-1))
+         (c2 (run-section-2))
+         (c3 (test-cache-repo-chaos 0))
+         (c4 (run-section-4))
+         (c5 (run-section-5))
+         (total (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) c5)))
+    (print (cat "PASS fuzz_w7_mvc_adversarial_test: " (str total) " checks (s1=" (str c1)
+                " s2=" (str c2) " s3=" (str c3) " s4=" (str c4) " s5=" (str c5) ")"))
+    42))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A merge review H18: a well-formed `&rest` tail behind a refined parameter still compiles and runs.
+(def f ((a i64 (> a 0)) &rest (xs (list i64))) -> i64 (+ a (len xs)))
+
+(def main () -> i64 (f 1 2 3))

@@ -1,0 +1,307 @@
+;;; bench/ml/bench_ep8_moe_train.aln -- Live 8-GPU EP=8 Qwen3-30B-A3B Fine-Tuning, Load-Balancing & Scaling Suite
+;;;
+;;; Modes:
+;;;   --mode finetune --ckpt-dir DIR --batch-dir DIR --adapter-out FILE --out-dir DIR [--steps 35] [--lr 0.0004]
+;;;       Loads real 48-layer 128-expert Qwen3-30B-A3B sharded EP=8 (16 experts/GPU, 6,144 total experts),
+;;;       runs lockstep 8-rank BEFORE generation, trains N steps across all 8 GPUs (Attention LoRA +
+;;;       trainable router + all 6,144 sharded expert LoRAs), saves unified PEFT .safetensors adapter,
+;;;       runs AFTER generation (verifying 8-rank consensus), zeroes adapter & runs ZEROED generation,
+;;;       hot-reloads unified .safetensors & runs RELOADED generation (token-identical to AFTER).
+;;;
+;;;   --mode loadbalance --ckpt-dir DIR --out-dir DIR [--steps 25] [--seq 256]
+;;;       Measures real 48L x 128E max/mean expert load ratio across unbalanced vs Switch aux_loss vs
+;;;       DeepSeek Aux-Free dynamic routing bias over live 8-GPU EP=8 training.
+;;;
+;;;   --mode scale --ckpt-dir DIR --world W --batch B_micro --seq S [--warmup 1] [--steps 3]
+;;;       Benchmarks real 48L 128-expert Qwen3-30B-A3B training throughput (global tok/s, step_ms,
+;;;       hardware-timed All-to-All comm ms & %, peak VRAM / GPU GiB) at EP=W.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.ep8_moe_train :as ep8)
+
+;; Unwraps (ok . v) or raises with label.
+(def- must ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_ep8_moe_train [" label "]: " (str (cdr r))))))
+
+;; Arguments after "--".
+(def- after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+;; CLI string option with fallback.
+(def- opt-str ((args (list str)) (flag str) (fallback str)) -> str
+  (cond ((or (null args) (null (cdr args))) fallback)
+        ((equal (car args) flag) (cadr args))
+        (t (opt-str (cdr args) flag fallback))))
+
+;; CLI integer option with fallback.
+(def- opt-int ((args (list str)) (flag str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag (str fallback)))))
+    (if (null v) (error (cat "invalid integer for " flag)) v)))
+
+;; CLI float option with fallback.
+(def- opt-f64 ((args (list str)) (flag str) (fallback f64)) -> f64
+  (f64 (opt-str args flag (str fallback))))
+
+;; Parses one CSV line of integers.
+(def- parse-csv-ints ((line str)) -> (list i64)
+  (let ((tl (s/trim line)))
+    (if (fx= (len tl) 0) nil (parse-csv-go (s/split-char tl ",") nil))))
+
+;; Tail-recursive CSV integer parser.
+(def- parse-csv-go ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks)
+    (reverse acc)
+    (let ((v (s/parse-int-strict (s/trim (car toks)))))
+      (if (null v) (error (cat "bad csv int: " (car toks))) (parse-csv-go (cdr toks) (cons v acc))))))
+
+;; Reads a CSV file of integer rows.
+(def- read-csv-rows ((path str)) -> (list (list i64)) (!io !fs-ro)
+  (parse-rows-go (s/split-lines (read-file path)) nil))
+
+;; Accumulates non-empty CSV rows.
+(def- parse-rows-go ((lines (list str)) (acc (list (list i64)))) -> (list (list i64))
+  (if (null lines)
+    (reverse acc)
+    (let ((l (s/trim (car lines))))
+      (if (fx= (len l) 0)
+        (parse-rows-go (cdr lines) acc)
+        (parse-rows-go (cdr lines) (cons (parse-csv-ints l) acc))))))
+
+;; Formats an integer list as CSV.
+(def- ints-csv ((xs (list i64))) -> str (string-join (ints-strs xs nil) ","))
+
+;; Converts integers to strings.
+(def- ints-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ints-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Deterministic synthetic token IDs for load-balance & scaling benchmarks.
+(def- synth-ids-go ((i i64) (end i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i end)
+    (reverse acc)
+    (synth-ids-go (fx+ i 1) end seed (cons (fx+ 100 (fxmod (fx+ (fx* i 97) seed) 100000)) acc))))
+
+;; Runs lockstep distributed generation on every prompt and returns CSV lines.
+(def- gen-all! ((sess rt/RtSession) (m ep8/Ep8Model) (prompts (list (list i64))) (max-new i64)
+                (stops (list i64)) (base-gid i64) (idx i64) (acc (list str)))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    (reverse acc)
+    (let ((ids (must "ep8 generate" (ep8/ep8-generate! sess m (car prompts) max-new stops (fx+ base-gid idx)))))
+      (gen-all! sess m (cdr prompts) max-new stops base-gid (fx+ idx 1) (cons (ints-csv ids) acc)))))
+
+;; Runs N training steps and collects step,total_loss,ce_loss,aux_loss,grad_norm,load_ratio lines.
+(def- train-curve! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (rank i64) (i i64) (total i64) (lr f64)
+                    (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (fx>= i total)
+    (reverse acc)
+    (let* ((st (must (cat "step " (str i)) (ep8/ep8-step! sess tr i lr)))
+           (line (cat (str i) "," (str (nth 0 st)) "," (str (nth 1 st)) ","
+                      (str (nth 2 st)) "," (str (nth 3 st)) "," (str (nth 4 st)))))
+      (if (fx= rank 0)
+        (print (cat "STEP " (str i) " loss=" (str (nth 0 st)) " ce=" (str (nth 1 st))
+                    " aux=" (str (nth 2 st)) " gnorm=" (str (nth 3 st)) " load=" (str (nth 4 st))))
+        nil)
+      (train-curve! sess tr rank (fx+ i 1) total lr (cons line acc)))))
+
+;; Worker for live 8-GPU EP=8 fine-tuning on 8 novel factual QA pairs.
+(def- worker-finetune! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (opt-str args "--rt" "build/alien-ml-rt"))
+         (ckpt-dir (opt-str args "--ckpt-dir" ""))
+         (batch-dir (opt-str args "--batch-dir" ""))
+         (adapter-out (opt-str args "--adapter-out" "/tmp/wave6_results/qwen3_30b_a3b_ep8_adapter.safetensors"))
+         (out-dir (opt-str args "--out-dir" "/tmp/wave6_results/finetune_ep8"))
+         (steps (opt-int args "--steps" 35))
+         (lr (opt-f64 args "--lr" 0.0004))
+         (max-new (opt-int args "--max-new" 20))
+         (rank (opt-int args "--rank" 0))
+         (world (opt-int args "--world" 8))
+         (port (opt-int args "--port" 26600))
+         (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (if (fx> world 1)
+               (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port "ep8-ft-30b" 240000))
+               -1))
+         (dist (ep8/make-ep8dist pg rank world))
+         (tok-rows (read-csv-rows (cat batch-dir "/train_tokens.csv")))
+         (tgt-rows (read-csv-rows (cat batch-dir "/train_targets.csv")))
+         (prompts (read-csv-rows (cat batch-dir "/eval_prompts.csv")))
+         (my-tok (nth rank tok-rows))
+         (my-tgt (nth rank tgt-rows))
+         (seq-len (length my-tok))
+         (tcfg (ep8/make-ep8traincfg 8 2.0 lr 0.9 0.999 0.00001 0.01 1.0 256 0.001 0.0 0.5 t t))
+         (m (must "load 30b" (ep8/ep8-load-dir! sess ckpt-dir tcfg dist 20261205)))
+         (stops (list 151643 151645)))
+    (if (fx= rank 0)
+      (print (cat "EP8_LOADED load_ms=" (str (ep8/ep8model-load-ms m))
+                  " weight_bytes=" (str (ep8/ep8model-weight-bytes m))
+                  " expert_w4_bytes=" (str (ep8/ep8model-expert-weight-bytes m))
+                  " lora_bytes=" (str (ep8/ep8model-lora-bytes m))
+                  " expert_lora_bytes=" (str (ep8/ep8model-expert-lora-bytes m))
+                  " trainable_params_gpu=" (str (ep8/ep8model-trainable-params m))))
+      nil)
+    ;; 1. BEFORE generation (base frozen W4A16 Qwen3-30B-A3B across 8 GPUs)
+    (let ((before (gen-all! sess m prompts max-new stops 10 0 nil)))
+      (if (fx= rank 0) (write-file (cat out-dir "/before_ids.csv") (string-join before "\n")) nil))
+    (if (fx= rank 0) (print "EP8_BEFORE_GEN_DONE") nil)
+    ;; 2. Live 35-step EP=8 fine-tuning across all 6,144 real experts!
+    (let* ((tr0 (must "tr new" (ep8/ep8-trainer-new! sess m 1 seq-len)))
+           (tr (ep8/ep8-set-batch-masked! sess tr0 my-tok my-tgt))
+           (t0 (f64/ (f64 (sys-time-ns)) 1000000.0))
+           (curve (train-curve! sess tr rank 0 steps lr nil))
+           (train-ms (f64- (f64/ (f64 (sys-time-ns)) 1000000.0) t0))
+           (ev-post (must "eval post" (ep8/ep8-eval-loss! sess tr 100)))
+           (saved-bytes (must "save adapter" (ep8/ep8-save-adapter! sess m adapter-out))))
+      (if (fx= rank 0)
+        (write-file (cat out-dir "/loss_curve.csv")
+                    (cat "step,total_loss,ce_loss,aux_loss,grad_norm,load_ratio\n" (string-join curve "\n") "\n"))
+        nil)
+      ;; 3. AFTER generation (with live trained adapters across all 8 GPUs)
+      (let ((after (gen-all! sess m prompts max-new stops 200 0 nil)))
+        (write-file (cat out-dir "/after_r" (str rank) "_ids.csv") (string-join after "\n")))
+      (if (fx= rank 0) (print "EP8_AFTER_GEN_DONE") nil)
+      ;; 4. ZERO adapter -> verify base revert loss & generation
+      (must "zero adapter" (ep8/ep8-zero-adapter! sess m))
+      (let ((ev-zero (must "eval zero" (ep8/ep8-eval-loss! sess tr 101)))
+            (zeroed (gen-all! sess m prompts max-new stops 400 0 nil)))
+        (if (fx= rank 0) (write-file (cat out-dir "/zeroed_ids.csv") (string-join zeroed "\n")) nil)
+        ;; 5. HOT-RELOAD unified .safetensors across all 8 GPUs -> verify exact restoration!
+        (must "reload adapter" (ep8/ep8-load-adapter! sess m adapter-out))
+        (let ((ev-rel (must "eval reload" (ep8/ep8-eval-loss! sess tr 102)))
+              (reloaded (gen-all! sess m prompts max-new stops 600 0 nil)))
+          (write-file (cat out-dir "/reloaded_r" (str rank) "_ids.csv") (string-join reloaded "\n"))
+          (if (fx= rank 0)
+            (print (cat "EP8_ADAPTER_PROOF saved_bytes=" (str saved-bytes)
+                        " train_ms=" (str train-ms)
+                        " loss_post=" (str (nth 1 ev-post))
+                        " loss_zero=" (str (nth 1 ev-zero))
+                        " loss_reload=" (str (nth 1 ev-rel))))
+            nil)))
+      (ep8/ep8-trainer-free! sess tr)
+      (ep8/ep8-model-free! sess m))
+    (if (fx> world 1) (must "dist destroy" (rt/rt-dist-destroy sess pg)) nil)
+    (ep8/ep8-check-clean! sess)
+    (must "stop rt" (rt/rt-stop sess))
+    0))
+
+;; Worker for real 48L 128-expert load-balancing telemetry (unbalanced vs Switch aux_loss vs Aux-Free bias).
+(def- worker-loadbalance! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (opt-str args "--rt" "build/alien-ml-rt"))
+         (ckpt-dir (opt-str args "--ckpt-dir" ""))
+         (out-dir (opt-str args "--out-dir" "/tmp/wave6_results/lb_ep8"))
+         (variant (opt-str args "--variant" "unbalanced"))
+         (steps (opt-int args "--steps" 25))
+         (seq-len (opt-int args "--seq" 256))
+         (rank (opt-int args "--rank" 0))
+         (world (opt-int args "--world" 8))
+         (port (opt-int args "--port" 26620))
+         (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "lb-" variant) 240000)))
+         (dist (ep8/make-ep8dist pg rank world))
+         (aux-a (if (equal variant "switch") 0.2 0.0))
+         (af-g (if (equal variant "auxfree") 0.005 0.0))
+         (lr (if (equal variant "switch") 0.002 0.0003))
+         (tcfg (ep8/make-ep8traincfg 8 2.0 lr 0.9 0.999 0.00001 0.01 1.0 256 aux-a af-g 0.5 t t))
+         (m (must "load 30b lb" (ep8/ep8-load-dir! sess ckpt-dir tcfg dist 20261205)))
+         (tr0 (must "tr lb" (ep8/ep8-trainer-new! sess m 1 seq-len)))
+         (toks (synth-ids-go (fx* rank seq-len) (fx* (fx+ rank 1) seq-len) 54321 nil))
+         (tgts (synth-ids-go (fx+ 1 (fx* rank seq-len)) (fx+ 1 (fx* (fx+ rank 1) seq-len)) 54321 nil))
+         (tr (ep8/ep8-set-batch! sess tr0 toks tgts))
+         (curve (train-curve! sess tr rank 0 steps lr nil)))
+    (if (fx= rank 0)
+      (write-file (cat out-dir "/lb_" variant ".csv")
+                  (cat "step,total_loss,ce_loss,aux_loss,grad_norm,load_ratio\n" (string-join curve "\n") "\n"))
+      nil)
+    (ep8/ep8-trainer-free! sess tr)
+    (ep8/ep8-model-free! sess m)
+    (must "dist destroy" (rt/rt-dist-destroy sess pg))
+    (ep8/ep8-check-clean! sess)
+    (must "stop rt" (rt/rt-stop sess))
+    0))
+
+;; Worker for real 48L 128-expert EP=1..8 scaling & throughput matrix.
+(def- worker-scale! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (opt-str args "--rt" "build/alien-ml-rt"))
+         (ckpt-dir (opt-str args "--ckpt-dir" ""))
+         (batch (opt-int args "--batch" 1))
+         (seq-len (opt-int args "--seq" 512))
+         (warmup (opt-int args "--warmup" 1))
+         (steps (opt-int args "--steps" 3))
+         (rank (opt-int args "--rank" 0))
+         (world (opt-int args "--world" 8))
+         (port (opt-int args "--port" 26640))
+         (out-dir (opt-str args "--out-dir" "/tmp/wave6_results/scale_ep8"))
+         (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (if (fx> world 1)
+               (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
+                                                  (cat "sc-w" (str world) "-b" (str batch) "-s" (str seq-len)) 240000))
+               -1))
+         (dist (ep8/make-ep8dist pg rank world))
+         (tcfg (ep8/make-ep8traincfg 8 2.0 0.0002 0.9 0.999 0.00001 0.01 1.0 512 0.001 0.0 0.5 t t))
+         (m (must "load 30b scale" (ep8/ep8-load-dir! sess ckpt-dir tcfg dist 20261205)))
+         (tr0 (must "tr scale" (ep8/ep8-trainer-new! sess m batch seq-len)))
+         (ntok (fx* batch seq-len))
+         (toks (synth-ids-go (fx* rank ntok) (fx* (fx+ rank 1) ntok) 99991 nil))
+         (tgts (synth-ids-go (fx+ 1 (fx* rank ntok)) (fx+ 1 (fx* (fx+ rank 1) ntok)) 99991 nil))
+         (tr (ep8/ep8-set-batch! sess tr0 toks tgts))
+         (res (must "bench steps" (ep8/ep8-bench-steps! sess tr warmup steps 0.0002))))
+    (if (fx= rank 0)
+      (let* ((wall (nth 0 res)) (loss (nth 1 res)) (pk-slot (nth 2 res)) (vram (nth 3 res))
+             (a2a-ms (nth 4 res)) (a2a-bytes (nth 5 res)) (a2a-calls (nth 6 res))
+             (glob-toks (fx* world ntok))
+             (tps (f64/ (f64* (f64 glob-toks) 1000.0) wall))
+             (comm-pct (if (f64> wall 0.0) (f64/ (f64* a2a-ms 100.0) wall) 0.0))
+             (gib 1073741824.0)
+             (line (cat "SCALE_ROW ep=" (str world) " b_micro=" (str batch) " seq=" (str seq-len)
+                        " glob_tok=" (str glob-toks) " step_ms=" (str wall) " tok_s=" (str tps)
+                        " a2a_ms=" (str a2a-ms) " comm_pct=" (str comm-pct)
+                        " peak_slot_gib=" (str (f64/ (f64 pk-slot) gib))
+                        " vram_gib=" (str (f64/ (f64 vram) gib))
+                        " exp_w4_gib=" (str (f64/ (f64 (ep8/ep8model-expert-weight-bytes m)) gib))
+                        " exp_lora_gib=" (str (f64/ (f64 (ep8/ep8model-expert-lora-bytes m)) gib))
+                        " loss=" (str loss) " a2a_bytes=" (str a2a-bytes) " a2a_calls=" (str a2a-calls))))
+        (print line)
+        (write-file (cat out-dir "/scale_ep" (str world) "_b" (str batch) "_s" (str seq-len) ".txt") (cat line "\n")))
+      nil)
+    (ep8/ep8-trainer-free! sess tr)
+    (ep8/ep8-model-free! sess m)
+    (if (fx> world 1) (must "dist destroy" (rt/rt-dist-destroy sess pg)) nil)
+    (ep8/ep8-check-clean! sess)
+    (must "stop rt" (rt/rt-stop sess))
+    0))
+
+;; Spawns W worker processes forwarding all CLI args plus --role worker --rank r.
+(def- spawn-all! ((self str) (raw-args (list str)) (w i64) (r i64) (acc (list any))) -> (list any) (!io !exec !try)
+  (if (fx>= r w)
+    (reverse acc)
+    (spawn-all! self raw-args w (fx+ r 1)
+                (cons (proc-spawn (append (list self "--call" "main" "--")
+                                          (append raw-args (list "--role" "worker" "--rank" (str r)))))
+                      acc))))
+
+;; Waits for all spawned workers and asserts exit code 0.
+(def- wait-all! ((ps (list any)) (r i64)) -> i64 (!io !exec !try)
+  (if (null ps)
+    0
+    (let ((rc (proc-wait (car ps))))
+      (if (fx= rc 0) (wait-all! (cdr ps) (fx+ r 1)) (error (cat "worker rank " (str r) " exited " (str rc)))))))
+
+;; CLI entrypoint (coordinator spawns W ranks; workers execute the selected mode).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (after-dd (cdr argv)))
+         (role (opt-str args "--role" "coord"))
+         (mode (opt-str args "--mode" "scale"))
+         (world (opt-int args "--world" 8))
+         (out-dir (opt-str args "--out-dir" "/tmp/wave6_results")))
+    (if (equal role "worker")
+      (cond
+        ((equal mode "finetune") (worker-finetune! args))
+        ((equal mode "loadbalance") (worker-loadbalance! args))
+        ((equal mode "scale") (worker-scale! args))
+        (t (error (cat "unknown mode: " mode))))
+      (progn
+        (sh/mkdir-p out-dir)
+        (wait-all! (spawn-all! self args world 0 nil) 0)))))

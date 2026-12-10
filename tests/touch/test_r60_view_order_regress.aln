@@ -1,0 +1,508 @@
+;;; tests/touch/test_r60_view_order_regress.aln -- BugSwarm R60 (Opus-3) touch/C core whole-view admission order.
+;;;
+;;; The C core builds a view whole (am_rt_mk_str, AM_ERR_UTF8; am_rt_mk_vnode with vn_parse_style, AM_ERR_INVALID;
+;;; children before their parent, the main tree first and then each presentation entry's title and root tree),
+;;; then runs am_layout.c lay_build_roots (more than AM_MAX_PRESENT_DEPTH screens is INVALID, then lay_fill fills the
+;;; main tree and checks and fills each entry: depth past AM_MAX_TREE_DEPTH with roots at depth 1 INVALID, the
+;;; aggregate NATIVE_CONFIG past 64 KiB OOM, a bad entry INVALID, a repeated screen id DUP_KEY), then lays every root
+;;; out (lay_subtrees), then windows each lazy list and renders, builds and fills its rows, list by list in node index
+;;; order (lay_lists), and lays rows out last (lay_rows). The first error of the earliest phase wins. The pure engine
+;;; (the native_alien leg of the native_alien == am_vm == aot_c11 contract) checked no style (R57-3), mounted a
+;;; 257-level view or failed it with AM_ERR_STACK (R57-1), admitted screens and checked the screen count only around
+;;; laying out the main tree, charged NATIVE_CONFIG and screen entries after every layout pass (R57-2), and handled
+;;; each lazy list at its depth-first layout position, so a layout or fill error in one root masked a construction
+;;; error in another (R58 HIGH-1 A12: 9 screens with a non-UTF-8 title was INVALID, not AM_ERR_UTF8) and a list or
+;;; row error masked a later layout error or an earlier-numbered list's error. Cases 0..19 pin construction order,
+;;; 20..24 the R58 MED-1 shapes, 25..29 the R58 HIGH-2 handler-0 binds (dropped, never an OP_BIND_EVENT, also over
+;;; incremental frames) and LOW-1 (an app-set SCROLL_CONTENT_H is INVALID), 30..39 the 256-level cap including lazy
+;;; rows, 40..55 lay_build_roots' order and fill before layout, 56..77 vn_parse_style's ranges, and 78..83 the
+;;; lay_subtrees / lay_lists / lay_rows order. Every case replays the view of tests/touch/test_r60_view_order_regress.c
+;;; through app-step (case 27, three frames, through layout-tree and reconcile-trees-profile like the R79 replay) and
+;;; must reproduce the C engine's status and AMBP hex (a patch over 256 bytes as "#<bytes>:<FNV-1a 32>") byte for byte.
+;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
+
+(import touch.app :as app)
+(import touch.codec :as cod)
+(import touch.layout :as lay)
+(import touch.proto_ids :as p)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
+(import result :as res)
+
+;; Render every byte as exactly two lowercase hex digits.
+(def- hex-loop ((bytes str) (pos i64) (acc (list str))) -> str
+  (if (= pos (len bytes))
+    (bytes-concat (reverse acc))
+    (let* ((b (byte bytes pos))
+           (digits "0123456789abcdef"))
+      (hex-loop bytes (+ pos 1)
+                (cons (bytes-byte (byte digits (fxand b 15)))
+                      (cons (bytes-byte (byte digits (fxshr b 4))) acc))))))
+
+;; FNV-1a 32 of bytes from pos, continuing hash h.
+(def- fnv ((bytes str) (pos i64) (h i64)) -> i64
+  (if (= pos (len bytes)) h (fnv bytes (+ pos 1) (fxand (fx* (fxxor h (byte bytes pos)) 16777619) 4294967295))))
+
+;; The low n hex digits of v, most significant first.
+(def- hex-n ((v i64) (n i64) (acc (list str))) -> str
+  (if (= n 0)
+    (bytes-concat acc)
+    (hex-n (fxshr v 4) (- n 1) (cons (bytes-byte (byte "0123456789abcdef" (fxand v 15))) acc))))
+
+;; A patch as the C harness prints it: its hex, or "#<bytes>:<FNV-1a 32>" over 256 bytes.
+(def- patch-text ((bytes str)) -> str
+  (if (> (len bytes) 256)
+    (cat "#" (str (len bytes)) ":" (hex-n (fnv bytes 0 2166136261) 8 nil))
+    (hex-loop bytes 0 nil)))
+
+;; Wrap by Unicode scalar count exactly like the C harness's AMMR answers (non-UTF-8 text never reaches it).
+(def- measure-text ((txt str) (font-id i64) (weight i64) (font i64) (width-hint i64)) -> (pair i64 i64)
+  (let* ((n (cod/utf8-codepoints txt))
+         (cell (/ font 2))
+         (w (* n cell))
+         (line-h (/ (* font 5) 4)))
+    (cond
+      ((not (cod/utf8-valid? txt)) (cons (+ (p/AM-Q4-COORD-MAX) 1) line-h))
+      ((or (= cell 0) (<= w width-hint)) (cons w line-h))
+      (t (let* ((cols (if (< width-hint cell) 1 (/ width-hint cell)))
+                (lines (/ (+ n (- cols 1)) cols)))
+           (cons width-hint (* lines line-h)))))))
+
+;; The vn_default_style values with an explicit size (q4; -1 is auto).
+(def- sty ((w i64) (h i64)) -> ui/Style (ui/style-with-size (ui/default-style) w h))
+
+;; s with ui/Style field number field (w h min-w min-h max-w max-h grow shrink basis gap pad-top pad-right pad-bot
+;; pad-left align-items justify align-self) set to v.
+(def- sty-set ((s ui/Style) (field i64) (v i64)) -> ui/Style
+  (let ((f (lambda ((i i64) (dflt i64)) -> i64 (if (= i field) v dflt))))
+    (ui/make-style (funcall f 0 (ui/style-w-q4 s)) (funcall f 1 (ui/style-h-q4 s))
+                   (funcall f 2 (ui/style-min-w-q4 s)) (funcall f 3 (ui/style-min-h-q4 s))
+                   (funcall f 4 (ui/style-max-w-q4 s)) (funcall f 5 (ui/style-max-h-q4 s))
+                   (funcall f 6 (ui/style-flex-grow s)) (funcall f 7 (ui/style-flex-shrink s))
+                   (funcall f 8 (ui/style-flex-basis-q4 s)) (funcall f 9 (ui/style-gap-q4 s))
+                   (funcall f 10 (ui/style-pad-top-q4 s)) (funcall f 11 (ui/style-pad-right-q4 s))
+                   (funcall f 12 (ui/style-pad-bot-q4 s)) (funcall f 13 (ui/style-pad-left-q4 s))
+                   (funcall f 14 (ui/style-align-items s)) (funcall f 15 (ui/style-justify-content s))
+                   (funcall f 16 (ui/style-align-self s)))))
+
+;; Scalar prop shorthand.
+(def- pi ((id i64) (v i64)) -> ui/PropI32 (ui/make-propi32 id v))
+
+;; String prop shorthand.
+(def- ps ((id i64) (v str)) -> ui/PropStr (ui/make-propstr id v))
+
+;; Event bind shorthand.
+(def- bd ((ev i64) (h i64)) -> ui/EventBind (ui/make-eventbind ev h))
+
+;; A spec-less node of kind with the given style, props, binds and children.
+(def- nd ((kind i64) (key i64) (st ui/Style) (p32 (list ui/PropI32)) (pstr (list ui/PropStr)) (bs (list ui/EventBind))
+          (kids (list ui/VNode))) -> ui/VNode
+  (ui/make-vnode kind key st p32 pstr bs kids (res/None) (res/None)))
+
+;; The one-byte non-UTF-8 string "\xff".
+(def- ff () -> str (bytes-byte 255))
+
+;; A fixed 100 x 50 pt BOX.
+(def- box ((key i64)) -> ui/VNode (nd (p/AM-VIEW-BOX) key (sty 1600 800) nil nil nil nil))
+
+;; A BOX with style st and the given children.
+(def- box-st ((key i64) (st ui/Style) (kids (list ui/VNode))) -> ui/VNode (nd (p/AM-VIEW-BOX) key st nil nil nil kids))
+
+;; A TEXT of style st holding text t and the given children.
+(def- text ((key i64) (st ui/Style) (t str) (kids (list ui/VNode))) -> ui/VNode
+  (nd (p/AM-VIEW-TEXT) key st nil (list (ps (p/AM-PROP-TEXT) t)) nil kids))
+
+;; A fixed 100 x 40 pt TEXT holding the non-UTF-8 text "\xff".
+(def- bad-text ((key i64)) -> ui/VNode (text key (sty 1600 640) (ff) nil))
+
+;; A fixed 100 x 50 pt VSTACK holding kids.
+(def- vstack ((key i64) (kids (list ui/VNode))) -> ui/VNode (nd (p/AM-VIEW-VSTACK) key (sty 1600 800) nil nil nil kids))
+
+;; Wraps cur in fixed BOXes keyed 1000+i down to 1001.
+(def- wrap ((i i64) (cur ui/VNode)) -> ui/VNode
+  (if (< i 1) cur (wrap (- i 1) (box-st (+ 1000 i) (sty 1600 800) (list cur)))))
+
+;; d nested fixed BOXes keyed 1001.. outermost first.
+(def- chain ((d i64)) -> ui/VNode (wrap (- d 1) (box (+ 1000 d))))
+
+;; d levels whose innermost node is leaf.
+(def- chain-leaf ((d i64) (leaf ui/VNode)) -> ui/VNode (wrap (- d 1) leaf))
+
+;; An n-byte string of 'x', built by doubling.
+(def- xs ((n i64)) -> str
+  (cond ((= n 0) "") ((= n 1) "x")
+        (t (let ((h (xs (/ n 2)))) (if (= (- n (* 2 (/ n 2))) 0) (cat h h) (cat h (cat h "x")))))))
+
+;; AM_VIEW_NATIVE leaves keyed key*100+i..key*100+n, each with an 8,192 B NATIVE_CONFIG.
+(def- native-leaves ((key i64) (i i64) (n i64) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (> i n)
+    (reverse acc)
+    (native-leaves key (+ i 1) n
+                   (cons (nd (p/AM-VIEW-NATIVE) (+ (* key 100) i) (sty 1600 800) nil
+                             (list (ps (p/AM-PROP-NATIVE-KIND) "map.view") (ps (p/AM-PROP-NATIVE-CONFIG) (xs 8192)))
+                             nil nil)
+                         acc))))
+
+;; A VSTACK (key) of n 8 KiB natives.
+(def- natives ((key i64) (n i64)) -> ui/VNode (vstack key (native-leaves key 1 n nil)))
+
+;; A valid tree whose layout overflows: an auto-width BOX padded 1 q4 left of a full-range BOX.
+(def- overflow-box () -> ui/VNode
+  (box-st 1 (ui/style-with-pad (sty -1 640) 0 0 0 16) (list (box-st 2 (sty (p/AM-Q4-COORD-MAX) 640) nil))))
+
+;; A LAZY_LIST (key 2, list 7, overscan 2 + 4) of total rows of ih q4 with jump (jt, js), style st and kids.
+(def- lazy ((total i64) (ih i64) (jt i64) (js i64) (st ui/Style) (kids (list ui/VNode))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-LAZY-LIST) 2 st nil nil nil kids (res/Some (ui/make-lazyspec 7 total ih 2 4 jt js))
+                 (res/None)))
+
+;; A VSTACK holding one fixed BOX with one style field set.
+(def- style-case ((field i64) (v i64)) -> ui/VNode
+  (vstack 1 (list (box-st 2 (sty-set (sty 1600 800) field v) nil))))
+
+;; n copies of x.
+(def- rep ((n i64) (x ui/VNode) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (<= n 0) acc (rep (- n 1) x (cons x acc))))
+
+;; n copies of bind x.
+(def- repb ((n i64) (x ui/EventBind) (acc (list ui/EventBind))) -> (list ui/EventBind)
+  (if (<= n 0) acc (repb (- n 1) x (cons x acc))))
+
+;; Scalar props with ids from..to-1, all 0.
+(def- id-props ((from i64) (to i64) (acc (list ui/PropI32))) -> (list ui/PropI32)
+  (if (>= from to) (reverse acc) (id-props (+ from 1) to (cons (pi from 0) acc))))
+
+;; Root tree kind r of a presentation screen: 0 BOX, 1 256 and 2 257 levels, 3 nine and 4 one 8 KiB natives, 5 a
+;; non-UTF-8 TEXT, 6 a BOX of width -2 (INVALID), 7 an overflowing tree.
+(def- scr-root ((r i64) (key i64)) -> ui/VNode
+  (cond ((= r 0) (box key)) ((= r 1) (chain 256)) ((= r 2) (chain 257)) ((= r 3) (natives key 9))
+        ((= r 4) (natives key 1)) ((= r 5) (bad-text key)) ((= r 6) (box-st key (sty -2 800) nil)) (t (overflow-box))))
+
+;; Presentation entry i (root keyed 100+i).
+(def- scr ((i i64) (sid i64) (pk i64) (title str) (r i64)) -> ui/PresentEntry
+  (ui/make-present-entry sid (scr-root r (+ 100 i)) pk title))
+
+;; Nine NAV screens (ids 10..18) of root kind r, screen bad-title titled "\xff" and screen bad-root of kind 5.
+(def- nine ((i i64) (bad-title i64) (bad-root i64) (r i64) (acc (list ui/PresentEntry))) -> (list ui/PresentEntry)
+  (if (>= i 9)
+    (reverse acc)
+    (nine (+ i 1) bad-title bad-root r
+          (cons (scr i (+ 10 i) (p/AM-PRES-NAV) (if (= i bad-title) (ff) "t") (if (= i bad-root) 5 r)) acc))))
+
+;; Cases 0..19 (R58 HIGH-1: construction order, UTF-8 first, children and every root before any layout) as
+;; (main . screens).
+(def- case-build ((c i64)) -> (pair ui/VNode (list ui/PresentEntry))
+  (let ((nav (p/AM-PRES-NAV)))
+    (cond
+      ((= c 0) (cons (text 1 (sty -2 640) (ff) nil) nil))
+      ((= c 1) (cons (text 1 (sty 536870912 640) (ff) nil) nil))
+      ((= c 2) (cons (text 1 (sty-set (sty 1600 640) 14 4) (ff) nil) nil))
+      ((= c 3) (cons (text 1 (sty 1600 640) (ff) (list (box 2))) nil))
+      ((= c 4) (cons (text 1 (sty 1600 640) "ok" (list (bad-text 2))) nil))
+      ((= c 5) (cons (nd (p/AM-VIEW-VSTACK) 1 (sty 1600 800) (list (pi 1 1) (pi 1 2)) nil nil (list (bad-text 2))) nil))
+      ((= c 6) (cons (nd (p/AM-VIEW-TEXT) 1 (sty 1600 640) (list (pi 9 1) (pi 9 2)) (list (ps (p/AM-PROP-TEXT) (ff)))
+                         nil nil)
+                     nil))
+      ((= c 7) (cons (nd (p/AM-VIEW-TEXT) 1 (sty 1600 640) nil
+                         (list (ps (p/AM-PROP-TEXT) (ff)) (ps (p/AM-PROP-A11Y-LABEL) "a") (ps (p/AM-PROP-A11Y-LABEL) "b"))
+                         nil nil)
+                     nil))
+      ((= c 8) (cons (nd (p/AM-VIEW-BUTTON) 1 (sty 1600 640) nil (list (ps (p/AM-PROP-TEXT) (ff)))
+                         (repb 17 (bd (p/AM-EV-TAP) 5) nil) nil)
+                     nil))
+      ((= c 9) (cons (nd (p/AM-VIEW-TEXT) 1 (sty 1600 640) (id-props 1000 1065 nil) (list (ps (p/AM-PROP-TEXT) (ff)))
+                         nil nil)
+                     nil))
+      ((= c 10) (cons (chain-leaf 257 (bad-text 1257)) nil))
+      ((= c 11) (cons (box 1) (nine 0 0 -1 0 nil)))
+      ((= c 12) (cons (vstack 1 (list (box-st 2 (sty 536870912 800) nil) (bad-text 3))) nil))
+      ((= c 13) (cons (vstack 1 (list (bad-text 3) (box-st 2 (sty 536870912 800) nil))) nil))
+      ((= c 14) (cons (overflow-box) (list (scr 0 10 nav "t" 5))))
+      ((= c 15) (cons (overflow-box) (list (scr 0 10 nav (ff) 0))))
+      ((= c 16) (cons (box 1) (nine 0 -1 8 0 nil)))
+      ((= c 17) (cons (chain 257) (list (scr 0 10 nav "t" 5))))
+      ((= c 18) (cons (box 1) (list (scr 0 10 nav (ff) 6))))
+      (t (cons (overflow-box) (list (scr 0 10 nav "t" 0) (scr 1 11 nav (ff) 0)))))))
+
+;; The BUTTON labelled "b" of case 27 at frame (live and handler-0 binds that change every frame).
+(def- binds-button ((frame i64)) -> ui/VNode
+  (nd (p/AM-VIEW-BUTTON) 1 (sty 1600 640) nil (list (ps (p/AM-PROP-TEXT) "b"))
+      (cond ((= frame 0) (list (bd (p/AM-EV-TAP) 5) (bd (p/AM-EV-LONG-PRESS) 0)))
+            ((= frame 1) (list (bd (p/AM-EV-TAP) 0) (bd (p/AM-EV-LONG-PRESS) 7)))
+            (t (list (bd (p/AM-EV-LONG-PRESS) 0) (bd (p/AM-EV-TAP) 5) (bd (p/AM-EV-TAP) 0))))
+      nil))
+
+;; Cases 20..39 (R58 MED-1 shapes, R58 HIGH-2 handler-0 binds and LOW-1, the 256-level cap with roots at depth 1).
+(def- case-shape ((c i64) (frame i64)) -> (pair ui/VNode (list ui/PresentEntry))
+  (let ((nav (p/AM-PRES-NAV)) (btn (p/AM-VIEW-BUTTON)) (lbl (list (ps (p/AM-PROP-TEXT) "b"))))
+    (cond
+      ((= c 20) (cons (text 1 (sty 1600 640) "t"
+                            (list (box-st 2 (ui/style-with-pad (sty -1 640) 0 500000000 0 500000000) nil)))
+                      nil))
+      ((= c 21) (cons (lazy 10 64 -1 0 (sty 1600 800) nil) nil))
+      ((= c 22) (cons (lazy 300 16 0 4294967296 (sty 1600 9600) nil) nil))
+      ((= c 23) (cons (lazy 10 64 0 0 (sty 1600 800) (list (box 3))) nil))
+      ((= c 24) (cons (nd (p/AM-VIEW-HSTACK) 1 (sty -1 800) nil nil nil (rep 65537 (box-st 2 (sty 16000 800) nil) nil))
+                      nil))
+      ((= c 25) (cons (nd btn 1 (sty 1600 640) nil lbl (list (bd (p/AM-EV-TAP) 0) (bd (p/AM-EV-TAP) 5)) nil) nil))
+      ((= c 26) (cons (nd btn 1 (sty 1600 640) nil lbl (list (bd (p/AM-EV-TAP) 5) (bd (p/AM-EV-LONG-PRESS) 0)) nil)
+                      nil))
+      ((= c 27) (cons (binds-button frame) nil))
+      ((= c 28) (cons (lazy 2 640 0 0 (sty 1600 2560) nil) nil))
+      ((= c 29) (cons (nd (p/AM-VIEW-SCROLL-VIEW) 1 (sty 1600 800) (list (pi (p/AM-PROP-SCROLL-CONTENT-H) 5)) nil nil
+                          nil)
+                      nil))
+      ((= c 30) (cons (chain 256) nil))
+      ((= c 31) (cons (chain 257) nil))
+      ((= c 32) (cons (chain 258) nil))
+      ((= c 33) (cons (chain 1000) nil))
+      ((= c 34) (cons (vstack 1 (list (box 2) (chain 256))) (list (scr 0 10 nav "t" 1))))
+      ((= c 35) (cons (box 1) (list (scr 0 10 nav "t" 2))))
+      ((= c 36) (cons (chain-leaf 257 (box-st 1257 (sty -2 800) nil)) nil))
+      ((or (= c 37) (= c 38)) (cons (chain-leaf 250 (lazy 2 640 0 0 (sty 1600 2560) nil)) nil))
+      (t (cons (chain-leaf 256 (lazy 1 640 0 0 (sty 1600 2560) nil)) nil)))))
+
+;; Cases 40..55 (R57-2 and lay_build_roots: the screen count, then each root's entry checks and fill, all before any
+;; root is laid out).
+(def- case-fill ((c i64)) -> (pair ui/VNode (list ui/PresentEntry))
+  (let ((nav (p/AM-PRES-NAV)))
+    (cond
+      ((= c 40) (cons (box 1) (nine 0 -1 -1 4 nil)))
+      ((= c 41) (cons (natives 1 9) (list (scr 0 10 0 "t" 0))))
+      ((= c 42) (cons (box 1) (list (scr 0 10 0 "t" 0) (scr 1 11 nav "t" 3))))
+      ((= c 43) (cons (box 1) (list (scr 0 10 nav "t" 0) (scr 1 10 nav "t" 3))))
+      ((= c 44) (cons (box 1) (list (scr 0 4294967296 nav "t" 0) (scr 1 11 nav "t" 3))))
+      ((= c 45) (cons (box 1) (list (scr 0 10 nav "t" 3) (scr 1 10 nav "t" 0))))
+      ((= c 46) (cons (vstack 1 (list (chain 257) (natives 5 9))) nil))
+      ((= c 47) (cons (vstack 1 (list (natives 5 9) (chain 257))) nil))
+      ((= c 48) (cons (overflow-box) nil))
+      ((= c 49) (cons (overflow-box) (list (scr 0 10 nav "t" 2))))
+      ((= c 50) (cons (overflow-box) (list (scr 0 10 0 "t" 0))))
+      ((= c 51) (cons (natives 1 9) (list (scr 0 10 nav "t" 0) (scr 1 11 nav "t" 5))))
+      ((= c 52) (cons (chain 257) (list (scr 0 10 0 "t" 0))))
+      ((= c 53) (cons (vstack 1 (list (overflow-box) (chain 256))) nil))
+      ((= c 54) (cons (natives 1 1) (list (scr 0 10 nav "t" 3))))
+      (t (cons (natives 1 7) (list (scr 0 10 nav "t" 4) (scr 1 11 nav "t" 2)))))))
+
+;; The (field . value) of style case 56+i: one vn_parse_style field out of range, or align-self 255 (auto).
+(def- style-of ((i i64)) -> (pair i64 i64)
+  (at (vec (cons 0 -2) (cons 0 536870912) (cons 1 -2) (cons 2 -1) (cons 3 536870912) (cons 4 -1) (cons 5 536870912)
+           (cons 6 -1) (cons 6 4097) (cons 7 -1) (cons 7 4097) (cons 8 -2) (cons 8 536870912) (cons 9 -1) (cons 10 -1)
+           (cons 11 -1) (cons 12 536870912) (cons 13 536870912) (cons 14 4) (cons 15 6) (cons 16 4) (cons 16 255))
+      i))
+
+;; A LAZY_LIST keyed key with list id lid (overscan 2 + 4, no jump) of total rows of ih q4 and style st.
+(def- lazy-id ((key i64) (lid i64) (total i64) (ih i64) (st ui/Style)) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-LAZY-LIST) key st nil nil nil nil (res/Some (ui/make-lazyspec lid total ih 2 4 0 0))
+                 (res/None)))
+
+;; Cases 78..83 (lay_subtrees lays out every root before lay_lists windows any list and renders its rows, list by list
+;; in node index order, and lay_rows lays rows out only after every list's rows are built and filled).
+(def- case-lists ((c i64)) -> (pair ui/VNode (list ui/PresentEntry))
+  (let ((over (list (scr 0 10 (p/AM-PRES-NAV) "t" 7))))
+    (cond
+      ((= c 78) (cons (lazy-id 2 7 1 640 (sty 1600 2560)) over))
+      ((= c 79) (cons (vstack 1 (list (box-st 3 (sty 1600 2560) (list (lazy-id 4 9 1 640 (sty 1600 2560))))
+                                      (lazy-id 5 10 1 640 (sty 1600 2560))))
+                      nil))
+      ((= c 80) (cons (vstack 1 (list (lazy-id 4 9 1 640 (sty 1600 2560)) (lazy-id 5 10 1 640 (sty 1600 2560)))) nil))
+      ((= c 81) (cons (lazy-id 2 7 1000 16 (sty 1600 9600)) over))
+      ((= c 82) (cons (lazy-id 2 7 2 640 (sty 1600 2560)) over))
+      (t (cons (lazy-id 2 7 1000 16 (sty 1600 9600)) nil)))))
+
+;; The view of case c at frame as (main . screens).
+(def- case-view ((c i64) (frame i64)) -> (pair ui/VNode (list ui/PresentEntry))
+  (cond
+    ((< c 20) (case-build c))
+    ((< c 40) (case-shape c frame))
+    ((< c 56) (case-fill c))
+    ((< c 78) (let ((fv (style-of (- c 56)))) (cons (style-case (car fv) (cdr fv)) nil)))
+    (t (case-lists c))))
+
+;; Row idx of list lid: in cases 37 and 38 row 0 is 10 or 6 nested auto BOXes (reaching depth 260 or 256 under a list
+;; at depth 250) and row 1 a non-UTF-8 TEXT; in case 28 a BOX with two handler-0 binds and one live bind; in case 78 a
+;; nested LAZY_LIST (INVALID in a row); in case 79 list 9's row is 260 nested auto BOXes and in case 80 an overflowing
+;; tree, while list 10's row is a non-UTF-8 TEXT.
+(def- case-row ((c i64) (lid i64) (idx i64)) -> ui/VNode
+  (cond
+    ((= c 78) (lazy-id 0 8 0 640 (sty -1 -1)))
+    ((and (or (= c 79) (= c 80)) (= lid 10)) (bad-text 5))
+    ((= c 79) (chain 260))
+    ((= c 80) (overflow-box))
+    ((and (or (= c 37) (= c 38)) (= idx 1)) (bad-text 5))
+    ((or (= c 37) (= c 38)) (row-chain (if (= c 37) 9 5) (box-st 9 (sty -1 -1) nil)))
+    ((= c 28) (nd (p/AM-VIEW-BOX) idx (sty -1 -1) nil nil
+                  (list (bd (p/AM-EV-TAP) 0) (bd (p/AM-EV-TAP) 9) (bd (p/AM-EV-LONG-PRESS) 0)) nil))
+    (t (box-st 0 (sty -1 -1) nil))))
+
+;; n auto BOXes (key 9) around inner.
+(def- row-chain ((n i64) (inner ui/VNode)) -> ui/VNode
+  (if (<= n 0) inner (row-chain (- n 1) (box-st 9 (sty -1 -1) (list inner)))))
+
+;; An AppSpec whose view is case c (cases 21 and 23 have no row renderer, so their shape error must beat
+;; AM_ERR_NO_ROW_RENDERER, and case 82 none, so a later root's layout error must beat it too); events never change the
+;; state.
+(def- spec ((c i64)) -> (app/AppSpec i64)
+  (app/make-appspec
+    (lambda () -> i64 0)
+    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64) (res/Ok (cons s nil)))
+    (lambda ((s i64)) -> ui/ViewTree (let ((v (case-view c 0))) (ui/make-view-tree (res/Some (car v)) (cdr v))))
+    (if (or (= c 21) (= c 23) (= c 82))
+      (res/None)
+      (res/Some (lambda ((s i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64) (res/Ok (case-row c lid idx)))))
+    measure-text))
+
+;; "<status> <patch>" of case c's first app-step under AM_PROFILE_UI_V1 (400 x 600 pt at 2x, measure env gen 1).
+(def- step-line ((c i64)) -> str
+  (match (app/app-init-profile (p/AM-PROFILE-UI-V1) (spec c))
+    ((res/Err e) (cat (str e) " "))
+    ((res/Ok rt)
+     (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+              (cod/make-amevpacket 0 0 0 (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 32 6400 9600 0 0 1 ""))))
+       ((res/Err e) (cat "AMEV " (str e)))
+       ((res/Ok b)
+        (match (app/app-step rt b)
+          ((res/Err e) (cat (str e) " "))
+          ((res/Ok pr) (cat "0 " (patch-text (app/patchenvelope-patch-bytes (cdr pr)))))))))))
+
+;; "<status> <patch>" lines of frames frame..2 of case 27 through layout-tree and reconcile-trees-profile, keeping
+;; the last committed snapshot on an error (measure env gen frame+1, as the C harness).
+(def- frame-lines ((frame i64) (snap rec/TreeSnapshot) (acc (list str))) -> (list str)
+  (if (>= frame 3)
+    (reverse acc)
+    (let* ((reset (= (rec/treesnapshot-view-epoch snap) 0))
+           (ctx (lay/make-layoutctx 32 reset measure-text (res/None) nil nil (p/AM-PROFILE-UI-V1)))
+           (r (match (lay/layout-tree (binds-button frame) 6400 9600 ctx)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ln) (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) snap (res/Some ln) nil reset
+                                                          (if reset 1 2) (+ frame 1) nil)))))
+      (match r
+        ((res/Err e) (frame-lines (+ frame 1) snap (cons (cat (str e) " ") acc)))
+        ((res/Ok out) (frame-lines (+ frame 1) (rec/reconcileoutput-snapshot out)
+                                   (cons (cat "0 " (patch-text (rec/reconcileoutput-bytes out))) acc)))))))
+
+;; C engine output per frame for cases 0..19 (R60_PRINT=1 tests/touch/test_r60_view_order_regress.c).
+(def- expected-build () -> (list (list str))
+  (list
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-1 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")
+    (list "-24 ")))
+
+;; C engine output for cases 20..39.
+(def- expected-shape () -> (list (list str))
+  (list
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c0100000000000000000000000019000080250000")
+    (list "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c0100000000000000000000000019000080250000")
+    (list "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c0100000000000000000000000019000080250000"
+          "0 414d4250010000000100000002000000020000000b0100000002000000000b010000000307000000"
+          "0 414d4250010000000100000003000000020000000b0100000002050000000b010000000300000000")
+    (list "0 414d42500100010001000000010000000d0000000101000000090102000000000103000000000201000000030007010000000200000000000000070100000003000000010000000b0200000002090000000b0300000002090000000c01000000000000000000000000190000802500000c02000000000000000000000000190000800200000c03000000000000008002000000190000800200000d0100000007000000020000000000000002000000800200000005000000000000000000000000000000000000000000000000000000000000")
+    (list "-1 ")
+    (list "0 #10254:54d2e639")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-24 ")
+    (list "-1 ")))
+
+;; C engine output for cases 40..55.
+(def- expected-fill () -> (list (list str))
+  (list
+    (list "-1 ")
+    (list "-7 ")
+    (list "-1 ")
+    (list "-13 ")
+    (list "-1 ")
+    (list "-7 ")
+    (list "-1 ")
+    (list "-7 ")
+    (list "-2 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-24 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-7 ")
+    (list "-1 ")))
+
+;; C engine output for cases 56..77.
+(def- expected-style () -> (list (list str))
+  (list
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d42500100010001000000010000000700000001010000000101020000000002010000000300070100000002000000000000000c01000000000000000000000000190000802500000c0200000000000000000000004006000020030000")))
+
+;; Compare one case's frames against the C lines, printing every mismatch; returns the mismatch count.
+(def- check-frames ((c i64) (frame i64) (got (list str)) (want (list str))) -> i64 !io
+  (cond
+    ((and (null got) (null want)) 0)
+    ((or (null got) (null want))
+     (progn (print (cat "FAIL R60 case " (str c) ": frame count differs from the C engine")) 1))
+    ((equal (car got) (car want)) (check-frames c (+ frame 1) (cdr got) (cdr want)))
+    (t (progn
+         (print (cat "FAIL R60 case " (str c) " frame " (str frame) "\n  C     " (car want) "\n  Alien " (car got)))
+         (+ 1 (check-frames c (+ frame 1) (cdr got) (cdr want)))))))
+
+;; Replay cases c.. against the expected table; returns the total mismatch count.
+(def- check-cases ((c i64) (want (list (list str)))) -> i64 !io
+  (if (null want)
+    0
+    (+ (check-frames c 0 (if (= c 27) (frame-lines 0 (rec/empty-tree-snapshot) nil) (list (step-line c))) (car want))
+       (check-cases (+ c 1) (cdr want)))))
+
+;; C engine output for cases 78..83.
+(def- expected-lists () -> (list (list str))
+  (list (list "-2 ") (list "-24 ") (list "-24 ") (list "-2 ") (list "-2 ") (list "-11 ")))
+
+;; Runs all 84 cases; exits non-zero on any C/Alien mismatch.
+(def main () -> i64 !io
+  (let ((fails (check-cases 0 (append (expected-build)
+                                      (append (expected-shape)
+                                              (append (expected-fill) (append (expected-style) (expected-lists))))))))
+    (if (= fails 0)
+      (progn (print "[PASS] R60 touch whole-view admission order == C core (84 cases, byte-identical)") 0)
+      (error (cat "FAIL R60: " (str fails) " frame(s) differ from the C core")))))

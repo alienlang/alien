@@ -1,0 +1,67 @@
+;; regress: modes=o1,noa64
+;; Wave-T18D adversarial-review regressions, driven through `./build/alien --check-contracts` (the regress harness
+;; cannot pass the flag): a length-indexed `(vec Port N)`, `pvec` checks that a user `pvec-len` / `pvec-ref` cannot
+;; shadow, chained and nullable container aliases, write checks seen through `progn`, an untyped `let` alias,
+;; `funcall` and `map-merge`, a `cond` clause that only mentions `vec-set`, a unit whose only refinement is a `let`
+;; binder, and a `lambda` return `(Ports pred)`.
+
+;; One program with one entry per case.
+(def- t18r-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(type Ports (vec Port))"
+      "(type MorePorts Ports)"
+      "(type OptPorts (? (vec Port)))"
+      "(def pvec-len (x) 0)"
+      "(def len4 ((xs (vec Port 4))) -> i64 (len xs))"
+      "(def p-first ((xs (pvec Port))) -> i64 (pvec-ref xs 0))"
+      "(def m-first ((xs MorePorts)) -> i64 (at xs 0))"
+      "(def o-first ((xs OptPorts)) -> i64 (if (null xs) -1 (at xs 0)))"
+      "(def w-progn ((xs (vec Port))) -> (vec i64) (vec-set (progn xs) 0 0))"
+      "(def w-alias ((xs (vec Port))) -> (vec i64) (let* ((ys xs) (zs ys)) (vec-set zs 0 0)))"
+      "(def w-funcall ((xs (vec Port))) -> (vec i64) (funcall vec-set xs 0 0))"
+      "(def w-merge ((m (map str Port))) -> (map str i64) (map-merge m (map \"a\" 0)))"
+      "(def c-cond ((xs (vec Port))) -> any (cond (vec-set xs 0 0) (t 1)))"
+      "(def l-let () -> i64 (let (((x (i64 p (> p 0))) 0)) x))"
+      "(def l-ret () -> any (funcall (lambda () -> (Ports (> (len result) 1)) (vec 5))))"
+      "(def pv0 () -> any (pvec-push (pvec-empty) 0))"
+      "(def ok () -> (list any) (list (len4 (vec 1 2 3 4)) (o-first nil) (m-first (vec 7)) (c-cond (vec 80))))"
+      "(def bad-len4 () -> any (len4 (vec 1 2 3 0)))"
+      "(def bad-pvec () -> any (p-first (pv0)))"
+      "(def bad-more () -> any (m-first (vec 0)))"
+      "(def bad-opt () -> any (o-first (vec 0)))"
+      "(def bad-progn () -> any (w-progn (vec 80)))"
+      "(def bad-alias () -> any (w-alias (vec 80)))"
+      "(def bad-funcall () -> any (w-funcall (vec 80)))"
+      "(def bad-merge () -> any (w-merge (map \"b\" 80)))"
+      "(def bad-let () -> any (l-let))"
+      "(def bad-ret () -> any (l-ret))")
+    "\n"))
+
+;; stdout plus stderr of one `./build/alien --file <path> --check-contracts --run <fn>` build and run.
+(def- t18r-run ((path str) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien" "--file" path "--check-contracts" "--run" fn) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when entry `fn`'s output contains `msg`.
+(def- t18r-has-p ((path str) (fn str) (msg str)) -> bool (!io !fs !exec)
+  (>= (string-find (t18r-run path fn) msg 0) 0))
+
+;; Writes the program once and checks every case.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t18d_review_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (t18r-src)))
+         (res (list (t18r-has-p path "ok" "(4 -1 7 0)")
+                (t18r-has-p path "bad-len4" "requires in len4")
+                (t18r-has-p path "bad-pvec" "requires in p-first")
+                (t18r-has-p path "bad-more" "requires in m-first")
+                (t18r-has-p path "bad-opt" "requires in o-first")
+                (t18r-has-p path "bad-progn" "vec-set element written into xs")
+                (t18r-has-p path "bad-alias" "vec-set element written into zs")
+                (t18r-has-p path "bad-funcall" "vec-set element written into xs")
+                (t18r-has-p path "bad-merge" "map-merge entries merged into m")
+                (t18r-has-p path "bad-let" "let binder x failed refinement check")
+                (t18r-has-p path "bad-ret" "lambda return failed refinement check")))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

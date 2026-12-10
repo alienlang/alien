@@ -1,0 +1,1153 @@
+;;; Pure tests + independent brute-force bit-identical BM25 oracle for lib/db_mobile/search.aln (section 7.7):
+;;; 1. Definition/arg/UTF-8/unavailable validation, empty queries, exact multi-field BM25 bit-for-bit equality
+;;;    vs independent brute-force oracle, fold-v1 ligatures, combining marks, multi-byte UTF-8 (Greek & CJK)
+;;;    1/2/3-cp prefixes, weight 0.0 & 1000.0, all-NULL docs (avglen=0), and high-token norm quantization.
+;;; 2. 1/2-cp short-prefix filter-only (top-200 fast path, depleted top-200 fallback, k=205 > 200, multi-token
+;;;    short prefix "alien al" scoring 0.0, exact "al "), 3+-cp max-over-expansions, all-prefix=t, & search-matches.
+;;; 3. Full lifecycle bit-for-bit oracle parity across delta-only updates/deletes (verifying delta avglen!),
+;;;    multiple segment flushes, cross-segment deletes (term-del-adj), merge compaction (incl. all-deleted seg -> 0
+;;;    segs), re-inserts, equal-score/equal-rank PK ascending tie-break, and 2,000-doc common-term O(C log df) scale.
+;;; 4. Static rank modes (nullable col DESC/ASC nulls last, default decoded-sum ASC), 4,096-doc & 4 MiB delta limits
+;;;    + search-index-needs-flush-p + delta delete approx-bytes decrement, and full keystroke cache suite (equal-
+;;;    history tid/def-version tests, index-gen assertions, 70 KB / >2800-cand / 950-segment 64 KiB caps, &
+;;;    last-token rarest-exact permutation/absent checks).
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.search_norm :as sn)
+(import db_mobile.search :as sr)
+(import db_mobile.search_seg :as sseg)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract SearchErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a sr/SearchErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sr/search-err-code e))))
+
+;; Explicit step result carrying ok? flag so an unexpected search-put error can never be silently dropped.
+(struct StepRes (ok bool) (idx sr/SearchIndex) (om (map i64 (vec dbt/DbVal))))
+
+;; ---------------------------------------------------------------------------
+;; Independent Brute-Force Oracle (section 7.7: shares ONLY search_norm!)
+;; ---------------------------------------------------------------------------
+
+;; Independent prefix byte comparison loop (100% tail-recursive).
+(def- o-pref-loop ((s str) (p str) (i i64) (np i64)) -> bool
+  (cond ((fx>= i np) t) ((not (fx= (char-code-at s i) (char-code-at p i))) nil) (t (o-pref-loop s p (fx+ i 1) np))))
+
+;; Independent prefix predicate.
+(def- o-has-pref ((s str) (p str)) -> bool (if (fx< (len s) (len p)) nil (o-pref-loop s p 0 (len p))))
+
+;; Count token frequencies in one field independently (100% tail-recursive).
+(def- o-count-toks ((ts (list sn/SearchToken)) (m (map str i64))) -> (map str i64)
+  (if (null ts)
+    m
+    (let* ((t0 (sn/searchtoken-text (car ts)))
+           (c (if (has m t0) (get m t0) 0)))
+      (o-count-toks (cdr ts) (put m t0 (fx+ c 1))))))
+
+;; Tokenize field col of row independently, returning `(decoded-len . term-tf-map)`.
+(def- o-field-info ((row (vec dbt/DbVal)) (ci i64)) -> (pair i64 (map str i64))
+  (match (vec-ref row ci)
+    ((dbt/DbText s)
+     (match (sn/tokenize-text s)
+       ((res/Ok toks) (cons (sn/norm-decode (sn/norm-encode (len toks))) (o-count-toks toks (map))))
+       ((res/Err _) (cons 0 (map)))))
+    (_ (cons 0 (map)))))
+
+;; Independent decoded field-length sum for field f across all live rows in oracle map om (tail-rec).
+(def- o-sum-field-lens ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (ci i64) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (let ((dl (car (o-field-info (get om (car pks)) ci))))
+      (o-sum-field-lens (cdr pks) om ci (fx+ acc dl)))))
+
+;; True iff any search field of row contains exact term tm (100% tail-recursive).
+(def- o-doc-has-term-f ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (tm str)) -> bool
+  (if (fx>= i nf)
+    nil
+    (let ((m (cdr (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))
+      (if (has m tm) t (o-doc-has-term-f row fs (fx+ i 1) nf tm)))))
+
+;; Independent live document frequency n_t of exact term tm across all rows in om (tail-rec).
+(def- o-term-df ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (fs (vec sr/FieldSpec)) (tm str) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (let ((hit (o-doc-has-term-f (get om (car pks)) fs 0 (vec-len fs) tm)))
+      (o-term-df (cdr pks) om fs tm (if hit (fx+ acc 1) acc)))))
+
+;; Independent BM25 score(tm, row) summing ascending fields 0..nf-1 (tail-rec).
+(def- o-score-term ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (avgs (vec f64)) (idf f64) (tm str)
+                    (f i64) (nf i64) (acc f64)) -> f64
+  (if (fx>= f nf)
+    acc
+    (let* ((fi (o-field-info row (sr/fieldspec-col-idx (vec-ref fs f))))
+           (dl (car fi)) (tmap (cdr fi)))
+      (if (not (has tmap tm))
+        (o-score-term row fs avgs idf tm (fx+ f 1) nf acc)
+        (let* ((tf (get tmap tm))
+               (w (sr/fieldspec-weight (vec-ref fs f)))
+               (sc (match (sn/bm25-field-score w idf tf dl (vec-ref avgs f)) ((res/Ok v) v) ((res/Err _) 0.0))))
+          (o-score-term row fs avgs idf tm (fx+ f 1) nf (f64+ acc sc)))))))
+
+;; Add keys matching prefix pref into acc map (100% tail-recursive).
+(def- o-add-pref-keys ((ks (list str)) (pref str) (acc (map str bool))) -> (map str bool)
+  (if (null ks)
+    acc
+    (o-add-pref-keys (cdr ks) pref (if (o-has-pref (car ks) pref) (put acc (car ks) t) acc))))
+
+;; Collect all distinct terms in row across all fields matching prefix pref (tail-rec).
+(def- o-doc-pref-terms ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (pref str)
+                        (acc (map str bool))) -> (list str)
+  (if (fx>= i nf)
+    (map-keys acc)
+    (let ((m (cdr (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))
+      (o-doc-pref-terms row fs (fx+ i 1) nf pref (o-add-pref-keys (map-keys m) pref acc)))))
+
+;; Independent MAX score over matching prefix terms in row (tail-rec).
+(def- o-score-pref-max ((pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (row (vec dbt/DbVal))
+                        (fs (vec sr/FieldSpec)) (avgs (vec f64)) (n-live i64) (ts (list str))
+                        (has-b bool) (best f64)) -> f64
+  (if (null ts)
+    (if has-b best 0.0)
+    (let* ((tm (car ts))
+           (df (o-term-df pks-all om fs tm 0))
+           (idf (match (sn/bm25-idf n-live df) ((res/Ok v) v) ((res/Err _) 0.0)))
+           (sc (o-score-term row fs avgs idf tm 0 (vec-len fs) 0.0))
+           (nb (if (or (not has-b) (f64> sc best)) sc best)))
+      (o-score-pref-max pks-all om row fs avgs n-live (cdr ts) t nb))))
+
+;; Evaluate one doc against all query tokens in order; returns (matched? . score) (tail-rec).
+(def- o-eval-doc ((pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (row (vec dbt/DbVal)) (fs (vec sr/FieldSpec))
+                  (avgs (vec f64)) (n-live i64) (toks (list sn/SearchToken)) (ends-sep bool) (all-pref bool)
+                  (acc f64)) -> (pair bool f64)
+  (if (null toks)
+    (cons t acc)
+    (let* ((tk (car toks))
+           (tstr (sn/searchtoken-text tk))
+           (cplen (sn/searchtoken-cp-len tk))
+           (is-pref (or all-pref (and (null (cdr toks)) (not ends-sep)))))
+      (if (not is-pref)
+        (if (not (o-doc-has-term-f row fs 0 (vec-len fs) tstr))
+          (cons nil 0.0)
+          (let* ((df (o-term-df pks-all om fs tstr 0))
+                 (idf (match (sn/bm25-idf n-live df) ((res/Ok v) v) ((res/Err _) 0.0)))
+                 (sc (o-score-term row fs avgs idf tstr 0 (vec-len fs) 0.0)))
+            (o-eval-doc pks-all om row fs avgs n-live (cdr toks) ends-sep all-pref (f64+ acc sc))))
+        (let ((mts (o-doc-pref-terms row fs 0 (vec-len fs) tstr (map))))
+          (if (null mts)
+            (cons nil 0.0)
+            (let ((sc (if (fx< cplen 3) 0.0 (o-score-pref-max pks-all om row fs avgs n-live mts nil 0.0))))
+              (o-eval-doc pks-all om row fs avgs n-live (cdr toks) ends-sep all-pref (f64+ acc sc)))))))))
+
+;; Oracle decoded-sum for default static rank (tail-rec).
+(def- o-decoded-sum ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (acc i64)) -> i64
+  (if (fx>= i nf)
+    acc
+    (o-decoded-sum row fs (fx+ i 1) nf (fx+ acc (car (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))))
+
+;; Oracle hit entry with static rank data for sorting.
+(struct OHit (pk i64) (score f64) (has-rk bool) (rk i64) (dsum i64))
+
+;; Compare two OHits identically to section 7.3/7.4.
+(def- o-cmp-hit ((a OHit) (b OHit) (rks sr/StaticRankSpec)) -> i64
+  (cond
+    ((f64> (ohit-score a) (ohit-score b)) -1)
+    ((f64< (ohit-score a) (ohit-score b)) 1)
+    (t
+     (let ((rc
+             (cond
+               ((sr/staticrankspec-has-col rks)
+                (cond
+                  ((and (not (ohit-has-rk a)) (not (ohit-has-rk b))) 0)
+                  ((not (ohit-has-rk a)) 1)
+                  ((not (ohit-has-rk b)) -1)
+                  ((fx= (ohit-rk a) (ohit-rk b)) 0)
+                  ((sr/staticrankspec-desc rks) (if (fx> (ohit-rk a) (ohit-rk b)) -1 1))
+                  (t (if (fx< (ohit-rk a) (ohit-rk b)) -1 1))))
+               ((fx< (ohit-dsum a) (ohit-dsum b)) -1)
+               ((fx> (ohit-dsum a) (ohit-dsum b)) 1)
+               (t 0))))
+       (cond
+         ((not (fx= rc 0)) rc)
+         ((fx< (ohit-pk a) (ohit-pk b)) -1)
+         ((fx> (ohit-pk a) (ohit-pk b)) 1)
+         (t 0))))))
+
+;; Prepend reversed OHit list onto tail (100% tail-recursive).
+(def- o-rev-app ((rev (list OHit)) (tail (list OHit))) -> (list OHit)
+  (if (null rev) tail (o-rev-app (cdr rev) (cons (car rev) tail))))
+
+;; Insert one OHit into sorted oracle hit list (100% tail-recursive).
+(def- o-ins-hit ((h OHit) (xs (list OHit)) (rks sr/StaticRankSpec) (acc (list OHit))) -> (list OHit)
+  (cond
+    ((null xs) (reverse (cons h acc)))
+    ((fx<= (o-cmp-hit h (car xs) rks) 0) (o-rev-app acc (cons h xs)))
+    (t (o-ins-hit h (cdr xs) rks (cons (car xs) acc)))))
+
+;; Sort OHit list for the small test oracle (100% tail-recursive).
+(def- o-sort-hits ((xs (list OHit)) (rks sr/StaticRankSpec) (acc (list OHit))) -> (list OHit)
+  (if (null xs) acc (o-sort-hits (cdr xs) rks (o-ins-hit (car xs) acc rks nil))))
+
+;; Build per-field avglen vector for oracle map om (100% tail-recursive).
+(def- o-build-avgs ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (fs (vec sr/FieldSpec)) (n i64)
+                    (i i64) (nf i64) (out (vec f64))) -> (vec f64)
+  (if (fx>= i nf)
+    out
+    (let* ((s (o-sum-field-lens pks om (sr/fieldspec-col-idx (vec-ref fs i)) 0))
+           (avg (if (fx<= n 0) 0.0 (f64/ (f64 s) (f64 n)))))
+      (o-build-avgs pks om fs n (fx+ i 1) nf (vec-set out i avg)))))
+
+;; Collect matching oracle OHits across all live PKs (100% tail-recursive).
+(def- o-collect-hits ((pks (list i64)) (pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef)
+                      (avgs (vec f64)) (n i64) (toks (list sn/SearchToken)) (ends-sep bool) (all-pref bool)
+                      (acc (list OHit))) -> (list OHit)
+  (if (null pks)
+    acc
+    (let* ((pk (car pks)) (row (get om pk))
+           (fs (sr/searchdef-fields sd))
+           (rks (sr/searchdef-rank sd))
+           (ev (o-eval-doc pks-all om row fs avgs n toks ends-sep all-pref 0.0)))
+      (if (not (car ev))
+        (o-collect-hits (cdr pks) pks-all om sd avgs n toks ends-sep all-pref acc)
+        (let* ((has-rk (and (sr/staticrankspec-has-col rks)
+                            (match (vec-ref row (sr/staticrankspec-col-idx rks)) ((dbt/DbInt _) t) (_ nil))))
+               (rk-v (if has-rk (match (vec-ref row (sr/staticrankspec-col-idx rks)) ((dbt/DbInt v) v) (_ 0)) 0))
+               (ds (o-decoded-sum row fs 0 (vec-len fs) 0)))
+          (o-collect-hits (cdr pks) pks-all om sd avgs n toks ends-sep all-pref
+                          (cons (make-ohit pk (cdr ev) has-rk rk-v ds) acc)))))))
+
+;; Take top k OHits (100% tail-recursive).
+(def- o-take-ohits ((xs (list OHit)) (k i64) (acc (list OHit))) -> (list OHit)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (o-take-ohits (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Complete independent oracle query returning top-k OHits.
+(def- oracle-query ((om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef) (q str) (k i64) (all-pref bool)) -> (list OHit)
+  (match (sn/tokenize-query q)
+    ((res/Err _) nil)
+    ((res/Ok tq)
+     (let* ((toks (sn/tokenizedquery-tokens tq))
+            (pks (map-keys om))
+            (n (len pks)))
+       (if (or (null toks) (fx= n 0))
+         nil
+         (let* ((fs (sr/searchdef-fields sd))
+                (avgs (o-build-avgs pks om fs n 0 (vec-len fs) (vec-make (vec-len fs) 0.0)))
+                (hs (o-collect-hits pks pks om sd avgs n toks (sn/tokenizedquery-ends-with-sep tq) all-pref nil))
+                (sorted (o-sort-hits hs (sr/searchdef-rank sd) nil)))
+           (o-take-ohits sorted k nil)))))))
+
+;; Assert exact BIT-FOR-BIT (`= (f64->bits a) (f64->bits b)`) equality between SearchHit list and oracle OHit list!
+(def- hits-bit-eq-oracle-p ((got (list sr/SearchHit)) (want (list OHit))) -> bool
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) nil)
+    (t (let ((g (car got)) (w (car want)))
+         (if (and (fx= (sr/searchhit-pk g) (ohit-pk w))
+                  (= (f64->bits (sr/searchhit-score g)) (f64->bits (ohit-score w))))
+           (hits-bit-eq-oracle-p (cdr got) (cdr want))
+           nil)))))
+
+;; Helper: assert search-query matches independent oracle BIT-FOR-BIT!
+(def- query-matches-oracle-p ((idx sr/SearchIndex) (om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef)
+                              (q str) (k i64) (all-pref bool)) -> bool
+  (match (sr/search-query idx q (sr/make-searchopts k all-pref 1) nil)
+    ((res/Err _) nil)
+    ((res/Ok qr) (hits-bit-eq-oracle-p (sr/searchqueryresult-hits qr) (oracle-query om sd q k all-pref)))))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures & Test Groups
+;; ---------------------------------------------------------------------------
+
+;; Build 2-field SearchDef (col 1 title weight 2.5, col 2 body weight 1.0) with nullable i64 rank col 3.
+(def- mk-sdef ((has-rk bool) (rk-desc bool)) -> sr/SearchDef
+  (let* ((fs (vec-set (vec-set (vec-make 2 (sr/make-fieldspec 1 2.5)) 0 (sr/make-fieldspec 1 2.5))
+                      1 (sr/make-fieldspec 2 1.0)))
+         (rk (sr/make-staticrankspec has-rk 3 rk-desc)))
+    (sr/make-searchdef 1 1 fs rk)))
+
+;; Build 4-column row `(pk, title, body, rank-val)`.
+(def- mk-doc ((pk i64) (title dbt/DbVal) (body dbt/DbVal) (rk dbt/DbVal)) -> (vec dbt/DbVal)
+  (vec-set (vec-set (vec-set (vec-set (vec-make 4 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 title) 2 body) 3 rk))
+
+;; Put doc into BOTH SearchIndex and oracle map, propagating ok? so errors are never silently masked.
+(def- put-step ((st StepRes) (pk i64) (row (vec dbt/DbVal))) -> StepRes
+  (if (not (stepres-ok st))
+    st
+    (match (sr/search-put (stepres-idx st) pk row t)
+      ((res/Ok i1) (make-stepres t i1 (put (stepres-om st) pk row)))
+      ((res/Err _) (make-stepres nil (stepres-idx st) (stepres-om st))))))
+
+;; Delete pk from BOTH SearchIndex and oracle map, propagating ok?.
+(def- del-step ((st StepRes) (pk i64)) -> StepRes
+  (if (not (stepres-ok st))
+    st
+    (make-stepres t (sr/search-delete (stepres-idx st) pk) (del (stepres-om st) pk))))
+
+;; Repeat string `s` n times into a str (100% tail-recursive).
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Compare two i64 lists for equality (tail-rec).
+(def- i64-eq-list ((a (list i64)) (b (list i64))) -> bool
+  (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+        ((fx= (car a) (car b)) (i64-eq-list (cdr a) (cdr b))) (t nil)))
+
+;; Group 1: Def/arg/UTF-8/unavailable validation, empty queries, exact multi-field BM25 bit-for-bit equality,
+;; fold-v1 ligatures, combining marks, multi-byte UTF-8 (Greek & CJK) 1/2/3-cp prefixes, weight 0 & 1000,
+;; all-NULL docs (avglen=0), and high-token norm quantization (2001 tokens -> norm byte 159).
+(def- g-validation-bm25-unicode () -> bool
+  (let* ((sd (mk-sdef t t))
+         (bad-dup (sr/make-searchdef 1 1 (vec-make 2 (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 t)))
+         (bad-wt (sr/make-searchdef 1 1 (vec-make 1 (sr/make-fieldspec 1 1000.5)) (sr/make-staticrankspec nil 0 t)))
+         (max-sd (sr/make-searchdef 1 1 (vec-make 1 (sr/make-fieldspec 1 1000.0)) (sr/make-staticrankspec nil 0 t)))
+         (w0-sd (sr/make-searchdef 1 1 (vec-set (vec-set (vec-make 2 (sr/make-fieldspec 1 0.0))
+                                                         0 (sr/make-fieldspec 1 0.0))
+                                                1 (sr/make-fieldspec 2 1.0))
+                                   (sr/make-staticrankspec nil 0 t)))
+         (bad-utf8 (bytes-byte 255))
+         ;; "Straße" (C3 9F) and "Cafe\u0301" (65 CC 81) fold cleanly to "strasse" and "cafe".
+         (strasse (cat "Stra" (cat (bytes-byte 195) (cat (bytes-byte 159) "e"))))
+         (cafe-comb (cat "Cafe" (cat (bytes-byte 204) (bytes-byte 129))))
+         ;; Post-fold multi-byte UTF-8: Greek alpha (CE B1), lambda (CE BB), phi (CF 86) + CJK U+4E2D (E4 B8 AD),
+         ;; U+6587 (E6 96 87), U+5B57 (E5 AD 97) -> kills breaking utf8-cp-bytes to 1!
+         (gr-a (cat (bytes-byte 206) (bytes-byte 177)))
+         (gr-l (cat (bytes-byte 206) (bytes-byte 187)))
+         (gr-f (cat (bytes-byte 207) (bytes-byte 134)))
+         (gr-al (cat gr-a gr-l))
+         (gr-alf (cat gr-al gr-f))
+         (cjk1 (cat (bytes-byte 228) (cat (bytes-byte 184) (bytes-byte 173))))
+         (cjk2 (cat (bytes-byte 230) (cat (bytes-byte 150) (bytes-byte 135))))
+         (cjk3 (cat (bytes-byte 229) (cat (bytes-byte 173) (bytes-byte 151))))
+         (cjk12 (cat cjk1 cjk2))
+         (cjk123 (cat cjk12 cjk3))
+         ;; 2,001 tokens -> norm-encode(2001) == 159 (non-trivial quantized norm != raw length).
+         (long-txt (cat "alien " (rep-str "w " 2000 (strbuf-new 4000)))))
+    (and (chk "SearchDef validation, invalid UTF-8 / bad k / index-unavailable error codes, & empty query"
+              (and (not (sr/search-def-valid-p bad-dup))
+                   (not (sr/search-def-valid-p bad-wt))
+                   (fx= (err-code (sr/search-index-new bad-dup)) 3)
+                   (match (sr/search-index-new sd)
+                     ((res/Err _) nil)
+                     ((res/Ok i0)
+                      (let ((iu (sr/search-mark-unavailable i0)))
+                        (and (fx= (err-code (sr/search-query i0 "a" (sr/make-searchopts 0 nil 1) nil)) 1)
+                             (fx= (err-code (sr/search-query i0 "a" (sr/make-searchopts 10001 nil 1) nil)) 1)
+                             (fx= (err-code (sr/search-query i0 bad-utf8 (sr/make-searchopts 10 nil 1) nil)) 2)
+                             (fx= (err-code (sr/search-query iu "a" (sr/make-searchopts 10 nil 1) nil)) 4)
+                             (fx= (err-code (sr/search-matches iu "a" 10 nil)) 4)
+                             (fx= (err-code (sr/search-put i0 1 (mk-doc 1 (dbt/DbText bad-utf8) (dbt/DbNull)
+                                                                        (dbt/DbNull)) t)) 2)
+                             (match (sr/search-query i0 "   " (sr/make-searchopts 10 nil 1) nil)
+                               ((res/Ok qr) (null (sr/searchqueryresult-hits qr)))
+                               ((res/Err _) nil))))))))
+         (chk "multi-field BM25 bit-for-bit oracle parity incl. ligatures, Greek/CJK 1/2/3-cp, weight 0/1000, NULLs"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let* ((s0 (make-stepres t i0 (map)))
+                        (s1 (put-step s0 1 (mk-doc 1 (dbt/DbText "Alien Engine")
+                                                   (dbt/DbText (cat strasse (cat " " gr-alf))) (dbt/DbInt 100))))
+                        (s2 (put-step s1 2 (mk-doc 2 (dbt/DbText cafe-comb)
+                                                   (dbt/DbText (cat "alien " cjk123)) (dbt/DbInt 50))))
+                        (s3 (put-step s2 3 (mk-doc 3 (dbt/DbNull) (dbt/DbText "alien alien engine") (dbt/DbNull))))
+                        (s4 (put-step s3 4 (mk-doc 4 (dbt/DbNull) (dbt/DbNull) (dbt/DbInt 999))))
+                        (ix (sr/search-flush-delta (stepres-idx s4)))
+                        (om (stepres-om s4)))
+                   (and (stepres-ok s4)
+                        (query-matches-oracle-p ix om sd "alien " 10 nil)
+                        (query-matches-oracle-p ix om sd "alien engine " 10 nil)
+                        (query-matches-oracle-p ix om sd "strasse " 10 nil)
+                        (query-matches-oracle-p ix om sd "cafe " 10 nil)
+                        ;; Post-fold multi-byte UTF-8 1-cp, 2-cp (short prefix), & 3-cp (scored prefix) on flushed seg!
+                        (query-matches-oracle-p ix om sd gr-a 10 nil)
+                        (query-matches-oracle-p ix om sd gr-al 10 nil)
+                        (query-matches-oracle-p ix om sd gr-alf 10 nil)
+                        (query-matches-oracle-p ix om sd cjk1 10 nil)
+                        (query-matches-oracle-p ix om sd cjk12 10 nil)
+                        (query-matches-oracle-p ix om sd cjk123 10 nil)
+                        ;; Weight 0.0 field + max weight 1000.0 + quantized norm (2001 tokens -> norm byte 159):
+                        (match (sr/search-index-new w0-sd)
+                          ((res/Err _) nil)
+                          ((res/Ok iw0)
+                           (let* ((w1 (put-step (make-stepres t iw0 (map)) 1
+                                                (mk-doc 1 (dbt/DbText "zero") (dbt/DbNull) (dbt/DbNull))))
+                                  (w2 (put-step w1 2 (mk-doc 2 (dbt/DbNull) (dbt/DbText "zero") (dbt/DbNull)))))
+                             (and (stepres-ok w2)
+                                  (query-matches-oracle-p (stepres-idx w2) (stepres-om w2) w0-sd "zero " 10 nil)))))
+                        (match (sr/search-index-new max-sd)
+                          ((res/Err _) nil)
+                          ((res/Ok im0)
+                           (let* ((m1 (put-step (make-stepres t im0 (map)) 1
+                                                (mk-doc 1 (dbt/DbText long-txt) (dbt/DbNull) (dbt/DbNull))))
+                                  (m2 (put-step m1 2 (mk-doc 2 (dbt/DbText "alien") (dbt/DbNull) (dbt/DbNull)))))
+                             (and (stepres-ok m2)
+                                  (query-matches-oracle-p (stepres-idx m2) (stepres-om m2) max-sd "alien "
+                                                          10 nil)))))))))))))
+
+;; Insert docs i..n with "alpha"/"beta" and rank i into StepRes (100% tail-recursive).
+(def- seed-docs-step ((i i64) (n i64) (st StepRes)) -> StepRes
+  (if (or (fx> i n) (not (stepres-ok st)))
+    st
+    (seed-docs-step (fx+ i 1) n (put-step st i (mk-doc i (dbt/DbText "alpha") (dbt/DbText "beta") (dbt/DbInt i))))))
+
+;; Delete PKs i..n from StepRes (100% tail-recursive).
+(def- del-range-step ((i i64) (n i64) (st StepRes)) -> StepRes
+  (if (or (fx> i n) (not (stepres-ok st)))
+    st
+    (del-range-step (fx+ i 1) n (del-step st i))))
+
+;; Group 2: Prefix semantics (1/2-cp filter-only incl. multi-token "alien al", exact "al ", k=205 > 200,
+;; top-200 fast path + depleted top-200 fallback, 3+-cp max-over-expansions, all-prefix=t, & search-matches).
+(def- g-prefixes-and-matches () -> bool
+  (let ((sd (mk-sdef t t)))
+    (and (chk "3+-cp MAX, multi-token 2-cp filter-only (score 0.0), exact 2-cp, all-prefix=t, & sorted search-matches"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let* ((s0 (make-stepres t i0 (map)))
+                        ;; Insert PKs OUT OF ORDER (50, 5, 30, 1) to kill removing sort-i64 in search-matches!
+                        (s1 (put-step s0 50 (mk-doc 50 (dbt/DbText "alien aliendb alientouch")
+                                                    (dbt/DbText "mobile al") (dbt/DbInt 5))))
+                        (s2 (put-step s1 5 (mk-doc 5 (dbt/DbText "alien") (dbt/DbText "mobile alibi") (dbt/DbInt 20))))
+                        (s3 (put-step s2 30 (mk-doc 30 (dbt/DbText "alibi") (dbt/DbText "mobility") (dbt/DbInt 10))))
+                        (s4 (put-step s3 1 (mk-doc 1 (dbt/DbText "alien alpha") (dbt/DbText "al") (dbt/DbInt 10))))
+                        (ix (sr/search-flush-delta (stepres-idx s4)))
+                        (om (stepres-om s4)))
+                   (and (stepres-ok s4)
+                        (query-matches-oracle-p ix om sd "ali" 10 nil)
+                        (query-matches-oracle-p ix om sd "ali " 10 nil)
+                        ;; Multi-token query with 2-cp trailing prefix ("alien al"): MUST score 0.0 for "al"!
+                        (query-matches-oracle-p ix om sd "alien al" 10 nil)
+                        ;; Exact 2-cp query ("al "): only matches docs containing exact token "al" (PKs 1, 50)!
+                        (query-matches-oracle-p ix om sd "al " 10 nil)
+                        (query-matches-oracle-p ix om sd "al" 10 nil)
+                        (query-matches-oracle-p ix om sd "a" 10 nil)
+                        (query-matches-oracle-p ix om sd "ali mob" 10 t)
+                        ;; search-matches returns strictly ascending deduped PKs (1, 5, 30, 50)!
+                        (match (sr/search-matches ix "al" 10 nil)
+                          ((res/Ok pks) (i64-eq-list pks (list 1 5 30 50))) ((res/Err _) nil))
+                        (match (sr/search-matches ix "al" 2 nil)
+                          ((res/Ok pks) (i64-eq-list pks (list 1 5))) ((res/Err _) nil))
+                        (match (sr/search-matches ix "alien " 10 nil)
+                          ((res/Ok pks) (i64-eq-list pks (list 1 5 50))) ((res/Err _) nil)))))))
+         (chk "short-prefix top-200 fast path, k=205 > 200, AND automatic fallback when deletes deplete top-200"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let* ((seeded (seed-docs-step 1 220 (make-stepres t i0 (map))))
+                        (flushed (sr/search-flush-delta (stepres-idx seeded)))
+                        (om0 (stepres-om seeded))
+                        (after-del (del-range-step 26 220 (make-stepres t flushed om0))))
+                   (and (stepres-ok seeded) (stepres-ok after-del)
+                        (query-matches-oracle-p flushed om0 sd "al" 10 nil)
+                        ;; k = 205 > 200 bypasses top-200 fast path cleanly via pref12-postings!
+                        (match (sr/search-query flushed "al" (sr/make-searchopts 205 nil 1) nil)
+                          ((res/Ok qr) (and (fx= (len (sr/searchqueryresult-hits qr)) 205)
+                                            (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qr))) 220)))
+                          ((res/Err _) nil))
+                        (query-matches-oracle-p (stepres-idx after-del) (stepres-om after-del) sd "al" 15 nil)
+                        (query-matches-oracle-p (stepres-idx after-del) (stepres-om after-del) sd "a" 20 nil)))))))))
+
+;; Seed n docs containing common term "alpha" (flushing every 500 docs) for O(C log df) scale test (tail-rec).
+(def- seed-common-scale ((i i64) (n i64) (idx sr/SearchIndex)) -> sr/SearchIndex
+  (if (fx> i n)
+    (sr/search-merge-all (sr/search-flush-delta idx))
+    (let* ((idx1 (if (fx= (fxmod i 500) 0) (sr/search-flush-delta idx) idx))
+           (r (sr/search-put idx1 i (mk-doc i (dbt/DbText "alpha") (dbt/DbText "common") (dbt/DbInt i)) nil)))
+      (match r
+        ((res/Ok idx2) (seed-common-scale (fx+ i 1) n idx2))
+        ((res/Err _) idx1)))))
+
+;; Group 3: Full lifecycle parity (delta-only deletes/updates avglen, multiple flushes, cross-seg deletes, merge
+;; compaction incl. all-deleted seg -> 0 segs, equal-score/equal-rank PK asc tie-break, & 2,000-doc scale).
+(def- g-lifecycle-segments-merge () -> bool
+  (let ((sd (mk-sdef t t)))
+    (and (chk "delta deletes/updates -> flushes -> cross-seg deletes -> merge -> all-deleted merge -> PK tie-break"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let* ((s0 (make-stepres t i0 (map)))
+                        ;; Delta-only insert, update, and delete BEFORE first flush -> checks delta avglen update!
+                        (d1 (put-step s0 1 (mk-doc 1 (dbt/DbText "rust one two three four") (dbt/DbText "fast")
+                                                   (dbt/DbInt 10))))
+                        (d2 (put-step d1 2 (mk-doc 2 (dbt/DbText "alien mobile db") (dbt/DbText "instant search")
+                                                   (dbt/DbInt 20))))
+                        (d3 (put-step d2 99 (mk-doc 99 (dbt/DbText "temp one two three four five six") (dbt/DbNull)
+                                                    (dbt/DbInt 1))))
+                        (d4 (del-step d3 99))
+                        ;; Flush seg 1:
+                        (s1 (sr/search-flush-delta (stepres-idx d4))) (om1 (stepres-om d4))
+                        ;; Update pk=1, insert pk=4, delete pk=2:
+                        (p4 (put-step (make-stepres t s1 om1) 1
+                                      (mk-doc 1 (dbt/DbText "alien search") (dbt/DbText "fast bm25") (dbt/DbInt 30))))
+                        (p5 (put-step p4 4 (mk-doc 4 (dbt/DbText "alien sync") (dbt/DbText "merkle search")
+                                                   (dbt/DbInt 25))))
+                        (p6 (del-step p5 2))
+                        ;; Flush seg 2:
+                        (s2 (sr/search-flush-delta (stepres-idx p6))) (om2 (stepres-om p6))
+                        ;; Equal-score & equal-rank PK tie-break (PKs 20 and 10 have IDENTICAL text & rank=40!):
+                        (p7 (put-step (make-stepres t s2 om2) 20 (mk-doc 20 (dbt/DbText "tie") (dbt/DbNull)
+                                                                         (dbt/DbInt 40))))
+                        (p8 (put-step p7 10 (mk-doc 10 (dbt/DbText "tie") (dbt/DbNull) (dbt/DbInt 40))))
+                        (s-merged (sr/search-merge-all (sr/search-flush-delta (stepres-idx p8))))
+                        (om3 (stepres-om p8))
+                        ;; Delete ALL docs in s-merged and call search-merge-all -> seg-count == 0, live-n == 0!
+                        (all-del (sr/search-merge-all
+                                   (sr/search-delete
+                                     (sr/search-delete
+                                       (sr/search-delete (sr/search-delete s-merged 1) 4) 10) 20))))
+                   (and (stepres-ok d4) (stepres-ok p8)
+                        ;; Delta delete MUST decrement approx-bytes accurately (d4 deleted pk=99 -> bytes match d2)!
+                        (fx= (sr/search-index-delta-bytes (stepres-idx d4))
+                             (sr/search-index-delta-bytes (stepres-idx d2)))
+                        ;; Index generation increments on flush, merge, and mark-unavailable!
+                        (fx= (sr/search-index-gen s1) (fx+ (sr/search-index-gen i0) 1))
+                        (fx= (sr/search-index-gen s2) (fx+ (sr/search-index-gen s1) 1))
+                        (fx= (sr/search-index-gen s-merged) (fx+ (sr/search-index-gen s2) 2))
+                        (fx= (sr/search-index-gen (sr/search-mark-unavailable s-merged))
+                             (fx+ (sr/search-index-gen s-merged) 1))
+                        ;; Delta-only delete parity (kills removing delta field-len-sums update!):
+                        (query-matches-oracle-p (stepres-idx d4) (stepres-om d4) sd "alien " 10 nil)
+                        ;; Permutation & absent last-token exact queries ("the xylophone " vs "xylophone the "):
+                        (query-matches-oracle-p s-merged om3 sd "search alien " 10 nil)
+                        (query-matches-oracle-p s-merged om3 sd "alien search " 10 nil)
+                        (query-matches-oracle-p s-merged om3 sd "alien nonexistent " 10 nil)
+                        (fx= (sr/search-index-seg-count s2) 2)
+                        (fx= (sr/search-index-seg-count s-merged) 1)
+                        (fx= (sr/search-index-seg-count all-del) 0)
+                        (fx= (sr/search-index-live-n all-del) 0)
+                        (query-matches-oracle-p s1 om1 sd "mobile" 10 nil)
+                        (query-matches-oracle-p s2 om2 sd "alien" 10 nil)
+                        (query-matches-oracle-p s-merged om3 sd "alien sea" 10 nil)
+                        ;; Exact equal-score & equal-rank PK ASC tie-break: PK 10 MUST precede PK 20!
+                        (match (sr/search-query s-merged "tie " (sr/make-searchopts 10 nil 1) nil)
+                          ((res/Ok qt)
+                           (and (fx= (len (sr/searchqueryresult-hits qt)) 2)
+                                (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qt))) 10)
+                                (fx= (sr/searchhit-pk (nth 1 (sr/searchqueryresult-hits qt))) 20)))
+                          ((res/Err _) nil)))))))
+         (chk "2,000-doc merged common-term O(C log df) scale regression returns exact top-20 fast"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let ((big-ix (seed-common-scale 1 2000 i0)))
+                   (match (sr/search-query big-ix "alpha " (sr/make-searchopts 20 nil 1) nil)
+                     ((res/Err _) nil)
+                     ((res/Ok qr)
+                      (let ((hs (sr/searchqueryresult-hits qr)))
+                        (and (fx= (len hs) 20)
+                             (fx= (sr/searchhit-pk (car hs)) 2000)
+                             (fx= (sr/searchhit-pk (nth 19 hs)) 1981))))))))))))
+
+;; Insert n tiny docs into idx with check-limit=t until n or error (for 4,096-doc delta limit & >2800 cache cap).
+(def- insert-n-fast ((i i64) (n i64) (idx sr/SearchIndex) (txt str)) -> (res/Result sr/SearchIndex sr/SearchErr)
+  (if (fx> i n)
+    (res/Ok idx)
+    (match (sr/search-put idx i (mk-doc i (dbt/DbText txt) (dbt/DbNull) (dbt/DbInt i)) t)
+      ((res/Err e) (res/Err e))
+      ((res/Ok idx1) (insert-n-fast (fx+ i 1) n idx1 txt)))))
+
+;; Build n separate 1-doc flushed segments for the 72 B/seg-range 64 KiB cache-cap test (100% tail-recursive).
+(def- build-n-segs ((i i64) (n i64) (idx sr/SearchIndex)) -> sr/SearchIndex
+  (if (fx> i n)
+    idx
+    (match (sr/search-put idx i (mk-doc i (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbInt i)) nil)
+      ((res/Err _) idx)
+      ((res/Ok idx1) (build-n-segs (fx+ i 1) n (sr/search-flush-delta idx1))))))
+
+;; Group 4: Static rank modes, 4,096-doc & 4 MiB delta limits + needs-flush-p, and COMPLETE keystroke cache
+;; hit/invalidation/64 KiB byte-cap suite (incl. equal-history tid/def-version & 950-segment 72 B/range cap).
+(def- g-rank-limits-and-cache () -> bool
+  (let ((sd-asc (mk-sdef t nil))
+        (sd-def (mk-sdef nil t))
+        (sd (mk-sdef t t)))
+    (and (chk "static rank ASC (nulls last) and default decoded-sum ASC (shorter first) match oracle"
+              (and (match (sr/search-index-new sd-asc)
+                     ((res/Err _) nil)
+                     ((res/Ok i0)
+                      (let* ((s1 (put-step (make-stepres t i0 (map)) 1
+                                           (mk-doc 1 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbInt 50))))
+                             (s2 (put-step s1 2 (mk-doc 2 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbNull))))
+                             (s3 (put-step s2 3 (mk-doc 3 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbInt 10))))
+                             (ix (sr/search-flush-delta (stepres-idx s3))))
+                        (and (stepres-ok s3) (query-matches-oracle-p ix (stepres-om s3) sd-asc "al" 10 nil)
+                             (match (sr/search-query ix "al" (sr/make-searchopts 10 nil 1) nil)
+                               ((res/Ok qr) (and (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qr))) 3)
+                                                 (fx= (sr/searchhit-pk (nth 2 (sr/searchqueryresult-hits qr))) 2)))
+                               ((res/Err _) nil))))))
+                   (match (sr/search-index-new sd-def)
+                     ((res/Err _) nil)
+                     ((res/Ok i0)
+                      (let* ((s1 (put-step (make-stepres t i0 (map)) 1
+                                           (mk-doc 1 (dbt/DbText "alpha one two three") (dbt/DbNull) (dbt/DbNull))))
+                             (s2 (put-step s1 2 (mk-doc 2 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbNull))))
+                             (ix (sr/search-flush-delta (stepres-idx s2))))
+                        (and (stepres-ok s2) (query-matches-oracle-p ix (stepres-om s2) sd-def "al" 10 nil)
+                             (match (sr/search-query ix "al" (sr/make-searchopts 10 nil 1) nil)
+                               ((res/Ok qr) (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qr))) 2))
+                               ((res/Err _) nil))))))))
+         (chk "delta 4 MiB byte limit & 4,096-doc limit enforce SearchDeltaLimit (5) & search-index-needs-flush-p"
+              (and ;; 4 MiB byte limit (1 MiB x 4 fits -> needs-flush-p=t; 5th fails SearchDeltaLimit = 5!):
+                   (match (sr/search-index-new sd)
+                     ((res/Err _) nil)
+                     ((res/Ok i0)
+                      (let ((mb1 (rep-str "aaaa " 209715 (strbuf-new 1048576))))
+                        (match (insert-n-fast 1 4 i0 mb1)
+                          ((res/Err _) nil)
+                          ((res/Ok i4)
+                           (and (not (sr/search-index-needs-flush-p i0))
+                                ;; 4 * 1048575 = 4194300 < 4194304; adding 10 bytes pushes to >= 4 MiB -> needs-flush!
+                                (match (sr/search-put i4 5 (mk-doc 5 (dbt/DbText "abcdefghij") (dbt/DbNull)
+                                                                   (dbt/DbNull)) t)
+                                  ((res/Err e) (fx= (sr/search-err-code e) 5))
+                                  ((res/Ok _) nil))
+                                (match (sr/search-put i4 5 (mk-doc 5 (dbt/DbText "abcd") (dbt/DbNull) (dbt/DbNull)) t)
+                                  ((res/Ok i4b) (sr/search-index-needs-flush-p i4b))
+                                  ((res/Err _) nil))))))))
+                   ;; 4,096-doc limit: 4,096 succeeds & sets needs-flush-p=t; 4,097 fails SearchDeltaLimit (5)!
+                   (match (sr/search-index-new sd)
+                     ((res/Err _) nil)
+                     ((res/Ok i0)
+                      (match (insert-n-fast 1 4096 i0 "tok ali")
+                        ((res/Err _) nil)
+                        ((res/Ok i4k)
+                         (and (sr/search-index-needs-flush-p i4k)
+                              (fx= (err-code (sr/search-put i4k 4097 (mk-doc 4097 (dbt/DbText "x") (dbt/DbNull)
+                                                                             (dbt/DbNull)) t)) 5)
+                              ;; Also test > 64 KiB base-candidate cache cap (4,096 * 24 = 98,304 > 65,536 -> nil!):
+                              (match (sr/search-query i4k "tok ali" (sr/make-searchopts 10 nil 1) nil)
+                                ((res/Ok qbig) (null (sr/searchqueryresult-next-cache qbig)))
+                                ((res/Err _) nil)))))))))
+         (chk "keystroke cache hit, 64 KiB string cap, & invalidation (snap/gen/mut/k/all-pref/lead/tid/ver)"
+              (match (sr/search-index-new sd)
+                ((res/Err _) nil)
+                ((res/Ok i0)
+                 (let* ((s0 (make-stepres t i0 (map)))
+                        (s1 (put-step s0 1 (mk-doc 1 (dbt/DbText "mobile alien") (dbt/DbText "fast") (dbt/DbInt 10))))
+                        (s2 (put-step s1 2 (mk-doc 2 (dbt/DbText "mobile aliendb") (dbt/DbText "fast") (dbt/DbInt 20))))
+                        (s3 (put-step s2 3 (mk-doc 3 (dbt/DbText "mobile alibi") (dbt/DbText "slow") (dbt/DbInt 30))))
+                        ;; Seg doc 4 matches "alie*" WITHOUT "mobile" -> kills dropping `has allow pk` in seg path!
+                        (s4 (put-step s3 4 (mk-doc 4 (dbt/DbText "other alienz") (dbt/DbText "fast") (dbt/DbInt 99))))
+                        (ix-seg (sr/search-flush-delta (stepres-idx s4)))
+                        ;; Delta docs: 5 matches BOTH "mobile" & "alie*", 6 matches ONLY "alie*",
+                        ;; 7 has "mobile alibi" (matches "ali" NOT "alie" -> kills dropping filter-delta-terms M13!),
+                        ;; 8 has "alpha mobile" (for all-prefix "ali mob" delta check -> kills M17!)
+                        (s5 (put-step (make-stepres t ix-seg (stepres-om s4)) 5
+                                      (mk-doc 5 (dbt/DbText "mobile alienx") (dbt/DbText "fast") (dbt/DbInt 15))))
+                        (s6 (put-step s5 6 (mk-doc 6 (dbt/DbText "other alieny") (dbt/DbText "fast") (dbt/DbInt 88))))
+                        (s7 (put-step s6 7 (mk-doc 7 (dbt/DbText "mobile alibi") (dbt/DbText "fast") (dbt/DbInt 12))))
+                        (s8 (put-step s7 8 (mk-doc 8 (dbt/DbText "alpha mobile") (dbt/DbText "fast") (dbt/DbInt 11))))
+                        (ix (stepres-idx s8))
+                        (om (stepres-om s8))
+                        (big-tok (rep-str "a" 70000 (strbuf-new 70000)))
+                        ;; Different tid / def-version index to verify cache rejects cross-table/version reuse:
+                        (sd-v2 (sr/make-searchdef 1 2 (sr/searchdef-fields sd) (sr/searchdef-rank sd)))
+                        (sd-t2 (sr/make-searchdef 2 1 (sr/searchdef-fields sd) (sr/searchdef-rank sd))))
+                   (match (sr/search-query ix "mobile ali" (sr/make-searchopts 10 nil 42) nil)
+                     ((res/Err _) nil)
+                     ((res/Ok q1)
+                      (let ((c1 (sr/searchqueryresult-next-cache q1)))
+                        (and (stepres-ok s8)
+                             (not (sr/searchqueryresult-cache-hit q1))
+                             (not (null c1))
+                             (hits-bit-eq-oracle-p (sr/searchqueryresult-hits q1)
+                                                   (oracle-query om sd "mobile ali" 10 nil))
+                             ;; Extending "mobile ali" -> "mobile alie" HITS cache, excludes seg PK 4, delta PK 6,
+                             ;; AND delta PK 7 ("mobile alibi") via narrowed delta-terms (kills M13)!
+                             (match (sr/search-query ix "mobile alie" (sr/make-searchopts 10 nil 42) c1)
+                               ((res/Err _) nil)
+                               ((res/Ok q2)
+                                (and (sr/searchqueryresult-cache-hit q2)
+                                     (fx= (len (sr/searchqueryresult-hits q2)) 3)
+                                     (hits-bit-eq-oracle-p (sr/searchqueryresult-hits q2)
+                                                           (oracle-query om sd "mobile alie" 10 nil)))))
+                             ;; All-prefix delta query "ali mob" MUST exclude PK 8 ("alpha mobile" -> kills M17)!
+                             (query-matches-oracle-p ix om sd "ali mob" 10 t)
+                             ;; Pure-delta (unflushed!) pref12 + update pruning test (kills M8, M14, M16!):
+                             (match (sr/search-index-new sd)
+                               ((res/Err _) nil)
+                               ((res/Ok id0)
+                                (let* ((u1 (put-step (make-stepres t id0 (map)) 1
+                                                     (mk-doc 1 (dbt/DbText "mobile alien") (dbt/DbNull)
+                                                             (dbt/DbInt 10))))
+                                       (u2 (put-step u1 2 (mk-doc 2 (dbt/DbText "mobile alibi") (dbt/DbNull)
+                                                                  (dbt/DbInt 20))))
+                                       (u3 (put-step u2 3 (mk-doc 3 (dbt/DbText "mobile alien extra") (dbt/DbNull)
+                                                                  (dbt/DbInt 30))))
+                                       ;; Update PK 3 dropping "alien" while "alien" remains live on PK 1!
+                                       (u4 (put-step u3 3 (mk-doc 3 (dbt/DbText "mobile extra") (dbt/DbNull)
+                                                                  (dbt/DbInt 30))))
+                                       (idu (stepres-idx u4))
+                                       (odu (stepres-om u4)))
+                                  (and (stepres-ok u4)
+                                       (query-matches-oracle-p idu odu sd "a" 10 nil)
+                                       (query-matches-oracle-p idu odu sd "al" 10 nil)
+                                       (query-matches-oracle-p idu odu sd "ali" 10 nil)
+                                       (query-matches-oracle-p idu odu sd "alie" 10 nil)
+                                       (query-matches-oracle-p idu odu sd "mobile alie" 10 nil)))))
+                             ;; 70,000-byte single token exceeds 64 KiB cache budget -> next-cache MUST be nil!
+                             (match (sr/search-query ix big-tok (sr/make-searchopts 10 nil 42) nil)
+                               ((res/Ok q70) (null (sr/searchqueryresult-next-cache q70)))
+                               ((res/Err _) nil))
+                             ;; Invalidation on snap-id, k, all-prefix, different leading token, non-extending:
+                             (match (sr/search-query ix "mobile alie" (sr/make-searchopts 10 nil 43) c1)
+                               ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                             (match (sr/search-query ix "mobile alie" (sr/make-searchopts 20 nil 42) c1)
+                               ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                             (match (sr/search-query ix "mobile alie" (sr/make-searchopts 10 t 42) c1)
+                               ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                             (match (sr/search-query ix "fast alie" (sr/make-searchopts 10 nil 42) c1)
+                               ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                             (match (sr/search-query ix "mobile alb" (sr/make-searchopts 10 nil 42) c1)
+                               ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                             ;; Invalidation on index-gen bump (flush & merge) AND mut-seq bump (put):
+                             (match (sr/search-put ix 4 (mk-doc 4 (dbt/DbText "mobile alie") (dbt/DbNull)
+                                                                (dbt/DbInt 5)) t)
+                               ((res/Err _) nil)
+                               ((res/Ok ix-put)
+                                (let ((ix-fl (sr/search-flush-delta ix-put)))
+                                  (and (match (sr/search-query ix-put "mobile alie" (sr/make-searchopts 10 nil 42) c1)
+                                         ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                                       (match (sr/search-query ix-fl "mobile alie" (sr/make-searchopts 10 nil 42) c1)
+                                         ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))
+                                       (match (sr/search-query (sr/search-merge-all ix-fl) "mobile alie"
+                                                (sr/make-searchopts 10 nil 42) c1)
+                                         ((res/Ok q) (not (sr/searchqueryresult-cache-hit q))) ((res/Err _) nil))))))
+                             ;; Equal-history (mut-seq=10, index-gen=2, snap-id=42) tid & def-version tests!
+                             ;; Each index gets 4 puts + 1 flush + 4 puts (matching ix's exact mut-seq=10, gen=2!)
+                             (match (sr/search-index-new sd-v2)
+                               ((res/Err _) nil)
+                               ((res/Ok iv0)
+                                (let* ((v1 (put-step (make-stepres t iv0 (map)) 91
+                                                     (mk-doc 91 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v2 (put-step v1 92 (mk-doc 92 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v3 (put-step v2 93 (mk-doc 93 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v4 (put-step v3 94 (mk-doc 94 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (vf (sr/search-flush-delta (stepres-idx v4)))
+                                       (v5 (put-step (make-stepres t vf (stepres-om v4)) 95
+                                                     (mk-doc 95 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v6 (put-step v5 96 (mk-doc 96 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v7 (put-step v6 97 (mk-doc 97 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (v8 (put-step v7 99 (mk-doc 99 (dbt/DbText "mobile alie") (dbt/DbNull)
+                                                                   (dbt/DbInt 1)))))
+                                  (and (stepres-ok v8)
+                                       (match (sr/search-query (stepres-idx v8) "mobile alie"
+                                                (sr/make-searchopts 10 nil 42) c1)
+                                         ((res/Ok q) (and (not (sr/searchqueryresult-cache-hit q))
+                                                          (fx= (len (sr/searchqueryresult-hits q)) 1)
+                                                          (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits q)))
+                                                               99)))
+                                         ((res/Err _) nil))))))
+                             (match (sr/search-index-new sd-t2)
+                               ((res/Err _) nil)
+                               ((res/Ok it0)
+                                (let* ((t1 (put-step (make-stepres t it0 (map)) 91
+                                                     (mk-doc 91 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t2 (put-step t1 92 (mk-doc 92 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t3 (put-step t2 93 (mk-doc 93 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t4 (put-step t3 94 (mk-doc 94 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (tf (sr/search-flush-delta (stepres-idx t4)))
+                                       (t5 (put-step (make-stepres t tf (stepres-om t4)) 95
+                                                     (mk-doc 95 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t6 (put-step t5 96 (mk-doc 96 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t7 (put-step t6 97 (mk-doc 97 (dbt/DbText "other") (dbt/DbNull) (dbt/DbNull))))
+                                       (t8 (put-step t7 99 (mk-doc 99 (dbt/DbText "mobile alie") (dbt/DbNull)
+                                                                   (dbt/DbInt 1)))))
+                                  (and (stepres-ok t8)
+                                       (match (sr/search-query (stepres-idx t8) "mobile alie"
+                                                (sr/make-searchopts 10 nil 42) c1)
+                                         ((res/Ok q) (and (not (sr/searchqueryresult-cache-hit q))
+                                                          (fx= (len (sr/searchqueryresult-hits q)) 1)
+                                                          (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits q)))
+                                                               99)))
+                                         ((res/Err _) nil))))))
+                             ;; 950 separate 1-doc segments: 950 * 72 B = 68,400 > 65,536 -> next-cache MUST be nil!
+                             ;; (Kills 48 B/seg-range undercharge where 950 * 48 = 45,600 <= 65,536!)
+                             (match (sr/search-index-new sd)
+                               ((res/Err _) nil)
+                               ((res/Ok is0)
+                                (let ((i950 (build-n-segs 1 950 is0)))
+                                  (match (sr/search-query i950 "alp" (sr/make-searchopts 10 nil 1) nil)
+                                    ((res/Ok q950) (null (sr/searchqueryresult-next-cache q950)))
+                                    ((res/Err _) nil))))))))))))))))
+
+;; Build a repeated-ASCII string of length n (for 64 KiB cache-budget boundary check).
+(def- mk-repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-repeat-a (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; Group 5: verify bit-exact parity of search-bulk-load, single-seg TAAT (1-tok & 2-tok), bounded k-ceiling, and
+;; rarer-side posting intersection (with and without deletes) against incremental search-put + search-flush-delta!
+(def- g-bulk-taat-and-isect-parity () -> bool
+  (let* ((sd (mk-sdef t t))
+         (rows (list (cons 10 (mk-doc 10 (dbt/DbText "common alpha alpine") (dbt/DbText "note") (dbt/DbInt 90)))
+                     (cons 20 (mk-doc 20 (dbt/DbText "common albatross") (dbt/DbText "bird") (dbt/DbInt 50)))
+                     (cons 30 (mk-doc 30 (dbt/DbText "common alpaca") (dbt/DbText "wool") (dbt/DbInt 70)))
+                     (cons 40 (mk-doc 40 (dbt/DbText "common altimeter") (dbt/DbText "gauge") (dbt/DbInt 80)))
+                     (cons 50 (mk-doc 50 (dbt/DbText "common alien") (dbt/DbText "fast") (dbt/DbInt 95)))
+                     (cons 60 (mk-doc 60 (dbt/DbText "common delta") (dbt/DbText "other") (dbt/DbInt 10)))
+                     (cons 70 (mk-doc 70 (dbt/DbText "common gamma") (dbt/DbText "other") (dbt/DbInt 20)))
+                     (cons 80 (mk-doc 80 (dbt/DbText "common omega") (dbt/DbText "other") (dbt/DbInt 30)))
+                     (cons 90 (mk-doc 90 (dbt/DbText "common zed zebra") (dbt/DbText "rare") (dbt/DbInt 99)))))
+         (inc0 (match (sr/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error "inc0"))))
+         (inc1 (put-step (put-step (put-step (put-step (put-step (put-step (put-step (put-step (put-step
+                                                                                                 (make-stepres t inc0 (map))
+                                                                                                 10 (cdr (car rows)))
+                                                                                               20 (cdr (car (cdr rows))))
+                                                                                     30 (cdr (car (cdr (cdr rows)))))
+                                                                           40 (cdr (car (cdr (cdr (cdr rows))))))
+                                                                 50 (cdr (car (cdr (cdr (cdr (cdr rows)))))))
+                                                       60 (cdr (car (cdr (cdr (cdr (cdr (cdr rows))))))))
+                                             70 (cdr (car (cdr (cdr (cdr (cdr (cdr (cdr rows)))))))))
+                                   80 (cdr (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr rows))))))))))
+                         90 (cdr (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr rows))))))))))))
+         (inc-flushed (sr/search-flush-delta (stepres-idx inc1))))
+    (match (sr/search-bulk-load sd rows)
+      ((res/Err _) nil)
+      ((res/Ok bulk)
+       (let* ((bulk-del (sr/search-delete bulk 20))
+              (inc-del (sr/search-delete inc-flushed 20))
+              (opts (sr/make-searchopts 5 nil 1)))
+         (and (stepres-ok inc1)
+              ;; 1. Single >=3-cp prefix TAAT + bounded k-ceiling matches parity
+              (equal (sr/search-matches bulk "alp" 2 nil) (sr/search-matches inc-flushed "alp" 2 nil))
+              (equal (sr/search-matches bulk-del "al" 3 nil) (sr/search-matches inc-del "al" 3 nil))
+              (equal (sr/search-matches bulk-del "alp" 2 nil) (sr/search-matches inc-del "alp" 2 nil))
+              ;; 2. 2-token "common_word rare_prefix" rarer-side intersection + 2-tok TAAT BM25 parity
+              (equal (sr/search-matches bulk "common zeb" 3 nil) (sr/search-matches inc-flushed "common zeb" 3 nil))
+              (equal (sr/search-matches bulk "common ze" 3 nil) (sr/search-matches inc-flushed "common ze" 3 nil))
+              (equal (sr/search-matches bulk-del "common al" 3 nil) (sr/search-matches inc-del "common al" 3 nil))
+              (match (sr/search-query bulk "alp" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qb)
+                 (match (sr/search-query inc-flushed "alp" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qi) (equal (sr/searchqueryresult-hits qb) (sr/searchqueryresult-hits qi))))))
+              (match (sr/search-query bulk "common alp" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qb2)
+                 (match (sr/search-query inc-flushed "common alp" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qi2) (equal (sr/searchqueryresult-hits qb2) (sr/searchqueryresult-hits qi2))))))
+              (match (sr/search-query bulk-del "common alp" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbd)
+                 (match (sr/search-query inc-del "common alp" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qid) (equal (sr/searchqueryresult-hits qbd) (sr/searchqueryresult-hits qid))))))
+              ;; 3. CompactSeg vs SegMat bit-exact parity on single exact, 1/2-cp srank, and 2-token `"word1 p12"` BM25!
+              (match (sr/search-query bulk "common " opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbe)
+                 (match (sr/search-query inc-flushed "common " opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qie) (equal (sr/searchqueryresult-hits qbe) (sr/searchqueryresult-hits qie))))))
+              (match (sr/search-query bulk "common al" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbp12)
+                 (match (sr/search-query inc-flushed "common al" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qip12) (equal (sr/searchqueryresult-hits qbp12) (sr/searchqueryresult-hits qip12))))))
+              (match (sr/search-query bulk-del "al" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbsr)
+                 (match (sr/search-query inc-del "al" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qisr) (equal (sr/searchqueryresult-hits qbsr) (sr/searchqueryresult-hits qisr))))))
+              ;; 4. Two-token TAAT cache-hit progression ("common alp" -> "common alpa") keeps valid has-base-pks=t
+              (match (sr/search-query bulk "common alp" opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qa1)
+                 (let ((c1 (sr/searchqueryresult-next-cache qa1)))
+                   (and (not (null c1))
+                        (match (sr/search-query bulk "common alpa" opts c1)
+                          ((res/Err _) nil)
+                          ((res/Ok qa2)
+                           (and (sr/searchqueryresult-cache-hit qa2)
+                                (fx= (len (sr/searchqueryresult-hits qa2)) 1)
+                                (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qa2))) 30))))))))
+              ;; 4. Duplicate PKs in search-bulk-load: last occurrence wins (matching sequential search-put)!
+              (let ((dup-rows (list (cons 10 (mk-doc 10 (dbt/DbText "stale oldterm") (dbt/DbNull) (dbt/DbInt 1)))
+                                    (cons 20 (mk-doc 20 (dbt/DbText "second keep") (dbt/DbNull) (dbt/DbInt 2)))
+                                    (cons 10 (mk-doc 10 (dbt/DbText "fresh newterm") (dbt/DbNull) (dbt/DbInt 5))))))
+                (match (sr/search-bulk-load sd dup-rows)
+                  ((res/Err _) nil)
+                  ((res/Ok d-idx)
+                   (and (fx= (sr/search-index-live-n d-idx) 2)
+                        (equal (sr/search-matches d-idx "stale" 5 nil) (res/Ok nil))
+                        (equal (sr/search-matches d-idx "fresh" 5 nil) (res/Ok (list 10)))
+                        (sr/search-seg-pref12-ok-p (car (sr/search-index-segs d-idx)) (sr/searchdef-rank sd))
+                        (fx= (sr/search-index-live-n (sr/search-delete d-idx 10)) 1)))))
+              ;; 5. Single-segment prefix TAAT must enforce 64 KiB SEARCH-CACHE-MAX-BYTES cap (70 KB token -> nil cache)!
+              (match (sr/search-query bulk (mk-repeat-a 70000 (strbuf-new 70000)) opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbig) (null (sr/searchqueryresult-next-cache qbig))))))))))
+
+;; Build a string repeating `"a "` `n` times using `!strbuf` (for C1 TF >= 16384 regression test).
+(def- repeat-a-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (repeat-a-loop (fx+ i 1) n (strbuf-push-str! sb "a "))))
+
+;; C1 regression: `nf=1`, doc 1 `"x"`, doc 2 `"a"` repeated 16,384 times (`fast2 -> gen` transition) + ADMF parity.
+(def- g-c1-fast2-overflow () -> bool
+  (let* ((sd1 (sr/make-searchdef 7 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 nil)))
+         (big-a (repeat-a-loop 0 16384 (strbuf-new 32768)))
+         (r1 (vec (dbt/DbInt 1) (dbt/DbText "x")))
+         (r2 (vec (dbt/DbInt 2) (dbt/DbText big-a)))
+         (r3 (vec (dbt/DbInt 3) (dbt/DbText "x a")))
+         (rows (list (cons 1 r1) (cons 2 r2) (cons 3 r3)))
+         (inc0 (match (sr/search-index-new sd1) ((res/Ok x) x) ((res/Err _) (error "c1-inc0"))))
+         (inc1 (match (sr/search-put inc0 1 r1 nil) ((res/Ok x) x) ((res/Err _) (error "c1-p1"))))
+         (inc2 (match (sr/search-put inc1 2 r2 nil) ((res/Ok x) x) ((res/Err _) (error "c1-p2"))))
+         (inc3 (sr/search-flush-delta (match (sr/search-put inc2 3 r3 nil) ((res/Ok x) x) ((res/Err _) (error "c1-p3")))))
+         (opts (sr/make-searchopts 5 nil 1)))
+    (match (sr/search-bulk-load sd1 rows)
+      ((res/Err _) nil)
+      ((res/Ok bulk)
+       (let ((sg-b (car (sr/search-index-segs bulk)))
+             (sg-i (car (sr/search-index-segs inc3))))
+         (and (equal (sr/search-matches bulk "x" 5 nil) (sr/search-matches inc3 "x" 5 nil))
+              (equal (sr/search-matches bulk "a" 5 nil) (sr/search-matches inc3 "a" 5 nil))
+              (match (sr/search-query bulk "a " opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qb)
+                 (match (sr/search-query inc3 "a " opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qi) (equal (sr/searchqueryresult-hits qb) (sr/searchqueryresult-hits qi))))))
+              (match (sr/search-query bulk "x " opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qb)
+                 (match (sr/search-query inc3 "x " opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok qi) (equal (sr/searchqueryresult-hits qb) (sr/searchqueryresult-hits qi))))))
+              (match (sseg/search-seg-encode sd1 sg-b)
+                ((res/Err _) nil)
+                ((res/Ok raw-b)
+                 (match (sseg/search-seg-encode sd1 sg-i)
+                   ((res/Err _) nil)
+                   ((res/Ok raw-i)
+                    (and (equal raw-b raw-i)
+                         (res/ok-p (sseg/search-seg-open raw-b)))))))))))))
+
+;; L2 regression: `nf=3`, negative PKs, unsorted & duplicate PKs parity between `search-bulk-load` and incremental.
+(def- g-nf3-neg-pk-parity () -> bool
+  (let* ((sd3 (sr/make-searchdef 9 1
+                (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.5) (sr/make-fieldspec 3 1.0))
+                (sr/make-staticrankspec t 4 t)))
+         (r-a (vec (dbt/DbInt -50) (dbt/DbText "alpha delta") (dbt/DbText "common") (dbt/DbText "note") (dbt/DbInt 30)))
+         (r-b (vec (dbt/DbInt 10) (dbt/DbText "alpha stale") (dbt/DbText "old") (dbt/DbText "drop") (dbt/DbInt 10)))
+         (r-c (vec (dbt/DbInt -10) (dbt/DbText "alpine beta") (dbt/DbText "common") (dbt/DbText "extra") (dbt/DbInt 90)))
+         (r-d (vec (dbt/DbInt 10) (dbt/DbText "alpha fresh") (dbt/DbText "common") (dbt/DbText "keep") (dbt/DbInt 50)))
+         (rows (list (cons 10 r-b) (cons -10 r-c) (cons -50 r-a) (cons 10 r-d)))
+         (inc0 (match (sr/search-index-new sd3) ((res/Ok x) x) ((res/Err _) (error "nf3-inc0"))))
+         (inc1 (match (sr/search-put inc0 10 r-b nil) ((res/Ok x) x) ((res/Err _) (error "nf3-p1"))))
+         (inc2 (match (sr/search-put inc1 -10 r-c nil) ((res/Ok x) x) ((res/Err _) (error "nf3-p2"))))
+         (inc3 (match (sr/search-put inc2 -50 r-a nil) ((res/Ok x) x) ((res/Err _) (error "nf3-p3"))))
+         (inc4 (sr/search-flush-delta (match (sr/search-put inc3 10 r-d nil) ((res/Ok x) x) ((res/Err _) (error "nf3-p4")))))
+         (opts (sr/make-searchopts 5 nil 1)))
+    (match (sr/search-bulk-load sd3 rows)
+      ((res/Err _) nil)
+      ((res/Ok bulk)
+       (and (equal (sr/search-matches bulk "alp" 5 nil) (sr/search-matches inc4 "alp" 5 nil))
+            (equal (sr/search-matches bulk "stale" 5 nil) (res/Ok nil))
+            (match (sr/search-query bulk "common alp" opts nil)
+              ((res/Err _) nil)
+              ((res/Ok qb)
+               (match (sr/search-query inc4 "common alp" opts nil)
+                 ((res/Err _) nil)
+                 ((res/Ok qi) (equal (sr/searchqueryresult-hits qb) (sr/searchqueryresult-hits qi)))))))))))
+
+;; Generate `n` deterministic rows for 10k-doc H1/M4 post-put + merge test (100% tail-recursive).
+(def- mk-10k-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
+    -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx> i n)
+    (reverse acc)
+    (let* ((t1 (cond ((fx= (fxmod i 10) 0) "common alpha note")
+                     ((fx= (fxmod i 5) 0) "common alpine memo")
+                     (t "common filler word")))
+           (t2 (if (fx= (fxmod i 25) 0) "special zebra" "body text"))
+           (row (mk-doc i (dbt/DbText t1) (dbt/DbText t2) (dbt/DbInt (fxmod (fx* i 37) 1000)))))
+      (mk-10k-rows (fx+ i 1) n (cons (cons i row) acc)))))
+
+;; H1 + M4 regression: 10,000-doc `search-bulk-load` -> `search-put` (O(doc_terms) delete + non-empty delta) ->
+;; 1/2/3-tok & `all-prefix=t` queries -> `search-merge-all` parity (zero O(N²) materialization!).
+(def- g-h1-10k-put-and-merge () -> bool
+  (let* ((sd (mk-sdef t t))
+         (rows (mk-10k-rows 1 10000 nil))
+         (opts (sr/make-searchopts 10 nil 1))
+         (opts-ap (sr/make-searchopts 10 t 1)))
+    (match (sr/search-bulk-load sd rows)
+      ((res/Err _) nil)
+      ((res/Ok idx0)
+       (let* ((upd-row (mk-doc 50 (dbt/DbText "common alpha note") (dbt/DbText "special zebra") (dbt/DbInt 9999)))
+              (new-row (mk-doc 10001 (dbt/DbText "common alpha note") (dbt/DbText "special zebra") (dbt/DbInt 9998))))
+         (match (sr/search-put idx0 50 upd-row t)
+           ((res/Err _) nil)
+           ((res/Ok idx1)
+            (match (sr/search-put idx1 10001 new-row t)
+              ((res/Err _) nil)
+              ((res/Ok idx2)
+               (let* ((flushed (sr/search-flush-delta idx2))
+                      (merged (sr/search-merge-all flushed)))
+                 (and (fx= (sr/search-index-live-n idx2) 10001)
+                      (fx= (sr/search-index-live-n merged) 10001)
+                      (fx= (sr/search-index-seg-count merged) 1)
+                      (equal (sr/search-matches idx2 "common alpha note" 10 nil)
+                             (sr/search-matches merged "common alpha note" 10 nil))
+                      (equal (sr/search-matches idx2 "com alp" 10 t)
+                             (sr/search-matches merged "com alp" 10 t))
+                      (match (sr/search-query idx2 "al" opts nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query merged "al" opts nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))
+                      (match (sr/search-query idx2 "common alpha note" opts nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query merged "common alpha note" opts nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))
+                      (match (sr/search-query idx2 "com alp" opts-ap nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query merged "com alp" opts-ap nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2)))))))))))))))))
+
+;; Group 9: `search-bulk-load-stream` parity with `search-bulk-load` + delete on zero-dttids CompactSeg.
+(def- g-stream-bulk-and-lazy-dttids () -> bool
+  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0))
+               (sr/make-staticrankspec t 3 t)))
+         (r0 (vec (dbt/DbInt 10) (dbt/DbText "alpha beta") (dbt/DbText "gamma common") (dbt/DbInt 100)))
+         (r1 (vec (dbt/DbInt 20) (dbt/DbText "beta delta") (dbt/DbText "common alpha") (dbt/DbInt 200)))
+         (r2 (vec (dbt/DbInt 30) (dbt/DbText "epsilon") (dbt/DbText "common gamma") (dbt/DbInt 150)))
+         (batch (list (cons 10 r0) (cons 20 r1) (cons 30 r2)))
+         (opts (sr/make-searchopts 10 nil 1)))
+    (match (sr/search-bulk-load sd batch)
+      ((res/Err _) nil)
+      ((res/Ok idx-b)
+       (match (sr/search-bulk-load-stream sd 3 0
+                (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                  (cond
+                    ((fx= ord 0) (cons (fx+ st 1) (cons 10 r0)))
+                    ((fx= ord 1) (cons (fx+ st 1) (cons 20 r1)))
+                    (t (cons (fx+ st 1) (cons 30 r2))))))
+         ((res/Err _) nil)
+         ((res/Ok idx-s)
+          (let* ((del-b (sr/search-delete idx-b 20))
+                 (del-s (sr/search-delete idx-s 20)))
+            (and (equal (sr/search-matches idx-b "al" 10 nil) (sr/search-matches idx-s "al" 10 nil))
+                 (equal (sr/search-matches idx-b "common" 10 nil) (sr/search-matches idx-s "common" 10 nil))
+                 (equal (sr/search-matches del-b "beta" 10 nil) (sr/search-matches del-s "beta" 10 nil))
+                 (fx= (sr/search-index-live-n del-s) 2)
+                 (match (sr/search-query idx-b "alpha" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok q1)
+                    (match (sr/search-query idx-s "alpha" opts nil)
+                      ((res/Err _) nil)
+                      ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))))))))))
+
+;; Repeat string s n times using strbuf (100% tail-recursive).
+(def- repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Group 10: `search-bulk-load-stream` parity vs `search-bulk-load` on (a) nf=3, (b) tf=16384, (c) duplicate PKs.
+(def- g-stream-parity-edge-cases () -> bool
+  (let* ((opts (sr/make-searchopts 10 nil 1))
+         ;; (a) 3-field SearchDef (nf=3):
+         (sd3 (sr/make-searchdef 1 1
+                (vec (sr/make-fieldspec 1 3.0) (sr/make-fieldspec 2 2.0) (sr/make-fieldspec 3 1.0))
+                (sr/make-staticrankspec t 4 t)))
+         (d0 (vec (dbt/DbInt 10) (dbt/DbText "alpha") (dbt/DbText "beta") (dbt/DbText "gamma common") (dbt/DbInt 100)))
+         (d1 (vec (dbt/DbInt 20) (dbt/DbText "gamma") (dbt/DbText "alpha") (dbt/DbText "delta common") (dbt/DbInt 200)))
+         (d2 (vec (dbt/DbInt 30) (dbt/DbText "delta") (dbt/DbText "gamma") (dbt/DbText "alpha common") (dbt/DbInt 150)))
+         (b3 (list (cons 10 d0) (cons 20 d1) (cons 30 d2)))
+         (nf3-ok
+           (match (sr/search-bulk-load sd3 b3)
+             ((res/Err _) nil)
+             ((res/Ok ib)
+              (match (sr/search-bulk-load-stream sd3 3 0
+                       (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                         (cond
+                           ((fx= ord 0) (cons (fx+ st 1) (cons 10 d0)))
+                           ((fx= ord 1) (cons (fx+ st 1) (cons 20 d1)))
+                           (t (cons (fx+ st 1) (cons 30 d2))))))
+                ((res/Err _) nil)
+                ((res/Ok is)
+                 (and (equal (sr/search-matches ib "gamma" 10 nil) (sr/search-matches is "gamma" 10 nil))
+                      (match (sr/search-query ib "gamma" opts nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query is "gamma" opts nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))))))))
+         ;; (b) tf=16384 single-term overflow doc:
+         (sd1 (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 nil)))
+         (big-txt (repeat-str-loop "a " 16384 (strbuf-new 32768)))
+         (t0 (vec (dbt/DbInt 1) (dbt/DbText big-txt)))
+         (t1 (vec (dbt/DbInt 2) (dbt/DbText "a b")))
+         (btf (list (cons 1 t0) (cons 2 t1)))
+         (tf-ok
+           (match (sr/search-bulk-load sd1 btf)
+             ((res/Err _) nil)
+             ((res/Ok ib)
+              (match (sr/search-bulk-load-stream sd1 2 0
+                       (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                         (if (fx= ord 0) (cons (fx+ st 1) (cons 1 t0)) (cons (fx+ st 1) (cons 2 t1)))))
+                ((res/Err _) nil)
+                ((res/Ok is)
+                 (and (equal (sr/search-matches ib "a" 10 nil) (sr/search-matches is "a" 10 nil))
+                      (match (sr/search-query ib "a " opts nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query is "a " opts nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))))))))
+         ;; (c) duplicate PKs 10(old), 20(old), 20(new) -> last-PK-wins parity:
+         (sd2 (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0))
+                (sr/make-staticrankspec t 3 t)))
+         (p0 (vec (dbt/DbInt 10) (dbt/DbText "oldten") (dbt/DbText "keep") (dbt/DbInt 10)))
+         (p1 (vec (dbt/DbInt 20) (dbt/DbText "staleword") (dbt/DbText "old") (dbt/DbInt 20)))
+         (p2 (vec (dbt/DbInt 20) (dbt/DbText "freshword") (dbt/DbText "keep") (dbt/DbInt 99)))
+         (bdup (list (cons 10 p0) (cons 20 p1) (cons 20 p2)))
+         (dup-ok
+           (match (sr/search-bulk-load sd2 bdup)
+             ((res/Err _) nil)
+             ((res/Ok ib)
+              (match (sr/search-bulk-load-stream sd2 3 0
+                       (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                         (cond
+                           ((fx= ord 0) (cons (fx+ st 1) (cons 10 p0)))
+                           ((fx= ord 1) (cons (fx+ st 1) (cons 20 p1)))
+                           (t (cons (fx+ st 1) (cons 20 p2))))))
+                ((res/Err _) nil)
+                ((res/Ok is)
+                 (and (fx= (sr/search-index-live-n ib) 2)
+                      (fx= (sr/search-index-live-n is) 2)
+                      (match (sr/search-matches is "staleword" 10 nil) ((res/Ok xs) (null xs)) (_ nil))
+                      (equal (sr/search-matches ib "freshword" 10 nil) (sr/search-matches is "freshword" 10 nil))
+                      (equal (sr/search-matches ib "keep" 10 nil) (sr/search-matches is "keep" 10 nil))
+                      (match (sr/search-query ib "keep" opts nil)
+                        ((res/Err _) nil)
+                        ((res/Ok q1)
+                         (match (sr/search-query is "keep" opts nil)
+                           ((res/Err _) nil)
+                           ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2)))))))))))))
+    (and nf3-ok tf-ok dup-ok)))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-validation-bm25-unicode)) 1)
+    ((not (g-prefixes-and-matches)) 2)
+    ((not (g-lifecycle-segments-merge)) 3)
+    ((not (g-rank-limits-and-cache)) 4)
+    ((not (g-bulk-taat-and-isect-parity)) 5)
+    ((not (g-c1-fast2-overflow)) 6)
+    ((not (g-nf3-neg-pk-parity)) 7)
+    ((not (g-h1-10k-put-and-merge)) 8)
+    ((not (g-stream-bulk-and-lazy-dttids)) 9)
+    ((not (g-stream-parity-edge-cases)) 10)
+    (t 0)))

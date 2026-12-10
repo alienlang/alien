@@ -1,0 +1,54 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 live: the compiler validates every `__xa_tgen_meta` record a sibling interface hands it before the
+;; template may join Pass B (`xa-tgx-valid-meta-p`, mirroring the linker's `xal-tgen-valid-p`). A well-formed record
+;; is accepted; a record whose header names another function, whose header carries no trait constraint, whose link
+;; list reaches into another module, links a private top-level function, carries an undefined capability bit or a
+;; stub of the wrong arity, takes a reserved `__xat_` name, lacks its free-reference list or has no body is refused
+;; as a malformed interface item.
+
+;; A template record with the given name, header, body and link list (and an empty free-reference list), as an
+;; `(xif-meta ...)` items file.
+(def- t14-items ((nm str) (hdr str) (links str)) -> str
+  (cat "((xif-meta (__xa_tgen_meta \"" (cat nm (cat "\" t (defun " (cat hdr (cat " ((xs (list a))) -> i64 (m/count xs 0)) " (cat links " ())))\n")))))))
+
+;; The well-formed link list: `m/count`, arity 2, no masks, private, with its signature stub.
+(def- t14-link-ok () -> str
+  "((\"m/count\" 2 0 0 nil (defun (m/count a) ((xs (list a)) (n i64)) -> i64 nil)))")
+
+;; Runs interface phase 2 of a trivial unit with one items file, returning stdout + stderr.
+(def- t14-iface ((dir str) (tag str) (items str)) -> str (!io !fs !exec)
+  (let* ((src (cat dir "/u.aln"))
+         (itm (cat dir (cat "/" (cat tag ".itm"))))
+         (_w (write-file itm items))
+         (r (sys-exec (list "./build/alien-compiler" "--call" "xa-xao-iface-with" "--aln-file-arg" src "--aln-file-arg" itm "--raw") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; One verdict per record: accepted for the well-formed one, refused as malformed for every forged one.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t14_malformed_" (str (sys-time-ns))))
+         (_md (sys-exec (list "/bin/mkdir" "-m" "700" "-p" dir) ""))
+         (_ws (write-file (cat dir "/u.aln") "(def f ((x i64)) -> i64 x)\n"))
+         (bad "Malformed XAO interface meta item")
+         (ok (t14-iface dir "ok" (t14-items "m/sort" "(m/sort (a m/ord))" (t14-link-ok))))
+         (b1 (t14-iface dir "b1" (t14-items "m/other" "(m/sort (a m/ord))" (t14-link-ok))))
+         (b2 (t14-iface dir "b2" (t14-items "m/sort" "(m/sort a)" (t14-link-ok))))
+         (b3 (t14-iface dir "b3" (t14-items "m/sort" "(m/sort (a m/ord))"
+                                   "((\"q/count\" 2 0 0 nil (defun (q/count a) ((xs (list a)) (n i64)) nil)))")))
+         (b4 (t14-iface dir "b4" (t14-items "sort" "(sort (a ord))" "((\"cnt\" 2 0 0 nil (defun cnt (xs n) nil)))")))
+         (b5 (t14-iface dir "b5" (t14-items "m/sort" "(m/sort (a m/ord))"
+                                   "((\"m/count\" 2 0 1024 nil (defun (m/count a) ((xs (list a)) (n i64)) nil)))")))
+         (b6 (t14-iface dir "b6" (t14-items "m/sort" "(m/sort (a m/ord))"
+                                   "((\"m/count\" 3 0 0 nil (defun (m/count a) ((xs (list a)) (n i64)) nil)))")))
+         (b7 (t14-iface dir "b7" (t14-items "m/s__xat_i64" "(m/s__xat_i64 (a m/ord))" "()")))
+         (b8 (t14-iface dir "b8" (cat "((xif-meta (__xa_tgen_meta \"m/sort\" t (defun (m/sort (a m/ord)) ((xs (list a))) -> i64 1) "
+                                   (cat (t14-link-ok) ")))\n"))))
+         (b9 (t14-iface dir "b9" (cat "((xif-meta (__xa_tgen_meta \"m/sort\" t (defun (m/sort (a m/ord)) ((xs (list a))) -> i64) "
+                                   (cat (t14-link-ok) " ())))\n"))))
+         (res (list (t14-has ok "XIF1") (t14-has b1 bad) (t14-has b2 bad) (t14-has b3 bad) (t14-has b4 bad)
+                    (t14-has b5 bad) (t14-has b6 bad) (t14-has b7 bad) (t14-has b8 bad) (t14-has b9 bad)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

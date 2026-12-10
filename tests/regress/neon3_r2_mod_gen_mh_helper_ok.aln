@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Generic private flowing module macro helpers and their __xa_mh_ copies are stripped and pruned cleanly.
+(module m
+  (export use-m)
+  (def- (mk a) ((x a)) -> any `(list ,x))
+  (defmacro use-m (y) (mk y)))
+(import m)
+(def main () (m/use-m 7))

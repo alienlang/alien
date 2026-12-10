@@ -1,0 +1,2899 @@
+;;; xa_verify_t15.aln -- Wave-T15 type-feature support for alien-verify.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): multi-parameter traits, associated types and typed structural record maps.
+;;; Records are modelled by a sound struct encoding (one synthesized struct per canonical closed record shape, an
+;;; explicit presence flag per optional key) and Wave-T15 traits by a monomorphizing desugar into plain defs, so
+;;; the existing kernel verifies every instance; anything outside the modelled subset fails closed.
+
+;;; ============================================================================
+;;; Shared helpers
+;;; ============================================================================
+
+;; Case-folded name test, the reader's symbol identity.
+(def- xan-t15-is (x (name str)) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) name)))
+
+;; Keyword symbol (`:host`, `:where`, `:type`, `:opt`).
+(def xan-t15-kw-p (x) -> bool
+  (and (symbolp x) (not (null x)) (let ((s (str x))) (and (fx> (len s) 0) (fx= (at s 0) 58)))))
+
+;; Declared names may never start with a space (design 4.3): the checker's record encoding reserves them.
+(def xan-t15-space-sym-p (x) -> bool
+  (and (symbolp x) (not (null x)) (let ((s (str x))) (and (fx> (len s) 0) (fx= (at s 0) 32)))))
+
+;; The reserved-name diagnostic of design 4.3.
+(def- xan-t15-space-err (x)
+  (cons nil (cat "Type error: type name |" (str x) "| is reserved: names may not start with a space")))
+
+;; Prefix of every synthesized record struct; user source may never spell it.
+(def xan-t15-rec-pfx () "__xan_rec_")
+
+;; Hex digit of a nibble.
+(def- xan-t15-hexd ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
+
+;; FNV-1a-32 of a string, over its bytes.
+(def- xan-t15-fnv-loop ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s))
+    h
+    (xan-t15-fnv-loop s (fx+ i 1) (fxand (fx* (fxxor h (at s i)) 16777619) 4294967295))))
+
+;; Eight lowercase hex digits of FNV-1a-32 (the design's content-derived record name).
+(def xan-t15-fnv32-hex ((s str)) -> str
+  (xan-t15-hex8 (xan-t15-fnv-loop s 0 2166136261) 7 ""))
+
+;; Format the low 32 bits of `h` as eight hex digits.
+(def- xan-t15-hex8 ((h i64) (i i64) (acc str)) -> str
+  (if (fx< i 0) acc (xan-t15-hex8 (fxshr h 4) (fx- i 1) (cat (xan-t15-hexd (fxand h 15)) acc))))
+
+;; Shallow walk: does any subterm satisfy a symbol predicate keyed by name? Quoted data is skipped.
+(def- xan-t15-find-sym (stk (needle str))
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk))
+     (if (eq (car (car stk)) 'quote)
+       (xan-t15-find-sym (cdr stk) needle)
+       (xan-t15-find-sym (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) needle)))
+    ((and (symbolp (car stk)) (not (null (car stk))) (xan-str-contains-p (string-downcase (str (car stk))) needle))
+     (car stk))
+    (t (xan-t15-find-sym (cdr stk) needle))))
+
+;;; ============================================================================
+;;; Feature B: structural records -> struct encoding
+;;; ============================================================================
+
+;; Recognize a `(record ...)` / `(!record ...)` type form.
+(def xan-t15-rec-form-p (x) -> bool
+  (and (pairp x) (xan-proper-list-p x) (or (xan-t15-is (car x) "record") (xan-t15-is (car x) "!record"))))
+
+;; Most record types one annotation may nest (design 4.1).
+(def- xan-t15-rec-depth-cap () 16)
+
+;; Record context: #(ralias reg canon refs aliases defs) where `ralias` maps a record alias to its struct name,
+;; `reg` a struct name to its record info, `canon` a canonical text to its struct name, `refs` a refined alias to
+;; `(base binder preds)`, `aliases` every plain alias to its body and `defs` the names the program defines.
+(def- xan-t15-rctx (ralias reg canon refs aliases defs) (vec ralias reg canon refs aliases defs))
+
+;; Record info: #(sname closed fields) with fields `#(key-lc req type idx nullable preds)` sorted by key.
+(def- xan-t15-rinfo (sname closed fields) (vec sname closed fields))
+
+;; Value-field name of record field `idx`.
+(def- xan-t15-kfield ((idx i64)) -> str (cat "k" (str idx)))
+
+;; Presence-flag field name of optional record field `idx`.
+(def- xan-t15-hfield ((idx i64)) -> str (cat "h" (str idx)))
+
+;; Accessor or updater symbol of a synthesized record struct.
+(def xan-t15-rec-op ((sname str) (op str)) (sym (cat (string-downcase sname) "-" op)))
+
+;; Refinement shape of a type: `(Base binder pred ...)` with a symbol binder, returned as `(base binder preds)`.
+(def- xan-t15-refine-shape (ty)
+  (if (and (pairp ty) (xan-proper-list-p ty) (fx>= (xan-proper-list-len ty) 3)
+           (symbolp (car ty)) (xan-name-sym-p (cadr ty)) (not (xan-t15-kw-p (cadr ty)))
+           (pairp (nth 2 ty)))
+    (list (car ty) (cadr ty) (cddr ty))
+    nil))
+
+;; Resolve a field type to `(base preds)` through refined aliases (chains included, depth-capped); preds are
+;; already instantiated over the binder symbol `p` returned alongside: `(base binder preds)`.
+(def- xan-t15-field-refine (ty refs aliases (depth i64))
+  (cond
+    ((fx> depth 32) nil)
+    ((and (symbolp ty) (not (null ty)) (has aliases (string-downcase (str ty))))
+     (let ((r (xan-t18-rec-follow-refine ty aliases 0)))
+       (if (null r) nil (xan-t15-refine-merge r refs aliases depth))))
+    (t (let ((r (xan-t15-refine-shape ty)))
+         (if (null r) nil (xan-t15-refine-merge r refs aliases depth))))))
+
+;; Combine one refinement layer with the layers of its base alias, renaming the base's binder to ours.
+(def- xan-t15-refine-merge (r refs aliases (depth i64))
+  (let ((inner (xan-t15-field-refine (car r) refs aliases (fx+ depth 1))))
+    (if (null inner)
+      r
+      (list (car inner) (cadr r)
+            (xan-append-fast (xan-t15-subst-sym-list (nth 2 inner) (cadr inner) (cadr r)) (nth 2 r))))))
+
+;; Substitute a symbol by a term in every form of a list (quoted data untouched).
+(def xan-t15-subst-sym-list (xs from to)
+  (if (not (pairp xs)) xs (cons (xan-t15-subst-sym (car xs) from to) (xan-t15-subst-sym-list (cdr xs) from to))))
+
+;; Substitute a symbol by a term in one form (quoted data untouched).
+(def xan-t15-subst-sym (e from to)
+  (cond
+    ((and (symbolp e) (eq e from)) to)
+    ((not (pairp e)) e)
+    ((eq (car e) 'quote) e)
+    (t (cons (xan-t15-subst-sym (car e) from to) (xan-t15-subst-sym-list (cdr e) from to)))))
+
+;; True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+;; symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
+(def- xan-t15-nested-rec-p (ty rc (top bool) (depth i64)) -> bool
+  (cond
+    ((fx> depth 64) t)
+    ((xan-t15-rec-form-p ty) (not top))
+    ((and (symbolp ty) (not (null ty)))
+     (let ((s (string-downcase (str ty))))
+       (or (and (not top) (has (at rc 0) s))
+           (and (not top) (string-eq-at s 0 (xan-t15-rec-pfx))))))
+    ((and (pairp ty) (eq (car ty) 'quote)) nil)
+    ((and (pairp ty) (xan-proper-list-p ty)) (xan-t15-nested-rec-list-p (cdr ty) rc depth))
+    (t nil)))
+
+;; xan-t15-nested-rec-p over the arguments of a container type.
+(def- xan-t15-nested-rec-list-p (xs rc (depth i64)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xan-t15-nested-rec-p (car xs) rc nil (fx+ depth 1)) t)
+    (t (xan-t15-nested-rec-list-p (cdr xs) rc depth))))
+
+;; Wave-T12 features below a container inside a record field (refined aliases, singleton unions, length variables)
+;; are beyond the direct-field boundary of design 4.7 and fail closed.
+(def- xan-t15-nested-t12-p (ty aliases (top bool) (depth i64)) -> bool
+  (cond
+    ((fx> depth 64) t)
+    ((and (symbolp ty) (not (null ty)))
+     (and (not top) (not (null (xan-t18-rec-follow-refine ty aliases 0)))))
+    ((not (and (pairp ty) (xan-proper-list-p ty))) nil)
+    ((eq (car ty) 'quote) (not top))
+    ((and (not top) (not (null (xan-t15-refine-shape ty)))) t)
+    ((and (xan-t15-is (car ty) "vec") (fx= (xan-proper-list-len ty) 3) (symbolp (nth 2 ty))) t)
+    ((xan-t15-is (car ty) "or")
+     (xan-t15-nested-t12-list-p (cdr ty) aliases top depth))
+    (t (xan-t15-nested-t12-list-p (cdr ty) aliases nil depth))))
+
+;; xan-t15-nested-t12-p over a list of type arguments.
+(def- xan-t15-nested-t12-list-p (xs aliases (top bool) (depth i64)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xan-t15-nested-t12-p (car xs) aliases top (fx+ depth 1)) t)
+    (t (xan-t15-nested-t12-list-p (cdr xs) aliases top depth))))
+
+;; Parse the fields of a record form into `#(key-lc req raw-type)` triples plus the openness flag, or an error.
+(def- xan-t15-parse-fields (fs (seen (map str bool)) acc)
+  (cond
+    ((null fs) (cons t (cons t (reverse acc))))
+    ((xan-t15-is (car fs) "&open")
+     (cond
+       ((null (cdr fs)) (cons t (cons nil (reverse acc))))
+       ((and (pairp (cdr fs)) (null (cddr fs)) (symbolp (cadr fs)) (not (xan-t15-kw-p (cadr fs))))
+        (cons nil (cat "Unmodelled record operation: row variable " (str (cadr fs)))))
+       (t (cons nil "Type error: &open must end a record type"))))
+    (t
+     (let ((f (car fs)))
+       (cond
+         ((not (and (pairp f) (xan-proper-list-p f)))
+          (cons nil (cat "Type error: malformed record field " (format-sexp f) ", expected (:key T) or (:key :opt T)")))
+         ((not (xan-t15-kw-p (car f)))
+          (cons nil (cat "Type error: record key must be a keyword symbol, got " (format-sexp (car f)))))
+         ((not (or (and (fx= (xan-proper-list-len f) 2) (not (xan-t15-kw-p (cadr f))))
+                   (and (fx= (xan-proper-list-len f) 3) (xan-t15-is (cadr f) ":opt") (not (xan-t15-kw-p (nth 2 f))))))
+          (cons nil (cat "Type error: malformed record field " (format-sexp f) ", expected (:key T) or (:key :opt T)")))
+         ((has seen (string-downcase (str (car f))))
+          (cons nil (cat "Type error: duplicate record key " (string-downcase (str (car f))))))
+         (t
+          (xan-t15-parse-fields (cdr fs) (put seen (string-downcase (str (car f))) t)
+            (cons (vec (string-downcase (str (car f))) (fx= (xan-proper-list-len f) 2)
+                       (if (fx= (xan-proper-list-len f) 2) (cadr f) (nth 2 f)))
+                  acc))))))))
+
+;; Insert one parsed field into a key-sorted list.
+(def- xan-t15-ins-field (f xs)
+  (cond
+    ((null xs) (list f))
+    ((xan-t15-str-lt (at f 0) (at (car xs) 0) 0) (cons f xs))
+    (t (cons (car xs) (xan-t15-ins-field f (cdr xs))))))
+
+;; Bytewise string order (shorter prefix first), the canonical key order.
+(def xan-t15-str-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xan-t15-str-lt a b (fx+ i 1)))))
+
+;; Sort parsed fields by key.
+(def- xan-t15-sort-fields (xs acc)
+  (if (null xs) acc (xan-t15-sort-fields (cdr xs) (xan-t15-ins-field (car xs) acc))))
+
+;; True when a type admits nil, so an optional key of that type needs its presence flag to tell absent from nil.
+(def- xan-t15-nullable-p (ty) -> bool
+  (or (null ty) (xan-t15-is ty "any") (xan-t15-is ty "nil")
+      (and (pairp ty) (or (xan-t15-is (car ty) "?")
+                          (and (xan-t15-is (car ty) "or") (not (null (member 'nil (cdr ty)))))))))
+
+;; Canonicalize a record form, registering it (and every record nested in a field) in the context. Returns
+;; `(vec ok sname-or-error rc)`.
+(def xan-t15-canon-rec (r rc (depth i64))
+  (if (fx> depth (xan-t15-rec-depth-cap))
+    (vec nil "Type error: record type nests deeper than 16 levels" rc)
+    (let ((pf (xan-t15-parse-fields (cdr r) (map) nil)))
+      (if (null (car pf))
+        (vec nil (cdr pf) rc)
+        (let ((fr (xan-t15-canon-fields (xan-t15-sort-fields (cdr (cdr pf)) nil) rc depth 0 nil)))
+          (if (null (at fr 0))
+            fr
+            (xan-t15-register (car (cdr pf)) (at fr 1) (at fr 2))))))))
+
+;; True when a canonical field type names a registered record shape any of whose fields (recursively) is refined.
+(def xan-t15-refined-rec-p (ty rc) -> bool
+  (let ((ri (if (and (symbolp ty) (not (null ty))) (get-or (at rc 1) (string-downcase (str ty)) nil) nil)))
+    (and (not (null ri)) (xan-t15-refined-fields-p (at ri 2) rc))))
+
+;; True when some field carries refinement predicates or is itself a refined nested record.
+(def- xan-t15-refined-fields-p (fs rc) -> bool
+  (cond ((null fs) nil)
+        ((not (null (at (car fs) 5))) t)
+        ((xan-t15-refined-rec-p (at (car fs) 2) rc) t)
+        (t (xan-t15-refined-fields-p (cdr fs) rc))))
+
+;; Canonicalize each sorted field: nested records become their struct names, refined field types are reduced to
+;; their base with the predicates kept, and fail-closed shapes are rejected. Returns `(vec ok fields-or-err rc)`.
+(def- xan-t15-canon-fields (fs rc (depth i64) (idx i64) acc)
+  (if (null fs)
+    (vec t (reverse acc) rc)
+    (let* ((f (car fs))
+           (raw (at f 2))
+           (aliases (at rc 4))
+           (rr (xan-t15-canon-ftype raw rc depth)))
+      (cond
+        ((null (at rr 0)) rr)
+        ((xan-t15-nested-rec-p (at rr 1) (at rr 2) t 0)
+         (vec nil (cat "Unmodelled record operation: record nested inside a container in field " (at f 0)) rc))
+        ((xan-t15-nested-t12-p raw aliases t 0)
+         (vec nil (cat "Unmodelled record operation: Wave-T12 type nested inside record field " (at f 0)) rc))
+        ((xan-t15-refined-rec-p (at rr 1) (at rr 2))
+         (vec nil (cat "Unmodelled record operation: record with refined fields nested in record field " (at f 0)) rc))
+        (t
+         (let* ((ref (xan-t15-field-refine raw (at rc 3) aliases 0))
+                (ty (if (null ref) (at rr 1) (car ref)))
+                (preds (if (null ref) nil (xan-t15-subst-sym-list (nth 2 ref) (cadr ref) '__xan_fld))))
+           (xan-t15-canon-fields (cdr fs) (at rr 2) depth (fx+ idx 1)
+             (cons (vec (at f 0) (at f 1) ty idx (xan-t15-nullable-p ty) preds) acc))))))))
+
+;; Canonicalize one field type: a direct record form or record alias becomes its struct name.
+(def- xan-t15-canon-ftype (raw rc (depth i64))
+  (cond
+    ((xan-t15-rec-form-p raw) (xan-t15-canon-rec raw rc (fx+ depth 1)))
+    ((and (symbolp raw) (not (null raw)) (has (at rc 0) (string-downcase (str raw))))
+     (vec t (sym (get (at rc 0) (string-downcase (str raw)))) rc))
+    ((and (pairp raw) (xan-proper-list-p raw) (xan-t15-find-rec-form (list raw)))
+     (vec nil "Unmodelled record operation: record nested inside a container" rc))
+    (t (vec t raw rc))))
+
+;; True when a record form occurs anywhere inside a type.
+(def- xan-t15-find-rec-form (stk) -> bool
+  (cond
+    ((null stk) nil)
+    ((xan-t15-rec-form-p (car stk)) t)
+    ((pairp (car stk)) (xan-t15-find-rec-form (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    (t (xan-t15-find-rec-form (cdr stk)))))
+
+;; Canonical text of a canonicalized field list (keys sorted, base types, refinement predicates included).
+(def- xan-t15-canon-text ((closed bool) fs) -> str
+  (format-sexp (cons 'record (xan-t15-canon-text-fields fs (if closed nil (list '&open))))))
+
+;; Field part of xan-t15-canon-text.
+(def- xan-t15-canon-text-fields (fs tail)
+  (if (null fs)
+    tail
+    (let ((f (car fs)))
+      (cons (list (sym (at f 0)) (if (at f 1) ':req ':opt) (at f 2) (at f 5))
+            (xan-t15-canon-text-fields (cdr fs) tail)))))
+
+;; Register a canonical shape under its content-derived struct name (a `_N` suffix resolves hash collisions).
+(def- xan-t15-register ((closed bool) fs rc)
+  (let ((txt (xan-t15-canon-text closed fs)))
+    (if (has (at rc 2) txt)
+      (vec t (get (at rc 2) txt) rc)
+      (let ((nm (xan-t15-fresh-name (cat (xan-t15-rec-pfx) (xan-t15-fnv32-hex txt)) (at rc 1) 1)))
+        (vec t nm (xan-t15-rctx (at rc 0) (put (at rc 1) nm (xan-t15-rinfo nm closed fs))
+                                (put (at rc 2) txt nm) (at rc 3) (at rc 4) (at rc 5)))))))
+
+;; First free struct name for a hash (the base, then `_2`, `_3`, ...).
+(def- xan-t15-fresh-name ((base str) reg (n i64)) -> str
+  (let ((nm (if (fx= n 1) base (cat base "_" (str n)))))
+    (if (has reg nm) (xan-t15-fresh-name base reg (fx+ n 1)) nm)))
+
+;; Collect plain aliases and record aliases (`(type Name (record ...))`, possibly through other aliases).
+(def- xan-t15-collect-aliases (forms aliases)
+  (cond
+    ((null forms) aliases)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'type) (xan-proper-list-p (car forms))
+          (fx= (xan-proper-list-len (car forms)) 3) (symbolp (cadr (car forms))))
+     (xan-t15-collect-aliases (cdr forms) (put aliases (string-downcase (str (cadr (car forms)))) (nth 2 (car forms)))))
+    (t (xan-t15-collect-aliases (cdr forms) aliases))))
+
+;; Register every record alias, following alias-of-alias chains; generic record aliases fail closed.
+(def- xan-t15-reg-aliases (ks rc)
+  (if (null ks)
+    (vec t nil rc)
+    (let ((r (xan-t15-alias-rec (car ks) rc 0)))
+      (if (null (at r 0)) r (xan-t15-reg-aliases (cdr ks) (at r 2))))))
+
+;; Resolve one alias: when it reaches a record, register the shape and map the alias to the struct.
+(def- xan-t15-alias-rec ((k str) rc (depth i64))
+  (let ((body (get (at rc 4) k)))
+    (cond
+      ((fx> depth 32) (vec t nil rc))
+      ((has (at rc 0) k) (vec t (get (at rc 0) k) rc))
+      ((xan-t15-rec-form-p body)
+       (let ((r (xan-t15-canon-rec body rc 0)))
+         (if (null (at r 0)) r
+           (let ((rc2 (at r 2)))
+             (vec t (at r 1) (xan-t15-rctx (put (at rc2 0) k (at r 1)) (at rc2 1) (at rc2 2) (at rc2 3) (at rc2 4) (at rc2 5)))))))
+      ((and (symbolp body) (not (null body)) (has (at rc 4) (string-downcase (str body))))
+       (let ((r (xan-t15-alias-rec (string-downcase (str body)) rc (fx+ depth 1))))
+         (if (or (null (at r 0)) (null (at r 1))) r
+           (let ((rc2 (at r 2)))
+             (vec t (at r 1) (xan-t15-rctx (put (at rc2 0) k (at r 1)) (at rc2 1) (at rc2 2) (at rc2 3) (at rc2 4) (at rc2 5)))))))
+      (t (vec t nil rc)))))
+
+;; Generic record aliases `(type (Box a) (record ...))` are outside the modelled subset.
+(def- xan-t15-generic-rec-alias (forms)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'type) (pairp (cdr (car forms))) (pairp (cadr (car forms)))
+          (xan-t15-find-rec-form (cddr (car forms))))
+     (car (cadr (car forms))))
+    (t (xan-t15-generic-rec-alias (cdr forms)))))
+
+;; Rewrite every record type form of a program into its struct name (quoted data untouched). Returns
+;; `(vec ok form-or-err rc)`.
+(def xan-t15-rw-types (e rc)
+  (cond
+    ((xan-t15-rec-form-p e)
+     (let ((r (xan-t15-canon-rec e rc 0)))
+       (if (null (at r 0)) r (vec t (sym (at r 1)) (at r 2)))))
+    ((not (pairp e)) (vec t e rc))
+    ((eq (car e) 'quote) (vec t e rc))
+    (t
+     (let ((a (xan-t15-rw-types (car e) rc)))
+       (if (null (at a 0))
+         a
+         (let ((d (xan-t15-rw-types (cdr e) (at a 2))))
+           (if (null (at d 0)) d (vec t (cons (at a 1) (at d 1)) (at d 2)))))))))
+
+;; Struct declaration of one record shape: a value field per key and a presence flag per optional key.
+(def- xan-t15-struct-decl (ri)
+  (cons 'struct (cons (sym (at ri 0)) (xan-t18-rec-open-struct-fields ri (xan-t15-struct-fields (at ri 2) nil)))))
+
+;; Field list of xan-t15-struct-decl.
+(def- xan-t15-struct-fields (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs))
+           (ty (if (or (at f 1) (at f 4)) (at f 2) (list '? (at f 2))))
+           (a1 (cons (list (sym (xan-t15-kfield (at f 3))) ty) acc)))
+      (xan-t15-struct-fields (cdr fs)
+        (if (at f 1) a1 (cons (list (sym (xan-t15-hfield (at f 3))) 'bool) a1))))))
+
+;; Struct declarations of every registered shape, dependencies (nested shapes) first.
+(def- xan-t15-struct-decls (rc)
+  (xan-t15-struct-decls-loop (map-keys (at rc 1)) rc (map) nil))
+
+;; Depth-first emission of shapes so a nested shape is declared before its container.
+(def- xan-t15-struct-decls-loop (ks rc done acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((r (xan-t15-emit-shape (car ks) rc done acc)))
+      (xan-t15-struct-decls-loop (cdr ks) rc (car r) (cdr r)))))
+
+;; Emit one shape after the shapes its fields name.
+(def- xan-t15-emit-shape ((nm str) rc done acc)
+  (if (has done nm)
+    (cons done acc)
+    (let* ((ri (get (at rc 1) nm))
+           (r (xan-t15-emit-deps (at ri 2) rc (put done nm t) acc)))
+      (cons (car r) (cons (xan-t15-struct-decl ri) (cdr r))))))
+
+;; Emit the shapes named by a field list.
+(def- xan-t15-emit-deps (fs rc done acc)
+  (if (null fs)
+    (cons done acc)
+    (let ((ty (at (car fs) 2)))
+      (if (and (symbolp ty) (not (null ty)) (has (at rc 1) (str ty)))
+        (let ((r (xan-t15-emit-shape (str ty) rc done acc))) (xan-t15-emit-deps (cdr fs) rc (car r) (cdr r)))
+        (xan-t15-emit-deps (cdr fs) rc done acc)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Record operation rewriting (kinds: a struct name string for a validated record value, else nil)
+;;; ---------------------------------------------------------------------------
+
+;; Struct name a (rewritten) type denotes when it is exactly a record, following record aliases.
+(def xan-t15-ty-rec (ty rc)
+  (cond
+    ((not (and (symbolp ty) (not (null ty)))) nil)
+    ((has (at rc 1) (str ty)) (str ty))
+    ((has (at rc 0) (string-downcase (str ty))) (get (at rc 0) (string-downcase (str ty))))
+    (t nil)))
+
+;; Walker environment: #(vars rc sigs) where `vars` maps a bound name to its record kind (`'none` when bound but
+;; not a record, `'clo` when bound to a closure result) and `sigs` maps a def or constructor name to
+;; `(param-types ret-type)`.
+(def- xan-t15-wenv (vars rc sigs) (vec vars rc sigs))
+
+;; Look up a field of a record by key.
+(def- xan-t15-field-of (ri (k str))
+  (xan-t15-field-of-loop (at ri 2) k))
+
+;; Loop of xan-t15-field-of.
+(def- xan-t15-field-of-loop (fs (k str))
+  (cond
+    ((null fs) nil)
+    ((equal (at (car fs) 0) k) (car fs))
+    (t (xan-t15-field-of-loop (cdr fs) k))))
+
+;; Literal record key `(quote :k)`, case-folded, or nil.
+(def- xan-t15-lit-key (k)
+  (if (and (pairp k) (eq (car k) 'quote) (pairp (cdr k)) (null (cddr k)) (xan-t15-kw-p (cadr k)))
+    (string-downcase (str (cadr k)))
+    nil))
+
+;; Walk result constructors: success `(vec t expr kind)` or failure `(vec nil msg nil)`.
+(def- xan-t15-ok (e k) (vec t e k))
+
+;; Failure result of the record walker.
+(def- xan-t15-bad ((msg str)) (vec nil msg nil))
+
+;; Rewrite a list of argument forms, each with no record context, returning `(vec ok exprs kinds)`.
+(def- xan-t15-rw-args (xs wenv acc kacc)
+  (if (not (pairp xs))
+    (vec t (reverse acc) (reverse kacc))
+    (let ((r (xan-t15-rw-expr (car xs) wenv nil)))
+      (if (null (at r 0)) r (xan-t15-rw-args (cdr xs) wenv (cons (at r 1) acc) (cons (at r 2) kacc))))))
+
+;; True when any kind in a list is a record (a record value escaping into an unmodelled position).
+(def- xan-t15-any-rec-k (ks) -> bool
+  (cond ((null ks) nil) ((stringp (car ks)) t) (t (xan-t15-any-rec-k (cdr ks)))))
+
+;; A map literal `(map ':k v ...)` with literal keyword keys.
+(def- xan-t15-map-lit-p (e) -> bool
+  (and (pairp e) (xan-proper-list-p e) (eq (car e) 'map) (xan-t15-lit-pairs-p (cdr e))))
+
+;; Even list whose keys are literal keywords.
+(def- xan-t15-lit-pairs-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (pairp (cdr xs)) (not (null (xan-t15-lit-key (car xs))))) (xan-t15-lit-pairs-p (cddr xs)))
+    (t nil)))
+
+;; Rewrite an expression expected to produce record `want` (a struct name or nil): a literal map becomes a checked
+;; struct construction, anything else is rewritten normally.
+(def xan-t15-rw-expr (e wenv want)
+  (cond
+    ((and (stringp want) (xan-t15-map-lit-p e)) (xan-t15-rw-lit e wenv want))
+    ((symbolp e)
+     (let ((k (if (and (not (null e)) (has (at wenv 0) e)) (get (at wenv 0) e) nil)))
+       (xan-t15-ok e (if (or (stringp k) (eq k 'clo)) k nil))))
+    ((not (and (pairp e) (xan-proper-list-p e))) (xan-t15-ok e nil))
+    ((not (symbolp (car e))) (let ((r (xan-t15-rw-args e wenv nil nil)))
+                               (cond ((null (at r 0)) r)
+                                     ((xan-t15-any-rec-k (at r 2)) (xan-t15-bad "Unmodelled record operation: record value in a dynamic call"))
+                                     (t (xan-t15-ok (at r 1) nil)))))
+    ((eq (car e) 'quote) (xan-t15-ok e nil))
+    (t (xan-t15-rw-form e wenv want))))
+
+;; Dispatch a symbol-headed form: binders, control flow, record operations, known calls and everything else.
+(def- xan-t15-rw-form (e wenv want)
+  (let ((hd (car e)))
+    (cond
+      ((has (at wenv 0) hd) (xan-t15-rw-generic e wenv))
+      ((member hd '(let let* par-let)) (xan-t15-rw-let e wenv want))
+      ((member hd '(bind mv-let match case)) (xan-t15-rw-scoped e wenv want))
+      ((eq hd 'lambda) (xan-t15-rw-lambda e wenv))
+      ((member hd '(if progn when unless)) (xan-t15-rw-ctl e wenv want))
+      ((eq hd 'cond) (xan-t15-rw-cond e wenv want))
+      ((member hd '(funcall apply))
+       (let ((r (xan-t15-rw-generic e wenv))) (if (null (at r 0)) r (xan-t15-ok (at r 1) 'clo))))
+      ((and (xan-t15-rec-op-name-p hd) (not (has (at wenv 2) (string-downcase (str hd))))) (xan-t15-rw-recop e wenv))
+      ((has (at wenv 2) (string-downcase (str hd))) (xan-t15-rw-call e wenv))
+      (t (xan-t15-rw-generic e wenv)))))
+
+;; Every name a binding pattern introduces (quoted data excluded); keywords, `t` and `nil` bind nothing.
+(def xan-t15-pat-syms (p acc)
+  (cond
+    ((and (symbolp p) (not (null p)) (not (eq p t)) (not (xan-t15-kw-p p))) (cons p acc))
+    ((not (pairp p)) acc)
+    ((eq (car p) 'quote) acc)
+    (t (xan-t15-pat-syms (cdr p) (xan-t15-pat-syms (car p) acc)))))
+
+;; Shadow every listed name (bound to a non-record local).
+(def xan-t15-env-none (syms env)
+  (if (null syms) env (xan-t15-env-none (cdr syms) (put env (car syms) 'none))))
+
+;; `bind` / `mv-let` / `match` / `case`: the producer or scrutinee keeps the outer scope, the names a binder or
+;; pattern introduces shadow outer bindings in the bodies, and `case` datums are never rewritten.
+(def- xan-t15-rw-scoped (e wenv want)
+  (cond
+    ((not (and (pairp (cdr e)) (pairp (cddr e)))) (xan-t15-rw-generic e wenv))
+    ((member (car e) '(bind mv-let))
+     (let ((pr (xan-t15-rw-expr (nth 2 e) wenv nil)))
+       (cond
+         ((null (at pr 0)) pr)
+         ((xan-t15-reck-p (at pr 2)) (xan-t15-bad "Unmodelled record operation: record value in a bind producer"))
+         (t (let* ((w2 (xan-t15-wenv (xan-t15-env-none (xan-t15-pat-syms (cadr e) nil) (at wenv 0)) (at wenv 1) (at wenv 2)))
+                   (r (xan-t15-rw-tails (cdr (cddr e)) w2 want nil nil nil)))
+              (if (null (at r 0)) r (xan-t15-ok (cons (car e) (cons (cadr e) (cons (at pr 1) (at r 1)))) (at r 2))))))))
+    (t
+     (let ((sr (xan-t15-rw-expr (cadr e) wenv nil)))
+       (cond
+         ((null (at sr 0)) sr)
+         ((and (eq (car e) 'match) (stringp (at sr 2)) (xan-t18a-t15-arms-p (cddr e))) (xan-t18a-t15-match e sr wenv want))
+         ((xan-t15-reck-p (at sr 2)) (xan-t15-bad "Unmodelled record operation: record value as a match or case scrutinee"))
+         (t (let ((r (xan-t15-rw-arms (cddr e) wenv want (eq (car e) 'match) nil nil)))
+              (if (null (at r 0)) r (xan-t15-ok (cons (car e) (cons (at sr 1) (at r 1))) (xan-t15-join-kinds (at r 2)))))))))))
+
+;; Clauses of `match` (pattern names shadow) or `case` (datums kept verbatim); every body is a tail.
+(def- xan-t15-rw-arms (cls wenv want (pat bool) acc ks)
+  (if (not (pairp cls))
+    (vec t (reverse acc) ks)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xan-proper-list-p cl)))
+        (xan-t15-bad "Unmodelled record operation: malformed match or case clause")
+        (let* ((w2 (if pat (xan-t15-wenv (xan-t15-env-none (xan-t15-pat-syms (car cl) nil) (at wenv 0)) (at wenv 1) (at wenv 2)) wenv))
+               (br (xan-t15-rw-tails (cdr cl) w2 want nil nil nil)))
+          (if (null (at br 0))
+            br
+            (xan-t15-rw-arms (cdr cls) wenv want pat (cons (cons (car cl) (at br 1)) acc) (cons (at br 2) ks))))))))
+
+;; Builtins that read or update maps: the record operations of design 4.4.
+(def- xan-t15-rec-op-name-p (hd) -> bool
+  (not (null (member hd '(get map-get get-or map-get-or has map-has put map-put del map-del len map-len
+                          map-merge map-keys map-vals)))))
+
+;; An ordinary form: rewrite the arguments; a record argument here would escape the model, so it fails closed.
+(def- xan-t15-rw-generic (e wenv)
+  (let ((r (xan-t15-rw-args (cdr e) wenv nil nil)))
+    (cond
+      ((null (at r 0)) r)
+      ((xan-t15-any-rec-k (at r 2))
+       (xan-t15-bad (cat "Unmodelled record operation: record value passed to " (str (car e)))))
+      (t (xan-t15-ok (cons (car e) (at r 1)) nil)))))
+
+;; `if` / `progn` / `when` / `unless`: tails inherit the expected record and must agree on their record kind.
+(def- xan-t15-rw-ctl (e wenv want)
+  (let ((n (xan-proper-list-len e)))
+    (if (fx< n 2)
+      (xan-t15-ok e nil)
+      (let ((c (if (eq (car e) 'progn) nil (xan-t15-rw-expr (cadr e) wenv nil))))
+        (if (and (not (null c)) (null (at c 0)))
+          c
+          (let* ((head (if (eq (car e) 'progn) (list 'progn) (list (car e) (at c 1))))
+                 (rest (if (eq (car e) 'progn) (cdr e) (cddr e)))
+                 (r (xan-t15-rw-tails rest wenv want (eq (car e) 'if) nil nil))
+                 (implicit-nil (or (member (car e) '(when unless)) (and (eq (car e) 'if) (fx= n 3)))))
+            (if (null (at r 0)) r
+              (xan-t15-ok (xan-append-fast head (at r 1)) (if implicit-nil (xan-t15-join-kinds (list (at r 2) nil)) (at r 2))))))))))
+
+;; Rewrite body forms: non-final forms of a sequence carry no record context; for `if` every branch is a tail.
+;; Returns `(vec ok exprs kind)`; tails that disagree on their record kind yield no kind.
+(def- xan-t15-rw-tails (xs wenv want (all-tails bool) acc ks)
+  (if (not (pairp xs))
+    (vec t (reverse acc) (xan-t15-join-kinds ks))
+    (let* ((tail-p (or all-tails (null (cdr xs))))
+           (r0 (xan-t15-rw-expr (car xs) wenv (if tail-p want nil)))
+           (co (if (and tail-p (at r0 0) (stringp want) (stringp (at r0 2)) (not (equal (at r0 2) want)))
+                 (xan-t18-rec-coerce-open (at r0 1) (at r0 2) want (at wenv 1))
+                 nil))
+           (r (if (null co) r0 co)))
+      (cond
+        ((null (at r 0)) r)
+        ((and (not tail-p) (stringp (at r 2))) (xan-t15-bad "Unmodelled record operation: discarded record value"))
+        (t (xan-t15-rw-tails (cdr xs) wenv want all-tails (cons (at r 1) acc) (if tail-p (cons (at r 2) ks) ks)))))))
+
+;; One record kind when every tail agrees on it, else nil (the caller then treats the value as unmodelled).
+(def- xan-t15-join-kinds (ks)
+  (cond
+    ((null ks) nil)
+    ((not (stringp (car ks))) (if (xan-t15-any-rec-k ks) 'mixed nil))
+    ((null (cdr ks)) (car ks))
+    ((equal (car ks) (xan-t15-join-kinds (cdr ks))) (car ks))
+    (t 'mixed)))
+
+;; `cond` clauses: tests carry no record context, bodies are tails.
+(def- xan-t15-rw-cond (e wenv want)
+  (let ((r (xan-t15-rw-clauses (cdr e) wenv want nil nil)))
+    (if (null (at r 0)) r (xan-t15-ok (cons 'cond (at r 1)) (xan-t15-join-kinds (at r 2))))))
+
+;; Loop of xan-t15-rw-cond.
+(def- xan-t15-rw-clauses (cls wenv want acc ks)
+  (if (not (pairp cls))
+    (vec t (reverse acc) ks)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xan-proper-list-p cl)))
+        (xan-t15-rw-clauses (cdr cls) wenv want (cons cl acc) ks)
+        (let ((tr (if (or (eq (car cl) 't) (xan-t15-is (car cl) "else")) (xan-t15-ok (car cl) nil) (xan-t15-rw-expr (car cl) wenv nil))))
+          (if (null (at tr 0))
+            tr
+            (let ((br (xan-t15-rw-tails (cdr cl) wenv want nil nil nil)))
+              (if (null (at br 0)) br
+                (xan-t15-rw-clauses (cdr cls) wenv want (cons (cons (at tr 1) (at br 1)) acc) (cons (at br 2) ks))))))))))
+
+;; True for a kind that carries a record (a struct name, or tails disagreeing on one).
+(def- xan-t15-reck-p (k) -> bool (or (stringp k) (eq k 'mixed)))
+
+;; Bind one let binder (`x` or `(x T)`) given its rewritten initializer's kind, enforcing the no-cast rule.
+(def- xan-t15-bind-one (b wenv init-r)
+  (let* ((typed (pairp (car b)))
+         (nm (if typed (car (car b)) (car b)))
+         (want (if typed (xan-t15-ty-rec (cadr (car b)) (at wenv 1)) nil))
+         (co (if (and (stringp want) (stringp (at init-r 2)) (not (equal want (at init-r 2))))
+               (xan-t18-rec-coerce-open (at init-r 1) (at init-r 2) want (at wenv 1))
+               nil))
+         (ir (if (null co) init-r co))
+         (k (at ir 2)))
+    (cond
+      ((null (at ir 0)) ir)
+      ((eq k 'mixed) (xan-t15-bad "Unmodelled record operation: record value with an ambiguous shape"))
+      ((and (stringp want) (not (equal want k)))
+       (xan-t15-bad (cat "Type error: cannot cast an untyped value into (record ...) at a let binder; pass it"
+                         " through a typed function parameter")))
+      ((and typed (stringp k) (not (equal want k)))
+       (xan-t15-bad (cat "Unmodelled record operation: record bound to " (str nm) " at another type")))
+      (t (xan-t15-ok (list (car b) (at ir 1))
+                     (cond ((stringp k) k) ((eq k 'clo) 'clo) (t 'none)))))))
+
+;; Rewrite let/let* bindings: `seq` threads the environment through the initializers (let*), otherwise every
+;; initializer sees the outer environment. Returns `(vec ok binds vars)`.
+(def- xan-t15-rw-binds (bs wenv (seq bool) vars acc)
+  (if (not (pairp bs))
+    (vec t (reverse acc) vars)
+    (let ((b (car bs)))
+      (if (not (and (pairp b) (pairp (cdr b)) (null (cddr b))))
+        (xan-t15-rw-binds (cdr bs) wenv seq vars (cons b acc))
+        (let* ((ienv (if seq (xan-t15-wenv vars (at wenv 1) (at wenv 2)) wenv))
+               (want (if (pairp (car b)) (xan-t15-ty-rec (cadr (car b)) (at wenv 1)) nil))
+               (ir (xan-t15-rw-expr (cadr b) ienv want)))
+          (if (null (at ir 0))
+            ir
+            (let ((br (xan-t15-bind-one b wenv ir)))
+              (if (null (at br 0))
+                br
+                (let ((nm (if (pairp (car b)) (car (car b)) (car b))))
+                  (xan-t15-rw-binds (cdr bs) wenv seq (if (symbolp nm) (put vars nm (at br 2)) vars)
+                    (cons (at br 1) acc)))))))))))
+
+;; `let` / `let*`: bind, then rewrite the body with the record expectation on its tail.
+(def- xan-t15-rw-let (e wenv want)
+  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
+    (xan-t15-rw-generic e wenv)
+    (let ((br (xan-t15-rw-binds (cadr e) wenv (eq (car e) 'let*) (at wenv 0) nil)))
+      (if (null (at br 0))
+        br
+        (let ((r (xan-t15-rw-tails (cddr e) (xan-t15-wenv (at br 2) (at wenv 1) (at wenv 2)) want nil nil nil)))
+          (if (null (at r 0)) r (xan-t15-ok (cons (car e) (cons (at br 1) (at r 1))) (at r 2))))))))
+
+;; Bind a parameter list: a parameter of record type carries its record kind (guarded at the boundary), every other
+;; parameter shadows outer bindings of its name.
+(def- xan-t15-bind-params (ps rc vars)
+  (cond
+    ((not (pairp ps)) vars)
+    ((symbolp (car ps)) (xan-t15-bind-params (cdr ps) rc (if (null (car ps)) vars (put vars (car ps) 'none))))
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))))
+     (let ((k (xan-t15-ty-rec (cadr (car ps)) rc)))
+       (xan-t15-bind-params (cdr ps) rc (put vars (car (car ps)) (if (stringp k) k 'none)))))
+    (t (xan-t15-bind-params (cdr ps) rc vars))))
+
+;; `lambda`: parameters bind, an annotated record return is the body's expectation; the closure itself is no record.
+(def- xan-t15-rw-lambda (e wenv)
+  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
+    (xan-t15-rw-generic e wenv)
+    (let* ((has-ret (and (pairp (cddr e)) (xan-arrow-sym-p (nth 2 e)) (pairp (cdr (cddr e)))))
+           (want (if has-ret (xan-t15-ty-rec (nth 3 e) (at wenv 1)) nil))
+           (head (if has-ret (list 'lambda (cadr e) (nth 2 e) (nth 3 e)) (list 'lambda (cadr e))))
+           (body (if has-ret (cdr (cdr (cddr e))) (cddr e)))
+           (r (xan-t15-rw-tails body (xan-t15-wenv (xan-t15-bind-params (cadr e) (at wenv 1) (at wenv 0)) (at wenv 1) (at wenv 2))
+                                want nil nil nil)))
+      (if (null (at r 0)) r (xan-t15-ok (xan-append-fast head (at r 1)) nil)))))
+
+;; A call to a known def, constructor, accessor or updater: each argument meets its parameter's record type, a
+;; record never flows into a non-record parameter, and the result carries the declared return's record kind.
+(def- xan-t15-rw-call (e wenv)
+  (let* ((sig (get (at wenv 2) (string-downcase (str (car e)))))
+         (pts (car sig)))
+    (if (or (not (fx= (xan-proper-list-len pts) (xan-proper-list-len (cdr e)))) (not (null (member '&rest pts))))
+      (xan-t15-rw-generic e wenv)
+      (let ((r (xan-t15-rw-call-args (cdr e) pts wenv (car e) 1 nil)))
+        (if (null (at r 0)) r
+          (xan-t15-ok (cons (car e) (at r 1)) (xan-t15-ty-rec (cadr sig) (at wenv 1))))))))
+
+;; Loop of xan-t15-rw-call over arguments and parameter types.
+(def- xan-t15-rw-call-args (as pts wenv f (i i64) acc)
+  (if (not (pairp as))
+    (vec t (reverse acc) nil)
+    (let* ((want (xan-t15-ty-rec (car pts) (at wenv 1)))
+           (r0 (xan-t15-rw-expr (car as) wenv want))
+           (co (if (and (at r0 0) (stringp want) (stringp (at r0 2)) (not (equal (at r0 2) want)))
+                 (xan-t18-rec-coerce-open (at r0 1) (at r0 2) want (at wenv 1))
+                 nil))
+           (r (if (null co) r0 co))
+           (k (at r 2)))
+      (cond
+        ((null (at r 0)) r)
+        ((and (xan-t15-reck-p k) (not (equal k want)))
+         (xan-t15-bad (cat "Unmodelled record operation: record value passed as argument " (str i) " of " (str f)
+                           (if (stringp want) " at another record shape" ""))))
+        ((and (stringp want) (eq k 'clo))
+         (xan-t15-bad (cat "Unmodelled record operation: record obtained from a closure result (argument " (str i)
+                           " of " (str f) ")")))
+        (t (xan-t15-rw-call-args (cdr as) (cdr pts) wenv f (fx+ i 1) (cons (at r 1) acc)))))))
+
+;; Check a literal record construction against its declared shape and build it in source evaluation order.
+(def- xan-t15-rw-lit (e wenv (want str))
+  (let ((ri (get (at (at wenv 1) 1) want)))
+    (xan-t15-lit-loop (cdr e) ri wenv 0 nil nil (map))))
+
+;; Bind every literal value to a temporary in source order, then construct the struct from the bound fields.
+(def- xan-t15-lit-loop (xs ri wenv (i i64) binds got (seen (map str bool)))
+  (if (null xs)
+    (xan-t15-lit-finish ri (reverse binds) got)
+    (let* ((k (xan-t15-lit-key (car xs)))
+           (f (xan-t15-field-of ri k)))
+      (cond
+        ((has seen k) (xan-t15-bad (cat "Type error: duplicate record key " k)))
+        ((and (null f) (at ri 1)) (xan-t15-bad (cat "Type error: closed record does not accept key " k)))
+        ((null f)
+         (let ((r (xan-t15-rw-expr (cadr xs) wenv nil))
+               (tmp (sym (cat "__xan_m" (str i)))))
+           (cond
+             ((null (at r 0)) r)
+             ((xan-t15-reck-p (at r 2))
+              (xan-t15-bad (cat "Unmodelled record operation: record value in extra key " k)))
+             (t (xan-t15-lit-loop (cddr xs) ri wenv (fx+ i 1) (cons (list tmp (at r 1)) binds)
+                  got (put seen k t))))))
+        (t
+         (let* ((want (xan-t15-ty-rec (at f 2) (at wenv 1)))
+                (r (xan-t15-rw-expr (cadr xs) wenv want))
+                (tmp (sym (cat "__xan_m" (str i)))))
+           (cond
+             ((null (at r 0)) r)
+             ((and (xan-t15-reck-p (at r 2)) (not (equal (at r 2) want)))
+              (xan-t15-bad (cat "Unmodelled record operation: record value in field " k)))
+             (t (xan-t15-lit-loop (cddr xs) ri wenv (fx+ i 1) (cons (list tmp (if (at f 1) (at r 1) (xan-t15-opt-val f (at r 1)))) binds)
+                  (put (if (null got) (map) got) k tmp) (put seen k t))))))))))
+
+;; Constructor call over the bound temporaries; a missing required key is the design's checked-literal error.
+(def- xan-t15-lit-finish (ri binds got)
+  (let ((args (xan-t15-lit-args (at ri 2) (if (null got) (map) got) nil)))
+    (if (stringp args)
+      (xan-t15-bad (cat "Type error: record is missing required key " args))
+      (xan-t15-ok (list 'let* binds (cons (sym (cat "make-" (string-downcase (at ri 0))))
+                                          (xan-t18-rec-open-lit-args ri args)))
+                  (at ri 0)))))
+
+;; Constructor arguments in struct field order: a required key's temporary, an optional key's temporary and `t`
+;; when present or `nil nil` when absent; the first missing required key is returned as a string instead.
+(def- xan-t15-lit-args (fs got acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((has got (at (car fs) 0))
+     (let ((v (get got (at (car fs) 0))))
+       (xan-t15-lit-args (cdr fs) got (if (at (car fs) 1) (cons v acc) (cons t (cons v acc))))))
+    ((at (car fs) 1) (at (car fs) 0))
+    (t (xan-t15-lit-args (cdr fs) got (cons nil (cons nil acc))))))
+
+;; Rewrite a record operation whose receiver is a validated record; any other receiver keeps the plain map
+;; operation (which the kernel does not model, so it still fails closed downstream).
+(def- xan-t15-rw-recop (e wenv)
+  (let ((r0 (if (pairp (cdr e)) (xan-t15-rw-expr (cadr e) wenv nil) (xan-t15-ok nil nil))))
+    (cond
+      ((null (at r0 0)) r0)
+      ((eq (at r0 2) 'clo)
+       (xan-t15-bad (cat "Unmodelled record operation: record obtained from a closure result in " (str (car e)))))
+      ((eq (at r0 2) 'mixed) (xan-t15-bad "Unmodelled record operation: record value with an ambiguous shape"))
+      ((not (stringp (at r0 2))) (xan-t15-rw-generic e wenv))
+      (t (xan-t15-recop-on (car e) (at r0 1) (get (at (at wenv 1) 1) (at r0 2)) (cddr e) wenv)))))
+
+;; Dispatch one record operation by its (case-folded) builtin name.
+(def- xan-t15-recop-on (op rx ri rest wenv)
+  (let ((s (string-downcase (str op))))
+    (cond
+      ((member op '(map-merge)) (xan-t15-op-merge rx ri rest wenv))
+      ((member op '(len map-len)) (xan-t15-op-len rx ri rest))
+      ((member op '(map-keys map-vals))
+       (xan-t15-bad (cat "Unmodelled record operation: " s " of a record")))
+      ((not (and (pairp rest) (not (null (xan-t15-lit-key (car rest))))))
+       (xan-t15-bad (cat "Unmodelled record operation: dynamic key in " s)))
+      (t
+       (let* ((k (xan-t15-lit-key (car rest)))
+              (f (xan-t15-field-of ri k)))
+         (cond
+           ((and (null f) (not (at ri 1)) (not (member op '(put map-put))))
+            (xan-t15-bad (cat "Unmodelled record operation: undeclared key " k " of an open record in " s)))
+           ((member op '(get map-get)) (xan-t15-op-get rx ri f k (cdr rest)))
+           ((member op '(get-or map-get-or)) (xan-t15-op-get-or rx ri f k (cdr rest) wenv))
+           ((member op '(has map-has)) (xan-t15-op-has rx ri f (cdr rest)))
+           ((member op '(put map-put)) (xan-t15-op-put rx ri f k (cdr rest) wenv))
+           (t (xan-t15-op-del rx ri f k (cdr rest)))))))))
+
+;; The declared keys of a record, for the unknown-key diagnostic.
+(def- xan-t15-keys-text (fs (acc str)) -> str
+  (if (null fs) acc (xan-t15-keys-text (cdr fs) (if (equal acc "") (at (car fs) 0) (cat acc ", " (at (car fs) 0))))))
+
+;; Unknown-key diagnostic of design 4.8.
+(def- xan-t15-no-key (ri (k str))
+  (xan-t15-bad (cat "Type error: record has no key " k " (declared keys: " (xan-t15-keys-text (at ri 2) "") ")")))
+
+;; Struct name of a canonicalized field type that is itself a record, else nil.
+(def- xan-t15-sname-of (ty)
+  (if (and (symbolp ty) (not (null ty)) (string-eq-at (str ty) 0 (xan-t15-rec-pfx))) (str ty) nil))
+
+;; Value accessor of a field.
+(def- xan-t15-kacc (ri f) (xan-t15-rec-op (at ri 0) (xan-t15-kfield (at f 3))))
+
+;; Presence accessor of an optional field.
+(def- xan-t15-hacc (ri f) (xan-t15-rec-op (at ri 0) (xan-t15-hfield (at f 3))))
+
+;; `(get r 'k)`: the field (nil when absent, which the struct holds for an absent optional key). A required nested
+;; record field stays a validated record.
+(def- xan-t15-op-get (rx ri f (k str) more)
+  (cond
+    ((not (null more)) (xan-t15-bad "Unmodelled record operation: get with extra arguments"))
+    ((null f) (xan-t15-no-key ri k))
+    (t (xan-t15-ok (list (xan-t15-kacc ri f) rx) (if (at f 1) (xan-t15-sname-of (at f 2)) nil)))))
+
+;; `(get-or r 'k d)`: every argument is evaluated once, left to right; presence decides the result.
+(def- xan-t15-op-get-or (rx ri f (k str) more wenv)
+  (if (not (and (pairp more) (null (cdr more))))
+    (xan-t15-bad "Unmodelled record operation: get-or needs exactly one default")
+    (let ((dr (xan-t15-rw-expr (car more) wenv nil)))
+      (cond
+        ((null (at dr 0)) dr)
+        ((xan-t15-reck-p (at dr 2)) (xan-t15-bad "Unmodelled record operation: record value as a get-or default"))
+        ((null f) (xan-t15-no-key ri k))
+        ((at f 1)
+         (xan-t15-ok (list 'let (list (list '__xan_r rx) (list '__xan_d (at dr 1)))
+                           (list (xan-t15-kacc ri f) '__xan_r))
+                     (xan-t15-sname-of (at f 2))))
+        ;; A never-nil field type: presence and a non-nil slot coincide (put and literals store a value of the
+        ;; declared type, an absent key holds nil), so the null test narrows the slot to the field type.
+        ((xan-t15-nonnil-ty-p (at f 2))
+         (xan-t15-ok (list 'let (list (list '__xan_r rx) (list '__xan_d (at dr 1)))
+                           (list 'let (list (list '__xan_v (list (xan-t15-kacc ri f) '__xan_r)))
+                                 (list 'if (list 'null '__xan_v) '__xan_d '__xan_v)))
+                     nil))
+        ;; Any other optional key is decided by its presence flag alone (a present `nil` / `false` / `'()` value
+        ;; is returned, never the default); the receiver is evaluated before the default, as at runtime.
+        (t
+         (xan-t15-ok (list 'let (list (list '__xan_r rx) (list '__xan_d (at dr 1)))
+                           (list 'if (list (xan-t15-hacc ri f) '__xan_r) (list (xan-t15-kacc ri f) '__xan_r) '__xan_d))
+                     nil))))))
+
+;; Field types whose values are never nil (`false`, `'()` and nullable types all are, or may be, nil).
+(def- xan-t15-nonnil-ty-p (ty) -> bool
+  (and (symbolp ty) (not (null ty))
+       (not (null (member (string-downcase (str ty)) '("i64" "fixnum" "int" "integer" "num" "number" "f64" "str" "string" "sym" "symbol"))))))
+
+;; `(has r 'k)`: a required key is always present, an optional key reads its flag, an undeclared key of a closed
+;; record is never present.
+(def- xan-t15-op-has (rx ri f more)
+  (cond
+    ((not (null more)) (xan-t15-bad "Unmodelled record operation: has with extra arguments"))
+    ((null f) (xan-t15-ok (list 'progn rx nil) nil))
+    ((at f 1) (xan-t15-ok (list 'progn rx t) nil))
+    (t (xan-t15-ok (list 'if (list (xan-t15-hacc ri f) rx) t nil) nil))))
+
+;; `(put r 'k v)`: a declared key only; the value meets the field type through the struct updater (whose kind
+;; check is the verifier's), and an optional key becomes present. Refinement facts of the field are not carried.
+(def- xan-t15-op-put (rx ri f (k str) more wenv)
+  (cond
+    ((not (and (pairp more) (null (cdr more)))) (xan-t15-bad "Unmodelled record operation: put needs exactly one value"))
+    ((null f) (if (at ri 1) (xan-t15-no-key ri k)
+                (xan-t15-bad (cat "Type error: record has no key " k " (an open record's row may hold it at another type)"))))
+    (t
+     (let* ((want (xan-t15-ty-rec (at f 2) (at wenv 1)))
+            (vr (xan-t15-rw-expr (car more) wenv want))
+            (upd-k (xan-t15-rec-op (at ri 0) (cat "with-" (xan-t15-kfield (at f 3))))))
+       (cond
+         ((null (at vr 0)) vr)
+         ((and (xan-t15-reck-p (at vr 2)) (not (equal (at vr 2) want)))
+          (xan-t15-bad (cat "Type error: record key " k " expects " (format-sexp (at f 2)) ", got a record")))
+         ((and (stringp want) (not (equal (at vr 2) want)))
+          (xan-t15-bad (cat "Unmodelled record operation: unvalidated value stored in record field " k)))
+         ((at f 1) (xan-t15-ok (list upd-k rx (at vr 1)) (at ri 0)))
+         (t (xan-t15-ok (list (xan-t15-rec-op (at ri 0) (cat "with-" (xan-t15-hfield (at f 3))))
+                              (list upd-k rx (xan-t15-opt-val f (at vr 1))) t)
+                        (at ri 0))))))))
+
+;; A value stored under a present optional key meets the declared field type itself (the struct slot is widened
+;; to `(? T)` only so an absent key can hold nil), so `nil` is rejected for a non-nullable optional field.
+(def- xan-t15-opt-val (f v)
+  (if (at f 4) v (list 'let (list (list (list '__xan_ov (at f 2)) v)) '__xan_ov)))
+
+;; `(del r 'k)`: deleting a required or undeclared key is rejected (design 4.4); an optional key becomes absent.
+(def- xan-t15-op-del (rx ri f (k str) more)
+  (cond
+    ((not (null more)) (xan-t15-bad "Unmodelled record operation: del with extra arguments"))
+    ((null f) (xan-t15-bad (cat "Type error: record has no key " k " to delete")))
+    ((at f 1) (xan-t15-bad (cat "Type error: cannot delete required record key " k)))
+    (t (xan-t15-ok (list (xan-t15-rec-op (at ri 0) (cat "with-" (xan-t15-hfield (at f 3))))
+                         (list (xan-t15-rec-op (at ri 0) (cat "with-" (xan-t15-kfield (at f 3)))) rx nil) nil)
+                   (at ri 0)))))
+
+;; `(len r)` of a closed record: its required key count plus one per present optional key.
+(def- xan-t15-op-len (rx ri rest)
+  (cond
+    ((not (null rest)) (xan-t15-bad "Unmodelled record operation: len with extra arguments"))
+    ((not (at ri 1)) (xan-t15-bad "Unmodelled record operation: len of an open record"))
+    (t (xan-t15-ok (list 'let (list (list '__xan_r rx))
+                         (xan-t15-len-sum (at ri 2) ri (xan-t15-count-req (at ri 2) 0)))
+                   nil))))
+
+;; Number of required fields.
+(def- xan-t15-count-req (fs (n i64)) -> i64
+  (cond ((null fs) n) ((at (car fs) 1) (xan-t15-count-req (cdr fs) (fx+ n 1))) (t (xan-t15-count-req (cdr fs) n))))
+
+;; Sum term adding one per present optional field to the required count.
+(def- xan-t15-len-sum (fs ri acc)
+  (cond
+    ((null fs) acc)
+    ((at (car fs) 1) (xan-t15-len-sum (cdr fs) ri acc))
+    (t (xan-t15-len-sum (cdr fs) ri (list '+ acc (list 'if (list (xan-t15-hacc ri (car fs)) '__xan_r) 1 0))))))
+
+;; `(map-merge r1 r2)` of two closed records: per key, a right required field wins, a right optional field falls
+;; back to the left one (both must have one type), and the result shape must be a declared record shape.
+(def- xan-t15-op-merge (rx ri rest wenv)
+  (if (not (and (pairp rest) (null (cdr rest))))
+    (xan-t15-bad "Unmodelled record operation: map-merge needs two records")
+    (let ((r2 (xan-t15-rw-expr (car rest) wenv nil)))
+      (cond
+        ((null (at r2 0)) r2)
+        ((not (stringp (at r2 2))) (xan-t15-bad "Unmodelled record operation: map-merge of a record and an unvalidated map"))
+        (t
+         (let ((rj (get (at (at wenv 1) 1) (at r2 2))))
+           (if (not (and (at ri 1) (at rj 1)))
+             (xan-t15-bad "Unmodelled record operation: map-merge of an open record")
+             (xan-t15-merge-build rx (at r2 1) ri rj (at wenv 1)))))))))
+
+;; Compute the merged shape, look it up among the declared shapes and emit its construction.
+(def- xan-t15-merge-build (ra rb ri rj rc)
+  (let ((mf (xan-t15-merge-fields (at ri 2) (at rj 2) nil)))
+    (if (stringp mf)
+      (xan-t15-bad mf)
+      (let* ((fs (xan-t15-renumber (xan-t15-sort-fields mf nil) 0 nil))
+             (txt (xan-t15-canon-text t fs)))
+        (if (not (has (at rc 2) txt))
+          (xan-t15-bad (cat "Unmodelled record operation: map-merge result shape " txt " is not a declared record type"))
+          (let ((nm (get (at rc 2) txt)))
+            (xan-t15-ok (list 'let (list (list '__xan_a ra) (list '__xan_b rb))
+                              (cons (sym (cat "make-" (string-downcase nm))) (xan-t15-merge-args fs ri rj nil)))
+                        nm)))))))
+
+;; Merged field records `#(key req type idx nullable preds)` (indices assigned later), or an error string.
+(def- xan-t15-merge-fields (fa fb acc)
+  (cond
+    ((null fa) (xan-append-fast (reverse acc) (xan-t15-only-fields fb nil)))
+    (t
+     (let* ((f (car fa))
+            (g (xan-t15-field-of-loop fb (at f 0))))
+       (cond
+         ((null g) (xan-t15-merge-fields (cdr fa) fb (cons f acc)))
+         ((at g 1) (xan-t15-merge-fields (cdr fa) (xan-t15-drop-key fb (at f 0)) (cons g acc)))
+         ((not (and (equal (at f 2) (at g 2)) (equal (at f 5) (at g 5))))
+          (cat "Unmodelled record operation: map-merge joins key " (at f 0) " at two types"))
+         (t (xan-t15-merge-fields (cdr fa) (xan-t15-drop-key fb (at f 0))
+              (cons (vec (at f 0) (at f 1) (at f 2) 0 (at f 4) (at f 5)) acc))))))))
+
+;; Copy of a field list.
+(def- xan-t15-only-fields (fs acc) (if (null fs) (reverse acc) (xan-t15-only-fields (cdr fs) (cons (car fs) acc))))
+
+;; A field list without one key.
+(def- xan-t15-drop-key (fs (k str))
+  (cond ((null fs) nil) ((equal (at (car fs) 0) k) (cdr fs)) (t (cons (car fs) (xan-t15-drop-key (cdr fs) k)))))
+
+;; Reassign field indices in key order.
+(def- xan-t15-renumber (fs (i i64) acc)
+  (if (null fs) (reverse acc)
+    (let ((f (car fs)))
+      (xan-t15-renumber (cdr fs) (fx+ i 1) (cons (vec (at f 0) (at f 1) (at f 2) i (at f 4) (at f 5)) acc)))))
+
+;; Constructor arguments of a merge, in the merged struct's field order.
+(def- xan-t15-merge-args (fs ri rj acc)
+  (if (null fs)
+    (reverse acc)
+    (let* ((k (at (car fs) 0))
+           (fa (xan-t15-field-of ri k))
+           (fb (xan-t15-field-of rj k))
+           (va (if (null fa) nil (list (xan-t15-kacc ri fa) '__xan_a)))
+           (vb (if (null fb) nil (list (xan-t15-kacc rj fb) '__xan_b)))
+           (ha (if (or (null fa) (at fa 1)) (not (null fa)) (list (xan-t15-hacc ri fa) '__xan_a)))
+           (hb (if (or (null fb) (at fb 1)) (not (null fb)) (list (xan-t15-hacc rj fb) '__xan_b)))
+           (v (cond ((null fb) va) ((null fa) vb) ((at fb 1) vb) (t (list 'if hb vb va))))
+           (h (cond ((null fb) ha) ((null fa) hb) ((at fb 1) t) (t (list 'if (list 'or hb ha) t nil)))))
+      (xan-t15-merge-args (cdr fs) ri rj (if (at (car fs) 1) (cons v acc) (cons h (cons v acc)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Definitions, refinement contracts and the record pass driver
+;;; ---------------------------------------------------------------------------
+
+;; Contract clauses binding a refined record field at a boundary (design 4.7): for each refined field of `subj`'s
+;; record, its predicates over the field read, guarded by the presence flag for an optional key.
+(def- xan-t15-ref-clauses (head ri subj acc)
+  (xan-t18-rec-ref-clauses head ri subj acc))
+
+;; `requires` clauses for every record parameter with refined fields.
+(def- xan-t15-param-ref-reqs (ps rc acc)
+  (cond
+    ((not (pairp ps)) acc)
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))) (stringp (xan-t15-ty-rec (cadr (car ps)) rc)))
+     (xan-t15-param-ref-reqs (cdr ps) rc
+       (xan-t15-ref-clauses 'requires (get (at rc 1) (xan-t15-ty-rec (cadr (car ps)) rc)) (car (car ps)) acc)))
+    (t (xan-t15-param-ref-reqs (cdr ps) rc acc))))
+
+;; Split a def tail into `(prefix . rest)`: the `-> R` spec and capability form stay in the prefix.
+(def- xan-t15-split-tail (tail)
+  (let* ((has-ret (and (pairp tail) (xan-arrow-sym-p (car tail)) (pairp (cdr tail))))
+         (r1 (if has-ret (cddr tail) tail))
+         (has-cap (and (pairp r1) (xan-cap-form-p (car r1)) (pairp (cdr r1)))))
+    (cons (xan-append-fast (if has-ret (list (car tail) (cadr tail)) nil) (if has-cap (list (car r1)) nil))
+          (if has-cap (cdr r1) r1))))
+
+;; True for a contract clause head.
+(def- xan-t15-contract-p (x) -> bool
+  (and (pairp x) (not (null (member (car x) '(requires ensures decreases))))))
+
+;; Rewrite leading contract clauses (with `result` bound to the return's record kind in `ensures`).
+(def- xan-t15-rw-contracts (xs wenv rk acc)
+  (if (not (and (pairp xs) (xan-t15-contract-p (car xs)) (pairp (cdr xs))))
+    (vec t (reverse acc) xs)
+    (let* ((cl (car xs))
+           (env2 (if (eq (car cl) 'ensures)
+                   (xan-t15-wenv (put (at wenv 0) 'result (if (stringp rk) rk 'none)) (at wenv 1) (at wenv 2))
+                   wenv))
+           (r (xan-t15-rw-args (cdr cl) env2 nil nil)))
+      (cond
+        ((null (at r 0)) r)
+        ((xan-t15-any-rec-k (at r 2)) (xan-t15-bad "Unmodelled record operation: record value as a contract"))
+        (t (xan-t15-rw-contracts (cdr xs) wenv rk (cons (cons (car cl) (at r 1)) acc)))))))
+
+;; Rewrite one def: bind its parameters, rewrite contracts and body, add the refinement contracts of record
+;; parameters and of a record return, and keep every record value inside record-typed positions.
+(def xan-t15-rec-def (f rc sigs)
+  (if (not (and (xan-proper-list-p f) (fx>= (xan-proper-list-len f) 4) (xan-proper-list-p (nth 2 f))))
+    (xan-t15-ok f nil)
+    (let* ((ps (nth 2 f))
+           (sp (xan-t15-split-tail (cdr (cddr f))))
+           (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
+           (rk (xan-t15-ty-rec rt rc))
+           (wenv (xan-t15-wenv (xan-t15-bind-params ps rc (map)) rc sigs))
+           (cr (xan-t15-rw-contracts (cdr sp) wenv rk nil)))
+      (if (null (at cr 0))
+        cr
+        (let ((br (xan-t15-rw-tails (at cr 2) wenv rk nil nil nil)))
+          (cond
+            ((null (at br 0)) br)
+            ((and (xan-t15-reck-p (at br 2)) (not (equal (at br 2) rk)))
+             (xan-t15-bad (cat "Unmodelled record operation: record value returned by " (format-sexp (cadr f)))))
+            ((and (stringp rk) (eq (at br 2) 'clo))
+             (xan-t15-bad (cat "Unmodelled record operation: record obtained from a closure result returned by " (format-sexp (cadr f)))))
+            (t
+             (let ((extra (xan-t15-param-ref-reqs ps rc
+                            (if (stringp rk) (xan-t15-ref-clauses 'ensures (get (at rc 1) rk) 'result nil) nil))))
+               (xan-t15-ok (xan-append-fast (list (car f) (cadr f) ps)
+                             (xan-append-fast (car sp) (xan-append-fast (reverse extra) (xan-append-fast (at cr 1) (at br 1)))))
+                           nil)))))))))
+
+;; Declared type of a parameter spec (`x`, `(x T)`, `(x T pred)`), or nil.
+(def- xan-t15-param-ty (p)
+  (if (and (pairp p) (pairp (cdr p))) (cadr p) nil))
+
+;; Parameter types of a parameter list (`&rest` kept so callers can refuse variadic signatures).
+(def- xan-t15-param-tys (ps acc)
+  (cond
+    ((not (pairp ps)) (reverse acc))
+    ((xan-t15-is (car ps) "&rest") (reverse (cons '&rest acc)))
+    (t (xan-t15-param-tys (cdr ps) (cons (xan-t15-param-ty (car ps)) acc)))))
+
+;; Signatures of a struct declaration's constructor, accessors and functional updaters.
+(def- xan-t15-struct-sigs (nm fields sigs)
+  (let* ((ns (string-downcase (str nm)))
+         (ftys (xan-t15-field-tys fields nil)))
+    (xan-t15-struct-acc-sigs ns nm fields (put sigs (cat "make-" ns) (list ftys nm)))))
+
+;; Field types of struct field specs.
+(def- xan-t15-field-tys (fs acc)
+  (cond
+    ((not (pairp fs)) (reverse acc))
+    ((and (pairp (car fs)) (pairp (cdr (car fs)))) (xan-t15-field-tys (cdr fs) (cons (cadr (car fs)) acc)))
+    (t (xan-t15-field-tys (cdr fs) (cons nil acc)))))
+
+;; Accessor and updater signatures of each struct field.
+(def- xan-t15-struct-acc-sigs ((ns str) nm fields sigs)
+  (cond
+    ((not (pairp fields)) sigs)
+    ((and (pairp (car fields)) (symbolp (car (car fields))) (pairp (cdr (car fields))))
+     (let* ((fnm (string-downcase (str (car (car fields)))))
+            (fty (cadr (car fields))))
+       (xan-t15-struct-acc-sigs ns nm (cdr fields)
+         (put (put sigs (cat ns "-" fnm) (list (list nm) fty)) (cat ns "-with-" fnm) (list (list nm fty) nm)))))
+    (t (xan-t15-struct-acc-sigs ns nm (cdr fields) sigs))))
+
+;; Signatures of every top-level def and struct (records already rewritten to their structs).
+(def- xan-t15-collect-sigs (forms sigs)
+  (cond
+    ((null forms) sigs)
+    (t
+     (let ((f (car forms)))
+       (cond
+         ((and (pairp f) (xan-def-head-p (car f)) (fx>= (xan-proper-list-len f) 4) (xan-proper-list-p (nth 2 f)))
+          (let* ((hdr (cadr f))
+                 (nm (if (pairp hdr) (car hdr) hdr))
+                 (sp (xan-t15-split-tail (cdr (cddr f))))
+                 (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil)))
+            (xan-t15-collect-sigs (cdr forms)
+              (if (symbolp nm) (put sigs (string-downcase (str nm)) (list (xan-t15-param-tys (nth 2 f) nil) rt)) sigs))))
+         ((and (pairp f) (member (car f) '(struct defstruct)) (pairp (cdr f)) (symbolp (cadr f)))
+          (xan-t15-collect-sigs (cdr forms) (xan-t15-struct-sigs (cadr f) (cddr f) sigs)))
+         (t (xan-t15-collect-sigs (cdr forms) sigs)))))))
+
+;; Rewrite the defs of a member list (impl bodies, trait default methods), leaving other entries alone.
+(def- xan-t15-rec-members (ms rc sigs acc)
+  (if (not (pairp ms))
+    (vec t (reverse acc) nil)
+    (let ((m (car ms)))
+      (if (and (pairp m) (xan-def-head-p (car m)))
+        (let ((r (xan-t15-rec-def m rc sigs)))
+          (if (null (at r 0)) r (xan-t15-rec-members (cdr ms) rc sigs (cons (at r 1) acc))))
+        (xan-t15-rec-members (cdr ms) rc sigs (cons m acc))))))
+
+;; Rewrite every def of a program, impl members and trait default methods included.
+(def- xan-t15-rec-forms (forms rc sigs acc)
+  (if (null forms)
+    (vec t (reverse acc) nil)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (xan-def-head-p (car f)))
+         (let ((r (xan-t15-rec-def f rc sigs)))
+           (if (null (at r 0)) r (xan-t15-rec-forms (cdr forms) rc sigs (cons (at r 1) acc)))))
+        ((and (pairp f) (member (car f) '(impl trait)) (pairp (cdr f)))
+         (let* ((skip (if (and (eq (car f) 'impl) (pairp (cddr f)) (pairp (nth 2 f)) (not (xan-def-head-p (car (nth 2 f))))
+                               (not (xan-t15-kw-p (car (nth 2 f)))))
+                        3 2))
+                (r (xan-t15-rec-members (xan-t15-dropn f skip) rc sigs nil)))
+           (if (null (at r 0)) r
+             (xan-t15-rec-forms (cdr forms) rc sigs (cons (xan-append-fast (xan-t15-taken f skip) (at r 1)) acc)))))
+        (t (xan-t15-rec-forms (cdr forms) rc sigs (cons f acc)))))))
+
+;; First `n` elements of a list.
+(def xan-t15-taken (xs (n i64)) (if (or (fx<= n 0) (not (pairp xs))) nil (cons (car xs) (xan-t15-taken (cdr xs) (fx- n 1)))))
+
+;; The list after its first `n` elements.
+(def xan-t15-dropn (xs (n i64)) (if (or (fx<= n 0) (not (pairp xs))) xs (xan-t15-dropn (cdr xs) (fx- n 1))))
+
+;; A struct field whose record carries refinement predicates is beyond the direct-field boundary (design 4.7).
+(def- xan-t15-struct-ref-rec (forms rc)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (member (car (car forms)) '(struct defstruct data)))
+     (let ((bad (xan-t15-ref-rec-in (cddr (car forms)) rc)))
+       (if (null bad) (xan-t15-struct-ref-rec (cdr forms) rc) bad)))
+    (t (xan-t15-struct-ref-rec (cdr forms) rc))))
+
+;; First record struct name with refined fields mentioned in a declaration body.
+(def- xan-t15-ref-rec-in (stk rc)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xan-t15-ref-rec-in (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) rc))
+    ((and (stringp (xan-t15-ty-rec (car stk) rc)) (xan-t15-has-preds (at (get (at rc 1) (xan-t15-ty-rec (car stk) rc)) 2)))
+     (str (car stk)))
+    (t (xan-t15-ref-rec-in (cdr stk) rc))))
+
+;; True when a field list carries any refinement predicate.
+(def- xan-t15-has-preds (fs) -> bool
+  (cond ((null fs) nil) ((not (null (at (car fs) 5))) t) (t (xan-t15-has-preds (cdr fs)))))
+
+;; True when a program mentions a record type at all (a record form or a record alias), so other programs take the
+;; untouched fast path.
+(def- xan-t15-records-present-p (forms) -> bool
+  (xan-t15-find-rec-form (xan-t15-strip-quotes forms)))
+
+;; A program with quoted data removed (quoted lists are values, never types).
+(def- xan-t15-strip-quotes (e)
+  (cond
+    ((not (pairp e)) e)
+    ((eq (car e) 'quote) nil)
+    (t (cons (xan-t15-strip-quotes (car e)) (xan-t15-strip-quotes (cdr e))))))
+
+;; True when the program defines a function named `record`, whose calls a type rewrite could not tell apart.
+(def- xan-t15-defines-record-p (forms) -> bool
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (xan-def-head-p (car (car forms))) (pairp (cdr (car forms)))
+          (xan-t15-is (if (pairp (cadr (car forms))) (car (cadr (car forms))) (cadr (car forms))) "record"))
+     t)
+    (t (xan-t15-defines-record-p (cdr forms)))))
+
+;; Wave-T15 record pass: canonicalize every record type into a synthesized struct, rewrite record operations onto
+;; it with the presence and refinement facts of design 4.7, and fail closed outside the modelled subset.
+(def xan-t15-records (forms)
+  (cond
+    ((not (xan-t15-records-present-p forms)) (cons t forms))
+    ((not (null (xan-t15-find-sym (list forms) "__xan_")))
+     (cons nil (cat "Reserved verifier name is not allowed in source: " (str (xan-t15-find-sym (list forms) "__xan_")))))
+    ((xan-t15-defines-record-p forms)
+     (cons nil "Unmodelled record operation: a function named record shadows the record type head"))
+    ((not (null (xan-t15-generic-rec-alias forms)))
+     (cons nil (cat "Unmodelled record operation: generic record alias " (str (xan-t15-generic-rec-alias forms)))))
+    (t
+     (let* ((aliases (xan-t15-collect-aliases forms (map)))
+            (ra (xan-t15-reg-aliases (map-keys aliases) (xan-t15-rctx (map) (map) (map) (map) aliases nil))))
+       (if (null (at ra 0))
+         (cons nil (at ra 1))
+         (let ((tr (xan-t15-rw-types forms (at ra 2))))
+           (if (null (at tr 0))
+             (cons nil (at tr 1))
+             (let* ((rc (at tr 2))
+                    (bad (xan-t15-struct-ref-rec (at tr 1) rc)))
+               (if (not (null bad))
+                 (cons nil (cat "Unmodelled record operation: refined record fields inside struct field type " bad))
+                 (let ((wr (xan-t15-rec-forms (at tr 1) rc (xan-t15-collect-sigs (at tr 1) (map)) nil)))
+                   (if (null (at wr 0))
+                     (cons nil (at wr 1))
+                     (cons t (xan-append-fast (xan-t15-struct-decls rc) (at wr 1))))))))))))))
+
+;;; ============================================================================
+;;; Wave-T15 pass driver
+;;; ============================================================================
+
+;; First space-led symbol anywhere in a declaration header (names, type parameters, impl targets, assoc names).
+(def- xan-t15-space-in (stk)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xan-t15-space-in (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((xan-t15-space-sym-p (car stk)) (car stk))
+    (t (xan-t15-space-in (cdr stk)))))
+
+;; Declared names may never start with a space (design 4.3): scan every declaration header, trait bodies'
+;; associated type names included.
+(def- xan-t15-space-decls (forms)
+  (cond
+    ((null forms) nil)
+    ((not (and (pairp (car forms)) (pairp (cdr (car forms))))) (xan-t15-space-decls (cdr forms)))
+    (t
+     (let* ((f (car forms))
+            (hit (cond
+                   ((member (car f) '(struct defstruct data type newtype))
+                    (xan-t15-space-in (list (cadr f))))
+                   ((eq (car f) 'trait) (xan-t15-space-in (list (cadr f) (xan-t15-assoc-names (cddr f)))))
+                   ((eq (car f) 'impl) (xan-t15-space-in (list (cadr f) (if (pairp (cddr f)) (nth 2 f) nil))))
+                   ((xan-def-head-p (car f)) (if (pairp (cadr f)) (xan-t15-space-in (list (cdr (cadr f)))) nil))
+                   (t nil))))
+       (if (null hit) (xan-t15-space-decls (cdr forms)) hit)))))
+
+;; Associated type names declared in a trait body.
+(def- xan-t15-assoc-names (ms)
+  (cond ((not (pairp ms)) nil)
+        ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type") (pairp (cdr (car ms)))) (cons (cadr (car ms)) (xan-t15-assoc-names (cdr ms))))
+        (t (xan-t15-assoc-names (cdr ms)))))
+
+;; Wave-T15 A+B: a structural record written as an impl target position fails with the compiler's diagnostic,
+;; for single-parameter (Wave-T9C) traits as well as Wave-T15 ones, before any trait pass reads the impl.
+(def xan-t15-rec-impl-err (forms)
+  (cond
+    ((not (pairp forms)) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (pairp (cdr (car forms))))
+     (let* ((f (car forms))
+            (hdr (if (xan-t15-pimpl-p f) (nth 2 f) (cadr f))))
+       (if (and (pairp hdr) (xan-t15-rec-target-p (cdr hdr)))
+         "Impl error: a structural record type cannot be an impl target; wrap it in a struct"
+         (xan-t15-rec-impl-err (cdr forms)))))
+    (t (xan-t15-rec-impl-err (cdr forms)))))
+
+;; True when some position of an impl target tuple is a `(record ...)` / `(!record ...)` form.
+(def- xan-t15-rec-target-p (ts) -> bool
+  (cond ((not (pairp ts)) nil) ((xan-t15-rec-form-p (car ts)) t) (t (xan-t15-rec-target-p (cdr ts)))))
+
+;; Wave-T15 desugar run before the Wave-T9C one: reserved-name checks, then traits (so record arguments reach plain
+;; monomorphic defs), then records.
+(def xan-t15-desugar (forms)
+  (let ((sp (xan-t15-space-decls forms))
+        (rs (xan-t15-find-sym (list forms) "__xt15_")))
+    (cond
+      ((not (null sp)) (xan-t15-space-err sp))
+      ((not (null rs)) (cons nil (cat "Trait error: symbol " (str rs) " uses the reserved __xt15_ namespace")))
+      ((not (null (xan-t15-rec-impl-err forms))) (cons nil (xan-t15-rec-impl-err forms)))
+      (t (xan-let-ok ((tf (xan-t15-traits forms)))
+           (xan-t15-records tf))))))
+
+;;; ============================================================================
+;;; Feature A: multi-parameter traits and associated types -> monomorphic defs
+;;; ============================================================================
+
+;; Canonical key of a type expression (the reader already case-folds symbols).
+(def- xan-t15-tkey (ty) -> str (format-sexp ty))
+
+;; Trait-pass context: #(traits mmap insts pimpls gens legacy assocs sigs) where `traits` maps a Wave-T15 trait to
+;; `#(name tps assocs methods supers)`, `mmap` a method to its trait, `insts` a trait to its instances
+;; `#(trait tuple defs bindings origin)`, `pimpls` a trait to its parameterized impls, `gens` a constrained generic
+;; to `#(name vars constraints form instances)`, `legacy` a single-parameter trait to its concrete impl type keys,
+;; `assocs` an associated type to `(trait . index)` and `sigs` a plain def to `(tvars params ret)`.
+(def- xan-t15-gt (traits mmap insts pimpls gens legacy assocs sigs) (vec traits mmap insts pimpls gens legacy assocs sigs))
+
+;; Header type parameters of a trait form, or nil.
+(def- xan-t15-trait-tps (f)
+  (if (and (pairp (cdr f)) (pairp (cadr f)) (xan-proper-list-p (cadr f))) (cdr (cadr f)) nil))
+
+;; True when a trait body declares an associated type.
+(def- xan-t15-has-assoc-p (ms) -> bool
+  (cond ((not (pairp ms)) nil)
+        ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type")) t)
+        (t (xan-t15-has-assoc-p (cdr ms)))))
+
+;; A Wave-T15 trait: two or more parameters, or associated types.
+(def xan-t15-trait-p (f) -> bool
+  (and (pairp f) (eq (car f) 'trait) (xan-proper-list-p f)
+       (or (fx>= (xan-proper-list-len (xan-t15-trait-tps f)) 2) (xan-t15-has-assoc-p (cddr f)))))
+
+;; A generic header with a `:where` tail.
+(def- xan-t15-where-hdr-p (hdr) -> bool
+  (and (pairp hdr) (xan-proper-list-p hdr) (not (null (member ':where (cdr hdr))))))
+
+;; Program-level presence test for the trait pass.
+(def- xan-t15-traits-present-p (forms) -> bool
+  (cond
+    ((null forms) nil)
+    ((xan-t15-trait-p (car forms)) t)
+    ((and (pairp (car forms)) (xan-def-head-p (car (car forms))) (pairp (cdr (car forms)))
+          (xan-t15-where-hdr-p (cadr (car forms))))
+     t)
+    (t (xan-t15-traits-present-p (cdr forms)))))
+
+;; Shared parameterized-impl rule (design 2.2).
+(def xan-t15-pimpl-p (f) -> bool
+  (and (pairp f) (eq (car f) 'impl) (xan-proper-list-p f) (fx>= (xan-proper-list-len f) 3)
+       (let ((y (nth 2 f)))
+         (and (pairp y) (xan-proper-list-p y) (symbolp (car y)) (not (null (car y)))
+              (not (xan-def-head-p (car y))) (not (xan-t15-kw-p (car y)))))))
+
+;; Validate a distinct, non-keyword, non-space type-variable list.
+(def- xan-t15-chk-tvars (xs (seen (map str bool)) (what str))
+  (cond
+    ((null xs) (cons t nil))
+    ((not (and (symbolp (car xs)) (not (null (car xs))))) (cons nil (cat "Type error: malformed type parameter in " what)))
+    ((xan-t15-space-sym-p (car xs)) (xan-t15-space-err (car xs)))
+    ((xan-t15-kw-p (car xs)) (cons nil (cat "Type error: keyword " (str (car xs)) " is not a type parameter")))
+    ((has seen (str (car xs))) (cons nil (cat "Trait error: " what " declares type parameter " (str (car xs)) " twice")))
+    (t (xan-t15-chk-tvars (cdr xs) (put seen (str (car xs)) t) what))))
+
+;; True when a symbol occurs in a type outside every projection argument.
+(def- xan-t15-mentions-p (ty (v str) assocs) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (equal (str ty) v))
+    ((not (pairp ty)) nil)
+    ((and (symbolp (car ty)) (has assocs (str (car ty)))) nil)
+    (t (xan-t15-mentions-list-p (cdr ty) v assocs))))
+
+;; xan-t15-mentions-p over a list of types.
+(def- xan-t15-mentions-list-p (xs (v str) assocs) -> bool
+  (cond ((not (pairp xs)) nil) ((xan-t15-mentions-p (car xs) v assocs) t) (t (xan-t15-mentions-list-p (cdr xs) v assocs))))
+
+;; Parse a method spec `(m ((x T) ...) -> R ...)` or default `(def m ((x T) ...) -> R body...)` into
+;; `#(name params ret tail default)`.
+(def- xan-t15-parse-method (m)
+  (let* ((is-def (xan-def-head-p (car m)))
+         (nm (if is-def (cadr m) (car m)))
+         (ps (if is-def (nth 2 m) (cadr m)))
+         (rest (if is-def (cdr (cddr m)) (cddr m)))
+         (rt (if (and (pairp rest) (xan-arrow-sym-p (car rest)) (pairp (cdr rest))) (cadr rest) nil)))
+    (vec (string-downcase (str nm)) ps rt rest (if is-def m nil))))
+
+;; Collect one Wave-T15 trait: parameters, associated types, methods (each mentioning every parameter) and
+;; supertrait index maps.
+(def- xan-t15-add-trait (f gt)
+  (let* ((nm (string-downcase (str (car (cadr f)))))
+         (tps (xan-t15-trait-tps f)))
+    (xan-let-ok ((_n (if (xan-t15-space-sym-p (car (cadr f))) (xan-t15-space-err (car (cadr f))) (cons t nil)))
+                 (_p (xan-t15-chk-tvars tps (map) (cat "trait " nm)))
+                 (body (xan-t15-trait-body (cddr f) (map) nil nil nil)))
+      (let ((assocs (at body 0)) (methods (at body 1)) (supers (at body 2)))
+        (xan-let-ok ((_m (xan-t15-chk-methods methods tps assocs nm))
+                     (_s (xan-t15-chk-supers supers tps nm))
+                     (_c (let ((mc (xan-t15-name-clash (xan-t15-mnames methods nil) (at gt 1)))
+                               (ac (xan-t15-name-clash (map-keys assocs) (at gt 6))))
+                           (cond
+                             ((not (null mc)) (cons nil (cat "Trait error: method " mc " is declared by traits " (get (at gt 1) mc) " and " nm)))
+                             ((not (null ac)) (cons nil (cat "Trait error: associated type " ac " is declared by traits " (get (at gt 6) ac) " and " nm)))
+                             ((has (at gt 0) nm) (cons nil (cat "Trait error: duplicate trait " nm)))
+                             (t (cons t nil))))))
+          (cons t (xan-t15-gt (put (at gt 0) nm (vec nm (xan-t15-strs tps) assocs methods supers))
+                              (xan-t15-reg-methods methods nm (at gt 1))
+                              (at gt 2) (at gt 3) (at gt 4) (at gt 5)
+                              (xan-t15-reg-assocs (map-keys assocs) nm (at gt 6)) (at gt 7))))))))
+
+;; Names of a symbol list as strings.
+(def- xan-t15-strs (xs) (if (not (pairp xs)) nil (cons (str (car xs)) (xan-t15-strs (cdr xs)))))
+
+;; Parse a trait body into `(vec assocs methods supers)` (assocs: name -> bounds).
+(def- xan-t15-trait-body (ms assocs methods supers err)
+  (cond
+    ((not (pairp ms)) (cons t (vec assocs (reverse methods) supers)))
+    ((xan-t15-is (car ms) ":super")
+     (if (not (pairp (cdr ms))) (cons nil "Trait error: :super needs a supertrait")
+       (xan-t15-trait-body (cddr ms) assocs methods (xan-t15-super-list (cadr ms)) err)))
+    ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type"))
+     (let ((d (car ms)))
+       (cond
+         ((not (and (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))))) (cons nil "Trait error: malformed associated type"))
+         ((xan-t15-space-sym-p (cadr d)) (xan-t15-space-err (cadr d)))
+         ((has assocs (str (cadr d))) (cons nil (cat "Trait error: associated type " (str (cadr d)) " declared twice")))
+         (t (xan-t15-trait-body (cdr ms) (put assocs (str (cadr d)) (xan-t15-strs (cddr d))) methods supers err)))))
+    ((and (pairp (car ms)) (symbolp (car (car ms))) (xan-proper-list-p (car ms)))
+     (xan-t15-trait-body (cdr ms) assocs (cons (xan-t15-parse-method (car ms)) methods) supers err))
+    (t (cons nil "Trait error: malformed trait entry"))))
+
+;; Normalize a `:super` spec to a list of `(Super tp ...)` forms.
+(def- xan-t15-super-list (sv)
+  (cond ((and (pairp sv) (pairp (car sv))) sv) ((pairp sv) (list sv)) (t (list (list sv)))))
+
+;; Every method mentions every trait parameter outside projections and carries a non-reserved name.
+(def- xan-t15-chk-methods (ms tps assocs (tn str))
+  (cond
+    ((null ms) (cons t nil))
+    ((xan-t9c-reserved-name-p (sym (at (car ms) 0)))
+     (cons nil (cat "Trait error: method name " (at (car ms) 0) " is reserved")))
+    (t
+     (let ((miss (xan-t15-first-unmentioned tps (car ms) assocs)))
+       (if (null miss)
+         (xan-t15-chk-methods (cdr ms) tps assocs tn)
+         (cons nil (cat "Trait error: method " (at (car ms) 0) " of trait " tn " does not mention type parameter " miss)))))))
+
+;; First trait parameter a method's signature never mentions.
+(def- xan-t15-first-unmentioned (tps m assocs)
+  (cond
+    ((null tps) nil)
+    ((or (xan-t15-mentions-list-p (xan-t15-param-tys (at m 1) nil) (str (car tps)) assocs)
+         (xan-t15-mentions-p (at m 2) (str (car tps)) assocs))
+     (xan-t15-first-unmentioned (cdr tps) m assocs))
+    (t (str (car tps)))))
+
+;; Every supertrait argument is one of the declaring trait's parameters.
+(def- xan-t15-chk-supers (ss tps (tn str))
+  (cond
+    ((null ss) (cons t nil))
+    ((not (and (pairp (car ss)) (symbolp (car (car ss))) (xan-t15-all-in (cdr (car ss)) tps)))
+     (cons nil (cat "Trait error: malformed supertrait of " tn)))
+    (t (xan-t15-chk-supers (cdr ss) tps tn))))
+
+;; True when every element of `xs` is a member of `ys`.
+(def- xan-t15-all-in (xs ys) -> bool
+  (cond ((null xs) t) ((member (car xs) ys) (xan-t15-all-in (cdr xs) ys)) (t nil)))
+
+;; Register a trait's method names.
+(def- xan-t15-reg-methods (ms (tn str) mmap)
+  (if (null ms) mmap (xan-t15-reg-methods (cdr ms) tn (put mmap (at (car ms) 0) tn))))
+
+;; First name already registered by another trait (methods and associated types share one namespace per kind).
+(def- xan-t15-name-clash (names (m (map str str)))
+  (cond ((null names) nil) ((has m (car names)) (car names)) (t (xan-t15-name-clash (cdr names) m))))
+
+;; Method names of a method record list.
+(def- xan-t15-mnames (ms acc) (if (null ms) (reverse acc) (xan-t15-mnames (cdr ms) (cons (at (car ms) 0) acc))))
+
+;; Register a trait's associated type names.
+(def- xan-t15-reg-assocs (ks (tn str) amap)
+  (if (null ks) amap (xan-t15-reg-assocs (cdr ks) tn (put amap (car ks) tn))))
+
+;;; ---------------------------------------------------------------------------
+;;; Types: substitution, matching and projection normalization
+;;; ---------------------------------------------------------------------------
+
+;; Substitute type variables (a string-keyed map to types) in a type.
+(def xan-t15-tsubst (ty bm)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (has bm (str ty))) (get bm (str ty)))
+    ((not (pairp ty)) ty)
+    ((eq (car ty) 'quote) ty)
+    (t (cons (xan-t15-tsubst (car ty) bm) (xan-t15-tsubst-list (cdr ty) bm)))))
+
+;; xan-t15-tsubst over a list.
+(def- xan-t15-tsubst-list (xs bm)
+  (if (not (pairp xs)) xs (cons (xan-t15-tsubst (car xs) bm) (xan-t15-tsubst-list (cdr xs) bm))))
+
+;; An imprecise inferred type that binds nothing and contradicts nothing (design 2.6.1).
+(def- xan-t15-wild-p (aty) -> bool
+  (or (null aty) (xan-t15-is aty "any") (eq aty 0)))
+
+;; Checked matcher: match a declared type over `vars` against an inferred type, extending `bm`. Fails on a
+;; constructor or arity mismatch or a conflicting binding; projections are skipped (matched after the rest).
+(def xan-t15-match (pty aty vars bm assocs)
+  (cond
+    ((xan-t15-wild-p aty) (cons t bm))
+    ((and (symbolp pty) (not (null pty)) (member (str pty) vars))
+     (cond
+       ((not (has bm (str pty))) (cons t (put bm (str pty) aty)))
+       ((equal (xan-t15-tkey (get bm (str pty))) (xan-t15-tkey aty)) (cons t bm))
+       (t (cons nil bm))))
+    ((and (pairp pty) (symbolp (car pty)) (has assocs (str (car pty)))) (cons t bm))
+    ((and (symbolp pty) (not (null pty)) (has assocs (str pty))) (cons t bm))
+    ((not (pairp pty)) (cons (equal (xan-t15-tkey pty) (xan-t15-tkey aty)) bm))
+    ((and (symbolp aty) (xan-t15-is aty (string-downcase (str (car pty))))) (cons t bm))
+    ((not (and (pairp aty) (xan-proper-list-p aty) (eq (car aty) (car pty))
+               (fx= (xan-proper-list-len aty) (xan-proper-list-len pty))))
+     (cons nil bm))
+    (t (xan-t15-match-list (cdr pty) (cdr aty) vars bm assocs))))
+
+;; xan-t15-match over two equal-length lists.
+(def- xan-t15-match-list (ps as vars bm assocs)
+  (if (not (pairp ps))
+    (cons t bm)
+    (let ((r (xan-t15-match (car ps) (car as) vars bm assocs)))
+      (if (null (car r)) r (xan-t15-match-list (cdr ps) (cdr as) vars (cdr r) assocs)))))
+
+;; Most normalization steps one top-level form may spend (design 2.6 step 7).
+(def- xan-t15-budget () 4096)
+
+;; Normalize every projection in a concrete type through the instance table; returns `(cons ok ty-or-err)`.
+;; Unresolvable projections fail closed; the step budget bounds cyclic bindings.
+(def xan-t15-norm (ty gt (fuel i64))
+  (cond
+    ((fx<= fuel 0) (cons nil "Type error: trait resolution exceeded its work budget"))
+    ((not (pairp ty)) (cons t ty))
+    ((eq (car ty) 'quote) (cons t ty))
+    (t
+     (let ((args (xan-t15-norm-list (cdr ty) gt (fx- fuel 1) nil)))
+       (cond
+         ((null (car args)) args)
+         ((and (symbolp (car ty)) (has (at gt 6) (str (car ty))))
+          (let ((b (xan-t15-proj-binding (str (car ty)) (cdr args) gt)))
+            (if (null (car b)) b (xan-t15-norm (cdr b) gt (fx- fuel 8)))))
+         (t (cons t (cons (car ty) (cdr args)))))))))
+
+;; xan-t15-norm over a list of types.
+(def- xan-t15-norm-list (xs gt (fuel i64) acc)
+  (if (not (pairp xs))
+    (cons t (reverse acc))
+    (let ((r (xan-t15-norm (car xs) gt fuel)))
+      (if (null (car r)) r (xan-t15-norm-list (cdr xs) gt fuel (cons (cdr r) acc))))))
+
+;; The binding of associated type `a` at a concrete tuple, through the instance table.
+(def- xan-t15-proj-binding ((a str) tuple gt)
+  (let* ((tn (get (at gt 6) a))
+         (inst (xan-t15-find-inst tn tuple gt)))
+    (if (null inst)
+      (cons nil (cat "Type error: projection (" a " " (xan-t15-tuple-text tuple) ") has no impl"))
+      (cons t (get-or (at inst 3) a nil)))))
+
+;; Space-separated type keys of a tuple.
+(def- xan-t15-tuple-text (tuple) -> str
+  (cond
+    ((null tuple) "")
+    ((null (cdr tuple)) (xan-t15-tkey (car tuple)))
+    (t (cat (xan-t15-tkey (car tuple)) " " (xan-t15-tuple-text (cdr tuple))))))
+
+;; Instance of trait `tn` at an exact tuple, or nil.
+(def xan-t15-find-inst ((tn str) tuple gt)
+  (xan-t15-find-inst-loop (get-or (at gt 2) tn nil) (xan-t15-tkey tuple)))
+
+;; Loop of xan-t15-find-inst.
+(def- xan-t15-find-inst-loop (is (k str))
+  (cond ((null is) nil) ((equal (xan-t15-tkey (at (car is) 1)) k) (car is)) (t (xan-t15-find-inst-loop (cdr is) k))))
+
+;;; ---------------------------------------------------------------------------
+;;; Impls: concrete tuples, parameterized patterns, bindings and coherence
+;;; ---------------------------------------------------------------------------
+
+;; Split impl members into `(vec defs bindings)` (method name -> def form, associated type -> bound type).
+(def- xan-t15-impl-members (ms defs binds (tn str))
+  (cond
+    ((not (pairp ms)) (cons t (vec defs binds)))
+    ((and (pairp (car ms)) (xan-def-head-p (car (car ms))) (pairp (cdr (car ms))) (symbolp (cadr (car ms))))
+     (let ((mn (string-downcase (str (cadr (car ms))))))
+       (if (has defs mn)
+         (cons nil (cat "Impl error: method " mn " defined twice in an impl of " tn))
+         (xan-t15-impl-members (cdr ms) (put defs mn (car ms)) binds tn))))
+    ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type") (fx= (xan-proper-list-len (car ms)) 3)
+          (symbolp (cadr (car ms))))
+     (let ((an (str (cadr (car ms)))))
+       (if (has binds an)
+         (cons nil (cat "Impl error: associated type " an " bound twice in an impl of " tn))
+         (xan-t15-impl-members (cdr ms) defs (put binds an (nth 2 (car ms))) tn))))
+    (t (cons nil (cat "Impl error: malformed impl member in an impl of " tn)))))
+
+;; Every method is defined or defaulted, every defined name is a method, and every associated type is bound once.
+(def- xan-t15-chk-impl (tr defs binds (what str))
+  (let ((missing (xan-t15-missing-method (at tr 3) defs))
+        (unknown (xan-t15-unknown-key (map-keys defs) (xan-t15-method-names (at tr 3) (map))))
+        (unbound (xan-t15-unknown-key (map-keys (at tr 2)) binds))
+        (stray (xan-t15-unknown-key (map-keys binds) (at tr 2))))
+    (cond
+      ((not (null missing)) (cons nil (cat "Impl error: impl of trait " (at tr 0) " for " what " does not define method " missing)))
+      ((not (null unknown)) (cons nil (cat "Impl error: " unknown " is not a method of trait " (at tr 0))))
+      ((not (null unbound)) (cons nil (cat "Impl error: impl of trait " (at tr 0) " for " what " does not bind associated type " unbound)))
+      ((not (null stray)) (cons nil (cat "Impl error: " stray " is not an associated type of trait " (at tr 0))))
+      (t (cons t nil)))))
+
+;; First method with neither an impl definition nor a default.
+(def- xan-t15-missing-method (ms defs)
+  (cond ((null ms) nil)
+        ((or (has defs (at (car ms) 0)) (not (null (at (car ms) 4)))) (xan-t15-missing-method (cdr ms) defs))
+        (t (at (car ms) 0))))
+
+;; Method names as a set.
+(def- xan-t15-method-names (ms acc) (if (null ms) acc (xan-t15-method-names (cdr ms) (put acc (at (car ms) 0) t))))
+
+;; First key absent from a map.
+(def- xan-t15-unknown-key (ks m)
+  (cond ((null ks) nil) ((has m (car ks)) (xan-t15-unknown-key (cdr ks) m)) (t (car ks))))
+
+;; An impl target: a non-space type name or a symbol-headed type, never a structural record.
+(def- xan-t15-target-bad (ts)
+  (cond
+    ((not (pairp ts)) nil)
+    ((xan-t15-space-sym-p (car ts)) (cat "Type error: type name |" (str (car ts)) "| is reserved: names may not start with a space"))
+    ((xan-t15-rec-form-p (car ts)) "Impl error: a structural record type cannot be an impl target; wrap it in a struct")
+    ((not (or (and (symbolp (car ts)) (not (null (car ts))) (not (xan-t15-kw-p (car ts))))
+              (and (pairp (car ts)) (xan-proper-list-p (car ts)) (symbolp (car (car ts))))))
+     "Impl error: malformed impl target")
+    (t (xan-t15-target-bad (cdr ts)))))
+
+;; Collect one concrete impl of a Wave-T15 trait as an instance.
+(def- xan-t15-add-cimpl (f gt)
+  (let* ((tn (string-downcase (str (car (cadr f)))))
+         (tr (get (at gt 0) tn))
+         (tuple (cdr (cadr f))))
+    (cond
+      ((not (fx= (xan-proper-list-len tuple) (xan-proper-list-len (at tr 1))))
+       (cons nil (cat "Type error: trait " tn " expects " (str (xan-proper-list-len (at tr 1))) " type arguments, got "
+                      (str (xan-proper-list-len tuple)))))
+      ((not (null (xan-t15-target-bad tuple))) (cons nil (xan-t15-target-bad tuple)))
+      (t
+       (xan-let-ok ((mb (xan-t15-impl-members (cddr f) (map) (map) tn))
+                    (_c (xan-t15-chk-impl tr (at mb 0) (at mb 1) (xan-t15-tuple-text tuple))))
+         (cons t (xan-t15-gt (at gt 0) (at gt 1)
+                   (put (at gt 2) tn (xan-append-fast (get-or (at gt 2) tn nil) (list (vec tn tuple (at mb 0) (at mb 1) 'concrete))))
+                   (at gt 3) (at gt 4) (at gt 5) (at gt 6) (at gt 7))))))))
+
+;; Variables of a parameterized impl's declarations, with their single-parameter bounds: `((var bound ...) ...)`.
+(def- xan-t15-pdecls (ds acc)
+  (cond
+    ((not (pairp ds)) (reverse acc))
+    ((pairp (car ds)) (xan-t15-pdecls (cdr ds) (cons (xan-t15-strs (car ds)) acc)))
+    (t (xan-t15-pdecls (cdr ds) (cons (list (str (car ds))) acc)))))
+
+;; Every impl variable occurring in a pattern list, in order (so repeats are visible).
+(def- xan-t15-pat-vars (ps vars acc)
+  (cond
+    ((not (pairp ps)) acc)
+    ((and (symbolp (car ps)) (not (null (car ps))) (member (str (car ps)) vars)) (xan-t15-pat-vars (cdr ps) vars (cons (str (car ps)) acc)))
+    ((pairp (car ps)) (xan-t15-pat-vars (cdr ps) vars (xan-t15-pat-vars (cdr (car ps)) vars acc)))
+    (t (xan-t15-pat-vars (cdr ps) vars acc))))
+
+;; First repeated element of a list.
+(def- xan-t15-first-dup (xs (seen (map str bool)))
+  (cond ((null xs) nil) ((has seen (car xs)) (car xs)) (t (xan-t15-first-dup (cdr xs) (put seen (car xs) t)))))
+
+;; True when some pattern position is not a bare impl variable.
+(def- xan-t15-anchored-p (ps vars) -> bool
+  (cond ((not (pairp ps)) nil)
+        ((and (symbolp (car ps)) (member (str (car ps)) vars)) (xan-t15-anchored-p (cdr ps) vars))
+        (t t)))
+
+;; Collect one parameterized impl of a Wave-T15 trait: linear anchored patterns over its declared variables.
+(def- xan-t15-add-pimpl (f gt)
+  (let* ((head (nth 2 f))
+         (tn (string-downcase (str (car head))))
+         (tr (get (at gt 0) tn))
+         (decls (xan-t15-pdecls (cadr f) nil))
+         (vars (xan-t15-map-car decls))
+         (pats (cdr head)))
+    (xan-let-ok ((_v (xan-t15-chk-tvars (xan-t15-syms vars) (map) (cat "an impl of " tn)))
+                 (mb (xan-t15-impl-members (xan-t15-dropn f 3) (map) (map) tn)))
+      (cond
+        ((not (fx= (xan-proper-list-len pats) (xan-proper-list-len (at tr 1))))
+         (cons nil (cat "Type error: trait " tn " expects " (str (xan-proper-list-len (at tr 1))) " type arguments, got "
+                        (str (xan-proper-list-len pats)))))
+        ((not (null (xan-t15-target-bad pats))) (cons nil (xan-t15-target-bad pats)))
+        ((not (null (xan-t15-first-dup (xan-t15-pat-vars pats vars nil) (map))))
+         (cons nil (cat "Impl error: impl variable " (xan-t15-first-dup (xan-t15-pat-vars pats vars nil) (map))
+                        " occurs twice in the target of trait " tn)))
+        ((not (xan-t15-anchored-p pats vars)) (cons nil (cat "Impl error: impl of " tn " must anchor at least one position")))
+        (t
+         (xan-let-ok ((_c (xan-t15-chk-impl tr (at mb 0) (at mb 1) (xan-t15-tuple-text pats))))
+           (cons t (xan-t15-gt (at gt 0) (at gt 1) (at gt 2)
+                     (put (at gt 3) tn (cons (vec tn decls pats (at mb 0) (at mb 1)) (get-or (at gt 3) tn nil)))
+                     (at gt 4) (at gt 5) (at gt 6) (at gt 7)))))))))
+
+;; First elements of a list of lists.
+(def- xan-t15-map-car (xs) (if (not (pairp xs)) nil (cons (car (car xs)) (xan-t15-map-car (cdr xs)))))
+
+;; Strings as symbols.
+(def- xan-t15-syms (xs) (if (not (pairp xs)) nil (cons (sym (car xs)) (xan-t15-syms (cdr xs)))))
+
+;; Instantiate a parameterized impl at a concrete tuple when its patterns match and its variable bounds hold.
+(def- xan-t15-pimpl-try (pi tuple gt)
+  (let* ((vars (xan-t15-map-car (at pi 1)))
+         (m (xan-t15-match-list (at pi 2) tuple vars (map) (map))))
+    (if (or (null (car m)) (not (xan-t15-all-bound vars (cdr m))) (not (xan-t15-bounds-ok (at pi 1) (cdr m) gt)))
+      nil
+      (vec (at pi 0) tuple (xan-t15-subst-defs (map-keys (at pi 3)) (at pi 3) (cdr m) (map))
+           (xan-t15-subst-binds (map-keys (at pi 4)) (at pi 4) (cdr m) (map)) 'param))))
+
+;; True when every variable is bound.
+(def- xan-t15-all-bound (vars bm) -> bool
+  (cond ((null vars) t) ((has bm (car vars)) (xan-t15-all-bound (cdr vars) bm)) (t nil)))
+
+;; Single-parameter bounds of impl variables, checked against legacy impls and Wave-T15 instances.
+(def- xan-t15-bounds-ok (decls bm gt) -> bool
+  (cond
+    ((null decls) t)
+    ((xan-t15-has-all (cdr (car decls)) (get bm (car (car decls))) gt) (xan-t15-bounds-ok (cdr decls) bm gt))
+    (t nil)))
+
+;; True when a type implements every listed single-parameter trait.
+(def- xan-t15-has-all (trs ty gt) -> bool
+  (cond ((null trs) t) ((xan-t15-has-impl1 (car trs) ty gt) (xan-t15-has-all (cdr trs) ty gt)) (t nil)))
+
+;; True when a type implements a single-parameter trait: a legacy concrete impl or a Wave-T15 instance. A legacy
+;; parameterized impl never counts here (its element bounds are not re-checked), so such a bound fails closed.
+(def xan-t15-has-impl1 ((tn str) ty gt) -> bool
+  (or (not (null (member (xan-t15-tkey ty) (get-or (at gt 5) tn nil))))
+      (not (null (xan-t15-find-inst tn (list ty) gt)))))
+
+;; Substitute impl variables in the parameter and return annotations of every member def.
+(def- xan-t15-subst-defs (ks defs bm acc)
+  (if (null ks) acc
+    (xan-t15-subst-defs (cdr ks) defs bm (put acc (car ks) (xan-t15-subst-def (get defs (car ks)) bm)))))
+
+;; Substitute impl variables in the bound types of associated types.
+(def- xan-t15-subst-binds (ks binds bm acc)
+  (if (null ks) acc
+    (xan-t15-subst-binds (cdr ks) binds bm (put acc (car ks) (xan-t15-tsubst (get binds (car ks)) bm)))))
+
+;; Substitute type variables in a def's annotations (value symbols of the same spelling are untouched).
+(def xan-t15-subst-def (d bm)
+  (xan-t15-map-annots d (lambda (ty) (xan-t15-tsubst ty bm))))
+
+;; Apply a type function to every annotation of a def: parameter types, the return type, typed let binders and
+;; lambda parameters and returns in the body.
+(def xan-t15-map-annots (d fn)
+  (let* ((sp (xan-t15-split-tail (cdr (cddr d)))))
+    (xan-append-fast (list (car d) (cadr d) (xan-t15-ma-params (nth 2 d) fn))
+      (xan-append-fast (xan-t15-ma-prefix (car sp) fn) (xan-t15-ma-body-list (cdr sp) fn)))))
+
+;; Map the `-> R` part of a def prefix.
+(def- xan-t15-ma-prefix (pre fn)
+  (if (and (pairp pre) (xan-arrow-sym-p (car pre)) (pairp (cdr pre)))
+    (cons (car pre) (cons (funcall fn (cadr pre)) (cddr pre)))
+    pre))
+
+;; Map the types of a parameter list.
+(def- xan-t15-ma-params (ps fn)
+  (cond
+    ((not (pairp ps)) ps)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))))
+     (cons (cons (car (car ps)) (cons (funcall fn (cadr (car ps))) (cddr (car ps)))) (xan-t15-ma-params (cdr ps) fn)))
+    (t (cons (car ps) (xan-t15-ma-params (cdr ps) fn)))))
+
+;; Map the annotations of a list of body forms.
+(def- xan-t15-ma-body-list (xs fn)
+  (if (not (pairp xs)) xs (cons (xan-t15-ma-body (car xs) fn) (xan-t15-ma-body-list (cdr xs) fn))))
+
+;; Map the annotations of one body form.
+(def- xan-t15-ma-body (e fn)
+  (cond
+    ((not (and (pairp e) (xan-proper-list-p e))) e)
+    ((eq (car e) 'quote) e)
+    ((and (member (car e) '(let let*)) (pairp (cdr e)) (xan-proper-list-p (cadr e)))
+     (cons (car e) (cons (xan-t15-ma-binders (cadr e) fn) (xan-t15-ma-body-list (cddr e) fn))))
+    ((and (eq (car e) 'lambda) (pairp (cdr e)) (xan-proper-list-p (cadr e)))
+     (cons 'lambda (cons (xan-t15-ma-params (cadr e) fn)
+                         (if (and (pairp (cddr e)) (xan-arrow-sym-p (nth 2 e)) (pairp (cdr (cddr e))))
+                           (cons (nth 2 e) (cons (funcall fn (nth 3 e)) (xan-t15-ma-body-list (cdr (cdr (cddr e))) fn)))
+                           (xan-t15-ma-body-list (cddr e) fn)))))
+    (t (cons (car e) (xan-t15-ma-body-list (cdr e) fn)))))
+
+;; Map typed let binders.
+(def- xan-t15-ma-binders (bs fn)
+  (cond
+    ((not (pairp bs)) bs)
+    ((and (pairp (car bs)) (pairp (car (car bs))) (pairp (cdr (car (car bs)))))
+     (cons (cons (list (car (car (car bs))) (funcall fn (cadr (car (car bs))))) (xan-t15-ma-body-list (cdr (car bs)) fn))
+           (xan-t15-ma-binders (cdr bs) fn)))
+    (t (cons (xan-t15-ma-body-list (car bs) fn) (xan-t15-ma-binders (cdr bs) fn)))))
+
+;; Two impl target positions unify (a bare impl variable unifies with anything).
+(def- xan-t15-unify-pos (p q vp vq) -> bool
+  (cond
+    ((and (symbolp p) (not (null p)) (member (str p) vp)) t)
+    ((and (symbolp q) (not (null q)) (member (str q) vq)) t)
+    ((and (pairp p) (pairp q) (eq (car p) (car q)) (fx= (xan-proper-list-len p) (xan-proper-list-len q)))
+     (xan-t15-unify-list (cdr p) (cdr q) vp vq))
+    (t (equal (xan-t15-tkey p) (xan-t15-tkey q)))))
+
+;; xan-t15-unify-pos over two equal-length position lists.
+(def- xan-t15-unify-list (ps qs vp vq) -> bool
+  (cond ((not (pairp ps)) t) ((xan-t15-unify-pos (car ps) (car qs) vp vq) (xan-t15-unify-list (cdr ps) (cdr qs) vp vq)) (t nil)))
+
+;; Coherence (design 2.5): no two impls of one trait may have unifying target tuples.
+(def- xan-t15-chk-overlap (tns gt)
+  (if (null tns)
+    (cons t nil)
+    (let* ((tn (car tns))
+           (pats (xan-append-fast (xan-t15-inst-pats (get-or (at gt 2) tn nil) nil) (xan-t15-pimpl-pats (get-or (at gt 3) tn nil) nil)))
+           (bad (xan-t15-first-overlap pats)))
+      (if (null bad)
+        (xan-t15-chk-overlap (cdr tns) gt)
+        (cons nil (cat "Impl error: overlapping impls of trait " tn " for " bad))))))
+
+;; Concrete impl targets as `(tuple . vars)` (instances made from parameterized impls are covered by their pattern).
+(def- xan-t15-inst-pats (is acc)
+  (cond ((null is) acc)
+        ((eq (at (car is) 4) 'concrete) (xan-t15-inst-pats (cdr is) (cons (cons (at (car is) 1) nil) acc)))
+        (t (xan-t15-inst-pats (cdr is) acc))))
+
+;; Parameterized impl targets as `(patterns . vars)`.
+(def- xan-t15-pimpl-pats (ps acc)
+  (if (null ps) acc (xan-t15-pimpl-pats (cdr ps) (cons (cons (at (car ps) 2) (xan-t15-map-car (at (car ps) 1))) acc))))
+
+;; First overlapping pair, described as `<t1> and <t2>`.
+(def- xan-t15-first-overlap (pats)
+  (cond
+    ((null pats) nil)
+    (t (let ((hit (xan-t15-overlap-with (car pats) (cdr pats))))
+         (if (null hit) (xan-t15-first-overlap (cdr pats)) hit)))))
+
+;; Overlap of one target with any later one.
+(def- xan-t15-overlap-with (p qs)
+  (cond
+    ((null qs) nil)
+    ((xan-t15-unify-list (car p) (car (car qs)) (cdr p) (cdr (car qs)))
+     (cat "(" (xan-t15-tuple-text (car p)) ") and (" (xan-t15-tuple-text (car (car qs))) ")"))
+    (t (xan-t15-overlap-with p (cdr qs)))))
+
+;; A bound associated type must be a modelled type: no function types, no uniqueness and no unresolved projection.
+(def- xan-t15-modelled-ty-p (ty) -> bool
+  (cond
+    ((symbolp ty) (not (or (xan-sym-bang-p ty) (xan-t15-is ty "fn"))))
+    ((not (and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)))) nil)
+    ((or (xan-t15-is (car ty) "fn") (xan-sym-bang-p (car ty)) (eq (car ty) 'quote)) nil)
+    (t (xan-t15-modelled-list-p (cdr ty)))))
+
+;; xan-t15-modelled-ty-p over type arguments.
+(def- xan-t15-modelled-list-p (xs) -> bool
+  (cond ((not (pairp xs)) t) ((xan-t15-modelled-ty-p (car xs)) (xan-t15-modelled-list-p (cdr xs))) (t nil)))
+
+;; Per-instance checks: supertrait obligations (through their index maps) and associated type bindings (normalized,
+;; modelled and meeting their declared bounds).
+(def- xan-t15-chk-insts (is gt)
+  (if (null is)
+    (cons t nil)
+    (let* ((inst (car is))
+           (tr (get (at gt 0) (at inst 0))))
+      (xan-let-ok ((_s (xan-t15-chk-inst-supers (at tr 4) tr inst gt))
+                   (_b (xan-t15-chk-inst-binds (map-keys (at tr 2)) tr inst gt)))
+        (xan-t15-chk-insts (cdr is) gt)))))
+
+;; Supertrait obligations of one instance.
+(def- xan-t15-chk-inst-supers (ss tr inst gt)
+  (if (null ss)
+    (cons t nil)
+    (let* ((sup (string-downcase (str (car (car ss)))))
+           (bm (xan-t15-zip-map (at tr 1) (at inst 1) (map)))
+           (tup (xan-t15-tsubst-list (cdr (car ss)) bm))
+           (ok (if (has (at gt 0) sup)
+                 (not (null (xan-t15-find-inst sup tup gt)))
+                 (and (fx= (xan-proper-list-len tup) 1) (xan-t15-has-impl1 sup (car tup) gt)))))
+      (if ok
+        (xan-t15-chk-inst-supers (cdr ss) tr inst gt)
+        (cons nil (cat "Type error: types (" (xan-t15-tuple-text tup) ") do not implement trait " sup
+                       " required by the impl of " (at tr 0) " for (" (xan-t15-tuple-text (at inst 1)) ")"))))))
+
+;; Map from names to values, pairwise.
+(def xan-t15-zip-map (ks vs acc)
+  (if (or (not (pairp ks)) (not (pairp vs))) acc (xan-t15-zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Associated type bindings of one instance.
+(def- xan-t15-chk-inst-binds (as tr inst gt)
+  (if (null as)
+    (cons t nil)
+    (let* ((a (car as))
+           (n (xan-t15-norm (get-or (at inst 3) a nil) gt (xan-t15-budget))))
+      (cond
+        ((null (car n)) n)
+        ((not (xan-t15-modelled-ty-p (cdr n)))
+         (cons nil (cat "Unmodelled associated type binding: " a " = " (xan-t15-tkey (cdr n)) " in the impl of "
+                        (at tr 0) " for (" (xan-t15-tuple-text (at inst 1)) ")")))
+        ((not (xan-t15-has-all (get (at tr 2) a) (cdr n) gt))
+         (cons nil (cat "Type error: associated type " a " = " (xan-t15-tkey (cdr n)) " does not meet its bounds")))
+        (t (xan-t15-chk-inst-binds (cdr as) tr inst gt))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Constrained generics: `:where` headers, closed-world instances, equality constraints
+;;; ---------------------------------------------------------------------------
+
+;; Split a generic header tail at `:where` into `(cons pre post)`; `post` is `'none` without `:where`.
+(def- xan-t15-split-where (xs acc)
+  (cond
+    ((not (pairp xs)) (cons (reverse acc) 'none))
+    ((eq (car xs) ':where) (cons (reverse acc) (cdr xs)))
+    (t (xan-t15-split-where (cdr xs) (cons (car xs) acc)))))
+
+;; Variables and shorthand constraints of a header's pre-`:where` part: `(cons vars constraints)`.
+(def- xan-t15-pre-vars (ps vars cs)
+  (cond
+    ((not (pairp ps)) (cons (reverse vars) (reverse cs)))
+    ((and (pairp (car ps)) (symbolp (car (car ps))))
+     (xan-t15-pre-vars (cdr ps) (cons (str (car (car ps))) vars) (xan-t15-shorthand (cdr (car ps)) (car (car ps)) cs)))
+    ((and (symbolp (car ps)) (not (null (car ps))) (not (xan-sym-bang-p (car ps))) (not (numberp (car ps))))
+     (xan-t15-pre-vars (cdr ps) (cons (str (car ps)) vars) cs))
+    (t (xan-t15-pre-vars (cdr ps) vars cs))))
+
+;; `(a Ord Eq)` means `(Ord a) (Eq a)`.
+(def- xan-t15-shorthand (trs v cs) (if (not (pairp trs)) cs (xan-t15-shorthand (cdr trs) v (cons (list (car trs) v) cs))))
+
+;; True when a header (shorthand or `:where`) involves a Wave-T15 trait, so the generic is monomorphized here.
+(def- xan-t15-gen-p (hdr gt) -> bool
+  (and (pairp hdr) (xan-proper-list-p hdr)
+       (let ((sw (xan-t15-split-where (cdr hdr) nil)))
+         (or (not (eq (cdr sw) 'none))
+             (xan-t15-cs-t15-p (cdr (xan-t15-pre-vars (car sw) nil nil)) gt)))))
+
+;; True when some constraint names a Wave-T15 trait.
+(def- xan-t15-cs-t15-p (cs gt) -> bool
+  (cond ((not (pairp cs)) nil)
+        ((and (pairp (car cs)) (symbolp (car (car cs))) (has (at gt 0) (string-downcase (str (car (car cs)))))) t)
+        (t (xan-t15-cs-t15-p (cdr cs) gt))))
+
+;; True when every constraint is a single-parameter legacy trait over a header variable (left to Wave-T9C).
+(def- xan-t15-legacy-only-p (cs vars gt) -> bool
+  (cond ((not (pairp cs)) t)
+        ((and (pairp (car cs)) (fx= (xan-proper-list-len (car cs)) 2) (symbolp (car (car cs))) (not (eq (car (car cs)) '=))
+              (not (has (at gt 0) (string-downcase (str (car (car cs)))))) (symbolp (cadr (car cs)))
+              (member (str (cadr (car cs))) vars))
+         (xan-t15-legacy-only-p (cdr cs) vars gt))
+        (t nil)))
+
+;; Rewrite a legacy-only `:where` header into the Wave-T9C shorthand `(f (a Ord Eq) ...)`.
+(def- xan-t15-to-shorthand (hdr cs)
+  (cons (car hdr) (xan-t15-shorthand-params (car (xan-t15-split-where (cdr hdr) nil)) cs)))
+
+;; Attach every constraint on a variable to its header entry.
+(def- xan-t15-shorthand-params (ps cs)
+  (if (not (pairp ps))
+    nil
+    (let* ((p (car ps))
+           (v (if (pairp p) (car p) p))
+           (old (if (pairp p) (cdr p) nil))
+           (more (xan-t15-traits-on v cs)))
+      (cons (if (and (null old) (null more)) p (cons v (xan-append-fast old more))) (xan-t15-shorthand-params (cdr ps) cs)))))
+
+;; Trait names constraining one variable.
+(def- xan-t15-traits-on (v cs)
+  (cond ((not (pairp cs)) nil)
+        ((and (pairp (car cs)) (eq (cadr (car cs)) v)) (cons (car (car cs)) (xan-t15-traits-on v (cdr cs))))
+        (t (xan-t15-traits-on v (cdr cs)))))
+
+;; Validate every constraint: known trait at its arity, or an equality over a projection; an empty `:where` and
+;; malformed entries are rejected.
+(def- xan-t15-chk-cs (cs gt (g str))
+  (cond
+    ((null cs) (cons t nil))
+    ((not (and (pairp (car cs)) (xan-proper-list-p (car cs)) (symbolp (car (car cs))))) (cons nil (cat "Type error: malformed constraint in " g)))
+    ((eq (car (car cs)) '=)
+     (if (and (fx= (xan-proper-list-len (car cs)) 3) (pairp (cadr (car cs))) (symbolp (car (cadr (car cs))))
+              (has (at gt 6) (str (car (cadr (car cs))))))
+       (xan-t15-chk-cs (cdr cs) gt g)
+       (cons nil (cat "Type error: malformed equality constraint in " g))))
+    ((has (at gt 0) (string-downcase (str (car (car cs)))))
+     (let ((n (xan-proper-list-len (at (get (at gt 0) (string-downcase (str (car (car cs))))) 1))))
+       (if (fx= n (xan-proper-list-len (cdr (car cs))))
+         (xan-t15-chk-cs (cdr cs) gt g)
+         (cons nil (cat "Type error: trait " (string-downcase (str (car (car cs)))) " expects " (str n)
+                        " type arguments, got " (str (xan-proper-list-len (cdr (car cs)))))))))
+    ((fx= (xan-proper-list-len (car cs)) 2) (xan-t15-chk-cs (cdr cs) gt g))
+    (t (cons nil (cat "Type error: constraint " (format-sexp (car cs)) " names no known trait")))))
+
+;; First header variable that occurs in no parameter type and no return type outside projections (design A10).
+(def- xan-t15-undetermined (vars ptys rt assocs)
+  (cond ((null vars) nil)
+        ((or (xan-t15-mentions-list-p ptys (car vars) assocs) (xan-t15-mentions-p rt (car vars) assocs))
+         (xan-t15-undetermined (cdr vars) ptys rt assocs))
+        (t (car vars))))
+
+;; Projections in a list of types: `((assoc . args) ...)`.
+(def- xan-t15-projs (stk assocs acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk))) (xan-t15-projs (cdr stk) assocs acc))
+    ((and (symbolp (car (car stk))) (has assocs (str (car (car stk)))))
+     (xan-t15-projs (cdr stk) assocs (cons (car stk) acc)))
+    (t (xan-t15-projs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) assocs acc))))
+
+;; Every projection in a signature is entailed by a constraint naming its trait (design 3.4).
+(def- xan-t15-chk-entail (prs cs gt)
+  (cond
+    ((null prs) (cons t nil))
+    ((xan-t15-entailed-p (get (at gt 6) (str (car (car prs)))) (cdr (car prs)) cs) (xan-t15-chk-entail (cdr prs) cs gt))
+    (t (cons nil (cat "Type error: projection " (format-sexp (car prs)) " requires a ("
+                      (get (at gt 6) (str (car (car prs)))) " " (xan-t15-tuple-text (cdr (car prs))) ") constraint")))))
+
+;; True when some constraint is exactly `(Trait args...)`.
+(def- xan-t15-entailed-p ((tn str) args cs) -> bool
+  (cond ((null cs) nil)
+        ((and (pairp (car cs)) (symbolp (car (car cs))) (equal (string-downcase (str (car (car cs)))) tn)
+              (equal (xan-t15-tkey (cdr (car cs))) (xan-t15-tkey args)))
+         t)
+        (t (xan-t15-entailed-p tn args (cdr cs)))))
+
+;; Most instances one generic may have (closed-world enumeration cap, as Wave-T9C).
+(def- xan-t15-inst-cap () 64)
+
+;; Closed-world solutions of a constraint list: bindings of header variables under which every Wave-T15
+;; constraint has an instance, every legacy bound holds and every equality constraint normalizes equal.
+(def- xan-t15-solve (cs vars sols gt)
+  (cond
+    ((null sols) nil)
+    ((null cs) sols)
+    ((fx> (xan-proper-list-len sols) (xan-t15-inst-cap)) sols)
+    (t (xan-t15-solve (cdr cs) vars (xan-t15-solve-one (car cs) vars sols gt nil) gt))))
+
+;; Extend or filter every solution by one constraint.
+(def- xan-t15-solve-one (c vars sols gt acc)
+  (if (null sols)
+    acc
+    (xan-t15-solve-one c vars (cdr sols) gt (xan-append-fast (xan-t15-extend c vars (car sols) gt) acc))))
+
+;; All extensions of one solution by one constraint.
+(def- xan-t15-extend (c vars s gt)
+  (let ((tn (string-downcase (str (car c)))))
+    (cond
+      ((eq (car c) '=) (if (xan-t15-eq-holds (cadr c) (nth 2 c) s gt) (list s) nil))
+      ((has (at gt 0) tn) (xan-t15-ext-insts (cdr c) vars s (get-or (at gt 2) tn nil) nil))
+      ((and (symbolp (cadr c)) (has s (str (cadr c))))
+       (if (xan-t15-has-impl1 tn (get s (str (cadr c))) gt) (list s) nil))
+      ((symbolp (cadr c)) (xan-t15-ext-legacy (str (cadr c)) s (get-or (at gt 5) tn nil) nil))
+      (t nil))))
+
+;; Extensions of a solution through every instance of a Wave-T15 trait.
+(def- xan-t15-ext-insts (args vars s is acc)
+  (if (null is)
+    acc
+    (let ((m (xan-t15-match-list args (at (car is) 1) vars s (map))))
+      (xan-t15-ext-insts args vars s (cdr is) (if (car m) (cons (cdr m) acc) acc)))))
+
+;; Extensions of a solution through every concrete legacy impl type of a single-parameter trait.
+(def- xan-t15-ext-legacy ((v str) s keys acc)
+  (cond
+    ((null keys) acc)
+    ((string-eq-at (car keys) 0 "ctor:") (xan-t15-ext-legacy v s (cdr keys) acc))
+    (t (let ((pr (try-parse-lisp (car keys))))
+         (xan-t15-ext-legacy v s (cdr keys) (if (eq (at pr 0) 'ok) (cons (put s v (at pr 1)) acc) acc))))))
+
+;; An equality constraint holds under a solution when both sides normalize to one type.
+(def- xan-t15-eq-holds (lhs rhs s gt) -> bool
+  (let ((a (xan-t15-norm (xan-t15-tsubst lhs s) gt (xan-t15-budget)))
+        (b (xan-t15-norm (xan-t15-tsubst rhs s) gt (xan-t15-budget))))
+    (and (car a) (car b) (equal (xan-t15-tkey (cdr a)) (xan-t15-tkey (cdr b))))))
+
+;; Variables a constraint list mentions (they must all be bound by every solution).
+(def- xan-t15-cs-vars (cs vars acc)
+  (cond ((null cs) acc)
+        (t (xan-t15-cs-vars (cdr cs) vars (xan-t15-vars-in (list (car cs)) vars acc)))))
+
+;; Header variables occurring in a form list.
+(def- xan-t15-vars-in (stk vars acc)
+  (cond ((null stk) acc)
+        ((pairp (car stk)) (xan-t15-vars-in (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) vars acc))
+        ((and (symbolp (car stk)) (not (null (car stk))) (member (str (car stk)) vars) (not (member (str (car stk)) acc)))
+         (xan-t15-vars-in (cdr stk) vars (cons (str (car stk)) acc)))
+        (t (xan-t15-vars-in (cdr stk) vars acc))))
+
+;; Parse and solve one constrained generic: `(vec name vars cvars constraints form sols)`, failing on a header
+;; variable no call could determine, an unentailed projection, or zero instances (design 6.1: every requested
+;; target must check at least one instance).
+(def- xan-t15-parse-gen (f gt)
+  (let* ((hdr (cadr f))
+         (g (string-downcase (str (car hdr))))
+         (sw (xan-t15-split-where (cdr hdr) nil))
+         (pv (xan-t15-pre-vars (car sw) nil nil))
+         (vars (car pv))
+         (cs (xan-append-fast (cdr pv) (if (eq (cdr sw) 'none) nil (cdr sw))))
+         (sp (xan-t15-split-tail (cdr (cddr f))))
+         (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
+         (ptys (xan-t15-param-tys (nth 2 f) nil)))
+    (xan-let-ok ((_v (xan-t15-chk-tvars (xan-t15-syms vars) (map) (cat "generic " g)))
+                 (_e (if (and (not (eq (cdr sw) 'none)) (null (cdr sw))) (cons nil "Type error: :where needs at least one constraint") (cons t nil)))
+                 (_c (xan-t15-chk-cs cs gt g))
+                 (_d (let ((u (xan-t15-undetermined vars ptys rt (at gt 6))))
+                       (if (null u) (cons t nil)
+                         (cons nil (cat "Type error: type parameter " u " of " g " is not determined by its parameters or result"
+                                        " (it appears only in :where or inside projections)")))))
+                 (_n (xan-t15-chk-entail (xan-t15-projs (cons rt ptys) (at gt 6) nil) cs gt)))
+      (let* ((cvars (xan-t15-cs-vars cs vars nil))
+             (sols (xan-t15-full-sols (xan-t15-solve cs vars (list (map)) gt) cvars nil)))
+        (cond
+          ((fx> (xan-proper-list-len sols) (xan-t15-inst-cap))
+           (cons nil (cat "Too many monomorphic instances of constrained generic " g " (limit 64)")))
+          ((null sols)
+           (cons nil (cat "Verification target " g " has zero checked instances: no impl satisfies its constraints")))
+          (t (cons t (vec g vars cvars cs f sols))))))))
+
+;; Keep the solutions binding every constrained variable, de-duplicated by their binding key.
+(def- xan-t15-full-sols (sols cvars acc)
+  (cond ((null sols) (reverse acc))
+        ((not (xan-t15-all-bound cvars (car sols))) (xan-t15-full-sols (cdr sols) cvars acc))
+        ((xan-t15-sol-member (xan-t15-sol-key (car sols) cvars) acc cvars) (xan-t15-full-sols (cdr sols) cvars acc))
+        (t (xan-t15-full-sols (cdr sols) cvars (cons (car sols) acc)))))
+
+;; Binding key of a solution over the constrained variables.
+(def- xan-t15-sol-key (s cvars) -> str
+  (xan-t15-tkey (xan-t15-sol-tuple s cvars)))
+
+;; Bound types of the constrained variables, in order.
+(def- xan-t15-sol-tuple (s cvars) (if (null cvars) nil (cons (get s (car cvars)) (xan-t15-sol-tuple s (cdr cvars)))))
+
+;; True when a solution with this key is already present.
+(def- xan-t15-sol-member ((k str) sols cvars) -> bool
+  (cond ((null sols) nil) ((equal (xan-t15-sol-key (car sols) cvars) k) t) (t (xan-t15-sol-member k (cdr sols) cvars))))
+
+;;; ---------------------------------------------------------------------------
+;;; Call resolution and rewriting
+;;; ---------------------------------------------------------------------------
+
+;; Lowered name of a method at an instance (design 2.7 naming contract; components are z-encoded type keys).
+(def xan-t15-impl-name ((tn str) tuple (m str))
+  (sym (cat "__xt15_impl_" (xan-t9c-zenc tn) "_" (xan-t15-comps tuple) "_" (xan-t9c-zenc m))))
+
+;; Tuple components joined by `__`.
+(def- xan-t15-comps (tuple) -> str
+  (if (null (cdr tuple)) (xan-t9c-zenc (xan-t15-tkey (car tuple)))
+    (cat (xan-t9c-zenc (xan-t15-tkey (car tuple))) "__" (xan-t15-comps (cdr tuple)))))
+
+;; Name of a generic's instance at a solution tuple.
+(def xan-t15-gen-inst-name ((g str) tuple)
+  (sym (cat g "__xt15_" (if (null tuple) "unit" (xan-t15-comps tuple)))))
+
+;; Walker results: `(vec t expr type nil)`, or `(vec nil msg nil need)` where `need` names a missing instance
+;; `(trait . tuple)` a parameterized impl may still supply.
+(def- xan-t15-wok (e ty) (vec t e ty nil))
+
+;; Failure result of the trait walker.
+(def- xan-t15-wbad ((msg str) need) (vec nil msg nil need))
+
+;; Substitution of a trait's parameters by a tuple plus each bare associated type name by its projection.
+(def- xan-t15-trait-bm (tr tuple)
+  (xan-t15-assoc-bm (map-keys (at tr 2)) tuple (xan-t15-zip-map (at tr 1) tuple (map))))
+
+;; Add `a -> (a t1 ... tn)` for every associated type name.
+(def- xan-t15-assoc-bm (as tuple bm)
+  (if (null as) bm (xan-t15-assoc-bm (cdr as) tuple (put bm (car as) (cons (sym (car as)) tuple)))))
+
+;; Normalized type or nil (resolution failures read as unknown, which only weakens inference).
+(def- xan-t15-norm-or-nil (ty gt)
+  (let ((r (xan-t15-norm ty gt (xan-t15-budget)))) (if (car r) (cdr r) nil)))
+
+;; Resolve a trait method call from its argument types and the expected type (design 2.6): checked matching, the
+;; expected result type, projection arguments checked last, no unique-impl fallback.
+(def- xan-t15-res-method (tr mrec atys want gt)
+  (let* ((tps (at tr 1))
+         (ptys (xan-t15-param-tys (at mrec 1) nil))
+         (m1 (xan-t15-match-list ptys atys tps (map) (at gt 6)))
+         (m2 (if (and (car m1) (not (null want)) (not (null (at mrec 2)))) (xan-t15-match (at mrec 2) want tps (cdr m1) (at gt 6)) m1)))
+    (cond
+      ((null (car m1)) (xan-t15-wbad (cat "Type error: arguments of trait method " (at mrec 0) " do not match its declared types") nil))
+      ((null (car m2)) (xan-t15-wbad (cat "Type error: result of trait method " (at mrec 0) " does not match the expected type") nil))
+      ((not (xan-t15-all-bound tps (cdr m2)))
+       (xan-t15-wbad (cat "Type error: cannot determine type parameter " (xan-t15-first-unbound tps (cdr m2)) " of trait " (at tr 0)
+                          " at call to " (at mrec 0) "; annotate the expected result type") nil))
+      (t
+       (let* ((tuple (xan-t15-sol-tuple (cdr m2) tps))
+              (inst (xan-t15-find-inst (at tr 0) tuple gt))
+              (bm (xan-t15-trait-bm tr tuple)))
+         (cond
+           ((null inst)
+            (xan-t15-wbad (cat "Type error: types (" (xan-t15-tuple-text tuple) ") do not implement trait " (at tr 0)) (cons (at tr 0) tuple)))
+           ((not (xan-t15-proj-args-ok ptys atys bm gt))
+            (xan-t15-wbad (cat "Type error: an argument of trait method " (at mrec 0) " does not match its associated type") nil))
+           (t (xan-t15-wok (xan-t15-impl-name (at tr 0) tuple (at mrec 0)) (xan-t15-norm-or-nil (xan-t15-tsubst (at mrec 2) bm) gt)))))))))
+
+;; First unbound variable.
+(def- xan-t15-first-unbound (vars bm) (cond ((null vars) "?") ((has bm (car vars)) (xan-t15-first-unbound (cdr vars) bm)) (t (car vars))))
+
+;; Projection-typed parameters, normalized under the resolved tuple, agree with the argument types that are known.
+(def- xan-t15-proj-args-ok (ptys atys bm gt) -> bool
+  (cond
+    ((not (pairp ptys)) t)
+    ((or (xan-t15-wild-p (car atys)) (null (xan-t15-projs (list (car ptys)) (at gt 6) nil))
+         (and (symbolp (car ptys)) (not (has (at gt 6) (str (car ptys))))))
+     (xan-t15-proj-args-ok (cdr ptys) (cdr atys) bm gt))
+    (t (let ((n (xan-t15-norm-or-nil (xan-t15-tsubst (car ptys) bm) gt)))
+         (and (not (null n)) (equal (xan-t15-tkey n) (xan-t15-tkey (car atys)))
+              (xan-t15-proj-args-ok (cdr ptys) (cdr atys) bm gt))))))
+
+;; Resolve a call to a constrained generic to one of its instances.
+(def- xan-t15-res-gen (gr atys want gt)
+  (let* ((f (at gr 4))
+         (ptys (xan-t15-param-tys (nth 2 f) nil))
+         (sp (xan-t15-split-tail (cdr (cddr f))))
+         (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
+         (m1 (xan-t15-match-list ptys atys (at gr 1) (map) (at gt 6)))
+         (m2 (if (and (car m1) (not (null want)) (not (null rt))) (xan-t15-match rt want (at gr 1) (cdr m1) (at gt 6)) m1)))
+    (cond
+      ((not (and (car m1) (car m2))) (xan-t15-wbad (cat "Type error: arguments of " (at gr 0) " do not match its declared types") nil))
+      ((not (xan-t15-all-bound (at gr 2) (cdr m2)))
+       (xan-t15-wbad (cat "Type error: cannot determine type parameter " (xan-t15-first-unbound (at gr 2) (cdr m2)) " of "
+                          (at gr 0) " at this call; annotate the expected result type") nil))
+      (t
+       (let* ((tuple (xan-t15-sol-tuple (cdr m2) (at gr 2)))
+              (sol (xan-t15-find-sol (at gr 5) (xan-t15-tkey tuple) (at gr 2))))
+         (if (null sol)
+           (xan-t15-wbad (xan-t15-gen-miss gr (cdr m2) gt) nil)
+           (xan-t15-wok (xan-t15-gen-inst-name (at gr 0) tuple)
+                        (xan-t15-norm-or-nil (xan-t15-tsubst rt (cdr m2)) gt))))))))
+
+;; Solution with a given binding key.
+(def- xan-t15-find-sol (sols (k str) cvars)
+  (cond ((null sols) nil) ((equal (xan-t15-sol-key (car sols) cvars) k) (car sols)) (t (xan-t15-find-sol (cdr sols) k cvars))))
+
+;; Diagnostic for a call whose binding is not an instance: the failing equality constraint when there is one.
+(def- xan-t15-gen-miss (gr bm gt) -> str
+  (let ((eqc (xan-t15-failing-eq (at gr 3) bm gt)))
+    (if (null eqc)
+      (cat "Type error: types (" (xan-t15-tuple-text (xan-t15-sol-tuple bm (at gr 2))) ") do not satisfy the constraints of " (at gr 0))
+      (cat "Type error: " (format-sexp (xan-t15-tsubst (cadr eqc) bm)) " is "
+           (let ((n (xan-t15-norm-or-nil (xan-t15-tsubst (cadr eqc) bm) gt))) (if (null n) "unresolved" (xan-t15-tkey n)))
+           ", but " (at gr 0) " requires " (xan-t15-tkey (nth 2 eqc))))))
+
+;; First equality constraint that fails under a binding.
+(def- xan-t15-failing-eq (cs bm gt)
+  (cond ((null cs) nil)
+        ((and (eq (car (car cs)) '=) (not (xan-t15-eq-holds (cadr (car cs)) (nth 2 (car cs)) bm gt))) (car cs))
+        (t (xan-t15-failing-eq (cdr cs) bm gt))))
+
+;; Type of a builtin call from the verifier's own operator tables (nil when unknown).
+(def- xan-t15-builtin-ty (hd atys)
+  (let ((s (string-downcase (str hd))))
+    (cond
+      ((xan-t9c-bool-op-p s) 'bool)
+      ((xan-t9c-int-op-p s) 'i64)
+      ((xan-t9c-str-op-p s) 'str)
+      ((and (xan-t9c-ring-op-p s) (pairp atys) (xan-t15-all-ty atys 'i64)) 'i64)
+      ((and (equal s "car") (pairp atys)) (xan-t9c-car-ty (car atys)))
+      ((and (equal s "cdr") (pairp atys)) (xan-t9c-cdr-ty (car atys)))
+      ((and (equal s "cons") (fx= (xan-proper-list-len atys) 2) (not (null (car atys))) (not (null (cadr atys))))
+       (if (and (pairp (cadr atys)) (eq (car (cadr atys)) 'list) (equal (xan-t15-tkey (cadr (cadr atys))) (xan-t15-tkey (car atys))))
+         (cadr atys)
+         (list 'pair (car atys) (cadr atys))))
+      ((and (equal s "list") (pairp atys) (not (null (car atys))) (xan-t15-all-ty atys (car atys))) (list 'list (car atys)))
+      (t nil))))
+
+;; True when every type of a list has the key of `ty`.
+(def- xan-t15-all-ty (tys ty) -> bool
+  (cond ((null tys) t) ((and (not (null (car tys))) (equal (xan-t15-tkey (car tys)) (xan-t15-tkey ty))) (xan-t15-all-ty (cdr tys) ty)) (t nil)))
+
+;; Rewrite arguments with per-argument expected types, returning `(vec ok exprs types need)`.
+(def- xan-t15-tw-args (xs wants env gt acc tacc)
+  (if (not (pairp xs))
+    (vec t (reverse acc) (reverse tacc) nil)
+    (let ((r (xan-t15-tw (car xs) env (if (pairp wants) (car wants) nil) gt)))
+      (if (null (at r 0)) r
+        (xan-t15-tw-args (cdr xs) (if (pairp wants) (cdr wants) nil) env gt (cons (at r 1) acc) (cons (at r 2) tacc))))))
+
+;; Expected types for a call's arguments: the declared parameter types that mention no type variable.
+(def- xan-t15-closed-wants (ptys vars assocs)
+  (cond ((not (pairp ptys)) nil)
+        ((or (null (car ptys)) (not (null (xan-t15-vars-in (list (car ptys)) vars nil)))
+             (not (null (xan-t15-projs (list (car ptys)) assocs nil))))
+         (cons nil (xan-t15-closed-wants (cdr ptys) vars assocs)))
+        (t (cons (car ptys) (xan-t15-closed-wants (cdr ptys) vars assocs)))))
+
+;; Rewrite one expression: resolve every Wave-T15 trait method and constrained generic call (from argument types
+;; and the expected type `want`) into its monomorphic instance, threading local types through binders.
+(def xan-t15-tw (e env want gt)
+  (cond
+    ((numberp e) (xan-t15-wok e (if (xan-bigint-lit-p e) 'int 'i64)))
+    ((stringp e) (xan-t15-wok e 'str))
+    ((eq e t) (xan-t15-wok e 'bool))
+    ((symbolp e) (xan-t15-wok e (if (and (not (null e)) (has env e) (not (eq (get env e) 'none))) (get env e) nil)))
+    ((not (and (pairp e) (xan-proper-list-p e))) (xan-t15-wok e nil))
+    ((eq (car e) 'quote) (xan-t15-wok e (if (and (pairp (cdr e)) (symbolp (cadr e))) 'sym nil)))
+    ((not (symbolp (car e))) (let ((r (xan-t15-tw-args e nil env gt nil nil))) (if (null (at r 0)) r (xan-t15-wok (at r 1) nil))))
+    ((has env (car e)) (xan-t15-tw-plain e env gt))
+    ((member (car e) '(let let* par-let)) (xan-t15-tw-let e env want gt))
+    ((member (car e) '(bind mv-let match case)) (xan-t15-tw-scoped e env gt))
+    ((eq (car e) 'lambda) (xan-t15-tw-lambda e env gt))
+    ((member (car e) '(if progn when unless)) (xan-t15-tw-ctl e env want gt))
+    ((eq (car e) 'cond) (xan-t15-tw-cond e env want gt))
+    (t (xan-t15-tw-call e env want gt))))
+
+;; `bind` / `mv-let` / `match` / `case` for the trait walker: the producer or scrutinee keeps the outer scope,
+;; binder and pattern names shadow in the bodies, `case` datums and patterns are kept verbatim; the type is unknown.
+(def- xan-t15-tw-scoped (e env gt)
+  (if (not (and (pairp (cdr e)) (pairp (cddr e))))
+    (xan-t15-tw-plain e env gt)
+    (let* ((bind-p (member (car e) '(bind mv-let)))
+           (pr (xan-t15-tw (if bind-p (nth 2 e) (cadr e)) env nil gt)))
+      (cond
+        ((null (at pr 0)) pr)
+        (bind-p
+         (let ((r (xan-t15-tw-tails (cdr (cddr e)) (xan-t15-env-none (xan-t15-pat-syms (cadr e) nil) env) nil gt nil nil)))
+           (if (null (at r 0)) r (xan-t15-wok (cons (car e) (cons (cadr e) (cons (at pr 1) (at r 1)))) nil))))
+        (t
+         (let ((r (xan-t15-tw-arms (cddr e) env (eq (car e) 'match) gt nil)))
+           (if (null (at r 0)) r (xan-t15-wok (cons (car e) (cons (at pr 1) (at r 1))) nil))))))))
+
+;; Clauses of `match` / `case` for the trait walker.
+(def- xan-t15-tw-arms (cls env (pat bool) gt acc)
+  (if (not (pairp cls))
+    (vec t (reverse acc) nil nil)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xan-proper-list-p cl)))
+        (vec nil "Trait error: malformed match or case clause")
+        (let ((r (xan-t15-tw-tails (cdr cl) (if pat (xan-t15-env-none (xan-t15-pat-syms (car cl) nil) env) env) nil gt nil nil)))
+          (if (null (at r 0)) r (xan-t15-tw-arms (cdr cls) env pat gt (cons (cons (car cl) (at r 1)) acc))))))))
+
+;; A call with no Wave-T15 meaning: rewrite its arguments; its type comes from the builtin tables.
+(def- xan-t15-tw-plain (e env gt)
+  (let ((r (xan-t15-tw-args (cdr e) nil env gt nil nil)))
+    (if (null (at r 0)) r (xan-t15-wok (cons (car e) (at r 1)) (if (has env (car e)) nil (xan-t15-builtin-ty (car e) (at r 2)))))))
+
+;; Calls: Wave-T15 trait methods, constrained generics, known plain defs, everything else.
+(def- xan-t15-tw-call (e env want gt)
+  (let ((h (string-downcase (str (car e)))))
+    (cond
+      ((has (at gt 1) h)
+       (let* ((tr (get (at gt 0) (get (at gt 1) h)))
+              (mrec (xan-t15-find-mrec (at tr 3) h))
+              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (at mrec 1) nil) (at tr 1) (at gt 6)) env gt nil nil)))
+         (if (null (at r 0)) r
+           (let ((rr (xan-t15-res-method tr mrec (at r 2) want gt)))
+             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+      ((has (at gt 4) h)
+       (let* ((gr (get (at gt 4) h))
+              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (nth 2 (at gr 4)) nil) (at gr 1) (at gt 6)) env gt nil nil)))
+         (if (null (at r 0)) r
+           (let ((rr (xan-t15-res-gen gr (at r 2) want gt)))
+             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+      ((has (at gt 7) h)
+       (let* ((sig (get (at gt 7) h))
+              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (cadr sig) (car sig) (at gt 6)) env gt nil nil)))
+         (if (null (at r 0)) r
+           (xan-t15-wok (cons (car e) (at r 1))
+                        (if (and (not (null (nth 2 sig))) (null (xan-t15-vars-in (list (nth 2 sig)) (car sig) nil))) (nth 2 sig) nil)))))
+      (t (xan-t15-tw-plain e env gt)))))
+
+;; Method record by name.
+(def- xan-t15-find-mrec (ms (h str)) (cond ((null ms) nil) ((equal (at (car ms) 0) h) (car ms)) (t (xan-t15-find-mrec (cdr ms) h))))
+
+;; let / let*: typed binders give their initializer an expected type; untyped binders take the inferred one.
+(def- xan-t15-tw-let (e env want gt)
+  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
+    (xan-t15-tw-plain e env gt)
+    (let ((br (xan-t15-tw-binds (cadr e) env (eq (car e) 'let*) env gt nil)))
+      (if (null (at br 0)) br
+        (let ((r (xan-t15-tw-tails (cddr e) (at br 2) want gt nil nil)))
+          (if (null (at r 0)) r (xan-t15-wok (cons (car e) (cons (at br 1) (at r 1))) (at r 2))))))))
+
+;; Rewrite bindings; returns `(vec ok binds env need)`.
+(def- xan-t15-tw-binds (bs env (seq bool) outer gt acc)
+  (if (not (pairp bs))
+    (vec t (reverse acc) env nil)
+    (let ((b (car bs)))
+      (if (not (and (pairp b) (pairp (cdr b)) (null (cddr b))))
+        (xan-t15-tw-binds (cdr bs) env seq outer gt (cons b acc))
+        (let* ((typed (pairp (car b)))
+               (nm (if typed (car (car b)) (car b)))
+               (ty (if typed (cadr (car b)) nil))
+               (r (xan-t15-tw (cadr b) (if seq env outer) ty gt)))
+          (if (null (at r 0))
+            r
+            (xan-t15-tw-binds (cdr bs)
+              (if (symbolp nm)
+                (put env
+                  nm
+                  (cond
+                    (typed ty)
+                    ((null (at r 2)) 'none)
+                    (t (at r 2))))
+                env)
+              seq
+              outer
+              gt
+              (cons (list (car b) (at r 1)) acc))))))))
+
+;; Body forms; the last (or every branch of an `if`) is a tail that inherits the expected type.
+(def- xan-t15-tw-tails (xs env want gt acc ty)
+  (if (not (pairp xs))
+    (vec t (reverse acc) ty nil)
+    (let ((r (xan-t15-tw (car xs) env (if (null (cdr xs)) want nil) gt)))
+      (if (null (at r 0)) r (xan-t15-tw-tails (cdr xs) env want gt (cons (at r 1) acc) (at r 2))))))
+
+;; if / progn / when / unless.
+(def- xan-t15-tw-ctl (e env want gt)
+  (cond
+    ((eq (car e) 'progn)
+     (let ((r (xan-t15-tw-tails (cdr e) env want gt nil nil)))
+       (if (null (at r 0)) r (xan-t15-wok (cons 'progn (at r 1)) (at r 2)))))
+    ((not (pairp (cdr e))) (xan-t15-wok e nil))
+    (t
+     (let ((c (xan-t15-tw (cadr e) env nil gt)))
+       (if (null (at c 0)) c
+         (let ((r (xan-t15-tw-branches (cddr e) env want gt nil nil (eq (car e) 'if))))
+           (if (null (at r 0)) r (xan-t15-wok (cons (car e) (cons (at c 1) (at r 1))) (at r 2)))))))))
+
+;; Branches of an `if` (each a tail; agreeing types survive) or the body of `when` / `unless`.
+(def- xan-t15-tw-branches (xs env want gt acc tys (all bool))
+  (if (not (pairp xs))
+    (vec t
+      (reverse acc)
+      (cond
+        ((and all (pairp tys) (xan-t15-all-ty tys (car tys))) (car tys))
+        (all nil)
+        ((pairp tys) (car tys))
+        (t nil))
+      nil)
+    (let ((r (xan-t15-tw (car xs) env (if (or all (null (cdr xs))) want nil) gt)))
+      (if (null (at r 0)) r (xan-t15-tw-branches (cdr xs) env want gt (cons (at r 1) acc) (cons (at r 2) tys) all)))))
+
+;; cond.
+(def- xan-t15-tw-cond (e env want gt)
+  (let ((r (xan-t15-tw-cls (cdr e) env want gt nil)))
+    (if (null (at r 0)) r (xan-t15-wok (cons 'cond (at r 1)) nil))))
+
+;; Loop of xan-t15-tw-cond.
+(def- xan-t15-tw-cls (cls env want gt acc)
+  (if (not (pairp cls))
+    (vec t (reverse acc) nil nil)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xan-proper-list-p cl)))
+        (xan-t15-tw-cls (cdr cls) env want gt (cons cl acc))
+        (let ((r (xan-t15-tw-args cl (cons nil (xan-t15-last-want (cdr cl) want)) env gt nil nil)))
+          (if (null (at r 0)) r (xan-t15-tw-cls (cdr cls) env want gt (cons (at r 1) acc))))))))
+
+;; Expected types for a clause body: only its last form inherits.
+(def- xan-t15-last-want (xs want) (cond ((not (pairp xs)) nil) ((null (cdr xs)) (list want)) (t (cons nil (xan-t15-last-want (cdr xs) want)))))
+
+;; Bind typed parameters to their types and shadow untyped ones.
+(def- xan-t15-param-env (ps env)
+  (cond
+    ((not (pairp ps)) env)
+    ((and (symbolp (car ps)) (not (null (car ps)))) (xan-t15-param-env (cdr ps) (put env (car ps) 'none)))
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))))
+     (xan-t15-param-env (cdr ps) (put env (car (car ps)) (cadr (car ps)))))
+    (t (xan-t15-param-env (cdr ps) env))))
+
+;; lambda.
+(def- xan-t15-tw-lambda (e env gt)
+  (if (not (and (pairp (cdr e)) (xan-proper-list-p (cadr e))))
+    (xan-t15-tw-plain e env gt)
+    (let* ((has-ret (and (pairp (cddr e)) (xan-arrow-sym-p (nth 2 e)) (pairp (cdr (cddr e)))))
+           (head (if has-ret (list 'lambda (cadr e) (nth 2 e) (nth 3 e)) (list 'lambda (cadr e))))
+           (body (if has-ret (cdr (cdr (cddr e))) (cddr e)))
+           (r (xan-t15-tw-tails body (xan-t15-param-env (cadr e) env) (if has-ret (nth 3 e) nil) gt nil nil)))
+      (if (null (at r 0)) r (xan-t15-wok (xan-append-fast head (at r 1)) nil)))))
+
+;; Rewrite one def's contracts and body under its parameter types, the return type being the body's expectation.
+(def xan-t15-tw-def (d gt)
+  (if (not (and (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 4) (xan-proper-list-p (nth 2 d))))
+    (xan-t15-wok d nil)
+    (let* ((sp (xan-t15-split-tail (cdr (cddr d))))
+           (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
+           (env (xan-t15-param-env (nth 2 d) (map)))
+           (r (xan-t15-tw-tails (cdr sp) env rt gt nil nil)))
+      (if (null (at r 0)) r
+        (xan-t15-wok (xan-append-fast (list (car d) (cadr d) (nth 2 d)) (xan-append-fast (car sp) (at r 1))) nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Trait pass driver: collection, instance universe, emission rounds
+;;; ---------------------------------------------------------------------------
+
+;; Normalize every annotation of a def; an unresolvable projection becomes a marker the caller rejects.
+(def- xan-t15-norm-def (d gt)
+  (xan-t15-map-annots d (lambda (ty) (let ((r (xan-t15-norm ty gt (xan-t15-budget)))) (if (car r) (cdr r) '__xan_unresolved)))))
+
+;; Finish an emitted def: normalize, reject unresolved projections, rewrite its calls.
+(def- xan-t15-finish-def (d gt)
+  (let ((nd (xan-t15-norm-def d gt)))
+    (if (not (null (xan-t15-find-sym (list nd) "__xan_unresolved")))
+      (xan-t15-wbad (cat "Unmodelled associated type binding: unresolved projection in " (format-sexp (cadr d))) nil)
+      (xan-t15-tw-def nd gt))))
+
+;; Emit every method of one instance as a monomorphic def.
+(def- xan-t15-emit-inst (inst gt acc)
+  (let ((tr (get (at gt 0) (at inst 0))))
+    (xan-t15-emit-methods (at tr 3) tr inst gt acc)))
+
+;; Loop of xan-t15-emit-inst over the trait's methods (impl definitions first, then defaults).
+(def- xan-t15-emit-methods (ms tr inst gt acc)
+  (if (null ms)
+    (vec t acc nil nil)
+    (let* ((m (car ms))
+           (own (get-or (at inst 2) (at m 0) nil))
+           (bm (xan-t15-bind-assocs (map-keys (at tr 2)) inst (if (null own) (xan-t15-zip-map (at tr 1) (at inst 1) (map)) (map))))
+           (d (xan-t15-subst-def (if (null own) (at m 4) own) bm))
+           (r (xan-t15-finish-def (cons (car d) (cons (xan-t15-impl-name (at tr 0) (at inst 1) (at m 0)) (cddr d))) gt)))
+      (if (null (at r 0)) r (xan-t15-emit-methods (cdr ms) tr inst gt (cons (at r 1) acc))))))
+
+;; Map each bare associated type name to the instance's binding.
+(def- xan-t15-bind-assocs (as inst bm)
+  (if (null as) bm (xan-t15-bind-assocs (cdr as) inst (put bm (car as) (get-or (at inst 3) (car as) nil)))))
+
+;; Emit every instance of one constrained generic.
+(def- xan-t15-emit-gen (gr sols gt acc)
+  (if (null sols)
+    (vec t acc nil nil)
+    (let* ((f (at gr 4))
+           (tuple (xan-t15-sol-tuple (car sols) (at gr 2)))
+           (free (xan-t15-free-vars (at gr 1) (at gr 2)))
+           (nm (xan-t15-gen-inst-name (at gr 0) tuple))
+           (d (xan-t15-subst-def f (car sols)))
+           (r (xan-t15-finish-def (cons (car d) (cons (if (null free) nm (cons nm (xan-t15-syms free))) (cddr d))) gt)))
+      (if (null (at r 0)) r (xan-t15-emit-gen gr (cdr sols) gt (cons (at r 1) acc))))))
+
+;; Header variables no constraint binds (they stay ordinary type parameters of every instance).
+(def- xan-t15-free-vars (vars cvars) (cond ((null vars) nil) ((member (car vars) cvars) (xan-t15-free-vars (cdr vars) cvars))
+                                           (t (cons (car vars) (xan-t15-free-vars (cdr vars) cvars)))))
+
+;; True for an impl form of a Wave-T15 trait (either shape).
+(def- xan-t15-t15-impl-p (f gt) -> bool
+  (and (pairp f) (eq (car f) 'impl) (xan-proper-list-p f) (fx>= (xan-proper-list-len f) 2)
+       (let ((h (if (xan-t15-pimpl-p f) (nth 2 f) (cadr f))))
+         (and (pairp h) (symbolp (car h)) (has (at gt 0) (string-downcase (str (car h))))))))
+
+;; Rewrite one program form for emission: Wave-T15 declarations vanish (their instances are emitted separately),
+;; legacy `:where` headers become Wave-T9C shorthand, and every def body is rewritten.
+(def- xan-t15-emit-form (f gt)
+  (cond
+    ((not (pairp f)) (xan-t15-wok (list f) nil))
+    ((xan-t15-trait-p f) (xan-t15-wok nil nil))
+    ((xan-t15-t15-impl-p f gt) (xan-t15-wok nil nil))
+    ((and (xan-def-head-p (car f)) (pairp (cdr f)) (pairp (cadr f)) (has (at gt 4) (string-downcase (str (car (cadr f))))))
+     (xan-t15-wok nil nil))
+    ((and (xan-def-head-p (car f)) (pairp (cdr f)) (xan-t15-where-hdr-p (cadr f)))
+     (let* ((sw (xan-t15-split-where (cdr (cadr f)) nil))
+            (r (xan-t15-tw-def (cons (car f) (cons (xan-t15-to-shorthand (cadr f) (cdr sw)) (cddr f))) gt)))
+       (if (null (at r 0)) r (xan-t15-wok (list (at r 1)) nil))))
+    ((xan-def-head-p (car f)) (let ((r (xan-t15-tw-def f gt))) (if (null (at r 0)) r (xan-t15-wok (list (at r 1)) nil))))
+    ((and (member (car f) '(impl trait)) (xan-proper-list-p f))
+     (let ((r (xan-t15-tw-members (cdr f) gt nil))) (if (null (at r 0)) r (xan-t15-wok (list (cons (car f) (at r 1))) nil))))
+    (t (xan-t15-wok (list f) nil))))
+
+;; Rewrite the defs among legacy impl and trait members.
+(def- xan-t15-tw-members (ms gt acc)
+  (cond
+    ((not (pairp ms)) (vec t (reverse acc) nil nil))
+    ((and (pairp (car ms)) (xan-def-head-p (car (car ms))))
+     (let ((r (xan-t15-tw-def (car ms) gt))) (if (null (at r 0)) r (xan-t15-tw-members (cdr ms) gt (cons (at r 1) acc)))))
+    (t (xan-t15-tw-members (cdr ms) gt (cons (car ms) acc)))))
+
+;; Emit a whole program for one instance universe.
+(def- xan-t15-emit-all (forms gt acc)
+  (if (null forms)
+    (vec t (reverse acc) nil nil)
+    (let ((r (xan-t15-emit-form (car forms) gt)))
+      (if (null (at r 0)) r (xan-t15-emit-all (cdr forms) gt (xan-rev-append (at r 1) acc))))))
+
+;; Emit every Wave-T15 instance method and generic instance.
+(def- xan-t15-emit-generated (gt)
+  (let ((r (xan-t15-emit-insts-of (map-keys (at gt 2)) gt nil)))
+    (if (null (at r 0)) r (xan-t15-emit-gens-of (map-keys (at gt 4)) gt (at r 1)))))
+
+;; Instances of every trait.
+(def- xan-t15-emit-insts-of (tns gt acc)
+  (if (null tns) (vec t acc nil nil)
+    (let ((r (xan-t15-emit-inst-list (get (at gt 2) (car tns)) gt acc)))
+      (if (null (at r 0)) r (xan-t15-emit-insts-of (cdr tns) gt (at r 1))))))
+
+;; Instances of one trait.
+(def- xan-t15-emit-inst-list (is gt acc)
+  (if (null is) (vec t acc nil nil)
+    (let ((r (xan-t15-emit-inst (car is) gt acc)))
+      (if (null (at r 0)) r (xan-t15-emit-inst-list (cdr is) gt (at r 1))))))
+
+;; Instances of every generic.
+(def- xan-t15-emit-gens-of (gns gt acc)
+  (if (null gns) (vec t acc nil nil)
+    (let* ((gr (get (at gt 4) (car gns)))
+           (r (xan-t15-emit-gen gr (at gr 5) gt acc)))
+      (if (null (at r 0)) r (xan-t15-emit-gens-of (cdr gns) gt (at r 1))))))
+
+;; Collect every Wave-T15 trait.
+(def- xan-t15-collect-traits (forms gt)
+  (cond
+    ((null forms) (cons t gt))
+    ((xan-t15-trait-p (car forms))
+     (xan-let-ok ((g2 (xan-t15-add-trait (car forms) gt))) (xan-t15-collect-traits (cdr forms) g2)))
+    (t (xan-t15-collect-traits (cdr forms) gt))))
+
+;; Legacy single-parameter impl targets: concrete type keys, and `ctor:<head>` for constructor-pattern impls.
+(def- xan-t15-collect-legacy (forms gt)
+  (cond
+    ((null forms) gt)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (xan-proper-list-p (car forms)) (fx>= (xan-proper-list-len (car forms)) 2)
+          (not (xan-t15-t15-impl-p (car forms) gt)))
+     (let* ((f (car forms))
+            (pi (xan-t15-pimpl-p f))
+            (h (if pi (nth 2 f) (cadr f))))
+       (if (and (pairp h) (symbolp (car h)) (pairp (cdr h)))
+         (let* ((tn (string-downcase (str (car h))))
+                (k (if (and pi (pairp (cadr h))) (cat "ctor:" (string-downcase (str (car (cadr h))))) (xan-t15-tkey (cadr h)))))
+           (xan-t15-collect-legacy (cdr forms)
+             (xan-t15-gt (at gt 0) (at gt 1) (at gt 2) (at gt 3) (at gt 4) (put (at gt 5) tn (cons k (get-or (at gt 5) tn nil))) (at gt 6) (at gt 7))))
+         (xan-t15-collect-legacy (cdr forms) gt))))
+    (t (xan-t15-collect-legacy (cdr forms) gt))))
+
+;; Collect every impl of a Wave-T15 trait.
+(def- xan-t15-collect-impls (forms gt)
+  (cond
+    ((null forms) (cons t gt))
+    ((xan-t15-t15-impl-p (car forms) gt)
+     (xan-let-ok ((g2 (if (xan-t15-pimpl-p (car forms)) (xan-t15-add-pimpl (car forms) gt) (xan-t15-add-cimpl (car forms) gt))))
+       (xan-t15-collect-impls (cdr forms) g2)))
+    (t (xan-t15-collect-impls (cdr forms) gt))))
+
+;; Signatures of plain (unconstrained) defs: `(tvars param-types ret)`.
+(def- xan-t15-collect-psigs (forms gt sigs)
+  (cond
+    ((null forms) sigs)
+    ((and (pairp (car forms)) (xan-def-head-p (car (car forms))) (fx>= (xan-proper-list-len (car forms)) 4)
+          (xan-proper-list-p (nth 2 (car forms))) (not (xan-t15-gen-p (cadr (car forms)) gt)))
+     (let* ((f (car forms))
+            (hdr (cadr f))
+            (nm (if (pairp hdr) (car hdr) hdr))
+            (sp (xan-t15-split-tail (cdr (cddr f))))
+            (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil)))
+       (xan-t15-collect-psigs (cdr forms) gt
+         (if (symbolp nm)
+           (put sigs (string-downcase (str nm))
+                (list (if (pairp hdr) (car (xan-t15-pre-vars (cdr hdr) nil nil)) nil) (xan-t15-param-tys (nth 2 f) nil) rt))
+           sigs))))
+    (t (xan-t15-collect-psigs (cdr forms) gt sigs))))
+
+;; Parse every Wave-T15 constrained generic (solutions over the current instance universe).
+(def- xan-t15-collect-gens (forms gt gens)
+  (cond
+    ((null forms) (cons t gens))
+    ((and (pairp (car forms)) (xan-def-head-p (car (car forms))) (pairp (cdr (car forms))) (pairp (cadr (car forms)))
+          (xan-t15-gen-p (cadr (car forms)) gt)
+          (let ((sw (xan-t15-split-where (cdr (cadr (car forms))) nil)))
+            (not (and (pairp (cdr sw)) (xan-t15-legacy-only-p (cdr sw) (car (xan-t15-pre-vars (car sw) nil nil)) gt)
+                      (xan-t15-legacy-only-p (cdr (xan-t15-pre-vars (car sw) nil nil)) (car (xan-t15-pre-vars (car sw) nil nil)) gt)
+                      (null (xan-t15-projs (cdr (car forms)) (at gt 6) nil))))))
+     (xan-let-ok ((gr (xan-t15-parse-gen (car forms) gt)))
+       (xan-t15-collect-gens (cdr forms) gt (put gens (at gr 0) gr))))
+    (t (xan-t15-collect-gens (cdr forms) gt gens))))
+
+;; Closed annotation types of plain defs (and all their subterms): the demand that instantiates parameterized impls.
+(def- xan-t15-demand (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (xan-def-head-p (car (car forms))) (pairp (cdr (car forms))) (symbolp (cadr (car forms)))
+          (fx>= (xan-proper-list-len (car forms)) 4))
+     (let* ((d (car forms))
+            (sp (xan-t15-split-tail (cdr (cddr d))))
+            (rt (if (and (pairp (car sp)) (xan-arrow-sym-p (car (car sp)))) (list (cadr (car sp))) nil)))
+       (xan-t15-demand (cdr forms)
+         (xan-t15-subterms (xan-append-fast (xan-t15-param-tys (nth 2 d) nil) (xan-append-fast rt (xan-t15-body-annots (cdr sp) nil))) acc))))
+    (t (xan-t15-demand (cdr forms) acc))))
+
+;; Types annotated on let binders and lambda parameters inside body forms.
+(def- xan-t15-body-annots (stk acc)
+  (cond
+    ((null stk) acc)
+    ((not (and (pairp (car stk)) (xan-proper-list-p (car stk)))) (xan-t15-body-annots (cdr stk) acc))
+    ((eq (car (car stk)) 'quote) (xan-t15-body-annots (cdr stk) acc))
+    ((and (member (car (car stk)) '(let let*)) (pairp (cdr (car stk))))
+     (xan-t15-body-annots (xan-append-fast (cddr (car stk)) (cdr stk)) (xan-t15-binder-tys (cadr (car stk)) acc)))
+    ((and (eq (car (car stk)) 'lambda) (pairp (cdr (car stk))))
+     (xan-t15-body-annots (xan-append-fast (cddr (car stk)) (cdr stk)) (xan-append-fast (xan-t15-param-tys (cadr (car stk)) nil) acc)))
+    (t (xan-t15-body-annots (xan-append-fast (cdr (car stk)) (cdr stk)) acc))))
+
+;; Binder types of a let binding list (initializers are scanned as body forms by the caller only through nesting).
+(def- xan-t15-binder-tys (bs acc)
+  (cond ((not (pairp bs)) acc)
+        ((and (pairp (car bs)) (pairp (car (car bs))) (pairp (cdr (car (car bs))))) (xan-t15-binder-tys (cdr bs) (cons (cadr (car (car bs))) acc)))
+        (t (xan-t15-binder-tys (cdr bs) acc))))
+
+;; Every subterm of a list of types that is a type (symbols and symbol-headed lists), de-duplicated by key.
+(def- xan-t15-subterms (stk acc)
+  (cond
+    ((null stk) acc)
+    ((and (pairp (car stk)) (xan-proper-list-p (car stk)) (symbolp (car (car stk))))
+     (xan-t15-subterms (xan-append-fast (cdr (car stk)) (cdr stk)) (xan-t15-add-ty (car stk) acc)))
+    ((and (symbolp (car stk)) (not (null (car stk))) (not (xan-t15-kw-p (car stk)))) (xan-t15-subterms (cdr stk) (xan-t15-add-ty (car stk) acc)))
+    (t (xan-t15-subterms (cdr stk) acc))))
+
+;; Add a type to a key-deduplicated list.
+(def- xan-t15-add-ty (ty acc) (if (xan-t15-ty-member (xan-t15-tkey ty) acc) acc (cons ty acc)))
+
+;; True when a type with this key is present.
+(def- xan-t15-ty-member ((k str) tys) -> bool
+  (cond ((null tys) nil) ((equal (xan-t15-tkey (car tys)) k) t) (t (xan-t15-ty-member k (cdr tys)))))
+
+;; Candidate tuples of a parameterized impl over the demand: each position ranges over its matching demanded types.
+(def- xan-t15-pimpl-cands (pats vars dem)
+  (if (null pats)
+    (list nil)
+    (let ((rest (xan-t15-pimpl-cands (cdr pats) vars dem))
+          (here (xan-t15-pos-cands (car pats) vars dem nil)))
+      (xan-t15-cross here rest nil))))
+
+;; Demanded types matching one pattern position.
+(def- xan-t15-pos-cands (p vars dem acc)
+  (cond ((null dem) acc)
+        ((car (xan-t15-match p (car dem) vars (map) (map))) (xan-t15-pos-cands p vars (cdr dem) (cons (car dem) acc)))
+        (t (xan-t15-pos-cands p vars (cdr dem) acc))))
+
+;; Cartesian product step, capped.
+(def- xan-t15-cross (xs rest acc)
+  (cond ((or (null xs) (fx> (xan-proper-list-len acc) 256)) acc)
+        (t (xan-t15-cross (cdr xs) rest (xan-append-fast (xan-t15-cons-each (car xs) rest nil) acc)))))
+
+;; Prefix one element onto each tuple.
+(def- xan-t15-cons-each (x ts acc) (if (null ts) acc (xan-t15-cons-each x (cdr ts) (cons (cons x (car ts)) acc))))
+
+;; Add an instance unless its tuple is already present.
+(def- xan-t15-add-inst (inst gt)
+  (if (or (null inst) (not (null (xan-t15-find-inst (at inst 0) (at inst 1) gt))))
+    gt
+    (xan-t15-gt (at gt 0) (at gt 1) (put (at gt 2) (at inst 0) (xan-append-fast (get-or (at gt 2) (at inst 0) nil) (list inst)))
+                (at gt 3) (at gt 4) (at gt 5) (at gt 6) (at gt 7))))
+
+;; Instantiate every parameterized impl at every demanded tuple its patterns and bounds accept.
+(def- xan-t15-instantiate (tns dem gt)
+  (if (null tns) gt (xan-t15-instantiate (cdr tns) dem (xan-t15-inst-pimpls (get (at gt 3) (car tns)) dem gt))))
+
+;; Loop of xan-t15-instantiate over one trait's parameterized impls.
+(def- xan-t15-inst-pimpls (pis dem gt)
+  (if (null pis) gt
+    (xan-t15-inst-pimpls (cdr pis) dem
+      (xan-t15-inst-tuples (at (car pis) 0) (car pis) (xan-t15-pimpl-cands (at (car pis) 2) (xan-t15-map-car (at (car pis) 1)) dem) gt))))
+
+;; Add the instances of one parameterized impl at candidate tuples.
+(def- xan-t15-inst-tuples ((tn str) pi tuples gt)
+  (if (null tuples) gt (xan-t15-inst-tuples tn pi (cdr tuples) (xan-t15-add-inst (xan-t15-pimpl-try pi (car tuples) gt) gt))))
+
+;; A missing instance request served by a parameterized impl, or nil.
+(def- xan-t15-serve-need (need gt)
+  (xan-t15-serve-loop (get-or (at gt 3) (car need) nil) (cdr need) gt))
+
+;; Loop of xan-t15-serve-need.
+(def- xan-t15-serve-loop (pis tuple gt)
+  (cond ((null pis) nil)
+        (t (let ((i (xan-t15-pimpl-try (car pis) tuple gt))) (if (null i) (xan-t15-serve-loop (cdr pis) tuple gt) i)))))
+
+;; Every parameterized impl has at least one checked instance (design 6.1 per-target rule).
+(def- xan-t15-chk-pimpl-used (tns gt)
+  (cond
+    ((null tns) (cons t nil))
+    (t (let ((bad (xan-t15-unused-pimpl (get (at gt 3) (car tns)) (get-or (at gt 2) (car tns) nil))))
+         (if (null bad) (xan-t15-chk-pimpl-used (cdr tns) gt)
+           (cons nil (cat "Verification target impl of " (car tns) " for (" (xan-t15-tuple-text (at bad 2))
+                          ") has zero checked instances")))))))
+
+;; A trait whose default methods no instance ever instantiates is a target with zero checked instances.
+(def- xan-t15-chk-default-used (tns gt)
+  (cond
+    ((null tns) (cons t nil))
+    ((not (null (xan-t15-unused-default (at (get (at gt 0) (car tns)) 3) (get-or (at gt 2) (car tns) nil))))
+     (cons nil (cat "Verification target default method " (xan-t15-unused-default (at (get (at gt 0) (car tns)) 3) (get-or (at gt 2) (car tns) nil))
+                    " of trait " (car tns) " has zero checked instances (every instance overrides it)")))
+    (t (xan-t15-chk-default-used (cdr tns) gt))))
+
+;; True when some method carries a default body.
+(def- xan-t15-has-default (ms) -> bool
+  (cond ((null ms) nil) ((not (null (at (car ms) 4))) t) (t (xan-t15-has-default (cdr ms)))))
+
+;; First default method that no instance inherits (each instance overrides it, or there is none), or nil.
+(def- xan-t15-unused-default (ms is)
+  (cond
+    ((null ms) nil)
+    ((and (not (null (at (car ms) 4))) (not (xan-t15-inherits-p (at (car ms) 0) is))) (at (car ms) 0))
+    (t (xan-t15-unused-default (cdr ms) is))))
+
+;; True when some instance does not override method `m`.
+(def- xan-t15-inherits-p ((m str) is) -> bool
+  (cond ((null is) nil) ((not (has (at (car is) 2) m)) t) (t (xan-t15-inherits-p m (cdr is)))))
+
+;; First parameterized impl no instance came from.
+(def- xan-t15-unused-pimpl (pis is)
+  (cond ((null pis) nil)
+        ((xan-t15-some-inst-of (car pis) is) (xan-t15-unused-pimpl (cdr pis) is))
+        (t (car pis))))
+
+;; True when some parameterized-impl instance matches this impl's patterns.
+(def- xan-t15-some-inst-of (pi is) -> bool
+  (cond ((null is) nil)
+        ((and (eq (at (car is) 4) 'param) (car (xan-t15-match-list (at pi 2) (at (car is) 1) (xan-t15-map-car (at pi 1)) (map) (map)))) t)
+        (t (xan-t15-some-inst-of pi (cdr is)))))
+
+;; One emission round over the current universe; a missing instance a parameterized impl can supply triggers
+;; another round (bounded).
+(def- xan-t15-rounds (forms gt (n i64))
+  (xan-let-ok ((_o (xan-t15-chk-overlap (map-keys (at gt 0)) gt))
+               (_i (xan-t15-chk-all-insts (map-keys (at gt 2)) gt))
+               (gens (xan-t15-collect-gens forms gt (map)))
+               (_a (if (fx= n 0) (xat9-audit-t15-gens forms gens) (cons t nil))))
+    (let* ((gt2 (xan-t15-gt (at gt 0) (at gt 1) (at gt 2) (at gt 3) gens (at gt 5) (at gt 6) (at gt 7)))
+           (r (xan-t15-emit-all forms gt2 nil))
+           (g (if (at r 0) (xan-t15-emit-generated gt2) r)))
+      (cond
+        ((and (at r 0) (at g 0))
+         (xan-let-ok ((_u (xan-t15-chk-pimpl-used (map-keys (at gt 3)) gt2))
+                      (_d (xan-t15-chk-default-used (map-keys (at gt 0)) gt2)))
+           (cons t (xan-append-fast (at r 1) (reverse (at g 1))))))
+        ((and (not (null (at g 3))) (fx< n 8) (not (null (xan-t15-serve-need (at g 3) gt))))
+         (xan-t15-rounds forms (xan-t15-add-inst (xan-t15-serve-need (at g 3) gt) gt) (fx+ n 1)))
+        (t (cons nil (at g 1)))))))
+
+;; Per-instance checks over every trait.
+(def- xan-t15-chk-all-insts (tns gt)
+  (if (null tns) (cons t nil)
+    (xan-let-ok ((_c (xan-t15-chk-insts (get (at gt 2) (car tns)) gt))) (xan-t15-chk-all-insts (cdr tns) gt))))
+
+;; Lowercased names of top-level type aliases (`(type Name T)` and generic `(type (Name a) T)`).
+(def xan-t15-alias-names (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'type) (pairp (cdr (car forms))))
+     (let ((h (if (pairp (cadr (car forms))) (car (cadr (car forms))) (cadr (car forms)))))
+       (xan-t15-alias-names (cdr forms) (if (and (symbolp h) (not (null h))) (put acc (string-downcase (str h)) t) acc))))
+    (t (xan-t15-alias-names (cdr forms) acc))))
+
+;; Lowercased names of every declared trait (Wave-T15 and legacy).
+(def xan-t15-trait-names (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'trait) (pairp (cdr (car forms))))
+     (let ((h (if (pairp (cadr (car forms))) (car (cadr (car forms))) (cadr (car forms)))))
+       (xan-t15-trait-names (cdr forms) (if (and (symbolp h) (not (null h))) (put acc (string-downcase (str h)) t) acc))))
+    (t (xan-t15-trait-names (cdr forms) acc))))
+
+;; True when a type expression mentions a type alias name.
+(def xan-t15-mentions-alias-p (ty aliases) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (has aliases (string-downcase (str ty))))
+    ((pairp ty) (or (xan-t15-mentions-alias-p (car ty) aliases) (xan-t15-mentions-alias-p (cdr ty) aliases)))
+    (t nil)))
+
+;; Impl targets naming a type alias fail closed: coherence and instance matching compare spelled types, so an
+;; alias could hide an overlap.
+(def xan-t15-alias-targets (forms aliases tnames)
+  (cond
+    ((null forms) (cons t nil))
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (pairp (cdr (car forms))) (pairp (cadr (car forms))))
+     (let* ((f (car forms))
+            (concrete (and (symbolp (car (cadr f))) (has tnames (string-downcase (str (car (cadr f)))))))
+            (app
+              (cond
+                (concrete (cadr f))
+                ((pairp (cddr f)) (nth 2 f))
+                (t nil))))
+       (if (and (pairp app) (xan-t15-mentions-alias-p (cdr app) aliases))
+         (cons nil (cat "Unmodelled trait: impl target " (format-sexp app)
+                        " names a type alias; write the aliased type (coherence is checked on spelled types)"))
+         (xan-t15-alias-targets (cdr forms) aliases tnames))))
+    (t (xan-t15-alias-targets (cdr forms) aliases tnames))))
+
+;; Wave-T15 trait pass: collect traits and impls, build the instance universe, monomorphize every method and
+;; constrained generic, and rewrite every call site; programs without Wave-T15 trait forms pass through untouched.
+(def xan-t15-traits (forms)
+  (if (not (xan-t15-traits-present-p forms))
+    (cons t forms)
+    (xan-let-ok ((_a (xan-t15-alias-targets forms (xan-t15-alias-names forms (map)) (xan-t15-trait-names forms (map))))
+                 (g1 (xan-t15-collect-traits forms (xan-t15-gt (map) (map) (map) (map) (map) (map) (map) (map)))))
+      (let ((g2 (xan-t15-collect-legacy forms g1)))
+        (xan-let-ok ((g3 (xan-t15-collect-impls forms g2)))
+          (let* ((g4 (xan-t15-gt (at g3 0) (at g3 1) (at g3 2) (at g3 3) (at g3 4) (at g3 5) (at g3 6)
+                                 (xan-t15-collect-psigs forms g3 (map))))
+                 (g5 (xan-t15-instantiate (map-keys (at g4 3)) (xan-t15-demand forms nil) g4)))
+            (xan-t15-rounds forms g5 0)))))))

@@ -1,0 +1,248 @@
+#!/usr/bin/env alien-run
+;;; tests/db/w51_wal_crc32c_test.aln -- CRC32C builtins, fd-fallocate, fast-path WAL frames and zero-tail recovery
+;;; Run with: build/alien-run tests/db/w51_wal_crc32c_test.aln (rerun under ALIEN_NO_SSE42=1 for the portable loop).
+;;; 1. crc32c-u8-vec / crc32c-str match dbt/crc32c-with-table on every length 0..4096 at offsets 0..7, chained and
+;;;    seeded, on whichever path the CPU probe picked (SSE4.2 leaf or slicing-by-4 loop).
+;;; 2. fd-fallocate (mode 0) zero-extends the file, fd-fallocate-keep-size leaves EOF alone, bad args fail with errno.
+;;; 3. wal-encode-put-frame is byte-identical to wal-write-single-into for every DbVal kind and i61 extreme.
+;;; 4. disk-db-put-row-fast commits survive reopen in Tier 1 and Tier 2, the Tier 2 KEEP_SIZE preallocation keeps the
+;;;    WAL file size equal to the logical WAL offset, and recovery classifies zero tails and torn last frames (CRC slot
+;;;    lost) as torn tails but a complete frame with a bad CRC as corruption.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import sh :as sh)
+
+;; Prints a labelled failure; returns ok-p so checks chain with `and`.
+(def- w51-chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] w51_wal_crc32c: " label)) nil)))
+
+;; Fills v[i..n) with a deterministic LCG byte pattern seeded by x.
+(def- w51-fill ((v !u8-vec) (i i64) (n i64) (x i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((x2 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (w51-fill (u8-vec-set v i (fxand (fxshr x2 16) 255)) (fx+ i 1) n x2))))
+
+;; The bytes of v[i..n) as 1-byte strings, oldest first.
+(def- w51-u8-list ((v u8-vec) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (w51-u8-list v (fx+ i 1) n (cons (bytes-byte (u8-vec-ref v i)) acc))))
+
+;; Number of lengths 0..4096 (offset n mod 8) where a builtin CRC32C disagrees with the table reference.
+(def- w51-crc-bad ((v u8-vec) (s str) (tbl i64-vec) (n i64) (bad i64)) -> i64
+  (if (fx> n 4096)
+    bad
+    (let* ((o (fxand n 7))
+           (ref (dbt/crc32c-with-table tbl s o (fx+ o n)))
+           (h (fx/ n 3))
+           (chained (crc32c-u8-vec (crc32c-u8-vec 0 v o h) v (fx+ o h) (fx- n h)))
+           (seeded (dbt/crc32c-update tbl 305419896 s o (fx+ o n)))
+           (ok (and (fx= ref (crc32c-u8-vec 0 v o n)) (fx= ref (crc32c-str 0 s o n)) (fx= ref chained)
+                    (fx= seeded (crc32c-str 305419896 s o n)))))
+      (w51-crc-bad v s tbl (fx+ n 1) (if ok bad (fx+ bad 1))))))
+
+;; Case 1: CRC32C builtin parity, including the RFC 3720 check value and non-u8-vec subtype guards.
+(def- w51-crc () -> bool (!io !try)
+  (let* ((v (w51-fill (u8-vec-make 4104 0) 0 4104 7))
+         (s (bytes-concat (w51-u8-list v 0 4104 nil)))
+         (bad (w51-crc-bad v s (dbt/crc32c-make-table) 0 0))
+         (bad-f64 (eq (vec-ref (xa-try (lambda () (crc32c-u8-vec 0 (f64 1.0) 0 64))) 0) 'err))
+         (bad-vec (eq (vec-ref (xa-try (lambda () (crc32c-u8-vec 0 (vec 1 2) 0 8))) 0) 'err)))
+    (and (w51-chk "crc32c(\"123456789\") is 0xE3069283" (fx= (crc32c-str 0 "123456789" 0 9) 3808858755))
+         (w51-chk "crc32c of 0 bytes keeps the seed" (fx= (crc32c-u8-vec 77 v 5 0) 77))
+         (w51-chk "crc32c-u8-vec rejects non-u8-vec tag-5 heap objects (f64, vec)" (and bad-f64 bad-vec))
+         (w51-chk (cat "crc32c builtins match the table on 0..4096 bytes, mismatches " (str bad)) (fx= bad 0)))))
+
+;; Case 2: fd-fallocate mode 0 versus KEEP_SIZE, and argument errors.
+(def- w51-fallocate ((root str)) -> bool (!io !fs !fs-ro)
+  (let* ((fd (fd-open (cat root "/fa.bin") 21 420))
+         (k (fd-fallocate-keep-size fd 0 8192))
+         (ks (fd-size fd))
+         (z (fd-fallocate fd 0 4096))
+         (zs (fd-size fd))
+         (neg (fd-fallocate fd -1 16))
+         (zero (fd-fallocate fd 0 0))
+         (_ (fd-close fd))
+         (badfd (fd-fallocate-keep-size 4294967296 0 16)))
+    (and (w51-chk "fd-fallocate-keep-size succeeds and keeps EOF at 0" (and (fx= k 0) (fx= ks 0)))
+         (w51-chk "fd-fallocate mode 0 zero-extends EOF to 4096" (and (fx= z 0) (fx= zs 4096)))
+         (w51-chk "fd-fallocate rejects off < 0 and len <= 0 with -EINVAL" (and (fx= neg -22) (fx= zero -22)))
+         (w51-chk "fd-fallocate rejects an fd past 2^31-1 with -EBADF" (fx= badfd -9)))))
+
+;; True when wal-encode-put-frame and wal-write-single-into produce the same frame for row pk/vs.
+(def- w51-frame-eq ((tbl i64-vec) (snap st/DbSnap) (pk i64) (vs (vec dbt/DbVal)) (lsn i64) (tx i64)) -> bool
+  (let* ((row (dbt/make-dbrow pk vs))
+         (total (wal/wal-put-frame-size pk row)))
+    (and (fx> total 0)
+         (equal (wal/wal-encode-put-frame tbl snap lsn tx 7 pk row total)
+                (bytes-concat (w51-u8-list (wal/wal-write-single-into tbl (u8-vec-make total 0) 0 snap lsn tx
+                                                                     (st/TxnPut 7 pk row) total)
+                                           0 total nil))))))
+
+;; Case 3: string-builder PUT frames are byte-identical to the u8-vec reference encoder.
+(def- w51-frames () -> bool !io
+  (let ((tbl (dbt/crc32c-make-table))
+        (snap (st/db-empty-snap "0123456789abcdef"))
+        (mx (dbt/DB-I61-MAX))
+        (mn (dbt/DB-I61-MIN)))
+    (w51-chk "wal-encode-put-frame matches wal-write-single-into"
+      (and (w51-frame-eq tbl snap 1 (vec (dbt/DbInt 1) (dbt/DbInt -1) (dbt/DbInt mx) (dbt/DbInt mn)) 5 9)
+           (w51-frame-eq tbl snap mn (vec (dbt/DbNull) (dbt/DbBool t) (dbt/DbBool nil) (dbt/DbReal 1.5)
+                                          (dbt/DbText "héllo") (dbt/DbBytes "a\nb"))
+                         1152921504606846975 1152921504606846975)
+           (w51-frame-eq tbl snap mx (vec) 0 0)
+           (w51-frame-eq tbl snap -12345 (vec (dbt/DbInt -256) (dbt/DbInt 255) (dbt/DbInt 65536) (dbt/DbText ""))
+                         77 78)))))
+
+;; Two-column table (id, v) used by the storage cases.
+(def- w51-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "kv" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+    nil 'wal))
+
+;; Row pk with value 10*pk.
+(def- w51-row ((pk i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt (fx* pk 10)))))
+
+;; The handle a commit returned, acknowledged or not.
+(def- w51-db ((out (stor/DiskTxnOut bool))) -> stor/DiskDb
+  (match out ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d)))
+
+;; True when the commit was acknowledged.
+(def- w51-ok-p ((out (stor/DiskTxnOut bool))) -> bool
+  (match out ((stor/DiskTxnOk _ _) t) (_ nil)))
+
+;; True when the committed snapshot of ddb holds row pk with value 10*pk.
+(def- w51-has-p ((ddb stor/DiskDb) (pk i64)) -> bool
+  (match (st/db-snap-get (stor/diskdb-snap ddb) 1 pk)
+    ((res/Ok r) (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt x) (fx= x (fx* pk 10))) (_ nil)))
+    (_ nil)))
+
+;; Creates the table with row 1 through the generic path, then puts rows 2..n through disk-db-put-row-fast,
+;; returning the handle and the WAL offset where the frame of row n starts.
+(def- w51-fill-db ((ddb stor/DiskDb) (pk i64) (n i64) (last-off i64)) -> (pair stor/DiskDb i64) (!fs !try)
+  (if (fx> pk n)
+    (cons ddb last-off)
+    (let ((off (stor/diskdb-wal-bytes ddb)))
+      (w51-fill-db (w51-db (stor/disk-db-put-row-fast ddb 1 (w51-row pk))) (fx+ pk 1) n off))))
+
+;; Makes a database in dir holding rows 1..n (rows 2..n via the fast path) and closes it. Returns
+;; (wal-offset-of-row-n . file-size-equals-wal-bytes) or nil when a commit failed.
+(def- w51-make ((dir str) (mode stor/DurabilityMode) (n i64)) -> (? (pair i64 bool)) (!fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" mode 1000 0)
+    ((res/Err _) nil)
+    ((res/Ok d0)
+     (match (stor/disk-db-exec-txn d0
+              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                (match (st/db-txn-create-table tx (w51-schema))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx1)
+                   (match (st/db-txn-put tx1 1 (w51-row 1))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+       ((res/Err _) (let ((_ (stor/disk-db-close d0))) nil))
+       ((res/Ok pr)
+        (let* ((fr (w51-fill-db (car pr) 2 n 0))
+               (d (car fr))
+               (all (w51-has-p d n))
+               (fd (fd-open (cat dir "/wal.1.adbw") 0 0))
+               (sz (fd-size fd))
+               (_c (fd-close fd))
+               (wb (stor/diskdb-wal-bytes d))
+               (_ (stor/disk-db-close d)))
+          (if all (cons (cdr fr) (fx= sz wb)) nil)))))))
+
+;; Opens dir and returns (epoch . rows-1..k-present), or nil when the open failed.
+(def- w51-open ((dir str) (mode stor/DurabilityMode) (k i64)) -> (? (pair i64 bool)) (!fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 1000 0 mode)
+    ((res/Err _) nil)
+    ((res/Ok d)
+     (let* ((ep (stor/diskdb-epoch d))
+            (ok (w51-rows-p d 1 k))
+            (w (stor/disk-db-put-row-fast d 1 (w51-row 99)))
+            (_ (stor/disk-db-close (w51-db w))))
+       (cons ep (and ok (w51-ok-p w)))))))
+
+;; True when ddb holds rows i..k.
+(def- w51-rows-p ((ddb stor/DiskDb) (i i64) (k i64)) -> bool
+  (or (fx> i k) (and (w51-has-p ddb i) (w51-rows-p ddb (fx+ i 1) k))))
+
+;; A string of n zero bytes.
+(def- w51-zeros ((n i64)) -> str
+  (bytes-concat (w51-zero-list n nil)))
+
+;; List of n one-byte zero strings.
+(def- w51-zero-list ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (w51-zero-list (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Overwrites the byte at off of path with b through a positional write.
+(def- w51-poke ((path str) (off i64) (b i64)) -> bool !fs
+  (let* ((fd (fd-open path 2 0))
+         (rc (fd-pwrite fd (bytes-byte b) off))
+         (_ (fd-close fd)))
+    (fx= rc 1)))
+
+;; Zeroes the 4-byte payload CRC slot at off of path (a torn write that lost the frame's last bytes).
+(def- w51-zero-pcrc ((path str) (off i64)) -> bool !fs
+  (and (w51-poke path off 0) (w51-poke path (fx+ off 1) 0) (w51-poke path (fx+ off 2) 0) (w51-poke path (fx+ off 3) 0)))
+
+;; Case 4: fast-path commits, KEEP_SIZE size invariant, and zero-tail / torn / corrupt recovery.
+(def- w51-storage ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((t1 (cat root "/t1"))
+         (m1 (w51-make t1 (stor/DurableWalBuffered) 6))
+         (o1 (w51-open t1 (stor/DurableWalBuffered) 6))
+         (t2 (cat root "/t2"))
+         (m2 (w51-make t2 (stor/DurableTier2Sync) 40))
+         (o2 (w51-open t2 (stor/DurableTier2Sync) 40))
+         (zt (cat root "/zero"))
+         (mz (w51-make zt (stor/DurableTier2Sync) 4))
+         (_z (append-file (cat zt "/wal.1.adbw") (w51-zeros 100)))
+         (oz (w51-open zt (stor/DurableTier2Sync) 4))
+         (tt (cat root "/torn"))
+         (mt (w51-make tt (stor/DurableTier2Sync) 4))
+         (_t (append-file (cat tt "/wal.1.adbw") (cat "ADBF" (w51-zeros 12) "torn" (w51-zeros 64))))
+         (ot (w51-open tt (stor/DurableTier2Sync) 4))
+         (pt (cat root "/paytorn"))
+         (mp (w51-make pt (stor/DurableTier2Sync) 4))
+         (_p (and (not (null mp)) (w51-zero-pcrc (cat pt "/wal.1.adbw") (fx+ (car mp) 85))))
+         (_p2 (append-file (cat pt "/wal.1.adbw") (w51-zeros 64)))
+         (op (w51-open pt (stor/DurableTier2Sync) 3))
+         (pc (cat root "/paycorrupt"))
+         (mq (w51-make pc (stor/DurableTier2Sync) 4))
+         (_q (and (not (null mq)) (w51-poke (cat pc "/wal.1.adbw") (fx+ (car mq) 70) 255)))
+         (_q2 (append-file (cat pc "/wal.1.adbw") (w51-zeros 64)))
+         (oq (stor/disk-db-open-mode pc 1000 0 (stor/DurableTier2Sync)))
+         (oq-err (match oq ((res/Err (dbt/DbErrCorruptWal _ _)) t) ((res/Ok d) (not (stor/disk-db-close d))) (_ nil)))
+         (ct (cat root "/corrupt"))
+         (mc (w51-make ct (stor/DurableTier2Sync) 4))
+         (_c (and (not (null mc)) (w51-poke (cat ct "/wal.1.adbw") (fx- (car mc) 80) 255)))
+         (oc (stor/disk-db-open-mode ct 1000 0 (stor/DurableTier2Sync)))
+         (oc-err (match oc ((res/Err (dbt/DbErrCorruptWal _ _)) t) ((res/Ok d) (not (stor/disk-db-close d))) (_ nil))))
+    (and (w51-chk "Tier 1 fast-path commits and WAL size == offset" (and (not (null m1)) (cdr m1)))
+         (w51-chk "Tier 1 fast-path rows survive reopen at epoch 1" (equal o1 (cons 1 t)))
+         (w51-chk "Tier 2 fast-path commits and KEEP_SIZE keeps WAL size == offset" (and (not (null m2)) (cdr m2)))
+         (w51-chk "Tier 2 fast-path rows survive reopen at epoch 1" (equal o2 (cons 1 t)))
+         (w51-chk "a zero tail after the last frame rolls over to epoch 2 with every row" (equal oz (cons 2 t)))
+         (w51-chk "a torn header followed by zeros rolls over with every row"
+                  (and (not (null mt)) (equal ot (cons 2 t))))
+         (w51-chk "a last frame whose payload CRC slot is zero, then zeros, is a torn tail"
+                  (and (not (null mp)) (equal op (cons 2 t))))
+         (w51-chk "a complete last frame with a corrupt payload byte stays corruption despite a zero tail"
+                  (and (not (null mq)) oq-err))
+         (w51-chk "a bad header CRC before a valid frame is corruption" (and (not (null mc)) oc-err)))))
+
+;; Runs every case in a private scratch directory and returns the process exit code.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_w51_wal"
+              (lambda ((root str)) -> bool
+                (let* ((c1 (w51-crc))
+                       (c2 (w51-fallocate root))
+                       (c3 (w51-frames))
+                       (c4 (w51-storage root)))
+                  (and c1 c2 c3 c4))))))
+    (if ok
+      (progn (print "[PASS] w51_wal_crc32c: CRC32C builtins, fd-fallocate, fast-path frames, zero-tail recovery") 0)
+      (progn (print "[FAIL] w51_wal_crc32c") 1))))

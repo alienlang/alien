@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in bad__xat__chk: calling __xat_stub requires effect !e not declared on bad__xat__chk

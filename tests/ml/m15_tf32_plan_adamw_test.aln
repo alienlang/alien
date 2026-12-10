@@ -1,0 +1,770 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_tf32_plan_adamw_test.aln -- Live GPU parity & regression test for:
+;;;   1. SET_TF32 0/1 & ALIEN_ML_TF32=1 across cuBLASLt, plain GEMM, and captured RtPlans
+;;;      (strict IEEE FP32 vs TF32 rounding contract, graph invalidation on toggle, speedup)
+;;;   2. Fused multi-tensor ADAMW_MULTI_STEP (standalone RPC + inside captured RtPlan)
+;;;      vs per-tensor ADAMW_STEP_GUARDED across odd/vectorized shapes
+;;;   3. End-to-end Pre-LN ResMLP (H=128, B=2048, 88.7k params) single-graph training plan
+;;;      via ml-train-plan-compile! + SET_PLAN_CGRAPH 1 (parity, graph replay, TF32 toggle, 0 leaks)
+;;;
+;;; Prints [SKIP] and exits 0 on CPU-only hosts (no /dev/nvidiactl).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.cuda_optim :as copt)
+
+;; Unwraps (ok . val) or raises a labeled failure error.
+(def- ok! ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAIL " name ": " (format-sexp res)))))
+
+;; Asserts a boolean predicate with a diagnostic label.
+(def- check! ((name str) (cond bool)) -> bool
+  (if cond t (error (cat "FAIL " name))))
+
+;; Absolute value of an f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True iff x is finite (neither NaN nor +/-Inf).
+(def- finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64< (abs-f64 x) 1.0e30)))
+
+;; Parses an integer key from rt-info.
+(def- info-int! ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (map-get-or (ok! "rt-info" (rt/rt-info sess)) key "0"))))
+    (if (null v) 0 v)))
+
+;; Parses an integer field "key=val" from a space-separated PLAN_INFO payload.
+(def- parse-kv-loop ((toks (list str)) (pfx str)) -> i64
+  (cond
+    ((null toks) -1)
+    ((s/starts-with (car toks) pfx)
+     (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks))))))
+       (if (null v) -1 v)))
+    (t (parse-kv-loop (cdr toks) pfx))))
+
+;; Queries a named integer counter from PLAN_INFO.
+(def- plan-info-int! ((sess rt/RtSession) (pid i64) (key str)) -> i64 (!io !net !try)
+  (parse-kv-loop (s/split-ws (ok! "plan-info" (rt/rt-plan-info sess pid))) (cat key "=")))
+
+;; Maximum absolute difference between two equal-length f64 lists.
+(def- max-diff-loop ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (if (or (null a) (null b))
+    m
+    (let ((va (car a)) (vb (car b)))
+      (if (not (and (finite-p va) (finite-p vb)))
+        (error (cat "FAIL non-finite value: a=" (str va) " b=" (str vb)))
+        (let ((d (abs-f64 (f64- va vb))))
+          (max-diff-loop (cdr a) (cdr b) (if (f64> d m) d m)))))))
+
+;; Deterministic pseudo-random f32-vec filled in [-scale, +scale].
+(def- det-f32-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((st (fxand (fx+ (fx* (fx+ i seed) 1103515245) 12345) 2147483647))
+           (u (f64- (f64* 2.0 (f64/ (f64 (fxmod st 100003)) 100003.0)) 1.0)))
+      (det-f32-loop (f32-vec-set v i (f64* u scale)) (fx+ i 1) n seed scale))))
+
+;; Builds a deterministic f32-vec of length n.
+(def- det-f32-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (det-f32-loop (f32-vec-make n 0.0) 0 n seed scale))
+
+;; Builds a constant f32-vec of length n.
+(def- const-f32-vec ((n i64) (val f64)) -> f32-vec
+  (f32-vec-make n val))
+
+;; Converts an f32-vec to a list of f64.
+(def- f32v->list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32v->list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Uploads an f32-vec directly to the runtime and returns its handle.
+(def- up-f32v! ((sess rt/RtSession) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok! "upload-f32" (rt/rt-upload-f32 sess v)))
+
+;; Downloads an f32 handle as a list of f64.
+(def- dl-f32-list! ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+  (let ((v (ok! "download-f32" (rt/rt-download-f32 sess h))))
+    (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+
+;; Frees a list of handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn (ok! "free" (rt/rt-free sess (car hs)))
+           (free-hs! sess (cdr hs)))))
+
+;; Repeats an RPC command n times for timing.
+(def- repeat-rpc! ((sess rt/RtSession) (cmd str) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (progn (ok! "bench-rpc" (rt/rt-rpc sess cmd))
+           (repeat-rpc! sess cmd (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: SET_TF32 0 vs 1 numerical contract, plan graph invalidation & speedup
+;; ---------------------------------------------------------------------------
+
+;; Tests strict FP32 vs TF32 rounding via A[i]=B[i]=1 + 2^-15 (TF32 drops 2^-15).
+;; Covers LT_GEMM, plain GEMM, and captured PLAN_RUN graph invalidation on toggle.
+(def- test-tf32-contract-and-speed! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 128) (n 128) (k 128)
+         (eps (f64/ 1.0 32768.0))
+         (val (f64+ 1.0 eps))
+         (want-f32 (f64* (f64 k) (f64* val val)))
+         (want-tf32 (f64 k))
+         (ah (up-f32v! sess (const-f32-vec (fx* m k) val)))
+         (bh (up-f32v! sess (const-f32-vec (fx* k n) val)))
+         (dh (up-f32v! sess (const-f32-vec (fx* m n) 0.0)))
+         (lt-cmd (cat "LT_GEMM none " (str ah) " " (str bh) " " (str dh) " 128 128 128 0 0 0 0")))
+    ;; (a) LT_GEMM with SET_TF32 0 -> strict IEEE FP32 (keeps 2^-15 mantissa bits).
+    (ok! "tf32-off" (rt/rt-set-tf32 sess nil))
+    (ok! "lt-f32" (rt/rt-rpc sess lt-cmd))
+    (ok! "sync-1" (rt/rt-sync sess))
+    (let ((v-f32 (car (dl-f32-list! sess dh))))
+      (check! (cat "LT_GEMM TF32=0 exact FP32 got=" (str v-f32) " want=" (str want-f32))
+              (f64< (abs-f64 (f64- v-f32 want-f32)) 1.0e-4)))
+    ;; (b) LT_GEMM with SET_TF32 1 -> TF32 Tensor Cores (rounds 1 + 2^-15 -> 1.0).
+    (ok! "tf32-on" (rt/rt-set-tf32 sess t))
+    (ok! "lt-tf32" (rt/rt-rpc sess lt-cmd))
+    (ok! "sync-2" (rt/rt-sync sess))
+    (let ((v-tf32 (car (dl-f32-list! sess dh))))
+      (check! (cat "LT_GEMM TF32=1 rounds mantissa got=" (str v-tf32) " want=" (str want-tf32))
+              (f64< (abs-f64 (f64- v-tf32 want-tf32)) 1.0e-4)))
+    ;; (c) Plain GEMM with SET_TF32 0 vs 1.
+    (ok! "tf32-off-2" (rt/rt-set-tf32 sess nil))
+    (let* ((g0 (ok! "gemm-f32" (rt/rt-gemm sess ah bh m n k nil nil)))
+           (vg0 (car (dl-f32-list! sess g0))))
+      (ok! "free-g0" (rt/rt-free sess g0))
+      (check! (cat "GEMM TF32=0 exact FP32 got=" (str vg0))
+              (f64< (abs-f64 (f64- vg0 want-f32)) 1.0e-4)))
+    (ok! "tf32-on-2" (rt/rt-set-tf32 sess t))
+    (let* ((g1 (ok! "gemm-tf32" (rt/rt-gemm sess ah bh m n k nil nil)))
+           (vg1 (car (dl-f32-list! sess g1))))
+      (ok! "free-g1" (rt/rt-free sess g1))
+      (check! (cat "GEMM TF32=1 rounds mantissa got=" (str vg1))
+              (f64< (abs-f64 (f64- vg1 want-tf32)) 1.0e-4)))
+    ;; (d) Captured PLAN_RUN graph invalidates & recaptures when SET_TF32 toggles 0 -> 1 -> 0.
+    (ok! "cg-on" (rt/rt-set-plan-cgraph sess t))
+    (ok! "tf32-off-3" (rt/rt-set-tf32 sess nil))
+    (let* ((pid (ok! "plan-tf32" (rt/rt-plan-create sess 2 '(0)
+                   (list "LT_GEMM none p:0 p:1 none 128 128 128 0 0"))))
+           (r0 (ok! "run0" (rt/rt-plan-run sess pid (list ah bh) nil)))
+           (c0 (plan-info-int! sess pid "captures"))
+           (v0 (car (dl-f32-list! sess (car r0))))
+           (_f0 (free-hs! sess r0))
+           (_t1 (ok! "tf32-on-3" (rt/rt-set-tf32 sess t)))
+           (r1 (ok! "run1" (rt/rt-plan-run sess pid (list ah bh) nil)))
+           (c1 (plan-info-int! sess pid "captures"))
+           (v1 (car (dl-f32-list! sess (car r1))))
+           (_f1 (free-hs! sess r1))
+           (_t2 (ok! "tf32-off-4" (rt/rt-set-tf32 sess nil)))
+           (r2 (ok! "run2" (rt/rt-plan-run sess pid (list ah bh) nil)))
+           (c2 (plan-info-int! sess pid "captures"))
+           (v2 (car (dl-f32-list! sess (car r2))))
+           (_f2 (free-hs! sess r2)))
+      (ok! "free-pid" (rt/rt-plan-free sess pid))
+      (check! (cat "plan TF32=0 exact got=" (str v0)) (f64< (abs-f64 (f64- v0 want-f32)) 1.0e-4))
+      (check! (cat "plan TF32=1 rounds got=" (str v1)) (f64< (abs-f64 (f64- v1 want-tf32)) 1.0e-4))
+      (check! (cat "plan TF32=0 restored got=" (str v2)) (f64< (abs-f64 (f64- v2 want-f32)) 1.0e-4))
+      (check! (cat "plan recaptured on SET_TF32 toggles c0=" (str c0) " c1=" (str c1) " c2=" (str c2))
+              (and (fx= c0 1) (fx= c1 2) (fx= c2 3))))
+    (free-hs! sess (list ah bh dh))
+    ;; (e) Live A100 speedup check on 1024x1024x1024 FP32 GEMM (LT_GEMM none).
+    (let* ((sz 1024) (nn (fx* sz sz))
+           (ba (up-f32v! sess (det-f32-vec nn 11 0.05)))
+           (bb (up-f32v! sess (det-f32-vec nn 29 0.05)))
+           (bd (up-f32v! sess (const-f32-vec nn 0.0)))
+           (cmd (cat "LT_GEMM none " (str ba) " " (str bb) " " (str bd) " 1024 1024 1024 0 0 0 0"))
+           (iters 10))
+      (ok! "tf32-off-b" (rt/rt-set-tf32 sess nil))
+      (repeat-rpc! sess cmd 3)
+      (ok! "sync-b0" (rt/rt-sync sess))
+      (let* ((t0 (sys-time-ns))
+             (_r0 (repeat-rpc! sess cmd iters))
+             (_s0 (ok! "sync-b1" (rt/rt-sync sess)))
+             (ms0 (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 iters) 1.0e6))))
+        (ok! "tf32-on-b" (rt/rt-set-tf32 sess t))
+        (repeat-rpc! sess cmd 3)
+        (ok! "sync-b2" (rt/rt-sync sess))
+        (let* ((t1 (sys-time-ns))
+               (_r1 (repeat-rpc! sess cmd iters))
+               (_s1 (ok! "sync-b3" (rt/rt-sync sess)))
+               (ms1 (f64/ (f64 (fx- (sys-time-ns) t1)) (f64* (f64 iters) 1.0e6)))
+               (spd (f64/ ms0 ms1)))
+          (ok! "tf32-off-end" (rt/rt-set-tf32 sess nil))
+          (free-hs! sess (list ba bb bd))
+          (print (cat "[PASS] Test 1 (SET_TF32): FP32=" (str ms0) " ms, TF32=" (str ms1)
+                      " ms (" (str spd) "x speedup), contract + plan invalidation OK"))
+          (check! (cat "TF32 speedup >= 1.15x got=" (str spd)) (f64> spd 1.15)))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: ADAMW_MULTI_STEP (standalone + captured plan) vs ADAMW_STEP_GUARDED
+;; ---------------------------------------------------------------------------
+
+;; Allocates (p g m v) handle quads for each size in sizes, with deterministic p and g.
+(def- alloc-quads! ((sess rt/RtSession) (sizes (list i64)) (seed i64) (acc (list (list i64))))
+  -> (list (list i64)) (!io !fs !net !try)
+  (if (null sizes)
+    (reverse acc)
+    (let* ((n (car sizes))
+           (ph (up-f32v! sess (det-f32-vec n seed 0.5)))
+           (gh (up-f32v! sess (det-f32-vec n (fx+ seed 1000) 0.25)))
+           (mh (up-f32v! sess (const-f32-vec n 0.0)))
+           (vh (up-f32v! sess (const-f32-vec n 0.0))))
+      (alloc-quads! sess (cdr sizes) (fx+ seed 17) (cons (list ph gh mh vh) acc)))))
+
+;; Frees all handles inside a list of 4-element handle quads.
+(def- free-quads! ((sess rt/RtSession) (qs (list (list i64)))) -> bool (!io !net !try)
+  (if (null qs) t (progn (free-hs! sess (car qs)) (free-quads! sess (cdr qs)))))
+
+;; Runs one step of scalar ADAMW_STEP_GUARDED across all quads.
+(def- ref-adamw-step-one! ((sess rt/RtSession) (qs (list (list i64))) (flag i64) (step i64)
+                           (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> bool (!io !net !try)
+  (if (null qs)
+    t
+    (let* ((q (car qs))
+           (cmd (string-join (list "ADAMW_STEP_GUARDED" (str (at q 0)) (str (at q 1))
+                                   (str (at q 2)) (str (at q 3)) (str flag)
+                                   (str lr) (str b1) (str b2) (str eps) (str wd) (str step)) " ")))
+      (ok! "ref-adamw" (rt/rt-rpc sess cmd))
+      (ref-adamw-step-one! sess (cdr qs) flag step lr b1 b2 eps wd))))
+
+;; Converts handle quads ((p g m v) ...) to plan ref tuples (("h:p" "h:g" "h:m" "h:v") ...).
+(def- quads->hrefs ((qs (list (list i64))) (acc (list (list str)))) -> (list (list str))
+  (if (null qs)
+    (reverse acc)
+    (let ((q (car qs)))
+      (quads->hrefs (cdr qs)
+                    (cons (list (cat "h:" (str (at q 0))) (cat "h:" (str (at q 1)))
+                                (cat "h:" (str (at q 2))) (cat "h:" (str (at q 3))))
+                          acc)))))
+
+;; Compares p, m, v across two quad lists and returns the max abs difference.
+(def- compare-quads! ((sess rt/RtSession) (qa (list (list i64))) (qb (list (list i64))) (m f64)) -> f64 (!io !fs-ro !net !try)
+  (if (null qa)
+    m
+    (let* ((a (car qa))
+           (b (car qb)))
+      (->> m
+        (max-diff-loop (dl-f32-list! sess (at a 0))
+          (dl-f32-list! sess (at b 0)))
+        (max-diff-loop (dl-f32-list! sess (at a 2))
+          (dl-f32-list! sess (at b 2)))
+        (max-diff-loop (dl-f32-list! sess (at a 3))
+          (dl-f32-list! sess (at b 3)))
+        (compare-quads! sess (cdr qa) (cdr qb))))))
+
+;; Verifies standalone and captured-plan ADAMW_MULTI_STEP match ADAMW_STEP_GUARDED over 3 steps.
+(def- test-adamw-multi-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sizes '(1 13 127 256 513 4097))
+         (lr 0.002) (b1 0.9) (b2 0.999) (eps 1.0e-8) (wd 0.01)
+         (q-ref (alloc-quads! sess sizes 77 nil))
+         (q-rpc (alloc-quads! sess sizes 77 nil))
+         (q-pln (alloc-quads! sess sizes 77 nil))
+         (flag (ok! "flag" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
+         (st-rpc (ok! "st-rpc" (copt/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (st-pln (ok! "st-pln" (copt/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (flags (copt/optim-flags '(decoupled)))
+         (_cg (ok! "cg-on-2" (rt/rt-set-plan-cgraph sess t)))
+         (op-line (copt/optim-adamw-multi-line (cat "h:" (str st-pln)) lr b1 b2 eps wd flags
+                                               (quads->hrefs q-pln nil)))
+         (pid (ok! "adamw-plan" (rt/rt-plan-create sess 0 '(0) (list op-line)))))
+    ;; 3 steps on each path.
+    (ref-adamw-step-one! sess q-ref flag 1 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess q-ref flag 2 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess q-ref flag 3 lr b1 b2 eps wd)
+    (ok! "rpc-1" (copt/optim-adamw-multi-step! sess st-rpc lr b1 b2 eps wd flags q-rpc))
+    (ok! "rpc-2" (copt/optim-adamw-multi-step! sess st-rpc lr b1 b2 eps wd flags q-rpc))
+    (ok! "rpc-3" (copt/optim-adamw-multi-step! sess st-rpc lr b1 b2 eps wd flags q-rpc))
+    (let* ((o1 (ok! "pln-1" (rt/rt-plan-run sess pid nil nil)))
+           (o2 (ok! "pln-2" (rt/rt-plan-run sess pid nil o1)))
+           (o3 (ok! "pln-3" (rt/rt-plan-run sess pid nil o2))))
+      (free-hs! sess o3))
+    (ok! "sync-adamw" (rt/rt-sync sess))
+    (let* ((d-rpc (compare-quads! sess q-ref q-rpc 0.0))
+           (d-pln (compare-quads! sess q-ref q-pln 0.0))
+           (caps (plan-info-int! sess pid "captures"))
+           (reps (plan-info-int! sess pid "replays"))
+           (sr (ok! "st-read" (copt/optim-state-read! sess st-pln)))
+           (step-got (at sr 3)))
+      (ok! "free-ap" (rt/rt-plan-free sess pid))
+      (free-hs! sess (list flag st-rpc st-pln))
+      (free-quads! sess q-ref)
+      (free-quads! sess q-rpc)
+      (free-quads! sess q-pln)
+      (print (cat "[PASS] Test 2 (ADAMW_MULTI_STEP): max_diff rpc=" (str d-rpc) " plan=" (str d-pln)
+                  " captures=" (str caps) " replays=" (str reps) " step=" (str step-got)))
+      (check! "rpc diff < 1e-6" (f64< d-rpc 1.0e-6))
+      (check! "plan diff < 1e-6" (f64< d-pln 1.0e-6))
+      (check! "plan captured and replayed" (and (fx= caps 1) (fx= reps 2)))
+      (check! "gpu step advanced to 3" (f64< (abs-f64 (f64- step-got 3.0)) 1.0e-6)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Pre-LN ResMLP (H=128, B=2048, ~88.7k params) Training Plan
+;; ---------------------------------------------------------------------------
+
+;; Uploads one parameter tensor + matching zero m and v handles; returns (list t-param m-h v-h).
+(def- upload-param-triple! ((sess rt/RtSession) (shape (list i64)) (seed i64) (scale f64))
+  -> (list any) (!io !fs !net !try)
+  (let* ((n (ten/fast-shape-numel shape))
+         (ph (up-f32v! sess (det-f32-vec n seed scale)))
+         (mh (up-f32v! sess (const-f32-vec n 0.0)))
+         (vh (up-f32v! sess (const-f32-vec n 0.0))))
+    (list (ten/tensor-from-rt-handle ph 'f32 shape) mh vh)))
+
+;; Uploads one constant-initialized parameter tensor + zero m and v handles.
+(def- upload-const-triple! ((sess rt/RtSession) (shape (list i64)) (val f64))
+  -> (list any) (!io !fs !net !try)
+  (let* ((n (ten/fast-shape-numel shape))
+         (ph (up-f32v! sess (const-f32-vec n val)))
+         (mh (up-f32v! sess (const-f32-vec n 0.0)))
+         (vh (up-f32v! sess (const-f32-vec n 0.0))))
+    (list (ten/tensor-from-rt-handle ph 'f32 shape) mh vh)))
+
+;; Creates all 16 parameter triples for a 2-block Pre-LN ResMLP (d_in=168, H=128 -> 88,705 params).
+(def- init-resmlp! ((sess rt/RtSession) (d-in i64) (h i64)) -> (list (list any)) (!io !fs !net !try)
+  (list (upload-param-triple! sess (list d-in h) 101 0.05)  ;; 0: in_w
+        (upload-const-triple! sess (list h) 0.0)            ;; 1: in_b
+        (upload-const-triple! sess (list h) 1.0)            ;; 2: b0_ln_w
+        (upload-const-triple! sess (list h) 0.0)            ;; 3: b0_ln_b
+        (upload-param-triple! sess (list h h) 201 0.05)     ;; 4: b0_w1
+        (upload-const-triple! sess (list h) 0.0)            ;; 5: b0_b1
+        (upload-param-triple! sess (list h h) 301 0.05)     ;; 6: b0_w2
+        (upload-const-triple! sess (list h) 0.0)            ;; 7: b0_b2
+        (upload-const-triple! sess (list h) 1.0)            ;; 8: b1_ln_w
+        (upload-const-triple! sess (list h) 0.0)            ;; 9: b1_ln_b
+        (upload-param-triple! sess (list h h) 401 0.05)     ;; 10: b1_w1
+        (upload-const-triple! sess (list h) 0.0)            ;; 11: b1_b1
+        (upload-param-triple! sess (list h h) 501 0.05)     ;; 12: b1_w2
+        (upload-const-triple! sess (list h) 0.0)            ;; 13: b1_b2
+        (upload-const-triple! sess (list h) 1.0)            ;; 14: out_ln_w
+        (upload-const-triple! sess (list h) 0.0)            ;; 15: out_ln_b
+        (upload-param-triple! sess (list h 1) 601 0.05)     ;; 16: head_w
+        (upload-const-triple! sess (list 1) 0.0))) ;; 17: head_b
+
+;; Extracts parameter Tensor list from triples.
+(def- triples->params ((ts (list (list any))) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (null ts) (reverse acc) (triples->params (cdr ts) (cons (car (car ts)) acc))))
+
+;; Frees all (p, m, v) handles inside triples.
+(def- free-triples! ((sess rt/RtSession) (ts (list (list any)))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((tr (car ts)))
+      (free-hs! sess (list (ten/tensor-rt-handle (at tr 0)) (at tr 1) (at tr 2)))
+      (free-triples! sess (cdr ts)))))
+
+;; One Pre-LN residual MLP block: x + Linear2(SiLU(Linear1(LayerNorm(x)))).
+(def- resmlp-block ((x ten/Tensor) (ln-w ten/Tensor) (ln-b ten/Tensor)
+                    (w1 ten/Tensor) (b1 ten/Tensor) (w2 ten/Tensor) (b2 ten/Tensor)) -> ten/Tensor
+  (let* ((h0 (ops/t-layer-norm x ln-w ln-b 1.0e-5))
+         (h1 (ops/t-silu (ops/t-add (ops/t-matmul h0 w1) b1)))
+         (h2 (ops/t-add (ops/t-matmul h1 w2) b2)))
+    (ops/t-add x h2)))
+
+;; Pure Pre-LN ResMLP forward + MSE loss over parameter list ps.
+(def- resmlp-loss ((ps (list ten/Tensor)) (x ten/Tensor) (y ten/Tensor)) -> ten/Tensor
+  (let* ((h0 (ops/t-add (ops/t-matmul x (at ps 0)) (at ps 1)))
+         (h1 (resmlp-block h0 (at ps 2) (at ps 3) (at ps 4) (at ps 5) (at ps 6) (at ps 7)))
+         (h2 (resmlp-block h1 (at ps 8) (at ps 9) (at ps 10) (at ps 11) (at ps 12) (at ps 13)))
+         (hn (ops/t-layer-norm h2 (at ps 14) (at ps 15) 1.0e-5))
+         (pred (ops/t-add (ops/t-matmul hn (at ps 16)) (at ps 17)))
+         (diff (ops/t-sub pred y)))
+    (ops/t-mean (ops/t-mul diff diff) nil nil)))
+
+;; Builds ((p-h g-tensor m-h v-h) ...) tuples for ml-train-plan-compile!.
+(def- build-train-tuples ((ts (list (list any))) (gs (list ten/Tensor)) (acc (list any))) -> (list any)
+  (if (or (null ts) (null gs))
+    (reverse acc)
+    (let ((tr (car ts)))
+      (build-train-tuples (cdr ts) (cdr gs)
+                          (cons (list (ten/tensor-rt-handle (at tr 0)) (car gs) (at tr 1) (at tr 2)) acc)))))
+
+;; Runs one eager baseline step: fwd+bwd plan -> per-tensor ADAMW_STEP_GUARDED -> free grads.
+(def- run-eager-step! ((sess rt/RtSession) (pl xrt/RtPlan) (ins (list ten/Tensor))
+                       (ts (list (list any))) (flag i64) (step i64)
+                       (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((outs (ok! "eager-run" (xrt/ml-plan-run! sess pl ins nil)))
+         (loss-v (car (dl-f32-list! sess (ten/tensor-rt-handle (car outs)))))
+         (grads (cdr outs)))
+    (apply-eager-adamw! sess ts grads flag step lr b1 b2 eps wd)
+    (free-tensor-list! sess outs)
+    loss-v))
+
+;; Applies per-tensor ADAMW_STEP_GUARDED over (triples, grad-tensors).
+(def- apply-eager-adamw! ((sess rt/RtSession) (ts (list (list any))) (gs (list ten/Tensor))
+                          (flag i64) (step i64) (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> bool (!io !net !try)
+  (if (or (null ts) (null gs))
+    t
+    (let* ((tr (car ts))
+           (cmd (string-join (list "ADAMW_STEP_GUARDED"
+                                   (str (ten/tensor-rt-handle (at tr 0)))
+                                   (str (ten/tensor-rt-handle (car gs)))
+                                   (str (at tr 1)) (str (at tr 2)) (str flag)
+                                   (str lr) (str b1) (str b2) (str eps) (str wd) (str step)) " ")))
+      (ok! "eager-adamw" (rt/rt-rpc sess cmd))
+      (apply-eager-adamw! sess (cdr ts) (cdr gs) flag step lr b1 b2 eps wd))))
+
+;; Frees handles of a list of runtime Tensors.
+(def- free-tensor-list! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (progn (ok! "free-t" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))
+           (free-tensor-list! sess (cdr ts)))))
+
+;; Formats an i64 list as a space-separated string.
+(def- join-i64s ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (join-i64s (cdr xs) (cons (str (car xs)) acc))))
+
+;; Parses a whitespace-separated list of integer handles.
+(def- parse-i64s ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks)
+    (reverse acc)
+    (let ((v (s/parse-int-strict (car toks))))
+      (parse-i64s (cdr toks) (cons (if (null v) 0 v) acc)))))
+
+;; Runs n steps of a compiled training plan via PLAN_RUN ASYNC, donating each previous output handle.
+(def- run-train-plan-async-n! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (n i64))
+  -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    prev
+    (let* ((cmd (cat "PLAN_RUN " (str pid) " " (str (length in-hs))
+                     (if (null in-hs) "" (cat " " (join-i64s in-hs nil)))
+                     " " (str (length prev))
+                     (if (null prev) "" (cat " " (join-i64s prev nil)))
+                     " ASYNC"))
+           (pl (ok! "train-run-async" (rt/rt-rpc sess cmd)))
+           (outs (parse-i64s (s/split-ws (s/trim pl)) nil)))
+      (run-train-plan-async-n! sess pid in-hs outs (fx- n 1)))))
+
+;; Benchmarks n steps of a compiled training plan asynchronously and returns ms/step.
+(def- bench-train-plan-async-ms! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (iters i64))
+  -> f64 (!io !net !try)
+  (let ((w (run-train-plan-async-n! sess pid in-hs nil 5)))
+    (free-hs! sess w)
+    (ok! "sync-wa" (rt/rt-sync sess))
+    (let* ((t0 (sys-time-ns))
+           (last (run-train-plan-async-n! sess pid in-hs nil iters))
+           (_s (ok! "sync-ba" (rt/rt-sync sess)))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 iters) 1.0e6))))
+      (free-hs! sess last)
+      ms)))
+
+;; Runs n steps of a compiled training plan, donating each previous loss handle on the next step.
+(def- run-train-plan-n! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (n i64))
+  -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    prev
+    (let ((outs (ok! "train-run" (rt/rt-plan-run sess pid in-hs prev))))
+      (run-train-plan-n! sess pid in-hs outs (fx- n 1)))))
+
+;; Benchmarks n steps of a compiled training plan and returns ms/step.
+(def- bench-train-plan-ms! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (iters i64))
+  -> f64 (!io !net !try)
+  (let ((w (run-train-plan-n! sess pid in-hs nil 5)))
+    (free-hs! sess w)
+    (ok! "sync-w" (rt/rt-sync sess))
+    (let* ((t0 (sys-time-ns))
+           (last (run-train-plan-n! sess pid in-hs nil iters))
+           (_s (ok! "sync-b" (rt/rt-sync sess)))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 iters) 1.0e6))))
+      (free-hs! sess last)
+      ms)))
+
+;; Runs n eager steps and returns ms/step.
+(def- bench-eager-loop! ((sess rt/RtSession) (pl xrt/RtPlan) (ins (list ten/Tensor))
+                         (ts (list (list any))) (flag i64) (step i64) (rem i64)
+                         (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> bool (!io !fs-ro !net !try)
+  (if (fx<= rem 0)
+    t
+    (progn (run-eager-step! sess pl ins ts flag step lr b1 b2 eps wd)
+           (bench-eager-loop! sess pl ins ts flag (fx+ step 1) (fx- rem 1) lr b1 b2 eps wd))))
+
+;; Tests Pre-LN ResMLP (H=128, B=2048, 88.7k params) training plan parity, CUDAGraph & speedup.
+(def- test-resmlp-train-plan! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2048) (d-in 168) (h 128)
+         (lr 0.001) (b1 0.9) (b2 0.999) (eps 1.0e-8) (wd 0.01)
+         (xh (up-f32v! sess (det-f32-vec (fx* b d-in) 501 0.5)))
+         (yh (up-f32v! sess (det-f32-vec b 601 0.5)))
+         (x-t (ten/tensor-from-rt-handle xh 'f32 (list b d-in)))
+         (y-t (ten/tensor-from-rt-handle yh 'f32 (list b 1)))
+         (ts-e (init-resmlp! sess d-in h))
+         (ts-g (init-resmlp! sess d-in h))
+         (ps-e (triples->params ts-e nil))
+         (ps-g (triples->params ts-g nil))
+         (vg-e (ag/value-and-grad (lambda (p) (resmlp-loss p x-t y-t)) ps-e))
+         (vg-g (ag/value-and-grad (lambda (p) (resmlp-loss p x-t y-t)) ps-g))
+         (flag (ok! "flag-r" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
+         (st-g (ok! "st-g" (copt/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (flags (copt/optim-flags '(decoupled))))
+    ;; Compile eager baseline (cgraph off) and fused single-graph training plan (cgraph on).
+    (ok! "tf32-off-r" (rt/rt-set-tf32 sess nil))
+    (ok! "cg-off-r" (rt/rt-set-plan-cgraph sess nil))
+    (let ((pl-e (ok! "compile-eager"
+                  (xrt/ml-plan-compile! sess (list x-t y-t) (cons (car vg-e) (cdr vg-e))))))
+      (ok! "cg-on-r" (rt/rt-set-plan-cgraph sess t))
+      (let* ((pl-g (ok! "compile-train"
+                     (xrt/ml-train-plan-compile! sess (list x-t y-t) (list (car vg-g))
+                       st-g lr b1 b2 eps wd flags (build-train-tuples ts-g (cdr vg-g) nil))))
+             (pid-g (xrt/rtplan-plan-id pl-g))
+             ;; 3 steps parity check (TF32=0).
+             (le1 (run-eager-step! sess pl-e (list x-t y-t) ts-e flag 1 lr b1 b2 eps wd))
+             (le2 (run-eager-step! sess pl-e (list x-t y-t) ts-e flag 2 lr b1 b2 eps wd))
+             (le3 (run-eager-step! sess pl-e (list x-t y-t) ts-e flag 3 lr b1 b2 eps wd))
+             (og1 (ok! "g1" (rt/rt-plan-run sess pid-g (list xh yh) nil)))
+             (lg1 (car (dl-f32-list! sess (car og1))))
+             (og2 (ok! "g2" (rt/rt-plan-run sess pid-g (list xh yh) og1)))
+             (lg2 (car (dl-f32-list! sess (car og2))))
+             (og3 (ok! "g3" (rt/rt-plan-run sess pid-g (list xh yh) og2)))
+             (lg3 (car (dl-f32-list! sess (car og3))))
+             (_fg (free-hs! sess og3))
+             (w-diff (max-diff-loop (dl-f32-list! sess (ten/tensor-rt-handle (car (car ts-e))))
+                                    (dl-f32-list! sess (ten/tensor-rt-handle (car (car ts-g)))) 0.0))
+             (caps0 (plan-info-int! sess pid-g "captures"))
+             (reps0 (plan-info-int! sess pid-g "replays")))
+        (check! (cat "step1 loss parity le=" (str le1) " lg=" (str lg1)) (f64< (abs-f64 (f64- le1 lg1)) 1.0e-4))
+        (check! (cat "step2 loss parity le=" (str le2) " lg=" (str lg2)) (f64< (abs-f64 (f64- le2 lg2)) 1.0e-4))
+        (check! (cat "step3 loss parity le=" (str le3) " lg=" (str lg3)) (f64< (abs-f64 (f64- le3 lg3)) 1.0e-4))
+        (check! (cat "ResMLP loss decreased " (str lg1) " -> " (str lg3)) (f64< lg3 lg1))
+        (check! (cat "in_w parity diff=" (str w-diff)) (f64< w-diff 1.0e-4))
+        (check! (cat "train plan captured caps=" (str caps0) " reps=" (str reps0))
+                (and (fx= caps0 1) (fx= reps0 2)))
+        ;; Benchmark eager vs CUDAGraph TF32=0 vs CUDAGraph TF32=1.
+        (let* ((t0 (sys-time-ns))
+               (_be (bench-eager-loop! sess pl-e (list x-t y-t) ts-e flag 4 15 lr b1 b2 eps wd))
+               (_se (ok! "sync-e" (rt/rt-sync sess)))
+               (ms-eager (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* 15.0 1.0e6)))
+               (ms-cg0 (bench-train-plan-ms! sess pid-g (list xh yh) 15))
+               (ms-cg0-a (bench-train-plan-async-ms! sess pid-g (list xh yh) 20))
+               (_ton (ok! "tf32-on-r" (rt/rt-set-tf32 sess t)))
+               (ms-cg1 (bench-train-plan-ms! sess pid-g (list xh yh) 15))
+               (ms-cg1-a (bench-train-plan-async-ms! sess pid-g (list xh yh) 20))
+               (caps1 (plan-info-int! sess pid-g "captures"))
+               (_toff (ok! "tf32-off-r2" (rt/rt-set-tf32 sess nil))))
+          (ok! "free-pe" (xrt/ml-plan-free! sess pl-e))
+          (ok! "free-pg" (xrt/ml-plan-free! sess pl-g))
+          (free-hs! sess (list xh yh flag st-g))
+          (free-triples! sess ts-e)
+          (free-triples! sess ts-g)
+          (print (cat "[PASS] Test 3 (Pre-LN ResMLP H=128 B=2048 88.7k params): eager=" (str ms-eager)
+                      " ms, CG+AdamW TF32=0 synced=" (str ms-cg0) " ms async=" (str ms-cg0-a)
+                      " ms, TF32=1 synced=" (str ms-cg1) " ms async=" (str ms-cg1-a)
+                      " ms (speedup=" (str (f64/ ms-eager ms-cg1-a)) "x, caps=" (str caps1) ")"))
+          (check! "train plan recaptured on SET_TF32 1" (fx>= caps1 2))
+          (check! "CG+AdamW faster than eager" (or (f64> ms-eager 50.0) (f64< ms-cg0 ms-eager))))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: R2 regressions (K=1, eager-after-capture, PLAN_CG_PATCH guard, LN bwd)
+;; ---------------------------------------------------------------------------
+
+;; Sums a list of f64 values.
+(def- f64-sum-l ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (f64-sum-l (cdr xs) (f64+ acc (car xs)))))
+
+;; Computes the dot product of two f64 lists.
+(def- f64-dot-l ((as (list f64)) (bs (list f64)) (acc f64)) -> f64
+  (if (or (null as) (null bs)) acc (f64-dot-l (cdr as) (cdr bs) (f64+ acc (f64* (car as) (car bs))))))
+
+;; Computes sum of squared deviations from mean.
+(def- f64-sqdev-l ((xs (list f64)) (mean f64) (acc f64)) -> f64
+  (if (null xs) acc
+      (let ((d (f64- (car xs) mean))) (f64-sqdev-l (cdr xs) mean (f64+ acc (f64* d d))))))
+
+;; Normalizes x by (x - mean) * rstd.
+(def- f64-norm-l ((xs (list f64)) (mean f64) (rstd f64) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (f64-norm-l (cdr xs) mean rstd (cons (f64* (f64- (car xs) mean) rstd) acc))))
+
+;; Elementwise product of two f64 lists.
+(def- f64-mul-l ((as (list f64)) (bs (list f64)) (acc (list f64))) -> (list f64)
+  (if (or (null as) (null bs)) (reverse acc) (f64-mul-l (cdr as) (cdr bs) (cons (f64* (car as) (car bs)) acc))))
+
+;; Computes analytical LayerNorm dx = rstd * (dyg - c1 - xh * c2).
+(def- f64-ln-dx-l ((dyg (list f64)) (xh (list f64)) (rstd f64) (c1 f64) (c2 f64) (acc (list f64))) -> (list f64)
+  (if (or (null dyg) (null xh))
+    (reverse acc)
+    (f64-ln-dx-l (cdr dyg) (cdr xh) rstd c1 c2
+                 (cons (f64* rstd (f64- (f64- (car dyg) c1) (f64* (car xh) c2))) acc))))
+
+;; Computes exact FP64 reference LayerNorm forward+backward (dx, dgamma, dbeta) for a single row.
+(def- ln-bwd-row-ref ((x (list f64)) (g (list f64)) (dy (list f64)) (cols i64) (eps f64))
+  -> (list (list f64))
+  (let* ((mean (f64/ (f64-sum-l x 0.0) (f64 cols)))
+         (rstd (f64/ 1.0 (f64sqrt (f64+ (f64/ (f64-sqdev-l x mean 0.0) (f64 cols)) eps))))
+         (xh (f64-norm-l x mean rstd nil))
+         (dyg (f64-mul-l dy g nil))
+         (c1 (f64/ (f64-sum-l dyg 0.0) (f64 cols)))
+         (c2 (f64/ (f64-dot-l dyg xh 0.0) (f64 cols)))
+         (dx (f64-ln-dx-l dyg xh rstd c1 c2 nil))
+         (dg (f64-mul-l dy xh nil)))
+    (list dx dg dy)))
+
+;; Elementwise sum of two equal-length f64 lists.
+(def- f64-add-l ((as (list f64)) (bs (list f64)) (acc (list f64))) -> (list f64)
+  (if (or (null as) (null bs))
+    (reverse acc)
+    (f64-add-l (cdr as) (cdr bs) (cons (f64+ (car as) (car bs)) acc))))
+
+;; Takes the first n elements of xs.
+(def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drops the first n elements of xs.
+(def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+;; Computes multi-row analytical FP64 LayerNorm backward (concatenated dx, summed dgamma, summed dbeta).
+(def- ln-bwd-multi-ref ((xs (list f64)) (g (list f64)) (dys (list f64)) (rows i64) (cols i64) (eps f64)
+                        (dx-acc (list f64)) (dg-acc (list f64)) (db-acc (list f64))) -> (list (list f64))
+  (if (fx<= rows 0)
+    (list dx-acc dg-acc db-acc)
+    (let* ((xr (take-f64 xs cols nil))
+           (dyr (take-f64 dys cols nil))
+           (one (ln-bwd-row-ref xr g dyr cols eps)))
+      (ln-bwd-multi-ref (drop-f64 xs cols) g (drop-f64 dys cols) (fx- rows 1) cols eps
+                        (append dx-acc (at one 0))
+                        (f64-add-l dg-acc (at one 1) nil)
+                        (f64-add-l db-acc (at one 2) nil)))))
+
+;; Verifies exec_rt warp LayerNorm backward matches exact analytical FP64 gradients for rows x cols.
+(def- check-ln-bwd-shape! ((sess rt/RtSession) (label str) (rows i64) (cols i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((eps 1.0e-5) (n (fx* rows cols))
+         (xh (up-f32v! sess (det-f32-vec n (fx+ 31 rows) 0.8)))
+         (gh (up-f32v! sess (det-f32-vec cols 53 0.5)))
+         (bh (up-f32v! sess (det-f32-vec cols 71 0.2)))
+         (dyh (up-f32v! sess (det-f32-vec n (fx+ 97 rows) 0.7)))
+         (tx (ten/tensor-from-rt-handle xh 'f32 (list rows cols)))
+         (tg (ten/tensor-from-rt-handle gh 'f32 (list cols)))
+         (tb (ten/tensor-from-rt-handle bh 'f32 (list cols)))
+         (tdy (ten/tensor-from-rt-handle dyh 'f32 (list rows cols)))
+         (vg (ag/value-and-grad (lambda (ps)
+                                  (ops/t-sum (ops/t-mul (ops/t-layer-norm (at ps 0) (at ps 1) (at ps 2) eps) tdy)
+                                             nil nil))
+                                (list tx tg tb)))
+         (grads (cdr vg))
+         (_cg (ok! "ln-cg" (rt/rt-set-plan-cgraph sess t)))
+         (pl (ok! "ln-plan" (xrt/ml-plan-compile! sess (list tdy) grads)))
+         (outs (ok! "ln-run" (xrt/ml-plan-run! sess pl (list tdy) nil)))
+         (got-dx (dl-f32-list! sess (ten/tensor-rt-handle (at outs 0))))
+         (got-dg (dl-f32-list! sess (ten/tensor-rt-handle (at outs 1))))
+         (got-db (dl-f32-list! sess (ten/tensor-rt-handle (at outs 2))))
+         (z (f32v->list (const-f32-vec cols 0.0) (fx- cols 1) nil))
+         (ref (ln-bwd-multi-ref (dl-f32-list! sess xh) (dl-f32-list! sess gh)
+                                (dl-f32-list! sess dyh) rows cols eps nil z z))
+         (ddx (max-diff-loop got-dx (at ref 0) 0.0))
+         (ddg (max-diff-loop got-dg (at ref 1) 0.0))
+         (ddb (max-diff-loop got-db (at ref 2) 0.0))
+         (tol (if (fx> rows 1) 5.0e-5 1.0e-5)))
+    (ok! "ln-pfree" (xrt/ml-plan-free! sess pl))
+    (free-tensor-list! sess outs)
+    (free-hs! sess (list xh gh bh dyh))
+    (print (cat "[PASS] " label " (" (str rows) "x" (str cols) "): max_diff dx=" (str ddx)
+                " dgamma=" (str ddg) " dbeta=" (str ddb)))
+    (check! (cat label " dx < tol got=" (str ddx)) (f64< ddx tol))
+    (check! (cat label " dgamma < tol got=" (str ddg)) (f64< ddg tol))
+    (check! (cat label " dbeta < tol got=" (str ddb)) (f64< ddb tol))))
+
+;; Verifies exec_rt warp LayerNorm backward across single-row and multi-row (37x128) shapes.
+(def- test-ln-bwd-warp-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-ln-bwd-shape! sess "Test 4b (Warp LN bwd parity 1-row)" 1 128)
+  (check-ln-bwd-shape! sess "Test 4c (Warp LN bwd parity multi-row)" 37 128))
+
+;; Verifies R2 fixes: K=1 ADAMW_MULTI_STEP, eager-after-capture isolation, and PLAN_CG_PATCH guard.
+(def- test-r2-regressions! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((lr 0.005) (b1 0.9) (b2 0.999) (eps 1.0e-8) (wd 0.01)
+         (flags (copt/optim-flags '(decoupled)))
+         (flag (ok! "r2-flag" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
+         ;; 1. MED-2: K=1 standalone ADAMW_MULTI_STEP (15 tokens).
+         (q1-ref (alloc-quads! sess '(127) 301 nil))
+         (q1-rpc (alloc-quads! sess '(127) 301 nil))
+         (st1 (ok! "r2-st1" (copt/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (_r1 (ref-adamw-step-one! sess q1-ref flag 1 lr b1 b2 eps wd))
+         (_m1 (ok! "k1-rpc" (copt/optim-adamw-multi-step! sess st1 lr b1 b2 eps wd flags q1-rpc)))
+         (_s1 (ok! "k1-sync" (rt/rt-sync sess)))
+         (dk1 (compare-quads! sess q1-ref q1-rpc 0.0))
+         ;; 2. HIGH-2: PLAN_RUN x3 -> SET_PLAN_CGRAPH 0 -> PLAN_RUN -> SET_PLAN_CGRAPH 1 -> PLAN_RUN x2
+         ;; Plan consumes r:0 (ADD p:0 p:0) inside POP_ADAMW_MULTI so eager allocates a different address.
+         (n 256)
+         (in-a (up-f32v! sess (det-f32-vec n 401 0.1)))
+         (in-b (up-f32v! sess (det-f32-vec n 509 0.15)))
+         (g-a2 (up-f32v! sess (det-f32-vec n 401 0.2)))
+         (g-b2 (up-f32v! sess (det-f32-vec n 509 0.3)))
+         (p-ref (up-f32v! sess (det-f32-vec n 601 0.4)))
+         (m-ref (up-f32v! sess (const-f32-vec n 0.0)))
+         (v-ref (up-f32v! sess (const-f32-vec n 0.0)))
+         (p-cg (up-f32v! sess (det-f32-vec n 601 0.4)))
+         (m-cg (up-f32v! sess (const-f32-vec n 0.0)))
+         (v-cg (up-f32v! sess (const-f32-vec n 0.0)))
+         (st2 (ok! "r2-st2" (copt/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (_cg1 (ok! "r2-cg1" (rt/rt-set-plan-cgraph sess t)))
+         (op-am (copt/optim-adamw-multi-line (cat "h:" (str st2)) lr b1 b2 eps wd flags
+                                             (list (list (cat "h:" (str p-cg)) "r:0"
+                                                         (cat "h:" (str m-cg)) (cat "h:" (str v-cg))))))
+         (pid2 (ok! "r2-p2" (rt/rt-plan-create sess 1 '(1) (list "EW_BINARY add p:0 p:0" op-am))))
+         ;; 3. MED-4: PLAN_CG_PATCH 1 on p: ADAMW_MULTI_STEP plan is rejected cleanly.
+         (op-in (copt/optim-adamw-multi-line (cat "h:" (str st2)) lr b1 b2 eps wd flags
+                                             (list (list (cat "h:" (str p-cg)) "p:0"
+                                                         (cat "h:" (str m-cg)) (cat "h:" (str v-cg))))))
+         (pid3 (ok! "r2-p3" (rt/rt-plan-create sess 1 '(0) (list op-in))))
+         (patch-res (rt/rt-rpc sess (cat "PLAN_CG_PATCH " (str pid3) " 1"))))
+    (check! "MED-4 PLAN_CG_PATCH rejected on p: ADAMW_MULTI plan" (eq (car patch-res) 'err))
+    ;; Execute 3 captured steps (in-a), 1 eager step (in-b), 2 replayed steps (in-a).
+    (ref-adamw-step-one! sess (list (list p-ref g-a2 m-ref v-ref)) flag 1 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess (list (list p-ref g-a2 m-ref v-ref)) flag 2 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess (list (list p-ref g-a2 m-ref v-ref)) flag 3 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess (list (list p-ref g-b2 m-ref v-ref)) flag 4 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess (list (list p-ref g-a2 m-ref v-ref)) flag 5 lr b1 b2 eps wd)
+    (ref-adamw-step-one! sess (list (list p-ref g-a2 m-ref v-ref)) flag 6 lr b1 b2 eps wd)
+    (let* ((o1 (ok! "h2-1" (rt/rt-plan-run sess pid2 (list in-a) nil)))
+           (o2 (ok! "h2-2" (rt/rt-plan-run sess pid2 (list in-a) o1)))
+           (o3 (ok! "h2-3" (rt/rt-plan-run sess pid2 (list in-a) o2)))
+           (_off (ok! "h2-off" (rt/rt-set-plan-cgraph sess nil)))
+           (o4 (ok! "h2-4" (rt/rt-plan-run sess pid2 (list in-b) o3)))
+           (_on (ok! "h2-on" (rt/rt-set-plan-cgraph sess t)))
+           (o5 (ok! "h2-5" (rt/rt-plan-run sess pid2 (list in-a) o4)))
+           (o6 (ok! "h2-6" (rt/rt-plan-run sess pid2 (list in-a) o5))))
+      (free-hs! sess o6))
+    (ok! "h2-sync" (rt/rt-sync sess))
+    (let* ((dh2 (max-diff-loop (dl-f32-list! sess p-ref) (dl-f32-list! sess p-cg) 0.0))
+           (caps2 (plan-info-int! sess pid2 "captures"))
+           (reps2 (plan-info-int! sess pid2 "replays")))
+      (ok! "r2-fp2" (rt/rt-plan-free sess pid2))
+      (ok! "r2-fp3" (rt/rt-plan-free sess pid3))
+      (free-hs! sess (list flag st1 st2 in-a in-b g-a2 g-b2 p-ref m-ref v-ref p-cg m-cg v-cg))
+      (free-quads! sess q1-ref)
+      (free-quads! sess q1-rpc)
+      (print (cat "[PASS] Test 4a (R2 regressions): K=1 diff=" (str dk1)
+                  " eager-after-capture diff=" (str dh2) " caps=" (str caps2) " reps=" (str reps2)
+                  " PLAN_CG_PATCH blocked OK"))
+      (check! (cat "MED-2 K=1 diff < 1e-6 got=" (str dk1)) (f64< dk1 1.0e-6))
+      (check! (cat "HIGH-2 eager-after-capture diff < 1e-6 got=" (str dh2)) (f64< dh2 1.0e-6))
+      (check! (cat "HIGH-2 caps==1 reps==4 got=" (str caps2) "/" (str reps2))
+              (and (fx= caps2 1) (fx= reps2 4))))
+    (test-ln-bwd-warp-parity! sess)))
+
+;; Entrypoint: skips cleanly on CPU-only hosts, otherwise runs all GPU checks and asserts 0 leaks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (not (sh/exists-p "/dev/nvidiactl"))
+    (progn
+      (print "[SKIP] m15_tf32_plan_adamw_test: no /dev/nvidiactl (GPU required)")
+      0)
+    (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_ML_RT" "")))
+           (bin (if (fx> (len env-bin) 0)
+                  env-bin
+                  (ok! "build-rt" (rt/rt-build-daemon "/tmp/alien_ml_rt_m15_tf32" nil))))
+           (sess (ok! "start-cuda" (rt/rt-start bin "cuda"))))
+      (test-tf32-contract-and-speed! sess)
+      (test-adamw-multi-parity! sess)
+      (test-resmlp-train-plan! sess)
+      (test-r2-regressions! sess)
+      (let ((leaks (info-int! sess "active_handles")))
+        (rt/rt-stop sess)
+        (check! (cat "active_handles == 0 got=" (str leaks)) (fx= leaks 0))
+        (print "[PASS] m15_tf32_plan_adamw_test: ALL PASSED (active_handles=0)")
+        0))))

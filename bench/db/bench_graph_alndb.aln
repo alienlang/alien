@@ -1,0 +1,97 @@
+;;; bench/db/bench_graph_alndb.aln -- AlienDB native AlienGraph entity-link benchmark (W7)
+;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_graph_alndb.aln --out-elf ...
+;;; Matches bench/db/bench_graph_c.c bit-for-bit on 10,000 nodes x 20 edges (200k edges) & checksums.
+
+(import db.btree :as bt)
+
+;; Format elapsed nanoseconds as milliseconds with 2 decimal digits.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Build one node's 20 time-ordered edges into an unboxed persistent IntOrdTree.
+(def- build-node-edges ((tr bt/IntOrdTree) (u i64) (d i64)) -> bt/IntOrdTree
+  (if (fx>= d 20)
+    tr
+    (let ((v (fxmod (fx+ (fx+ u 1) (fx* d 37)) 10000))
+          (ts (fx+ 1000000 (fx+ (fx* u 31) (fx* d 17)))))
+      (build-node-edges (bt/iord-insert tr ts v) u (fx+ d 1)))))
+
+;; Populate 10,000 objects and 200,000 indexed edges into affine !maps.
+(def- load-graph ((objs (!map i64 i64)) (adj (!map i64 bt/IntOrdTree)) (u i64) (n i64))
+    -> (pair (map i64 i64) (map i64 bt/IntOrdTree))
+  (if (fx>= u n)
+    (cons objs adj)
+    (let ((sc (fxmod (fx+ (fx* u 7919) 13) 100000))
+          (tr (build-node-edges (bt/iord-empty) u 0)))
+      (load-graph (put objs u sc) (put adj u tr) (fx+ u 1) n))))
+
+;; T1: 200,000 obj_get lookups.
+(def- bench-t1 ((objs (map i64 i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((k (fxmod (fx* i 2654435761) 10000)))
+      (bench-t1 objs (fx+ i 1) n (fx+ acc (get objs k))))))
+
+;; Sum a list of integer id2s.
+(def- sum-ids ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ids (cdr xs) (fx+ acc (car xs)))))
+
+;; G2: 50,000 edge_range(id1, 1, 0, 10) descending time slices via unboxed iord-top-desc.
+(def- bench-t2 ((adj (map i64 bt/IntOrdTree)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((u (fxmod (fx* i 7919) 10000))
+           (ids (bt/iord-top-desc (get adj u) 10)))
+      (bench-t2 adj (fx+ i 1) n (sum-ids ids acc)))))
+
+;; G3: 200,000 O(1) edge_count lookups.
+(def- bench-t3 ((adj (map i64 bt/IntOrdTree)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((u (fxmod (fx* i 7919) 10000)))
+      (bench-t3 adj (fx+ i 1) n (fx+ acc (bt/iord-size (get adj u)))))))
+
+;; Sum 2nd-hop id2s for all 1st-hop neighbors.
+(def- hop2-loop ((adj (map i64 bt/IntOrdTree)) (h1 (list i64)) (acc i64)) -> i64
+  (if (null h1)
+    acc
+    (let ((h2 (bt/iord-top-desc (get adj (car h1)) 5)))
+      (hop2-loop adj (cdr h1) (sum-ids h2 acc)))))
+
+;; G4: 5,000 2-hop neighbor traversals (top-5 x top-5).
+(def- bench-t4 ((adj (map i64 bt/IntOrdTree)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((root (fxmod (fx* i 313) 10000))
+           (h1 (bt/iord-top-desc (get adj root) 5)))
+      (bench-t4 adj (fx+ i 1) n (hop2-loop adj h1 acc)))))
+
+;; Run full W7 AlienDB native AlienGraph entity-link benchmark matching bench_graph_c.c checksums.
+(def main () -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (pr (load-graph (map) (map) 0 10000))
+         (t-load (fx- (sys-time-ns) t0))
+         (objs (car pr))
+         (adj (cdr pr))
+         (t1 (sys-time-ns))
+         (chk1 (bench-t1 objs 0 200000 0))
+         (el1 (fx- (sys-time-ns) t1))
+         (t2 (sys-time-ns))
+         (chk2 (bench-t2 adj 0 50000 0))
+         (el2 (fx- (sys-time-ns) t2))
+         (t3 (sys-time-ns))
+         (chk3 (bench-t3 adj 0 200000 0))
+         (el3 (fx- (sys-time-ns) t3))
+         (t4 (sys-time-ns))
+         (chk4 (bench-t4 adj 0 5000 0))
+         (el4 (fx- (sys-time-ns) t4)))
+    (progn
+      (print (cat "AlienDB AlienGraph Native (-O2) | load200k=" (fmt-ms t-load) " ms"
+                  " | G1_obj200k=" (fmt-ms el1) " ms (chk=" (str chk1) ")"
+                  " | G2_rng50k=" (fmt-ms el2) " ms (chk=" (str chk2) ")"
+                  " | G3_cnt200k=" (fmt-ms el3) " ms (chk=" (str chk3) ")"
+                  " | G4_2hop5k=" (fmt-ms el4) " ms (chk=" (str chk4) ")"))
+      0)))

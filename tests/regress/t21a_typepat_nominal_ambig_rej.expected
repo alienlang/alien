@@ -1,0 +1,1 @@
+COMPILE-ERROR: type pattern p2 cannot be decided against (or p2 n2): n2 passes the same runtime test

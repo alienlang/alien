@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 3e4e1e6c MEDIUM-5): a qualified `:as` import or an `:only` list that leaves Ord out binds no
+;; unqualified Ord, so a local `(trait (Ord a) ...)` keeps working next to the module's own Ord.
+(module s
+  (export Ord cmp sort2)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (def sort2 ((a i64) (b i64)) -> (list i64) (if (> (cmp a b) 0) (list b a) (list a b))))
+(module t
+  (export twin)
+  (import s :only (sort2))
+  (def twin ((n i64)) -> (list i64) (sort2 n 1)))
+(import s :as q)
+(import t)
+(trait (Ord a) (my-cmp ((x a) (y a)) -> i64))
+(struct Box (w i64))
+(impl (Ord Box) (def my-cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))
+(def main () -> (list any) (list (my-cmp (make-box 3) (make-box 1)) (q/cmp 2 9) (q/sort2 8 3) (twin 5)))

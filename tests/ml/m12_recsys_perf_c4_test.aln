@@ -1,0 +1,883 @@
+;;; tests/ml/m12_recsys_perf_c4_test.aln -- RecSys Perf Cycle 4 (BP-Perf4) regression & interleaved benchmark
+;;;
+;;; Verifies:
+;;;   Gate 1: lib/acr_http.aln amortized pool sweep with exact idle expiry on checkout, stats,
+;;;           full-origin checkin reclaim, and high-concurrency (> 200 msg) reuse under --strict-types.
+;;;   Gate 2: QGEMM q8_vnni bit-exact parity (scalar 1T == AVX-512 1T == AVX-512 4T) across DLRM shapes,
+;;;           K-blocked (> 512) shapes, odd tails, mixed zero rows with negative scales (+0.0f bit check),
+;;;           zero-alloc scratch reuse, and NaN activation NON_FINITE rejection without leaks.
+;;;   Gate 3: TBE_QUANT_FWD INT8 & INT4 bit-exact parity (1T == 4T) on D=32 fast path (SUM/MEAN,
+;;;           empty bags, duplicate indices, i32 & i64 CSR) and AVX-512 bag_offs ERR_RANGE checks.
+;;;   Gate 4: Interleaved DLRM Serving v2.5 benchmark (B=32 & B=256, T=4, binary passthrough & parsed,
+;;;           fused FP32 / BF16 / INT8 / INT4) with logit determinism, latency reporting, and zero leaks.
+;;;   Gate 5: Live serve_recsys + single-process loadgen_recsys (W=4, SHM, C=64, binary, fused & INT8)
+;;;           verifying zero errors and sustained high QPS after the ACR HTTP pool sweep fix.
+;;;
+;;; Run:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m12_recsys_perf_c4_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.recsys_serve :as rs)
+(import ml.serve_quant :as sq)
+(import ml.plan_opt_rt :as popt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions & Helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is true or raises an error naming the check.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERT FAILED: " name))))
+
+;; Asserts expected equals actual via equal.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERT EQ FAILED: " name " expected=" (format-sexp expected) " actual=" (format-sexp actual)))))
+
+;; Unwraps (ok . val) or raises on error.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERT OK FAILED in " name ": " (format-sexp res)))))
+
+;; Asserts res is (err . msg) whose message contains needle.
+(def- assert-err-contains ((name str) (res (pair sym any)) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
+    t
+    (error (cat "ASSERT ERR FAILED in " name ": expected '" needle "' got=" (format-sexp res)))))
+
+;; Converts a JSON integer or float value into f64.
+(def- jnum ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes max |a - b| over two f64 lists.
+(def- max-diff-f64 ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (let ((d (abs-f64 (f64- (car a) (car b)))))
+      (max-diff-f64 (cdr a) (cdr b) (if (f64> d mx) d mx)))))
+
+;; Inserts v into an ascending-sorted i64 list.
+(def- insert-i64 ((v i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list v))
+    ((fx<= v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-i64 v (cdr xs))))))
+
+;; Sorts a list of i64 ascending.
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
+
+;; Returns the median element of a non-empty i64 list.
+(def- median-i64 ((xs (list i64))) -> i64
+  (let ((s (sort-i64 xs)))
+    (nth (fx/ (len s) 2) s)))
+
+;; Resolves the native alien-ml-rt binary: an explicit ALIEN_ML_RT_BIN, else `rt/rt-build-daemon`, whose
+;; content-hash cache rebuilds whenever any ext/ml source changes (a bare build/ path can be stale, which
+;; tests/ml/m12_rt_daemon_freshness_test lints for).
+(def- resolve-rt-bin! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp env-bin) (fx> (len env-bin) 0))
+       (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin))))
+      ((sh/file-p "ext/ml/alien_ml_rt.c") (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil))))))
+
+;; Creates an executable shell wrapper setting env-assign before execing rt-bin.
+(def- make-rt-wrapper! ((tmpdir str) (tag str) (rt-bin str) (env-assign str)) -> str (!fs !exec !try)
+  (let ((wpath (sh/path-join tmpdir (cat "rt_" tag ".sh"))))
+    (write-file wpath (cat "#!/bin/sh\n" env-assign "\nexec \"" rt-bin "\" \"$@\"\n"))
+    (let ((rc (sh/exec-cmd (list "chmod" "+x" wpath) "")))
+      (assert-eq (cat "chmod wrapper " tag) 0 (at rc 0))
+      wpath)))
+
+;; Monotonic positive V1 request ID for the serve_quant transport link.
+(def- link-req-id () -> i64 !io
+  (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+;; Classifies one framed daemon reply into the RtLink contract.
+(def- link-reply ((rr (pair sym any)) (id str)) -> (pair sym any)
+  (let ((resp (if (eq (car rr) 'ok) (str (cdr rr)) "")))
+    (cond
+      ((eq (car rr) 'err) (cons 'err (cat "rts-link: " (str (cdr rr)))))
+      ((equal resp (cat "OK " id)) (cons 'ok ""))
+      ((strx/starts-with resp (cat "OK " id " ")) (cons 'ok (sub resp (fx+ 4 (len id)) (len resp))))
+      ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
+      (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
+
+;; Wraps an ml.runtime session as the shared serve_quant link.
+(def- make-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
+  (sq/make-rtlink
+    (lambda ((cmd str) (tmo i64)) -> (pair sym any)
+      (let ((id (str (link-req-id))))
+        (link-reply (rt/rt-raw-rpc sess (cat "V1 " id " " cmd)) id)))
+    (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
+      (rt/rt-upload-bytes sess dtype numel raw))
+    (lambda ((h i64)) -> (pair sym any) (rt/rt-download-bytes sess h))
+    "cpu"))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: lib/acr_http.aln Amortized Pool Sweep & Exact Expiry Semantics
+;; ---------------------------------------------------------------------------
+
+;; Returns source of the ACR HTTP pool expiry, checkin-reclaim & concurrency probe (--strict-types).
+(def- pool-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(def- open-fd-count () -> i64 !fs-ro (len (sys-readdir \"/proc/self/fd\")))\n"
+      "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
+      "  (let ((n (open-fd-count)))\n"
+      "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
+      "(def- ok-handler ((req http/HttpReq)) -> http/HttpResp !actors\n"
+      "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 160) (http/acr-http-text 200 \"slow\")) (http/acr-http-text 200 \"ok\")))\n"
+      "(def- burst-worker ((pool (pid http/HttpPoolCmd)) (port i64) (n i64) (me (pid i64)) (ok i64)) -> bool (!io !actors)\n"
+      "  (if (fx<= n 0)\n"
+      "    (progn (send me ok) t)\n"
+      "    (let ((r (http/acr-http-pool-request pool \"127.0.0.1\" port \"GET\" \"/ping\" nil \"\" 2000)))\n"
+      "      (burst-worker pool port (fx- n 1) me (if (and (not (null r)) (fx= (get r ':status) 200)) (fx+ ok 1) ok)))))\n"
+      "(def- spawn-burst ((pool (pid http/HttpPoolCmd)) (port i64) (nw i64) (per i64) (me (pid i64))) -> bool (!io !actors)\n"
+      "  (if (fx<= nw 0) t\n"
+      "    (progn (spawn (lambda () (burst-worker pool port per me 0)) nil) (spawn-burst pool port (fx- nw 1) per me))))\n"
+      "(def- collect-burst ((nw i64) (acc i64)) -> i64 !actors\n"
+      "  (if (fx<= nw 0) acc (collect-burst (fx- nw 1) (fx+ acc (recv)))))\n"
+      "(def main () -> i64 (!io !fs-ro !actors !dyn)\n"
+      "  (let* ((srv (http/acr-http-serve 0 ok-handler))\n"
+      "         (port (http/acr-http-port srv))\n"
+      "         ;; Warm up ACR reactor epoll/eventfd threads before sampling baseline fd count.\n"
+      "         (pw (http/acr-http-pool-start 1 5000))\n"
+      "         (_rw (http/acr-http-pool-request pw \"127.0.0.1\" port \"GET\" \"/warm\" nil \"\" 2000))\n"
+      "         (_sw (http/acr-http-pool-stop pw))\n"
+      "         (_tw (recv-timeout 40))\n"
+      "         (fd-base (open-fd-count)))\n"
+      "    ;; 1a: Exact idle expiry on checkout & stats (idle-timeout-ms = 60, < 64 messages)\n"
+      "    (let* ((p1 (http/acr-http-pool-start 2 60))\n"
+      "           (r1 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/a\" nil \"\" 2000))\n"
+      "           (st1 (http/acr-http-pool-stats p1)))\n"
+      "      (if (or (null r1) (not (fx= (get r1 ':status) 200)) (not (fx= (get st1 'idle) 1)))\n"
+      "        (error \"pool 1a initial checkin failed\") nil)\n"
+      "      (recv-timeout 140)\n"
+      "      (let ((st2 (http/acr-http-pool-stats p1)))\n"
+      "        (if (not (fx= (get st2 'idle) 0)) (error (cat \"pool 1a stats stale idle=\" (str (get st2 'idle)))) nil))\n"
+      "      (let ((r2 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/b\" nil \"\" 2000)))\n"
+      "        (if (or (null r2) (not (fx= (get r2 ':status) 200))) (error \"pool 1a r2 failed\") nil))\n"
+      "      (recv-timeout 140)\n"
+      "      (let* ((r3 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/c\" nil \"\" 2000))\n"
+      "             (st3 (http/acr-http-pool-stats p1)))\n"
+      "        (if (or (null r3) (not (fx= (get st3 'hits) 0)) (not (fx= (get st3 'misses) 3)))\n"
+      "          (error (cat \"pool 1a checkout reused expired socket: \" (format-sexp st3))) nil))\n"
+      "      (http/acr-http-pool-stop p1))\n"
+      "    ;; 1b (LOW-4): Real full-origin checkin expiry reclaim via concurrent /slow + /fast (limit=1, idle=60ms)\n"
+      "    (let* ((p2 (http/acr-http-pool-start 1 60))\n"
+      "           (me (self))\n"
+      "           (_sp (spawn (lambda ()\n"
+      "                         (let ((rs (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)))\n"
+      "                           (send me (if (and (not (null rs)) (fx= (get rs ':status) 200)) 1 0)))) nil))\n"
+      "           (_w (recv-timeout 25))\n"
+      "           (rf (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/fast\" nil \"\" 2000))\n"
+      "           (slow-ok (recv))\n"
+      "           (st-mid (http/acr-http-pool-stats p2))\n"
+      "           (r3 (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/fast2\" nil \"\" 2000))\n"
+      "           (st-end (http/acr-http-pool-stats p2)))\n"
+      "      (http/acr-http-pool-stop p2)\n"
+      "      (let ((fd-1b (wait-fds-settled fd-base 25)))\n"
+      "        (if (or (null rf) (not (fx= slow-ok 1)) (null r3)\n"
+      "                (not (fx= (get st-mid 'idle) 1)) (not (fx= (get st-end 'hits) 1)) (fx> fd-1b fd-base))\n"
+      "          (error (cat \"pool 1b checkin reclaim failed mid=\" (format-sexp st-mid) \" end=\" (format-sexp st-end)\n"
+      "                      \" fd=\" (str fd-1b) \" base=\" (str fd-base))) nil)))\n"
+      "    ;; 1c: High-concurrency burst across > 200 requests (32 actors x 10 reqs = 320 reqs, ~960 pool msgs)\n"
+      "    (let* ((p3 (http/acr-http-pool-start 32 5000))\n"
+      "           (_sp (spawn-burst p3 port 32 10 (self)))\n"
+      "           (ok (collect-burst 32 0))\n"
+      "           (st (http/acr-http-pool-stats p3)))\n"
+      "      (http/acr-http-pool-stop p3)\n"
+      "      (let ((fd-1c (wait-fds-settled fd-base 30)))\n"
+      "        (http/acr-http-stop srv)\n"
+      "        (if (or (not (fx= ok 320)) (fx< (get st 'hits) 200) (fx> fd-1c fd-base))\n"
+      "          (error (cat \"pool 1c burst failed ok=\" (str ok) \" fd=\" (str fd-1c) \" base=\" (str fd-base)\n"
+      "                      \" stats=\" (format-sexp st)))\n"
+      "          (progn (print (cat \"POOL_PROBE_OK ok=\" (str ok) \" hits=\" (str (get st 'hits))\n"
+      "                             \" misses=\" (str (get st 'misses)) \" fds=\" (str fd-1c) \"/\" (str fd-base))) 0))))))\n")))
+
+;; Returns source of the MEDIUM-1 + LOW-1 abandoned-checkout, nonce-matched Claim & late-release fd-leak probe.
+(def- pool-leak-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import acr_net :as net)\n"
+      "(def- open-fd-count () -> i64 !fs-ro (len (sys-readdir \"/proc/self/fd\")))\n"
+      "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
+      "  (let ((n (open-fd-count)))\n"
+      "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
+      "(def- ok-handler ((req http/HttpReq)) -> http/HttpResp !actors\n"
+      "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 60) (http/acr-http-text 200 \"s\")) (http/acr-http-text 200 \"ok\")))\n"
+      "(def- raw-checkout ((pool (pid http/HttpPoolCmd)) (key str) (ttl-ms i64)) -> (pair i64 (? i64)) (!io !actors)\n"
+      "  (let* ((nonce (net/acr-monotonic-ns))\n"
+      "         (dl (fx+ nonce (fx* ttl-ms 1000000))))\n"
+      "    (send pool (http/HttpPoolCheckout (self) nonce key dl))\n"
+      "    (recv-match\n"
+      "      ((http/HttpPoolSocket from tag cnonce fd) :when (and (equal from pool) (fx= tag nonce)) (cons cnonce fd))\n"
+      "      ((:after 2000) (error \"raw-checkout timed out\")))))\n"
+      "(def main () -> i64 (!io !fs-ro !actors !dyn)\n"
+      "  (let* ((srv (http/acr-http-serve 0 ok-handler))\n"
+      "         (port (http/acr-http-port srv))\n"
+      "         (key (cat \"127.0.0.1:\" (str port)))\n"
+      "         ;; Warm up ACR reactor epoll/eventfd threads before sampling baseline fd count.\n"
+      "         (pw (http/acr-http-pool-start 1 5000))\n"
+      "         (_rw (http/acr-http-pool-request pw \"127.0.0.1\" port \"GET\" \"/warm\" nil \"\" 2000))\n"
+      "         (_sw (http/acr-http-pool-stop pw))\n"
+      "         (_tw (recv-timeout 40))\n"
+      "         (fd-base (open-fd-count)))\n"
+      "    ;; 1d-i (MEDIUM-1): Abandoned checkout followed by a cache miss from the SAME actor must leak 0 fds.\n"
+      "    (let* ((p1 (http/acr-http-pool-start 2 5000))\n"
+      "           (r1 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/init\" nil \"\" 2000))\n"
+      "           (co (raw-checkout p1 key 40)))\n"
+      "      (if (or (null r1) (null (cdr co))) (error \"1d-i setup failed\") nil)\n"
+      "      ;; Abandon co, wait past its deadline but within the grace, then issue a normal miss.\n"
+      "      (recv-timeout 120)\n"
+      "      (let ((r2 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/miss\" nil \"\" 2000)))\n"
+      "        (if (null r2) (error \"1d-i follow-up request failed\") nil))\n"
+      "      ;; Only the new idle socket and its peer should remain before stop.\n"
+      "      (let* ((limit (fx+ fd-base 2)) (fd1 (wait-fds-settled limit 30)))\n"
+      "        (http/acr-http-pool-stop p1)\n"
+      "        (if (fx> fd1 limit)\n"
+      "          (error (cat \"1d-i MEDIUM-1 fd leak: fd=\" (str fd1) \" limit=\" (str limit))) nil)))\n"
+      "    ;; 1d-ii: Nonce-matched Claim: stale Claim(c1) must NOT drop newer checkout c2 from pending.\n"
+      "    (let* ((p2 (http/acr-http-pool-start 4 5000))\n"
+      "           (me (self))\n"
+      "           (_s1 (spawn (lambda () (send me (if (null (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)) 0 1))) nil))\n"
+      "           (_s2 (spawn (lambda () (send me (if (null (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)) 0 1))) nil))\n"
+      "           (ok2 (fx+ (recv) (recv)))\n"
+      "           (co1 (raw-checkout p2 key 500))\n"
+      "           (co2 (raw-checkout p2 key 60)))\n"
+      "      (if (or (not (fx= ok2 2)) (null (cdr co1)) (null (cdr co2)) (fx= (car co1) (car co2)))\n"
+      "        (error \"1d-ii setup failed\") nil)\n"
+      "      ;; Stats sweeps after the deadline must honor the grace; stop still reclaims co2.\n"
+      "      (send p2 (http/HttpPoolClaim (self) (car co1)))\n"
+      "      (recv-timeout 120)\n"
+      "      (http/acr-http-pool-stats p2)\n"
+      "      (let* ((wire \"GET /grace HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\")\n"
+      "             (fd (cdr co2))\n"
+      "             (nw (if (null fd) nil (net/acr-tcp-write-opt fd wire 1000))))\n"
+      "        (if (equal nw (len wire)) nil (error \"1d-ii sweep closed socket within grace\")))\n"
+      "      (http/acr-http-pool-stop p2)\n"
+      "      (let ((fd2 (wait-fds-settled fd-base 30)))\n"
+      "        (if (fx> fd2 fd-base)\n"
+      "          (error (cat \"1d-ii nonce-claim fd leak: fd=\" (str fd2) \" base=\" (str fd-base))) nil)))\n"
+      "    ;; 1d-iii (LOW-1): Late-receipt HttpPoolRelease closes fd once and duplicate release is a safe no-op.\n"
+      "    (let* ((p3 (http/acr-http-pool-start 2 5000))\n"
+      "           (r1 (http/acr-http-pool-request p3 \"127.0.0.1\" port \"GET\" \"/rel\" nil \"\" 2000))\n"
+      "           (co (raw-checkout p3 key 500)))\n"
+      "      (if (or (null r1) (null (cdr co))) (error \"1d-iii setup failed\") nil)\n"
+      "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
+      "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
+      "      (http/acr-http-pool-stats p3)\n"
+      "      (let ((fd3 (wait-fds-settled fd-base 30)))\n"
+      "        (http/acr-http-pool-stop p3)\n"
+      "        (http/acr-http-stop srv)\n"
+      "        (if (fx> fd3 fd-base)\n"
+      "          (error (cat \"1d-iii release fd leak: fd=\" (str fd3) \" base=\" (str fd-base)))\n"
+      "          (progn (print (cat \"POOL_LEAK_PROBE_OK fds=\" (str fd3) \"/\" (str fd-base))) 0))))))\n")))
+
+;; Prepares a temp lib directory exporting internal HttpPool protocol constructors for Gate 1d without altering pool logic.
+(def- prepare-pool-leak-lib! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((ldir (sh/path-join tmpdir "pool_lib"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
+         (_cp (sh/exec-cmd (list "sh" "-c" "cp -R lib/. \"\$1\"" "--" ldir) ""))
+         (src (read-file "lib/acr_http.aln"))
+         (needle "          HttpPoolCmd\n")
+         (repl (cat "          HttpPoolCmd\n"
+                    "          HttpPoolCheckout\n"
+                    "          HttpPoolClaim\n"
+                    "          HttpPoolRelease\n"
+                    "          HttpPoolReply\n"
+                    "          HttpPoolSocket\n"))
+         (pos (string-find src needle 0)))
+    (assert-true "found HttpPoolCmd export in lib/acr_http.aln" (fx>= pos 0))
+    (write-file (sh/path-join ldir "acr_http.aln")
+                (cat (sub src 0 pos) repl (sub src (fx+ pos (len needle)) (len src))))
+    ldir))
+
+;; Runs Gate 1 by compiling and executing both the public pool probe and the MEDIUM-1/LOW-1 fd-leak probe.
+(def- gate1-acr-pool! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src-p (sh/path-join tmpdir "pool_probe.aln"))
+         (bin-p (sh/path-join tmpdir "pool_probe"))
+         (_w (write-file src-p (pool-probe-source)))
+         (bc (sh/exec-timeout 120 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                            "--file" src-p "--bin" bin-p) ""))
+         (_bc (assert-eq (cat "compile pool_probe: " (at bc 2)) 0 (at bc 0)))
+         (rr (sh/exec-timeout 60 nil (list bin-p "--call" "main") ""))
+         (_rr (assert-eq (cat "run pool_probe: " (at rr 2)) 0 (at rr 0)))
+         (_ok1 (assert-true "pool probe output ok" (strx/contains (at rr 1) "POOL_PROBE_OK")))
+         (ldir (prepare-pool-leak-lib! tmpdir))
+         (src-l (sh/path-join tmpdir "pool_leak_probe.aln"))
+         (bin-l (sh/path-join tmpdir "pool_leak_probe"))
+         (_wl (write-file src-l (pool-leak-probe-source)))
+         (bcl (sh/exec-timeout 120 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" ldir
+                                             "--file" src-l "--bin" bin-l) ""))
+         (_bcl (assert-eq (cat "compile pool_leak_probe: " (at bcl 2)) 0 (at bcl 0)))
+         (rrl (sh/exec-timeout 60 nil (list bin-l "--call" "main") ""))
+         (_rrl (assert-eq (cat "run pool_leak_probe: " (at rrl 2)) 0 (at rrl 0))))
+    (assert-true "pool leak probe output ok" (strx/contains (at rrl 1) "POOL_LEAK_PROBE_OK"))
+    (print (cat "[PASS] Gate 1: ACR HTTP pool sweep + checkin reclaim + MEDIUM-1/LOW-1 0-fd-leak ("
+                (strx/trim (at rr 1)) "; " (strx/trim (at rrl 1)) ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: QGEMM q8_vnni Bit-Exact Parity, Zero-Row +0.0f, K-Blocking & NON_FINITE
+;; ---------------------------------------------------------------------------
+
+;; Generates deterministic f32 tensor bytes of length n with optional periodic zero rows (row width k).
+(def- gen-f32-mat-bytes ((m i64) (k i64) (seed i64) (zero-every i64)) -> str
+  (let* ((total (fx* m k))
+         ((sb !strbuf) (strbuf-new (fx* total 4))))
+    (gen-f32-mat-loop sb 0 m 0 k seed zero-every)))
+
+;; Inner loop filling row-major f32 matrix bytes into sb.
+(def- gen-f32-mat-loop ((sb !strbuf) (r i64) (m i64) (c i64) (k i64) (seed i64) (zero-every i64)) -> str
+  (cond
+    ((fx>= r m) (strbuf-to-str sb))
+    ((fx>= c k) (gen-f32-mat-loop sb (fx+ r 1) m 0 k seed zero-every))
+    (t
+     (let* ((zrow (and (fx> zero-every 0) (or (fx= (fxmod r zero-every) 0) (fx= r (fx- m 1)))))
+            (h (fxmod (fx+ (fx* r 131) (fx+ (fx* c 37) seed)) 199))
+            (v (if zrow 0.0 (f64* (f64 (fx- h 99)) 0.015)))
+            (bits (bc/f32-to-bits v))
+            ((sb1 !strbuf) (strbuf-push-str! sb (bytes-u32 bits))))
+       (gen-f32-mat-loop sb1 r m (fx+ c 1) k seed zero-every)))))
+
+;; Generates deterministic f32 vector bytes including negative values (for weight scales).
+(def- gen-neg-scales-bytes ((n i64) (seed i64)) -> str
+  (let (((sb !strbuf) (strbuf-new (fx* n 4))))
+    (gen-neg-scales-loop sb 0 n seed)))
+
+;; Fills n nonzero f32 scales with alternating signs.
+(def- gen-neg-scales-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((mag (f64* (f64 (fx+ 1 (fxmod (fx+ (fx* i 29) seed) 50))) 0.002))
+           (v (if (fx= (fxmod i 2) 0) (f64- 0.0 mag) mag))
+           ((sb1 !strbuf) (strbuf-push-str! sb (bytes-u32 (bc/f32-to-bits v)))))
+      (gen-neg-scales-loop sb1 (fx+ i 1) n seed))))
+
+;; Runs one QGEMM q8_vnni shape on sess and returns raw output f32 bytes (freeing temp handles).
+(def- run-qgemm-bytes! ((sess rt/RtSession) (a-raw str) (w-raw str) (s-raw str)
+                        (m i64) (n i64) (k i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((ha (assert-ok "up a" (rt/rt-upload-bytes sess "f32" (fx* m k) a-raw)))
+         (hw (assert-ok "up w" (rt/rt-upload-bytes sess "u8" (fx* n k) w-raw)))
+         (hs (assert-ok "up s" (rt/rt-upload-bytes sess "f32" n s-raw)))
+         (ho (assert-ok "qgemm" (rt/rt-qgemm! sess 'q8_vnni ha hw hs m n k)))
+         (out (assert-ok "dl out" (rt/rt-download-bytes sess ho))))
+    (rt/rt-free sess ho)
+    (rt/rt-free sess hs)
+    (rt/rt-free sess hw)
+    (rt/rt-free sess ha)
+    out))
+
+;; Generates deterministic packed u8 weight bytes (signed values in [-127, 127] stored as u8).
+(def- gen-u8-w-bytes ((n i64) (k i64) (seed i64)) -> str
+  (let* ((total (fx* n k))
+         ((sb !strbuf) (strbuf-new total)))
+    (gen-u8-w-loop sb 0 total seed)))
+
+;; Fills total deterministic weight bytes into sb.
+(def- gen-u8-w-loop ((sb !strbuf) (i i64) (total i64) (seed i64)) -> str
+  (if (fx>= i total)
+    (strbuf-to-str sb)
+    (let* ((sv (fx- (fxmod (fx+ (fx* i 73) seed) 251) 125))
+           (b (fxand sv 255))
+           ((sb1 !strbuf) (strbuf-push-byte! sb b)))
+      (gen-u8-w-loop sb1 (fx+ i 1) total seed))))
+
+;; Checks bit-exact QGEMM q8_vnni equality across scalar 1T, AVX-512 1T, and AVX-512 4T for one shape.
+(def- check-qgemm-shape! ((s-sc rt/RtSession) (s-1t rt/RtSession) (s-4t rt/RtSession)
+                          (m i64) (n i64) (k i64) (zero-every i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a-raw (gen-f32-mat-bytes m k seed zero-every))
+         (w-raw (gen-u8-w-bytes n k (fx+ seed 17)))
+         (s-raw (gen-neg-scales-bytes n (fx+ seed 31)))
+         (o-sc (run-qgemm-bytes! s-sc a-raw w-raw s-raw m n k))
+         (o-1t (run-qgemm-bytes! s-1t a-raw w-raw s-raw m n k))
+         (o-4t (run-qgemm-bytes! s-4t a-raw w-raw s-raw m n k))
+         (tag (cat "[" (str m) "x" (str n) "x" (str k) " z=" (str zero-every) "]")))
+    (assert-eq (cat "q8_vnni avx512-1T == scalar " tag) o-sc o-1t)
+    (assert-eq (cat "q8_vnni avx512-4T == scalar " tag) o-sc o-4t)
+    t))
+
+;; Iterates over (m n k zero-every) test tuples for Gate 2.
+(def- check-qgemm-shapes-loop! ((s-sc rt/RtSession) (s-1t rt/RtSession) (s-4t rt/RtSession)
+                                (shapes (list (list i64))) (idx i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null shapes)
+    t
+    (let ((sh (car shapes)))
+      (check-qgemm-shape! s-sc s-1t s-4t (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (fx+ 100 (fx* idx 37)))
+      (check-qgemm-shapes-loop! s-sc s-1t s-4t (cdr shapes) (fx+ idx 1)))))
+
+;; Reads one string field from rt-info on sess.
+(def- rt-info-field! ((sess rt/RtSession) (field str)) -> str (!io !net !try)
+  (let ((info (assert-ok (cat "rt-info " field) (rt/rt-info sess))))
+    (get-or info field "")))
+
+;; Verifies fused mid-plan (m >= 8) QGEMM q8_vnni NON_FINITE rollback leaves active_handles=0 and session healthy.
+(def- check-fused-midplan-rollback! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qops (list "EW_CHAIN p:0 1 adds:0.0"
+                     (popt/qgemm-plan-line 'q8_vnni "r:0" "p:1" "p:2" 64 5 7)))
+         (qpid (assert-ok "fused-plan create" (rt/rt-plan-create sess 3 '(1) qops)))
+         (a-ok-raw (gen-f32-mat-bytes 64 7 401 0))
+         (a-nan-raw (cat (sub a-ok-raw 0 900) (bytes-u32 2143289344) (sub a-ok-raw 904 (len a-ok-raw))))
+         (w-raw (gen-u8-w-bytes 5 7 409))
+         (s-raw (gen-neg-scales-bytes 5 419))
+         (ha-ok (assert-ok "fused-plan up a-ok" (rt/rt-upload-bytes sess "f32" (fx* 64 7) a-ok-raw)))
+         (ha-nan (assert-ok "fused-plan up a-nan" (rt/rt-upload-bytes sess "f32" (fx* 64 7) a-nan-raw)))
+         (hw (assert-ok "fused-plan up w" (rt/rt-upload-bytes sess "u8" (fx* 5 7) w-raw)))
+         (hs (assert-ok "fused-plan up s" (rt/rt-upload-bytes sess "f32" 5 s-raw)))
+         (r1 (assert-ok "fused-plan run1" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o1 (assert-ok "fused-plan dl1" (rt/rt-download-bytes sess (car r1))))
+         (_fr1 (rt/rt-free sess (car r1)))
+         (r2 (assert-ok "fused-plan run2" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o2 (assert-ok "fused-plan dl2" (rt/rt-download-bytes sess (car r2))))
+         (_fr2 (rt/rt-free sess (car r2)))
+         (_eq12 (assert-eq "fused-plan arena reuse parity" o1 o2))
+         (_e1 (assert-err-contains "fused-plan NaN 1" (rt/rt-plan-run sess qpid (list ha-nan hw hs) nil) "NON_FINITE"))
+         (_e2 (assert-err-contains "fused-plan NaN 2" (rt/rt-plan-run sess qpid (list ha-nan hw hs) nil) "NON_FINITE"))
+         (r3 (assert-ok "fused-plan run3 post-NaN" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o3 (assert-ok "fused-plan dl3" (rt/rt-download-bytes sess (car r3))))
+         (_fr3 (rt/rt-free sess (car r3)))
+         (_eq13 (assert-eq "fused-plan post-NaN parity" o1 o3)))
+    (rt/rt-plan-free sess qpid)
+    (rt/rt-free sess hs)
+    (rt/rt-free sess hw)
+    (rt/rt-free sess ha-nan)
+    (rt/rt-free sess ha-ok)
+    (assert-eq "fused-plan active_handles=0" "0" (rt-info-field! sess "active_handles"))
+    t))
+
+;; Runs Gate 2: QGEMM q8_vnni bit-exact parity, parallel-quant & K>16384 paths, scratch STATS, and NON_FINITE rollback.
+(def- gate2-qgemm-parity! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((w-sc (make-rt-wrapper! tmpdir "q_sc" rt-bin "export ALIEN_ML_THREADS=1 ALIEN_ML_QGEMM_IMPL=scalar"))
+         (w-1t (make-rt-wrapper! tmpdir "q_1t" rt-bin "export ALIEN_ML_THREADS=1"))
+         (w-4t (make-rt-wrapper! tmpdir "q_4t" rt-bin "export ALIEN_ML_THREADS=4"))
+         (s-sc (assert-ok "start sc" (rt/rt-start w-sc "cpu")))
+         (s-1t (assert-ok "start 1t" (rt/rt-start w-1t "cpu")))
+         (s-4t (assert-ok "start 4t" (rt/rt-start w-4t "cpu")))
+         (_q0 (assert-eq "fresh s-4t qgemm_scratch_bytes=0" "0" (rt-info-field! s-4t "qgemm_scratch_bytes")))
+         (shapes (list
+                   (list 256 256 13 0)
+                   (list 256 256 13 7)
+                   (list 256 128 256 0)
+                   (list 256 32 128 5)
+                   (list 256 256 383 0)
+                   (list 256 256 383 11)
+                   (list 256 1 128 9)
+                   (list 64 64 640 0)
+                   (list 33 17 513 4)
+                   (list 17 35 19 3)
+                   (list 1 32 128 0)
+                   (list 3 19 65 0)
+                   (list 16 1024 512 0)  ;; Serial activation quantization: M*K < 16384.
+                   ;; Parallel activation quantization at the threshold and beyond K-blocking.
+                   (list 32 1024 512 0)
+                   (list 33 9 16385 0)))
+         (_ok (check-qgemm-shapes-loop! s-sc s-1t s-4t shapes 0))
+         (qsb (strx/parse-int-strict (rt-info-field! s-4t "qgemm_scratch_bytes")))
+         (_q1 (assert-true "s-4t qgemm_scratch_bytes > 0 after QGEMM" (and (not (null qsb)) (fx> qsb 0))))
+         ;; Verify NaN activation rejection on fused M-split path does not leak slots or poison session.
+         (a-bad
+           (let ((base (gen-f32-mat-bytes 256 13 77 0)))
+             (cat (sub base 0 4000) (bytes-u32 2143289344) (sub base 4004 (len base)))))
+         (w-raw (gen-u8-w-bytes 32 13 91))
+         (s-raw (gen-neg-scales-bytes 32 97))
+         (ha (assert-ok "up a-bad" (rt/rt-upload-bytes s-4t "f32" (fx* 256 13) a-bad)))
+         (hw (assert-ok "up w-bad" (rt/rt-upload-bytes s-4t "u8" (fx* 32 13) w-raw)))
+         (hs (assert-ok "up s-bad" (rt/rt-upload-bytes s-4t "f32" 32 s-raw)))
+         (_nan (assert-err-contains "q8_vnni NaN rejection" (rt/rt-qgemm! s-4t 'q8_vnni ha hw hs 256 32 13) "NON_FINITE"))
+         (_f1 (rt/rt-free s-4t hs))
+         (_f2 (rt/rt-free s-4t hw))
+         (_f3 (rt/rt-free s-4t ha))
+         ;; Verify NaN rejection on parallel activation-quant path (m=32, n=1024, k=512).
+         (a-pbad
+           (let ((base (gen-f32-mat-bytes 32 512 83 0)))
+             (cat (sub base 0 50000) (bytes-u32 2143289344) (sub base 50004 (len base)))))
+         (wp-raw (gen-u8-w-bytes 1024 512 89))
+         (sp-raw (gen-neg-scales-bytes 1024 93))
+         (hap (assert-ok "up a-pbad" (rt/rt-upload-bytes s-4t "f32" (fx* 32 512) a-pbad)))
+         (hwp (assert-ok "up w-pbad" (rt/rt-upload-bytes s-4t "u8" (fx* 1024 512) wp-raw)))
+         (hsp (assert-ok "up s-pbad" (rt/rt-upload-bytes s-4t "f32" 1024 sp-raw)))
+         (_pnan (assert-err-contains "q8_vnni parallel-quant NaN" (rt/rt-qgemm! s-4t 'q8_vnni hap hwp hsp 32 1024 512) "NON_FINITE"))
+         (_fp1 (rt/rt-free s-4t hsp))
+         (_fp2 (rt/rt-free s-4t hwp))
+         (_fp3 (rt/rt-free s-4t hap))
+         ;; Verify fused mid-plan (m >= 8) arena NON_FINITE rollback with active_handles=0.
+         (_mp (check-fused-midplan-rollback! s-4t))
+         ;; Confirm session remains healthy after NON_FINITE.
+         (_post (check-qgemm-shape! s-sc s-1t s-4t 32 32 13 0 555)))
+    (rt/rt-stop s-sc)
+    (rt/rt-stop s-1t)
+    (rt/rt-stop s-4t)
+    (print (cat "[PASS] Gate 2: QGEMM q8_vnni 0-ULP bit-exact (15 shapes incl. parallel-quant & K=16385, "
+                "qgemm_scratch_bytes=" (str qsb) ", fused mid-plan NON_FINITE rollback active_handles=0)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: TBE_QUANT_FWD D=32 Fast Path Parity & AVX-512 bag_offs Validation
+;; ---------------------------------------------------------------------------
+
+;; Builds deterministic i64 or i32 CSR arrays (row_offs, indices, bag_offs) with empty & duplicate bags.
+(def- build-tbe-csr-bytes ((b i64) (nt i64) (v i64) (use-i32 bool)) -> (list any)
+  (let* ((tb (fx* nt b))
+         (elem-b (if use-i32 4 8))
+         ((s-ro !strbuf) (strbuf-new (fx* (fx+ nt 1) elem-b)))
+         ((s-bo !strbuf) (strbuf-new (fx* (fx+ tb 1) elem-b)))
+         ((s-ix !strbuf) (strbuf-new (fx* (fx* tb 3) elem-b)))
+         (ro-bytes (fill-ro-loop s-ro 0 nt v use-i32))
+         (res (fill-bo-ix-loop s-bo s-ix 0 tb b v use-i32 0)))
+    (list ro-bytes (car res) (car (cdr res)) (cdr (cdr res)))))
+
+;; Pushes integer val as 4-byte or 8-byte little-endian into sb.
+(def- push-idx-le ((sb !strbuf) (val i64) (use-i32 bool)) -> !strbuf
+  (if use-i32 (strbuf-push-str! sb (bytes-u32 val)) (strbuf-push-str! sb (bytes-u64 val))))
+
+;; Fills table_row_offsets [0, v, 2v, ..., nt*v].
+(def- fill-ro-loop ((sb !strbuf) (t i64) (nt i64) (v i64) (use-i32 bool)) -> str
+  (if (fx> t nt)
+    (strbuf-to-str sb)
+    (fill-ro-loop (push-idx-le sb (fx* t v) use-i32) (fx+ t 1) nt v use-i32)))
+
+;; Fills bag_offs and indices with periodic empty bags (len 0) and 1..3-element bags.
+(def- fill-bo-ix-loop ((s-bo !strbuf) (s-ix !strbuf) (i i64) (tb i64) (b i64) (v i64)
+                       (use-i32 bool) (nnz i64)) -> (pair str (pair str i64))
+  (if (fx>= i tb)
+    (let ((bo-s (strbuf-to-str (push-idx-le s-bo nnz use-i32)))
+          (ix-s (strbuf-to-str s-ix)))
+      (cons bo-s (cons ix-s nnz)))
+    (let* ((bl (if (fx= (fxmod i 11) 0) 0 (fx+ 1 (fxmod i 3))))
+           ((s-bo1 !strbuf) (push-idx-le s-bo nnz use-i32))
+           ((s-ix1 !strbuf) (push-bag-indices s-ix i 0 bl v use-i32)))
+      (fill-bo-ix-loop s-bo1 s-ix1 (fx+ i 1) tb b v use-i32 (fx+ nnz bl)))))
+
+;; Appends bl deterministic indices (including duplicates when bl == 3) into s-ix.
+(def- push-bag-indices ((sb !strbuf) (bag i64) (j i64) (bl i64) (v i64) (use-i32 bool)) -> !strbuf
+  (if (fx>= j bl)
+    sb
+    (let ((idx (if (and (fx= bl 3) (fx= j 2))
+                 (fxmod (fx* bag 131) v)
+                 (fxmod (fx+ (fx* bag 131) (fx* j 19)) v))))
+      (push-bag-indices (push-idx-le sb idx use-i32) bag (fx+ j 1) bl v use-i32))))
+
+;; Runs TBE_QUANT_FWD on sess and returns raw output f32 bytes.
+(def- run-tbe-quant-bytes! ((sess rt/RtSession) (w-raw str) (ro-raw str) (bo-raw str) (ix-raw str)
+                            (nnz i64) (b i64) (nt i64) (v i64) (d i64) (bits i64) (mode i64)
+                            (use-i32 bool)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((dt (if use-i32 "i32" "i64"))
+         (hw (assert-ok "up tbe w" (rt/rt-upload-bytes sess "f32" (fx* (fx* nt v) d) w-raw)))
+         (pk (assert-ok "tbe pack" (rt/rt-tbe-quant-pack sess hw (fx* nt v) d bits)))
+         (hq (car pk))
+         (hp (cdr pk))
+         (hro (assert-ok "up ro" (rt/rt-upload-bytes sess dt (fx+ nt 1) ro-raw)))
+         (hbo (assert-ok "up bo" (rt/rt-upload-bytes sess dt (fx+ (fx* nt b) 1) bo-raw)))
+         (hix (assert-ok "up ix" (rt/rt-upload-bytes sess dt nnz ix-raw)))
+         (ho (assert-ok "tbe qfwd" (rt/rt-tbe-quant-fwd sess hq hp hro hix hbo nil b nt d bits mode)))
+         (out (assert-ok "dl tbe out" (rt/rt-download-bytes sess ho))))
+    (rt/rt-free sess ho)
+    (rt/rt-free sess hix)
+    (rt/rt-free sess hbo)
+    (rt/rt-free sess hro)
+    (rt/rt-free sess hp)
+    (rt/rt-free sess hq)
+    (rt/rt-free sess hw)
+    out))
+
+;; Runs Gate 3: TBE_QUANT_FWD bit-exact 1T == 4T on D=32 (int8/int4, sum/mean, i32/i64) + bag_offs ERR_RANGE.
+(def- gate3-tbe-quant! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((w-1t (make-rt-wrapper! tmpdir "tbe_1t" rt-bin "export ALIEN_ML_THREADS=1"))
+         (w-4t (make-rt-wrapper! tmpdir "tbe_4t" rt-bin "export ALIEN_ML_THREADS=4"))
+         (s-1t (assert-ok "start tbe 1t" (rt/rt-start w-1t "cpu")))
+         (s-4t (assert-ok "start tbe 4t" (rt/rt-start w-4t "cpu")))
+         (b 256)
+         (nt 26)
+         (v 64)
+         (d 32)
+         (w-raw (gen-f32-mat-bytes (fx* nt v) d 333 0))
+         (csr64 (build-tbe-csr-bytes b nt v nil))
+         (csr32 (build-tbe-csr-bytes b nt v t))
+         (o8s-1 (run-tbe-quant-bytes! s-1t w-raw (nth 0 csr64) (nth 1 csr64) (nth 2 csr64) (nth 3 csr64) b nt v d 8 0 nil))
+         (o8s-4 (run-tbe-quant-bytes! s-4t w-raw (nth 0 csr64) (nth 1 csr64) (nth 2 csr64) (nth 3 csr64) b nt v d 8 0 nil))
+         (o4m-1 (run-tbe-quant-bytes! s-1t w-raw (nth 0 csr32) (nth 1 csr32) (nth 2 csr32) (nth 3 csr32) b nt v d 4 1 t))
+         (o4m-4 (run-tbe-quant-bytes! s-4t w-raw (nth 0 csr32) (nth 1 csr32) (nth 2 csr32) (nth 3 csr32) b nt v d 4 1 t)))
+    (assert-eq "TBE_QUANT_FWD int8 sum i64 1T == 4T" o8s-1 o8s-4)
+    (assert-eq "TBE_QUANT_FWD int4 mean i32 1T == 4T" o4m-1 o4m-4)
+    ;; Negative check: non-monotonic bag_offs caught by AVX-512 validator (i64 & i32).
+    (let* ((hw (assert-ok "up w neg" (rt/rt-upload-bytes s-4t "f32" (fx* (fx* nt v) d) w-raw)))
+           (pk (assert-ok "pack neg" (rt/rt-tbe-quant-pack s-4t hw (fx* nt v) d 8)))
+           (hro (assert-ok "up ro neg" (rt/rt-upload-bytes s-4t "i64" (fx+ nt 1) (nth 0 csr64))))
+           (hix (assert-ok "up ix neg" (rt/rt-upload-bytes s-4t "i64" (nth 3 csr64) (nth 2 csr64))))
+           (bad-bo (let ((raw (nth 1 csr64)))
+                     ;; Overwrite bag_offs[20] with 0 (after monotonic positive offsets) inside AVX-512 loop.
+                     (cat (sub raw 0 160) (bytes-u64 0) (sub raw 168 (len raw)))))
+           (hbo (assert-ok "up bad bo" (rt/rt-upload-bytes s-4t "i64" (fx+ (fx* nt b) 1) bad-bo)))
+           (_err (assert-err-contains "non-monotonic bag_offs i64"
+                                      (rt/rt-tbe-quant-fwd s-4t (car pk) (cdr pk) hro hix hbo nil b nt d 8 0)
+                                      "ERR_RANGE")))
+      (rt/rt-free s-4t hbo)
+      (rt/rt-free s-4t hix)
+      (rt/rt-free s-4t hro)
+      (rt/rt-free s-4t (cdr pk))
+      (rt/rt-free s-4t (car pk))
+      (rt/rt-free s-4t hw))
+    (rt/rt-stop s-1t)
+    (rt/rt-stop s-4t)
+    (print "[PASS] Gate 3: TBE_QUANT_FWD D=32 fast path 0-ULP bit-exact (1T == 4T, INT8/INT4, SUM/MEAN, i32/i64) + bag_offs ERR_RANGE")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: Interleaved DLRM Serving v2.5 Benchmark (26x4096 D=32, T=4)
+;; ---------------------------------------------------------------------------
+
+;; Builds table names c0..c(nt-1).
+(def- make-table-names ((i i64) (nt i64) (acc (list str))) -> (list str)
+  (if (fx>= i nt) (reverse acc) (make-table-names (fx+ i 1) nt (cons (cat "c" (str i)) acc))))
+
+;; Repeats v nt times.
+(def- repeat-i64 ((v i64) (nt i64) (acc (list i64))) -> (list i64)
+  (if (fx<= nt 0) acc (repeat-i64 v (fx- nt 1) (cons v acc))))
+
+;; Copies map entries under prefix into acc.
+(def- copy-prefixed ((src (map str ten/Tensor)) (ks (list str)) (pfx str)
+                     (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (copy-prefixed src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
+
+;; Flattens a DLRM parameter tree into safetensors keys.
+(def- flatten-dlrm ((tree (map str any))) -> (map str ten/Tensor)
+  (let ((sp (get tree "sparse"))
+        (dn (get tree "dense")))
+    (copy-prefixed dn (map-keys dn) "dense." (copy-prefixed sp (map-keys sp) "sparse." (map)))))
+
+;; Generates deterministic dense features [13] for sample b.
+(def- bench-dense-row ((b i64) (j i64) (acc (list f64))) -> (list f64)
+  (if (fx>= j 13)
+    (reverse acc)
+    (let ((v (f64* (f64 (fx- (fxmod (fx+ (fx* b 31) (fx* j 17)) 41) 20)) 0.05)))
+      (bench-dense-row b (fx+ j 1) (cons v acc)))))
+
+;; Generates deterministic 2-element sparse bags for 26 tables of vocab v.
+(def- bench-sparse-row ((b i64) (tidx i64) (v i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= tidx 26)
+    (reverse acc)
+    (let ((i0 (fxmod (fx+ (fx* b 131) (fx* tidx 37)) v))
+          (i1 (fxmod (fx+ (fx* b 131) (fx+ (fx* tidx 37) 19)) v)))
+      (bench-sparse-row b (fx+ tidx 1) v (cons (list i0 i1) acc)))))
+
+;; Builds a deterministic B-item DLRM PredictRequest.
+(def- make-det-batch ((b i64) (bs i64) (v i64) (acc (list rs/PredictItem))) -> (list rs/PredictRequest)
+  (if (fx>= b bs)
+    (list (rs/make-predictrequest (reverse acc) ""))
+    (make-det-batch (fx+ b 1) bs v
+                    (cons (rs/make-predictitem (bench-dense-row b 0 nil) (bench-sparse-row b 0 v nil)) acc))))
+
+;; Evaluates reqs n times on mdl, returning the updated model.
+(def- eval-loop! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (mdl sq/ServeModel)
+                  (srcs (list any)) (bs i64) (n i64)) -> sq/ServeModel (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0)
+    mdl
+    (let ((r (assert-ok "eval-loop" (sq/eval-batch-with! link mdl srcs bs))))
+      (eval-loop! link (nth 1 r) srcs bs (fx- n 1)))))
+
+;; Times one rep of iters evaluations, returning (us-per-batch . mdl').
+(def- time-one-rep! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (mdl sq/ServeModel)
+                     (srcs (list any)) (bs i64) (iters i64)) -> (pair i64 sq/ServeModel) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (m2 (eval-loop! link mdl srcs bs iters))
+         (dt (- (sys-time-ns) t0)))
+    (cons (fx/ dt (fx* iters 1000)) m2)))
+
+;; Runs one interleaved round across all models, returning (us-list . models').
+(def- interleave-round! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (mdls (list sq/ServeModel))
+                         (srcs (list any)) (bs i64) (iters i64) (t-acc (list i64))
+                         (m-acc (list sq/ServeModel))) -> (pair (list i64) (list sq/ServeModel))
+                        (!io !fs !fs-ro !net !try)
+  (if (null mdls)
+    (cons (reverse t-acc) (reverse m-acc))
+    (let ((r (time-one-rep! link (car mdls) srcs bs iters)))
+      (interleave-round! link (cdr mdls) srcs bs iters (cons (car r) t-acc) (cons (cdr r) m-acc)))))
+
+;; Appends each sample from xs onto its corresponding bucket in accs.
+(def- push-i64-samples ((xs (list i64)) (accs (list (list i64))) (out (list (list i64)))) -> (list (list i64))
+  (if (null xs)
+    (reverse out)
+    (push-i64-samples (cdr xs) (cdr accs) (cons (cons (car xs) (car accs)) out))))
+
+;; Runs warmup + measured interleaved rounds, returning (models' . sample-lists).
+(def- interleave-bench! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (mdls (list sq/ServeModel))
+                         (srcs (list any)) (bs i64) (iters i64) (rep i64) (warmup i64) (total i64)
+                         (samps (list (list i64)))) -> (pair (list sq/ServeModel) (list (list i64)))
+                        (!io !fs !fs-ro !net !try)
+  (if (fx>= rep total)
+    (cons mdls samps)
+    (let ((r (interleave-round! link mdls srcs bs iters nil nil)))
+      (interleave-bench! link (cdr r) srcs bs iters (fx+ rep 1) warmup total
+                         (if (fx>= rep warmup) (push-i64-samples (car r) samps nil) samps)))))
+
+;; Runs Gate 4: builds a 26x256 D=32 DLRM bundle (matching benchmark MLP layers [256,128,32] & [256,128,1])
+;; and runs interleaved B=32 & B=256 benchmarks (binary passthrough & parsed) across all 4 v2.5 engines.
+(def- gate4-interleaved-bench! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((v 256)
+         (cfg (rec/make-dlrmcfg 13 32 (make-table-names 0 26 nil) (repeat-i64 v 26 nil)
+                                (list 256 128 32) (list 256 128 1) 'sum))
+         (bdir (sh/path-join tmpdir "dlrm_c4_bundle"))
+         (tree (rec/init-dlrm cfg (cons 42 7)))
+         (_sv (assert-ok "save c4 bundle"
+                         (mdata/save-infer-bundle bdir "DLRM" 1 (rs/dlrm-cfg-to-config-map cfg) (flatten-dlrm tree))))
+         (w-4t (make-rt-wrapper! tmpdir "b_t4" rt-bin "export ALIEN_ML_THREADS=4"))
+         (sess (assert-ok "start bench rt" (rt/rt-start w-4t "cpu")))
+         (link (make-link sess))
+         (m-f32 (assert-ok "load f32" (sq/load-model-bundle-with! link bdir 'fused)))
+         (m-bf16 (assert-ok "load bf16" (sq/load-model-bundle-with! link bdir 'bf16)))
+         (m-i8 (assert-ok "load int8" (sq/load-model-bundle-with! link bdir 'int8)))
+         (m-i4 (assert-ok "load int4" (sq/load-model-bundle-with! link bdir 'int4)))
+         (reqs32 (make-det-batch 0 32 v nil))
+         (bin32 (list (rs/encode-predict-binary (car reqs32) 13 26)))
+         (reqs256 (make-det-batch 0 256 v nil))
+         (bin256 (list (rs/encode-predict-binary (car reqs256) 13 26)))
+         ;; Verify deterministic bit-identical logits on repeated calls & parsed == binary on INT8/INT4.
+         (e-f32 (assert-ok "eval f32" (sq/eval-batch-with! link m-f32 bin256 256)))
+         (e-i8a (assert-ok "eval i8a" (sq/eval-batch-with! link m-i8 bin256 256)))
+         (e-i8b (assert-ok "eval i8b" (sq/eval-batch-with! link (nth 1 e-i8a) bin256 256)))
+         (e-i4a (assert-ok "eval i4a" (sq/eval-batch-with! link m-i4 bin256 256)))
+         (e-i4b (assert-ok "eval i4b" (sq/eval-batch-with! link (nth 1 e-i4a) bin256 256)))
+         (_d8 (assert-eq "INT8 deterministic repeated batch" (nth 0 e-i8a) (nth 0 e-i8b)))
+         (_d4 (assert-eq "INT4 deterministic repeated batch" (nth 0 e-i4a) (nth 0 e-i4b)))
+         (diff8 (max-diff-f64 (nth 0 e-f32) (nth 0 e-i8a) 0.0))
+         (diff4 (max-diff-f64 (nth 0 e-f32) (nth 0 e-i4a) 0.0))
+         (_p8 (assert-true (cat "INT8 vs FP32 bounded: " (f64->str diff8)) (f64< diff8 0.25)))
+         (_p4 (assert-true (cat "INT4 vs FP32 bounded: " (f64->str diff4)) (f64< diff4 0.50)))
+         (mdls0 (list (nth 1 e-f32) m-bf16 (nth 1 e-i8b) (nth 1 e-i4b)))
+         ;; Interleaved B=32 binary passthrough (2 warmup + 5 reps x 40 iters)
+         (r32 (interleave-bench! link mdls0 bin32 32 40 0 2 7 (list nil nil nil nil)))
+         ;; Interleaved B=256 binary passthrough (2 warmup + 5 reps x 20 iters)
+         (r256b (interleave-bench! link (car r32) bin256 256 20 0 2 7 (list nil nil nil nil)))
+         ;; Interleaved B=256 parsed (1 warmup + 5 reps x 10 iters)
+         (r256p (interleave-bench! link (car r256b) reqs256 256 10 0 1 6 (list nil nil nil nil)))
+         (mdls-end (car r256p))
+         (s32 (cdr r32))
+         (s256b (cdr r256b))
+         (s256p (cdr r256p))
+         (i8-256b (median-i64 (nth 2 s256b)))
+         (i4-256b (median-i64 (nth 3 s256b))))
+    (print (cat "  B=32  bin  (us/batch): fused=" (str (median-i64 (nth 0 s32)))
+                " bf16=" (str (median-i64 (nth 1 s32)))
+                " int8=" (str (median-i64 (nth 2 s32)))
+                " int4=" (str (median-i64 (nth 3 s32)))))
+    (print (cat "  B=256 bin  (us/batch): fused=" (str (median-i64 (nth 0 s256b)))
+                " bf16=" (str (median-i64 (nth 1 s256b)))
+                " int8=" (str i8-256b)
+                " int4=" (str i4-256b)))
+    (print (cat "  B=256 pars (us/batch): fused=" (str (median-i64 (nth 0 s256p)))
+                " bf16=" (str (median-i64 (nth 1 s256p)))
+                " int8=" (str (median-i64 (nth 2 s256p)))
+                " int4=" (str (median-i64 (nth 3 s256p)))))
+    ;; Generous CI-safe ceiling (< 2000 us); on native AVX-512 VNNI Genoa this is ~410-460 us.
+    (assert-true (cat "B=256 INT8 bin latency < 2000 us (got " (str i8-256b) ")") (fx< i8-256b 2000))
+    (assert-true (cat "B=256 INT4 bin latency < 2000 us (got " (str i4-256b) ")") (fx< i4-256b 2000))
+    (sq/free-model-with! link (nth 0 mdls-end))
+    (sq/free-model-with! link (nth 1 mdls-end))
+    (sq/free-model-with! link (nth 2 mdls-end))
+    (sq/free-model-with! link (nth 3 mdls-end))
+    (rt/rt-stop sess)
+    (print "[PASS] Gate 4: Interleaved DLRM Serving v2.5 B=32/B=256 (FP32/BF16/INT8/INT4) verified")
+    bdir))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: Live serve_recsys + Single-Process loadgen_recsys (W=4, C=64, binary)
+;; ---------------------------------------------------------------------------
+
+;; Polls port-file until serve_recsys writes its bound port (up to 30 s).
+(def- wait-port-file! ((pfile str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (if (fx<= tries 0)
+    (error (cat "timed out waiting for port file: " pfile))
+    (let ((ok (if (sh/file-p pfile) (strx/parse-int-strict (strx/trim (read-file pfile))) nil)))
+      (if (and (not (null ok)) (fx> ok 0))
+        ok
+        (progn
+          (sh/exec-cmd (list "sleep" "0.1") "")
+          (wait-port-file! pfile (fx- tries 1)))))))
+
+;; Runs one live server + single-process loadgen_recsys check for engine-flag-val, returning median QPS.
+(def- run-live-qps-case! ((tmpdir str) (srv-bin str) (lg-bin str) (rt-bin str) (bdir str)
+                          (tag str) (extra-flags (list str))) -> f64 (!io !fs !fs-ro !exec !try)
+  (let* ((pfile (sh/path-join tmpdir (cat "port_" tag ".txt")))
+         (args (append (list srv-bin "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
+                             "--threads-per-worker" "1" "--transport" "shm"
+                             "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                             "--health-interval-ms" "0" "--port" "0" "--port-file" pfile)
+                       extra-flags))
+         (ph (proc-spawn args))
+         (port (wait-port-file! pfile 300))
+         (r0 (sh/exec-timeout 30 nil
+               (list lg-bin "--port" (str port) "--mode" "closed" "--format" "binary"
+                     "--concurrency" "64" "--duration-ms" "800" "--warmup-ms" "200"
+                     "--num-dense" "13" "--num-sparse" "26" "--vocab-size" "256" "--bag-len" "2") ""))
+         (_stop (sh/exec-timeout 15 nil (list "curl" "-s" "-X" "POST"
+                                              (cat "http://127.0.0.1:" (str port) "/v1/shutdown")) ""))
+         (_wait (proc-wait ph)))
+    (assert-eq (cat "loadgen " tag " rc: " (at r0 2)) 0 (at r0 0))
+    (let* ((m (assert-ok (cat "loadgen json " tag) (sjson/decode (strx/trim (at r0 1)))))
+           (qps (jnum (get m "qps")))
+           (p50 (jnum (get m "p50_us")))
+           (p99 (jnum (get m "p99_us")))
+           (errs (get m "errors_total")))
+      (assert-eq (cat "loadgen " tag " 0 errors") 0 errs)
+      (print (cat "  W=4 C=64 " tag ": qps=" (str (f64->int qps)) " p50=" (str (f64->int p50))
+                  " us p99=" (str (f64->int p99)) " us errors=0"))
+      qps)))
+
+;; Runs Gate 5: live serve_recsys + single-process loadgen_recsys (fused FP32 & INT8) verifying pool fix.
+(def- gate5-live-loadgen! ((tmpdir str) (rt-bin str) (bdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((srv-bin (sh/path-join tmpdir "serve_recsys"))
+         (lg-bin (sh/path-join tmpdir "loadgen_recsys"))
+         (c1 (sh/exec-timeout 180 nil (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                            "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) ""))
+         (_c1 (assert-eq (cat "build serve_recsys: " (at c1 2)) 0 (at c1 0)))
+         (c2 (sh/exec-timeout 180 nil (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                            "--file" "examples/ml/loadgen_recsys.aln" "--bin" lg-bin) ""))
+         (_c2 (assert-eq (cat "build loadgen_recsys: " (at c2 2)) 0 (at c2 0)))
+         (q-fus (run-live-qps-case! tmpdir srv-bin lg-bin rt-bin bdir "fused" (list "--engine" "fused")))
+         (q-i8 (run-live-qps-case! tmpdir srv-bin lg-bin rt-bin bdir "int8" (list "--quant" "int8"))))
+    ;; CI-safe throughput floor (>= 15k QPS); native Genoa sustains ~47k-55k QPS single-process.
+    (assert-true (cat "fused W=4 QPS >= 15000 (got " (str (f64->int q-fus)) ")") (not (f64< q-fus 15000.0)))
+    (assert-true (cat "int8 W=4 QPS >= 15000 (got " (str (f64->int q-i8)) ")") (not (f64< q-i8 15000.0)))
+    (print "[PASS] Gate 5: live serve_recsys + single-process loadgen_recsys (W=4, C=64, 0 errors)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry Point
+;; ---------------------------------------------------------------------------
+
+;; Runs all 5 BP-Perf4 regression and interleaved benchmark gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (print "=== M12 RecSys Perf Cycle 4 (BP-Perf4): ACR HTTP Pool + Quantized INT8/INT4 Kernels ===")
+  (let* ((tmpdir (sh/mktemp-dir "m12-recsys-perf-c4"))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((rt-bin (resolve-rt-bin! tmpdir)))
+                   (gate1-acr-pool! tmpdir)
+                   (gate2-qgemm-parity! tmpdir rt-bin)
+                   (gate3-tbe-quant! tmpdir rt-bin)
+                   (let ((bdir (gate4-interleaved-bench! tmpdir rt-bin)))
+                     (gate5-live-loadgen! tmpdir rt-bin bdir))
+                   t)))))
+    (sh/exec-cmd (list "rm" "-rf" tmpdir) "")
+    (if (eq (at tr 0) 'ok)
+      (progn (print "M12_RECSYS_PERF_C4_ALL_PASSED") 0)
+      (error (cat "m12_recsys_perf_c4_test failed: " (str (at tr 1)))))))

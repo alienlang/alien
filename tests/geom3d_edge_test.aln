@@ -1,0 +1,112 @@
+;;; Deterministic malformed inputs and resource-gate checks for public geom3d APIs.
+(import geom3d_core :as g)
+(import geom3d_hull :as h)
+(import geom3d_mesh :as m)
+(import geom3d_sdf :as s)
+(import mesh :as mesh)
+(import result :as r)
+
+;; Fixtures are shared across trials, but every trial gets a fresh randomized invalid argument.
+(struct Fixtures (valid mesh/Mesh) (pinch mesh/Mesh) (p f64-vec) (lo g/Point3) (hi g/Point3) (lim g/Geom3dLimits))
+;; Two otherwise closed tetrahedra share only vertex 0: every edge has a twin but its link is disconnected.
+(def- pinch () -> mesh/Mesh
+  (g/xyz-mesh (f64-vec-from-list (list 0.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+              -1.0 0.0 0.0  0.0 -1.0 0.0  0.0 0.0 -1.0))
+    (i32-vec-from-list (list 0 2 1 0 1 3 0 3 2 1 2 3  0 4 5 0 6 4 0 5 6 4 6 5))))
+;; Build one valid reference mesh and a topological counterexample.
+(def- fixtures () -> Fixtures
+  (let ((cube (mesh/mesh-box 0.0 0.0 0.0 0.5 0.5 0.5)))
+    (make-fixtures cube (pinch) (mesh/mesh-positions cube) (g/make-point3 -2.0 -2.0 -2.0)
+                   (g/make-point3 2.0 2.0 2.0) (g/geom3d-default-limits))))
+;; Reproducible LCG with no random or time capability.
+(def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+;; Exercise three distinct boxed signed ranges and values wider than 64 bits.
+(def- wide ((x i64)) -> int
+  (case (fxand (fxshr x 16) 3)
+    ((0) (+ 1152921504606846976 x))
+    ((1) (+ 4611686018427387904 x))
+    ((2) (- -9223372036854775808 x))
+    (else (+ 18446744073709551616 x))))
+;; Quiet and signaling NaNs as well as positive/negative infinity.
+(def- nonfinite ((x i64)) -> f64
+  (case (fxand (fxshr x 8) 3)
+    ((0) (bits->f64 9218868437227405312))
+    ((1) (bits->f64 18442240474082181120))
+    ((2) (bits->f64 (+ 9221120237041090560 x)))
+    (else (bits->f64 (+ 9218868437227405313 x)))))
+;; Generate four collinear points including a varying duplicate run.
+(def- line ((x f64)) -> f64-vec
+  (f64-vec-from-list (list 0.0 0.0 0.0 x x x x x x (f64- 0.0 x) (f64- 0.0 x) (f64- 0.0 x))))
+;; Generate a coplanar rectangle with nonzero area.
+(def- flat ((x f64)) -> f64-vec
+  (f64-vec-from-list (list 0.0 0.0 x 1.0 0.0 x 0.0 1.0 x 1.0 1.0 x)))
+;; Valid input buffers with a single malformed index or degenerate face.
+(def- bad-face ((fx0 Fixtures) (idx i64)) -> mesh/Mesh
+  (g/xyz-mesh (fixtures-p fx0) (i32-vec-set (mesh/mesh-tris (fixtures-valid fx0)) 1 idx)))
+;; An exponentially shared field should be rejected before traversing the expanded DAG.
+(def- grow ((a s/Sdf) (n i64)) -> s/Sdf
+  (if (fx= n 0) a (grow (s/SdfUnion a a) (fx- n 1))))
+;; Exhaust malformed classes with randomized magnitudes, boxed integers and IEEE payloads.
+(def- trial ((tag i64) (seed i64) (f Fixtures)) -> bool
+  (let* ((l (fixtures-lim f)) (b (fixtures-valid f)) (p0 (fixtures-p f)) (lo (fixtures-lo f)) (hi (fixtures-hi f))
+         (w (wide seed)) (x (f64/ (f64 (fx+ seed 1)) 4294967296.0)) (nan (nonfinite seed)) (ball (s/SdfSphere 1.0)))
+    (case tag
+      ((0) (r/err-p (h/geom3d-convex-hull (f64-vec-make (fxmod seed 12) x) l)))
+      ((1) (r/err-p (h/geom3d-convex-hull (flat x) l)))
+      ((2) (r/err-p (h/geom3d-convex-hull (line x) l)))
+      ((3) (r/err-p (h/geom3d-convex-hull (f64-vec-make 12 x) l)))
+      ((4) (r/err-p (h/geom3d-convex-hull (f64-vec-set p0 (fxmod seed (len p0)) nan) l)))
+      ((5) (r/err-p (h/geom3d-gjk-distance (f64-vec-make 0 x) p0 l)))
+      ((6) (r/err-p (h/geom3d-gjk-distance p0 (f64-vec-make 3 nan) l)))
+      ((7) (r/err-p (h/orient3d lo hi lo (g/make-point3 x x nan))))
+      ((8) (r/err-p (m/geom3d-mesh-props (bad-face f (fx- 0 (fx+ 1 (fxand seed 65535)))) l)))
+      ((9) (r/err-p (m/geom3d-mesh-props (bad-face f (fx+ 8 (fxand seed 65535))) l)))
+      ((10) (r/err-p (m/geom3d-mesh-props (bad-face f 0) l)))
+      ((11) (r/err-p (m/geom3d-mesh-props (fixtures-pinch f) l)))
+      ((12) (r/err-p (m/geom3d-loop-subdivide b (g/make-geom3dlimits 8 12 1000 10000))))
+      ((13) (r/err-p (m/geom3d-taubin-smooth b 0.5 -0.53 w l)))
+      ((14) (r/err-p (m/geom3d-taubin-smooth b nan -0.53 1 l)))
+      ((15) (r/err-p (m/geom3d-qem-decimate b w l)))
+      ((16) (r/err-p (m/geom3d-qem-decimate b (fx- 0 (fxand seed 65535)) l)))
+      ((17) (r/err-p (m/geom3d-qem-decimate b (fx+ 12 (fxand seed 65535)) l)))
+      ((18) (r/err-p (s/geom3d-marching-cubes ball lo hi w 4 4 l)))
+      ((19) (r/err-p (s/geom3d-marching-cubes ball lo hi 4 (fx- 1 (fxand seed 65535)) 4 l)))
+      ((20) (r/err-p (s/geom3d-marching-cubes ball lo hi 33554432 33554432 33554432 l)))
+      ((21) (r/err-p (s/geom3d-marching-cubes (s/SdfSphere (f64- 0.0 x)) lo hi 4 4 4 l)))
+      ((22) (r/err-p (s/geom3d-marching-cubes (s/SdfScale 0.0 ball) lo hi 4 4 4 l)))
+      ((23) (r/err-p (s/geom3d-marching-cubes ball (g/make-point3 nan x x) hi 4 4 4 l)))
+      ((24) (r/err-p (s/geom3d-marching-cubes ball lo hi 8 8 8 (g/make-geom3dlimits 100 100 127 10000))))
+      ((25) (r/err-p (s/geom3d-marching-cubes ball lo hi 9 9 9 (g/make-geom3dlimits 100 1 1000 10000))))
+      ((26) (r/err-p (h/geom3d-convex-hull p0 (g/make-geom3dlimits w 100 100 10000))))
+      ((27) (r/err-p (g/geom3d-limits 100 100 w 10000)))
+      ((28) (r/err-p (s/geom3d-mc-case w)))
+      ((29) (r/err-p (s/geom3d-sdf-distance (s/SdfRotate 'x nan ball) hi)))
+      ((30) (r/err-p (s/geom3d-sdf-distance (grow ball (fx+ 13 (fxand seed 3))) hi)))
+      (else (r/err-p (s/geom3d-marching-cubes (s/SdfSphere (f64+ 3.0 x)) lo hi 4 4 4 l))))))
+;; Cycle through each class evenly; a raise (or a non-Err) fails the binary with its seed.
+(def- fuzz ((left i64) (seed i64) (f Fixtures)) -> bool
+  (or (fx= left 0)
+      (let* ((tag (fxand left 31)) (next (step seed)))
+        (if (trial tag next f) (fuzz (fx- left 1) next f)
+          (error (cat "geom3d invalid case accepted: " (str tag) ":" (str next)))))))
+;; Probe exact fixnum boundaries as well as the randomized wide payload bands.
+(def- sentinels ((xs (list int)) (f Fixtures)) -> bool
+  (or (null xs)
+      (let* ((x (car xs)) (l (fixtures-lim f)))
+        (and (r/err-p (g/geom3d-limits 100 x 100 1000))
+             (r/err-p (m/geom3d-qem-decimate (fixtures-valid f) x l))
+             (r/err-p (m/geom3d-taubin-smooth (fixtures-valid f) 0.5 -0.53 x l))
+             (r/err-p (s/geom3d-marching-cubes (s/SdfSphere 1.0) (fixtures-lo f) (fixtures-hi f) 5 5 x l))
+             (sentinels (cdr xs) f)))))
+;; Distinct collinear indices are just as invalid as a repeated index.
+(def- zero-area ((f Fixtures)) -> bool
+  (let ((m0 (g/xyz-mesh (f64-vec-from-list (list 0.0 0.0 0.0 0.5 0.5 0.5 1.0 1.0 1.0 0.0 0.0 2.0))
+             (i32-vec-from-list (list 0 2 1 0 1 3 0 3 2 1 2 3)))))
+    (r/err-p (m/geom3d-mesh-props m0 (fixtures-lim f)))))
+;; Compiled test entry, not a shell script.
+(def main () -> str
+  (let ((f (fixtures)))
+    (if (and (sentinels (list 1152921504606846976 4611686018427387904 -9223372036854775808) f)
+             (zero-area f) (fuzz 51200 799983 f))
+      "geom3d: 51,200 malformed inputs, zero raises ALL_TESTS_PASSED"
+      (error "geom3d incomplete edge run"))))

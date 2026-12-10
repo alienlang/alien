@@ -1,0 +1,679 @@
+;;; tests/toml_test.aln -- Pure TOML v1.0.0 conformance, security, and round-trip suite
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
+;;; Covers all TOML v1.0.0 value types, strings and escape rules, UTF-8 / control-char / lone-CR
+;;; validation, exact 64-bit signed integer bounds (INT64_MIN..INT64_MAX), IEEE 754 floats,
+;;; RFC 3339 date-time and leap-year validation, dotted-key / implicit-table / inline-table /
+;;; array-of-tables immutability and redefinition rules, resource caps, accessors, and round trips.
+
+(import toml :as toml)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Test tally and assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Checks executed and failure labels accumulated newest first.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean assertion into tally tl.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Asserts toml-parse succeeds and equals expected TomlVal, and also verifies canonical format -> parse round trip.
+(def- ck-ok ((label str) (src str) (want toml/TomlVal) (tl Tally)) -> Tally
+  (match (toml/toml-parse src)
+    ((res/Err m) (ck (cat label " (parse Err: " m ")") nil tl))
+    ((res/Ok got)
+     (let ((t1 (ck (cat label " (value)") (toml/toml-equal? got want) tl)))
+       (match (toml/toml-format got)
+         ((res/Err fm) (ck (cat label " (format Err: " fm ")") nil t1))
+         ((res/Ok fstr)
+          (match (toml/toml-parse fstr)
+            ((res/Err rm) (ck (cat label " (roundtrip parse Err: " rm ")") nil t1))
+            ((res/Ok got2) (ck (cat label " (roundtrip)") (toml/toml-equal? got got2) t1)))))))))
+
+;; Asserts toml-parse returns Ok (without checking a hand-built tree) and round-trips cleanly.
+(def- ck-ok-rt ((label str) (src str) (tl Tally)) -> Tally
+  (match (toml/toml-parse src)
+    ((res/Err m) (ck (cat label " (parse Err: " m ")") nil tl))
+    ((res/Ok got)
+     (match (toml/toml-format got)
+       ((res/Err fm) (ck (cat label " (format Err: " fm ")") nil tl))
+       ((res/Ok fstr)
+        (match (toml/toml-parse fstr)
+          ((res/Err rm) (ck (cat label " (roundtrip parse Err: " rm ")") nil tl))
+          ((res/Ok got2) (ck (cat label " (roundtrip)") (toml/toml-equal? got got2) tl))))))))
+
+;; Asserts toml-parse fails with an Err whose message starts with "toml: ".
+(def- ck-err ((label str) (src str) (tl Tally)) -> Tally
+  (match (toml/toml-parse src)
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (prefix: " m ")") (fx= (string-find m "toml: " 0) 0) tl))))
+
+;; Asserts a custom Result TomlVal fails with an Err containing needle.
+(def- ck-err-need ((label str) (needle str) (r (res/Result toml/TomlVal str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (got: " m ")") (fx>= (string-find m needle 0) 0) tl))))
+
+;; Asserts a Result str fails with an Err containing needle.
+(def- ck-err-str ((label str) (needle str) (r (res/Result str str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (got: " m ")") (fx>= (string-find m needle 0) 0) tl))))
+
+;; Builds a single-entry root table { k = v }.
+(def- tbl1 ((k str) (v toml/TomlVal)) -> toml/TomlVal
+  (toml/toml-table (list (cons k v))))
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Strings, escapes, multiline quotes, UTF-8, control chars, and lone CR
+;; ---------------------------------------------------------------------------
+
+;; Tests all four TOML v1.0.0 string syntaxes, Unicode scalar escapes, and strict byte rejection.
+(def- t-strings-and-encoding ((tl Tally)) -> Tally
+  (let* ((bs-all (cat (bytes-byte 8) "\t\n" (bytes-byte 12) "\r\"\\"))
+         (nul (bytes-byte 0))
+         (del (bytes-byte 127))
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (bad-utf8-ff (cat "a = \"" (bytes-byte 255) "\""))
+         (bad-overlong (cat "a = \"" (bytes-byte 192) (bytes-byte 175) "\""))
+         (bad-surr-utf8 (cat "a = \"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))
+         (bad-high-utf8 (cat "a = \"" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\"")))
+    (->> tl
+      ;; Empty and comment-only docs
+      (ck-ok "empty doc" "" (toml/toml-empty-table))
+      (ck-ok "ws and comments" "  \t \n# comment \t ok\r\n  # eof" (toml/toml-empty-table))
+      ;; Basic strings and escapes
+      (ck-ok "basic empty" "a = \"\"" (tbl1 "a" (toml/TStr "")))
+      (ck-ok "basic escapes" "a = \"\\b\\t\\n\\f\\r\\\"\\\\\"" (tbl1 "a" (toml/TStr bs-all)))
+      (ck-ok "basic tab literal" "a = \"x\ty\"" (tbl1 "a" (toml/TStr "x\ty")))
+      (ck-ok "unicode u0000" "a = \"\\u0000\"" (tbl1 "a" (toml/TStr nul)))
+      (ck-ok "unicode u00e9" "a = \"\\u00e9\"" (tbl1 "a" (toml/TStr "é")))
+      (ck-ok "unicode rocket" "a = \"\\U0001F680\"" (tbl1 "a" (toml/TStr "🚀")))
+      (ck-ok "unicode bounds" "a = \"\\uD7FF\\uE000\\U0010FFFF\""
+        (tbl1 "a" (toml/TStr (cat (bytes-byte 237) (bytes-byte 159) (bytes-byte 191)
+                                  (bytes-byte 238) (bytes-byte 128) (bytes-byte 128)
+                                  (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)))))
+      ;; Invalid escapes and surrogates
+      (ck-err "reject surrogate uD800" "a = \"\\uD800\"")
+      (ck-err "reject surrogate uDFFF" "a = \"\\uDFFF\"")
+      (ck-err "reject surrogate pair" "a = \"\\uD800\\uDC00\"")
+      (ck-err "reject U0000D800" "a = \"\\U0000D800\"")
+      (ck-err "reject U00110000" "a = \"\\U00110000\"")
+      (ck-err "reject slash escape" "a = \"\\/\"")
+      (ck-err "reject hex escape" "a = \"\\x41\"")
+      (ck-err "reject nul escape" "a = \"\\0\"")
+      (ck-err "reject short u" "a = \"\\u123\"")
+      (ck-err "reject short U" "a = \"\\U1234567\"")
+      ;; Multiline basic strings
+      (ck-ok "ml basic empty" "a = \"\"\"\"\"\"" (tbl1 "a" (toml/TStr "")))
+      (ck-ok "ml basic 1 quote" "a = \"\"\"\"\"\"\"" (tbl1 "a" (toml/TStr "\"")))
+      (ck-ok "ml basic 2 quotes" "a = \"\"\"\"\"\"\"\"" (tbl1 "a" (toml/TStr "\"\"")))
+      (ck-err "ml basic 3 extra quotes" "a = \"\"\"\"\"\"\"\"\"")
+      (ck-ok "ml basic end 1 quote" "a = \"\"\"a\"\"\"\"" (tbl1 "a" (toml/TStr "a\"")))
+      (ck-ok "ml basic end 2 quotes" "a = \"\"\"a\"\"\"\"\"" (tbl1 "a" (toml/TStr "a\"\"")))
+      (ck-err "ml basic end 3 quotes" "a = \"\"\"a\"\"\"\"\"\"")
+      (ck-ok "ml basic esc bs + 4 quotes" "a = \"\"\"a\\\\\"\"\"\"" (tbl1 "a" (toml/TStr "a\\\"")))
+      (ck-ok "ml basic trim LF" "a = \"\"\"\nhello\"\"\"" (tbl1 "a" (toml/TStr "hello")))
+      (ck-ok "ml basic trim CRLF" "a = \"\"\"\r\nhello\"\"\"" (tbl1 "a" (toml/TStr "hello")))
+      (ck-ok "ml basic keep 2nd LF" "a = \"\"\"\n\nhello\"\"\"" (tbl1 "a" (toml/TStr "\nhello")))
+      (ck-ok "ml basic norm CRLF" "a = \"\"\"a\r\nb\"\"\"" (tbl1 "a" (toml/TStr "a\nb")))
+      (ck-ok "ml basic line-ending bs" "a = \"\"\"hello\\   \t\r\n  \n\t world\"\"\"" (tbl1 "a" (toml/TStr "helloworld")))
+      (ck-err "ml basic bs space text" "a = \"\"\"hello\\ world\"\"\"")
+      ;; Literal and multiline literal strings
+      (ck-ok "literal basic" "a = 'C:\\Users\\a\\t'" (tbl1 "a" (toml/TStr "C:\\Users\\a\\t")))
+      (ck-ok "literal tab" "a = 'a\tb'" (tbl1 "a" (toml/TStr "a\tb")))
+      (ck-err "literal newline" "a = 'a\nb'")
+      (ck-ok "ml literal empty" "a = ''''''" (tbl1 "a" (toml/TStr "")))
+      (ck-ok "ml literal 1 quote" "a = '''''''" (tbl1 "a" (toml/TStr "'")))
+      (ck-ok "ml literal 2 quotes" "a = ''''''''" (tbl1 "a" (toml/TStr "''")))
+      (ck-err "ml literal 3 extra quotes" "a = '''''''''")
+      (ck-ok "ml literal trim CRLF" "a = '''\r\na\r\nb'''" (tbl1 "a" (toml/TStr "a\nb")))
+      ;; UTF-8, BOM, control chars, lone CR
+      (ck-err "reject BOM" (cat bom "a = 1"))
+      (ck-err "reject invalid UTF-8 0xFF" bad-utf8-ff)
+      (ck-err "reject overlong UTF-8" bad-overlong)
+      (ck-err "reject surrogate UTF-8" bad-surr-utf8)
+      (ck-err "reject > U+10FFFF UTF-8" bad-high-utf8)
+      (ck-err "reject raw NUL in basic" (cat "a = \"" nul "\""))
+      (ck-err "reject raw DEL in basic" (cat "a = \"" del "\""))
+      (ck-err "reject raw DEL in ml basic" (cat "a = \"\"\"" del "\"\"\""))
+      (ck-err "reject raw NUL in literal" (cat "a = '" nul "'"))
+      (ck-err "reject raw DEL in ml literal" (cat "a = '''" del "'''"))
+      (ck-err "reject raw NUL in comment" (cat "# hi" nul "\na = 1"))
+      (ck-err "reject raw DEL in comment" (cat "# hi" del "\na = 1"))
+      (ck-err "reject raw VT in comment" (cat "# hi" (bytes-byte 11) "\na = 1"))
+      (ck-err "reject lone CR at EOF" "a = 1\r")
+      (ck-err "reject lone CR in basic" "a = \"a\rb\"")
+      (ck-err "reject lone CR in ml basic" "a = \"\"\"a\rb\"\"\"")
+      (ck-err "reject lone CR in ml literal" "a = '''a\rb'''")
+      (ck-err "reject lone CR in comment" "# c\rb\na = 1"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Integers (exact 64-bit signed), floats, and booleans
+;; ---------------------------------------------------------------------------
+
+;; Tests exact INT64_MIN..INT64_MAX range, radices, underscores, floats, inf/nan, and booleans.
+(def- t-numbers-and-bools ((tl Tally)) -> Tally
+  (let ((i64-max (toml/toml-int64 2147483647 4294967295))
+        (i64-min (toml/toml-int64 2147483648 0))
+        (f-neg0 (f64 "-0.0"))
+        (f-pos0 (f64 "0.0"))
+        (f-inf (f64 "inf"))
+        (f-ninf (f64 "-inf"))
+        (f-nan (f64 "nan")))
+    (->> tl
+      ;; Exact 64-bit integer boundaries and radices
+      (ck-ok "int zero" "n = 0" (tbl1 "n" (toml/toml-int 0)))
+      (ck-ok "int +0" "n = +0" (tbl1 "n" (toml/toml-int 0)))
+      (ck-ok "int -0" "n = -0" (tbl1 "n" (toml/toml-int 0)))
+      (ck-ok "int underscore" "n = +1_000_000" (tbl1 "n" (toml/toml-int 1000000)))
+      (ck-ok "int INT64_MAX" "n = 9223372036854775807" (tbl1 "n" i64-max))
+      (ck-ok "int INT64_MIN" "n = -9223372036854775808" (tbl1 "n" i64-min))
+      (ck-ok "hex INT64_MAX" "n = 0x7fff_ffff_ffff_ffff" (tbl1 "n" i64-max))
+      (ck-ok "hex leading zeros" "n = 0x00_dead_BEEF" (tbl1 "n" (toml/toml-int 3735928559)))
+      (ck-ok "oct INT64_MAX" "n = 0o777777777777777777777" (tbl1 "n" i64-max))
+      (ck-ok "oct leading zero" "n = 0o0755" (tbl1 "n" (toml/toml-int 493)))
+      (ck-ok "bin INT64_MAX" "n = 0b111111111111111111111111111111111111111111111111111111111111111" (tbl1 "n" i64-max))
+      (ck-ok "bin underscores" "n = 0b00_1101_0110" (tbl1 "n" (toml/toml-int 214)))
+      ;; Integer overflow and syntax rejections
+      (ck-err "int overflow +1" "n = 9223372036854775808")
+      (ck-err "int underflow -1" "n = -9223372036854775809")
+      (ck-err "hex overflow 2^63" "n = 0x8000_0000_0000_0000")
+      (ck-err "hex overflow u64 max" "n = 0xffff_ffff_ffff_ffff")
+      (ck "hex overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0x8000000000000000x") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "hex overflow + trailing underscore reports range"
+        (equal (toml/toml-parse "n = 0x8000000000000000_") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "oct overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0o1000000000000000000000x") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "bin overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0b1000000000000000000000000000000000000000000000000000000000000000x")
+               (res/Err "toml: integer out of 64-bit signed range")))
+      (ck-err "oct overflow 2^63" "n = 0o1000000000000000000000")
+      (ck-err "bin overflow 2^63" "n = 0b1000000000000000000000000000000000000000000000000000000000000000")
+      (ck-err "int leading 00" "n = 00")
+      (ck-err "int leading 01" "n = 01")
+      (ck-err "int leading +01" "n = +01")
+      (ck-err "int leading -01" "n = -01")
+      (ck-err "int leading 0_0" "n = 0_0")
+      (ck-err "int leading _" "n = _1")
+      (ck-err "int trailing _" "n = 1_")
+      (ck-err "int double __" "n = 1__2")
+      (ck-err "int +_1" "n = +_1")
+      (ck-err "hex uppercase 0X" "n = 0X1")
+      (ck-err "oct uppercase 0O" "n = 0O7")
+      (ck-err "bin uppercase 0B" "n = 0B1")
+      (ck-err "hex signed +0x1" "n = +0x1")
+      (ck-err "hex signed -0x1" "n = -0x1")
+      (ck-err "hex 0x_1" "n = 0x_1")
+      (ck-err "hex 0x1_" "n = 0x1_")
+      (ck-err "oct digit 8" "n = 0o8")
+      (ck-err "bin digit 2" "n = 0b2")
+      ;; TomlInt helper API checks
+      (ck "int-from-str min"
+        (match (toml/toml-int-from-str "-9223372036854775808")
+          ((res/Ok ti) (and (equal (toml/toml-int-str ti) "-9223372036854775808")
+                            (fx= (toml/toml-int-hi ti) 2147483648)
+                            (fx= (toml/toml-int-lo ti) 0)))
+          ((res/Err _) nil)))
+      (ck "int-from-str overflow"
+        (match (toml/toml-int-from-str "9223372036854775808")
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      ;; Floats
+      (ck-ok "float +0.0" "f = +0.0" (tbl1 "f" (toml/TFloat f-pos0)))
+      (ck-ok "float -0.0" "f = -0.0" (tbl1 "f" (toml/TFloat f-neg0)))
+      (ck "float -0.0 != +0.0" (not (toml/toml-equal? (toml/TFloat f-neg0) (toml/TFloat f-pos0))))
+      (ck-ok "float exp" "f = 1e5" (tbl1 "f" (toml/TFloat 100000.0)))
+      (ck-ok "float exp leading 0" "f = 1e+00" (tbl1 "f" (toml/TFloat 1.0)))
+      (ck-ok "float underscores" "f = 1_0.2_5e+0_2" (tbl1 "f" (toml/TFloat 1025.0)))
+      (ck-ok "float inf" "f = inf" (tbl1 "f" (toml/TFloat f-inf)))
+      (ck-ok "float +inf" "f = +inf" (tbl1 "f" (toml/TFloat f-inf)))
+      (ck-ok "float -inf" "f = -inf" (tbl1 "f" (toml/TFloat f-ninf)))
+      (ck-ok "float nan" "f = nan" (tbl1 "f" (toml/TFloat f-nan)))
+      (ck-ok "float +nan" "f = +nan" (tbl1 "f" (toml/TFloat f-nan)))
+      (ck-ok "float -nan" "f = -nan" (tbl1 "f" (toml/TFloat f-nan)))
+      (ck-ok "float overflow to inf" "f = 1e500" (tbl1 "f" (toml/TFloat f-inf)))
+      (ck-ok "float underflow to -0.0" "f = -1e-500" (tbl1 "f" (toml/TFloat f-neg0)))
+      (ck-err "float reject .5" "f = .5")
+      (ck-err "float reject 1." "f = 1.")
+      (ck-err "float reject 1.e5" "f = 1.e5")
+      (ck-err "float reject 01.0" "f = 01.0")
+      (ck-err "float reject 00.0" "f = 00.0")
+      (ck-err "float reject 0_0.0" "f = 0_0.0")
+      (ck-err "float reject 1_.0" "f = 1_.0")
+      (ck-err "float reject 1._0" "f = 1._0")
+      (ck-err "float reject 1.0_e1" "f = 1.0_e1")
+      (ck-err "float reject 1e_1" "f = 1e_1")
+      (ck-err "float reject 1e+_1" "f = 1e+_1")
+      (ck-err "float reject 1e" "f = 1e")
+      (ck-err "float reject Inf" "f = Inf")
+      (ck-err "float reject NaN" "f = NaN")
+      ;; Booleans
+      (ck-ok "bool true" "b = true" (tbl1 "b" (toml/TBool t)))
+      (ck-ok "bool false" "b = false" (tbl1 "b" (toml/TBool nil)))
+      (ck-err "bool True" "b = True")
+      (ck-err "bool FALSE" "b = FALSE")
+      (ck-err "bool true1" "b = true1"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. DateTimes (RFC 3339 leap-year, range, delimiter, offset validation)
+;; ---------------------------------------------------------------------------
+
+;; Tests all four TOML v1.0.0 date-time kinds and strict calendar/time/offset range enforcement.
+(def- t-datetimes ((tl Tally)) -> Tally
+  (->> tl
+    (ck-ok "odt Z" "d = 1979-05-27T07:32:00Z"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 0 'z 0))))
+    (ck-ok "odt lowercase t z" "d = 1979-05-27t07:32:00z"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 0 'z 0))))
+    (ck-ok "odt space delim -07:00" "d = 1979-05-27 00:32:00.999999-07:00"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 0 32 0 999999000 'neg 420))))
+    (ck-ok "odt +23:59" "d = 1979-05-27T07:32:00+23:59"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 0 'pos 1439))))
+    (ck-ok "odt -00:00" "d = 1979-05-27T07:32:00-00:00"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 0 'neg 0))))
+    (ck-ok "odt +00:00" "d = 1979-05-27T07:32:00+00:00"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 0 'pos 0))))
+    (ck-ok "odt frac >9 digits truncated" "d = 1979-05-27T07:32:00.123456789999Z"
+      (tbl1 "d" (toml/TDateTime (toml/toml-offset-datetime 1979 5 27 7 32 0 123456789 'z 0))))
+    (ck-ok "ldt" "d = 1979-05-27T07:32:00.5"
+      (tbl1 "d" (toml/TDateTime (toml/toml-local-datetime 1979 5 27 7 32 0 500000000))))
+    (ck-ok "ld leap 2000" "d = 2000-02-29"
+      (tbl1 "d" (toml/TDateTime (toml/toml-local-date 2000 2 29))))
+    (ck-ok "ld leap 2024" "d = 2024-02-29"
+      (tbl1 "d" (toml/TDateTime (toml/toml-local-date 2024 2 29))))
+    (ck-ok "ld leap 0000" "d = 0000-02-29"
+      (tbl1 "d" (toml/TDateTime (toml/toml-local-date 0 2 29))))
+    (ck-ok "lt nanos" "d = 07:32:00.000000001"
+      (tbl1 "d" (toml/TDateTime (toml/toml-local-time 7 32 0 1))))
+    ;; Invalid dates, times, delimiters, offsets
+    (ck-err "leap reject 1900-02-29" "d = 1900-02-29")
+    (ck-err "leap reject 2023-02-29" "d = 2023-02-29")
+    (ck-err "leap reject 2100-02-29" "d = 2100-02-29")
+    (ck-err "date reject Apr 31" "d = 2023-04-31")
+    (ck-err "date reject month 00" "d = 2023-00-01")
+    (ck-err "date reject month 13" "d = 2023-13-01")
+    (ck-err "date reject day 00" "d = 2023-01-00")
+    (ck-err "date reject day 32" "d = 2023-01-32")
+    (ck-err "time reject hour 24" "d = 24:00:00")
+    (ck-err "time reject min 60" "d = 07:60:00")
+    (ck-err "time reject sec 60" "d = 07:32:60")
+    (ck-err "time reject missing sec" "d = 07:32")
+    (ck-err "time reject bare dot" "d = 07:32:00.")
+    (ck-err "time reject underscore frac" "d = 07:32:00.1_2")
+    (ck-err "dt reject tab delim" "d = 1979-05-27\t07:32:00Z")
+    (ck-err "dt reject double space" "d = 1979-05-27  07:32:00Z")
+    (ck-err "dt reject offset +24:00" "d = 1979-05-27T07:32:00+24:00")
+    (ck-err "dt reject offset -24:00" "d = 1979-05-27T07:32:00-24:00")
+    (ck-err "dt reject offset +00:60" "d = 1979-05-27T07:32:00+00:60")
+    (ck-err "dt reject trailing T" "d = 1979-05-27T")))
+
+;; ---------------------------------------------------------------------------
+;; 4. Keys, tables, dotted keys, inline tables, arrays, and AOT rules
+;; ---------------------------------------------------------------------------
+
+;; Tests all subtle TOML v1.0.0 table redefinition, dotted-key, inline-table, and AOT rules.
+(def- t-tables-and-rules ((tl Tally)) -> Tally
+  (->> tl
+    ;; Keys
+    (ck-ok "empty quoted key" "\"\" = 1" (tbl1 "" (toml/toml-int 1)))
+    (ck-ok "empty literal key" "'' = 1" (tbl1 "" (toml/toml-int 1)))
+    (ck-ok "dotted ws key" "a . \"b\" . 'c' = 1"
+      (tbl1 "a" (tbl1 "b" (tbl1 "c" (toml/toml-int 1)))))
+    (ck-ok "numeric bare keys" "12.34 = 5" (tbl1 "12" (tbl1 "34" (toml/toml-int 5))))
+    (ck-err "reject multiline basic key" "\"\"\"a\"\"\" = 1")
+    (ck-err "reject multiline literal key" "'''a''' = 1")
+    (ck-err "reject duplicate bare/quoted" "a = 1\n\"a\" = 2")
+    (ck-err "reject duplicate bare/literal" "a = 1\n'a' = 2")
+    (ck-err "reject empty dot segment" "a..b = 1")
+    (ck-err "reject leading dot" ".a = 1")
+    (ck-err "reject trailing dot" "a. = 1")
+    (ck-err "reject empty header []" "[]")
+    (ck-err "reject empty aot [[]]" "[[]]")
+    (ck-err "reject spaced aot [[ ]]" "[ [a] ]")
+    (ck-err "reject two stmts on line" "a = 1 b = 2")
+    (ck-err "reject header + kv on line" "[a] b = 1")
+    (ck-err "reject newline before =" "a\n= 1")
+    (ck-err "reject newline after =" "a =\n1")
+    ;; Implicit vs explicit vs dotted table rules
+    (ck-ok-rt "reopen implicit super-table" "[a.b]\nd = 3\n[a]\nc = 2")
+    (ck-ok-rt "subtable after explicit" "[a]\nc = 2\n[a.b]\nd = 3")
+    (ck-ok-rt "dotted + deeper subtable" "a.b = 1\n[a.c]\nd = 2")
+    (ck-ok-rt "nested dotted + deeper header" "[a]\nb.c = 1\n[a.b.d]\ne = 2")
+    (ck-ok-rt "implicit promoted by dotted" "[a.b.c]\nx = 1\n[a]\nb.d = 2\n[a.b.e]\nf = 3")
+    (ck-err "reject duplicate [a]" "[a]\nb = 1\n[a]\nc = 2")
+    (ck-err "reject dotted then [a]" "a.b = 1\n[a]\nc = 2")
+    (ck-err "reject dotted then [a.b]" "[a]\nb.c = 1\n[a.b]\nd = 2")
+    (ck-err "reject promoted dotted then [a.b]" "[a.b.c]\nx = 1\n[a]\nb.d = 2\n[a.b]\ne = 3")
+    (ck-err "reject explicit [a.b] then dotted" "[a.b]\nx = 1\n[a]\nb.y = 2")
+    (ck-err "reject explicit [a.b.c] then b.c.y" "[a.b.c]\nx = 1\n[a]\nb.c.y = 2")
+    ;; Inline tables (closed / immutable, single-line, no trailing comma)
+    (ck-ok "inline empty" "t = {}" (tbl1 "t" (toml/toml-empty-table)))
+    (ck-ok-rt "inline dotted keys" "t = { a.b = 1, a.c = 2 }")
+    (ck-ok-rt "inline with multiline array" "t = { x = [1,\n2,\n], y = \"\"\"\nhi\n\"\"\" }")
+    (ck-err "inline reject trailing comma" "t = { a = 1, }")
+    (ck-err "inline reject newline" "t = { a = 1\n}")
+    (ck-err "inline reject comment" "t = { a = 1 # c\n}")
+    (ck-err "inline reject extend via header" "t = { a = 1 }\n[t.b]\nc = 2")
+    (ck-err "inline reject extend via dotted" "t = { a = 1 }\nt.b = 2")
+    (ck-err "inline reject reopen via [t]" "t = { a = 1 }\n[t]\nb = 2")
+    (ck-err "inline reject inner mutation" "t = { a = { b = 1 }, a.c = 2 }")
+    (ck-err "inline reject duplicate key" "t = { a = 1, a = 2 }")
+    ;; Arrays and arrays of tables
+    (ck-ok-rt "array heterogeneous multiline" "a = [\n  1, # int\n  \"two\",\n  3.5,\n  true,\n  [4, 5],\n  { k = \"v\" },\n  2026-12-05,\n]")
+    (ck-err "array reject [,]" "a = [,]")
+    (ck-err "array reject [1,,2]" "a = [1,,2]")
+    (ck-err "array reject missing comma" "a = [1 2]")
+    (ck-ok-rt "aot nested subtables" "[[a]]\nname = \"first\"\n[a.sub]\nx = 1\n[[a]]\nname = \"second\"\n[a.sub]\nx = 2\n[[a.items]]\nid = 9")
+    (ck-ok-rt "aot implicit parent reopened" "[[a.b]]\nc = 1\n[a]\nd = 2\n[[a.b]]\nc = 3")
+    (ck-err "aot reject static array append" "a = [{ b = 1 }]\n[[a]]\nb = 2")
+    (ck-err "aot reject empty static append" "a = []\n[[a]]\nb = 2")
+    (ck-err "aot reject [a] after [[a]]" "[[a]]\nb = 1\n[a]\nc = 2")
+    (ck-err "aot reject [[a]] after [a.b]" "[a.b]\nc = 1\n[[a]]\nd = 2")
+    (ck-err "aot reject dotted into aot" "[[a.b]]\nc = 1\n[a]\nb.d = 2")))
+
+;; ---------------------------------------------------------------------------
+;; 5. Resource limits, serializer guards, accessors, and complex round-trip
+;; ---------------------------------------------------------------------------
+
+;; Appends chunk to sb k times using affine strbuf updates to build >64 MiB inputs for cap tests.
+(def- sb-push-n ((sb !strbuf) (chunk str) (k i64)) -> !strbuf
+  (if (fx<= k 0)
+    sb
+    (let (((sb2 !strbuf) (strbuf-push-str! sb chunk)))
+      (sb-push-n sb2 chunk (fx- k 1)))))
+
+;; Builds a >64 MiB TOML document containing an escaped basic string via strbuf.
+(def- build-over-64m-doc () -> str
+  (let* ((chunk (rep "a" 1048576))
+         ((sb0 !strbuf) (strbuf-new 67108880))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "k = \""))
+         ((sb2 !strbuf) (sb-push-n sb1 chunk 64))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 "\\n\"")))
+    (strbuf-to-str sb3)))
+
+;; Tests max-depth, max-keys, max-bytes, option upper clamps, 64 MiB non-raising format caps, and accessor APIs.
+(def- t-limits-and-api ((tl Tally)) -> Tally
+  (let* ((d0 (toml/make-tomlopts 0 100 1024))
+         (d1 (toml/make-tomlopts 1 100 1024))
+         (d2 (toml/make-tomlopts 2 100 1024))
+         (k2 (toml/make-tomlopts 64 2 1024))
+         (b5 (toml/make-tomlopts 64 100 5))
+         (huge-opts (toml/make-tomlopts 1000000 100000 300000000))
+         (deep-arr-1500 (cat "a = " (rep "[" 1500) "1" (rep "]" 1500)))
+         (deep-it-1500 (cat "a = " (rep "{ x = " 1500) "1" (rep " }" 1500)))
+         (deep-dot-1500 (cat (rep "a." 1500) "b = 1"))
+         (deep-hdr-1500 (cat "[" (rep "a." 1500) "b]\nx = 1"))
+         (deep-arr-1024 (cat "a = " (rep "[" 1024) "1" (rep "]" 1024)))
+         (over-64m (build-over-64m-doc))
+         (rich (cat "title = \"Alien TOML\"\n"
+                    "empty_arr = []\n"
+                    "mixed = [1, { a = \"b\" }, [2, 3]]\n"
+                    "[server]\n"
+                    "host = \"127.0.0.1\"\n"
+                    "port = 8080\n"
+                    "max_i64 = 9223372036854775807\n"
+                    "min_i64 = -9223372036854775808\n"
+                    "ratio = 0.25\n"
+                    "enabled = true\n"
+                    "created = 2026-12-05T12:00:00Z\n"
+                    "[server.\"weird.key\"]\n"
+                    "\"\" = \"empty-key\"\n"
+                    "[[products]]\n"
+                    "name = \"Hammer\"\n"
+                    "[[products]]\n"
+                    "[[products]]\n"
+                    "name = \"Nail\"\n"
+                    "[products.meta]\n"
+                    "color = \"gray\"\n"))
+         (bad-dup-tbl (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "a" (toml/toml-int 2)))))
+         (bad-utf8-tbl (tbl1 "a" (toml/TStr (bytes-byte 255))))
+         (bad-dt-tbl (tbl1 "d" (toml/TDateTime (toml/toml-local-date 1900 2 29))))
+         (nul-20 (tbl1 "s" (toml/TStr (rep (bytes-byte 0) 20)))))
+    (->> tl
+      ;; max-bytes exact boundary
+      (ck "max-bytes exact ok"
+        (match (toml/toml-parse-opts "a = 1" b5) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "max-bytes exceeded" "max-bytes" (toml/toml-parse-opts "a = 12" b5))
+      ;; max-depth exact boundaries (0, 1, and 2 across all syntactic forms)
+      (ck "depth 0 flat scalar ok"
+        (match (toml/toml-parse-opts "a = 1" d0) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "depth 0 rejects [a]" "max-depth" (toml/toml-parse-opts "[a]\nb = 1" d0))
+      (ck-err-need "depth 0 rejects a.b" "max-depth" (toml/toml-parse-opts "a.b = 1" d0))
+      (ck-err-need "depth 0 rejects array" "max-depth" (toml/toml-parse-opts "a = [1]" d0))
+      (ck-err-need "depth 0 rejects inline" "max-depth" (toml/toml-parse-opts "a = { x = 1 }" d0))
+      (ck "depth 1 [a] scalar ok"
+        (match (toml/toml-parse-opts "[a]\nb = 1" d1) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "depth 1 a.b scalar ok"
+        (match (toml/toml-parse-opts "a.b = 1" d1) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "depth 1 inline scalar ok"
+        (match (toml/toml-parse-opts "a = { x = 1 }" d1) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "depth 1 array ok"
+        (match (toml/toml-parse-opts "a = [1, 2]" d1) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "depth 1 rejects nested array" "max-depth" (toml/toml-parse-opts "a = [[1]]" d1))
+      (ck-err-need "depth 1 rejects nested inline" "max-depth" (toml/toml-parse-opts "a = { x = {} }" d1))
+      (ck-err-need "depth 1 rejects inline dotted" "max-depth" (toml/toml-parse-opts "a = { x.y = 1 }" d1))
+      (ck-err-need "depth 1 rejects [a.b]" "max-depth" (toml/toml-parse-opts "[a.b]\nc = 1" d1))
+      (ck-err-need "depth 1 rejects a.b.c" "max-depth" (toml/toml-parse-opts "a.b.c = 1" d1))
+      (ck-err-need "depth 1 rejects [[a]]" "max-depth" (toml/toml-parse-opts "[[a]]\nb = 1" d1))
+      (ck-err-need "depth 1 rejects [{ b = 1 }]" "max-depth" (toml/toml-parse-opts "a = [{ b = 1 }]" d1))
+      (ck "depth 2 [[a]] ok"
+        (match (toml/toml-parse-opts "[[a]]\nb = 1" d2) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "depth 2 rejects [[a]] + [a.b]" "max-depth"
+        (toml/toml-parse-opts "[[a]]\n[a.b]\nc = 1" d2))
+      ;; Extreme TomlOpts upper clamping (never stack-overflows or raises LispError)
+      (ck-err-need "huge opts clamp deep array" "max-depth" (toml/toml-parse-opts deep-arr-1500 huge-opts))
+      (ck-err-need "huge opts clamp deep inline" "max-depth" (toml/toml-parse-opts deep-it-1500 huge-opts))
+      (ck-err-need "huge opts clamp deep dotted" "max-depth" (toml/toml-parse-opts deep-dot-1500 huge-opts))
+      (ck-err-need "huge opts clamp deep header" "max-depth" (toml/toml-parse-opts deep-hdr-1500 huge-opts))
+      (ck-err-need "huge opts clamp >64 MiB input" "max-bytes" (toml/toml-parse-opts over-64m huge-opts))
+      (ck "depth 1024 parse+format roundtrip"
+        (match (toml/toml-parse-opts deep-arr-1024 huge-opts)
+          ((res/Err _) nil)
+          ((res/Ok v)
+           (match (toml/toml-format v)
+             ((res/Err _) nil)
+             ((res/Ok fs)
+              (match (toml/toml-parse-opts fs huge-opts)
+                ((res/Err _) nil)
+                ((res/Ok v2) (toml/toml-equal? v v2))))))))
+      ;; max-keys exact boundary
+      (ck "max-keys 2 ok"
+        (match (toml/toml-parse-opts "a = 1\nb = 2" k2) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "max-keys 3 rejected" "max-keys" (toml/toml-parse-opts "a = 1\nb = 2\nc = 3" k2))
+      ;; Serializer safety guards (never raises)
+      (ck-err-str "format non-table root" "root value must be a table" (toml/toml-format (toml/toml-int 1)))
+      (ck-err-str "format duplicate key" "duplicate key" (toml/toml-format bad-dup-tbl))
+      (ck-err-str "format invalid UTF-8" "invalid UTF-8" (toml/toml-format bad-utf8-tbl))
+      (ck-err-str "format invalid datetime" "invalid datetime" (toml/toml-format bad-dt-tbl))
+      (ck-err-str "format size cap on 6x escape" "size limit" (toml/toml-format-opts nul-20 50))
+      ;; Rich document round-trip + accessors + order-independent equality
+      (ck-ok-rt "rich manifest roundtrip" rich)
+      (ck "accessors on rich manifest"
+        (match (toml/toml-parse rich)
+          ((res/Err _) nil)
+          ((res/Ok doc)
+           (let ((title-ok (match (toml/toml-get-str doc "title")
+                             ((res/Some s) (equal s "Alien TOML"))
+                             ((res/None) nil)))
+                 (port-ok (match (toml/toml-get-path doc (list "server" "port"))
+                            ((res/Some (toml/TInt ti)) (fx= (toml/tomlint-val ti) 8080))
+                            (_ nil)))
+                 (weird-ok (match (toml/toml-get-path doc (list "server" "weird.key" ""))
+                             ((res/Some (toml/TStr s)) (equal s "empty-key"))
+                             (_ nil)))
+                 (min-ok (match (toml/toml-get-path doc (list "server" "min_i64"))
+                           ((res/Some (toml/TInt ti)) (equal (toml/toml-int-str ti) "-9223372036854775808"))
+                           (_ nil)))
+                 (miss-ok (match (toml/toml-get-path doc (list "server" "nope"))
+                            ((res/None) t)
+                            ((res/Some _) nil)))
+                 (prods-ok (match (toml/toml-get-array doc "products")
+                             ((res/Some xs) (fx= (len xs) 3))
+                             ((res/None) nil))))
+             (and title-ok port-ok weird-ok min-ok miss-ok prods-ok)))))
+      (ck "order-independent table equal"
+        (toml/toml-equal?
+          (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "b" (toml/TStr "x"))))
+          (toml/toml-table (list (cons "b" (toml/TStr "x")) (cons "a" (toml/toml-int 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Resource bounds and formatter depth parity (round 74 audit regressions)
+;; ---------------------------------------------------------------------------
+
+;; Builds k nested single-element arrays of tables { a = [ { a = [ ... inner ... ] } ] }.
+(def- nest-aot ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-aot (fx- k 1) (tbl1 "a" (toml/toml-array (list inner))))))
+
+;; Builds k nested single-element arrays around inner.
+(def- nest-arr ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-arr (fx- k 1) (toml/toml-array (list inner)))))
+
+;; Builds k nested single-key tables { a = { a = ... inner ... } }.
+(def- nest-tab ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-tab (fx- k 1) (tbl1 "a" inner))))
+
+;; Returns t when toml-format v succeeds and toml-parse-opts at the hard depth ceiling reads back an equal value.
+(def- fmt-parse-max? ((v toml/TomlVal)) -> bool
+  (match (toml/toml-format v)
+    ((res/Err _) nil)
+    ((res/Ok fs)
+     (match (toml/toml-parse-opts fs (toml/make-tomlopts 1024 100000000 67108864))
+       ((res/Err _) nil)
+       ((res/Ok v2) (toml/toml-equal? v v2))))))
+
+;; Array elements count against max-keys (default caps bounded neither 8M-element arrays nor their 2 GB parse
+;; trees); toml-format nesting matches the parser's depth model (arrays of tables are two levels, and an empty
+;; array or inline table one level below the ceiling was emitted unreadably); toml-equal? no longer overflows
+;; the stack on deep constructed values; float literals have no length cap.
+(def- t-round74-regressions ((tl Tally)) -> Tally
+  (let* ((k3 (toml/make-tomlopts 64 3 1024))
+         (long-frac (cat "0." (rep "1" 5000)))
+         (us-frac (cat "0." (rep "1_" 3000) "1"))
+         (f-ones (f64 "0.1111111111111111")))
+    (->> tl
+      ;; max-keys counts every array element (nested ones and inline tables included)
+      (ck "max-keys 3: key + 2 elements ok"
+        (match (toml/toml-parse-opts "a = [1, 2]" k3) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "max-keys 3: key + 3 elements rejected" "max-keys" (toml/toml-parse-opts "a = [1, 2, 3]" k3))
+      (ck-err-need "max-keys 3: nested elements counted" "max-keys" (toml/toml-parse-opts "a = [[1], [2]]" k3))
+      (ck-err-need "max-keys 3: inline tables in array counted" "max-keys" (toml/toml-parse-opts "a = [{}, {}, {}]" k3))
+      (ck-err-need "max-keys 3: elements inside inline table counted" "max-keys"
+        (toml/toml-parse-opts "t = { a = [1, 2] }" k3))
+      (ck "max-keys 3: trailing comma is not an element"
+        (match (toml/toml-parse-opts "a = [1, 2,]" k3) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "default caps: key + 99,999 elements ok"
+        (match (toml/toml-parse (cat "a = [" (rep "0," 99998) "0]")) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "default caps: 100,001 array elements rejected" "max-keys"
+        (toml/toml-parse (cat "a = [" (rep "0," 100000) "0]")))
+      (ck-err-need "default caps: 100,001 empty arrays rejected" "max-keys"
+        (toml/toml-parse (cat "a = [" (rep "[]," 100000) "[]]")))
+      ;; toml-format depth parity with toml-parse-opts at the 1024 ceiling
+      (ck "format 512 nested arrays of tables round-trips at max depth"
+        (fmt-parse-max? (nest-aot 512 (toml/toml-empty-table))))
+      (ck-err-str "format rejects 513 nested arrays of tables" "max depth"
+        (toml/toml-format (nest-aot 513 (toml/toml-empty-table))))
+      (ck "format empty array at depth 1024 round-trips"
+        (fmt-parse-max? (tbl1 "a" (nest-arr 1023 (toml/toml-array nil)))))
+      (ck-err-str "format rejects empty array at depth 1025" "max depth"
+        (toml/toml-format (tbl1 "a" (nest-arr 1024 (toml/toml-array nil)))))
+      (ck-err-str "format rejects empty inline table at depth 1025" "max depth"
+        (toml/toml-format (tbl1 "a" (nest-arr 1024 (toml/toml-empty-table)))))
+      (ck-err-str "format rejects [] value in a depth-1024 table" "max depth"
+        (toml/toml-format (nest-tab 1024 (tbl1 "x" (toml/toml-array nil)))))
+      (ck "format scalar value in a depth-1024 table round-trips"
+        (fmt-parse-max? (nest-tab 1024 (tbl1 "x" (toml/toml-int 1)))))
+      ;; toml-equal? runs in constant stack: constructed values may nest far deeper than max-parse-depth
+      (ck "toml-equal? 300k-deep arrays"
+        (toml/toml-equal? (nest-arr 300000 (toml/toml-int 1)) (nest-arr 300000 (toml/toml-int 1))))
+      (ck "toml-equal? 300k-deep arrays with different leaves"
+        (not (toml/toml-equal? (nest-arr 300000 (toml/toml-int 1)) (nest-arr 300000 (toml/toml-int 2)))))
+      (ck "toml-equal? 300k-deep tables"
+        (toml/toml-equal? (nest-tab 300000 (toml/toml-int 1)) (nest-tab 300000 (toml/toml-int 1))))
+      (ck "toml-equal? 300k-deep table vs array"
+        (not (toml/toml-equal? (nest-tab 300000 (toml/toml-int 1))
+                               (nest-tab 299999 (toml/toml-array (list (toml/toml-int 1)))))))
+      ;; Float literals of any length (native f64 parsing is linear and correctly rounded)
+      (ck-ok "float 5000-digit fraction" (cat "f = " long-frac) (tbl1 "f" (toml/TFloat f-ones)))
+      (ck-ok "float 3000 underscores" (cat "f = " us-frac) (tbl1 "f" (toml/TFloat f-ones)))
+      (ck-ok "float 5000-digit fraction in array" (cat "f = [" long-frac ", -" long-frac "e0]")
+        (tbl1 "f" (toml/toml-array (list (toml/TFloat f-ones) (toml/TFloat (f64- 0.0 f-ones)))))))))
+
+;; Decodes and re-encodes strings long enough to collapse their 64-chunk lists into blocks many times, with
+;; escapes, CRLFs, and line-ending backslashes at run boundaries, checking exact values and formatter round trips.
+(def- t-string-chunk-blocks ((tl Tally)) -> Tally
+  (let* ((nl-esc (rep "\\n" 10000))
+         (mixed (rep "ab\\t\\u00e9\\U0001F600\\\"" 2000))
+         (grin (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (crlf-ml (rep "x\r\n" 5000))
+         (lebs (rep "y\\\r\n   \n\t" 3000))
+         (ctl (rep (cat (bytes-byte 0) "a" (bytes-byte 31) "\"\\" (bytes-byte 127)) 3000)))
+    (->> tl
+      (ck-ok "basic 10k escapes" (cat "s = \"" nl-esc "\"") (tbl1 "s" (toml/TStr (rep "\n" 10000))))
+      (ck-ok "basic escape first and last" "s = \"\\tmid\\n\"" (tbl1 "s" (toml/TStr "\tmid\n")))
+      (ck-ok "basic mixed escapes x2000" (cat "s = \"" mixed "\"")
+        (tbl1 "s" (toml/TStr (rep (cat "ab\t" "é" grin "\"") 2000))))
+      (ck-ok "ml basic 5k CRLF" (cat "s = \"\"\"" crlf-ml "\"\"\"") (tbl1 "s" (toml/TStr (rep "x\n" 5000))))
+      (ck-ok "ml basic CRLF then escape then 2 quotes" "s = \"\"\"a\r\nb\\tc\"\"\"\"\""
+        (tbl1 "s" (toml/TStr "a\nb\tc\"\"")))
+      (ck-ok "ml basic 3k line-ending backslashes" (cat "s = \"\"\"" lebs "z\"\"\"")
+        (tbl1 "s" (toml/TStr (cat (rep "y" 3000) "z"))))
+      (ck-ok "ml basic escape then trailing quote" "s = \"\"\"\\u0041\"\"\"\"" (tbl1 "s" (toml/TStr "A\"")))
+      (ck-ok "ml literal 5k CRLF" (cat "s = '''" crlf-ml "'''") (tbl1 "s" (toml/TStr (rep "x\n" 5000))))
+      (ck-ok "ml literal CRLF then 2 quotes" "s = '''a\r\nb'''''" (tbl1 "s" (toml/TStr "a\nb''")))
+      (ck-err "basic escape then unterminated" "s = \"a\\nb")
+      (ck-err "ml basic CRLF then unterminated" "s = \"\"\"a\r\nb")
+      (ck-err "ml literal CRLF then control char" (cat "s = '''a\r\nb" (bytes-byte 1) "'''"))
+      (ck "format 18k control and quote escapes round-trips"
+        (let ((v (tbl1 "s" (toml/TStr ctl))))
+          (match (toml/toml-format v)
+            ((res/Err _) nil)
+            ((res/Ok fs)
+             (and (equal fs (cat "s = \"" (rep "\\u0000a\\u001F\\\"\\\\\\u007F" 3000) "\"\n"))
+                  (match (toml/toml-parse fs)
+                    ((res/Err _) nil)
+                    ((res/Ok v2) (toml/toml-equal? v v2))))))))
+      (ck "format size cap exact at 6x escape"
+        (let ((v (tbl1 "s" (toml/TStr (rep (bytes-byte 0) 20)))))
+          (and (match (toml/toml-format-opts v 127) ((res/Ok fs) (fx= (len fs) 127)) ((res/Err _) nil))
+               (match (toml/toml-format-opts v 126) ((res/Ok _) nil) ((res/Err _) t))))))))
+
+;; Formats failure labels separated by newlines for readable test output.
+(def- join-fails ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "\n" (join-fails (cdr xs))))))
+
+;; Runs the complete pure TOML v1.0.0 suite and returns ALL_TESTS_PASSED or raises with failure details.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-strings-and-encoding)
+              (t-numbers-and-bools)
+              (t-datetimes)
+              (t-tables-and-rules)
+              (t-limits-and-api)
+              (t-round74-regressions)
+              (t-string-chunk-blocks))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
+      (error (cat "toml_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
+                  (join-fails (reverse (tally-fails tl))))))))

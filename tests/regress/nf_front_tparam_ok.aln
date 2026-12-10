@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Generic ADT matches stay accepted when a wildcard covers a type-parameter field, when the scrutinee's declared
+;; parameter type fixes the instantiation (including nested and recursive generics), or when a field declaration
+;; instantiates the generic type concretely.
+(data Color Red Blue)
+(data (Box a) (Boxed (val a)))
+(data (Option a) (None) (Some (val a)))
+(data (Result ok err) (Ok (val ok)) (Err (msg err)))
+(data Holder (Hold (o (Option Color))))
+(data (Tree a) (Leaf) (Node (l (Tree a)) (v a) (r (Tree a))))
+
+;; Covers the open type-parameter field (instantiated at any; inspecting a rigid `a` is a type error) with a
+;; wildcard arm.
+(def any-box ((x (Box any))) -> i64
+  (match x
+    ((Boxed Red) 1)
+    ((Boxed _) 2)))
+
+;; The declared instantiation (Box Color) makes the Color arms exhaustive.
+(def color-box ((x (Box Color))) -> i64
+  (match x
+    ((Boxed Red) 10)
+    ((Boxed Blue) 20)))
+
+;; The nested instantiation (Option (Result i64 str)) covers Ok and Err under Some.
+(def score ((opt (Option (Result i64 str)))) -> i64
+  (match opt
+    (None 0)
+    ((Some (Ok n)) n)
+    ((Some (Err _)) -1)))
+
+;; A field declared as (Option Color) fixes the payload domain without any parameter annotation.
+(def holder-code (h) -> i64
+  (match h
+    ((Hold None) 0)
+    ((Hold (Some Red)) 1)
+    ((Hold (Some Blue)) 2)))
+
+;; Recursive generic fields carry the declared (Tree Color) instantiation into nested columns.
+(def tree-code ((tr (Tree Color))) -> i64
+  (match tr
+    (Leaf 0)
+    ((Node _ Red _) 1)
+    ((Node (Node _ _ _) Blue _) 2)
+    ((Node Leaf Blue _) 3)))
+
+;; Exercises each accepted shape.
+(def main ()
+  (list (any-box (Boxed 42)) (any-box (Boxed (Red))) (color-box (Boxed (Blue)))
+    (score (Some (Ok 7))) (score (Some (Err "e"))) (score (None))
+    (holder-code (Hold (Some (Blue))))
+    (tree-code (Node (Leaf) (Blue) (Leaf)))
+    (tree-code (Node (Node (Leaf) (Red) (Leaf)) (Blue) (Leaf)))))

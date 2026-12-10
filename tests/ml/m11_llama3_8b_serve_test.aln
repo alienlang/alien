@@ -1,0 +1,867 @@
+;;; tests/ml/m11_llama3_8b_serve_test.aln -- Safetensors loader + W4A16 Llama-3 serving engine tests
+;;;
+;;; Run on a CUDA host (needs /tmp/torch_python or $PYTHON3 with PyTorch for section C):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_llama3_8b_serve_test.aln --run main -- [--require-gpu]
+;;; A. safetensors: pure-Alien writer round trip (CPU and CUDA daemons), 40 malformed headers rejected
+;;;    without killing the daemon, truncation after open, GPU save/load bit-exact round trips, dtype
+;;;    conversions, LOAD_INTO bounds, writer validation.
+;;; B. kernels: GPU INT4 quantizer vs host math, L3_W4_GEMM vs f64 host reference (M 1..64, split-K,
+;;;    residual, in-place residual, f32/bf16 out), W4T_GEMV (L3 layout) and W4T_PACK + W4T_GEMV
+;;;    (repacked from the same codes) agreement, L3_W4_DEQUANT.
+;;; C. 2-layer full-width Llama-3 (dim 4096, 32/8 heads, ffn 14336, vocab 128256): greedy and sampled
+;;;    generation through the captured decode graph vs a PyTorch W4 dequant reference (teacher forced,
+;;;    logits max_abs_diff < 2e-2, identical greedy ids, sampled ids inside the reference nucleus,
+;;;    bit-identical quantizer codes), graph == eager, seeded determinism, continuous batching == solo.
+;;; D. zero leaked handles, graphs, mappings and writers.
+;;; Prints M11_ALL_TESTS_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+
+;; Unwraps an (ok . v) result or raises a labelled failure.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Raises unless the condition holds; prints a PASS line otherwise.
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Runs a raw command (shared ring when attached): (ok . payload) or (err . line).
+(def x! (sess cmd) (!io !net !try)
+  (l3/l3-x! sess cmd))
+
+;; Raw command that must succeed.
+(def x!! (sess cmd) (!io !net !try)
+  (l3/l3-call! sess cmd))
+
+;; Allocates a device slot.
+(def alloc! (sess dt n) (!io !net !try)
+  (l3/l3-alloc! sess dt n))
+
+;; Space-joined decimal / string tokens.
+(def jn (xs)
+  (string-join (jn-strs xs nil) " "))
+;; Stringifies tokens for jn (reversed accumulator).
+(def jn-strs (xs acc)
+  (if (null xs) (reverse acc) (jn-strs (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Integers lo..hi-1.
+(def range (lo hi)
+  (range-acc lo (fx- hi 1) nil))
+;; Accumulates i down to lo onto acc (helper of range).
+(def range-acc (lo i acc)
+  (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
+
+;; Little-endian i32 bytes of a list.
+(def i32-bytes (xs acc)
+  (if (null xs) (bytes-concat (reverse acc)) (i32-bytes (cdr xs) (cons (bytes-u32 (fxand (car xs) 4294967295)) acc))))
+
+;; Error code token of an (err . "ERR <id> <op> <CODE> ...") reply.
+(def err-code (r)
+  (if (eq (car r) 'ok)
+    "OK"
+    (let ((parts (s/split-ws (str (cdr r)))))
+      (if (fx>= (length parts) 4) (nth 3 parts) (str (cdr r))))))
+
+;; ---------------------------------------------------------------------------
+;; A. safetensors
+;; ---------------------------------------------------------------------------
+
+;; Byte string with n bytes b0, b0+1, ... (mod 256).
+(def byte-seq (n b0 acc)
+  (if (fx<= n 0) (bytes-concat (reverse acc)) (byte-seq (fx- n 1) (fxand (fx+ b0 1) 255) (cons (bytes-byte b0) acc))))
+
+;; Valid entries of mixed dtypes, a scalar and a zero-size tensor.
+(def sample-entries ()
+  (list (list "alpha" "I32" (list 2 3) (i32-bytes (list 1 -2 3 -4 5 2147483647) nil))
+        (list "b/eta gamma" "U8" (list 5) "hello")
+        (list "half" "BF16" (list 4) (cat (bytes-byte 128) (bytes-byte 63) (bytes-byte 0) (bytes-byte 64)
+                                          (bytes-byte 192) (bytes-byte 191) (bytes-byte 73) (bytes-byte 64)))
+        (list "empty" "F32" (list 0 7) "")
+        (list "scalar" "F64" nil (byte-seq 8 1 nil))
+        (list "f32" "F32" (list 3) (cat (bytes-u32 1065353216) (bytes-u32 3221225472) (bytes-u32 1078530011)))))
+
+;; Opens the pure-Alien file, checks LIST/INFO and loads every tensor raw, comparing bytes.
+(def check-roundtrip! (sess label path) (!io !fs !fs-ro !net !try)
+  (let* ((o (must (cat label " open") (st/st-open! sess path)))
+         (fid (car o))
+         (ls (must (cat label " list") (st/st-list! sess fid)))
+         (ok-list (and (fx= (car (cdr o)) 6) (fx= (length ls) 6)
+                       (equal (nth 1 (nth 1 ls)) "b/eta gamma") (equal (nth 3 (nth 4 ls)) nil)
+                       (equal (nth 3 (nth 3 ls)) (list 0 7))))
+         (info (must (cat label " info") (st/st-info! sess fid "b/eta gamma")))
+         (res (lmap (lambda (e)
+                      (let* ((h (must (cat label " load " (nth 0 e)) (st/st-load! sess fid (nth 0 e) "raw")))
+                             (raw (if (fx= (len (nth 3 e)) 0) "" (must "dl" (rt/rt-download-bytes sess h)))))
+                        (rt/rt-free sess h)
+                        (equal raw (nth 3 e))))
+                    (sample-entries))))
+    (must (cat label " close") (st/st-close! sess fid))
+    (check! (cat label ": LIST/INFO metadata (names, scalar, zero-size)") (and ok-list (equal (nth 1 info) "U8")))
+    (check! (cat label ": raw loads are byte-exact for 6 dtypes") (all-true res))))
+
+;; Applies f to every element of xs.
+(def (lmap !e) ((f (fn (any) any !e)) (xs (list any))) -> (list any) !e
+  (reverse (lmap-acc f xs nil)))
+;; Accumulates (f x) for x in xs in reverse (helper of lmap).
+(def (lmap-acc !e) ((f (fn (any) any !e)) (xs (list any)) (acc (list any))) -> (list any) !e
+  (if (null xs) acc (lmap-acc f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; True when every element is t.
+(def all-true (xs)
+  (cond ((null xs) t) ((car xs) (all-true (cdr xs))) (t nil)))
+
+;; Count of t elements.
+(def count-true (xs acc)
+  (cond ((null xs) acc) ((car xs) (count-true (cdr xs) (fx+ acc 1))) (t (count-true (cdr xs) acc))))
+
+;; A valid one-tensor header with the given data offsets.
+(def hdr1 (dt shape b e)
+  (cat "{\"t\":{\"dtype\":\"" dt "\",\"shape\":" shape ",\"data_offsets\":[" b "," e "]}}"))
+
+;; Little-endian u64 of v as 8 bytes.
+(def u64le (v)
+  (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+;; Malformed file images: (label image).
+(def bad-files ()
+  (let ((d16 (byte-seq 16 0 nil)))
+    (list
+      (list "empty file" "")
+      (list "7 bytes" "1234567")
+      (list "header length beyond file" (cat (u64le 1000) "{}"))
+      (list "header length 1" (cat (u64le 1) "{"))
+      (list "huge header length" (cat (u64le 1125899906842624) "{}"))
+      (list "not an object" (st/st-frame "[]" ""))
+      (list "leading space" (st/st-frame " {}" ""))
+      (list "trailing garbage" (st/st-frame "{}x" ""))
+      (list "unterminated object" (st/st-frame "{\"t\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}" d16))
+      (list "duplicate names" (st/st-frame (cat "{\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]},"
+                                                "\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") d16))
+      (list "gap between tensors" (st/st-frame (cat "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},"
+                                                    "\"b\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") d16))
+      (list "overlapping tensors" (st/st-frame (cat "{\"a\":{\"dtype\":\"U8\",\"shape\":[10],\"data_offsets\":[0,10]},"
+                                                    "\"b\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") d16))
+      (list "unreferenced trailing data" (st/st-frame (hdr1 "U8" "[8]" "0" "8") d16))
+      (list "offset beyond data" (st/st-frame (hdr1 "U8" "[32]" "0" "32") d16))
+      (list "end before begin" (st/st-frame (hdr1 "U8" "[0]" "16" "0") d16))
+      (list "shape/bytes mismatch" (st/st-frame (hdr1 "F32" "[5]" "0" "16") d16))
+      (list "shape product overflow" (st/st-frame (hdr1 "U8" "[4294967296,4294967296,16]" "0" "16") d16))
+      (list "byte size overflow" (st/st-frame (hdr1 "F64" "[2305843009213693952,8]" "0" "16") d16))
+      (list "offset integer overflow" (st/st-frame (hdr1 "U8" "[16]" "0" "18446744073709551616") d16))
+      (list "negative dim" (st/st-frame (hdr1 "U8" "[-16]" "0" "16") d16))
+      (list "fractional dim" (st/st-frame (hdr1 "U8" "[16.0]" "0" "16") d16))
+      (list "exponent offset" (st/st-frame (hdr1 "U8" "[16]" "0" "1.6e1") d16))
+      (list "leading zero" (st/st-frame (hdr1 "U8" "[016]" "0" "16") d16))
+      (list "rank 9" (st/st-frame (hdr1 "U8" "[1,1,1,1,1,1,1,1,16]" "0" "16") d16))
+      (list "unknown dtype" (st/st-frame (hdr1 "Q4" "[16]" "0" "16") d16))
+      (list "unknown key" (st/st-frame "{\"t\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16],\"x\":1}}" d16))
+      (list "missing data_offsets" (st/st-frame "{\"t\":{\"dtype\":\"U8\",\"shape\":[16]}}" d16))
+      (list "duplicate dtype key" (st/st-frame "{\"t\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}" d16))
+      (list "three offsets" (st/st-frame "{\"t\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,8,16]}}" d16))
+      (list "invalid UTF-8 name" (st/st-frame (cat "{\"" (bytes-byte 255) "\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}") d16))
+      (list "overlong UTF-8" (st/st-frame (cat "{\"" (bytes-byte 192) (bytes-byte 175) "\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}") d16))
+      (list "unpaired surrogate" (st/st-frame "{\"\\ud800\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}" d16))
+      (list "NUL escape in name" (st/st-frame "{\"a\\u0000b\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}" d16))
+      (list "raw control char" (st/st-frame (cat "{\"a" (bytes-byte 10) "\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}") d16))
+      (list "bad escape" (st/st-frame "{\"a\\q\":{\"dtype\":\"U8\",\"shape\":[16],\"data_offsets\":[0,16]}}" d16))
+      (list "metadata non-string" (st/st-frame "{\"__metadata__\":{\"k\":1}}" ""))
+      (list "metadata nested" (st/st-frame "{\"__metadata__\":{\"k\":{\"x\":\"y\"}}}" ""))
+      (list "duplicate metadata" (st/st-frame "{\"__metadata__\":{},\"__metadata__\":{}}" ""))
+      (list "tensor not object" (st/st-frame "{\"t\":[1,2]}" ""))
+      (list "unterminated string" (st/st-frame "{\"abc" "")))))
+
+;; Writes each malformed image and expects SAFETENSORS_OPEN to fail cleanly (daemon still answers PING).
+(def check-malformed! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((cases (bad-files))
+         (res (lmap (lambda (c)
+                      (let* ((p (cat dir "/bad.safetensors"))
+                             (_w (write-file p (nth 1 c)))
+                             (r (st/st-open! sess p))
+                             (code (err-code r)))
+                        (if (or (equal code "ERR_INVALID_ARG") (equal code "ERR_IO"))
+                          t
+                          (progn (print (cat "  malformed case accepted or wrong code: " (nth 0 c) " -> " (format-sexp r))) nil))))
+                    cases))
+         (fifo (x! sess (cat "SAFETENSORS_OPEN " (st/st-pct-encode dir))))
+         (missing (st/st-open! sess (cat dir "/does-not-exist.safetensors"))))
+    (check! (cat "safetensors: " (str (length cases)) " malformed headers rejected (" (str (count-true res 0)) " ok)")
+            (all-true res))
+    (check! "safetensors: directory and missing paths rejected"
+            (and (eq (car fifo) 'err) (eq (car missing) 'err)))
+    (check! "safetensors: daemon healthy after hostile headers" (eq (car (rt/rt-ping sess)) 'ok))))
+
+;; Truncates a file after OPEN and expects LOAD to fail with ERR_IO instead of SIGBUS.
+(def check-truncation! (sess dir) (!io !fs !fs-ro !net !exec !try)
+  (let* ((p (cat dir "/trunc.safetensors"))
+         (big (byte-seq 65536 7 nil))
+         (_w (must "trunc write" (st/st-write-raw! p (list (list "x" "U8" (list 65536) big)))))
+         (fid (car (must "trunc open" (st/st-open! sess p))))
+         (_t (sh/exec-in-dir "/" nil (list "/usr/bin/truncate" "-s" "100" p) ""))
+         (r (st/st-load! sess fid "x" "raw")))
+    (must "trunc close" (st/st-close! sess fid))
+    (check! "safetensors: truncated-after-open file fails with ERR_IO (no SIGBUS)" (equal (err-code r) "ERR_IO"))
+    (check! "safetensors: daemon healthy after truncation" (eq (car (rt/rt-ping sess)) 'ok))))
+
+;; Keeps Safetensors copies out of read-only TBE mappings, even when the dtype and length fit.
+(def- check-mmap-isolation! ((sess rt/RtSession) (dir str) (fixture str)) (!io !fs !fs-ro !net !try)
+  (let* ((path (cat dir "/features.bin"))
+         (_w (sh/write-atomic path (cat (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)) 384))
+         (h (must "map TBE features read-only" (rt/rt-tbe-mmap-open sess path "f32" 3 nil)))
+         (fid (car (must "open sample" (st/st-open! sess fixture))))
+         (wid (must "start writer" (st/st-save-begin! sess (cat dir "/mmap.safetensors"))))
+         (load (st/st-load-into! sess fid "f32" h 0))
+         (save (st/st-save-add! sess wid "features" nil h)))
+    (check! "safetensors: LOAD_INTO and SAVE_ADD reject TBE mmap handles"
+            (and (equal (err-code load) "ERR_INVALID_ARG") (equal (err-code save) "ERR_INVALID_ARG")
+                 (eq (car (rt/rt-ping sess)) 'ok)))
+    (must "abort writer" (st/st-save-abort! sess wid))
+    (must "close sample" (st/st-close! sess fid))
+    (must "free TBE mmap" (rt/rt-free sess h))))
+
+;; GPU save -> load bit-exact round trip for bf16 / f32 / i32 slots and writer validation.
+(def check-gpu-roundtrip! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((a (alloc! sess "bf16" 300000)) (b (alloc! sess "f32" 1234)) (c (must "i32" (rt/rt-upload-i32 sess (i32v (range -50 50)))))
+         (_r1 (x!! sess (cat "L3_RANDN " (str a) " 5 1 0 1.5")))
+         (_r2 (x!! sess (cat "L3_RANDN " (str b) " 5 2 3 0.25")))
+         (p (cat dir "/gpu.safetensors"))
+         (total (must "save" (st/st-save! sess p (list (list "w/a" (list 600 500) a) (list "b" nil b) (list "c" (list 10 10) c)))))
+         (fid (car (must "open saved" (st/st-open! sess p))))
+         (ha (must "load a" (st/st-load! sess fid "w/a" "raw")))
+         (hb (must "load b" (st/st-load! sess fid "b" "raw")))
+         (hc (must "load c" (st/st-load! sess fid "c" "raw")))
+         (hf (must "load a f32" (st/st-load! sess fid "w/a" "f32")))
+         (hb16 (must "load b bf16" (st/st-load! sess fid "b" "bf16")))
+         (eq-a (equal (must "da" (rt/rt-download-bytes sess a)) (must "dha" (rt/rt-download-bytes sess ha))))
+         (eq-b (equal (must "db" (rt/rt-download-bytes sess b)) (must "dhb" (rt/rt-download-bytes sess hb))))
+         (eq-c (equal (must "dc" (rt/rt-download-bytes sess c)) (must "dhc" (rt/rt-download-bytes sess hc))))
+         (va (must "va" (rt/rt-download-bf16 sess a))) (vf (must "vf" (rt/rt-download-f32 sess hf)))
+         (conv-a (f32-eq va vf 0 300000))
+         (vb (must "vb" (rt/rt-download-f32 sess b))) (vb16 (must "vb16" (rt/rt-download-bf16 sess hb16)))
+         (conv-b (bf16-rne-ok vb vb16 0 1234))
+         (info (must "info a" (st/st-info! sess fid "w/a")))
+         (into (alloc! sess "i32" 150))
+         (_init (x!! sess (jn (list "XFORM_ZERO" into 150))))
+         (r-into (st/st-load-into! sess fid "c" into 50))
+         (r-oob (st/st-load-into! sess fid "c" into 51))
+         (v-into (must "dl into" (rt/rt-download-i32 sess into)))
+         (w-dup (let* ((wid (must "wb" (st/st-save-begin! sess (cat dir "/dup.safetensors"))))
+                       (_a (must "wa" (st/st-save-add! sess wid "x" nil b)))
+                       (r (st/st-save-add! sess wid "x" nil c)))
+                  (st/st-save-abort! sess wid)
+                  r))
+         (w-shape (st/st-save! sess (cat dir "/shape.safetensors") (list (list "x" (list 7 7) b))))
+         (w-stale (st/st-save! sess (cat dir "/stale.safetensors") (list (list "x" nil 999999)))))
+    (must "close saved" (st/st-close! sess fid))
+    (l3/l3-free-all! sess (list a b c ha hb hc hf hb16 into))
+    (check! (cat "safetensors: GPU save -> mmap load bit-exact (bf16 300k, f32, i32; " (str total) " bytes)")
+            (and eq-a eq-b eq-c (equal (nth 2 info) (list 600 500))))
+    (check! "safetensors: LOAD bf16 -> f32 exact and f32 -> bf16 round-to-nearest-even" (and conv-a conv-b))
+    (check! "safetensors: LOAD_INTO honours element offsets and rejects overflow"
+            (and (eq (car r-into) 'ok) (eq (car r-oob) 'err) (fx= (i32-vec-ref v-into 50) -50) (fx= (i32-vec-ref v-into 149) 49)))
+    (check! "safetensors: writer rejects duplicate names, wrong shapes and stale handles"
+            (and (eq (car w-dup) 'err) (eq (car w-shape) 'err) (eq (car w-stale) 'err)))))
+
+;; i32-vec from a list.
+(def i32v (xs)
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0))) (fill-i32 xs v 0)))
+;; Writes xs into the mutable i32-vec v from index i.
+(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Element-wise equality of two f32-vecs over [i, n).
+(def f32-eq (a b i n)
+  (cond ((fx>= i n) t) ((not (f64= (f32-vec-ref a i) (f32-vec-ref b i))) nil) (t (f32-eq a b (fx+ i 1) n))))
+
+;; bf16 values equal the host round-to-nearest-even of the f32 sources.
+(def bf16-rne-ok (src got i n)
+  (cond ((fx>= i n) t)
+        ((not (fx= (bc/bf16-to-bits (f32-vec-ref src i)) (bc/bf16-to-bits (f32-vec-ref got i)))) nil)
+        (t (bf16-rne-ok src got (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; B. kernels
+;; ---------------------------------------------------------------------------
+
+;; INT4 code of row n, column k from row-major u32 codes (low nibble first).
+(def code-at (codes kw n k)
+  (let ((b (byte codes (fx+ (fx* (fx+ (fx* n kw) (fx/ k 8)) 4) (fx/ (fxmod k 8) 2)))))
+    (if (fx= (fxmod k 2) 0) (fxand b 15) (fxshr b 4))))
+
+;; f64 dot product of x row m with dequantized weight row n.
+(def dot-ref (x codes sc m n kd kw k acc)
+  (if (fx>= k kd)
+    acc
+    (dot-ref x codes sc m n kd kw (fx+ k 1)
+             (f64+ acc (f64* (f32-vec-ref x (fx+ (fx* m kd) k))
+                             (f64* (f64 (fx- (code-at codes kw n k) 8)) (f32-vec-ref sc (fx+ (fx* n (fx/ kd 128)) (fx/ k 128)))))))))
+
+;; Max abs / relative error of out against the f64 reference (+ optional bf16 residual).
+(def gemm-err (x codes sc res out md nd kd i maxa maxr)
+  (if (fx>= i (fx* md nd))
+    (list maxa maxr)
+    (let* ((m (fx/ i nd)) (n (fxmod i nd))
+           (ref (f64+ (dot-ref x codes sc m n kd (fx/ kd 8) 0 0.0) (if (null res) 0.0 (f32-vec-ref res i))))
+           (e (num/f64-abs (f64- (f32-vec-ref out i) ref)))
+           (r (f64/ e (f64+ (num/f64-abs ref) 0.001))))
+      (gemm-err x codes sc res out md nd kd (fx+ i 1) (if (f64> e maxa) e maxa) (if (f64> r maxr) r maxr)))))
+
+;; Round half to even of an f64.
+(def rint (x)
+  (let* ((r (num/f64-floor x)) (d (f64- x r)))
+    (cond ((f64> d 0.5) (f64+ r 1.0))
+          ((f64< d 0.5) r)
+          ((f64= (f64- r (f64* 2.0 (num/f64-floor (f64/ r 2.0)))) 0.0) r)
+          (t (f64+ r 1.0)))))
+
+;; Max |w| over the 128-element group starting at index i.
+(def group-amax (w i n acc)
+  (if (fx<= n 0) acc (group-amax w (fx+ i 1) (fx- n 1) (let ((a (num/f64-abs (f32-vec-ref w i)))) (if (f64> a acc) a acc)))))
+
+;; Host quantizer: every scale equals f32(amax / 7) and every code equals clamp(rint(f32(w / s)), -8, 7) + 8.
+(def quant-host-ok (w codes sc nd kd i) !io
+  (if (fx>= i (fx* nd kd))
+    t
+    (let* ((n (fx/ i kd))
+           (k (fxmod i kd))
+           (s (f32-vec-ref sc (fx+ (fx* n (fx/ kd 128)) (fx/ k 128))))
+           (sref (num/f32-round (f64/ (group-amax w (fx- i (fxmod k 128)) 128 0.0) 7.0)))
+           (q (fx- (code-at codes (fx/ kd 8) n k) 8))
+           (qf (if (f64> s 0.0) (rint (num/f32-round (f64/ (f32-vec-ref w i) s))) 0.0))
+           (qref
+             (int
+               (cond
+                 ((f64< qf -8.0) -8.0)
+                 ((f64> qf 7.0) 7.0)
+                 (t qf)))))
+      (if (or (not (f64= s sref)) (not (fx= q qref)))
+        (progn (print (cat "  quant mismatch n=" (str n) " k=" (str k) " w=" (str (f32-vec-ref w i)) " q=" (str q)
+                           " ref=" (str qref) " s=" (str s) " sref=" (str sref))) nil)
+        (quant-host-ok w codes sc nd kd (fx+ i 1))))))
+
+;; Runs one W4 GEMM configuration through L3_W4_GEMM (and, when M <= 8, W4T_GEMV on both the loader-packed weights
+;; and weights repacked from the same codes via W4T_PACK) against the host reference.
+(def gemm-case! (sess dir md nd kd splits with-res inplace) (!io !fs !fs-ro !net !try)
+  (let* ((w (alloc! sess "bf16" (fx* nd kd)))
+         (_rw (x!! sess (cat "L3_RANDN " (str w) " 77 " (str (fx+ nd kd)) " 0 0.05")))
+         (p (sh/path-join dir "w4case.safetensors"))
+         (_s (must "save w" (st/st-save! sess p (list (list "w" (list nd kd) w)))))
+         (fid (car (must "open w" (st/st-open! sess p))))
+         (pk (alloc! sess "u32" (fx* 256 (fx* (fx/ (fx+ nd 15) 16) (fx/ kd 128)))))
+         (sc (alloc! sess "f32" (fx* nd (fx/ kd 128))))
+         (cd (alloc! sess "u32" (fx* nd (fx/ kd 8))))
+         (_q (must "quantize" (st/st-load-quant-w4! sess fid pk sc cd 128 (list "w"))))
+         (x (alloc! sess "bf16" (fx* md kd)))
+         (_rx (x!! sess (cat "L3_RANDN " (str x) " 78 " (str md) " 0 1.0")))
+         (res (if with-res (alloc! sess "bf16" (fx* md nd)) 0))
+         (_rr (if with-res (x!! sess (cat "L3_RANDN " (str res) " 79 1 0 2.0")) nil))
+         (res-copy (if with-res (must "res copy" (rt/rt-download-bf16 sess res)) nil))
+         (o32 (alloc! sess "f32" (fx* md nd)))
+         (o16 (if inplace res (alloc! sess "bf16" (fx* md nd))))
+         (ws (alloc! sess "f32" (fx* 16 (fx* md nd))))
+         (sem (alloc! sess "i32" 4096))
+         (_z (x!! sess (cat "XFORM_ZERO " (str sem) " 4096")))
+         (_g1 (x!! sess (jn (list "L3_W4_GEMM" x pk sc res o32 ws sem md nd kd splits))))
+         (_g2 (x!! sess (jn (list "L3_W4_GEMM" x pk sc res o16 ws sem md nd kd splits))))
+         (xv (must "dx" (rt/rt-download-bf16 sess x)))
+         (codes (must "dcodes" (rt/rt-download-bytes sess cd)))
+         (scv (must "dsc" (rt/rt-download-f32 sess sc)))
+         (wv (must "dw" (rt/rt-download-bf16 sess w)))
+         (e32 (gemm-err xv codes scv res-copy (must "d32" (rt/rt-download-f32 sess o32)) md nd kd 0 0.0 0.0))
+         (e16 (gemm-err xv codes scv res-copy (must "d16" (rt/rt-download-bf16 sess o16)) md nd kd 0 0.0 0.0))
+         (qok (quant-host-ok wv codes scv nd kd 0))
+         (w4t-ok (if (and (fx<= md 8) (not with-res))
+                   (let* ((ow (alloc! sess "bf16" (fx* md nd)))
+                          (_w (x!! sess (jn (list "W4T_GEMV" x pk sc 0 0 0 ow md nd kd 128))))
+                          (e (gemm-err xv codes scv nil (must "dw4t" (rt/rt-download-bf16 sess ow)) md nd kd 0 0.0 0.0))
+                          (pf (alloc! sess "u32" (fx* 256 (fx* (fx/ (fx+ nd 15) 16) (fx/ kd 128)))))
+                          (_p (x!! sess (jn (list "W4T_PACK" cd pf nd kd))))
+                          (_w2 (x!! sess (jn (list "W4T_GEMV" x pf sc 0 0 0 ow md nd kd 128))))
+                          (e2 (gemm-err xv codes scv nil (must "dw4t2" (rt/rt-download-bf16 sess ow)) md nd kd 0 0.0 0.0)))
+                     (l3/l3-free-all! sess (list ow pf))
+                     (if (and (f64< (nth 1 e) 0.0040) (f64< (nth 1 e2) 0.0040))
+                       t
+                       (progn (print (cat "  W4T_GEMV rel err " (str (nth 1 e)) ", W4T_PACK+GEMV rel err " (str (nth 1 e2)))) nil)))
+                   t)))
+    (if qok nil (print "  quantizer host check failed"))
+    (must "close w" (st/st-close! sess fid))
+    (l3/l3-free-all! sess (list w pk sc cd x o32 ws sem))
+    (if inplace nil (rt/rt-free sess o16))
+    (if with-res (rt/rt-free sess res) nil)
+    (check! (cat "kernels: L3_W4_GEMM M=" (str md) " N=" (str nd) " K=" (str kd) " splits=" (str splits)
+                 (if with-res (if inplace " residual(in-place)" " residual") "")
+                 " f32 rel=" (str (nth 1 e32)) " bf16 rel=" (str (nth 1 e16)))
+            (and qok (f64< (nth 1 e32) 0.0002) (f64< (nth 1 e16) 0.0040) w4t-ok))))
+
+;; Dequantized bf16 weights equal bf16((q-8)*s) computed on the host.
+(def check-dequant! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((nd 64) (kd 256)
+         (w (alloc! sess "bf16" (fx* nd kd)))
+         (_r (x!! sess (cat "L3_RANDN " (str w) " 91 0 0 0.3")))
+         (p (sh/path-join dir "dq.safetensors"))
+         (_s (must "save" (st/st-save! sess p (list (list "w" (list nd kd) w)))))
+         (fid (car (must "open" (st/st-open! sess p))))
+         (pk (alloc! sess "u32" (fx* 256 (fx* (fx/ (fx+ nd 15) 16) (fx/ kd 128)))))
+         (sc (alloc! sess "f32" (fx* nd (fx/ kd 128))))
+         (cd (alloc! sess "u32" (fx* nd (fx/ kd 8))))
+         (_q (must "quant" (st/st-load-quant-w4! sess fid pk sc cd 128 (list "w"))))
+         (dq (alloc! sess "bf16" (fx* nd kd)))
+         (_d (x!! sess (jn (list "L3_W4_DEQUANT" pk sc dq nd kd))))
+         (codes (must "dc" (rt/rt-download-bytes sess cd)))
+         (scv (must "ds" (rt/rt-download-f32 sess sc)))
+         (dv (must "dd" (rt/rt-download-bf16 sess dq)))
+         (ok (dq-ok codes scv dv nd kd 0)))
+    (must "close" (st/st-close! sess fid))
+    (l3/l3-free-all! sess (list w pk sc cd dq))
+    (check! "kernels: L3_W4_DEQUANT == host bf16((q-8)*scale) for every element" ok)))
+
+;; Every dequantized element matches the host rounding.
+(def dq-ok (codes sc dv nd kd i)
+  (if (fx>= i (fx* nd kd))
+    t
+    (let* ((n (fx/ i kd)) (k (fxmod i kd))
+           (ref (f64* (f64 (fx- (code-at codes (fx/ kd 8) n k) 8)) (f32-vec-ref sc (fx+ (fx* n (fx/ kd 128)) (fx/ k 128))))))
+      (if (fx= (bc/bf16-to-bits (f32-vec-ref dv i)) (bc/bf16-to-bits ref)) (dq-ok codes sc dv nd kd (fx+ i 1)) nil))))
+
+;; ---------------------------------------------------------------------------
+;; C. end-to-end parity vs PyTorch
+;; ---------------------------------------------------------------------------
+
+;; Deterministic prompt of n token ids.
+(def prompt (n seed)
+  (lmap (lambda (i) (fxmod (fx+ (fx* (fx+ i 1) 7919) (fx* seed 104729)) 128000)) (range 0 n)))
+
+;; Copies row b of the engine logits [B, V] into slot dst at row r (f32 -> f32 cast copy).
+(def copy-row! (sess logits b dst r v) (!io !net !try)
+  (x!! sess (cat "XFORM_CAST " (str logits) "+" (str (fx* b v)) " " (str dst) "+" (str (fx* r v)) " " (str v))))
+
+;; Runs the parity cases on one engine: admits prompts into slots 0.., steps n-1 times recording logits
+;; rows, returns per case (prompt tokens logits-slot).
+(def run-parity-cases! (sess eng prompts n v) (!io !fs !fs-ro !net !try)
+  (let* ((nc (length prompts))
+         (logs (lmap (lambda (_c) (alloc! sess "f32" (fx* n v))) prompts))
+         (adm (admit-cases! sess eng (l3/l3-sched-init eng) prompts 0 (fx- n 1) logs v nil))
+         (firsts (car adm))
+         (steps (step-record! sess eng (fx- n 1) logs nc v 1 nil)))
+    (lmap (lambda (i) (list (nth i prompts) (cons (nth i firsts) (lmap (lambda (st) (nth i st)) steps)) (nth i logs)))
+          (range 0 nc))))
+
+;; Admits every prompt (keeping prefill logits in row 0 of its logits slot); returns (firsts . state).
+(def admit-cases! (sess eng state prompts slot max-new logs v acc) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    (cons (reverse acc) state)
+    (let* ((r (l3/l3-admit-logits! sess eng state slot (car prompts) (fx+ max-new 1)))
+           (lh (nth 1 r)))
+      (copy-row! sess lh 0 (car logs) 0 v)
+      (rt/rt-free sess lh)
+      (admit-cases! sess eng (nth 2 r) (cdr prompts) (fx+ slot 1) max-new (cdr logs) v (cons (nth 0 r) acc)))))
+
+;; Steps the graph n times, copying each case's logits row; returns token lists per step.
+(def step-record! (sess eng n logs nc v row acc) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((toks (l3/l3-decode-step! sess eng)))
+      (lmap (lambda (i) (copy-row! sess (l3/l3engine-logits eng) i (nth i logs) row v)) (range 0 nc))
+      (step-record! sess eng (fx- n 1) logs nc v (fx+ row 1) (cons toks acc)))))
+
+;; Adds case tensors to a writer.
+(def add-cases! (sess wid cases base mode n v) (!io !fs !net !try)
+  (lmap (lambda (i)
+          (let* ((c (nth i cases)) (tag (cat "c" (str (fx+ base i))))
+                 (hp (must "up prompt" (rt/rt-upload-i32 sess (i32v (nth 0 c)))))
+                 (ht (must "up toks" (rt/rt-upload-i32 sess (i32v (nth 1 c)))))
+                 (hm (must "up mode" (rt/rt-upload-f32 sess (f32v mode)))))
+            (must "add" (st/st-save-add! sess wid (cat tag ".prompt") nil hp))
+            (must "add" (st/st-save-add! sess wid (cat tag ".tokens") nil ht))
+            (must "add" (st/st-save-add! sess wid (cat tag ".logits") (list n v) (nth 2 c)))
+            (must "add" (st/st-save-add! sess wid (cat tag ".mode") nil hm))
+            (list hp ht hm)))
+        (range 0 (length cases))))
+
+;; f32-vec from f64 list.
+(def f32v (xs)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0))) (fill-f32 xs v 0)))
+;; Writes xs into the mutable f32-vec v from index i.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Flattens a list of lists.
+(def flatten (xs acc)
+  (if (null xs) (reverse acc) (flatten (cdr xs) (append (reverse (car xs)) acc))))
+
+;; Extracts a JSON number field "key": value from text (nil when absent).
+(def json-num (txt key)
+  (let ((i (s/index-of txt (cat "\"" key "\": "))))
+    (if (fx< i 0)
+      nil
+      (let* ((st0 (fx+ i (fx+ (len key) 4)))
+             (rest (sub txt st0 (len txt)))
+             (e1 (s/index-of rest ","))
+             (e2 (s/index-of rest "}"))
+             (e (if (and (fx>= e1 0) (or (fx< e2 0) (fx< e1 e2))) e1 e2)))
+        (sub rest 0 (if (fx< e 0) (len rest) e))))))
+
+;; All occurrences of "key": value in txt as strings.
+(def json-all (txt key acc)
+  (let ((i (s/index-of txt (cat "\"" key "\": "))))
+    (if (fx< i 0)
+      (reverse acc)
+      (let ((v (json-num txt key)))
+        (json-all (sub txt (fx+ i 3) (len txt)) key (cons v acc))))))
+
+;; Parses a decimal or scientific number string as f64 (nil on failure).
+;; Strict decimal / scientific notation parser ([-]digits[.digits][e[+-]digits]) returning f64 or nil.
+(def parse-f64 (x)
+  (if (null x)
+    nil
+    (let* ((t0 (s/trim x))
+           (n (len t0))
+           (neg (and (fx> n 0) (fx= (byte t0 0) 45)))
+           (i0 (if neg 1 0))
+           (ip (scan-digits t0 i0 n 0.0))
+           (i1 (car ip))
+           (fp (if (and (fx< i1 n) (fx= (byte t0 i1) 46)) (scan-frac t0 (fx+ i1 1) n 0.0 0.1) (cons i1 0.0)))
+           (i2 (car fp))
+           (ep (if (and (fx< i2 n) (or (fx= (byte t0 i2) 101) (fx= (byte t0 i2) 69))) (scan-exp t0 (fx+ i2 1) n) (cons i2 0)))
+           (v (f64* (f64+ (cdr ip) (cdr fp)) (pow10 (cdr ep)))))
+      (cond
+        ((or (fx= i1 i0) (not (fx= (car ep) n))) nil)
+        (neg (f64- 0.0 v))
+        (t v)))))
+;; Scans decimal digits from i: (end . value).
+(def scan-digits (t0 i n acc)
+  (if (and (fx< i n) (fx>= (byte t0 i) 48) (fx<= (byte t0 i) 57))
+    (scan-digits t0 (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- (byte t0 i) 48))))
+    (cons i acc)))
+;; Scans fraction digits from i: (end . value).
+(def scan-frac (t0 i n acc scale)
+  (if (and (fx< i n) (fx>= (byte t0 i) 48) (fx<= (byte t0 i) 57))
+    (scan-frac t0 (fx+ i 1) n (f64+ acc (f64* scale (f64 (fx- (byte t0 i) 48)))) (f64* scale 0.1))
+    (cons i acc)))
+;; Scans an exponent ([+-]digits) from i: (end . signed exponent).
+(def scan-exp (t0 i n)
+  (let* ((sg (cond ((and (fx< i n) (fx= (byte t0 i) 45)) -1) (t 1)))
+         (j (if (and (fx< i n) (or (fx= (byte t0 i) 45) (fx= (byte t0 i) 43))) (fx+ i 1) i))
+         (d (scan-digits t0 j n 0.0)))
+    (cons (car d) (fx* sg (int (cdr d))))))
+;; 10^e as f64.
+(def pow10 (e)
+  (cond ((fx= e 0) 1.0) ((fx> e 0) (f64* 10.0 (pow10 (fx- e 1)))) (t (f64/ (pow10 (fx+ e 1)) 10.0))))
+
+;; Largest number of a list (nil when empty or any element failed to parse).
+(def max-or-nil (xs)
+  (cond
+    ((null xs) nil)
+    ((null (car xs)) nil)
+    ((null (cdr xs)) (car xs))
+    (t
+     (let ((m (max-or-nil (cdr xs))))
+       (cond
+         ((null m) nil)
+         ((f64> (car xs) m) (car xs))
+         (t m))))))
+
+;; Cosine similarity between slice [off, off+n) of two f32-vecs (for quantized KV-cache logit fidelity checks).
+(def f32-cosine-slice ((a f32-vec) (b f32-vec) (off i64) (n i64)) -> f64
+  (f32-cosine-go a b off n 0 0.0 0.0 0.0))
+;; Tail-recursive dot/norm accumulator for f32-cosine-slice.
+(def f32-cosine-go ((a f32-vec) (b f32-vec) (off i64) (n i64) (i i64) (dot f64) (na f64) (nb f64)) -> f64
+  (if (fx>= i n)
+    (if (or (not (f64> na 0.0)) (not (f64> nb 0.0))) 0.0 (f64/ dot (f64sqrt (f64* na nb))))
+    (let ((va (f32-vec-ref a (fx+ off i))) (vb (f32-vec-ref b (fx+ off i))))
+      (f32-cosine-go a b off n (fx+ i 1) (f64+ dot (f64* va vb)) (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
+
+;; Max absolute difference between slice [off, off+n) of two f32-vecs.
+(def f32-max-abs-slice ((a f32-vec) (b f32-vec) (off i64) (n i64)) -> f64
+  (f32-max-abs-go a b off n 0 0.0))
+;; Tail-recursive max-abs-diff accumulator.
+(def f32-max-abs-go ((a f32-vec) (b f32-vec) (off i64) (n i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((d (num/f64-abs (f64- (f32-vec-ref a (fx+ off i)) (f32-vec-ref b (fx+ off i))))))
+      (f32-max-abs-go a b off n (fx+ i 1) (if (f64> d acc) d acc)))))
+
+;; Verifies W3-C4 INT8 & FP8 KV-cache integration inside full Llama-3 serving engines:
+;;   - ~2x KV VRAM compression (bf16 / quantized > 1.95x)
+;;   - captured CUDA Graph replay == eager decode (exact greedy ids and logits across all 12 steps)
+;;   - continuous batching (staggered admission/release) == solo streams
+;;   - high step-1 decode logit fidelity vs BF16 KV cache (INT8 cos > 0.999, FP8 cos > 0.995)
+;;   - invalid kv-dtype rejected cleanly with zero leaks.
+(def kv-quant-engine-checks! (sess md bf16-cases prompts n v) (!io !fs !fs-ro !net !try)
+  (let* ((eng-bf (must "eng kv bf16" (l3/l3-engine-new-kv! sess md 4 256 (l3/l3-greedy) 'auto t 'bf16)))
+         (bf-kvb (l3/l3engine-kv-bytes eng-bf))
+         (_fbf (l3/l3-engine-free! sess eng-bf))
+         (bad-kv (l3/l3-engine-new-kv! sess md 4 256 (l3/l3-greedy) 'auto t 'fp4))
+         (bf-log0 (must "dl bf16 log0" (rt/rt-download-f32 sess (nth 2 (nth 0 bf16-cases))))))
+    (check! "e2e kv-quant: invalid kv-dtype ('fp4) cleanly rejected" (eq (car bad-kv) 'err))
+    (lmap (lambda (kdt)
+            (let* ((tag (str kdt))
+                   (eng-g (must (cat "eng kv " tag) (l3/l3-engine-new-kv! sess md 4 256 (l3/l3-greedy) 'auto t kdt)))
+                   (q-kvb (l3/l3engine-kv-bytes eng-g))
+                   (ratio (f64/ (f64 bf-kvb) (f64 q-kvb)))
+                   (gcases (run-parity-cases! sess eng-g prompts n v))
+                   (_fg (l3/l3-engine-free! sess eng-g))
+                   (eng-e (must (cat "eng kv eager " tag) (l3/l3-engine-new-kv! sess md 4 256 (l3/l3-greedy) 'auto nil kdt)))
+                   (ecases (run-parity-cases! sess eng-e prompts n v))
+                   (_fe (l3/l3-engine-free! sess eng-e))
+                   (gtoks (lmap (lambda (c) (nth 1 c)) gcases))
+                   (etoks (lmap (lambda (c) (nth 1 c)) ecases))
+                   (glog0 (must (cat "dl glog0 " tag) (rt/rt-download-f32 sess (nth 2 (nth 0 gcases)))))
+                   (elog0 (must (cat "dl elog0 " tag) (rt/rt-download-f32 sess (nth 2 (nth 0 ecases)))))
+                   (ge-diff (f32-max-abs-slice glog0 elog0 0 (f32-vec-len glog0)))
+                   ;; Compare decode step 1 (row 1, offset v..2v: same prefill token, reading quantized KV cache).
+                   (bf-cos (f32-cosine-slice bf-log0 glog0 v v))
+                   (bf-mad (f32-max-abs-slice bf-log0 glog0 v v))
+                   (cos-min (if (eq kdt 'int8) 0.999 0.995))
+                   (mad-max (if (eq kdt 'int8) 0.06 0.15))
+                   ;; Continuous batching staggered admission/release matches solo greedy streams.
+                   (eng-cb (must (cat "eng kv cb " tag) (l3/l3-engine-new-kv! sess md 4 256 (l3/l3-greedy) 'auto t kdt)))
+                   (reqs (list (list 20 (nth 0 prompts) n) (list 21 (prompt 44 19) 5) (list 22 (nth 1 prompts) n)
+                               (list 23 (prompt 11 23) 3) (list 24 (nth 2 prompts) n)))
+                   (outs (must (cat "gen kv cb " tag) (l3/l3-generate! sess eng-cb reqs -1)))
+                   (find (lambda (id) (cdr (car (filter-id outs id))))))
+              (l3/l3-engine-free! sess eng-cb)
+              (l3/l3-free-all! sess (lmap (lambda (c) (nth 2 c)) (append gcases ecases)))
+              (check! (cat "e2e kv-quant (" tag "): KV VRAM ratio " (s/fmt-f64-2 ratio) "x > 1.95x")
+                      (f64> ratio 1.95))
+              (check! (cat "e2e kv-quant (" tag "): CUDA Graph == eager decode (ids exact, logits diff=" (str ge-diff) ")")
+                      (and (equal gtoks etoks) (f64< ge-diff 0.00001)))
+              (check! (cat "e2e kv-quant (" tag "): decode step-1 logits vs BF16 KV cosine=" (str bf-cos) " max_abs_diff=" (str bf-mad))
+                      (and (f64> bf-cos cos-min) (f64< bf-mad mad-max)))
+              (check! (cat "e2e kv-quant (" tag "): continuous batching == solo greedy streams")
+                      (and (fx= (length outs) 5) (equal (funcall find 20) (nth 0 gtoks))
+                           (equal (funcall find 22) (nth 1 gtoks)) (equal (funcall find 24) (nth 2 gtoks))))))
+          (list 'int8 'fp8))))
+
+;; Engine-consistency checks beyond the reference: multi-prompt prefill, stop tokens and penalty history.
+(def extra-engine-checks! (sess md gtoks prompts v) (!io !fs !fs-ro !net !exec !try)
+  (let* ((p3 (list (prompt 40 11) (prompt 40 12) (prompt 40 13)))
+         (eng (must "engine bp" (l3/l3-engine-new! sess md 4 256 (l3/l3-greedy) 'auto t)))
+         (st0 (l3/l3-sched-init eng))
+         (al (must "alloc" (pa-alloc3 (nth 0 st0))))
+         (batch (l3/l3-prefill! sess eng p3 al t))
+         (solo (lmap (lambda (i) (car (l3/l3-prefill! sess eng (list (nth i p3)) (list (nth i al)) nil))) (range 0 3)))
+         (blog (must "dl batch logits" (rt/rt-download-f32 sess (cdr batch))))
+         (_f (rt/rt-free sess (cdr batch)))
+         (stop-tok (nth 2 (nth 0 gtoks)))
+         (outs (must "stop gen" (l3/l3-generate! sess eng (list (list 1 (nth 0 prompts) 12)) stop-tok))))
+    (l3/l3-engine-free! sess eng)
+    (check! "e2e: 3-prompt batched prefill == 3 solo prefills (first ids)"
+            (and (equal (car batch) (flatten solo nil)) (fx= (f32-vec-len blog) (fx* 3 v))))
+    (check! "e2e: stop token ends a request at its first occurrence"
+            (equal (cdr (car outs)) (sub-list (nth 0 gtoks) 0 3)))
+    ;; Penalty history is reset per request: two identical requests through one slot give identical streams.
+    (let* ((sp (l3/make-l3sampling 0.0 0 1.0 0 1.3 0.2 0.1))
+           (pe (must "engine pen" (l3/l3-engine-new! sess md 1 256 sp 'auto t)))
+           (r2 (must "pen gen" (l3/l3-generate! sess pe (list (list 1 (nth 1 prompts) 10) (list 2 (nth 1 prompts) 10)) -1)))
+           (pz (must "engine pen eager" (l3/l3-engine-new! sess md 1 256 sp 'auto nil)))
+           (r3 (must "pen gen eager" (l3/l3-generate! sess pz (list (list 3 (nth 1 prompts) 10)) -1))))
+      (l3/l3-engine-free! sess pe)
+      (l3/l3-engine-free! sess pz)
+      (check! "e2e: repetition/presence/frequency penalties: history reset per request, graph == eager"
+              (and (fx= (length r2) 2) (equal (cdr (nth 0 r2)) (cdr (nth 1 r2))) (equal (cdr (nth 0 r2)) (cdr (car r3)))
+                   (not (equal (cdr (nth 0 r2)) (nth 1 gtoks))))))))
+
+;; Three 3-block sequences from a free list: (ok . (b0 b1 b2)).
+(def pa-alloc3 (free)
+  (let* ((a (take-n free 3 nil)) (b (take-n (cdr a) 3 nil)) (c (take-n (cdr b) 3 nil)))
+    (cons 'ok (list (car a) (car b) (car c)))))
+;; Splits xs into its first n elements and the rest.
+(def take-n (xs n acc)
+  (if (fx<= n 0) (cons (reverse acc) xs) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; LM head init std of the parity model (M11_LM_STD overrides; logits scale linearly with it).
+(def lm-std () !exec
+  (let ((v (parse-f64 (sh/getenv "M11_LM_STD")))) (if (null v) 0.005 v)))
+
+;; Section C driver.
+(def section-c! (sess dir python require-gpu) (!io !fs !fs-ro !net !exec !try)
+  (let* ((cfg (l3/l3-config-scaled 2))
+         (v (l3/l3config-vocab cfg))
+         (ck (cat dir "/llama3_2l.safetensors"))
+         (w4p (cat dir "/llama3_2l_w4.safetensors"))
+         (ep (cat dir "/llama3_2l_engine.safetensors"))
+         (t0 (sys-time-ns))
+         (bytes (must "make checkpoint" (l3/l3-make-random-checkpoint! sess cfg ck 20261204 (lm-std))))
+         (t1 (sys-time-ns))
+         (_x (must "export w4" (l3/l3-export-w4-codes! sess cfg ck w4p)))
+         (md (must "load model" (l3/l3-load! sess cfg ck 'bf16)))
+         (st0 (must "stat" (st/st-stat! sess))))
+    (print (cat "  checkpoint " (str bytes) " bytes written in " (str (fx/ (fx- t1 t0) 1000000)) " ms; load+quantize "
+                (str (l3/l3model-load-ms md)) " ms; loader " (map-get-or st0 "load_gbps" "?") " GB/s"))
+    (check! (cat "e2e: 2-layer full-width Llama-3 checkpoint (" (str (l3/l3-param-count cfg)) " params) loaded and quantized")
+            (fx> bytes 1000000000))
+    (let* ((n 12)
+           (greedy-prompts (list (prompt 7 1) (prompt 33 2) (prompt 100 3)))
+           (eng (must "engine greedy" (l3/l3-engine-new! sess md 4 256 (l3/l3-greedy) 'auto t)))
+           (gcases (run-parity-cases! sess eng greedy-prompts n v))
+           (_f (l3/l3-engine-free! sess eng))
+           ;; 'auto runs L3_W4_GEMM at every M (as 'l3 does), so the cross-path engine is the explicit 'w4t mode
+           ;; (W4T_GEMV on the same L3-layout weights).
+           (eng-w4t (must "engine w4t gemv" (l3/l3-engine-new! sess md 4 256 (l3/l3-greedy) 'w4t t)))
+           (w4tcases (run-parity-cases! sess eng-w4t greedy-prompts n v))
+           (_f2 (l3/l3-engine-free! sess eng-w4t))
+           (eng-eager (must "engine eager" (l3/l3-engine-new! sess md 4 256 (l3/l3-greedy) 'auto nil)))
+           (ecases (run-parity-cases! sess eng-eager greedy-prompts n v))
+           (_f3 (l3/l3-engine-free! sess eng-eager))
+           (sp (l3/make-l3sampling 0.15 40 0.9 1234 1.0 0.0 0.0))
+           (sampled-prompts (list (prompt 21 4) (prompt 64 5)))
+           (eng-s (must "engine sampled" (l3/l3-engine-new! sess md 4 256 sp 'auto t)))
+           (scases (run-parity-cases! sess eng-s sampled-prompts n v))
+           (_f4 (l3/l3-engine-free! sess eng-s))
+           (eng-s2 (must "engine sampled 2" (l3/l3-engine-new! sess md 4 256 sp 'auto t)))
+           (scases2 (run-parity-cases! sess eng-s2 sampled-prompts n v))
+           (_f5 (l3/l3-engine-free! sess eng-s2))
+           (wid (must "engine writer" (st/st-save-begin! sess ep)))
+           (h1 (add-cases! sess wid gcases 0 (list 0.0 0.0 1.0) n v))
+           (h2 (add-cases! sess wid w4tcases 3 (list 0.0 0.0 1.0) n v))
+           (h3 (add-cases! sess wid scases 6 (list 0.15 40.0 0.9) n v))
+           (_c (must "engine commit" (st/st-save-commit! sess wid)))
+           (gtoks (lmap (lambda (c) (nth 1 c)) gcases))
+           (wl3-same (equal gtoks (lmap (lambda (c) (nth 1 c)) w4tcases))))
+      (l3/l3-free-all! sess (flatten (append h1 (append h2 h3)) nil))
+      (check! "e2e: captured decode graph == eager decode (greedy ids)" (equal gtoks (lmap (lambda (c) (nth 1 c)) ecases)))
+      ;; Without the reference the two GEMM paths must agree exactly; with it, a divergence is admitted only at an
+      ;; exact reference tie (checked after the reference ran, below).
+      (if (null python) (check! "e2e: W4T_GEMV path == L3_W4_GEMM path (greedy ids)" wl3-same) nil)
+      (check! "e2e: seeded top-k/top-p sampling is deterministic across engines"
+              (equal (lmap (lambda (c) (nth 1 c)) scases) (lmap (lambda (c) (nth 1 c)) scases2)))
+      (kv-quant-engine-checks! sess md gcases greedy-prompts n v)
+      (l3/l3-free-all! sess (lmap (lambda (c) (nth 2 c)) (append gcases (append w4tcases (append ecases (append scases scases2))))))
+      ;; Continuous batching: 6 staggered requests through 4 slots reproduce the solo greedy streams.
+      (let* ((eng-cb (must "engine cb" (l3/l3-engine-new! sess md 4 256 (l3/l3-greedy) 'auto t)))
+             (reqs (list (list 10 (nth 0 greedy-prompts) 12) (list 11 (prompt 50 6) 5) (list 12 (nth 1 greedy-prompts) 12)
+                         (list 13 (prompt 9 7) 3) (list 14 (nth 2 greedy-prompts) 12) (list 15 (prompt 80 8) 7)))
+             (outs (must "generate" (l3/l3-generate! sess eng-cb reqs -1)))
+             (find (lambda (id) (cdr (car (filter-id outs id))))))
+        (l3/l3-engine-free! sess eng-cb)
+        (check! "e2e: continuous batching (6 requests / 4 slots, staggered admission) == solo greedy streams"
+                (and (fx= (length outs) 6) (equal (funcall find 10) (nth 0 gtoks)) (equal (funcall find 12) (nth 1 gtoks))
+                     (equal (funcall find 14) (nth 2 gtoks)) (fx= (length (funcall find 13)) 3)
+                     (fx= (length (funcall find 15)) 7))))
+      (extra-engine-checks! sess md gtoks greedy-prompts v)
+      (l3/l3-model-free! sess md)
+      ;; PyTorch reference.
+      (if (null python)
+        (if require-gpu
+          (error "FAILED: --require-gpu needs the PyTorch reference (set PYTHON3 to a python with torch)")
+          (print "[SKIP] e2e PyTorch parity: python with torch not found (set PYTHON3)"))
+        (let* ((res (sh/exec-in-dir "." nil (list python "tests/ml/m11_llama3_ref_pt.py" "--model" ck "--w4" w4p
+                                                  "--engine" ep "--config" "2,4096,32,8,128,14336,128256,500000.0,0.00001"
+                                                  "--cases" "8") ""))
+               (out (cat (at res 1) (at res 2)))
+               (li (s/index-of out "PARITY_JSON "))
+               (js (if (fx< li 0) "" (sub out li (len out)))))
+          (print (if (fx< li 0) out (cat "  " (sub js 0 (s/index-of js "\"cases\"")) "...")))
+          (check! "e2e: PyTorch reference ran" (and (fx= (at res 0) 0) (fx>= li 0)))
+          (let* ((mads0 (lmap (lambda (x) (parse-f64 x)) (json-all js "max_abs_diff" nil)))
+                 (mad (max-or-nil mads0))
+                 (qm (s/parse-int-strict (json-num js "quant_code_mismatch")))
+                 (sm (s/parse-int-strict (json-num js "quant_scale_mismatch")))
+                 (ns (lmap (lambda (x) (s/parse-int-strict x)) (json-all js "n" nil)))
+                 (am (lmap (lambda (x) (s/parse-int-strict x)) (json-all js "argmax_match" nil)))
+                 (inn (lmap (lambda (x) (s/parse-int-strict x)) (json-all js "in_nucleus" nil)))
+                 (mads (lmap (lambda (x) (parse-f64 x)) (json-all js "max_abs_diff" nil))))
+            (print (cat "  parity: per-case logits max_abs_diff " (format-sexp mads)))
+            (print (cat "  parity: greedy argmax matches " (format-sexp am) " of " (format-sexp ns)))
+            (check! (cat "e2e: GPU INT4 quantizer bit-identical to the torch quantizer (" (json-num js "quant_codes") " codes)")
+                    (and (fx= qm 0) (fx= sm 0)))
+            (check! (cat "e2e: logits max_abs_diff " (str mad) " < 2e-2 over 8 teacher-forced cases x 12 positions")
+                    (and (not (null mad)) (fx= (length ns) 8) (fx= (length mads0) 9) (f64< mad 0.02)))
+            (print (cat "  parity: W4T vs L3 greedy streams identical " (if wl3-same "yes" "no") ", diverging at a reference tie "
+                        (or (json-num js "cross_path_ties") "?") " of " (or (json-num js "cross_path_pairs") "?")))
+            (print (cat "  parity: greedy reference ties admitted (|logit gap| <= 2e-3) "
+                        (format-sexp (lmap (lambda (x) (s/parse-int-strict x)) (json-all js "argmax_ties" nil)))))
+            (check! "e2e: greedy token ids == the reference argmax, exact ties admitted (W4T and L3 GEMM paths)"
+                    (equal (sub-list am 0 6) (sub-list ns 0 6)))
+            (check! "e2e: W4T_GEMV path == L3_W4_GEMM path (greedy ids; diverging only at an exact reference tie)"
+                    (or wl3-same
+                        (let ((pairs (json-num js "cross_path_pairs")) (bad (json-num js "cross_path_bad")))
+                          (and pairs bad (fx= (s/parse-int-strict pairs) 3) (fx= (s/parse-int-strict bad) 0)))))
+            (check! "e2e: sampled ids lie inside the reference top-k/top-p nucleus"
+                    (equal (sub-list inn 6 8) (sub-list ns 6 8)))))))))
+
+;; Elements [a, b) of a list.
+(def sub-list (xs a b)
+  (sub-list-go xs 0 a b nil))
+;; Collects elements with index in [a, b) (helper of sub-list).
+(def sub-list-go (xs i a b acc)
+  (cond ((or (null xs) (fx>= i b)) (reverse acc))
+        ((fx>= i a) (sub-list-go (cdr xs) (fx+ i 1) a b (cons (car xs) acc)))
+        (t (sub-list-go (cdr xs) (fx+ i 1) a b acc))))
+
+;; Completed requests with the given id.
+(def filter-id (outs id)
+  (cond ((null outs) nil) ((fx= (car (car outs)) id) (cons (car outs) (filter-id (cdr outs) id))) (t (filter-id (cdr outs) id))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Finds a python interpreter with torch ($PYTHON3, then /tmp/torch_python).
+(def find-python () (!fs-ro !exec)
+  (let ((env (sh/getenv "PYTHON3")))
+    (cond ((and (stringp env) (fx> (len env) 0))
+           (if (s/contains env "/") (if (sh/exec-p env) env nil) (sh/which env)))
+          (t (sh/which "python3")))))
+
+;; True when the string list contains x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Reads an INFO field as an integer.
+(def info-int (sess key) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+    (if (null v) -1 (s/parse-int-strict v))))
+
+;; Runs CPU and CUDA serving checks using an explicit or source-keyed daemon.
+(def- run-tests! ((dir str) (require-gpu bool)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((override (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (rtbin (if (equal override "") (must "build daemon" (rt/rt-build-daemon "." nil)) override)))
+    ;; A (CPU daemon): parser and host loads work without CUDA.
+    (let* ((cpu (must "start cpu" (rt/rt-start rtbin "cpu")))
+           (p (cat dir "/sample.safetensors")))
+      (must "write sample" (st/st-write-raw! p (sample-entries)))
+      (check-roundtrip! cpu "cpu daemon" p)
+      (check-mmap-isolation! cpu dir p)
+      (check-malformed! cpu dir)
+      (rt/rt-stop cpu))
+    (let ((g (rt/rt-start rtbin "cuda")))
+      (if (eq (car g) 'err)
+        (if require-gpu (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr g))))
+            (print "[SKIP] m11 CUDA sections: no CUDA device"))
+        (let ((sess (cdr g)))
+          (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+          (must "prepare" (x! sess "L3_PREPARE"))
+          (check-roundtrip! sess "cuda daemon" (cat dir "/sample.safetensors"))
+          (check-truncation! sess dir)
+          (check-gpu-roundtrip! sess dir)
+          (gemm-case! sess dir 1 64 256 1 nil nil)
+          (gemm-case! sess dir 4 128 512 2 nil nil)
+          (gemm-case! sess dir 8 64 384 0 nil nil)
+          (gemm-case! sess dir 16 64 384 3 t nil)
+          (gemm-case! sess dir 37 192 256 0 t t)
+          (gemm-case! sess dir 64 128 1024 4 t nil)
+          (gemm-case! sess dir 64 72 512 1 nil nil)
+          (check-dequant! sess dir)
+          (section-c! sess dir (find-python) require-gpu)
+          (let* ((st1 (must "stat" (st/st-stat! sess))))
+            (check! "leaks: zero open safetensors mappings and writers"
+                    (and (equal (map-get-or st1 "open_files" "?") "0") (equal (map-get-or st1 "open_writers" "?") "0")))
+            (check! "leaks: zero live runtime handles and CUDA graphs"
+                    (and (fx= (info-int sess "active_handles") 0) (fx= (info-int sess "live_graphs") 0))))
+          (rt/rt-stop sess))))
+    (print "M11_ALL_TESTS_PASSED")))
+
+;; Runs sections A-D with a scratch directory removed on success or failure.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let ((require-gpu (or (has-str (cdr (sys-argv)) "--require-gpu")
+                         (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1"))))
+    (sh/with-temp-dir "m11-llama3-" (lambda ((dir str)) (run-tests! dir require-gpu)))))

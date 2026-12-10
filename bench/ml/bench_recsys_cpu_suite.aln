@@ -1,0 +1,754 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_recsys_cpu_suite.aln -- Unified CPU RecSys benchmark orchestrator aggregating
+;;; Alien-ML vs PyTorch/FAISS across ANN, TBE v2, Flash-HSTU, DLRM Dot-Interaction, FeatPrep,
+;;; and AVX-512 BF16 GEMM, emitting a clean Markdown table and structured JSON scorecard.
+;;;
+;;; Compile and run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --bin /tmp/bench_recsys_cpu_suite && \
+;;;   /tmp/bench_recsys_cpu_suite -- --threads 8 --python /path/to/python3 --json /tmp/recsys_suite.json [--quick]
+
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers: assertions, strings, formatting, CLI options
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . val) pair or raises with label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "bench_recsys_cpu_suite (" label "): " (format-sexp res)))))
+
+;; Converts a list to a flat vector for sjson array encoding.
+(def- list-to-jvec ((xs (list any))) -> (vec any)
+  (apply vec xs))
+
+;; Returns n ASCII spaces.
+(def- make-spaces ((n i64)) -> str
+  (if (fx<= n 0) "" (cat " " (make-spaces (fx- n 1)))))
+
+;; Right-pads s with spaces to width w.
+(def- pad-right ((s str) (w i64)) -> str
+  (let ((n (len s))) (if (fx>= n w) s (cat s (make-spaces (fx- w n))))))
+
+;; Left-pads s with spaces to width w.
+(def- pad-left ((s str) (w i64)) -> str
+  (let ((n (len s))) (if (fx>= n w) s (cat (make-spaces (fx- w n)) s))))
+
+;; Formats f64 to 2 decimal places.
+(def- fmt2 ((x f64)) -> str
+  (let* ((sign (if (f64< x 0.0) "-" ""))
+         (ax (if (f64< x 0.0) (f64- 0.0 x) x))
+         (ip (f64->int (num/f64-trunc ax)))
+         (frac (f64- ax (f64 ip)))
+         (fh (f64->int (num/f64-trunc (f64+ (f64* frac 100.0) 0.5))))
+         (carry (if (fx>= fh 100) 1 0))
+         (ip2 (fx+ ip carry))
+         (fh2 (if (fx>= fh 100) (fx- fh 100) fh)))
+    (cat sign (str ip2) "." (if (fx< fh2 10) "0" "") (str fh2))))
+
+;; Returns t iff target is in xs.
+(def- str-member-p ((target str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (str-member-p target (cdr xs)))))
+
+;; Parses a comma-separated list of trimmed strings.
+(def- parse-str-csv ((s str)) -> (list str)
+  (parse-str-csv-loop (strx/split-str s ",") nil))
+
+;; Tail helper trimming CSV tokens.
+(def- parse-str-csv-loop ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts) (reverse acc)
+    (let ((tok (strx/trim (car parts))))
+      (if (fx= (len tok) 0)
+        (parse-str-csv-loop (cdr parts) acc)
+        (parse-str-csv-loop (cdr parts) (cons tok acc))))))
+
+;; Extracts CLI option value after key or returns dflt.
+(def- cli-opt ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (cli-opt (cdr argv) key dflt))))
+
+;; Returns t iff flag appears in argv.
+(def- cli-flag ((argv (list str)) (flag str)) -> bool
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) flag) t)
+    (t (cli-flag (cdr argv) flag))))
+
+;; Parses integer CLI option or returns dflt.
+(def- cli-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let* ((raw (cli-opt argv key ""))
+         (v (if (fx> (len raw) 0) (strx/parse-int-strict raw) nil)))
+    (if (null v) dflt v)))
+
+;; ---------------------------------------------------------------------------
+;; Python + package discovery (zero hardcoded paths, avoids /usr/local/bin/python3)
+;; ---------------------------------------------------------------------------
+
+;; Checks whether py-bin can import the requested Python module under a 15s timeout.
+(def- py-has-mod-p ((py-bin str) (mod-name str)) -> bool (!fs-ro !exec)
+  (if (or (fx= (len py-bin) 0) (not (sh/exec-p py-bin)))
+    nil
+    (let ((r (sh/exec-timeout 15 nil (list py-bin "-c" (cat "import " mod-name)) "")))
+      (fx= (at r 0) 0))))
+
+;; Searches PATH for python3 able to import mod-name, skipping /usr/local/bin/python3.
+(def- find-py-in-path ((dirs (list str)) (mod-name str)) -> (? str) (!fs-ro !exec)
+  (if (null dirs) nil
+    (let ((cand (sh/path-join (car dirs) "python3")))
+      (if (and (not (equal cand "/usr/local/bin/python3")) (py-has-mod-p cand mod-name))
+        cand
+        (find-py-in-path (cdr dirs) mod-name)))))
+
+;; Resolves a Python interpreter supporting mod-name from --python, env vars, or PATH.
+(def- resolve-python-with ((cli-py str) (mod-name str)) -> (? str) (!fs-ro !exec)
+  (let* ((e1 (sh/getenv "ALIEN_BENCH_PY"))
+         (e2 (sh/getenv "PYTHON3"))
+         (e3 (sh/getenv "VIRTUAL_ENV"))
+         (venv-py (if (and (not (null e3)) (fx> (len e3) 0)) (sh/path-join e3 "bin/python3") ""))
+         (path-env (sh/getenv "PATH")))
+    (cond
+      ((and (fx> (len cli-py) 0) (py-has-mod-p cli-py mod-name)) cli-py)
+      ((and (not (null e1)) (py-has-mod-p e1 mod-name)) e1)
+      ((and (not (null e2)) (py-has-mod-p e2 mod-name)) e2)
+      ((and (fx> (len venv-py) 0) (py-has-mod-p venv-py mod-name)) venv-py)
+      ((not (null path-env)) (find-py-in-path (strx/split-str path-env ":") mod-name))
+      (t nil))))
+
+;; ---------------------------------------------------------------------------
+;; Compilation & Markdown table parsing helpers
+;; ---------------------------------------------------------------------------
+
+;; Compiles an Alien benchmark script into out-bin, returning t on success.
+(def- compile-bench! ((alien str) (src str) (out-bin str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" out-bin) "")))
+    (if (fx= (at r 0) 0) t
+      (progn
+        (print (cat "[FAIL] compile " src ": " (at r 2)))
+        nil))))
+
+;; Parses a Markdown table row "| c0 | c1 | ... |" into trimmed cell strings.
+(def- split-md-row ((line str)) -> (list str)
+  (let* ((t1 (strx/trim line))
+         (n (len t1)))
+    (if (or (fx< n 3) (not (fx= (byte t1 0) 124)))
+      nil
+      (let* ((inner (sub t1 1 (if (fx= (byte t1 (fx- n 1)) 124) (fx- n 1) n)))
+             (raw (strx/split-str inner "|")))
+        (trim-all raw nil)))))
+
+;; Trims every string in xs.
+(def- trim-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (trim-all (cdr xs) (cons (strx/trim (car xs)) acc))))
+
+;; Returns t iff line is a Markdown table separator or header row.
+(def- md-skip-row-p ((cells (list str))) -> bool
+  (if (null cells) t
+    (let ((c0 (car cells)))
+      (or (fx= (len c0) 0)
+          (strx/starts-with c0 "---")
+          (strx/starts-with c0 ":---")
+          (equal c0 "index")
+          (equal c0 "config")
+          (equal c0 "Workload")
+          (equal c0 "case")
+          (equal c0 "op")))))
+
+;; Extracts leading number (optionally signed float) from s via sjson/decode for full f64 precision.
+(def- parse-leading-f64 ((s str)) -> (? f64)
+  (let* ((t1 (strx/trim s))
+         (end (scan-num-end t1 0 (len t1) nil nil))
+         (num-s (sub t1 0 end)))
+    (if (fx<= (len num-s) 0) nil
+      (let ((dec (sjson/decode num-s)))
+        (if (and (pairp dec) (eq (car dec) 'ok))
+          (let ((v (cdr dec)))
+            (cond
+              ((f64p v) v)
+              ((numberp v) (f64 v))
+              (t nil)))
+          nil)))))
+
+;; Scans end index of a decimal float prefix inside s.
+(def- scan-num-end ((s str) (i i64) (n i64) (seen-dot bool) (seen-exp bool)) -> i64
+  (if (fx>= i n) i
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (scan-num-end s (fx+ i 1) n seen-dot seen-exp))
+        ((and (fx= c 45) (fx= i 0)) (scan-num-end s (fx+ i 1) n seen-dot seen-exp))
+        ((and (fx= c 46) (not seen-dot) (not seen-exp)) (scan-num-end s (fx+ i 1) n t seen-exp))
+        ((and (or (fx= c 101) (fx= c 69)) (not seen-exp) (fx> i 0))
+         (let ((nxt (fx+ i 1)))
+           (if (and (fx< nxt n) (or (fx= (byte s nxt) 43) (fx= (byte s nxt) 45)))
+             (scan-num-end s (fx+ nxt 1) n seen-dot t)
+             (scan-num-end s nxt n seen-dot t))))
+        (t i)))))
+
+;; Parses all Markdown data rows from stdout lines into a list of cell-lists.
+(def- extract-md-rows ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines) (reverse acc)
+    (let ((cells (split-md-row (car lines))))
+      (if (or (null cells) (md-skip-row-p cells))
+        (extract-md-rows (cdr lines) acc)
+        (extract-md-rows (cdr lines) (cons cells acc))))))
+
+;; Builds a skipped suite JSON record.
+(def- make-skip-suite ((name str) (reason str)) -> (map str any)
+  (put (put (put (make-map) "suite" name) "status" "SKIP") "reason" reason))
+
+;; Builds a failed suite JSON record.
+(def- make-fail-suite ((name str) (reason str)) -> (map str any)
+  (put (put (put (make-map) "suite" name) "status" "FAIL") "reason" reason))
+
+;; Builds one standardized benchmark row map for JSON output.
+(def- make-row-map ((workload str) (unit str) (aln-val f64) (ref-val f64) (ref-name str) (speedup f64))
+  -> (map str any)
+  (put (put (put (put (put (put (make-map)
+                                "workload" workload)
+                           "unit" unit)
+                      "alien" aln-val)
+                 "reference" ref-val)
+            "reference_name" ref-name)
+       "alien_vs_ref_x" speedup))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: ANN (bench_ann.aln vs FAISS)
+;; ---------------------------------------------------------------------------
+
+;; Parses bench_ann Markdown rows (7 cols: index, param, aln_r10, faiss_r10, aln_qps, faiss_qps, ratio).
+(def- parse-ann-rows ((rows (list (list str))) (acc (list any))) -> (list any)
+  (if (null rows) (reverse acc)
+    (let ((cs (car rows)))
+      (if (fx= (length cs) 7)
+        (let ((aq (parse-leading-f64 (nth 4 cs)))
+              (fq (parse-leading-f64 (nth 5 cs)))
+              (sp (parse-leading-f64 (nth 6 cs))))
+          (if (and (not (null aq)) (not (null fq)) (not (null sp)))
+            (let ((m (put (make-row-map (cat (nth 0 cs) " p=" (nth 1 cs)) "QPS" aq fq "FAISS" sp)
+                          "alien_recall10" (nth 2 cs))))
+              (parse-ann-rows (cdr rows) (cons (put m "faiss_recall10" (nth 3 cs)) acc)))
+            (parse-ann-rows (cdr rows) acc)))
+        (parse-ann-rows (cdr rows) acc)))))
+
+;; Runs bench/ml/cpu_recsys/bench_ann.aln and parses Alien vs FAISS QPS and Recall@10.
+(def- run-suite-ann! ((alien str) (tmp str) (py-faiss (? str)) (threads i64) (quick bool))
+  -> (map str any) (!io !fs !fs-ro !exec)
+  (if (null py-faiss)
+    (progn
+      (print "[SKIP] ann (bench_ann.aln): python3 with faiss not found")
+      (make-skip-suite "ann" "faiss not found"))
+    (let* ((bin (sh/path-join tmp "bench_ann_bin"))
+           (dir (sh/path-join tmp "ann_work"))
+           (_mk (sh/mkdir-p dir)))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_ann.aln" bin))
+        (make-fail-suite "ann" "compile failed")
+        (let* ((scale (if quick "tiny" "small"))
+               (reps (if quick "3" "5"))
+               (cmd (list bin "--" "--scale" scale "--reps" reps "--threads" (str threads)
+                          "--py" py-faiss "--dir" dir))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] ann: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "ann" (cat "rc=" (str (at r 0)))))
+            (let* ((md-rows (extract-md-rows (strx/split-str (at r 1) "\n") nil))
+                   (parsed (parse-ann-rows md-rows nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] ann: parsed 0 rows from benchmark output")
+                  (make-fail-suite "ann" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] ann (scale=" scale ", " (str (length parsed)) " configs vs FAISS)"))
+                  (put (put (put (put (make-map) "suite" "ann") "status" "PASS")
+                            "scale" scale)
+                       "rows" (list-to-jvec parsed)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: TBE v2 + DLRM (bench_tbe_v2.aln vs PyTorch)
+;; ---------------------------------------------------------------------------
+
+;; Parses key timing lines emitted by bench_tbe_v2.aln (median=<ms> values).
+(def- parse-tbe-lines ((lines (list str)) (cur-sec str) (cur-aln (? f64)) (acc (list any))) -> (list any)
+  (if (null lines) (reverse acc)
+    (let ((ln (strx/trim (car lines))))
+      (cond
+        ((strx/starts-with ln "[Bench 3]")
+         (parse-tbe-lines (cdr lines) (extract-batch-tag ln) nil acc))
+        ((strx/starts-with ln "[Bench 1]")
+         (parse-tbe-lines (cdr lines) "8GB-TBE" nil acc))
+        ((strx/starts-with ln "Infer TBE+Interact PLAN_RUN")
+         (parse-tbe-lines (cdr lines) cur-sec (extract-median-val ln) acc))
+        ((and (not (null cur-aln)) (strx/starts-with ln "Infer PyTorch"))
+         (let ((pv (extract-median-val ln)))
+           (if (and (not (null pv)) (f64> cur-aln 0.0))
+             (parse-tbe-lines (cdr lines) cur-sec nil
+                              (cons (make-row-map (cat "DLRM-Inf " cur-sec) "ms" cur-aln pv "PyTorch" (f64/ pv cur-aln))
+                                    acc))
+             (parse-tbe-lines (cdr lines) cur-sec nil acc))))
+        ((strx/starts-with ln "Train TBE+Interact+RowwiseAdagrad")
+         (parse-tbe-lines (cdr lines) cur-sec (extract-median-val ln) acc))
+        ((and (not (null cur-aln)) (strx/starts-with ln "Train PyTorch"))
+         (let ((pv (extract-median-val ln)))
+           (if (and (not (null pv)) (f64> cur-aln 0.0))
+             (parse-tbe-lines (cdr lines) cur-sec nil
+                              (cons (make-row-map (cat "DLRM-Train " cur-sec) "ms" cur-aln pv "PyTorch" (f64/ pv cur-aln))
+                                    acc))
+             (parse-tbe-lines (cdr lines) cur-sec nil acc))))
+        ((and (equal cur-sec "8GB-TBE") (strx/starts-with ln "TBE_FWD") (fx>= (string-find ln "NEW" 0) 0)
+              (fx>= (string-find ln "f32" 0) 0))
+         (parse-tbe-lines (cdr lines) cur-sec (extract-median-val ln) acc))
+        ((and (equal cur-sec "8GB-TBE") (not (null cur-aln)) (fx>= (string-find ln "PyTorch" 0) 0)
+              (fx>= (string-find ln "median=" 0) 0))
+         (let ((pv (extract-median-val ln)))
+           (if (and (not (null pv)) (f64> cur-aln 0.0))
+             (parse-tbe-lines (cdr lines) cur-sec nil
+                              (cons (make-row-map "TBE-FWD-8GB-f32" "ms" cur-aln pv "PyTorch" (f64/ pv cur-aln))
+                                    acc))
+             (parse-tbe-lines (cdr lines) cur-sec nil acc))))
+        (t (parse-tbe-lines (cdr lines) cur-sec cur-aln acc))))))
+
+;; Extracts the first float following ":" in line.
+(def- extract-after-colon-f64 ((ln str)) -> (? f64)
+  (let ((idx (string-find ln ":" 0)))
+    (if (fx< idx 0) nil
+      (parse-leading-f64 (sub ln (fx+ idx 1) (len ln))))))
+
+;; Extracts "B=..." tag from a DLRM section header.
+(def- extract-batch-tag ((hdr str)) -> str
+  (let ((idx (string-find hdr "B=" 0)))
+    (if (fx< idx 0) "DLRM"
+      (let* ((rest (sub hdr idx (len hdr)))
+             (sp (string-find rest " " 0))
+             (end (if (fx< sp 0) (len rest) sp)))
+        (sub rest 0 end)))))
+
+;; Runs bench/ml/cpu_recsys/bench_tbe_v2.aln and extracts TBE/DLRM vs PyTorch speedups.
+(def- run-suite-tbe! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64) (quick bool))
+  -> (map str any) (!io !fs !fs-ro !exec)
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] tbe_v2: python3 with torch not found")
+      (make-skip-suite "tbe_v2" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_tbe_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_tbe_v2.aln" bin))
+        (make-fail-suite "tbe_v2" "compile failed")
+        (let* ((cmd (list bin "--" "--new-rt" rt-bin "--base-rt" rt-bin "--threads" (str threads)
+                          "--skip-large" (if quick "1" "0") "--pt-python" py-torch))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] tbe_v2: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "tbe_v2" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-tbe-lines (strx/split-str (at r 1) "\n") "" nil nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] tbe_v2: parsed 0 rows from benchmark output")
+                  (make-fail-suite "tbe_v2" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] tbe_v2 (" (str (length parsed)) " DLRM/TBE workloads vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "tbe_v2") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3 & 4: HSTU Attention + Fused DLRM Dot-Interaction (bench_recsys_perf_c1.aln)
+;; ---------------------------------------------------------------------------
+
+;; Parses bench_recsys_perf_c1 Markdown rows (6 cols: config, before, after, pt, a/b, pt/a).
+(def- parse-c1-rows ((lines (list str)) (unit str) (acc (list any))) -> (list any)
+  (if (null lines) (reverse acc)
+    (let ((ln (strx/trim (car lines))))
+      (cond
+        ((strx/starts-with ln "### Standalone HSTU")
+         (parse-c1-rows (cdr lines) "ms" acc))
+        ((strx/starts-with ln "### Fused DLRM Dot-Interaction")
+         (parse-c1-rows (cdr lines) "us" acc))
+        (t
+         (let ((cs (split-md-row ln)))
+           (if (and (fx= (length cs) 6) (not (md-skip-row-p cs)))
+             (let ((av (parse-leading-f64 (nth 2 cs)))
+                   (pv (parse-leading-f64 (nth 3 cs)))
+                   (sp (parse-leading-f64 (nth 5 cs))))
+               (if (and (not (null av)) (not (null pv)) (not (null sp)))
+                 (let ((tag (if (equal unit "ms") (cat "HSTU " (nth 0 cs)) (cat "DotInt " (nth 0 cs)))))
+                   (parse-c1-rows (cdr lines) unit
+                                  (cons (make-row-map tag unit av pv "PyTorch" sp) acc)))
+                 (parse-c1-rows (cdr lines) unit acc)))
+             (parse-c1-rows (cdr lines) unit acc))))))))
+
+;; Runs bench/ml/cpu_recsys/bench_recsys_perf_c1.aln (HSTU Attention + DLRM Dot-Interaction vs PyTorch).
+(def- run-suite-c1! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64) (quick bool))
+  -> (map str any) (!io !fs !fs-ro !exec)
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] hstu_and_dlrm_dot: python3 with torch not found")
+      (make-skip-suite "hstu_and_dlrm_dot" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_c1_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_recsys_perf_c1.aln" bin))
+        (make-fail-suite "hstu_and_dlrm_dot" "compile failed")
+        (let* ((reps (if quick "3" "5"))
+               (cmd (list bin "--" "--base-rt" rt-bin "--new-rt" rt-bin
+                          "--py" py-torch "--reps" reps "--threads" (str threads)))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] hstu_and_dlrm_dot: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "hstu_and_dlrm_dot" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-c1-rows (strx/split-str (at r 1) "\n") "ms" nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] hstu_and_dlrm_dot: parsed 0 rows from benchmark output")
+                  (make-fail-suite "hstu_and_dlrm_dot" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] hstu_and_dlrm_dot (" (str (length parsed))
+                              " HSTU + DLRM Dot-Interaction ops vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "hstu_and_dlrm_dot") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: End-to-End Flash-HSTU Ranker (bench_hstu_cpu.aln vs PyTorch)
+;; ---------------------------------------------------------------------------
+
+;; Extracts the float immediately following key in ln.
+(def- extract-after-tag-f64 ((ln str) (tag str)) -> (? f64)
+  (let ((idx (string-find ln tag 0)))
+    (if (fx< idx 0) nil
+      (parse-leading-f64 (sub ln (fx+ idx (len tag)) (len ln))))))
+
+;; Extracts "cfg=<name>" tag from a bench_hstu_cpu header line.
+(def- extract-hstu-cfg ((ln str)) -> str
+  (let ((idx (string-find ln "cfg=" 0)))
+    (if (fx< idx 0) "hstu"
+      (let* ((rest (sub ln (fx+ idx 4) (len ln)))
+             (sp (string-find rest " " 0)))
+        (if (fx< sp 0) rest (sub rest 0 sp))))))
+
+;; Parses bench_hstu_cpu.aln output lines for new vs torch inf and train median ms/step.
+(def- parse-hstu-ranker-lines ((lines (list str)) (cur-cfg str)
+                               (aln-inf (? f64)) (aln-trn (? f64)) (acc (list any))) -> (list any)
+  (if (null lines) (reverse acc)
+    (let ((ln (strx/trim (car lines))))
+      (cond
+        ((strx/starts-with ln "== cfg=")
+         (parse-hstu-ranker-lines (cdr lines) (extract-hstu-cfg ln) nil nil acc))
+        ((strx/starts-with ln "new ")
+         (parse-hstu-ranker-lines (cdr lines) cur-cfg
+                                  (extract-after-tag-f64 ln "inf ms ")
+                                  (extract-after-tag-f64 ln "train ms ") acc))
+        ((and (not (null aln-inf)) (strx/starts-with ln "torch "))
+         (let* ((pt-inf (extract-after-tag-f64 ln "inf ms "))
+                (pt-trn (extract-after-tag-f64 ln "train ms "))
+                (a1 (if (and (not (null pt-inf)) (f64> aln-inf 0.0))
+                      (cons (make-row-map (cat "HSTU-Ranker-" cur-cfg "-inf")
+                                          "ms" aln-inf pt-inf "PyTorch" (f64/ pt-inf aln-inf))
+                            acc)
+                      acc))
+                (a2 (if (and (not (null aln-trn)) (not (null pt-trn)) (f64> aln-trn 0.0))
+                      (cons (make-row-map (cat "HSTU-Ranker-" cur-cfg "-train")
+                                          "ms" aln-trn pt-trn "PyTorch" (f64/ pt-trn aln-trn))
+                            a1)
+                      a1)))
+           (parse-hstu-ranker-lines (cdr lines) cur-cfg nil nil a2)))
+        (t (parse-hstu-ranker-lines (cdr lines) cur-cfg aln-inf aln-trn acc))))))
+
+;; Runs bench/ml/cpu_recsys/bench_hstu_cpu.aln (end-to-end 2-layer HSTU ranker vs PyTorch).
+(def- run-suite-hstu-ranker! ((alien str) (tmp str) (py-torch (? str)) (threads i64) (quick bool))
+  -> (map str any) (!io !fs !fs-ro !exec)
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] flash_hstu_ranker: python3 with torch not found")
+      (make-skip-suite "flash_hstu_ranker" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_hstu_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_hstu_cpu.aln" bin))
+        (make-fail-suite "flash_hstu_ranker" "compile failed")
+        (let* ((cfg (if quick "small" "all"))
+               (reps (if quick "3" "5"))
+               (cmd (list bin "--cfg" cfg "--threads" (str threads)
+                          "--reps" reps "--warmup" "2" "--alien" alien "--python" py-torch))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] flash_hstu_ranker: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "flash_hstu_ranker" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-hstu-ranker-lines (strx/split-str (at r 1) "\n") "" nil nil nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] flash_hstu_ranker: parsed 0 rows from benchmark output")
+                  (make-fail-suite "flash_hstu_ranker" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] flash_hstu_ranker (" (str (length parsed)) " ranker configs vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "flash_hstu_ranker") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: FeatPrep (bench_featprep.aln vs NumPy/Python)
+;; ---------------------------------------------------------------------------
+
+;; Extracts median=<val> from a featprep summary line.
+(def- extract-median-val ((ln str)) -> (? f64)
+  (let ((idx (string-find ln "median=" 0)))
+    (if (fx< idx 0) nil
+      (parse-leading-f64 (sub ln (fx+ idx 7) (len ln))))))
+
+;; Parses Alien vs NumPy/mmh3/xxhash median rows/s from bench_featprep stdout.
+(def- parse-featprep-lines ((lines (list str)) (aln (? f64)) (ref (? f64))) -> (pair (? f64) (? f64))
+  (if (null lines) (cons aln ref)
+    (let ((ln (strx/trim (car lines))))
+      (cond
+        ((strx/starts-with ln "Alien rows/s")
+         (parse-featprep-lines (cdr lines) (extract-median-val ln) ref))
+        ((strx/starts-with ln "NumPy")
+         (parse-featprep-lines (cdr lines) aln (extract-median-val ln)))
+        (t (parse-featprep-lines (cdr lines) aln ref))))))
+
+;; Runs bench/ml/cpu_recsys/bench_featprep.aln (Criteo 13D/26C/2J feature prep vs NumPy/mmh3/xxhash).
+(def- run-suite-featprep! ((alien str) (tmp str) (rt-bin str) (py-np (? str)) (threads i64) (quick bool))
+  -> (map str any) (!io !fs !fs-ro !exec)
+  (cond
+    ((null py-np)
+     (print "[SKIP] featprep: python3 with numpy not found")
+     (make-skip-suite "featprep" "numpy not found"))
+    ((or (not (py-has-mod-p py-np "mmh3")) (not (py-has-mod-p py-np "xxhash")))
+     (print "[SKIP] featprep: optional python packages mmh3/xxhash not installed")
+     (make-skip-suite "featprep" "mmh3/xxhash not found"))
+    (t
+     (let* ((bin (sh/path-join tmp "bench_fp_bin"))
+            (fdir (sh/path-join tmp "fp_data"))
+            (_mk (sh/mkdir-p fdir))
+            (rows-s (if quick "16384" "65536"))
+            (gen (sh/exec-cmd (list py-np "bench/ml/cpu_recsys/bench_featprep_ref.py" "generate" fdir rows-s) "")))
+       (cond
+         ((not (fx= (at gen 0) 0))
+          (print (cat "[FAIL] featprep generate: " (at gen 2)))
+          (make-fail-suite "featprep" "fixture generate failed"))
+         ((not (compile-bench! alien "bench/ml/cpu_recsys/bench_featprep.aln" bin))
+          (make-fail-suite "featprep" "compile failed"))
+         (t
+          (let* ((env-pairs (list (cons "FEATPREP_DIR" fdir)
+                                  (cons "FEATPREP_RT" rt-bin)
+                                  (cons "FEATPREP_PYTHON" py-np)
+                                  (cons "ALIEN_ML_THREADS" (str threads))))
+                 (r (sh/exec-env env-pairs (list bin) "")))
+            (if (not (fx= (at r 0) 0))
+              (progn
+                (print (cat "[FAIL] featprep: rc=" (str (at r 0)) " " (at r 2)))
+                (make-fail-suite "featprep" (cat "rc=" (str (at r 0)))))
+              (let* ((pr (parse-featprep-lines (strx/split-str (at r 1) "\n") nil nil))
+                     (av (car pr))
+                     (rv (cdr pr)))
+                (if (and (not (null av)) (not (null rv)) (f64> rv 0.0))
+                  (let ((row (make-row-map (cat "FeatPrep-Criteo-" rows-s) "rows/s" av rv "NumPy/Python" (f64/ av rv))))
+                    (print (cat "[PASS] featprep (Alien=" (fmt2 av) " rows/s vs NumPy=" (fmt2 rv)
+                                " rows/s, " (fmt2 (f64/ av rv)) "x)"))
+                    (put (put (put (make-map) "suite" "featprep") "status" "PASS")
+                         "rows" (list-to-jvec (list row))))
+                  (make-fail-suite "featprep" "could not parse rows/s")))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: BF16 GEMM (native AVX-512_BF16 vs PyTorch BF16 on RecSys MLP shapes)
+;; ---------------------------------------------------------------------------
+
+;; Writes an executable daemon wrapper pinned to ALIEN_ML_THREADS=nt.
+(def- make-rt-wrap! ((tmp str) (rt-bin str) (nt i64)) -> str (!fs !exec)
+  (let* ((wpath (sh/path-join tmp (cat "bf16_rt_t" (str nt) ".sh")))
+         (quoted (cat "'" (strx/replace-all rt-bin "'" "'\"'\"'") "'"))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\nexec " quoted " \"$@\"\n"))
+         (_w (write-file wpath body))
+         (ch (sh/exec-cmd (list "/bin/chmod" "+x" wpath) "")))
+    (if (fx= (at ch 0) 0) wpath (error (cat "chmod failed: " (at ch 2))))))
+
+;; Computes median of a non-empty f64 list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let ((v (strx/median-f64 xs))) (if (null v) 0.0 v)))
+
+;; Benchmarks one BF16 GEMM shape (M, N, K) interleaved between Alien rt-gemm and PyTorch torch.matmul.
+(def- bench-bf16-shape! ((sess rt/RtSession) (py-ph i64) (label str)
+                         (m i64) (n i64) (k i64) (reps i64)) -> (map str any) (!io !fs !net !exec !try)
+  (let* ((ah (assert-ok "bf16 fill a" (rt/rt-fill sess 'bf16 (fx* m k) 0.1)))
+         (bh (assert-ok "bf16 fill b" (rt/rt-fill sess 'bf16 (fx* k n) 0.1)))
+         (op (list (cat "GEMM h:" (str ah) " h:" (str bh) " " (str m) " " (str n) " " (str k) " 0 0")))
+         ;; Warmup both sides
+         (_wa (assert-ok "bf16 warm" (rt/rt-batch-run sess nil nil op)))
+         (_wp (py-bf16-cmd! py-ph (cat "RUN " (str m) " " (str n) " " (str k))))
+         (samples (bf16-shape-loop! sess py-ph op m n k reps 0 nil nil))
+         (_f1 (assert-ok "bf16 free a" (rt/rt-free sess ah)))
+         (_f2 (assert-ok "bf16 free b" (rt/rt-free sess bh)))
+         (a-ms (median-f64 (car samples)))
+         (p-ms (median-f64 (cdr samples)))
+         (flops (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64 k)))))
+         (a-gf (if (f64> a-ms 0.0) (f64/ flops (f64* a-ms 1.0e6)) 0.0))
+         (p-gf (if (f64> p-ms 0.0) (f64/ flops (f64* p-ms 1.0e6)) 0.0))
+         (sp (if (f64> a-ms 0.0) (f64/ p-ms a-ms) 0.0)))
+    (put (put (make-row-map (cat "BF16 GEMM " label) "ms" a-ms p-ms "PyTorch" sp)
+              "alien_gflops" a-gf)
+         "pytorch_gflops" p-gf)))
+
+;; Sends one line to the inline PyTorch BF16 worker and parses its float ms reply.
+(def- py-bf16-cmd! ((ph i64) (cmd str)) -> f64 !exec
+  (let* ((_w (proc-write ph (cat cmd "\n")))
+         (ln (proc-read-line ph)))
+    (if (null ln) (error (cat "bf16 py worker EOF on: " cmd))
+      (let ((v (parse-leading-f64 ln)))
+        (if (null v) (error (cat "bf16 py worker bad float: " ln)) v)))))
+
+;; Interleaves Alien BF16 GEMM and PyTorch BF16 matmul for reps rounds.
+(def- bf16-shape-loop! ((sess rt/RtSession) (py-ph i64) (op (list str))
+                        (m i64) (n i64) (k i64) (reps i64) (i i64)
+                        (a-acc (list f64)) (p-acc (list f64)))
+  -> (pair (list f64) (list f64)) (!io !fs !net !exec !try)
+  (if (fx>= i reps) (cons a-acc p-acc)
+    (let* ((t0 (sys-time-ns))
+           (_r (assert-ok "bf16 gemm" (rt/rt-batch-run sess nil nil op)))
+           (t1 (sys-time-ns))
+           (ams (f64/ (f64 (fx- t1 t0)) 1.0e6))
+           (pms (py-bf16-cmd! py-ph (cat "RUN " (str m) " " (str n) " " (str k)))))
+      (bf16-shape-loop! sess py-ph op m n k reps (fx+ i 1) (cons ams a-acc) (cons pms p-acc)))))
+
+;; Runs native AVX-512_BF16 GEMM benchmark interleaved against PyTorch BF16 on RecSys MLP shapes.
+(def- run-suite-bf16! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64))
+  -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] bf16_gemm: python3 with torch not found")
+      (make-skip-suite "bf16_gemm" "torch not found"))
+    (let* ((wrap (make-rt-wrap! tmp rt-bin threads))
+           (sess (assert-ok "bf16 rt-start" (rt/rt-start wrap "cpu")))
+           (py-code (cat "import os, sys, time\n"
+                         "for k in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'): os.environ[k]='" (str threads) "'\n"
+                         "import torch\n"
+                         "torch.set_num_threads(" (str threads) ")\n"
+                         "cache = {}\n"
+                         "print('READY', flush=True)\n"
+                         "for ln in sys.stdin:\n"
+                         "  p = ln.strip().split()\n"
+                         "  if not p or p[0] == 'QUIT': break\n"
+                         "  m, n, k = int(p[1]), int(p[2]), int(p[3])\n"
+                         "  key = (m, n, k)\n"
+                         "  if key not in cache:\n"
+                         "    cache[key] = (torch.full((m, k), 0.1, dtype=torch.bfloat16), torch.full((k, n), 0.1, dtype=torch.bfloat16))\n"
+                         "  a, b = cache[key]\n"
+                         "  with torch.inference_mode():\n"
+                         "    t0 = time.perf_counter()\n"
+                         "    _ = torch.matmul(a, b)\n"
+                         "    t1 = time.perf_counter()\n"
+                         "  print(f'{(t1 - t0) * 1000.0:.6f}', flush=True)\n"))
+           (py-ph (proc-spawn (list py-torch "-c" py-code)))
+           (rdy (proc-read-line py-ph))
+           (_chk (if (and (stringp rdy) (equal (strx/trim rdy) "READY")) t
+                   (error "bf16 py worker failed to start")))
+           (r1 (bench-bf16-shape! sess py-ph "256x1024x512" 256 1024 512 7))
+           (r2 (bench-bf16-shape! sess py-ph "256x2048x1024" 256 2048 1024 7))
+           (r3 (bench-bf16-shape! sess py-ph "1024x1024x1024" 1024 1024 1024 7))
+           (r4 (bench-bf16-shape! sess py-ph "2048x2048x2048" 2048 2048 2048 7))
+           (_q (xa-try (lambda () (proc-write py-ph "QUIT\n"))))
+           (_c (xa-try (lambda () (proc-write py-ph nil))))
+           (_w (xa-try (lambda () (proc-wait py-ph))))
+           (_st (assert-ok "bf16 rt-stop" (rt/rt-stop sess)))
+           (rows (list r1 r2 r3 r4)))
+      (print (cat "[PASS] bf16_gemm (" (str (length rows))
+                  " AVX-512 BF16 RecSys MLP GEMM shapes vs PyTorch; note: Alien includes 1 daemon RPC, PyTorch is in-process)"))
+      (put (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS")
+                "timing_note" "Alien samples include one rt-batch-run daemon IPC round trip; PyTorch samples time in-process torch.matmul.")
+           "rows" (list-to-jvec rows)))))
+
+;; ---------------------------------------------------------------------------
+;; Unified Markdown summary printer & CLI entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Prints all rows inside one suite map.
+(def- print-suite-rows! ((suite-name str) (rows (vec any)) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n) t
+    (let* ((rm (at rows i))
+           (wl (sjson/jget-str rm "workload" ""))
+           (unit (sjson/jget-str rm "unit" ""))
+           (av (sjson/jget-f64 rm "alien" 0.0))
+           (rv (sjson/jget-f64 rm "reference" 0.0))
+           (rn (sjson/jget-str rm "reference_name" ""))
+           (sp (sjson/jget-f64 rm "alien_vs_ref_x" 0.0)))
+      (print (cat "| " (pad-right suite-name 18) " | " (pad-right wl 28) " | "
+                  (pad-left (cat (fmt2 av) " " unit) 15) " | "
+                  (pad-left (cat (fmt2 rv) " " unit) 15) " | "
+                  (pad-right rn 12) " | "
+                  (pad-left (cat (fmt2 sp) "x") 8) " |"))
+      (print-suite-rows! suite-name rows (fx+ i 1) n))))
+
+;; Prints the unified Markdown summary across all completed suites.
+(def- print-unified-summary! ((suites (list (map str any)))) -> bool !io
+  (if (null suites) t
+    (let* ((sm (car suites))
+           (sname (sjson/jget-str sm "suite" ""))
+           (st (sjson/jget-str sm "status" ""))
+           (rows (sjson/jget-vec sm "rows" (vec))))
+      (if (equal st "PASS")
+        (print-suite-rows! sname rows 0 (len rows))
+        (print (cat "| " (pad-right sname 18) " | " (pad-right (cat "[" st "] " (sjson/jget-str sm "reason" "")) 28)
+                    " |                 |                 |              |          |")))
+      (print-unified-summary! (cdr suites)))))
+
+;; CLI entrypoint for bench/ml/bench_recsys_cpu_suite.aln with guaranteed temp-dir cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (cli-args))
+         (threads (cli-int argv "--threads" 8))
+         (suites-req (parse-str-csv (cli-opt argv "--suites" "ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm")))
+         (quick (cli-flag argv "--quick"))
+         (cli-py (cli-opt argv "--python" ""))
+         (alien (cli-opt argv "--alien" "build/alien"))
+         (json-out (cli-opt argv "--json" ""))
+         (py-torch (resolve-python-with cli-py "torch"))
+         (py-faiss (resolve-python-with cli-py "faiss"))
+         (py-np (resolve-python-with cli-py "numpy"))
+         (tmp (sh/mktemp-dir "recsys_cpu_suite_"))
+         (rt-cli (cli-opt argv "--rt-bin" ""))
+         (run-res
+           (xa-try
+             (lambda ()
+               (let* ((rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
+                                rt-cli
+                                (assert-ok "rt-build-daemon"
+                                           (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))))
+                      (_p0 (print (cat "=== Unified CPU RecSys Benchmark Suite (threads=" (str threads)
+                                       (if quick ", mode=quick" ", mode=full") ") ===")))
+                      (_p1 (print (cat "  daemon  : " rt-bin)))
+                      (_p2 (print (cat "  torch py: " (if (null py-torch) "[not found]" py-torch))))
+                      (_p3 (print (cat "  faiss py: " (if (null py-faiss) "[not found]" py-faiss))))
+                      (acc nil)
+                      (acc (if (str-member-p "ann" suites-req)
+                             (cons (run-suite-ann! alien tmp py-faiss threads quick) acc) acc))
+                      (acc (if (str-member-p "tbe_v2" suites-req)
+                             (cons (run-suite-tbe! alien tmp rt-bin py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "hstu_dot" suites-req)
+                             (cons (run-suite-c1! alien tmp rt-bin py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "hstu_ranker" suites-req)
+                             (cons (run-suite-hstu-ranker! alien tmp py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "featprep" suites-req)
+                             (cons (run-suite-featprep! alien tmp rt-bin py-np threads quick) acc) acc))
+                      (acc (if (str-member-p "bf16_gemm" suites-req)
+                             (cons (run-suite-bf16! alien tmp rt-bin py-torch threads) acc) acc))
+                      (suites-list (reverse acc))
+                      (_h1 (print "\n| Suite              | Workload                     | Alien           | Reference       | Baseline     | Speedup  |"))
+                      (_h2 (print "|--------------------|------------------------------|-----------------|-----------------|--------------|----------|"))
+                      (_pr (print-unified-summary! suites-list))
+                      (doc (put (put (put (put (make-map)
+                                               "benchmark" "recsys_cpu_suite")
+                                          "threads" threads)
+                                     "mode" (if quick "quick" "full"))
+                                "suites" (list-to-jvec suites-list))))
+                 (if (fx> (len json-out) 0)
+                   (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
+                     (write-file json-out (cat (sjson/encode-pretty doc) "\n"))
+                     (print (cat "\nWrote unified RecSys JSON scorecard to " json-out)))
+                   nil)
+                 t))))
+         (_rm (sh/rm-rf tmp)))
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      0
+      (error (cat "bench_recsys_cpu_suite FAILED: " (format-sexp run-res))))))

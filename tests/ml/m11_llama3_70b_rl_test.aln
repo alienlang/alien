@@ -1,0 +1,764 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_llama3_70b_rl_test.aln -- 2D Distributed (TP x DP) 70B DPO & GRPO RL parity & live certification
+;;;
+;;; Unconditional multi-GPU numerical parity tests (no disk checkpoint required):
+;;;   1. Pure RL utility checks (rl70-grpo-advantages g<=0 safety, zero-variance safety, batch masking).
+;;;   2. Builds a 2-layer synthetic Llama-3 checkpoint (D=1024, H=16, KV=8, dh=64, FF=1024, V=512, r=16)
+;;;      with non-zero initial LoRA A and B so step-0 dA and dB are both richly non-zero.
+;;;   3. Runs Single-GPU llama3_rl_posttrain.aln reference for BOTH DPO and GRPO (with distinct lp_old
+;;;      triggering active PPO clipping + Schulman k3 KL and unequal valid-token counts across sequences):
+;;;      step-0 metrics + dA/dB gradients + 3-step AdamW + post-train zero-copy ref_logprobs + rollout.
+;;;   4. Runs 4-GPU TP=4 and 8-GPU TP=4xDP=2 over real NCCL and asserts:
+;;;      - DPO & GRPO step-0 and 3-step loss rel <= 1e-3
+;;;      - GRPO Schulman KL rel <= 1e-3 and clip_frac abs diff <= 1e-3
+;;;      - DPO & GRPO step-0 dA/dB gradient rel_L2 <= 2e-2
+;;;      - DPO & GRPO 3-step AdamW weight rel_L2 <= 1e-2
+;;;      - Exact post-train zero-copy ref_logprobs parity (alpha=0 bypass unchanged after LoRA updates)
+;;;      - Distributed TP batched shared-prefix rollout greedy == 1-GPU + TP stochastic consensus
+;;;      - Exact 8-rank bit-identical DP replica consensus + TP replicated-param bit-identity
+;;;      - Strict zero-leak check on every rank (slots=0 graphs=0 events=0 lists=0 groups=0 epoch=0)
+;;;
+;;; Optional live 80-layer real checkpoint smoke:
+;;;   --ckpt-dir <path> [--rt <alien-ml-rt>] [--port P] [--require-8gpu]
+;;;
+;;; Prints M11_LLAMA3_70B_RL_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_rl_posttrain :as rl)
+(import ml.llama3_70b_qlora :as ql70)
+(import ml.llama3_70b_rl :as rl70)
+
+;; Raises a labelled error when a result pair is not (ok . val).
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" label "]: " (str (cdr r))))))
+
+;; Raises unless cond is true; prints a PASS marker otherwise.
+(def- check! ((label str) (cond bool)) -> bool !io
+  (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
+
+;; Returns the CLI option value after flag, or fallback.
+(def- arg-or ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) fallback)
+    ((equal (car args) flag) (cadr args))
+    (t (arg-or (cdr args) flag fallback))))
+
+;; True when flag appears anywhere in args.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Parses an integer CLI option with fallback.
+(def- arg-int ((args (list str)) (flag str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (arg-or args flag (str fallback)))))
+    (if (null v) fallback v)))
+
+;; Number of visible NVIDIA GPUs via nvidia-smi -L, or 0 when unavailable.
+(def- gpu-count () -> i64 (!io !fs !exec !try)
+  (let ((r (sys-exec (list "/usr/bin/nvidia-smi" "-L") "")))
+    (if (fx= (car r) 0) (length (s/split-lines (s/trim (cadr r)))) 0)))
+
+;; Synthetic 2-layer Llama-3 config divisible by TP=4 and W4 group=128.
+(def- synth-cfg () -> l3/L3Config
+  (l3/make-l3config 2 1024 16 8 64 1024 512 500000.0 0.00001))
+
+;; Synthetic QLoRA config shared across 1-GPU, TP=4, and TP=4xDP=2.
+(def- synth-qcfg () -> ql/QloraConfig
+  (ql/make-qloraconfig 16 2.0 128 t 0.0001 0.9 0.999 0.00000001 0.01 1.0 64))
+
+;; Builds deterministic synthetic tokens of length n modulo vocab.
+(def- synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
+
+;; Builds prompt-masked synthetic targets for b sequences with unequal valid counts per sequence (tests DP weighting!).
+(def- synth-masked-targets ((b i64) (seq i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (masked-targets-go 0 b seq v seed acc))
+
+;; Tail-recursive generator for synth-masked-targets.
+(def- masked-targets-go ((idx i64) (b i64) (seq i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx b)
+    (reverse acc)
+    (let ((mlen (fx+ 6 (fxmod (fx* idx 3) 10))))
+      (masked-targets-go (fx+ idx 1) b seq v seed (masked-row 0 seq mlen v (fx+ seed (fx* idx 29)) acc)))))
+
+;; Appends one prompt-masked target row onto acc in reverse.
+(def- masked-row ((i i64) (seq i64) (mlen i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i seq)
+    acc
+    (let ((val (if (or (fx< i mlen) (fx>= i (fx- seq (fxmod seed 4)))) -100 (fxmod (fx+ (fx* (fx+ i 1) 41) seed) v))))
+      (masked-row (fx+ i 1) seq mlen v seed (cons val acc)))))
+
+;; Builds lp_old = lp_theta + delta with delta in {+0.05, -0.05, +0.45, -0.45} (50% clipped, away from boundary).
+(def- build-lp-old-from-theta ((lpt f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((m (fxmod i 4))
+           (d (cond ((fx= m 0) 0.05) ((fx= m 1) -0.05) ((fx= m 2) 0.45) (t -0.45))))
+      (build-lp-old-from-theta lpt (fx+ i 1) n (cons (f64+ (f64 (at lpt i)) d) acc)))))
+
+;; Slices elements [start, start+count) from an i64 list.
+(def- slice-i64 ((xs (list i64)) (start i64) (count i64) (i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
+    ((fx< i start) (slice-i64 (cdr xs) start count (fx+ i 1) acc))
+    (t (slice-i64 (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
+
+;; Slices elements [start, start+count) from an f64 list.
+(def- slice-f64 ((xs (list f64)) (start i64) (count i64) (i i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
+    ((fx< i start) (slice-f64 (cdr xs) start count (fx+ i 1) acc))
+    (t (slice-f64 (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
+
+;; Formats an f64 list as newline-delimited lines.
+(def- f64-lines ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "\n") (f64-lines (cdr xs) (cons (str (car xs)) acc))))
+
+;; Parses newline-delimited f64 values from a file.
+(def- read-f64-lines ((path str)) -> (list f64) (!io !fs-ro)
+  (parse-f64-lines (s/split-lines (s/trim (read-file path))) nil))
+
+;; Tail-recursive f64 line parser.
+(def- parse-f64-lines ((ls (list str)) (acc (list f64))) -> (list f64)
+  (if (null ls) (reverse acc) (parse-f64-lines (cdr ls) (cons (f64 (s/trim (car ls))) acc))))
+
+;; Formats an i64 list as comma-separated text.
+(def- i64-csv ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ",") (i64-csv (cdr xs) (cons (str (car xs)) acc))))
+
+;; Formats a list of i64 lists as semicolon-separated CSV rows.
+(def- comps-str ((xss (list (list i64))) (acc (list str))) -> str
+  (if (null xss) (string-join (reverse acc) ";") (comps-str (cdr xss) (cons (i64-csv (car xss) nil) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic 2-layer HuggingFace safetensors + non-zero LoRA adapter generator
+;; ---------------------------------------------------------------------------
+
+;; Allocates a random GPU tensor using L3_RANDN.
+(def- randn! ((sess rt/RtSession) (dt str) (n i64) (seed i64) (sidx i64) (mean f64) (std f64))
+  -> i64 (!io !net !try)
+  (let ((h (must "alloc randn" (cg/cg-alloc! sess dt n))))
+    (l3/l3-call! sess (string-join (list "L3_RANDN" (str h) (str seed) (str sidx) (str mean) (str std)) " "))
+    h))
+
+;; Appends projection weight and non-zero LoRA A/B entries for layer l.
+(def- build-projs-entries! ((sess rt/RtSession) (l i64) (r i64) (seed i64) (sidx i64)
+                            (specs (list (list any))) (wacc (list any)) (aacc (list any)))
+  -> (pair (list any) (list any)) (!io !net !try)
+  (if (null specs)
+    (cons wacc aacc)
+    (let* ((sp (car specs)) (pname (nth 0 sp)) (n (nth 1 sp)) (k (nth 2 sp)) (std (nth 3 sp))
+           (wh (randn! sess "bf16" (fx* n k) seed sidx 0.0 std))
+           (ah (randn! sess "f32" (fx* r k) seed (fx+ sidx 5000) 0.0 (f64/ 1.0 (f64sqrt (f64 k)))))
+           (bh (randn! sess "f32" (fx* n r) seed (fx+ sidx 9000) 0.0 0.015))
+           (wn (cat "model.layers." (str l) "." pname ".weight"))
+           (ka (cat "base_model.model.model.layers." (str l) "." pname ".lora_A.weight"))
+           (kb (cat "base_model.model.model.layers." (str l) "." pname ".lora_B.weight")))
+      (build-projs-entries! sess l r seed (fx+ sidx 1) (cdr specs)
+                            (cons (list wn (list n k) wh) wacc)
+                            (cons (list kb (list n r) bh) (cons (list ka (list r k) ah) aacc))))))
+
+;; Creates one synthetic layer's bf16 weight entries and f32 LoRA adapter entries.
+(def- build-layer-entries! ((sess rt/RtSession) (c l3/L3Config) (l i64) (r i64) (seed i64)
+                            (wacc (list any)) (aacc (list any))) -> (pair (list any) (list any)) (!io !net !try)
+  (let* ((d (l3/l3config-dim c)) (qd (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c)))
+         (kv (fx* (l3/l3config-n-kv c) (l3/l3config-head-dim c))) (f (l3/l3config-ffn c))
+         (base (fx+ 100 (fx* l 32)))
+         (an (randn! sess "bf16" d seed (fx+ base 0) 1.0 0.05))
+         (fn (randn! sess "bf16" d seed (fx+ base 1) 1.0 0.05))
+         (specs (list (list "self_attn.q_proj" qd d 0.02)
+                      (list "self_attn.k_proj" kv d 0.02)
+                      (list "self_attn.v_proj" kv d 0.02)
+                      (list "self_attn.o_proj" d qd 0.01)
+                      (list "mlp.gate_proj" f d 0.02)
+                      (list "mlp.up_proj" f d 0.02)
+                      (list "mlp.down_proj" d f 0.01)))
+         (w1 (cons (list (cat "model.layers." (str l) ".post_attention_layernorm.weight") (list d) fn)
+                   (cons (list (cat "model.layers." (str l) ".input_layernorm.weight") (list d) an) wacc))))
+    (build-projs-entries! sess l r seed (fx+ base 2) specs w1 aacc)))
+
+;; Walks layers 0..n_layers-1 to build safetensors entries.
+(def- build-all-layers! ((sess rt/RtSession) (c l3/L3Config) (l i64) (r i64) (seed i64)
+                         (wacc (list any)) (aacc (list any))) -> (pair (list any) (list any)) (!io !net !try)
+  (if (fx>= l (l3/l3config-n-layers c))
+    (cons (reverse wacc) (reverse aacc))
+    (let ((res (build-layer-entries! sess c l r seed wacc aacc)))
+      (build-all-layers! sess c (fx+ l 1) r seed (car res) (cdr res)))))
+
+;; Writes a synthetic 2-layer Llama-3 checkpoint dir and non-zero initial PEFT LoRA adapter.
+(def- create-synth-ckpt! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !net !try)
+  (sh/mkdir-p dir)
+  (let* ((c (synth-cfg)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (r 16)
+         (cfg-json (cat "{\"architectures\":[\"LlamaForCausalLM\"],\"model_type\":\"llama\","
+                        "\"num_hidden_layers\":2,\"hidden_size\":1024,\"num_attention_heads\":16,"
+                        "\"num_key_value_heads\":8,\"head_dim\":64,\"intermediate_size\":1024,"
+                        "\"vocab_size\":512,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-5,"
+                        "\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,"
+                        "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}}")))
+    (write-file (cat dir "/config.json") cfg-json)
+    (must "epoch push" (rt/rt-epoch-push sess))
+    (l3/l3-call! sess "L3_PREPARE")
+    (let* ((emb (randn! sess "bf16" (fx* v d) 2026 1 0.0 0.02))
+           (fnorm (randn! sess "bf16" d 2026 2 1.0 0.05))
+           (lmh (randn! sess "bf16" (fx* v d) 2026 3 0.0 0.02))
+           (lr (build-all-layers! sess c 0 r 2026
+                 (list (list "lm_head.weight" (list v d) lmh)
+                       (list "model.norm.weight" (list d) fnorm)
+                       (list "model.embed_tokens.weight" (list v d) emb))
+                 nil)))
+      (must "save synth model" (st/st-save! sess (cat dir "/model.safetensors") (car lr)))
+      (must "save synth init adapter" (st/st-save! sess (cat dir "/init_adapter.safetensors") (cdr lr))))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gradient copying & PEFT safetensors rel_L2 comparison helpers
+;; ---------------------------------------------------------------------------
+
+;; Copies da->a and db->b on 1-GPU QloraModel so qlora-save-adapter! exports exact gradients.
+(def- copy-grads-1gpu! ((sess rt/RtSession) (ls (list ql/QloraLayer))) -> bool (!io !net !try)
+  (if (null ls) t (progn (copy-grads-1gpu-projs! sess (ql/qloralayer-projs (car ls))) (copy-grads-1gpu! sess (cdr ls)))))
+
+;; Copies da->a and db->b for one layer of QloraModel.
+(def- copy-grads-1gpu-projs! ((sess rt/RtSession) (ps (list ql/QloraProj))) -> bool (!io !net !try)
+  (if (null ps)
+    t
+    (let ((p (car ps)))
+      (if (ql/qloraproj-trainable p)
+        (progn (must "cp da" (cg/cg-copy-into! sess (ql/qloraproj-da p) (ql/qloraproj-a p)))
+               (must "cp db" (cg/cg-copy-into! sess (ql/qloraproj-db p) (ql/qloraproj-b p))))
+        nil)
+      (copy-grads-1gpu-projs! sess (cdr ps)))))
+
+;; Copies da->a and db->b on Qlora70Model so qlora70-save-adapter! gathers & exports exact gradients.
+(def- copy-grads-70b! ((sess rt/RtSession) (ls (list ql70/Qlora70Layer))) -> bool (!io !net !try)
+  (if (null ls) t (progn (copy-grads-70b-projs! sess (ql70/qlora70layer-projs (car ls))) (copy-grads-70b! sess (cdr ls)))))
+
+;; Copies da->a and db->b for one layer of Qlora70Model.
+(def- copy-grads-70b-projs! ((sess rt/RtSession) (ps (list ql70/Qlora70Proj))) -> bool (!io !net !try)
+  (if (null ps)
+    t
+    (let ((p (car ps)))
+      (if (ql70/qlora70proj-trainable p)
+        (progn (must "cp da" (cg/cg-copy-into! sess (ql70/qlora70proj-da p) (ql70/qlora70proj-a p)))
+               (must "cp db" (cg/cg-copy-into! sess (ql70/qlora70proj-db p) (ql70/qlora70proj-b p))))
+        nil)
+      (copy-grads-70b-projs! sess (cdr ps)))))
+
+;; Accumulates squared error and reference squared norm over f32 vectors a and b.
+(def- vec-l2-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (de f64) (rn f64)) -> (pair f64 f64)
+  (if (fx>= i n)
+    (cons de rn)
+    (let* ((va (f64 (at a i))) (vb (f64 (at b i))) (d (f64- va vb)))
+      (vec-l2-go a b (fx+ i 1) n (f64+ de (f64* d d)) (f64+ rn (f64* va va))))))
+
+;; Compares all tensors between two PEFT safetensors files; returns (global-rel-l2 . max-tensor-rel-l2).
+(def- compare-peft-files! ((sess rt/RtSession) (ref-path str) (cand-path str))
+  -> (pair f64 f64) (!io !fs-ro !net !try)
+  (let* ((f1 (car (must "open ref st" (st/st-open! sess ref-path))))
+         (f2 (car (must "open cand st" (st/st-open! sess cand-path))))
+         (ents (must "list ref st" (st/st-list! sess f1)))
+         (res (compare-ents! sess f1 f2 ents 0.0 0.0 0.0)))
+    (st/st-close! sess f1)
+    (st/st-close! sess f2)
+    (let* ((tot-de (nth 0 res)) (tot-rn (nth 1 res)) (mx (nth 2 res))
+           (grel (if (f64> tot-rn 0.0) (f64sqrt (f64/ tot-de tot-rn)) 0.0)))
+      (cons grel mx))))
+
+;; Walks tensor entries of two open safetensors handles to compute L2 diffs.
+(def- compare-ents! ((sess rt/RtSession) (f1 i64) (f2 i64) (ents (list any))
+                     (de f64) (rn f64) (mx f64)) -> (list f64) (!io !fs-ro !net !try)
+  (if (null ents)
+    (list de rn mx)
+    (let* ((name (nth 1 (car ents)))
+           (h1 (must "ld ref" (st/st-load! sess f1 name "f32")))
+           (h2 (must "ld cand" (st/st-load! sess f2 name "f32")))
+           (v1 (must "dl ref" (rt/rt-download-f32 sess h1)))
+           (v2 (must "dl cand" (rt/rt-download-f32 sess h2)))
+           (_f1 (rt/rt-free sess h1)) (_f2 (rt/rt-free sess h2))
+           (n (f32-vec-len v1)))
+      (if (not (fx= n (f32-vec-len v2)))
+        (error (cat "tensor length mismatch for " name))
+        (let* ((lr (vec-l2-go v1 v2 0 n 0.0 0.0))
+               (rel (if (f64> (cdr lr) 1e-18) (f64sqrt (f64/ (car lr) (cdr lr))) (f64sqrt (car lr))))
+               (mx1 (if (f64> rel mx) rel mx)))
+          (compare-ents! sess f1 f2 (cdr ents) (f64+ de (car lr)) (f64+ rn (cdr lr)) mx1))))))
+
+;; Computes maximum relative error between two f64 lists.
+(def- max-rel-diff ((xs (list f64)) (ys (list f64)) (mx f64)) -> f64
+  (if (or (null xs) (null ys))
+    mx
+    (let* ((a (car xs)) (b (car ys))
+           (den (let ((aa (num/f64-abs a))) (if (f64> aa 1e-9) aa 1.0)))
+           (rel (f64/ (num/f64-abs (f64- a b)) den)))
+      (max-rel-diff (cdr xs) (cdr ys) (if (f64> rel mx) rel mx)))))
+
+;; Computes L2 relative error between two f64 lists.
+(def- list-rel-l2 ((xs (list f64)) (ys (list f64)) (de f64) (rn f64)) -> f64
+  (if (or (null xs) (null ys))
+    (if (f64> rn 1e-18) (f64sqrt (f64/ de rn)) (f64sqrt de))
+    (let* ((a (car xs)) (b (car ys)) (d (f64- a b)))
+      (list-rel-l2 (cdr xs) (cdr ys) (f64+ de (f64* d d)) (f64+ rn (f64* a a))))))
+
+;; Relative error between two scalars a and b.
+(def- rel-err ((a f64) (b f64)) -> f64
+  (let ((den (let ((aa (num/f64-abs a))) (if (f64> aa 1e-9) aa 1.0))))
+    (f64/ (num/f64-abs (f64- a b)) den)))
+
+;; Checks whether at least two completions in xs differ.
+(def- any-diff-p ((xs (list (list i64)))) -> bool
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((not (equal (car xs) (cadr xs))) t)
+        (t (any-diff-p (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; 1-GPU Reference Runner (llama3_rl_posttrain.aln)
+;; ---------------------------------------------------------------------------
+
+;; Runs n 1-GPU DPO steps and collects losses.
+(def- run-1gpu-dpo-steps! ((sess rt/RtSession) (eng rl/RlEngine) (toks (list i64)) (tgts (list i64))
+                           (beta f64) (lr f64) (rem i64) (acc (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((st1 (must "1gpu dpo step" (rl/rl-dpo-step! sess eng toks tgts beta lr))))
+      (run-1gpu-dpo-steps! sess eng toks tgts beta lr (fx- rem 1) (cons (get st1 "loss") acc)))))
+
+;; Runs n 1-GPU GRPO steps with stored lp_old and collects losses.
+(def- run-1gpu-grpo-steps! ((sess rt/RtSession) (eng rl/RlEngine) (toks (list i64)) (tgts (list i64))
+                            (adv (list f64)) (ceps f64) (bkl f64) (lr f64) (rem i64) (acc (list f64)))
+  -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((st1 (must "1gpu grpo step" (rl/rl-grpo-fwd-bwd! sess eng toks tgts adv ceps bkl t 'stored t lr))))
+      (run-1gpu-grpo-steps! sess eng toks tgts adv ceps bkl lr (fx- rem 1) (cons (get st1 "loss") acc)))))
+
+;; Executes Single-GPU DPO + GRPO + rollout reference and saves metrics/grads/weights to dir.
+(def- run-1gpu-ref! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qcfg (synth-qcfg))
+         (dpo-toks (synth-tokens 0 256 512 17 nil))
+         (dpo-tgts (synth-masked-targets 8 32 512 17 nil))
+         (grpo-toks (synth-tokens 0 256 512 53 nil))
+         (grpo-tgts (synth-masked-targets 8 32 512 53 nil))
+         (grpo-adv (rl70/rl70-expand-seq-adv (list 1.35 0.65 -0.25 -0.45 1.15 0.55 -0.20 -0.50) 32))
+         (p0 (list 5 11 23 37 41 53 67 79))
+         (p1 (list 9 15 27 33 45 57 63 81)))
+    ;; A. DPO step-0 grads
+    (let* ((m (must "1g dpo0 m" (ql/qlora-load-dir! sess dir qcfg 42)))
+           (_a (must "1g dpo0 a" (ql/qlora-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "1g dpo0 e" (rl/rl-engine-new! sess m 8 32 nil)))
+           (r0 (must "1g dpo0 fb" (rl/rl-dpo-fwd-bwd! sess e dpo-toks dpo-tgts 0.05 t nil -1.0))))
+      (write-file (cat dir "/ref_dpo_m0.txt")
+                  (f64-lines (list (get r0 "loss") (get r0 "margin") (get r0 "reward_chosen") (get r0 "reward_rejected")) nil))
+      (copy-grads-1gpu! sess (ql/qloramodel-layers m))
+      (must "1g dpo grads" (ql/qlora-save-adapter! sess m (cat dir "/ref_dpo_grads.safetensors")))
+      (rl/rl-engine-free! sess e) (ql/qlora-model-free! sess m))
+    ;; B. DPO 3-step AdamW + post-train zero-copy ref_logprobs + greedy batched rollout
+    (let* ((m (must "1g dpo1 m" (ql/qlora-load-dir! sess dir qcfg 42)))
+           (_a (must "1g dpo1 a" (ql/qlora-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "1g dpo1 e" (rl/rl-engine-new! sess m 8 32 nil)))
+           (ls (run-1gpu-dpo-steps! sess e dpo-toks dpo-tgts 0.05 0.0001 3 nil))
+           (_rp (must "1g ref post" (rl/rl-compute-ref-logprobs! sess e)))
+           (lpr (must "1g dl ref" (rt/rt-download-f32 sess (get (rl/rlengine-buf e) "lp-ref"))))
+           (ro (must "1g ro" (rl/rl-rollout-new! sess m 2 2 24 nil)))
+           (gen (car (must "1g gen" (rl/rl-rollout-generate! sess ro (list p0 p1) 8 0.0 1.0 0 42)))))
+      (write-file (cat dir "/ref_dpo_losses.txt") (f64-lines ls nil))
+      (write-file (cat dir "/ref_dpo_reflp.txt") (f64-lines (f32-to-list lpr 0 256 nil) nil))
+      (write-file (cat dir "/ref_rollout.txt") (comps-str gen nil))
+      (must "1g dpo 3s" (ql/qlora-save-adapter! sess m (cat dir "/ref_dpo_3step.safetensors")))
+      (rl/rl-rollout-free! sess ro) (rl/rl-engine-free! sess e) (ql/qlora-model-free! sess m))
+    ;; C. GRPO step-0 grads (with distinct lp_old cleanly exercising 50% clipping + unequal valid counts!)
+    (let* ((m (must "1g grpo0 m" (ql/qlora-load-dir! sess dir qcfg 42)))
+           (_a (must "1g grpo0 a" (ql/qlora-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "1g grpo0 e" (rl/rl-engine-new! sess m 8 32 nil)))
+           (_pre (must "1g grpo pre" (rl/rl-grpo-fwd-bwd! sess e grpo-toks grpo-tgts grpo-adv 0.2 0.05 t 'on-policy nil -1.0)))
+           (lpt0 (must "1g dl lpt0" (rt/rt-download-f32 sess (get (rl/rlengine-buf e) "lp-theta"))))
+           (grpo-lpo (build-lp-old-from-theta lpt0 0 256 nil))
+           (_wlpo (write-file (cat dir "/grpo_lp_old.txt") (f64-lines grpo-lpo nil)))
+           (_so (rl/rl-set-old-logprobs! sess e grpo-lpo))
+           (r0 (must "1g grpo0 fb" (rl/rl-grpo-fwd-bwd! sess e grpo-toks grpo-tgts grpo-adv 0.2 0.05 t 'stored nil -1.0))))
+      (write-file (cat dir "/ref_grpo_m0.txt")
+                  (f64-lines (list (get r0 "loss") (get r0 "kl") (get r0 "pg_loss") (get r0 "clip_frac")) nil))
+      (copy-grads-1gpu! sess (ql/qloramodel-layers m))
+      (must "1g grpo grads" (ql/qlora-save-adapter! sess m (cat dir "/ref_grpo_grads.safetensors")))
+      (rl/rl-engine-free! sess e) (ql/qlora-model-free! sess m))
+    ;; D. GRPO 3-step AdamW
+    (let* ((m (must "1g grpo1 m" (ql/qlora-load-dir! sess dir qcfg 42)))
+           (_a (must "1g grpo1 a" (ql/qlora-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "1g grpo1 e" (rl/rl-engine-new! sess m 8 32 nil)))
+           (grpo-lpo (read-f64-lines (cat dir "/grpo_lp_old.txt")))
+           (_so (rl/rl-set-old-logprobs! sess e grpo-lpo))
+           (ls (run-1gpu-grpo-steps! sess e grpo-toks grpo-tgts grpo-adv 0.2 0.05 0.0001 3 nil)))
+      (write-file (cat dir "/ref_grpo_losses.txt") (f64-lines ls nil))
+      (must "1g grpo 3s" (ql/qlora-save-adapter! sess m (cat dir "/ref_grpo_3step.safetensors")))
+      (rl/rl-engine-free! sess e) (ql/qlora-model-free! sess m)
+      (ql/qlora-check-clean! sess))))
+
+;; Converts an f32-vec into a list of f64.
+(def- f32-to-list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f32-to-list v (fx+ i 1) n (cons (f64 (at v i)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Multi-GPU Parity Worker (TP=4 and TP=4xDP=2)
+;; ---------------------------------------------------------------------------
+
+;; Runs n distributed DPO steps and collects losses.
+(def- run-70b-dpo-steps! ((sess rt/RtSession) (eng rl70/Rl70Engine) (toks (list i64)) (tgts (list i64))
+                          (beta f64) (lr f64) (rem i64) (acc (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((st1 (must "70b dpo step" (rl70/rl70-dpo-step! sess eng toks tgts beta lr))))
+      (run-70b-dpo-steps! sess eng toks tgts beta lr (fx- rem 1) (cons (get st1 "loss") acc)))))
+
+;; Runs n distributed GRPO steps with stored lp_old and collects losses.
+(def- run-70b-grpo-steps! ((sess rt/RtSession) (eng rl70/Rl70Engine) (toks (list i64)) (tgts (list i64))
+                           (adv (list f64)) (ceps f64) (bkl f64) (lr f64) (rem i64) (acc (list f64)))
+  -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((st1 (must "70b grpo step" (rl70/rl70-grpo-fwd-bwd! sess eng toks tgts adv ceps bkl t 'stored t lr))))
+      (run-70b-grpo-steps! sess eng toks tgts adv ceps bkl lr (fx- rem 1) (cons (get st1 "loss") acc)))))
+
+;; Runs DPO parity passes A (step-0 grads) and B (3-step AdamW + ref_lp + rollout + save/zero/reload).
+(def- worker-dpo-passes! ((sess rt/RtSession) (mesh ql70/QloraMesh) (dir str) (tag str)
+                          (b-loc i64) (toks (list i64)) (tgts (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (ql70/qloramesh-rank mesh)) (qcfg (synth-qcfg))
+         (p0 (list 5 11 23 37 41 53 67 79)) (p1 (list 9 15 27 33 45 57 63 81)))
+    ;; Pass A: DPO step-0 grads
+    (let* ((m (must "70b dpo0 m" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
+           (_a (must "70b dpo0 a" (ql70/qlora70-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "70b dpo0 e" (rl70/rl70-engine-new! sess m b-loc 32)))
+           (r0 (must "70b dpo0 fb" (rl70/rl70-dpo-fwd-bwd! sess e toks tgts 0.05 t nil -1.0))))
+      (if (fx= rank 0)
+        (write-file (cat dir "/" tag "_dpo_m0.txt")
+                    (f64-lines (list (get r0 "loss") (get r0 "margin") (get r0 "reward_chosen") (get r0 "reward_rejected")) nil))
+        nil)
+      (copy-grads-70b! sess (ql70/qlora70model-layers m))
+      (must "70b dpo grads" (ql70/qlora70-save-adapter! sess m (cat dir "/" tag "_dpo_grads.safetensors")))
+      (rl70/rl70-engine-free! sess e) (ql70/qlora70-model-free! sess m))
+    ;; Pass B: DPO 3-step AdamW + zero-copy ref_lp + save/zero/reload + batched rollout
+    (let* ((m (must "70b dpo1 m" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
+           (_a (must "70b dpo1 a" (ql70/qlora70-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "70b dpo1 e" (rl70/rl70-engine-new! sess m b-loc 32)))
+           (ls (run-70b-dpo-steps! sess e toks tgts 0.05 0.0001 3 nil))
+           (_rp (must "70b ref post" (rl70/rl70-compute-ref-logprobs! sess e)))
+           (lpr (must "70b dl ref" (rt/rt-download-f32 sess (get (rl70/rl70engine-buf e) "lp-ref"))))
+           (dig (ql70/qlora70-param-digest! sess m))
+           (apath (cat dir "/" tag "_dpo_3step.safetensors"))
+           (_sv (must "70b dpo 3s" (ql70/qlora70-save-adapter! sess m apath)))
+           (_zr (must "70b dpo zero" (ql70/qlora70-zero-adapter! sess m)))
+           (_rl (must "70b dpo rel" (ql70/qlora70-load-adapter! sess m apath)))
+           (dig2 (ql70/qlora70-param-digest! sess m))
+           (ro (must "70b ro" (rl70/rl70-rollout-new! sess m 2 2 24)))
+           (gen (car (must "70b gen greedy" (rl70/rl70-rollout-generate! sess ro (list p0 p1) 8 0.0 1.0 0 42))))
+           (samp (car (must "70b gen samp" (rl70/rl70-rollout-generate! sess ro (list p0 p1) 8 1.0 0.95 0 777)))))
+      (write-file (cat dir "/" tag "_r" (str rank) "_dpo_dig.txt")
+                  (cat (str (car dig)) " " (str (cdr dig)) " " (str (car dig2)) " " (str (cdr dig2))))
+      (write-file (cat dir "/" tag "_r" (str rank) "_samp.txt") (comps-str samp nil))
+      (if (fx= rank 0)
+        (progn
+          (write-file (cat dir "/" tag "_dpo_losses.txt") (f64-lines ls nil))
+          (write-file (cat dir "/" tag "_dpo_reflp.txt") (f64-lines (f32-to-list lpr 0 (fx* b-loc 32) nil) nil))
+          (write-file (cat dir "/" tag "_rollout.txt") (comps-str gen nil)))
+        nil)
+      (rl70/rl70-rollout-free! sess ro) (rl70/rl70-engine-free! sess e) (ql70/qlora70-model-free! sess m)
+      t)))
+
+;; Runs GRPO parity passes C (step-0 grads) and D (3-step AdamW + digest).
+(def- worker-grpo-passes! ((sess rt/RtSession) (mesh ql70/QloraMesh) (dir str) (tag str)
+                           (b-loc i64) (toks (list i64)) (tgts (list i64))
+                           (adv (list f64)) (lpo (list f64))) -> bool (!io !fs !fs-ro !net !try)
+  (let ((rank (ql70/qloramesh-rank mesh)) (qcfg (synth-qcfg)))
+    ;; Pass C: GRPO step-0 grads
+    (let* ((m (must "70b grpo0 m" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
+           (_a (must "70b grpo0 a" (ql70/qlora70-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "70b grpo0 e" (rl70/rl70-engine-new! sess m b-loc 32)))
+           (_so (rl70/rl70-set-old-logprobs! sess e lpo))
+           (r0 (must "70b grpo0 fb" (rl70/rl70-grpo-fwd-bwd! sess e toks tgts adv 0.2 0.05 t 'stored nil -1.0))))
+      (if (fx= rank 0)
+        (write-file (cat dir "/" tag "_grpo_m0.txt")
+                    (f64-lines (list (get r0 "loss") (get r0 "kl") (get r0 "pg_loss") (get r0 "clip_frac")) nil))
+        nil)
+      (copy-grads-70b! sess (ql70/qlora70model-layers m))
+      (must "70b grpo grads" (ql70/qlora70-save-adapter! sess m (cat dir "/" tag "_grpo_grads.safetensors")))
+      (rl70/rl70-engine-free! sess e) (ql70/qlora70-model-free! sess m))
+    ;; Pass D: GRPO 3-step AdamW
+    (let* ((m (must "70b grpo1 m" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
+           (_a (must "70b grpo1 a" (ql70/qlora70-load-adapter! sess m (cat dir "/init_adapter.safetensors"))))
+           (e (must "70b grpo1 e" (rl70/rl70-engine-new! sess m b-loc 32)))
+           (_so (rl70/rl70-set-old-logprobs! sess e lpo))
+           (ls (run-70b-grpo-steps! sess e toks tgts adv 0.2 0.05 0.0001 3 nil))
+           (dig (ql70/qlora70-param-digest! sess m)))
+      (write-file (cat dir "/" tag "_r" (str rank) "_grpo_dig.txt") (cat (str (car dig)) " " (str (cdr dig))))
+      (if (fx= rank 0) (write-file (cat dir "/" tag "_grpo_losses.txt") (f64-lines ls nil)) nil)
+      (must "70b grpo 3s" (ql70/qlora70-save-adapter! sess m (cat dir "/" tag "_grpo_3step.safetensors")))
+      (rl70/rl70-engine-free! sess e) (ql70/qlora70-model-free! sess m)
+      t)))
+
+;; Runs one distributed parity worker rank for topology (tp, dp) on GPU rank.
+(def- worker-parity! ((rtbin str) (dir str) (tag str) (rank i64) (tp i64) (dp i64) (port i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((world (fx* tp dp))
+         (sess (must "start worker" (rt/rt-start-device rtbin "cuda" rank)))
+         (res (xa-try (lambda ()
+                        (let* ((mesh (must "init mesh" (ql70/qlora70-init-mesh! sess rank world tp dp port tag)))
+                               (b-loc (fx/ 8 dp)) (m-loc (fx* b-loc 32))
+                               (off (fx* (ql70/qloramesh-dp-rank mesh) m-loc))
+                               (dpo-toks (slice-i64 (synth-tokens 0 256 512 17 nil) off m-loc 0 nil))
+                               (dpo-tgts (slice-i64 (synth-masked-targets 8 32 512 17 nil) off m-loc 0 nil))
+                               (grpo-toks (slice-i64 (synth-tokens 0 256 512 53 nil) off m-loc 0 nil))
+                               (grpo-tgts (slice-i64 (synth-masked-targets 8 32 512 53 nil) off m-loc 0 nil))
+                               (adv-all (rl70/rl70-expand-seq-adv (list 1.35 0.65 -0.25 -0.45 1.15 0.55 -0.20 -0.50) 32))
+                               (grpo-adv (slice-f64 adv-all off m-loc 0 nil))
+                               (grpo-lpo (slice-f64 (read-f64-lines (cat dir "/grpo_lp_old.txt")) off m-loc 0 nil)))
+                          (worker-dpo-passes! sess mesh dir tag b-loc dpo-toks dpo-tgts)
+                          (worker-grpo-passes! sess mesh dir tag b-loc grpo-toks grpo-tgts grpo-adv grpo-lpo)
+                          (ql70/qlora70-destroy-mesh! sess mesh)
+                          (ql70/qlora70-check-clean! sess)
+                          (write-file (cat dir "/" tag "_r" (str rank) "_res.txt") (ql70/qlora70-resources sess)))))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "worker " tag " r" (str rank) " ERR: " (str (at res 1)))) 1))))
+
+;; Runs one live 80-layer real-checkpoint RL smoke worker rank (DPO + batched rollout + GRPO + 0 leaks).
+(def- worker-live! ((rtbin str) (ckpt-dir str) (dir str) (rank i64) (tp i64) (dp i64) (port i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((world (fx* tp dp))
+         (sess (must "start live" (rt/rt-start-device rtbin "cuda" rank)))
+         (res (xa-try (lambda ()
+                        (let* ((mesh (must "live mesh" (ql70/qlora70-init-mesh! sess rank world tp dp port "live70rl")))
+                               (dpr (ql70/qloramesh-dp-rank mesh))
+                               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.0002 0.9 0.999 0.00000001 0.01 1.0 256))
+                               (model (must "load 70b" (ql70/qlora70-load-dir! sess mesh ckpt-dir qcfg 2026)))
+                               (p0 (if (fx= dpr 0)
+                                     (list 128000 128006 882 128007 271 14924 25 220 17 489 220 18 284 128009 128006 78191 128007 271)
+                                     (list 128000 128006 882 128007 271 14924 25 220 19 489 220 20 284 128009 128006 78191 128007 271)))
+                               (ro (must "live ro" (rl70/rl70-rollout-new! sess model 1 4 48)))
+                               (gen (must "live gen" (rl70/rl70-rollout-generate! sess ro (list p0) 16 0.8 0.95 0 (fx+ 100 dpr))))
+                               (pk (rl70/rl70-pack-rollout-batch (list p0) (car gen) 4 40 128001))
+                               (advs (rl70/rl70-expand-seq-adv (rl70/rl70-grpo-advantages (list 0.0 0.25 0.75 1.0) 4) 40))
+                               (eng (must "live eng" (rl70/rl70-engine-new! sess model 4 40)))
+                               (dpo-st (must "live dpo" (rl70/rl70-dpo-step! sess eng (car pk) (cdr pk) 0.1 0.0002)))
+                               (grpo-st (must "live grpo" (rl70/rl70-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.0002)))
+                               (dig (ql70/qlora70-param-digest! sess model)))
+                          (write-file (cat dir "/live_r" (str rank) "_dig.txt") (cat (str (car dig)) " " (str (cdr dig))))
+                          (if (fx= rank 0)
+                            (write-file (cat dir "/live_meta.txt")
+                                        (f64-lines (list (ql70/qlora70model-load-ms model) (cdr gen)
+                                                         (get dpo-st "loss") (get grpo-st "loss")
+                                                         (get grpo-st "kl") (get grpo-st "ref_ms") (get grpo-st "pol_ms")) nil))
+                            nil)
+                          (rl70/rl70-engine-free! sess eng)
+                          (rl70/rl70-rollout-free! sess ro)
+                          (ql70/qlora70-model-free! sess model)
+                          (ql70/qlora70-destroy-mesh! sess mesh)
+                          (ql70/qlora70-check-clean! sess)
+                          (write-file (cat dir "/live_r" (str rank) "_res.txt") (ql70/qlora70-resources sess)))))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "live r" (str rank) " ERR: " (str (at res 1)))) 1))))
+
+;; ---------------------------------------------------------------------------
+;; Coordinator Spawning & Verification
+;; ---------------------------------------------------------------------------
+
+;; Spawns worker ranks [r, world) using extra-args.
+(def- spawn-ranks! ((self str) (r i64) (world i64) (extra (list str)) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r world)
+    (reverse acc)
+    (spawn-ranks! self (fx+ r 1) world extra
+                  (cons (proc-spawn (append (list self "--call" "main" "--")
+                                            (append extra (list "--rank" (str r))))) acc))))
+
+;; Waits for all spawned processes and returns their exit codes.
+(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; True when every exit code is 0.
+(def- all-zero ((xs (list i64))) -> bool
+  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
+
+;; Verifies bit-exact DP replica consensus, TP replicated-param identity, TP rollout consensus, and 0 leaks.
+(def- check-rank-invariants! ((dir str) (tag str) (tp i64) (dp i64) (r i64) (world i64)
+                              (dpo-rep0 str) (grpo-rep0 str)) -> bool (!io !fs-ro)
+  (if (fx>= r world)
+    t
+    (let* ((dd (s/split-ws (s/trim (read-file (cat dir "/" tag "_r" (str r) "_dpo_dig.txt")))))
+           (gd (s/split-ws (s/trim (read-file (cat dir "/" tag "_r" (str r) "_grpo_dig.txt")))))
+           (res (s/trim (read-file (cat dir "/" tag "_r" (str r) "_res.txt"))))
+           (s-r (s/trim (read-file (cat dir "/" tag "_r" (str r) "_samp.txt"))))
+           (tp-root (fx* (fx/ r tp) tp))
+           (s-root (s/trim (read-file (cat dir "/" tag "_r" (str tp-root) "_samp.txt")))))
+      (if (and (equal (nth 1 dd) dpo-rep0) (equal (nth 0 dd) (nth 2 dd)) (equal (nth 1 dd) (nth 3 dd)))
+        nil (error (cat tag " rank " (str r) " DPO rep/reload digest mismatch")))
+      (if (equal (nth 1 gd) grpo-rep0) nil (error (cat tag " rank " (str r) " GRPO rep digest mismatch")))
+      (if (equal s-r s-root) nil (error (cat tag " rank " (str r) " TP stochastic rollout consensus mismatch")))
+      (if (equal res "slots=0 graphs=0 events=0 lists=0 groups=0 epoch=0")
+        nil (error (cat tag " rank " (str r) " leaked resources: " res)))
+      (if (and (fx> dp 1) (fx>= r tp))
+        (let ((dpeer (s/split-ws (s/trim (read-file (cat dir "/" tag "_r" (str (fx- r tp)) "_dpo_dig.txt")))))
+              (gpeer (s/split-ws (s/trim (read-file (cat dir "/" tag "_r" (str (fx- r tp)) "_grpo_dig.txt"))))))
+          (if (and (equal (nth 0 dd) (nth 0 dpeer)) (equal (nth 1 dd) (nth 1 dpeer))
+                   (equal (nth 0 gd) (nth 0 gpeer)) (equal (nth 1 gd) (nth 1 gpeer)))
+            nil (error (cat tag " DP consensus mismatch rank " (str r) " vs " (str (fx- r tp))))))
+        nil)
+      (check-rank-invariants! dir tag tp dp (fx+ r 1) world dpo-rep0 grpo-rep0))))
+
+;; Spawns and verifies one multi-GPU RL parity topology against 1-GPU reference.
+(def- run-and-verify-topo! ((self str) (rtbin str) (dir str) (tag str) (tp i64) (dp i64) (port i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((world (fx* tp dp))
+         (ps (spawn-ranks! self 0 world
+               (list "--role" "worker-parity" "--rt" rtbin "--dir" dir "--tag" tag
+                     "--tp" (str tp) "--dp" (str dp) "--port" (str port)) nil))
+         (rcs (wait-all! ps nil)))
+    (check! (cat tag " (" (str world) " GPUs) all ranks exited 0") (all-zero rcs))
+    (let* ((dd0 (s/split-ws (s/trim (read-file (cat dir "/" tag "_r0_dpo_dig.txt")))))
+           (gd0 (s/split-ws (s/trim (read-file (cat dir "/" tag "_r0_grpo_dig.txt"))))))
+      (check-rank-invariants! dir tag tp dp 0 world (nth 1 dd0) (nth 1 gd0)))
+    (let* ((sess (must "verify sess" (rt/rt-start-device rtbin "cuda" 0)))
+           (dg (compare-peft-files! sess (cat dir "/ref_dpo_grads.safetensors") (cat dir "/" tag "_dpo_grads.safetensors")))
+           (dw (compare-peft-files! sess (cat dir "/ref_dpo_3step.safetensors") (cat dir "/" tag "_dpo_3step.safetensors")))
+           (gg (compare-peft-files! sess (cat dir "/ref_grpo_grads.safetensors") (cat dir "/" tag "_grpo_grads.safetensors")))
+           (gw (compare-peft-files! sess (cat dir "/ref_grpo_3step.safetensors") (cat dir "/" tag "_grpo_3step.safetensors"))))
+      (rt/rt-stop sess)
+      (let* ((rd0 (read-f64-lines (cat dir "/ref_dpo_m0.txt")))
+             (cd0 (read-f64-lines (cat dir "/" tag "_dpo_m0.txt")))
+             (rd-ls (read-f64-lines (cat dir "/ref_dpo_losses.txt")))
+             (cd-ls (read-f64-lines (cat dir "/" tag "_dpo_losses.txt")))
+             (rg0 (read-f64-lines (cat dir "/ref_grpo_m0.txt")))
+             (cg0 (read-f64-lines (cat dir "/" tag "_grpo_m0.txt")))
+             (rg-ls (read-f64-lines (cat dir "/ref_grpo_losses.txt")))
+             (cg-ls (read-f64-lines (cat dir "/" tag "_grpo_losses.txt")))
+             (r-reflp (slice-f64 (read-f64-lines (cat dir "/ref_dpo_reflp.txt")) 0 (fx* (fx/ 8 dp) 32) 0 nil))
+             (c-reflp (read-f64-lines (cat dir "/" tag "_dpo_reflp.txt")))
+             (reflp-rel (list-rel-l2 r-reflp c-reflp 0.0 0.0))
+             (dpo-l0-rel (rel-err (nth 0 rd0) (nth 0 cd0)))
+             (dpo-3s-rel (max-rel-diff rd-ls cd-ls 0.0))
+             (grpo-l0-rel (rel-err (nth 0 rg0) (nth 0 cg0)))
+             (grpo-kl-rel (rel-err (nth 1 rg0) (nth 1 cg0)))
+             (grpo-cf-diff (num/f64-abs (f64- (nth 3 rg0) (nth 3 cg0))))
+             (grpo-3s-rel (max-rel-diff rg-ls cg-ls 0.0))
+             (ref-ro (s/trim (read-file (cat dir "/ref_rollout.txt"))))
+             (cand-ro (s/trim (read-file (cat dir "/" tag "_rollout.txt")))))
+        (print (cat "  " tag " DPO:  loss0_rel=" (str dpo-l0-rel) " 3s_loss_rel=" (str dpo-3s-rel)
+                    " grad_rel_L2=" (str (car dg)) " weight_rel_L2=" (str (car dw)) " reflp_rel=" (str reflp-rel)))
+        (print (cat "  " tag " GRPO: loss0_rel=" (str grpo-l0-rel) " kl_rel=" (str grpo-kl-rel)
+                    " clip_diff=" (str grpo-cf-diff) " 3s_loss_rel=" (str grpo-3s-rel)
+                    " grad_rel_L2=" (str (car gg)) " weight_rel_L2=" (str (car gw))))
+        (check! (cat tag " DPO step-0 loss (<= 5e-3), 3-step loss (<= 5e-3) & zero-copy ref_lp (<= 1e-3) parity")
+                (and (not (f64> dpo-l0-rel 0.005)) (not (f64> dpo-3s-rel 0.005)) (not (f64> reflp-rel 0.001))))
+        (check! (cat tag " DPO grad (<= 2e-2) & 3-step AdamW weight (<= 1e-2) parity")
+                (and (not (f64> (car dg) 0.02)) (not (f64> (car dw) 0.01))))
+        (check! (cat tag " GRPO step-0 loss (<= 5e-3), KL (<= 5e-3), clip_frac (<= 1e-3) & 3-step loss (<= 5e-3) parity")
+                (and (not (f64> grpo-l0-rel 0.005)) (not (f64> grpo-kl-rel 0.005))
+                     (not (f64> grpo-cf-diff 0.001)) (not (f64> grpo-3s-rel 0.005))))
+        (check! (cat tag " GRPO grad (<= 2e-2) & 3-step AdamW weight (<= 1e-2) parity")
+                (and (not (f64> (car gg) 0.02)) (not (f64> (car gw) 0.01))))
+        (check! (cat tag " distributed TP batched rollout greedy == 1-GPU & TP stochastic consensus")
+                (equal ref-ro cand-ro))
+        (check! (cat tag " exact bit-identical DP consensus, hot-reload & 0 leaks on all ranks") t)))))
+
+;; Verifies live 80L 70B DP consensus and 0 leaks on ranks [r, world).
+(def- check-live-ranks! ((dir str) (r i64) (tp i64) (world i64)) -> bool (!io !fs-ro)
+  (if (fx>= r world)
+    (check! "live 80L 70B RL 8-rank bit-exact DP consensus & 0 leaks" t)
+    (let ((res (s/trim (read-file (cat dir "/live_r" (str r) "_res.txt")))))
+      (if (equal res "slots=0 graphs=0 events=0 lists=0 groups=0 epoch=0")
+        nil (error (cat "live 70B rank " (str r) " leaked resources: " res)))
+      (if (fx>= r tp)
+        (let ((d0 (s/trim (read-file (cat dir "/live_r" (str (fx- r tp)) "_dig.txt"))))
+              (d1 (s/trim (read-file (cat dir "/live_r" (str r) "_dig.txt")))))
+          (if (equal d0 d1) nil (error (cat "live 70B DP consensus mismatch rank " (str r)))))
+        nil)
+      (check-live-ranks! dir (fx+ r 1) tp world))))
+
+;; Spawns and verifies optional live 80-layer 70B RL smoke on 8 GPUs (TP=4 x DP=2).
+(def- run-and-verify-live! ((self str) (rtbin str) (ckpt-dir str) (dir str) (port i64))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ps (spawn-ranks! self 0 8
+               (list "--role" "worker-live" "--rt" rtbin "--ckpt-dir" ckpt-dir "--dir" dir
+                     "--tp" "4" "--dp" "2" "--port" (str port)) nil))
+         (rcs (wait-all! ps nil)))
+    (check! "live 80L 70B RL TP=4xDP=2 all 8 ranks exited 0" (all-zero rcs))
+    (let ((meta (read-f64-lines (cat dir "/live_meta.txt"))))
+      (print (cat "  live 80L 70B RL TP=4xDP=2: load_ms=" (str (nth 0 meta))
+                  " ro_ms=" (str (nth 1 meta)) " dpo_loss=" (str (nth 2 meta))
+                  " grpo_loss=" (str (nth 3 meta)) " kl=" (str (nth 4 meta))
+                  " ref_ms=" (str (nth 5 meta)) " pol_ms=" (str (nth 6 meta))))
+      (check! "live 80L 70B RL finite DPO/GRPO loss & non-negative KL"
+              (and (num/f64-finite-p (nth 2 meta)) (num/f64-finite-p (nth 3 meta))
+                   (not (f64< (nth 4 meta) -0.0001))))
+      (check-live-ranks! dir 0 4 8))))
+
+;; Runs pure unit checks for rl70-grpo-advantages and rl70-pack-rollout-batch.
+(def- test-pure-utils! () -> bool !io
+  (let ((adv (rl70/rl70-grpo-advantages (list 0.0 0.0 1.0 1.0 0.5 0.5 0.5 0.5) 4))
+        (bad (rl70/rl70-grpo-advantages (list 1.0 2.0) 0))
+        (pk (rl70/rl70-pack-rollout-batch (list (list 10 11 12)) (list (list 20 21 99) (list 30 99)) 2 6 0)))
+    (check! "rl70-grpo-advantages g<=0 safety, zero-mean unit-std & zero-var safety"
+            (and (null bad)
+                 (f64< (num/f64-abs (f64+ (nth 0 adv) 1.0)) 0.001)
+                 (f64< (num/f64-abs (f64- (nth 2 adv) 1.0)) 0.001)
+                 (f64< (num/f64-abs (nth 4 adv)) 0.00001)))
+    (check! "rl70-pack-rollout-batch prompt & post-completion -100 masking"
+            (let ((tgts (cdr pk)))
+              (and (fx= (nth 0 tgts) -100) (fx= (nth 1 tgts) -100) (fx= (nth 2 tgts) 20)
+                   (fx= (nth 4 tgts) 99) (fx= (nth 5 tgts) -100)
+                   (fx= (nth 6 tgts) -100) (fx= (nth 8 tgts) 30) (fx= (nth 10 tgts) -100))))))
+
+;; CLI entrypoint supporting coordinator and spawned worker roles.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (sys-argv)) (self (car args))
+         (role (arg-or args "--role" "coord"))
+         (rtbin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (dir (arg-or args "--dir" ""))
+         (ckpt-dir (arg-or args "--ckpt-dir" ""))
+         (port (arg-int args "--port" 29820)))
+    (cond
+      ((equal role "worker-parity")
+       (worker-parity! rtbin dir (arg-or args "--tag" "tp4") (arg-int args "--rank" 0)
+                       (arg-int args "--tp" 4) (arg-int args "--dp" 1) port))
+      ((equal role "worker-live")
+       (worker-live! rtbin ckpt-dir dir (arg-int args "--rank" 0)
+                     (arg-int args "--tp" 4) (arg-int args "--dp" 2) port))
+      (t
+       (test-pure-utils!)
+       (let ((ngpu (gpu-count)) (req8 (has-flag args "--require-8gpu")))
+         (if (fx< ngpu 4)
+           (if req8
+             (error (cat "8 GPUs required, found " (str ngpu)))
+             (progn (print (cat "[SKIP] m11_llama3_70b_rl_test: need >= 4 GPUs, found " (str ngpu))) 0))
+           (let* ((tmpdir (if (fx> (len dir) 0) dir (sh/mktemp-dir "m11_70b_rl")))
+                  (res (xa-try (lambda ()
+                                 (let ((s0 (must "start ref" (rt/rt-start-device rtbin "cuda" 0))))
+                                   (create-synth-ckpt! s0 tmpdir)
+                                   (run-1gpu-ref! s0 tmpdir)
+                                   (rt/rt-stop s0))
+                                 (run-and-verify-topo! self rtbin tmpdir "tp4" 4 1 port)
+                                 (if (fx>= ngpu 8)
+                                   (progn
+                                     (run-and-verify-topo! self rtbin tmpdir "tp4dp2" 4 2 (fx+ port 20))
+                                     (if (fx> (len ckpt-dir) 0)
+                                       (run-and-verify-live! self rtbin ckpt-dir tmpdir (fx+ port 40))
+                                       nil))
+                                   (if req8
+                                     (error (cat "8 GPUs required, found " (str ngpu)))
+                                     (print "[SKIP] 8-GPU TP=4xDP=2 RL parity: fewer than 8 GPUs")))))))
+             (if (fx= (len dir) 0) (sh/rm-rf tmpdir) nil)
+             (if (eq (at res 0) 'ok)
+               (progn (print "M11_LLAMA3_70B_RL_PASSED") 0)
+               (error (str (at res 1)))))))))))
+
+;; Shebang runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,626 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_infer.aln -- Measured inference benchmark across FP32, INT8 (q8_0),
+;;; INT8 AVX-512 VNNI (q8_vnni), INT4 groupwise (q4_g32), Radix prefix caching,
+;;; CoW fork-rollouts, and lossless speculative decoding on a compact 2-layer Llama model.
+;;;
+;;; Measures real TTFT (ms), TPOT (ms/tok), decode throughput (tok/s), and actual
+;;; linear projection storage bytes directly from loaded ModelWeights / QuantWeight.
+;;;
+;;; Run from repo root (alien-run forwards every argument after the script verbatim):
+;;;   build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>] [--json <path>]
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run xa-cli-main
+
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.quant :as qnt)
+(import ml.sampling :as samp)
+(import ml.hf_llama :as llama)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and list helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy or raises an error with label.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERT FAILED: " label))))
+
+;; Unwraps an ok result pair or raises an error with label.
+(def- assert-ok ((label str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERT FAILED (" label "): " (format-sexp res)))))
+
+;; Returns t iff r is an ok result pair.
+(def- ok-p ((r any)) -> bool
+  (and (pairp r) (eq (car r) 'ok)))
+
+;; Counts elements in a list.
+(def- list-len ((xs (list any))) -> i64
+  (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
+
+;; Returns element at index i in a list.
+(def- list-nth ((xs (list any)) (i i64)) -> any
+  (if (fx= i 0) (car xs) (list-nth (cdr xs) (fx- i 1))))
+
+;; Returns f64 at index i in a list.
+(def- list-at-f64 ((xs (list f64)) (i i64)) -> f64
+  (if (fx= i 0) (car xs) (list-at-f64 (cdr xs) (fx- i 1))))
+
+;; Returns absolute value of f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Builds an ascending list [start, start+1, ..., start+count-1] wrapped mod m.
+(def- make-token-seq ((start i64) (count i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx<= count 0) (reverse acc)
+    (make-token-seq (fx+ start 1) (fx- count 1) m
+      (cons (fx+ 1 (fxmod start m)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Model configuration: 2-layer Llama (d=128, heads=4, kv=2, hd=32, ff=256, V=256)
+;; ---------------------------------------------------------------------------
+
+;; Builds a realistic compact 2-layer Llama InferModelConfig for benchmarking.
+(def- make-bench-cfg () -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 2 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+
+;; Returns the matching LlamaConfig.
+(def- make-bench-llama-cfg () -> llama/LlamaConfig
+  (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil))
+
+;; Initializes deterministic base weights via llama-init-params.
+(def- init-bench-params ((seed i64)) -> (map str ten/Tensor)
+  (llama/llama-init-params (make-bench-llama-cfg) seed))
+
+;; ---------------------------------------------------------------------------
+;; Real linear weight storage measurement from loaded ModelWeights
+;; ---------------------------------------------------------------------------
+
+;; Sums QuantWeight weight-bytes across all quantized projections in qw-map.
+(def- sum-qweight-bytes ((ks (list str)) (qw-map (map str qnt/QuantWeight)) (acc i64)) -> i64
+  (if (null ks) acc
+    (let ((qw (get qw-map (car ks))))
+      (sum-qweight-bytes (cdr ks) qw-map (fx+ acc (qnt/quantweight-weight-bytes qw))))))
+
+;; Sums original FP32 linear projection bytes (n * k * 4) across all keys in qw-map.
+(def- sum-qweight-fp32-bytes ((ks (list str)) (qw-map (map str qnt/QuantWeight)) (acc i64)) -> i64
+  (if (null ks) acc
+    (let* ((qw (get qw-map (car ks)))
+           (n (qnt/quantweight-n qw))
+           (k (qnt/quantweight-k qw)))
+      (sum-qweight-fp32-bytes (cdr ks) qw-map (fx+ acc (fx* (fx* n k) 4))))))
+
+;; Returns t iff weight key k is a 2D Transformer linear projection (excluding embed/lm_head).
+(def- linear-proj-key-p ((k str)) -> bool
+  (or (strx/ends-with k "_proj.weight")
+      (strx/ends-with k ".c_attn.weight")
+      (strx/ends-with k ".c_proj.weight")
+      (strx/ends-with k ".c_fc.weight")))
+
+;; Computes exact FP32 storage bytes for all linear projections in params.
+(def- measure-fp32-linear-bytes ((ks (list str)) (params (map str ten/Tensor)) (acc i64)) -> i64
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (t (get params k))
+           (sh (ten/tensor-shape t))
+           (add (if (and (linear-proj-key-p k) (fx= (ten/tensor-rank t) 2))
+                  (fx* (fx* (car sh) (car (cdr sh))) 4)
+                  0)))
+      (measure-fp32-linear-bytes (cdr ks) params (fx+ acc add)))))
+
+;; Measures actual linear projection storage bytes directly from the live InferEngine.
+;; For quantized modes reads QuantWeight.weight-bytes; for FP32 sums linear params.
+(def- engine-linear-weight-bytes ((eng eng/InferEngine) (params (map str ten/Tensor))) -> i64
+  (let* ((ws (car (eng/inferengine-weight-snaps eng)))
+         (mw (eng/weightsnapshot-weights ws))
+         (qmap (mdl/modelweights-q-weights mw))
+         (qks (map-keys qmap)))
+    (if (not (null qks))
+      (sum-qweight-bytes qks qmap 0)
+      (measure-fp32-linear-bytes (map-keys params) params 0))))
+
+;; Measures the exact FP32 baseline bytes for the projections quantized in eng.
+(def- engine-quant-baseline-fp32-bytes ((eng eng/InferEngine)) -> i64
+  (let* ((ws (car (eng/inferengine-weight-snaps eng)))
+         (mw (eng/weightsnapshot-weights ws))
+         (qmap (mdl/modelweights-q-weights mw)))
+    (sum-qweight-fp32-bytes (map-keys qmap) qmap 0)))
+
+;; ---------------------------------------------------------------------------
+;; Sorting, percentile, and formatting helpers
+;; ---------------------------------------------------------------------------
+
+;; Inserts v into an ascending-sorted f64 list.
+(def- insert-sorted ((v f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((not (f64> v (car xs))) (cons v xs))
+    (t (cons (car xs) (insert-sorted v (cdr xs))))))
+
+;; Sorts a list of f64 values in ascending order.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (insert-sorted (car xs) (sort-f64 (cdr xs)))))
+
+;; Returns the element at percentile p (0.0 to 1.0) of a sorted list of length n (nearest-rank).
+(def- percentile ((sorted (list f64)) (p f64) (n i64)) -> f64
+  (let* ((idx (f64->int (num/f64-trunc (f64+ (f64* p (f64 (fx- n 1))) 0.5))))
+         (safe-idx
+           (cond
+             ((fx>= idx (fx- n 1)) (fx- n 1))
+             ((fx< idx 0) 0)
+             (t idx))))
+    (list-at-f64 sorted safe-idx)))
+
+;; Formats f64 to 2 decimal places with rounding.
+(def- fmt2 ((x f64)) -> str
+  (let* ((sign (if (f64< x 0.0) "-" ""))
+         (ax (abs-f64 x))
+         (int-part (f64->int (num/f64-trunc ax)))
+         (frac (f64- ax (f64 int-part)))
+         (frac-h (f64->int (num/f64-trunc (f64+ (f64* frac 100.0) 0.5))))
+         (carry (if (fx>= frac-h 100) 1 0))
+         (ip2 (fx+ int-part carry))
+         (fh2 (if (fx>= frac-h 100) (fx- frac-h 100) frac-h))
+         (fs (str fh2))
+         (pad (if (fx< fh2 10) "0" "")))
+    (cat sign (str ip2) "." pad fs)))
+
+;; Returns n ASCII space characters.
+(def- make-spaces ((n i64)) -> str
+  (if (fx<= n 0) "" (cat " " (make-spaces (fx- n 1)))))
+
+;; Pads s on the right with spaces to width w.
+(def- pad-right ((s str) (w i64)) -> str
+  (let ((n (len s)))
+    (if (fx>= n w) s (cat s (make-spaces (fx- w n))))))
+
+;; Pads s on the left with spaces to width w.
+(def- pad-left ((s str) (w i64)) -> str
+  (let ((n (len s)))
+    (if (fx>= n w) s (cat (make-spaces (fx- w n)) s))))
+
+;; ---------------------------------------------------------------------------
+;; Benchmark runners (real TTFT, TPOT, throughput, Radix, Fork, SpecDec)
+;; ---------------------------------------------------------------------------
+
+;; Runs a single timed generate-batch returning (eng2 elapsed-ns gen-toks first-result).
+(def- timed-generate! ((engine eng/InferEngine) (prompt (list i64))
+                        (scfg samp/SamplingConfig) (max-new i64)) -> (list any) (!io !fs !net !try)
+  (let* ((t0 (sys-time-ns))
+         (rgen (eng/infer-generate-batch! engine (list prompt) "" scfg nil max-new))
+         (t1 (sys-time-ns)))
+    (assert-true "timed gen ok" (ok-p rgen))
+    (let* ((res (cdr rgen))
+           (eng2 (car res))
+           (rr (car (cdr res)))
+           (ntok (list-len (eng/rolloutresult-gen-ids rr))))
+      (list eng2 (fx- t1 t0) ntok rr))))
+
+;; Collects n-trials cold TTFT (max_new=1) and decode TPOT (max_new=max-new) measurements.
+;; Uses a unique leading token per trial so Radix prefix cache hits do not skew cold latencies.
+(def- run-mode-trials! ((engine eng/InferEngine) (base-prompt (list i64))
+                        (scfg samp/SamplingConfig) (max-new i64)
+                        (n i64) (i i64)
+                        (ttft-acc (list f64)) (tpot-acc (list f64)) (tput-acc (list f64)))
+  -> (list any) (!io !fs !net !try)
+  (if (fx>= i n) (list engine ttft-acc tpot-acc tput-acc)
+    (let* ((p-ttft (cons (fx+ 40 (fx* i 2)) base-prompt))
+           (p-full (cons (fx+ 41 (fx* i 2)) base-prompt))
+           (r1 (timed-generate! engine p-ttft scfg 1))
+           (eng2 (car r1))
+           (ttft-ns (car (cdr r1)))
+           (r2 (timed-generate! eng2 p-full scfg max-new))
+           (eng3 (car r2))
+           (full-ns (car (cdr r2)))
+           (n-gen (car (cdr (cdr r2))))
+           (ttft-ms (f64/ (f64 ttft-ns) 1.0e6))
+           (full-ms (f64/ (f64 full-ns) 1.0e6))
+           (dec-toks (if (fx> n-gen 1) (fx- n-gen 1) 1))
+           (dec-ms (if (f64> full-ms ttft-ms) (f64- full-ms ttft-ms) full-ms))
+           (tpot-ms (f64/ dec-ms (f64 dec-toks)))
+           (tput (if (f64> tpot-ms 0.0) (f64/ 1000.0 tpot-ms) 0.0)))
+      (run-mode-trials! eng3 base-prompt scfg max-new n (fx+ i 1)
+        (cons ttft-ms ttft-acc) (cons tpot-ms tpot-acc) (cons tput tput-acc)))))
+
+;; Benchmarks one quantization mode, returning (table-line linear-bytes fp32-ref-bytes metrics-map).
+(def- bench-mode! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                   (params (map str ten/Tensor)) (quant-mode sym)
+                   (base-prompt (list i64)) (scfg samp/SamplingConfig)
+                   (max-new i64) (n-trials i64) (label str))
+  -> (list any) (!io !fs !net !try)
+  (let* ((rinit (eng/infer-engine-init-live! sess cfg params quant-mode 128 4 t)))
+    (assert-true (cat label " init ok") (ok-p rinit))
+    (let* ((engine (cdr rinit))
+           (lin-bytes (engine-linear-weight-bytes engine params))
+           (ref-fp32-bytes (if (eq quant-mode 'none) lin-bytes
+                             (engine-quant-baseline-fp32-bytes engine)))
+           ;; Warmup 1 pass before timed trials
+           (rw (timed-generate! engine (cons 30 base-prompt) scfg 4))
+           (eng1 (car rw))
+           (trials (run-mode-trials! eng1 base-prompt scfg max-new n-trials 0 nil nil nil))
+           (eng2 (car trials))
+           (ttfts (sort-f64 (car (cdr trials))))
+           (tpots (sort-f64 (car (cdr (cdr trials)))))
+           (tputs (sort-f64 (car (cdr (cdr (cdr trials))))))
+           (n (list-len ttfts))
+           (med-ttft (percentile ttfts 0.5 n))
+           (p95-ttft (percentile ttfts 0.95 n))
+           (med-tpot (percentile tpots 0.5 n))
+           (med-tput (percentile tputs 0.5 n))
+           (_td (assert-ok (cat label " teardown") (eng/infer-engine-teardown! eng2)))
+           (storage-ratio (if (fx> ref-fp32-bytes 0) (f64/ (f64 lin-bytes) (f64 ref-fp32-bytes)) 0.0))
+           (compression-x (if (fx> lin-bytes 0) (f64/ (f64 ref-fp32-bytes) (f64 lin-bytes)) 0.0))
+           (metrics (put (put (put (put (put (put (put (put (put (make-map)
+                                                                 "label" label)
+                                                            "median_ttft_ms" med-ttft)
+                                                       "p95_ttft_ms" p95-ttft)
+                                                  "median_tpot_ms" med-tpot)
+                                             "decode_tok_per_sec" med-tput)
+                                        "linear_bytes" lin-bytes)
+                                   "fp32_baseline_bytes" ref-fp32-bytes)
+                              "storage_ratio" storage-ratio)
+                         "compression_x" compression-x))
+           (line (cat "| " (pad-right label 11) " | "
+                      (pad-left (fmt2 med-ttft) 13) " | "
+                      (pad-left (fmt2 p95-ttft) 13) " | "
+                      (pad-left (fmt2 med-tpot) 13) " | "
+                      (pad-left (fmt2 med-tput) 18) " | "
+                      (pad-left (str lin-bytes) 12) " |")))
+      (list line lin-bytes ref-fp32-bytes metrics))))
+
+;; Benchmarks Radix prefix cache cold TTFT vs warm hit TTFT on a 32-token shared system prompt.
+(def- bench-radix! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                    (params (map str ten/Tensor)) (scfg samp/SamplingConfig))
+  -> (pair str (map str any)) (!io !fs !net !try)
+  (let* ((rinit (eng/infer-engine-init-live! sess cfg params 'q8_vnni 128 4 t)))
+    (assert-true "radix init ok" (ok-p rinit))
+    (let* ((engine (cdr rinit))
+           (sys-prompt (make-token-seq 1 32 200 nil))
+           (p-cold (append sys-prompt (list 50 51)))
+           (p-warm (append sys-prompt (list 52 53)))
+           (r1 (timed-generate! engine p-cold scfg 1))
+           (eng2 (car r1))
+           (cold-ms (f64/ (f64 (car (cdr r1))) 1.0e6))
+           (r2 (timed-generate! eng2 p-warm scfg 1))
+           (eng3 (car r2))
+           (warm-ms (f64/ (f64 (car (cdr r2))) 1.0e6))
+           (rr2 (car (cdr (cdr (cdr r2)))))
+           (cached (eng/rolloutresult-cached-prefix-tokens rr2))
+           (_chk (assert-true "radix cached_prefix == 32" (fx= cached 32)))
+           (_td (assert-ok "radix teardown" (eng/infer-engine-teardown! eng3)))
+           (speedup (if (f64> warm-ms 0.0) (f64/ cold-ms warm-ms) 0.0))
+           (metrics (put (put (put (put (put (make-map)
+                                             "prefix_tokens" 32)
+                                        "cached_tokens" cached)
+                                   "cold_ttft_ms" cold-ms)
+                              "warm_ttft_ms" warm-ms)
+                         "speedup" speedup))
+           (line (cat "Radix Prefix Cache (32-tok shared prefix): cold_ttft=" (fmt2 cold-ms)
+                      " ms, warm_ttft=" (fmt2 warm-ms) " ms, cached_tokens=" (str cached)
+                      ", TTFT speedup=" (fmt2 speedup) "x")))
+      (cons line metrics))))
+
+;; Benchmarks CoW fork-rollouts (G=4 shared 24-tok prompt) vs 4 independent cold requests.
+(def- bench-fork! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                   (params (map str ten/Tensor)) (scfg samp/SamplingConfig)
+                   (max-new i64)) -> (pair str (map str any)) (!io !fs !net !try)
+  (let* ((prompt (make-token-seq 10 24 200 nil))
+         (rinit1 (eng/infer-engine-init-live! sess cfg params 'q8_vnni 128 4 t)))
+    (assert-true "fork init ok" (ok-p rinit1))
+    (let* ((eng-f (cdr rinit1))
+           (t0 (sys-time-ns))
+           (rfork (eng/infer-fork-rollouts! eng-f prompt 4 "" scfg max-new))
+           (t1 (sys-time-ns)))
+      (assert-true "fork rollouts ok" (ok-p rfork))
+      (let* ((eng-f2 (car (cdr rfork)))
+             (fres (cdr (cdr rfork)))
+             (shared (eng/rolloutresult-fork-shared-tokens (car fres)))
+             (_cs (assert-true "fork_shared == 23" (fx= shared 23)))
+             (_tdf (assert-ok "fork teardown" (eng/infer-engine-teardown! eng-f2)))
+             ;; Fair independent baseline on fresh engine with distinct leading tokens (no Radix hit)
+             (rinit2 (eng/infer-engine-init-live! sess cfg params 'q8_vnni 128 4 t)))
+        (assert-true "indep init ok" (ok-p rinit2))
+        (let* ((eng-i (cdr rinit2))
+               (p0 (cons 201 (cdr prompt)))
+               (p1 (cons 202 (cdr prompt)))
+               (p2 (cons 203 (cdr prompt)))
+               (p3 (cons 204 (cdr prompt)))
+               (t2 (sys-time-ns))
+               (rind (eng/infer-generate-batch! eng-i (list p0 p1 p2 p3) "" scfg nil max-new))
+               (t3 (sys-time-ns)))
+          (assert-true "indep batch ok" (ok-p rind))
+          (let* ((eng-i2 (car (cdr rind)))
+                 (_tdi (assert-ok "indep teardown" (eng/infer-engine-teardown! eng-i2)))
+                 (fork-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
+                 (indep-ms (f64/ (f64 (fx- t3 t2)) 1.0e6))
+                 (speedup (if (f64> fork-ms 0.0) (f64/ indep-ms fork-ms) 0.0))
+                 (metrics (put (put (put (put (put (put (put (make-map)
+                                                             "group_size" 4)
+                                                        "prompt_tokens" 24)
+                                                   "max_new_tokens" max-new)
+                                              "shared_tokens" shared)
+                                         "fork_ms" fork-ms)
+                                    "indep_ms" indep-ms)
+                               "speedup" speedup))
+                 (line (cat "Fork-Rollouts (G=4, 24-tok prompt): fork=" (fmt2 fork-ms)
+                            " ms (shared=" (str shared) " tok), indep=" (fmt2 indep-ms)
+                            " ms, speedup=" (fmt2 speedup) "x")))
+            (cons line metrics)))))))
+
+;; Benchmarks lossless speculative decoding (q4_g32 draft + FP32 target) with exact parity check.
+(def- bench-spec! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                   (params (map str ten/Tensor)) (prompt (list i64))
+                   (scfg samp/SamplingConfig) (max-new i64)) -> (pair str (map str any)) (!io !fs !net !try)
+  (let* ((rinit-d (eng/infer-engine-init-live! sess cfg params 'q4_g32 128 4 t))
+         (rinit-t (eng/infer-engine-init-live! sess cfg params 'none 128 4 t))
+         (rinit-ref (eng/infer-engine-init-live! sess cfg params 'none 128 4 t)))
+    (assert-true "spec draft init ok" (ok-p rinit-d))
+    (assert-true "spec target init ok" (ok-p rinit-t))
+    (assert-true "spec ref init ok" (ok-p rinit-ref))
+    (let* ((d-eng (cdr rinit-d))
+           (t-eng (cdr rinit-t))
+           (ref-eng (cdr rinit-ref))
+           ;; Reference standalone FP32 greedy tokens
+           (t-ref0 (sys-time-ns))
+           (rref (eng/infer-generate-batch! ref-eng (list prompt) "" scfg nil max-new))
+           (t-ref1 (sys-time-ns)))
+      (assert-true "spec ref ok" (ok-p rref))
+      (let* ((ref-eng2 (car (cdr rref)))
+             (ref-toks (eng/rolloutresult-gen-ids (car (cdr (cdr rref)))))
+             (_tdr (assert-ok "spec ref teardown" (eng/infer-engine-teardown! ref-eng2)))
+             ;; Speculative decode (q4_g32 draft + FP32 target)
+             (t0 (sys-time-ns))
+             (rspec (eng/infer-spec-generate! d-eng t-eng prompt scfg 4 max-new))
+             (t1 (sys-time-ns)))
+        (assert-true "spec generate ok" (ok-p rspec))
+        (let* ((sres (cdr rspec))
+               (spec-toks (list-nth sres 0))
+               (d-final (list-nth sres 5))
+               (t-final (list-nth sres 6))
+               (_tdd (assert-ok "spec draft teardown" (eng/infer-engine-teardown! d-final)))
+               (_tdt (assert-ok "spec target teardown" (eng/infer-engine-teardown! t-final)))
+               (_par (assert-true "spec greedy token-for-token parity" (equal spec-toks ref-toks)))
+               (spec-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
+               (ref-ms (f64/ (f64 (fx- t-ref1 t-ref0)) 1.0e6))
+               (speedup (if (f64> spec-ms 0.0) (f64/ ref-ms spec-ms) 0.0))
+               (n-tok (list-len spec-toks))
+               (metrics (put (put (put (put (put (put (put (put (make-map)
+                                                                "draft_mode" "q4_g32")
+                                                           "target_mode" "fp32")
+                                                      "draft_k" 4)
+                                                 "tokens" n-tok)
+                                            "spec_ms" spec-ms)
+                                       "fp32_ref_ms" ref-ms)
+                                  "speedup" speedup)
+                             "exact_parity" (sjson/json-true)))
+               (line (cat "Speculative Decode (Q4_G32 draft + FP32 target, " (str n-tok)
+                          " tok): spec=" (fmt2 spec-ms) " ms, fp32_ref=" (fmt2 ref-ms)
+                          " ms, parity=EXACT")))
+          (cons line metrics))))))
+
+;; Compiles the native C11 alien-ml-rt daemon with -O3 -march=native (AVX-512F + VNNI).
+(def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gcc-bin (sh/sys-which "gcc"))
+         (b-path (sh/path-join tmpdir "rt_daemon")))
+    (if (null gcc-bin) (error "gcc not found")
+      (let ((rc (sh/exec-cmd
+                  (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off"
+                        "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                        "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") "")))
+        (if (fx= (at rc 0) 0) b-path
+          (error (cat "gcc build failed: " (at rc 2))))))))
+
+;; Parses a strict decimal integer string with a fallback default.
+(def- parse-int-or ((raw str) (fallback i64)) -> i64
+  (let ((v (strx/parse-int-strict raw)))
+    (if (null v) fallback v)))
+
+;; Builds the structured JSON payload describing model config and all measured inference metrics.
+(def- build-infer-json ((n-trials i64) (max-new i64)
+                        (m-fp32 (map str any)) (m-q8 (map str any))
+                        (m-vnni (map str any)) (m-q4 (map str any))
+                        (radix-m (map str any)) (fork-m (map str any))
+                        (spec-m (map str any)) (peak-bytes i64) (active-handles i64)) -> (map str any)
+  (let* ((model (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                                            "arch" "llama")
+                                                                       "n_layers" 2)
+                                                                  "n_heads" 4)
+                                                             "n_kv_heads" 2)
+                                                        "d_model" 128)
+                                                   "head_dim" 32)
+                                              "d_ff" 256)
+                                         "vocab_size" 256)
+                                    "max_seq_len" 512)
+                               "prompt_len" 8)
+                          "max_new_tokens" max-new)
+                     "n_trials" n-trials))
+         (modes (put (put (put (put (make-map) "fp32" m-fp32) "q8_0" m-q8)
+                          "q8_vnni" m-vnni)
+                     "q4_g32" m-q4)))
+    (put (put (put (put (put (put (put (make-map) "model" model) "modes" modes)
+                             "radix_prefix_cache" radix-m)
+                        "fork_rollouts" fork-m)
+                   "speculative_decode" spec-m)
+              "peak_bytes" peak-bytes)
+         "active_handles" active-handles)))
+
+;; ---------------------------------------------------------------------------
+;; Command line
+;; ---------------------------------------------------------------------------
+
+;; Returns the usage text for the benchmark script.
+(def- bench-usage () -> str
+  (cat "Usage: build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>] [--json <path>]\n"
+       "  --out <path>   also write the Markdown report atomically to <path> (its directory must exist)\n"
+       "  --json <path>  also write the structured metrics JSON atomically to <path> (its directory must exist)\n"
+       "  --help         print this help"))
+
+;; Drops the runtime's own flags (--call fn, --args sexp, --gc-size n, --bench n, --gc-stats, --profile),
+;; which `build/alien --run xa-cli-main` forwards in argv after applying them; args after `--` are kept verbatim.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args)))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Parses arguments strictly: (ok . (out . json)) with each path or nil, (help . nil), or (err . message),
+;; so a typo, a missing, empty, or flag-like path, or a repeated flag fails before the benchmark runs.
+(def- parse-bench-args ((args (list str)) (out (? str)) (json (? str))) -> (pair sym any)
+  (cond
+    ((null args) (cons 'ok (cons out json)))
+    ((or (equal (car args) "--help") (equal (car args) "-h")) (cons 'help nil))
+    ((or (equal (car args) "--out") (equal (car args) "--json"))
+     (let* ((flag (car args))
+            (seen (if (equal flag "--out") out json)))
+       (cond
+         ((null (cdr args)) (cons 'err (cat flag " requires a path")))
+         ((fx= (len (car (cdr args))) 0) (cons 'err (cat flag " requires a non-empty path")))
+         ((strx/starts-with (car (cdr args)) "-") (cons 'err (cat flag " requires a path, not a flag: " (car (cdr args)))))
+         ((not (null seen)) (cons 'err (cat flag " given more than once")))
+         ((equal flag "--out") (parse-bench-args (cdr (cdr args)) (car (cdr args)) json))
+         (t (parse-bench-args (cdr (cdr args)) out (car (cdr args)))))))
+    (t (cons 'err (cat "unknown argument: " (car args))))))
+
+;; Returns why out-path cannot receive the file written for flag (its directory is missing, or it names
+;; a directory), or nil, so a bad --out or --json fails before the benchmark runs rather than after.
+(def- out-path-problem ((flag str) (out-path str)) -> (? str) !fs-ro
+  (cond
+    ((or (fx= (at out-path (fx- (len out-path) 1)) 47) (sh/dir-p out-path))
+     (cat flag " must name a file, not a directory: " out-path))
+    ((not (sh/dir-p (sh/dirname out-path)))
+     (cat flag " directory does not exist: " (sh/dirname out-path)))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Script entry: parses argv, rejects bad flags or an unusable --out/--json path (exit 2), then runs the
+;; benchmark. A bare `main` would never run under the alien-run shebang.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (pr (parse-bench-args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil) nil nil))
+         (ok (eq (car pr) 'ok))
+         (out-path (if ok (car (cdr pr)) nil))
+         (json-path (if ok (cdr (cdr pr)) nil))
+         (out-problem (if (null out-path) nil (out-path-problem "--out" out-path)))
+         (json-problem (if (null json-path) nil (out-path-problem "--json" json-path)))
+         (problem (cond
+                    ((and (not (null out-path)) (not (null json-path)) (equal out-path json-path))
+                     "--out and --json must name different files")
+                    ((not (null out-problem)) out-problem)
+                    (t json-problem))))
+    (cond
+      ((eq (car pr) 'help)
+       (print (bench-usage))
+       0)
+      ((eq (car pr) 'err)
+       (print-err (cat "bench_infer: " (cdr pr)))
+       (print-err (bench-usage))
+       2)
+      ((not (null problem))
+       (print-err (cat "bench_infer: " problem))
+       2)
+      (t (run-bench! out-path json-path)))))
+
+;; Runs the complete M9 inference benchmark suite and asserts weight footprint and zero leaks.
+;; With out-path or json-path, each file is written atomically before the pass marker is printed.
+(def- run-bench! ((out-path (? str)) (json-path (? str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "bench-infer"))
+         (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
+    (print "=== Alien-ML Inference Benchmark (2L Llama, d=128, h=4, kv=2, ff=256, V=256, -O3 -march=native) ===")
+    (let ((run-res
+            (xa-try
+              (lambda ()
+                (let* ((b-native (build-daemon! tmpdir))
+                       (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
+                       (inner-res
+                         (xa-try
+                           (lambda ()
+                             (let* ((cfg (make-bench-cfg))
+                                    (params (init-bench-params 42))
+                                    (base-prompt (list 1 2 3 4 5 6 7))
+                                    (n-trials 5)
+                                    (max-new 16)
+                                    (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list 255) nil))
+                                    ;; Measure all 4 precision / quantization modes
+                                    (r-fp32 (bench-mode! sess cfg params 'none base-prompt scfg max-new n-trials "FP32"))
+                                    (r-q8 (bench-mode! sess cfg params 'q8_0 base-prompt scfg max-new n-trials "Q8_0"))
+                                    (r-vnni (bench-mode! sess cfg params 'q8_vnni base-prompt scfg max-new n-trials "Q8_VNNI"))
+                                    (r-q4 (bench-mode! sess cfg params 'q4_g32 base-prompt scfg max-new n-trials "Q4_G32"))
+                                    ;; Measure Radix prefix cache, CoW fork-rollouts, and Speculative decoding
+                                    (r-radix (bench-radix! sess cfg params scfg))
+                                    (r-fork (bench-fork! sess cfg params scfg 8))
+                                    (r-spec (bench-spec! sess cfg params (cons 10 base-prompt) scfg 12))
+                                    (radix-line (car r-radix))
+                                    (fork-line (car r-fork))
+                                    (spec-line (car r-spec))
+                                    ;; Real measured linear projection storage bytes (from loaded ModelWeights)
+                                    (fp32-bytes (car (cdr r-fp32)))
+                                    (q8-bytes (car (cdr r-q8)))
+                                    (vnni-bytes (car (cdr r-vnni)))
+                                    (q4-bytes (car (cdr r-q4)))
+                                    (q4-ref-fp32 (car (cdr (cdr r-q4))))
+                                    (q8-ref-fp32 (car (cdr (cdr r-q8))))
+                                    (_eqref (assert-true "quant baseline equals fp32 linear bytes"
+                                              (and (fx= q4-ref-fp32 fp32-bytes) (fx= q8-ref-fp32 fp32-bytes))))
+                                    (q8-ratio (f64/ (f64 q8-bytes) (f64 fp32-bytes)))
+                                    (q4-ratio (f64/ (f64 q4-bytes) (f64 fp32-bytes)))
+                                    (_g1 (assert-true "q4_g32 < 0.35 * fp32" (f64< q4-ratio 0.35)))
+                                    (_g2 (assert-true "q8_0 < 0.40 * fp32" (f64< q8-ratio 0.40)))
+                                    (info (assert-ok "rt-info" (rt/rt-info sess)))
+                                    (ah (map-get-or info "active_handles" "99"))
+                                    (peak-b (map-get-or info "peak_bytes" "0"))
+                                    (_ah (assert-true "active_handles == 0" (equal ah "0")))
+                                    (infer-json (build-infer-json
+                                                  n-trials max-new
+                                                  (list-nth r-fp32 3) (list-nth r-q8 3)
+                                                  (list-nth r-vnni 3) (list-nth r-q4 3)
+                                                  (cdr r-radix) (cdr r-fork) (cdr r-spec)
+                                                  (parse-int-or peak-b 0) (parse-int-or ah 0)))
+                                    (report (cat "\n"
+                                                 "| Mode        | Med TTFT (ms) | P95 TTFT (ms) | Med TPOT (ms) | Decode Tok/s       | Linear Bytes |\n"
+                                                 "|-------------|---------------|---------------|---------------|--------------------|--------------|\n"
+                                                 (car r-fp32) "\n"
+                                                 (car r-q8) "\n"
+                                                 (car r-vnni) "\n"
+                                                 (car r-q4) "\n\n"
+                                                 radix-line "\n"
+                                                 fork-line "\n"
+                                                 spec-line "\n"
+                                                 "Measured linear weight storage: FP32=" (str fp32-bytes)
+                                                 " B, Q8_0=" (str q8-bytes) " B (" (fmt2 (f64* q8-ratio 100.0)) "%)"
+                                                 ", Q8_VNNI=" (str vnni-bytes) " B"
+                                                 ", Q4_G32=" (str q4-bytes) " B (" (fmt2 (f64* q4-ratio 100.0)) "%)\n"
+                                                 "Runtime daemon peak_bytes=" peak-b ", post-teardown active_handles=" ah "\n"
+                                                 "BENCH_INFER_PASSED\n")))
+                               ;; write-atomic returns nil on failure: fail before printing the pass marker.
+                               (assert-true (cat "write --out " (if (null out-path) "" out-path))
+                                 (or (null out-path) (sh/write-atomic out-path report 420)))
+                               (assert-true (cat "write --json " (if (null json-path) "" json-path))
+                                 (or (null json-path)
+                                     (sh/write-atomic json-path (cat (sjson/encode-pretty infer-json) "\n") 420)))
+                               (if (null json-path) nil (print (cat "Wrote Alien-ML inference JSON: " json-path)))
+                               (print report)
+                               0))))
+                       (_st (rt/rt-stop sess)))
+                  (if (and (vecp inner-res) (eq (at inner-res 0) 'ok))
+                    (at inner-res 1)
+                    (error (format-sexp inner-res))))))))
+      (sh/rm-rf tmpdir)
+      (let ((rc (if (and (vecp run-res) (eq (at run-res 0) 'ok)) (at run-res 1) 1)))
+        (if (not (and (vecp run-res) (eq (at run-res 0) 'ok)))
+          (print-err (cat "ERROR: " (format-sexp run-res)))
+          nil)
+        rc))))

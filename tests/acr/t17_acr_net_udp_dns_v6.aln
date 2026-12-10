@@ -1,0 +1,382 @@
+;;; tests/acr/t17_acr_net_udp_dns_v6.aln -- Non-blocking IPv6 TCP, IPv4/IPv6 UDP, and Pure-Alien RFC-1035 DNS test
+;;; Exercises:
+;;;   1. IPv6 TCP [::1] listen/accept/connect/echo/close with 16 concurrent green actors (graceful skip if IPv6 disabled)
+;;;   2. IPv4 UDP echo + prompt timeout + 32 concurrent UDP datagram actors + concurrent CPU ticker (+ IPv6 UDP echo)
+;;;   3. Pure-Alien RFC-1035 DNS: in-process green-actor UDP mock DNS server answering A (1) and AAAA (28)
+;;;      with 0xC0 label compression pointers, plus acr-dns-resolve for "127.0.0.1", "::1", and "localhost"
+
+(import acr_net)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic message otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t17 FAIL: " label))))
+
+;; ============================================================================
+;; Phase 1: IPv6 TCP [::1] Echo with 16 Concurrent Green Actors
+;; ============================================================================
+
+;; Read exactly want bytes from TCP fd into chunks until reaching want bytes or EOF/error.
+(def- tcp-read-exact ((fd i64) (want i64) (tmo i64) (got i64) (chunks (list str))) -> str !io
+  (if (fx>= got want)
+    (bytes-concat (reverse chunks))
+    (let ((chunk (acr_net/acr-tcp-read fd (fx- want got) tmo)))
+      (cond
+        ((null chunk)
+         (error "t17 FAIL: tcp-read-exact timeout or error"))
+        ((fx= (len chunk) 0)
+         (error "t17 FAIL: tcp-read-exact unexpected EOF"))
+        (t
+         (tcp-read-exact fd want tmo (fx+ got (len chunk)) (cons chunk chunks)))))))
+
+;; Server per-client IPv6 TCP echo handler: reads until EOF and echoes back.
+(def- tcp6-echo-handler ((cfd i64)) (!io !actors)
+  (let ((chunk (acr_net/acr-tcp-read cfd 4096 10000)))
+    (cond
+      ((null chunk)
+       (acr_net/acr-tcp-close cfd)
+       (error "t17 FAIL: tcp6-echo-handler read timeout/error"))
+      ((fx= (len chunk) 0)
+       (acr_net/acr-tcp-close cfd)
+       'eof)
+      (t
+       (let ((nw (acr_net/acr-tcp-write cfd chunk 10000)))
+         (assert-ok "tcp6-echo-write-full" (and (not (null nw)) (fx= nw (len chunk))))
+         (tcp6-echo-handler cfd))))))
+
+;; IPv6 TCP accept loop accepting rem connections and spawning an echo handler for each.
+(def- tcp6-accept-loop ((lfd i64) (rem i64) (parent pid)) (!io !actors)
+  (if (fx<= rem 0)
+    (send parent 'tcp6-server-done)
+    (let ((cfd (acr_net/acr-tcp-accept lfd 15000)))
+      (assert-ok "tcp6-accept-non-nil" (not (null cfd)))
+      (spawn tcp6-echo-handler (list cfd))
+      (tcp6-accept-loop lfd (fx- rem 1) parent))))
+
+;; Run nrounds echo round-trips on one IPv6 TCP client connection.
+(def- tcp6-client-rounds ((cfd i64) (cid i64) (r i64) (nrounds i64) (acc i64)) -> i64 !io
+  (if (fx>= r nrounds)
+    acc
+    (let* ((payload (cat "v6-client-" (str cid) "-round-" (str r) "-0123456789abcdef"))
+           (plen (len payload))
+           (nw (acr_net/acr-tcp-write cfd payload 10000))
+           (_cw (assert-ok (cat "tcp6-write-" (str cid)) (and (not (null nw)) (fx= nw plen))))
+           (echo (tcp-read-exact cfd plen 10000 0 nil))
+           (_ce (assert-ok (cat "tcp6-echo-" (str cid)) (equal echo payload))))
+      (tcp6-client-rounds cfd cid (fx+ r 1) nrounds (fx+ acc plen)))))
+
+;; Green-actor IPv6 TCP client exercising compressed "::1", full 8-group form, and "localhost".
+(def- tcp6-client-actor ((port i64) (cid i64) (parent pid)) (!io !actors)
+  (let* ((host (cond
+                 ((fx= (fxmod cid 3) 0) "::1")
+                 ((fx= (fxmod cid 3) 1) "0000:0000:0000:0000:0000:0000:0000:0001")
+                 (t "localhost")))
+         (cfd (acr_net/acr-tcp6-connect host port 10000)))
+    (assert-ok (cat "tcp6-connect-" (str cid) "-" host) (not (null cfd)))
+    (let ((nbytes (tcp6-client-rounds cfd cid 0 2 0)))
+      (assert-ok (cat "tcp6-close-" (str cid)) (acr_net/acr-tcp-close cfd))
+      (send parent (list 'tcp6-ok cid nbytes)))))
+
+;; Spawn n simultaneous IPv6 TCP client actors.
+(def- spawn-tcp6-clients ((port i64) (i i64) (n i64) (parent pid)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn tcp6-client-actor (list port i parent))
+      (spawn-tcp6-clients port (fx+ i 1) n parent))))
+
+;; Await rem-clients IPv6 TCP completions and server done signal.
+(def- await-tcp6-phase ((rem-clients i64) (srv-done bool) (bytes-acc i64)) -> i64 !actors
+  (if (and (fx<= rem-clients 0) srv-done)
+    bytes-acc
+    (let ((r (recv-timeout 20000)))
+      (assert-ok "tcp6-phase-no-timeout" (pairp r))
+      (let ((m (cdr r)))
+        (cond
+          ((eq m 'tcp6-server-done)
+           (await-tcp6-phase rem-clients t bytes-acc))
+          ((and (pairp m) (eq (car m) 'tcp6-ok))
+           (await-tcp6-phase (fx- rem-clients 1) srv-done (fx+ bytes-acc (nth 2 m))))
+          (t
+           (error (cat "t17 FAIL: unexpected tcp6 message: " (format-sexp m)))))))))
+
+;; Run Phase 1: 16 concurrent IPv6 TCP echo actors (gracefully skips if IPv6 is disabled in kernel).
+(def- run-phase-1 () (!io !actors)
+  (let ((lp (acr_net/acr-tcp6-listen 0)))
+    (if (null lp)
+      (list 'v6-skipped 0)
+      (let* ((me (self))
+             (lfd (car lp))
+             (port (cdr lp))
+             (_chk-p (assert-ok "phase1-v6-port" (and (fx>= lfd 0) (fx> port 0))))
+             (_srv (spawn tcp6-accept-loop (list lfd 16 me)))
+             (_clis (spawn-tcp6-clients port 0 16 me))
+             (total-bytes (await-tcp6-phase 16 nil 0))
+             (_cl (assert-ok "phase1-close-lfd" (acr_net/acr-tcp-close lfd))))
+        (list 'v6-ok total-bytes)))))
+
+;; ============================================================================
+;; Phase 2: IPv4/IPv6 UDP Echo, Timeout, 32 Concurrent Actors & CPU Ticker
+;; ============================================================================
+
+;; Small CPU work chunk to exercise scheduler preemption alongside epoll UDP I/O.
+(def- cpu-work-chunk ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (cpu-work-chunk (fx- n 1) (fx+ acc (fxand n 7)))))
+
+;; Concurrent CPU ticker actor counting ticks until receiving 'stop.
+(def- cpu-ticker-actor ((parent pid) (ticks i64)) !actors
+  (let ((m (recv-timeout 0)))
+    (if (and (pairp m) (eq (cdr m) 'stop))
+      (send parent (list 'ticker-done ticks))
+      (let ((_w (cpu-work-chunk 200 0)))
+        (cpu-ticker-actor parent (fx+ ticks 1))))))
+
+;; UDP echo server loop serving rem datagrams and echoing each back to its sender.
+(def- udp-echo-server ((sfd i64) (rem i64) (parent pid)) (!io !actors)
+  (if (fx<= rem 0)
+    (send parent 'udp-server-done)
+    (let ((pkt (acr_net/acr-udp-recv-from sfd 4096 15000)))
+      (assert-ok "udp-srv-recv" (pairp pkt))
+      (let* ((data (nth 0 pkt))
+             (peer-ip (nth 1 pkt))
+             (peer-port (nth 2 pkt))
+             (reply (cat "UDP-ECHO:" data))
+             (ns (acr_net/acr-udp-send-to sfd peer-ip peer-port reply 10000)))
+        (assert-ok "udp-srv-send" (and (not (null ns)) (fx= ns (len reply))))
+        (udp-echo-server sfd (fx- rem 1) parent)))))
+
+;; Run nrounds UDP datagram exchanges from one client socket to server-ip:server-port.
+(def- udp-client-rounds ((cfd i64) (srv-ip str) (srv-port i64) (cid i64) (r i64) (nrounds i64) (acc i64)) -> i64 !io
+  (if (fx>= r nrounds)
+    acc
+    (let* ((msg (cat "dgram-c" (str cid) "-r" (str r)))
+           (expected (cat "UDP-ECHO:" msg))
+           (ns (acr_net/acr-udp-send-to cfd srv-ip srv-port msg 10000))
+           (_cs (assert-ok (cat "udp-cli-send-" (str cid)) (and (not (null ns)) (fx= ns (len msg)))))
+           (rec (acr_net/acr-udp-recv-from cfd 4096 10000))
+           (_cr (assert-ok (cat "udp-cli-recv-" (str cid)) (pairp rec)))
+           (_cd (assert-ok (cat "udp-cli-payload-" (str cid)) (equal (nth 0 rec) expected)))
+           (_ci (assert-ok (cat "udp-cli-peer-ip-" (str cid)) (equal (nth 1 rec) srv-ip)))
+           (_cp (assert-ok (cat "udp-cli-peer-port-" (str cid)) (fx= (nth 2 rec) srv-port))))
+      (udp-client-rounds cfd srv-ip srv-port cid (fx+ r 1) nrounds (fx+ acc (len expected))))))
+
+;; Green-actor UDP client binding an ephemeral 127.0.0.1 socket and exchanging 2 datagrams.
+(def- udp-client-actor ((srv-port i64) (cid i64) (parent pid)) (!io !actors)
+  (let ((bp (acr_net/acr-udp-bind "127.0.0.1" 0)))
+    (assert-ok (cat "udp-cli-bind-" (str cid)) (pairp bp))
+    (let* ((cfd (car bp))
+           (nb (udp-client-rounds cfd "127.0.0.1" srv-port cid 0 2 0)))
+      (assert-ok (cat "udp-cli-close-" (str cid)) (acr_net/acr-udp-close cfd))
+      (send parent (list 'udp-ok cid nb)))))
+
+;; Spawn n concurrent UDP client actors.
+(def- spawn-udp-clients ((srv-port i64) (i i64) (n i64) (parent pid)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn udp-client-actor (list srv-port i parent))
+      (spawn-udp-clients srv-port (fx+ i 1) n parent))))
+
+;; Collect rem-clients UDP client reports and server done message.
+(def- await-udp-phase ((rem-clients i64) (srv-done bool) (bytes-acc i64)) -> i64 !actors
+  (if (and (fx<= rem-clients 0) srv-done)
+    bytes-acc
+    (let ((r (recv-timeout 20000)))
+      (assert-ok "udp-phase-no-timeout" (pairp r))
+      (let ((m (cdr r)))
+        (cond
+          ((eq m 'udp-server-done)
+           (await-udp-phase rem-clients t bytes-acc))
+          ((and (pairp m) (eq (car m) 'udp-ok))
+           (await-udp-phase (fx- rem-clients 1) srv-done (fx+ bytes-acc (nth 2 m))))
+          (t
+           (error (cat "t17 FAIL: unexpected udp message: " (format-sexp m)))))))))
+
+;; Run Phase 2: UDP timeout check, 32 concurrent IPv4 UDP actors + CPU ticker, and IPv6 UDP echo check.
+(def- run-phase-2 () (!io !actors)
+  (let* ((me (self))
+         (sp (acr_net/acr-udp-bind "127.0.0.1" 0))
+         (_chk-sp (assert-ok "phase2-udp-bind" (pairp sp)))
+         (sfd (car sp))
+         (sport (cdr sp))
+         (_chk-p (assert-ok "phase2-udp-port" (and (fx>= sfd 0) (fx> sport 0))))
+         ;; Prompt timeout check on idle UDP socket (40ms)
+         (t0 (sys-time-ns))
+         (tmo-res (acr_net/acr-udp-recv-from sfd 512 40))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_chk-tmo (assert-ok "phase2-udp-timeout-nil" (null tmo-res)))
+         (_chk-dt (assert-ok "phase2-udp-timeout-prompt" (and (fx>= dt-ms 25) (fx< dt-ms 3000))))
+         ;; 32 concurrent UDP actors x 2 datagrams = 64 datagrams + concurrent CPU ticker
+         (ticker (spawn cpu-ticker-actor (list me 0)))
+         (_srv (spawn udp-echo-server (list sfd 64 me)))
+         (_clis (spawn-udp-clients sport 0 32 me))
+         (total-bytes (await-udp-phase 32 nil 0))
+         (_stop (send ticker 'stop))
+         (tr (recv-timeout 10000))
+         (_chk-tr (assert-ok "phase2-ticker-reply"
+                    (and (pairp tr) (pairp (cdr tr)) (eq (car (cdr tr)) 'ticker-done))))
+         (ticks (nth 1 (cdr tr)))
+         (_chk-tk (assert-ok "phase2-ticker-progressed" (fx> ticks 0)))
+         (_cl (assert-ok "phase2-udp-close" (acr_net/acr-udp-close sfd)))
+         ;; Optional IPv6 UDP echo check on [::1]
+         (v6-udp-ok (let ((sp6 (acr_net/acr-udp-bind "::1" 0)))
+                      (if (null sp6)
+                        'v6-udp-skipped
+                        (let* ((s6 (car sp6))
+                               (p6 (cdr sp6))
+                               (cp6 (acr_net/acr-udp-bind "::1" 0))
+                               (_chk-cp6 (assert-ok "phase2-v6-cli-bind" (pairp cp6)))
+                               (c6 (car cp6))
+                               (ns6 (acr_net/acr-udp-send-to c6 "::1" p6 "hello-udp6" 5000))
+                               (_cs6 (assert-ok "phase2-v6-send" (and (not (null ns6)) (fx= ns6 10))))
+                               (r6 (acr_net/acr-udp-recv-from s6 512 5000))
+                               (_cr6 (assert-ok "phase2-v6-recv"
+                                       (and (pairp r6)
+                                            (equal (nth 0 r6) "hello-udp6")
+                                            (equal (nth 1 r6) "::1"))))
+                               (_cl6a (assert-ok "phase2-v6-close-s" (acr_net/acr-udp-close s6)))
+                               (_cl6b (assert-ok "phase2-v6-close-c" (acr_net/acr-udp-close c6))))
+                          'v6-udp-ok)))))
+    (list 32 total-bytes ticks v6-udp-ok)))
+
+;; ============================================================================
+;; Phase 3: Pure-Alien RFC-1035 DNS Resolver & In-Process Mock DNS Server
+;; ============================================================================
+
+;; Encode an unsigned 16-bit big-endian integer into 2 bytes.
+(def- u16-be ((v i64)) -> str
+  (bytes-concat
+    (list (bytes-byte (fxand (fxshr v 8) 255))
+          (bytes-byte (fxand v 255)))))
+
+;; Encode an unsigned 32-bit big-endian integer into 4 bytes.
+(def- u32-be ((v i64)) -> str
+  (bytes-concat
+    (list (bytes-byte (fxand (fxshr v 24) 255))
+          (bytes-byte (fxand (fxshr v 16) 255))
+          (bytes-byte (fxand (fxshr v 8) 255))
+          (bytes-byte (fxand v 255)))))
+
+;; Read an unsigned 16-bit big-endian integer from pkt at off.
+(def- read-u16-be ((pkt str) (off i64)) -> i64
+  (fxor (fxshl (char-code-at pkt off) 8)
+        (char-code-at pkt (fx+ off 1))))
+
+;; Find the end of an uncompressed QNAME starting at off (returns offset after trailing 0).
+(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
+  (if (fx>= off plen)
+    -1
+    (let ((b (char-code-at pkt off)))
+      (if (fx= b 0)
+        (fx+ off 1)
+        (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+
+;; Build a mock RFC-1035 response with 0xC0 compression pointers for A (1) or AAAA (28) queries.
+(def- build-mock-dns-reply ((req str)) -> str
+  (let* ((plen (len req))
+         (txid-bytes (sub req 0 2))
+         (qend (skip-qname req 12 plen))
+         (_chk-q (assert-ok "mock-dns-valid-qname" (and (fx> qend 12) (fx<= (fx+ qend 4) plen))))
+         (question (sub req 12 (fx+ qend 4)))
+         (qtype (read-u16-be req qend))
+         ;; Pointer 0xC0 0x0C points directly to QNAME at offset 12.
+         (ptr12 (bytes-concat (list (bytes-byte 192) (bytes-byte 12)))))
+    (cond
+      ((fx= qtype 1)
+       ;; Two A records using compressed name pointers: 203.0.113.42 and 203.0.113.99
+       (let ((rr1 (bytes-concat
+                    (list ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                          (bytes-byte 203) (bytes-byte 0) (bytes-byte 113) (bytes-byte 42))))
+             (rr2 (bytes-concat
+                    (list ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                          (bytes-byte 203) (bytes-byte 0) (bytes-byte 113) (bytes-byte 99)))))
+         (bytes-concat
+           (list txid-bytes (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+                 question rr1 rr2))))
+      ((fx= qtype 28)
+       ;; One AAAA record using compressed name pointer: 2001:db8::42
+       (let ((rr6 (bytes-concat
+                    (list ptr12 (u16-be 28) (u16-be 1) (u32-be 60) (u16-be 16)
+                          (bytes-byte 32) (bytes-byte 1) (bytes-byte 13) (bytes-byte 184)
+                          (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                          (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                          (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 66)))))
+         (bytes-concat
+           (list txid-bytes (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+                 question rr6))))
+      (t
+       ;; Malicious self-looping compression pointer (0xC0 0x0C at offset 12 when QDCOUNT=0) to test loop guard
+       (bytes-concat
+         (list txid-bytes (u16-be 33152) (u16-be 0) (u16-be 1) (u16-be 0) (u16-be 0)
+               ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+               (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))))))
+
+;; In-process green-actor UDP mock DNS server answering rem queries.
+(def- mock-dns-server ((sfd i64) (rem i64) (parent pid)) (!io !actors)
+  (if (fx<= rem 0)
+    (send parent 'dns-server-done)
+    (let ((rec (acr_net/acr-udp-recv-from sfd 4096 10000)))
+      (assert-ok "mock-dns-recv" (pairp rec))
+      (let* ((req (nth 0 rec))
+             (peer-ip (nth 1 rec))
+             (peer-port (nth 2 rec))
+             (rep (build-mock-dns-reply req))
+             (ns (acr_net/acr-udp-send-to sfd peer-ip peer-port rep 5000)))
+        (assert-ok "mock-dns-send" (and (not (null ns)) (fx= ns (len rep))))
+        (mock-dns-server sfd (fx- rem 1) parent)))))
+
+;; Return t iff string x is in list xs.
+(def- str-in-list-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-in-list-p x (cdr xs)))))
+
+;; Run Phase 3: mock RFC-1035 DNS server (A, AAAA, compression loop guard) + acr-dns-resolve tests.
+(def- run-phase-3 () (!io !fs-ro !try !actors)
+  (let* ((me (self))
+         (sp (acr_net/acr-udp-bind "127.0.0.1" 0))
+         (_chk-sp (assert-ok "phase3-dns-bind" (pairp sp)))
+         (sfd (car sp))
+         (sport (cdr sp))
+         (_srv (spawn mock-dns-server (list sfd 3 me)))
+         ;; Query A (1) with compressed 0xC0 pointers
+         (a-ips (acr_net/acr-dns-query-server "service.alien.test" "127.0.0.1" sport 1 5000))
+         (_chk-a (assert-ok "phase3-dns-a" (equal a-ips (list "203.0.113.42" "203.0.113.99"))))
+         ;; Query AAAA (28) with compressed 0xC0 pointer
+         (aaaa-ips (acr_net/acr-dns-query-server "service.alien.test" "127.0.0.1" sport 28 5000))
+         (_chk-aaaa (assert-ok "phase3-dns-aaaa" (equal aaaa-ips (list "2001:db8::42"))))
+         ;; Query triggering self-looping 0xC0 pointer -> must return nil cleanly without hanging
+         (loop-ips (acr_net/acr-dns-query-server "loop.alien.test" "127.0.0.1" sport 99 5000))
+         (_chk-loop (assert-ok "phase3-dns-loop-guard" (null loop-ips)))
+         ;; Wait for mock server completion and close socket
+         (sr (recv-timeout 5000))
+         (_chk-sr (assert-ok "phase3-dns-srv-done" (and (pairp sr) (eq (cdr sr) 'dns-server-done))))
+         (_cl (assert-ok "phase3-dns-close" (acr_net/acr-udp-close sfd)))
+         ;; Direct literal passthrough & /etc/hosts lookup via acr-dns-resolve
+         (r-v4 (acr_net/acr-dns-resolve "127.0.0.1" 2000))
+         (_chk-rv4 (assert-ok "phase3-resolve-v4-lit" (equal r-v4 (list "127.0.0.1"))))
+         (r-v6 (acr_net/acr-dns-resolve "::1" 2000))
+         (_chk-rv6 (assert-ok "phase3-resolve-v6-lit" (equal r-v6 (list "::1"))))
+         (r-lh (acr_net/acr-dns-resolve "localhost" 2000))
+         (_chk-rlh (assert-ok "phase3-resolve-localhost"
+                     (and (pairp r-lh)
+                          (or (str-in-list-p "127.0.0.1" r-lh)
+                              (str-in-list-p "::1" r-lh))))))
+    (list a-ips aaaa-ips r-lh)))
+
+;; Entry point running all 3 phases and printing structured PASS summary.
+(def xa-cli-main () (!io !fs-ro !try !actors)
+  (let* ((t0 (sys-time-ns))
+         (p1 (run-phase-1))
+         (p2 (run-phase-2))
+         (p3 (run-phase-3))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (print (cat "PASS t17_acr_net_udp_dns_v6: tcp6=" (format-sexp p1)
+                " udp=" (format-sexp p2)
+                " dns=" (format-sexp p3)
+                " total_ms=" (str dt-ms)))
+    0))

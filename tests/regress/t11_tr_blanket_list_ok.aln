@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: a parameterized impl over (list a). The call sites at (list i64) and (list str)
+;; monomorphize __xat_impl_ord_list_i64_cmp and __xat_impl_ord_list_str_cmp; the recursive call on the tail
+;; finds its own instance already queued, so the specialized body keeps its O(1) tail recursion.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))
+(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (cond ((< (len x) (len y)) -1) ((> (len x) (len y)) 1) (t 0))))
+
+(impl ((a Ord)) (Ord (list a))
+  (def cmp ((x (list a)) (y (list a))) -> i64
+    (cond
+      ((and (null x) (null y)) 0)
+      ((null x) -1)
+      ((null y) 1)
+      (t (let ((c (cmp (car x) (car y))))
+           (if (equal c 0) (cmp (cdr x) (cdr y)) c))))))
+
+(def main () -> (list i64)
+  (list (cmp (list 1 2 3) (list 1 2 3))
+        (cmp (list 1 2 3) (list 1 2 4))
+        (cmp (list 1 2) (list 1 2 4))
+        (cmp (list "a" "bb") (list "a" "c"))))

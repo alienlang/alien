@@ -1,0 +1,417 @@
+;;; Reliability of independent blocks and repairable systems; continuous inventory policies.
+(module queue_rely
+  (import result :as r)
+  (import stats_num :as num)
+  (import stats_dist :as dist)
+  (import sobol :as normal)
+  (import ml.math_pure :as m)
+  (import queue_markov :as q)
+  (export ReliabilityBounds reliabilitybounds-lower reliabilitybounds-upper
+    RepairAvailability repairavailability-up repairavailability-down repairavailability-mtbf
+    repairavailability-mttr repairavailability-frequency repairavailability-pi
+    Inventory inventory-q inventory-r inventory-shortage inventory-stockout
+    queue-series queue-parallel queue-k-out-of-n queue-birnbaum queue-minimal-cut-bounds
+    queue-exponential queue-weibull queue-gamma queue-mttf queue-mttf-simpson queue-ctmc-avail
+    queue-eoq queue-newsvendor queue-normal-loss queue-qr-inventory)
+
+  ;; Bounds include any listed cut; completeness is a precondition for the lower bound.
+  (struct ReliabilityBounds (lower f64) (upper f64))
+
+  ;; Failed-count stationary distribution and renewal metrics for up/down crossings.
+  (struct RepairAvailability (up f64) (down f64) (mtbf f64) (mttr f64) (frequency f64) (pi f64-vec))
+
+  ;; Lot size, reorder point, expected shortage per cycle, and cycle stockout probability.
+  (struct Inventory (q f64) (r f64) (shortage f64) (stockout f64))
+
+  ;; Private 3-lane raw-f64 tuple for unboxed QR Newton evaluation and dyadic fast-forward state.
+  (struct Tri3 (a f64) (b f64) (c f64))
+
+  ;; Zero-allocation narrowing after a fixnum representation check.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Check the nonnegative support used by rates and costs.
+  (def- nonnegative? ((x f64)) -> bool (and (num/finite? x) (not (f64< x 0.0))))
+
+  ;; Check a strictly positive parameter without allowing an infinity.
+  (def- positive? ((x f64)) -> bool (and (num/finite? x) (f64> x 0.0)))
+
+  ;; Bounds-check all independent block probabilities before computing products or DP.
+  (def- probs? ((p f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((x (at p i)))
+        (and (nonnegative? x) (not (f64> x 1.0)) (probs? p (fx+ i 1) n)))))
+
+  ;; Restore the probability range after roundoff, not as a substitute for validation.
+  (def- clamp ((x f64)) -> f64 (num/min-f 1.0 (num/max-f 0.0 x)))
+
+  ;; Fold failure as an OR rather than subtracting a nearly unit product.
+  (def- blocks ((p f64-vec) (i i64) (n i64) (series bool) (acc f64)) -> f64
+    (if (fx= i n) (clamp acc)
+      (let ((x (at p i)))
+        (blocks p (fx+ i 1) n series (if series (f64* acc x) (f64+ acc (f64* x (f64- 1.0 acc))))))))
+
+  ;; Reliability of independent blocks in series; an empty series is operational.
+  (def (queue-series a) ((lim a) (p f64-vec)) -> (r/Result f64 str)
+    (let ((n (len p)) (budget (q/queue-limit-work lim)))
+      (if (and (fx> budget 0) (fx<= n budget) (fx<= n (q/queue-limit-cells lim)) (probs? p 0 n))
+        (r/Ok (blocks p 0 n t 1.0)) (r/Err "series reliability: invalid probabilities or budget"))))
+
+  ;; Reliability of independent blocks in parallel; an empty parallel block is down.
+  (def (queue-parallel a) ((lim a) (p f64-vec)) -> (r/Result f64 str)
+    (let ((n (len p)) (budget (q/queue-limit-work lim)))
+      (if (and (fx> budget 0) (fx<= n budget) (fx<= n (q/queue-limit-cells lim)) (probs? p 0 n))
+        (r/Ok (blocks p 0 n nil 0.0)) (r/Err "parallel reliability: invalid probabilities or budget"))))
+
+  ;; Descending state update preserves the preceding component's distribution in place (zero extra alloc).
+  (def- mass-step ((v !f64-vec) (j i64) (p f64) (f f64)) -> !f64-vec
+    (if (fx<= j 0)
+      (let ((x (f64* f (f64-vec-ref v 0)))) (f64-vec-set v 0 x))
+      (let ((x (f64+ (f64* f (f64-vec-ref v j)) (f64* p (f64-vec-ref v (fx- j 1))))))
+        (mass-step (f64-vec-set v j x) (fx- j 1) p f))))
+
+  ;; Ascending state update on a reversed suffix vector: v[j] = f*v[j] + p*v[j+1] for j=0..last-1 (in-place, BCE).
+  (def- mass-step-rev ((v !f64-vec) (j i64) (last i64) (p f64) (f f64)) -> !f64-vec
+    (if (fx>= j last)
+      (let ((x (f64* f (f64-vec-ref v last)))) (f64-vec-set v last x))
+      (let ((x (f64+ (f64* f (f64-vec-ref v j)) (f64* p (f64-vec-ref v (fx+ j 1))))))
+        (mass-step-rev (f64-vec-set v j x) (fx+ j 1) last p f))))
+
+  ;; Compute exactly the success tail using an absorbing bucket at k.
+  (def- threshold ((p f64-vec) (i i64) (n i64) (k i64) (v !f64-vec)) -> f64
+    (if (fx= i n) (clamp (f64-vec-ref v k))
+      (let* ((x (f64-vec-ref p i)) (tail (f64+ (f64-vec-ref v k) (f64* x (f64-vec-ref v (fx- k 1))))))
+        (threshold p (fx+ i 1) n k (mass-step (f64-vec-set v k tail) (fx- k 1) x (f64- 1.0 x))))))
+
+  ;; Compute the narrower failure CDF directly when few failures are permitted.
+  (def- failure-cdf ((p f64-vec) (i i64) (n i64) (last i64) (v !f64-vec)) -> f64
+    (if (fx= i n) (sum-probs v 0 (fx+ last 1) 0.0 0.0)
+      (let ((x (f64-vec-ref p i)))
+        (failure-cdf p (fx+ i 1) n last (mass-step v last (f64- 1.0 x) x)))))
+
+  ;; Guard a threshold without passing arbitrary integers to fixnum arithmetic.
+  (def- rank? ((k int) (n i64)) -> bool (and (fixnump k) (fx>= k 1) (fx<= k n)))
+
+  ;; Exact heterogeneous reliability, in O(n min(k,n-k+1)) and O(min(k,n-k+1)) space.
+  (def (queue-k-out-of-n a) ((lim a) (k int) (p f64-vec)) -> (r/Result f64 str)
+    (let ((n (len p)) (cells (q/queue-limit-cells lim)) (work (q/queue-limit-work lim)))
+      (if (and (rank? k n) (fx<= n cells) (fx>= work n))
+        (let* (((key i64) (narrow k)) (f (fx- n key)) (w (if (fx< f key) (fx+ f 1) (fx+ key 1))))
+          (if (and (fx<= w cells) (fx<= w (fx/ work n)) (probs? p 0 n))
+            (r/Ok (cond ((fx= key n) (blocks p 0 n t 1.0))
+                    ((fx= key 1) (blocks p 0 n nil 0.0))
+                    ((fx< f key) (failure-cdf p 0 n f (put (f64-vec-make w 0.0) 0 1.0)))
+                    (t (threshold p 0 n key (put (f64-vec-make w 0.0) 0 1.0)))))
+            (r/Err "k-out-of-n: invalid probabilities or DP budget")))
+        (r/Err "k-out-of-n: invalid rank or budget"))))
+
+  ;; Branchless prefix-row interior j=1..w-1: tab[dst+j] = f*tab[base+j] + p*tab[base+j-1] (BCE-eligible).
+  (def- prefix-row ((tab !f64-vec) (base i64) (dst i64) (j i64) (w i64) (p f64) (f f64)) -> !f64-vec
+    (if (fx>= j w) tab
+      (let* ((prev (fx+ base j))
+             (val (f64+ (f64* f (f64-vec-ref tab prev)) (f64* p (f64-vec-ref tab (fx- prev 1))))))
+        (prefix-row (f64-vec-set tab (fx+ dst j) val) base dst (fx+ j 1) w p f))))
+
+  ;; Save only prefix distributions; the suffix is streamed from right to left.
+  (def- prefixes ((p f64-vec) (i i64) (n i64) (w i64) (fail bool) (tab !f64-vec)) -> !f64-vec
+    (if (fx= i n) tab
+      (let* ((s (f64-vec-ref p i)) (base (fx* i w)) (dst (fx+ base w))
+             (pr (if fail (f64- 1.0 s) s)) (fr (if fail s (f64- 1.0 s)))
+             (v0 (f64* fr (f64-vec-ref tab base))))
+        (prefixes p (fx+ i 1) n w fail
+          (prefix-row (f64-vec-set tab dst v0) base dst 1 w pr fr)))))
+
+  ;; Forward-strided dot product of prefix row tab[base..base+w) and reversed rolling suffix v[0..w).
+  (def- pivotal-fwd ((tab f64-vec) (v &f64-vec) (base i64) (j i64) (w i64) (acc f64)) -> f64
+    (if (fx>= j w) (clamp acc)
+      (pivotal-fwd tab v base (fx+ j 1) w
+        (f64+ acc (f64* (f64-vec-ref tab (fx+ base j)) (f64-vec-ref v j))))))
+
+  ;; Emit each derivative and advance the reversed rolling suffix in place (zero extra allocations).
+  (def- suffixes ((p f64-vec) (i i64) (w i64) (fail bool) (tab f64-vec) (v !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx< i 0) out
+      (let* ((s (f64-vec-ref p i)) (last (fx- w 1)) (a (pivotal-fwd tab v (fx* i w) 0 w 0.0)))
+        (suffixes p (fx- i 1) w fail tab
+          (mass-step-rev v 0 last (if fail (f64- 1.0 s) s) (if fail s (f64- 1.0 s)))
+          (f64-vec-set out i a)))))
+
+  ;; Exact Birnbaum derivative for each independent component, including p=0 or p=1.
+  (def (queue-birnbaum a) ((lim a) (k int) (p f64-vec)) -> (r/Result f64-vec str)
+    (let ((n (len p)) (cells (q/queue-limit-cells lim)) (work (q/queue-limit-work lim)))
+      (if (and (rank? k n) (fx<= n cells) (fx>= work n))
+        (let* (((ki i64) (narrow k)) (wf (fx+ (fx- n ki) 1)) (fail (fx< wf ki)) (w (if fail wf ki)))
+          (if (and (fx<= w (fx/ cells (fx+ n 1))) (fx<= w (fx/ work n)) (probs? p 0 n))
+            (let* (((init !f64-vec) (put (f64-vec-make (fx* (fx+ n 1) w) 0.0) 0 1.0))
+                   (tab (prefixes p 0 n w fail init)))
+              (r/Ok (suffixes p (fx- n 1) w fail tab
+                      (f64-vec-set (f64-vec-make w 0.0) (fx- w 1) 1.0) (f64-vec-make n 0.0))))
+            (r/Err "Birnbaum: invalid probabilities or DP budget")))
+        (r/Err "Birnbaum: invalid rank or budget"))))
+
+  ;; Check a CSR cut and multiply failure probabilities for its distinct components.
+  (def- cut-prob ((p f64-vec) (ids i32-vec) (i i64) (end i64) (prev i64) (acc f64)) -> f64
+    (if (fx= i end) acc
+      (let ((v (at ids i)))
+        (if (and (fx> v prev) (fx< v (len p)))
+          (cut-prob p ids (fx+ i 1) end v (f64* acc (f64- 1.0 (at p v)))) -1.0))))
+
+  ;; The union bound and maximum single-cut probability need no independence between cuts.
+  (def- cut-bounds ((p f64-vec) (offsets i32-vec) (ids i32-vec) (i i64) (lo i64) (sum f64) (max f64)) -> (r/Result ReliabilityBounds str)
+    (if (fx= i (len offsets))
+      (r/Ok (make-reliabilitybounds (clamp (f64- 1.0 sum)) (clamp (f64- 1.0 max))))
+      (let ((hi (at offsets i)))
+        (if (and (fx> hi lo) (fx<= hi (len ids)))
+          (let ((cut (cut-prob p ids lo hi -1 1.0)))
+            (if (f64< cut 0.0) (r/Err "cut bounds: component IDs must be distinct and sorted")
+              (cut-bounds p offsets ids (fx+ i 1) hi (f64+ sum cut) (num/max-f cut max))))
+          (r/Err "cut bounds: invalid cut offsets")))))
+
+  ;; Bound reliability for a complete family of minimal cuts encoded as zero-based CSR rows.
+  (def (queue-minimal-cut-bounds a) ((lim a) (p f64-vec) (offsets i32-vec) (ids i32-vec)) -> (r/Result ReliabilityBounds str)
+    (let ((n (len p)) (c (len offsets)) (e (len ids)) (cap (q/queue-limit-cells lim)))
+      (if (and (fx> c 0) (fx<= c cap) (fx<= n cap) (fx<= e cap)
+               (fx<= (fx+ (fx+ n c) e) (q/queue-limit-work lim))
+               (fx= (at offsets 0) 0) (fx= (at offsets (fx- c 1)) e) (probs? p 0 n))
+        (cut-bounds p offsets ids 1 0 0.0 0.0) (r/Err "cut bounds: invalid inputs or budget"))))
+
+  ;; Mission reliability of a component with constant failure rate.
+  (def queue-exponential ((time f64) (rate f64)) -> (r/Result f64 str)
+    (if (and (nonnegative? time) (positive? rate)) (r/Ok (m/exp (f64* (f64- 0.0 time) rate)))
+      (r/Err "exponential life: invalid time or rate")))
+
+  ;; Mission reliability with a Weibull hazard, computed in log coordinates.
+  (def queue-weibull ((time f64) (shape f64) (scale f64)) -> (r/Result f64 str)
+    (if (and (nonnegative? time) (positive? shape) (positive? scale))
+      (r/Ok (if (f64= time 0.0) 1.0 (m/exp (f64- 0.0 (m/exp (f64* shape (f64- (m/log time) (m/log scale))))))))
+      (r/Err "Weibull life: invalid time, shape, or scale")))
+
+  ;; Evaluate gamma survival directly through its equivalent chi-squared upper tail.
+  (def queue-gamma ((time f64) (shape f64) (scale f64)) -> (r/Result f64 str)
+    (if (and (nonnegative? time) (positive? shape) (positive? scale))
+      (let ((x (f64* 2.0 (f64/ time scale))) (df (f64* 2.0 shape)))
+        (if (positive? df) (num/finite-result (dist/chi2-tail x df))
+          (r/Err "gamma life: shape outside numerical range")))
+      (r/Err "gamma life: invalid time, shape, or scale")))
+
+  ;; Closed-form mean component lifetimes: exponential rate, or shape/scale for gamma and Weibull.
+  (def queue-mttf ((family sym) (shape f64) (scale f64)) -> (r/Result f64 str)
+    (cond
+      ((and (eq family 'exponential) (positive? shape)) (num/finite-result (f64/ 1.0 shape)))
+      ((not (and (positive? shape) (positive? scale))) (r/Err "MTTF: invalid shape or scale"))
+      ((eq family 'gamma) (num/finite-result (f64* shape scale)))
+      ((eq family 'weibull)
+       (match (dist/lgamma (f64+ 1.0 (f64/ 1.0 shape)))
+         ((r/Ok x) (num/finite-result (m/exp (f64+ (m/log scale) x)))) ((r/Err e) (r/Err e))))
+      (t (r/Err "MTTF: unknown lifetime family"))))
+
+  ;; Integrate samples with alternating Simpson coefficients along a uniform mission-time grid.
+  (def- simpson ((v f64-vec) (i i64) (last i64) (acc f64)) -> f64
+    (if (fx= i last) (f64+ acc (at v last))
+      (simpson v (fx+ i 1) last (f64+ acc (f64* (at v i) (if (fx= (fxmod i 2) 0) 2.0 4.0))))))
+
+  ;; Approximate the truncated integral of system reliability; choose the horizon separately.
+  (def (queue-mttf-simpson a) ((lim a) (step f64) (v f64-vec)) -> (r/Result f64 str)
+    (let ((n (len v)))
+      (if (and (positive? step) (fx>= n 3) (fx= (fxmod n 2) 1) (fx<= n (q/queue-limit-work lim))
+               (fx<= n (q/queue-limit-cells lim)) (probs? v 0 n))
+        (num/finite-result (f64* step (f64/ (simpson v 1 (fx- n 1) (at v 0)) 3.0)))
+        (r/Err "MTTF integral: invalid step, grid, or budget"))))
+
+  ;; Sum one side of the up/down partition without losing a tiny opposite tail.
+  (def- sum-probs ((p f64-vec) (i i64) (n i64) (acc f64) (err f64)) -> f64
+    (if (fx= i n) (clamp acc)
+      (let* ((y (f64- (at p i) err)) (s (f64+ acc y)))
+        (sum-probs p (fx+ i 1) n s (f64- (f64- s acc) y)))))
+
+  ;; Extract mean up and down spells from the probability flux across the failure threshold.
+  (def- availability ((pi f64-vec) (last-up i64) (k i64) (rate f64)) -> (r/Result RepairAvailability str)
+    (let* ((j (fx+ last-up 1)) (up (sum-probs pi 0 j 0.0 0.0)) (down (sum-probs pi j (len pi) 0.0 0.0))
+           (freq (f64* (at pi last-up) (f64* (f64 k) rate)))
+           (mtbf (f64/ up freq)) (mttr (f64/ down freq)) (dmin 2.2250738585072014e-308))
+      (if (and (positive? freq) (positive? mtbf) (positive? mttr)
+               (not (or (f64< up dmin) (f64< down dmin) (f64< freq dmin) (f64< mtbf dmin) (f64< mttr dmin))))
+        (r/Ok (make-repairavailability up down mtbf mttr freq pi))
+        (r/Err "availability: no representable up/down crossing flux"))))
+
+  ;; k active units when possible, n-k spares, and independent exponential repair channels.
+  ;; Use standby=0 for cold standby and standby=failure for equal hazards (hot standby).
+  (def (queue-ctmc-avail a) ((lim a) (k int) (n int) (channels int) (failure f64) (standby f64) (repair f64)) -> (r/Result RepairAvailability str)
+    (if (positive? failure)
+      (match (q/queue-repair-state lim n k channels failure standby repair)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pi)
+         (let (((ni i64) (narrow n)) ((ki i64) (narrow k))) (availability pi (fx- ni ki) ki failure))))
+      (r/Err "availability: positive failure required for finite MTBF")))
+
+  ;; EOQ with planned backorders; returns [lot size, maximum backlog].
+  (def queue-eoq ((demand f64) (order f64) (hold f64) (backorder f64)) -> (r/Result (pair f64 f64) str)
+    (if (and (positive? demand) (positive? order) (positive? hold) (positive? backorder))
+      (let* ((scale (num/max-f hold backorder)) (h (f64/ hold scale)) (b (f64/ backorder scale))
+             (lot (m/exp (f64* 0.5 (f64+ (f64+ (m/log 2.0) (m/log demand))
+                                       (f64+ (m/log order) (f64- (m/log (f64+ h b)) (m/log (num/min-f hold backorder)))))))))
+        (if (positive? lot) (r/Ok (cons lot (f64* lot (f64/ h (f64+ h b)))))
+          (r/Err "EOQ: lot size outside floating-point range")))
+      (r/Err "EOQ: costs and demand must be positive")))
+
+  ;; Use the smaller critical-fractile tail to avoid rounding probabilities to one.
+  (def- standard-fractile ((under f64) (over f64)) -> (r/Result f64 str)
+    (let ((ratio (f64/ (num/min-f under over) (num/max-f under over))))
+      (match (dist/normal-ppf (f64/ ratio (f64+ 1.0 ratio)))
+        ((r/Err e) (r/Err e)) ((r/Ok z) (r/Ok (if (f64> under over) (f64- 0.0 z) z))))))
+
+  ;; Compute log(1+x) without introducing a spurious zero for tiny positive x.
+  (def- log-one-plus ((x f64)) -> f64
+    (let ((y (f64+ 1.0 x)))
+      (if (f64= y 1.0) x (f64* (m/log y) (f64/ x (f64- y 1.0))))))
+
+  ;; Compute log(log(1 + under/over)), including cost ratios that underflow to zero.
+  (def- weibull-log-hazard ((under f64) (over f64)) -> f64
+    (let ((log-ratio (f64- (m/log under) (m/log over))))
+      (if (f64> under over) (m/log (f64+ log-ratio (log-one-plus (f64/ over under))))
+        (let ((ratio (f64/ under over)))
+          (if (f64< ratio 1e-20) log-ratio (m/log (log-one-plus ratio)))))))
+
+  ;; Critical-fractile order quantity for normal, lognormal, or Weibull demand.
+  ;; For normal/lognormal, a is location and b is scale on the appropriate scale.
+  (def queue-newsvendor ((family sym) (a f64) (b f64) (under f64) (over f64)) -> (r/Result f64 str)
+    (if (and (num/finite? a) (positive? b) (positive? under) (positive? over))
+      (cond
+        ((eq family 'weibull)
+         (if (positive? a)
+           (let ((h (weibull-log-hazard under over)))
+             (num/finite-result (m/exp (f64+ (m/log b) (f64/ h a)))))
+           (r/Err "newsvendor: invalid Weibull shape")))
+        ((or (eq family 'normal) (eq family 'lognormal))
+         (match (standard-fractile under over)
+           ((r/Err e) (r/Err e))
+           ((r/Ok z)
+            (let ((x (f64+ a (f64* b z))))
+              (num/finite-result (if (eq family 'normal) (num/max-f 0.0 x) (m/exp x)))))))
+        (t (r/Err "newsvendor: unknown demand family")))
+      (r/Err "newsvendor: invalid distribution parameters or costs")))
+
+  ;; Positive recursion for the normal Mills ratio continued fraction beyond the central region.
+  (def- mills-step ((z f64) (i i64) (u f64)) -> f64
+    (if (fx= i 0) u (mills-step z (fx- i 1) (f64/ (f64 i) (f64+ z u)))))
+
+  ;; Use the direct small tail, rather than subtracting a CDF rounded to one.
+  (def- survival ((z f64)) -> f64
+    (let ((p (normal/norm-sf z))) p))
+
+  ;; The normal loss is E[(Z-z)+]. Use a cancellation-free formula for large positive z.
+  (def- normal-loss ((z f64) (tail f64)) -> f64
+    (cond ((f64> z 40.0) 0.0) ((f64< z -40.0) (f64- 0.0 z))
+      (t (let ((pdf (f64* 0.39894228040143267794 (m/exp (f64* -0.5 (f64* z z))))))
+           (if (f64< z 8.0) (num/max-f 0.0 (f64- pdf (f64* z tail)))
+             (let ((u (mills-step z 32 0.0))) (f64* pdf (f64/ u (f64+ z u)))))))))
+
+  ;; Return the expected standardized shortage, rejecting nonfinite safety factors.
+  (def queue-normal-loss ((z f64)) -> (r/Result f64 str)
+    (if (num/finite? z) (num/finite-result (normal-loss z (survival z))) (r/Err "normal loss: invalid safety factor")))
+
+  ;; Square-root scale of the order-cost term; the log fallback avoids intermediate overflow or underflow.
+  (def- qr-order-scale ((order f64) (hold f64) (d f64) (penalty f64)) -> f64
+    (let ((sq (f64/ (f64* (f64* 2.0 order) hold) d)))
+      (if (positive? sq) (f64/ (f64sqrt sq) penalty)
+        (m/exp (f64- (f64* 0.5 (f64+ (f64+ (m/log 2.0) (m/log order)) (f64- (m/log hold) (m/log d))))
+                 (m/log penalty))))))
+
+  ;; Hypotenuse of nonnegative terms without squaring either in its original units.
+  (def- hypot ((a f64) (b f64)) -> f64
+    (let* ((hi (num/max-f a b)) (lo (num/min-f a b)) (ratio (f64/ lo hi)))
+      (f64* hi (f64sqrt (f64+ 1.0 (f64* ratio ratio))))))
+
+  ;; Use the unsquared equation to retain stockout probabilities whose squares underflow.
+  (def- qr-residual ((z f64) (sa f64) (sb f64)) -> f64
+    (let* ((prob (survival z)) (term (f64* sb (f64sqrt (normal-loss z prob)))))
+      (f64- prob (hypot sa term))))
+
+  ;; Fast survival approximation via stats_dist/normal-tail (ml.math_pure/exp), used only to guide QR Newton.
+  (def- fast-surv ((z f64)) -> f64
+    (if (f64< z 0.0) (f64- 1.0 (dist/normal-tail (f64- 0.0 z))) (dist/normal-tail z)))
+
+  ;; Evaluates fast log-space QR residual g(z) = log(P/H) and g'(z) to find Newton root estimate quickly.
+  (def- qr-eval-fast ((z f64) (sa f64) (sb f64) (b f64)) -> Tri3
+    (let* ((prob (fast-surv z))
+           (pdf (if (or (f64> z 40.0) (f64< z -40.0)) 0.0
+                  (f64* 0.39894228040143267794 (m/exp (f64* -0.5 (f64* z z))))))
+           (loss (cond ((f64> z 40.0) 0.0) ((f64< z -40.0) (f64- 0.0 z))
+                   ((f64< z 8.0) (num/max-f 0.0 (f64- pdf (f64* z prob))))
+                   (t (let ((u (mills-step z 32 0.0))) (f64* pdf (f64/ u (f64+ z u)))))))
+           (term (f64* sb (f64sqrt loss)))
+           (h (hypot sa term))
+           (f (f64- prob h)))
+      (if (and (f64> prob 0.0) (f64> h 0.0))
+        (let* ((g (m/log (f64/ prob h)))
+               (dg (f64- (f64/ (f64* (f64* 0.5 b) prob) (f64* h h)) (f64/ pdf prob))))
+          (make-tri3 f g dg))
+        (make-tri3 f 0.0 0.0))))
+
+  ;; Advances exact dyadic bisection state (lo, hi, it) matching qr-root's exact 0.5*(lo+hi) midpoint formula.
+  (def- ff-qr-bisect ((lo f64) (hi f64) (a f64) (b f64) (it i64)) -> Tri3
+    (if (fx= it 0) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) 0.0)
+      (let ((z (f64* 0.5 (f64+ lo hi))))
+        (cond
+          ((or (f64= z lo) (f64= z hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 it)))
+          ((not (f64> z a)) (ff-qr-bisect z hi a b (fx- it 1)))
+          ((not (f64< z b)) (ff-qr-bisect lo z a b (fx- it 1)))
+          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 it)))))))
+
+  ;; Exact bisection tail matching the original qr-root bit for bit using exact sobol/norm-sf.
+  (def- qr-root-loop ((lo f64) (hi f64) (sa f64) (sb f64) (it i64)) -> f64
+    (let ((z (f64* 0.5 (f64+ lo hi))))
+      (cond ((or (fx= it 0) (f64= z lo) (f64= z hi)) z)
+        ((f64> (qr-residual z sa sb) 0.0) (qr-root-loop z hi sa sb (fx- it 1)))
+        (t (qr-root-loop lo z sa sb (fx- it 1))))))
+
+  ;; Unboxed log-space Newton returning the root estimate z_est directly (zero Pair2 struct allocation).
+  (def- qr-newton-est ((l f64) (h f64) (z f64) (sa f64) (sb f64) (b f64) (k i64)) -> f64
+    (if (or (fx= k 0) (not (f64< l h))) (f64- z 0.0)
+      (let* ((fd (qr-eval-fast z sa sb b)) (f (tri3-a fd)) (g (tri3-b fd)) (dg (tri3-c fd)))
+        (if (not (num/finite? f)) (f64- z 0.0)
+          (let* ((l1 (if (f64> f 0.0) (f64- z 0.0) (f64- l 0.0)))
+                 (h1 (if (f64< f 0.0) (f64- z 0.0) (f64- h 0.0)))
+                 (az (if (f64< z 0.0) (f64- 0.0 z) (f64- z 0.0)))
+                 (ref (if (f64> az 1.0) az 1.0)))
+            (cond
+              ((f64= f 0.0) (f64- z 0.0))
+              ((and (num/finite? g) (num/finite? dg) (f64< dg 0.0))
+               (let* ((step (f64/ g dg)) (nz (f64- z step))
+                      (astep (if (f64< step 0.0) (f64- 0.0 step) step)))
+                 (if (not (f64> astep (f64* 1e-13 ref))) nz
+                   (let ((nxt (if (and (f64> nz l1) (f64< nz h1)) nz (f64* 0.5 (f64+ l1 h1)))))
+                     (qr-newton-est l1 h1 nxt sa sb b (fx- k 1))))))
+              (t (qr-newton-est l1 h1 (f64* 0.5 (f64+ l1 h1)) sa sb b (fx- k 1)))))))))
+
+  ;; Accelerates QR root bisection via fast log-space Newton + exact sobol/norm-sf bracket cert + dyadic fast-forward.
+  (def- qr-root ((lo f64) (hi f64) (sa f64) (sb f64) (b f64) (it i64)) -> f64
+    (let* ((z0 (if (f64< sa 0.4) (f64- (f64sqrt (f64* -2.0 (m/log sa))) 0.78) 0.5))
+           (z1 (if (and (f64> z0 lo) (f64< z0 hi)) z0 (f64* 0.5 (f64+ lo hi))))
+           (ze (qr-newton-est lo hi z1 sa sb b 8))
+           (az (if (f64< ze 0.0) (f64- 0.0 ze) ze))
+           (ref (if (f64> az 1.0) az 1.0))
+           (eps (f64* 1e-14 ref))
+           (ab (f64- ze eps)) (bb (f64+ ze eps)))
+      (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb)
+               (f64> (qr-residual ab sa sb) 0.0) (f64< (qr-residual bb sa sb) 0.0))
+        (let* ((br (ff-qr-bisect lo hi ab bb it)) (rem (f64->int (tri3-c br))))
+          (qr-root-loop (tri3-a br) (tri3-b br) sa sb (if (fixnump rem) rem it)))
+        (qr-root-loop lo hi sa sb it))))
+
+  ;; Continuous-review normal-demand backorder model. Return the locally minimizing
+  ;; interior stationary policy, or Err when one does not exist for these costs.
+  (def queue-qr-inventory ((d f64) (order f64) (hold f64) (penalty f64) (mean f64) (sigma f64)) -> (r/Result Inventory str)
+    (if (and (positive? d) (positive? order) (positive? hold) (positive? penalty) (nonnegative? mean) (positive? sigma))
+      (let* ((c (f64* (f64/ penalty hold) d)) (b (f64* 2.0 (f64/ sigma c)))
+             (sa (qr-order-scale order hold d penalty)) (sb (f64sqrt b)))
+        (if (and (positive? c) (positive? sa) (positive? b) (f64< b 0.7978845608028654))
+          (let ((lo (f64- 0.0 (f64sqrt (f64* 2.0 (f64- (m/log 0.7978845608028654) (m/log b)))))))
+            (if (f64> (qr-residual lo sa sb) 0.0)
+              (let* ((z (qr-root lo 40.0 sa sb b 64)) (stockout (survival z))
+                     (point (f64+ mean (f64* sigma z))) (shortage (f64* sigma (normal-loss z stockout)))
+                     (lot0 (f64sqrt (f64* (f64/ (f64* 2.0 d) hold) (f64+ order (f64* penalty shortage)))))
+                     (lot (if (positive? lot0) lot0 (f64* c stockout))))
+                (if (and (positive? lot) (num/finite? point) (nonnegative? shortage))
+                  (r/Ok (make-inventory lot point shortage stockout)) (r/Err "inventory: result overflow")))
+              (r/Err "inventory: no representable interior policy")))
+          (r/Err "inventory: costs outside interior-policy range")))
+      (r/Err "inventory: invalid demand, variance, or costs"))))

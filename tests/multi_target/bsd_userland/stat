@@ -1,0 +1,36 @@
+#!/bin/sh
+# BSD stat(1) emulation over GNU stat (macOS userland sandbox): -f FMT and -L only; GNU -c is rejected.
+G=/opt/gnu/stat; L=; F=
+while [ $# -gt 0 ]; do case $1 in -L) L=-L; shift;; -f) F=$2; shift 2;; --) shift; break;; -*) echo "stat: illegal option -- ${1#-}" >&2; exit 1;; *) break;; esac; done
+[ -n "$F" ] || { echo "usage: stat [-FLnq] [-f format | -l | -r | -s | -x] [-t timefmt] [file ...]" >&2; exit 1; }
+rc=0
+for p in "$@"; do
+  raw=$($G $L -c '%f|%u|%g|%h|%d|%i|%s|%Y|%Z|%A' -- "$p" 2>/dev/null) || { echo "stat: $p: stat: No such file or directory" >&2; rc=1; continue; }
+  IFS='|' read -r fh u g h d i s y z A <<XEOF
+$raw
+XEOF
+  m=$((0x$fh)); o=; f=$F
+  while [ -n "$f" ]; do case $f in
+    %Mp*) o="$o$(( (m >> 9) & 7 ))"; f=${f#%Mp};;
+    %Lp*) o="$o$(printf %o $((m & 511)))"; f=${f#%Lp};;
+    %Xp*) o="$o$(printf %x $m)"; f=${f#%Xp};;
+    %Sp*) o="$o$A"; f=${f#%Sp};;
+    %HT*) case $A in
+        -*) kind='Regular File';; d*) kind=Directory;; l*) kind='Symbolic Link';; *) kind=Other;;
+      esac; o="$o$kind"; f=${f#%HT};;
+    %Sm*) o="${o}m$y"; f=${f#%Sm};;
+    %Sc*) o="${o}c$z"; f=${f#%Sc};;
+    %l*) o="$o$h"; f=${f#%l};;
+    %m*) o="$o$y"; f=${f#%m};;
+    %c*) o="$o$z"; f=${f#%c};;
+    %z*) o="$o$s"; f=${f#%z};;
+    %u*) o="$o$u"; f=${f#%u};;
+    %g*) o="$o$g"; f=${f#%g};;
+    %d*) o="$o$d"; f=${f#%d};;
+    %i*) o="$o$i"; f=${f#%i};;
+    %*) echo "stat: unsupported BSD format in emulation: $f" >&2; exit 1;;
+    *) o="$o${f%"${f#?}"}"; f=${f#?};;
+  esac; done
+  printf '%s\n' "$o"
+done
+exit $rc

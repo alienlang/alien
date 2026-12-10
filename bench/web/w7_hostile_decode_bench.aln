@@ -1,0 +1,78 @@
+;;; Battery 1 decode costs at the default 256 KiB input cap, without program capabilities.
+;;; Build from the checkout with:
+;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file bench/web/w7_hostile_decode_bench.aln --out-elf /tmp/w7-decode-bench
+;;; Run /tmp/w7-decode-bench --call main for the checked matrix. For each id 0..6: --call bench-case --int-arg ID --bench 100 --gc-stats prints mean wall ms,
+;;; total allocated bytes, peak live GC bytes and collections. Use bench-input with the same flags as a
+;;; fixture-only control, and repeat with --gc-size 65536 for a small-nursery run. These are process
+;;; GC counters, not a breakdown by decoder table/builder or evidence of zero-copy finalization.
+(import result :as res)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.compress_req :as dec)
+
+;; Pin the request decoder's default input ceiling rather than timing truncated inputs by mistake.
+(def- input-size () -> i64 262144)
+
+;; Two nonfinal 92-bit dynamic blocks pack into 23 bytes. Each has only an EOB literal code.
+(def- dynamic-pair () -> str
+  (cat (bytes-u32 142721028) (bytes-u32 0) (bytes-u32 1206615840)
+       (bytes-u32 8920064) (bytes-u32 0) (sub (bytes-u32 8304626) 0 3)))
+
+;; Add RFC 1950 framing and a valid Adler-32 for an empty output.
+(def- empty-zlib ((blocks str) (final str)) -> str
+  (cat (bytes-byte 120) (bytes-byte 1) blocks final (bytes-u32 16777216)))
+
+;; Byte-aligned empty stored block; changing the first byte sets BFINAL.
+(def- stored ((final i64)) -> str (cat (bytes-byte final) (bytes-u32 4294901760)))
+
+;; Standard zstd header without a declared content size; the window descriptor supplies the bound.
+(def- zstd-header ((window i64)) -> str (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte window)))
+
+;; Fill exactly 256 KiB with the chosen workload; the leading stream reaches the intended guard.
+(def- fixture ((id i64)) -> (tuple str str str)
+  (case id
+    (0 (vec "empty-gzip-members" "gzip" (b/repeat-pattern (df/gzip-compress "") (input-size))))
+    (1 (vec "empty-dynamic-blocks" "deflate"
+         (empty-zlib (cat (b/repeat-pattern (dynamic-pair) 262108) (b/repeat-pattern (stored 0) 25)) (stored 1))))
+    (2 (vec "empty-stored-blocks" "deflate"
+         (empty-zlib (b/repeat-pattern (stored 0) 262135) (sub (bytes-u32 3074) 0 3))))
+    ;; Nine maximal 128 KiB RLE blocks exceed the 1 MiB output limit inside the first frame.
+    (3 (vec "maximal-ratio-rle" "zstd"
+         (cat (zstd-header 56) (b/repeat-pattern (bytes-u32 1091567618) 32) (bytes-u32 1091567619) (b/repeat-byte 0 262102))))
+    (4 (vec "empty-zstd-frames" "zstd" (b/repeat-pattern (cat (zstd-header 0) (sub (bytes-u32 1) 0 3)) (input-size))))
+    (5 (vec "skippable-zstd-frame" "zstd"
+         (cat (bytes-u32 407710288) (bytes-u32 (fx- (input-size) 8)) (b/repeat-byte 0 (fx- (input-size) 8)))))
+    ;; Each type-2 block holds an empty raw literals section and a zero sequence count.
+    (6 (vec "zero-sequence-zstd-blocks" "zstd"
+         (cat (zstd-header 0) (b/repeat-pattern (cat (bytes-u32 20) (bytes-byte 0)) 262135) (sub (bytes-u32 1) 0 3))))
+    (t (error "unknown hostile decode case; use id 0..6"))))
+
+;; Run the fixture-only control for comparison with whole-process decode timing and allocation.
+(def bench-input ((id i64)) -> i64 (len (at (fixture id) 2)))
+
+;; Reuse the default request policy; each output identifies the workload and validated outcome.
+(def bench-case ((id i64)) -> str
+  (let* ((f (fixture id)) (label (at f 0)) (bytes (at f 2))
+         (plan (match (dec/req-decode-cfg-validate (dec/req-decode-cfg-default)) ((res/Ok p) p) ((res/Err e) (error e))))
+         (req (wt/make-webreq (wt/ProtoLocal) "POST" "/" "" "localhost" (list (cons "Content-Encoding" (at f 1)))
+                (vec) (wt/ReqBytes bytes) "" "" 0 "hostile-decode-bench")))
+    (if (not (fx= (len bytes) (input-size))) (error (cat "FAIL: invalid fixture length: " label))
+      (let ((out (match (dec/req-decode plan req)
+                   ((dec/ReqDecoded q) (match (wt/webreq-body q) ((wt/ReqBytes s) (if (equal s "") "empty" "unexpected")) (_ "unexpected")))
+                   ((dec/ReqDecodeReject status e _) (match e
+                     ((dec/DecodeWorkBudget) (if (fx= status 400) "work" "unexpected"))
+                     ((dec/DecodeTrailing) (if (fx= status 400) "trailing" "unexpected"))
+                     ((dec/DecodeOutputLimit) (if (fx= status 413) "output" "unexpected"))
+                     ((dec/DecodeCorrupt) (if (fx= status 400) "corrupt" "unexpected"))
+                     (_ "unexpected"))) (_ "unexpected")))
+            (want (at (vec "trailing" "work" "empty" "output" "trailing" "corrupt" "empty") id)))
+        (if (equal out want) (cat label " input_bytes=" (str (len bytes)) " result=" out)
+          (error (cat "FAIL: " label ": expected " want ", got " out)))))))
+
+;; Run each workload once when invoked without per-case benchmark options.
+(def- run-cases ((id i64) (acc (list str))) -> (list str)
+  (if (fx= id 7) (reverse acc) (run-cases (fx+ id 1) (cons (bench-case id) acc))))
+
+;; The smoke entry reports every classification so timing cannot mask a bad fixture.
+(def main () -> (list str) (run-cases 0 nil))

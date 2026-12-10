@@ -1,0 +1,248 @@
+;;; bench/xlsx/worker.aln -- Compiled -O2 benchmark worker for xlsx (50,000 rows x 12 cols = 600,000+ cells)
+;;; Usage: worker <write|write-l6|read|eval> <xlsx-path> <rows>
+
+(import xlsx :as xlsx)
+(import xlsx_types :as xt)
+(import xlsx_write :as xw)
+(import xlsx_formula :as xf)
+(import crypto :as cr)
+(import result :as r)
+
+;; Region lookup table (8 entries).
+(def- regions () -> (vec str)
+  (vec "North America" "EMEA" "APAC" "LATAM" "Nordics" "DACH" "UKI" "ANZ"))
+
+;; Product category lookup table (10 entries).
+(def- categories () -> (vec str)
+  (vec "Compute" "Storage" "Network" "Analytics" "Security" "AI-ML" "Database" "Edge" "Support" "Licensing"))
+
+;; Precompute 200 SKU strings ("SKU-000".."SKU-199") to avoid per-row string building.
+(def- build-skus ((i i64) (acc (list str))) -> (vec str)
+  (if (fx< i 0) (apply vec acc)
+    (let* ((s (str i))
+           (pad (cond ((fx< i 10) (cat "SKU-00" s)) ((fx< i 100) (cat "SKU-0" s)) (t (cat "SKU-" s)))))
+      (build-skus (fx- i 1) (cons pad acc)))))
+
+;; Build header row 1 cells in reverse order.
+(def- header-cells () -> (list xt/XlsxCell)
+  (let ((b (xw/xlsx-style-bold)))
+    (list (xw/xlsx-styled-cell 1 12 (xt/XStr "net_total") nil b)
+          (xw/xlsx-styled-cell 1 11 (xt/XStr "gross_rev") nil b)
+          (xw/xlsx-styled-cell 1 10 (xt/XStr "active") nil b)
+          (xw/xlsx-styled-cell 1 9 (xt/XStr "tax_rate") nil b)
+          (xw/xlsx-styled-cell 1 8 (xt/XStr "discount") nil b)
+          (xw/xlsx-styled-cell 1 7 (xt/XStr "unit_price") nil b)
+          (xw/xlsx-styled-cell 1 6 (xt/XStr "units") nil b)
+          (xw/xlsx-styled-cell 1 5 (xt/XStr "sku") nil b)
+          (xw/xlsx-styled-cell 1 4 (xt/XStr "category") nil b)
+          (xw/xlsx-styled-cell 1 3 (xt/XStr "region") nil b)
+          (xw/xlsx-styled-cell 1 2 (xt/XStr "date") nil b)
+          (xw/xlsx-styled-cell 1 1 (xt/XStr "tx_id") nil b))))
+
+;; Append data rows 1..n (spreadsheet rows 2..n+1) onto reversed cell list.
+(def- build-data-rows ((r i64) (n i64) (regs (vec str)) (cats (vec str)) (skus (vec str))
+                       (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+  (if (fx> r n)
+    acc
+    (let* ((rn (fx+ r 1))
+           (rs (str rn))
+           (date-ser (f64 (fx+ 46023 (fxmod r 365))))
+           (reg (at regs (fxmod r 8)))
+           (cat-s (at cats (fxmod r 10)))
+           (sku (at skus (fxmod r 200)))
+           (units (f64 (fx+ 1 (fxmod (fx* r 17) 200))))
+           (price (f64/ (f64 (fx+ 1000 (fxmod (fx* r 37) 9000))) 100.0))
+           (disc (f64/ (f64 (fx* (fxmod r 6) 5)) 100.0))
+           (tax (f64/ (f64 (fx+ 5 (fxmod r 8))) 100.0))
+           (act (not (fx= (fxmod r 5) 0)))
+           (f-gross (cat "F" rs "*G" rs "*(1-H" rs ")"))
+           (f-net (cat "K" rs "*(1+I" rs ")")))
+      (->> (cons (xw/xlsx-num-cell rn 1 (f64 r)) acc)
+        (cons (xw/xlsx-date-cell rn 2 date-ser))
+        (cons (xw/xlsx-str-cell rn 3 reg))
+        (cons (xw/xlsx-str-cell rn 4 cat-s))
+        (cons (xw/xlsx-str-cell rn 5 sku))
+        (cons (xw/xlsx-num-cell rn 6 units))
+        (cons (xw/xlsx-num-cell rn 7 price))
+        (cons (xw/xlsx-num-cell rn 8 disc))
+        (cons (xw/xlsx-num-cell rn 9 tax))
+        (cons (xw/xlsx-bool-cell rn 10 act))
+        (cons (xw/xlsx-formula-cell rn 11 f-gross (xt/XEmpty)))
+        (cons (xw/xlsx-formula-cell rn 12 f-net (xt/XEmpty)))
+        (build-data-rows (fx+ r 1) n regs cats skus)))))
+
+;; Append summary row (n+2) with 6 aggregate formulas over all n data rows.
+(def- append-summary-row ((n i64) (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+  (let* ((sr (fx+ n 2)) (last-s (str (fx+ n 1))))
+    (cons (xw/xlsx-formula-cell sr 12 (cat "SUM(L2:L" last-s ")") (xt/XEmpty))
+      (cons (xw/xlsx-formula-cell sr 11 (cat "SUM(K2:K" last-s ")") (xt/XEmpty))
+        (cons (xw/xlsx-formula-cell sr 9 (cat "MIN(L2:L" last-s ")") (xt/XEmpty))
+          (cons (xw/xlsx-formula-cell sr 8 (cat "MAX(L2:L" last-s ")") (xt/XEmpty))
+            (cons (xw/xlsx-formula-cell sr 7 (cat "AVERAGE(L2:L" last-s ")") (xt/XEmpty))
+              (cons (xw/xlsx-formula-cell sr 6 (cat "SUM(F2:F" last-s ")") (xt/XEmpty)) acc))))))))
+
+;; Build the n-row x 12-col financial/analytics XlsxWorkbook.
+(def- build-bench-wb ((n i64)) -> xt/XlsxWorkbook
+  (let* ((regs (regions))
+         (cats (categories))
+         (skus (build-skus 199 nil))
+         (c1 (build-data-rows 1 n regs cats skus (header-cells)))
+         (c2 (append-summary-row n c1))
+         (cells (apply vec (reverse c2)))
+         (sh (xt/make-xlsxsheet "Transactions" 1 (fx+ n 2) 12 cells nil)))
+    (match (xw/xlsx-make-workbook (list sh))
+      ((r/Ok wb) wb)
+      ((r/Err e) (error e)))))
+
+;; Accumulate canonical read digest fields over all cells in the worksheet (matches bench_openpyxl.py bit-for-bit).
+(struct DigestAcc
+  (cell-cnt i64) (num-cnt i64) (str-cnt i64) (bool-true i64) (bool-false i64)
+  (date-cnt i64) (form-cnt i64) (int-sum i64) (cents-sum i64) (date-sum i64) (str-bytes i64))
+
+;; Fold every cell of sheet into DigestAcc in a single linear pass.
+(def- digest-cells-loop ((cells (vec xt/XlsxCell)) (i i64) (n i64) (a DigestAcc)) -> DigestAcc
+  (if (fx>= i n) a
+    (let* ((c (at cells i))
+           (has-f (not (null (t-form c))))
+           (cc (fx+ (digestacc-cell-cnt a) 1))
+           (fc (if has-f (fx+ (digestacc-form-cnt a) 1) (digestacc-form-cnt a))))
+      (if has-f
+        (digest-cells-loop cells (fx+ i 1) n
+          (make-digestacc cc (digestacc-num-cnt a) (digestacc-str-cnt a) (digestacc-bool-true a) (digestacc-bool-false a)
+                          (digestacc-date-cnt a) fc (digestacc-int-sum a) (digestacc-cents-sum a) (digestacc-date-sum a)
+                          (fx+ (digestacc-str-bytes a) (len (str (xt/xlsxcell-formula c))))))
+        (match (xt/xlsxcell-val c)
+          ((xt/XNum x)
+           (let* ((col (xt/xlsxcell-col c))
+                  (isum (if (or (fx= col 1) (fx= col 6)) (fx+ (digestacc-int-sum a) (f64->int (xt/xlsx-f64-round-away x))) (digestacc-int-sum a)))
+                  (csum (if (or (fx= col 7) (fx= col 8) (fx= col 9))
+                          (fx+ (digestacc-cents-sum a) (f64->int (xt/xlsx-f64-round-away (f64* x 100.0))))
+                          (digestacc-cents-sum a))))
+             (digest-cells-loop cells (fx+ i 1) n
+               (make-digestacc cc (fx+ (digestacc-num-cnt a) 1) (digestacc-str-cnt a) (digestacc-bool-true a) (digestacc-bool-false a)
+                               (digestacc-date-cnt a) fc isum csum (digestacc-date-sum a) (digestacc-str-bytes a)))))
+          ((xt/XDate ser)
+           (digest-cells-loop cells (fx+ i 1) n
+             (make-digestacc cc (digestacc-num-cnt a) (digestacc-str-cnt a) (digestacc-bool-true a) (digestacc-bool-false a)
+                             (fx+ (digestacc-date-cnt a) 1) fc (digestacc-int-sum a) (digestacc-cents-sum a)
+                             (fx+ (digestacc-date-sum a) (f64->int (xt/xlsx-f64-round-away ser))) (digestacc-str-bytes a))))
+          ((xt/XStr sv)
+           (digest-cells-loop cells (fx+ i 1) n
+             (make-digestacc cc (digestacc-num-cnt a) (fx+ (digestacc-str-cnt a) 1) (digestacc-bool-true a) (digestacc-bool-false a)
+                             (digestacc-date-cnt a) fc (digestacc-int-sum a) (digestacc-cents-sum a) (digestacc-date-sum a)
+                             (fx+ (digestacc-str-bytes a) (len sv)))))
+          ((xt/XBool b)
+           (digest-cells-loop cells (fx+ i 1) n
+             (make-digestacc cc (digestacc-num-cnt a) (digestacc-str-cnt a)
+                             (if b (fx+ (digestacc-bool-true a) 1) (digestacc-bool-true a))
+                             (if b (digestacc-bool-false a) (fx+ (digestacc-bool-false a) 1))
+                             (digestacc-date-cnt a) fc (digestacc-int-sum a) (digestacc-cents-sum a) (digestacc-date-sum a) (digestacc-str-bytes a))))
+          (_ (digest-cells-loop cells (fx+ i 1) n
+               (make-digestacc cc (digestacc-num-cnt a) (digestacc-str-cnt a) (digestacc-bool-true a) (digestacc-bool-false a)
+                               (digestacc-date-cnt a) fc (digestacc-int-sum a) (digestacc-cents-sum a) (digestacc-date-sum a) (digestacc-str-bytes a)))))))))
+
+;; Helper returning optional formula field of cell.
+(def- t-form ((c xt/XlsxCell)) -> (? str) (xt/xlsxcell-formula c))
+
+;; Compute canonical SHA-256 digest of a read workbook (matches bench_openpyxl.py exactly).
+(def- read-digest ((wb xt/XlsxWorkbook)) -> str
+  (let* ((sh (at (xt/xlsxworkbook-sheets wb) 0))
+         (cells (xt/xlsxsheet-cells sh))
+         (d (digest-cells-loop cells 0 (len cells) (make-digestacc 0 0 0 0 0 0 0 0 0 0 0)))
+         (payload (cat "sheet=" (xt/xlsxsheet-name sh)
+                       " cells=" (str (digestacc-cell-cnt d))
+                       " num=" (str (digestacc-num-cnt d))
+                       " str=" (str (digestacc-str-cnt d))
+                       " bt=" (str (digestacc-bool-true d))
+                       " bf=" (str (digestacc-bool-false d))
+                       " date=" (str (digestacc-date-cnt d))
+                       " form=" (str (digestacc-form-cnt d))
+                       " isum=" (str (digestacc-int-sum d))
+                       " csum=" (str (digestacc-cents-sum d))
+                       " dsum=" (str (digestacc-date-sum d))
+                       " sbytes=" (str (digestacc-str-bytes d)))))
+    (cr/sha256-hex payload)))
+
+;; Extract numeric cell value rounded to nearest 1e-4 integer units for exact formula SHA-256 verification.
+(def- cell-q4 ((wb xt/XlsxWorkbook) (ref str)) -> i64
+  (match (xlsx/xlsx-cell wb "Transactions" ref)
+    ((r/Ok c) (match (xt/xlsxcell-val c) ((xt/XNum x) (f64->int (xt/xlsx-f64-round-away (f64* x 10000.0)))) (_ -1)))
+    ((r/Err _) -1)))
+
+;; Compute SHA-256 over evaluated summary row + per-row net_total checksum.
+(def- eval-digest ((wb xt/XlsxWorkbook) (n i64)) -> str
+  (let* ((sr (str (fx+ n 2)))
+         (payload (cat "sum_units=" (str (cell-q4 wb (cat "F" sr)))
+                       " sum_gross=" (str (cell-q4 wb (cat "K" sr)))
+                       " sum_net=" (str (cell-q4 wb (cat "L" sr)))
+                       " avg_net=" (str (cell-q4 wb (cat "G" sr)))
+                       " max_net=" (str (cell-q4 wb (cat "H" sr)))
+                       " min_net=" (str (cell-q4 wb (cat "I" sr)))
+                       " r2_net=" (str (cell-q4 wb "L2"))
+                       " rlast_net=" (str (cell-q4 wb (cat "L" (str (fx+ n 1))))))))
+    (cr/sha256-hex payload)))
+
+;; Read peak RSS (VmHWM in KiB) from /proc/self/status.
+(def- vmhwm-kb () -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (and (vecp tr) (fx= (vec-len tr) 2) (eq (vec-ref tr 0) 'ok))) -1
+      (let* ((txt (str (vec-ref tr 1))) (p (string-find txt "VmHWM:" 0)))
+        (if (fx< p 0) -1
+          (let ((e (string-find txt "kB" p)))
+            (if (fx< e 0) -1
+              (bind (kb ok) (xt/xlsx-parse-i64-slice txt (fx+ p 6) e) (if ok kb -1)))))))))
+
+;; Format elapsed nanoseconds as milliseconds with 2 decimals.
+(def- fmt-ms2 ((ns i64)) -> str
+  (let* ((cs (fx/ ns 10000))
+         (whole (fx/ cs 100))
+         (frac (fxmod cs 100)))
+    (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac)))))
+
+;; Advance past "--" separator in sys-argv (used by compiled binaries invoked via --call main -- ...).
+(def- cli-tail ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    (t (cli-tail (cdr xs)))))
+
+;; Main CLI entry: worker <write|write-l6|read|eval> <path> <rows>.
+(def main () -> i64 (!io !fs !try)
+  (let* ((raw-args (cdr (sys-argv)))
+         (tail (cli-tail raw-args))
+         (args (if (pairp tail) tail raw-args))
+         (mode (if (pairp args) (car args) "read"))
+         (path (if (and (pairp args) (pairp (cdr args))) (nth 1 args) "/tmp/bench_xlsx.xlsx"))
+         (nrows (if (fx> (len args) 2) (int (nth 2 args)) 50000)))
+    (cond
+      ((or (equal mode "write") (equal mode "write-l6"))
+       (let* ((lvl (if (equal mode "write-l6") 6 1))
+              (t0 (sys-time-ns))
+              (wb (build-bench-wb nrows))
+              (bytes (match (xw/xlsx-write-opts wb (xw/make-xlsxwriteopts lvl t)) ((r/Ok b) b) ((r/Err e) (error e))))
+              (_w (bytes-write-file bytes path 420))
+              (t1 (sys-time-ns))
+              (sha (read-digest wb)))
+         (print (cat "RESULT mode=" mode " ms=" (fmt-ms2 (fx- t1 t0)) " bytes=" (str (len bytes))
+                     " rss_kb=" (str (vmhwm-kb)) " sha256=" sha))
+         0))
+      ((equal mode "read")
+       (let* ((t0 (sys-time-ns))
+              (raw (read-file path))
+              (wb (match (xlsx/xlsx-open raw) ((r/Ok w) w) ((r/Err e) (error e))))
+              (sha (read-digest wb))
+              (t1 (sys-time-ns)))
+         (print (cat "RESULT mode=read ms=" (fmt-ms2 (fx- t1 t0)) " bytes=" (str (len raw))
+                     " rss_kb=" (str (vmhwm-kb)) " sha256=" sha))
+         0))
+      ((equal mode "eval")
+       (let* ((raw (read-file path))
+              (wb (match (xlsx/xlsx-open raw) ((r/Ok w) w) ((r/Err e) (error e))))
+              (t0 (sys-time-ns))
+              (ewb (match (xf/xlsx-eval-workbook wb) ((r/Ok w) w) ((r/Err e) (error e))))
+              (sha (eval-digest ewb nrows))
+              (t1 (sys-time-ns)))
+         (print (cat "RESULT mode=eval ms=" (fmt-ms2 (fx- t1 t0)) " bytes=" (str (len raw))
+                     " rss_kb=" (str (vmhwm-kb)) " sha256=" sha))
+         0))
+      (t (progn (print (cat "unknown mode: " mode)) 2)))))

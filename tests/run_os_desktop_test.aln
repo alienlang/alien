@@ -1,0 +1,1996 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_desktop_test.aln -- AlienOS desktop family suite (Track osh-2-compositor-input)
+;;;
+;;; docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 11.2, groups DISP, INPUT, LOCK, SHELL and MOD. Each group runs
+;;; the cases of the modules that have landed; a case whose mechanism lands in a later track (or behind a
+;;; companion prerequisite) is listed as a named [SKIP] with that track or prerequisite, never silently.
+;;;   DISP (fonts): os_ui_font maps every byte outside 0x20..0x7e to the replacement glyph, keeps the padding
+;;;   columns blank, has 95 distinct non-blank glyphs (space excepted), bounds every lookup, and matches the pinned
+;;;   SHA-256 of its glyph table.
+;;;   DISP (surfaces): window geometry (minimum size, title bar on screen below the strip), quotas (per domain,
+;;;   the shared limit and the TCB reserve), sub-surface containment, reserved rectangles and protected previews,
+;;;   stacking, moves that carry children, recursive destruction with dead cap targets, and display death.
+;;;   DISP (commits): the configure handshake, compact frames bound to the acknowledged configure and sequence
+;;;   with decoder errors mapped to registry codes, pixel headers, stride and length arithmetic, max_frame_bytes,
+;;;   damage clipping and the per-surface commit rate.
+;;;   DISP (exposure): topmost painted ownership, exposure clocks re-armed exactly where the ownership partition
+;;;   changed, a window's own changes and the input exemption, and the UI-TILE-OWNERS capacity.
+;;;   DISP (strip and ring): strip regions and label formats, and the presented-scene ring (depth, ordering, the
+;;;   scene chosen by presentation time, latest_ind).
+;;;   INPUT (pointer routes and queues): the scene presented before the event, the exposure delay, the topmost
+;;;   owner and the ancestor InputCap, the TCB for decorations, the strip, secure mode and dom-14 surfaces,
+;;;   nothing for a revoked cap, a moved surface or a placeholder, grabs, and the endpoint queue overflow rules.
+;;;   INPUT (keys): Root 8 to the focused shown window named by the strip presented before the event (label_ok),
+;;;   the lag bound, fresh presses after a witnessed release, KEY-UP bindings across focus moves, loss and REGAIN.
+;;;   INPUT (gestures): click and key minting, one use under Root 10, the TTL, focus epochs and the 64-token ring.
+;;;   INPUT (ingress): EV-R holding while a sealed frame is unreported, the lag drop, report acceptance, and
+;;;   lifetime retirement (KEY-CANCEL, PTR-CANCEL) on loss and focus moves.
+;;;   DISP (paint, decor and visibility): decoration button hit geometry, exact unoccluded visible pixels and
+;;;   focus visibility, opaque composition (alpha forced to 255), FMT-COMPACT display-list rasterization with
+;;;   os_ui_font replacement glyphs, placeholders, cross-domain SUB borders and corner tags, 35% secure-mode
+;;;   dimming with full-luminance overlay, 256x256 dirty tiles, trusted strip rendering and bytewise self-check
+;;;   (tamper detection), deterministic golden framebuffer fingerprint, and no-readback export audit.
+;;;   INPUT (pointer routes, queues, keys, gestures, ingress, quiet clocks, Root 11, IME, launch grants, SAK):
+;;;   exact t_us tie rejection, wheel during grab, strip grab retirement, unmatched KEY-UP suppression,
+;;;   lock-bootstrap routing, Root 9 focus policy, quiet clocks and outside-to-inside entry feeding Root 11,
+;;;   IME composition episodes, activating-ingress generation and one-shot launch grants, SAK across all 5
+;;;   session states and chord swallowing.
+;;;   WM and SHELL: cascade placement, exposure-gated title-bar controls, minimize/maximize/restore/close,
+;;;   interactive drag/resize, restack-below-focused, window cycling, cross-domain geometry refusal, boot-pinned
+;;;   launcher catalog, grid/dock hit binding, 400 ms launcher exposure delay, spawn/activate/raise, running
+;;;   markers, wallpaper focus, launch-grant consumption, and reserved/confusable/trust-class install checks.
+;;;   LOCK (static hierarchy): acyclic Section 2.2 module DAG and Section 4.2 canonical lock-order audit.
+;;;   MOD (cap table, Wave R0 caps and import boundaries): positive allowlist, uniform ERR_PERM, Root 17
+;;;   derivation, Wave R0 LOC caps, exact desktop import boundaries, T0..T2 zero-desktop isolation, parser
+;;;   exclusion and forbidden-import negatives.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_ui_access :as ui)
+(import os_ui_font :as font)
+(import os_ui_profiles :as prof)
+(import os_ui_caps :as caps)
+(import os_display :as disp)
+(import os_display_paint :as paint)
+(import os_input :as inp)
+(import os_wm :as wm)
+(import os_shell :as shell)
+
+;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_desktop: " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; DISP: os_ui_font
+;; ---------------------------------------------------------------------------
+
+;; The 16 row masks of byte b's glyph as a 16-byte string.
+(def- glyph-sig ((b i64)) -> str
+  (glyph-sig-loop b 0 (strbuf-new 16)))
+
+;; Row loop behind glyph-sig.
+(def- glyph-sig-loop ((b i64) (y i64) (sb !strbuf)) -> str
+  (if (fx>= y 16)
+    (strbuf-to-str sb)
+    (glyph-sig-loop b (fx+ y 1) (strbuf-push-byte! sb (font/os-ui-font-row b y)))))
+
+;; Every byte b in [lo, hi] maps to index b - 32 when printable, else to the replacement glyph.
+(def- index-loop ((b i64) (hi i64) (ok bool)) -> bool !io
+  (if (fx> b hi)
+    ok
+    (index-loop (fx+ b 1) hi
+                (chk (fx= (font/os-ui-font-index b) (if (and (fx>= b 32) (fx<= b 126)) (fx- b 32) 31))
+                     (cat "byte " (str b) " maps to its glyph or the replacement glyph") ok))))
+
+;; Every non-printable byte draws exactly the '?' glyph.
+(def- replacement-loop ((bs (list i64)) (q str) (ok bool)) -> bool !io
+  (if (null bs)
+    ok
+    (replacement-loop (cdr bs) q
+                      (chk (equal (glyph-sig (car bs)) q) (cat "byte " (str (car bs)) " draws the replacement glyph") ok))))
+
+;; Per printable glyph: padding columns 0, 6 and 7 blank on every row; non-blank unless it is the space.
+(def- cell-loop ((b i64) (ok bool)) -> bool !io
+  (if (fx> b 126)
+    ok
+    (let* ((sig (glyph-sig b))
+           (pad (pad-clear-p sig 0))
+           (ink (ink-p sig 0)))
+      (cell-loop (fx+ b 1)
+                 (chk (and pad (if (fx= b 32) (not ink) ink))
+                      (cat "glyph " (str b) " keeps its padding columns blank and has ink unless it is the space") ok)))))
+
+;; True when no row of sig sets columns 0, 6 or 7 (bits 7, 1 and 0).
+(def- pad-clear-p ((sig str) (i i64)) -> bool
+  (or (fx>= i (len sig)) (and (fx= (fxand (byte sig i) 131) 0) (pad-clear-p sig (fx+ i 1)))))
+
+;; True when some row of sig has a pixel.
+(def- ink-p ((sig str) (i i64)) -> bool
+  (and (fx< i (len sig)) (or (not (fx= (byte sig i) 0)) (ink-p sig (fx+ i 1)))))
+
+;; True when glyph a's signature differs from every glyph after it up to 126.
+(def- distinct-from-p ((a i64) (b i64)) -> bool
+  (or (fx> b 126) (and (not (equal (glyph-sig a) (glyph-sig b))) (distinct-from-p a (fx+ b 1)))))
+
+;; All 95 printable glyphs are pairwise distinct.
+(def- distinct-loop ((a i64) (ok bool)) -> bool !io
+  (if (fx> a 126)
+    ok
+    (distinct-loop (fx+ a 1) (chk (distinct-from-p a (fx+ a 1)) (cat "glyph " (str a) " differs from every later glyph") ok))))
+
+;; The 95 x 16 row masks of the glyph table, in byte order.
+(def- table-bytes ((b i64) (sb !strbuf)) -> str
+  (if (fx> b 126) (strbuf-to-str sb) (table-bytes (fx+ b 1) (strbuf-push-str! sb (glyph-sig b)))))
+
+;; DISP font cases.
+(def- test-disp-font () -> bool !io
+  (let* ((q (glyph-sig 63))
+         (ok (index-loop 0 255 t))
+         (ok (replacement-loop (list 0 9 10 13 27 31 127 128 160 195 226 239 255 -1 256 1114111) q ok))
+         (ok (cell-loop 32 ok))
+         (ok (distinct-loop 32 ok))
+         (ok (chk (and (fx= (font/os-ui-font-row 65 -1) 0) (fx= (font/os-ui-font-row 65 16) 0)
+                       (fx= (font/os-ui-font-pixel 65 -1 2) 0) (fx= (font/os-ui-font-pixel 65 8 2) 0)
+                       (fx= (font/os-ui-font-pixel 65 2 0) 1) (fx= (font/os-ui-font-pixel 65 0 0) 0))
+                  "row and pixel lookups outside the 8 x 16 cell read 0" ok))
+         (ok (chk (and (fx= (font/UI-GLYPH-W) 8) (fx= (font/UI-GLYPH-H) 16) (fx= (font/UI-GLYPH-COUNT) 95)
+                       (fx= (font/os-ui-font-text-width "Keys: AlienPic") 112) (fx= (font/os-ui-font-text-width "") 0))
+                  "glyph metrics and text width (one 8 px glyph per byte)" ok))
+         (ok (chk (equal (prof/os-ui-prof-bytes-to-hex (sha256 (table-bytes 32 (strbuf-new 1520))))
+                         "b6705f9ba3fbbfacce030f8d5e6abbbd86184400016018a5a694ab73c72a3bff")
+                  "the glyph table matches its pinned SHA-256" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; MOD: os_ui_caps
+;; ---------------------------------------------------------------------------
+
+;; The demo row of dom d.
+(def- row-of ((d i64)) -> prof/UiDomRow
+  (row-find (prof/os-ui-prof-demo-rows) d))
+
+;; Row lookup behind row-of (the last row when d is absent, which no case relies on).
+(def- row-find ((rows (list prof/UiDomRow)) (d i64)) -> prof/UiDomRow
+  (if (or (null (cdr rows)) (fx= (prof/uidomrow-dom-id (car rows)) d)) (car rows) (row-find (cdr rows) d)))
+
+;; A synthetic untrusted tab principal supervised by AlienBrowser.
+(def- tab-row () -> prof/UiDomRow
+  (prof/make-uidomrow 100 "tab" "Tab" 4 1 0 0 0 0 0 0 0 0 0 0 "" ""))
+
+;; The error code of a failed result, or "OK".
+(def- code-of ((r (res/Result any str))) -> str
+  (if (res/err-p r) (let* ((e (res/err-err r)) (i (s/index-of e ":"))) (if (fx> i 0) (sub e 0 i) e)) "OK"))
+
+;; The live desktop state used by the cap cases.
+(def- live0 () -> caps/UiCapLive
+  (caps/make-uicaplive 7 3 1000 0))
+
+;; Mint kind into dom d (generation 1) at live0 targeting (tid, 5); returns the result.
+(def- mint ((tab caps/UiCapTable) (d i64) (kind i64) (tid i64) (rights i64) (sinks i64) (lease i64))
+    -> (res/Result caps/UiCapMinted str)
+  (caps/os-ui-caps-mint tab (row-of d) 1 (live0) kind tid 5 rights sinks lease))
+
+;; The table of a successful mint (the input table otherwise).
+(def- tab-of ((tab caps/UiCapTable) (r (res/Result caps/UiCapMinted str))) -> caps/UiCapTable
+  (if (res/ok-p r) (caps/uicapminted-table (res/ok-val r)) tab))
+
+;; The handle of a successful mint, or -1.
+(def- handle-of ((r (res/Result caps/UiCapMinted str))) -> i64
+  (if (res/ok-p r) (caps/uicapminted-handle (res/ok-val r)) -1))
+
+;; Mint the allowlist cases.
+(def- test-mod-mint () -> bool !io
+  (let* ((t0 (caps/os-ui-caps-empty))
+         (ok t)
+         (ok (chk (and (equal (code-of (mint t0 3 (ui/CAP-DESKTOP-ROOT) 1 1 0 0)) "OK")
+                       (equal (code-of (mint t0 17 (ui/CAP-DESKTOP-ROOT) 1 1 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 14 (ui/CAP-SURFACE) 9 1 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 16 (ui/CAP-SURFACE) 9 1 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (caps/os-ui-caps-mint t0 (tab-row) 1 (live0) (ui/CAP-SURFACE) 9 5 1 0 0)) "ERR_RIGHTS"))
+                  "mint: APP rows only (no cap for the decoder, the TCB rows or a tab principal)" ok))
+         (ok (chk (and (equal (code-of (mint t0 11 (ui/CAP-CAMERA) 9 1 1 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 11 (ui/CAP-SPEAKER) 2 1 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 3 (ui/CAP-CAMERA) 9 1 1 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 6 (ui/CAP-CAMERA) 9 3 27 0)) "OK")
+                       (equal (code-of (mint t0 6 (ui/CAP-CAMERA) 9 3 32 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 6 (ui/CAP-MIC) 9 1 1 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 3 (ui/CAP-SPEAKER) 2 1 0 0)) "OK")
+                       (fx= (caps/uicaprecord-sink-mask (caps/uicapminted-record (res/ok-val (mint t0 3 (ui/CAP-SPEAKER) 2 1 63 0)))) 2))
+                  "mint: media caps need their media bit and sinks; SPEAKER always gets sink_mask=2; none for Inspector" ok))
+         (ok (chk (and (equal (code-of (mint t0 3 (ui/CAP-SURFACE) 9 9 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 6 (ui/CAP-SURFACE) 9 9 0 0)) "OK")
+                       (equal (code-of (caps/os-ui-caps-mint-surface t0 (row-of 6) 1 (live0) (ui/CAP-SURFACE) 9 5 (ui/KIND-SUB) 9 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (caps/os-ui-caps-mint-surface t0 (row-of 6) 1 (live0) (ui/CAP-SURFACE) 9 5 (ui/KIND-SECURE-OVERLAY) 1 0 0)) "ERR_ARG")
+                       (equal (code-of (caps/os-ui-caps-mint-surface t0 (row-of 6) 1 (live0) (ui/CAP-SURFACE) 9 5 (ui/KIND-MEDIA-PROTECTED) 1 0 0)) "ERR_ARG")
+                       (equal (code-of (mint t0 3 (ui/CAP-DESKTOP-ROOT) 9 1 0 0)) "ERR_ARG")
+                       (equal (code-of (mint t0 3 (ui/CAP-SPEAKER) 9 1 0 0)) "ERR_ARG")
+                       (equal (code-of (mint t0 3 (ui/CAP-SURFACE) 9 1 0 999)) "ERR_REVOKED")
+                       (equal (code-of (mint t0 3 (ui/CAP-SURFACE) 9 3 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 5 (ui/CAP-SURFACE) 9 3 0 0)) "OK")
+                       (fx= (caps/uicaprecord-sink-mask (caps/uicapminted-record (res/ok-val (mint t0 5 (ui/CAP-SURFACE) 9 3 0 0)))) 6)
+                       (fx= (caps/uicaprecord-sink-mask (caps/uicapminted-record (res/ok-val (mint t0 6 (ui/CAP-SURFACE) 9 1 0 0)))) 2)
+                       (equal (code-of (mint t0 3 (ui/CAP-SURFACE) 9 16 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 3 (ui/CAP-INPUT) 9 32 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (mint t0 3 (ui/CAP-SURFACE) 0 1 0 0)) "ERR_ARG"))
+                  "mint: HOST-MEDIA window-only + CAMERA, DERIVE-SUB sub_mode=1, fixed targets, live lease, rights in range" ok)))
+    ok))
+
+;; Mint count copies of a SURFACE cap into dom 3, returning the last result's table.
+(def- mint-many ((tab caps/UiCapTable) (n i64)) -> caps/UiCapTable
+  (if (fx<= n 0) tab (mint-many (tab-of tab (mint tab 3 (ui/CAP-SURFACE) 9 1 0 0)) (fx- n 1))))
+
+;; The cap check of instance (d, g)'s handle h for kind and need against target tgt at live.
+(def- check ((tab caps/UiCapTable) (live caps/UiCapLive) (d i64) (g i64) (h i64) (kind i64) (need i64) (tgt caps/UiCapTarget))
+    -> str
+  (code-of (caps/os-ui-caps-check tab live d g h kind need tgt)))
+
+;; Check precedence, per-instance handles, target-id binding, revocation, staleness and leases.
+(def- test-mod-check () -> bool !io
+  (let* ((alive (caps/make-uicaptarget 9 t 5 (ui/KIND-WINDOW)))
+         (r1 (mint (caps/os-ui-caps-empty) 3 (ui/CAP-SURFACE) 9 1 0 0))
+         (t1 (tab-of (caps/os-ui-caps-empty) r1))
+         (h1 (handle-of r1))
+         (r2 (mint t1 3 (ui/CAP-INPUT) 9 3 0 1900))
+         (t2 (tab-of t1 r2))
+         (h2 (handle-of r2))
+         (t3 (let ((v (caps/os-ui-caps-revoke t2 3 1 h1))) (if (res/ok-p v) (res/ok-val v) t2)))
+         (ok t)
+         (ok (chk (and (equal (check t2 (live0) 3 1 h1 (ui/CAP-SURFACE) 1 alive) "OK")
+                       (equal (check t2 (live0) 5 1 h1 (ui/CAP-SURFACE) 1 alive) "ERR_PERM")
+                       (equal (check t2 (live0) 3 2 h1 (ui/CAP-SURFACE) 1 alive) "ERR_PERM")
+                       (equal (check t2 (live0) 3 1 99 (ui/CAP-SURFACE) 1 alive) "ERR_PERM")
+                       (equal (caps/os-ui-caps-check t2 (live0) 5 1 h1 (ui/CAP-SURFACE) 1 alive)
+                              (caps/os-ui-caps-check t2 (live0) 3 2 h1 (ui/CAP-SURFACE) 1 alive))
+                       (equal (check t2 (live0) 3 1 h1 (ui/CAP-INPUT) 1 alive) "ERR_KIND")
+                       (equal (code-of (mint t2 3 (ui/CAP-INPUT) 9 1 0 0)) "ERR_STATE"))
+                  "check: uniform ERR_PERM for unknown, foreign and cross-generation handles; ERR_KIND; one InputCap/surface" ok))
+         (ok (chk (and (equal (check t3 (live0) 3 1 h1 (ui/CAP-SURFACE) 1 alive) "ERR_REVOKED")
+                       (equal (code-of (caps/os-ui-caps-revoke t3 3 1 h1)) "OK")
+                       (equal (check t2 (live0) 3 1 h1 (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 9 nil 5 (ui/KIND-WINDOW))) "ERR_REVOKED")
+                       (equal (check t2 (caps/make-uicaplive 7 3 1950 0) 3 1 h2 (ui/CAP-INPUT) 1 alive) "ERR_REVOKED")
+                       (equal (check t2 (caps/make-uicaplive 7 3 1901 0) 3 1 h2 (ui/CAP-INPUT) 1 alive) "ERR_REVOKED")
+                       (equal (check t2 (caps/make-uicaplive 7 3 1900 0) 3 1 h2 (ui/CAP-INPUT) 1 alive) "OK"))
+                  "check: revoked (idempotently), dead target and lapsed lease (after lease_exp) are ERR_REVOKED" ok))
+         (ok (chk (and (equal (check t2 (caps/make-uicaplive 7 4 1000 0) 3 1 h1 (ui/CAP-SURFACE) 1 alive) "ERR_STALE")
+                       (equal (check t2 (caps/make-uicaplive 8 3 1000 0) 3 1 h1 (ui/CAP-SURFACE) 1 alive) "ERR_STALE")
+                       (equal (check t2 (live0) 3 1 h1 (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 10 t 5 (ui/KIND-WINDOW))) "ERR_STALE")
+                       (equal (check t2 (live0) 3 1 h1 (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 9 t 6 (ui/KIND-WINDOW))) "ERR_STALE")
+                       (equal (check t2 (live0) 3 1 h1 (ui/CAP-SURFACE) 2 alive) "ERR_RIGHTS")
+                       (equal (check t2 (caps/make-uicaplive 7 3 1800 0) 3 1 h2 (ui/CAP-INPUT) 4 alive) "ERR_RIGHTS"))
+                  "check: display epoch, boot, target-id and target epoch are ERR_STALE; a missing right ERR_RIGHTS" ok)))
+    ok))
+
+;; Derivation into a tab principal under Root 17, paired INPUT cap, ancestor revocation quota reclaim and non-reuse.
+(def- test-mod-derive () -> bool !io
+  (let* ((alive (caps/make-uicaptarget 9 t 5 (ui/KIND-WINDOW)))
+         (rp (mint (caps/os-ui-caps-empty) 5 (ui/CAP-SURFACE) 9 3 0 0))
+         (tp (tab-of (caps/os-ui-caps-empty) rp))
+         (hp (handle-of rp))
+         (dv (lambda ((cr i64) (cm i64) (live caps/UiCapLive) (to-live bool) (to-allowed bool))
+               (caps/os-ui-caps-derive-sub tp live 5 1 hp alive 0 1 (tab-row) 1 to-live to-allowed 20 1 cr cm 0)))
+         (rc (funcall dv 1 0 (live0) t t))
+         (tc (tab-of tp rc))
+         (child (if (res/ok-p rc) (caps/uicapminted-record (res/ok-val rc)) nil))
+         (hc (handle-of rc))
+         (tr (let ((v (caps/os-ui-caps-revoke tc 5 1 hp))) (if (res/ok-p v) (res/ok-val v) tc)))
+         (r-pair (caps/os-ui-caps-derive-sub tp (live0) 5 1 hp alive 0 3 (row-of 3) 1 t t 21 1 1 3 0))
+         (full (mint-many (caps/os-ui-caps-empty) 128))
+         (ok t)
+         (ok (chk (and (res/ok-p rc) (fx= (caps/uicaprecord-flags child) 4) (fx= (caps/uicaprecord-depth child) 1)
+                       (fx= (caps/uicaprecord-owner-dom child) 100) (fx= (caps/uicaprecord-sink-mask child) 2)
+                       (fx= (caps/os-ui-caps-dom-slots tc 100 1) 1)
+                       (equal (check tc (live0) 100 1 hc (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 20 t 1 (ui/KIND-SUB))) "OK")
+                       (res/ok-p r-pair) (fx> (caps/uicapminted-input-handle (res/ok-val r-pair)) 0)
+                       (fx= (caps/os-ui-caps-dom-slots (tab-of tp r-pair) 3 1) 2))
+                  "derive: commit-only SUB into tab principal (UNTRUSTED), paired SURFACE+INPUT derivation into APP" ok))
+         (ok (chk (and (equal (code-of (funcall dv 3 0 (live0) t t)) "ERR_RIGHTS")
+                       (equal (code-of (funcall dv 1 1 (live0) t t)) "ERR_RIGHTS")
+                       (equal (code-of (funcall dv 1 0 (live0) t nil)) "ERR_RIGHTS")
+                       (equal (code-of (funcall dv 1 0 (live0) nil t)) "ERR_RIGHTS")
+                       (equal (code-of (caps/os-ui-caps-derive-sub tp (live0) 5 1 hp alive 0 1 (row-of 17) 1 t t 22 1 1 0 0)) "ERR_RIGHTS")
+                       (equal (code-of (funcall dv 1 0 (caps/make-uicaplive 7 3 1000 1) t t)) "ERR_RIGHTS")
+                       (equal (code-of (caps/os-ui-caps-derive-sub (tab-of (caps/os-ui-caps-empty) (mint (caps/os-ui-caps-empty) 3 (ui/CAP-SURFACE) 9 1 0 0))
+                                                                   (live0) 3 1 1 alive 0 1 (tab-row) 1 t t 20 1 1 0 0))
+                              "ERR_RIGHTS"))
+                  "derive: Root 17 refuses input/DERIVE-SUB to tab, dom=17 decoder permanently, unsupervised/dead/quarantine" ok))
+         (ok (chk (and (equal (check tr (live0) 100 1 hc (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 20 t 1 (ui/KIND-SUB))) "ERR_REVOKED")
+                       (fx= (caps/os-ui-caps-dom-slots tr 100 1) 0)
+                       (let* ((ta (tab-of (caps/os-ui-caps-empty) (mint (caps/os-ui-caps-empty) 3 (ui/CAP-DESKTOP-ROOT) 1 1 0 0)))
+                              (tb (tab-of ta (mint ta 3 (ui/CAP-SPEAKER) 2 1 0 0)))
+                              (rc1 (mint tb 3 (ui/CAP-SURFACE) 1 1 0 0))
+                              (tc1 (tab-of tb rc1))
+                              (tr1 (caps/os-ui-caps-reclaim-target tc1 1)))
+                         (and (equal (check tr1 (live0) 3 1 1 (ui/CAP-DESKTOP-ROOT) 1 (caps/make-uicaptarget 1 t 5 -1)) "OK")
+                              (equal (check tr1 (live0) 3 1 2 (ui/CAP-SPEAKER) 1 (caps/make-uicaptarget 2 t 5 -1)) "OK")
+                              (equal (check tr1 (live0) 3 1 (handle-of rc1) (ui/CAP-SURFACE) 1 (caps/make-uicaptarget 1 t 5 (ui/KIND-WINDOW))) "ERR_REVOKED")))
+                       (equal (code-of (mint full 3 (ui/CAP-SURFACE) 9 1 0 0)) "ERR_QUOTA")
+                       (fx= (caps/os-ui-caps-dom-slots full 3 1) 128)
+                       (fx= (caps/os-ui-caps-dom-slots full 3 2) 0)
+                       (equal (code-of (mint (let ((v (caps/os-ui-caps-revoke full 3 1 1))) (if (res/ok-p v) (res/ok-val v) full))
+                                             3 (ui/CAP-SURFACE) 9 1 0 0)) "OK"))
+                  "revoking parent kills descendant AND reclaims its slot quota; per-instance 128-slot limit is ERR_QUOTA" ok))
+         (ok (chk (let* ((t1 (tab-of (caps/os-ui-caps-empty) (mint (caps/os-ui-caps-empty) 3 (ui/CAP-SURFACE) 9 1 0 0)))
+                         (t2 (let ((v (caps/os-ui-caps-revoke t1 3 1 1))) (if (res/ok-p v) (res/ok-val v) t1)))
+                         (r3 (mint t2 3 (ui/CAP-SURFACE) 9 1 0 0)))
+                    (and (fx= (handle-of r3) 2) (fx= (caps/uicaprecord-slot-id (caps/uicapminted-record (res/ok-val r3))) 2)
+                         (equal (check (tab-of t2 r3) (live0) 3 1 1 (ui/CAP-SURFACE) 1 alive) "ERR_REVOKED")))
+                  "slot ids and handles are never reused after revocation" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; DISP: os_display surfaces
+;; ---------------------------------------------------------------------------
+
+;; The demo-profile display (1280 x 800, strip 40).
+(def- d0 () -> disp/UiDisplay
+  (disp/os-display-new (prof/os-ui-prof-demo-params)))
+
+;; The code of a display result.
+(def- dcode ((r (res/Result any str))) -> str
+  (code-of r))
+
+;; The display of a creation result (the input display on failure).
+(def- dmade ((d disp/UiDisplay) (r (res/Result disp/UiSurfaceMade str))) -> disp/UiDisplay
+  (if (res/ok-p r) (disp/uisurfacemade-display (res/ok-val r)) d))
+
+;; The new surface id of a creation result, or -1.
+(def- dsid ((r (res/Result disp/UiSurfaceMade str))) -> i64
+  (if (res/ok-p r) (disp/uisurfacemade-surface-id (res/ok-val r)) -1))
+
+;; The display of an update result (the input display on failure).
+(def- dnext ((d disp/UiDisplay) (r (res/Result disp/UiDisplay str))) -> disp/UiDisplay
+  (if (res/ok-p r) (res/ok-val r) d))
+
+;; A window for dom at (x, y) sized 400 x 300 with quota q.
+(def- win ((d disp/UiDisplay) (dom i64) (q i64) (x i64) (y i64)) -> (res/Result disp/UiSurfaceMade str)
+  (disp/os-display-create-window d dom 1 q x y 400 300))
+
+;; Create n windows for dom (quota q), returning the display.
+(def- wins ((d disp/UiDisplay) (dom i64) (q i64) (n i64)) -> disp/UiDisplay
+  (if (fx<= n 0) d (wins (dmade d (win d dom q 0 100)) dom q (fx- n 1))))
+
+;; Window geometry and quotas.
+(def- test-disp-windows () -> bool !io
+  (let* ((d (d0))
+         (ok t)
+         (ok (chk (and (equal (dcode (win d 3 8 0 68)) "OK")
+                       (equal (dcode (disp/os-display-create-window d 3 1 8 0 68 319 300)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-create-window d 3 1 8 0 68 400 119)) "ERR_ARG")
+                       (equal (dcode (win d 3 8 0 67)) "ERR_ARG")
+                       (equal (dcode (win d 3 8 881 100)) "ERR_ARG")
+                       (equal (dcode (win d 3 8 -1 100)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-create-window d 3 1 8 0 68 400 733)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-create-window d 3 1 8 0 680 400 200)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-create-window d 3 1 8 0 68 1280 732)) "OK"))
+                  "windows: content >= 320 x 120, y+h <= screen_h and the whole title bar on screen below the strip" ok))
+         (ok (chk (let ((d8 (wins d 3 8 8)))
+                    (and (fx= (disp/os-display-dom-surfaces d8 3) 8) (equal (dcode (win d8 3 8 0 100)) "ERR_QUOTA")))
+                  "windows: max_surfaces per domain (ERR_QUOTA)" ok))
+         (ok (chk (let* ((dtcb (wins d 14 16 8))
+                         (d56 (wins (wins (wins (wins dtcb 3 16 16) 5 16 16) 6 16 16) 11 16 8)))
+                    (and (fx= (disp/os-display-dom-surfaces d56 14) 8)
+                         (fx= (disp/os-display-dom-surfaces d56 11) 8)
+                         (equal (dcode (win d56 11 16 0 100)) "ERR_QUOTA")
+                         (equal (dcode (win d56 14 16 0 100)) "ERR_QUOTA")))
+                  "windows: 8 TCB surfaces never eat apps' 56-surface pool; total cap is 64" ok))
+         (ok (chk (let* ((r1 (win d 3 8 0 100)) (d1 (dmade d r1))
+                         (d2 (dnext d1 (disp/os-display-destroy d1 (dsid r1))))
+                         (r3 (win d2 3 8 0 100)))
+                    (and (fx= (dsid r1) 1) (fx= (dsid r3) 2) (fx= (disp/os-display-dom-surfaces d2 3) 0)))
+                  "windows: surface ids are never reused" ok)))
+    ok))
+
+;; Sub-surfaces, reserved rectangles, previews, stacking, moves, destruction and display death.
+(def- test-disp-tree () -> bool !io
+  (let* ((rw (win (d0) 5 8 100 100)) (d1 (dmade (d0) rw)) (w (dsid rw))
+         (sub (lambda ((d disp/UiDisplay) (kind i64) (x i64) (y i64) (sw i64) (sh i64))
+                (disp/os-display-create-sub d w 100 1 kind 5 8 x y sw sh)))
+         (rs (dnext d1 (disp/os-display-reserve-rects d1 w (vec 100 100 400 40))))
+         (rc (funcall sub rs (ui/KIND-SUB) 100 150 400 200)) (d2 (dmade rs rc)) (c (dsid rc))
+         (ok t)
+         (ok (chk (and (equal (dcode rc) "OK") (fx= (disp/os-display-dom-surfaces d2 5) 2)
+                       (fx= (disp/os-display-dom-surfaces d2 100) 0)
+                       (equal (dcode (funcall sub rs (ui/KIND-SUB) 100 120 100 100)) "ERR_ARG")
+                       (equal (dcode (funcall sub rs (ui/KIND-SUB) 90 150 100 100)) "ERR_ARG")
+                       (equal (dcode (funcall sub rs (ui/KIND-SUB) 450 350 100 100)) "ERR_ARG"))
+                  "subs: inside the parent content, outside its reserved rectangles, charged to the deriving domain" ok))
+         (ok (chk (and (equal (dcode (disp/os-display-reserve-rects d2 w (vec 100 160 50 50))) "ERR_STATE")
+                       (equal (dcode (disp/os-display-reserve-rects d1 w (vec 100 100 10 10 120 100 10 10 140 100 10 10
+                                                                              160 100 10 10 180 100 10 10))) "ERR_ARG")
+                       (equal (dcode (disp/os-display-reserve-rects d1 w (vec 90 100 10 10))) "ERR_ARG"))
+                  "reserved rectangles: at most 4, inside the content (ERR_ARG), overlapping an existing child is ERR_STATE" ok))
+         (ok (chk (let* ((rp (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 160 120)) (dp (dmade d1 rp)))
+                    (and (equal (dcode rp) "OK")
+                         (equal (dcode (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 159 120)) "ERR_ARG")
+                         (equal (dcode (funcall sub dp (ui/KIND-SUB) 350 350 50 50)) "ERR_ARG")
+                         (equal (dcode (funcall sub d2 (ui/KIND-MEDIA-PROTECTED) 150 200 160 120)) "ERR_ARG")
+                         (equal (dcode (disp/os-display-create-sub d2 c 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 100 150 160 120)) "ERR_ARG")))
+                  "previews: >=160x120, WINDOW-only parent, and no child overlaps a protected preview either way" ok))
+         (ok (chk (let* ((rb (win d2 3 8 600 100)) (d3 (dmade d2 rb)) (b (dsid rb))
+                         (rc3 (win d3 6 8 700 100)) (d3c (dmade d3 rc3)) (w3 (dsid rc3))
+                         (c-ep0 (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d3 c))))
+                         (b-ep0 (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d3c b))))
+                         (w3-ep0 (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d3c w3))))
+                         (d4 (dnext d3 (disp/os-display-raise d3 w)))
+                         (d4m (dnext d3 (disp/os-display-set-minimized d3 w t)))
+                         (d-rb (dnext d3c (disp/os-display-restack-below d3c w b)))
+                         (d-rb2 (dnext d3c (disp/os-display-restack-below d3c w3 w))))
+                    (and (equal (disp/os-display-stack-order d3) (list w c b))
+                         (equal (disp/os-display-stack-order d4) (list b w c))
+                         (equal (disp/os-display-stack-order d-rb) (list w c b w3))
+                         (fx= (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d-rb b))) b-ep0)
+                         (fx= (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d-rb w3))) w3-ep0)
+                         (equal (disp/os-display-stack-order d-rb2) (list w3 w c b))
+                         (equal (dcode (disp/os-display-create-window d3 17 1 8 100 100 320 120)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-window d3 16 1 8 100 100 320 120)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-window d3 100 1 8 100 100 320 120)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-sub d3 w 17 1 (ui/KIND-SUB) 5 8 120 120 80 80)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-sub d3 w 14 1 (ui/KIND-SUB) 5 8 120 120 80 80)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-sub d3 w 16 1 (ui/KIND-SUB) 5 8 120 120 80 80)) "ERR_RIGHTS")
+                         (fx> (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d4 c))) c-ep0)
+                         (fx> (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d4m c))) c-ep0)
+                         (equal (dcode (disp/os-display-raise d3 c)) "ERR_ARG")))
+                  "stacking: raise/minimize bump descendant geom_ep; restack-below preserves higher z-order; dom 14/16/17 confinement" ok))
+         (ok (chk (let* ((rp (funcall sub d2 (ui/KIND-MEDIA-PROTECTED) 300 360 160 120))
+                         (rq (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 160 120)) (dq (dmade d1 rq))
+                         (rk (funcall sub dq (ui/KIND-SUB) 120 120 100 100)) (dk (dmade dq rk)))
+                    (and (equal (dcode rp) "ERR_ARG")
+                         (equal (disp/os-display-stack-order dk) (list w (dsid rk) (dsid rq)))))
+                  "stacking: a protected preview stays topmost inside its host window even when created first" ok))
+         (ok (chk (let* ((d5 (dnext d2 (disp/os-display-set-geometry d2 w 150 120 400 300)))
+                         (cs (res/ok-val (disp/os-display-surface d5 c))) (ws (res/ok-val (disp/os-display-surface d5 w)))
+                         (dg (disp/os-display-set-geometry d2 w 150 120 500 350)))
+                    (and (fx= (disp/surface-x cs) 150) (fx= (disp/surface-y cs) 170) (fx= (disp/surface-geom-ep ws) 3)
+                         (equal (vec-ref (disp/surface-reserved-rects ws) 0) 150)
+                         (res/ok-p dg)
+                         (fx> (disp/surface-configure-seq (res/ok-val (disp/os-display-surface (dnext d2 dg) w)))
+                              (disp/surface-configure-seq ws))
+                         (equal (dcode (disp/os-display-set-geometry d2 w 150 120 350 300)) "ERR_ARG")))
+                  "geometry: move carries subtree; growth preserving children advances configure_seq; shrinking past child fails" ok))
+         (ok (chk (let* ((d6 (dnext d2 (disp/os-display-destroy d2 w)))
+                         (tc (disp/os-display-target d6 c)) (tw (disp/os-display-target d2 w)))
+                    (and (not (caps/uicaptarget-alive tc)) (fx= (caps/uicaptarget-epoch tc) 2)
+                         (caps/uicaptarget-alive tw) (fx= (caps/uicaptarget-epoch tw) 1)
+                         (fx= (disp/os-display-dom-surfaces d6 5) 0) (fx= (disp/os-display-dom-surfaces d6 100) 0)
+                         (equal (dcode (disp/os-display-surface d6 c)) "ERR_REVOKED")))
+                  "destruction: recursive; dead targets carry a bumped epoch for Root 4" ok))
+         (ok (chk (let* ((rm (caps/os-ui-caps-mint (caps/os-ui-caps-empty) (row-of 5) 1 (live0) (ui/CAP-SURFACE) w 1 1 0 0))
+                         (tm (tab-of (caps/os-ui-caps-empty) rm)) (hm (handle-of rm))
+                         (d6 (dnext d2 (disp/os-display-destroy d2 w)))
+                         (d7 (disp/os-display-epoch-bump d2)))
+                    (and (equal (check tm (live0) 5 1 hm (ui/CAP-SURFACE) 1 (disp/os-display-target d2 w)) "OK")
+                         (equal (check tm (live0) 5 1 hm (ui/CAP-SURFACE) 1 (disp/os-display-target d6 w)) "ERR_REVOKED")
+                         (fx= (disp/uidisplay-display-epoch d7) 2) (fx= (map-len (disp/uidisplay-surfaces d7)) 0)))
+                  "caps over surfaces: a destroyed window's cap is ERR_REVOKED; display death clears every surface" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; DISP: the compositor's commit steps (Section 5.3)
+;; ---------------------------------------------------------------------------
+
+;; Frame sequence, format and damage of surface sid's display copy (-1, -1 and an empty vec without one).
+(def- fseq ((d disp/UiDisplay) (sid i64)) -> i64
+  (let ((f (disp/os-display-frame d sid))) (if (null f) -1 (disp/uiframe-frame-seq f))))
+
+;; Format of surface sid's display copy, or -1.
+(def- ffmt ((d disp/UiDisplay) (sid i64)) -> i64
+  (let ((f (disp/os-display-frame d sid))) (if (null f) -1 (disp/uiframe-fmt f))))
+
+;; Damage of surface sid's display copy, or an empty vec.
+(def- fdamage ((d disp/UiDisplay) (sid i64)) -> (vec i64)
+  (let ((f (disp/os-display-frame d sid))) (if (null f) (vec) (disp/uiframe-damage f))))
+
+;; A compact frame for a w x h surface with sequence seq and no commands.
+(def- compact ((seq i64) (w i64) (h i64)) -> str
+  (cat "{\"v\":1,\"seq\":" (str seq) ",\"w\":" (str w) ",\"h\":" (str h) ",\"bg\":0,\"mh\":0,\"c\":[]}"))
+
+;; A 400 x 300 window for dom 3 with its configure sent and acknowledged; returns (display sid).
+(def- acked-window () -> (list any)
+  (let* ((r (win (d0) 3 8 100 100)) (d1 (dmade (d0) r)) (w (dsid r))
+         (d2 (dnext d1 (disp/os-display-configure d1 w)))
+         (d3 (dnext d2 (disp/os-display-ack-configure d2 w 1))))
+    (list d3 w)))
+
+;; Commit n compact frames from sequence seq at time now-us, returning the last result's display.
+(def- commits ((d disp/UiDisplay) (w i64) (seq i64) (n i64) (now-us i64)) -> disp/UiDisplay
+  (if (fx<= n 0) d (commits (dnext d (disp/os-display-commit-compact d w 3 1 seq (compact seq 400 300) now-us)) w (fx+ seq 1) (fx- n 1) now-us)))
+
+;; Compact commits: configure binding, sequence, size, decoder errors and the per-surface rate.
+(def- test-disp-commit-compact () -> bool !io
+  (let* ((aw (acked-window)) (d (at aw 0)) (w (at aw 1))
+         (r0 (win (d0) 3 8 100 100)) (dn (dmade (d0) r0))
+         (c1 (disp/os-display-commit-compact d w 3 1 1 (compact 1 400 300) 5000000))
+         (d1 (dnext d c1))
+         (esc-json "{\"v\":1,\"seq\":2,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"\\u0063\":[[\"\\u0072\",16,16,32,32,255]]}")
+         (c-esc (disp/os-display-commit-compact d1 w 3 1 2 esc-json 5000001))
+         (d-esc (dnext d1 c-esc))
+         (big (cat "{\"v\":1,\"seq\":2,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[]" (s/repeat " " 4000) "}"))
+         (d120 (commits d w 1 120 5000000))
+         (ok t)
+         (ok (chk (and (equal (dcode c1) "OK") (fx= (fseq d1 w) 1) (fx= (ffmt d1 w) (disp/FMT-COMPACT))
+                       (fx= (fseq d w) -1)
+                       (equal (dcode (disp/os-display-ack-configure d w 1)) "ERR_STATE")
+                       (equal (dcode c-esc) "OK")
+                       (fx= (len (disp/os-display-frame-cmds (let ((f (disp/os-display-frame d-esc w)))
+                                                               (if (null f) (disp/make-uiframe 1 0 0 0 0 0 nil nil "" (vec)) f)))) 1))
+                  "compact: valid commit, duplicate ACK is ERR_STATE, \\uXXXX-escaped keys/tags match decoder" ok))
+         (ok (chk (and (equal (dcode (disp/os-display-commit-compact dn (dsid r0) 3 1 1 (compact 1 400 300) 5000000)) "ERR_STATE")
+                       (equal (dcode (disp/os-display-commit-compact (dnext d (disp/os-display-configure d w)) w 3 1 1
+                                                                     (compact 1 400 300) 5000000)) "ERR_STATE")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1 (compact 2 400 300) 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1 (compact 1 399 300) 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1 (compact 1 401 300) 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d1 w 3 1 1 (compact 1 400 300) 5000001)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 2 big 5000000)) "ERR_SIZE")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1 "{\"v\":1}" 5000000)) "ERR_ARG"))
+                  "compact: no acknowledged or a changed configure is ERR_STATE; sequence, size and validation ERR_ARG; oversize ERR_SIZE" ok))
+         (ok (chk (and (equal (dcode (disp/os-display-commit-compact d120 w 3 1 121 (compact 121 400 300) 5999999)) "ERR_LIMIT")
+                       (equal (dcode (disp/os-display-commit-compact d120 w 3 1 121 (compact 121 400 300) 6000000)) "OK"))
+                  "compact: UI-MAX-COMMIT-HZ = 120 commits per surface per second (ERR_LIMIT)" ok))
+         (ok (chk (and (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":2,\"c\":[[\"rr\",0,0,160,160,64,255],[\"s\",0,0,160,160,16,255],[\"pc\",0,0,160,160],[\"t\",16,16,192,255,\"hi\"],[\"pp\"],[\"h\",0,0,160,160,1,2]]}" 5000000)) "OK")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[],\"v\":1}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[],\"x\":1}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"pc\",0,0,16,16]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"pp\"]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":1,\"c\":[[\"h\",0,0,16,16,1,2]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       (cat "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"t\",0,0,192,255,\"" (s/repeat "a" 129) "\"]]}") 5000000)) "ERR_LIMIT"))
+                  "compact: strict os_ui_json_lite validation (valid cmds, dup/unknown keys, clip balance, hit bounds, text budget)" ok))
+         (ok (chk (let* ((d4k (disp/make-uidisplay 3840 2160 40 1 1 1 (map) (map) (map) (map) (map) (map) (map) (map)))
+                         (r-hi (disp/os-display-create-window d4k 3 1 8 0 68 2560 2000)) (d-hi0 (dmade d4k r-hi)) (w-hi (dsid r-hi))
+                         (d-hi (dnext d-hi0 (disp/os-display-ack-configure (dnext d-hi0 (disp/os-display-configure d-hi0 w-hi)) w-hi 1)))
+                         (r-ok (disp/os-display-create-window d4k 3 1 8 0 68 2560 1440)) (d-ok0 (dmade d4k r-ok)) (w-ok (dsid r-ok))
+                         (d-ok (dnext d-ok0 (disp/os-display-ack-configure (dnext d-ok0 (disp/os-display-configure d-ok0 w-ok)) w-ok 1))))
+                    (and (equal (dcode (disp/os-display-commit-compact d-hi w-hi 3 1 1 (compact 1 2560 2000) 5000000)) "ERR_LIMIT")
+                         (equal (dcode (disp/os-display-commit-compact d-ok w-ok 3 1 1 (compact 1 2560 1440) 5000000)) "OK")))
+                  "compact: viewport pixel cap rejects 2560x2000 (> 3,686,400) with ERR_LIMIT and accepts 2560x1440" ok)))
+    ok))
+
+;; Pixel commits: header binding, stride and length arithmetic, the frame cap and damage clipping.
+(def- test-disp-commit-pixel () -> bool !io
+  (let* ((aw (acked-window)) (d (at aw 0)) (w (at aw 1))
+         (px (s/repeat "a" (fx* 1600 300)))
+         (pc (lambda ((hh i64) (hs i64) (pw i64) (ph i64) (st i64) (cf i64) (dm (vec i64)) (bytes str) (cap i64))
+               (disp/os-display-commit-pixel d w 1 hh hs pw ph st cf dm bytes cap 5000000)))
+         (good (funcall pc w 1 400 300 1600 1 (vec 0 0 40 40 390 290 100 100 500 500 10 10) px 4096000))
+         (dg (dnext d good))
+         (d120 (commits d w 1 120 5000000))
+         (ok t)
+         (ok (chk (and (equal (dcode good) "OK") (fx= (ffmt dg w) (disp/FMT-PIXEL))
+                       (equal (fdamage dg w) (vec 0 0 40 40 390 290 10 10))
+                       (equal (dcode (disp/os-display-ack-configure d w 99)) "ERR_STATE")
+                       (equal (dcode (disp/os-display-ack-configure d w 0)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-pixel-handle d w 77 1 77 1 400 300 1600 1 (vec) px 4096000 5000000)) "OK")
+                       (equal (dcode (disp/os-display-commit-pixel-handle d w 77 1 w 1 400 300 1600 1 (vec) px 4096000 5000000)) "ERR_ARG"))
+                  "pixel: bound buffer with separate handle binding, damage clipped, non-pending ack is ERR_STATE" ok))
+         (ok (chk (and (equal (dcode (funcall pc (fx+ w 1) 1 400 300 1600 1 (vec) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 2 400 300 1600 1 (vec) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 1 400 300 1600 2 (vec) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 1 401 300 1604 1 (vec) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 1 400 300 1601 1 (vec) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 1 400 300 1600 1 (vec -1 0 10 10) px 4096000)) "ERR_ARG")
+                       (equal (dcode (funcall pc w 1 400 300 1600 1 (vec) (s/repeat "a" 10) 4096000)) "ERR_SIZE")
+                       (equal (dcode (funcall pc w 1 400 300 1600 1 (vec) px 479999)) "ERR_SIZE")
+                       (equal (dcode (disp/os-display-commit-pixel d120 w 121 w 121 400 300 1600 1 (vec) px 479999 5000001)) "ERR_SIZE")
+                       (equal (dcode (funcall pc w 1 400 300 1600 1 (vec 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1
+                                                                        0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1
+                                                                        0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1 0 0 1 1) px 4096000))
+                              "ERR_ARG"))
+                  "pixel: Section 5.3 error precedence (ERR_SIZE beats ERR_LIMIT), safe damage coords, max 16 rects" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; DISP: presented scene and the exposure rule (Section 5.2)
+;; ---------------------------------------------------------------------------
+
+;; Create n 6 x 6 subs of window w for dom 5 starting at (x, y), stepping 7 px right.
+(def- tiny-subs ((d disp/UiDisplay) (w i64) (n i64) (x i64) (y i64)) -> disp/UiDisplay
+  (if (fx<= n 0)
+    d
+    (tiny-subs (dmade d (disp/os-display-create-sub d w 5 1 (ui/KIND-SUB) 5 16 x y 6 6)) w (fx- n 1) (fx+ x 7) y)))
+
+;; Ownership, exposure clocks, the exemption and the per-tile owner capacity.
+(def- test-disp-exposure () -> bool !io
+  (let* ((rw (win (d0) 3 8 100 100)) (d1 (dmade (d0) rw)) (w (dsid rw))
+         (s0 (disp/os-display-scene (d0)))
+         (s1 (disp/os-display-scene d1))
+         (e1 (disp/os-display-expose s0 s1 (map) 1000000 nil))
+         (rb (win d1 5 8 300 200)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (s2 (disp/os-display-scene d2))
+         (e2 (disp/os-display-expose s1 s2 e1 2000000 nil))
+         (d3 (dnext d1 (disp/os-display-set-geometry d1 w 102 100 400 300)))
+         (s3 (disp/os-display-scene d3))
+         (e3x (disp/os-display-expose s1 s3 e1 3000000 (list w)))
+         (e3 (disp/os-display-expose s1 s3 e1 3000000 nil))
+         (ok t)
+         (ok (chk (and (fx= (disp/os-display-owner-at s1 150 150) w) (fx= (disp/os-display-owner-at s1 150 80) w)
+                       (fx= (disp/os-display-owner-at s1 150 30) 0) (fx= (disp/os-display-owner-at s1 50 150) 0)
+                       (fx= (disp/os-display-owner-at s2 350 250) b) (fx= (disp/os-display-owner-at s2 150 150) w))
+                  "scene: topmost painted owner (content and title bar), the strip and the background are the TCB" ok))
+         (ok (chk (and (not (disp/os-display-hit-stable s1 e1 150 150 1399999)) (disp/os-display-hit-stable s1 e1 150 150 1400000)
+                       (not (disp/os-display-hit-stable s1 e1 50 150 9000000)))
+                  "exposure: a newly presented window is clickable 400 ms after presentation, never the TCB" ok))
+         (ok (chk (and (not (disp/os-display-hit-stable s2 e2 330 230 2399999)) (disp/os-display-hit-stable s2 e2 330 230 2400000)
+                       (disp/os-display-hit-stable s2 e2 110 110 1400000)
+                       (not (disp/os-display-hit-stable s2 e2 300 150 2399999)))
+                  "exposure: an occluder re-arms exactly the tiles whose ownership changed, for every owner there" ok))
+         (ok (chk (and (disp/os-display-hit-stable s3 e3x 150 150 1400000) (not (disp/os-display-hit-stable s3 e3 150 150 1400000))
+                       (disp/os-display-hit-stable s3 e3 150 150 3400000)
+                       (not (disp/os-display-hit-stable s1 (disp/os-display-expose-ex s1 (list w) nil s1 nil nil e1 3000000 (list w)) 150 150 3399999))
+                       (not (disp/os-display-hit-stable s1 (disp/os-display-expose-ex s1 nil t s1 nil nil e1 3000000 (list w)) 150 150 3399999))
+                       (not (disp/os-display-hit-stable s1 (disp/os-display-expose-ex s2 nil nil s1 nil nil e2 3000000 (list w)) 330 230 3399999))
+                       ;; D3: zero-width scene avoids div-by-zero in tile-sig/expose; screen-geometry/strip-height change re-arms all tiles.
+                       (let* ((z (disp/make-uiscene 0 800 40 nil (map) (map)))
+                              (s1-wide (disp/make-uiscene 1920 800 40 (disp/uiscene-paints s1)
+                                                          (disp/uiscene-geom-eps s1) (disp/uiscene-surfaces s1)))
+                              (e-wide (disp/os-display-expose-ex s1 nil nil s1-wide nil nil e1 5000000 nil))
+                              (s1-sh (disp/make-uiscene 1280 800 48 (disp/uiscene-paints s1)
+                                                        (disp/uiscene-geom-eps s1) (disp/uiscene-surfaces s1)))
+                              (e-sh (disp/os-display-expose-ex s1 nil nil s1-sh nil nil e1 5000000 nil)))
+                         (and (fx= (disp/os-display-tile-count z) 0)
+                              (fx> (len (disp/os-display-tile-signature z 0)) 0)
+                              (fx> (map-len (disp/os-display-expose-ex z nil nil s1 nil nil (map) 1000000 nil)) 0)
+                              (not (disp/os-display-hit-stable s1-wide e-wide 150 150 5100000))
+                              (disp/os-display-hit-stable s1-wide e-wide 150 150 5400000)
+                              (not (disp/os-display-hit-stable s1-sh e-sh 150 150 5100000)))))
+                  "exposure: self-only move exemption; placeholder->content, secure-mode exit, geometry/strip change and zero-width guard" ok))
+         (ok (chk (let* ((rp (win (d0) 5 16 0 68)) (dp (dmade (d0) rp))
+                         (d9 (tiny-subs dp (dsid rp) 9 1 70))
+                         (s9 (disp/os-display-scene d9)) (e9 (disp/os-display-expose s0 s9 (map) 1000000 nil))
+                         (d7 (tiny-subs dp (dsid rp) 7 1 70))
+                         (s7 (disp/os-display-scene d7)) (e7 (disp/os-display-expose s0 s7 (map) 1000000 nil)))
+                    (and (not (disp/os-display-hit-stable s9 e9 3 72 9000000)) (not (disp/os-display-hit-stable s9 e9 50 100 9000000))
+                         (disp/os-display-hit-stable s7 e7 3 72 9000000) (disp/os-display-hit-stable s9 e9 300 300 9000000)))
+                  "exposure: a tile painted by more than UI-TILE-OWNERS surfaces is unstable for all of them" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; DISP: the strip model and the presented-scene ring (Sections 5.2 and 5.4)
+;; ---------------------------------------------------------------------------
+
+;; The three idle indicator slots.
+(def- idle-slots () -> (list disp/UiStripSlot)
+  (list (disp/os-display-strip-idle-slot 0) (disp/os-display-strip-idle-slot 1) (disp/os-display-strip-idle-slot 2)))
+
+;; A snapshot with evidence id ev at presented time t (ingress position t) whose indicator set is inds.
+(def- snap ((ev i64) (t-us i64) (inds (list i64))) -> disp/UiSnapshot
+  (disp/make-uisnapshot ev t-us t-us t-us 1 1 ev 1 (disp/os-display-scene (d0)) (map) (map) inds nil
+                        (disp/os-display-strip-normal "AlienOS" "system" (idle-slots) (vec 0 0 0 1)) nil))
+
+;; The ring after presenting each snapshot of ss in order (failures leave it unchanged).
+(def- present-all ((r disp/UiSceneRing) (ss (list disp/UiSnapshot))) -> disp/UiSceneRing
+  (if (null ss)
+    r
+    (present-all (let ((v (disp/os-display-ring-present r (car ss)))) (if (res/ok-p v) (res/ok-val v) r)) (cdr ss))))
+
+;; Evidence id of an optional snapshot, or -1.
+(def- snap-ev ((sn (? disp/UiSnapshot))) -> i64
+  (if (null sn) -1 (disp/uisnapshot-evidence-id sn)))
+
+;; Strip label formats and region geometry; ring depth, ordering, time selection and latest_ind.
+(def- test-disp-strip-ring () -> bool !io
+  (let* ((n (disp/os-display-strip-normal "AlienPic" "system" (idle-slots) (vec 6 1 2 4)))
+         (sec (disp/os-display-strip-secure "Photo Picker" "AlienFiles" "system" "AlienPic" "system" (idle-slots) (vec 6 1 2 4)))
+         (sec2 (disp/os-display-strip-secure "Camera" "AlienOS Media" "system" "Tab" "untrusted" (idle-slots) (vec 6 1 2 4)))
+         (r (present-all (disp/os-display-ring-new 2) (list (snap 1 100 nil) (snap 2 200 (list 7)) (snap 3 300 (list 9)))))
+         (ok t)
+         (ok (chk (and (fx= (disp/os-display-strip-label-x) 40) (fx= (disp/os-display-strip-label-w 1024) 512)
+                       (fx= (disp/os-display-strip-label-w 1280) 768) (fx= (disp/os-display-strip-slot-x 1024 0) 552)
+                       (fx= (disp/os-display-strip-slot-x 1024 2) 824))
+                  "strip: Alien button, a 64-glyph label region at 1024 px and three 136 px indicator slots" ok))
+         (ok (chk (and (equal (disp/uistrip-row1 n) "Keys: AlienPic") (equal (disp/uistrip-row2 n) "system")
+                       (not (disp/uistrip-secure n))
+                       (equal (disp/uistrip-row1 sec) "Secure: Photo Picker") (equal (disp/uistrip-row2 sec) "AlienFiles for AlienPic")
+                       (equal (disp/uistrip-row2 sec2) "AlienOS Media for Tab untrusted") (disp/uistrip-secure sec2)
+                       (equal (disp/uistripslot-kind-tag (disp/os-display-strip-slot 1 "AlienPic")) "microphone"))
+                  "strip: normal and secure label formats, trust tags only after non-system names" ok))
+         (ok (chk (and (fx= (len (disp/uiscenering-snaps r)) 2) (fx= (snap-ev (disp/os-display-ring-latest r)) 3)
+                       (fx= (snap-ev (disp/os-display-ring-at r 250)) 2) (fx= (snap-ev (disp/os-display-ring-at r 300)) 3)
+                       (fx= (snap-ev (disp/os-display-ring-at r 150)) -1)
+                       (equal (code-of (disp/os-display-ring-present r (snap 3 400 nil))) "ERR_STATE")
+                       (equal (code-of (disp/os-display-ring-present r (snap 4 250 nil))) "ERR_STATE")
+                       (disp/os-display-ring-latest-has-indicator r 9) (not (disp/os-display-ring-latest-has-indicator r 7)))
+                  "ring: depth-bounded, ordered by evidence and time, scene chosen by presentation time, latest_ind" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; INPUT: presented-scene pointer routing, grabs and endpoint queues (Section 6.3)
+;; ---------------------------------------------------------------------------
+
+;; A pointer event of kind at (x, y) and time t on pointer 1 with button b.
+(def- pev ((kind i64) (x i64) (y i64) (t-us i64) (b i64)) -> inp/UiEvent
+  (inp/make-uievent kind t-us 1 x y b 0 0 ""))
+
+;; The live geom_ep of every surface of d.
+(def- live-eps ((d disp/UiDisplay) (ks (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null ks) acc
+    (live-eps d (cdr ks) (put acc (car ks) (disp/surface-geom-ep (get (disp/uidisplay-surfaces d) (car ks)))))))
+
+;; Route ev on ring r with the live state of d and input caps ms (grab gr, device authorization a).
+(def- route ((r disp/UiSceneRing) (d disp/UiDisplay) (ms (map i64 i64)) (gr (? inp/UiGrab)) (ev inp/UiEvent) (a i64))
+    -> inp/UiRoute
+  (inp/os-input-route-pointer r (inp/make-uiliveinput (live-eps d (map-keys (disp/uidisplay-surfaces d)) (map)) ms) gr ev a))
+
+;; The ring holding one snapshot of d presented at 1 s with bindings bs, placeholders ph and suppression sup.
+(def- ring1 ((d disp/UiDisplay) (bs (map i64 i64)) (ph (list i64)) (sup bool)) -> disp/UiSceneRing
+  (let* ((sc (disp/os-display-scene d))
+         (ex (disp/os-display-expose (disp/os-display-scene (d0)) sc (map) 1000000 nil))
+         (sn (disp/make-uisnapshot 1 1000000 1 1 1 1 1 1 sc ex bs nil sup
+                                   (disp/os-display-strip-normal "AlienOS" "system" (idle-slots) (vec 0 0 0 1)) ph))
+         (v (disp/os-display-ring-present (disp/os-display-ring-new 32) sn)))
+    (if (res/ok-p v) (res/ok-val v) (disp/os-display-ring-new 32))))
+
+;; (route target lx ly) of a routing decision.
+(def- rt ((r inp/UiRoute)) -> (list i64)
+  (list (inp/uiroute-route r) (inp/uiroute-target r) (inp/uiroute-lx r) (inp/uiroute-ly r)))
+
+;; Pointer routing cases.
+(def- test-input-route () -> bool !io
+  (let* ((ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (win d1 5 8 300 200)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (rc (disp/os-display-create-sub d2 a 100 1 (ui/KIND-SUB) 3 8 120 120 60 60)) (d3 (dmade d2 rc)) (c (dsid rc))
+         (bs (put (put (map) a 3) b 1)) (ms (put (put (map) a 3) b 1))
+         (r (ring1 d3 bs nil nil))
+         (ok t)
+         (ok (chk (and (equal (rt (route r d3 ms nil (pev 1 150 150 999999 0) 1)) (list 0 0 0 0))
+                       (equal (rt (route r d3 ms nil (pev 1 150 150 1500000 0) 1)) (list 2 a 50 50))
+                       (equal (rt (route r d3 ms nil (pev 1 150 150 1200000 0) 1)) (list 0 0 0 0))
+                       (equal (rt (route r d3 ms nil (pev 1 350 250 1500000 0) 1)) (list 2 b 50 50))
+                       (equal (rt (route r d3 ms nil (pev 1 130 130 1500000 0) 1)) (list 2 a 30 30)))
+                  "route: no scene before the first presentation; exposure delay; topmost owner; ancestor InputCap" ok))
+         (ok (chk (and (equal (rt (route r d3 ms nil (pev 2 150 80 1500000 0) 1)) (list 1 0 0 0))
+                       (equal (rt (route r d3 ms nil (pev 2 150 20 1500000 0) 1)) (list 1 0 0 0))
+                       (equal (rt (route r d3 ms nil (pev 2 50 500 1500000 0) 1)) (list 0 0 0 0))
+                       (equal (rt (route r d3 ms nil (pev 2 150 150 1500000 0) 0)) (list 0 0 0 0))
+                       (equal (rt (route (ring1 d3 bs nil t) d3 ms nil (pev 2 150 150 1500000 0) 1)) (list 1 0 0 0)))
+                  "route: decorations, the strip and secure mode go to the TCB; background and unauthorized devices drop" ok))
+         (ok (chk (and (equal (rt (route r d3 (put (map) b 1) nil (pev 1 150 150 1500000 0) 1)) (list 0 0 0 0))
+                       (equal (rt (route r (dnext d3 (disp/os-display-raise d3 a)) ms nil (pev 1 150 150 1500000 0) 1)) (list 0 0 0 0))
+                       (equal (rt (route (ring1 d3 bs (list b) nil) d3 ms nil (pev 1 350 250 1500000 0) 1)) (list 0 0 0 0)))
+                  "route: a revoked InputCap, a geom_ep changed since presentation and a TCB placeholder deliver nothing" ok))
+         (ok (chk (let* ((g1 (inp/os-input-grab-after nil (inp/make-uiliveinput (live-eps d3 (map-keys (disp/uidisplay-surfaces d3)) (map)) ms)
+                                                      (pev 2 150 150 1500000 0) (route r d3 ms nil (pev 2 150 150 1500000 0) 1)))
+                         (mv (route r d3 ms g1 (pev 1 350 250 1600000 0) 1))
+                         (g2 (inp/os-input-grab-after g1 (inp/make-uiliveinput (map) ms) (pev 3 350 250 1700000 0) mv)))
+                    (and (not (null g1)) (fx= (inp/uiroute-target mv) a) (fx= (inp/uiroute-route mv) 2) (null g2)
+                         (fx= (inp/uiroute-target (route r d3 ms g2 (pev 1 350 250 1800000 0) 1)) b)))
+                  "grab: a press on the owner grabs its pointer until the last release" ok))
+         (ok (chk (let* ((rt14 (disp/os-display-create-window d3 14 1 8 600 400 320 120)) (d4 (dmade d3 rt14)))
+                    (equal (rt (route (ring1 d4 bs nil nil) d4 ms nil (pev 2 700 450 1500000 0) 1)) (list 1 0 0 0)))
+                  "route: a TCB surface (dom 14) is hit_is_tcb and goes to the TCB" ok)))
+    ok))
+
+;; Enqueue n events of kind into q.
+(def- fill-q ((q inp/UiQueue) (kind i64) (n i64)) -> inp/UiQueue
+  (if (fx<= n 0) q (fill-q (inp/os-input-enqueue q (pev kind 1 1 1 0)) kind (fx- n 1))))
+
+;; Queue cases: PTR-MOVE dropped first; incoming PTR-MOVE on all-edge full drops move without reset;
+;; cursor recv retires acknowledged events and rejects future cursors with ERR_ARG; all-edge overflow resets.
+(def- test-input-queue () -> bool !io
+  (let* ((q1 (fill-q (fill-q (inp/os-input-queue-new) 1 1) 2 255))
+         (q2 (inp/os-input-enqueue q1 (pev 3 1 1 1 0)))
+         (q3 (fill-q (inp/os-input-queue-new) 2 256))
+         (q3m (inp/os-input-enqueue q3 (pev 1 1 1 1 0)))
+         (r-ret (inp/os-input-recv q3 256 4))
+         (q3-ret (if (res/ok-p r-ret) (inp/uirecvresult-queue (res/ok-val r-ret)) q3))
+         (q3-more (inp/os-input-enqueue q3-ret (pev 2 1 1 1 0)))
+         (q4 (inp/os-input-enqueue-ex q3 (pev 3 1 1 1 0) t))
+         (q5 (inp/os-input-enqueue q4 (pev 2 1 1 1 0)))
+         (rgot (inp/os-input-recv q5 0 4))
+         (got (if (res/ok-p rgot) (inp/uirecvresult-events (res/ok-val rgot)) nil))
+         (rgot2 (inp/os-input-recv q5 257 4))
+         (got2 (if (res/ok-p rgot2) (inp/uirecvresult-events (res/ok-val rgot2)) nil))
+         (q5-ret (if (res/ok-p rgot2) (inp/uirecvresult-queue (res/ok-val rgot2)) q5))
+         (rstale (inp/os-input-recv q5-ret 0 4))
+         (stale-evs (if (res/ok-p rstale) (inp/uirecvresult-events (res/ok-val rstale)) nil))
+         (qr (inp/os-input-endpoint-reset q3 t))
+         (rqr (inp/os-input-recv qr 0 4))
+         (ok t)
+         (ok (chk (and (fx= (len (inp/uiqueue-events q2)) 256)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car (inp/uiqueue-events q2)))) 2)
+                       (fx= (inp/uiqueue-epoch q2) 1)
+                       (fx= (inp/uiqueue-epoch q3m) 1)
+                       (res/ok-p r-ret) (fx= (len (inp/uiqueue-events q3-ret)) 0)
+                       (fx= (inp/uiqueue-epoch q3-more) 1)
+                       (equal (code-of (inp/os-input-recv q3 999 4)) "ERR_ARG")
+                       (equal (code-of (inp/os-input-recv q3 0 33)) "ERR_ARG"))
+                  "queue: PTR-MOVE dropped first, incoming move on edge-full drops silently, recv retires cursor & rejects future cursor" ok))
+         (ok (chk (and (fx= (inp/uiqueue-epoch q4) 2) (fx= (len (inp/uiqueue-events q4)) 1) (fx= (inp/uiqueue-marker q4) 257)
+                       (res/ok-p rgot) (fx= (len got) 3)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car got))) (inp/EV-OVERFLOW))
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car (cdr got)))) (inp/EV-FOCUS-IN))
+                       (fx= (inp/uiqueued-ev-seq (car got)) 257) (fx= (inp/uiqueued-ev-seq (car (cdr got))) 258)
+                       (fx= (inp/uiqueued-ev-seq (car (cdr (cdr got)))) 259)
+                       (res/ok-p rgot2) (fx= (len got2) 2)
+                       (res/ok-p rstale) (fx= (len stale-evs) 2)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car stale-evs))) (inp/EV-FOCUS-IN))
+                       (res/ok-p rqr) (fx= (len (inp/uirecvresult-events (res/ok-val rqr))) 2)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car (cdr (inp/uirecvresult-events (res/ok-val rqr)))))) (inp/EV-FOCUS-IN)))
+                  "queue: real enqueue overflow emits OVERFLOW + FOCUS-IN; stale cursor retry never re-emits retired OVERFLOW" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; INPUT: keyboard routing, label_ok and key lifetimes (Sections 6.3 and 6.4)
+;; ---------------------------------------------------------------------------
+
+;; A key event of kind for key code k at time t.
+(def- kev ((kind i64) (k i64) (t-us i64)) -> inp/UiEvent
+  (inp/make-uievent kind t-us 0 0 0 0 k 0 ""))
+
+;; The ring holding one snapshot of d presented at 1 s whose strip names focus fv, suppressed when sup.
+(def- ring-focus ((d disp/UiDisplay) (fv (vec i64)) (sup bool)) -> disp/UiSceneRing
+  (let* ((sc (disp/os-display-scene d))
+         (sn (disp/make-uisnapshot 1 1000000 1 1 1 1 1 (vec-ref fv 3) sc (map) (map) nil sup
+                                   (disp/os-display-strip-normal "AlienFiles" "system" (idle-slots) fv) nil))
+         (v (disp/os-display-ring-present (disp/os-display-ring-new 32) sn)))
+    (if (res/ok-p v) (res/ok-val v) (disp/os-display-ring-new 32))))
+
+;; Route a key event and return (route target).
+(def- krt ((r disp/UiSceneRing) (live inp/UiLiveInput) (f inp/UiFocus) (ks inp/UiKeys) (ev inp/UiEvent) (a i64)
+           (shown bool) (now-us i64)) -> (list i64)
+  (let ((x (inp/os-input-route-key r live f ks ev a shown now-us))) (list (inp/uiroute-route x) (inp/uiroute-target x))))
+
+;; Keyboard cases.
+(def- test-input-keys () -> bool !io
+  (let* ((ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (win d1 5 8 600 100)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (live (inp/make-uiliveinput (live-eps d2 (map-keys (disp/uidisplay-surfaces d2)) (map)) (put (put (map) a 3) b 3)))
+         (f (inp/os-input-focus-move (inp/os-input-focus-new) 3 1 a))
+         (r (ring-focus d2 (vec 3 1 a 2) nil))
+         (k0 (inp/os-input-keys-new))
+         (down (kev 6 65 1500000))
+         (k1 (inp/os-input-keys-after k0 down (inp/os-input-route-key r live f k0 down 1 t 1500000)))
+         (fb (inp/os-input-focus-move f 5 1 b))
+         (kl (inp/os-input-keys-after k0 (kev 14 0 1500000) (inp/make-uiroute 0 0 0 0 0 0)))
+         (ok t)
+         (ok (chk (and (fx= (inp/uifocus-epoch f) 2)
+                       (equal (krt r live f k0 down 1 t 1500000) (list 2 a))
+                       (equal (krt (ring-focus d2 (vec 3 1 a 1) nil) live f k0 down 1 t 1500000) (list 0 0))
+                       (equal (krt r live f k0 (kev 6 65 1000000) 1 t 1000000) (list 0 0))
+                       (equal (krt r live f k0 down 1 t 1600001) (list 0 0))
+                       (equal (krt r live f k0 down 1 nil 1500000) (list 0 0))
+                       (equal (krt r (inp/make-uiliveinput (uiliveinput-geom-eps-of live) (put (map) a 1)) f k0 down 1 t 1500000) (list 0 0))
+                       (equal (krt r live f k0 down 0 t 1500000) (list 0 0))
+                       (equal (krt (ring-focus d2 (vec 3 1 a 2) t) live f k0 down 1 t 1500000) (list 1 0))
+                       (equal (krt r live f k0 (inp/make-uievent 8 1500000 0 0 0 0 0 0 "raw") 1 t 1500000) (list 0 0))
+                       (fx= (inp/uiroute-route (inp/os-input-route-key-ev r live f k0 down t 1 1 0 0 nil t 1500000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-key-ev r live f k0 down nil 2 1 0 0 nil t 1500000)) 0))
+                  "keys: Root 8, raw EV-TEXT drop, host-repeat after REGAIN rejected, stale view_epoch rejected" ok))
+         (ok (chk (and (equal (krt r live f k1 (kev 6 65 1600000) 1 t 1600000) (list 2 a))
+                       (equal (krt r live f k1 (kev 6 66 1600000) 1 t 1600000) (list 2 a))
+                       (equal (krt r live fb k1 (kev 7 65 1700000) 1 t 1700000) (list 2 a))
+                       (equal (krt r live fb k1 (kev 7 65 1000000) 1 t 1000000) (list 0 0))
+                       (equal (krt r live f (inp/os-input-keys-after k1 (kev 7 65 1700000) (inp/make-uiroute 2 a 0 0 0 0))
+                                   (kev 6 65 1800000) 1 t 1800000) (list 2 a)))
+                  "keys: repeat delivers to current bound owner; KEY-UP follows binding unless t_us tie; fresh down after release" ok))
+         (ok (chk (and (uikeys-unknown-of kl) (equal (krt r live f kl down 1 t 1500000) (list 0 0))
+                       (equal (krt r live f (inp/os-input-keys-after kl (kev 15 0 1500000) (inp/make-uiroute 0 0 0 0 0 0)) down 1 t 1500000)
+                              (list 2 a)))
+                  "keys: a loss leaves every key unknown (no fresh press) until the REGAIN baseline" ok)))
+    ok))
+
+;; The live geom_ep map of a live-input record.
+(def- uiliveinput-geom-eps-of ((l inp/UiLiveInput)) -> (map i64 i64)
+  (inp/uiliveinput-geom-eps l))
+
+;; The unknown flag of key lifetimes.
+(def- uikeys-unknown-of ((k inp/UiKeys)) -> bool
+  (inp/uikeys-unknown k))
+
+
+;; ---------------------------------------------------------------------------
+;; INPUT: gesture tokens (Section 6.5, Root 10)
+;; ---------------------------------------------------------------------------
+
+;; Mint n tokens for dom 3 (generation 1, surface 9, focus epoch 2, display epoch 1) at t-ms 1000.
+(def- mint-n ((g inp/UiGestures) (n i64)) -> inp/UiGestures
+  (if (fx<= n 0) g (mint-n (inp/uitokenminted-gestures (inp/os-input-gesture-mint g 7 3 1 9 2 1 1000 n)) (fx- n 1))))
+
+;; The code of a gesture use.
+(def- guse ((g inp/UiGestures) (dom i64) (h i64) (fep i64) (now-ms i64)) -> str
+  (code-of (inp/os-input-gesture-use g dom 1 h 7 fep 1 now-ms 5000)))
+
+;; Click and key minting rules, single use, TTL, epochs and ring eviction.
+(def- test-input-gestures () -> bool !io
+  (let* ((ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (win d1 5 8 300 200)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (bs (put (put (map) a 3) b 1)) (ms (put (put (map) a 3) b 1))
+         (r (ring1 d2 bs nil nil))
+         (lv (inp/make-uiliveinput (live-eps d2 (map-keys (disp/uidisplay-surfaces d2)) (map)) ms))
+         (g1 (inp/os-input-grab-after nil lv (pev 2 150 150 1500000 0) (route r d2 ms nil (pev 2 150 150 1500000 0) 1)))
+         (up-a (pev 3 150 150 1600000 0)) (up-b (pev 3 350 250 1600000 0)) (up-1 (pev 3 150 150 1600000 1))
+         (m1 (inp/os-input-gesture-mint (inp/os-input-gestures-new) 7 3 1 a 2 1 1000 1))
+         (g (inp/uitokenminted-gestures m1)) (h (inp/uitokenminted-handle m1))
+         (used (let ((v (inp/os-input-gesture-use g 3 1 h 7 2 1 1500 5000))) (if (res/ok-p v) (res/ok-val v) g)))
+         (deliv-a (route r d2 ms g1 up-a 1))
+         (ungr-a (inp/os-input-hit-point r lv up-a 1 nil 1))
+         (ungr-b (inp/os-input-hit-point r lv up-b 1 nil 1))
+         (ok t)
+         (ok (chk (and (inp/os-input-click-mints-p g1 up-a deliv-a ungr-a)
+                       (not (inp/os-input-click-mints-p g1 up-a (inp/make-uiroute 0 0 0 0 0 0) ungr-a))
+                       (not (inp/os-input-click-mints-p g1 up-b deliv-a ungr-b))
+                       (not (inp/os-input-click-mints-p g1 up-1 deliv-a ungr-a))
+                       (not (inp/os-input-click-mints-p nil up-a deliv-a ungr-a))
+                       (inp/os-input-key-mints-p (inp/os-input-keys-new) (kev 6 65 1500000) (inp/make-uiroute 2 a 0 0 0 0))
+                       (not (inp/os-input-key-mints-p-ex (inp/os-input-keys-new) (kev 6 65 1500000) (inp/make-uiroute 2 a 0 0 0 0) t))
+                       (not (inp/os-input-key-mints-p (inp/make-uikeys (put (map) 65 a) nil) (kev 6 65 1500000) (inp/make-uiroute 2 a 0 0 0 0)))
+                       (not (inp/os-input-key-mints-p (inp/os-input-keys-new) (kev 6 65 1500000) (inp/make-uiroute 1 0 0 0 0 0))))
+                  "gestures: delivered click of initiating button on same owner, or non-repeat owner KEY-DOWN" ok))
+         (ok (chk (and (equal (guse g 3 h 2 1500) "OK") (equal (guse used 3 h 2 1600) "ERR_RIGHTS")
+                       (equal (guse g 5 h 2 1500) "ERR_PERM")
+                       (equal (code-of (inp/os-input-gesture-use g 3 2 h 7 2 1 1500 5000)) "ERR_PERM")
+                       (equal (guse g 3 h 2 6001) "ERR_RIGHTS")
+                       (equal (guse g 3 h 2 6000) "OK") (equal (guse g 3 h 3 1500) "ERR_RIGHTS")
+                       (equal (guse (mint-n (inp/os-input-gestures-new) 65) 3 1 2 1500) "ERR_PERM")
+                       (equal (guse (mint-n (inp/os-input-gestures-new) 65) 3 2 2 1500) "OK"))
+                  "gestures: one use, GESTURE-TTL-MS, focus epoch, per-instance handles and 64-token ring" ok)))
+    ok))
+
+
+;; ---------------------------------------------------------------------------
+;; INPUT: EV-R ingress holding and lifetime retirement (Sections 6.1 and 6.2)
+;; ---------------------------------------------------------------------------
+
+;; Ingress sequence numbers of held items.
+(def- seqs ((hs (list inp/UiHeld))) -> (list i64)
+  (if (null hs) nil (cons (inp/uiheld-ingress-seq (car hs)) (seqs (cdr hs)))))
+
+;; (kind target key) triples of cancellations.
+(def- cancels ((cs (list inp/UiCancel))) -> (list (list i64))
+  (if (null cs) nil
+    (cons (list (inp/uicancel-kind (car cs)) (inp/uicancel-target (car cs)) (inp/uicancel-key (car cs))) (cancels (cdr cs)))))
+
+;; Ingress holding while a frame is unreported, the lag drop, report acceptance and lifetime retirement.
+(def- test-input-ingress () -> bool !io
+  (let* ((i0 (inp/os-input-ingress-new))
+         (i3 (inp/os-input-ingress-push (inp/os-input-ingress-push (inp/os-input-ingress-push i0 (kev 6 1 1000)) (kev 6 2 2000))
+                                        (kev 6 3 3000)))
+         (r3 (inp/os-input-ingress-release i3 4000))
+         (r3-stale (inp/os-input-ingress-release i3 600000))
+         (sub1 (inp/os-input-ingress-submit i0 7))
+         (isub (if (res/ok-p sub1) (res/ok-val sub1) i0))
+         (ip (inp/os-input-ingress-push (inp/os-input-ingress-push isub (kev 6 1 100000))
+                                        (kev 6 2 150000)))
+         (rp (inp/os-input-ingress-release ip 210000))
+         (rep (inp/os-input-ingress-report (inp/uireleased-ingress rp) 7))
+         (rr (inp/os-input-ingress-release (if (res/ok-p rep) (res/ok-val rep) i0) 220000))
+         (keys (inp/make-uikeys (put (put (map) 65 4) 66 5) nil))
+         (gr (inp/os-input-grab-after nil (inp/make-uiliveinput (put (map) 4 1) (map)) (pev 2 1 1 1 0) (inp/make-uiroute 2 4 0 0 0 4)))
+         (ok t)
+         (ok (chk (and (equal (seqs (inp/uireleased-released r3)) (list 1 2 3)) (null (inp/uireleased-dropped r3))
+                       (null (inp/uiingress-held (inp/uireleased-ingress r3)))
+                       (null (inp/uireleased-released r3-stale)) (equal (seqs (inp/uireleased-dropped r3-stale)) (list 1 2 3))
+                       (equal (code-of (inp/os-input-ingress-submit isub 8)) "ERR_STATE"))
+                  "ingress: fresh release in order; stale events dropped even with no pending frame; one unreported submit at a time" ok))
+         (ok (chk (and (null (inp/uireleased-released rp)) (equal (seqs (inp/uireleased-dropped rp)) (list 1))
+                       (equal (seqs (inp/uiingress-held (inp/uireleased-ingress rp))) (list 2))
+                       (res/ok-p rep) (equal (seqs (inp/uireleased-released rr)) (list 2))
+                       (equal (code-of (inp/os-input-ingress-report (inp/uireleased-ingress rp) 8)) "ERR_STATE")
+                       (equal (code-of (inp/os-input-ingress-report i0 7)) "ERR_STATE"))
+                  "ingress: events wait for the sealed frame's report, dropped after UI-MAX-INPUT-LAG-MS; only that report is accepted" ok))
+         (ok (chk (and (equal (cancels (inp/os-input-retire-all keys gr)) (list (list 12 4 65) (list 12 5 66) (list 4 4 0)))
+                       (equal (cancels (inp/os-input-focus-cancels keys 4)) (list (list 12 4 65)))
+                       (null (inp/os-input-retire-all (inp/os-input-keys-new) nil)))
+                  "lifetimes: a loss retires every key (KEY-CANCEL) and the grab (PTR-CANCEL); a focus move cancels the old owner's keys" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; DISP: decorations, exact visible pixels, paint, dimming and strip self-check
+;; ---------------------------------------------------------------------------
+
+;; Build a solid w x h RGBA8 string filled with byte (r, g, b, a) to test opaque composition with alpha=0.
+(def- solid-rgba-str ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+  (let* ((n (fx* (fx* w h) 4))
+         ((s0 !strbuf) (strbuf-new n))
+         ((s1 !strbuf) (strbuf-push-byte! s0 r))
+         ((s2 !strbuf) (strbuf-push-byte! s1 g))
+         ((s3 !strbuf) (strbuf-push-byte! s2 b))
+         ((s4 !strbuf) (strbuf-push-byte! s3 a)))
+    (strbuf-to-str (strbuf-push-backref! s4 4 (fx- n 4)))))
+
+;; Copy a u8-vec flipping byte at index idx to test strip self-check tamper detection.
+(def- tamper-u8 ((src u8-vec) (idx i64)) -> u8-vec
+  (let* ((n (u8-vec-len src))
+         ((dst !u8-vec) (u8-vec-make n 0))
+         ((d1 !u8-vec) (u8-vec-blit-2d dst 0 n src 0 n n 1)))
+    (u8-vec-set d1 idx (fxxor (u8-vec-ref src idx) 1))))
+
+;; Decoration hit regions, exact visible pixels and focus visibility threshold (Section 5.2, 6.4).
+(def- test-disp-decor-vis () -> bool !io
+  (let* ((ra (disp/os-display-create-window (d0) 3 1 8 100 100 320 120)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (sa (res/ok-val (disp/os-display-surface d1 a)))
+         (rb (disp/os-display-create-window d1 5 1 8 100 100 320 120)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (rc (disp/os-display-create-window d1 5 1 8 260 100 320 120)) (d3 (dmade d1 rc))
+         (sc1 (disp/os-display-scene d1))
+         (sc2 (disp/os-display-scene d2))
+         (sc3 (disp/os-display-scene d3))
+         (ok t)
+         (ok (chk (and (fx= (disp/os-display-decor-control-at sa 110 80) (disp/DECOR-TITLE))
+                       (fx= (disp/os-display-decor-control-at sa (fx- (fx+ 100 320) 72) 84) (disp/DECOR-MINIMIZE))
+                       (fx= (disp/os-display-decor-control-at sa (fx- (fx+ 100 320) 44) 84) (disp/DECOR-MAXIMIZE))
+                       (fx= (disp/os-display-decor-control-at sa (fx- (fx+ 100 320) 16) 84) (disp/DECOR-CLOSE))
+                       (fx= (disp/os-display-decor-control-at sa 150 150) (disp/DECOR-NONE)))
+                  "decor: title bar drag, minimize, maximize, close and outside regions" ok))
+         (ok (chk (and (fx= (disp/os-display-visible-pixels sc1 a) (fx* 320 120))
+                       (disp/os-display-focus-visible-p sc1 a t)
+                       (not (disp/os-display-focus-visible-p sc1 a nil))
+                       (fx= (disp/os-display-visible-pixels sc2 a) 0)
+                       (not (disp/os-display-focus-visible-p sc2 a t))
+                       (fx= (disp/os-display-visible-pixels sc3 a) (fx* 160 120))
+                       (disp/os-display-focus-visible-p sc3 a t))
+                  "visibility: exact visible pixels and >=50% or >=160x120 focus visibility" ok)))
+    ok))
+
+;; Verify every pixel of rendered 8x16 glyph for byte b at (gx, gy) against font/os-ui-font-pixel.
+(def- glyph-matches-p ((fb paint/UiFramebuffer) (gx i64) (gy i64) (b i64) (fg i64) (bg i64) (r i64) (c i64)) -> bool
+  (cond
+    ((fx>= r 16) t)
+    ((fx>= c 8) (glyph-matches-p fb gx gy b fg bg (fx+ r 1) 0))
+    (t (let ((want (if (fx= (font/os-ui-font-pixel b c r) 1) fg bg)))
+         (and (fx= (paint/os-paint-pixel-rgba fb (fx+ gx c) (fx+ gy r)) want)
+              (glyph-matches-p fb gx gy b fg bg r (fx+ c 1)))))))
+
+;; Software compositor: opaque alpha=0 pixel blit, post-resize opaque placeholder, glyph pixel parity (' ', '0',
+;; 'A', 0xC3 replacement), compact display-list fill, cross-domain SUB border, 35% secure dimming, dirty tiles
+;; (incl. negative rects), strip-derived indicators, truncated FB & tamper rejection, and pinned golden digest.
+(def- test-disp-paint () -> bool !io
+  (let* ((d00 (d0))
+         (ra (disp/os-display-create-window d00 3 1 8 60 100 320 120)) (d1 (dmade d00 ra)) (a (dsid ra))
+         (rb (disp/os-display-create-window d1 6 1 8 440 100 320 120)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (rc (disp/os-display-create-sub d2 a 100 1 (ui/KIND-SUB) 5 8 80 120 100 60)) (d3 (dmade d2 rc)) (c (dsid rc))
+         (d4 (dnext d3 (disp/os-display-ack-configure (dnext d3 (disp/os-display-configure d3 a)) a 1)))
+         (d5 (dnext d4 (disp/os-display-ack-configure (dnext d4 (disp/os-display-configure d4 b)) b 1)))
+         (d6 (dnext d5 (disp/os-display-commit-pixel d5 a 1 a 1 320 120 (fx* 4 320) 1 (vec 0 0 320 120)
+                                                     (solid-rgba-str 320 120 200 100 50 0) (fx* 4 (fx* 320 120)) 1000)))
+         (cjson "{\"v\":1,\"seq\":1,\"w\":320,\"h\":120,\"bg\":16843263,\"mh\":0,\"c\":[[\"r\",160,160,640,320,4278255615],[\"t\",320,320,192,4294967295,\"A0 \"]]}")
+         (d7 (dnext d6 (disp/os-display-commit-compact d6 b 6 1 1 cjson 1000)))
+         (sc (disp/os-display-scene d7))
+         (meta (paint/make-uipaintmeta (put (put (put (map) a "AlienFiles") b "AlienPic") c "Tab")
+                                       (put (put (put (map) a "*") b "*") c "!") a nil))
+         (st-n (disp/os-display-strip-normal "AlienFiles" "system" (idle-slots) (vec 3 1 a 2)))
+         (st-s (disp/os-display-strip-secure "Camera" "AlienOS Media" "system" "AlienPic" "system"
+                                             (list (disp/make-uistripslot t "camera" "AlienPic" 9 3)
+                                                   (disp/os-display-strip-idle-slot 1)
+                                                   (disp/os-display-strip-idle-slot 2))
+                                             (vec 3 1 a 2)))
+         (r-norm (paint/os-paint-compose-and-seal d7 sc meta st-n "12:00" (paint/os-paint-overlay-none)
+                                                  (paint/os-paint-rgba 16 20 28) 1 1))
+         (ov (paint/make-uioverlaypaint t 300 200 420 200 "Allow Camera?" "AlienPic requests camera" "Allow" "Deny"))
+         (r-sec (paint/os-paint-compose-and-seal d7 sc meta st-s "12:00" ov (paint/os-paint-rgba 16 20 28) 2 1))
+         ;; Grow window a without a new commit: resized window must draw opaque placeholder (never leaking bg).
+         (d7-grow (dnext d7 (disp/os-display-set-geometry d7 a 60 100 500 260)))
+         (sc-grow (disp/os-display-scene d7-grow))
+         (r-grow (paint/os-paint-compose-and-seal d7-grow sc-grow meta st-n "12:00" (paint/os-paint-overlay-none)
+                                                  (paint/os-paint-rgba 16 20 28) 3 1))
+         (dt (paint/os-paint-dirty-mark-rect (paint/os-paint-dirty-empty 1024 600) 250 10 20 20))
+         (dt-neg (paint/os-paint-dirty-mark-rect (paint/os-paint-dirty-empty 1024 600) -100 -50 40 20))
+         (ok t))
+    (if (or (res/err-p r-norm) (res/err-p r-sec) (res/err-p r-grow))
+      (chk nil "paint: compose-and-seal failed unexpectedly" ok)
+      (let* ((s1 (res/ok-val r-norm)) (fb1 (paint/uisealedframe-fb s1))
+             (ss (res/ok-val r-sec)) (fbs (paint/uisealedframe-fb ss))
+             (sg (res/ok-val r-grow)) (fbg (paint/uisealedframe-fb sg))
+             (bad-fb (paint/make-uiframebuffer (paint/uiframebuffer-w fb1) (paint/uiframebuffer-h fb1)
+                                               (tamper-u8 (paint/uiframebuffer-pixels fb1) 128)))
+             (trunc-fb (paint/make-uiframebuffer (paint/uiframebuffer-w fb1) (paint/uiframebuffer-h fb1)
+                                                 (paint/os-paint-strip-scratch (paint/uiframebuffer-w fb1) 40 st-n "12:00")))
+             (px-a (paint/os-paint-pixel-rgba fb1 260 150))
+             (px-a-dim (paint/os-paint-pixel-rgba fbs 260 150))
+             (px-b-rect (paint/os-paint-pixel-rgba fb1 460 120))
+             (px-c-bdr (paint/os-paint-pixel-rgba fb1 80 179))
+             (px-ov (paint/os-paint-pixel-rgba fbs 350 260))
+             (px-grow (paint/os-paint-pixel-rgba fbg 500 320))
+             (strip-bg (paint/os-paint-rgba 18 24 34)) (strip-fg (paint/os-paint-rgba 248 250 255))
+             (btn-bg (paint/os-paint-rgba 40 90 156)) (btn-fg (paint/os-paint-rgba 255 255 255))
+             (ok (chk (and (fx= px-a (paint/os-paint-rgba 200 100 50))
+                           (fx= (fxand px-a 255) 255)
+                           (fx= px-b-rect (paint/os-paint-rgba 255 0 255))
+                           (fx= px-c-bdr (paint/os-paint-rgba 214 146 42))
+                           (fx= px-grow (paint/os-paint-rgba 36 41 51))
+                           (member-i a (paint/uisealedframe-placeholders sg)))
+                      "paint: opaque alpha=0 blit, compact fill, SUB border, and post-resize opaque terminal placeholder" ok))
+             (utf8-s (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 195)))
+             (fb-utf8 (paint/make-uiframebuffer 1024 40 (paint/os-paint-strip-scratch 1024 40 st-n utf8-s)))
+             (ok (chk (and (glyph-matches-p fb1 16 12 65 btn-fg btn-bg 0 0)
+                           (glyph-matches-p fb1 48 3 75 strip-fg strip-bg 0 0)
+                           (glyph-matches-p fb1 88 3 32 strip-fg strip-bg 0 0)
+                           (glyph-matches-p fb1 1220 12 49 (paint/os-paint-rgba 210 220 236) strip-bg 0 0)
+                           (glyph-matches-p fb-utf8 964 12 63 (paint/os-paint-rgba 210 220 236) strip-bg 0 0))
+                      "paint: rendered strip glyphs ('A', 'K', ' ', '1', UTF-8 0xC3 -> '?') match font/os-ui-font-pixel bit-for-bit" ok))
+             (ok (chk (and (fx= px-a-dim (paint/os-paint-rgba (fxshr (fx* 200 90) 8)
+                                                              (fxshr (fx* 100 90) 8)
+                                                              (fxshr (fx* 50 90) 8)))
+                           (fx= px-ov (paint/os-paint-rgba 28 34 46)))
+                      "paint: 35% luminance dimming on layers 0..2 while secure overlay renders at full luminance" ok))
+             (ok (chk (and (paint/uisealedframe-strip-verified s1)
+                           (null (paint/uisealedframe-indicators s1))
+                           (equal (paint/uisealedframe-indicators ss) (list 9))
+                           (fx= (get (paint/uisealedframe-indicator-epochs ss) 9) 3)
+                           (paint/os-paint-strip-verify fb1 40 st-n "12:00")
+                           (not (paint/os-paint-strip-verify bad-fb 40 st-n "12:00"))
+                           (not (paint/os-paint-strip-verify trunc-fb 40 st-n "12:00"))
+                           (not (paint/os-paint-strip-verify fb1 40 st-s "12:00"))
+                           (fx= (paint/os-paint-fb-digest-fnv fb1) 1971321330202513)
+                           (not (fx= (paint/os-paint-fb-digest-fnv fb1) (paint/os-paint-fb-digest-fnv fbs))))
+                      "paint: strip-derived indicators/epochs, 1-byte tamper & truncated-FB rejection, pinned golden digest" ok))
+             (ok (chk (and (paint/os-paint-dirty-tile-p dt 0 0) (paint/os-paint-dirty-tile-p dt 1 0)
+                           (not (paint/os-paint-dirty-tile-p dt 2 0)) (fx= (paint/os-paint-dirty-count dt) 2)
+                           (fx= (paint/os-paint-dirty-count dt-neg) 0)
+                           (fx= (paint/os-paint-dirty-count (paint/os-paint-dirty-all 1024 600)) 12)
+                           ;; Overflow-safe dirty rect, off-screen negative fill-rect, invalid-FB tile, and narrow strip < 512 px.
+                           (fx= (paint/os-paint-dirty-count
+                                  (paint/os-paint-dirty-mark-rect (paint/os-paint-dirty-empty 1024 600) 10 10
+                                                                  1152921504606846970 1152921504606846970)) 12)
+                           (fx= (paint/os-paint-fb-digest-fnv
+                                  (paint/os-paint-render-launcher-tile fb1 -1152921504606846970 10 "Off" "" nil nil))
+                                (paint/os-paint-fb-digest-fnv fb1))
+                           (fx= (u8-vec-len (paint/uiframebuffer-pixels
+                                              (paint/os-paint-render-launcher-tile trunc-fb 10 10 "Bad" "" nil nil)))
+                                (u8-vec-len (paint/uiframebuffer-pixels trunc-fb)))
+                           (not (paint/os-paint-strip-verify (paint/os-paint-fb-new 320 240 0) 40 st-s "12:00"))
+                           (res/err-p (paint/os-paint-compose-and-seal d7
+                                        (disp/make-uiscene 320 240 40 nil (map) (map))
+                                        meta st-s "12:00" (paint/os-paint-overlay-none) 0 4 1))
+                           ;; P1 sub-fixes: blit-opaque! 4*sw*sh wrap guard (4*2^29*2^30 == 0 mod 2^61), CMD-PUSH-CLIP
+                           ;; overflow clamp, plus extreme-extent stroke-rect! and draw-text! safety.
+                           (let* ((sw-ov 536870912) (sh-ov 1073741824)
+                                  (f-ov (disp/make-uiframe (disp/FMT-PIXEL) 1 sw-ov sh-ov 1 0 nil nil "" (vec)))
+                                  (d-ov (disp/make-uidisplay 640 240 40 1 2 2 (map) (map) (map) (map)
+                                                             (put (map) 1 f-ov) (map) (map) (map)))
+                                  (sc-ov (disp/make-uiscene 640 240 40 (list (disp/make-uipaint 1 0 40 640 200 nil))
+                                                            (put (map) 1 1)
+                                                            (put (map) 1 (vec 0 3 0 40 sw-ov sh-ov (ui/KIND-WINDOW) 3 (ui/LAYER-APP)))))
+                                  (r-ov (paint/os-paint-compose-and-seal d-ov sc-ov meta st-n "12:00"
+                                                                         (paint/os-paint-overlay-none)
+                                                                         (paint/os-paint-rgba 16 20 28) 5 1))
+                                  (cmds-ov (list (disp/make-uidrawcmd (disp/CMD-PUSH-CLIP) 10 10 1152921504606846975
+                                                                      1152921504606846975 0 0 "")
+                                                 (disp/make-uidrawcmd (disp/CMD-FILL-RECT) 20 20 40 40 0
+                                                                      (paint/os-paint-rgba 255 0 255) "")
+                                                 (disp/make-uidrawcmd (disp/CMD-STROKE-RECT) 10 10 1152921504606846970
+                                                                      1152921504606846970 2 (paint/os-paint-rgba 0 255 255) "")
+                                                 (disp/make-uidrawcmd (disp/CMD-DRAW-TEXT) 1152921504606846970 20 0 0 0
+                                                                      (paint/os-paint-rgba 255 255 255) "AB")
+                                                 (disp/make-uidrawcmd (disp/CMD-DRAW-TEXT) -1152921504606846976 20 0 0 0
+                                                                      (paint/os-paint-rgba 255 255 255) "CD")
+                                                 (disp/make-uidrawcmd (disp/CMD-POP-CLIP) 0 0 0 0 0 0 "")))
+                                  (f-cm (disp/make-uiframe (disp/FMT-COMPACT) 1 200 120 1 (paint/os-paint-rgba 16 20 28)
+                                                           nil cmds-ov "" (vec)))
+                                  (d-cm (disp/make-uidisplay 640 240 40 1 2 2 (map) (map) (map) (map)
+                                                             (put (map) 1 f-cm) (map) (map) (map)))
+                                  (sc-cm (disp/make-uiscene 640 240 40 (list (disp/make-uipaint 1 60 80 200 120 nil))
+                                                            (put (map) 1 1)
+                                                            (put (map) 1 (vec 0 3 60 80 200 120 (ui/KIND-WINDOW) 3 (ui/LAYER-APP)))))
+                                  (r-cm (paint/os-paint-compose-and-seal d-cm sc-cm meta st-n "12:00"
+                                                                         (paint/os-paint-overlay-none)
+                                                                         (paint/os-paint-rgba 16 20 28) 6 1)))
+                             (and (res/ok-p r-ov)
+                                  (res/ok-p r-cm)
+                                  (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val r-cm)) 90 110)
+                                       (paint/os-paint-rgba 255 0 255)))))
+                      "paint: 256x256 dirty tiles, overflow-safe fill/dirty/blit/clip/stroke/text, invalid-FB & narrow-strip guards" ok)))
+        (and ok (test-disp-paint-font-parity))))))
+
+;; Reconstruct an 8-bit glyph row mask from framebuffer pixels at (gx, gy + r), returning -1 on unexpected RGBA.
+(def- fb-glyph-row-mask ((fb paint/UiFramebuffer) (gx i64) (gy i64) (r i64) (fg i64) (bg i64)
+                         (c i64) (acc i64)) -> i64
+  (if (fx>= c 8)
+    acc
+    (let ((px (paint/os-paint-pixel-rgba fb (fx+ gx c) (fx+ gy r))))
+      (cond
+        ((fx= px fg) (fb-glyph-row-mask fb gx gy r fg bg (fx+ c 1) (fxor acc (fxshl 1 (fx- 7 c)))))
+        ((fx= px bg) (fb-glyph-row-mask fb gx gy r fg bg (fx+ c 1) acc))
+        (t -1)))))
+
+;; Verify all 16 rendered rows of byte b at (gx, gy) match font/os-ui-font-row bit-for-bit.
+(def- glyph-rows-match-p ((fb paint/UiFramebuffer) (gx i64) (gy i64) (b i64) (fg i64) (bg i64) (r i64)) -> bool
+  (or (fx>= r 16)
+      (and (fx= (fb-glyph-row-mask fb gx gy r fg bg 0 0) (font/os-ui-font-row b r))
+           (glyph-rows-match-p fb gx gy b fg bg (fx+ r 1)))))
+
+;; Build a string containing every byte in [lo, hi] inclusive.
+(def- byte-range-str ((lo i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx> lo hi)
+    (strbuf-to-str sb)
+    (byte-range-str (fx+ lo 1) hi (strbuf-push-byte! sb lo))))
+
+;; Build a string containing the raw byte values in bs.
+(def- byte-list-str ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (byte-list-str (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Verify all printable ASCII bytes [b, 126] rendered at (x0 + (b - 32) * 8, gy) match font/os-ui-font-row.
+(def- ascii-rows-match-p ((fb paint/UiFramebuffer) (x0 i64) (gy i64) (b i64) (fg i64) (bg i64)) -> bool
+  (or (fx> b 126)
+      (and (glyph-rows-match-p fb (fx+ x0 (fx* (fx- b 32) 8)) gy b fg bg 0)
+           (ascii-rows-match-p fb x0 gy (fx+ b 1) fg bg))))
+
+;; Verify each byte in bs rendered sequentially at (x0 + idx * 8, gy) matches font/os-ui-font-row.
+(def- repl-rows-match-p ((fb paint/UiFramebuffer) (x0 i64) (gy i64) (bs (list i64)) (idx i64)
+                         (fg i64) (bg i64)) -> bool
+  (or (null bs)
+      (and (glyph-rows-match-p fb (fx+ x0 (fx* idx 8)) gy (car bs) fg bg 0)
+           (repl-rows-match-p fb x0 gy (cdr bs) (fx+ idx 1) fg bg))))
+
+;; True when flipping one byte at every offset in offs causes os-paint-strip-verify to return nil.
+(def- tamper-all-caught-p ((ref u8-vec) (st disp/UiStrip) (offs (list i64))) -> bool
+  (or (null offs)
+      (let* ((o (car offs)) (bad (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))))
+        (and (not (paint/os-paint-strip-verify (paint/make-uiframebuffer 1280 40 bad) 40 st "12:00"))
+             (tamper-all-caught-p ref st (cdr offs))))))
+
+;; True when flipping 1 byte at every prime-stride offset o, o+step, ... < n trips os-paint-strip-verify.
+(def- tamper-stride-caught-p ((ref u8-vec) (st disp/UiStrip) (o i64) (step i64) (n i64)) -> bool
+  (or (fx>= o n)
+      (and (not (paint/os-paint-strip-verify
+                  (paint/make-uiframebuffer 1280 40 (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))) 40 st "12:00"))
+           (tamper-stride-caught-p ref st (fx+ o step) step n))))
+
+;; True when every pixel in [x0, x1) at row y of fb has alpha = 255.
+(def- row-opaque-p ((fb paint/UiFramebuffer) (x0 i64) (x1 i64) (y i64)) -> bool
+  (or (fx>= x0 x1)
+      (and (fx= (fxand (paint/os-paint-pixel-rgba fb x0 y) 255) 255) (row-opaque-p fb (fx+ x0 1) x1 y))))
+
+;; Exhaustive row-by-row parity check comparing os-paint-strip-scratch and os-paint-strip-verify (glyph-bits-tbl,
+;; all 95 printable ASCII bytes 32..126, non-ASCII/control replacement bytes 0, 10, 31, 127, 128, 255, the 'A'
+;; badge bitmap, and clipped tail glyphs) directly against lib/os_ui_font.aln (font/os-ui-font-row).
+(def- test-disp-paint-font-parity () -> bool !io
+  (let* ((ascii (byte-range-str 32 126 (strbuf-new 95)))
+         (repl-bs (list 0 10 31 127 128 255)) (repl-s (byte-list-str repl-bs (strbuf-new 6)))
+         (st (disp/make-uistrip nil ascii repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
+         (fb (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st "12:00")))
+         (st-clip (disp/make-uistrip nil (cat ascii "!") repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
+         (fb-clip (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st-clip "12:00:AB")))
+         (st-b (disp/os-display-strip-normal "AlienPic" "app"
+                 (list (disp/os-display-strip-slot 0 "AlienPic") (disp/os-display-strip-idle-slot 1)
+                       (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-idle-slot 3))
+                 (vec 6 1 1 2)))
+         (ref-b (paint/os-paint-strip-scratch 1280 40 st-b "12:00"))
+         (fb-b (paint/make-uiframebuffer 1280 40 ref-b))
+         (strip-bg (paint/os-paint-rgba 18 24 34)) (r1-fg (paint/os-paint-rgba 248 250 255))
+         (r2-fg (paint/os-paint-rgba 164 196 238)) (btn-bg (paint/os-paint-rgba 40 90 156))
+         (btn-fg (paint/os-paint-rgba 255 255 255))
+         (ok t)
+         (ok (chk (ascii-rows-match-p fb 48 3 32 r1-fg strip-bg)
+                  "paint font parity: all 95 printable ASCII bytes 32..126 match font/os-ui-font-row row-by-row" ok))
+         (ok (chk (repl-rows-match-p fb 48 21 repl-bs 0 r2-fg strip-bg)
+                  "paint font parity: replacement bytes (0, 10, 31, 127, 128, 255) match font/os-ui-font-row row-by-row" ok))
+         (ok (chk (glyph-rows-match-p fb 16 12 65 btn-fg btn-bg 0)
+                  "paint font parity: Alien button 'A' badge bitmap matches font/os-ui-font-row row-by-row" ok))
+         (ok (chk (and (paint/os-paint-strip-verify fb 40 st "12:00")
+                       (paint/os-paint-strip-verify fb-clip 40 st-clip "12:00:AB")
+                       (paint/os-paint-strip-verify fb-b 40 st-b "12:00")
+                       (fx= (paint/os-paint-fb-digest-fnv fb-b) 4076434148887725)
+                       (tamper-all-caught-p ref-b st-b
+                         (list 0 5121 10340 61508 97480 143428 189640 194560 204799))
+                       (tamper-stride-caught-p ref-b st-b 0 101 204800))
+                  "paint font parity: strip verify catches dense prime-stride tamper & matches FNV-1a 4076434148887725" ok))
+         (ok (chk (let* ((zfb (paint/make-uiframebuffer 200 200 (u8-vec-make 160000 0)))
+                         (tfb (paint/os-paint-render-launcher-tile zfb 10 10 "App" "" nil t))
+                         (tfb3 (paint/os-paint-render-launcher-tile zfb 197 10 "A" "" nil nil))
+                         (tfb2 (paint/os-paint-render-launcher-tile zfb 198 10 "A" "" nil nil))
+                         (tfb1 (paint/os-paint-render-launcher-tile zfb 199 10 "A" "" nil nil)))
+                    (and (row-opaque-p tfb 10 122 11) (row-opaque-p tfb 18 114 20) (row-opaque-p tfb 58 74 118)
+                         (row-opaque-p tfb3 197 200 11) (row-opaque-p tfb2 198 200 11) (row-opaque-p tfb1 199 200 11)))
+                  "paint: launcher tile on zero-init buffer writes alpha=255 on all even/odd & short-span pixels" ok)))
+    ok))
+
+;; True when x is in xs.
+(def- member-i ((x i64) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; INPUT: ties, wheel/strip/dead grabs, live-secure, unmatched KEY-UP, quiet/Root 11, IME, grants, SAK
+;; ---------------------------------------------------------------------------
+
+;; Pointer tie rejection, wheel during grab, negative-y not strip, live-secure, dead-grab cancel, lock-bootstrap.
+(def- test-input-edge-cases () -> bool !io
+  (let* ((ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (win d1 5 8 500 100)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (rc (disp/os-display-create-sub d2 a 100 1 (ui/KIND-SUB) 3 8 120 120 80 80)) (d2c (dmade d2 rc)) (c (dsid rc))
+         (bs (put (put (map) a 7) b 7)) (ms (put (put (map) a 7) b 7))
+         (r (ring1 d2c bs nil nil))
+         (lv (inp/make-uiliveinput (live-eps d2c (map-keys (disp/uidisplay-surfaces d2c)) (map)) ms))
+         ;; Press on child SUB c (falls back to parent a, so grab-sid=a, grab-hit-sid=c).
+         (down-c (pev 2 150 150 1500000 0))
+         (gr (inp/os-input-grab-after nil lv down-c (route r d2c ms nil down-c 1)))
+         ;; Drag onto a outside c while c becomes placeholder -> grab MUST die; dragging over unrelated placeholder b stays alive.
+         (r-ph-c (ring1 d2c bs (list c) nil))
+         (r-ph-b (ring1 d2c bs (list b) nil))
+         (wheel-b (inp/make-uievent (inp/EV-WHEEL) 1600000 1 550 150 0 0 0 ""))
+         (strip-dn (pev 2 150 20 1600000 1))
+         (neg-mv (pev 1 150 -10 1600000 0))
+         (d2-moved (dnext d2c (disp/os-display-raise d2c a)))
+         (dead-r (route r d2-moved ms gr (pev 1 150 150 1600000 0) 1))
+         ;; EV-R draw-cut ambiguity (b moved over a in drawn scene) & rejected-draw suppression (Codex #1).
+         (d-cover (dnext d2c (disp/os-display-set-geometry d2c b 100 100 400 300)))
+         (ing-amb (res/ok-val (inp/os-input-ingress-submit-draw (inp/os-input-ingress-new) 1 1450000 (disp/os-display-scene d-cover))))
+         (ing-rej (res/ok-val (inp/os-input-ingress-report-ex ing-amb 1 nil)))
+         (f (inp/os-input-focus-move (inp/os-input-focus-new) 3 1 a))
+         (rf (ring-focus d2c (vec 3 1 a 2) nil))
+         (k1 (inp/os-input-keys-after (inp/os-input-keys-new) (kev 6 65 1500000) (inp/make-uiroute 2 a 0 0 0 0)))
+         (k-fc (inp/os-input-keys-on-focus-change k1 a))
+         (fb (inp/os-input-focus-move f 5 1 b))
+         (rfb (ring-focus d2c (vec 5 1 b 3) nil))
+         (ok t)
+         (ok (chk (and (equal (rt (route r d2c ms nil (pev 1 150 150 1000000 0) 1)) (list 0 0 0 0))
+                       (fx= (inp/uiroute-target (route r d2c ms gr wheel-b 1)) b)
+                       (fx= (inp/uiroute-route (route r d2c ms gr strip-dn 1)) 1)
+                       (null (inp/os-input-grab-after gr lv strip-dn (route r d2c ms gr strip-dn 1)))
+                       (fx= (inp/uiroute-route (route r d2c ms nil neg-mv 1)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-pointer-ex r lv nil (pev 2 150 150 1500000 0) 1 t 1)) 1)
+                       (fx= (inp/uiroute-route (inp/os-input-route-pointer-ex r lv nil (pev 2 150 150 1500000 0) 1 nil 2)) 0)
+                       (fx= (inp/uiroute-route (route r d2c ms nil (pev 3 150 150 1500000 0) 1)) 0)
+                       (fx= (inp/uiroute-route dead-r) 0)
+                       (null (inp/os-input-grab-after gr lv (pev 1 150 150 1600000 0) dead-r))
+                       (not (null (inp/os-input-grab-dead-cancel gr (pev 1 150 150 1600000 0) dead-r)))
+                       (fx= (inp/uiroute-route (route r-ph-c d2c ms gr (pev 1 250 250 1600000 0) 1)) 0)
+                       (not (null (inp/os-input-grab-on-present gr (let ((sn (disp/os-display-ring-latest r-ph-c)))
+                                                                     (if (null sn) (snap 1 1 nil) sn)))))
+                       (fx= (inp/uiroute-route (route r-ph-b d2c ms gr (pev 1 550 150 1600000 0) 1)) 2)
+                       (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-amb r lv nil (pev 2 150 150 1500000 0) 1 nil 1)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-rej r lv nil (pev 2 150 150 1500000 0) 1 nil 1)) 0)
+                       ;; I3 part 1: EV-R draw-cut re-arms tiles sharing a snapshot placeholder (c at 120,120 shares tile (1,1)
+                       ;; with a at 110,110, while a at 350,350 stays stable) and drops secure-mode exit ambiguity (sup=t -> live-secure=nil).
+                       (let ((ing-same (res/ok-val (inp/os-input-ingress-submit-draw (inp/os-input-ingress-new) 1 1450000
+                                                                                     (disp/os-display-scene d2c))))
+                             (r-sup (ring1 d2c bs nil t)))
+                         (and (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-same r-ph-c lv nil (pev 2 110 110 1500000 0) 1 nil 1)) 0)
+                              (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-same r-ph-c lv nil (pev 2 350 350 1500000 0) 1 nil 1)) 2)
+                              (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-same r-sup lv nil (pev 2 150 150 1500000 0) 1 nil 1)) 0)
+                              (fx= (inp/uiroute-route (inp/os-input-route-pointer-evr ing-same r-sup lv nil (pev 2 150 150 1500000 0) 1 t 1)) 1)))
+                       (fx= (inp/uiroute-decor-sid (route r d2c ms nil (pev 2 150 80 1500000 0) 1)) a))
+                  "input: press-chain placeholder retirement (not unrelated cursor placeholder), EV-R draw-cut ambiguity & rejected-draw drop" ok))
+         (ok (chk (and (fx= (inp/uiroute-route (inp/os-input-route-key rfb lv fb k-fc (kev 7 65 1600000) 1 t 1600000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-key rfb lv fb k-fc (kev 6 65 1600000) 1 t 1600000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-key rf lv f (inp/os-input-keys-new) (pev 2 150 150 1500000 0) 1 t 1500000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-route-pointer-ex r lv nil (kev 6 65 1500000) 1 nil 1)) 0)
+                       (res/err-p (inp/os-input-ingress-submit-draw (inp/os-input-ingress-new) 1 -5 nil))
+                       (fx= (inp/uiroute-route (inp/os-input-route-key-ex rf lv f (inp/os-input-keys-new)
+                                                                          (kev 6 65 1500000) 0 1 0 t t 1500000)) 1)
+                       (fx= (inp/uiroute-route (inp/os-input-route-key-ex rf lv f (inp/os-input-keys-new)
+                                                                          (kev 6 65 1500000) 0 1 1 t t 1500000)) 0))
+                  "input: held key after focus change suppressed; cross-class events dropped; negative draw-t rejected; lock-bootstrap" ok)))
+    ok))
+
+;; Quiet clocks (incl. secondary-button-within-hold, held-across-press, strict boundary tie), pointer/button-bound
+;; UiEntry, Root 11, Root 9, IME (unknown keys check), scene-verified launch grants & full-chord SAK swallowing.
+(def- test-input-activation-sak () -> bool !io
+  (let* ((ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (win d1 6 8 550 100)) (d2 (dmade d1 rb)) (b (dsid rb))
+         (r (ring1 d2 (put (put (map) a 15) b 15) nil nil))
+         (lv (inp/make-uiliveinput (live-eps d2 (map-keys (disp/uidisplay-surfaces d2)) (map)) (put (put (map) a 15) b 15)))
+         (q0 (inp/os-input-quiet-new))
+         (q-k (inp/os-input-quiet-observe (inp/os-input-quiet-observe q0 (kev 6 65 500000) 1) (kev 7 65 600000) 1))
+         (q-tie (inp/os-input-quiet-observe (inp/os-input-quiet-observe q0 (kev 6 65 500000) 1) (kev 7 65 1000000) 1))
+         (q-unauth (inp/os-input-quiet-observe q-k (kev 6 66 1350000) 0))
+         (q-loss (inp/os-input-quiet-observe q-k (kev 14 0 1200000) 1))
+         (e0 (inp/os-input-entry-new 1 1 1))
+         (e1 (inp/os-input-entry-observe e0 (pev 1 10 10 1400000 0) 2 nil 1400000 1 1 q-unauth))
+         (e2 (inp/os-input-entry-observe e1 (pev 1 50 50 1405000 0) 3 t 1400000 1 1 q-unauth))
+         (e3 (inp/os-input-entry-observe e2 (pev 2 50 50 1410000 0) 4 t 1400000 1 1 q-unauth))
+         (q-dn (inp/os-input-quiet-observe q-unauth (pev 2 50 50 1410000 0) 1))
+         (e4 (inp/os-input-entry-observe e3 (pev 3 50 50 1420000 0) 5 t 1400000 1 1 q-dn))
+         ;; H1 regression 1: secondary button pressed & released during primary hold -> MUST REJECT.
+         (q-mid (inp/os-input-quiet-observe (inp/os-input-quiet-observe q-dn (pev 2 50 50 1415000 2) 1) (pev 3 50 50 1418000 2) 1))
+         ;; Codex #3 regression: equal-timestamp competing button down+up at exact press time 1410000 -> MUST REJECT.
+         (q-eqt (inp/os-input-quiet-observe (inp/os-input-quiet-observe q-dn (pev 2 50 50 1410000 2) 1) (pev 3 50 50 1410000 2) 1))
+         ;; H1 regression 2: secondary button held across presentation & press, lifted during hold -> MUST REJECT.
+         (q-h2 (inp/os-input-quiet-observe q0 (pev 2 10 10 100000 2) 1))
+         (e3-h2 (inp/os-input-entry-observe e2 (pev 2 50 50 1410000 0) 4 t 1400000 1 1 q-h2))
+         (q-h2-up (inp/os-input-quiet-observe (inp/os-input-quiet-observe q-h2 (pev 2 50 50 1410000 0) 1) (pev 3 50 50 1415000 2) 1))
+         (e4-h2 (inp/os-input-entry-observe e3-h2 (pev 3 50 50 1420000 0) 5 t 1400000 1 1 q-h2-up))
+         ;; Cross-pointer spoof & outside-release stale press-us check (Neon #3).
+         (e-p2 (inp/os-input-entry-observe e1 (inp/make-uievent 1 1405000 2 50 50 0 0 0 "") 3 t 1400000 1 1 q-unauth))
+         (e-out (inp/os-input-entry-observe e3 (pev 3 10 10 1415000 0) 5 nil 1400000 1 1 q-dn))
+         (f (inp/os-input-focus-move (inp/os-input-focus-new) 3 1 a))
+         (rf (ring-focus d2 (vec 3 1 a 2) nil))
+         (ime1 (inp/os-input-ime-start rf lv f (inp/os-input-keys-new) (kev 16 0 1500000) 42 1 1 nil t 1500000))
+         (ime-unk (inp/os-input-ime-start rf lv f (inp/make-uikeys (map) t) (kev 16 0 1500000) 43 1 1 nil t 1500000))
+         (ag1 (inp/os-input-act-gen-observe (inp/os-input-act-gen-new) (pev 3 50 50 1500000 0) 1))
+         (lg (inp/os-input-launch-grant-mint 7 3 1 1500000 10 ag1 1))
+         (ag2 (inp/os-input-act-gen-observe ag1 (kev 6 65 1600000) 1))
+         ;; Full-chord SAK swallow including re-press of chord key while another chord key is still held.
+         (sak1 (inp/os-input-sak-swallow-start (inp/os-input-sak-new) (list 17 18 (inp/KEY-BACKQUOTE))))
+         (sak-re (inp/os-input-sak-after (inp/os-input-sak-after sak1 (kev 7 (inp/KEY-BACKQUOTE) 2))
+                                         (kev 6 (inp/KEY-BACKQUOTE) 3)))
+         (sak2 (inp/os-input-sak-after (inp/os-input-sak-after (inp/os-input-sak-after sak1 (kev 7 17 1))
+                                                               (kev 7 18 2))
+                                       (kev 7 (inp/KEY-BACKQUOTE) 3)))
+         (ok t)
+         (ok (chk (and (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1400000) 5 1400000 q-unauth e0 t 1)
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1400000) 5 1400000 q-tie e0 t 1))
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1399999) 5 1399999 q-unauth e0 t 1))
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1400000) 5 1400000 q-loss e0 t 1))
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1400000) 5 1400000 q-unauth e0 t 0))
+                       (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (pev 3 50 50 1420000 0) 5 1420000 q-dn e4 nil 1)
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (pev 3 50 50 1420000 0) 5 1420000 q-mid e4 nil 1))
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (pev 3 50 50 1420000 0) 5 1420000 q-eqt e4 nil 1))
+                       (not (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (pev 3 50 50 1420000 0) 5 1420000 q-h2-up e4-h2 nil 1))
+                       (fx= (inp/uientry-entered-us e-p2) 0)
+                       (fx= (inp/uientry-press-us e-out) 0))
+                  "Root 11: boundary tie rejected, secondary button during/across hold rejected, cross-pointer & outside-up cleared" ok))
+         (ok (chk (and (inp/os-input-focus-allowed r (inp/FOCUS-ORIGIN-SELF) nil t t a 3 3 t t nil nil)
+                       (not (inp/os-input-focus-allowed r (inp/FOCUS-ORIGIN-SELF) nil t t a 3 5 t t nil nil))
+                       (not (inp/os-input-focus-allowed r (inp/FOCUS-ORIGIN-SELF) t t t a 3 3 t t nil nil))
+                       (inp/os-input-focus-allowed r (inp/FOCUS-ORIGIN-DISPLAY) t t t a 3 0 nil nil nil nil))
+                  "Root 9: self-focus requires owner + focus + gesture; secure mode allows DISPLAY origin only" ok))
+         (ok (chk (and (inp/uiime-active ime1) (not (inp/uiime-active ime-unk))
+                       (not (inp/uiime-active (inp/os-input-ime-start rf lv f (inp/os-input-keys-new) (pev 1 50 50 1500000 0) 44 1 1 nil t 1500000)))
+                       (fx= (inp/uiroute-target (inp/os-input-ime-route-text ime1 rf lv f 1 42 (inp/make-uievent 8 1510000 0 0 0 0 0 0 "abc") 1 nil t 1510000)) a)
+                       (fx= (inp/uiroute-route (inp/os-input-ime-route-text ime1 rf lv f 1 42 (inp/make-uievent 8 1510000 0 0 0 0 0 0 "abc") 0 nil t 1510000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-ime-route-text ime1 rf lv f 1 0 (inp/make-uievent 8 1510000 0 0 0 0 0 0 "paste") 1 nil t 1510000)) 0)
+                       (fx= (inp/uiroute-route (inp/os-input-ime-route-text ime1 rf lv (inp/os-input-focus-move f 3 1 a) 1 42
+                                                                            (inp/make-uievent 8 1510000 0 0 0 0 0 0 "x") 1 nil t 1510000)) 0)
+                       (not (inp/uiime-active (inp/os-input-ime-end ime1 42))))
+                  "IME: requires COMP-START, refuses unknown keys, checks dev-auth & lag, drops unattributed/post-focus-change text" ok))
+         (ok (chk (let* ((q-mb (inp/os-input-quiet-observe (inp/os-input-quiet-observe q0 (pev 2 10 10 500000 1) 1)
+                                                           (pev 2 10 10 500001 2) 1))
+                         (q-ret (inp/os-input-quiet-observe q-mb (inp/make-uievent (inp/EV-PTR-RETIRE) 600000 1 0 0 -1 0 0 "") 1))
+                         (r-sup (ring1 d2 (put (put (map) a 15) b 15) nil t))
+                         (r-ph-a (ring1 d2 (put (put (map) a 15) b 15) (list a) nil))
+                         (rc-sub (disp/os-display-create-sub d2 b 3 1 (ui/KIND-SUB) 3 8 560 120 200 150))
+                         (d2s (dmade d2 rc-sub)) (sub-a (dsid rc-sub))
+                         (r-sub (ring1 d2s (put (put (put (map) a 15) b 15) sub-a 15) nil nil)))
+                    (and (fx= (map-len (inp/uiquiet-contacts-held q-ret)) 0)
+                         (inp/os-input-activation-ok t 1000000 1 400000 1 1 1 1 t t (kev 6 13 1400000) 5 1400000 q-ret e0 t 1)
+                         (not (inp/os-input-focus-allowed r-sup (inp/FOCUS-ORIGIN-SELF) nil t t a 3 3 t t nil nil))
+                         (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r 7 3 1 1 ag1 a nil t t 2000000))
+                         (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r-ph-a 7 3 1 1 ag1 a nil t t 2000000))
+                         (not (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r-sub 7 3 1 1 ag1 sub-a nil t t 2000000)))
+                         (not (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r 7 3 1 1 ag1 b nil t t 2000000)))
+                         (not (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r 7 3 1 1 ag2 a nil t t 2000000)))
+                         (not (inp/uigrantoutcome-focus (inp/os-input-launch-grant-consume lg r 7 3 1 1 ag1 a nil t t 7000000)))))
+                  "quiet/launch grant: PTR-RETIRE clears all buttons, suppressed snapshot blocks self-focus, grant requires a WINDOW (an uncommitted placeholder window still focuses)" ok))
+         (ok (chk (and (inp/os-input-is-sak-p (inp/make-uievent 6 1 0 0 0 0 (inp/KEY-SAK-DEDICATED) 0 "") 1 40 nil)
+                       (inp/os-input-is-sak-p (inp/make-uievent 6 1 0 0 0 0 (inp/KEY-BACKQUOTE) 3 "") 1 40 nil)
+                       (inp/os-input-is-sak-p (pev 3 10 20 1 0) 1 40 t)
+                       (not (inp/os-input-is-sak-p (pev 3 10 20 1 0) 1 40 nil))
+                       (not (inp/os-input-is-sak-p (inp/make-uievent 6 1 0 0 0 0 (inp/KEY-SAK-DEDICATED) 0 "") 0 40 nil))
+                       (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKED) 1) (inp/SAK-OPEN-MENU))
+                       (fx= (inp/os-input-sak-action (inp/SESSION-LOCKED) 1) (inp/SAK-SHOW-LOCK))
+                       (fx= (inp/os-input-sak-action (inp/SESSION-NEVER-UNLOCKED) 1) (inp/SAK-SHOW-LOCK))
+                       (fx= (inp/os-input-sak-action (inp/SESSION-LOCKING) 1) (inp/SAK-NONE))
+                       (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKING-DISPLAY) 1) (inp/SAK-NONE))
+                       (inp/os-input-sak-swallowed-p sak-re (kev 6 (inp/KEY-BACKQUOTE) 4))
+                       (inp/os-input-sak-swallowed-p sak1 (inp/make-uievent 8 2 0 0 0 0 0 0 "`"))
+                       (not (inp/os-input-sak-swallowed-p sak2 (kev 6 65 4))))
+                  "SAK: dedicated key, chord, clicked Alien button (not drag-in), 5 states, re-press chord swallowing" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; WM and SHELL: os_wm and os_shell (Sections 9.1-9.3, 11.2 SHELL)
+;; ---------------------------------------------------------------------------
+
+;; Window manager: cascade, occluded title-bar rejection, drag pointer-binding & saved-geom retention,
+;; non-bumping restack-below-focused, non-oracle resize-only app-geometry-req & Inspector refusal.
+(def- test-wm () -> bool !io
+  (let* ((w0 (wm/os-wm-new 56))
+         (c0 (wm/os-wm-cascade-pos w0 (d0) 320 120))
+         (ax (vec-ref c0 0)) (ay (vec-ref c0 1))
+         (ra (disp/os-display-create-window (d0) 3 1 8 ax ay 320 120)) (d1 (dmade (d0) ra)) (a (dsid ra))
+         (rb (disp/os-display-create-window d1 6 1 8 420 120 320 120)) (d2 (dmade d1 rb)) (b (dsid rb))
+         ;; Window c occludes a's title bar completely.
+         (rc (disp/os-display-create-window d2 6 1 8 ax ay 320 120)) (d2-occ (dmade d2 rc))
+         (sc-occ (disp/os-display-scene d2-occ))
+         (ex-occ (disp/os-display-expose (disp/os-display-scene (d0)) sc-occ (map) 1000000 nil))
+         (sc (disp/os-display-scene d2))
+         (ex (disp/os-display-expose (disp/os-display-scene (d0)) sc (map) 1000000 nil))
+         (r-early (wm/os-wm-titlebar-click w0 d2 sc ex a (fx- (fx+ ax 320) 44) (fx- ay 14) 1399999))
+         (r-occ (wm/os-wm-titlebar-click w0 d2-occ sc-occ ex-occ a (fx- (fx+ ax 320) 44) (fx- ay 14) 1400000))
+         (r-max (wm/os-wm-titlebar-click w0 d2 sc ex a (fx- (fx+ ax 320) 44) (fx- ay 14) 1400000))
+         (w1 (if (res/ok-p r-max) (wm/uiwmstep-wm (res/ok-val r-max)) w0))
+         (d3 (if (res/ok-p r-max) (wm/uiwmstep-display (res/ok-val r-max)) d2))
+         ;; Codex #10 regression: no-motion drag-move on maximized window preserves saved-geom and geom_ep.
+         (sc3 (disp/os-display-scene d3))
+         (ex3 (disp/os-display-expose (disp/os-display-scene (d0)) sc3 (map) 1000000 nil))
+         (r-mdr (wm/os-wm-drag-begin w1 d3 sc3 ex3 a (wm/WM-DRAG-MOVE) 1 20 54 1400000))
+         (d3-dr (if (res/ok-p r-mdr) (wm/uiwmstep-display (res/ok-val r-mdr)) d3))
+         (ep3-dr (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d3-dr a))))
+         (r-noop (if (res/ok-p r-mdr)
+                   (wm/os-wm-drag-move (wm/uiwmstep-wm (res/ok-val r-mdr)) d3-dr 1 20 54)
+                   r-mdr))
+         (r-unmax (wm/os-wm-toggle-maximize w1 d3 a))
+         (w2 (if (res/ok-p r-unmax) (wm/uiwmstep-wm (res/ok-val r-unmax)) w1))
+         (d4 (if (res/ok-p r-unmax) (wm/uiwmstep-display (res/ok-val r-unmax)) d3))
+         (sc4 (disp/os-display-scene d4))
+         (ex4 (disp/os-display-expose (disp/os-display-scene (d0)) sc4 (map) 1000000 nil))
+         (r-close (wm/os-wm-request-close w2 d4 a))
+         (r-min (wm/os-wm-minimize (if (res/ok-p r-close) (wm/uiwmstep-wm (res/ok-val r-close)) w2) d4 a))
+         (r-drag (wm/os-wm-drag-begin w2 d4 sc4 ex4 a (wm/WM-DRAG-MOVE) 1 (fx+ ax 20) (fx- ay 14) 1400000))
+         (r-mv-bad (if (res/ok-p r-drag)
+                     (wm/os-wm-drag-move (wm/uiwmstep-wm (res/ok-val r-drag)) (wm/uiwmstep-display (res/ok-val r-drag))
+                                         2 (fx+ ax 60) (fx- ay 4))
+                     r-drag))
+         (r-mv (if (res/ok-p r-drag)
+                 (wm/os-wm-drag-move (wm/uiwmstep-wm (res/ok-val r-drag)) (wm/uiwmstep-display (res/ok-val r-drag))
+                                     1 (fx+ ax 60) (fx- ay 4))
+                 r-drag))
+         (fb-step (res/ok-val (wm/os-wm-focus-window w2 d4 b nil)))
+         (wb (wm/uiwmstep-wm fb-step)) (db (wm/uiwmstep-display fb-step))
+         (b-ep0 (disp/surface-geom-ep (res/ok-val (disp/os-display-surface db b))))
+         (r-below (wm/os-wm-restack-below-focused wb db a))
+         (r-cross (wm/os-wm-app-geometry-req w2 d4 6 t a 400 200))
+         (r-unk (wm/os-wm-app-geometry-req w2 d4 6 t 999 400 200))
+         (r-insp (wm/os-wm-app-geometry-req w2 d4 11 t a 400 200))
+         (r-noright (wm/os-wm-app-geometry-req w2 d4 3 nil a 400 200))
+         (r-self (wm/os-wm-app-geometry-req w2 d4 3 t a 400 200))
+         (r-cyc (wm/os-wm-cycle-next wb db))
+         (ok t)
+         (ok (chk (and (fx>= ay (fx+ 40 (disp/UI-TITLE-H)))
+                       (equal (code-of r-early) "ERR_STATE") (equal (code-of r-occ) "ERR_STATE")
+                       (res/ok-p r-max) (wm/os-wm-maximized-p w1 a)
+                       (res/ok-p r-noop) (wm/os-wm-maximized-p (wm/uiwmstep-wm (res/ok-val r-noop)) a)
+                       (fx= (disp/surface-geom-ep (res/ok-val (disp/os-display-surface (wm/uiwmstep-display (res/ok-val r-noop)) a))) ep3-dr)
+                       (equal (wm/uiwmstep-exempt (res/ok-val r-max)) (list a))
+                       (res/ok-p r-unmax) (not (wm/os-wm-maximized-p w2 a))
+                       (fx= (disp/surface-w (res/ok-val (disp/os-display-surface d4 a))) 320))
+                  "wm: cascade, exposure & topmost-occlusion gate on title bar, maximize/restore round-trip" ok))
+         (ok (chk (and (res/ok-p r-close) (equal (wm/uiwm-pending-closes (wm/uiwmstep-wm (res/ok-val r-close))) (list a))
+                       (res/ok-p r-min) (fx= (wm/uiwm-focused-sid (wm/uiwmstep-wm (res/ok-val r-min))) 0)
+                       (equal (code-of r-mv-bad) "ERR_PERM")
+                       (res/ok-p r-mv) (equal (wm/uiwmstep-exempt (res/ok-val r-mv)) (list a))
+                       (res/ok-p r-below)
+                       (fx= (disp/surface-geom-ep (res/ok-val (disp/os-display-surface (wm/uiwmstep-display (res/ok-val r-below)) b))) b-ep0)
+                       (equal (code-of r-cross) "ERR_PERM") (equal (code-of r-unk) "ERR_PERM")
+                       (equal (code-of r-insp) "ERR_RIGHTS") (equal (code-of r-noright) "ERR_RIGHTS")
+                       (res/ok-p r-self) (null (wm/uiwmstep-exempt (res/ok-val r-self)))
+                       (fx= (disp/surface-x (res/ok-val (disp/os-display-surface (wm/uiwmstep-display (res/ok-val r-self)) a))) ax)
+                       ;; App resize cannot teleport window (x, y) via oversized w/h clamping; concurrent drag & minimized maximize rejected.
+                       (let* ((rt1 (wm/os-wm-app-geometry-req w2 d4 6 t b 1280 732))
+                              (d-t1 (if (res/ok-p rt1) (wm/uiwmstep-display (res/ok-val rt1)) d4))
+                              (sb1 (res/ok-val (disp/os-display-surface d-t1 b)))
+                              (d-dr (if (res/ok-p r-drag) (wm/uiwmstep-display (res/ok-val r-drag)) d4))
+                              (w-dr (if (res/ok-p r-drag) (wm/uiwmstep-wm (res/ok-val r-drag)) w2))
+                              (sc-dr (disp/os-display-scene d-dr))
+                              (ex-dr (disp/os-display-expose (disp/os-display-scene (d0)) sc-dr (map) 1000000 nil))
+                              (r-hijack (wm/os-wm-drag-begin w-dr d-dr sc-dr ex-dr a (wm/WM-DRAG-MOVE) 2
+                                                             (fx+ ax 20) (fx- ay 14) 1400000))
+                              (r-after-end (wm/os-wm-drag-begin (wm/os-wm-drag-end w-dr) d-dr sc-dr ex-dr a
+                                                                (wm/WM-DRAG-MOVE) 2 (fx+ ax 20) (fx- ay 14) 1400000))
+                              (r-mv-neg (wm/os-wm-drag-move w-dr d-dr 1 -1152921504606846976 (fx- ay 14)))
+                              (r-mv-pos (wm/os-wm-drag-move w-dr d-dr 1 1152921504606846975 (fx- ay 14)))
+                              (r-max-min (if (res/ok-p r-min)
+                                           (wm/os-wm-toggle-maximize (wm/uiwmstep-wm (res/ok-val r-min))
+                                                                     (wm/uiwmstep-display (res/ok-val r-min)) a)
+                                           r-min)))
+                         (and (res/ok-p rt1) (fx= (disp/surface-x sb1) 420) (fx= (disp/surface-y sb1) 120)
+                              (fx= (disp/surface-w sb1) (fx- 1280 420))
+                              (equal (code-of r-hijack) "ERR_STATE")
+                              (res/ok-p r-after-end)
+                              (res/ok-p r-mv-neg)
+                              (fx= (disp/surface-x (res/ok-val (disp/os-display-surface (wm/uiwmstep-display (res/ok-val r-mv-neg)) a))) 0)
+                              (res/ok-p r-mv-pos)
+                              (fx= (disp/surface-x (res/ok-val (disp/os-display-surface (wm/uiwmstep-display (res/ok-val r-mv-pos)) a))) 960)
+                              (equal (code-of r-max-min) "ERR_STATE")))
+                       (res/ok-p r-cyc) (fx= (wm/uiwm-focused-sid (wm/uiwmstep-wm (res/ok-val r-cyc))) a))
+                  "wm: pointer-bound drag, non-hijackable drag, non-teleporting resize, minimized-max refusal & Inspector ERR_RIGHTS" ok)))
+    ok))
+
+;; AlienShell: browser-gated boot catalog, non-vacuous presented epochs, authorized-only launcher & dock Root 11,
+;; launch grants, running markers, dom>=64 installed range, untrusted non-launchable & reserved/confusable refusal.
+(def- test-shell () -> bool !io
+  (let* ((rsh-v1 (shell/os-shell-from-rows (prof/os-ui-prof-demo-rows) nil))
+         (rsh (shell/os-shell-from-rows (prof/os-ui-prof-demo-rows) t))
+         (sh0 (res/ok-val rsh))
+         (sh-open (shell/os-shell-open-launcher sh0))
+         (sh1 (shell/os-shell-on-launcher-presented sh-open 1000000 1 (shell/uishell-geom-ep sh-open)
+                                                    (shell/uishell-content-ep sh-open)))
+         (sh1-stale (shell/os-shell-on-launcher-presented sh-open 1000000 1 1 (shell/uishell-content-ep sh-open)))
+         (rc0 (shell/os-shell-tile-rect 1024 40 0))
+         (ag1 (inp/os-input-act-gen-observe (inp/os-input-act-gen-new) (kev 6 13 1450000) 1))
+         (q0 (inp/os-input-quiet-new))
+         (e0 (inp/os-input-entry-new 3 (shell/uishell-geom-ep sh1) 1))
+         (r-unpres (shell/os-shell-activate-launcher sh-open 1024 800 40 400000 (kev 6 13 1450000) 5 1450000 q0 e0 t t 1 7 1 5 ag1 1))
+         (r-stale-ep (shell/os-shell-activate-launcher sh1-stale 1024 800 40 400000 (kev 6 13 1450000) 5 1450000 q0 e0 t t 1 7 1 5 ag1 1))
+         (r-unauth (shell/os-shell-activate-launcher sh1 1024 800 40 400000 (kev 6 13 1450000) 5 1450000 q0 e0 t t 0 7 1 5 ag1 1))
+         (r-fast (shell/os-shell-activate-launcher sh1 1024 800 40 400000 (kev 6 13 1399999) 5 1399999 q0 e0 t t 1 7 1 5 ag1 1))
+         ;; Neon M1 / Codex #7 regression: nav-key changing selection bumps content-ep, blocking immediate Enter.
+         (sh1-nav (shell/os-shell-nav-key sh1 1024 (shell/KEY-RIGHT)))
+         (r-nav-early (shell/os-shell-activate-launcher sh1-nav 1024 800 40 400000 (kev 6 13 1450000) 5 1450000 q0 e0 t t 1 7 1 5 ag1 1))
+         ;; Opus M1 / Neon M2 / Codex #7 regression: dock rejects non-PTR-UP & newly installed unpresented app.
+         (sh-dp (shell/os-shell-on-dock-presented sh0 1000000 1 (shell/uishell-dock-geom-ep sh0) (shell/uishell-dock-content-ep sh0)))
+         (sh-inst (res/ok-val (shell/os-shell-add-installed sh-dp 64 "Notes" (ui/HOLDER-APP) (shell/TC-STORE) "")))
+         (de0 (inp/os-input-entry-new 64 (shell/uishell-dock-geom-ep sh-inst) 1))
+         (de1 (inp/os-input-entry-observe de0 (pev 1 10 10 1400000 0) 2 nil 1400000 (shell/uishell-dock-geom-ep sh-inst) 1 q0))
+         (de2 (inp/os-input-entry-observe de1 (pev 1 300 570 1405000 0) 3 t 1400000 (shell/uishell-dock-geom-ep sh-inst) 1 q0))
+         (de3 (inp/os-input-entry-observe de2 (pev 2 300 570 1410000 0) 4 t 1400000 (shell/uishell-dock-geom-ep sh-inst) 1 q0))
+         (dq-dn (inp/os-input-quiet-observe q0 (pev 2 300 570 1410000 0) 1))
+         (de4 (inp/os-input-entry-observe de3 (pev 3 300 570 1420000 0) 5 t 1400000 (shell/uishell-dock-geom-ep sh-inst) 1 dq-dn))
+         (r-dock-mv (shell/os-shell-activate-dock sh-dp 1024 600 400000 (pev 1 20 570 1420000 0) 5 1420000 q0 de4 t t 1 7 1 5 ag1 1))
+         (r-dock-stale (shell/os-shell-activate-dock sh-inst 1024 600 400000 (pev 3 300 570 1420000 0) 5 1420000 dq-dn de4 t t 1 7 1 5 ag1 1))
+         (r-ok (shell/os-shell-activate-launcher sh1 1024 800 40 400000 (kev 6 13 1450000) 5 1450000 q0 e0 t t 1 7 1 5 ag1 1))
+         (a-ok (res/ok-val r-ok))
+         (sh-run (shell/os-shell-mark-running (shell/uishellaction-shell a-ok) 3 t 0))
+         (r-act (shell/os-shell-activate-dom sh-run 3 7 1 1500000 6 ag1 1))
+         (sh-win (shell/os-shell-mark-running sh-run 3 t 9))
+         (r-raise (shell/os-shell-activate-dom sh-win 3 7 1 1510000 7 ag1 1))
+         (ra (win (d0) 3 8 100 100)) (d1 (dmade (d0) ra)) (wsid (dsid ra))
+         (ring (ring1 d1 (put (map) wsid 15) nil nil))
+         (con-ok (shell/os-shell-consume-grant (shell/uishellaction-shell a-ok) 3 ring 7 1 1 ag1 wsid nil t t 2000000))
+         (con-stale (shell/os-shell-consume-grant (shell/uishellaction-shell a-ok) 3 ring 7 1 1
+                                                  (inp/os-input-act-gen-bump ag1) wsid nil t t 2000000))
+         (ok t)
+         (ok (chk (and (res/ok-p rsh-v1) (fx= (len (shell/uishell-entries (res/ok-val rsh-v1))) 2)
+                       (null (shell/os-shell-entry-for-dom (res/ok-val rsh-v1) 5))
+                       (res/ok-p rsh) (fx= (len (shell/uishell-entries sh0)) 3)
+                       (null (shell/os-shell-entry-for-dom sh0 11))
+                       (null (shell/os-shell-entry-for-dom sh0 14))
+                       (null (shell/os-shell-entry-for-dom sh0 17))
+                       (fx= (shell/os-shell-grid-cols 1024) 7)
+                       (fx= (shell/os-shell-launcher-hit sh1 1024 800 40 (fx+ (vec-ref rc0 0) 10) (fx+ (vec-ref rc0 1) 10)) 3)
+                       (fx= (shell/os-shell-dock-hit sh0 1024 600 20 570) (shell/DOCK-HIT-LAUNCHER))
+                       (fx= (shell/os-shell-dock-hit sh0 40 600 20 570) (shell/DOCK-HIT-NONE))
+                       (fx= (vec-ref (shell/os-shell-tile-rect 1024 40 -3) 0) (shell/UI-LAUNCHER-MARGIN))
+                       (equal (code-of (shell/os-shell-from-rows
+                                         (list (prof/make-uidomrow 3 "a1" "AppOne" 3 0 1 0 0 0 0 0 0 4 4096 0 "" "")
+                                               (prof/make-uidomrow 3 "a2" "AppTwo" 3 0 1 0 0 0 0 0 0 4 4096 0 "" "")) t))
+                              "ERR_CORRUPT")
+                       (fx= (shell/os-shell-dock-hit sh0 1024 600 90 570) 3))
+                  "shell: v1 browser gate excludes dom=5 (reserving skeleton); Inspector/TCB/decoder excluded; grid/dock bound" ok))
+         (ok (chk (and (equal (code-of r-unpres) "ERR_STATE")
+                       (equal (code-of r-stale-ep) "ERR_STATE")
+                       (equal (code-of r-unauth) "ERR_STATE")
+                       (equal (code-of r-fast) "ERR_STATE")
+                       (equal (code-of r-nav-early) "ERR_STATE")
+                       (equal (code-of r-dock-mv) "ERR_ARG")
+                       (equal (code-of r-dock-stale) "ERR_STATE")
+                       (res/ok-p r-ok) (fx= (shell/uishellaction-action a-ok) (shell/SHELL-ACT-SPAWN))
+                       (fx= (shell/uishellaction-dom-id a-ok) 3)
+                       (fx= (shell/uishellaction-action (res/ok-val r-act)) (shell/SHELL-ACT-ACTIVATE))
+                       (fx= (shell/uishellaction-action (res/ok-val r-raise)) (shell/SHELL-ACT-RAISE))
+                       (fx= (shell/uishellaction-window-sid (res/ok-val r-raise)) 9)
+                       (fx= (shell/uishellaction-action (shell/os-shell-wallpaper-click sh1)) (shell/SHELL-ACT-FOCUS-DESKTOP))
+                       (fx= (shell/uishellaction-action con-ok) (shell/SHELL-ACT-RAISE))
+                       (fx= (shell/uishellaction-action con-stale) (shell/SHELL-ACT-NONE)))
+                  "shell: non-vacuous presentation report & epochs, unauthorized Enter refused, 400 ms delay & launch grants" ok))
+         (ok (chk (and (res/ok-p (shell/os-shell-check-install-entry sh0 64 "Notes" (ui/HOLDER-APP) (shell/TC-STORE)))
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 40 "Notes" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_ARG")
+                       (equal (code-of (shell/os-shell-add-installed sh0 65 "Sandbox" (ui/HOLDER-UNTRUSTED) (shell/TC-UNTRUSTED) "")) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry (res/ok-val rsh-v1) 66 "AlienBrowser" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_EXIST")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "AlienOS" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "AIienOS" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "Alien0S" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "SYSTEM" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "My AlienOS" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "Alien:OS" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 " AlienOS" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_ARG")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "AllenPlc" (ui/HOLDER-APP) (shell/TC-STORE))) "ERR_EXIST")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "Notes" (ui/HOLDER-APP) (shell/TC-SYSTEM))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "Notes" (ui/HOLDER-APP) (shell/TC-UNTRUSTED))) "ERR_PERM")
+                       (equal (code-of (shell/os-shell-check-install-entry sh0 64 "Notes" (ui/HOLDER-UNTRUSTED) (shell/TC-STORE))) "ERR_PERM"))
+                  "shell: install enforces dom>=64, APP-only launchable, fixed/reserved/confusable names and trust class" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; LOCK & MOD: real source DAG acyclicity, recursive T0..T2 closure, exact exports
+;; ---------------------------------------------------------------------------
+
+;; Extract direct `(import <mod> ...)` module names from Alien source text.
+(def- parse-imports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "(import ")
+        (let* ((rest (s/trim (sub ln 8 (len ln))))
+               (sp (s/index-of rest " "))
+               (cp (s/index-of rest ")"))
+               (cut (cond ((and (fx>= sp 0) (or (fx< cp 0) (fx< sp cp))) sp) ((fx>= cp 0) cp) (t (len rest)))))
+          (parse-imports (cdr lines) (cons (sub rest 0 cut) acc)))
+        (parse-imports (cdr lines) acc)))))
+
+;; Extract exported symbol tokens from the `(export ...)` block of an Alien module source.
+(def- parse-exports ((lines (list str)) (in-exp bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln ";")) (parse-exports (cdr lines) in-exp acc))
+        ((and (not in-exp) (s/starts-with ln "(export"))
+         (let* ((body (s/trim (sub ln 7 (len ln))))
+                (done (s/contains body ")"))
+                (clean (if done (sub body 0 (s/index-of body ")")) body)))
+           (parse-exports (cdr lines) (not done) (add-tokens clean acc))))
+        (in-exp
+         (let* ((done (s/contains ln ")"))
+                (clean (if done (sub ln 0 (s/index-of ln ")")) ln)))
+           (parse-exports (cdr lines) (not done) (add-tokens clean acc))))
+        (t (parse-exports (cdr lines) nil acc))))))
+
+;; Split whitespace-separated tokens from s onto acc.
+(def- add-tokens ((s str) (acc (list str))) -> (list str)
+  (add-tok-loop s 0 (len s) -1 acc))
+
+;; Loop behind add-tokens.
+(def- add-tok-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (if (fx>= st 0) (cons (sub s st n) acc) acc))
+    ((or (fx= (byte s i) 32) (fx= (byte s i) 9))
+     (add-tok-loop s (fx+ i 1) n -1 (if (fx>= st 0) (cons (sub s st i) acc) acc)))
+    (t (add-tok-loop s (fx+ i 1) n (if (fx< st 0) i st) acc))))
+
+;; True when string x is in xs.
+(def- member-s ((x str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (member-s x (cdr xs)))))
+
+;; True when every string in xs is in allowed.
+(def- all-in-s ((xs (list str)) (allowed (list str))) -> bool
+  (or (null xs) (and (member-s (car xs) allowed) (all-in-s (cdr xs) allowed))))
+
+;; True when no string in xs is in forbidden.
+(def- none-in-s ((xs (list str)) (forbidden (list str))) -> bool
+  (or (null xs) (and (not (member-s (car xs) forbidden)) (none-in-s (cdr xs) forbidden))))
+
+;; True when no exported symbol in xs contains any forbidden substring in pats.
+(def- no-export-matching ((xs (list str)) (pats (list str))) -> bool
+  (or (null xs)
+      (and (no-pat-in-s (car xs) pats) (no-export-matching (cdr xs) pats))))
+
+;; True when s contains none of pats.
+(def- no-pat-in-s ((s str) (pats (list str))) -> bool
+  (or (null pats) (and (not (s/contains s (car pats))) (no-pat-in-s s (cdr pats)))))
+
+;; Convert module name "a.b" to relative path "lib/a/b.aln".
+(def- mod-to-path ((m str)) -> str
+  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+
+;; Read a repo-relative file under root (returns "" if absent).
+(def- rd-rel ((root str) (rel str)) -> str (!fs-ro)
+  (let ((p (sh/path-join root rel)))
+    (if (sh/file-p p) (read-file p) "")))
+
+;; Compute the recursive transitive import closure starting from queue mods (visited tracks explored modules).
+(def- closure-loop ((root str) (queue (list str)) (visited (list str))) -> (list str) (!fs-ro)
+  (cond
+    ((null queue) visited)
+    ((member-s (car queue) visited) (closure-loop root (cdr queue) visited))
+    (t (let* ((m (car queue)) (src (rd-rel root (mod-to-path m)))
+              (imps (if (fx> (len src) 0) (parse-imports (s/split-lines src) nil) nil)))
+         (closure-loop root (append imps (cdr queue)) (cons m visited))))))
+
+;; Check that every parsed desktop->desktop import edge in real source files obeys strict topological rank order.
+(def- check-real-dag ((root str) (mods (list str)) (ranks (map str i64))) -> bool (!fs-ro)
+  (if (null mods)
+    t
+    (let* ((m (car mods)) (imps (parse-imports (s/split-lines (rd-rel root (mod-to-path m))) nil)))
+      (and (check-mod-ranks m imps ranks) (check-real-dag root (cdr mods) ranks)))))
+
+;; Verify every imported module in imps that belongs to ranks has rank < rank[m].
+(def- check-mod-ranks ((m str) (imps (list str)) (ranks (map str i64))) -> bool
+  (cond
+    ((null imps) t)
+    ((has ranks (car imps))
+     (and (fx< (get ranks (car imps)) (get ranks m)) (check-mod-ranks m (cdr imps) ranks)))
+    (t (check-mod-ranks m (cdr imps) ranks))))
+
+;; Audit the real parsed source module DAG across all 10 desktop modules and verify the Section 4.2 canonical
+;; lock-rank partial order rejects inversions (dynamic runtime lock-site races run in osh-3/osh-6).
+(def- test-lock-hierarchy () -> bool (!io !fs-ro)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (mr (put (put (put (put (put (put (put (put (put (put (map)
+                    "os_ui_access" 1) "os_ui_font" 1) "os_ui_profiles" 2) "os_ui_cert" 3)
+                    "os_ui_caps" 3) "os_display" 4) "os_display_paint" 5) "os_input" 5) "os_wm" 5)
+                    "os_shell" 6))
+         (all-m (list "os_ui_access" "os_ui_font" "os_ui_profiles" "os_ui_cert" "os_ui_caps"
+                      "os_display" "os_display_paint" "os_input" "os_wm" "os_shell"))
+         (ok t)
+         (ok (chk (and (check-real-dag root all-m mr)
+                       (not (check-mod-ranks "os_ui_access" (list "os_display") mr)))
+                  "lock/dag: real parsed source import graph of all 10 desktop modules is strictly acyclic" ok)))
+    ok))
+
+;; Section 2.1, 2.2, 5.4 and 11.2 MOD: Wave R0 LOC caps, exact Section 2.2 direct import boundaries INCLUDING
+;; os_display (no browser.layout), recursive transitive T0..T2 zero-desktop closure, parser exclusion,
+;; real parsed export-list audit proving no readback calls and unexported make-uisealedframe.
+(def- test-mod-boundaries () -> bool (!io !fs-ro)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (s-acc (rd-rel root "lib/os_ui_access.aln")) (s-prof (rd-rel root "lib/os_ui_profiles.aln"))
+         (s-cert (rd-rel root "lib/os_ui_cert.aln")) (s-caps (rd-rel root "lib/os_ui_caps.aln"))
+         (s-font (rd-rel root "lib/os_ui_font.aln")) (s-disp (rd-rel root "lib/os_display.aln"))
+         (s-pnt (rd-rel root "lib/os_display_paint.aln")) (s-inp (rd-rel root "lib/os_input.aln"))
+         (s-wm (rd-rel root "lib/os_wm.aln")) (s-sh (rd-rel root "lib/os_shell.aln"))
+         (i-acc (parse-imports (s/split-lines s-acc) nil))
+         (i-font (parse-imports (s/split-lines s-font) nil))
+         (i-prof (parse-imports (s/split-lines s-prof) nil))
+         (i-caps (parse-imports (s/split-lines s-caps) nil))
+         (i-disp (parse-imports (s/split-lines s-disp) nil))
+         (i-pnt (parse-imports (s/split-lines s-pnt) nil))
+         (i-inp (parse-imports (s/split-lines s-inp) nil))
+         (i-wm (parse-imports (s/split-lines s-wm) nil))
+         (i-sh (parse-imports (s/split-lines s-sh) nil))
+         (exp-disp (parse-exports (s/split-lines s-disp) nil nil))
+         (exp-pnt (parse-exports (s/split-lines s-pnt) nil nil))
+         (t02-closure (closure-loop root (list "os_sys" "os_access" "os_access_profiles" "os_vfs" "os_service"
+                                               "os_boot_access" "os_dev" "os_ref") nil))
+         (desk-mods (list "os_ui_access" "os_ui_profiles" "os_ui_cert" "os_ui_caps" "os_ui_font"
+                          "os_display" "os_display_paint" "os_input" "os_wm" "os_shell"))
+         (parsers (list "ttf" "png" "png_dec" "jpeg" "gif" "webp" "image" "browser.decode" "browser.layout"
+                        "os_keystore_fixture"))
+         (ok t)
+         (ok (chk (and (fx<= (len (s/split-lines s-acc)) 1000) (fx<= (len (s/split-lines s-prof)) 700)
+                       (fx<= (len (s/split-lines s-cert)) 800) (fx<= (len (s/split-lines s-caps)) 1200)
+                       (fx<= (len (s/split-lines s-font)) 700) (fx<= (len (s/split-lines s-disp)) 1900)
+                       (fx<= (len (s/split-lines s-pnt)) 1500) (fx<= (len (s/split-lines s-inp)) 1600)
+                       (fx<= (len (s/split-lines s-wm)) 900) (fx<= (len (s/split-lines s-sh)) 1200))
+                  "mod: every osh-1/osh-2 module is within its Section 2.2 Wave R0 LOC cap" ok))
+         (ok (chk (and (null i-acc) (null i-font)
+                       (all-in-s i-prof (list "result" "os_ui_access"))
+                       (all-in-s i-caps (list "result" "os_ui_access" "os_ui_profiles"))
+                       (all-in-s i-disp (list "result" "os_ui_access" "os_ui_caps" "os_ui_profiles"
+                                              "os_ui_json_lite"))
+                       (all-in-s i-pnt (list "result" "os_ui_access" "os_ui_font" "os_display"))
+                       (all-in-s i-inp (list "result" "os_ui_access" "os_ui_caps" "os_display"))
+                       (all-in-s i-wm (list "result" "os_ui_access" "os_display"))
+                       (all-in-s i-sh (list "result" "os_ui_access" "os_ui_profiles" "os_display" "os_input"))
+                       (none-in-s i-disp parsers) (none-in-s i-pnt parsers) (none-in-s i-inp parsers)
+                       (none-in-s i-wm parsers) (none-in-s i-sh parsers))
+                  "mod: strict Section 2.2 direct import boundaries (incl. os_display, zero browser.layout/parsers)" ok))
+         (ok (chk (and (fx>= (len t02-closure) 8)
+                       (none-in-s t02-closure desk-mods)
+                       (not (none-in-s (cons "os_display" t02-closure) desk-mods))
+                       (not (none-in-s (cons "ttf" i-pnt) parsers)))
+                  "mod: recursive transitive T0..T2 closure has zero desktop modules; forbidden negatives trip checker" ok))
+         (ok (chk (and (fx> (len exp-disp) 40) (fx> (len exp-pnt) 15)
+                       (no-export-matching exp-disp (list "readback" "screenshot" "capture" "grab-pixels"))
+                       (no-export-matching exp-pnt (list "readback" "screenshot" "capture" "grab-pixels"))
+                       (not (member-s "make-uisealedframe" exp-pnt)))
+                  "disp: parsed export audit proves no readback exports and unexported make-uisealedframe" ok)))
+    ok))
+
+;; Build the inline parity test source comparing lib/os_ui_json_lite.aln against lib/json.aln.
+(def- djl-parity-src () -> str
+  (cat "(import json :as full)\n"
+       "(import os_ui_json_lite :as lite)\n"
+       "(def- chk ((ok bool) (msg str) (p bool)) -> bool !io\n"
+       "  (if ok p (progn (print-err (cat \"[FAIL] djl: \" msg)) nil)))\n"
+       "(def- rep-str ((s str) (n i64) (acc !strbuf)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str acc) (rep-str s (fx- n 1) (strbuf-push-str! acc s))))\n"
+       "(def- check-good ((cases (list str)) (ok bool)) -> bool !io\n"
+       "  (if (null cases) ok\n"
+       "    (let* ((s (car cases)) (rf (full/parse-unique-capped s 16)) (rl (lite/parse-capped s 16))\n"
+       "           (ok1 (chk (and (car rf) (car rl) (equal (cdr rf) (cdr rl))) (cat \"parse parity: \" s) ok))\n"
+       "           (sf (if (car rf) (full/stringify (cdr rf)) \"\")) (sl (if (car rl) (lite/stringify (cdr rl)) \"\")))\n"
+       "      (check-good (cdr cases)\n"
+       "        (chk (and (equal sf sl) (equal (cdr (lite/parse-capped sl 16)) (cdr rl))) (cat \"roundtrip: \" s) ok1)))))\n"
+       "(def- check-bad ((cases (list str)) (ok bool)) -> bool !io\n"
+       "  (if (null cases) ok\n"
+       "    (let* ((s (car cases)) (rf (full/parse-unique-capped s 16)) (rl (lite/parse-capped s 16)))\n"
+       "      (check-bad (cdr cases)\n"
+       "        (chk (and (not (car rf)) (not (car rl))) (cat \"reject parity: \" s) ok)))))\n"
+       "(def- pow-int ((b any) (e i64) (acc any)) -> any\n"
+       "  (cond ((fx<= e 0) acc) ((fx= e 1) (* acc b))\n"
+       "        (t (pow-int (* b b) (fxshr e 1) (if (fx= (fxand e 1) 0) acc (* acc b))))))\n"
+       "(def xa-cli-main () -> i64 (!io !try)\n"
+       "  (let* ((ok t)\n"
+       "         (ok (chk (and (eq (lite/json-true) (full/json-true))\n"
+       "                       (eq (lite/json-false) (full/json-false))\n"
+       "                       (eq (lite/json-null) (full/json-null))\n"
+       "                       (lite/json-false-p (lite/json-false)) (not (lite/json-false-p nil))\n"
+       "                       (lite/json-null-p (full/json-null)) (not (lite/json-null-p nil))) \"sentinels\" ok))\n"
+       "         (good (list \"null\" \"true\" \"false\" \"0\" \"-0\" \"42\" \"-9876543210\" \"1152921504606846975\"\n"
+       "                     \"-1152921504606846976\" \"3.14\" \"-1.5e-2\" \"1e10\" \"\\\"\\\"\" \"\\\"hello\\\"\"\n"
+       "                     \"\\\"a\\\\\\\"b\\\\\\\\c\\\\/d\\\\b\\\\f\\\\n\\\\r\\\\t\\\"\"\n"
+       "                     \"\\\"\\\\u0041\\\\u00e9\\\\u4e2d\\\\uD83D\\\\uDE00\\\"\"\n"
+       "                     \"{}\" \"[]\" \"[1,true,false,null,\\\"x\\\",{\\\"k\\\":[2,3]}]\"\n"
+       "                     \" { \\\"ok\\\" : true , \\\"fenced\\\" : false , \\\"err\\\" : null , \\\"w\\\" : 1280 } \"))\n"
+       "         (ok (check-good good ok))\n"
+       "         (bad (list \"\" \"   \" \"123 456\" \"{}x\" \"truefalse\" \"[1],\" \"+1\" \"01\" \"-01\" \"1.\" \".5\"\n"
+       "                    \"1e\" \"1e+\" \"-\" \"1e9999\" \"\\\"unterminated\" \"\\\"\\\\x\\\"\" \"\\\"\\\\u123\\\"\"\n"
+       "                    \"\\\"\\\\uD800\\\"\" \"\\\"\\\\uDC00\\\"\" \"\\\"\\\\uD800\\\\u0041\\\"\"\n"
+       "                    \"{\\\"a\\\":1,\\\"a\\\":2}\" \"{a:1}\" \"{\\\"a\\\":1,}\" \"[1,]\" \"[,1]\" \"{\\\"a\\\" 1}\"\n"
+       "                    (cat \"\\\"a\" (bytes-byte 1) \"b\\\"\") (cat \"\\\"a\" (bytes-byte 10) \"b\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 255) \"\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 192) (bytes-byte 128) \"\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) \"\\\"\")))\n"
+       "         (ok (check-bad bad ok))\n"
+       "         (ok (chk (and (not (car (lite/parse-capped \"[[[1]]]\" 2))) (car (lite/parse-capped \"[[[1]]]\" 3))\n"
+       "                       (not (car (lite/parse-capped \"[]\" 0))) (car (lite/parse-capped \"42\" 0)))\n"
+       "                  \"depth cap\" ok))\n"
+       "         (bomb (cat \"[0\" (rep-str \",0\" 66000 (strbuf-new 132000)) \"]\"))\n"
+       "         (ok (chk (not (car (lite/parse-capped bomb 16))) \"node cap rejects 66k bomb\" ok))\n"
+       "         (env (map \"ok\" t \"err\" nil \"fenced\" (lite/json-false) \"n\" 7 \"xs\" (vec 1 \"hi\" (lite/json-false))))\n"
+       "         (ok (chk (and (equal (lite/stringify env) (full/stringify env))\n"
+       "                       (equal (lite/json-stringify env) (full/json-stringify env))\n"
+       "                       (equal (lite/parse-unique-capped \"{\\\"a\\\":1,\\\"b\\\":[true,null]}\" 16)\n"
+       "                              (full/parse-unique-capped \"{\\\"a\\\":1,\\\"b\\\":[true,null]}\" 16))\n"
+       "                       (not (car (lite/parse-unique-capped \"{\\\"a\\\":1,\\\"a\\\":2}\" 16))))\n"
+       "                  \"stringify/json-stringify/parse-unique-capped parity\" ok))\n"
+       "         (b4301 (pow-int 10 4300 1))\n"
+       "         (b4300 (- b4301 1))\n"
+       "         (r-bpos (xa-try (lambda () (lite/stringify b4301))))\n"
+       "         (r-bneg (xa-try (lambda () (lite/stringify (- 0 b4301)))))\n"
+       "         (ok (chk (and (eq (at r-bpos 0) 'err) (eq (at r-bneg 0) 'err)\n"
+       "                       (equal (lite/stringify b4300) (full/stringify b4300)))\n"
+       "                  \"BigInt >4300 digits rejected and 4300 digits parity\" ok))\n"
+       "         (r-dup1 (xa-try (lambda () (lite/stringify (map \"1\" 1 1 2)))))\n"
+       "         (r-dup2 (xa-try (lambda () (lite/stringify (map 'a 1 \"a\" 2)))))\n"
+       "         (r-dup3 (xa-try (lambda () (lite/stringify (map (cat (bytes-byte 195) (bytes-byte 169)) 1 (bytes-byte 233) 2)))))\n"
+       "         (s-mix (lite/stringify (map 1 10 \"2\" 20)))\n"
+       "         (ok (chk (and (eq (at r-dup1 0) 'err) (eq (at r-dup2 0) 'err) (eq (at r-dup3 0) 'err)\n"
+       "                       (car (lite/parse-capped s-mix 16)))\n"
+       "                  \"duplicate coerced/canonical map keys rejected cleanly\" ok)))\n"
+       "    (if ok 0 1)))\n"))
+
+;; Verify lib/os_ui_json_lite.aln compiles --caps none --strict-types, exports only its 9 symbols, and matches lib/json.aln.
+(def- test-desktop-json-lite () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (djl-p (sh/path-join root "lib/os_ui_json_lite.aln"))
+         (djl-src (read-file djl-p))
+         (exps (parse-exports (s/split-lines djl-src) nil nil))
+         (imps (parse-imports (s/split-lines djl-src) nil))
+         (ok t)
+         (ok (chk (and (null imps) (fx= (len exps) 9)
+                       (all-in-s exps (list "json-true" "json-false" "json-null" "json-false-p" "json-null-p"
+                                            "parse-capped" "parse-unique-capped" "stringify" "json-stringify")))
+                  "djl: zero imports and exact 9 exports" ok))
+         (run-ok
+           (sh/with-temp-dir "osh_djl_"
+             (lambda ((tdir str)) -> bool
+               (let* ((drv (sh/path-join tdir "djl_parity.aln"))
+                      (_w (write-file drv (djl-parity-src)))
+                      (obj (sh/path-join tdir "djl.o"))
+                      (rc (sh/exec-cmd (list "./build/alien" "--lib" "--caps" "none" "--strict-types"
+                                             "--file" djl-p "--out-obj" obj) ""))
+                      (rr (if (fx= (at rc 0) 0)
+                            (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" drv) "")
+                            (vec 1 "" (at rc 2)))))
+                 (and (fx= (at rc 0) 0) (fx= (at rr 0) 0))))))
+         (ok (chk run-ok "djl: --caps none --strict-types build and full lib/json parity + hostile suite" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Named skips for the cases whose modules land in later tracks (Section 11.3)
+;; ---------------------------------------------------------------------------
+
+;; Hardware EV-L sequencer/watermark/resync/loss and Section 4.2 hardware lock-order/CAS cases
+;; now run live in tests/run_os_desktop_hw_test.aln (Track osh-6-hw-wiring, wired into make test-os-desktop).
+(def- print-skips () -> bool !io t)
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ok1 (test-disp-font))
+         (ok2 (test-mod-mint))
+         (ok3 (test-mod-check))
+         (ok4 (test-mod-derive))
+         (ok5 (test-disp-windows))
+         (ok6 (test-disp-tree))
+         (ok7 (test-disp-commit-compact))
+         (ok8 (test-disp-commit-pixel))
+         (ok9 (test-disp-exposure))
+         (ok10 (test-disp-strip-ring))
+         (ok11 (test-input-route))
+         (ok12 (test-input-queue))
+         (ok13 (test-input-keys))
+         (ok14 (test-input-gestures))
+         (ok15 (test-input-ingress))
+         (ok16 (test-disp-decor-vis))
+         (ok17 (test-disp-paint))
+         (ok18 (test-input-edge-cases))
+         (ok19 (test-input-activation-sak))
+         (ok20 (test-wm))
+         (ok21 (test-shell))
+         (ok22 (test-lock-hierarchy))
+         (ok23 (test-mod-boundaries))
+         (ok24 (test-desktop-json-lite))
+         (_ (print-skips)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15
+             ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24)
+      (progn (print "[PASS] run_os_desktop_test: all 24 DISP, INPUT, WM, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
+      1)))

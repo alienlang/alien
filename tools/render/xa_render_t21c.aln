@@ -1,0 +1,1185 @@
+;;; xa_render_t21.aln -- Wave-T21 Pillar C linear length arithmetic and six-family checked vector builtins.
+;;; Concatenated after xa_render_t18b.aln into build/xa_render_all.aln (Makefile RENDER_MODULES).
+
+;;; ============================================================================
+;;; Section 1: Compound Linear Length Expressions (Wave-T21 Pillar C)
+;;; ============================================================================
+
+;; Recognize an exact non-negative surface length integer literal in 0..1048576.
+(def- xar-t21-len-lit-p (x) -> bool
+  (and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)))
+
+;; Recognize a linear length arithmetic operator head (`+`, `-`, or `*`).
+(def- xar-t21-len-op-p (x) -> bool
+  (and (symbolp x) (not (null x)) (not (eq x t))
+       (let ((s (string-downcase (str x))))
+         (or (equal s "+") (equal s "-") (equal s "*")))))
+
+;; Syntactic shape check for a compound length slot (`(+ ...)`, `(- ...)`, or `(* ...)`), used during header pre-scan.
+(def xar-t21-len-shape-p (x) -> bool
+  (and (pairp x) (xar-proper-list-p x) (xar-t21-len-op-p (car x))
+       (pairp (cdr x)) (pairp (cddr x))))
+
+;; Collect every symbol inside a compound length expression into the length-parameter set `lens`.
+(def xar-t21-collect-len-vars (x lens)
+  (xar-t21-collect-len-vars-loop (list x) lens 64))
+
+;; Explicit-stack walk recording every variable symbol occurring inside a compound length slot into `lens`.
+(def- xar-t21-collect-len-vars-loop (stk lens (fuel i64))
+  (cond
+    ((or (null stk) (fx<= fuel 0)) lens)
+    (t
+     (let ((cur (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((and (symbolp cur) (not (null cur)) (not (eq cur t)))
+          (xar-t21-collect-len-vars-loop rem (put lens (string-downcase (str cur)) t) (fx- fuel 1)))
+         ((and (pairp cur) (xar-proper-list-p cur) (xar-t21-len-op-p (car cur)))
+          (xar-t21-collect-len-vars-loop (xar-push-list-rev (cdr cur) rem) lens (fx- fuel 1)))
+         (t (xar-t21-collect-len-vars-loop rem lens (fx- fuel 1))))))))
+
+;; Validate a list of operands of a `(+ ...)` compound length expression within depth/node budgets.
+(def- xar-t21-len-args-ok-p (xs stbl tpset (depth i64) (budget i64)) -> (pair bool i64)
+  (if (null xs)
+    (cons t budget)
+    (let ((r (xar-t21-len-node-ok-p (car xs) stbl tpset depth budget)))
+      (if (null (car r)) r (xar-t21-len-args-ok-p (cdr xs) stbl tpset depth (cdr r))))))
+
+;; Validate one length AST node against Section 4.1 grammar (`n`, `N`, `(+ ...)`, `(- l1 l2)`, `(* k l)` / `(* l k)`).
+(def- xar-t21-len-node-ok-p (x stbl tpset (depth i64) (budget i64)) -> (pair bool i64)
+  (let ((b1 (fx- budget 1)))
+    (cond
+      ((or (fx> depth 8) (fx< b1 0)) (cons nil b1))
+      ((xar-t21-len-lit-p x) (cons t b1))
+      ((xar-t12-len-var-p x stbl tpset) (cons t b1))
+      ((and (pairp x) (xar-proper-list-p x) (xar-t21-len-op-p (car x)))
+       (let* ((op (string-downcase (str (car x))))
+              (args (cdr x))
+              (n (xar-proper-list-len args))
+              (d1 (fx+ depth 1)))
+         (cond
+           ((and (equal op "+") (fx>= n 2) (fx<= n 8))
+            (xar-t21-len-args-ok-p args stbl tpset d1 b1))
+           ((and (equal op "-") (fx= n 2))
+            (xar-t21-len-args-ok-p args stbl tpset d1 b1))
+           ((and (equal op "*") (fx= n 2))
+            (let ((a (car args))
+                  (b (cadr args)))
+              (cond
+                ((xar-t21-len-lit-p a) (xar-t21-len-node-ok-p b stbl tpset d1 (fx- b1 1)))
+                ((xar-t21-len-lit-p b) (xar-t21-len-node-ok-p a stbl tpset d1 (fx- b1 1)))
+                (t (cons nil b1)))))
+           (t (cons nil b1)))))
+      (t (cons nil b1)))))
+
+;; Return true when `x` is a compound linear length expression (`+`/`-`/`*`) valid under `stbl`/`tpset`.
+(def xar-t21-compound-len-p (x stbl tpset) -> bool
+  (and (xar-t21-len-shape-p x)
+       (car (xar-t21-len-node-ok-p x stbl tpset 0 32))))
+
+;; Print a compound length expression in lowercase canonical S-exp form (`(+ m n)`) for `xar-t12-len-ident`.
+(def xar-t21-len-raw-str (x) -> str
+  (cond
+    ((xar-t21-len-lit-p x) (str x))
+    ((and (symbolp x) (not (null x)) (not (eq x t))) (string-downcase (str x)))
+    ((and (pairp x) (xar-proper-list-p x))
+     (cat "(" (string-downcase (str (car x))) " "
+          (string-join (xar-map-list (cdr x) xar-t21-len-raw-str) " ") ")"))
+    (t "")))
+
+;; Check whether byte `b` is an ASCII identifier character inside a printed compound length string.
+(def- xar-t21-ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95) (fx= b 45)))
+
+;; Advance past one identifier token inside a printed compound length string.
+(def- xar-t21-scan-ident-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xar-t21-ident-byte-p (at s i)))
+    (xar-t21-scan-ident-end s (fx+ i 1) n)
+    i))
+
+;; Pascal-case every variable identifier token inside a printed compound length string `(+ m n)` -> `(+ M N)`.
+(def- xar-t21-len-ident-loop ((s str) (i i64) (n i64) kw (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at s i)))
+      (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95))
+        (let* ((j (xar-t21-scan-ident-end s i n))
+               (tok (sub s i j)))
+          (xar-t21-len-ident-loop s j n kw (cons (xar-pascal-ident tok kw) acc)))
+        (xar-t21-len-ident-loop s (fx+ i 1) n kw (cons (sub s i (fx+ i 1)) acc))))))
+
+;; Format a symbolic or compound length string for target provenance comments, keeping compound structure intact.
+(def xar-t21-len-ident ((s str) kw) -> str
+  (cond
+    ((and (fx> (len s) 0) (fx= (at s 0) 40))
+     (xar-t21-len-ident-loop s 0 (len s) kw nil))
+    ((fx= (len s) 0) s)
+    (t (xar-pascal-ident s kw))))
+
+;;; ============================================================================
+;;; Section 2: Six-Family Vector Builtin Inference & Fail-Closed Lowering
+;;; ============================================================================
+
+;; Recognize the six Pillar C vector builtins and return their fixed arity, or -1 for any other head.
+(def- xar-t21-vecop-arity ((hn str)) -> i64
+  (cond
+    ((or (equal hn "vec-append") (equal hn "vec-push")
+         (equal hn "vec-take") (equal hn "vec-drop")) 2)
+    ((equal hn "vec-sub") 3)
+    ((equal hn "vec-tail") 1)
+    (t -1)))
+
+;; Fast O(N) scan checking whether `forms` mentions any of the six Pillar C vector builtins outside quotes.
+(def- xar-t21-forms-has-vecop-p (stk) -> bool
+  (if (null stk)
+    nil
+    (let ((cur (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp cur) (not (null cur)) (not (eq cur t)))
+         (if (fx> (xar-t21-vecop-arity (string-downcase (str cur))) 0)
+           t
+           (xar-t21-forms-has-vecop-p rem)))
+        ((pairp cur)
+         (if (and (symbolp (car cur)) (not (null (car cur)))
+                  (or (equal (string-downcase (str (car cur))) "quote")
+                      (equal (string-downcase (str (car cur))) "quasiquote")))
+           (xar-t21-forms-has-vecop-p rem)
+           (xar-t21-forms-has-vecop-p (cons (car cur) (cons (cdr cur) rem)))))
+        (t (xar-t21-forms-has-vecop-p rem))))))
+
+;; Qualify a lowercased declaration name with the enclosing module scope when inside a `(module ...)` body.
+(def- xar-t21-scope-key ((scope str) (nm str)) -> str
+  (if (equal scope "") nm (cat scope "/" nm)))
+
+;; Look up an indexed key (`"alias/"`, `"ret/"`, `"def/"`) in current module scope first, then top level.
+(def- xar-t21-idx-get (idx (pfx str) (nm str) (scope str))
+  (let ((hit (if (or (equal scope "") (fx>= (bytes-find-byte nm 0 47) 0))
+               nil
+               (get idx (cat pfx scope "/" nm)))))
+    (if (not (null hit)) hit (get idx (cat pfx nm)))))
+
+;; Register struct field accessors (`<skey>-<field> -> fty`) in `idx` for family inference on field reads.
+(def- xar-t21-index-struct-fields (fields (skey str) idx)
+  (if (not (pairp fields))
+    idx
+    (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
+      (let* ((fl (string-downcase (str fsym)))
+             (i1 (if has-ty (put idx (cat "ret/" skey "-" fl) ty) idx)))
+        (xar-t21-index-struct-fields (cdr fields) skey i1)))))
+
+;; Index top-level and module declarations (`type` aliases, `def` return types & shadow defs, `struct` fields, `trait` methods).
+(def- xar-t21-build-idx (forms (scope str) idx)
+  (if (not (pairp forms))
+    idx
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+        (xar-t21-build-idx rem scope idx)
+        (let ((hn (string-downcase (str (car f))))
+              (flen (xar-proper-list-len f)))
+          (cond
+            ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
+             (xar-t21-build-idx rem scope
+               (xar-t21-build-idx (cddr f) (string-downcase (str (cadr f))) idx)))
+            ((and (equal hn "type") (fx= flen 3))
+             (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
+               (xar-t21-build-idx rem scope
+                 (put idx (cat "alias/" (xar-t21-scope-key scope (string-downcase traw))) (nth 2 f)))))
+            ((and (fx>= flen 3)
+                  (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+                  (xar-fn-hdr-p (cadr f)))
+             (bind (_fs fraw _tps) (xar-split-fn-hdr (cadr f))
+               (bind (has-ret raw-ret _hc _cs _rq _en _dc _bd) (xar-split-defun-parts-ev (cdr (cddr f)) nil)
+                 (let* ((fk (xar-t21-scope-key scope (string-downcase fraw)))
+                        (i1 (put idx (cat "def/" fk) t))
+                        (i2 (if has-ret (put i1 (cat "ret/" fk) raw-ret) i1)))
+                   (xar-t21-build-idx rem scope i2)))))
+            ((and (or (equal hn "struct") (equal hn "defstruct")) (fx>= flen 2)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (bind (_ss sraw _tps) (xar-split-type-hdr (cadr f))
+               (let ((sk (xar-t21-scope-key scope (string-downcase sraw))))
+                 (xar-t21-build-idx rem scope (xar-t21-index-struct-fields (cddr f) sk idx)))))
+            ((xar-impl-form-p f)
+             (xar-t21-build-idx rem scope (xar-t21-build-idx (xar-impl-members f) scope idx)))
+            (t (xar-t21-build-idx rem scope idx))))))))
+
+;; Strip a leading `!` or `&` qualifier sigil from a lowercased type name.
+(def- xar-t21-strip-sigil ((s str)) -> str
+  (if (and (fx> (len s) 1) (or (fx= (at s 0) 33) (fx= (at s 0) 38)))
+    (sub s 1 (len s))
+    s))
+
+;; Map a bare lowercased type head (after stripping `!`/`&`) to one of the six vector family names, or nil.
+(def- xar-t21-head-to-family ((nm str))
+  (cond
+    ((or (equal nm "vec") (equal nm "vector")) "vec")
+    ((or (equal nm "i64-vec") (equal nm "f64-vec") (equal nm "f32-vec")
+         (equal nm "i32-vec") (equal nm "u8-vec")) nm)
+    (t nil)))
+
+;; Resolve a raw Alien type expression (following aliases and unwrapping refinements) to one of the six vector families, or nil.
+(def- xar-t21-type-family (ty idx (scope str) (depth i64))
+  (cond
+    ((or (null ty) (fx>= depth 8)) nil)
+    ((and (symbolp ty) (not (eq ty t)))
+     (let* ((low (xar-t21-strip-sigil (string-downcase (str ty))))
+            (fam (xar-t21-head-to-family low)))
+       (if (not (null fam))
+         fam
+         (let ((al (xar-t21-idx-get idx "alias/" low scope)))
+           (if (not (null al)) (xar-t21-type-family al idx scope (fx+ depth 1)) nil)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+     (let* ((low (xar-t21-strip-sigil (string-downcase (str (car ty)))))
+            (fam (xar-t21-head-to-family low)))
+       (if (not (null fam))
+         fam
+         (let ((al (xar-t21-idx-get idx "alias/" low scope)))
+           (cond
+             ((not (null al))
+              (xar-t21-type-family al idx scope (fx+ depth 1)))
+             ((and (pairp (cdr ty)) (pairp (cddr ty)) (symbolp (cadr ty)) (pairp (car (cddr ty))))
+              (xar-t21-type-family (car ty) idx scope (fx+ depth 1)))
+             (t nil))))))
+    (t nil)))
+
+;; Human-readable label for a non-vector or unknown operand type in fail-closed diagnostics.
+(def- xar-t21-nonvec-label (ty idx (scope str) (depth i64)) -> str
+  (cond
+    ((or (null ty) (fx>= depth 8)) "unknown")
+    ((and (symbolp ty) (not (eq ty t)))
+     (let ((low (string-downcase (str ty))))
+       (if (or (equal low "any") (equal low "val"))
+         "unknown"
+         (let ((al (xar-t21-idx-get idx "alias/" (xar-t21-strip-sigil low) scope)))
+           (if (not (null al)) (xar-t21-nonvec-label al idx scope (fx+ depth 1)) low)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+     (string-downcase (str (car ty))))
+    (t "unknown")))
+
+;; Infer the vector family produced by a built-in vector constructor or vector-preserving builtin head, or nil.
+(def- xar-t21-builtin-ret-ty ((hn str))
+  (cond
+    ((or (equal hn "vec") (equal hn "__xa_vec_lit") (equal hn "vec-make")
+         (equal hn "vec-set") (equal hn "list->vec") (equal hn "list-to-vec")) 'vec)
+    ((or (equal hn "i64-vec-make") (equal hn "i64-vec-from-list") (equal hn "i64-vec-set")) 'i64-vec)
+    ((or (equal hn "f64-vec-make") (equal hn "f64-vec-from-list") (equal hn "f64-vec-set")
+         (equal hn "f64-vec-add") (equal hn "f64-vec-mul") (equal hn "f64-vec-scale")
+         (equal hn "f64-vec-axpy")) 'f64-vec)
+    ((or (equal hn "f32-vec-make") (equal hn "f32-vec-from-list") (equal hn "f32-vec-set")
+         (equal hn "f32-vec-add") (equal hn "f32-vec-scale")) 'f32-vec)
+    ((or (equal hn "i32-vec-make") (equal hn "i32-vec-from-list") (equal hn "i32-vec-set")
+         (equal hn "i32-vec-add")) 'i32-vec)
+    ((or (equal hn "u8-vec-make") (equal hn "u8-vec-from-list") (equal hn "u8-vec-set")) 'u8-vec)
+    (t nil)))
+
+;; Bind parameter names and their declared types into `vmap` (shadowing any outer bindings or builtins).
+(def- xar-t21-bind-params (ps vmap)
+  (cond
+    ((not (pairp ps)) vmap)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (xar-t21-bind-params (cdr ps) vmap))
+    (t
+     (bind (psym ht ty) (xar-split-typed-item (car ps))
+       (xar-t21-bind-params (cdr ps) (put vmap (string-downcase (str psym)) (if ht ty nil)))))))
+
+;; Bind a list of `bind`/`mv-let` variables (possibly typed) into `vmap`.
+(def- xar-t21-bind-vars (vs vmap)
+  (if (not (pairp vs))
+    vmap
+    (bind (sym ht ty) (xar-split-let-lhs (car vs))
+      (xar-t21-bind-vars (cdr vs) (put vmap (string-downcase (str sym)) (if ht ty nil))))))
+
+;; Clear pattern-bound symbols from `vmap` (setting them to nil so they shadow outer names cleanly).
+(def- xar-t21-shadow-pat (pat vmap)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
+     (let ((s (string-downcase (str pat))))
+       (if (or (equal s "_") (equal s "else") (fx= (at s 0) 58)) vmap (put vmap s nil))))
+    ((pairp pat)
+     (if (and (symbolp (car pat)) (not (null (car pat))) (equal (string-downcase (str (car pat))) "quote"))
+       vmap
+       (xar-t21-shadow-pat-list (cdr pat) vmap)))
+    (t vmap)))
+
+;; Shadow every pattern variable across a sub-pattern list.
+(def- xar-t21-shadow-pat-list (ps vmap)
+  (if (not (pairp ps)) vmap (xar-t21-shadow-pat-list (cdr ps) (xar-t21-shadow-pat (car ps) vmap))))
+
+;; Walk a list of expressions under `vmap`, returning `(values new-exprs inferred-types)`.
+(def- xar-t21-walk-exprs (xs vmap idx (scope str) (lang str) acc-e acc-t)
+  (if (not (pairp xs))
+    (values (reverse acc-e) (reverse acc-t))
+    (bind (e ty) (xar-t21-walk-expr (car xs) vmap idx scope lang)
+      (xar-t21-walk-exprs (cdr xs) vmap idx scope lang (cons e acc-e) (cons ty acc-t)))))
+
+;; Walk `let` / `let*` / `par-let` bindings, propagating declared or inferred RHS types into `inner`.
+(def- xar-t21-walk-let (bs outer inner (star bool) idx (scope str) (lang str) acc)
+  (if (not (pairp bs))
+    (values (reverse acc) inner)
+    (let ((b (car bs)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xar-t21-walk-let (cdr bs) outer inner star idx scope lang (cons b acc))
+        (bind (sym ht dty) (xar-split-let-lhs (car b))
+          (bind (e ity) (xar-t21-walk-expr (cadr b) (if star inner outer) idx scope lang)
+            (let ((ty (if ht dty ity)))
+              (xar-t21-walk-let (cdr bs) outer (put inner (string-downcase (str sym)) ty) star idx scope lang
+                (cons (cons (car b) (cons e (cddr b))) acc)))))))))
+
+;; Walk `cond`, `case`, or `match` clauses, respecting pattern binder shadowing in `match`.
+(def- xar-t21-walk-clauses (cls (mode str) vmap idx (scope str) (lang str) acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((c (car cls)))
+      (if (not (pairp c))
+        (xar-t21-walk-clauses (cdr cls) mode vmap idx scope lang (cons c acc))
+        (let ((vm1 (if (equal mode "match") (xar-t21-shadow-pat (car c) vmap) vmap)))
+          (bind (hd _ht) (if (equal mode "cond") (xar-t21-walk-expr (car c) vmap idx scope lang) (values (car c) nil))
+            (bind (bs _ts) (xar-t21-walk-exprs (cdr c) vm1 idx scope lang nil nil)
+              (xar-t21-walk-clauses (cdr cls) mode vmap idx scope lang (cons (cons hd bs) acc)))))))))
+
+;; Unwrap a nullable `(? T)` type when passing through `__xar_t18_nonnil`.
+(def- xar-t21-unwrap-opt (ty)
+  (if (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?") (pairp (cdr ty)))
+    (cadr ty)
+    ty))
+
+;; Lower an unshadowed Pillar C vector builtin call into `(__xar_t21_vecop op fam args...)`, failing closed when unknown or mismatched.
+(def- xar-t21-lower-vecop ((hn str) es ts idx (scope str) (lang str))
+  (let ((want (xar-t21-vecop-arity hn))
+        (got (xar-proper-list-len es)))
+    (if (not (fx= got want))
+      (error (cat "render: " hn " arity mismatch is not supported in " lang))
+      (let* ((t0 (if (pairp ts) (car ts) nil))
+             (fam0 (xar-t21-type-family t0 idx scope 0)))
+        (cond
+          ((null fam0)
+           (error (cat "render: " hn " on " (xar-t21-nonvec-label t0 idx scope 0) " is not supported in " lang)))
+          ((equal hn "vec-append")
+           (let* ((t1 (cadr ts))
+                  (fam1 (xar-t21-type-family t1 idx scope 0)))
+             (cond
+               ((null fam1)
+                (error (cat "render: vec-append on " (xar-t21-nonvec-label t1 idx scope 0) " is not supported in " lang)))
+               ((not (equal fam0 fam1))
+                (error (cat "render: vec-append on " fam0 " and " fam1 " is not supported in " lang)))
+               (t (values (cons '__xar_t21_vecop (cons hn (cons fam0 es))) t0)))))
+          (t (values (cons '__xar_t21_vecop (cons hn (cons fam0 es))) t0)))))))
+
+;; Walk one expression for Pillar C vector builtins, preserving all metadata slots of T15/T18/T18B markers.
+(def- xar-t21-walk-expr (x vmap idx (scope str) (lang str))
+  (cond
+    ((null x) (values nil nil))
+    ((eq x t) (values t 'bool))
+    ((numberp x) (values x (if (f64p x) 'f64 'i64)))
+    ((stringp x) (values x 'str))
+    ((symbolp x) (values x (get vmap (string-downcase (str x)))))
+    ((not (and (pairp x) (xar-proper-list-p x) (symbolp (car x)) (not (null (car x)))))
+     (if (pairp x)
+       (bind (es _ts) (xar-t21-walk-exprs x vmap idx scope lang nil nil) (values es nil))
+       (values x nil)))
+    (t
+     (let ((hd (car x))
+           (hn (string-downcase (str (car x)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "quasiquote")) (values x nil))
+         ((and (equal hn "->>") (not (has vmap "->>")) (xar-t21-forms-has-vecop-p (list (cdr x))))
+          (xar-t21-walk-expr (xar-desugar-thread (cdr x) nil) vmap idx scope lang))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr x)))
+          (bind (bs vm2) (xar-t21-walk-let (cadr x) vmap vmap (equal hn "let*") idx scope lang nil)
+            (bind (es ts) (xar-t21-walk-exprs (cddr x) vm2 idx scope lang nil nil)
+              (values (cons hd (cons bs es)) (if (null ts) nil (car (reverse ts)))))))
+         ((and (or (equal hn "bind") (equal hn "mv-let")) (pairp (cdr x)) (pairp (cddr x)))
+          (bind (rhs _rt) (xar-t21-walk-expr (nth 2 x) vmap idx scope lang)
+            (let ((vm2 (xar-t21-bind-vars (cadr x) vmap)))
+              (bind (es ts) (xar-t21-walk-exprs (cdr (cddr x)) vm2 idx scope lang nil nil)
+                (values (cons hd (cons (cadr x) (cons rhs es))) (if (null ts) nil (car (reverse ts))))))))
+         ((and (equal hn "lambda") (pairp (cdr x)))
+          (let ((vm2 (xar-t21-bind-params (cadr x) vmap)))
+            (bind (es _ts) (xar-t21-walk-exprs (cddr x) vm2 idx scope lang nil nil)
+              (values (cons hd (cons (cadr x) es)) nil))))
+         ((and (equal hn "if") (fx>= (xar-proper-list-len x) 3))
+          (bind (es ts) (xar-t21-walk-exprs (cdr x) vmap idx scope lang nil nil)
+            (let* ((ft (if (pairp (cdr ts)) (xar-t21-type-family (cadr ts) idx scope 0) nil))
+                   (fe (if (pairp (cddr ts)) (xar-t21-type-family (nth 2 ts) idx scope 0) nil))
+                   (rt (if (and (not (null ft)) (equal ft fe)) (cadr ts) nil)))
+              (values (cons hd es) rt))))
+         ((or (equal hn "progn") (equal hn "with-arena"))
+          (bind (es ts) (xar-t21-walk-exprs (cdr x) vmap idx scope lang nil nil)
+            (values (cons hd es) (if (null ts) nil (car (reverse ts))))))
+         ((equal hn "cond")
+          (values (cons hd (xar-t21-walk-clauses (cdr x) "cond" vmap idx scope lang nil)) nil))
+         ((and (or (equal hn "case") (equal hn "match")) (pairp (cdr x)))
+          (bind (sc _st) (xar-t21-walk-expr (cadr x) vmap idx scope lang)
+            (values (cons hd (cons sc (xar-t21-walk-clauses (cddr x) hn vmap idx scope lang nil))) nil)))
+         ((and (equal hn "__xar_t18_nonnil") (pairp (cdr x)))
+          (bind (e2 t2) (xar-t21-walk-expr (cadr x) vmap idx scope lang)
+            (values (list hd e2) (xar-t21-unwrap-opt t2))))
+         ((and (equal hn "__xar_t18_as") (pairp (cdr x)) (pairp (cddr x)))
+          (bind (e2 _t2) (xar-t21-walk-expr (nth 2 x) vmap idx scope lang)
+            (values (list hd (cadr x) e2) (cadr x))))
+         ((or (equal hn "__xar_t18b_dyn_pack") (equal hn "__xar_t18b_dyn_call")
+              (equal hn "__xar_t15_call") (equal hn "__xar_t15_generic")
+              (equal hn "__xar_t18_kind") (equal hn "__xar_t18_nominal"))
+          (if (pairp (cdr x))
+            (bind (es _ts) (xar-t21-walk-exprs (cddr x) vmap idx scope lang nil nil)
+              (values (cons hd (cons (cadr x) es)) nil))
+            (values x nil)))
+         ((and (equal hn "__xar_t18_field") (fx= (xar-proper-list-len x) 4))
+          (bind (e2 _t2) (xar-t21-walk-expr (nth 2 x) vmap idx scope lang)
+            (values (list hd (cadr x) e2 (nth 3 x)) nil)))
+         (t
+          (bind (es ts) (xar-t21-walk-exprs (cdr x) vmap idx scope lang nil nil)
+            (let ((is-vecop (and (fx> (xar-t21-vecop-arity hn) 0)
+                                 (not (has vmap hn))
+                                 (null (xar-t21-idx-get idx "def/" hn scope)))))
+              (if is-vecop
+                (xar-t21-lower-vecop hn es ts idx scope lang)
+                (let ((bty (if (has vmap hn) nil (xar-t21-builtin-ret-ty hn))))
+                  (values (cons hd es)
+                    (cond
+                      ((not (null bty)) bty)
+                      ((has vmap hn) nil)
+                      (t (xar-t21-idx-get idx "ret/" hn scope))))))))))))))
+
+;; Split a `def` tail past optional `-> ret`, `!caps`, and `requires`/`ensures`/`decreases` clauses into `(values pre body)`.
+(def- xar-t21-split-def-prefix (rest acc)
+  (cond
+    ((not (pairp rest)) (values (reverse acc) nil))
+    ((and (symbolp (car rest)) (eq (car rest) '->) (pairp (cdr rest)) (pairp (cddr rest)))
+     (xar-t21-split-def-prefix (cddr rest) (cons (cadr rest) (cons (car rest) acc))))
+    ((and (pairp (cdr rest))
+          (or (and (symbolp (car rest)) (not (null (car rest))) (fx> (len (str (car rest))) 1)
+                   (fx= (at (str (car rest)) 0) 33))
+              (and (pairp (car rest)) (symbolp (car (car rest))) (not (null (car (car rest))))
+                   (fx> (len (str (car (car rest)))) 1) (fx= (at (str (car (car rest))) 0) 33))))
+     (xar-t21-split-def-prefix (cdr rest) (cons (car rest) acc)))
+    ((and (pairp (cdr rest)) (pairp (car rest)) (symbolp (car (car rest))) (not (null (car (car rest))))
+          (let ((ch (string-downcase (str (car (car rest))))))
+            (or (equal ch "requires") (equal ch "ensures") (equal ch "decreases"))))
+     (xar-t21-split-def-prefix (cdr rest) (cons (car rest) acc)))
+    (t (values (reverse acc) rest))))
+
+;; Walk a `def`/`def-`/`defun`/`defun-local` body under its declared parameter types.
+(def- xar-t21-walk-def (f idx (scope str) (lang str))
+  (let* ((params (nth 2 f))
+         (vmap (xar-t21-bind-params params (map)))
+         (rest (cdr (cddr f))))
+    (bind (pre body) (xar-t21-split-def-prefix rest nil)
+      (bind (b2 _ts) (xar-t21-walk-exprs body vmap idx scope lang nil nil)
+        (cons (car f) (cons (cadr f) (cons params (xar-append-fast pre b2))))))))
+
+;; Walk top-level and inline-module forms for Pillar C vector builtins.
+(def- xar-t21-walk-forms (forms idx (scope str) (lang str) acc)
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (cond
+        ((not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+         (bind (e2 _t) (xar-t21-walk-expr f (map) idx scope lang)
+           (xar-t21-walk-forms rem idx scope lang (cons e2 acc))))
+        (t
+         (let ((hn (string-downcase (str (car f))))
+               (flen (xar-proper-list-len f)))
+           (cond
+             ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
+              (let ((body2 (xar-t21-walk-forms (cddr f) idx (string-downcase (str (cadr f))) lang nil)))
+                (xar-t21-walk-forms rem idx scope lang (cons (cons (car f) (cons (cadr f) body2)) acc))))
+             ((and (fx>= flen 3)
+                   (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+                   (xar-fn-hdr-p (cadr f)))
+              (xar-t21-walk-forms rem idx scope lang (cons (xar-t21-walk-def f idx scope lang) acc)))
+             ((xar-impl-form-p f)
+              (let* ((mems (xar-impl-members f))
+                     (mems2 (xar-t21-walk-forms mems idx scope lang nil))
+                     (nf (if (eq (cddr f) mems)
+                           (cons (car f) (cons (cadr f) mems2))
+                           (cons (car f) (cons (cadr f) (cons (nth 2 f) mems2))))))
+                (xar-t21-walk-forms rem idx scope lang (cons nf acc))))
+             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+                  (equal hn "type") (equal hn "trait") (equal hn "import")
+                  (equal hn "export") (equal hn "defmacro"))
+              (xar-t21-walk-forms rem idx scope lang (cons f acc)))
+             (t
+              (bind (e2 _t) (xar-t21-walk-expr f (map) idx scope lang)
+                (xar-t21-walk-forms rem idx scope lang (cons e2 acc)))))))))))
+
+;; Entry point called by `xar-t11-prepare`: lower Pillar C vector builtins with six-family checking and fail-closed diagnostics.
+(def xar-t21-prepare-vecops (forms (lang str))
+  (if (not (xar-t21-forms-has-vecop-p (list forms)))
+    forms
+    (let ((idx (xar-t21-build-idx forms "" (map))))
+      (xar-t21-walk-forms forms idx "" lang nil))))
+
+;;; ============================================================================
+;;; Section 3: Per-Target Call Emitters for `__xar_t21_vecop`
+;;; ============================================================================
+
+;; Map `(op, fam)` to the checked Python or Erlang helper function name.
+(def- xar-t21-snake-helper ((op str) (fam str) (is-erl bool)) -> str
+  (cond
+    ((equal op "vec-append")
+     (cond
+       (is-erl
+        (cond ((equal fam "u8-vec") "al_vec_append_u8")
+              ((or (equal fam "i32-vec") (equal fam "f32-vec")) "al_vec_append32")
+              (t "al_vec_append")))
+       ((equal fam "i64-vec") "al_i64_vec_append")
+       ((equal fam "f64-vec") "al_f64_vec_append")
+       ((equal fam "f32-vec") "al_f32_vec_append")
+       ((equal fam "i32-vec") "al_i32_vec_append")
+       ((equal fam "u8-vec") "al_u8_vec_append")
+       (t "al_vec_append")))
+    ((equal op "vec-push")
+     (cond ((equal fam "i64-vec") "al_i64_vec_push")
+           ((equal fam "f64-vec") "al_f64_vec_push")
+           ((equal fam "f32-vec") "al_f32_vec_push")
+           ((equal fam "i32-vec") "al_i32_vec_push")
+           ((equal fam "u8-vec") "al_u8_vec_push")
+           (t "al_vec_push")))
+    ((equal op "vec-sub") "al_vec_sub")
+    ((equal op "vec-take") "al_vec_take")
+    ((equal op "vec-drop") "al_vec_drop")
+    (t "al_vec_tail")))
+
+;; Map `(op, fam)` to the checked Rust helper function name.
+(def- xar-t21-rust-helper ((op str) (fam str)) -> str
+  (cond
+    ((equal op "vec-append")
+     (cond ((equal fam "u8-vec") "al_vec_append_u8")
+           ((or (equal fam "i32-vec") (equal fam "f32-vec")) "al_vec_append_32")
+           (t "al_vec_append")))
+    ((equal op "vec-push")
+     (cond ((equal fam "i32-vec") "al_vec_push_i32")
+           ((equal fam "u8-vec") "al_vec_push_u8")
+           ((equal fam "f32-vec") "al_vec_push_f32")
+           (t "al_vec_push")))
+    ((equal op "vec-sub") "al_vec_sub")
+    ((equal op "vec-take") "al_vec_take")
+    ((equal op "vec-drop") "al_vec_drop")
+    (t "al_vec_tail")))
+
+;; Map `(op, fam)` to the checked camelCase helper name for JS/TS, Go, Swift, or Kotlin.
+(def- xar-t21-camel-helper ((op str) (fam str) (lang str)) -> str
+  (cond
+    ((equal op "vec-append") "alVecAppend")
+    ((equal op "vec-push")
+     (cond
+       ((and (or (equal lang "js") (equal lang "ts")) (equal fam "i64-vec")) "alVecPushI64")
+       ((and (or (equal lang "go") (equal lang "swift")) (equal fam "i32-vec")) "alVecPushI32")
+       ((and (or (equal lang "go") (equal lang "swift")) (equal fam "u8-vec")) "alVecPushU8")
+       ((and (or (equal lang "go") (equal lang "swift")) (equal fam "f32-vec")) "alVecPushF32")
+       (t "alVecPush")))
+    ((equal op "vec-sub") "alVecSub")
+    ((equal op "vec-take") "alVecTake")
+    ((equal op "vec-drop") "alVecDrop")
+    (t "alVecTail")))
+
+;; Render `(__xar_t21_vecop op fam args...)` for Python, JavaScript, TypeScript, and Rust.
+(def xar-t21-render-pjtr (args env stbl (lang str)) -> str
+  (let* ((op (car args))
+         (fam (cadr args))
+         (vals (xar-render-expr-list (cddr args) env stbl lang nil)))
+    (cond
+      ((equal lang "py")
+       (cat (xar-t21-snake-helper op fam nil) "(" (string-join vals ", ") ")"))
+      ((or (equal lang "js") (equal lang "ts"))
+       (cat (xar-t21-camel-helper op fam lang) "(" (string-join vals ", ") ")"))
+      (t
+       (let* ((fn (xar-t21-rust-helper op fam))
+              (raws (cddr args))
+              (a0 (if (xar-t21-rust-is-bor-var-p (car raws) stbl)
+                    (car vals)
+                    (cat "&(" (car vals) ")"))))
+         (cond
+           ((equal op "vec-append")
+            (let ((a1 (if (xar-t21-rust-is-bor-var-p (cadr raws) stbl)
+                        (cadr vals)
+                        (cat "&(" (cadr vals) ")"))))
+              (cat fn "(" a0 ", " a1 ")")))
+           ((equal op "vec-tail") (cat fn "(" a0 ")"))
+           (t (cat fn "(" a0 ", " (string-join (cdr vals) ", ") ")"))))))))
+
+;; Render `(__xar_t21_vecop op fam args...)` for Go.
+(def xar-t21-render-go (args env stbl) -> str
+  (let* ((op (car args))
+         (fam (cadr args))
+         (vals (xar-go-render-expr-list (cddr args) env stbl nil)))
+    (cat (xar-t21-camel-helper op fam "go") "(" (string-join vals ", ") ")")))
+
+;; Render `(__xar_t21_vecop op fam args...)` for C++20.
+(def xar-t21-render-cpp (args env stbl) -> str
+  (let* ((op (car args))
+         (vals (xar-cpp-render-expr-list (cddr args) env stbl nil))
+         (fn (cond ((equal op "vec-append") "al_vec_append")
+                   ((equal op "vec-push") "al_vec_push")
+                   ((equal op "vec-sub") "al_vec_sub")
+                   ((equal op "vec-take") "al_vec_take")
+                   ((equal op "vec-drop") "al_vec_drop")
+                   (t "al_vec_tail"))))
+    (cat fn "(" (string-join vals ", ") ")")))
+
+;; Render `(__xar_t21_vecop op fam args...)` for Erlang, returning `(values code used)`.
+(def xar-t21-render-erl (args env stbl)
+  (let ((op (car args))
+        (fam (cadr args)))
+    (bind (vals u1) (xar-erl-expr-list (cddr args) env stbl nil)
+      (values (cat (xar-t21-snake-helper op fam t) "(" (string-join vals ", ") ")") u1))))
+
+;; Render `(__xar_t21_vecop op fam args...)` for Swift.
+(def xar-t21-render-swift (args env stbl) -> str
+  (let* ((op (car args))
+         (fam (cadr args))
+         (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
+    (cat (xar-t21-camel-helper op fam "swift") "(" (string-join vals ", ") ")")))
+
+;; Render `(__xar_t21_vecop op fam args...)` for Kotlin.
+(def xar-t21-render-kotlin (args env stbl) -> str
+  (let* ((op (car args))
+         (fam (cadr args))
+         (vals (xar-kt-render-expr-list (cddr args) env stbl nil)))
+    (cat (xar-t21-camel-helper op fam "kotlin") "(" (string-join vals ", ") ")")))
+
+;;; ============================================================================
+;;; Section 4: Checked, Family-Preserving Prelude Helpers
+;;; ============================================================================
+
+;; Test whether `body` calls helper `name(` so preludes emit only referenced helpers.
+(def- xar-t21-uses-p ((body str) (name str)) -> bool
+  (xar-str-contains-p body (cat name "(")))
+
+;; Emit checked Python prelude helpers for all six vector families used in `body`.
+(def- xar-t21-py-prelude ((body str)) -> str
+  (let* ((u-app (xar-t21-uses-p body "al_vec_append"))
+         (u-ai64 (xar-t21-uses-p body "al_i64_vec_append"))
+         (u-af64 (xar-t21-uses-p body "al_f64_vec_append"))
+         (u-af32 (xar-t21-uses-p body "al_f32_vec_append"))
+         (u-ai32 (xar-t21-uses-p body "al_i32_vec_append"))
+         (u-au8 (xar-t21-uses-p body "al_u8_vec_append"))
+         (u-p (xar-t21-uses-p body "al_vec_push"))
+         (u-pi64 (xar-t21-uses-p body "al_i64_vec_push"))
+         (u-pf64 (xar-t21-uses-p body "al_f64_vec_push"))
+         (u-pf32 (xar-t21-uses-p body "al_f32_vec_push"))
+         (u-pi32 (xar-t21-uses-p body "al_i32_vec_push"))
+         (u-pu8 (xar-t21-uses-p body "al_u8_vec_push"))
+         (u-tk (xar-t21-uses-p body "al_vec_take"))
+         (u-dr (xar-t21-uses-p body "al_vec_drop"))
+         (u-tl (xar-t21-uses-p body "al_vec_tail"))
+         (u-sub (or (xar-t21-uses-p body "al_vec_sub") u-tk u-dr u-tl))
+         (u-any-app (or u-app u-ai64 u-af64 u-af32 u-ai32 u-au8)))
+    (cat
+      (if u-any-app
+        (cat "def _al_vec_append_max(a, b, max_len):\n"
+             "    if not isinstance(a, list) or not isinstance(b, list): raise TypeError(\"vec-append: expected vector\")\n"
+             "    if len(a) + len(b) > max_len: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*a, *b]\n") "")
+      (if u-app "def al_vec_append(a, b): return _al_vec_append_max(a, b, 33554432)\n" "")
+      (if u-ai64 "def al_i64_vec_append(a, b): return _al_vec_append_max(a, b, 33554432)\n" "")
+      (if u-af64 "def al_f64_vec_append(a, b): return _al_vec_append_max(a, b, 33554432)\n" "")
+      (if u-af32 "def al_f32_vec_append(a, b): return _al_vec_append_max(a, b, 134217724)\n" "")
+      (if u-ai32 "def al_i32_vec_append(a, b): return _al_vec_append_max(a, b, 134217724)\n" "")
+      (if u-au8 "def al_u8_vec_append(a, b): return _al_vec_append_max(a, b, 268435456)\n" "")
+      (if u-p
+        (cat "def al_vec_push(v, x):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected vector\")\n"
+             "    if len(v) >= 33554432: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, x]\n") "")
+      (if u-pi64
+        (cat "def al_i64_vec_push(v, x):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected i64-vec\")\n"
+             "    if type(x) is not int or x < -(1 << 63) or x > (1 << 63) - 1: raise ValueError(\"i64 out of range\")\n"
+             "    if len(v) >= 33554432: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, x]\n") "")
+      (if u-pf64
+        (cat "def al_f64_vec_push(v, x):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected f64-vec\")\n"
+             "    if type(x) not in (int, float): raise TypeError(\"f64-vec: expected number\")\n"
+             "    if len(v) >= 33554432: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, float(x)]\n") "")
+      (if u-pf32
+        (cat "def al_f32_vec_push(v, x):\n"
+             "    import math, struct\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected f32-vec\")\n"
+             "    if type(x) not in (int, float): raise TypeError(\"f32-vec: expected number\")\n"
+             "    fx = float(x)\n"
+             "    try: fx = struct.unpack(\"f\", struct.pack(\"f\", fx))[0]\n"
+             "    except OverflowError: fx = math.copysign(float(\"inf\"), fx)\n"
+             "    if len(v) >= 134217724: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, fx]\n") "")
+      (if u-pi32
+        (cat "def al_i32_vec_push(v, x):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected i32-vec\")\n"
+             "    if type(x) is not int or x < -2147483648 or x > 2147483647: raise ValueError(\"i32 out of range\")\n"
+             "    if len(v) >= 134217724: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, x]\n") "")
+      (if u-pu8
+        (cat "def al_u8_vec_push(v, x):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-push: expected u8-vec\")\n"
+             "    if type(x) is not int or x < 0 or x > 255: raise ValueError(\"u8 out of range\")\n"
+             "    if len(v) >= 268435456: raise IndexError(\"vector size limit exceeded\")\n"
+             "    return [*v, x]\n") "")
+      (if u-sub
+        (cat "def al_vec_sub(v, lo, hi):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-sub: expected vector\")\n"
+             "    if type(lo) is not int or type(hi) is not int: raise TypeError(\"vec-sub: expected integer bounds\")\n"
+             "    if lo < 0 or hi < lo or hi > len(v): raise IndexError(\"Index out of bounds\")\n"
+             "    return v[lo:hi]\n") "")
+      (if u-tk
+        (cat "def al_vec_take(v, k):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-take: expected vector\")\n"
+             "    if type(k) is not int: raise TypeError(\"vec-take: expected integer\")\n"
+             "    return al_vec_sub(v, 0, k)\n") "")
+      (if u-dr
+        (cat "def al_vec_drop(v, k):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-drop: expected vector\")\n"
+             "    if type(k) is not int: raise TypeError(\"vec-drop: expected integer\")\n"
+             "    return al_vec_sub(v, k, len(v))\n") "")
+      (if u-tl
+        (cat "def al_vec_tail(v):\n"
+             "    if not isinstance(v, list): raise TypeError(\"vec-tail: expected vector\")\n"
+             "    return al_vec_sub(v, 1, len(v))\n") ""))))
+
+;; Emit checked family-preserving JavaScript or TypeScript prelude helpers for `alVecAppend` / `alVecPush*` / `alVecSub*`.
+(def- xar-t21-jsts-prelude ((body str) (ts bool)) -> str
+  (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
+         (u-p (xar-t21-uses-p body "alVecPush"))
+         (u-pi64 (xar-t21-uses-p body "alVecPushI64"))
+         (u-tk (xar-t21-uses-p body "alVecTake"))
+         (u-dr (xar-t21-uses-p body "alVecDrop"))
+         (u-tl (xar-t21-uses-p body "alVecTail"))
+         (u-sub (or (xar-t21-uses-p body "alVecSub") u-tk u-dr u-tl))
+         (u-max (or u-app u-p u-sub))
+         (a (if ts ": any" ""))
+         (r (if ts ": any" "")))
+    (cat
+      (if u-max
+        (cat "function _alVecMax(v" a ")" (if ts ": number" "") " {\n"
+             "  if (Array.isArray(v) || v instanceof Float64Array) return 33554432;\n"
+             "  if (v instanceof Float32Array || v instanceof Int32Array) return 134217724;\n"
+             "  if (v instanceof Uint8Array) return 268435456;\n"
+             "  return -1;\n"
+             "}\n") "")
+      (if u-app
+        (cat (if ts
+               (cat "function alVecAppend(a: Readonly<Float64Array>, b: Readonly<Float64Array>): Float64Array;\n"
+                    "function alVecAppend(a: Readonly<Float32Array>, b: Readonly<Float32Array>): Float32Array;\n"
+                    "function alVecAppend(a: Readonly<Int32Array>, b: Readonly<Int32Array>): Int32Array;\n"
+                    "function alVecAppend(a: Readonly<Uint8Array>, b: Readonly<Uint8Array>): Uint8Array;\n"
+                    "function alVecAppend<T>(a: readonly T[], b: readonly T[]): T[];\n") "")
+             "function alVecAppend(a" a ", b" a ")" r " {\n"
+             "  const maxLen = _alVecMax(a);\n"
+             "  if (maxLen < 0) throw new TypeError(\"vec-append: expected vector\");\n"
+             "  if (_alVecMax(b) < 0 || a.constructor !== b.constructor) throw new TypeError(\"vec-append: vector family mismatch\");\n"
+             "  if (a.length + b.length > maxLen) throw new RangeError(\"vector size limit exceeded\");\n"
+             "  if (Array.isArray(a)) return [...a, ...b];\n"
+             "  const out = new a.constructor(a.length + b.length);\n"
+             "  out.set(a, 0); out.set(b, a.length); return out;\n"
+             "}\n") "")
+      (if u-p
+        (cat (if ts
+               (cat "function alVecPush(v: Readonly<Float64Array>, x: number | bigint): Float64Array;\n"
+                    "function alVecPush(v: Readonly<Float32Array>, x: number | bigint): Float32Array;\n"
+                    "function alVecPush(v: Readonly<Int32Array>, x: bigint): Int32Array;\n"
+                    "function alVecPush(v: Readonly<Uint8Array>, x: bigint): Uint8Array;\n"
+                    "function alVecPush<T>(v: readonly T[], x: T): T[];\n") "")
+             "function alVecPush(v" a ", x" a ")" r " {\n"
+             "  const maxLen = _alVecMax(v);\n"
+             "  if (maxLen < 0) throw new TypeError(\"vec-push: expected vector\");\n"
+             "  if (Array.isArray(v)) {\n"
+             "    if (v.length >= maxLen) throw new RangeError(\"vector size limit exceeded\");\n"
+             "    return [...v, x];\n"
+             "  }\n"
+             "  let elem" (if ts ": number" "") ";\n"
+             "  if (v instanceof Float64Array) {\n"
+             "    if (typeof x !== \"number\" && typeof x !== \"bigint\") throw new TypeError(\"f64-vec: expected number\");\n"
+             "    elem = Number(x);\n"
+             "  } else if (v instanceof Float32Array) {\n"
+             "    if (typeof x !== \"number\" && typeof x !== \"bigint\") throw new TypeError(\"f32-vec: expected number\");\n"
+             "    elem = Math.fround(Number(x));\n"
+             "  } else if (v instanceof Int32Array) {\n"
+             "    if (typeof x !== \"bigint\" || x < -2147483648n || x > 2147483647n) throw new RangeError(\"i32 out of range\");\n"
+             "    elem = Number(x);\n"
+             "  } else {\n"
+             "    if (typeof x !== \"bigint\" || x < 0n || x > 255n) throw new RangeError(\"u8 out of range\");\n"
+             "    elem = Number(x);\n"
+             "  }\n"
+             "  if (v.length >= maxLen) throw new RangeError(\"vector size limit exceeded\");\n"
+             "  const out = new v.constructor(v.length + 1);\n"
+             "  out.set(v, 0); out[v.length] = elem; return out;\n"
+             "}\n") "")
+      (if u-pi64
+        (cat "function alVecPushI64(v" (if ts ": readonly bigint[]" "") ", x" (if ts ": bigint" "") ")" (if ts ": bigint[]" "") " {\n"
+             "  if (!Array.isArray(v)) throw new TypeError(\"vec-push: expected i64-vec\");\n"
+             "  if (typeof x !== \"bigint\" || x < -9223372036854775808n || x > 9223372036854775807n) throw new RangeError(\"i64 out of range\");\n"
+             "  if (v.length >= 33554432) throw new RangeError(\"vector size limit exceeded\");\n"
+             "  return [...v, x];\n"
+             "}\n") "")
+      (if u-sub
+        (cat (if ts
+               (cat "function alVecSub(v: Readonly<Float64Array>, lo: bigint, hi: bigint): Float64Array;\n"
+                    "function alVecSub(v: Readonly<Float32Array>, lo: bigint, hi: bigint): Float32Array;\n"
+                    "function alVecSub(v: Readonly<Int32Array>, lo: bigint, hi: bigint): Int32Array;\n"
+                    "function alVecSub(v: Readonly<Uint8Array>, lo: bigint, hi: bigint): Uint8Array;\n"
+                    "function alVecSub<T>(v: readonly T[], lo: bigint, hi: bigint): T[];\n") "")
+             "function alVecSub(v" a ", lo" a ", hi" a ")" r " {\n"
+             "  if (_alVecMax(v) < 0) throw new TypeError(\"vec-sub: expected vector\");\n"
+             "  if (typeof lo !== \"bigint\" || typeof hi !== \"bigint\") throw new TypeError(\"index must be an integer\");\n"
+             "  const i = Number(lo), j = Number(hi);\n"
+             "  if (i < 0 || j < i || j > v.length) throw new RangeError(\"Index out of bounds\");\n"
+             "  return Array.isArray(v) ? v.slice(i, j) : new v.constructor(v.subarray(i, j));\n"
+             "}\n") "")
+      (if u-tk
+        (cat (if ts
+               (cat "function alVecTake(v: Readonly<Float64Array>, k: bigint): Float64Array;\n"
+                    "function alVecTake(v: Readonly<Float32Array>, k: bigint): Float32Array;\n"
+                    "function alVecTake(v: Readonly<Int32Array>, k: bigint): Int32Array;\n"
+                    "function alVecTake(v: Readonly<Uint8Array>, k: bigint): Uint8Array;\n"
+                    "function alVecTake<T>(v: readonly T[], k: bigint): T[];\n") "")
+             "function alVecTake(v" a ", k" a ")" r " { return alVecSub(v, 0n, k); }\n") "")
+      (if u-dr
+        (cat (if ts
+               (cat "function alVecDrop(v: Readonly<Float64Array>, k: bigint): Float64Array;\n"
+                    "function alVecDrop(v: Readonly<Float32Array>, k: bigint): Float32Array;\n"
+                    "function alVecDrop(v: Readonly<Int32Array>, k: bigint): Int32Array;\n"
+                    "function alVecDrop(v: Readonly<Uint8Array>, k: bigint): Uint8Array;\n"
+                    "function alVecDrop<T>(v: readonly T[], k: bigint): T[];\n") "")
+             "function alVecDrop(v" a ", k" a ")" r " {\n"
+             "  if (_alVecMax(v) < 0) throw new TypeError(\"vec-drop: expected vector\");\n"
+             "  return alVecSub(v, k, BigInt(v.length));\n"
+             "}\n") "")
+      (if u-tl
+        (cat (if ts
+               (cat "function alVecTail(v: Readonly<Float64Array>): Float64Array;\n"
+                    "function alVecTail(v: Readonly<Float32Array>): Float32Array;\n"
+                    "function alVecTail(v: Readonly<Int32Array>): Int32Array;\n"
+                    "function alVecTail(v: Readonly<Uint8Array>): Uint8Array;\n"
+                    "function alVecTail<T>(v: readonly T[]): T[];\n") "")
+             "function alVecTail(v" a ")" r " {\n"
+             "  if (_alVecMax(v) < 0) throw new TypeError(\"vec-tail: expected vector\");\n"
+             "  return alVecSub(v, 1n, BigInt(v.length));\n"
+             "}\n") ""))))
+
+;; Emit checked family-preserving Rust prelude helpers for `al_vec_*` used in `body`.
+(def- xar-t21-rust-prelude ((body str)) -> str
+  (let* ((u-a (xar-t21-uses-p body "al_vec_append"))
+         (u-a32 (xar-t21-uses-p body "al_vec_append_32"))
+         (u-au8 (xar-t21-uses-p body "al_vec_append_u8"))
+         (u-p (xar-t21-uses-p body "al_vec_push"))
+         (u-pi32 (xar-t21-uses-p body "al_vec_push_i32"))
+         (u-pu8 (xar-t21-uses-p body "al_vec_push_u8"))
+         (u-pf32 (xar-t21-uses-p body "al_vec_push_f32"))
+         (u-tk (xar-t21-uses-p body "al_vec_take"))
+         (u-dr (xar-t21-uses-p body "al_vec_drop"))
+         (u-tl (xar-t21-uses-p body "al_vec_tail"))
+         (u-sub (or (xar-t21-uses-p body "al_vec_sub") u-tk u-dr u-tl)))
+    (cat
+      (if (or u-a u-a32 u-au8)
+        "fn _al_vec_append_max<T: Clone>(a: &[T], b: &[T], max_len: usize) -> Vec<T> { if a.len().checked_add(b.len()).map_or(true, |n| n > max_len) { panic!(\"vector size limit exceeded\"); } [a, b].concat() }\n" "")
+      (if u-a "fn al_vec_append<T: Clone>(a: &[T], b: &[T]) -> Vec<T> { _al_vec_append_max(a, b, 33554432) }\n" "")
+      (if u-a32 "fn al_vec_append_32<T: Clone>(a: &[T], b: &[T]) -> Vec<T> { _al_vec_append_max(a, b, 134217724) }\n" "")
+      (if u-au8 "fn al_vec_append_u8(a: &[u8], b: &[u8]) -> Vec<u8> { _al_vec_append_max(a, b, 268435456) }\n" "")
+      (if u-p "fn al_vec_push<T: Clone>(v: &[T], x: T) -> Vec<T> { if v.len() >= 33554432 { panic!(\"vector size limit exceeded\"); } let mut out = v.to_vec(); out.push(x); out }\n" "")
+      (if u-pi32 "fn al_vec_push_i32(v: &[i32], x: i64) -> Vec<i32> { let e = i32::try_from(x).expect(\"i32 out of range\"); if v.len() >= 134217724 { panic!(\"vector size limit exceeded\"); } let mut out = v.to_vec(); out.push(e); out }\n" "")
+      (if u-pu8 "fn al_vec_push_u8(v: &[u8], x: i64) -> Vec<u8> { let e = u8::try_from(x).expect(\"u8 out of range\"); if v.len() >= 268435456 { panic!(\"vector size limit exceeded\"); } let mut out = v.to_vec(); out.push(e); out }\n" "")
+      (if u-pf32 "fn al_vec_push_f32(v: &[f32], x: f64) -> Vec<f32> { if v.len() >= 134217724 { panic!(\"vector size limit exceeded\"); } let mut out = v.to_vec(); out.push(x as f32); out }\n" "")
+      (if u-sub "fn al_vec_sub<T: Clone>(v: &[T], lo: i64, hi: i64) -> Vec<T> { if lo < 0 || hi < lo || (hi as usize) > v.len() { panic!(\"Index out of bounds\"); } v[lo as usize..hi as usize].to_vec() }\n" "")
+      (if u-tk "fn al_vec_take<T: Clone>(v: &[T], k: i64) -> Vec<T> { al_vec_sub(v, 0, k) }\n" "")
+      (if u-dr "fn al_vec_drop<T: Clone>(v: &[T], k: i64) -> Vec<T> { al_vec_sub(v, k, v.len() as i64) }\n" "")
+      (if u-tl "fn al_vec_tail<T: Clone>(v: &[T]) -> Vec<T> { al_vec_sub(v, 1, v.len() as i64) }\n" ""))))
+
+;; Dispatch Pillar C prelude emission for Python, JavaScript, TypeScript, and Rust.
+(def xar-t21-pjtr-prelude ((body str) (lang str)) -> str
+  (cond
+    ((equal lang "py") (xar-t21-py-prelude body))
+    ((equal lang "js") (xar-t21-jsts-prelude body nil))
+    ((equal lang "ts") (xar-t21-jsts-prelude body t))
+    (t (xar-t21-rust-prelude body))))
+
+;; Emit checked family-preserving Go prelude helpers for `alVecAppend`, `alVecPush*`, and `alVecSub*`.
+(def xar-t21-go-prelude ((body str)) -> str
+  (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
+         (u-p (xar-t21-uses-p body "alVecPush"))
+         (u-pi32 (xar-t21-uses-p body "alVecPushI32"))
+         (u-pu8 (xar-t21-uses-p body "alVecPushU8"))
+         (u-pf32 (xar-t21-uses-p body "alVecPushF32"))
+         (u-tk (xar-t21-uses-p body "alVecTake"))
+         (u-dr (xar-t21-uses-p body "alVecDrop"))
+         (u-tl (xar-t21-uses-p body "alVecTail"))
+         (u-sub (or (xar-t21-uses-p body "alVecSub") u-tk u-dr u-tl)))
+    (cat
+      (if u-app
+        (cat "func alVecMaxLen[T any](v []T) int {\n"
+             "\tswitch any(v).(type) {\n"
+             "\tcase []uint8:\n\t\treturn 268435456\n"
+             "\tcase []int32, []float32:\n\t\treturn 134217724\n"
+             "\tdefault:\n\t\treturn 33554432\n"
+             "\t}\n}\n"
+             "func alVecAppend[T any](a, b []T) []T {\n"
+             "\tif len(a)+len(b) > alVecMaxLen(a) {\n\t\tpanic(\"vector size limit exceeded\")\n\t}\n"
+             "\tout := make([]T, len(a)+len(b))\n"
+             "\tcopy(out, a)\n\tcopy(out[len(a):], b)\n\treturn out\n}\n") "")
+      (if u-p
+        (cat "func alVecPush[T any](v []T, x T) []T {\n"
+             "\tif len(v) >= 33554432 {\n\t\tpanic(\"vector size limit exceeded\")\n\t}\n"
+             "\tout := make([]T, len(v)+1)\n"
+             "\tcopy(out, v)\n\tout[len(v)] = x\n\treturn out\n}\n") "")
+      (if u-pi32
+        (cat "func alVecPushI32(v []int32, x int64) []int32 {\n"
+             "\tif x < -2147483648 || x > 2147483647 {\n\t\tpanic(\"i32 out of range\")\n\t}\n"
+             "\tif len(v) >= 134217724 {\n\t\tpanic(\"vector size limit exceeded\")\n\t}\n"
+             "\tout := make([]int32, len(v)+1)\n"
+             "\tcopy(out, v)\n\tout[len(v)] = int32(x)\n\treturn out\n}\n") "")
+      (if u-pu8
+        (cat "func alVecPushU8(v []uint8, x int64) []uint8 {\n"
+             "\tif x < 0 || x > 255 {\n\t\tpanic(\"u8 out of range\")\n\t}\n"
+             "\tif len(v) >= 268435456 {\n\t\tpanic(\"vector size limit exceeded\")\n\t}\n"
+             "\tout := make([]uint8, len(v)+1)\n"
+             "\tcopy(out, v)\n\tout[len(v)] = uint8(x)\n\treturn out\n}\n") "")
+      (if u-pf32
+        (cat "func alVecPushF32(v []float32, x float64) []float32 {\n"
+             "\tif len(v) >= 134217724 {\n\t\tpanic(\"vector size limit exceeded\")\n\t}\n"
+             "\tout := make([]float32, len(v)+1)\n"
+             "\tcopy(out, v)\n\tout[len(v)] = float32(x)\n\treturn out\n}\n") "")
+      (if u-sub
+        (cat "func alVecSub[T any](v []T, lo, hi int64) []T {\n"
+             "\tif lo < 0 || hi < lo || hi > int64(len(v)) {\n\t\tpanic(\"Index out of bounds\")\n\t}\n"
+             "\tout := make([]T, hi-lo)\n"
+             "\tcopy(out, v[lo:hi])\n\treturn out\n}\n") "")
+      (if u-tk "func alVecTake[T any](v []T, k int64) []T { return alVecSub(v, 0, k) }\n" "")
+      (if u-dr "func alVecDrop[T any](v []T, k int64) []T { return alVecSub(v, k, int64(len(v))) }\n" "")
+      (if u-tl "func alVecTail[T any](v []T) []T { return alVecSub(v, 1, int64(len(v))) }\n" ""))))
+
+;; Checked C++20 `al_vec_push` definition validating six-family lane conversions, types, and max sizes.
+(def xar-t21-cpp-vec-push-def () -> str
+  (cat "template <typename C, typename V> inline C al_vec_push(C c, const V& v) {\n"
+       "  using DC = std::decay_t<C>;\n"
+       "  if constexpr (requires { typename DC::value_type; c.size(); c.push_back(std::declval<typename DC::value_type>()); } && !std::is_same_v<DC, std::string>) {\n"
+       "    using E = typename DC::value_type;\n"
+       "    using DV = std::decay_t<V>;\n"
+       "    constexpr std::size_t max_len = std::is_same_v<E, uint8_t> ? 268435456u : ((std::is_same_v<E, int32_t> || std::is_same_v<E, float>) ? 134217724u : 33554432u);\n"
+       "    if constexpr (std::is_same_v<E, uint8_t>) {\n"
+       "      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error(\"u8-vec: expected integer\");\n"
+       "      const int64_t iv = static_cast<int64_t>(v);\n"
+       "      if (iv < 0 || iv > 255) throw std::runtime_error(\"u8 out of range\");\n"
+       "      if (c.size() >= max_len) throw std::out_of_range(\"vector size limit exceeded\");\n"
+       "      c.push_back(static_cast<uint8_t>(iv));\n"
+       "    } else if constexpr (std::is_same_v<E, int32_t>) {\n"
+       "      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error(\"i32-vec: expected integer\");\n"
+       "      const int64_t iv = static_cast<int64_t>(v);\n"
+       "      if (iv < -2147483648LL || iv > 2147483647LL) throw std::runtime_error(\"i32 out of range\");\n"
+       "      if (c.size() >= max_len) throw std::out_of_range(\"vector size limit exceeded\");\n"
+       "      c.push_back(static_cast<int32_t>(iv));\n"
+       "    } else if constexpr (std::is_same_v<E, int64_t>) {\n"
+       "      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error(\"i64-vec: expected integer\");\n"
+       "      if (c.size() >= max_len) throw std::out_of_range(\"vector size limit exceeded\");\n"
+       "      c.push_back(static_cast<int64_t>(v));\n"
+       "    } else if constexpr (std::is_same_v<E, float> || std::is_same_v<E, double>) {\n"
+       "      if constexpr (!std::is_arithmetic_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error(\"float-vec: expected number\");\n"
+       "      if (c.size() >= max_len) throw std::out_of_range(\"vector size limit exceeded\");\n"
+       "      c.push_back(static_cast<E>(v));\n"
+       "    } else {\n"
+       "      if (c.size() >= max_len) throw std::out_of_range(\"vector size limit exceeded\");\n"
+       "      c.push_back(static_cast<E>(v));\n"
+       "    }\n"
+       "    return c;\n"
+       "  } else { (void)v; throw std::runtime_error(\"vec-push: expected vector\"); }\n"
+       "}\n"))
+
+;; Emit checked C++20 prelude helpers for `al_vec_append`, `al_vec_sub`, `al_vec_take`, `al_vec_drop`, and `al_vec_tail`.
+(def xar-t21-cpp-prelude ((body str)) -> str
+  (let* ((u-app (xar-t21-uses-p body "al_vec_append"))
+         (u-tk (xar-t21-uses-p body "al_vec_take"))
+         (u-dr (xar-t21-uses-p body "al_vec_drop"))
+         (u-tl (xar-t21-uses-p body "al_vec_tail"))
+         (u-sub (or (xar-t21-uses-p body "al_vec_sub") u-tk u-dr u-tl)))
+    (cat
+      (if u-app
+        (cat "template <typename E> inline std::vector<E> al_vec_append(const std::vector<E>& a, const std::vector<E>& b) {\n"
+             "  constexpr std::size_t max_len = std::is_same_v<E, uint8_t> ? 268435456u : ((std::is_same_v<E, int32_t> || std::is_same_v<E, float>) ? 134217724u : 33554432u);\n"
+             "  if (a.size() > max_len || b.size() > max_len - a.size()) throw std::out_of_range(\"vector size limit exceeded\");\n"
+             "  std::vector<E> out; out.reserve(a.size() + b.size());\n"
+             "  out.insert(out.end(), a.begin(), a.end());\n"
+             "  out.insert(out.end(), b.begin(), b.end());\n"
+             "  return out;\n"
+             "}\n") "")
+      (if u-sub
+        (cat "template <typename E> inline std::vector<E> al_vec_sub(const std::vector<E>& v, int64_t lo, int64_t hi) {\n"
+             "  if (lo < 0 || hi < lo || static_cast<std::size_t>(hi) > v.size()) throw std::out_of_range(\"Index out of bounds\");\n"
+             "  return std::vector<E>(v.begin() + lo, v.begin() + hi);\n"
+             "}\n") "")
+      (if u-tk "template <typename E> inline std::vector<E> al_vec_take(const std::vector<E>& v, int64_t k) { return al_vec_sub(v, 0, k); }\n" "")
+      (if u-dr "template <typename E> inline std::vector<E> al_vec_drop(const std::vector<E>& v, int64_t k) { return al_vec_sub(v, k, static_cast<int64_t>(v.size())); }\n" "")
+      (if u-tl "template <typename E> inline std::vector<E> al_vec_tail(const std::vector<E>& v) { return al_vec_sub(v, 1, static_cast<int64_t>(v.size())); }\n" ""))))
+
+;; Emit checked Erlang prelude helpers for all six vector families used in `body`.
+(def xar-t21-erl-prelude ((body str)) -> str
+  (let* ((u-a (xar-t21-uses-p body "al_vec_append"))
+         (u-a32 (xar-t21-uses-p body "al_vec_append32"))
+         (u-au8 (xar-t21-uses-p body "al_vec_append_u8"))
+         (u-p (xar-t21-uses-p body "al_vec_push"))
+         (u-pi64 (xar-t21-uses-p body "al_i64_vec_push"))
+         (u-pi32 (xar-t21-uses-p body "al_i32_vec_push"))
+         (u-pu8 (xar-t21-uses-p body "al_u8_vec_push"))
+         (u-pf64 (xar-t21-uses-p body "al_f64_vec_push"))
+         (u-pf32 (xar-t21-uses-p body "al_f32_vec_push"))
+         (u-tk (xar-t21-uses-p body "al_vec_take"))
+         (u-dr (xar-t21-uses-p body "al_vec_drop"))
+         (u-tl (xar-t21-uses-p body "al_vec_tail"))
+         (u-sub (or (xar-t21-uses-p body "al_vec_sub") u-tk u-dr u-tl)))
+    (cat
+      (if (or u-a u-a32 u-au8)
+        (cat "al_vec_append_max({al_vec, A}, {al_vec, B}, Max) when is_list(A), is_list(B) ->\n"
+             "    case length(A) + length(B) =< Max of true -> {al_vec, A ++ B}; false -> erlang:error(badarg) end;\n"
+             "al_vec_append_max(_, _, _) -> erlang:error(badarg).\n\n") "")
+      (if u-a "al_vec_append(A, B) -> al_vec_append_max(A, B, 33554432).\n\n" "")
+      (if u-a32 "al_vec_append32(A, B) -> al_vec_append_max(A, B, 134217724).\n\n" "")
+      (if u-au8 "al_vec_append_u8(A, B) -> al_vec_append_max(A, B, 268435456).\n\n" "")
+      (if u-p
+        (cat "al_vec_push({al_vec, V}, X) when is_list(V) ->\n"
+             "    case length(V) < 33554432 of true -> {al_vec, V ++ [X]}; false -> erlang:error(badarg) end;\n"
+             "al_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-pi64
+        (cat "al_i64_vec_push({al_vec, V}, X) when is_list(V), is_integer(X), X >= -9223372036854775808, X =< 9223372036854775807 ->\n"
+             "    case length(V) < 33554432 of true -> {al_vec, V ++ [X]}; false -> erlang:error(badarg) end;\n"
+             "al_i64_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-pi32
+        (cat "al_i32_vec_push({al_vec, V}, X) when is_list(V), is_integer(X), X >= -2147483648, X =< 2147483647 ->\n"
+             "    case length(V) < 134217724 of true -> {al_vec, V ++ [X]}; false -> erlang:error(badarg) end;\n"
+             "al_i32_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-pu8
+        (cat "al_u8_vec_push({al_vec, V}, X) when is_list(V), is_integer(X), X >= 0, X =< 255 ->\n"
+             "    case length(V) < 268435456 of true -> {al_vec, V ++ [X]}; false -> erlang:error(badarg) end;\n"
+             "al_u8_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-pf64
+        (cat "al_f64_vec_push({al_vec, V}, X) when is_list(V), is_number(X) ->\n"
+             "    case length(V) < 33554432 of true -> {al_vec, V ++ [float(X)]}; false -> erlang:error(badarg) end;\n"
+             "al_f64_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-pf32
+        (cat "al_f32_vec_push({al_vec, V}, X) when is_list(V), is_number(X) ->\n"
+             "    <<F:32/float>> = <<(float(X)):32/float>>,\n"
+             "    case length(V) < 134217724 of true -> {al_vec, V ++ [F]}; false -> erlang:error(badarg) end;\n"
+             "al_f32_vec_push(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-sub
+        (cat "al_vec_sub({al_vec, V}, Lo, Hi) when is_list(V), is_integer(Lo), is_integer(Hi), Lo >= 0, Lo =< Hi ->\n"
+             "    case Hi =< length(V) of true -> {al_vec, lists:sublist(V, Lo + 1, Hi - Lo)}; false -> erlang:error(badarg) end;\n"
+             "al_vec_sub(_, _, _) -> erlang:error(badarg).\n\n") "")
+      (if u-tk
+        (cat "al_vec_take({al_vec, V}, K) when is_list(V), is_integer(K) -> al_vec_sub({al_vec, V}, 0, K);\n"
+             "al_vec_take(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-dr
+        (cat "al_vec_drop({al_vec, V}, K) when is_list(V), is_integer(K) -> al_vec_sub({al_vec, V}, K, length(V));\n"
+             "al_vec_drop(_, _) -> erlang:error(badarg).\n\n") "")
+      (if u-tl
+        (cat "al_vec_tail({al_vec, V}) when is_list(V) -> al_vec_sub({al_vec, V}, 1, length(V));\n"
+             "al_vec_tail(_) -> erlang:error(badarg).\n\n") ""))))
+
+;; Emit checked family-preserving Swift prelude helpers for `alVecAppend`, `alVecPush*`, and `alVecSub*`.
+(def xar-t21-swift-prelude ((body str)) -> str
+  (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
+         (u-p (xar-t21-uses-p body "alVecPush"))
+         (u-pi32 (xar-t21-uses-p body "alVecPushI32"))
+         (u-pu8 (xar-t21-uses-p body "alVecPushU8"))
+         (u-pf32 (xar-t21-uses-p body "alVecPushF32"))
+         (u-tk (xar-t21-uses-p body "alVecTake"))
+         (u-dr (xar-t21-uses-p body "alVecDrop"))
+         (u-tl (xar-t21-uses-p body "alVecTail"))
+         (u-sub (or (xar-t21-uses-p body "alVecSub") u-tk u-dr u-tl))
+         (code
+           (cat
+             (if u-app
+               (cat "private func alVecAppend<T>(_ a: [T], _ b: [T]) -> [T] {\n"
+                    "    let maxLen = T.self == UInt8.self ? 268435456 : ((T.self == Int32.self || T.self == Float.self) ? 134217724 : 33554432)\n"
+                    "    if a.count + b.count > maxLen { fatalError(\"vector size limit exceeded\") }\n"
+                    "    return a + b\n}\n") "")
+             (if u-p
+               (cat "private func alVecPush<T>(_ v: [T], _ x: T) -> [T] {\n"
+                    "    if v.count >= 33554432 { fatalError(\"vector size limit exceeded\") }\n"
+                    "    return v + [x]\n}\n") "")
+             (if u-pi32
+               (cat "private func alVecPushI32(_ v: [Int32], _ x: Int64) -> [Int32] {\n"
+                    "    guard let e = Int32(exactly: x) else { fatalError(\"i32 out of range\") }\n"
+                    "    if v.count >= 134217724 { fatalError(\"vector size limit exceeded\") }\n"
+                    "    return v + [e]\n}\n") "")
+             (if u-pu8
+               (cat "private func alVecPushU8(_ v: [UInt8], _ x: Int64) -> [UInt8] {\n"
+                    "    guard let e = UInt8(exactly: x) else { fatalError(\"u8 out of range\") }\n"
+                    "    if v.count >= 268435456 { fatalError(\"vector size limit exceeded\") }\n"
+                    "    return v + [e]\n}\n") "")
+             (if u-pf32
+               (cat "private func alVecPushF32(_ v: [Float], _ x: Double) -> [Float] {\n"
+                    "    if v.count >= 134217724 { fatalError(\"vector size limit exceeded\") }\n"
+                    "    return v + [Float(x)]\n}\n") "")
+             (if u-sub
+               (cat "private func alVecSub<T>(_ v: [T], _ lo: Int64, _ hi: Int64) -> [T] {\n"
+                    "    if lo < 0 || hi < lo || hi > Int64(v.count) { fatalError(\"Index out of bounds\") }\n"
+                    "    return Array(v[Int(lo)..<Int(hi)])\n}\n") "")
+             (if u-tk "private func alVecTake<T>(_ v: [T], _ k: Int64) -> [T] { alVecSub(v, 0, k) }\n" "")
+             (if u-dr "private func alVecDrop<T>(_ v: [T], _ k: Int64) -> [T] { alVecSub(v, k, Int64(v.count)) }\n" "")
+             (if u-tl "private func alVecTail<T>(_ v: [T]) -> [T] { alVecSub(v, 1, Int64(v.count)) }\n" ""))))
+    (if (fx= (len code) 0) "" (cat code "\n"))))
+
+;; Emit Kotlin six-family overloads for `alVecAppend` and `alVecPush`.
+(def- xar-t21-kotlin-prelude-ap ((u-app bool) (u-p bool)) -> str
+  (cat
+    (if u-app
+      (cat "private fun <T> alVecAppend(a: List<T>, b: List<T>): List<T> { if (a.size + b.size > 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n"
+           "private fun alVecAppend(a: LongArray, b: LongArray): LongArray { if (a.size + b.size > 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n"
+           "private fun alVecAppend(a: DoubleArray, b: DoubleArray): DoubleArray { if (a.size + b.size > 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n"
+           "private fun alVecAppend(a: FloatArray, b: FloatArray): FloatArray { if (a.size + b.size > 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n"
+           "private fun alVecAppend(a: IntArray, b: IntArray): IntArray { if (a.size + b.size > 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n"
+           "private fun alVecAppend(a: ByteArray, b: ByteArray): ByteArray { if (a.size + b.size > 268435456) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return a + b }\n") "")
+    (if u-p
+      (cat "private fun <T> alVecPush(v: List<T>, x: T): List<T> { if (v.size >= 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x }\n"
+           "private fun alVecPush(v: LongArray, x: Long): LongArray { if (v.size >= 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x }\n"
+           "private fun alVecPush(v: DoubleArray, x: Double): DoubleArray { if (v.size >= 33554432) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x }\n"
+           "private fun alVecPush(v: FloatArray, x: Double): FloatArray { if (v.size >= 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toFloat() }\n"
+           "private fun alVecPush(v: IntArray, x: Long): IntArray { if (x < Int.MIN_VALUE || x > Int.MAX_VALUE) throw IllegalArgumentException(\"i32 out of range\"); if (v.size >= 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toInt() }\n"
+           "private fun alVecPush(v: ByteArray, x: Long): ByteArray { if (x < 0L || x > 255L) throw IllegalArgumentException(\"u8 out of range\"); if (v.size >= 268435456) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toByte() }\n") "")))
+
+;; Emit Kotlin six-family overloads for `alVecSub`, `alVecTake`, `alVecDrop`, and `alVecTail`.
+(def- xar-t21-kotlin-prelude-slice ((u-sub bool) (u-tk bool) (u-dr bool) (u-tl bool)) -> str
+  (cat
+    (if u-sub
+      (cat "private fun <T> alVecSub(v: List<T>, lo: Long, hi: Long): List<T> { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.subList(lo.toInt(), hi.toInt()).toList() }\n"
+           "private fun alVecSub(v: LongArray, lo: Long, hi: Long): LongArray { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.copyOfRange(lo.toInt(), hi.toInt()) }\n"
+           "private fun alVecSub(v: DoubleArray, lo: Long, hi: Long): DoubleArray { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.copyOfRange(lo.toInt(), hi.toInt()) }\n"
+           "private fun alVecSub(v: FloatArray, lo: Long, hi: Long): FloatArray { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.copyOfRange(lo.toInt(), hi.toInt()) }\n"
+           "private fun alVecSub(v: IntArray, lo: Long, hi: Long): IntArray { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.copyOfRange(lo.toInt(), hi.toInt()) }\n"
+           "private fun alVecSub(v: ByteArray, lo: Long, hi: Long): ByteArray { if (lo < 0L || hi < lo || hi > v.size.toLong()) throw IndexOutOfBoundsException(\"Index out of bounds\"); return v.copyOfRange(lo.toInt(), hi.toInt()) }\n") "")
+    (if u-tk
+      (cat "private fun <T> alVecTake(v: List<T>, k: Long): List<T> = alVecSub(v, 0L, k)\n"
+           "private fun alVecTake(v: LongArray, k: Long): LongArray = alVecSub(v, 0L, k)\n"
+           "private fun alVecTake(v: DoubleArray, k: Long): DoubleArray = alVecSub(v, 0L, k)\n"
+           "private fun alVecTake(v: FloatArray, k: Long): FloatArray = alVecSub(v, 0L, k)\n"
+           "private fun alVecTake(v: IntArray, k: Long): IntArray = alVecSub(v, 0L, k)\n"
+           "private fun alVecTake(v: ByteArray, k: Long): ByteArray = alVecSub(v, 0L, k)\n") "")
+    (if u-dr
+      (cat "private fun <T> alVecDrop(v: List<T>, k: Long): List<T> = alVecSub(v, k, v.size.toLong())\n"
+           "private fun alVecDrop(v: LongArray, k: Long): LongArray = alVecSub(v, k, v.size.toLong())\n"
+           "private fun alVecDrop(v: DoubleArray, k: Long): DoubleArray = alVecSub(v, k, v.size.toLong())\n"
+           "private fun alVecDrop(v: FloatArray, k: Long): FloatArray = alVecSub(v, k, v.size.toLong())\n"
+           "private fun alVecDrop(v: IntArray, k: Long): IntArray = alVecSub(v, k, v.size.toLong())\n"
+           "private fun alVecDrop(v: ByteArray, k: Long): ByteArray = alVecSub(v, k, v.size.toLong())\n") "")
+    (if u-tl
+      (cat "private fun <T> alVecTail(v: List<T>): List<T> = alVecSub(v, 1L, v.size.toLong())\n"
+           "private fun alVecTail(v: LongArray): LongArray = alVecSub(v, 1L, v.size.toLong())\n"
+           "private fun alVecTail(v: DoubleArray): DoubleArray = alVecSub(v, 1L, v.size.toLong())\n"
+           "private fun alVecTail(v: FloatArray): FloatArray = alVecSub(v, 1L, v.size.toLong())\n"
+           "private fun alVecTail(v: IntArray): IntArray = alVecSub(v, 1L, v.size.toLong())\n"
+           "private fun alVecTail(v: ByteArray): ByteArray = alVecSub(v, 1L, v.size.toLong())\n") "")))
+
+;; Emit checked six-family Kotlin prelude helpers referenced by `body`.
+(def xar-t21-kotlin-prelude ((body str)) -> str
+  (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
+         (u-p (xar-t21-uses-p body "alVecPush"))
+         (u-tk (xar-t21-uses-p body "alVecTake"))
+         (u-dr (xar-t21-uses-p body "alVecDrop"))
+         (u-tl (xar-t21-uses-p body "alVecTail"))
+         (u-sub (or (xar-t21-uses-p body "alVecSub") u-tk u-dr u-tl))
+         (code (cat (xar-t21-kotlin-prelude-ap u-app u-p)
+                    (xar-t21-kotlin-prelude-slice u-sub u-tk u-dr u-tl))))
+    (if (fx= (len code) 0) "" (cat code "\n"))))

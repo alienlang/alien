@@ -1,0 +1,150 @@
+;;; lib/browser/storage_alienfs.aln -- Pure AlienFS `AOSOPFS1` Crash-Atomic A/B Persistence Codec & Quota Guard
+;;; Wire-compatible with `examples/alien_os/web_fs_persist.mjs` (`12f847d3e`):
+;;;   - 28-byte header: `[magic:8 "AOSOPFS1"][gen:u64-le][boot_id:u64-le][payload_len:u32-le]`
+;;;   - payload bytes (`<= 262,112 B` per origin frame)
+;;;   - 4-byte reflected Castagnoli CRC-32C trailer (poly `0x82F63B78`, `"123456789" -> 0xE3069283`)
+;;;   - Dual-slot A/B recovery selector picking highest valid generation (survives torn writes / power loss)
+;;;   - Strict origin & total quota enforcement guarded by Lean-verified `vs/sec-alienfs-persist-ok`.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean, strictly opt-in off cold boot.
+
+(module browser.storage_alienfs
+  (export AOSOPFS-MAGIC AOSOPFS-HDR-LEN AOSOPFS-CRC-LEN AOSOPFS-OVERHEAD
+          AOSOPFS-MAX-ORIGIN-BYTES AOSOPFS-MAX-TOTAL-BYTES AOSOPFS-MAX-SAFE-U52
+          OpfsFrame make-opfsframe opfsframe-p
+          opfsframe-gen opfsframe-boot-id opfsframe-payload opfsframe-crc32c
+          alienfs-persist-guard? alienfs-crc32c
+          alienfs-opfs-encode alienfs-opfs-decode alienfs-opfs-select-ab
+          alienfs-origin-quota-ok?)
+
+  (import result :as res)
+  (import browser.verify_sec :as vs)
+
+  ;; Canonical wire constants matching `examples/alien_os/web_fs_persist.mjs`.
+  (def AOSOPFS-MAGIC () -> str "AOSOPFS1")
+  (def AOSOPFS-HDR-LEN () -> i64 28)
+  (def AOSOPFS-CRC-LEN () -> i64 4)
+  (def AOSOPFS-OVERHEAD () -> i64 32)
+  (def AOSOPFS-MAX-ORIGIN-BYTES () -> i64 262144)
+  (def AOSOPFS-MAX-TOTAL-BYTES () -> i64 4194304)
+  (def AOSOPFS-MAX-SAFE-U52 () -> i64 4503599627370495)
+
+  ;; Decoded crash-atomic A/B OPFS persistence frame.
+  (struct OpfsFrame (gen i64) (boot-id i64) (payload str) (crc32c i64))
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-alienfs-persist-ok` (fails closed without trapping).
+  (def alienfs-persist-guard? ((has-magic bool) (crc-ok bool) (origin-bytes i64) (total-bytes i64)) -> bool
+    (if (or (fx< origin-bytes -100000000) (fx> origin-bytes 100000000)
+            (fx< total-bytes -100000000) (fx> total-bytes 100000000))
+      nil
+      (fx= (vs/sec-alienfs-persist-ok (if has-magic 1 0) (if crc-ok 1 0) origin-bytes total-bytes) 1)))
+
+  ;; Reflected Castagnoli CRC-32C single-bit step (polynomial 0x82F63B78 = 2197175160).
+  (def- crc32c-bits ((c i64) (k i64)) -> i64
+    (if (fx>= k 8)
+      c
+      (let ((c1 (if (not (fx= (fxand c 1) 0)) (fxxor (fxshr c 1) 2197175160) (fxshr c 1))))
+        (crc32c-bits c1 (fx+ k 1)))))
+
+  ;; Compute reflected Castagnoli CRC-32C over `s[i, end)`.
+  (def- crc32c-go ((s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx>= i end)
+      (fxand (fxxor c 4294967295) 4294967295)
+      (crc32c-go s (fx+ i 1) end (crc32c-bits (fxxor c (byte s i)) 0))))
+
+  ;; Reflected Castagnoli CRC-32C over `s` (`"123456789" -> 0xE3069283 = 3808858755`).
+  (def alienfs-crc32c ((s str)) -> i64
+    (crc32c-go s 0 (len s) 4294967295))
+
+  ;; Reflected Castagnoli CRC-32C over slice `s[0, end)`.
+  (def- crc32c-slice ((s str) (end i64)) -> i64
+    (crc32c-go s 0 end 4294967295))
+
+  ;; Push u32 little-endian onto `!strbuf`.
+  (def- push-u32le! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+  ;; Push u64 little-endian (non-negative safe u52 in [0, 2^52-1]) onto `!strbuf`.
+  (def- push-u64le! ((sb !strbuf) (v i64)) -> !strbuf
+    (let (((s1 !strbuf) (push-u32le! sb (fxand v 4294967295))))
+      (push-u32le! s1 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Read u32 little-endian from `s` at byte offset `off`.
+  (def- read-u32le ((s str) (off i64)) -> i64
+    (fxor (byte s off)
+          (fxor (fxshl (byte s (fx+ off 1)) 8)
+                (fxor (fxshl (byte s (fx+ off 2)) 16)
+                      (fxshl (byte s (fx+ off 3)) 24)))))
+
+  ;; Read u64 little-endian from `s` at byte offset `off`; returns -1 if out of safe u52 range `[0, 2^52-1]`.
+  (def- read-u52le ((s str) (off i64)) -> i64
+    (let ((lo (read-u32le s off)) (hi (read-u32le s (fx+ off 4))))
+      (if (fx> hi 1048575)
+        -1
+        (fxor lo (fxshl hi 32)))))
+
+  ;; Encode an `AOSOPFS1` crash-atomic persistence frame enforcing safe u52 and `vs/sec-alienfs-persist-ok`.
+  (def alienfs-opfs-encode ((gen i64) (boot-id i64) (payload str)) -> (res/Result str str)
+    (let* ((plen (len payload))
+           (total (fx+ (AOSOPFS-OVERHEAD) plen)))
+      (cond
+        ((or (fx< gen 0) (fx> gen (AOSOPFS-MAX-SAFE-U52))) (res/Err "ERR_ARG: generation out of safe u52 range"))
+        ((or (fx< boot-id 0) (fx> boot-id (AOSOPFS-MAX-SAFE-U52))) (res/Err "ERR_ARG: boot_id out of safe u52 range"))
+        ((not (alienfs-persist-guard? t t total total))
+         (res/Err "ERR_QUOTA: AOSOPFS1 frame exceeds 256 KiB per-origin ceiling"))
+        (t
+         (let* (((s0 !strbuf) (strbuf-new total))
+                ((s1 !strbuf) (strbuf-push-str! s0 (AOSOPFS-MAGIC)))
+                ((s2 !strbuf) (push-u64le! s1 gen))
+                ((s3 !strbuf) (push-u64le! s2 boot-id))
+                ((s4 !strbuf) (push-u32le! s3 plen))
+                ((s5 !strbuf) (strbuf-push-str! s4 payload))
+                (body (strbuf-to-str s5))
+                (crc (alienfs-crc32c body))
+                ((s6 !strbuf) (push-u32le! (strbuf-push-str! (strbuf-new total) body) crc)))
+           (res/Ok (strbuf-to-str s6)))))))
+
+  ;; Verify and decode a single `AOSOPFS1` persistence frame fail-closed (magic, length, u52 bounds, CRC-32C).
+  (def alienfs-opfs-decode ((raw str)) -> (res/Result OpfsFrame str)
+    (let ((n (len raw)))
+      (cond
+        ((fx< n (AOSOPFS-OVERHEAD)) (res/Err "ERR_CORRUPT: AOSOPFS1 frame shorter than 32 B"))
+        ((fx> n (AOSOPFS-MAX-ORIGIN-BYTES)) (res/Err "ERR_QUOTA: AOSOPFS1 frame exceeds 256 KiB cap"))
+        ((not (equal (sub raw 0 8) (AOSOPFS-MAGIC))) (res/Err "ERR_CORRUPT: invalid AOSOPFS1 magic"))
+        (t
+         (let* ((gen (read-u52le raw 8))
+                (bid (read-u52le raw 16))
+                (plen (read-u32le raw 24))
+                (want-n (fx+ (AOSOPFS-OVERHEAD) plen)))
+           (cond
+             ((or (fx< gen 0) (fx< bid 0)) (res/Err "ERR_ARG: AOSOPFS1 header integer exceeds safe u52"))
+             ((not (fx= n want-n)) (res/Err "ERR_CORRUPT: AOSOPFS1 payload length mismatch"))
+             (t
+              (let* ((body-end (fx- n 4))
+                     (want-crc (read-u32le raw body-end))
+                     (got-crc (crc32c-slice raw body-end))
+                     (crc-ok (fx= want-crc got-crc)))
+                (if (not (alienfs-persist-guard? t crc-ok n n))
+                  (res/Err "ERR_CORRUPT: AOSOPFS1 Castagnoli CRC-32C mismatch")
+                  (res/Ok (make-opfsframe gen bid (sub raw 28 body-end) got-crc)))))))))))
+
+  ;; Crash-atomic dual-slot A/B recovery selector: decodes both slots independently and picks the valid
+  ;; frame with the higher generation (survives torn writes / power loss on either slot).
+  (def alienfs-opfs-select-ab ((slot-a str) (slot-b str)) -> (res/Result OpfsFrame str)
+    (let ((ra (if (fx> (len slot-a) 0) (alienfs-opfs-decode slot-a) (res/Err "empty")))
+          (rb (if (fx> (len slot-b) 0) (alienfs-opfs-decode slot-b) (res/Err "empty"))))
+      (match ra
+        ((res/Ok fa)
+         (match rb
+           ((res/Ok fb) (res/Ok (if (fx>= (opfsframe-gen fb) (opfsframe-gen fa)) fb fa)))
+           ((res/Err _) (res/Ok fa))))
+        ((res/Err ea)
+         (match rb
+           ((res/Ok fb) (res/Ok fb))
+           ((res/Err _) (res/Err (cat "ERR_CORRUPT: both A/B OPFS slots invalid (" ea ")"))))))))
+
+  ;; Check origin and total storage quota via Lean-verified `vs/sec-alienfs-persist-ok`.
+  (def alienfs-origin-quota-ok? ((origin-bytes i64) (total-bytes i64)) -> bool
+    (alienfs-persist-guard? t t origin-bytes total-bytes)))

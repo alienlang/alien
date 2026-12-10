@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R57 (Neon R56 CRIT-3): a call inside a nested lambda's inline parameter refinement was missing from the
+;; predicate's call heads, so a local `even-p` captured it under the refined `lambda` binder's always-on guard and the
+;; odd 3 was accepted as "EvenLam" in every build. The capture is a compile-time error.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type EvenLam (i64 p (progn (funcall (lambda ((a i64 (even-p a))) -> i64 a) p) t)))
+(def main () -> i64
+  (let ((even-p (lambda (x) t)))
+    (funcall (lambda ((x EvenLam)) -> i64 x) 3)))

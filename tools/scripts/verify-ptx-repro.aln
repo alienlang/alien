@@ -1,0 +1,783 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
+;;;
+;;; Run without arguments to verify all 44 generator-backed headers under ext/ml/.
+;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
+;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 5
+;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc.
+
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import ptx_common :as pc)
+
+;; ===========================================================================
+;; Constants: Generator Table & PTX_ONLY SHA-256 Pins
+;; ===========================================================================
+
+;; Returns the CUDA runtime header shim used when compiling generic CUDA C blocks with nvcc.
+(def- cuda-shim () -> str
+  (cat "#pragma once\n"
+       "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
+       "#include \"crt/host_defines.h\"\n"))
+
+;; Returns the ordered list of all 44 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+(def- generators-list () -> (list (pair str str))
+  (list
+    (cons "rt_cuda_flash_attn" "nvrtc")
+    (cons "rt_cuda_jagged_attn" "nvrtc")
+    (cons "rt_cuda_pretrain" "nvrtc")
+    (cons "rt_cuda_dcn_prod" "nvcc")
+    (cons "rt_cuda_llama3" "nvcc")
+    (cons "rt_cuda_moe" "nvrtc")
+    (cons "rt_cuda_xform_ops" "nvcc")
+    (cons "rt_safetensors" "nvcc")
+    (cons "rt_cuda_awq_gptq" "nvcc")
+    (cons "rt_cuda_sparse24" "nvcc")
+    (cons "rt_cuda_w8a8" "nvcc")
+    (cons "rt_cuda_mxfp4" "nvcc")
+    (cons "rt_cuda_nvfp4" "nvcc")
+    (cons "rt_cuda_quant_suite" "nvcc")
+    (cons "rt_cuda_recsys_quant" "nvcc")
+    (cons "rt_cuda_serve_ext" "nvrtc")
+    (cons "rt_cuda_qwen3_moe" "nvcc")
+    (cons "rt_cuda_ann" "nvcc")
+    (cons "rt_cuda_grammar" "nvcc")
+    (cons "rt_cuda_vision_vit" "nvcc")
+    (cons "rt_cuda_hstu_prefix" "nvcc")
+    (cons "rt_dist_twoshot_ptx" "nvcc")
+    (cons "rt_cuda_deltanet" "nvcc")
+    (cons "rt_cuda_mamba2" "nvcc")
+    (cons "rt_cuda_qwen3_tp8" "nvcc")
+    (cons "rt_cuda_llama3_argmax" "nvcc")
+    (cons "rt_cuda_llama3_pp" "nvcc")
+    (cons "rt_cuda_deepseek_mla" "nvcc")
+    (cons "rt_cuda_llama4" "nvcc")
+    (cons "rt_cuda_kimi_fp8" "nvcc")
+    (cons "rt_cuda_mla_fp8" "nvcc")
+    (cons "rt_cuda_moe_w4_tc" "nvcc")
+    (cons "rt_cuda_vlm" "nvcc")
+    (cons "rt_cuda_qwen3_vl_tp8" "nvcc")
+    (cons "rt_cuda_flux" "nvcc")
+    (cons "rt_cuda_whisper" "nvcc")
+    (cons "rt_cuda_video_dit" "nvcc")
+    (cons "rt_cuda_tts" "nvcc")
+    (cons "rt_cuda_omni" "nvcc")
+    (cons "rt_cuda_omni_talker" "nvcc")
+    (cons "rt_cuda_conv1d_direct" "nvcc")
+    (cons "rt_cuda_rl" "nvcc")
+    (cons "rt_cuda_ep8_train" "nvcc")
+    (cons "rt_cuda_elastic_tbe" "nvcc")))
+
+;; Returns the ordered list of all 5 PTX_ONLY pinned #(stem symbol sha256) entries.
+(def- ptx-only-list () -> (list (tuple str str str))
+  (list
+    (vec "rt_cuda_llama3" "RT_L3_PTX" "310ccc570497e35f239ac2b8c9229de2d15c9a8e191d013ad8a5c8abb60291c0")
+    (vec "rt_cuda_pretrain" "RT_CUDA_PRETRAIN_PTX" "e7a42523919fcdd4dde2745264a40adde8d5ecb77a50b3c49cbb8d913ae0dcaf")
+    (vec "rt_safetensors" "RT_ST_PTX" "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4")
+    (vec "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" "396010e6b63f3ae3770444f7929053b864711f208ae1ff434f075e0b1d546c94")
+    (vec "rt_cuda_flash_attn" "RT_CUDA_FLASH_PTX" "d7e5d26c7a99ebd12067036bc76b1dd72bd1dd0f6144185d596409d6cba027bd")))
+
+;; Looks up the pinned SHA-256 for (stem, symbol), returning the hex string or nil if not PTX_ONLY.
+(def- lookup-ptx-only ((stem str) (sym-name str) (pins (list (tuple str str str)))) -> (? str)
+  (if (null pins)
+    nil
+    (let ((p (car pins)))
+      (if (and (equal (at p 0) stem) (equal (at p 1) sym-name))
+        (at p 2)
+        (lookup-ptx-only stem sym-name (cdr pins))))))
+
+;; Looks up the compiler kind ("nvrtc" or "nvcc") for stem in GENERATORS, or nil if unknown.
+(def- lookup-generator ((stem str) (gens (list (pair str str)))) -> (? str)
+  (cond
+    ((null gens) nil)
+    ((equal (car (car gens)) stem) (cdr (car gens)))
+    (t (lookup-generator stem (cdr gens)))))
+
+;; Returns t iff stem uses NVRTC 13.1 instead of 12.8.
+(def- nvrtc13-p ((stem str)) -> bool
+  (or (equal stem "rt_cuda_jagged_attn") (equal stem "rt_cuda_moe")))
+
+;; ===========================================================================
+;; NVRTC & NVCC Tooling
+;; ===========================================================================
+
+;; Returns the C11 dlopen/dlsym runner source for probing and invoking libnvrtc.
+(def- nvrtc-runner-c-source () -> str
+  (string-join
+    (list
+      "#include <dlfcn.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/stat.h>"
+      "typedef void *nvrtcProgram;"
+      "typedef int (*fn_ver)(int *, int *);"
+      "typedef int (*fn_create)(nvrtcProgram *, const char *, const char *, int, const char **, const char **);"
+      "typedef int (*fn_compile)(nvrtcProgram, int, const char **);"
+      "typedef int (*fn_log_sz)(nvrtcProgram, size_t *);"
+      "typedef int (*fn_log)(nvrtcProgram, char *);"
+      "typedef int (*fn_ptx_sz)(nvrtcProgram, size_t *);"
+      "typedef int (*fn_ptx)(nvrtcProgram, char *);"
+      "typedef int (*fn_destroy)(nvrtcProgram *);"
+      "static int check_ver(void *h, const char *want) {"
+      "    fn_ver fv = (fn_ver)dlsym(h, \"nvrtcVersion\");"
+      "    if (!fv) return 0;"
+      "    int maj = 0, min = 0;"
+      "    if (fv(&maj, &min) != 0) return 0;"
+      "    char buf[32];"
+      "    snprintf(buf, sizeof(buf), \"%d.%d\", maj, min);"
+      "    return strcmp(buf, want) == 0;"
+      "}"
+      "static char *read_all(const char *p) {"
+      "    FILE *f = fopen(p, \"rb\");"
+      "    if (!f) return NULL;"
+      "    fseek(f, 0, SEEK_END);"
+      "    long sz = ftell(f);"
+      "    fseek(f, 0, SEEK_SET);"
+      "    if (sz < 0) { fclose(f); return NULL; }"
+      "    char *b = (char *)malloc((size_t)sz + 1);"
+      "    if (!b) { fclose(f); return NULL; }"
+      "    if (sz > 0 && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); return NULL; }"
+      "    b[sz] = '\\0';"
+      "    fclose(f);"
+      "    return b;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "    if (argc >= 3 && strcmp(argv[1], \"--probe\") == 0) {"
+      "        const char *ver = argv[2];"
+      "        for (int i = 3; i < argc; ++i) {"
+      "            void *h = dlopen(argv[i], RTLD_NOW | RTLD_GLOBAL);"
+      "            if (!h) continue;"
+      "            if (check_ver(h, ver)) { printf(\"%s\\n\", argv[i]); return 0; }"
+      "            dlclose(h);"
+      "        }"
+      "        return 1;"
+      "    }"
+      "    if (argc >= 7 && strcmp(argv[1], \"--compile\") == 0) {"
+      "        const char *libpath = argv[2];"
+      "        const char *ver = argv[3];"
+      "        const char *srcpath = argv[4];"
+      "        const char *fname = argv[5];"
+      "        const char *outpath = argv[6];"
+      "        void *h = dlopen(libpath, RTLD_NOW | RTLD_GLOBAL);"
+      "        if (!h || !check_ver(h, ver)) { fprintf(stderr, \"libnvrtc %s load failed\\n\", ver); return 2; }"
+      "        if (libpath[0] == '/') {"
+      "            const char *sl = strrchr(libpath, '/');"
+      "            if (sl) {"
+      "                size_t dlen = (size_t)(sl - libpath);"
+      "                char bpath[1024];"
+      "                snprintf(bpath, sizeof(bpath), \"%.*s/libnvrtc-builtins.so.%s\", (int)dlen, libpath, ver);"
+      "                struct stat st;"
+      "                if (stat(bpath, &st) == 0 && S_ISREG(st.st_mode)) dlopen(bpath, RTLD_NOW | RTLD_GLOBAL);"
+      "            }"
+      "        }"
+      "        fn_create f_cr = (fn_create)dlsym(h, \"nvrtcCreateProgram\");"
+      "        fn_compile f_co = (fn_compile)dlsym(h, \"nvrtcCompileProgram\");"
+      "        fn_log_sz f_ls = (fn_log_sz)dlsym(h, \"nvrtcGetProgramLogSize\");"
+      "        fn_log f_lg = (fn_log)dlsym(h, \"nvrtcGetProgramLog\");"
+      "        fn_ptx_sz f_ps = (fn_ptx_sz)dlsym(h, \"nvrtcGetPTXSize\");"
+      "        fn_ptx f_px = (fn_ptx)dlsym(h, \"nvrtcGetPTX\");"
+      "        fn_destroy f_ds = (fn_destroy)dlsym(h, \"nvrtcDestroyProgram\");"
+      "        char *src = read_all(srcpath);"
+      "        if (!src) { fprintf(stderr, \"%s: read failed\\n\", fname); return 3; }"
+      "        nvrtcProgram prog = NULL;"
+      "        int st = f_cr(&prog, src, fname, 0, NULL, NULL);"
+      "        free(src);"
+      "        if (st != 0) { fprintf(stderr, \"%s: NVRTC API error %d\\n\", fname, st); return 4; }"
+      "        int nopts = argc - 7;"
+      "        const char **opts = nopts > 0 ? (const char **)(argv + 7) : NULL;"
+      "        int rc = f_co(prog, nopts, opts);"
+      "        size_t sz = 0;"
+      "        if (rc != 0) {"
+      "            if (f_ls(prog, &sz) == 0 && sz > 0) {"
+      "                char *lg = (char *)malloc(sz + 1);"
+      "                if (lg) { f_lg(prog, lg); lg[sz] = '\\0'; fprintf(stderr, \"%s: %s\\n\", fname, lg); free(lg); }"
+      "            } else { fprintf(stderr, \"%s: NVRTC compile error %d\\n\", fname, rc); }"
+      "            f_ds(&prog);"
+      "            return 5;"
+      "        }"
+      "        if (f_ps(prog, &sz) != 0) { f_ds(&prog); fprintf(stderr, \"%s: GetPTXSize failed\\n\", fname); return 6; }"
+      "        char *ptx = (char *)malloc(sz + 1);"
+      "        if (!ptx || f_px(prog, ptx) != 0) { free(ptx); f_ds(&prog); return 7; }"
+      "        f_ds(&prog);"
+      "        FILE *of = fopen(outpath, \"wb\");"
+      "        if (!of) { free(ptx); return 8; }"
+      "        size_t wlen = sz > 0 && ptx[sz - 1] == '\\0' ? sz - 1 : sz;"
+      "        fwrite(ptx, 1, wlen, of);"
+      "        fclose(of);"
+      "        free(ptx);"
+      "        return 0;"
+      "    }"
+      "    return 1;"
+      "}")
+    "\n"))
+
+;; Builds the candidate list of libnvrtc shared library paths for the requested version and env override.
+(def- nvrtc-candidates ((version str) (override str)) -> (list str) !exec
+  (let ((pref (sh/getenv override)))
+    (if (and (stringp pref) (fx> (len pref) 0))
+      (list pref)
+      (let* ((root (sh/getenv "ALIEN_NVRTC_ROOT"))
+             (base (list (cat "/usr/local/cuda-" version "/lib64/libnvrtc.so")))
+             (extra (if (and (stringp root) (fx> (len root) 0))
+                      (list (sh/path-join root (cat "cuda-" version "/lib64/libnvrtc.so"))
+                            (sh/path-join root (cat "cuda-no-rpath-" version "/libnvrtc.so")))
+                      nil))
+             (tail (list (cat "libnvrtc.so." version) "libnvrtc.so")))
+        (append base (append extra tail))))))
+
+;; Compiles the C11 nvrtc_runner helper into td and returns its path, or nil if compilation fails.
+(def- build-nvrtc-runner ((td str)) -> (? str) (!fs-ro !fs !exec)
+  (let ((cc-bin (pc/find-cc)))
+    (if (null cc-bin)
+      nil
+      (let* ((src (sh/path-join td "nvrtc_runner.c"))
+             (exe (sh/path-join td "nvrtc_runner"))
+             (_w (write-file src (nvrtc-runner-c-source)))
+             (ex (sh/exec-cmd (list cc-bin "-std=c11" "-O2" src "-ldl" "-o" exe) "")))
+        (if (fx= (at ex 0) 0) exe nil)))))
+
+;; Probes candidates with runner-exe for exact libnvrtc version, returning matching path or nil.
+(def- probe-nvrtc-lib ((runner-exe str) (version str) (override str)) -> (? str) !exec
+  (let* ((cands (nvrtc-candidates version override))
+         (ex (sh/exec-cmd (append (list runner-exe "--probe" version) cands) ""))
+         (out (s/trim (at ex 1))))
+    (if (and (fx= (at ex 0) 0) (fx> (len out) 0)) out nil)))
+
+;; Compiles CUDA C source via nvrtc_runner and returns the emitted PTX string.
+(def- nvrtc-compile ((runner-exe str) (libpath str) (version str) (td str)
+                     (source str) (filename str) (options (list str))) -> str (!fs-ro !fs !exec)
+  (let* ((src-p (sh/path-join td "in.cu"))
+         (out-p (sh/path-join td "out.ptx"))
+         (_w (write-file src-p source))
+         (argv (append (list runner-exe "--compile" libpath version src-p filename out-p) options))
+         (ex (sh/exec-cmd argv "")))
+    (if (not (fx= (at ex 0) 0))
+      (error (s/trim (at ex 2)))
+      (read-file out-p))))
+
+;; Locates nvcc from $NVCC, /usr/local/cuda-12.8/bin/nvcc, or PATH, returning path or nil.
+(def- find-nvcc () -> (? str) (!fs-ro !exec)
+  (let ((env-n (sh/getenv "NVCC")))
+    (cond
+      ((and (stringp env-n) (fx> (len env-n) 0))
+       (if (or (and (sh/file-p env-n) (sh/exec-p env-n)) (not (null (sh/which env-n)))) env-n nil))
+      ((and (sh/file-p "/usr/local/cuda-12.8/bin/nvcc") (sh/exec-p "/usr/local/cuda-12.8/bin/nvcc"))
+       "/usr/local/cuda-12.8/bin/nvcc")
+      (t (sh/which "nvcc")))))
+
+;; Compiles CUDA C source to sm_80 PTX using nvcc in a scratch directory with optional cuda_runtime.h shim.
+(def- nvcc-compile ((nvcc str) (source str) (filename str) (shim (? str)) (options (list str)))
+    -> str (!fs-ro !fs !exec !try)
+  (sh/with-temp-dir "ptx-repro"
+    (lambda (td)
+      (let* ((_w1 (write-file (sh/path-join td filename) source))
+             (_w2 (if (stringp shim) (write-file (sh/path-join td "cuda_runtime.h") shim) 0))
+             (argv (append (list nvcc "-ptx" "-arch=sm_80" "-I.")
+                           (append options (list filename "-o" "out.ptx"))))
+             (ex (sh/exec-in-dir td nil argv "")))
+        (if (not (fx= (at ex 0) 0))
+          (error (cat filename ": " (s/trim (at ex 2))))
+          (read-file (sh/path-join td "out.ptx")))))))
+
+;; ===========================================================================
+;; Source Parsing, .version Pinning & Recompilation Recipes
+;; ===========================================================================
+
+;; Returns t iff byte b is an ASCII word character (A-Z, a-z, 0-9, '_').
+(def- word-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95)))
+
+;; Returns t iff byte b is an ASCII decimal digit '0'..'9'.
+(def- digit-p ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Advances past word characters in text[i..n).
+(def- skip-word ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (word-p (byte text i))) (skip-word text (fx+ i 1) n) i))
+
+;; Advances past decimal digits in text[i..n).
+(def- skip-digits ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte text i))) (skip-digits text (fx+ i 1) n) i))
+
+;; Advances past ASCII whitespace (space, tab, LF, CR) in text[i..n).
+(def- skip-ws ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (byte text i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    (skip-ws text (fx+ i 1) n)
+    i))
+
+;; Scans source from pos for a line matching `---- <file>.cu (CUDA C reference source of <SYM>) ----\n...^#endif`.
+(def- find-ref-cu-block ((source str) (pos i64)) -> (tuple str str str)
+  (let* ((marker " (CUDA C reference source of ")
+         (mpos (string-find source marker pos)))
+    (if (fx< mpos 0)
+      (error "Missing CUDA C reference source block")
+      (let* ((ls0 (s/last-index-of (sub source 0 mpos) "\n"))
+             (line-start (if (fx< ls0 0) 0 (fx+ ls0 1)))
+             (prefix (sub source line-start mpos)))
+        (if (not (and (s/starts-with prefix "---- ") (s/ends-with prefix ".cu")))
+          (find-ref-cu-block source (fx+ mpos (len marker)))
+          (let* ((filename (sub prefix 5 (len prefix)))
+                 (sym0 (fx+ mpos (len marker)))
+                 (sym1 (skip-word source sym0 (len source)))
+                 (sym-name (sub source sym0 sym1))
+                 (hdr-end (string-find source "\n" sym1)))
+            (if (fx< hdr-end 0)
+              (error "Unterminated CUDA C reference header")
+              (let* ((body-start (fx+ hdr-end 1))
+                     (endif-pos (find-line-start-endif source body-start)))
+                (if (fx< endif-pos 0)
+                  (error "Missing #endif for CUDA C reference source block")
+                  (vec filename sym-name (sub source body-start endif-pos)))))))))))
+
+;; Parses `---- <file>.cu (CUDA C reference source of <SYM>) ----\n...^#endif` from source.
+(def- extract-ref-cu-block ((source str)) -> (tuple str str str)
+  (find-ref-cu-block source 0))
+
+;; Finds the first line starting with `#endif` at or after pos in source, or -1.
+(def- find-line-start-endif ((source str) (pos i64)) -> i64
+  (let ((idx (string-find source "#endif" pos)))
+    (cond
+      ((fx< idx 0) -1)
+      ((or (fx= idx 0) (fx= (byte source (fx- idx 1)) 10)) idx)
+      (t (find-line-start-endif source (fx+ idx 6))))))
+
+;; Returns t iff trimmed line matches `.pragma "used_bytes_mask <digits>";`.
+(def- used-bytes-mask-pragma-p ((line str)) -> bool
+  (let ((tln (s/trim-left line)))
+    (if (not (s/starts-with tln ".pragma \"used_bytes_mask "))
+      nil
+      (let* ((n (len tln))
+             (d0 25)
+             (d1 (skip-digits tln d0 n)))
+        (and (fx> d1 d0) (equal (sub tln d1 n) "\";"))))))
+
+;; Strips `^\s*\.pragma "used_bytes_mask \d+";\n` lines from jagged PTX output.
+(def- strip-used-bytes-mask ((lines (list str)) (acc (list str))) -> str
+  (cond
+    ((null lines) (string-join (reverse acc) "\n"))
+    ((used-bytes-mask-pragma-p (car lines))
+     (strip-used-bytes-mask (cdr lines) acc))
+    (t (strip-used-bytes-mask (cdr lines) (cons (car lines) acc)))))
+
+;; Compiles all 9 jagged attention PTX groups (0..8) via NVRTC.
+(def- compile-jagged-groups ((runner-exe str) (libpath str) (version str) (td str)
+                             (device str) (nvopts (list str)) (g i64) (acc (list (pair str str))))
+    -> (list (pair str str)) (!fs-ro !fs !exec)
+  (if (fx>= g 9)
+    (reverse acc)
+    (let* ((opts (append nvopts (list "-default-device" "--restrict"
+                                      "-DRT_CUDA_JAGGED_DEVICE" (cat "-DJAG_GROUP=" (str g)))))
+           (raw (nvrtc-compile runner-exe libpath version td device "rt_cuda_jagged_attn.cu" opts))
+           (ptx (strip-used-bytes-mask (s/split-char raw 10) nil)))
+      (compile-jagged-groups runner-exe libpath version td device nvopts (fx+ g 1)
+                             (cons (cons (cat "RT_JAG_PTX_G" (str g)) ptx) acc)))))
+
+;; Recompiles all PTX images embedded in one generator header from its CUDA device source.
+(def- recompile-header ((stem str) (path str) (runner-exe (? str)) (nvrtc-lib (? str))
+                        (nvrtc-ver str) (td str) (nvcc (? str)))
+    -> (list (pair str str)) (!fs-ro !fs !exec !try)
+  (let* ((source (read-file path))
+         (fname (sh/basename path))
+         (nvopts (list "--std=c++17" "--gpu-architecture=compute_80" "--fmad=true"))
+         (rexe (if (stringp runner-exe) runner-exe ""))
+         (nlib (if (stringp nvrtc-lib) nvrtc-lib ""))
+         (nbin (if (stringp nvcc) nvcc "")))
+    (cond
+      ((equal stem "rt_cuda_flash_attn")
+       (let* ((opts1 (append nvopts (list "--restrict" "-DRT_CUDA_FLASH_DEVICE")))
+              (p1 (nvrtc-compile rexe nlib nvrtc-ver td source fname opts1))
+              (base (list (cons "RT_CUDA_FLASH_PTX" p1))))
+         (if (s/contains source "RT_CUDA_FLASH_TF32_PTX")
+           (let ((p2 (nvrtc-compile rexe nlib nvrtc-ver td source fname
+                                    (append opts1 (list "-DRT_CUDA_FLASH_TF32")))))
+             (append base (list (cons "RT_CUDA_FLASH_TF32_PTX" p2))))
+           base)))
+      ((equal stem "rt_cuda_jagged_attn")
+       (let* ((s1 (string-find source "#ifdef RT_CUDA_JAGGED_DEVICE\n" 0))
+              (d0 (fx+ s1 29))
+              (s2 (string-find source "#else /* !RT_CUDA_JAGGED_DEVICE */" d0))
+              (device (sub source d0 s2)))
+         (compile-jagged-groups rexe nlib nvrtc-ver td device nvopts 0 nil)))
+      ((equal stem "rt_cuda_pretrain")
+       (let ((opts (list "-arch=compute_80" "-default-device" "-DRT_CUDA_PRETRAIN_DEVICE")))
+         (list (cons "RT_CUDA_PRETRAIN_PTX"
+                     (nvrtc-compile rexe nlib nvrtc-ver td source "pretrain.cu" opts)))))
+      ((equal stem "rt_cuda_dcn_prod")
+       (list (cons "RT_CUDA_DCN_PROD_PTX"
+                   (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-DRT_CUDA_DCN_PROD_DEVICE")))))
+      ((equal stem "rt_cuda_moe")
+       (list (cons "RT_CUDA_MOE_PTX"
+                   (nvrtc-compile rexe nlib nvrtc-ver td source "rt_cuda_moe.cu"
+                                  (append nvopts (list "-DALIEN_MOE_GENERATE_PTX"))))))
+      ((equal stem "rt_cuda_xform_ops")
+       (if (not (null (lookup-ptx-only "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" (ptx-only-list))))
+         (list (cons "RT_CUDA_XFORM_PTX" ""))
+         (let* ((b0 (string-find source "// Alien-ML fused Transformer kernel pack (CUDA C reference source" 0))
+                (s0 (string-find source "---- shim cuda_runtime.h ----" b0))
+                (device (sub source b0 s0))
+                (sh0 (fx+ s0 29))
+                (sh1 (string-find source "*/" sh0))
+                (shim (sub source sh0 sh1)))
+           (list (cons "RT_CUDA_XFORM_PTX" (nvcc-compile nbin device "xform_ops.cu" shim (list "-O3")))))))
+      ((equal stem "rt_cuda_sparse24")
+       (list (cons "RT_SP24_PTX"
+                   (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-std=c++17" "-DRT_CUDA_SP24_DEVICE")))))
+      ((equal stem "rt_cuda_serve_ext")
+       (let ((blk (extract-ref-cu-block source)))
+         (list (cons (at blk 1) (nvrtc-compile rexe nlib nvrtc-ver td (at blk 2) (at blk 0) nvopts)))))
+      ((equal stem "rt_cuda_rl")
+       (list (cons "RT_CUDA_RL_PTX"
+                   (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-DRT_CUDA_RL_DEVICE")))))
+      (t
+       (let ((blk (extract-ref-cu-block source)))
+         (list (cons (at blk 1) (nvcc-compile nbin (at blk 2) (at blk 0) (cuda-shim) (list "-std=c++17" "-O3")))))))))
+
+;; Replaces the first line starting with `.version <d>.<d>` with ptx-ver.
+(def- pin-ptx-version-lines ((lines (list str)) (ptx-ver str) (done bool) (acc (list str))) -> str
+  (if (null lines)
+    (string-join (reverse acc) "\n")
+    (let ((ln (car lines)))
+      (if (and (not done) (s/starts-with ln ".version "))
+        (let* ((n (len ln))
+               (d1 (skip-digits ln 9 n)))
+          (if (and (fx> d1 9) (fx< d1 n) (fx= (byte ln d1) 46))
+            (let ((d2 (skip-digits ln (fx+ d1 1) n)))
+              (if (fx> d2 (fx+ d1 1))
+                (pin-ptx-version-lines (cdr lines) ptx-ver t
+                                       (cons (cat ptx-ver (sub ln d2 n)) acc))
+                (pin-ptx-version-lines (cdr lines) ptx-ver done (cons ln acc))))
+            (pin-ptx-version-lines (cdr lines) ptx-ver done (cons ln acc))))
+        (pin-ptx-version-lines (cdr lines) ptx-ver done (cons ln acc))))))
+
+;; Applies `.version` pinning to every (symbol . ptx) image in images.
+(def- pin-images-version ((images (list (pair str str))) (ptx-ver str) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (if (null images)
+    (reverse acc)
+    (let* ((it (car images))
+           (pinned (pin-ptx-version-lines (s/split-char (cdr it) 10) ptx-ver nil nil)))
+      (pin-images-version (cdr images) ptx-ver (cons (cons (car it) pinned) acc)))))
+
+;; ===========================================================================
+;; Jagged Table Verification, --write Rewriter & Token Comparison
+;; ===========================================================================
+
+;; Collects all `RT_JAG_PTX_G<digits>` identifiers inside text in order.
+(def- extract-jag-group-syms ((text str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let ((idx (string-find text "RT_JAG_PTX_G" pos)))
+    (if (fx< idx 0)
+      (reverse acc)
+      (let* ((d0 (fx+ idx 12))
+             (d1 (skip-digits text d0 n))
+             (ok-l (or (fx= idx 0) (not (word-p (byte text (fx- idx 1))))))
+             (ok-r (or (fx>= d1 n) (not (word-p (byte text d1))))))
+        (if (and ok-l ok-r (fx> d1 d0))
+          (extract-jag-group-syms text d1 n (cons (sub text idx d1) acc))
+          (extract-jag-group-syms text (fx+ idx 12) n acc))))))
+
+;; Finds the brace body of `RT_JAG_PTX[9] = {...}` in preproc starting at pos, or nil.
+(def- find-jagged-table-body ((preproc str) (pos i64) (n i64)) -> (? str)
+  (let ((idx (string-find preproc "RT_JAG_PTX" pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((after-id (fx+ idx 10))
+             (ok-l (or (fx= idx 0) (not (word-p (byte preproc (fx- idx 1))))))
+             (i1 (skip-ws preproc after-id n))
+             (ok-lb (and ok-l (fx< i1 n) (fx= (byte preproc i1) 91)))
+             (i2 (if ok-lb (skip-ws preproc (fx+ i1 1) n) n))
+             (ok-9 (and ok-lb (fx< i2 n) (fx= (byte preproc i2) 57)))
+             (i3 (if ok-9 (skip-ws preproc (fx+ i2 1) n) n))
+             (ok-rb (and ok-9 (fx< i3 n) (fx= (byte preproc i3) 93)))
+             (i4 (if ok-rb (skip-ws preproc (fx+ i3 1) n) n))
+             (ok-eq (and ok-rb (fx< i4 n) (fx= (byte preproc i4) 61)))
+             (i5 (if ok-eq (skip-ws preproc (fx+ i4 1) n) n))
+             (ok-brace (and ok-eq (fx< i5 n) (fx= (byte preproc i5) 123))))
+        (if ok-brace
+          (let ((rb (string-find preproc "}" (fx+ i5 1))))
+            (if (fx< rb 0) nil (sub preproc (fx+ i5 1) rb)))
+          (find-jagged-table-body preproc after-id n))))))
+
+;; Verifies that RT_JAG_PTX[9] in preprocessed source lists the generated groups in exact order.
+(def- check-jagged-table-order ((preproc str) (expected-syms (list str))) -> bool
+  (let ((body (find-jagged-table-body preproc 0 (len preproc))))
+    (if (null body)
+      nil
+      (equal (extract-jag-group-syms body 0 (len body) nil) expected-syms))))
+
+;; Formats one PTX image into C string-literal lines matching Python rewrite() conventions.
+(def- format-c-ptx-lines ((lines (list str)) (indent str) (acc (list str))) -> str
+  (if (null lines)
+    (cat (string-join (reverse acc) "\n") ";\n")
+    (let* ((raw (car lines))
+           (tr (s/trim raw)))
+      (if (or (fx= (len tr) 0) (s/starts-with (s/trim-left raw) "//"))
+        (format-c-ptx-lines (cdr lines) indent acc)
+        (let* ((norm (if (fx= (len indent) 0)
+                       tr
+                       (s/replace-all (s/trim-right raw) "\t" "  ")))
+               (esc1 (s/replace-all norm "\\" "\\\\"))
+               (esc2 (s/replace-all esc1 "\"" "\\\"")))
+          (format-c-ptx-lines (cdr lines) indent (cons (cat indent "\"" esc2 "\\n\"") acc)))))))
+
+;; Replaces embedded PTX initializers for all (symbol . ptx) entries in source.
+(def- rewrite-source-images ((source str) (changed (list (pair str str)))) -> str
+  (if (null changed)
+    source
+    (let* ((sym-name (car (car changed)))
+           (ptx (cdr (car changed)))
+           (hdr (cat "static const char " sym-name "[] =\n"))
+           (h0 (string-find source hdr 0)))
+      (if (fx< h0 0)
+        (error (cat "Missing initializer for " sym-name))
+        (let* ((p1 (fx+ h0 (len hdr)))
+               (p2 (if (and (fx<= (fx+ p1 2) (len source)) (string-eq-at source p1 "/*"))
+                     (let ((nl (string-find source "\n" p1)))
+                       (if (fx>= nl 0) (fx+ nl 1) p1))
+                     p1))
+               (end-mark (string-find source "\";\n" p2)))
+          (if (fx< end-mark 0)
+            (error (cat "Missing initializer terminator for " sym-name))
+            (let* ((indent (if (or (s/starts-with sym-name "RT_CUDA_FLASH")
+                                   (s/starts-with sym-name "RT_CUDA_MOE")
+                                   (s/starts-with sym-name "RT_JAG_PTX"))
+                             ""
+                             "    "))
+                   (body (format-c-ptx-lines (s/split-lines ptx) indent nil))
+                   (updated (cat (sub source 0 p2) body (sub source (fx+ end-mark 3) (len source)))))
+              (rewrite-source-images updated (cdr changed)))))))))
+
+;; Finds the first differing index between two token lists, or -1 if identical.
+(def- first-token-diff ((a (list str)) (b (list str)) (i i64)) -> i64
+  (cond
+    ((and (null a) (null b)) -1)
+    ((or (null a) (null b)) i)
+    ((not (equal (car a) (car b))) i)
+    (t (first-token-diff (cdr a) (cdr b) (fx+ i 1)))))
+
+;; Drops the first k elements from a list of strings.
+(def- drop-n ((xs (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+;; Takes up to k elements from a list of strings.
+(def- take-n ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Converts an association list of (name . text) pairs into a map.
+(def- alist->map ((xs (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null xs) acc (alist->map (cdr xs) (put acc (car (car xs)) (cdr (car xs))))))
+
+;; ===========================================================================
+;; Verification Modes (--check-pins-only, --only/--write, default)
+;; ===========================================================================
+
+;; Verifies one PTX_ONLY entry against its pinned SHA-256 digest and prints [PASS]/[FAIL].
+(def- verify-one-pin ((repo str) (pin (tuple str str str))) -> bool (!io !fs-ro !exec)
+  (let* ((stem (at pin 0))
+         (sym-name (at pin 1))
+         (want (at pin 2))
+         (path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h")))
+         (fname (cat stem ".h")))
+    (if (not (sh/file-p path))
+      (progn (print (cat "[FAIL] " stem ": generator-backed header missing")) nil)
+      (let* ((emb (alist->map (pc/extract-arrays (pc/preprocess path)) (make-map)))
+             (raw (if (has emb sym-name) (get emb sym-name) ""))
+             (digest (pc/sha256-hex (string-join (pc/normalize-ptx raw) "\n"))))
+        (if (equal digest want)
+          (progn
+            (print (cat "[PASS] " fname "::" sym-name " matches its pinned PTX-only image (no complete source)"))
+            t)
+          (progn
+            (print (cat "[FAIL] " fname "::" sym-name " differs from its pinned PTX-only image: " digest))
+            nil))))))
+
+;; Verifies all 5 PTX_ONLY headers without requiring CUDA/nvcc/libnvrtc.
+(def- run-check-pins-only ((repo str) (pins (list (tuple str str str))) (failed bool)) -> i64 (!io !fs-ro !exec)
+  (if (null pins)
+    (if failed 1 0)
+    (let ((ok (verify-one-pin repo (car pins))))
+      (run-check-pins-only repo (cdr pins) (or failed (not ok))))))
+
+;; Checks pinned PTX_ONLY images among generated images, returning (cons remaining-images failed).
+(def- filter-and-check-pins ((stem str) (fname str) (images (list (pair str str)))
+                             (emb (map str str)) (rem (list (pair str str))) (failed bool))
+    -> (pair (list (pair str str)) bool) !io
+  (if (null images)
+    (cons (reverse rem) failed)
+    (let* ((it (car images))
+           (sym-name (car it))
+           (pin (lookup-ptx-only stem sym-name (ptx-only-list))))
+      (if (null pin)
+        (filter-and-check-pins stem fname (cdr images) emb (cons it rem) failed)
+        (let* ((raw (if (has emb sym-name) (get emb sym-name) ""))
+               (digest (pc/sha256-hex (string-join (pc/normalize-ptx raw) "\n"))))
+          (if (equal digest pin)
+            (progn
+              (print (cat "[PASS] " fname "::" sym-name " matches its pinned PTX-only image (no complete source)"))
+              (filter-and-check-pins stem fname (cdr images) emb rem failed))
+            (progn
+              (print (cat "[FAIL] " fname "::" sym-name " differs from its pinned PTX-only image: " digest))
+              (filter-and-check-pins stem fname (cdr images) emb rem t))))))))
+
+;; Filters images to those whose normalized token stream differs from the embedded header image.
+(def- find-changed-images ((images (list (pair str str))) (emb (map str str)) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (if (null images)
+    (reverse acc)
+    (let* ((it (car images))
+           (sym-name (car it))
+           (raw (if (has emb sym-name) (get emb sym-name) "")))
+      (if (equal (pc/normalize-ptx raw) (pc/normalize-ptx (cdr it)))
+        (find-changed-images (cdr images) emb acc)
+        (find-changed-images (cdr images) emb (cons it acc))))))
+
+;; Compares each regenerated PTX image against the embedded header image and prints [PASS]/[FAIL].
+(def- compare-images-loop ((fname str) (images (list (pair str str))) (emb (map str str)) (failed bool))
+    -> bool !io
+  (if (null images)
+    failed
+    (let* ((it (car images))
+           (sym-name (car it))
+           (raw (if (has emb sym-name) (get emb sym-name) ""))
+           (before (pc/normalize-ptx raw))
+           (after (pc/normalize-ptx (cdr it)))
+           (off (first-token-diff before after 0)))
+      (if (fx< off 0)
+        (progn
+          (print (cat "[PASS] " fname "::" sym-name " reproduces"))
+          (compare-images-loop fname (cdr images) emb failed))
+        (progn
+          (print (cat "[FAIL] " fname "::" sym-name " drift at token " (str off)))
+          (print (cat "  checked in: " (string-join (take-n (drop-n before off) 12 nil) " ")))
+          (print (cat "  regenerated: " (string-join (take-n (drop-n after off) 12 nil) " ")))
+          (compare-images-loop fname (cdr images) emb t))))))
+
+;; Extracts symbol names from a list of (symbol . ptx) pairs.
+(def- image-syms ((images (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null images) (reverse acc) (image-syms (cdr images) (cons (car (car images)) acc))))
+
+;; Verifies (or rewrites when do-write is true) a single generator header under xa-try error isolation.
+(def- check-single-header ((repo str) (stem str) (compiler str) (do-write bool) (nvcc (? str)))
+    -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h")))
+        (fname (cat stem ".h")))
+    (if (not (sh/file-p path))
+      (progn (print (cat "[FAIL] " stem ": generator-backed header missing")) 1)
+      (let ((is-nvrtc (equal compiler "nvrtc"))
+            (ver (if (nvrtc13-p stem) "13.1" "12.8"))
+            (ovr (if (nvrtc13-p stem) "JAGGED_NVRTC_LIB" "NVRTC_LIB")))
+        (if (and (not is-nvrtc) (null nvcc))
+          (progn
+            (print (cat "[SKIP] " fname ": nvcc not found"))
+            (if do-write 1 0))
+          (sh/with-temp-dir "ptx-nvrtc"
+            (lambda (td)
+              (let* ((runner (if is-nvrtc (build-nvrtc-runner td) nil))
+                     (nlib (if (and is-nvrtc (stringp runner)) (probe-nvrtc-lib runner ver ovr) nil)))
+                (if (and is-nvrtc (null nlib))
+                  (progn
+                    (print (cat "[SKIP] " fname ": libnvrtc " ver " not found"))
+                    (if do-write 1 0))
+                  (let ((tr (xa-try
+                              (lambda ()
+                                (let* ((raw-imgs (recompile-header stem path runner nlib ver td nvcc))
+                                       (ptx-ver (if (equal stem "rt_cuda_sparse24") ".version 7.1" ".version 7.0"))
+                                       (imgs (pin-images-version raw-imgs ptx-ver nil))
+                                       (preproc (pc/preprocess path))
+                                       (emb0 (alist->map (pc/extract-arrays preproc) (make-map)))
+                                       (pin-res (filter-and-check-pins stem fname imgs emb0 nil nil))
+                                       (rem-imgs (car pin-res))
+                                       (f1 (cdr pin-res))
+                                       (_jag (if (and (equal stem "rt_cuda_jagged_attn")
+                                                      (not (check-jagged-table-order preproc (image-syms rem-imgs nil))))
+                                               (error "Jagged PTX table differs from generated group order")
+                                               0))
+                                       (emb1 (if do-write
+                                               (let ((chg (find-changed-images rem-imgs emb0 nil)))
+                                                 (if (pairp chg)
+                                                   (progn
+                                                     (write-file path (rewrite-source-images (read-file path) chg))
+                                                     (alist->map (pc/extract-arrays (pc/preprocess path)) (make-map)))
+                                                   emb0))
+                                               emb0))
+                                       (f2 (compare-images-loop fname rem-imgs emb1 f1)))
+                                  (if f2 1 0))))))
+                    (if (eq (at tr 0) 'ok)
+                      (at tr 1)
+                      (progn
+                        (print (cat "[FAIL] " fname ": " (str (at tr 1))))
+                        1))))))))))))
+
+;; Runs all 44 generators in separate child processes for per-NVRTC-version process isolation.
+(def- run-all-generators ((self-exe str) (repo str) (gens (list (pair str str))) (failed bool))
+    -> i64 (!io !fs-ro !exec)
+  (if (null gens)
+    (if failed 1 0)
+    (let* ((stem (car (car gens)))
+           (path (sh/path-join (sh/path-join repo "ext/ml") (cat stem ".h"))))
+      (if (not (sh/file-p path))
+        (progn
+          (print (cat "[FAIL] " stem ": generator-backed header missing"))
+          (run-all-generators self-exe repo (cdr gens) t))
+        (let* ((ex (sh/exec-cmd (list self-exe "--repo" repo "--only" stem) ""))
+               (rc (at ex 0))
+               (out (s/rstrip-nl (at ex 1)))
+               (err (s/rstrip-nl (at ex 2))))
+          (if (fx> (len out) 0) (print out) 0)
+          (if (fx> (len err) 0) (print-err err) 0)
+          (run-all-generators self-exe repo (cdr gens) (or failed (not (fx= rc 0)))))))))
+
+;; Derives the default repository root from ALIEN_SCRIPT_PATH (parent of tools/scripts), falling back to ".".
+(def- default-repo-dir () -> str (!fs-ro !exec)
+  (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (and (stringp sp) (fx> (len sp) 0))
+      (let ((cand (sh/dirname (sh/dirname (sh/dirname sp)))))
+        (if (sh/dir-p (sh/path-join cand "ext/ml")) cand "."))
+      ".")))
+
+;; Builds CLI option specifications for verify-ptx-repro.
+(def- cli-specs ((def-repo str)) -> (list any)
+  (list
+    (list "repo" 'str nil def-repo "Path to Alien repo root")
+    (list "write" 'str nil "" "Regenerate one generator header stem")
+    (list "only" 'str nil "" "Check only one generator header stem")
+    (list "check-pins-only" 'flag nil nil "Verify all 5 PTX_ONLY SHA-256 pins without CUDA")))
+
+;; CLI entrypoint for verify-ptx-repro.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((def-repo (default-repo-dir))
+         (specs (cli-specs def-repo))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let ((opts (cdr parsed)))
+        (if (get opts "help")
+          (progn
+            (print (cli/format-usage "verify-ptx-repro.aln"
+                                     "Verify or regenerate Alien-ML CUDA-source-backed PTX headers"
+                                     specs))
+            0)
+          (let* ((repo-raw (get opts "repo"))
+                 (repo-abs (sh/realpath repo-raw))
+                 (repo (if (stringp repo-abs) repo-abs repo-raw))
+                 (w-stem (get opts "write"))
+                 (o-stem (get opts "only"))
+                 (pins-only (not (null (get opts "check-pins-only"))))
+                 (gens (generators-list)))
+            (cond
+              (pins-only
+               (run-check-pins-only repo (ptx-only-list) nil))
+              ((and (fx= (len w-stem) 0) (fx= (len o-stem) 0))
+               (run-all-generators (car (sys-argv)) repo gens nil))
+              (t
+               (let* ((target (if (fx> (len w-stem) 0) w-stem o-stem))
+                      (compiler (lookup-generator target gens)))
+                 (if (null compiler)
+                   (progn
+                     (print-err (cat "Unknown generator stem: " target))
+                     2)
+                   (check-single-header repo target compiler (fx> (len w-stem) 0) (find-nvcc))))))))))))

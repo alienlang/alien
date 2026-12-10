@@ -1,0 +1,506 @@
+;;; ============================================================================
+;;; Wave-T12 self-test suite: features #4, #5 and #6 against the live Lean kernel.
+;;; ============================================================================
+;;; Three batches, in the shape every other suite uses: one positive program whose
+;;; theorems Lean 4.36.0 must accept with `0 sorry`, `0 sorryAx` and `0 warnings`;
+;;; the programs that must FAIL CLOSED at extraction; and the deliberately false
+;;; contracts the kernel must REFUTE rather than merely fail to prove.
+
+;; The Wave-T12 positive program: every construct the SPEC requires proven, including its
+;; headline closed-singleton-symbol-union `case` and the untouched literal length index.
+(def- xal-st-t12-pos-src ()
+  (cat
+    ;; Feature #4: the SPEC headline proof over a closed singleton symbol union
+    "(type Method (or 'get 'post 'put 'delete))\n"
+    "(def code ((m Method)) -> i64 (ensures (>= result 200))\n"
+    "  (case m ((get) 200) ((post) 201) ((put) 200) ((delete) 204)))\n"
+    ;; One-member union, a legal MIXED union, and a t/else arm that always satisfies coverage
+    "(type Ok 'ok)\n"
+    "(def okid ((x Ok)) -> Ok x)\n"
+    "(def mixed ((x (or 'ok str))) -> i64 0)\n"
+    "(def catchall ((m Method)) -> i64 (ensures (>= result 0)) (case m ((get) 1) (t 0)))\n"
+    "(def pairkeys ((m Method)) -> i64 (ensures (>= result 1)) (case m ((get post) 1) (t 2)))\n"
+    ;; Feature #6: refinement aliases, single and multi predicate, chained, and over strings
+    "(type Port (i64 pv (and (>= pv 1) (<= pv 65535))))\n"
+    "(type Port2 (i64 pv (>= pv 1) (<= pv 65535)))\n"
+    "(type PrivPort (Port2 q (<= q 1023)))\n"
+    "(type NonEmptyStr (str s (> (string-length s) 0)))\n"
+    "(type NonNeg (i64 n (>= n 0)))\n"
+    "(def clamp1 ((x Port)) -> Port x)\n"
+    "(def clamp2 ((x Port2)) -> Port2 x)\n"
+    "(def privok ((x PrivPort)) -> Port2 x)\n"
+    ;; Struct and ADT field invariants: constructor, accessor and -with- obligations
+    "(struct Endpoint (host NonEmptyStr) (port Port2))\n"
+    "(struct Interval (lo i64) (hi (i64 h (>= h 0))))\n"
+    "(data Bounds (Range (lo NonNeg) (hi NonNeg)))\n"
+    "(def mkep ((h NonEmptyStr) (p Port2)) -> Endpoint (make-Endpoint h p))\n"
+    "(def epport ((e Endpoint)) -> Port2 (Endpoint-port e))\n"
+    "(def epdown ((e Endpoint)) -> i64 (ensures (>= result 1)) (Endpoint-port e))\n"
+    "(def mkiv ((h NonNeg)) -> Interval (make-Interval 0 h))\n"
+    "(def ivhi ((v Interval)) -> i64 (ensures (>= result 0)) (Interval-hi v))\n"
+    "(def setport ((e Endpoint) (p Port2)) -> Endpoint (Endpoint-with-port e p))\n"
+    "(def mkb ((a NonNeg) (b NonNeg)) -> Bounds (Range a b))\n"
+    ;; Feature #5: symbolic length index, bounds-safe read, length-preserving return, float lanes
+    ;; An i64-vec element is a raw 64-bit value, so the result is returned as an exact `int`.
+    ;; The `-> i64` spelling is deliberately NOT exercised here: the typed companion erases an i64
+    ;; return to unbounded Int, so it would assume away a real compiled-runtime fix61 trap.
+    "(def (at2 N) ((a (i64-vec N)) (b (i64-vec N)) (i i64))\n"
+    "  -> int (requires (and (>= i 0) (< i (i64-vec-len a))))\n"
+    "  (ensures (= result (i64-vec-ref b i))) (i64-vec-ref b i))\n"
+    "(def (copyv N) ((a (i64-vec N))) -> (i64-vec N) a)\n"
+    "(def (u8at N) ((a (u8-vec N)) (b (u8-vec N)) (i i64)) -> i64\n"
+    "  (requires (and (>= i 0) (< i (u8-vec-len a)))) (ensures (>= result 0)) (u8-vec-ref b i))\n"
+    "(def (fok N) ((a (f64-vec N)) (b (f64-vec N))) -> i64 (ensures (= result 0)) 0)\n"
+    "(def (f32ok N) ((a (f32-vec N))) -> i64 (ensures (= result 0)) 0)\n"
+    ;; A refinement alias whose binder equals its own name after case folding is legal: the binder
+    ;; shadows the alias inside the predicate.  Both the top-level and module spellings are locked.
+    "(type P (i64 p (>= p 1)))\n"
+    "(def pid1 ((x P)) -> i64 (ensures (>= result 1)) x)\n"
+    "(module t12m (export R pid2)\n"
+    "  (type R (i64 r (>= r 1)))\n"
+    "  (def pid2 ((x R)) -> i64 (ensures (>= result 1)) x))\n"
+    ;; A mixed union is a legal ANNOTATION that contributes no fact, inline or through an alias.
+    "(type MixAl (or 'ok str))\n"
+    "(def mixal ((x MixAl)) -> i64 (fx+ 1 2))\n"
+    ;; An alias-to-alias of a closed union keeps its membership fact, and an UNREFINED alias is a
+    ;; perfectly good base for an inline refined field.
+    "(type Meth2 Method)\n"
+    "(def code2 ((m Meth2)) -> i64 (ensures (>= result 200)) (case m ((get) 200) (t 200)))\n"
+    "(type MyI i64)\n"
+    "(struct Boxed (hi (MyI h (>= h 0))))\n"
+    "(def mkboxed ((h NonNeg)) -> Boxed (make-Boxed h))\n"
+    ;; Literal length behaviour is UNCHANGED by the symbolic extension
+    "(def litv ((a (i64-vec 4)) (i i64)) -> i64 (requires (and (>= i 0) (< i 4))) (i64-vec-ref a i))\n"
+    ;; Merge-review Tools-HIGH-1: a TYPED caller handing a symbol literal, or a branch over several,
+    ;; to a singleton or closed-union parameter stays on the typed lane and discharges the membership
+    ;; obligation in the kernel instead of dropping to the AVal model; a zero-argument caller does too.
+    "(def callsym () -> Ok (okid 'ok))\n"
+    "(def calllit ((y i64)) -> i64 (ensures (>= result 200)) (code 'post))\n"
+    "(def callbr ((y i64)) -> i64 (ensures (>= result 200)) (code (if (fx> y 0) 'get 'delete)))\n"
+    ;; T14-6: false-branch singleton narrowing (`eq`, reversed `eq`, `equal`, `not`, `cond`)
+    "(type M3 (or 'get 'post 'put))\n"
+    "(def fnarrow1 ((x M3)) -> i64 (ensures (>= result 0)) (if (eq x 'get) 0 (case x ((post) 2) ((put) 3))))\n"
+    "(def fnarrow2 ((x M3)) -> i64 (ensures (>= result 0)) (if (eq 'get x) 0 (case x ((post) 2) ((put) 3))))\n"
+    "(def fnarrow3 ((x M3)) -> i64 (ensures (>= result 0)) (if (equal x 'get) 0 (case x ((post) 2) ((put) 3))))\n"
+    "(def fnarrow4 ((x M3)) -> i64 (ensures (>= result 0)) (if (not (eq x 'get)) (case x ((post) 2) ((put) 3)) 0))\n"
+    "(def fnarrow5 ((x M3)) -> i64 (ensures (>= result 1)) (cond ((eq x 'get) 1) ((eq x 'post) 2) (t (case x ((put) 3)))))\n"
+    ;; T14-6: nullable `(? Port)` refinements in params and returns
+    "(def optp1 ((p (? Port))) -> i64 (ensures (>= result 0)) (if (null p) 0 p))\n"
+    "(def optp2 ((x i64)) -> (? Port) (if (and (>= x 1) (<= x 65535)) x nil))\n"
+    ;; T14-6: per-declaration refinement binder scoping (`P` and `Q` both bind `p`)
+    "(type Q2 (i64 p (<= p 10)))\n"
+    "(def pqsum ((x P) (y Q2)) -> int (ensures (and (>= x 1) (<= y 10))) (+ x y))\n"
+    "(type PSub (P p (<= p 10)))\n"
+    "(def psub1 ((x PSub)) -> i64 (ensures (and (>= result 1) (<= result 10))) x)\n"
+    ;; T14-6: `(vec T N)`, `(i32-vec N)`, `(u8-vec N)` returns
+    "(def (idveci N) ((v (vec i64 N))) -> (vec i64 N) v)\n"
+    "(def (idveca a N) ((v (vec a N))) -> (vec a N) v)\n"
+    "(def (pickveca a N) ((x (vec a N)) (y (vec a N))) -> (vec a N) y)\n"
+    "(def (idi32 N) ((v (i32-vec N))) -> (i32-vec N) v)\n"
+    "(def (idu8 N) ((v (u8-vec N))) -> (u8-vec N) v)\n"
+    "(def main () -> i64 (ensures (>= result 200)) (calllit 1))\n"))
+
+;; Wave-T12 programs that must FAIL CLOSED at extraction: a construct the model cannot discharge
+;; is rejected with a clear message, never accepted vacuously.
+(def- xal-st-t12-extract-negs ()
+  (list
+    ;; Feature #4 case audit: missing arm, typo arm, duplicate keys, quoted key, plain sym scrutinee
+    "(type Method (or 'get 'post 'put)) (def code ((m Method)) -> i64 (case m ((get) 200) ((post) 201)))"
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m ((get) 200) ((geet) 201) (t 0)))"
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m ((get) 200) ((get) 201) (t 0)))"
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m ((get post) 200) ((post) 201) (t 0)))"
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m (('get) 200) ((post) 201) (t 0)))"
+    "(def code ((m sym)) -> i64 (case m ((get) 200) ((post) 201)))"
+    ;; Feature #4 grammar: one-arm union, duplicate member, and every non-symbol quoted datum
+    "(type Method (or 'get)) (def code ((m Method)) -> i64 (case m ((get) 200)))"
+    "(type Method (or 'get 'get)) (def code ((m Method)) -> i64 (case m ((get) 200)))"
+    "(type Bad 'nil)"
+    "(type Bad 't)"
+    "(type Bad '(a b))"
+    "(type Bad '\"s\")"
+    "(type Bad '3)"
+    ;; A singleton symbol type nested in a container has no position that can discharge its fact
+    "(def f ((v (vec 'ok))) -> i64 0)"
+    "(def f ((v (map str 'ok))) -> i64 0)"
+    "(def f ((v (? 'ok))) -> i64 0)"
+    "(def f ((v (list 'ok))) -> i64 0)"
+    ;; Feature #5: free length symbol, length-and-element clash, unanchored return, nested index
+    "(def copyv ((a (i64-vec N))) -> i64 0)"
+    "(def (f N) ((a (vec N N))) -> i64 0)"
+    "(def (f N) ((a (f64-vec N))) -> (i64-vec N) a)"
+    "(def (f N) ((a i64)) -> (i64-vec N) a)"
+    "(def (f N) ((a (i64-vec (i64-vec N)))) -> i64 0)"
+    ;; Feature #5 call sites: one length variable may not be instantiated two different ways
+    "(def (g N) ((a (f64-vec N)) (b (f64-vec N))) -> i64 0) (def (h M) ((p (f64-vec 4)) (q (f64-vec 8))) -> i64 (g p q))"
+    "(def (g N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 0) (def (h M N2) ((p (i64-vec M)) (q (i64-vec N2))) -> i64 (g p q))"
+    "(def (g N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 0) (def h ((p (i64-vec 4)) (q (i64-vec 8))) -> i64 (g p q))"
+    "(def (g N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 0) (def (h M) ((p (i64-vec 4)) (q (i64-vec M))) -> i64 (g p q))"
+    ;; A non-closed union (a mixed one included) never drives the exhaustive-else rewrite, so a
+    ;; case over it without a t/else arm must fail closed rather than model the fallthrough wrongly.
+    "(def f ((x (or 'ok str))) -> i64 (ensures (>= result 0)) (case x ((ok) 1)))"
+    ;; A struct read out of a container is UNVALIDATED and must never inherit a field invariant.
+    "(type NonNeg (i64 n (>= n 0))) (struct Iv (hi NonNeg)) (def bad ((v (vec Iv))) -> i64 (ensures (>= result 0)) (Iv-hi (vec-ref v 0)))"
+    ;; An inline refined field may not chain on another refinement alias; name the chain instead.
+    "(type Port (i64 p (>= p 1))) (struct Iv (hi (Port p (< p 99)))) (def mk ((x i64)) -> Iv (requires (and (>= x 1) (< x 99))) (make-Iv x))"
+    ;; Feature #6: zero-predicate refinement, alias cycles, and the raw positional write guard
+    "(type Port (i64 p))"
+    "(type A (B b (> b 0))) (type B (A a (> a 0))) (def f ((x A)) -> i64 x)"
+    "(type P (P p (> p 0))) (def f ((x P)) -> i64 x)"
+    "(struct Ep (host str) (port (i64 p (>= p 1)))) (def bad ((e Ep)) -> any (vec-set e 1 99))"
+    "(data Bn (Range (lo (i64 p (>= p 0))) (hi i64))) (def bad ((e Bn)) -> any (vec-set e 1 99))"
+    ;; A constructor argument that is not expressible over the parameters cannot discharge the invariant
+    "(type NonNeg (i64 n (>= n 0))) (struct Iv (lo NonNeg)) (def bad ((x i64)) -> Iv (let ((y 1)) (make-Iv y)))"
+    ;; Adversarial review: a refinement predicate must be CLOSED over its binder.  An open predicate
+    ;; captures the subject name at the use site and yields a vacuous hypothesis such as `x < x`.
+    "(type Q (i64 p (< p x))) (def bogus ((x Q)) -> i64 (ensures (= result 999)) 0)"
+    "(type A2 (i64 p (< p q))) (type B2 (A2 q (> q 0))) (def bogus ((x B2)) -> i64 (ensures (= result 999)) 0)"
+    "(type Q (i64 p (> p lo))) (def f ((lo Q)) -> i64 (ensures (= result 999)) 0)"
+    ;; A constructor argument naming a LEXICALLY SHADOWED parameter cannot be lifted into a contract,
+    ;; where the name would mean the outer parameter and the invariant would be forged.
+    "(type NonNeg (i64 n (>= n 0))) (data Bounds (Range (lo NonNeg) (hi NonNeg))) (def forge ((n NonNeg)) -> Bounds (let ((n -999)) (Range n n)))"
+    "(type Prt (i64 pv (>= pv 1))) (struct Ep (host str) (port Prt)) (def forge2 ((p Prt)) -> i64 (let ((p 0)) (Ep-port (make-Ep \"ok\" p))))"
+    "(type Prt (i64 pv (>= pv 1))) (struct Ep (host str) (port Prt)) (def forge3 ((e Ep) (p Prt)) -> i64 (let ((p 0)) (Ep-port (Ep-with-port e p))))"
+    ;; A length variable in an UNMODELLED float-lane return carries no provable obligation at all.
+    "(def (bad1 N) ((a (f64-vec N))) -> (f64-vec N) a)"
+    "(def (bad2 N) ((a (f64-vec N)) (b (f64-vec 3))) -> (f64-vec N) b)"
+    "(def (bad3 N) ((a (i64-vec N)) (b (f64-vec 3))) -> (f64-vec N) b)"
+    "(def (bad4 N M) ((a (f64-vec N)) (b (f64-vec M))) -> (f64-vec N) b)"
+    ;; Call-site length agreement must see through a `let` alias of a parameter, and an unmodelled
+    ;; lane whose length is not statically known generates no obligation, so it fails closed.
+    "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> i64 0) (def (badc M K) ((p (f64-vec M)) (q (f64-vec K))) -> i64 (let ((x p) (y q)) (dot x y)))"
+    "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> i64 0) (def badc2 ((p (f64-vec 4)) (q (f64-vec 8))) -> i64 (let ((x p) (y q)) (dot x y)))"
+    "(def (dotm N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 0) (def badc3 ((p (i64-vec 4)) (q (i64-vec 8))) -> i64 (dotm p q))"
+    ;; The case audit must follow a `let` alias of a closed-union parameter.
+    "(type Method (or 'get 'post)) (def f1 ((m Method)) -> i64 (let ((x m)) (case x ((get) 200) ((geet) 201) ((post) 202))))"
+    "(type Method (or 'get 'post)) (def f2 ((m Method)) -> i64 (let ((x m)) (case x ((get) 200) ((get) 201) ((post) 202))))"
+    ;; A header parameter is a length variable or an element type variable, never both, in ANY form.
+    "(def (f N) ((a (i64-vec N)) (b N)) -> i64 (fx+ 1 2))"
+    "(def (g N) ((a (vec (list N) N))) -> i64 (fx+ 1 2))"
+    "(def (h N) ((a (i64-vec N))) -> N a)"
+    ;; Duplicate union arms are rejected wherever the union is written, closed or mixed, and the
+    ;; reader folds symbol case so 'get and 'GET are one member.
+    "(def f ((x (or 'get 'get))) -> i64 0)"
+    "(def f ((x (or 'ok 'ok str))) -> i64 0)"
+    "(struct S (m (or 'get 'get)))"
+    "(def f ((x (or 'get 'GET))) -> i64 0)"
+    ;; A closed union nested in a container has no position that can discharge its membership fact.
+    "(def f ((v (vec (or 'get 'post)))) -> i64 0)"
+    "(def f ((v (? (or 'get 'post)))) -> i64 0)"
+    "(def f ((v (map str (or 'get 'post)))) -> i64 0)"
+    ;; A nested union carrying symbol literals is rejected rather than flattened.
+    "(def f ((x (or (or 'get 'post) 'put))) -> i64 0)"
+    "(def f ((x (or (or 'get 'post) 'get))) -> i64 0)"
+    ;; Wave-T21: an anonymous inline refinement is modelled in parameter and return position, but one nested
+    ;; inside a container still fails closed (R1), matching alien-verify.
+    "(def f ((xs (list (i64 p (> p 0))))) -> i64 (ensures (> result 0)) 1)"
+    ;; Binder hygiene: a binder may not shadow a declared name or a builtin operation, and an alias
+    ;; whose base is its own name refines itself.
+    "(struct Foo (a i64)) (type Bad (i64 Foo (> Foo 0))) (def f ((x Bad)) -> i64 x)"
+    "(type Bad (i64 len (> len 0))) (def f ((x Bad)) -> i64 x)"
+    "(type P (P p (> p 0)))"
+    ;; `put` is Alien's 1-token alias for vec-set and is guarded on a declared struct the same way.
+    "(type Prt (i64 pv (>= pv 1))) (struct Ep (port Prt)) (def bad ((e Ep)) -> any (put e 0 99))"
+    ;; An index with no provable upper bound is rejected at extraction, never proved out of bounds.
+    "(def (oobx N) ((a (i64-vec N)) (i i64)) -> int (requires (>= i 0)) (i64-vec-ref a i))"
+    ;; T14-6: false-branch narrowing still rejects missing members when non-exhaustive, and `(? bool)` stays
+    ;; fail-closed because `nil` and `false` coincide at runtime (never modeled as `Option Bool`).
+    "(type M3 (or 'get 'post 'put)) (def badfn ((x M3)) -> i64 (if (eq x 'get) 0 (case x ((post) 2))))"
+    "(def badoptbool ((x i64)) -> (? bool) (ensures (not (null result))) (> x 5))"))
+
+;; Wave-T12 programs that must extract cleanly and then be REFUTED by the live Lean 4.36.0 kernel.
+(def- xal-st-t12-kernel-negs ()
+  (list
+    ;; The SPEC's false variant of the headline proof: 204 is not >= 205
+    "(type Method (or 'get 'post 'put 'delete)) (def code ((m Method)) -> i64 (ensures (>= result 205)) (case m ((get) 200) ((post) 201) ((put) 200) ((delete) 204)))"
+    "(type Ok 'ok) (def bad ((x Ok)) -> i64 (ensures (= result 1)) 0)"
+    "(type Method (or 'get 'post)) (def bad ((m Method)) -> i64 (ensures (>= result 2)) (case m ((get) 1) (t 3)))"
+    ;; A refinement proves exactly its own predicate and nothing stronger
+    "(type Port2 (i64 p (>= p 1) (<= p 65535))) (def bad ((x Port2)) -> i64 (ensures (>= result 2)) x)"
+    "(type Port2 (i64 p (>= p 1) (<= p 65535))) (type PrivPort (Port2 q (<= q 1023))) (def bad ((x PrivPort)) -> i64 (ensures (<= result 1022)) x)"
+    ;; Field invariants: the invalid constructors the SPEC names, plus an ADT and a setter variant
+    "(type Port2 (i64 p (>= p 1) (<= p 65535))) (type NonEmptyStr (str s (> (string-length s) 0))) (struct Endpoint (host NonEmptyStr) (port Port2)) (def bad () -> Endpoint (make-Endpoint \"ok\" 0))"
+    "(struct Interval (lo i64) (hi (i64 h (>= h 0)))) (def bad () -> Interval (make-Interval 0 -1))"
+    "(type NonNeg (i64 n (>= n 0))) (data Bounds (Range (lo NonNeg) (hi NonNeg))) (def bad () -> Bounds (Range 0 -1))"
+    "(type Port2 (i64 p (>= p 1) (<= p 65535))) (type NonEmptyStr (str s (> (string-length s) 0))) (struct Endpoint (host NonEmptyStr) (port Port2)) (def bad ((e Endpoint)) -> Endpoint (Endpoint-with-port e 0))"
+    ;; Feature #5: a false claim about an in-bounds read result, and a mismatched length spec
+    "(def (oob N) ((a (i64-vec N)) (b (i64-vec N)) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len a)))) (ensures (= result 0)) (i64-vec-ref b i))"
+    "(def (cpv N) ((a (i64-vec N)) (b (i64-vec N))) -> (i64-vec N) (ensures (= (i64-vec-len result) 7)) b)"
+    "(def (cpv2 N) ((a (i64-vec N))) -> (i64-vec N) (ensures (> (i64-vec-len result) (i64-vec-len a))) a)"
+    ;; Merge-review Tools-HIGH-1: a NON-MEMBER symbol literal at a call site is kept on the typed lane
+    ;; and REFUTED by the kernel (the `_h_reqN` membership obligation is unprovable), never accepted and
+    ;; never waved through by dropping the caller to the untyped lane; one branch suffices to break it.
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m ((get) 200) (t 201))) (def bad ((y i64)) -> i64 (code 'delete))"
+    "(type Method (or 'get 'post)) (def code ((m Method)) -> i64 (case m ((get) 200) (t 201))) (def bad ((y i64)) -> i64 (code (if (fx> y 0) 'get 'delete)))"
+    "(type Ok 'ok) (def okid ((x Ok)) -> Ok x) (def bad () -> Ok (okid 'nope))"
+    ;; T14-6: kernel-refuted false-branch narrowing, `(? Port)`, and `(vec T N)`/`(i32-vec N)`/`(u8-vec N)` length mismatches
+    "(type M3 (or 'get 'post 'put)) (def badfn ((x M3)) -> i64 (ensures (>= result 3)) (if (eq x 'get) 3 (case x ((post) 2) ((put) 3))))"
+    "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def badop ((p (? Port))) -> i64 (ensures (>= result 2)) (if (null p) 2 p))"
+    "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def bador ((x i64)) -> (? Port) x)"
+    "(def (badvec N M) ((a (vec i64 N)) (b (vec i64 M))) -> (vec i64 N) b)"
+    "(def (badi32 N M) ((a (i32-vec N)) (b (i32-vec M))) -> (i32-vec N) b)"
+    "(def (badu8 N M) ((a (u8-vec N)) (b (u8-vec M))) -> (u8-vec N) b)"))
+
+;; Prepares the Wave-T12 suite: the positive file, the fail-closed rejections, and the programs
+;; whose deliberately false contracts the live kernel must refute.
+(def- xal-st-prep-t12 (lean-bin tmp-dir use-pre) !fs
+  (let* ((negs (xal-st-t12-extract-negs))
+         (all-rej (xal-st-all-rejected-p negs))
+         (rej-cnt (xal-proper-list-len negs))
+         (pres (xal-parse-lisp (xal-st-t12-pos-src))))
+    (cond
+      ((null all-rej)
+       (vec 'done nil "T12 negative extraction case was not rejected"))
+      ((null (car pres)) (vec 'done nil (cdr pres)))
+      ((null lean-bin) (vec 'skip))
+      (t
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "T12TypesTest" use-pre)
+         (if (null ok)
+           (vec 'done nil (cat "T12 positive suite failed to extract: " lean-code))
+           (let* ((p (cat tmp-dir "/t12_types.lean"))
+                  (thms (xal-st-count-occ lean-code "\ntheorem " 0 0))
+                  (has-model (and (xal-str-contains-p lean-code "theorem code_spec")
+                                  (xal-str-contains-p lean-code "__xal_var_m = (AVal.sym \"delete\")")
+                                  (xal-str-contains-p lean-code "__xal_var_m = (AVal.sym \"put\")")
+                                  (xal-str-contains-p lean-code "theorem okid_spec")
+                                  (xal-str-contains-p lean-code "theorem catchall_spec")
+                                  (xal-str-contains-p lean-code "theorem pairkeys_spec")
+                                  (xal-str-contains-p lean-code "theorem clamp1_spec")
+                                  (xal-str-contains-p lean-code "theorem clamp2_spec")
+                                  (xal-str-contains-p lean-code "theorem privok_spec")
+                                  (xal-str-contains-p lean-code "theorem mkep_spec")
+                                  (xal-str-contains-p lean-code "theorem epport_spec")
+                                  (xal-str-contains-p lean-code "theorem epdown_spec")
+                                  (xal-str-contains-p lean-code "theorem mkiv_spec")
+                                  (xal-str-contains-p lean-code "theorem ivhi_spec")
+                                  (xal-str-contains-p lean-code "theorem setport_spec")
+                                  (xal-str-contains-p lean-code "theorem mkb_spec")
+                                  (xal-str-contains-p lean-code "theorem at2_spec")
+                                  (xal-str-contains-p lean-code "theorem pid1_spec")
+                                  (xal-str-contains-p lean-code "theorem t12m_pid2_spec")
+                                  (xal-str-contains-p lean-code "def mixal ")
+                                  (xal-str-contains-p lean-code "theorem code2_spec")
+                                  (xal-str-contains-p lean-code "theorem mkboxed_spec")
+                                  (xal-str-contains-p lean-code "theorem copyv_spec")
+                                  (xal-str-contains-p lean-code "theorem u8at_spec")
+                                  (xal-str-contains-p lean-code "theorem fok_spec")
+                                  (xal-str-contains-p lean-code "theorem f32ok_spec")
+                                  (xal-str-contains-p lean-code "theorem callsym_spec")
+                                  (xal-str-contains-p lean-code "theorem calllit_spec")
+                                  (xal-str-contains-p lean-code "theorem callbr_spec")
+                                  (xal-str-contains-p lean-code "theorem main_spec")
+                                  (xal-str-contains-p lean-code "(okid_typed (AVal.sym \"ok\"))")
+                                  (xal-str-contains-p lean-code "(code_typed (AVal.sym \"post\"))")
+                                  (xal-str-contains-p lean-code "def litv_typed")))
+                  ;; A quoted symbol key is never translated to an `AVal.sym` test, and no closed
+                  ;; union leaks a new Lean type: the surface type stays `AVal`.
+                  (no-false-key (not (xal-str-contains-p lean-code "inductive Method")))
+                  (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
+                  (nr (progn
+                        (write-file p lean-code)
+                        (xal-st-prep-neg-batches (xal-st-t12-kernel-negs) tmp-dir "T12Neg" 0 nil nil))))
+             (vec 'run (cons (list "t12_types" p) (car nr))
+                  (vec p dcnt rej-cnt no-sorry-src has-model thms (cdr nr) no-false-key)))))))))
+
+;; Checks the live Lean 4.36.0 results for the Wave-T12 suite: singleton symbol unions, polymorphic
+;; length-indexed vectors and refinement invariants proved with 0 sorry and 0 warnings, every
+;; fail-closed case rejected at extraction, and every false contract refuted by the kernel.
+(def- xal-st-finish-t12 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "t12-symunion-vlen-refine-lean4"))
+      ((eq tag 'done) (xal-st-report "t12-symunion-vlen-refine-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (p (at st 0))
+              (dcnt (at st 1))
+              (rej-cnt (at st 2))
+              (no-sorry-src (at st 3))
+              (has-model (at st 4))
+              (thms (at st 5))
+              (nkeys (at st 6))
+              (no-false-key (at st 7))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "t12_types" p use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (no-warn (xal-st-no-warn-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map nkeys use-pre))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax no-warn has-model no-false-key kern-ok)))
+         (xal-st-report "t12-symunion-vlen-refine-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 warnings=0 theorems=" (str thms) " defuns=" (str dcnt)
+                  " rejected=" (str rej-cnt)
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t12-kernel-negs))))
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
+                  " has_model=" (if has-model "t" "nil")
+                  " no_false_key=" (if no-false-key "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil")
+                  " err=" err " out=" out))))))))
+
+;;; ============================================================================
+;;; Wave-T14 self-test suite: ADT `match` binders carry their field invariants.
+;;; ============================================================================
+
+;; Shared declarations of the Wave-T14 programs: a refined alias, a closed symbol union, a refined
+;; string alias, and a generic two-variant result type.
+(def- xal-st-t14-prelude () -> str
+  (cat
+    "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+    "(type Verb (or 'get 'post))\n"
+    "(data (Result a e) (Good (val a)) (Bad (err e)))\n"
+    "(def verb-code ((v Verb)) -> i64 (case v ((get) 1) ((post) 2)))\n"))
+
+;; The Wave-T14 positive program: refined-alias, inline, string and symbol-union payloads, wildcard,
+;; nested, generic, constructor-built and module-qualified binders, all proved from the ADT model.
+(def- xal-st-t14-pos-src () -> str
+  (cat
+    (xal-st-t14-prelude)
+    "(type NE (str s (> (string-length s) 0)))\n"
+    "(data Res (Err (v Verb)))\n"
+    "(def rc ((r Res)) -> i64 (match r ((Err v) (verb-code v))))\n"
+    "(data Ep (Tcp (port Port)) (No))\n"
+    "(def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))\n"
+    "(def plret ((e Ep)) -> Port (match e ((Tcp p) p) ((No) 80)))\n"
+    "(def plw ((e Ep)) -> i64 (ensures (>= result 0)) (match e ((Tcp _) 1) ((No) 0)))\n"
+    "(data Iv (R (lo i64) (hi (i64 h (>= h 0)))))\n"
+    "(def ivm ((v Iv)) -> i64 (ensures (>= result 0)) (match v ((R a b) b)))\n"
+    "(data Span (SpanRange (lo Port) (hi Port)))\n"
+    "(def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((SpanRange lo hi) lo)))\n"
+    "(data Wrapped (Wrap (inner Span)))\n"
+    "(def nested-port ((w Wrapped)) -> i64 (ensures (>= result 1)) (match w ((Wrap (SpanRange _ p)) p)))\n"
+    "(def mkw ((a Port) (b Port)) -> Wrapped (Wrap (SpanRange a b)))\n"
+    "(def usemk () -> i64 (ensures (>= result 1)) (match (mkw 80 443) ((Wrap (SpanRange a _)) a)))\n"
+    "(data Hst (Host (hn NE)))\n"
+    "(def hl ((x Hst)) -> i64 (ensures (>= result 1)) (match x ((Host h) (string-length h))))\n"
+    "(def generic-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))\n"
+    "(def generic-verb ((r (Result i64 Verb))) -> i64 (match r ((Good _) 2) ((Bad v) (verb-code v))))\n"
+    "(def make-generic ((p Port)) -> (Result Port str) (Good p))\n"
+    "(def rebuild ((e Ep)) -> (Result Port str) (match e ((Tcp p) (Good p)) ((No) (Bad \"none\"))))\n"
+    "(def epeq ((a Ep) (b Ep)) -> i64 (if (equal a b) 1 0))\n"
+    "(module t14m (export MCap MYes MNo inside)\n"
+    "  (type InPort (i64 p (>= p 1)))\n"
+    "  (data MCap (MYes (port InPort)) (MNo))\n"
+    "  (def inside ((r MCap)) -> i64 (ensures (>= result 1)) (match r ((MYes p) p) ((MNo) 1))))\n"
+    "(module t14n (import t14m) (export outside)\n"
+    "  (def outside ((r t14m/MCap)) -> i64 (ensures (>= result 1))\n"
+    "    (match r ((t14m/MYes p) p) ((t14m/MNo) 1))))\n"))
+
+;; Wave-T14 programs that must FAIL CLOSED at extraction: a forged proof marker, an untyped
+;; scrutinee, a forged value cast from `any`, an untyped caller, a refined container element, the unextracted
+;; construction paths (C1 top-level calls, C2 untyped or effectful forgery), and the merge-review triggers
+;; (tparam-shadowed symbol union, generic constructors, refined structs and calls at top level, `:after`, `vec-set`).
+(def- xal-st-t14-extract-negs () -> (list str)
+  (let ((pre (xal-st-t14-prelude))
+        (ep "(data Ep (Tcp (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))")
+        (gp "(def generic-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))"))
+    (list
+      (cat pre gp " (generic-port (Good (- 0 5)))")
+      (cat pre ep " (pl (Tcp (- 0 5)))")
+      (cat pre ep " (Tcp (- 0 5))")
+      (cat pre ep " (def- forge () (Tcp (- 0 5))) (def use () -> i64 (ensures (>= result 1)) (pl (forge)))")
+      (cat pre ep " (def- forge () (Tcp (- 0 5))) (pl (forge))")
+      (cat pre ep " (def- forge () !io (pl (Tcp (- 0 5))))")
+      (cat pre "(struct S (r (Result Port str))) (def- mk () (make-S (Good (- 0 5))))")
+      (cat pre "(struct S (r (Result Port str)))"
+           " (def g ((s S)) -> i64 (ensures (>= result 1)) (match (S-r s) ((Good p) p) ((Bad _) 1)))"
+           " (g (make-S (Good (- 0 5))))")
+      "(type a (or 'get 'post)) (data (G a) (Mk (v a))) (def use ((g (G sym))) -> i64 (ensures (<= result 2)) (match g ((Mk v) (case v ((get) 1) ((post) 2) (else 99)))))"
+      (cat pre gp " (def mkbad () -> (Result Port str) (let ((v (vec (- 0 5)))) (Good (vec-ref v 0))))")
+      (cat pre gp " (def (wrap a) ((x a)) -> (Result a str) (Good x)) (def mkbad () -> (Result Port str) (wrap (- 0 5)))")
+      (cat pre gp " (def- forge () (Good (- 0 5)))")
+      (cat pre gp " (Good (- 0 5))")
+      (cat pre "(struct Box (port Port)) (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b)) (get-p (make-Box (- 0 5)))")
+      (cat pre "(struct Box (port Port)) (def ok-box () -> Box (make-Box 80))"
+           " (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b)) (get-p (Box-with-port (ok-box) (- 0 5)))")
+      (cat pre "(def pq ((p Port)) -> i64 (ensures (>= result 1)) p) (pq (- 0 5))")
+      (cat pre ep " (def main () -> i64 (!io !actors) (recv-match ('never 0) ((:after (progn (print (pl (Tcp (- 0 5)))) 0)) 0)))")
+      (cat pre ep " (def- tamper (e) (vec-set e 1 (- 0 5)))")
+      (cat pre "(def pick ((v (vec (Result Port str)))) -> (Result Port str) (vec-ref v 0))")
+      "(data D (A (x (__xat_match_field i64 q (>= q 1))))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((A x) x)))"
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def f ((e any)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) (_ 1)))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def- cast ((v any)) -> Ep v)"
+           " (def f ((x any)) -> i64 (ensures (>= result 1)) (match (cast x) ((Tcp p) p) ((No) 1)))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def g ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))"
+           " (def- cast ((v any)) -> Ep v) (def f ((x any)) -> i64 (g (cast x)))")
+      (cat pre "(def f ((v (vec Port))) -> i64 (ensures (>= result 1)) (vec-ref v 0))")
+      (cat pre "(def g ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))"
+           " (def h ((x any)) -> i64 (g x))"))))
+
+;; Wave-T14 programs that must extract and then be REFUTED by the live kernel: a binder proves
+;; exactly its own variant's invariant, never another variant's, a plain field's or a shadow's.
+(def- xal-st-t14-kernel-negs () -> (list str)
+  (let ((pre (xal-st-t14-prelude)))
+    (list
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 99999)) (match e ((Tcp p) p) ((No) 1)))")
+      "(data Ep (Tcp (port i64)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))"
+      (cat pre "(data D (A (x Port)) (B (x i64))) (def wrong ((d D)) -> i64 (ensures (>= result 1)) (match d ((B x) x) ((A x) x)))")
+      (cat pre "(data D (A (x Port)) (B (x i64))) (def wrong ((d D)) -> i64 (ensures (>= result 1)) (match d ((or (A x) (B x)) x)))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) (let ((p (- 0 5))) p)) ((No) 1)))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def wrong ((a i64)) -> Ep (Tcp a))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> Port (match e ((Tcp p) (- p 1)) ((No) 80)))")
+      (cat pre "(def wrong ((r (Result i64 str))) -> i64 (ensures (>= result 1)) (match r ((Good v) v) ((Bad _) 1)))")
+      (cat pre "(def wrong ((p i64)) -> (Result Port str) (Good p))")
+      (cat pre "(def wrong ((r (Result i64 Verb))) -> i64 (ensures (>= result 2)) (match r ((Good _) 2) ((Bad v) (verb-code v))))")
+      (cat pre "(data Res (Err (v Verb))) (def wrong () -> Res (Err 'delete))")
+      (cat pre "(data Ep (Tcp (port Port)) (No)) (def wrong () -> Ep (let ((e (Tcp (- 0 5)))) e))")
+      (cat pre "(struct S (r (Result Port str))) (def wrong () -> S (make-S (Good (- 0 5))))")
+      "(type a (i64 p (>= p 100))) (data (G a) (Mk (v a))) (def wrong ((g (G i64))) -> i64 (ensures (>= result 100)) (match g ((Mk v) v)))"
+      "(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def wrong ((v Iv)) -> i64 (ensures (>= result 0)) (match v ((R a b) a)))")))
+
+;; The extracted model must show the proof-carrying representation and every expected theorem.
+(def- xal-st-t14-model-p ((lean-code str)) -> bool
+  (xal-list-all-p (lambda (s) (xal-str-contains-p lean-code s))
+    (list "(Subtype (α := Int) (fun __xal_var_p => (__xal_var_p ≥ 1 ∧ __xal_var_p ≤ 65535)))"
+          "(Subtype (α := AVal)" "_h_t14__xal_var_p⟩" "def rc_typed" "theorem pl_spec" "theorem plret_spec"
+          "theorem plw_spec" "theorem ivm_spec" "theorem plo_spec" "theorem nested_port_spec"
+          "theorem mkw_spec" "theorem usemk_spec" "theorem hl_spec" "theorem generic_port_spec"
+          "def generic_verb_typed" "def make_generic_typed" "def rebuild_typed"
+          "theorem t14m_inside_spec" "theorem t14n_outside_spec")))
+
+;; Prepares the Wave-T14 suite: the positive file, the fail-closed rejections and the kernel negatives.
+(def- xal-st-prep-t14 (lean-bin tmp-dir use-pre) !fs
+  (let* ((negs (xal-st-t14-extract-negs))
+         (pres (xal-parse-lisp (xal-st-t14-pos-src))))
+    (cond
+      ((null (xal-st-all-rejected-p negs))
+       (vec 'done nil "T14 negative extraction case was not rejected"))
+      ((null (car pres)) (vec 'done nil (cdr pres)))
+      ((null lean-bin) (vec 'skip))
+      (t
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "T14MatchTest" use-pre)
+         (if (null ok)
+           (vec 'done nil (cat "T14 positive suite failed to extract: " lean-code))
+           (let* ((p (cat tmp-dir "/t14_match.lean"))
+                  (thms (xal-st-count-occ lean-code "\ntheorem " 0 0))
+                  (good (and (xal-st-t14-model-p lean-code) (not (xal-str-contains-p lean-code "sorry"))))
+                  (nr (progn
+                        (write-file p lean-code)
+                        (xal-st-prep-neg-batches (xal-st-t14-kernel-negs) tmp-dir "T14Neg" 0 nil nil))))
+             (vec 'run (cons (list "t14_match" p) (car nr))
+                  (vec p dcnt (xal-proper-list-len negs) good thms (cdr nr))))))))))
+
+;; Checks the live Lean results for the Wave-T14 suite: 0 sorry, 0 warnings, standard axioms only,
+;; every fail-closed case rejected at extraction and every false claim refuted by the kernel.
+(def- xal-st-finish-t14 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0))
+        (name "t14-match-binders-lean4"))
+    (cond
+      ((eq tag 'skip) (xal-st-skip name))
+      ((eq tag 'done) (xal-st-report name (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "t14_match" (at st 0) use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-warn (xal-st-no-warn-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map (at st 5) use-pre))
+              (pass (and (fx= rc 0) (at st 3) (xal-st-no-sorry-ax-p out err) no-warn kern-ok)))
+         (xal-st-report name pass
+           (if pass
+             (cat "exit=0 sorry=0 warnings=0 theorems=" (str (at st 4)) " defuns=" (str (at st 1))
+                  " rejected=" (str (at st 2))
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t14-kernel-negs))))
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil") " model=" (if (at st 3) "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil") " err=" err " out=" out))))))))

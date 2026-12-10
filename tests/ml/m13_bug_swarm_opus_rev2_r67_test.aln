@@ -1,0 +1,237 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln -- BugSwarm R67 (Opus Rev-2) lifecycle and FFI-wrapper
+;;; regressions for the in-process Alien-ML runtime (libalien_ml_rt.so, ext/ml/alien_ml_rt_lib.c) and its
+;;; extern-c client (lib/ml/runtime_ffi.aln).
+;;;
+;;; Run from the repo root:
+;;;   build/alien-run --lib-dir lib tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln
+;;;
+;;; Each check fails on 127abfa and passes with the fix:
+;;;   1. SHM_INIT / SHM_ENTER / SHM_DETACH with a req_id zero-padded past 31 digits slipped past the in-process
+;;;      refusal: SHM_ENTER then served the SHM ring out of the caller's response buffer (ASan
+;;;      heap-buffer-overflow in rt_shm_serve_loop) and closed the session.
+;;;   2. fork(): a child calling the inherited runtime crashed or waited forever in the worker-pool barrier, and
+;;;      a child forked while another thread was inside a call blocked forever on the inherited mutex.
+;;;   3. dlclose(): the mmap SIGBUS guard stayed installed process-wide, pointing into the unloaded library, so
+;;;      the host's next SIGBUS crashed with SIGSEGV instead of reaching the host's own handler.
+;;;   4. runtime_ffi.aln raised an uncaught LispError ("FFI: integer out of range" / "interior NUL byte") for a
+;;;      negative tensor handle, an out-of-int32 thread count, or a NUL in the backend or QGEMM mode, instead of
+;;;      returning (err . msg) like every other wrapper.
+;;;   5. alien_ml_ffi_dlpack_export accepted a zero-size shape whose compact row-major strides overflow int64
+;;;      (for example [0, 2^62, 2^62]), a descriptor no consumer can represent.
+;;;   6. fork() from 4 threads at once (40 forks each, R68 HIGH-1; also fails on 3ad72415, the first fork fix):
+;;;      glibc runs the atfork handlers of concurrent forks concurrently, and a shared "prepare took the mutex"
+;;;      flag let the parent leave the entry-point mutex locked, so its next call hung forever.
+;;;   7. Typed downloads from (and alien_ml_ffi_write into) an mmap table whose backing file was truncated
+;;;      (R68 LOW-1) copied without the SIGBUS guard and killed the host with SIGBUS instead of returning ERR_IO.
+;;;
+;;; The C checks live in tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c, built against the shared library
+;;; (dlopen) and, with a sanitizer-capable compiler, with the runtime compiled in under ASan+UBSan.
+;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are
+;;; probed). Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m13_bug_swarm_opus_rev2_r67_test: " label))))
+
+;; Strict flags shared by every C build (the library flags match rt-build-daemon's).
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+(def- job ((id str) (cc str) (opt (list str)) (src str) (out str) (libs (list str))) -> any
+  (vec id (append (cons cc opt) (append (strict-flags) (append (list src "-o" out) libs))) nil nil 1800))
+
+;; Returns t when cc links and runs a trivial program with -fsanitize=address,undefined.
+(def- san-works-p ((cc str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "san_probe.c"))
+         (out (sh/path-join tmp "san_probe"))
+         (_w (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+
+;; Returns the first candidate compiler whose ASan+UBSan runtime links and runs, or "".
+(def- first-san-cc ((cands (list str)) (tmp str)) -> str (!fs !fs-ro !exec !try)
+  (cond
+    ((null cands) "")
+    ((san-works-p (car cands) tmp) (car cands))
+    (t (first-san-cc (cdr cands) tmp))))
+
+;; Collects the non-empty compiler paths among xs.
+(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
+    (t (present (cdr xs) acc))))
+
+;; Prints every line of out with a prefix, so failures keep their context.
+(def- relay ((pfx str) (out str)) -> bool !io
+  (relay-lines pfx (s/split-lines out)))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
+(def- check-builds ((results (list any)) (bad i64)) -> i64 !io
+  (if (null results)
+    bad
+    (let* ((r (car results))
+           (good (fx= (at r 1) 0)))
+      (print (cat (if good "[PASS] build " "[FAIL] build ") (at r 0)))
+      (if good nil (relay "  " (at r 3)))
+      (check-builds (cdr results) (if good bad (fx+ bad 1))))))
+
+;; Harness cases in run order; dlclose needs the shared library build, so it runs only with dlopen.
+(def- all-cases ((with-dlclose bool)) -> (list str)
+  (append (list "shm" "fork" "fork-busy" "fork-storm")
+          (append (if with-dlclose (list "dlclose") nil) (list "dlpack" "mmap-trunc"))))
+
+;; Runs one harness case; it passes iff the harness exits 0 and reports no failed check.
+(def- run-case ((label str) (exe str) (case-name str) (lib str) (tmp str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 600 env (list exe case-name lib tmp) ""))
+         (out (at r 1))
+         (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]")) (s/contains out (cat "[DONE] " case-name ": 0 failed")))))
+    (relay "  " out)
+    (if good nil (relay "  [stderr] " (at r 2)))
+    (print (cat (if good "[PASS] " "[FAIL] ") label " " case-name " (rc " (str (at r 0)) ")"))
+    (if good 0 1)))
+
+;; Runs the cases in order and returns the number that failed.
+(def- run-cases ((label str) (exe str) (cases (list str)) (lib str) (tmp str) (env (list (pair str str))) (bad i64)) -> i64 (!io !fs-ro !exec)
+  (if (null cases)
+    bad
+    (run-cases label exe (cdr cases) lib tmp env (fx+ bad (run-case label exe (car cases) lib tmp env)))))
+
+;; Source of the Alien driver for bug 4, kept as quoted data and printed to a file (the printer re-reads it
+;; byte-faithfully). Every probe must come back as (ok . v) / (err . msg) without raising.
+(def- driver-forms () -> (list any)
+  '(
+    (import ml.runtime_ffi :as rf)
+
+    ;; Reports whether the thunk returned (err . msg) rather than raising or succeeding.
+    (def- returns-err! ((label str) (f (fn () any (!ffi)))) -> bool (!io !ffi !try)
+      (let* ((r (xa-try f))
+             (good (and (eq (at r 0) 'ok) (pairp (at r 1)) (eq (car (at r 1)) 'err))))
+        (print (cat (if good "[PASS] " "[FAIL] ") label (if good "" (cat " -> " (str r)))))
+        good))
+
+    ;; Reports whether rtf-start returned a live session (stopping it again) rather than raising.
+    (def- starts-ok! ((label str) (f (fn () any (!ffi)))) -> bool (!io !ffi !try)
+      (let* ((r (xa-try f))
+             (good (and (eq (at r 0) 'ok) (pairp (at r 1)) (eq (car (at r 1)) 'ok))))
+        (if good (rf/rtf-stop (cdr (at r 1))) nil)
+        (print (cat (if good "[PASS] " "[FAIL] ") label (if good "" (cat " -> " (str r)))))
+        good))
+
+    ;; Counts the nil entries of a verdict list.
+    (def- count-bad ((xs (list bool)) (n i64)) -> i64
+      (cond
+        ((null xs) n)
+        ((car xs) (count-bad (cdr xs) n))
+        (t (count-bad (cdr xs) (fx+ n 1)))))
+
+    (def main () -> i64 (!io !ffi !try)
+      (let* ((nul (bytes-byte 0))
+             (starts (list (starts-ok! "rtf-start with threads 2^31 caps instead of raising"
+                                       (lambda () (rf/rtf-start "cpu" 2147483648)))
+                           (starts-ok! "rtf-start with threads -2^40 keeps the default instead of raising"
+                                       (lambda () (rf/rtf-start "cpu" -1099511627776)))
+                           (returns-err! "rtf-start with a NUL in the backend returns (err . msg)"
+                                         (lambda () (rf/rtf-start (cat "cpu" nul "x") 0)))))
+             (r (rf/rtf-start "cpu" 2))
+             (sess (if (eq (car r) 'ok) (cdr r) (error (cat "rtf-start: " (str (cdr r))))))
+             (h (cdr (rf/rtf-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))))
+             (probes (list (returns-err! "rtf-free of handle -1" (lambda () (rf/rtf-free sess -1)))
+                           (returns-err! "rtf-download-bytes of handle -1" (lambda () (rf/rtf-download-bytes sess -1)))
+                           (returns-err! "rtf-download-u8 of handle -2" (lambda () (rf/rtf-download-u8 sess -2)))
+                           (returns-err! "rtf-download-f32 of handle -3" (lambda () (rf/rtf-download-f32 sess -3)))
+                           (returns-err! "rtf-download-f64 of handle -4" (lambda () (rf/rtf-download-f64 sess -4)))
+                           (returns-err! "rtf-download-i32 of handle -5" (lambda () (rf/rtf-download-i32 sess -5)))
+                           (returns-err! "rtf-download-i64 of handle -6" (lambda () (rf/rtf-download-i64 sess -6)))
+                           (returns-err! "rtf-tensor-view of handle -1" (lambda () (rf/rtf-tensor-view sess -1)))
+                           (returns-err! "rtf-download-f32-as-f64 of handle -1"
+                                         (lambda () (rf/rtf-download-f32-as-f64 sess -1)))
+                           (returns-err! "rtf-qgemm-step with negative handles"
+                                         (lambda () (rf/rtf-qgemm-step sess 'q8_0 -1 -2 -3 1 1 1)))
+                           (returns-err! "rtf-qgemm-step with a NUL in the mode"
+                                         (lambda () (rf/rtf-qgemm-step sess (string-to-symbol (cat "q8" nul "_0")) h h h 1 1 1)))))
+             (alive (eq (car (rf/rtf-ping sess)) 'ok))
+             (freed (eq (car (rf/rtf-free sess h)) 'ok))
+             (live (rf/rtf-active-handles sess))
+             (stopped (eq (car (rf/rtf-stop sess)) 'ok))
+             (bad (fx+ (count-bad starts 0) (count-bad probes 0))))
+        (print (cat (if (and alive freed (fx= live 0) stopped) "[PASS] " "[FAIL] ")
+                    "session still works after the probes, active_handles == 0, rtf-stop"))
+        (if (and (fx= bad 0) alive freed (fx= live 0) stopped)
+          (progn (print "[DRIVER] OK") 0)
+          (progn (print (cat "[DRIVER] FAIL " (str bad) " probe(s)")) 1))))))
+
+;; Serializes the driver forms into one source file.
+(def- forms-src ((forms (list any)) (acc (list str))) -> str
+  (if (null forms)
+    (string-join (reverse acc) "\n\n")
+    (forms-src (cdr forms) (cons (str (car forms)) acc))))
+
+;; Builds the bug-4 driver against the fresh library with --link-exe and runs it; returns 1 on failure.
+(def- run-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "r67_driver.aln"))
+         (exe (sh/path-join tmp "r67_driver"))
+         (_w (write-file src (cat (forms-src (driver-forms) nil) "\n")))
+         (cr (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src "--link-exe" exe
+                                "--link-lib" "alien_ml_rt" "--link-dir" tmp) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (relay "  [driver build] " (cat (at cr 1) (at cr 2))) (print "[FAIL] build the runtime_ffi driver") 1)
+      (let* ((r (sh/exec-timeout 600 (list (cons "LD_LIBRARY_PATH" tmp)) (list exe) ""))
+             (out (at r 1))
+             (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]")) (s/contains out "[DRIVER] OK"))))
+        (relay "  " out)
+        (if good nil (relay "  [driver stderr] " (at r 2)))
+        (print (cat (if good "[PASS] " "[FAIL] ") "runtime_ffi wrappers return (err . msg) instead of raising"))
+        (if good 0 1)))))
+
+;; Builds the library and both harness variants, runs every case and the driver, and fails on any failure.
+(def xa-cli-main () -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_root (check "run from the repo root (ext/ml/alien_ml_rt_lib.c not found)" (sh/file-p "ext/ml/alien_ml_rt_lib.c")))
+         (_alien (check "build/alien not found (run make first)" (sh/file-p "build/alien")))
+         (ccs (present (list (sh/which "gcc") (sh/which "cc") (sh/which "clang")) nil))
+         (cc1 (if (null ccs) "" (car ccs)))
+         (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc1) 0)))
+         (tmp (sh/mktemp-dir "alien-m13-r67"))
+         (env-san (sh/getenv "ALIEN_ML_SAN_CC"))
+         (san-cc (first-san-cc (present (list env-san (sh/which "clang") (sh/which "gcc")) nil) tmp))
+         (_san (if (equal san-cc "")
+                 (print "[SKIP] ASan+UBSan harness: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)")
+                 nil))
+         (lib (sh/path-join tmp "libalien_ml_rt.so"))
+         (h-dl (sh/path-join tmp "r67_harness"))
+         (h-san (sh/path-join tmp "r67_harness_asan"))
+         (harness "tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c")
+         (jobs (append (list (job "libalien_ml_rt.so -O2" cc1 (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden")
+                                  "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm"))
+                             (job "harness (dlopen)" cc1 (list "-O2" "-Iext/ml") harness h-dl (list "-pthread" "-ldl")))
+                       (if (equal san-cc "")
+                         nil
+                         (list (job "harness (runtime compiled in, ASan+UBSan)" san-cc
+                                    (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                          "-DR67_INPROC" "-Iext/ml")
+                                    harness h-san (list "-pthread" "-ldl" "-lm"))))))
+         (build-bad (check-builds (sh/run-parallel 3 jobs) 0))
+         (_b (check (cat (str build-bad) " C build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))
+         (dl-bad (run-cases "harness (dlopen)" h-dl (all-cases t) lib tmp nil 0))
+         (san-bad (if (equal san-cc "")
+                    0
+                    (run-cases "harness (ASan+UBSan)" h-san (all-cases nil) lib tmp
+                               (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                                     (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
+                               0)))
+         (drv-bad (run-driver tmp))
+         (total (fx+ dl-bad (fx+ san-bad drv-bad))))
+    (print (cat "[SUMMARY] dlopen cases failed=" (str dl-bad) ", ASan+UBSan cases failed=" (str san-bad)
+                ", runtime_ffi driver failed=" (str drv-bad) (if (equal san-cc "") ", SKIP sanitizers" "")))
+    (check (cat (str total) " check group(s) failed; artifacts kept in " tmp) (fx= total 0))
+    (sh/rm-rf tmp)
+    (print "[PASS] m13_bug_swarm_opus_rev2_r67_test")))

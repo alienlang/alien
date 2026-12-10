@@ -1,0 +1,47 @@
+;;; Optional wasm32 host staging ABI. Build with --caps ffi, not --caps none.
+;;; No host imports or persistent database roots: only the caller's buffer survives a call.
+
+(module db.embed_wasm_host_rows
+  (import db.embed_wasm_accounts :as acct)
+  (import db.types :as dbt)
+
+  ;; Reject null, misaligned and wrapping wasm32 spans before raw access.
+  (def- row-span? ((ptr int) (end i64)) -> bool
+    (and (fixnump ptr) (fx> ptr 0) (fx<= ptr (fx- 4294967296 end)) (fx= (fxand ptr 7) 0)))
+
+  ;; Write one (PK, balance, code) triple of little-endian i64s; return 1 on success.
+  ;; The caller owns the allocation and must reserve at least (idx + 1) * 24 bytes.
+  (def- stage-row ((ptr int) (idx int) (pk int) (bal int) (code int)) -> i64 !ffi
+    (if (or (not (fixnump idx)) (fx< idx 0) (fx>= idx (acct/max-rows))) -1
+      (let ((off (fx* idx 24)))
+        (if (not (row-span? ptr (fx+ off 24))) -1
+          (progn
+            (ffi-write-i64 ptr off pk)
+            (ffi-write-i64 ptr (fx+ off 8) bal)
+            (ffi-write-i64 ptr (fx+ off 16) code)
+            1)))))
+
+  (export-c "alndb_stage_row" stage-row ((ptr i64) (idx i64) (pk i64) (bal i64) (code i64)) -> i64)
+
+  ;; Decode once at commit; account columns must fit the store's fixnum representation.
+  (def- decode-rows ((lanes &i64-vec) (out (!vec dbt/DbRow)) (i i64) (n i64)) -> (? (vec dbt/DbRow))
+    (if (fx= i n) out
+      (let* ((off (fx* i 3))
+             (pk (at lanes off)) (bal (at lanes (fx+ off 1))) (code (at lanes (fx+ off 2))))
+        (if (and (fixnump pk) (fixnump bal) (fixnump code))
+          (decode-rows lanes (put out i (acct/account-row pk bal code)) (fx+ i 1) n)
+          nil))))
+
+  ;; Bulk insert initialized rows into a fresh snapshot; return -1 for duplicates or out-of-range values.
+  ;; The caller owns the n * 24 bytes and frees them after commit or on abort.
+  (def- put-staged-batch ((ptr int) (n int) (thresh int)) -> i64 !ffi
+    (if (or (not (fixnump n)) (not (acct/valid-rows-p n)) (not (fixnump thresh))
+            (not (row-span? ptr (fx* n 24)))) -1
+      (with-arena
+        (let* ((lanes (ffi-read-i64-vec ptr (fx* n 3)))
+               (fast (acct/load-ordered-staged lanes n)))
+          (if fast (acct/batch-result fast thresh)
+            (let ((rows (decode-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))
+              (if rows (acct/batch-result (acct/load-integer-rows rows) thresh) -1)))))))
+
+  (export-c "alndb_put_staged_batch" put-staged-batch ((ptr i64) (n i64) (thresh i64)) -> i64))

@@ -1,0 +1,83 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/obj_quoted_bignum_test.aln -- A BigInt inside a quoted list survives every object build.
+;;;   `xa_init_program` decodes quoted BigInts with `rt_cstr_to_num`, but the x86-64 and AArch64 object finishers chose
+;;;   their runtime roots before user code registered its quotes, so a program whose only BigInt sits in a quoted list
+;;;   failed `--out-obj`, `--link-exe`, `--link-shared` and `--link-staticlib` with "unresolved internal symbol
+;;;   rt_cstr_to_num" while its static ELF built. Covered: an eager quote, and a 200-cell quote (a lazily fixed static
+;;;   image) in a 70-function program (par-fused codegen); linked executables must print what the static ELF prints.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/obj_quoted_bignum_test.aln
+
+(import sh :as sh)
+
+;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
+(def- qb-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Run `build/alien` with `args`, printing both streams when it fails; returns the `sys-exec` tuple.
+(def- qb-alien ((label str) (args (list str))) -> (list any) (!io !exec)
+  (let ((res (sys-exec (cons "build/alien" args) "")))
+    (if (not (fx= (nth 0 res) 0))
+      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; `(def fI (x) (+ x I))` filler definitions for I below `n`, newline-joined.
+(def- qb-fillers ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (qb-fillers (fx+ i 1) n (cons (cat "(def f" (str i) " (x) (+ x " (str i) "))") acc))))
+
+;; Space-separated integers `1..n`.
+(def- qb-ints ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n) (string-join (reverse acc) " ") (qb-ints (fx+ i 1) n (cons (str i) acc))))
+
+;; A program with `nfill` filler functions whose only BigInt is the head of a quoted list with `nints` more cells; its
+;; top-level code prints (no `main`, which a `--link-exe` C entry would call a second time).
+(def- qb-src ((nfill i64) (nints i64)) -> str
+  (cat ";; obj_quoted_bignum_test program\n"
+       (qb-fillers 0 nfill nil) "\n"
+       "(def big () '(123456789012345678901234567890 " (qb-ints 1 nints nil) "))\n"
+       "(def show () !io (print (list (car (big)) (length (big)) (f0 41))))\n"
+       "(show)\n"))
+
+;; The line every build of a variant prints.
+(def- qb-want ((nints i64)) -> str
+  (cat "(123456789012345678901234567890 " (str (fx+ nints 1)) " 41)\n"))
+
+;; Build one variant as a static ELF (the reference), x86-64 and AArch64 objects, and, when `cc` exists, an executable
+;; (which must print the reference line), a shared library and a static library.
+(def- qb-variant ((st (pair i64 i64)) (tmp str) (name str) (nfill i64) (nints i64) (cc (? str))) -> (pair i64 i64)
+  (!io !fs !exec)
+  (let* ((src (sh/path-join tmp (cat name ".aln")))
+         (_w (write-file src (qb-src nfill nints)))
+         (out (lambda (sfx) (sh/path-join tmp (cat name sfx))))
+         (rs (qb-alien "static ELF" (list "--file" src "--bin" (funcall out ".bin"))))
+         (ref (if (fx= (nth 0 rs) 0) (sys-exec (list (funcall out ".bin")) "") (list 1 "" "")))
+         (st1 (qb-check st (cat name ": static ELF prints the quoted BigInt") (equal (nth 1 ref) (qb-want nints))))
+         (ro (qb-alien "x86-64 --out-obj" (list "--file" src "--out-obj" (funcall out ".o"))))
+         (st2 (qb-check st1 (cat name ": x86-64 --out-obj builds") (fx= (nth 0 ro) 0)))
+         (ra (qb-alien "aarch64 --out-obj" (list "--file" src "--target" "aarch64-linux" "--out-obj" (funcall out ".a64.o"))))
+         (st3 (qb-check st2 (cat name ": aarch64-linux --out-obj builds") (fx= (nth 0 ra) 0))))
+    (if (null cc)
+      (progn (print (cat "  [SKIP] " name ": --link-exe/--link-shared/--link-staticlib: cc not found")) st3)
+      (let* ((rx (qb-alien "--link-exe" (list "--file" src "--link-exe" (funcall out ".exe"))))
+             (ox (if (fx= (nth 0 rx) 0) (sys-exec (list (funcall out ".exe")) "") (list 1 "" "")))
+             (st4 (qb-check st3 (cat name ": --link-exe runs like the static ELF") (equal (nth 1 ox) (qb-want nints))))
+             (rl (qb-alien "--link-shared" (list "--file" src "--lib" "--link-shared" (funcall out ".so"))))
+             (st5 (qb-check st4 (cat name ": --lib --link-shared builds") (fx= (nth 0 rl) 0)))
+             (rk (qb-alien "--link-staticlib" (list "--file" src "--link-staticlib" (funcall out ".a")))))
+        (qb-check st5 (cat name ": --link-staticlib builds") (fx= (nth 0 rk) 0))))))
+
+;; Entry point: run both variants in a private scratch directory; exit status 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((_h (print "=== Quoted BigInt through x86-64/AArch64 objects and host links (rt_cstr_to_num root) ==="))
+         (tmp (sh/mktemp-dir "alien-obj-qbig"))
+         (_ct (sh/chmod "700" tmp))
+         (cc (sh/sys-which "cc"))
+         (st (qb-variant (cons 0 0) tmp "eager" 1 3 cc))
+         (st (qb-variant st tmp "static-image" 70 199 cc)))
+    (sh/rm-rf tmp)
+    (print (cat "=== obj_quoted_bignum_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))

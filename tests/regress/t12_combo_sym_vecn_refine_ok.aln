@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 integration: all three core features in one program. A refined alias (`Scale`) and a closed
+;; singleton symbol union (`Op`) are struct fields, the generated `job-with-op` updater rewrites the union
+;; field, an exhaustive `case` picks the reduction with no catch-all arm, and one shared length parameter `N`
+;; ties the two `(f64-vec N)` arguments together.
+(type Scale (i64 s (and (>= s 1) (<= s 10))))
+(type Op (or 'sum 'dot))
+(struct Job (op Op) (scale Scale))
+(def (run N) ((j Job) (a (f64-vec N)) (b (f64-vec N))) -> i64
+  (* (job-scale j)
+     (int (case (job-op j)
+            ((sum) (f64+ (f64-vec-sum a) (f64-vec-sum b)))
+            ((dot) (f64-vec-dot a b))))))
+(def main () -> (list i64)
+  (let* ((a (f64-vec-from-list (list 1.0 2.0 3.0)))
+         (b (f64-vec-from-list (list 4.0 5.0 6.0)))
+         (j (make-job 'dot 2))
+         (j2 (job-with-op j 'sum)))
+    (list (run j a b) (run j2 a b))))

@@ -1,0 +1,89 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar D live gate (docs/WAVE-T21-DESIGN.md Section 5): build/alien-verify and build/alien-lean on the
+;; closed-world dyn model and inline refinements, and the --verify / --verify-native refusal of --no-typecheck (O-M8):
+;; - a closed dyn contract verifies; two independent dyn arguments never share a variant, so a contract assuming they
+;;   dispatch alike is refuted; a pack hidden behind a shadowed let binder still joins the closed set;
+;; - fail-closed texts: D1 (undetermined operand), D3 (no pack site), D8 (unmeasured recursion through a dispatcher);
+;; - an anonymous inline refinement verifies, a let-bound predicate name never captures the use-site parameter, and a
+;;   lambda outside (funcall (lambda ...) args) or a binding builtin (if-some, when-some) fails closed (R2 / R3);
+;; - --verify-native and --verify reject --no-typecheck with the closed-world message.
+
+;; True when `needle` occurs in `hay`.
+(def- t21-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Strip one trailing LF from a captured line.
+(def- t21-chomp ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+;; Walk up from CWD to the repo root holding build/alien-verify and tools/xa_cli.aln.
+(def- t21-repo-root () -> any !exec
+  (let ((r (sys-exec
+             (list "/bin/sh" "-c"
+                   "d=$PWD; i=0; while [ $i -lt 6 ]; do if [ -x \"$d/build/alien-verify\" ] && [ -f \"$d/tools/xa_cli.aln\" ]; then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1")
+             "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Shared prelude: two packed impls returning 1 and 2.
+(def- t21-pre () -> str
+  (cat "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64))"
+       " (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2))"))
+
+;; Run a tool on a program written to `path`; `(status . stdout+stderr)`.
+(def- t21-run ((tool str) (path str) (src str) (extra (list str))) -> (pair i64 str) (!fs-rw !exec)
+  (progn
+    (write-file path src)
+    (let ((r (sys-exec (append (list "/usr/bin/timeout" "120" tool "--file" path) extra) "")))
+      (cons (car r) (cat (nth 1 r) (nth 2 r))))))
+
+;; Expect a tool run to fail with `needle` (or succeed when `needle` is empty).
+(def- t21-expect ((tool str) (path str) (src str) (extra (list str)) (needle str)) -> bool (!fs-rw !exec)
+  (let ((r (t21-run tool path src extra)))
+    (if (equal needle "")
+      (fx= (car r) 0)
+      (and (not (fx= (car r) 0)) (t21-has (cdr r) needle)))))
+
+;; The live checks.
+(def- t21-suite ((root str) (work str)) -> (list bool) (!fs-rw !exec)
+  (let ((av (cat root "/build/alien-verify"))
+        (al (cat root "/build/alien-lean"))
+        (cli (cat root "/build/alien"))
+        (f (cat work "/p.aln"))
+        (pre (t21-pre)))
+    (list
+      (t21-expect av f (cat pre " (def run ((d (dyn Get))) -> (i64 (>= result 1)) (get-val d)) (def main () -> i64 (+ (run (pack-dyn Get (make-One 1))) (run (pack-dyn Get (make-Two 1)))))") nil "")
+      (t21-expect av f (cat pre " (def run ((d1 (dyn Get)) (d2 (dyn Get))) -> (i64 (= result 0)) (- (get-val d1) (get-val d2))) (def main () -> i64 (run (pack-dyn Get (make-One 1)) (pack-dyn Get (make-Two 1))))") nil "could not prove ensures in run")
+      (t21-expect av f (cat pre " (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def hide ((x One)) -> i64 (let ((x (make-Two 0))) (run (pack-dyn Get x)))) (def main () -> i64 (run (pack-dyn Get (make-One 3))))") nil "could not prove ensures in run")
+      (t21-expect al f (cat pre " (def mk (x) (pack-dyn Get x)) (def run ((d (dyn Get))) -> (i64 (>= result 1)) (get-val d))") (list "--out" (cat work "/p.lean"))
+                  "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn get ...) in defun mk")
+      (t21-expect av f (cat pre " (def run ((d (dyn Get))) -> (i64 (>= result 1)) (get-val d))") nil
+                  "Unmodelled dyn value: (dyn get) has no pack site in the verified program (needed by defun run)")
+      (t21-expect av f (cat "(trait (Get a) (get-val ((x a) (n i64)) -> i64)) (struct One (v i64))"
+                             " (def walk ((n i64)) -> i64 (if (<= n 0) 0 (get-val (pack-dyn Get (make-One 1)) (- n 1))))"
+                             " (impl (Get One) (def get-val ((x One) (n i64)) -> i64 (walk n)))"
+                             " (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d 3))")
+                  nil "Unmodelled dyn recursion: walk reaches itself through (dyn get) with no termination measure")
+      (t21-expect av f "(def half ((x (i64 p (and (> p 0) (< p 1000))))) -> (i64 r (>= r 0)) (/ x 2))" nil "")
+      (t21-expect av f "(type Small (i64 x (let ((y 5)) (< x y)))) (def f ((y Small)) -> (i64 (> result 100)) y)" nil "could not prove")
+      (t21-expect al f "(def f ((x i64 (let ((g (lambda (q) q))) (> x 0)))) -> i64 x)" (list "--out" (cat work "/p.lean"))
+                  "a lambda is supported only as (funcall (lambda ...) args)")
+      (t21-expect av f "(def f ((o (? i64)) (x (i64 b (if-some (x o) (< b x) t)))) -> (i64 (= result 0)) (if (null o) 0 1))" nil
+                  "Unmodelled refinement predicate in f: if-some is not a pure modelled operation")
+      (t21-expect al f "(def g ((o (? i64)) (x i64 (let ((y 100)) (or (null o) (when-some (y o) (< x y)))))) -> (i64 (< result 100)) (if (null o) 0 x))"
+                  (list "--out" (cat work "/p.lean")) "Unmodelled refinement predicate in g: when-some is not a pure modelled operation")
+      (t21-expect cli f "(def f ((x i64)) -> i64 (ensures (>= result 0)) (if (> x 0) x 0))" (list "--verify-native" "--no-typecheck")
+                  "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program")
+      (t21-expect cli f "(def f ((x i64)) -> i64 (ensures (>= result 0)) (if (> x 0) x 0))" (list "--verify" "--no-typecheck")
+                  "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"))))
+
+;; Run the suite in a private temp directory and clean up.
+(def main () (!io !fs-ro !fs-rw !exec !try)
+  (let ((root (t21-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let* ((mk (sys-exec (list "mktemp" "-d" "--" "/tmp/t21d_tools_live.XXXXXX") ""))
+             (work (t21-chomp (nth 1 mk))))
+        (if (or (not (fx= (car mk) 0)) (fx= (len work) 0))
+          "MKTEMP-FAIL"
+          (let* ((res (xa-try (lambda () (t21-suite root work))))
+                 (_rm (sys-exec (list "/bin/rm" "-rf" "--" work) "")))
+            (if (eq (at res 0) 'ok) (at res 1) res)))))))

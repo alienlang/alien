@@ -1,0 +1,899 @@
+;;; Gaussian EM and structural state-space likelihood fits.
+(module ssm_fit
+  (import result :as r)
+  (import control_num :as d)
+  (import ml.math_pure :as math)
+  (import optim :as opt)
+  (import ssm_kalman :as k)
+  (import ssm_smoother :as s)
+  (export SsmEm SsmStructuralFit ssm-em-fit ssm-local-level ssm-local-linear-trend ssm-seasonal
+    ssm-local-level-fit ssm-local-linear-trend-fit ssm-seasonal-fit ssm-dynamic-factor-fit)
+
+  ;; Final model and observed-data likelihood before fitting and after each iteration.
+  (type SsmEm (tuple k/SsmModel f64-vec))
+
+  ;; Fitted model, diffuse initial covariance, maximized diffuse likelihood, and estimated variances.
+  (type SsmStructuralFit (tuple k/SsmModel f64-vec f64 f64-vec))
+
+  ;; Design second moments and residual/design cross moments for the transition and observation regressions.
+  (type Moments (tuple f64-vec f64-vec f64-vec f64-vec))
+
+  ;; Copies a private packed range whose shape was checked at the SSM boundary.
+  (def- slice-into ((x f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (slice-into x off (f64-vec-set out i (f64-vec-ref x (fx+ off i))) (fx+ i 1) n)))
+
+  ;; Makes a contiguous matrix or vector block from a checked trajectory.
+  (def- slice-lanes ((x f64-vec) (at0 i64) (n i64)) -> f64-vec
+    (slice-into x at0 (f64-vec-make n 0.0) 0 n))
+
+  ;; A six-byte block mask fixes F, H, Q, R, a0, and P0 where the lane is one.
+  (def- binary? ((v u8-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+      (let ((x (u8-vec-ref v i)))
+        (and (fixnump x) (or (fx= x 0) (fx= x 1)) (binary? v (fx+ i 1) n)))))
+
+  ;; Never performs a machine comparison on an unchecked mask lane.
+  (def- set? ((v u8-vec) (i i64)) -> bool
+    (let ((x (u8-vec-ref v i))) (and (fixnump x) (fx= x 1))))
+
+  ;; Identifies the common complete-data path, which needs no disturbance tape.
+  (def- complete? ((v u8-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (set? v i) (complete? v (fx+ i 1) n))))
+
+  ;; Forms a rectangular outer product without materializing either vector as a matrix.
+  (def- outer ((x f64-vec) (y f64-vec) (n i64) (p i64)) -> f64-vec
+    (d/mat-mul-t x y n 1 p))
+
+  ;; Adds a rank-one mean term to a conditional covariance.
+  (def- second ((x f64-vec) (y f64-vec) (cov f64-vec) (n i64) (p i64)) -> f64-vec
+    (f64-vec-add cov (outer x y n p)))
+
+  ;; Uses observed residuals literally while leaving the unobserved residual means intact.
+  (def- observed-error ((y f64-vec) (hx f64-vec) (mask u8-vec) (off i64) (out !f64-vec) (i i64) (p i64)) -> f64-vec
+    (cond
+      ((fx= i p) out)
+      ((set? mask (fx+ off i))
+       (observed-error y hx mask off (f64-vec-set out i (f64- (f64-vec-ref y (fx+ off i)) (f64-vec-ref hx i))) (fx+ i 1) p))
+      (t (observed-error y hx mask off out (fx+ i 1) p))))
+
+  ;; Builds the design of the residual centered around its conditional mean.
+  (def- residual-design ((h0 f64-vec) (h f64-vec) (mask u8-vec) (off i64) (n i64) (pn i64)
+                         (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i pn) out
+      (let ((z (f64- (if (set? mask (fx+ off (fx/ i n))) 0.0 (f64-vec-ref h0 i)) (f64-vec-ref h i))))
+        (residual-design h0 h mask off n pn (f64-vec-set out i z) (fx+ i 1)))))
+
+  ;; Zeros the conditional cross-covariance of any observation that was measured exactly.
+  (def- zero-observed ((v !f64-vec) (mask u8-vec) (off i64) (rows i64) (cols i64)
+                       (both bool) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx= i rows) v)
+      ((fx= j cols) (zero-observed v mask off rows cols both (fx+ i 1) 0))
+      ((or (set? mask (fx+ off i)) (and both (set? mask (fx+ off j))))
+       (zero-observed (f64-vec-set v (fx+ (fx* i cols) j) 0.0) mask off rows cols both i (fx+ j 1)))
+      (t (zero-observed v mask off rows cols both i (fx+ j 1)))))
+
+  ;; Conditional observation residual mean, cross-covariance with x, and residual covariance.
+  (type ObsResidual (tuple f64-vec f64-vec f64-vec))
+
+  ;; Forms the mixed observed and unobserved residual in centered coordinates.
+  (def- missing-residual ((m k/SsmData) (h f64-vec) (y f64-vec) (mask u8-vec) (i i64) (x f64-vec) (v f64-vec)
+                          (q s/SsmDisturbance) (variance bool)) -> ObsResidual
+    (let* ((n (at m 0)) (p (at m 1)) (h0 (at m 3)) (off (fx* i p)) (pn (fx* p n)) (pp (fx* p p))
+           (b (residual-design h0 h mask off n pn (f64-vec-make pn 0.0) 0))
+           (hx (d/mat-vec h x p n))
+           (mean (observed-error y hx mask off (f64-vec-add (d/mat-vec b x p n) (slice-lanes (at q 2) off p)) 0 p))
+           (cx (zero-observed (f64-vec-scale (slice-lanes (at q 4) (fx* off n) pn) 1.0) mask off p n nil 0 0))
+           (bv (d/mat-mul b v p n n)))
+      (if (not variance) (vec mean (f64-vec-add bv cx) (f64-vec-make 0 0.0))
+        (let* ((cv (zero-observed (f64-vec-scale (slice-lanes (at q 3) (fx* off p) pp) 1.0) mask off p p t 0 0))
+               (cross (d/mat-mul-t cx b p n p))
+               (cov (f64-vec-add (f64-vec-add cv (d/mat-mul-t bv b p n p)) (f64-vec-add cross (d/mat-trans cross p p)))))
+          (vec mean (f64-vec-make 0 0.0) cov)))))
+
+  ;; Keeps the complete-data path a direct measured residual and a congruence of the state covariance.
+  (def- obs-residual ((m k/SsmData) (h f64-vec) (y f64-vec) (mask u8-vec) (i i64) (x f64-vec) (v f64-vec)
+                      (q (r/Option s/SsmDisturbance)) (variance bool)) -> ObsResidual
+    (let* ((n (at m 0)) (p (at m 1)) (off (fx* i p)))
+      (if (complete? mask off (fx+ off p))
+        (let ((mean (d/mat-sub (slice-lanes y off p) (d/mat-vec h x p n))) (hv (d/mat-mul h v p n n)))
+          (if variance (vec mean (f64-vec-make 0 0.0) (d/mat-mul-t hv h p n p))
+            (vec mean (d/mat-scale hv -1.0) (f64-vec-make 0 0.0))))
+        (match q
+          ((r/Some dist) (missing-residual m h y mask i x v dist variance))
+          ((r/None) (vec (f64-vec-make p 0.0) (f64-vec-make (fx* p n) 0.0) (f64-vec-make (fx* p p) 0.0)))))))
+
+  ;; Accumulates coefficient increments around the old model, avoiding a subtraction of two large Gram sums.
+  (def- regression-sums ((m k/SsmData) (y f64-vec) (mask u8-vec) (sm s/SsmSmooth) (q (r/Option s/SsmDisturbance))
+                        (fit-f bool) (fit-h bool) (i i64) (t0 i64) (oldx f64-vec) (oldv f64-vec) (mom Moments)) -> Moments
+    (if (fx= i t0) mom
+      (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (f (at m 2)) (h (at m 3))
+             (x (slice-lanes (at sm 1) (fx* i n) n)) (v (slice-lanes (at sm 2) (fx* i nn) nn))
+             (use-f (and fit-f (fx> i 0)))
+             (dyn (if (not use-f) (at mom 1)
+                    (let* ((ex (d/mat-sub x (d/mat-vec f oldx n n)))
+                           (cv (d/mat-sub (slice-lanes (at sm 3) (fx* (fx- i 1) nn) nn) (d/mat-mul f oldv n n n))))
+                      (f64-vec-add (at mom 1) (second ex oldx cv n n)))))
+             (obs (if (not fit-h) (at mom 3)
+                    (let ((r0 (obs-residual m h y mask i x v q nil)))
+                      (f64-vec-add (at mom 3) (second (at r0 0) x (at r0 1) p n)))))
+             ((next Moments) (vec (if use-f (f64-vec-add (at mom 0) (second oldx oldx oldv n n)) (at mom 0)) dyn
+                               (if fit-h (f64-vec-add (at mom 2) (second x x v n n)) (at mom 2)) obs)))
+        (regression-sums m y mask sm q fit-f fit-h (fx+ i 1) t0 x v next))))
+
+  ;; Solves a correction to the old coefficient, retaining it when the design is not identifiable.
+  (def- regress ((old f64-vec) (a f64-vec) (c f64-vec) (cols i64) (rows i64) (fit bool)) -> f64-vec
+    (if (not fit) old
+      (match (d/chol-factor (d/mat-symmetrize a cols) cols)
+        ((r/Err _) old)
+        ((r/Ok l)
+         (let ((coef (f64-vec-add old (d/mat-trans (d/chol-solve-mat l (d/mat-trans c rows cols) cols rows) cols rows))))
+           (if (d/ctrl-vec-finite? coef) coef old))))))
+
+  ;; Skips the coefficient pass entirely for fixed F and H.
+  (def- coefficients ((m k/SsmData) (y f64-vec) (mask u8-vec) (sm s/SsmSmooth) (dist (r/Option s/SsmDisturbance))
+                       (fix u8-vec) (t0 i64)) -> (pair f64-vec f64-vec)
+    (let ((fit-f (and (fx> t0 1) (not (set? fix 0)))) (fit-h (not (set? fix 1))))
+      (if (not (or fit-f fit-h)) (cons (at m 2) (at m 3))
+        (let* ((n (at m 0)) (p (at m 1)) (z (f64-vec-make (fx* n n) 0.0))
+               ((init Moments) (vec z z z (f64-vec-make (fx* p n) 0.0)))
+               (mom (regression-sums m y mask sm dist fit-f fit-h 0 t0 (f64-vec-make n 0.0) z init)))
+          (cons (regress (at m 2) (at mom 0) (at mom 1) n n fit-f)
+                (regress (at m 3) (at mom 2) (at mom 3) n p fit-h))))))
+
+  ;; Adds one expected process residual outer product, centering the mean before multiplying it.
+  (def- process-residual ((f f64-vec) (x f64-vec) (v f64-vec) (oldx f64-vec) (oldv f64-vec)
+                          (lag f64-vec) (n i64)) -> f64-vec
+    (let* ((e (d/mat-sub x (d/mat-vec f oldx n n)))
+           (fvv (d/mat-mul-t (d/mat-mul f oldv n n n) f n n n))
+           (lf (d/mat-mul-t lag f n n n))
+           (cov (d/mat-sub (f64-vec-add v fvv) (f64-vec-add lf (d/mat-trans lf n n)))))
+      (second e e cov n n)))
+
+  ;; Sums framewise centered residuals, including uncertainty instead of subtracting uncentered Gram matrices.
+  (def- covariance-sums ((m k/SsmData) (y f64-vec) (mask u8-vec) (sm s/SsmSmooth) (dist (r/Option s/SsmDisturbance))
+                        (f f64-vec) (h f64-vec) (fit-q bool) (fit-r bool) (i i64) (t0 i64)
+                        (oldx f64-vec) (oldv f64-vec) (qsum f64-vec) (rsum f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= i t0) (cons qsum rsum)
+      (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n))
+             (x (slice-lanes (at sm 1) (fx* i n) n)) (v (slice-lanes (at sm 2) (fx* i nn) nn))
+             (q (if (and fit-q (fx> i 0))
+                  (f64-vec-add qsum (process-residual f x v oldx oldv (slice-lanes (at sm 3) (fx* (fx- i 1) nn) nn) n)) qsum))
+             (rr (if fit-r
+                   (let* ((z (obs-residual m h y mask i x v dist t)) (e (at z 0)))
+                     (f64-vec-add rsum (second e e (at z 2) p p))) rsum)))
+        (covariance-sums m y mask sm dist f h fit-q fit-r (fx+ i 1) t0 x v q rr))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Allocation-free complete-data covariance sums: one flat workspace replaces the per-frame temporaries of
+  ;; covariance-sums, and every dense product sums in ascending inner index from 0.0 as control_num does, so the
+  ;; sums are bit-identical.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lane offset of a named workspace block (max(n, p)^2 lanes each).
+  (defmacro blk (name bs)
+    `(fx* ,(case name ((f) 0) ((h) 1) ((x0) 2) ((x1) 3) ((v0) 4) ((v1) 5) ((lag) 6) ((fx) 7) ((e) 8) ((fov) 9) ((fvv) 10)
+             ((lf) 11) ((qs) 12) ((hx) 13) ((em) 14) ((hv) 15) ((hc) 16) ((rs) 17) ((end) 18))
+          ,bs))
+
+  ;; One k-step of a 2x4 tile using constant stride s (only a0 and b0 live in GPRs, zero spills).
+  (defmacro k1-24s (w a0 b0 s d s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (c2# (f64-vec-ref ,w (fx+ ,b0 ,o2)))
+              (c3# (f64-vec-ref ,w (fx+ ,b0 ,o3)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,s2 (f64+ ,s2 (f64* x# c2#))) (,s3 (f64+ ,s3 (f64* x# c3#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#)))
+              (,u2 (f64+ ,u2 (f64* y# c2#))) (,u3 (f64+ ,u3 (f64* y# c3#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-24s.
+  (defmacro unroll-24s (w a0 b0 s d n s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (if (fx>= d n) body
+      `(k1-24s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3
+         (unroll-24s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3 ,body))))
+
+  ;; One k-step of a 2x2 tile using constant stride s.
+  (defmacro k1-22s (w a0 b0 s d s0 s1 u0 u1 body)
+    (let ((o0 d) (o1 (fx+ s d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-22s.
+  (defmacro unroll-22s (w a0 b0 s d n s0 s1 u0 u1 body)
+    (if (fx>= d n) body
+      `(k1-22s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,u0 ,u1
+         (unroll-22s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,u0 ,u1 ,body))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x4 tile with constant stride s.
+  (defmacro unroll-14s (w a0 b0 s d n s0 s1 s2 s3 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1)))))
+                (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o2)))))
+                (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o3))))))
+           (unroll-14s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,body)))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x2 tile with constant stride s.
+  (defmacro unroll-12s (w a0 b0 s d n s0 s1 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1))))))
+           (unroll-12s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,body)))))
+
+  ;; Two rows of A against four rows of B for general inner dimension.
+  (def- dot24 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+               (s0 f64) (s1 f64) (s2 f64) (s3 f64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                              (fx+ out 2) s2) (fx+ out 3) s3))
+             (o2 (fx+ out cols)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) (fx+ o2 2) u2) (fx+ o2 3) u3))
+      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
+             (c0 (f64-vec-ref w b0)) (c1 (f64-vec-ref w b1)) (c2 (f64-vec-ref w b2)) (c3 (f64-vec-ref w (fx+ b2 inner))))
+        (dot24 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
+               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ s2 (f64* x c2)) (f64+ s3 (f64* x c3))
+               (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1)) (f64+ u2 (f64* y c2)) (f64+ u3 (f64* y c3))))))
+
+  ;; One row of A against four rows of B for general inner dimension.
+  (def- dot14 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) (fx+ out 2) s2) (fx+ out 3) s3)
+      (let* ((x (f64-vec-ref w a0)) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
+             (t0 (f64+ s0 (f64* x (f64-vec-ref w b0)))) (t1 (f64+ s1 (f64* x (f64-vec-ref w b1))))
+             (t2 (f64+ s2 (f64* x (f64-vec-ref w b2)))) (t3 (f64+ s3 (f64* x (f64-vec-ref w (fx+ b2 inner))))))
+        (dot14 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1 t2 t3))))
+
+  ;; Two rows of A against two rows of B for general inner dimension.
+  (def- dot22 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+               (s0 f64) (s1 f64) (u0 f64) (u1 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+        (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1))
+      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (c0 (f64-vec-ref w b0))
+             (c1 (f64-vec-ref w (fx+ b0 inner))))
+        (dot22 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
+               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1))))))
+
+  ;; One row of A against two rows of B for general inner dimension.
+  (def- dot12 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64)) -> !f64-vec
+    (if (fx= left 0) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+      (let* ((x (f64-vec-ref w a0)) (t0 (f64+ s0 (f64* x (f64-vec-ref w b0))))
+             (t1 (f64+ s1 (f64* x (f64-vec-ref w (fx+ b0 inner))))))
+        (dot12 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1))))
+
+  ;; One inner product of `left` unit-stride lanes, ascending from 0.0, stored at out.
+  (def- dot11 ((w !f64-vec) (a0 i64) (b0 i64) (left i64) (out i64) (s f64)) -> !f64-vec
+    (if (fx= left 0) (f64-vec-set w out s)
+      (let ((t0 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0))))) (dot11 w (fx+ a0 1) (fx+ b0 1) (fx- left 1) out t0))))
+
+  ;; Single-call 2x4 + 2x2 tiled C = A B^T for inner == 6 (6x6 and 6x4 EM covariance sums).
+  (def- mmt-k6 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k6 w a b c rows cols (fx+ r 2) 0))
+      ((fx<= (fx+ j 4) cols)
+       (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+             (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+         (unroll-24s w a0 b0 6 0 6 s0 s1 s2 s3 u0 u1 u2 u3
+           (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                   (fx+ out 2) s2) (fx+ out 3) s3))
+                  (o2 (fx+ out cols)))
+             (mmt-k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                       (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))
+      (t (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (u0 0.0) (u1 0.0))
+           (unroll-22s w a0 b0 6 0 6 s0 s1 u0 u1
+             (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+               (mmt-k6 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
+
+  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 6.
+  (def- mmt-1k6 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= j cols) w)
+      ((fx<= (fx+ j 4) cols)
+       (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+         (unroll-14s w a b0 6 0 6 s0 s1 s2 s3
+           (mmt-1k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
+      (t (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
+           (unroll-12s w a b0 6 0 6 s0 s1
+             (mmt-1k6 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
+
+  ;; Single-call 2x4 tiled C = A B^T for inner == 8.
+  (def- mmt-k8 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k8 w a b c rows cols (fx+ r 2) 0))
+      (t (let ((a0 (fx+ a (fx* r 8))) (b0 (fx+ b (fx* j 8))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+           (unroll-24s w a0 b0 8 0 8 s0 s1 s2 s3 u0 u1 u2 u3
+             (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                     (fx+ out 2) s2) (fx+ out 3) s3))
+                    (o2 (fx+ out cols)))
+               (mmt-k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                         (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))))
+
+  ;; Single-row 1x4 C = a * B^T for inner == 8.
+  (def- mmt-1k8 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (if (fx>= j cols) w
+      (let ((b0 (fx+ b (fx* j 8))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+        (unroll-14s w a b0 8 0 8 s0 s1 s2 s3
+          (mmt-1k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                     (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4))))))
+
+  ;; General fallback for C = A B^T.
+  (def- mmt-gen ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (let ((pair (fx< (fx+ r 1) rows)))
+      (cond
+        ((fx>= r rows) w)
+        ((fx>= j cols) (mmt-gen w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
+        (t (let* ((ia (fx+ a (fx* r inner))) (ib (fx+ b (fx* j inner))) (out (fx+ c (fx+ (fx* r cols) j))))
+             (cond
+               ((and pair (fx<= (fx+ j 4) cols))
+                (mmt-gen (dot24 w ia ib inner inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+               ((fx<= (fx+ j 4) cols) (mmt-gen (dot14 w ia ib inner inner out 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+               ((and pair (fx<= (fx+ j 2) cols))
+                (mmt-gen (dot22 w ia ib inner inner out cols 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               ((fx<= (fx+ j 2) cols) (mmt-gen (dot12 w ia ib inner inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               (pair (mmt-gen (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
+                          a b c rows inner cols r (fx+ j 1)))
+               (t (mmt-gen (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
+
+  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call kernels for inner 6 and 8.
+  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((and (fx= r 0) (fx= j 0))
+       (cond
+         ((and (fx= inner 6) (fx= (fxand cols 1) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k6 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k6 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         ((and (fx= inner 8) (fx= (fxand cols 3) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k8 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k8 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         (t (mmt-gen w a b c rows inner cols 0 0))))
+      (t (mmt-gen w a b c rows inner cols r j))))
+
+  ;; Load n lanes of a packed vector at `from` into the workspace at `to` via single-latch loop (#641 SIMD movupd).
+  (def- vload ((w !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src (fx+ from i))) src from to (fx+ i 1) n)))
+
+  ;; Copy a workspace span out as a fresh packed vector.
+  (def- span-out ((w &f64-vec) (from i64) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len v)) v (span-out w from (fx+ i 1) (f64-vec-set v i (f64-vec-ref w (fx+ from i))))))
+
+  ;; Workspace subtraction out[i] = x[i] - y[i] without allocating a dummy external vector.
+  (def- vsub-ws ((w !f64-vec) (x i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((z (f64- (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i)))))
+        (vsub-ws (f64-vec-set w (fx+ out i) z) x y out (fx+ i 1) n))))
+
+  ;; External-minus-workspace subtraction out[i] = ext[yoff+i] - w[y+i].
+  (def- vsub-ext ((w !f64-vec) (ext f64-vec) (yoff i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((z (f64- (f64-vec-ref ext (fx+ yoff i)) (f64-vec-ref w (fx+ y i)))))
+        (vsub-ext (f64-vec-set w (fx+ out i) z) ext yoff y out (fx+ i 1) n))))
+
+  ;; Inner row update for q-acc with hoisted e[r], row base rn, and stepped transpose index ct (zero imul).
+  (def- q-acc-row ((w !f64-vec) (n i64) (vc i64) (fvv i64) (lf i64) (eb i64) (qs i64) (er f64)
+                   (rn i64) (ct i64) (c i64)) -> !f64-vec
+    (if (fx>= c n) w
+      (let* ((k (fx+ rn c))
+             (cov (f64- (f64+ (f64-vec-ref w (fx+ vc k)) (f64-vec-ref w (fx+ fvv k)))
+                        (f64+ (f64-vec-ref w (fx+ lf k)) (f64-vec-ref w (fx+ lf ct)))))
+             (o (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ eb c)))))
+             (z (f64+ (f64-vec-ref w (fx+ qs k)) (f64+ cov o))))
+        (q-acc-row (f64-vec-set w (fx+ qs k) z) n vc fvv lf eb qs er rn (fx+ ct n) (fx+ c 1)))))
+
+  ;; Unrolled 6-column q-acc row macro for n == 6 (single function call & writability check per 6x6 EM update).
+  (defmacro q-acc-c6 (w vc fvv lf eb qs er rn r c body)
+    (let ((k `(fx+ ,rn ,c)) (ct `(fx+ ,r ,(fx* c 6))))
+      `(let* ((k# ,k)
+              (cov# (f64- (f64+ (f64-vec-ref ,w (fx+ ,vc k#)) (f64-vec-ref ,w (fx+ ,fvv k#)))
+                          (f64+ (f64-vec-ref ,w (fx+ ,lf k#)) (f64-vec-ref ,w (fx+ ,lf ,ct)))))
+              (o# (f64+ 0.0 (f64* ,er (f64-vec-ref ,w (fx+ ,eb ,c)))))
+              (z# (f64+ (f64-vec-ref ,w (fx+ ,qs k#)) (f64+ cov# o#)))
+              ((,w !f64-vec) (f64-vec-set ,w (fx+ ,qs k#) z#)))
+         ,body)))
+
+  ;; Single-call 6x6 q-acc loop for EM (zero inner-loop calls, single writability check).
+  (def- q-acc-6 ((w !f64-vec) (vc i64) (fvv i64) (lf i64) (eb i64) (qs i64) (r i64)) -> !f64-vec
+    (if (fx>= r 6) w
+      (let ((er (f64-vec-ref w (fx+ eb r))) (rn (fx* r 6)))
+        (q-acc-c6 w vc fvv lf eb qs er rn r 0
+          (q-acc-c6 w vc fvv lf eb qs er rn r 1
+            (q-acc-c6 w vc fvv lf eb qs er rn r 2
+              (q-acc-c6 w vc fvv lf eb qs er rn r 3
+                (q-acc-c6 w vc fvv lf eb qs er rn r 4
+                  (q-acc-c6 w vc fvv lf eb qs er rn r 5
+                    (q-acc-6 w vc fvv lf eb qs (fx+ r 1)))))))))))
+
+  ;; qs += ((v + F V' F^T) - (lag F^T + (lag F^T)^T)) + outer(e, e), specializing n == 6.
+  (def- q-acc ((w !f64-vec) (n i64) (bs i64) (vc i64) (r i64) (rn i64)) -> !f64-vec
+    (cond
+      ((and (fx= n 6) (fx= r 0)) (q-acc-6 w vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) 0))
+      ((fx>= r n) w)
+      (t (let ((er (f64-vec-ref w (fx+ (blk e bs) r))))
+           (q-acc (q-acc-row w n vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) er rn r 0)
+             n bs vc (fx+ r 1) (fx+ rn n))))))
+
+  ;; Inner row update for r-acc with hoisted em[r] and row base rp (zero imul).
+  (def- r-acc-row ((w !f64-vec) (p i64) (em i64) (hc i64) (rs i64) (er f64) (rp i64) (c i64)) -> !f64-vec
+    (if (fx>= c p) w
+      (let* ((k (fx+ rp c))
+             (o (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em c)))))
+             (z (f64+ (f64-vec-ref w (fx+ rs k)) (f64+ (f64-vec-ref w (fx+ hc k)) o))))
+        (r-acc-row (f64-vec-set w (fx+ rs k) z) p em hc rs er rp (fx+ c 1)))))
+
+  ;; Single-call 4x4 r-acc loop for EM (zero inner-loop calls, single writability check).
+  (def- r-acc-4 ((w !f64-vec) (em i64) (hc i64) (rs i64) (r i64)) -> !f64-vec
+    (if (fx>= r 4) w
+      (let* ((er (f64-vec-ref w (fx+ em r))) (rp (fx* r 4))
+             (z0 (f64+ (f64-vec-ref w (fx+ rs rp)) (f64+ (f64-vec-ref w (fx+ hc rp)) (f64+ 0.0 (f64* er (f64-vec-ref w em))))))
+             (z1 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 1))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 1))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 1)))))))
+             (z2 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 2))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 2))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 2)))))))
+             (z3 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 3))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 3))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 3))))))))
+        (r-acc-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ rs rp) z0) (fx+ rs (fx+ rp 1)) z1)
+                   (fx+ rs (fx+ rp 2)) z2) (fx+ rs (fx+ rp 3)) z3) em hc rs (fx+ r 1)))))
+
+  ;; rs += H v H^T + outer(e, e), specializing p == 4.
+  (def- r-acc ((w !f64-vec) (p i64) (bs i64) (r i64) (rp i64)) -> !f64-vec
+    (cond
+      ((and (fx= p 4) (fx= r 0)) (r-acc-4 w (blk em bs) (blk hc bs) (blk rs bs) 0))
+      ((fx>= r p) w)
+      (t (let ((er (f64-vec-ref w (fx+ (blk em bs) r))))
+           (r-acc (r-acc-row w p (blk em bs) (blk hc bs) (blk rs bs) er rp 0) p bs (fx+ r 1) (fx+ rp p))))))
+
+  ;; Process residual of frame t from the loaded x[t], V[t], x[t-1], V[t-1] and lag covariance (zero allocations).
+  (def- q-step ((w !f64-vec) (n i64) (bs i64) (xc i64) (vc i64) (xo i64) (vo i64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (vsub-ws (mmt w xo (blk f bs) (blk fx bs) 1 n n 0 0) xc (blk fx bs) (blk e bs) 0 n))
+           ((w2 !f64-vec) (mmt (mmt w1 (blk f bs) vo (blk fov bs) n n n 0 0) (blk fov bs) (blk f bs) (blk fvv bs) n n n 0 0)))
+      (q-acc (mmt w2 (blk lag bs) (blk f bs) (blk lf bs) n n n 0 0) n bs vc 0 0)))
+
+  ;; Measured residual of frame t: e = y[t] - H x[t] and H v H^T.
+  (def- r-step ((w !f64-vec) (y f64-vec) (n i64) (p i64) (bs i64) (off i64) (xc i64) (vc i64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (vsub-ext (mmt w xc (blk h bs) (blk hx bs) 1 n p 0 0) y off (blk hx bs) (blk em bs) 0 p))
+           ((w2 !f64-vec) (mmt (mmt w1 (blk h bs) vc (blk hv bs) p n n 0 0) (blk hv bs) (blk h bs) (blk hc bs) p n p 0 0)))
+      (r-acc w2 p bs 0 0)))
+
+  ;; Frame loop of the allocation-free sums: x and V ping-pong, so the previous frame stays loaded for the process
+  ;; residual, which (like covariance-sums) starts at the second frame.
+  (def- sums-loop ((sm s/SsmSmooth) (y f64-vec) (n i64) (p i64) (bs i64) (fit-q bool) (fit-r bool) (i i64) (t0 i64)
+                   (cur i64) (w !f64-vec)) -> !f64-vec
+    (if (fx= i t0) w
+      (let* ((nn (fx* n n)) (xc (if (fx= cur 0) (blk x0 bs) (blk x1 bs))) (vc (if (fx= cur 0) (blk v0 bs) (blk v1 bs)))
+             (xo (if (fx= cur 0) (blk x1 bs) (blk x0 bs))) (vo (if (fx= cur 0) (blk v1 bs) (blk v0 bs)))
+             ((w1 !f64-vec) (vload (vload w (at sm 1) (fx* i n) xc 0 n) (at sm 2) (fx* i nn) vc 0 nn))
+             ((w2 !f64-vec) (if (and fit-q (fx> i 0))
+                              (q-step (vload w1 (at sm 3) (fx* (fx- i 1) nn) (blk lag bs) 0 nn) n bs xc vc xo vo) w1))
+             ((w3 !f64-vec) (if fit-r (r-step w2 y n p bs (fx* i p) xc vc) w2)))
+        (sums-loop sm y n p bs fit-q fit-r (fx+ i 1) t0 (fx- 1 cur) w3))))
+
+  ;; Complete-data covariance sums in a workspace that fits the lane policy, as (Q sum . R sum).
+  (def- fast-sums ((sm s/SsmSmooth) (y f64-vec) (f f64-vec) (h f64-vec) (n i64) (p i64) (bs i64) (fit-q bool) (fit-r bool)
+                   (t0 i64)) -> (pair f64-vec f64-vec)
+    (let* (((w0 !f64-vec) (vload (vload (f64-vec-make (blk end bs) 0.0) f 0 (blk f bs) 0 (fx* n n)) h 0 (blk h bs) 0 (fx* p n)))
+           ((w !f64-vec) (sums-loop sm y n p bs fit-q fit-r 0 t0 0 w0)))
+      (cons (span-out w (blk qs bs) 0 (f64-vec-make (fx* n n) 0.0)) (span-out w (blk rs bs) 0 (f64-vec-make (fx* p p) 0.0)))))
+
+  ;; Keeps fixed blocks and corrects the prior covariance for any fixed initial mean; complete data whose workspace
+  ;; fits the lane cap takes the allocation-free covariance sums.
+  (def- maximization ((m k/SsmData) (sm s/SsmSmooth) (y f64-vec) (mask u8-vec) (dist (r/Option s/SsmDisturbance))
+                      (fix u8-vec) (t0 i64) (cap i64)) -> k/SsmData
+    (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (transitions (fx- t0 1))
+           (coef (coefficients m y mask sm dist fix t0)) (f (car coef)) (h (cdr coef))
+           (fit-q (and (fx> transitions 0) (not (set? fix 2)))) (fit-r (not (set? fix 3)))
+           (z (f64-vec-make nn 0.0)) (bs (if (fx> n p) nn (fx* p p)))
+           (sums (cond
+                   ((not (or fit-q fit-r)) (cons (at m 4) (at m 5)))
+                   ((and (complete? mask 0 (u8-vec-len mask)) (fx>= (d/ctrl-checked-mul 18 bs cap) 0))
+                    (fast-sums sm y f h n p bs fit-q fit-r t0))
+                   (t (covariance-sums m y mask sm dist f h fit-q fit-r 0 t0 (f64-vec-make n 0.0) z z (f64-vec-make (fx* p p) 0.0)))))
+           (q (if fit-q (d/mat-symmetrize (d/mat-scale (car sums) (f64/ 1.0 (f64 transitions))) n) (at m 4)))
+           (rr (if fit-r (d/mat-symmetrize (d/mat-scale (cdr sums) (f64/ 1.0 (f64 t0))) p) (at m 5)))
+           (first (slice-lanes (at sm 1) 0 n)) (a (if (set? fix 4) (at m 6) first)) (delta (d/mat-sub a first))
+           (p0 (if (set? fix 5) (at m 7) (second delta delta (slice-lanes (at sm 2) 0 nn) n n))))
+      (vec n p f h q rr a (d/mat-symmetrize p0 n))))
+
+  ;; Blends two blocks without rounding away a fixed parameter.
+  (def- blend ((a f64-vec) (b f64-vec) (fraction f64) (fixed bool)) -> f64-vec
+    (cond
+      (fixed a)
+      ((f64= fraction 1.0) b)
+      (t
+       (f64-vec-add (d/mat-scale a (f64- 1.0 fraction)) (d/mat-scale b fraction)))))
+
+  ;; Holds a proposal, its checked coefficients, and its E-step for the next iteration.
+  (type EmState (tuple k/SsmModel k/SsmData s/SsmSmooth))
+
+  ;; Backtracks only if roundoff made the nominal M-step invalid or decreased actual likelihood.
+  (def- accept ((old EmState) (m k/SsmData) (fix u8-vec) (y f64-vec) (mask u8-vec) (t0 i64)
+                 (lim k/SsmLimits) (step f64) (tries i64)) -> EmState
+    (if (fx= tries 0) old
+      (let* ((z (at old 1)) (n (at z 0)) (p (at z 1))
+             (f (blend (at z 2) (at m 2) step (set? fix 0)))
+             (h (blend (at z 3) (at m 3) step (set? fix 1)))
+             (q (blend (at z 4) (at m 4) step (set? fix 2)))
+             (rr (blend (at z 5) (at m 5) step (set? fix 3)))
+             (a (blend (at z 6) (at m 6) step (set? fix 4)))
+             (p0 (blend (at z 7) (at m 7) step (set? fix 5))))
+        (match (k/ssm-model n p f h q rr a p0 lim)
+          ((r/Err _) (accept old m fix y mask t0 lim (f64* step 0.5) (fx- tries 1)))
+          ((r/Ok model)
+           (match (s/ssm-rts-smooth model y mask t0 lim)
+             ((r/Err _) (accept old m fix y mask t0 lim (f64* step 0.5) (fx- tries 1)))
+             ((r/Ok sm)
+              (if (f64< (at sm 0) (at (at old 2) 0))
+                (accept old m fix y mask t0 lim (f64* step 0.5) (fx- tries 1))
+                (vec model (vec n p f h q rr a p0) sm)))))))))
+
+  ;; Reconstructs a checked opaque model once for generic input, before entering EM kernels.
+  (def- copy-model ((m k/SsmData) (limits k/SsmLimits)) -> (r/Result k/SsmModel str)
+    (k/ssm-model (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) (at m 5) (at m 6) (at m 7) limits))
+
+  ;; Runs one constrained M-step, reusing the accepted E-step at the next iteration.
+  (def- em-update ((state EmState) (y f64-vec) (mask u8-vec) (t0 i64) (fix u8-vec) (lim k/SsmLimits)
+                    (q (r/Option s/SsmDisturbance))) -> EmState
+    (let ((cap (match (k/ssm-budget lim) ((r/Err _) 0) ((r/Ok b) (at b 0)))))
+      (accept state (maximization (at state 1) (at state 2) y mask q fix t0 cap) fix y mask t0 lim 1.0 16)))
+
+  ;; Includes the current likelihood at every index, including a retained iterate at a plateau.
+  (def- em-loop ((state EmState) (y f64-vec) (mask u8-vec) (t0 i64) (fix u8-vec) (lim k/SsmLimits)
+                  (full bool) (i i64) (iters i64) (history !f64-vec)) -> (r/Result SsmEm str)
+    (let (((out !f64-vec) (f64-vec-set history i (at (at state 2) 0))))
+      (cond
+        ((fx= i iters) (let (((z SsmEm) (vec (at state 0) out))) (r/Ok z)))
+        (full (em-loop (em-update state y mask t0 fix lim (r/None)) y mask t0 fix lim full (fx+ i 1) iters out))
+        (t (match (s/ssm-disturbance-smooth (at state 0) y mask t0 lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok q) (em-loop (em-update state y mask t0 fix lim (r/Some q)) y mask t0 fix lim full (fx+ i 1) iters out)))))))
+
+  ;; Fits observed-data Gaussian likelihood by exact EM with complete-data augmentation for missing observations.
+  (def (ssm-em-fit m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (fix u8-vec) (iters int) (limits l)) -> (r/Result SsmEm str)
+    (match (k/ssm-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (not (and (fixnump steps) (fixnump iters) (fx> steps 0) (fx<= steps (at b 2))
+                  (fx>= iters 0) (fx<= iters (at b 3)) (fx< iters (at b 0))
+                  (fx= (u8-vec-len fix) 6) (binary? fix 0 6)))
+         (r/Err "ssm: invalid EM steps, iteration count, or fixed-block mask")
+         (match (k/ssm-model-data model limits)
+           ((r/Err e) (r/Err e))
+           ((r/Ok data)
+            (match (k/ssm-limits (at b 0) (at b 1) (at b 2) (at b 3))
+              ((r/Err e) (r/Err e))
+              ((r/Ok lim)
+               (match (copy-model data lim)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok source)
+                  (match (s/ssm-rts-smooth source y mask steps lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok sm)
+                     (em-loop (vec source data sm) y mask steps fix lim (complete? mask 0 (u8-vec-len mask))
+                       0 iters (f64-vec-make (fx+ iters 1) 0.0))))))))))))))
+
+  ;; A diffuse structural system with zero finite initialization and a selected diagonal Q basis.
+  (type Structure (tuple i64 i64 f64-vec f64-vec f64-vec f64-vec f64-vec sym))
+
+  ;; Allocates a proper finite prior only after the requested model dimensions are within the policy.
+  (def- structure ((n i64) (p i64) (f f64-vec) (h f64-vec) (kind sym) (lim k/SsmLimits)) -> (r/Result Structure str)
+    (match (k/ssm-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (and (fx> n 0) (fx> p 0) (fx<= n (at b 1)) (fx<= p (at b 1))
+             (fx>= (d/ctrl-checked-mul (fx+ n p) (fx+ n p) (at b 0)) 0)
+             (fx= (f64-vec-len f) (fx* n n)) (fx= (f64-vec-len h) (fx* p n))
+             (d/ctrl-vec-finite? f) (d/ctrl-vec-finite? h))
+         (let (((z Structure) (vec n p f h (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0) (d/mat-eye n) kind)))
+           (r/Ok z))
+         (r/Err "ssm: invalid structural model or workspace")))))
+
+  ;; Fills just the selected diagonal, with deterministic zeros for seasonal lag registers.
+  (def- diagonal ((n i64) (out !f64-vec) (i i64) (first f64) (second f64) (kind sym)) -> f64-vec
+    (if (fx= i n) out
+      (let ((v (cond ((or (eq kind 'iso) (fx= i 0)) first)
+                 ((fx= i 1) second) (t 0.0))))
+        (diagonal n (f64-vec-set out (fx* i (fx+ n 1)) v) (fx+ i 1) first second kind))))
+
+  ;; Constructs the finite component corresponding to a vector of absolute (not log) variances.
+  (def- structural-model ((c Structure) (par f64-vec) (lim k/SsmLimits)) -> (r/Result k/SsmModel str)
+    (let* ((n (at c 0)) (p (at c 1)) (kind (at c 7)) (split (not (eq kind 'iso)))
+           (q (f64-vec-ref par 0)) (s (if split (f64-vec-ref par 1) q))
+           (rr (f64-vec-ref par (if split 2 1))))
+      (k/ssm-model n p (at c 2) (at c 3)
+        (diagonal n (f64-vec-make (fx* n n) 0.0) 0 q s kind)
+        (diagonal p (f64-vec-make (fx* p p) 0.0) 0 rr rr 'iso) (at c 4) (at c 5) lim)))
+
+  ;; Rebuilds a native policy only after validating a generic external value.
+  (def- (checked-policy a) ((limits a)) -> (r/Result k/SsmLimits str)
+    (match (k/ssm-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b) (k/ssm-limits (at b 0) (at b 1) (at b 2) (at b 3)))))
+
+  ;; Builds an integrated local level with H=1 and no finite initial variance.
+  (def- level ((lim k/SsmLimits)) -> (r/Result Structure str)
+    (let ((one (f64-vec-make 1 1.0))) (structure 1 1 one one 'iso lim)))
+
+  ;; Builds the state (level, slope), where next level adds the current slope.
+  (def- trend ((lim k/SsmLimits)) -> (r/Result Structure str)
+    (structure 2 1 (f64-vec-from-list (list 1.0 1.0 0.0 1.0)) (f64-vec-from-list (list 1.0 0.0)) 'split lim))
+
+  ;; Writes the dummy seasonal recurrence s[t+1] = -sum of the previous period minus one seasonal states.
+  (def- seasonal-transition ((out !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= j n) (seasonal-transition out n (fx+ i 1) 0))
+      (t (let ((v (cond ((and (fx= i 0) (fx= j 0)) 1.0)
+                     ((and (fx= i 1) (fx> j 0)) -1.0)
+                     ((and (fx> i 1) (fx= j (fx- i 1))) 1.0)
+                     (t 0.0))))
+           (seasonal-transition (f64-vec-set out (fx+ (fx* i n) j) v) n i (fx+ j 1))))))
+
+  ;; Builds the local level plus a sum-to-zero seasonal block with independent innovation variances.
+  (def- seasonal ((period int) (lim k/SsmLimits)) -> (r/Result Structure str)
+    (match (k/ssm-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (and (fixnump period) (fx>= period 2) (fx<= period (at b 1))
+             (fx>= (d/ctrl-checked-mul (fx+ period 1) (fx+ period 1) (at b 0)) 0))
+         (let ((h (f64-vec-set (f64-vec-set (f64-vec-make period 0.0) 0 1.0) 1 1.0)))
+           (structure period 1 (seasonal-transition (f64-vec-make (fx* period period) 0.0) period 0 0) h 'split lim))
+         (r/Err "ssm: seasonal period or workspace exceeds limits")))))
+
+  ;; Creates a local-level system for exact diffuse filtering with P_infinity = [1].
+  (def (ssm-local-level l) ((q f64) (noise f64) (limits l)) -> (r/Result k/SsmModel str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (level lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-model c (f64-vec-from-list (list q noise)) lim))))))
+
+  ;; Creates a local-linear-trend model for exact diffuse filtering with P_infinity = I.
+  (def (ssm-local-linear-trend l) ((q f64) (slope f64) (noise f64) (limits l)) -> (r/Result k/SsmModel str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (trend lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-model c (f64-vec-from-list (list q slope noise)) lim))))))
+
+  ;; Creates a seasonal model with diffuse initialization over the level and seasonal coordinates.
+  (def (ssm-seasonal l) ((period int) (q f64) (season f64) (noise f64) (limits l)) -> (r/Result k/SsmModel str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (seasonal period lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-model c (f64-vec-from-list (list q season noise)) lim))))))
+
+  ;; Encloses only checked inputs to the likelihood; no optimizer callback can change the shape.
+  (type Profile (tuple Structure f64-vec u8-vec i64 i64 f64 k/SsmLimits))
+
+  ;; Accumulates scale and sample count while ignoring values in unobserved lanes.
+  (def- obs-scale ((y f64-vec) (mask u8-vec) (i i64) (n i64) (count i64) (mag f64)) -> (pair i64 f64)
+    (cond
+      ((fx= i n) (cons count mag))
+      ((not (set? mask i)) (obs-scale y mask (fx+ i 1) n count mag))
+      (t (let ((x (f64-vec-ref y i)))
+           (if (d/ctrl-finite? x)
+             (obs-scale y mask (fx+ i 1) n (fx+ count 1) (d/ctrl-max-f mag (d/ctrl-abs x)))
+             (cons -1 0.0))))))
+
+  ;; Normalizes data before evaluating the profile, without reading the unobserved payloads.
+  (def- norm-y ((y f64-vec) (mask u8-vec) (unit f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((set? mask i) (norm-y y mask unit (f64-vec-set out i (f64/ (f64-vec-ref y i) unit)) (fx+ i 1) n))
+      (t (norm-y y mask unit out (fx+ i 1) n))))
+
+  ;; Profiles the common covariance scale from the exact standardized-innovation sum.
+  (def- evaluate ((p Profile) (w f64-vec)) -> (r/Result (pair f64 f64) str)
+    (let ((c (at p 0)) (lim (at p 6)))
+      (match (structural-model c w lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok m)
+         (match (k/ssm-diffuse-components m (at c 6) (at p 1) (at p 2) (at p 3) lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok f)
+            (let* ((df (f64- (f64 (at p 4)) (f64 (at f 2))))
+                   (scale (f64/ (at f 1) df))
+                   (scale-log (f64+ 1.0 (f64+ (d/ctrl-fast-log scale) (f64* 2.0 (d/ctrl-fast-log (at p 5))))))
+                   (ll (f64- (at f 0) (f64* (f64* 0.5 df) scale-log))))
+              (if (and (f64> df 0.0) (f64> scale 0.0) (d/ctrl-finite? scale) (d/ctrl-finite? ll))
+                (r/Ok (cons ll scale))
+                (r/Err "ssm: structural variance scale is unidentified")))))))))
+
+  ;; Encodes a feasible simplex edge, including the three possible boundary models for a split Q.
+  (def- edge ((x f64) (axis i64) (split bool)) -> f64-vec
+    (let ((z (f64- 1.0 x)))
+      (cond
+        ((not split) (f64-vec-from-list (list x z)))
+        ((fx= axis 0) (f64-vec-from-list (list 0.0 x z)))
+        ((fx= axis 1) (f64-vec-from-list (list x 0.0 z)))
+        (t (f64-vec-from-list (list x z 0.0))))))
+
+  ;; Maps unconstrained coordinates to the interior of the variance simplex without exponential overflow.
+  (def- interior ((v f64-vec)) -> f64-vec
+    (let* ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (max0 (d/ctrl-max-f 0.0 (d/ctrl-max-f a b)))
+           (x (math/exp (f64- a max0))) (y (math/exp (f64- b max0))) (z (math/exp (f64- 0.0 max0)))
+           (sum (f64+ (f64+ x y) z)))
+      (f64-vec-from-list (list (f64/ x sum) (f64/ y sum) (f64/ z sum)))))
+
+  ;; Minimizers see a finite penalty for singular or unidentifiable proposals.
+  (def- loss ((p Profile) (weights f64-vec)) -> f64
+    (match (evaluate p weights)
+      ((r/Err _) 1.0e300)
+      ((r/Ok v) (f64- 0.0 (car v)))))
+
+  ;; Carries a finite best objective and its complete simplex representation.
+  (type Best (pair f64 f64-vec))
+
+  ;; Compares actual profiled likelihood values, not optimizer convergence metadata.
+  (def- better ((a Best) (w f64-vec) (val f64)) -> Best
+    (if (f64< val (car a)) (cons val w) a))
+
+  ;; Evaluates a variance edge and its endpoints, allowing exact zero variance estimates.
+  (def- fit-edge ((p Profile) (best Best) (axis i64) (split bool) (iters i64)) -> Best
+    (let* ((f (lambda ((x f64)) -> f64 (loss p (edge x axis split))))
+           (b0 (better best (edge 0.0 axis split) (f 0.0)))
+           (b1 (better b0 (edge 1.0 axis split) (f 1.0)))
+           (b2 (better b1 (edge 0.5 axis split) (f 0.5))))
+      (match (opt/brent-min f 0.0 1.0 2.0e-12 iters)
+        ((r/Err _) b2)
+        ((r/Ok x) (better b2 (edge x axis split) (f x))))))
+
+  ;; Refines a two-dimensional interior candidate using the exact profiled objective.
+  (def- fit-interior ((p Profile) (best Best) (q f64) (s f64) (iters i64)) -> Best
+    (let ((f (lambda ((x f64-vec)) -> f64 (loss p (interior x)))) (start (f64-vec-from-list (list q s))))
+      (match (opt/nelder-mead f start 0.65 1.0e-7 iters)
+        ((r/Err _) (better best (interior start) (f start)))
+        ((r/Ok x) (better best (interior (opt/solution-x x)) (opt/solution-value x))))))
+
+  ;; Tests the simplex boundary as well as multiple starts of the interior variance fit.
+  (def- optimize ((p Profile) (iters i64) (split bool)) -> Best
+    (let* (((a Best) (cons 1.0e300 (edge 0.5 0 split))) (b (fit-edge p a 0 split iters)))
+      (if (not split) b
+        (->> b
+          (fit-edge-best p 1 iters)
+          (fit-edge-best p 2 iters)
+          (fit-interior-best p 0.0 0.0 iters)
+          (fit-interior-best p -4.0 0.0 iters)
+          (fit-interior-best p 0.0 -4.0 iters)))))
+
+  ;; Adapts the edge search to a chain of best-so-far candidates.
+  (def- fit-edge-best ((p Profile) (axis i64) (iters i64) (b Best)) -> Best (fit-edge p b axis t iters))
+
+  ;; Adapts the interior search to a chain of best-so-far candidates.
+  (def- fit-interior-best ((p Profile) (q f64) (s f64) (iters i64) (b Best)) -> Best (fit-interior p b q s iters))
+
+  ;; Retains the full-precision objective while solving for the near-optimal variance ratio.
+  (def- ratio ((a f64) (b f64) (split bool)) -> f64-vec
+    (if split (interior (f64-vec-from-list (list a b)))
+      (let ((z (math/exp a))) (edge (f64/ z (f64+ 1.0 z)) 0 nil))))
+
+  ;; Estimates a score with a symmetric sixth-order stencil, keeping differences paired.
+  (def- score-stencil ((lm3 f64) (lm2 f64) (lm1 f64) (lp1 f64) (lp2 f64) (lp3 f64) (h f64)) -> f64
+    (f64/ (f64+ (f64* 45.0 (f64- lp1 lm1))
+            (f64+ (f64* -9.0 (f64- lp2 lm2)) (f64- lp3 lm3))) (f64* 60.0 h)))
+
+  ;; Estimates local gradient and curvature well above one ulp of the profiled likelihood.
+  (def- derivatives ((f (fn (f64) f64)) (z f64) (center f64) (h f64)) -> (pair f64 f64)
+    (let* ((a (f (f64- z h))) (b (f (f64+ z h))) (two (f64* 2.0 h)) (three (f64* 3.0 h)))
+      (cons (score-stencil (f (f64- z three)) (f (f64- z two)) a b (f (f64+ z two)) (f (f64+ z three)) h)
+        (f64/ (f64+ (f64- a center) (f64- b center)) (f64* h h)))))
+
+  ;; Applies a local Newton correction only at an interior minimum with reliable positive curvature.
+  (def- polish ((p Profile) (best Best) (split bool) (left i64)) -> Best
+    (let* ((w (cdr best)) (a0 (f64-vec-ref w 0)) (b0 (if split (f64-vec-ref w 1) 1.0))
+           (z0 (f64-vec-ref w (if split 2 1))))
+      (if (or (fx= left 0) (not (and (f64> a0 1.0e-9) (f64> b0 1.0e-9) (f64> z0 1.0e-9)))) best
+        (let* ((x (f64- (d/ctrl-fast-log a0) (d/ctrl-fast-log z0)))
+               (y (if split (f64- (d/ctrl-fast-log b0) (d/ctrl-fast-log z0)) 0.0)) (h 0.004)
+               (f (lambda ((a f64) (b f64)) -> f64 (loss p (ratio a b split))))
+               (center (f x y))
+               (ax (derivatives (lambda ((v f64)) -> f64 (f v y)) x center h))
+               (ay (if split (derivatives (lambda ((v f64)) -> f64 (f x v)) y center h) (cons 0.0 1.0)))
+               (cross (if split (f64/ (f64- (f64- (f (f64+ x h) (f64+ y h)) (f (f64+ x h) (f64- y h)))
+                                           (f64- (f (f64- x h) (f64+ y h)) (f (f64- x h) (f64- y h))))
+                                    (f64* 4.0 (f64* h h))) 0.0))
+               (det (f64- (f64* (cdr ax) (cdr ay)) (f64* cross cross)))
+               (dx (f64/ (f64- (f64* cross (car ay)) (f64* (cdr ay) (car ax))) det))
+               (dy (f64/ (f64- (f64* cross (car ax)) (f64* (cdr ax) (car ay))) det)))
+          (if (and (f64> (cdr ax) 0.0) (f64> det 1.0e-12)
+                (f64< (d/ctrl-abs dx) 0.05) (f64< (d/ctrl-abs dy) 0.05))
+            (let* ((w1 (ratio (f64+ x dx) (f64+ y dy) split)) (v (loss p w1)))
+              (if (f64< v (f64+ (car best) (f64* 2.0e-14 (d/ctrl-max-f 1.0 (d/ctrl-abs v)))))
+                (polish p (cons v w1) split (fx- left 1)) best))
+            best)))))
+
+  ;; Restores original variance units without squaring a large or small data scale first.
+  (def- original-variance ((weights f64-vec) (scale f64) (units f64)) -> f64-vec
+    (let ((normalized (d/mat-scale weights scale)))
+      (d/mat-scale (d/mat-scale normalized units) units)))
+
+  ;; Distinguishes a genuine zero-weight boundary from a positive variance lost on rescaling.
+  (def- variances-represented? ((w f64-vec) (par f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+      (and (or (f64= (f64-vec-ref w i) 0.0) (f64> (f64-vec-ref par i) 0.0))
+        (variances-represented? w par (fx+ i 1) n))))
+
+  ;; Checks scale restoration before returning a model different from the likelihood optimum.
+  (def- finish-structural ((c Structure) (w f64-vec) (unit f64) (e (pair f64 f64)) (lim k/SsmLimits)) -> (r/Result SsmStructuralFit str)
+    (let ((par (original-variance w (cdr e) unit)))
+      (cond
+        ((not (d/ctrl-vec-finite? par)) (r/Err "ssm: structural variance overflow"))
+        ((not (and (f64> (d/mat-max-abs par) 0.0) (variances-represented? w par 0 (f64-vec-len w))))
+         (r/Err "ssm: structural variance underflow"))
+        (t (match (structural-model c par lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok m) (let (((fit SsmStructuralFit) (vec m (at c 6) (car e) par))) (r/Ok fit))))))))
+
+  ;; Validates lengths before optimizing and reconstructs the checked model in original data units.
+  (def- structural-fit ((c Structure) (y f64-vec) (mask u8-vec) (steps int) (lim k/SsmLimits)) -> (r/Result SsmStructuralFit str)
+    (match (k/ssm-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (let ((cells (d/ctrl-checked-mul steps (at c 1) (at b 0))))
+         (if (not (and (fixnump steps) (fx> steps 0) (fx<= steps (at b 2))
+                    (fx>= (at b 3) 16)
+                    (fx= (f64-vec-len y) cells) (fx= (u8-vec-len mask) cells) (binary? mask 0 cells)))
+           (r/Err "ssm: invalid structural fit series or budget")
+           (let* ((info (obs-scale y mask 0 cells 0 0.0)) (unit (cdr info)))
+             (if (not (and (fx> (car info) 0) (f64> unit 0.0)))
+               (r/Err "ssm: structural fit has no finite nonzero observations")
+               (let* ((v (norm-y y mask unit (f64-vec-make cells 0.0) 0 cells))
+                      ((p Profile) (vec c v mask steps (car info) unit lim))
+                      (split (not (eq (at c 7) 'iso)))
+                      (best (polish p (optimize p (at b 3) split) split 2)))
+                 (match (evaluate p (cdr best))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok e) (finish-structural c (cdr best) unit e lim)))))))))))
+
+  ;; Fits level and measurement variance under the exact diffuse likelihood.
+  (def (ssm-local-level-fit l) ((y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmStructuralFit str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (level lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-fit c y mask steps lim))))))
+
+  ;; Fits level, slope, and measurement variance under the exact diffuse likelihood.
+  (def (ssm-local-linear-trend-fit l) ((y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmStructuralFit str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (trend lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-fit c y mask steps lim))))))
+
+  ;; Fits level, seasonal, and measurement variance for a caller-specified dummy seasonal period.
+  (def (ssm-seasonal-fit l) ((period int) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmStructuralFit str)
+    (match (checked-policy limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim) (match (seasonal period lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok c) (structural-fit c y mask steps lim))))))
+
+  ;; Estimates isotropic factor and observation variances with identified, caller-fixed transition and loadings.
+  (def (ssm-dynamic-factor-fit l) ((n int) (p int) (f f64-vec) (h f64-vec) (y f64-vec) (mask u8-vec)
+                                  (steps int) (limits l)) -> (r/Result SsmStructuralFit str)
+    (if (not (and (fixnump n) (fixnump p))) (r/Err "ssm: factor dimensions must be fixnums")
+      (match (checked-policy limits)
+        ((r/Err e) (r/Err e))
+        ((r/Ok lim) (match (structure n p f h 'iso lim)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok c) (structural-fit c y mask steps lim))))))))

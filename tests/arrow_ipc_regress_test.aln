@@ -1,0 +1,379 @@
+;;; arrow_ipc / flatbuffers regression suite for the adversarial review of the reader, writer and FlatBuffers
+;;; builder: nested dictionary replacement and deltas written by the writer (H2), the stream message limit counted
+;;; on messages only (H3), compressed buffers declaring 0 bytes (H4), 32-bit offsets of 2^31 and more (H5), builder
+;;; and FlatBuffers inputs that used to raise (H6), invalid vector alignment, width and count (H7), Null null counts
+;;; (M1), decimal precision per bit width (M2), negative list offsets (M3), overlapping or unordered footer blocks
+;;; (M4), negative struct sizes and unterminated strings (FlatBuffers notes) and half-precision double rounding.
+;;; Every case runs under xa-try, so a raise fails that case rather than the run; the quadratic stream planning
+;;; case (H1) is a timing gate in tests/arrow_ipc_scale_test.aln.
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/arrow_ipc_regress_test.aln --run main
+(import arrow_ipc :as a)
+(import arrow_ipc_meta :as m)
+(import arrow_ipc_write :as w)
+(import arrow_ipc_dump :as d)
+(import arrow_ipc_lz4 :as z4)
+(import arrow_ipc_concat :as cc)
+(import lz4 :as lz4)
+(import flatbuffers :as fb)
+(import result :as r)
+
+;; A nullable field.
+(def- fld ((name str) (ty m/DType) (kids (list m/Field))) -> m/Field (m/make-field name t ty nil (apply vec kids) nil))
+
+;; Raw 16-byte structs of exact integer pairs.
+(def- raw-pairs ((xs (list (pair int int))) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (raw-pairs (cdr xs) (cons (cat (bytes-u64 (car (car xs))) (bytes-u64 (cdr (car xs)))) acc))))
+
+;; A RecordBatch table with arbitrary nodes and buffers (codec -1: uncompressed).
+(def- rb-fb ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64)) -> fb/Fb
+  (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 (len nodes) (raw-pairs nodes nil)))
+                              (fb/ref-slot 2 (fb/vec-raw 16 8 (len bufs) (raw-pairs bufs nil))))
+                        (if (fx< codec 0) nil (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec)))))))))
+
+;; An encapsulated V5 message with header kind and declared body length, followed by its body.
+(def- frame ((kind i64) (hdr fb/Fb) (body str)) -> str
+  (match (fb/finish (fb/table-obj (append (cons (fb/i16-slot 0 4) (fb/union-slots 1 kind hdr)) (list (fb/i64-slot 3 (len body))))))
+    ((r/Ok b) (cat (bytes-u32 4294967295) (bytes-u32 (len b)) b body))
+    (_ "")))
+
+;; A record batch frame.
+(def- rb-frame ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64) (body str)) -> str
+  (frame 3 (rb-fb rows nodes bufs codec) body))
+
+;; A schema frame.
+(def- schema-frame ((fs (list m/Field))) -> str (frame 1 (m/schema-fb (m/make-schema (apply vec fs) nil)) ""))
+
+;; The end-of-stream marker.
+(def- eos () -> str (cat (bytes-u32 4294967295) (bytes-u32 0)))
+
+;; A stream of a schema and frames.
+(def- stream ((fs (list m/Field)) (frames (list str))) -> str (bytes-concat (cons (schema-frame fs) (append frames (list (eos))))))
+
+;; True when reading s fails.
+(def- refused? ((s str)) -> bool (r/err-p (a/read-ipc s)))
+
+;; The Ok payload of an array result, or an invalid marker array that every writer refuses.
+(def- arr ((x (r/Result m/Array str))) -> m/Array
+  (match x ((r/Ok v) v) (_ (m/make-array (m/TNull) -1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))))
+
+;; Repeats s n times.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; True when a table written in the stream format (and, when file? holds, the file format) reads back, in Alien,
+;; exactly as the table itself dumps.
+(def- reads-back? ((sc m/Schema) (bs (list m/Batch)) (file? bool)) -> bool
+  (let ((want (d/dump-table (a/make-table sc bs nil))) (o (w/make-options -1 8 nil 67108864)))
+    (and (match (w/write-stream sc bs o) ((r/Ok s) (match (a/read-ipc s) ((r/Ok tb) (equal (d/dump-table tb) want)) (_ nil))) (_ nil))
+         (or (not file?) (match (w/write-file sc bs o) ((r/Ok s) (match (a/read-ipc s) ((r/Ok tb) (equal (d/dump-table tb) want)) (_ nil))) (_ nil))))))
+
+;; The nested dictionary schema of H2: o is a dictionary (id 2) of structs whose k is a dictionary (id 1) of utf8.
+(def- nested-schema () -> m/Schema
+  (w/schema (list (w/dict-field "o" (m/TStruct) (m/TInt 16 t) 2 t (list (w/dict-field "k" (m/TUtf8) (m/TInt 8 t) 1 t nil)))) nil))
+
+;; An outer dictionary chunk: one struct whose k indexes inner chunks.
+(def- outer-chunk ((idx i64) (inner (list m/Array))) -> m/Array
+  (arr (w/struct-array (list (arr (w/dict-array 1 (m/TInt 8 t) (list idx) nil inner))) 1 nil)))
+
+;; H2a: replacing the inner dictionary under an unchanged outer index buffer re-emits the outer dictionary.
+(def- nested-replacement? () -> bool
+  (let* ((foo (arr (w/binary-array (m/TUtf8) (list "foo") nil))) (bar (arr (w/binary-array (m/TUtf8) (list "bar") nil)))
+         (b1 (w/batch 1 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0) nil (list (outer-chunk 0 (list foo))))))))
+         (b2 (w/batch 1 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0) nil (list (outer-chunk 0 (list bar)))))))))
+    (reads-back? (nested-schema) (list b1 b2) nil)))
+
+;; H2b: an outer delta chunk using an extended inner dictionary writes the inner delta first (stream and file).
+(def- nested-delta? () -> bool
+  (let* ((p (arr (w/binary-array (m/TUtf8) (list "p") nil))) (q (arr (w/binary-array (m/TUtf8) (list "q") nil)))
+         (c0 (outer-chunk 0 (list p))) (c1 (outer-chunk 1 (list p q)))
+         (b1 (w/batch 1 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0) nil (list c0))))))
+         (b2 (w/batch 2 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0 1) nil (list c0 c1)))))))
+    (reads-back? (nested-schema) (list b1 b2) t)))
+
+;; H2b: two versions of one dictionary that do not extend each other in one batch are refused, not mis-written.
+(def- nested-conflict? () -> bool
+  (let* ((p (arr (w/binary-array (m/TUtf8) (list "p") nil))) (q (arr (w/binary-array (m/TUtf8) (list "q") nil)))
+         (b (w/batch 2 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0 1) nil (list (outer-chunk 0 (list p)) (outer-chunk 0 (list q)))))))))
+    (r/err-p (w/write-stream (nested-schema) (list b) (w/make-options -1 8 nil 67108864)))))
+
+;; A nested dictionary chunk of n structs covering every layout: k indexes inner utf8 dictionary chunks, then utf8
+;; with nulls, a list of int32, bool, a fixed-size list of int16, decimal128 and null children, the struct itself
+;; with a null entry.
+(def- layout-chunk ((n i64) (ks (list i64)) (inner (list m/Array)) (strs (list str)) (offs (list i64)) (kids (list int))
+                    (bools (list bool)) (decs (list int)) (valid (list bool))) -> m/Array
+  (arr (w/struct-array (list (arr (w/dict-array 1 (m/TInt 8 t) ks nil inner))
+                             (arr (w/binary-array (m/TUtf8) strs valid))
+                             (arr (w/list-array (m/TList) (arr (w/int-array (m/TInt 32 t) kids nil)) offs valid))
+                             (arr (w/bool-array bools valid))
+                             (arr (w/fixed-list-array 2 (arr (w/int-array (m/TInt 16 t) (iota-int (fx* 2 n) nil) nil)) n nil))
+                             (arr (w/decimal-array 10 2 128 decs valid))
+                             (arr (w/null-array n)))
+                       n valid)))
+
+;; 0 .. n - 1 as exact integers.
+(def- iota-int ((n i64) (acc (list int))) -> (list int) (if (fx<= n 0) acc (iota-int (fx- n 1) (cons (fx- n 1) acc))))
+
+;; The schema of layout chunks: o is a dictionary (id 2) of those structs.
+(def- layout-schema () -> m/Schema
+  (w/schema (list (w/dict-field "o" (m/TStruct) (m/TInt 16 t) 2 t
+                                (list (w/dict-field "k" (m/TUtf8) (m/TInt 8 t) 1 t nil) (w/field "s" (m/TUtf8) t nil)
+                                      (w/field "l" (m/TList) t (list (w/field "item" (m/TInt 32 t) t nil))) (w/field "b" (m/TBool) t nil)
+                                      (w/field "f" (m/TFixedList 2) t (list (w/field "item" (m/TInt 16 t) t nil)))
+                                      (w/field "d" (m/TDecimal 10 2 128) t nil) (w/field "n" (m/TNull) t nil))))
+            nil))
+
+;; Two batches over a nested dictionary of 3 then 3 + 5 layout structs (concatenated when written), the inner
+;; dictionary extended by a delta.
+(def- layout-batches () -> (list m/Batch)
+  (let* ((x (arr (w/binary-array (m/TUtf8) (list "x" "y") nil))) (z (arr (w/binary-array (m/TUtf8) (list "z") nil)))
+         (c0 (layout-chunk 3 (list 0 1 0) (list x) (list "a" "" "ccc") (list 0 2 2 3) (list 1 2 3) (list t nil t) (list 12345 -1 0) (list t nil t)))
+         (c1 (layout-chunk 5 (list 2 0 1 2 2) (list x z) (list "dd" "e" "" "ffff" "g") (list 0 1 1 4 4 6) (list 4 5 6 7 8 9)
+                           (list nil t t nil t) (list 99999999 -99999999 7 8 9) (list t t nil t t))))
+    (list (w/batch 3 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 0 2 1) nil (list c0)))))
+          (w/batch 4 (list (arr (w/dict-array 2 (m/TInt 16 t) (list 7 3 0 4) (list t t nil t) (list c0 c1))))))))
+
+;; H2: concatenating a nested dictionary's chunks keeps every layout's values (stream replacement and file).
+(def- nested-layouts? () -> bool (reads-back? (layout-schema) (layout-batches) t))
+
+;; H3: a one-message stream and file read under a one-message limit, whole and through the cursor.
+(def- limit-one? () -> bool
+  (let* ((sc (w/schema (list (w/field "x" (m/TInt 32 t) t nil)) nil)) (bs (list (w/batch 1 (list (arr (w/int-array (m/TInt 32 t) (list 7) nil))))))
+         (o (w/make-options -1 8 nil 67108864)) (lim (a/make-limits 1 100 64 1000 1048576 1048576)))
+    (match (w/write-stream sc bs o)
+      ((r/Ok s) (and (r/ok-p (a/read-stream-limited s lim))
+                     (match (a/stream-open-limited s lim)
+                       ((r/Ok st) (match (a/stream-next st)
+                                    ((r/Ok x) (and (not (null (car x))) (match (a/stream-next (cdr x)) ((r/Ok y) (null (car y))) (_ nil))))
+                                    (_ nil)))
+                       (_ nil))
+                     (match (w/write-file sc bs o) ((r/Ok f) (r/ok-p (a/read-ipc-limited f lim))) (_ nil))))
+      (_ nil))))
+
+;; A one-row utf8 batch (empty string) whose offsets are stored raw and whose data buffer is the given bytes.
+(def- zero-data-frame ((codec i64) (data str)) -> str
+  (let ((padded (cat data (rep (bytes-byte 0) (fxand (fx- 0 (len data)) 7)))))
+    (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 16) (cons 16 (len data))) codec
+              (cat (bytes-u64 18446744073709551615) (bytes-u64 0) padded))))
+
+;; H4: a compressed buffer declaring 0 bytes must still hold one valid empty frame.
+(def- zero-length? () -> bool
+  (let* ((fs (list (fld "s" (m/TUtf8) nil))) (z100 (match (z4/frame (rep "Z" 100)) ((r/Ok x) x) (_ "")))
+         (empty (match (z4/frame "") ((r/Ok x) x) (_ ""))))
+    (and (refused? (stream fs (list (zero-data-frame 0 (cat (bytes-u64 0) "DEADBEEF_GARBAGE")))))
+         (refused? (stream fs (list (zero-data-frame 1 (cat (bytes-u64 0) "DEADBEEF_GARBAGE")))))
+         (refused? (stream fs (list (zero-data-frame 0 (cat (bytes-u64 0) z100)))))
+         (refused? (stream fs (list (zero-data-frame 0 (bytes-u64 0)))))
+         (refused? (stream fs (list (zero-data-frame 1 (bytes-u64 0)))))
+         (not (refused? (stream fs (list (zero-data-frame 0 (cat (bytes-u64 0) empty)))))))))
+
+;; H5: 32-bit list offsets of 2^31 and more are refused even when the child is long enough.
+(def- signed-offsets? () -> bool
+  (let* ((fs (list (fld "l" (m/TList) (list (fld "n" (m/TNull) nil)))))
+         (s (stream fs (list (rb-frame 1 (list (cons 1 0) (cons 3000000000 3000000000)) (list (cons 0 0) (cons 0 8)) -1
+                                       (cat (bytes-u32 0) (bytes-u32 2147483648)))))))
+    (r/err-p (a/read-ipc-limited s (a/make-limits 1000 100 64 4000000000 1073741824 16777216)))))
+
+;; True when a thunk returns an Err without raising.
+(def- clean-err? ((f (fn () (r/Result m/Array str)))) -> bool !try
+  (let ((res (xa-try (lambda () (if (r/err-p (f)) 1 0))))) (and (equal (at res 0) 'ok) (fx= (at res 1) 1))))
+
+;; True when a FlatBuffers thunk returns an Err without raising.
+(def- fb-err? ((f (fn () (r/Result str str)))) -> bool !try
+  (let ((res (xa-try (lambda () (if (r/err-p (f)) 1 0))))) (and (equal (at res 0) 'ok) (fx= (at res 1) 1))))
+
+;; H6: builder inputs that used to raise or build corrupt arrays now return clean errors.
+(def- builder-raises? () -> bool !try
+  (let ((c0 (arr (w/binary-array (m/TUtf8) (list "a") nil))) (s40 (rep "a" 41943040)))
+    (and (clean-err? (lambda () (w/dict-array 0 (m/TInt 0 t) (list 0) nil (list c0))))
+         (clean-err? (lambda () (w/dict-array 0 (m/TInt 128 t) (list 0) nil (list c0))))
+         (clean-err? (lambda () (w/int-array (m/TInt 128 t) (list 0) nil)))
+         (clean-err? (lambda () (w/int-array (m/TInt 0 t) (list 0) nil)))
+         (clean-err? (lambda () (w/int-array-vec (m/TInt 128 t) (i64-vec-make 1 0) nil)))
+         (clean-err? (lambda () (w/int-array (m/TTime 0 64) (list 0) nil)))
+         (clean-err? (lambda () (w/int-array (m/TTime 3 32) (list 0) nil)))
+         (fb-err? (lambda () (fb/finish-limit (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj (rep "a" 67108864))))) 1000)))
+         (fb-err? (lambda () (fb/finish-limit (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj s40)) (fb/ref-slot 1 (fb/string-obj s40)))) 100000000))))))
+
+;; H7: vectors with alignment outside 1, 2, 4 and 8, negative widths or counts, and over-aligned struct slots are
+;; refused instead of producing a corrupt buffer.
+(def- vector-shapes? () -> bool !try
+  (and (fb-err? (lambda () (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-i32 nil)) (fb/ref-slot 1 (fb/vec-raw 16 16 1 "0123456789abcdef")))))))
+       (fb-err? (lambda () (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-raw 0 4 -1 "")))))))
+       (fb-err? (lambda () (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-raw -4 4 -1 "abcd")))))))
+       (fb-err? (lambda () (fb/finish (fb/table-obj (list (fb/struct-slot 0 16 "0123456789abcdef"))))))))
+
+;; M1: a Null column whose FieldNode null count differs from its length is refused.
+(def- null-count? () -> bool
+  (refused? (stream (list (fld "n" (m/TNull) nil)) (list (rb-frame 10 (list (cons 10 0)) nil -1 "")))))
+
+;; M2: decimal precision is bounded by the bit width in the builder and in the reader.
+(def- decimal-precision? () -> bool !try
+  (and (clean-err? (lambda () (w/decimal-array 76 0 32 (list 100000000000000000000) nil)))
+       (clean-err? (lambda () (w/decimal-array 19 0 64 (list 1) nil)))
+       (clean-err? (lambda () (w/decimal-array 39 0 128 (list 1) nil)))
+       (r/ok-p (w/decimal-array 9 0 32 (list 999999999) nil))
+       (refused? (stream (list (fld "d" (m/TDecimal 10 0 32) nil)) nil))
+       (refused? (stream (list (fld "d" (m/TDecimal 39 0 128) nil)) nil))
+       (not (refused? (stream (list (fld "d" (m/TDecimal 38 0 128) nil)) nil)))))
+
+;; M3: negative list offsets are refused instead of wrapping.
+(def- list-offsets? () -> bool !try
+  (let ((c0 (arr (w/int-array (m/TInt 8 t) (list 1) nil))))
+    (and (clean-err? (lambda () (w/list-array (m/TList) c0 (list -4294967296 0) nil)))
+         (clean-err? (lambda () (w/list-array (m/TLargeList) c0 (list -1 0) nil)))
+         (clean-err? (lambda () (w/list-array (m/TList) c0 (list 0 -1) nil))))))
+
+;; A file of a schema, record batch frames and a footer listing the given blocks.
+(def- file-with-blocks ((fs (list m/Field)) (frames (list str)) (blocks (list m/Block))) -> str
+  (let ((footer (match (fb/finish (m/footer-fb (m/make-schema (apply vec fs) nil) nil blocks nil)) ((r/Ok x) x) (_ ""))))
+    (bytes-concat (append (list "ARROW1" (sub (bytes-u64 0) 0 2) (schema-frame fs)) (append frames (list (eos) footer (bytes-u32 (len footer)) "ARROW1"))))))
+
+;; The block of a frame placed at pos.
+(def- block-of ((f str) (pos i64)) -> m/Block (let ((ml (fx+ 8 (bytes-u32-at f 4)))) (m/make-block pos ml (fx- (len f) ml))))
+
+;; M4: footer blocks that repeat, overlap or go backwards are refused; ordered disjoint blocks still open.
+(def- footer-blocks? () -> bool
+  (let* ((fs (list (fld "x" (m/TInt 8 t) nil))) (f1 (rb-frame 8 (list (cons 8 0)) (list (cons 0 0) (cons 0 8)) -1 (rep (bytes-byte 1) 8)))
+         (start (fx+ 8 (len (schema-frame fs)))) (b1 (block-of f1 start)) (b2 (block-of f1 (fx+ start (len f1)))))
+    (and (r/ok-p (a/open-file (file-with-blocks fs (list f1 f1) (list b1 b2))))
+         (r/err-p (a/open-file (file-with-blocks fs (list f1 f1) (list b1 b1 b1))))
+         (r/err-p (a/open-file (file-with-blocks fs (list f1 f1) (list b2 b1)))))))
+
+;; FlatBuffers notes: a negative struct size and a string without its NUL terminator are refused.
+(def- fb-notes? () -> bool
+  (match (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj "abc")) (fb/struct-slot 1 4 "wxyz"))))
+    ((r/Ok b) (let* ((p (string-find b (cat "abc" (bytes-byte 0)) 0))
+                     (bad (cat (sub b 0 (fx+ p 3)) "X" (sub b (fx+ p 4) (len b)))))
+                (and (match (fb/root b 0 (len b)) ((r/Ok t0) (and (r/ok-p (fb/get-string t0 0)) (r/err-p (fb/get-struct t0 1 -4)))) (_ nil))
+                     (match (fb/root bad 0 (len bad)) ((r/Ok t0) (r/err-p (fb/get-string t0 0))) (_ nil)))))
+    (_ nil)))
+
+;; Half-precision floats round once, directly from the double (1 + 2^-11 + 2^-30 is 0x3c01, not 0x3c00).
+(def- half-rounding? () -> bool
+  (let ((x (f64+ (f64+ 1.0 0.00048828125) 9.313225746154785e-10)))
+    (match (w/float-array 0 (list x 65520.0 -0.0 5.960464477539063e-08 2.9802322387695312e-08) nil)
+      ((r/Ok v) (and (= (a/float-bits v 0) 15361) (= (a/float-bits v 1) 31744) (= (a/float-bits v 2) 32768) (= (a/float-bits v 3) 1) (= (a/float-bits v 4) 0)))
+      (_ nil))))
+
+;; Runs one named case under xa-try; prints a line for each failure or raise.
+(def- check ((name str) (f (fn () bool))) -> bool (!io !try)
+  (let ((res (xa-try (lambda () (if (f) 1 0)))))
+    (cond ((not (equal (at res 0) 'ok)) (progn (print (cat "RAISE " name ": " (format-sexp (at res 1)))) nil))
+          ((fx= (at res 1) 1) t)
+          (t (progn (print (cat "FAIL " name)) nil)))))
+
+;; Runs every case (all of them, so one run reports every failure).
+(def- run-all ((cs (list (pair str (fn () bool)))) (ok bool)) -> bool (!io !try)
+  (if (null cs) ok (run-all (cdr cs) (and (check (car (car cs)) (cdr (car cs))) ok))))
+
+;; Reports a case that traps raises itself.
+(def- report ((name str) (ok bool)) -> bool !io (if ok t (progn (print (cat "FAIL " name)) nil)))
+
+;; Little-endian 16-bit encoding helper for hand-crafted FlatBuffers test buffers.
+(def- u16-le ((x i64)) -> str (sub (bytes-u32 x) 0 2))
+
+;; R55 FlatBuffers hardening: reject root offset < 4, vtable/table overlap, follow offset < 4,
+;; misaligned tables/scalars/vectors/strings, non-positive vector width and non-table finish roots.
+(def- r55-fb-hardening? () -> bool
+  (let* ((root-ov (cat (bytes-u32 3) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                       (rep (bytes-byte 0) 252) (u16-le 4) (u16-le 4)))
+         (vt-ov (cat (bytes-u32 4) (bytes-u32 4294967292) (u16-le 4) (u16-le 8)))
+         (fol-short (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 2) (bytes-u32 0)))
+         (bad-align (cat (bytes-u32 12) (u16-le 6) (u16-le 10) (u16-le 5) (u16-le 0) (bytes-u32 8) (rep (bytes-byte 0) 8)))
+         (good (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 4) (bytes-u32 0))))
+    (and (r/err-p (fb/root root-ov 0 (len root-ov)))
+         (r/err-p (fb/root vt-ov 0 (len vt-ov)))
+         (match (fb/root fol-short 0 (len fol-short)) ((r/Ok t0) (r/err-p (fb/get-vector t0 0 1))) (_ nil))
+         (match (fb/root bad-align 0 (len bad-align)) ((r/Ok t0) (r/err-p (fb/get-i32 t0 0 0))) (_ nil))
+         (match (fb/root good 0 (len good))
+           ((r/Ok t0) (and (r/err-p (fb/get-vector t0 0 -1)) (r/err-p (fb/get-vector t0 0 0)) (r/err-p (fb/get-vector t0 5 -1))))
+           (_ nil))
+         (r/err-p (fb/finish (fb/string-obj "not-a-table")))
+         (r/err-p (fb/finish (fb/vec-i32 (list 1 2)))))))
+
+;; R55 Arrow IPC reader hardening: dictionary-encoded Null validity check and valid? parity,
+;; validity Buffer bounds/alignment checked when null_count=0, and non-zero Schema bodyLength refused.
+(def- r55-arrow-read-hardening? () -> bool
+  (let* ((dn (m/make-field "dn" t (m/TNull) (m/make-dictenc 0 (m/TInt 8 t) nil) (vec) nil))
+         (sf-dn (schema-frame (list dn)))
+         (df-dn (frame 2 (m/dictionary-batch-fb 0 (rb-fb 1 (list (cons 1 1)) nil -1) nil) ""))
+         (rb-crash (rb-frame 8 (list (cons 8 4)) (list (cons 8 0) (cons 0 8)) -1 (bytes-u64 0)))
+         (rb-ok (rb-frame 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 0)))
+         (fi (list (fld "x" (m/TInt 64 t) nil)))
+         (sf-bad-body (frame 1 (m/schema-fb (m/make-schema (apply vec fi) nil)) "JUNKJUNK"))
+         (rb-oob-val (rb-frame 1 (list (cons 1 0)) (list (cons 999999 999999) (cons 0 8)) -1 (bytes-u64 42)))
+         (rb-unal-val (rb-frame 1 (list (cons 1 0)) (list (cons 3 1) (cons 0 8)) -1 (bytes-u64 42)))
+         (rb-neg-val (rb-frame 1 (list (cons 1 0)) (list (cons -5 8) (cons 0 8)) -1 (bytes-u64 42))))
+    (and (refused? (cat sf-dn df-dn rb-crash))
+         (match (a/read-ipc (cat sf-dn df-dn rb-ok (eos)))
+           ((r/Ok tb)
+            (let ((col (at (m/batch-columns (car (a/table-batches tb))) 0)))
+              (and (a/valid? col 0) (fx= (a/dict-index col 0) 0))))
+           (_ nil))
+         (refused? (cat sf-bad-body (eos)))
+         (refused? (stream fi (list rb-oob-val)))
+         (refused? (stream fi (list rb-unal-val)))
+         (refused? (stream fi (list rb-neg-val))))))
+
+;; R55 Arrow concat & builder hardening: empty utf8 chunks with 0-byte offsets concatenate cleanly,
+;; plain+dict mixes fail in both orders, dict-array rejects mismatched chunks, and >64 MiB buffers fail cleanly.
+(def- r55-concat-and-builders? () -> bool
+  (let* ((empty-u (m/make-array (m/TUtf8) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+         (nonempty-u (arr (w/binary-array (m/TUtf8) (list "hi") nil)))
+         (int-c (arr (w/int-array (m/TInt 32 t) (list 1) nil)))
+         (dict-c (arr (w/dict-array 1 (m/TInt 8 t) (list 0) nil (list nonempty-u)))))
+    (and (match (cc/concat-chunks (vec empty-u nonempty-u))
+           ((r/Ok res) (and (fx= (m/array-length res) 1) (equal (a/bytes-at res 0) "hi")))
+           (_ nil))
+         (r/err-p (cc/concat-chunks (vec nonempty-u dict-c)))
+         (r/err-p (cc/concat-chunks (vec dict-c nonempty-u)))
+         (r/err-p (w/dict-array 0 (m/TInt 8 t) (list 0 1) nil (list nonempty-u int-c)))
+         (r/err-p (w/int-array-vec (m/TInt 64 t) (i64-vec-make 8388609 0) nil)))))
+
+;; Deterministic xorshift byte stream for LZ4 edge-case tests.
+(def- lz4-prng ((n i64) (seed i64) (b !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str b)
+    (let* ((s1 (fxand (fxxor seed (fxshl seed 13)) 2147483647))
+           (s2 (fxxor s1 (fxshr s1 17)))
+           (s3 (fxand (fxxor s2 (fxshl s2 5)) 2147483647)))
+      (lz4-prng (fx- n 1) s3 (strbuf-push-byte! b (fxand s3 255))))))
+
+;; Round-trips raw through arrow_ipc_lz4 fast-block and frame against lz4 decoders.
+(def- lz4-rt? ((raw str)) -> bool
+  (and (match (lz4/block-decompress (z4/fast-block raw)) ((r/Ok x) (equal x raw)) (_ nil))
+       (match (z4/frame raw) ((r/Ok f) (match (lz4/frame-decompress f) ((r/Ok x) (equal x raw)) (_ nil))) (_ nil))))
+
+;; R55 LZ4 encoder boundary checks: 0..64 B, 64 KiB random, all-zero runs, and exact offsets 1, 65535 and 65536.
+(def- r55-lz4-edges? () -> bool
+  (let* ((pat "ABCDEFGHIJKLMNOP")
+         (tail "0123456789XY")
+         (off65535 (cat pat (lz4-prng 65519 1337 (strbuf-new 65519)) pat tail))
+         (off65536 (cat pat (lz4-prng 65520 1337 (strbuf-new 65520)) pat tail)))
+    (and (lz4-rt? "") (lz4-rt? "a") (lz4-rt? (lz4-prng 12 7 (strbuf-new 12)))
+         (lz4-rt? (lz4-prng 13 9 (strbuf-new 13))) (lz4-rt? (lz4-prng 64 11 (strbuf-new 64)))
+         (lz4-rt? (lz4-prng 65536 99991 (strbuf-new 65536)))
+         (lz4-rt? (rep (bytes-byte 0) 65536))
+         (lz4-rt? (cat (rep "A" 40) tail))
+         (lz4-rt? off65535) (lz4-rt? off65536))))
+
+;; Entry point.
+(def main () -> str (!io !try)
+  (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
+                              (cons "H2b nested dictionary delta" (lambda () (nested-delta?)))
+                              (cons "H2b conflicting nested versions" (lambda () (nested-conflict?)))
+                              (cons "H2 nested dictionary concatenation of every layout" (lambda () (nested-layouts?)))
+                              (cons "H3 one-message limit" (lambda () (limit-one?)))
+                              (cons "H4 zero-length compressed buffers" (lambda () (zero-length?)))
+                              (cons "H5 32-bit offsets of 2^31" (lambda () (signed-offsets?)))
+                              (cons "M1 null counts" (lambda () (null-count?)))
+                              (cons "M4 footer blocks" (lambda () (footer-blocks?)))
+                              (cons "LOW FlatBuffers struct size and NUL" (lambda () (fb-notes?)))
+                              (cons "LOW half rounding" (lambda () (half-rounding?)))
+                              (cons "R55 FlatBuffers overlap/alignment/width/root" (lambda () (r55-fb-hardening?)))
+                              (cons "R55 Arrow dict-Null/validity-bounds/schema-body" (lambda () (r55-arrow-read-hardening?)))
+                              (cons "R55 Arrow concat/builders/64MiB cap" (lambda () (r55-concat-and-builders?)))
+                              (cons "R55 LZ4 encoder offsets and boundaries" (lambda () (r55-lz4-edges?))))
+                        t))
+         (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
+         (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))
+    (if (and pure h6 h7 m2 m3) "ALL_TESTS_PASSED" "FAIL: arrow regressions")))

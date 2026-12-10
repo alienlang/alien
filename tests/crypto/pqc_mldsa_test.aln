@@ -1,0 +1,233 @@
+;;; Pure ML-DSA regressions and hex RPC for the OpenSSL differential oracle.
+(import crypto :as c)
+(import crypto_mldsa :as m)
+(import crypto_mldsa_ntt :as n)
+(import result :as res)
+
+;; Decode a hex fixture or fail the test on invalid input.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err msg) (error msg))))
+
+;; Unwrap successful key generation in the regression tests.
+(def- keys ((r (res/Result m/KeyPair str))) -> m/KeyPair
+  (match r
+    ((res/Ok v) v)
+    ((res/Err msg) (error msg))))
+
+;; Unwrap successful signing in the regression tests.
+(def- sig ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok v) v)
+    ((res/Err msg) (error msg))))
+
+;; Generate raw key bytes for OpenSSL comparison.
+(def oracle-key ((id i64) (xi str)) -> str
+  (let ((kp (keys (m/mldsa-keygen id (hx xi)))))
+    (cat (c/hex-encode (m/keypair-pk kp)) ":" (c/hex-encode (m/keypair-sk kp)))))
+
+;; Generate raw signature bytes for OpenSSL comparison with explicit randomness.
+(def oracle-sign ((id i64) (xi str) (msg str) (ctx str) (rnd str)) -> str
+  (c/hex-encode (sig (m/mldsa-sign id (hx xi) (hx msg) (hx ctx) (hx rnd)))))
+
+;; Verify an OpenSSL or locally produced raw signature.
+(def oracle-verify ((id i64) (pk str) (msg str) (ctx str) (signature str)) -> i64
+  (if (m/mldsa-verify id (hx pk) (hx msg) (hx ctx) (hx signature)) 1 0))
+
+;; Report the production decoder's result separately from cryptographic verification.
+(def oracle-decode ((id i64) (signature str)) -> str
+  (decode-result id (hx signature)))
+
+;; Return a diagnostic from the same decoder that verification invokes.
+(def- decode-result ((id i64) (signature str)) -> str
+  (match (m/decode-signature id signature)
+    ((res/Ok _) "ok")
+    ((res/Err msg) msg)))
+
+;; Create a repeated-byte fixture without embedding NULs in the source.
+(def- repeat-loop ((s !strbuf) (x i64) (i i64)) -> !strbuf
+  (if (fx= i 0) s (repeat-loop (strbuf-push-byte! s x) x (fx- i 1))))
+
+;; Allocate a repeated-byte fixture for forced sampler exhaustion and context boundaries.
+(def- repeat-byte ((len0 i64) (val i64)) -> str
+  (strbuf-to-str (repeat-loop (strbuf-new len0) val len0)))
+
+;; Check a sampler or hint decoder error without conflating it with signature rejection.
+(def- vec-error ((r (res/Result i64-vec str))) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err _) t)))
+
+;; Round-trip each key/signature format before testing wrong framing, truncation, and corruption.
+(def- roundtrip ((id i64) (plen i64) (slen i64) (siglen i64) (ctx str)) -> bool
+  (let* ((xi (repeat-byte 32 id))
+         (msg (if (fx= id 44) "" (cat "Alien ML-DSA" (bytes-byte 0))))
+         (kp (keys (m/mldsa-keygen id xi)))
+         (pk (m/keypair-pk kp))
+         (s (sig (m/mldsa-sign-deterministic id xi msg ctx)))
+         (tampered (cat (bytes-byte (fxxor 1 (byte s 0))) (sub s 1 (len s)))))
+    (and (fx= (len pk) plen) (fx= (len (m/keypair-sk kp)) slen) (fx= (len s) siglen)
+         (m/mldsa-verify id pk msg ctx s)
+         (not (m/mldsa-verify id pk msg (cat ctx "x") s))
+         (not (m/mldsa-verify id pk msg ctx tampered))
+         (not (m/mldsa-verify id pk msg ctx (sub s 1 (len s)))))))
+
+;; Check the sign and positions from two Fisher-Yates selections of the same slot.
+(def- ball-fixture () -> bool
+  (let ((b (cat (bytes-byte 1) (repeat-byte 519 0))))
+    (match (m/sample-in-ball b 2)
+      ((res/Ok v) (and (fx= (i64-vec-ref v 0) 1) (fx= (i64-vec-ref v 254) 0) (fx= (i64-vec-ref v 255) -1)))
+      ((res/Err _) nil))))
+
+;; Check every coefficient across a packed-word boundary, a partial final lane, and sampler status.
+(def- ball-lane-check ((v i64-vec) (i i64)) -> bool
+  (or (fx= i 257)
+      (and (fx= (at v i) (cond ((fx= i 0) -1) ((and (fx>= i 251) (fx< i 256)) (fx- (fxshl (fxand i 1) 1) 1))
+                           (else 0)))
+           (ball-lane-check v (fx+ i 1)))))
+
+;; Six zero candidates move the first five signs to slots 251..255; the sixth stays in slot zero.
+(def- ball-lane-fixture () -> bool
+  (match (m/sample-in-ball (cat (bytes-byte 42) (repeat-byte 519 0)) 6)
+    ((res/Ok v) (ball-lane-check v 0))
+    ((res/Err _) nil)))
+
+;; Check nibble acceptance and signed coefficients for both eta values.
+(def- small-fixture ((eta i64) (expected i64)) -> bool
+  (match (m/expand-s-poly (repeat-byte 512 127) eta)
+    ((res/Ok v) (and (fx= (i64-vec-ref v 0) expected) (fx= (i64-vec-ref v 255) expected)))
+    ((res/Err _) nil)))
+
+;; Check negacyclic multiplication directly: X^255 * X = -1 modulo X^256+1.
+(def- check-ntt () -> bool
+  (let* ((a (n/ntt-at (put (i64-vec-make 256 0) 255 1) 0))
+         (b (n/ntt-at (put (i64-vec-make 256 0) 1 1) 0))
+         (v (n/invntt-at (n/product-at (i64-vec-make 256 0) 0 a 0 b 0 256 nil) 0)))
+    (and (fx= (n/freeze (i64-vec-ref v 0)) 8380416) (tail-zero v 1))))
+
+;; Pin the shipped inverse's Montgomery scaling: 1 does not round-trip to 1 without normalization.
+(def- check-ntt-roundtrip-scale () -> bool
+  (let* (((one !i64-vec) (put (i64-vec-make 256 0) 0 1))
+         (v (n/invntt-at (n/ntt-at one 0) 0))
+         (c (i64-vec-ref v 0)))
+    (and (fx= (n/freeze c) (fxmod 4294967296 8380417))
+         (fx= (n/freeze (n/montgomery-reduce c)) 1)
+         (tail-zero v 1))))
+
+;; Assert all remaining coefficients vanish modulo q.
+(def- tail-zero ((v i64-vec) (i i64)) -> bool
+  (or (fx= i 256)
+      (and (fx= (n/freeze (i64-vec-ref v i)) 0) (tail-zero v (fx+ i 1)))))
+
+;; Check the exact centered Montgomery representative in each production table slot.
+(def- check-zetas ((exponent i64) (r i64)) -> bool
+  (if (fx= exponent 256)
+    (fx= r (fx- 8380417 (fxmod 4294967296 8380417)))
+    (let ((idx (reverse-bits exponent 8 0))
+          (centered (if (fx> r 4190208) (fx- r 8380417) r)))
+      (and (fx= (n/zeta idx) centered)
+           (check-zetas (fx+ exponent 1) (fxmod (fx* r 1753) 8380417))))))
+
+;; Reverse the public exponent's eight bits to find its FIPS table index.
+(def- reverse-bits ((x i64) (bits i64) (out i64)) -> i64
+  (if (fx= bits 0) out
+    (reverse-bits (fxshr x 1) (fx- bits 1) (fxor (fxshl out 1) (fxand x 1)))))
+
+;; Exercise the verifier's shared z mask at both signs of the strict cutoff.
+(def- check-z-bound ((gamma1 i64) (beta i64) (count i64)) -> bool
+  (let* ((b (fx- gamma1 beta))
+         (good (put (i64-vec-make count (fx- b 1)) 0 (fx- 1 b)))
+         (last (fx- count 1)))
+    (and (fx= (n/z-norm-mask good count gamma1 beta) 0)
+         (fx= (n/z-norm-mask (put good last b) count gamma1 beta) -1)
+         (fx= (n/z-norm-mask (put good last (fx- 0 b)) count gamma1 beta) -1))))
+
+;; Test the inclusive hint limit and the strict norm cutoffs in the signing decision itself.
+(def- check-reject-mask ((g i64) (gamma1 i64) (beta i64) (omega i64)) -> bool
+  (let* ((size (fx+ omega 1))
+         (z (i64-vec-make size (fx- (fx- gamma1 beta) 1)))
+         (r0 (i64-vec-make size (fx- (fx- g beta) 1)))
+         (ct0 (i64-vec-make size (fx- 1 g)))
+         (h (put (i64-vec-make size 1) omega 0))
+         (bad-z (put z omega (fx- beta gamma1)))
+         (bad-r0 (put r0 omega (fx- g beta)))
+         (bad-ct0 (put ct0 omega (fx- 0 g)))
+         (bad-h (put h omega 1)))
+    (and (fx= (n/reject-mask z r0 ct0 h gamma1 g beta omega) 0)
+         (fx= (n/reject-mask bad-z r0 ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z bad-r0 ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z r0 bad-ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z r0 ct0 bad-h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask bad-z bad-r0 bad-ct0 bad-h gamma1 g beta omega) -1))))
+
+;; Decode FIPS-sized zero-hint fixtures with only the last z value at or near the cutoff.
+(def- check-decode ((id i64) (count i64) (width i64) (gamma1 i64) (beta i64)
+                    (challenge-bytes i64) (omega i64) (rows i64)) -> bool
+  (let* ((last (fx- count 1))
+         (b (fx- gamma1 beta))
+         (z (i64-vec-make count 0))
+         (prefix (repeat-byte challenge-bytes 0))
+         (h (repeat-byte (fx+ omega rows) 0))
+         (legal (n/pack (put z last (fx- 1 b)) count width -1 gamma1))
+         (pos (n/pack (put z last b) count width -1 gamma1))
+         (neg (n/pack (put z last (fx- 0 b)) count width -1 gamma1))
+         (bad-h (cat (repeat-byte omega 0) (bytes-byte (fx+ omega 1)) (repeat-byte (fx- rows 1) 0))))
+    (and (equal (decode-result id (cat prefix legal h)) "ok")
+         (equal (decode-result id (cat prefix pos h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix neg h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix legal bad-h)) "mldsa: hint endpoint exceeds omega"))))
+
+;; True when the allocation-free decompose-ct equals high-bits / low-bits for r = i * step mod q, i in [i, n).
+(def- decompose-ct-agrees ((i i64) (n i64) (step i64) (g i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((r (fxmod (fx* i step) 8380417)))
+      (bind ((hi i64) (lo i64)) (n/decompose-ct r g)
+        (and (fx= hi (n/high-bits r g)) (fx= lo (n/low-bits r g)) (decompose-ct-agrees (fx+ i 1) n step g))))))
+
+;; Check rounding ties, decomposition wraparound, canonical hints, and sampler failure paths.
+(def- boundaries () -> bool
+  (let* ((a (n/power2-round 4096))
+         (b (n/power2-round 4097))
+         (c0 (n/decompose 8380416 95232)))
+    (and (fx= (n/parts-hi a) 0) (fx= (n/parts-lo a) 4096)
+         (fx= (n/parts-hi b) 1) (fx= (n/parts-lo b) -4095)
+         (fx= (n/parts-hi c0) 0) (fx= (n/parts-lo c0) -1)
+         (decompose-ct-agrees 0 4096 2047 95232) (decompose-ct-agrees 0 4096 2047 261888)
+         (decompose-ct-agrees 8380000 8380417 1 95232) (decompose-ct-agrees 8380000 8380417 1 261888)
+         (fx= (n/use-hint 1 8380416 95232) 43)
+         (fx= (n/use-hint 1 8380416 261888) 15)
+         (fx= (n/use-hint 1 190464 95232) 0)
+         (fx= (n/use-hint 1 190465 95232) 2)
+         (fx= (n/use-hint 1 523776 261888) 0)
+         (fx= (n/use-hint 1 523777 261888) 2)
+         (check-ntt) (check-ntt-roundtrip-scale) (check-zetas 0 (fxmod 4294967296 8380417))
+         (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
+         (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
+         (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
+         (fx= (n/norm-mask (i64-vec-make 2 -6) 2 7) 0)
+         (not (vec-error (n/hint-unpack (hx "00ff02") 1 2)))
+         (vec-error (m/expand-s-poly (repeat-byte 512 255) 2))
+         (vec-error (m/expand-s-poly (repeat-byte 512 255) 4))
+         (vec-error (m/sample-in-ball (repeat-byte 520 255) 60))
+         (vec-error (n/hint-unpack (hx "010102") 1 2))
+         (vec-error (n/hint-unpack (hx "020102") 1 2))
+         (vec-error (n/hint-unpack (hx "000100") 1 2))
+         (vec-error (n/hint-unpack (hx "000003") 1 2))
+         (vec-error (n/hint-unpack (hx "00000100") 2 2)))))
+
+;; Run functional regressions at each optimization/target configuration without capabilities.
+(def main () -> str
+  (cond
+    ((not (boundaries)) (error "ML-DSA boundary, sampler or hint regression"))
+    ((not (and (check-decode 44 1024 18 131072 78 32 80 4)
+               (check-decode 65 1280 20 524288 196 48 55 6)
+               (check-decode 87 1792 20 524288 120 64 75 8))) (error "ML-DSA signature decoder bounds"))
+    ((not (and (check-reject-mask 95232 131072 78 80)
+               (check-reject-mask 261888 524288 196 55)
+               (check-reject-mask 261888 524288 120 75))) (error "ML-DSA signing reject mask"))
+    ((not (roundtrip 44 1312 2560 2420 "")) (error "ML-DSA-44 round trip"))
+    ((not (roundtrip 65 1952 4032 3309 "context")) (error "ML-DSA-65 round trip"))
+    ((not (roundtrip 87 2592 4896 4627 (repeat-byte 255 165))) (error "ML-DSA-87 round trip"))
+    (else "PASS: ML-DSA functional regressions")))

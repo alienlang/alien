@@ -1,0 +1,197 @@
+;;; tests/game/test_agmp.aln -- Pure (--caps none --strict-types) tests for AGMP v1
+;;; AST parser, 64-bit reference oracle (agmp_eval), direct Wasm 1.0 compiler (agmp_compile),
+;;; and independent fail-closed Wasm 1.0 auditor (agmp_audit).
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.agmp_ast :as gast)
+(import game.agmp_eval :as geval)
+(import game.agmp_compile :as gcomp)
+(import game.agmp_audit :as gaud)
+
+;; Builds a deterministic telemetry vector for AGMP tests.
+(def- make-test-tel () -> f64-vec
+  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 10.0) 1 1200.0) 4 4.0))
+
+;; Builds a deterministic param vector for AGMP tests.
+(def- make-test-params () -> f64-vec
+  (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 265.0) 1 86.0))
+
+;; Encodes unsigned LEB128 into affine strbuf for adversarial Wasm fixtures.
+(def- w-uleb ((sb !strbuf) (v i64)) -> !strbuf
+  (let ((b (fxand v 127)) (rest (fxshr v 7)))
+    (if (fx= rest 0) (strbuf-push-byte! sb b) (w-uleb (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+;; Encodes signed LEB128 into affine strbuf for adversarial Wasm fixtures.
+(def- w-sleb ((sb !strbuf) (v i64)) -> !strbuf
+  (let* ((b (fxand v 127)) (v1 (fxshr v 7)) (sign-bit (fxand b 64)))
+    (if (or (and (fx= v1 0) (fx= sign-bit 0)) (and (fx= v1 -1) (not (fx= sign-bit 0))))
+      (strbuf-push-byte! sb b)
+      (w-sleb (strbuf-push-byte! sb (fxor b 128)) v1))))
+
+;; Appends a raw Wasm section with ULEB length prefix.
+(def- w-sec ((sb !strbuf) (id i64) (p str)) -> !strbuf
+  (strbuf-push-str! (w-uleb (strbuf-push-byte! sb id) (len p)) p))
+
+;; Builds a minimal 8-function Wasm module with custom global inits, type sig, exports, and f7 body.
+(def- mk-adv-wasm ((g0 i64) (g2 i64) (bad-sig bool) (dup-exp bool) (f7-body str)) -> str
+  (let* (((st !strbuf) (strbuf-new 16))
+         ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st 1) 96) 1))
+         ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st (if bad-sig 124 127)) 1) (if bad-sig 124 127)))
+         ((sf !strbuf) (strbuf-new 16))
+         ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 8) 0) 0) 0))
+         ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 0) 0) 0) 0))
+         ((sf !strbuf) (strbuf-push-byte! sf 0))
+         ((sm !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 1) 1) 1) 16))
+         ((sg !strbuf) (strbuf-new 64))
+         ((sg !strbuf) (strbuf-push-byte! sg 4))
+         ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g0) 11))
+         ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
+         ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g2) 11))
+         ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
+         ((se !strbuf) (strbuf-new 64))
+         ((se !strbuf) (strbuf-push-byte! se (if dup-exp 3 2)))
+         ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0))
+         ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 11) "agmp_mutate") 0) 7))
+         ((se !strbuf) (if dup-exp
+                         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0)
+                         se))
+         ((hb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 4) 0) 65) 0) 11))
+         (hstr (strbuf-to-str hb))
+         ((f7w !strbuf) (strbuf-push-str! (w-uleb (strbuf-new 64) (len f7-body)) f7-body))
+         ((sc !strbuf) (strbuf-new 256))
+         ((sc !strbuf) (strbuf-push-byte! sc 8))
+         ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) hstr))
+         ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) (strbuf-to-str f7w)))
+         ((m !strbuf) (strbuf-new 512))
+         ((m !strbuf) (strbuf-push-u32! (strbuf-push-u32! m 1836278016) 1))
+         ((m !strbuf) (w-sec m 1 (strbuf-to-str st)))
+         ((m !strbuf) (w-sec m 3 (strbuf-to-str sf)))
+         ((m !strbuf) (w-sec m 5 (strbuf-to-str sm)))
+         ((m !strbuf) (w-sec m 6 (strbuf-to-str sg)))
+         ((m !strbuf) (w-sec m 7 (strbuf-to-str se)))
+         ((m !strbuf) (w-sec m 10 (strbuf-to-str sc))))
+    (strbuf-to-str m)))
+
+;; Verifies standard AGMP eval, compile, and independent audit round-trip.
+(def- test-eval-and-compile () -> i64
+  (let* ((src "(mutate (let ((score (tel 1)) (combo (tel 4))) (set-param 0 (clamp (+ 265.0 (* combo 28.0)) 180.0 460.0)) (set-param 4 (* (sin (* (tel 0) 0.1)) 55.0)) (fx 1 1592448255 180.0 540.0 16.0)))")
+         (tel (make-test-tel))
+         (params (make-test-params)))
+    (match (geval/agmp-eval-source src tel params 9)
+      ((r/Err _) 101)
+      ((r/Ok agov)
+       (cond
+         ((not (fx= (len agov) 560)) 102)
+         ((not (fx= (bytes-u32-at agov 0) 1448036161)) 103)
+         ((not (fx= (bytes-u32-at agov 8) 9)) 104)
+         ((not (fx= (bytes-u16-at agov 12) 0)) 105)
+         ((not (fx= (bytes-u16-at agov 14) 1)) 106)
+         ((not (f64= (bytes-f64-at agov 16) 377.0)) 107)
+         (t
+          (match (gcomp/agmp-compile-source src)
+            ((r/Err _) 108)
+            ((r/Ok wasm)
+             (cond
+               ((fx< (len wasm) 64) 109)
+               ((not (fx= (gaud/agmp-audit-wasm wasm) 0)) 110)
+               (t 0))))))))))
+
+;; Verifies fail-closed audit rejections for corrupt headers, imports, bad globals, infinite loops, and bad sigs.
+(def- test-audit-rejections () -> i64
+  (let* (((bad-imp !strbuf) (strbuf-new 24))
+         ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 1836278016) 1))
+         ((bad-imp !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bad-imp 2) 1) 0))
+         ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 0) 0))
+         (imp-wasm (strbuf-to-str bad-imp))
+         ;; Valid benign f7 body: 0 locals, i32.const 0, end
+         ((ok-f7 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 0) 65) 0) 11))
+         (ok-b (strbuf-to-str ok-f7))
+         ;; Infinite loop bypassing fuel: global.get 0, drop, i32.const 100, global.set 0, loop void, br 0, end, i32.const 0, end
+         ((inf1 !strbuf) (strbuf-new 24))
+         ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 0) 35) 0) 26))
+         ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (w-sleb (strbuf-push-byte! inf1 65) 100) 36) 0))
+         ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 3) 64) 12) 0))
+         ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 11) 65) 0) 11))
+         ;; Fuel-incrementing infinite loop: loop void, global.get 0, i32.const 1, i32.add, global.set 0, br 0, end, i32.const 0, end
+         ((inf2 !strbuf) (strbuf-new 24))
+         ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 0) 3) 64))
+         ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 35) 0) 65) 1))
+         ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 106) 36) 0))
+         ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 12) 0) 11) 65))
+         ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! inf2 0) 11))
+         ;; Unbalanced block missing end: 0 locals, block void, i32.const 0, end
+         ((unbal !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 0) 2) 64) 65) 0) 11))
+         ;; Cumulative locals > 256 (3 entries x 100 i32 = 300 > 256)
+         ((bigloc !strbuf) (strbuf-new 16))
+         ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 3) 100) 127))
+         ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 100) 127) 100) 127))
+         ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 65) 0) 11)))
+    (cond
+      ((not (fx= (gaud/agmp-audit-wasm "not-a-wasm-binary-at-all") -7)) 201)
+      ((not (fx= (gaud/agmp-audit-wasm imp-wasm) -2)) 202)
+      ;; Sanity control: benign valid synthetic module passes audit
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil ok-b)) 0)) 206)
+      ;; Global init bypasses: g0 > 250000, g0 < 0, g2 != 0
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 2147483647 0 nil nil ok-b)) -2)) 207)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm -1 0 nil nil ok-b)) -2)) 208)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 -999 nil nil ok-b)) -2)) 209)
+      ;; Infinite loop & fuel-increment bypasses
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str inf1))) -2)) 210)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str inf2))) -2)) 211)
+      ;; Wrong agmp_mutate signature, duplicate export, unbalanced block, >256 cumulative locals
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 t nil ok-b)) -2)) 212)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil t ok-b)) -2)) 213)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str unbal))) -2)) 214)
+      ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str bigloc))) -2)) 215)
+      ;; Parser & compiler syntax/bound rejections
+      ((match (gcomp/agmp-compile-source "(mutate (unknown-op 1 2))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 203)
+      ((match (gcomp/agmp-compile-source "(mutate (+ unbound_x 1.0))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 204)
+      ((match (gcomp/agmp-compile-source "(repeat 9999 1.0)") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 205)
+      ((match (gast/agmp-parse-source "1152921504606846976") ((r/None) nil) ((r/Some _) t)) 216)
+      ((match (gast/agmp-parse-source "(let ((10000000000000000000 1.0)) 1.0)") ((r/None) nil) ((r/Some _) t)) 217)
+      (t 0))))
+
+;; Builds a left-nested addition AST of (2*n + 1) nodes to test the 512-node cap.
+(def- mk-deep-add ((n i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr
+  (if (fx<= n 0) acc (mk-deep-add (fx- n 1) (gast/AgmpBinOp 1 acc (gast/AgmpNum 1.0)))))
+
+;; Verifies safe math, repeat/clamp eval-vs-wasm parity, and direct AST API bounds checks.
+(def- test-safe-math-and-repeat () -> i64
+  (let* ((src "(mutate (set-param 2 (/ 10.0 0.0)) (set-param 3 (sqrt -9.0)) (set-param 4 (repeat 3 42.0)) (set-param 5 (begin 99.0 (repeat 0 42.0))) (set-param 6 (clamp 5.0 10.0 2.0)) (repeat 5 (fx 1 255 10.0 20.0 4.0)))")
+         (tel (make-test-tel))
+         (params (make-test-params))
+         (bad-nest (gast/AgmpBinOp 1 (gast/AgmpNum 1.0) (gast/AgmpTel 64)))
+         (big-ast (mk-deep-add 260 (gast/AgmpNum 0.0))))
+    (match (geval/agmp-eval-source src tel params 3)
+      ((r/Err _) 301)
+      ((r/Ok agov)
+       (cond
+         ((not (fx= (bytes-u16-at agov 14) 5)) 302)
+         ((not (f64= (bytes-f64-at agov 32) 0.0)) 303)
+         ((not (f64= (bytes-f64-at agov 40) 0.0)) 304)
+         ((not (f64= (bytes-f64-at agov 48) 0.0)) 307) ;; (repeat 3 42.0) == 0.0
+         ((not (f64= (bytes-f64-at agov 56) 0.0)) 308) ;; (begin 99.0 (repeat 0 42.0)) == 0.0
+         ((not (f64= (bytes-f64-at agov 64) 0.0)) 309) ;; (clamp 5.0 10.0 2.0) == 0.0
+         ;; Direct AST bounds checks on agmp-eval-ast & agmp-compile-ast (incl. nested bounds & >512 node cap)
+         ((match (geval/agmp-eval-ast (gast/AgmpTel 64) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 310)
+         ((match (geval/agmp-eval-ast (gast/AgmpParam -1) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 311)
+         ((match (geval/agmp-eval-ast (gast/AgmpSetParam 64 (gast/AgmpNum 1.0)) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 312)
+         ((match (gcomp/agmp-compile-ast (gast/AgmpTel 64)) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 313)
+         ((match (gcomp/agmp-compile-ast (gast/AgmpParam -1)) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 314)
+         ((match (gcomp/agmp-compile-ast (gast/AgmpRepeat 1025 (gast/AgmpNum 1.0))) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 315)
+         ((match (geval/agmp-eval-ast bad-nest tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 316)
+         ((match (gcomp/agmp-compile-ast bad-nest) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 317)
+         ((match (geval/agmp-eval-ast big-ast tel params 1) ((r/Err rc) (not (fx= rc -4))) ((r/Ok _) t)) 318)
+         ((match (gcomp/agmp-compile-ast big-ast) ((r/Err rc) (not (fx= rc -4))) ((r/Ok _) t)) 319)
+         (t
+          (match (gcomp/agmp-compile-source src)
+            ((r/Err _) 305)
+            ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 306)))))))))
+
+;; Entry point executing all AGMP parser, evaluator, compiler, and auditor tests.
+(def main () -> i64
+  (let ((r1 (test-eval-and-compile)))
+    (if (not (fx= r1 0)) r1
+      (let ((r2 (test-audit-rejections)))
+        (if (not (fx= r2 0)) r2 (test-safe-math-and-repeat))))))

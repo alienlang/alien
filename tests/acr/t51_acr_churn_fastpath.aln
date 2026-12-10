@@ -1,0 +1,323 @@
+;;; tests/acr/t51_acr_churn_fastpath.aln -- Inline spawn args, inline monitor slot, immediate-pair & churn fast paths
+;;; Run: alien --acr --lib-dir lib --file tests/acr/t51_acr_churn_fastpath.aln --bin /tmp/t51 && /tmp/t51
+
+(import acr_supervisor)
+(import acr_cluster :as cluster)
+
+;; Abort with a clear label when cond-ok is false.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t51 FAIL: " label))))
+
+;; Zero-arg actor replying with its own pid after receiving a target pid.
+(def- actor-0 () !actors
+  (let ((parent (recv)))
+    (send parent (cons 'a0 42))))
+
+;; One-arg actor forwarding (cons 'a1 x) after receiving a target pid.
+(def- actor-1 (x) !actors
+  (let ((parent (recv)))
+    (send parent (list 'a1 x))))
+
+;; One-arg PID actor replying directly to its single PID argument.
+(def- actor-1-pid ((parent pid)) !actors
+  (send parent (cons 'a1pid 77)))
+
+;; Two-arg actor replying to parent with its second argument.
+(def- actor-2 ((parent pid) b) !actors
+  (send parent (list 'a2 b)))
+
+;; Two-arg actor with reversed order (value first, parent PID second).
+(def- actor-2-rev (a (parent pid)) !actors
+  (send parent (list 'a2rev a)))
+
+;; Two-arg actor taking two PIDs and confirming both match via parent.
+(def- actor-2-pids ((p1 pid) (p2 pid)) !actors
+  (send p1 (list 'a2pids (equal p1 p2) p2)))
+
+;; Two-arg actor taking two non-PID immediates, receiving parent from mailbox.
+(def- actor-2-imms (a b) !actors
+  (let ((parent (recv)))
+    (send parent (list 'a2imms a b))))
+
+;; Three-arg actor testing wire fallback for 3+ spawn arguments.
+(def- actor-3 ((parent pid) a b) !actors
+  (send parent (list 'a3 a b)))
+
+;; Four-arg actor testing wire fallback for heap arguments beyond 2.
+(def- actor-4 ((parent pid) a b c) !actors
+  (send parent (list 'a4 a b c)))
+
+;; Controlled exit actor waiting for 'normal or 'crash command.
+(def- t51-exit-actor () !actors
+  (let ((cmd (recv)))
+    (if (eq cmd 'crash)
+      (error "t51-intentional-crash")
+      'done)))
+
+;; Watcher actor that monitors target, signals ready, then forwards the (down ...) notice to parent.
+(def- sub-watcher ((parent pid) (target pid)) !actors
+  (monitor target)
+  (send parent 'watcher-ready)
+  (let ((r (recv-timeout 5000)))
+    (if (null r)
+      (send parent (list 'watcher-timeout))
+      (send parent (list 'watcher-down (cdr r))))))
+
+;; Linked + monitored child actor that links to parent, signals ready, then exits normally or crashes.
+(def- linked-child ((parent pid) mode) !actors
+  (acr_supervisor/link parent)
+  (send parent 'link-ready)
+  (let ((_go (recv)))
+    (if (eq mode 'crash)
+      (error "t51-linked-crash")
+      'ok)))
+
+;; Await a monitor (down expected-pid expected-reason) message with a 5-second timeout.
+(def- expect-down ((label str) (expected-pid pid) expected-reason) -> bool !actors
+  (let ((m (recv-match
+             ((list 'down p reason) :when (equal p expected-pid) (list 'got reason))
+             ((:after 5000) 'timeout))))
+    (assert-ok (cat label "-not-timeout") (and (pairp m) (eq (nth 0 m) 'got)))
+    (assert-ok (cat label "-reason") (eq (nth 1 m) expected-reason))
+    t))
+
+;; Receive one message with a 5-second timeout, failing on timeout.
+(def- must-recv ((label str)) !actors
+  (let ((r (recv-timeout 5000)))
+    (assert-ok (cat label "-timeout") (pairp r))
+    (cdr r)))
+
+;; Verify 0, 1, 2, 3, and 4 spawn args across immediates, PIDs, and heap values.
+(def- test-spawn-args () (!io !actors)
+  (let ((me (self)))
+    ;; 0 args (nil)
+    (let ((p0 (spawn actor-0 nil)))
+      (send p0 me)
+      (assert-ok "spawn-0" (equal (must-recv "spawn-0") (cons 'a0 42))))
+    ;; 1 arg: fixnum, symbol, nil, t, PID, string, list, map
+    (let ((p1a (spawn actor-1 (list -12345))))
+      (send p1a me)
+      (assert-ok "spawn-1-fixnum" (equal (must-recv "spawn-1-fixnum") (list 'a1 -12345))))
+    (let ((p1b (spawn actor-1 (list 'hello))))
+      (send p1b me)
+      (assert-ok "spawn-1-sym" (equal (must-recv "spawn-1-sym") (list 'a1 'hello))))
+    (let ((p1c (spawn actor-1 (list nil))))
+      (send p1c me)
+      (assert-ok "spawn-1-nil" (equal (must-recv "spawn-1-nil") (list 'a1 nil))))
+    (let ((p1d (spawn actor-1 (list t))))
+      (send p1d me)
+      (assert-ok "spawn-1-true" (equal (must-recv "spawn-1-true") (list 'a1 t))))
+    (let ((_p1e (spawn actor-1-pid (list me))))
+      (assert-ok "spawn-1-pid" (equal (must-recv "spawn-1-pid") (cons 'a1pid 77))))
+    (let ((p1f (spawn actor-1 (list "heap-string-payload"))))
+      (send p1f me)
+      (assert-ok "spawn-1-str" (equal (must-recv "spawn-1-str") (list 'a1 "heap-string-payload"))))
+    (let ((p1g (spawn actor-1 (list (list 1 2 3)))))
+      (send p1g me)
+      (assert-ok "spawn-1-list" (equal (must-recv "spawn-1-list") (list 'a1 (list 1 2 3)))))
+    (let ((p1h (spawn actor-1 (list (map 'k 99)))))
+      (send p1h me)
+      (assert-ok "spawn-1-map" (equal (must-recv "spawn-1-map") (list 'a1 (map 'k 99)))))
+    ;; 2 args: (pid, fixnum), (fixnum, pid), (pid, pid), (sym, t), (nil, -42), (pid, heap), (heap, heap)
+    (let ((_p2a (spawn actor-2 (list me 999))))
+      (assert-ok "spawn-2-pid-fx" (equal (must-recv "spawn-2-pid-fx") (list 'a2 999))))
+    (let ((_p2b (spawn actor-2-rev (list 'tag me))))
+      (assert-ok "spawn-2-sym-pid" (equal (must-recv "spawn-2-sym-pid") (list 'a2rev 'tag))))
+    (let ((_p2c (spawn actor-2-pids (list me me))))
+      (assert-ok "spawn-2-pid-pid" (equal (must-recv "spawn-2-pid-pid") (list 'a2pids t me))))
+    (let ((p2d (spawn actor-2-imms (list 'ok t))))
+      (send p2d me)
+      (assert-ok "spawn-2-sym-t" (equal (must-recv "spawn-2-sym-t") (list 'a2imms 'ok t))))
+    (let ((p2e (spawn actor-2-imms (list nil -42))))
+      (send p2e me)
+      (assert-ok "spawn-2-nil-fx" (equal (must-recv "spawn-2-nil-fx") (list 'a2imms nil -42))))
+    (let ((_p2f (spawn actor-2 (list me "mixed-heap"))))
+      (assert-ok "spawn-2-pid-str" (equal (must-recv "spawn-2-pid-str") (list 'a2 "mixed-heap"))))
+    (let ((p2g (spawn actor-2-imms (list "lhs" (map 'x 7)))))
+      (send p2g me)
+      (assert-ok "spawn-2-heap-heap" (equal (must-recv "spawn-2-heap-heap") (list 'a2imms "lhs" (map 'x 7)))))
+    ;; 3+ args: immediate and heap fallbacks
+    (let ((_p3 (spawn actor-3 (list me 10 20))))
+      (assert-ok "spawn-3-imm" (equal (must-recv "spawn-3-imm") (list 'a3 10 20))))
+    (let ((_p4 (spawn actor-4 (list me "s" (list 4 5) (map 'm 1)))))
+      (assert-ok "spawn-4-heap" (equal (must-recv "spawn-4-heap") (list 'a4 "s" (list 4 5) (map 'm 1)))))))
+
+;; Verify strict FIFO ordering across mixed immediate, immediate-pair, and heap messages.
+(def- test-mixed-fifo () (!io !actors)
+  (let ((me (self)))
+    (send me 1)
+    (send me (cons 'val 2))
+    (send me t)
+    (send me (cons t nil))
+    (send me "heap-msg")
+    (send me (cons -9 'neg))
+    (send me nil)
+    (assert-ok "fifo-1" (equal (must-recv "fifo-1") 1))
+    (assert-ok "fifo-2" (equal (must-recv "fifo-2") (cons 'val 2)))
+    (assert-ok "fifo-3" (equal (must-recv "fifo-3") t))
+    (assert-ok "fifo-4" (equal (must-recv "fifo-4") (cons t nil)))
+    (assert-ok "fifo-5" (equal (must-recv "fifo-5") "heap-msg"))
+    (assert-ok "fifo-6" (equal (must-recv "fifo-6") (cons -9 'neg)))
+    (assert-ok "fifo-7" (equal (must-recv "fifo-7") nil))))
+
+;; Verify single-monitor inline slot, multi-monitor spillover, crash reason, dead-PID noproc, and demonitor safety.
+(def- test-monitors () (!io !actors)
+  (let ((me (self)))
+    ;; Single monitor normal exit + demonitor no-op on local return value t
+    (let* ((p1 (spawn t51-exit-actor nil))
+           (mref (monitor p1)))
+      (assert-ok "mon-local-ret-t" (eq mref t))
+      (assert-ok "demonitor-zero-ok" (eq (cluster/demonitor 0) t))
+      (send p1 'normal)
+      (expect-down "single-normal" p1 'normal)
+      ;; Dead PID monitor -> immediate (down p1 noproc)
+      (monitor p1)
+      (expect-down "dead-noproc" p1 'noproc))
+    ;; Single monitor crash exit -> (down p2 error)
+    (let ((p2 (spawn t51-exit-actor nil)))
+      (monitor p2)
+      (send p2 'crash)
+      (expect-down "single-crash" p2 'error))
+    ;; Multi-monitor spillover: 1 inline + 2 spilled (same watcher + two distinct sub-watchers) on normal exit
+    (let* ((p3 (spawn t51-exit-actor nil))
+           (_m0 (monitor p3))
+           (_m1 (monitor p3))
+           (_w1 (spawn sub-watcher (list me p3)))
+           (_w2 (spawn sub-watcher (list me p3))))
+      (assert-ok "w1-rdy" (eq (must-recv "w1-rdy") 'watcher-ready))
+      (assert-ok "w2-rdy" (eq (must-recv "w2-rdy") 'watcher-ready))
+      (send p3 'normal)
+      (expect-down "multi-norm-self-1" p3 'normal)
+      (expect-down "multi-norm-self-2" p3 'normal)
+      (let ((r1 (must-recv "multi-norm-w1"))
+            (r2 (must-recv "multi-norm-w2")))
+        (assert-ok "multi-norm-w1-ok" (equal r1 (list 'watcher-down (list 'down p3 'normal))))
+        (assert-ok "multi-norm-w2-ok" (equal r2 (list 'watcher-down (list 'down p3 'normal))))))
+    ;; Multi-monitor spillover on crash exit
+    (let* ((p4 (spawn t51-exit-actor nil))
+           (_m0 (monitor p4))
+           (_w1 (spawn sub-watcher (list me p4))))
+      (assert-ok "w4-rdy" (eq (must-recv "w4-rdy") 'watcher-ready))
+      (send p4 'crash)
+      (expect-down "multi-crash-self" p4 'error)
+      (let ((r1 (must-recv "multi-crash-w1")))
+        (assert-ok "multi-crash-w1-ok" (equal r1 (list 'watcher-down (list 'down p4 'error))))))))
+
+;; Verify mixed link + trap-exit + single/multi monitors on normal and crash exits.
+(def- test-mixed-links-monitors () (!io !actors)
+  (let ((me (self)))
+    (acr_supervisor/trap-exit t)
+    ;; Normal linked + monitored child
+    (let* ((c1 (spawn linked-child (list me 'normal)))
+           (_m1 (monitor c1)))
+      (assert-ok "link-norm-rdy" (eq (must-recv "link-norm-rdy") 'link-ready))
+      (send c1 'go)
+      (expect-down "link-norm-down" c1 'normal)
+      (let ((ex1 (recv-match
+                   ((list 'exit p reason) :when (equal p c1) (list 'got reason))
+                   ((:after 5000) 'timeout))))
+        (assert-ok "link-norm-exit" (equal ex1 (list 'got 'normal)))))
+    ;; Crashing linked + multi-monitored child
+    (let* ((c2 (spawn linked-child (list me 'crash)))
+           (_m1 (monitor c2))
+           (_m2 (monitor c2)))
+      (assert-ok "link-crash-rdy" (eq (must-recv "link-crash-rdy") 'link-ready))
+      (send c2 'go)
+      (expect-down "link-crash-down-1" c2 'error)
+      (expect-down "link-crash-down-2" c2 'error)
+      (let ((ex2 (recv-match
+                   ((list 'exit p reason) :when (equal p c2) (list 'got reason))
+                   ((:after 5000) 'timeout))))
+        (assert-ok "link-crash-exit" (equal ex2 (list 'got 'error)))))
+    (acr_supervisor/trap-exit nil)))
+
+;; Short-lived churn worker matching conc_bench shape.
+(def- churn-worker ((parent pid) (id i64)) !actors
+  (send parent (cons 'val (fx+ (fx* id 3) 7))))
+
+;; Spawn and monitor k churn workers starting at next-id.
+(def- spawn-churn-batch ((parent pid) (next-id i64) (k i64)) !actors
+  (if (fx<= k 0)
+    nil
+    (let ((p (spawn churn-worker (list parent next-id))))
+      (monitor p)
+      (spawn-churn-batch parent (fx+ next-id 1) (fx- k 1)))))
+
+;; Collect rem-vals reply messages and rem-downs monitor exit notices for one wave.
+(def- collect-churn-batch ((rem-vals i64) (rem-downs i64) (acc i64)) -> i64 !actors
+  (if (and (fx<= rem-vals 0) (fx<= rem-downs 0))
+    acc
+    (let ((r (recv-timeout 30000)))
+      (assert-ok "churn-timeout" (pairp r))
+      (let ((m (cdr r)))
+        (cond
+          ((and (pairp m) (eq (car m) 'val))
+           (collect-churn-batch (fx- rem-vals 1) rem-downs (+ acc (cdr m))))
+          ((and (pairp m) (eq (car m) 'down))
+           (let ((reason (nth 2 m)))
+             (assert-ok "churn-down-reason" (or (eq reason 'normal) (eq reason 'noproc)))
+             (collect-churn-batch rem-vals (fx- rem-downs 1) acc)))
+          (t (error (cat "t51 FAIL: churn unexpected msg " (format-sexp m)))))))))
+
+;; Run total churn cycles in batches of batch-sz.
+(def- run-churn ((parent pid) (done i64) (total i64) (batch-sz i64) (acc i64)) -> i64 !actors
+  (if (fx>= done total)
+    acc
+    (let* ((rem (fx- total done))
+           (k (if (fx< rem batch-sz) rem batch-sz)))
+      (spawn-churn-batch parent done k)
+      (let ((acc2 (collect-churn-batch k k acc)))
+        (run-churn parent (fx+ done k) total batch-sz acc2)))))
+
+;; Pingpong responder loop echoing tok+1 back to peer.
+(def- pp-pong ((peer pid) (rem i64)) !actors
+  (if (fx<= rem 0)
+    nil
+    (let ((tok (recv)))
+      (send peer (fx+ tok 1))
+      (pp-pong peer (fx- rem 1)))))
+
+;; Pingpong initiator loop verifying strict increment over rem rounds.
+(def- pp-ping ((pong pid) (rem i64) (tok i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    tok
+    (progn
+      (send pong tok)
+      (let ((rep (recv)))
+        (assert-ok "pp-tok" (fx= rep (fx+ tok 1)))
+        (pp-ping pong (fx- rem 1) rep)))))
+
+;; Green-actor driver running mini churn and pingpong checks and reporting elapsed nanoseconds.
+(def- perf-driver ((parent pid) (n-churn i64) (n-pp i64)) (!io !actors)
+  (let* ((me (self))
+         (t0 (sys-time-ns))
+         (chk (run-churn me 0 n-churn 64 0))
+         (t1 (sys-time-ns))
+         (exp-chk (+ (/ (* 3 (* n-churn (- n-churn 1))) 2) (* 7 n-churn)))
+         (_c1 (assert-ok "churn-chk" (= chk exp-chk)))
+         (pong (spawn pp-pong (list me n-pp)))
+         (t2 (sys-time-ns))
+         (pp-res (pp-ping pong n-pp 0))
+         (t3 (sys-time-ns))
+         (_c2 (assert-ok "pp-chk" (= pp-res n-pp))))
+    (send parent (list 'perf-done (- t1 t0) (- t3 t2)))))
+
+;; Entry point running all fast-path correctness tests plus mini churn and pingpong checks.
+(def xa-cli-main () -> i64 (!io !actors)
+  (test-spawn-args)
+  (test-mixed-fifo)
+  (test-monitors)
+  (test-mixed-links-monitors)
+  (let* ((me (self))
+         (_drv (spawn perf-driver (list me 2000 10000)))
+         (res (must-recv "perf-done")))
+    (assert-ok "perf-tag" (and (pairp res) (eq (nth 0 res) 'perf-done)))
+    (let* ((churn-ns (nth 1 res))
+           (pp-ns (nth 2 res))
+           (churn-ns-per-act (/ churn-ns 2000))
+           (pp-ns-per-hop (/ pp-ns 20000)))
+      (print (cat "PASS t51_acr_churn_fastpath: churn_ns_per_act=" (str churn-ns-per-act)
+                  " pingpong_ns_per_hop=" (str pp-ns-per-hop)))
+      0)))

@@ -1,0 +1,218 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Differential correctness regressions for 0104f0f dominator-scoped AIR-H/AIR-L GVN/CSE,
+;; cross-block guard folding, zext-b1 folding, nil-threading, GC barriers, traps, and f64 -0.0/NaN.
+
+(struct R5Point ((px i64) (py f64) (tag sym)))
+(data R5Tree (R5Leaf (v i64)) (R5Node (l R5Tree) (r R5Tree) (k any)))
+
+;; Exercises diamond CFG GVN across pure and GC-allocating arms with post-join re-reads.
+(def r5-diamond-gvn ((p any) (v any) (s str) (flag bool) (alloc-arm bool))
+  (let* ((c1 (car p))
+         (d1 (cdr p))
+         (vl1 (vec-len v))
+         (sl1 (len s))
+         (mid (if flag
+                (if alloc-arm
+                  (let ((junk (list (vec 1 2 3 4) (cat s s) (cons c1 d1))))
+                    (list (car p) (cdr p) (vec-len v) (len s) (len (nth 1 junk))))
+                  (list (car p) (cdr p) (vec-len v) (len s) 0))
+                (list (car p) (cdr p) (vec-len v) (len s) -1)))
+         (c2 (car p))
+         (d2 (cdr p))
+         (vl2 (vec-len v))
+         (sl2 (len s)))
+    (list c1 d1 vl1 sl1 mid c2 d2 vl2 sl2)))
+
+;; Exercises tail-recursive loop back-edges with FBIP unique and aliased container updates.
+(def r5-loop-mut-rec ((k i64) (n i64) v m bv iv fv pt (acc i64))
+  (if (>= k n)
+    (list acc k
+          (vec-ref v 0) (vec-ref v 3)
+          (get m 0) (get m 3)
+          (u8-vec-ref bv 0) (u8-vec-ref bv 3)
+          (i64-vec-ref iv 0) (i64-vec-ref iv 3)
+          (f64->str (f64-vec-ref fv 0)) (f64->str (f64-vec-ref fv 3))
+          (R5Point-px pt) (f64->str (R5Point-py pt)))
+    (let* ((idx (mod k 4))
+           (v1 (vec-set v idx (+ (vec-ref v idx) k 1)))
+           (old-m (get m idx))
+           (m1 (put m idx (+ (if (null old-m) 0 old-m) k 1)))
+           (bv1 (u8-vec-set bv idx (mod (+ (u8-vec-ref bv idx) k 1) 256)))
+           (iv1 (i64-vec-set iv idx (+ (i64-vec-ref iv idx) (* k 3) 1)))
+           (fv1 (f64-vec-set fv idx (f64+ (f64-vec-ref fv idx) (f64 (+ k 1)))))
+           (pt1 (make-R5Point (+ (R5Point-px pt) k) (f64+ (R5Point-py pt) 0.5) (R5Point-tag pt)))
+           (acc1 (+ acc (vec-ref v1 idx) (get m1 idx) (u8-vec-ref bv1 idx) (i64-vec-ref iv1 idx) (R5Point-px pt1))))
+      (r5-loop-mut-rec (+ k 1) n v1 m1 bv1 iv1 fv1 pt1 acc1))))
+
+;; Applies a higher-order closure to one argument to test escaped guarded bindings.
+(def r5-apply1 (f x) (f x))
+
+;; Tests cross-block guard folding under shadowing, closure escape, xa-try unwind, and catch-return.
+(def r5-guard-fold ((x any) (flag bool)) (!try !dyn)
+  (let* ((r1
+           (cond
+             ((pairp x)
+              (if (pairp x)
+                (if (null x) 'bad-null (car x))
+                'bad-not-pair))
+             ((pairp x) 'bad-was-pair)
+             ((null x) 'is-nil)
+             (t 'other)))
+         (r2 (if (pairp x)
+               (let ((x 42))
+                 (if (pairp x) 'bad-shadow (+ x 8)))
+               (let ((x (cons 11 22)))
+                 (if (pairp x) (cdr x) 'bad-shadow2))))
+         (clo (if (pairp x)
+                (lambda (y) (if (pairp x) (cons (car x) y) 'bad))
+                (lambda (y) (if (pairp x) 'bad (cons x y)))))
+         (r3 (list (r5-apply1 clo 99) (if (pairp x) (car x) 'np)))
+         (r4
+           (xa-try
+             (lambda ()
+               (cond
+                 ((pairp x)
+                  (let ((a (car x)))
+                    (if flag (error (cat "p-" (str a))) (list 'ok-p a (car x)))))
+                 (flag (error "o-err"))
+                 (t (list 'ok-o x))))))
+         (r5 (catch-return
+               (if (pairp x)
+                 (progn
+                   (if flag (return-val (list 'ret-p (car x))) nil)
+                   (list 'fall-p (cdr x)))
+                 (progn
+                   (if flag (return-val (list 'ret-o x)) nil)
+                   (list 'fall-o x))))))
+    (list r1 r2 r3 (vec-ref r4 0) (vec-ref r4 1) r5)))
+
+;; Tests unsigned bounds guard direction sensitivity and non-hoisted OOB/div0/car/cdr traps.
+(def r5-bounds-and-traps ((v any) (i i64) (j i64)) !try
+  (let* ((n (vec-len v))
+         (a
+           (cond
+             ((and (>= i 0) (< i n))
+              (if (< i n)
+                (if (< n i) 'bad-rev (vec-ref v i))
+                'bad-same))
+             ((< i 0) 'neg)
+             (t 'oob-hi)))
+         (b
+           (cond
+             ((< i j) (if (< j i) 'bad-comm 'i-lt-j))
+             ((< j i) 'j-lt-i)
+             (t 'i-eq-j)))
+         (t1 (xa-try (lambda () (vec-ref v n))))
+         (t2 (xa-try (lambda () (vec-ref v -10))))
+         (t3 (xa-try (lambda () (car (if (pairp v) v 42)))))
+         (t4 (xa-try (lambda () (cdr (if (pairp v) v "no")))))
+         (t5 (xa-try (lambda () (/ 10 (- i i)))))
+         (t6 (xa-try (lambda () (mod 10 (- i i)))))
+         (big1 (+ 1152921504606846975 1))
+         (big2 (+ 1152921504606846975 1)))
+    (list a b (vec-ref t1 0) (vec-ref t2 0) (vec-ref t3 0) (vec-ref t4 0) (vec-ref t5 0) (vec-ref t6 0)
+          (str big1) (= big1 big2))))
+
+;; Ensures f64 -0.0 vs +0.0 and NaN are never conflated by GVN/CSE or cross-block guard folding.
+(def r5-f64-edges ((flag bool))
+  (let* ((pz 0.0)
+         (nz -0.0)
+         (nan (f64/ 0.0 0.0))
+         (subn 5e-324)
+         (picked (if flag pz nz))
+         (other (if flag nz pz))
+         (y (if flag nan subn))
+         (y-chk
+           (cond
+             ((f64= y y)
+              (if (f64= y y) (if (f64> y 0.0) 'pos-subn 'bad1) 'bad2))
+             ((f64= y y) 'bad3)
+             ((f64< y 0.0) 'bad4)
+             ((f64> y 0.0) 'bad5)
+             (t 'is-nan)))
+         (fv0 (f64-vec-from-list (list pz nz)))
+         (fv1 (f64-vec-set fv0 0 (if flag nz pz)))
+         (s0 (f64->str (f64/ 1.0 (f64-vec-ref fv1 0))))
+         (s1 (f64->str (f64/ 1.0 (f64-vec-ref fv1 1)))))
+    (list (f64= picked other)
+          (f64->str (f64/ 1.0 picked))
+          (f64->str (f64/ 1.0 other))
+          (f64->str (f64+ nz nz))
+          (f64->str (f64+ nz pz))
+          (f64->str (f64- nz pz))
+          y-chk s0 s1)))
+
+;; Stresses moving-GC safepoint invalidation of raw l.val.bits across one-arm allocating diamonds.
+(def r5-gc-diamond ((i i64) (n i64) p v (s str) (acc i64))
+  (if (>= i n)
+    acc
+    (let* ((a (car p))
+           (vl (vec-len v))
+           (sl (len s))
+           (m (if (= (mod i 2) 0)
+                (let ((tmp (vec i (+ i 1) (+ i 2) (cat s (str i)))))
+                  (+ (vec-len tmp) (car p) (cdr p)))
+                (+ (car p) (cdr p))))
+           (b (car p))
+           (vl2 (vec-len v))
+           (sl2 (len s)))
+      (r5-gc-diamond (+ i 1) n p v s (+ acc a b m vl vl2 sl sl2)))))
+
+;; Tests nil-threading for nil, t, 0, 7, -0.0, pair, and vec values flowing into conditional joins.
+(def r5-nil-thread ((k i64))
+  (let* ((v0 (cond
+               ((= k 0) nil)
+               ((= k 1) t)
+               ((= k 2) 0)
+               ((= k 3) 7)
+               ((= k 4) -0.0)
+               ((= k 5) (cons 1 2))
+               (t (vec 9))))
+         (r0 (if v0 'truthy 'falsy))
+         (r1 (if (not v0) 'is-nil 'not-nil))
+         (v1
+           (cond
+             ((= (mod k 2) 0) nil)
+             ((= k 3) 7)
+             (t (cons k k))))
+         (r2 (if v1 (if (pairp v1) (car v1) v1) 'was-nil)))
+    (list k r0 r1 r2)))
+
+;; Evaluates an ADT tree inside with-arena with nested type guards and error unwinding.
+(def r5-eval-tree ((tr R5Tree) (lim i64)) !try
+  (match tr
+    ((R5Leaf v) (if (> v lim) (error (cat "over-" (str v))) v))
+    ((R5Node l r k)
+      (+ (r5-eval-tree l lim)
+        (r5-eval-tree r lim)
+        (cond
+          ((pairp k) (if (pairp k) (+ (car k) (cdr k)) -999))
+          ((pairp k) -998)
+          ((numberp k) k)
+          (t 0))))))
+
+;; Runs all 0104f0f AIR optimizer differential correctness checks.
+(def main () (!try !dyn)
+  (let ((tr (R5Node (R5Node (R5Leaf 3) (R5Leaf 4) (cons 1 2))
+                    (R5Node (R5Leaf 5) (R5Leaf 6) 10)
+                    (cons 10 20))))
+    (list
+      (r5-diamond-gvn (cons 10 20) (vec 1 2 3) "abc" t t)
+      (r5-diamond-gvn (cons 10 20) (vec 1 2 3) "abc" nil nil)
+      (r5-loop-mut-rec 0 20 (vec 10 20 30 40) (map) (u8-vec-make 4 0) (i64-vec-make 4 0)
+        (f64-vec-from-list (list 0.0 0.0 0.0 0.0)) (make-R5Point 0 0.0 'ok) 0)
+      (r5-guard-fold (cons 3 4) t)
+      (r5-guard-fold (cons 3 4) nil)
+      (r5-guard-fold nil t)
+      (r5-guard-fold 77 nil)
+      (r5-bounds-and-traps (vec 10 20 30) 1 2)
+      (r5-bounds-and-traps (vec 10 20 30) 2 1)
+      (r5-bounds-and-traps (vec 10 20 30) -1 0)
+      (r5-f64-edges t)
+      (r5-f64-edges nil)
+      (r5-gc-diamond 0 300 (cons 111 222) (vec 10 20 30) "hello-gc" 0)
+      (list (r5-nil-thread 0) (r5-nil-thread 1) (r5-nil-thread 2) (r5-nil-thread 3)
+            (r5-nil-thread 4) (r5-nil-thread 5) (r5-nil-thread 6))
+      (with-arena (r5-eval-tree tr 100))
+      (let ((e (xa-try (lambda () (r5-eval-tree tr 5)))))
+        (list (vec-ref e 0) (vec-ref e 1))))))

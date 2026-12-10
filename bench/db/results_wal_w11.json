@@ -1,0 +1,21 @@
+{
+  "track": "W12-1",
+  "benchmark": "W4b_2k_wal",
+  "commits": 2000,
+  "runs_median": 5,
+  "interleaved": true,
+  "flush_before_timer_stop": true,
+  "buffer_budget_bytes": 32768,
+  "buffered_crash_guarantee_matches_leveldb": false,
+  "milliseconds": {
+    "fast_unbuffered": 2.021357,
+    "leveldb_1_23_sync_false": 2.560712,
+    "fast_buffered_32k": 0.221946,
+    "fast_fdatasync": 556.237571,
+    "leveldb_1_23_sync_true": 615.839369,
+    "relational_unbuffered": 3.763061,
+    "relational_buffered_32k": 2.313768,
+    "relational_fdatasync": 589.751535,
+    "storage_unbuffered": 3.434554
+  }
+}

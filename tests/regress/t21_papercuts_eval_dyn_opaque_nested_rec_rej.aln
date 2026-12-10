@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval review fix 2b (T18B-3): nested (: v vec) inside a record pattern on (record (:d (dyn Show))) is rejected.
+(trait (Show s) (sv ((x s)) -> i64))
+(struct Box (n i64))
+(impl (Show Box)
+  ;; Returns the boxed value.
+  (def sv ((x Box)) -> i64 (Box-n x)))
+
+;; Attempts to unwrap a dyn Show record field via a nested record + vec type pattern.
+(def f ((r (record (:d (dyn Show))))) -> i64
+  (match r
+    ((record (:d (: v vec))) 1)
+    (_ 0)))
+
+;; Entry point invoking f.
+(def main () -> i64 (f (map ':d (pack-dyn Show (make-Box 7)))))

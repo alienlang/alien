@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; closures are not serializable: local send (bare or nested) and spawn arguments reject them with the legacy message; pmap/future/spawn of closures still work
+(def child ((p pid)) (!actors) (send p (recv)))
+(def unser (r) (and (equal (vec-ref r 0) (quote err)) (equal (substring (vec-ref r 1) 0 28) "Unserializable message value")))
+(def main () (!try !actors)
+  (let* ((me (self))
+         (k 5)
+         (r1 (xa-try (lambda () (send me (lambda (x) (+ x k))))))
+         (r2 (xa-try (lambda () (send me (list 1 (lambda (x) x))))))
+         (r3 (xa-try (lambda () (spawn child (list me (lambda (x) x))))))
+         (c (spawn child (list me)))
+         (_s (send c (list 1 "two")))
+         (ok (recv-timeout 5000)))
+    (list (unser r1) (unser r2) (unser r3) ok (pmap (lambda (x) (+ x k)) (list 1 2 3)) (force (future (+ k 1))))))

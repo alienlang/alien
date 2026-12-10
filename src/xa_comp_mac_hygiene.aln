@@ -1,0 +1,2355 @@
+;;; xa_comp_mac_hygiene.aln -- Module name validation, import prescans, module macro hygiene flow analysis
+;;; (xa-mfl-*), the scope-aware template walker (xa-mtp-*) and module expression rewriting (xa-mod-rw-expr)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;; Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
+(def xa-mod-alpha-p (c)
+  (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (equal c 95)))
+
+;; Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
+(def xa-mod-rest-p (c)
+  (or (xa-mod-alpha-p c) (and (>= c 48) (<= c 57)) (equal c 45)))
+
+;; Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
+(def xa-mod-valid-seg-loop (s i n)
+  (cond
+    ((>= i n) t)
+    ((xa-mod-rest-p (at s i)) (xa-mod-valid-seg-loop s (+ i 1) n))
+    (t nil)))
+
+;; Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
+(def xa-mod-valid-seg-p (s)
+  (and (stringp s)
+    (>= (len s) 1)
+    (<= (len s) 64)
+    (xa-mod-alpha-p (at s 0))
+    (xa-mod-valid-seg-loop s 1 (len s))))
+
+;; Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
+(def xa-mod-valid-name-loop (s i n dotstart seg-cnt)
+  (if (>= i n)
+    (and (> i dotstart) (<= seg-cnt 8))
+    (let ((c (at s i)))
+      (cond
+        ((equal c 46)
+         (if (or (equal i dotstart) (>= seg-cnt 8))
+           nil
+           (xa-mod-valid-name-loop s (+ i 1) n (+ i 1) (+ seg-cnt 1))))
+        ((equal i dotstart)
+         (if (xa-mod-alpha-p c) (xa-mod-valid-name-loop s (+ i 1) n dotstart seg-cnt) nil))
+        ((xa-mod-rest-p c)
+         (xa-mod-valid-name-loop s (+ i 1) n dotstart seg-cnt))
+        (t nil)))))
+
+;; Validates a module name string (1–64 chars, 1–8 dot-separated identifier segments).
+(def xa-mod-valid-name-p (s)
+  (and (stringp s)
+    (>= (len s) 1)
+    (<= (len s) 64)
+    (xa-mod-valid-name-loop s 0 (len s) 0 1)))
+
+;; Tail-recursively locates the last `/` byte index in a symbol name (or `-1` if unqualified).
+(def xa-mod-last-slash (s i last)
+  (if (>= i (len s))
+    last
+    (xa-mod-last-slash s (+ i 1) (if (equal (at s i) 47) i last))))
+
+;; Fast-path scan checking whether top-level forms contain any `module` or `import` declarations.
+(def xa-mod-has-forms-p (forms)
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (if (or (equal hn "module") (equal hn "import"))
+            t
+            (xa-mod-has-forms-p (cdr forms))))
+        (xa-mod-has-forms-p (cdr forms))))))
+
+;; Validates that a declared or exported identifier is a symbol without `/` and returns its lowercased name.
+(def xa-mod-check-no-slash-sym (sym what)
+  (if (null (symbolp sym))
+    (error (cat "Module error: expected identifier for " what))
+    (let ((s (str sym)))
+      (if (>= (string-find s "/" 0) 0)
+        (error (cat "Module error: identifier cannot contain '/': " s))
+        (string-downcase s)))))
+
+;; Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+(def xa-mod-trait-decl-name (f mname)
+  (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
+    (if (and (pairp hdr) (symbolp (car hdr)))
+      (xa-mod-check-no-slash-sym (car hdr) (cat "trait in module " mname))
+      (error (cat "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " mname)))))
+
+;; Recognizes a Wave-T11 default method entry of a trait body, `(def le ((x a) (y a)) -> bool ...)` (also
+;; spelled `defun`), whose member name is its second element and not its head. A trait method is always a
+;; member of the trait, so the private `def-` and `defun-local` heads are not default method entries and
+;; `xa-tr-chk-trait-entry` rejects a trait that uses one.
+(def xa-mod-trait-def-entry-p (m)
+  (and (pairp m) (symbolp (car m)) (not (null (car m)))
+       (xa-tr-trait-def-head-p (string-downcase (str (car m))))
+       (pairp (cdr m)) (symbolp (nth 1 m)) (not (null (nth 1 m)))))
+
+;; Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+;; default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
+;; method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
+;; operand name no method and are skipped; a malformed method is left for the trait validator to report.
+(def xa-mod-trait-method-names (ms mname acc)
+  (cond
+    ((null (pairp ms)) (reverse acc))
+    ((xa-tr-super-kw-p (car ms))
+     (xa-mod-trait-method-names (if (pairp (cdr ms)) (cdr (cdr ms)) nil) mname acc))
+    (t
+     (let* ((m (car ms))
+            (_pv (xa-tr-chk-trait-entry m (cat "in module " mname)))
+            (mh (cond
+                  ((xa-mod-trait-def-entry-p m) (nth 1 m))
+                  ((xa-trmp-assoc-entry-p m) (xa-nth-safe 1 m))
+                  ((pairp m) (car m))
+                  (t nil))))
+       (xa-mod-trait-method-names (cdr ms) mname
+         (if (and (symbolp mh) (not (null mh)))
+           (cons (xa-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
+           acc))))))
+
+;; Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+;; kept private and imported exactly as the module's functions and types are.
+(def xa-mod-add-trait-defs (names defmap)
+  (if (null names)
+    defmap
+    (xa-mod-add-trait-defs (cdr names) (xa-avl-put (car names) t defmap))))
+
+;; Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+(def xa-mod-trait-exp-map (body mname acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait") (pairp (cdr f)))
+        (xa-mod-trait-exp-map (cdr body) mname
+          (xa-avl-put (xa-mod-trait-decl-name f mname)
+            (xa-mod-trait-method-names (cdr (cdr f)) mname nil) acc))
+        (xa-mod-trait-exp-map (cdr body) mname acc)))))
+
+;; Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+;; declares, while an unexported trait and its methods stay private to the module.
+(def xa-mod-add-trait-exports (exps tmap acc)
+  (if (null exps)
+    (reverse acc)
+    (let* ((e (car exps))
+           (hit (xa-avl-get e tmap))
+           (nacc (if (null hit) (cons e acc) (xa-rev-prepend (cdr hit) (cons e acc)))))
+      (xa-mod-add-trait-exports (cdr exps) tmap nacc))))
+
+;; Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+;; at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
+(def xa-mod-add-struct-defs (nstr fields defmap)
+  (if (not (pairp fields))
+    defmap
+    (let ((fnm (string-downcase (str (xa-mac-field-name (car fields))))))
+      (->> defmap
+        (xa-avl-put (cat nstr (cat "-" fnm)) t)
+        (xa-avl-put (cat nstr (cat "-with-" fnm)) t)
+        (xa-mod-add-struct-defs nstr (cdr fields))))))
+
+;; Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+;; tail so the post-expansion variant validator reports the malformed spec.
+(def xa-mod-add-data-var-defs (vname fspecs defmap)
+  (if (not (pairp fspecs))
+    defmap
+    (let ((fnm (string-downcase (str (xa-mac-field-name (car fspecs))))))
+      (xa-mod-add-data-var-defs vname (cdr fspecs) (xa-avl-put (cat vname (cat "-" fnm)) t defmap)))))
+
+;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+;; rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
+(def xa-mod-add-data-vars (tname vars defmap adtset mname)
+  (if (not (pairp vars))
+    (cons defmap adtset)
+    (let* ((v (car vars))
+           (vsym
+             (cond
+               ((symbolp v) v)
+               ((pairp v) (car v))
+               (t nil)))
+           (vn (xa-mod-check-no-slash-sym vsym (cat "variant of " tname)))
+           (fspecs (if (symbolp v) nil (cdr v)))
+           (_fchk (xa-mod-chk-no-slash-names fspecs))
+           (d1 (xa-avl-put vn t (xa-avl-put (cat vn "-p") t defmap)))
+           (d2 (xa-mod-add-data-var-defs vn fspecs d1))
+           (a1 (xa-avl-put vn (if (null fspecs) 'nullary 'ctor) adtset)))
+      (xa-mod-add-data-vars tname (cdr vars) d2 a1 mname))))
+
+;; Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
+(def xa-mod-add-exports-loop (syms mname exps)
+  (if (null syms)
+    exps
+    (let ((nm (xa-mod-check-no-slash-sym (car syms) (cat "export in module " mname))))
+      (xa-mod-add-exports-loop (cdr syms) mname (cons nm exps)))))
+
+;; Prescans a module body to seed `typmap` with all declared struct, data, and type alias arities so single-field structs resolve forward type references.
+(def xa-mod-prescan-types (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
+                    (tn (nth 0 hinfo)))
+               (xa-mod-prescan-types (cdr body) (xa-avl-put tn (nth 1 hinfo) acc))))
+            (t (xa-mod-prescan-types (cdr body) acc))))
+        (xa-mod-prescan-types (cdr body) acc)))))
+
+;; Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
+;; (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+(def xa-mod-chk-type-name (tname mname)
+  (if (or (equal (len tname) 0) (equal (at tname 0) 33) (xa-builtin-type-name-p tname))
+    (error (cat "Module error: cannot define builtin type name " (cat tname (cat " in module " mname))))
+    t))
+
+;; Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+(def xa-mod-sym-list-len (xs acc)
+  (cond
+    ((null xs) acc)
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (not (eq (car xs) t)))
+     (xa-mod-sym-list-len (cdr xs) (+ acc 1)))
+    (t -1)))
+
+;; Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+(def xa-mod-try-type-hdr (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
+     (cons (string-downcase (str hdr)) 0))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t)))
+     (let ((n (xa-mod-sym-list-len (cdr hdr) 0)))
+       (if (>= n 0) (cons (string-downcase (str (car hdr))) n) nil)))
+    (t nil)))
+
+;; Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+(def xa-mod-prescan-types-safe (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (if (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+            (let ((hi (xa-mod-try-type-hdr (nth 1 f))))
+              (if (null hi)
+                (xa-mod-prescan-types-safe (cdr body) acc)
+                (xa-mod-prescan-types-safe (cdr body) (xa-avl-put (car hi) (cdr hi) acc))))
+            (xa-mod-prescan-types-safe (cdr body) acc)))
+        (xa-mod-prescan-types-safe (cdr body) acc)))))
+
+;; Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+(def xa-mod-prescan-exp-syms (syms acc)
+  (cond
+    ((null syms) acc)
+    ((and (pairp syms) (symbolp (car syms)))
+     (xa-mod-prescan-exp-syms (cdr syms) (xa-avl-put (string-downcase (str (car syms))) t acc)))
+    ((pairp syms) (xa-mod-prescan-exp-syms (cdr syms) acc))
+    (t acc)))
+
+;; Walks a module body collecting all declared export names into an AVL set.
+(def xa-mod-prescan-mod-exports (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "export"))
+        (xa-mod-prescan-mod-exports (cdr body) (xa-mod-prescan-exp-syms (cdr f) acc))
+        (xa-mod-prescan-mod-exports (cdr body) acc)))))
+
+;; Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses.
+(def xa-mod-filter-exp-types (ks typmap expset acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (not (null (xa-sb-has-p k expset)))
+        (xa-mod-filter-exp-types (cdr ks) typmap expset (xa-avl-put k (cdr (xa-avl-get k typmap)) acc))
+        (xa-mod-filter-exp-types (cdr ks) typmap expset acc)))))
+
+;; Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs.
+(def xa-mod-prescan-mod-exptyps (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
+               (pairp (cdr f)) (symbolp (nth 1 f)) (xa-proper-list-p f))
+        (let ((mname (string-downcase (str (nth 1 f)))))
+          (if (and (xa-mod-valid-name-p mname) (null (xa-avl-get mname acc)))
+            (let* ((body (cdr (cdr f)))
+                   (typs (xa-mod-prescan-types-safe body nil))
+                   (exps (xa-mod-prescan-mod-exports body nil))
+                   (exptyps (xa-mod-filter-exp-types (xa-avl-keys-stk (list typs) nil) typs exps nil)))
+              (xa-mod-prescan-mod-exptyps (cdr forms) (xa-avl-put mname exptyps acc)))
+            (xa-mod-prescan-mod-exptyps (cdr forms) acc)))
+        (xa-mod-prescan-mod-exptyps (cdr forms) acc)))))
+
+;; Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+(def xa-mod-scan-imp-opts (opts hasas hasonly onlyset)
+  (if (null (pairp opts))
+    (list hasas hasonly onlyset)
+    (let ((kw (car opts)))
+      (if (not (symbolp kw))
+        (list t nil nil)
+        (let ((ks (string-downcase (str kw))))
+          (cond
+            ((equal ks ":as")
+             (if (pairp (cdr opts))
+               (xa-mod-scan-imp-opts (cdr (cdr opts)) t hasonly onlyset)
+               (list t nil nil)))
+            ((equal ks ":only")
+             (if (and (pairp (cdr opts)) (xa-proper-list-p (nth 1 opts)))
+               (xa-mod-scan-imp-opts (cdr (cdr opts)) hasas t (xa-mod-prescan-exp-syms (nth 1 opts) onlyset))
+               (list t nil nil)))
+            (t (list t nil nil))))))))
+
+;; Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+(def xa-mod-put-imp-tdecls (ks typmap hasonly onlyset stbl)
+  (if (null ks)
+    stbl
+    (let ((k (car ks)))
+      (if (and hasonly (null (xa-sb-has-p k onlyset)))
+        (xa-mod-put-imp-tdecls (cdr ks) typmap hasonly onlyset stbl)
+        (let ((ar (cdr (xa-avl-get k typmap))))
+          (xa-mod-put-imp-tdecls (cdr ks) typmap hasonly onlyset (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl)))))))
+
+;; Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+(def xa-mod-scan-imp-decls (impform mod-exptyps decls)
+  (if (and (xa-proper-list-p impform) (pairp (cdr impform)) (symbolp (nth 1 impform)))
+    (let* ((tname (string-downcase (str (nth 1 impform))))
+           (mhit (xa-avl-get tname mod-exptyps)))
+      (if (null mhit)
+        decls
+        (let* ((opts (xa-mod-scan-imp-opts (cdr (cdr impform)) nil nil nil))
+               (hasas (nth 0 opts))
+               (hasonly (nth 1 opts))
+               (onlyset (nth 2 opts))
+               (exptyps (cdr mhit)))
+          (if hasas
+            decls
+            (xa-mod-put-imp-tdecls (xa-avl-keys-stk (list exptyps) nil) exptyps hasonly onlyset decls)))))
+    decls))
+
+;; Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
+;; nested modules and a `/` in a definition, type, trait, variant or field name.
+(def xa-mod-scan-body (body mname exps defmap typmap adtset field-decls mod-exptyps)
+  (if (null body)
+    (list (reverse exps) defmap typmap adtset)
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "module")
+             (error "Module error: nested modules are not allowed"))
+            ((equal hn "import")
+             (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset
+               (xa-mod-scan-imp-decls f mod-exptyps field-decls) mod-exptyps))
+            ((equal hn "export")
+             (if (null (xa-proper-list-p f))
+               (error (cat "Module error: invalid export form in module " mname))
+               (xa-mod-scan-body (cdr body) mname (xa-mod-add-exports-loop (cdr f) mname exps) defmap typmap adtset field-decls mod-exptyps)))
+            ((or (equal hn "def")
+               (equal hn "def-")
+               (equal hn "defun")
+               (equal hn "defun-local"))
+             (let* ((hdr (nth 1 f))
+                    (nm (if (pairp hdr)
+                          (let ((hi (xa-parse-fn-hdr hdr "Function error")))
+                            (xa-mod-check-no-slash-sym (car hdr) (cat hn " in module " mname)))
+                          (xa-mod-check-no-slash-sym hdr (cat hn " in module " mname)))))
+               (xa-mod-scan-body (cdr body) mname exps (xa-avl-put nm t defmap) typmap adtset field-decls mod-exptyps)))
+            ((equal hn "defmacro")
+             (let ((nm (xa-mod-check-no-slash-sym (nth 1 f) (cat hn " in module " mname))))
+               (xa-mod-scan-body (cdr body) mname exps (xa-avl-put nm t defmap) typmap adtset field-decls mod-exptyps)))
+            ((or (equal hn "struct") (equal hn "defstruct"))
+             (if (null (pairp (cdr f)))
+               (error (cat "Module error: invalid struct in module " mname))
+               (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
+                      (sname (nth 0 hinfo))
+                      (_chk (if (>= (string-find sname "/" 0) 0) (error (cat "Module error: struct name cannot contain '/': " sname)) t))
+                      (_bchk (xa-mod-chk-type-name sname mname))
+                      (_pchk (if (xa-proper-list-p f) t (error "Struct error: malformed struct form")))
+                      (mp (xa-split-mod-prefix sname))
+                      (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
+                      (stbl (xa-mod-put-tdecls (xa-avl-keys-stk (list typmap) nil) typmap field-decls))
+                      (fields (xa-mac-struct-fields-in-with f stbl tpset))
+                      (_fchk (xa-mod-chk-no-slash-names fields))
+                      (d0 (xa-avl-put sname t (xa-avl-put (cat "make-" sname) t (xa-avl-put (cat sname "-p") t defmap))))
+                      (d1 (xa-mod-add-struct-defs sname fields d0)))
+                 (xa-mod-scan-body (cdr body) mname exps d1 (xa-avl-put sname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))
+            ((equal hn "data")
+             (if (null (pairp (cdr f)))
+               (error (cat "Module error: invalid data type in module " mname))
+               (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
+                      (tname (nth 0 hinfo))
+                      (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: data name cannot contain '/': " tname)) t))
+                      (_bchk (xa-mod-chk-type-name tname mname))
+                      (d0 (xa-avl-put tname t (xa-avl-put (cat tname "-p") t defmap)))
+                      (res (xa-mod-add-data-vars tname (cdr (cdr f)) d0 adtset mname)))
+                 (xa-mod-scan-body (cdr body) mname exps (car res) (xa-avl-put tname (nth 1 hinfo) typmap) (cdr res) field-decls mod-exptyps))))
+            ((equal hn "type")
+             (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
+               (error "Type error: expected (type Name Target)")
+               (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
+                      (tname (nth 0 hinfo))
+                      (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: type alias name cannot contain '/': " tname)) t))
+                      (_bchk (xa-mod-chk-type-name tname mname)))
+                 (xa-mod-scan-body (cdr body) mname exps (xa-avl-put tname t defmap) (xa-avl-put tname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))
+            ((equal hn "trait")
+             (xa-mod-scan-body (cdr body) mname exps
+               (xa-mod-add-trait-defs
+                 (cons (xa-mod-trait-decl-name f mname) (xa-mod-trait-method-names (cdr (cdr f)) mname nil))
+                 defmap)
+               (xa-trat-mod-assoc-types f typmap) adtset field-decls mod-exptyps))
+            (t (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps))))
+        (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps)))))
+
+;; Verifies every symbol listed in `(export ...)` is actually defined in the module and builds its export AVL set.
+(def xa-mod-verify-exports (exps defmap mname acc)
+  (if (null exps)
+    acc
+    (let ((e (car exps)))
+      (if (null (xa-sb-has-p e defmap))
+        (error (cat "Module error: exported symbol " (cat e (cat " is not defined in module " mname))))
+        (xa-mod-verify-exports (cdr exps) defmap mname (xa-avl-put e t acc))))))
+
+;; Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
+(def xa-mod-macro-names (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "defmacro")
+               (pairp (cdr f)) (symbolp (nth 1 f)))
+        (xa-mod-macro-names (cdr body) (xa-avl-put (string-downcase (str (nth 1 f))) t acc))
+        (xa-mod-macro-names (cdr body) acc)))))
+
+;; Pass 1 of module expansion: registers all module interfaces (exports/defs/types/ADTs/macros) and top-level symbols.
+(def xa-mod-collect-loop (forms modmap topdefs toptypes topadt global-decls mod-exptyps)
+  (if (null forms)
+    (list modmap topdefs toptypes topadt)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "module")
+             (if (or (null (xa-proper-list-p f))
+                   (null (pairp (cdr f)))
+                   (null (symbolp (nth 1 f))))
+               (error "Module error: expected (module name ...)")
+               (let ((mname (string-downcase (str (nth 1 f)))))
+                 (cond
+                   ((null (xa-mod-valid-name-p mname))
+                    (error (cat "Module error: invalid module name " (str (nth 1 f)))))
+                   ((not (null (xa-sb-has-p mname modmap)))
+                    (error (cat "Module error: duplicate module " mname)))
+                   (t
+                    (let* ((pretyps (xa-mod-prescan-types (cdr (cdr f)) nil))
+                           (sc (xa-mod-scan-body (cdr (cdr f)) mname nil nil pretyps nil global-decls mod-exptyps))
+                           (exps (xa-mod-add-trait-exports (nth 0 sc)
+                                   (xa-mod-trait-exp-map (cdr (cdr f)) mname nil) nil))
+                           (defmap (nth 1 sc))
+                           (typmap (nth 2 sc))
+                           (adtset (nth 3 sc))
+                           (expmap (xa-mod-verify-exports exps defmap mname nil))
+                           (mrec (list expmap defmap typmap adtset (xa-mod-macro-names (cdr (cdr f)) nil))))
+                      (xa-mod-collect-loop (cdr forms) (xa-avl-put mname mrec modmap) topdefs toptypes topadt global-decls mod-exptyps)))))))
+            ((or (equal hn "def")
+               (equal hn "def-")
+               (equal hn "defun")
+               (equal hn "defun-local"))
+             (let* ((hdr (nth 1 f))
+                    (nm (if (pairp hdr)
+                          (let ((hi (xa-parse-fn-hdr hdr "Function error")))
+                            (xa-mod-check-no-slash-sym (car hdr) hn))
+                          (xa-mod-check-no-slash-sym hdr hn))))
+               (xa-mod-collect-loop (cdr forms) modmap (xa-avl-put nm t topdefs) toptypes topadt global-decls mod-exptyps)))
+            ((equal hn "defmacro")
+             (let ((nm (xa-mod-check-no-slash-sym (nth 1 f) hn)))
+               (xa-mod-collect-loop (cdr forms) modmap (xa-avl-put nm t topdefs) toptypes topadt global-decls mod-exptyps)))
+            ((or (equal hn "struct") (equal hn "defstruct"))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
+                    (sname (nth 0 hinfo))
+                    (_chk (if (>= (string-find sname "/" 0) 0) (error (cat "Module error: identifier cannot contain '/': " sname)) t)))
+               (xa-mod-collect-loop (cdr forms) modmap topdefs (xa-avl-put sname (nth 1 hinfo) toptypes) topadt global-decls mod-exptyps)))
+            ((equal hn "data")
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
+                    (tname (nth 0 hinfo))
+                    (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: identifier cannot contain '/': " tname)) t))
+                    (res (xa-mod-add-data-vars tname (cdr (cdr f)) topdefs topadt "")))
+               (xa-mod-collect-loop (cdr forms) modmap (car res) (xa-avl-put tname (nth 1 hinfo) toptypes) (cdr res) global-decls mod-exptyps)))
+            ((equal hn "type")
+             (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
+               (error "Type error: expected (type Name Target)")
+               (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
+                      (tname (nth 0 hinfo))
+                      (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: identifier cannot contain '/': " tname)) t)))
+                 (xa-mod-collect-loop (cdr forms) modmap topdefs (xa-avl-put tname (nth 1 hinfo) toptypes) topadt global-decls mod-exptyps))))
+            (t
+             (xa-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt global-decls mod-exptyps))))
+        (xa-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt global-decls mod-exptyps)))))
+
+;; Validates an `:only (...)` import list against the target module's export table.
+(def xa-mod-parse-only-list (syms tname expmap onlyset)
+  (if (null syms)
+    onlyset
+    (let ((s (xa-mod-check-no-slash-sym (car syms) (cat ":only import of " tname))))
+      (if (null (xa-sb-has-p s expmap))
+        (error (cat "Module error: symbol " (cat s (cat " is not exported by module " tname))))
+        (xa-mod-parse-only-list (cdr syms) tname expmap (xa-avl-put s t onlyset))))))
+
+;; Parses `:as <alias>` and `:only (...)` clauses on an `(import ...)` declaration, rejecting duplicates or
+;; unknown options.
+(def xa-mod-parse-imp-opts (opts tname expmap alias onlyset hasonly)
+  (if (null opts)
+    (list alias onlyset hasonly)
+    (let ((kw (car opts)))
+      (if (null (symbolp kw))
+        (error (cat "Module error: invalid import option in import of " tname))
+        (let ((ks (string-downcase (str kw))))
+          (cond
+            ((equal ks ":as")
+             (cond
+               ((not (null alias))
+                (error (cat "Module error: duplicate :as option in import of " tname)))
+               ((or (null (pairp (cdr opts))) (null (symbolp (nth 1 opts))))
+                (error (cat "Module error: invalid :as option in import of " tname)))
+               (t
+                (let ((al (string-downcase (str (nth 1 opts)))))
+                  (if (null (xa-mod-valid-seg-p al))
+                    (error (cat "Module error: invalid import alias " (str (nth 1 opts))))
+                    (xa-mod-parse-imp-opts (cdr (cdr opts)) tname expmap al onlyset hasonly))))))
+            ((equal ks ":only")
+             (if (or hasonly
+                   (null (pairp (cdr opts)))
+                   (null (xa-proper-list-p (nth 1 opts))))
+               (error (cat "Module error: invalid :only option in import of " tname))
+               (let ((os (xa-mod-parse-only-list (nth 1 opts) tname expmap nil)))
+                 (xa-mod-parse-imp-opts (cdr (cdr opts)) tname expmap alias os t))))
+            (t (error (cat "Module error: unknown import option " ks)))))))))
+
+;; Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
+;; isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
+;; other imports.
+(def xa-mod-bind-unqual-keys (keys tname curmod localdefs unqual macset partial)
+  (if (null keys)
+    unqual
+    (let ((k (car keys)))
+      (if (and (null partial) (not (null curmod)) (not (null (xa-sb-has-p k localdefs))))
+        (error (cat "Module error: ambiguous import of " (cat k (cat " conflicts with local definition in " curmod))))
+        (let* ((_mclash (cond
+                          ((or (not (null partial)) (not (null curmod)) (null (xa-sb-has-p k localdefs))) t)
+                          ((not (null (xa-sb-has-p k macset)))
+                           (error (cat "Module error: local definition of " (cat k (cat " conflicts with imported macro " (cat tname (cat "/" k)))))))
+                          (t
+                           (error (cat "Module error: top-level definition of " (cat k (cat " conflicts with imported " (cat tname (cat "/" k)))))))))
+               (prev (xa-avl-get k unqual))
+               (nq (cat tname (cat "/" k))))
+          (if (and (not (null prev)) (not (equal (cdr (cdr prev)) nq)))
+            (error (cat "Module error: ambiguous unqualified import of " (cat k (cat " from " (cat (car (cdr prev)) (cat " and " tname))))))
+            (xa-mod-bind-unqual-keys (cdr keys) tname curmod localdefs (xa-avl-put k (cons tname nq) unqual) macset partial)))))))
+
+;; Copies all keys from an AVL set `ks` into `dst` (used to union repeated `:as` `:only` import sets).
+(def xa-mod-avl-union (ks dst)
+  (if (null ks)
+    dst
+    (xa-mod-avl-union (cdr ks) (xa-avl-put (car ks) t dst))))
+
+;; Parses `:as <alias>` and `:only (...)` options on a deferred Phase-1 sibling `(import ...)` without validating export membership yet.
+(def xa-mod-parse-deferred-imp-opts (opts tname alias hasonly)
+  (if (null opts)
+    alias
+    (let ((kw (car opts)))
+      (if (null (symbolp kw))
+        (error (cat "Module error: invalid import option in import of " tname))
+        (let ((ks (string-downcase (str kw))))
+          (cond
+            ((equal ks ":as")
+             (cond
+               ((not (null alias))
+                (error (cat "Module error: duplicate :as option in import of " tname)))
+               ((or (null (pairp (cdr opts))) (null (symbolp (nth 1 opts))))
+                (error (cat "Module error: invalid :as option in import of " tname)))
+               (t
+                (let ((al (string-downcase (str (nth 1 opts)))))
+                  (if (null (xa-mod-valid-seg-p al))
+                    (error (cat "Module error: invalid import alias " (str (nth 1 opts))))
+                    (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname al hasonly))))))
+            ((equal ks ":only")
+             (if (or hasonly
+                   (null (pairp (cdr opts)))
+                   (null (xa-proper-list-p (nth 1 opts))))
+               (error (cat "Module error: invalid :only option in import of " tname))
+               (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname alias t)))
+            (t (error (cat "Module error: unknown import option " ks)))))))))
+
+;; Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
+;; alias/unqualified maps.
+(def xa-mod-process-import (impform curmod localdefs unqual aliases modmap partial)
+  (if (or (null (xa-proper-list-p impform))
+        (null (pairp (cdr impform)))
+        (null (symbolp (nth 1 impform))))
+    (error "Module error: invalid import declaration")
+    (let ((tname (string-downcase (str (nth 1 impform)))))
+      (cond
+        ((null (xa-mod-valid-name-p tname))
+         (error (cat "Module error: invalid module name " (str (nth 1 impform)))))
+        ((and (not (null curmod)) (equal tname curmod))
+         (error (cat "Module error: module cannot import itself: " curmod)))
+        (t
+         (let ((mhit (xa-avl-get tname modmap)))
+           (if (null mhit)
+             (if (null partial)
+               (error (cat "Module error: unknown module " tname))
+               (let* ((alias (xa-mod-parse-deferred-imp-opts (cdr (cdr impform)) tname nil nil))
+                      (apfx (if (null alias) tname alias))
+                      (aprev (xa-avl-get apfx aliases)))
+                 (if (and (not (null aprev)) (not (equal (car (cdr aprev)) tname)))
+                   (error (cat "Module error: duplicate import alias " apfx))
+                   (cons unqual (xa-avl-put apfx (list tname nil nil t) aliases)))))
+             (let* ((mrec (cdr mhit))
+                    (expmap (nth 0 mrec))
+                    (opts (xa-mod-parse-imp-opts (cdr (cdr impform)) tname expmap nil nil nil))
+                    (alias (nth 0 opts))
+                    (onlyset (nth 1 opts))
+                    (hasonly (nth 2 opts))
+                    (allowed (if hasonly onlyset expmap))
+                    (qallowed (if (null alias) expmap allowed))
+                    (apfx (if (null alias) tname alias))
+                    (aprev (xa-avl-get apfx aliases)))
+               (if (and (not (null aprev)) (not (equal (car (cdr aprev)) tname)))
+                 (error (cat "Module error: duplicate import alias " apfx))
+                 (let* ((mqallowed (if (null aprev)
+                                     qallowed
+                                     (xa-mod-avl-union (xa-avl-keys-stk (list (nth 1 (cdr aprev))) nil) qallowed)))
+                        (naliases (xa-avl-put apfx (list tname mqallowed expmap) aliases)))
+                   (if (null alias)
+                     (let* ((keys (xa-avl-keys-stk (list allowed) nil))
+                            (nunqual (xa-mod-bind-unqual-keys keys tname curmod localdefs unqual (nth 4 mrec) partial)))
+                       (cons nunqual naliases))
+                     (cons unqual naliases))))))))))))
+
+;; Tests whether a module exports a declared `struct` or `data` type of the given name.
+(def xa-mod-is-exported-type-p (tmod nm modmap)
+  (let ((mhit (xa-avl-get tmod modmap)))
+    (if (null mhit)
+      nil
+      (let ((mrec (cdr mhit)))
+        (and (not (null (xa-sb-has-p nm (nth 0 mrec)))) (not (null (xa-sb-has-p nm (nth 2 mrec)))))))))
+
+;; Looks up the generic type-parameter arity of an exported type in another module, or nil if not exported.
+(def xa-mod-exported-type-arity (tmod nm modmap)
+  (let ((mhit (xa-avl-get tmod modmap)))
+    (if (null mhit)
+      nil
+      (let ((mrec (cdr mhit)))
+        (if (null (xa-sb-has-p nm (nth 0 mrec)))
+          nil
+          (let ((thit (xa-avl-get nm (nth 2 mrec))))
+            (if (null thit) nil (cdr thit))))))))
+
+;; Tests whether a name is recorded as a nullary ADT variant constructor in an `adtset` table.
+(def xa-mod-is-nullary-adt-p (nm adtset)
+  (let ((hit (xa-avl-get nm adtset)))
+    (and (not (null hit)) (eq (cdr hit) 'nullary))))
+
+;; Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
+;; pattern variable).
+(def xa-mod-is-adt-ctor-p (nm unqual env)
+  (let* ((curmod (nth 0 env))
+         (adtset (nth 3 env))
+         (modmap (nth 6 env)))
+    (if (and (not (null curmod)) (xa-mod-is-nullary-adt-p nm adtset))
+      t
+      (let ((uhit (xa-avl-get nm unqual)))
+        (if (null uhit)
+          nil
+          (let* ((tmod (car (cdr uhit)))
+                 (mhit (xa-avl-get tmod modmap)))
+            (if (null mhit)
+              nil
+              (let ((mrec (cdr mhit)))
+                (and (not (null (xa-sb-has-p nm (nth 0 mrec)))) (xa-mod-is-nullary-adt-p nm (nth 3 mrec)))))))))))
+
+;; Resolves and qualifies a symbol reference (value or type) against lexical scope, aliases, local defs, and imports.
+(def xa-mod-rw-sym (s lex istype env)
+  (if (null (symbolp s))
+    s
+    (let ((nm (string-downcase (str s))))
+      (cond
+        ((or (equal nm "/") (equal nm "fx/") (equal nm "f64/")) s)
+        ((and (null istype) (not (null (xa-sb-has-p nm lex)))) s)
+        ((and istype (not (null (xa-sb-has-p nm lex)))) s)
+        (t
+         (let* ((curmod (nth 0 env))
+                (defmap (nth 1 env))
+                (typmap (nth 2 env))
+                (unqual (nth 4 env))
+                (aliases (nth 5 env))
+                (modmap (nth 6 env))
+                (sl (xa-mod-last-slash nm 0 -1)))
+           (cond
+             ((>= sl 0)
+              (let* ((pfx (sub nm 0 sl))
+                     (mem (sub nm (+ sl 1) (len nm))))
+                (if (or (equal (len pfx) 0) (equal (len mem) 0))
+                  (error (cat "Module error: invalid qualified symbol " nm))
+                  (let ((ahit (xa-avl-get pfx aliases)))
+                    (if (null ahit)
+                      (let ((mhit (xa-avl-get pfx modmap)))
+                        (cond
+                          ((null mhit)
+                           (error (cat "Module error: undefined alias " (cat pfx (cat " in " nm)))))
+                          ((null (xa-sb-has-p mem (nth 0 (cdr mhit))))
+                           (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " pfx)))))
+                          (t
+                           (error (cat "Module error: module " (cat pfx (cat " is not imported for " nm)))))))
+                      (let* ((rec (cdr ahit))
+                             (tm (nth 0 rec)))
+                        (cond
+                          ((and (pairp (cdr (cdr (cdr rec)))) (nth 3 rec))
+                           (sym (cat tm (cat "/" mem))))
+                          ((null (xa-sb-has-p mem (nth 2 rec)))
+                           (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " tm)))))
+                          ((null (xa-sb-has-p mem (nth 1 rec)))
+                           (error (cat "Module error: symbol " (cat mem (cat " is not imported from module " tm)))))
+                          (t (sym (cat tm (cat "/" mem)))))))))))
+             (istype
+              (if (and (not (null curmod)) (not (null (xa-sb-has-p nm typmap))))
+                (sym (cat curmod (cat "/" nm)))
+                (let ((uhit (xa-avl-get nm unqual)))
+                  (if (and (not (null uhit)) (xa-mod-is-exported-type-p (car (cdr uhit)) nm modmap))
+                    (sym (cdr (cdr uhit)))
+                    s))))
+             ((and (not (null curmod)) (not (null (xa-sb-has-p nm defmap))))
+              (sym (cat curmod (cat "/" nm))))
+             (t
+              (let ((uhit (xa-avl-get nm unqual)))
+                (if (not (null uhit)) (sym (cdr (cdr uhit))) s))))))))))
+
+;; Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
+(def xa-mod-rw-type-list (xs tpset env kstk)
+  (if (null xs)
+    (xa-mod-rw-type-cont nil tpset env kstk)
+    (xa-mod-rw-type-eval (car xs) tpset env (cons (list 0 nil (cdr xs)) kstk))))
+
+;; Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
+;; type parameters.
+(def xa-mod-rw-type-eval (texpr tpset env kstk)
+  (cond
+    ((symbolp texpr)
+     (let ((s (str texpr)))
+       (if (and (> (len s) 1) (or (equal (at s 0) 33) (equal (at s 0) 38)))
+         (xa-mod-rw-type-cont (xa-nt-mod-rw-prefixed texpr tpset env) tpset env kstk)
+         (xa-mod-rw-type-cont (xa-mod-rw-sym texpr tpset t env) tpset env kstk))))
+    ((and (pairp texpr) (symbolp (car texpr)) (equal (string-downcase (str (car texpr))) "dyn") (pairp (cdr texpr))
+       (null (cdr (cdr texpr))))
+     (xa-mod-rw-type-cont (list (car texpr) (xa-mod-rw-dyn-spec (nth 1 texpr) tpset env)) tpset env kstk))
+    ((and (pairp texpr) (xa-proper-list-p texpr))
+     (xa-mod-rw-type-list texpr tpset env kstk))
+    (t (xa-mod-rw-type-cont texpr tpset env kstk))))
+
+;; Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+;; types (effect arguments stay as written) through the type scope.
+(def xa-mod-rw-dyn-spec (spec tpset env)
+  (cond
+    ((symbolp spec) (xa-mod-rw-sym spec nil nil env))
+    ((and (pairp spec) (xa-proper-list-p spec) (symbolp (car spec)))
+     (cons (xa-mod-rw-sym (car spec) nil nil env) (xa-mod-rw-type-all (cdr spec) tpset env nil)))
+    (t spec)))
+
+;; Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
+(def xa-mod-rw-type-cont (val tpset env kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (ndone (cons val (nth 1 fr)))
+           (todo (nth 2 fr)))
+      (if (null todo)
+        (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
+        (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
+
+;; Entry point qualifying module-scoped type references in a surface type annotation written outside any lexical
+;; scope (a top-level `type`, an `impl` header); a refinement spec's predicates see only its binder.
+(def xa-mod-rw-type (texpr tpset env)
+  (xa-mod-rw-type-lex texpr tpset env nil))
+
+;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
+;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
+;; shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
+;; nullable `(? T)` and multi-value `(values T ...)` wrappers, the field types of a `(record ...)` and the key and element
+;; types of a container the desugaring reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`,
+;; `xa-mod-ctr-type-p`): qualified there as a plain type, `(? (i64 p (pos-p p)))`, `(record (:port (i64 p (pos-p p))))`
+;; or `(vec (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently the top-level `pos-p` of the
+;; same name.
+(def xa-mod-rw-type-lex (texpr tpset env lex)
+  (cond
+    ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
+    ((xa-rec-type-p texpr) (cons (car texpr) (xa-mod-rw-rec-items (cdr texpr) tpset env lex nil)))
+    ((xa-mod-ctr-type-p texpr env)
+     (cons (xa-mod-rw-type-eval (car texpr) tpset env nil) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
+    ((xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex))
+    (t (xa-mod-rw-type-eval texpr tpset env nil))))
+
+;; True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
+;; `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
+(def xa-mod-ctr-type-p (texpr env)
+  (and (not (null (xa-ref-ctr-parts texpr nil))) (null (xa-mod-type-arity (car texpr) env))))
+
+;; True for a container annotation (`xa-mod-ctr-type-p`) whose key or element types reach an inline refinement spec
+;; (`xa-mod-rspec-kind` 2) through `(? T)` wrappers, inline record fields and nested containers, the leaves the element
+;; checks read (`xa-ref-spec-leaves`): `-> (vec (i64 p (> p (len result))))` is that container type, its spec reading
+;; `result`, while `-> (vec (non-empty result))` stays a `(T pred)` return.
+(def xa-mod-ctr-spec-p (texpr tpset env)
+  (and (xa-mod-ctr-type-p texpr env) (xa-mod-spec-leaf-p (cdr texpr) tpset env 0)))
+
+;; Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+(def xa-mod-spec-leaf-p (stk tpset env n)
+  (if (or (null (pairp stk)) (> n 4096))
+    nil
+    (let ((u (car (xa-ref-unwrap-opt (car stk) 0))))
+      (cond
+        ((and (xa-mod-rspec-shape-p u) (equal (xa-mod-rspec-kind u tpset env) 2)) t)
+        ((xa-rec-type-p u) (xa-mod-spec-leaf-p (xa-ref-rec-leaves (list u) (cdr stk)) tpset env (+ n 1)))
+        ((xa-mod-ctr-type-p u env) (xa-mod-spec-leaf-p (xa-append-fast (cdr u) (cdr stk)) tpset env (+ n 1)))
+        (t (xa-mod-spec-leaf-p (cdr stk) tpset env (+ n 1)))))))
+
+;; Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
+;; `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
+;; plain type, as before; an improper tail stays verbatim for the record validator.
+(def xa-mod-rw-rec-items (items tpset env lex acc)
+  (if (null (pairp items))
+    (xa-rev-prepend acc items)
+    (let* ((a (car items))
+           (n (if (and (pairp a) (xa-proper-list-p a)) (xa-list-len a) 0)))
+      (xa-mod-rw-rec-items (cdr items) tpset env lex
+        (cons
+          (cond
+            ((equal n 2) (list (xa-mod-rw-type-eval (car a) tpset env nil) (xa-mod-rw-type-lex (nth 1 a) tpset env lex)))
+            ((equal n 3)
+             (list (xa-mod-rw-type-eval (car a) tpset env nil) (xa-mod-rw-type-eval (nth 1 a) tpset env nil)
+               (xa-mod-rw-type-lex (nth 2 a) tpset env lex)))
+            (t (xa-mod-rw-type-eval a tpset env nil)))
+          acc)))))
+
+;; Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+;; call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+(def xa-mod-rspec-shape-p (texpr)
+  (and (pairp texpr) (symbolp (car texpr)) (pairp (cdr texpr)) (symbolp (nth 1 texpr))
+    (pairp (cdr (cdr texpr))) (xa-proper-list-p texpr) (xa-ref-preds-shape-p (cdr (cdr texpr)))))
+
+;; Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
+;; as an EXPRESSION with `lex` and the binder in scope, so a predicate that calls a module function names that
+;; function's qualified symbol while a parameter or local of the same name stays the local (an empty scope rewrote
+;; `(def f ((lim i64) (y (i64 p (< p lim))))) ...)` to read the helper `m/lim`). A spec-shaped annotation that is not
+;; a refinement (a type application) is qualified as a plain type, exactly as before.
+(def xa-mod-rw-rtype (texpr tpset env lex)
+  (if (equal (xa-mod-rspec-kind texpr tpset env) 2)
+    (cons (xa-mod-rw-type-eval (car texpr) tpset env nil)
+      (cons (nth 1 texpr) (xa-mod-rw-exprs (cdr (cdr texpr)) (xa-avl-put (xa-ref-low (nth 1 texpr)) t lex) env)))
+    (xa-mod-rw-type-eval texpr tpset env nil)))
+
+;; `xa-ref-spec-kind` of a spec-shaped module annotation, classified against every type the module sees: its own
+;; and unqualified imported types, the top-level types and an alias-qualified head, so `(Box2 Elem (vec Elem))` over
+;; a top-level or `:as`-imported two-parameter `Box2` stays a type application rather than a refinement of `Box2`.
+;; A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
+;; read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
+;; into a type application that qualified the binder or left the module helper unbound.
+(def xa-mod-rspec-kind (texpr tpset env)
+  (let ((ar (xa-mod-type-arity (car texpr) env))
+        (top (xa-nth-safe 12 env)))
+    (if (and (numberp ar) (> ar 0))
+      0
+      (let ((m (xa-mod-merge-arities (xa-avl-keys-stk (list top) nil) top (xa-mod-all-types-env env))))
+        (xa-ref-spec-kind texpr (if (equal ar 0) (xa-avl-put (xa-ref-low (car texpr)) 0 m) m) tpset)))))
+
+;; Adds each type arity of `src` that the module map `acc` does not already carry.
+(def xa-mod-merge-arities (ks src acc)
+  (cond
+    ((null ks) acc)
+    ((not (null (xa-avl-get (car ks) acc))) (xa-mod-merge-arities (cdr ks) src acc))
+    (t (xa-mod-merge-arities (cdr ks) src (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) acc)))))
+
+;; Lexical scope a field type's refinement predicates see: the field's own name, which the generated constructor,
+;; accessor and updater contracts all bind.
+(def xa-mod-field-lex (sp)
+  (if (and (symbolp (car sp)) (not (null (car sp)))) (xa-avl-put (xa-ref-low (car sp)) t nil) nil))
+
+;; Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+;; binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+(def xa-mod-rw-field-tail (sp env)
+  (let ((tl (cdr (cdr sp))))
+    (if (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (symbolp (car sp)) (not (null (car sp))))
+      (list (xa-mod-rw-expr (car tl) (xa-mod-field-lex sp) env))
+      tl)))
+
+;; `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
+;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
+;; helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
+;; `(? T)` and `(values T ...)` wrappers, the field types of a `(record ...)` (`xa-mtp-rec-items`) and a container's
+;; key and element types (`xa-mod-ctr-type-p`) too, unless a hole stands for part of the element list, and through each
+;; item after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xa-mtp-hole-items`): read as
+;; plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`, a parameter, typed `let` or record field
+;; `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
+(def xa-mtp-rtype (texpr tpset mlex env sc)
+  (cond
+    ((and (pairp texpr) (xa-proper-list-p texpr) (xa-mtp-hole-p (car texpr)) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (xa-mtp-hole (car texpr) mlex env) (xa-mtp-hole-items (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-mod-wrap-type-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (car texpr) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-rec-type-p texpr) (xa-proper-list-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (car texpr) (xa-mtp-rec-items (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-mod-ctr-type-p texpr env) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (xa-mtp-type (car texpr) tpset mlex env) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
+     (cons (xa-mtp-type (car texpr) tpset mlex env)
+       (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset))))
+    (t (xa-mtp-type texpr tpset mlex env))))
+
+;; Rewrites the items after a hole head `(,ty X ...)`: a keyword-headed `(:k T)` / `(:k :opt T)` record field item as
+;; `xa-mtp-rec-items` rewrites one (`,ty` may be `record`), any other item through `xa-mtp-rtype` under template scope
+;; `sc`.
+(def xa-mtp-hole-items (items tpset mlex env sc acc)
+  (if (null (pairp items))
+    (reverse acc)
+    (let ((a (car items)))
+      (xa-mtp-hole-items (cdr items) tpset mlex env sc
+        (cons (if (and (pairp a) (xa-proper-list-p a) (not (null (xa-rec-kw-name (car a)))))
+                (car (xa-mtp-rec-items (list a) tpset mlex env sc nil))
+                (xa-mtp-rtype a tpset mlex env sc))
+          acc)))))
+
+;; Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
+;; template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain
+;; template type, as before.
+(def xa-mtp-rec-items (items tpset mlex env sc acc)
+  (if (null (pairp items))
+    (reverse acc)
+    (let* ((a (car items))
+           (n (if (and (pairp a) (null (xa-mtp-hole-p a)) (xa-proper-list-p a)) (xa-list-len a) 0)))
+      (xa-mtp-rec-items (cdr items) tpset mlex env sc
+        (cons
+          (cond
+            ((equal n 2) (list (xa-mtp-type (car a) tpset mlex env) (xa-mtp-rtype (nth 1 a) tpset mlex env sc)))
+            ((equal n 3)
+             (list (xa-mtp-type (car a) tpset mlex env) (xa-mtp-type (nth 1 a) tpset mlex env)
+               (xa-mtp-rtype (nth 2 a) tpset mlex env sc)))
+            (t (xa-mtp-type a tpset mlex env)))
+          acc)))))
+
+;; True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
+;; refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+(def xa-mod-wrap-type-p (texpr)
+  (and (pairp texpr) (xa-proper-list-p texpr) (pairp (cdr texpr))
+    (let ((hs (xa-ref-low2 (car texpr))))
+      (or (and (equal hs "?") (null (cdr (cdr texpr)))) (equal hs "values")))))
+
+;; `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+(def xa-mod-rw-wrap-types (ts tpset env lex acc)
+  (if (null (pairp ts))
+    (reverse acc)
+    (xa-mod-rw-wrap-types (cdr ts) tpset env lex (cons (xa-mod-rw-type-lex (car ts) tpset env lex) acc))))
+
+;; `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+(def xa-mtp-wrap-types (ts tpset mlex env sc acc)
+  (if (null (pairp ts))
+    (reverse acc)
+    (xa-mtp-wrap-types (cdr ts) tpset mlex env sc (cons (xa-mtp-rtype (car ts) tpset mlex env sc) acc))))
+
+;; True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
+;; `xa-mtp-type` rewrites as one hole.
+(def xa-mtp-no-hole-tail-p (xs)
+  (cond
+    ((null (pairp xs)) t)
+    ((xa-mtp-hole-p xs) nil)
+    (t (xa-mtp-no-hole-tail-p (cdr xs)))))
+
+;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
+;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
+(def xa-mod-pat-eval (pat headp env pvars kstk)
+  (cond
+    ((and (null headp) (pairp pat) (xa-mpat-rich-p pat)) (xa-mod-pat-rich pat env pvars kstk))
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
+     (xa-mod-pat-cont pat pvars env kstk))
+    ((symbolp pat)
+     (let ((sn (string-downcase (str pat))))
+       (cond
+         ((or (equal sn "_") (equal sn "nil") (equal sn "t") (and (equal sn "else") (null kstk)))
+          (xa-mod-pat-cont pat pvars env kstk))
+         (headp
+          (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
+         ((or (>= (xa-mod-last-slash sn 0 -1) 0)
+              (xa-mod-is-adt-ctor-p sn (nth 4 env) env))
+          (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
+         ((and (null (xa-mod-is-nullary-adt-p sn (nth 3 env)))
+               (null (xa-avl-get sn (nth 4 env)))
+               (xa-mod-is-nullary-adt-p sn (xa-nth-safe 13 env)))
+          (xa-mod-pat-cont pat pvars env kstk))
+         (t (xa-mod-pat-cont pat (xa-avl-put sn t pvars) env kstk)))))
+    ((null (pairp pat)) (xa-mod-pat-cont pat pvars env kstk))
+    (t
+     (let ((hd (car pat)))
+       (if (null (symbolp hd))
+         (xa-mod-pat-cont pat pvars env kstk)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (xa-mod-pat-cont pat pvars env kstk))
+             ((null (xa-proper-list-p (cdr pat)))
+              (error (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
+             (t
+              (let ((nhd
+                      (if (or (equal hn "cons")
+                            (equal hn "vec")
+                            (equal hn "list")
+                            (equal hn "or"))
+                        hd
+                        (xa-mod-rw-sym hd nil nil env))))
+                (xa-mod-pat-list (cdr pat) env pvars (cons (list 0 (list nhd)) kstk)))))))))))
+
+;; Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+;; as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+(def xa-mod-pat-rich (pat env pvars kstk)
+  (let ((r (xa-mod-pat-rich-slots (xa-mpat-pslots-full pat) env pvars pvars nil)))
+    (xa-mod-pat-cont (xa-mpat-pfill-full pat (car r)) (cdr r) env kstk)))
+
+;; Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+(def xa-mod-pat-rich-slots (slots env lex pvars acc)
+  (if (null slots)
+    (cons (reverse acc) pvars)
+    (let* ((s (car slots))
+           (k (car s))
+           (v (nth 1 s)))
+      (cond
+        ((equal k "P")
+         (let ((r (xa-mod-pat-eval v nil env pvars nil))) (xa-mod-pat-rich-slots (cdr slots) env lex (cdr r) (cons (car r) acc))))
+        ((equal k "B") (xa-mod-pat-rich-slots (cdr slots) env lex (xa-avl-put (string-downcase (str v)) t pvars) (cons v acc)))
+        ((equal k "T") (xa-mod-pat-rich-slots (cdr slots) env lex pvars (cons (xa-mod-rw-type v (xa-nth-safe 11 env) env) acc)))
+        (t (xa-mod-pat-rich-slots (cdr slots) env lex pvars (cons (xa-mod-rw-expr v lex env) acc)))))))
+
+;; Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+;; initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+(def xa-mod-rw-bform (hd hn args lex env)
+  (cond
+    ((xa-str-in hn "if-match" "when-match")
+     (if (and (pairp args) (pairp (cdr args)))
+       (let* ((pr (xa-mod-pat-eval (car args) nil env lex nil))
+              (ne (xa-mod-rw-expr (nth 1 args) lex env))
+              (nthen (xa-mod-rw-exprs (if (equal hn "if-match") (xa-list-head-n (cdr (cdr args)) 1) (cdr (cdr args))) (cdr pr) env))
+              (nelse (if (equal hn "if-match") (xa-mod-rw-exprs (xa-list-tail-safe args 3) lex env) nil)))
+         (cons hd (cons (car pr) (cons ne (xa-append-fast nthen nelse)))))
+       (cons hd args)))
+    ((pairp args)
+     (let* ((sr (xa-mod-rw-some-spec (car args) lex env))
+            (nthen (xa-mod-rw-exprs (if (equal hn "if-some") (xa-list-head-n (cdr args) 1) (cdr args)) (cdr sr) env))
+            (nelse (if (equal hn "if-some") (xa-mod-rw-exprs (xa-list-tail-safe args 2) lex env) nil)))
+       (cons hd (cons (car sr) (xa-append-fast nthen nelse)))))
+    (t (cons hd args))))
+
+;; First `n` elements of a list.
+(def xa-list-head-n (xs n)
+  (xa-list-head-n-acc xs n nil))
+
+;; Worker of `xa-list-head-n`.
+(def xa-list-head-n-acc (xs n acc)
+  (if (or (<= n 0) (null (pairp xs))) (reverse acc) (xa-list-head-n-acc (cdr xs) (- n 1) (cons (car xs) acc))))
+
+;; Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+(def xa-mod-rw-some-spec (spec lex env)
+  (if (and (pairp spec) (symbolp (car spec)) (not (null (car spec))))
+    (cons (cons (car spec) (xa-mod-rw-exprs (cdr spec) lex env)) (xa-avl-put (string-downcase (str (car spec))) t lex))
+    (xa-mod-rw-some-ents spec lex env nil)))
+
+;; Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+(def xa-mod-rw-some-ents (bs lex env acc)
+  (if (null (pairp bs))
+    (cons (reverse acc) lex)
+    (let* ((b (car bs))
+           (lhs (if (pairp b) (car b) nil))
+           (x (if (pairp lhs) (car lhs) lhs))
+           (nlhs (if (and (pairp lhs) (pairp (cdr lhs))) (list (car lhs) (xa-mod-rw-type (nth 1 lhs) (xa-nth-safe 11 env) env)) lhs))
+           (nb (if (pairp b) (cons nlhs (xa-mod-rw-exprs (cdr b) lex env)) b)))
+      (xa-mod-rw-some-ents (cdr bs) (if (and (symbolp x) (not (null x))) (xa-avl-put (string-downcase (str x)) t lex) lex) env
+        (cons nb acc)))))
+
+;; Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
+(def xa-mod-pat-list (xs env pvars kstk)
+  (if (null xs)
+    (xa-mod-pat-cont nil pvars env kstk)
+    (xa-mod-pat-eval (car xs) nil env pvars (cons (list 1 nil (cdr xs)) kstk))))
+
+;; Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
+(def xa-mod-pat-cont (val pvars env kstk)
+  (if (null kstk)
+    (cons val pvars)
+    (let* ((fr (car kstk))
+           (rem (cdr kstk)))
+      (if (equal (car fr) 0)
+        (xa-mod-pat-cont (xa-append-fast (nth 1 fr) val) pvars env rem)
+        (let* ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+          (if (null todo)
+            (xa-mod-pat-cont (reverse ndone) pvars env rem)
+            (xa-mod-pat-eval (car todo) nil env pvars (cons (list 1 ndone (cdr todo)) rem))))))))
+
+;; Qualifies the type annotation on a typed `let` binder `((x T) init)` while leaving the bound variable name bare; a
+;; malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
+;; The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
+;; left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
+(def xa-mod-rw-bnd-pair (b lex tpset env)
+  (if (pairp b)
+    (let ((lhs (car b)))
+      (if (and (pairp lhs) (pairp (cdr lhs)))
+        (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset))
+              (slex (if (and (symbolp (car lhs)) (not (null (car lhs))))
+                      (xa-avl-put (string-downcase (str (car lhs))) t lex)
+                      lex)))
+          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env slex) (cdr (cdr lhs)))))
+        lhs))
+    b))
+
+;; Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
+(def xa-mod-rw-expr-list (xs lex env kstk)
+  (if (null xs)
+    (xa-mod-rw-expr-cont nil lex env kstk)
+    (xa-mod-rw-expr-eval (car xs) lex env (cons (list 0 nil (cdr xs) lex) kstk))))
+
+;; Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
+(def xa-mod-lex-add-bnds (bnds set)
+  (if (null bnds)
+    set
+    (let* ((b (car bnds))
+           (nm (if (pairp b) (string-downcase (str (xa-mac-bnd-var b))) (string-downcase (str b)))))
+      (xa-mod-lex-add-bnds (cdr bnds) (xa-avl-put nm t set)))))
+
+;; Tests whether a `let` binding list consists strictly of 2-element `(lhs rhs)` pairs before module rewriting.
+(def xa-mod-bnds-pair-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    (t
+     (let ((b (car xs)))
+       (if (and (pairp b) (pairp (cdr b)) (null (cdr (cdr b))))
+         (xa-mod-bnds-pair-list-p (cdr xs))
+         nil)))))
+
+;; Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+(def xa-mod-proper-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    (t (xa-mod-proper-list-p (cdr xs)))))
+
+;; Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+(def xa-mod-all-proper-pairs-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    ((and (pairp (car xs)) (xa-mod-proper-list-p (cdr (car xs))))
+     (xa-mod-all-proper-pairs-p (cdr xs)))
+    (t nil)))
+
+;;; Module macro hygiene. A module macro's quasiquote TEMPLATE that can reach the macro's result is code that will
+;;; run at the use site, so its free evaluated names are qualified to the defining module's own bindings
+;;; (module-local defs, unqualified imports, alias-qualified names), exactly as ordinary module code is. The
+;;; template is walked as code with proper per-scope binder tracking (lambda/let/let*/bind/mv-let/match/def
+;;; parameters), `case` keys, quoted data, nested quasiquotes, struct/data forms and shapes the walker does not
+;;; understand are left unrewritten (only their unquote holes are processed). Default: a quasiquote of a module
+;;; macro (or of a module helper function whose value flows into a macro result) IS a template; it is left alone only
+;;; when the analysis (xa-mfl-*) proves its value is consumed as data (comparisons, predicates, lookups keyed by quoted
+;;; probes, string builders, conditions). Quoted SYMBOL literals in flowing positions ((list 'f1 a), ,(quote f1)) are
+;;; qualified the same way; quoted lists, symbols computed with sym/str and arguments are never touched.
+
+;;; ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
+;;; whose result reaches a macro result) can become part of an expansion ----
+;; fl is t when the value of the expression may reach the macro result (the default for anything the analysis does
+;; not positively know to be consumed as data). The only constructs that stop the flow are listed in
+;; xa-mfl-consume-p (comparisons, predicates, arithmetic, string builders), conditions of if/cond, case keys and
+;; the key/probe arguments of lookups (assoc/member/map-get/get). acc collects the nodes (pairs) that are
+;; templates and, as strings, the names of variables and functions that were seen in a flowing position (fv, the
+;; set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
+;; Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
+;; macro-template flow.
+(def xa-mfl-consume-p (hn)
+  (or (equal hn "equal") (equal hn "eq") (equal hn "null") (equal hn "not") (equal hn "pairp") (equal hn "symbolp")
+      (equal hn "numberp") (equal hn "stringp") (equal hn "atom") (equal hn "length") (equal hn "len")
+      (equal hn "has") (equal hn "map-has") (equal hn "str") (equal hn "cat") (equal hn "format-sexp")
+      (equal hn "error") (equal hn "=") (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+      (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")
+      (equal hn "fx=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=")
+      (equal hn "fx+") (equal hn "fx-")))
+
+;; results are (parts of) their arguments: the arguments flow when the call's value does
+(def xa-mfl-derive-p (hn)
+  (or (equal hn "car") (equal hn "cdr") (equal hn "cadr") (equal hn "cddr") (equal hn "caar") (equal hn "nth")
+      (equal hn "first") (equal hn "second") (equal hn "third") (equal hn "rest") (equal hn "last")))
+
+;; Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
+(def xa-mfl-lookup-p (hn)
+  (or (equal hn "assoc") (equal hn "member") (equal hn "map-get") (equal hn "get")))
+
+;; Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
+(def xa-mfl-memq (x xs)
+  (cond
+    ((null xs) nil)
+    ((eq x (car xs)) t)
+    (t (xa-mfl-memq x (cdr xs)))))
+
+;; Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
+(def xa-mfl-name-in-p (v fv)
+  (and (symbolp v) (not (null v)) (not (null (xa-sb-has-p (string-downcase (str v)) fv)))))
+
+;; Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
+(def xa-mfl-names-in-p (vs fv)
+  (cond
+    ((null (pairp vs)) nil)
+    ((xa-mfl-name-in-p (car vs) fv) t)
+    (t (xa-mfl-names-in-p (cdr vs) fv))))
+
+;; Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
+(def xa-mfl-quote-form-p (x)
+  (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "quote") (pairp (cdr x))))
+
+;; Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
+(def xa-mfl-definer-quote-p (x)
+  (and (xa-mfl-quote-form-p x) (symbolp (nth 1 x))
+       (let ((s (string-downcase (str (nth 1 x)))))
+         (or (equal s "def") (equal s "defun") (equal s "def-") (equal s "defun-local") (equal s "defmacro")))))
+
+;; Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
+(def xa-mfl-sub (e fl fv acc)
+  (xa-mfl-expr e fl fv acc))
+
+;; Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
+(def xa-mfl-list (xs fl fv acc)
+  (if (pairp xs)
+    (xa-mfl-list (cdr xs) fl fv (xa-mfl-sub (car xs) fl fv acc))
+    acc))
+
+;; lookup arguments: quoted probes are only compared, the other arguments (the table) flow with the call
+;; a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
+;; plain probe, so it is not a template and the helpers building it keep their run-time values
+;; Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
+(def xa-mfl-call-form-p (x)
+  (and (pairp x) (symbolp (car x)) (not (xa-mfl-quote-form-p x))))
+
+;; Checks whether any argument to a lookup call is a quoted probe literal.
+(def xa-mfl-any-quote-p (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((xa-mfl-quote-form-p (car xs)) t)
+    (t (xa-mfl-any-quote-p (cdr xs)))))
+
+;; Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
+;; probed by quotes.
+(def xa-mfl-lookup-args-in (xs fl qp fv acc)
+  (if (pairp xs)
+    (xa-mfl-lookup-args-in (cdr xs) fl qp fv
+      (xa-mfl-sub (car xs) (and fl (not (xa-mfl-quote-form-p (car xs))) (not (and qp (xa-mfl-call-form-p (car xs))))) fv acc))
+    acc))
+
+;; Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
+(def xa-mfl-lookup-args (xs fl fv acc)
+  (xa-mfl-lookup-args-in xs fl (xa-mfl-any-quote-p xs) fv acc))
+
+;; (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+(def xa-mfl-list-args (xs fv acc)
+  (if (and (pairp xs) (xa-mfl-definer-quote-p (car xs)) (pairp (cdr xs)))
+    (xa-mfl-list (cdr (cdr xs)) t fv
+      (xa-mfl-sub (nth 1 xs) (not (xa-mfl-quote-form-p (nth 1 xs))) fv acc))
+    (xa-mfl-list xs t fv acc)))
+
+;; Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
+;; quoted `',x` data).
+(def xa-mfl-qq-loop (stk fl fv acc)
+  (if (null stk)
+    acc
+    (let* ((top (car stk))
+           (q (car top))
+           (depth (cdr top))
+           (rem (cdr stk)))
+      (if (null (pairp q))
+        (xa-mfl-qq-loop rem fl fv acc)
+        (let ((hd (car q))
+              (tl (cdr q)))
+          (cond
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+             (xa-mfl-qq-loop (xa-chk-push-qq-list tl depth rem) fl fv acc))
+            ((and (symbolp hd)
+                  (or (equal (string-downcase (str hd)) "unquote")
+                      (equal (string-downcase (str hd)) "unquote-splicing"))
+                  (pairp tl) (null (cdr tl)))
+             (if (equal depth 0)
+               (xa-mfl-qq-loop rem fl fv (xa-mfl-sub (car tl) fl fv acc))
+               (xa-mfl-qq-loop (cons (cons (car tl) (- depth 1)) rem) fl fv acc)))
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+             (xa-mfl-qq-loop (cons (cons (car tl) (+ depth 1)) rem) fl fv acc))
+            ;; ',x : the hole's value sits under a quote in the expansion, so it is data
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "quote") (equal depth 0)
+                  (pairp tl) (null (cdr tl)) (xa-mtp-hole-p (car tl)))
+             (xa-mfl-qq-loop rem fl fv (xa-mfl-sub (nth 1 (car tl)) nil fv acc)))
+            (t (xa-mfl-qq-loop (cons (cons hd depth) (cons (cons tl depth) rem)) fl fv acc))))))))
+
+;; Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
+(def xa-mfl-clauses (cls fl fv acc)
+  (if (null (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (xa-mfl-clauses (cdr cls) fl fv
+        (cond
+          ((null (pairp cl)) acc)
+          ((null (pairp (cdr cl))) (xa-mfl-sub (car cl) fl fv acc))
+          (t (xa-mfl-list (cdr cl) fl fv (xa-mfl-sub (car cl) nil fv acc))))))))
+
+;; Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
+(def xa-mfl-body-clauses (cls fl fv acc)
+  (if (null (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (xa-mfl-body-clauses (cdr cls) fl fv
+        (if (pairp cl) (xa-mfl-list (cdr cl) fl fv acc) acc)))))
+
+;; Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
+(def xa-mfl-let-bnds (bnds fv acc)
+  (if (null (pairp bnds))
+    acc
+    (let ((b (car bnds)))
+      (xa-mfl-let-bnds (cdr bnds) fv
+        (if (and (pairp b) (pairp (cdr b)))
+          (xa-mfl-sub (nth 1 b)
+            (xa-mfl-name-in-p (if (pairp (car b)) (car (car b)) (car b)) fv)
+            fv acc)
+          acc)))))
+
+;; Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
+;; `list`, and general calls.
+(def xa-mfl-call (e hd hn tl fl fv acc)
+  (let ((acc1 (if (and fl (not (null hd))) (cons e (cons hn acc)) acc)))
+    (cond
+      ((xa-mfl-consume-p hn) (xa-mfl-list tl nil fv acc1))
+      ((xa-mfl-derive-p hn) (xa-mfl-list tl fl fv acc1))
+      ((xa-mfl-lookup-p hn) (xa-mfl-lookup-args tl fl fv acc1))
+      ((or (equal hn "map-get-or") (equal hn "get-or"))
+       (if (and (pairp tl) (pairp (cdr tl)))
+         (let ((acc2 (xa-mfl-lookup-args (list (car tl) (nth 1 tl)) fl fv acc1)))
+           (xa-mfl-list (cdr (cdr tl)) fl fv acc2))
+         (xa-mfl-list tl fl fv acc1)))
+      ((equal hn "list") (xa-mfl-list-args tl fv acc1))
+      (t (xa-mfl-list tl t fv acc1)))))
+
+;; Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
+;; variable/helper names.
+(def xa-mfl-expr (e fl fv acc)
+  (cond
+    ((symbolp e)
+     (if (and fl (not (null e))) (cons (string-downcase (str e)) acc) acc))
+    ((null (pairp e)) acc)
+    (t
+     (let ((hd (car e))
+           (tl (cdr e)))
+       (if (null (symbolp hd))
+         (xa-mfl-list e t fv acc)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((equal hn "__xa_vec_lit") acc)
+             ((equal hn "quote")
+              (if (and fl (pairp tl) (symbolp (car tl)) (not (null (car tl)))) (cons e acc) acc))
+             ((equal hn "quasiquote")
+              (if (and (pairp tl) (null (cdr tl)))
+                (xa-mfl-qq-loop (list (cons (car tl) 0)) fl fv (if fl (cons e acc) acc))
+                acc))
+             ((equal hn "if")
+              (if (pairp tl)
+                (xa-mfl-list (cdr tl) fl fv (xa-mfl-sub (car tl) nil fv acc))
+                acc))
+             ((equal hn "cond") (xa-mfl-clauses tl fl fv acc))
+             ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+              (if (pairp tl)
+                (xa-mfl-list (cdr tl) fl fv (xa-mfl-let-bnds (car tl) fv acc))
+                acc))
+             ((or (equal hn "bind") (equal hn "mv-let"))
+              (if (and (pairp tl) (pairp (cdr tl)))
+                (xa-mfl-list (cdr (cdr tl)) fl fv
+                  (xa-mfl-sub (nth 1 tl) (xa-mfl-names-in-p (car tl) fv) fv acc))
+                acc))
+             ((equal hn "lambda")
+              (if (pairp tl) (xa-mfl-list (cdr tl) fl fv acc) acc))
+             ((equal hn "case")
+              (if (pairp tl)
+                (xa-mfl-body-clauses (cdr tl) fl fv (xa-mfl-sub (car tl) nil fv acc))
+                acc))
+             ((equal hn "match")
+              (if (pairp tl)
+                (xa-mfl-body-clauses (cdr tl) fl fv (xa-mfl-sub (car tl) t fv acc))
+                acc))
+             ((equal hn "recv-match") (xa-mfl-body-clauses tl fl fv acc))
+             ((or (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
+                  (equal hn "catch-return") (equal hn "return-val") (equal hn "with-arena")
+                  (equal hn "future") (equal hn "->>"))
+              (xa-mfl-list tl fl fv acc))
+             (t (xa-mfl-call e hd hn tl fl fv acc)))))))))
+
+;; Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
+(def xa-mfl-body-loop (xs fv acc)
+  (cond
+    ((null (pairp xs)) acc)
+    ((null (pairp (cdr xs))) (xa-mfl-sub (car xs) t fv acc))
+    (t (xa-mfl-body-loop (cdr xs) fv (xa-mfl-sub (car xs) nil fv acc)))))
+
+;; the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
+;; helper functions only when some flowing position names them (name in fv)
+(def xa-mfl-specs (forms acc)
+  (if (null (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (xa-mfl-specs (cdr forms)
+        (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (pairp (cdr (cdr f))))
+          (let ((hn (string-downcase (str (car f)))))
+            (cond
+              ((and (equal hn "defmacro") (symbolp (nth 1 f))) (cons (list t "" (cdr (cdr (cdr f)))) acc))
+              ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                    (not (null (xa-def-hdr-name (nth 1 f)))))
+               (cons (list nil (string-downcase (str (xa-def-hdr-name (nth 1 f)))) (nth 4 (xa-split-defun-sig (cdr (cdr (cdr f)))))) acc))
+              (t acc)))
+          acc)))))
+
+;; Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
+(def xa-mfl-has-macro-p (specs)
+  (cond
+    ((null specs) nil)
+    ((car (car specs)) t)
+    (t (xa-mfl-has-macro-p (cdr specs)))))
+
+;; Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
+(def xa-mfl-pass (specs fv acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xa-mfl-pass (cdr specs) fv
+        (if (or (nth 0 sp) (not (null (xa-sb-has-p (nth 1 sp) fv))))
+          (xa-mfl-body-loop (nth 2 sp) fv acc)
+          acc)))))
+
+;; Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
+(def xa-mfl-grow (acc fv)
+  (cond
+    ((null acc) fv)
+    ((and (stringp (car acc)) (null (xa-sb-has-p (car acc) fv)))
+     (xa-mfl-grow (cdr acc) (xa-avl-put (car acc) t fv)))
+    (t (xa-mfl-grow (cdr acc) fv))))
+
+;; Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
+(def xa-mfl-nodes (acc out)
+  (cond
+    ((null acc) out)
+    ((pairp (car acc)) (xa-mfl-nodes (cdr acc) (cons (car acc) out)))
+    (t (xa-mfl-nodes (cdr acc) out))))
+
+;; Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
+(def xa-mfl-fix (specs fv)
+  (let* ((acc (xa-mfl-pass specs fv nil))
+         (nf (xa-mfl-grow acc fv)))
+    (if (eq nf fv)
+      (cons fv (xa-mfl-nodes acc nil))
+      (xa-mfl-fix specs nf))))
+
+;; (flowing-names . template-nodes) of a module body (list of forms)
+(def xa-mfl-module (forms)
+  (let ((specs (xa-mfl-specs forms nil)))
+    (if (xa-mfl-has-macro-p specs)
+      (xa-mfl-fix specs nil)
+      (cons nil nil))))
+
+;;; ---- scope-aware template walker ----
+;; Recognizes 1-argument `unquote` or `unquote-splicing` template holes inside a quasiquote.
+(def xa-mtp-hole-p (x)
+  (and (pairp x) (symbolp (car x)) (pairp (cdr x)) (null (cdr (cdr x)))
+       (let ((hn (string-downcase (str (car x)))))
+         (or (equal hn "unquote") (equal hn "unquote-splicing")))))
+
+;; Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
+(def xa-mtp-hole (x mlex env)
+  (list (car x) (xa-mod-rw-expr (nth 1 x) mlex env)))
+
+;; template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+(def xa-mtp-opaque (f mlex env)
+  (xa-mod-rw-qq-eval f 0 mlex env nil))
+
+;; Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
+;; symbols untouched.
+(def xa-mtp-sym (s sc env)
+  (let* ((nm (string-downcase (str s)))
+         (sl (xa-mod-last-slash nm 0 -1)))
+    (if (and (>= sl 0)
+             (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
+      s
+      (xa-mod-rw-sym s sc nil env))))
+
+;; Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
+(def xa-mtp-bind (x sc)
+  (let ((s (if (and (pairp x) (null (xa-mtp-hole-p x))) (car x) x)))
+    (if (and (symbolp s) (not (null s)) (not (equal (string-downcase (str s)) "&rest")))
+      (xa-avl-put (string-downcase (str s)) t sc)
+      sc)))
+
+;; Reverses accumulated prefix elements onto a dotted or unquoted tail during template list rewriting.
+(def xa-mtp-rev-onto (acc tail)
+  (if (null acc) tail (xa-mtp-rev-onto (cdr acc) (cons (car acc) tail))))
+
+;; Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
+(def xa-mtp-sub (f sc mlex env tpset)
+  (xa-mtp-expr-tp f sc mlex env tpset))
+
+;; Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
+(def xa-mtp-list-loop (xs sc mlex env tpset acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-mtp-rev-onto acc xs))
+    ((xa-mtp-hole-p xs) (xa-mtp-rev-onto acc (xa-mtp-hole xs mlex env)))
+    (t (xa-mtp-list-loop (cdr xs) sc mlex env tpset (cons (xa-mtp-sub (car xs) sc mlex env tpset) acc)))))
+
+;; Entry point rewriting all elements of a code list inside a macro quasiquote template.
+(def xa-mtp-list (xs sc mlex env tpset)
+  (xa-mtp-list-loop xs sc mlex env tpset nil))
+
+;; names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
+;; typed pairs (name type [default]) and unquote holes
+(def xa-mtp-params-ok (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    ((xa-mtp-hole-p ps) t)
+    (t
+     (let ((p (car ps)))
+       (if (or (symbolp p)
+               (xa-mtp-hole-p p)
+               (and (pairp p) (or (symbolp (car p)) (xa-mtp-hole-p (car p))) (pairp (cdr p)) (xa-proper-list-p p) (<= (xa-list-len p) 3)))
+         (xa-mtp-params-ok (cdr ps))
+         nil)))))
+
+;; Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
+;; parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+(def xa-mtp-type-sym (s tpset env)
+  (let ((raw (str s)))
+    (if (and (> (len raw) 0) (equal (at raw 0) 33))
+      s
+      (let* ((nm (string-downcase raw))
+             (sl (xa-mod-last-slash nm 0 -1)))
+        (if (and (>= sl 0)
+                 (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
+          s
+          (xa-mod-rw-sym s tpset t env))))))
+
+;; Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
+;; through `xa-mtp-hole` in the macro's lexical environment.
+(def xa-mtp-type-eval (texpr tpset mlex env kstk)
+  (cond
+    ((xa-mtp-hole-p texpr)
+     (xa-mtp-type-cont (xa-mtp-hole texpr mlex env) tpset mlex env kstk))
+    ((and (symbolp texpr) (not (null texpr)))
+     (xa-mtp-type-cont (xa-mtp-type-sym texpr tpset env) tpset mlex env kstk))
+    ((pairp texpr)
+     (xa-mtp-type-eval (car texpr) tpset mlex env (cons (list 0 nil (cdr texpr)) kstk)))
+    (t (xa-mtp-type-cont texpr tpset mlex env kstk))))
+
+;; Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
+(def xa-mtp-type-cont (val tpset mlex env kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (ndone (cons val (nth 1 fr)))
+           (todo (nth 2 fr)))
+      (cond
+        ((null todo)
+         (xa-mtp-type-cont (reverse ndone) tpset mlex env rem))
+        ((xa-mtp-hole-p todo)
+         (xa-mtp-type-cont (xa-mtp-rev-onto ndone (xa-mtp-hole todo mlex env)) tpset mlex env rem))
+        ((null (pairp todo))
+         (xa-mtp-type-cont (xa-mtp-rev-onto ndone todo) tpset mlex env rem))
+        (t
+         (xa-mtp-type-eval (car todo) tpset mlex env (cons (list 0 ndone (cdr todo)) rem)))))))
+
+;; Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
+;; environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+(def xa-mtp-type (texpr tpset mlex env)
+  (xa-mtp-type-eval texpr tpset mlex env nil))
+
+;; Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+(def xa-mtp-params-scope (ps sc)
+  (if (or (null (pairp ps)) (xa-mtp-hole-p ps))
+    sc
+    (xa-mtp-params-scope (cdr ps) (xa-mtp-bind (car ps) sc))))
+
+;; Rewrites parameter type annotations and refinements using the full parameter scope for predicates.
+(def xa-mtp-params-loop (ps sc mlex env tpset acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((null (pairp ps)) (xa-mtp-rev-onto acc ps))
+    ((xa-mtp-hole-p ps) (xa-mtp-rev-onto acc (xa-mtp-hole ps mlex env)))
+    (t
+     (let ((p (car ps)))
+       (xa-mtp-params-loop (cdr ps) sc mlex env tpset
+         (cons
+           (cond
+             ((xa-mtp-hole-p p) (xa-mtp-hole p mlex env))
+             ((pairp p)
+              (let ((pn (if (xa-mtp-hole-p (car p)) (xa-mtp-hole (car p) mlex env) (car p))))
+                (if (pairp (cdr (cdr p)))
+                  (list pn (xa-mtp-rtype (nth 1 p) tpset mlex env sc) (xa-mtp-sub (nth 2 p) sc mlex env tpset))
+                  (list pn (xa-mtp-rtype (nth 1 p) tpset mlex env sc)))))
+             (t p))
+           acc))))))
+
+;; Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+(def xa-mtp-params (ps sc mlex env tpset)
+  (let ((psc (xa-mtp-params-scope ps sc)))
+    (cons (xa-mtp-params-loop ps psc mlex env tpset nil) psc)))
+
+;; Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
+;; opaque on exotic shapes.
+(def xa-mtp-lambda (f sc mlex env tpset)
+  (if (and (pairp (cdr f)) (xa-mtp-params-ok (nth 1 f)))
+    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset))
+           (rest (cdr (cdr f))))
+      (if (xa-defun-has-ret-p rest)
+        (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-ret (nth 1 rest) (cdr pr) mlex env tpset)
+                                                  (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
+        (cons (car f) (cons (car pr) (xa-mtp-list rest (cdr pr) mlex env tpset)))))
+    (xa-mtp-opaque f mlex env)))
+
+;; Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
+;; and whose type parameters are plain symbols.
+(def xa-mtp-def-hdr-ok (hdr)
+  (cond
+    ((symbolp hdr) (not (null hdr)))
+    ((xa-mtp-hole-p hdr) t)
+    ((and (pairp hdr) (xa-proper-list-p hdr) (pairp (cdr hdr))
+          (or (and (symbolp (car hdr)) (not (null (car hdr)))) (xa-mtp-hole-p (car hdr))))
+     (xa-mtp-syms-p (cdr hdr)))
+    (t nil)))
+
+;; Tests that every element of a proper list is a non-nil symbol (template generic type parameters).
+(def xa-mtp-syms-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (symbolp (car xs)) (not (null (car xs)))) (xa-mtp-syms-p (cdr xs)))
+    (t nil)))
+
+;; Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
+;; quoted data and unquote holes.
+(def xa-mtp-mentions-result-p (stk)
+  (if (null stk)
+    nil
+    (let* ((expr (car stk))
+           (rem (cdr stk)))
+      (cond
+        ((xa-mtp-hole-p expr) (xa-mtp-mentions-result-p rem))
+        ((symbolp expr)
+         (if (equal (string-downcase (str expr)) "result")
+           t
+           (xa-mtp-mentions-result-p rem)))
+        ((pairp expr)
+         (let ((hd (car expr)))
+           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
+             (xa-mtp-mentions-result-p rem)
+             (xa-mtp-mentions-result-p (cons (car expr) (cons (cdr expr) rem))))))
+        (t (xa-mtp-mentions-result-p rem))))))
+
+;; Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
+;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
+;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so a predicate-shaped `P` (a call form, a hole
+;; or `result` unless a 0-arity type of that name hides it, `xa-ref-ret-pred-form-p`) makes it a refinement; tested
+;; after the hole arm, an unquoted `P` left the module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`,
+;; a call-form `P` is a refinement unless it reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it:
+;; `-> (,ty (pos-p x))` qualifies `m/pos-p`, while `(Box Result)`, `(i64 result ...)` or a record field item stay types
+;; even though they mention `result`. A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate,
+;; `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
+;; (`xa-mod-ret-result-p`). Nor is a container whose element types reach a spec (`xa-mod-ctr-spec-p`), even when the spec
+;; reads `result`: as a predicate, `-> (vec (i64 p (> p (len result))))` had its binder `p` qualified like a helper.
+(def xa-mtp-ret-refined-p (rawret env tpset)
+  (let* ((t0 (car rawret))
+         (p0 (nth 1 rawret))
+         (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
+         (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
+    (cond
+      ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 (xa-mod-result-tn env) tpset))
+      ((xa-mod-ret-result-p t0 p0 env tpset) t)
+      ((xa-mtp-hole-p p0) nil)
+      ((null (pairp p0)) nil)
+      ((xa-mtp-hole-p t0)
+       (or (xa-ret-pred-head-ctx-p p0 (list 'env env)) (null (xa-mtp-type-call-p p0 env tpset))))
+      ((symbolp t0)
+       (let ((ts (string-downcase (str t0))))
+         (cond
+           ((xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record") nil)
+           ((and (equal (xa-mod-type-arity t0 env) 1) (null ment-res)) nil)
+           ((and (or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
+                 (null ment-res)
+                 (null (xa-ret-pred-head-ctx-p p0 (list 'env env))))
+            nil)
+           ((xa-mod-ctr-spec-p rawret tpset env) nil)
+           (t t))))
+      (t t))))
+
+;; True when the call form `p0` behind a hole return head `(,ty p0)` reads as a type argument, so `(,ty p0)` is the
+;; type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
+;; union of types), a builtin or `!` unique type name, `record`, a keyword (a `(:k T)` field item of `,ty` = `record`),
+;; a quoted singleton, a type parameter, or a type the module sees.
+(def xa-mtp-type-call-p (p0 env tpset)
+  (let ((h (car p0)))
+    (or (null (symbolp h)) (null h)
+      (xa-ret-pred-head-sym-p h)
+      (xa-sym-bang-p h)
+      (xa-prim-type-name-p (string-downcase (str h)))
+      (xa-str-in (string-downcase (str h)) "quote" "opt" "record")
+      (not (null (xa-rec-kw-name h)))
+      (not (null (xa-sb-has-p (string-downcase (str h)) tpset)))
+      (not (null (xa-mod-type-arity h env))))))
+
+;; Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
+;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
+;; heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
+;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
+;; does every type after a hole head, `(,ty T ...)` (`xa-mtp-rtype`), which `,ty` may make the `(? T)`, `(values T ...)`
+;; or `(record ...)` wrapper a spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
+(def xa-mtp-ret (rawret sc mlex env tpset)
+  (let ((two (and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))))
+        (rsc (xa-avl-put "result" t sc)))
+    (cond
+      ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
+      ((and two (xa-mtp-ret-refined-p rawret env tpset))
+       (list (xa-mtp-rtype (car rawret) tpset mlex env rsc) (xa-mtp-expr-tp (nth 1 rawret) rsc mlex env tpset)))
+      (t (xa-mtp-rtype rawret tpset mlex env rsc)))))
+
+;; Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
+;; only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+(def xa-mtp-contracts-body (xs sc mlex env tpset acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-mtp-rev-onto acc xs))
+    ((xa-mtp-hole-p xs) (xa-mtp-rev-onto acc (xa-mtp-hole xs mlex env)))
+    (t
+     (let ((f (car xs)))
+       (cond
+         ((xa-mtp-hole-p f)
+          (xa-mtp-contracts-body (cdr xs) sc mlex env tpset (cons (xa-mtp-hole f mlex env) acc)))
+         ((and (not (null (cdr xs))) (pairp f) (symbolp (car f)))
+          (let ((hn (string-downcase (str (car f)))))
+            (cond
+              ((equal hn "ensures")
+               (xa-mtp-contracts-body (cdr xs) sc mlex env tpset
+                 (cons (cons (car f) (xa-mtp-list (cdr f) (xa-avl-put "result" t sc) mlex env tpset)) acc)))
+              ((or (equal hn "requires") (equal hn "decreases"))
+               (xa-mtp-contracts-body (cdr xs) sc mlex env tpset
+                 (cons (cons (car f) (xa-mtp-list (cdr f) sc mlex env tpset)) acc)))
+              (t (xa-mtp-list-loop xs sc mlex env tpset acc)))))
+         (t (xa-mtp-list-loop xs sc mlex env tpset acc)))))))
+
+;; (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
+;; header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
+;; body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+(def xa-mtp-def (f sc mlex env tpset)
+  (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
+         (shape-ok (and (pairp (cdr f)) (pairp (cdr (cdr f)))
+                        (xa-mtp-def-hdr-ok hdr)
+                        (or (symbolp hdr) (xa-mtp-hole-p hdr) (null (equal (string-downcase (str (car f))) "defmacro")))
+                        (xa-mtp-params-ok (nth 2 f))))
+         (isdm (equal (string-downcase (str (car f))) "defmacro"))
+         (sig (cond
+                ((null shape-ok) nil)
+                (isdm (list nil nil nil nil (cdr (cdr (cdr f)))))
+                (t (xa-split-defun-sig (cdr (cdr (cdr f))))))))
+    (if shape-ok
+      (let* ((genp (and (pairp hdr) (null (xa-mtp-hole-p hdr))))
+             (tpset1 (if genp (xa-str-list-to-avl (xa-mtp-tparam-names (cdr hdr) nil) tpset) tpset))
+             (pr (xa-mtp-params (nth 2 f) sc mlex env tpset1))
+             (bsc (cdr pr))
+             (nhdr (cond
+                     ((xa-mtp-hole-p hdr) (xa-mtp-hole hdr mlex env))
+                     ((and genp (xa-mtp-hole-p (car hdr))) (cons (xa-mtp-hole (car hdr) mlex env) (cdr hdr)))
+                     (t hdr)))
+             (nret (if (nth 0 sig) (xa-mtp-ret (nth 1 sig) bsc mlex env tpset1) nil))
+             (nbody (if isdm
+                      (xa-mtp-list (nth 4 sig) bsc mlex env tpset1)
+                      (xa-mtp-contracts-body (nth 4 sig) bsc mlex env tpset1 nil)))
+             (withcap (if (nth 2 sig) (cons (xa-mtp-opaque (nth 3 sig) mlex env) nbody) nbody)))
+        (cons (car f) (cons nhdr (cons (car pr) (if (nth 0 sig) (cons '-> (cons nret withcap)) withcap)))))
+      (xa-mtp-opaque f mlex env))))
+
+;; Lowercase names of a template def's generic type parameter symbols.
+(def xa-mtp-tparam-names (tps acc)
+  (if (null tps)
+    (reverse acc)
+    (xa-mtp-tparam-names (cdr tps) (cons (string-downcase (str (car tps))) acc))))
+
+;; Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
+;; scope-aware rewriting.
+(def xa-mtp-bnds-ok (bnds)
+  (cond
+    ((null bnds) t)
+    ((null (pairp bnds)) nil)
+    (t
+     (let ((b (car bnds)))
+       (if (or (and (symbolp b) (not (null b)))
+               (xa-mtp-hole-p b)
+               (and (pairp b) (xa-proper-list-p b) (pairp (cdr b)) (null (cdr (cdr b)))
+                    (or (symbolp (car b)) (xa-mtp-hole-p (car b))
+                        (and (pairp (car b)) (or (symbolp (car (car b))) (xa-mtp-hole-p (car (car b)))) (pairp (cdr (car b)))
+                             (null (cdr (cdr (car b))))))))
+         (xa-mtp-bnds-ok (cdr bnds))
+         nil)))))
+
+;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+;; sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+(def xa-mtp-bnds-loop (bnds sc isstar nsc mlex env tpset acc)
+  (cond
+    ((null (pairp bnds)) (cons (reverse acc) nsc))
+    (t
+     (let ((b (car bnds)))
+       (cond
+         ((xa-mtp-hole-p b)
+          (xa-mtp-bnds-loop (cdr bnds) sc isstar nsc mlex env tpset (cons (xa-mtp-hole b mlex env) acc)))
+         ((pairp b)
+          (let* ((lhs (car b))
+                 (init (xa-mtp-sub (nth 1 b) (if isstar nsc sc) mlex env tpset))
+                 (nlhs (cond
+                         ((xa-mtp-hole-p lhs) (xa-mtp-hole lhs mlex env))
+                         ((pairp lhs)
+                          (list (if (xa-mtp-hole-p (car lhs)) (xa-mtp-hole (car lhs) mlex env) (car lhs))
+                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (xa-mtp-bind lhs (if isstar nsc sc)))))
+                         (t lhs))))
+            (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind lhs nsc) mlex env tpset (cons (list nlhs init) acc))))
+         (t (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind b nsc) mlex env tpset (cons b acc))))))))
+
+;; Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
+;; opaque on exotic shapes.
+(def xa-mtp-let (f sc mlex env tpset)
+  (let ((bnds (nth 1 f)))
+    (cond
+      ((null (pairp (cdr f))) (xa-mtp-opaque f mlex env))
+      ((xa-mtp-hole-p bnds)
+       (cons (car f) (cons (xa-mtp-hole bnds mlex env) (xa-mtp-list (cdr (cdr f)) sc mlex env tpset))))
+      ((xa-mtp-bnds-ok bnds)
+       (let* ((isstar (equal (string-downcase (str (car f))) "let*"))
+              (br (xa-mtp-bnds-loop bnds sc isstar sc mlex env tpset nil)))
+         (cons (car f) (cons (car br) (xa-mtp-list (cdr (cdr f)) (cdr br) mlex env tpset)))))
+      (t (xa-mtp-opaque f mlex env)))))
+
+;; Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
+(def xa-mtp-bind-form (f sc mlex env tpset)
+  (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (xa-mtp-params-ok (nth 1 f)))
+    (let ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset)))
+      (cons (car f)
+        (cons (car pr)
+          (cons (xa-mtp-sub (nth 2 f) sc mlex env tpset)
+            (xa-mtp-list (cdr (cdr (cdr f))) (cdr pr) mlex env tpset)))))
+    (xa-mtp-opaque f mlex env)))
+
+;; Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
+(def xa-mtp-cond-cls (cls sc mlex env tpset acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-mtp-rev-onto acc cls))
+    ((xa-mtp-hole-p cls) (xa-mtp-rev-onto acc (xa-mtp-hole cls mlex env)))
+    (t
+     (let ((cl (car cls)))
+       (xa-mtp-cond-cls (cdr cls) sc mlex env tpset
+         (cons (if (xa-mtp-hole-p cl) (xa-mtp-hole cl mlex env) (xa-mtp-list cl sc mlex env tpset)) acc))))))
+
+;; Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
+(def xa-mtp-case-cls (cls sc mlex env tpset acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-mtp-rev-onto acc cls))
+    ((xa-mtp-hole-p cls) (xa-mtp-rev-onto acc (xa-mtp-hole cls mlex env)))
+    (t
+     (let ((cl (car cls)))
+       (xa-mtp-case-cls (cdr cls) sc mlex env tpset
+         (cons (cond
+                 ((xa-mtp-hole-p cl) (xa-mtp-hole cl mlex env))
+                 ((pairp cl)
+                  (cons (xa-mtp-opaque (car cl) mlex env) (xa-mtp-list (cdr cl) sc mlex env tpset)))
+                 (t cl))
+               acc))))))
+
+;; Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
+(def xa-mtp-pat-has-hole (stk)
+  (cond
+    ((null stk) nil)
+    ((xa-mtp-hole-p (car stk)) t)
+    ((pairp (car stk)) (xa-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    (t (xa-mtp-pat-has-hole (cdr stk)))))
+
+;; variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
+(def xa-mtp-pat-syms (stk sc)
+  (cond
+    ((null stk) sc)
+    ((symbolp (car stk))
+     (let ((s (string-downcase (str (car stk)))))
+       (if (or (null (car stk)) (equal s "_") (equal s "t"))
+         (xa-mtp-pat-syms (cdr stk) sc)
+         (xa-mtp-pat-syms (cdr stk) (xa-avl-put s t sc)))))
+    ((pairp (car stk))
+     (let ((p (car stk)))
+       (if (and (symbolp (car p)) (or (equal (string-downcase (str (car p))) "quote")
+                                      (equal (string-downcase (str (car p))) "__xa_vec_lit")))
+         (xa-mtp-pat-syms (cdr stk) sc)
+         (xa-mtp-pat-syms (cons (if (symbolp (car p)) (cdr p) (car p)) (cons (if (symbolp (car p)) nil (cdr p)) (cdr stk))) sc))))
+    (t (xa-mtp-pat-syms (cdr stk) sc))))
+
+;; Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
+(def xa-mtp-match-cls (cls isrecv sc mlex env tpset acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-mtp-rev-onto acc cls))
+    ((xa-mtp-hole-p cls) (xa-mtp-rev-onto acc (xa-mtp-hole cls mlex env)))
+    (t
+     (let ((cl (car cls)))
+       (xa-mtp-match-cls (cdr cls) isrecv sc mlex env tpset
+         (cons
+           (cond
+             ((xa-mtp-hole-p cl) (xa-mtp-hole cl mlex env))
+             ((null (pairp cl)) cl)
+             ((and isrecv (pairp (car cl)) (symbolp (car (car cl)))
+                   (equal (string-downcase (str (car (car cl)))) ":after")
+                   (pairp (cdr (car cl))))
+              (cons (list (car (car cl)) (xa-mtp-sub (nth 1 (car cl)) sc mlex env tpset))
+                (xa-mtp-list (cdr cl) sc mlex env tpset)))
+             ((xa-mtp-pat-has-hole (list (car cl)))
+              (cons (xa-mtp-opaque (car cl) mlex env)
+                (xa-mtp-list (cdr cl) (xa-mtp-pat-syms (list (car cl)) sc) mlex env tpset)))
+             (t
+              (let ((pr (xa-mod-pat-eval (car cl) nil env sc nil)))
+                (cons (car pr) (xa-mtp-list (cdr cl) (cdr pr) mlex env tpset)))))
+           acc))))))
+
+;; Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
+(def xa-mtp-call-head (s sc env)
+  (let ((r (xa-mtp-sym s sc env)))
+    (if (and (symbolp r) (eq r s) (not (null s)))
+      (let ((nm (string-downcase (str s))))
+        (if (and (null (xa-sb-has-p nm sc))
+                 (xa-mtp-shielded-bi-p nm))
+          (sym (cat "__xa_b_" nm))
+          r))
+      r)))
+
+;; Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
+;; type annotations and leaving binders, quotes, and decls intact.
+(def xa-mtp-expr-tp (f sc mlex env tpset)
+  (cond
+    ((null (pairp f))
+     (if (and (symbolp f) (not (null f)))
+       (xa-mtp-sym f sc env)
+       f))
+    ((xa-mtp-hole-p f) (xa-mtp-hole f mlex env))
+    ((null (xa-proper-list-p f)) (xa-mtp-opaque f mlex env))
+    ((null (symbolp (car f))) (xa-mtp-list f sc mlex env tpset))
+    (t
+     (let ((hn (string-downcase (str (car f)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "quasiquote")
+              (equal hn "unquote") (equal hn "unquote-splicing")
+              (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+              (equal hn "module") (equal hn "import") (equal hn "export"))
+          (xa-mtp-opaque f mlex env))
+         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xa-mtp-let f sc mlex env tpset))
+         ((equal hn "lambda") (xa-mtp-lambda f sc mlex env tpset))
+         ((or (equal hn "bind") (equal hn "mv-let")) (xa-mtp-bind-form f sc mlex env tpset))
+         ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
+          (xa-mtp-def f sc mlex env tpset))
+         ((equal hn "cond")
+          (cons (car f) (xa-mtp-cond-cls (cdr f) sc mlex env tpset nil)))
+         ((equal hn "case")
+          (if (pairp (cdr f))
+            (cons (car f)
+              (cons (xa-mtp-sub (nth 1 f) sc mlex env tpset)
+                (xa-mtp-case-cls (cdr (cdr f)) sc mlex env tpset nil)))
+            f))
+         ((equal hn "match")
+          (if (pairp (cdr f))
+            (cons (car f)
+              (cons (xa-mtp-sub (nth 1 f) sc mlex env tpset)
+                (xa-mtp-match-cls (cdr (cdr f)) nil sc mlex env tpset nil)))
+            f))
+         ((equal hn "recv-match")
+          (cons (car f) (xa-mtp-match-cls (cdr f) t sc mlex env tpset nil)))
+         ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
+              (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
+              (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
+          (cons (car f) (xa-mtp-list (cdr f) sc mlex env tpset)))
+         (t
+          (cons (xa-mtp-call-head (car f) sc env) (xa-mtp-list (cdr f) sc mlex env tpset))))))))
+
+;; Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
+(def xa-mtp-expr (f sc mlex env)
+  (xa-mtp-expr-tp f sc mlex env nil))
+
+;; names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+(def xa-mtp-def-names (stk sc)
+  (cond
+    ((null stk) sc)
+    ((null (pairp (car stk))) (xa-mtp-def-names (cdr stk) sc))
+    (t
+     (let* ((x (car stk))
+            (hd (car x))
+            (hn (if (symbolp hd) (string-downcase (str hd)) ""))
+            (sc2 (if (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+                              (equal hn "defmacro"))
+                          (pairp (cdr x)) (not (null (xa-def-hdr-name (nth 1 x)))))
+                   (xa-avl-put (string-downcase (str (xa-def-hdr-name (nth 1 x)))) t sc)
+                   sc)))
+       (xa-mtp-def-names (cons (car x) (cons (cdr x) (cdr stk))) sc2)))))
+
+;; Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
+;; stay use-site local.
+(def xa-mod-tpl-root (form mlex env)
+  (xa-mtp-expr form (xa-mtp-def-names (list form) nil) mlex env))
+
+;; Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
+;; inside vectors never hijack the tail spine.
+(def xa-mod-rw-qq-vec (xs depth lex env kstk)
+  (if (null (pairp xs))
+    (xa-mod-rw-qq-cont xs lex env kstk)
+    (xa-mod-rw-qq-eval (car xs) depth lex env (cons (list 3 (cdr xs) depth) kstk))))
+
+;; Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
+;; qualifies depth-0 unquotes.
+(def xa-mod-rw-qq-eval (form depth lex env kstk)
+  (if (null (pairp form))
+    (xa-mod-rw-qq-cont form lex env kstk)
+    (let* ((hd (car form))
+           (tl (cdr form)))
+      (cond
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+         (xa-mod-rw-qq-vec tl depth lex env (cons (list 1 hd) kstk)))
+        ((and (symbolp hd)
+              (or (equal (string-downcase (str hd)) "unquote")
+                  (equal (string-downcase (str hd)) "unquote-splicing"))
+              (pairp tl) (null (cdr tl)))
+         (if (equal depth 0)
+           (xa-mod-rw-qq-cont (list hd (xa-mod-rw-expr (car tl) lex env)) lex env kstk)
+           (xa-mod-rw-qq-eval (car tl) (- depth 1) lex env (cons (list 2 hd) kstk))))
+        ((and (symbolp hd)
+              (equal (string-downcase (str hd)) "quasiquote")
+              (pairp tl) (null (cdr tl)))
+         (xa-mod-rw-qq-eval (car tl) (+ depth 1) lex env (cons (list 2 hd) kstk)))
+        (t (xa-mod-rw-qq-eval hd depth lex env (cons (list 0 tl depth) kstk)))))))
+
+;; Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
+(def xa-mod-rw-qq-cont (val lex env kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0) (xa-mod-rw-qq-eval (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
+        ((equal kind 1) (xa-mod-rw-qq-cont (cons (nth 1 fr) val) lex env rem))
+        ((equal kind 3) (xa-mod-rw-qq-vec (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
+        (t (xa-mod-rw-qq-cont (list (nth 1 fr) val) lex env rem))))))
+
+;; macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
+;; macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+(def xa-mod-rw-csym (s lex env callp)
+  (let ((r (xa-mod-rw-sym s lex nil env)))
+    (if (and callp (not (null (nth 7 env))) (not (null (nth 0 env))) (symbolp s) (not (null s)) (not (null (nth 10 env))))
+      (let ((nm (string-downcase (str s))))
+        (if (and (null (xa-sb-has-p nm lex))
+                 (not (null (xa-sb-has-p nm (nth 10 env))))
+                 (equal (string-downcase (str r)) (cat (nth 0 env) (cat "/" nm))))
+          (sym (cat (nth 0 env) (cat "/__xa_mh_" nm)))
+          r))
+      r)))
+
+;; Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
+;; macro-time templates.
+(def xa-mod-rw-expr-eval (expr lex env kstk)
+  (cond
+    ((null (pairp expr))
+     (if (symbolp expr)
+       (xa-mod-rw-expr-cont (xa-mod-rw-csym expr lex env t) lex env kstk)
+       (xa-mod-rw-expr-cont expr lex env kstk)))
+    ((null (xa-mod-proper-list-p (cdr expr)))
+     (xa-mod-rw-expr-cont expr lex env kstk))
+    (t
+     (let* ((hd (car expr))
+            (args (cdr expr)))
+      (if (null (symbolp hd))
+        (xa-mod-rw-expr-list expr lex env kstk)
+        (let ((hn (string-downcase (str hd))))
+          (cond
+            ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
+             (xa-mod-rw-expr-cont (xa-mod-rw-bform hd hn args lex env) lex env kstk))
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+             (xa-mod-rw-expr-cont
+               (if (and (equal hn "quote") (not (null (nth 7 env))) (pairp args) (xa-mfl-memq expr (nth 8 env)))
+                 (list hd (xa-mtp-sym (car args) nil env))
+                 expr)
+               lex env kstk))
+            ((equal hn "quasiquote")
+             (if (and (pairp args) (null (cdr args)))
+               (xa-mod-rw-expr-cont
+                 (list hd
+                   (if (and (not (null (nth 7 env))) (xa-mfl-memq expr (nth 8 env)))
+                     (xa-mod-tpl-root (car args) lex env)
+                     (xa-mod-rw-qq-eval (car args) 0 lex env nil)))
+                 lex env kstk)
+               (error "Malformed quasiquote: expects 1 argument")))
+            ((equal hn "module")
+             (error "Module error: module must be at top level"))
+            ((equal hn "import")
+             (error "Module error: (import ...) is only allowed at top level or inside (module ...)"))
+            ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                  (pairp args)
+                  (xa-mod-bnds-pair-list-p (car args)))
+             (let* ((bnds (car args))
+                    (body (cdr args)))
+               (if (null bnds)
+                 (xa-mod-rw-expr-list body lex env (cons (list 1 (list hd nil)) kstk))
+                 (let* ((b0 (car bnds))
+                        (nlhs (xa-mod-rw-bnd-pair b0 lex nil env)))
+                   (xa-mod-rw-expr-eval (nth 1 b0) lex env (cons (list 2 hd nil (cdr bnds) body nlhs lex (equal hn "let*") lex) kstk))))))
+            ((and (or (equal hn "mv-let") (equal hn "bind"))
+                  (pairp args)
+                  (pairp (cdr args))
+                  (xa-mod-proper-list-p (car args)))
+             (let ((pr (xa-mod-rw-params (car args) lex env)))
+               (xa-mod-rw-expr-eval (nth 1 args) lex env (cons (list 3 hd (nth 0 pr) (cdr (cdr args)) (nth 1 pr)) kstk))))
+            ((and (equal hn "lambda")
+                  (pairp args)
+                  (xa-mod-proper-list-p (car args)))
+             (let* ((lh (xa-parse-lambda-hdr args))
+                    (pr (xa-mod-rw-params (nth 0 lh) lex env))
+                    (pfx (if (nth 2 lh)
+                           (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
+                           (list hd (nth 0 pr)))))
+               (xa-mod-rw-expr-list (nth 4 lh) (nth 1 pr) env (cons (list 1 pfx) kstk))))
+            ((and (equal hn "case")
+                  (pairp args)
+                  (xa-mod-all-proper-pairs-p (cdr args)))
+             (xa-mod-rw-expr-eval (car args) lex env (cons (list 4 hd (cdr args) lex) kstk)))
+            ((and (equal hn "cond")
+                  (xa-mod-all-proper-pairs-p args))
+             (xa-mod-rw-expr-cond args lex env kstk))
+            ((and (equal hn "match")
+                  (pairp args)
+                  (xa-mod-all-proper-pairs-p (cdr args)))
+             (xa-mod-rw-expr-eval (car args) lex env (cons (list 6 hd (cdr args) lex) kstk)))
+            ((and (equal hn "recv-match")
+                  (xa-mod-all-proper-pairs-p args))
+             (xa-mod-rw-expr-matchcls args t lex env (cons (list 1 (list hd)) kstk)))
+            ((or (equal hn "if")
+               (equal hn "and")
+               (equal hn "or")
+               (equal hn "progn")
+               (equal hn "__xa_while")
+               (equal hn "catch-return")
+               (equal hn "return-val")
+               (equal hn "values")
+               (equal hn "with-arena")
+               (equal hn "let")
+               (equal hn "let*")
+               (equal hn "par-let")
+               (equal hn "mv-let")
+               (equal hn "bind")
+               (equal hn "lambda")
+               (equal hn "case")
+               (equal hn "cond")
+               (equal hn "match")
+               (equal hn "recv-match")
+               (equal hn "future")
+               (equal hn "->>"))
+             (xa-mod-rw-expr-list args lex env (cons (list 1 (list hd)) kstk)))
+            ((and (equal hn "pack-dyn") (pairp args))
+             (xa-mod-rw-expr-list (cdr args) lex env
+               (cons (list 1 (list hd (xa-mod-rw-dyn-spec (car args) (xa-nth-safe 11 env) env))) kstk)))
+            ((equal hn "__xa_setq")
+             (let ((v (xa-mod-rw-sym (car args) lex nil env)))
+               (xa-mod-rw-expr-list (cdr args) lex env (cons (list 1 (list hd v)) kstk))))
+            (t
+             (let ((nhd (xa-mod-rw-csym hd lex env (xa-mfl-memq expr (nth 8 env)))))
+               (xa-mod-rw-expr-list args lex env (cons (list 1 (list nhd)) kstk)))))))))))
+
+;; Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
+(def xa-mod-rw-expr-cond (cls lex env kstk)
+  (if (null cls)
+    (xa-mod-rw-expr-cont (list 'cond) lex env kstk)
+    (xa-mod-rw-expr-list (car cls) lex env (cons (list 5 nil (cdr cls) lex) (cons (list 1 (list 'cond)) kstk)))))
+
+;; Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
+(def xa-mod-rw-expr-casecls (cls lex env kstk)
+  (if (null cls)
+    (xa-mod-rw-expr-cont nil lex env kstk)
+    (let ((cl0 (car cls)))
+      (xa-mod-rw-expr-list (cdr cl0) lex env (cons (list 7 nil (cdr cls) (car cl0) lex) kstk)))))
+
+;; Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
+(def xa-mod-rw-expr-matchcls (cls isrecv lex env kstk)
+  (if (null cls)
+    (xa-mod-rw-expr-cont nil lex env kstk)
+    (let ((cl0 (car cls)))
+      (if (and isrecv
+            (pairp (car cl0))
+            (symbolp (car (car cl0)))
+            (equal (string-downcase (str (car (car cl0)))) ":after"))
+        (let ((a0 (car cl0)))
+          (xa-mod-rw-expr-eval (nth 1 a0) lex env (cons (list 9 nil (cdr cls) (cdr cl0) isrecv lex) kstk)))
+        (let* ((pr (xa-mod-pat-eval (car cl0) nil env lex nil))
+               (npat (car pr))
+               (clex (cdr pr)))
+          (xa-mod-rw-expr-list (cdr cl0) clex env (cons (list 8 nil (cdr cls) npat isrecv lex) kstk)))))))
+
+;; Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
+;; and `match` forms.
+(def xa-mod-rw-expr-cont (val lex env kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let* ((ndone (cons val (nth 1 fr)))
+                (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
+             (xa-mod-rw-expr-eval (car todo) (nth 3 fr) env (cons (list 0 ndone (cdr todo) (nth 3 fr)) rem)))))
+        ((equal kind 1)
+         (xa-mod-rw-expr-cont (xa-append-fast (nth 1 fr) val) lex env rem))
+        ((equal kind 2)
+         (let* ((hd (nth 1 fr))
+                (ndone (cons (list (nth 5 fr) val) (nth 2 fr)))
+                (btodo (nth 3 fr))
+                (body (nth 4 fr))
+                (curlex (nth 6 fr))
+                (isstar (nth 7 fr))
+                (baselex (nth 8 fr))
+                (vn (string-downcase (str (xa-mac-bnd-var (list (nth 5 fr) nil)))))
+                (nextlex (if isstar (xa-avl-put vn t curlex) curlex)))
+           (if (null btodo)
+             (let* ((rbnds (reverse ndone))
+                    (f_lex (if isstar nextlex (xa-mod-lex-add-bnds rbnds baselex))))
+               (xa-mod-rw-expr-list body f_lex env (cons (list 1 (list hd rbnds)) rem)))
+             (let* ((bn (car btodo))
+                    (nlhs (xa-mod-rw-bnd-pair bn nextlex nil env)))
+               (xa-mod-rw-expr-eval (nth 1 bn) nextlex env (cons (list 2 hd ndone (cdr btodo) body nlhs nextlex isstar baselex) rem))))))
+        ((equal kind 3)
+         (xa-mod-rw-expr-list (nth 3 fr) (nth 4 fr) env (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem)))
+        ((equal kind 4)
+         (xa-mod-rw-expr-casecls (nth 2 fr) (nth 3 fr) env (cons (list 1 (list (nth 1 fr) val)) rem)))
+        ((equal kind 5)
+         (let* ((ndone (cons val (nth 1 fr)))
+                (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
+             (xa-mod-rw-expr-list (car todo) (nth 3 fr) env (cons (list 5 ndone (cdr todo) (nth 3 fr)) rem)))))
+        ((equal kind 6)
+         (xa-mod-rw-expr-matchcls (nth 2 fr) nil (nth 3 fr) env (cons (list 1 (list (nth 1 fr) val)) rem)))
+        ((equal kind 7)
+         (let* ((ncl (cons (nth 3 fr) val))
+                (ndone (cons ncl (nth 1 fr)))
+                (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
+             (let ((nxt (car todo)))
+               (xa-mod-rw-expr-list (cdr nxt) (nth 4 fr) env (cons (list 7 ndone (cdr todo) (car nxt) (nth 4 fr)) rem))))))
+        ((equal kind 8)
+         (let* ((ncl (cons (nth 3 fr) val))
+                (ndone (cons ncl (nth 1 fr)))
+                (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
+             (let ((nxt (car todo)))
+               (if (and (nth 4 fr)
+                     (pairp (car nxt))
+                     (symbolp (car (car nxt)))
+                     (equal (string-downcase (str (car (car nxt)))) ":after"))
+                 (xa-mod-rw-expr-eval (nth 1 (car nxt)) (nth 5 fr) env (cons (list 9 ndone (cdr todo) (cdr nxt) t (nth 5 fr)) rem))
+                 (let ((pr (xa-mod-pat-eval (car nxt) nil env (nth 5 fr) nil)))
+                   (xa-mod-rw-expr-list (cdr nxt) (cdr pr) env (cons (list 8 ndone (cdr todo) (car pr) (nth 4 fr) (nth 5 fr)) rem))))))))
+        (t
+         (let* ((abody (xa-mod-rw-exprs (nth 3 fr) (nth 5 fr) env))
+                (ncl (cons (list ':after val) abody))
+                (ndone (cons ncl (nth 1 fr)))
+                (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
+             (let* ((nxt (car todo))
+                    (pr (xa-mod-pat-eval (car nxt) nil env (nth 5 fr) nil)))
+               (xa-mod-rw-expr-list (cdr nxt) (cdr pr) env (cons (list 8 ndone (cdr todo) (car pr) t (nth 5 fr)) rem))))))))))
+
+;; Entry point qualifying all module-scoped references in an expression under a given lexical scope.
+(def xa-mod-rw-expr (expr lex env)
+  (xa-mod-rw-expr-eval expr lex env nil))
+
+;; Qualifies a list of expressions under a shared lexical scope during module expansion.
+(def xa-mod-rw-exprs (xs lex env)
+  (if (null xs)
+    nil
+    (xa-mod-rw-exprs-loop xs lex env nil)))
+
+;; Tail-recursive driver applying `xa-mod-rw-expr` across a list of expressions.
+(def xa-mod-rw-exprs-loop (xs lex env acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-mod-rw-exprs-loop (cdr xs) lex env (cons (xa-mod-rw-expr (car xs) lex env) acc))))
+
+;; Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
+;; (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
+(def xa-mod-param-lex-loop (ps lex)
+  (if (not (pairp ps))
+    lex
+    (let* ((p (car ps))
+           (nm (string-downcase (if (pairp p) (str (car p)) (str p)))))
+      (xa-mod-param-lex-loop (cdr ps) (xa-avl-put nm t lex)))))
+
+;; Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
+;; a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
+(def xa-mod-rw-params-loop (ps lex env acc)
+  (cond
+    ((null ps) (list (reverse acc) lex))
+    ((not (pairp ps)) (list (xa-rev-prepend acc ps) lex))
+    (t (xa-mod-rw-params-loop (cdr ps) lex env (cons (xa-mod-rw-param-spec (car ps) lex env) acc)))))
+
+;; Qualifies one `(x T [pred])` parameter's type and refinement predicate, keeping any other shape verbatim (`(x)`,
+;; `(x . T)`, extra elements, a dotted tail) so the post-expansion checks reject it exactly as in a module-free program.
+(def xa-mod-rw-param-spec (p lex env)
+  (if (and (pairp p) (pairp (cdr p)))
+    (let ((nt (xa-mod-rw-type-lex (nth 1 p) (xa-nth-safe 11 env) env lex))
+          (tl (cdr (cdr p))))
+      (if (pairp tl)
+        (cons (car p) (cons nt (cons (xa-mod-rw-expr (car tl) lex env) (cdr tl))))
+        (cons (car p) (cons nt tl))))
+    p))
+
+;; Qualifies a parameter list and returns `(rewritten-params extended-lex-scope)` with parameters in scope
+;; for predicates.
+(def xa-mod-rw-params (ps lex env)
+  (let ((nlex (xa-mod-param-lex-loop ps lex)))
+    (xa-mod-rw-params-loop ps nlex env nil)))
+
+;; Qualifies leading `requires`/`ensures`/`decreases` clauses (adding `result` to scope for `ensures`) and
+;; the function body.
+(def xa-mod-rw-contracts-body (xs lex env acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((f (car xs)))
+      (if (and (not (null (cdr xs))) (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "ensures")
+             (let ((elex (xa-avl-put "result" t lex)))
+               (xa-mod-rw-contracts-body (cdr xs) lex env (cons (cons (car f) (xa-mod-rw-exprs (cdr f) elex env)) acc))))
+            ((or (equal hn "requires") (equal hn "decreases"))
+             (xa-mod-rw-contracts-body (cdr xs) lex env (cons (cons (car f) (xa-mod-rw-exprs (cdr f) lex env)) acc)))
+            (t (xa-mod-rw-exprs-rev xs lex env acc))))
+        (xa-mod-rw-exprs-rev xs lex env acc)))))
+
+;; Tail-recursively qualifies remaining body forms onto an existing reversed accumulator.
+(def xa-mod-rw-exprs-rev (xs lex env acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-mod-rw-exprs-rev (cdr xs) lex env (cons (xa-mod-rw-expr (car xs) lex env) acc))))

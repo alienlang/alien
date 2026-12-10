@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Keep conversions dynamic so portable runtime calls cannot fold away before linking.
+(def coerce (x)
+  (f64 x))
+
+;; Call a first-class function through the runtime closure trampoline.
+(def invoke (f x)
+  (f x))
+
+;; Read a dynamically produced map, packed vector and slice.
+(def main ()
+  (let* ((m (map 'one 1 'two 2))
+         (v (i64-vec-from-list (list 3 7)))
+         (s (slice "abcd" 1 3)))
+    (list (f64->int (coerce "12.75")) (map-len m) (invoke (lambda (n) (+ n 2)) 40)
+          (i64-vec-ref v -1) (slice-to-string s))))

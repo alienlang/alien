@@ -1,0 +1,260 @@
+#!/usr/bin/env alien-run
+;;; Native Apple Silicon ACR fixture matrix: -O1/-O2, W=1/W=4, t01..t59 plus t61.
+;;; Run from the repo root with a native `build/alien` and GNU gtimeout (brew install coreutils):
+;;;   build/alien-run --lib-dir lib tests/acr/run-acr-darwin-tests.aln -- [--only t61] [--strict]
+;;; `--objects-only` cross-compiles the matrix without linking or running Mach-O (also on Linux).
+;;; Darwin ACR objects do not yet accept --strict-types, --acr-coop, or --acr-rt-qos. The regular
+;;; preemptive ACR pipeline still typechecks and runs the fixtures. Use the Linux runner for those flags.
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+
+(type StrList (list str))
+(type Tally (vec i64))
+(type Config (map str any))
+
+;; Keep compile checks, executed cells, known skips, and failures visible in the output.
+(def- record ((counts Tally) (slot i64) (tag str) (detail str)) -> Tally !io
+  (let ((prefix (at (vec "[PASS] " "[FAIL] " "[SKIP] ") slot)))
+    (print (cat prefix tag (if (equal detail "") "" (cat ": " detail))))
+    (vec (fx+ (at counts 0) (if (fx= slot 0) 1 0))
+         (fx+ (at counts 1) (if (fx= slot 1) 1 0))
+         (fx+ (at counts 2) (if (fx= slot 2) 1 0)))))
+
+;; Numbered fixtures are found in lexical order; auxiliary hunt/benchmark scripts are not part of this matrix.
+(def- numbered-p ((file str)) -> bool
+  (and (fx> (len file) 8) (eq (at file 0) 116) (eq (at file 3) 95) (s/ends-with file ".aln")
+       (let ((n (s/parse-int-strict (sub file 1 3))))
+         (and (numberp n) (or (and (fx>= n 1) (fx<= n 59)) (fx= n 61))))))
+
+;; Return fixture names (without .aln), using --only as a literal substring filter.
+(def- collect-fixtures ((files StrList) (needle str) (acc StrList)) -> StrList
+  (cond
+    ((null files) (s/sort-strings acc))
+    ((and (numbered-p (car files)) (or (equal needle "") (s/contains (car files) needle)))
+     (collect-fixtures (cdr files) needle (cons (sub (car files) 0 (fx- (len (car files)) 4)) acc)))
+    (t (collect-fixtures (cdr files) needle acc))))
+
+;; Match the compiler rejection to its actual invariant, not simply a nonzero exit.
+(def- reject-reason ((name str)) -> str
+  (cond
+    ((equal name "t08_reject_mmap_file") "rt_b_mmap_file")
+    ((equal name "t08_reject_jit") "rt_b_xa_jit_call")
+    ((equal name "t08_reject_hook_wrong_arity") "takes 1 parameter(s), expected 2")
+    ((equal name "t08_reject_hook_f64") "must return a single val")
+    ((equal name "t08_reject_hook_nocap") "must declare !io")
+    ((equal name "t08_reject_hook_first_class") "first-class value")
+    (t "")))
+
+;; Document fixtures that cannot run natively without Linux facilities or Darwin cli-args support.
+(def- native-limit ((name str)) -> str
+  (cond
+    ((equal name "t20_acr_dist_nodes") "dirty I/O isolation check requires /proc/self/stat")
+    ((equal name "t20_acr_hardening_regress") "/proc/self/stat CPU and /proc/self/fd sampling")
+    ((equal name "t31_acr_slab_sim") "Linux-only parent harness; --core and --timer-reuse require Darwin cli-args support")
+    ((equal name "t38_acr_quic_h3") "QUIC CPU-budget checks read /proc/self/stat")
+    ((equal name "t44_acr_linear_send") "requires Linux RSS accounting and large-buffer moves; small copy fallback covered by t61")
+    ((equal name "t45_acr_hot_reload") "idle CPU regression requires /proc/self/stat")
+    ((equal name "t46_acr_rt_qos") "uses Linux /proc and affinity and requires unsupported Darwin --acr-rt-qos tier")
+    ((equal name "t50_acr_fanout_stack_detach") "Linux-only parent harness; --relocate and --batch require Darwin cli-args support")
+    ((equal name "t54_acr_dio_hol_isolation") "dirty-pool accounting reads /proc/self/{stat,maps,fd}")
+    ((equal name "t56_acr_https_security") "mailbox-cap harness reads /proc/self/environ")
+    (t "")))
+
+;; Identify portable fixtures that run with defaults because Darwin cannot read cli-args yet.
+(def- default-args-p ((name str)) -> bool
+  (member name (list "t02_cpu_hog_fairness" "t07_multicore_mn_scale" "t09_work_stealing"
+                     "t10_pool_fsgsbase_churn" "t11_dirty_io_nonblocking")))
+
+;; Clamp the test nursery at compile time: unlike ELF, the Mach-O startup has no runtime nursery flag.
+(def- gc64-p ((name str)) -> bool
+  (or (equal name "t03_forced_budget1_stress") (equal name "t13_lifecycle")
+      (equal name "t49_acr_reactor_inline_timers") (equal name "t50_acr_fanout_stack_detach")
+      (equal name "t61_acr_darwin_kqueue")))
+
+;; Set per-fixture controls without requesting unsupported flags of the Darwin linker path.
+(def- cell-env ((name str) (workers str)) -> (list (pair str str))
+  (cons (cons "ALIEN_ACR_WORKERS" workers)
+    (cond
+      ((or (equal name "t03_forced_budget1_stress") (equal name "t13_lifecycle"))
+       (list (cons "ALIEN_ACR_BUDGET" "1")))
+      ((or (equal name "t15_small_stack_deep_equal") (equal name "t16_guard_headroom")
+           (equal name "t27_large_frame_stack_guard"))
+       (list (cons "ALIEN_ACR_STACK_KB" "64")))
+      ((equal name "t09_work_stealing") (list (cons "ALIEN_ACR_WORK_STEAL" "1")))
+      ((equal name "t42_acr_sessions") (list (cons "ALIEN_ACR_MAX_LIVE" "256")))
+      ((equal name "t56_acr_io_uring_reactor") (list (cons "ALIEN_ACR_IO_URING" "0")))
+      ((equal name "t61_acr_darwin_kqueue")
+       (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "2")))
+      (t nil))))
+
+;; Apply a GNU timeout to the entire child process group; never run fixtures unbounded.
+(def- timed ((cfg Config) (secs i64) (env (list (pair str str))) (argv StrList)) (!fs-ro !exec)
+  (sh/exec-env env (append (list (get cfg "timeout-bin") "-k" "2" "--" (str secs)) argv) ""))
+
+;; Retain the final diagnostic lines, where assertions from a long fixture tend to appear.
+(def- diagnostics (r) -> str
+  (let* ((msg (s/trim (cat (at r 1) "\n" (at r 2)))) (n (len msg)))
+    (cat "rc=" (str (at r 0)) " " (if (fx<= n 1200) msg (cat "..." (sub msg (fx- n 1200) n))))))
+
+;; Accept a complete marker token at the start of a line, not an arbitrary substring in output.
+(def- marker-p ((lines StrList) (marker str)) -> bool
+  (and (not (null lines))
+       (or (equal (car lines) marker) (s/starts-with (car lines) (cat marker ":"))
+           (s/starts-with (car lines) (cat marker " ")) (marker-p (cdr lines) marker))))
+
+;; Print and count individual self-skips even when the remaining subtests pass.
+(def- record-subskips ((counts Tally) (tag str) (lines StrList)) -> Tally !io
+  (if (null lines) counts
+    (let ((line (s/trim (car lines))))
+      (record-subskips
+        (if (s/starts-with line "[SKIP] ") (record counts 2 tag line) counts) tag (cdr lines)))))
+
+;; Run one cell with an exact success marker; t28's only interop check can self-skip before printing PASS.
+(def- run-cell ((counts Tally) (cfg Config) (name str) (tag str) (bin str) (worker str)) -> Tally (!io !fs-ro !exec)
+  (let* ((label (cat tag " W=" worker))
+         (marker (cat "PASS " name))
+         (r (timed cfg (get cfg "run-timeout") (cell-env name worker) (list bin)))
+         (lines (s/split-lines (at r 1)))
+         (partial (record-subskips counts label lines)))
+    (cond
+      ((not (fx= (at r 0) 0)) (record partial 1 label (cat "run " (diagnostics r))))
+      ((and (equal name "t28_acr_tls_ca_p256") (fx> (at partial 2) (at counts 2))) partial)
+      ((marker-p lines marker)
+       (record partial 0 label (if (get cfg "verbose") (s/trim (at r 1)) "")))
+      (t (record partial 1 label (cat "missing " marker "; " (diagnostics r)))))))
+
+;; Compile one matrix tier to a native Mach-O executable or standalone relocatable object.
+(def- compile-tier ((cfg Config) (name str) (tier str) (path str)) (!fs-ro !exec)
+  (timed cfg (get cfg "compile-timeout") nil
+    (append (list (get cfg "cli") "--compiler" (get cfg "compiler") "--target" "aarch64-apple-darwin" "--acr" "--lib-dir" "lib" tier)
+      (append (if (gc64-p name) (list "--gc-size" "65536") nil)
+        (list "--file" (cat "tests/acr/" name ".aln") (if (get cfg "objects-only") "--out-obj" "--bin") path)))))
+
+;; Require both nonzero compiler status and the diagnostic in t08, and a real output for positives.
+(def- judge-compile ((counts Tally) (cfg Config) (name str) (tag str) (path str) (r any)) -> Tally (!io !fs-ro !exec)
+  (let* ((rc (at r 0))
+         (needle (reject-reason name))
+         (diag (cat (at r 1) "\n" (at r 2))))
+    (cond
+      ((not (equal needle ""))
+       (if (and (fx> rc 0) (fx< rc 124) (not (sh/exists-p path))
+                (s/contains diag "acr-pass:") (s/contains diag needle))
+         (record counts 0 tag "expected compiler rejection, no output")
+         (record counts 1 tag (cat "expected rejection for " needle "; " (diagnostics r)))))
+      ((or (not (fx= rc 0)) (not (sh/file-p path)))
+       (record counts 1 tag (cat "compile " (diagnostics r))))
+      ((get cfg "objects-only") (record counts 0 tag "Mach-O object compiled (not run)"))
+      ((not (sh/exec-p path)) (record counts 1 tag "linked output is not executable"))
+      (t (run-cell (run-cell counts cfg name tag path "1") cfg name tag path "4")))))
+
+;; The work directory is private to this invocation; remove each output even when a cell fails.
+(def- run-tier ((counts Tally) (cfg Config) (work str) (name str) (tier str)) -> Tally (!io !fs !exec)
+  (let* ((path (sh/path-join work (cat name tier (if (get cfg "objects-only") ".o" ""))))
+         (tag (cat name " " tier (if (gc64-p name) " GC64K" "")))
+         (r (compile-tier cfg name tier path))
+         (next (judge-compile counts cfg name tag path r)))
+    (if (sh/exists-p path) (sys-unlink path) nil)
+    next))
+
+;; Explain native-only omissions without suppressing Mach-O compile coverage in objects-only mode.
+(def- run-fixture ((counts Tally) (cfg Config) (work str) (name str)) -> Tally (!io !fs !exec)
+  (let* ((native (not (get cfg "objects-only")))
+         (limit (if native (native-limit name) "")))
+    (if (not (equal limit "")) (record counts 2 name limit)
+      (let ((start (cond
+                     ((not native) counts)
+                     ((equal name "t56_acr_io_uring_reactor")
+                      (record counts 2 name "io_uring/migration and /proc/self/fd leak accounting are Linux-only; testing kqueue fallback"))
+                     ((member name (list "t21_acr_tls_https" "t24_acr_kill_handles_http_regress" "t33_acr_otp_ets_wss" "t58_acr_http_crown"))
+                      (record counts 2 name "descriptor census requires /proc/self/fd; running other checks"))
+                     ((default-args-p name)
+                      (record counts 2 name "Darwin cli-args unavailable; running fixture defaults without argument overrides"))
+                     (t counts))))
+        (run-tier (run-tier start cfg work name "-O1") cfg work name "-O2")))))
+
+;; Run the deterministic matrix, continuing after failed builds and failed cells.
+(def- run-all ((counts Tally) (cfg Config) (work str) (names StrList)) -> Tally (!io !fs !exec)
+  (if (null names) counts
+    (run-all (run-fixture counts cfg work (car names)) cfg work (cdr names))))
+
+;; Return the native host identity using the fixed system tool, or the empty string on failure.
+(def- host-id () -> str (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/uname" "-sm") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Probe the explicit GNU timeout, then safe PATH entries including Homebrew's gtimeout.
+(def- find-timeout ((candidate (? str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((not (null candidate)) (if (and (sh/file-p candidate) (sh/exec-p candidate)) candidate nil))
+    ((and (sh/file-p "/opt/homebrew/bin/gtimeout") (sh/exec-p "/opt/homebrew/bin/gtimeout"))
+     "/opt/homebrew/bin/gtimeout")
+    (t (or (sh/which "gtimeout") (sh/which "timeout")))))
+
+;; Run after preflight in a helper so the temp-directory guard also cleans up if the Alien runner traps.
+(def- execute ((cfg Config) (names StrList)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "acr-darwin-tests"
+    (lambda ((work str))
+      (let* ((native (not (get cfg "objects-only")))
+             (base (vec 0 0 0))
+             (initial (if native base (record base 2 "native execution" "--objects-only requested")))
+             (counts (run-all initial cfg work names)))
+        (print (cat "=== ACR Darwin matrix: PASS=" (str (at counts 0)) " FAIL=" (str (at counts 1))
+                    " SKIP=" (str (at counts 2)) " ==="))
+        (if (and (fx> (at counts 0) 0) (fx= (at counts 1) 0)
+                 (or (not (get cfg "strict")) (fx= (at counts 2) 0))) 0 1)))))
+
+;; Fail closed before building when the native host, compiler, linker, or watchdog is missing.
+(def- preflight ((cfg Config)) -> str (!fs-ro !exec)
+  (cond
+    ((not (and (sh/file-p (get cfg "cli")) (sh/exec-p (get cfg "cli")))) "alien CLI not found or not executable")
+    ((not (and (sh/file-p (get cfg "compiler")) (sh/exec-p (get cfg "compiler")))) "alien-compiler not found or not executable")
+    ((null (get cfg "timeout-bin")) "GNU gtimeout/timeout not found (install coreutils or pass --timeout-bin)")
+    ((get cfg "objects-only") "")
+    ((not (sh/exec-p "/usr/bin/uname")) "uname not found")
+    ((not (equal (host-id) "Darwin arm64")) "Apple Silicon macOS required (use --objects-only to cross-compile)")
+    ((not (sh/exec-p "/usr/bin/clang")) "clang not found (install Xcode Command Line Tools)")
+    (t "")))
+
+;; Describe the matrix flags. A zero-cell filter is an error, not a vacuous pass.
+(def- options () -> (list any)
+  (list (list "cli" 'str nil "build/alien" "Alien CLI path")
+        (list "compiler" 'str nil nil "Compiler path (default: alien-compiler alongside the CLI)")
+        (list "timeout-bin" 'str nil nil "Explicit GNU-compatible timeout path (default: discover gtimeout/timeout)")
+        (list "compile-timeout" 'pos-int nil 180 "Seconds per fixture compilation")
+        (list "run-timeout" 'pos-int nil 240 "Seconds per fixture execution")
+        (list "only" 'str nil "" "Restrict to names containing this substring")
+        (list "objects-only" 'flag nil nil "Cross-compile Mach-O objects without native execution")
+        (list "list" 'flag nil nil "Print selected fixture source names and exit")
+        (list "strict" 'flag nil nil "Fail when any subcheck was skipped")
+        (list "verbose" 'flag "-v" nil "Print fixture output on pass")))
+
+;; Show selected fixture sources without touching the compiler or host probes.
+(def- show-plan ((names StrList)) -> i64 !io
+  (if (null names) 0
+    (progn (print (car names)) (show-plan (cdr names)))))
+
+;; Resolve the matrix selection and dependencies before creating scratch artifacts.
+(def- drive ((opts Config)) -> i64 (!io !fs !exec !try)
+  (let ((names (collect-fixtures (sys-readdir "tests/acr") (get opts "only") nil)))
+    (cond
+      ((null names) (progn (print-err "ERROR: no fixture sources matched; run from the repository root") 2))
+      ((get opts "list") (show-plan names))
+      (t
+       (let* ((compiler (or (get opts "compiler") (sh/path-join (sh/dirname (get opts "cli")) "alien-compiler")))
+              (cfg (put (put opts "compiler" compiler) "timeout-bin" (find-timeout (get opts "timeout-bin"))))
+              (problem (preflight cfg)))
+         (if (equal problem "") (execute cfg names)
+           (progn (print-err (cat "[SKIP] Darwin matrix: " problem)) 2)))))))
+
+;; Parse script arguments, allowing help on non-Darwin hosts without toolchain probes.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((spec (options))
+         (raw (cdr (sys-argv)))
+         (args (cli/parse-args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw) spec)))
+    (cond
+      ((not (cli/ok-p args)) (progn (print-err (cdr args)) 2))
+      ((get (cdr args) "help")
+       (progn (print (cli/format-usage "run-acr-darwin-tests.aln" "Apple Silicon ACR fixture matrix" spec)) 0))
+      (t (drive (cdr args))))))

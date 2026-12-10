@@ -1,0 +1,823 @@
+;;; tests/ml/m13_cr9_bf16_fullmodel_test.aln -- CR9-W1 first-class 16-bit CAST and full-model BF16 RecSys graphs.
+;;;
+;;; Gate 1 (pure, cc + ptxas): the six CR9 CAST kernels (RT_CUDA_CAST_PTX in ext/ml/rt_cuda_cast.h) assemble with
+;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is
+;;;   missing; sm_100 [SKIP]s on a ptxas without it) and use 128-bit accesses with the integer bf16 rounding;
+;;;   bf16_lower's lowering decisions and transpose folding, graph.aln's cast rewrites and the autograd rule
+;;;   d cast(x) = cast(dy) hold on pure graphs.
+;;; Gate 2 (CPU daemon): CAST known answers (ties to even, overflow, subnormals, NaN quieting) on the CPU runtime,
+;;;   and the BF16 DLRM / MTML / Session Ranker graphs (infer and train) against their FP32 graphs.
+;;; Gate 2b (mock CUDA, cc only): on a fresh daemon over ext/ml/mock_libcuda.c (which rejects a module load inside a
+;;;   stream capture), the very first CAST of every pair runs inside CGRAPH_BEGIN ... CGRAPH_END, with the CAST
+;;;   kernels on and with ALIEN_ML_CUDA_CAST=0 (the legacy half module is preloaded at CGRAPH_BEGIN).
+;;; Gate 3 (live CUDA, opt-in with ALIEN_ML_CR9_GPU=1 inside an exclusive GPU allocation):
+;;;   * every f32 / bf16 / f16 CAST pair at n = 0, 1, 3, 7, 15, 16, 17, 65537 (special values, then random bit
+;;;     patterns including every NaN class) bit-identical to the CPU daemon in eager BATCH_RUN, PLAN_RUN, a manual
+;;;     CUDA Graph replay and an auto-captured plan graph;
+;;;   * a fresh daemon whose very first CAST runs inside CGRAPH_BEGIN ... CGRAPH_END, bit-identical to the CPU;
+;;;   * the autograd CAST backward bit-identical to the CPU daemon;
+;;;   * a bf16 full-tensor sum through eager ml-exec-compiled! loads no kernel per run (preload matches lowering);
+;;;   * DLRM (16-bit TBE table), MTML and Session Ranker infer + train through ml-plan-compile! (and DLRM / MTML
+;;;     through ml-compile-fast): GPU FP32 within 2e-4 and GPU BF16 within the bf16 tolerance of the CPU FP32 golden;
+;;;   * zero leaked handles.
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr9_bf16_fullmodel_test.aln --bin /tmp/t
+;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.graph :as gr)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.fuse_rt :as frt)
+(import ml.bf16_lower :as bl)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the gate with its assertion label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR9 bf16: " label))))
+
+;; Unwraps a daemon result (ok . v) or raises with the protocol error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR9 bf16 " label ": " (format-sexp r)))))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1a: ptxas certification of the CAST kernels
+;; ---------------------------------------------------------------------------
+
+;; Assembles the CAST PTX for arch: all 6 entries 0 stack / 0 spill and no warning ([SKIP] for an unknown target).
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (optional bool)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2)))
+         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+    (cond
+      ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
+      (t (check (cat "ptxas cast " arch ": " (at r 2)) (fx= 0 (at r 0)))
+         (check (cat "cast " arch ": ptxas warning: " txt) (not (s/contains txt "arning")))
+         (check (cat "cast " arch ": expected 6 entries with 0 stack / spill, got " (str zeros)) (fx= 6 zeros))
+         (print (cat "[PASS] ptxas " arch ": 6 CAST entries, 0 stack frame, 0 spill stores / loads, 0 warnings"))))
+    t))
+
+;; Extracts RT_CUDA_CAST_PTX with a libc-only C program and returns its text.
+(def- extract! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "cast.c"))
+         (bin (sh/path-join dir "cast"))
+         (_w (sh/write-atomic src (cat "#define RT_CUDA_CAST_PTX_ONLY 1\n#include <stdio.h>\n#include \"rt_cuda_cast.h\"\n"
+                                       "int main(void) { fputs(RT_CUDA_CAST_PTX, stdout); return 0; }\n")
+                              384))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin) ""))
+         (_b (check (cat "compile CAST PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
+         (r (sh/exec-cmd (list bin) "")))
+    (check "run CAST PTX extractor" (fx= 0 (at r 0)))
+    (at r 1)))
+
+;; The CAST PTX: 6 entries, 128-bit loads and stores, integer bf16 rounding (no canonical-NaN cvt to bf16).
+(def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cc (sh/which "cc"))
+         (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
+    (if (or (null cc) (null ptxas))
+      (print "[SKIP] CR9 ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
+      (let* ((txt (extract! cc dir))
+             (path (sh/path-join dir "cast.ptx")))
+        (check "CAST PTX has 6 entries" (fx= 6 (count-sub txt ".visible .entry" 0 0)))
+        (check "CAST PTX uses 128-bit loads and stores"
+               (and (fx= (count-sub txt "ld.global.nc.v4.b32" 0 0) 8) (fx= (count-sub txt "st.global.v4.b32" 0 0) 8)))
+        (check "f32 -> bf16 rounds with integer RNE (no canonical-NaN cvt.rn.bf16)" (not (s/contains txt "cvt.rn.bf16")))
+        (check "write PTX" (sh/write-atomic path txt 384))
+        (ptxas-arch! ptxas path dir "sm_80" nil)
+        (ptxas-arch! ptxas path dir "sm_86" nil)
+        (ptxas-arch! ptxas path dir "sm_90" nil)
+        (ptxas-arch! ptxas path dir "sm_100" t)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1b: pure lowering decisions, graph rewrites and the autograd CAST rule
+;; ---------------------------------------------------------------------------
+
+;; bf16_lower decisions: native CAST pairs, GEMM / BMM lines with folded transposes.
+(def- lowering-gate () -> bool (!io)
+  (check "native CAST pairs"
+         (and (bl/cast-native-p 'f32 'bf16) (bl/cast-native-p 'bf16 'f16) (bl/cast-native-p 'f64 'f16)
+              (bl/cast-native-p 'f16 'f32) (not (bl/cast-native-p 'f32 'f64)) (not (bl/cast-native-p 'i32 'bf16))
+              (not (bl/cast-native-p 'bf16 'bool))))
+  (let* ((g (ok "capture" (gr/ml-capture "lin" 1
+                                         (lambda (xs) (list (ops/t-matmul (car xs) (ten/t-transpose (cadr xs) 0 1))))
+                                         (list (list "x" 'bf16 '(4 8)) (list "w" 'bf16 '(6 8))) nil)))
+         (nodes (gr/mlgraph-nodes g))
+         (nm (node-map nodes (map)))
+         (skips (bl/half-fold-skips nodes nm (gr/mlgraph-output-idxs g)))
+         (mm (car (reverse nodes)))
+         (ins (list (get nm (car (gr/mlnode-input-idxs mm))) (get nm (cadr (gr/mlnode-input-idxs mm)))))
+         (sk (put (map) "__cuda:tskip" skips)))
+    (check "the weight transpose folds into the GEMM" (and (fx= 1 (length (map-keys skips))) (bl/half-views-folded-p nodes skips)))
+    (check (cat "folded GEMM line: " (format-sexp (bl/half-matmul-line ins (list "p:0" "p:1") t sk)))
+           (equal (bl/half-matmul-line ins (list "p:0" "p:1") t sk) (cons 'ok "GEMM p:0 p:1 4 6 8 0 1")))
+    (check "no cuBLAS: 16-bit matmul fails closed" (eq (car (bl/half-matmul-line ins (list "a" "b") nil sk)) 'err)))
+  (empty-k-gate)
+  (print "[PASS] bf16_lower: native CAST pairs, folded 16-bit GEMM transposes, k = 0 flattened GEMM")
+  t)
+
+;; A [2, 4, 0] @ [0, 6] product (k = 0) flattens to one 8-row GEMM instead of dividing by k.
+(def- empty-k-gate () -> bool
+  (let* ((g (ok "capture k=0" (gr/ml-capture "k0" 1 (lambda (xs) (list (ops/t-matmul (car xs) (cadr xs))))
+                                             (list (list "a" 'bf16 '(2 4 0)) (list "b" 'bf16 '(0 6))) nil)))
+         (nodes (gr/mlgraph-nodes g))
+         (nm (node-map nodes (map)))
+         (mm (car (reverse nodes)))
+         (ins (list (get nm (car (gr/mlnode-input-idxs mm))) (get nm (cadr (gr/mlnode-input-idxs mm)))))
+         (line (bl/half-matmul-line ins (list "p:0" "p:1") t (map))))
+    (check (cat "k = 0 GEMM line: " (format-sexp line)) (equal line (cons 'ok "GEMM p:0 p:1 8 6 0 0 0")))))
+
+;; Index -> node map of a node list.
+(def- node-map ((nodes (list gr/MlNode)) (acc (map i64 gr/MlNode))) -> (map i64 gr/MlNode)
+  (if (null nodes) acc (node-map (cdr nodes) (put acc (gr/mlnode-idx (car nodes)) (car nodes)))))
+
+;; Op count of the optimized graph of f over one bf16 input.
+(def- opt-ops ((f (fn (any) any)) (fast bool)) -> i64
+  (gr/graph-op-count (gr/graph-optimize (ok "capture" (gr/ml-capture "c" 1 f (list (list "x" 'bf16 '(5))) fast)))))
+
+;; graph.aln: cast to the input's own dtype disappears; the exact bf16 -> f32 -> bf16 round trip folds only under
+;; fast-math (strict mode keeps it: narrowing quiets a signaling NaN); a rounding round trip never folds.
+(def- rewrite-gate () -> bool (!io)
+  (let ((same (lambda (xs) (list (ops/t-relu (ten/make-op-tensor-raw 'cast 'bf16 '(5) (list (car xs)) (list 'bf16))))))
+        (trip (lambda (xs) (list (ops/t-cast (ops/t-cast (car xs) 'f32) 'bf16))))
+        (lossy (lambda (xs) (list (ops/t-cast (ops/t-cast (car xs) 'f16) 'bf16)))))
+    (check "identity cast removed" (fx= 1 (opt-ops same nil)))
+    (check "strict mode keeps the round trip" (fx= 2 (opt-ops trip nil)))
+    (check "fast-math folds the exact round trip" (fx= 0 (opt-ops trip t)))
+    (check "fast-math keeps a rounding round trip" (fx= 2 (opt-ops lossy t))))
+  (print "[PASS] graph.aln: identity casts removed, exact round trips fold only under fast-math")
+  t)
+
+;; d/dx sum(f32(bf16(x)) * w) = f32(bf16(w)) exactly (pure evaluation), the rule d cast(x) = cast(dy).
+(def- autograd-gate () -> bool (!io)
+  (let* ((x (ten/tensor-from-f32-list '(6) (list 1.0 -2.5 3.25 0.1 1.0e-3 7.0)))
+         (w (ten/tensor-from-f32-list '(6) (list 0.3 1.00390625 -1.01171875 65.0 1.0e-30 -0.7)))
+         (vg (ag/value-and-grad (lambda (p) (ops/t-sum (ops/t-mul (bl/t-to-f32 (bl/t-to-bf16 (get p "x"))) w) nil nil))
+                                (put (map) "x" x)))
+         (dx (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg) "x"))))
+         (want (ten/tensor-to-list (ten/ml-eval-pure (bl/t-to-f32 (bl/t-to-bf16 w))))))
+    (check (cat "autograd cast backward: " (format-sexp dx) " vs " (format-sexp want)) (equal dx want))
+    (check "gradient dtype is the f32 input dtype" (eq (ten/tensor-dtype (get (cdr vg) "x")) 'f32)))
+  (print "[PASS] autograd: d cast(x) = cast(dy) through f32 -> bf16 -> f32")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; CAST byte buffers
+;; ---------------------------------------------------------------------------
+
+;; Element width in bytes of a CAST dtype.
+(def- dt-bytes ((dt sym)) -> i64
+  (if (eq dt 'f32) 4 2))
+
+;; Special bit patterns of a source dtype: zeros, ones, Inf, NaN payloads (quiet and signaling), extremes,
+;; subnormals, bf16 / f16 rounding ties and the f16 overflow and underflow boundaries.
+(def- specials ((dt sym)) -> (list i64)
+  (if (eq dt 'f32)
+    (list 0 2147483648 1065353216 3212836864 2139095040 4286578688 2143289344 2139095041 2141270853 4290772993
+          2139095039 8388608 1 8388607 2155872255 1065385984 1065451520 1065385985 1199566848 1199566847 864026624
+          855638016 859832320 1191182335 947912704 947912703)
+    (list 0 32768 16256 49024 32640 65408 32704 32641 31744 64512 31745 32256 1 1023 32767 31743 15360 33792)))
+
+;; n source elements: the specials, then LCG bit patterns of the dtype's width.
+(def- pattern ((dt sym) (n i64)) -> (list i64)
+  (pattern-loop (specials dt) (if (eq dt 'f32) 4294967295 65535) n 0 (lcg (fx+ n 77)) nil))
+
+;; Tail loop of pattern.
+(def- pattern-loop ((sp (list i64)) (mask i64) (n i64) (i i64) (x i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((pairp sp) (pattern-loop (cdr sp) mask n (fx+ i 1) x (cons (car sp) acc)))
+    (t (let ((y (lcg x)))
+         (pattern-loop sp mask n (fx+ i 1) y (cons (fxand (fxor (fxshl y 9) (fxshr x 7)) mask) acc))))))
+
+;; Little-endian bytes of the w-byte elements vals.
+(def- pack ((vals (list i64)) (w i64)) -> u8-vec
+  (let (((v !u8-vec) (u8-vec-make (fx* w (length vals)) 0)))
+    (pack-fill! v vals w 0)))
+
+;; Tail loop of pack.
+(def- pack-fill! ((v !u8-vec) (vals (list i64)) (w i64) (off i64)) -> !u8-vec
+  (if (null vals)
+    v
+    (let* ((x (car vals))
+           ((v1 !u8-vec) (put v off (fxand x 255)))
+           ((v2 !u8-vec) (put v1 (fx+ off 1) (fxand (fxshr x 8) 255)))
+           ((v3 !u8-vec) (if (fx= w 4) (put v2 (fx+ off 2) (fxand (fxshr x 16) 255)) v2))
+           ((v4 !u8-vec) (if (fx= w 4) (put v3 (fx+ off 3) (fxand (fxshr x 24) 255)) v3)))
+      (pack-fill! v4 (cdr vals) w (fx+ off w)))))
+
+;; The w-byte little-endian element i of a downloaded byte string.
+(def- elem ((b str) (i i64) (w i64)) -> i64
+  (let ((o (fx* i w)))
+    (fxor (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8))
+          (if (fx= w 4) (fxor (fxshl (byte b (fx+ o 2)) 16) (fxshl (byte b (fx+ o 3)) 24)) 0))))
+
+;; Uploads n pattern elements of dt.
+(def- up-pattern! ((sess rt/RtSession) (dt sym) (n i64)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt)) (rt/rt-upload-bytes sess dt n (pack (pattern dt n) (dt-bytes dt)))))
+
+;; Downloads raw bytes.
+(def- bytes! ((sess rt/RtSession) (h i64)) -> str (!io !fs-ro !net !try)
+  (ok "download" (rt/rt-download-bytes sess h)))
+
+;; One eager CAST (BATCH_RUN) of handle h to dst; returns the new handle.
+(def- cast-eager! ((sess rt/RtSession) (dst sym) (h i64)) -> i64 (!io !fs !net !try)
+  (car (ok (cat "CAST " (str dst)) (rt/rt-batch-run sess nil (list 0) (list (cat "CAST " (str dst) " h:" (str h)))))))
+
+;; Frees handles, ignoring stale ones.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Live handles of a daemon (leak checks).
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a: CAST known answers
+;; ---------------------------------------------------------------------------
+
+;; (src dst input-bits want-bits) known answers: ties to even, rounding to Inf, NaN quieting with payload,
+;; f16 overflow / underflow boundaries and subnormals, exact widening.
+(def- answers () -> (list (list any))
+  (list (list 'f32 'bf16 1065385984 16256) (list 'f32 'bf16 1065451520 16258) (list 'f32 'bf16 1065385985 16257)
+        (list 'f32 'bf16 2139095041 32704) (list 'f32 'bf16 4290772993 65472) (list 'f32 'bf16 2139095039 32640)
+        (list 'f32 'bf16 1 0) (list 'f32 'bf16 8388607 128) (list 'f32 'f16 1199566848 31744)
+        (list 'f32 'f16 1199566847 31743) (list 'f32 'f16 855638016 0) (list 'f32 'f16 859832320 1)
+        (list 'f32 'f16 2139095041 32256) (list 'f32 'f16 2141270853 32521) (list 'f32 'f16 2155872255 32768)
+        (list 'f16 'f32 31745 2143297536) (list 'f16 'f32 1 864026624) (list 'f16 'f32 64512 4286578688)
+        (list 'bf16 'f32 32641 2139160576) (list 'bf16 'f16 32641 32264) (list 'bf16 'f16 32639 31744)
+        (list 'f16 'bf16 31745 32704) (list 'f16 'bf16 1 13184)))
+
+;; Checks every known answer on sess.
+(def- answers! ((sess rt/RtSession) (label str) (cases (list (list any)))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    (progn (print (cat "[PASS] " label ": CAST known answers (ties to even, Inf, NaN payloads, f16 boundaries)")) t)
+    (let* ((c (car cases))
+           (src (at c 0))
+           (dst (at c 1))
+           (h (ok "upload" (rt/rt-upload-bytes sess src 1 (pack (list (at c 2)) (dt-bytes src)))))
+           (o (cast-eager! sess dst h))
+           (got (elem (bytes! sess o) 0 (dt-bytes dst))))
+      (free-all! sess (list h o))
+      (check (cat label " CAST " (str src) " -> " (str dst) " of " (str (at c 2)) ": got " (str got) ", want " (str (at c 3)))
+             (fx= got (at c 3)))
+      (answers! sess label (cdr cases)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: the first CAST of a fresh daemon inside a CUDA Graph capture (mock CUDA)
+;; ---------------------------------------------------------------------------
+
+;; Captures CAST dst of a fresh n-element src upload between CGRAPH_BEGIN and CGRAPH_END, replays the graph and
+;; returns the replayed bytes (every handle and the graph freed).
+(def- capture-cast! ((sess rt/RtSession) (src sym) (dst sym) (n i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((h (up-pattern! sess src n))
+         (_b (raw! sess "CGRAPH_BEGIN"))
+         (o (car (ok (cat "CAST " (str src) " -> " (str dst) " inside a fresh capture")
+                     (rt/rt-batch-run sess nil (list 0) (list (cat "CAST " (str dst) " h:" (str h)))))))
+         (gid (raw! sess "CGRAPH_END"))
+         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 1")))
+         (got (bytes! sess o)))
+    (raw! sess (cat "CGRAPH_FREE " gid))
+    (free-all! sess (list h o))
+    got))
+
+;; Starts a fresh daemon through launcher and runs its very first CASTs inside captures (every pair); returns
+;; the per-pair replayed bytes.
+(def- fresh-capture! ((launcher str) (n i64)) -> (list str) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok "fresh cuda daemon" (rt/rt-start launcher "cuda")))
+         (r (xa-try (lambda ()
+                      (check (cat "fresh daemon backend " (rt/rtsession-backend sess)) (equal (rt/rtsession-backend sess) "cuda"))
+                      (let ((l0 (live sess))
+                            (outs (fresh-pairs! sess (pairs) n)))
+                        (check (cat "fresh capture handle leak " (str l0) " -> " (str (live sess))) (fx= l0 (live sess)))
+                        outs)))))
+    (rt/rt-stop sess)
+    (check (cat "fresh capture: " (str (at r 1))) (eq (at r 0) 'ok))
+    (at r 1)))
+
+;; Tail helper of fresh-capture!: replayed bytes of every pair.
+(def- fresh-pairs! ((sess rt/RtSession) (ps (list (pair sym sym))) (n i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null ps) nil (cons (capture-cast! sess (car (car ps)) (cdr (car ps)) n) (fresh-pairs! sess (cdr ps) n))))
+
+;; Builds ext/ml/mock_libcuda.so in dir ("" when cc is missing).
+(def- build-mock! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      ""
+      (let* ((so (sh/path-join dir "mock_libcuda.so"))
+             (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so
+                                   "ext/ml/mock_libcuda.c")
+                             "")))
+        (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
+        so))))
+
+;; Mock CUDA (rejects cuModuleLoadDataEx during capture): the first CAST of a fresh daemon inside a capture
+;; succeeds for every pair, with the CAST kernels and with ALIEN_ML_CUDA_CAST=0.
+(def- mock-capture-gate! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((so (build-mock! dir)))
+    (if (equal so "")
+      (print "[SKIP] mock CUDA first CAST inside a capture: cc not found")
+      (let ((env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB='" (s/replace-all so "'" "'\"'\"'") "'")))
+        (fresh-capture! (launcher! dir bin "mock-cast" env) 17)
+        (fresh-capture! (launcher! dir bin "mock-cast0" (cat env " ALIEN_ML_CUDA_CAST=0")) 17)
+        (print "[PASS] mock CUDA: a fresh daemon's first CAST (6 pairs) inside CGRAPH_BEGIN ... CGRAPH_END loads no module")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Full-model graphs (shared by the CPU and CUDA gates)
+;; ---------------------------------------------------------------------------
+
+;; A deterministic f32 tensor of shape sh with values in (-scale, scale).
+(def- rand-t ((seed i64) (sh (list i64)) (scale f64)) -> ten/Tensor
+  (ten/tensor-from-f32-list sh (rand-list (lcg seed) (shape-n sh) scale nil)))
+
+;; n deterministic values in (-scale, scale).
+(def- rand-list ((x i64) (n i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (rand-list (lcg x) (fx- n 1) scale (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
+
+;; Element count of a shape.
+(def- shape-n ((sh (list i64))) -> i64
+  (if (null sh) 1 (fx* (car sh) (shape-n (cdr sh)))))
+
+;; n ids in [0, m).
+(def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (ids (lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
+
+;; n labels in {0, 1}.
+(def- labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (labels (lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
+
+;; 0, step, 2 * step, ... (n values).
+(def- ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (ramp (fx- n 1) step (cons (fx* (fx- n 1) step) acc))))
+
+;; One model case: name, the host tensors (keys in order, including every parameter), the keys differentiated
+;; in training, and the infer / loss graphs over the realized tensor map at a precision.
+(struct Model (name str) (keys (list str)) (host (map str ten/Tensor)) (pkeys (list str))
+               (infer (fn (sym (map str ten/Tensor)) (list ten/Tensor))) (loss (fn (sym (map str ten/Tensor)) ten/Tensor)))
+
+;; Keys of a map (one fixed order per Model, shared by its plan inputs and input specs).
+(def- skeys ((m (map str ten/Tensor))) -> (list str)
+  (map-keys m))
+
+;; Merges map b into a.
+(def- merge-into ((a (map str ten/Tensor)) (b (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
+  (if (null ks) a (merge-into (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+;; DLRM: 4 tables of r rows (one flat TBE table, bf16-resident in the 16-bit graph), dense 13 -> mlp -> d, dot
+;; interaction, over arch -> 1, batch b, 3 lookups per bag.
+(def- dlrm-model ((b i64) (d i64) (r i64) (hid i64)) -> Model
+  (let* ((nt 4)
+         (cfg (rec/make-dlrmcfg 13 d (list "t0" "t1" "t2" "t3") (list r r r r) (list hid d) (list hid hid 1) 'sum))
+         (dense (get (rec/init-dlrm cfg (cons 21 22)) "dense"))
+         (host (merge-into (put (put (put (put (put (put (map) "a.w" (rand-t 3 (list (fx* nt r) d) 0.05))
+                                               "a.ro" (ten/tensor-from-i64-list (list (fx+ nt 1)) (ramp (fx+ nt 1) r nil)))
+                                          "a.idx" (ten/tensor-from-i64-list (list (fx* 3 (fx* nt b)))
+                                                                            (ids 5 (fx* 3 (fx* nt b)) r nil)))
+                                     "a.bo" (ten/tensor-from-i64-list (list (fx+ 1 (fx* nt b))) (ramp (fx+ 1 (fx* nt b)) 3 nil)))
+                                "a.x" (rand-t 7 (list b 13) 1.0))
+                           "a.y" (ten/tensor-from-f32-list (list b 1) (labels 9 b nil)))
+                      dense (map-keys dense))))
+    (make-model "DLRM" (skeys host) host (skeys dense)
+                (lambda (p m) (list (bl/dlrm-forward p cfg m (dlrm-table p m) (get m "a.ro") (get m "a.idx") (get m "a.bo") (get m "a.x"))))
+                (lambda (p m) (bl/dlrm-loss p cfg m (dlrm-table p m) (get m "a.ro") (get m "a.idx") (get m "a.bo") (get m "a.x")
+                                            (get m "a.y"))))))
+
+;; The DLRM table in the precision's storage dtype (the realized table input when it already has that dtype).
+(def- dlrm-table ((p sym) (m (map str ten/Tensor))) -> ten/Tensor
+  (if (eq p 'f32) (get m "a.w") (get m "a.wh")))
+
+;; MTML: MMoE with 4 experts and 3 task towers.
+(def- mtml-model ((b i64) (in-dim i64) (h i64)) -> Model
+  (let* ((params (bl/init-mtml 31 in-dim h (fx/ h 2) (fx/ h 4) 4 3))
+         (host (put (put params "a.x" (rand-t 11 (list b in-dim) 1.0)) "a.y" (ten/tensor-from-f32-list (list b 3) (labels 13 (fx* 3 b) nil)))))
+    (make-model "MTML" (skeys host) host (skeys params)
+                (lambda (p m) (bl/mtml-forward p m 4 3 (get m "a.x")))
+                (lambda (p m) (bl/mtml-loss p m 4 3 (get m "a.x") (get m "a.y"))))))
+
+;; Session Ranker: s-item sessions over a v-item table, d-wide self-attention block, user features, MLP head.
+(def- session-model ((b i64) (sl i64) (d i64) (v i64)) -> Model
+  (let* ((params (bl/init-session 41 v sl d 16 (fx* 2 d)))
+         (host (put (put (put params "a.ids" (ten/tensor-from-i64-list (list b sl) (ids 15 (fx* b sl) v nil)))
+                         "a.u" (rand-t 17 (list b 16) 1.0))
+                    "a.y" (ten/tensor-from-f32-list (list b 1) (labels 19 b nil)))))
+    (make-model "SessionRanker" (skeys host) host (skeys params)
+                (lambda (p m) (list (bl/session-forward p m (get m "a.ids") (get m "a.u"))))
+                (lambda (p m) (bl/session-loss p m (get m "a.ids") (get m "a.u") (get m "a.y"))))))
+
+;; Uploads every host tensor of a model (DLRM also gets its bf16-resident table "a.wh" by one eager CAST).
+(def- upload-model! ((sess rt/RtSession) (md Model)) -> (map str ten/Tensor) (!io !fs !net !try)
+  (let ((m (upload-keys! sess (model-host md) (model-keys md) (map))))
+    (if (has m "a.w")
+      (put m "a.wh" (car (ok "cast table" (xr/ml-run! sess (list (bl/t-to-bf16 (get m "a.w"))) nil))))
+      m)))
+
+;; Tail loop of upload-model!.
+(def- upload-keys! ((sess rt/RtSession) (host (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor)))
+  -> (map str ten/Tensor) (!io !fs !net !try)
+  (if (null ks)
+    acc
+    (upload-keys! sess host (cdr ks) (put acc (car ks) (ok (car ks) (xr/ml-upload-tensor! sess (get host (car ks))))))))
+
+;; Values of m at ks.
+(def- at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
+
+;; Plan inputs: every uploaded tensor in key order (plus the bf16 table).
+(def- plan-ins ((md Model) (m (map str ten/Tensor))) -> (list ten/Tensor)
+  (append (at-keys m (model-keys md)) (if (has m "a.wh") (list (get m "a.wh")) nil)))
+
+;; The infer outputs, or the train outputs (loss, then the gradient of every parameter key).
+(def- graph-outs ((md Model) (p sym) (train bool) (m (map str ten/Tensor))) -> (list ten/Tensor)
+  (if train
+    (let ((vg (ag/value-and-grad (lambda (q) (funcall (model-loss md) p (merge-into m q (model-pkeys md))))
+                                 (pick m (model-pkeys md) (map)))))
+      (cons (car vg) (at-keys (cdr vg) (model-pkeys md))))
+    (funcall (model-infer md) p m)))
+
+;; The sub-map of m at ks.
+(def- pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
+
+;; Compiles (ml-plan-compile!) and runs one graph, downloading every output as a host f64 list (plan freed,
+;; outputs freed).
+(def- run-plan! ((sess rt/RtSession) (md Model) (m (map str ten/Tensor)) (p sym) (train bool)) -> (list (list f64))
+  (!io !fs !fs-ro !net !try)
+  (let* ((ins (plan-ins md m))
+         (plan (ok (cat "compile " (model-name md) " " (str p)) (xr/ml-plan-compile! sess ins (graph-outs md p train m))))
+         (outs (ok (cat "run " (model-name md) " " (str p)) (xr/ml-plan-run! sess plan ins nil)))
+         (host (download-all! sess outs)))
+    (xr/ml-plan-free! sess plan)
+    host))
+
+;; Downloads and frees result tensors.
+(def- download-all! ((sess rt/RtSession) (ts (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((v (ok "download output" (xr/ml-to-host-list! sess (car ts)))))
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (cons v (download-all! sess (cdr ts))))))
+
+;; Normwise relative error ||a - b|| / max(||b||, 1e-12) of two host lists (1e30 on length mismatch or NaN).
+(def- rel-err ((a (list f64)) (b (list f64))) -> f64
+  (if (not (fx= (length a) (length b)))
+    1.0e30
+    (let* ((sums (rel-sums a b 0.0 0.0))
+           (e (f64/ (f64sqrt (car sums)) (let ((n (f64sqrt (cdr sums)))) (if (f64< n 1.0e-12) 1.0e-12 n)))))
+      (if (f64= e e) e 1.0e30))))
+
+;; (sum (a - b)^2 . sum b^2).
+(def- rel-sums ((a (list f64)) (b (list f64)) (d2 f64) (b2 f64)) -> (pair f64 f64)
+  (if (null a)
+    (cons d2 b2)
+    (let ((d (f64- (car a) (car b))))
+      (rel-sums (cdr a) (cdr b) (f64+ d2 (f64* d d)) (f64+ b2 (f64* (car b) (car b)))))))
+
+;; Worst relative error over corresponding outputs.
+(def- worst ((xs (list (list f64))) (ys (list (list f64))) (best f64)) -> f64
+  (cond
+    ((not (fx= (length xs) (length ys))) 1.0e30)
+    ((null xs) best)
+    (t (let ((e (rel-err (car xs) (car ys)))) (worst (cdr xs) (cdr ys) (if (f64> e best) e best))))))
+
+;; Normwise relative error over all outputs concatenated (the whole gradient vector), 1e30 on a shape mismatch.
+(def- global-err ((xs (list (list f64))) (ys (list (list f64))) (d2 f64) (b2 f64)) -> f64
+  (cond
+    ((not (fx= (length xs) (length ys))) 1.0e30)
+    ((null xs) (let ((e (f64/ (f64sqrt d2) (let ((n (f64sqrt b2))) (if (f64< n 1.0e-12) 1.0e-12 n))))) (if (f64= e e) e 1.0e30)))
+    ((not (fx= (length (car xs)) (length (car ys)))) 1.0e30)
+    (t (let ((r (rel-sums (car xs) (car ys) d2 b2))) (global-err (cdr xs) (cdr ys) (car r) (cdr r))))))
+
+;; Runs one model on sess in FP32 and BF16 (infer and train) and checks both against the CPU golden outputs
+;; (computed on sess when golden is nil); returns (fp32-infer fp32-train bf16-infer bf16-train).
+(def- model-case! ((sess rt/RtSession) (label str) (md Model) (golden any) (tol32 f64)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((m (upload-model! sess md))
+         (i32 (run-plan! sess md m 'f32 nil))
+         (t32 (run-plan! sess md m 'f32 t))
+         (i16 (run-plan! sess md m 'bf16 nil))
+         (t16 (run-plan! sess md m 'bf16 t))
+         (gi (if (null golden) i32 (at golden 0)))
+         (gt (if (null golden) t32 (at golden 1)))
+         (e16 (if (null golden) 0.0 (f64max (worst i16 (at golden 2) 0.0) (global-err t16 (at golden 3) 0.0 0.0))))
+         (e32 (f64max (worst i32 gi 0.0) (global-err t32 gt 0.0 0.0)))
+         (ei (worst i16 gi 0.0))
+         (el (rel-err (car t16) (car gt)))
+         (et (global-err (cdr t16) (cdr gt) 0.0 0.0)))
+    (free-all! sess (map-handles m (map-keys m)))
+    (check (cat label " " (model-name md) " FP32 vs golden: " (str e32)) (f64< e32 tol32))
+    (check (cat label " " (model-name md) " BF16 infer vs FP32 golden: " (str ei)) (f64< ei 3.0e-2))
+    (check (cat label " " (model-name md) " BF16 train loss vs FP32 golden: " (str el)) (f64< el 1.0e-2))
+    (check (cat label " " (model-name md) " BF16 train gradient (" (str (length (model-pkeys md))) " tensors) vs FP32 golden: "
+                (str et))
+           (f64< et 1.0e-1))
+    (check (cat label " " (model-name md) " BF16 vs CPU BF16: " (str e16)) (f64< e16 2.0e-2))
+    (print (cat "[PASS] " label " " (model-name md) ": FP32 err " (str e32) ", BF16 infer err " (str ei) ", BF16 loss err "
+                (str el) ", BF16 gradient err " (str et) " (" (str (length (cdr t16))) " grads) vs the CPU FP32 golden; "
+                "BF16 vs CPU BF16 " (str e16)))
+    (list i32 t32 i16 t16)))
+
+;; f64 maximum.
+(def- f64max ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))
+
+;; Runtime handles of the realized tensors of m.
+(def- map-handles ((m (map str ten/Tensor)) (ks (list str))) -> (list i64)
+  (if (null ks) nil (cons (ten/tensor-rt-handle (get m (car ks))) (map-handles m (cdr ks)))))
+
+;; The three models at test size.
+(def- models () -> (list Model)
+  (list (dlrm-model 64 32 200 64) (mtml-model 64 48 64) (session-model 16 12 32 300)))
+
+;; CPU gate: known CAST answers and every model (FP32 golden = the CPU FP32 graph).
+(def- cpu-gate! ((cpu rt/RtSession)) -> (list any) (!io !fs !fs-ro !net !try)
+  (answers! cpu "CPU" (answers))
+  (cpu-models! cpu (models)))
+
+;; Tail loop of cpu-gate!: golden outputs per model.
+(def- cpu-models! ((cpu rt/RtSession) (ms (list Model))) -> (list any) (!io !fs !fs-ro !net !try)
+  (if (null ms) nil (cons (model-case! cpu "CPU" (car ms) nil 1.0) (cpu-models! cpu (cdr ms)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: live CUDA
+;; ---------------------------------------------------------------------------
+
+;; The six CAST pairs.
+(def- pairs () -> (list (pair sym sym))
+  (list (cons 'f32 'bf16) (cons 'f32 'f16) (cons 'bf16 'f32) (cons 'f16 'f32) (cons 'bf16 'f16) (cons 'f16 'bf16)))
+
+;; Runs CAST src -> dst of n elements as eager, plan and captured CUDA Graph on the GPU and as eager on the CPU:
+;; every result bit-identical.
+(def- cast-case! ((cpu rt/RtSession) (gpu rt/RtSession) (src sym) (dst sym) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hc (up-pattern! cpu src n))
+         (hg (up-pattern! gpu src n))
+         (oc (cast-eager! cpu dst hc))
+         (want (bytes! cpu oc))
+         (og (cast-eager! gpu dst hg))
+         (eager (bytes! gpu og))
+         (pid (ok "plan" (rt/rt-plan-create gpu 1 (list 0) (list (cat "CAST " (str dst) " p:0")))))
+         (ph (car (ok "plan run" (rt/rt-plan-run gpu pid (list hg) nil))))
+         (planned (bytes! gpu ph))
+         (_b (raw! gpu "CGRAPH_BEGIN"))
+         (gh (cast-eager! gpu dst hg))
+         (gid (raw! gpu "CGRAPH_END"))
+         (_r (raw! gpu (cat "CGRAPH_RUN " gid " 1 3")))
+         (replayed (bytes! gpu gh)))
+    (raw! gpu (cat "CGRAPH_FREE " gid))
+    (rt/rt-plan-free gpu pid)
+    (free-all! cpu (list hc oc))
+    (free-all! gpu (list hg og ph gh))
+    (check (cat "CAST " (str src) " -> " (str dst) " n=" (str n) ": " (str (len want)) " bytes")
+           (fx= (len want) (fx* n (dt-bytes dst))))
+    (check (cat "eager CUDA CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal eager want))
+    (check (cat "PLAN_RUN CUDA CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal planned want))
+    (check (cat "CUDA Graph CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal replayed want))
+    t))
+
+;; One raw daemon request; returns the payload after "OK 7" (fails on an error reply).
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+;; Every pair at every size.
+(def- cast-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (ps (list (pair sym sym))) (ns (list i64))) -> i64
+  (!io !fs !fs-ro !net !try)
+  (cond
+    ((null ps) 0)
+    ((null ns) (cast-suite! cpu gpu (cdr ps) (list 0 1 3 7 15 16 17 65537)))
+    (t (cast-case! cpu gpu (car (car ps)) (cdr (car ps)) (car ns))
+       (fx+ 1 (cast-suite! cpu gpu ps (cdr ns))))))
+
+;; An auto-captured plan (ALIEN_ML_PLAN_CGRAPH=1 daemon): f32 -> bf16 -> f16 -> f32 chains replayed as one graph,
+;; bit-identical to the CPU, with PLAN_INFO reporting replays.
+(def- plan-graph! ((cpu rt/RtSession) (pg rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((lines (list "CAST bf16 p:0" "CAST f16 r:0" "CAST f32 r:1" "CAST f16 p:0" "CAST bf16 r:3"))
+         (hc (up-pattern! cpu 'f32 4099))
+         (hg (up-pattern! pg 'f32 4099))
+         (pc (ok "cpu plan" (rt/rt-plan-create cpu 1 (list 2 4) lines)))
+         (want (ok "cpu run" (rt/rt-plan-run cpu pc (list hc) nil)))
+         (pid (ok "gpu plan" (rt/rt-plan-create pg 1 (list 2 4) lines)))
+         (runs (plan-runs! pg pid hg 6 nil))
+         (info (ok "PLAN_INFO" (rt/rt-plan-info pg pid))))
+    (check (cat "auto-captured plan replays: " info) (and (s/contains info "cgraph=1") (not (s/contains info "replays=0 "))))
+    (check "auto-captured plan CAST chains bit-identical to CPU"
+           (and (equal (bytes! pg (car runs)) (bytes! cpu (car want))) (equal (bytes! pg (cadr runs)) (bytes! cpu (cadr want)))))
+    (free-all! cpu (cons hc want))
+    (free-all! pg (cons hg runs))
+    (rt/rt-plan-free cpu pc)
+    (rt/rt-plan-free pg pid)
+    (print (cat "[PASS] auto-captured plan CUDA Graph: CAST chains bit-identical to CPU (" info ")"))
+    t))
+
+;; Runs a plan n times, freeing all but the last outputs.
+(def- plan-runs! ((sess rt/RtSession) (pid i64) (h i64) (n i64) (prev (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    prev
+    (let ((_f (free-all! sess prev)))
+      (plan-runs! sess pid h (fx- n 1) (ok "plan run" (rt/rt-plan-run sess pid (list h) nil))))))
+
+;; A fresh CUDA daemon whose very first CAST of each pair runs inside a capture: replays bit-identical to the CPU.
+(def- fresh-capture-live! ((cpu rt/RtSession) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((got (fresh-capture! bin 65537))
+        (want (cpu-casts! cpu (pairs) 65537)))
+    (check "fresh daemon first CAST inside a CUDA Graph capture bit-identical to CPU" (equal got want))
+    (print "[PASS] fresh CUDA daemon: first CAST (6 pairs, n=65537) inside CGRAPH_BEGIN ... CGRAPH_END bit-identical to CPU")
+    t))
+
+;; Eager CPU CAST bytes of every pair at n.
+(def- cpu-casts! ((cpu rt/RtSession) (ps (list (pair sym sym))) (n i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null ps)
+    nil
+    (let* ((h (up-pattern! cpu (car (car ps)) n))
+           (o (cast-eager! cpu (cdr (car ps)) h))
+           (b (bytes! cpu o)))
+      (free-all! cpu (list h o))
+      (cons b (cpu-casts! cpu (cdr ps) n)))))
+
+;; Loaded kernel count of a daemon (KERNEL_LIST entries).
+(def- kernels ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (length (s/split-ws (s/trim (ok "KERNEL_LIST" (rt/rt-kernel-list-payload sess))))))
+
+;; A bf16 full-tensor sum (numel >= 1024) next to an unfolded bf16 view runs eagerly through ml-exec-compiled!:
+;; the preloaded reduce:wide-sum:f32 kernel serves it, so no run loads a kernel, and the sum is exact.
+(def- wide-sum-live! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (ok "x" (xr/ml-upload-tensor! gpu (ten/tensor-from-f32-list '(64 32) (quarters 2048 nil)))))
+         (xh (car (ok "x bf16" (xr/ml-run! gpu (list (bl/t-to-bf16 x)) nil))))
+         (cg (ok "compile bf16 sum" (frt/ml-compile-fast gpu "bf16sum" 1
+                                                         (lambda (xs) (list (ops/t-sum (car xs) nil nil) (ten/t-transpose (car xs) 0 1)))
+                                                         (list (list "x" 'bf16 '(64 32))) nil)))
+         (k0 (kernels gpu))
+         (o1 (download-all! gpu (ok "exec 1" (frt/ml-exec-compiled! gpu cg (list xh) nil))))
+         (k1 (kernels gpu))
+         (o2 (download-all! gpu (ok "exec 2" (frt/ml-exec-compiled! gpu cg (list xh) nil))))
+         (k2 (kernels gpu)))
+    (frt/ml-free-compiled! gpu cg)
+    (free-all! gpu (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle xh)))
+    (check (cat "bf16 full-tensor sum kernel leak: " (str k0) " -> " (str k1) " -> " (str k2)) (and (fx= k0 k1) (fx= k1 k2)))
+    (check (cat "bf16 full-tensor sum: " (format-sexp (car o1))) (and (equal (car o1) (list 1536.0)) (equal o1 o2)))
+    (print (cat "[PASS] bf16 full-tensor sum via eager ml-exec-compiled!: 0 kernels loaded per run (" (str k0) " loaded)"))
+    t))
+
+;; n values cycling through 0, 0.25, ..., 1.5 (exact in bf16).
+(def- quarters ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (quarters (fx- n 1) (cons (f64* 0.25 (f64 (fxmod n 7))) acc))))
+
+;; The autograd CAST backward through ml-plan-compile! on both daemons: bit-identical gradients.
+(def- autograd-live! ((cpu rt/RtSession) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((c (autograd-run! cpu))
+        (g (autograd-run! gpu)))
+    (check "CUDA autograd CAST backward bit-identical to CPU" (equal c g))
+    (print "[PASS] autograd CAST backward (f32 -> bf16 -> f16 -> f32): CUDA plan bit-identical to CPU")
+    t))
+
+;; Gradient of sum(f32(f16(bf16(x))) * w) w.r.t. x and w as raw bytes.
+(def- autograd-run! ((sess rt/RtSession)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((x (ok "x" (xr/ml-upload-tensor! sess (rand-t 51 '(1031) 3.0))))
+         (w (ok "w" (xr/ml-upload-tensor! sess (rand-t 53 '(1031) 2.0))))
+         (vg (ag/value-and-grad (lambda (p) (ops/t-sum (ops/t-mul (bl/t-to-f32 (bl/t-to-f16 (bl/t-to-bf16 (get p "x")))) (get p "w")) nil nil))
+                                (put (put (map) "x" x) "w" w)))
+         (plan (ok "compile grad" (xr/ml-plan-compile! sess (list x w) (list (get (cdr vg) "x") (get (cdr vg) "w")))))
+         (outs (ok "run grad" (xr/ml-plan-run! sess plan (list x w) nil)))
+         (r (list (bytes! sess (ten/tensor-rt-handle (car outs))) (bytes! sess (ten/tensor-rt-handle (cadr outs))))))
+    (xr/ml-plan-free! sess plan)
+    (free-all! sess (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle w) (ten/tensor-rt-handle (car outs))
+                          (ten/tensor-rt-handle (cadr outs))))
+    r))
+
+;; ml-compile-fast on DLRM and MTML (infer and train): BF16 matches the ml-plan-compile! BF16 graph.
+(def- fast-case! ((gpu rt/RtSession) (md Model)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m (upload-model! gpu md))
+         (ks (append (model-keys md) (if (has m "a.wh") (list "a.wh") nil)))
+         (specs (specs-of m ks))
+         (want-i (run-plan! gpu md m 'bf16 nil))
+         (want-t (run-plan! gpu md m 'bf16 t))
+         (got-i (run-fast! gpu md ks specs m nil))
+         (got-t (run-fast! gpu md ks specs m t))
+         (e (f64max (worst got-i want-i 0.0) (worst got-t want-t 0.0))))
+    (free-all! gpu (map-handles m (map-keys m)))
+    (check (cat "ml-compile-fast " (model-name md) " BF16 vs ml-plan-compile!: " (str e)) (f64< e 1.0e-5))
+    (print (cat "[PASS] ml-compile-fast " (model-name md) " BF16 infer + train match ml-plan-compile! (err " (str e) ")"))
+    t))
+
+;; Input specs (name dtype shape) of the realized tensors at ks.
+(def- specs-of ((m (map str ten/Tensor)) (ks (list str))) -> (list any)
+  (if (null ks)
+    nil
+    (let ((x (get m (car ks)))) (cons (list (car ks) (ten/tensor-dtype x) (ten/tensor-shape x)) (specs-of m (cdr ks))))))
+
+;; Rebuilds the tensor map from symbolic inputs in key order.
+(def- zip-map ((ks (list str)) (xs (list any)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (zip-map (cdr ks) (cdr xs) (put acc (car ks) (car xs)))))
+
+;; Compiles one BF16 graph with ml-compile-fast and runs it.
+(def- run-fast! ((gpu rt/RtSession) (md Model) (ks (list str)) (specs (list any)) (m (map str ten/Tensor)) (train bool))
+  -> (list (list f64)) (!io !fs !fs-ro !net !try)
+  (let* ((cg (ok (cat "ml-compile-fast " (model-name md))
+                 (frt/ml-compile-fast gpu (model-name md) 1 (lambda (xs) (graph-outs md 'bf16 train (zip-map ks xs (map)))) specs nil)))
+         (outs (ok "exec" (frt/ml-exec-compiled! gpu cg (at-keys m ks) nil)))
+         (host (download-all! gpu outs)))
+    (frt/ml-free-compiled! gpu cg)
+    host))
+
+;; True when the ALIEN_ML_CR9_ONLY selection is empty or names this gate (cast, autograd, models, fast).
+(def- want ((only str) (gate str)) -> bool
+  (or (equal only "") (equal only gate)))
+
+;; Every live gate with leak checks on both daemons.
+(def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (pg rt/RtSession) (golden (list any)) (only str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((l0c (live cpu))
+         (l0g (live gpu)))
+    (if (want only "cast")
+      (progn (answers! gpu "CUDA" (answers))
+             (print (cat "[PASS] " (str (cast-suite! cpu gpu (pairs) (list 0 1 3 7 15 16 17 65537)))
+                         " CAST cases (6 pairs x n in 0..65537): eager, PLAN_RUN and CUDA Graph bit-identical to CPU"))
+             (plan-graph! cpu pg))
+      t)
+    (if (want only "fast") (wide-sum-live! gpu) t)
+    (if (want only "autograd") (autograd-live! cpu gpu) t)
+    (if (want only "models") (gpu-models! gpu (models) golden) t)
+    (if (want only "fast") (and (fast-case! gpu (car (models))) (fast-case! gpu (cadr (models)))) t)
+    (check (cat "CPU handle leak " (str l0c) " -> " (str (live cpu))) (fx= l0c (live cpu)))
+    (check (cat "CUDA handle leak " (str l0g) " -> " (str (live gpu))) (fx= l0g (live gpu)))
+    (print (cat "[PASS] zero leaked handles (cpu " (str l0c) ", cuda " (str l0g) ")"))
+    t))
+
+;; Every model on the GPU against its CPU FP32 golden.
+(def- gpu-models! ((gpu rt/RtSession) (ms (list Model)) (golden (list any))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ms)
+    t
+    (let ((_r (model-case! gpu "CUDA" (car ms) (car golden) 2.0e-4)))
+      (gpu-models! gpu (cdr ms) (cdr golden)))))
+
+;; Writes a CUDA launcher that exports env before the daemon.
+(def- launcher! ((dir str) (bin str) (name str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check "write CUDA launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Starts the CUDA daemons, runs the live suite and stops them even when a check fails.
+(def- live! ((bin str) (dir str) (cpu rt/RtSession) (golden (list any))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (check "live CUDA cannot allow a mock" (not (equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1")))
+  (if (want (sh/getenv-or "ALIEN_ML_CR9_ONLY" "") "cast") (fresh-capture-live! cpu bin) t)
+  (let* ((gpu (ok "cuda daemon" (rt/rt-start bin "cuda")))
+         (pg (ok "plan-graph daemon" (rt/rt-start (launcher! dir bin "cuda-pg" "ALIEN_ML_PLAN_CGRAPH=1") "cuda")))
+         (r (xa-try (lambda ()
+                      (check (cat "backend " (rt/rtsession-backend gpu)) (equal (rt/rtsession-backend gpu) "cuda"))
+                      (live-suite! cpu gpu pg golden (sh/getenv-or "ALIEN_ML_CR9_ONLY" ""))))))
+    (rt/rt-stop gpu)
+    (rt/rt-stop pg)
+    (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; The daemon gates: CPU known answers and models, then the opt-in live CUDA suite.
+(def- daemon-gates! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (daemon))
+         (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (r (xa-try (lambda ()
+                      (mock-capture-gate! bin dir)
+                      (let ((golden (cpu-gate! cpu)))
+                        (if (equal (sh/getenv-or "ALIEN_ML_CR9_GPU" "0") "1")
+                          (live! bin dir cpu golden)
+                          (print "[SKIP] live CUDA CAST / full-model BF16: set ALIEN_ML_CR9_GPU=1 within an exclusive GPU allocation")))))))
+    (rt/rt-stop cpu)
+    (check (cat "daemon gates: " (str (at r 1))) (eq (at r 0) 'ok))))
+
+;; Runs every gate with scratch cleanup even on a failing assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr9-bf16"))
+         (r (xa-try (lambda ()
+                      (ptx-gate! dir)
+                      (lowering-gate)
+                      (rewrite-gate)
+                      (autograd-gate)
+                      (daemon-gates! dir)))))
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "M13_CR9_BF16_FULLMODEL_PASSED")
+    0))

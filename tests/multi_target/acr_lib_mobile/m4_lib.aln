@@ -1,0 +1,205 @@
+;;; tests/multi_target/acr_lib_mobile/m4_lib.aln -- --acr --lib --lib-prefix m4_ fixture behind m4_host.c: export-c
+;;; entry points that run real green-actor workloads from the calling host thread (fanout, ping-pong, recv-timeout
+;;; timers on the reactor, TCP 127.0.0.1 and AF_UNIX echo, dirty-I/O file round trips), so every ACR scheduler,
+;;; reactor and dirty-I/O thread is started before m4_alien_lib_shutdown stops and joins them.
+
+(import acr_net)
+
+;; Fanout child: reply i * i to the parent.
+(def- m4-sq ((parent pid) (i i64)) !actors
+  (send parent (fx* i i)))
+
+;; Spawn fanout children i..n-1 (alternating top-level functions and heap-capturing closures to cover capture pooling).
+(def- m4-spawn-sq ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n)
+    n
+    (progn
+      (if (fx= (fxand i 1) 0)
+        (let ((p (cons i i)))
+          (spawn (lambda () (send me (fx* (car p) (cdr p)))) nil))
+        (spawn m4-sq (list me i)))
+      (m4-spawn-sq me (fx+ i 1) n))))
+
+;; Sum n integer replies (-1 on a 10 s timeout).
+(def- m4-sum ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-timeout 10000)))
+      (if (pairp r) (m4-sum (fx- n 1) (fx+ acc (cdr r))) -1))))
+
+;; Fan n green actors out from the host thread and sum their replies (sum of i * i for i < n).
+(def m4-fan ((n i64)) -> i64 !actors
+  (let ((me (self)))
+    (m4-spawn-sq me 0 n)
+    (m4-sum n 0)))
+
+;; Echo n messages back to parent, then exit.
+(def- m4-echo ((parent pid) (n i64)) !actors
+  (if (fx<= n 0)
+    nil
+    (progn
+      (send parent (recv))
+      (m4-echo parent (fx- n 1)))))
+
+;; Ping-pong rounds i..n-1 against peer, counting replies equal to their list payload.
+(def- m4-rounds ((peer pid) (i i64) (n i64) (good i64)) -> i64 !actors
+  (if (fx>= i n)
+    good
+    (let* ((payload (list 'round i (cat "r-" (str i))))
+           (_s (send peer payload))
+           (r (recv-timeout 10000)))
+      (m4-rounds peer (fx+ i 1) n (if (and (pairp r) (equal (cdr r) payload)) (fx+ good 1) good)))))
+
+;; n-round ping-pong between the host thread and one green echo actor; returns the matching round count.
+(def m4-ping ((n i64)) -> i64 !actors
+  (let ((peer (spawn m4-echo (list (self) n))))
+    (m4-rounds peer 0 n 0)))
+
+;; Timer child: wait 30 ms on an empty mailbox, then report 'late.
+(def- m4-late ((parent pid)) !actors
+  (let ((r (recv-timeout 30)))
+    (send parent (if (null r) 'late 'early))))
+
+;; recv-timeout contract on the host thread: nil on an empty mailbox, (ok . late) once a green timer fired after
+;; at least 25 ms. Returns 1 or 0.
+(def m4-timers () -> i64 (!io !actors)
+  (let* ((t0 (acr_net/acr-monotonic-ns))
+         (e0 (null (recv-timeout 0)))
+         (e1 (null (recv-timeout 15)))
+         (_c (spawn m4-late (list (self))))
+         (r (recv-timeout 5000))
+         (dt (fx- (acr_net/acr-monotonic-ns) t0)))
+    (if (and e0 e1 (pairp r) (eq (cdr r) 'late) (fx>= dt 25000000)) 1 0)))
+
+;; TCP echo server: accept n connections, echo one message each, then report done.
+(def- m4-tcp-server ((lfd i64) (n i64) (parent pid)) (!io !actors)
+  (if (fx<= n 0)
+    (send parent (cons 'srv t))
+    (let ((cfd (acr_net/acr-tcp-accept lfd 10000)))
+      (if (null cfd)
+        (send parent (cons 'srv nil))
+        (let ((m (acr_net/acr-tcp-read cfd 4096 10000)))
+          (if (stringp m) (acr_net/acr-tcp-write cfd (cat "echo:" m) 10000) nil)
+          (acr_net/acr-tcp-close cfd)
+          (m4-tcp-server lfd (fx- n 1) parent))))))
+
+;; TCP client: connect to 127.0.0.1:port, send one line and report whether the echo matched.
+(def- m4-tcp-client ((port i64) (cid i64) (parent pid)) (!io !actors)
+  (let ((fd (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+    (if (null fd)
+      (send parent (cons 'cli nil))
+      (let* ((msg (cat "hello-" (str cid)))
+             (_w (acr_net/acr-tcp-write fd msg 10000))
+             (r (acr_net/acr-tcp-read fd 4096 10000)))
+        (acr_net/acr-tcp-close fd)
+        (send parent (cons 'cli (equal r (cat "echo:" msg))))))))
+
+;; Spawn TCP clients i..n-1.
+(def- m4-spawn-tcp ((port i64) (i i64) (n i64) (me pid)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn m4-tcp-client (list port i me))
+      (m4-spawn-tcp port (fx+ i 1) n me))))
+
+;; Count n (tag . t) replies (stops at a 10 s timeout).
+(def- m4-tally ((n i64) (good i64)) -> i64 !actors
+  (if (fx<= n 0)
+    good
+    (let ((r (recv-timeout 10000)))
+      (cond
+        ((not (pairp r)) good)
+        ((and (pairp (cdr r)) (eq (cdr (cdr r)) t)) (m4-tally (fx- n 1) (fx+ good 1)))
+        (t (m4-tally (fx- n 1) good))))))
+
+;; Check library signal opt-in fails closed, then count successful TCP echoes plus the server's reply.
+(def m4-tcp ((n i64)) -> i64 (!io !actors)
+  (if (or (acr_net/acr-signal-arm) (not (null (acr_net/acr-signal-wait 0))))
+    -2
+    (let ((lp (acr_net/acr-tcp-listen 0)))
+      (if (not (pairp lp))
+        -1
+        (let* ((lfd (car lp))
+               (me (self))
+               (_s (spawn m4-tcp-server (list lfd n me)))
+               (_c (m4-spawn-tcp (cdr lp) 0 n me))
+               (good (m4-tally (fx+ n 1) 0)))
+          (acr_net/acr-tcp-close lfd)
+          good)))))
+
+;; AF_UNIX echo handler for one accepted connection.
+(def- m4-ux-handler ((ch i64)) (!net !actors)
+  (let ((line (unix-read-line ch)))
+    (if (stringp line) (unix-write ch (cat "ECHO:" line "\n")) nil)
+    (unix-close ch)))
+
+;; AF_UNIX accept loop for n connections.
+(def- m4-ux-server ((lh i64) (n i64)) (!net !actors)
+  (if (fx<= n 0)
+    t
+    (let ((ch (unix-accept lh)))
+      (if (null ch) nil (spawn m4-ux-handler (list ch)))
+      (m4-ux-server lh (fx- n 1)))))
+
+;; AF_UNIX client actor: one echoed line, reported as (ux . ok).
+(def- m4-ux-client ((path str) (cid i64) (parent pid)) (!net !actors)
+  (let ((ch (unix-connect path)))
+    (if (null ch)
+      (send parent (cons 'ux nil))
+      (let* ((msg (cat "ux-" (str cid)))
+             (_w (unix-write ch (cat msg "\n")))
+             (r (unix-read-line-bounded ch 4096 5000)))
+        (unix-close ch)
+        (send parent (cons 'ux (equal r (cat "ECHO:" msg))))))))
+
+;; Spawn AF_UNIX clients i..n-1.
+(def- m4-spawn-ux ((path str) (i i64) (n i64) (me pid)) (!net !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn m4-ux-client (list path i me))
+      (m4-spawn-ux path (fx+ i 1) n me))))
+
+;; n green AF_UNIX clients against a green server on dir/m4_acr_<id>.sock; returns the matching echo count.
+(def m4-ux ((dir str) (id i64) (n i64)) -> i64 (!net !fs !fs-ro !actors)
+  (let* ((path (cat dir "/m4_acr_" (str id) ".sock"))
+         (_u (if (null (sys-stat path)) t (sys-unlink path)))
+         (lh (unix-listen path)))
+    (if (null lh)
+      -1
+      (let* ((_s (spawn m4-ux-server (list lh n)))
+             (_c (m4-spawn-ux path 0 n (self)))
+             (good (m4-tally n 0)))
+        (unix-close lh)
+        (sys-unlink path)
+        good))))
+
+;; Green file worker: write, append and read back dir/m4_acr_<id>_<k>.txt through the dirty-I/O pool.
+(def- m4-file-actor ((dir str) (id i64) (k i64) (parent pid)) (!fs !fs-ro !actors)
+  (let* ((path (cat dir "/m4_acr_" (str id) "_" (str k) ".txt"))
+         (_w (write-file path (cat "line-" (str k) "\n")))
+         (_a (append-file path "tail\n"))
+         (r (read-file path)))
+    (sys-unlink path)
+    (send parent (cons 'file (equal r (cat "line-" (str k) "\ntail\n"))))))
+
+;; Spawn file workers k..n-1.
+(def- m4-spawn-file ((dir str) (id i64) (k i64) (n i64) (me pid)) (!fs !fs-ro !actors)
+  (if (fx>= k n)
+    t
+    (progn
+      (spawn m4-file-actor (list dir id k me))
+      (m4-spawn-file dir id (fx+ k 1) n me))))
+
+;; n concurrent green dirty-I/O file round trips under dir; returns the matching count.
+(def m4-file ((dir str) (id i64) (n i64)) -> i64 (!fs !fs-ro !actors)
+  (progn
+    (m4-spawn-file dir id 0 n (self))
+    (m4-tally n 0)))
+
+(export-c "m4_fan" m4-fan ((n i64)) -> i64)
+(export-c "m4_ping" m4-ping ((n i64)) -> i64)
+(export-c "m4_timers" m4-timers () -> i64)
+(export-c "m4_tcp" m4-tcp ((n i64)) -> i64)
+(export-c "m4_ux" m4-ux ((dir c-str) (id i64) (n i64)) -> i64)
+(export-c "m4_file" m4-file ((dir c-str) (id i64) (n i64)) -> i64)

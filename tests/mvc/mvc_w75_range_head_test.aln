@@ -1,0 +1,613 @@
+;;; tests/mvc/mvc_w75_range_head_test.aln -- Wave 7.5 MVC HEAD framing and storage byte ranges
+;;; Covers: live MVC HEAD with the exact GET Content-Length (HTML, JSON, empty) and an omitted Content-Length for a
+;;; deferred HTML page (RFC 9110 8.6), Wave 7 head-certified and uncertified bodyless HEAD parity (no generated
+;;; ETag, no Content-Encoding, 200 on conditional requests), and storage-download-range! on LocalFsStore (a
+;;; multi-MB blob served as a 64-byte pread slice, 206, 416, If-Range strong/weak, HEAD with zero bytes read),
+;;; MemoryStore and S3SigV4Store against loopback mock origins (honest with lower/upper/mixed-case range units,
+;;; capped forwarded Range, Range-ignoring, corrupt and hostile Content-Range origins, empty-blob suffix ranges),
+;;; plus repeated Range field lines and non-positive read caps.
+;;; Run with (-O1 and -O2; ALIEN_MVC_TEST_DIR must name an empty private directory):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w75_range_head_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.http_cond :as hc)
+(import web.server :as srv)
+(import web.compress_core :as cmpc)
+(import web.compress :as cmp)
+(import mvc.core :as core)
+(import mvc.types :as mvc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.router :as router)
+(import mvc.controller :as ctrl)
+(import mvc.ext_core :as ext)
+(import mvc.app :as app)
+(import mvc.storage_core :as sc)
+(import mvc.storage :as storage)
+(import sh :as sh)
+
+;; Fail with an exact regression label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "mvc_w75_range_head_test FAIL: " label))))
+
+;; Unwrap a fixture Result or fail with its label.
+(def- (must a e) ((label str) (r (res/Result a e))) -> a
+  (match r ((res/Ok v) v) ((res/Err _) (error (cat "mvc_w75_range_head_test FAIL: " label)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Controller, routes and apps
+;; ---------------------------------------------------------------------------
+
+;; Row name of a deferred table page.
+(def- row-name ((i i64)) -> str (cat "row-" (str i)))
+
+;; Row link of a deferred table page.
+(def- row-url ((i i64)) -> str (cat "/r/" (str i)))
+
+;; Fixture actions: bytes, HTML, a deferred page, an empty body and two bearer routes for HEAD certification.
+(ctrl/defcontroller W75Ctrl ((svc app/MvcServices))
+  (:action page ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-page ctx (html/html-render-safe (html/h-el 'p nil (list (html/h-text "hello head framing"))))))
+  (:action json ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-json 200 "{\"ok\":true,\"n\":12345}"))
+  (:action deferred ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-html-safe 200 nil
+                       (html/html-render-table-page-safe "T" 0 40 (lambda ((i i64)) -> str (row-name i))
+                         (lambda ((i i64)) -> str (row-url i)) "open"))))
+  (:action blank ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-empty 200)))
+  (:action bearer-etag ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (mvc/mvc-resp-of (wt/resp-with-header (wt/resp-text 200 "bearer-payload") "ETag" "\"bx\"")))
+  (:action bearer-notag ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-status 200 "bearer-no-tag")))
+
+;; Session routes for live framing plus bearer routes certified for HEAD.
+(router/defroutes w75-routes ((svc app/MvcServices))
+  (:get "/page" (W75Ctrl page) :as page)
+  (:get "/json" (W75Ctrl json) :as json)
+  (:get "/deferred" (W75Ctrl deferred) :as deferred)
+  (:get "/blank" (W75Ctrl blank) :as blank)
+  (:scope "/api" :auth :bearer
+    (:get "/etag" (W75Ctrl bearer-etag) :as api-etag)
+    (:get "/notag" (W75Ctrl bearer-notag) :as api-notag)))
+
+;; Plain live app (no extension seam).
+(app/defapp HeadApp
+  (:params ((p i64)))
+  (:port p)
+  (:dev-ephemeral-secret t)
+  (:routes w75-routes w75-routes-dispatch))
+
+;; Live app with the Wave 7 compression seam.
+(app/defapp HeadExtApp
+  (:params ((p i64) (ex app/MvcExtOpts)))
+  (:port p)
+  (:dev-ephemeral-secret t)
+  (:routes w75-routes w75-routes-dispatch)
+  (:ext ex))
+
+;; Fixed 32-byte HS256 test secret.
+(def- secret32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; Valid HS256 JWT for test-iss / test-aud at wall-clock seconds.
+(def- sign-test-jwt ((key str)) -> str !io
+  (let* ((now (sys-wall-seconds))
+         (hdr (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+         (pl (crypto/base64url-nopad-encode
+               (cat "{\"sub\":\"u1\",\"iss\":\"test-iss\",\"aud\":\"test-aud\",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 600)) "}")))
+         (si (cat hdr "." pl)))
+    (cat si "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 key si)))))
+
+;; In-process MvcAppCfg with a pinned HS256 bearer profile.
+(def- local-cfg ((jwt mw/JwtProfile)) -> app/MvcAppCfg
+  (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "" nil 0 1 nil nil jwt nil nil
+    (proxy/trusted-proxy-empty-cfg) nil nil nil))
+
+;; Synthetic request for in-process dispatch.
+(def- mk-req ((method str) (path str) (hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method path "" "127.0.0.1" (cons (cons "host" "127.0.0.1") hs) #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Convert the route doc vector to a list.
+(def- doc-list ((v (vec core/RouteDoc)) (i i64) (acc (list core/RouteDoc))) -> (list core/RouteDoc)
+  (if (fx< i 0) acc (doc-list v (fx- i 1) (cons (at v i) acc))))
+
+;; Gzip encoder over the fixture inventory certifying /api/etag and /api/notag for HEAD.
+(def- encoder () -> ext/ExtEncoder
+  (let* ((rt (match (w75-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (docs (let ((v (router/mvcroutes-docs rt))) (doc-list v (fx- (len v) 1) nil)))
+         (plan (must "compress plan" (cmpc/compress-cfg-validate
+                                       (cmpc/make-compresscfg 1 1 262144 (list (hc/CodingGzip)) (cmpc/EtagWeaken) nil))))
+         (routes (must "route set" (cmpc/compress-routes-validate nil (ext/ext-route-inventory docs)
+                                     (list (hc/make-routekey "GET" "/api/etag") (hc/make-routekey "GET" "/api/notag"))
+                                     (ext/ext-session-route-keys docs)))))
+    (ext/ext-encoder (cmp/compress-encoder-make plan routes (hc/EtagGenStrong 65536)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Live MVC HEAD framing
+;; ---------------------------------------------------------------------------
+
+;; Read until EOF with a memory bound.
+(def- read-all ((fd i64) (acc str)) -> str !io
+  (if (fx> (len acc) 262144) (error "oversized test response")
+    (let ((chunk (net/acr-tcp-read-opt fd 8192 3000)))
+      (if (or (null chunk) (equal chunk "")) acc (read-all fd (cat acc chunk))))))
+
+;; One raw exchange on a fresh connection.
+(def- raw ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (error "connect failed")
+      (progn (net/acr-tcp-write-opt fd wire 2000) (let ((out (read-all fd ""))) (net/acr-tcp-close fd) out)))))
+
+;; Request bytes with optional extra fields and connection close.
+(def- rq ((port i64) (method str) (path str) (extra str) (close bool)) -> str
+  (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n" extra (if close "Connection: close\r\n" "") "\r\n"))
+
+;; Value of a field in the first response head of wire, or nil.
+(def- field ((wire str) (key str)) -> (? str)
+  (let* ((end (string-find wire "\r\n\r\n" 0)) (head (wt/ascii-lower (if (fx< end 0) wire (sub wire 0 end))))
+         (p (string-find head (cat "\r\n" key ":") 0)))
+    (if (fx< p 0) nil
+      (let* ((s (fx+ p (fx+ 3 (len key)))) (e (string-find head "\r\n" s)))
+        (wt/trim-ows (sub (if (fx< end 0) wire (sub wire 0 end)) s (if (fx< e 0) (len head) e)))))))
+
+;; Bytes after the first response head.
+(def- body-of ((wire str)) -> str
+  (let ((end (string-find wire "\r\n\r\n" 0))) (if (fx< end 0) "" (sub wire (fx+ end 4) (len wire)))))
+
+;; HEAD of path reports the GET Content-Length (or omits it when omit) and sends zero body bytes.
+(def- head-matches-get ((port i64) (path str) (omit bool)) -> bool !io
+  (let* ((g (raw port (rq port "GET" path "" t)))
+         (h (raw port (rq port "HEAD" path "" t)))
+         (gcl (field g "content-length")))
+    (chk (cat "MVC HEAD " path)
+      (and (string-eq-at g 0 "HTTP/1.1 200 ") (string-eq-at h 0 "HTTP/1.1 200 ") (not (null gcl))
+           (equal (str (len (body-of g))) gcl) (equal (body-of h) "")
+           (if omit (null (field h "content-length")) (equal (field h "content-length") gcl))))))
+
+;; Live framing on the plain app, including a pipelined HEAD with omitted length followed by a GET.
+(def- test-live-head () -> bool (!io !actors !fs !fs-ro !try)
+  (match (HeadApp 0)
+    ((res/Err e) (error (cat "HeadApp: " e)))
+    ((res/Ok h)
+     (let* ((p (app/mvc-app-port h))
+            (ok (and (head-matches-get p "/page" nil) (head-matches-get p "/json" nil) (head-matches-get p "/blank" nil)
+                     (head-matches-get p "/deferred" t)
+                     (let* ((pipe (raw p (cat (rq p "HEAD" "/deferred" "" nil) (rq p "GET" "/json" "" t))))
+                            (cut (string-find pipe "\r\n\r\n" 0)))
+                       (chk "MVC pipelined omitted-length HEAD keeps framing"
+                         (and (fx> cut 0) (string-eq-at (body-of pipe) 0 "HTTP/1.1 200 ")
+                              (fx>= (string-find pipe "{\"ok\":true,\"n\":12345}" 0) 0)))))))
+       (app/mvc-drain-stop h 1000)
+       ok))))
+
+;; Wave 7 parity on the wire: an uncertified bodyless HEAD gets no generated ETag, no Content-Encoding and 200 for
+;; If-None-Match: *, while its Content-Length now equals the GET identity length.
+(def- test-live-ext-head () -> bool (!io !actors !fs !fs-ro !try)
+  (match (HeadExtApp 0 (app/make-mvcextopts nil nil nil (encoder)))
+    ((res/Err e) (error (cat "HeadExtApp: " e)))
+    ((res/Ok h)
+     (let* ((p (app/mvc-app-port h))
+            (gz "Accept-Encoding: gzip\r\n")
+            (g (raw p (rq p "GET" "/page" gz t)))
+            (hd (raw p (rq p "HEAD" "/page" (cat gz "If-None-Match: *\r\n") t)))
+            (ok (chk "uncertified bodyless HEAD: 200, no ETag, no coding, GET length"
+                  (and (string-eq-at hd 0 "HTTP/1.1 200 ") (null (field hd "etag")) (null (field hd "content-encoding"))
+                       (equal (body-of hd) "") (not (null (field g "content-length")))
+                       (null (field g "content-encoding")) (equal (field hd "content-length") (field g "content-length"))))))
+       (app/mvc-drain-stop h 1000)
+       ok))))
+
+;; In-process Wave 7 head-certified parity through mvc-dispatch (exercising the packed RespHeadLen body).
+(def- test-certified-head () -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((jprof (mw/make-jwtprofile (mw/PinHs256) (secret32) "test-iss" "test-aud" 3600))
+         (auth-h (cons "authorization" (cat "Bearer " (sign-test-jwt (secret32)))))
+         (rt (match (w75-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (lh (must "local boot" (app/mvc-boot-local-ex (local-cfg jprof) (app/make-mvcextopts nil nil nil (encoder))
+                                  rt w75-routes-dispatch)))
+         (h304 (app/mvc-dispatch lh (mk-req "HEAD" "/api/etag" (list auth-h (cons "if-none-match" "\"bx\""))) w75-routes-dispatch))
+         (h200 (app/mvc-dispatch lh (mk-req "HEAD" "/api/etag" (list auth-h)) w75-routes-dispatch))
+         (nt (app/mvc-dispatch lh (mk-req "HEAD" "/api/notag" (list auth-h (cons "if-none-match" "*"))) w75-routes-dispatch))
+         (sess (app/mvc-dispatch lh (mk-req "HEAD" "/page" (list (cons "if-none-match" "*"))) w75-routes-dispatch)))
+    (app/mvc-drain-stop lh 1000)
+    (and (chk "certified HEAD keeps handler tag -> 304" (fx= (wt/webresp-status h304) 304))
+         (chk "certified HEAD 200 declares GET length with kept tag"
+           (and (fx= (wt/webresp-status h200) 200) (fx= (wt/resp-head-len (wt/webresp-body h200)) 14)
+                (equal (hc/header-values (wt/webresp-headers h200) "etag") (list "\"bx\""))))
+         (chk "certified untagged HEAD INM * -> 200 with GET length"
+           (and (fx= (wt/webresp-status nt) 200) (fx= (wt/resp-head-len (wt/webresp-body nt)) 13)))
+         (chk "uncertified session HEAD -> 200, no tag, no coding"
+           (and (fx= (wt/webresp-status sess) 200) (null (hc/header-values (wt/webresp-headers sess) "etag"))
+                (null (hc/header-values (wt/webresp-headers sess) "content-encoding"))
+                (fx> (wt/resp-head-len (wt/webresp-body sess)) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. storage-download-range! on LocalFsStore and MemoryStore
+;; ---------------------------------------------------------------------------
+
+;; Deterministic binary blob of n bytes starting with the GIF magic (byte i = i mod 251 after the prefix).
+(def- blob ((n i64)) -> str
+  (strbuf-to-str (fill-bytes 6 n (strbuf-push-str! (strbuf-new n) "GIF89a"))))
+
+;; Append bytes i..n-1 of the blob pattern.
+(def- fill-bytes ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb (fill-bytes (fx+ i 1) n (strbuf-push-byte! sb (fxmod i 251)))))
+
+;; Multipart upload of data as image/gif.
+(def- upload-req ((data str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/upload" "" "localhost" (list (cons "Content-Type" "multipart/form-data; boundary=w75"))
+    #() (wt/ReqBytes (cat "--w75\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.gif\"\r\n"
+                          "Content-Type: image/gif\r\n\r\n" data "\r\n--w75--\r\n")) "127.0.0.1" "" 0 "upload"))
+
+;; Download request with the given method and fields.
+(def- dreq ((method str) (hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method "/blob" "" "localhost" hs #() (wt/ReqEmpty) "127.0.0.1" "" 0 "dl"))
+
+;; Ranged download, unwrapped.
+(def- dl ((repo mdl/MvcRepo) (b storage/StorageBackend) (tenant i64) (key sc/ObjectKey) (method str)
+          (hs (list (pair str str)))) -> wt/WebResp (!io !fs !fs-ro !try !actors)
+  (must (cat "download " method) (storage/storage-download-range! repo b tenant key (dreq method hs))))
+
+;; First value of a response field, or "".
+(def- rf ((r wt/WebResp) (k str)) -> str
+  (let ((vs (hc/header-values (wt/webresp-headers r) k))) (if (null vs) "" (car vs))))
+
+;; RespBytes payload of r.
+(def- rbytes ((r wt/WebResp)) -> str
+  (match (wt/webresp-body r) ((wt/RespBytes s) s) (_ "")))
+
+;; Range semantics shared by every backend: 206 slice, suffix, 416, If-Range strong/weak/mismatch, malformed, HEAD.
+(def- range-cases ((label str) (repo mdl/MvcRepo) (b storage/StorageBackend) (tenant i64) (key sc/ObjectKey) (data str)
+                   (s i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((n (len data)) (tag (cat "\"" (sc/objectkey-sha256-hex key) "\""))
+         (e (fx+ s 63))
+         (r206 (dl repo b tenant key "GET" (list (cons "range" (cat "bytes=" (str s) "-" (str e))))))
+         (suf (dl repo b tenant key "GET" (list (cons "range" "bytes=-64"))))
+         (r416 (dl repo b tenant key "GET" (list (cons "range" (cat "bytes=" (str n) "-")))))
+         (z416 (dl repo b tenant key "GET" (list (cons "range" "bytes=-0"))))
+         (strong (dl repo b tenant key "GET" (list (cons "range" "bytes=0-9") (cons "if-range" tag))))
+         (weak (dl repo b tenant key "GET" (list (cons "range" "bytes=0-9") (cons "if-range" (cat "W/" tag)))))
+         (miss (dl repo b tenant key "GET" (list (cons "range" "bytes=0-9") (cons "if-range" "\"other\""))))
+         (bad (dl repo b tenant key "GET" (list (cons "range" "bytes=9-0"))))
+         (hd (dl repo b tenant key "HEAD" (list (cons "range" "bytes=0-9")))))
+    (and (chk (cat label " 206 slice") (and (fx= (wt/webresp-status r206) 206) (equal (rbytes r206) (sub data s (fx+ e 1)))
+                                           (equal (rf r206 "content-range") (cat "bytes " (str s) "-" (str e) "/" (str n)))
+                                           (equal (rf r206 "accept-ranges") "bytes") (equal (rf r206 "etag") tag)
+                                           (equal (rf r206 "content-type") "image/gif")
+                                           (string-eq-at (rf r206 "content-disposition") 0 "attachment; ")
+                                           (equal (rf r206 "x-content-type-options") "nosniff")))
+         (chk (cat label " suffix range") (and (fx= (wt/webresp-status suf) 206) (equal (rbytes suf) (sub data (fx- n 64) n))))
+         (chk (cat label " 416") (and (fx= (wt/webresp-status r416) 416) (equal (rf r416 "content-range") (cat "bytes */" (str n)))))
+         (chk (cat label " zero suffix 416") (fx= (wt/webresp-status z416) 416))
+         (chk (cat label " If-Range strong -> 206") (and (fx= (wt/webresp-status strong) 206) (equal (rbytes strong) (sub data 0 10))))
+         (chk (cat label " If-Range weak -> 200") (and (fx= (wt/webresp-status weak) 200) (fx= (len (rbytes weak)) n)))
+         (chk (cat label " If-Range mismatch -> 200") (fx= (wt/webresp-status miss) 200))
+         (chk (cat label " malformed Range -> 200") (and (fx= (wt/webresp-status bad) 200) (equal (rbytes bad) data)))
+         (chk (cat label " HEAD declares size") (and (fx= (wt/webresp-status hd) 200) (fx= (wt/resp-head-len (wt/webresp-body hd)) n)
+                                                    (equal (rf hd "accept-ranges") "bytes"))))))
+
+;; The HEAD reply frames Content-Length on the wire with zero body bytes.
+(def- head-wire-ok ((r wt/WebResp) (n i64)) -> bool
+  (match (srv/web-serialize-h1-response r t nil)
+    ((res/Ok w) (and (fx>= (string-find w (cat "\r\ncontent-length: " (str n) "\r\n") 0) 0) (string-eq-at w (fx- (len w) 4) "\r\n\r\n")))
+    (_ nil)))
+
+;; Multi-MB local blob: ranges, then on-disk corruption outside the slice proves the 206 path reads only the slice
+;; (the full 200 now fails its digest) and HEAD reads nothing.
+(def- local-case ((repo mdl/MvcRepo) (root str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((n 3145728) (data (blob n))
+         (b (must "local init" (storage/storage-local-init root 4194304)))
+         (policy (sc/make-storageuploadpolicy 4194304 (list "image/gif") nil))
+         (key (storage/storedblob-key (must "upload" (storage/storage-upload-webreq! repo b 7 policy (upload-req data) "file"))))
+         (legacy (must "legacy download" (storage/storage-download! repo b 7 key)))
+         (path (cat root "/" (sc/storage-object-path key))))
+    (chk "legacy storage-download! unchanged" (and (fx= (wt/webresp-status legacy) 200) (equal (rf legacy "accept-ranges") "")
+                                                   (equal (rbytes legacy) data)))
+    (range-cases "local" repo b 7 key data 2000000)
+    (chk "other tenant denied" (res/err-p (storage/storage-download-range! repo b 8 key (dreq "GET" nil))))
+    (chk "POST refused" (res/err-p (storage/storage-download-range! repo b 7 key (dreq "POST" nil))))
+    (chk "HEAD wire length" (head-wire-ok (dl repo b 7 key "HEAD" nil) n))
+    (chk "corrupt tail on disk" (bytes-write-file (cat (sub data 0 (fx- n 1)) "X") path 384))
+    (let ((slice (dl repo b 7 key "GET" (list (cons "range" "bytes=2000000-2000063"))))
+          (full (storage/storage-download-range! repo b 7 key (dreq "GET" nil)))
+          (hd (dl repo b 7 key "HEAD" nil)))
+      (chk "bounded 64 B pread slice of a multi-MB blob" (and (fx= (wt/webresp-status slice) 206)
+                                                              (equal (rbytes slice) (sub data 2000000 2000064))))
+      (chk "full 200 still digest-verified" (match full ((res/Err e) (fx= (sc/storageerr-status e) 500)) (_ nil)))
+      (chk "HEAD reads zero bytes" (and (fx= (wt/webresp-status hd) 200) (fx= (wt/resp-head-len (wt/webresp-body hd)) n))))
+    (storage/storage-stop b)))
+
+;; MemoryStore serves the same 206/416/200/HEAD answers from its verified value.
+(def- memory-case ((repo mdl/MvcRepo)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((data (blob 4096)) (b (storage/storage-memory-init 65536))
+         (policy (sc/make-storageuploadpolicy 65536 (list "image/gif") nil))
+         (key (storage/storedblob-key (must "memory upload" (storage/storage-upload-webreq! repo b 9 policy (upload-req data) "file")))))
+    (range-cases "memory" repo b 9 key data 1000)
+    (storage/storage-stop b)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Pure plan / cap units and S3SigV4Store ranges against a loopback mock origin
+;; ---------------------------------------------------------------------------
+
+;; Repeated Range lines are ignored (RFC 9110 5.3 / 14.2) and a non-positive read cap never yields a span.
+(def- test-plan-units () -> bool
+  (let ((tag "\"abc\""))
+    (and (chk "plan single Range" (match (sc/storage-download-plan (dreq "GET" (list (cons "range" "bytes=0-2"))) tag)
+                                    ((sc/PlanRange _) t) (_ nil)))
+         (chk "plan repeated Range lines -> full"
+           (match (sc/storage-download-plan (dreq "GET" (list (cons "range" "bytes=0-2") (cons "range" "bytes=5-7"))) tag)
+             ((sc/PlanFull) t) (_ nil)))
+         (chk "plan repeated identical Range lines -> full"
+           (match (sc/storage-download-plan (dreq "GET" (list (cons "range" "bytes=0-2") (cons "Range" "bytes=0-2"))) tag)
+             ((sc/PlanFull) t) (_ nil)))
+         (chk "plan HEAD with repeated Range" (match (sc/storage-download-plan (dreq "HEAD" (list (cons "range" "bytes=0-2")
+                                                                                       (cons "range" "bytes=5-7"))) tag)
+                                                ((sc/PlanHead) t) (_ nil)))
+         (chk "clamp within cap" (fx= (sc/storage-range-clamp 10 19 64) 19))
+         (chk "clamp to cap" (fx= (sc/storage-range-clamp 10 1000 64) 73))
+         (chk "clamp cap 0 is empty" (fx< (sc/storage-range-clamp 10 19 0) 10))
+         (chk "clamp negative cap is empty" (fx< (sc/storage-range-clamp 10 19 -5) 10))
+         (chk "spec cap 0 -> nil" (null (sc/storage-range-spec-cap (hc/RangeFrom 3) 0)))
+         (chk "spec cap negative -> nil" (null (sc/storage-range-spec-cap (hc/RangeSuffix 3) -1)))
+         (chk "spec cap from" (equal (hc/range-spec-render (need "cap from" (sc/storage-range-spec-cap (hc/RangeFrom 5) 100)))
+                                     "bytes=5-104"))
+         (chk "spec cap suffix" (equal (hc/range-spec-render (need "cap suffix" (sc/storage-range-spec-cap (hc/RangeSuffix 500) 100)))
+                                       "bytes=-100")))))
+
+;; Require a present value.
+(def- (need v) ((label str) (x (? v))) -> v
+  (if (null x) (error (cat "mvc_w75_range_head_test FAIL: " label)) x))
+
+;; What the mock origin saw: the method and the forwarded Range value ("" when absent).
+(data MockMsg (Seen (method str) (range str)))
+
+;; Read one request head (GET/HEAD carry no body) from the mock connection.
+(def- mock-head ((fd i64) (buf str)) -> (? str) !io
+  (cond ((fx>= (string-find buf "\r\n\r\n" 0) 0) buf)
+        ((fx>= (len buf) 16384) nil)
+        (t (let ((chunk (net/acr-tcp-read-opt fd 4096 5000)))
+             (if (or (null chunk) (equal chunk "")) nil (mock-head fd (cat buf chunk)))))))
+
+;; The Range value of a request head, or "".
+(def- head-range ((head str)) -> str
+  (let ((v (field head "range"))) (if (null v) "" v)))
+
+;; One HTTP/1.1 origin reply with exact framing.
+(def- wire-reply ((status str) (fields str) (body str)) -> str
+  (cat "HTTP/1.1 " status "\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n" fields "\r\n" body))
+
+;; A 206 reply for [s, e] of data with the given range-unit spelling.
+(def- partial-reply ((data str) (unit str) (s i64) (e i64)) -> str
+  (wire-reply "206 Partial Content" (cat "Content-Range: " unit " " (str s) "-" (str e) "/" (str (len data)) "\r\n")
+    (sub data s (fx+ e 1))))
+
+;; A 416 reply declaring total.
+(def- unsat-reply ((unit str) (total i64)) -> str
+  (wire-reply "416 Range Not Satisfiable" (cat "Content-Range: " unit " */" (str total) "\r\n") ""))
+
+;; An S3-like origin: honest ranges (416 for any range of an empty object), or deliberately divergent modes.
+(def- mock-reply ((data str) (mode str) (unit str) (method str) (rng str)) -> str
+  (let ((n (len data)))
+    (cond
+      ((equal method "HEAD") (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str n) "\r\nConnection: close\r\n\r\n"))
+      ((equal mode "ignore") (wire-reply "200 OK" "" data))
+      ((equal mode "ignore-bad") (wire-reply "200 OK" "" (cat data "X")))
+      ((equal rng "") (wire-reply "200 OK" "" data))
+      ((equal mode "hostile206") (partial-reply data unit 0 9))
+      ((equal mode "hostile416") (unsat-reply unit n))
+      (t (match (hc/range-select rng n)
+           ((hc/RangeOk s e) (partial-reply data unit s e))
+           ((hc/RangeNotSatisfiable) (unsat-reply unit n))
+           ((hc/RangeNone) (if (fx= n 0) (unsat-reply unit 0) (wire-reply "200 OK" "" data))))))))
+
+;; Serve mock requests until the listener idles, reporting each request to parent before replying.
+(def- mock-loop ((lfd i64) (data str) (mode str) (unit str) (parent (pid MockMsg))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 15000)))
+    (if (null fd) (progn (net/acr-tcp-close lfd) t)
+      (let* ((head (or (mock-head fd "") "")) (sp (string-find head " " 0))
+             (method (if (fx> sp 0) (sub head 0 sp) "")) (rng (head-range head)))
+        (send parent (Seen method rng))
+        (net/acr-tcp-write-opt fd (if (fx> sp 0) (mock-reply data mode unit method rng) "HTTP/1.1 400 Bad\r\n\r\n") 3000)
+        (net/acr-tcp-close fd)
+        (mock-loop lfd data mode unit parent)))))
+
+;; An S3SigV4Store pointed at a fresh loopback mock origin serving data in mode.
+(def- mock-s3 ((data str) (mode str) (unit str)) -> storage/StorageBackend (!io !actors)
+  (let* ((l (need "mock S3 listener" (net/acr-tcp-listen-opt 0))) (fd (car l)) (p (cdr l)) ((me (pid MockMsg)) (self)))
+    (spawn (lambda () -> bool (mock-loop fd data mode unit me)) nil)
+    (storage/storage-s3-init (sc/make-s3signingcfg "http" "127.0.0.1" p "fixture" t "us-east-1" "fixture-key" "fixture-secret" nil)
+      "" 4000)))
+
+;; Discard every pending mock report.
+(def- drain-seen () -> bool !actors
+  (recv-match ((Seen _ _) (drain-seen)) ((:after 50) t)))
+
+;; Download once and return the Range the origin saw ("" when none was forwarded).
+(def- dl-seen ((repo mdl/MvcRepo) (b storage/StorageBackend) (tenant i64) (key sc/ObjectKey) (rng str))
+    -> (pair (res/Result wt/WebResp sc/StorageErr) str) (!io !fs !fs-ro !try !actors)
+  (drain-seen)
+  (let ((r (storage/storage-download-range! repo b tenant key (dreq "GET" (list (cons "range" rng))))))
+    (cons r (recv-match ((Seen _ v) v) ((:after 3000) "<none>")))))
+
+;; True iff r failed closed with a 500.
+(def- err500 ((r (res/Result wt/WebResp sc/StorageErr))) -> bool
+  (match r ((res/Err e) (fx= (sc/storageerr-status e) 500)) (_ nil)))
+
+;; Upload data to a MemoryStore so the metadata row exists; S3 reads then use the same key against the mock.
+(def- seed-key ((repo mdl/MvcRepo) (tenant i64) (data str) (mime str) (plain bool)) -> sc/ObjectKey (!io !fs !fs-ro !try !actors)
+  (let* ((b (storage/storage-memory-init 65536))
+         (policy (sc/make-storageuploadpolicy 65536 (list mime) plain))
+         (key (storage/storedblob-key (must "seed upload" (storage/storage-upload-webreq! repo b tenant policy (upload-req-as data mime) "file")))))
+    (storage/storage-stop b)
+    key))
+
+;; Multipart upload of data with a declared media type.
+(def- upload-req-as ((data str) (mime str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/upload" "" "localhost" (list (cons "Content-Type" "multipart/form-data; boundary=w75"))
+    #() (wt/ReqBytes (cat "--w75\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f.bin\"\r\n"
+                          "Content-Type: " mime "\r\n\r\n" data "\r\n--w75--\r\n")) "127.0.0.1" "" 0 "upload"))
+
+;; An honest origin (lower- and mixed-case range units) answers exactly like LocalFs and Memory, and a forwarded
+;; Range is capped at WEB-HARD-BODY-BYTES before the length is known.
+(def- s3-honest-cases ((repo mdl/MvcRepo) (key sc/ObjectKey) (data str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let ((lo (mock-s3 data "honest" "bytes")) (up (mock-s3 data "honest" "BYTES")) (mx (mock-s3 data "honest" "Bytes")))
+    (range-cases "s3" repo lo 11 key data 1000)
+    (range-cases "s3 BYTES unit" repo up 11 key data 2000)
+    (range-cases "s3 Bytes unit" repo mx 11 key data 3000)
+    (chk "s3 HEAD wire length" (head-wire-ok (dl repo lo 11 key "HEAD" nil) (len data)))
+    (let ((from (dl-seen repo lo 11 key "bytes=5-")) (suf (dl-seen repo lo 11 key "bytes=-99999999"))
+          (to (dl-seen repo lo 11 key "bytes=7-99999999")))
+      (chk "s3 open range forwarded capped" (and (equal (cdr from) "bytes=5-4194308")
+                                                 (match (car from) ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                                                                   (equal (rbytes r) (sub data 5 (len data)))))
+                                                   (_ nil))))
+      (chk "s3 suffix range forwarded capped" (and (equal (cdr suf) "bytes=-4194304")
+                                                   (match (car suf) ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                                                                    (equal (rbytes r) data)))
+                                                     (_ nil))))
+      (chk "s3 closed range forwarded capped" (equal (cdr to) "bytes=7-4194310")))
+    (storage/storage-stop lo) (storage/storage-stop up) (storage/storage-stop mx)))
+
+;; Origins that ignore Range, corrupt the body, or answer an inconsistent Content-Range.
+(def- s3-divergent-cases ((repo mdl/MvcRepo) (key sc/ObjectKey) (data str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((n (len data)) (ig (mock-s3 data "ignore" "bytes")) (bad (mock-s3 data "ignore-bad" "bytes"))
+         (h206 (mock-s3 data "hostile206" "bytes")) (h416 (mock-s3 data "hostile416" "bytes"))
+         (full (dl repo ig 11 key "GET" (list (cons "range" "bytes=0-9"))))
+         (z (dl repo ig 11 key "GET" (list (cons "range" "bytes=-0"))))
+         (past (dl repo ig 11 key "GET" (list (cons "range" (cat "bytes=" (str n) "-"))))))
+    (chk "s3 Range ignored -> verified 200" (and (fx= (wt/webresp-status full) 200) (equal (rbytes full) data)))
+    (chk "s3 Range ignored, bytes=-0 -> 416" (and (fx= (wt/webresp-status z) 416)
+                                                  (equal (rf z "content-range") (cat "bytes */" (str n)))))
+    (chk "s3 Range ignored, start past end -> 416" (fx= (wt/webresp-status past) 416))
+    (chk "s3 corrupt 200 -> 500" (err500 (storage/storage-download-range! repo bad 11 key (dreq "GET" (list (cons "range" "bytes=0-9"))))))
+    (chk "s3 corrupt 200 for bytes=-0 -> 500"
+      (err500 (storage/storage-download-range! repo bad 11 key (dreq "GET" (list (cons "range" "bytes=-0"))))))
+    (chk "s3 mismatched Content-Range -> 500"
+      (err500 (storage/storage-download-range! repo h206 11 key (dreq "GET" (list (cons "range" "bytes=20-29"))))))
+    (chk "s3 consistent 206 from hostile origin still served"
+      (fx= (wt/webresp-status (dl repo h206 11 key "GET" (list (cons "range" "bytes=0-9")))) 206))
+    (chk "s3 416 for a satisfiable range -> 500"
+      (err500 (storage/storage-download-range! repo h416 11 key (dreq "GET" (list (cons "range" "bytes=0-9"))))))
+    (storage/storage-stop ig) (storage/storage-stop bad) (storage/storage-stop h206) (storage/storage-stop h416)))
+
+;; A non-zero suffix of an empty blob is a verified empty 200 on S3 (origin 416 bytes */0), Memory and LocalFs alike.
+(def- s3-empty-cases ((repo mdl/MvcRepo) (root str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((key (seed-key repo 12 "" "text/plain" t))
+         (s3 (mock-s3 "" "honest" "BYTES"))
+         (mem (storage/storage-memory-init 65536))
+         (policy (sc/make-storageuploadpolicy 65536 (list "text/plain") t))
+         (mkey (storage/storedblob-key (must "empty memory upload" (storage/storage-upload-webreq! repo mem 12 policy
+                                                                    (upload-req-as "" "text/plain") "file"))))
+         (loc (must "empty local init" (storage/storage-local-init root 65536)))
+         (lkey (storage/storedblob-key (must "empty local upload" (storage/storage-upload-webreq! repo loc 12 policy
+                                                                   (upload-req-as "" "text/plain") "file"))))
+         (s3suf (dl repo s3 12 key "GET" (list (cons "range" "bytes=-10"))))
+         (memsuf (dl repo mem 12 mkey "GET" (list (cons "range" "bytes=-10"))))
+         (locsuf (dl repo loc 12 lkey "GET" (list (cons "range" "bytes=-10"))))
+         (s3z (dl repo s3 12 key "GET" (list (cons "range" "bytes=-0"))))
+         (s3from (dl repo s3 12 key "GET" (list (cons "range" "bytes=0-"))))
+         (s3head (dl repo s3 12 key "HEAD" nil)))
+    (chk "s3 empty blob bytes=-10 -> verified empty 200" (and (fx= (wt/webresp-status s3suf) 200) (equal (rbytes s3suf) "")))
+    (chk "memory empty blob bytes=-10 -> 200" (fx= (wt/webresp-status memsuf) 200))
+    (chk "local empty blob bytes=-10 -> 200" (fx= (wt/webresp-status locsuf) 200))
+    (chk "s3 empty blob bytes=-0 -> 416" (and (fx= (wt/webresp-status s3z) 416) (equal (rf s3z "content-range") "bytes */0")))
+    (chk "s3 empty blob bytes=0- -> 416" (fx= (wt/webresp-status s3from) 416))
+    (chk "s3 empty blob HEAD -> 0" (and (fx= (wt/webresp-status s3head) 200) (fx= (wt/resp-head-len (wt/webresp-body s3head)) 0)))
+    (storage/storage-stop s3) (storage/storage-stop mem) (storage/storage-stop loc)))
+
+;; Every S3 range phase over one seeded GIF blob plus the empty-blob parity.
+(def- s3-case ((repo mdl/MvcRepo) (root str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((data (blob 8192)) (key (seed-key repo 11 data "image/gif" nil)))
+    (s3-honest-cases repo key data)
+    (s3-divergent-cases repo key data)
+    (s3-empty-cases repo root)))
+
+;; Verify bounded range-spec parity across LocalFs, Memory, and S3 with total=10, cap=4:
+;; bytes=-6 must return the true RFC 9110 suffix tail 6..9/10 ("6789") identically on all three backends.
+(def- backend-cap-parity-case ((repo mdl/MvcRepo) (root str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((data "0123456789")
+         (pol (sc/make-storageuploadpolicy 65536 (list "text/plain") t))
+         (loc-up (must "parity local init" (storage/storage-local-init root 65536)))
+         (lkey (storage/storedblob-key (must "parity local upload"
+                 (storage/storage-upload-webreq! repo loc-up 13 pol (upload-req-as data "text/plain") "file"))))
+         (loc4 (must "parity local cap 4" (storage/storage-with-range-cap loc-up 4)))
+         (mem-up (storage/storage-memory-init 65536))
+         (mkey (storage/storedblob-key (must "parity memory upload"
+                 (storage/storage-upload-webreq! repo mem-up 13 pol (upload-req-as data "text/plain") "file"))))
+         (mem4 (must "parity memory cap 4" (storage/storage-with-range-cap mem-up 4)))
+         (s3-up (mock-s3 data "honest" "bytes"))
+         (s34 (must "parity s3 cap 4" (storage/storage-with-range-cap s3-up 4)))
+         (chk-206 (lambda ((lbl str) (r wt/WebResp) (cr str) (want str)) -> bool
+                    (chk lbl (and (fx= (wt/webresp-status r) 206) (equal (rf r "content-range") cr)
+                                  (equal (rbytes r) want)))))
+         (chk-416 (lambda ((lbl str) (r wt/WebResp)) -> bool
+                    (chk lbl (and (fx= (wt/webresp-status r) 416) (equal (rf r "content-range") "bytes */10"))))))
+    (chk "with-range-cap rejects 0" (res/err-p (storage/storage-with-range-cap mem-up 0)))
+    (chk "with-range-cap rejects negative" (res/err-p (storage/storage-with-range-cap loc-up -4)))
+    ;; Counterexample: total=10, cap=4, bytes=-6 -> 6..9/10 ("6789") on ALL THREE backends
+    (chk-206 "parity local bytes=-6 -> 6-9/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    (chk-206 "parity memory bytes=-6 -> 6-9/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    (chk-206 "parity s3 bytes=-6 -> 6-9/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    ;; Open-ended range bytes=2- -> 2..5/10 ("2345") on ALL THREE backends
+    (chk-206 "parity local bytes=2- -> 2-5/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity memory bytes=2- -> 2-5/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity s3 bytes=2- -> 2-5/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    ;; Closed range bytes=2-9 -> 2..5/10 ("2345") on ALL THREE backends
+    (chk-206 "parity local bytes=2-9 -> 2-5/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity memory bytes=2-9 -> 2-5/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity s3 bytes=2-9 -> 2-5/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    ;; Unsatisfiable ranges -> 416 on ALL THREE backends
+    (chk-416 "parity local bytes=-0 -> 416" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity memory bytes=-0 -> 416" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity s3 bytes=-0 -> 416" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity local bytes=10- -> 416" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=10-"))))
+    (chk-416 "parity memory bytes=10- -> 416" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=10-"))))
+    (chk-416 "parity s3 bytes=10- -> 416" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=10-"))))
+    ;; Full-body fallbacks on range-capped handles (If-Range mismatch, weak If-Range, multi-range, no Range) -> 200 full body on ALL THREE
+    (let ((chk-200 (lambda ((lbl str) (r wt/WebResp)) -> bool
+                     (chk lbl (and (fx= (wt/webresp-status r) 200) (equal (rf r "content-range") "") (equal (rbytes r) data)))))
+          (if-miss (list (cons "range" "bytes=0-3") (cons "if-range" "\"wrong\"")))
+          (if-weak (list (cons "range" "bytes=0-3") (cons "if-range" (cat "W/" (sc/storage-blob-etag lkey)))))
+          (multi (list (cons "range" "bytes=0-1, 2-3"))))
+      (chk-200 "parity local cap4 If-Range mismatch -> 200 full" (dl repo loc4 13 lkey "GET" if-miss))
+      (chk-200 "parity memory cap4 If-Range mismatch -> 200 full" (dl repo mem4 13 mkey "GET" if-miss))
+      (chk-200 "parity s3 cap4 If-Range mismatch -> 200 full" (dl repo s34 13 mkey "GET" if-miss))
+      (chk-200 "parity local cap4 weak If-Range -> 200 full" (dl repo loc4 13 lkey "GET" if-weak))
+      (chk-200 "parity local cap4 multi-range -> 200 full" (dl repo loc4 13 lkey "GET" multi))
+      (chk-200 "parity memory cap4 multi-range -> 200 full" (dl repo mem4 13 mkey "GET" multi))
+      (chk-200 "parity s3 cap4 multi-range -> 200 full" (dl repo s34 13 mkey "GET" multi))
+      (chk-200 "parity local cap4 plain GET -> 200 full" (dl repo loc4 13 lkey "GET" nil))
+      (chk "parity local cap4 storage-get! -> full bytes" (equal (must "local cap4 get" (storage/storage-get! repo loc4 13 lkey)) data))
+      ;; Raising range cap on a small-cap LocalFsStore never widens its upload/full-read cap
+      (let* ((loc8 (must "local init 8" (storage/storage-local-init root 8)))
+             (loc8-wide (must "local8 range cap 64" (storage/storage-with-range-cap loc8 64))))
+        (chk "with-range-cap does not widen local upload cap"
+          (match (storage/storage-upload-webreq! repo loc8-wide 13 pol (upload-req-as data "text/plain") "file")
+            ((res/Err e) (fx= (sc/storageerr-status e) 413)) (_ nil)))
+        (storage/storage-stop loc8)))
+    (storage/storage-stop loc-up) (storage/storage-stop mem-up) (storage/storage-stop s3-up)))
+
+;; Every phase; the Tier2 database lives under ALIEN_MVC_TEST_DIR.
+(def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (let* ((root (or (sh/getenv "ALIEN_MVC_TEST_DIR") "")) (blobs (cat root "/blobs")))
+    (chk "fixture root required" (not (equal root "")))
+    (chk "make blobs dir" (sys-mkdir blobs))
+    (test-live-head)
+    (test-live-ext-head)
+    (test-certified-head)
+    (test-plan-units)
+    (let* ((db (must "create Tier2 database" (mig/disk-db-create (cat root "/db") "aabbccddeeff0011" (mig/DurableTier2Sync) 0)))
+           (migrated (mig/migrate-up! db nil 1700000000))
+           (repo (must "start repo" (mdl/mvc-repo-start-cfg (car migrated) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 10000)))))
+      (local-case repo blobs)
+      (memory-case repo)
+      (s3-case repo blobs)
+      (backend-cap-parity-case repo blobs)
+      (chk "repo stop" (mdl/mvc-repo-stop repo)))
+    (print "PASS mvc_w75_range_head_test")
+    42))

@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: the generic pass's held-`f64p` refinement pruned the true branch as unreachable for a
+;; `(? num)` local, so that branch was never type checked. With `(f64p x)` tested before `(null x)`, the mixed `+`
+;; below compiled and trapped with `Expected integer`; it is now checked with `x : f64` and rejected.
+(def (id a) ((v a)) -> a v)
+
+(def opt-bump-bad ((x (? num))) -> num
+  (cond
+    ((f64p x) (+ (id x) 1))
+    ((null x) 0)
+    (t (+ x 1))))
+
+(def main () -> num (opt-bump-bad 1.5))

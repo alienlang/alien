@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A module struct with duplicate (generic) field names is rejected by both the compiler and the evaluator.
+(module mm
+  (export make-box box-v)
+  (struct (Box a) (v a) (v a)))
+(import mm)
+
+;; Never reached: the declaration must be rejected.
+(def main () (box-v (make-box 1 2)))

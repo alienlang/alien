@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Unifying a `vecp`-refined rigid parameter against a type variable strips the local `vec` refinement so an
+;; unguarded sibling of the same rigid type `a` cannot inherit `vecp`.
+(def (same b) ((p b) (q b)) -> b q)
+
+;; `x` is checked with `vecp`, but `y` is not; `(same x y)` must have plain type `a`, not `vec`.
+(def (bad a) ((x a) (y a)) -> i64
+  (if (vecp x) (vec-ref (same x y) 0) 0))
+
+;; Never reached: compilation must fail.
+(def main () (bad (vec 1) (vec 2)))

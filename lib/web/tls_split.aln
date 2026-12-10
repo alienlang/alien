@@ -1,0 +1,818 @@
+;;; lib/web/tls_split.aln -- Hardened single-owner TLS 1.3 ALPN ("h2", "http/1.1") server
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Hardening guarantees:
+;;;   - Single-owner FD lifecycle across BOTH H1 and H2:
+;;;       * Handshake ('hs): acr-tls-accept-fd-opts owns closing cfd on failure -> returns nil directly (zero double-close).
+;;;       * H1 ('h1): requests synchronous TlsAccH1Active admission from acceptor BEFORE serving; if acceptor is stopping
+;;;         or already stopped, closes cfd cleanly and exits without serving any post-shutdown HTTP/1.1 requests.
+;;;       * H2 ('h2): calls tls-h2-transport FIRST, then sends TlsAccH2Transferred so acceptor marks cfd=-1 and
+;;;         never force-kills or double-closes H2 actors/sockets.
+;;;   - One-shot H2 handoff: tls-h2-transport consumes the handshaken TLSConnection through acr_grpc_tls/tls-split
+;;;     (which calls acr-tls-handoff), so the pre-split state (and any copy) is rejected for every later read,
+;;;     write or close_notify.
+;;;   - O(N) incremental TLS header scanning via 3-byte overlap tail (zero O(N^2) allocations).
+;;;   - Nonce-safe TLS error close (threads updated TLSConnection into close_notify; zero AEAD nonce reuse).
+;;;   - Full Content-Length body reading (411 chunked, 413 oversize, Expect: 100-continue / 417) on HTTPS H1.
+;;;   - H2 framing: rejects multi-Set-Cookie fail-closed (500) rather than dropping cookies, strips hop-by-hop +
+;;;     handler Content-Length/nosniff overrides, comma-joins Vary, suppresses bodyless statuses, returns 501
+;;;     for RespAssetId, generates 128-bit CSPRNG CSP nonces, and fails closed (now-u=0) without procfs wall clock.
+
+(module web.tls_split
+  (export
+    TlsAccMsg TlsStopReply
+    TlsWebServer make-tlswebserver tlswebserver-port tlswebserver-stop-pids
+    tls-web-server-start tls-web-server-start-opts tls-web-server-port
+    tls-web-server-stop tls-web-server-stop-deadline)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import acr_tls :as tls)
+  (import acr_h2 :as h2)
+  (import acr_h2_conn :as h2c)
+  (import acr_grpc_tls :as gt)
+  (import web.html :as html)
+  (import web.types :as wt)
+  (import web.server :as srv)
+
+  ;; Handle to a running TLS 1.3 ALPN ("h2", "http/1.1") AlienWeb server.
+  (struct TlsWebServer
+    (port i64)
+    (stop-pids (list (pid TlsAccMsg))))
+
+  ;; Reply sent by each TLS acceptor after bounded deadline shutdown completes.
+  (data TlsStopReply
+    (TlsStopAck (tag i64) (ok bool)))
+
+  ;; Internal acceptor control signal tracking exact TLS connection phase ('hs -> 'h1 | 'h2-init -> 'h2) with shutdown-safe gates.
+  (data TlsAccMsg
+    (TlsAccStop)
+    (TlsAccStopDeadline (dl-ns i64) (reply (pid TlsStopReply)) (tag i64))
+    (TlsAccH1Active (spid (pid sym)) (reply (pid bool)))
+    (TlsAccH2Active (spid (pid sym)) (reply (pid bool)))
+    (TlsAccH2Transferred (spid (pid sym)) (h2pid (pid h2c/H2SrvCoordMsg)) (tr (? h2/H2Transport)))
+    (TlsAccH2Done (spid (pid sym)) (clean bool)))
+
+  ;; Tracked H2 coordinator, transport actors, and underlying FD for clean forced-kill teardown.
+  (struct H2Track
+    (coord (pid h2c/H2SrvCoordMsg))
+    (tr (? h2/H2Transport))
+    (cfd i64))
+
+  ;; Per-connection pre-allocated H2 constants avoiding per-request HAMT and singleton allocations.
+  (struct H2FastCtx
+    (proto wt/WebProto)
+    (empty-body wt/ReqBody)
+    (empty-params (vec (pair str str)))
+    (json-hdrs (map str str))
+    (text-hdrs (map str str))
+    (nosniff-hdrs (map str str))
+    (trace-resp h2/H2RespMap)
+    (peer-addr str))
+
+  ;; Build per-connection pre-allocated H2 constants once on ALPN h2 handoff, carrying kernel peer-addr.
+  (def- make-h2-fast-ctx ((peer-addr str)) -> H2FastCtx
+    (make-h2fastctx
+      (wt/ProtoH2)
+      (wt/ReqEmpty)
+      #()
+      (map "content-type" "application/json; charset=utf-8" "x-content-type-options" "nosniff")
+      (map "content-type" "text/plain; charset=utf-8" "x-content-type-options" "nosniff")
+      (map "x-content-type-options" "nosniff")
+      (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff")
+        "Method Not Allowed")
+      peer-addr))
+
+  ;; Draw 128 bits directly from the OS CSPRNG. If entropy is unavailable, abort rather than issue a nonce.
+  (def- fresh-csp-nonce () -> str !fs-ro
+    (crypto/base64url-nopad-encode (sys-random-bytes 16)))
+
+  ;; Use one monotonic timestamp for both clocks and mint an independent nonce for each handler call.
+  (def- tls-req-env ((wall-off-s i64)) -> wt/ReqEnv (!io !fs-ro)
+    (let* ((mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)))
+      (wt/make-reqenv now-u mono-ms (fresh-csp-nonce) nil "" "")))
+
+  ;; Convert header map keys into ordered (k . v) pairs.
+  (def- map-to-pairs ((m (map str str)) (ks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ks)
+      (reverse acc)
+      (let* ((k (car ks))
+             (v (get-or m k "")))
+        (map-to-pairs m (cdr ks) (cons (cons k v) acc)))))
+
+  ;; Convert an H2ReqMap into a normalized WebReq for unified routing across H1 and H2. A query-free path is
+  ;; shared without slicing and an empty header map skips the sorted map-keys pass.
+  (def- h2-to-webreq ((hreq h2/H2ReqMap) (peer-cert str) (ctx H2FastCtx)) -> wt/WebReq
+    (let* ((raw-path (h2/acr-h2-req-path hreq))
+           (qpos (bytes-find-byte raw-path 0 63))
+           (path (if (fx< qpos 0) raw-path (sub raw-path 0 qpos)))
+           (raw-q (if (fx< qpos 0) "" (sub raw-path (fx+ qpos 1) (len raw-path))))
+           (body (h2/acr-h2-req-body hreq))
+           (hm (h2/acr-h2-req-headers hreq))
+           (hlist (if (fx= (len hm) 0) nil (map-to-pairs hm (map-keys hm) nil))))
+      (wt/make-webreq (h2fastctx-proto ctx) (h2/acr-h2-req-method hreq) path raw-q
+        (h2/acr-h2-req-authority hreq) hlist (h2fastctx-empty-params ctx)
+        (if (fx= (len body) 0) (h2fastctx-empty-body ctx) (wt/ReqBytes body))
+        (h2fastctx-peer-addr ctx) peer-cert 0 "")))
+
+  ;; True iff s[i..n) holds an ASCII uppercase byte.
+  (def- has-upper-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) t)
+      (t (has-upper-p s (fx+ i 1) n))))
+
+  ;; Lowercase a header name, sharing the original string when it is already lowercase (the common case for
+  ;; wt/resp-* builders) so the H2 conversion allocates no per-header copy.
+  (def- hdr-lower ((s str)) -> str
+    (if (has-upper-p s 0 (len s)) (string-downcase s) s))
+
+  ;; Hop-by-hop and transport-owned names never forwarded on H2 (RFC 9113 8.2.2), plus Content-Length and
+  ;; nosniff, which the transport sets itself. Dispatches on length so most names cost one integer compare.
+  (def- h2-strip-hdr-p ((lk str)) -> bool
+    (let ((n (len lk)))
+      (cond
+        ((fx= n 2) (equal lk "te"))
+        ((fx= n 7) (equal lk "upgrade"))
+        ((fx= n 10) (or (equal lk "connection") (equal lk "keep-alive")))
+        ((fx= n 14) (equal lk "content-length"))
+        ((fx= n 16) (equal lk "proxy-connection"))
+        ((fx= n 17) (equal lk "transfer-encoding"))
+        ((fx= n 22) (equal lk "x-content-type-options"))
+        (t nil))))
+
+  ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary and the
+  ;; validated :early-hint Link values (into the :early-hints key acr_h2 turns into an interim 103 HEADERS frame),
+  ;; and fails closed if >1 Set-Cookie is present (acr_h2 H2RespMap is map-keyed and cannot carry multiple Set-Cookie).
+  (def- pairs-to-h2-map ((hs (list (pair str str))) (acc (map str str)) (sc-cnt i64)) -> (res/Result (map str str) str)
+    (if (null hs)
+      (res/Ok acc)
+      (let* ((kv (car hs))
+             (lk (hdr-lower (car kv)))
+             (v (cdr kv)))
+        (cond
+          ((h2-strip-hdr-p lk)
+           (pairs-to-h2-map (cdr hs) acc sc-cnt))
+          ((equal lk "set-cookie")
+           (if (fx>= sc-cnt 1)
+             (res/Err "h2: multiple Set-Cookie headers unsupported by map-keyed acr_h2 transport")
+             (pairs-to-h2-map (cdr hs) (put acc lk v) (fx+ sc-cnt 1))))
+          ((equal lk "vary")
+           (let ((prev (get acc "vary")))
+             (pairs-to-h2-map (cdr hs) (put acc "vary" (if (null prev) v (cat prev ", " v))) sc-cnt)))
+          ((wt/early-hint-field-p lk)
+           (let ((prev (get acc ":early-hints")))
+             (pairs-to-h2-map (cdr hs) (put acc ":early-hints" (if (null prev) v (cat prev ", " v))) sc-cnt)))
+          (t (pairs-to-h2-map (cdr hs) (put acc lk v) sc-cnt))))))
+
+  ;; Fail-closed plain-text H2 response carrying the canonical nosniff header.
+  (def- h2-plain-resp ((st i64) (msg str)) -> h2/H2RespMap
+    (h2/acr-h2-response st (map "content-type" "text/plain" "x-content-type-options" "nosniff") msg))
+
+  ;; Response body bytes for H2, empty for HEAD and bodyless statuses (RespAssetId never reaches here).
+  (def- h2-body-bytes ((resp wt/WebResp) (no-body bool)) -> str
+    (if no-body
+      ""
+      (match (wt/webresp-body resp)
+        ((wt/RespEmpty) "")
+        ((wt/RespBytes b) b)
+        ((wt/RespHtml doc) (html/safehtml-bytes doc))
+        ((wt/RespAssetId _) "")
+        ((wt/RespHeadLen _) ""))))
+
+  ;; H2 HEAD reply for a RespHeadLen body (RFC 9110 8.6): validated fields plus content-length iff the declared GET
+  ;; length is known and the status is not bodyless, and no DATA (END_STREAM on HEADERS); 500 on any other method.
+  (def- head-len-to-h2 ((meth str) (resp wt/WebResp) (hl i64) (ctx H2FastCtx)) -> h2/H2RespMap
+    (let ((st (wt/webresp-status resp)))
+      (if (not (equal meth "HEAD"))
+        (h2-plain-resp 500 "Internal Server Error")
+        (match (wt/validate-resp-headers resp)
+          ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+          ((res/Ok _)
+           (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
+             ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+             ((res/Ok hm0)
+              (h2/acr-h2-response st
+                (if (and (fx>= hl 0) (not (wt/resp-status-bodyless-p st))) (put hm0 "content-length" (str hl)) hm0)
+                ""))))))))
+
+  ;; Fast-path canonical single-header JSON/plain-text responses without per-request HAMT allocation or rescan.
+  (def- webresp-fast-hdrs ((hs (list (pair str str))) (ctx H2FastCtx)) -> (? (map str str))
+    (if (and (not (null hs)) (null (cdr hs)))
+      (let ((kv (car hs)))
+        (if (equal (car kv) "content-type")
+          (let ((v (cdr kv)))
+            (cond
+              ((equal v "application/json; charset=utf-8") (h2fastctx-json-hdrs ctx))
+              ((equal v "text/plain; charset=utf-8") (h2fastctx-text-hdrs ctx))
+              (t nil)))
+          nil))
+      nil))
+
+  ;; Convert a handler WebResp into an H2RespMap: explicit 501 for RespAssetId, 500 for a non-final status, unsafe
+  ;; HTML sink, header injection or multiple Set-Cookie, canonical nosniff, and bodyless suppression.
+  (def- webresp-to-h2 ((meth str) (resp wt/WebResp) (ctx H2FastCtx)) -> h2/H2RespMap
+    (match (wt/webresp-body resp)
+      ((wt/RespAssetId _) (h2-plain-resp 501 "Not Implemented: static asset streaming over TLS/H2"))
+      ((wt/RespHeadLen hl) (head-len-to-h2 meth resp hl ctx))
+      ((wt/RespBytes b)
+       (let* ((st (wt/webresp-status resp))
+              (fast-hm (if (wt/resp-status-final-p st)
+                         (webresp-fast-hdrs (wt/webresp-headers resp) ctx)
+                         nil)))
+         (if (not (null fast-hm))
+           (h2/acr-h2-response st fast-hm
+             (if (or (equal meth "HEAD") (wt/resp-status-bodyless-p st)) "" b))
+           (match (wt/validate-resp-headers resp)
+             ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+             ((res/Ok _)
+              (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
+                ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+                ((res/Ok hm0)
+                 (h2/acr-h2-response st hm0
+                   (if (or (equal meth "HEAD") (wt/resp-status-bodyless-p st)) "" b)))))))))
+      (_
+       (match (wt/validate-resp-headers resp)
+         ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+         ((res/Ok _)
+          (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
+            ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+            ((res/Ok hm0)
+             (let ((st (wt/webresp-status resp)))
+               (h2/acr-h2-response st hm0
+                 (h2-body-bytes resp (or (equal meth "HEAD") (wt/resp-status-bodyless-p st))))))))))))
+
+  ;; Route one H2 request: TRACE -> 405 before the handler runs; otherwise the handler sees a fresh ReqEnv
+  ;; (wall clock and its own 128-bit CSP nonce) and its response passes the webresp-to-h2 checks.
+  (def- (dispatch-h2-req !e) ((hreq h2/H2ReqMap) (peer-cert str) (wall-off-s i64) (ctx H2FastCtx)
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> h2/H2RespMap (!io !fs-ro !e)
+    (let ((meth (h2/acr-h2-req-method hreq)))
+      (if (equal meth "TRACE")
+        (h2fastctx-trace-resp ctx)
+        (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert ctx) (tls-req-env wall-off-s)) ctx))))
+
+  ;; Incremental O(N) TLS header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE on delimiter.
+  (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) i64)) !io
+    (if (fx>= tot max-bytes)
+      (cons conn (res/Err 431))
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (cons conn (res/Err 408))
+          (let ((rd (tls/acr-tls-read conn rem-ms)))
+            (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+              (cons (if (null rd) nil (car rd)) (res/Err 0))
+              (let* ((c1 (car rd))
+                     (cstr (cdr rd))
+                     (probe (if (fx= (len tail) 0) cstr (cat tail cstr)))
+                     (phit (string-find probe "\r\n\r\n" 0))
+                     (chunks1 (cons cstr chunks))
+                     (tot1 (fx+ tot (len cstr))))
+                (if (fx>= phit 0)
+                  (let* ((full (bytes-concat (reverse chunks1)))
+                         (hend (fx+ (fx- tot (len tail)) phit)))
+                    (if (fx> hend max-bytes) (cons c1 (res/Err 431)) (cons c1 (res/Ok (cons full hend)))))
+                  (let* ((plen (len probe))
+                         (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
+                    (tls-read-head c1 chunks1 ntail tot1 max-bytes dl-ns))))))))))
+
+  ;; Check initial leftover buffer first before reading more TLS records for header delimiter.
+  (def- tls-read-head-init ((conn tls/TLSConnection) (buf str) (max-bytes i64) (dl-ns i64))
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) i64)) !io
+    (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
+      (if (fx>= hit0 0)
+        (if (fx> hit0 max-bytes) (cons conn (res/Err 431)) (cons conn (res/Ok (cons buf hit0))))
+        (let* ((n (len buf))
+               (tail (if (fx>= n 3) (sub buf (fx- n 3) n) buf))
+               (chunks (if (fx= n 0) nil (list buf))))
+          (tls-read-head conn chunks tail n max-bytes dl-ns)))))
+
+  ;; Read exact body bytes over TLS using linear chunk accumulation under an absolute deadline.
+  (def- tls-read-exact ((conn tls/TLSConnection) (chunks (list str)) (tot i64) (need i64) (dl-ns i64))
+    -> (pair (? tls/TLSConnection) (res/Result str i64)) !io
+    (if (fx>= tot need)
+      (cons conn (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks)))))
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (cons conn (res/Err 408))
+          (let ((rd (tls/acr-tls-read conn rem-ms)))
+            (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+              (cons (if (null rd) nil (car rd)) (res/Err 400))
+              (let ((cstr (cdr rd)))
+                (tls-read-exact (car rd) (cons cstr chunks) (fx+ tot (len cstr)) need dl-ns))))))))
+
+  ;; Send an error response over TLS threading the UPDATED TLSConnection into close_notify (zero AEAD nonce reuse!).
+  (def- tls-write-err-and-close ((conn tls/TLSConnection) (st i64)) -> bool !io
+    (let ((resp (if (fx= st 405)
+                  (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD, OPTIONS")
+                  (wt/resp-text st (wt/http-status-reason st)))))
+      (match (srv/web-serialize-h1-response resp nil nil)
+        ((res/Err _) (tls/acr-tls-close-notify conn) nil)
+        ((res/Ok wire)
+         (let ((c2 (tls/acr-tls-write conn wire)))
+           (if (not (null c2))
+             (tls/acr-tls-close-notify c2)
+             nil)
+           t)))))
+
+  ;; Prefix wire with resp's eligible 103 Early Hints block, only for an HTTP/1.1 request (never HTTP/1.0).
+  (def- with-early-hints ((hd srv/H1Head) (resp wt/WebResp) (wire str)) -> str
+    (let ((eh (if (equal (srv/h1head-version hd) "HTTP/1.1") (srv/web-serialize-h1-early-hints resp) "")))
+      (if (fx= (len eh) 0) wire (cat eh wire))))
+
+  ;; Serve HTTPS/1.1 keep-alive directly inside the connection supervisor (zero unlinked child actors!).
+  (def- (serve-tls-h1 !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64) (wall-off-s i64)
+                           (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
+    (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 5000000000))
+           (hr (tls-read-head-init conn buf (wt/WEB-MAX-HEADER-BYTES) dl-ns))
+           (c1 (car hr))
+           (rr (cdr hr)))
+      (if (null c1)
+        nil
+        (match rr
+          ((res/Err st)
+           (if (fx> st 0) (tls-write-err-and-close c1 st) (tls/acr-tls-close-notify c1))
+           t)
+          ((res/Ok hp)
+            (let ((raw (car hp))
+                  (hend (cdr hp)))
+              (match (srv/web-parse-h1-request raw hend)
+                ((res/Err st) (tls-write-err-and-close c1 st))
+                ((res/Ok hd)
+                  (let ((bstart (srv/h1head-body-start hd))
+                        (cl (srv/h1head-content-len hd)))
+                    (cond
+                      ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411))
+                      ((fx> cl max-body) (tls-write-err-and-close c1 413))
+                      (t
+                       (let* ((need-total (fx+ bstart cl))
+                              (c1b (if (and (srv/h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
+                                     (tls/acr-tls-write c1 "HTTP/1.1 100 Continue\r\n\r\n")
+                                     c1)))
+                         (if (null c1b)
+                           nil
+                           (let* ((br (if (fx<= need-total (len raw))
+                                        (cons c1b (res/Ok raw))
+                                        (tls-read-exact c1b (list raw) (len raw) need-total
+                                          (fx+ (net/acr-monotonic-ns) 30000000000))))
+                                  (c2 (car br)))
+                             (if (null c2)
+                               nil
+                               (match (cdr br)
+                                 ((res/Err st) (tls-write-err-and-close c2 st))
+                                 ((res/Ok full)
+                                   (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
+                                          (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
+                                          (meth (srv/h1head-method hd))
+                                          (is-head (equal meth "HEAD"))
+                                          (ka (and (srv/h1head-keep-alive hd) (fx< (fx+ handled 1) max-ka)))
+                                          (req (wt/make-webreq (wt/ProtoH1) meth (srv/h1head-path hd)
+                                                 (srv/h1head-raw-query hd) (srv/h1head-authority hd) (srv/h1head-headers hd)
+                                                 #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s))
+                                                 peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
+                                          (resp (funcall handler req (tls-req-env wall-off-s))))
+                                     (match (wt/webresp-body resp)
+                                       ((wt/RespAssetId _) (tls-write-err-and-close c2 501))
+                                       (_
+                                         ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
+                                         (match (if (wt/resp-status-final-p (wt/webresp-status resp))
+                                                  (srv/web-serialize-h1-response resp is-head ka)
+                                                  (res/Err "invalid final status"))
+                                           ((res/Err _) (tls-write-err-and-close c2 500))
+                                           ((res/Ok wire)
+                                             (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
+                                               (cond
+                                                 ((null c3) nil)
+                                                 (ka
+                                                  (serve-tls-h1 c3 leftover (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler))
+                                                 (t
+                                                  (progn (tls/acr-tls-close-notify c3) t))))))))))))))))))))))))))
+
+  ;; Consume an ALPN "h2" TLSConnection through the one-shot gt/tls-split handoff (handling owed KeyUpdates).
+  ;; On ALPN mismatch, close only if conn is still live via tls/acr-tls-close (zero raw fd bypass).
+  (def- tls-h2-transport ((conn tls/TLSConnection)) -> (? h2/H2Transport) (!io !actors !try)
+    (if (equal (tls/acr-tls-alpn conn) "h2")
+      (let ((sp (gt/tls-split conn))) (if (null sp) nil (car sp)))
+      (progn (tls/acr-tls-close conn) nil)))
+
+  ;; Single-owner TLS connection actor with strict 3-phase FD ownership:
+  ;;   1. Handshake: acr-tls-accept-fd-opts owns closing cfd on failure -> return nil directly (ZERO double-close!).
+  ;;   2. ALPN "h2": requests synchronous TlsAccH2Active before split (closing cleanly if stopping); after split
+  ;;      sends TlsAccH2Transferred with its H2SrvCoordMsg pid and H2Transport, enforces h2-max-body via
+  ;;      acr-h2-serve-transport-opts, and reports TlsAccH2Done clean status on exit.
+  ;;   3. ALPN "http/1.1": announces TlsAccH1Active, runs serve-tls-h1 with h1-max-body, and closes cfd on normal exit.
+  (def- (tls-conn-actor !e) ((cfd i64) (acc-pid (pid TlsAccMsg)) (cfg tls/TLSServerCfg)
+                             (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
+                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> bool (!io !fs-ro !actors !try !e)
+    (let ((conn (tls/acr-tls-accept-fd-opts cfd cfg 5000)))
+      (if (null conn)
+        nil
+        (let ((alpn (tls/acr-tls-alpn conn))
+              (pcert (tls/acr-tls-peer-cert conn))
+              (peer (or (net/acr-tcp-peer-addr cfd) ""))
+              ((me (pid sym)) (self)))
+          (if (equal alpn "h2")
+            (let (((rep (pid bool)) (self)))
+              (send acc-pid (TlsAccH2Active me rep))
+              (let ((go (recv-match (ok ok) ((:after 1000) nil))))
+                (if (not go)
+                  (progn (tls/acr-tls-close-notify conn) (net/acr-tcp-close cfd) nil)
+                  (let ((tr (tls-h2-transport conn))
+                        ((me-h2 (pid h2c/H2SrvCoordMsg)) (self)))
+                    (send acc-pid (TlsAccH2Transferred me me-h2 tr))
+                    (if (null tr)
+                      (progn (send acc-pid (TlsAccH2Done me nil)) nil)
+                      (let* ((ctx (make-h2-fast-ctx peer))
+                             (res (h2/acr-h2-serve-transport-opts tr
+                                    (lambda ((hreq h2/H2ReqMap)) -> h2/H2RespMap
+                                      (dispatch-h2-req hreq pcert wall-off-s ctx handler))
+                                    h2-max-body 128)))
+                        (send acc-pid (TlsAccH2Done me (not (eq res 'timeout))))
+                        t))))))
+            (let (((rep (pid bool)) (self)))
+              (send acc-pid (TlsAccH1Active me rep))
+              (let ((go (recv-match
+                          (ok ok)
+                          ((:after 1000) nil))))
+                (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler) (tls/acr-tls-close-notify conn))
+                (net/acr-tcp-close cfd)
+                t)))))))
+
+  ;; Stop request descriptor returned by tls-drain-msgs (stop-mode: 0 running, 1 legacy stop, 2 deadline stop).
+  (struct TlsDrainRes
+    (mode i64)
+    (dl-ns i64)
+    (reply (? (pid TlsStopReply)))
+    (tag i64)
+    (am (map (pid sym) (pair sym i64)))
+    (h2m (map (pid sym) H2Track)))
+
+  ;; Process pending phase-transition and DOWN notices non-blockingly; am maps pid -> (phase . cfd),
+  ;; h2m tracks transferred H2 coordinator pids, transport actors, and FDs for bounded/forced teardown.
+  (def- tls-drain-msgs ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track))
+                        (mode i64) (dl-ns i64) (reply (? (pid TlsStopReply))) (tag i64))
+    -> TlsDrainRes (!io !actors)
+    (recv-match
+      ((TlsAccStop) (tls-drain-msgs am h2m (if (fx= mode 2) 2 1) dl-ns reply tag))
+      ((TlsAccStopDeadline dl rep tg) (tls-drain-msgs am h2m 2 dl rep tg))
+      ((TlsAccH1Active spid rep)
+       (if (fx> mode 0)
+         (progn (send rep nil) (tls-drain-msgs am h2m mode dl-ns reply tag))
+         (let ((ent (get am spid)))
+           (send rep (not (null ent)))
+           (tls-drain-msgs (if (null ent) am (put am spid (cons 'h1 (cdr ent)))) h2m mode dl-ns reply tag))))
+      ((TlsAccH2Active spid rep)
+       (if (fx> mode 0)
+         (progn (send rep nil) (tls-drain-msgs am h2m mode dl-ns reply tag))
+         (let ((ent (get am spid)))
+           (send rep (not (null ent)))
+           (tls-drain-msgs (if (null ent) am (put am spid (cons 'h2-init (cdr ent)))) h2m mode dl-ns reply tag))))
+      ((TlsAccH2Transferred spid h2pid tr)
+       (let ((ent (get am spid)))
+         (tls-drain-msgs (if (null ent) am (put am spid (cons 'h2 -1)))
+           (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) mode dl-ns reply tag)))
+      ((TlsAccH2Done _spid _clean)
+       (tls-drain-msgs am h2m mode dl-ns reply tag))
+      ((list 'down from reason)
+       (let ((ent (get am from)))
+         (if (and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+           (net/acr-tcp-close (cdr ent))
+           nil)
+         (tls-drain-msgs (del am from) (del h2m from) mode dl-ns reply tag)))
+      ((:after 0) (make-tlsdrainres mode dl-ns reply tag am h2m))))
+
+  ;; Kill ONLY confirmed 'h1 connection actors; never force-kill 'hs (may hand off to H2!) or 'h2 actors!
+  (def- tls-kill-h1-only ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !actors
+    (if (null ks)
+      t
+      (let* ((p (car ks))
+             (ent (get am p)))
+        (if (and (not (null ent)) (eq (car ent) 'h1))
+          (sup/exit-actor p 'kill)
+          nil)
+        (tls-kill-h1-only (cdr ks) am))))
+
+  ;; Send H2SrvStopConn to every tracked H2 coordinator so it flushes GOAWAY and closes its TLS transport.
+  (def- tls-stop-all-h2 ((ks (list (pid sym))) (h2m (map (pid sym) H2Track))) -> bool !actors
+    (if (null ks)
+      t
+      (let ((ht (get h2m (car ks))))
+        (if (not (null ht)) (send (h2track-coord ht) (h2c/H2SrvStopConn)) nil)
+        (tls-stop-all-h2 (cdr ks) h2m))))
+
+  ;; Count remaining non-H2 actors ('h1 or in-flight 'hs) still awaiting resolution/DOWN during legacy shutdown.
+  (def- count-non-h2-rem ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64))) (n i64)) -> i64
+    (if (null ks)
+      n
+      (let ((ent (get am (car ks))))
+        (count-non-h2-rem (cdr ks) am (if (and (not (null ent)) (not (eq (car ent) 'h2))) (fx+ n 1) n)))))
+
+  ;; Close any remaining confirmed 'h1 FDs if shutdown drain times out.
+  (def- tls-close-rem-h1 ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !io
+    (if (null ks)
+      t
+      (let ((ent (get am (car ks))))
+        (if (and (not (null ent)) (eq (car ent) 'h1) (fx>= (cdr ent) 0))
+          (net/acr-tcp-close (cdr ent))
+          nil)
+        (tls-close-rem-h1 (cdr ks) am))))
+
+  ;; Send kill signals to every remaining tracked connection actor on deadline expiry.
+  (def- tls-send-kills ((ks (list (pid sym)))) -> bool !actors
+    (if (null ks)
+      t
+      (progn
+        (sup/exit-actor (car ks) 'kill)
+        (tls-send-kills (cdr ks)))))
+
+  ;; Shut down a tracked H2 transport cleanly without double-closing cfd: kills blocked reader,
+  ;; requests H2TrClose on monitored writer within dl-ns, and force-kills/closes only if writer stalls.
+  (def- tls-kill-h2-transport ((tr (? h2/H2Transport)) (cfd i64) (dl-ns i64)) -> bool (!io !actors)
+    (if (null tr)
+      nil
+      (match tr
+        ((h2/H2TcpTransport fd) (net/acr-tcp-close fd))
+        ((h2/H2ActorTransport rd wr)
+         (let* (((rep (pid h2/H2TransportReply)) (self))
+                (rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+                (wait-ms (cond ((fx<= rem-ms 0) 0) ((fx> rem-ms 80) 80) (t rem-ms))))
+           (sup/exit-actor rd 'kill)
+           (monitor wr)
+           (send wr (h2/H2TrClose rep))
+           (let ((closed-by-wr (recv-match
+                                 ((h2/H2TrCloseRes from _) :when (equal from wr) t)
+                                 ((list 'down p _) :when (equal p wr) t)
+                                 ((:after wait-ms) nil))))
+             (if closed-by-wr
+               t
+               (progn
+                 (sup/exit-actor wr 'kill)
+                 (let ((killed-wr (recv-match
+                                    ((list 'down p reason) :when (equal p wr) (not (eq reason 'normal)))
+                                    ((:after 40) nil))))
+                   (if (and killed-wr (fx>= cfd 0)) (net/acr-tcp-close cfd) nil)
+                   nil)))))))))
+
+  ;; Clean up any H2 transport entries still remaining if kill confirmation times out.
+  (def- tls-kill-rem-h2 ((ks (list (pid sym))) (h2m (map (pid sym) H2Track)) (dl-ns i64)) -> bool (!io !actors)
+    (if (null ks)
+      nil
+      (let ((ht (get h2m (car ks))))
+        (if (not (null ht)) (tls-kill-h2-transport (h2track-tr ht) (h2track-cfd ht) dl-ns) nil)
+        (tls-kill-rem-h2 (cdr ks) h2m dl-ns))))
+
+  ;; Confirm DOWN notices for force-killed actors before closing 'hs/'h1/'h2-init FDs and cleaning up H2 transports.
+  (def- tls-reap-killed ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track)) (kill-dl i64)) -> bool (!io !actors)
+    (if (fx= (len am) 0)
+      nil
+      (let ((rem-ms (fx/ (fx- kill-dl (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (tls-kill-rem-h2 (map-keys h2m) h2m kill-dl)
+          (recv-match
+            ((TlsAccH1Active _spid reply) (send reply nil) (tls-reap-killed am h2m kill-dl))
+            ((TlsAccH2Active _spid reply) (send reply nil) (tls-reap-killed am h2m kill-dl))
+            ((TlsAccH2Transferred spid h2pid tr)
+             (let ((ent (get am spid)))
+               (tls-reap-killed (if (null ent) am (put am spid (cons 'h2 -1)))
+                 (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) kill-dl)))
+            ((TlsAccH2Done _spid _clean) (tls-reap-killed am h2m kill-dl))
+            ((list 'down from reason)
+             (let ((ent (get am from))
+                   (ht (get h2m from)))
+               (cond
+                 ((not (null ht)) (tls-kill-h2-transport (h2track-tr ht) (h2track-cfd ht) kill-dl))
+                 ((and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+                  (net/acr-tcp-close (cdr ent)))
+                 (t nil))
+               (tls-reap-killed (del am from) (del h2m from) kill-dl)))
+            ((:after rem-ms) (tls-kill-rem-h2 (map-keys h2m) h2m kill-dl)))))))
+
+  ;; Force-kill all remaining connection actors, confirm kill before closing 'hs/'h1/'h2-init FDs,
+  ;; and tear down tracked H2 transport actors/sockets within the inner-deadline safety margin.
+  (def- tls-force-kill-rem ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track))) -> bool (!io !actors)
+    (tls-send-kills (map-keys am))
+    (tls-reap-killed am h2m (fx+ (net/acr-monotonic-ns) 180000000))
+    nil)
+
+  ;; Drain all killed 'h1 actors AND in-flight 'hs handshakes up to handshake deadline; rejects late 'hs -> 'h1/'h2 transitions!
+  (def- tls-shutdown-drain ((am (map (pid sym) (pair sym i64))) (dl-ns i64)) -> bool (!io !actors)
+    (if (fx= (count-non-h2-rem (map-keys am) am 0) 0)
+      t
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (tls-close-rem-h1 (map-keys am) am)
+          (recv-match
+            ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain am dl-ns))
+            ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain am dl-ns))
+            ((TlsAccH2Transferred spid _h2pid _tr)
+             (tls-shutdown-drain (if (has am spid) (put am spid (cons 'h2 -1)) am) dl-ns))
+            ((TlsAccH2Done _spid _clean) (tls-shutdown-drain am dl-ns))
+            ((list 'down from reason)
+             (let ((ent (get am from)))
+               (if (and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+                 (net/acr-tcp-close (cdr ent))
+                 nil)
+               (tls-shutdown-drain (del am from) dl-ns)))
+            ((:after rem-ms) (tls-close-rem-h1 (map-keys am) am)))))))
+
+  ;; Deadline-bounded drain waiting for ALL 'h1, 'hs, 'h2-init, and 'h2 actors within dl-ns.
+  ;; Returns t ONLY when every actor exits cleanly ('normal) before dl-ns and every H2 coordinator confirmed clean stop.
+  (def- tls-shutdown-drain-deadline ((am (map (pid sym) (pair sym i64)))
+                                     (h2m (map (pid sym) H2Track))
+                                     (dl-ns i64) (all-clean bool)) -> bool (!io !actors)
+    (if (fx= (len am) 0)
+      all-clean
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (tls-force-kill-rem am h2m)
+          (recv-match
+            ((TlsAccH1Active _spid reply)
+             (send reply nil)
+             (tls-shutdown-drain-deadline am h2m dl-ns all-clean))
+            ((TlsAccH2Active _spid reply)
+             (send reply nil)
+             (tls-shutdown-drain-deadline am h2m dl-ns all-clean))
+            ((TlsAccH2Transferred spid h2pid tr)
+             (send h2pid (h2c/H2SrvStopConn))
+             (let ((ent (get am spid)))
+               (tls-shutdown-drain-deadline (if (null ent) am (put am spid (cons 'h2 -1)))
+                 (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) dl-ns all-clean)))
+            ((TlsAccH2Done _spid clean)
+             (tls-shutdown-drain-deadline am h2m dl-ns (and all-clean clean)))
+            ((list 'down from reason)
+             (let* ((ent (get am from))
+                    (was-h2 (and (not (null ent)) (eq (car ent) 'h2)))
+                    (c1 (if (and (not (null ent)) (not (eq reason 'normal))) nil all-clean)))
+               (if (and (not (null ent)) (not was-h2) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+                 (net/acr-tcp-close (cdr ent))
+                 nil)
+               (tls-shutdown-drain-deadline (del am from) (del h2m from) dl-ns c1)))
+            ((:after rem-ms) (tls-force-kill-rem am h2m)))))))
+
+  ;; Multi-acceptor SO_REUSEPORT TLS 1.3 ALPN accept loop with zero double-close and serialized H1/H2 shutdown.
+  (def- (tls-acc-loop !e) ((lfd i64) (am (map (pid sym) (pair sym i64)))
+                           (h2m (map (pid sym) H2Track)) (cap i64) (cfg tls/TLSServerCfg)
+                           (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> bool (!io !fs-ro !actors !try !e)
+    (let* ((dr (tls-drain-msgs am h2m 0 0 nil 0))
+           (mode (tlsdrainres-mode dr))
+           (am1 (tlsdrainres-am dr))
+           (h2m1 (tlsdrainres-h2m dr)))
+      (cond
+        ((fx= mode 2)
+         (net/acr-tcp-close lfd)
+         (tls-kill-h1-only (map-keys am1) am1)
+         (tls-stop-all-h2 (map-keys h2m1) h2m1)
+         (let ((ok (tls-shutdown-drain-deadline am1 h2m1 (tlsdrainres-dl-ns dr) t))
+               (rep (tlsdrainres-reply dr)))
+           (if (not (null rep)) (send rep (TlsStopAck (tlsdrainres-tag dr) ok)) nil)
+           ok))
+        ((fx= mode 1)
+         (net/acr-tcp-close lfd)
+         (tls-kill-h1-only (map-keys am1) am1)
+         (tls-shutdown-drain am1 (fx+ (net/acr-monotonic-ns) 6000000000)))
+        (t
+         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
+           (cond
+             ((null cfd) (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler))
+             ((fx>= (len am1) cap)
+              (net/acr-tcp-close cfd)
+              (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler))
+             (t
+              (let* (((acc-me (pid TlsAccMsg)) (self))
+                     ((p (pid sym))
+                      (spawn (lambda () (tls-conn-actor cfd acc-me cfg h1-max-body h2-max-body wall-off-s handler)) nil)))
+                (monitor p)
+                (tls-acc-loop lfd (put am1 p (cons 'hs cfd)) h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler)))))))))
+
+  ;; Close rolled-back listener FDs cleanly (before any acceptor spawns -> zero double-close).
+  (def- tls-close-lfds ((lfds (list i64))) -> bool !io
+    (if (null lfds) t (progn (net/acr-tcp-close (car lfds)) (tls-close-lfds (cdr lfds)))))
+
+  ;; Phase 1 startup: bind ALL n SO_REUSEPORT listeners first (preserving negative-port wildcard mode).
+  (def- tls-bind-all ((port i64) (i i64) (n i64) (lfds (list i64)) (bp i64))
+    -> (res/Result (pair i64 (list i64)) str) !io
+    (if (fx>= i n)
+      (res/Ok (cons bp (reverse lfds)))
+      (let* ((want (cond ((fx= i 0) port) ((fx< port 0) (fx- 0 bp)) (t bp)))
+             (lp (net/acr-tcp-listen-reuseport-opt want)))
+        (if (null lp)
+          (progn (tls-close-lfds lfds) (res/Err "tls-web-server: listen failed"))
+          (tls-bind-all port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bp))))))
+
+  ;; Phase 2 startup: spawn one TLS acceptor actor per already-bound listener FD.
+  (def- (tls-spawn-bound !e) ((lfds (list i64)) (per-cap i64) (cfg tls/TLSServerCfg)
+                              (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                              (pids (list (pid TlsAccMsg)))) -> (list (pid TlsAccMsg)) (!io !fs-ro !actors !try !e)
+    (if (null lfds)
+      (reverse pids)
+      (let* ((lfd (car lfds))
+             ((ap (pid TlsAccMsg))
+              (spawn (lambda () (tls-acc-loop lfd (map) (map) per-cap cfg h1-max-body h2-max-body wall-off-s handler)) nil)))
+        (tls-spawn-bound (cdr lfds) per-cap cfg h1-max-body h2-max-body wall-off-s handler (cons ap pids)))))
+
+  ;; Shared TLS 1.3 ALPN server startup supporting independent H1 and H2 body limits.
+  (def- (tls-web-server-start-impl !e) ((port i64) (acceptors i64) (cert-der str) (priv-key str)
+                                        (h1-max-body i64) (h2-max-body i64)
+                                        (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (res/Result TlsWebServer str) (!io !fs-ro !actors !try !e)
+    (match (wt/validate-socket-budget (wt/default-socket-budget))
+      ((res/Err e) (res/Err e))
+      ((res/Ok b)
+       (let* ((cfg (tls/acr-tls-server-cfg-opts cert-der priv-key (map 'alpn "h2,http/1.1")))
+              (max-fds (wt/socketbudget-web-max-fds b))
+              (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
+              (n0 (cond ((fx< acceptors 1) 1) ((fx> acceptors 16) 16) (t acceptors)))
+              (n (if (fx> n0 max-acc) max-acc n0))
+              (per-cap (fx/ (fx- max-fds n) n)))
+         (cond
+           ((null cfg) (res/Err "tls-web-server: invalid TLSServerCfg"))
+           ((fx< per-cap 1) (res/Err "tls-web-server: SocketBudget too small"))
+           (t
+            (match (tls-bind-all port 0 n nil port)
+              ((res/Err e) (res/Err e))
+              ((res/Ok bp-lfds)
+               (let* ((wall-off-s (srv/web-wall-clock-offset-s))
+                      (pids (tls-spawn-bound (cdr bp-lfds) per-cap cfg h1-max-body h2-max-body wall-off-s handler nil)))
+                 (res/Ok (make-tlswebserver (car bp-lfds) pids)))))))))))
+
+  ;; Start a multi-acceptor TLS 1.3 server with explicit max-body-bytes enforced on BOTH TLS H1 (413) and H2 (RST_STREAM).
+  (def (tls-web-server-start-opts !e) ((port i64) (acceptors i64) (cert-der str) (priv-key str) (max-body-bytes i64)
+                                       (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (res/Result TlsWebServer str) (!io !fs-ro !actors !try !e)
+    (let ((mb (cond ((fx< max-body-bytes 0) 0)
+                    ((fx> max-body-bytes (wt/WEB-HARD-BODY-BYTES)) (wt/WEB-HARD-BODY-BYTES))
+                    (t max-body-bytes))))
+      (tls-web-server-start-impl port acceptors cert-der priv-key mb mb handler)))
+
+  ;; Start a multi-acceptor TLS 1.3 server advertising ALPN h2 + http/1.1 under listener-aware SocketBudget,
+  ;; preserving 1 MiB H1 and 16 MiB (acr-h2-default-max-body) H2 defaults for existing callers.
+  (def (tls-web-server-start !e) ((port i64) (acceptors i64) (cert-der str) (priv-key str)
+                                  (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (res/Result TlsWebServer str) (!io !fs-ro !actors !try !e)
+    (tls-web-server-start-impl port acceptors cert-der priv-key
+      (wt/WEB-DEFAULT-BODY-BYTES) (h2/acr-h2-default-max-body) handler))
+
+  ;; Return bound TCP port of a running TlsWebServer.
+  (def tls-web-server-port ((srv TlsWebServer)) -> i64 (tlswebserver-port srv))
+
+  ;; Send TlsAccStop to all acceptor actors cleanly.
+  (def- stop-tls-pids ((ps (list (pid TlsAccMsg)))) -> bool !actors
+    (if (null ps)
+      t
+      (progn
+        (send (car ps) (TlsAccStop))
+        (stop-tls-pids (cdr ps)))))
+
+  ;; Send TlsAccStopDeadline concurrently to all TLS acceptors.
+  (def- send-tls-stop-dl ((ps (list (pid TlsAccMsg))) (dl-ns i64) (rep (pid TlsStopReply)) (tag i64)) -> bool !actors
+    (if (null ps)
+      t
+      (progn
+        (send (car ps) (TlsAccStopDeadline dl-ns rep tag))
+        (send-tls-stop-dl (cdr ps) dl-ns rep tag))))
+
+  ;; Kill any surviving TLS acceptors after deadline expiry.
+  (def- kill-tls-pids ((ps (list (pid TlsAccMsg)))) -> bool !actors
+    (if (null ps)
+      nil
+      (progn
+        (sup/exit-actor (car ps) 'kill)
+        (kill-tls-pids (cdr ps)))))
+
+  ;; Await TlsStopAck from rem TLS acceptors before dl-ns; kills any survivors on expiry.
+  (def- await-tls-stop-acks ((ps (list (pid TlsAccMsg))) (rem i64) (tag i64) (dl-ns i64) (all-ok bool)) -> bool (!io !actors)
+    (if (fx<= rem 0)
+      all-ok
+      (let ((left-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= left-ms 0)
+          (kill-tls-pids ps)
+          (recv-match
+            ((TlsStopAck tg ok) :when (fx= tg tag)
+             (await-tls-stop-acks ps (fx- rem 1) tag dl-ns (and all-ok ok)))
+            ((:after left-ms) (kill-tls-pids ps)))))))
+
+  ;; Shut down a running TlsWebServer cleanly (legacy fire-and-forget stop).
+  (def tls-web-server-stop ((srv TlsWebServer)) -> bool !actors
+    (stop-tls-pids (tlswebserver-stop-pids srv)))
+
+  ;; Bounded deadline stop: sends H2SrvStopConn to all tracked H2 coordinators and waits for all
+  ;; 'h1/'hs/'h2 actors within dl-ns (giving acceptors a 250 ms inner margin for force-kill cleanup);
+  ;; returns t ONLY when every acceptor & connection actor exited cleanly before dl-ns.
+  (def tls-web-server-stop-deadline ((srv TlsWebServer) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((ps (tlswebserver-stop-pids srv))
+           (now (net/acr-monotonic-ns))
+           (inner0 (fx- dl-ns 250000000))
+           (inner-dl (if (fx> inner0 now) inner0 now))
+           (tag now)
+           ((rep (pid TlsStopReply)) (self)))
+      (if (null ps)
+        t
+        (progn
+          (send-tls-stop-dl ps inner-dl rep tag)
+          (await-tls-stop-acks ps (len ps) tag dl-ns t))))))

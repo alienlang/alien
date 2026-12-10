@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Frontend-speed worklist guard (accept side): the same postorder-crossing cycles as the `_rej` cases, used at their
+;; inferred element types, must keep compiling and computing the same values.
+(def (ident a) ((x a)) -> a x)
+(def back (n) (let ((z (if (fx> n 0) (fwd (fx- n 1)) nil))) (list "x" (str n))))
+(def fwd (n) (if (fx= n 0) nil (back (fx- n 1))))
+(def head (n) (let ((z (if (fx> n 0) (mid (fx- n 1)) nil))) (vec "h" (str n))))
+(def mid (n) (tail n))
+(def tail (n) (if (fx= n 0) nil (head (fx- n 1))))
+(def main () (list (cat (car (fwd 3)) (car (cdr (fwd 5)))) (cat (vec-ref (mid 4) 0) (vec-ref (mid 2) 1)) (ident 7)))

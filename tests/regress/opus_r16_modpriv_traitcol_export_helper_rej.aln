@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 791c79aa MEDIUM-4): a top-level `(export ...)` may not re-export the impl helper of a module's private
+;; trait, which is exactly as private as the trait, in the compiler and alien-eval alike.
+(module m
+  (export go)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (def go ((n i64)) -> i64 (cmp n 1)))
+(import m)
+(export __xat_impl_mz2ford_i64_cmp)
+(def main () -> i64 (go 5))

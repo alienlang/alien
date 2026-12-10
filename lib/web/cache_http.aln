@@ -1,0 +1,555 @@
+;;; lib/web/cache_http.aln -- Pure HTTP response cache key framing, admission, envelope codec & macros
+;;; 100% pure (--caps none --strict-types), wasm32-compatible. Implements Wave 7 §4.3 and §4.4:
+;;; validated Cache-Control builder, ResponseCachePlan validation (authz, realm, explicit HEAD overlap,
+;;; backing core max-value-bytes), length-framed HTTP keys, conservative shared & per-principal admission,
+;;; binary AWC1 envelope codec, and zero-!dyn mw-response-cache / cache-with-response-cache macros.
+
+(module web.cache_http
+  (export
+    cache-control-build
+    CacheScope CacheShared CachePerPrincipal
+    CacheRoute make-cacheroute cacheroute-prefix cacheroute-head-equivalent-to-get
+    ResponseCacheCfg make-responsecachecfg responsecachecfg-scope responsecachecfg-ns
+    responsecachecfg-scheme responsecachecfg-ttl-ms responsecachecfg-vary-headers
+    responsecachecfg-require-tenant responsecachecfg-max-entry-bytes responsecachecfg-persist
+    responsecachecfg-routes responsecachecfg-realm responsecachecfg-authz
+    ResponseCachePlan response-cache-validate response-cache-bind-check response-cache-persist-p
+    response-cache-lookup-key response-cache-admit
+    resp-envelope-encode resp-envelope-decode
+    mw-response-cache cache-with-response-cache)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.mw :as mw)
+  (import web.http_cond :as hc)
+  (import web.compress_core :as cmpc)
+  (import web.cache_core :as cc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Validated Cache-Control Builder & Public Response-Cache Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build canonical, validated Cache-Control header bytes (delegates to shared web.http_cond).
+  (def cache-control-build ((ds (list hc/CacheDirective))) -> (res/Result str str)
+    (hc/cache-control-build ds))
+
+  ;; Origin-side HTTP response cache scope: anonymous shared vs authenticated per-principal.
+  (data CacheScope
+    (CacheShared)
+    (CachePerPrincipal))
+
+  ;; Segment-boundary prefix binding with explicit opt-in certification for HEAD-from-GET hits.
+  (struct CacheRoute
+    (prefix str)
+    (head-equivalent-to-get bool))
+
+  ;; Declarative configuration validated into an opaque ResponseCachePlan before serving.
+  (struct ResponseCacheCfg
+    (scope CacheScope)
+    (ns str)
+    (scheme str)
+    (ttl-ms i64)
+    (vary-headers (list str))
+    (require-tenant bool)
+    (max-entry-bytes i64)
+    (persist bool)
+    (routes (list CacheRoute))
+    (realm str)
+    (authz (? (fn (wt/WebReq wt/ReqEnv) (? str) !pure))))
+
+  ;; Opaque validated response-cache plan carrying the validated cfg, normalized vary headers, and core ceiling.
+  (struct ResponseCachePlan
+    (cfg ResponseCacheCfg)
+    (vary-headers (list str))
+    (max-value-bytes i64)
+    (persist bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Plan Validation & Handle-Limit Binding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Split a path or route pattern into non-empty segments.
+  (def- path-segments ((s str) (p i64) (acc (list str))) -> (list str)
+    (if (fx>= p (len s))
+      (reverse acc)
+      (let* ((slash (bytes-find-byte s p 47))
+             (end (if (fx< slash 0) (len s) slash)))
+        (path-segments s (fx+ end 1) (if (fx= p end) acc (cons (sub s p end) acc))))))
+
+  ;; True iff route pattern segments pat can produce any path under prefix segments pfx.
+  (def- segs-overlap-p ((pfx (list str)) (pat (list str))) -> bool
+    (or (null pfx)
+        (and (not (null pat))
+             (or (string-eq-at (car pat) 0 "*")
+                 (and (or (string-eq-at (car pat) 0 ":") (equal (car pat) (car pfx)))
+                      (segs-overlap-p (cdr pfx) (cdr pat)))))))
+
+  ;; True iff inventory contains an explicit HEAD route overlapping prefix.
+  (def- explicit-head-overlap-p ((pfx (list str)) (inv (list hc/RouteKey))) -> bool
+    (and (not (null inv))
+         (let ((k (car inv)))
+           (or (and (equal (hc/routekey-method k) "HEAD")
+                    (segs-overlap-p pfx (path-segments (hc/routekey-pattern k) 0 nil)))
+               (explicit-head-overlap-p pfx (cdr inv))))))
+
+  ;; Validate CacheRoute list: valid segment prefixes, no duplicates, no explicit HEAD overlap when certified.
+  (def- validate-routes ((rs (list CacheRoute)) (inv (list hc/RouteKey)) (seen (map str bool))) -> (? str)
+    (if (null rs)
+      nil
+      (let* ((r (car rs))
+             (p (cacheroute-prefix r)))
+        (cond
+          ((not (hc/path-prefix-valid-p p)) (cat "response-cache: invalid route prefix: " p))
+          ((has seen p) (cat "response-cache: duplicate route prefix: " p))
+          ((and (cacheroute-head-equivalent-to-get r) (explicit-head-overlap-p (path-segments p 0 nil) inv))
+           (cat "response-cache: head-equivalent-to-get conflicts with explicit HEAD route under " p))
+          (t (validate-routes (cdr rs) inv (put seen p t)))))))
+
+  ;; Normalize and validate configured vary-headers, rejecting credentials in shared scope and duplicates.
+  (def- validate-vary ((hs (list str)) (shared bool) (seen (map str bool)) (acc (list str)))
+      -> (res/Result (list str) str)
+    (if (null hs)
+      (res/Ok (reverse acc))
+      (let ((k (wt/ascii-lower (wt/trim-ows (car hs)))))
+        (cond
+          ((or (equal k "") (equal k "*") (equal k "accept-encoding"))
+           (res/Err (cat "response-cache: disallowed vary header: " k)))
+          ((has seen k) (res/Err (cat "response-cache: duplicate vary header: " k)))
+          ((and shared (or (equal k "cookie") (equal k "authorization") (equal k "proxy-authorization")))
+           (res/Err (cat "response-cache: shared scope forbids vary header: " k)))
+          (t (validate-vary (cdr hs) shared (put seen k t) (cons k acc)))))))
+
+  ;; Validate cfg against route inventory and backing core max-value-bytes into an opaque ResponseCachePlan.
+  (def response-cache-validate ((cfg ResponseCacheCfg) (inventory (list hc/RouteKey)) (max-value-bytes i64))
+      -> (res/Result ResponseCachePlan str)
+    (let* ((sc (responsecachecfg-scope cfg))
+           (shared (match sc ((CacheShared) t) (_ nil)))
+           (ns (responsecachecfg-ns cfg))
+           (sch (responsecachecfg-scheme cfg))
+           (ttl (responsecachecfg-ttl-ms cfg))
+           (me (responsecachecfg-max-entry-bytes cfg))
+           (realm (responsecachecfg-realm cfg))
+           (az (responsecachecfg-authz cfg)))
+      (cond
+        ((equal ns "") (res/Err "response-cache: namespace must be non-empty"))
+        ((not (or (equal sch "http") (equal sch "https"))) (res/Err "response-cache: scheme must be http or https"))
+        ((or (fx< ttl 1) (fx> ttl (cc/CACHE-MAX-TTL-MS))) (res/Err "response-cache: ttl-ms out of range"))
+        ((fx< max-value-bytes 1) (res/Err "response-cache: max-value-bytes must be positive"))
+        ((or (fx< me 1) (fx> me max-value-bytes))
+         (res/Err "response-cache: max-entry-bytes exceeds backing cache max-value-bytes"))
+        ((and (not shared) (null az)) (res/Err "response-cache: CachePerPrincipal requires non-nil authz"))
+        ((and (not shared) (equal realm "")) (res/Err "response-cache: CachePerPrincipal requires non-empty realm"))
+        (t
+         (let ((rerr (validate-routes (responsecachecfg-routes cfg) inventory (map))))
+           (if (not (null rerr))
+             (res/Err rerr)
+             (match (validate-vary (responsecachecfg-vary-headers cfg) shared (map) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok vhs)
+                (res/Ok (make-responsecacheplan cfg vhs max-value-bytes (and shared (responsecachecfg-persist cfg))))))))))))
+
+  ;; Verify plan's limits fit the concrete CacheHandle's max-value-bytes and persist-max-value-bytes.
+  (def response-cache-bind-check ((plan ResponseCachePlan) (handle-max-val i64) (handle-persist-max-val i64))
+      -> (res/Result ResponseCachePlan str)
+    (cond
+      ((fx> (responsecacheplan-max-value-bytes plan) handle-max-val)
+       (res/Err "response-cache: plan max-value-bytes exceeds CacheHandle max-value-bytes"))
+      ((and (responsecacheplan-persist plan)
+            (fx> (responsecachecfg-max-entry-bytes (responsecacheplan-cfg plan)) handle-persist-max-val))
+       (res/Err "response-cache: persistent max-entry-bytes exceeds CacheHandle persist-max-value-bytes"))
+      (t (res/Ok plan))))
+
+  ;; True iff entries stored under plan should use write-behind persistence (always nil for CachePerPrincipal).
+  (def response-cache-persist-p ((plan ResponseCachePlan)) -> bool
+    (match (responsecachecfg-scope (responsecacheplan-cfg plan))
+      ((CacheShared) (responsecacheplan-persist plan))
+      ((CachePerPrincipal) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Length-Framed HTTP Cache Keys & Lookup Preconditions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Find longest matching CacheRoute for path at segment boundaries, or nil.
+  (def- match-cache-route ((rs (list CacheRoute)) (path str) (best (? CacheRoute)) (best-len i64)) -> (? CacheRoute)
+    (if (null rs)
+      best
+      (let* ((r (car rs))
+             (p (cacheroute-prefix r)))
+        (if (and (fx> (len p) best-len) (hc/path-prefix-match-p p path))
+          (match-cache-route (cdr rs) path r (len p))
+          (match-cache-route (cdr rs) path best best-len)))))
+
+  ;; Push "<len>:<bytes>" onto sb for injective component framing.
+  (def- push-framed! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len s)) 58) s))
+
+  ;; Push each raw field line value of one vary header onto sb.
+  (def- push-vary-vals! ((sb !strbuf) (vs (list str))) -> !strbuf
+    (if (null vs) sb (push-vary-vals! (push-framed! sb (car vs)) (cdr vs))))
+
+  ;; Push each configured vary header name, line count, and wire-order line values onto sb.
+  (def- push-vary-headers! ((sb !strbuf) (req wt/WebReq) (vhs (list str))) -> !strbuf
+    (if (null vhs)
+      sb
+      (let* ((vh (car vhs))
+             (lines (wt/req-headers-all req vh))
+             ((sb1 !strbuf) (push-framed! (push-framed! sb vh) (str (len lines)))))
+        (push-vary-headers! (push-vary-vals! sb1 lines) req (cdr vhs)))))
+
+  ;; Canonical short tag for the request wire protocol.
+  (def- proto-tag ((p wt/WebProto)) -> str
+    (match p
+      ((wt/ProtoH1) "h1")
+      ((wt/ProtoH2) "h2")
+      ((wt/ProtoH3) "h3")
+      ((wt/ProtoAlnr) "alnr")
+      ((wt/ProtoLocal) "local")))
+
+  ;; Resolve canonical lowercased authority from webreq-authority or Host header fallback.
+  (def- req-authority-lower ((req wt/WebReq)) -> str
+    (let ((a (wt/webreq-authority req)))
+      (if (not (equal a ""))
+        (wt/ascii-lower a)
+        (let ((h (wt/req-header-get req "host")))
+          (if (null h) "" (wt/ascii-lower (wt/trim-ows h)))))))
+
+  ;; Build the injective framed CacheKey after all lookup preconditions and authz checks pass.
+  (def- build-http-key ((plan ResponseCachePlan) (req wt/WebReq) (tenant str)
+                        (scope-tag str) (realm str) (principal str) (authz-scope str)) -> cc/CacheKey
+    (let* ((cfg (responsecacheplan-cfg plan))
+           ((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (push-framed! (push-framed! (push-framed! (push-framed! sb0 scope-tag) realm) principal) authz-scope))
+           ((sb2 !strbuf) (push-framed! (push-framed! sb1 (responsecachecfg-scheme cfg)) (proto-tag (wt/webreq-proto req))))
+           ((sb3 !strbuf) (push-framed! (push-framed! (push-framed! sb2 (req-authority-lower req)) (wt/webreq-path req))
+                            (wt/webreq-raw-query req)))
+           ((sb4 !strbuf) (push-vary-headers! sb3 req (responsecacheplan-vary-headers plan))))
+      (cc/make-cachekey tenant (responsecachecfg-ns cfg) (strbuf-to-str sb4))))
+
+  ;; True iff any Content-Length header line is malformed or declares a non-zero payload length.
+  (def- cl-nonzero-p ((vs (list str))) -> bool
+    (if (null vs)
+      nil
+      (let ((n (wt/parse-nonneg-i64-strict (wt/trim-ows (car vs)))))
+        (if (or (null n) (fx> n 0))
+          t
+          (cl-nonzero-p (cdr vs))))))
+
+  ;; True iff req carries request content (non-empty body, Transfer-Encoding, or non-zero/malformed Content-Length).
+  (def- req-has-body-p ((req wt/WebReq)) -> bool
+    (or (match (wt/webreq-body req)
+          ((wt/ReqEmpty) nil)
+          ((wt/ReqBytes b) (fx> (len b) 0)))
+        (not (null (wt/req-header-get req "transfer-encoding")))
+        (cl-nonzero-p (wt/req-headers-all req "content-length"))))
+
+  ;; Evaluate all §4.4 lookup preconditions (including per-principal authz BEFORE lookup); returns CacheKey or nil (bypass).
+  (def response-cache-lookup-key ((plan ResponseCachePlan) (req wt/WebReq) (env wt/ReqEnv)) -> (? cc/CacheKey)
+    (let* ((cfg (responsecacheplan-cfg plan))
+           (m (wt/webreq-method req))
+           (route (match-cache-route (responsecachecfg-routes cfg) (wt/webreq-path req) nil 0))
+           (method-ok (and (not (null route))
+                           (or (equal m "GET")
+                               (and (equal m "HEAD") (cacheroute-head-equivalent-to-get route))))))
+      (cond
+        ((or (not method-ok) (req-has-body-p req) (not (null (wt/req-header-get req "range")))) nil)
+        (t
+         (let* ((req-ten (responsecachecfg-require-tenant cfg))
+                (ten (wt/reqenv-tenant env)))
+           (if (and req-ten (fx= (len ten) 0))
+             nil
+             (match (responsecachecfg-scope cfg)
+               ((CacheShared)
+                (if (or (wt/reqenv-authenticated env)
+                        (not (equal (wt/reqenv-principal env) ""))
+                        (not (equal (wt/webreq-tls-peer-cert req) ""))
+                        (not (null (wt/req-header-get req "authorization")))
+                        (not (null (wt/req-header-get req "proxy-authorization")))
+                        (not (null (wt/req-header-get req "cookie"))))
+                  nil
+                  (build-http-key plan req ten "s" "" "" "")))
+               ((CachePerPrincipal)
+                (let ((princ (wt/reqenv-principal env))
+                      (az (responsecachecfg-authz cfg)))
+                  (if (or (not (wt/reqenv-authenticated env)) (equal princ "") (null az))
+                    nil
+                    (let ((az-scope (funcall az req env)))
+                      (if (null az-scope)
+                        nil
+                        (build-http-key plan req ten "p" (responsecachecfg-realm cfg) princ az-scope)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Binary AWC1 Response Envelope Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff lowercased header name is hop-by-hop, Date, Content-Length, or a security header not stored in cache.
+  (def- strip-envelope-hdr-p ((lk str)) -> bool
+    (not (null (member lk
+                 (list "connection" "keep-alive" "proxy-authenticate" "proxy-authorization"
+                       "te" "trailer" "transfer-encoding" "upgrade" "date" "content-length"
+                       "x-content-type-options" "content-security-policy" "strict-transport-security"
+                       "x-frame-options" "referrer-policy")))))
+
+  ;; True iff lowercased header name is forbidden in AWC1 envelopes (stripped framing/security or cookie headers).
+  (def- forbidden-env-hdr-p ((lk str)) -> bool
+    (or (strip-envelope-hdr-p lk) (equal lk "set-cookie") (equal lk "set-cookie2")))
+
+  ;; Filter and validate headers for AWC1 storage using the exact decode rules (<= 64 headers, <= 8192 bytes).
+  (def- collect-env-hdrs ((hs (list (pair str str))) (cnt i64) (nb i64) (acc (list (pair str str))))
+      -> (? (list (pair str str)))
+    (if (null hs)
+      (reverse acc)
+      (let* ((h (car hs))
+             (k (car h))
+             (v (cdr h))
+             (lk (wt/ascii-lower k)))
+        (cond
+          ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))) nil)
+          ((strip-envelope-hdr-p lk) (collect-env-hdrs (cdr hs) cnt nb acc))
+          ((or (equal lk "set-cookie") (equal lk "set-cookie2")) nil)
+          (t
+           (let ((ncnt (fx+ cnt 1))
+                 (nnb (fx+ nb (fx+ (len k) (len v)))))
+             (if (or (fx> ncnt 64) (fx> nnb 8192))
+               nil
+               (collect-env-hdrs (cdr hs) ncnt nnb (cons h acc)))))))))
+
+  ;; Push unsigned 16-bit big-endian integer onto sb.
+  (def- push-u16-be! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+  ;; Push unsigned 32-bit big-endian integer onto sb.
+  (def- push-u32-be! ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u16-be! (push-u16-be! sb (fxand (fxshr v 16) 65535)) (fxand v 65535)))
+
+  ;; Read unsigned 16-bit big-endian integer from s at offset p.
+  (def- read-u16-be ((s str) (p i64)) -> i64
+    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
+
+  ;; Read unsigned 32-bit big-endian integer from s at offset p.
+  (def- read-u32-be ((s str) (p i64)) -> i64
+    (fxor (fxshl (read-u16-be s p) 16) (read-u16-be s (fx+ p 2))))
+
+  ;; Push length-prefixed header pairs onto sb.
+  (def- push-env-hdrs! ((sb !strbuf) (hs (list (pair str str)))) -> !strbuf
+    (if (null hs)
+      sb
+      (let* ((h (car hs))
+             (k (car h))
+             (v (cdr h))
+             ((sb1 !strbuf) (strbuf-push-str! (push-u16-be! sb (len k)) k))
+             ((sb2 !strbuf) (strbuf-push-str! (push-u16-be! sb1 (len v)) v)))
+        (push-env-hdrs! sb2 (cdr hs)))))
+
+  ;; Encode a single-part RespBytes or RespHtml response into AWC1 binary envelope bytes, or nil if over header caps.
+  (def resp-envelope-encode ((resp wt/WebResp)) -> (? str)
+    (let* ((b (wt/webresp-body resp))
+           (pair-bf (match b
+                      ((wt/RespBytes s) (cons s (wt/webresp-raw-html-unsafe resp)))
+                      ((wt/RespHtml d) (if (fx= (html/safehtml-part-count d) 1) (cons (html/safehtml-bytes d) t) nil))
+                      (_ nil))))
+      (if (null pair-bf)
+        nil
+        (let ((hdrs (collect-env-hdrs (wt/webresp-headers resp) 0 0 nil)))
+          (if (null hdrs)
+            nil
+            (let* ((body (car pair-bf))
+                   (flags (if (cdr pair-bf) 1 0))
+                   ((sb0 !strbuf) (strbuf-new (fx+ 128 (len body))))
+                   ((sb1 !strbuf) (strbuf-push-byte! (push-u16-be! (strbuf-push-str! sb0 "AWC1") (wt/webresp-status resp)) flags))
+                   ((sb2 !strbuf) (push-env-hdrs! (push-u16-be! sb1 (len hdrs)) hdrs))
+                   ((sb3 !strbuf) (strbuf-push-str! (push-u32-be! sb2 (len body)) body)))
+              (strbuf-to-str sb3)))))))
+
+  ;; Decode rem length-prefixed headers from s starting at p, verifying <= 8192 bytes, RFC 9110 syntax, and no forbidden headers.
+  (def- decode-env-hdrs ((s str) (p i64) (n i64) (rem i64) (nb i64) (acc (list (pair str str)))) -> (? (pair (list (pair str str)) i64))
+    (cond
+      ((fx<= rem 0) (cons (reverse acc) p))
+      ((fx> (fx+ p 2) n) nil)
+      (t
+       (let* ((kl (read-u16-be s p))
+              (p1 (fx+ p 2))
+              (p2 (fx+ p1 kl)))
+         (if (or (fx= kl 0) (fx> kl 256) (fx> (fx+ p2 2) n))
+           nil
+           (let* ((vl (read-u16-be s p2))
+                  (p3 (fx+ p2 2))
+                  (p4 (fx+ p3 vl))
+                  (nnb (fx+ nb (fx+ kl vl))))
+             (if (or (fx> p4 n) (fx> nnb 8192))
+               nil
+               (let ((k (sub s p1 p2)) (v (sub s p3 p4)))
+                 (if (or (not (wt/valid-header-name-p k))
+                         (not (wt/valid-header-val-p v))
+                         (forbidden-env-hdr-p (wt/ascii-lower k)))
+                   nil
+                   (decode-env-hdrs s p4 n (fx- rem 1) nnb (cons (cons k v) acc)))))))))))
+
+  ;; Decode an AWC1 binary envelope back into a WebResp (preserving SafeHtml provenance via raw-html-unsafe), or nil.
+  (def resp-envelope-decode ((raw str)) -> (? wt/WebResp)
+    (let ((n (len raw)))
+      (if (or (fx< n 13) (not (string-eq-at raw 0 "AWC1")))
+        nil
+        (let* ((status (read-u16-be raw 4))
+               (flags (byte raw 6))
+               (hcnt (read-u16-be raw 7)))
+          (if (or (fx< status 100) (fx> status 599) (fx> hcnt 64) (not (fx= (fxand flags 254) 0)))
+            nil
+            (let ((hres (decode-env-hdrs raw 9 n hcnt 0 nil)))
+              (if (null hres)
+                nil
+                (let* ((hdrs (car hres))
+                       (p (cdr hres)))
+                  (if (fx> (fx+ p 4) n)
+                    nil
+                    (let* ((blen (read-u32-be raw p))
+                           (bstart (fx+ p 4)))
+                      (if (not (fx= (fx+ bstart blen) n))
+                        nil
+                        (wt/make-webresp status hdrs nil (wt/RespBytes (sub raw bstart n))
+                          (not (fx= (fxand flags 1) 0))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Conservative Response Admission & TTL Calculation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff any CSP header line contains "'nonce-" (ASCII case-insensitive).
+  (def- csp-nonce-hdr-p ((hs (list str))) -> bool
+    (and (not (null hs))
+         (or (fx>= (string-find (wt/ascii-lower (car hs)) "'nonce-" 0) 0)
+             (csp-nonce-hdr-p (cdr hs)))))
+
+  ;; True iff body contains "nonce=" (ASCII case-insensitive) across RespBytes or single-part RespHtml.
+  (def- body-nonce-p ((body wt/RespBody)) -> bool
+    (match body
+      ((wt/RespBytes s) (fx>= (string-find (wt/ascii-lower s) "nonce=" 0) 0))
+      ((wt/RespHtml d)
+       (and (fx= (html/safehtml-part-count d) 1)
+            (fx>= (string-find (wt/ascii-lower (html/safehtml-bytes d)) "nonce=" 0) 0)))
+      (_ nil)))
+
+  ;; True iff every response Vary token is allowed by configured vary-headers (forbids "*" and "accept-encoding").
+  (def- vary-admissible-p ((tokens (list str)) (allowed (list str))) -> bool
+    (if (null tokens)
+      t
+      (let ((k (wt/ascii-lower (car tokens))))
+        (and (not (equal k "*"))
+             (not (equal k "accept-encoding"))
+             (not (null (member k allowed)))
+             (vary-admissible-p (cdr tokens) allowed)))))
+
+  ;; Parse a non-negative ASCII decimal seconds value, returning -1 on malformed input.
+  (def- parse-cc-secs ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> n 0) acc -1)
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc 31536000))
+          -1
+          (parse-cc-secs s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+  ;; Inspect Cache-Control tokens: returns (refused . eff-max-age-secs) where -1 means no max-age directive.
+  (def- scan-cc-tokens ((ts (list str)) (shared bool) (ma i64) (sma i64)) -> (pair bool i64)
+    (if (null ts)
+      (cons nil (if (and shared (fx>= sma 0)) sma ma))
+      (let* ((tok (car ts))
+             (eqp (bytes-find-byte tok 0 61))
+             (name (wt/ascii-lower (wt/trim-ows (if (fx< eqp 0) tok (sub tok 0 eqp)))))
+             (val (if (fx< eqp 0) "" (wt/trim-ows (sub tok (fx+ eqp 1) (len tok))))))
+        (cond
+          ((or (equal name "no-store") (equal name "no-cache")) (cons t -1))
+          ((and shared (equal name "private")) (cons t -1))
+          ((equal name "max-age")
+           (let ((s (parse-cc-secs val 0 (len val) 0)))
+             (if (fx<= s 0) (cons t -1) (scan-cc-tokens (cdr ts) shared (if (or (fx< ma 0) (fx< s ma)) s ma) sma))))
+          ((and shared (equal name "s-maxage"))
+           (let ((s (parse-cc-secs val 0 (len val) 0)))
+             (if (fx<= s 0) (cons t -1) (scan-cc-tokens (cdr ts) shared ma (if (or (fx< sma 0) (fx< s sma)) s sma)))))
+          (t (scan-cc-tokens (cdr ts) shared ma sma))))))
+
+  ;; Decide whether resp is admissible for plan and req; returns (envelope-bytes . ttl-ms) or nil.
+  (def response-cache-admit ((plan ResponseCachePlan) (req wt/WebReq) (resp wt/WebResp)) -> (? (pair str i64))
+    (let* ((cfg (responsecacheplan-cfg plan))
+           (hdrs (wt/webresp-headers resp))
+           (trl (wt/webresp-trailers resp))
+           (shared (match (responsecachecfg-scope cfg) ((CacheShared) t) (_ nil)))
+           (cc-lines (append (hc/header-values hdrs "cache-control") (hc/header-values trl "cache-control")))
+           (cc-res (scan-cc-tokens (hc/comma-tokens cc-lines) shared -1 -1))
+           (csp-lines (append (hc/header-values hdrs "content-security-policy")
+                        (hc/header-values hdrs "content-security-policy-report-only"))))
+      (cond
+        ((not (equal (wt/webreq-method req) "GET")) nil)
+        ((req-has-body-p req) nil)
+        ((not (fx= (wt/webresp-status resp) 200)) nil)
+        ((or (not (null (hc/header-values hdrs "set-cookie"))) (not (null (hc/header-values trl "set-cookie")))) nil)
+        ((or (not (null (hc/header-values hdrs "content-encoding"))) (not (null (hc/header-values trl "content-encoding")))) nil)
+        ((cmpc/compress-secret-signal-p resp) nil)
+        ((or (csp-nonce-hdr-p csp-lines) (body-nonce-p (wt/webresp-body resp))) nil)
+        ((not (vary-admissible-p (hc/vary-tokens hdrs) (responsecacheplan-vary-headers plan))) nil)
+        ((car cc-res) nil)
+        (t
+         (let ((env-bytes (resp-envelope-encode resp)))
+           (if (or (null env-bytes) (fx> (len env-bytes) (responsecachecfg-max-entry-bytes cfg)))
+             nil
+             (let* ((cfg-ttl (responsecachecfg-ttl-ms cfg))
+                    (ma-s (cdr cc-res))
+                    (ma-ms
+                      (cond
+                        ((fx< ma-s 0) cfg-ttl)
+                        ((fx> ma-s 2592000) (cc/CACHE-MAX-TTL-MS))
+                        (t (fx* ma-s 1000))))
+                    (eff-ttl (if (fx< ma-ms cfg-ttl) ma-ms cfg-ttl)))
+               (if (fx< eff-ttl 1) nil (cons env-bytes eff-ttl)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Zero-!dyn HTTP Response Cache Middleware Macros
+  ;; ---------------------------------------------------------------------------
+
+  ;; Macro-time helper: substitute '_' placeholder in consumer with rep, or append rep as last arg.
+  (def- ch-mac-subst (xs rep found acc)
+    (if (null xs)
+      (reverse (if found acc (cons rep acc)))
+      (let ((x (car xs)))
+        (if (and (not found) (symbolp x) (equal (str x) "_"))
+          (ch-mac-subst (cdr xs) rep t (cons rep acc))
+          (ch-mac-subst (cdr xs) rep found (cons x acc))))))
+
+  ;; Zero-!dyn response-cache middleware stage wrapping next with CacheHandle h and validated ResponseCachePlan plan.
+  (defmacro mw-response-cache (h plan next)
+    (let ((c-get (sym "web.cache/cache-get!"))
+          (c-put (sym "web.cache/cache-put!"))
+          (c-del (sym "web.cache/cache-del!"))
+          (c-hit (sym "web.cache/CacheGetHit")))
+      `(lambda ((req# web.types/WebReq) (env# web.types/ReqEnv)) -> web.types/WebResp
+         (let* ((key# (web.cache_http/response-cache-lookup-key ,plan req# env#))
+                ((hit# (? web.types/WebResp))
+                 (if (null key#)
+                   nil
+                   (match (,c-get ,h key#)
+                     ((,c-hit raw#)
+                      (let ((dec# (web.cache_http/resp-envelope-decode raw#)))
+                        (if (not (null dec#)) dec# (progn (,c-del ,h key#) nil))))
+                     (_ nil)))))
+           (if (not (null hit#))
+             hit#
+             (let (((resp# web.types/WebResp) (funcall ,next req# env#)))
+               (if (not (null key#))
+                 (let ((adm# (web.cache_http/response-cache-admit ,plan req# resp#)))
+                   (if (not (null adm#))
+                     (,c-put ,h key# (car adm#) (cdr adm#)
+                       (web.cache_http/response-cache-persist-p ,plan))
+                     nil))
+                 nil)
+               resp#))))))
+
+  ;; Bind plan to handle h (checking handle limits), hoist h/plan once, and pass wrapped handler to consumer.
+  (defmacro cache-with-response-cache (h plan consumer next)
+    (let ((lam `(web.cache_http/mw-response-cache __ch_h __ch_plan ,next))
+          (c-mv (sym "web.cache/cache-handle-max-value-bytes"))
+          (c-pmv (sym "web.cache/cache-handle-persist-max-value-bytes"))
+          (r-err (sym "result/Err"))
+          (r-ok (sym "result/Ok")))
+      `(let ((__ch_h ,h) (__ch_p0 ,plan))
+         (match (web.cache_http/response-cache-bind-check __ch_p0 (,c-mv __ch_h) (,c-pmv __ch_h))
+           ((,r-err e#) (,r-err e#))
+           ((,r-ok __ch_plan)
+            ,(ch-mac-subst consumer lam nil nil)))))))

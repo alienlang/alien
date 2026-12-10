@@ -1,0 +1,299 @@
+;;; tests/cas_regress_test.aln -- Regression checks for the adversarial review of decimal, rational
+;;; and cas: one group per finding (C1-C3, H1-H7, M1-M4), each built from the review's own trigger.
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/cas_regress_test.aln --run main
+;;;        [-- ID [BOUND-MS]]
+;;; Every check runs under xa-try with a wall-clock bound (default 5,000 ms): a raise, a wrong value or a slower
+;;; run fails it. With ID only that finding's group runs (all for "all"). Before the fixes each group raised
+;;; (Stack overflow), hung far past its bound or returned a value that differs from Python's.
+
+(import decimal :as d)
+(import rational :as q)
+(import rational_mat :as qm)
+(import cas :as c)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; s repeated n times.
+(def- rep ((s str) (n i64)) -> str (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+;; Pushes s n times.
+(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; The default CAS limits.
+(def- cl () -> c/CasLimits (c/cas-limits-default))
+
+;; A parsed expression (a variable naming the error on failure, which no check expects).
+(def- ex ((s str)) -> c/Expr (match (c/cas-parse (cl) s) ((r/Ok e) e) ((r/Err m) (c/cas-var (cat "ERR:" m)))))
+
+;; The polynomial in x of an expression string.
+(def- px ((s str)) -> c/Poly (match (c/cas-to-poly (cl) (ex s) "x") ((r/Ok p) p) ((r/Err _m) (c/poly-from-list nil))))
+
+;; A rational literal.
+(def- qx ((s str)) -> q/Rat (match (q/rat-from-str (q/rat-limits-default) s) ((r/Ok v) v) ((r/Err _e) (q/rat-zero))))
+
+;; A decimal literal parsed exactly.
+(def- dx ((s str)) -> d/Dec (match (d/dec-parse-exact (d/dec-limits-default) s) ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+
+;; The scientific text of a decimal result, or ERR plus the message.
+(def- ds ((x (r/Result d/Dec str))) -> str (match x ((r/Ok v) (d/dec-to-sci v)) ((r/Err m) (cat "ERR " m))))
+
+;; True for an Err whose message contains frag.
+(def- derr-has ((x (r/Result d/Dec str)) (frag str)) -> bool (match x ((r/Ok _v) nil) ((r/Err m) (fx>= (string-find m frag 0) 0))))
+
+;; True for an Err polynomial result.
+(def- perr-p ((x (r/Result c/Poly str))) -> bool (match x ((r/Ok _p) nil) ((r/Err _m) t)))
+
+;; True for an Err expression result.
+(def- eerr-p ((x (r/Result c/Expr str))) -> bool (match x ((r/Ok _e) nil) ((r/Err _m) t)))
+
+;; True for an Ok count equal to n.
+(def- count-is ((x (r/Result i64 str)) (n i64)) -> bool (match x ((r/Ok k) (fx= k n)) ((r/Err _m) nil)))
+
+;; The eight bytes of an f64 as little-endian hex.
+(def- f64-hex ((v f64)) -> str (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) v)))) (hex-loop b 0 "")))
+
+;; Bytes to lowercase hex.
+(def- hex-loop ((b str) (i i64) (acc str)) -> str
+  (if (fx>= i (len b)) acc
+    (let ((v (byte b i)) (h "0123456789abcdef"))
+      (hex-loop b (fx+ i 1) (cat acc (sub h (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub h (fxand v 15) (fx+ (fxand v 15) 1)))))))
+
+;; The sum v0 + v1 + ... + v(n-1) as text.
+(def- var-sum ((n i64)) -> str (string-join (var-names 0 n nil) "+"))
+
+;; Variable names v0 .. v(n-1).
+(def- var-names ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (var-names (fx+ i 1) n (cons (cat "v" (str i)) acc))))
+
+;; The sum x^1 + x^2 + ... + x^n as text.
+(def- power-sum ((n i64)) -> str (string-join (power-terms 1 n nil) " + "))
+
+;; Terms x^1 .. x^n.
+(def- power-terms ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> i n) (reverse acc) (power-terms (fx+ i 1) n (cons (cat "x^" (str i)) acc))))
+
+;; A deterministic pseudo-random sequence (31-bit LCG).
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; A dense integer polynomial of degree n with coefficients in [-50, 50] (leading coefficient nonzero).
+(def- dense-poly ((x i64) (n i64) (k i64) (acc (list q/Rat))) -> c/Poly
+  (if (fx> k n) (c/poly-from-list (reverse acc))
+    (let ((v (fx- (fxmod (fxshr x 8) 101) 50)))
+      (dense-poly (lcg x) n (fx+ k 1) (cons (q/rat-from-int (if (and (fx= k n) (fx= v 0)) 7 v)) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; C1-C3: polynomial powers, Sturm counts, rational roots
+;; ---------------------------------------------------------------------------
+
+;; C1: a constant raised to 10^9 and (1 + x)^5000 return Err promptly; small powers stay exact.
+(def- c1-checks () -> (list (pair str bool))
+  (let ((lim (cl)) (one-x (c/poly-from-list (list (q/rat-one) (q/rat-one)))))
+    (list (cons "2^(10^9) as a constant polynomial is an Err" (perr-p (c/poly-pow lim (c/poly-from-list (list (q/rat-from-int 2))) 1000000000)))
+          (cons "(1 + x)^5000 is an Err" (perr-p (c/poly-pow lim one-x 5000)))
+          (cons "(1 + x)^10 is exact" (match (c/poly-pow lim one-x 10) ((r/Ok p) (c/poly-equal p (px "(x+1)^10"))) ((r/Err _m) nil)))
+          (cons "(2/3)^5 as a constant" (match (c/poly-pow lim (c/poly-from-list (list (qx "2/3"))) 5) ((r/Ok p) (c/poly-equal p (c/poly-from-list (list (qx "32/243"))))) ((r/Err _m) nil))))))
+
+;; C2: Sturm counts on polynomials with multiple roots at interval endpoints, and empty intervals.
+(def- c2-checks () -> (list (pair str bool))
+  (let ((lim (cl)) (p1 (px "(x - 1)^2*(x - 3)")) (p2 (px "(x - 1)^2*(x - 2)^2*(x - 3)")))
+    (list (cons "(x-1)^2(x-3) on (0, 1] has 1 root" (count-is (c/poly-count-roots lim p1 (qx "0") (qx "1")) 1))
+          (cons "(x-1)^2(x-3) on (1, 4] has 1 root" (count-is (c/poly-count-roots lim p1 (qx "1") (qx "4")) 1))
+          (cons "an empty interval (4, 0] has 0 roots" (count-is (c/poly-count-roots lim p1 (qx "4") (qx "0")) 0))
+          (cons "(x-1)^2(x-2)^2(x-3) on (0, 1] has 1" (count-is (c/poly-count-roots lim p2 (qx "0") (qx "1")) 1))
+          (cons "(x-1)^2(x-2)^2(x-3) on (1, 2] has 1" (count-is (c/poly-count-roots lim p2 (qx "1") (qx "2")) 1))
+          (cons "(x-1)^2(x-2)^2(x-3) on (2, 3] has 1" (count-is (c/poly-count-roots lim p2 (qx "2") (qx "3")) 1))
+          (cons "(x-1)^2(x-2)^2(x-3) on (1, 4] has 2" (count-is (c/poly-count-roots lim p2 (qx "1") (qx "4")) 2))
+          (cons "(x-1)^2(x-2)^2(x-3) has 3 distinct real roots" (count-is (c/poly-count-real-roots lim p2) 3))
+          (cons "a constant has no roots" (count-is (c/poly-count-roots lim (px "5") (qx "0") (qx "1")) 0)))))
+
+;; C3: the primitive part is used and highly composite end coefficients are refused promptly.
+(def- c3-checks () -> (list (pair str bool))
+  (let ((lim (cl)))
+    (list (cons "963761198400x^2 + x - 963761198400 is an Err (too many candidates)"
+                (match (c/poly-roots-rational lim (c/poly-from-list (list (q/rat-from-int -963761198400) (q/rat-one) (q/rat-from-int 963761198400))))
+                  ((r/Ok _rs) nil) ((r/Err _m) t)))
+          (cons "10^13 x - 10^13 has the root 1 (primitive part x - 1)"
+                (match (c/poly-roots-rational lim (c/poly-from-list (list (q/rat-from-int -10000000000000) (q/rat-from-int 10000000000000))))
+                  ((r/Ok rs) (and (fx= (length rs) 1) (q/rat-eq (car rs) (q/rat-one)))) ((r/Err _m) nil)))
+          (cons "(2x-1)(3x+2)(x-5)x roots" (match (c/poly-roots-rational lim (px "(2x-1)(3x+2)(x-5) x"))
+                                              ((r/Ok rs) (equal (string-join (map-rat rs nil) " ") "-2/3 0 1/2 5")) ((r/Err _m) nil))))))
+
+;; Rationals as text.
+(def- map-rat ((xs (list q/Rat)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (map-rat (cdr xs) (cons (q/rat-to-str (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; H1-H2: stack depth and quadratic paths
+;; ---------------------------------------------------------------------------
+
+;; H1: no Stack overflow on long sums, long fixed-point strings and deep nesting within the limits.
+(def- h1-checks () -> (list (pair str bool))
+  (let* ((lim (cl)) (big (ex (var-sum 50000))) (ps (ex (power-sum 50000))))
+    (list (cons "rat-to-fixed 0 with 100,000 places" (match (q/rat-to-fixed (q/rat-limits 200000) (q/rat-zero) 100000) ((r/Ok s) (fx= (len s) 100002)) ((r/Err _e) nil)))
+          (cons "cas-format of a 50,000-term sum" (fx> (len (c/cas-format big)) 300000))
+          (cons "cas-latex of a 50,000-term sum" (fx> (len (c/cas-latex big)) 300000))
+          (cons "cas-collect of x + ... + x^50000" (match (c/cas-collect lim ps "x") ((r/Ok e) (fx> (c/cas-size e) 50000)) ((r/Err _m) nil)))
+          (cons "cas-to-poly of x + ... + x^50000" (match (c/cas-to-poly lim ps "x") ((r/Ok p) (fx= (c/poly-deg p) 50000)) ((r/Err _m) nil)))
+          (cons "10,000 nested parentheses under depth 100,000 limits" (eerr-p (c/cas-parse (c/cas-limits 500000 100000 200000 20000 1000000) (cat (rep "(" 10000) "x" (rep ")" 10000)))))
+          (cons "sin chain at the deepest allowed nesting, differentiated"
+                (match (c/cas-parse (c/cas-limits 500000 100000 200000 20000 1000000) (cat (rep "sin(" 995) "x" (rep ")" 995)))
+                  ((r/Ok e) (match (c/cas-diff (cl) e "x") ((r/Ok de) (fx> (c/cas-size de) 1000)) ((r/Err _m) nil)))
+                  ((r/Err _m) nil))))))
+
+;; H2: flat sums and products parse in linear time.
+(def- h2-checks () -> (list (pair str bool))
+  (list (cons "v0 + ... + v5999 parses" (match (c/cas-parse (cl) (var-sum 6000)) ((r/Ok e) (fx= (c/cas-size e) 6001)) ((r/Err _m) nil)))
+        (cons "v0 * ... * v5999 parses" (match (c/cas-parse (cl) (string-join (var-names 0 6000 nil) "*")) ((r/Ok e) (fx= (c/cas-size e) 6001)) ((r/Err _m) nil)))
+        (cons "v0 - v1 - ... parses to alternating signs" (match (c/cas-parse (cl) (string-join (var-names 0 4000 nil) "-")) ((r/Ok e) (fx> (c/cas-size e) 4000)) ((r/Err _m) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; H3-H4: decimal logarithms near one, powers of one
+;; ---------------------------------------------------------------------------
+
+;; H3: ln and non-integral powers near one are fast and correctly rounded (expected values from Python 3.12).
+(def- h3-checks () -> (list (pair str bool))
+  (let ((cx (d/dec-ctx-default)))
+    (list (cons "ln(1 + 10^-1999)" (equal (ds (d/dec-ln cx (dx (cat "1." (rep "0" 1998) "1")))) "1.000000000000000000000000000E-1999"))
+          (cons "ln(1 + 10^-499)" (equal (ds (d/dec-ln cx (dx (cat "1." (rep "0" 498) "1")))) "1.000000000000000000000000000E-499"))
+          (cons "ln(1 - 10^-1999)" (equal (ds (d/dec-ln cx (dx (cat "0." (rep "9" 1999))))) "-1.000000000000000000000000000E-1999"))
+          (cons "(1 + 10^-1999) ** 0.5" (equal (ds (d/dec-pow cx (dx (cat "1." (rep "0" 1998) "1")) (dx "0.5"))) "1.000000000000000000000000000"))
+          (cons "log10(1 + 7 * 10^-999)" (equal (ds (d/dec-log10 cx (dx (cat "1." (rep "0" 998) "7")))) "3.040061373322762793557902432E-999")))))
+
+;; H4: |x| == 1 powers follow libmpdec (expected values from Python 3.12).
+(def- h4-checks () -> (list (pair str bool))
+  (let ((cx (d/dec-ctx-default))
+        (c100 (match (d/dec-ctx-full 100 (d/rnd-half-even) 0 0 0 (d/dec-limits-default)) ((r/Ok v) v) ((r/Err _e) (d/dec-ctx-default)))))
+    (list (cons "1 ** 1E+50 is 1" (equal (ds (d/dec-pow cx (dx "1") (dx "1E+50"))) "1"))
+          (cons "(-1) ** 1E+50 is 1" (equal (ds (d/dec-pow cx (dx "-1") (dx "1E+50"))) "1"))
+          (cons "100E-2 ** 19 with Emax 0 keeps prec - 1 zeros" (equal (ds (d/dec-pow c100 (dx "100E-2") (dx "19"))) (cat "1." (rep "0" 99))))
+          (cons "1.000 ** 3 is 1.000000000" (equal (ds (d/dec-pow cx (dx "1.000") (dx "3"))) "1.000000000")))))
+
+;; ---------------------------------------------------------------------------
+;; H5-H7: polynomial GCDs, expansion digits, matrix eliminations
+;; ---------------------------------------------------------------------------
+
+;; H5: GCDs and Sturm chains of large or dense polynomials stay bounded and correct.
+(def- h5-checks () -> (list (pair str bool))
+  (let* ((lim (cl)) (a (dense-poly 12345 80 0 nil)) (b (dense-poly 67890 79 0 nil)) (g (px "x^2 - 3x + 5")))
+    (list (cons "gcd(x^100000 + x + 1, x^99999 + 2x + 1) ends promptly"
+                (match (c/poly-gcd lim (px "x^100000 + x + 1") (px "x^99999 + 2x + 1")) ((r/Ok _g) t) ((r/Err _m) t)))
+          (cons "gcd of dense degree-80 and degree-79 polynomials times a common factor"
+                (match (c/poly-mul lim a g)
+                  ((r/Ok ag) (match (c/poly-mul lim b g)
+                               ((r/Ok bg) (match (c/poly-gcd lim ag bg) ((r/Ok gg) (fx>= (c/poly-deg gg) 2)) ((r/Err _m) nil)))
+                               ((r/Err _m) nil)))
+                  ((r/Err _m) nil)))
+          (cons "Sturm chain of a dense degree-50 polynomial" (match (c/poly-sturm lim (dense-poly 424242 50 0 nil)) ((r/Ok s) (fx> (length s) 1)) ((r/Err _m) nil))))))
+
+;; H6: expansions whose coefficients would pass the digit limit are refused before any work.
+(def- h6-checks () -> (list (pair str bool))
+  (list (cons "(x + 1)^70000 is an Err" (eerr-p (c/cas-expand (cl) (ex "(x+1)^70000"))))
+        (cons "(x + 1)^90000 is an Err" (eerr-p (c/cas-expand (cl) (ex "(x+1)^90000"))))
+        (cons "(x + y + 1)^20000 is an Err" (eerr-p (c/cas-expand (cl) (ex "(x+y+1)^20000"))))
+        (cons "(x + 1)^60 still expands" (match (c/cas-expand (cl) (ex "(x+1)^60")) ((r/Ok e) (fx> (c/cas-size e) 60)) ((r/Err _m) nil)))))
+
+;; n distinct odd 20-digit integers from k.
+(def- odd-big ((k int)) -> int (+ 10000000000000000001 (* 2 k)))
+
+;; A rows x rows matrix of 1 / p_ij with distinct odd 20-digit p_ij.
+(def- recip-rows ((n i64) (i i64) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+  (if (fx>= i n) (reverse acc) (recip-rows n (fx+ i 1) (cons (recip-row n i 0 nil) acc))))
+
+;; One row of the reciprocal matrix.
+(def- recip-row ((n i64) (i i64) (j i64) (acc (list q/Rat))) -> (list q/Rat)
+  (if (fx>= j n) (reverse acc)
+    (recip-row n i (fx+ j 1) (cons (match (q/rat-make 1 (odd-big (+ (* i n) j))) ((r/Ok v) v) ((r/Err _e) (q/rat-one))) acc))))
+
+;; H7: eliminations whose entries would swell past the digit limit or the work budget are refused promptly.
+(def- h7-checks () -> (list (pair str bool))
+  (let ((ml (qm/mat-limits-default)))
+    (list (cons "solve on a 30 x 30 matrix of 1 / p_ij (20-digit p_ij) is an Err"
+                (match (qm/rat-mat-from-rows ml (recip-rows 30 0 nil))
+                  ((r/Ok m) (match (qm/rat-mat-solve ml m (recip-row 30 0 0 nil)) ((r/Ok _x) nil) ((r/Err _e) t)))
+                  ((r/Err _e) nil)))
+          (cons "rref on the same matrix is an Err"
+                (match (qm/rat-mat-from-rows ml (recip-rows 30 0 nil)) ((r/Ok m) (match (qm/rat-mat-rref ml m) ((r/Ok _x) nil) ((r/Err _e) t))) ((r/Err _e) nil)))
+          (cons "Hilbert H_12 still solves exactly"
+                (match (qm/rat-mat-hilbert ml 12)
+                  ((r/Ok h) (match (qm/rat-mat-det ml h) ((r/Ok v) (q/rat-eq v (qx "1/379106579436304517151885479034796391880188687864118464104324304732160000000000"))) ((r/Err _e) nil)))
+                  ((r/Err _e) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; M1-M4
+;; ---------------------------------------------------------------------------
+
+;; M1: rat-to-f64 keeps the sign of an underflow and refuses huge values before building powers of two.
+(def- m1-checks () -> (list (pair str bool))
+  (list (cons "-1/10^1000 is -0.0" (match (q/rat-to-f64 (qx (cat "-1/1" (rep "0" 1000)))) ((r/Ok v) (equal (f64-hex v) "0000000000000080")) ((r/Err _e) nil)))
+        (cons "-1/2^1075 is -0.0" (match (q/rat-to-f64 (qx (cat "-1/" (q/rat-to-str (q/rat-from-int (pow2 1075)))))) ((r/Ok v) (equal (f64-hex v) "0000000000000080")) ((r/Err _e) nil)))
+        (cons "2^500000 is an OverflowError" (match (q/rat-to-f64 (q/rat-from-int (pow2-fast 500000))) ((r/Ok _v) nil) ((r/Err e) (fx>= (string-find e "OverflowError" 0) 0))))
+        (cons "1/3 is still correctly rounded" (match (q/rat-to-f64 (qx "1/3")) ((r/Ok v) (f64= v (f64/ 1.0 3.0))) ((r/Err _e) nil)))))
+
+;; 2^k by repeated squaring.
+(def- pow2-fast ((k i64)) -> int (if (fx= k 0) 1 (let* ((h (pow2-fast (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* 2 sq) sq))))
+
+;; 2^k by doubling.
+(def- pow2 ((k i64)) -> int (pow2-fast k))
+
+;; M2: dec-parse is Context.create_decimal (no underscores, no whitespace) and dec-parse-exact is Decimal().
+(def- m2-checks () -> (list (pair str bool))
+  (let ((cx (d/dec-ctx-default)) (dl (d/dec-limits-default)))
+    (list (cons "create_decimal('1_000') is InvalidOperation" (derr-has (d/dec-parse cx "1_000") "InvalidOperation"))
+          (cons "create_decimal(' 12.50 ') is InvalidOperation" (derr-has (d/dec-parse cx " 12.50 ") "InvalidOperation"))
+          (cons "Decimal('1_000') is 1000" (equal (ds (d/dec-parse-exact dl "1_000")) "1000"))
+          (cons "Decimal(' 12.50 ') is 12.50" (equal (ds (d/dec-parse-exact dl " 12.50 ")) "12.50"))
+          (cons "'nanfoo' is InvalidOperation" (derr-has (d/dec-parse cx "nanfoo") "InvalidOperation"))
+          (cons "'NaN123' is a special value" (derr-has (d/dec-parse cx "NaN123") "Special"))
+          (cons "Decimal('nan_1') is a special value" (derr-has (d/dec-parse-exact dl "nan_1") "Special")))))
+
+;; M3: exponents with leading zeros are measured by their significant digits.
+(def- m3-checks () -> (list (pair str bool))
+  (list (cons "Fraction('1e00000000000000000001') == 10" (q/rat-eq (qx "1e00000000000000000001") (q/rat-from-int 10)))
+        (cons "a 19-significant-digit exponent is still refused"
+              (match (q/rat-from-str (q/rat-limits-default) "1e1000000000000000000") ((r/Ok _v) nil) ((r/Err _e) t)))))
+
+;; M4: one depth unit per parenthesis, so 900 nested parentheses fit the default depth.
+(def- m4-checks () -> (list (pair str bool))
+  (list (cons "900 nested parentheses parse under the default limits" (match (c/cas-parse (cl) (cat (rep "(" 900) "x" (rep ")" 900))) ((r/Ok e) (fx= (c/cas-size e) 1)) ((r/Err _m) nil)))
+        (cons "900 nested sin calls parse under the default limits" (match (c/cas-parse (cl) (cat (rep "sin(" 900) "x" (rep ")" 900))) ((r/Ok e) (fx= (c/cas-depth e) 901)) ((r/Err _m) nil)))
+        (cons "1,100 nested parentheses exceed the default depth" (eerr-p (c/cas-parse (cl) (cat (rep "(" 1100) "x" (rep ")" 1100)))))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; The finding identifiers in order.
+(def- ids () -> (list str) (list "C1" "C2" "C3" "H1" "H2" "H3" "H4" "H5" "H6" "H7" "M1" "M2" "M3" "M4"))
+
+;; The checks of one finding.
+(def- group ((id str)) -> (list (pair str bool))
+  (cond ((equal id "C1") (c1-checks)) ((equal id "C2") (c2-checks)) ((equal id "C3") (c3-checks)) ((equal id "H1") (h1-checks))
+        ((equal id "H2") (h2-checks)) ((equal id "H3") (h3-checks)) ((equal id "H4") (h4-checks)) ((equal id "H5") (h5-checks))
+        ((equal id "H6") (h6-checks)) ((equal id "H7") (h7-checks)) ((equal id "M1") (m1-checks)) ((equal id "M2") (m2-checks))
+        ((equal id "M3") (m3-checks)) ((equal id "M4") (m4-checks)) (t nil)))
+
+;; Runs one finding's group under xa-try with a time bound; returns the number of failures.
+(def- run-group ((id str) (bound-ms i64)) -> i64 (!io !try)
+  (let* ((t0 (sys-time-ns)) (res (xa-try (lambda () (group id)))) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cond
+      ((not (equal (at res 0) 'ok)) (progn (print (cat "[FAIL] " id ": raised " (format-sexp (at res 1)))) 1))
+      ((fx> ms bound-ms) (progn (print (cat "[FAIL] " id ": took " (str ms) " ms (bound " (str bound-ms) " ms)")) 1))
+      (t (report id (at res 1) ms 0)))))
+
+;; Prints each check of a finished group; returns the failures.
+(def- report ((id str) (checks (list (pair str bool))) (ms i64) (fails i64)) -> i64 !io
+  (if (null checks) (progn (print (cat "[" (if (fx= fails 0) "PASS" "FAIL") "] " id " (" (str ms) " ms)")) fails)
+    (progn (if (cdr (car checks)) nil (print (cat "  [FAIL] " id ": " (car (car checks)))))
+           (report id (cdr checks) ms (if (cdr (car checks)) fails (fx+ fails 1))))))
+
+;; Runs the selected groups.
+(def- run-all ((xs (list str)) (bound-ms i64) (fails i64)) -> i64 (!io !try)
+  (if (null xs) fails (run-all (cdr xs) bound-ms (fx+ fails (run-group (car xs) bound-ms)))))
+
+;; Entry point: every finding (or the one named on the command line); returns the pass marker or a failure.
+(def main () -> str (!io !try)
+  (let* ((args (cli-args)) (sel (if (pairp args) (car args) "all")) (bound (if (and (pairp args) (pairp (cdr args))) (int (cadr args)) 5000))
+         (fails (run-all (if (equal sel "all") (ids) (list sel)) bound 0)))
+    (if (fx= fails 0) "CAS_REGRESS_OK ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression groups failed"))))

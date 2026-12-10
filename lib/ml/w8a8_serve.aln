@@ -1,0 +1,984 @@
+;;; lib/ml/w8a8_serve.aln -- Native W8A8 SmoothQuant INT8 Tensor Core Llama-3 serving engine
+;;;
+;;; Serves Llama-3 / Llama-3.1 checkpoints in native W8A8 SmoothQuant INT8 (and dense BF16 for
+;;; apples-to-apples comparison) on sm_80+ GPUs using ext/ml/rt_cuda_w8a8.h:
+;;;   - On-GPU SmoothQuant calibration (alpha=0.5) folds migration scales into RMSNorm gains and
+;;;     per-output-channel symmetric INT8 weights (zero runtime overhead on QKV and Gate+Up,
+;;;     L2-cached inverse scales inside fused SiLU*mul->INT8 and attn->INT8 quantization).
+;;;   - Single-pass fused RMSNorm+Residual -> dynamic per-token INT8 quant, fused SiLU*mul ->
+;;;     dynamic per-token INT8 quant, and custom mma.sync.m16n8k32 / dp4a / cuBLASLt INT8 GEMM
+;;;     with register-fused per-token * per-channel dequant + residual directly to BF16/F32.
+;;;   - Supports prefill up to S=8192+ and CUDA-Graph-captured static/continuous-batch decode up
+;;;     to B=512 (B=1..256+) with BF16, INT8, or FP8 paged KV caches.
+
+(module ml.w8a8_serve
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_paged_attn :as pa)
+  (import ml.cuda_sampling :as cs)
+  (import ml.llama3_serve :as l3)
+  (export w8-call! w8-x! w8-prepare! w8-quant-weight-pc! w8-calib-absmax! w8-smooth-fold-norm!
+          w8-rmsnorm-quant! w8-silu-mul-quant! w8-quant-token! w8-gemm!
+          W8Layer make-w8layer w8layer-attn-norm w8layer-ffn-norm
+          w8layer-qkv-w w8layer-qkv-s w8layer-o-w w8layer-o-s w8layer-o-invs
+          w8layer-gu-w w8layer-gu-s w8layer-down-w w8layer-down-s w8layer-down-invs
+          W8Model make-w8model w8model-cfg w8model-rope-scaling w8model-mode w8model-lm-mode
+          w8model-handles w8model-load-ms w8model-calib-ms w8model-weight-bytes
+          W8Engine make-w8engine w8engine-model w8engine-max-batch w8engine-max-ctx
+          w8engine-gid w8engine-logits w8engine-kv-bytes w8engine-kv-dtype
+          w8-load-dir! w8-load-path! w8-model-free!
+          w8-engine-new! w8-engine-free!
+          w8-prefill! w8-decode-step! w8-decode-eager! w8-set-tokens!
+          w8-generate-one! w8-teacher-force-logits! w8-generate-batch!
+          w8-step-weight-bytes)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level RPC helpers and W8A8 verb wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins heterogeneous protocol tokens with single spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (j-strs xs nil) " "))
+  ;; Tail-recursive stringifier for j.
+  (def- j-strs ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (j-strs (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+  ;; Unwraps (ok . v) or raises a labelled error.
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "w8a8_serve [" what "]: " (format-sexp r)))))
+
+  ;; Sends one V1 command over the shared ring or socket, returning (ok . payload) or (err . msg).
+  (def w8-x! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess cmd))
+
+  ;; Sends one V1 command and raises on error, returning its payload string.
+  (def w8-call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (l3/l3-call! sess cmd))
+
+  ;; Loads RT_W8A8_PTX and pre-allocates per-stream Split-K / int32 scratch before graph capture.
+  (def w8-prepare! ((sess rt/RtSession) (max-mn i64)) -> (pair sym any) (!io !net !try)
+    (if (fx> max-mn 0)
+      (w8-x! sess (j (list "W8A8_PREPARE" max-mn)))
+      (w8-x! sess "W8A8_PREPARE")))
+
+  ;; Quantizes bf16/f32 weights W[N,K] per output channel to INT8 (W_q, w_scale) with optional smooth_s[K].
+  (def w8-quant-weight-pc! ((sess rt/RtSession) (w i64) (smooth-s i64) (wq i64) (wsc i64) (n i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_QUANT_WEIGHT_PC" w smooth-s wq wsc n k))))
+
+  ;; Accumulates per-channel absmax of bf16 activations x[M,K] into f32 act_max[K] on GPU.
+  (def w8-calib-absmax! ((sess rt/RtSession) (x i64) (act-max i64) (m i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_CALIB_ABSMAX" x act-max m k))))
+
+  ;; Computes SmoothQuant scales s[K] from act_max[K] and W[N,K], optionally folding 1/s into gamma_out and inv_s.
+  (def w8-smooth-fold-norm! ((sess rt/RtSession) (gamma i64) (act-max i64) (w i64) (smooth-s i64)
+                             (inv-s i64) (gamma-out i64) (n i64) (k i64) (alpha f64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_SMOOTH_FOLD_NORM" gamma act-max w smooth-s inv-s gamma-out n k alpha))))
+
+  ;; Single-pass fused residual add + RMSNorm -> dynamic per-token INT8 quantization (x_q, x_scale).
+  (def w8-rmsnorm-quant! ((sess rt/RtSession) (x i64) (delta i64) (gamma i64) (x-out i64)
+                          (xq i64) (xsc i64) (m i64) (k i64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_RMSNORM_QUANT_TOKEN" x delta gamma x-out xq xsc m k eps))))
+
+  ;; Single-pass fused SiLU(gate) * up (* inv_s) -> dynamic per-token INT8 quantization (x_q, x_scale).
+  (def w8-silu-mul-quant! ((sess rt/RtSession) (gu i64) (inv-s i64) (xq i64) (xsc i64) (m i64) (ffn i64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_SILU_MUL_QUANT_TOKEN" gu inv-s xq xsc m ffn))))
+
+  ;; Single-pass dynamic per-token INT8 quantization of bf16 x[M,K] (* optional inv_s[K]).
+  (def w8-quant-token! ((sess rt/RtSession) (x i64) (inv-s i64) (xq i64) (xsc i64) (m i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_QUANT_TOKEN" x inv-s xq xsc m k))))
+
+  ;; INT8 Tensor Core GEMM with fused per-token * per-channel dequant + optional residual -> bf16/f32.
+  ;; mode: 0=auto (fastest), 1=custom MMA/GEMV, 2=cuBLASLt INT8 + dequant epilogue.
+  (def w8-gemm! ((sess rt/RtSession) (xq i64) (wq i64) (xsc i64) (wsc i64) (res i64) (out i64)
+                 (m i64) (n i64) (k i64) (mode i64))
+    -> (pair sym any) (!io !net !try)
+    (w8-x! sess (j (list "W8A8_GEMM_S8_DEQUANT_BF16" xq wq xsc wsc res out m n k mode))))
+
+  ;; Allocates and zero-fills a device slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (l3/l3-alloc! sess dt n)))
+      (w8-call! sess (j (list "XFORM_ZERO" h n)))
+      h))
+
+  ;; Repeats integer v n times.
+  (def- rep ((v i64) (n i64)) -> (list i64)
+    (rep-go v n nil))
+  ;; Tail-recursive accumulator for rep.
+  (def- rep-go ((v i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
+
+  ;; Little-endian i32 bytes for a list of integers.
+  (def- i32-bytes ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (i32-bytes (cdr xs) (cons (bytes-u32 (fxand (car xs) 4294967295)) acc))))
+
+  ;; Uploads an i32 list into a freshly allocated device slot.
+  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+    (ok! "upload i32" (rt/rt-upload-bytes sess "i32" (length xs) (i32-bytes xs nil))))
+
+  ;; Overwrites an existing i32 slot in place via stream-ordered L3_COPY_I32.
+  (def- update-i32! ((sess rt/RtSession) (h i64) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let ((src (upload-i32! sess xs)))
+      (w8-call! sess (j (list "L3_COPY_I32" src h 0 (length xs))))
+      (rt/rt-free sess src)
+      t))
+
+  ;; Downloads n i32 values from a device slot as a list.
+  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
+    (let ((v (ok! "download i32" (rt/rt-download-i32 sess h))))
+      (i32-vec-to-list v 0 n nil)))
+  ;; Converts an i32-vec prefix to a list.
+  (def- i32-vec-to-list ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (i32-vec-to-list v (fx+ i 1) n (cons (i32-vec-ref v i) acc))))
+
+  ;; Width helpers for Llama-3 projections.
+  (def- q-width ((c l3/L3Config)) -> i64 (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c)))
+  ;; Width of K or V projection.
+  (def- kv-width ((c l3/L3Config)) -> i64 (fx* (l3/l3config-n-kv c) (l3/l3config-head-dim c)))
+  ;; Width of fused QKV projection.
+  (def- qkv-width ((c l3/L3Config)) -> i64
+    (fx* (fx+ (l3/l3config-n-heads c) (fx* 2 (l3/l3config-n-kv c))) (l3/l3config-head-dim c)))
+  ;; HF layer tensor name builder.
+  (def- lname ((l i64) (suffix str)) -> str (cat "model.layers." (str l) "." suffix))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model structures and loading (W8A8 SmoothQuant + Dense BF16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-layer device weights (mode='w8a8 uses u8 weights + f32 scales/invs; mode='bf16 uses bf16 weights).
+  (struct W8Layer
+    (attn-norm i64) (ffn-norm i64)
+    (qkv-w i64) (qkv-s i64)
+    (o-w i64) (o-s i64) (o-invs i64)
+    (gu-w i64) (gu-s i64)
+    (down-w i64) (down-s i64) (down-invs i64))
+
+  ;; Loaded Llama-3 model in 'w8a8 (SmoothQuant INT8) or 'bf16 (Dense BF16) mode.
+  (struct W8Model
+    (cfg l3/L3Config)
+    (rope-scaling any)
+    (mode sym)
+    (lm-mode sym)
+    (embed i64)
+    (final-norm i64)
+    (lm-w i64)
+    (lm-s i64)
+    (layers (list W8Layer))
+    (handles (list i64))
+    (load-ms f64)
+    (calib-ms f64)
+    (weight-bytes i64))
+
+  ;; Opens a single .safetensors file or a multi-shard .safetensors.index.json file.
+  (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
+    (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path)))
+
+  ;; Loads multiple row-concatenated BF16 tensors from safetensors into one freshly allocated bf16 slot.
+  (def- load-bf16-concat! ((sess rt/RtSession) (fid i64) (total-elems i64) (specs (list any)))
+    -> i64 (!io !net !try)
+    (let ((dst (l3/l3-alloc! sess "bf16" total-elems)))
+      (load-concat-go sess fid dst specs 0)
+      dst))
+  ;; Loads each (name . elems) into dst at running element offset.
+  (def- load-concat-go ((sess rt/RtSession) (fid i64) (dst i64) (specs (list any)) (off i64))
+    -> bool (!io !net !try)
+    (if (null specs)
+      t
+      (let* ((sp (car specs)) (nm (car sp)) (ne (cdr sp)))
+        (ok! (cat "load-into " nm) (st/st-load-into! sess fid nm dst off))
+        (load-concat-go sess fid dst (cdr specs) (fx+ off ne)))))
+
+  ;; Loads one BF16 layer from safetensors (used for both 'bf16 mode and SmoothQuant calibration).
+  (def- load-bf16-layer! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (l i64)) -> W8Layer (!io !net !try)
+    (let* ((d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (qd (q-width c)) (kvw (kv-width c))
+           (an (ok! "an" (st/st-load! sess fid (lname l "input_layernorm.weight") "bf16")))
+           (fn (ok! "fn" (st/st-load! sess fid (lname l "post_attention_layernorm.weight") "bf16")))
+           (qkv (load-bf16-concat! sess fid (fx* (qkv-width c) d)
+                                   (list (cons (lname l "self_attn.q_proj.weight") (fx* qd d))
+                                         (cons (lname l "self_attn.k_proj.weight") (fx* kvw d))
+                                         (cons (lname l "self_attn.v_proj.weight") (fx* kvw d)))))
+           (o (ok! "o" (st/st-load! sess fid (lname l "self_attn.o_proj.weight") "bf16")))
+           (gu (load-bf16-concat! sess fid (fx* (fx* 2 f) d)
+                                  (list (cons (lname l "mlp.gate_proj.weight") (fx* f d))
+                                        (cons (lname l "mlp.up_proj.weight") (fx* f d)))))
+           (dn (ok! "dn" (st/st-load! sess fid (lname l "mlp.down_proj.weight") "bf16"))))
+      (make-w8layer an fn qkv 0 o 0 0 gu 0 dn 0 0)))
+
+  ;; Loads all BF16 layers 0..n-1.
+  (def- load-bf16-layers! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (l i64) (acc (list W8Layer)))
+    -> (list W8Layer) (!io !net !try)
+    (if (fx>= l (l3/l3config-n-layers c))
+      (reverse acc)
+      (load-bf16-layers! sess fid c (fx+ l 1) (cons (load-bf16-layer! sess fid c l) acc))))
+
+  ;; Quantizes one BF16 projection to INT8 without SmoothQuant migration, then frees the BF16 slot.
+  (def- quant-and-free! ((sess rt/RtSession) (w-bf16 i64) (n i64) (k i64)) -> (pair i64 i64) (!io !net !try)
+    (let ((wq (l3/l3-alloc! sess "u8" (fx* n k)))
+          (ws (l3/l3-alloc! sess "f32" n)))
+      (ok! "quant pc" (w8-quant-weight-pc! sess w-bf16 0 wq ws n k))
+      (rt/rt-free sess w-bf16)
+      (cons wq ws)))
+
+  ;; Streams one layer from safetensors and quantizes directly to uncalibrated W8A8 (low peak VRAM).
+  (def- load-w8-stream-layer! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (l i64)) -> W8Layer (!io !net !try)
+    (let* ((d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (qd (q-width c)) (qw (qkv-width c))
+           (bf (load-bf16-layer! sess fid c l))
+           (qkv (quant-and-free! sess (w8layer-qkv-w bf) qw d))
+           (o (quant-and-free! sess (w8layer-o-w bf) d qd))
+           (gu (quant-and-free! sess (w8layer-gu-w bf) (fx* 2 f) d))
+           (dn (quant-and-free! sess (w8layer-down-w bf) d f)))
+      (make-w8layer (w8layer-attn-norm bf) (w8layer-ffn-norm bf)
+                    (car qkv) (cdr qkv) (car o) (cdr o) 0 (car gu) (cdr gu) (car dn) (cdr dn) 0)))
+
+  ;; Streams all layers to uncalibrated W8A8.
+  (def- load-w8-stream-layers! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (l i64) (acc (list W8Layer)))
+    -> (list W8Layer) (!io !net !try)
+    (if (fx>= l (l3/l3config-n-layers c))
+      (reverse acc)
+      (load-w8-stream-layers! sess fid c (fx+ l 1) (cons (load-w8-stream-layer! sess fid c l) acc))))
+
+  ;; Collects non-zero device handles owned by layers.
+  (def- layer-handles ((ls (list W8Layer)) (acc (list i64))) -> (list i64)
+    (if (null ls)
+      acc
+      (let ((x (car ls)))
+        (layer-handles (cdr ls)
+                       (filter-pos (list (w8layer-attn-norm x) (w8layer-ffn-norm x)
+                                         (w8layer-qkv-w x) (w8layer-qkv-s x)
+                                         (w8layer-o-w x) (w8layer-o-s x) (w8layer-o-invs x)
+                                         (w8layer-gu-w x) (w8layer-gu-s x)
+                                         (w8layer-down-w x) (w8layer-down-s x) (w8layer-down-invs x))
+                                   acc)))))
+  ;; Prepends positive handles from xs onto acc.
+  (def- filter-pos ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null xs) acc)
+          ((fx> (car xs) 0) (filter-pos (cdr xs) (cons (car xs) acc)))
+          (t (filter-pos (cdr xs) acc))))
+
+  ;; Computes exact device weight bytes for a loaded W8Model.
+  (def- compute-weight-bytes ((c l3/L3Config) (mode sym) (lm-mode sym) (smooth-p bool)) -> i64
+    (let* ((d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (v (l3/l3config-vocab c))
+           (qw (qkv-width c)) (qd (q-width c))
+           (lin-elems (fx+ (fx* qw d) (fx+ (fx* d qd) (fx+ (fx* (fx* 2 f) d) (fx* d f)))))
+           (scale-elems (fx+ qw (fx+ d (fx+ (fx* 2 f) d))))
+           (layer-b (if (eq mode 'bf16)
+                      (fx+ (fx* 4 d) (fx* 2 lin-elems))
+                      (fx+ (if smooth-p (fx* 8 d) (fx* 4 d))
+                           (fx+ lin-elems
+                                (fx+ (fx* 4 scale-elems) (if smooth-p (fx* 4 (fx+ qd f)) 0))))))
+           (lm-b (if (eq lm-mode 'w8a8) (fx+ (fx* v d) (fx* 4 v)) (fx* 2 (fx* v d)))))
+      (fx+ (fx* (l3/l3config-n-layers c) layer-b)
+           (fx+ (fx* 2 (fx* v d)) (fx+ (fx* 2 d) lm-b)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; On-GPU SmoothQuant calibration over real BF16 activations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates per-layer f32 absmax vectors (qkv-max o-max gu-max down-max) for layers l..n-1.
+  (def- alloc-calib-stats! ((sess rt/RtSession) (c l3/L3Config) (l i64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= l (l3/l3config-n-layers c))
+      (reverse acc)
+      (let ((d (l3/l3config-dim c)) (qd (q-width c)) (f (l3/l3config-ffn c)))
+        (alloc-calib-stats! sess c (fx+ l 1)
+                            (cons (list (zalloc! sess "f32" d) (zalloc! sess "f32" qd)
+                                        (zalloc! sess "f32" d) (zalloc! sess "f32" f))
+                                  acc)))))
+
+  ;; Builds RoPE cos/sin tables of length max-pos on GPU.
+  (def- make-rope-tabs! ((sess rt/RtSession) (c l3/L3Config) (rs any) (max-pos i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((half (fx/ (l3/l3config-head-dim c) 2))
+           (ct (l3/l3-alloc! sess "f32" (fx* max-pos half)))
+           (st (l3/l3-alloc! sess "f32" (fx* max-pos half))))
+      (if (null rs)
+        (w8-call! sess (j (list "L3_ROPE_TABLE" ct st max-pos half (l3/l3config-theta c))))
+        (w8-call! sess (j (list "L3_ROPE_TABLE_LLAMA3" ct st max-pos half (l3/l3config-theta c)
+                                (l3/l3ropescaling-factor rs) (l3/l3ropescaling-low-freq rs)
+                                (l3/l3ropescaling-high-freq rs) (l3/l3ropescaling-orig-max-pos rs)))))
+      (cons ct st)))
+
+  ;; Runs one BF16 calibration forward layer and records channel absmax for QKV, O, GU, and Down inputs.
+  (def- calib-layer! ((sess rt/RtSession) (c l3/L3Config) (ly W8Layer) (next-norm i64) (stats (list i64))
+                      (bufs (list i64)) (ct i64) (stb i64) (sl i64)) -> bool (!io !net !try)
+    (let* ((d (l3/l3config-dim c)) (hq (l3/l3config-n-heads c)) (hkv (l3/l3config-n-kv c))
+           (hd (l3/l3config-head-dim c)) (f (l3/l3config-ffn c)) (qw (qkv-width c))
+           (qd (q-width c)) (kvw (kv-width c)) (eps (l3/l3config-eps c))
+           (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs))
+           (q4 (nth 4 bufs)) (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs))
+           (vb (nth 8 bufs)) (o4 (nth 9 bufs)) (lse (nth 10 bufs)) (attn (nth 11 bufs))
+           (proj (nth 12 bufs)) (gu (nth 13 bufs)) (act (nth 14 bufs)))
+      (ok! "cal qkv" (w8-calib-absmax! sess xn (nth 0 stats) sl d))
+      (w8-call! sess (j (list "LT_GEMM" "none" xn (w8layer-qkv-w ly) qkv sl qw d 0 1 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb 1 sl hq hd 1 0 qw 1 0 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                              1 sl hkv hd 1 0 qw 0 kvw 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 1 sl hkv hd 0 0 kvw 1 0 0 0)))
+      (w8-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 1 hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 1 sl hq hd 0 1 0 0 qd 0 0)))
+      (ok! "cal o" (w8-calib-absmax! sess attn (nth 1 stats) sl qd))
+      (w8-call! sess (j (list "LT_GEMM" "none" attn (w8layer-o-w ly) proj sl d qd 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (w8layer-ffn-norm ly) h2 xn sl d eps)))
+      (ok! "cal gu" (w8-calib-absmax! sess xn (nth 2 stats) sl d))
+      (w8-call! sess (j (list "LT_GEMM" "none" xn (w8layer-gu-w ly) gu sl (fx* 2 f) d 0 1 0 0)))
+      (w8-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act sl f)))
+      (ok! "cal dn" (w8-calib-absmax! sess act (nth 3 stats) sl f))
+      (w8-call! sess (j (list "LT_GEMM" "none" act (w8layer-down-w ly) proj sl d f 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn sl d eps)))
+      t))
+
+  ;; Runs calibration forward over all layers for one prompt.
+  (def- calib-layers! ((sess rt/RtSession) (c l3/L3Config) (ls (list W8Layer)) (fnorm i64) (stats (list any))
+                       (bufs (list i64)) (ct i64) (stb i64) (sl i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let ((next (if (null (cdr ls)) fnorm (w8layer-attn-norm (car (cdr ls))))))
+        (calib-layer! sess c (car ls) next (car stats) bufs ct stb sl)
+        (calib-layers! sess c (cdr ls) fnorm (cdr stats) bufs ct stb sl))))
+
+  ;; Runs BF16 calibration forward over every prompt in calib-prompts.
+  (def- calib-prompts! ((sess rt/RtSession) (c l3/L3Config) (rs any) (emb i64) (fnorm i64) (ls (list W8Layer))
+                        (stats (list any)) (prompts (list any))) -> bool (!io !fs !net !try)
+    (if (null prompts)
+      t
+      (let* ((pr (car prompts)) (sl (length pr))
+             (d (l3/l3config-dim c)) (hq (l3/l3config-n-heads c)) (f (l3/l3config-ffn c))
+             (qd (q-width c)) (kvw (kv-width c))
+             (_ep (ok! "cal ep" (rt/rt-epoch-push sess)))
+             (rp (make-rope-tabs! sess c rs sl))
+             (ids (upload-i32! sess pr))
+             (bufs (list (l3/l3-alloc! sess "bf16" (fx* sl d)) (l3/l3-alloc! sess "bf16" (fx* sl d))
+                         (l3/l3-alloc! sess "bf16" (fx* sl d)) (l3/l3-alloc! sess "bf16" (fx* sl (qkv-width c)))
+                         (l3/l3-alloc! sess "bf16" (fx* sl qd)) (l3/l3-alloc! sess "bf16" (fx* sl kvw))
+                         (l3/l3-alloc! sess "bf16" (fx* sl kvw)) (l3/l3-alloc! sess "bf16" (fx* sl kvw))
+                         (l3/l3-alloc! sess "bf16" (fx* sl kvw)) (l3/l3-alloc! sess "bf16" (fx* sl qd))
+                         (l3/l3-alloc! sess "f32" (fx* hq sl)) (l3/l3-alloc! sess "bf16" (fx* sl qd))
+                         (l3/l3-alloc! sess "bf16" (fx* sl d)) (l3/l3-alloc! sess "bf16" (fx* sl (fx* 2 f)))
+                         (l3/l3-alloc! sess "bf16" (fx* sl f)))))
+        (w8-call! sess (j (list "XFORM_EMBED_FWD" emb ids 0 (nth 0 bufs) sl d 1 1 0 (l3/l3config-vocab c) 0)))
+        (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 (w8layer-attn-norm (car ls)) 0 (nth 2 bufs)
+                                sl d (l3/l3config-eps c))))
+        (calib-layers! sess c ls fnorm stats bufs (car rp) (cdr rp) sl)
+        (ok! "cal pop" (rt/rt-epoch-pop sess nil))
+        (calib-prompts! sess c rs emb fnorm ls stats (cdr prompts)))))
+
+  ;; Folds SmoothQuant scales into one BF16 layer, quantizes weights to INT8, and frees the BF16 layer slots.
+  (def- smooth-quant-layer! ((sess rt/RtSession) (c l3/L3Config) (bf W8Layer) (st4 (list i64)) (alpha f64))
+    -> W8Layer (!io !net !try)
+    (let* ((d (l3/l3config-dim c)) (qd (q-width c)) (qw (qkv-width c)) (f (l3/l3config-ffn c))
+           (an-f (l3/l3-alloc! sess "f32" d)) (fn-f (l3/l3-alloc! sess "f32" d))
+           (s-d (l3/l3-alloc! sess "f32" d)) (s-f (l3/l3-alloc! sess "f32" f))
+           (o-invs (l3/l3-alloc! sess "f32" qd)) (dn-invs (l3/l3-alloc! sess "f32" f))
+           (qkv-q (l3/l3-alloc! sess "u8" (fx* qw d))) (qkv-s (l3/l3-alloc! sess "f32" qw))
+           (o-q (l3/l3-alloc! sess "u8" (fx* d qd))) (o-s (l3/l3-alloc! sess "f32" d))
+           (gu-q (l3/l3-alloc! sess "u8" (fx* (fx* 2 f) d))) (gu-s (l3/l3-alloc! sess "f32" (fx* 2 f)))
+           (dn-q (l3/l3-alloc! sess "u8" (fx* d f))) (dn-s (l3/l3-alloc! sess "f32" d)))
+      ;; QKV: fold 1/s into attn-norm (f32), multiply W_qkv by s, quantize PC
+      (ok! "sq qkv" (w8-smooth-fold-norm! sess (w8layer-attn-norm bf) (nth 0 st4) (w8layer-qkv-w bf) s-d 0 an-f qw d alpha))
+      (ok! "q qkv" (w8-quant-weight-pc! sess (w8layer-qkv-w bf) s-d qkv-q qkv-s qw d))
+      ;; O: keep inv_s for attn->INT8 quant, multiply W_o by s, quantize PC
+      (ok! "sq o" (w8-smooth-fold-norm! sess 0 (nth 1 st4) (w8layer-o-w bf) s-d o-invs 0 d qd alpha))
+      (ok! "q o" (w8-quant-weight-pc! sess (w8layer-o-w bf) s-d o-q o-s d qd))
+      ;; Gate+Up: fold 1/s into ffn-norm (f32), multiply W_gu by s, quantize PC
+      (ok! "sq gu" (w8-smooth-fold-norm! sess (w8layer-ffn-norm bf) (nth 2 st4) (w8layer-gu-w bf) s-d 0 fn-f (fx* 2 f) d alpha))
+      (ok! "q gu" (w8-quant-weight-pc! sess (w8layer-gu-w bf) s-d gu-q gu-s (fx* 2 f) d))
+      ;; Down: keep inv_s for fused SiLU*mul->INT8 quant, multiply W_down by s, quantize PC
+      (ok! "sq dn" (w8-smooth-fold-norm! sess 0 (nth 3 st4) (w8layer-down-w bf) s-f dn-invs 0 d f alpha))
+      (ok! "q dn" (w8-quant-weight-pc! sess (w8layer-down-w bf) s-f dn-q dn-s d f))
+      ;; Free temporary smooth buffers and original BF16 layer weights
+      (l3/l3-free-all! sess (list s-d s-f (w8layer-attn-norm bf) (w8layer-ffn-norm bf)
+                                  (w8layer-qkv-w bf) (w8layer-o-w bf) (w8layer-gu-w bf) (w8layer-down-w bf)))
+      (make-w8layer an-f fn-f qkv-q qkv-s o-q o-s o-invs gu-q gu-s dn-q dn-s dn-invs)))
+
+  ;; Applies smooth-quant-layer! across all layers and frees calibration absmax buffers.
+  (def- smooth-quant-layers! ((sess rt/RtSession) (c l3/L3Config) (ls (list W8Layer)) (stats (list any))
+                             (alpha f64) (acc (list W8Layer))) -> (list W8Layer) (!io !net !try)
+    (if (null ls)
+      (reverse acc)
+      (let* ((ly (smooth-quant-layer! sess c (car ls) (car stats) alpha)))
+        (l3/l3-free-all! sess (car stats))
+        (smooth-quant-layers! sess c (cdr ls) (cdr stats) alpha (cons ly acc)))))
+
+  ;; Loads a HF checkpoint directory in 'w8a8 (optional SmoothQuant calibration prompts + alpha) or 'bf16 mode.
+  (def w8-load-dir! ((sess rt/RtSession) (dir str) (mode sym) (lm-mode sym)
+                     (calib-prompts (list any)) (alpha f64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((cfg-path (sh/path-join dir "config.json"))
+           (idx-path (sh/path-join dir "model.safetensors.index.json"))
+           (one-path (sh/path-join dir "model.safetensors"))
+           (ckpt-path (cond ((sh/file-p idx-path) idx-path) ((sh/file-p one-path) one-path) (t ""))))
+      (cond
+        ((not (sh/file-p cfg-path)) (cons 'err (cat "w8-load-dir!: missing " cfg-path)))
+        ((fx= (len ckpt-path) 0) (cons 'err (cat "w8-load-dir!: missing safetensors in " dir)))
+        (t
+         (let ((raw (xa-try (lambda () (read-file cfg-path)))))
+           (if (not (eq (at raw 0) 'ok))
+             (cons 'err (cat "w8-load-dir!: read config failed: " (str (at raw 1))))
+             (let ((parsed (l3/l3-parse-config-json (at raw 1))))
+               (if (eq (car parsed) 'err)
+                 parsed
+                 (w8-load-path! sess (car (cdr parsed)) (cdr (cdr parsed)) ckpt-path mode lm-mode calib-prompts alpha)))))))))
+
+  ;; Loads a safetensors file or index with explicit L3Config and optional RoPE scaling.
+  (def w8-load-path! ((sess rt/RtSession) (c l3/L3Config) (rs any) (path str) (mode sym) (lm-mode sym)
+                      (calib-prompts (list any)) (alpha f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((o (open-ckpt! sess path)))
+      (if (eq (car o) 'err)
+        o
+        (let* ((fid (car (cdr o)))
+               (_e (rt/rt-epoch-push sess))
+               (r (load-body sess c rs fid mode lm-mode calib-prompts alpha))
+               (_c (st/st-close! sess fid)))
+          (if (eq (car r) 'ok)
+            (let ((p (rt/rt-epoch-pop sess (w8model-handles (cdr r)))))
+              (if (eq (car p) 'err) p r))
+            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+
+  ;; Model loader body (inside epoch, safetensors handle open).
+  (def- load-body ((sess rt/RtSession) (c l3/L3Config) (rs any) (fid i64) (mode sym) (lm-mode sym)
+                   (calib-prompts (list any)) (alpha f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((t0 (sys-time-ns))
+                              (_p1 (w8-call! sess "L3_PREPARE"))
+                              (_p2 (ok! "w8 prepare" (w8-prepare! sess 0)))
+                              (_p3 (ok! "flash prep" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE")))
+                              (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
+                              (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
+                              (lm-bf (ok! "lm head" (st/st-load! sess fid "lm_head.weight" "bf16")))
+                              (lm-pr (if (eq lm-mode 'w8a8)
+                                       (quant-and-free! sess lm-bf (l3/l3config-vocab c) (l3/l3config-dim c))
+                                       (cons lm-bf 0)))
+                              (smooth-p (and (eq mode 'w8a8) (not (null calib-prompts))))
+                              (t-cal0 (sys-time-ns))
+                              (layers (cond
+                                        ((eq mode 'bf16) (load-bf16-layers! sess fid c 0 nil))
+                                        (smooth-p
+                                         (let* ((bf-ls (load-bf16-layers! sess fid c 0 nil))
+                                                (stats (alloc-calib-stats! sess c 0 nil)))
+                                           (calib-prompts! sess c rs emb fnorm bf-ls stats calib-prompts)
+                                           (smooth-quant-layers! sess c bf-ls stats alpha nil)))
+                                        (t (load-w8-stream-layers! sess fid c 0 nil))))
+                              (_s (w8-call! sess "SYNC"))
+                              (t1 (sys-time-ns))
+                              (hs (filter-pos (list emb fnorm (car lm-pr) (cdr lm-pr)) (layer-handles layers nil))))
+                         (make-w8model c rs mode lm-mode emb fnorm (car lm-pr) (cdr lm-pr) layers hs
+                                       (f64/ (f64 (fx- t1 t0)) 1000000.0)
+                                       (if smooth-p (f64/ (f64 (fx- t1 t-cal0)) 1000000.0) 0.0)
+                                       (compute-weight-bytes c mode lm-mode smooth-p)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Frees every device slot owned by a W8Model.
+  (def w8-model-free! ((sess rt/RtSession) (m W8Model)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (w8model-handles m)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Serving engine (supports B=1..512, paged KV bf16/int8/fp8, CUDA Graphs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Engine device state for prefill and CUDA-Graph-captured decode.
+  (struct W8Engine
+    (model W8Model)
+    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64)
+    (kv-dtype sym)
+    (kc (list i64)) (vc (list i64))
+    (ks (list i64)) (vs (list i64))
+    (tok i64) (ctx i64) (bt i64) (pos i64) (slots i64) (attn-len i64) (err i64)
+    (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64)
+    (h i64) (h2 i64) (xn i64) (xq-d i64) (xq-f i64) (xsc i64)
+    (qkv i64) (q i64) (attn i64) (gu i64) (act i64) (logits i64)
+    (gid i64)
+    (handles (list i64))
+    (kv-bytes i64))
+
+  ;; Allocates n per-layer KV pool slots.
+  (def- alloc-pools ((sess rt/RtSession) (dt str) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (alloc-pools sess dt (fx- n 1) numel (cons (l3/l3-alloc! sess dt numel) acc))))
+
+  ;; Emits QKV split + RoPE + paged KV write for one decode layer.
+  (def- decode-rope-kv! ((sess rt/RtSession) (e W8Engine) (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((c (w8model-cfg (w8engine-model e))) (b (w8engine-max-batch e))
+           (hq (l3/l3config-n-heads c)) (hkv (l3/l3config-n-kv c)) (hd (l3/l3config-head-dim c))
+           (kdt (w8engine-kv-dtype e)))
+      (cond
+        ((eq kdt 'bf16)
+         (w8-call! sess (j (list "L3_ROPE_KV_WRITE_BF16" (w8engine-qkv e) (w8engine-cos-rows e) (w8engine-sin-rows e)
+                                 (w8engine-slots e) (w8engine-q e) kc vc b hq hkv hd 16))))
+        ((eq kdt 'int8)
+         (w8-call! sess (j (list "L3_ROPE_KV_WRITE_INT8" (w8engine-qkv e) (w8engine-cos-rows e) (w8engine-sin-rows e)
+                                 (w8engine-slots e) (w8engine-q e) kc vc ks vs b hq hkv hd 16))))
+        (t
+         (w8-call! sess (j (list "L3_ROPE_KV_WRITE_FP8" (w8engine-qkv e) (w8engine-cos-rows e) (w8engine-sin-rows e)
+                                 (w8engine-slots e) (w8engine-q e) kc vc ks vs b hq hkv hd 16)))))
+      t))
+
+  ;; Emits paged attention decode for one layer.
+  (def- decode-attn! ((sess rt/RtSession) (e W8Engine) (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((c (w8model-cfg (w8engine-model e))) (b (w8engine-max-batch e))
+           (hq (l3/l3config-n-heads c)) (hkv (l3/l3config-n-kv c)) (hd (l3/l3config-head-dim c))
+           (sc (f64/ 1.0 (f64sqrt (f64 hd)))) (kdt (w8engine-kv-dtype e)))
+      (cond
+        ((eq kdt 'bf16)
+         (ok! "pa" (pa/pa-decode! sess (w8engine-attn e) (w8engine-q e) kc vc (w8engine-bt e) (w8engine-attn-len e)
+                                  b hq hkv hd 16 (w8engine-mbps e) sc)))
+        ((eq kdt 'int8)
+         (w8-call! sess (j (list "PAGED_ATTN_DECODE_INT8" (w8engine-attn e) (w8engine-q e) kc vc ks vs
+                                 (w8engine-bt e) (w8engine-attn-len e) b hq hkv hd 16 (w8engine-mbps e) sc 0 0))))
+        (t
+         (w8-call! sess (j (list "PAGED_ATTN_DECODE_FP8" (w8engine-attn e) (w8engine-q e) kc vc ks vs
+                                 (w8engine-bt e) (w8engine-attn-len e) b hq hkv hd 16 (w8engine-mbps e) sc 0 0)))))
+      t))
+
+  ;; Emits one W8A8 decode layer (h=residual, xq-d/xsc hold pre-quantized attn-norm input).
+  (def- decode-layer-w8! ((sess rt/RtSession) (e W8Engine) (ly W8Layer) (next-norm i64) (last-p bool)
+                          (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((md (w8engine-model e)) (c (w8model-cfg md)) (b (w8engine-max-batch e))
+           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (qw (qkv-width c)) (qd (q-width c))
+           (eps (l3/l3config-eps c)))
+      (ok! "qkv" (w8-gemm! sess (w8engine-xq-d e) (w8layer-qkv-w ly) (w8engine-xsc e) (w8layer-qkv-s ly) 0 (w8engine-qkv e) b qw d 0))
+      (decode-rope-kv! sess e kc vc ks vs)
+      (decode-attn! sess e kc vc ks vs)
+      (ok! "q o" (w8-quant-token! sess (w8engine-attn e) (w8layer-o-invs ly) (w8engine-xq-d e) (w8engine-xsc e) b qd))
+      (ok! "o" (w8-gemm! sess (w8engine-xq-d e) (w8layer-o-w ly) (w8engine-xsc e) (w8layer-o-s ly) 0 (w8engine-h2 e) b d qd 0))
+      (ok! "norm ffn" (w8-rmsnorm-quant! sess (w8engine-h e) (w8engine-h2 e) (w8layer-ffn-norm ly)
+                                         (w8engine-h e) (w8engine-xq-d e) (w8engine-xsc e) b d eps))
+      (ok! "gu" (w8-gemm! sess (w8engine-xq-d e) (w8layer-gu-w ly) (w8engine-xsc e) (w8layer-gu-s ly) 0 (w8engine-gu e) b (fx* 2 f) d 0))
+      (ok! "silu q" (w8-silu-mul-quant! sess (w8engine-gu e) (w8layer-down-invs ly) (w8engine-xq-f e) (w8engine-xsc e) b f))
+      (ok! "down" (w8-gemm! sess (w8engine-xq-f e) (w8layer-down-w ly) (w8engine-xsc e) (w8layer-down-s ly) 0 (w8engine-h2 e) b d f 0))
+      (if (and last-p (eq (w8model-lm-mode md) 'bf16))
+        (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (w8engine-h e) (w8engine-h2 e) next-norm (w8engine-h e) (w8engine-xn e) b d eps)))
+        (ok! "norm next" (w8-rmsnorm-quant! sess (w8engine-h e) (w8engine-h2 e) next-norm
+                                            (w8engine-h e) (w8engine-xq-d e) (w8engine-xsc e) b d eps)))
+      t))
+
+  ;; Emits one dense BF16 decode layer (apples-to-apples baseline).
+  (def- decode-layer-bf16! ((sess rt/RtSession) (e W8Engine) (ly W8Layer) (next-norm i64)
+                            (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((c (w8model-cfg (w8engine-model e))) (b (w8engine-max-batch e))
+           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (qw (qkv-width c)) (qd (q-width c))
+           (eps (l3/l3config-eps c)))
+      (w8-call! sess (j (list "LT_GEMM" "none" (w8engine-xn e) (w8layer-qkv-w ly) (w8engine-qkv e) b qw d 0 1 0 0)))
+      (decode-rope-kv! sess e kc vc ks vs)
+      (decode-attn! sess e kc vc ks vs)
+      (w8-call! sess (j (list "LT_GEMM" "none" (w8engine-attn e) (w8layer-o-w ly) (w8engine-h2 e) b d qd 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (w8engine-h e) (w8engine-h2 e) (w8layer-ffn-norm ly)
+                              (w8engine-h e) (w8engine-xn e) b d eps)))
+      (w8-call! sess (j (list "LT_GEMM" "none" (w8engine-xn e) (w8layer-gu-w ly) (w8engine-gu e) b (fx* 2 f) d 0 1 0 0)))
+      (w8-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (w8engine-gu e) (w8engine-act e) b f)))
+      (w8-call! sess (j (list "LT_GEMM" "none" (w8engine-act e) (w8layer-down-w ly) (w8engine-h2 e) b d f 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (w8engine-h e) (w8engine-h2 e) next-norm
+                              (w8engine-h e) (w8engine-xn e) b d eps)))
+      t))
+
+  ;; Loops over all decoder layers during a decode step.
+  (def- decode-layers! ((sess rt/RtSession) (e W8Engine) (ls (list W8Layer)) (kcs (list i64)) (vcs (list i64))
+                        (kss (list i64)) (vss (list i64))) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let* ((last-p (null (cdr ls)))
+             (next (if last-p (w8model-final-norm (w8engine-model e)) (w8layer-attn-norm (car (cdr ls)))))
+             (ks (if (null kss) 0 (car kss))) (vs (if (null vss) 0 (car vss))))
+        (if (eq (w8model-mode (w8engine-model e)) 'w8a8)
+          (decode-layer-w8! sess e (car ls) next last-p (car kcs) (car vcs) ks vs)
+          (decode-layer-bf16! sess e (car ls) next (car kcs) (car vcs) ks vs))
+        (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss))))))
+
+  ;; Emits LM head + greedy argmax for m rows.
+  (def- lm-head-argmax! ((sess rt/RtSession) (md W8Model) (xn i64) (xq i64) (xsc i64) (logits i64) (tok i64) (m i64))
+    -> bool (!io !net !try)
+    (let* ((c (w8model-cfg md)) (v (l3/l3config-vocab c)) (d (l3/l3config-dim c)))
+      (if (eq (w8model-lm-mode md) 'w8a8)
+        (ok! "lm w8" (w8-gemm! sess xq (w8model-lm-w md) xsc (w8model-lm-s md) 0 logits m v d 0))
+        (ok! "lm bf16" (xf/xf-gemm! sess xn (w8model-lm-w md) logits 1 m v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+      (ok! "argmax" (cs/cs-argmax! sess logits tok m v))
+      t))
+
+  ;; Emits one complete decode step (eager or inside CUDA Graph capture).
+  (def- decode-step-ops! ((sess rt/RtSession) (e W8Engine)) -> bool (!io !net !try)
+    (let* ((md (w8engine-model e)) (c (w8model-cfg md)) (b (w8engine-max-batch e))
+           (d (l3/l3config-dim c)) (eps (l3/l3config-eps c))
+           (first-norm (w8layer-attn-norm (car (w8model-layers md)))))
+      (w8-call! sess (j (list "L3_STEP_PREP" (w8engine-ctx e) (w8engine-bt e) (w8engine-tok e) 0
+                              (w8engine-pos e) (w8engine-slots e) (w8engine-attn-len e) (w8engine-cos-tab e)
+                              (w8engine-sin-tab e) (w8engine-cos-rows e) (w8engine-sin-rows e) b (w8engine-mbps e)
+                              (w8engine-max-ctx e) (w8engine-err e))))
+      (ok! "embed" (xf/xf-embed-fwd-v! sess (w8model-embed md) (w8engine-tok e) nil (w8engine-h e) b d 1 1 nil
+                                       (l3/l3config-vocab c) 0))
+      (if (eq (w8model-mode md) 'w8a8)
+        (ok! "norm0" (w8-rmsnorm-quant! sess (w8engine-h e) 0 first-norm 0 (w8engine-xq-d e) (w8engine-xsc e) b d eps))
+        (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (w8engine-h e) 0 first-norm 0 (w8engine-xn e) b d eps))))
+      (decode-layers! sess e (w8model-layers md) (w8engine-kc e) (w8engine-vc e) (w8engine-ks e) (w8engine-vs e))
+      (lm-head-argmax! sess md (w8engine-xn e) (w8engine-xq-d e) (w8engine-xsc e) (w8engine-logits e) (w8engine-tok e) b)
+      t))
+
+  ;; Creates an engine for max-batch in 1..512 and kv-dtype in ('bf16 'int8 'fp8), capturing the decode graph when use-graph is t.
+  (def w8-engine-new! ((sess rt/RtSession) (md W8Model) (max-batch i64) (max-ctx i64) (use-graph bool) (kv-dtype sym))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (engine-new-body sess md max-batch max-ctx use-graph kv-dtype)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (w8engine-handles (at r 1)))))
+          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Engine allocation and optional CUDA Graph capture body.
+  (def- engine-new-body ((sess rt/RtSession) (md W8Model) (b i64) (max-ctx i64) (use-graph bool) (kv-dtype sym))
+    -> W8Engine (!io !fs !net !try)
+    (if (or (fx< b 1) (fx> b 512) (fx< max-ctx 16))
+      (error "w8a8_serve: max-batch must be 1..512 and max-ctx >= 16")
+      nil)
+    (let* ((_t (w8-call! sess "L3_TRIM_POOL"))
+           (c (w8model-cfg md)) (d (l3/l3config-dim c)) (hd (l3/l3config-head-dim c)) (half (fx/ hd 2))
+           (f (l3/l3config-ffn c)) (v (l3/l3config-vocab c)) (hkv (l3/l3config-n-kv c)) (nl (l3/l3config-n-layers c))
+           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps))
+           (pool (fx* nblocks (fx* hkv (fx* 16 hd)))) (sc-pool (fx* nblocks (fx* hkv 16)))
+           (quant-p (not (eq kv-dtype 'bf16)))
+           (kc (alloc-pools sess (if quant-p "u8" "bf16") nl pool nil))
+           (vc (alloc-pools sess (if quant-p "u8" "bf16") nl pool nil))
+           (ks (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (vs (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (kv-bytes (if quant-p (fx* 2 (fx* nl (fx+ pool (fx* 2 sc-pool)))) (fx* 4 (fx* nl pool))))
+           (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (rep -1 b)))
+           (bt (zalloc! sess "i32" (fx* b mbps))) (pos (zalloc! sess "i32" b))
+           (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b)) (err (zalloc! sess "i32" 1))
+           (rp (make-rope-tabs! sess c (w8model-rope-scaling md) max-ctx))
+           (cos-rows (zalloc! sess "f32" (fx* b half))) (sin-rows (zalloc! sess "f32" (fx* b half)))
+           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
+           (xq-d (l3/l3-alloc! sess "u8" (fx* b d))) (xq-f (l3/l3-alloc! sess "u8" (fx* b f))) (xsc (zalloc! sess "f32" b))
+           (qkv (zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (zalloc! sess "bf16" (fx* b (q-width c))))
+           (attn (zalloc! sess "bf16" (fx* b (q-width c)))) (gu (zalloc! sess "bf16" (fx* b (fx* 2 f))))
+           (act (zalloc! sess "bf16" (fx* b f))) (logits (zalloc! sess "f32" (fx* b v)))
+           (hs (append kc (append vc (append ks (append vs (list tok ctx bt pos slots attn-len err
+                                                                 (car rp) (cdr rp) cos-rows sin-rows
+                                                                 h h2 xn xq-d xq-f xsc qkv q attn gu act logits))))))
+           (e0 (make-w8engine md b max-ctx mbps nblocks kv-dtype kc vc ks vs tok ctx bt pos slots attn-len err
+                              (car rp) (cdr rp) cos-rows sin-rows h h2 xn xq-d xq-f xsc qkv q attn gu act logits
+                              0 hs kv-bytes)))
+      (ok! "w8 prep" (w8-prepare! sess (fx* 8 (fx* b (fx* 2 f)))))
+      (ok! "flash prep" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
+      (decode-step-ops! sess e0)
+      (w8-call! sess "SYNC")
+      (w8-call! sess "L3_TRIM_POOL")
+      (if (not use-graph)
+        e0
+        (let* ((_b (ok! "cg begin" (cg/cg-begin! sess)))
+               (cap (xa-try (lambda () (decode-step-ops! sess e0))))
+               (gid (if (eq (at cap 0) 'ok)
+                      (ok! "cg end" (cg/cg-end! sess))
+                      (error (cat "w8a8_serve: decode capture failed: " (str (at cap 1)))))))
+          (make-w8engine md b max-ctx mbps nblocks kv-dtype kc vc ks vs tok ctx bt pos slots attn-len err
+                         (car rp) (cdr rp) cos-rows sin-rows h h2 xn xq-d xq-f xsc qkv q attn gu act logits
+                         gid hs kv-bytes)))))
+
+  ;; Frees the engine CUDA graph and device slots (model stays loaded).
+  (def w8-engine-free! ((sess rt/RtSession) (e W8Engine)) -> bool (!io !net !try)
+    (if (fx> (w8engine-gid e) 0) (ok! "cg free" (cg/cg-free! sess (w8engine-gid e))) nil)
+    (l3/l3-free-all! sess (w8engine-handles e)))
+
+  ;; Executes one decode step via CUDA Graph replay (or eager) and reads back B sampled token ids.
+  (def w8-decode-step! ((sess rt/RtSession) (e W8Engine)) -> (list i64) (!io !fs-ro !net !try)
+    (if (fx> (w8engine-gid e) 0)
+      (ok! "cg run" (cg/cg-run! sess (w8engine-gid e) nil 1))
+      (decode-step-ops! sess e))
+    (download-i32! sess (w8engine-tok e) (w8engine-max-batch e)))
+
+  ;; Executes one uncaptured eager decode step (for graph == eager parity verification).
+  (def w8-decode-eager! ((sess rt/RtSession) (e W8Engine)) -> (list i64) (!io !fs-ro !net !try)
+    (decode-step-ops! sess e)
+    (download-i32! sess (w8engine-tok e) (w8engine-max-batch e)))
+
+  ;; Overwrites the decode input token buffer on GPU.
+  (def w8-set-tokens! ((sess rt/RtSession) (e W8Engine) (toks (list i64))) -> bool (!io !fs !net !try)
+    (update-i32! sess (w8engine-tok e) toks))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefill (W8A8 INT8 Tensor Cores + Dense BF16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flattens a list of prompt token lists.
+  (def- flat-ids ((xs (list any)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (flat-ids (cdr xs) (rev-onto (car xs) acc))))
+  ;; Reverses xs onto acc.
+  (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Builds paged KV slot indices for positions 0..sl-1 of every sequence.
+  (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
+    (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
+  ;; Accumulates slot ids of one sequence in reverse.
+  (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
+    (pa/pa-slots-onto bl p sl 16 acc))
+
+  ;; Indices of the last token of each prompt in the flattened [bp * sl] batch.
+  (def- last-idx ((bp i64) (sl i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i bp) (reverse acc) (last-idx bp sl (fx+ i 1) (cons (fx- (fx* (fx+ i 1) sl) 1) acc))))
+
+  ;; Emits one W8A8 prefill layer over T = bp * sl tokens.
+  (def- prefill-layer-w8! ((sess rt/RtSession) (e W8Engine) (ly W8Layer) (next-norm i64) (last-p bool)
+                           (kc i64) (vc i64) (ks i64) (vs i64) (bufs (list i64)) (bp i64) (sl i64))
+    -> bool (!io !net !try)
+    (let* ((md (w8engine-model e)) (c (w8model-cfg md)) (tt (fx* bp sl))
+           (d (l3/l3config-dim c)) (hq (l3/l3config-n-heads c)) (hkv (l3/l3config-n-kv c))
+           (hd (l3/l3config-head-dim c)) (f (l3/l3config-ffn c)) (qw (qkv-width c))
+           (qd (q-width c)) (kvw (kv-width c)) (eps (l3/l3config-eps c)) (kdt (w8engine-kv-dtype e))
+           (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs))
+           (q4 (nth 4 bufs)) (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs))
+           (vb (nth 8 bufs)) (o4 (nth 9 bufs)) (lse (nth 10 bufs)) (attn (nth 11 bufs))
+           (proj (nth 12 bufs)) (gu (nth 13 bufs)) (xq-d (nth 14 bufs)) (xq-f (nth 15 bufs))
+           (xsc (nth 16 bufs)) (slots (nth 17 bufs))
+           (ct (w8engine-cos-tab e)) (stb (w8engine-sin-tab e)))
+      (ok! "p qkv" (w8-gemm! sess xq-d (w8layer-qkv-w ly) xsc (w8layer-qkv-s ly) 0 qkv tt qw d 0))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                              bp sl hkv hd 1 0 qw 0 kvw 0 0)))
+      (cond
+        ((eq kdt 'bf16) (w8-call! sess (j (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
+        ((eq kdt 'int8) (w8-call! sess (j (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
+        (t (w8-call! sess (j (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
+      (w8-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
+      (ok! "p qo" (w8-quant-token! sess attn (w8layer-o-invs ly) xq-d xsc tt qd))
+      (ok! "p o" (w8-gemm! sess xq-d (w8layer-o-w ly) xsc (w8layer-o-s ly) 0 proj tt d qd 0))
+      (ok! "p n2" (w8-rmsnorm-quant! sess h proj (w8layer-ffn-norm ly) h2 xq-d xsc tt d eps))
+      (ok! "p gu" (w8-gemm! sess xq-d (w8layer-gu-w ly) xsc (w8layer-gu-s ly) 0 gu tt (fx* 2 f) d 0))
+      (ok! "p sq" (w8-silu-mul-quant! sess gu (w8layer-down-invs ly) xq-f xsc tt f))
+      (ok! "p dn" (w8-gemm! sess xq-f (w8layer-down-w ly) xsc (w8layer-down-s ly) 0 proj tt d f 0))
+      (if (and last-p (eq (w8model-lm-mode md) 'bf16))
+        (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+        (ok! "p n3" (w8-rmsnorm-quant! sess h2 proj next-norm h xq-d xsc tt d eps)))
+      t))
+
+  ;; Emits one dense BF16 prefill layer over T = bp * sl tokens.
+  (def- prefill-layer-bf16! ((sess rt/RtSession) (e W8Engine) (ly W8Layer) (next-norm i64)
+                             (kc i64) (vc i64) (ks i64) (vs i64) (bufs (list i64)) (bp i64) (sl i64))
+    -> bool (!io !net !try)
+    (let* ((c (w8model-cfg (w8engine-model e))) (tt (fx* bp sl))
+           (d (l3/l3config-dim c)) (hq (l3/l3config-n-heads c)) (hkv (l3/l3config-n-kv c))
+           (hd (l3/l3config-head-dim c)) (f (l3/l3config-ffn c)) (qw (qkv-width c))
+           (qd (q-width c)) (kvw (kv-width c)) (eps (l3/l3config-eps c)) (kdt (w8engine-kv-dtype e))
+           (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs))
+           (q4 (nth 4 bufs)) (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs))
+           (vb (nth 8 bufs)) (o4 (nth 9 bufs)) (lse (nth 10 bufs)) (attn (nth 11 bufs))
+           (proj (nth 12 bufs)) (gu (nth 13 bufs)) (act (nth 14 bufs)) (slots (nth 17 bufs))
+           (ct (w8engine-cos-tab e)) (stb (w8engine-sin-tab e)))
+      (w8-call! sess (j (list "LT_GEMM" "none" xn (w8layer-qkv-w ly) qkv tt qw d 0 1 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                              bp sl hkv hd 1 0 qw 0 kvw 0 0)))
+      (cond
+        ((eq kdt 'bf16) (w8-call! sess (j (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
+        ((eq kdt 'int8) (w8-call! sess (j (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
+        (t (w8-call! sess (j (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
+      (w8-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (w8-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
+      (w8-call! sess (j (list "LT_GEMM" "none" attn (w8layer-o-w ly) proj tt d qd 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (w8layer-ffn-norm ly) h2 xn tt d eps)))
+      (w8-call! sess (j (list "LT_GEMM" "none" xn (w8layer-gu-w ly) gu tt (fx* 2 f) d 0 1 0 0)))
+      (w8-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
+      (w8-call! sess (j (list "LT_GEMM" "none" act (w8layer-down-w ly) proj tt d f 0 1 0 0)))
+      (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+      t))
+
+  ;; Emits all prefill layers.
+  (def- prefill-layers! ((sess rt/RtSession) (e W8Engine) (ls (list W8Layer)) (kcs (list i64)) (vcs (list i64))
+                         (kss (list i64)) (vss (list i64)) (bufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let* ((last-p (null (cdr ls)))
+             (next (if last-p (w8model-final-norm (w8engine-model e)) (w8layer-attn-norm (car (cdr ls)))))
+             (ks (if (null kss) 0 (car kss))) (vs (if (null vss) 0 (car vss))))
+        (if (eq (w8model-mode (w8engine-model e)) 'w8a8)
+          (prefill-layer-w8! sess e (car ls) next last-p (car kcs) (car vcs) ks vs bufs bp sl)
+          (prefill-layer-bf16! sess e (car ls) next (car kcs) (car vcs) ks vs bufs bp sl))
+        (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) bufs bp sl))))
+
+  ;; Prefills equal-length prompts into paged KV cache, returning (first-tokens . logits-handle-or-0).
+  (def w8-prefill! ((sess rt/RtSession) (e W8Engine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((_e (ok! "pre ep" (rt/rt-epoch-push sess)))
+           (r (xa-try (lambda () (prefill-body sess e prompts blocks keep-logits)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
+
+  ;; Prefill implementation inside an open epoch.
+  (def- prefill-body ((sess rt/RtSession) (e W8Engine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((md (w8engine-model e)) (c (w8model-cfg md)) (bp (length prompts)) (sl (length (car prompts)))
+           (tt (fx* bp sl)) (d (l3/l3config-dim c)) (hq (l3/l3config-n-heads c)) (f (l3/l3config-ffn c))
+           (v (l3/l3config-vocab c)) (qd (q-width c)) (kvw (kv-width c)) (w8-p (eq (w8model-mode md) 'w8a8))
+           (ids (upload-i32! sess (flat-ids prompts nil)))
+           (slots (upload-i32! sess (prefill-slots blocks sl nil)))
+           (lidx (upload-i32! sess (last-idx bp sl 0 nil)))
+           (bufs (list (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt d))
+                       (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt (qkv-width c)))
+                       (l3/l3-alloc! sess "bf16" (fx* tt qd)) (l3/l3-alloc! sess "bf16" (fx* tt kvw))
+                       (l3/l3-alloc! sess "bf16" (fx* tt kvw)) (l3/l3-alloc! sess "bf16" (fx* tt kvw))
+                       (l3/l3-alloc! sess "bf16" (fx* tt kvw)) (l3/l3-alloc! sess "bf16" (fx* tt qd))
+                       (l3/l3-alloc! sess "f32" (fx* bp (fx* hq sl))) (l3/l3-alloc! sess "bf16" (fx* tt qd))
+                       (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt (fx* 2 f)))
+                       (if w8-p (l3/l3-alloc! sess "u8" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt f)))
+                       (if w8-p (l3/l3-alloc! sess "u8" (fx* tt f)) 0)
+                       (if w8-p (l3/l3-alloc! sess "f32" tt) 0)
+                       slots))
+           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d)))
+           (xql (if (eq (w8model-lm-mode md) 'w8a8) (l3/l3-alloc! sess "u8" (fx* bp d)) 0))
+           (xscl (if (eq (w8model-lm-mode md) 'w8a8) (l3/l3-alloc! sess "f32" bp) 0))
+           (logits (l3/l3-alloc! sess "f32" (fx* bp v))) (tok (l3/l3-alloc! sess "i32" bp))
+           (first-norm (w8layer-attn-norm (car (w8model-layers md)))))
+      (w8-call! sess (j (list "XFORM_EMBED_FWD" (w8model-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
+      (if w8-p
+        (ok! "p n0" (w8-rmsnorm-quant! sess (nth 0 bufs) 0 first-norm 0 (nth 14 bufs) (nth 16 bufs) tt d (l3/l3config-eps c)))
+        (w8-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3/l3config-eps c)))))
+      (prefill-layers! sess e (w8model-layers md) (w8engine-kc e) (w8engine-vc e) (w8engine-ks e) (w8engine-vs e) bufs bp sl)
+      (if (eq (w8model-lm-mode md) 'w8a8)
+        (progn
+          (w8-call! sess (j (list "XFORM_EMBED_FWD" (nth 0 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+          (ok! "p lm q" (w8-rmsnorm-quant! sess xlast 0 (w8model-final-norm md) 0 xql xscl bp d (l3/l3config-eps c))))
+        (w8-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0))))
+      (lm-head-argmax! sess md xlast xql xscl logits tok bp)
+      (let* ((toks (download-i32! sess tok bp))
+             (_p (ok! "pre pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
+        (cons toks (if keep-logits logits 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-level generation, teacher-forced evaluation, and static-batch benchmark
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds padded row-major [B, mbps] block table list.
+  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
+    (if (null seqs) nil (append (bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
+  ;; One row of mbps block ids padded with -1.
+  (def- bt-row ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= n 0) (reverse acc))
+          ((null xs) (bt-row nil (fx- n 1) (cons -1 acc)))
+          (t (bt-row (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  ;; Splits xs into the first n items and the remainder.
+  (def- take ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; List of n nils.
+  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
+
+  ;; Allocates contiguous block lists for n sequences of need blocks each.
+  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
+    (if (fx<= n 0)
+      (cons (reverse acc) free)
+      (let ((al (pa/pa-bm-alloc free need)))
+        (if (eq (car al) 'err) (error (cat "w8a8_serve: " (str (cdr al)))) nil)
+        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
+
+  ;; Returns t if tok is in stop-ids.
+  (def- stop-p ((tok i64) (stop-ids (list i64))) -> bool
+    (cond ((null stop-ids) nil) ((fx= tok (car stop-ids)) t) (t (stop-p tok (cdr stop-ids)))))
+
+  ;; Generates up to max-new greedy tokens for one prompt on a B=1 engine, stopping on stop-ids.
+  (def w8-generate-one! ((sess rt/RtSession) (e W8Engine) (prompt (list i64)) (max-new i64) (stop-ids (list i64)))
+    -> (list i64) (!io !fs !fs-ro !net !try)
+    (let* ((sl (length prompt))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ max-new 1)) 16))
+           (blocks (car (alloc-seqs (pa/pa-bm-new (w8engine-nblocks e)) 1 need nil)))
+           (pre (w8-prefill! sess e (list prompt) blocks nil))
+           (first (car (car pre))))
+      (update-i32! sess (w8engine-bt e) (block-table blocks (w8engine-mbps e)))
+      (update-i32! sess (w8engine-ctx e) (list sl))
+      (update-i32! sess (w8engine-tok e) (list first))
+      (if (or (fx<= max-new 1) (stop-p first stop-ids))
+        (list first)
+        (gen-one-loop sess e (fx- max-new 1) stop-ids (list first)))))
+  ;; Decode loop for w8-generate-one!.
+  (def- gen-one-loop ((sess rt/RtSession) (e W8Engine) (rem i64) (stop-ids (list i64)) (acc (list i64)))
+    -> (list i64) (!io !fs-ro !net !try)
+    (let* ((tk (car (w8-decode-step! sess e)))
+           (acc2 (cons tk acc)))
+      (if (or (fx<= rem 1) (stop-p tk stop-ids))
+        (reverse acc2)
+        (gen-one-loop sess e (fx- rem 1) stop-ids acc2))))
+
+  ;; Runs teacher-forced forward over prompt + ref-tokens on a B=1 engine, returning an f32 [len(ref), V] GPU slot.
+  (def w8-teacher-force-logits! ((sess rt/RtSession) (e W8Engine) (prompt (list i64)) (refs (list i64)))
+    -> i64 (!io !fs !fs-ro !net !try)
+    (let* ((v (l3/l3config-vocab (w8model-cfg (w8engine-model e))))
+           (sl (length prompt)) (n (length refs))
+           (dst (l3/l3-alloc! sess "f32" (fx* n v)))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ n 2)) 16))
+           (blocks (car (alloc-seqs (pa/pa-bm-new (w8engine-nblocks e)) 1 need nil)))
+           (pre (w8-prefill! sess e (list prompt) blocks t))
+           (lh (cdr pre)))
+      (w8-call! sess (cat "XFORM_CAST " (str lh) "+0 " (str dst) "+0 " (str v)))
+      (rt/rt-free sess lh)
+      (update-i32! sess (w8engine-bt e) (block-table blocks (w8engine-mbps e)))
+      (update-i32! sess (w8engine-ctx e) (list sl))
+      (tf-loop sess e refs 1 n dst v)
+      dst))
+  ;; Feeds each teacher-forced reference token into the decode engine and copies the resulting logits row.
+  (def- tf-loop ((sess rt/RtSession) (e W8Engine) (refs (list i64)) (row i64) (n i64) (dst i64) (v i64))
+    -> bool (!io !fs !fs-ro !net !try)
+    (if (fx>= row n)
+      t
+      (progn
+        (w8-set-tokens! sess e (list (car refs)))
+        (w8-decode-step! sess e)
+        (w8-call! sess (cat "XFORM_CAST " (str (w8engine-logits e)) "+0 " (str dst) "+" (str (fx* row v)) " " (str v)))
+        (tf-loop sess e (cdr refs) (fx+ row 1) n dst v))))
+
+  ;; Prefills prompt chunks of at most chunk sequences each, returning first tokens.
+  (def- prefill-chunks ((sess rt/RtSession) (e W8Engine) (prompts (list any)) (blocks (list any))
+                        (chunk i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+    (if (null prompts)
+      acc
+      (let* ((pt (take prompts chunk nil)) (bt (take blocks chunk nil))
+             (toks (car (w8-prefill! sess e (car pt) (car bt) nil))))
+        (prefill-chunks sess e (cdr pt) (cdr bt) chunk (append acc toks)))))
+
+  ;; Runs n decode steps (graph replay + token readback).
+  (def- run-steps ((sess rt/RtSession) (e W8Engine) (n i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+    (if (fx<= n 0) acc (run-steps sess e (fx- n 1) (cons (w8-decode-step! sess e) acc))))
+
+  ;; Static-batch benchmark runner: returns (ok . (prefill-ns decode-ns first-tokens step-tokens)).
+  (def w8-generate-batch! ((sess rt/RtSession) (e W8Engine) (prompts (list any))
+                           (warmup i64) (steps i64) (chunk i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda () (batch-run-body sess e prompts warmup steps chunk)))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Static-batch benchmark body.
+  (def- batch-run-body ((sess rt/RtSession) (e W8Engine) (prompts (list any))
+                         (warmup i64) (steps i64) (chunk i64)) -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((b (length prompts)) (sl (length (car prompts)))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ warmup (fx+ steps 2))) 16))
+           (blocks (car (alloc-seqs (pa/pa-bm-new (w8engine-nblocks e)) b need nil)))
+           (ck (cond ((fx> chunk 64) 64) ((fx< chunk 1) 1) (t chunk)))
+           (_w (w8-prefill! sess e (car (take prompts ck nil)) (car (take blocks ck nil)) nil))
+           (_s (w8-call! sess "SYNC"))
+           (t0 (sys-time-ns))
+           (firsts (prefill-chunks sess e prompts blocks ck nil))
+           (t1 (sys-time-ns))
+           (pad-n (fx- (w8engine-max-batch e) b)))
+      (update-i32! sess (w8engine-bt e) (block-table (append blocks (rep-nil pad-n nil)) (w8engine-mbps e)))
+      (update-i32! sess (w8engine-ctx e) (append (rep sl b) (rep -1 pad-n)))
+      (update-i32! sess (w8engine-tok e) (append firsts (rep 0 pad-n)))
+      (w8-call! sess "SYNC")
+      (run-steps sess e warmup nil)
+      (let* ((t2 (sys-time-ns))
+             (outs (run-steps sess e steps nil))
+             (t3 (sys-time-ns)))
+        (list (fx- t1 t0) (fx- t3 t2) firsts (reverse outs)))))
+
+  ;; Bytes read from HBM by one decode step (weights excluding embedding + active KV cache bytes).
+  (def w8-step-weight-bytes ((md W8Model) (ctx-tokens i64) (kv-dtype sym)) -> i64
+    (let* ((c (w8model-cfg md))
+           (kv-per-tok (if (eq kv-dtype 'bf16)
+                         (fx* 4 (kv-width c))
+                         (fx* 2 (fx+ (kv-width c) (fx* 2 (l3/l3config-n-kv c)))))))
+      (fx+ (fx- (w8model-weight-bytes md) (fx* 2 (fx* (l3/l3config-vocab c) (l3/l3config-dim c))))
+           (fx* ctx-tokens (fx* (l3/l3config-n-layers c) kv-per-tok))))))

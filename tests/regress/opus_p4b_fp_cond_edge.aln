@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; f64 loop-carried parameters entered through conditional edges (both arms of an `if` re-enter the loop with values
+;; computed before the branch, and a non-f64 exit arm): every path keeps its exact value.
+(def- hide (x) (car (list x)))
+(def- walk ((i i64) (n i64) (a f64) (b f64)) -> f64
+  (let ((a2 (f64+ a 1.5))
+        (b2 (f64* b 0.5)))
+    (cond
+      ((fx>= i n) (f64+ a b))
+      ((fx= (fxand i 1) 0) (walk (fx+ i 1) n a2 b))
+      (t (walk (fx+ i 1) n a b2)))))
+(def- mixed ((i i64) (x f64) (tag any)) -> any
+  (cond
+    ((fx>= i 4) (list x tag))
+    ((stringp tag) (mixed (fx+ i 1) (f64+ x 1.0) tag))
+    (t (mixed (fx+ i 1) x "s"))))
+(def main () (list (walk 0 10 0.0 64.0) (walk 0 0 2.0 3.0) (mixed 0 0.5 (hide 7)) (mixed 0 0.5 (hide "t"))))

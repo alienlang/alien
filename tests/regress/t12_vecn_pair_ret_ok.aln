@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a symbolic length is allowed inside a container type, here both slots of a `pair`.
+(def (dup N) ((a (f64-vec N))) -> (pair (f64-vec N) (f64-vec N)) (cons a a))
+(def main () -> f64 (f64-vec-sum (car (dup (f64-vec-from-list (list 1.0 2.0 3.0))))))

@@ -1,0 +1,57 @@
+;; regress: modes=o1,noa64
+;; Neon-3 R76 MR141 HIGH-1 regression: pin both default-mode and `--strict-types` verdicts for the C01
+;; heterogeneous-vec constant-index erasure shape `(vec-ref (vec 0 x) 1)` (rejected in both modes)
+;; vs the documented let-bound non-constant index form `(let ((k 1)) (vec-ref (vec 0 x) k))` (accepted in both modes).
+
+;; Constant-index heterogeneous vec erasure shape rejected in both default and strict modes.
+(def- r76-c01-rej-src () -> str
+  (string-join
+    (list
+      "(def (coerce a b) ((x a)) -> b (vec-ref (vec 0 x) 1))"
+      "(def main () -> i64 0)")
+    "\n"))
+
+;; Non-constant let-bound index erasure form accepted in both default and strict modes.
+(def- r76-c01-ok-src () -> str
+  (string-join
+    (list
+      "(def (coerce a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))"
+      "(def main () -> i64 (let ((v (coerce 42))) (if (fixnump v) v 0)))")
+    "\n"))
+
+;; Extract `Type error in <fn>: ` message body or `ok` when compilation succeeds.
+(def- r76-verdict ((out str)) -> str
+  (let ((i (string-find out "Type error in " 0)))
+    (if (fx< i 0)
+      (if (fx< (string-find out "rror" 0) 0) "ok" "other-error")
+      (let* ((c (string-find out ": " i))
+             (nl (string-find out "\n" i)))
+        (sub out (fx+ c 2) (if (fx< nl 0) (len out) nl))))))
+
+;; Compile `path` via `alien-compiler` in strict (`strict-p` = `t`) or default mode and return verdict.
+(def- r76-compile-verdict ((path str) (bin str) (strict-p bool)) -> str (!fs !exec)
+  (let* ((args (if strict-p
+                 (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" path "--out-elf" bin)
+                 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" path "--out-elf" bin)))
+         (r (sys-exec args ""))
+         (_u (if (fx= (car r) 0) (sys-unlink bin) nil)))
+    (if (fx= (car r) 0) "ok" (r76-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Verify C01 rejection and let-bound `k` acceptance in both default and `--strict-types` modes.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (p-rej (cat "/tmp/alien_neon3_r76_c01_rej_" ts ".aln"))
+         (b-rej (cat "/tmp/alien_neon3_r76_c01_rej_" ts ".bin"))
+         (p-ok (cat "/tmp/alien_neon3_r76_c01_ok_" ts ".aln"))
+         (b-ok (cat "/tmp/alien_neon3_r76_c01_ok_" ts ".bin"))
+         (_w1 (write-file p-rej (r76-c01-rej-src)))
+         (_w2 (write-file p-ok (r76-c01-ok-src)))
+         (res (list (r76-compile-verdict p-rej b-rej nil)
+                    (r76-compile-verdict p-rej b-rej t)
+                    (r76-compile-verdict p-ok b-ok nil)
+                    (r76-compile-verdict p-ok b-ok t)))
+         (_u1 (sys-unlink p-rej))
+         (_u2 (sys-unlink p-ok)))
+    res))

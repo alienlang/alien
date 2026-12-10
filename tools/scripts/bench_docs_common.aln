@@ -1,0 +1,1442 @@
+;;; tools/scripts/bench_docs_common.aln -- Shared pure math, formatting, and JSON accessors for update-bench-docs
+
+(module bench_docs_common
+  (export font-sans arm-color text-primary text-secondary text-muted border-color grid-color
+          panel-bg card-bg badge-bg badge-border badge-text u-mdot u-ndash u-mdash u-neq
+          utf8-char-len xesc f64-finite-p f64-abs f64-le f64-ge f64-max f64-min f64-ceil
+          int->finite-f64 int->finite-f64-opt fmt-int-compact round-even-int fmt-f64-dec
+          round-even-f64 nice-axis-max nice-axis-max-opt fmt-tick lmap lfilter-map keep-some
+          md-row fmt-pct-vs-list list-last list-init
+          list-min-f64 list-max-f64 sort-by join-oxford valid-nonneg-float valid-pos-float
+          valid-nonneg-int pos-f64-p pos-int-p jget-raw jget-bool-tri fmt-ms fmt-bytes-si safe-fmt-bytes-si
+          fmt-count-short fmt-k-exact fmt-ratio fmt-pct-better fmt-pair-ms ascii-digit-p
+          ascii-lower-byte scan-digits parse-out-kv get-compile-ms get-compile-min-ms
+          get-compile-bytes get-compile-ldd get-go-version-short get-erlang-label get-py-short
+          get-node-version get-node-label get-node-ldd fmt-ldd-tag get-code-int get-workload-ms
+          get-workload-out compute-static-hazards extract-lean-ver-short contains-whole-word
+          fmt0 fmt1 fmt2 fmt1c fmt2c push-lines conc-safe-str get-conc-meta-str get-conc-ver
+          get-conc-param-int get-conc-result get-conc-float get-conc-nonneg-int
+          conc-checksums-verified-count conc-checksums-verified-p conc-fmt-sci conc-fmt-ns
+          conc-fmt-us conc-fmt-rps conc-beats-p conc-min-pos conc-max-pos conc-near-p
+          get-ml-meta-str
+          get-ml-meta-int-opt get-ml-train-f64 get-ml-train-int bytes-to-mib get-ml-inf-mode
+          get-ml-inf-f64 get-ml-inf-int get-ml-inf-trials ml-zero-leaks-p ml-exact-parity-p
+          ml-fmt-ms-num ml-fmt-ms ml-fmt-mib ml-fmt-kib ml-fmt-x ml-fmt-x2 ml-fmt-tps
+          ml-pairs-ratios ml-fmt-pct-range ml-fmt-ratio-range ml-fmt-ratio-range-2
+          ml-p2-tally-loop)
+  (import str :as s)
+  (import sjson :as j)
+
+  ;; ===========================================================================
+  ;; Palette, Typography & Unicode Constants
+  ;; ===========================================================================
+
+  ;; Returns the system sans-serif CSS font stack shared by all SVG charts.
+  (def font-sans ()
+    "system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif")
+
+  ;; Returns the colorblind-friendly hex fill color for a benchmark arm key.
+  (def arm-color (ak)
+    (cond
+      ((equal ak "alien_pure") "#0f766e")
+      ((equal ak "alien_o2") "#14b8a6")
+      ((equal ak "go") "#0284c7")
+      ((equal ak "c_o0") "#94a3b8")
+      ((equal ak "c_o2") "#475569")
+      ((equal ak "rust_o0") "#d97706")
+      ((equal ak "rust_o") "#b45309")
+      ((equal ak "node") "#16a34a")
+      ((equal ak "erlang") "#be185d")
+      ((equal ak "python") "#4f46e5")
+      ((equal ak "ml_pytorch") "#d97706")
+      ((equal ak "ml_q8") "#0284c7")
+      ((equal ak "ml_q4") "#14b8a6")
+      (t "#57606a")))
+
+  ;; Returns the primary heading and bold label text hex color.
+  (def text-primary () "#1f2328")
+
+  ;; Returns the secondary body and axis label text hex color.
+  (def text-secondary () "#57606a")
+
+  ;; Returns the muted caption and footnote text hex color.
+  (def text-muted () "#6e7781")
+
+  ;; Returns the card and panel border stroke hex color.
+  (def border-color () "#d0d7de")
+
+  ;; Returns the subtle gridline and empty-track fill hex color.
+  (def grid-color () "#eaeef2")
+
+  ;; Returns the nested panel surface background hex color.
+  (def panel-bg () "#f6f8fa")
+
+  ;; Returns the outer SVG card background hex color.
+  (def card-bg () "#ffffff")
+
+  ;; Returns the Alien highlight badge background fill hex color.
+  (def badge-bg () "#ccfbf1")
+
+  ;; Returns the Alien highlight badge border stroke hex color.
+  (def badge-border () "#5eead4")
+
+  ;; Returns the Alien highlight badge label text hex color.
+  (def badge-text () "#0f766e")
+
+  ;; Returns the UTF-8 middle dot character (U+00B7) used as a compact separator.
+  (def u-mdot ()
+    (bytes-concat (list (bytes-byte 194) (bytes-byte 183))))
+
+  ;; Returns the UTF-8 en-dash character (U+2013) used for numeric ranges.
+  (def u-ndash ()
+    (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 147))))
+
+  ;; Returns the UTF-8 em-dash character (U+2014) used for titles and empty cells.
+  (def u-mdash ()
+    (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+
+  ;; Returns the UTF-8 not-equal sign (U+2260) used in Lean hypothesis annotations.
+  (def u-neq ()
+    (bytes-concat (list (bytes-byte 226) (bytes-byte 137) (bytes-byte 160))))
+
+  ;; ===========================================================================
+  ;; UTF-8 Codepoint Length & XML Escaping
+  ;; ===========================================================================
+
+  ;; Tail-recursively counts UTF-8 lead bytes (non-continuation bytes) in str[i..n).
+  (def- utf8-char-len-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte txt i)))
+        (if (fx= (fxand b 192) 128)
+          (utf8-char-len-loop txt (fx+ i 1) n acc)
+          (utf8-char-len-loop txt (fx+ i 1) n (fx+ acc 1))))))
+
+  ;; Returns the Unicode codepoint count of a UTF-8 string, matching Python len(str).
+  (def utf8-char-len (txt)
+    (utf8-char-len-loop txt 0 (len txt) 0))
+
+  ;; Accumulates untouched slices and XML entity escapes in a single O(n) pass, returning txt unchanged when clean.
+  (def- xesc-loop (txt i n seg acc)
+    (if (fx>= i n)
+      (if (fx= seg 0)
+        txt
+        (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+          (bytes-concat (reverse acc2))))
+      (let ((b (byte txt i)))
+        (if (fx> b 62)
+          (xesc-loop txt (fx+ i 1) n seg acc)
+          (let ((rep (cond
+                       ((fx= b 38) "&amp;")
+                       ((fx= b 60) "&lt;")
+                       ((fx= b 62) "&gt;")
+                       ((fx= b 34) "&quot;")
+                       ((fx= b 39) "&#39;")
+                       (t nil))))
+            (if (null rep)
+              (xesc-loop txt (fx+ i 1) n seg acc)
+              (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+                (xesc-loop txt (fx+ i 1) n (fx+ i 1) (cons rep acc2)))))))))
+
+  ;; Escapes &, <, >, ", and ' for safe XML text and attribute interpolation.
+  (def xesc (txt)
+    (let ((sval (if (stringp txt) txt (str txt))))
+      (xesc-loop sval 0 (len sval) 0 nil)))
+
+  ;; ===========================================================================
+  ;; Exact Pure f64 Math & IEEE-754 Round-Half-to-Even Formatting
+  ;; ===========================================================================
+
+  ;; Tests whether x is a finite f64 value (neither NaN nor +/-infinity).
+  (def f64-finite-p (x)
+    (and (f64p x) (let ((d (f64- x x))) (f64= d d))))
+
+  ;; Returns the absolute value of an f64 without relying on unary negation.
+  (def f64-abs (x)
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; IEEE-754 less-than-or-equal predicate on f64 values (false on NaN).
+  (def f64-le (a b)
+    (or (f64< a b) (f64= a b)))
+
+  ;; IEEE-754 greater-than-or-equal predicate on f64 values (false on NaN).
+  (def f64-ge (a b)
+    (or (f64> a b) (f64= a b)))
+
+  ;; Returns the greater of two finite f64 values.
+  (def f64-max (a b)
+    (if (f64> a b) a b))
+
+  ;; Returns the lesser of two finite f64 values.
+  (def f64-min (a b)
+    (if (f64< a b) a b))
+
+  ;; Computes math.ceil(x) as an f64 for any finite f64 value.
+  (def f64-ceil (x)
+    (if (f64-ge (f64-abs x) 4503599627370496.0)
+      x
+      (let ((tr (f64 (f64->int x))))
+        (if (f64> x tr) (f64+ tr 1.0) tr))))
+
+  ;; Computes the exact IEEE-754 f64 nearest 10^exp for an integer exponent.
+  (def- f64-pow10 (exp)
+    (cond
+      ((= exp 0) 1.0)
+      ((> exp 308) (f64 "inf"))
+      ((< exp -324) 0.0)
+      (t (f64 (cat "1e" (str exp))))))
+
+  ;; Steps positive exponent upward until 10^e <= x < 10^(e+1).
+  (def- floor-log10-up (x e)
+    (cond
+      ((and (fx< e 292) (f64-ge x (f64-pow10 (fx+ e 16))))
+       (floor-log10-up x (fx+ e 16)))
+      ((and (fx< e 308) (f64-ge x (f64-pow10 (fx+ e 1))))
+       (floor-log10-up x (fx+ e 1)))
+      (t e)))
+
+  ;; Steps negative exponent downward until 10^e <= x < 10^(e+1).
+  (def- floor-log10-down (x e)
+    (cond
+      ((and (fx> e -308) (f64< x (f64-pow10 (fx- e 15))))
+       (floor-log10-down x (fx- e 16)))
+      ((and (fx> e -324) (f64< x (f64-pow10 e)))
+       (floor-log10-down x (fx- e 1)))
+      (t e)))
+
+  ;; Computes math.floor(math.log10(x)) for any positive finite f64 x.
+  (def- f64-floor-log10 (x)
+    (if (f64-ge x 1.0)
+      (floor-log10-up x 0)
+      (floor-log10-down x -1)))
+
+  ;; Computes base^exp via tail-recursive binary exponentiation over arbitrary-precision integers.
+  (def- int-pow-loop (base exp acc)
+    (cond
+      ((<= exp 0) acc)
+      ((= (mod exp 2) 1) (int-pow-loop (* base base) (/ exp 2) (* acc base)))
+      (t (int-pow-loop (* base base) (/ exp 2) acc))))
+
+  ;; Returns exact integer base^exp for non-negative integer exp.
+  (def- int-pow (base exp)
+    (int-pow-loop base exp 1))
+
+  ;; Scales positive finite f64 y by exact powers of 2 until y lies in [2^52, 2^53).
+  (def- f64-decomp-loop (y e)
+    (let ((two52 4503599627370496.0)
+          (two53 9007199254740992.0)
+          (two64 (f64* 4294967296.0 4294967296.0)))
+      (cond
+        ((f64< y two52)
+         (cond
+           ((f64< y (f64/ 1.0 4096.0)) (f64-decomp-loop (f64* y two64) (fx- e 64)))
+           ((f64< y 68719476736.0) (f64-decomp-loop (f64* y 65536.0) (fx- e 16)))
+           ((f64< y 281474976710656.0) (f64-decomp-loop (f64* y 16.0) (fx- e 4)))
+           (t (f64-decomp-loop (f64* y 2.0) (fx- e 1)))))
+        ((f64-ge y two53)
+         (cond
+           ((f64-ge y (f64* two53 two64)) (f64-decomp-loop (f64* y (f64/ 1.0 two64)) (fx+ e 64)))
+           ((f64-ge y (f64* two53 65536.0)) (f64-decomp-loop (f64* y (f64/ 1.0 65536.0)) (fx+ e 16)))
+           ((f64-ge y (f64* two53 16.0)) (f64-decomp-loop (f64* y 0.0625) (fx+ e 4)))
+           (t (f64-decomp-loop (f64* y 0.5) (fx+ e 1)))))
+        (t (cons (f64->int y) e)))))
+
+  ;; Decomposes positive finite f64 x into exact dyadic rational (m . e) where x == m * 2^e.
+  (def- f64-decompose-pos (x)
+    (if (or (not (f64-finite-p x)) (not (f64> x 0.0)))
+      (error "f64-decompose-pos: expected positive finite f64")
+      (f64-decomp-loop x 0)))
+
+  ;; Converts an exact integer to a finite f64, returning nil if magnitude overflows IEEE-754 range.
+  (def int->finite-f64-opt (n)
+    (if (numberp n)
+      (let ((fv (f64 n)))
+        (if (f64-finite-p fv) fv nil))
+      nil))
+
+  ;; Converts an exact integer to a finite f64, raising an error if magnitude overflows IEEE-754 range.
+  (def int->finite-f64 (n)
+    (let ((fv (int->finite-f64-opt n)))
+      (if (not (null fv))
+        fv
+        (error "int too large to convert to float"))))
+
+  ;; Formats a non-negative integer with commas, or compact scientific notation when it overflows IEEE-754 f64.
+  (def fmt-int-compact (n)
+    (if (not (null (int->finite-f64-opt n)))
+      (s/fmt-commas n)
+      (let* ((ds (str n))
+             (nd (len ds)))
+        (if (fx>= nd 2)
+          (cat (sub ds 0 1) "." (sub ds 1 2) "e" (str (fx- nd 1)))
+          ds))))
+
+  ;; Exact dyadic-rational IEEE ties-to-even rounding of ax * 10^decimals for arbitrary finite positive f64.
+  (def- f64-scaled-round-even-pos-exact (ax decimals)
+    (let* ((me (f64-decompose-pos ax))
+           (m (car me))
+           (e (cdr me))
+           (p (+ e decimals)))
+      (if (>= p 0)
+        (* (* m (int-pow 5 decimals)) (int-pow 2 p))
+        (let ((k (- 0 p)))
+          (if (>= k (+ 55 (* 3 decimals)))
+            0
+            (let* ((num (* m (int-pow 5 decimals)))
+                   (den (int-pow 2 k))
+                   (q (/ num den))
+                   (r (mod num den))
+                   (r2 (* 2 r)))
+              (cond
+                ((> r2 den) (+ q 1))
+                ((< r2 den) q)
+                ((= (mod q 2) 1) (+ q 1))
+                (t q))))))))
+
+  ;; Rounds non-negative finite ax * 10^decimals with exact IEEE ties-to-even; uses provably exact f64 fast path away from half-ties.
+  (def- f64-scaled-round-even-pos (ax decimals)
+    (cond
+      ((f64= ax 0.0) 0)
+      ((and (f64< ax 1.0e9) (or (fx= decimals 0) (fx= decimals 1) (fx= decimals 2)))
+       (let* ((sc (cond ((fx= decimals 0) 1.0) ((fx= decimals 1) 10.0) (t 100.0)))
+              (sv (f64* ax sc))
+              (iv (f64->int sv))
+              (fr (f64- sv (f64 iv))))
+         (cond
+           ((f64< fr 0.4999) iv)
+           ((f64> fr 0.5001) (fx+ iv 1))
+           (t (f64-scaled-round-even-pos-exact ax decimals)))))
+      ((and (f64< ax 1.0e5) (fx= decimals 6))
+       (let* ((sv (f64* ax 1000000.0))
+              (iv (f64->int sv))
+              (fr (f64- sv (f64 iv))))
+         (cond
+           ((f64< fr 0.4999) iv)
+           ((f64> fr 0.5001) (fx+ iv 1))
+           (t (f64-scaled-round-even-pos-exact ax decimals)))))
+      (t (f64-scaled-round-even-pos-exact ax decimals))))
+
+  ;; Rounds a finite f64 (or int) to an exact integer using IEEE round-half-to-even, matching Python round(x).
+  (def round-even-int (x)
+    (cond
+      ((numberp x) x)
+      ((not (f64-finite-p x))
+       (error (cat "cannot round non-finite float: " (f64->str x))))
+      (t
+       (let* ((neg (f64< x 0.0))
+              (ax (if neg (f64- 0.0 x) x))
+              (r (f64-scaled-round-even-pos ax 0)))
+         (if neg (- 0 r) r)))))
+
+  ;; Formats an exact non-negative integer with optional thousand-separator commas, skipping work below 1,000.
+  (def- fmt-uint-opt-commas (n use-commas)
+    (if (and use-commas (>= n 1000))
+      (s/fmt-commas n)
+      (str n)))
+
+  ;; Formats a finite numeric value with exact Python round-half-to-even decimal formatting and optional commas.
+  (def fmt-f64-dec (x decimals use-commas)
+    (let ((v (if (numberp x) (int->finite-f64 x) x)))
+      (if (not (f64-finite-p v))
+        (error (cat "cannot format non-finite float: " (f64->str v)))
+        (let* ((neg (or (f64< v 0.0) (and (f64= v 0.0) (f64< (f64/ 1.0 v) 0.0))))
+               (ax (if (f64< v 0.0) (f64- 0.0 v) v))
+               (scaled (f64-scaled-round-even-pos ax decimals))
+               (sign (if neg "-" "")))
+          (cond
+            ((fx= decimals 0)
+             (cat sign (fmt-uint-opt-commas scaled use-commas)))
+            ((and (fx= decimals 1) (< scaled 1000000000000))
+             (let ((whole (fx/ scaled 10))
+                   (frac (fxmod scaled 10)))
+               (cat sign (fmt-uint-opt-commas whole use-commas) "." (str frac))))
+            ((and (fx= decimals 2) (< scaled 1000000000000))
+             (let ((whole (fx/ scaled 100))
+                   (frac (fxmod scaled 100)))
+               (cat sign (fmt-uint-opt-commas whole use-commas)
+                    (if (fx< frac 10) ".0" ".") (str frac))))
+            (t
+             (let* ((scale (int-pow 10 decimals))
+                    (whole (/ scaled scale))
+                    (frac (mod scaled scale))
+                    (wstr (fmt-uint-opt-commas whole use-commas))
+                    (fstr (s/pad-left (str frac) decimals "0")))
+               (cat sign wstr "." fstr))))))))
+
+  ;; Rounds a finite f64 to decimals places and parses back to f64, matching Python round(v, decimals).
+  (def round-even-f64 (x decimals)
+    (f64 (fmt-f64-dec x decimals nil)))
+
+  ;; Accumulates rounded axis ticks from v up to limit stepping by step, bounded against stalls and NaN/inf.
+  (def- nice-ticks-loop (v limit step iters acc)
+    (if (or (not (f64-finite-p v)) (not (f64-le v limit)) (fx>= iters 128))
+      (reverse acc)
+      (let ((nxt (f64+ v step))
+            (acc2 (cons (round-even-f64 v 6) acc)))
+        (if (or (not (f64-finite-p nxt)) (f64-le nxt v))
+          (reverse acc2)
+          (nice-ticks-loop nxt limit step (fx+ iters 1) acc2)))))
+
+  ;; Computes human-friendly (axis-max . ticks) for max-val, returning nil instead of throwing on range overflow/underflow.
+  (def nice-axis-max-opt (max-val target-ticks)
+    (cond
+      ((not (f64-finite-p max-val)) nil)
+      ((f64-le max-val 0.0)
+       (cons 100.0 (list 0.0 25.0 50.0 75.0 100.0)))
+      (t
+       (let* ((denom (if (fx> (fx- target-ticks 1) 1) (fx- target-ticks 1) 1))
+              (raw-step (f64/ max-val (f64 denom))))
+         (if (or (not (f64-finite-p raw-step)) (not (f64> raw-step 0.0)))
+           nil
+           (let* ((exp (f64-floor-log10 raw-step))
+                  (p10 (f64-pow10 exp)))
+             (if (or (not (f64-finite-p p10)) (not (f64> p10 0.0)))
+               nil
+               (let* ((frac (f64/ raw-step p10))
+                      (nice-frac (cond
+                                   ((f64-le frac 1.0) 1.0)
+                                   ((f64-le frac 2.0) 2.0)
+                                   ((f64-le frac 2.5) 2.5)
+                                   ((f64-le frac 5.0) 5.0)
+                                   (t 10.0)))
+                      (step (f64* nice-frac p10))
+                      (axis-max (f64* (f64-ceil (f64/ max-val step)) step))
+                      (limit (f64+ axis-max (f64* step 1.0e-6))))
+                 (if (or (not (f64-finite-p step))
+                         (not (f64> step 0.0))
+                         (not (f64-finite-p axis-max))
+                         (not (f64-finite-p limit)))
+                   nil
+                   (cons axis-max (nice-ticks-loop 0.0 limit step 0 nil)))))))))))
+
+  ;; Computes human-friendly axis maximum and tick values matching Python nice_axis_max, failing cleanly on extreme ranges.
+  (def nice-axis-max (max-val target-ticks)
+    (let ((res (nice-axis-max-opt max-val target-ticks)))
+      (if (not (null res))
+        res
+        (error "nice-axis-max: non-finite or out-of-range max_val"))))
+
+  ;; Formats an axis tick as comma-grouped integer when nearly integral, else 1 decimal with commas.
+  (def fmt-tick (val)
+    (let ((rv (round-even-int val)))
+      (if (f64< (f64-abs (f64- val (f64 rv))) 1.0e-6)
+        (s/fmt-commas rv)
+        (fmt-f64-dec val 1 t))))
+
+  ;; ===========================================================================
+  ;; List, Sort, Validation & Value Formatting Helpers
+  ;; ===========================================================================
+
+  ;; Tail-recursively maps fn over a list in O(1) stack.
+  (def- lmap-loop (fn xs acc)
+    (if (null xs)
+      (reverse acc)
+      (lmap-loop fn (cdr xs) (cons (funcall fn (car xs)) acc))))
+
+  ;; Maps fn over every element of xs, preserving order.
+  (def lmap (fn xs)
+    (lmap-loop fn xs nil))
+
+  ;; Tail-recursively maps fn over xs, keeping only non-nil results.
+  (def- lfilter-map-loop (fn xs acc)
+    (if (null xs)
+      (reverse acc)
+      (let ((v (funcall fn (car xs))))
+        (lfilter-map-loop fn (cdr xs) (if (null v) acc (cons v acc))))))
+
+  ;; Maps fn over xs and drops nil results, preserving order.
+  (def lfilter-map (fn xs)
+    (lfilter-map-loop fn xs nil))
+
+  ;; Drops nil elements from xs while preserving order.
+  (def keep-some (xs)
+    (lfilter-map (lambda (x) x) xs))
+
+  ;; Formats a Markdown table row from a list of cell strings.
+  (def md-row (cells)
+    (cat "| " (string-join cells " | ") " |"))
+
+  ;; Formats target-vs-baseline percent-better pairs ("<pct> <verb> vs <lbl>" first, "<pct> vs <lbl>" after), or nil.
+  (def- fmt-pct-vs-loop (target verb pairs first-p acc)
+    (if (null pairs)
+      (if (null acc) nil (string-join (reverse acc) (cat " " (u-mdot) " ")))
+      (let* ((pr (car pairs))
+             (pct (fmt-pct-better target (car pr))))
+        (if (null pct)
+          (fmt-pct-vs-loop target verb (cdr pairs) first-p acc)
+          (let ((seg (cat pct (if first-p (cat " " verb " vs ") " vs ") (cdr pr))))
+            (fmt-pct-vs-loop target verb (cdr pairs) nil (cons seg acc)))))))
+
+  ;; Builds a middle-dot joined percent-better string across (baseline . label) pairs, or nil if none beat baseline.
+  (def fmt-pct-vs-list (target verb pairs)
+    (fmt-pct-vs-loop target verb pairs t nil))
+
+  ;; Reverses a reversed prefix onto tail in O(|rev|) time and O(1) stack.
+  (def- rev-append (rev tail)
+    (if (null rev)
+      tail
+      (rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; Returns the last element of a non-empty list, or nil when empty.
+  (def list-last (xs)
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (car xs))
+      (t (list-last (cdr xs)))))
+
+  ;; Returns all elements of xs except the last, preserving order.
+  (def- list-init-loop (xs acc)
+    (if (or (null xs) (null (cdr xs)))
+      (reverse acc)
+      (list-init-loop (cdr xs) (cons (car xs) acc))))
+
+  ;; Returns xs without its final element (nil for 0- or 1-element lists).
+  (def list-init (xs)
+    (list-init-loop xs nil))
+
+  ;; Tail-recursively selects the extreme f64 in xs according to pick-fn.
+  (def- list-best-f64-loop (xs pick-fn best)
+    (if (null xs)
+      best
+      (list-best-f64-loop (cdr xs) pick-fn (funcall pick-fn best (car xs)))))
+
+  ;; Returns the minimum f64 in xs, or nil if xs is empty.
+  (def list-min-f64 (xs)
+    (if (null xs) nil (list-best-f64-loop (cdr xs) f64-min (car xs))))
+
+  ;; Returns the maximum f64 in xs, or nil if xs is empty.
+  (def list-max-f64 (xs)
+    (if (null xs) nil (list-best-f64-loop (cdr xs) f64-max (car xs))))
+
+  ;; Wraps each element into a singleton run for bottom-up stable merge sort.
+  (def- msort-runs-init (xs acc)
+    (if (null xs)
+      (reverse acc)
+      (msort-runs-init (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merges two sorted runs stably according to comparator le-fn.
+  (def- merge-two-by (a b le-fn acc)
+    (cond
+      ((null a) (rev-append acc b))
+      ((null b) (rev-append acc a))
+      ((funcall le-fn (car a) (car b))
+       (merge-two-by (cdr a) b le-fn (cons (car a) acc)))
+      (t (merge-two-by a (cdr b) le-fn (cons (car b) acc)))))
+
+  ;; Merges adjacent pairs of sorted runs in one bottom-up pass.
+  (def- merge-pass-by (runs le-fn acc)
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pass-by (cddr runs) le-fn
+           (cons (merge-two-by (car runs) (cadr runs) le-fn nil) acc)))))
+
+  ;; Repeats bottom-up merge passes until one sorted list remains.
+  (def- merge-all-by (runs le-fn)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all-by (merge-pass-by runs le-fn nil) le-fn))))
+
+  ;; Stably sorts xs in O(n log n) time using comparator (funcall le-fn a b).
+  (def sort-by (xs le-fn)
+    (merge-all-by (msort-runs-init xs nil) le-fn))
+
+  ;; Joins a list of strings with Oxford comma (", " and ", and ") matching Python prose formatting.
+  (def join-oxford (parts)
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      (t (cat (string-join (list-init parts) ", ") ", and " (list-last parts)))))
+
+  ;; Validates a JSON value as a finite non-negative float (widening exact ints), or returns nil.
+  (def valid-nonneg-float (v)
+    (cond
+      ((f64p v) (if (and (f64-finite-p v) (f64-ge v 0.0)) v nil))
+      ((numberp v)
+       (if (>= v 0)
+         (let ((fv (f64 v)))
+           (if (f64-finite-p fv) fv nil))
+         nil))
+      (t nil)))
+
+  ;; Validates a JSON value as a strictly positive finite float, or returns nil.
+  (def valid-pos-float (v)
+    (let ((f (valid-nonneg-float v)))
+      (if (and (not (null f)) (f64> f 0.0)) f nil)))
+
+  ;; Validates a JSON value as a non-negative exact integer (rejecting floats, bools, null), or returns nil.
+  (def valid-nonneg-int (v)
+    (if (and (numberp v) (>= v 0)) v nil))
+
+  ;; Tests whether an optional f64 is non-nil and strictly positive (matching Python float truthiness).
+  (def pos-f64-p (x)
+    (and (not (null x)) (f64> x 0.0)))
+
+  ;; Tests whether an optional integer is non-nil and strictly positive.
+  (def pos-int-p (x)
+    (and (not (null x)) (> x 0)))
+
+  ;; Safely reads raw value at key in HAMT map m, returning nil if m is not a map or key is absent.
+  (def jget-raw (m key)
+    (if (and (mapp m) (has m key)) (get m key) nil))
+
+  ;; Reads a JSON boolean at key in m as tri-state symbol 'true, 'false, or nil when absent/non-bool.
+  (def jget-bool-tri (m key)
+    (let ((v (jget-raw m key)))
+      (cond
+        ((j/json-true-p v) 'true)
+        ((j/json-false-p v) 'false)
+        (t nil))))
+
+  ;; Tests whether byte b may appear in interpolated JSON metadata: printable ASCII minus | ` < > \ (table, code-span, marker, and escape breakers).
+  (def- meta-safe-byte-p (b)
+    (and (fx>= b 32) (fx<= b 126)
+         (not (fx= b 124)) (not (fx= b 96)) (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 92))))
+
+  ;; Tail-recursively tests whether every byte of txt[i..n) is a safe metadata byte.
+  (def- meta-safe-loop (txt i n)
+    (cond
+      ((fx>= i n) t)
+      ((meta-safe-byte-p (byte txt i)) (meta-safe-loop txt (fx+ i 1) n))
+      (t nil)))
+
+  ;; Tests whether a metadata string (versions, ldd, commit) is 1..40 safe bytes, so it cannot break Markdown tables, BENCH markers, SVG XML, or the chart footer width.
+  (def- meta-safe-p (txt)
+    (and (stringp txt) (fx> (len txt) 0) (fx<= (len txt) 40) (meta-safe-loop txt 0 (len txt))))
+
+  ;; Formats an optional millisecond value with commas and decimals, or "n/a" when invalid.
+  (def fmt-ms (val decimals)
+    (let ((f (valid-nonneg-float val)))
+      (if (null f) "n/a" (fmt-f64-dec f decimals t))))
+
+  ;; Formats a positive byte count using decimal SI units (KB/MB), matching Python fmt_bytes_si.
+  (def fmt-bytes-si (num-bytes compact)
+    (let ((b (valid-nonneg-int num-bytes)))
+      (cond
+        ((or (null b) (<= b 0)) "n/a")
+        ((>= b 1000000) (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000000.0) 2 nil) " MB"))
+        (compact (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000.0) 0 nil) " KB"))
+        (t (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000.0) 1 nil) " KB")))))
+
+  ;; Formats a positive byte count via fmt-bytes-si, falling back to compact bytes on f64 overflow.
+  (def safe-fmt-bytes-si (n compact)
+    (cond
+      ((not (pos-int-p n)) "n/a")
+      ((null (int->finite-f64-opt n)) (cat (fmt-int-compact n) " B"))
+      (t (fmt-bytes-si n compact))))
+
+  ;; Formats an integer count compactly as "1.04M", "50k", or plain digits.
+  (def fmt-count-short (n)
+    (cond
+      ((>= n 1000000) (cat (fmt-f64-dec (f64/ (int->finite-f64 n) 1000000.0) 2 nil) "M"))
+      ((>= n 1000) (cat (str (round-even-int (f64/ (int->finite-f64 n) 1000.0))) "k"))
+      (t (str n))))
+
+  ;; Formats an integer count with 1-decimal k suffix when >= 1,000.
+  (def fmt-k-exact (n)
+    (if (>= n 1000)
+      (cat (fmt-f64-dec (f64/ (int->finite-f64 n) 1000.0) 1 nil) "k")
+      (str n)))
+
+  ;; Formats a ratio num/den with trailing "x", or "n/a" if invalid or overflowing f64.
+  (def fmt-ratio (num den decimals)
+    (let ((n (valid-nonneg-float num))
+          (d (valid-pos-float den)))
+      (if (or (null n) (null d))
+        "n/a"
+        (let ((r (f64/ n d)))
+          (if (f64-finite-p r)
+            (cat (fmt-f64-dec r decimals nil) "x")
+            "n/a")))))
+
+  ;; Formats percentage reduction (baseline - target) / baseline * 100 using round-half-to-even when target < baseline, or nil otherwise.
+  (def fmt-pct-better (target baseline)
+    (let ((t-val (valid-nonneg-float target))
+          (b-val (valid-pos-float baseline)))
+      (cond
+        ((or (null t-val) (null b-val) (f64-ge t-val b-val)) nil)
+        ((f64= t-val 0.0) "100%")
+        (t
+         (let ((pct (f64* (f64/ (f64- b-val t-val) b-val) 100.0)))
+           (cond
+             ((f64-ge pct 99.95) ">99.9%")
+             ((f64-ge pct 99.5) (cat (fmt1 pct) "%"))
+             (t
+              (let ((rounded (round-even-int pct)))
+                (if (<= rounded 0) nil (cat (str rounded) "%"))))))))))
+
+  ;; Formats a pair of optional millisecond values for headline/unoptimized table cells.
+  (def fmt-pair-ms (a b bold)
+    (let ((sa (fmt-ms a 1))
+          (sb (fmt-ms b 1)))
+      (if (and (equal sa "n/a") (equal sb "n/a"))
+        "n/a"
+        (let ((txt (cond
+                     ((and (not (equal sa "n/a")) (not (equal sb "n/a")))
+                      (cat sa " / " sb " ms"))
+                     ((not (equal sa "n/a"))
+                      (cat sa " ms / n/a"))
+                     (t (cat "n/a / " sb " ms")))))
+          (if bold (cat "**" txt "**") txt)))))
+
+  ;; ===========================================================================
+  ;; Pure String Scanners & JSON Metric Accessors
+  ;; ===========================================================================
+
+  ;; Tests whether ASCII byte b is [A-Za-z_].
+  (def- alpha-under-p (b)
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; Tests whether ASCII byte b is decimal digit [0-9].
+  (def ascii-digit-p (b)
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Tests whether ASCII byte b is regex word character [A-Za-z0-9_].
+  (def- word-byte-p (b)
+    (or (alpha-under-p b) (ascii-digit-p b)))
+
+  ;; Tests whether ASCII byte b is whitespace (space, tab, LF, CR, VT, FF).
+  (def- ascii-ws-p (b)
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12)))
+
+  ;; Converts an ASCII uppercase byte 'A'..'Z' to lowercase, leaving other bytes unchanged.
+  (def ascii-lower-byte (b)
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Advances index i across consecutive [A-Za-z_] bytes in txt[i..n).
+  (def- scan-alpha-under (txt i n)
+    (if (and (fx< i n) (alpha-under-p (byte txt i)))
+      (scan-alpha-under txt (fx+ i 1) n)
+      i))
+
+  ;; Advances index i across consecutive [0-9] bytes in txt[i..n) with inlined range check.
+  (def scan-digits (txt i n)
+    (if (fx>= i n)
+      i
+      (let ((b (byte txt i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (scan-digits txt (fx+ i 1) n)
+          i))))
+
+  ;; Advances index i across consecutive ASCII whitespace bytes in txt[i..n).
+  (def- scan-ws (txt i n)
+    (if (and (fx< i n) (ascii-ws-p (byte txt i)))
+      (scan-ws txt (fx+ i 1) n)
+      i))
+
+  ;; Scans workload stdout for \b([a-zA-Z_]+)=(\d+)\b key=int pairs into a HAMT map.
+  (def- parse-out-kv-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte txt i)))
+        (if (and (alpha-under-p b)
+                 (or (fx= i 0) (not (word-byte-p (byte txt (fx- i 1))))))
+          (let ((j (scan-alpha-under txt i n)))
+            (if (and (fx< j n) (fx= (byte txt j) 61))
+              (let* ((d0 (fx+ j 1))
+                     (k (scan-digits txt d0 n)))
+                (if (and (fx> k d0)
+                         (or (fx= k n) (not (word-byte-p (byte txt k)))))
+                  (let ((key (sub txt i j))
+                        (val (string-to-number (sub txt d0 k))))
+                    (parse-out-kv-loop txt k n (put acc key val)))
+                  (parse-out-kv-loop txt (fx+ i 1) n acc)))
+              (parse-out-kv-loop txt (fx+ i 1) n acc)))
+          (parse-out-kv-loop txt (fx+ i 1) n acc)))))
+
+  ;; Extracts key=int counters from a benchmark workload stdout line into a map.
+  (def parse-out-kv (out-str)
+    (if (not (stringp out-str))
+      (map)
+      (parse-out-kv-loop out-str 0 (len out-str) (map))))
+
+  ;; Advances past bytes matching [^\s)] in txt[i..n).
+  (def- scan-non-ws-rparen (txt i n)
+    (if (and (fx< i n) (not (ascii-ws-p (byte txt i))) (not (fx= (byte txt i) 41)))
+      (scan-non-ws-rparen txt (fx+ i 1) n)
+      i))
+
+  ;; Strips vendor build metadata suffixes matching \+[^\s)]+ from trimmed ldd strings.
+  (def- strip-plus-meta-loop (txt i n seg acc)
+    (cond
+      ((fx>= i n)
+       (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+         (bytes-concat (reverse acc2))))
+      ((and (fx= (byte txt i) 43)
+            (fx< (fx+ i 1) n)
+            (not (ascii-ws-p (byte txt (fx+ i 1))))
+            (not (fx= (byte txt (fx+ i 1)) 41)))
+       (let* ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc))
+              (nxt (scan-non-ws-rparen txt (fx+ i 1) n)))
+         (strip-plus-meta-loop txt nxt n nxt acc2)))
+      (t (strip-plus-meta-loop txt (fx+ i 1) n seg acc))))
+
+  ;; Returns compile median milliseconds for arm from results.json, or nil.
+  (def get-compile-ms (results arm)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
+      (if (mapp entry) (valid-nonneg-float (jget-raw entry "med_ms")) nil)))
+
+  ;; Returns compile minimum milliseconds for arm from results.json, or nil.
+  (def get-compile-min-ms (results arm)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
+      (if (mapp entry) (valid-nonneg-float (jget-raw entry "min_ms")) nil)))
+
+  ;; Returns compiled binary/bytecode size in bytes for arm, or nil.
+  (def get-compile-bytes (results arm)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
+      (if (mapp entry) (valid-nonneg-int (jget-raw entry "bin_bytes")) nil)))
+
+  ;; Returns sanitized dependency/runtime label for arm with vendor +build metadata suffixes removed, or default when blank or unsafe (meta-safe-p).
+  (def get-compile-ldd (results arm default)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
+      (if (not (mapp entry))
+        default
+        (let ((v (jget-raw entry "ldd")))
+          (if (and (stringp v) (not (s/blank-p v)))
+            (let* ((tr (s/trim v))
+                   (stripped (strip-plus-meta-loop tr 0 (len tr) 0 nil)))
+              (if (meta-safe-p stripped) stripped default))
+            default)))))
+
+  ;; Scans raw Go version string for \b(go\d+\.\d+(?:\.\d+)?)\b with backtracking on optional .patch.
+  (def- scan-go-ver-loop (raw i n default)
+    (cond
+      ((fx>= i n) default)
+      ((and (fx<= (fx+ i 5) n)
+            (string-eq-at raw i "go")
+            (or (fx= i 0) (not (word-byte-p (byte raw (fx- i 1))))))
+       (let* ((d1-start (fx+ i 2))
+              (d1-end (scan-digits raw d1-start n)))
+         (if (and (fx> d1-end d1-start)
+                  (fx< d1-end n)
+                  (fx= (byte raw d1-end) 46))
+           (let* ((d2-start (fx+ d1-end 1))
+                  (d2-end (scan-digits raw d2-start n)))
+             (if (fx> d2-end d2-start)
+               (let* ((d3-opt (if (and (fx< d2-end n) (fx= (byte raw d2-end) 46))
+                                (let* ((d3-start (fx+ d2-end 1))
+                                       (d3-end (scan-digits raw d3-start n)))
+                                  (if (fx> d3-end d3-start) d3-end nil))
+                                nil))
+                      (d3-ok (and (not (null d3-opt))
+                                  (or (fx= d3-opt n) (not (word-byte-p (byte raw d3-opt))))))
+                      (d2-ok (or (fx= d2-end n) (not (word-byte-p (byte raw d2-end))))))
+                 (cond
+                   (d3-ok (sub raw i d3-opt))
+                   (d2-ok (sub raw i d2-end))
+                   (t (scan-go-ver-loop raw (fx+ i 1) n default))))
+               (scan-go-ver-loop raw (fx+ i 1) n default)))
+           (scan-go-ver-loop raw (fx+ i 1) n default))))
+      (t (scan-go-ver-loop raw (fx+ i 1) n default))))
+
+  ;; Extracts short Go version string like "go1.27.3" from results.compile.go.go_version.
+  (def get-go-version-short (results default)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) "go")))
+      (if (not (mapp entry))
+        default
+        (let* ((v (jget-raw entry "go_version"))
+               (raw (cond ((stringp v) v) ((null v) "") (t (str v)))))
+          (scan-go-ver-loop raw 0 (len raw) default)))))
+
+  ;; Returns sanitized Erlang/OTP label from compile.erlang.ldd.
+  (def get-erlang-label (results default)
+    (get-compile-ldd results "erlang" default))
+
+  ;; Extracts short CPython major.minor string like "CPython 3.12" from compile.python.ldd.
+  (def get-py-short (results)
+    (let* ((raw (get-compile-ldd results "python" "CPython"))
+           (n (len raw)))
+      (if (not (s/starts-with raw "CPython"))
+        raw
+        (let ((ws-end (scan-ws raw 7 n)))
+          (if (fx<= ws-end 7)
+            raw
+            (let ((d1-end (scan-digits raw ws-end n)))
+              (if (and (fx> d1-end ws-end) (fx< d1-end n) (fx= (byte raw d1-end) 46))
+                (let* ((d2-start (fx+ d1-end 1))
+                       (d2-end (scan-digits raw d2-start n)))
+                  (if (fx> d2-end d2-start) (sub raw 0 d2-end) raw))
+                raw)))))))
+
+  ;; Scans raw Node.js version text for a major version token like "v24", returning default if absent.
+  (def- scan-node-major-loop (raw i n default)
+    (cond
+      ((fx>= i n) default)
+      ((and (or (fx= (byte raw i) 118) (fx= (byte raw i) 86))
+            (fx< (fx+ i 1) n)
+            (ascii-digit-p (byte raw (fx+ i 1)))
+            (or (fx= i 0) (not (word-byte-p (byte raw (fx- i 1))))))
+       (let ((dend (scan-digits raw (fx+ i 1) n)))
+         (if (fx> dend (fx+ i 1))
+           (cat "v" (sub raw (fx+ i 1) dend))
+           (scan-node-major-loop raw (fx+ i 1) n default))))
+      (t (scan-node-major-loop raw (fx+ i 1) n default))))
+
+  ;; Returns sanitized Node.js version string (e.g. "v24.19.0") from compile.node.version or compile.node.ldd.
+  (def get-node-version (results default)
+    (let ((entry (jget-raw (j/jget-map results "compile" (map)) "node")))
+      (if (not (mapp entry))
+        default
+        (let ((v (jget-raw entry "version")))
+          (if (and (stringp v) (not (s/blank-p v)))
+            (let ((tr (s/trim v)))
+              (if (meta-safe-p tr) tr default))
+            (let ((ldd (get-compile-ldd results "node" "")))
+              (if (and (s/starts-with ldd "Node.js ") (fx> (len ldd) 8))
+                (s/trim (sub ldd 8 (len ldd)))
+                default)))))))
+
+  ;; Extracts short Node.js major version token (e.g. "v24") from compile.node metadata, or default.
+  (def- get-node-major (results default)
+    (let ((ver (get-node-version results "")))
+      (if (fx= (len ver) 0)
+        default
+        (scan-node-major-loop ver 0 (len ver) default))))
+
+  ;; Returns compact Node.js label such as "Node.js (v24)" when major version is known, else "Node.js".
+  (def get-node-label (results)
+    (let ((maj (get-node-major results "")))
+      (if (and (fx> (len maj) 0) (fx<= (len maj) 6))
+        (cat "Node.js (" maj ")")
+        "Node.js")))
+
+  ;; Returns sanitized Node.js runtime label from compile.node.ldd, falling back to default.
+  (def get-node-ldd (results default)
+    (get-compile-ldd results "node" default))
+
+  ;; Compares lowercase ASCII target string against txt starting at offset pos.
+  (def- ci-eq-at-loop (txt pos target j nt)
+    (cond
+      ((fx>= j nt) t)
+      ((fx= (ascii-lower-byte (byte txt (fx+ pos j))) (byte target j))
+       (ci-eq-at-loop txt pos target (fx+ j 1) nt))
+      (t nil)))
+
+  ;; Tests whether txt[pos..pos+len(target)) matches lowercase ASCII target case-insensitively.
+  (def- ci-eq-at (txt pos target)
+    (let ((nt (len target)))
+      (and (fx<= (fx+ pos nt) (len txt))
+           (ci-eq-at-loop txt pos target 0 nt))))
+
+  ;; Formats dynamic/static ldd parenthetical tags cleanly for chart labels.
+  (def fmt-ldd-tag (results arm)
+    (let ((raw (get-compile-ldd results arm "")))
+      (if (fx= (len raw) 0)
+        ""
+        (let* ((tr (s/trim raw))
+               (n (len tr)))
+          (cond
+            ((ci-eq-at tr 0 "dynamic")
+             (let ((p1 (scan-ws tr 7 n)))
+               (if (and (fx< p1 n) (fx= (byte tr p1) 40))
+                 (let* ((d0 (fx+ p1 1))
+                        (d1 (scan-digits tr d0 n))
+                        (p2 (scan-ws tr d1 n)))
+                   (if (and (fx> d1 d0) (fx> p2 d1) (ci-eq-at tr p2 "lib"))
+                     (let* ((p3 (fx+ p2 3))
+                            (p4 (if (and (fx< p3 n) (fx= (ascii-lower-byte (byte tr p3)) 115))
+                                  (fx+ p3 1)
+                                  p3)))
+                       (if (and (fx= (fx+ p4 1) n) (fx= (byte tr p4) 41))
+                         (let ((cnt (string-to-number (sub tr d0 d1))))
+                           (cat "dynamic, " (str cnt) (if (= cnt 1) " lib" " libs")))
+                         tr))
+                     tr))
+                 tr)))
+            ((ci-eq-at tr 0 "static")
+             (let ((p1 (scan-ws tr 6 n)))
+               (if (and (fx< p1 n) (fx= (byte tr p1) 40))
+                 (let ((rp (bytes-find-byte tr (fx+ p1 1) 41)))
+                   (if (and (fx> rp (fx+ p1 1)) (fx= (fx+ rp 1) n))
+                     (cat "static, " (sub tr (fx+ p1 1) rp))
+                     tr))
+                 tr)))
+            (t tr))))))
+
+  ;; Reads a non-negative integer code metric for lang with an optional fallback field name.
+  (def get-code-int (results lang primary fallback)
+    (let ((entry (jget-raw (j/jget-map results "code" (map)) lang)))
+      (if (not (mapp entry))
+        nil
+        (let ((v (valid-nonneg-int (jget-raw entry primary))))
+          (cond
+            ((not (null v)) v)
+            ((not (null fallback)) (valid-nonneg-int (jget-raw entry fallback)))
+            (t nil))))))
+
+  ;; Returns steady-state median runtime in ms for workload and arm, or nil.
+  (def get-workload-ms (results workload arm)
+    (let* ((ws (j/jget-map results "workloads" (map)))
+           (w (j/jget-map ws workload (map)))
+           (entry (jget-raw w arm)))
+      (if (mapp entry) (valid-nonneg-float (jget-raw entry "med_ms")) nil)))
+
+  ;; Searches candidate arm keys in priority order for a non-empty workload stdout string.
+  (def- find-workload-out-loop (w arms)
+    (if (null arms)
+      ""
+      (let ((entry (jget-raw w (car arms))))
+        (if (mapp entry)
+          (let ((o (jget-raw entry "out")))
+            (cond
+              ((and (stringp o) (fx> (len o) 0)) o)
+              ((and (not (null o)) (not (j/json-null-p o)) (not (j/json-false-p o)) (not (equal o "")))
+               (str o))
+              (t (find-workload-out-loop w (cdr arms)))))
+          (find-workload-out-loop w (cdr arms))))))
+
+  ;; Returns the verified stdout line for a benchmark workload across preferred arms.
+  (def get-workload-out (results workload)
+    (let* ((ws (j/jget-map results "workloads" (map)))
+           (w (j/jget-map ws workload (map))))
+      (find-workload-out-loop w (list "alien_o2" "alien_pure" "c_o2" "go" "rust_o" "node" "erlang" "python"))))
+
+  ;; Sums all present non-negative integer hazard counters across static verification keys.
+  (def- sum-hazard-keys (entry keys found total)
+    (if (null keys)
+      (if found total nil)
+      (let ((k (car keys)))
+        (if (has entry k)
+          (let ((v (valid-nonneg-int (get entry k))))
+            (if (not (null v))
+              (sum-hazard-keys entry (cdr keys) t (+ total v))
+              (sum-hazard-keys entry (cdr keys) found total)))
+          (sum-hazard-keys entry (cdr keys) found total)))))
+
+  ;; Computes total static verification hazard count for one language surface entry, or nil.
+  (def compute-static-hazards (surface-entry)
+    (if (not (mapp surface-entry))
+      nil
+      (sum-hazard-keys surface-entry
+        (list "mutable_globals"
+              "mutating_assign_sites"
+              "mut_bindings"
+              "raw_ptr_derefs"
+              "manual_alloc_free"
+              "unsafe_blocks"
+              "refcell_interior_mut"
+              "ffi_sites"
+              "int64_overflow_ub_sites"
+              "dynamic_exec_eval_sites")
+        nil 0)))
+
+  ;; Advances across digits and dots [0-9.] in txt[i..n).
+  (def- scan-ver-digits (txt i n)
+    (if (and (fx< i n) (let ((b (byte txt i))) (or (ascii-digit-p b) (fx= b 46))))
+      (scan-ver-digits txt (fx+ i 1) n)
+      i))
+
+  ;; Scans lean_version string for "version <digits-and-dots>" and returns "Lean <ver>" or "Lean 4".
+  (def- scan-lean-ver-loop (raw pos n)
+    (let ((hit (string-find raw "version" pos)))
+      (if (fx< hit 0)
+        "Lean 4"
+        (let ((ws-start (fx+ hit 7))
+              (ws-end (scan-ws raw (fx+ hit 7) n)))
+          (if (fx> ws-end ws-start)
+            (let ((vend (scan-ver-digits raw ws-end n)))
+              (if (fx> vend ws-end)
+                (cat "Lean " (sub raw ws-end vend))
+                (scan-lean-ver-loop raw (fx+ hit 1) n)))
+            (scan-lean-ver-loop raw (fx+ hit 1) n))))))
+
+  ;; Extracts short Lean version label like "Lean 4.36.0" from lean4_formal_verification.
+  (def extract-lean-ver-short (lean)
+    (let* ((v (jget-raw lean "lean_version"))
+           (raw (cond ((stringp v) v) ((null v) "Lean 4") (t (str v)))))
+      (scan-lean-ver-loop raw 0 (len raw))))
+
+  ;; Checks whether word occurs in txt delimited by ASCII regex word boundaries (\b).
+  (def- contains-whole-word-loop (txt word nw n pos)
+    (let ((hit (string-find txt word pos)))
+      (if (fx< hit 0)
+        nil
+        (let ((end (fx+ hit nw)))
+          (if (and (or (fx= hit 0) (not (word-byte-p (byte txt (fx- hit 1)))))
+                   (or (fx= end n) (not (word-byte-p (byte txt end)))))
+            t
+            (contains-whole-word-loop txt word nw n (fx+ hit 1)))))))
+
+  ;; Returns t iff exact whole-word token word appears anywhere in txt.
+  (def contains-whole-word (txt word)
+    (contains-whole-word-loop txt word (len word) (len txt) 0))
+
+  ;; ===========================================================================
+  ;; Short Decimal Formatting Aliases & Line Accumulator Helper
+  ;; ===========================================================================
+
+  ;; Formats f64 with 0 decimals and no commas (matching Python f"{x:.0f}").
+  (def fmt0 (x)
+    (fmt-f64-dec x 0 nil))
+
+  ;; Formats f64 with 1 decimal and no commas (matching Python f"{x:.1f}").
+  (def fmt1 (x)
+    (fmt-f64-dec x 1 nil))
+
+  ;; Formats f64 with 2 decimals and no commas (matching Python f"{x:.2f}").
+  (def fmt2 (x)
+    (fmt-f64-dec x 2 nil))
+
+  ;; Formats f64 with 1 decimal and commas (matching Python f"{x:,.1f}").
+  (def fmt1c (x)
+    (fmt-f64-dec x 1 t))
+
+  ;; Formats f64 with 2 decimals and commas (matching Python f"{x:,.2f}").
+  (def fmt2c (x)
+    (fmt-f64-dec x 2 t))
+
+  ;; Appends lines in order onto a reversed line accumulator.
+  (def push-lines (xs acc)
+    (if (null xs)
+      acc
+      (push-lines (cdr xs) (cons (car xs) acc))))
+
+  ;; ===========================================================================
+  ;; Concurrency Benchmark JSON Accessors & Metric Formatters
+  ;; ===========================================================================
+
+  ;; Returns the trimmed string v when it passes meta-safe-p, or default for non-strings, blanks, and unsafe text.
+  (def conc-safe-str (v default)
+    (if (stringp v)
+      (let ((tr (s/trim v)))
+        (if (meta-safe-p tr) tr default))
+      default))
+
+  ;; Reads a trimmed safe (meta-safe-p) metadata string from conc.meta, or returns default.
+  (def get-conc-meta-str (conc key default)
+    (let ((meta (j/jget-map conc "meta" (map))))
+      (conc-safe-str (jget-raw meta key) default)))
+
+  ;; Reads a short safe (meta-safe-p) language version string from conc.meta.versions, or returns default.
+  (def get-conc-ver (conc key default)
+    (let* ((meta (j/jget-map conc "meta" (map)))
+           (vers (j/jget-map meta "versions" (map))))
+      (conc-safe-str (jget-raw vers key) default)))
+
+  ;; Reads a positive integer workload parameter from conc.workloads.<wkey>.params, or default.
+  (def get-conc-param-int (conc wkey pkey default)
+    (let* ((ws (j/jget-map conc "workloads" (map)))
+           (w (j/jget-map ws wkey (map)))
+           (params (j/jget-map w "params" (map)))
+           (v (valid-nonneg-int (jget-raw params pkey))))
+      (if (pos-int-p v) v default)))
+
+  ;; Returns the result map for language lkey inside conc.workloads.<wkey>.results, or an empty map.
+  (def get-conc-result (conc wkey lkey)
+    (let* ((ws (j/jget-map conc "workloads" (map)))
+           (w (j/jget-map ws wkey (map)))
+           (res (j/jget-map w "results" (map))))
+      (j/jget-map res lkey (map))))
+
+  ;; Reads a strictly positive finite float metric from a concurrency workload result, or nil.
+  (def get-conc-float (conc wkey lkey fkey)
+    (valid-pos-float (jget-raw (get-conc-result conc wkey lkey) fkey)))
+
+  ;; Reads a non-negative integer metric from a concurrency workload result, or nil.
+  (def get-conc-nonneg-int (conc wkey lkey fkey)
+    (valid-nonneg-int (jget-raw (get-conc-result conc wkey lkey) fkey)))
+
+  ;; Tests whether every listed language result of workload wkey reports exactly its expected checksum (OS-limited fanout rows use os-chk).
+  (def- conc-wl-checksums-ok-p (conc wkey langs exp-chk os-chk)
+    (if (null langs)
+      t
+      (let* ((res (get-conc-result conc wkey (car langs)))
+             (want (if (eq (jget-bool-tri res "os_thread_limit") 'true) os-chk exp-chk))
+             (got (valid-nonneg-int (jget-raw res "checksum"))))
+        (if (and (pos-int-p want) (not (null got)) (= got want))
+          (conc-wl-checksums-ok-p conc wkey (cdr langs) exp-chk os-chk)
+          nil))))
+
+  ;; Tests whether language lkey appears in any listed workload results map.
+  (def- conc-has-lang-any-p (conc wkeys lkey)
+    (cond
+      ((null wkeys) nil)
+      ((> (map-len (get-conc-result conc (car wkeys) lkey)) 0) t)
+      (t (conc-has-lang-any-p conc (cdr wkeys) lkey))))
+
+  ;; Returns the verified language count (6 when node is present and verified, 5 when node is absent, or 0 if unverified).
+  (def conc-checksums-verified-count (conc)
+    (let* ((meta (j/jget-map conc "meta" (map)))
+           (wkeys (list "pingpong" "ring" "fanout" "churn" "http_ka"))
+           (has-node (conc-has-lang-any-p conc wkeys "node"))
+           (langs (if has-node
+                    (list "alien" "go" "erl" "node" "c" "rust")
+                    (list "alien" "go" "erl" "c" "rust"))))
+      (if (and (eq (jget-bool-tri meta "checksum_parity_verified") 'true)
+               (conc-wl-checksums-ok-p conc "pingpong" langs (get-conc-param-int conc "pingpong" "expected_checksum" 0) 0)
+               (conc-wl-checksums-ok-p conc "ring" langs (get-conc-param-int conc "ring" "expected_checksum" 0) 0)
+               (conc-wl-checksums-ok-p conc "fanout" langs
+                 (get-conc-param-int conc "fanout" "expected_green_checksum" 0)
+                 (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
+               (conc-wl-checksums-ok-p conc "churn" langs (get-conc-param-int conc "churn" "expected_checksum" 0) 0)
+               (conc-wl-checksums-ok-p conc "http_ka" langs (get-conc-param-int conc "http_ka" "expected_checksum" 0) 0)
+               ;; http_ka_varied (a unique X-Request-Id per request) is absent from older results files.
+               (or (not (conc-has-lang-any-p conc (list "http_ka_varied") "alien"))
+                   (conc-wl-checksums-ok-p conc "http_ka_varied" langs
+                     (get-conc-param-int conc "http_ka_varied" "expected_checksum" 0) 0)))
+        (if has-node 6 5)
+        0)))
+
+  ;; Tests whether the checksum-parity claim holds across all present languages (5 or 6).
+  (def conc-checksums-verified-p (conc)
+    (> (conc-checksums-verified-count conc) 0))
+
+  ;; Formats an extreme positive float in compact scientific notation, renormalizing a mantissa that rounds to 10.0 (9.96e9 -> "1.0e10").
+  (def conc-fmt-sci (v unit)
+    (let* ((e (f64-floor-log10 v))
+           (ms (fmt1 (f64/ v (f64-pow10 e))))
+           (num (if (equal ms "10.0") (cat "1.0e" (str (+ e 1))) (cat ms "e" (str e)))))
+      (cond
+        ((or (fx= (len unit) 0) (equal unit "x")) (cat num unit))
+        (t (cat num " " unit)))))
+
+  ;; Formats a nanosecond latency (1 decimal, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
+  (def conc-fmt-ns (v)
+    (cond
+      ((null v) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "ns"))
+      ((f64-ge (round-even-f64 v 1) 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
+      (t (cat (fmt1 v) " ns"))))
+
+  ;; Formats a microsecond latency (2 decimals, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
+  (def conc-fmt-us (v)
+    (cond
+      ((null v) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "us"))
+      ((f64-ge (round-even-f64 v 2) 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
+      (t (cat (fmt2 v) " us"))))
+
+  ;; Formats HTTP throughput as req/s, k req/s, M req/s, or scientific, promoting a tier whenever rounding would print 1000 of it.
+  (def conc-fmt-rps (v)
+    (cond
+      ((null v) "n/a")
+      ((f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0) (conc-fmt-sci v "req/s"))
+      ((f64-ge (round-even-f64 (f64/ v 1000.0) 1) 1000.0) (cat (fmt1 (f64/ v 1000000.0)) "M req/s"))
+      ((f64-ge (round-even-f64 v 0) 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
+      (t (cat (fmt0 v) " req/s"))))
+
+  ;; Tests whether num/den is a finite ratio at least 1.0051 (displaying >= 1.01x).
+  (def conc-beats-p (num den)
+    (if (and (pos-f64-p num) (pos-f64-p den))
+      (let ((r (f64/ num den)))
+        (and (f64-finite-p r) (f64-ge r 1.0051) (f64< r 1.0e9)))
+      nil))
+
+  ;; Returns the minimum strictly positive float across xs, or nil when none exist.
+  (def conc-min-pos (xs)
+    (list-min-f64 (lfilter-map (lambda (v) (if (pos-f64-p v) v nil)) xs)))
+
+  ;; Returns the maximum strictly positive float across xs, or nil when none exist.
+  (def conc-max-pos (xs)
+    (list-max-f64 (lfilter-map (lambda (v) (if (pos-f64-p v) v nil)) xs)))
+
+  ;; Tests whether optional float v matches target best within tiny rounding tolerance.
+  (def conc-near-p (v best)
+    (and (pos-f64-p v) (pos-f64-p best)
+         (f64-le (f64-abs (f64- v best)) (f64-max 1.0e-9 (f64* best 1.0e-9)))))
+
+  ;; ===========================================================================
+  ;; Alien-ML Benchmark JSON Accessors & Metric Formatters
+  ;; ===========================================================================
+
+  ;; Reads a trimmed safe (meta-safe-p) metadata string from ml.meta, or returns default.
+  (def get-ml-meta-str (ml key default)
+    (let ((meta (j/jget-map ml "meta" (map))))
+      (conc-safe-str (jget-raw meta key) default)))
+
+  ;; Reads a positive integer metadata field from ml.meta, or returns nil when absent or non-positive.
+  (def get-ml-meta-int-opt (ml key)
+    (let* ((meta (j/jget-map ml "meta" (map)))
+           (v (valid-nonneg-int (jget-raw meta key))))
+      (if (pos-int-p v) v nil)))
+
+  ;; Returns the workload map for framework fw and workload wkey under ml.training, or an empty map.
+  (def- get-ml-train-wl (ml fw wkey)
+    (let* ((tr (j/jget-map ml "training" (map)))
+           (fm (j/jget-map tr fw (map)))
+           (ws (j/jget-map fm "workloads" (map))))
+      (j/jget-map ws wkey (map))))
+
+  ;; Reads a strictly positive finite float from ml.training.<fw>.workloads.<wkey>.<fkey>, or nil.
+  (def get-ml-train-f64 (ml fw wkey fkey)
+    (valid-pos-float (jget-raw (get-ml-train-wl ml fw wkey) fkey)))
+
+  ;; Reads a non-negative integer from ml.training.<fw>.workloads.<wkey>.<fkey>, or nil.
+  (def get-ml-train-int (ml fw wkey fkey)
+    (valid-nonneg-int (jget-raw (get-ml-train-wl ml fw wkey) fkey)))
+
+  ;; Converts a positive integer byte count to MiB (f64), or returns nil for non-positive or absent counts.
+  (def bytes-to-mib (b)
+    (if (pos-int-p b)
+      (let ((fv (f64/ (int->finite-f64 b) 1048576.0)))
+        (if (and (f64-finite-p fv) (f64> fv 0.0)) fv nil))
+      nil))
+
+  ;; Returns the quantized inference mode map ml.inference.modes.<mkey>, or an empty map.
+  (def get-ml-inf-mode (ml mkey)
+    (let* ((inf (j/jget-map ml "inference" (map)))
+           (modes (j/jget-map inf "modes" (map))))
+      (j/jget-map modes mkey (map))))
+
+  ;; Reads a strictly positive float from ml.inference.<subkey>.<fkey>, or nil.
+  (def get-ml-inf-f64 (ml subkey fkey)
+    (let* ((inf (j/jget-map ml "inference" (map)))
+           (subm (j/jget-map inf subkey (map))))
+      (valid-pos-float (jget-raw subm fkey))))
+
+  ;; Reads a non-negative integer from ml.inference.<subkey>.<fkey>, or nil.
+  (def get-ml-inf-int (ml subkey fkey)
+    (let* ((inf (j/jget-map ml "inference" (map)))
+           (subm (j/jget-map inf subkey (map))))
+      (valid-nonneg-int (jget-raw subm fkey))))
+
+  ;; Reads the positive per-mode trial count ml.inference.model.n_trials, or returns nil when absent.
+  (def get-ml-inf-trials (ml)
+    (let ((v (get-ml-inf-int ml "model" "n_trials")))
+      (if (pos-int-p v) v nil)))
+
+  ;; Checks that every Alien training workload present in ws explicitly reports active_handles == 0.
+  (def- ml-wl-handles-zero-loop (ws keys)
+    (if (null keys)
+      t
+      (let* ((wl (jget-raw ws (car keys)))
+             (h (if (mapp wl) (valid-nonneg-int (jget-raw wl "active_handles")) nil)))
+        (if (and (not (null h)) (= h 0))
+          (ml-wl-handles-zero-loop ws (cdr keys))
+          nil))))
+
+  ;; Tests whether every Alien active_handles field (training, all training workloads, and inference) is explicitly 0.
+  (def ml-zero-leaks-p (ml)
+    (let* ((tr (j/jget-map ml "training" (map)))
+           (al (j/jget-map tr "alien" (map)))
+           (ws (j/jget-map al "workloads" (map)))
+           (inf (j/jget-map ml "inference" (map)))
+           (h-tr (valid-nonneg-int (jget-raw al "active_handles")))
+           (h-inf (valid-nonneg-int (jget-raw inf "active_handles"))))
+      (and (not (null h-tr)) (= h-tr 0)
+           (not (null h-inf)) (= h-inf 0)
+           (ml-wl-handles-zero-loop ws (map-keys ws)))))
+
+  ;; Tests whether speculative decoding exact parity is explicitly verified true in ml.inference.
+  (def ml-exact-parity-p (ml)
+    (let* ((inf (j/jget-map ml "inference" (map)))
+           (spec (j/jget-map inf "speculative_decode" (map))))
+      (eq (jget-bool-tri spec "exact_parity") 'true)))
+
+  ;; Formats an ML latency value in milliseconds without the trailing unit suffix.
+  (def ml-fmt-ms-num (v)
+    (cond
+      ((null v) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (s/trim (conc-fmt-sci v "")))
+      ((f64-ge (round-even-f64 v 1) 1000.0) (fmt-f64-dec v 0 t))
+      ((f64-ge (round-even-f64 v 2) 10.0) (fmt1 v))
+      ((f64-ge (round-even-f64 v 3) 1.0) (fmt2 v))
+      (t (fmt-f64-dec v 3 nil))))
+
+  ;; Formats an ML latency in ms with automatic precision tiers and rounding-boundary promotion.
+  (def ml-fmt-ms (v)
+    (if (null v) "n/a" (cat (ml-fmt-ms-num v) " ms")))
+
+  ;; Formats an ML memory value in binary MiB with boundary-safe precision tiers.
+  (def ml-fmt-mib (v)
+    (cond
+      ((null v) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "MiB"))
+      ((f64-ge (round-even-f64 v 1) 1000.0) (cat (fmt-f64-dec v 0 t) " MiB"))
+      ((f64-ge (round-even-f64 v 2) 10.0) (cat (fmt1 v) " MiB"))
+      (t (cat (fmt2 v) " MiB"))))
+
+  ;; Formats a positive integer byte count in binary KiB (or B below 1 KiB, MiB at >= 100 MiB).
+  (def ml-fmt-kib (b)
+    (cond
+      ((not (pos-int-p b)) "n/a")
+      ((< b 1024) (cat (s/fmt-commas b) " B"))
+      ((>= b 104857600) (ml-fmt-mib (bytes-to-mib b)))
+      (t (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1024.0) 0 t) " KiB"))))
+
+  ;; Formats an ML multiplier ratio cleanly as comma-grouped integer >= 10x or 1-decimal below 10x.
+  (def ml-fmt-x (r)
+    (cond
+      ((or (null r) (not (f64-finite-p r)) (not (f64> r 0.0))) "n/a")
+      ((f64-ge (round-even-f64 r 0) 1.0e9) (conc-fmt-sci r "x"))
+      ((f64-ge (round-even-f64 r 1) 10.0) (cat (fmt-f64-dec r 0 t) "x"))
+      (t (cat (fmt1 r) "x"))))
+
+  ;; Formats an ML speedup ratio as comma-grouped integer >= 10x or 2-decimal below 10x.
+  (def ml-fmt-x2 (r)
+    (cond
+      ((or (null r) (not (f64-finite-p r)) (not (f64> r 0.0))) "n/a")
+      ((f64-ge (round-even-f64 r 0) 1.0e9) (conc-fmt-sci r "x"))
+      ((f64-ge (round-even-f64 r 2) 10.0) (cat (fmt-f64-dec r 0 t) "x"))
+      (t (cat (fmt2 r) "x"))))
+
+  ;; Formats an ML decode throughput value in tok/s with scientific fallback for extreme values.
+  (def ml-fmt-tps (v)
+    (cond
+      ((not (pos-f64-p v)) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "tok/s"))
+      (t (cat (fmt-f64-dec v 0 t) " tok/s"))))
+
+  ;; Maps a list of winning (target . baseline) pairs to their baseline/target speedup ratios.
+  (def ml-pairs-ratios (pairs)
+    (lmap (lambda (pr) (f64/ (cdr pr) (car pr))) pairs))
+
+  ;; Finds the pair with the extreme baseline/target ratio in a non-empty list according to cmp-fn.
+  (def- ml-best-ratio-pair-loop (pairs cmp-fn best best-r)
+    (if (null pairs)
+      best
+      (let* ((pr (car pairs))
+             (r (f64/ (cdr pr) (car pr))))
+        (if (funcall cmp-fn r best-r)
+          (ml-best-ratio-pair-loop (cdr pairs) cmp-fn pr r)
+          (ml-best-ratio-pair-loop (cdr pairs) cmp-fn best best-r)))))
+
+  ;; Formats the round-half-to-even percentage reduction range across winning pairs using fmt-pct-better.
+  (def ml-fmt-pct-range (win-pairs)
+    (if (null win-pairs)
+      ""
+      (let* ((p0 (car win-pairs))
+             (r0 (f64/ (cdr p0) (car p0)))
+             (lo-pr (ml-best-ratio-pair-loop (cdr win-pairs) f64< p0 r0))
+             (hi-pr (ml-best-ratio-pair-loop (cdr win-pairs) f64> p0 r0))
+             (lo-p (fmt-pct-better (car lo-pr) (cdr lo-pr)))
+             (hi-p (fmt-pct-better (car hi-pr) (cdr hi-pr))))
+        (cond
+          ((null lo-p) "")
+          ((or (null hi-p) (equal lo-p hi-p)) lo-p)
+          ((s/starts-with hi-p ">") (cat lo-p " to " hi-p))
+          (t (cat lo-p (u-ndash) hi-p))))))
+
+  ;; Formats a compact multiplier range like "77x-2,228x" or single "77x" from non-empty ratio list rs.
+  (def ml-fmt-ratio-range (rs)
+    (let ((lo (ml-fmt-x (list-min-f64 rs)))
+          (hi (ml-fmt-x (list-max-f64 rs))))
+      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+
+  ;; Formats a 2-decimal multiplier range like "1.17x-3.50x" or single "1.17x" from non-empty ratio list rs.
+  (def ml-fmt-ratio-range-2 (rs)
+    (let ((lo (ml-fmt-x2 (list-min-f64 rs)))
+          (hi (ml-fmt-x2 (list-max-f64 rs))))
+      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+
+  ;; Tallies Panel 2 compile pairs into #(total wins losses ties win-pairs) using conc-beats-p.
+  (def ml-p2-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((conc-beats-p pt al)
+             (ml-p2-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((conc-beats-p al pt)
+             (ml-p2-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (ml-p2-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (ml-p2-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+)

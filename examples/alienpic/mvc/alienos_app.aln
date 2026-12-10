@@ -1,0 +1,168 @@
+;;; examples/alienpic/mvc/alienos_app.aln -- Universal AlienPic on AlienOS (2-Domain Capability Isolation)
+;;; Shares alienpic_schema.aln and alienpic_store.aln (AlienDB) verbatim inside two disjoint os-run
+;;; domains via mvc.os: untrusted `app` (rights=3 R|W on /app, send-only TxCap to compositor) and
+;;; separate `compositor` (recv-only RxCap, zero VFS caps).
+;;; Persists AlienDB snapshot + (last-frame-seq, hit-bindings) via FileCap CAS (<= 65,536 B), moves
+;;; renderable CompactDisplayFrame (<= 48 cmds, <= 3,900 B) via zero-copy os-send-move, paints RGBA
+;;; in compositor, and executes a real (frame-seq, hit-idx) click round-trip to like Photo #1!
+
+(import result :as res)
+(import json :as json)
+(import db.types :as dbt)
+(import db.store :as st)
+(import os :as os)
+(import raster :as raster)
+(import browser.limits :as blim)
+(import browser.paint :as paint)
+(import mvc.core :as core)
+(import mvc.display :as disp)
+(import mvc.os :as mvcos)
+(import alienpic_schema :as aps)
+(import alienpic_store :as apdb)
+
+(def- STATE-FILE () -> str "alienpic_state.json")
+
+;; Encode hit-bindings vector as compact JSON array of handler IDs (app-owned bindings persisted in /app).
+(def- enc-bindings-loop ((hbs (vec disp/DisplayHitBinding)) (i i64) (first bool) (sb !strbuf)) -> str
+  (if (fx>= i (len hbs))
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* ((hb (at hbs i))
+           ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+      (enc-bindings-loop hbs (fx+ i 1) nil (strbuf-push-str! s1 (str (disp/displayhitbinding-handler-id hb)))))))
+
+;; Wrap AlienDB snapshot + app-owned (frame_seq, bindings) into one <= 65,536 B FileCap JSON document.
+(def- pack-app-state ((snap st/DbSnap) (frame-seq i64) (hbs (vec disp/DisplayHitBinding))) -> str
+  (let ((db-j (apdb/ap-export-snapshot-json snap 1 frame-seq))
+        (hb-j (enc-bindings-loop hbs 0 t (strbuf-push-byte! (strbuf-new 64) 91))))
+    (cat "{\"frame_seq\":" (str frame-seq) ",\"bindings\":" hb-j ",\"db\":" db-j "}")))
+
+(struct OsAppState
+  (snap st/DbSnap)
+  (frame-seq i64)
+  (bindings (vec i64)))
+
+(def- parse-i64-vec-loop ((xs (vec any)) (i i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i (len xs))
+    (apply vec (reverse acc))
+    (let* ((v (at xs i))
+           (n (if (fixnump v) (or (core/parse-i64-strict (str v)) 0) 0)))
+      (parse-i64-vec-loop xs (fx+ i 1) (cons n acc)))))
+
+;; Parse app-owned persisted state JSON -> OsAppState.
+(def- unpack-app-state ((raw str)) -> (res/Result OsAppState str)
+  (let ((pr (json/parse-unique raw)))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (res/Err "alienos_app: corrupt state JSON")
+      (let* ((obj (cdr pr))
+             (fv (if (has obj "frame_seq") (get obj "frame_seq") 0))
+             (fseq (if (fixnump fv) (or (core/parse-i64-strict (str fv)) 0) 0))
+             (bs-raw (if (and (has obj "bindings") (vecp (get obj "bindings"))) (get obj "bindings") (vec)))
+             (bs (parse-i64-vec-loop bs-raw 0 nil))
+             (db-obj (if (has obj "db") (get obj "db") nil)))
+        (if (not (mapp db-obj))
+          (res/Err "alienos_app: missing db snapshot")
+          (match (apdb/ap-import-snapshot-json "alienos-ap" (json/stringify db-obj))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tup) (res/Ok (make-osappstate (at tup 0) fseq bs)))))))))
+
+;; Apply verified click (frame-seq, hit-idx) against app's own persisted bindings (rejecting stale frames!).
+(def- apply-os-click ((snap st/DbSnap) (last-seq i64) (bindings (vec i64)) (args (list str))) -> st/DbSnap
+  (if (or (null args) (not (equal (car args) "click")) (fx< (len args) 3))
+    snap
+    (let ((cseq (core/parse-i64-strict (nth 1 args)))
+          (hidx (core/parse-i64-strict (nth 2 args))))
+      (if (or (null cseq) (null hidx) (not (fx= cseq last-seq))
+              (fx< hidx 0) (fx>= hidx (len bindings)))
+        snap
+        (let ((hid (at bindings hidx)))
+          (if (and (fx>= hid 1001) (fx<= hid 1024))
+            (let* ((pid (fx- hid 1000))
+                   (eng (st/make-dbengine snap nil 0 (map) 1 nil 100000)))
+              (match (st/db-exec-txn eng
+                       (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn apdb/ApMutOut) dbt/DbErr)
+                         (match (apdb/ap-mutate-like tx 1 'member pid t 0 "" (fx+ last-seq 1) 1 1700000400)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok m) (res/Ok (cons (apdb/apmutout-tx m) m))))))
+                ((res/Ok tup) (st/dbengine-snap (at tup 0)))
+                ((res/Err _) snap)))
+            snap))))))
+
+;; Pure untrusted AlienOS app entrypoint (--caps none, injected DirCap + send-only TxCap to compositor).
+(def- alienpic-os-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((dir (os/os-bag-dir ctx "root")) (tx (os/os-bag-tx ctx "tx")))
+    (if (or (null dir) (null tx))
+      (os/os-exit 1 "missing grants")
+      (mvcos/os-mvc-load-state dir (STATE-FILE)
+        (lambda ((ld os/OsRes)) -> os/OsProg
+          (let* ((loaded
+                   (if (os/osres-ok ld)
+                     (unpack-app-state (str (os/osres-val ld)))
+                     (match (apdb/ap-init-snap "alienos-ap")
+                       ((res/Ok s0) (res/Ok (make-osappstate s0 0 (vec))))
+                       ((res/Err e) (res/Err (dbt/db-err-msg e)))))))
+            (match loaded
+              ((res/Err e) (os/os-exit 1 e))
+              ((res/Ok st-val)
+               (let* ((snap0 (osappstate-snap st-val))
+                      (last-seq (osappstate-frame-seq st-val))
+                      (binds0 (osappstate-bindings st-val))
+                      (snap1 (apply-os-click snap0 last-seq binds0 (os/appctx-args ctx)))
+                      (next-seq (fx+ last-seq 1))
+                      (photos (apdb/ap-list-photos snap1 0 3))
+                      (ph1 (apdb/ap-get-photo snap1 1))
+                      (likes1 (if (null ph1) 0 (aps/photo-likes-count ph1)))
+                      ;; Viewport-windowed 3-card feed fits comfortably inside <= 48 cmds & <= 3,900 B!
+                      (vnode (aps/ap-feed-view photos 3 t (cat "AlienPic OS | #1 Likes:" (str likes1))))
+                      (lctx (disp/mvc-display-ui-layout-ctx nil nil (res/None)))
+                      (dfr (disp/mvc-display-build vnode 360 480 255 next-seq "app" 1 lctx "none"
+                             (blim/browser-default-limits))))
+                 (match dfr
+                   ((res/Err e) (os/os-exit 1 e))
+                   ((res/Ok df)
+                    (let ((packed (pack-app-state snap1 next-seq (disp/displayframe-hit-bindings df))))
+                      (mvcos/os-mvc-save-state dir (STATE-FILE) packed
+                        (lambda ((sv os/OsRes)) -> os/OsProg
+                          (if (not (os/osres-ok sv))
+                            (os/os-exit 1 (os/osres-err sv))
+                            (mvcos/os-mvc-submit-frame tx df
+                              (lambda ((sm os/OsRes)) -> os/OsProg
+                                (if (not (os/osres-ok sm))
+                                  (os/os-exit 1 (os/osres-err sm))
+                                  (os/os-exit 0 (cat "LIKES1=" (str likes1)))))))))))))))))))))
+
+(def- find-compositor-hit-y ((vf paint/ValidatedFrame) (y i64) (h i64)) -> i64
+  (if (fx>= y h)
+    -1
+    (let ((hit (paint/compositor-hit-test vf (fx* 30 16) (fx* y 16))))
+      (if (and (not (null hit)) (fx= (paint/hitentry-target-idx hit) 0))
+        y
+        (find-compositor-hit-y vf (fx+ y 8) h)))))
+
+(def main () -> i64 !io
+  (let ((iso (mvcos/os-mvc-verify-isolation)))
+    (if (not (mvcos/osisoproof-all-ok iso))
+      (progn (print-err "alienos_app: isolation proof failed") 1)
+      (match (mvcos/os-mvc-boot (map))
+        ((res/Err e) (progn (print-err e) 2))
+        ((res/Ok s0)
+         (let* ((spec (os/make-appspec "alienpic-os" "Universal AlienPic on AlienOS" '("app") alienpic-os-main))
+                (lim (blim/browser-default-limits))
+                ;; Turn 1: boot, seed AlienDB in /app/alienpic_state.json, render & paint in compositor!
+                (t1 (mvcos/os-mvc-step s0 spec -1 -1 nil lim 640 640 nil)))
+           (if (not (mvcos/osstepout-ok t1))
+             (progn (print-err (cat "turn1 failed: " (mvcos/osstepout-err t1))) 3)
+             (let* ((s1 (mvcos/osstepout-session t1))
+                    (vf1 (mvcos/osmvc-session-validated s1))
+                    (hit-y (if (null vf1) -1 (find-compositor-hit-y vf1 0 480)))
+                    ;; Turn 2: click Like button #0 on compositor frame -> (frame-seq=1, hit-idx=0) -> Like Photo #1!
+                    (t2 (mvcos/os-mvc-step s1 spec 30 hit-y nil lim 640 640 nil)))
+               (if (not (mvcos/osstepout-ok t2))
+                 (progn (print-err (cat "turn2 failed: " (mvcos/osstepout-err t2))) 4)
+                 (let* ((ar1 (mvcos/osstepout-app-run t1))
+                        (ar2 (mvcos/osstepout-app-run t2))
+                        (m1 (if (null ar1) "" (os/runout-msg ar1)))
+                        (m2 (if (null ar2) "" (os/runout-msg ar2)))
+                        (cv2 (mvcos/osmvc-session-canvas (mvcos/osstepout-session t2))))
+                   (if (and (equal m1 "LIKES1=10") (equal m2 "LIKES1=11") (not (null cv2)))
+                     (progn (print "[PASS] alienpic/mvc/alienos_app: 2-domain isolation, FileCap AlienDB CAS, IPC frame paint & click (Likes 10->11)") 0)
+                     (progn (print-err (cat "unexpected messages: m1=" m1 " m2=" m2)) 5))))))))))))

@@ -1,0 +1,267 @@
+;;; Numerical pins from Python math, NumPy, and SciPy, plus optimizer and rejection tests.
+(import result :as res)
+(import stats :as s)
+(import optim :as o)
+(import stats_num :as n)
+
+;; Unwraps a checked result or reports the API failure that broke a fixture.
+(def (unwrap a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Reports the failed reference point and rejects NaN even when comparison would be unordered.
+(def- check ((name str) (x f64) (ref f64) (eps f64)) -> bool
+  (if (or (f64< (n/abs (f64- x ref)) eps) (f64= x ref)) t
+    (error (cat name ": expected " (str ref) ", got " (str x)))))
+
+;; Checks the ordinary absolute error budget for distribution and statistical fixtures.
+(def- close ((name str) (r (res/Result f64 str)) (x f64)) -> bool
+  (check name (unwrap r) x 1e-10))
+
+;; Pins tail probabilities as well as central CDFs and inverse CDFs.
+(def- distributions () -> bool
+  (and (close "erf" (s/erf 1.234) 0.9190394169576684)
+       (check "erfc tail" (unwrap (s/erfc 8.1)) 2.2163085720657543e-30 1e-42)
+       (close "lgamma reflection" (s/lgamma -17.7) -34.16585732966042)
+       (close "incomplete beta" (s/beta-inc 2.1 4.1 0.219) 0.2866918954241793)
+       (close "incomplete gamma" (s/gamma-inc 0.75 1.25) 0.8045754113339446)
+       (check "normal tail" (unwrap (s/normal-cdf -10.0)) 7.61985302416047e-24 1e-35)
+       (close "normal PDF" (s/normal-pdf 1.3) 0.17136859204780736)
+       (check "normal subnormal PPF" (unwrap (s/normal-ppf 1e-310)) -37.663060331949524 1e-12)
+       (check "normal tail PPF" (unwrap (s/normal-ppf 1e-24)) -10.19915742451342 1e-12)
+       (close "Student-t CDF" (s/student-t-cdf -3.0 7.5) 0.009195469304102253)
+       (close "Student-t PPF" (s/student-t-ppf 0.999 7.5) 4.6303190940341015)
+       (close "chi2 CDF" (s/chi2-cdf 3.5 7.1) 0.15722160409832853)
+       (close "chi2 PPF" (s/chi2-ppf 0.9 7.1) 12.152638201419105)
+       (close "gamma CDF" (s/gamma-cdf 3.5 0.213 7.0) 0.8704276364349586)
+       (close "gamma PPF" (s/gamma-ppf 0.9 0.213 7.0) 4.50781501160756)
+       (close "beta CDF" (s/beta-cdf 0.8 3.7 2.1) 0.7838613043083249)
+       (close "beta PPF" (s/beta-ppf 0.9 3.7 2.1) 0.8704364170238903)
+       (close "Poisson PMF" (s/poisson-pmf 7 8.1) 0.13777781475769818)
+       (close "Poisson CDF" (s/poisson-cdf 7 8.1) 0.43909154027527636)
+       (close "binomial PMF" (s/binomial-pmf 7 11 0.8) 0.1107296256)
+       (close "binomial CDF" (s/binomial-cdf 7 11 0.8) 0.16113919999999987)))
+
+;; Checks order statistics, covariance and Chan merge on tied, asymmetric input.
+(def- descriptive ((x f64-vec) (y f64-vec)) -> bool
+  (let* ((a (unwrap (s/summarize (f64-vec-from-list (list 1.0 4.0 2.0 1.0)))))
+         (b (unwrap (s/summarize (f64-vec-from-list (list 8.0 3.0 0.0 7.0)))))
+         (both (unwrap (s/merge-moments a b))))
+    (and (fx= (s/moments-count both) 8)
+         (check "Chan mean" (s/moments-mean both) 3.25 1e-14)
+         (check "Chan M2" (s/moments-m2 both) 59.5 1e-12)
+         (check "Chan M3" (s/moments-m3 both) 101.25 1e-12)
+         (check "Chan M4" (s/moments-m4 both) 872.40625 1e-12)
+         (close "mean" (s/mean x) 3.25)
+         (close "variance" (s/variance x 1) 8.5)
+         (close "stddev" (s/stddev x 1) 2.9154759474226504)
+         (close "skewness" (s/skewness x) 0.6239712458763456)
+         (close "kurtosis" (s/kurtosis x) -1.0285996751641833)
+         (close "median" (s/median x) 2.5)
+         (close "quantile" (s/quantile x 0.64) 3.4800000000000004)
+         (close "percentile" (s/percentile x 64.0) 3.4800000000000004)
+         (close "Pearson" (s/pearson x y) 0.09571008789634883)
+         (close "Spearman" (s/spearman x y) 0.05988131309566294))))
+
+;; Checks statistic, p-value, and df against an independent oracle.
+(def- verify-test ((name str) (r (res/Result s/Test str)) (stat f64) (p f64) (df f64)) -> bool
+  (let ((x (unwrap r)))
+    (and (check (cat name " statistic") (s/test-statistic x) stat 1e-10)
+         (check (cat name " p") (s/test-pvalue x) p 1e-10) (check (cat name " df") (s/test-df x) df 1e-10))))
+
+;; Pins Welch, pooled and paired t tests, exact KS and U, tied U, and Pearson chi-square tests.
+(def- hypotheses ((x f64-vec) (y f64-vec)) -> bool
+  (let ((z (f64-vec-from-list (list 2.0 4.0 6.0 20.0 2.0 9.0 8.0))))
+    (and (verify-test "Welch" (s/welch-t-test x z) -1.5684866207161243 0.15424345364524483 8.25475741531061)
+         (verify-test "Student" (s/student-t-test x z) -1.6427050999851902 0.12439941626931317 13.0)
+         (verify-test "paired" (s/paired-t-test x y) -0.36689969285267143 0.7245339054718289 7.0)
+         (verify-test "KS" (s/ks-2sample x z) 0.375 0.5076923076923078 0.0)
+         (verify-test "tied U" (s/mann-whitney-u x z) 14.0 0.11590917554655861 0.0)
+         (verify-test "exact U" (s/mann-whitney-u (f64-vec-from-list (list 1.0 2.0 6.0))
+                                  (f64-vec-from-list (list 3.0 4.0 9.0))) 2.0 0.4 0.0)
+         (verify-test "chi square GOF" (s/chi-square-gof (f64-vec-from-list (list 8.0 12.0 10.0))
+                                        (f64-vec-from-list (list 10.0 10.0 10.0))) 0.8 0.6703200460356394 2.0)
+         (verify-test "chi square independence" (s/chi-square-independence
+            (f64-vec-from-list (list 17.0 2.0 1.0 6.0 7.0 9.0)) 2 3) 14.376007905138339 0.0007555958213680664 2.0))))
+
+;; Checks dense least squares and ridge with an intercept against NumPy.
+(def- regressions () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 1.0 1.0 0.0 2.0 1.0 3.0 4.0 4.0 0.0 5.0 2.0)))
+         (y (f64-vec-from-list (list 2.0 1.0 4.0 9.0 8.0 12.0)))
+         (a (unwrap (s/ols x y 6 2))) (b (unwrap (s/ridge x y 6 2 2.5)))
+         (ac (s/linearmodel-coefficients a)) (bc (s/linearmodel-coefficients b)))
+    (and (check "OLS intercept" (s/linearmodel-intercept a) -0.10968921389396864 1e-10)
+         (check "OLS first coefficient" (f64-vec-ref ac 0) 1.9670932358318098 1e-10)
+         (check "OLS second coefficient" (f64-vec-ref ac 1) 0.8939670932358319 1e-10)
+         (check "ridge intercept" (s/linearmodel-intercept b) 0.5850383631713544 1e-10)
+         (check "ridge first coefficient" (f64-vec-ref bc 0) 1.7404092071611255 1e-10)
+         (check "ridge second coefficient" (f64-vec-ref bc 1) 0.7979539641943738 1e-10))))
+
+;; Sums Rosenbrock over every adjacent pair, treating the 2-D case identically to 100-D.
+(def- rosen-value-loop ((x f64-vec) (i i64) (end i64) (sum f64)) -> f64
+  (if (fx= i end) sum
+    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref x (fx+ i 1))) (r (f64- b (n/square a))))
+      (rosen-value-loop x (fx+ i 1) end (f64+ sum (f64+ (n/square (f64- a 1.0)) (f64* 100.0 (n/square r))))))))
+
+;; Exposes a derivative-free objective to Nelder-Mead.
+(def- rosen-value ((x f64-vec)) -> f64
+  (rosen-value-loop x 0 (fx- (f64-vec-len x) 1) 0.0))
+
+;; Computes analytic derivatives in an affine buffer without allocating per lane.
+(def- rosen-grad ((x f64-vec) (i i64) (end i64) (last f64) (g !f64-vec)) -> f64-vec
+  (if (fx= i end) (f64-vec-set g i last)
+    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref x (fx+ i 1))) (r (f64- b (n/square a)))
+           (d (f64+ last (f64- (f64* 2.0 (f64- a 1.0)) (f64* (f64* 400.0 a) r)))))
+      (rosen-grad x (fx+ i 1) end (f64* 200.0 r) (f64-vec-set g i d)))))
+
+;; Evaluates the analytic Rosenbrock objective and gradient at the same coordinates.
+(def- rosen ((x f64-vec)) -> o/Evaluation
+  (let (((v !f64-vec) (f64-vec-scale x 0.0)))
+    (o/make-evaluation (rosen-value x) (rosen-grad x 0 (fx- (f64-vec-len x) 1) 0.0 v))))
+
+;; Evaluates Beale's polynomial with a known global minimum at (3,0.5).
+(def- beale ((x f64-vec)) -> f64
+  (let* ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (c (n/square b)))
+    (f64+ (f64+ (n/square (f64+ 1.5 (f64* a (f64- b 1.0))))
+                (n/square (f64+ 2.25 (f64* a (f64- c 1.0)))))
+          (n/square (f64+ 2.625 (f64* a (f64- (f64* c b) 1.0)))))))
+
+;; Evaluates Himmelblau's polynomial near one of its four exact minima.
+(def- himmel ((x f64-vec)) -> f64
+  (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)))
+    (f64+ (n/square (f64- (f64+ (n/square a) b) 11.0)) (n/square (f64- (f64+ a (n/square b)) 7.0)))))
+
+;; Evaluates a positive definite, rotated quadratic form, with unique minimum at zero.
+(def- quadratic ((x f64-vec)) -> o/Evaluation
+  (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)))
+    (o/make-evaluation (f64+ (n/square (f64+ a b)) (n/square b))
+      (f64-vec-from-list (list (f64* 2.0 (f64+ a b)) (f64* 2.0 (f64+ a (f64* 2.0 b))))))))
+
+;; Computes the exact Beale gradient from the three residuals of its polynomial.
+(def- beale-eval ((x f64-vec)) -> o/Evaluation
+  (let* ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (b2 (n/square b))
+         (p (f64- b 1.0)) (q (f64- b2 1.0)) (r (f64- (f64* b2 b) 1.0))
+         (c (f64+ 1.5 (f64* a p))) (d (f64+ 2.25 (f64* a q))) (e (f64+ 2.625 (f64* a r)))
+         (dx (f64* 2.0 (f64+ (f64+ (f64* p c) (f64* q d)) (f64* r e))))
+         (dy (f64* (f64* 2.0 a) (f64+ (f64+ c (f64* (f64* 2.0 b) d)) (f64* (f64* 3.0 b2) e)))))
+    (o/make-evaluation (beale x) (f64-vec-from-list (list dx dy)))))
+
+;; Computes analytic Himmelblau gradients without a finite-difference tolerance.
+(def- himmel-eval ((x f64-vec)) -> o/Evaluation
+  (let* ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1))
+         (u (f64- (f64+ (n/square a) b) 11.0)) (v (f64- (f64+ a (n/square b)) 7.0))
+         (dx (f64+ (f64* (f64* 4.0 a) u) (f64* 2.0 v)))
+         (dy (f64+ (f64* 2.0 u) (f64* (f64* 4.0 b) v))))
+    (o/make-evaluation (himmel x) (f64-vec-from-list (list dx dy)))))
+
+;; Provides the rotated quadratic objective without using its gradient.
+(def- quadratic-value ((x f64-vec)) -> f64
+  (let ((b (f64-vec-ref x 1))) (f64+ (n/square (f64+ (f64-vec-ref x 0) b)) (n/square b))))
+
+;; Sets a uniform start without generating source-sized vectors.
+(def- fill ((v !f64-vec) (val f64) (i i64)) -> f64-vec
+  (if (fx< i 0) v (fill (f64-vec-set v i val) val (fx- i 1))))
+
+;; Exercises safeguarded scalar algorithms and all three multivariate optimizers.
+(def- optimizers () -> bool
+  (let* ((start (f64-vec-from-list (list -1.2 1.0))) (second (f64-vec-from-list (list 1.4 1.0)))
+         ((a !f64-vec) (n/fresh-f64 100)) ((b !f64-vec) (n/fresh-f64 100))
+         (far (fill a 0.7 99)) (near (fill b 0.998 99)))
+    (and (close "Brent root" (o/brent-root (lambda ((z f64)) -> f64 (f64- (n/square z) 2.0)) 0.0 2.0 1e-13 128) 1.4142135623730951)
+         (close "Brent minimum" (o/brent-min (lambda ((z f64)) -> f64 (n/square (f64- z 0.78))) -2.0 3.0 1e-13 128) 0.78)
+         (close "Brent endpoint" (o/brent-min (lambda ((z f64)) -> f64 z) -2.0 3.0 1e-13 128) -2.0)
+         (check "L-BFGS Rosenbrock 2D" (o/solution-value (unwrap (o/lbfgs-minimize rosen start 10 1e-7 3000))) 0.0 1e-12)
+         (check "L-BFGS Rosenbrock 100D" (o/solution-value (unwrap (o/lbfgs-minimize rosen far 12 1e-7 5000))) 0.0 1e-12)
+         (check "L-BFGS Beale" (o/solution-value (unwrap (o/lbfgs-minimize beale-eval second 10 1e-7 5000))) 0.0 1e-12)
+         (check "L-BFGS Himmelblau" (o/solution-value (unwrap (o/lbfgs-minimize himmel-eval second 10 1e-7 5000))) 0.0 1e-12)
+         (check "L-BFGS quadratic" (o/solution-value (unwrap (o/lbfgs-minimize quadratic start 10 1e-7 5000))) 0.0 1e-12)
+         (check "CG quadratic" (o/solution-value (unwrap (o/cg-minimize quadratic start 1e-7 3000))) 0.0 1e-12)
+         (check "NM quadratic" (o/solution-value (unwrap (o/nelder-mead quadratic-value start 0.05 1e-9 5000))) 0.0 1e-14)
+         (check "NM Rosenbrock 2D" (o/solution-value (unwrap (o/nelder-mead rosen-value start 0.05 1e-9 5000))) 0.0 1e-14)
+         (check "NM Beale" (o/solution-value (unwrap (o/nelder-mead beale second 0.05 1e-9 5000))) 0.0 1e-14)
+         (check "NM Himmelblau" (o/solution-value (unwrap (o/nelder-mead himmel second 0.05 1e-9 5000))) 0.0 1e-14)
+         (check "NM Rosenbrock 100D" (o/solution-value (unwrap (o/nelder-mead rosen-value near 0.005 1e-6 300000))) 0.0 1e-10))))
+
+;; Checks bounded, phase-I, infeasible, unbounded and classically cycling tableaux.
+(def- linear-programs () -> bool
+  (let* ((a (f64-vec-from-list (list 1.0 1.0 1.0 0.0 0.0 1.0)))
+         (b (f64-vec-from-list (list 4.0 2.0 3.0))) (c (f64-vec-from-list (list 3.0 2.0)))
+         (phase (f64-vec-from-list (list -1.0 1.0))) (one (f64-vec-from-list (list 1.0)))
+         (neg (f64-vec-from-list (list -1.0)))
+         (bounded (unwrap (o/lp-simplex a b c 1e-10 100)))
+         (feasible (unwrap (o/lp-simplex phase (f64-vec-from-list (list -1.0 3.0)) one 1e-10 100)))
+         (cycle (unwrap (o/lp-simplex
+                  (f64-vec-from-list (list 0.5 -5.5 -2.5 9.0 0.5 -1.5 -0.5 1.0 1.0 0.0 0.0 0.0))
+                  (f64-vec-from-list (list 0.0 0.0 1.0)) (f64-vec-from-list (list 10.0 -57.0 -9.0 -24.0)) 1e-10 100))))
+    (and (check "LP optimum" (o/lpsolution-value bounded) 10.0 1e-12)
+         (check "LP phase I/II" (o/lpsolution-value feasible) 3.0 1e-12)
+         (check "LP Bland cycling" (o/lpsolution-value cycle) 1.0 1e-12)
+         (match (o/lp-simplex phase (f64-vec-from-list (list -2.0 1.0)) one 1e-10 100)
+           ((res/Err e) (equal e "lp-simplex: infeasible")) ((res/Ok _) nil))
+         (match (o/lp-simplex neg one one 1e-10 100)
+           ((res/Err e) (equal e "lp-simplex: unbounded")) ((res/Ok _) nil)))))
+
+;; Checks that invalid floating-point values and shape/degeneracy cases do not raise.
+(def- rejects () -> bool
+  (let* ((empty (f64-vec-from-list nil)) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (bad (f64-vec-from-list (list nan 0.0))) (constant (f64-vec-from-list (list 1.0 1.0 1.0))))
+    (and (res/err-p (s/mean empty)) (res/err-p (s/variance bad 0)) (res/err-p (s/median bad))
+         (res/err-p (s/pearson constant constant)) (res/err-p (s/skewness constant))
+         (res/err-p (s/normal-cdf inf)) (res/err-p (s/normal-ppf nan)) (res/err-p (s/normal-ppf 1.0))
+         (res/err-p (s/lgamma -2.0)) (res/err-p (s/student-t-ppf 0.5 0.0))
+         (res/err-p (s/ols constant constant 3 1)) (res/err-p (s/ridge constant constant 3 2 1.0))
+         (res/err-p (s/paired-t-test constant bad)) (res/err-p (s/ks-2sample empty constant))
+         (res/err-p (o/brent-root (lambda ((x f64)) -> f64 (f64+ 1.0 (n/square x))) -1.0 1.0 1e-10 100))
+         (res/err-p (o/brent-min (lambda ((x f64)) -> f64 (f64/ x 0.0)) -1.0 1.0 1e-10 100))
+         (res/err-p (o/lbfgs-minimize rosen empty 5 1e-8 100)) (res/err-p (o/cg-minimize rosen bad 1e-8 100))
+         (res/err-p (o/nelder-mead rosen-value bad 0.1 1e-8 100)))))
+
+;; Fills an offset periodic ramp to stress Pearson centering on constant and shifted samples.
+(def- offset-ramp ((v !f64-vec) (i i64) (size i64) (off f64)) -> f64-vec
+  (if (fx= i size) v
+    (offset-ramp (f64-vec-set v i (f64+ off (f64 (fxmod (fx* i 7) 11)))) (fx+ i 1) size off)))
+
+;; Verifies constant samples with n >= 16 always return Err in Pearson (even when mean rounds by ULPs)
+;; and offset-dominated ramps retain full correlation accuracy.
+(def- pearson-constant-regress? () -> bool
+  (let ((r16 (offset-ramp (f64-vec-make 16 0.0) 0 16 0.0))
+        (r24 (offset-ramp (f64-vec-make 24 0.0) 0 24 0.0))
+        (r1k (offset-ramp (f64-vec-make 1000 0.0) 0 1000 0.0))
+        (r1k-off (offset-ramp (f64-vec-make 1000 0.0) 0 1000 1e15)))
+    (and (res/err-p (s/pearson (f64-vec-make 16 0.1) r16))
+         (res/err-p (s/pearson (f64-vec-make 24 0.1) r24))
+         (res/err-p (s/pearson r1k-off (f64-vec-make 1000 0.1)))
+         (res/err-p (s/pearson (f64-vec-make 16 123.456) r16))
+         (res/err-p (s/pearson (f64-vec-make 24 123.456) r24))
+         (res/err-p (s/pearson r1k-off (f64-vec-make 1000 123.456)))
+         (res/err-p (s/pearson (f64-vec-make 1000 0.1) (f64-vec-make 1000 123.456)))
+         (check "Pearson 1e15 offset ramp" (unwrap (s/pearson r1k-off r1k)) 1.0 1e-12))))
+
+;; Verifies lgamma sign and accuracy near zeros x=1,2 and negative subnormals, plus deep-tail erfc/normal-cdf precision.
+(def- dist-accuracy-regress? () -> bool
+  (let ((lg1m (unwrap (s/lgamma 0.9999999999999998)))
+        (lg1p (unwrap (s/lgamma 1.0000000000000002)))
+        (lg2m (unwrap (s/lgamma 1.9999999999999998)))
+        (lg2p (unwrap (s/lgamma 2.0000000000000004)))
+        (lgsub (unwrap (s/lgamma -5e-324))))
+    (and (f64> lg1m 0.0) (f64< lg1p 0.0) (f64< lg2m 0.0) (f64> lg2p 0.0)
+         (f64= (unwrap (s/lgamma 1.0)) 0.0) (f64= (unwrap (s/lgamma 2.0)) 0.0)
+         (check "lgamma(1-2e-16)" lg1m 1.2816762426960017e-16 1e-30)
+         (check "lgamma(1+2e-16)" lg1p -1.2816762426960008e-16 1e-30)
+         (check "lgamma(2-2e-16)" lg2m -9.387698065543117e-17 1e-30)
+         (check "lgamma(2+4e-16)" lg2p 1.8775396131086244e-16 1e-30)
+         (check "lgamma(-5e-324)" lgsub 744.4400719213812 1e-12)
+         (check "erfc(10.0)" (unwrap (s/erfc 10.0)) 2.088487583762545e-45 1e-59)
+         (check "normal-cdf(-27.3)" (unwrap (s/normal-cdf -27.3)) 2.1207986243198492e-164 1e-178))))
+
+;; Runs the strict zero-capabilities statistics and optimizer checks.
+(def main () -> str
+  (let ((x (f64-vec-from-list (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
+        (y (f64-vec-from-list (list 3.0 5.0 2.0 0.0 1.0 4.0 7.0 8.0))))
+    (cond ((not (distributions)) (error "distributions"))
+      ((not (descriptive x y)) (error "descriptive statistics"))
+      ((not (hypotheses x y)) (error "hypothesis tests")) ((not (regressions)) (error "regressions"))
+      ((not (optimizers)) (error "optimizers")) ((not (linear-programs)) (error "linear programs"))
+      ((not (rejects)) (error "rejections"))
+      ((not (pearson-constant-regress?)) (error "pearson constant regressions"))
+      ((not (dist-accuracy-regress?)) (error "distribution accuracy regressions"))
+      (t "ALL_TESTS_PASSED"))))

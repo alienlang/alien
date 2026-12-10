@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge review NH2: a projection-typed parameter accepts its record binding in another field order.
+(struct Box (k i64))
+(trait (Sink c)
+  (:type Item)
+  (sink-put ((c c) (it Item)) -> i64))
+(impl (Sink Box)
+  (:type Item (record (:k i64) (:v str)))
+  (def sink-put ((b Box) (it (record (:k i64) (:v str)))) -> i64 (+ (Box-k b) (get it ':k))))
+(def main () -> i64
+  (let (((r (record (:v str) (:k i64))) (map ':k 10 ':v "x")))
+    (sink-put (make-Box 32) r)))

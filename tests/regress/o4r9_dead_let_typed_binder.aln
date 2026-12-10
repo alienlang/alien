@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A malformed typed let binder in a function that never runs is rejected before evaluation in every mode.
+(def unused (y) (let (((x) y)) x))
+(def main () 1)

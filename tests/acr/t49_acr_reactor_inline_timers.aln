@@ -1,0 +1,594 @@
+;;; tests/acr/t49_acr_reactor_inline_timers.aln -- Reactor deadline heap, worker-inline polling and
+;;; worker-homed shard regression test.
+;;; Exercises:
+;;;   a) 2,000 simultaneous timed reads on idle TCP sockets with staggered 40..199 ms deadlines while an
+;;;      echo pair keeps exchanging messages: every timeout fires never early and promptly, echo stays sub-ms
+;;;   b) Handle close during timed waits (200 waiters cancelled through the per-fd list and the heap)
+;;;   c) Force-kill of 100 actors parked in timed reads, then exact timers afterwards (no stale heap entries)
+;;;   d) SO_REUSEPORT fan-in across two listeners, IPv6 TCP echo, and UDP datagrams plus UDP timeout
+;;;   e) splice relay and sendfile transfers through the reactor
+;;;   f) High-rate keep-alive TCP: 16 persistent connections x 400 request/response round trips
+;;;   g) A short deadline preempts a long reactor wait, and readiness still wakes the long waiter
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Abort the test with a labelled diagnostic.
+(def- fail ((msg str)) -> bool
+  (error (cat "t49_acr_reactor_inline_timers FAIL: " msg)))
+
+;; Current monotonic time in microseconds.
+(def- now-us () -> i64 !io
+  (fx/ (net/acr-monotonic-ns) 1000))
+
+;; Connect and accept n loopback pairs on listener lfd, prepending both fds of each pair to acc.
+(def- make-pairs ((lfd i64) (port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0)
+    acc
+    (let ((c (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null c)
+        (progn (fail (cat "pair connect, pairs left " (str n))) acc)
+        (let ((s (net/acr-tcp-accept-opt lfd 3000)))
+          (if (null s)
+            (progn (fail (cat "pair accept, pairs left " (str n))) acc)
+            (make-pairs lfd port (fx- n 1) (cons c (cons s acc)))))))))
+
+;; Close every fd in fds.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds)
+    t
+    (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; Park in one timed read on an idle socket, then report (list 'tmo lateness-us got-data) to parent.
+(def- timed-waiter ((parent pid) (fd i64) (tmo i64)) (!io !actors)
+  (let* ((t0 (now-us))
+         (r (net/acr-tcp-read-opt fd 64 tmo))
+         (el (fx- (now-us) t0)))
+    (send parent (list 'tmo (fx- el (fx* tmo 1000)) (not (null r))))))
+
+;; Spawn one timed waiter per fd with deadlines staggered over 40..199 ms by index.
+(def- spawn-waiters ((parent pid) (fds (list i64)) (i i64)) -> i64 (!io !actors)
+  (if (null fds)
+    i
+    (progn
+      (spawn timed-waiter (list parent (car fds) (fx+ 40 (mod (fx* i 37) 160))))
+      (spawn-waiters parent (cdr fds) (fx+ i 1)))))
+
+;; Collect n waiter reports as #(early-count max-late-us sum-late-us data-count).
+(def- collect-waiters ((n i64) (early i64) (maxl i64) (suml i64) (data i64)) -> (vec i64) !actors
+  (if (fx= n 0)
+    (vec early maxl suml data)
+    (recv-match
+      ((list 'tmo late got)
+       (collect-waiters (fx- n 1)
+         (if (fx< late 0) (fx+ early 1) early)
+         (if (fx> late maxl) late maxl)
+         (fx+ suml (if (fx< late 0) 0 late))
+         (if got (fx+ data 1) data)))
+      ((:after 10000)
+       (progn (fail (cat "timed waiter reports missing: " (str n))) (vec early maxl suml data))))))
+
+;; Echo every chunk read from fd back to it until EOF, error or a 5 s idle gap.
+(def- echo-loop ((fd i64)) -> bool !io
+  (let ((d (net/acr-tcp-read-opt fd 4096 5000)))
+    (if (or (null d) (fx= (len d) 0))
+      (net/acr-tcp-close fd)
+      (progn (net/acr-tcp-write-opt fd d 5000) (echo-loop fd)))))
+
+;; Run n timed round trips of an 8-byte message on fd, returning #(rounds under-1ms max-us).
+(def- ping-rounds ((fd i64) (n i64) (ok i64) (fast i64) (maxu i64)) -> (vec i64) !io
+  (if (fx= n 0)
+    (vec ok fast maxu)
+    (let* ((t0 (now-us))
+           (_w (net/acr-tcp-write-opt fd "ping-49!" 3000))
+           (r (net/acr-tcp-read-opt fd 64 3000))
+           (rtt (fx- (now-us) t0))
+           (good (and (not (null r)) (equal r "ping-49!"))))
+      (ping-rounds fd (fx- n 1)
+        (if good (fx+ ok 1) ok)
+        (if (and good (fx< rtt 1000)) (fx+ fast 1) fast)
+        (if (fx> rtt maxu) rtt maxu)))))
+
+;; Echo client actor: ping n rounds through fd while the timer storm runs and report (list 'echo stats).
+(def- echo-client ((parent pid) (fd i64) (n i64)) (!io !actors)
+  (let ((st (ping-rounds fd n 0 0 0)))
+    (net/acr-tcp-close fd)
+    (send parent (list 'echo st))))
+
+;; Test a) 2,000 staggered timed waiters plus a concurrent echo latency probe.
+(def- test-timer-storm () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (fail "storm listen")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (fds (make-pairs lfd port 1000 nil))
+             (ec (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+             (es (net/acr-tcp-accept-opt lfd 3000)))
+        (if (or (null ec) (null es)) (fail "echo pair") nil)
+        (spawn echo-loop (list es))
+        (let* ((me (self))
+               (nw (spawn-waiters me fds 0))
+               (_e (spawn echo-client (list me ec 400)))
+               (st (collect-waiters nw 0 0 0 0))
+               (echo (recv-match ((list 'echo s) s) ((:after 20000) (vec 0 0 0)))))
+          (close-all fds)
+          (net/acr-tcp-close lfd)
+          (if (not (fx= nw 2000)) (fail (cat "waiters spawned " (str nw))) nil)
+          (if (fx> (at st 0) 0) (fail (cat "timeouts fired early: " (str (at st 0)))) nil)
+          (if (fx> (at st 3) 0) (fail (cat "idle sockets returned data: " (str (at st 3)))) nil)
+          (if (fx> (at st 1) 400000) (fail (cat "timeout too late (us): " (str (at st 1)))) nil)
+          (if (fx> (fx/ (at st 2) nw) 50000) (fail (cat "mean lateness (us): " (str (fx/ (at st 2) nw)))) nil)
+          (if (not (fx= (at echo 0) 400)) (fail (cat "echo rounds ok: " (str (at echo 0)))) nil)
+          (if (fx< (fx* (at echo 1) 2) (at echo 0))
+            (fail (cat "echo median not sub-millisecond, fast rounds " (str (at echo 1)) "/400"))
+            nil)
+          (print (cat "  storm: waiters=" (str nw) " max_late_us=" (str (at st 1))
+                   " mean_late_us=" (str (fx/ (at st 2) nw)) " echo_fast=" (str (at echo 1))
+                   "/400 echo_max_us=" (str (at echo 2))))
+          t)))))
+
+;; Park in a long timed read and report (list 'closed got-data elapsed-us) once it returns (EOF or cancel).
+(def- close-victim ((parent pid) (fd i64)) (!io !actors)
+  (let* ((t0 (now-us))
+         (r (net/acr-tcp-read-opt fd 64 5000)))
+    (send parent (list 'closed (and (not (null r)) (fx> (len r) 0)) (fx- (now-us) t0)))))
+
+;; Park two close victims on each fd, so close must detach more than just the list head.
+(def- spawn-close-victims ((parent pid) (fds (list i64))) -> bool (!io !actors)
+  (if (null fds)
+    t
+    (progn
+      (spawn close-victim (list parent (car fds)))
+      (spawn close-victim (list parent (car fds)))
+      (spawn-close-victims parent (cdr fds)))))
+
+;; Collect n close-victim reports, returning the slowest elapsed microseconds (or -1 on data/missing).
+(def- collect-closed ((n i64) (maxu i64)) -> i64 !actors
+  (if (fx= n 0)
+    maxu
+    (recv-match
+      ((list 'closed got el) (if got -1 (collect-closed (fx- n 1) (if (fx> el maxu) el maxu))))
+      ((:after 4000) -1))))
+
+;; Test b) closing handles under 200 parked timed readers wakes every one of them promptly.
+(def- test-close-during-wait () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (fail "close listen")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (fds (make-pairs lfd port 50 nil))
+             (me (self)))
+        (spawn-close-victims me fds)
+        (recv-timeout 60)
+        (close-all fds)
+        (let ((m (collect-closed 200 0)))
+          (net/acr-tcp-close lfd)
+          (if (or (fx< m 0) (fx> m 1500000)) (fail (cat "close did not wake waiters promptly: " (str m))) nil)
+          (print (cat "  close: waiters=200 slowest_wait_us=" (str m)))
+          t)))))
+
+;; Park forever-ish in a timed read on fd; a forced kill must end it abnormally.
+(def- kill-victim ((fd i64)) (!io !actors)
+  (let ((_r (net/acr-tcp-read-opt fd 64 8000)))
+    'woke))
+
+;; Spawn and monitor one kill victim per fd, returning their pids.
+(def- spawn-kill-victims ((fds (list i64)) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (null fds)
+    acc
+    (let ((p (spawn kill-victim (list (car fds)))))
+      (monitor p)
+      (spawn-kill-victims (cdr fds) (cons p acc)))))
+
+;; Force-kill every pid.
+(def- kill-all ((ps (list pid))) -> bool (!io !actors)
+  (if (null ps)
+    t
+    (progn (sup/exit-actor (car ps) 'kill) (kill-all (cdr ps)))))
+
+;; Count n abnormal 'down notifications, stopping at the first missing one.
+(def- collect-downs ((n i64) (bad i64)) -> i64 !actors
+  (if (fx= n 0)
+    bad
+    (recv-match
+      ((list 'down _p reason) (collect-downs (fx- n 1) (if (eq reason 'error) bad (fx+ bad 1))))
+      ((:after 3000) (fx+ bad n)))))
+
+;; Test c) force-killing 100 timed readers leaves no stale heap entry: later timers stay exact.
+(def- test-kill-during-wait () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (fail "kill listen")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (fds (make-pairs lfd port 50 nil))
+             (ps (spawn-kill-victims fds nil)))
+        (recv-timeout 50)
+        (kill-all ps)
+        (let ((bad (collect-downs 100 0)))
+          (if (fx> bad 0) (fail (cat "killed readers not reported down 'error: " (str bad))) nil)
+          ;; The victims' heap entries are gone: 100 fresh 40..199 ms timers on the same sockets fire exactly.
+          (let* ((me (self))
+                 (nw (spawn-waiters me fds 7))
+                 (st (collect-waiters (fx- nw 7) 0 0 0 0)))
+            (close-all fds)
+            (net/acr-tcp-close lfd)
+            (if (fx> (at st 0) 0) (fail "post-kill timers fired early") nil)
+            (if (fx> (at st 1) 400000) (fail (cat "post-kill timer too late (us): " (str (at st 1)))) nil)
+            (print (cat "  kill: killed=100 post_kill_max_late_us=" (str (at st 1))))
+            t))))))
+
+;; Accept n connections on either reuseport listener a or b, echoing one message on each; returns counts.
+(def- reuseport-serve ((a i64) (b i64) (n i64) (na i64) (nb i64)) -> (pair i64 i64) !io
+  (if (fx= n 0)
+    (cons na nb)
+    (let* ((ca (net/acr-tcp-accept-opt a 20))
+           (cb (if (null ca) (net/acr-tcp-accept-opt b 20) nil))
+           (c (if (null ca) cb ca)))
+      (if (null c)
+        (reuseport-serve a b n na nb)
+        (let ((d (net/acr-tcp-read-opt c 64 2000)))
+          (if (not (null d)) (net/acr-tcp-write-opt c d 2000) nil)
+          (net/acr-tcp-close c)
+          (reuseport-serve a b (fx- n 1) (if (null ca) na (fx+ na 1)) (if (null ca) (fx+ nb 1) nb)))))))
+
+;; Reuseport server actor reporting (list 'rp na nb) when done.
+(def- reuseport-actor ((parent pid) (a i64) (b i64) (n i64)) (!io !actors)
+  (send parent (list 'rp (reuseport-serve a b n 0 0))))
+
+;; One echo exchange over a fresh connection to host:port (IPv4 or IPv6 connect selected by v6).
+(def- echo-once ((host str) (port i64) (v6 bool) (msg str)) -> bool !io
+  (let ((fd (if v6 (net/acr-tcp6-connect-opt host port 2000) (net/acr-tcp-connect-opt host port 2000))))
+    (if (null fd)
+      nil
+      (let* ((_w (net/acr-tcp-write-opt fd msg 2000))
+             (r (net/acr-tcp-read-opt fd 64 2000)))
+        (net/acr-tcp-close fd)
+        (and (not (null r)) (equal r msg))))))
+
+;; Run n sequential IPv4 echo exchanges against port, counting successes.
+(def- echo-many ((port i64) (n i64) (ok i64)) -> i64 !io
+  (if (fx= n 0)
+    ok
+    (echo-many port (fx- n 1) (if (echo-once "127.0.0.1" port nil (cat "rp-" (str n))) (fx+ ok 1) ok))))
+
+;; Serve one IPv6 echo connection on lfd.
+(def- v6-server ((lfd i64)) (!io !actors)
+  (let ((c (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null c)
+      nil
+      (let ((d (net/acr-tcp-read-opt c 64 2000)))
+        (if (not (null d)) (net/acr-tcp-write-opt c d 2000) nil)
+        (net/acr-tcp-close c)))))
+
+;; Test d) SO_REUSEPORT fan-in, IPv6 TCP and UDP datagrams plus a UDP receive timeout.
+(def- test-reuseport-v6-udp () -> bool (!io !actors)
+  (let ((l1 (net/acr-tcp-listen-reuseport-opt 0)))
+    (if (null l1)
+      (fail "reuseport listen")
+      (let ((l2 (net/acr-tcp-listen-reuseport-opt (cdr l1))))
+        (if (null l2)
+          (fail "reuseport second bind")
+          (test-reuseport-rest (car l1) (car l2) (cdr l1)))))))
+
+;; Test d) body once both reuseport listeners a and b are bound on port.
+(def- test-reuseport-rest ((a i64) (b i64) (port i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn reuseport-actor (list me a b 32))
+    (let* ((ok (echo-many port 32 0))
+           (rp (recv-match ((list 'rp r) r) ((:after 10000) (cons -1 -1)))))
+      (net/acr-tcp-close a)
+      (net/acr-tcp-close b)
+      (if (not (fx= ok 32)) (fail (cat "reuseport echoes ok: " (str ok))) nil)
+      (if (not (fx= (fx+ (car rp) (cdr rp)) 32)) (fail "reuseport accept counts") nil)
+      (let ((v6 (net/acr-tcp6-listen-opt 0)))
+        (if (null v6)
+          (print "  [SKIP] ipv6: no ::1 loopback")
+          (progn
+            (spawn v6-server (list (car v6)))
+            (if (not (echo-once "::1" (cdr v6) t "v6-hello-49")) (fail "ipv6 echo") nil)
+            (net/acr-tcp-close (car v6)))))
+      (test-udp)
+      (print (cat "  reuseport: accepts=" (str (car rp)) "+" (str (cdr rp)) " ipv6+udp ok"))
+      t)))
+
+;; UDP part of test d): a receive timeout never fires early, then one datagram crosses loopback.
+(def- test-udp () -> bool !io
+  (let ((ua (net/acr-udp-bind-opt "127.0.0.1" 0))
+        (ub (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null ua) (null ub))
+      (fail "udp bind")
+      (let* ((a (car ua))
+             (b (car ub))
+             (bport (cdr ub))
+             (t0 (now-us))
+             (none (net/acr-udp-recv-from-opt b 512 60))
+             (el (fx- (now-us) t0)))
+        (if (not (null none)) (fail "udp timeout returned data") nil)
+        (if (fx< el 60000) (fail (cat "udp timeout fired early (us): " (str el))) nil)
+        (net/acr-udp-send-to-opt a "127.0.0.1" bport "udp-49" 1000)
+        (let ((dg (net/acr-udp-recv-from-opt b 512 2000)))
+          (if (or (null dg) (not (equal (car dg) "udp-49"))) (fail "udp datagram") nil))
+        (net/acr-udp-close a)
+        (net/acr-udp-close b)))))
+
+;; Home the short socket first, then park a long read. With one worker both sockets share its shard,
+;; so main can introduce an earlier deadline from outside the sleeping worker.
+(def- long-udp-waiter ((parent pid) (fd i64) (short-fd i64)) (!io !actors)
+  (net/acr-udp-recv-from-opt short-fd 64 2)
+  (send parent 'long-started)
+  (let ((r (net/acr-udp-recv-from-opt fd 64 3000)))
+    (send parent (list 'long-done (if (null r) nil (car r))))))
+
+;; Check that an earlier deadline nudges the reactor without losing unrelated socket readiness.
+(def- test-deadline-nudge () -> bool (!io !actors)
+  (let ((long (net/acr-udp-bind-opt "127.0.0.1" 0))
+        (short (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null long) (null short))
+      (fail "deadline nudge bind")
+      (progn
+        (spawn long-udp-waiter (list (self) (car long) (car short)))
+        (recv-match
+          ('long-started t)
+          ((:after 1000) (fail "long deadline waiter did not start")))
+        (recv-timeout 20)
+        (let* ((t0 (now-us))
+               (r (net/acr-udp-recv-from-opt (car short) 64 40))
+               (el (fx- (now-us) t0)))
+          (if (or (not (null r)) (fx< el 40000) (fx>= el 1000000))
+            (fail (cat "short deadline nudge (us): " (str el)))
+            nil))
+        (net/acr-udp-send-to-opt (car short) "127.0.0.1" (cdr long) "wake-long" 500)
+        (recv-match
+          ((list 'long-done "wake-long") t)
+          ((list 'long-done _) (fail "long timed waiter lost readiness"))
+          ((:after 1000) (fail "long timed waiter did not wake on readiness")))
+        (net/acr-udp-close (car long))
+        (net/acr-udp-close (car short))))))
+
+;; Read fd to EOF (or a 3 s gap), concatenating chunks.
+(def- read-all ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (bytes-concat (reverse acc))
+      (read-all fd (cons chunk acc)))))
+
+;; Splice relay actor: accept feeder and sink, splice until EOF, report (list 'spliced bytes).
+(def- splice-relay ((parent pid) (lin i64) (lout i64)) (!io !actors)
+  (let ((src (net/acr-tcp-accept-opt lin 3000))
+        (dst (net/acr-tcp-accept-opt lout 3000)))
+    (if (or (null src) (null dst))
+      (send parent (list 'spliced -1))
+      (let ((r (net/acr-net-splice src dst -1 5000)))
+        (net/acr-tcp-close src)
+        (net/acr-tcp-close dst)
+        (send parent (list 'spliced (if (null r) -1 r)))))))
+
+;; Feeder actor: write data to port then close.
+(def- feeder ((port i64) (data str)) (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd) nil (progn (net/acr-tcp-write-opt fd data 5000) (net/acr-tcp-close fd)))))
+
+;; Sendfile server actor: accept one client, sendfile path, report (list 'sent bytes).
+(def- sendfile-actor ((parent pid) (lfd i64) (path str)) (!io !actors !fs-ro)
+  (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null fd)
+      (send parent (list 'sent -1))
+      (let ((r (net/acr-net-sendfile fd path 0 -1 5000)))
+        (net/acr-tcp-close fd)
+        (send parent (list 'sent (if (null r) -1 r)))))))
+
+;; Prepend k copies of the 64-byte unit string to acc.
+(def- unit-copies ((k i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0)
+    acc
+    (unit-copies (fx- k 1) (cons "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_" acc))))
+
+;; Deterministic payload of n bytes.
+(def- payload ((n i64)) -> str
+  (sub (string-join (unit-copies (fx+ (fx/ n 64) 1) nil) "") 0 n))
+
+;; Test e) splice relay and sendfile through the worker-homed reactor shards.
+(def- test-splice-sendfile () -> bool (!io !actors !fs-ro !fs)
+  (let ((data (payload 200000))
+        (lin (net/acr-tcp-listen-opt 0))
+        (lout (net/acr-tcp-listen-opt 0))
+        (ls (net/acr-tcp-listen-opt 0)))
+    (if (or (null lin) (null lout) (null ls))
+      (fail "splice/sendfile listen")
+      (progn
+        (run-splice data (car lin) (cdr lin) (car lout) (cdr lout))
+        (run-sendfile data (car ls) (cdr ls))
+        (print "  splice+sendfile: 200000 bytes each ok")
+        t))))
+
+;; Splice data from a feeder on listener lin through a relay to a sink on lout and check every byte.
+(def- run-splice ((data str) (lin i64) (pin i64) (lout i64) (pout i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn splice-relay (list me lin lout))
+    (let* ((sink (net/acr-tcp-connect-opt "127.0.0.1" pout 3000))
+           (_f (spawn feeder (list pin data)))
+           (got (if (null sink) "" (read-all sink nil)))
+           (res (recv-match ((list 'spliced r) r) ((:after 8000) -2))))
+      (if (null sink) nil (net/acr-tcp-close sink))
+      (net/acr-tcp-close lin)
+      (net/acr-tcp-close lout)
+      (if (not (equal got data)) (fail (cat "splice bytes received " (str (len got)))) nil)
+      (if (not (fx= res 200000)) (fail (cat "splice result " (str res))) nil)
+      t)))
+
+;; Sendfile a temp file holding data from a server on listener ls and check every received byte.
+(def- run-sendfile ((data str) (ls i64) (port i64)) -> bool (!io !actors !fs-ro !fs)
+  (let* ((me (self))
+         (path (cat "/tmp/acr-t49-" (str (sys-time-ns)) ".bin"))
+         (_wf (write-file path data)))
+    (spawn sendfile-actor (list me ls path))
+    (let* ((c (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+           (got (if (null c) "" (read-all c nil)))
+           (res (recv-match ((list 'sent r) r) ((:after 8000) -2))))
+      (if (null c) nil (net/acr-tcp-close c))
+      (net/acr-tcp-close ls)
+      (sys-unlink path)
+      (if (not (equal got data)) (fail (cat "sendfile bytes received " (str (len got)))) nil)
+      (if (not (fx= res 200000)) (fail (cat "sendfile result " (str res))) nil)
+      t)))
+
+;; Keep-alive client: n request/response rounds on one connection, reporting (list 'ka ok-rounds).
+(def- ka-client ((parent pid) (port i64) (id i64) (n i64)) (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd)
+      (send parent (list 'ka 0))
+      (let ((ok (ka-rounds fd id n 0)))
+        (net/acr-tcp-close fd)
+        (send parent (list 'ka ok))))))
+
+;; Run n keep-alive rounds of a distinct request on fd, counting exact echoes.
+(def- ka-rounds ((fd i64) (id i64) (n i64) (ok i64)) -> i64 !io
+  (if (fx= n 0)
+    ok
+    (let* ((msg (cat "GET /" (str id) "/" (str n) " HTTP/1.1\r\n\r\n"))
+           (_w (net/acr-tcp-write-opt fd msg 3000))
+           (r (net/acr-tcp-read-opt fd 4096 3000)))
+      (ka-rounds fd id (fx- n 1) (if (and (not (null r)) (equal r msg)) (fx+ ok 1) ok)))))
+
+;; Keep-alive acceptor: accept n connections and run an echo actor on each.
+(def- ka-acceptor ((lfd i64) (n i64)) (!io !actors)
+  (if (fx= n 0)
+    t
+    (let ((c (net/acr-tcp-accept-opt lfd 3000)))
+      (if (null c) nil (spawn echo-loop (list c)))
+      (ka-acceptor lfd (fx- n 1)))))
+
+;; Spawn n keep-alive clients.
+(def- spawn-ka ((parent pid) (port i64) (i i64) (n i64) (rounds i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn (spawn ka-client (list parent port i rounds)) (spawn-ka parent port (fx+ i 1) n rounds))))
+
+;; Sum n keep-alive client reports.
+(def- collect-ka ((n i64) (acc i64)) -> i64 !actors
+  (if (fx= n 0)
+    acc
+    (recv-match ((list 'ka ok) (collect-ka (fx- n 1) (fx+ acc ok))) ((:after 20000) acc))))
+
+;; Test f) high-rate keep-alive TCP over persistent connections.
+(def- test-keepalive () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (fail "keep-alive listen")
+      (let* ((me (self))
+             (t0 (now-us)))
+        (spawn ka-acceptor (list (car lp) 16))
+        (spawn-ka me (cdr lp) 0 16 400)
+        (let* ((ok (collect-ka 16 0))
+               (el (fx- (now-us) t0)))
+          (net/acr-tcp-close (car lp))
+          (if (not (fx= ok 6400)) (fail (cat "keep-alive rounds ok: " (str ok) "/6400")) nil)
+          (print (cat "  keepalive: rounds=6400 elapsed_ms=" (str (fx/ el 1000))))
+          t)))))
+
+;; Build a large SHA input by doubling, so the busy-home test enters one long native call.
+(def- double-payload ((s str) (n i64)) -> str
+  (if (fx= n 0) s (double-payload (cat s s) (fx- n 1))))
+
+;; Keep the worker in native hashing calls until the test deadline.
+(def- hash-until ((data str) (until i64) (last str)) -> str !io
+  (if (fx>= (now-us) until) last (hash-until data until (sha256 data))))
+
+;; Home fd on this worker, then stop polling its shard while hashing off the scheduler stack.
+(def- busy-home ((parent pid) (fd i64)) (!io !actors)
+  (let ((data (double-payload "busyhome" 22)))
+    (net/acr-udp-recv-from-opt fd 64 5)
+    (send parent 'busy-ready)
+    (send parent (list 'busy-done (hash-until data (fx+ (now-us) 450000) "")))))
+
+;; A foreign wait on an empty busy shard must wake an idle peer or use the dedicated reactor.
+(def- test-busy-home () -> bool (!io !actors)
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp)
+      (fail "busy-home bind")
+      (let ((fd (car bp)))
+        (spawn busy-home (list (self) fd))
+        (recv-match ('busy-ready t) ((:after 5000) (fail "busy-home owner did not start")))
+        (recv-timeout 25)
+        (let* ((t0 (now-us))
+               (r (net/acr-udp-recv-from-opt fd 64 35))
+               (elapsed (fx- (now-us) t0)))
+          (net/acr-udp-close fd)
+          (if (or (not (null r)) (fx< elapsed 35000) (fx>= elapsed 150000))
+            (fail (cat "busy-home timeout (us): " (str elapsed)))
+            nil)
+          (recv-match ((list 'busy-done _) t) ((:after 5000) (fail "busy-home owner did not finish"))))))))
+
+;; Run a long native call as soon as a datagram returns this worker from epoll mode.
+(def- sleeping-home ((parent pid) (fd i64) (trigger i64)) (!io !actors)
+  (let ((data (double-payload "busyhome" 22)))
+    (net/acr-udp-recv-from-opt fd 64 5)
+    (send parent 'home-ready)
+    (if (null (net/acr-udp-recv-from-opt trigger 16 2000))
+      (send parent (list 'home-done -1))
+      (let* ((started (now-us))
+             (_hash (hash-until data (fx+ started 450000) "")))
+        (send parent (list 'home-done started))))))
+
+;; Let native main start the timed foreign wait before waking the epoll-sleeping owner.
+(def- wake-home ((port i64)) (!io !actors)
+  (recv-timeout 65)
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp) (fail "wake-home bind")
+      (progn
+        (net/acr-udp-send-to (car bp) "127.0.0.1" port "go" 1000)
+        (net/acr-udp-close (car bp))))))
+
+;; Keep the foreign deadline serviceable when its owner leaves epoll for a long native call.
+(def- test-sleeping-home () -> bool (!io !actors)
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0))
+        (tp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null bp) (null tp))
+      (fail "sleeping-home bind")
+      (let ((fd (car bp)) (trigger (car tp)))
+        (spawn sleeping-home (list (self) fd trigger))
+        (recv-match ('home-ready t) ((:after 5000) (fail "sleeping-home owner did not start")))
+        (spawn wake-home (list (cdr tp)))
+        (recv-timeout 20)
+        (let* ((t0 (now-us))
+               (r (net/acr-udp-recv-from-opt fd 64 160))
+               (elapsed (fx- (now-us) t0)))
+          (net/acr-udp-close fd)
+          (net/acr-udp-close trigger)
+          (if (or (not (null r)) (fx< elapsed 160000) (fx>= elapsed 300000))
+            (fail (cat "sleeping-home timeout (us): " (str elapsed)))
+            nil)
+          (recv-match
+            ((list 'home-done started)
+             (if (and (fx> started t0) (fx< started (fx+ t0 150000))) t
+               (fail (cat "sleeping-home trigger missed the window (us): " (str (fx- started t0))))))
+            ((:after 5000) (fail "sleeping-home owner did not finish"))))))))
+
+;; Run isolated scheduler or syscall regressions, or exercise the full reactor suite.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !fs)
+  (cond
+    ((equal (cli-args) (list "nudge-only"))
+     (test-deadline-nudge)
+     (print "PASS t49_acr_reactor_inline_timers: deadline nudge")
+     0)
+    ((equal (cli-args) (list "busy-home"))
+     (test-busy-home)
+     (print "PASS t49_acr_reactor_inline_timers: busy-home timeout")
+     0)
+    ((equal (cli-args) (list "sleeping-home"))
+     (test-sleeping-home)
+     (print "PASS t49_acr_reactor_inline_timers: sleeping-home timeout")
+     0)
+    (t
+     (test-timer-storm)
+     (test-close-during-wait)
+     (test-kill-during-wait)
+     (test-reuseport-v6-udp)
+     (test-splice-sendfile)
+     (test-keepalive)
+     (test-deadline-nudge)
+     (print "PASS t49_acr_reactor_inline_timers: storm close kill reuseport v6 udp splice sendfile keepalive nudge")
+     0)))

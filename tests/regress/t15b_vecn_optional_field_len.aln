@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T15 Feature B: a shared length reached through an optional key is nil-tolerant: an absent field skips the
+;; check, a present one of the wrong length traps, also below a nested record and on the return side.
+(def (g N) ((v (f64-vec N))
+             (r (record (:w :opt (f64-vec N)) (:in (record (:z (f64-vec N)))))))
+  -> (record (:o (f64-vec N)))
+  (map ':o (get (get r ':in) ':z)))
+(def forge (x) x)
+(def chk (a b) !try (let ((r (xa-try (lambda () (g a (forge b)))))) (if (eq (vec-ref r 0) 'ok) (f64-vec-len (get (vec-ref r 1) ':o)) 'trap)))
+(def two () (f64-vec-from-list (list 1.0 2.0)))
+(def one () (f64-vec-from-list (list 1.0)))
+(def main () !try
+  (list (chk (two) (map ':in (map ':z (two)))) (chk (two) (map ':w (two) ':in (map ':z (two))))
+        (chk (two) (map ':w (one) ':in (map ':z (two)))) (chk (two) (map ':in (map ':z (one))))))

@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: effect parameter !e of trait show is not used by any method

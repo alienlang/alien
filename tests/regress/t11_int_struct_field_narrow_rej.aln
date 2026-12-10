@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: reading an `int` field never yields an `i64`.
+(struct Acc (total int))
+
+(def bad ((a Acc)) -> i64 (Acc-total a))
+
+(def main () -> i64 0)

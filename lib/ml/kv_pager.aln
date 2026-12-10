@@ -1,0 +1,1336 @@
+;;; lib/ml/kv_pager.aln -- Pure PagedKV block manager and leaf-only LRU Radix prefix cache
+;;;
+;;; 100% pure (--caps none, 0 !dyn). Manages physical KV cache block allocation,
+;;; exact seq_refs + radix_ref ownership split, copy-on-write (CoW) partial-tail
+;;; splitting, 2-phase prepare/commit transactions, first-class sequence forking,
+;;; leaf-only cascading LRU Radix eviction, namespace invalidation, and runtime
+;;; invariant verification.
+
+(module ml.kv_pager
+  (import ml.num :as num)
+  (export CacheNamespace make-cachenamespace cachenamespace-p
+          cachenamespace-weight-ver cachenamespace-adapter-id
+          cachenamespace-adapter-ver cachenamespace-quant-mode
+          CopyBlockOp make-copyblockop copyblockop-p
+          copyblockop-src-blk copyblockop-dst-blk copyblockop-valid-tokens
+          WriteSlotOp make-writeslotop writeslotop-p
+          writeslotop-phys-blk writeslotop-slot-off
+          KvApplyPlan make-kvapplyplan kvapplyplan-p
+          kvapplyplan-copy-ops kvapplyplan-write-slots
+          PagedKvConfig make-pagedkvconfig pagedkvconfig-p
+          pagedkvconfig-num-blocks pagedkvconfig-block-size
+          pagedkvconfig-max-blocks-per-seq
+          RadixEntry make-radixentry radixentry-p
+          radixentry-entry-id radixentry-parent-id radixentry-child-count
+          radixentry-ns radixentry-exact-tokens radixentry-phys-block
+          radixentry-last-tick
+          SeqKvEntry make-seqkventry seqkventry-p
+          seqkventry-ns seqkventry-blocks seqkventry-written-len
+          seqkventry-block-entry-ids seqkventry-radix-eligible
+          KvPagerState make-kvpagerstate kvpagerstate-p
+          kvpagerstate-cfg kvpagerstate-free-list kvpagerstate-seq-refs
+          kvpagerstate-radix-ref kvpagerstate-seq-tables
+          kvpagerstate-radix-nodes kvpagerstate-radix-by-id
+          kvpagerstate-next-entry-id kvpagerstate-tick
+          pager-init pager-match-prefix pager-alloc-seq pager-fork-seq
+          pager-prepare-writes pager-commit-writes pager-truncate-seq
+          pager-free-seq pager-invalidate-namespace pager-seq-block-table
+          pager-seq-len pager-check-invariants
+          pager-test-force-bucket-collision)
+
+  ;; Namespace isolating Radix prefix cache entries across weights, LoRA adapters, and quant modes.
+  (struct CacheNamespace
+    (weight-ver i64)
+    (adapter-id str)
+    (adapter-ver i64)
+    (quant-mode sym))
+
+  ;; Physical CoW block copy descriptor emitted by pager-prepare-writes for KV_POOL_APPLY.
+  (struct CopyBlockOp
+    (src-blk i64)
+    (dst-blk i64)
+    (valid-tokens i64))
+
+  ;; Physical token scatter slot descriptor emitted by pager-prepare-writes for KV_POOL_APPLY.
+  (struct WriteSlotOp
+    (phys-blk i64)
+    (slot-off i64))
+
+  ;; Plans apply all copies before any scatter writes; discard a stale plan with its prepared snapshot.
+  (struct KvApplyPlan
+    (copy-ops (list CopyBlockOp))
+    (write-slots (list WriteSlotOp)))
+
+  ;; Immutable physical pool geometry for a PagedKV manager instance.
+  (struct PagedKvConfig
+    (num-blocks i64)
+    (block-size i64)
+    (max-blocks-per-seq i64))
+
+  ;; Radix prefix tree node binding an exact block token sequence to a physical KV block.
+  (struct RadixEntry
+    (entry-id i64)
+    (parent-id i64)
+    (child-count i64)
+    (ns CacheNamespace)
+    (exact-tokens (list i64))
+    (phys-block i64)
+    (last-tick i64))
+
+  ;; Per-sequence logical block table, committed length, and Radix ancestry state.
+  (struct SeqKvEntry
+    (ns CacheNamespace)
+    (blocks (list i64))
+    (written-len i64)
+    (block-entry-ids (list i64))
+    (radix-eligible bool))
+
+  ;; Complete immutable state of the PagedKV block manager and Radix prefix cache.
+  (struct KvPagerState
+    (cfg PagedKvConfig)
+    (free-list (list i64))
+    (seq-refs (map i64 i64))
+    (radix-ref (map i64 bool))
+    (seq-tables (map i64 SeqKvEntry))
+    (radix-nodes (map str (list i64)))
+    (radix-by-id (map i64 RadixEntry))
+    (next-entry-id i64)
+    (tick i64)
+    (seq-rev-tokens (map i64 (list i64)))
+    (pending-writes (map i64 i64))
+    (hash-override-key (? str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generic list, arithmetic, and hash helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute ceil(n / d) without adding d to n near the fixnum limit.
+  (def- ceil-div ((n i64) (d i64)) -> i64
+    (if (fx<= n 0)
+      0
+      (fx+ 1 (fx/ (fx- n 1) d))))
+
+  ;; Fail closed if a lifetime counter exhausts the tagged integer range.
+  (def- next-counter ((n i64)) -> i64
+    (let ((next (fx+ n 1)))
+      (if (fx> next 0) next (error "kv_pager: counter overflow"))))
+
+  ;; Build ascending integer list [lo, hi) tail-recursively.
+  (def- range-list-loop ((cur i64) (acc (list i64))) -> (list i64)
+    (if (fx< cur 0)
+      acc
+      (range-list-loop (fx- cur 1) (cons cur acc))))
+
+  ;; Reverse an integer list into an accumulator tail-recursively.
+  (def- rev-ints-into ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      acc
+      (rev-ints-into (cdr xs) (cons (car xs) acc))))
+
+  ;; Reverse an integer list tail-recursively.
+  (def- rev-ints ((xs (list i64))) -> (list i64)
+    (rev-ints-into xs '()))
+
+  ;; Append two integer lists preserving order.
+  (def- append-ints ((xs (list i64)) (ys (list i64))) -> (list i64)
+    (rev-ints-into (rev-ints xs) ys))
+
+  ;; Gather a bounded prefix in reverse without an intermediate forward copy.
+  (def- take-ints-rev-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      acc
+      (take-ints-rev-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Take up to n leading elements in their original order.
+  (def- take-ints-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (rev-ints (take-ints-rev-loop xs n acc)))
+
+  ;; Drop up to n leading elements from an integer list.
+  (def- drop-ints ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (drop-ints (cdr xs) (fx- n 1))))
+
+  ;; Return the last element of a non-empty integer list, or -1 if empty.
+  (def- last-int ((xs (list i64))) -> i64
+    (cond
+      ((null xs) -1)
+      ((null (cdr xs)) (car xs))
+      (t (last-int (cdr xs)))))
+
+  ;; Replace the element at index idx in an integer list with val.
+  (def- set-nth-int-loop ((xs (list i64)) (idx i64) (val i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (rev-ints acc))
+      ((fx= idx 0) (rev-ints-into acc (cons val (cdr xs))))
+      (t (set-nth-int-loop (cdr xs) (fx- idx 1) val (cons (car xs) acc)))))
+
+  ;; Replace the final element of a non-empty integer list with val.
+  (def- replace-last-int ((xs (list i64)) (val i64)) -> (list i64)
+    (let ((n (length xs)))
+      (if (fx<= n 0)
+        '()
+        (set-nth-int-loop xs (fx- n 1) val '()))))
+
+  ;; Remove all occurrences of target from an integer list preserving order.
+  (def- remove-int-loop ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (rev-ints acc))
+      ((fx= (car xs) target) (remove-int-loop (cdr xs) target acc))
+      (t (remove-int-loop (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Return t iff target appears in integer list xs.
+  (def- member-int-p ((xs (list i64)) (target i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (car xs) target) t)
+      (t (member-int-p (cdr xs) target))))
+
+  ;; Build a list repeating val n times.
+  (def- repeat-int-loop ((n i64) (val i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0)
+      acc
+      (repeat-int-loop (fx- n 1) val (cons val acc))))
+
+  ;; Reverse a list of CopyBlockOp descriptors.
+  (def- rev-copy-ops-loop ((xs (list CopyBlockOp)) (acc (list CopyBlockOp))) -> (list CopyBlockOp)
+    (if (null xs)
+      acc
+      (rev-copy-ops-loop (cdr xs) (cons (car xs) acc))))
+
+  ;; Reverse a list of WriteSlotOp descriptors.
+  (def- rev-write-slots-loop ((xs (list WriteSlotOp)) (acc (list WriteSlotOp))) -> (list WriteSlotOp)
+    (if (null xs)
+      acc
+      (rev-write-slots-loop (cdr xs) (cons (car xs) acc))))
+
+  ;; Mix exactly n token IDs; callers pass a known full block or a complete stored key.
+  (def- hash120-mix-ints ((h (pair i64 i64)) (toks (list i64)) (n i64)) -> (pair i64 i64)
+    (if (fx= n 0)
+      h
+      (hash120-mix-ints (num/hash120-mix-int h (car toks)) (cdr toks) (fx- n 1))))
+
+  ;; Hash namespace fields once for a walk. In collision mode no hash work is needed.
+  (def- radix-ns-seed ((override (? str)) (ns CacheNamespace)) -> (pair i64 i64)
+    (if (null override)
+      (let* ((h0 (num/hash120-init))
+             (h1 (num/hash120-mix-int h0 (cachenamespace-weight-ver ns)))
+             (h2 (num/hash120-mix-str h1 (cachenamespace-adapter-id ns)))
+             (h3 (num/hash120-mix-int h2 (cachenamespace-adapter-ver ns))))
+        (num/hash120-mix-str h3 (str (cachenamespace-quant-mode ns))))
+      (cons 0 0)))
+
+  ;; Preserve the structural hash key without copying the token segment.
+  (def- radix-key-for-segment ((override (? str)) (seed (pair i64 i64)) (parent-id i64)
+                               (toks (list i64)) (n i64)) -> str
+    (if (null override)
+      (let* ((h1 (num/hash120-mix-int seed parent-id))
+             (h2 (num/hash120-mix-int h1 n))
+             (h3 (hash120-mix-ints h2 toks n)))
+        (cat (str (car h3)) ":" (str (cdr h3))))
+      override))
+
+  ;; Compute the key for a stored node's complete token list.
+  (def- radix-key-for ((override (? str)) (ns CacheNamespace) (parent-id i64) (toks (list i64))) -> str
+    (radix-key-for-segment override (radix-ns-seed override ns) parent-id toks (length toks)))
+
+  ;; Compare the stored full token list against the next n prompt tokens without allocating.
+  (def- same-segment-p ((stored (list i64)) (incoming (list i64)) (n i64)) -> bool
+    (cond
+      ((fx= n 0) (null stored))
+      ((or (null stored) (not (fx= (car stored) (car incoming)))) nil)
+      (t (same-segment-p (cdr stored) (cdr incoming) (fx- n 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Refcount, Radix bucket, and leaf-only LRU eviction helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Increment sequence ownership with a single lookup and no counter wrap.
+  (def- seq-ref-inc ((refs (map i64 i64)) (phys i64)) -> (map i64 i64)
+    (let ((count (get refs phys)))
+      (put refs phys (if (null count) 1 (next-counter count)))))
+
+  ;; Decrement an existing sequence reference, removing the key at zero.
+  (def- seq-ref-dec ((refs (map i64 i64)) (phys i64) (count i64)) -> (map i64 i64)
+    (cond
+      ((fx= count 1) (del refs phys))
+      ((fx> count 1) (put refs phys (fx- count 1)))
+      (t (error "kv_pager: sequence refcount underflow"))))
+
+  ;; Increment seq-refs on every physical block in blocks.
+  (def- seq-refs-inc-list ((refs (map i64 i64)) (blocks (list i64))) -> (map i64 i64)
+    (if (null blocks)
+      refs
+      (seq-refs-inc-list (seq-ref-inc refs (car blocks)) (cdr blocks))))
+
+  ;; Release each block, pushing it only on the transition to no owner.
+  (def- release-blocks-loop ((blocks (list i64)) (refs (map i64 i64))
+                             (rref (map i64 bool)) (fl (list i64))) -> (pair (map i64 i64) (list i64))
+    (if (null blocks)
+      (cons refs fl)
+      (let* ((p (car blocks))
+             (count (get refs p))
+             (refs1 (seq-ref-dec refs p (if (null count) 0 count)))
+             (fl1 (if (and (fx= count 1) (not (get rref p))) (cons p fl) fl)))
+        (release-blocks-loop (cdr blocks) refs1 rref fl1))))
+
+  ;; Scan a hash collision bucket for the unique RadixEntry matching parent-id, ns, and exact-tokens.
+  (def- find-radix-in-bucket ((bkt (list i64)) (rby (map i64 RadixEntry))
+                              (parent-id i64) (ns CacheNamespace) (toks (list i64)) (n i64)) -> (? RadixEntry)
+    (if (null bkt)
+      nil
+      (let ((ent (get rby (car bkt))))
+        (if (and (not (null ent))
+                 (fx= (radixentry-parent-id ent) parent-id)
+                 (equal (radixentry-ns ent) ns)
+                 (same-segment-p (radixentry-exact-tokens ent) toks n))
+          ent
+          (find-radix-in-bucket (cdr bkt) rby parent-id ns toks n)))))
+
+  ;; Add entry-id to the collision bucket for hkey in radix-nodes.
+  (def- radix-bucket-add ((rnodes (map str (list i64))) (hkey str) (eid i64)) -> (map str (list i64))
+    (put rnodes hkey (cons eid (get-or rnodes hkey '()))))
+
+  ;; Remove entry-id from the collision bucket for hkey, deleting empty buckets.
+  (def- radix-bucket-del ((rnodes (map str (list i64))) (hkey str) (eid i64)) -> (map str (list i64))
+    (let ((bkt (remove-int-loop (get-or rnodes hkey '()) eid '())))
+      (if (null bkt)
+        (del rnodes hkey)
+        (put rnodes hkey bkt))))
+
+  ;; A leaf is evictable only when neither a sequence nor this write batch needs it.
+  (def- evictable-p ((ent RadixEntry) (refs (map i64 i64)) (pinned (map i64 bool))) -> bool
+    (and (fx= (radixentry-child-count ent) 0)
+         (not (get refs (radixentry-phys-block ent)))
+         (not (get pinned (radixentry-phys-block ent)))))
+
+  ;; Collect the initial eviction frontier once, ignoring interior, active, and pinned entries.
+  (def- collect-leaves ((eids (list i64)) (rby (map i64 RadixEntry))
+                        (refs (map i64 i64)) (pinned (map i64 bool))
+                        (acc (list RadixEntry))) -> (list RadixEntry)
+    (if (null eids)
+      acc
+      (let ((ent (get rby (car eids))))
+        (collect-leaves (cdr eids) rby refs pinned (if (evictable-p ent refs pinned) (cons ent acc) acc)))))
+
+  ;; Return the oldest candidate and the rest; ties use the smaller entry ID.
+  (def- take-lru-leaf ((leaves (list RadixEntry)) (best RadixEntry)
+                       (rest (list RadixEntry))) -> (pair RadixEntry (list RadixEntry))
+    (if (null leaves)
+      (cons best rest)
+      (let* ((ent (car leaves))
+             (tick (radixentry-last-tick ent))
+             (best-tick (radixentry-last-tick best)))
+        (if (or (fx< tick best-tick)
+                (and (fx= tick best-tick) (fx< (radixentry-entry-id ent) (radixentry-entry-id best))))
+          (take-lru-leaf (cdr leaves) ent (cons best rest))
+          (take-lru-leaf (cdr leaves) best (cons ent rest))))))
+
+  ;; Rebuild one state, substituting field overrides in constructor order without intermediate copies.
+  (defmacro pager-state-with (st changes)
+    (let ((go (lambda (self fields pending acc)
+                (if (null fields)
+                  (if (null pending)
+                    (cons (car `(make-kvpagerstate)) (reverse acc))
+                    (error "pager-state-with: unknown, duplicate, or out-of-order field"))
+                  (let* ((field (car (car fields)))
+                         (accessor (nth 1 (car fields))))
+                    (if (and (not (null pending)) (eq field (car (car pending))))
+                      (self self (cdr fields) (cdr pending) (cons (nth 1 (car pending)) acc))
+                      (self self (cdr fields) pending (cons (list accessor st) acc))))))))
+      (go go `((cfg kvpagerstate-cfg)
+               (free-list kvpagerstate-free-list)
+               (seq-refs kvpagerstate-seq-refs)
+               (radix-ref kvpagerstate-radix-ref)
+               (seq-tables kvpagerstate-seq-tables)
+               (radix-nodes kvpagerstate-radix-nodes)
+               (radix-by-id kvpagerstate-radix-by-id)
+               (next-entry-id kvpagerstate-next-entry-id)
+               (tick kvpagerstate-tick)
+               (seq-rev-tokens kvpagerstate-seq-rev-tokens)
+               (pending-writes kvpagerstate-pending-writes)
+               (hash-override-key kvpagerstate-hash-override-key))
+          changes nil)))
+
+  ;; Remove the selected leaf, decrement its parent's child count, and recycle the block.
+  (def- evict-leaf ((st KvPagerState) (victim RadixEntry)) -> KvPagerState
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (refs (kvpagerstate-seq-refs st))
+           (eid (radixentry-entry-id victim))
+               (pid (radixentry-parent-id victim))
+               (phys (radixentry-phys-block victim))
+               (hkey (radix-key-for (kvpagerstate-hash-override-key st)
+                                    (radixentry-ns victim)
+                                    pid
+                                    (radixentry-exact-tokens victim)))
+               (rnodes1 (radix-bucket-del (kvpagerstate-radix-nodes st) hkey eid))
+               (rby1 (del rby eid))
+               (rby2 (if (fx= pid -1)
+                       rby1
+                       (let ((pent (get-or rby1 pid nil)))
+                         (if (null pent)
+                           rby1
+                           (put rby1 pid
+                                (make-radixentry
+                                  (radixentry-entry-id pent)
+                                  (radixentry-parent-id pent)
+                                  (fx- (radixentry-child-count pent) 1)
+                                  (radixentry-ns pent)
+                                  (radixentry-exact-tokens pent)
+                                  (radixentry-phys-block pent)
+                                  (radixentry-last-tick pent)))))))
+               (rref1 (del (kvpagerstate-radix-ref st) phys))
+               (fl1 (cons phys (kvpagerstate-free-list st))))
+          (pager-state-with st ((free-list fl1) (seq-refs refs) (radix-ref rref1)
+                                (radix-nodes rnodes1) (radix-by-id rby2)))))
+
+  ;; Drain the LRU frontier, adding only the parent newly exposed by each removal.
+  (def- evict-leaves ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
+                     (leaves (list RadixEntry))) -> (? KvPagerState)
+    (if (null leaves)
+      nil
+      (let* ((picked (take-lru-leaf (cdr leaves) (car leaves) '()))
+             (victim (car picked))
+             (st1 (evict-leaf st victim)))
+        (if (fx= shortfall 1)
+          st1
+          (let* ((parent (get (kvpagerstate-radix-by-id st1) (radixentry-parent-id victim)))
+                 (rest (cdr picked))
+                 (frontier (if (and (not (null parent)) (evictable-p parent (kvpagerstate-seq-refs st1) pinned))
+                             (cons parent rest)
+                             rest)))
+            (evict-leaves st1 (fx- shortfall 1) pinned frontier))))))
+
+  ;; Traverse at most the requested number of free-list cells.
+  (def- free-shortfall ((fl (list i64)) (need i64)) -> i64
+    (if (or (fx<= need 0) (null fl))
+      need
+      (free-shortfall (cdr fl) (fx- need 1))))
+
+  ;; Evict exactly the missing number of blocks, or return nil on OOM.
+  (def- ensure-free-blocks ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
+    (let ((shortfall (free-shortfall (kvpagerstate-free-list st) target-free)))
+      (if (fx<= shortfall 0)
+        st
+        (let ((rby (kvpagerstate-radix-by-id st)))
+          (evict-leaves st shortfall pinned (collect-leaves (map-keys rby) rby (kvpagerstate-seq-refs st) pinned '()))))))
+
+  ;; Pop one exclusive free physical block (evicting a non-pinned LRU leaf if free-list is empty).
+  (def- alloc-one-block ((st KvPagerState) (pinned (map i64 bool))) -> (? (pair KvPagerState i64))
+    (let ((st1 (if (null (kvpagerstate-free-list st)) (ensure-free-blocks st 1 pinned) st)))
+      (if (null st1)
+        nil
+        (let* ((fl (kvpagerstate-free-list st1))
+               (blk (car fl))
+               (fl-rest (cdr fl))
+               (refs1 (seq-ref-inc (kvpagerstate-seq-refs st1) blk)))
+          (cons
+            (pager-state-with st1 ((free-list fl-rest) (seq-refs refs1)))
+            blk)))))
+
+  ;; Rebuild radix-nodes collision buckets from radix-by-id under override key mode.
+  (def- rebuild-radix-nodes-loop ((eids (list i64)) (rby (map i64 RadixEntry))
+                                  (override (? str)) (acc (map str (list i64)))) -> (map str (list i64))
+    (if (null eids)
+      acc
+      (let* ((eid (car eids))
+             (ent (get rby eid))
+             (hkey (radix-key-for override (radixentry-ns ent)
+                                  (radixentry-parent-id ent)
+                                  (radixentry-exact-tokens ent))))
+        (rebuild-radix-nodes-loop (cdr eids) rby override (radix-bucket-add acc hkey eid)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public PagedKV lifecycle and prefix-cache API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a fresh PagedKV manager with num-blocks free physical blocks of block-size tokens.
+  (def pager-init ((num-blocks i64) (block-size i64) (max-blocks-per-seq i64)) -> KvPagerState
+    (cond
+      ((fx< num-blocks 1) (error "kv_pager: num-blocks must be >= 1"))
+      ((fx< block-size 1) (error "kv_pager: block-size must be >= 1"))
+      ((fx< max-blocks-per-seq 1) (error "kv_pager: max-blocks-per-seq must be >= 1"))
+      (t
+       (make-kvpagerstate
+         (make-pagedkvconfig num-blocks block-size max-blocks-per-seq)
+         (range-list-loop (fx- num-blocks 1) '())
+         (map)
+         (map)
+         (map)
+         (map)
+         (map)
+         1
+         0
+         (map)
+         (map)
+         nil))))
+
+  ;; Override Radix hash key generation for deterministic collision-bucket testing (nil restores hash120).
+  (def pager-test-force-bucket-collision ((st KvPagerState) (forced-key (? str))) -> KvPagerState
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (rnodes1 (rebuild-radix-nodes-loop (map-keys rby) rby forced-key (map))))
+      (pager-state-with st ((radix-nodes rnodes1) (radix-by-id rby)
+                            (hash-override-key forced-key)))))
+
+  ;; Walk full block-size chunks matching Radix ancestry, updating LRU ticks without mutating seq-refs.
+  (def- match-prefix-loop ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
+                           (rem-toks (list i64)) (rem-blocks i64) (bsz i64) (cur-parent i64)
+                           (acc-blks (list i64)) (acc-eids (list i64)))
+      -> (pair KvPagerState (tuple (list i64) (list i64) i64))
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (hit (if (fx<= rem-blocks 0)
+                  nil
+                  (let* ((hkey (radix-key-for-segment (kvpagerstate-hash-override-key st)
+                                                      seed cur-parent rem-toks bsz))
+                         (bkt (get (kvpagerstate-radix-nodes st) hkey)))
+                    (find-radix-in-bucket bkt rby cur-parent ns rem-toks bsz)))))
+      (if (null hit)
+        (cons st (vec (rev-ints acc-blks) (rev-ints acc-eids) (fx* (length acc-blks) bsz)))
+        (let* ((eid (radixentry-entry-id hit))
+               (phys (radixentry-phys-block hit))
+               (tick1 (next-counter (kvpagerstate-tick st)))
+               (hit1 (make-radixentry eid (radixentry-parent-id hit) (radixentry-child-count hit)
+                                      (radixentry-ns hit) (radixentry-exact-tokens hit) phys tick1))
+               (st1 (pager-state-with st ((radix-by-id (put rby eid hit1)) (tick tick1)))))
+          (match-prefix-loop st1 ns seed (drop-ints rem-toks bsz) (fx- rem-blocks 1)
+                             bsz eid (cons phys acc-blks) (cons eid acc-eids))))))
+
+  ;; Reuse the caller's prompt length and skip hashing on an empty cache or a too-short prompt.
+  (def- match-prefix-known-length ((st KvPagerState) (ns CacheNamespace) (prompt-ids (list i64))
+                                    (plen i64) (bsz i64))
+      -> (pair KvPagerState (tuple (list i64) (list i64) i64))
+    (if (or (fx<= plen bsz) (fx= (len (kvpagerstate-radix-by-id st)) 0))
+      (cons st (vec '() '() 0))
+      (match-prefix-loop st ns (radix-ns-seed (kvpagerstate-hash-override-key st) ns)
+                         prompt-ids (fx/ (fx- plen 1) bsz) bsz -1 '() '())))
+
+  ;; Match the longest Radix prefix leaving at least 1 prompt token uncached, returning (st . (tuple blocks eids matched-tokens)).
+  (def pager-match-prefix ((st KvPagerState) (ns CacheNamespace) (prompt-ids (list i64)))
+      -> (pair KvPagerState (tuple (list i64) (list i64) i64))
+    (match-prefix-known-length st ns prompt-ids (length prompt-ids)
+                               (pagedkvconfig-block-size (kvpagerstate-cfg st))))
+
+  ;; Admit a sequence with Radix prefix reuse and atomic leaf-only LRU eviction; returns ('ok . next-st) or ('err . msg).
+  (def pager-alloc-seq ((st KvPagerState) (seq-id i64) (ns CacheNamespace) (prompt-ids (list i64))) -> (pair sym any)
+    (let* ((cfg (kvpagerstate-cfg st))
+           (bsz (pagedkvconfig-block-size cfg))
+           (max-blks (pagedkvconfig-max-blocks-per-seq cfg))
+           (plen (length prompt-ids))
+           (prompt-blocks (ceil-div plen bsz)))
+      (cond
+        ((not (fx= (len (kvpagerstate-pending-writes st)) 0))
+         (cons 'err "uncommitted pending writes"))
+        ((has (kvpagerstate-seq-tables st) seq-id)
+         (cons 'err "duplicate seq_id"))
+        ((fx< plen 1)
+         (cons 'err "empty prompt"))
+        ((fx> prompt-blocks max-blks)
+         (cons 'err "prompt exceeds max_blocks_per_seq"))
+        ((fx> prompt-blocks (pagedkvconfig-num-blocks cfg))
+         (cons 'err "OOM"))
+        (t
+         (let* ((mr (match-prefix-known-length st ns prompt-ids plen bsz))
+                (st1 (car mr))
+                (mtup (cdr mr))
+                (matched-blks (at mtup 0))
+                (matched-eids (at mtup 1))
+                (matched-toks (at mtup 2))
+                (needed (fx- prompt-blocks (fx/ matched-toks bsz)))
+                ;; Increment seq_refs on matched blocks first so eviction cannot touch them.
+                (refs-attached (seq-refs-inc-list (kvpagerstate-seq-refs st1) matched-blks))
+                (st2 (pager-state-with st1 ((cfg cfg) (seq-refs refs-attached))))
+                (st3 (ensure-free-blocks st2 needed (map))))
+           (if (null st3)
+             (cons 'err "OOM")
+             (let* ((entry (make-seqkventry ns matched-blks matched-toks matched-eids t))
+                    (rev-matched (take-ints-rev-loop prompt-ids matched-toks '()))
+                    (st4 (pager-state-with st3
+                           ((cfg cfg)
+                            (seq-tables (put (kvpagerstate-seq-tables st3) seq-id entry))
+                            (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st3) seq-id rev-matched))))))
+               (cons 'ok st4))))))))
+
+  ;; Clone an active sequence (including partial tail block) into dst-seq-id, incrementing seq_refs on all blocks.
+  (def pager-fork-seq ((st KvPagerState) (src-seq-id i64) (dst-seq-id i64)) -> (pair sym any)
+    (cond
+      ((not (fx= (len (kvpagerstate-pending-writes st)) 0))
+       (cons 'err "uncommitted pending writes"))
+      ((not (has (kvpagerstate-seq-tables st) src-seq-id))
+       (cons 'err "unknown src_seq_id"))
+      ((has (kvpagerstate-seq-tables st) dst-seq-id)
+       (cons 'err "duplicate dst_seq_id"))
+      (t
+       (let* ((src (get (kvpagerstate-seq-tables st) src-seq-id))
+              (refs1 (seq-refs-inc-list (kvpagerstate-seq-refs st) (seqkventry-blocks src)))
+              (rev-src (get-or (kvpagerstate-seq-rev-tokens st) src-seq-id '()))
+              (st1 (pager-state-with st
+                     ((seq-refs refs1)
+                      (seq-tables (put (kvpagerstate-seq-tables st) dst-seq-id src))
+                      (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) dst-seq-id rev-src))))))
+         (cons 'ok st1)))))
+
+  ;; Emit the contiguous offsets of one block in reverse plan order.
+  (def- emit-slot-run ((phys i64) (off i64) (end i64) (acc (list WriteSlotOp))) -> (list WriteSlotOp)
+    (if (fx>= off end)
+      acc
+      (emit-slot-run phys (fx+ off 1) end (cons (make-writeslotop phys off) acc))))
+
+  ;; Finalize the sequence's table once after appending all fresh blocks.
+  (def- finish-seq-prepare ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
+                            (blks (list i64)) (new-blks (list i64)) (replaced bool)) -> KvPagerState
+    (if (and (null new-blks) (not replaced))
+      st
+      (let ((entry (make-seqkventry (seqkventry-ns seq)
+                                    (if (null new-blks) blks (append-ints blks (rev-ints new-blks)))
+                                    (seqkventry-written-len seq) (seqkventry-block-entry-ids seq)
+                                    (seqkventry-radix-eligible seq))))
+        (pager-state-with st ((seq-tables (put (kvpagerstate-seq-tables st) seq-id entry)))))))
+
+  ;; Allocate new blocks in physical allocation order and emit their slot runs.
+  (def- prepare-new-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks (list i64))
+                            (rem i64) (bsz i64) (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
+                            (rev-slots (list WriteSlotOp)) (new-blks (list i64)) (replaced bool))
+      -> (pair sym any)
+    (if (fx= rem 0)
+      (cons 'ok (vec (finish-seq-prepare st seq-id seq blks new-blks replaced)
+                     pinned rev-copies rev-slots))
+      (let ((ar (alloc-one-block st pinned)))
+        (if (null ar)
+          (cons 'err "OOM")
+          (let* ((phys (cdr ar))
+                 (count (if (fx< rem bsz) rem bsz)))
+            (prepare-new-blocks (car ar) seq-id seq blks (fx- rem count) bsz pinned rev-copies
+                                (emit-slot-run phys 0 count rev-slots) (cons phys new-blks) replaced))))))
+
+  ;; Prepare an existing partial tail once, using CoW before emitting writes if it is not exclusive.
+  (def- prepare-seq-tokens ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (rem i64) (bsz i64)
+                            (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
+                            (rev-slots (list WriteSlotOp))) -> (pair sym any)
+    (let* ((blks (seqkventry-blocks seq))
+           (off (fxmod (seqkventry-written-len seq) bsz)))
+      (if (or (fx= rem 0) (fx= off 0))
+        (prepare-new-blocks st seq-id seq blks rem bsz pinned rev-copies rev-slots '() nil)
+        (let* ((tail (last-int blks))
+               (refs (kvpagerstate-seq-refs st))
+               (count (get-or refs tail 0))
+               (left (fx- bsz off))
+               (write-count (if (fx< rem left) rem left))
+               (end-off (fx+ off write-count))
+               (rem1 (fx- rem write-count)))
+          (if (and (fx= count 1) (not (get (kvpagerstate-radix-ref st) tail)))
+            (prepare-new-blocks st seq-id seq blks rem1 bsz pinned rev-copies
+                                (emit-slot-run tail off end-off rev-slots) '() nil)
+            ;; The source remains active until allocation completes, then stays pinned for the batch.
+            (let ((ar (alloc-one-block st pinned)))
+              (if (null ar)
+                (cons 'err "OOM")
+                (let* ((st1 (car ar))
+                       (dst (cdr ar))
+                       (refs1 (seq-ref-dec (kvpagerstate-seq-refs st1) tail count))
+                       (st2 (pager-state-with st1 ((seq-refs refs1)))))
+                  (prepare-new-blocks st2 seq-id seq (replace-last-int blks dst) rem1 bsz
+                                      (put pinned tail t) (cons (make-copyblockop tail dst off) rev-copies)
+                                      (emit-slot-run dst off end-off rev-slots) '() t)))))))))
+
+  ;; Process all (seq-id . num-new-tokens) entries in a pager-prepare-writes batch atomically.
+  (def- prepare-batch-loop ((st KvPagerState) (reqs (list (pair i64 i64)))
+                             (seen-seqs (map i64 bool)) (pinned (map i64 bool))
+                             (pending (map i64 i64))
+                             (rev-copies (list CopyBlockOp))
+                             (rev-slots (list WriteSlotOp)))
+      -> (pair sym any)
+    (if (null reqs)
+      (let* ((st-final (pager-state-with st ((pending-writes pending))))
+             (plan (make-kvapplyplan
+                     (rev-copy-ops-loop rev-copies '())
+                     (rev-write-slots-loop rev-slots '()))))
+        (cons 'ok (cons st-final plan)))
+      (let* ((req (car reqs))
+             (seq-id (car req))
+             (num-new (cdr req))
+             (cfg (kvpagerstate-cfg st))
+             (bsz (pagedkvconfig-block-size cfg))
+             (max-blks (pagedkvconfig-max-blocks-per-seq cfg)))
+        (cond
+          ((has seen-seqs seq-id)
+           (cons 'err "duplicate seq_id in write reqs"))
+          ((not (has (kvpagerstate-seq-tables st) seq-id))
+           (cons 'err "unknown seq_id"))
+          ((fx< num-new 0)
+           (cons 'err "negative num_new_tokens"))
+          (t
+           (let* ((seq (get (kvpagerstate-seq-tables st) seq-id))
+                  (wlen (seqkventry-written-len seq)))
+             (if (fx> num-new (fx- 1152921504606846975 wlen))
+               (cons 'err "write exceeds fixnum length")
+               (let ((next-blocks (ceil-div (fx+ wlen num-new) bsz)))
+                 (cond
+                   ((fx> next-blocks max-blks) (cons 'err "write exceeds max_blocks_per_seq"))
+                   ((fx> next-blocks (pagedkvconfig-num-blocks cfg)) (cons 'err "OOM"))
+                   (t
+                    (let ((sr (prepare-seq-tokens st seq-id seq num-new bsz pinned rev-copies rev-slots)))
+                      (if (eq (car sr) 'err)
+                        sr
+                        (let* ((tup (cdr sr))
+                               (st1 (at tup 0))
+                               (pinned1 (at tup 1))
+                               (copies1 (at tup 2))
+                               (slots1 (at tup 3))
+                               (pending1 (if (fx> num-new 0) (put pending seq-id num-new) pending)))
+                          (prepare-batch-loop st1 (cdr reqs) (put seen-seqs seq-id t)
+                                              pinned1 pending1 copies1 slots1))))))))))))))
+
+  ;; Phase 1 of 2-phase write: allocate CoW/fresh blocks and return ('ok . (st-prepared . KvApplyPlan)) or ('err . msg).
+  (def pager-prepare-writes ((st KvPagerState) (reqs (list (pair i64 i64)))) -> (pair sym any)
+    (if (not (fx= (len (kvpagerstate-pending-writes st)) 0))
+      (cons 'err "pending writes already open")
+      (prepare-batch-loop st reqs (map) (map) (map) '() '())))
+
+  ;; Update cache ownership for a full block, returning its canonical ID and physical block.
+  (def- cache-full-block ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
+                          (pid i64) (phys i64) (toks (list i64)) (bsz i64))
+      -> (tuple KvPagerState i64 i64)
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (rnodes (kvpagerstate-radix-nodes st))
+           (refs (kvpagerstate-seq-refs st))
+           (rref (kvpagerstate-radix-ref st))
+           (free (kvpagerstate-free-list st))
+           (override (kvpagerstate-hash-override-key st))
+           (hkey (radix-key-for-segment override seed pid toks bsz))
+           (existing (find-radix-in-bucket (get rnodes hkey) rby pid ns toks bsz)))
+      (cond
+        ((not (null existing))
+         (let* ((eid (radixentry-entry-id existing))
+                (canonical (radixentry-phys-block existing))
+                (same (fx= phys canonical))
+                (count (if same 0 (get-or refs phys 0)))
+                (refs1 (if same refs (seq-ref-dec (seq-ref-inc refs canonical) phys count)))
+                (free1 (if (and (fx= count 1) (not (get rref phys))) (cons phys free) free))
+                (tick (next-counter (kvpagerstate-tick st)))
+                (ent (make-radixentry eid pid (radixentry-child-count existing) (radixentry-ns existing)
+                                      (radixentry-exact-tokens existing) canonical tick)))
+           (vec (make-kvpagerstate (kvpagerstate-cfg st) free1 refs1 rref (kvpagerstate-seq-tables st)
+                                    rnodes (put rby eid ent) (kvpagerstate-next-entry-id st) tick
+                                    (kvpagerstate-seq-rev-tokens st) (kvpagerstate-pending-writes st) override)
+                eid canonical)))
+        ((get rref phys) (vec st -1 phys))
+        (t
+         (let* ((eid (kvpagerstate-next-entry-id st))
+                (tick (next-counter (kvpagerstate-tick st)))
+                (ent (make-radixentry eid pid 0 ns (take-ints-loop toks bsz '()) phys tick))
+                (rby1 (put rby eid ent))
+                (parent (get rby pid))
+                (rby2 (if (null parent)
+                        rby1
+                        (put rby1 pid (make-radixentry pid (radixentry-parent-id parent)
+                                                     (next-counter (radixentry-child-count parent))
+                                                     (radixentry-ns parent) (radixentry-exact-tokens parent)
+                                                     (radixentry-phys-block parent) (radixentry-last-tick parent))))))
+           (vec (make-kvpagerstate (kvpagerstate-cfg st) free refs (put rref phys t) (kvpagerstate-seq-tables st)
+                                    (radix-bucket-add rnodes hkey eid) rby2 (next-counter eid) tick
+                                    (kvpagerstate-seq-rev-tokens st) (kvpagerstate-pending-writes st) override)
+                eid phys))))))
+
+  ;; Walk newly full blocks once, keeping canonical IDs and replacements in reverse order.
+  (def- register-full-blocks-loop ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
+                                   (left i64) (toks (list i64)) (blks (list i64)) (bsz i64)
+                                   (pid i64) (rev-eids (list i64)) (rev-phys (list i64)) (replaced bool))
+      -> (tuple KvPagerState (list i64) (list i64))
+    (cond
+      ((fx= left 0)
+       (vec st (rev-ints rev-eids) (if replaced (rev-ints-into rev-phys blks) '())))
+      ((and (fx= pid -1) (not (null rev-eids)))
+       ;; A missing parent prevents publishing this block and every descendant in this sequence.
+       (vec st (rev-ints (repeat-int-loop left -1 rev-eids))
+            (if replaced (rev-ints-into rev-phys blks) '())))
+      (t
+       (let* ((phys (car blks))
+              (res (cache-full-block st ns seed pid phys toks bsz))
+              (eid (at res 1))
+              (phys1 (at res 2)))
+         (register-full-blocks-loop (at res 0) ns seed (fx- left 1) (drop-ints toks bsz) (cdr blks) bsz
+                                    eid (cons eid rev-eids) (cons phys1 rev-phys)
+                                    (or replaced (not (fx= phys phys1))))))))
+
+  ;; Publish the sequence's updated ancestry and any canonicalized physical block IDs once.
+  (def- register-full-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
+                              (old-full i64) (new-full i64) (toks (list i64)) (bsz i64)) -> KvPagerState
+    (let* ((eids (seqkventry-block-entry-ids seq))
+           (blks (seqkventry-blocks seq))
+           (ns (seqkventry-ns seq))
+           (eligible (seqkventry-radix-eligible seq))
+           (rev-eids (rev-ints eids))
+           (pid (if (null rev-eids) -1 (car rev-eids)))
+           (left (fx- new-full old-full))
+           (res (if (and eligible (or (null rev-eids) (has (kvpagerstate-radix-by-id st) pid)))
+                  (register-full-blocks-loop st ns (radix-ns-seed (kvpagerstate-hash-override-key st) ns)
+                                             left toks (drop-ints blks old-full) bsz pid rev-eids '() nil)
+                  (vec st (rev-ints (repeat-int-loop left -1 rev-eids)) '())))
+           (st1 (at res 0))
+           (suffix (at res 2))
+           (blks1 (if (null suffix) blks (rev-ints-into (take-ints-rev-loop blks old-full '()) suffix)))
+           (entry (make-seqkventry ns blks1 (seqkventry-written-len seq) (at res 1) eligible)))
+      (pager-state-with st1 ((seq-tables (put (kvpagerstate-seq-tables st1) seq-id entry))))))
+
+  ;; Commit token lists for each prepared sequence and register newly completed full blocks.
+  (def- commit-batch-loop ((st KvPagerState) (items (list (pair i64 (list i64))))
+                            (seen (map i64 bool)) (rem-pending (map i64 i64))) -> (pair sym any)
+    (if (null items)
+      (if (not (fx= (len rem-pending) 0))
+        (cons 'err "missing prepared sequences in commit")
+        (cons 'ok
+              (pager-state-with st ((pending-writes (map))))))
+      (let* ((item (car items))
+             (seq-id (car item))
+             (toks (cdr item))
+             (ntoks (length toks))
+             (expected (get-or rem-pending seq-id 0)))
+        (cond
+          ((has seen seq-id)
+           (cons 'err "duplicate seq_id in commit"))
+          ((not (has (kvpagerstate-seq-tables st) seq-id))
+           (cons 'err "unknown seq_id in commit"))
+          ((not (fx= ntoks expected))
+           (cons 'err "commit token count mismatches prepared write count"))
+          (t
+           (let* ((bsz (pagedkvconfig-block-size (kvpagerstate-cfg st)))
+                  (seq (get (kvpagerstate-seq-tables st) seq-id))
+                  (old-len (seqkventry-written-len seq))
+                  (new-len (fx+ old-len ntoks))
+                  (old-full (fx/ old-len bsz))
+                  (new-full (fx/ new-len bsz))
+                  (old-rev (get-or (kvpagerstate-seq-rev-tokens st) seq-id '()))
+                  (new-rev (rev-ints-into toks old-rev))
+                  (seq1 (make-seqkventry
+                          (seqkventry-ns seq)
+                          (seqkventry-blocks seq)
+                          new-len
+                          (seqkventry-block-entry-ids seq)
+                          (seqkventry-radix-eligible seq)))
+                  (rem-pending1 (del rem-pending seq-id))
+                  (st1 (pager-state-with st
+                         ((seq-tables (put (kvpagerstate-seq-tables st) seq-id seq1))
+                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))
+                          (pending-writes rem-pending1))))
+                  (st2 (if (fx> new-full old-full)
+                         (let* ((tail-rem (fxmod new-len bsz))
+                                (full-span (fx* (fx- new-full old-full) bsz))
+                                (newly-full-toks (take-ints-rev-loop (drop-ints new-rev tail-rem) full-span '())))
+                           (register-full-blocks st1 seq-id seq1 old-full new-full newly-full-toks bsz))
+                         st1)))
+             (commit-batch-loop st2 (cdr items) (put seen seq-id t) rem-pending1)))))))
+
+  ;; Phase 2 of 2-phase write: advance written_len and register newly completed full blocks into Radix.
+  (def pager-commit-writes ((st KvPagerState) (tokens-by-seq (list (pair i64 (list i64))))) -> (pair sym any)
+    (commit-batch-loop st tokens-by-seq (map) (kvpagerstate-pending-writes st)))
+
+  ;; Truncate a sequence to 0 <= new-len <= written_len, releasing dropped blocks and truncating Radix ancestry.
+  (def pager-truncate-seq ((st KvPagerState) (seq-id i64) (new-len i64)) -> (pair sym any)
+    (cond
+      ((not (fx= (len (kvpagerstate-pending-writes st)) 0))
+       (cons 'err "uncommitted pending writes"))
+      ((not (has (kvpagerstate-seq-tables st) seq-id))
+       (cons 'err "unknown seq_id"))
+      (t
+       (let* ((seq (get (kvpagerstate-seq-tables st) seq-id))
+              (old-len (seqkventry-written-len seq))
+              (bsz (pagedkvconfig-block-size (kvpagerstate-cfg st))))
+         (if (or (fx< new-len 0) (fx> new-len old-len))
+           (cons 'err "invalid truncate length")
+           (let* ((keep-blks-cnt (ceil-div new-len bsz))
+                  (keep-full-cnt (fx/ new-len bsz))
+                  (blks (seqkventry-blocks seq))
+                  (kept-blks (take-ints-loop blks keep-blks-cnt '()))
+                  (drop-blks (drop-ints blks keep-blks-cnt))
+                  (rel (release-blocks-loop drop-blks (kvpagerstate-seq-refs st)
+                                            (kvpagerstate-radix-ref st)
+                                            (kvpagerstate-free-list st)))
+                  (refs1 (car rel))
+                  (fl1 (cdr rel))
+                  (kept-eids (take-ints-loop (seqkventry-block-entry-ids seq) keep-full-cnt '()))
+                  (seq1 (make-seqkventry (seqkventry-ns seq) kept-blks new-len kept-eids
+                                         (seqkventry-radix-eligible seq)))
+                  (old-rev (get-or (kvpagerstate-seq-rev-tokens st) seq-id '()))
+                  (new-rev (drop-ints old-rev (fx- old-len new-len)))
+                  (st1 (pager-state-with st
+                         ((free-list fl1) (seq-refs refs1)
+                          (seq-tables (put (kvpagerstate-seq-tables st) seq-id seq1))
+                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))))))
+             (cons 'ok st1)))))))
+
+  ;; Release a sequence, decrementing seq_refs and returning non-radix zero-ref blocks to free-list.
+  (def pager-free-seq ((st KvPagerState) (seq-id i64)) -> KvPagerState
+    (if (not (has (kvpagerstate-seq-tables st) seq-id))
+      st
+      (let* ((seq (get (kvpagerstate-seq-tables st) seq-id))
+             (rel (release-blocks-loop (seqkventry-blocks seq)
+                                       (kvpagerstate-seq-refs st)
+                                       (kvpagerstate-radix-ref st)
+                                       (kvpagerstate-free-list st))))
+        (make-kvpagerstate
+          (kvpagerstate-cfg st)
+          (cdr rel)
+          (car rel)
+          (kvpagerstate-radix-ref st)
+          (del (kvpagerstate-seq-tables st) seq-id)
+          (kvpagerstate-radix-nodes st)
+          (kvpagerstate-radix-by-id st)
+          (kvpagerstate-next-entry-id st)
+          (kvpagerstate-tick st)
+          (del (kvpagerstate-seq-rev-tokens st) seq-id)
+          (del (kvpagerstate-pending-writes st) seq-id)
+          (kvpagerstate-hash-override-key st)))))
+
+  ;; Collect initial Radix entry IDs matching ns-pred into a set.
+  (def- (collect-matching-radix-loop !e) ((eids (list i64)) (rby (map i64 RadixEntry))
+                                          (ns-pred (fn (CacheNamespace) bool !e))
+                                          (acc (map i64 bool))) -> (map i64 bool) !e
+    (if (null eids)
+      acc
+      (let* ((eid (car eids))
+             (ent (get rby eid))
+             (acc1 (if (funcall ns-pred (radixentry-ns ent)) (put acc eid t) acc)))
+        (collect-matching-radix-loop (cdr eids) rby ns-pred acc1))))
+
+  ;; Expand removal set to include any descendant whose parent is already marked for removal.
+  (def- close-descendants-pass ((eids (list i64)) (rby (map i64 RadixEntry))
+                                (rem-set (map i64 bool)) (changed bool)) -> (pair (map i64 bool) bool)
+    (if (null eids)
+      (cons rem-set changed)
+      (let* ((eid (car eids))
+             (ent (get rby eid))
+             (pid (radixentry-parent-id ent)))
+        (if (and (not (has rem-set eid)) (not (fx= pid -1)) (has rem-set pid))
+          (close-descendants-pass (cdr eids) rby (put rem-set eid t) t)
+          (close-descendants-pass (cdr eids) rby rem-set changed)))))
+
+  ;; Fixpoint transitive closure of descendants under a Radix removal set.
+  (def- close-descendants-fixpoint ((rby (map i64 RadixEntry)) (rem-set (map i64 bool))) -> (map i64 bool)
+    (let ((res (close-descendants-pass (map-keys rby) rby rem-set nil)))
+      (if (cdr res)
+        (close-descendants-fixpoint rby (car res))
+        (car res))))
+
+  ;; Remove one pass of leaf nodes (child_count == 0) in rem-set from Radix state.
+  (def- invalidate-bottom-up-pass ((eids (list i64)) (st KvPagerState)
+                                   (rem-set (map i64 bool)) (removed-any bool))
+      -> (tuple KvPagerState (map i64 bool) bool)
+    (if (null eids)
+      (vec st rem-set removed-any)
+      (let* ((eid (car eids))
+             (rby (kvpagerstate-radix-by-id st))
+             (ent (get-or rby eid nil)))
+        (if (or (null ent) (not (fx= (radixentry-child-count ent) 0)))
+          (invalidate-bottom-up-pass (cdr eids) st rem-set removed-any)
+          (let* ((pid (radixentry-parent-id ent))
+                 (phys (radixentry-phys-block ent))
+                 (hkey (radix-key-for (kvpagerstate-hash-override-key st)
+                                      (radixentry-ns ent)
+                                      pid
+                                      (radixentry-exact-tokens ent)))
+                 (rnodes1 (radix-bucket-del (kvpagerstate-radix-nodes st) hkey eid))
+                 (rby1 (del rby eid))
+                 (rby2 (if (fx= pid -1)
+                         rby1
+                         (let ((pent (get-or rby1 pid nil)))
+                           (if (null pent)
+                             rby1
+                             (put rby1 pid
+                                  (make-radixentry
+                                    (radixentry-entry-id pent)
+                                    (radixentry-parent-id pent)
+                                    (fx- (radixentry-child-count pent) 1)
+                                    (radixentry-ns pent)
+                                    (radixentry-exact-tokens pent)
+                                    (radixentry-phys-block pent)
+                                    (radixentry-last-tick pent)))))))
+                 (rref1 (del (kvpagerstate-radix-ref st) phys))
+                 (refs (kvpagerstate-seq-refs st))
+                 (fl1 (if (fx= (get-or refs phys 0) 0)
+                        (cons phys (kvpagerstate-free-list st))
+                        (kvpagerstate-free-list st)))
+                 (st1 (make-kvpagerstate
+                        (kvpagerstate-cfg st)
+                        fl1
+                        refs
+                        rref1
+                        (kvpagerstate-seq-tables st)
+                        rnodes1
+                        rby2
+                        (kvpagerstate-next-entry-id st)
+                        (kvpagerstate-tick st)
+                        (kvpagerstate-seq-rev-tokens st)
+                        (kvpagerstate-pending-writes st)
+                        (kvpagerstate-hash-override-key st))))
+            (invalidate-bottom-up-pass (cdr eids) st1 (del rem-set eid) t))))))
+
+  ;; Repeatedly strip leaves in rem-set bottom-up until all invalidated Radix nodes are removed.
+  (def- invalidate-bottom-up-loop ((st KvPagerState) (rem-set (map i64 bool))) -> KvPagerState
+    (if (fx= (len rem-set) 0)
+      st
+      (let* ((res (invalidate-bottom-up-pass (map-keys rem-set) st rem-set nil))
+             (st1 (at res 0))
+             (rem1 (at res 1))
+             (prog (at res 2)))
+        (if prog
+          (invalidate-bottom-up-loop st1 rem1)
+          st1))))
+
+  ;; Check whether any entry ID in eids belongs to removed-set.
+  (def- any-eid-in-set-p ((eids (list i64)) (removed (map i64 bool))) -> bool
+    (cond
+      ((null eids) nil)
+      ((has removed (car eids)) t)
+      (t (any-eid-in-set-p (cdr eids) removed))))
+
+  ;; Mark active sequences matching ns-pred (or referencing removed nodes) as radix-ineligible with cleared entry IDs.
+  (def- (disarm-active-seqs-loop !e) ((sids (list i64)) (stbls (map i64 SeqKvEntry))
+                                      (ns-pred (fn (CacheNamespace) bool !e))
+                                      (removed (map i64 bool))) -> (map i64 SeqKvEntry) !e
+    (if (null sids)
+      stbls
+      (let* ((sid (car sids))
+             (seq (get stbls sid))
+             (eids (seqkventry-block-entry-ids seq))
+             (affected (or (funcall ns-pred (seqkventry-ns seq))
+                           (any-eid-in-set-p eids removed))))
+        (if affected
+          (let ((seq1 (make-seqkventry
+                        (seqkventry-ns seq)
+                        (seqkventry-blocks seq)
+                        (seqkventry-written-len seq)
+                        (repeat-int-loop (length eids) -1 '())
+                        nil)))
+            (disarm-active-seqs-loop (cdr sids) (put stbls sid seq1) ns-pred removed))
+          (disarm-active-seqs-loop (cdr sids) stbls ns-pred removed)))))
+
+  ;; Invalidate matching Radix entries bottom-up, freeing unreferenced blocks and disarming matching active sequences.
+  (def (pager-invalidate-namespace !e) ((st KvPagerState) (ns-pred (fn (CacheNamespace) bool !e))) -> KvPagerState !e
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (init-rem (collect-matching-radix-loop (map-keys rby) rby ns-pred (map)))
+           (full-rem (close-descendants-fixpoint rby init-rem))
+           (st1 (invalidate-bottom-up-loop st full-rem))
+           (stbls1 (disarm-active-seqs-loop (map-keys (kvpagerstate-seq-tables st1))
+                                            (kvpagerstate-seq-tables st1)
+                                            ns-pred full-rem)))
+      (make-kvpagerstate
+        (kvpagerstate-cfg st1)
+        (kvpagerstate-free-list st1)
+        (kvpagerstate-seq-refs st1)
+        (kvpagerstate-radix-ref st1)
+        stbls1
+        (kvpagerstate-radix-nodes st1)
+        (kvpagerstate-radix-by-id st1)
+        (kvpagerstate-next-entry-id st1)
+        (kvpagerstate-tick st1)
+        (kvpagerstate-seq-rev-tokens st1)
+        (kvpagerstate-pending-writes st1)
+        (kvpagerstate-hash-override-key st1))))
+
+  ;; Gather only the requested prefix and build its padding without recounting or appending a copy.
+  (def- block-table-loop ((xs (list i64)) (left i64) (rev (list i64))) -> (list i64)
+    (cond
+      ((fx= left 0) (rev-ints rev))
+      ((null xs) (rev-ints-into rev (repeat-int-loop left -1 nil)))
+      (t (block-table-loop (cdr xs) (fx- left 1) (cons (car xs) rev)))))
+
+  ;; Return seq-id's physical block table padded with -1 to exact length max-blocks.
+  (def pager-seq-block-table ((st KvPagerState) (seq-id i64) (max-blocks i64)) -> (list i64)
+    (if (fx<= max-blocks 0)
+      nil
+      (let ((seq (get-or (kvpagerstate-seq-tables st) seq-id nil)))
+        (block-table-loop (if (null seq) nil (seqkventry-blocks seq)) max-blocks nil))))
+
+  ;; Return seq-id's committed KV written length, or -1 if seq-id is not active.
+  (def pager-seq-len ((st KvPagerState) (seq-id i64)) -> i64
+    (let ((seq (get-or (kvpagerstate-seq-tables st) seq-id nil)))
+      (if (null seq)
+        -1
+        (seqkventry-written-len seq))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Runtime invariant checker (verifies all 7 structural and conservation invariants)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify free-list entries are distinct, in [0, num-blocks), and have zero seq-refs and no radix-ref.
+  (def- check-free-list-loop ((fl (list i64)) (num-blocks i64)
+                              (refs (map i64 i64)) (rref (map i64 bool))
+                              (seen (map i64 bool))) -> (pair sym any)
+    (if (null fl)
+      (cons 'ok seen)
+      (let ((p (car fl)))
+        (cond
+          ((or (fx< p 0) (fx>= p num-blocks))
+           (cons 'err (cat "inv(a): free block out of bounds: " (str p))))
+          ((has seen p)
+           (cons 'err (cat "inv(a): duplicate block in free_list: " (str p))))
+          ((fx> (get-or refs p 0) 0)
+           (cons 'err (cat "inv(b): free block has seq_refs > 0: " (str p))))
+          ((get-or rref p nil)
+           (cons 'err (cat "inv(b): free block has radix_ref == t: " (str p))))
+          (t (check-free-list-loop (cdr fl) num-blocks refs rref (put seen p t)))))))
+
+  ;; Accumulate reference counts without admitting an aliased logical block within one sequence.
+  (def- accum-seq-blocks-loop ((blks (list i64)) (num-blocks i64)
+                               (acc (map i64 i64)) (seen (map i64 bool))) -> (pair sym any)
+    (if (null blks)
+      (cons 'ok acc)
+      (let ((p (car blks)))
+        (cond
+          ((or (fx< p 0) (fx>= p num-blocks))
+           (cons 'err (cat "inv(c): seq block out of bounds: " (str p))))
+          ((has seen p) (cons 'err (cat "inv(c): duplicate phys block within sequence: " (str p))))
+          (t (accum-seq-blocks-loop (cdr blks) num-blocks (seq-ref-inc acc p) (put seen p t)))))))
+
+  ;; Verify full-block ancestry agrees with the sequence's namespace, tokens and physical table.
+  (def- check-seq-eids-loop ((eids (list i64)) (blks (list i64)) (toks (list i64))
+                             (ns CacheNamespace) (bsz i64) (rby (map i64 RadixEntry))
+                             (pid i64) (can-reference bool)) -> (pair sym any)
+    (if (null eids)
+      (cons 'ok t)
+      (let ((eid (car eids))
+            (phys (car blks)))
+        (if (fx= eid -1)
+          (check-seq-eids-loop (cdr eids) (cdr blks) (drop-ints toks bsz) ns bsz rby -1 nil)
+          (let ((ent (get rby eid)))
+            (cond
+              ((null ent)
+               (cons 'err (cat "inv(g): dangling block_entry_id: " (str eid))))
+              ((or (not can-reference) (not (fx= pid (radixentry-parent-id ent)))
+                   (not (equal ns (radixentry-ns ent))))
+               (cons 'err (cat "inv(g): block_entry_id ancestry mismatch for eid " (str eid))))
+              ((not (fx= (radixentry-phys-block ent) phys))
+               (cons 'err (cat "inv(g): block_entry_id phys mismatch for eid " (str eid))))
+              ((not (same-segment-p (radixentry-exact-tokens ent) toks bsz))
+               (cons 'err (cat "inv(g): block_entry_id token mismatch for eid " (str eid))))
+              (t (check-seq-eids-loop (cdr eids) (cdr blks) (drop-ints toks bsz) ns bsz rby eid t))))))))
+
+  ;; Verify invariant (g) across all sequences and tally exact expected seq_refs counts.
+  (def- check-seqs-loop ((sids (list i64)) (st KvPagerState) (acc-refs (map i64 i64))) -> (pair sym any)
+    (if (null sids)
+      (cons 'ok acc-refs)
+      (let* ((sid (car sids))
+             (cfg (kvpagerstate-cfg st))
+             (num-blocks (pagedkvconfig-num-blocks cfg))
+             (bsz (pagedkvconfig-block-size cfg))
+             (max-blks (pagedkvconfig-max-blocks-per-seq cfg))
+             (seq (get (kvpagerstate-seq-tables st) sid))
+             (blks (seqkventry-blocks seq))
+             (wlen (seqkventry-written-len seq))
+             (eids (seqkventry-block-entry-ids seq))
+             (pend (get-or (kvpagerstate-pending-writes st) sid 0))
+             (tok-map (kvpagerstate-seq-rev-tokens st))
+             (rev-toks (get tok-map sid)))
+        (cond
+          ((fx< wlen 0)
+           (cons 'err (cat "inv(g): negative written_len on seq " (str sid))))
+          ((fx> pend (fx- 1152921504606846975 wlen))
+           (cons 'err (cat "inv(g): pending length overflow on seq " (str sid))))
+          ((or (not (has tok-map sid)) (not (fx= (length rev-toks) wlen)))
+           (cons 'err (cat "inv(g): token history mismatch on seq " (str sid))))
+          ((not (fx= (length blks) (ceil-div (fx+ wlen pend) bsz)))
+           (cons 'err (cat "inv(g): len(blocks) mismatch on seq " (str sid))))
+          ((fx> (length blks) max-blks)
+           (cons 'err (cat "inv(g): len(blocks) exceeds max_blocks_per_seq on seq " (str sid))))
+          ((not (fx= (length eids) (fx/ wlen bsz)))
+           (cons 'err (cat "inv(g): len(block_entry_ids) mismatch on seq " (str sid))))
+          (t
+           (let ((ec (check-seq-eids-loop eids blks (rev-ints rev-toks) (seqkventry-ns seq) bsz
+                                          (kvpagerstate-radix-by-id st) -1 (seqkventry-radix-eligible seq))))
+             (if (eq (car ec) 'err)
+               ec
+               (let ((ar (accum-seq-blocks-loop blks num-blocks acc-refs (map))))
+                 (if (eq (car ar) 'err)
+                   ar
+                   (check-seqs-loop (cdr sids) st (cdr ar)))))))))))
+
+  ;; Verify two i64->i64 maps have identical key sets and positive values.
+  (def- check-ref-map-eq-loop ((ks (list i64)) (actual (map i64 i64)) (expected (map i64 i64))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let* ((k (car ks))
+             (av (get-or actual k 0))
+             (ev (get-or expected k 0)))
+        (if (or (fx<= av 0) (not (fx= av ev)))
+          (cons 'err (cat "inv(c): seq_refs mismatch on block " (str k)
+                          " actual=" (str av) " expected=" (str ev)))
+          (check-ref-map-eq-loop (cdr ks) actual expected)))))
+
+  ;; Verify radix-by-id entries: bounds, distinct phys blocks, parent existence, bucket membership, and child tallies.
+  (def- check-radix-entries-loop ((eids (list i64)) (st KvPagerState)
+                                  (exp-rref (map i64 bool)) (exp-cc (map i64 i64))) -> (pair sym any)
+    (if (null eids)
+      (cons 'ok (cons exp-rref exp-cc))
+      (let* ((eid (car eids))
+             (rby (kvpagerstate-radix-by-id st))
+             (ent (get rby eid))
+             (pid (radixentry-parent-id ent))
+             (phys (radixentry-phys-block ent))
+             (cfg (kvpagerstate-cfg st))
+             (num-blocks (pagedkvconfig-num-blocks cfg))
+             (toks (radixentry-exact-tokens ent))
+             (ns (radixentry-ns ent))
+             (last (radixentry-last-tick ent))
+             (parent (get rby pid))
+             (hkey (radix-key-for (kvpagerstate-hash-override-key st) ns pid toks))
+             (bkt (get (kvpagerstate-radix-nodes st) hkey)))
+        (cond
+          ((or (not (fx= (radixentry-entry-id ent) eid)) (fx<= eid 0)
+               (fx>= eid (kvpagerstate-next-entry-id st)))
+           (cons 'err (cat "inv(d): invalid radix entry-id: " (str eid))))
+          ((or (fx< phys 0) (fx>= phys num-blocks))
+           (cons 'err (cat "inv(d): radix phys block out of bounds: " (str phys))))
+          ((has exp-rref phys)
+           (cons 'err (cat "inv(d): duplicate phys block across radix entries: " (str phys))))
+          ((not (fx= (length toks) (pagedkvconfig-block-size cfg)))
+           (cons 'err (cat "inv(d): radix entry is not a full block: " (str eid))))
+          ((or (fx<= last 0) (fx> last (kvpagerstate-tick st)))
+           (cons 'err (cat "inv(e): invalid LRU tick on entry " (str eid))))
+          ((and (not (fx= pid -1))
+                (or (fx<= pid 0) (fx>= pid eid) (null parent) (not (equal ns (radixentry-ns parent)))))
+           (cons 'err (cat "inv(e): invalid parent_id " (str pid) " on entry " (str eid))))
+          ((not (member-int-p bkt eid))
+           (cons 'err (cat "inv(d): radix entry missing from radix_nodes bucket: " (str eid))))
+          (t
+           (let ((cc1 (if (fx= pid -1) exp-cc (put exp-cc pid (fx+ (get-or exp-cc pid 0) 1)))))
+             (check-radix-entries-loop (cdr eids) st (put exp-rref phys t) cc1)))))))
+
+  ;; Verify every Radix entry's stored child-count matches the computed child tally.
+  (def- check-radix-cc-loop ((eids (list i64)) (rby (map i64 RadixEntry)) (exp-cc (map i64 i64))) -> (pair sym any)
+    (if (null eids)
+      (cons 'ok t)
+      (let* ((eid (car eids))
+             (ent (get rby eid))
+             (actual-cc (radixentry-child-count ent))
+             (want-cc (get-or exp-cc eid 0)))
+        (if (not (fx= actual-cc want-cc))
+          (cons 'err (cat "inv(e): child_count mismatch on entry " (str eid)
+                          " actual=" (str actual-cc) " expected=" (str want-cc)))
+          (check-radix-cc-loop (cdr eids) rby exp-cc)))))
+
+  ;; Ensure a collision bucket has one live ID per exact structural key.
+  (def- check-bucket-ids-loop ((bkt (list i64)) (all-ids (list i64)) (hkey str) (st KvPagerState)
+                               (seen (map i64 bool))) -> (pair sym any)
+    (if (null bkt)
+      (cons 'ok t)
+      (let* ((eid (car bkt))
+             (rby (kvpagerstate-radix-by-id st))
+             (ent (get rby eid)))
+        (cond
+          ((null ent) (cons 'err (cat "inv(d): stale entry id in radix_nodes: " (str eid))))
+          ((has seen eid) (cons 'err (cat "inv(d): duplicate bucket entry id: " (str eid))))
+          (t
+           (let* ((pid (radixentry-parent-id ent))
+                  (ns (radixentry-ns ent))
+                  (toks (radixentry-exact-tokens ent))
+                  (want-key (radix-key-for (kvpagerstate-hash-override-key st) ns pid toks))
+                  (first (find-radix-in-bucket all-ids rby pid ns toks (length toks))))
+             (cond
+               ((not (equal hkey want-key))
+                (cons 'err (cat "inv(d): radix_nodes key mismatch for entry " (str eid))))
+               ((or (null first) (not (fx= eid (radixentry-entry-id first))))
+                (cons 'err (cat "inv(d): duplicate exact Radix key for entry " (str eid))))
+               (t (check-bucket-ids-loop (cdr bkt) all-ids hkey st (put seen eid t))))))))))
+
+  ;; Reject empty buckets and check the exact membership of every nonempty bucket.
+  (def- check-all-buckets-loop ((hkeys (list str)) (st KvPagerState)) -> (pair sym any)
+    (if (null hkeys)
+      (cons 'ok t)
+      (let* ((hk (car hkeys))
+             (bkt (get (kvpagerstate-radix-nodes st) hk))
+             (cr (if (null bkt) (cons 'err "inv(d): empty radix_nodes bucket")
+                   (check-bucket-ids-loop bkt bkt hk st (map)))))
+        (if (eq (car cr) 'err)
+          cr
+          (check-all-buckets-loop (cdr hkeys) st)))))
+
+  ;; Verify radix-ref map matches the exact expected radix physical-block set.
+  (def- check-rref-eq-loop ((ks (list i64)) (actual (map i64 bool)) (expected (map i64 bool))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (and (get-or actual k nil) (get-or expected k nil))
+          (check-rref-eq-loop (cdr ks) actual expected)
+          (cons 'err (cat "inv(d): radix_ref mismatch on block " (str k)))))))
+
+  ;; Insert all keys from list ks into a block-ID set map.
+  (def- add-keys-to-set ((ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks)
+      acc
+      (add-keys-to-set (cdr ks) (put acc (car ks) t))))
+
+  ;; Verify physical ownership, ancestry, and conservation after validating the state header.
+  (def- check-ownership ((st KvPagerState)) -> (pair sym any)
+    (let* ((cfg (kvpagerstate-cfg st))
+           (num-blocks (pagedkvconfig-num-blocks cfg))
+           (fl (kvpagerstate-free-list st))
+           (refs (kvpagerstate-seq-refs st))
+           (rref (kvpagerstate-radix-ref st))
+           (rby (kvpagerstate-radix-by-id st))
+           (c-fl (check-free-list-loop fl num-blocks refs rref (map))))
+      (if (eq (car c-fl) 'err)
+        c-fl
+        (let ((c-seqs (check-seqs-loop (map-keys (kvpagerstate-seq-tables st)) st (map))))
+          (if (eq (car c-seqs) 'err)
+            c-seqs
+            (let* ((exp-refs (cdr c-seqs))
+                   (ref-ks (map-keys refs))
+                   (exp-ref-ks (map-keys exp-refs)))
+              (if (not (fx= (length ref-ks) (length exp-ref-ks)))
+                (cons 'err "inv(c): seq_refs key count mismatch")
+                (let ((c-ref-eq (check-ref-map-eq-loop ref-ks refs exp-refs)))
+                  (if (eq (car c-ref-eq) 'err)
+                    c-ref-eq
+                    (let ((c-rad (check-radix-entries-loop (map-keys rby) st (map) (map))))
+                      (if (eq (car c-rad) 'err)
+                        c-rad
+                        (let* ((exp-rref (car (cdr c-rad)))
+                               (exp-cc (cdr (cdr c-rad)))
+                               (rref-ks (map-keys rref))
+                               (exp-rref-ks (map-keys exp-rref)))
+                          (if (not (fx= (length rref-ks) (length exp-rref-ks)))
+                            (cons 'err "inv(d): radix_ref key count mismatch")
+                            (let ((c-rref (check-rref-eq-loop rref-ks rref exp-rref)))
+                              (if (eq (car c-rref) 'err)
+                                c-rref
+                                (let ((c-cc (check-radix-cc-loop (map-keys rby) rby exp-cc)))
+                                  (if (eq (car c-cc) 'err)
+                                    c-cc
+                                    (let ((c-bkt (check-all-buckets-loop (map-keys (kvpagerstate-radix-nodes st)) st)))
+                                      (if (eq (car c-bkt) 'err)
+                                        c-bkt
+                                        (let* ((owned1 (add-keys-to-set ref-ks (map)))
+                                               (owned2 (add-keys-to-set rref-ks owned1))
+                                               (total-acct (fx+ (length fl) (len owned2))))
+                                          (if (not (fx= total-acct num-blocks))
+                                            (cons 'err (cat "inv(f): block conservation violated: free="
+                                                            (str (length fl)) " owned=" (str (len owned2))
+                                                            " total=" (str num-blocks)))
+                                            (cons 'ok t))))))))))))))))))))))
+
+  ;; Reject pending records that cannot belong to a prepared live sequence.
+  (def- valid-pending-p ((sids (list i64)) (pending (map i64 i64))
+                         (seqs (map i64 SeqKvEntry))) -> bool
+    (if (null sids)
+      t
+      (let ((sid (car sids)))
+        (and (has seqs sid) (fx> (get pending sid) 0)
+             (valid-pending-p (cdr sids) pending seqs)))))
+
+  ;; Diagnose malformed geometry, transaction metadata, and physical/cache ownership.
+  (def pager-check-invariants ((st KvPagerState)) -> (pair sym any)
+    (let* ((cfg (kvpagerstate-cfg st))
+           (seqs (kvpagerstate-seq-tables st))
+           (pending (kvpagerstate-pending-writes st)))
+      (cond
+        ((or (fx<= (pagedkvconfig-num-blocks cfg) 0)
+             (fx<= (pagedkvconfig-block-size cfg) 0)
+             (fx<= (pagedkvconfig-max-blocks-per-seq cfg) 0))
+         (cons 'err "inv: invalid pool geometry"))
+        ((or (fx<= (kvpagerstate-next-entry-id st) 0) (fx< (kvpagerstate-tick st) 0))
+         (cons 'err "inv: invalid radix counters"))
+        ((not (fx= (len seqs) (len (kvpagerstate-seq-rev-tokens st))))
+         (cons 'err "inv(g): token history key count mismatch"))
+        ((not (valid-pending-p (map-keys pending) pending seqs))
+         (cons 'err "inv(g): invalid pending write record"))
+        (t (check-ownership st))))))

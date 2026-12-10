@@ -1,0 +1,1220 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/phase2b_apple_test.aln -- Phase 2B Apple PAL and Darwin kqueue ACR verification suite
+;;; Builds Apple Mach-O objects (darwin PAL, darwin ACR, iOS / iOS-sim --lib, iOS ACR) from the repo root,
+;;; audits them with llvm-objdump / llvm-nm (zero svc, public libSystem imports, kqueue reactor, machine-level
+;;; pthread trampoline, no posix_spawn / JIT symbols on iOS), checks the Darwin arm64 struct layouts the PAL
+;;; relies on with clang -target arm64-apple-macos14 (plus the real SDK headers when $SDKROOT is set), checks the
+;;; Darwin fcntl bridge maps F_DUPFD_CLOEXEC 1030 -> 67, requires zero undefined internal (_rt_* / _xa_*) symbols in
+;;; every Apple object, checks JIT host objects carry the `__xa_arch_a64` rt_jit_symtab and xa_exports_table, runs
+;;; the Mach-O emitter under stage0_vm, and runs an AArch64 Linux static ELF under qemu-aarch64.
+;;; The mt2 audit 45871a80 section reads relocated disassembly (llvm-objdump -d -r) of extra Apple objects to pin
+;;; the AArch64 (arch-id) layouts, --lib thread joins, the libSystem bridges and the Darwin kqueue reactor fixes,
+;;; plus the inward 16 KiB page rounding of the ACR pooled-TC cold-page drop (R28 HIGH-1).
+;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
+(def p2b-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Record one check skipped because an optional tool is missing.
+(def p2b-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; True when path names an existing file.
+(def p2b-file-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; True when path names a non-empty file.
+(def p2b-nonempty-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx> (nth 0 st) 0))))
+
+;; Extra LLVM install directories probed after PATH (Debian/Ubuntu versioned dirs, /opt/llvm, Homebrew).
+(def p2b-llvm-dirs () -> (list str)
+  (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin" "/usr/lib/llvm-17/bin"
+        "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+
+;; First executable dir/name among dirs, or "".
+(def p2b-probe-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (p2b-probe-dirs name (cdr dirs)))))
+
+;; Resolve the first available tool among names (e.g. llvm-nm, llvm-nm-18): each through sh/which (/usr/bin,
+;; /bin, /usr/local/bin, safe $HOME tool dirs, then PATH), then under the extra LLVM directories. "" if none.
+(def p2b-tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names)
+    ""
+    (let* ((w (sh/which (car names)))
+           (hit (if (null w) (p2b-probe-dirs (car names) (p2b-llvm-dirs)) w)))
+      (if (fx> (len hit) 0) hit (p2b-tool (cdr names))))))
+
+;; On a macOS host without Homebrew llvm: the Xcode toolchain's LLVM build of a tool (`xcrun --find` each name, e.g.
+;; llvm-nm then the Apple `nm`), accepted only when `--version` reports LLVM; "" when none qualifies or off macOS.
+(def p2b-xcrun-tool ((names (list str)) (macos bool)) -> str !exec
+  (if (or (not macos) (null names))
+    ""
+    (let* ((r (sys-exec (list "/usr/bin/xcrun" "--find" (car names)) ""))
+           (out (if (fx= (nth 0 r) 0) (nth 1 r) ""))
+           (nl (string-find out "\n" 0))
+           (p (if (fx< nl 0) out (sub out 0 nl)))
+           (v (if (fx> (len p) 0) (sys-exec (list p "--version") "") (list 1 "" "")))
+           (ok (and (fx= (nth 0 v) 0) (fx>= (string-find (nth 1 v) "LLVM" 0) 0))))
+      (if ok p (p2b-xcrun-tool (cdr names) macos)))))
+
+;; A Homebrew / distro LLVM tool among names, else (macOS) the Xcode LLVM tool among apple-names, else "".
+(def p2b-llvm-tool ((names (list str)) (apple-names (list str)) (macos bool)) -> str (!fs-ro !exec)
+  (let ((hit (p2b-tool names)))
+    (if (fx> (len hit) 0) hit (p2b-xcrun-tool apple-names macos))))
+
+;; Number of relocation records `llvm-objdump -r` lists for the Mach-O __data section (the llvm-readobj fallback).
+(def p2b-od-data-relocs ((od-out str)) -> i64
+  (let* ((k (string-find od-out "RELOCATION RECORDS FOR [__data]:\n" 0))
+         (b (if (fx< k 0) -1 (string-find od-out "\n" (fx+ k 33))))
+         (e (if (fx< b 0) -1 (string-find od-out "\n\n" b)))
+         (body (if (fx< b 0) "" (sub od-out (fx+ b 1) (if (fx< e 0) (len od-out) e)))))
+    (cond
+      ((fx= (len body) 0) 0)
+      ((equal (sub body (fx- (len body) 1) (len body)) "\n") (p2b-count body "\n" 0 0))
+      (t (fx+ (p2b-count body "\n" 0 0) 1)))))
+
+;; True when SKIP must fail the suite: --no-skip on the command line, ALIEN_NO_SKIP set (not "0"), or CI=1.
+(def p2b-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
+        (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; True on a native macOS Apple Silicon host (`uname -sm` is "Darwin arm64"), where build/alien links Darwin
+;; executables with clang and the live AArch64 check runs natively instead of under qemu-aarch64.
+(def p2b-macos-host-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-sm") "")))
+    (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "Darwin arm64" 0) 0))))
+
+;; Run a command, returning (rc stdout stderr).
+(def p2b-run ((cmd (list str))) -> (list any) !exec
+  (sys-exec cmd ""))
+
+;; Run a compile command and report its stderr when it fails.
+(def p2b-build ((cmd (list str)) (out str)) -> bool (!io !exec !fs-ro)
+  (let ((r (sys-exec cmd "")))
+    (if (and (fx= (nth 0 r) 0) (p2b-nonempty-p out))
+      t
+      (progn (print-err (cat "  [CMD] " (str cmd) "\n" (nth 2 r))) nil))))
+
+;; True when needle occurs in haystack.
+(def p2b-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; True when every needle occurs in haystack.
+(def p2b-all-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((p2b-has-p haystack (car needles)) (p2b-all-p haystack (cdr needles)))
+    (t nil)))
+
+;; True when no needle occurs in haystack.
+(def p2b-none-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((p2b-has-p haystack (car needles)) nil)
+    (t (p2b-none-p haystack (cdr needles)))))
+
+;; True when llvm-nm -u output names an internal Alien symbol (_rt_*, _xa_*, _acr_*, _xfn_*, _xstr_*, _xbig_*): the
+;; tree shaker dropped a routine the object still calls, so the Apple link would fail with an undefined symbol.
+(def p2b-internal-undef-p ((nm-out str)) -> bool
+  (not (p2b-none-p (cat "\n" nm-out) (list "\n_rt_" "\n_xa_" "\n_acr_" "\n_xfn_" "\n_xstr_" "\n_xbig_"))))
+
+;; Names of the objects in objs whose llvm-nm -u output lists an internal Alien symbol (or that are missing).
+(def p2b-undef-bad ((nm str) (objs (list str)) (acc (list str))) -> (list str) (!exec !fs-ro)
+  (if (null objs)
+    acc
+    (let* ((o (car objs))
+           (r (if (p2b-nonempty-p o) (p2b-run (list nm "-u" o)) (list 1 "" "missing")))
+           (bad (or (not (fx= (nth 0 r) 0)) (p2b-internal-undef-p (nth 1 r)))))
+      (p2b-undef-bad nm (cdr objs) (if bad (cons o acc) acc)))))
+
+;; True when the disassembly holds the Darwin fcntl bridge mapping Linux F_DUPFD_CLOEXEC (1030 = 0x406) to Darwin's
+;; F_DUPFD_CLOEXEC (67 = 0x43): a compare against #0x406 followed within a few instructions by a #0x43 immediate.
+(def p2b-dupfd-cloexec-p ((dis str)) -> bool
+  (p2b-dupfd-scan dis 0))
+
+;; Scan helper for p2b-dupfd-cloexec-p starting at byte offset i.
+(def p2b-dupfd-scan ((dis str) (i i64)) -> bool
+  (let ((k (string-find dis ", #0x406\n" i)))
+    (cond
+      ((fx< k 0) nil)
+      ((let ((m (string-find dis ", #0x43 " k))) (and (fx>= m 0) (fx< m (fx+ k 400)))) t)
+      (t (p2b-dupfd-scan dis (fx+ k 8))))))
+
+;; True when the disassembly contains a raw svc trap (Apple objects must have none).
+(def p2b-svc-p ((dis str)) -> bool
+  (p2b-has-p dis "\tsvc\t"))
+
+;; True when the disassembly contains the machine-level pthread trampoline: blr x9 into the Alien entry, then the
+;; release store of the [tc+192] exit flag.
+(def p2b-tramp-p ((dis str)) -> bool
+  (and (p2b-has-p dis "blr\tx9") (p2b-has-p dis "stlr\tx17, [x16]")))
+
+;; Darwin program exercising stat, lstat, list-dir, par-let threads and sys-exec (posix_spawn).
+(def p2b-darwin-src () -> str
+  (cat
+    "(def p2b-work ((x i64)) -> i64 (fx+ (fx* x x) 1))\n"
+    "(def xa-cli-main () (!io !fs !exec !actors)\n"
+    "  (let* ((st (sys-stat \"/tmp\"))\n"
+    "         (lst (sys-lstat \"/tmp\"))\n"
+    "         (ents (sys-readdir \"/tmp\"))\n"
+    "         (pr (par-let ((a (p2b-work 10)) (b (p2b-work 20))) (fx+ a b)))\n"
+    "         (ex (sys-exec (list \"echo\" \"ok\") \"\")))\n"
+    "    (print (str (list (not (null st)) (not (null lst)) (len ents) pr (nth 0 ex))))\n"
+    "    0))\n"))
+
+;; iOS / iOS-sim library exercising stat, list-dir and par-let behind export-c (no !exec, no !jit).
+(def p2b-ios-src () -> str
+  (cat
+    "(def p2b-ios-work ((n i64)) -> i64\n"
+    "  (par-let ((a (fx+ n 1)) (b (fx* n 2))) (fx+ a b)))\n"
+    "(def p2b-ios-fs ((p str)) -> i64 !fs-ro\n"
+    "  (let ((st (sys-stat p))\n"
+    "        (ds (sys-readdir p)))\n"
+    "    (fx+ (if (null st) 0 1) (len ds))))\n"
+    "(export-c \"ios_work\" p2b-ios-work ((n i64)) -> i64)\n"
+    "(export-c \"ios_fs\" p2b-ios-fs ((p c-str)) -> i64)\n"))
+
+;; ACR program exercising green actors, a Unix listener and stat through the kqueue reactor.
+(def p2b-acr-src () -> str
+  (cat
+    "(def p2b-acr-worker ((parent any)) !actors\n"
+    "  (let ((msg (recv)))\n"
+    "    (send parent (fx+ msg 1))))\n"
+    "(def xa-cli-main () (!io !actors !net !fs-ro)\n"
+    "  (let* ((me (self))\n"
+    "         (p (spawn p2b-acr-worker (list me)))\n"
+    "         (srv (unix-listen \"/tmp/p2b_acr_test.sock\"))\n"
+    "         (_s (send p 41))\n"
+    "         (r (recv))\n"
+    "         (st (sys-stat \"/tmp\")))\n"
+    "    (if (not (null srv)) (unix-close srv) nil)\n"
+    "    (print (str (list r (not (null st)))))\n"
+    "    0))\n"))
+
+;; ACR library source exporting a C entry point (R8 #3: Apple ACR --lib objects must export export-c symbols).
+(def p2b-acr-exp-src () -> str
+  (cat
+    "(def p2b-twice ((n i64)) -> i64 (fx* n 2))\n"
+    "(export-c \"ios_acr_twice\" p2b-twice ((n i64)) -> i64)\n"))
+
+;; Pure Darwin program with a bigint literal and quoted constants (xa_init_program calls rt_cstr_to_num).
+(def p2b-pure-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (print (str (list (+ 123456789012345678901234567890 1) (quote (a b \"c\")))))\n"
+    "  0)\n"))
+
+;; Darwin AF_UNIX round trip (unix-listen / connect / accept / write / read-line dup the fd with F_DUPFD_CLOEXEC).
+(def p2b-unix-src () -> str
+  (cat
+    "(def xa-cli-main () (!io !net)\n"
+    "  (let* ((path \"/tmp/p2b_unix_rt.sock\")\n"
+    "         (srv (unix-listen path))\n"
+    "         (c (unix-connect path))\n"
+    "         (a (unix-accept srv))\n"
+    "         (w (unix-write c \"ping\\n\"))\n"
+    "         (l (unix-read-line a)))\n"
+    "    (print (str (list (not (null srv)) (not (null c)) (not (null a)) w l)))\n"
+    "    0))\n"))
+
+;; Pure iOS library (no threads): the Apple pthread trampoline must not be emitted or referenced.
+(def p2b-ios-pure-src () -> str
+  (cat
+    "(def p2b-sq ((n i64)) -> i64 (fx* n n))\n"
+    "(export-c \"ios_sq\" p2b-sq ((n i64)) -> i64)\n"))
+
+;; JIT host program: it defines the JIT compiler entry points the host runtime resolves by name through
+;; xa_exports_table, and calls xa-jit-call, so its object must carry the `__xa_arch_a64` rt_jit_symtab.
+(def p2b-jit-src () -> str
+  (cat
+    "(def xa-jit-compile (forms syms base) (list forms syms base))\n"
+    "(def xa-jit-compile-sandbox (forms syms base caps) (list forms syms base caps))\n"
+    "(def xa-cli-main () (!io !jit)\n"
+    "  (print (str (xa-jit-call (quote ((def f (x) (+ x 1)))) \"f\" (list 41))))\n"
+    "  0)\n"))
+
+;; True when a JIT host object's bytes carry the rt_jit_symtab architecture sentinel, host runtime symbol names (only
+;; the symtab stores them as C strings) and the exported JIT entry point names.
+(def p2b-jit-tables-p ((bytes str)) -> bool
+  (p2b-all-p bytes (p2b-nul-wrap (list "__xa_arch_a64" "rt_gc_entry" "rt_b_cons" "rt_jit_invoke_tramp"
+                                       "xa-jit-compile" "xa-jit-compile-sandbox")
+                     nil)))
+
+;; Wrap each name in NUL bytes so a search matches only a whole C string.
+(def p2b-nul-wrap ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((z (bytes-byte 0)))
+      (p2b-nul-wrap (cdr names) (cons (cat z (cat (car names) z)) acc)))))
+
+;; True when `llvm-readobj --sections` reports a __data section with at least n relocations (Mach-O).
+(def p2b-data-relocs-ge-p ((ro str) (n i64)) -> bool
+  (let* ((k (string-find ro "Name: __data " 0))
+         (m (if (fx< k 0) -1 (string-find ro "RelocationCount: " k)))
+         (e (if (fx< m 0) -1 (string-find ro "\n" m)))
+         (v (if (fx< e 0) nil (string-to-number (sub ro (fx+ m 17) e)))))
+    (and (numberp v) (fx>= v n))))
+
+;; Concatenate src/xa_compiler_all.aln and the WS-4 Mach-O test into one Stage-0 VM script.
+(def p2b-write-s0-script ((path str)) -> bool (!fs !fs-ro)
+  (progn
+    (write-file path (cat (read-file "src/xa_compiler_all.aln") (read-file "tests/multi_target/ws4_macho_test.aln")))
+    (p2b-nonempty-p path)))
+
+;; AArch64 Linux program run under qemu-aarch64: stat, list-dir of a populated directory, par-let.
+(def p2b-a64-live-src ((dir-path str)) -> str
+  (cat
+    "(def p2b-sq ((n i64)) -> i64 (fx* n n))\n"
+    "(def xa-cli-main () (!io !fs-ro !actors)\n"
+    "  (let* ((st (sys-stat \"" dir-path "\"))\n"
+    "         (ents (sys-readdir \"" dir-path "\"))\n"
+    "         (sum (par-let ((a (p2b-sq 7)) (b (p2b-sq 8))) (fx+ a b))))\n"
+    "    (print (cat \"A64_LIVE_OK:\" (str (not (null st))) \":\" (str (len ents)) \":\" (str sum)))\n"
+    "    0))\n"))
+
+;; C11 layout assertions for the Darwin arm64 structs the PAL decodes. With an Apple SDK (macOS CI) they are
+;; checked against the real <sys/stat.h>, <dirent.h>, <sys/event.h> and <signal.h>; otherwise against mirror
+;; declarations laid out by the arm64-apple-macos14 ABI.
+(def p2b-darwin-offsets-c () -> str
+  (cat
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#if defined(__APPLE__) && __has_include(<sys/event.h>) && !defined(P2B_MIRROR)\n"
+    "#include <sys/stat.h>\n#include <dirent.h>\n#include <sys/event.h>\n#include <signal.h>\n"
+    "#include <sys/resource.h>\n#include <pthread.h>\n#include <fcntl.h>\n#include <sys/socket.h>\n"
+    "typedef struct stat d_stat; typedef struct dirent d_dirent; typedef struct kevent d_kevent;\n"
+    "typedef struct sigaction d_sigaction;\n"
+    "#define SA_HANDLER_FIELD __sigaction_u\n"
+    "_Static_assert(EVFILT_READ == -1 && EVFILT_WRITE == -2 && EVFILT_USER == -10, \"filters\");\n"
+    "_Static_assert(EV_ADD == 0x1 && EV_DELETE == 0x2 && EV_ONESHOT == 0x10 && EV_CLEAR == 0x20, \"ev flags\");\n"
+    "_Static_assert(EV_RECEIPT == 0x40 && EV_ERROR == 0x4000 && EV_EOF == 0x8000, \"ev flags 2\");\n"
+    "_Static_assert(NOTE_TRIGGER == 0x01000000, \"note trigger\");\n"
+    "_Static_assert(PTHREAD_CREATE_DETACHED == 2, \"detached\");\n"
+    "_Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, \"at\");\n"
+    "_Static_assert(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 && F_SETFL == 4, \"fcntl cmds\");\n"
+    "_Static_assert(F_DUPFD_CLOEXEC == 67, \"f_dupfd_cloexec\");\n"
+    "_Static_assert(FD_CLOEXEC == 1 && O_NONBLOCK == 4 && O_APPEND == 8, \"fcntl flags\");\n"
+    "_Static_assert(SOL_SOCKET == 0xffff && SO_REUSEADDR == 0x4 && SO_REUSEPORT == 0x200, \"so_reuseport\");\n"
+    "_Static_assert(SO_NOSIGPIPE == 0x1022 && SO_LINGER_SEC == 0x1080, \"so darwin\");\n"
+    "_Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, \"sa 1\");\n"
+    "_Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, \"sa 2\");\n"
+    "_Static_assert(SIGBUS == 10 && SIGSYS == 12 && SIGURG == 16 && SIGSTOP == 17 && SIGCHLD == 20, \"sig\");\n"
+    "_Static_assert(SIGUSR1 == 30 && SIGUSR2 == 31 && SIGIO == 23, \"sig 2\");\n"
+    "_Static_assert(RLIMIT_NPROC == 7 && RLIMIT_NOFILE == 8 && RLIMIT_MEMLOCK == 6 && RLIMIT_AS == 5, \"rlim\");\n"
+    "#else\n"
+    "struct d_ts { int64_t s; int64_t ns; };\n"
+    "typedef struct { int32_t st_dev; uint16_t st_mode; uint16_t st_nlink; uint64_t st_ino;\n"
+    "  uint32_t st_uid; uint32_t st_gid; int32_t st_rdev; struct d_ts st_atimespec; struct d_ts st_mtimespec;\n"
+    "  struct d_ts st_ctimespec; struct d_ts st_birthtimespec; int64_t st_size; int64_t st_blocks;\n"
+    "  int32_t st_blksize; uint32_t st_flags; uint32_t st_gen; int32_t st_lspare; int64_t st_qspare[2]; } d_stat;\n"
+    "typedef struct { uint64_t d_ino; uint64_t d_seekoff; uint16_t d_reclen; uint16_t d_namlen; uint8_t d_type;\n"
+    "  char d_name[1024]; } d_dirent;\n"
+    "typedef struct { uintptr_t ident; int16_t filter; uint16_t flags; uint32_t fflags; intptr_t data;\n"
+    "  void *udata; } d_kevent;\n"
+    "typedef struct { void *__sigaction_u; uint32_t sa_mask; int32_t sa_flags; } d_sigaction;\n"
+    "#endif\n"
+    "_Static_assert(sizeof(d_stat) == 144, \"stat size\");\n"
+    "_Static_assert(offsetof(d_stat, st_mode) == 4 && offsetof(d_stat, st_nlink) == 6, \"stat mode/nlink\");\n"
+    "_Static_assert(offsetof(d_stat, st_ino) == 8 && offsetof(d_stat, st_uid) == 16, \"stat ino/uid\");\n"
+    "_Static_assert(offsetof(d_stat, st_gid) == 20 && offsetof(d_stat, st_atimespec) == 32, \"stat gid/atime\");\n"
+    "_Static_assert(offsetof(d_stat, st_mtimespec) == 48 && offsetof(d_stat, st_ctimespec) == 64, \"stat m/ctime\");\n"
+    "_Static_assert(offsetof(d_stat, st_birthtimespec) == 80 && offsetof(d_stat, st_size) == 96, \"stat btime/size\");\n"
+    "_Static_assert(offsetof(d_dirent, d_ino) == 0 && offsetof(d_dirent, d_reclen) == 16, \"dirent ino/reclen\");\n"
+    "_Static_assert(offsetof(d_dirent, d_namlen) == 18 && offsetof(d_dirent, d_type) == 20, \"dirent namlen/type\");\n"
+    "_Static_assert(offsetof(d_dirent, d_name) == 21, \"dirent name\");\n"
+    "_Static_assert(sizeof(d_kevent) == 32 && offsetof(d_kevent, filter) == 8, \"kevent size/filter\");\n"
+    "_Static_assert(offsetof(d_kevent, flags) == 10 && offsetof(d_kevent, fflags) == 12, \"kevent flags\");\n"
+    "_Static_assert(offsetof(d_kevent, data) == 16 && offsetof(d_kevent, udata) == 24, \"kevent data/udata\");\n"
+    "_Static_assert(sizeof(d_sigaction) == 16 && offsetof(d_sigaction, sa_mask) == 8, \"sigaction mask\");\n"
+    "_Static_assert(offsetof(d_sigaction, sa_flags) == 12, \"sigaction flags\");\n"))
+
+;; Create n one-byte files f_<i>.txt inside dir.
+(def p2b-populate-dir ((dir str) (i i64) (n i64)) -> i64 !fs
+  (if (fx>= i n)
+    0
+    (progn
+      (write-file (cat dir "/f_" (str i) ".txt") "x")
+      (p2b-populate-dir dir (fx+ i 1) n))))
+
+;; mt2 audit 45871a80: Darwin --lib library reaching par-let pool growth, actors, node TCP framing, stat, readdir and
+;; the file bridges, so --lib shutdown, joinable thread handles and the libSystem bridges are all linked.
+(def p2b-audit-lib-src () -> str
+  (cat
+    "(def p2b-aw ((n i64)) -> i64 (par-let ((a (fx+ n 1)) (b (fx* n 2))) (fx+ a b)))\n"
+    "(def p2b-aact ((parent any)) !actors (send parent (fx+ (recv) 1)))\n"
+    "(def p2b-aspawn ((n i64)) -> i64 !actors\n"
+    "  (let ((p (spawn p2b-aact (list (self)))))\n"
+    "    (send p n)\n"
+    "    (fx+ 0 (recv))))\n"
+    "(def p2b-afs ((d str)) -> i64 !fs\n"
+    "  (let* ((f (cat d \"/p2b_audit.txt\"))\n"
+    "         (st (sys-stat d))\n"
+    "         (ds (sys-readdir d))\n"
+    "         (_w (write-file f \"x\"))\n"
+    "         (_a (append-file f \"y\"))\n"
+    "         (_u (sys-unlink f)))\n"
+    "    (fx+ (if (null st) 0 1) (len ds))))\n"
+    "(def p2b-anode ((port i64)) -> i64 (!net !actors)\n"
+    "  (if (null (node-listen 7 port)) 0 1))\n"
+    "(export-c \"p2b_aw\" p2b-aw ((n i64)) -> i64)\n"
+    "(export-c \"p2b_aspawn\" p2b-aspawn ((n i64)) -> i64)\n"
+    "(export-c \"p2b_afs\" p2b-afs ((d c-str)) -> i64)\n"
+    "(export-c \"p2b_anode\" p2b-anode ((port i64)) -> i64)\n"))
+
+;; ACR program whose send of a uniquely owned 128 KiB !i64-vec takes the linear-send path (rt_acr_send_move ->
+;; rt_acr_mv_detach), whose Apple copy fallback drops the consumed lanes' pages (R31: it must round inward).
+(def p2b-audit-acr-mv-src () -> str
+  (cat
+    "(def p2b-mv-sink ((parent any)) !actors\n"
+    "  (let ((v (recv)))\n"
+    "    (send parent (len v))))\n"
+    "(def xa-cli-main () (!io !actors !net !fs-ro)\n"
+    "  (let* ((me (self))\n"
+    "         (p (spawn p2b-mv-sink (list me)))\n"
+    "         (srv (unix-listen \"/tmp/p2b_acr_mv_test.sock\"))\n"
+    "         ((v !i64-vec) (i64-vec-make 16384 7)))\n"
+    "    (send p v)\n"
+    "    (if (not (null srv)) (unix-close srv) nil)\n"
+    "    (print (str (recv)))\n"
+    "    0))\n"))
+
+;; ACR program whose sys-readdir runs on a dirty-IO worker (C4: the Apple arm must use opendir/readdir/closedir).
+(def p2b-audit-acr-rd-src () -> str
+  (cat
+    "(def xa-cli-main () (!io !fs-ro !actors)\n"
+    "  (print (str (len (sys-readdir \"/tmp\"))))\n"
+    "  0)\n"))
+
+;; Darwin program reaching the JIT code buffer (C1: no MAP_32BIT, 64 KiB AArch64 alignment).
+(def p2b-audit-jit-src () -> str
+  (cat
+    "(def xa-jit-compile (forms syms base) (list forms syms base))\n"
+    "(def xa-jit-compile-sandbox (forms syms base caps) (list forms syms base caps))\n"
+    "(def xa-cli-main () (!io !jit)\n"
+    "  (print (xa-jit-call \"(def jf () 42)\" \"jf\" nil))\n"
+    "  0)\n"))
+
+;; Label of an llvm-objdump symbol header line `<addr> <label>:`, or "" for any other line.
+(def p2b-header-label ((l str)) -> str
+  (let ((lt (string-find l " <" 0)))
+    (if (and (fx> lt 0) (s/ends-with l ">:") (not (p2b-has-p l "\t")))
+      (sub l (fx+ lt 2) (fx- (len l) 2))
+      "")))
+
+;; Split llvm-objdump output lines into (label . body) chunks, one per symbol header (Mach-O local labels l_xa_N).
+(def p2b-chunks ((ls (list str)) (cur str) (body (list str)) (acc (list any))) -> (list any)
+  (if (null ls)
+    (reverse (cons (cons cur (string-join (reverse body) "\n")) acc))
+    (let ((lab (p2b-header-label (car ls))))
+      (if (equal lab "")
+        (p2b-chunks (cdr ls) cur (cons (car ls) body) acc)
+        (p2b-chunks (cdr ls) lab nil (cons (cons cur (string-join (reverse body) "\n")) acc))))))
+
+;; Chunks of a whole disassembly.
+(def p2b-dis-chunks ((dis str)) -> (list any)
+  (p2b-chunks (s/split-lines dis) "" nil nil))
+
+;; Body of the first chunk containing every needle, or "" when none does.
+;; Concatenated body of the first adjacent chunk pair containing every needle in needles, or "".
+(def- p2b-pair-with ((chunks (list any)) (needles (list str))) -> str
+  (cond
+    ((or (null chunks) (null (cdr chunks))) "")
+    ((let ((comb (cat (cdr (car chunks)) (cdr (car (cdr chunks))))))
+       (p2b-all-p comb needles))
+     (cat (cdr (car chunks)) (cdr (car (cdr chunks)))))
+    (t (p2b-pair-with (cdr chunks) needles))))
+
+;; Body of the chunk immediately following `body` in `chunks`, or "".
+(def- p2b-next-chunk ((chunks (list any)) (body str)) -> str
+  (cond
+    ((or (null chunks) (null (cdr chunks))) "")
+    ((equal (cdr (car chunks)) body) (cdr (car (cdr chunks))))
+    (t (p2b-next-chunk (cdr chunks) body))))
+
+(def p2b-chunk-with ((chunks (list any)) (needles (list str))) -> str
+  (cond
+    ((null chunks) "")
+    ((p2b-all-p (cdr (car chunks)) needles) (cdr (car chunks)))
+    (t (p2b-chunk-with (cdr chunks) needles))))
+
+;; Bodies of every chunk containing needle.
+(def p2b-chunks-with ((chunks (list any)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null chunks) (reverse acc))
+    ((p2b-has-p (cdr (car chunks)) needle) (p2b-chunks-with (cdr chunks) needle (cons (cdr (car chunks)) acc)))
+    (t (p2b-chunks-with (cdr chunks) needle acc))))
+
+;; Instruction lines of a body (relocation annotations and blank lines dropped).
+(def p2b-insns ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((and (p2b-has-p (car ls) "\t") (not (p2b-has-p (car ls) "ARM64_RELOC"))) (p2b-insns (cdr ls) (cons (car ls) acc)))
+    (t (p2b-insns (cdr ls) acc))))
+
+;; True when some line is an `sxtw xN, w0` sign extension of a 32-bit C int result.
+(def p2b-sxtw-any-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (p2b-has-p (car ls) "\tsxtw\tx") (s/ends-with (s/trim-right (car ls)) ", w0")) t)
+    (t (p2b-sxtw-any-p (cdr ls)))))
+
+;; First k lines of ls.
+(def p2b-take ((ls (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (null ls) (fx<= k 0)) (reverse acc) (p2b-take (cdr ls) (fx- k 1) (cons (car ls) acc))))
+
+;; (calls sign-extended) over every `bl sym` site in relocated disassembly lines: a site is sign-extended when one of
+;; the next two instructions is `sxtw xN, w0`.
+(def p2b-sxtw-count ((ls (list str)) (prev str) (sym str) (calls i64) (ext i64)) -> (list i64)
+  (if (null ls)
+    (list calls ext)
+    (let ((l (car ls)))
+      (if (and (s/ends-with (s/trim-right l) (cat "BRANCH26\t" sym)) (p2b-has-p prev "\tbl\t"))
+        (p2b-sxtw-count (cdr ls) l sym (fx+ calls 1)
+          (if (p2b-sxtw-any-p (p2b-take (p2b-insns (cdr ls) nil) 2 nil)) (fx+ ext 1) ext))
+        (p2b-sxtw-count (cdr ls) l sym calls ext)))))
+
+;; True when every call site of every listed int-returning symbol is sign-extended and at least min-calls sites exist.
+(def p2b-sxtw-all-p ((ls (list str)) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
+  (if (null syms)
+    (fx>= seen min-calls)
+    (let ((c (p2b-sxtw-count ls "" (car syms) 0 0)))
+      (if (not (fx= (nth 0 c) (nth 1 c)))
+        (progn (print-err (cat "  [M1] " (car syms) ": " (str (nth 1 c)) "/" (str (nth 0 c)) " call sites sign-extended"))
+               nil)
+        (p2b-sxtw-all-p ls (cdr syms) (fx+ seen (nth 0 c)) min-calls)))))
+
+;; libSystem / pthread functions returning C int whose results the PAL and the ACR reactor consume (M1).
+(def p2b-int-syms () -> (list str)
+  (list "_pthread_create" "_pthread_mutex_init" "_pthread_mutex_lock" "_pthread_cond_init" "_pthread_cond_wait"
+        "_pthread_cond_timedwait_relative_np" "_pthread_cond_broadcast" "_pthread_attr_init"
+        "_pthread_attr_setstacksize" "_pthread_key_create" "_kevent" "_kqueue" "_openat" "_unlinkat" "_posix_spawn"
+        "_posix_spawnattr_init" "_posix_spawn_file_actions_init" "_accept" "_bind" "_listen" "_socket" "_fcntl"
+        "_close" "_stat" "_lstat" "_fstat" "_poll" "_shutdown" "_pipe"))
+
+;; True when the last instruction of a non-empty chunk terminates control flow (no fall-through to next label).
+(def- p2b-term-p ((ins (list str))) -> bool
+  (let ((last (s/trim-right (nth (fx- (len ins) 1) ins))))
+    (or (s/ends-with last "\tret") (p2b-has-p last "\tb\t")
+        (p2b-has-p last "\tbr\t") (p2b-has-p last "\tbrk\t"))))
+
+;; Standalone 2-instruction `mov x0, #-1; ret` stub labels (not fallen into from the preceding block).
+(def- p2b-stub-labels-loop ((chunks (list any)) (after-term bool) (acc (list str))) -> (list str)
+  (if (null chunks)
+    acc
+    (let* ((ins (p2b-insns (s/split-lines (cdr (car chunks))) nil))
+           (stub-p (and after-term (fx= (len ins) 2) (p2b-has-p (car ins) "\tmov\tx0, #-0x1")
+                        (s/ends-with (s/trim-right (nth 1 ins)) "\tret")))
+           (next-term (if (null ins) after-term (p2b-term-p ins))))
+      (p2b-stub-labels-loop (cdr chunks) next-term
+        (if stub-p (cons (car (car chunks)) acc) acc)))))
+
+;; Labels of standalone `mov x0, #-0x1; ret` stubs (the stripped Linux rt_clone_thread placeholder on Apple).
+(def p2b-stub-labels ((chunks (list any)) (acc (list str))) -> (list str)
+  (p2b-stub-labels-loop chunks t acc))
+
+;; True when no instruction of dis branches to any of labels (a reference ends its line with `<label>`).
+(def p2b-unref-p ((dis str) (labels (list str))) -> bool
+  (cond
+    ((null labels) t)
+    ((p2b-has-p dis (cat "<" (car labels) ">\n")) nil)
+    (t (p2b-unref-p dis (cdr labels)))))
+
+;; True when every body contains needle (and there is at least one body).
+(def p2b-every-has-p ((bodies (list str)) (needle str)) -> bool
+  (and (not (null bodies))
+       (cond
+         ((null (cdr bodies)) (p2b-has-p (car bodies) needle))
+         ((p2b-has-p (car bodies) needle) (p2b-every-has-p (cdr bodies) needle))
+         (t nil))))
+
+;; Bodies that do not contain needle.
+(def p2b-without ((bodies (list str)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null bodies) (reverse acc))
+    ((p2b-has-p (car bodies) needle) (p2b-without (cdr bodies) needle acc))
+    (t (p2b-without (cdr bodies) needle (cons (car bodies) acc)))))
+
+;; Label of the first `bl` after the first line containing needle in body (the `<label>` it calls), or "".
+(def p2b-bl-after ((body str) (needle str)) -> str
+  (let ((i (string-find body needle 0)))
+    (if (fx< i 0)
+      ""
+      (let ((b (string-find body "\tbl\t" i)))
+        (if (fx< b 0)
+          ""
+          (let* ((lt (string-find body "<" b))
+                 (gt (string-find body ">" lt)))
+            (if (or (fx< lt 0) (fx< gt 0)) "" (sub body (fx+ lt 1) gt))))))))
+
+;; Number of occurrences of needle in text from pos.
+(def p2b-count ((text str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find text needle pos)))
+    (if (fx< i 0) acc (p2b-count text needle (fx+ i 1) (fx+ acc 1)))))
+
+;; True when some chunk both branches to label and contains needle.
+(def p2b-calls-with-p ((chunks (list any)) (label str) (needle str)) -> bool
+  (cond
+    ((null chunks) nil)
+    ((and (p2b-has-p (cdr (car chunks)) (cat "<" label ">\n")) (p2b-has-p (cdr (car chunks)) needle)) t)
+    (t (p2b-calls-with-p (cdr chunks) label needle))))
+
+;; Labels of every chunk containing needle.
+(def p2b-labels-with ((chunks (list any)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null chunks) (reverse acc))
+    ((p2b-has-p (cdr (car chunks)) needle) (p2b-labels-with (cdr chunks) needle (cons (car (car chunks)) acc)))
+    (t (p2b-labels-with (cdr chunks) needle acc))))
+
+;; Labels of every chunk containing all needles.
+(def p2b-labels-with-all ((chunks (list any)) (needles (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null chunks) (reverse acc))
+    ((p2b-all-p (cdr (car chunks)) needles) (p2b-labels-with-all (cdr chunks) needles (cons (car (car chunks)) acc)))
+    (t (p2b-labels-with-all (cdr chunks) needles acc))))
+
+;; Labels (of `labels`) whose chunk body does not contain needle.
+(def p2b-labels-lacking ((chunks (list any)) (labels (list str)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null labels) (reverse acc))
+    ((p2b-has-p (p2b-body-of chunks (car labels)) needle) (p2b-labels-lacking chunks (cdr labels) needle acc))
+    (t (p2b-labels-lacking chunks (cdr labels) needle (cons (car labels) acc)))))
+
+;; Body of the chunk named label, or "" when the disassembly has no such symbol.
+(def p2b-body-of ((chunks (list any)) (label str)) -> str
+  (let ((hit (assoc label chunks)))
+    (if (null hit) "" (cdr hit))))
+
+;; True when some chunk branches to one of labels and contains needle.
+(def p2b-any-calls-with-p ((chunks (list any)) (labels (list str)) (needle str)) -> bool
+  (cond
+    ((null labels) nil)
+    ((p2b-calls-with-p chunks (car labels) needle) t)
+    (t (p2b-any-calls-with-p chunks (cdr labels) needle))))
+
+;; Value of the hex digits of s from i up to the first byte that is not a lowercase hex digit.
+(def p2b-hex-at ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (p2b-hex-at s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (p2b-hex-at s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
+        (t acc)))))
+
+;; Value of the first `#0x...` immediate in ops, scaled by 4096 when ops ends with `lsl #12`; -1 when there is none.
+(def p2b-imm12 ((ops str)) -> i64
+  (let ((i (string-find ops "#0x" 0)))
+    (cond
+      ((fx< i 0) -1)
+      ((s/ends-with ops ", lsl #12") (fx* (p2b-hex-at ops (fx+ i 3) 0) 4096))
+      (t (p2b-hex-at ops (fx+ i 3) 0)))))
+
+;; (mnemonic . operands) of an llvm-objdump instruction line `addr: <tab>mnem<tab>ops ; comment`, comment dropped.
+(def p2b-insn-parts ((l str)) -> (pair str str)
+  (let* ((a (string-find l "\t" 0))
+         (b (if (fx< a 0) -1 (string-find l "\t" (fx+ a 1))))
+         (mn (cond ((fx< a 0) "") ((fx< b 0) (s/trim (sub l (fx+ a 1) (len l)))) (t (sub l (fx+ a 1) b))))
+         (ops0 (if (fx< b 0) "" (sub l (fx+ b 1) (len l))))
+         (sc (string-find ops0 ";" 0)))
+    (cons mn (s/trim (if (fx< sc 0) ops0 (sub ops0 0 sc))))))
+
+;; TC offset held by register reg ("x0" / "x1") after one instruction writing it: 0 for `mov reg, xN` (the TC
+;; base), the scaled immediate for `add reg, xN, #imm[, lsl #12]`, else -1 (a value this check cannot read).
+(def p2b-off-val ((mn str) (ops str) (reg str)) -> i64
+  (cond
+    ((and (equal mn "mov") (s/starts-with ops (cat reg ", x")) (fx< (string-find ops "#" 0) 0)) 0)
+    ((and (equal mn "add") (s/starts-with ops (cat reg ", x"))) (p2b-imm12 ops))
+    (t -1)))
+
+;; x2 after one instruction writing it: the immediate of `mov x2, #imm`, else -1.
+(def p2b-x2-val ((mn str) (ops str)) -> i64
+  (if (and (equal mn "mov") (s/starts-with ops "x2, #0x")) (p2b-hex-at ops 7 0) -1))
+
+;; (x0-offset x1-offset x2) of every `bl <label>` in instruction lines ls, from the last writes of x0 / x1 / x2 since
+;; the previous call (-1 for a register this check cannot read or that was not set).
+(def p2b-page-calls ((ls (list str)) (label str) (x0 i64) (x1 i64) (x2 i64) (acc (list any))) -> (list any)
+  (if (null ls)
+    (reverse acc)
+    (let* ((p (p2b-insn-parts (car ls)))
+           (mn (car p))
+           (ops (cdr p)))
+      (cond
+        ((and (equal mn "bl") (p2b-has-p (car ls) (cat "<" label ">")))
+         (p2b-page-calls (cdr ls) label -1 -1 -1 (cons (list x0 x1 x2) acc)))
+        ((or (s/starts-with ops "x0, ") (s/starts-with ops "w0, "))
+         (p2b-page-calls (cdr ls) label (p2b-off-val mn ops "x0") x1 x2 acc))
+        ((or (s/starts-with ops "x1, ") (s/starts-with ops "w1, "))
+         (p2b-page-calls (cdr ls) label x0 (p2b-off-val mn ops "x1") x2 acc))
+        ((or (s/starts-with ops "x2, ") (s/starts-with ops "w2, "))
+         (p2b-page-calls (cdr ls) label x0 x1 (p2b-x2-val mn ops) acc))
+        (t (p2b-page-calls (cdr ls) label x0 x1 x2 acc))))))
+
+;; Value of operand op: a register (xN) bound in regs, or a `#0x...` immediate; nil when it is neither.
+(def p2b-opval ((regs (list any)) (op str)) -> any
+  (cond
+    ((s/starts-with op "#0x") (p2b-hex-at op 3 0))
+    (t (let ((hit (assoc op regs))) (if (null hit) nil (cdr hit))))))
+
+;; Result of a two-operand arithmetic step mn on a and b (sub / add / and), or nil for any other mnemonic.
+(def p2b-alu ((mn str) a b) -> any
+  (cond
+    ((or (null a) (null b)) nil)
+    ((equal mn "sub") (fx- a b))
+    ((equal mn "add") (fx+ a b))
+    ((equal mn "and") (fxand a b))
+    (t nil)))
+
+;; Registers (an alist) after running instruction lines ls up to their first cmp, interpreting only `mov`, `neg`,
+;; `sub`, `add` and `and` on x registers; nil at any other instruction or unreadable operand.
+(def p2b-run-prefix ((ls (list str)) (regs (list any))) -> any
+  (if (null ls)
+    nil
+    (let* ((p (p2b-insn-parts (car ls)))
+           (mn (car p))
+           (ops (s/split-str (cdr p) ", "))
+           (n (len ops)))
+      (cond
+        ((equal mn "cmp") regs)
+        ((and (fx= n 3) (not (null (member mn (list "sub" "add" "and")))) (s/starts-with (nth 0 ops) "x"))
+         (let ((v (p2b-alu mn (p2b-opval regs (nth 1 ops)) (p2b-opval regs (nth 2 ops)))))
+           (if (null v) nil (p2b-run-prefix (cdr ls) (cons (cons (nth 0 ops) v) regs)))))
+        ((and (fx= n 2) (equal mn "neg") (s/starts-with (nth 0 ops) "x"))
+         (let ((v (p2b-opval regs (nth 1 ops))))
+           (if (null v) nil (p2b-run-prefix (cdr ls) (cons (cons (nth 0 ops) (fx- 0 v)) regs)))))
+        ((and (fx= n 2) (equal mn "mov") (s/starts-with (nth 0 ops) "x"))
+         (let ((v (p2b-opval regs (nth 1 ops))))
+           (if (null v) nil (p2b-run-prefix (cdr ls) (cons (cons (nth 0 ops) v) regs)))))
+        (t nil)))))
+
+;; True when the page helper, run from its entry on each (lo hi) with x2 = 16 KiB, leaves x0 = lo rounded up and
+;; x1 = hi rounded down at its first cmp.
+(def p2b-helper-rounds-p ((ins (list str)) (cases (list any))) -> bool
+  (if (null cases)
+    t
+    (let* ((lo (nth 0 (car cases)))
+           (hi (nth 1 (car cases)))
+           (r (p2b-run-prefix ins (list (cons "x0" lo) (cons "x1" hi) (cons "x2" 16384))))
+           (x0 (if (null r) nil (cdr (assoc "x0" r))))
+           (x1 (if (null r) nil (cdr (assoc "x1" r)))))
+      (and (not (null r))
+           (equal x0 (fx* (fx/ (fx+ lo 16383) 16384) 16384))
+           (equal x1 (fx* (fx/ hi 16384) 16384))
+           (p2b-helper-rounds-p ins (cdr cases))))))
+
+;; True when the page helper body rounds lo (x0) up and hi (x1) down to the page size in x2 (checked by running its
+;; arithmetic prefix on aligned and unaligned ranges), skips an empty range (`cmp x0, x1` + `b.hs`) and passes
+;; [a..b) as (a, b - a) to the madvise wrapper madv exactly once.
+(def p2b-inward-helper-p ((body str) (madv str)) -> bool
+  (let ((ins (p2b-insns (s/split-lines body) nil)))
+    (and (p2b-helper-rounds-p ins (list (list 1048576 1171456) (list 1052672 1122304) (list 1126400 1175552)
+                                        (list 1060864 1064960)))
+         (p2b-has-p body "\tcmp\tx0, x1\n") (p2b-has-p body "\tb.hs\t") (p2b-has-p body "\tsub\tx1, x1, x0\n")
+         (fx= (p2b-count body (cat "<" madv ">\n") 0 0) 1))))
+
+;; True when every (lo hi pg) helper call, applied to a TC base at each 4 KiB alignment the 132 KiB pool stride
+;; produces, madvises only whole 16 KiB pages inside [base..base+0x1e000), never the pool-link page or the next TC.
+(def p2b-tc-pages-ok-p ((calls (list any)) (bases (list i64))) -> bool
+  (cond
+    ((null calls) t)
+    ((null bases) (p2b-tc-pages-ok-p (cdr calls) (list 1048576 1052672 1056768 1060864)))
+    (t
+     (let* ((c (car calls))
+            (b (car bases))
+            (lo (fx+ b (nth 0 c)))
+            (hi (fx+ b (nth 1 c)))
+            (a (fx* (fx/ (fx+ lo 16383) 16384) 16384))
+            (e (fx* (fx/ hi 16384) 16384)))
+       (and (fx>= (nth 0 c) 0) (fx> (nth 1 c) (nth 0 c)) (fx= (nth 2 c) 16384)
+            (or (fx>= a e) (and (fx>= a b) (fx<= e (fx+ b 122880))))
+            (p2b-tc-pages-ok-p (cons c (cdr calls)) (cdr bases)))))))
+
+;; Relocated disassembly (llvm-objdump -d -r): every libSystem call shows its ARM64_RELOC_BRANCH26 target symbol.
+(def p2b-dis-r ((od str) (obj str)) -> str !exec
+  (nth 1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" obj))))
+
+;; mt2 audit 45871a80 checks (C1 C2 C3 C4 H1 H5 M1 M2 M3 M5) and the R28 HIGH-1 TC drop ranges over extra Apple
+;; objects, read as relocated disassembly.
+(def p2b-audit ((tmp str) (st (list i64)) (alien str) (comp str) (od str) (nm str)) -> (list i64) (!io !fs !exec)
+  (if (or (not (p2b-file-p od)) (not (p2b-file-p nm)))
+    (p2b-skip st "mt2 audit 45871a80 Apple disassembly checks" "llvm-objdump / llvm-nm")
+    (let* ((lib-aln (cat tmp "/audit_lib.aln"))
+           (rd-aln (cat tmp "/audit_acr_rd.aln"))
+           (mv-aln (cat tmp "/audit_acr_mv.aln"))
+           (jit-aln (cat tmp "/audit_jit.aln"))
+           (acr-aln (cat tmp "/acr.aln"))
+           (ios-aln (cat tmp "/ios_pal.aln"))
+           (dlib (cat tmp "/audit_darwin_lib.o"))
+           (ilib (cat tmp "/audit_ios_lib.o"))
+           (racr (cat tmp "/audit_darwin_acr.o"))
+           (rdacr (cat tmp "/audit_darwin_acr_rd.o"))
+           (mvacr (cat tmp "/audit_darwin_acr_mv.o"))
+           (djit (cat tmp "/audit_darwin_jit.o"))
+           (gacr (cat tmp "/audit_darwin_acr_gc.o"))
+           (_w1 (write-file lib-aln (p2b-audit-lib-src)))
+           (_w2 (write-file rd-aln (p2b-audit-acr-rd-src)))
+           (_w4 (write-file mv-aln (p2b-audit-acr-mv-src)))
+           (_w3 (write-file jit-aln (p2b-audit-jit-src)))
+           (b-dlib (p2b-build (list alien "--target" "aarch64-apple-darwin" "--lib" "--file" lib-aln "--out-obj" dlib) dlib))
+           (b-ilib (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ios-aln "--out-obj" ilib) ilib))
+           (b-racr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                                "--file" acr-aln "--out-obj" racr) racr))
+           (b-rdacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                                 "--file" rd-aln "--out-obj" rdacr) rdacr))
+           (b-mvacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                                 "--file" mv-aln "--out-obj" mvacr) mvacr))
+           (b-djit (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" jit-aln "--out-obj" djit) djit))
+           (b-gacr (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--gc-size" "70000" "--file" acr-aln
+                                "--out-obj" gacr) gacr))
+           (s0 (p2b-check st "audit: Apple audit objects build (darwin/iOS --lib, darwin ACR, ACR readdir & linear send, JIT, ACR --gc-size)"
+                 (and b-dlib b-ilib b-racr b-rdacr b-mvacr b-djit b-gacr)))
+           (d-dlib (p2b-dis-r od dlib))
+           (d-ilib (p2b-dis-r od ilib))
+           (d-racr (p2b-dis-r od racr))
+           (d-djit (p2b-dis-r od djit))
+           (d-gacr (p2b-dis-r od gacr))
+           (c-dlib (p2b-dis-chunks d-dlib))
+           (c-ilib (p2b-dis-chunks d-ilib))
+           (c-racr (p2b-dis-chunks d-racr))
+           (c-mvacr (if b-mvacr (p2b-dis-chunks (p2b-dis-r od mvacr)) nil))
+           (n-dlib (nth 1 (p2b-run (list nm "-u" dlib))))
+           (n-ilib (nth 1 (p2b-run (list nm "-u" ilib))))
+           (n-rdacr (nth 1 (p2b-run (list nm "-u" rdacr))))
+           ;; C1: (arch-id) is 1 on every AArch64 target, so Apple code takes the AArch64 layouts.
+           (s1 (p2b-check s0 "audit C1: darwin JIT .o never passes MAP_32BIT (0x62) to mmap and aligns code to 64 KiB"
+                 (and b-djit (not (p2b-has-p d-djit "\tmov\tx3, #0x62")) (p2b-has-p d-djit "; =65535"))))
+           (pwait (p2b-chunk-with c-racr (list "BRANCH26\t_kevent" "; =1000")))
+           (s2 (p2b-check s1 "audit C1: darwin ACR epoll_pwait packs 16-byte AArch64 epoll_event records (stride 16, data@8)"
+                 (and b-racr (p2b-has-p pwait "; =16\n") (not (p2b-has-p pwait "; =12\n")))))
+           ;; C2: --lib shutdown joins tagged pthread handles; the trampoline prep marks the TC runtime-owned.
+           (join (p2b-chunk-with c-ilib (list "BRANCH26\t_pthread_join")))
+           (s3 (p2b-check s2 "audit C2: Apple --lib objects join runtime threads (pthread_join, bit-63-tagged handles only)"
+                 (and b-ilib b-dlib (p2b-has-p n-ilib "_pthread_join\n") (p2b-has-p n-dlib "_pthread_join\n")
+                      (p2b-has-p join "tbz\tx0, #0x3f") (p2b-has-p join "#0x7fffffffffffffff"))))
+           (prep (p2b-chunk-with c-ilib (list "BRANCH26\t_free" "BRANCH26\t_pthread_setspecific")))
+           (s4 (p2b-check s3 "audit C2: Apple pthread trampoline prep stores TC+70072 = 1 (runtime-owned TC)"
+                 (and b-ilib (p2b-has-p prep "#0x11, lsl #12") (p2b-has-p prep "#0x1b8]"))))
+           ;; C3: the Linux futex bridge handles FUTEX_WAIT_BITSET (9) and FUTEX_WAKE_BITSET (10) on Apple.
+           (futex0 (p2b-chunk-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16")))
+           (futex (if (fx> (len futex0) 0) futex0 (p2b-pair-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16"))))
+           (s5 (p2b-check s4 "audit C3: Apple futex bridge decodes op & 0x7f cmds 9 (WAIT_BITSET) and 10 (WAKE_BITSET)"
+                 (and b-racr
+                      (or (p2b-has-p futex ", #0x9\n") (p2b-has-p futex ", #0x9,"))
+                      (or (p2b-has-p futex ", #0xa\n") (p2b-has-p futex ", #0xa,")))))
+           ;; C4: ACR sys-readdir on Apple lists through one DIR* stream.
+           (s6 (p2b-check s5 "audit C4: darwin ACR sys-readdir imports opendir/readdir/closedir (no getdents64 -ENOSYS)"
+                 (and b-rdacr (p2b-all-p n-rdacr (list "_opendir\n" "_readdir\n" "_closedir\n")))))
+           ;; H1: Apple pool growth spawns libSystem pthreads; nothing reaches the -1 rt_clone_thread placeholder.
+           (stubs-i (p2b-stub-labels c-ilib nil))
+           (stubs-d (p2b-stub-labels c-dlib nil))
+           (s7 (p2b-check s6 "audit H1: Apple par-let/pool objects never branch to the stripped -1 rt_clone_thread stub"
+                 (and b-ilib b-dlib
+                      (p2b-unref-p d-ilib stubs-i) (p2b-unref-p d-dlib stubs-d))))
+           ;; H5: dirfd-relative openat/unlinkat with translated O_EXCL and AT_REMOVEDIR; pipe2 applies its flags.
+           (oat (p2b-chunk-with c-dlib (list "BRANCH26\t_openat")))
+           (uat (p2b-chunk-with c-dlib (list "BRANCH26\t_unlinkat")))
+           (pip (p2b-chunk-with c-racr (list "BRANCH26\t_pipe\n")))
+           (s8 (p2b-check s7 "audit H5: Apple openat/unlinkat bridges honor dirfd (AT_FDCWD) and map O_EXCL / AT_REMOVEDIR"
+                 (and b-dlib (p2b-has-p n-dlib "_openat\n") (p2b-has-p n-dlib "_unlinkat\n")
+                      (not (p2b-has-p n-dlib "_open\n")) (not (p2b-has-p n-dlib "_unlink\n"))
+                      (p2b-has-p oat "#0x64") (p2b-has-p oat "#0x200")
+                      (p2b-has-p uat "#0x64") (p2b-has-p uat "#0x200") (p2b-has-p uat "; =128"))))
+           (s9 (p2b-check s8 "audit H5: Apple pipe2 bridge applies O_CLOEXEC (bit 19) and O_NONBLOCK (bit 11) to both fds"
+                 (and b-racr (p2b-has-p pip "#0x13,") (p2b-has-p pip "#0xb,"))))
+           ;; M1: every int-returning libSystem call is sign-extended before its result is tested.
+           (s10 (p2b-check s9 "audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
+                  (and b-ilib b-dlib b-racr
+                       (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10)
+                       (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
+                       (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10))))
+           ;; M2: kqueue reactor retries EINTR, rejects maxev < 1, and decodes EV_EOF per filter.
+           (kq-users (p2b-without (append (p2b-chunks-with c-racr "BRANCH26\t_kevent" nil)
+                                          (p2b-chunks-with c-racr "BRANCH26\t_kqueue" nil))
+                       "; =1000" nil))
+           (s11 (p2b-check s10 "audit M2: kqueue apply / wake / epoll_create1 retry EINTR (-4) around kqueue and kevent"
+                  (and b-racr (fx>= (len kq-users) 3) (p2b-every-has-p kq-users "cmn\tx0, #0x4"))))
+           (pwait-all (cat pwait (p2b-next-chunk c-racr pwait)))
+           (s12 (p2b-check s11 "audit M2: epoll_pwait rejects maxev < 1 (-EINVAL) and reads kevent fflags for EV_EOF"
+                  (and b-racr (p2b-has-p pwait-all "; =-22") (p2b-has-p pwait "#0xc]"))))
+           ;; M3: Apple --acr honors --gc-size, rounded up to the 16 KiB Apple Silicon page (70000 -> 81920 = 0x14000).
+           (gmain (p2b-chunk-with (p2b-dis-chunks d-gacr) (list "\tmov\tx2, #0x4000 ")))
+           (s13 (p2b-check s12 "audit M3: darwin --acr --gc-size 70000 passes a 16 KiB-aligned 81920-byte main nursery"
+                  (and b-gacr (p2b-has-p gmain "\tmovk\tx2, #0x1, lsl #16"))))
+           ;; M5: Darwin stat fills st_ino / st_dev; the node frame wait never asks Darwin poll for POLLRDHUP.
+           (stc (p2b-chunk-with c-dlib (list "BRANCH26\t_stat" "BRANCH26\t_lstat")))
+           (fwait (p2b-chunk-with c-dlib (list "; =21531" "; =30000")))
+           (s14 (p2b-check s13 "audit M5: Darwin stat fills st_ino@32 / st_dev@40 and the node frame wait drops POLLRDHUP (0x2000)"
+                  (and b-dlib (p2b-has-p stc "#0xffffff\n") (p2b-has-p stc ", #0x28]")
+                       (fx> (len fwait) 0) (not (p2b-has-p fwait "; =8192")))))
+           ;; Re-review F1: 16 KiB message slab nodes (Apple Silicon pages), so no node munmap drops a sibling's page.
+           (malloc (p2b-chunk-with c-dlib (list "; =67108864" "; =65536")))
+           (munmap-ws (p2b-labels-with c-dlib "BRANCH26\t_munmap\n" nil))
+           (s15 (p2b-check s14 (cat "audit F1: Apple message slab nodes are 16 KiB (alloc node 16384, shift 14, 64-node cache; "
+                                    "no 4 KiB node) and the slab teardown unmaps 16 KiB nodes")
+                  (and b-dlib (p2b-has-p malloc "; =16384\n") (p2b-has-p malloc "; =14\n") (p2b-has-p malloc "; =64\n")
+                       (not (p2b-has-p malloc "; =4096\n")) (not (null munmap-ws))
+                       (p2b-any-calls-with-p c-dlib munmap-ws "; =16384\n"))))
+           ;; Re-review F3: nonblocking Apple node listener, rt_lib_stopping re-checked after the poll slice, -EAGAIN
+           ;; retried, and accept clears the O_NONBLOCK Darwin accept inherits (accept4 semantics).
+           (acc (p2b-chunk-with c-dlib (list "BRANCH26\t_accept\n")))
+           (nb-lbl0 (p2b-bl-after acc "cset\tx1, ne"))
+           (nb-lbl (if (fx> (len nb-lbl0) 0) nb-lbl0 (p2b-bl-after acc ", #11, #1")))
+           (aloop (p2b-chunk-with c-dlib (list "#0x5f5, lsl #16" "; =524288" "cmn\tx0, #0x58")))
+           (s16 (p2b-check s15 "audit F3: Apple accept sets O_NONBLOCK exactly per SOCK_NONBLOCK (clears the inherited flag)"
+                  (and b-dlib (or (p2b-has-p acc "#0x800") (p2b-has-p acc ", #11, #1")) (fx> (len nb-lbl) 0))))
+           (s17 (p2b-check s16 "audit F3: Apple node accept loop: nonblocking listener, stop flag re-read after ppoll, -EAGAIN retried"
+                  (and b-dlib (fx> (len aloop) 0) (p2b-has-p aloop "cmn\tx0, #0xb") (fx>= (p2b-count aloop "\tldar\t" 0 0) 2)
+                       (p2b-has-p aloop (cat "<" nb-lbl ">\n")))))
+           ;; R28 HIGH-1: _rt_acr_tc_drop_cold_pages (the caller of the page helper that loads the perm slab cursor / end
+           ;; TC+0x11130 / 0x11138) passes [0..0x1e000) for a TC whose slab is absent or full, else [0..0x11000) and
+           ;; [0x12000..0x1e000), with the 16 KiB page size; the helper (_rt_acr_madvise_pages, the MADV_FREE wrapper's
+           ;; caller) rounds lo up and hi down, so no 132 KiB-stride TC base exposes the pool-link page
+           ;; [0x1e000..0x20000) or the next TC to XNU's outward page rounding.
+           (madv (p2b-labels-with c-racr "BRANCH26\t_madvise\n" nil))
+           (pages (if (null madv) nil (p2b-labels-with-all c-racr (list (cat "<" (car madv) ">\n") "\tneg\t") nil)))
+           (helper (if (fx= (len pages) 1) (p2b-chunk-with c-racr (list (cat "<" (car madv) ">\n") "\tneg\t")) ""))
+           (hlbl (if (fx= (len pages) 1) (car pages) ""))
+           (drop (if (fx= (len hlbl) 0) "" (p2b-chunk-with c-racr (list (cat "<" hlbl ">\n") "#0x130]" "#0x138]"))))
+           (dcalls (if (fx= (len drop) 0) nil (p2b-page-calls (p2b-insns (s/split-lines drop) nil) hlbl -1 -1 -1 nil)))
+           (drop-ok (and b-racr (fx= (len madv) 1) (fx= (len pages) 1) (p2b-inward-helper-p helper (car madv))
+                         (fx= (len dcalls) 3) (p2b-tc-pages-ok-p dcalls (list 1048576 1052672 1056768 1060864))
+                         (not (null (member (list 0 122880 16384) dcalls)))
+                         (not (null (member (list 0 69632 16384) dcalls)))
+                         (not (null (member (list 73728 122880 16384) dcalls))))))
+      (if drop-ok nil (print-err (cat "  [HIGH-1] page helpers " (str pages) "; tc drop (lo hi pg) calls: " (str dcalls))))
+      (let* ((s18 (p2b-check s17 (cat "audit R28 HIGH-1: Apple pooled-TC cold-page drop madvises only whole 16 KiB pages inside "
+                                      "[TC..TC+0x1e000) at every 132 KiB-stride base alignment")
+                    drop-ok))
+             ;; Sol-1 R35/R39: Darwin ACR slab/legacy slot pads align to 16 KiB (>= 4 sites), and Darwin futex bridge
+             ;; clamps sec > 9223372036 before * 1e9.
+             (s19 (p2b-check s18 "audit R35: Darwin ACR slab and legacy slot pads align to 16 KiB"
+                    (and b-racr (fx>= (p2b-count d-racr "; =16384\n" 0 0) 4))))
+             (s20 (p2b-check s19 "audit R35: Darwin futex timespec bridge clamps sec > 9223372036 before * 1e9"
+                    (and b-dlib (p2b-has-p d-dlib "#0x7d04") (p2b-has-p d-dlib "#0x25c1, lsl #16"))))
+
+             ;; R31: XNU rounds a madvise range OUT to whole pages, so on 16 KiB Apple pages every MADV_FREE of a
+             ;; 4 KiB-granular ACR range would discard a neighbour's live memory: an idle slab slot (stack + nursery
+             ;; + 12 KiB, so only 4 KiB-aligned) reaches the adjacent slot's remembered set, nursery tail or stack,
+             ;; and the linear-send copy fallback's consumed lanes ([obj+4111 & ~4095 .. obj+totb & ~4095)) reach the
+             ;; sender's neighbouring heap objects. Every call of the MADV_FREE wrapper must therefore come from the
+             ;; inward whole-page helper (rt_acr_madvise_pages), reached through rt_acr_madvise_inward from the idle
+             ;; slab trim (its slot top page + 2560 = #0xa00) and the linear-send detach (its head round-up #0x100f).
+             (mmadv (p2b-labels-with c-mvacr "BRANCH26\t_madvise\n" nil))
+             (mwrap (if (fx= (len mmadv) 1) (car mmadv) ""))
+             (mcallers (if (fx= (len mwrap) 0) nil (p2b-labels-with c-mvacr (cat "<" mwrap ">\n") nil)))
+             (mhelper (if (fx= (len mcallers) 1) (p2b-body-of c-mvacr (car mcallers)) ""))
+             (minward (if (fx= (len mcallers) 1)
+                        (p2b-labels-lacking c-mvacr (p2b-labels-with c-mvacr (cat "<" (car mcallers) ">\n") nil) "#0x130]" nil)
+                        nil))
+             (mv-ok (and b-mvacr (fx= (len mmadv) 1) (fx= (len mcallers) 1) (p2b-inward-helper-p mhelper mwrap)
+                         (fx= (len minward) 1)
+                         (p2b-has-p (p2b-body-of c-mvacr (car minward)) "x2, #0x4000")
+                         (p2b-calls-with-p c-mvacr (car minward) "#0xa00")
+                         (p2b-calls-with-p c-mvacr (car minward) "#0x400f"))))
+        (if mv-ok nil (print-err (cat "  [R31] madvise wrapper " (str mmadv) " callers " (str mcallers)
+                                      "; inward wrappers " (str minward))))
+        (p2b-check s20 (cat "audit R31: every Apple ACR MADV_FREE goes through the inward whole-page helper "
+                            "(idle slab-slot trim and linear-send lane drop are 4 KiB-granular ranges)")
+          mv-ok)))))
+
+;; Check strict typing is enforced through the public ACR object route, then audit the signal and peer imports.
+(def- p2b-w65-strict-object ((tmp str) (st (list i64)) (alien str) (nm str)) -> (list i64) (!io !fs !exec)
+  (let* ((base (list alien "--target" "arm64-apple-macos" "--acr" "--strict-types" "--lib-dir" "lib"))
+         (src (cat tmp "/acr_untyped.aln"))
+         (obj (cat tmp "/w65.o"))
+         (_w (write-file src "(def f (x) x)\n"))
+         (bad (p2b-run (append base (list "--file" src "--out-obj" (cat tmp "/acr_untyped.o")))))
+         (good (p2b-build (append base (list "--file" "tests/acr/t_w65_peer_signal.aln" "--out-obj" obj)) obj))
+         (s1 (p2b-check st "strict ACR Mach-O rejects missing annotations"
+               (and (not (fx= (nth 0 bad) 0)) (p2b-has-p (nth 2 bad) "missing type annotation"))))
+         (s2 (p2b-check s1 "strict ACR Mach-O builds the Wave 6.5 fixture" good)))
+    (if (not (p2b-file-p nm))
+      (p2b-skip s2 "Wave 6.5 Mach-O symbol audit" "llvm-nm")
+      (let ((imports (nth 1 (p2b-run (list nm "-u" obj)))))
+        (p2b-check s2 "Wave 6.5 Mach-O imports getpeername and sigaction, no undefined runtime names"
+          (and good (p2b-all-p imports (list "_getpeername" "_sigaction" "_kqueue"))
+               (null (p2b-undef-bad nm (list obj) nil))))))))
+
+;; Build the Apple objects and run every structural, layout and live check in tmp.
+(def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((alien "build/alien")
+         (comp "build/alien-compiler")
+         (macos (p2b-macos-host-p))
+         (nm (p2b-llvm-tool (list "llvm-nm" "llvm-nm-19" "llvm-nm-18" "llvm-nm-17") (list "llvm-nm" "nm") macos))
+         (od (p2b-llvm-tool (list "llvm-objdump" "llvm-objdump-19" "llvm-objdump-18" "llvm-objdump-17")
+               (list "llvm-objdump" "objdump") macos))
+         (clang (p2b-tool (list "clang" "clang-19" "clang-18" "clang-17")))
+         (qemu (p2b-tool (list "qemu-aarch64")))
+         (has-nm (p2b-file-p nm))
+         (has-od (p2b-file-p od))
+         (has-clang (p2b-file-p clang))
+         (has-qemu (p2b-file-p qemu))
+         (dar-aln (cat tmp "/darwin_pal.aln"))
+         (dar-obj (cat tmp "/darwin_pal.o"))
+         (acr-aln (cat tmp "/acr.aln"))
+         (acr-obj (cat tmp "/darwin_acr.o"))
+         (iacr-obj (cat tmp "/ios_acr.o"))
+         (ios-aln (cat tmp "/ios_pal.aln"))
+         (ios-obj (cat tmp "/ios_pal.o"))
+         (sim-obj (cat tmp "/iossim_pal.o"))
+         (off-c (cat tmp "/darwin_offsets.c"))
+         (pure-aln (cat tmp "/pure.aln"))
+         (pure-obj (cat tmp "/darwin_pure.o"))
+         (unix-aln (cat tmp "/unix.aln"))
+         (unix-obj (cat tmp "/darwin_unix.o"))
+         (tcp-obj (cat tmp "/darwin_tcp_actors_acr.o"))
+         (ipure-aln (cat tmp "/ios_pure.aln"))
+         (ipure-obj (cat tmp "/ios_pure.o"))
+         (_w6 (write-file pure-aln (p2b-pure-src)))
+         (_w7 (write-file unix-aln (p2b-unix-src)))
+         (_w8 (write-file ipure-aln (p2b-ios-pure-src)))
+         (_w1 (write-file dar-aln (p2b-darwin-src)))
+         (_w2 (write-file acr-aln (p2b-acr-src)))
+         (_w3 (write-file ios-aln (p2b-ios-src)))
+         (_w4 (write-file off-c (p2b-darwin-offsets-c)))
+         (st0 (list 0 0 0))
+         (b-dar (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" dar-aln "--out-obj" dar-obj) dar-obj))
+         (st1 (p2b-check st0 "darwin PAL Mach-O .o builds" b-dar))
+         (b-acr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                             "--file" acr-aln "--out-obj" acr-obj) acr-obj))
+         (st2 (p2b-check st1 "darwin kqueue ACR Mach-O .o builds (all PAL routines lowered + AIR-verified for darwin)" b-acr))
+         (b-iacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-ios"
+                              "--file" acr-aln "--out-obj" iacr-obj) iacr-obj))
+         (st3 (p2b-check st2 "iOS kqueue ACR Mach-O .o builds" b-iacr))
+         (b-ios (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ios-aln "--out-obj" ios-obj) ios-obj))
+         (st4 (p2b-check st3 "iOS --lib Mach-O .o builds" b-ios))
+         (b-sim (p2b-build (list alien "--target" "aarch64-apple-ios-sim" "--lib" "--file" ios-aln "--out-obj" sim-obj)
+                  sim-obj))
+         (st5 (p2b-check st4 "iOS-sim --lib Mach-O .o builds" b-sim))
+         (st6 (if (not has-od)
+                (p2b-skip st5 "Mach-O disassembly audit (zero svc, pthread trampoline)" "llvm-objdump")
+                (let* ((d-dar (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" dar-obj))))
+                       (d-acr (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" acr-obj))))
+                       (d-iacr (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" iacr-obj))))
+                       (d-ios (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" ios-obj))))
+                       (d-sim (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" sim-obj))))
+                       (a (p2b-check st5 "darwin PAL .o has zero svc" (and b-dar (not (p2b-svc-p d-dar)))))
+                       (b (p2b-check a "darwin ACR .o has zero svc" (and b-acr (not (p2b-svc-p d-acr)))))
+                       (c (p2b-check b "iOS ACR .o has zero svc" (and b-iacr (not (p2b-svc-p d-iacr)))))
+                       (d (p2b-check c "iOS .o has zero svc" (and b-ios (not (p2b-svc-p d-ios)))))
+                       (e (p2b-check d "iOS-sim .o has zero svc" (and b-sim (not (p2b-svc-p d-sim)))))
+                       (f (p2b-check e "darwin ACR .o carries the machine-level pthread trampoline (x28 = tc, [tc+192] exit flag)"
+                            (and b-acr (p2b-tramp-p d-acr))))
+                       (g (p2b-check f "iOS ACR .o carries the machine-level pthread trampoline" (and b-iacr (p2b-tramp-p d-iacr))))
+                       (h (p2b-check g "darwin non-ACR PAL .o (par-let) carries the machine-level pthread trampoline (R8 #1)"
+                            (and b-dar (p2b-tramp-p d-dar)))))
+                  (p2b-check h "iOS non-ACR --lib .o (par-let) carries the machine-level pthread trampoline (R8 #1)"
+                    (and b-ios (p2b-tramp-p d-ios))))))
+         (st7 (if (not has-nm)
+                (p2b-skip st6 "Mach-O libSystem import audit" "llvm-nm")
+                (let* ((n-dar (nth 1 (p2b-run (list nm "-u" dar-obj))))
+                       (n-acr (nth 1 (p2b-run (list nm "-u" acr-obj))))
+                       (n-iacr (nth 1 (p2b-run (list nm "-u" iacr-obj))))
+                       (n-ios (nth 1 (p2b-run (list nm "-u" ios-obj))))
+                       (n-sim (nth 1 (p2b-run (list nm "-u" sim-obj))))
+                       (ios-banned (list "posix_spawn" "pthread_jit_write_protect_np" "sys_icache_invalidate"
+                                         "_NSGetExecutablePath" "epoll" "_syscall"))
+                       (a (p2b-check st6 "darwin PAL imports one-stream opendir/readdir/closedir and stat/lstat"
+                            (p2b-all-p n-dar (list "_opendir" "_readdir" "_closedir" "_stat" "_lstat"))))
+                       (b (p2b-check a "darwin PAL imports posix_spawn with SETSIGDEF attrs, adddup2, addinherit_np and _NSGetEnviron"
+                            (p2b-all-p n-dar (list "_posix_spawn\n" "_posix_spawnattr_setflags" "_posix_spawnattr_setsigdefault"
+                                                   "_posix_spawn_file_actions_adddup2"
+                                                   "_posix_spawn_file_actions_addinherit_np" "__NSGetEnviron"))))
+                       (c (p2b-check b "darwin PAL imports detached pthread_create (8 MiB attr) and getrlimit/setrlimit"
+                            (p2b-all-p n-dar (list "_pthread_create" "_pthread_attr_setstacksize" "_pthread_attr_setdetachstate"
+                                                   "_getrlimit" "_setrlimit"))))
+                       (c2 (p2b-check c "darwin and iOS non-ACR .o import no _abort (fail-closed thread-start placeholder dropped)"
+                             (and b-dar b-ios (not (p2b-has-p n-dar "_abort")) (not (p2b-has-p n-ios "_abort")))))
+                       (d (p2b-check c2 "darwin ACR imports kqueue + kevent + pthread_create + fstatat, no epoll, no abort"
+                            (and (p2b-all-p n-acr (list "_kqueue" "_kevent" "_pthread_create" "_fstatat"))
+                                 (p2b-none-p n-acr (list "epoll" "_abort")))))
+                       (e (p2b-check d "iOS ACR imports kqueue + kevent and no posix_spawn / JIT / epoll symbols"
+                            (and (p2b-all-p n-iacr (list "_kqueue" "_kevent" "_pthread_create"))
+                                 (p2b-none-p n-iacr ios-banned))))
+                       (f (p2b-check e "iOS .o imports public libSystem and no posix_spawn / JIT / NSGetExecutablePath"
+                            (and (p2b-all-p n-ios (list "_opendir" "_readdir" "_closedir" "_pthread_create"))
+                                 (p2b-none-p n-ios ios-banned)))))
+                  (p2b-check f "iOS-sim .o imports public libSystem and no posix_spawn / JIT / NSGetExecutablePath"
+                    (and (p2b-all-p n-sim (list "_opendir" "_readdir" "_closedir" "_pthread_create"))
+                         (p2b-none-p n-sim ios-banned))))))
+         (st8 (if (not has-clang)
+                (p2b-skip st7 "clang arm64-apple-macos14 struct layout static_asserts" "clang")
+                (let ((r (p2b-run (list clang "-target" "arm64-apple-macos14" "-ffreestanding" "-fsyntax-only"
+                                    "-std=c11" "-DP2B_MIRROR" off-c))))
+                  (p2b-check st7 "clang -target arm64-apple-macos14 stat/dirent/kevent/sigaction layout static_asserts"
+                    (fx= (nth 0 r) 0)))))
+         (st9 (cond
+                (macos
+                 (let* ((ldir (cat tmp "/live_dir"))
+                        (laln (cat tmp "/a64_live.aln"))
+                        (lbin (cat tmp "/a64_live_macos"))
+                        (_m (p2b-run (list "/bin/mkdir" "-p" ldir)))
+                        (_p (p2b-populate-dir ldir 0 25))
+                        (_w (write-file laln (p2b-a64-live-src ldir)))
+                        (rb (p2b-run (list alien "--file" laln "--bin" lbin)))
+                        (rq (if (fx= (nth 0 rb) 0) (p2b-run (list lbin)) (list 1 "" (nth 2 rb)))))
+                   (if (fx= (nth 0 rq) 0) nil (print-err (nth 2 rq)))
+                   (p2b-check st8 "native macOS arm64 live stat + readdir(25) + par-let (build/alien --bin, clang link)"
+                     (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113")))))
+                ((not has-qemu)
+                 (p2b-skip st8 "qemu-aarch64 live AArch64 Linux stat + readdir + par-let" "qemu-aarch64"))
+                (t
+                (let* ((ldir (cat tmp "/live_dir"))
+                       (laln (cat tmp "/a64_live.aln"))
+                       (lelf (cat tmp "/a64_live_elf"))
+                       (_m (p2b-run (list "/bin/mkdir" "-p" ldir)))
+                       (_p (p2b-populate-dir ldir 0 25))
+                       (_w (write-file laln (p2b-a64-live-src ldir)))
+                       (rb (p2b-run (list alien "--target" "aarch64-linux" "--file" laln "--out-elf" lelf)))
+                       (rq (if (fx= (nth 0 rb) 0) (p2b-run (list qemu lelf)) (list 1 "" "build failed"))))
+                  (p2b-check st8 "qemu-aarch64 live AArch64 Linux stat + readdir(25) + par-let"
+                    (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113")))))))
+         ;; R8 #13: build/alien routes --acr on Apple targets to the Apple ACR object compiler.
+         (exp-aln (cat tmp "/acr_exp.aln"))
+         (_w5 (write-file exp-aln (p2b-acr-exp-src)))
+         (cli-dar (cat tmp "/cli_darwin_acr.o"))
+         (cli-sim (cat tmp "/cli_iossim_acr.o"))
+         (cli-exp (cat tmp "/cli_ios_acr_exp.o"))
+         (call-exp (cat tmp "/call_ios_acr_exp.o"))
+         (b-cdar (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--file" acr-aln "--out-obj" cli-dar)
+                   cli-dar))
+         (b-csim (p2b-build (list alien "--target" "aarch64-apple-ios-sim" "--acr" "--lib" "--file" acr-aln
+                              "--out-obj" cli-sim) cli-sim))
+         (b-cexp (p2b-build (list alien "--target" "aarch64-apple-ios" "--acr" "--lib" "--file" exp-aln
+                              "--out-obj" cli-exp) cli-exp))
+         (b-kexp (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-ios" "--lib"
+                              "--file" exp-aln "--out-obj" call-exp) call-exp))
+         (ios-nolib (cat tmp "/ios_nolib_acr.o"))
+         (b-inl (p2b-build (list alien "--target" "aarch64-apple-ios" "--acr" "--file" acr-aln "--out-obj" ios-nolib)
+                  ios-nolib))
+         (r-noobj (p2b-run (list alien "--target" "aarch64-apple-darwin" "--acr" "--file" acr-aln)))
+         (s10 (p2b-check st9 "build/alien --target aarch64-apple-darwin --acr --out-obj builds a kqueue ACR .o" b-cdar))
+         (s11 (p2b-check s10 "build/alien --target aarch64-apple-ios-sim --acr --lib --out-obj builds" b-csim))
+         (s12a (p2b-check s11 "build/alien --target aarch64-apple-ios --acr --out-obj builds (iOS is always a library)"
+                 b-inl))
+         (s12 (if macos
+                (p2b-check s12a "macOS host: build/alien --target aarch64-apple-darwin --acr without an output links and runs"
+                  (and (fx= (nth 0 r-noobj) 0) (p2b-has-p (nth 1 r-noobj) "(42 t)")))
+                (p2b-check s12a "build/alien --target aarch64-apple-darwin --acr without --out-obj fails closed"
+                  (and (not (fx= (nth 0 r-noobj) 0)) (p2b-has-p (nth 2 r-noobj) "builds a Mach-O object")))))
+         (stz (if (not (p2b-file-p nm))
+                (p2b-skip s12 "Apple ACR export-c symbol + CLI ACR import audit" "llvm-nm")
+                (let* ((g-cli (nth 1 (p2b-run (list nm "-g" "--defined-only" cli-exp))))
+                       (g-call (nth 1 (p2b-run (list nm "-g" "--defined-only" call-exp))))
+                       (u-cdar (nth 1 (p2b-run (list nm "-u" cli-dar))))
+                       (g-inl (nth 1 (p2b-run (list nm "-g" "--defined-only" ios-nolib))))
+                       (a0 (p2b-check s12 "iOS ACR object without --lib exports the library lifecycle, not _main"
+                             (and b-inl (p2b-has-p g-inl "_alien_lib_init") (not (p2b-has-p g-inl " _main\n")))))
+                       (a (p2b-check a0 "iOS ACR --lib .o (build/alien --acr) exports _ios_acr_twice + lifecycle (R8 #3)"
+                            (and b-cexp (p2b-all-p g-cli (list "_ios_acr_twice" "_alien_lib_init" "_alien_lib_shutdown")))))
+                       (b (p2b-check a "iOS ACR --lib .o (xa-acr-compile-a64-obj-cli) exports _ios_acr_twice (R8 #3)"
+                            (and b-kexp (p2b-has-p g-call "_ios_acr_twice")))))
+                  (p2b-check b "CLI darwin ACR .o imports kqueue + kevent, no epoll, no abort"
+                    (and b-cdar (p2b-all-p u-cdar (list "_kqueue" "_kevent"))
+                         (p2b-none-p u-cdar (list "epoll" "_abort")))))))
+         ;; Live Apple Silicon batch C: F_DUPFD_CLOEXEC bridging, zero undefined internal symbols, SDK headers.
+         (b-pure (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" pure-aln "--out-obj" pure-obj) pure-obj))
+         (b-unix (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" unix-aln "--out-obj" unix-obj) unix-obj))
+         (b-tcp (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--lib-dir" "lib"
+                             "--file" "examples/tcp_actors.aln" "--out-obj" tcp-obj) tcp-obj))
+         (b-ipure (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ipure-aln "--out-obj" ipure-obj)
+                    ipure-obj))
+         (c1 (p2b-check stz "darwin pure .o (bigint + quoted constants) builds" b-pure))
+         (c2 (p2b-check c1 "darwin AF_UNIX round-trip .o builds" b-unix))
+         (c3 (p2b-check c2 "darwin examples/tcp_actors.aln --acr .o builds" b-tcp))
+         (c4 (p2b-check c3 "iOS pure --lib .o builds" b-ipure))
+         (c5 (if (not has-od)
+               (p2b-skip c4 "Darwin fcntl F_DUPFD_CLOEXEC 1030 -> 67 bridge audit" "llvm-objdump")
+               (let ((d-unix (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" unix-obj))))
+                     (d-tcp (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" tcp-obj)))))
+                 (p2b-check c4 "Darwin stock + ACR AF_UNIX .o map F_DUPFD_CLOEXEC 1030 -> 67 in the fcntl bridge (C1)"
+                   (and b-unix b-tcp (p2b-dupfd-cloexec-p d-unix) (p2b-dupfd-cloexec-p d-tcp))))))
+         (c6 (if (not has-nm)
+               (p2b-skip c5 "zero undefined _rt_* / _xa_* symbols in every Apple object" "llvm-nm")
+               (let ((bad (p2b-undef-bad nm (list dar-obj acr-obj iacr-obj ios-obj sim-obj cli-dar cli-sim cli-exp call-exp
+                                                  ios-nolib pure-obj unix-obj tcp-obj ipure-obj)
+                            nil)))
+                 (if (null bad) nil (print-err (cat "  [UNDEF] " (str bad))))
+                 (p2b-check c5 "zero undefined _rt_* / _xa_* / _acr_* symbols in all 14 Apple objects (C3, C4)" (null bad)))))
+         ;; JIT host objects: rt_jit_symtab (`__xa_arch_a64` + host runtime symbols) and xa_exports_table.
+         (jit-aln (cat tmp "/jit.aln"))
+         (_w9 (write-file jit-aln (p2b-jit-src)))
+         (jit-obj (cat tmp "/darwin_jit.o"))
+         (jit-elf (cat tmp "/a64linux_jit.o"))
+         (b-jit (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" jit-aln "--out-obj" jit-obj) jit-obj))
+         (b-jite (p2b-build (list alien "--target" "aarch64-linux" "--file" jit-aln "--out-obj" jit-elf) jit-elf))
+         (j1 (p2b-check c6 "darwin JIT host .o carries __xa_arch_a64 rt_jit_symtab + xa_exports_table JIT entry names"
+               (and b-jit (p2b-jit-tables-p (read-file jit-obj))
+                    (not (p2b-has-p (read-file pure-obj) "__xa_arch_a64")))))
+         (j2 (p2b-check j1 "aarch64-linux JIT host .o carries __xa_arch_a64 rt_jit_symtab + xa_exports_table JIT entry names"
+               (and b-jite (p2b-jit-tables-p (read-file jit-elf)))))
+         (j3 (if (or (not has-nm) (not has-od))
+               (p2b-skip j2 "darwin JIT host .o symbol/svc/relocation audit" "llvm-nm/llvm-objdump")
+               (let* ((ro-tool (p2b-llvm-tool (list "llvm-readobj" "llvm-readobj-19" "llvm-readobj-18" "llvm-readobj-17")
+                                 (list "llvm-readobj") macos))
+                      (ro (if (p2b-file-p ro-tool) (nth 1 (p2b-run (list ro-tool "--sections" jit-obj))) ""))
+                      (od-relocs (p2b-od-data-relocs (nth 1 (p2b-run (list od "-r" jit-obj)))))
+                      (g-elf (nth 1 (p2b-run (list nm jit-elf))))
+                      (d-jit (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" jit-obj)))))
+                 (p2b-check j2 (cat "darwin JIT host .o: 0 undefined _rt_*/_xa_*, 0 svc, >= 2000 __data relocs "
+                                    "(rt_jit_symtab; objdump -r == llvm-readobj), ELF defines rt_jit_symtab + xa_exports_table")
+                   (and b-jit b-jite (null (p2b-undef-bad nm (list jit-obj jit-elf) nil)) (not (p2b-svc-p d-jit))
+                        (fx>= od-relocs 2000)
+                        ;; With llvm-readobj present its __data RelocationCount must equal the objdump -r count.
+                        (or (not (p2b-file-p ro-tool))
+                            (and (p2b-data-relocs-ge-p ro od-relocs) (not (p2b-data-relocs-ge-p ro (fx+ od-relocs 1)))))
+                        (p2b-all-p g-elf (list " d rt_jit_symtab\n" " d xa_exports_table\n")))))))
+         ;; R13 F1: the Mach-O emitter's .data relocation encoding must stay Stage-0 clean (proper lists only).
+         (cc (p2b-tool (list "cc" "gcc" "clang")))
+         (s0-bin (cat tmp "/stage0_vm"))
+         (s0-aln (cat tmp "/ws4_s0.aln"))
+         (j4 (if (not (p2b-file-p cc))
+               (p2b-skip j3 "stage0_vm runs xa-obj-macho-emit with empty and non-empty .data relocations" "cc")
+               (let* ((bs0 (p2b-build (list cc "-O1" "-std=c11" "-o" s0-bin "tools/bootstrap/stage0_vm.c" "-lm") s0-bin))
+                      (ws0 (and bs0 (p2b-write-s0-script s0-aln)))
+                      (r (if ws0 (p2b-run (list s0-bin s0-aln "(xa-ws4-test-drelocs)")) (list 1 "" "stage0 build failed"))))
+                 (if (fx= (nth 0 r) 0) nil (print-err (nth 2 r)))
+                 (p2b-check j3 "stage0_vm runs xa-obj-macho-emit with empty and non-empty .data relocations (R13 F1)"
+                   (and (fx= (nth 0 r) 0) (p2b-has-p (nth 1 r) "drelocs_ok"))))))
+         (sdk (sh/getenv "SDKROOT"))
+         (stc (if (or (not has-clang) (null sdk) (fx= (len sdk) 0))
+                j4
+                (let ((r (p2b-run (list clang "-target" "arm64-apple-macos14" "-isysroot" sdk "-fsyntax-only" "-std=c11"
+                                    off-c))))
+                  (if (not (fx= (nth 0 r) 0)) (print-err (nth 2 r)) nil)
+                  (p2b-check j4 "clang -isysroot $SDKROOT real Apple SDK layout + constant static_asserts (C2)"
+                    (fx= (nth 0 r) 0)))))
+         (stw (p2b-w65-strict-object tmp stc alien nm))
+         (sta (p2b-audit tmp stw alien comp od nm)))
+    (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
+                " SKIP=" (str (nth 2 sta)) " ==="))
+    (cond
+      ((not (fx= (nth 1 sta) 0)) 1)
+      ((and (fx> (nth 2 sta) 0) (p2b-no-skip-p))
+       (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
+      (t 0))))
+
+;; Entry point: run the suite in a private temp directory (kept when ALIEN_KEEP_TMP is set) and exit non-zero on failure.
+(def xa-cli-main () (!io !fs !exec)
+  (print "=== Phase 2B Apple PAL & Darwin kqueue ACR Test Suite ===")
+  (let ((tmp (sh/mktemp-dir "p2b-apple")))
+    (if (null tmp)
+      (progn (print "  [FAIL] cannot create a temporary directory") 1)
+      (let ((rc (p2b-suite tmp)))
+        (if (null (sh/getenv "ALIEN_KEEP_TMP")) (sh/rm-rf tmp) (print (cat "  [INFO] artifacts kept in " tmp)))
+        rc))))

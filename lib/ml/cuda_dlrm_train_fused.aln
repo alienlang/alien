@@ -1,0 +1,1820 @@
+;;; lib/ml/cuda_dlrm_train_fused.aln -- Fused DLRM training PTX kernels & CUDA-Graph plan compiler.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Emits zero-spill, 0-stack sm_80/sm_90 PTX kernels (f32, bf16,
+;;; f16) with zero bra.uni instructions and compiles complete CUDA-Graph-capturable DLRM forward +
+;;; loss + backward plans:
+;;;   * dlrm-skinny-out-loss-bwd (+ dlrm-skinny-out-loss-final): fuses final top-MLP skinny
+;;;     [B, H] x [H, 1] + b_out -> logit (f32), BCE-with-logits or MSE loss reduction, dlogit (dt),
+;;;     and deterministic 2-stage db_out reduction (zero atomics, bit-identical A2 == A1 replay).
+;;;     Note: db_out accumulates the exact f32 dlogit before rounding to dt for downstream dW_out/dH
+;;;     GEMMs so bias gradient precision matches the f32 loss path across all dtypes.
+;;;   * dlrm-relu-bwd-colsum (+ dlrm-colsum-final): fuses dZ = dX * (H_post_relu > 0) and
+;;;     deterministic split-row FP32 bias gradient reduction db_part[s, c] = sum dZ in one coalesced
+;;;     kernel, eliminating separate RELU_BWD and COLSUM launches at every hidden layer.
+;;;   * dlrm-dot-interact-bwd: fuses the entire dot-interact + concat backward into one block SMEM
+;;;     kernel (12 KiB bank-conflict-free tile with automatic global fallback), computing d_bot_out
+;;;     and d_emb directly without intermediate slice, scatter, BMM, or add launches.
+;;;   * dlrm-fused-train-plan-build / dlrm-fused-train-plan-compile! / dlrm-fused-train-plan-run! /
+;;;     dlrm-fused-train-plan-free!: compiles and runs the complete DLRM forward + backward graph
+;;;     reusing ml.cuda_dlrm_fused forward kernels, cuBLAS/cuBLASLt GEMMs, and the 3 backward kernels.
+;;;
+;;; Launch safety: every kernel loads all slice lengths and traps fail-closed before touching global
+;;; memory unless blockDim == (256, 1, 1), gridDim.z == 1, every slice holds its documented element count,
+;;; every partial product stays below 2^32, all scalar bounds hold, and grid dimensions stay within safe bounds.
+
+(module ml.cuda_dlrm_train_fused
+  (import ml.cuda_dlrm_fused :as df)
+  (import ml.cuda_dlrm_train_kernels :as dk)
+  (export DlrmTrainCfg make-dlrmtraincfg dlrmtraincfg-p dlrmtraincfg-dt dlrmtraincfg-b
+          dlrmtraincfg-in-dim dlrmtraincfg-nt dlrmtraincfg-d dlrmtraincfg-bot-dims
+          dlrmtraincfg-top-dims dlrmtraincfg-loss-kind
+          DlrmTrainKSpec make-dlrmtrainkspec dlrmtrainkspec-p dlrmtrainkspec-name
+          dlrmtrainkspec-ptx dlrmtrainkspec-threads
+          DlrmTrainPlan make-dlrmtrainplan dlrmtrainplan-p dlrmtrainplan-lines
+          dlrmtrainplan-out-regs dlrmtrainplan-out-names dlrmtrainplan-regs dlrmtrainplan-inter-dim
+          DlrmTrainHandle make-dlrmtrainhandle dlrmtrainhandle-p dlrmtrainhandle-pid
+          dlrmtrainhandle-plan dlrmtrainhandle-kids
+          dlrm-train-dt-ok-p dlrm-train-loss-ok-p dlrm-train-cfg-ok-p dlrm-train-splits
+          dlrm-train-splits-for dlrm-train-ptx-module dlrm-train-ptx-module-for
+          dlrm-skinny-out-loss-bwd-name dlrm-skinny-out-loss-bwd-threads dlrm-skinny-out-loss-bwd-grid
+          dlrm-skinny-out-loss-bwd-entry dlrm-skinny-out-loss-bwd-ptx dlrm-skinny-out-loss-bwd-ptx-for
+          dlrm-skinny-out-loss-final-name dlrm-skinny-out-loss-final-threads dlrm-skinny-out-loss-final-grid
+          dlrm-skinny-out-loss-final-entry dlrm-skinny-out-loss-final-ptx dlrm-skinny-out-loss-final-ptx-for
+          dlrm-relu-bwd-colsum-name dlrm-relu-bwd-colsum-threads dlrm-relu-bwd-colsum-grid
+          dlrm-relu-bwd-colsum-entry dlrm-relu-bwd-colsum-ptx dlrm-relu-bwd-colsum-ptx-for
+          dlrm-colsum-final-name dlrm-colsum-final-threads dlrm-colsum-final-grid
+          dlrm-colsum-final-entry dlrm-colsum-final-ptx dlrm-colsum-final-ptx-for
+          dlrm-out-bwd-relu-colsum-name dlrm-out-bwd-relu-colsum-threads dlrm-out-bwd-relu-colsum-grid
+          dlrm-out-bwd-relu-colsum-entry dlrm-out-bwd-relu-colsum-ptx dlrm-out-bwd-relu-colsum-ptx-for
+          dlrm-out-bwd-final-name dlrm-out-bwd-final-threads dlrm-out-bwd-final-grid
+          dlrm-out-bwd-final-entry dlrm-out-bwd-final-ptx dlrm-out-bwd-final-ptx-for
+          dlrm-smallk-bias-relu-name dlrm-smallk-bias-relu-threads dlrm-smallk-bias-relu-grid
+          dlrm-smallk-bias-relu-entry dlrm-smallk-bias-relu-ptx dlrm-smallk-bias-relu-ptx-for
+          dlrm-copy-cols-name dlrm-copy-cols-threads dlrm-copy-cols-grid
+          dlrm-copy-cols-entry dlrm-copy-cols-ptx dlrm-copy-cols-ptx-for
+          dlrm-dot-interact-bwd-name dlrm-dot-interact-bwd-threads dlrm-dot-interact-bwd-grid
+          dlrm-dot-interact-bwd-entry dlrm-dot-interact-bwd-ptx dlrm-dot-interact-bwd-ptx-for
+          dlrm-fused-train-input-keys dlrm-fused-train-output-keys dlrm-fused-train-kernels
+          dlrm-fused-train-kernels-for dlrm-fused-train-plan-build
+          dlrm-fused-train-plan-compile! dlrm-fused-train-plan-run! dlrm-fused-train-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration and validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; DLRM training configuration: element dtype ('f32/'bf16/'f16), batch size B, dense input width,
+  ;; sparse table count nt, embedding dim D, bottom MLP widths (last == D), top MLP widths (last == 1),
+  ;; and loss kind ('bce or 'mse).
+  (struct DlrmTrainCfg (dt sym) (b i64) (in-dim i64) (nt i64) (d i64)
+                       (bot-dims (list i64)) (top-dims (list i64)) (loss-kind sym))
+
+  ;; One PTX kernel spec: entry name, full PTX module text, and CTA thread count.
+  (struct DlrmTrainKSpec (name str) (ptx str) (threads i64))
+
+  ;; Compiled DLRM training plan IR: PLAN_CREATE op lines, output register indices, output names,
+  ;; named intermediate/output registers, and dot-interact output width D + nt*(nt+1)/2.
+  (struct DlrmTrainPlan (lines (list str)) (out-regs (list i64)) (out-names (list str))
+                        (regs (map str i64)) (inter-dim i64))
+
+  ;; Live compiled plan handle returned by dlrm-fused-train-plan-compile!.
+  (struct DlrmTrainHandle (pid i64) (plan DlrmTrainPlan) (kids (map str i64)))
+
+  ;; True when dt is a supported floating dtype ('f32, 'bf16, 'f16).
+  (def dlrm-train-dt-ok-p ((dt sym)) -> bool (df/dlrm-dt-ok-p dt))
+
+  ;; True when loss-kind is 'bce or 'mse.
+  (def dlrm-train-loss-ok-p ((lk sym)) -> bool (or (eq lk 'bce) (eq lk 'mse)))
+
+  ;; Ceiling division of positive a by positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Last element of a non-empty integer list.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; True when every dimension in dims is in [1, 2^31-1] and B * dim fits in u32.
+  (def- dims-ok-p ((b i64) (dims (list i64))) -> bool
+    (cond
+      ((null dims) t)
+      ((or (fx<= (car dims) 0) (fx> (car dims) 2147483647) (not (df/dlrm-index-ok-p b (car dims)))) nil)
+      (t (dims-ok-p b (cdr dims)))))
+
+  ;; True when every consecutive weight matrix [prev, cur] fits in u32 element indices.
+  (def- weights-ok-p ((prev i64) (dims (list i64))) -> bool
+    (cond
+      ((null dims) t)
+      ((not (df/dlrm-index-ok-p prev (car dims))) nil)
+      (t (weights-ok-p (car dims) (cdr dims)))))
+
+  ;; Deterministic split-row count S for dlrm-relu-bwd-colsum on [m, n] (1..32).
+  (def dlrm-train-splits ((m i64)) -> i64
+    (let ((s (ceil-div m 128)))
+      (cond ((fx< s 1) 1) ((fx> s 32) 32) (t s))))
+
+  ;; Adaptive deterministic split-row count S targeting >= 64 CTAs across [m, n] (1..64).
+  (def dlrm-train-splits-for ((m i64) (n i64)) -> i64
+    (let* ((gx (let ((g (ceil-div n 256))) (if (fx< g 1) 1 g)))
+           (tgt (ceil-div 128 gx))
+           (cap (ceil-div m 64))
+           (s (if (fx< cap tgt) cap tgt)))
+      (cond ((fx< s 1) 1) ((fx> s 64) 64) (t s))))
+
+  ;; True when cfg satisfies all DLRM training shape, dtype, loss, and u32 index bounds.
+  (def dlrm-train-cfg-ok-p ((c DlrmTrainCfg)) -> bool
+    (let* ((dt (dlrmtraincfg-dt c))
+           (b (dlrmtraincfg-b c))
+           (din (dlrmtraincfg-in-dim c))
+           (nt (dlrmtraincfg-nt c))
+           (d (dlrmtraincfg-d c))
+           (bdims (dlrmtraincfg-bot-dims c))
+           (tdims (dlrmtraincfg-top-dims c))
+           (lk (dlrmtraincfg-loss-kind c)))
+      (and (dlrm-train-dt-ok-p dt)
+           (dlrm-train-loss-ok-p lk)
+           (fx>= nt 1) (fx<= nt 4096)
+           (fx>= d 1) (fx<= d 4096)
+           (fx>= din 1) (fx<= din 2147483647)
+           (pairp bdims) (pairp tdims)
+           (fx= (last-i64 bdims) d)
+           (fx= (last-i64 tdims) 1)
+           (let ((idim (df/dlrm-inter-dim nt d))
+                 (gx (ceil-div b 8)))
+             (and (df/dlrm-dot-interact-concat-args-ok-p b nt d idim)
+                  (df/dlrm-index-ok-p b din)
+                  (fx<= gx 536870912)
+                  (df/dlrm-index-ok-p 2 gx)
+                  (dims-ok-p b bdims)
+                  (dims-ok-p b tdims)
+                  (weights-ok-p din bdims)
+                  (weights-ok-p idim tdims))))))
+
+  ;; Fails closed on an invalid DlrmTrainCfg.
+  (def- check-cfg! ((who str) (c DlrmTrainCfg)) -> bool
+    (if (dlrm-train-cfg-ok-p c) t
+      (error (cat who ": invalid DlrmTrainCfg dt=" (str (dlrmtraincfg-dt c))
+                  " B=" (str (dlrmtraincfg-b c)) " T=" (str (dlrmtraincfg-nt c))
+                  " D=" (str (dlrmtraincfg-d c)) " loss=" (str (dlrmtraincfg-loss-kind c))))))
+
+  ;; Fails closed when dt is not a supported floating dtype.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (dlrm-train-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Fails closed when loss-kind is not 'bce or 'mse.
+  (def- check-loss! ((who str) (lk sym)) -> bool
+    (if (dlrm-train-loss-ok-p lk) t (error (cat who ": unsupported loss-kind " (str lk)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX emission delegates (shared with ml.cuda_dlrm_train_kernels, zero duplication)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats one indented PTX instruction line.
+  (def- ins ((s str)) -> str (dk/ptx-ins s))
+
+  ;; Flattens a list of line lists in order.
+  (def- cat-lines ((xs (list (list str)))) -> (list str) (dk/ptx-cat-lines xs))
+
+  ;; Joins entry line lists into a PTX module for target arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  (def dlrm-train-ptx-module-for ((arch str) (entries (list (list str)))) -> str
+    (dk/ptx-module-for arch entries))
+
+  ;; Default sm_80 PTX 7.1 module builder.
+  (def dlrm-train-ptx-module ((entries (list (list str)))) -> str
+    (dk/ptx-module-for "sm_80" entries))
+
+  ;; Register name %<pfx><i>.
+  (def- rg ((pfx str) (i i64)) -> str (dk/ptx-rg pfx i))
+
+  ;; Declares slice (ptr + len) and scalar (u32) PTX kernel parameters.
+  (def- decl-params ((ps (list any))) -> (list str) (dk/ptx-decl-params ps))
+
+  ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
+  (def- head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
+    (dk/ptx-head name params threads smem))
+
+  ;; Loads slice pointers into %rd1.. with element counts into %rd20.. and u32 scalars into %r80..
+  (def- load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
+    (dk/ptx-load-params ps rd ru))
+
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
+  ;; all slices meet element counts, all products < 2^32, and all extra scalar/grid bounds hold.
+  (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (dk/ptx-guard needs extra))
+
+  ;; Cached (.nc) scalar global load into f32 dst.
+  (def- ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
+    (dk/ptx-ld-elem dt dst base idx))
+
+  ;; Stores f32 register src into element idx of global slice base.
+  (def- st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
+    (dk/ptx-st-elem dt base idx src))
+
+  ;; Vectorized 4-element cached load into f0..f3.
+  (def- ld-elem4 ((dt sym) (f0 str) (f1 str) (f2 str) (f3 str) (base str) (idx str)) -> (list str)
+    (dk/ptx-ld-elem4 dt f0 f1 f2 f3 base idx))
+
+  ;; 128-bit cached load from 16B-aligned ptr into f[base..base+V-1].
+  (def- ld-vec128 ((dt sym) (ptr str) (fbase i64)) -> (list str)
+    (dk/ptx-ld-vec128 dt ptr fbase))
+
+  ;; 128-bit store from f[base..base+V-1] to 16B-aligned ptr.
+  (def- st-vec128 ((dt sym) (ptr str) (fbase i64)) -> (list str)
+    (dk/ptx-st-vec128 dt ptr fbase))
+
+  ;; Zeroes f[base..base+n-1].
+  (def- zero-fregs ((base i64) (n i64)) -> (list str)
+    (dk/ptx-zero-fregs base n))
+
+  ;; Stores f[base..base+n-1] to shared memory starting at %r95 + off.
+  (def- st-smem-fregs ((base i64) (n i64) (off i64)) -> (list str)
+    (dk/ptx-st-smem-fregs base n off))
+
+  ;; Full-warp butterfly reduction of f32 register reg across 32 lanes.
+  (def- shfl-reduce32 ((reg str)) -> (list str)
+    (dk/ptx-shfl-reduce32 reg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: dlrm-skinny-out-loss-bwd (+ dlrm-skinny-out-loss-final)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-skinny-out-loss-bwd for (dt, loss-kind).
+  (def dlrm-skinny-out-loss-bwd-name ((dt sym) (lk sym)) -> str
+    (let ((_d (check-dt! "dlrm-skinny-out-loss-bwd-name" dt))
+          (_l (check-loss! "dlrm-skinny-out-loss-bwd-name" lk)))
+      (cat "dlrm_skinny_out_loss_bwd_" (str dt) "_" (str lk))))
+
+  ;; Block thread count of dlrm-skinny-out-loss-bwd (8 warps per CTA).
+  (def dlrm-skinny-out-loss-bwd-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for dlrm-skinny-out-loss-bwd on batch B (8 rows per CTA).
+  (def dlrm-skinny-out-loss-bwd-grid ((b i64)) -> (list i64)
+    (let ((gx (ceil-div b 8))) (list (if (fx< gx 1) 1 gx) 1 1)))
+
+  ;; Emits BCE-with-logits or MSE per-row loss (%f12) and dlogit (%f13) from logit (%f0), tgt (%f10), inv_b (%f11).
+  (def- emit-loss-and-dlogit ((lk sym)) -> (list str)
+    (if (eq lk 'mse)
+      (list (ins "sub.rn.f32 %f14, %f0, %f10")
+            (ins "mul.rn.f32 %f15, %f14, %f14")
+            (ins "mul.rn.f32 %f12, %f15, %f11")
+            (ins "mul.rn.f32 %f16, %f14, 0f40000000")
+            (ins "mul.rn.f32 %f13, %f16, %f11"))
+      ;; Numerically stable BCE with logits:
+      ;;   loss = (max(z, 0) - z * t + log(1 + exp(-|z|))) * inv_b
+      ;;   sig  = (z >= 0 ? 1.0 : exp(-|z|)) / (1 + exp(-|z|)), dlogit = (sig - t) * inv_b
+      (list (ins "abs.f32 %f14, %f0")
+            (ins "neg.f32 %f14, %f14")
+            (ins "mul.rn.f32 %f15, %f14, 0f3FB8AA3B")
+            (ins "ex2.approx.ftz.f32 %f16, %f15")
+            (ins "add.rn.f32 %f17, %f16, 0f3F800000")
+            (ins "lg2.approx.ftz.f32 %f18, %f17")
+            (ins "mul.rn.f32 %f18, %f18, 0f3F317218")
+            (ins "max.f32 %f19, %f0, 0f00000000")
+            (ins "mul.rn.f32 %f20, %f0, %f10")
+            (ins "sub.rn.f32 %f19, %f19, %f20")
+            (ins "add.rn.f32 %f19, %f19, %f18")
+            (ins "mul.rn.f32 %f12, %f19, %f11")
+            (ins "setp.ge.f32 %p5, %f0, 0f00000000")
+            (ins "selp.f32 %f21, 0f3F800000, %f16, %p5")
+            (ins "div.rn.f32 %f22, %f21, %f17")
+            (ins "sub.rn.f32 %f22, %f22, %f10")
+            (ins "mul.rn.f32 %f13, %f22, %f11"))))
+
+  ;; Emits the dot-product loop for dlrm-skinny-out-loss-bwd (vectorized when H%4==0 & aligned, else scalar).
+  (def- emit-skinny-dot ((dt sym)) -> (list str)
+    (let ((vmask (if (eq dt 'f32) "15" "7")))
+      (cat-lines
+        (list
+          (list (ins "mov.f32 %f0, 0f00000000")
+                (ins "mul.lo.u32 %r5, %r4, %r81")
+                (ins "and.b32 %r6, %r81, 3")
+                (ins "setp.ne.u32 %p2, %r6, 0")
+                (ins (cat "and.b64 %rd30, %rd1, " vmask))
+                (ins "setp.ne.u64 %p3, %rd30, 0")
+                (ins "or.pred %p2, %p2, %p3")
+                (ins (cat "and.b64 %rd30, %rd2, " vmask))
+                (ins "setp.ne.u64 %p3, %rd30, 0")
+                (ins "or.pred %p2, %p2, %p3")
+                (ins "@%p2 bra L_SK_SCALAR")
+                (ins "shl.b32 %r7, %r2, 2")
+                "L_SK_VLOOP:"
+                (ins "setp.ge.u32 %p3, %r7, %r81")
+                (ins "@%p3 bra L_SK_REDUCE")
+                (ins "add.u32 %r8, %r5, %r7"))
+          (ld-elem4 dt "%f1" "%f2" "%f3" "%f4" "%rd1" "%r8")
+          (ld-elem4 dt "%f5" "%f6" "%f7" "%f8" "%rd2" "%r7")
+          (list (ins "fma.rn.f32 %f0, %f1, %f5, %f0")
+                (ins "fma.rn.f32 %f0, %f2, %f6, %f0")
+                (ins "fma.rn.f32 %f0, %f3, %f7, %f0")
+                (ins "fma.rn.f32 %f0, %f4, %f8, %f0")
+                (ins "add.u32 %r7, %r7, 128")
+                (ins "bra L_SK_VLOOP")
+                "L_SK_SCALAR:"
+                (ins "mov.u32 %r7, %r2")
+                "L_SK_SLOOP:"
+                (ins "setp.ge.u32 %p3, %r7, %r81")
+                (ins "@%p3 bra L_SK_REDUCE")
+                (ins "add.u32 %r8, %r5, %r7"))
+          (ld-elem dt "%f1" "%rd1" "%r8")
+          (ld-elem dt "%f5" "%rd2" "%r7")
+          (list (ins "fma.rn.f32 %f0, %f1, %f5, %f0")
+                (ins "add.u32 %r7, %r7, 32")
+                (ins "bra L_SK_SLOOP")
+                "L_SK_REDUCE:")))))
+
+  ;; Emits the CTA reduction epilogue writing part[cta] = sum(loss) and part[gx + cta] = sum(dlogit).
+  (def- emit-skinny-cta-epilogue () -> (list str)
+    (list (ins "bar.sync 0")
+          (ins "setp.ne.u32 %p6, %r1, 0")
+          (ins "@%p6 bra L_DONE")
+          (ins "mov.f32 %f24, 0f00000000")
+          (ins "mov.f32 %f25, 0f00000000")
+          (ins "mov.u32 %r12, 0")
+          "L_SUM8:"
+          (ins "setp.ge.u32 %p7, %r12, 8")
+          (ins "@%p7 bra L_ST_PART")
+          (ins "shl.b32 %r13, %r12, 2")
+          (ins "add.u32 %r95, %r94, %r13")
+          (ins "ld.shared.f32 %f26, [%r95]")
+          (ins "add.rn.f32 %f24, %f24, %f26")
+          (ins "ld.shared.f32 %f27, [%r95+32]")
+          (ins "add.rn.f32 %f25, %f25, %f27")
+          (ins "add.u32 %r12, %r12, 1")
+          (ins "bra L_SUM8")
+          "L_ST_PART:"
+          (ins "mul.wide.u32 %rd33, %r0, 4")
+          (ins "add.u64 %rd33, %rd33, %rd7")
+          (ins "st.global.f32 [%rd33], %f24")
+          (ins "add.u32 %r15, %r82, %r0")
+          (ins "mul.wide.u32 %rd33, %r15, 4")
+          (ins "add.u64 %rd33, %rd33, %rd7")
+          (ins "st.global.f32 [%rd33], %f25")
+          "L_DONE:"
+          (ins "ret")
+          "}"))
+
+  ;; PTX entry lines for dlrm-skinny-out-loss-bwd (dt in {f32, bf16, f16}, lk in {bce, mse}).
+  ;; Accumulates exact f32 dlogit into part[gx+cta] for db_out while storing dlogit in dt for GEMMs.
+  (def dlrm-skinny-out-loss-bwd-entry ((dt sym) (lk sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-skinny-out-loss-bwd-entry" dt))
+           (_l (check-loss! "dlrm-skinny-out-loss-bwd-entry" lk))
+           (ps (list (cons 'r "x") (cons 'r "w") (cons 'r "b_out") (cons 'r "target")
+                     (cons 'w "logits") (cons 'w "dlogit") (cons 'w "part")
+                     (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "gx")))
+           (nm (dlrm-skinny-out-loss-bwd-name dt lk)))
+      ;; %rd1=x, %rd2=w, %rd3=b_out, %rd4=target, %rd5=logits, %rd6=dlogit, %rd7=part
+      ;; %rd20..26 = slice lengths, %r80=B, %r81=H, %r82=gx
+      (cat-lines
+        (list
+          (head nm (decl-params ps) 256 64)
+          (load-params ps 1 80)
+          (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81") (list "%rd22" "1")
+                       (list "%rd23" "%r80") (list "%rd24" "%r80") (list "%rd25" "%r80")
+                       (list "%rd26" "2" "%r82"))
+                 (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                               (list "setp.gt.u32 %p29, %r80, 2147483647")
+                               (list "setp.eq.u32 %p29, %r81, 0")
+                               (list "setp.gt.u32 %p29, %r81, 2147483647")
+                               (list "setp.eq.u32 %p29, %r82, 0")
+                               (list "setp.gt.u32 %p29, %r82, 536870912")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.ne.u32 %p29, %r93, %r82")
+                               (list "mul.wide.u32 %rd28, %r82, 8" "cvt.u64.u32 %rd29, %r80"
+                                     "setp.lt.u64 %p29, %rd28, %rd29"))
+                         (dk/ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt) (cons "%rd3" 'f32)
+                                                         (cons "%rd4" 'f32) (cons "%rd5" 'f32) (cons "%rd6" dt)
+                                                         (cons "%rd7" 'f32)))))
+          (list (ins "mov.u32 %r0, %ctaid.x")
+                (ins "mov.u32 %r1, %tid.x")
+                (ins "and.b32 %r2, %r1, 31")
+                (ins "shr.u32 %r3, %r1, 5")
+                (ins "shl.b32 %r4, %r0, 3")
+                (ins "add.u32 %r4, %r4, %r3")
+                (ins "setp.ge.u32 %p1, %r4, %r80")
+                (ins "@%p1 bra L_OOB_ROW"))
+          (emit-skinny-dot dt)
+          (shfl-reduce32 "%f0")
+          (list (ins "setp.ne.u32 %p4, %r2, 0")
+                (ins "@%p4 bra L_WAIT")
+                (ins "ld.global.nc.f32 %f9, [%rd3]")
+                (ins "add.rn.f32 %f0, %f0, %f9")
+                (ins "mul.wide.u32 %rd33, %r4, 4")
+                (ins "add.u64 %rd33, %rd33, %rd5")
+                (ins "st.global.f32 [%rd33], %f0")
+                (ins "mul.wide.u32 %rd32, %r4, 4")
+                (ins "add.u64 %rd32, %rd32, %rd4")
+                (ins "ld.global.nc.f32 %f10, [%rd32]")
+                (ins "cvt.rn.f32.u32 %f11, %r80")
+                (ins "div.rn.f32 %f11, 0f3F800000, %f11"))
+          (emit-loss-and-dlogit lk)
+          (st-elem dt "%rd6" "%r4" "%f13")
+          (list (ins "shl.b32 %r10, %r3, 2")
+                (ins "add.u32 %r95, %r94, %r10")
+                (ins "st.shared.f32 [%r95], %f12")
+                (ins "st.shared.f32 [%r95+32], %f13")
+                (ins "bra L_WAIT")
+                "L_OOB_ROW:"
+                (ins "setp.ne.u32 %p4, %r2, 0")
+                (ins "@%p4 bra L_WAIT")
+                (ins "shl.b32 %r10, %r3, 2")
+                (ins "add.u32 %r95, %r94, %r10")
+                (ins "st.shared.f32 [%r95], 0f00000000")
+                (ins "st.shared.f32 [%r95+32], 0f00000000")
+                "L_WAIT:")
+          (emit-skinny-cta-epilogue)))))
+
+  ;; Full PTX module for dlrm-skinny-out-loss-bwd targeting arch ("sm_80" or "sm_90").
+  (def dlrm-skinny-out-loss-bwd-ptx-for ((arch str) (dt sym) (lk sym)) -> str
+    (dlrm-train-ptx-module-for arch (list (dlrm-skinny-out-loss-bwd-entry dt lk))))
+
+  ;; Default sm_80 PTX module for dlrm-skinny-out-loss-bwd.
+  (def dlrm-skinny-out-loss-bwd-ptx ((dt sym) (lk sym)) -> str
+    (dlrm-skinny-out-loss-bwd-ptx-for "sm_80" dt lk))
+
+  ;; Entry name of dlrm-skinny-out-loss-final.
+  (def dlrm-skinny-out-loss-final-name () -> str "dlrm_skinny_out_loss_final_f32")
+
+  ;; Block thread count of dlrm-skinny-out-loss-final.
+  (def dlrm-skinny-out-loss-final-threads () -> i64 256)
+
+  ;; Grid dims (1 1 1) for dlrm-skinny-out-loss-final.
+  (def dlrm-skinny-out-loss-final-grid () -> (list i64) '(1 1 1))
+
+  ;; PTX entry lines for dlrm-skinny-out-loss-final: deterministic 1-CTA reduction of part[2*gx].
+  (def dlrm-skinny-out-loss-final-entry () -> (list str)
+    (let ((ps (list (cons 'r "part") (cons 'w "loss_out") (cons 'w "db_out") (cons 'u32 "gx"))))
+      (cat-lines
+        (list
+          (head (dlrm-skinny-out-loss-final-name) (decl-params ps) 256 64)
+          (load-params ps 1 80)
+          ;; %rd1=part, %rd2=loss_out, %rd3=db_out, %rd20..22=lens, %r80=gx
+          (guard (list (list "%rd20" "2" "%r80") (list "%rd21" "1") (list "%rd22" "1"))
+                 (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                               (list "setp.gt.u32 %p29, %r80, 2147483647")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.ne.u32 %p29, %r93, 1"))
+                         (dk/ptx-elem-align-checks (list (cons "%rd1" 'f32) (cons "%rd2" 'f32) (cons "%rd3" 'f32)))))
+          (list (ins "mov.u32 %r1, %tid.x")
+                (ins "and.b32 %r2, %r1, 31")
+                (ins "shr.u32 %r3, %r1, 5")
+                (ins "mov.f32 %f0, 0f00000000")
+                (ins "mov.f32 %f1, 0f00000000")
+                (ins "mov.u32 %r4, %r1")
+                "L_FL_LOOP:"
+                (ins "setp.ge.u32 %p1, %r4, %r80")
+                (ins "@%p1 bra L_FL_RED")
+                (ins "mul.wide.u32 %rd32, %r4, 4")
+                (ins "add.u64 %rd32, %rd32, %rd1")
+                (ins "ld.global.nc.f32 %f2, [%rd32]")
+                (ins "add.rn.f32 %f0, %f0, %f2")
+                (ins "add.u32 %r5, %r80, %r4")
+                (ins "mul.wide.u32 %rd32, %r5, 4")
+                (ins "add.u64 %rd32, %rd32, %rd1")
+                (ins "ld.global.nc.f32 %f3, [%rd32]")
+                (ins "add.rn.f32 %f1, %f1, %f3")
+                (ins "add.u32 %r4, %r4, 256")
+                (ins "bra L_FL_LOOP")
+                "L_FL_RED:")
+          (shfl-reduce32 "%f0")
+          (shfl-reduce32 "%f1")
+          (list (ins "setp.ne.u32 %p2, %r2, 0")
+                (ins "@%p2 bra L_FL_SYNC")
+                (ins "shl.b32 %r6, %r3, 2")
+                (ins "add.u32 %r95, %r94, %r6")
+                (ins "st.shared.f32 [%r95], %f0")
+                (ins "st.shared.f32 [%r95+32], %f1")
+                "L_FL_SYNC:"
+                (ins "bar.sync 0")
+                (ins "setp.ne.u32 %p3, %r1, 0")
+                (ins "@%p3 bra L_FL_DONE")
+                (ins "mov.f32 %f4, 0f00000000")
+                (ins "mov.f32 %f5, 0f00000000")
+                (ins "mov.u32 %r8, 0")
+                "L_FL_SUM8:"
+                (ins "setp.ge.u32 %p4, %r8, 8")
+                (ins "@%p4 bra L_FL_ST")
+                (ins "shl.b32 %r9, %r8, 2")
+                (ins "add.u32 %r95, %r94, %r9")
+                (ins "ld.shared.f32 %f6, [%r95]")
+                (ins "add.rn.f32 %f4, %f4, %f6")
+                (ins "ld.shared.f32 %f7, [%r95+32]")
+                (ins "add.rn.f32 %f5, %f5, %f7")
+                (ins "add.u32 %r8, %r8, 1")
+                (ins "bra L_FL_SUM8")
+                "L_FL_ST:"
+                (ins "st.global.f32 [%rd2], %f4")
+                (ins "st.global.f32 [%rd3], %f5")
+                "L_FL_DONE:"
+                (ins "ret")
+                "}")))))
+
+  ;; Full PTX module for dlrm-skinny-out-loss-final targeting arch.
+  (def dlrm-skinny-out-loss-final-ptx-for ((arch str)) -> str
+    (dlrm-train-ptx-module-for arch (list (dlrm-skinny-out-loss-final-entry))))
+
+  ;; Default sm_80 PTX module for dlrm-skinny-out-loss-final.
+  (def dlrm-skinny-out-loss-final-ptx () -> str
+    (dlrm-skinny-out-loss-final-ptx-for "sm_80"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: dlrm-relu-bwd-colsum (+ dlrm-colsum-final)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-relu-bwd-colsum for dtype dt.
+  (def dlrm-relu-bwd-colsum-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-relu-bwd-colsum-name" dt)))
+      (cat "dlrm_relu_bwd_colsum_" (str dt))))
+
+  ;; Block thread count of dlrm-relu-bwd-colsum.
+  (def dlrm-relu-bwd-colsum-threads () -> i64 256)
+
+  ;; 2D grid dims (ceil(n/256), s, 1) for dlrm-relu-bwd-colsum.
+  (def dlrm-relu-bwd-colsum-grid ((n i64) (s i64)) -> (list i64)
+    (let ((gx (ceil-div n 256)))
+      (list (if (fx< gx 1) 1 gx) (if (fx< s 1) 1 s) 1)))
+
+  ;; Delegates 2D 128-bit vector setup to ml.cuda_dlrm_train_kernels.
+  (def- emit-vec2d-setup ((dt sym) (p0 str) (p1 str) (p2 str) (lbl-sc str)) -> (list str)
+    (dk/ptx-vec2d-setup dt p0 p1 p2 lbl-sc))
+
+  ;; Delegates CTA SMEM column reduction to ml.cuda_dlrm_train_kernels.
+  (def- emit-smem-col-reduce ((off i64) (dst-rd str) (lbl-lp str) (lbl-dn str)) -> (list str)
+    (dk/ptx-smem-col-reduce off dst-rd lbl-lp lbl-dn))
+
+  ;; Emits V-element ReLU backward + db accumulator update: dZ[k] = (H[k] > 0) ? dX[k] : 0; db[k] += dZ[k].
+  (def- emit-relu-bwd-lanes ((k i64) (v i64)) -> (list str)
+    (if (fx>= k v) nil
+      (append (list (ins (cat "setp.gt.f32 %p3, " (rg "f" (fx+ 16 k)) ", 0f00000000"))
+                    (ins (cat "selp.f32 " (rg "f" (fx+ 24 k)) ", " (rg "f" (fx+ 8 k)) ", 0f00000000, %p3"))
+                    (ins (cat "add.rn.f32 " (rg "f" k) ", " (rg "f" k) ", " (rg "f" (fx+ 24 k)))))
+              (emit-relu-bwd-lanes (fx+ k 1) v))))
+
+  ;; PTX entry lines for dlrm-relu-bwd-colsum: 128-bit vectorized (with scalar fallback) dZ + split FP32 db_part.
+  (def dlrm-relu-bwd-colsum-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-relu-bwd-colsum-entry" dt))
+           (ps (list (cons 'r "dx") (cons 'r "h") (cons 'w "dz") (cons 'w "db_part")
+                     (cons 'u32 "m") (cons 'u32 "n") (cons 'u32 "s")))
+           (nm (dlrm-relu-bwd-colsum-name dt))
+           (v (if (eq dt 'f32) 4 8))
+           (vsh (if (eq dt 'f32) 2 3))
+           (esz (if (eq dt 'f32) 4 2))
+           (smem (fx* 256 (fx* v 4))))
+      ;; %rd1=dx, %rd2=h, %rd3=dz, %rd4=db_part, %rd20..23=lens, %r80=M, %r81=N, %r82=S
+      (cat-lines
+        (list
+          (head nm (decl-params ps) 256 smem)
+          (load-params ps 1 80)
+          (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r80" "%r81")
+                       (list "%rd22" "%r80" "%r81") (list "%rd23" "%r82" "%r81"))
+                 (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                               (list "setp.gt.u32 %p29, %r80, 2147483647")
+                               (list "setp.eq.u32 %p29, %r81, 0")
+                               (list "setp.gt.u32 %p29, %r81, 2147483647")
+                               (list "setp.eq.u32 %p29, %r82, 0")
+                               (list "setp.gt.u32 %p29, %r82, 65535")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, %r82")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216")
+                               (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
+                                     "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
+                         (dk/ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)
+                                                         (cons "%rd3" dt) (cons "%rd4" 'f32)))))
+          (list (ins "mov.u32 %r0, %ctaid.x")
+                (ins "mov.u32 %r1, %tid.x")
+                (ins "mov.u32 %r3, %ctaid.y")
+                ;; rows_per_split = (M + S - 1) / S
+                (ins "add.u32 %r4, %r80, %r82")
+                (ins "sub.u32 %r4, %r4, 1")
+                (ins "div.u32 %r5, %r4, %r82")
+                (ins "mul.lo.u32 %r6, %r3, %r5")
+                (ins "add.u32 %r7, %r6, %r5")
+                (ins "min.u32 %r7, %r7, %r80"))
+          (emit-vec2d-setup dt "%rd1" "%rd2" "%rd3" "L_RB_SCALAR")
+          (zero-fregs 0 v)
+          (list (ins "setp.ge.u32 %p2, %r18, %r7")
+                (ins "@%p2 bra L_RB_V_SMEM")
+                (ins "mad.lo.u32 %r20, %r18, %r81, %r19")
+                (ins (cat "mul.wide.u32 %rd14, %r20, " (str esz)))
+                (ins "add.u64 %rd10, %rd1, %rd14")
+                (ins "add.u64 %rd11, %rd2, %rd14")
+                (ins "add.u64 %rd12, %rd3, %rd14")
+                "L_RB_V_LOOP:")
+          (ld-vec128 dt "%rd10" 8)
+          (ld-vec128 dt "%rd11" 16)
+          (emit-relu-bwd-lanes 0 v)
+          (st-vec128 dt "%rd12" 24)
+          (list (ins "add.u32 %r18, %r18, %r17")
+                (ins "add.u64 %rd10, %rd10, %rd15")
+                (ins "add.u64 %rd11, %rd11, %rd15")
+                (ins "add.u64 %rd12, %rd12, %rd15")
+                (ins "setp.lt.u32 %p2, %r18, %r7")
+                (ins "@%p2 bra L_RB_V_LOOP")
+                "L_RB_V_SMEM:"
+                (ins (cat "shl.b32 %r21, %r15, " (str vsh)))
+                (ins "mad.lo.u32 %r21, %r16, %r11, %r21")
+                (ins "shl.b32 %r21, %r21, 2")
+                (ins "add.u32 %r95, %r94, %r21"))
+          (st-smem-fregs 0 v 0)
+          (list (ins "bar.sync 0"))
+          (emit-smem-col-reduce 0 "%rd4" "L_RB_V_RED" "L_RB_V_END")
+          (list (ins "bra L_RB_DONE")
+                "L_RB_SCALAR:"
+                (ins "mad.lo.u32 %r2, %r0, 256, %r1")
+                (ins "setp.ge.u32 %p1, %r2, %r81")
+                (ins "@%p1 bra L_RB_DONE")
+                (ins "mov.f32 %f0, 0f00000000")
+                (ins "mad.lo.u32 %r8, %r6, %r81, %r2")
+                "L_RB_LOOP:"
+                (ins "setp.ge.u32 %p2, %r6, %r7")
+                (ins "@%p2 bra L_RB_ST"))
+          (ld-elem dt "%f1" "%rd1" "%r8")
+          (ld-elem dt "%f2" "%rd2" "%r8")
+          (list (ins "setp.gt.f32 %p3, %f2, 0f00000000")
+                (ins "selp.f32 %f3, %f1, 0f00000000, %p3")
+                (ins "add.rn.f32 %f0, %f0, %f3"))
+          (st-elem dt "%rd3" "%r8" "%f3")
+          (list (ins "add.u32 %r6, %r6, 1")
+                (ins "add.u32 %r8, %r8, %r81")
+                (ins "bra L_RB_LOOP")
+                "L_RB_ST:"
+                (ins "mad.lo.u32 %r9, %r3, %r81, %r2")
+                (ins "mul.wide.u32 %rd33, %r9, 4")
+                (ins "add.u64 %rd33, %rd33, %rd4")
+                (ins "st.global.f32 [%rd33], %f0")
+                "L_RB_DONE:"
+                (ins "ret")
+                "}")))))
+
+  ;; Full PTX module for dlrm-relu-bwd-colsum targeting arch.
+  (def dlrm-relu-bwd-colsum-ptx-for ((arch str) (dt sym)) -> str
+    (dlrm-train-ptx-module-for arch (list (dlrm-relu-bwd-colsum-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-relu-bwd-colsum.
+  (def dlrm-relu-bwd-colsum-ptx ((dt sym)) -> str
+    (dlrm-relu-bwd-colsum-ptx-for "sm_80" dt))
+
+  ;; Entry name of dlrm-colsum-final.
+  (def dlrm-colsum-final-name () -> str "dlrm_colsum_final_f32")
+
+  ;; Block thread count of dlrm-colsum-final.
+  (def dlrm-colsum-final-threads () -> i64 256)
+
+  ;; Grid dims (ceil(n/256), 1, 1) for dlrm-colsum-final.
+  (def dlrm-colsum-final-grid ((n i64)) -> (list i64)
+    (let ((gx (ceil-div n 256))) (list (if (fx< gx 1) 1 gx) 1 1)))
+
+  ;; PTX entry lines for dlrm-colsum-final: deterministic FP32 sum of db_part[0..S-1, col] -> db_out[col].
+  (def dlrm-colsum-final-entry () -> (list str)
+    (let ((ps (list (cons 'r "db_part") (cons 'w "db_out") (cons 'u32 "s") (cons 'u32 "n"))))
+      (cat-lines
+        (list
+          (head (dlrm-colsum-final-name) (decl-params ps) 256 0)
+          (load-params ps 1 80)
+          ;; %rd1=db_part, %rd2=db_out, %rd20..21=lens, %r80=S, %r81=N
+          (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81"))
+                 (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                               (list "setp.gt.u32 %p29, %r80, 65535")
+                               (list "setp.eq.u32 %p29, %r81, 0")
+                               (list "setp.gt.u32 %p29, %r81, 2147483647")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216")
+                               (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
+                                     "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
+                         (dk/ptx-elem-align-checks (list (cons "%rd1" 'f32) (cons "%rd2" 'f32)))))
+          (list (ins "mov.u32 %r0, %ctaid.x")
+                (ins "mov.u32 %r1, %tid.x")
+                (ins "mad.lo.u32 %r2, %r0, 256, %r1")
+                (ins "setp.ge.u32 %p1, %r2, %r81")
+                (ins "@%p1 bra L_CF_DONE")
+                (ins "mov.f32 %f0, 0f00000000")
+                (ins "mov.f32 %f1, 0f00000000")
+                (ins "mov.f32 %f2, 0f00000000")
+                (ins "mov.f32 %f3, 0f00000000")
+                (ins "mul.wide.u32 %rd30, %r81, 4")
+                (ins "mul.wide.u32 %rd31, %r2, 4")
+                (ins "add.u64 %rd31, %rd31, %rd1")
+                (ins "mov.u32 %r3, 0")
+                (ins "setp.lt.u32 %p2, %r80, 4")
+                (ins "@%p2 bra L_CF_TAIL")
+                (ins "sub.u32 %r5, %r80, 3")
+                "L_CF_LOOP4:"
+                (ins "setp.ge.u32 %p2, %r3, %r5")
+                (ins "@%p2 bra L_CF_MERGE")
+                (ins "add.u64 %rd32, %rd31, %rd30")
+                (ins "add.u64 %rd33, %rd32, %rd30")
+                (ins "add.u64 %rd34, %rd33, %rd30")
+                (ins "ld.global.nc.f32 %f4, [%rd31]")
+                (ins "ld.global.nc.f32 %f5, [%rd32]")
+                (ins "ld.global.nc.f32 %f6, [%rd33]")
+                (ins "ld.global.nc.f32 %f7, [%rd34]")
+                (ins "add.rn.f32 %f0, %f0, %f4")
+                (ins "add.rn.f32 %f1, %f1, %f5")
+                (ins "add.rn.f32 %f2, %f2, %f6")
+                (ins "add.rn.f32 %f3, %f3, %f7")
+                (ins "add.u64 %rd31, %rd34, %rd30")
+                (ins "add.u32 %r3, %r3, 4")
+                (ins "bra L_CF_LOOP4")
+                "L_CF_MERGE:"
+                (ins "add.rn.f32 %f0, %f0, %f1")
+                (ins "add.rn.f32 %f2, %f2, %f3")
+                (ins "add.rn.f32 %f0, %f0, %f2")
+                "L_CF_TAIL:"
+                (ins "setp.ge.u32 %p2, %r3, %r80")
+                (ins "@%p2 bra L_CF_ST")
+                (ins "ld.global.nc.f32 %f4, [%rd31]")
+                (ins "add.rn.f32 %f0, %f0, %f4")
+                (ins "add.u64 %rd31, %rd31, %rd30")
+                (ins "add.u32 %r3, %r3, 1")
+                (ins "bra L_CF_TAIL")
+                "L_CF_ST:"
+                (ins "mul.wide.u32 %rd33, %r2, 4")
+                (ins "add.u64 %rd33, %rd33, %rd2")
+                (ins "st.global.f32 [%rd33], %f0")
+                "L_CF_DONE:"
+                (ins "ret")
+                "}")))))
+
+  ;; Full PTX module for dlrm-colsum-final targeting arch.
+  (def dlrm-colsum-final-ptx-for ((arch str)) -> str
+    (dlrm-train-ptx-module-for arch (list (dlrm-colsum-final-entry))))
+
+  ;; Default sm_80 PTX module for dlrm-colsum-final.
+  (def dlrm-colsum-final-ptx () -> str
+    (dlrm-colsum-final-ptx-for "sm_80"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2b & 2c re-exports from ml.cuda_dlrm_train_kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-out-bwd-relu-colsum for dtype dt.
+  (def dlrm-out-bwd-relu-colsum-name ((dt sym)) -> str (dk/dlrm-out-bwd-relu-colsum-name dt))
+
+  ;; Block thread count of dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-threads () -> i64 (dk/dlrm-out-bwd-relu-colsum-threads))
+
+  ;; 2D grid dims (ceil(n/256), s, 1) for dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-grid ((n i64) (s i64)) -> (list i64) (dk/dlrm-out-bwd-relu-colsum-grid n s))
+
+  ;; PTX entry lines for dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-entry ((dt sym)) -> (list str) (dk/dlrm-out-bwd-relu-colsum-entry dt))
+
+  ;; Full PTX module for dlrm-out-bwd-relu-colsum targeting arch.
+  (def dlrm-out-bwd-relu-colsum-ptx-for ((arch str) (dt sym)) -> str (dk/dlrm-out-bwd-relu-colsum-ptx-for arch dt))
+
+  ;; Default sm_80 PTX module for dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-ptx ((dt sym)) -> str (dk/dlrm-out-bwd-relu-colsum-ptx dt))
+
+  ;; Entry name of dlrm-out-bwd-final for dtype dt.
+  (def dlrm-out-bwd-final-name ((dt sym)) -> str (dk/dlrm-out-bwd-final-name dt))
+
+  ;; Block thread count of dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-threads () -> i64 (dk/dlrm-out-bwd-final-threads))
+
+  ;; Grid dims (ceil(n/256), 1, 1) for dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-grid ((n i64)) -> (list i64) (dk/dlrm-out-bwd-final-grid n))
+
+  ;; PTX entry lines for dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-entry ((dt sym)) -> (list str) (dk/dlrm-out-bwd-final-entry dt))
+
+  ;; Full PTX module for dlrm-out-bwd-final targeting arch.
+  (def dlrm-out-bwd-final-ptx-for ((arch str) (dt sym)) -> str (dk/dlrm-out-bwd-final-ptx-for arch dt))
+
+  ;; Default sm_80 PTX module for dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-ptx ((dt sym)) -> str (dk/dlrm-out-bwd-final-ptx dt))
+
+  ;; Entry name of dlrm-smallk-bias-relu for dtype dt.
+  (def dlrm-smallk-bias-relu-name ((dt sym)) -> str (dk/dlrm-smallk-bias-relu-name dt))
+
+  ;; Block thread count of dlrm-smallk-bias-relu.
+  (def dlrm-smallk-bias-relu-threads () -> i64 (dk/dlrm-smallk-bias-relu-threads))
+
+  ;; 2D grid dims (ceil(b/32), ceil(n/64), 1) for dlrm-smallk-bias-relu.
+  (def dlrm-smallk-bias-relu-grid ((b i64) (n i64)) -> (list i64) (dk/dlrm-smallk-bias-relu-grid b n))
+
+  ;; PTX entry lines for dlrm-smallk-bias-relu.
+  (def dlrm-smallk-bias-relu-entry ((dt sym)) -> (list str) (dk/dlrm-smallk-bias-relu-entry dt))
+
+  ;; Full PTX module for dlrm-smallk-bias-relu targeting arch.
+  (def dlrm-smallk-bias-relu-ptx-for ((arch str) (dt sym)) -> str (dk/dlrm-smallk-bias-relu-ptx-for arch dt))
+
+  ;; Default sm_80 PTX module for dlrm-smallk-bias-relu.
+  (def dlrm-smallk-bias-relu-ptx ((dt sym)) -> str (dk/dlrm-smallk-bias-relu-ptx dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: dlrm-dot-interact-bwd (fused SMEM + global fallback)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-dot-interact-bwd for dtype dt.
+  (def dlrm-dot-interact-bwd-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-dot-interact-bwd-name" dt)))
+      (cat "dlrm_dot_interact_bwd_" (str dt))))
+
+  ;; Block thread count of dlrm-dot-interact-bwd.
+  (def dlrm-dot-interact-bwd-threads () -> i64 256)
+
+  ;; Grid dims (B, 1, 1) for dlrm-dot-interact-bwd (1 CTA per batch row).
+  (def dlrm-dot-interact-bwd-grid ((b i64)) -> (list i64)
+    (list (if (fx< b 1) 1 b) 1 1))
+
+  ;; Emits V-element predicated FMA: @%p4 f[k] += %f40 * f[16+k].
+  (def- emit-di-vec-fmas ((k i64) (v i64)) -> (list str)
+    (if (fx>= k v) nil
+      (cons (ins (cat "@%p4 fma.rn.f32 " (rg "f" k) ", %f40, " (rg "f" (fx+ 16 k)) ", " (rg "f" k)))
+            (emit-di-vec-fmas (fx+ k 1) v))))
+
+  ;; Emits 128-bit vectorized SMEM staging of F[M, D] (raw b16/f32) and d_sym[M, M] (f32).
+  ;; Expects %r1=tid, %r2=M, %r31=f_floats, %r6=b*D, %r7=b*T*D, %r8=b*istr, %r27=nv, %r28=log2_nv, %r29=nv-1, %r30=M*nv.
+  (def- emit-di-bwd-vec-stage ((dt sym)) -> (list str)
+    (let* ((vsh (if (eq dt 'f32) 2 3))
+           (esz (if (eq dt 'f32) 4 2))
+           (esh (if (eq dt 'f32) 2 1)))
+      (cat-lines
+        (list
+          (list (ins "mov.u32 %r10, %r1")
+                "L_VSTG_F:"
+                (ins "setp.ge.u32 %p1, %r10, %r30")
+                (ins "@%p1 bra L_VSTG_S_INIT")
+                (ins "shr.u32 %r11, %r10, %r28")
+                (ins "and.b32 %r12, %r10, %r29")
+                (ins (cat "shl.b32 %r12, %r12, " (str vsh)))
+                (ins "setp.eq.u32 %p2, %r11, 0")
+                (ins "@%p2 bra L_VLD_BOT")
+                (ins "sub.u32 %r13, %r11, 1")
+                (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+                (ins "add.u32 %r14, %r14, %r7")
+                (ins (cat "mul.wide.u32 %rd32, %r14, " (str esz)))
+                (ins "add.u64 %rd32, %rd32, %rd3")
+                (ins (if (eq dt 'f32)
+                       "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]"
+                       "ld.global.nc.v4.u32 {%r90, %r91, %r92, %r93}, [%rd32]"))
+                (ins "bra L_VST_F")
+                "L_VLD_BOT:"
+                (ins "add.u32 %r14, %r6, %r12")
+                (ins (cat "mul.wide.u32 %rd32, %r14, " (str esz)))
+                (ins "add.u64 %rd32, %rd32, %rd2")
+                (ins (if (eq dt 'f32)
+                       "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]"
+                       "ld.global.nc.v4.u32 {%r90, %r91, %r92, %r93}, [%rd32]"))
+                "L_VST_F:"
+                (ins "mad.lo.u32 %r15, %r11, %r82, %r12")
+                (ins (cat "shl.b32 %r15, %r15, " (str esh)))
+                (ins "add.u32 %r95, %r94, %r15")
+                (ins (if (eq dt 'f32)
+                       "st.shared.v4.f32 [%r95], {%f16, %f17, %f18, %f19}"
+                       "st.shared.v4.u32 [%r95], {%r90, %r91, %r92, %r93}"))
+                (ins "add.u32 %r10, %r10, 256")
+                (ins "bra L_VSTG_F")
+                "L_VSTG_S_INIT:"
+                ;; Zero-div warp-per-row d_sym staging when M <= 32
+                (ins "setp.gt.u32 %p1, %r2, 32")
+                (ins "@%p1 bra L_VSTG_S_DIV_INIT")
+                (ins "shr.u32 %r11, %r1, 5")
+                (ins "and.b32 %r12, %r1, 31")
+                (ins "setp.ge.u32 %p1, %r12, %r2")
+                (ins "@%p1 bra L_VSTG_BAR")
+                "L_VSTG_SW:"
+                (ins "setp.ge.u32 %p1, %r11, %r2")
+                (ins "@%p1 bra L_VSTG_BAR")
+                (ins "setp.eq.u32 %p2, %r11, %r12")
+                (ins "@%p2 bra L_VSW_Z")
+                (ins "min.u32 %r17, %r11, %r12")
+                (ins "max.u32 %r18, %r11, %r12")
+                (ins "mul.lo.u32 %r19, %r17, %r2")
+                (ins "add.u32 %r20, %r17, 1")
+                (ins "mul.lo.u32 %r20, %r17, %r20")
+                (ins "shr.u32 %r20, %r20, 1")
+                (ins "sub.u32 %r19, %r19, %r20")
+                (ins "sub.u32 %r21, %r18, %r17")
+                (ins "sub.u32 %r21, %r21, 1")
+                (ins "add.u32 %r19, %r19, %r21")
+                (ins "add.u32 %r19, %r19, %r82")
+                (ins "add.u32 %r19, %r19, %r8"))
+          (ld-elem dt "%f0" "%rd1" "%r19")
+          (list (ins "bra L_VSW_ST")
+                "L_VSW_Z:"
+                (ins "mov.f32 %f0, 0f00000000")
+                "L_VSW_ST:"
+                (ins "mad.lo.u32 %r15, %r11, %r2, %r12")
+                (ins "add.u32 %r15, %r31, %r15")
+                (ins "shl.b32 %r15, %r15, 2")
+                (ins "add.u32 %r95, %r94, %r15")
+                (ins "st.shared.f32 [%r95], %f0")
+                (ins "add.u32 %r11, %r11, 8")
+                (ins "bra L_VSTG_SW")
+                "L_VSTG_S_DIV_INIT:"
+                (ins "mul.lo.u32 %r16, %r2, %r2")
+                (ins "mov.u32 %r10, %r1")
+                "L_VSTG_S:"
+                (ins "setp.ge.u32 %p1, %r10, %r16")
+                (ins "@%p1 bra L_VSTG_BAR")
+                (ins "div.u32 %r11, %r10, %r2")
+                (ins "rem.u32 %r12, %r10, %r2")
+                (ins "setp.eq.u32 %p2, %r11, %r12")
+                (ins "@%p2 bra L_VSYM_Z")
+                (ins "min.u32 %r17, %r11, %r12")
+                (ins "max.u32 %r18, %r11, %r12")
+                (ins "mul.lo.u32 %r19, %r17, %r2")
+                (ins "add.u32 %r20, %r17, 1")
+                (ins "mul.lo.u32 %r20, %r17, %r20")
+                (ins "shr.u32 %r20, %r20, 1")
+                (ins "sub.u32 %r19, %r19, %r20")
+                (ins "sub.u32 %r21, %r18, %r17")
+                (ins "sub.u32 %r21, %r21, 1")
+                (ins "add.u32 %r19, %r19, %r21")
+                (ins "add.u32 %r19, %r19, %r82")
+                (ins "add.u32 %r19, %r19, %r8"))
+          (ld-elem dt "%f0" "%rd1" "%r19")
+          (list (ins "bra L_VSYM_ST")
+                "L_VSYM_Z:"
+                (ins "mov.f32 %f0, 0f00000000")
+                "L_VSYM_ST:"
+                (ins "add.u32 %r15, %r31, %r10")
+                (ins "shl.b32 %r15, %r15, 2")
+                (ins "add.u32 %r95, %r94, %r15")
+                (ins "st.shared.f32 [%r95], %f0")
+                (ins "add.u32 %r10, %r10, 256")
+                (ins "bra L_VSTG_S")
+                "L_VSTG_BAR:"
+                (ins "bar.sync 0"))))))
+
+  ;; Emits 128-bit vectorized SMEM compute & writeback of d_bot_out and d_emb (reuses d_sym across V lanes).
+  (def- emit-di-bwd-vec-compute ((dt sym)) -> (list str)
+    (let* ((v (if (eq dt 'f32) 4 8))
+           (vsh (if (eq dt 'f32) 2 3))
+           (esz (if (eq dt 'f32) 4 2))
+           (esh (if (eq dt 'f32) 2 1)))
+      (cat-lines
+        (list
+          (list (ins (cat "shl.b32 %r26, %r82, " (str esh)))
+                (ins "mov.u32 %r10, %r1")
+                "L_VSM_OUT:"
+                (ins "setp.ge.u32 %p1, %r10, %r30")
+                (ins "@%p1 bra L_DONE")
+                (ins "shr.u32 %r11, %r10, %r28")
+                (ins "and.b32 %r12, %r10, %r29")
+                (ins (cat "shl.b32 %r12, %r12, " (str vsh))))
+          (zero-fregs 0 v)
+          (list (ins "setp.ne.u32 %p2, %r11, 0")
+                (ins "@%p2 bra L_VSM_DOT_INIT")
+                (ins "add.u32 %r14, %r8, %r12"))
+          (if (fx= v 4)
+            (ld-elem4 dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r14")
+            (append (ld-elem4 dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r14")
+                    (list (ins "add.u32 %r14, %r14, 4"))
+                    (ld-elem4 dt "%f4" "%f5" "%f6" "%f7" "%rd1" "%r14")))
+          (list "L_VSM_DOT_INIT:"
+                (ins "mad.lo.u32 %r22, %r11, %r2, %r31")
+                (ins "mov.u32 %r23, 0")
+                (ins (cat "shl.b32 %r24, %r12, " (str esh)))
+                (ins "add.u32 %r24, %r94, %r24")
+                "L_VSM_DOT:"
+                (ins "setp.ge.u32 %p3, %r23, %r2")
+                (ins "@%p3 bra L_VSM_WB")
+                (ins "setp.ne.u32 %p4, %r23, %r11")
+                (ins "add.u32 %r25, %r22, %r23")
+                (ins "shl.b32 %r25, %r25, 2")
+                (ins "add.u32 %r95, %r94, %r25")
+                (ins "ld.shared.f32 %f40, [%r95]"))
+          (dk/ptx-ld-smem-vec128 dt "%r24" 16)
+          (emit-di-vec-fmas 0 v)
+          (list (ins "add.u32 %r23, %r23, 1")
+                (ins "add.u32 %r24, %r24, %r26")
+                (ins "bra L_VSM_DOT")
+                "L_VSM_WB:"
+                (ins "setp.eq.u32 %p2, %r11, 0")
+                (ins "@%p2 bra L_VSM_WB_BOT")
+                (ins "sub.u32 %r13, %r11, 1")
+                (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+                (ins "add.u32 %r14, %r14, %r7")
+                (ins (cat "mul.wide.u32 %rd33, %r14, " (str esz)))
+                (ins "add.u64 %rd33, %rd33, %rd5"))
+          (st-vec128 dt "%rd33" 0)
+          (list (ins "bra L_VSM_NEXT")
+                "L_VSM_WB_BOT:"
+                (ins "add.u32 %r14, %r6, %r12")
+                (ins (cat "mul.wide.u32 %rd33, %r14, " (str esz)))
+                (ins "add.u64 %rd33, %rd33, %rd4"))
+          (st-vec128 dt "%rd33" 0)
+          (list "L_VSM_NEXT:"
+                (ins "add.u32 %r10, %r10, 256")
+                (ins "bra L_VSM_OUT"))))))
+
+  ;; Emits SMEM staging of F[M, D+1] and symmetric d_sym[M, M] for batch row %r0.
+  ;; Expects %r1=tid, %r2=M, %r3=D+1, %r4=M*D, %r5=M*(D+1) (sym_off), %r6=b*D, %r7=b*T*D, %r8=b*istr.
+  (def- emit-di-bwd-stage ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.u32 %r10, %r1")
+              "L_STG_F:"
+              (ins "setp.ge.u32 %p1, %r10, %r4")
+              (ins "@%p1 bra L_STG_S_INIT")
+              (ins "div.u32 %r11, %r10, %r82")
+              (ins "rem.u32 %r12, %r10, %r82")
+              (ins "setp.eq.u32 %p2, %r11, 0")
+              (ins "@%p2 bra L_LD_BOT")
+              (ins "sub.u32 %r13, %r11, 1")
+              (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+              (ins "add.u32 %r14, %r14, %r7"))
+        (ld-elem dt "%f0" "%rd3" "%r14")
+        (list (ins "bra L_ST_F")
+              "L_LD_BOT:"
+              (ins "add.u32 %r14, %r6, %r12"))
+        (ld-elem dt "%f0" "%rd2" "%r14")
+        (list "L_ST_F:"
+              (ins "mad.lo.u32 %r15, %r11, %r3, %r12")
+              (ins "shl.b32 %r15, %r15, 2")
+              (ins "add.u32 %r95, %r94, %r15")
+              (ins "st.shared.f32 [%r95], %f0")
+              (ins "add.u32 %r10, %r10, 256")
+              (ins "bra L_STG_F")
+              ;; Stage symmetric d_sym[i, j] into dt_smem[sym_off + i*M + j]
+              "L_STG_S_INIT:"
+              (ins "mul.lo.u32 %r16, %r2, %r2")
+              (ins "mov.u32 %r10, %r1")
+              "L_STG_S:"
+              (ins "setp.ge.u32 %p1, %r10, %r16")
+              (ins "@%p1 bra L_STG_BAR")
+              (ins "div.u32 %r11, %r10, %r2")
+              (ins "rem.u32 %r12, %r10, %r2")
+              (ins "setp.eq.u32 %p2, %r11, %r12")
+              (ins "@%p2 bra L_SYM_Z")
+              (ins "min.u32 %r17, %r11, %r12")
+              (ins "max.u32 %r18, %r11, %r12")
+              ;; p = lo * M - (lo * (lo + 1)) / 2 + (hi - lo - 1)
+              (ins "mul.lo.u32 %r19, %r17, %r2")
+              (ins "add.u32 %r20, %r17, 1")
+              (ins "mul.lo.u32 %r20, %r17, %r20")
+              (ins "shr.u32 %r20, %r20, 1")
+              (ins "sub.u32 %r19, %r19, %r20")
+              (ins "sub.u32 %r21, %r18, %r17")
+              (ins "sub.u32 %r21, %r21, 1")
+              (ins "add.u32 %r19, %r19, %r21")
+              (ins "add.u32 %r19, %r19, %r82")
+              (ins "add.u32 %r19, %r19, %r8"))
+        (ld-elem dt "%f0" "%rd1" "%r19")
+        (list (ins "bra L_SYM_ST")
+              "L_SYM_Z:"
+              (ins "mov.f32 %f0, 0f00000000")
+              "L_SYM_ST:"
+              (ins "add.u32 %r15, %r5, %r10")
+              (ins "shl.b32 %r15, %r15, 2")
+              (ins "add.u32 %r95, %r94, %r15")
+              (ins "st.shared.f32 [%r95], %f0")
+              (ins "add.u32 %r10, %r10, 256")
+              (ins "bra L_STG_S")
+              "L_STG_BAR:"
+              (ins "bar.sync 0")))))
+
+  ;; Emits SMEM compute & writeback of d_bot_out and d_emb.
+  (def- emit-di-bwd-smem-compute ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.u32 %r10, %r1")
+              "L_SM_OUT:"
+              (ins "setp.ge.u32 %p1, %r10, %r4")
+              (ins "@%p1 bra L_DONE")
+              (ins "div.u32 %r11, %r10, %r82")
+              (ins "rem.u32 %r12, %r10, %r82")
+              (ins "mov.f32 %f0, 0f00000000")
+              (ins "setp.ne.u32 %p2, %r11, 0")
+              (ins "@%p2 bra L_SM_DOT_INIT")
+              (ins "add.u32 %r14, %r8, %r12"))
+        (ld-elem dt "%f0" "%rd1" "%r14")
+        (list "L_SM_DOT_INIT:"
+              (ins "mad.lo.u32 %r22, %r11, %r2, %r5")
+              (ins "mov.u32 %r23, 0")
+              (ins "mov.u32 %r24, %r12")
+              "L_SM_DOT:"
+              (ins "setp.ge.u32 %p3, %r23, %r2")
+              (ins "@%p3 bra L_SM_WB")
+              (ins "setp.ne.u32 %p4, %r23, %r11")
+              (ins "add.u32 %r25, %r22, %r23")
+              (ins "shl.b32 %r25, %r25, 2")
+              (ins "add.u32 %r95, %r94, %r25")
+              (ins "ld.shared.f32 %f1, [%r95]")
+              (ins "shl.b32 %r26, %r24, 2")
+              (ins "add.u32 %r95, %r94, %r26")
+              (ins "ld.shared.f32 %f2, [%r95]")
+              (ins "@%p4 fma.rn.f32 %f0, %f1, %f2, %f0")
+              (ins "add.u32 %r23, %r23, 1")
+              (ins "add.u32 %r24, %r24, %r3")
+              (ins "bra L_SM_DOT")
+              "L_SM_WB:"
+              (ins "setp.eq.u32 %p2, %r11, 0")
+              (ins "@%p2 bra L_SM_WB_BOT")
+              (ins "sub.u32 %r13, %r11, 1")
+              (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+              (ins "add.u32 %r14, %r14, %r7"))
+        (st-elem dt "%rd5" "%r14" "%f0")
+        (list (ins "bra L_SM_NEXT")
+              "L_SM_WB_BOT:"
+              (ins "add.u32 %r14, %r6, %r12"))
+        (st-elem dt "%rd4" "%r14" "%f0")
+        (list "L_SM_NEXT:"
+              (ins "add.u32 %r10, %r10, 256")
+              (ins "bra L_SM_OUT")))))
+
+  ;; Emits global-memory fallback for dlrm-dot-interact-bwd when M*(D+1) + M*M > 3072 floats.
+  (def- emit-di-bwd-global-fb ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list "L_GLOBAL_FB:"
+              (ins "mov.u32 %r10, %r1")
+              "L_FB_OUT:"
+              (ins "setp.ge.u32 %p1, %r10, %r4")
+              (ins "@%p1 bra L_DONE")
+              (ins "div.u32 %r11, %r10, %r82")
+              (ins "rem.u32 %r12, %r10, %r82")
+              (ins "mov.f32 %f0, 0f00000000")
+              (ins "setp.ne.u32 %p2, %r11, 0")
+              (ins "@%p2 bra L_FB_DOT_INIT")
+              (ins "add.u32 %r14, %r8, %r12"))
+        (ld-elem dt "%f0" "%rd1" "%r14")
+        (list "L_FB_DOT_INIT:"
+              (ins "mov.u32 %r23, 0")
+              "L_FB_DOT:"
+              (ins "setp.ge.u32 %p3, %r23, %r2")
+              (ins "@%p3 bra L_FB_WB")
+              (ins "setp.eq.u32 %p4, %r23, %r11")
+              (ins "@%p4 bra L_FB_SKIP")
+              (ins "min.u32 %r17, %r11, %r23")
+              (ins "max.u32 %r18, %r11, %r23")
+              (ins "mul.lo.u32 %r19, %r17, %r2")
+              (ins "add.u32 %r20, %r17, 1")
+              (ins "mul.lo.u32 %r20, %r17, %r20")
+              (ins "shr.u32 %r20, %r20, 1")
+              (ins "sub.u32 %r19, %r19, %r20")
+              (ins "sub.u32 %r21, %r18, %r17")
+              (ins "sub.u32 %r21, %r21, 1")
+              (ins "add.u32 %r19, %r19, %r21")
+              (ins "add.u32 %r19, %r19, %r82")
+              (ins "add.u32 %r19, %r19, %r8"))
+        (ld-elem dt "%f1" "%rd1" "%r19")
+        (list (ins "setp.eq.u32 %p5, %r23, 0")
+              (ins "@%p5 bra L_FB_LD_BOT")
+              (ins "sub.u32 %r13, %r23, 1")
+              (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+              (ins "add.u32 %r14, %r14, %r7"))
+        (ld-elem dt "%f2" "%rd3" "%r14")
+        (list (ins "bra L_FB_FMA")
+              "L_FB_LD_BOT:"
+              (ins "add.u32 %r14, %r6, %r12"))
+        (ld-elem dt "%f2" "%rd2" "%r14")
+        (list "L_FB_FMA:"
+              (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+              "L_FB_SKIP:"
+              (ins "add.u32 %r23, %r23, 1")
+              (ins "bra L_FB_DOT")
+              "L_FB_WB:"
+              (ins "setp.eq.u32 %p2, %r11, 0")
+              (ins "@%p2 bra L_FB_WB_BOT")
+              (ins "sub.u32 %r13, %r11, 1")
+              (ins "mad.lo.u32 %r14, %r13, %r82, %r12")
+              (ins "add.u32 %r14, %r14, %r7"))
+        (st-elem dt "%rd5" "%r14" "%f0")
+        (list (ins "bra L_FB_NEXT")
+              "L_FB_WB_BOT:"
+              (ins "add.u32 %r14, %r6, %r12"))
+        (st-elem dt "%rd4" "%r14" "%f0")
+        (list "L_FB_NEXT:"
+              (ins "add.u32 %r10, %r10, 256")
+              (ins "bra L_FB_OUT")))))
+
+  ;; PTX entry lines for dlrm-dot-interact-bwd (dt in {f32, bf16, f16}).
+  (def dlrm-dot-interact-bwd-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-dot-interact-bwd-entry" dt))
+           (ps (list (cons 'r "d_top_in") (cons 'r "bot_out") (cons 'r "emb")
+                     (cons 'w "d_bot_out") (cons 'w "d_emb")
+                     (cons 'u32 "b") (cons 'u32 "nt") (cons 'u32 "d") (cons 'u32 "istr")))
+           (nm (dlrm-dot-interact-bwd-name dt)))
+      ;; %rd1=d_top_in, %rd2=bot_out, %rd3=emb, %rd4=d_bot_out, %rd5=d_emb
+      ;; %rd20..24=lens, %r80=B, %r81=T, %r82=D, %r83=istr
+      (cat-lines
+        (list
+          (head nm (decl-params ps) 256 12288)
+          (load-params ps 1 80)
+          (guard (list (list "%rd20" "%r80" "%r83") (list "%rd21" "%r80" "%r82")
+                       (list "%rd22" "%r80" "%r81" "%r82") (list "%rd23" "%r80" "%r82")
+                       (list "%rd24" "%r80" "%r81" "%r82"))
+                 (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                               (list "setp.gt.u32 %p29, %r80, 2147483647")
+                               (list "setp.eq.u32 %p29, %r81, 0")
+                               (list "setp.gt.u32 %p29, %r81, 4096")
+                               (list "setp.eq.u32 %p29, %r82, 0")
+                               (list "setp.gt.u32 %p29, %r82, 4096")
+                               (list "setp.gt.u32 %p29, %r83, 2147483647")
+                               ;; istr >= D + T * (T + 1) / 2
+                               (list "add.u32 %r93, %r81, 1" "mul.lo.u32 %r93, %r81, %r93"
+                                     "shr.u32 %r93, %r93, 1" "add.u32 %r93, %r93, %r82"
+                                     "setp.lt.u32 %p29, %r83, %r93")
+                               (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                               (list "mov.u32 %r93, %nctaid.x" "setp.lt.u32 %p29, %r93, %r80"))
+                         (dk/ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt) (cons "%rd3" dt)
+                                                         (cons "%rd4" dt) (cons "%rd5" dt)))))
+          (list (ins "mov.u32 %r0, %ctaid.x")
+                (ins "setp.ge.u32 %p0, %r0, %r80")
+                (ins "@%p0 bra L_DONE")
+                (ins "mov.u32 %r1, %tid.x")
+                (ins "add.u32 %r2, %r81, 1")
+                (ins "add.u32 %r3, %r82, 1")
+                (ins "mul.lo.u32 %r4, %r2, %r82")
+                (ins "mul.lo.u32 %r5, %r2, %r3")
+                (ins "mul.lo.u32 %r6, %r0, %r82")
+                (ins "mul.lo.u32 %r7, %r6, %r81")
+                (ins "mul.lo.u32 %r8, %r0, %r83"))
+          (if (not (eq dt 'f32)) (dk/ptx-emit-tc-di-bwd dt) nil)
+          (list ;; Fast 128-bit vectorized SMEM path when D % V == 0, nv = D/V is power of 2,
+                ;; istr % 4 == 0, f_floats + M*M <= 3072 (12 KiB -> 4 CTAs/SM), and aligned ptrs.
+                (ins (if (eq dt 'f32) "mov.u32 %r31, %r4" "shr.u32 %r31, %r4, 1"))
+                (ins "mad.lo.u32 %r9, %r2, %r2, %r31")
+                (ins "setp.gt.u32 %p1, %r9, 3072")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins (cat "and.b32 %r27, %r82, " (str (if (eq dt 'f32) 3 7))))
+                (ins "setp.ne.u32 %p1, %r27, 0")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins "and.b32 %r27, %r83, 3")
+                (ins "setp.ne.u32 %p1, %r27, 0")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins (cat "shr.u32 %r27, %r82, " (if (eq dt 'f32) "2" "3")))
+                (ins "sub.u32 %r29, %r27, 1")
+                (ins "and.b32 %r28, %r27, %r29")
+                (ins "setp.ne.u32 %p1, %r28, 0")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins "or.b64 %rd28, %rd2, %rd3")
+                (ins "or.b64 %rd28, %rd28, %rd4")
+                (ins "or.b64 %rd28, %rd28, %rd5")
+                (ins "and.b64 %rd28, %rd28, 15")
+                (ins "setp.ne.u64 %p1, %rd28, 0")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins (cat "and.b64 %rd28, %rd1, " (if (eq dt 'f32) "15" "7")))
+                (ins "setp.ne.u64 %p1, %rd28, 0")
+                (ins "@%p1 bra L_SM_CHECK")
+                (ins "bfind.u32 %r28, %r27")
+                (ins "mul.lo.u32 %r30, %r2, %r27"))
+          (emit-di-bwd-vec-stage dt)
+          (emit-di-bwd-vec-compute dt)
+          (list "L_SM_CHECK:"
+                ;; Scalar SMEM path when M*(D+1) + M*M <= 3072 floats (12 KiB)
+                (ins "mad.lo.u32 %r9, %r2, %r2, %r5")
+                (ins "setp.gt.u32 %p1, %r9, 3072")
+                (ins "@%p1 bra L_GLOBAL_FB"))
+          (emit-di-bwd-stage dt)
+          (emit-di-bwd-smem-compute dt)
+          (emit-di-bwd-global-fb dt)
+          (list "L_DONE:" (ins "ret") "}")))))
+
+  ;; Full PTX module for dlrm-dot-interact-bwd targeting arch.
+  (def dlrm-dot-interact-bwd-ptx-for ((arch str) (dt sym)) -> str
+    (dlrm-train-ptx-module-for arch (list (dlrm-dot-interact-bwd-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-dot-interact-bwd.
+  (def dlrm-dot-interact-bwd-ptx ((dt sym)) -> str
+    (dlrm-dot-interact-bwd-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan compiler helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Plan emitter state: reversed op lines and next register index.
+  (struct TPe (rev (list str)) (n i64))
+
+  ;; Appends one op line to the plan emitter.
+  (def- emit ((p TPe) (line str)) -> TPe
+    (make-tpe (cons line (tpe-rev p)) (fx+ (tpe-n p) 1)))
+
+  ;; Register index of the most recently emitted op.
+  (def- last-reg ((p TPe)) -> i64 (fx- (tpe-n p) 1))
+
+  ;; Register reference token "r:<i>".
+  (def- rref ((i i64)) -> str (cat "r:" (str i)))
+
+  ;; Looks up a required kernel id or fails closed.
+  (def- need-kid ((kids (map str i64)) (name str)) -> i64
+    (let ((v (map-get-or kids name -1)))
+      (if (fx> v 0) v (error (cat "dlrm-fused-train-plan-build: missing kernel id for " name)))))
+
+  ;; Looks up a required input ref or fails closed.
+  (def- need-ref ((refs (map str str)) (key str)) -> str
+    (let ((v (map-get-or refs key "")))
+      (if (fx> (len v) 0) v (error (cat "dlrm-fused-train-plan-build: missing input ref for " key)))))
+
+  ;; Formats one KERNEL_LAUNCH plan line.
+  (def- klaunch ((kid i64) (grid (list i64)) (bx i64) (args (list str))) -> str
+    (cat "KERNEL_LAUNCH " (str kid) " " (str (car grid)) " " (str (at grid 1)) " " (str (at grid 2))
+         " " (str bx) " 1 1 0 " (str (length args)) " " (string-join args " ")))
+
+  ;; Formats layer keys "<prefix>.<i>.w" and "<prefix>.<i>.b" for i in [0, n).
+  (def- mlp-keys ((prefix str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (mlp-keys prefix (fx+ i 1) n
+                (cons (cat prefix "." (str i) ".b") (cons (cat prefix "." (str i) ".w") acc)))))
+
+  ;; Formats gradient keys "d_<prefix>.<i>.w" and "d_<prefix>.<i>.b" for i in [0, n).
+  (def- mlp-grad-keys ((prefix str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (mlp-grad-keys prefix (fx+ i 1) n
+                     (cons (cat "d_" prefix "." (str i) ".b") (cons (cat "d_" prefix "." (str i) ".w") acc)))))
+
+  ;; Ordered input keys required by dlrm-fused-train-plan-build for cfg.
+  (def dlrm-fused-train-input-keys ((c DlrmTrainCfg)) -> (list str)
+    (let ((_c (check-cfg! "dlrm-fused-train-input-keys" c)))
+      (append (list "a.x" "a.emb" "a.target")
+              (append (mlp-keys "dense_arch" 0 (length (dlrmtraincfg-bot-dims c)) nil)
+                      (mlp-keys "over_arch" 0 (length (dlrmtraincfg-top-dims c)) nil)))))
+
+  ;; Ordered output keys produced by dlrm-fused-train-plan-build for cfg:
+  ;; loss, logits, d_emb, then dense_arch and over_arch dW/db pairs.
+  (def dlrm-fused-train-output-keys ((c DlrmTrainCfg)) -> (list str)
+    (let ((_c (check-cfg! "dlrm-fused-train-output-keys" c)))
+      (append (list "loss" "logits" "d_emb")
+              (append (mlp-grad-keys "dense_arch" 0 (length (dlrmtraincfg-bot-dims c)) nil)
+                      (mlp-grad-keys "over_arch" 0 (length (dlrmtraincfg-top-dims c)) nil)))))
+
+  ;; Deduplicates DlrmTrainKSpec entries by name preserving order.
+  (def- dedup-kspecs ((ks (list DlrmTrainKSpec)) (seen (map str bool)) (acc (list DlrmTrainKSpec)))
+    -> (list DlrmTrainKSpec)
+    (if (null ks) (reverse acc)
+      (let* ((k (car ks)) (nm (dlrmtrainkspec-name k)))
+        (if (has seen nm)
+          (dedup-kspecs (cdr ks) seen acc)
+          (dedup-kspecs (cdr ks) (put seen nm t) (cons k acc))))))
+
+  ;; Lists every PTX kernel required by dlrm-fused-train-plan-build for cfg targeting arch.
+  ;; Reuses forward dot-interact-concat and f32 bias-relu-inplace from ml.cuda_dlrm_fused.
+  (def dlrm-fused-train-kernels-for ((arch str) (c DlrmTrainCfg)) -> (list DlrmTrainKSpec)
+    (let* ((_c (check-cfg! "dlrm-fused-train-kernels-for" c))
+           (dt (dlrmtraincfg-dt c))
+           (lk (dlrmtraincfg-loss-kind c))
+           (k-di-fwd (make-dlrmtrainkspec (df/dlrm-dot-interact-concat-name dt dt dt)
+                                          (dlrm-train-ptx-module-for arch (list (df/dlrm-dot-interact-concat-entry dt dt dt)))
+                                          (df/dlrm-dot-interact-concat-threads)))
+           (k-br (if (eq dt 'f32)
+                   (list (make-dlrmtrainkspec (df/dlrm-bias-relu-inplace-name 'f32)
+                                              (dlrm-train-ptx-module-for arch (list (df/dlrm-bias-relu-inplace-entry 'f32)))
+                                              (df/dlrm-bias-relu-inplace-threads)))
+                   nil))
+           (k-sk (make-dlrmtrainkspec (dlrm-skinny-out-loss-bwd-name dt lk)
+                                      (dlrm-skinny-out-loss-bwd-ptx-for arch dt lk)
+                                      (dlrm-skinny-out-loss-bwd-threads)))
+           (k-skf (make-dlrmtrainkspec (dlrm-skinny-out-loss-final-name)
+                                       (dlrm-skinny-out-loss-final-ptx-for arch)
+                                       (dlrm-skinny-out-loss-final-threads)))
+           (k-rb (make-dlrmtrainkspec (dlrm-relu-bwd-colsum-name dt)
+                                      (dlrm-relu-bwd-colsum-ptx-for arch dt)
+                                      (dlrm-relu-bwd-colsum-threads)))
+           (k-cf (make-dlrmtrainkspec (dlrm-colsum-final-name)
+                                      (dlrm-colsum-final-ptx-for arch)
+                                      (dlrm-colsum-final-threads)))
+           (k-ob (make-dlrmtrainkspec (dlrm-out-bwd-relu-colsum-name dt)
+                                      (dlrm-out-bwd-relu-colsum-ptx-for arch dt)
+                                      (dlrm-out-bwd-relu-colsum-threads)))
+           (k-obf (make-dlrmtrainkspec (dlrm-out-bwd-final-name dt)
+                                       (dlrm-out-bwd-final-ptx-for arch dt)
+                                       (dlrm-out-bwd-final-threads)))
+           (k-smk (make-dlrmtrainkspec (dlrm-smallk-bias-relu-name dt)
+                                       (dlrm-smallk-bias-relu-ptx-for arch dt)
+                                       (dlrm-smallk-bias-relu-threads)))
+           (k-cc (make-dlrmtrainkspec (dk/dlrm-copy-cols-name dt)
+                                      (dk/dlrm-copy-cols-ptx-for arch dt)
+                                      (dk/dlrm-copy-cols-threads)))
+           (k-dib (make-dlrmtrainkspec (dlrm-dot-interact-bwd-name dt)
+                                       (dlrm-dot-interact-bwd-ptx-for arch dt)
+                                       (dlrm-dot-interact-bwd-threads))))
+      (dedup-kspecs (append (list k-di-fwd) (append k-br (list k-sk k-skf k-rb k-cf k-ob k-obf k-smk k-cc k-dib))) (map) nil)))
+
+  ;; Default sm_80 kernel spec list for dlrm-fused-train-plan-build.
+  (def dlrm-fused-train-kernels ((c DlrmTrainCfg)) -> (list DlrmTrainKSpec)
+    (dlrm-fused-train-kernels-for "sm_80" c))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward and backward layer emitters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saved layer metadata for backward pass: (prefix idx in-ref in-dim out-reg out-dim).
+  (struct LayerRec (prefix str) (idx i64) (in-ref str) (in-dim i64) (out-reg i64) (out-dim i64))
+
+  ;; Emits one forward hidden MLP layer (Linear + Bias + ReLU), returning (new-pe . out-reg).
+  (def- emit-fwd-hidden ((p TPe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
+                         (prefix str) (idx i64) (in-ref str) (k-dim i64) (n-dim i64)) -> (pair TPe i64)
+    (let* ((dt (dlrmtraincfg-dt c))
+           (b (dlrmtraincfg-b c))
+           (w-ref (need-ref refs (cat prefix "." (str idx) ".w")))
+           (b-ref (need-ref refs (cat prefix "." (str idx) ".b"))))
+      (cond
+        ((not (eq dt 'f32))
+         (let ((p1 (emit p (cat "LT_GEMM relu_bias " in-ref " " w-ref " " b-ref " "
+                                (str b) " " (str n-dim) " " (str k-dim) " 0 1"))))
+           (cons p1 (last-reg p1))))
+        ((and (fx<= k-dim 32) (fx<= (ceil-div n-dim 64) 65535))
+         (let* ((p1 (emit p (cat "ALLOC f32 " (str (fx* b n-dim)) " UNINIT")))
+                (y-reg (last-reg p1))
+                (kid (need-kid kids (dlrm-smallk-bias-relu-name 'f32)))
+                (p2 (emit p1 (klaunch kid (dlrm-smallk-bias-relu-grid b n-dim)
+                                      (dlrm-smallk-bias-relu-threads)
+                                      (list (cat "r:f32:" in-ref)
+                                            (cat "r:f32:" w-ref)
+                                            (cat "r:f32:" b-ref)
+                                            (cat "w:f32:" (rref y-reg))
+                                            (cat "s:u32:" (str b))
+                                            (cat "s:u32:" (str n-dim))
+                                            (cat "s:u32:" (str k-dim)))))))
+           (cons p2 y-reg)))
+        (t
+         (let* ((p1 (emit p (cat "LT_GEMM none " in-ref " " w-ref " none "
+                                 (str b) " " (str n-dim) " " (str k-dim) " 0 1")))
+                (y-reg (last-reg p1))
+                (kid (need-kid kids (df/dlrm-bias-relu-inplace-name 'f32)))
+                (p2 (emit p1 (klaunch kid (df/dlrm-bias-relu-inplace-grid b n-dim)
+                                      (df/dlrm-bias-relu-inplace-threads)
+                                      (list (cat "w:f32:" (rref y-reg))
+                                            (cat "r:f32:" b-ref)
+                                            (cat "s:u32:" (str b))
+                                            (cat "s:u32:" (str n-dim)))))))
+           (cons p2 y-reg))))))
+
+  ;; Emits a stack of hidden ReLU layers, returning (new-pe . (last-ref . reversed-LayerRecs)).
+  (def- emit-fwd-stack ((p TPe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
+                        (prefix str) (idx i64) (in-ref str) (in-dim i64) (dims (list i64))
+                        (recs (list LayerRec))) -> (pair TPe (pair str (list LayerRec)))
+    (if (null dims)
+      (cons p (cons in-ref recs))
+      (let* ((n-dim (car dims))
+             (r (emit-fwd-hidden p c kids refs prefix idx in-ref in-dim n-dim))
+             (p1 (car r))
+             (oreg (cdr r))
+             (rec (make-layerrec prefix idx in-ref in-dim oreg n-dim)))
+        (emit-fwd-stack p1 c kids refs prefix (fx+ idx 1) (rref oreg) n-dim (cdr dims) (cons rec recs)))))
+
+  ;; Drops the last element of a non-empty list.
+  (def- drop-last ((xs (list i64))) -> (list i64)
+    (if (null (cdr xs)) nil (cons (car xs) (drop-last (cdr xs)))))
+
+  ;; Emits fused ReLU backward + deterministic 2-stage colsum for [B, N], returning (new-pe . (dz-reg . db-reg)).
+  (def- emit-relu-bwd-colsum ((p TPe) (c DlrmTrainCfg) (kids (map str i64))
+                              (dx-ref str) (h-ref str) (n-dim i64)) -> (pair TPe (pair i64 i64))
+    (let* ((dt (dlrmtraincfg-dt c))
+           (b (dlrmtraincfg-b c))
+           (s (dlrm-train-splits-for b n-dim))
+           (k-rb (need-kid kids (dlrm-relu-bwd-colsum-name dt)))
+           (k-cf (need-kid kids (dlrm-colsum-final-name)))
+           (p1 (emit p (cat "ALLOC " (str dt) " " (str (fx* b n-dim)) " UNINIT")))
+           (dz-reg (last-reg p1))
+           (p2 (emit p1 (cat "ALLOC f32 " (str (fx* s n-dim)) " UNINIT")))
+           (part-reg (last-reg p2))
+           (p3 (emit p2 (klaunch k-rb (dlrm-relu-bwd-colsum-grid n-dim s) (dlrm-relu-bwd-colsum-threads)
+                                 (list (cat "r:" (str dt) ":" dx-ref)
+                                       (cat "r:" (str dt) ":" h-ref)
+                                       (cat "w:" (str dt) ":" (rref dz-reg))
+                                       (cat "w:f32:" (rref part-reg))
+                                       (cat "s:u32:" (str b))
+                                       (cat "s:u32:" (str n-dim))
+                                       (cat "s:u32:" (str s))))))
+           (p4 (emit p3 (cat "ALLOC f32 " (str n-dim) " UNINIT")))
+           (db-reg (last-reg p4))
+           (p5 (emit p4 (klaunch k-cf (dlrm-colsum-final-grid n-dim) (dlrm-colsum-final-threads)
+                                 (list (cat "r:f32:" (rref part-reg))
+                                       (cat "w:f32:" (rref db-reg))
+                                       (cat "s:u32:" (str s))
+                                       (cat "s:u32:" (str n-dim)))))))
+      (cons p5 (cons dz-reg db-reg))))
+
+  ;; Emits backward for a reversed list of hidden ReLU layers starting from dH of the topmost layer.
+  ;; When compute-first-dx is nil, skips dX GEMM on the bottommost layer (dense_arch.0).
+  ;; Returns (new-pe . (last-dx-ref . regs-map)).
+  (def- emit-bwd-stack ((p TPe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
+                        (recs (list LayerRec)) (dh-ref str) (compute-first-dx bool)
+                        (regs (map str i64))) -> (pair TPe (pair str (map str i64)))
+    (if (null recs)
+      (cons p (cons dh-ref regs))
+      (let* ((rec (car recs))
+             (last-p (null (cdr recs)))
+             (b (dlrmtraincfg-b c))
+             (pfx (layerrec-prefix rec))
+             (idx (layerrec-idx rec))
+             (in-ref (layerrec-in-ref rec))
+             (k-dim (layerrec-in-dim rec))
+             (h-reg (layerrec-out-reg rec))
+             (n-dim (layerrec-out-dim rec))
+             (w-ref (need-ref refs (cat pfx "." (str idx) ".w")))
+             ;; 1. Fused relu-bwd + colsum -> dZ [B, N] and db [N]
+             (rb (emit-relu-bwd-colsum p c kids dh-ref (rref h-reg) n-dim))
+             (p1 (car rb))
+             (dz-reg (car (cdr rb)))
+             (db-reg (cdr (cdr rb)))
+             (dz-ref (rref dz-reg))
+             ;; 2. dW = dZ^T @ X -> [N, K] (cuBLASLt autotuned)
+             (p2 (emit p1 (cat "LT_GEMM none " dz-ref " " in-ref " none "
+                               (str n-dim) " " (str k-dim) " " (str b) " 1 0")))
+             (dw-reg (last-reg p2))
+             (regs1 (put (put regs (cat "d_" pfx "." (str idx) ".w") dw-reg)
+                         (cat "d_" pfx "." (str idx) ".b") db-reg))
+             ;; 3. dX = dZ @ W -> [B, K] (skip on dense_arch.0; cuBLASLt autotuned)
+             (need-dx (or (not last-p) compute-first-dx))
+             (p3 (if need-dx
+                   (emit p2 (cat "LT_GEMM none " dz-ref " " w-ref " none "
+                                 (str b) " " (str k-dim) " " (str n-dim) " 0 0"))
+                   p2))
+             (next-dh (if need-dx (rref (last-reg p3)) "")))
+        (emit-bwd-stack p3 c kids refs (cdr recs) next-dh compute-first-dx regs1))))
+
+  ;; Emits fused output-layer dW_out + last-hidden ReLU backward + db_last + last-hidden dW/dX.
+  ;; Returns (new-pe . (next-dh-ref . regs-map)). Falls back to 2 GEMMs when top-recs is empty.
+  (def- emit-out-and-top-bwd ((p TPe) (c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))
+                              (dlogit-ref str) (hlast-ref str) (wout-ref str) (hlast-dim i64)
+                              (top-last-idx i64) (top-recs (list LayerRec)) (regs0 (map str i64)))
+    -> (pair TPe (pair str (map str i64)))
+    (let ((dt (dlrmtraincfg-dt c)) (b (dlrmtraincfg-b c)))
+      (if (null top-recs)
+        (let* ((p1 (emit p (cat "LT_GEMM none " dlogit-ref " " hlast-ref " none 1 "
+                                (str hlast-dim) " " (str b) " 1 0")))
+               (dwout-reg (last-reg p1))
+               (p2 (emit p1 (cat "LT_GEMM none " dlogit-ref " " wout-ref " none "
+                                 (str b) " " (str hlast-dim) " 1 0 0")))
+               (dhlast-reg (last-reg p2))
+               (regs1 (put regs0 (cat "d_over_arch." (str top-last-idx) ".w") dwout-reg)))
+          (cons p2 (cons (rref dhlast-reg) regs1)))
+        (let* ((rec (car top-recs))
+               (pfx (layerrec-prefix rec))
+               (idx (layerrec-idx rec))
+               (in-ref (layerrec-in-ref rec))
+               (k-dim (layerrec-in-dim rec))
+               (w-ref (need-ref refs (cat pfx "." (str idx) ".w")))
+               (s (dlrm-train-splits-for b hlast-dim))
+               (k-ob (need-kid kids (dlrm-out-bwd-relu-colsum-name dt)))
+               (k-obf (need-kid kids (dlrm-out-bwd-final-name dt)))
+               (p1 (emit p (cat "ALLOC " (str dt) " " (str (fx* b hlast-dim)) " UNINIT")))
+               (dz-reg (last-reg p1))
+               (p2 (emit p1 (cat "ALLOC f32 " (str (fx* s hlast-dim)) " UNINIT")))
+               (dwp-reg (last-reg p2))
+               (p3 (emit p2 (cat "ALLOC f32 " (str (fx* s hlast-dim)) " UNINIT")))
+               (dbp-reg (last-reg p3))
+               (p4 (emit p3 (klaunch k-ob (dlrm-out-bwd-relu-colsum-grid hlast-dim s)
+                                     (dlrm-out-bwd-relu-colsum-threads)
+                                     (list (cat "r:" (str dt) ":" dlogit-ref)
+                                           (cat "r:" (str dt) ":" hlast-ref)
+                                           (cat "r:" (str dt) ":" wout-ref)
+                                           (cat "w:" (str dt) ":" (rref dz-reg))
+                                           (cat "w:f32:" (rref dwp-reg))
+                                           (cat "w:f32:" (rref dbp-reg))
+                                           (cat "s:u32:" (str b))
+                                           (cat "s:u32:" (str hlast-dim))
+                                           (cat "s:u32:" (str s))))))
+               (p5 (emit p4 (cat "ALLOC " (str dt) " " (str hlast-dim) " UNINIT")))
+               (dwout-reg (last-reg p5))
+               (p6 (emit p5 (cat "ALLOC f32 " (str hlast-dim) " UNINIT")))
+               (dblast-reg (last-reg p6))
+               (p7 (emit p6 (klaunch k-obf (dlrm-out-bwd-final-grid hlast-dim) (dlrm-out-bwd-final-threads)
+                                     (list (cat "r:f32:" (rref dwp-reg))
+                                           (cat "r:f32:" (rref dbp-reg))
+                                           (cat "w:" (str dt) ":" (rref dwout-reg))
+                                           (cat "w:f32:" (rref dblast-reg))
+                                           (cat "s:u32:" (str s))
+                                           (cat "s:u32:" (str hlast-dim))))))
+               (p8 (emit p7 (cat "LT_GEMM none " (rref dz-reg) " " in-ref " none "
+                                 (str hlast-dim) " " (str k-dim) " " (str b) " 1 0")))
+               (dwlast-reg (last-reg p8))
+               (p9 (emit p8 (cat "LT_GEMM none " (rref dz-reg) " " w-ref " none "
+                                 (str b) " " (str k-dim) " " (str hlast-dim) " 0 0")))
+               (dxlast-reg (last-reg p9))
+               (regs1 (put (put (put regs0 (cat "d_over_arch." (str top-last-idx) ".w") dwout-reg)
+                                (cat "d_" pfx "." (str idx) ".w") dwlast-reg)
+                           (cat "d_" pfx "." (str idx) ".b") dblast-reg)))
+          (emit-bwd-stack p9 c kids refs (cdr top-recs) (rref dxlast-reg) t regs1)))))
+
+  ;; Collects output register indices matching out-names from regs.
+  (def- collect-out-regs ((names (list str)) (regs (map str i64)) (acc (list i64))) -> (list i64)
+    (if (null names) (reverse acc)
+      (collect-out-regs (cdr names) regs (cons (get regs (car names)) acc))))
+
+  ;; Entry name, threads, grid, and PTX delegates for dlrm-copy-cols.
+  (def dlrm-copy-cols-name ((dt sym)) -> str (dk/dlrm-copy-cols-name dt))
+  (def dlrm-copy-cols-threads () -> i64 (dk/dlrm-copy-cols-threads))
+  (def dlrm-copy-cols-grid ((m i64) (dst-n i64)) -> (list i64) (dk/dlrm-copy-cols-grid m dst-n))
+  (def dlrm-copy-cols-entry ((dt sym)) -> (list str) (dk/dlrm-copy-cols-entry dt))
+  (def dlrm-copy-cols-ptx-for ((arch str) (dt sym)) -> str (dk/dlrm-copy-cols-ptx-for arch dt))
+  (def dlrm-copy-cols-ptx ((dt sym)) -> str (dk/dlrm-copy-cols-ptx dt))
+
+  ;; Rounds dim up to an alignment multiple (8 for bf16/f16, 4 for f32).
+  (def- pad-align ((dt sym) (dim i64)) -> i64
+    (let ((a (if (eq dt 'f32) 4 8)))
+      (fx* (ceil-div dim a) a)))
+
+  ;; Emits ALLOC + dlrm-copy-cols to pad or unpad [m, sn] -> [m, dn], returning (new-pe . dst-reg).
+  (def- emit-copy-cols ((p TPe) (dt sym) (kids (map str i64))
+                        (src-ref str) (m i64) (sn i64) (dn i64)) -> (pair TPe i64)
+    (let* ((p1 (emit p (cat "ALLOC " (str dt) " " (str (fx* m dn)) " UNINIT")))
+           (dst-reg (last-reg p1))
+           (k-cc (need-kid kids (dk/dlrm-copy-cols-name dt)))
+           (p2 (emit p1 (klaunch k-cc (dk/dlrm-copy-cols-grid m dn) (dk/dlrm-copy-cols-threads)
+                                 (list (cat "r:" (str dt) ":" src-ref)
+                                       (cat "w:" (str dt) ":" (rref dst-reg))
+                                       (cat "s:u32:" (str m))
+                                       (cat "s:u32:" (str sn))
+                                       (cat "s:u32:" (str dn)))))))
+      (cons p2 dst-reg)))
+
+  ;; Optionally unpads a weight-gradient register in regs when pad-dim > orig-dim.
+  (def- maybe-unpad-dw ((p TPe) (dt sym) (kids (map str i64)) (regs (map str i64))
+                        (key str) (m i64) (pad-dim i64) (orig-dim i64)) -> (pair TPe (map str i64))
+    (if (fx<= pad-dim orig-dim)
+      (cons p regs)
+      (let* ((r (emit-copy-cols p dt kids (rref (get regs key)) m pad-dim orig-dim)))
+        (cons (car r) (put regs key (cdr r))))))
+
+  ;; Emits forward + fused skinny output/loss/dlogit + backward for the complete DLRM model.
+  ;; Returns DlrmTrainPlan ready for PLAN_CREATE.
+  (def dlrm-fused-train-plan-build ((c DlrmTrainCfg) (kids (map str i64)) (refs (map str str))) -> DlrmTrainPlan
+    (let* ((_c (check-cfg! "dlrm-fused-train-plan-build" c))
+           (dt (dlrmtraincfg-dt c))
+           (b (dlrmtraincfg-b c))
+           (din (dlrmtraincfg-in-dim c))
+           (nt (dlrmtraincfg-nt c))
+           (d (dlrmtraincfg-d c))
+           (lk (dlrmtraincfg-loss-kind c))
+           (bdims (dlrmtraincfg-bot-dims c))
+           (tdims (dlrmtraincfg-top-dims c))
+           (top-hidden (drop-last tdims))
+           (idim (df/dlrm-inter-dim nt d))
+           (x-ref0 (need-ref refs "a.x"))
+           (emb-ref (need-ref refs "a.emb"))
+           (tgt-ref (need-ref refs "a.target"))
+           ;; 0a. Optional 16-bit alignment padding for small odd dense input dim (e.g. 13 -> 16)
+           (in-pad0 (pad-align dt din))
+           (pad-in-p (and (not (eq dt 'f32)) (fx<= din 64) (fx> in-pad0 din)
+                          (df/dlrm-index-ok-p b in-pad0) (df/dlrm-index-ok-p (car bdims) in-pad0)))
+           (in-use (if pad-in-p in-pad0 din))
+           (px (if pad-in-p
+                 (let* ((rx (emit-copy-cols (make-tpe nil 0) dt kids x-ref0 b din in-use))
+                        (rw (emit-copy-cols (car rx) dt kids (need-ref refs "dense_arch.0.w")
+                                            (car bdims) din in-use)))
+                   (cons (car rw) (cons (rref (cdr rx)) (put refs "dense_arch.0.w" (rref (cdr rw))))))
+                 (cons (make-tpe nil 0) (cons x-ref0 refs))))
+           (p0 (car px))
+           (x-ref (car (cdr px)))
+           (refs1 (cdr (cdr px)))
+           ;; 0b. Optional alignment padding for odd inter_dim (e.g. 415 -> 416) for TC GEMMs & vec SMEM bwd
+           (ip0 (pad-align dt idim))
+           (pad-ip (and (fx> ip0 idim) (pairp top-hidden)
+                        (df/dlrm-dot-interact-concat-args-ok-p b nt d ip0)
+                        (df/dlrm-index-ok-p (car top-hidden) ip0)))
+           (istr (if pad-ip ip0 idim))
+           (pow (if pad-ip
+                  (let ((rw (emit-copy-cols p0 dt kids (need-ref refs1 "over_arch.0.w")
+                                            (car top-hidden) idim istr)))
+                    (cons (car rw) (put refs1 "over_arch.0.w" (rref (cdr rw)))))
+                  (cons p0 refs1)))
+           (p0b (car pow))
+           (refs2 (cdr pow))
+           ;; 1. Bottom MLP forward (all layers ReLU)
+           (bot-f (emit-fwd-stack p0b c kids refs2 "dense_arch" 0 x-ref in-use bdims nil))
+           (p1 (car bot-f))
+           (bot-ref (car (cdr bot-f)))
+           (bot-recs (cdr (cdr bot-f)))
+           ;; 2. Fused dot-interact + concat forward -> inter [B, istr] (zero-padded in [idim, istr))
+           (p2 (emit p1 (cat "ALLOC " (str dt) " " (str (fx* b istr)) " UNINIT")))
+           (inter-reg (last-reg p2))
+           (inter-ref (rref inter-reg))
+           (k-dif (need-kid kids (df/dlrm-dot-interact-concat-name dt dt dt)))
+           (p3 (emit p2 (klaunch k-dif (df/dlrm-dot-interact-concat-grid b) (df/dlrm-dot-interact-concat-threads)
+                                 (list (cat "r:" (str dt) ":" bot-ref)
+                                       (cat "r:" (str dt) ":" emb-ref)
+                                       (cat "w:" (str dt) ":" inter-ref)
+                                       (cat "s:u32:" (str b)) (cat "s:u32:" (str nt))
+                                       (cat "s:u32:" (str d)) (cat "s:u32:" (str istr))))))
+           ;; 3. Top MLP hidden layers forward (all hidden layers ReLU)
+           (top-last-idx (length top-hidden))
+           (top-f (emit-fwd-stack p3 c kids refs2 "over_arch" 0 inter-ref istr top-hidden nil))
+           (p4 (car top-f))
+           (hlast-ref (car (cdr top-f)))
+           (top-recs (cdr (cdr top-f)))
+           (hlast-dim (if (null top-hidden) istr (last-i64 top-hidden)))
+           ;; 4. Fused skinny output + loss + dlogit + partial db_out
+           (wout-ref (need-ref refs2 (cat "over_arch." (str top-last-idx) ".w")))
+           (bout-ref (need-ref refs2 (cat "over_arch." (str top-last-idx) ".b")))
+           (gx (car (dlrm-skinny-out-loss-bwd-grid b)))
+           (p5 (emit p4 (cat "ALLOC f32 " (str b) " UNINIT")))
+           (logits-reg (last-reg p5))
+           (p6 (emit p5 (cat "ALLOC " (str dt) " " (str b) " UNINIT")))
+           (dlogit-reg (last-reg p6))
+           (p7 (emit p6 (cat "ALLOC f32 " (str (fx* 2 gx)) " UNINIT")))
+           (skpart-reg (last-reg p7))
+           (k-sk (need-kid kids (dlrm-skinny-out-loss-bwd-name dt lk)))
+           (p8 (emit p7 (klaunch k-sk (dlrm-skinny-out-loss-bwd-grid b) (dlrm-skinny-out-loss-bwd-threads)
+                                 (list (cat "r:" (str dt) ":" hlast-ref)
+                                       (cat "r:" (str dt) ":" wout-ref)
+                                       (cat "r:f32:" bout-ref)
+                                       (cat "r:f32:" tgt-ref)
+                                       (cat "w:f32:" (rref logits-reg))
+                                       (cat "w:" (str dt) ":" (rref dlogit-reg))
+                                       (cat "w:f32:" (rref skpart-reg))
+                                       (cat "s:u32:" (str b)) (cat "s:u32:" (str hlast-dim))
+                                       (cat "s:u32:" (str gx))))))
+           (p9 (emit p8 "ALLOC f32 1 UNINIT"))
+           (loss-reg (last-reg p9))
+           (p10 (emit p9 "ALLOC f32 1 UNINIT"))
+           (dbout-reg (last-reg p10))
+           (k-skf (need-kid kids (dlrm-skinny-out-loss-final-name)))
+           (p11 (emit p10 (klaunch k-skf (dlrm-skinny-out-loss-final-grid) (dlrm-skinny-out-loss-final-threads)
+                                   (list (cat "r:f32:" (rref skpart-reg))
+                                         (cat "w:f32:" (rref loss-reg))
+                                         (cat "w:f32:" (rref dbout-reg))
+                                         (cat "s:u32:" (str gx))))))
+           ;; 5+6. Fused output layer dW_out + top MLP hidden layers backward -> d_inter [B, istr]
+           (regs0 (put (put (put (map) "loss" loss-reg) "logits" logits-reg)
+                       (cat "d_over_arch." (str top-last-idx) ".b") dbout-reg))
+           (top-b (emit-out-and-top-bwd p11 c kids refs2 (rref dlogit-reg) hlast-ref wout-ref
+                                        hlast-dim top-last-idx top-recs regs0))
+           (p14 (car top-b))
+           (dinter-ref (car (cdr top-b)))
+           (regs1 (cdr (cdr top-b)))
+           ;; 7. Fused dot-interact backward -> d_bot_out [B, D] and d_emb [B, T, D]
+           (p15 (emit p14 (cat "ALLOC " (str dt) " " (str (fx* b d)) " UNINIT")))
+           (dbot-reg (last-reg p15))
+           (p16 (emit p15 (cat "ALLOC " (str dt) " " (str (fx* b (fx* nt d))) " UNINIT")))
+           (demb-reg (last-reg p16))
+           (k-dib (need-kid kids (dlrm-dot-interact-bwd-name dt)))
+           (p17 (emit p16 (klaunch k-dib (dlrm-dot-interact-bwd-grid b) (dlrm-dot-interact-bwd-threads)
+                                   (list (cat "r:" (str dt) ":" dinter-ref)
+                                         (cat "r:" (str dt) ":" bot-ref)
+                                         (cat "r:" (str dt) ":" emb-ref)
+                                         (cat "w:" (str dt) ":" (rref dbot-reg))
+                                         (cat "w:" (str dt) ":" (rref demb-reg))
+                                         (cat "s:u32:" (str b)) (cat "s:u32:" (str nt))
+                                         (cat "s:u32:" (str d)) (cat "s:u32:" (str istr))))))
+           (regs2 (put regs1 "d_emb" demb-reg))
+           ;; 8. Bottom MLP backward (skip dX on dense_arch.0)
+           (bot-b (emit-bwd-stack p17 c kids refs2 bot-recs (rref dbot-reg) nil regs2))
+           (p18 (car bot-b))
+           (regs3 (cdr (cdr bot-b)))
+           ;; 9. Unpad weight gradients back to original caller dimensions when padded
+           (u1 (maybe-unpad-dw p18 dt kids regs3 "d_over_arch.0.w"
+                               (if (pairp top-hidden) (car top-hidden) 1) istr idim))
+           (u2 (maybe-unpad-dw (car u1) dt kids (cdr u1) "d_dense_arch.0.w" (car bdims) in-use din))
+           (p19 (car u2))
+           (regs4 (cdr u2))
+           (out-names (dlrm-fused-train-output-keys c))
+           (out-regs (collect-out-regs out-names regs4 nil)))
+      (make-dlrmtrainplan (reverse (tpe-rev p19)) out-regs out-names regs4 idim)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Effect-polymorphic plan lifecycle (compile / run / free, --caps none)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads every kernel spec via load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
+  ;; Fails closed with (err . msg) if load-fn returns an error or a non-positive kernel id.
+  (def- (load-all-kernels! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                (ks (list DlrmTrainKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (dlrmtrainkspec-name k))
+             (r (funcall load-fn nm (dlrmtrainkspec-ptx k) (dlrmtrainkspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0))
+           (cons 'err (cat "dlrm-fused-train-plan-compile!: non-positive kernel id for " nm)))
+          (t (load-all-kernels! load-fn (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Returns the first missing input ref key in refs, or "" when all keys are present.
+  (def- first-missing-ref ((ks (list str)) (refs (map str str))) -> str
+    (if (null ks) ""
+      (let ((v (map-get-or refs (car ks) "")))
+        (if (fx> (len v) 0) (first-missing-ref (cdr ks) refs) (car ks)))))
+
+  ;; Compiles a live CUDA-Graph-capturable DLRM training plan via caller-supplied runtime callbacks:
+  ;;   load-fn:   (name ptx threads) -> (ok . kid) | (err . msg)
+  ;;   create-fn: (n-in out-regs lines) -> (ok . pid) | (err . msg)
+  ;; Loads portable sm_80 PTX (forward-compatible on sm_80+); validates cfg and all input refs
+  ;; before loading any kernel and returns (ok . DlrmTrainHandle) or (err . msg) without raising.
+  (def (dlrm-fused-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                            (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                            (c DlrmTrainCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (cond
+      ((not (dlrm-train-cfg-ok-p c))
+       (cons 'err "dlrm-fused-train-plan-compile!: invalid DlrmTrainCfg"))
+      ((not (fx> n-in 0))
+       (cons 'err "dlrm-fused-train-plan-compile!: n-in must be positive"))
+      (t
+       (let ((miss (first-missing-ref (dlrm-fused-train-input-keys c) refs)))
+         (if (fx> (len miss) 0)
+           (cons 'err (cat "dlrm-fused-train-plan-compile!: missing input ref for " miss))
+           (let ((kr (load-all-kernels! load-fn (dlrm-fused-train-kernels c) (map))))
+             (if (eq (car kr) 'err) kr
+               (let* ((kids (cdr kr))
+                      (plan (dlrm-fused-train-plan-build c kids refs))
+                      (pr (funcall create-fn n-in (dlrmtrainplan-out-regs plan) (dlrmtrainplan-lines plan))))
+                 (cond
+                   ((eq (car pr) 'err) pr)
+                   ((not (fx> (cdr pr) 0))
+                    (cons 'err "dlrm-fused-train-plan-compile!: non-positive plan id"))
+                   (t (cons 'ok (make-dlrmtrainhandle (cdr pr) plan kids))))))))))))
+
+  ;; Executes a compiled DlrmTrainHandle via run-fn (pid in-hs donate-hs -> (ok . out-hs) | (err . msg)).
+  (def (dlrm-fused-train-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+                                        (h DlrmTrainHandle) (in-hs (list i64)) (donate-hs (list i64)))
+    -> (pair sym any) !e
+    (funcall run-fn (dlrmtrainhandle-pid h) in-hs donate-hs))
+
+  ;; Releases a compiled DlrmTrainHandle via free-fn (pid -> (ok . any) | (err . msg)).
+  (def (dlrm-fused-train-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h DlrmTrainHandle))
+    -> (pair sym any) !e
+    (funcall free-fn (dlrmtrainhandle-pid h)))
+)

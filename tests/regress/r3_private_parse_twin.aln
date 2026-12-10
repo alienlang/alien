@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; User code cannot replace the private parser twin, even if nobody calls it directly.
+(def xa-std-parse-lisp-try (text) nil)
+
+;; An otherwise valid program makes the definition itself the only error.
+(def main () 42)

@@ -1,0 +1,117 @@
+;;; lib/ml/verify_fusion_laws.aln -- Pure standalone fusion rewrite-equivalence specification
+;;; Verified by ./build/alien --verify-native, ./build/alien --verify (Lean 4, 0 sorry),
+;;; and ./build/alien-verify --equiv-orig.
+
+;; ---------------------------------------------------------------------------
+;; Algebraic fusion rewrite laws (pointwise, affine, scale, and cancellation)
+;; ---------------------------------------------------------------------------
+
+(law fuse-add-zero-r (x) (+ x 0) x)
+(law fuse-add-zero-l (x) (+ 0 x) x)
+(law fuse-sub-zero (x) (- x 0) x)
+(law fuse-sub-self (x) (- x x) 0)
+(law fuse-mul-one-r (x) (* x 1) x)
+(law fuse-mul-one-l (x) (* 1 x) x)
+(law fuse-mul-zero-r (x) (* x 0) 0)
+(law fuse-mul-zero-l (x) (* 0 x) 0)
+(law fuse-neg-neg (x) (- 0 (- 0 x)) x)
+(law fuse-add-comm (x y) (+ x y) (+ y x))
+(law fuse-mul-comm (x y) (* x y) (* y x))
+(law fuse-affine-dist-l (a x y) (+ (* a x) (* a y)) (* a (+ x y)))
+(law fuse-affine-dist-r (a x y) (+ (* x a) (* y a)) (* (+ x y) a))
+
+;; ---------------------------------------------------------------------------
+;; Contract-verified fusion equivalence specifications
+;; ---------------------------------------------------------------------------
+
+;; Proves pointwise identity simplification (+ (* (+ x 0) 1) 0) equals x.
+(def fuse-identity-elim ((x i64)) -> i64
+  (requires (and (>= x -1000000) (<= x 1000000)))
+  (ensures (= result x))
+  (+ (* (+ x 0) 1) 0))
+
+;; Proves fusing scale-after-bias (* 3 (+ x b)) equals (+ (* 3 x) (* 3 b)).
+(def fuse-scale-bias ((x i64) (b i64)) -> i64
+  (requires (and (>= x -100000) (<= x 100000)
+                 (>= b -100000) (<= b 100000)))
+  (ensures (= result (+ (* 3 x) (* 3 b))))
+  (* 3 (+ x b)))
+
+;; Proves composing two affine layers into one fused multiply-add preserves exact value.
+(def fuse-two-affine ((b1 i64) (b2 i64) (x i64)) -> i64
+  (requires (and (>= b1 -10000) (<= b1 10000)
+                 (>= b2 -10000) (<= b2 10000)
+                 (>= x -10000) (<= x 10000)))
+  (ensures (= result (+ (* 6 x) (+ (* 3 b1) b2))))
+  (+ (* 3 (+ (* 2 x) b1)) b2))
+
+;; Proves fusing bias and residual additions reassociates without changing output value.
+(def fuse-bias-residual ((wx i64) (b1 i64) (b2 i64) (r i64)) -> i64
+  (requires (and (>= wx -100000) (<= wx 100000)
+                 (>= b1 -100000) (<= b1 100000)
+                 (>= b2 -100000) (<= b2 100000)
+                 (>= r -100000) (<= r 100000)))
+  (ensures (= result (+ wx (+ (+ b1 b2) r))))
+  (+ (+ (+ wx b1) b2) r))
+
+;; Proves fusing double scaling (* 4 (* 2 x)) equals (* 8 x).
+(def fuse-double-scale ((x i64)) -> i64
+  (requires (and (>= x -100000) (<= x 100000)))
+  (ensures (= result (* 8 x)))
+  (* 4 (* 2 x)))
+
+;; Computes piecewise-linear ReLU activation, proved non-negative and >= input.
+(def relu-int ((x i64)) -> i64
+  (ensures (and (>= result 0) (>= result x)))
+  (if (< x 0) 0 x))
+
+;; Proves fusing consecutive ReLU activations is idempotent (relu(relu(x)) == relu(x)).
+(def fuse-relu-idempotent ((x i64)) -> i64
+  (ensures (and (= result (relu-int x)) (>= result 0)))
+  (relu-int (relu-int x)))
+
+;; Proves fused clamp preserves output bounds [lo, hi] whenever lo <= hi.
+(def fuse-clamp-bounds ((x i64) (lo i64) (hi i64)) -> i64
+  (requires (<= lo hi))
+  (ensures (and (>= result lo) (<= result hi)))
+  (cond
+    ((< x lo) lo)
+    ((> x hi) hi)
+    (t x)))
+
+;; Proves strength-reduced doubling (* x 2) equals (+ x x) within safe bounds.
+(def fuse-scale-two ((x i64)) -> i64
+  (requires (and (>= x -1000000) (<= x 1000000)))
+  (ensures (= result (+ x x)))
+  (* x 2))
+
+;; Proves swapping row and column coordinates twice recovers the original row-major index.
+;; This integer model does not prove an implementation of tensor transpose.
+(def fuse-transpose-involution ((rows i64) (cols i64) (r i64) (c i64)) -> i64
+  (requires (and (> rows 0) (<= rows 10000)
+                 (> cols 0) (<= cols 10000)
+                 (>= r 0) (< r rows)
+                 (>= c 0) (< c cols)))
+  (ensures (= result (+ (* r cols) c)))
+  (let* ((t-r c)
+         (t-c r)
+         (rt-r t-c)
+         (rt-c t-r))
+    (+ (* rt-r cols) rt-c)))
+
+;; Proves fusing a cluster of k >= 2 ops into 1 kernel strictly reduces total launches while staying >= 1.
+(def fuse-launch-count-reduction ((total-ops i64) (cluster-ops i64)) -> i64
+  (requires (and (>= cluster-ops 2)
+                 (>= total-ops cluster-ops)
+                 (<= total-ops 1000000)))
+  (ensures (and (< result total-ops) (>= result 1)))
+  (+ (- total-ops cluster-ops) 1))
+
+;; Computes fused doubled triangular reduction sum with termination measure and fix61 upper bound.
+(def fuse-scaled-sum ((n i64)) -> i64
+  (requires (and (>= n 0) (<= n 1000)))
+  (decreases n)
+  (ensures (and (>= result 0) (<= result (* n 2000))))
+  (if (<= n 0)
+    0
+    (+ (* 2 n) (fuse-scaled-sum (- n 1)))))

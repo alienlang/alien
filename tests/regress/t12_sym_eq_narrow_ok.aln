@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: `(eq x 'get)` narrows the scrutinee to `'get` on the true branch and removes it from
+;; the closed union on the false branch, so both branches may call singleton-typed helpers.
+(def only-get ((m 'get)) -> i64 1)
+(def only-post ((m 'post)) -> i64 2)
+(def split ((m (or 'get 'post))) -> i64 (if (eq m 'get) (only-get m) (only-post m)))
+(def main () -> i64 (+ (* 10 (split 'get)) (split 'post)))

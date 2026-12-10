@@ -1,0 +1,285 @@
+#!/usr/bin/env alien-run
+;;; Run from the repo root: build/alien-run --no-cache tests/touch/test_wave1c_verify.aln [--require-lean]
+
+(import touch.proto_ids :as p)
+(import touch.verify_touch :as v)
+(import sh :as sh)
+(import str :as s)
+
+;; Stop the gate at the first mismatch and report the property that failed.
+(def- check ((ok bool) (name str)) -> i64
+  (if ok 0 (error (cat "Wave 1C: " name))))
+
+;; Compare the verified helpers with the frozen protocol at a single scale and row height.
+(def- check-tier ((scale i64) (h i64)) -> i64
+  (let* ((total (p/AM-MAX-LAZY-TOTAL))
+         (rows (p/am-lazy-max-rows scale h))
+         (fit (* (- rows 1) h))
+         (reject (+ fit 1)))
+    (check (= (v/mob-lazy-max-rows scale h) rows) "max rows parity")
+    (check (= (v/mob-lazy-worst-vis total reject h)
+              (p/am-lazy-worst-vis-rows total reject h)) "worst visible parity")
+    (check (= (v/mob-lazy-check-viewport total fit h scale) (p/AM-OK)) "guard accepts equality")
+    (check (= (v/mob-lazy-check-viewport total reject h scale) (p/AM-ERR-VIEWPORT-ROWS))
+           "guard rejects immediately above threshold")
+    (check (= (v/mob-lazy-first total fit h scale 64 (p/AM-I-MOB-MIN)) 0)
+           "negative raw scroll clamps before overscan")
+    (check (= (v/mob-lazy-end total fit h scale 64 (p/AM-I-MOB-MIN)) rows)
+           "leading edge spends remaining budget below viewport")
+    (check (= (v/mob-lazy-first total fit h scale 64 (p/AM-I-MOB-MAX))
+              (- total (- rows 1))) "one spare row gives no leading overscan")
+    (check (= (v/mob-lazy-end total fit h scale 64 (p/AM-I-MOB-MAX)) total)
+           "oversized raw scroll clamps to trailing edge")))
+
+;; Check empty, clipped, sub-row, and non-LazyList scalar boundaries.
+(def- runtime-checks () -> i64
+  (check-tier 16 16)
+  (check-tier 128 65536)
+  (check-tier 97 31231)
+  (check (= (v/mob-tier 0) (p/am-lazy-max-rows 16 16)) "row-cap tier certificate")
+  (check (= (v/mob-tier 1) (p/am-lazy-max-rows 128 65536)) "physical-span tier certificate")
+  (check (= (v/mob-clamp -9 -8 8) (p/am-clamp-i64 -9 -8 8)) "clamp parity")
+  (check (= (v/mob-clamp-mono -9 3 -8 8) -8) "clamp monotonicity witness")
+  (check (= (v/mob-q4-clamp-size (+ (p/AM-Q4-COORD-MAX) 1)) (p/AM-Q4-COORD-MAX)) "q4 high clamp")
+  (check (= (v/mob-q4-safe-add (+ (p/AM-Q4-COORD-MIN) 1) -1) (p/AM-Q4-COORD-MIN)) "q4 low sum")
+  (check (= (v/mob-flex-avail 17 8 9) 0) "exact flex feasibility")
+  (check (and (= (v/mob-flex-rem 31 1) 0) (= (v/mob-flex-rem 31 8) 7)) "flex count boundaries")
+  (check (= (v/mob-cursor-advance 20 6 26) 26) "cursor may land exactly at end")
+  (check (= (v/mob-live-node-step 0 (p/AM-BP-CREATE)) 1) "CREATE increments")
+  (check (= (v/mob-live-node-step 1 (p/AM-BP-DESTROY)) 0) "DESTROY removes last node")
+  (check (= (v/mob-live-node-step 1 (p/AM-BP-MOVE-CHILD)) 1) "MOVE preserves live count")
+  (check (= (v/mob-lazy-first 0 16 16 16 64 300) 0) "empty content")
+  (check (= (v/mob-lazy-end 10 0 16 16 64 300) 0) "empty viewport")
+  (check (= (v/mob-lazy-end 10 1000 16 16 64 300) 10) "viewport larger than content")
+  (check (= (v/mob-lazy-first 100 160 16 16 2 163) 8) "sub-row viewport with leading overscan")
+  (check (= (v/mob-lazy-end 100 160 16 16 2 163) 23) "sub-row viewport with trailing overscan")
+  (check (= (v/mob-lazy-first 500 4048 16 16 64 1600) 99) "leading overscan spends one of three spare rows")
+  (check (= (v/mob-lazy-end 500 4048 16 16 64 1600) 355) "trailing overscan cannot reuse the leading row"))
+
+;; Break the equality boundary in a private temporary copy, not the verified source.
+(def- mutation-check ((dir str)) -> i64 (!fs !exec)
+  (let* ((source "lib/touch/verify_touch.aln")
+         (original (read-file source))
+         (before "(if (> worst rows) -11 0)")
+         (after "(if (>= worst rows) -11 0)")
+         (mutant (s/replace-all original before after))
+         (path (cat dir "/mut_verify_touch.aln"))
+         (baseline (sh/exec-cmd (list "build/alien" "--verify-native" "--file" source "--json") "")))
+    (check (and (= (at baseline 0) 0) (s/contains (at baseline 1) "\"ok\":true"))
+           (cat "native baseline must pass: " (at baseline 1) (at baseline 2)))
+    (check (= (len mutant) (+ (len original) 1)) "mutation must change exactly one guard")
+    (write-file path mutant)
+    (let* ((verdict (sh/exec-cmd (list "build/alien" "--verify-native" "--file" path "--json") ""))
+           (out (cat (at verdict 1) (at verdict 2))))
+      (check (and (not (= (at verdict 0) 0))
+                  (s/contains out "could not prove ensures")
+                  (s/contains out "mob-lazy-check"))
+             (cat "mutated guard must fail its native postcondition: " out)))))
+
+;; Search actual reader forms, rather than accepting snippets in comments or strings.
+(def- contains-ast ((tree any) (pattern any)) -> bool
+  (or (equal tree pattern)
+      (and (pairp tree)
+           (or (contains-ast (car tree) pattern) (contains-ast (cdr tree) pattern)))))
+
+;; Pin the verified and runtime ASTs from the protocol guard to the wire window.
+(def- window-ast-check () -> i64 !fs-ro
+  (let* ((proof (parse-lisp (read-file "lib/touch/verify_touch.aln")))
+         (tree (parse-lisp (read-file "lib/touch/layout.aln")))
+         (wire (parse-lisp (read-file "lib/touch/reconcile.aln"))))
+    (check (contains-ast proof '(vf (/ scroll h))) "verified visible start expression")
+    (check (contains-ast proof '(ve (mob-min total (/ (- (+ (+ scroll viewport) h) 1) h))))
+           "verified visible end expression")
+    (check (contains-ast proof '(mob-min overscan (mob-min vf (/ rem 2)))) "verified leading overscan")
+    (check (contains-ast proof '(+ ve (mob-bot overscan (- total ve) (- rem top)))) "verified trailing endpoint")
+    (check (contains-ast tree '(max-rows (p/am-lazy-max-rows scale item-h))) "layout uses frozen scale budget")
+    (check (contains-ast tree '(worst-vis (p/am-lazy-worst-vis-rows total h item-h))) "layout uses frozen viewport budget")
+    (check (contains-ast tree '(> worst-vis max-rows)) "layout rejection predicate matches verified guard")
+    (check (contains-ast tree '(max-scroll (max2 0 (- content-h h)))) "layout scroll extent matches proof")
+    (check (contains-ast tree '(clamped (p/am-clamp-i64 eff 0 max-scroll))) "layout scroll clamp matches proof")
+    (check (contains-ast tree '(vis-first (/ clamped item-h))) "layout visible start matches proof")
+    (check (contains-ast tree '(vis-end (min2 total (/ (+ clamped h (- item-h 1)) item-h)))) "layout visible end matches proof")
+    (check (contains-ast tree '(rem (- max-rows vis-cnt))) "layout uses remaining materialization budget")
+    (check (contains-ast tree '(ov-top (min2 ov (min2 vis-first (/ rem 2))))) "layout leading overscan matches proof")
+    (check (contains-ast tree '(ov-bot (min2 ov (min2 (- total vis-end) (- rem ov-top))))) "layout trailing overscan matches proof")
+    (check (contains-ast tree '(cons (- vis-first ov-top) (+ vis-end ov-bot))) "layout emits verified endpoints")
+    (check (contains-ast wire '(cod/BpListWindow nid
+                                 (lay/listwindowinfo-list-id lw)
+                                 (lay/listwindowinfo-total-items lw)
+                                 (lay/listwindowinfo-first-idx lw)
+                                 (lay/listwindowinfo-end-idx lw)
+                                 (lay/listwindowinfo-item-h-q4 lw)
+                                 (lay/listwindowinfo-content-h-q4 lw)
+                                 (lay/listwindowinfo-window-origin-y-q4 lw)
+                                 (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                 (if is-reset 0 (lay/listwindowinfo-scroll-gen lw))
+                                 (lay/listwindowinfo-jump-seq lw)))
+           "reconciler preserves verified endpoint order on the wire")))
+
+;; Pin lib/touch/layout_v2.aln to its Lean models: the visible-rows-first window budget (varlistWindowRange), the exact
+;; justify-content remainder (justifySlot) and the TOUCH 4.1 input envelope clamp (lv2Len).
+(def- layout-v2-ast-check () -> i64 !fs-ro
+  (let ((v2 (parse-lisp (read-file "lib/touch/layout_v2.aln"))))
+    (check (contains-ast v2 '(rem (- (p/AM-MAX-LAZY-ROWS) (- vis-end vis-first))))
+           "layout v2 row budget matches the model")
+    (check (contains-ast v2 '(ov-top (min2 ov (min2 vis-first (/ rem 2)))))
+           "layout v2 leading overscan matches the model")
+    (check (contains-ast v2 '(ov-bot (min2 ov (min2 (- n vis-end) (- rem ov-top)))))
+           "layout v2 trailing overscan matches the model")
+    (check (contains-ast v2 '(first (- vis-first ov-top))) "layout v2 window start matches the model")
+    (check (contains-ast v2 '(+ vis-end ov-bot)) "layout v2 window end matches the model")
+    (check (contains-ast v2 '(nm (+ m-pos msz step (if (< k thr) 1 0)))) "layout v2 item step matches justifySlot")
+    (check (contains-ast v2 '(+ main-gap (car (cdr jp)))) "layout v2 step adds the plan slot to the main gap")
+    (check (contains-ast v2 '(cons lead (cons slot thr))) "layout v2 plan carries lead, slot and thr")
+    (check (contains-ast v2 '(jplan 0 (/ left (- n 1)) (mod left (- n 1))))
+           "layout v2 space-between plan matches justifySlot")
+    (check (contains-ast v2 '(jplan (+ slot (if (> r 0) 1 0)) slot (- r 1)))
+           "layout v2 space-evenly plan matches flex_justify_closed_form")
+    (check (contains-ast v2 '(jplan (/ (+ slot (if (> r 0) 1 0)) 2) slot (if (= (mod slot 2) 0) r (- r 1))))
+           "layout v2 space-around plan matches flex_justify_closed_form")
+    (check (contains-ast v2 '(= (fxand (fxor (fxor a b) (fxor c d)) -536870912) 0)) "layout v2 envelope test matches lv2Len")
+    (check (contains-ast v2 '(= (fxor (fxand (fxor (fxor b mn) mx) -536870912) (fxand (fxor g s) -4096)) 0))
+           "layout v2 one-test item envelope admits only lv2Len lengths and weights below 4096")
+    (check (contains-ast v2 '(and (lens-ok base mn mx0 0) (<= 0 gr) (<= gr 4096) (<= 0 sh) (<= sh 4096)))
+           "layout v2 precise item envelope matches lv2Len and the weight bound")
+    (check (contains-ast v2 '(p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX))) "layout v2 length clamp matches lv2Len")))
+
+;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
+(def- min-touch-theorems () -> i64 425)
+
+;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
+(def- require-mobile-decls ((names (list str)) (src str)) -> i64
+  (if (null names)
+    0
+    (progn
+      (check (s/contains src (cat "\ntheorem " (car names) " ")) (cat "missing public theorem: AlienTouch." (car names)))
+      (require-mobile-decls (cdr names) src))))
+
+;; The N in the gate verdict `[OK] <label>: N public theorem(s), N axiom report(s) verified, lean exit 0`, or -1
+;; when the verdict is absent or the two counts differ.
+(def- gate-audited-count ((out str) (label str)) -> i64
+  (let* ((head (cat "[OK] " label ": "))
+         (k (s/index-of out head)))
+    (if (< k 0)
+      -1
+      (let* ((rest (sub out (+ k (len head)) (len out)))
+             (ws (s/split-ws rest))
+             (n (if (null ws) nil (s/parse-pos-int (car ws))))
+             (want (if (null n) "" (cat (str n) " public theorem(s), " (str n) " axiom report(s) verified, lean exit 0"))))
+        (if (and (not (null n)) (s/starts-with rest want)) n -1)))))
+
+;; Cover the verdict parser on forged and mismatched gate output without running Lean.
+(def- audit-regressions () -> i64
+  (check (= (gate-audited-count "[OK] t.lean: 52 public theorem(s), 52 axiom report(s) verified, lean exit 0" "t.lean") 52)
+         "matching gate verdict is accepted")
+  (check (= (gate-audited-count "[OK] t.lean: 52 public theorem(s), 51 axiom report(s) verified, lean exit 0" "t.lean") -1)
+         "an unaudited public theorem is rejected")
+  (check (= (gate-audited-count "[REJECT] t.lean: forbidden token(s) [sorry]" "t.lean") -1) "a gate rejection is rejected")
+  (check (= (gate-audited-count "[OK] u.lean: 52 public theorem(s), 52 axiom report(s) verified, lean exit 0" "t.lean") -1)
+         "a verdict for another file is rejected"))
+
+;; Run the canonical proof gate (`bench/verify/run_verify.aln --verify-acr-file`: static anti-cheat scan, Init-only
+;; imports, `lean -DwarningAsError=true` on a private snapshot, one `#print axioms` per public theorem with standard
+;; axioms only, and the AlienTouch headline manifest) and fail on any rejection or a shrunken audit.
+(def- lean-check ((lean str)) -> i64 (!fs-ro !exec)
+  (let* ((path (cat (sh/getenv-or "HOME" "") "/.local/bin:" (sh/getenv-or "PATH" "/usr/bin:/bin")))
+         (verdict (sh/exec-env (list (cons "PATH" path))
+                    (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                          "--verify-acr-file" "lib/touch/verify_touch_theorems.lean" "--lean" lean) ""))
+         (out (cat (at verdict 1) (at verdict 2)))
+         (n (gate-audited-count (at verdict 1) "verify_touch_theorems.lean")))
+    (check (= (at verdict 0) 0) (cat "Lean proof gate failed: " out))
+    (check (>= n (min-touch-theorems))
+           (cat "Lean proof gate must audit >= " (str (min-touch-theorems)) " public theorems: " out))
+    (require-mobile-decls
+      (list "mob_lazy_max_rows_agrees" "mob_lazy_worst_vis_agrees" "mob_lazy_guard_theorem"
+            "mob_lazy_vis_le_worst" "mob_lazy_success_bounds" "mob_lazy_surface_runway"
+            "mob_lazy_window_runway" "mob_lazy_window_tight_budget_fixture"
+            "arm64_m7_sdiv_msub_identity" "arm64_m7_srem_abs_lt_divisor"
+            "arm64_m7_srem_sign_matches_dividend" "arm64_m7_smulh_pow2_exact"
+            "arm64_m7_smulh_reconstruct"
+            "am_ev_pinch_scale_clamp_bounds" "am_ev_pinch_pan_clamp_bounds"
+            "compositor_identity_at_default" "compositor_monotone_in_scale"
+            "compositor_output_nonneg_admitted"
+            "hot_reload_diff_rollback_atomic" "hot_reload_diff_commit_atomic"
+            "amst_state_hash_deterministic" "hot_reload_diff_rollback_idempotent"
+            "offline_sync_dedup_preserves" "offline_sync_fresh_enqueue_appends"
+            "offline_sync_seq_monotone_post_enqueue"
+            "offline_sync_ack_prefix_idempotent" "offline_sync_ack_prefix_convergent"
+            "offline_sync_cursor_replay_converges" "offline_sync_ack_prefix_bounded"
+            "am_ev_pinch_pan_clamp_idempotent" "am_ev_pinch_scale_clamp_idempotent"
+            "amdp_patch_slot_updates_target_preserves_others" "amdp_empty_delta_exact_identity"
+            "amdp_code_offsets_monotone_and_nonoverlap" "amdp_code_stream_length_conservation"
+            "amdp_header_bounds_no_oob_no_u32_wrap" "amdp_delta_composition_equiv"
+            "amdp_disjoint_patches_commute"
+            "auto_migrate_lookup_permutation_invariant" "auto_migrate_surviving_field_reordered_preserved"
+            "auto_migrate_added_field_gets_default_no_side_effect"
+            "auto_migrate_removed_fields_dropped_and_cap_preserved"
+            "auto_migrate_preserved_plus_defaulted_eq_length"
+            "auto_migrate_identical_schema_hash_identity"
+            "auto_migrate_type_mismatch_falls_back_to_default"
+            "dev_tape_record_preserves_bounds" "dev_tape_record_rejects_overflow"
+            "dev_tape_turns_monotone_and_slices_disjoint" "dev_tape_replay_deterministic"
+            "dev_tape_replay_mid_trap_aborts_suffix" "dev_tape_atomic_rollback_on_trap"
+            "inc_unchanged_hashes_empty_dirty_set" "inc_multifile_unchanged_hashes_zero_dirty"
+            "inc_single_form_edit_dirty_set_exact" "inc_untouched_defs_preserve_pool_and_fn_indices"
+            "varlist_prefix_zero" "varlist_prefix_monotone" "varlist_prefix_strict_pos"
+            "varlist_set_height_delta_ge" "varlist_set_height_unchanged_lt"
+            "varlist_find_offset_bounds" "varlist_window_bounds"
+            "varlist_anchor_scroll_in_bounds" "varlist_anchor_scroll_exact_unclamped"
+            "flex_wrap_nowrap_single_line" "flex_wrap_partition_sum_conservation"
+            "flex_wrap_lines_nonempty_pos" "flex_wrap_item_nonoverlap_main"
+            "flex_wrap_lines_nonoverlap_cross" "flex_wrap_reverse_involution"
+            "flex_wrap_total_cross_exact" "flex_wrap_align_content_center_bounds"
+            "flex_wrap_align_content_stretch_conserves_free"
+            "rtl_mirror_x_involution" "rtl_mirror_preserves_bounds"
+            "rtl_mirror_reverses_nonoverlap" "rtl_mirror_center_fixed_point"
+            "rtl_mirror_preserves_gap" "rtl_insets_logical_involution"
+            "rtl_insets_sum_conserved" "rtl_mirror_list_length_preserved"
+            "ambs_continues_biconditional" "ambs_final_chunk_clears_continues"
+            "ambs_full_reset_chunk0_only" "ambs_seq_monotone_advances_by_one"
+            "ambs_complete_iff_all_chunks_received" "ambs_abort_sticky"
+            "ambs_split_conserves_bytes" "aot_line_map_sorted_lookup_bounds"
+            "varlist_window_overscan_bounded" "flex_justify_remainder_exact" "flex_wrap_clamped_line_fits"
+            "flex_justify_closed_form")
+      (read-file "lib/touch/verify_touch_theorems.lean"))))
+
+;; Stop before spawning subprocesses when a required gate dependency is absent.
+(def- missing-tool ((paths (list str))) -> str !fs-ro
+  (cond
+    ((null paths) "")
+    ((sh/exec-p (car paths)) (missing-tool (cdr paths)))
+    (t (car paths))))
+
+;; Confirm that both the runtime fixtures and the native mutation gate are exercised. Exit status 77 (not 1, which a
+;; failed check also produces) means everything ran except the optional Lean audit, so a runner can tell the two apart;
+;; with `--require-lean` a missing lean fails closed with status 1 instead.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (runtime-checks)
+  (window-ast-check)
+  (layout-v2-ast-check)
+  (audit-regressions)
+  (let ((require-lean (not (null (member "--require-lean" (cdr (sys-argv))))))
+        (missing (missing-tool (list "build/alien" "build/alien-compiler" "build/alien-verify" "build/alien-run"
+                                    "/usr/bin/env" "/bin/sh" "/usr/bin/mktemp" "/bin/chmod" "/bin/rm"))))
+    (if (equal missing "")
+      (progn
+        (sh/with-temp-dir "alien-touch-wave1c" mutation-check)
+        (let ((lean (sh/find-lean)))
+          (cond
+            ((stringp lean)
+             (progn
+               (lean-check lean)
+               (print "[PASS] Wave 1C protocol, layout AST, native mutation and Lean proof gate audit")
+               0))
+            (require-lean
+             (progn
+               (print "[FAIL] Wave 1C Lean theorem audit: lean not found (--require-lean)")
+               1))
+            (t
+             (progn
+               (print "[SKIP] Wave 1C Lean theorem audit: lean not found")
+               77)))))
+      (progn
+        (print (cat "[SKIP] Wave 1C native mutation: " missing " not found"))
+        1))))

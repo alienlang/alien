@@ -1,0 +1,257 @@
+;;; tests/ml/m10_cuda_sampling_test.aln -- Live-GPU test of ml.cuda_sampling (on-GPU sampling engine)
+;;;
+;;; Compile and run on a CUDA host:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_cuda_sampling_test.aln --out-elf /tmp/m10 && \
+;;;   /tmp/m10 --call main -- [--require-gpu] [--rt <alien-ml-rt path>]
+;;; Checks argmax (f32 + bf16), top-k / top-p sampling (kept set, ranked probabilities, VRAM step counter),
+;;; repetition / presence / frequency penalties against host f64 math, fused dual-projection SwiGLU forward and
+;;; backward, and a captured CUDA Graph decode step (penalty + sampling) replaying with fresh randomness.
+;;; Without a GPU it prints a skip notice unless --require-gpu (or ALIEN_ML_REQUIRE_GPU=1) is given.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_sampling :as cs)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
+
+;; Unwraps an (ok . v) result or raises a labelled failure.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Raises unless the condition holds; prints a PASS line otherwise.
+(def check! (name ok) !io
+  (if ok
+    (print (cat "[PASS] " name))
+    (error (cat "FAILED [" name "]"))))
+
+;; Writes the f64 list xs into the mutable f32-vec v starting at index i.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Converts an f64 list to an f32-vec.
+(def f32v ((xs (list f64))) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0))) (fill-f32 xs v 0)))
+
+;; Writes the i64 list xs into the mutable i32-vec v starting at index i.
+(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Converts an i64 list to an i32-vec.
+(def i32v ((xs (list i64))) -> i32-vec
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0))) (fill-i32 xs v 0)))
+
+;; Deterministic pseudo-random logits in [-4, 4) for row b, columns i..n-1 (prepends onto acc, reversed).
+(def gen-row (b i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (gen-row b (fx+ i 1) n
+             (cons (f64- (f64* 8.0 (f64/ (f64 (fxmod (fx+ (fx* i 7919) (fx* b 104729)) 1000)) 1000.0)) 4.0) acc))))
+
+;; Replaces element k of list xs with v.
+(def set-nth (xs k v)
+  (if (fx= k 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- k 1) v))))
+
+;; Returns t when token tok is among the first n entries of the i32-vec ids starting at offset off.
+(def in-ids (ids off n tok)
+  (cond ((fx<= n 0) nil)
+        ((fx= (i32-vec-ref ids off) tok) t)
+        (t (in-ids ids (fx+ off 1) (fx- n 1) tok))))
+
+;; Integers lo..hi-1 as a list.
+(def range (lo hi)
+  (range-acc lo (fx- hi 1) nil))
+
+;; Accumulates i..lo downward into acc (tail recursive helper of range).
+(def range-acc (lo i acc)
+  (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
+
+;; Applies f to every element of xs (list map; `map` builds hash maps in Alien).
+(def lmap (f xs)
+  (reverse (lmap-acc f xs nil)))
+
+;; Accumulates (f x) for x in xs onto acc in reverse order.
+(def lmap-acc (f xs acc)
+  (if (null xs) acc (lmap-acc f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Absolute value of an f64.
+(def absd (x) (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Host reference silu(g) in f64.
+(def silu (g) (f64/ g (f64+ 1.0 (mp/exp (f64- 0.0 g)))))
+
+;; Max |a_i - b_i| between an f32-vec and an f64 list.
+(def max-diff (v xs i acc)
+  (if (null xs) acc
+    (let ((d (absd (f64- (f32-vec-ref v i) (car xs)))))
+      (max-diff v (cdr xs) (fx+ i 1) (if (f64> d acc) d acc)))))
+
+;; Argmax on f32 and bf16 copies of two rows with planted maxima (777, 3).
+(def test-argmax! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((v 1000)
+         (r0 (set-nth (gen-row 0 0 v nil) 777 50.0))
+         (r1 (set-nth (gen-row 1 0 v nil) 3 50.0))
+         (x (must "up" (rt/rt-upload-f32 sess (f32v (append r0 r1)))))
+         (xb (must "upb" (rt/rt-upload-bf16 sess (f32v (append r0 r1)))))
+         (out (must "out" (cg/cg-alloc! sess "i32" 2))))
+    (must "argmax" (cs/cs-argmax! sess x out 2 v))
+    (let ((o (must "dl" (rt/rt-download-i32 sess out))))
+      (check! "argmax f32 planted maxima" (and (fx= (i32-vec-ref o 0) 777) (fx= (i32-vec-ref o 1) 3))))
+    (must "argmaxb" (cs/cs-argmax! sess xb out 2 v))
+    (let ((o (must "dlb" (rt/rt-download-i32 sess out))))
+      (check! "argmax bf16 planted maxima" (and (fx= (i32-vec-ref o 0) 777) (fx= (i32-vec-ref o 1) 3))))))
+
+;; Top-k sampling: tokens inside the ranked top-k ids, ids[0] = argmax, probabilities sum to 1, step advanced.
+(def test-topk! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((v 1000) (k 5)
+         (r0 (set-nth (gen-row 0 0 v nil) 777 50.0))
+         (r1 (set-nth (gen-row 1 0 v nil) 3 50.0))
+         (x (must "up" (rt/rt-upload-f32 sess (f32v (append r0 r1)))))
+         (out (must "out" (cg/cg-alloc! sess "i32" 2)))
+         (pr (must "pr" (cg/cg-alloc! sess "f32" (fx* 2 k))))
+         (ids (must "ids" (cg/cg-alloc! sess "i32" (fx* 2 k))))
+         (step (must "step" (cs/cs-new-step! sess 0))))
+    (must "topk" (cs/cs-topk-topp-probs! sess x out step 2 v k 1.0 30.0 1234 t pr ids))
+    (let* ((o (must "dlo" (rt/rt-download-i32 sess out)))
+           (iv (must "dli" (rt/rt-download-i32 sess ids)))
+           (pv (must "dlp" (rt/rt-download-f32 sess pr)))
+           (psum (f64+ (f64+ (f64+ (f32-vec-ref pv 0) (f32-vec-ref pv 1)) (f64+ (f32-vec-ref pv 2) (f32-vec-ref pv 3)))
+                       (f32-vec-ref pv 4))))
+      (check! "top-k ranked ids start at the argmax" (and (fx= (i32-vec-ref iv 0) 777) (fx= (i32-vec-ref iv k) 3)))
+      (check! "top-k tokens inside the kept set" (and (in-ids iv 0 k (i32-vec-ref o 0)) (in-ids iv k k (i32-vec-ref o 1))))
+      (check! "top-k probabilities renormalised" (f64< (absd (f64- psum 1.0)) 0.00001))
+      (check! "VRAM step counter advanced" (fx= (must "rs" (cs/cs-read-step! sess step)) 1)))))
+
+;; Penalties on 16 logits from history (3, 3, 5, -1, 99): rep 2.0, presence 0.5, frequency 0.25.
+(def test-penalty! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((xs (list -2.0 -1.5 -1.0 -0.5 0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 4.5 5.0 5.5))
+         (x (must "up" (rt/rt-upload-f32 sess (f32v xs))))
+         (h (must "uph" (rt/rt-upload-i32 sess (i32v (list 3 3 5 -1 99))))))
+    (must "pen" (cs/cs-rep-penalty! sess x h 1 16 5 2.0 0.5 0.25))
+    (let* ((got (must "dl" (rt/rt-download-f32 sess x)))
+           ;; token 3: -0.5 * 2 - 0.25 * 2 - 0.5 = -2.0 ; token 5: 0.5 / 2 - 0.25 - 0.5 = -0.5
+           (want (set-nth (set-nth xs 3 -2.0) 5 -0.5)))
+      (check! "repetition / presence / frequency penalty exact" (f64< (max-diff got want 0 0.0) 0.000001)))))
+
+;; Fused SwiGLU fwd + bwd on [2, 2H] with H = 8 (vector path) against host f64 math.
+(def test-swiglu! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((hh 8) (m 2)
+         (gu (gen-row 3 0 (fx* m (fx* 2 hh)) nil))
+         (dout (gen-row 4 0 (fx* m hh) nil))
+         (hg (must "upg" (rt/rt-upload-f32 sess (f32v gu))))
+         (hd (must "upd" (rt/rt-upload-f32 sess (f32v dout))))
+         (ho (must "o" (cg/cg-alloc! sess "f32" (fx* m hh))))
+         (hdg (must "dg" (cg/cg-alloc! sess "f32" (fx* m (fx* 2 hh))))))
+    (must "fwd" (cs/cs-swiglu-fwd! sess hg ho m hh 0))
+    (must "bwd" (cs/cs-swiglu-bwd! sess hg hd hdg m hh 0))
+    (let* ((o (must "dlo" (rt/rt-download-f32 sess ho)))
+           (dg (must "dldg" (rt/rt-download-f32 sess hdg)))
+           (want-o (lmap (lambda (j)
+                          (let* ((r (fx/ j hh)) (c (fxmod j hh))
+                                 (g (nth (fx+ (fx* r (fx* 2 hh)) c) gu))
+                                 (u (nth (fx+ (fx* r (fx* 2 hh)) (fx+ hh c)) gu)))
+                            (f64* (silu g) u)))
+                        (range 0 (fx* m hh))))
+           (want-dg (lmap (lambda (j)
+                           (let* ((r (fx/ j (fx* 2 hh))) (c (fxmod j (fx* 2 hh))) (cc (fxmod c hh))
+                                  (g (nth (fx+ (fx* r (fx* 2 hh)) cc) gu))
+                                  (u (nth (fx+ (fx* r (fx* 2 hh)) (fx+ hh cc)) gu))
+                                  (d (nth (fx+ (fx* r hh) cc) dout))
+                                  (sg (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 g))))))
+                             (if (fx< c hh)
+                               (f64* (f64* d u) (f64* sg (f64+ 1.0 (f64* g (f64- 1.0 sg)))))
+                               (f64* d (silu g)))))
+                         (range 0 (fx* m (fx* 2 hh))))))
+      (check! "fused SwiGLU forward vs host f64" (f64< (max-diff o want-o 0 0.0) 0.00001))
+      (check! "fused SwiGLU backward vs host f64" (f64< (max-diff dg want-dg 0 0.0) 0.00001)))))
+
+;; General kernel (top-k 300 + top-p 0.9) on a planted-max row and a fully masked (-inf) row: the masked
+;; row must return index 0 (argmax rule), the other a valid id; then the same through plain multinomial.
+(def test-general-degenerate! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((v 1000)
+         (ninf (num/f64-ninf))
+         (r0 (set-nth (gen-row 7 0 v nil) 10 50.0))
+         (r1 (lmap (lambda (_i) ninf) (range 0 v)))
+         (x (must "up" (rt/rt-upload-f32 sess (f32v (append r0 r1)))))
+         (out (must "out" (cg/cg-alloc! sess "i32" 2)))
+         (step (must "step" (cs/cs-new-step! sess 0))))
+    (must "gen" (cs/cs-topk-topp! sess x out step 2 v 300 0.9 1.0 -11 t))
+    (let ((o (must "dl" (rt/rt-download-i32 sess out))))
+      (check! "general kernel: planted max sampled, masked row -> argmax 0"
+              (and (fx= (i32-vec-ref o 0) 10) (fx= (i32-vec-ref o 1) 0))))
+    (must "plain" (cs/cs-topk-topp! sess x out step 2 v 0 1.0 1.0 5 t))
+    (let ((o (must "dl2" (rt/rt-download-i32 sess out))))
+      (check! "plain multinomial: masked row -> argmax 0" (and (fx= (i32-vec-ref o 0) 10) (fx= (i32-vec-ref o 1) 0))))
+    (check! "step advanced once per call" (fx= (must "rs" (cs/cs-read-step! sess step)) 2))))
+
+;; Replays a captured graph n times and returns the list of per-replay token pairs.
+(def replay-tokens (sess gid out n acc) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (progn
+      (must "run" (cg/cg-run! sess gid t 1))
+      (let ((o (must "dl" (rt/rt-download-i32 sess out))))
+        (replay-tokens sess gid out (fx- n 1) (cons (list (i32-vec-ref o 0) (i32-vec-ref o 1)) acc))))))
+
+;; Counts distinct elements of a list (by equal).
+(def count-distinct (xs seen)
+  (cond ((null xs) (length seen))
+        ((member (car xs) seen) (count-distinct (cdr xs) seen))
+        (t (count-distinct (cdr xs) (cons (car xs) seen)))))
+
+;; Captures penalty + top-p sampling in one CUDA Graph; replays must advance the step and vary the draws.
+(def test-graph-decode! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((v 1000)
+         (rows (append (gen-row 5 0 v nil) (gen-row 6 0 v nil)))
+         (x (must "up" (rt/rt-upload-f32 sess (f32v rows))))
+         (h (must "uph" (rt/rt-upload-i32 sess (i32v (list 1 2 3 4 5 6 7 8)))))
+         (out (must "out" (cg/cg-alloc! sess "i32" 2)))
+         (step (must "step" (cs/cs-new-step! sess 100))))
+    ;; eager warm-up sizes the sampling workspace before capture
+    (must "w1" (cs/cs-rep-penalty! sess x h 2 v 4 1.1 0.0 0.0))
+    (must "w2" (cs/cs-topk-topp! sess x out step 2 v 0 0.9 1.0 7 t))
+    (must "cgb" (cg/cg-begin! sess))
+    (must "c1" (cs/cs-rep-penalty! sess x h 2 v 4 1.1 0.0 0.0))
+    (must "c2" (cs/cs-topk-topp! sess x out step 2 v 0 0.9 1.0 7 t))
+    (let* ((gid (must "cge" (cg/cg-end! sess)))
+           (toks (replay-tokens sess gid out 8 nil))
+           (st (must "rs" (cs/cs-read-step! sess step))))
+      (check! "CUDA Graph decode replays advance the VRAM step" (fx= st 109))
+      (check! "CUDA Graph decode replays draw fresh tokens" (fx>= (count-distinct toks nil) 2))
+      (must "cgf" (cg/cg-free! sess gid)))))
+
+;; Resolves the alien-ml-rt binary from --rt <path>, ALIEN_ML_RT, or build/alien-ml-rt.
+(def rt-bin-path () (!io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (tail (member "--rt" args))
+         (env-v (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (not (null tail)) (not (null (cdr tail)))) (car (cdr tail)))
+          ((and (stringp env-v) (fx> (len env-v) 0)) env-v)
+          (t "build/alien-ml-rt"))))
+
+;; Runs every check on a live CUDA session; prints M10_ALL_TESTS_PASSED.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (env-v (sh/getenv "ALIEN_ML_REQUIRE_GPU"))
+         (require-gpu (or (not (null (member "--require-gpu" args))) (and (stringp env-v) (equal env-v "1"))))
+         (r (rt/rt-start-device (rt-bin-path) "cuda" 0)))
+    (if (eq (car r) 'err)
+      (if require-gpu
+        (error (cat "M10 FAILED (--require-gpu, no CUDA session): " (str (cdr r))))
+        (progn (print "[SKIP] m10 cuda_sampling: no CUDA device / runtime") 0))
+      (let* ((sess (cdr r))
+             (res (xa-try (lambda ()
+                            (test-argmax! sess)
+                            (test-topk! sess)
+                            (test-penalty! sess)
+                            (test-swiglu! sess)
+                            (test-general-degenerate! sess)
+                            (test-graph-decode! sess)
+                            0))))
+        (rt/rt-stop sess)
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          (progn (print "M10_ALL_TESTS_PASSED") 0)
+          (error (cat "M10 FAILED: " (format-sexp res))))))))

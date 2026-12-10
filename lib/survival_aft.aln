@@ -1,0 +1,378 @@
+;;; Right-censored Weibull, log-normal, and log-logistic accelerated failure time models.
+(module survival_aft
+  (import result :as r)
+  (import survival_core :as c)
+  (import stats_num :as n)
+  (import stats_dist :as d)
+  (import ml.math_pure :as m)
+  (import ml.num :as ieee)
+  (export AftFit surv-aft-weibull surv-aft-lognormal surv-aft-loglogistic surv-aft-evaluate
+    surv-aft-summary surv-aft-median surv-aft-survival surv-aft-newton)
+
+  ;; Stores original-scale coefficients [intercept, slopes..., log(sigma)] and standard errors.
+  (struct AftFit (family sym) (beta f64-vec) (se f64-vec) (likelihood f64-vec))
+
+  ;; Identifies which standardized log-time distribution to evaluate.
+  (def- family? ((x sym)) -> bool (or (eq x 'weibull) (eq x 'lognormal) (eq x 'loglogistic)))
+
+  ;; Evaluates the upper-tail Mills correction by a convergent continued fraction.
+  (def- mills ((z f64) (k i64) (a f64)) -> f64
+    (if (fx= k 0) a (mills z (fx- k 1) (f64/ (f64 k) (f64+ z a)))))
+
+  ;; Writes one observation's derivative weights [um, ul, mm, ml, ll] and log-likelihood term to scratch lanes
+  ;; k..k+5 from its log-time term (f, u, h) at standardized residual z; ly is its log time plus log(sigma).
+  (def- put-terms ((s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64) (f f64) (u f64) (h f64)) -> !f64-vec
+    (let* ((a (f64+ u (f64* h z))) (ni (f64- 0.0 inv)) (nz (f64- 0.0 z))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set s k (f64* ni u)) (fx+ k 1) (f64- (f64* nz u) de)))
+           ((s2 !f64-vec) (f64-vec-set (f64-vec-set s1 (fx+ k 2) (f64* ni (f64* h inv))) (fx+ k 3) (f64* ni a))))
+      (f64-vec-set (f64-vec-set s2 (fx+ k 4) (f64* nz a)) (fx+ k 5) (f64- f (f64* de ly)))))
+
+  ;; Writes the weights of a censored log-normal observation from its log survivor and z derivatives, without
+  ;; cancellation in the far right tail.
+  (def- normal-upper ((s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64)) -> !f64-vec
+    (if (ieee/f64-ge z 8.0)
+      (let* ((tail (mills z 32 0.0)) (h (f64+ z tail)))
+        (put-terms s k z de inv ly (f64- (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (m/log h))
+                   (f64- 0.0 h) (f64* (f64- 0.0 h) tail)))
+      (let* ((ls (if (f64< z 0.0) (c/log1p (f64- 0.0 (d/normal-tail (f64- 0.0 z)))) (m/log (d/normal-tail z))))
+             (h (m/exp (f64- (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) ls))))
+        (put-terms s k z de inv ly ls (f64- 0.0 h) (f64* h (f64- z h))))))
+
+  ;; Writes one observation's weights from its log likelihood (without the event Jacobian), score and curvature
+  ;; in standardized log time, through scratch lanes so that no term is boxed.
+  (def- term-weights ((kind sym) (s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64)) -> !f64-vec
+    (cond
+      ((eq kind 'weibull) (let ((w (m/exp z))) (put-terms s k z de inv ly (f64- (f64* de z) w) (f64- de w) (f64- 0.0 w))))
+      ((eq kind 'loglogistic)
+       (let* ((a (m/sigmoid z)) (b (m/sigmoid (f64- 0.0 z))))
+         (put-terms s k z de inv ly (f64- (f64* (f64- 0.0 de) (c/softplus (f64- 0.0 z))) (c/softplus z))
+                    (f64- (f64* de b) a) (f64* (f64- -1.0 de) (f64* a b)))))
+      ((f64= de 1.0) (put-terms s k z de inv ly (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (f64- 0.0 z) -1.0))
+      (t (normal-upper s k z de inv ly))))
+
+  ;; Converts positive time into the native model's log-time response once per fit.
+  (def- log-times ((ts f64-vec) (out !f64-vec) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) out (log-times ts (f64-vec-set out i (m/log (f64-vec-ref ts i))) (fx+ i 1) size)))
+
+  ;; Computes the location predictor with coefficient zero reserved for the intercept.
+  (def- location ((x f64-vec) (b f64-vec) (off i64) (i i64) (p i64) (sum f64)) -> f64
+    (if (fx= i p) sum
+      (location x b off (fx+ i 1) p (f64+ sum (f64* (f64-vec-ref x (fx+ off i)) (f64-vec-ref b (fx+ i 1)))))))
+
+  ;; Location design lane j of the row at `off`: the intercept lane 0 is the literal one.
+  (defmacro aft-lane (x off j) `(if (fx= ,j 0) 1.0 (f64-vec-ref ,x (fx+ ,off (fx- ,j 1)))))
+
+  ;; Adds the score lanes um x_i (lane 1 + i) and the location information mm (x_i x_j), j <= i < q - 1, of one
+  ;; observation in one flat sweep over the row-major lower triangle. Row i > 0 starts with its score lane and
+  ;; its intercept column (design lane one), so the inner steps j >= 1 read the design row directly.
+  (def- loc-info ((out !f64-vec) (x f64-vec) (off i64) (q i64) (i i64) (j i64) (xi f64) (um f64) (mm f64)) -> !f64-vec
+    (cond
+      ((fx<= j i)
+       (let ((idx (fx+ (fx+ q 1) (fx+ (fx* i q) j))))
+         (loc-info (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* mm (f64* xi (f64-vec-ref x (fx+ off (fx- j 1)))))))
+                   x off q i (fx+ j 1) xi um mm)))
+      ((fx>= (fx+ i 1) (fx- q 1)) out)
+      (t (let* ((i1 (fx+ i 1)) (x1 (f64-vec-ref x (fx+ off i))) (k (fx+ i1 1)) (c0 (fx+ (fx+ q 1) (fx* i1 q)))
+                ((a !f64-vec) (f64-vec-set out k (f64+ (f64-vec-ref out k) (f64* um x1)))))
+           (loc-info (f64-vec-set a c0 (f64+ (f64-vec-ref a c0) (f64* mm (f64* x1 1.0)))) x off q i1 1 x1 um mm)))))
+
+  ;; Adds the scale row ml (1 x_j), j < last, of one observation's information at lanes base + j.
+  (def- scale-info ((out !f64-vec) (x f64-vec) (off i64) (base i64) (j i64) (last i64) (ml f64)) -> !f64-vec
+    (if (fx>= j last) out
+      (let ((idx (fx+ base j)))
+        (scale-info (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* ml (f64* 1.0 (aft-lane x off j)))))
+                    x off base (fx+ j 1) last ml))))
+
+  ;; Adds one observation's score and lower-triangular information. Only the final scale lane, whose design
+  ;; lane is the literal one, needs special handling: its row uses ml and its diagonal adds ll.
+  (def- derivatives ((out !f64-vec) (x f64-vec) (off i64) (q i64) (um f64) (ul f64) (mm f64) (ml f64) (ll f64)) -> !f64-vec
+    (let* ((last (fx- q 1)) (base (fx+ (fx+ q 1) (fx* last q)))
+           (q1 (fx+ q 1))
+           ((a0 !f64-vec) (f64-vec-set out 1 (f64+ (f64-vec-ref out 1) (f64* um 1.0))))
+           ((a !f64-vec) (loc-info (f64-vec-set a0 q1 (f64+ (f64-vec-ref a0 q1) (f64* mm (f64* 1.0 1.0)))) x off q 0 1 1.0 um mm))
+           ((c !f64-vec) (scale-info (f64-vec-set a q (f64+ (f64-vec-ref a q) ul)) x off base 0 last ml))
+           (dg (fx+ base last)))
+      (f64-vec-set c dg (f64+ (f64-vec-ref c dg) ll))))
+
+  ;; Adds the four terms a, b, c and d in turn to lane k of v.
+  (defmacro lane4 (v k a b c d)
+    `(let ((k# ,k)) (f64-vec-set ,v k# (f64+ (f64+ (f64+ (f64+ (f64-vec-ref ,v k#) ,a) ,b) ,c) ,d))))
+
+  ;; Weight c (0 um, 1 ul, 2 mm, 3 ml, 4 ll, 5 log-likelihood term) of group observation s in scratch lanes w.
+  (defmacro wt (w s c) `(f64-vec-ref ,w (fx+ (fx* 6 ,s) ,c)))
+
+  ;; Lanes k.. of one location information row of four observations: lane k + t gains m_s (a_s x_s(t)) for
+  ;; s = 1..4 in turn (a_s the row's covariate), while xo walks observation 1's design row to xe.
+  (def- loc-row4 ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (d3 i64) (d4 i64) (xo i64) (xe i64)
+                  (a1 f64) (a2 f64) (a3 f64) (a4 f64) (m1 f64) (m2 f64) (m3 f64) (m4 f64)) -> !f64-vec
+    (let ((s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* m1 (f64* a1 (f64-vec-ref x xo))))
+                               (f64* m2 (f64* a2 (f64-vec-ref x (fx+ xo d2)))))
+                         (f64* m3 (f64* a3 (f64-vec-ref x (fx+ xo d3)))))
+                   (f64* m4 (f64* a4 (f64-vec-ref x (fx+ xo d4)))))))
+      (if (fx< xo xe) (loc-row4 x (f64-vec-set v k s) (fx+ k 1) d2 d3 d4 (fx+ xo 1) xe a1 a2 a3 a4 m1 m2 m3 m4)
+        (f64-vec-set v k s))))
+
+  ;; Location rows i.. (1 <= i < q - 1, covariate x(i - 1)) of four consecutive observations whose design rows
+  ;; start at o1 with stride p: score lane 1 + i, the intercept column, column i of the scale row and the
+  ;; covariate columns, with each observation's weights read from the scratch lanes w.
+  (def- loc-rows4 ((x f64-vec) (w &f64-vec) (v !f64-vec) (q i64) (i i64) (o1 i64) (p i64)) -> !f64-vec
+    (let* ((xo (fx+ o1 (fx- i 1))) (a1 (f64-vec-ref x xo)) (a2 (f64-vec-ref x (fx+ xo p)))
+           (a3 (f64-vec-ref x (fx+ xo (fx* 2 p)))) (a4 (f64-vec-ref x (fx+ xo (fx* 3 p))))
+           (m1 (wt w 0 2)) (m2 (wt w 1 2)) (m3 (wt w 2 2)) (m4 (wt w 3 2))
+           (ri (fx+ (fx+ q 1) (fx* i q))) (si (fx+ (fx+ (fx+ q 1) (fx* (fx- q 1) q)) i))
+           ((v1 !f64-vec) (lane4 v (fx+ i 1) (f64* (wt w 0 0) a1) (f64* (wt w 1 0) a2) (f64* (wt w 2 0) a3) (f64* (wt w 3 0) a4)))
+           ((v2 !f64-vec) (lane4 v1 ri (f64* m1 (f64* a1 1.0)) (f64* m2 (f64* a2 1.0)) (f64* m3 (f64* a3 1.0)) (f64* m4 (f64* a4 1.0))))
+           ((v3 !f64-vec) (lane4 v2 si (f64* (wt w 0 3) (f64* 1.0 a1)) (f64* (wt w 1 3) (f64* 1.0 a2))
+                                 (f64* (wt w 2 3) (f64* 1.0 a3)) (f64* (wt w 3 3) (f64* 1.0 a4))))
+           ((u !f64-vec) (loc-row4 x v3 (fx+ ri 1) p (fx* 2 p) (fx* 3 p) o1 xo a1 a2 a3 a4 m1 m2 m3 m4)))
+      (if (fx< (fx+ i 1) (fx- q 1)) (loc-rows4 x w u q (fx+ i 1) o1 p) u)))
+
+  ;; Adds four consecutive observations, starting at row i, whose weights are in the scratch lanes w: the lanes
+  ;; every observation reaches (log likelihood, intercept and log-scale scores, intercept information, the scale
+  ;; row's intercept column and its diagonal) and then the location rows, each lane taking them in turn.
+  (def- group4 ((x f64-vec) (w &f64-vec) (v !f64-vec) (p i64) (i i64)) -> !f64-vec
+    (let* ((q (fx+ p 2)) (q1 (fx+ q 1)) (base (fx+ q1 (fx* (fx- q 1) q)))
+           ((a !f64-vec) (lane4 v 0 (wt w 0 5) (wt w 1 5) (wt w 2 5) (wt w 3 5)))
+           ((b !f64-vec) (lane4 a 1 (f64* (wt w 0 0) 1.0) (f64* (wt w 1 0) 1.0) (f64* (wt w 2 0) 1.0) (f64* (wt w 3 0) 1.0)))
+           ((c !f64-vec) (lane4 b q1 (f64* (wt w 0 2) (f64* 1.0 1.0)) (f64* (wt w 1 2) (f64* 1.0 1.0))
+                                (f64* (wt w 2 2) (f64* 1.0 1.0)) (f64* (wt w 3 2) (f64* 1.0 1.0))))
+           ((d !f64-vec) (lane4 c q (wt w 0 1) (wt w 1 1) (wt w 2 1) (wt w 3 1)))
+           ((e !f64-vec) (lane4 d base (f64* (wt w 0 3) (f64* 1.0 1.0)) (f64* (wt w 1 3) (f64* 1.0 1.0))
+                                (f64* (wt w 2 3) (f64* 1.0 1.0)) (f64* (wt w 3 3) (f64* 1.0 1.0))))
+           ((g !f64-vec) (lane4 e (fx+ base (fx- q 1)) (wt w 0 4) (wt w 1 4) (wt w 2 4) (wt w 3 4))))
+      (if (fx= p 0) g (loc-rows4 x w g q 1 (fx* i p) p))))
+
+  ;; Standardized log-time residual of observation i.
+  (def- zval ((y f64-vec) (x f64-vec) (b f64-vec) (p i64) (inv f64) (i i64)) -> f64
+    (f64* (f64- (f64-vec-ref y i) (location x b (fx* i p) 0 p (f64-vec-ref b 0))) inv))
+
+  ;; The location predictors of four consecutive observations with design rows from o1 (stride p), each summed
+  ;; in location's order on its own chain so their latencies overlap, stored to scratch lanes 24..27.
+  (def- location4 ((x f64-vec) (b f64-vec) (s !f64-vec) (o1 i64) (j i64) (p i64) (s1 f64) (s2 f64) (s3 f64) (s4 f64)) -> !f64-vec
+    (if (fx>= j p) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s 24 s1) 25 s2) 26 s3) 27 s4)
+      (let ((bj (f64-vec-ref b (fx+ j 1))) (k (fx+ o1 j)))
+        (location4 x b s o1 (fx+ j 1) p (f64+ s1 (f64* (f64-vec-ref x k) bj)) (f64+ s2 (f64* (f64-vec-ref x (fx+ k p)) bj))
+                   (f64+ s3 (f64* (f64-vec-ref x (fx+ k (fx* 2 p))) bj)) (f64+ s4 (f64* (f64-vec-ref x (fx+ k (fx* 3 p))) bj))))))
+
+  ;; Adds observation i alone, as a NaN log likelihood when its residual is not finite (which ends the sweep).
+  (def- likelihood-one ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
+                        (logs f64) (inv f64) (w !f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((z (zval y x b p inv i)) (de (f64 (i64-vec-ref e i))))
+      (if (not (f64= (f64- z z) 0.0)) (f64-vec-set out 0 (f64/ 0.0 0.0))
+        (let* (((s !f64-vec) (term-weights kind w 0 z de inv (f64+ logs (f64-vec-ref y i))))
+               ((v !f64-vec) (f64-vec-set out 0 (f64+ (f64-vec-ref out 0) (wt s 0 5))))
+               ((u !f64-vec) (derivatives v x (fx* i p) (fx+ p 2) (wt s 0 0) (wt s 0 1) (wt s 0 2) (wt s 0 3) (wt s 0 4))))
+          (likelihood kind y e x b p (fx+ i 1) size logs inv s u)))))
+
+  ;; Accumulates exact censored likelihood and analytical derivatives on the log-scale parameterization, four
+  ;; observations per sweep when all their residuals are finite (each lane still takes them in row order).
+  (def- likelihood ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
+                    (logs f64) (inv f64) (w !f64-vec) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i size) out)
+      ((fx> (fx+ i 4) size) (likelihood-one kind y e x b p i size logs inv w out))
+      (t (let* ((b0 (f64-vec-ref b 0)) ((m !f64-vec) (location4 x b w (fx* i p) 0 p b0 b0 b0 b0))
+                (z1 (f64* (f64- (f64-vec-ref y i) (f64-vec-ref m 24)) inv))
+                (z2 (f64* (f64- (f64-vec-ref y (fx+ i 1)) (f64-vec-ref m 25)) inv))
+                (z3 (f64* (f64- (f64-vec-ref y (fx+ i 2)) (f64-vec-ref m 26)) inv))
+                (z4 (f64* (f64- (f64-vec-ref y (fx+ i 3)) (f64-vec-ref m 27)) inv)))
+           (if (not (f64= (f64+ (f64+ (f64- z1 z1) (f64- z2 z2)) (f64+ (f64- z3 z3) (f64- z4 z4))) 0.0))
+             (likelihood-one kind y e x b p i size logs inv m out)
+             (let* (((s1 !f64-vec) (term-weights kind m 0 z1 (f64 (i64-vec-ref e i)) inv (f64+ logs (f64-vec-ref y i))))
+                    ((s2 !f64-vec) (term-weights kind s1 6 z2 (f64 (i64-vec-ref e (fx+ i 1))) inv (f64+ logs (f64-vec-ref y (fx+ i 1)))))
+                    ((s3 !f64-vec) (term-weights kind s2 12 z3 (f64 (i64-vec-ref e (fx+ i 2))) inv (f64+ logs (f64-vec-ref y (fx+ i 2)))))
+                    ((s4 !f64-vec) (term-weights kind s3 18 z4 (f64 (i64-vec-ref e (fx+ i 3))) inv (f64+ logs (f64-vec-ref y (fx+ i 3)))))
+                    ((u !f64-vec) (group4 x s4 out p i)))
+               (likelihood kind y e x b p (fx+ i 4) size logs inv s4 u)))))))
+
+  ;; Computes [log likelihood, score..., negative Hessian row-major...] for a candidate fit.
+  (def- evaluate ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (size i64)) -> f64-vec
+    (let* ((q (fx+ p 2)) (ls (f64-vec-ref b (fx- q 1))) (inv (m/exp (f64- 0.0 ls)))
+           (lanes (fx+ 1 (fx+ q (fx* q q)))))
+      (if (not (and (n/finite? inv) (f64> inv 0.0))) (f64-vec-make lanes (f64/ 0.0 0.0))
+        (c/symmetric-info (likelihood kind y e x b p 0 size ls inv (f64-vec-make 28 0.0) (f64-vec-make lanes 0.0)) q))))
+
+  ;; Tests dimensions and capacities before log-time, normalized-design, or Hessian allocation.
+  (def- (valid-aft? a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> bool
+    (and (fixnump p) (fx>= p 0) (fx<= p 510) (c/fit-budget? (fx+ p 2) limits)
+         (c/valid-data? ts e 1 t limits) (c/valid-design? x (f64-vec-len ts) p limits)))
+
+  ;; Evaluates supplied original-scale parameters for finite differences or other solvers.
+  (def (surv-aft-evaluate a) ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (limits a)) -> (r/Result f64-vec str)
+    (let ((p (fx- (f64-vec-len b) 2)) (size (f64-vec-len ts)))
+      (if (and (family? kind) (valid-aft? ts e x p limits) (n/finite-vector? b))
+        (let ((v (evaluate kind (log-times ts (f64-vec-make size 0.0) 0 size) e x b p size)))
+          (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: AFT likelihood out of range")))
+        (r/Err "survival: invalid AFT input"))))
+
+  ;; Computes deterministic initial log-time moments, which are bounded for finite positive times.
+  (def- start-sum ((y f64-vec) (i i64) (size i64) (mean f64) (squares? bool) (acc f64)) -> f64
+    (if (fx= i size) acc
+      (let ((v (f64-vec-ref y i)))
+        (start-sum y (fx+ i 1) size mean squares? (f64+ acc (if squares? (n/square (f64- v mean)) v))))))
+
+  ;; Initializes the model at the empirical log-time mean and a strictly positive scale.
+  (def- start-params ((y f64-vec) (size i64) (q i64) (shift f64)) -> f64-vec
+    (let* ((n0 (f64 size)) (mu (f64/ (start-sum y 0 size 0.0 nil 0.0) n0))
+           (s (f64sqrt (f64/ (start-sum y 0 size mu t 0.0) n0)))
+           ((v !f64-vec) (f64-vec-set (f64-vec-make q 0.0) 0 (f64+ mu shift))))
+      (f64-vec-set v (fx- q 1) (m/log (n/max-f 0.25 s)))))
+
+  ;; Runs a reproducible number of full Newton updates on a well-scaled, packed design.
+  (def (surv-aft-newton a) ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p int) (sweeps int) (shift f64) (limits a)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump p) (fixnump sweeps) (fx>= sweeps 1) (fx<= sweeps (c/limits-iterations limits))
+                  (family? kind) (n/finite? shift) (valid-aft? ts e x p limits)))
+      (r/Err "survival: invalid fixed AFT inputs")
+      (let* ((size (f64-vec-len ts)) (y (log-times ts (f64-vec-make size 0.0) 0 size)))
+        (c/fixed-newton (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e x b p size))
+          (start-params y size (fx+ p 2) shift) sweeps limits))))
+
+  ;; Extracts observed information from the candidate's packed objective and derivatives.
+  (def- information ((v f64-vec) (out !f64-vec) (off i64) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) out
+      (information v (f64-vec-set out i (f64-vec-ref v (fx+ off i))) off (fx+ i 1) size)))
+
+  ;; Computes a row of the intercept covariance transformation without allocating a Jacobian.
+  (def- intercept-var-row ((cov f64-vec) (s f64-vec) (q i64) (off i64) (j i64) (end i64) (sum f64)) -> f64
+    (if (fx= j end) sum
+      (intercept-var-row cov s q off (fx+ j 1) end
+        (f64+ sum (f64* (f64- 0.0 (f64/ (f64-vec-ref s (fx- j 1)) (f64-vec-ref s (fx+ (fx- q 2) (fx- j 1)))))
+          (f64-vec-ref cov (fx+ off j)))))))
+
+  ;; Maps the standardized intercept variance (including cross terms) to zero original covariates.
+  (def- intercept-var ((cov f64-vec) (s f64-vec) (q i64) (i i64) (end i64) (sum f64)) -> f64
+    (if (fx= i end) sum
+      (let* ((off (fx* i q)) (row (intercept-var-row cov s q off 1 end (f64-vec-ref cov off)))
+             (a (if (fx= i 0) 1.0 (f64- 0.0 (f64/ (f64-vec-ref s (fx- i 1)) (f64-vec-ref s (fx+ (fx- q 2) (fx- i 1))))))))
+        (intercept-var cov s q (fx+ i 1) end (f64+ sum (f64* row a))))))
+
+  ;; Scales coefficients or uncertainty without changing the standardized fit.
+  (def- raw-columns ((b f64-vec) (s f64-vec) (cov f64-vec) (out !f64-vec) (q i64) (i i64)
+                      (uncertainty? bool) (intercept f64)) -> f64-vec
+    (cond
+      ((fx= i (fx- q 1))
+       (let ((last (if uncertainty? (f64sqrt (f64-vec-ref cov (fx+ (fx* i q) i))) (f64-vec-ref b i))))
+         (f64-vec-set (f64-vec-set out i last) 0 intercept)))
+      (t (let* ((sd (f64-vec-ref s (fx+ (fx- q 2) (fx- i 1))))
+                (u (f64/ (if uncertainty? (f64sqrt (f64-vec-ref cov (fx+ (fx* i q) i))) (f64-vec-ref b i)) sd))
+                (a (if uncertainty? intercept (f64- intercept (f64* u (f64-vec-ref s (fx- i 1)))))))
+           (raw-columns b s cov (f64-vec-set out i u) q (fx+ i 1) uncertainty? a)))))
+
+  ;; Checks that the packed standard errors are finite and positive.
+  (def- positive? ((v f64-vec) (i i64) (size i64)) -> bool
+    (or (fx= i size) (and (f64> (f64-vec-ref v i) 0.0) (positive? v (fx+ i 1) size))))
+
+  ;; Back-transforms parameters and inverse-information uncertainty, rejecting degenerate fits. The fit ran on
+  ;; log times minus center, so the intercept gains center and each event's log-time Jacobian loses it.
+  (def- finish ((kind sym) (params f64-vec) (deriv f64-vec) (stats f64-vec) (q i64) (initial f64-vec)
+                (center f64) (events f64)) -> (r/Result AftFit str)
+    (let* ((qq (fx* q q)) (info (information deriv (f64-vec-make qq 0.0) (fx+ q 1) 0 qq)))
+      (match (c/inverse-info info q initial 0.0)
+        ((r/Err e) (r/Err e))
+        ((r/Ok cov)
+         (let* ((b (raw-columns params stats cov (f64-vec-make q 0.0) q 1 nil (f64+ (f64-vec-ref params 0) center)))
+                (s0 (f64sqrt (intercept-var cov stats q 0 (fx- q 1) 0.0)))
+                (se (raw-columns params stats cov (f64-vec-make q 0.0) q 1 t s0))
+                (ll (f64-vec-make 1 (f64- (f64-vec-ref deriv 0) (f64* center events)))))
+           (if (params? b se ll)
+             (r/Ok (make-aftfit kind b se ll))
+             (r/Err "survival: unrepresentable AFT summary")))))))
+
+  ;; Shifts every log time by one exact center so residuals carry no rounding from a large |log t| / sigma.
+  (def- shift-times ((y f64-vec) (out !f64-vec) (center f64) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) out (shift-times y (f64-vec-set out i (f64- (f64-vec-ref y i) center)) center (fx+ i 1) size)))
+
+  ;; Counts failures for the Jacobian correction of the centered log-time likelihood.
+  (def- event-count ((e i64-vec) (i i64) (size i64) (acc i64)) -> i64
+    (if (fx= i size) acc (event-count e (fx+ i 1) size (fx+ acc (i64-vec-ref e i)))))
+
+  ;; Fits standardized covariates with safeguarded, sometimes diagonally damped, Newton steps on centered log times.
+  (def- (fit a) ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
+    (if (not (and (fixnump p) (valid-aft? ts e x p limits))) (r/Err "survival: invalid AFT inputs")
+      (let ((size (f64-vec-len ts)) (q (fx+ p 2)))
+        (match (c/standard-design x size p limits nil)
+          ((r/Err err) (r/Err err))
+          ((r/Ok z)
+           (let* ((raw (log-times ts (f64-vec-make size 0.0) 0 size))
+                  (center (f64/ (start-sum raw 0 size 0.0 nil 0.0) (f64 size)))
+                  (y (shift-times raw (f64-vec-make size 0.0) center 0 size)) (data (car z)))
+             (match (c/maximize (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e data b p size))
+                      (start-params y size q 0.0) limits t)
+               ((r/Err err) (r/Err err))
+               ((r/Ok opt) (finish kind (car (car opt)) (cdr (car opt)) (cdr z) q (cdr opt) center
+                             (f64 (event-count e 0 size 0)))))))))))
+
+  ;; Fits Weibull with log(scale) modeled by the linear predictor and shape = exp(-log(sigma)).
+  (def (surv-aft-weibull a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
+    (fit 'weibull ts e x p limits))
+
+  ;; Fits log-normal on log time with common log(sigma) and an intercept.
+  (def (surv-aft-lognormal a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
+    (fit 'lognormal ts e x p limits))
+
+  ;; Fits log-logistic on log time with common log(sigma) and an intercept.
+  (def (surv-aft-loglogistic a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
+    (fit 'loglogistic ts e x p limits))
+
+  ;; Checks the packed parameters, including a representable positive scale and inverse scale.
+  (def- params? ((b f64-vec) (se f64-vec) (ll f64-vec)) -> bool
+    (let ((q (f64-vec-len b)))
+      (and (fx>= q 2) (fx<= q 512) (fx= q (f64-vec-len se)) (fx= (f64-vec-len ll) 1)
+           (n/finite-vector? b) (n/finite-vector? se) (n/finite-vector? ll) (positive? se 0 q)
+           (let* ((v (f64-vec-ref b (fx- q 1))) (scale (m/exp v)) (inv (m/exp (f64- 0.0 v))))
+             (and (f64> scale 0.0) (n/finite? scale) (f64> inv 0.0) (n/finite? inv))))))
+
+  ;; Validates raw tag and field invariants, returning a typed AftFit or nil.
+  (def- (checked-fit a) ((v a)) -> (? AftFit)
+    (if (and (vecp v) (fx= (len v) 5) (equal (at v 0) '__struct_survival_aft/aftfit))
+      (let ((fam (at v 1)) (b (at v 2)) (se (at v 3)) (ll (at v 4)))
+        (if (and (symbolp fam) (family? fam) (f64-vecp b) (f64-vecp se) (f64-vecp ll)
+                 (params? b se ll))
+          (make-aftfit fam b se ll)
+          nil))
+      nil))
+
+  ;; Returns [coefficients, standard errors, log likelihood], all in original covariate units.
+  (def (surv-aft-summary a) ((v a)) -> (r/Result (vec f64-vec) str)
+    (let ((f (checked-fit v)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (r/Ok (vec (aftfit-beta f) (aftfit-se f) (aftfit-likelihood f))))))
+
+  ;; Returns the conditional median for one covariate row, or Err if unrepresentable.
+  (def (surv-aft-median a) ((fit0 a) (row f64-vec)) -> (r/Result f64 str)
+    (let ((f (checked-fit fit0)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (let* ((b (aftfit-beta f)) (p (fx- (f64-vec-len b) 2)))
+          (if (not (and (fx= (f64-vec-len row) p) (n/finite-vector? row))) (r/Err "survival: invalid prediction row")
+            (let* ((mu (location row b 0 0 p (f64-vec-ref b 0)))
+                   (offset (if (eq (aftfit-family f) 'weibull) (f64* -0.36651292058166432701 (m/exp (f64-vec-ref b (fx+ p 1)))) 0.0))
+                   (med (m/exp (f64+ mu offset))))
+              (if (and (f64> med 0.0) (n/finite? med)) (r/Ok med) (r/Err "survival: conditional median out of range"))))))))
+
+  ;; Validates query times: zero is meaningful for prediction but not for estimation.
+  (def- query-times? ((v f64-vec) (i i64) (size i64)) -> bool
+    (or (fx= i size) (let ((x (f64-vec-ref v i))) (and (n/finite? x) (ieee/f64-ge x 0.0) (query-times? v (fx+ i 1) size)))))
+
+  ;; Evaluates a conditional curve without requiring sorted query times.
+  (def- predict ((kind sym) (ts f64-vec) (i i64) (size i64) (mu f64) (inv f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i size) out
+      (let* ((time (f64-vec-ref ts i)) (z (if (f64= time 0.0) 0.0 (f64* (f64- (m/log time) mu) inv)))
+             (s (cond ((f64= time 0.0) 1.0) ((eq kind 'weibull) (m/exp (f64- 0.0 (m/exp z))))
+                      ((eq kind 'loglogistic) (m/sigmoid (f64- 0.0 z)))
+                      ((ieee/f64-ge z 38.5) 0.0) ((ieee/f64-le z -38.5) 1.0)
+                      ((ieee/f64-ge z 0.0) (d/normal-tail z))
+                      (t (f64- 1.0 (d/normal-tail (f64- 0.0 z)))))))
+        (predict kind ts (fx+ i 1) size mu inv (f64-vec-set out i s)))))
+
+  ;; Predicts conditional survival at caller-supplied times for one original-scale covariate row.
+  (def (surv-aft-survival a b) ((obj a) (row f64-vec) (ts f64-vec) (limits b)) -> (r/Result f64-vec str)
+    (let ((f (checked-fit obj)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (let* ((coef (aftfit-beta f)) (p (fx- (f64-vec-len coef) 2)) (size (f64-vec-len ts)) (cap (c/limits-cap limits)))
+          (if (not (and (fx> cap 0) (fx<= size cap) (fx= p (f64-vec-len row)) (n/finite-vector? row) (query-times? ts 0 size)))
+            (r/Err "survival: invalid prediction inputs")
+            (let ((mu (location row coef 0 0 p (f64-vec-ref coef 0))) (inv (m/exp (f64- 0.0 (f64-vec-ref coef (fx+ p 1))))))
+              (if (not (n/finite? mu)) (r/Err "survival: non-finite prediction location")
+                (let ((v (predict (aftfit-family f) ts 0 size mu inv (f64-vec-make size 0.0))))
+                  (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite survival prediction"))))))))))
+)

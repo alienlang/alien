@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A review fix: the same for a list literal with the `nil` element first; un-narrowed, the nullable union
+;; is not a pid at all.
+(def bad ((pi (pid i64)) (ps (pid str))) -> i64 !actors
+  (let ((v (list nil pi ps)))
+    (progn (send (cadr v) "x") 0)))
+
+(def main () 0)

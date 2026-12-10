@@ -1,0 +1,60 @@
+;; Keep all large worker results live to exercise GC rather than warm one-batch reuse.
+
+;; Build boxed worker arguments outside the timed section.
+(def- indexes ((n i64) (acc (list i64))) -> (vec i64)
+  (if (= n 0) (apply vec acc) (indexes (- n 1) (cons (- n 1) acc))))
+
+;; Retain each batch in an ordinary list so every payload remains reachable.
+(def- joins ((xs (vec i64)) (size i64) (runs i64) (out (list vec))) -> (list vec) !actors
+  (if (= runs 0) out
+    (joins xs size (- runs 1) (cons (pmap-vec (lambda ((i i64)) (u8-vec-make size i)) xs) out))))
+
+;; Sample the last lane in every retained leaf, outside the timed section.
+(def- sum-batch ((batch vec) (idx i64) (sum i64)) -> i64
+  (if (= idx (len batch)) sum
+    (let ((x (at batch idx)))
+      (sum-batch batch (+ idx 1) (+ sum (u8-vec-ref x (- (len x) 1)))))))
+
+;; Keep every batch live through the final join and read all of them after the clock stops.
+(def- sum-all ((batches (list vec)) (sum i64)) -> i64
+  (if (null batches) sum (sum-all (cdr batches) (sum-batch (car batches) 0 sum))))
+
+;; Generate distinct wire shared binaries to exercise hold-table scaling independently of the snapshot threshold.
+(def- receive-many (me (prefix str) (n i64) (out (list str))) -> (list str) !actors
+  (if (= n 0) out
+    (progn
+      (send me (cat prefix (bytes-u64 n)))
+      (receive-many me prefix (- n 1) (cons (recv) out)))))
+
+;; Read every surviving hold after collection.
+(def- sum-wire ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc
+    (sum-wire (cdr xs) (+ acc (bytes-u64-at (car xs) 8184)))))
+
+;; Build a compressible payload prefix of fixed size outside the timer.
+(def- double-text ((s str) (n i64)) -> str
+  (if (= n 0) s (double-text (cat s s) (- n 1))))
+
+;; Print elapsed nanoseconds, number of retained wire slabs and checked checksum; counts exclude GC pressure bytes.
+(def wire ((count i64)) -> (list i64) (!actors !io)
+  (let* ((me (self))
+         (prefix (sub (double-text "w" 13) 0 8184))
+         (start (sys-time-ns))
+         (xs (receive-many me prefix count nil))
+         (probe (u8-vec-ref (u8-vec-make 67108864 73) 67108863))
+         (elapsed (- (sys-time-ns) start))
+         (sum (sum-wire xs 0)))
+    (if (and (= probe 73) (= sum (/ (* count (+ count 1)) 2)))
+      (list elapsed count sum)
+      (error "retained wire binaries changed"))))
+
+;; Print elapsed nanoseconds, retained leaf count, and checked checksum.
+(def main ((size i64) (runs i64) (tasks i64)) -> (list i64) (!actors !io)
+  (let* ((xs (indexes tasks nil))
+         (start (sys-time-ns))
+         (out (joins xs size runs nil))
+         (elapsed (- (sys-time-ns) start))
+         (sum (sum-all out 0)))
+    (if (= sum (/ (* runs tasks (- tasks 1)) 2))
+      (list elapsed (* runs tasks) sum)
+      (error "retained worker results changed"))))

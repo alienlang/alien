@@ -1,0 +1,894 @@
+;;; lib/ml/dist_4gpu.aln -- Multi-GPU (4x A100) distributed helpers over alien-ml-rt NCCL
+;;;
+;;; Client side of ext/ml/rt_nccl_p2p.h:
+;;;   * RPC wrappers for DIST_SEND / DIST_RECV / DIST_SENDRECV (grouped, deadlock-free),
+;;;     DIST_ALLTOALL, DIST_SPLIT (2D sub-communicators) and DIST_PG_INFO.
+;;;   * Tensor-level P2P and grouped all-to-all on ml.dist DistGroups.
+;;;   * 2D TP x DP process-group mesh (NCCL split or TCP per-group bootstrap).
+;;;   * Hybrid TP x DP MLP training step (Megatron column/row TP inside a TP group,
+;;;     gradient all-reduce across the DP group, sharded AdamW).
+;;;   * 1F1B (PipeDream-flush) pipeline-parallel Mini-GPT training step with one
+;;;     stage per rank, P2P activations forward and activation gradients backward.
+
+(module ml.dist_4gpu
+  (import str :as s)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as ag)
+  (import ml.nn :as nn)
+  (import ml.optim :as opt)
+  (import ml.runtime :as rt)
+  (import ml.exec_rt :as ex)
+  (import ml.dist :as dist)
+  (export rt-dist-send rt-dist-recv rt-dist-sendrecv rt-dist-alltoall rt-dist-alltoall-into! rt-dist-split rt-dist-pg-info
+          rt-dist-comm-stream-init! rt-dist-alltoall-async! rt-dist-allreduce-async! rt-dist-comm-wait! rt-dist-comm-sync!
+          rt-dist-allreduce-multi rt-dist-fault! rt-dist-graph-enable! rt-dist-oneshot! rt-dist-twoshot! rt-dist-reducescatter-into
+          rt-cgraph-begin-group! rt-dist-graph-drain!
+          p2p-send! p2p-recv! p2p-sendrecv! all-to-all!
+          Mesh2D make-mesh2d mesh2d-p mesh2d-world mesh2d-tp mesh2d-dp
+          mesh2d-tp-size mesh2d-dp-size mesh2d-tp-rank mesh2d-dp-rank
+          mesh2d-layout mesh2d-init! mesh2d-init-tcp! mesh2d-destroy!
+          hybrid-mlp-shard! hybrid-mlp-step!
+          pp-stage-keys pp-stage-fwd pp-1f1b-schedule pp-schedule-comm-trace pp-1f1b-step!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wire RPC helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generates a positive per-RPC request id from the monotonic clock (as ml.runtime does).
+  (def- d4-req-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1-framed verb and returns (ok . payload) after checking the echoed request id.
+  (def- d4-rpc ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id-str (str (d4-req-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " id-str " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((resp (cdr rr))
+               (ok-pfx (cat "OK " id-str)))
+          (cond
+            ((equal resp ok-pfx) (cons 'ok ""))
+            ((s/starts-with resp (cat ok-pfx " ")) (cons 'ok (sub resp (fx+ (len ok-pfx) 1) (len resp))))
+            ((s/starts-with resp "ERR ") (cons 'err resp))
+            (t (cons 'err (cat "dist_4gpu rpc: unexpected response: " resp))))))))
+
+  ;; Sends a verb whose payload is one integer (handle or value).
+  (def- d4-rpc-i64 ((sess rt/RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (let ((v (s/parse-int-strict (s/trim (cdr r)))))
+          (if (null v)
+            (cons 'err (cat ctx ": expected integer, got '" (cdr r) "'"))
+            (cons 'ok v))))))
+
+  ;; Renders a dtype symbol or string as its wire name.
+  (def- dt-wire ((dt any)) -> str
+    (if (symbolp dt) (symbol-to-string dt) (str dt)))
+
+  ;; True iff s is a valid daemon tensor dtype token.
+  (def- valid-dt-p ((dt-s str)) -> bool
+    (or (equal dt-s "f32") (equal dt-s "f64") (equal dt-s "f16") (equal dt-s "bf16")
+        (equal dt-s "i32") (equal dt-s "u32") (equal dt-s "i64") (equal dt-s "u64")
+        (equal dt-s "bool") (equal dt-s "u8")))
+
+  ;; True iff every dimension in shape is non-negative.
+  (def- shape-nonneg-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((fx< (car xs) 0) nil)
+      (t (shape-nonneg-p (cdr xs)))))
+
+  ;; Product of a shape list (1 for scalars).
+  (def- prod-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod-list (cdr xs) (fx* acc (car xs)))))
+
+  ;; Looks up each key of ks in map m, preserving order.
+  (def- vals-by-keys ((m any) (ks (list str)) (acc (list any))) -> (list any)
+    (if (null ks) (reverse acc) (vals-by-keys m (cdr ks) (cons (map-get-or m (car ks) nil) acc))))
+
+  ;; Builds the list of lazy elementwise sums a[k] + b[k] for keys ks.
+  (def- sum-by-keys ((a any) (b any) (ks (list str)) (acc (list any))) -> (list any)
+    (if (null ks)
+      (reverse acc)
+      (sum-by-keys a b (cdr ks) (cons (ops/t-add (map-get-or a (car ks) nil) (map-get-or b (car ks) nil)) acc))))
+
+  ;; Parses whitespace-separated key=value tokens into a string map.
+  (def- parse-kv ((toks (list str)) (acc any)) -> any
+    (if (null toks)
+      acc
+      (let* ((tok (car toks))
+             (eq-i (s/index-of tok "=")))
+        (parse-kv (cdr toks)
+                  (if (fx< eq-i 0) acc (put acc (sub tok 0 eq-i) (sub tok (fx+ eq-i 1) (len tok))))))))
+
+  ;; Bind a validated wire dtype, or return the caller's invalid-dtype error.
+  (defmacro with-wire-dtype (binding dtype who body)
+    `(let ((,binding (dt-wire ,dtype)))
+       (if (not (valid-dt-p ,binding))
+         (cons 'err (cat ,(cat who ": invalid dtype: ") ,binding))
+         ,body)))
+
+  ;; Sends runtime handle in-h to peer over NCCL (grouped ncclSend).
+  (def rt-dist-send ((sess rt/RtSession) (pg-id i64) (seq i64) (peer i64) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess (cat "DIST_SEND " (str pg-id) " " (str seq) " " (str peer) " " (str in-h)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Receives numel elements of dtype from peer into a fresh runtime handle.
+  (def rt-dist-recv ((sess rt/RtSession) (pg-id i64) (seq i64) (peer i64) (dtype any) (numel i64)) -> (pair sym any) (!io !net !try)
+    (with-wire-dtype dt-s dtype "rt-dist-recv"
+      (d4-rpc-i64 sess (cat "DIST_RECV " (str pg-id) " " (str seq) " " (str peer) " "
+                            dt-s " " (str numel))
+                  "rt-dist-recv")))
+
+  ;; Grouped send to send-peer and receive from recv-peer (-1 disables a side); returns recv handle or 0.
+  (def rt-dist-sendrecv ((sess rt/RtSession) (pg-id i64) (seq i64) (send-peer i64) (in-h i64)
+                         (recv-peer i64) (dtype any) (numel i64)) -> (pair sym any) (!io !net !try)
+    (with-wire-dtype dt-s dtype "rt-dist-sendrecv"
+      (d4-rpc-i64 sess (cat "DIST_SENDRECV " (str pg-id) " " (str seq) " " (str send-peer) " "
+                            (str in-h) " " (str recv-peer) " " dt-s " " (str numel))
+                  "rt-dist-sendrecv")))
+
+  ;; Grouped all-to-all of in-h (numel divisible by world size); returns the output handle.
+  (def rt-dist-alltoall ((sess rt/RtSession) (pg-id i64) (seq i64) (in-h i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc-i64 sess (cat "DIST_ALLTOALL " (str pg-id) " " (str seq) " " (str in-h)) "rt-dist-alltoall"))
+
+  ;; Grouped all-to-all into a caller-owned distinct buffer for CUDA Graph consumers.
+  (def rt-dist-alltoall-into! ((sess rt/RtSession) (pg-id i64) (seq i64) (in-h i64) (dst-h i64))
+    -> (pair sym any) (!io !net !try)
+    (d4-rpc-i64 sess (cat "DIST_ALLTOALL " (str pg-id) " " (str seq) " " (str in-h) " " (str dst-h))
+                "rt-dist-alltoall-into!"))
+
+  ;; Initializes the dedicated high-priority NCCL comm stream and BF16 cast module on pg-id.
+  (def rt-dist-comm-stream-init! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_STREAM_INIT " (str pg-id))))
+
+  ;; Non-blocking grouped AllToAll on pg-id's dedicated comm stream with optional bf16 wire compression.
+  (def rt-dist-alltoall-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
+                                (wire-prec str) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (let ((wp (if (equal wire-prec "") "f32" wire-prec)))
+      (d4-rpc sess (cat "DIST_ALLTOALL_ASYNC " (str pg-id) " " (str in-h) " " (str out-h)
+                        " " wp " " (str ev-slot)))))
+
+  ;; Non-blocking AllReduce on pg-id's dedicated comm stream with optional bf16 wire compression.
+  (def rt-dist-allreduce-async! ((sess rt/RtSession) (pg-id i64) (op any) (in-h i64) (out-h i64)
+                                 (wire-prec str) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (let ((wp (if (equal wire-prec "") "f32" wire-prec)))
+      (d4-rpc sess (cat "DIST_ALLREDUCE_ASYNC " (str pg-id) " " (dt-wire op) " "
+                        (str in-h) " " (str out-h) " " wp " " (str ev-slot)))))
+
+  ;; GPU-side compute-stream wait on the comm-stream completion event slot (zero host sync).
+  (def rt-dist-comm-wait! ((sess rt/RtSession) (pg-id i64) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_WAIT " (str pg-id) " " (str ev-slot))))
+
+  ;; Bounded host synchronization of pg-id's dedicated NCCL comm stream.
+  (def rt-dist-comm-sync! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_SYNC " (str pg-id))))
+
+  ;; Renders a list of integers as strings (tail recursive).
+  (def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Fused multi-tensor all-reduce (op sum/mean/max): one schedule preflight and one NCCL launch.
+  (def rt-dist-allreduce-multi ((sess rt/RtSession) (pg-id i64) (seq i64) (op any) (in-hs (list i64))
+                                (out-hs (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((n (len in-hs)))
+      (if (or (fx<= n 0) (and (not (null out-hs)) (not (fx= n (len out-hs)))))
+        (cons 'err "rt-dist-allreduce-multi: empty or mismatched handle lists")
+        (d4-rpc-i64 sess (cat "DIST_ALLREDUCE_MULTI " (str pg-id) " " (str seq) " " (dt-wire op) " " (str n) " "
+                              (string-join (map-str in-hs nil) ",")
+                              (if (null out-hs) "" (cat " " (string-join (map-str out-hs nil) ","))))
+                    "rt-dist-allreduce-multi"))))
+
+  ;; Arms or clears a test-only communicator-init fault hook.
+  (def rt-dist-fault! ((sess rt/RtSession) (spec str)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_FAULT " spec)))
+
+  ;; Waits up to wait-ms for background drain of an aborted distributed CUDA Graph replay.
+  (def rt-dist-graph-drain! ((sess rt/RtSession) (wait-ms i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess (cat "DIST_GRAPH_DRAIN " (str wait-ms)))))
+      (if (eq (car r) 'err) r (cons 'ok (equal (cdr r) "draining=0")))))
+
+  ;; Enables or disables verified collective capture inside CUDA Graphs on pg-id.
+  (def rt-dist-graph-enable! ((sess rt/RtSession) (pg-id i64) (on bool)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_GRAPH_ENABLE " (str pg-id) (if on " 1" " 0"))))
+
+  ;; Sets this rank's one-shot graph all-reduce byte threshold and transport on pg-id.
+  (def rt-dist-oneshot! ((sess rt/RtSession) (pg-id i64) (bytes i64) (transport str)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_ONESHOT " (str pg-id) " " (str bytes) (if (equal transport "") "" (cat " " transport)))))
+
+  ;; Sets this rank's two-shot graph all-reduce minimum bytes on pg-id.
+  (def rt-dist-twoshot! ((sess rt/RtSession) (pg-id i64) (bytes i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_TWOSHOT " (str pg-id) " " (str bytes))))
+
+  ;; Reduce-scatters in-h into pre-allocated out-h (capturable into a CUDA Graph).
+  (def rt-dist-reducescatter-into ((sess rt/RtSession) (pg-id i64) (seq i64) (op str) (in-h i64) (out-h i64))
+    -> (pair sym any) (!io !net !try)
+    (d4-rpc-i64 sess (cat "DIST_REDUCESCATTER " (str pg-id) " " (str seq) " " op " " (str in-h) " " (str out-h))
+                "rt-dist-reducescatter-into"))
+
+  ;; Starts a CUDA Graph capture declaring pg-id as its verification process group.
+  (def rt-cgraph-begin-group! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "CGRAPH_BEGIN " (str pg-id))))
+
+  ;; Collective split of parent-pg into new-pg by color/key; returns (ok . (new-pg sub-rank sub-world)).
+  (def rt-dist-split ((sess rt/RtSession) (parent-pg i64) (new-pg i64) (color i64) (key i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess (cat "DIST_SPLIT " (str parent-pg) " " (str new-pg) " " (str color) " " (str key)))))
+      (if (eq (car r) 'err)
+        r
+        (let* ((toks (s/split-ws (cdr r)))
+               (vs (if (fx= (len toks) 3)
+                     (list (s/parse-int-strict (nth 0 toks)) (s/parse-int-strict (nth 1 toks))
+                           (s/parse-int-strict (nth 2 toks)))
+                     nil)))
+          (if (or (null vs) (null (nth 0 vs)) (null (nth 1 vs)) (null (nth 2 vs)))
+            (cons 'err (cat "rt-dist-split: malformed payload '" (cdr r) "'"))
+            (cons 'ok vs))))))
+
+  ;; Returns DIST_PG_INFO as a string map (rank world backend aborted nccl_version p2p live_groups).
+  (def rt-dist-pg-info ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess (cat "DIST_PG_INFO " (str pg-id)))))
+      (if (eq (car r) 'err) r (cons 'ok (parse-kv (s/split-ws (cdr r)) (map))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor-level P2P and all-to-all
+  ;; ---------------------------------------------------------------------------
+
+  ;; A full, contiguous, offset-0 constant runtime tensor can be sent without a copy.
+  (def- full-rt-p ((x ten/Tensor)) -> bool
+    (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
+         (equal (ten/tensor-node x) '(const))))
+
+  ;; Materializes x as a contiguous runtime buffer, returning (ok . (handle . owned-p)).
+  (def- ensure-handle! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((full-rt-p x) (cons 'ok (cons (ten/tensor-rt-handle x) nil)))
+      ((ten/tensor-is-pure-p x)
+       (let ((r (ex/ml-upload-tensor! sess (if (ten/tensor-contiguous-p x) x (ten/t-contiguous x)))))
+         (if (eq (car r) 'err) r (cons 'ok (cons (ten/tensor-rt-handle (cdr r)) t)))))
+      (t
+       (let ((r (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))
+         (if (eq (car r) 'err) r (cons 'ok (cons (ten/tensor-rt-handle (car (cdr r))) t)))))))
+
+  ;; Frees handle h iff owned-p.
+  (def- free-owned! ((sess rt/RtSession) (h i64) (owned-p any)) -> any (!io !net !try)
+    (if owned-p (rt/rt-free sess h) nil))
+
+  ;; Frees a runtime-backed tensor (no-op for nil or pure tensors).
+  (def- free-t! ((sess rt/RtSession) (x any)) -> any (!io !net !try)
+    (if (and x (ten/tensor-p x) (ten/tensor-is-rt-p x)) (rt/rt-free sess (ten/tensor-rt-handle x)) nil))
+
+  ;; Frees every runtime tensor value of map m.
+  (def- free-map! ((sess rt/RtSession) (m any)) -> any (!io !net !try)
+    (free-list! sess (vals-by-keys m (map-keys m) nil)))
+
+  ;; Frees every runtime tensor in a list.
+  (def- free-list! ((sess rt/RtSession) (xs (list any))) -> any (!io !net !try)
+    (if (null xs) nil (let ((_f (free-t! sess (car xs)))) (free-list! sess (cdr xs)))))
+
+  ;; Materialize an input for a collective and release its owned handle before inspecting the RPC result.
+  (defmacro with-sent-handle (sess in-h result pg x rpc ok)
+    `(let* ((,sess (dist/distgroup-sess ,pg))
+            (rh (ensure-handle! ,sess ,x)))
+       (if (eq (car rh) 'err)
+         rh
+         (let* ((,in-h (car (cdr rh)))
+                (,result ,rpc)
+                (_f (free-owned! ,sess ,in-h (cdr (cdr rh)))))
+           (if (eq (car ,result) 'err) ,result ,ok)))))
+
+  ;; Sends tensor x to peer in pg, returning (ok . next-seq).
+  (def p2p-send! ((pg dist/DistGroup) (seq i64) (x ten/Tensor) (peer i64)) -> (pair sym any) (!io !fs !net !try)
+    (with-sent-handle sess in-h r pg x
+      (rt-dist-send sess (dist/distgroup-pg-id pg) seq peer in-h) (cons 'ok (fx+ seq 1))))
+
+  ;; Receives a tensor of dtype/shape from peer, returning (ok . (tensor . next-seq)).
+  (def p2p-recv! ((pg dist/DistGroup) (seq i64) (peer i64) (dtype sym) (shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (not (shape-nonneg-p shape))
+      (cons 'err "p2p-recv!: shape dimensions must be non-negative")
+      (let* ((numel (prod-list shape 1))
+             (r (rt-dist-recv (dist/distgroup-sess pg) (dist/distgroup-pg-id pg) seq peer dtype numel)))
+        (if (eq (car r) 'err)
+          r
+          (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dtype shape) (fx+ seq 1)))))))
+
+  ;; Grouped exchange: send x to send-peer (or -1) while receiving dtype/shape from recv-peer (or -1).
+  ;; Returns (ok . (received-tensor-or-nil . next-seq)); both sides progress inside one NCCL group.
+  (def p2p-sendrecv! ((pg dist/DistGroup) (seq i64) (x (? ten/Tensor)) (send-peer i64)
+                      (recv-peer i64) (dtype sym) (shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (and (fx>= recv-peer 0) (not (shape-nonneg-p shape)))
+      (cons 'err "p2p-sendrecv!: shape dimensions must be non-negative")
+      (let* ((sess (dist/distgroup-sess pg))
+             (rh (if (and x (fx>= send-peer 0)) (ensure-handle! sess x) (cons 'ok (cons 0 nil)))))
+        (if (eq (car rh) 'err)
+          rh
+          (let* ((numel (if (fx>= recv-peer 0) (prod-list shape 1) 0))
+                 (r (rt-dist-sendrecv sess (dist/distgroup-pg-id pg) seq
+                                      (if x send-peer -1) (car (cdr rh))
+                                      recv-peer dtype numel))
+                 (_f (free-owned! sess (car (cdr rh)) (cdr (cdr rh)))))
+            (if (eq (car r) 'err)
+              r
+              (cons 'ok (cons (if (fx>= recv-peer 0) (ten/tensor-from-rt-handle (cdr r) dtype shape) nil)
+                              (fx+ seq 1)))))))))
+
+  ;; Grouped all-to-all along axis 0 (block p of x goes to rank p); output keeps x's shape and dtype.
+  (def all-to-all! ((pg dist/DistGroup) (seq i64) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (with-sent-handle sess in-h r pg x
+      (rt-dist-alltoall sess (dist/distgroup-pg-id pg) seq in-h)
+      (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) (ten/tensor-dtype x) (ten/tensor-shape x))
+                                      (fx+ seq 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2D TP x DP mesh
+  ;; ---------------------------------------------------------------------------
+
+  ;; World group plus its tensor-parallel (inner, adjacent ranks) and data-parallel (outer) subgroups.
+  (struct Mesh2D
+    (world dist/DistGroup)
+    (tp dist/DistGroup)
+    (dp dist/DistGroup)
+    (tp-size i64)
+    (dp-size i64))
+
+  ;; Rank of this process inside its tensor-parallel group.
+  (def mesh2d-tp-rank ((m Mesh2D)) -> i64
+    (dist/distgroup-rank (mesh2d-tp m)))
+
+  ;; Rank of this process inside its data-parallel group.
+  (def mesh2d-dp-rank ((m Mesh2D)) -> i64
+    (dist/distgroup-rank (mesh2d-dp m)))
+
+  ;; Pure layout for world rank r: (tp-color tp-rank dp-color dp-rank) with TP groups of adjacent ranks.
+  (def mesh2d-layout ((r i64) (tp-size i64)) -> (list i64)
+    (list (fx/ r tp-size) (fxmod r tp-size) (fxmod r tp-size) (fx/ r tp-size)))
+
+  ;; Builds the 2D mesh from an NCCL world group with two DIST_SPLIT collectives (no extra ports).
+  (def mesh2d-init! ((world dist/DistGroup) (tp-size i64) (tp-pg-id i64) (dp-pg-id i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((w (dist/distgroup-world-size world))
+           (r (dist/distgroup-rank world))
+           (sess (dist/distgroup-sess world)))
+      (if (or (fx<= tp-size 0) (not (fx= (fxmod w tp-size) 0)))
+        (cons 'err (cat "mesh2d-init!: world " (str w) " not divisible by tp-size " (str tp-size)))
+        (let* ((lay (mesh2d-layout r tp-size))
+               (tr (rt-dist-split sess (dist/distgroup-pg-id world) tp-pg-id (nth 0 lay) (nth 1 lay))))
+          (if (eq (car tr) 'err)
+            tr
+            (let ((dr (rt-dist-split sess (dist/distgroup-pg-id world) dp-pg-id (nth 2 lay) (nth 3 lay))))
+              (if (eq (car dr) 'err)
+                (let ((_d (rt/rt-dist-destroy sess tp-pg-id))) dr)
+                (let ((tv (cdr tr)) (dv (cdr dr)))
+                  (if (or (not (fx= (nth 1 tv) (nth 1 lay))) (not (fx= (nth 2 tv) tp-size))
+                          (not (fx= (nth 1 dv) (nth 3 lay))) (not (fx= (nth 2 dv) (fx/ w tp-size))))
+                    (let ((_d1 (rt/rt-dist-destroy sess tp-pg-id))
+                          (_d2 (rt/rt-dist-destroy sess dp-pg-id)))
+                      (cons 'err (cat "mesh2d-init!: split returned unexpected ranks tp=" (str tv) " dp=" (str dv))))
+                    (cons 'ok (make-mesh2d world
+                                           (dist/make-distgroup sess tp-pg-id (nth 1 tv) (nth 2 tv) "nccl")
+                                           (dist/make-distgroup sess dp-pg-id (nth 1 dv) (nth 2 dv) "nccl")
+                                           tp-size (fx/ w tp-size))))))))))))
+
+  ;; Builds the 2D mesh with one DIST_INIT bootstrap per subgroup (works for tcp and nccl backends).
+  ;; TP group c listens on base-port + c, DP group c on base-port + (W / tp-size) + c.
+  (def mesh2d-init-tcp! ((world dist/DistGroup) (tp-size i64) (tp-pg-id i64) (dp-pg-id i64)
+                         (host str) (base-port i64) (token str) (timeout-ms i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((w (dist/distgroup-world-size world))
+           (r (dist/distgroup-rank world))
+           (be (dist/distgroup-backend world))
+           (sess (dist/distgroup-sess world)))
+      (if (or (fx<= tp-size 0) (not (fx= (fxmod w tp-size) 0)))
+        (cons 'err (cat "mesh2d-init-tcp!: world " (str w) " not divisible by tp-size " (str tp-size)))
+        (let* ((lay (mesh2d-layout r tp-size))
+               (n-tp (fx/ w tp-size))
+               (tr (dist/dist-init! sess tp-pg-id (nth 1 lay) tp-size be host
+                                    (fx+ base-port (nth 0 lay)) (cat token "_tp") timeout-ms)))
+          (if (eq (car tr) 'err)
+            tr
+            (let ((dr (dist/dist-init! sess dp-pg-id (nth 3 lay) n-tp be host
+                                       (fx+ base-port (fx+ n-tp (nth 2 lay))) (cat token "_dp") timeout-ms)))
+              (if (eq (car dr) 'err)
+                (let ((_d (dist/dist-destroy! (cdr tr)))) dr)
+                (cons 'ok (make-mesh2d world (cdr tr) (cdr dr) tp-size n-tp)))))))))
+
+  ;; Destroys the TP and DP subgroups (the world group stays owned by the caller).
+  (def mesh2d-destroy! ((m Mesh2D)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((a (dist/dist-destroy! (mesh2d-tp m)))
+           (b (dist/dist-destroy! (mesh2d-dp m))))
+      (cond ((eq (car a) 'err) a) ((eq (car b) 'err) b) (t (cons 'ok t)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hybrid 2D TP x DP MLP training (y = silu(x W1^T + b1) W2^T + b2, MSE loss)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Uploads this rank's TP shards of a 2-layer MLP: column-parallel W1/b1, row-parallel W2, replicated b2.
+  ;; Daemon-resident inputs are copied, so the returned map never aliases the caller's buffers.
+  (def hybrid-mlp-shard! ((m Mesh2D) (w1 ten/Tensor) (b1 ten/Tensor) (w2 ten/Tensor) (b2 ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((tp (mesh2d-tp m))
+           (sess (dist/distgroup-sess tp)))
+      (cond
+        ((or (not (fx= (ten/tensor-rank w1) 2)) (not (fx= (ten/tensor-rank w2) 2))
+             (not (fx= (ten/tensor-rank b1) 1)) (not (fx= (ten/tensor-rank b2) 1)))
+         (cons 'err "hybrid-mlp-shard!: expected rank-2 w1/w2 and rank-1 b1/b2"))
+        ((or (not (fx= (nth 0 (ten/tensor-shape w1)) (nth 0 (ten/tensor-shape b1))))
+             (not (fx= (nth 0 (ten/tensor-shape w1)) (nth 1 (ten/tensor-shape w2))))
+             (not (fx= (nth 0 (ten/tensor-shape w2)) (nth 0 (ten/tensor-shape b2)))))
+         (cons 'err "hybrid-mlp-shard!: incompatible MLP parameter shapes"))
+        (t
+         (let ((rcol (dist/tp-shard-col! tp w1 b1)))
+           (if (eq (car rcol) 'err)
+             rcol
+             (let ((rw2 (dist/tp-shard-row! tp w2)))
+               (if (eq (car rw2) 'err)
+                 rw2
+                 (let* ((col (cdr rcol))
+                        (w2r (cdr rw2))
+                        (ks (list "b1c" "b2" "w1c" "w2r"))
+                        (vs (list (cdr col) b2 (car col) w2r)))
+                   (upload-map! sess ks vs (map)))))))))))
+
+  ;; Returns t iff the lazy DAG on the work list reaches a daemon-resident leaf (host evaluation cannot run it).
+  (def- reaches-rt-p ((work (list ten/Tensor)) (seen any)) -> bool
+    (if (null work)
+      nil
+      (let* ((x (car work))
+             (key (ten/tensor-id x))
+             (node (ten/tensor-node x)))
+        (cond
+          ((has seen key) (reaches-rt-p (cdr work) seen))
+          ((ten/tensor-is-rt-p x) t)
+          ((ten/tensor-is-pure-p x) (reaches-rt-p (cdr work) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'op))
+           (reaches-rt-p (append (car (cdr (cdr node))) (cdr work)) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'tag-leaf))
+           (reaches-rt-p (cons (car (cdr node)) (cdr work)) (put seen key t)))
+          (t (reaches-rt-p (cdr work) (put seen key t)))))))
+
+  ;; Copies x into a fresh contiguous runtime buffer the caller owns: host data is uploaded, while a
+  ;; daemon tensor (a whole buffer, a view of one, or a lazy op over one) is copied by ml-run!, so the
+  ;; result never aliases (and freeing it never frees) a caller-owned handle.
+  (def- owned-copy! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (if (reaches-rt-p (list x) (map))
+      (let ((r (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))
+        (if (eq (car r) 'err) r (cons 'ok (car (cdr r)))))
+      (ex/ml-upload-tensor! sess (ten/t-contiguous x))))
+
+  ;; Uploads (or, for daemon inputs, copies) parallel key/tensor lists into a map of fresh owned runtime
+  ;; buffers, freeing partial results on failure. The training step frees these maps every generation.
+  (def- upload-map! ((sess rt/RtSession) (ks (list str)) (vs (list any)) (acc any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let ((r (owned-copy! sess (car vs))))
+        (if (eq (car r) 'err)
+          (let ((_f (free-map! sess acc))) r)
+          (upload-map! sess (cdr ks) (cdr vs) (put acc (car ks) (cdr r)))))))
+
+  ;; Reads a 1-element tensor as f64.
+  (def- scalar! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (ex/ml-to-host-list! sess x)))
+      (if (eq (car r) 'err) r (cons 'ok (let ((v (car (cdr r)))) (if (f64p v) v (f64 v)))))))
+
+  ;; All-reduces (sum) each tensor of ks in grads over pg, freeing the inputs; returns (ok . (map . seq)).
+  (def- allreduce-map! ((pg dist/DistGroup) (seq i64) (ks (list str)) (grads any) (acc any)) -> (pair sym any) (!io !fs !net !try)
+    (let ((sess (dist/distgroup-sess pg)))
+      (if (null ks)
+        (cons 'ok (cons acc seq))
+        (let* ((g (map-get-or grads (car ks) nil))
+               (r (dist/dist-all-reduce! pg seq g 'sum))
+               (_f (free-t! sess g)))
+          (if (eq (car r) 'err)
+            (let ((_a (free-map! sess acc))
+                  (_rest (free-list! sess (vals-by-keys grads (cdr ks) nil))))
+              r)
+            (allreduce-map! pg (cdr (cdr r)) (cdr ks) grads (put acc (car ks) (car (cdr r)))))))))
+
+  ;; Materializes AdamW-updated params and moments for sorted ks, freeing the previous generation.
+  (def- adam-apply! ((sess rt/RtSession) (params any) (grads any) (st opt/AdamState) (ks (list str))
+                     (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((upd (opt/adamw-step params grads st lr b1 b2 eps wd))
+           (nst (cdr upd))
+           (outs (append (vals-by-keys (car upd) ks nil)
+                         (append (vals-by-keys (opt/adamstate-m nst) ks nil)
+                                 (vals-by-keys (opt/adamstate-v nst) ks nil))))
+           (r (ex/ml-run! sess outs nil)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((vals (cdr r))
+               (n (len ks))
+               (np (zip-map ks vals (map)))
+               (nm (zip-map ks (list-tail vals n) (map)))
+               (nv (zip-map ks (list-tail vals (fx* 2 n)) (map)))
+               (_fp (free-map! sess params))
+               (_fm (free-map! sess (opt/adamstate-m st)))
+               (_fv (free-map! sess (opt/adamstate-v st))))
+          (cons 'ok (cons np (opt/make-adamstate (opt/adamstate-step nst) nm nv)))))))
+
+  ;; Drops the first n elements of xs.
+  (def- list-tail ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs)) xs (list-tail (cdr xs) (fx- n 1))))
+
+  ;; Zips keys and values into a map (stops at the shorter list).
+  (def- zip-map ((ks (list str)) (vs (list any)) (acc any)) -> any
+    (if (or (null ks) (null vs)) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+  ;; One hybrid TP x DP step on the local DP batch (x, tgt): TP forward with y all-reduce, exact
+  ;; global-mean MSE cotangent, TP backward (ml.dist), DP gradient all-reduce, sharded AdamW.
+  ;; global-elems = global rows * d_out.  Returns (ok . (global-loss new-params new-opt seq)).
+  (def hybrid-mlp-step! ((m Mesh2D) (seq i64) (params any) (opt-state opt/AdamState)
+                         (x ten/Tensor) (tgt ten/Tensor) (global-elems i64)
+                         (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (if (fx<= global-elems 0)
+      (cons 'err "hybrid-mlp-step!: global-elems must be positive")
+      (let* ((tp (mesh2d-tp m))
+             (dp (mesh2d-dp m))
+             (sess (dist/distgroup-sess tp))
+             (w1c (map-get-or params "w1c" nil))
+             (b1c (map-get-or params "b1c" nil))
+             (w2r (map-get-or params "w2r" nil))
+             (b2 (map-get-or params "b2" nil))
+             (fwd (ex/ml-run! sess (list (ops/t-linear (ops/t-silu (ops/t-linear x w1c b1c)) w2r nil)) nil)))
+        (if (eq (car fwd) 'err)
+          fwd
+          (let* ((yp (car (cdr fwd)))
+                 (ar (dist/dist-all-reduce! tp seq yp 'sum))
+                 (_fyp (free-t! sess yp)))
+            (if (eq (car ar) 'err)
+              ar
+              (let* ((ysum (car (cdr ar)))
+                     (seq1 (cdr (cdr ar)))
+                     (diff (ops/t-sub (ops/t-add ysum b2) tgt))
+                     (scale (ten/tensor-full '() 'f32 (f64/ 2.0 (f64 global-elems))))
+                     (lg (ex/ml-run! sess (list (ops/t-sum (ops/t-mul diff diff) nil nil) (ops/t-mul diff scale)) nil))
+                     (_fys (free-t! sess ysum)))
+                (if (eq (car lg) 'err)
+                  lg
+                  (let* ((loss-t (car (cdr lg)))
+                         (dy (car (cdr (cdr lg))))
+                         (bw (dist/tp-mlp-fwd-bwd! tp seq1 x w1c b1c w2r b2 dy))
+                         (_fdy (free-t! sess dy)))
+                    (if (eq (car bw) 'err)
+                      (let ((_fl (free-t! sess loss-t))) bw)
+                      (let* ((bx (cdr bw))
+                             (_fy (free-t! sess (nth 0 bx)))
+                             (_fdx (free-t! sess (nth 1 bx)))
+                             (seq2 (nth 6 bx))
+                             (ks (list "b1c" "b2" "w1c" "w2r"))
+                             (local-g (zip-map ks (list (nth 3 bx) (nth 5 bx) (nth 2 bx) (nth 4 bx)) (map)))
+                             (sync (allreduce-map! dp seq2 ks local-g (map))))
+                        (if (eq (car sync) 'err)
+                          (let ((_fl (free-t! sess loss-t))) sync)
+                          (let* ((g (car (cdr sync)))
+                                 (seq3 (cdr (cdr sync)))
+                                 (lr-all (dist/dist-all-reduce! dp seq3 loss-t 'sum))
+                                 (_fl (free-t! sess loss-t)))
+                            (if (eq (car lr-all) 'err)
+                              (let ((_fg (free-map! sess g))) lr-all)
+                              (let* ((gl-t (car (cdr lr-all)))
+                                     (seq4 (cdr (cdr lr-all)))
+                                     (gl (scalar! sess gl-t))
+                                     (_fgl (free-t! sess gl-t)))
+                                (if (eq (car gl) 'err)
+                                  (let ((_fg (free-map! sess g))) gl)
+                                  (let* ((up (adam-apply! sess params g opt-state ks lr beta1 beta2 eps wd))
+                                         (_fg (free-map! sess g)))
+                                    (if (eq (car up) 'err)
+                                      up
+                                      (cons 'ok (list (f64/ (cdr gl) (f64 global-elems))
+                                                      (car (cdr up)) (cdr (cdr up)) seq4))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1F1B pipeline parallelism (Mini-GPT, one contiguous block range per stage)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parameter keys owned by stage of n-stages (stage 0 adds tok_emb, the last adds ln_f/lm_head).
+  (def pp-stage-keys ((cfg nn/MiniGptCfg) (stage i64) (n-stages i64)) -> (list str)
+    (let* ((lps (fx/ (nn/minigptcfg-n-layers cfg) n-stages))
+           (blk (block-keys-loop (fx* stage lps) (fx* (fx+ stage 1) lps) nil))
+           (pre (if (fx= stage 0) (cons "tok_emb" blk) blk))
+           (all (if (fx= stage (fx- n-stages 1)) (append pre (list "ln_f.w" "lm_head.w")) pre)))
+      (s/sort-strings all)))
+
+  ;; Collects the nine canonical block parameter keys for layers [li, end).
+  (def- block-keys-loop ((li i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= li end)
+      acc
+      (let ((p (cat "blocks." (str li))))
+        (block-keys-loop (fx+ li 1) end
+                         (append acc (list (cat p ".norm1.w") (cat p ".attn.wq") (cat p ".attn.wk")
+                                           (cat p ".attn.wv") (cat p ".attn.wo") (cat p ".norm2.w")
+                                           (cat p ".mlp.w_gate") (cat p ".mlp.w_up") (cat p ".mlp.w_down")))))))
+
+  ;; Applies transformer blocks [li, end) to x.
+  (def- stage-blocks ((cfg nn/MiniGptCfg) (params any) (li i64) (end i64) (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= li end)
+      x
+      (stage-blocks cfg params (fx+ li 1) end
+                    (nn/transformer-block-fwd params (cat "blocks." (str li)) (nn/minigptcfg-n-heads cfg)
+                                              (nn/minigptcfg-rope-base cfg) (nn/minigptcfg-eps cfg) x))))
+
+  ;; Stage forward: ids -> embedding on stage 0, its blocks, and final norm + LM head logits on the last stage.
+  (def pp-stage-fwd ((cfg nn/MiniGptCfg) (params any) (stage i64) (n-stages i64) (x ten/Tensor)) -> ten/Tensor
+    (let* ((lps (fx/ (nn/minigptcfg-n-layers cfg) n-stages))
+           (h0 (if (fx= stage 0) (nn/embedding-fwd (map-get-or params "tok_emb" nil) x) x))
+           (h (stage-blocks cfg params (fx* stage lps) (fx* (fx+ stage 1) lps) h0)))
+      (if (fx= stage (fx- n-stages 1))
+        (nn/linear-fwd (map-get-or params "lm_head.w" nil) nil
+                       (nn/rmsnorm-fwd (map-get-or params "ln_f.w" nil) (nn/minigptcfg-eps cfg) h))
+        h)))
+
+  ;; Repeats the action list xs n times.
+  (def- rep-actions ((xs (list sym)) (n i64) (acc (list sym))) -> (list sym)
+    (if (fx<= n 0) acc (rep-actions xs (fx- n 1) (append acc xs))))
+
+  ;; Builds the steady-state 1F1B body for rem microbatches.
+  (def- steady-actions ((i i64) (rem i64) (acc (list sym))) -> (list sym)
+    (if (fx>= i rem)
+      acc
+      (steady-actions (fx+ i 1) rem
+                      (append acc (list 'fwd 'send-fwd-recv-bwd 'bwd
+                                        (if (fx= i (fx- rem 1)) 'send-bwd 'send-bwd-recv-fwd))))))
+
+  ;; Pure 1F1B (PipeDream-flush) action list for stage s of n-stages with m microbatches:
+  ;; warmup forwards, steady one-forward-one-backward with combined grouped exchanges, cooldown backwards.
+  (def pp-1f1b-schedule ((s i64) (n-stages i64) (m i64)) -> (list sym)
+    (let* ((w0 (fx- (fx- n-stages s) 1))
+           (warm (if (fx< w0 m) w0 m))
+           (rem (fx- m warm))
+           (w (rep-actions (list 'recv-fwd 'fwd 'send-fwd) warm nil))
+           (pre (if (fx> rem 0) (append w (list 'recv-fwd)) w))
+           (st (steady-actions 0 rem pre)))
+      (rep-actions (list 'recv-bwd 'bwd 'send-bwd) warm st)))
+
+  ;; Expands one action into the ordered P2P messages it posts: (dir peer) with dir 'send or 'recv.
+  (def- action-msgs ((a sym) (s i64) (n i64)) -> (list any)
+    (let* ((has-prev (fx> s 0))
+           (has-next (fx< s (fx- n 1)))
+           (sn (if has-next (list (list 'send (fx+ s 1))) nil))
+           (rn (if has-next (list (list 'recv (fx+ s 1))) nil))
+           (sp (if has-prev (list (list 'send (fx- s 1))) nil))
+           (rp (if has-prev (list (list 'recv (fx- s 1))) nil)))
+      (cond
+        ((eq a 'recv-fwd) rp)
+        ((eq a 'send-fwd) sn)
+        ((eq a 'send-fwd-recv-bwd) (append sn rn))
+        ((eq a 'send-bwd) sp)
+        ((eq a 'send-bwd-recv-fwd) (append sp rp))
+        ((eq a 'recv-bwd) rn)
+        (t nil))))
+
+  ;; Per-stage ordered P2P message trace of a schedule; the cert checks that for every stage pair the
+  ;; k-th send from a to b lines up with the k-th recv on b from a (NCCL in-order P2P matching).
+  (def pp-schedule-comm-trace ((s i64) (n-stages i64) (m i64)) -> (list any)
+    (trace-loop (pp-1f1b-schedule s n-stages m) s n-stages nil))
+
+  ;; Concatenates action-msgs over an action list.
+  (def- trace-loop ((acts (list sym)) (s i64) (n i64) (acc (list any))) -> (list any)
+    (if (null acts) acc (trace-loop (cdr acts) s n (append acc (action-msgs (car acts) s n)))))
+
+  ;; Mutable-free executor state threaded through the schedule.
+  (struct PpState
+    (seq i64)
+    (fwd-idx i64)
+    (cur-in any)
+    (out any)
+    (gout any)
+    (gin any)
+    (saved (list any))
+    (acc any)
+    (loss f64))
+
+  ;; Rebuilds PpState st with (field expr) overrides, given in constructor order, copying every other field.
+  (defmacro ppstate-with (st changes)
+    (let ((go (lambda (self fields pending acc)
+                (if (null fields)
+                  (if (null pending)
+                    (cons (car `(make-ppstate)) (reverse acc))
+                    (error "ppstate-with: unknown, duplicate, or out-of-order field"))
+                  (let ((field (car (car fields))))
+                    (if (and (not (null pending)) (eq field (car (car pending))))
+                      (self self (cdr fields) (cdr pending) (cons (nth 1 (car pending)) acc))
+                      (self self (cdr fields) pending (cons (list (nth 1 (car fields)) st) acc))))))))
+      (go go `((seq ppstate-seq) (fwd-idx ppstate-fwd-idx) (cur-in ppstate-cur-in) (out ppstate-out)
+               (gout ppstate-gout) (gin ppstate-gin) (saved ppstate-saved) (acc ppstate-acc)
+               (loss ppstate-loss))
+          changes nil)))
+
+  ;; Last-stage loss: batch-mean (scaled by inv-m) cross-entropy of the stage logits for microbatch bidx.
+  (defmacro pp-ce-loss (forward target inv-m)
+    `(let* ((logits ,forward)
+            (lsh (ten/tensor-shape logits))
+            (bs (fx* (nth 0 lsh) (nth 1 lsh)))
+            (v (nth 2 lsh)))
+       (ops/t-mul (ops/t-cross-entropy (ten/t-reshape logits (list bs v))
+                                       (ten/t-reshape ,target (list bs)) -100)
+                  ,inv-m)))
+
+  ;; Accumulates grads g into acc (materialized), freeing both inputs.
+  (def- acc-grads! ((sess rt/RtSession) (ks (list str)) (acc any) (g any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null acc)
+      (cons 'ok g)
+      (let ((r (ex/ml-run! sess (sum-by-keys acc g ks nil) nil)))
+        (if (eq (car r) 'err)
+          r
+          (let* ((_fa (free-map! sess acc))
+                 (_fg (free-map! sess g)))
+            (cons 'ok (zip-map ks (cdr r) (map))))))))
+
+  ;; Executes one schedule action, returning (ok . PpState) or (err . msg).
+  (def- pp-exec! ((pg dist/DistGroup) (cfg nn/MiniGptCfg) (params any) (ks (list str))
+                  (mb-in (list ten/Tensor)) (mb-tgt (list ten/Tensor)) (m i64)
+                  (act-shape (list i64)) (a sym) (ps PpState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (dist/distgroup-sess pg))
+           (s (dist/distgroup-rank pg))
+           (n (dist/distgroup-world-size pg))
+           (first-p (fx= s 0))
+           (last-p (fx= s (fx- n 1)))
+           (seq (ppstate-seq ps)))
+      (cond
+        ;; recv-fwd: next microbatch input (ids on stage 0, activation from s-1 otherwise).
+        ((eq a 'recv-fwd)
+         (if first-p
+           (cons 'ok (ppstate-with ps ((cur-in (nth (ppstate-fwd-idx ps) mb-in)))))
+           (let ((r (p2p-recv! pg seq (fx- s 1) 'f32 act-shape)))
+             (if (eq (car r) 'err)
+               r
+               (cons 'ok (ppstate-with ps ((seq (cdr (cdr r))) (cur-in (car (cdr r))))))))))
+        ;; fwd: compute this stage's output (the last stage defers to bwd, which fuses loss + grads).
+        ((eq a 'fwd)
+         (let* ((x (ppstate-cur-in ps))
+                (saved (append (ppstate-saved ps) (list x))))
+           (if last-p
+             (cons 'ok (ppstate-with ps ((fwd-idx (fx+ (ppstate-fwd-idx ps) 1)) (cur-in nil) (out nil) (saved saved))))
+             (let ((r (ex/ml-run! sess (list (pp-stage-fwd cfg params s n x)) nil)))
+               (if (eq (car r) 'err)
+                 r
+                 (cons 'ok (ppstate-with ps ((fwd-idx (fx+ (ppstate-fwd-idx ps) 1)) (cur-in nil)
+                                             (out (car (cdr r))) (saved saved)))))))))
+        ;; Combined grouped exchanges with the neighbours.
+        ((or (eq a 'send-fwd) (eq a 'send-fwd-recv-bwd) (eq a 'recv-bwd))
+         (let* ((send-p (and (not last-p) (not (eq a 'recv-bwd))))
+                (recv-p (and (not last-p) (not (eq a 'send-fwd)))))
+           (if (and (not send-p) (not recv-p))
+             (cons 'ok ps)
+             (let ((r (p2p-sendrecv! pg seq (if send-p (ppstate-out ps) nil) (if send-p (fx+ s 1) -1)
+                                     (if recv-p (fx+ s 1) -1) 'f32 act-shape)))
+               (if (eq (car r) 'err)
+                 r
+                 (let ((_fo (if send-p (free-t! sess (ppstate-out ps)) nil)))
+                   (cons 'ok (ppstate-with ps ((seq (cdr (cdr r)))
+                                               (out (if send-p nil (ppstate-out ps)))
+                                               (gout (if recv-p (car (cdr r)) (ppstate-gout ps))))))))))))
+        ((or (eq a 'send-bwd) (eq a 'send-bwd-recv-fwd))
+         (let* ((send-p (not first-p))
+                (recv-p (eq a 'send-bwd-recv-fwd)))
+           (cond
+             ((and first-p recv-p)
+              (cons 'ok (ppstate-with ps ((cur-in (nth (ppstate-fwd-idx ps) mb-in)) (gin nil)))))
+             ((not send-p) (cons 'ok ps))
+             (t
+              (let ((r (p2p-sendrecv! pg seq (ppstate-gin ps) (fx- s 1) (if recv-p (fx- s 1) -1) 'f32 act-shape)))
+                (if (eq (car r) 'err)
+                  r
+                  (let ((_fg (free-t! sess (ppstate-gin ps))))
+                    (cons 'ok (ppstate-with ps ((seq (cdr (cdr r)))
+                                                (cur-in (if recv-p (car (cdr r)) (ppstate-cur-in ps)))
+                                                (gin nil)))))))))))
+        ;; bwd: recompute the stage forward of the oldest in-flight microbatch and backprop.
+        ((eq a 'bwd)
+         (let* ((x (car (ppstate-saved ps)))
+                (rest (cdr (ppstate-saved ps)))
+                (bidx (fx- (ppstate-fwd-idx ps) (fx+ (len rest) 1)))
+                (inv-m (ten/tensor-full '() 'f32 (f64/ 1.0 (f64 m))))
+                (vg (cond
+                      ((and first-p last-p)
+                       (ag/value-and-grad (lambda ((p any)) -> ten/Tensor
+                                            (pp-ce-loss (pp-stage-fwd cfg p s n x) (nth bidx mb-tgt) inv-m))
+                                          params))
+                      (last-p
+                       (ag/value-and-grad (lambda ((pr any)) -> ten/Tensor
+                                            (pp-ce-loss (pp-stage-fwd cfg (car pr) s n (cdr pr)) (nth bidx mb-tgt) inv-m))
+                                          (cons params x)))
+                      (first-p
+                       (ag/value-and-grad
+                         (lambda ((p any)) -> ten/Tensor
+                           (ops/t-sum (ops/t-mul (pp-stage-fwd cfg p s n x) (ppstate-gout ps)) nil nil))
+                         params))
+                      (t
+                       (ag/value-and-grad
+                         (lambda ((pr any)) -> ten/Tensor
+                           (ops/t-sum (ops/t-mul (pp-stage-fwd cfg (car pr) s n (cdr pr)) (ppstate-gout ps)) nil nil))
+                         (cons params x)))))
+                (gp (if first-p (cdr vg) (car (cdr vg))))
+                (gx (if first-p nil (cdr (cdr vg))))
+                (outs (append (vals-by-keys gp ks nil)
+                              (append (if gx (list gx) nil) (if last-p (list (car vg)) nil))))
+                (r (ex/ml-run! sess outs nil)))
+           (if (eq (car r) 'err)
+             r
+             (let* ((vals (cdr r))
+                    (nk (len ks))
+                    (g (zip-map ks vals (map)))
+                    (gin (if gx (nth nk vals) nil))
+                    (loss-t (if last-p (nth (if gx (fx+ nk 1) nk) vals) nil))
+                    (lv (if last-p (scalar! sess loss-t) (cons 'ok 0.0)))
+                    (_fl (if last-p (free-t! sess loss-t) nil)))
+               (if (eq (car lv) 'err)
+                 (let ((_fg (free-map! sess g))
+                       (_fgi (free-t! sess gin)))
+                   lv)
+                 (let ((ar (acc-grads! sess ks (ppstate-acc ps) g)))
+                   (if (eq (car ar) 'err)
+                     (let ((_fg (free-map! sess g))
+                           (_fgi (free-t! sess gin)))
+                       ar)
+                     (let ((_fx (if first-p nil (free-t! sess x)))
+                           (_fgo (free-t! sess (ppstate-gout ps))))
+                       (cons 'ok (ppstate-with ps ((gout nil) (gin gin) (saved rest) (acc (cdr ar))
+                                                   (loss (f64+ (ppstate-loss ps) (cdr lv))))))))))))))
+        (t (cons 'err (cat "pp-exec!: unknown action " (str a)))))))
+
+  ;; Releases every stage-owned runtime handle held in PpState (preserving caller inputs on stage 0).
+  (def- free-ppstate! ((sess rt/RtSession) (first-p bool) (ps PpState)) -> any (!io !net !try)
+    (let ((_f1 (if first-p nil (free-t! sess (ppstate-cur-in ps))))
+          (_f2 (free-t! sess (ppstate-out ps)))
+          (_f3 (free-t! sess (ppstate-gout ps)))
+          (_f4 (free-t! sess (ppstate-gin ps)))
+          (_f5 (if first-p nil (free-list! sess (ppstate-saved ps))))
+          (_f6 (if (null (ppstate-acc ps)) nil (free-map! sess (ppstate-acc ps)))))
+      nil))
+
+  ;; Runs the action list in order, reclaiming all live stage handles if any action fails or raises.
+  (def- pp-run-loop! ((pg dist/DistGroup) (cfg nn/MiniGptCfg) (params any) (ks (list str))
+                      (mb-in (list ten/Tensor)) (mb-tgt (list ten/Tensor)) (m i64)
+                      (act-shape (list i64)) (acts (list sym)) (ps PpState)) -> (pair sym any) (!io !fs !net !try)
+    (if (null acts)
+      (cons 'ok ps)
+      (let* ((sess (dist/distgroup-sess pg))
+             (first-p (fx= (dist/distgroup-rank pg) 0))
+             (tr (xa-try (lambda () (pp-exec! pg cfg params ks mb-in mb-tgt m act-shape (car acts) ps)))))
+        (cond
+          ((not (eq (at tr 0) 'ok))
+           (let ((_cl (free-ppstate! sess first-p ps)))
+             (cons 'err (str (at tr 1)))))
+          ((eq (car (at tr 1)) 'err)
+           (let ((_cl (free-ppstate! sess first-p ps)))
+             (at tr 1)))
+          (t (pp-run-loop! pg cfg params ks mb-in mb-tgt m act-shape (cdr acts) (cdr (at tr 1))))))))
+
+  ;; One 1F1B pipeline training step on stage = pg rank: m microbatches (mb-in ids, mb-tgt targets),
+  ;; activations/grads exchanged by grouped NCCL P2P, gradient accumulation, then AdamW on the stage
+  ;; params.  Returns (ok . (stage-loss new-params new-opt seq)); stage-loss is the batch-mean
+  ;; cross-entropy on the last stage and 0.0 elsewhere.
+  (def pp-1f1b-step! ((pg dist/DistGroup) (seq i64) (cfg nn/MiniGptCfg) (params any)
+                      (opt-state opt/AdamState) (mb-in (list ten/Tensor)) (mb-tgt (list ten/Tensor))
+                      (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (if (or (null mb-in) (not (fx= (len mb-in) (len mb-tgt)))
+            (fx<= (dist/distgroup-world-size pg) 0)
+            (not (fx= (fxmod (nn/minigptcfg-n-layers cfg) (dist/distgroup-world-size pg)) 0)))
+      (cons 'err (cat "pp-1f1b-step!: need equal non-empty microbatch lists and n-layers ("
+                      (str (nn/minigptcfg-n-layers cfg)) ") divisible by stages ("
+                      (str (dist/distgroup-world-size pg)) ")"))
+      (pp-1f1b-step-checked! pg seq cfg params opt-state mb-in mb-tgt lr beta1 beta2 eps wd)))
+
+  ;; Body of pp-1f1b-step! after argument validation.
+  (def- pp-1f1b-step-checked! ((pg dist/DistGroup) (seq i64) (cfg nn/MiniGptCfg) (params any)
+                               (opt-state opt/AdamState) (mb-in (list ten/Tensor)) (mb-tgt (list ten/Tensor))
+                               (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (dist/distgroup-sess pg))
+           (s (dist/distgroup-rank pg))
+           (n (dist/distgroup-world-size pg))
+           (m (len mb-in))
+           (ish (ten/tensor-shape (car mb-in)))
+           (act-shape (list (nth 0 ish) (nth 1 ish) (nn/minigptcfg-d-model cfg)))
+           (ks (s/sort-strings (map-keys params)))
+           (acts (pp-1f1b-schedule s n m))
+           (r (pp-run-loop! pg cfg params ks mb-in mb-tgt m act-shape acts
+                            (make-ppstate seq 0 nil nil nil nil nil nil 0.0))))
+      (if (eq (car r) 'err)
+        r
+        (let* ((ps (cdr r))
+               (up (adam-apply! sess params (ppstate-acc ps) opt-state ks lr beta1 beta2 eps wd))
+               (_fa (free-map! sess (ppstate-acc ps))))
+          (if (eq (car up) 'err)
+            up
+            (cons 'ok (list (ppstate-loss ps) (car (cdr up)) (cdr (cdr up)) (ppstate-seq ps)))))))))

@@ -1,0 +1,88 @@
+;;; tests/acr/t_r23_pubsub_monitor_churn.aln -- pub-sub subscribe/unsubscribe churn must not stack monitors
+;;; Local monitors cannot be cancelled by the ACR runtime. pubsub-unsubscribe nevertheless pruned a local
+;;; subscriber's entry from the monitored set once it left its last topic, so the next pubsub-subscribe
+;;; installed one more uncancellable monitor on the subscriber: every subscribe/unsubscribe cycle of a
+;;; long-lived subscriber leaked a 16-byte runtime monitor node and queued one more 'down for the pub-sub
+;;; actor at the subscriber's exit (live on b2e045f: 600K cycles grew RSS by 26.5 MB versus 17.1 MB once
+;;; fixed, the 9.4 MB difference being exactly 600K monitor nodes, and the gap grows linearly). The pub-sub
+;;; actor now keeps a local subscriber's entry until its 'down, so re-subscribing reuses that monitor.
+;;;   (a) acr-otp-self-check: a local entry survives its subscriber leaving the last topic.
+;;;   (b) After 5000 cycles the subscriber still gets events once re-subscribed and is evicted on exit.
+
+(import acr_otp :as otp)
+(import acr_supervisor :as sup)
+
+;; Abort with a focused diagnostic if ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r23_pubsub_monitor_churn FAIL: " label))))
+
+;; Acknowledgements sent to the driver by the sync helper and the counting subscriber.
+(data ChurnAck
+  (ChurnSync)
+  (ChurnCount (n i64)))
+
+;; Sync helper: acknowledges every published event so the driver knows earlier commands were processed.
+(def- sync-loop ((parent (pid ChurnAck))) -> sym !actors
+  (recv-match
+    ((otp/PsEvent _ _) (send parent (ChurnSync)) (sync-loop parent))
+    ((otp/PsCtrl tag) (if (eq tag 'stop) 'stopped (sync-loop parent)))))
+
+;; Churned subscriber: counts events and reports the count on 'count.
+(def- counting-loop ((parent (pid ChurnAck)) (n i64)) -> sym !actors
+  (recv-match
+    ((otp/PsEvent _ _) (counting-loop parent (fx+ n 1)))
+    ((otp/PsCtrl tag)
+     (cond
+       ((eq tag 'count) (send parent (ChurnCount n)) (counting-loop parent n))
+       ((eq tag 'stop) 'stopped)
+       (t (counting-loop parent n))))))
+
+;; Publish to 'sync and wait until the helper acknowledges it (the pub-sub processed earlier commands).
+(def- ps-sync ((ps (pid (otp/PubSubCmd str)))) -> bool !actors
+  (otp/pubsub-publish ps 'sync "s")
+  (recv-match
+    ((ChurnSync) t)
+    ((:after 30000) (assert-ok "sync acknowledgement" nil))))
+
+;; k subscribe/unsubscribe cycles of s on topic 'room, synchronizing every 1000 cycles.
+(def- churn ((ps (pid (otp/PubSubCmd str))) (s (pid (otp/PubSubSubMsg str))) (k i64)) -> bool !actors
+  (if (fx<= k 0)
+    (ps-sync ps)
+    (progn
+      (otp/pubsub-subscribe ps 'room s)
+      (otp/pubsub-unsubscribe ps 'room s)
+      (if (fx= (fxmod k 1000) 0) (ps-sync ps) t)
+      (churn ps s (fx- k 1)))))
+
+;; Ask the counting subscriber for its event count.
+(def- count-of ((s (pid (otp/PubSubSubMsg str)))) -> i64 !actors
+  (send s (otp/PsCtrl 'count))
+  (recv-match
+    ((ChurnCount n) n)
+    ((:after 10000) -1)))
+
+;; Run the bookkeeping self-check, then the churn, delivery and eviction checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (assert-ok "a local subscriber's monitor entry outlives its last unsubscribe" (otp/acr-otp-self-check))
+  (let* (((me (pid ChurnAck)) (self))
+         (ps (otp/pubsub-start))
+         ((h (pid (otp/PubSubSubMsg str))) (spawn (lambda () (sync-loop me)) nil))
+         ((s (pid (otp/PubSubSubMsg str))) (spawn (lambda () (counting-loop me 0)) nil)))
+    (otp/pubsub-subscribe ps 'sync h)
+    (churn ps s 5000)
+    (otp/pubsub-publish ps 'room "while-unsubscribed")
+    (otp/pubsub-subscribe ps 'room s)
+    (otp/pubsub-publish ps 'room "e1")
+    (ps-sync ps)
+    (assert-ok "churned subscriber receives only events published while subscribed" (fx= (count-of s) 1))
+    (monitor s)
+    (sup/exit-actor s 'kill)
+    (recv-match
+      ((list 'down p _) :when (equal p s) t)
+      ((:after 10000) (assert-ok "subscriber exit" nil)))
+    (otp/pubsub-publish ps 'room "e2")
+    (ps-sync ps)
+    (send h (otp/PsCtrl 'stop))
+    (assert-ok "pub-sub still answers after evicting the churned subscriber" (otp/pubsub-stop ps))
+    (print "PASS t_r23_pubsub_monitor_churn")
+    0))
